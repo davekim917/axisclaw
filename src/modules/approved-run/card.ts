@@ -1,4 +1,4 @@
-import { PLATFORM_TEXT_MAX } from '../approvals/card-budget.js';
+import { platformTextMax } from '../approvals/card-budget.js';
 import { APPROVAL_RESOLUTION_MAX_UNITS } from '../approvals/primitive.js';
 import { sha256, type Classification } from './classify.js';
 import type { RunResult } from './execute.js';
@@ -16,7 +16,7 @@ const TITLE_MAX = 140;
 
 /** The card body that fits every platform it lands on, beside its title and the resolution line added on answer. */
 export function questionBudget(platforms: readonly string[]): number {
-  const smallest = Math.min(...platforms.map((p) => PLATFORM_TEXT_MAX[p] ?? PLATFORM_TEXT_MAX.discord));
+  const smallest = Math.min(...platforms.map(platformTextMax));
   return smallest - TITLE_MAX - 4 - APPROVAL_RESOLUTION_MAX_UNITS;
 }
 
@@ -288,7 +288,7 @@ export function cardQuestion(
   fileSha: string,
   approverNames: string[],
   source: SourceLink | null,
-  budget: number,
+  budget: number | ((question: string) => boolean),
 ): string {
   const statements = c.statements.filter((s) => s.tier !== 'none').length;
   const returned = [count(c, ['read_metadata']) ? 'SHOW' : '', count(c, ['select']) ? 'SELECT' : ''].filter(Boolean);
@@ -312,7 +312,8 @@ export function cardQuestion(
     ]
       .filter(Boolean)
       .join('\n\n');
-  const fits = (q: string) => q.length <= budget;
+  const limit = budget;
+  const fits = typeof limit === 'number' ? (q: string) => q.length <= limit : limit;
   let question = [build(true, false), build(false, false)].find(fits);
   if (!question && referenced && source) question = [build(true, true), build(false, true)].find(fits);
   if (!question) {

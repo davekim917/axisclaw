@@ -6,6 +6,7 @@ import { log } from '../../log.js';
 import { agentsHoldingSecret } from '../../onecli-secrets.js';
 import type { Session } from '../../types.js';
 import { deciderName, registerChoiceHandler } from '../approvals/choices.js';
+import { cardOverrun } from '../approvals/card-budget.js';
 import { notifyAgent, requestApprovalOutcome } from '../approvals/primitive.js';
 import { getUser } from '../permissions/db/users.js';
 import { resolveUserChannelType } from '../permissions/user-dm.js';
@@ -325,10 +326,16 @@ async function precheckMigrate(
 }
 
 /** The card's budget: the thread's platform, and each approver's, since a DM copy reaches them on their own. */
-async function landsOn(session: Session, approvers: string[]): Promise<number> {
+/**
+ * Whether a card fits every place it lands, the thread's platform and each approver's: within the raw budget, and,
+ * measured as the platform receives it (Slack expands emoji and links), within what it shows whole once resolved.
+ */
+async function landsOn(session: Session, approvers: string[], title: string): Promise<(question: string) => boolean> {
   const thread = (await sessionRoute(session))?.channelType ?? 'unknown';
   const theirs = await Promise.all(approvers.map(async (id) => (await resolveUserChannelType(id)) ?? 'unknown'));
-  return questionBudget([thread, ...theirs]);
+  const platforms = [thread, ...theirs];
+  const budget = questionBudget(platforms);
+  return (question) => question.length <= budget && platforms.every((p) => cardOverrun(p, title, question) <= 0);
 }
 
 async function approverNames(ids: string[]): Promise<string[]> {
@@ -353,7 +360,7 @@ async function requestHold(content: Record<string, unknown>, session: Session): 
               fileSha,
               names,
               (content.sourceLink as SourceLink | null | undefined) ?? null,
-              await landsOn(session, target.approvers),
+              await landsOn(session, target.approvers, cardTitle(target, content.reason as string)),
             );
   } catch (err) {
     return report(content, session, err instanceof Error ? err.message : 'the card could not be built');

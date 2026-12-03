@@ -35,7 +35,8 @@ import { grantRole, revokeRole } from '../permissions/db/user-roles.js';
 import { upsertUser } from '../permissions/db/users.js';
 import { getHostStartCallbacks } from '../../host-lifecycle.js';
 import { agentsHoldingSecret } from '../../onecli-secrets.js';
-import { cardQuestion, QUESTION_MAX } from './card.js';
+import { cardOverrun } from '../approvals/card-budget.js';
+import { cardQuestion, QUESTION_MAX, questionBudget } from './card.js';
 import { classifyFacts, type StatementFact } from './classify.js';
 import { renderApiFor, type RenderApi } from './render-api.js';
 import { migrationFacts } from './migrate-facts.js';
@@ -911,6 +912,15 @@ describe('the card', () => {
     expect(question.length).toBeLessThanOrEqual(2800 - 140 - 4 - 160);
   });
 
+  it.each([
+    ['a Slack instance variant', ['slack-acme-bot', 'slack-acme-codex'], ['slack']],
+    ['a Discord instance variant', ['discord-codex'], ['discord']],
+    ['a Slack variant beside a Discord variant', ['slack-acme-bot', 'discord-codex'], ['discord']],
+    ['a platform with no budget of its own', ['matrix'], ['discord']],
+  ])('budgets %s as its base platform', (_name, platforms, base) => {
+    expect(questionBudget(platforms)).toBe(questionBudget(base));
+  });
+
   it('keeps Discord’s budget when an approver’s DM copy would land on Discord, though the thread is on Slack', async () => {
     await upsertUser({ id: 'discord:U-bob', kind: 'discord', display_name: 'Bob', created_at: now() });
     writeTargets({ approvers: [ALICE, 'discord:U-bob'] });
@@ -1132,6 +1142,57 @@ describe('data statements', () => {
     expect(question.split('▸ role ACME_DEPLOY · default database').length).toBe(2);
     expect(question).toContain(
       "▸ role SYSADMIN · default database · user's default warehouse\ngrant grantee=READER role=SYSADMIN",
+    );
+  });
+
+  describe('on Slack instance variants, measured as Slack receives the card', () => {
+    const A1 = 'slack-acme:U-a1';
+    const A2 = 'slack-acme:U-a2';
+    beforeEach(async () => {
+      for (const id of [A1, A2]) {
+        await upsertUser({ id, kind: 'slack', display_name: id.slice(-2), created_at: now() });
+        await grantRole({ user_id: id, role: 'admin', agent_group_id: 'ag-1', granted_by: null, granted_at: now() });
+      }
+      writeTargets({ schemas: ['DEV_DB.APP'], repo: 'acme/warehouse', approvers: [A1, A2] });
+    });
+
+    it('keeps references in the decider’s name from growing the resolved card', async () => {
+      await upsertUser({
+        id: A1,
+        kind: 'slack',
+        display_name: `${'A'.repeat(40)} ${'#ops '.repeat(8).trim()} @here {{emoji:info}}`,
+        created_at: now(),
+      });
+      await proposeMerged(`create_view obj=DEV_DB.APP.V replaces '${'x'.repeat(1750)}'`);
+      await resolveChoice(await onlyCard(), 'decline', A1);
+      const edit = delivered
+        .map((d) => JSON.parse(d.content) as { operation?: string; text?: string })
+        .filter((c) => c.operation === 'edit')
+        .at(-1);
+      const line = (edit?.text ?? '').split('\n').at(-1) ?? '';
+      expect(line).toContain('A'.repeat(40));
+      expect(line).not.toMatch(/#ops|@here|\{\{emoji/);
+    });
+
+    it.each([
+      [
+        'emoji placeholders Slack expands',
+        `create_view obj=DEV_DB.APP.V replaces '${'{{emoji:info}}'.repeat(110)}'`,
+        'grant reads',
+      ],
+      [
+        'channel references Slack links',
+        `create_view obj=DEV_DB.APP.V replaces '${'x'.repeat(1700)}'`,
+        `grant reads ${'#ops '.repeat(12)}`,
+      ],
+    ])(
+      'shows a statement by reference when %s would push it past what Slack shows whole',
+      async (_name, sql, reason) => {
+        await proposeMerged(sql, { reason });
+        const card = await onlyCard();
+        expect(card.question.split('\n')[0]).toBe('1 statement shown by reference; read them at the link.');
+        expect(cardOverrun('slack-acme', card.title, card.question)).toBeLessThanOrEqual(0);
+      },
     );
   });
 

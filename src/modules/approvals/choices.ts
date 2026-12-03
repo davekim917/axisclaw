@@ -24,6 +24,7 @@ import {
   transitionPendingApprovalStatus,
   updatePendingApprovalStatus,
 } from '../../db/sessions.js';
+import { neutralizeMentions } from '../../channels/neutralize-mentions.js';
 import { log } from '../../log.js';
 import { displayNameAcrossBots, equivalentSlackUserIds } from '../../slack-user-identity.js';
 import type { PendingApproval, Session } from '../../types.js';
@@ -161,7 +162,7 @@ export async function resolveChoice(
   await writeChoiceReceipt(approval, deliveredTo, option, userId, resolvedAt, answeredFrom);
   const withCopies = (await getPendingApproval(approval.approval_id).catch(() => undefined)) ?? approval;
   await deletePendingApproval(approval.approval_id);
-  const name = (await displayNameAcrossBots(userId)) || userId;
+  const name = nameOnCard((await displayNameAcrossBots(userId)) || userId);
   const uncounted = option.value === 'ship' && unscopedReleaseCard(approval);
   await editApprovalCard(
     withCopies,
@@ -178,6 +179,17 @@ export async function resolveChoice(
   // A choice resolves as approval of the chosen option.
   await notifyApprovalResolved({ approval, session: deliveredTo, outcome: 'approve', userId });
   return uncounted ? 'uncounted' : 'resolved';
+}
+
+/**
+ * A decider's name as the resolved card shows it. The card was fitted before anyone answered, and Slack would turn a
+ * #channel, @mention or emoji placeholder in a display name into longer text after that.
+ */
+function nameOnCard(name: string): string {
+  const zeroWidth = String.fromCharCode(0x200b);
+  return neutralizeMentions(name)
+    .replace(/#(?=[\w\p{L}])/gu, `#${zeroWidth}`)
+    .replace(/\{\{/g, `{${zeroWidth}{`);
 }
 
 const FROM_HOST = ' (from the host)';
