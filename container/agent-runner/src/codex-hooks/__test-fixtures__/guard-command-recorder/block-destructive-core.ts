@@ -24,6 +24,11 @@ export function evaluateBashCommand(
   return { action: 'allow' };
 }
 
+/** Marks its output, so a test can tell the chain read argv through the loaded core. */
+export function commandLineOf(command: unknown): string {
+  return `core-read:${JSON.stringify(command)}`;
+}
+
 export function consumeGateApproval(): boolean {
   return false;
 }

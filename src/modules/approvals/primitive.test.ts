@@ -28,8 +28,12 @@ import type { Session } from '../../types.js';
 import { upsertUser } from '../permissions/db/users.js';
 import { upsertUserDm } from '../permissions/db/user-dms.js';
 import { grantRole } from '../permissions/db/user-roles.js';
-import { requestApproval, requestApprovalOutcome } from './primitive.js';
-import { canAnswerApproval } from './response-handler.js';
+import { registerSlackBot } from '../../channels/slack-mentions.js';
+import { getPendingApproval } from '../../db/sessions.js';
+import { revokeRole } from '../permissions/db/user-roles.js';
+import * as userDm from '../permissions/user-dm.js';
+import { editApprovalCard, registerApprovalHandler, requestApproval, requestApprovalOutcome } from './primitive.js';
+import { canAnswerApproval, handleApprovalsResponse } from './response-handler.js';
 
 vi.mock('../../container-runner.js', async (importOriginal) => ({
   ...(await importOriginal<typeof import('../../container-runner.js')>()),
@@ -287,5 +291,254 @@ describe('a card goes out through the bot that owns its conversation', () => {
     expect(await ask(session, 'admin')).toBe('posted');
     expect(sentThrough).toEqual(['acme-bot']);
     expect((await getPendingApprovalsByAction('test_action'))[0].instance).toBe('acme-bot');
+  });
+});
+
+describe('an admin card reaches everyone in its workspace who can answer it', () => {
+  const FANOUT_ACTION = 'test_fanout';
+  const POST_AS_ACTION = 'test_post_as';
+  registerApprovalHandler(FANOUT_ACTION, async () => undefined);
+  registerApprovalHandler(POST_AS_ACTION, async () => undefined, { namedApproverOnly: true });
+  registerSlackBot('slack-acme', { userId: 'U0BOTA', username: 'acme', teamId: 'T0ACME' });
+  registerSlackBot('slack-acme-codex', { userId: 'U0BOTB', username: 'acme-codex', teamId: 'T0ACME' });
+  registerSlackBot('slack-acme-opencode', { userId: 'U0BOTC', username: 'acme-opencode', teamId: 'T0ACME' });
+  registerSlackBot('slack-beta', { userId: 'U0BOTD', username: 'beta', teamId: 'T0BETA' });
+
+  let sent: Array<{ instance: string | undefined; platformId: string; content: Record<string, unknown> }>;
+
+  async function person(id: string, role: 'owner' | 'admin', group: string | null, dm: string | null): Promise<void> {
+    const channelType = id.slice(0, id.indexOf(':'));
+    await upsertUser({ id, kind: channelType, display_name: id, created_at: now() });
+    await grantRole({ user_id: id, role, agent_group_id: group, granted_by: null, granted_at: now() });
+    if (!dm) return;
+    await createMessagingGroup({
+      id: `mg-${dm}`,
+      channel_type: channelType,
+      instance: channelType,
+      platform_id: dm,
+      name: null,
+      is_group: 0,
+      unknown_sender_policy: 'strict',
+      created_at: now(),
+    });
+    await upsertUserDm({ user_id: id, channel_type: channelType, messaging_group_id: `mg-${dm}`, resolved_at: now() });
+  }
+
+  async function sessionIn(channelType: string, groupId: string): Promise<Session> {
+    await createAgentGroup({ id: groupId, name: groupId, folder: groupId, agent_provider: null, created_at: now() });
+    await createMessagingGroup({
+      id: `mg-work-${groupId}`,
+      channel_type: channelType,
+      instance: channelType,
+      platform_id: `slack:C-${groupId}`,
+      name: 'work',
+      is_group: 1,
+      unknown_sender_policy: 'strict',
+      created_at: now(),
+    });
+    const s: Session = {
+      ...session,
+      id: `sess-${groupId}`,
+      agent_group_id: groupId,
+      messaging_group_id: `mg-work-${groupId}`,
+      thread_id: null,
+    };
+    await createSession(s);
+    return s;
+  }
+
+  const cards = () => sent.filter((d) => d.content.type === 'ask_question');
+
+  beforeEach(async () => {
+    // Loaded up front, so the fan-out's own dynamic import resolves well inside the waits below.
+    await import('./card-pointer.js');
+    sent = [];
+    let n = 0;
+    setDeliveryAdapter({
+      deliver: async (_channelType, platformId, _threadId, _kind, content, _files, instance) => {
+        sent.push({ instance, platformId, content: JSON.parse(content) as Record<string, unknown> });
+        return `pm-${++n}`;
+      },
+    });
+    // The owner: one person with an unlinked row per bot and platform, plus an owner from another team.
+    await person('slack-acme:U0OWNER', 'owner', null, 'D-owner-acme');
+    await person('slack-acme-codex:U0OWNER', 'owner', null, 'D-owner-acme-codex');
+    await person('slack-beta:U0OWNERB', 'owner', null, 'D-owner-beta');
+    await person('discord-x:9001', 'owner', null, 'D-owner-discord');
+  });
+
+  async function askFrom(s: Session, more: Partial<Parameters<typeof requestApproval>[0]> = {}) {
+    return requestApproval({
+      session: s,
+      agentName: 'Agent',
+      action: FANOUT_ACTION,
+      payload: {},
+      title: 'Restart?',
+      question: 'Agent wants to restart.',
+      ...more,
+    });
+  }
+
+  it('posts the card to the group admin and one copy to the owner, then closes both when the copy is answered', async () => {
+    // The card comes from a bot the admin holds no row on, so it reaches them through the cross-bot fallback.
+    const s = await sessionIn('slack-acme-opencode', 'ag-acme');
+    await person('slack-acme:U0ADMIN', 'admin', 'ag-acme', 'D-admin-acme');
+
+    expect(await askFrom(s)).toBe(true);
+    const [row] = await getPendingApprovalsByAction(FANOUT_ACTION);
+    await vi.waitFor(async () =>
+      expect(JSON.parse((await getPendingApproval(row.approval_id))!.card_copies!)).toHaveLength(1),
+    );
+
+    expect(cards().map((d) => [d.instance, d.platformId])).toEqual([
+      ['slack-acme', 'D-admin-acme'],
+      ['slack-acme', 'D-owner-acme'],
+    ]);
+    const copy = sent.find((d) => d.platformId === 'D-owner-acme')!;
+    expect(copy.content).toMatchObject({ type: 'ask_question', questionId: row.approval_id, title: 'Restart?' });
+
+    sent = [];
+    await handleApprovalsResponse({
+      questionId: row.approval_id,
+      value: 'approve',
+      userId: 'U0OWNER',
+      channelType: 'slack-acme',
+      platformId: 'D-owner-acme',
+      threadId: null,
+      messageId: 'pm-2',
+    });
+
+    expect(await getPendingApproval(row.approval_id)).toBeUndefined();
+    expect(
+      sent
+        .filter((d) => d.content.operation === 'edit')
+        .map((d) => [d.platformId, d.content.messageId, d.content.clearActions]),
+    ).toEqual([
+      ['D-admin-acme', 'pm-1', true],
+      ['D-owner-acme', 'pm-2', true],
+    ]);
+    // The outcome is what follows the card's own title and question, so a Discord card keeps its layout when closed.
+    for (const { content } of sent.filter((d) => d.content.operation === 'edit')) {
+      expect(content.outcome).toMatch(/\S/);
+      expect(content.text).toBe(`${[row.title, row.question].filter(Boolean).join('\n\n')}\n\n${content.outcome}`);
+    }
+
+    // A body that rewrites the card's own heading, as a gate timeout does, is the outcome whole.
+    sent = [];
+    const rewritten = '🕒 *Restart?* — timed out\n\nNo approval received. Nothing was run.';
+    await editApprovalCard(row, rewritten);
+    expect(sent.filter((d) => d.content.operation === 'edit').map((d) => d.content.outcome)).toContain(rewritten);
+  });
+
+  it('sends exactly one card from a workspace where only its own owner can answer, though owners elsewhere could', async () => {
+    const s = await sessionIn('slack-beta', 'ag-beta');
+
+    expect(await askFrom(s)).toBe(true);
+    await new Promise((resolve) => setTimeout(resolve, 200));
+
+    expect(cards().map((d) => d.platformId)).toEqual(['D-owner-beta']);
+  });
+
+  it('sends a card that only its named person may answer to that person alone, though the owner is in the workspace', async () => {
+    const s = await sessionIn('slack-acme-opencode', 'ag-acme');
+    await person('slack-acme:U0POSTER', 'admin', 'ag-1', 'D-poster-acme');
+
+    expect(await askFrom(s, { action: POST_AS_ACTION, approverUserId: 'slack-acme:U0POSTER' })).toBe(true);
+    await new Promise((resolve) => setTimeout(resolve, 200));
+
+    expect(cards().map((d) => d.platformId)).toEqual(['D-poster-acme']);
+  });
+
+  it('copies a card meant for the owner to the owner, never to another admin, when an admin is reached first', async () => {
+    const s = await sessionIn('slack-acme-opencode', 'ag-acme');
+    await person('slack-acme-opencode:U0ADMIN', 'admin', 'ag-acme', 'D-admin-opencode');
+    await person('slack-acme:U0ADMIN2', 'admin', 'ag-acme', 'D-admin2-acme');
+
+    expect(await askFrom(s, { copiesToOwnersOnly: true })).toBe(true);
+    const [row] = await getPendingApprovalsByAction(FANOUT_ACTION);
+    await vi.waitFor(async () =>
+      expect(JSON.parse((await getPendingApproval(row.approval_id))!.card_copies!)).toHaveLength(1),
+    );
+    await new Promise((resolve) => setTimeout(resolve, 200));
+
+    expect(cards().map((d) => [d.instance, d.platformId])).toEqual([
+      ['slack-acme-opencode', 'D-admin-opencode'],
+      ['slack-acme', 'D-owner-acme'],
+    ]);
+  });
+
+  it("copies a thread card to each answerer through a same-team bot when they hold no row on the thread's bot", async () => {
+    const s = await sessionIn('slack-acme-opencode', 'ag-acme');
+    await person('slack-acme:U0ADMIN', 'admin', 'ag-acme', 'D-admin-acme');
+
+    expect(await askFrom(s, { deliveryTarget: 'thread' })).toBe(true);
+    const [row] = await getPendingApprovalsByAction(FANOUT_ACTION);
+    await vi.waitFor(
+      async () => expect(JSON.parse((await getPendingApproval(row.approval_id))!.card_copies!)).toHaveLength(2),
+      10_000,
+    );
+
+    expect(cards().map((d) => [d.instance, d.platformId])).toEqual([
+      ['slack-acme-opencode', 'slack:C-ag-acme'],
+      ['slack-acme', 'D-admin-acme'],
+      ['slack-acme', 'D-owner-acme'],
+    ]);
+  });
+
+  it('copies nothing from a Discord card: one bot spans guilds, so a matching channel type proves no shared guild', async () => {
+    const s = await sessionIn('discord-x', 'ag-guild');
+    await person('discord-x:9002', 'admin', 'ag-guild', 'D-admin-discord');
+
+    expect(await askFrom(s)).toBe(true);
+    await new Promise((resolve) => setTimeout(resolve, 200));
+
+    expect(cards().map((d) => d.platformId)).toEqual(['D-admin-discord']);
+  });
+
+  it('checks authority again just before each copy, so a role revoked while earlier copies post gets none', async () => {
+    const s = await sessionIn('slack-acme-opencode', 'ag-acme');
+    await person('slack-acme:U0ADMIN', 'admin', 'ag-acme', 'D-admin-acme');
+    await person('slack-acme:U0ADMINB', 'admin', 'ag-acme', 'D-adminb-acme');
+    let n = 0;
+    setDeliveryAdapter({
+      deliver: async (_channelType, platformId, _threadId, _kind, content, _files, instance) => {
+        sent.push({ instance, platformId, content: JSON.parse(content) as Record<string, unknown> });
+        if (platformId === 'D-adminb-acme') {
+          for (const id of ['slack-acme:U0OWNER', 'slack-acme-codex:U0OWNER']) await revokeRole(id, 'owner', null);
+        }
+        return `pm-${++n}`;
+      },
+    });
+
+    expect(await askFrom(s)).toBe(true);
+    const [row] = await getPendingApprovalsByAction(FANOUT_ACTION);
+    await vi.waitFor(async () =>
+      expect(JSON.parse((await getPendingApproval(row.approval_id))!.card_copies!)).toHaveLength(1),
+    );
+    await new Promise((resolve) => setTimeout(resolve, 200));
+
+    expect(cards().map((d) => d.platformId)).toEqual(['D-admin-acme', 'D-adminb-acme']);
+  });
+
+  it("checks authority after the recipient's DM is opened, so a role revoked during that lookup gets no copy", async () => {
+    const s = await sessionIn('slack-acme-opencode', 'ag-acme');
+    await person('slack-acme:U0ADMIN', 'admin', 'ag-acme', 'D-admin-acme');
+    const real = userDm.ensureUserDm;
+    const lookup = vi.spyOn(userDm, 'ensureUserDm').mockImplementation(async (userId, opts) => {
+      const dm = await real(userId, opts);
+      if (userId === 'slack-acme:U0OWNER') {
+        for (const id of ['slack-acme:U0OWNER', 'slack-acme-codex:U0OWNER']) await revokeRole(id, 'owner', null);
+      }
+      return dm;
+    });
+    try {
+      expect(await askFrom(s)).toBe(true);
+      await vi.waitFor(() => expect(lookup.mock.calls.some(([id]) => id === 'slack-acme:U0OWNER')).toBe(true));
+      await new Promise((resolve) => setTimeout(resolve, 200));
+
+      expect(cards().map((d) => d.platformId)).toEqual(['D-admin-acme']);
+    } finally {
+      lookup.mockRestore();
+    }
   });
 });

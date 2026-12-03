@@ -230,15 +230,11 @@ export async function resolveAsk(askId: string, reason: string, by: string, nowI
   );
 }
 
-export async function stampAlerts(
-  askIds: string[],
-  column: 'alerted_at' | 'reminded_at',
-  nowIso: string,
-): Promise<void> {
+export async function stampAlerts(askIds: string[], nowIso: string): Promise<void> {
   for (const askId of askIds) {
     await getDb().run(
-      `INSERT INTO open_ask_marks (ask_id, ${column}) VALUES (?, ?)
-       ON CONFLICT(ask_id) DO UPDATE SET ${column} = excluded.${column}`,
+      `INSERT INTO open_ask_marks (ask_id, alerted_at) VALUES (?, ?)
+       ON CONFLICT(ask_id) DO UPDATE SET alerted_at = excluded.alerted_at`,
       askId,
       nowIso,
     );

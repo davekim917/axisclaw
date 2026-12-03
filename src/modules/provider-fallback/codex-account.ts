@@ -1,10 +1,11 @@
 /**
- * A Codex container reports the account it just rotated away from at its quota wall. The reported path is one of
- * the reporting group's own mounts; it is mapped to the host account so sibling groups sharing that account skip it.
+ * A Codex container reports the account it just rotated away from at its quota wall, quoting the login id its spawn
+ * gave that Codex home. Only an id issued to this session for the login's current sign-in counts, so a report from an
+ * older container, from before login ids, or from before a re-login marks nothing; a marked login is skipped by every
+ * group's next spawn until the mark ends or the login is signed in again.
  */
 
-import { codexAccountRing, markCodexAccountExhausted } from '../../codex-accounts.js';
-import { readContainerConfig } from '../../container-config.js';
+import { codexLoginForReport, markCodexAccountExhausted } from '../../codex-accounts.js';
 import { getAgentGroup } from '../../db/agent-groups.js';
 import { log } from '../../log.js';
 import type { Session } from '../../types.js';
@@ -14,12 +15,9 @@ export async function handleCodexAccountExhausted(content: Record<string, unknow
   const agentGroup = await getAgentGroup(session.agent_group_id);
   if (!home || !agentGroup) return;
 
-  const containerConfig = readContainerConfig(agentGroup.folder);
-  const account = codexAccountRing(agentGroup.folder, containerConfig.codexAuthFallbacks).find(
-    (entry) => entry.containerPath === home,
-  );
-  if (!account) {
-    log.warn('codex_account_exhausted: rejected — not one of this group Codex accounts', {
+  const login = codexLoginForReport(session.id, content.loginId);
+  if (!login) {
+    log.warn('codex_account_exhausted: rejected — no login id this session was given for the current sign-in', {
       sessionId: session.id,
       agentGroup: agentGroup.name,
       home,
@@ -27,11 +25,13 @@ export async function handleCodexAccountExhausted(content: Record<string, unknow
     return;
   }
   const resetAt = typeof content.resetAt === 'string' ? content.resetAt : null;
-  const until = markCodexAccountExhausted(account.hostHome, Date.now(), resetAt);
+  const { hostHome, generation } = login;
+  const until = markCodexAccountExhausted(hostHome, Date.now(), resetAt, generation);
   log.warn('Codex account at its quota — new containers start on the next account until the mark ends', {
     sessionId: session.id,
     agentGroup: agentGroup.name,
-    hostHome: account.hostHome,
+    hostHome,
+    home,
     until: new Date(until).toISOString(),
   });
 }

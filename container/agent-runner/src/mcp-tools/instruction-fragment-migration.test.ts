@@ -22,7 +22,7 @@ mock.module('./server.js', () => ({
 // Side-effect imports register each tool via registerTools() above.
 const { createAgent } = await import('./agents.js');
 const { installPackages, addMcpServer } = await import('./self-mod.js');
-const { continueWork, proposeDone } = await import('./work-continuation.js');
+const { continueWork } = await import('./work-continuation.js');
 const { wait } = await import('./wait.js');
 const { sendMessage, sendFile } = await import('./core.js');
 const { createWorktreeTool, gitCommitTool, openPrTool } = await import('./git-worktrees.js');
@@ -110,14 +110,6 @@ describe('container/CLAUDE.md "Container lifecycle" prose migrated into the life
     expect(description).toContain('resuming after any input that already arrived');
     expect(description).toContain('survives container and host restarts');
     expect(description).toMatch(/cancel_continuation cancels it/);
-  });
-
-  it('propose_done description carries the proposal-not-close and close-thread-message contract', () => {
-    const description = proposeDone.tool.description;
-    expect(description).toContain('not a close');
-    expect(description).toContain('Callable only once you have delivered the result and hold no continuation');
-    expect(description).toContain('asked to close this thread');
-    expect(description).toMatch(/done \/ lost \/ next/);
   });
 
   it('wait description carries the ncl-tasks-is-for-never-ending-jobs contrast', () => {

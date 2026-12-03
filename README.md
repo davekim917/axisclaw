@@ -24,7 +24,6 @@ Early. AxisClaw is built and used daily by one operator, on one Linux host, and 
 | Work that survives restarts    | `continue_work` lets an agent promise follow-up that a fresh container must account for after a kill.                                                 | [docs/agent-runner-details.md](docs/agent-runner-details.md)     |
 | Keyed task dispatch            | Admits one-shot tasks under idempotent keys, so a repeated event never runs twice.                                                                    | [docs/keyed-task-dispatch.md](docs/keyed-task-dispatch.md)       |
 | Slack and Discord in the tree  | Both adapters ship with the code, including hot-attaching a new Slack bot without a restart.                                                          | `src/channels/`                                                  |
-| Observatory                    | A web dashboard over your agents: decisions, agents, threads and schedules.                                                                           | [dashboard/PRODUCT.md](dashboard/PRODUCT.md)                     |
 
 ## Quick start
 

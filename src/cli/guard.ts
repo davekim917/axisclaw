@@ -58,6 +58,10 @@ function commandDecide(cmd: CommandDef, input: GuardInput) {
   if (cmd.hostOnly) {
     return DENY(`"${cmd.name}" is operator-only and cannot be run from inside a container.`);
   }
+  const hostOnlyArg = cmd.hostOnlyArgs?.find((name) => input.payload[name] !== undefined);
+  if (hostOnlyArg !== undefined) {
+    return DENY(`--${hostOnlyArg} on "${cmd.name}" is operator-only: run it from the host CLI.`);
+  }
 
   const args = input.payload;
   const cliScope = cliScopeOf(actor.agentGroupId);
@@ -76,11 +80,15 @@ function commandDecide(cmd: CommandDef, input: GuardInput) {
     // Different resources use different arg names for the agent group ID.
     // Only check --id for resources where it IS the agent group ID.
     for (const key of ['agent_group_id', 'group'] as const) {
-      if (args[key] && args[key] !== actor.agentGroupId) {
+      if (args[key] !== undefined && args[key] !== actor.agentGroupId) {
         return DENY('CLI access is scoped to this agent group.');
       }
     }
-    if ((cmd.resource === 'groups' || cmd.resource === 'destinations') && args.id && args.id !== actor.agentGroupId) {
+    if (
+      (cmd.resource === 'groups' || cmd.resource === 'destinations') &&
+      args.id !== undefined &&
+      args.id !== actor.agentGroupId
+    ) {
       return DENY('CLI access is scoped to this agent group.');
     }
 

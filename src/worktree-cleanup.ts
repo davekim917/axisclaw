@@ -11,7 +11,7 @@ import fs from 'fs';
 import path from 'path';
 
 import { DATA_DIR, GROUPS_DIR } from './config.js';
-import { runningContainerMounts } from './container-mounts.js';
+import { mountRelation, relationToMounts, runningContainerMounts } from './container-mounts.js';
 import { isContainerRunning, isContainerSpawning } from './container-runner.js';
 import { withCentralSync, withRawDb } from './db/central-lease.js';
 // The GC's reclaim gate is synchronous up through `runStorageGcOnce`, so the busy probe uses the mailbox's
@@ -426,7 +426,8 @@ async function cleanupOne(
 const CHECKOUT_ACTIVITY_FILES = ['', '.git/HEAD', '.git/index', '.git/logs/HEAD'];
 /** A failed clone proof is reused while its activity files are unchanged, at most this long (a push moves none). */
 const FAILED_PROOF_REUSE_MS = 24 * 60 * 60 * 1000;
-const failedCloneProofs = new Map<string, { signature: string; at: number; reason: string }>();
+type CheckoutProof = ReturnType<typeof provenDisposable>;
+const failedCloneProofs = new Map<string, { signature: string; at: number; reason: string; path?: string }>();
 
 function checkoutActivityMtimes(checkoutPath: string): number[] | null {
   const mtimes: number[] = [];
@@ -450,9 +451,24 @@ function checkoutActivitySignature(target: TopicWorktreeTarget): string {
   return JSON.stringify(checkoutActivityMtimes(target.worktreePath));
 }
 
-function reusableProofFailure(target: TopicWorktreeTarget, signature: string): string | null {
+function reusableProofFailure(
+  target: TopicWorktreeTarget,
+  signature: string,
+): { ok: false; reason: string; path?: string } | null {
   const prior = failedCloneProofs.get(target.worktreePath);
-  return prior && prior.signature === signature && Date.now() - prior.at < FAILED_PROOF_REUSE_MS ? prior.reason : null;
+  if (!prior || prior.signature !== signature || Date.now() - prior.at >= FAILED_PROOF_REUSE_MS) return null;
+  return { ok: false, reason: prior.reason, ...(prior.path === undefined ? {} : { path: prior.path }) };
+}
+
+function recordCloneProofFailure(target: TopicWorktreeTarget, signature: string, proof: CheckoutProof): void {
+  failedCloneProofs.set(target.worktreePath, { signature, at: Date.now(), reason: proof.reason, path: proof.path });
+  if (proof.path !== undefined) {
+    log.info('Worktree cleanup: keeping a clone for an ignored path the proof does not take', {
+      path: target.worktreePath,
+      reason: proof.reason,
+      file: proof.path,
+    });
+  }
 }
 
 /**
@@ -466,27 +482,34 @@ async function recordProofFailureOffThread(target: TopicWorktreeTarget, proofs: 
     path: target.worktreePath,
     inheritedTags: readCheckoutInheritedTags(checkoutInheritedTagsPath(target.worktreePath), target.worktreePath),
   });
-  if (proof && !proof.ok) {
-    failedCloneProofs.set(target.worktreePath, { signature, at: Date.now(), reason: proof.reason });
-  }
+  if (proof && !proof.ok) recordCloneProofFailure(target, signature, proof);
 }
 
 /**
  * The topic-clone proof, with `liveTopic`: plain `status` calls an ignored export, a `.env` or an edit behind an
  * index flag clean, and an open topic may still want them, so each of those refuses.
  */
-function cloneCheckoutProof(target: TopicWorktreeTarget): { ok: boolean; reason: string } {
+async function cloneCheckoutProof(target: TopicWorktreeTarget, proofs?: CheckoutProofs): Promise<CheckoutProof> {
   const signature = checkoutActivitySignature(target);
-  const reason = reusableProofFailure(target, signature);
-  if (reason !== null) return { ok: false, reason };
-  const proof = disposability.proveCheckoutDisposable({
-    path: target.worktreePath,
-    shape: target.shape,
-    inheritedTagsRecord: checkoutInheritedTagsPath(target.worktreePath),
-    liveTopic: true,
-  });
+  const reused = reusableProofFailure(target, signature);
+  if (reused !== null) return reused;
+  const inheritedTagsRecord = checkoutInheritedTagsPath(target.worktreePath);
+  const offThread = proofs
+    ? await proofs.prove({
+        path: target.worktreePath,
+        inheritedTags: readCheckoutInheritedTags(inheritedTagsRecord, target.worktreePath),
+      })
+    : null;
+  const proof =
+    offThread ??
+    disposability.proveCheckoutDisposable({
+      path: target.worktreePath,
+      shape: target.shape,
+      inheritedTagsRecord,
+      liveTopic: true,
+    });
   if (proof.ok) failedCloneProofs.delete(target.worktreePath);
-  else failedCloneProofs.set(target.worktreePath, { signature, at: Date.now(), reason: proof.reason });
+  else recordCloneProofFailure(target, signature, proof);
   return proof;
 }
 
@@ -517,7 +540,7 @@ export async function previewCloneCheckoutCleanup(dataDir: string = DATA_DIR): P
   for (const target of discover(dataDir, rows).targets.filter((entry) => entry.shape === 'clone')) {
     preview.examined += 1;
     const refused = cloneCheckoutRefusal(target, dataDir, liveness);
-    const proof = refused === null ? cloneCheckoutProof(target) : null;
+    const proof = refused === null ? await cloneCheckoutProof(target) : null;
     if (proof?.ok) {
       preview.collectable.push({ path: target.worktreePath, bytes: dirSizeBytes(target.worktreePath) });
     } else {
@@ -556,21 +579,26 @@ async function cleanupCloneCheckout(
     withHostRepositoryLock(
       target.workUnit.workgroupId,
       target.repo,
-      (): CloneCleanupDecision => {
+      async (): Promise<CloneCleanupDecision> => {
         const late = refusal();
         if (late) return { collected: false, reason: late };
-        const proof = cloneCheckoutProof(target);
+        const proof = await cloneCheckoutProof(target, proofs);
         if (!proof.ok) {
           if (checkoutIdleDays(target.worktreePath) >= STALE_WARNING_DAYS) {
-            log.warn('Worktree cleanup: preserving stale clone checkout', { ...context, reason: proof.reason });
+            log.warn('Worktree cleanup: preserving stale clone checkout', {
+              ...context,
+              reason: proof.reason,
+              file: proof.path,
+            });
           }
           return { collected: false, reason: proof.reason };
         }
-        const finalized = finalizeCloneCollection(
+        const finalized = await finalizeCloneCollection(
           { path: target.worktreePath },
           dataDir,
           'topic-checkout',
           checkoutInheritedTagsPath(target.worktreePath),
+          proofs,
         );
         if (!finalized.ok) return { collected: false, reason: finalized.reason ?? 'finalize-refused' };
         log.info('Worktree cleanup: trashed an idle clean pushed clone checkout', context);
@@ -736,10 +764,7 @@ function gcMode(): 'dry-run' | 'apply' {
  */
 export function proveCheckoutDisposable(
   checkout: Pick<TopicCheckout, 'path' | 'shape'> & { inheritedTagsRecord?: string | null; liveTopic?: boolean },
-): {
-  ok: boolean;
-  reason: string;
-} {
+): CheckoutProof {
   if (checkout.shape === 'clone') {
     // The record survives a quarantine rename, so the moved copy's re-proof still matches it.
     const inherited = checkout.inheritedTagsRecord
@@ -1122,40 +1147,6 @@ function processRootedIn(target: string, cwds: string[]): boolean {
     return true; // A path we cannot resolve is a path we cannot clear.
   }
   return cwds.some((cwd) => cwd === resolved || cwd.startsWith(`${resolved}${path.sep}`));
-}
-
-/**
- * 'is-mount-source': the target is or contains a running container's mount source; never removable.
- * 'inside-mount-source': it lives under one (every scratch clone in an active group does); the idle + git proof
- * and the quarantine recheck decide. 'clear': no overlap.
- */
-type MountRelation = 'is-mount-source' | 'inside-mount-source' | 'clear';
-
-function mountRelation(resolvedTarget: string, mounts: string[]): MountRelation {
-  let relation: MountRelation = 'clear';
-  for (const mount of mounts) {
-    let source = mount;
-    try {
-      source = fs.realpathSync(mount);
-    } catch {
-      // A mount source gone from the host still names the tree the container was given.
-    }
-    if (source === resolvedTarget || source.startsWith(`${resolvedTarget}${path.sep}`)) {
-      return 'is-mount-source';
-    }
-    if (resolvedTarget.startsWith(`${source}${path.sep}`)) relation = 'inside-mount-source';
-  }
-  return relation;
-}
-
-function relationToMounts(target: string, mounts: string[]): MountRelation {
-  let resolved: string;
-  try {
-    resolved = fs.realpathSync(target);
-  } catch {
-    return 'is-mount-source'; // A path we cannot resolve is a path we cannot clear.
-  }
-  return mountRelation(resolved, mounts);
 }
 
 function overlapsAny(target: string, mounts: string[]): boolean {
@@ -1728,12 +1719,13 @@ function restoreQuarantinedClone(originalPath: string, quarantinePath: string): 
  * Quarantine-then-verify removal for a scratch clone. The rename is atomic; anything written afterwards lands in
  * the quarantined copy, where re-running the same git proof sees it (dirty or unpushed).
  */
-function finalizeCloneCollection(
+async function finalizeCloneCollection(
   candidate: Pick<GcCandidate, 'path'>,
   dataDir: string,
   kind: 'scratch' | 'topic-checkout' = 'scratch',
   inheritedTagsRecord: string | null = null,
-): { ok: boolean; reason?: string } {
+  proofs?: CheckoutProofs,
+): Promise<{ ok: boolean; reason?: string }> {
   const resolvedOriginal = fs.realpathSync(candidate.path);
   const quarantineRoot = path.join(dataDir, '.gc-quarantine');
   const quarantinePath = path.join(quarantineRoot, `${path.basename(candidate.path)}-${Date.now()}`);
@@ -1777,12 +1769,21 @@ function finalizeCloneCollection(
     return restore('aborted-late-activity');
   }
   // Re-prove the moved copy, not the original path, against the same tag record: this catches writes in the gap.
-  const decision = disposability.proveCheckoutDisposable({
-    path: quarantinePath,
-    shape: 'clone',
-    inheritedTagsRecord,
-    liveTopic: kind === 'topic-checkout',
-  });
+  const offThread =
+    kind === 'topic-checkout' && proofs
+      ? await proofs.prove({
+          path: quarantinePath,
+          inheritedTags: inheritedTagsRecord ? readCheckoutInheritedTags(inheritedTagsRecord, quarantinePath) : null,
+        })
+      : null;
+  const decision =
+    offThread ??
+    disposability.proveCheckoutDisposable({
+      path: quarantinePath,
+      shape: 'clone',
+      inheritedTagsRecord,
+      liveTopic: kind === 'topic-checkout',
+    });
   if (!decision.ok) return restore(`aborted-${decision.reason}`);
 
   try {
@@ -2110,7 +2111,7 @@ export async function runStorageGcOnce(dataDir: string = DATA_DIR, groupsDir: st
             continue;
           }
           if (candidate.category === 'clone') {
-            const finalized = finalizeCloneCollection(candidate, dataDir);
+            const finalized = await finalizeCloneCollection(candidate, dataDir);
             if (!finalized.ok) {
               demote(candidate, finalized.reason!);
               continue;
@@ -2155,8 +2156,9 @@ export async function _discoveryStatsForTesting(dataDir: string = DATA_DIR): Pro
 export async function _cleanupOneForTesting(
   target: TopicWorktreeTarget,
   dataDir: string = DATA_DIR,
+  proofs?: CheckoutProofs,
 ): Promise<CloneCleanupDecision | undefined> {
-  return cleanupOne(target, dataDir);
+  return cleanupOne(target, dataDir, passLiveness(), proofs);
 }
 
 export function _hostPathForProcessCwdForTesting(mountinfoText: string, cwd: string): string | null {

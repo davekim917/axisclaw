@@ -24,6 +24,21 @@ function registerMcpOAuthSweepDuties(): void {
       }
     },
   });
+  // Its own duty, not the refresh pass's tail: a refresh duty stuck under an abandoned tick is skipped, this one is not.
+  registerSweepDuty({
+    name: SWEEP_DUTY_INVENTORY.FORK18,
+    phase: 'tick:housekeeping',
+    order: 28,
+    run: async () => {
+      try {
+        const { pageIntegrations } = await import('./alerts.js');
+        const { listMcpOAuthIntegrations } = await import('../../db/mcp-oauth-integrations.js');
+        await pageIntegrations(await listMcpOAuthIntegrations(), Date.now());
+      } catch (err) {
+        log.warn('MCP OAuth owner pages step failed', { err });
+      }
+    },
+  });
 }
 
 registerSweepDutySource('mcp-oauth', registerMcpOAuthSweepDuties);

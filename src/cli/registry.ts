@@ -43,6 +43,8 @@ export type CommandDef<TArgs = unknown, TData = unknown> = {
    * itself lives inside, so an agent must never be able to alter it.
    */
   hostOnly?: boolean;
+  /** Flags only the host may pass: a container caller naming any of them is refused, approval or not. */
+  hostOnlyArgs?: readonly string[];
   /**
    * Dotted guard-catalog action name (e.g. `roles.grant`,
    * `groups.config.add-mcp-server`). Set by registerResource from the

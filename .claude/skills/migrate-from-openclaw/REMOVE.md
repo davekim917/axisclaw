@@ -44,7 +44,7 @@ separate content-removal decision.
   `data/workgroups/<workgroup-id>/memory/`
 - Copied OpenClaw skills: directories you added under `container/skills/`
   (compare against the stock set before removing — do not delete
-  `onecli-gateway`, `welcome`, `self-customize`, `agent-browser`,
+  `onecli-gateway`, `welcome`, `agent-browser`,
   `slack-formatting`, or other shipped container skills).
 
 Per-group standing instructions live in `groups/<folder>/instructions.prepend.md`;

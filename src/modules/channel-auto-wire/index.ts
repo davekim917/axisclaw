@@ -17,6 +17,7 @@
  * folder ⇒ no auto-wire (upstream drop behavior).
  */
 import { getAgentGroupByFolder } from '../../db/agent-groups.js';
+import { isOwnerOnly, ownerOnlyChannel } from '../../owner-only.js';
 import { createMessagingGroupAgent, updateMessagingGroup, getMessagingGroupAgents } from '../../db/messaging-groups.js';
 import { insertOrAdopt } from '../../db/insert-or-adopt.js';
 import { log } from '../../log.js';
@@ -96,6 +97,14 @@ export const resolver: UnwiredChannelResolverFn = async (event, mg) => {
   const agentGroup = await getAgentGroupByFolder(folder);
   if (!agentGroup) {
     log.warn('channel-auto-wire: default agent folder not found, skipping', {
+      channelType: event.channelType,
+      folder,
+      messagingGroupId: mg.id,
+    });
+    return [];
+  }
+  if (ownerOnlyChannel(mg.channel_type) && (await isOwnerOnly(agentGroup.id))) {
+    log.warn('channel-auto-wire: default agent group is owner-only, skipping', {
       channelType: event.channelType,
       folder,
       messagingGroupId: mg.id,

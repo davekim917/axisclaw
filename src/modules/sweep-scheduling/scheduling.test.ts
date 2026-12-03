@@ -1,5 +1,5 @@
 /**
- * Scheduling + thread-close — S2-PR11 acceptance cases (F-11.1..F-11.4,
+ * Scheduling acceptance cases (F-11.1..F-11.3,
  * docs/specs/upstream-host-sweep-seam/plan.md §8), plus the family's slice of
  * `src/host-sweep.test.ts` moved here with its assertions unchanged.
  *
@@ -76,9 +76,6 @@ vi.mock('../../db/agent-groups.js', async (importOriginal) => {
 });
 
 const calls = vi.hoisted(() => ({
-  order: [] as string[],
-  kills: [] as Array<{ sessionId: string; reason: string }>,
-  archives: [] as string[],
   updates: [] as Array<{ id: string; patch: Record<string, unknown> }>,
   wakes: [] as string[],
   hostScripts: [] as unknown[][],
@@ -94,9 +91,6 @@ const calls = vi.hoisted(() => ({
   hostScriptFails: false,
   /** What the host-gated script runner reports as unrecorded; S5 must hand it to admission. */
   withheld: new Set<string>(),
-  /** F-11.4 only: hold `killContainer`'s `onExit` instead of firing it inline. */
-  deferKillExit: false,
-  killExit: undefined as undefined | (() => void),
 }));
 
 vi.mock('../../container-runner.js', async (importOriginal) => {
@@ -104,8 +98,6 @@ vi.mock('../../container-runner.js', async (importOriginal) => {
   return {
     ...real,
     isContainerRunning: () => calls.running,
-    // `containerOwnsOutbound` moved from host-sweep.ts into container-runner.ts
-    // (mailbox PR 4 round 8 — thread-close's finalizer is its second caller).
     // Composed from the MOCKED checks: spreading `...real` alone leaves the
     // real predicate reading live module state, so every guard in this suite's
     // duty graph would silently bypass this mock. Same composition
@@ -116,25 +108,6 @@ vi.mock('../../container-runner.js', async (importOriginal) => {
     wakeContainer: async (session: { id: string }) => {
       calls.wakes.push(session.id);
       return true;
-    },
-    killContainer: (sessionId: string, reason: string, onExit?: () => void) => {
-      calls.order.push('kill');
-      calls.kills.push({ sessionId, reason });
-      // DEFERRED: hold the callback so a case can assert the gap between the
-      // kill REQUEST and the container actually going. Firing it inline (the
-      // default, which every other case here wants) collapses that gap, and a
-      // regression that cleared saved work right after `killContainer` returned
-      // would produce the same event order as the correct code.
-      if (calls.deferKillExit) {
-        calls.killExit = onExit;
-        return;
-      }
-      // The process is provably gone once `onExit` fires — the container no
-      // longer owns outbound.db from this point on. Without this the guarded
-      // finalizer (mailbox seam round 8) reads the SAME `calls.running` it saw
-      // before the kill and never re-clears/archives after it.
-      calls.running = false;
-      onExit?.();
     },
   };
 });
@@ -148,20 +121,9 @@ vi.mock('../../db/sessions.js', async (importOriginal) => {
       calls.updates.push({ id, patch });
       return real.updateSession(id, patch as never);
     },
-    archiveSessionById: (id: string) => {
-      calls.order.push('archive');
-      calls.archives.push(id);
-      return real.archiveSessionById(id);
-    },
   };
 });
 
-/**
- * `withExistingMailboxSession` is how `thread-close.ts` reads the done-proposal
- * (round 3, 6f131298, moved the continuation force-clear off this inbound-keyed
- * funnel onto the outbound-keyed `withExistingNanoclawOutbound` below — see that
- * mock for what records `clear` in the order F-11.4 asserts).
- */
 vi.mock('../../session-manager.js', async (importOriginal) => {
   const real = await importOriginal<typeof import('../../session-manager.js')>();
   return {
@@ -176,7 +138,6 @@ vi.mock('../../session-manager.js', async (importOriginal) => {
       action: (mailbox: unknown) => T | Promise<T>,
     ): Promise<T | undefined> =>
       action({
-        readDoneProposal: () => null,
         hasOutbound: () => true,
         clearWorkContinuation: () => null,
         readContinuationPresence: () => null,
@@ -184,15 +145,6 @@ vi.mock('../../session-manager.js', async (importOriginal) => {
   };
 });
 
-/**
- * Round 3 (6f131298) moved `forceClearWorkContinuation` off the inbound-keyed
- * `withExistingMailboxSession` onto the outbound-keyed
- * `withExistingNanoclawOutbound`, and round 4 (c00708ba) made that funnel yield
- * a typed `NanoclawOutboundSession` — so the force-clear is now
- * `outbound.clearWorkContinuation()`, a METHOD on the yielded session rather
- * than a module-level export. The fake session below is what records `clear`
- * in the order F-11.4 asserts; nothing else reads it.
- */
 vi.mock('../mailbox/index.js', async (importOriginal) => {
   const real = await importOriginal<typeof import('../mailbox/index.js')>();
   return {
@@ -203,10 +155,6 @@ vi.mock('../mailbox/index.js', async (importOriginal) => {
       action: (outbound: unknown) => T | Promise<T>,
     ): Promise<T> =>
       action({
-        clearWorkContinuation: () => {
-          calls.order.push('clear');
-          return null;
-        },
         readContinuationPresence: () => null,
       }),
   };
@@ -216,8 +164,8 @@ vi.mock('../mailbox/index.js', async (importOriginal) => {
  * `runHostGatedTaskScripts` runs opted-in shell scripts — mocked outright, and
  * the tripwire above is what proves no real one ever ran.
  */
-vi.mock('../../dashboard/api/scheduled-shared.js', async (importOriginal) => {
-  const real = await importOriginal<typeof import('../../dashboard/api/scheduled-shared.js')>();
+vi.mock('../scheduling/scheduled-shared.js', async (importOriginal) => {
+  const real = await importOriginal<typeof import('../scheduling/scheduled-shared.js')>();
   return {
     ...real,
     // Real predicate, real central DB — plus a seam at the exact point S19 is
@@ -265,7 +213,6 @@ vi.mock('../orchestrator-dispatch/db/tasks.js', async (importOriginal) => {
   return { ...real, getOrphanedTasks: () => [] };
 });
 
-import { CLOSE_CONFIRM_WINDOW_MS } from '../../dashboard/thread-close.js';
 import { closeDb, createAgentGroup, getRawDb, initMigratedTestDb } from '../../db/index.js';
 import { openInboundDb } from '../mailbox/openers.js';
 import { ensureSchema } from '../mailbox/schema.js';
@@ -275,9 +222,8 @@ import { admitDueRow } from '../mailbox/ops/admission.js';
 import { insertDeferredMessageWithContextIfNew } from '../mailbox/ops/ingress.js';
 import { insertTaskRow } from '../scheduling/db.js';
 import { scriptBackoffMinutes } from '../scheduling/recurrence.js';
-import { log } from '../../log.js';
 import { _prepareDueWakeForTesting, shouldCloseTaskSession } from './index.js';
-// Importing the module registers T8/S5/S18/S19 as a duty source, which is what
+// Importing the module registers S5/S18/S19 as a duty source, which is what
 // every case below drives through.
 import './index.js';
 // PR 14 integration: the session:tail chain case also pins S17, which moved
@@ -444,9 +390,6 @@ beforeEach(async () => {
     agent_provider: null,
     created_at: new Date().toISOString(),
   });
-  calls.order = [];
-  calls.kills = [];
-  calls.archives = [];
   calls.updates = [];
   calls.wakes = [];
   calls.hostScripts = [];
@@ -459,8 +402,6 @@ beforeEach(async () => {
   calls.admitImpl = null;
   calls.hostScriptFails = false;
   calls.withheld = new Set(['task-unrecorded']);
-  calls.deferKillExit = false;
-  calls.killExit = undefined;
   spawns.length = 0;
 });
 
@@ -479,7 +420,7 @@ afterAll(() => {
 
 // ─── F-11.1 ──────────────────────────────────────────────────────────────────
 
-describe('S2-PR11 scheduling + thread-close', () => {
+describe('S2-PR11 scheduling', () => {
   it('recurrence re-arms the next pending row and clears the predecessor in one transaction', async () => {
     const db = freshInbound();
     insertTaskRow(db, {
@@ -652,92 +593,6 @@ describe('S2-PR11 scheduling + thread-close', () => {
 
   // ─── F-11.4 ────────────────────────────────────────────────────────────────
 
-  it('thread-close advance stops the container, then clears saved work and archives, in that order', async () => {
-    const thread = 'slack:C1:1.1';
-    getRawDb()
-      .prepare(
-        `INSERT INTO sessions (id, agent_group_id, messaging_group_id, thread_id, status, container_status,
-                               last_active, created_at)
-         VALUES ('s1', 'ag-test', NULL, ?, 'active', 'stopped', ?, ?)`,
-      )
-      .run(thread, new Date().toISOString(), new Date().toISOString());
-    getRawDb()
-      .prepare(
-        `INSERT INTO thread_closures (thread_id, requested_by, requested_at, reason, agent_proposed, session_ids, state)
-         VALUES (?, 'admin', ?, NULL, 0, '["s1"]', 'awaiting_confirmation')`,
-      )
-      .run(thread, new Date(Date.now() - CLOSE_CONFIRM_WINDOW_MS - 1_000).toISOString());
-    calls.running = true;
-    // Hold the exit callback: the gap between "the kill was requested" and "the
-    // container is actually gone" is where a regression would write, and firing
-    // `onExit` inline collapses it (Codex delta).
-    calls.deferKillExit = true;
-
-    await duty(SWEEP_DUTY_INVENTORY.T8).run(makeCtx());
-
-    // The kill has been REQUESTED and nothing else has happened. `outbound.db`
-    // still has its one writer, so a clear here would be the defect.
-    expect(calls.order, 'saved work was touched before the container went').toEqual(['kill']);
-
-    // The child closes: ownership drops, then the callback runs.
-    expect(calls.killExit, 'the close path was never handed a finalizer').toBeDefined();
-    calls.running = false;
-    calls.order.push('exit');
-    calls.killExit!();
-    // The finalizer's work floats off the callback and nothing here returns a
-    // promise to await, so wait for its last observable effect — the archive —
-    // bounded, so a finalizer that never runs fails an assertion below rather
-    // than hanging.
-    for (let i = 0; i < 200 && !calls.order.includes('archive'); i++) {
-      await new Promise((resolve) => setImmediate(resolve));
-    }
-
-    // Mirrors src/dashboard/thread-close.test.ts's "kills first, then clears
-    // once the process is gone, then archives" (the `recordingDeps()` default:
-    // a container running throughout, no wake race). Mailbox seam round 6-8
-    // inverted this ordering from the pre-guard shape (clear, then kill only
-    // if still running, then clear+archive in onExit): outbound.db has one
-    // writer, so the host may not clear it while a container still owns it —
-    // kill first, then clear once `onExit` proves the process is gone, then
-    // archive. This case drives that ordering against a REAL gap: the mock holds
-    // `onExit` (`deferKillExit`), the case asserts nothing happened while the
-    // container still owned outbound.db, and only then drops ownership and
-    // fires the callback itself.
-    //
-    // Kill requested, container gone, THEN clear, then archive — with 'exit'
-    // recorded by this case, so the ordering is asserted against a real gap
-    // rather than against a callback the recorder fired for itself.
-    expect(calls.order).toEqual(['kill', 'exit', 'clear', 'archive']);
-    expect(
-      calls.order.filter((step) => step === 'clear'),
-      'more than one clear — one of them ran before the exit',
-    ).toEqual(['clear']);
-    expect(calls.kills).toEqual([{ sessionId: 's1', reason: `thread close ${thread}` }]);
-    expect(calls.archives).toEqual(['s1']);
-
-    // …and the closure is still `finalizing`, which is the documented outcome
-    // of a REAL deferred exit and the half the old inline-callback fixture hid.
-    // `advanceThreadClosures` marks a closure closed only when its sessions are
-    // already archived by the time its loop ends, and the archive happens
-    // inside `onExit` — which the real `killContainer` fires on a later tick.
-    // Its own comment says so: "a session stopping right now is still open and
-    // this closure simply advances on the next tick".
-    expect(
-      (getRawDb().prepare(`SELECT state FROM thread_closures WHERE thread_id = ?`).get(thread) as { state: string })
-        .state,
-    ).toBe('finalizing');
-
-    // The next tick: the session is archived now, so the duty skips it and
-    // closes the row. No second kill — `calls.kills` above is still the one.
-    await duty(SWEEP_DUTY_INVENTORY.T8).run(makeCtx());
-
-    expect(calls.kills).toHaveLength(1);
-    expect(
-      (getRawDb().prepare(`SELECT state FROM thread_closures WHERE thread_id = ?`).get(thread) as { state: string })
-        .state,
-    ).toBe('closed');
-  });
-
   // ─── Registered-duty wrappers (family-case rule, plan §8) ──────────────────
 
   it('the registered due-admission duty hands the window session to the host-gated scripts and the admission seam', async () => {
@@ -785,16 +640,6 @@ describe('S2-PR11 scheduling + thread-close', () => {
     await expect(duty(SWEEP_DUTY_INVENTORY.S5).run(makeCtx({ mailbox: sessionFor(db) }))).rejects.toThrow(
       /host-gated script blew up/,
     );
-  });
-
-  it('the registered thread-close duty swallows an advance failure with its preserved warning', async () => {
-    const warn = vi.spyOn(log, 'warn').mockImplementation(() => undefined);
-    const boom = new Error('thread-close exploded');
-    const threadClose = await import('../../dashboard/thread-close.js');
-    vi.spyOn(threadClose, 'advanceThreadClosures').mockRejectedValue(boom);
-
-    await expect(duty(SWEEP_DUTY_INVENTORY.T8).run(makeCtx())).resolves.toBeUndefined();
-    expect(warn).toHaveBeenCalledWith('thread-close sweep step failed', { err: boom });
   });
 
   it('the registered spent-task GC duty leaves a non-task session alone', async () => {

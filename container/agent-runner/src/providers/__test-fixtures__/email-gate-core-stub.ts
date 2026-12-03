@@ -25,11 +25,23 @@ export const stubDraftCheck: { answer: string | null; throws: boolean; calls: un
 
 export function evaluateEmailSend(
   command: string,
-  env: { isScheduledTask: boolean },
-): { action: 'allow' | 'gate'; label?: string; summary?: string; deny?: string; pureSend?: boolean; draft?: unknown } {
+  env: { isScheduledTask: boolean; cwd?: string },
+): {
+  action: 'allow' | 'gate';
+  label?: string;
+  summary?: string;
+  deny?: string;
+  pureSend?: boolean;
+  fullSummary?: string;
+  wholeEmail?: string;
+  draft?: unknown;
+} {
   if (env.isScheduledTask) return { action: 'allow' };
   const card = { action: 'gate' as const, label: 'STUB-CORE email label', summary: 'STUB-CORE email summary' };
   if (command.includes('STUB_PURE_SEND')) return { ...card, pureSend: true };
+  if (command.includes('STUB_FULL_SUMMARY')) return { ...card, fullSummary: 'STUB-CORE whole email' };
+  if (command.includes('STUB_WHOLE_EMAIL')) return { ...card, wholeEmail: 'STUB-CORE email exactly as sent' };
+  if (command.includes('STUB_SHOW_CWD')) return { ...card, deny: `STUB-CORE cwd ${env.cwd ?? 'unknown'}` };
   if (command.includes('STUB_BUNDLE')) return { ...card, deny: 'STUB-CORE run the send alone' };
   if (command.includes('STUB_DRAFT_SEND')) return { ...card, draft: STUB_DRAFT_BINDING };
   if (command.includes('STUB_EMAIL_GATE')) {

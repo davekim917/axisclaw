@@ -14,9 +14,21 @@ export interface ProviderHealthState {
   failureReason: string | null;
 }
 
-/** Persist low-frequency provider health transitions for host diagnostics. */
+/**
+ * Persist low-frequency provider health transitions for host diagnostics. A `failed` transition also records the
+ * outbound watermark at the failure, which the host stamps on its heal note so a later stop can end it.
+ */
 export function setProviderHealthState(state: ProviderHealthState, outbound: Database = getOutboundDb()): void {
   const now = new Date().toISOString();
+  if (state.status === 'failed') {
+    outbound
+      .prepare(
+        `INSERT INTO session_state (key, value, updated_at)
+         VALUES ('provider_failed_through_seq', (SELECT CAST(COALESCE(MAX(seq), 0) AS TEXT) FROM messages_out), ?)
+         ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at`,
+      )
+      .run(now);
+  }
   outbound
     .prepare(
       `INSERT INTO container_state (
@@ -41,6 +53,15 @@ export function setProviderHealthState(state: ProviderHealthState, outbound: Dat
       state.failureReason,
       now,
     );
+}
+
+/** A person's stop ends the failed work too: the host's self-heal must not restart it. */
+export function clearFailedProviderHealth(outbound: Database = getOutboundDb()): void {
+  outbound
+    .prepare(
+      "UPDATE container_state SET provider_status = 'idle', provider_failure_reason = NULL WHERE id = 1 AND provider_status = 'failed'",
+    )
+    .run();
 }
 
 export function clearProviderHealthState(outbound: Database = getOutboundDb()): void {

@@ -10,8 +10,8 @@ description: >-
 # stream-fixes
 
 Number each fix in the order it arrives (1, 2, 3…) so anyone in the thread can refer to it,
-hand it to a background sub-agent (or do it yourself if it is tiny), answer in a line, and take
-the next one. These rules exist because sub-agents share one checkout and one running app:
+answer in a line, and take the next one. These rules exist because sub-agents share one checkout
+and one running app:
 
 1. **One checkout, one branch, one running app.** `create_worktree` once, with a branch such as
    `stream-fixes/<area>-<YYYY-MM-DD>`. Start and share the app from it as the live-preview

@@ -43,10 +43,16 @@ import {
   pruneIdleSessionArtifacts,
   readReclaimJournal,
   resolveStorageAdmissionPolicy,
+  SESSION_RECLAIM_JOURNAL_FILENAME,
   type DockerImageInventory,
+  type SessionArchiveSkipReason,
   type StorageReport,
 } from './storage-manager.js';
-import { acquireStorageActivityLease, tryRunWithStorageCleanupClaim } from './storage-activity.js';
+import {
+  acquireStorageActivityLease,
+  plantStorageActivityMarker,
+  tryRunWithStorageCleanupClaim,
+} from './storage-activity.js';
 import {
   _resetDependencyCacheForTesting,
   dependencyKey,
@@ -61,7 +67,7 @@ import { CONTAINER_IMAGE, CONTAINER_IMAGE_BASE, CONTAINER_INSTALL_LABEL, INSTALL
 import { CONTAINER_RUNTIME_BIN } from './container-runtime.js';
 import { resolveRepositoryWorkUnit } from './repository-workspaces.js';
 import { log } from './log.js';
-import { sessionContextPathFor } from './session-manager.js';
+import { sessionContextPathFor, sessionHostStateDirFor } from './session-manager.js';
 import { writeInstallStamp } from './test-install-stamp.js';
 
 // The rescue round-trip suite needs a REAL tar/zstd. `vi.mock('child_process')`
@@ -676,6 +682,71 @@ describe('storage-manager session archive-then-reclaim', () => {
     expect(action?.status).toBe('applied');
     expect(fs.existsSync(dir)).toBe(false);
   });
+
+  it.skipIf(process.getuid?.() === 0).each([
+    { status: 'active', journaled: false, locked: 'stub', mode: 0o555, label: '0555' },
+    { status: 'closed', journaled: true, locked: 'stub', mode: 0o555, label: '0555' },
+    { status: 'active', journaled: false, locked: 'stub', mode: 0o300, label: '0300' },
+    { status: 'active', journaled: false, locked: 'group', mode: 0o555, label: '0555' },
+  ] as const)(
+    'refuses a $status session when the $locked dir is mode $label and holds entries',
+    ({ status, journaled, locked, mode }) => {
+      const dir = makeIdleSession('sess-stub', 31 * DAY);
+      const stub = path.join(dir, 'wg-alpha');
+      fs.mkdirSync(stub);
+      fs.writeFileSync(path.join(stub, 'CLAUDE.local.md'), 'mount stub');
+      const lockedDir = locked === 'stub' ? stub : path.dirname(dir);
+      const db = installCentralDb([{ id: 'sess-stub', status, last_active: iso(31 * DAY) }]);
+      const rescuesDir = path.join(tmpRoot, 'session-rescues');
+      const journalPath = path.join(rescuesDir, SESSION_RECLAIM_JOURNAL_FILENAME);
+      if (journaled) {
+        fs.mkdirSync(rescuesDir, { recursive: true });
+        fs.writeFileSync(
+          journalPath,
+          `${JSON.stringify({ ts: iso(2 * DAY), session_id: 'sess-stub', agent_group_id: 'ag-1', prior_status: 'active', rescue_path: path.join(rescuesDir, 'ag-1__sess-stub-earlier.tar.zst') })}\n`,
+        );
+      }
+      const journalBefore = fs.existsSync(journalPath) ? fs.readFileSync(journalPath, 'utf8') : null;
+      fs.chmodSync(lockedDir, mode);
+      try {
+        const report = runApply();
+
+        expect(report.actions.find((a) => a.kind === 'archive-session')).toMatchObject({
+          status: 'skipped',
+          skipReason: 'unremovable',
+        });
+        expect(report.sessionReclaim?.skipped.unremovable).toBe(1);
+        expect(report.sessionReclaim?.failed).toBe(0);
+        expect(mockExecFileSync.mock.calls.some((c) => c[0] === 'tar')).toBe(false);
+        expect(fs.existsSync(journalPath) ? fs.readFileSync(journalPath, 'utf8') : null).toBe(journalBefore);
+        expect(sessionStatus(db, 'sess-stub')).toBe(status);
+        expect(vi.mocked(log.warn)).toHaveBeenCalledWith(
+          expect.stringContaining('archive refused'),
+          expect.objectContaining({ sessionId: 'sess-stub', path: lockedDir }),
+        );
+      } finally {
+        fs.chmodSync(lockedDir, 0o755);
+      }
+      expect(fs.readFileSync(path.join(stub, 'CLAUDE.local.md'), 'utf8')).toBe('mount stub');
+      expect(fs.readFileSync(path.join(dir, 'notes.md'), 'utf8')).toBe('human work');
+      expect(fs.existsSync(path.join(dir, 'inbound.db'))).toBe(true);
+    },
+  );
+
+  it.skipIf(process.getuid?.() === 0)('archives a session holding an empty read-only directory', () => {
+    const dir = makeIdleSession('sess-empty-mount', 31 * DAY);
+    fs.mkdirSync(path.join(dir, 'wg-alpha'));
+    fs.chmodSync(path.join(dir, 'wg-alpha'), 0o555);
+    const db = installCentralDb([{ id: 'sess-empty-mount', status: 'active', last_active: iso(31 * DAY) }]);
+
+    const report = runApply();
+
+    expect(report.actions.find((a) => a.kind === 'archive-session')?.status).toBe('applied');
+    expect(report.sessionReclaim?.skipped.unremovable).toBe(0);
+    expect(sessionStatus(db, 'sess-empty-mount')).toBe('closed');
+    expect(readReclaimJournal(path.join(tmpRoot, 'session-rescues')).has('sess-empty-mount')).toBe(true);
+    expect(fs.existsSync(dir)).toBe(false);
+  });
 });
 
 // T5 (SR5) — the two blocker gaps the reaper plan closes, plus the literal
@@ -893,10 +964,12 @@ describe('storage-manager session archival lifecycle', () => {
       })}\n`,
     );
     db.prepare("UPDATE sessions SET status = 'archiving' WHERE id = 'sess-old'").run();
+    fs.mkdirSync(sessionHostStateDirFor(dir), { recursive: true });
 
     expect(await finishInterruptedSessionArchivals(sessionsRoot)).toMatchObject({ released: 0, finished: 1 });
     expect(sessionStatus(db, 'sess-old')).toBe('closed');
     expect(fs.existsSync(dir)).toBe(false);
+    expect(fs.existsSync(sessionHostStateDirFor(dir))).toBe(false);
 
     // Idempotent: a second startup finds nothing left to do.
     expect(await finishInterruptedSessionArchivals(sessionsRoot)).toMatchObject({ released: 0, finished: 0 });
@@ -909,9 +982,11 @@ describe('storage-manager session archival lifecycle', () => {
     const tempPath = path.join(rescuesDir, 'ag-1__sess-old-2026-06-30T00-00-00-000Z.tar.zst.tmp');
     fs.writeFileSync(tempPath, 'half-written');
     db.prepare("UPDATE sessions SET status = 'archiving' WHERE id = 'sess-old'").run();
+    fs.mkdirSync(sessionHostStateDirFor(dir), { recursive: true });
 
     expect(await finishInterruptedSessionArchivals(sessionsRoot)).toMatchObject({ released: 1, finished: 0 });
     expect(sessionStatus(db, 'sess-old')).toBe('active');
+    expect(fs.existsSync(sessionHostStateDirFor(dir))).toBe(true);
     expect(fs.existsSync(dir)).toBe(true);
     expect(fs.existsSync(tempPath)).toBe(false);
   });
@@ -1013,21 +1088,55 @@ describe('storage-manager session archival lifecycle', () => {
     expect(fs.existsSync(dir)).toBe(false);
   });
 
-  it('reclaiming a session also removes its runner context file', () => {
+  it('reclaiming a session also removes its runner context file and host-owned state dir', () => {
     const dir = seedOne();
-    // The context file is a SIBLING of the session directory, so removing the
-    // directory does not take it. Without an explicit removal every reclaimed
-    // session leaks one, and destroySessionMailbox has no caller yet.
+    // Both are SIBLINGS of the session directory, so removing the directory
+    // does not take them. Without an explicit removal every reclaimed session
+    // leaks them, and destroySessionMailbox has no caller yet.
     const contextFile = sessionContextPathFor(dir);
     fs.mkdirSync(path.dirname(contextFile), { recursive: true });
     fs.writeFileSync(contextFile, JSON.stringify({ agentGroupId: 'ag-1', sessionId: 'sess-old', mailbox: null }));
-    expect(fs.existsSync(contextFile)).toBe(true);
+    const stateFile = path.join(sessionHostStateDirFor(dir), 'agy-config', 'projects', 'p.json');
+    fs.mkdirSync(path.dirname(stateFile), { recursive: true });
+    fs.writeFileSync(stateFile, '{}');
+    const neighbourState = sessionHostStateDirFor(path.join(path.dirname(dir), 'sess-other'));
+    fs.mkdirSync(neighbourState, { recursive: true });
 
     const report = runApply();
 
     expect(report.actions.find((a) => a.kind === 'archive-session')?.status).toBe('applied');
     expect(fs.existsSync(dir)).toBe(false);
     expect(fs.existsSync(contextFile)).toBe(false);
+    expect(fs.existsSync(sessionHostStateDirFor(dir))).toBe(false);
+    expect(fs.existsSync(neighbourState)).toBe(true);
+  });
+
+  it('never claims the row and keeps the session dir when the state-dir lookup throws', () => {
+    const dir = seedOne();
+    const db = centralDbMock.current!.db;
+    const hostState = sessionHostStateDirFor(dir);
+    const realLstat = fs.lstatSync;
+    const statusAtLookup: Array<string | undefined> = [];
+    const lstatSpy = vi.spyOn(fs, 'lstatSync').mockImplementation(((target: fs.PathLike, options?: unknown) => {
+      if (target === hostState) {
+        statusAtLookup.push(sessionStatus(db, 'sess-old'));
+        throw Object.assign(new Error('EACCES: permission denied'), { code: 'EACCES' });
+      }
+      return (realLstat as (p: fs.PathLike, o?: unknown) => fs.Stats)(target, options);
+    }) as typeof fs.lstatSync);
+
+    let report;
+    try {
+      report = runApply();
+    } finally {
+      lstatSpy.mockRestore();
+    }
+
+    expect(report.actions.find((a) => a.kind === 'archive-session')?.status).toBe('failed');
+    expect(statusAtLookup).toEqual(['active']);
+    expect(sessionStatus(db, 'sess-old')).toBe('active');
+    expect(fs.existsSync(path.join(dir, 'inbound.db'))).toBe(true);
+    expect(readReclaimJournal(rescuesDir).has('sess-old')).toBe(false);
   });
 
   it('closes an archiving row whose triple a newer session already claimed', async () => {
@@ -1283,6 +1392,123 @@ describe('storage-manager session reclaim budget and selection', () => {
       policy: { filesystemPath: tmpRoot, idleArtifactMs: 1 * DAY, worktreeReclaimMs: 30 * DAY },
     });
     expect(archivedIds(later)).toEqual(ids.slice(50, 100).sort());
+  }, 60_000);
+
+  function passAt(at: number, options: { force?: boolean } = {}) {
+    return getStorageReport({
+      mode: 'apply',
+      now: at,
+      sessionsRoot,
+      threadsRoot: path.join(tmpRoot, 'no-threads'),
+      includeDocker: false,
+      ...options,
+      policy: { filesystemPath: tmpRoot, idleArtifactMs: 1 * DAY, worktreeReclaimMs: 30 * DAY },
+    });
+  }
+
+  it.each<[string, (oldest: string) => void]>([
+    [
+      'an activity marker that never clears',
+      (oldest) => void plantStorageActivityMarker(path.join(sessionsRoot, 'ag-1', oldest), 'leaked-handle'),
+    ],
+    [
+      'an archive that fails every time',
+      (oldest) =>
+        mockExecFileSync.mockImplementation((cmd: string, cmdArgs?: unknown) => {
+          const argv = (cmdArgs ?? []) as string[];
+          if (cmd === 'tar' && argv.includes('-cf') && argv.includes(oldest)) throw new Error('tar: write error');
+          return tarAwareExecFileSync(cmd, cmdArgs);
+        }),
+    ],
+  ])(
+    'a permanently refused oldest session (%s) does not hold the queue',
+    (_label, refuseOldest) => {
+      vi.stubEnv('NANOCLAW_SESSION_RECLAIM_PER_TICK', '1');
+      const ids = seedAgedSessions(3, 150);
+      refuseOldest(ids[0]!);
+
+      expect(archivedIds(passAt(now))).toEqual([]);
+      expect(archivedIds(passAt(now + 61 * 60 * 1000))).toEqual([ids[1]]);
+      expect(archivedIds(passAt(now + 122 * 60 * 1000))).toEqual([ids[2]]);
+    },
+    60_000,
+  );
+
+  it('gives a refused archive its budget back to the open epoch', () => {
+    vi.stubEnv('NANOCLAW_SESSION_RECLAIM_PER_TICK', '1');
+    const ids = seedAgedSessions(3, 150);
+    plantStorageActivityMarker(path.join(sessionsRoot, 'ag-1', ids[0]!), 'leaked-handle');
+
+    expect(archivedIds(passAt(now))).toEqual([]);
+    expect(archivedIds(passAt(now + 60_000, { force: true }))).toEqual([ids[1]]);
+  }, 60_000);
+
+  it('keeps refused aged sessions from handing their slots to overflow beyond the cap deficit', () => {
+    vi.stubEnv('NANOCLAW_SESSION_RECLAIM_PER_TICK', '2');
+    const seeds: CentralSessionSeed[] = [];
+    for (const [id, idleDays] of [
+      ['sess-aged-a', 150],
+      ['sess-aged-b', 149],
+      ['sess-young-a', 3],
+      ['sess-young-b', 2],
+    ] as const) {
+      makeSessionDir(sessionsRoot, 'ag-1', id, now - idleDays * DAY);
+      seeds.push({ id, status: 'active', last_active: new Date(now - idleDays * DAY).toISOString() });
+    }
+    installCentralDb(seeds);
+    for (const id of ['sess-aged-a', 'sess-aged-b']) {
+      plantStorageActivityMarker(path.join(sessionsRoot, 'ag-1', id), 'leaked-handle');
+    }
+    const capped = (at: number) =>
+      getStorageReport({
+        mode: 'apply',
+        now: at,
+        sessionsRoot,
+        threadsRoot: path.join(tmpRoot, 'no-threads'),
+        includeDocker: false,
+        policy: { filesystemPath: tmpRoot, idleArtifactMs: 1 * DAY, worktreeReclaimMs: 30 * DAY, sessionActiveCap: 3 },
+      });
+
+    expect(archivedIds(capped(now))).toEqual([]);
+    expect(archivedIds(capped(now + 61 * 60 * 1000))).toEqual(['sess-young-a']);
+  }, 60_000);
+
+  it('keeps the budget slot of a reclaim that removed its dir before a later step threw', () => {
+    vi.stubEnv('NANOCLAW_SESSION_RECLAIM_PER_TICK', '1');
+    const ids = seedAgedSessions(2, 150);
+    fs.mkdirSync(path.join(sessionContextPathFor(path.join(sessionsRoot, 'ag-1', ids[0]!)), 'blocker'), {
+      recursive: true,
+    });
+
+    const first = passAt(now);
+    expect(first.actions.find((a) => a.kind === 'archive-session')?.status).toBe('failed');
+    expect(fs.existsSync(path.join(sessionsRoot, 'ag-1', ids[0]!))).toBe(false);
+    expect(archivedIds(passAt(now + 60_000, { force: true }))).toEqual([]);
+  }, 60_000);
+
+  it('rotates a refused overflow session out of the cap deficit', () => {
+    const seeds: CentralSessionSeed[] = [];
+    for (const [id, idleDays] of [
+      ['sess-young-a', 3],
+      ['sess-young-b', 2],
+    ] as const) {
+      makeSessionDir(sessionsRoot, 'ag-1', id, now - idleDays * DAY);
+      seeds.push({ id, status: 'active', last_active: new Date(now - idleDays * DAY).toISOString() });
+    }
+    installCentralDb(seeds);
+    plantStorageActivityMarker(path.join(sessionsRoot, 'ag-1', 'sess-young-a'), 'leaked-handle');
+    const capped = (at: number) =>
+      getStorageReport({
+        mode: 'apply',
+        now: at,
+        sessionsRoot,
+        threadsRoot: path.join(tmpRoot, 'no-threads'),
+        includeDocker: false,
+        policy: { filesystemPath: tmpRoot, idleArtifactMs: 1 * DAY, worktreeReclaimMs: 30 * DAY, sessionActiveCap: 1 },
+      });
+
+    expect(archivedIds(capped(now))).toEqual([]);
+    expect(archivedIds(capped(now + 61 * 60 * 1000))).toEqual(['sess-young-b']);
   }, 60_000);
 
   it('uses the session-specific reclaim knob without moving thread worktrees', () => {
@@ -2640,6 +2866,243 @@ describe('storage-manager reclaim throughput', () => {
     expect(archivedIds(runApply())).toEqual(['sess-0', 'sess-1', 'sess-2']);
   }, 30_000);
 
+  it('starts the archiving bound when archiving starts, not when collection starts', () => {
+    for (let i = 0; i < 3; i++) seedSession(`sess-${i}`, { inbound: now - 40 * DAY, outbound: now - 40 * DAY });
+    installCentralDb(
+      [0, 1, 2].map((i) => ({
+        id: `sess-${i}`,
+        status: 'active',
+        last_active: new Date(now - 40 * DAY).toISOString(),
+      })),
+    );
+    fs.mkdirSync(path.join(tmpRoot, 'v2-topics'), { recursive: true });
+    const maxMs = 120_000;
+    let clock = Date.now();
+    const clockSpy = vi.spyOn(Date, 'now').mockImplementation(() => clock);
+    let topicWalks = 0;
+    try {
+      const report = getStorageReport({
+        mode: 'apply',
+        now,
+        sessionsRoot,
+        threadsRoot: path.join(tmpRoot, 'no-threads'),
+        includeDocker: false,
+        runningContainerMounts: () => {
+          topicWalks += 1;
+          clock += maxMs + 64_000;
+          return [];
+        },
+        policy: {
+          filesystemPath: tmpRoot,
+          idleArtifactMs: 1 * DAY,
+          worktreeReclaimMs: 30 * DAY,
+          sessionReclaimMs: 14 * DAY,
+          sessionReclaimMaxMs: maxMs,
+          regenerableSweepMs: 2 * DAY,
+        },
+      });
+
+      expect(topicWalks).toBe(1);
+      expect(archivedIds(report)).toEqual(['sess-0', 'sess-1', 'sess-2']);
+    } finally {
+      clockSpy.mockRestore();
+    }
+  }, 30_000);
+
+  function seedIdleSessions(count: number): void {
+    const seeds: CentralSessionSeed[] = [];
+    for (let i = 0; i < count; i++) {
+      const idleMs = now - (42 - i) * DAY;
+      seedSession(`sess-${i}`, { inbound: idleMs, outbound: idleMs });
+      seeds.push({ id: `sess-${i}`, status: 'active', last_active: new Date(idleMs).toISOString() });
+    }
+    installCentralDb(seeds);
+  }
+
+  const NO_SKIPS: Record<SessionArchiveSkipReason, number> = {
+    deadline: 0,
+    'cleanup-claim-held': 0,
+    'container-running': 0,
+    'open-work': 0,
+    'activity-changed': 0,
+    'row-claim-lost': 0,
+    'row-changed-after-archive': 0,
+    unremovable: 0,
+  };
+
+  it('caps archiving time from the first archive and puts why the rest waited on the completion line', () => {
+    seedIdleSessions(3);
+    const maxMs = 120_000;
+    let clock = Date.now();
+    const clockSpy = vi.spyOn(Date, 'now').mockImplementation(() => clock);
+    mockExecFileSync.mockImplementation((cmd: string, cmdArgs?: unknown) => {
+      if (cmd === 'tar' && (cmdArgs as string[]).includes('-cf')) clock += maxMs;
+      return tarAwareExecFileSync(cmd, cmdArgs);
+    });
+    try {
+      const report = runApply({ sessionReclaimMaxMs: maxMs });
+
+      expect(archivedIds(report)).toEqual(['sess-0']);
+      expect(
+        report.actions.filter((a) => a.kind === 'archive-session' && a.status === 'skipped').map((a) => a.skipReason),
+      ).toEqual(['deadline', 'deadline']);
+      const journalTs = readReclaimJournal(path.join(tmpRoot, 'session-rescues')).get('sess-0')!.ts;
+      const line = vi
+        .mocked(log.info)
+        .mock.calls.find(([message]) => message === 'storage-manager: maintenance complete')?.[1] as Record<
+        string,
+        unknown
+      >;
+      expect(line.sessionReclaim).toEqual({
+        eligible: 3,
+        selected: 3,
+        archived: 1,
+        failed: 0,
+        skipped: { ...NO_SKIPS, deadline: 2 },
+        oldestEligibleSince: new Date(now - 28 * DAY).toISOString(),
+        lastArchivedAt: journalTs,
+      });
+      expect(line.collectionMs).toBe(0);
+      expect(line.applyMs).toBe(maxMs);
+    } finally {
+      clockSpy.mockRestore();
+    }
+  }, 30_000);
+
+  it('runs archives in queue order, so a slow refused session goes after the rest next pass', () => {
+    seedIdleSessions(4);
+    const maxMs = 120_000;
+    let clock = Date.now();
+    const clockSpy = vi.spyOn(Date, 'now').mockImplementation(() => clock);
+    mockExecFileSync.mockImplementation((cmd: string, cmdArgs?: unknown) => {
+      const argv = (cmdArgs ?? []) as string[];
+      if (cmd === 'tar' && argv.includes('-cf') && argv.includes('sess-0')) {
+        clock += maxMs;
+        throw new Error('tar: write error');
+      }
+      return tarAwareExecFileSync(cmd, cmdArgs);
+    });
+    const pass = (at: number) =>
+      getStorageReport({
+        mode: 'apply',
+        now: at,
+        sessionsRoot,
+        threadsRoot: path.join(tmpRoot, 'no-threads'),
+        includeDocker: false,
+        policy: {
+          filesystemPath: tmpRoot,
+          idleArtifactMs: 1 * DAY,
+          worktreeReclaimMs: 30 * DAY,
+          sessionReclaimMs: 14 * DAY,
+          sessionReclaimMaxMs: maxMs,
+        },
+      });
+    try {
+      const first = pass(now);
+      expect(archivedIds(first)).toEqual([]);
+      expect(first.sessionReclaim?.skipped.deadline).toBe(3);
+
+      expect(archivedIds(pass(now + 61 * 60 * 1000))).toEqual(['sess-1', 'sess-2', 'sess-3']);
+    } finally {
+      clockSpy.mockRestore();
+    }
+  }, 30_000);
+
+  it.each([
+    { name: 'the idle gate on disk activity', centralDaysAgo: 40, expectDaysAgo: 20 },
+    { name: 'the reclaim age on newer central activity', centralDaysAgo: 15, expectDaysAgo: 5 },
+  ])(
+    'dates eligibility from the later gate: $name',
+    ({ centralDaysAgo, expectDaysAgo }) => {
+      seedSession('sess-0', { inbound: now - 40 * DAY, outbound: now - 40 * DAY });
+      installCentralDb([
+        { id: 'sess-0', status: 'active', last_active: new Date(now - centralDaysAgo * DAY).toISOString() },
+      ]);
+      const report = runApply({ idleArtifactMs: 20 * DAY, sessionReclaimMs: 10 * DAY });
+
+      expect(report.sessionReclaim?.eligible).toBe(1);
+      expect(report.sessionReclaim?.oldestEligibleSince).toBe(new Date(now - expectDaysAgo * DAY).toISOString());
+    },
+    30_000,
+  );
+
+  const sessDir = (id: string) => path.join(sessionsRoot, 'ag-1', id);
+  const refusals: Array<{
+    reason: SessionArchiveSkipReason;
+    maxMs?: number;
+    before?: () => void;
+    atApply?: (db: Database.Database) => boolean;
+    duringTar?: (db: Database.Database) => void;
+  }> = [
+    { reason: 'deadline', maxMs: 0 },
+    { reason: 'cleanup-claim-held', before: () => void plantStorageActivityMarker(sessDir('sess-0'), 'leaked-handle') },
+    { reason: 'container-running', atApply: () => true },
+    {
+      reason: 'open-work',
+      atApply: () => {
+        const inbound = new Database(path.join(sessDir('sess-0'), 'inbound.db'));
+        inbound.prepare("INSERT INTO messages_in (status, trigger) VALUES ('pending', 1)").run();
+        inbound.close();
+        return false;
+      },
+    },
+    {
+      reason: 'activity-changed',
+      atApply: () => {
+        fs.utimesSync(path.join(sessDir('sess-0'), 'inbound.db'), now / 1000, now / 1000);
+        return false;
+      },
+    },
+    {
+      reason: 'row-claim-lost',
+      atApply: (db) => {
+        db.prepare("UPDATE sessions SET status = 'closed' WHERE id = 'sess-0'").run();
+        return false;
+      },
+    },
+    {
+      reason: 'row-changed-after-archive',
+      duringTar: (db) => db.prepare("UPDATE sessions SET status = 'closed' WHERE id = 'sess-0'").run(),
+    },
+  ];
+
+  it.each(refusals)(
+    'reports an archive refused for $reason under that reason',
+    (row) => {
+      seedIdleSessions(1);
+      const db = centralDbMock.current!.db;
+      row.before?.();
+      mockExecFileSync.mockImplementation((cmd: string, cmdArgs?: unknown) => {
+        if (cmd === 'tar' && (cmdArgs as string[]).includes('-cf')) row.duringTar?.(db);
+        return tarAwareExecFileSync(cmd, cmdArgs);
+      });
+      let calls = 0;
+      const report = getStorageReport({
+        mode: 'apply',
+        now,
+        sessionsRoot,
+        threadsRoot: path.join(tmpRoot, 'no-threads'),
+        includeDocker: false,
+        isContainerRunning: () => (++calls > 1 ? (row.atApply?.(db) ?? false) : false),
+        policy: {
+          filesystemPath: tmpRoot,
+          idleArtifactMs: 1 * DAY,
+          worktreeReclaimMs: 30 * DAY,
+          sessionReclaimMs: 14 * DAY,
+          ...(row.maxMs === undefined ? {} : { sessionReclaimMaxMs: row.maxMs }),
+        },
+      });
+
+      const archive = report.actions.find((a) => a.kind === 'archive-session');
+      expect(archive?.status).toBe('skipped');
+      expect(archive?.skipReason).toBe(row.reason);
+      expect(report.sessionReclaim?.skipped).toEqual({ ...NO_SKIPS, [row.reason]: 1 });
+      expect(report.sessionReclaim?.archived).toBe(0);
+      expect(fs.existsSync(path.join(sessDir('sess-0'), 'notes.md'))).toBe(true);
+    },
+    30_000,
+  );
+
   it('prunes rescue archives past the retention window and keeps the journal', () => {
     fs.mkdirSync(sessionsRoot, { recursive: true });
     installCentralDb([]);
@@ -2749,6 +3212,9 @@ describe('storage-manager rescue archive round-trip', () => {
     fs.writeFileSync(path.join(dir, 'notes.md'), 'human work that must survive\n');
     fs.mkdirSync(path.join(dir, 'worktrees', 'repo', 'src'), { recursive: true });
     fs.writeFileSync(path.join(dir, 'worktrees', 'repo', 'src', 'main.ts'), 'export const x = 1;\n');
+    const stateFile = path.join(sessionHostStateDirFor(dir), 'agy-config', 'projects', 'conversation.json');
+    fs.mkdirSync(path.dirname(stateFile), { recursive: true });
+    fs.writeFileSync(stateFile, '{"conversation":"resume-me"}\n');
     const expected = new Map<string, Buffer>();
     for (const rel of ['notes.md', 'inbound.db', 'outbound.db', 'worktrees/repo/src/main.ts']) {
       expected.set(rel, fs.readFileSync(path.join(dir, rel)));
@@ -2765,6 +3231,10 @@ describe('storage-manager rescue archive round-trip', () => {
       expect(fs.existsSync(path.join(restored, rel)), `missing ${rel}`).toBe(true);
       expect(fs.readFileSync(path.join(restored, rel)), `content of ${rel}`).toEqual(bytes);
     }
+    // The host-owned state the reclaim removed is in the same archive, at its own relative path.
+    expect(fs.existsSync(sessionHostStateDirFor(dir))).toBe(false);
+    const restoredState = path.join(sessionHostStateDirFor(restored), 'agy-config', 'projects', 'conversation.json');
+    expect(fs.readFileSync(restoredState, 'utf8')).toBe('{"conversation":"resume-me"}\n');
     // The restored inbound.db is an openable SQLite database, not just bytes.
     const reopened = new Database(path.join(restored, 'inbound.db'), { readonly: true });
     try {
@@ -2799,6 +3269,49 @@ describe('storage-manager rescue archive round-trip', () => {
     // ...and what it promises is kept:
     expect(fs.readFileSync(path.join(restored, 'worktrees', 'repo', 'src', 'keep.ts'), 'utf8')).toBe('keep me\n');
     expect(fs.readFileSync(path.join(restored, 'notes.md'), 'utf8')).toBe('human work');
+    expect(fs.existsSync(path.join(restored, 'inbound.db'))).toBe(true);
+    expect(fs.existsSync(path.join(restored, 'outbound.db'))).toBe(true);
+  });
+
+  it("leaves Codex homes' credentials, plugin copies and caches out of the rescue, and keeps the rest of the session", () => {
+    const dir = seedIdle('sess-codex-caches');
+    const write = (rel: string, body: string) => {
+      fs.mkdirSync(path.dirname(path.join(dir, rel)), { recursive: true });
+      fs.writeFileSync(path.join(dir, rel), body);
+    };
+    const regenerable = [
+      'codex/plugins/cache/example-market/example/1.0.0/.git/objects/pack/history.pack',
+      'codex/cache/remote_plugin_catalog/0123456789abcdef.json',
+      'codex-fallbacks/1/cache/remote_plugin_catalog/fedcba9876543210.json',
+    ];
+    for (const rel of regenerable) write(rel, 'regenerable');
+    const credentials = ['codex/auth.json', 'codex-peer/auth.json', 'codex-fallbacks/1/auth.json'];
+    for (const rel of credentials) write(rel, '{"tokens":{"refresh_token":"example-refresh-token"}}');
+    fs.mkdirSync(path.join(dir, 'codex-fallbacks', '1'), { recursive: true });
+    fs.symlinkSync('/home/node/.codex/plugins', path.join(dir, 'codex-fallbacks', '1', 'plugins'));
+    const kept = [
+      'codex/sessions/2026/06/rollout.jsonl',
+      'codex/config.toml',
+      'codex-fallbacks/1/sessions/rollout.jsonl',
+      'notes/codex/cache/keep.md',
+      'worktrees/repo/cache/keep.ts',
+    ];
+    for (const rel of kept) write(rel, `keep ${rel}`);
+
+    expect(runApply().actions.find((a) => a.kind === 'archive-session')?.status).toBe('applied');
+
+    const entry = readReclaimJournal(rescuesDir).get('sess-codex-caches')!;
+    const restored = path.join(extract(entry.rescue_path), 'sess-codex-caches');
+    for (const rel of [
+      'codex/plugins',
+      'codex/cache',
+      'codex-fallbacks/1/cache',
+      'codex-fallbacks/1/plugins',
+      ...credentials,
+    ]) {
+      expect(fs.lstatSync(path.join(restored, rel), { throwIfNoEntry: false }), rel).toBeUndefined();
+    }
+    for (const rel of kept) expect(fs.readFileSync(path.join(restored, rel), 'utf8'), rel).toBe(`keep ${rel}`);
     expect(fs.existsSync(path.join(restored, 'inbound.db'))).toBe(true);
     expect(fs.existsSync(path.join(restored, 'outbound.db'))).toBe(true);
   });
@@ -3356,6 +3869,51 @@ describe('storage-manager regenerable tree sweep', () => {
       expect(report.skipped.noManifestTrees).toBe(0);
     },
   );
+
+  it('keeps a pnpm workspace member that only its workspace lockfile records', () => {
+    const lockfile = "lockfileVersion: '9.0'\n\nimporters:\n\n  .: {}\n\n  packages/web: {}\n";
+    const { topicDir, repoDir } = makeTopic('thread-77777777777777777777777777777777', { lockfile: false });
+    fs.rmSync(path.join(repoDir, 'node_modules'), { recursive: true });
+    fs.writeFileSync(path.join(repoDir, 'pnpm-workspace.yaml'), "packages:\n  - 'packages/*'\n");
+    fs.writeFileSync(path.join(repoDir, 'pnpm-lock.yaml'), lockfile);
+    const member = path.join(repoDir, 'packages', 'web');
+    fs.mkdirSync(path.join(member, 'node_modules', 'left-pad'), { recursive: true });
+    fs.writeFileSync(path.join(member, 'package.json'), '{}');
+    fs.writeFileSync(path.join(member, 'node_modules', 'left-pad', 'index.js'), 'reinstallable');
+    ageTopic(topicDir);
+
+    const report = sweep();
+
+    expect(report.actions).toEqual([]);
+    expect(report.skipped.noManifestTrees).toBe(1);
+    expect(fs.readFileSync(path.join(member, 'node_modules', 'left-pad', 'index.js'), 'utf8')).toBe('reinstallable');
+  });
+
+  it('re-checks the lockfile under the claim, so one removed after collection keeps the tree', () => {
+    const { repoDir } = makeTopic('thread-7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c');
+    let lookups = 0;
+    const report = sweep({
+      mounts: () => {
+        if (++lookups === 2) fs.rmSync(path.join(repoDir, 'package-lock.json'));
+        return [];
+      },
+    });
+
+    expect(lookups).toBeGreaterThanOrEqual(2);
+    expect(report.actions.find((action) => action.path === path.join(repoDir, 'node_modules'))?.status).toBe('skipped');
+    expect(fs.readFileSync(path.join(repoDir, 'node_modules', 'left-pad', 'index.js'), 'utf8')).toBe('reinstallable');
+  });
+
+  it('says on the maintenance line why the dependency cache did not run', () => {
+    makeTopic('thread-79797979797979797979797979797979');
+
+    sweep();
+
+    expect(log.info).toHaveBeenCalledWith(
+      'storage-manager: maintenance complete',
+      expect.objectContaining({ dependencyCache: { notRun: 'NANOCLAW_DEPENDENCY_CACHE is off' } }),
+    );
+  });
 
   it('gates only node_modules on a manifest — the other names carry their own reproducer', () => {
     const { topicDir, repoDir } = makeTopic('thread-66666666666666666666666666666666', { lockfile: false });

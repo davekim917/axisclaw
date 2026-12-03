@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, it } from 'bun:test';
+import { afterEach, beforeEach, describe, expect, it, setSystemTime } from 'bun:test';
 import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -7,17 +7,19 @@ import path from 'node:path';
 import { _resetConfig, _setConfigForTest } from './config.js';
 import { getUndeliveredMessages } from './db/messages-out.js';
 import { getInboundDb } from './mailbox/sqlite/connection.js';
+import { sqliteSetState } from './mailbox/sqlite/operations.js';
 import { MEMORY_SESSION_HOOK } from './memory/session-hook.js';
 import { queueWorkContinuation } from './modules/mailbox/session-state.js';
 import { closeSessionDb, initTestSessionDb } from './modules/mailbox/testing.js';
 import { formatCredentialRetryPrompt, runPollLoop } from './poll-loop.js';
 import { _setSdkQueryForTesting, ClaudeProvider } from './providers/claude.js';
 
-type Outcome = 'weekly' | 'model-weekly' | 'acted-then-weekly' | 'ok';
+type Outcome = 'weekly' | 'five-hour' | 'model-weekly' | 'acted-then-weekly' | 'ok';
 
 const RING = { CLAUDE_CODE_OAUTH_TOKEN: 'a', CLAUDE_CODE_OAUTH_TOKEN_2: 'b', CLAUDE_CODE_OAUTH_TOKEN_3: 'c' };
 const RESET_S = Math.floor(Date.parse('2126-01-05T06:00:00Z') / 1000);
 const INSPECT = 'Before repeating side effects, inspect durable effects already produced';
+const FIVE_HOUR_RESET_MS = Date.now() + 2 * 60 * 60_000;
 
 let outcomes: Record<string, Outcome>;
 let asked: string[];
@@ -26,14 +28,18 @@ let home: string;
 const savedHome = process.env.HOME;
 const savedToken = process.env.CLAUDE_CODE_OAUTH_TOKEN;
 
-function rejected(rateLimitType: string): unknown {
-  return { type: 'rate_limit_event', rate_limit_info: { status: 'rejected', rateLimitType, resetsAt: RESET_S } };
+function rejected(rateLimitType: string, resetsAt = RESET_S): unknown {
+  return { type: 'rate_limit_event', rate_limit_info: { status: 'rejected', rateLimitType, resetsAt } };
 }
 
 function* recordsFor(outcome: Outcome): Generator<unknown> {
   yield { type: 'system', subtype: 'init', session_id: 'session-1' };
   if (outcome === 'weekly') {
     yield rejected('seven_day');
+    return;
+  }
+  if (outcome === 'five-hour') {
+    yield rejected('five_hour', Math.floor(FIVE_HOUR_RESET_MS / 1000));
     return;
   }
   if (outcome === 'model-weekly') {
@@ -86,10 +92,16 @@ const contents = (kind: string) =>
     .map((m) => m.content);
 const answered = () => contents('chat').some((c) => c.includes('answered'));
 
-async function runUntilAnswered(): Promise<void> {
+/** Each call is a fresh container for the same session; `spawnAt` is the clock its spawn reads. */
+async function runUntilAnswered(spawnAt?: number): Promise<void> {
   const provider = new ClaudeProvider({ env: RING });
   provider.registerMemorySessionHook(MEMORY_SESSION_HOOK);
-  provider.restorePersistedCredentialSlot();
+  if (spawnAt !== undefined) setSystemTime(new Date(spawnAt));
+  try {
+    provider.restorePersistedCredentialSlot();
+  } finally {
+    setSystemTime();
+  }
   const controller = new AbortController();
   const loop = Promise.race([
     runPollLoop({ provider, providerName: 'claude', cwd: home, signal: controller.signal }),
@@ -131,6 +143,7 @@ afterEach(() => {
   if (savedToken === undefined) delete process.env.CLAUDE_CODE_OAUTH_TOKEN;
   else process.env.CLAUDE_CODE_OAUTH_TOKEN = savedToken;
   delete process.env.CLAUDE_CODE_OAUTH_TOKEN_0;
+  delete process.env.CLAUDE_SPENT_SLOTS;
   fs.rmSync(home, { recursive: true, force: true });
 });
 
@@ -159,6 +172,48 @@ describe('a slot refused at an account-wide limit', () => {
 
     expect(asked).toEqual(['a', 'b']);
     expect(prompts[1]).toContain(INSPECT);
+  });
+});
+
+describe('a respawn after a refusal moved the session off its first slot', () => {
+  async function refuseFirstSlotThenRecover(): Promise<void> {
+    outcomes.a = 'five-hour';
+    inbound('m1');
+    await runUntilAnswered();
+    expect(asked).toEqual(['a', 'b']);
+    outcomes.a = 'ok';
+    asked = [];
+  }
+
+  it('starts on the later slot before the refused slot resets, and on the first slot after', async () => {
+    await refuseFirstSlotThenRecover();
+
+    inbound('m2');
+    await runUntilAnswered(FIVE_HOUR_RESET_MS - 60_000);
+    expect(asked).toEqual(['b']);
+
+    asked = [];
+    inbound('m3');
+    await runUntilAnswered(FIVE_HOUR_RESET_MS + 60_000);
+    expect(asked).toEqual(['a']);
+  });
+
+  it('still skips the first slot after its reset while the host marks it spent', async () => {
+    await refuseFirstSlotThenRecover();
+    process.env.CLAUDE_SPENT_SLOTS = 'CLAUDE_CODE_OAUTH_TOKEN';
+
+    inbound('m2');
+    await runUntilAnswered(FIVE_HOUR_RESET_MS + 60_000);
+    expect(asked).toEqual(['b']);
+  });
+
+  it('reads a slot saved before refusals carried a time as no refusal', async () => {
+    sqliteSetState('credential_slot:claude:numbered', 'CLAUDE_CODE_OAUTH_TOKEN_3');
+    process.env.CLAUDE_SPENT_SLOTS = 'CLAUDE_CODE_OAUTH_TOKEN';
+
+    inbound('m1');
+    await runUntilAnswered();
+    expect(asked).toEqual(['b']);
   });
 });
 

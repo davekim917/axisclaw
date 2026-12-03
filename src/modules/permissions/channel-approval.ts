@@ -48,6 +48,7 @@
 import { withCentralSync } from '../../db/central-lease.js';
 import { normalizeOptions, type NormalizedOption, type RawOption } from '../../channels/ask-question.js';
 import { resolveWiringDefaults } from '../../channels/channel-defaults.js';
+import { isOwnerOnly, ownerOnlyChannel } from '../../owner-only.js';
 import { createAgentGroup, getAgentGroup, getAgentGroupByFolder, getAllAgentGroups } from '../../db/agent-groups.js';
 import { insertOrAdopt } from '../../db/insert-or-adopt.js';
 import { getChannelAdapter } from '../../channels/channel-registry.js';
@@ -127,19 +128,29 @@ function toFolder(name: string): string {
 
 // ── Card builders ──
 
-function visibleAgentGroupsForApprover(
+/** The groups a card may offer this approver: never an owner-only group for a Slack conversation. */
+async function visibleAgentGroupsForApprover(
   agentGroups: AgentGroup[],
   approverUserId: string | null | undefined,
+  channelType: string,
 ): Promise<AgentGroup[]> {
-  if (!approverUserId) return Promise.resolve(agentGroups);
+  const offerable: AgentGroup[] = [];
+  for (const agentGroup of agentGroups) {
+    if (!ownerOnlyChannel(channelType) || !(await isOwnerOnly(agentGroup.id))) offerable.push(agentGroup);
+  }
+  if (!approverUserId) return offerable;
   return withCentralSync(
-    () => agentGroups.filter((agentGroup) => hasAdminPrivilege(approverUserId, agentGroup.id)),
+    () => offerable.filter((agentGroup) => hasAdminPrivilege(approverUserId, agentGroup.id)),
     'approver visibility',
   );
 }
 
-async function buildApprovalOptions(agentGroups: AgentGroup[], approverUserId?: string | null): Promise<RawOption[]> {
-  const visibleAgentGroups = await visibleAgentGroupsForApprover(agentGroups, approverUserId);
+async function buildApprovalOptions(
+  agentGroups: AgentGroup[],
+  approverUserId: string | null | undefined,
+  channelType: string,
+): Promise<RawOption[]> {
+  const visibleAgentGroups = await visibleAgentGroupsForApprover(agentGroups, approverUserId, channelType);
   const options: RawOption[] = [];
   if (visibleAgentGroups.length === 1) {
     options.push({
@@ -387,7 +398,7 @@ export async function requestChannelApproval(input: RequestChannelApprovalInput)
     originChannelType,
   );
   const question = buildQuestionText(isGroup, senderName, channelName, originChannelType, ruleNote, conversation);
-  const options = normalizeOptions(await buildApprovalOptions(agentGroups, delivery.userId));
+  const options = normalizeOptions(await buildApprovalOptions(agentGroups, delivery.userId, originChannelType));
 
   const created = await createPendingChannelApproval({
     messaging_group_id: messagingGroupId,
@@ -446,9 +457,10 @@ export async function requestChannelApproval(input: RequestChannelApprovalInput)
  */
 export async function buildAgentSelectionOptions(
   agentGroups: AgentGroup[],
-  approverUserId?: string | null,
+  approverUserId: string | null | undefined,
+  channelType: string,
 ): Promise<NormalizedOption[]> {
-  const visibleAgentGroups = await visibleAgentGroupsForApprover(agentGroups, approverUserId);
+  const visibleAgentGroups = await visibleAgentGroupsForApprover(agentGroups, approverUserId, channelType);
   const options: RawOption[] = visibleAgentGroups.map((ag) => ({
     label: ag.name,
     selectedLabel: `✅ Connected to ${ag.name}`,

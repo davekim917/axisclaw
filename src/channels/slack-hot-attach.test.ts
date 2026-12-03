@@ -79,7 +79,7 @@ vi.mock('../db/messaging-groups.js', () => ({
     state.messagingGroup = group;
   },
   getMessagingGroupByPlatform: async () => state.messagingGroup,
-  assertSameWorkgroupWiring: async () => undefined,
+  assertWiringAllowed: async () => undefined,
   ensureAgentDestinationForWiring: async (wiring: unknown) => spies.ensureDestination(wiring),
   getMessagingGroupAgentByPair: async () => (state.wiringExists ? { id: 'wiring-existing' } : undefined),
 }));

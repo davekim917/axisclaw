@@ -460,12 +460,12 @@ describe('createChatSdkBridge.deliver — ask_question cards', () => {
     });
 
     expect(calls).toHaveLength(1);
-    const msg = calls[0].message as { card?: { title?: string; subtitle?: string }; fallbackText?: string };
+    const msg = calls[0].message as { card?: { title?: string; children: unknown[] }; fallbackText?: string };
     const renderedTitle = msg.card?.title ?? '';
     expect(Array.from(renderedTitle)).toHaveLength(150);
     expect(renderedTitle).toMatch(/…$/);
     expect(hasLoneSurrogate(renderedTitle)).toBe(false);
-    expect(msg.card?.subtitle).toBe('Pick one');
+    expect(msg.card?.children[0]).toEqual({ type: 'text', content: 'Pick one' });
     expect(msg.fallbackText?.startsWith(renderedTitle)).toBe(true);
   });
 
@@ -540,7 +540,7 @@ describe('createChatSdkBridge.deliver — ask_question cards', () => {
     expect(calls).toEqual([]);
   });
 
-  it('keeps a question up to Slack’s cap whole in the card description', async () => {
+  it('keeps a question up to Slack’s cap whole in the card body', async () => {
     const { calls, postMessage } = makePostCapture();
     const bridge = createChatSdkBridge({
       adapter: stubAdapter({ postMessage }),
@@ -556,7 +556,62 @@ describe('createChatSdkBridge.deliver — ask_question cards', () => {
       content: { type: 'ask_question', questionId: 'q-fits', title: 'Run code', question, options: ['Approve'] },
     });
 
-    expect((calls[0].message as { card: { subtitle?: string } }).card.subtitle).toBe(question);
+    expect((calls[0].message as { card: { children: unknown[] } }).card.children[0]).toEqual({
+      type: 'text',
+      content: question,
+    });
+  });
+
+  it('posts a Slack question through the card post, which adds what the adapter cannot', async () => {
+    const { calls, postMessage } = makePostCapture();
+    const postCard = vi.fn(async (_tid: string, _card: unknown) => 'slack-card-ts');
+    const bridge = createChatSdkBridge({
+      adapter: stubAdapter({ postMessage }),
+      channelType: 'slack',
+      postCard,
+      supportsThreads: true,
+    });
+
+    const id = await bridge.deliver('slack:C123', 'slack:C123:1790000000.000300', {
+      kind: 'chat-sdk',
+      content: {
+        type: 'ask_question',
+        questionId: 'q-slack',
+        title: 'Approve deploy',
+        question: '**ledger-sync** is green.\n• Migrations: 2\n• Tests: 412 / 412',
+        options: [
+          { label: 'Approve', value: 'approve', style: 'primary' },
+          { label: 'Reject', value: 'reject', style: 'danger' },
+        ],
+      },
+    });
+
+    expect(id).toBe('slack-card-ts');
+    expect(calls).toEqual([]);
+    const [tid, card] = postCard.mock.calls[0]!;
+    expect(tid).toBe('slack:C123:1790000000.000300');
+    expect(card).toEqual({
+      type: 'card',
+      title: 'Approve deploy',
+      children: [
+        { type: 'text', content: '**ledger-sync** is green.' },
+        {
+          type: 'fields',
+          children: [
+            { type: 'field', label: 'Migrations', value: '2' },
+            { type: 'field', label: 'Tests', value: '412 / 412' },
+          ],
+        },
+        { type: 'text', content: 'Decision: pending', style: 'muted' },
+        {
+          type: 'actions',
+          children: [
+            { type: 'button', id: 'ncq:q-slack:0', label: 'Approve', value: '0', style: 'primary' },
+            { type: 'button', id: 'ncq:q-slack:1', label: 'Reject', value: '1', style: 'danger' },
+          ],
+        },
+      ],
+    });
   });
 
   it('posts a secret-intake card past Slack’s cap whole on Discord, which shows 4,096 characters', async () => {
@@ -578,7 +633,7 @@ describe('createChatSdkBridge.deliver — ask_question cards', () => {
     expect((calls[0].message as { card: { subtitle?: string } }).card.subtitle).toBe(body);
   });
 
-  it('puts decision context in the native card description used by Discord and Slack', async () => {
+  it('puts decision context in the card body', async () => {
     const { calls, postMessage } = makePostCapture();
     const bridge = createChatSdkBridge({
       adapter: stubAdapter({ postMessage }),
@@ -596,12 +651,15 @@ describe('createChatSdkBridge.deliver — ask_question cards', () => {
       },
     });
 
-    const msg = calls[0].message as { card?: { subtitle?: string }; fallbackText?: string };
-    expect(msg.card?.subtitle).toBe('Agent "example-group" wants to install WebKit libraries. Approve?');
+    const msg = calls[0].message as { card?: { children: unknown[] }; fallbackText?: string };
+    expect(msg.card?.children[0]).toEqual({
+      type: 'text',
+      content: 'Agent "example-group" wants to install WebKit libraries. Approve?',
+    });
     expect(msg.fallbackText).toContain('Agent "example-group" wants to install WebKit libraries. Approve?');
   });
 
-  it('puts Discord decision context in ordinary message content with native buttons', async () => {
+  it('posts a Discord question as a Components V2 card, which no client can hide the way it hides an embed', async () => {
     const postMessage = vi.fn(async () => {
       throw new Error('Discord card delivery must not fall back to the embed-only adapter path');
     });
@@ -645,20 +703,52 @@ describe('createChatSdkBridge.deliver — ask_question cards', () => {
     expect(url).toBe('https://discord.com/api/v10/channels/THREAD/messages');
     expect((init?.headers as Record<string, string>).Authorization).toBe('Bot test-bot-token');
     const body = JSON.parse(init?.body as string);
-    expect(body).toMatchObject({
-      content: '**Install Packages Request**\n\nAgent "example-group" wants to install WebKit libraries. Approve?',
-      allowed_mentions: { parse: [] },
-    });
+    expect(body.flags).toBe(1 << 15);
+    expect(body.allowed_mentions).toEqual({ parse: [] });
+    expect(body.content).toBeUndefined();
     expect(body.embeds).toBeUndefined();
     expect(body.components).toEqual([
       {
-        type: 1,
+        type: 17,
+        accent_color: 0xf5a623,
         components: [
-          { type: 2, style: 1, label: 'Approve', custom_id: 'ncq:q-discord-content:0\n0' },
-          { type: 2, style: 4, label: 'Reject', custom_id: 'ncq:q-discord-content:1\n1' },
+          { type: 10, content: '## Install Packages Request' },
+          { type: 10, content: 'Agent "example-group" wants to install WebKit libraries. Approve?' },
+          { type: 10, content: '-# Decision: pending' },
+          {
+            type: 1,
+            components: [
+              { type: 2, style: 3, label: 'Approve', custom_id: 'ncq:q-discord-content:0\n0' },
+              { type: 2, style: 4, label: 'Reject', custom_id: 'ncq:q-discord-content:1\n1' },
+            ],
+          },
         ],
       },
     ]);
+  });
+
+  it('posts no Discord question Discord would cut, so its buttons never grant what the card hides', async () => {
+    const fetchMock = vi.fn(async () => new Response(JSON.stringify({ id: 'never' }), { status: 200 }));
+    vi.stubGlobal('fetch', fetchMock);
+    const bridge = createChatSdkBridge({
+      adapter: stubAdapter({ name: 'discord' }),
+      botToken: 'test-bot-token',
+      supportsThreads: false,
+    });
+
+    await expect(
+      bridge.deliver('discord:GUILD:CHANNEL', null, {
+        kind: 'chat-sdk',
+        content: {
+          type: 'ask_question',
+          questionId: 'q-long',
+          title: 'Approve',
+          question: `Grant these?\n\n${'- scope: read and write\n'.repeat(160)}`,
+          options: ['Approve'],
+        },
+      }),
+    ).rejects.toThrow('where Discord would cut it');
+    expect(fetchMock).not.toHaveBeenCalled();
   });
 
   it('splits Discord options into rows of at most five buttons', async () => {
@@ -688,7 +778,10 @@ describe('createChatSdkBridge.deliver — ask_question cards', () => {
     });
 
     const body = JSON.parse(fetchMock.mock.calls[0][1]?.body as string);
-    expect(body.components.map((row: { components: unknown[] }) => row.components.length)).toEqual([5, 1]);
+    const rows = (body.components[0].components as Array<{ type: number; components?: unknown[] }>).filter(
+      (c) => c.type === 1,
+    );
+    expect(rows.map((row) => row.components!.length)).toEqual([5, 1]);
   });
 });
 
@@ -985,14 +1078,14 @@ describe('createChatSdkBridge.deliver — edit path (status post-then-edit)', ()
     expect(edits[0].body.markdown).toBe('short status');
   });
 
-  it("Discord: a clearActions edit strips the resolved card's buttons after the text edit", async () => {
+  it("Discord: a clearActions edit strips a content card's buttons after the text edit", async () => {
     const order: string[] = [];
     const editMessage = vi.fn(async () => {
       order.push('edit');
     });
-    const fetchMock = vi.fn(async (_input: string | URL | Request, _init?: RequestInit) => {
-      order.push('clear');
-      return new Response(JSON.stringify({ id: 'card-1' }), { status: 200 });
+    const fetchMock = vi.fn(async (_input: string | URL | Request, init?: RequestInit) => {
+      order.push(init?.method === 'PATCH' ? 'clear' : 'read');
+      return new Response(JSON.stringify({ id: 'card-1', flags: 0 }), { status: 200 });
     });
     vi.stubGlobal('fetch', fetchMock);
     const bridge = createChatSdkBridge({
@@ -1007,8 +1100,8 @@ describe('createChatSdkBridge.deliver — edit path (status post-then-edit)', ()
       content: { operation: 'edit', messageId: 'card-1', text: 'Ship\n\n✅ Ship — Owner', clearActions: true },
     });
 
-    expect(order).toEqual(['edit', 'clear']);
-    const [url, init] = fetchMock.mock.calls[0];
+    expect(order).toEqual(['read', 'edit', 'clear']);
+    const [url, init] = fetchMock.mock.calls[1];
     expect(url).toBe('https://discord.com/api/v10/channels/THREAD/messages/card-1');
     expect(init?.method).toBe('PATCH');
     expect(JSON.parse(init?.body as string)).toEqual({ components: [] });
@@ -1017,6 +1110,7 @@ describe('createChatSdkBridge.deliver — edit path (status post-then-edit)', ()
   it('Discord: a rate-limited component clear is retried', async () => {
     const fetchMock = vi
       .fn(async (_input: string | URL | Request, _init?: RequestInit) => new Response('{}', { status: 200 }))
+      .mockResolvedValueOnce(new Response('{}', { status: 200 }))
       .mockResolvedValueOnce(new Response('{"retry_after": 0}', { status: 429 }));
     vi.stubGlobal('fetch', fetchMock);
     const bridge = createChatSdkBridge({
@@ -1031,7 +1125,194 @@ describe('createChatSdkBridge.deliver — edit path (status post-then-edit)', ()
       content: { operation: 'edit', messageId: 'card-1', text: 'Resolved', clearActions: true },
     });
 
-    expect(fetchMock).toHaveBeenCalledTimes(2);
+    expect(fetchMock.mock.calls.map((call) => call[1]?.method ?? 'GET')).toEqual(['GET', 'PATCH', 'GET', 'PATCH']);
+  });
+
+  it.each([
+    ['may not read it', () => new Response('{"message": "Missing Access", "code": 50001}', { status: 403 })],
+    [
+      'loses the connection',
+      () => {
+        throw new TypeError('fetch failed');
+      },
+    ],
+  ])('Discord: a clearActions edit falls back to the text edit when the bot %s', async (_name, read) => {
+    const editMessage = vi.fn(async () => {});
+    const fetchMock = vi.fn(async (_input: string | URL | Request, init?: RequestInit) =>
+      init?.method === 'PATCH' ? new Response('{}', { status: 200 }) : read(),
+    );
+    vi.stubGlobal('fetch', fetchMock);
+    const bridge = createChatSdkBridge({
+      adapter: stubAdapter({ name: 'discord', editMessage } as unknown as Partial<Adapter>),
+      channelType: 'discord',
+      botToken: 'test-bot-token',
+      supportsThreads: true,
+    });
+
+    await bridge.deliver('discord:GUILD:PARENT', 'discord:GUILD:PARENT:THREAD', {
+      kind: 'chat-sdk',
+      content: { operation: 'edit', messageId: 'card-1', text: 'Resolved', clearActions: true },
+    });
+
+    expect(editMessage).toHaveBeenCalledTimes(1);
+    expect(JSON.parse(fetchMock.mock.calls[1]![1]?.body as string)).toEqual({ components: [] });
+  });
+
+  it('Discord: a card it cannot read, whose text edit Discord refuses, is closed as a V2 card with no buttons', async () => {
+    const editMessage = vi.fn(async () => {
+      throw new Error('Discord API error 400: Cannot send content on a message with the IS_COMPONENTS_V2 flag');
+    });
+    const fetchMock = vi.fn(async (_input: string | URL | Request, init?: RequestInit) =>
+      init?.method === 'PATCH'
+        ? new Response('{}', { status: 200 })
+        : new Response('{"message": "Missing Access", "code": 50001}', { status: 403 }),
+    );
+    vi.stubGlobal('fetch', fetchMock);
+    const bridge = createChatSdkBridge({
+      adapter: stubAdapter({ name: 'discord', editMessage } as unknown as Partial<Adapter>),
+      channelType: 'discord',
+      botToken: 'test-bot-token',
+      supportsThreads: true,
+    });
+
+    await bridge.deliver('discord:GUILD:PARENT', 'discord:GUILD:PARENT:THREAD', {
+      kind: 'chat-sdk',
+      content: { operation: 'edit', messageId: 'card-1', text: 'Ship\n\n✅ Ship — Owner', clearActions: true },
+    });
+
+    expect(editMessage).toHaveBeenCalledTimes(1);
+    expect(fetchMock.mock.calls.map((call) => call[1]?.method ?? 'GET')).toEqual(['GET', 'PATCH']);
+    expect(JSON.parse(fetchMock.mock.calls[1]![1]?.body as string)).toEqual({
+      components: [
+        {
+          type: 17,
+          accent_color: 0x80848e,
+          components: [
+            { type: 10, content: 'Ship' },
+            { type: 10, content: '-# ✅ Ship — Owner' },
+          ],
+        },
+      ],
+      allowed_mentions: { parse: [] },
+    });
+  });
+
+  it('Discord: closes a card it cannot read with its whole text, not the part a content message holds', async () => {
+    const editMessage = vi.fn(async () => {
+      throw new Error('Discord API error 400: Cannot send content on a message with the IS_COMPONENTS_V2 flag');
+    });
+    const fetchMock = vi.fn(async (_input: string | URL | Request, init?: RequestInit) =>
+      init?.method === 'PATCH' ? new Response('{}', { status: 200 }) : new Response('{}', { status: 403 }),
+    );
+    vi.stubGlobal('fetch', fetchMock);
+    const bridge = createChatSdkBridge({
+      adapter: stubAdapter({ name: 'discord', editMessage } as unknown as Partial<Adapter>),
+      channelType: 'discord',
+      botToken: 'test-bot-token',
+      supportsThreads: true,
+      maxTextLength: 1900,
+    });
+    const question = `Grant these?\n\n${'- scope: read and write\n'.repeat(120)}Only after the freeze.`;
+
+    await bridge.deliver('discord:GUILD:PARENT', 'discord:GUILD:PARENT:THREAD', {
+      kind: 'chat-sdk',
+      content: {
+        operation: 'edit',
+        messageId: 'card-1',
+        text: `Grant\n\n${question}\n\n✅ Approved — Owner`,
+        outcome: '✅ Approved — Owner',
+        clearActions: true,
+      },
+    });
+
+    const [container] = JSON.parse(fetchMock.mock.calls[1]![1]?.body as string).components;
+    expect(container.components).toEqual([
+      { type: 10, content: `Grant\n\n${question}` },
+      { type: 10, content: '-# ✅ Approved — Owner' },
+    ]);
+  });
+
+  it('Discord: a rate-limited read is retried, never answered with a content edit', async () => {
+    const editMessage = vi.fn(async () => {});
+    const fetchMock = vi
+      .fn(async (_input: string | URL | Request, _init?: RequestInit) => new Response('{}', { status: 200 }))
+      .mockResolvedValueOnce(new Response(null, { status: 429, headers: { 'retry-after': '0' } }));
+    vi.stubGlobal('fetch', fetchMock);
+    const bridge = createChatSdkBridge({
+      adapter: stubAdapter({ name: 'discord', editMessage } as unknown as Partial<Adapter>),
+      channelType: 'discord',
+      botToken: 'test-bot-token',
+      supportsThreads: true,
+    });
+
+    await bridge.deliver('discord:GUILD:PARENT', null, {
+      kind: 'chat-sdk',
+      content: { operation: 'edit', messageId: 'card-1', text: 'Resolved', clearActions: true },
+    });
+
+    expect(fetchMock.mock.calls.map((call) => call[1]?.method ?? 'GET')).toEqual(['GET', 'GET', 'PATCH']);
+    expect(editMessage).toHaveBeenCalledTimes(1);
+  });
+
+  it('Discord: a clearActions edit closes a Components V2 card in its own components, which take no text edit', async () => {
+    const editMessage = vi.fn(async () => {});
+    const posted = {
+      id: 'card-1',
+      flags: 1 << 15,
+      components: [
+        {
+          type: 17,
+          accent_color: 0xf5a623,
+          components: [
+            { type: 10, content: '## Ship' },
+            { type: 10, content: '**Change**  example-api 1.2' },
+            { type: 10, content: '-# Decision: pending' },
+            { type: 1, components: [{ type: 2, style: 3, label: 'Ship', custom_id: 'ncq:q:0\n0' }] },
+          ],
+        },
+      ],
+    };
+    const fetchMock = vi.fn(
+      async (_input: string | URL | Request, _init?: RequestInit) =>
+        new Response(JSON.stringify(posted), { status: 200 }),
+    );
+    vi.stubGlobal('fetch', fetchMock);
+    const bridge = createChatSdkBridge({
+      adapter: stubAdapter({ name: 'discord', editMessage } as unknown as Partial<Adapter>),
+      channelType: 'discord',
+      botToken: 'test-bot-token',
+      supportsThreads: true,
+    });
+
+    await bridge.deliver('discord:GUILD:PARENT', 'discord:GUILD:PARENT:THREAD', {
+      kind: 'chat-sdk',
+      content: {
+        operation: 'edit',
+        messageId: 'card-1',
+        text: 'Ship\n\n✅ Ship it\n\nafter the freeze — Owner',
+        outcome: '✅ Ship it\n\nafter the freeze — Owner',
+        clearActions: true,
+      },
+    });
+
+    expect(editMessage).not.toHaveBeenCalled();
+    const [url, init] = fetchMock.mock.calls[1]!;
+    expect(url).toBe('https://discord.com/api/v10/channels/THREAD/messages/card-1');
+    expect(init?.method).toBe('PATCH');
+    expect(JSON.parse(init?.body as string)).toEqual({
+      components: [
+        {
+          type: 17,
+          accent_color: 0x80848e,
+          components: [
+            { type: 10, content: '## Ship' },
+            { type: 10, content: '**Change**  example-api 1.2' },
+            { type: 10, content: '-# ✅ Ship it\n\n-# after the freeze — Owner' },
+          ],
+        },
+      ],
+      allowed_mentions: { parse: [] },
+    });
   });
 
   it('Discord: an ordinary edit makes no component-clearing call', async () => {
@@ -1370,16 +1651,16 @@ describe('reconstructInboundText', () => {
 
   it('preserves the newline between a flag line and a numbered list (the prod bug)', () => {
     const md =
-      '-e xhigh\n1. Approved\n2. Approved\n3. Catch up should be done on the gold layer (SOURCE_DATA), not the raw S3 data';
+      '-e xhigh\n1. Approved\n2. Approved\n3. Refills should come from the spare bin (SAMPLE_TABLE), not the old A4 tray';
     const out = reconstructInboundText(ast(md));
     expect(out).toBe(
-      '-e xhigh\n\n1. Approved\n2. Approved\n3. Catch up should be done on the gold layer (SOURCE_DATA), not the raw S3 data',
+      '-e xhigh\n\n1. Approved\n2. Approved\n3. Refills should come from the spare bin (SAMPLE_TABLE), not the old A4 tray',
     );
   });
 
   it('does NOT escape snake_case / glob identifiers (unlike stringifyMarkdown)', () => {
-    const out = reconstructInboundText(ast('use table SOURCE_DATA join gold_layer on user_id, run my_func() 3*4'));
-    expect(out).toBe('use table SOURCE_DATA join gold_layer on user_id, run my_func() 3*4');
+    const out = reconstructInboundText(ast('use table SAMPLE_TABLE join sample_layer on user_id, run my_func() 3*4'));
+    expect(out).toBe('use table SAMPLE_TABLE join sample_layer on user_id, run my_func() 3*4');
   });
 
   it('keeps unordered list markers and nesting', () => {
@@ -1408,19 +1689,19 @@ describe('reconstructInboundText', () => {
   });
 
   it('end-to-end: rebuilt text lets the flag parser extract -e xhigh cleanly', () => {
-    const md = '@helper -e xhigh\n1. Approved\n2. Approved\n3. Catch up on SOURCE_DATA';
+    const md = '@helper -e xhigh\n1. Approved\n2. Approved\n3. Catch up on SAMPLE_TABLE';
     const rebuilt = reconstructInboundText(ast(md))!;
     const parsed = parseMessageFlags(rebuilt);
     expect(parsed.errors).toEqual([]);
     expect(parsed.intent).toEqual({ stickyEffort: 'xhigh' });
-    expect(parsed.cleanedText).toBe('1. Approved\n2. Approved\n3. Catch up on SOURCE_DATA');
+    expect(parsed.cleanedText).toBe('1. Approved\n2. Approved\n3. Catch up on SAMPLE_TABLE');
   });
 
   it('end-to-end: the OLD flatten is what produced the bogus effort value', () => {
     // Documents the regression guard: mdastToString-style flattening (what the
     // SDK's .text does) concatenates list items with no separator, so -e's \S*
     // swallows the run-on. This is the behavior reconstructInboundText replaces.
-    const flattened = '@helper -e xhighApprovedApprovedCatch up on SOURCE_DATA';
+    const flattened = '@helper -e xhighApprovedApprovedCatch up on SAMPLE_TABLE';
     const parsed = parseMessageFlags(flattened);
     expect(parsed.errors[0]).toMatch(/unknown effort level: xhighApprovedApprovedCatch/);
   });

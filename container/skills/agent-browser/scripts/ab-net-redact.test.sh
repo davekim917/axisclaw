@@ -167,6 +167,43 @@ else
   fail "har-stop: other Maps query params not intact ($(cat "$OUT_PATH_MAPS" 2>/dev/null))"
 fi
 
+# Google APIs also take the browser key as an x-goog-api-key request header.
+reset_stubs
+export STUB_REQUESTS_JSON="[{\"url\":\"https://tile.googleapis.com/v1/streetview/metadata\",\"headers\":{\"x-goog-api-key\":\"$GKEY\",\"Accept\":\"application/json\"}}]"
+OUT="$("$WRAPPER" requests --json 2>/dev/null)"
+if echo "$OUT" | grep -qF "$GKEY"; then fail "requests: x-goog-api-key header survived"; else pass "requests: x-goog-api-key header redacted"; fi
+if echo "$OUT" | grep -qF '"Accept": "application/json"'; then pass "requests: other headers beside x-goog-api-key left intact"; else fail "requests: other headers beside x-goog-api-key not intact ($OUT)"; fi
+
+reset_stubs
+export STUB_HAR_JSON="{\"log\":{\"entries\":[{\"request\":{\"url\":\"https://tile.googleapis.com/v1/streetview/metadata\",\"headers\":[{\"name\":\"X-Goog-Api-Key\",\"value\":\"$GKEY\"},{\"name\":\"Accept\",\"value\":\"application/json\"}]},\"response\":{}}]}}"
+OUT_PATH_GHDR="$WORKDIR/goog-header.har.json"
+"$WRAPPER" har-stop "$OUT_PATH_GHDR" >/dev/null 2>/dev/null
+if [ -s "$OUT_PATH_GHDR" ] && ! grep -qF "$GKEY" "$OUT_PATH_GHDR"; then pass "har-stop: X-Goog-Api-Key header redacted"; else fail "har-stop: X-Goog-Api-Key header survived ($(cat "$OUT_PATH_GHDR" 2>/dev/null))"; fi
+if jq -e '.log.entries[0].request.headers == [{"name":"X-Goog-Api-Key","value":"[REDACTED]"},{"name":"Accept","value":"application/json"}]' "$OUT_PATH_GHDR" >/dev/null 2>&1; then
+  pass "har-stop: other headers beside X-Goog-Api-Key left intact"
+else
+  fail "har-stop: header list not as expected ($(cat "$OUT_PATH_GHDR" 2>/dev/null))"
+fi
+
+# Other Google credential carriers: the $key alias, resumable upload ids, Drive resource keys.
+reset_stubs
+UPID='ADPycdFAKEuploadSession0000'
+export STUB_REQUESTS_JSON="[{\"url\":\"https://storage.googleapis.com/upload/b?upload_id=$UPID&\$key=$GKEY&alt=json\",\"headers\":{\"X-Goog-Drive-Resource-Keys\":\"fileid/0-FAKEresourceKey\",\"Accept\":\"application/json\"},\"responseHeaders\":{\"X-GUploader-UploadID\":\"$UPID\"}}]"
+OUT="$("$WRAPPER" requests --json 2>/dev/null)"
+if echo "$OUT" | grep -qF "$UPID"; then fail "requests: resumable upload id survived"; else pass "requests: resumable upload id redacted in URL and response header"; fi
+if echo "$OUT" | grep -qF "$GKEY"; then fail "requests: \$key API key alias survived"; else pass "requests: \$key API key alias redacted"; fi
+if echo "$OUT" | grep -qF "0-FAKEresourceKey"; then fail "requests: Drive resource key survived"; else pass "requests: Drive resource key header redacted"; fi
+if echo "$OUT" | grep -qF 'alt=json'; then pass "requests: ordinary query param beside Google credentials left intact"; else fail "requests: ordinary query param dropped ($OUT)"; fi
+
+reset_stubs
+RKEY='0-FAKEresourceKeyInLink'
+DRIVEURL="https://drive.google.com/file/d/fileid/view?resourcekey=$RKEY&usp=sharing"
+export STUB_HAR_JSON="{\"log\":{\"entries\":[{\"request\":{\"url\":\"$DRIVEURL\",\"queryString\":[{\"name\":\"resourcekey\",\"value\":\"$RKEY\"},{\"name\":\"usp\",\"value\":\"sharing\"}]},\"response\":{}}]}}"
+OUT_PATH_DRIVE="$WORKDIR/drive.har.json"
+"$WRAPPER" har-stop "$OUT_PATH_DRIVE" >/dev/null 2>/dev/null
+if [ -s "$OUT_PATH_DRIVE" ] && ! grep -qF "$RKEY" "$OUT_PATH_DRIVE"; then pass "har-stop: Drive link resourcekey redacted in request.url and queryString"; else fail "har-stop: Drive link resourcekey survived ($(cat "$OUT_PATH_DRIVE" 2>/dev/null))"; fi
+if grep -qF 'usp=sharing' "$OUT_PATH_DRIVE"; then pass "har-stop: other Drive link params left intact"; else fail "har-stop: other Drive link params dropped"; fi
+
 reset_stubs
 export STUB_HAR_JSON="{\"log\":{\"entries\":[{\"request\":{\"url\":\"https://app.example.com/geo/lookup\",\"postData\":{\"mimeType\":\"application/x-www-form-urlencoded\",\"params\":[{\"name\":\"key\",\"value\":\"$GKEY\"},{\"name\":\"region\",\"value\":\"north\"}]}},\"response\":{}}]}}"
 OUT_PATH_FORM="$WORKDIR/form.har.json"

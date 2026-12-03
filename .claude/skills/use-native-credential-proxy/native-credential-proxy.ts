@@ -29,14 +29,12 @@ export const NATIVE_CREDENTIALS_FLAG = 'NANOCLAW_NATIVE_CREDENTIALS';
 
 /**
  * Anthropic credential variables read from `.env`, in the order the Claude
- * Agent SDK resolves them. `ANTHROPIC_BASE_URL` is optional and only forwarded
- * when present (custom endpoints / gateways).
+ * Agent SDK resolves them.
  */
 export const NATIVE_CREDENTIAL_VARS = [
   'ANTHROPIC_API_KEY',
   'ANTHROPIC_AUTH_TOKEN',
   'CLAUDE_CODE_OAUTH_TOKEN',
-  'ANTHROPIC_BASE_URL',
 ] as const;
 
 /** Is the native `.env` credential opt-out enabled? */
@@ -65,15 +63,13 @@ export function nativeCredentialEnvArgs(): string[] {
   const resolve = (key: string): string | undefined => process.env[key] || fromEnvFile[key];
 
   const args: string[] = [];
-  let hasCredential = false;
   for (const key of NATIVE_CREDENTIAL_VARS) {
     const value = resolve(key);
     if (!value) continue;
     args.push('-e', `${key}=${value}`);
-    if (key !== 'ANTHROPIC_BASE_URL') hasCredential = true;
   }
 
-  if (!hasCredential) {
+  if (args.length === 0) {
     throw new Error(
       `${NATIVE_CREDENTIALS_FLAG}=true but no Anthropic credential found in .env — ` +
         'set ANTHROPIC_API_KEY, ANTHROPIC_AUTH_TOKEN, or CLAUDE_CODE_OAUTH_TOKEN',

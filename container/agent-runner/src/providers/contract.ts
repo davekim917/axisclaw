@@ -2,9 +2,9 @@ import { OPENCODE_MODEL_SLUG_RE } from './model-vocabulary.js';
 
 export interface ProviderRuntimeContract {
   /** Host channel defaults the provider reads as sticky `providerConfig` values at startup, by env var name. */
-  channelDefaults: { modelEnv: string; effortEnv: string } | null;
+  channelDefaults: { modelEnv: string; effortEnv: string; effortKey: 'effort' | 'reasoning_effort' } | null;
   /** Honours the per-turn `fast` toggle; elsewhere a sticky fast value is preserved but never applied. */
-  turnFast: boolean;
+  turnSpeedTier: boolean;
   /** Runs Codex as the primary agent (persistent, session-local `~/.codex`) or as a peer (synthesized home). */
   codexHome: 'primary' | 'peer';
   skills: {
@@ -21,28 +21,44 @@ const PROVIDER_CONTRACTS: ReadonlyMap<string, ProviderRuntimeContract> = new Map
   Object.entries({
     claude: {
       channelDefaults: null,
-      turnFast: false,
+      turnSpeedTier: false,
       codexHome: 'peer',
       skills: { nativePluginLoading: false, mirrorIsSoleDelivery: false },
       modelListing: null,
     },
     codex: {
-      channelDefaults: { modelEnv: 'NANOCLAW_CODEX_MODEL_OVERRIDE', effortEnv: 'NANOCLAW_CODEX_EFFORT_OVERRIDE' },
-      turnFast: true,
+      channelDefaults: {
+        modelEnv: 'NANOCLAW_CODEX_MODEL_OVERRIDE',
+        effortEnv: 'NANOCLAW_CODEX_EFFORT_OVERRIDE',
+        effortKey: 'reasoning_effort',
+      },
+      turnSpeedTier: true,
       codexHome: 'primary',
       skills: { nativePluginLoading: true, mirrorIsSoleDelivery: false },
       modelListing: null,
     },
     opencode: {
       channelDefaults: null,
-      turnFast: false,
+      turnSpeedTier: false,
       codexHome: 'peer',
       skills: { nativePluginLoading: false, mirrorIsSoleDelivery: true },
       modelListing: { slugPattern: OPENCODE_MODEL_SLUG_RE },
     },
+    agy: {
+      channelDefaults: {
+        modelEnv: 'NANOCLAW_AGY_MODEL_OVERRIDE',
+        effortEnv: 'NANOCLAW_AGY_EFFORT_OVERRIDE',
+        effortKey: 'effort',
+      },
+      turnSpeedTier: false,
+      codexHome: 'peer',
+      // The host renders agy's skills into ~/.gemini/config/skills; agy loads no plugin skills itself.
+      skills: { nativePluginLoading: false, mirrorIsSoleDelivery: true },
+      modelListing: null,
+    },
     mock: {
       channelDefaults: null,
-      turnFast: false,
+      turnSpeedTier: false,
       codexHome: 'peer',
       skills: { nativePluginLoading: false, mirrorIsSoleDelivery: false },
       modelListing: null,

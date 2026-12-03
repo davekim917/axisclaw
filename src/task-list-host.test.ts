@@ -63,6 +63,13 @@ describe('status-line text', () => {
     expect(status).toBe('is working: Reconcile the orders backfill against…');
   });
 
+  it('scrubs an item before clipping it, so no password prefix survives the cut', () => {
+    setTypingStatusText('sess-1', 'Check the staging login, password: ToyOnly77');
+    const status = typingStatusFor('sess-1')!;
+    expect(status.length).toBeLessThanOrEqual(50);
+    expect(status).not.toMatch(/password: To/);
+  });
+
   it('leaves an item that fits exactly untouched, and never splits an emoji', () => {
     setTypingStatusText('sess-1', 'y'.repeat(38));
     expect(typingStatusFor('sess-1')).toBe(`is working: ${'y'.repeat(38)}`);

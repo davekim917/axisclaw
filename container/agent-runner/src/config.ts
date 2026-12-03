@@ -8,6 +8,7 @@
 import fs from 'fs';
 
 import { providerContract } from './providers/contract.js';
+import { modelBelongsToProvider, sessionEffortsForProvider } from './providers/model-vocabulary.js';
 import type { McpServerConfig } from './providers/types.js';
 
 const DEFAULT_CONFIG_PATH = '/workspace/agent/container.json';
@@ -79,21 +80,40 @@ export function parseRawConfig(raw: Record<string, unknown>): RunnerConfig {
   const activeFallback = onFallback && declaredFallback?.provider === provider ? declaredFallback : undefined;
   const configuredProviderConfig = (raw.providerConfig as Record<string, unknown>) ?? {};
   const providerConfig = onFallback ? {} : { ...configuredProviderConfig };
-  const configuredModel = typeof raw.model === 'string' ? raw.model : undefined;
-  const configuredEffort = typeof raw.effort === 'string' ? raw.effort : undefined;
+  const rawModel = typeof raw.model === 'string' && raw.model ? raw.model : undefined;
+  const rawDefaultModel = typeof raw.defaultModel === 'string' && raw.defaultModel ? raw.defaultModel : undefined;
+  const rawEffort = typeof raw.effort === 'string' && raw.effort ? raw.effort : undefined;
+  const rawDefaultEffort = typeof raw.defaultEffort === 'string' && raw.defaultEffort ? raw.defaultEffort : undefined;
+  const configuredModel = rawModel ?? rawDefaultModel;
+  const configuredEffort = rawEffort ?? rawDefaultEffort;
+  const channelDefaults = onFallback ? null : providerContract(provider).channelDefaults;
+  const effortKey = channelDefaults?.effortKey ?? 'reasoning_effort';
   const configuredProviderModel = typeof providerConfig.model === 'string' ? providerConfig.model : undefined;
   const configuredProviderEffort =
-    typeof providerConfig.reasoning_effort === 'string' ? providerConfig.reasoning_effort : undefined;
-  const channelDefaults = onFallback ? null : providerContract(provider).channelDefaults;
-  const activeCodexModel = channelDefaults ? env?.[channelDefaults.modelEnv] : undefined;
-  const activeCodexEffort = channelDefaults ? env?.[channelDefaults.effortEnv] : undefined;
+    typeof providerConfig[effortKey] === 'string' ? (providerConfig[effortKey] as string) : undefined;
+  const activeChannelModel = channelDefaults ? env?.[channelDefaults.modelEnv] : undefined;
+  const activeChannelEffort = channelDefaults ? env?.[channelDefaults.effortEnv] : undefined;
+  let resolvedChannelModel: string | undefined;
+  let resolvedChannelEffort: string | undefined;
   if (channelDefaults) {
-    // Precedence: channel > per-agent providerConfig > provider-level fields. Copied into providerConfig because
-    // the provider reads its sticky values there at app-server startup.
-    const codexModel = activeCodexModel || configuredProviderModel || configuredModel;
-    const codexEffort = activeCodexEffort || configuredProviderEffort || configuredEffort;
-    if (codexModel) providerConfig.model = codexModel;
-    if (codexEffort) providerConfig.reasoning_effort = codexEffort;
+    // Precedence: channel > per-agent providerConfig > scalar model/effort > legacy defaultModel/defaultEffort.
+    // Validate each candidate separately against the provider's vocabulary so an invalid scalar falls through to a
+    // valid legacy default and retained cross-provider pins cannot crash strict schemas.
+    const validEfforts = sessionEffortsForProvider(provider);
+    const normalizedProvider = provider.toLowerCase();
+    resolvedChannelModel = [activeChannelModel, configuredProviderModel, rawModel, rawDefaultModel].find(
+      (candidate): candidate is string =>
+        typeof candidate === 'string' && candidate.length > 0 && modelBelongsToProvider(candidate, normalizedProvider),
+    );
+    const matchedEffort = [activeChannelEffort, configuredProviderEffort, rawEffort, rawDefaultEffort].find(
+      (candidate): candidate is string =>
+        typeof candidate === 'string' && candidate.length > 0 && validEfforts.includes(candidate.toLowerCase()),
+    );
+    resolvedChannelEffort = matchedEffort?.toLowerCase();
+    if (resolvedChannelModel) providerConfig.model = resolvedChannelModel;
+    else if (typeof providerConfig.model === 'string') delete providerConfig.model;
+    if (resolvedChannelEffort) providerConfig[effortKey] = resolvedChannelEffort;
+    else if (typeof providerConfig[effortKey] === 'string') delete providerConfig[effortKey];
   }
   return {
     provider,
@@ -107,15 +127,15 @@ export function parseRawConfig(raw: Record<string, unknown>): RunnerConfig {
       : [],
     providerConfig,
     model:
-      activeCodexModel ||
+      (channelDefaults ? resolvedChannelModel : undefined) ||
       envModel ||
       activeFallback?.model ||
-      (onFallback ? undefined : configuredProviderModel || configuredModel) ||
+      (onFallback || channelDefaults ? undefined : configuredProviderModel || configuredModel) ||
       undefined,
     effort:
-      activeCodexEffort ||
+      (channelDefaults ? resolvedChannelEffort : undefined) ||
       activeFallback?.effort ||
-      (onFallback ? undefined : configuredProviderEffort || configuredEffort) ||
+      (onFallback || channelDefaults ? undefined : configuredProviderEffort || configuredEffort) ||
       undefined,
     // A fallback runs the other provider's defaults: the primary's tier is not its vocabulary.
     speed: onFallback ? undefined : readSpeed(raw),

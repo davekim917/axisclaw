@@ -8,18 +8,18 @@
  *   - Authority is never thread membership: isAuthorizedApprovalClick skips its
  *     any-thread-member shortcut for these, requires owner/admin privilege on
  *     the agent group, and a card may narrow that further to named approvers
- *     (choiceClickAllowed).
+ *     (choiceClickAllowed), though the install owner may still answer.
  *   - The host edits the card only after the first authorized click has won
  *     the pending→approved compare-and-swap AND its answer was delivered, so a
  *     refused, unknown or losing click leaves the card live and untouched.
  *   - A click whose answer cannot be delivered is not consumed: the row goes
  *     back to pending and the card stays live.
  */
-import { registerAnswerCardAction } from '../../answer-cards.js';
 import type { NormalizedOption } from '../../channels/ask-question.js';
 import { recordChoiceReceipt } from '../../db/choice-receipts.js';
 import {
   deletePendingApproval,
+  getPendingApproval,
   getSession,
   transitionPendingApprovalStatus,
   updatePendingApprovalStatus,
@@ -64,7 +64,6 @@ export function registerChoiceHandler(action: string, handler: ChoiceHandler): v
     log.warn('Choice handler re-registered (overwriting)', { action });
   }
   choiceHandlers.set(action, handler);
-  registerAnswerCardAction(action);
 }
 
 export function getChoiceHandler(action: string): ChoiceHandler | undefined {
@@ -160,11 +159,12 @@ export async function resolveChoice(
     ...(answeredFrom ? { answeredFrom } : {}),
   });
   await writeChoiceReceipt(approval, deliveredTo, option, userId, resolvedAt, answeredFrom);
+  const withCopies = (await getPendingApproval(approval.approval_id).catch(() => undefined)) ?? approval;
   await deletePendingApproval(approval.approval_id);
   const name = (await displayNameAcrossBots(userId)) || userId;
   const uncounted = option.value === 'ship' && unscopedReleaseCard(approval);
   await editApprovalCard(
-    approval,
+    withCopies,
     cardText(
       approval,
       uncounted
@@ -208,8 +208,9 @@ export function deciderName(name: string, answeredFrom?: 'host', units = Infinit
  */
 export async function retireChoice(approval: PendingApproval, line: string): Promise<boolean> {
   if (!(await transitionPendingApprovalStatus(approval.approval_id, 'pending', 'expired'))) return false;
+  const withCopies = (await getPendingApproval(approval.approval_id).catch(() => undefined)) ?? approval;
   await deletePendingApproval(approval.approval_id);
-  await editApprovalCard(approval, cardText(approval, line));
+  await editApprovalCard(withCopies, cardText(approval, line));
   return true;
 }
 

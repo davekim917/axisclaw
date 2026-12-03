@@ -6,6 +6,7 @@ import path from 'path';
 
 import { DATA_DIR } from '../src/config.js';
 import { initDb } from '../src/db/connection.js';
+import { pruneSmokeEvidence } from '../src/smoke-evidence-retention.js';
 import { previewCloneCheckoutCleanup, runStorageGcOnce, type GcCategory } from '../src/worktree-cleanup.js';
 
 await initDb(path.join(DATA_DIR, 'v2.db'));
@@ -52,4 +53,9 @@ if (report.mode === 'dry-run') {
   for (const [reason, count] of Object.entries(preview.refusals).sort((a, b) => b[1] - a[1])) {
     console.log(`    ${String(count).padStart(5)}  ${reason}`);
   }
+}
+
+for (const { ok, message } of pruneSmokeEvidence(report.mode)) {
+  if (ok) console.log(`smoke evidence: ${message}`);
+  else console.error(`smoke evidence FAILED: ${message}`);
 }

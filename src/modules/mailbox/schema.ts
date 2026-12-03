@@ -68,6 +68,9 @@ export function migrateDeliveredTable(db: Database.Database): void {
   if (!cols.has('task_list_route')) {
     db.prepare('ALTER TABLE delivered ADD COLUMN task_list_route TEXT').run();
   }
+  if (!cols.has('gate_receipt')) {
+    db.prepare('ALTER TABLE delivered ADD COLUMN gate_receipt TEXT').run();
+  }
 }
 
 /** Here, not ops/fence.ts, because placing it there makes a static import cycle. */

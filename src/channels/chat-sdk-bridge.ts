@@ -21,7 +21,6 @@ import {
   type Adapter,
   type ConcurrencyStrategy,
   type Message as ChatMessage,
-  type SlashCommandEvent,
   toPlainText,
   getNodeChildren,
   isListNode,
@@ -33,10 +32,21 @@ import { log } from '../log.js';
 import { SqliteStateAdapter } from '../state-sqlite.js';
 import { registerWebhookAdapter } from '../webhook-server.js';
 import { getAskQuestionRender } from '../db/sessions.js';
-import { CardSpecError, checkCardContent, isAgentCardContent } from './card-spec.js';
+import {
+  CardSpecError,
+  checkCardContent,
+  closedDiscordComponents,
+  closedDiscordText,
+  DISCORD_COMPONENTS_V2,
+  discordQuestionPayload,
+  isAgentCardContent,
+  questionCard,
+  type V2Component,
+} from './card-spec.js';
 import { neutralizeMentions } from './neutralize-mentions.js';
 import { normalizeOptions, type NormalizedOption } from './ask-question.js';
 import { recordLiveInbound } from './post-deploy-inbound.js';
+import { scrubSecrets } from '../secret-scrubber.js';
 import type {
   ChannelAdapter,
   ChannelDefaults,
@@ -45,6 +55,7 @@ import type {
   ChannelRecoveryTarget,
   ChannelSetup,
   InboundMessage,
+  ThreadHide,
 } from './adapter.js';
 import { readSourcesFooter, renderSourcesFooter, type SubtextMarkup } from '../sources-footer.js';
 
@@ -67,23 +78,6 @@ export interface ReplyContext {
   text: string;
   sender: string;
   senderId?: string;
-}
-
-/**
- * Registry for native platform slash-command handlers (e.g. Slack's
- * registered `/dashboard-token`) — the same decoupling shape as
- * `command-gate.ts`'s INTERCEPT_COMMANDS registry, so this generic bridge
- * never has to import a specific feature's handler directly. Every Chat SDK
- * adapter dispatches through the one shared map below; a command with no
- * registered handler is silently ignored (harmless for adapters — e.g.
- * Discord — that never emit `SlashCommandEvent` at all).
- */
-export type SlashCommandHandler = (event: SlashCommandEvent) => Promise<void>;
-
-const slashCommandHandlers = new Map<string, SlashCommandHandler>();
-
-export function registerSlashCommandHandler(command: string, handler: SlashCommandHandler): void {
-  slashCommandHandlers.set(command, handler);
 }
 
 interface InboundFilterContext {
@@ -170,8 +164,8 @@ function renderListNode(list: MdNode, depth: number): string {
  * `-e xhighApprovedApprovedCatch up …`, which both breaks `-e`/`-m` flag parsing
  * (the `\S*` value grabs the run-on) AND hands the agent garbled instructions.
  * The SDK itself documents `stringifyMarkdown(message.formatted)` as the way to
- * recover markdown, but that escapes every `_`/`*`/`~` (`SOURCE_DATA` →
- * `SOURCE\_DATA`) — pervasive corruption of snake_case identifiers. So we render
+ * recover markdown, but that escapes every `_`/`*`/`~` (`SAMPLE_DATA` →
+ * `SAMPLE\_DATA`) — pervasive corruption of snake_case identifiers. So we render
  * structure ourselves and use the SDK's (non-escaping) `toPlainText` for inline
  * content, matching the existing flattening exactly within each block.
  *
@@ -227,6 +221,9 @@ export async function resolveQuotedReply(
   }
 }
 
+/** How long a thread this post opens stays visible; see `OutboundMessage`. */
+export type ThreadOpenHint = { workstreamThread?: boolean; threadHide?: ThreadHide };
+
 /**
  * The message body the bridge hands `adapter.postMessage`.
  *
@@ -235,9 +232,9 @@ export async function resolveQuotedReply(
  * OPTIONAL extension this fork's Slack adapter reads in its postMessage
  * wrapper — the Chat SDK's own postable types have no field for small print,
  * and adapters that do not look for it ignore it harmlessly. `workstreamThread`
- * is the same kind of extension, read by `installMessageThreadAutoCreate`.
+ * and `threadHide` are the same kind of extension, read by `installMessageThreadAutoCreate`.
  */
-export type OutboundBody = ({ markdown: string } | { raw: string }) & { subtext?: string; workstreamThread?: boolean };
+export type OutboundBody = ({ markdown: string } | { raw: string }) & { subtext?: string } & ThreadOpenHint;
 
 export interface ChatSdkBridgeConfig {
   adapter: Adapter;
@@ -254,7 +251,9 @@ export interface ChatSdkBridgeConfig {
   /** Bot token for authenticating forwarded Gateway events (required for interaction handling). */
   botToken?: string;
   /** Posts an agent card in the platform's own format instead of through the adapter; returns the message id. */
-  postCard?: (threadId: string, card: CardElement) => Promise<string>;
+  postCard?: (threadId: string, card: CardElement, hint: ThreadOpenHint) => Promise<string>;
+  /** Replaces a posted card in the platform's own format, as postCard posts one. */
+  editCard?: (threadId: string, messageId: string, card: CardElement) => Promise<void>;
   /** Platform-specific reply context extraction. */
   extractReplyContext?: ReplyContextExtractor;
   /**
@@ -358,6 +357,15 @@ export interface ChatSdkBridgeConfig {
    * is 'transient' and fails the pass for retry. Default: transient.
    */
   classifyRecoveryError?: (err: unknown) => 'permanent' | 'transient';
+  /**
+   * A press of the platform's own stop button, handed to `press` with the presser's namespaced id. The button belongs
+   * to the session working in the thread, so the channel resolves the press to that session rather than the router
+   * fanning it out to every wiring; a press while `accepts()` is false is ignored. Unset: presses are ignored.
+   */
+  platformStop?: {
+    accepts(): boolean;
+    press(press: { channelId: string; threadId: string | null; userId: string; pressId: string }): Promise<void>;
+  };
   /**
    * Defaults to `adapter.name`. Multi-instance channels (multi-workspace Slack) set a distinct channelType and
    * `/webhook/<channelType>` path per instance.
@@ -507,6 +515,23 @@ function smallPrintBudget(text: string | null): number {
   return text ? text.length + SUBTEXT_BUDGET_OVERHEAD * text.split('\n').length : 0;
 }
 
+/** A click re-renders a card from its stored question: scrub it as the posted card was, so a click never republishes. */
+function scrubbedRender<T extends { title: string; question?: string; options: NormalizedOption[] }>(
+  render: T | undefined,
+): T | undefined {
+  if (!render) return render;
+  return {
+    ...render,
+    title: scrubSecrets(render.title),
+    question: render.question === undefined ? undefined : scrubSecrets(render.question),
+    options: render.options.map((o) => ({
+      ...o,
+      label: scrubSecrets(o.label),
+      selectedLabel: scrubSecrets(o.selectedLabel),
+    })),
+  };
+}
+
 const SECRET_INTAKE_ACTION_PREFIX = 'ncs:';
 const SECRET_INTAKE_CALLBACK_ID = 'nc-secret-intake';
 
@@ -548,7 +573,8 @@ async function openSecretIntakeForm(event: ActionEvent, setup: ChannelSetup): Pr
 const MAX_RATE_LIMIT_RETRIES = 3;
 const RATE_LIMIT_BUFFER_MS = 100;
 const CARD_TITLE_MAX_CODE_POINTS = 150;
-const DISCORD_MESSAGE_MAX_CODE_UNITS = 2000;
+// A V2 card takes 4,000 characters of text in all; the rest is left to the title, fields and decision line.
+const DISCORD_QUESTION_MAX_CODE_UNITS = 3500;
 const DISCORD_BUTTON_LABEL_MAX_CODE_POINTS = 80;
 const DISCORD_COMPONENTS_PER_ROW = 5;
 const DISCORD_COMPONENT_ROW_MAX = 5;
@@ -587,15 +613,9 @@ function discordDeliveryChannelId(threadId: string): string {
   return parts[3] || parts[2];
 }
 
-function discordButtonStyle(style: NormalizedOption['style']): number {
-  if (style === 'primary') return 1;
-  if (style === 'danger') return 4;
-  return 2;
-}
-
 /**
- * Decision context goes in ordinary message content: Discord clients can suppress embeds, leaving an unexplained row
- * of buttons.
+ * A Components V2 card, which Discord clients show even with embeds suppressed; an embed card there showed only an
+ * unexplained row of buttons.
  */
 async function postDiscordQuestion(
   threadId: string,
@@ -604,32 +624,22 @@ async function postDiscordQuestion(
   question: string,
   questionId: string,
   options: NormalizedOption[],
-  configuredTextLimit?: number,
 ): Promise<string> {
   if (options.length > DISCORD_COMPONENTS_PER_ROW * DISCORD_COMPONENT_ROW_MAX) {
     throw new Error(`Discord question has ${options.length} options; maximum is 25`);
   }
-
-  const limit = Math.min(configuredTextLimit ?? DISCORD_MESSAGE_MAX_CODE_UNITS, DISCORD_MESSAGE_MAX_CODE_UNITS);
-  const fullContent = `**${title}**\n\n${question}`;
-  const content =
-    fullContent.length > limit ? `${splitForLimit(fullContent, Math.max(1, limit - 1))[0].trimEnd()}…` : fullContent;
-  const buttons = options.map((option, index) => {
-    const customId = `ncq:${questionId}:${index}\n${index}`;
-    if (customId.length > 100) {
-      throw new Error(`Discord question ID is too long for a button custom_id: ${questionId}`);
-    }
-    return {
-      type: 2,
-      style: discordButtonStyle(option.style),
-      label: fitDiscordButtonLabel(option.label),
-      custom_id: customId,
-    };
-  });
-  const components: Array<{ type: number; components: typeof buttons }> = [];
-  for (let i = 0; i < buttons.length; i += DISCORD_COMPONENTS_PER_ROW) {
-    components.push({ type: 1, components: buttons.slice(i, i + DISCORD_COMPONENTS_PER_ROW) });
+  if (options.some((_, index) => `ncq:${questionId}:${index}\n${index}`.length > 100)) {
+    throw new Error(`Discord question ID is too long for a button custom_id: ${questionId}`);
   }
+  // A cut question would leave its buttons granting what the card no longer shows.
+  if (question.length > DISCORD_QUESTION_MAX_CODE_UNITS)
+    throw new Error(`card body is over ${DISCORD_QUESTION_MAX_CODE_UNITS} characters, where Discord would cut it`);
+  const { flags, components } = discordQuestionPayload({
+    title,
+    question,
+    questionId,
+    options: cardOptions(options).map((option) => ({ ...option, label: fitDiscordButtonLabel(option.label) })),
+  });
 
   const channelId = discordDeliveryChannelId(threadId);
   const response = await fetch(`https://discord.com/api/v10/channels/${channelId}/messages`, {
@@ -639,7 +649,7 @@ async function postDiscordQuestion(
       'Content-Type': 'application/json',
     },
     body: JSON.stringify({
-      content,
+      flags,
       components,
       // Moved text must never become an accidental @everyone or user ping.
       allowed_mentions: { parse: [] },
@@ -655,6 +665,69 @@ async function postDiscordQuestion(
   }
   return posted.id;
 }
+
+/**
+ * Closes a card with its outcome: `outcome` when the caller names it, else `text`'s last paragraph. A Components V2
+ * card refuses plain content, so it keeps its components without the buttons; any other card is closed by `legacy`.
+ * A card that cannot be read back is closed by `legacy`, and if Discord refuses that content edit, as it does on a V2
+ * card, by replacing its components with `text` and no buttons.
+ */
+async function closeDiscordCard(
+  threadId: string,
+  botToken: string,
+  messageId: string,
+  text: string,
+  outcome: string | undefined,
+  legacy: () => Promise<void>,
+): Promise<void> {
+  const url = `https://discord.com/api/v10/channels/${discordDeliveryChannelId(threadId)}/messages/${messageId}`;
+  const headers = { Authorization: `Bot ${botToken}`, 'Content-Type': 'application/json' };
+  const paragraph = text.lastIndexOf('\n\n');
+  const resolvedOutcome = outcome ?? (paragraph >= 0 ? text.slice(paragraph + 2) : text);
+  const patch = async (components: V2Component[]): Promise<void> => {
+    const response = await fetch(url, {
+      method: 'PATCH',
+      headers,
+      body: JSON.stringify({ components, allowed_mentions: { parse: [] } }),
+    });
+    if (!response.ok) {
+      throw new Error(`Discord card close failed (${response.status}): ${(await response.text()).slice(0, 500)}`);
+    }
+  };
+  const closeUnread = async (): Promise<void> => {
+    try {
+      await legacy();
+    } catch (err) {
+      if (parseRetryAfterMs(err) !== null) throw err;
+      log.warn('A content edit could not close a Discord card it could not read; closing it as a V2 card', { err });
+      await patch(closedDiscordText(text, resolvedOutcome));
+    }
+  };
+  // A read that fails for any reason but a rate limit (a bot that may post but not read history, a dropped
+  // connection, a body that is not JSON) leaves the format unknown.
+  let message: { flags?: number; components?: V2Component[] };
+  try {
+    const current = await fetch(url, { headers });
+    if (current.status === 429)
+      throw new DiscordRateLimited(
+        `Discord card read failed (429): {"retry_after": ${retryAfterSeconds(current.headers.get('retry-after'))}}`,
+      );
+    if (!current.ok) return closeUnread();
+    message = (await current.json()) as typeof message;
+  } catch (err) {
+    if (err instanceof DiscordRateLimited) throw err;
+    log.warn('Could not read a Discord card before closing it', { err });
+    return closeUnread();
+  }
+  if (((message.flags ?? 0) & DISCORD_COMPONENTS_V2) === 0) return legacy();
+  await patch(closedDiscordComponents(message.components ?? [], resolvedOutcome));
+}
+
+class DiscordRateLimited extends Error {}
+
+/** Discord's Retry-After in seconds; a missing or unreadable one waits a second. */
+const retryAfterSeconds = (header: string | null) =>
+  header?.trim() && Number.isFinite(Number(header)) && Number(header) >= 0 ? Number(header) : 1;
 
 async function clearDiscordComponents(threadId: string, botToken: string, messageId: string): Promise<void> {
   const channelId = discordDeliveryChannelId(threadId);
@@ -680,6 +753,13 @@ async function clearDiscordComponents(threadId: string, botToken: string, messag
 const CARD_TEXT_MAX = 3000;
 const BUTTON_LABEL_MAX = 75;
 const slackEmoji = createEmojiConverter('slack');
+
+function cardOptions(options: NormalizedOption[]): Array<{ label: string; style?: 'primary' | 'danger' }> {
+  return options.map((option) => ({
+    label: option.label,
+    ...(option.style === 'primary' || option.style === 'danger' ? { style: option.style } : {}),
+  }));
+}
 
 function cardWithBody(title: string, body: string, children: CardChild[], slack: boolean): CardElement {
   if (slack && slackEmoji(body).length > CARD_TEXT_MAX)
@@ -1170,6 +1250,26 @@ export function createChatSdkBridge(config: ChatSdkBridgeConfig): ChannelAdapter
         );
       });
 
+      const platformStop = config.platformStop;
+      if (platformStop) {
+        chat.onAgentSessionStopped(async (event) => {
+          if (!platformStop.accepts()) return;
+          const channelId = adapter.channelIdFromThreadId(event.threadId);
+          log.info('Platform stop pressed', {
+            channelType: bridgeChannelType,
+            threadId: event.threadId,
+            userId: event.userId,
+          });
+          // No cursor update: a press is not a message, and moving the recovery cursor to now could skip a gap.
+          await platformStop.press({
+            channelId,
+            threadId: resolveThreadId(event.threadId, channelId),
+            userId: event.userId.includes(':') ? event.userId : `${bridgeChannelType}:${event.userId}`,
+            pressId: `${event.threadTs}-${Date.now()}`,
+          });
+        });
+      }
+
       // Handle button clicks (ask_user_question)
       chat.onAction(async (event) => {
         if (event.actionId.startsWith(SECRET_INTAKE_ACTION_PREFIX)) {
@@ -1188,7 +1288,7 @@ export function createChatSdkBridge(config: ChatSdkBridgeConfig): ChannelAdapter
         const clickedIn = event.threadId ? adapter.channelIdFromThreadId(event.threadId) : null;
 
         // Resolve render metadata BEFORE dispatching onAction (which deletes the row).
-        const render = await getAskQuestionRender(questionId);
+        const render = scrubbedRender(await getAskQuestionRender(questionId));
         // New format: button id/value is an integer index into options (kept
         // short to fit Telegram's 64-byte callback_data cap). Old format:
         // the full value is embedded in actionId/value directly.
@@ -1226,25 +1326,33 @@ export function createChatSdkBridge(config: ChatSdkBridgeConfig): ChannelAdapter
         const resolution = `${selectedLabel}${byLine}`;
         try {
           const tid = event.threadId;
-          await adapter.editMessage(
-            tid,
-            event.messageId,
-            render?.question
-              ? {
-                  ...(isDiscordBridge
-                    ? { markdown: `**${title}**\n\n${render.question}\n\n${resolution}` }
-                    : {
-                        card: cardWithBody(
-                          title,
-                          render.question,
-                          [CardText(resolution, { style: 'muted' })],
-                          isSlackBridge,
-                        ),
-                        fallbackText: `${title}\n\n${render.question}\n\n${resolution}`,
-                      }),
-                }
-              : { markdown: `${title}\n\n${resolution}` },
-          );
+          if (render?.question && !isDiscordBridge && config.editCard)
+            await config.editCard(
+              tid,
+              event.messageId,
+              questionCard({ title, question: render.question, questionId, options: [], decision: resolution }),
+            );
+          else
+            await adapter.editMessage(
+              tid,
+              event.messageId,
+              render?.question
+                ? {
+                    ...(isDiscordBridge
+                      ? { markdown: `**${title}**\n\n${render.question}\n\n${resolution}` }
+                      : {
+                          card: questionCard({
+                            title,
+                            question: render.question,
+                            questionId,
+                            options: [],
+                            decision: resolution,
+                          }),
+                          fallbackText: `${title}\n\n${render.question}\n\n${resolution}`,
+                        }),
+                  }
+                : { markdown: `${title}\n\n${resolution}` },
+            );
         } catch (err) {
           log.warn('Failed to update card after action', { err });
         }
@@ -1258,21 +1366,6 @@ export function createChatSdkBridge(config: ChatSdkBridgeConfig): ChannelAdapter
         const result = await hooks.submit(event.privateMetadata, event.user.userId, event.values);
         if (result.ok) return { action: 'close' };
         return { action: 'errors', errors: { [result.field ?? Object.keys(event.values)[0] ?? '']: result.message } };
-      });
-
-      // The SDK acks the platform request before this runs, so a slow handler cannot hit Slack's 3s ack timeout.
-      chat.onSlashCommand(async (event) => {
-        const handler = slashCommandHandlers.get(event.command);
-        if (!handler) return;
-        try {
-          await handler(event);
-        } catch (err) {
-          log.error('Slash command handler threw', {
-            command: event.command,
-            adapter: adapter.name,
-            err: err instanceof Error ? err.message : String(err),
-          });
-        }
       });
 
       await chat.initialize();
@@ -1355,7 +1448,12 @@ export function createChatSdkBridge(config: ChatSdkBridgeConfig): ChannelAdapter
       // "discord:guildId:channelId") — use it directly as the thread ID
       const tid = threadId ?? platformId;
       const content = message.content as Record<string, unknown>;
-      const threadHint = isDiscordBridge && message.workstreamThread ? { workstreamThread: true } : {};
+      const threadHint: ThreadOpenHint = isDiscordBridge
+        ? {
+            ...(message.workstreamThread ? { workstreamThread: true } : {}),
+            ...(message.threadHide ? { threadHide: message.threadHide } : {}),
+          }
+        : {};
 
       if (content.operation === 'edit' && content.messageId) {
         const editText = transformStatusOrText(
@@ -1379,11 +1477,19 @@ export function createChatSdkBridge(config: ChatSdkBridgeConfig): ChannelAdapter
         const listEdit = message.kind === 'task_list';
         for (let attempt = 1; ; attempt++) {
           try {
-            await adapter.editMessage(tid, content.messageId as string, editBody);
-            // The Discord adapter's text edit omits `components`, which Discord reads as "keep the buttons".
             if (content.clearActions === true && isDiscordBridge && config.botToken) {
-              await clearDiscordComponents(tid, config.botToken, content.messageId as string);
+              const botToken = config.botToken;
+              const messageId = content.messageId as string;
+              const outcome = typeof content.outcome === 'string' ? content.outcome : undefined;
+              // The V2 close takes the whole text, up to Discord's 4,000: `fitted` is cut for a content message.
+              await closeDiscordCard(tid, botToken, messageId, editText, outcome, async () => {
+                await adapter.editMessage(tid, messageId, editBody);
+                // The Discord adapter's text edit omits `components`, which Discord reads as "keep the buttons".
+                await clearDiscordComponents(tid, botToken, messageId);
+              });
+              return;
             }
+            await adapter.editMessage(tid, content.messageId as string, editBody);
             return;
           } catch (err) {
             const retryAfterMs = parseRetryAfterMs(err);
@@ -1432,15 +1538,7 @@ export function createChatSdkBridge(config: ChatSdkBridgeConfig): ChannelAdapter
         }
         const options: NormalizedOption[] = normalizeOptions(content.options as never);
         if (isDiscordBridge && config.botToken) {
-          return postDiscordQuestion(
-            tid,
-            config.botToken,
-            displayTitle,
-            question,
-            questionId,
-            options,
-            config.maxTextLength,
-          );
+          return postDiscordQuestion(tid, config.botToken, displayTitle, question, questionId, options);
         }
         const longLabels = isSlackBridge
           ? options.filter((opt) => slackEmoji(opt.label).length > BUTTON_LABEL_MAX)
@@ -1449,29 +1547,15 @@ export function createChatSdkBridge(config: ChatSdkBridgeConfig): ChannelAdapter
           throw new Error(
             `${longLabels.length} option label(s) over ${BUTTON_LABEL_MAX} characters once Slack expands its emoji, where Slack cuts them`,
           );
-        // The question is the card's body; without it the card is blank beside its buttons.
-        const card = cardWithBody(
-          displayTitle,
-          question,
-          [
-            Actions(
-              // Encode button id/value with the option index rather than the
-              // full value. Telegram caps callback_data at 64 bytes, and
-              // long values (e.g. ISO datetimes, URLs) push the JSON payload
-              // well past that. The onAction handlers resolve the index back
-              // to the real value via getAskQuestionRender(questionId).
-              options.map((opt, idx) =>
-                Button({
-                  id: `ncq:${questionId}:${idx}`,
-                  label: opt.label,
-                  value: String(idx),
-                  ...(opt.style ? { style: opt.style } : {}),
-                }),
-              ),
-            ),
-          ],
-          isSlackBridge,
-        );
+        if (isSlackBridge && slackEmoji(question).length > CARD_TEXT_MAX)
+          throw new Error(
+            `card body is over ${CARD_TEXT_MAX} characters once Slack expands its emoji, where Slack cuts it`,
+          );
+        // Buttons carry the option index, not its value: Telegram caps callback_data at 64 bytes, and the onAction
+        // handlers resolve the index back through getAskQuestionRender(questionId).
+        const card = questionCard({ title: displayTitle, question, questionId, options: cardOptions(options) });
+        // Slack's post adds what the adapter's card conversion cannot, such as a Text's button as its section's accessory.
+        if (isSlackBridge && config.postCard) return config.postCard(tid, card, threadHint);
         const result = await adapter.postMessage(tid, {
           card,
           fallbackText: `${displayTitle}\n\n${question}\nOptions: ${options.map((o) => o.label).join(', ')}`,
@@ -1483,7 +1567,7 @@ export function createChatSdkBridge(config: ChatSdkBridgeConfig): ChannelAdapter
         const checked = checkCardContent(content, bridgeChannelType);
         if ('issues' in checked) throw new CardSpecError(checked.issues);
         const card = checked.card.title ? { ...checked.card, title: fitCardTitle(checked.card.title) } : checked.card;
-        if (config.postCard) return config.postCard(tid, card);
+        if (config.postCard) return config.postCard(tid, card, threadHint);
         const result = await adapter.postMessage(tid, { card, fallbackText: checked.fallbackText });
         return result?.id;
       }
@@ -1875,7 +1959,7 @@ export function createChatSdkBridge(config: ChatSdkBridgeConfig): ChannelAdapter
             threadId = message.threadId;
           }
           const isMention =
-            target.isDM || message.isMention === true || config.detectRecoveredMention?.(message) === true;
+            target.isDM === true || message.isMention === true || config.detectRecoveredMention?.(message) === true;
           if (threadId === null && isMention && !target.isDM && config.threadRecoveredRootMention) {
             threadId = await config.threadRecoveredRootMention(target.platformId, message);
           }
@@ -2193,7 +2277,7 @@ export async function handleForwardedEvent(
         const originalContent = (
           ((interaction.message as Record<string, unknown>)?.content as string | undefined) || ''
         ).trim();
-        const render = questionId ? await getAskQuestionRender(questionId) : undefined;
+        const render = questionId ? scrubbedRender(await getAskQuestionRender(questionId)) : undefined;
         // custom_id carries an option index; decode back to the real value.
         const selectedOption = resolveSelectedOption(render, decoded.value, tail);
         if (!questionId || !selectedOption) {
@@ -2256,20 +2340,42 @@ export async function handleForwardedEvent(
           : originalContent
             ? [originalContent, selectedLabel].filter(Boolean).join('\n\n')
             : [`**${cardTitle}**`, originalDescription, selectedLabel].filter(Boolean).join('\n\n');
+        const clicked = interaction.message as { flags?: number; components?: V2Component[] } | undefined;
+        const v2 = ((clicked?.flags ?? 0) & DISCORD_COMPONENTS_V2) !== 0;
         try {
-          await fetch(`https://discord.com/api/v10/interactions/${interactionId}/${interactionToken}/callback`, {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({
-              type: 7, // UPDATE_MESSAGE: acknowledge and update in one call.
-              data: {
-                content: resolvedContent,
-                embeds: [],
-                components: [],
-                allowed_mentions: { parse: [] },
-              },
-            }),
-          });
+          const updated = await fetch(
+            `https://discord.com/api/v10/interactions/${interactionId}/${interactionToken}/callback`,
+            {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({
+                type: 7, // UPDATE_MESSAGE: acknowledge and update in one call.
+                data: v2
+                  ? {
+                      components: closedDiscordComponents(clicked?.components ?? [], `Decision: ${selectedLabel}`),
+                      allowed_mentions: { parse: [] },
+                    }
+                  : {
+                      content: resolvedContent,
+                      embeds: [],
+                      components: [],
+                      allowed_mentions: { parse: [] },
+                    },
+              }),
+            },
+          );
+          if (!updated.ok) {
+            const status = updated.status;
+            // The answer dispatches now; the refusal's detail is logged whenever its body arrives.
+            void updated.text().then(
+              (detail) =>
+                log.error('Discord refused the answered card update; the card still shows its buttons', {
+                  status,
+                  detail: detail.slice(0, 500),
+                }),
+              () => log.error('Discord refused the answered card update; the card still shows its buttons', { status }),
+            );
+          }
         } catch (err) {
           log.error('Failed to update interaction', { err });
         }

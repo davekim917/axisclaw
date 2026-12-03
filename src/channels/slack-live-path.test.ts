@@ -15,6 +15,22 @@ import type { ChannelSetup, InboundMessage } from './adapter.js';
 import { serveAttachments } from '../test-attachment-transport.js';
 
 const BOT_TOKEN = 'xoxb-live-path-test';
+/** A second app, one Slack declared an agent: its token carries `assistant:write`. */
+const AGENT_BOT_TOKEN = 'xoxb-live-path-agent';
+const AGENT_BOT_USER = 'U0OTHER';
+/** Declared apps whose fake answers differ: one in Socket Mode for stop presses, one whose threads Slack refuses. */
+const STOPPER_BOT_TOKEN = 'xoxb-live-path-stopper';
+const STOPPER_APP_TOKEN = 'xapp-live-path-stopper';
+const LOCAL_BOT_TOKEN = 'xoxb-live-path-local';
+/** Thread roots the fake answers specially in `agents.sessions.*`. */
+const OLD_THREAD_TS = '1790000200.000100';
+const LIMITED_THREAD_TS = '1790000201.000100';
+const REFUSED_APP_THREAD_TS = '1790000202.000100';
+const IDLE_LIMITED_THREAD_TS = '1790000203.000100';
+const CHANNEL_GONE_THREAD_TS = '1790000205.000100';
+const NO_PERMISSION_THREAD_TS = '1790000206.000100';
+const INVALID_NAME_THREAD_TS = '1790000207.000100';
+const INVALID_NAME_OLD_THREAD_TS = '1790000208.000100';
 const APP_TOKEN = 'xapp-live-path-test';
 const TEAM = 'T0TEAMTEST';
 const BOT_USER = 'U0BOT';
@@ -33,6 +49,11 @@ vi.mock('../env.js', async (importOriginal) => {
     readEnvFile: () => values,
   };
 });
+
+const mockRequestStop = vi.hoisted(() =>
+  vi.fn(async (_press: { sessionId: string }) => ({ status: 'requested' as const, messageId: 'stop-1' })),
+);
+vi.mock('../stop-work.js', () => ({ requestStop: mockRequestStop }));
 
 vi.mock('../webhook-server.js', async (importOriginal) => ({
   ...(await importOriginal<typeof import('../webhook-server.js')>()),
@@ -62,12 +83,45 @@ const noPhoto = {
 
 const REFUSED_BLOCKS = 'Blocks this fake Slack refuses';
 
-function webApi(method: string, body: Record<string, unknown>, port: number): Record<string, unknown> {
+function agentSession(method: string, body: Record<string, unknown>): Record<string, unknown> {
+  if (body.thread_ts === CHANNEL_GONE_THREAD_TS) return { ok: false, error: 'channel_not_found' };
+  if (body.thread_ts === NO_PERMISSION_THREAD_TS) return { ok: false, error: 'no_permission' };
+  if (body.thread_ts === OLD_THREAD_TS && method === 'agents.sessions.rename') {
+    return { ok: false, error: 'session_not_found' };
+  }
+  if (body.thread_ts === REFUSED_APP_THREAD_TS) return { ok: false, error: 'feature_disabled' };
+  if (body.thread_ts === INVALID_NAME_THREAD_TS && method === 'agents.sessions.rename') {
+    return { ok: false, error: 'invalid_name' };
+  }
+  if (body.thread_ts === INVALID_NAME_OLD_THREAD_TS) {
+    return { ok: false, error: method === 'agents.sessions.rename' ? 'session_not_found' : 'invalid_name' };
+  }
+  if (method === 'agents.sessions.rename') return { ok: true, title: `${String(body.title)} (as Slack stored it)` };
+  return { ok: true, status: body.status, ...(body.title ? { title: body.title } : {}) };
+}
+
+function webApi(
+  method: string,
+  body: Record<string, unknown>,
+  port: number,
+  auth: string | undefined,
+): Record<string, unknown> {
   switch (method) {
     case 'auth.test':
-      return { ok: true, user_id: BOT_USER, user: 'example-agent', team_id: TEAM, team: 'Example', bot_id: 'B0BOT' };
+      return auth === `Bearer ${AGENT_BOT_TOKEN}`
+        ? { ok: true, user_id: AGENT_BOT_USER, user: 'example-session-agent', team_id: TEAM, bot_id: 'B0AGENT' }
+        : { ok: true, user_id: BOT_USER, user: 'example-agent', team_id: TEAM, team: 'Example', bot_id: 'B0BOT' };
+    case 'assistant.threads.setStatus':
+      return { ok: true };
+    case 'agents.sessions.setStatus':
+    case 'agents.sessions.rename':
+      sessionCalls.push({ method, auth, ...body });
+      return agentSession(method, body);
     case 'apps.connections.open':
-      return { ok: true, url: `ws://127.0.0.1:${port}/link` };
+      return {
+        ok: true,
+        url: `ws://127.0.0.1:${port}/link?app=${encodeURIComponent((auth ?? '').replace('Bearer ', ''))}`,
+      };
     case 'users.info':
       return body.user === BOT_USER
         ? {
@@ -109,10 +163,11 @@ function webApi(method: string, body: Record<string, unknown>, port: number): Re
 let server: http.Server;
 let sockets: WebSocketServer;
 let socket: WebSocket | null = null;
-let sendEnvelope: (id: string, event: Record<string, unknown>) => Promise<void>;
+let sendEnvelope: (id: string, event: Record<string, unknown>, to?: WebSocket | null) => Promise<void>;
 const acks = new Map<string, () => void>();
 const apiCalls: Array<{ method: string; auth: string | undefined }> = [];
 const unfaked = new Set<string>();
+const sessionCalls: Array<Record<string, unknown>> = [];
 const posted: Array<Record<string, unknown>> = [];
 const inbound: Array<{ platformId: string; threadId: string | null; message: InboundMessage }> = [];
 const waiters: Array<() => void> = [];
@@ -121,6 +176,17 @@ let savedApiUrl: string | undefined;
 /** Holds the bot's own `users.info` answer, so the host's profile lookup is still in flight after setup. */
 let releaseBotProfile: () => void = () => {};
 const botProfileHeld = new Promise<void>((resolve) => (releaseBotProfile = resolve));
+/** Held requests by `<method> <thread_ts>`: the next such request waits until the test releases it. */
+const holds = new Map<string, Promise<void>>();
+function hold(method: string, threadTs: string): () => void {
+  let release = (): void => {};
+  holds.set(`${method} ${threadTs}`, new Promise<void>((resolve) => (release = resolve)));
+  return release;
+}
+/** Every status write for a thread, legacy typing included, in the order the fake answered it. */
+const statusWrites: Array<{ thread_ts: unknown; write: unknown }> = [];
+/** Socket Mode connections of apps other than the default one, by app token. */
+const appSockets = new Map<string, WebSocket>();
 
 function readBody(req: http.IncomingMessage): Promise<Record<string, unknown>> {
   return new Promise((resolve) => {
@@ -195,13 +261,48 @@ beforeAll(async () => {
     const body = await readBody(req);
     apiCalls.push({ method, auth: req.headers.authorization });
     if (method === 'users.info' && body.user === BOT_USER) await botProfileHeld;
+    const holdKey = `${method} ${String(body.thread_ts)}`;
+    const gate = holds.get(holdKey);
+    if (gate) {
+      holds.delete(holdKey);
+      await gate;
+    }
+    if (method === 'assistant.threads.setStatus') statusWrites.push({ thread_ts: body.thread_ts, write: 'legacy' });
+    if (method === 'agents.sessions.setStatus') statusWrites.push({ thread_ts: body.thread_ts, write: body.status });
+    const idleLimited =
+      method === 'agents.sessions.setStatus' &&
+      body.thread_ts === IDLE_LIMITED_THREAD_TS &&
+      body.status === 'active' &&
+      !sessionCalls.some((call) => call.thread_ts === IDLE_LIMITED_THREAD_TS && call.status === 'active');
+    if (idleLimited) {
+      sessionCalls.push({ method, auth: req.headers.authorization, ...body });
+      res.statusCode = 429;
+      res.setHeader('retry-after', '1');
+      res.end();
+      return;
+    }
+    if (method.startsWith('agents.sessions.') && body.thread_ts === LIMITED_THREAD_TS) {
+      sessionCalls.push({ method, ...body });
+      res.statusCode = 429;
+      res.setHeader('retry-after', '7');
+      res.end();
+      return;
+    }
+    if (method === 'auth.test') {
+      const agent = [AGENT_BOT_TOKEN, STOPPER_BOT_TOKEN, LOCAL_BOT_TOKEN]
+        .map((token) => `Bearer ${token}`)
+        .includes(req.headers.authorization ?? '');
+      res.setHeader('x-oauth-scopes', agent ? 'chat:write,assistant:write' : 'chat:write,channels:history');
+    }
     res.setHeader('content-type', 'application/json');
-    res.end(JSON.stringify(webApi(method, body, (server.address() as AddressInfo).port)));
+    res.end(JSON.stringify(webApi(method, body, (server.address() as AddressInfo).port, req.headers.authorization)));
   };
   server = http.createServer((req, res) => void answer(req, res));
   sockets = new WebSocketServer({ server, path: '/link' });
-  sockets.on('connection', (ws) => {
-    socket = ws;
+  sockets.on('connection', (ws, req) => {
+    const app = new URL(req.url ?? '', 'http://fake').searchParams.get('app');
+    if (app && app !== APP_TOKEN) appSockets.set(app, ws);
+    else socket = ws;
     ws.on('message', (data) => {
       const { envelope_id: id } = JSON.parse(data.toString()) as { envelope_id: string };
       acks.get(id)?.();
@@ -213,14 +314,14 @@ beforeAll(async () => {
   savedApiUrl = process.env.SLACK_API_URL;
   process.env.SLACK_API_URL = `http://127.0.0.1:${port}/api/`;
 
-  sendEnvelope = (id, payload) =>
+  sendEnvelope = (id, payload, to = socket) =>
     new Promise((resolve, reject) => {
       const timer = setTimeout(() => reject(new Error(`envelope ${id} was never acknowledged`)), 5_000);
       acks.set(id, () => {
         clearTimeout(timer);
         resolve();
       });
-      socket!.send(JSON.stringify({ envelope_id: id, type: 'events_api', accepts_response_payload: false, payload }));
+      to!.send(JSON.stringify({ envelope_id: id, type: 'events_api', accepts_response_payload: false, payload }));
     });
 
   // A restarted host finds the bot's profile already in the SDK's persisted user cache, so the SDK renders a mention
@@ -466,7 +567,7 @@ describe('Slack inbound through the real adapter and Socket Mode client', () => 
 
   it('delivers a composer list past the markdown parse budget with its punctuation as typed', async () => {
     inbound.length = 0;
-    const typed = `${'select source_data.x from schema.table where x = 1; '.repeat(240)}R&D, typed &#95; &lt; &amp; <@U0OTHER>`;
+    const typed = `${'select sample_data.x from schema.table where x = 1; '.repeat(240)}R&D, typed &#95; &lt; &amp; <@U0OTHER>`;
     await sendEnvelope(
       'env-long-list',
       message({
@@ -736,6 +837,363 @@ describe('Slack inbound through the real adapter and Socket Mode client', () => 
     await expect(refused).rejects.toThrow(
       'Slack rejected blocks (invalid_blocks): ["must be a valid url [json-pointer:/blocks/0/accessory/url]"',
     );
+  });
+
+  describe('agent sessions', () => {
+    const thread = (ts: string) => `slack:${CHANNEL}:${ts}`;
+    const callsFor = (token: string) => sessionCalls.filter((call) => call.auth === `Bearer ${token}`);
+    const agentCalls = () => callsFor(AGENT_BOT_TOKEN);
+    const statuses = (ts: string) =>
+      sessionCalls
+        .filter((call) => call.thread_ts === ts && call.method === 'agents.sessions.setStatus')
+        .map((c) => c.status);
+    const app = async (
+      channelType: string,
+      botToken: string,
+      options: { appToken?: string; agentSessions?: boolean } = { agentSessions: true },
+    ) => {
+      const { registerSlackWorkspace } = await import('./slack.js');
+      registerSlackWorkspace({ channelType, botToken, signingSecret: 'unused', ...options });
+      await registry.startChannelAdapter(channelType);
+      return registry.getChannelAdapterExact(channelType)!;
+    };
+    const agentApp = () => app('slack-agent', AGENT_BOT_TOKEN);
+    const stopEvent = (ts: string) => ({
+      ...message({ type: 'agent_session_stopped', channel: CHANNEL, ts: `${ts}9` }),
+      event: {
+        type: 'agent_session_stopped',
+        channel: CHANNEL,
+        thread_ts: ts,
+        user: HUMAN,
+        streaming_message_ts: [],
+        event_ts: `${ts}9`,
+      },
+    });
+
+    it('opens a session in a declared app’s thread when work starts, once, and leaves it active when work ends', async () => {
+      const adapter = await agentApp();
+      sessionCalls.length = 0;
+
+      await adapter.setTyping!(`slack:${CHANNEL}`, thread('1790000100.000100'));
+      await adapter.setTyping!(`slack:${CHANNEL}`, thread('1790000100.000100'));
+      await adapter.clearTyping!(`slack:${CHANNEL}`, thread('1790000100.000100'));
+
+      expect(agentCalls()).toEqual([
+        expect.objectContaining({
+          method: 'agents.sessions.setStatus',
+          channel_id: CHANNEL,
+          thread_ts: '1790000100.000100',
+          status: 'processing',
+        }),
+        expect.objectContaining({
+          method: 'agents.sessions.setStatus',
+          thread_ts: '1790000100.000100',
+          status: 'active',
+        }),
+      ]);
+    });
+
+    it('keeps the stop button while another session still works in the same thread', async () => {
+      const adapter = await agentApp();
+      sessionCalls.length = 0;
+      const shared = '1790000110.000100';
+
+      await adapter.setTyping!(`slack:${CHANNEL}`, thread(shared), undefined, 'session-a');
+      await adapter.setTyping!(`slack:${CHANNEL}`, thread(shared), undefined, 'session-b');
+      await adapter.clearTyping!(`slack:${CHANNEL}`, thread(shared), 'session-a');
+      expect(statuses(shared)).toEqual(['processing']);
+
+      await adapter.clearTyping!(`slack:${CHANNEL}`, thread(shared), 'session-b');
+      expect(statuses(shared)).toEqual(['processing', 'active']);
+    });
+
+    it('retries an idle write Slack rate-limits, so the loader does not stay', async () => {
+      const adapter = await agentApp();
+      sessionCalls.length = 0;
+
+      await adapter.setTyping!(`slack:${CHANNEL}`, thread(IDLE_LIMITED_THREAD_TS));
+      await adapter.clearTyping!(`slack:${CHANNEL}`, thread(IDLE_LIMITED_THREAD_TS));
+
+      await vi.waitFor(() => expect(statuses(IDLE_LIMITED_THREAD_TS)).toEqual(['processing', 'active', 'active']), {
+        timeout: 4_000,
+      });
+    });
+
+    const writes = (ts: string) => statusWrites.filter((w) => w.thread_ts === ts).map((w) => w.write);
+
+    it('never lets an older legacy typing call land after the idle write', async () => {
+      const adapter = await agentApp();
+      const ts = '1790000130.000100';
+      const release = hold('assistant.threads.setStatus', ts);
+
+      const first = adapter.setTyping!(`slack:${CHANNEL}`, thread(ts), 'is thinking…', 'session-a');
+      await vi.waitFor(() => expect(writes(ts)).toEqual(['processing']));
+      const second = adapter.setTyping!(`slack:${CHANNEL}`, thread(ts), 'is thinking…', 'session-a');
+      const idle = adapter.clearTyping!(`slack:${CHANNEL}`, thread(ts), 'session-a');
+      await new Promise((resolve) => setTimeout(resolve, 200));
+      expect(writes(ts)).toEqual(['processing']);
+
+      release();
+      await Promise.all([first, second, idle]);
+      expect(writes(ts)).toEqual(['processing', 'legacy', 'active']);
+    });
+
+    it('never lets an older processing write land after the idle write', async () => {
+      const adapter = await agentApp();
+      const ts = '1790000131.000100';
+      const release = hold('agents.sessions.setStatus', ts);
+
+      const typing = adapter.setTyping!(`slack:${CHANNEL}`, thread(ts), undefined, 'session-a');
+      const idle = adapter.clearTyping!(`slack:${CHANNEL}`, thread(ts), 'session-a');
+      await new Promise((resolve) => setTimeout(resolve, 200));
+      release();
+      await Promise.all([typing, idle]);
+
+      expect(writes(ts).at(-1)).toBe('active');
+    });
+
+    it('never lets a late idle write take the stop button from the next turn', async () => {
+      const adapter = await agentApp();
+      const ts = '1790000132.000100';
+      const release = hold('assistant.threads.setStatus', ts);
+
+      const turnOne = adapter.setTyping!(`slack:${CHANNEL}`, thread(ts), 'is thinking…', 'session-a');
+      await vi.waitFor(() => expect(writes(ts)).toEqual(['processing']));
+      const idle = adapter.clearTyping!(`slack:${CHANNEL}`, thread(ts), 'session-a');
+      const turnTwo = adapter.setTyping!(`slack:${CHANNEL}`, thread(ts), 'is thinking…', 'session-a');
+      release();
+      await Promise.all([turnOne, idle, turnTwo]);
+
+      expect(writes(ts)).not.toContain('active');
+      expect(writes(ts).at(-1)).not.toBe('active');
+      await adapter.clearTyping!(`slack:${CHANNEL}`, thread(ts), 'session-a');
+      expect(writes(ts).at(-1)).toBe('active');
+    });
+
+    it('moves on past a status write that never settles; one Slack applies late still lands last', async () => {
+      const { _setSlackSessionWriteTimeoutForTesting } = await import('./slack-agent-sessions.js');
+      _setSlackSessionWriteTimeoutForTesting(200);
+      const adapter = await agentApp();
+      const ts = '1790000133.000100';
+      const release = hold('assistant.threads.setStatus', ts);
+      try {
+        await adapter.setTyping!(`slack:${CHANNEL}`, thread(ts), 'is thinking…', 'session-a');
+        await adapter.clearTyping!(`slack:${CHANNEL}`, thread(ts), 'session-a');
+        await adapter.setTyping!(`slack:${CHANNEL}`, thread(ts), 'is thinking…', 'session-a');
+        await adapter.clearTyping!(`slack:${CHANNEL}`, thread(ts), 'session-a');
+        expect(writes(ts)).toEqual(['processing', 'active', 'processing', 'legacy', 'active']);
+      } finally {
+        release();
+        _setSlackSessionWriteTimeoutForTesting(15_000);
+      }
+
+      // The timed-out request is only abandoned, not cancelled: when Slack finally applies it, it lands after the
+      // newer idle write, and the thread shows a stale loader until its next write (a known limit).
+      await vi.waitFor(() =>
+        expect(writes(ts)).toEqual(['processing', 'active', 'processing', 'legacy', 'active', 'legacy']),
+      );
+    });
+
+    it('renames a declared app’s session and returns the title Slack stored', async () => {
+      const adapter = await agentApp();
+      sessionCalls.length = 0;
+
+      await expect(adapter.renameThread!(thread('1790000100.000100'), 'Quarterly plan')).resolves.toBe(
+        'Quarterly plan (as Slack stored it)',
+      );
+      expect(agentCalls()).toEqual([
+        expect.objectContaining({
+          method: 'agents.sessions.rename',
+          channel_id: CHANNEL,
+          thread_ts: '1790000100.000100',
+          title: 'Quarterly plan',
+        }),
+      ]);
+    });
+
+    it('names a thread from before sessions by opening its session with the title, in one more call', async () => {
+      const adapter = await agentApp();
+      sessionCalls.length = 0;
+
+      await expect(adapter.renameThread!(thread(OLD_THREAD_TS), 'Old thread')).resolves.toBe('Old thread');
+      expect(agentCalls().map(({ method, status, title }) => [method, status, title])).toEqual([
+        ['agents.sessions.rename', undefined, 'Old thread'],
+        ['agents.sessions.setStatus', 'active', 'Old thread'],
+      ]);
+    });
+
+    it('reports Slack refusing the name as a refused name, in one call, and sends names without #', async () => {
+      const adapter = await agentApp();
+      const { ChannelNameRefusedError } = await import('./adapter.js');
+      sessionCalls.length = 0;
+
+      await expect(adapter.renameThread!(thread(INVALID_NAME_THREAD_TS), 'Any name')).rejects.toBeInstanceOf(
+        ChannelNameRefusedError,
+      );
+      expect(sessionCalls).toHaveLength(1);
+      expect(adapter.threadNameFor!('Fix example #1234 renaming sample widgets in the demo screen', false)).toBe(
+        'Fix example 1234 renaming sample widgets in the demo screen',
+      );
+      expect(adapter.threadNameFor!('Fix example #1235 removing the sample-widget sync', true)).toBe(
+        'Fix example removing the sample-widget sync',
+      );
+    });
+
+    it('reports a name refused while opening a session for a thread from before sessions as a refused name', async () => {
+      const adapter = await agentApp();
+      const { ChannelNameRefusedError } = await import('./adapter.js');
+      sessionCalls.length = 0;
+
+      await expect(adapter.renameThread!(thread(INVALID_NAME_OLD_THREAD_TS), 'Any name')).rejects.toBeInstanceOf(
+        ChannelNameRefusedError,
+      );
+      expect(agentCalls().map(({ method }) => method)).toEqual(['agents.sessions.rename', 'agents.sessions.setStatus']);
+    });
+
+    it('hands a rate limit’s wait to the caller instead of sleeping through it', async () => {
+      const adapter = await agentApp();
+      const { ChannelRateLimitedError } = await import('./adapter.js');
+      sessionCalls.length = 0;
+
+      const rename = adapter.renameThread!(thread(LIMITED_THREAD_TS), 'Busy thread');
+      await expect(rename).rejects.toBeInstanceOf(ChannelRateLimitedError);
+      await expect(rename).rejects.toMatchObject({ retryAfterMs: 7000 });
+      expect(sessionCalls).toHaveLength(1);
+    });
+
+    it('leaves an app without assistant:write exactly as it was: no session calls, no thread names', async () => {
+      const adapter = registry.getChannelAdapterExact('slack')!;
+      sessionCalls.length = 0;
+
+      await adapter.setTyping!(`slack:${CHANNEL}`, thread('1790000101.000100'));
+
+      expect(adapter.renameThread).toBeUndefined();
+      expect(adapter.clearTyping).toBeUndefined();
+      expect(sessionCalls).toEqual([]);
+    });
+
+    it('leaves an app holding assistant:write that the operator has not opted in untouched', async () => {
+      const adapter = await app('slack-not-opted-in', AGENT_BOT_TOKEN, {});
+      sessionCalls.length = 0;
+
+      await adapter.setTyping!(`slack:${CHANNEL}`, thread('1790000107.000100'));
+
+      expect(adapter.renameThread).toBeUndefined();
+      expect(adapter.clearTyping).toBeUndefined();
+      expect(sessionCalls).toEqual([]);
+    });
+
+    it('refuses only the thread when Slack’s refusal can be about one conversation, first call or not', async () => {
+      const adapter = await app('slack-local', LOCAL_BOT_TOKEN);
+      sessionCalls.length = 0;
+
+      await adapter.setTyping!(`slack:${CHANNEL}`, thread(CHANNEL_GONE_THREAD_TS));
+      await adapter.setTyping!(`slack:${CHANNEL}`, thread('1790000120.000100'));
+      await adapter.setTyping!(`slack:${CHANNEL}`, thread(NO_PERMISSION_THREAD_TS));
+      await adapter.setTyping!(`slack:${CHANNEL}`, thread('1790000121.000100'));
+      // A refused thread is not asked again; a working one still is.
+      await adapter.clearTyping!(`slack:${CHANNEL}`, thread(CHANNEL_GONE_THREAD_TS));
+      await adapter.setTyping!(`slack:${CHANNEL}`, thread(CHANNEL_GONE_THREAD_TS));
+
+      expect(adapter.renameThread).toBeDefined();
+      expect(callsFor(LOCAL_BOT_TOKEN).map(({ thread_ts, status }) => [thread_ts, status])).toEqual([
+        [CHANNEL_GONE_THREAD_TS, 'processing'],
+        ['1790000120.000100', 'processing'],
+        [NO_PERMISSION_THREAD_TS, 'processing'],
+        ['1790000121.000100', 'processing'],
+      ]);
+    });
+
+    it('hands a declared app’s stop press, as the presser, to the session working in the thread and nothing else', async () => {
+      const adapter = await app('slack-stopper', STOPPER_BOT_TOKEN, {
+        appToken: STOPPER_APP_TOKEN,
+        agentSessions: true,
+      });
+      await vi.waitFor(() => expect(appSockets.get(STOPPER_APP_TOKEN)).toBeDefined());
+      const ts = '1790000104.000100';
+      await adapter.setTyping!(`slack:${CHANNEL}`, thread(ts), undefined, 'session-working');
+      inbound.length = 0;
+      sessionCalls.length = 0;
+      mockRequestStop.mockClear();
+
+      await sendEnvelope('env-stop', stopEvent(ts), appSockets.get(STOPPER_APP_TOKEN));
+      await vi.waitFor(() => expect(mockRequestStop).toHaveBeenCalled());
+
+      // One target, the working session: the router never sees the press, so no other wiring in the room is stopped
+      // and a wiring that engages on a keyword cannot miss it.
+      expect(mockRequestStop.mock.calls).toEqual([
+        [
+          {
+            sessionId: 'session-working',
+            userId: `slack-stopper:${HUMAN}`,
+            threadId: thread(ts),
+            pressId: expect.any(String),
+          },
+        ],
+      ]);
+      await new Promise((resolve) => setTimeout(resolve, 100));
+      expect(inbound).toEqual([]);
+      expect(sessionCalls).toEqual([]);
+    });
+
+    it('still stops the other working session when stopping one throws', async () => {
+      const adapter = await app('slack-stopper', STOPPER_BOT_TOKEN, {
+        appToken: STOPPER_APP_TOKEN,
+        agentSessions: true,
+      });
+      await vi.waitFor(() => expect(appSockets.get(STOPPER_APP_TOKEN)).toBeDefined());
+      const ts = '1790000110.000100';
+      await adapter.setTyping!(`slack:${CHANNEL}`, thread(ts), undefined, 'session-one');
+      await adapter.setTyping!(`slack:${CHANNEL}`, thread(ts), undefined, 'session-two');
+      mockRequestStop.mockClear();
+      mockRequestStop.mockRejectedValueOnce(new Error('inbound.db is locked'));
+
+      await sendEnvelope('env-stop-two', stopEvent(ts), appSockets.get(STOPPER_APP_TOKEN));
+      await vi.waitFor(() => expect(mockRequestStop).toHaveBeenCalledTimes(2));
+
+      expect(mockRequestStop.mock.calls.map(([press]) => press.sessionId)).toEqual(['session-one', 'session-two']);
+    });
+
+    it('stops nothing when no session of this app is working in the pressed thread', async () => {
+      mockRequestStop.mockClear();
+      inbound.length = 0;
+
+      await sendEnvelope('env-stop-idle', stopEvent('1790000109.000100'), appSockets.get(STOPPER_APP_TOKEN));
+      await new Promise((resolve) => setTimeout(resolve, 300));
+
+      expect(mockRequestStop).not.toHaveBeenCalled();
+      expect(inbound).toEqual([]);
+    });
+
+    it('ignores a stop press to an app that has not opted in', async () => {
+      inbound.length = 0;
+      sessionCalls.length = 0;
+
+      await sendEnvelope('env-stop-not-opted-in', stopEvent('1790000108.000100'));
+      await new Promise((resolve) => setTimeout(resolve, 300));
+
+      expect(mockRequestStop).not.toHaveBeenCalled();
+      expect(inbound).toEqual([]);
+      expect(sessionCalls).toEqual([]);
+    });
+
+    it('turns sessions off on an app-wide refusal, still ending the work already shown', async () => {
+      const adapter = await agentApp();
+      expect(adapter.renameThread).toBeDefined();
+      sessionCalls.length = 0;
+
+      await adapter.setTyping!(`slack:${CHANNEL}`, thread('1790000102.000100'));
+      await adapter.setTyping!(`slack:${CHANNEL}`, thread(REFUSED_APP_THREAD_TS));
+      await adapter.setTyping!(`slack:${CHANNEL}`, thread('1790000103.000100'));
+      expect(adapter.renameThread).toBeUndefined();
+
+      await adapter.clearTyping!(`slack:${CHANNEL}`, thread('1790000102.000100'));
+      expect(agentCalls().map(({ thread_ts, status }) => [thread_ts, status])).toEqual([
+        ['1790000102.000100', 'processing'],
+        [REFUSED_APP_THREAD_TS, 'processing'],
+        ['1790000102.000100', 'active'],
+      ]);
+    });
   });
 
   it('answers every Web API call the host made, so no step ran on a faked failure', () => {

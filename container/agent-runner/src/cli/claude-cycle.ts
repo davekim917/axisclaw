@@ -117,8 +117,10 @@ async function runAttempt(
   overflow: NodeJS.WritableStream | undefined,
   onChild: (child: ChildProcess | undefined) => void,
 ): Promise<Attempt> {
+  const env: NodeJS.ProcessEnv = { ...plan.env, [slot.envName]: slot.value };
+  env.CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC ??= '1';
   const child = spawn(executable, plan.args, {
-    env: { ...plan.env, [slot.envName]: slot.value },
+    env,
     stdio: ['pipe', 'pipe', 'inherit'],
   });
   onChild(child);

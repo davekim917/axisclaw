@@ -67,7 +67,7 @@ export interface LiveWorkDeps {
 }
 
 async function defaultLinkFor(threadId: string): Promise<string | null> {
-  const { threadPermalink } = await import('./dashboard/api/observatory.js');
+  const { threadPermalink } = await import('./thread-links.js');
   return threadPermalink(threadId);
 }
 

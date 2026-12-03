@@ -81,7 +81,9 @@ afterEach(() => fs.rmSync(TEST_ROOT, { recursive: true, force: true }));
 
 describe('archive retrieval helpers', () => {
   it('removes high-frequency stop words from bounded FTS candidate generation', () => {
-    expect(sanitizeArchiveFtsQuery('Where is https://initech.com DNS hosted?')).toBe('"initech" OR "dns" OR "hosted"');
+    expect(sanitizeArchiveFtsQuery('Where is https://initech.example.com DNS hosted?')).toBe(
+      '"initech" OR "example" OR "dns" OR "hosted"',
+    );
   });
 
   it('refuses every read of the index until the boot migration has completed', () => {
@@ -116,7 +118,7 @@ describe('archive retrieval helpers', () => {
   });
 
   it('reads only its own tenant’s table and prioritizes the current thread', () => {
-    add('a', 'ag-a', 'Initech DNS is managed in Wix.');
+    add('a', 'ag-a', 'Initech DNS is managed in ExampleHost.');
     add('b', 'ag-a', 'Initech DNS notes from another thread.', 'discord:g:c:other');
     add('x', 'ag-foreign', 'Initech DNS is managed by a malicious foreign row.');
 
@@ -125,9 +127,9 @@ describe('archive retrieval helpers', () => {
   });
 
   it('returns every copy its workgroup recorded for a message, though it indexes one, and no other workgroup’s', () => {
-    add('1:ag-a', 'ag-a', 'Initech DNS is managed in Wix.', undefined, undefined, 'acme');
-    add('1:ag-b', 'ag-b', 'Initech DNS is managed in Wix.', undefined, undefined, 'acme');
-    add('1:ag-c', 'ag-c', 'Initech DNS is managed in Wix.', undefined, undefined, 'globex');
+    add('1:ag-a', 'ag-a', 'Initech DNS is managed in ExampleHost.', undefined, undefined, 'acme');
+    add('1:ag-b', 'ag-b', 'Initech DNS is managed in ExampleHost.', undefined, undefined, 'acme');
+    add('1:ag-c', 'ag-c', 'Initech DNS is managed in ExampleHost.', undefined, undefined, 'globex');
     const db = new Database(path.join(TEST_ROOT, 'archive.db'));
     expect(
       db.prepare(`SELECT COUNT(*) AS n FROM ${archiveSearchTable(archivePartitionId(db, 'workgroup:acme')!)}`).get(),
@@ -172,7 +174,7 @@ describe('archive retrieval helpers', () => {
   });
 
   it('finds an agent group’s message in the workgroup it was in when it archived it, and only there', () => {
-    add('1:ag-b', 'ag-b', 'Initech DNS is managed in Wix.', undefined, undefined, 'acme');
+    add('1:ag-b', 'ag-b', 'Initech DNS is managed in ExampleHost.', undefined, undefined, 'acme');
     add('22:ag-b', 'ag-b', 'Initech DNS moved to a new registrar.', undefined, undefined, 'globex');
 
     expect(evidence('workgroup:acme', 'Initech DNS')).toEqual(['1:ag-b']);
@@ -260,7 +262,7 @@ describe('archive retrieval helpers', () => {
         role: 'user',
         senderId: 'discord:u',
         senderName: 'Operator',
-        text: 'Initech DNS is managed in Wix.',
+        text: 'Initech DNS is managed in ExampleHost.',
         sentAt: '2026-07-25T00:00:01.000Z',
       },
       { workgroupId: 'acme' },
@@ -276,7 +278,7 @@ describe('archive retrieval helpers', () => {
             platformId: 'discord:111111111111111111:444444444444444444',
             threadId: null,
             sentAt: '2026-07-25T00:00:01.000Z',
-            text: 'Initech DNS is managed in Wix.',
+            text: 'Initech DNS is managed in ExampleHost.',
           },
         ],
         currentMessagingGroupId: 'mg',
@@ -467,7 +469,7 @@ describe('archive retrieval helpers', () => {
         threadId: 'discord:g:c:t',
         role: 'user',
         senderId: 'discord:renamed',
-        senderName: 'Morgan Lee',
+        senderName: 'Test Person Two',
         text: 'after rename',
         sentAt: '2026-07-25T00:00:02.000Z',
       },
@@ -480,7 +482,7 @@ describe('archive retrieval helpers', () => {
         messagingGroupId: 'mg-rename',
         threadId: 'discord:g:c:t',
       }),
-    ).toEqual([{ senderName: 'Morgan Lee', senderId: 'discord:renamed' }]);
+    ).toEqual([{ senderName: 'Test Person Two', senderId: 'discord:renamed' }]);
   });
 });
 

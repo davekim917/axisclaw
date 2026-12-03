@@ -1,8 +1,6 @@
 import { getCurrentInReplyTo } from '../db/session-state.js';
 import {
   cancelWorkContinuation,
-  DONE_PROPOSAL_REASON_MAX_CHARS,
-  proposeDone as recordDoneProposal,
   queueWorkContinuation,
   WORK_CONTINUATION_CHAIN_MAX,
   WORK_CONTINUATION_TASK_MAX_CHARS,
@@ -69,42 +67,5 @@ export const cancelContinuation: McpToolDefinition = {
   },
 };
 
-/** A PROPOSAL, not a close: nothing is stopped or archived; only an operator can end the work. */
-export const proposeDone: McpToolDefinition = {
-  tool: {
-    name: 'propose_done',
-    description:
-      'Tell the operator you believe this thread is finished, with a one-line reason. ' +
-      'This is a PROPOSAL, not a close: nothing stops, and you keep working if more arrives — only the operator decides. ' +
-      'Callable only once you have delivered the result and hold no continuation. ' +
-      'A `[system] … asked to close this thread` message IS that decision: finish or checkpoint, ' +
-      'report state (done / lost / next), then call this to confirm.',
-    inputSchema: {
-      type: 'object' as const,
-      additionalProperties: false,
-      properties: {
-        reason: {
-          type: 'string',
-          minLength: 1,
-          maxLength: DONE_PROPOSAL_REASON_MAX_CHARS,
-          description: 'One line on what was finished and how you know — this is what the operator reads.',
-        },
-      },
-      required: ['reason'],
-    },
-  },
-  async handler(args) {
-    if (Object.keys(args).some((key) => key !== 'reason')) return err('unknown input field');
-    const reason = typeof args.reason === 'string' ? args.reason.trim() : '';
-    if (!reason) return err(`reason is required (1-${DONE_PROPOSAL_REASON_MAX_CHARS} chars after trimming)`);
-    if (reason.length > DONE_PROPOSAL_REASON_MAX_CHARS) {
-      return err(
-        `reason is ${reason.length} chars after trimming; max is ${DONE_PROPOSAL_REASON_MAX_CHARS} — shorten it and retry`,
-      );
-    }
-    const proposal = recordDoneProposal(reason);
-    return ok(`Close proposed at ${proposal.proposed_at}. The operator decides; nothing has stopped.`);
-  },
-};
 
-registerTools([continueWork, cancelContinuation, proposeDone]);
+registerTools([continueWork, cancelContinuation]);

@@ -30,6 +30,8 @@ const NO_BOOT_REQUIRED: Record<string, string> = {
     'imports mcp-tools/memory-write.ts for writeMemoryFile; the mailbox arrives via that module’s registerTools import and no mailbox op is ever called',
   'codex-plugin-registration.ts':
     'reaches the mailbox only through codex-app-server -> codex-rate-limits, which the registration path never calls; it registers Codex plugins and writes CODEX_HOME config from an agent shell, and booting there would make that shell a second writer of outbound.db',
+  'codex-plugin-snapshot-build.ts':
+    'reaches the mailbox through the same codex-companion-setup -> codex-app-server path as codex-plugin-registration.ts and calls no op of it; it runs in a host-started builder container with no session DBs mounted at all',
   'scheduling/wiki-lint-gate.ts':
     'calls exactly one op, readSeriesLastCompletedRun, which opens its own read-only inbound and outbound handles and closes them; the gate runs as a pre-task subprocess alongside the runner that owns outbound.db, so booting would make a read-only gate a second writer of the fork schema',
 };

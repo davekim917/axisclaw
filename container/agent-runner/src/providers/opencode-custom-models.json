@@ -1,0 +1,32 @@
+{
+  "bedrock-runtime": {
+    "global.amazon.ergo-1.0": {
+      "alias": "ergo",
+      "limit": {
+        "context": 1048568,
+        "output": 32000
+      }
+    },
+    "us.amazon.ergo-1.0": {
+      "limit": {
+        "context": 1048568,
+        "output": 32000
+      }
+    }
+  },
+  "subq": {
+    "subq-savant-latest": {
+      "alias": "savant",
+      "limit": {
+        "context": 4000000,
+        "output": 32000
+      }
+    },
+    "subq-savant-1.4": {
+      "limit": {
+        "context": 4000000,
+        "output": 32000
+      }
+    }
+  }
+}

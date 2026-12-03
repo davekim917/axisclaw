@@ -15,13 +15,13 @@ import {
   getWorkContinuation,
   isWorkContinuationRunnable,
   markWorkContinuationRunning,
-  getStickyFast,
+  getStickySpeedTier,
   queueWorkContinuation,
   requeueWorkContinuationIfMatches,
   resetWorkContinuationForRealInbound,
   clearWorkContinuationIfMatches,
   cancelWorkContinuation,
-  setStickyFast,
+  setStickySpeedTier,
   shouldPostInfraWarning,
   INFRA_WARNING_COOLDOWN_MS,
 } from './session-state.js';
@@ -137,12 +137,12 @@ describe('session-state — legacy migration', () => {
 });
 
 describe('session-state — sticky fast mode', () => {
-  test('round-trips both on and off states', () => {
-    expect(getStickyFast()).toBeUndefined();
-    setStickyFast(true);
-    expect(getStickyFast()).toBe(true);
-    setStickyFast(false);
-    expect(getStickyFast()).toBe(false);
+  test('round-trips each speed tier', () => {
+    expect(getStickySpeedTier()).toBeUndefined();
+    for (const tier of ['fast', 'ultrafast', 'standard'] as const) {
+      setStickySpeedTier(tier);
+      expect(getStickySpeedTier()).toBe(tier);
+    }
   });
 });
 

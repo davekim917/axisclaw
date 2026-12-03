@@ -51,7 +51,7 @@ import {
 } from './task-list-host.js';
 
 const PLATFORM = 'slack:C0AAA';
-const THREAD = 'slack:C0AAA:1786621514.008659';
+const THREAD = 'slack:C0AAA:1700000000.100001';
 
 function now(): string {
   return new Date().toISOString();
@@ -119,7 +119,7 @@ function seedDeliveredList(sessionId: string, route: { platformId?: string; thre
       timestamp: new Date(Date.now() - 60_000).toISOString(),
     },
   );
-  recordDelivered(sessionId, 'list-1', '1786621600.000100');
+  recordDelivered(sessionId, 'list-1', '1700000600.000100');
   writeListState(sessionId);
 }
 
@@ -139,7 +139,7 @@ function writeListState(sessionId: string, overrides: Record<string, unknown> = 
     threadId: THREAD,
     postOutboundId: 'list-1',
     postSeq: 3,
-    platformMessageId: '1786621600.000100',
+    platformMessageId: '1700000600.000100',
     postedAt: now(),
     updatedAt: now(),
     finished: false,
@@ -256,7 +256,7 @@ describe('task list delivery (switch on)', () => {
         threadId: THREAD,
         content: {
           operation: 'edit',
-          messageId: '1786621600.000100',
+          messageId: '1700000600.000100',
           text: 'Migrating\n✓ Ran it\n◌ Verify (interrupted)',
           subtext: 'stopped · todos as of <!date^1^{time} ({ago})|3:00 PM>',
         },
@@ -272,7 +272,7 @@ describe('task list delivery (switch on)', () => {
     const calls = captureAdapter();
     await settleTaskListOnKill(sessionId, 'absolute-ceiling');
     expect(calls).toHaveLength(1);
-    expect(calls[0].content.messageId).toBe('1786621600.000100');
+    expect(calls[0].content.messageId).toBe('1700000600.000100');
     expect(calls[0].threadId).toBe(THREAD);
   });
 
@@ -330,7 +330,7 @@ describe('task list delivery (switch on)', () => {
       sessionId,
       'late-edit',
       'task_list',
-      { operation: 'edit', messageId: '1786621600.000100', text: 'Migrating\n✓ Ran it\n✱ Verify' },
+      { operation: 'edit', messageId: '1700000600.000100', text: 'Migrating\n✓ Ran it\n✱ Verify' },
       { timestamp: new Date(Date.now() - 1_000).toISOString() },
     );
     const calls = captureAdapter();
@@ -347,7 +347,7 @@ describe('task list delivery (switch on)', () => {
       sessionId,
       'resumed-edit',
       'task_list',
-      { operation: 'edit', messageId: '1786621600.000100', text: 'Migrating\n✓ Ran it\n✓ Verified' },
+      { operation: 'edit', messageId: '1700000600.000100', text: 'Migrating\n✓ Ran it\n✓ Verified' },
       { timestamp: new Date(Date.now() + 1_000).toISOString() },
     );
     await deliverSessionMessages(session);
@@ -449,14 +449,14 @@ describe('task list delivery (switch on)', () => {
     writeListState(sessionId, {
       postOutboundId: 'list-2',
       platformMessageId: null,
-      supersedes: { outboundId: 'list-1', platformMessageId: '1786621600.000100' },
+      supersedes: { outboundId: 'list-1', platformMessageId: '1700000600.000100' },
     });
     const calls = captureAdapter();
     await settleTaskListOnKill(sessionId, 'absolute-ceiling');
     expect(calls).toHaveLength(1);
     expect(calls[0].content).toMatchObject({
       operation: 'edit',
-      messageId: '1786621600.000100',
+      messageId: '1700000600.000100',
       text: 'Migrating\n✓ Ran it\n◌ Verify (interrupted)',
     });
     // The replacement never shows.
@@ -572,13 +572,13 @@ describe('task list delivery (switch on)', () => {
     expect(sent).toEqual([]);
 
     // Another session's list on the same platform waits too.
-    const other = await resolveSession('ag-1', 'mg-1', 'slack:C0AAA:1786621514.999999', 'per-thread');
+    const other = await resolveSession('ag-1', 'mg-1', 'slack:C0AAA:1700000000.999999', 'per-thread');
     insertRow(
       other.session.id,
       'other-1',
       'task_list',
       { text: 'other list' },
-      { threadId: 'slack:C0AAA:1786621514.999999' },
+      { threadId: 'slack:C0AAA:1700000000.999999' },
     );
     await deliverSessionMessages(other.session);
     expect(sent).toEqual([]);
@@ -695,7 +695,7 @@ describe('task list delivery (switch on)', () => {
         sessionId,
         `edit-${i}`,
         'task_list',
-        { operation: 'edit', messageId: '1786621600.000100', text },
+        { operation: 'edit', messageId: '1700000600.000100', text },
         { timestamp: new Date(base + i).toISOString() },
       );
     }
@@ -747,7 +747,7 @@ describe('task list delivery (switch on)', () => {
       const sessionId = await seed();
       const { calls, deleted } = deletingAdapter();
       const session = await postList(sessionId);
-      retire(sessionId, 'retire-1', 'plat-1', { threadId: 'slack:C0AAA:1786621514.999999' });
+      retire(sessionId, 'retire-1', 'plat-1', { threadId: 'slack:C0AAA:1700000000.999999' });
       await deliverSessionMessages(session);
       expect(deleted).toEqual([{ channelType: 'slack', platformId: PLATFORM, threadId: THREAD, messageId: 'plat-1' }]);
       expect(calls.map((c) => c.content.operation)).toEqual([undefined]);
@@ -795,7 +795,7 @@ describe('task list delivery (switch on)', () => {
       );
       db.close();
       retire(sessionId, 'forged-answer', 'plat-1');
-      retire(sessionId, 'forged-unknown', '1786621699.000999');
+      retire(sessionId, 'forged-unknown', '1700000699.000999');
       await deliverSessionMessages(session);
       expect(deleted).toEqual([]);
       expect(calls).toHaveLength(1);
@@ -891,14 +891,14 @@ describe('task list delivery (switch on)', () => {
   it('adds the 👀 receipt on Slack only', async () => {
     await seed();
     const calls = captureAdapter();
-    ackInboundReceipt('slack', PLATFORM, THREAD, '1786621700.000200', undefined);
+    ackInboundReceipt('slack', PLATFORM, THREAD, '1700000700.000200', undefined);
     ackInboundReceipt('discord', 'discord:1:2', null, '999', undefined);
     await vi.waitFor(() => expect(calls).toHaveLength(1));
     expect(calls).toEqual([
       {
         kind: 'chat',
         threadId: THREAD,
-        content: { operation: 'reaction', messageId: '1786621700.000200', emoji: 'eyes' },
+        content: { operation: 'reaction', messageId: '1700000700.000200', emoji: 'eyes' },
       },
     ]);
   });
@@ -1066,7 +1066,7 @@ describe('the kill label says only what the host knows for certain', () => {
     expect(await label(sessionId)).toBe(RUNNER_LABEL);
   });
 
-  it('an unanswered card is not something the host labels: answering it wakes nothing', async () => {
+  it('an unanswered card leaves the runner’s label as it is', async () => {
     const sessionId = await listed();
     const postedAt = new Date(Date.now() - HOUR).toISOString();
     await createPendingApproval({

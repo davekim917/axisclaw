@@ -8,6 +8,8 @@ export interface DeliveryAck {
   status: 'delivered' | 'failed';
   platformMessageId?: string;
   error?: string;
+  /** On an approved gate, the receipt of the request its card was rendered from. */
+  gateReceipt?: string;
 }
 
 const POLL_INTERVAL_MS = 300;
@@ -24,6 +26,7 @@ function toAck(row: DeliveredRow): DeliveryAck {
     return {
       status: 'delivered',
       platformMessageId: row.platform_message_id ?? undefined,
+      ...(typeof row.gate_receipt === 'string' ? { gateReceipt: row.gate_receipt } : {}),
     };
   }
   return {

@@ -243,11 +243,6 @@ describe('changedPathsBetween / commitCountBetween', () => {
 });
 
 describe('isMaterialPath — generated runtime artifacts', () => {
-  it('treats dashboard sources as material (they build dist/dashboard-spa, served by static.ts)', () => {
-    expect(isMaterialPath('dashboard/src/App.tsx')).toBe(true);
-    expect(isMaterialDrift(['docs/x.md', 'dashboard/src/App.tsx'])).toBe(true);
-  });
-
   it('treats dependency manifests as material (they need the install+build flow)', () => {
     expect(isMaterialPath('package.json')).toBe(true);
     expect(isMaterialPath('pnpm-lock.yaml')).toBe(true);
@@ -255,7 +250,7 @@ describe('isMaterialPath — generated runtime artifacts', () => {
 
   it('excludes test files wherever they live, including .tsx', () => {
     expect(isMaterialPath('src/foo.test.ts')).toBe(false);
-    expect(isMaterialPath('dashboard/src/App.test.tsx')).toBe(false);
+    expect(isMaterialPath('src/view.test.tsx')).toBe(false);
   });
 
   it('still excludes the non-build trees', () => {

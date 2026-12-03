@@ -10,7 +10,7 @@ import { REPO_ROOT } from '../config.js';
 import { getAgentGroup } from '../db/agent-groups.js';
 import { insertOrAdopt } from '../db/insert-or-adopt.js';
 import {
-  assertSameWorkgroupWiring,
+  assertWiringAllowed,
   createMessagingGroup,
   ensureAgentDestinationForWiring,
   getMessagingGroupAgentByPair,
@@ -241,7 +241,7 @@ async function openAndWireOwnerDm(
       return { messagingGroupId: group.id, wiringCreated: false };
     }
     const wiring = { ...newWiring, messaging_group_id: group.id };
-    await assertSameWorkgroupWiring(group.id, agentGroupId);
+    await assertWiringAllowed(group.id, agentGroupId);
     await getDb().run(
       `INSERT INTO messaging_group_agents (
          id, messaging_group_id, agent_group_id, engage_mode, engage_pattern, sender_scope, ignored_message_policy,

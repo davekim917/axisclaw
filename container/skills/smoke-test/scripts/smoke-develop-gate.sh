@@ -837,10 +837,10 @@ drop_disposition() {
 #
 # The ledger is the release desk's own append-only record. Entries key the hold
 # as `smoke_hold:<runId>`, which is why the hold file carries `runId` at all.
-# NEWEST LINE WINS and it must be an `override`: on 2026-08-25 a human wrote an
-# `override` on `smoke_hold:acme-pr-pr1211-…` at 19:21:33Z and the desk wrote a
-# `correction` on the SAME target at 20:27:00Z reading "not a human gate,
-# authorizes nothing". Matching any override anywhere in the file would read
+# NEWEST LINE WINS and it must be an `override`: a human can
+# write an `override` on a hold and the desk a later
+# `correction` on the SAME target that withdraws it.
+# Matching any override anywhere in the file would read
 # that retracted one as decided.
 #
 # `-R` + `fromjson?` per line, never a streaming `jq select`: the desk appends
@@ -1123,7 +1123,7 @@ if [ "$COMMAND" = "finish" ]; then
     exit 0
   fi
   # ...and the SHA must be the one this run actually claimed. Ported in shape
-  # from smoke-pr-gate.sh, which grew this guard after the live #1211 incident;
+  # from smoke-pr-gate.sh, which grew this guard for the same reason;
   # this gate carries identical verdict authority and had the identical hole.
   # Any well-formed SHA was accepted: ok:true, a hold and publish file naming a
   # build nobody examined, `completedSha` advancing to an untested SHA so it is
@@ -1485,9 +1485,9 @@ if [ "$COMMAND" = "progress" ]; then
       "$(jq -r '.activeStartedAt // empty' <<<"$STATE")" "$PROGRESS_NOW"
     # Re-post the advisory notice, because `claim` could only reach the PRs
     # that existed at freeze. A PR opened mid-run gets no notice at all
-    # otherwise: on 2026-08-11 #752 opened at 08:05 into a run frozen at
-    # 07:00 and carried no qa/freeze status, so anyone merging it from the
-    # GitHub UI saw nothing. Cheap and best-effort — the same write `claim`
+    # otherwise: a PR opened after the freeze
+    # carries no qa/freeze status, so anyone merging it from the
+    # GitHub UI sees nothing. Cheap and best-effort — the same write `claim`
     # already makes, on the cadence that is already mandatory.
     freeze_status "QA smoke run active on $BRANCH (${ACTIVE_SHA:0:12}) — merging now voids it. Advisory only; you may merge."
   fi
@@ -1882,8 +1882,12 @@ emit_no_wake() {
 # state writes are tmp+mv (smoke-pr-gate.sh:1329-1337), so a lockless read sees
 # a whole document or the previous one. Prints `null` when PR_STATE_DIR is
 # unset, else exactly one object whose `disposition` is one of:
-#   never_started        no per-PR state (the PR gate never got far enough to
-#                        write any), or state with no run ever claimed
+#   never_started        the PR gate's own state for this PR says no run holds it
+#   unknown              this gate could not read that state: the dir is missing
+#                        or unreadable, holds no file for this PR, or the file
+#                        does not parse. A wrong mount looks exactly like a PR
+#                        gate that never got this far, so nothing here may be
+#                        read as evidence that no run is live
 #   campaign_live        a run holds the slot and its newest liveness signal is
 #                        inside PROGRESS_STALE_SECONDS — the same rule and the
 #                        same knob as smoke-pr-gate.sh:1414-1427
@@ -1898,22 +1902,32 @@ emit_no_wake() {
 # "Superseded" is not a fifth value here: it is what `develop_freeze_stale`
 # itself means, and that payload carries this object to say WHICH kind of
 # freeze was superseded. Only reached with no matching ledger row, so a
-# reported terminal outcome never gets this far. TOTAL: an unreadable state
-# file classifies as never_started (fail toward the alarm), never aborts.
+# reported terminal outcome never gets this far. TOTAL: never aborts.
 handoff_campaign_trace() {  # <freeze-pr> <freeze-sha>
   local pr="$1" freeze_sha="$2" f out
   [ -n "$PR_STATE_DIR" ] || { printf 'null'; return; }
   case "$pr" in ''|*[!0-9]*) printf 'null'; return ;; esac
   f="$PR_STATE_DIR/pr-$pr-state.json"
-  if [ ! -s "$f" ]; then
-    jq -cn --arg f "$f" '{disposition:"never_started",detail:"no_pr_gate_state",runId:null,lastSignalAt:null,verdictFile:null,prStateFile:$f}'
+  if [ ! -d "$PR_STATE_DIR" ] || [ ! -r "$PR_STATE_DIR" ] || [ ! -x "$PR_STATE_DIR" ]; then
+    handoff_trace_unknown pr_state_dir_unavailable "$f"
     return
   fi
-  out="$(jq -c --arg f "$f" --arg dir "$PR_STATE_DIR" --arg sha "$freeze_sha" \
+  if [ ! -e "$f" ]; then
+    handoff_trace_unknown no_pr_gate_state "$f"
+    return
+  fi
+  # A FIFO would block the read, and with it the poll holding the state lock.
+  if [ ! -f "$f" ]; then
+    handoff_trace_unknown pr_gate_state_unreadable "$f"
+    return
+  fi
+  out="$(jq -cs --arg f "$f" --arg dir "$PR_STATE_DIR" --arg sha "$freeze_sha" \
     --argjson now "$NOW_EPOCH" --argjson stale "$PROGRESS_STALE_SECONDS" '
     def ts: ((strings | try fromdateiso8601 catch 0) // 0);
     def str: ((strings | select(length > 0)) // null);
-    objects
+    if length == 1 then .[0] else empty end
+    | objects
+    | select(has("activeRunId") and (.activeRunId | type == "null" or type == "string"))
     | (.activeRunId | str) as $run
     | (.completedRunId | str) as $done
     | ((.finishIntent | objects) // {}) as $fi
@@ -1938,10 +1952,19 @@ handoff_campaign_trace() {  # <freeze-pr> <freeze-sha>
            prStateFile:$f}
   ' "$f" 2>/dev/null)"
   if [ -z "$out" ]; then
-    jq -cn --arg f "$f" '{disposition:"never_started",detail:"pr_gate_state_unreadable",runId:null,lastSignalAt:null,verdictFile:null,prStateFile:$f}'
+    handoff_trace_unknown pr_gate_state_unreadable "$f"
     return
   fi
   printf '%s' "$out"
+}
+handoff_trace_unknown() {  # <detail> <pr-state-file>
+  jq -cn --arg detail "$1" --arg f "$2" \
+    '{disposition:"unknown",detail:$detail,runId:null,lastSignalAt:null,verdictFile:null,prStateFile:$f}'
+}
+# No run is known to have claimed the freeze: the only dispositions that alarm.
+handoff_trace_unclaimed() {  # <trace-json>
+  case "$(jq -r '.disposition // empty' <<<"$1" 2>/dev/null)" in never_started|unknown) return 0 ;; esac
+  return 1
 }
 
 # ONE latched `develop_freeze_unclaimed` wake per freeze PR (same latch shape
@@ -1953,7 +1976,7 @@ handoff_campaign_trace() {  # <freeze-pr> <freeze-sha>
 emit_handoff_unclaimed() {  # <trace-json> <age-seconds> <freeze-pr> <target-sha>
   local trace="$1" age="$2" pr="$3" target="$4"
   [ "$trace" != null ] && [ -n "$trace" ] || return 0
-  [ "$(jq -r '.disposition' <<<"$trace")" = never_started ] || return 0
+  handoff_trace_unclaimed "$trace" || return 0
   [ "$age" -ge "$HANDOFF_UNCLAIMED_SECONDS" ] || return 0
   [ "$(jq -r '.handoffUnclaimedAlertFor // empty' <<<"$STATE")" != "$pr" ] || return 0
   STATE="$(jq -c --arg pr "$pr" '.handoffUnclaimedAlertFor=$pr' <<<"$STATE")"
@@ -1964,7 +1987,13 @@ emit_handoff_unclaimed() {  # <trace-json> <age-seconds> <freeze-pr> <target-sha
     '{wakeAgent:true,data:{schemaVersion:1,trigger:"develop_freeze_unclaimed",
       freezePr:$pr,targetSha:$sha,ageSeconds:$age,unclaimedAfterSeconds:$threshold,
       staleAfterSeconds:$staleAfter,campaignTrace:$trace,
-      hint:"This freeze PR has been open past the unclaimed window and no campaign has started on it. Do NOT close it and do not start a campaign from this wake. Find out why the PR gate has not picked it up — is the smoke-pr-gate.sh poll series running and reaching this PR (label, preview deploy, preflight)? — and report what you find. This alarm fires once per freeze; if nothing changes, the staleness ceiling will later supersede the freeze."}}'
+      hint:("This freeze PR has been open past the unclaimed window and "
+        + (if $trace.disposition == "unknown"
+           then "this gate cannot see whether a campaign is running on it (campaignTrace.detail says what it could not read; check that SMOKE_GATE_PR_STATE_DIR is the state dir the PR gate writes)"
+           else "no campaign has started on it" end)
+        + ". Do NOT close it and do not start a campaign from this wake. Find out "
+        + (if $trace.disposition == "unknown" then "whether the PR gate has picked it up and, if it has not, why" else "why the PR gate has not picked it up" end)
+        + " — is the smoke-pr-gate.sh poll series running and reaching this PR (label, preview deploy, preflight)? — and report what you find. This alarm fires once per freeze; if nothing changes, the staleness ceiling will later supersede the freeze.")}}'
   exit 0
 }
 
@@ -1989,7 +2018,7 @@ emit_handoff_unclaimed_unsettled() {
   age="$(( NOW_EPOCH - $(epoch_or_zero "$(jq -r '.handoffOpenedAt // empty' <<<"$STATE")") ))"
   [ "$age" -ge "$HANDOFF_UNCLAIMED_SECONDS" ] || return 0
   trace="$(handoff_campaign_trace "$pr" "$(jq -r '.handoffFreezeSha // empty' <<<"$STATE")")"
-  [ "$(jq -r '.disposition // empty' <<<"$trace" 2>/dev/null)" = never_started ] || return 0
+  handoff_trace_unclaimed "$trace" || return 0
   if [ -s "$HANDOFF_LEDGER" ] &&
      [ -n "$(jq -cR --arg t "$target" --arg pr "$pr" \
        'fromjson? | select(type == "object") | select(.targetSha == $t and (.freezePr | tostring) == $pr)' \
@@ -2037,11 +2066,11 @@ adopt_handoff_entry() {  # <ledger-line>
 # cut writes handoffFreezePr/handoffTargetSha. So its campaign produces a real
 # hold, a real published verdict and a correct ledger line that the block
 # below can never adopt, `completedSha` never advances, and the very SHA that
-# was just tested stays eligible to be frozen and tested again. Live: PR #1211
-# was created 2h09m after the previous cut, inside the 6h floor this gate
-# enforces, so the gate cannot have cut it — and its ledger line was still
-# unadopted ten hours later. Same shape re-froze `8dfca446` as #1195 after
-# #1188 had already produced a verdict for it.
+# was just tested stays eligible to be frozen and tested again. A freeze cut
+# inside the cadence floor this gate enforces cannot be this gate's own cut, so
+# without this function its ledger line would stay unadopted, and its target
+# could be re-frozen under a second PR although the first had already
+# produced a verdict for it.
 #
 # Only fires with NO handoff open (nothing to hijack). It cannot launder a
 # verdict past the tamper shield below, which guards adoption INTO an open
@@ -2052,14 +2081,14 @@ adopt_handoff_entry() {  # <ledger-line>
 # WHICH line: the newest one, by finishedAt, that is a different run and
 # finished LATER than the verdict state holds -- whatever its targetSha, and
 # completedSha becomes that line's own target. Keyed on develop's current
-# head instead (as it was through #1108), a freeze whose target develop had
-# already moved past was never adopted: one campaign froze fe92bc76, develop
-# reached ef798620 mid-run, and state kept #2161 while the hold named #2176,
-# so the reconciler woke gate_hold_tampered "mismatched" (#1134). The
-# same-SHA re-smoke (#1108: #2121 void BLOCKED, then #2126) and the
-# never-adopted #1211 line are both just "a newer line". Only-later means
-# completedAt never moves backwards; a finishedAt that does not parse never
-# adopts, and neither does a non-empty completedAt that does not (fail
+# head instead, a freeze whose target develop had already
+# moved past would never be adopted: state keeps the earlier
+# run while the hold names the later one, and the reconciler
+# wakes gate_hold_tampered "mismatched". A same-SHA re-smoke
+# and an out-of-band line are both just "a newer line".
+# Only-later means completedAt never moves backwards; a
+# finishedAt that does not parse never adopts, and neither
+# does a non-empty completedAt that does not (fail
 # closed). A state with no completedAt yet adopts the newest line.
 adopt_out_of_band() {
   local entry
@@ -2239,11 +2268,11 @@ if [ "$FREEZE_HANDOFF" = true ]; then
       # Still open, but is it still worth testing? A freeze pins ONE develop
       # SHA; while it sits, develop keeps moving, and a campaign that finally
       # runs against a long-superseded freeze produces a verdict about a build
-      # nobody ships. That happened on the very first live cycle: freeze PR
-      # #786 was cut at 12:01Z, a gate bug kept it from ever settling, and the
-      # campaign that eventually ran at 01:50Z tested a 14-hour-old build with
-      # develop nine commits past it — the run's own verdict opened by saying
-      # so. Past the ceiling, with develop actually moved on, free the slot so
+      # nobody ships. A freeze that a gate bug
+      # keeps from settling is still open many hours later, and the
+      # campaign that eventually runs on it tests a build that
+      # develop has long moved past, which its own verdict
+      # has to open by saying. Past the ceiling, with develop actually moved on, free the slot so
       # the next poll re-freezes on current head, and tell the coordinator to
       # close the stale PR (which also tears down its previews). Freeing and
       # alarming happen in the SAME poll, so there is nothing to re-arm.
@@ -2272,6 +2301,8 @@ if [ "$FREEZE_HANDOFF" = true ]; then
                 ("This freeze is past the staleness ceiling and develop has moved on. Run " + ($trace.runId // "?") + " still holds it but has sent no liveness signal since " + ($trace.lastSignalAt // "its claim") + ". Confirm that coordinator is dead before closing the freeze PR, and report the campaign as stalled — not as never run.")
               elif $trace.disposition == "terminal_unreported" then
                 ("This freeze is past the staleness ceiling and develop has moved on, but run " + ($trace.runId // "?") + " already reached a terminal verdict that never reached the handoff ledger. Do NOT close it as untested: read verdictFile, retry the finish for that run if its slot is still held, and report the verdict as terminal-but-unreported.")
+              elif $trace.disposition == "unknown" then
+                ("This freeze is past the staleness ceiling and develop has moved on, but whether a campaign is running on it is UNKNOWN: this gate could not read the PR gate state for it (see campaignTrace.detail and campaignTrace.prStateFile). Do NOT close the freeze PR: that would tear the previews out from under any run that is live on it. Tell a person that freeze PR " + ($pr | tostring) + " is still open, that its previews are still up, that a campaign may be running on it, that the PR gate may not be polling, and that the PR stays open until they have confirmed no campaign is running; only then does a person close it. Also check that SMOKE_GATE_PR_STATE_DIR is the state dir the PR gate writes. The slot is freed and a fresh freeze is cut on the next poll.")
               else
                 "This freeze is past the staleness ceiling, develop has moved past it, and NO campaign ever started on it (see campaignTrace.detail). It is superseded, not tested: close the freeze PR (this also tears down its previews) and report it as never-started — no verdict exists. A fresh freeze is cut on the next poll; if the PR-gate watcher is still not polling, that one strands the same way, so check it first."
               end)}

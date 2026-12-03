@@ -1,9 +1,10 @@
+import { createHash } from 'crypto';
 import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
 import { taskListEnabled } from '../task-list.js';
 import { spawn, type ChildProcess } from 'child_process';
-import { pathToFileURL } from 'url';
+import { fileURLToPath, pathToFileURL } from 'url';
 
 import { createOpencodeClient, type FilePartInput, type OpencodeClient } from '@opencode-ai/sdk';
 // The root client has no `.question` surface in 1.18.23: list/reply/reject exist only on the `/v2` client, which
@@ -38,9 +39,18 @@ import type {
   TurnUsageInfo,
 } from './types.js';
 import { mcpServersToOpenCodeConfig } from './mcp-to-opencode.js';
+import {
+  clampOpenCodeEffort,
+  customOpenCodeProvider,
+  openCodeRequestRules,
+  registeredModelLimit,
+} from './opencode-custom-providers.js';
+import { resolveOpenCodeModelAlias } from './model-vocabulary.js';
 import { attachTurnEffort } from './turn-effort.js';
 import { MCP_HEADER_ONLY_SECRET_VARS } from './secret-env.js';
 import { shouldPostInfraWarning } from '../modules/mailbox/index.js';
+import { APPROVED_RUN_HINT_OPENCODE_PLUGIN_PATH } from '../approved-run-hint.js';
+import { GEMINI_REQUEST_SCHEMA_OPENCODE_PLUGIN_PATH } from '../gemini-request-schema.js';
 import { MANAGED_GIT_OPENCODE_PLUGIN_PATH } from '../managed-git-guard.js';
 import { withCodexShimPath } from '../codex-shim-path.js';
 import { loadExcludedPlugins } from '../excluded-plugins.js';
@@ -202,8 +212,35 @@ function splitModelSlug(slug: string): { providerID: string; modelID: string } |
   return { providerID: slug.slice(0, i), modelID: slug.slice(i + 1) };
 }
 
+/** The group's model with a registry alias (`-m savant`) resolved to the slug it names. */
+function configuredOpenCodeModel(env: NodeJS.ProcessEnv = process.env): string | undefined {
+  return resolveOpenCodeModelAlias(env.OPENCODE_MODEL, env);
+}
+
 /** What OpenCode sends as the provider key; the OneCLI gateway overwrites it with the vault secret for that host. */
 const OPENCODE_GATEWAY_API_KEY = 'placeholder';
+
+/**
+ * Bun, OpenCode's runtime, reads `no_proxy` when it is non-empty and `NO_PROXY` otherwise, and sends a host direct when
+ * a comma-separated entry is `*`, the host, or any parent domain, with or without a leading dot. It does not expand
+ * `*.` prefixes.
+ */
+function noProxyEntryCovers(entry: string, host: string): boolean {
+  const name = entry.toLowerCase().replace(/^\./, '');
+  if (!name) return false;
+  return name === '*' || host === name || host.endsWith(`.${name}`);
+}
+
+function noProxyEntries(list: string | undefined): string[] {
+  return (list ?? '')
+    .split(',')
+    .map((entry) => entry.trim())
+    .filter(Boolean);
+}
+
+function bunBypassesProxy(env: NodeJS.ProcessEnv, host: string): boolean {
+  return noProxyEntries(env.no_proxy || env.NO_PROXY).some((e) => noProxyEntryCovers(e, host));
+}
 
 function bypassesProxy(env: NodeJS.ProcessEnv, host: string): boolean {
   return [env.NO_PROXY, env.no_proxy].some((list) =>
@@ -214,6 +251,48 @@ function bypassesProxy(env: NodeJS.ProcessEnv, host: string): boolean {
   );
 }
 
+const NO_PROXY_KEYS = ['NO_PROXY', 'no_proxy'] as const;
+const SUBPROCESS_PROXY_ENV = 'NANOCLAW_OPENCODE_SUBPROCESS_PROXY_ENV';
+
+/** Hosts of the providers whose endpoint the config names itself; each needs the gateway to replace its key. */
+function configGatewayHosts(config: Record<string, unknown>): string[] {
+  const providers = (config.provider ?? {}) as Record<string, { options?: { baseURL?: unknown } }>;
+  return Object.values(providers)
+    .map((p) => p?.options?.baseURL)
+    .filter((url): url is string => typeof url === 'string')
+    .map((url) => new URL(url).hostname.toLowerCase());
+}
+
+/**
+ * The container's NO_PROXY can send a provider host direct (the `aws` tool's `amazonaws.com` covers Bedrock), and a
+ * direct call carries the placeholder key. The covering entries come out for the OpenCode server alone; the
+ * subprocess-proxy-env plugin gives its shells and every local MCP server, project-declared ones included, the
+ * container's value back.
+ */
+function routeProviderHostsThroughGateway(env: NodeJS.ProcessEnv, config: Record<string, unknown>): void {
+  const hosts = configGatewayHosts(config);
+  if (hosts.length === 0) return;
+  const original: Record<string, string> = {};
+  for (const key of NO_PROXY_KEYS) {
+    const list = env[key];
+    if (list === undefined) continue;
+    const entries = noProxyEntries(list);
+    const kept = entries.filter((e) => e === '*' || !hosts.some((h) => noProxyEntryCovers(e, h)));
+    if (kept.length === entries.length) continue;
+    original[key] = list;
+    env[key] = kept.join(',');
+  }
+  for (const host of hosts) {
+    if (bunBypassesProxy(env, host)) {
+      throw new Error(
+        `OpenCode provider host ${host} cannot authenticate: NO_PROXY bypasses every host (\`*\`), so the OneCLI ` +
+          'gateway never injects its key.',
+      );
+    }
+  }
+  if (Object.keys(original).length > 0) env[SUBPROCESS_PROXY_ENV] = JSON.stringify(original);
+}
+
 function openCodeProviderFor(model: string | undefined): string {
   return (model ? splitModelSlug(model)?.providerID : undefined) ?? process.env.OPENCODE_PROVIDER ?? 'anthropic';
 }
@@ -221,6 +300,7 @@ function openCodeProviderFor(model: string | undefined): string {
 interface OpenCodeTurnOverrides {
   model?: string;
   effort?: string;
+  systemInstructions?: string;
 }
 
 const SESSION_STATUS_RETRY_ERROR_AFTER = 3;
@@ -235,6 +315,13 @@ export function isEmptyOpenCodeResume(opts: { resumedExistingSession: boolean; s
 
 /** Spliced verbatim into STALE_SESSION_RE, so it must stay free of regex metacharacters. */
 export const EMPTY_RESUME_ERROR = 'resumed OpenCode session produced no assistant work';
+/** The local server's event stream ended mid-turn. Typed, so text from the model or server can never pass for it. */
+class OpenCodeStreamEndedError extends Error {
+  constructor() {
+    super('OpenCode SSE stream ended unexpectedly');
+    this.name = 'OpenCodeStreamEndedError';
+  }
+}
 
 const STALE_SESSION_RE = new RegExp(
   [
@@ -251,6 +338,8 @@ const STALE_SESSION_RE = new RegExp(
   'i',
 );
 
+export const OPENCODE_SYSTEM_INSTRUCTIONS_FILE_ENV = 'NANOCLAW_OPENCODE_SYSTEM_INSTRUCTIONS_FILE';
+
 /**
  * Strips only MCP_HEADER_ONLY_SECRET_VARS (the set Claude strips too); data-tool secrets and ANTHROPIC_API_KEY /
  * CLAUDE_CODE_OAUTH_TOKEN are kept on purpose (see secret-env.ts).
@@ -259,20 +348,70 @@ export function buildOpencodeServerEnv(baseEnv: NodeJS.ProcessEnv, config: Recor
   const secretVars = new Set<string>(MCP_HEADER_ONLY_SECRET_VARS);
   const env: NodeJS.ProcessEnv = {};
   for (const [k, v] of Object.entries(baseEnv)) {
-    if (secretVars.has(k)) continue;
+    if (
+      secretVars.has(k) ||
+      k === OPENCODE_SYSTEM_INSTRUCTIONS_FILE_ENV ||
+      k === SUBPROCESS_PROXY_ENV ||
+      k === 'NANOCLAW_OPENCODE_SYSTEM_INSTRUCTIONS' ||
+      k.toLowerCase() === 'npm_config_audit'
+    )
+      continue;
     env[k] = v;
   }
+  routeProviderHostsThroughGateway(env, config);
   env.OPENCODE_CONFIG_CONTENT = JSON.stringify(config);
+  // OpenCode holds plugin loading until it has npm-installed its plugin SDK into each writable config dir. That
+  // install's audit step walks every published version of the SDK's dependents, which costs minutes of CPU once an
+  // advisory lands anywhere in its tree, and OpenCode discards the audit report. npm reads every case spelling of
+  // the key and keeps whichever it meets last.
+  env.npm_config_audit = 'false';
   const shimmedPath = withCodexShimPath(env.PATH);
   if (shimmedPath !== undefined) env.PATH = shimmedPath;
   return env;
 }
 
+/**
+ * Passes system instructions through a 0o400 file in a 0o700 temp directory instead of an env var value, avoiding
+ * Linux's 128 KiB per-string `MAX_ARG_STRLEN` (`E2BIG`) exec limit on oversized channel profiles.
+ */
+export function writeOpenCodeSystemInstructionsFile(instructions: string): { dir: string; filePath: string } {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'opencode-sys-inst-'));
+  try {
+    fs.chmodSync(dir, 0o700);
+    const filePath = path.join(dir, 'instructions.txt');
+    fs.writeFileSync(filePath, instructions, { encoding: 'utf8', mode: 0o400 });
+    return { dir, filePath };
+  } catch (err) {
+    cleanupOpenCodeSystemInstructionsDir(dir);
+    throw err;
+  }
+}
+
+function cleanupOpenCodeSystemInstructionsDir(dir: string | undefined): void {
+  if (!dir) return;
+  try {
+    fs.rmSync(dir, { recursive: true, force: true });
+  } catch {
+    /* ignore */
+  }
+}
+
 const GUARD_PLUGIN = '/workspace/plugins/bootstrap/plugins/workflow/hooks/guards/opencode-guard.ts';
+const SYSTEM_INSTRUCTIONS_OPENCODE_PLUGIN_PATH = fileURLToPath(
+  new URL('./opencode-system-instructions-plugin.ts', import.meta.url),
+);
+const SUBPROCESS_PROXY_ENV_OPENCODE_PLUGIN_PATH = fileURLToPath(
+  new URL('./opencode-subprocess-proxy-env-plugin.ts', import.meta.url),
+);
+const REGISTRY_PARAMS_OPENCODE_PLUGIN_PATH = fileURLToPath(
+  new URL('./opencode-registry-params-plugin.ts', import.meta.url),
+);
 
 /** Each plugin a session must not run without, by the receipt it writes once its hooks are built. */
 export function requiredOpenCodePluginReceipts(): string[] {
-  return process.env.OPENCODE_ALLOW_UNGUARDED === '1' ? ['managed-git-guard'] : ['managed-git-guard', 'nanoclaw-guard'];
+  return process.env.OPENCODE_ALLOW_UNGUARDED === '1'
+    ? ['managed-git-guard', 'system-instructions']
+    : ['managed-git-guard', 'system-instructions', 'nanoclaw-guard'];
 }
 
 /** The required receipts missing from `dir`. */
@@ -284,6 +423,7 @@ function spawnOpencodeServer(
   config: Record<string, unknown>,
   cwd: string | undefined,
   receiptDir: string,
+  systemInstructionsFile: string | undefined,
   timeoutMs = 10_000,
 ): Promise<{ url: string; proc: ChildProcess }> {
   return new Promise((resolve, reject) => {
@@ -292,7 +432,11 @@ function spawnOpencodeServer(
     const port = 0;
     // cwd is the agent workspace so OpenCode's file/shell tools default there, not to the Dockerfile WORKDIR.
     const proc = spawn('opencode', ['serve', `--hostname=${hostname}`, `--port=${port}`], {
-      env: { ...buildOpencodeServerEnv(process.env, config), NANOCLAW_OPENCODE_PLUGIN_RECEIPTS: receiptDir },
+      env: {
+        ...buildOpencodeServerEnv(process.env, config),
+        NANOCLAW_OPENCODE_PLUGIN_RECEIPTS: receiptDir,
+        ...(systemInstructionsFile ? { [OPENCODE_SYSTEM_INSTRUCTIONS_FILE_ENV]: systemInstructionsFile } : {}),
+      },
       cwd: cwd ?? process.cwd(),
     });
 
@@ -345,32 +489,6 @@ function spawnOpencodeServer(
   });
 }
 
-// No AGENTS.md push here: OpenCode auto-loads it from its cwd, so a second copy would duplicate it every turn.
-// `systemInstructions` has no other path into OpenCode, so that wrap stays.
-function wrapPromptWithContext(text: string, systemInstructions?: string): string {
-  let out = text;
-  if (systemInstructions) {
-    out = `<system>\n${systemInstructions}\n</system>\n\n${out}`;
-  }
-  return out;
-}
-
-/**
- * Sends `reasoning_effort` only (`thinking.budgetTokens` 400s on non-Anthropic upstreams). `max` passes through so
- * a model without it fails loudly; `xhigh`/`minimal` map to the nearest level; unset → null (inject nothing).
- */
-function clampOpenCodeEffort(raw: string | undefined): string | null {
-  const effortClampMap: Record<string, string> = {
-    minimal: 'low',
-    low: 'low',
-    medium: 'medium',
-    high: 'high',
-    xhigh: 'high',
-    max: 'max',
-  };
-  return effortClampMap[(raw || '').trim().toLowerCase()] || null;
-}
-
 /** Anything outside OpenCode's accepted set makes it reject the whole config. */
 const MODEL_INPUT_MODALITIES = ['text', 'audio', 'image', 'video', 'pdf'] as const;
 
@@ -416,9 +534,9 @@ export function declarationsApplyToModel(
   effectiveModel: string | undefined,
   env: NodeJS.ProcessEnv = process.env,
 ): boolean {
-  const configured = env.OPENCODE_MODEL?.trim().toLowerCase();
+  const configured = configuredOpenCodeModel(env)?.trim().toLowerCase();
   if (!configured) return false;
-  const effective = effectiveModel?.trim().toLowerCase();
+  const effective = resolveOpenCodeModelAlias(effectiveModel, env)?.trim().toLowerCase();
   if (!effective) return true;
   return effective === configured;
 }
@@ -428,8 +546,11 @@ export function resolveModelCapabilities(
   effectiveModel: string | undefined,
   env: NodeJS.ProcessEnv = process.env,
 ): { limit?: { context: number; output: number }; modalities?: { input: string[]; output: string[] } } {
-  if (!declarationsApplyToModel(effectiveModel, env)) return {};
-  const limit = resolveModelLimit(env);
+  const registered = registeredModelLimit(
+    resolveOpenCodeModelAlias(effectiveModel, env) ?? configuredOpenCodeModel(env),
+  );
+  if (!declarationsApplyToModel(effectiveModel, env)) return registered ? { limit: registered } : {};
+  const limit = resolveModelLimit(env) ?? registered;
   const modalities = resolveModelModalities(env);
   return { ...(limit ? { limit } : {}), ...(modalities ? { modalities } : {}) };
 }
@@ -458,7 +579,7 @@ export function buildOpenCodeConfig(
 ): Record<string, unknown> {
   // The model also goes per-prompt, so a switch without effort needs no respawn. Effort exists only as per-model
   // config options, so runtimeConfigKey includes the model whenever effort is active and effort follows the model.
-  const model = turn.model ?? process.env.OPENCODE_MODEL;
+  const model = resolveOpenCodeModelAlias(turn.model) ?? configuredOpenCodeModel();
   const smallModel = process.env.OPENCODE_SMALL_MODEL;
   const defaultSplit = model ? splitModelSlug(model) : null;
   const provider = openCodeProviderFor(model);
@@ -471,7 +592,7 @@ export function buildOpenCodeConfig(
     );
   }
 
-  const effortValue = clampOpenCodeEffort(turn.effort ?? process.env.OPENCODE_EFFORT);
+  const effortValue = clampOpenCodeEffort(turn.effort ?? process.env.OPENCODE_EFFORT, model);
   const modelOptions = effortValue ? { reasoningEffort: effortValue } : null;
 
   const defaultModelId = defaultSplit?.modelID;
@@ -492,6 +613,7 @@ export function buildOpenCodeConfig(
                 tool_call: true,
                 ...(mid === defaultModelId && modelOptions ? { options: modelOptions } : {}),
                 ...(mid === defaultModelId && modelLimit ? { limit: modelLimit } : {}),
+                ...(openCodeRequestRules(`${provider}/${mid}`)?.temperature === false ? { temperature: false } : {}),
                 ...(mid === defaultModelId && modelModalities ? { attachment: true, modalities: modelModalities } : {}),
               },
             ]),
@@ -499,8 +621,16 @@ export function buildOpenCodeConfig(
         }
       : {};
 
+  const custom = customOpenCodeProvider(provider);
   const providerOptions: Record<string, unknown> = {
-    [provider]: { options: { apiKey: OPENCODE_GATEWAY_API_KEY }, ...modelsBlock },
+    [provider]: custom
+      ? {
+          npm: custom.npm,
+          name: custom.name,
+          options: { baseURL: custom.baseURL(process.env), apiKey: OPENCODE_GATEWAY_API_KEY },
+          ...modelsBlock,
+        }
+      : { options: { apiKey: OPENCODE_GATEWAY_API_KEY }, ...modelsBlock },
   };
 
   const mcp = mcpServersToOpenCodeConfig(options.mcpServers);
@@ -536,9 +666,17 @@ export function buildOpenCodeConfig(
     snapshot: false,
     provider: providerOptions,
     mcp,
-    // Both unconditional: the managed-Git guard (agent bash only; MCP and host Git run outside it) has no opt-out,
+    // The two guards are unconditional: the managed-Git guard (agent bash only; MCP and host Git run outside it) has no opt-out,
     // and with the opt-out and no bootstrap mount OpenCode ignores only the missing second path.
-    plugin: [MANAGED_GIT_OPENCODE_PLUGIN_PATH, GUARD_PLUGIN, ...commentRulePlugins()],
+    plugin: [
+      MANAGED_GIT_OPENCODE_PLUGIN_PATH,
+      GUARD_PLUGIN,
+      APPROVED_RUN_HINT_OPENCODE_PLUGIN_PATH,
+      GEMINI_REQUEST_SCHEMA_OPENCODE_PLUGIN_PATH,
+      SYSTEM_INSTRUCTIONS_OPENCODE_PLUGIN_PATH,
+      ...commentRulePlugins(),
+      ...(custom ? [SUBPROCESS_PROXY_ENV_OPENCODE_PLUGIN_PATH, REGISTRY_PARAMS_OPENCODE_PLUGIN_PATH] : []),
+    ],
   };
 }
 
@@ -648,6 +786,10 @@ type SharedRuntime = {
 let sharedRuntime: SharedRuntime | null = null;
 let sharedConfigKey: string | null = null;
 let sharedInit: Promise<SharedRuntime> | null = null;
+/** The server an in-flight init owns, so a teardown during startup can kill it. */
+let initProc: ChildProcess | null = null;
+/** Bumped by every teardown; an init that started before one must not publish its runtime. */
+let runtimeGeneration = 0;
 
 export function runtimeConfigKey(
   options: ProviderOptions,
@@ -655,10 +797,10 @@ export function runtimeConfigKey(
   turn: OpenCodeTurnOverrides,
 ): string {
   const effort = turn.effort ?? process.env.OPENCODE_EFFORT;
-  const effectiveModel = turn.model ?? process.env.OPENCODE_MODEL;
+  const effectiveModel = resolveOpenCodeModelAlias(turn.model) ?? configuredOpenCodeModel();
   return JSON.stringify({
     mcp: mcpServersToOpenCodeConfig(options.mcpServers),
-    model: process.env.OPENCODE_MODEL,
+    model: configuredOpenCodeModel(),
     small: process.env.OPENCODE_SMALL_MODEL,
     // The only enabled provider, holding the placeholder key: crossing providers respawns, a same-provider switch
     // must not.
@@ -666,61 +808,108 @@ export function runtimeConfigKey(
     // Effort lives in the server config, so changing it respawns; an unresumable respawn self-heals via the recap.
     effort,
     // The model is per-prompt (no respawn) except while effort is active, since effort is registered on the model.
-    effortModel: clampOpenCodeEffort(effort) ? effectiveModel : null,
+    effortModel: clampOpenCodeEffort(effort, effectiveModel) ? effectiveModel : null,
+    // A registry provider's models exist only in this config, so OpenCode cannot serve one the config did not declare.
+    registryModel: customOpenCodeProvider(openCodeProviderFor(effectiveModel)) ? effectiveModel : null,
+    // System instructions are captured once at plugin load, so a change to channel rules, runtime, or memory guidance respawns.
+    systemInstructionsSha256: turn.systemInstructions
+      ? createHash('sha256').update(turn.systemInstructions).digest('hex')
+      : null,
     cwd: cwd ?? null,
   });
 }
 
-async function ensureSharedRuntime(
+async function connectOpenCodeRuntime(
+  config: Record<string, unknown>,
+  cwd: string | undefined,
+  receipts: string,
+  systemInstructionsFile: string | undefined,
+  onProc: (proc: ChildProcess) => void,
+): Promise<SharedRuntime> {
+  const { url, proc } = await spawnOpencodeServer(config, cwd, receipts, systemInstructionsFile);
+  onProc(proc);
+  const client = createOpencodeClient({ baseUrl: url, ...(cwd ? { directory: cwd } : {}) });
+  // OpenCode serves on when a plugin throws while loading. Listing tools waits for every plugin to load, so a
+  // missing receipt after it means that plugin's hooks were never built.
+  const tools = await client.tool.ids();
+  if (tools.error) throw new Error(`OpenCode: failed to list tools: ${JSON.stringify(tools.error)}`);
+  const missing = missingPluginReceipts(receipts, requiredOpenCodePluginReceipts());
+  if (missing.length) {
+    throw new Error(
+      `OpenCode: required plugin(s) did not load (${missing.join(', ')}); refusing to run without them. ` +
+        'Look for "failed to load plugin" in the session\'s OpenCode log.',
+    );
+  }
+  const questionClient = createOpencodeQuestionClient({ baseUrl: url }) as unknown as QuestionClient;
+  // A killed server ends a pending read only if the subscription does not reconnect: the SDK otherwise retries
+  // forever, and a reconnect would not replay the events it missed. An abort signal is no alternative: the SDK
+  // leaves the reader's cancel promise unhandled, and the rejection would take the runner down.
+  const sub = await client.event.subscribe({ sseMaxRetryAttempts: 1 });
+  const stream = sub.stream as AsyncGenerator<{ type: string; properties: Record<string, unknown> }, void, void>;
+  // The SDK connects on the first next(), and the server does not replay earlier events: connect before any
+  // prompt, or a fast permission or question request is lost and the turn waits on it.
+  let connectTimer: ReturnType<typeof setTimeout> | undefined;
+  const opened = await Promise.race([
+    stream.next(),
+    new Promise<never>((_, reject) => {
+      connectTimer = setTimeout(() => reject(new Error('OpenCode: event stream did not connect within 10s')), 10_000);
+    }),
+  ]).finally(() => clearTimeout(connectTimer));
+  if (opened.done) throw new Error('OpenCode: event stream closed before it connected');
+  await drainPendingQuestions(questionClient);
+  return {
+    proc,
+    client,
+    questionClient,
+    stream,
+    streamRelease: () => {
+      void stream.return?.(undefined);
+    },
+  };
+}
+
+export async function ensureSharedRuntime(
   options: ProviderOptions,
   cwd: string | undefined,
   turn: OpenCodeTurnOverrides,
+  connect: typeof connectOpenCodeRuntime = connectOpenCodeRuntime,
 ): Promise<SharedRuntime> {
   const key = runtimeConfigKey(options, cwd, turn);
   if (sharedRuntime && sharedConfigKey === key) return sharedRuntime;
 
   if (sharedInit) return sharedInit;
 
-  sharedInit = (async () => {
+  let init: Promise<SharedRuntime> | undefined;
+  let initSettled = false;
+  init = (async () => {
     // Killed in `finally` if init throws between spawn and the sharedRuntime handoff, or every retry leaks a server.
     let orphanProc: ChildProcess | undefined;
+    let ownProc: ChildProcess | undefined;
+    let sysInstDir: string | undefined;
     try {
       if (sharedRuntime) {
         destroySharedRuntime();
       }
+      const generation = runtimeGeneration;
       const config = buildOpenCodeConfig(options, turn);
+      const sysInst = turn.systemInstructions
+        ? writeOpenCodeSystemInstructionsFile(turn.systemInstructions)
+        : undefined;
+      sysInstDir = sysInst?.dir;
       const receipts = fs.mkdtempSync(path.join(os.tmpdir(), 'opencode-plugin-receipts-'));
-      const { url, proc } = await spawnOpencodeServer(config, cwd, receipts);
-      orphanProc = proc;
-      const client = createOpencodeClient({ baseUrl: url, ...(cwd ? { directory: cwd } : {}) });
-      // OpenCode serves on when a plugin throws while loading. Listing tools waits for every plugin to load, so a
-      // missing receipt after it means that plugin's hooks were never built.
-      const tools = await client.tool.ids();
-      if (tools.error) throw new Error(`OpenCode: failed to list tools: ${JSON.stringify(tools.error)}`);
-      const missing = missingPluginReceipts(receipts, requiredOpenCodePluginReceipts());
-      if (missing.length) {
-        throw new Error(
-          `OpenCode: required plugin(s) did not load (${missing.join(', ')}); refusing to run without them. ` +
-            'Look for "failed to load plugin" in the session\'s OpenCode log.',
-        );
-      }
-      const questionClient = createOpencodeQuestionClient({ baseUrl: url }) as unknown as QuestionClient;
-      const sub = await client.event.subscribe();
-      const stream = sub.stream as AsyncGenerator<{ type: string; properties: Record<string, unknown> }, void, void>;
-      await drainPendingQuestions(questionClient);
-      sharedRuntime = {
-        proc,
-        client,
-        questionClient,
-        stream,
-        streamRelease: () => {
-          void stream.return?.(undefined);
-        },
-      };
+      const runtime = await connect(config, cwd, receipts, sysInst?.filePath, (proc) => {
+        orphanProc = proc;
+        ownProc = proc;
+        initProc = proc;
+      });
+      if (generation !== runtimeGeneration) throw new Error('OpenCode: runtime was torn down during startup');
+      sharedRuntime = runtime;
       sharedConfigKey = key;
       orphanProc = undefined;
       return sharedRuntime;
     } finally {
+      initSettled = true;
+      cleanupOpenCodeSystemInstructionsDir(sysInstDir);
       if (orphanProc) {
         try {
           orphanProc.kill('SIGKILL');
@@ -728,15 +917,25 @@ async function ensureSharedRuntime(
           /* ignore */
         }
       }
-      // Cleared on failure too, or every later turn replays the cached rejection instead of re-running init.
-      sharedInit = null;
+      // Cleared on failure too, or every later turn replays the cached rejection instead of re-running init. Only
+      // this init's own state: a teardown may already have handed both to a replacement.
+      if (init && sharedInit === init) sharedInit = null;
+      if (ownProc && initProc === ownProc) initProc = null;
     }
   })();
+  if (!initSettled) sharedInit = init;
 
-  return sharedInit;
+  return init;
 }
 
-function destroySharedRuntime(): void {
+export function destroySharedRuntime(): void {
+  runtimeGeneration += 1;
+  try {
+    initProc?.kill('SIGKILL');
+  } catch {
+    /* ignore */
+  }
+  initProc = null;
   if (sharedRuntime) {
     try {
       sharedRuntime.streamRelease();
@@ -812,11 +1011,17 @@ export class OpenCodeProvider implements AgentProvider {
     return STALE_SESSION_RE.test(msg);
   }
 
+  /** The local server's event stream died mid-turn: the poll-loop replays the batch once on a fresh server. */
+  isLocalProcessCrash(err: unknown): boolean {
+    return err instanceof OpenCodeStreamEndedError;
+  }
+
   registerMemorySessionHook(hook: MemorySessionHookRegistration): void {
     this.memorySessionHook = hook;
   }
 
-  query(input: QueryInput): AgentQuery {
+  query(rawInput: QueryInput): AgentQuery {
+    const input = { ...rawInput, model: resolveOpenCodeModelAlias(rawInput.model) };
     if (!this.memorySessionHook) throw new Error('OpenCode memory session hook was not registered');
     if (input.continuation) {
       this.activeSessionId = input.continuation;
@@ -833,28 +1038,34 @@ export class OpenCodeProvider implements AgentProvider {
     let waiting: (() => void) | null = null;
     let ended = false;
     let aborted = false;
+    // One reply per request: a second POST for an answered id is rejected by the server.
+    const answeredPermissions = new Set<string>();
 
-    const turn: OpenCodeTurnOverrides = { model: input.model, effort: input.effort };
-    const effectiveModel = input.model ?? process.env.OPENCODE_MODEL;
+    const effectiveModel = input.model ?? configuredOpenCodeModel();
     // `requested` keeps the raw string so an `xhigh`->`high` remap or an unknown level shows as a divergence.
-    const rawTurnEffort = turn.effort ?? process.env.OPENCODE_EFFORT;
+    const rawTurnEffort = input.effort ?? process.env.OPENCODE_EFFORT;
     const turnEffort = {
       model: effectiveModel,
-      effective: clampOpenCodeEffort(rawTurnEffort),
+      effective: clampOpenCodeEffort(rawTurnEffort, effectiveModel),
       requested: rawTurnEffort,
     };
+    const resolvedModel = effectiveModel ?? OPENCODE_NATIVE_DEFAULT_MODEL;
     const runtimeInstructions = appendActiveRuntimeContext(input.systemContext?.instructions, {
       provider: 'opencode',
-      model: effectiveModel ?? OPENCODE_NATIVE_DEFAULT_MODEL,
+      model: resolvedModel,
       effort: turnEffort.effective,
     });
+    // Injected on every LLM request by the built-in `system-instructions` plugin (`experimental.chat.system.transform`),
+    // so rules survive OpenCode's automatic compaction (whose continuation message omits `user.system`) and container
+    // respawns without duplicating instructions in user message history.
+    const systemInstructions = [runtimeInstructions, memoryContextForSessionStart('startup')]
+      .filter(Boolean)
+      .join('\n\n');
+    const turn: OpenCodeTurnOverrides = { model: input.model, effort: input.effort, systemInstructions };
     const promptModel = effectiveModel ? splitModelSlug(effectiveModel) : null;
 
-    // OpenCode has no session-start hook, so memory guidance rides on every prompt.
-    const memoryContext = memoryContextForSessionStart('startup');
-    const systemInstructions = [runtimeInstructions, memoryContext].filter(Boolean).join('\n\n');
     pending.push({
-      text: wrapPromptWithContext(input.prompt, systemInstructions),
+      text: input.prompt,
       attachments: input.attachments,
       replayPrompt: input.continuation ? input.prompt : undefined,
     });
@@ -898,11 +1109,6 @@ export class OpenCodeProvider implements AgentProvider {
           self.activeSessionId = sessionId;
         }
 
-        if (!initYielded) {
-          yield { type: 'init', continuation: sessionId };
-          initYielded = true;
-        }
-
         async function* runTurn(
           turnSessionId: string,
           turnText: string,
@@ -926,6 +1132,10 @@ export class OpenCodeProvider implements AgentProvider {
           if (promptRes.error) {
             self.activeSessionId = undefined;
             throw new Error(`OpenCode promptAsync: ${JSON.stringify(promptRes.error)}`);
+          }
+          if (!initYielded) {
+            initYielded = true;
+            yield { type: 'init', continuation: turnSessionId };
           }
 
           // Keyed by part id: several text parts can share one messageID (prose before and after a tool call).
@@ -964,7 +1174,8 @@ export class OpenCodeProvider implements AgentProvider {
 
               const { value: ev, done } = await stream.next();
               if (done) {
-                throw new Error('OpenCode SSE stream ended unexpectedly');
+                if (aborted) return { resultText: '', sawAssistantWork, stepCount: 0, usage: undefined };
+                throw new OpenCodeStreamEndedError();
               }
 
               // Heartbeats reset the idle timer (a model can think silently for minutes) but yield no activity event.
@@ -1014,15 +1225,18 @@ export class OpenCodeProvider implements AgentProvider {
                   }
                   break;
                 }
+                // 1.x servers publish `permission.asked`; `permission.updated` is the legacy SDK's name for it.
+                case 'permission.asked':
                 case 'permission.updated': {
                   const perm = ev.properties as { id?: string; sessionID?: string };
-                  if (perm.sessionID === turnSessionId && perm.id) {
+                  if (perm.sessionID === turnSessionId && perm.id && !answeredPermissions.has(perm.id)) {
                     sawAssistantWork = true;
                     try {
                       await client.postSessionIdPermissionsPermissionId({
                         path: { id: turnSessionId, permissionID: perm.id },
-                        body: { response: 'always' },
+                        body: { response: 'once' },
                       });
+                      answeredPermissions.add(perm.id);
                     } catch (err) {
                       log(`Failed to auto-reply permission: ${err instanceof Error ? err.message : String(err)}`);
                     }
@@ -1152,10 +1366,13 @@ export class OpenCodeProvider implements AgentProvider {
       // A known unknown, not an absence: the server picked a model and never said which.
       resolvedModel: effectiveModel ?? OPENCODE_NATIVE_DEFAULT_MODEL,
       // Post-clamp; null is real: OpenCode then injects no reasoning_effort at all.
-      resolvedEffort: clampOpenCodeEffort(turn.effort ?? process.env.OPENCODE_EFFORT),
+      resolvedEffort: clampOpenCodeEffort(
+        turn.effort ?? process.env.OPENCODE_EFFORT,
+        turn.model ?? configuredOpenCodeModel(),
+      ),
       push: (message: string, attachments?: PromptAttachment[]) => {
         pending.push({
-          text: wrapPromptWithContext(message, systemInstructions),
+          text: message,
           attachments,
         });
         kick();

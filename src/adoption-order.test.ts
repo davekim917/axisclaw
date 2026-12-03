@@ -8,7 +8,7 @@
  * but the ordering is the layer that keeps P2 from ever being asked). The
  * order is read out of `main()` rather than traced through a live call, for
  * the reason src/boot-quiescence-order.test.ts and src/onecli-preflight.test.ts
- * give: `main()` opens the central DB, the dashboard and every channel adapter,
+ * give: `main()` opens the central DB and every channel adapter,
  * and a run stubbed far enough to be safe would no longer be the boot this
  * asserts about.
  */
@@ -78,7 +78,6 @@ const FENCE_RECOVERY = 'await releaseOrphanedRepoIngressFencesAtStartup';
  * bind is not a wake source and the mark is.
  */
 const WAKE_SOURCES = [
-  'startDashboard',
   'await initChannelAdapters',
   'await startHostModules',
   'startActiveDeliveryPoll',
@@ -130,6 +129,14 @@ describe('adoption order (P3)', () => {
     // adoption (which registers containers but takes no claims) goes first,
     // and the recovery is the one that releases what adoption only counted.
     expect(indexOfCall(calls, FENCE_RECOVERY)).toBeGreaterThan(adopt);
+  });
+
+  it('group archive projection journals are replayed before adoption and every wake source', () => {
+    // Containers a killed host left running read the group projections it was writing; until the journal is
+    // replayed their searches fail, and a spawn must not rebuild over a file whose old inode is still torn.
+    const recover = indexOfCall(calls, 'recoverArchiveProjections');
+    expect(recover).toBeLessThan(indexOfCall(calls, ADOPT));
+    for (const source of WAKE_SOURCES) expect(indexOfCall(calls, source)).toBeGreaterThan(recover);
   });
 
   it('the startup storage-activity reset runs before adoption, so it cannot strip an adopted lease', () => {

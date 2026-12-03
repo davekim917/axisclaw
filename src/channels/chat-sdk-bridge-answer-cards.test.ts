@@ -11,7 +11,7 @@
  * (modules/approvals/primitive.ts editApprovalCardResolution), so a refused,
  * unauthorized or losing click leaves every card exactly as it was.
  *
- * Answer cards (src/answer-cards.ts) were the first cards to work this way and
+ * Answer cards (choice cards) were the first cards to work this way and
  * are kept here as the case that must not regress; the rule now covers every
  * approval card, which the last two cases pin.
  */
@@ -36,14 +36,12 @@ vi.mock('../db/sessions.js', async (importOriginal) => {
   return { ...actual, getPendingApproval: vi.fn(actual.getPendingApproval) };
 });
 
-import { registerAnswerCardAction } from '../answer-cards.js';
-import { closeDb, initMigratedTestDb } from '../db/index.js';
-import { createPendingApproval, getPendingApproval } from '../db/sessions.js';
+import { closeDb, createAgentGroup, createSession, initMigratedTestDb } from '../db/index.js';
+import { createPendingApproval, createPendingQuestion, getPendingApproval } from '../db/sessions.js';
 import type { ChannelSetup } from './adapter.js';
 import { createChatSdkBridge, handleForwardedEvent } from './chat-sdk-bridge.js';
 
 const ANSWER_ACTION = 'test_answer_card';
-registerAnswerCardAction(ANSWER_ACTION);
 
 async function seedCard(id: string, action: string): Promise<void> {
   await createPendingApproval({
@@ -61,7 +59,10 @@ async function seedCard(id: string, action: string): Promise<void> {
   });
 }
 
-async function click(questionId: string): Promise<{ edits: unknown[]; actions: string[] }> {
+async function click(
+  questionId: string,
+  bridgeConfig: Partial<Parameters<typeof createChatSdkBridge>[0]> = {},
+): Promise<{ edits: unknown[]; actions: string[] }> {
   const edits: unknown[] = [];
   const actions: string[] = [];
   const adapter = {
@@ -72,7 +73,7 @@ async function click(questionId: string): Promise<{ edits: unknown[]; actions: s
       edits.push(content);
     },
   } as unknown as Adapter;
-  const bridge = createChatSdkBridge({ adapter, supportsThreads: false });
+  const bridge = createChatSdkBridge({ adapter, supportsThreads: false, ...bridgeConfig });
   await bridge.setup({
     onInbound: async () => {},
     onInboundEvent: async () => {},
@@ -98,7 +99,13 @@ async function click(questionId: string): Promise<{ edits: unknown[]; actions: s
   return { edits, actions };
 }
 
-async function discordClick(questionId: string): Promise<{ bodies: unknown[]; onAction: ReturnType<typeof vi.fn> }> {
+async function discordClick(
+  questionId: string,
+  message: Record<string, unknown> = {
+    id: 'discord-msg-1',
+    embeds: [{ title: 'Release', description: 'Which change ships?' }],
+  },
+): Promise<{ bodies: unknown[]; onAction: ReturnType<typeof vi.fn> }> {
   const fetchMock = vi.fn(async (_input: unknown, _init?: RequestInit) => new Response(null, { status: 204 }));
   vi.stubGlobal('fetch', fetchMock);
   const onAction = vi.fn();
@@ -111,7 +118,7 @@ async function discordClick(questionId: string): Promise<{ bodies: unknown[]; on
         token: 'token-1',
         data: { custom_id: `ncq:${questionId}:0` },
         member: { user: { id: 'U1' } },
-        message: { id: 'discord-msg-1', embeds: [{ title: 'Release', description: 'Which change ships?' }] },
+        message,
       },
     }),
     { name: 'gateway-stub', handleWebhook: vi.fn(async () => new Response('ok')) } as unknown as Adapter,
@@ -131,6 +138,117 @@ beforeEach(async () => {
 afterEach(async () => {
   vi.unstubAllGlobals();
   await closeDb();
+});
+
+async function seedQuestion(id: string): Promise<void> {
+  const createdAt = new Date().toISOString();
+  await createAgentGroup({ id: 'ag-q', name: 'Agent', folder: 'agent', agent_provider: null, created_at: createdAt });
+  await createSession({
+    id: 'sess-q',
+    agent_group_id: 'ag-q',
+    messaging_group_id: null,
+    thread_id: null,
+    agent_provider: null,
+    status: 'active',
+    container_status: 'stopped',
+    last_active: null,
+    created_at: createdAt,
+  });
+  await createPendingQuestion({
+    question_id: id,
+    session_id: 'sess-q',
+    message_out_id: 'out-q',
+    platform_id: null,
+    channel_type: null,
+    thread_id: null,
+    title: 'Seat',
+    question: 'Use seat qa1, password: Fake-Pw-7. Done?',
+    options: [{ label: 'Done', selectedLabel: 'Done', value: 'done' }],
+    created_at: createdAt,
+  });
+}
+
+describe('a question card re-rendered on click', () => {
+  it('Slack: edits in the scrubbed question, never the stored original', async () => {
+    await seedQuestion('q-s');
+
+    const { edits } = await click('q-s');
+
+    expect(JSON.stringify(edits)).toContain('password: [redacted] Done?');
+    expect(JSON.stringify(edits)).not.toContain('Fake-Pw-7');
+  });
+
+  it('Slack: replaces the card in its own blocks, so the code-safe text matches the card it posted', async () => {
+    await seedQuestion('q-se');
+    const editCard = vi.fn(async (_tid: string, _messageId: string, _card: unknown) => {});
+
+    const { edits, actions } = await click('q-se', { channelType: 'slack', editCard });
+
+    expect(edits).toEqual([]);
+    expect(actions).toEqual(['q-se:done:U1']);
+    expect(editCard.mock.calls).toEqual([
+      [
+        'T-1',
+        'msg-1',
+        {
+          type: 'card',
+          title: 'Seat',
+          children: [
+            { type: 'text', content: 'Use seat qa1, password: [redacted] Done?' },
+            { type: 'text', content: 'Decision: Done — member', style: 'muted' },
+          ],
+        },
+      ],
+    ]);
+  });
+
+  it('Discord: updates the message with the scrubbed question', async () => {
+    await seedQuestion('q-d');
+
+    const { bodies } = await discordClick('q-d');
+
+    expect(JSON.stringify(bodies)).toContain('password: [redacted] Done?');
+    expect(JSON.stringify(bodies)).not.toContain('Fake-Pw-7');
+  });
+
+  it('Discord: closes a Components V2 card in its own components, which take no plain content', async () => {
+    await seedQuestion('q-v2');
+
+    const { bodies } = await discordClick('q-v2', {
+      id: 'discord-msg-1',
+      flags: 1 << 15,
+      components: [
+        {
+          type: 17,
+          accent_color: 0xf5a623,
+          components: [
+            { type: 10, content: '## Seat' },
+            { type: 10, content: '-# Decision: pending' },
+            { type: 1, components: [{ type: 2, style: 2, label: 'Done', custom_id: 'ncq:q-v2:0\n0' }] },
+          ],
+        },
+      ],
+    });
+
+    expect(bodies).toEqual([
+      {
+        type: 7,
+        data: {
+          components: [
+            {
+              type: 17,
+              accent_color: 0x80848e,
+              components: [
+                { type: 10, content: '## Seat' },
+                { type: 10, content: '-# Decision: Done' },
+              ],
+            },
+          ],
+          allowed_mentions: { parse: [] },
+        },
+      },
+    ]);
+  });
 });
 
 describe('chat-sdk-bridge answer cards', () => {

@@ -70,7 +70,7 @@ describe('L-3: startHostModules fires after the delivery adapter and before the 
 
 /**
  * L-4 ("the lifecycle port registers no callbacks") is superseded here: PR 1
- * gives the six main.ts timers + sweep-storage real registrants, so an empty
+ * gives the five main.ts timers + sweep-storage real registrants, so an empty
  * registry is no longer the invariant post-PR-1. T-5 replaces it with the new
  * invariant — the exact SET of registrant NAMES, independent of env gates.
  *
@@ -93,7 +93,6 @@ describe('L-3: startHostModules fires after the delivery adapter and before the 
  */
 const EXPECTED_HOST_START_REGISTRANTS = [
   'approvedRunInterruptedHostStart',
-  'backlogCanvasHostStart',
   'commitScanHostStart',
   'dailySummaryHostStart',
   'outOfDateReleaseCardsHostStart',
@@ -103,8 +102,7 @@ const EXPECTED_HOST_START_REGISTRANTS = [
 ].sort();
 
 const EXPECTED_HOST_SHUTDOWN_REGISTRANTS = [
-  // The six main.ts timer modules.
-  'backlogCanvasHostShutdown',
+  // The five main.ts timer modules.
   'commitScanHostShutdown',
   'dailySummaryHostShutdown',
   'pluginUpdaterHostShutdown',
@@ -123,7 +121,7 @@ const EXPECTED_HOST_SHUTDOWN_REGISTRANTS = [
 ].sort();
 
 /**
- * Cold-importing the whole modules barrel plus the six timer modules costs
+ * Cold-importing the whole modules barrel plus the five timer modules costs
  * ~4.5 s on a loaded 8-core box, inside vitest's 5 s default by only a hair —
  * this case flaked under CPU contention before the explicit budget.
  */
@@ -134,20 +132,19 @@ async function importEveryLifecycleRegistrant(): Promise<typeof import('./host-l
   // Production barrel — side-effect imports populate module registries
   // (sweep-storage's onHostShutdown), same pattern as src/guard/conformance.test.ts.
   await import('./modules/index.js');
-  // The six timer modules are NOT part of the modules barrel — main.ts
+  // The five timer modules are NOT part of the modules barrel — main.ts
   // imports them directly for their onHostStart/onHostShutdown side effects.
   await import('./worktree-cleanup.js');
   await import('./repo-freshness.js');
   await import('./plugin-updater.js');
   await import('./commit-scan.js');
   await import('./daily-summary.js');
-  await import('./backlog-canvas.js');
   return lifecycle;
 }
 
-describe("T-5: after PR 1 the registries hold exactly the six timer starts and the host's shutdown registrants, regardless of env gates", () => {
+describe("T-5: after PR 1 the registries hold exactly the five timer starts and the host's shutdown registrants, regardless of env gates", () => {
   it(
-    'importing the modules barrel plus the six timer modules registers exactly the named start and shutdown registrants',
+    'importing the modules barrel plus the five timer modules registers exactly the named start and shutdown registrants',
     async () => {
       const lifecycle = await importEveryLifecycleRegistrant();
 
@@ -168,10 +165,9 @@ describe("T-5: after PR 1 the registries hold exactly the six timer starts and t
   );
 
   it(
-    'holds the same named registrants with DAILY_SUMMARY_ENABLED=0 and BACKLOG_CANVAS_ENABLED=0 — a disabled duty still registers and no-ops',
+    'holds the same named registrants with DAILY_SUMMARY_ENABLED=0 — a disabled duty still registers and no-ops',
     async () => {
       vi.stubEnv('DAILY_SUMMARY_ENABLED', '0');
-      vi.stubEnv('BACKLOG_CANVAS_ENABLED', '0');
       try {
         const lifecycle = await importEveryLifecycleRegistrant();
 

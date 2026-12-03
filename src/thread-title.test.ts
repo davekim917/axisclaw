@@ -10,7 +10,7 @@ vi.mock('./channels/channel-registry.js', async (importOriginal) => ({
   getChannelAdapter: (key: string) => h.adapters.get(key),
 }));
 
-import { trackOpenedThread } from './thread-title.js';
+import { applyThreadTitle, trackOpenedThread } from './thread-title.js';
 
 const OPENER = '33333333333333333';
 const THREAD = `discord:11111111111111111:22222222222222222:${OPENER}`;
@@ -102,6 +102,35 @@ describe('trackOpenedThread', () => {
       title_source: null,
       first_message: 'the original opener',
     });
+  });
+});
+
+describe('applyThreadTitle', () => {
+  it('scrubs a credential-labelled value from the name the platform receives', async () => {
+    const platform = discord();
+    platform.renameThread.mockImplementation(async (_threadId: string, title: string) => title);
+    await trackOpenedThread('discord', THREAD, 'the opener', OPENER);
+    await vi.waitFor(async () => expect((await rowOf(THREAD))?.platform_name).toBe('Thread 10/1/2026, 12:00:00 PM'));
+
+    await applyThreadTitle(
+      {
+        thread_id: THREAD,
+        channel_type: 'discord',
+        title: null,
+        platform_name: 'Thread 10/1/2026, 12:00:00 PM',
+        sent_name: null,
+        sent_strict: 0,
+        attempts: 0,
+        session_id: 'sess-1',
+        agent_group_id: 'ag-1',
+        title_basis_seq: null,
+      },
+      'Rotate password: Fake-Pw-1',
+    );
+
+    const sent = String(platform.renameThread.mock.calls[0]![1]);
+    expect(sent).toContain('password: [redacted]');
+    expect(sent).not.toContain('Fake-Pw-1');
   });
 });
 

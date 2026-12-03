@@ -12,6 +12,7 @@ import {
   DEFAULT_HAIKU_MODEL,
   CODEX_FAMILY_DEFAULTS,
   resolveEffectiveModel,
+  vocabFor,
 } from './flag-parser.js';
 
 // Exported for the spawn path (container-runner buildContainerArgs): a channel
@@ -286,22 +287,12 @@ describe('parseMessageFlags', () => {
     });
   });
 
-  describe('/switch prefix', () => {
-    it('strips /switch prefix and parses flags', () => {
+  describe('flags not at the start', () => {
+    it('leaves "/switch -m haiku" as plain text with no intent', () => {
       const r = parseMessageFlags('/switch -m haiku');
-      expect(r.intent).toEqual({ stickyModel: 'haiku' });
-      expect(r.cleanedText).toBe('');
-    });
-
-    it('handles /switch combined with mention prefix', () => {
-      const r = parseMessageFlags('@UTEST00021 /switch -m opus -e high');
-      expect(r.intent).toEqual({ stickyModel: 'opus', stickyEffort: 'high' });
-      expect(r.cleanedText).toBe('');
-    });
-
-    it('is case-insensitive on the /switch token', () => {
-      expect(parseMessageFlags('/Switch -m haiku').intent).toEqual({ stickyModel: 'haiku' });
-      expect(parseMessageFlags('/SWITCH -m opus').intent).toEqual({ stickyModel: 'opus' });
+      expect(r.intent).toBeUndefined();
+      expect(r.cleanedText).toBe('/switch -m haiku');
+      expect(r.errors).toEqual([]);
     });
   });
 
@@ -484,9 +475,20 @@ describe('provider-aware vocabulary (codex)', () => {
   });
 
   it.each([
+    ['sol', 'gpt-6.2-sol'],
+    ['astra', 'gpt-6.2-astra'],
+  ])('resolves family %s to the current release', (family, model) => {
+    expect(resolveEffectiveModel(family)).toBe(model);
+  });
+
+  it.each([
     ['gpt6-sol', 'gpt-6-sol'],
     ['gpt6.1-sol', 'gpt-6.1-sol'],
     ['gpt-6.1-sol', 'gpt-6.1-sol'],
+    ['gpt6.2-sol', 'gpt-6.2-sol'],
+    ['gpt-6.2-sol', 'gpt-6.2-sol'],
+    ['gpt6.2-astra', 'gpt-6.2-astra'],
+    ['gpt-6.2-astra', 'gpt-6.2-astra'],
     ['gpt6-luna', 'gpt-6-luna'],
     ['gpt5.6-sol', 'gpt-5.6-sol'],
     ['gpt6-astra', 'gpt-6-astra'],
@@ -559,6 +561,25 @@ describe('provider-aware vocabulary (codex)', () => {
   it('parses one-turn fast mode on and off', () => {
     expect(parseMessageFlags('-f1 on hi', 'codex').intent).toEqual({ turnFast: true });
     expect(parseMessageFlags('-f1 off hi', 'codex').intent).toEqual({ turnFast: false });
+  });
+
+  it('parses and acknowledges sticky and one-turn Ultrafast controls', () => {
+    const parsed = parseMessageFlags('-uf on -uf1 off summarize', 'codex');
+    expect(parsed).toEqual({
+      intent: { stickySpeed: 'ultrafast', turnSpeed: 'standard' },
+      cleanedText: 'summarize',
+      errors: [],
+      warnings: [],
+    });
+    expect(formatFlagConfirmation(parsed.intent ?? {}, [], [])).toBe('⚙️ Ultrafast → ON, Ultrafast (this turn) → OFF');
+  });
+
+  it('lets the last speed flag for a scope win', () => {
+    expect(parseMessageFlags('-f on -uf on -uf1 on -f1 off summarize', 'codex').intent).toEqual({
+      stickySpeed: 'ultrafast',
+      turnFast: false,
+    });
+    expect(parseMessageFlags('-uf1 on summarize', 'claude').errors[0]).toMatch(/Ultrafast mode is Codex-only/);
   });
 
   it('composes fast mode with model and effort flags', () => {
@@ -666,5 +687,88 @@ describe('isOpenCodeModelSlug (shared with change_model validation)', () => {
     expect(isOpenCodeModelSlug('opencode-go/')).toBe(false); // empty id
     expect(isOpenCodeModelSlug('/kimi')).toBe(false); // empty provider
     expect(isOpenCodeModelSlug('')).toBe(false);
+  });
+});
+
+describe('provider-aware vocabulary (agy)', () => {
+  it('accepts Gemini ids, sticky and per turn, and normalizes case', () => {
+    expect(parseMessageFlags('-m gemini-4-neon hi', 'agy')).toMatchObject({
+      intent: { stickyModel: 'gemini-4-neon' },
+      errors: [],
+    });
+    expect(parseMessageFlags('-m1 Gemini-4-Hydrogen hi', 'agy').intent).toEqual({ turnModel: 'gemini-4-hydrogen' });
+  });
+
+  it.each(['opus', 'claude-opus-5-5[1m]', 'gpt-6.2-sol', 'sol', 'opencode-go/kimi-k2.7-code'])(
+    'rejects %s on an agy group with a Gemini hint',
+    (model) => {
+      const r = parseMessageFlags(`-m ${model} hi`, 'agy');
+      expect(r.intent).toBeUndefined();
+      expect(r.errors[0]).toMatch(/gemini-4-neon/);
+    },
+  );
+
+  it('keeps Gemini ids out of the Claude and Codex vocabularies', () => {
+    expect(parseMessageFlags('-m gemini-4-neon hi', 'claude').errors[0]).toMatch(/unknown model: gemini-4-neon/);
+    expect(parseMessageFlags('-m gemini-4-neon hi', 'codex').errors[0]).toMatch(/unknown model: gemini-4-neon/);
+  });
+
+  it.each(['low', 'medium', 'high', 'xhigh'])('accepts agy thinking level %s', (effort) => {
+    expect(parseMessageFlags(`-e ${effort} hi`, 'agy').intent).toEqual({ stickyEffort: effort });
+  });
+
+  it.each(['max', 'ultra', 'ultracode'])('rejects %s, which agy has no thinking level for', (effort) => {
+    const r = parseMessageFlags(`-e ${effort} hi`, 'agy');
+    expect(r.intent).toBeUndefined();
+    expect(r.errors).toHaveLength(1);
+  });
+
+  it('rejects Codex fast mode', () => {
+    expect(parseMessageFlags('-f on hi', 'agy').intent).toBeUndefined();
+  });
+});
+
+describe('runner effort-vocabulary parity with host flag-parser', () => {
+  it('keeps container/agent-runner model-vocabulary efforts aligned with host vocabFor()', async () => {
+    // Outside host rootDir, so loaded by URL like src/claude-accounts.test.ts.
+    const {
+      AGENT_CHANGE_MODEL_EFFORTS,
+      ALL_SESSION_EFFORTS,
+      agentChangeModelEffortsForProvider,
+      sessionEffortsForProvider,
+      supportedEffortsForModel,
+    } = (await import(
+      new URL('../container/agent-runner/src/providers/model-vocabulary.ts', import.meta.url).href
+    )) as {
+      AGENT_CHANGE_MODEL_EFFORTS: readonly string[];
+      ALL_SESSION_EFFORTS: readonly string[];
+      agentChangeModelEffortsForProvider(providerName: string): readonly string[];
+      sessionEffortsForProvider(providerName: string): readonly string[];
+      supportedEffortsForModel(providerName: string, model: string): readonly string[];
+    };
+
+    const hostUnion = new Set<string>();
+    for (const provider of ['claude', 'codex', 'opencode', 'agy'] as const) {
+      const hostEfforts = vocabFor(provider).validEfforts;
+      for (const effort of hostEfforts) hostUnion.add(effort);
+      expect(new Set(sessionEffortsForProvider(provider))).toEqual(hostEfforts);
+      const expectedAgentEfforts = new Set([...hostEfforts].filter((effort) => effort !== 'ultra'));
+      expect(new Set(agentChangeModelEffortsForProvider(provider))).toEqual(expectedAgentEfforts);
+    }
+    expect(new Set(ALL_SESSION_EFFORTS)).toEqual(hostUnion);
+    expect(new Set(AGENT_CHANGE_MODEL_EFFORTS)).toEqual(new Set([...hostUnion].filter((effort) => effort !== 'ultra')));
+    expect(AGENT_CHANGE_MODEL_EFFORTS).not.toContain('ultra');
+
+    const claudeVocab = vocabFor('claude');
+    for (const model of [
+      'claude-opus-4-6[1m]',
+      'claude-haiku-4-5',
+      'claude-haiku-4-5-20251001',
+      'claude-opus-5-5[1m]',
+      'claude-sonnet-5-5',
+      'opus',
+    ]) {
+      expect(new Set(supportedEffortsForModel('claude', model))).toEqual(claudeVocab.effortSupportFor(model));
+    }
   });
 });

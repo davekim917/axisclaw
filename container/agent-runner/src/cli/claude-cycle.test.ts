@@ -39,7 +39,7 @@ function fakeCli(badResult: unknown = refused, paddingBytes = 0) {
 import fs from 'node:fs';
 const stdin = Buffer.from(await Bun.stdin.bytes()).toString('base64');
 const token = process.env.CLAUDE_CODE_OAUTH_TOKEN;
-fs.appendFileSync(${JSON.stringify(calls)}, JSON.stringify({ token, argv: process.argv.slice(2), stdin }) + '\\n');
+fs.appendFileSync(${JSON.stringify(calls)}, JSON.stringify({ token, argv: process.argv.slice(2), stdin, nonessential: process.env.CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC ?? null }) + '\\n');
 const good = token === 'healthy';
 if (process.argv.some((arg) => arg.includes('stream-json'))) console.log(JSON.stringify({ type: 'system', subtype: 'init', from: token }));
 if (${paddingBytes}) await Bun.write(Bun.stdout, 'x'.repeat(${paddingBytes}) + '\\n');
@@ -55,7 +55,7 @@ process.exit(good ? 0 : 1);
         .readFileSync(calls, 'utf8')
         .trim()
         .split('\n')
-        .map((line) => JSON.parse(line) as { token: string; argv: string[]; stdin: string }),
+        .map((line) => JSON.parse(line) as { token: string; argv: string[]; stdin: string; nonessential: string | null }),
   };
 }
 
@@ -82,6 +82,7 @@ describe('claude -p across the ring', () => {
     expect(result).toMatchObject({ code: 0, stdout: 'done\n' });
     expect(calls().map((c) => c.token)).toEqual(['dead', 'healthy']);
     expect(calls().map((c) => c.stdin)).toEqual(Array(2).fill(prompt.toString('base64')));
+    expect(calls().map((c) => c.nonessential)).toEqual(['1', '1']);
   });
 
   it('runs an explicit text call as json so a refusal can be read', async () => {

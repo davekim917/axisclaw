@@ -26,7 +26,9 @@ const IDENTITY_OK = ['APPROVED_RUN_ACME', 'SECURITYADMIN', '{"roles":"","value":
 let root: string;
 let calls: Array<{ method: string; path: string; query: Record<string, string>; body?: Record<string, unknown> }>;
 
-function classification(steps: Array<{ text: string; role?: string; database?: string }>): Classification {
+function classification(
+  steps: Array<{ text: string; role?: string; database?: string; warehouse?: string; kind?: string }>,
+): Classification {
   return {
     tier: 'card',
     denyReasons: [],
@@ -35,12 +37,12 @@ function classification(steps: Array<{ text: string; role?: string; database?: s
       { text: 'USE ROLE SECURITYADMIN;', kind: 'context', tier: 'none', role: 'SECURITYADMIN' },
       ...steps.map((s) => ({
         text: s.text,
-        kind: 'create_role',
+        kind: s.kind ?? 'create_role',
         tier: 'card' as const,
         role: s.role ?? 'SECURITYADMIN',
         database: s.database ?? null,
         schema: null,
-        warehouse: null,
+        warehouse: s.warehouse ?? null,
       })),
     ],
   };
@@ -197,6 +199,46 @@ describe('executeRun', () => {
       root,
     );
     expect(runResultLabel(refused)).toBe('refused');
+  });
+
+  it.each([
+    [
+      'names the role and warehouse as possible causes when Snowflake answers 391920 for a step that named one',
+      'STEP_WH',
+      '391920',
+      '; either SECURITYADMIN holds no USAGE on warehouse STEP_WH, or that warehouse does not exist',
+    ],
+    [
+      'says no warehouse was set when Snowflake answers 391920 for a step that named none',
+      undefined,
+      '391920',
+      '; no warehouse was set: the file has no USE WAREHOUSE and the target names no warehouse',
+    ],
+    ['adds nothing for another error code, even one whose message quotes 391920', 'STEP_WH', '002003', ''],
+  ])('%s', async (_name, warehouse, code, hint) => {
+    const select = 'SELECT 1 FROM DEV.PUBLIC.T;';
+    const result = await executeRun(
+      EXECUTE,
+      classification([{ text: select, kind: 'select', warehouse }]),
+      meta(),
+      deps((text) =>
+        text === select
+          ? { status: 422, body: { message: 'You must specify the warehouse to use (391920)', code } }
+          : { status: 200, body: {} },
+      ),
+      root,
+    );
+    expect(result).toMatchObject({
+      kind: 'done',
+      steps: [
+        {
+          outcome: {
+            status: 'failed',
+            detail: `HTTP 422: You must specify the warehouse to use (391920) (${code})${hint}`,
+          },
+        },
+      ],
+    });
   });
 
   it('resends a lost request under the same request id with retry=true, so Snowflake cannot run it twice', async () => {

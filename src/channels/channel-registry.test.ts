@@ -219,6 +219,35 @@ describe('channel registry — instance keying', () => {
     expect(deliver.mock.calls[0][2]).toMatchObject({ workstreamThread: true });
   });
 
+  it('scrubs a credential out of every post the bridge sends', async () => {
+    const reg = await import('./channel-registry.js');
+    const adapter = createMockAdapter('slack');
+    const deliver = vi.spyOn(adapter, 'deliver').mockResolvedValue('m1');
+    const postParent = vi.fn().mockResolvedValue({ messageId: 'p1' });
+    const createThread = vi.fn().mockResolvedValue({ threadId: 't1', messageId: 'm2' });
+    const setTyping = vi.fn().mockResolvedValue(undefined);
+    Object.assign(adapter, { postParent, createThread, setTyping });
+    reg.registerChannelAdapter('slack', { factory: () => adapter });
+    await reg.initChannelAdapters(mockSetup);
+    const bridge = reg.createChannelDeliveryAdapter();
+
+    await bridge.deliver(
+      'slack',
+      'slack:C1',
+      null,
+      'chat',
+      JSON.stringify({ operation: 'edit', messageId: 'm0', text: 'pw: Fake-9x' }),
+    );
+    await bridge.postParent!('slack', 'slack:C1', 'Password: Fake-Pw-6');
+    await bridge.createThread!('slack', 'slack:C1', 'p1', 'passcode is Fake-4417', 'pw: Fake-Key-7');
+    await bridge.setTyping!('slack', 'slack:C1', null, undefined, 'is working: log in with pw: Fake-8y');
+
+    expect(deliver.mock.calls[0][2].content).toEqual({ operation: 'edit', messageId: 'm0', text: 'pw: [redacted]' });
+    expect(postParent).toHaveBeenCalledWith('slack:C1', 'Password: [redacted]');
+    expect(createThread).toHaveBeenCalledWith('slack:C1', 'p1', 'passcode is [redacted]', 'pw: [redacted]');
+    expect(setTyping).toHaveBeenCalledWith('slack:C1', null, 'is working: log in with pw: [redacted]', undefined);
+  });
+
   it('resolves channelType to the default-instance adapter when one exists, else first-registered', async () => {
     const reg = await import('./channel-registry.js');
     const named = createMockAdapter('slack', 'slack-tester');

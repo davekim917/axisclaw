@@ -24,7 +24,7 @@ const route: CallRoute = {
   threadId: 'slack:C1:111.1',
   messagingGroupId: 'mg-1',
 };
-const location = { agentGroupId: 'ag-atlas', sessionId: 'sess-1', dataDir: '' };
+const location = { agentGroupId: 'ag-atlas', sessionId: 'sess-1', agentName: 'Atlas', dataDir: '' };
 
 let out: Database.Database;
 let inbound: Database.Database;
@@ -114,10 +114,13 @@ function inArchive(
   );
 }
 
-const posted = (text: string, extra: { sessionId?: string; inReplyTo?: string; threadId?: string | null } = {}) =>
+const posted = (
+  text: string,
+  extra: { sessionId?: string; inReplyTo?: string; threadId?: string | null; outboundId?: string } = {},
+) =>
   notifyOutboundDelivered({
     sessionId: extra.sessionId ?? location.sessionId,
-    outboundId: `posted-${text}`,
+    outboundId: extra.outboundId ?? `posted-${text}`,
     inReplyTo: extra.inReplyTo ?? null,
     post: {
       text,
@@ -130,7 +133,7 @@ const ran = (action: string, sessionId = location.sessionId) =>
   notifyOutboundDelivered({ sessionId, outboundId: `ran-${action}`, inReplyTo: null, action });
 
 describe('followSessionFeed', () => {
-  it('opens with the thread as it was posted, from the archive', () => {
+  it('opens with the thread as the app shows it, from the archive', async () => {
     inArchive('user', 'earlier question', route.threadId, 'Sam Roe');
     inArchive('assistant', 'earlier answer');
     inArchive('user', 'a different thread', 'slack:C1:999.9', 'Sam Roe');
@@ -170,9 +173,9 @@ describe('followSessionFeed', () => {
     );
     sent('chat', { text: 'written but never posted' });
     const feed = followSessionFeed(location, route, 'voice-call1-', () => undefined);
-    expect(feed.recent).toEqual([
-      { type: 'inbound', sender: 'Sam Roe', text: 'earlier question' },
-      { type: 'reply', text: 'earlier answer', inReplyTo: null },
+    expect(await feed.recent).toEqual([
+      { speaker: 'Sam Roe', text: 'earlier question' },
+      { speaker: 'Atlas', text: 'earlier answer' },
     ]);
     feed.close();
   });
@@ -187,6 +190,7 @@ describe('followSessionFeed', () => {
     posted('Two tests fail.', { inReplyTo: 'voice-call1-1' });
     posted('posted elsewhere', { threadId: 'slack:C1:999.9' });
     posted('another session', { sessionId: 'sess-other' });
+    posted('⚙️ effort → xhigh', { outboundId: 'voice-call1-flag-1' });
     ran('turn_end', 'sess-other');
     ran('wiki_admission');
     ran('turn_end');
@@ -210,6 +214,7 @@ describe('followSessionFeed', () => {
     sent('status', { text: 'Accepted · working', reporting: { purpose: 'liveness' } }, { inReplyTo: 'voice-call1-1' });
     sent('status', { text: '🔧 Running vitest', reporting: { purpose: 'progress' } }, { inReplyTo: 'voice-call1-1' });
     received('m-peer', { text: 'is lint green too?', author: { fullName: 'Ida Vale', isBot: false } });
+    received('m-bot', { text: 'Quick update: lint is green.', author: { fullName: 'Orbit', isBot: true } });
     sent(
       'work_log',
       { text: 'the whole turn output, <message to="ops">elsewhere</message>' },
@@ -224,15 +229,16 @@ describe('followSessionFeed', () => {
 
     expect(seen).toEqual([
       { type: 'progress', text: '🔧 Running vitest', inReplyTo: 'voice-call1-1' },
-      { type: 'inbound', sender: 'Ida Vale', text: 'is lint green too?' },
+      { type: 'inbound', sender: 'Ida Vale', text: 'is lint green too?', bot: false },
+      { type: 'inbound', sender: 'Orbit', text: 'Quick update: lint is green.', bot: true },
       { type: 'progress', text: '🔧 Reading the auth log', inReplyTo: 'voice-call1-1' },
     ]);
     vi.advanceTimersByTime(600);
-    expect(seen).toHaveLength(3);
+    expect(seen).toHaveLength(4);
     feed.close();
   });
 
-  it('never hands the voice a registered secret from progress, the thread, or its history', () => {
+  it('never hands the voice a registered secret from progress, the thread, or its history', async () => {
     registerSecrets({ FAKE_API_KEY: 'zx-fake-9f8e7d6c5b4a' });
     try {
       inArchive('user', 'my key is zx-fake-9f8e7d6c5b4a', route.threadId, 'Ida Vale');
@@ -241,8 +247,9 @@ describe('followSessionFeed', () => {
       sent('status', { text: 'curl -H "Bearer zx-fake-9f8e7d6c5b4a"', reporting: { purpose: 'progress' } });
       received('m-peer', { text: 'use zx-fake-9f8e7d6c5b4a', sender: 'Ida Vale' });
       vi.advanceTimersByTime(600);
-      expect(JSON.stringify([feed.recent, seen])).not.toContain('zx-fake-9f8e7d6c5b4a');
-      expect([...feed.recent, ...seen].map((e) => ('text' in e ? e.text : ''))).toEqual([
+      const recent = await feed.recent;
+      expect(JSON.stringify([recent, seen])).not.toContain('zx-fake-9f8e7d6c5b4a');
+      expect([...recent, ...seen].map((e) => ('text' in e ? e.text : ''))).toEqual([
         'my key is [REDACTED]',
         'curl -H "Bearer [REDACTED]"',
         'use [REDACTED]',
@@ -265,11 +272,11 @@ describe('followSessionFeed', () => {
     feed.close();
   });
 
-  it('stays empty and quiet on a session with no mailbox yet', () => {
+  it('stays empty and quiet on a session with no mailbox yet', async () => {
     const fresh = { ...location, sessionId: 'sess-new' };
     const seen: FeedEvent[] = [];
     const feed = followSessionFeed(fresh, route, 'voice-call1-', (e) => seen.push(e));
-    expect(feed.recent).toEqual([]);
+    expect(await feed.recent).toEqual([]);
     vi.advanceTimersByTime(600);
     expect(seen).toEqual([]);
     feed.close();

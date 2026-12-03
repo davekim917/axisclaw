@@ -523,12 +523,33 @@ export async function getApprovalByRequestId(
   );
 }
 
-/** Replaces the row's `card_copies` JSON; false when the row is gone. Only the card pointer writes copies. */
-export async function updatePendingApprovalCardCopies(approvalId: string, cardCopiesJson: string): Promise<boolean> {
+/**
+ * Appends one copy to the row's `card_copies` in one statement, and only while the row is pending: a path that closes
+ * the card claims it first, so every copy it can miss is refused here. False when nothing was appended.
+ */
+export async function appendPendingApprovalCardCopy(approvalId: string, copyJson: string): Promise<boolean> {
   const result = await getDb().run(
-    'UPDATE pending_approvals SET card_copies = ? WHERE approval_id = ?',
-    cardCopiesJson,
+    "UPDATE pending_approvals SET card_copies = json_insert(card_copies, '$[#]', json(?)) WHERE approval_id = ? AND status = 'pending' AND json_type(card_copies) = 'array'",
+    copyJson,
     approvalId,
+  );
+  return result.changes > 0;
+}
+
+/**
+ * Marks a decided row as handed to its caller, recording the decision on it so a repeat of the same request gets the
+ * same answer. Compare-and-swap from `from`; false when the row moved first.
+ */
+export async function markPendingApprovalDelivered(
+  approvalId: string,
+  from: PendingApproval['status'],
+  decision: string,
+): Promise<boolean> {
+  const result = await getDb().run(
+    "UPDATE pending_approvals SET status = 'delivered', payload = json_set(payload, '$.deliveredDecision', ?) WHERE approval_id = ? AND status = ?",
+    decision,
+    approvalId,
+    from,
   );
   return result.changes > 0;
 }
@@ -542,6 +563,10 @@ export async function updatePendingApprovalMessageId(
     platformMessageId,
     approvalId,
   );
+}
+
+export async function updatePendingApprovalQuestion(approvalId: string, question: string): Promise<void> {
+  await getDb().run('UPDATE pending_approvals SET question = ? WHERE approval_id = ?', question, approvalId);
 }
 
 /** For the guard seam's synchronous grant check. */
@@ -562,6 +587,19 @@ export async function updatePendingApprovalStatus(
  * Compare-and-swap: true only for the caller that moved the row. A card stays clickable across restarts, so a click
  * and the expiry sweep can race; the loser sees 0 changes and backs off.
  */
+/**
+ * Claims a pending approval only while it has not expired, judged by the database's clock when the write runs: a time
+ * taken before the driver waited could still be inside the deadline when the write lands after it.
+ */
+export async function claimLivePendingApproval(approvalId: string, to: PendingApproval['status']): Promise<boolean> {
+  const result = await getDb().run(
+    "UPDATE pending_approvals SET status = ? WHERE approval_id = ? AND status = 'pending' AND (expires_at IS NULL OR julianday(expires_at) > julianday('now'))",
+    to,
+    approvalId,
+  );
+  return result.changes > 0;
+}
+
 export async function transitionPendingApprovalStatus(
   approvalId: string,
   from: PendingApproval['status'],

@@ -4,12 +4,15 @@ import { spawn, type ChildProcess } from 'child_process';
 import { createInterface, type Interface as ReadlineInterface } from 'readline';
 
 import { writeCodexConfigToml } from './codex-config-file.js';
+import { CODEX_MODEL_AUTO_COMPACT_TOKEN_LIMIT, CODEX_MODEL_CONTEXT_WINDOW } from './codex-context-window.js';
 import {
   CODEX_RATE_LIMITS_READ_METHOD,
   type CodexRateLimitsReadResponse,
   parseCodexRateLimitsReadResponse,
 } from './codex-rate-limits.js';
 import { usableToolTimeoutMs } from './mcp-tool-timeout.js';
+import { stripMcpHeaderOnlySecrets } from './secret-env.js';
+import { ProviderRequestRejectedError, type CodexSpeedTier } from './types.js';
 
 function log(msg: string): void {
   console.error(`[codex-app-server] ${msg}`);
@@ -129,6 +132,10 @@ export interface AppServer {
   serverRequestHandlers: ((r: JsonRpcServerRequest) => void)[];
 }
 
+export function buildCodexAppServerEnv(env: NodeJS.ProcessEnv = process.env): NodeJS.ProcessEnv {
+  return stripMcpHeaderOnlySecrets(env);
+}
+
 function spawnCodexAppServer(configOverrides: string[] = []): AppServer {
   const args = ['app-server', '--listen', 'stdio://'];
   for (const override of configOverrides) args.push('-c', override);
@@ -136,7 +143,7 @@ function spawnCodexAppServer(configOverrides: string[] = []): AppServer {
   log(`Spawning: codex ${args.join(' ')}`);
   const proc = spawn('codex', args, {
     stdio: ['pipe', 'pipe', 'pipe'],
-    env: { ...process.env },
+    env: buildCodexAppServerEnv(),
   });
 
   const rl = createInterface({ input: proc.stdout! });
@@ -339,6 +346,7 @@ export interface ThreadParams {
   approvalPolicy?: string;
   personality?: string;
   baseInstructions?: string;
+  serviceTier?: string | null;
 }
 
 /** Falls back to `thread/start` only on a recognized stale-thread error (thread IDs commonly outlive containers). */
@@ -346,14 +354,34 @@ export async function startOrResumeCodexThread(
   server: AppServer,
   threadId: string | undefined,
   params: ThreadParams,
+  onSpeedTier?: (tier: CodexSpeedTier) => void,
 ): Promise<string> {
+  const reportSpeedTier = (result: unknown): void => {
+    const tier = (result as { serviceTier?: unknown } | undefined)?.serviceTier;
+    const effective = tier === 'priority' || tier === 'fast' ? 'fast' : tier === 'ultrafast' ? tier : 'standard';
+    if (params.serviceTier === 'ultrafast' && effective !== 'ultrafast') {
+      throw new ProviderRequestRejectedError(
+        'Codex did not accept Ultrafast for this model and account. Select an eligible model or turn Ultrafast off.',
+      );
+    }
+    onSpeedTier?.(effective);
+  };
   if (threadId) {
     log(`Resuming thread: ${threadId}`);
+    let serviceTier = params.serviceTier;
+    if (serviceTier === undefined) {
+      // An omitted resume tier inherits the rollout's last tier, which may have been a one-turn override.
+      const configured = await sendCodexRequest(server, 'config/read', { cwd: params.cwd });
+      if (configured.error) throw new Error(`config/read before thread/resume failed: ${configured.error.message}`);
+      const tier = (configured.result as { config?: { service_tier?: unknown } } | undefined)?.config?.service_tier;
+      serviceTier = typeof tier === 'string' ? tier : null;
+    }
     let resp: JsonRpcResponse;
     try {
       resp = await sendCodexRequest(server, 'thread/resume', {
         threadId,
         ...(params as unknown as Record<string, unknown>),
+        serviceTier,
       });
     } catch (err) {
       if (err instanceof CodexRequestTimeoutError) {
@@ -362,6 +390,7 @@ export async function startOrResumeCodexThread(
       throw err;
     }
     if (!resp.error) {
+      reportSpeedTier(resp.result);
       log(`Thread resumed: ${threadId}`);
       return threadId;
     }
@@ -381,6 +410,7 @@ export async function startOrResumeCodexThread(
   const result = resp.result as { thread?: { id?: string } } | undefined;
   const newThreadId = result?.thread?.id;
   if (!newThreadId) throw new Error('thread/start response missing thread ID');
+  reportSpeedTier(result);
   log(`New thread: ${newThreadId}`);
   return newThreadId;
 }
@@ -732,7 +762,7 @@ export function createCodexConfigOverrides(
     reasoning_effort?: 'low' | 'medium' | 'high' | 'xhigh' | 'max' | 'ultra';
     max_concurrent_threads_per_session?: number;
   },
-  fast = false,
+  speedTier?: CodexSpeedTier,
 ): string[] {
   // CLI overrides survive per-spawn config rewrites and fallback-home rotation.
   const overrides = [
@@ -746,9 +776,9 @@ export function createCodexConfigOverrides(
     // threshold in sync with this value.
     'project_doc_max_bytes=262144',
     // Also set here in case a rotated OAuth fallback home lost its generated config.toml.
-    'model_context_window=800000',
-    'model_auto_compact_token_limit=720000',
-    'features.fast_mode=false',
+    `model_context_window=${CODEX_MODEL_CONTEXT_WINDOW}`,
+    `model_auto_compact_token_limit=${CODEX_MODEL_AUTO_COMPACT_TOKEN_LIMIT}`,
+    `features.fast_mode=${speedTier === 'fast'}`,
     // Each subagent owns a full MCP subprocess tree: an unbounded worker count exhausts the PID cgroup and
     // surfaces as a misleading protocol-desync error.
     'features.multi_agent=true',
@@ -762,8 +792,9 @@ export function createCodexConfigOverrides(
   if (stickyConfig?.reasoning_effort) {
     overrides.push(`model_reasoning_effort="${stickyConfig.reasoning_effort}"`);
   }
-  if (fast) {
-    overrides.push('service_tier="fast"');
+  if (speedTier !== undefined) {
+    overrides.push(`features.ultrafast_mode=${speedTier === 'ultrafast'}`);
+    if (speedTier !== 'standard') overrides.push(`service_tier=${JSON.stringify(speedTier)}`);
   }
   // Without "detailed", gpt-5.x emits no reasoning-summary deltas even at xhigh effort ("auto" was insufficient).
   overrides.push('model_reasoning_summary="detailed"');

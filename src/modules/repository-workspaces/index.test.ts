@@ -185,6 +185,7 @@ import {
   processPackageDir,
   startDependencyCachePass,
 } from '../../dependency-cache.js';
+import { log } from '../../log.js';
 import { MANAGED_GIT_HOOKS_SCAN_DIR } from '../../managed-git-hooks.js';
 import { repositoryConfigPath, safeGitConfigGet } from '../../safe-git.js';
 import { sessionDir } from '../../session-manager.js';
@@ -263,6 +264,15 @@ function seedRemote(): string {
   remote = path.join(root, 'remote.git');
   execFileSync('git', ['clone', '-q', '--bare', seed, remote]);
   return remote;
+}
+
+function extendRemote(): void {
+  const scratch = fs.mkdtempSync(path.join(root, 'extend-'));
+  execFileSync('git', ['clone', '-q', remote, scratch]);
+  fs.writeFileSync(path.join(scratch, 'second.txt'), 'second\n');
+  git(scratch, ['add', '-A']);
+  git(scratch, ['commit', '-q', '-m', 'second']);
+  git(scratch, ['push', '-q', 'origin', 'HEAD:main']);
 }
 
 function cloneTo(destination: string): void {
@@ -436,6 +446,30 @@ describe('durable canonical publication core', () => {
       expect(fs.existsSync(canonicalRepoDir('wg-a', repo, root))).toBe(false);
       expect(fs.existsSync(path.join(root, 'repository-state', 'wg-a', repo, 'origin.json'))).toBe(false);
     }
+  });
+
+  it('refuses to publish a shallow staging clone as the workgroup canonical', async () => {
+    extendRemote();
+    const repo = 'shallow-stage';
+    const stage = path.join(root, 'sessions', 'sess-a', 'repository-staging', 'request-shallow', repo);
+    fs.mkdirSync(path.dirname(stage), { recursive: true });
+    execFileSync('git', ['clone', '-q', '--depth', '1', `file://${remote}`, stage]);
+    const origin = `https://github.com/example/${repo}.git`;
+    git(stage, ['remote', 'set-url', 'origin', origin]);
+
+    await expect(
+      publishStagedCanonical({
+        workgroupId: 'wg-a',
+        repo,
+        origin,
+        repositoryId: `github.com/example/${repo}`,
+        stagingPath: stage,
+        dataDir: root,
+      }),
+    ).rejects.toThrow(/staging clone is shallow/);
+    expect(fs.existsSync(path.join(stage, '.git', 'shallow'))).toBe(true);
+    expect(fs.existsSync(canonicalRepoDir('wg-a', repo, root))).toBe(false);
+    expect(fs.existsSync(path.join(root, 'repository-state', 'wg-a', repo, 'origin.json'))).toBe(false);
   });
 
   it('rejects a forged durable repository identity before canonical or pin mutation', async () => {
@@ -2653,6 +2687,56 @@ describe('repository_checkout host action (plan §5.2, Phase 2)', { timeout: 60_
     );
   });
 
+  it('a clone of a canonical holding more packs than gc.autoPackLimit keeps every pack linked', async () => {
+    const canonical = networkCanonical(root);
+    git(canonical, ['config', 'gc.auto', '0']);
+    const packDirOf = (repo: string): string => path.join(repo, '.git', 'objects', 'pack');
+    for (let index = 0; index < 51; index += 1) {
+      const blob = execFileSync('git', ['hash-object', '-w', '--stdin'], { cwd: canonical, input: `blob ${index}\n` });
+      execFileSync('git', ['pack-objects', '-q', path.join(packDirOf(canonical), 'pack')], {
+        cwd: canonical,
+        input: blob,
+      });
+    }
+    const canonicalPacks = fs.readdirSync(packDirOf(canonical)).filter((name) => name.endsWith('.pack'));
+    expect(canonicalPacks.length).toBeGreaterThan(50);
+    const unit = threadUnit('many-packs');
+
+    const result = await checkout(unit, 'feat-many-packs', root);
+
+    expect(result).toMatchObject({ created: true, objectsLinked: true });
+    const clone = path.join(topicWorktreesDir(unit, root), 'proj');
+    const packs = fs.readdirSync(packDirOf(clone)).filter((name) => name.endsWith('.pack'));
+    expect(packs.sort()).toEqual(canonicalPacks.sort());
+    for (const pack of packs) {
+      const own = fs.statSync(path.join(packDirOf(clone), pack));
+      const shared = fs.statSync(path.join(packDirOf(canonical), pack));
+      expect([own.dev, own.ino]).toEqual([shared.dev, shared.ino]);
+    }
+  });
+
+  it('a clone of a shallow canonical proceeds, warning that Git copied its objects', async () => {
+    extendRemote();
+    const canonical = canonicalRepoDir(WG, 'proj', root);
+    fs.mkdirSync(path.dirname(canonical), { recursive: true });
+    execFileSync('git', ['clone', '-q', '--depth', '1', `file://${remote}`, canonical]);
+    git(canonical, ['remote', 'set-url', 'origin', remote]);
+    git(canonical, ['config', 'gc.auto', '0']);
+    git(canonical, ['checkout', '-q', '--detach', 'HEAD']);
+    writeOriginPin(WG, 'proj', { origin: remote, repositoryId: remote }, root);
+    const unit = threadUnit('shallow-canonical');
+    const warn = vi.spyOn(log, 'warn');
+
+    const result = await checkout(unit, 'feat-shallow', root);
+
+    expect(result).toMatchObject({ created: true, objectsLinked: false });
+    expect(warn).toHaveBeenCalledWith(
+      'Repository checkout copied Git objects instead of hardlinking them',
+      expect.objectContaining({ problems: ['shallow history'] }),
+    );
+    git(path.join(topicWorktreesDir(unit, root), 'proj'), ['fsck', '--connectivity-only', '--no-dangling']);
+  });
+
   it('a second branch in the same thread gets <repo>@<slug> and the primary is untouched', async () => {
     networkCanonical(root);
     const unit = threadUnit('p2-3');
@@ -3490,6 +3574,38 @@ describe('repository_checkout host action (plan §5.2, Phase 2)', { timeout: 60_
       applyRepositoryRefreshAction({ requestId, repo: 'missing-repo', workUnitKey: unitOf(session).key }, session),
     ).rejects.toThrow();
     expect(Object.keys(responseFor(requestId))).toEqual(['type', 'requestId', 'ok', 'message']);
+  });
+
+  it('an action response ends a quiet mark the sweep took while the action ran', async () => {
+    await initMigratedTestDb();
+    const db = getRawDb();
+    const stale = '2026-01-01T00:00:00.000Z';
+    db.prepare("INSERT INTO workgroups (id, onecli_secrets, created_at) VALUES (?, '[]', ?)").run(WG, stale);
+    db.prepare(
+      `INSERT INTO agent_groups (id, name, folder, agent_provider, created_at, workgroup_id)
+       VALUES ('agent-co', 'Agent Co', 'agent-co', 'claude', ?, ?)`,
+    ).run(stale, WG);
+    mockAgentGroup();
+    const session = taskSession('session-quiet', 'quiet');
+    db.prepare(
+      `INSERT INTO sessions
+         (id, agent_group_id, messaging_group_id, thread_id, agent_provider, status, container_status, last_active,
+          created_at, sweep_quiet_until)
+       VALUES (?, 'agent-co', NULL, ?, 'claude', 'active', 'stopped', ?, ?, '2099-01-01T00:00:00.000Z')`,
+    ).run(session.id, session.thread_id, stale, stale);
+
+    const requestId = nextRequestId();
+    await applyRepositoryCheckoutAction(
+      { action: 'repository_checkout', requestId, repo: 'proj', branch: null, workUnitKey: threadUnit('other').key },
+      session,
+    );
+    expect(responseFor(requestId)).toMatchObject({ ok: false, retryable: false });
+    const row = db.prepare('SELECT last_active, sweep_quiet_until FROM sessions WHERE id = ?').get(session.id) as {
+      last_active: string;
+      sweep_quiet_until: string | null;
+    };
+    expect(row.sweep_quiet_until).toBeNull();
+    expect(Date.parse(row.last_active)).toBeGreaterThan(Date.parse(stale));
   });
 
   it('applyRepositoryCheckoutAction surfaces the scan-policy clone refusal for wiki in its existing response shape (#680 follow-up)', async () => {

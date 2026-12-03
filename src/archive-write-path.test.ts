@@ -247,12 +247,9 @@ describe('#360 — the archive has one write path', () => {
     // WRITE. Until it exists every projection stamp fails closed and every
     // spawn does the full rebuild this release removes — so the eager call has
     // to precede every startup step that can reach wakeContainer, not merely
-    // the sweep. startDashboard() exposes a scheduled task's run-now;
-    // channel recovery archives messages and would otherwise steal the
+    // the sweep. Channel recovery archives messages and would otherwise steal the
     // one-time creation log line that serves as the deploy gate fact.
-    // Comment lines stripped first — the prose above the call names
-    // startDashboard() on purpose, to say what it is ordered against, and an
-    // index over the raw source would compare against that mention.
+    // Comment lines stripped first, so prose naming a call is never what the index finds.
     const main = fs
       .readFileSync(path.join(REPO_ROOT, 'src/main.ts'), 'utf-8')
       .split('\n')
@@ -265,7 +262,7 @@ describe('#360 — the archive has one write path', () => {
     };
 
     const archive = at('ensureArchiveSchema()');
-    for (const laterStep of ['startDashboard()', 'recoverAllChannelsAfterStartup(', 'startHostSweep()']) {
+    for (const laterStep of ['recoverAllChannelsAfterStartup(', 'startHostSweep()']) {
       expect(archive, `ensureArchiveSchema() must run before ${laterStep}`).toBeLessThan(at(laterStep));
     }
   });

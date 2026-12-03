@@ -102,12 +102,12 @@ const TEST_FILE_RE = /\.test\.[cm]?[jt]sx?$/;
 
 /**
  * Whether ONE changed path can change what a rebuild deploys; shared by the gate and the alert body. The build
- * emits the host (`src/`) and the dashboard SPA (`dashboard/`); dependency manifests need install-and-build too.
+ * emits the host (`src/`); dependency manifests need install-and-build too.
  */
 export function isMaterialPath(changedPath: string): boolean {
   if (changedPath === 'package.json' || changedPath === 'pnpm-lock.yaml') return true;
   if (TEST_FILE_RE.test(changedPath)) return false;
-  return changedPath.startsWith('src/') || changedPath.startsWith('dashboard/');
+  return changedPath.startsWith('src/');
 }
 
 /** Changed paths, or null when git cannot tell (unknown sha, shallow clone): the caller must treat that as material. */

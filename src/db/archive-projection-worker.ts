@@ -36,12 +36,16 @@ class ArchiveProjectionWorker {
     { resolve(result: ArchiveProjectionResult): void; reject(error: Error): void }
   >();
   private nextId = 1;
-  private stopped = false;
+  private stopped: Promise<void> | null = null;
 
   constructor(private readonly workerFactory: ArchiveProjectionWorkerFactory = createWorker) {}
 
   build(request: Omit<ArchiveProjectionRequest, 'id'>): Promise<ArchiveProjectionResult> {
-    if (this.stopped) return Promise.reject(new WorkerUnavailableError('Archive projection worker is stopped'));
+    if (this.stopped) {
+      return this.stopped
+        .catch(() => undefined)
+        .then(() => Promise.reject(new WorkerUnavailableError('Archive projection worker is stopped')));
+    }
     let worker: WorkerLike;
     try {
       worker = this.ensureWorker();
@@ -60,13 +64,23 @@ class ArchiveProjectionWorker {
     });
   }
 
-  async close(): Promise<void> {
-    if (this.stopped) return;
-    this.stopped = true;
+  /**
+   * A request falls back to the main thread only once the thread has exited, pending and new ones alike: a build still
+   * running there would otherwise write the same projection file at the same time.
+   */
+  close(): Promise<void> {
+    this.stopped ??= this.stop();
+    return this.stopped;
+  }
+
+  private async stop(): Promise<void> {
     const worker = this.worker;
     this.worker = null;
-    this.failPending(new WorkerUnavailableError('Archive projection worker stopped'));
-    if (worker) await worker.terminate();
+    try {
+      if (worker) await worker.terminate();
+    } finally {
+      this.failPending(new WorkerUnavailableError('Archive projection worker stopped'));
+    }
   }
 
   private ensureWorker(): WorkerLike {
@@ -86,7 +100,6 @@ class ArchiveProjectionWorker {
           bytes: message.bytes ?? 0,
           ms: message.ms ?? 0,
           sinceRowid: message.sinceRowid ?? null,
-          seededFrom: message.seededFrom ?? null,
         });
       } else {
         pending.reject(new Error(message.error ?? 'Archive projection build failed'));
@@ -146,21 +159,7 @@ export async function ensureArchiveProjection(
   }
 
   const scope = workgroupMemberIds?.length ?? null;
-  if (result.mode === 'seeded') {
-    // Distinct log mode so a fresh session's seed is greppable apart from steady-state traffic.
-    log.info('Archive projection seeded', {
-      agentGroupId,
-      dstPath,
-      seededFrom: result.seededFrom,
-      rows: result.rows,
-      merged: result.merged,
-      bytes: result.bytes,
-      ms: result.ms,
-      sinceRowid: result.sinceRowid,
-      offThread,
-      scope,
-    });
-  } else if (result.mode === 'reused') {
+  if (result.mode === 'reused') {
     log.info('Archive projection reused', {
       agentGroupId,
       dstPath,

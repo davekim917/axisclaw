@@ -9,6 +9,7 @@ import os from 'os';
 import path from 'path';
 import { promisify } from 'util';
 
+import { requestCodexPluginSnapshotRefresh } from './codex-plugin-snapshots.js';
 import { syncCodexLocalMarketplacePluginCache, syncCodexSubagents } from './codex-sync.js';
 import { refreshMaterializedCodexSkills } from './codex-skill-materialize.js';
 import { getDeliveryAdapter } from './delivery.js';
@@ -227,6 +228,10 @@ export async function runPluginUpdates(): Promise<UpdateResult[]> {
   const results = await Promise.all(repos.map((name) => updatePlugin(path.join(pluginsRoot, name), name)));
   if (results.some((r) => r.changed)) {
     await refreshCodexPluginSurfaces();
+    void requestCodexPluginSnapshotRefresh({
+      reason: 'plugin-update',
+      repos: results.filter((r) => r.changed).map((r) => r.plugin),
+    });
   }
   if (results.some((r) => r.plugin === 'design-artifact-loop' && r.changed)) {
     vendorDesignArtifactLoopIfPresent();

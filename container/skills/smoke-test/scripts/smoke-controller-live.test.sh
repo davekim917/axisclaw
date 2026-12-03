@@ -8,6 +8,7 @@
 # session's inbound.db, a hard budget, and poll failures that still step.
 # The wrapper posts nothing itself: the owner does, on a failure wake.
 set -euo pipefail
+export PYTHONDONTWRITEBYTECODE=1
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 W="$SCRIPT_DIR/smoke-controller-live.sh"

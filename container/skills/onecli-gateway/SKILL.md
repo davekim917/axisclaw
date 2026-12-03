@@ -134,7 +134,9 @@ you are in:
 When a service needs a key the vault lacks, or the user wants to add or
 rotate one, run `ncl secrets intake` (`ncl secrets help intake` for flags).
 It posts a form into this conversation (Slack or Discord; anywhere else, an
-owner's Slack DM) for an owner or an admin of your group to fill in. A
+owner's Slack DM) for an owner or an admin of your group to fill in. Asked
+for in a DM with someone who may not enter it, the form goes to a person who
+may: the result's "Form sent to" names them, so tell the user who has it. A
 rotation goes to an owner's DM unless this is the owner's own conversation
 with you. The value typed there goes straight to
 the vault, and you are told when it is stored. A new key is granted to your

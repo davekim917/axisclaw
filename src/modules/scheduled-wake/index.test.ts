@@ -20,7 +20,7 @@ vi.mock('../../config.js', async () => {
 
 import { getDeliveryAction } from '../../delivery.js';
 import { initSessionFolder } from '../../session-manager.js';
-import { inboundDbPath } from '../../mailbox/sqlite/paths.js';
+import { inboundDbPath, outboundDbPath } from '../../mailbox/sqlite/paths.js';
 import type { Session } from '../../types.js';
 import { applyScheduleWake } from './index.js';
 
@@ -450,5 +450,56 @@ describe('schedule_wake delivery action', () => {
     expect(rows()).toHaveLength(2);
     expect(rows().find((row) => row.id === firstDeadline.id)).toEqual(firstDeadline);
     expect(rows().filter((row) => row.status === 'completed')).toHaveLength(1);
+  });
+});
+
+describe('a wait requested by work a person has since stopped', () => {
+  const wakeId = '123e4567-e89b-42d3-a456-426614174001';
+
+  /** The runner's side: the wait request's outbound row, and the watermark a later stop recorded (or none). */
+  function outboundState(requestSeq: number, stoppedThroughSeq: number | null): void {
+    const db = new Database(outboundDbPath('ag-test', 'sess-test'));
+    try {
+      db.prepare(
+        "INSERT INTO messages_out (id, seq, timestamp, kind, content) VALUES (?, ?, datetime('now'), 'system', '{}')",
+      ).run(`wait-sys-${wakeId}`, requestSeq);
+      if (stoppedThroughSeq !== null) {
+        db.prepare("INSERT INTO session_state (key, value, updated_at) VALUES ('stopped_through_seq', ?, ?)").run(
+          String(stoppedThroughSeq),
+          new Date().toISOString(),
+        );
+      }
+    } finally {
+      db.close();
+    }
+  }
+
+  const request = () => ({
+    action: 'schedule_wake',
+    wake_id: wakeId,
+    process_after: new Date(Date.now() + 60_000).toISOString(),
+    prompt: 'check CI',
+  });
+
+  it.each([
+    ['requested before the stop', 3, 5],
+    ['requested by the stopped turn, at the watermark itself', 5, 5],
+  ])('is not armed when %s', async (_when, requestSeq, stoppedThrough) => {
+    makeInDb();
+    outboundState(requestSeq, stoppedThrough);
+    await applyScheduleWake(request(), fakeSession());
+    expect(allRows()).toEqual([]);
+  });
+
+  it.each([
+    ['requested after the stop', 7, 5],
+    ['in a session never stopped', 3, null],
+  ])('is armed when %s', async (_when, requestSeq, stoppedThrough) => {
+    makeInDb();
+    outboundState(requestSeq, stoppedThrough);
+    await applyScheduleWake(request(), fakeSession());
+    expect(rows().map((r) => r.id)).toEqual([`schedule-wake-${wakeId}`]);
+    // The runner re-checks this stamp when it picks the wake up, closing the window after this check.
+    expect(JSON.parse(rows()[0].content as string)._system.request_seq).toBe(requestSeq);
   });
 });

@@ -1,6 +1,5 @@
 import { onOutboundDelivered, type DeliveredOutbound } from '../../delivery-events.js';
 import { log } from '../../log.js';
-import { recentThreadMessages } from '../../message-archive.js';
 import { scrubSecrets } from '../../secret-scrubber.js';
 import { readSessionInbound, readSessionOutbound } from '../mailbox/index.js';
 import type { MessageFeedRow } from '../mailbox/ops/reads.js';
@@ -8,11 +7,9 @@ import type { CallRoute } from './registry.js';
 
 const POLL_MS = 500;
 const BATCH = 200;
-const RECENT_MESSAGES = 40;
-const STARTUP_CONTEXT_BYTES = 4800;
 
 export type FeedEvent =
-  | { type: 'inbound'; sender: string; text: string }
+  | { type: 'inbound'; sender: string; text: string; bot: boolean }
   | { type: 'progress'; text: string; inReplyTo: string | null }
   | { type: 'reply'; text: string; inReplyTo: string | null }
   | { type: 'turn-end' };
@@ -22,7 +19,7 @@ interface FeedContent {
   sender?: unknown;
   senderId?: unknown;
   origin?: unknown;
-  author?: { fullName?: unknown; userName?: unknown };
+  author?: { fullName?: unknown; userName?: unknown; isBot?: unknown };
   reporting?: { purpose?: unknown };
 }
 
@@ -70,55 +67,64 @@ function inboundEvent(row: MessageFeedRow, route: CallRoute, ownIdPrefix: string
   const name = [content.sender, content.author?.fullName, content.author?.userName].find(
     (v): v is string => typeof v === 'string' && v.length > 0,
   );
-  return { type: 'inbound', sender: name ?? 'Someone', text };
+  return { type: 'inbound', sender: name ?? 'Someone', text, bot: content.author?.isBot === true };
 }
 
-/** What delivery posted is what the caller hears; delivery has already scrubbed, rewritten and placed it. */
-function deliveredEvent(event: DeliveredOutbound, sessionId: string, route: CallRoute): FeedEvent | null {
-  if (event.sessionId !== sessionId) return null;
+/**
+ * What delivery posted is what the caller hears; delivery has already scrubbed, rewritten and placed it. A post the
+ * call wrote itself, under its own ids, the voice was already told about.
+ */
+function deliveredEvent(
+  event: DeliveredOutbound,
+  sessionId: string,
+  route: CallRoute,
+  ownIdPrefix: string,
+): FeedEvent | null {
+  if (event.sessionId !== sessionId || event.outboundId.startsWith(ownIdPrefix)) return null;
   if (event.action !== undefined) return event.action === 'turn_end' ? { type: 'turn-end' } : null;
   const text = event.post?.text.trim();
   if (!text || !sameRoute(event.post!, route)) return null;
   return { type: 'reply', text, inReplyTo: event.inReplyTo };
 }
 
-export function startupContext(events: FeedEvent[], agentName: string, platform: string): string {
-  const lines: string[] = [];
-  let remaining = STARTUP_CONTEXT_BYTES;
-  for (const event of [...events].reverse()) {
-    if (event.type !== 'inbound' && event.type !== 'reply') continue;
-    const who = event.type === 'reply' ? agentName : event.sender;
-    const text = event.text.replace(/\s+/g, ' ');
-    const line = `${who}: ${text.length > 600 ? text.slice(0, 600) + '…' : text}`;
-    const size = Buffer.byteLength(line) + 1;
-    if (size > remaining) break;
-    lines.unshift(line);
-    remaining -= size;
-  }
-  if (lines.length === 0) return '';
-  return `Recent messages in this ${platform} thread, oldest first. Background only; do not read them back unless asked:\n${lines.join('\n')}`;
+/** A message in the call's thread, as the app's thread history shows it. */
+export interface ThreadLine {
+  speaker: string;
+  text: string;
 }
 
-function recentThread(agentGroupId: string, route: CallRoute): FeedEvent[] {
-  return recentThreadMessages({
-    agentGroupId,
-    channelType: route.channelType,
+async function threadSoFar(location: FeedLocation, route: CallRoute): Promise<ThreadLine[]> {
+  // Imported when read: the mobile reader reaches back into this module through the voice-call service.
+  const { threadAsShown } = await import('../mobile/thread-messages.js');
+  const shown = await threadAsShown({
     platformId: route.platformId,
     threadId: route.threadId,
-    limit: RECENT_MESSAGES,
-  }).flatMap((m): FeedEvent[] => {
-    const text = scrubSecrets(m.text).trim();
-    if (!text) return [];
-    return [
-      m.role === 'assistant'
-        ? { type: 'reply', text, inReplyTo: null }
-        : { type: 'inbound', sender: m.senderName ?? 'Someone', text },
-    ];
+    agents: [
+      {
+        sessionId: location.sessionId,
+        agentGroupId: location.agentGroupId,
+        channelType: route.channelType,
+        name: location.agentName,
+      },
+    ],
+    dm: false,
+    starter: null,
+    taskThreadStarters: [],
   });
+  return shown.map(({ speaker, text }) => ({ speaker, text }));
+}
+
+interface FeedLocation {
+  agentGroupId: string;
+  sessionId: string;
+  /** The name the agent's own posts show under. */
+  agentName: string;
+  dataDir?: string;
 }
 
 export interface SessionFeed {
-  recent: FeedEvent[];
+  /** The thread before the call, oldest first; empty when it cannot be read. */
+  recent: Promise<ThreadLine[]>;
   close(): void;
 }
 
@@ -127,7 +133,7 @@ export interface SessionFeed {
  * writes it, and people's messages as the host routes them in. Reports only what happens after it starts.
  */
 export function followSessionFeed(
-  location: { agentGroupId: string; sessionId: string; dataDir?: string },
+  location: FeedLocation,
   route: CallRoute,
   ownIdPrefix: string,
   onEvent: (event: FeedEvent) => void,
@@ -137,12 +143,10 @@ export function followSessionFeed(
     in: readSessionInbound(location, (db) => db.listInboundFeed(afterIn, limit)) ?? [],
   });
 
-  let recent: FeedEvent[] = [];
-  try {
-    recent = recentThread(location.agentGroupId, route);
-  } catch (err) {
+  const recent = threadSoFar(location, route).catch((err: unknown) => {
     log.warn('Voice call: thread history read failed', { sessionId: location.sessionId, err });
-  }
+    return [];
+  });
   let lastOut = 0;
   let lastIn = 0;
   try {
@@ -156,7 +160,7 @@ export function followSessionFeed(
   let closed = false;
   const stopDelivered = onOutboundDelivered((delivered) => {
     if (closed) return;
-    const event = deliveredEvent(delivered, location.sessionId, route);
+    const event = deliveredEvent(delivered, location.sessionId, route, ownIdPrefix);
     if (event) onEvent(event);
   });
   const poll = () => {

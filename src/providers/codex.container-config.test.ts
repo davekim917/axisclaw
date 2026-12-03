@@ -1,8 +1,8 @@
 /**
  * Regression tests for the codex provider's container-config contribution.
  *
- * Contract: host coupling is credential-only. auth.json comes from the
- * scoped `~/.codex-<folder>` (else the shared-account `~/.codex`) — but
+ * Contract: host coupling is credential-only. auth.json and auth.lock link to
+ * the primary container login's mount, and no host Codex home is ever read —
  * config.toml is GENERATED (never copied from any host home) and the named
  * subagent roles (`$CODEX_HOME/agents/*.toml`) come exclusively from the
  * group-owned `groups/<folder>/.codex/agents/`. A host `~/.codex/agents/`
@@ -30,6 +30,7 @@ function makeCtx(overrides: Partial<ProviderContainerContext> = {}): ProviderCon
     groupDir: path.join(TEST_HOME, 'group'),
     selectedSkills: [],
     hostEnv: { HOME: TEST_HOME } as NodeJS.ProcessEnv,
+    workgroupId: 'wg-test',
     workgroupExcludePlugins: [],
     ...overrides,
   };
@@ -113,6 +114,9 @@ describe('codex provider container-config: agents/ mount', () => {
       '',
     ].join('\n');
     fs.writeFileSync(path.join(codexHome, 'config.toml'), hostConfig);
+    // A token an earlier spawn copied into the session, as every session from before the login links holds.
+    fs.mkdirSync(path.join(sessionDir, 'codex'), { recursive: true });
+    fs.writeFileSync(path.join(sessionDir, 'codex', 'auth.json'), '{"tokens":{"access_token":"stale-copy"}}\n');
 
     try {
       await fn(
@@ -134,10 +138,10 @@ describe('codex provider container-config: agents/ mount', () => {
       // Load-bearing container settings are present.
       expect(written).toContain('sandbox_mode = "workspace-write"');
       expect(written).toContain('approval_policy = "on-request"');
-      expect(written).toContain('model_context_window = 800000');
-      expect(written).toContain('model_auto_compact_token_limit = 720000');
-      expect(written.indexOf('model_context_window = 800000')).toBeLessThan(written.indexOf('[features]'));
-      expect(written.indexOf('model_auto_compact_token_limit = 720000')).toBeLessThan(written.indexOf('[features]'));
+      expect(written).toContain('model_context_window = 600000');
+      expect(written).toContain('model_auto_compact_token_limit = 540000');
+      expect(written.indexOf('model_context_window = 600000')).toBeLessThan(written.indexOf('[features]'));
+      expect(written.indexOf('model_auto_compact_token_limit = 540000')).toBeLessThan(written.indexOf('[features]'));
       expect(written).toContain('model_reasoning_effort = "high"');
       expect(written.indexOf('model_reasoning_effort = "high"')).toBeLessThan(written.indexOf('[features]'));
       expect(written).toContain('[features]');
@@ -152,10 +156,9 @@ describe('codex provider container-config: agents/ mount', () => {
       expect(written).not.toContain('multi_agent_v2');
       expect(written).not.toContain('remote_control');
       expect(written).toContain('[projects."/workspace/agent"]');
-      // Credentials still flow.
-      expect(fs.readFileSync(path.join(sessionDir, 'codex', 'auth.json'), 'utf8')).toBe(
-        '{"tokens":{"access_token":"kept"}}\n',
-      );
+      // The stale copy is gone; the spawn's admission links the login it admits.
+      expect(fs.lstatSync(path.join(sessionDir, 'codex', 'auth.json'), { throwIfNoEntry: false })).toBeUndefined();
+      expect(fs.lstatSync(path.join(sessionDir, 'codex', 'auth.lock'), { throwIfNoEntry: false })).toBeUndefined();
     } finally {
       fs.rmSync(home, { recursive: true, force: true });
     }
@@ -207,8 +210,7 @@ describe('codex provider container-config: agents/ mount', () => {
       expect(fs.existsSync(path.join(runtimeHome, 'hooks.json'))).toBe(false);
       expect(fs.lstatSync(path.join(runtimeHome, 'config.toml')).isFile()).toBe(true);
       expect(fs.readFileSync(path.join(runtimeHome, 'config.toml'), 'utf8')).toBe(buildContainerCodexConfig());
-      expect(fs.lstatSync(path.join(runtimeHome, 'auth.json')).isFile()).toBe(true);
-      expect(fs.readFileSync(path.join(runtimeHome, 'auth.json'), 'utf8')).toBe('{"fresh":true}');
+      expect(fs.lstatSync(path.join(runtimeHome, 'auth.json'), { throwIfNoEntry: false })).toBeUndefined();
       expect(fs.existsSync(path.join(runtimeHome, '.tmp'))).toBe(false);
       expect(fs.existsSync(path.join(runtimeHome, 'plugins'))).toBe(false);
       expect(fs.existsSync(path.join(runtimeHome, 'agents'))).toBe(false);

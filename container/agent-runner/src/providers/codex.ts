@@ -46,7 +46,7 @@ import { CodexRateLimitTracker } from './codex-rate-limit-tracker.js';
 import type { CodexRateLimitPark } from './codex-rate-limits.js';
 import { attachTurnEffort } from './turn-effort.js';
 import { formatBlockquoteLabel, thinkingForwardingEnabled, truncate } from './thinking-labels.js';
-import { recordContextTokens, recordSubagent } from '../turn-status.js';
+import { recordCodexSpeedTier, recordContextTokens, recordSubagent } from '../turn-status.js';
 
 /**
  * Idle is measured from the last notification, not turn start: a quiet turn can be legitimate for hours. Once quiet,
@@ -310,7 +310,7 @@ export function materializeRawImageGeneration(
  * Claude → Codex fallback resolve identically. Keep equal to the `sol` family target (`CODEX_FAMILY_DEFAULTS`,
  * src/flag-parser.ts); setup/lib/codex-model-min-cli.test.ts fails when they differ.
  */
-export const DEFAULT_CODEX_MODEL = 'gpt-6.1-sol';
+export const DEFAULT_CODEX_MODEL = 'gpt-6.2-sol';
 export const DEFAULT_CODEX_EFFORT = 'high' as const;
 
 export const codexConfigSchema = z.strictObject({
@@ -590,6 +590,20 @@ export function copyRolloutToFallback(srcRollout: string, srcCodexHome: string, 
 }
 
 /** agents/ is mounted only at the primary home; the copy is an exact snapshot so retired roles do not survive. */
+export function parseCodexLoginIds(raw: string | undefined): Readonly<Record<string, string>> {
+  try {
+    const parsed: unknown = JSON.parse(raw ?? '{}');
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return {};
+    return Object.fromEntries(
+      Object.entries(parsed as Record<string, unknown>).filter(
+        (entry): entry is [string, string] => typeof entry[1] === 'string',
+      ),
+    );
+  } catch {
+    return {};
+  }
+}
+
 export function mirrorCodexAgentsToHome(primaryCodexHome: string, targetCodexHome: string): boolean {
   if (primaryCodexHome === targetCodexHome) return false;
   const src = path.join(primaryCodexHome, 'agents');
@@ -605,37 +619,6 @@ export function mirrorCodexAgentsToHome(primaryCodexHome: string, targetCodexHom
   } catch (e) {
     console.error(
       `[codex-provider] failed to mirror agents/ ${src} → ${dst}: ${e instanceof Error ? e.message : String(e)}`,
-    );
-    return false;
-  }
-}
-
-export function refreshCodexAuthFromHost(activeCodexHome: string, hostCodexHome: string | undefined): boolean {
-  if (!hostCodexHome) return false;
-
-  const src = path.join(hostCodexHome, 'auth.json');
-  const dst = path.join(activeCodexHome, 'auth.json');
-  if (path.resolve(src) === path.resolve(dst)) return false;
-
-  try {
-    if (!fs.existsSync(src)) return false;
-    const srcAuth = fs.readFileSync(src);
-    let dstAuth: Buffer | null = null;
-    try {
-      dstAuth = fs.readFileSync(dst);
-    } catch {
-      dstAuth = null;
-    }
-    if (dstAuth && Buffer.compare(srcAuth, dstAuth) === 0) return false;
-
-    fs.mkdirSync(activeCodexHome, { recursive: true });
-    const tmp = path.join(activeCodexHome, `.auth.json.refresh-${process.pid}-${Date.now()}`);
-    fs.writeFileSync(tmp, srcAuth, { mode: 0o600 });
-    fs.renameSync(tmp, dst);
-    return true;
-  } catch (e) {
-    console.error(
-      `[codex-provider] failed to refresh auth.json from host: ${e instanceof Error ? e.message : String(e)}`,
     );
     return false;
   }
@@ -681,7 +664,8 @@ export class CodexProvider implements AgentProvider {
   private readonly primaryCodexHome: string;
   /** The host's start hint, consumed by the first query; later queries keep whatever home the last one left. */
   private pendingStartHome: string | null;
-  private readonly primaryHostCodexHome: string | undefined;
+  /** The host's id for each Codex home's login, quoted back on a quota report so it marks only that login. */
+  private readonly codexLoginIds: Readonly<Record<string, string>>;
   /** The installed guard chain every spawn is verified against; a test points it at a fixture. */
   private readonly systemHooksPath: string | undefined;
 
@@ -767,7 +751,7 @@ export class CodexProvider implements AgentProvider {
         .filter((s) => s.length > 0),
     );
     this.primaryCodexHome = resolveCodexConfigDir();
-    this.primaryHostCodexHome = process.env.CODEX_PRIMARY_HOST_HOME;
+    this.codexLoginIds = parseCodexLoginIds(process.env.NANOCLAW_CODEX_LOGIN_IDS);
     const startHome = process.env.CODEX_START_HOME;
     this.pendingStartHome = startHome && this.fallbackHomes.includes(startHome) ? startHome : null;
     if (this.fallbackHomes.length > 0) {
@@ -843,7 +827,7 @@ export class CodexProvider implements AgentProvider {
 
     const effectiveModel = resolveQueryModel(input.model, this.model);
     const effectiveConfig = resolveQueryEffort(input.effort, this.stickyConfig);
-    const effectiveFast = input.fast === true;
+    const effectiveSpeedTier = input.speedTier;
     const runtimeInstructions = appendActiveRuntimeContext(input.systemContext?.instructions, {
       provider: 'codex',
       model: effectiveModel,
@@ -870,7 +854,7 @@ export class CodexProvider implements AgentProvider {
       const startAppServer = async (): Promise<AppServer> => {
         try {
           return await startCodexAppServer(
-            createCodexConfigOverrides(effectiveConfig, effectiveFast),
+            createCodexConfigOverrides(effectiveConfig, effectiveSpeedTier),
             (spawned) => {
               turnTracker.server = spawned;
               attachCodexAutoApproval(spawned);
@@ -891,7 +875,6 @@ export class CodexProvider implements AgentProvider {
 
       // The rotation routine copies the rollout from the home it is rotating away from.
       let currentCodexHome = resolveCodexConfigDir();
-      let primaryAuthRefreshAttempted = false;
 
       try {
         // Fail closed on a guard chain that loaded but would never fire, on every spawn.
@@ -903,6 +886,7 @@ export class CodexProvider implements AgentProvider {
         const lifecycleInstructions = [runtimeInstructions, memoryContext].filter(Boolean).join('\n\n');
         const threadParams = {
           model: effectiveModel,
+          serviceTier: effectiveSpeedTier === 'standard' ? null : effectiveSpeedTier,
           cwd: input.cwd,
           sandbox: 'danger-full-access',
           approvalPolicy: 'never',
@@ -927,7 +911,7 @@ export class CodexProvider implements AgentProvider {
           }
         }
 
-        threadId = await startOrResumeCodexThread(server, threadId, threadParams);
+        threadId = await startOrResumeCodexThread(server, threadId, threadParams, recordCodexSpeedTier);
         turnTracker.threadId = threadId ?? null;
 
         while (!aborted) {
@@ -971,6 +955,7 @@ export class CodexProvider implements AgentProvider {
             syncCodexHookTrust(resolveCodexConfigDir());
             if (nextHome) mirrorCodexAgentsToHome(self.primaryCodexHome, nextHome);
 
+            recordCodexSpeedTier('standard');
             server = await startAppServer();
             // The guard chain must be proven live in the (possibly new) home.
             await verifyCodexHookTrust(server, { systemHooksPath: self.systemHooksPath, codexHome: currentCodexHome });
@@ -978,7 +963,7 @@ export class CodexProvider implements AgentProvider {
 
             // A fresh thread gets a new id: re-emit init so the poll-loop updates its continuation.
             const previousThreadId: string | undefined = threadId;
-            threadId = await startOrResumeCodexThread(server, threadId, threadParams);
+            threadId = await startOrResumeCodexThread(server, threadId, threadParams, recordCodexSpeedTier);
             turnTracker.threadId = threadId ?? null;
             const transition = resolveCodexRestartTransition({
               previousThreadId,
@@ -1001,6 +986,8 @@ export class CodexProvider implements AgentProvider {
             // fallback or surface it for the host to park. A failed rate-limit read leaves the snapshot empty and
             // never parks.
             await rateLimits.refreshIfStale();
+            // An abort during the refresh had no turn to interrupt: never start one after it.
+            if (aborted) return;
             const preTurnPark = rateLimits.parkDecision();
             if (preTurnPark) console.error(`[codex-provider] pre-turn park: ${preTurnPark.message}`);
             const turnEvents: AsyncIterable<ProviderEvent> = preTurnPark
@@ -1021,6 +1008,8 @@ export class CodexProvider implements AgentProvider {
                   turnAccum,
                 );
             for await (const ev of turnEvents) {
+              // Once aborted, the turn's own end (an interrupted error included) is not something to recover from.
+              if (aborted) return;
               if (ev.type === 'error' && ev.retryable === false) {
                 const controlPlaneFailure =
                   ev.classification === 'control_plane_unresponsive' || ev.classification === 'protocol_desync';
@@ -1065,27 +1054,6 @@ export class CodexProvider implements AgentProvider {
                   break;
                 }
                 const eligible = isCodexOAuthRotationEligible(ev.classification);
-                const canRefreshPrimaryAuth =
-                  (ev.classification === 'system_error' || ev.classification === 'auth_invalidated') &&
-                  !primaryAuthRefreshAttempted &&
-                  currentCodexHome === self.primaryCodexHome &&
-                  refreshCodexAuthFromHost(currentCodexHome, self.primaryHostCodexHome);
-                if (canRefreshPrimaryAuth) {
-                  primaryAuthRefreshAttempted = true;
-                  yield {
-                    type: 'progress',
-                    message: formatBlockquoteLabel(
-                      '↻',
-                      `Codex auth refreshed from host copy after ${
-                        ev.classification === 'auth_invalidated' ? 'authentication failure' : 'system error'
-                      }; restarting app-server and retrying turn`,
-                    ),
-                  };
-
-                  await restartAppServer();
-                  rotateAndRetry = true;
-                  break;
-                }
                 if (eligible) slotResets.push(ev.resetAt ?? null);
                 const nextHome = eligible ? self.rotateCodexHome(currentCodexHome, triedHomes) : null;
                 if (nextHome) {
@@ -1103,7 +1071,12 @@ export class CodexProvider implements AgentProvider {
                   }
 
                   if (ev.classification === 'quota') {
-                    yield { type: 'codex_account_exhausted', home: currentCodexHome, resetAt: ev.resetAt ?? null };
+                    yield {
+                      type: 'codex_account_exhausted',
+                      home: currentCodexHome,
+                      resetAt: ev.resetAt ?? null,
+                      loginId: self.codexLoginIds[currentCodexHome] ?? null,
+                    };
                   }
                   yield {
                     type: 'progress',
@@ -1187,6 +1160,26 @@ export class CodexProvider implements AgentProvider {
       },
       abort: () => {
         aborted = true;
+        const { server, threadId, currentTurnId } = turnTracker;
+        if (server && threadId && currentTurnId) {
+          const interrupt = (): Promise<void> =>
+            interruptCodexTurn(server, { threadId, turnId: currentTurnId }, CODEX_INTERRUPT_TIMEOUT_MS);
+          // One retry, then end the app-server: a stop must not wait on the turn's own end.
+          interrupt()
+            .catch(interrupt)
+            .catch((err) => {
+              console.error(
+                `[codex-provider] turn interrupt on abort failed twice; ending the app-server: ${err instanceof Error ? err.message : String(err)}`,
+              );
+              killCodexAppServer(server);
+              // A killed app-server sends no turn/completed: end the turn here, as an interrupt would have.
+              const ended = {
+                method: 'turn/completed',
+                params: { threadId, turn: { id: currentTurnId, status: 'interrupted', items: [] } },
+              };
+              for (const handler of [...server.notificationHandlers]) handler(ended);
+            });
+        }
         kick();
       },
       events: gen(),
@@ -1247,7 +1240,11 @@ export async function* runOneTurn(
   turnAccum: CodexTurnAccumulator = createCodexTurnAccumulator(),
 ): AsyncGenerator<ProviderEvent> {
   // `errorKind` is Codex's structured `codexErrorInfo.type`, which decides rotation eligibility.
-  const turnState: { error: Error | null; errorKind: string | null } = { error: null, errorKind: null };
+  const turnState: { error: Error | null; errorKind: string | null; interrupted: boolean } = {
+    error: null,
+    errorKind: null,
+    interrupted: false,
+  };
   let resultText = '';
   let turnDone = false;
   // Kept out of `turnState` until the turn ends: completeTurn and finishForLivenessFailure overwrite
@@ -1578,6 +1575,7 @@ export async function* runOneTurn(
     } else if (status === 'interrupted') {
       // An explicit terminal state, not evidence of lost lifecycle state.
       turnState.error = new Error('Turn interrupted');
+      turnState.interrupted = true;
     } else if (turnEndDecision.kind === 'recover') {
       if (turnTracker) turnTracker.currentTurnId = null;
       finishForLivenessFailure(turnEndDecision.classification, turnEndDecision.reason);
@@ -1837,7 +1835,9 @@ export async function* runOneTurn(
     }
     if (healthTimer !== null) clearInterval(healthTimer);
     if (!providerRecoveryRequested) {
-      persistHealth(turnState.error ? 'failed' : 'idle', turnState.error?.message ?? null);
+      // An interrupt was asked for (a person's stop, or recovery's own); the provider did not fail, so nothing heals it.
+      const failed = turnState.error !== null && !turnState.interrupted;
+      persistHealth(failed ? 'failed' : 'idle', failed ? (turnState.error?.message ?? null) : null);
     }
     const idx = server.notificationHandlers.indexOf(handler);
     if (idx >= 0) server.notificationHandlers.splice(idx, 1);

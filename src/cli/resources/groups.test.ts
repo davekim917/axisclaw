@@ -523,6 +523,8 @@ describe('groups CLI resource config', () => {
          VALUES (?, 'codex', NULL, NULL, NULL, NULL, NULL, '"all"', '{}', '[]', '[]', '[]', 'group', ?)`,
       )
       .run(id, now());
+    fs.mkdirSync(`${TEST_DIR}/groups/${folder}`, { recursive: true });
+    fs.writeFileSync(`${TEST_DIR}/groups/${folder}/container.json`, JSON.stringify({ provider: 'codex' }));
     await addDeniedModel('codex', CODEX_FAMILY_DEFAULTS.sol, 'no sol');
 
     const response = await dispatch(
@@ -534,6 +536,84 @@ describe('groups CLI resource config', () => {
     const message = JSON.stringify(response);
     expect(message).toContain(`matches denied \\"${CODEX_FAMILY_DEFAULTS.sol}\\"`);
     expect(message).toContain(`--slug ${CODEX_FAMILY_DEFAULTS.sol}`);
+  });
+
+  it('stores an OpenCode registry alias as typed and refuses an unknown word with the short names', async () => {
+    const id = 'ag-opencode-alias';
+    const folder = 'opencode-alias';
+    await createAgentGroup({ id, name: folder, folder, agent_provider: null, created_at: now() });
+    getRawDb()
+      .prepare(
+        `INSERT INTO container_configs
+           (agent_group_id, provider, model, effort, image_tag, assistant_name, max_messages_per_prompt,
+            skills, mcp_servers, packages_apt, packages_npm, additional_mounts, cli_scope, updated_at)
+         VALUES (?, 'opencode', NULL, NULL, NULL, NULL, NULL, '"all"', '{}', '[]', '[]', '[]', 'group', ?)`,
+      )
+      .run(id, now());
+    fs.mkdirSync(`${TEST_DIR}/groups/${folder}`, { recursive: true });
+    fs.writeFileSync(`${TEST_DIR}/groups/${folder}/container.json`, JSON.stringify({ provider: 'opencode' }));
+
+    const ok = await dispatch(
+      { id: 'req-opencode-alias', command: 'groups-config-update', args: { id, model: 'Savant' } },
+      { caller: 'host' },
+    );
+    expect(ok.ok).toBe(true);
+    expect((await getContainerConfig(id))?.model).toBe('Savant');
+
+    await addDeniedModel('opencode', 'subq/subq-savant-latest', 'not yet');
+    const denied = await dispatch(
+      { id: 'req-opencode-denied', command: 'groups-config-update', args: { id, model: ' savant ' } },
+      { caller: 'host' },
+    );
+    expect(denied.ok).toBe(false);
+    expect(JSON.stringify(denied)).toContain('matches denied \\"subq/subq-savant-latest\\"');
+    const deniedSlug = await dispatch(
+      {
+        id: 'req-opencode-denied-slug',
+        command: 'groups-config-update',
+        args: { id, model: 'subq/subq-savant-latest' },
+      },
+      { caller: 'host' },
+    );
+    expect(JSON.stringify(deniedSlug)).toContain('is denied for provider \\"opencode\\"');
+
+    const cleared = await dispatch(
+      {
+        id: 'req-opencode-cleared',
+        command: 'groups-config-update',
+        args: { id, provider: '', model: 'opencode-go/glm-5' },
+      },
+      { caller: 'host' },
+    );
+    expect(JSON.stringify(cleared)).toContain('unknown model: opencode-go/glm-5');
+
+    const refused = await dispatch(
+      { id: 'req-opencode-unknown', command: 'groups-config-update', args: { id, model: 'savnt' } },
+      { caller: 'host' },
+    );
+    expect(refused.ok).toBe(false);
+    expect(JSON.stringify(refused)).toContain('unknown model: savnt');
+    expect(JSON.stringify(refused)).toContain('savant (subq/subq-savant-latest)');
+  });
+
+  it('takes a model-only update for a default Claude group with no provider stored anywhere', async () => {
+    const id = 'ag-claude-default-model';
+    const folder = 'claude-default-model';
+    await createAgentGroup({ id, name: folder, folder, agent_provider: null, created_at: now() });
+    getRawDb()
+      .prepare(
+        `INSERT INTO container_configs
+           (agent_group_id, provider, model, effort, image_tag, assistant_name, max_messages_per_prompt,
+            skills, mcp_servers, packages_apt, packages_npm, additional_mounts, cli_scope, updated_at)
+         VALUES (?, NULL, NULL, NULL, NULL, NULL, NULL, '"all"', '{}', '[]', '[]', '[]', 'group', ?)`,
+      )
+      .run(id, now());
+    fs.mkdirSync(`${TEST_DIR}/groups/${folder}`, { recursive: true });
+    const response = await dispatch(
+      { id: 'req-claude-default-model', command: 'groups-config-update', args: { id, model: 'sonnet' } },
+      { caller: 'host' },
+    );
+    expect(response.ok).toBe(true);
   });
 
   it('test_groups_config_update_mirrors_runtime_scalars_into_container_json', async () => {
@@ -614,6 +694,74 @@ describe('groups CLI resource config', () => {
     // assistant_name IS mirrored — the spawn path reads it from the file, so
     // a DB-only write would silently keep the old name (same trap as provider).
     expect(readContainerConfig(folder).assistantName).toBe('Renamed');
+  });
+
+  it("drops the previous provider's providerConfig on a switch, so a Codex group can move to agy", async () => {
+    const id = 'ag-codex-to-agy';
+    const folder = 'codex-to-agy';
+    await createAgentGroup({ id, name: folder, folder, agent_provider: null, created_at: now() });
+    await ensureContainerConfig(id);
+    const groupDir = `${TEST_DIR}/groups/${folder}`;
+    fs.mkdirSync(groupDir, { recursive: true });
+    fs.writeFileSync(
+      `${groupDir}/container.json`,
+      JSON.stringify({
+        provider: 'codex',
+        providerConfig: { reasoning_effort: 'high' },
+        mcpServers: {},
+        packages: { apt: [], npm: [] },
+        skills: 'all',
+      }) + '\n',
+    );
+
+    const rename = await dispatch(
+      { id: 'req-same-provider', command: 'groups-config-update', args: { id, provider: 'codex' } },
+      { caller: 'host' },
+    );
+    expect(rename.ok).toBe(true);
+    expect(readContainerConfig(folder).providerConfig).toEqual({ reasoning_effort: 'high' });
+
+    const response = await dispatch(
+      {
+        id: 'req-codex-to-agy',
+        command: 'groups-config-update',
+        args: { id, provider: 'agy', model: 'gemini-4-neon' },
+      },
+      { caller: 'host' },
+    );
+    expect(response.ok).toBe(true);
+    const config = readContainerConfig(folder);
+    expect(config.provider).toBe('agy');
+    expect(config.model).toBe('gemini-4-neon');
+    expect(config.providerConfig).toBeUndefined();
+  });
+
+  it('keeps providerConfig when the requested provider differs from the stored one only in case', async () => {
+    const id = 'ag-codex-case';
+    const folder = 'codex-case';
+    await createAgentGroup({ id, name: folder, folder, agent_provider: null, created_at: now() });
+    await ensureContainerConfig(id);
+    const groupDir = `${TEST_DIR}/groups/${folder}`;
+    fs.mkdirSync(groupDir, { recursive: true });
+    const providerConfig = { reasoning_effort: 'high', max_concurrent_threads_per_session: 4 };
+    fs.writeFileSync(
+      `${groupDir}/container.json`,
+      JSON.stringify({
+        provider: 'Codex',
+        providerConfig,
+        mcpServers: {},
+        packages: { apt: [], npm: [] },
+        skills: 'all',
+      }) + '\n',
+    );
+
+    const response = await dispatch(
+      { id: 'req-codex-case', command: 'groups-config-update', args: { id, provider: 'codex' } },
+      { caller: 'host' },
+    );
+
+    expect(response.ok).toBe(true);
+    expect(readContainerConfig(folder).providerConfig).toEqual(providerConfig);
   });
 
   it('test_groups_config_add_mcp_server_accepts_a_remote_http_url', async () => {
@@ -904,6 +1052,43 @@ describe('groups config add-mount / remove-mount (host-only)', () => {
     expect(rm.ok).toBe(true);
     expect(JSON.parse((await getContainerConfig(GID))!.additional_mounts)).toEqual([]);
     expect(readContainerConfig('m').additionalMounts).toEqual([]);
+  });
+});
+
+describe('groups config update --provider (host-only)', () => {
+  beforeEach(async () => {
+    if (fs.existsSync(TEST_DIR)) fs.rmSync(TEST_DIR, { recursive: true });
+    fs.mkdirSync(TEST_DIR, { recursive: true });
+    await initMigratedTestDb();
+    await createAgentGroup({ id: 'ag-prov', name: 'p', folder: 'p', agent_provider: null, created_at: now() });
+    await ensureContainerConfig('ag-prov');
+    fs.mkdirSync(`${TEST_DIR}/groups/p`, { recursive: true });
+    fs.writeFileSync(
+      `${TEST_DIR}/groups/p/container.json`,
+      JSON.stringify({ mcpServers: {}, packages: { apt: [], npm: [] }, skills: 'all', provider: 'claude' }) + '\n',
+    );
+  });
+  afterEach(async () => {
+    await closeDb();
+    if (fs.existsSync(TEST_DIR)) fs.rmSync(TEST_DIR, { recursive: true });
+  });
+
+  it('refuses a container caller outright, with no approval card, and lets the host switch', async () => {
+    const agent = { caller: 'agent' as const, sessionId: 'sess-p', agentGroupId: 'ag-prov', messagingGroupId: 'mg-p' };
+    const refused = await dispatch(
+      { id: 'r-agent', command: 'groups-config-update', args: { id: 'ag-prov', provider: 'agy' } },
+      agent,
+    );
+    expect(refused).toMatchObject({ ok: false, error: { code: 'forbidden' } });
+    expect(getRawDb().prepare('SELECT COUNT(*) AS n FROM pending_approvals').get()).toEqual({ n: 0 });
+    expect(readContainerConfig('p').provider).toBe('claude');
+
+    const host = await dispatch(
+      { id: 'r-host', command: 'groups-config-update', args: { id: 'ag-prov', provider: 'codex' } },
+      { caller: 'host' },
+    );
+    expect(host.ok).toBe(true);
+    expect(readContainerConfig('p').provider).toBe('codex');
   });
 });
 
@@ -1542,5 +1727,68 @@ describe('groups config update --speed', () => {
     );
     expect(cleared.ok).toBe(true);
     expect((await getContainerConfig('ag-speed-lag'))?.speed).toBe('fast');
+  });
+});
+
+describe('groups config get from a group-scoped agent with prototype keys in its args', () => {
+  const agentCtx = {
+    caller: 'agent' as const,
+    sessionId: 'sess-own',
+    agentGroupId: 'ag-own',
+    messagingGroupId: 'mg-own',
+  };
+
+  async function memberOf(workgroup: string, id: string, folder: string): Promise<void> {
+    await createAgentGroup({ id, name: folder, folder, agent_provider: null, created_at: now() });
+    getRawDb().prepare('UPDATE agent_groups SET workgroup_id = ? WHERE id = ?').run(workgroup, id);
+    await ensureContainerConfig(id);
+    fs.mkdirSync(`${TEST_DIR}/groups/${folder}`, { recursive: true });
+    fs.writeFileSync(
+      `${TEST_DIR}/groups/${folder}/container.json`,
+      JSON.stringify({ mcpServers: {}, packages: { apt: [], npm: [] }, skills: 'all' }) + '\n',
+    );
+  }
+
+  beforeEach(async () => {
+    if (fs.existsSync(TEST_DIR)) fs.rmSync(TEST_DIR, { recursive: true });
+    fs.mkdirSync(TEST_DIR, { recursive: true });
+    await initMigratedTestDb();
+    for (const wg of ['team-own', 'team-other']) {
+      getRawDb().prepare('INSERT INTO workgroups (id, created_at) VALUES (?, ?)').run(wg, now());
+    }
+    await memberOf('team-own', 'ag-own', 'own-member');
+    await memberOf('team-other', 'ag-other', 'other-member');
+  });
+
+  afterEach(async () => {
+    await closeDb();
+    if (fs.existsSync(TEST_DIR)) fs.rmSync(TEST_DIR, { recursive: true });
+  });
+
+  // JSON.parse, as the session-DB transport does, so `__proto__` arrives as an own key.
+  it.each([
+    ['another workgroup, with an empty --id', '{"id":"","__proto__":{"workgroup":"team-other"}}'],
+    ['another workgroup, as the issue reported it', '{"__proto__":{"workgroup":"team-other"}}'],
+    ['another workgroup, spelled with hyphens', '{"id":"","--proto--":{"workgroup":"team-other"}}'],
+    ['the fleet defaults, with an empty --id', '{"id":"","__proto__":{"fleet":true}}'],
+  ])('refuses a request reaching for %s', async (_label, raw) => {
+    const resp = await dispatch(
+      { id: 'req-proto', command: 'groups-config-get', args: JSON.parse(raw) as Record<string, unknown> },
+      agentCtx,
+    );
+
+    expect(resp).toMatchObject({ ok: false, error: { code: 'invalid-args' } });
+    expect(JSON.stringify(resp)).not.toMatch(/other-member|fleet-mcp-servers/);
+  });
+
+  it('still answers its own config and its own workgroup', async () => {
+    const own = await dispatch({ id: 'req-own', command: 'groups-config-get', args: {} }, agentCtx);
+    expect(own).toMatchObject({ ok: true, data: { agent_group_id: 'ag-own' } });
+
+    const team = await dispatch(
+      { id: 'req-team', command: 'groups-config-get', args: { workgroup: 'team-own' } },
+      agentCtx,
+    );
+    expect(team).toMatchObject({ ok: true, data: { workgroup: 'team-own', members: ['own-member'] } });
   });
 });

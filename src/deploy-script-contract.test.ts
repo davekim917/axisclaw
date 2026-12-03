@@ -52,17 +52,6 @@ describe('deploy rollback shell contract', () => {
     expect(script).toContain('rm -rf "${name}.failed-deploy"');
   });
 
-  it('installs dashboard deps before the first SPA-touching build (#309)', () => {
-    // `pnpm run build` reaches `build:spa`, which never installs — see
-    // scripts/build-dashboard-spa.ts's depsVerified gate. If it ran before
-    // `build:dashboard`'s frozen install, a deploy that both bumps a
-    // dashboard dependency and imports it would typecheck+build against the
-    // PREVIOUS deploy's stale dashboard/node_modules and fail before ever
-    // reaching the install that would fix it.
-    expect(script.indexOf('rm -rf dist')).toBeLessThan(script.indexOf('pnpm run build:dashboard'));
-    expect(script.indexOf('pnpm run build:dashboard')).toBeLessThan(script.indexOf('pnpm run build >>'));
-  });
-
   it('holds the restart for an in-flight repository drain, bounded (#718)', () => {
     const calls = [...script.matchAll(/^\s*wait_for_drain$/gm)].map((match) => match.index!);
     // Once after the build, and again right before the restart for a drain that

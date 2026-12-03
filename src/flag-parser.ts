@@ -9,11 +9,15 @@
  *   -e1  <value>   one-turn effort override
  *   -f   on|off    sticky Codex fast mode
  *   -f1  on|off    one-turn Codex fast-mode override
+ *   -uf  on|off    sticky Codex Ultrafast mode
+ *   -uf1 on|off    one-turn Codex Ultrafast-mode override
  *   -m   ''        clear sticky model
  *   -e   ''        clear sticky effort
  *
- * Inline prefix (`-m haiku <prompt>`) strips the flags; standalone (`/switch -m haiku`) has no prompt.
+ * Inline prefix (`-m haiku <prompt>`) strips the flags; a flags-only message (`-m haiku`) has no prompt.
  */
+
+import { openCodeModelAliases } from './opencode-model-aliases.js';
 
 type EffortLevel = 'low' | 'medium' | 'high' | 'xhigh' | 'max';
 const VALID_EFFORT: ReadonlySet<string> = new Set<EffortLevel>(['low', 'medium', 'high', 'xhigh', 'max']);
@@ -84,23 +88,26 @@ export const FAMILY_DEFAULTS: Record<string, string> = {
  * alias mechanism, so the runner receives this map as NANOCLAW_CODEX_MODEL_ALIASES.
  */
 export const CODEX_FAMILY_DEFAULTS: Readonly<Record<string, string>> = Object.freeze({
-  sol: 'gpt-6.1-sol',
+  sol: 'gpt-6.2-sol',
   luna: 'gpt-6-luna',
-  astra: 'gpt-6-astra',
+  astra: 'gpt-6.2-astra',
   terra: 'gpt-5.6-terra',
 });
 
 /**
- * Family alias of either provider → install default, pinned alias → its id, bare opus id → [1m]. Other
- * non-Claude values pass through untouched.
+ * Family alias of any provider → its current model (an OpenCode registry alias → its slug), pinned alias → its id,
+ * bare opus id → [1m]. Other non-Claude values pass through untouched.
  */
 export function resolveEffectiveModel(raw: string): string {
   const key = raw.toLowerCase();
+  const opencode = openCodeModelAliases();
   const family = Object.hasOwn(FAMILY_DEFAULTS, key)
     ? FAMILY_DEFAULTS[key]
     : Object.hasOwn(CODEX_FAMILY_DEFAULTS, key)
       ? CODEX_FAMILY_DEFAULTS[key]
-      : undefined;
+      : Object.hasOwn(opencode, key)
+        ? opencode[key]
+        : undefined;
   return resolveModelAlias(family ?? raw);
 }
 
@@ -161,9 +168,20 @@ const CODEX_MODEL_ALIAS_MAP: Record<string, string> = {
   'gpt6-astra': 'gpt-6-astra',
   'gpt6-sol': 'gpt-6-sol',
   'gpt6.1-sol': 'gpt-6.1-sol',
+  'gpt6.2-sol': 'gpt-6.2-sol',
+  'gpt6.2-astra': 'gpt-6.2-astra',
   'gpt6-luna': 'gpt-6-luna',
   // Bare family names are stored as typed and resolved at use (CODEX_FAMILY_DEFAULTS).
 };
+
+/** Every word a `-m` value can be for some provider: family words and pinned aliases. Each provider's parser still decides. */
+export const MODEL_FLAG_WORDS: readonly string[] = Object.freeze([
+  ...Object.keys(FAMILY_DEFAULTS),
+  ...Object.keys(MODEL_ALIAS_MAP),
+  ...Object.keys(CODEX_FAMILY_DEFAULTS),
+  ...Object.keys(CODEX_MODEL_ALIAS_MAP),
+  ...Object.keys(openCodeModelAliases()),
+]);
 
 /** Shape only: the codex app-server is the authority; this catches cross-provider mistakes, not the catalog. */
 const CODEX_VALID_MODEL_RE = /^gpt-[a-z0-9][a-z0-9.-]*$/;
@@ -175,7 +193,7 @@ export interface ProviderFlagVocab {
   validEfforts: ReadonlySet<string>;
   effortHint: string;
   allowsUltracode: boolean;
-  allowsFast: boolean;
+  allowsCodexSpeed: boolean;
   effortSupportFor(model: string): ReadonlySet<EffortLevel> | undefined;
 }
 
@@ -189,7 +207,7 @@ const CLAUDE_VOCAB: ProviderFlagVocab = {
   validEfforts: VALID_EFFORT,
   effortHint: 'low|medium|high|xhigh|max|ultracode',
   allowsUltracode: true,
-  allowsFast: false,
+  allowsCodexSpeed: false,
   effortSupportFor: (model) => MODEL_EFFORT_SUPPORT[model],
 };
 
@@ -200,7 +218,7 @@ const CODEX_VOCAB: ProviderFlagVocab = {
   validEfforts: CODEX_VALID_EFFORT,
   effortHint: 'low|medium|high|xhigh|max|ultra',
   allowsUltracode: false,
-  allowsFast: true,
+  allowsCodexSpeed: true,
   effortSupportFor: () => undefined,
 };
 
@@ -221,15 +239,40 @@ export function isOpenCodeModelSlug(slug: string): boolean {
   return OPENCODE_VALID_MODEL_RE.test(slug.trim());
 }
 
+/** Registry aliases are stored as typed and resolved at use, so a newer registry entry moves them. */
 const OPENCODE_VOCAB: ProviderFlagVocab = {
   resolveModel: (raw) => raw.trim(),
-  isValidModel: (resolved) => isOpenCodeModelSlug(resolved),
-  modelHint:
-    ' (opencode slugs are provider-prefixed, e.g. opencode-go/kimi-k2.7-code or nvidia/meta/llama-3.3-70b-instruct — ask the agent to run list_models for exact ids)',
+  isValidModel: (resolved) =>
+    isOpenCodeModelSlug(resolved) || Object.hasOwn(openCodeModelAliases(), resolved.toLowerCase()),
+  get modelHint() {
+    const aliases = Object.entries(openCodeModelAliases()).map(([word, slug]) => `${word} (${slug})`);
+    return (
+      ' (opencode slugs are provider-prefixed, e.g. opencode-go/kimi-k2.7-code or nvidia/meta/llama-3.3-70b-instruct — ask the agent to run list_models for exact ids' +
+      (aliases.length ? `; short names: ${aliases.join(', ')}` : '') +
+      ')'
+    );
+  },
   validEfforts: OPENCODE_VALID_EFFORT,
   effortHint: 'low|medium|high|max',
   allowsUltracode: false,
-  allowsFast: false,
+  allowsCodexSpeed: false,
+  effortSupportFor: () => undefined,
+};
+
+/** agy thinking levels (`--effort`); `xhigh` exists only on the Gemini 4 Neon and Hydrogen tiers. */
+const AGY_VALID_EFFORT: ReadonlySet<string> = new Set(['low', 'medium', 'high', 'xhigh']);
+
+/** Shape only, like Codex: agy refuses an id it does not serve. */
+const AGY_VALID_MODEL_RE = /^gemini-[a-z0-9][a-z0-9.-]*$/;
+
+const AGY_VOCAB: ProviderFlagVocab = {
+  resolveModel: (raw) => raw.trim().toLowerCase(),
+  isValidModel: (resolved) => AGY_VALID_MODEL_RE.test(resolved),
+  modelHint: ' (agy models look like gemini-4-neon, gemini-4-hydrogen)',
+  validEfforts: AGY_VALID_EFFORT,
+  effortHint: 'low|medium|high|xhigh',
+  allowsUltracode: false,
+  allowsCodexSpeed: false,
   effortSupportFor: () => undefined,
 };
 
@@ -240,6 +283,7 @@ const OPENCODE_VOCAB: ProviderFlagVocab = {
 export function vocabFor(provider: string): ProviderFlagVocab {
   if (provider === 'codex') return CODEX_VOCAB;
   if (provider === 'opencode') return OPENCODE_VOCAB;
+  if (provider === 'agy') return AGY_VOCAB;
   return CLAUDE_VOCAB;
 }
 
@@ -260,6 +304,8 @@ export interface FlagIntent {
   /** False is explicit and must remain distinguishable from unset. */
   stickyFast?: boolean;
   turnFast?: boolean;
+  stickySpeed?: 'standard' | 'ultrafast';
+  turnSpeed?: 'standard' | 'ultrafast';
 }
 
 export interface FlagParseResult {
@@ -272,12 +318,11 @@ export interface FlagParseResult {
 }
 
 const MENTION_PREFIX_RE = /^\s*(?:<@!?[^>]+>|@[\w.-]+)\s*/;
-const SWITCH_COMMAND_RE = /^\s*\/switch(?:\s+|$)/i;
-const FLAG_TOKEN_RE = /^\s*(-[mef]1?)\s+("([^"]*)"|'([^']*)'|(\S*))\s*/;
+const FLAG_TOKEN_RE = /^\s*(-(?:[mef]|uf)1?)\s+("([^"]*)"|'([^']*)'|(\S*))\s*/;
 
 export function parseMessageFlags(rawText: string, provider: string = 'claude'): FlagParseResult {
   const vocab = vocabFor(provider);
-  let cursor = rawText.replace(MENTION_PREFIX_RE, '').replace(SWITCH_COMMAND_RE, '');
+  let cursor = rawText.replace(MENTION_PREFIX_RE, '');
 
   const intent: FlagIntent = {};
   const warnings: string[] = [];
@@ -349,9 +394,12 @@ export function parseMessageFlags(rawText: string, provider: string = 'claude'):
         break;
       }
       case '-f':
-      case '-f1': {
-        if (!vocab.allowsFast) {
-          errors.push(`fast mode is Codex-only — this is a ${provider} agent`);
+      case '-f1':
+      case '-uf':
+      case '-uf1': {
+        const ultrafast = flag.startsWith('-uf');
+        if (!vocab.allowsCodexSpeed) {
+          errors.push(`${ultrafast ? 'Ultrafast' : 'fast'} mode is Codex-only — this is a ${provider} agent`);
           break;
         }
         const normalized = rawValue.toLowerCase();
@@ -360,8 +408,16 @@ export function parseMessageFlags(rawText: string, provider: string = 'claude'):
           break;
         }
         const enabled = normalized === 'on';
-        if (flag === '-f') intent.stickyFast = enabled;
-        else intent.turnFast = enabled;
+        const oneTurn = flag.endsWith('1');
+        const speedField = oneTurn ? 'turnSpeed' : 'stickySpeed';
+        const fastField = oneTurn ? 'turnFast' : 'stickyFast';
+        if (ultrafast) {
+          delete intent[fastField];
+          intent[speedField] = enabled ? 'ultrafast' : 'standard';
+        } else {
+          delete intent[speedField];
+          intent[fastField] = enabled;
+        }
         break;
       }
     }
@@ -400,6 +456,8 @@ export function parseMessageFlags(rawText: string, provider: string = 'claude'):
     intent.turnUltracode !== undefined ||
     intent.stickyFast !== undefined ||
     intent.turnFast !== undefined ||
+    intent.stickySpeed !== undefined ||
+    intent.turnSpeed !== undefined ||
     intent.clearStickyModel === true ||
     intent.clearStickyEffort === true ||
     intent.clearStickyUltracode === true;
@@ -447,6 +505,13 @@ export function formatFlagConfirmation(intent: FlagIntent, warnings: string[], e
   }
   if (intent.turnFast !== undefined) {
     parts.push(`fast mode (this turn) → ${intent.turnFast ? 'ON' : 'OFF'}`);
+  }
+
+  if (intent.stickySpeed !== undefined) {
+    parts.push(`Ultrafast → ${intent.stickySpeed === 'ultrafast' ? 'ON' : 'OFF'}`);
+  }
+  if (intent.turnSpeed !== undefined) {
+    parts.push(`Ultrafast (this turn) → ${intent.turnSpeed === 'ultrafast' ? 'ON' : 'OFF'}`);
   }
 
   const suffix: string[] = [];

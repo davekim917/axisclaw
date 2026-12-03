@@ -319,7 +319,7 @@ export function typingStatusFor(sessionId: string): string | undefined {
   if (!TASK_LIST_ENABLED) return undefined;
   const item = statusTexts.get(sessionId);
   if (!item) return 'is thinking…';
-  return clipStatusText(`is working: ${item}`);
+  return clipStatusText(scrubSecrets(`is working: ${item}`));
 }
 
 export function noteTaskListDelivered(sessionId: string, content: Record<string, unknown>): void {

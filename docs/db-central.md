@@ -348,9 +348,9 @@ CREATE TABLE container_configs (
 );
 ```
 
-`timezone` overrides the install-global timezone for one agent group. Host-side scheduling (cron interpretation, `--process-after`, run-log stamps, dashboard cron edits) resolves it live via `resolveGroupTimezone` (`src/container-config.ts`), which reads this row. Resolution is per call, never cached, so a change takes effect at the next point a wall-clock value is computed — task creation, a task edit, or a series' next re-arm. Occurrences already armed keep the absolute UTC instant they were armed at, so one more fire can land at the old local time; changing the override does not rewrite live `process_after` values. The container gets it as its `TZ` env on next respawn, read from `groups/<folder>/container.json` — the `ncl` write paths dual-write the DB row and the file, exactly like `provider`/`model`/`effort`. Set via `ncl groups config update --timezone <IANA>` (`""` clears back to NULL) or `ncl groups create --timezone`. The value must name a region (`Region/City`, or `UTC`), be one Intl accepts, and have an entry in the zone database on disk (`/usr/share/zoneinfo`). It is stored verbatim. A stored value failing that same check is ignored in favour of the install timezone. The check fails closed: a host with no zone database at all confirms nothing, so no override is honoured there and every group keeps the install timezone. ICU is not a second authority — it accepts `asia/tokyo`, and this Node build's own `Intl.supportedValuesOf('timeZone')` omits `UTC` and `Asia/Kolkata` while listing the legacy `Asia/Calcutta`. All of this is because the container receives the string as POSIX `TZ` and opens it as a case-sensitive file path: `europe/lisbon` is not a path, `+01:00` means UTC-1, `CST` is a zero-offset abbreviation, and a retired alias like `Asia/Calcutta` silently yields +0000 on tzdata that no longer ships its backward link. Notably this means ICU's canonical spelling is NOT what gets stored — `Asia/Kolkata` and `Europe/Kyiv` are kept as typed.
+`timezone` overrides the install-global timezone for one agent group. Host-side scheduling (cron interpretation, `--process-after`, run-log stamps) resolves it live via `resolveGroupTimezone` (`src/container-config.ts`), which reads this row. Resolution is per call, never cached, so a change takes effect at the next point a wall-clock value is computed — task creation, a task edit, or a series' next re-arm. Occurrences already armed keep the absolute UTC instant they were armed at, so one more fire can land at the old local time; changing the override does not rewrite live `process_after` values. The container gets it as its `TZ` env on next respawn, read from `groups/<folder>/container.json` — the `ncl` write paths dual-write the DB row and the file, exactly like `provider`/`model`/`effort`. Set via `ncl groups config update --timezone <IANA>` (`""` clears back to NULL) or `ncl groups create --timezone`. The value must name a region (`Region/City`, or `UTC`), be one Intl accepts, and have an entry in the zone database on disk (`/usr/share/zoneinfo`). It is stored verbatim. A stored value failing that same check is ignored in favour of the install timezone. The check fails closed: a host with no zone database at all confirms nothing, so no override is honoured there and every group keeps the install timezone. ICU is not a second authority — it accepts `asia/tokyo`, and this Node build's own `Intl.supportedValuesOf('timeZone')` omits `UTC` and `Asia/Kolkata` while listing the legacy `Asia/Calcutta`. All of this is because the container receives the string as POSIX `TZ` and opens it as a case-sensitive file path: `europe/lisbon` is not a path, `+01:00` means UTC-1, `CST` is a zero-offset abbreviation, and a retired alias like `Asia/Calcutta` silently yields +0000 on tzdata that no longer ships its backward link. Notably this means ICU's canonical spelling is NOT what gets stored — `Asia/Kolkata` and `Europe/Kyiv` are kept as typed.
 
-The check reads the HOST's zone database, not the agent image's. A host with newer tzdata than an older image can therefore accept a recently renamed zone the container cannot resolve, where the container falls back to UTC while host scheduling uses the requested zone. The same exposure already applies to the install-wide `TIMEZONE`, which reaches every container as `TZ` with no validation at all; validating per-group overrides narrows it. Asking the image directly is tracked in the fork's issues. Operator-facing host display (`ncl` human output, the dashboard's rendered times) stays in the install timezone. `scripts/list-scheduled-tasks.ts` is the exception: it names the grid a series is actually interpreted on, and every time it prints carries its zone label, so it reads a group's own zone through the same resolver.
+The check reads the HOST's zone database, not the agent image's. A host with newer tzdata than an older image can therefore accept a recently renamed zone the container cannot resolve, where the container falls back to UTC while host scheduling uses the requested zone. The same exposure already applies to the install-wide `TIMEZONE`, which reaches every container as `TZ` with no validation at all; validating per-group overrides narrows it. Asking the image directly is tracked in the fork's issues. Operator-facing host display (`ncl` human output) stays in the install timezone. `scripts/list-scheduled-tasks.ts` is the exception: it names the grid a series is actually interpreted on, and every time it prints carries its zone label, so it reads a group's own zone through the same resolver.
 
 - **Readers:** `src/container-config.ts`, `src/container-runner.ts`, `src/cli/dispatch.ts` (scope enforcement), `src/claude-md-compose.ts`
 - **Writers:** `src/db/container-configs.ts`, `src/modules/self-mod/apply.ts`, `src/backfill-container-configs.ts`
@@ -456,8 +456,8 @@ CREATE INDEX idx_scheduled_audit_correlation ON scheduled_audit(correlation_id);
 CREATE INDEX idx_scheduled_audit_unresolved ON scheduled_audit(action, resolved_at);  -- sweep recovery scan
 ```
 
-- **Readers:** `src/dashboard/api/scheduled-read.ts` (drawer `audit_tail`, mutation-tier only), `src/host-sweep.ts` (`recoverMoveIntents`, `pruneAuditBodies`)
-- **Writers:** `src/dashboard/api/scheduled-shared.ts` (`writeAudit`, `purgeIntentBody`), `src/dashboard/api/scheduled-mutations.ts`, `src/dashboard/api/scheduled-move.ts`, `src/host-sweep.ts`
+- **Readers:** `src/modules/scheduling/scheduled-shared.ts` (`hasUnresolvedMoveIntent`), `src/host-sweep.ts` (`recoverMoveIntents`, `pruneAuditBodies`)
+- **Writers:** `src/modules/scheduling/scheduled-shared.ts` (`writeAudit`, `purgeIntentBody`), `src/modules/scheduling/scheduled-move.ts`, `src/cli/resources/tasks.ts`, `src/host-sweep.ts`
 
 ---
 
@@ -630,7 +630,7 @@ CREATE INDEX idx_discord_relay_posts_created ON discord_relay_posts(created_at);
 
 ### 1.25 `thread_titles`
 
-One row per thread whose name the host owns or tracks. The app and the board show `title` wherever a row has one; a thread with no row shows its freshest session title, and the sweep never touches it. Written by `src/db/thread-titles.ts`, driven by the title sweep (`src/dashboard/session-title-sweep.ts`, `src/thread-title.ts`). Added by migration 062; `title_source` and `platform_name` by 094.
+One row per thread whose name the host owns or tracks. The app shows `title` wherever a row has one; a thread with no row shows its freshest session title, and the sweep never touches it. Written by `src/db/thread-titles.ts`, driven by the title sweep (`src/modules/sweep-central/session-title-sweep.ts`, `src/thread-title.ts`). Added by migration 062; `title_source` and `platform_name` by 094.
 
 | Column          | Type             | Notes                                                                                                                                                                                                                                                                                 |
 | --------------- | ---------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
@@ -644,6 +644,30 @@ One row per thread whose name the host owns or tracks. The app and the board sho
 | `titled_at`     | TEXT             | On an `auto` row, the sweep's last turn, which carries the 5-minute cooldown. With no real title yet, retries also wait the thread's own age at the last try, up to 4 hours. A 429 moves it forward by the wait the response asked for.                                               |
 | `sent_name`     | TEXT             | The name the last rename sent. A live name equal to it is our own rename whose response was lost, never a person's.                                                                                                                                                                   |
 | `title_source`  | TEXT             | NULL: older than migration 094, frozen. `auto`: the sweep may rename it until it settles. `pinned`: someone asked for this name through `ncl threads rename`, and the sweep leaves it alone. `person`: the platform's name stopped matching ours, and `title` took the person's name. |
+
+---
+
+### 1.26 `dispatch_context_sessions`
+
+The session each keyed dispatch context (`ncl tasks dispatch`) runs in. The context's first dispatch picks the route and records it, and the first row wins (the primary key). Every later or concurrent dispatch of the context then reaches the same mailbox, so an event cannot be admitted in two. `thread_key` is set when `--thread-key` bound the context to its key's per-thread session, which the series id does not name. A later event must then pass the same key: no key, or another key, is refused as a context collision, and a replay after the key's anchor moved still reaches the original session. `thread_key` is NULL when the context runs in `system:tasks:<series>`. When storage reclaim closes a thread-bound context's session, the next dispatch moves the row to the thread's new session, and a new session in that thread starts with a context row built from the stored brief (`src/dispatched-thread-context.ts`). Contexts dispatched before migration 100 get their row at their next event. No retention: rows live as long as the receipts they guard. Written and read by `src/db/dispatch-context-sessions.ts` from `src/cli/resources/tasks.ts`. See [keyed-task-dispatch.md](keyed-task-dispatch.md#work-bound-to-a-keyed-thread).
+
+```sql
+CREATE TABLE dispatch_context_sessions (
+  agent_group_id  TEXT NOT NULL,
+  series_id       TEXT NOT NULL,   -- dispatch-<sha256 of the context key>
+  session_id      TEXT NOT NULL,
+  thread_key          TEXT,        -- NULL: the context's own task session, and so are the next five
+  messaging_group_id  TEXT,        -- the thread's room, to re-place a reclaimed session
+  thread_id           TEXT,
+  context_key         TEXT,        -- with the next two: the latest event, for a new session's context row
+  origin_session_id   TEXT,
+  brief               TEXT,
+  created_at          TEXT NOT NULL,
+  PRIMARY KEY (agent_group_id, series_id)
+);
+CREATE INDEX idx_dispatch_context_sessions_thread
+  ON dispatch_context_sessions (agent_group_id, messaging_group_id, thread_id);
+```
 
 ## 2. Migration system
 
@@ -691,6 +715,7 @@ Several early migrations were later renamed/retired and replaced by "module" fil
 | 94   | `thread-title-source`             | `094-thread-title-source.ts`            | `thread_titles.title_source`, `platform_name` and `sent_name`, dropping `idx_thread_titles_retry` (see §1.25)                                                                                                                                        |
 | 96   | `mobile-send-keys`                | `096-mobile-send-keys.ts`               | `mobile_devices.send_key_hash` and `idx_mobile_devices_send_key` (see §1.24)                                                                                                                                                                         |
 | 97   | `discord-relay-posts`             | `097-discord-relay-posts.ts`            | `discord_relay_posts` (see §1.24a)                                                                                                                                                                                                                   |
+| 100  | `dispatch-context-sessions`       | `100-dispatch-context-sessions.ts`      | `dispatch_context_sessions` (see §1.26)                                                                                                                                                                                                             |
 
 Numbers 5 and 6 are intentionally absent — migrations were renumbered during early development.
 

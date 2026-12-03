@@ -5,6 +5,7 @@
  * from the DB. The `container_configs` row mirrors only the operational scalars (`configFromDb` reconstructs ONLY
  * those), so never write the file from DB state alone: that would silently drop every file-only field.
  */
+import crypto from 'crypto';
 import fs from 'fs';
 import path from 'path';
 
@@ -12,7 +13,9 @@ import { DATA_DIR, GROUPS_DIR, TIMEZONE } from './config.js';
 import { validateContainerResources, type ContainerResources } from './container-resources.js';
 import { getAgentGroup } from './db/agent-groups.js';
 import {
+  ensureContainerConfig,
   getContainerConfig,
+  normalizeStampedProvider,
   resolveProviderName,
   updateContainerConfigJson,
   updateContainerConfigScalars,
@@ -586,12 +589,6 @@ export interface ContainerConfig {
   wixHostAuth?: boolean;
 
   /**
-   * Host `~/.codex*` dirs mounted as fallback OAuth identities (entries without `auth.json` dropped); the codex
-   * provider rotates through them on usage-limit/overload errors, carrying the rollout so history is preserved.
-   */
-  codexAuthFallbacks?: string[];
-
-  /**
    * Folder used as the `<BASE>_<FOLDER_UPPER>` credential lookup key (default: the group's own folder), so a
    * sibling can inherit its source group's credentials. Identity-bound paths stay on `agent_groups.folder`.
    */
@@ -644,24 +641,6 @@ export interface ContainerConfig {
     backlog?: boolean;
   };
 
-  /** Slack channel canvas board (src/backlog-canvas.ts); declare it on the group whose bot holds `canvases:write`. */
-  backlogCanvas?: {
-    /** Destination channel. Its channel_type also selects the bot token. */
-    messagingGroupId?: string;
-    /** Linear team key whose issues the board renders (e.g. "ENG"). Required: a board without one is skipped. */
-    linearTeam?: string;
-  };
-
-  /**
-   * Observatory presentation for this agent's WORKGROUP; the first member declaration found wins. `platforms`
-   * allow-lists channel-type prefixes (absent = all).
-   */
-  observatory?: {
-    platforms?: string[];
-    /** Platform ids to keep off the office floor (a canvas the API reports as a channel, a bot-only room). */
-    hideRooms?: string[];
-  };
-
   /**
    * Extra hosts a browser takeover hands over, keyed by `--site`. Takes effect only here, where an operator sets it:
    * the agent cannot write this file. Validated by `browserSsoHosts`, which is what refuses a bad entry.
@@ -688,6 +667,15 @@ export interface ContainerConfig {
    * `upload_as_owner` tools, which show the exact text to the owner first; unset leaves those tools refused.
    */
   post_as_owner?: boolean;
+
+  /**
+   * In Slack, only an owner or one of this install's own Slack agent bots reaches this group, and it is wired only to
+   * the owner's DM or a room in `owner_only_rooms`. Read through `resolveOwnerOnlyPolicy` (src/owner-only.ts).
+   */
+  owner_only?: boolean;
+
+  /** messaging_groups.id of the Slack rooms an owner-only group may be wired to besides the owner's DM; read only when owner_only is true. */
+  owner_only_rooms?: string[];
 }
 
 /** Per-agent Slack user-token scoping. The token never appears in this config. */
@@ -835,7 +823,38 @@ export function readContainerConfigForSpawn(folder: string, requireAuthoritative
   return requireAuthoritativeFile ? readContainerConfigStrict(folder) : readContainerConfig(folder);
 }
 
+/** A container.json whose owner_only keys are present but wrong: the owner meant to protect the group. */
+export class OwnerOnlyConfigError extends Error {}
+
+type OwnerOnlyKeys = Pick<ContainerConfig, 'owner_only' | 'owner_only_rooms'>;
+
+/**
+ * The owner_only keys alone, from the same file the strict reader trusts. No other setting is validated, so an invalid
+ * unrelated field can neither hide the flag nor fail a group that does not set it.
+ */
+export function readOwnerOnlyKeys(folder: string): OwnerOnlyKeys {
+  const p = configPath(folder);
+  const stat = fs.lstatSync(p);
+  if (stat.isSymbolicLink() || !stat.isFile()) throw new Error(`Unsafe container config: ${p}`);
+  const raw: unknown = JSON.parse(fs.readFileSync(p, 'utf8'));
+  if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) throw new Error(`Not a JSON object: ${p}`);
+  return ownerOnlyKeys(raw as Partial<ContainerConfig>);
+}
+
+function ownerOnlyKeys(raw: Partial<ContainerConfig>): OwnerOnlyKeys {
+  if (raw.owner_only !== undefined && typeof raw.owner_only !== 'boolean')
+    throw new OwnerOnlyConfigError('owner_only must be a boolean when present');
+  if (
+    raw.owner_only === true &&
+    raw.owner_only_rooms !== undefined &&
+    (!Array.isArray(raw.owner_only_rooms) || raw.owner_only_rooms.some((id) => typeof id !== 'string'))
+  )
+    throw new OwnerOnlyConfigError('owner_only_rooms must be an array of messaging group ids when present');
+  return { owner_only: raw.owner_only, owner_only_rooms: raw.owner_only === true ? raw.owner_only_rooms : undefined };
+}
+
 function materializeContainerConfig(raw: Partial<ContainerConfig>): ContainerConfig {
+  const ownerOnly = ownerOnlyKeys(raw);
   validateContainerResources(raw.resources);
   if (raw.outcomeReporting !== undefined && typeof raw.outcomeReporting !== 'boolean')
     throw new Error('outcomeReporting must be a boolean when present');
@@ -874,7 +893,6 @@ function materializeContainerConfig(raw: Partial<ContainerConfig>): ContainerCon
     excludePlugins: validateExcludePlugins(raw.excludePlugins),
     // This projection is an ALLOWLIST: a key with no line here is silently dropped.
     wixHostAuth: raw.wixHostAuth,
-    codexAuthFallbacks: raw.codexAuthFallbacks,
     credentialFolder: raw.credentialFolder,
     gitIdentity: validateGitIdentity(raw.gitIdentity),
     excludeMcpServers: raw.excludeMcpServers,
@@ -885,8 +903,6 @@ function materializeContainerConfig(raw: Partial<ContainerConfig>): ContainerCon
     tools: raw.tools,
     providerConfig: raw.providerConfig,
     dailySummary: raw.dailySummary,
-    backlogCanvas: raw.backlogCanvas,
-    observatory: raw.observatory,
     browserSso: raw.browserSso,
     onecliSecrets: raw.onecliSecrets,
     previewOnecliSecrets: raw.previewOnecliSecrets,
@@ -895,6 +911,7 @@ function materializeContainerConfig(raw: Partial<ContainerConfig>): ContainerCon
     sends_as_user_id:
       typeof raw.sends_as_user_id === 'string' && raw.sends_as_user_id ? raw.sends_as_user_id : undefined,
     post_as_owner: raw.post_as_owner === true ? true : undefined,
+    ...ownerOnly,
   };
 }
 
@@ -932,6 +949,112 @@ export function writeContainerConfig(folder: string, config: ContainerConfig): v
   // protects this file, so an agent could replace a sibling temp file before the rename and have the host install
   // its bytes as the config. Torn writes are refused by `assertOverwritableContainerConfig` instead.
   fs.writeFileSync(p, JSON.stringify(config, null, 2) + '\n');
+}
+
+function ensureHostStageDir(dirPath: string): string {
+  fs.mkdirSync(dirPath, { recursive: true, mode: 0o700 });
+  const stat = fs.lstatSync(dirPath);
+  if (stat.isSymbolicLink() || !stat.isDirectory()) {
+    throw new Error(`Unsafe container config staging directory: ${dirPath}`);
+  }
+  fs.chmodSync(dirPath, 0o700);
+  return dirPath;
+}
+
+function stageAndRenameFreshConfig(stageDir: string, targetPath: string, payload: string): boolean {
+  const dir = ensureHostStageDir(stageDir);
+  const tmp = path.join(dir, `.container.json.${process.pid}.${crypto.randomBytes(6).toString('hex')}.tmp`);
+  let fd: number | undefined;
+  const cleanup = (): void => {
+    if (fd !== undefined) {
+      try {
+        fs.closeSync(fd);
+      } catch {
+        // best-effort close before unlink
+      }
+      fd = undefined;
+    }
+    try {
+      fs.unlinkSync(tmp);
+    } catch {
+      // temp file may not have been created
+    }
+  };
+  try {
+    fd = fs.openSync(tmp, 'wx', 0o644);
+    fs.writeFileSync(fd, payload);
+    fs.fsyncSync(fd);
+    fs.closeSync(fd);
+    fd = undefined;
+  } catch (err) {
+    cleanup();
+    throw err;
+  }
+  try {
+    fs.renameSync(tmp, targetPath);
+    return true;
+  } catch (err) {
+    cleanup();
+    if ((err as NodeJS.ErrnoException)?.code === 'EXDEV') return false;
+    throw err;
+  }
+}
+
+/**
+ * Atomically create a brand-new `container.json` via exclusive temp file in a host-only 0o700 staging directory
+ * (`DATA_DIR/locks/container-config/.stage`, falling back on `renameSync` `EXDEV` to `GROUPS_DIR/.tmp-config-stage`;
+ * both are reserved in `mount-source-gate.ts` for new/respawned containers) + fsync + rename. Never creates temp
+ * files inside agent-writable `groups/<folder>/`, and fails closed if `groups/<folder>` itself is on a separate
+ * mount (`EXDEV` on both); existing live configs continue using `writeContainerConfig`'s in-place write invariant.
+ */
+function writeFreshContainerConfigAtomic(folder: string, config: ContainerConfig): void {
+  validateMcpServers(config.mcpServers ?? {});
+  validateContainerResources(config.resources);
+  validateGitIdentity(config.gitIdentity);
+  validateExcludePlugins(config.excludePlugins);
+  const p = configPath(folder);
+  const dir = path.dirname(p);
+  if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
+  const payload = JSON.stringify(config, null, 2) + '\n';
+  const primaryStageDir = path.join(path.dirname(containerConfigLockPath('x')), '.stage');
+  if (stageAndRenameFreshConfig(primaryStageDir, p, payload)) return;
+  const fallbackStageDir = path.join(GROUPS_DIR, '.tmp-config-stage');
+  if (!stageAndRenameFreshConfig(fallbackStageDir, p, payload)) {
+    throw new Error(
+      `Cannot atomically create ${p}: group directory is on a separate mount from both host staging directories (EXDEV)`,
+    );
+  }
+}
+
+type ConfigKey = keyof ContainerConfig;
+
+function snapshotKeys(config: ContainerConfig): Map<ConfigKey, string | undefined> {
+  return new Map((Object.keys(config) as ConfigKey[]).map((k) => [k, JSON.stringify(config[k])]));
+}
+
+function changedKeys(before: Map<ConfigKey, string | undefined>, after: ContainerConfig): ConfigKey[] {
+  const keys = new Set<ConfigKey>([...before.keys(), ...(Object.keys(after) as ConfigKey[])]);
+  return [...keys].filter((k) => before.get(k) !== JSON.stringify(after[k]));
+}
+
+/**
+ * Write only the top-level keys a mutation changed, onto the file as it stands. The reader is a normalizing
+ * projection (it drops defaults such as `sourcesFooter: true` and keys it has no line for), so writing the whole
+ * projection back would rewrite every operator choice it does not model.
+ */
+function writeChangedKeys(folder: string, config: ContainerConfig, changed: ConfigKey[]): void {
+  const p = configPath(folder);
+  validateMcpServers(config.mcpServers ?? {});
+  validateContainerResources(config.resources);
+  validateGitIdentity(config.gitIdentity);
+  validateExcludePlugins(config.excludePlugins);
+  assertOverwritableContainerConfig(p);
+  const raw = JSON.parse(fs.readFileSync(p, 'utf8')) as Record<string, unknown>;
+  for (const k of changed) {
+    if (config[k] === undefined) delete raw[k];
+    else raw[k] = config[k];
+  }
+  fs.writeFileSync(p, JSON.stringify(raw, null, 2) + '\n');
 }
 
 /** Throw unless `p` is absent or a JSON object. Absence is distinguished from a failed read, never inferred. */
@@ -982,9 +1105,15 @@ export async function updateContainerConfig(
   return withFileLock(
     containerConfigLockPath(folder),
     async () => {
+      const p = configPath(folder);
+      assertOverwritableContainerConfig(p);
+      const exists = fs.existsSync(p);
       const config = readContainerConfig(folder);
+      const before = snapshotKeys(config);
       mutate(config);
-      writeContainerConfig(folder, config);
+      const changed = changedKeys(before, config);
+      if (!exists) writeContainerConfig(folder, config);
+      else if (changed.length > 0) writeChangedKeys(folder, config, changed);
       // Inside the lock: a projection written after release can land behind a later writer's and go stale.
       await project?.(config);
       return config;
@@ -1012,16 +1141,95 @@ export async function writeContainerConfigScalars(
   await updateContainerConfig(
     folder,
     (config) => {
-      if (provider !== undefined) config.provider = provider ?? undefined;
+      if (provider !== undefined) {
+        // providerConfig is written for one provider; another's strict schema rejects its keys at spawn.
+        if (resolveProviderName(null, provider) !== resolveProviderName(null, config.provider))
+          delete config.providerConfig;
+        config.provider = provider ?? undefined;
+      }
       if (image_tag !== undefined) config.imageTag = image_tag || undefined;
-      if (model !== undefined) config.model = model || undefined;
-      if (effort !== undefined) config.effort = effort || undefined;
+      let prunedProviderConfig = false;
+      const pc =
+        config.providerConfig && typeof config.providerConfig === 'object' && !Array.isArray(config.providerConfig)
+          ? config.providerConfig
+          : null;
+      if (model !== undefined) {
+        config.model = model || undefined;
+        if (pc && Object.hasOwn(pc, 'model')) {
+          delete pc.model;
+          prunedProviderConfig = true;
+        }
+      }
+      if (effort !== undefined) {
+        config.effort = effort || undefined;
+        if (pc) {
+          if (Object.hasOwn(pc, 'effort')) {
+            delete pc.effort;
+            prunedProviderConfig = true;
+          }
+          if (Object.hasOwn(pc, 'reasoning_effort')) {
+            delete pc.reasoning_effort;
+            prunedProviderConfig = true;
+          }
+        }
+      }
+      if (prunedProviderConfig && pc && Object.keys(pc).length === 0) {
+        delete config.providerConfig;
+      }
       if (assistant_name !== undefined) config.assistantName = assistant_name || undefined;
       // null must ERASE the field so the spawn falls back to the install timezone.
       if (timezone !== undefined) config.timezone = timezone ?? undefined;
       if (speed !== undefined) config.speed = parseContainerSpeed(speed);
     },
     () => updateContainerConfigScalars(agentGroupId, updates),
+  );
+}
+
+/**
+ * Atomically reconcile `container.json` and the `container_configs` projection (`provider`, `model`, `effort`) under
+ * the per-group lock:
+ * - If `container.json` exists on disk (preexisting or concurrently created), leave it untouched and reconcile the DB
+ *   row's provider, model, and effort to match the authoritative file.
+ * - If `container.json` is absent, ensure the DB row exists and materialize any non-default DB provider into a fresh
+ *   `container.json` so retries after an interrupted write finish stamping both stores.
+ */
+export async function reconcileContainerConfigProvider(agentGroupId: string, folder: string): Promise<void> {
+  await withFileLock(
+    containerConfigLockPath(folder),
+    async () => {
+      const p = configPath(folder);
+      let hasFile = false;
+      try {
+        fs.lstatSync(p);
+        hasFile = true;
+      } catch (err) {
+        if ((err as NodeJS.ErrnoException)?.code !== 'ENOENT') throw err;
+      }
+      if (hasFile) {
+        const existing = readContainerConfigStrict(folder);
+        const fileProvider = normalizeStampedProvider(existing.provider ?? 'claude');
+        await ensureContainerConfig(agentGroupId, existing.provider ?? 'claude');
+        const dbRow = await getContainerConfig(agentGroupId);
+        const dbProvider = normalizeStampedProvider(dbRow?.provider ?? 'claude');
+        if (dbProvider !== fileProvider) {
+          await updateContainerConfigScalars(agentGroupId, {
+            provider: fileProvider,
+            model: existing.model || null,
+            effort: existing.effort || null,
+          });
+        }
+        return;
+      }
+      await ensureContainerConfig(agentGroupId);
+      const dbRow = await getContainerConfig(agentGroupId);
+      const providerToStamp = dbRow?.provider ? normalizeStampedProvider(dbRow.provider) : null;
+      if (providerToStamp) {
+        const fresh = emptyConfig();
+        fresh.provider = providerToStamp;
+        writeFreshContainerConfigAtomic(folder, fresh);
+      }
+    },
+    { label: `container.json for ${folder}` },
   );
 }
 

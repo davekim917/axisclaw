@@ -187,9 +187,8 @@ vi.mock('../../container-runner.js', async (importOriginal) => {
   return {
     ...real,
     isContainerRunning: (...args: unknown[]) => mockIsContainerRunning(...args),
-    // `containerOwnsOutbound` moved from host-sweep.ts into container-runner.ts
-    // (it now has a second caller, thread-close's finalizer). Composed here from
-    // the MOCKED running check plus the real spawning one, which is exactly what
+    // `containerOwnsOutbound` moved from host-sweep.ts into container-runner.ts.
+    // Composed here from the MOCKED running check plus the real spawning one, which is exactly what
     // the host-sweep-local version did under this mock — spreading `...real`
     // alone would silently bypass `mockIsContainerRunning`. Same composition
     // src/host-sweep.test.ts already uses; this suite was written against the
@@ -977,6 +976,136 @@ describe('sweepProviderHeal — bounds, actions, and accountability', () => {
   afterEach(async () => {
     armSelfHeal(false);
     await closeDb();
+  });
+
+  it("stamps the heal note with the failed work's watermark, not the insert's, so a stop in the debounce ends it", async () => {
+    const { inDb, outDb, mailbox } = makeSessionDbs();
+    const now = new Date().toISOString();
+    outDb.prepare("INSERT INTO session_state VALUES ('provider_failed_through_seq', '5', ?)").run(now);
+    // A stop inside the debounce: its watermark and its "Stopped by" note both postdate the failure.
+    outDb.prepare("INSERT INTO session_state VALUES ('stopped_through_seq', '7', ?)").run(now);
+    outDb
+      .prepare("INSERT INTO messages_out (id, seq, timestamp, kind, content) VALUES ('stop-note', 9, ?, 'chat', '{}')")
+      .run(now);
+
+    expect(await twoFailedTicks(mailbox, outDb)).toBe(true);
+
+    const [note] = healRows(inDb);
+    expect(JSON.parse(note!.content)._system.request_seq).toBe(5);
+  });
+
+  it('a stop that clears the failure while the heal awaits provider routing: nothing is killed, no note is written', async () => {
+    const { inDb, outDb, mailbox } = makeSessionDbs();
+    outDb.exec(`
+      CREATE TABLE container_state (
+        id INTEGER PRIMARY KEY CHECK (id = 1),
+        current_tool TEXT, tool_declared_timeout_ms INTEGER, tool_started_at TEXT,
+        provider_status TEXT, provider_executing INTEGER, provider_last_event_at TEXT, provider_last_probe_at TEXT,
+        provider_probe_failures INTEGER, provider_recovery_attempts INTEGER, provider_failure_reason TEXT,
+        updated_at TEXT NOT NULL
+      );
+      INSERT INTO container_state (id, provider_status, provider_failure_reason, updated_at)
+        VALUES (1, 'failed', 'stream closed', 'now');
+      INSERT INTO session_state VALUES ('provider_failed_through_seq', '5', 'now');
+    `);
+    // Routing is the first thing the acting tick does after deciding; the runner's stop lands meanwhile.
+    mockReadContainerConfig.mockImplementation(() => {
+      outDb.exec("UPDATE container_state SET provider_status = 'idle', provider_failure_reason = NULL WHERE id = 1");
+      return { provider: 'codex' };
+    });
+
+    expect(await twoFailedTicks(mailbox, outDb)).toBe(true);
+
+    expect(mockKillContainer).not.toHaveBeenCalled();
+    expect(healRows(inDb)).toHaveLength(0);
+  });
+
+  /**
+   * The session with a hook on its failure-watermark read, which both the decision and every revalidation make. The
+   * Nth call stands for "this is the moment the revalidation runs", so a case can land an event exactly there.
+   */
+  function onWatermarkRead(mailbox: NanoclawMailboxSession, nth: number, event: () => void): NanoclawMailboxSession {
+    let calls = 0;
+    return {
+      ...mailbox,
+      readStateSeq: (key) => {
+        calls += 1;
+        if (calls === nth) event();
+        return mailbox.readStateSeq(key);
+      },
+    };
+  }
+
+  function withContainerState(outDb: Database.Database): void {
+    outDb.exec(`
+      CREATE TABLE container_state (
+        id INTEGER PRIMARY KEY CHECK (id = 1),
+        current_tool TEXT, tool_declared_timeout_ms INTEGER, tool_started_at TEXT,
+        provider_status TEXT, provider_executing INTEGER, provider_last_event_at TEXT, provider_last_probe_at TEXT,
+        provider_probe_failures INTEGER, provider_recovery_attempts INTEGER, provider_failure_reason TEXT,
+        updated_at TEXT NOT NULL
+      );
+      INSERT INTO container_state (id, provider_status, provider_failure_reason, updated_at)
+        VALUES (1, 'failed', 'stream closed', 'now');
+    `);
+  }
+
+  it('never kills a replacement that registers while the park revalidates the failure', async () => {
+    const { inDb, outDb, mailbox } = makeSessionDbs();
+    for (let i = 0; i < PROVIDER_HEAL_MAX_ATTEMPTS; i++) {
+      _resetProviderHealTicksForTesting();
+      await twoFailedTicks(mailbox, outDb);
+      agePastCooldown(inDb);
+    }
+    mockKillContainer.mockClear();
+    _resetProviderHealTicksForTesting();
+    await _sweepProviderHealForTesting(mailbox, fakeSession(), 'group-folder', FAILED, intoOutDb(outDb));
+
+    // The acting tick reads the watermark for its decision (1st) and again to revalidate before the kill (2nd).
+    const replacedDuringRevalidation = onWatermarkRead(mailbox, 2, () => {
+      registry.replaceAfterCall = registry.calls;
+    });
+    expect(
+      await _sweepProviderHealForTesting(
+        replacedDuringRevalidation,
+        fakeSession(),
+        'group-folder',
+        FAILED,
+        intoOutDb(outDb),
+      ),
+    ).toBe(true);
+
+    expect(mockKillContainer).not.toHaveBeenCalled();
+  });
+
+  it('kills nothing when a stop clears the failure after the heal note is checked', async () => {
+    const { outDb, mailbox } = makeSessionDbs();
+    withContainerState(outDb);
+    await _sweepProviderHealForTesting(mailbox, fakeSession(), 'group-folder', FAILED);
+
+    // Reads: the decision (1st), the check before the note (2nd), and the one before the kill. The stop lands
+    // during the 2nd, after that check already read the status as failed.
+    const stoppedAfterNoteCheck = onWatermarkRead(mailbox, 2, () => {
+      outDb.exec("UPDATE container_state SET provider_status = 'idle', provider_failure_reason = NULL WHERE id = 1");
+    });
+    expect(await _sweepProviderHealForTesting(stoppedAfterNoteCheck, fakeSession(), 'group-folder', FAILED)).toBe(true);
+
+    expect(mockKillContainer).not.toHaveBeenCalled();
+  });
+
+  it('neither writes the heal note nor kills when the target exits and its replacement is still spawning', async () => {
+    const { inDb, outDb, mailbox } = makeSessionDbs();
+    // During routing the failed container exits; a fresh inbound's replacement is spawning and not yet registered, so
+    // the registry answers null. Killing the session now would cancel that spawn.
+    mockReadContainerConfig.mockImplementation(() => {
+      mockIsContainerRunning.mockReturnValue(false);
+      return { provider: 'codex' };
+    });
+
+    expect(await twoFailedTicks(mailbox, outDb)).toBe(true);
+
+    expect(mockKillContainer).not.toHaveBeenCalled();
+    expect(healRows(inDb)).toHaveLength(0);
   });
 
   it('does nothing on the first failed tick, heals on the second', async () => {

@@ -37,7 +37,7 @@ import { err, generateId, log, ok } from './tool-helpers.js';
 import type { McpToolDefinition } from './types.js';
 import { CONTINUE_THREAD_DESCRIPTION, parseContinueThread } from './continue-thread.js';
 
-const SEND_FILE_MAX_BYTES = 50 * 1024 * 1024; // Slack's own cap is 1GB but most adapters fail long before
+export const SEND_FILE_MAX_BYTES = 50 * 1024 * 1024; // Slack's own cap is 1GB but most adapters fail long before
 const SEND_FILE_ALLOWED_PREFIXES = [
   '/workspace/agent',
   '/workspace/worktrees',
@@ -45,6 +45,57 @@ const SEND_FILE_ALLOWED_PREFIXES = [
   '/workspace/extra',
   '/tmp/',
 ];
+/**
+ * agy's image-generator saves into the calling conversation's artifacts dir, and generate_image takes no output path.
+ * That dir also holds transcripts and tool output, so only a file named the way the generator names its images
+ * (`<ImageName>_<digits>.<ext>`, directly in the conversation's dir) can be sent from it.
+ */
+const AGY_ARTIFACTS_ROOT = '/home/node/.gemini/antigravity-cli/brain';
+
+function agyGeneratedImagePattern(root: string): RegExp {
+  const escaped = root.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  return new RegExp(`^${escaped}/[0-9a-f-]{36}/[^/]+_\\d+\\.(?:jpe?g|png|webp)$`, 'i');
+}
+
+export function isAgyGeneratedImagePath(p: string, root: string = AGY_ARTIFACTS_ROOT): boolean {
+  return agyGeneratedImagePattern(root).test(p);
+}
+
+/**
+ * The bytes of an agy-generated image, or why it cannot be read. The file is opened without following a link and
+ * non-blocking so a FIFO never stalls the open, then checked and read through that one descriptor. Its directory must
+ * be a real path too, since O_NOFOLLOW covers only the last component.
+ */
+export function readAgyGeneratedImage(
+  p: string,
+  maxBytes: number,
+  root: string = AGY_ARTIFACTS_ROOT,
+  toolName = 'send_file',
+): { content: Buffer } | { error: string } {
+  if (!isAgyGeneratedImagePath(p, root)) return { error: `Path not allowed for ${toolName}.` };
+  try {
+    if (fs.realpathSync(path.dirname(p)) !== path.dirname(p)) return { error: `Path not allowed for ${toolName}.` };
+  } catch {
+    return { error: `Path not allowed for ${toolName}.` };
+  }
+  let fd: number;
+  try {
+    fd = fs.openSync(p, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK);
+  } catch {
+    return { error: `Path not allowed for ${toolName}.` };
+  }
+  try {
+    const stat = fs.fstatSync(fd);
+    if (!stat.isFile()) return { error: `Path not allowed for ${toolName}.` };
+    if (stat.size === 0) return { error: 'File is empty.' };
+    if (stat.size > maxBytes) {
+      return { error: `File too large (${(stat.size / 1024 / 1024).toFixed(1)}MB). Max ${maxBytes / 1024 / 1024}MB.` };
+    }
+    return { content: fs.readFileSync(fd) };
+  } finally {
+    fs.closeSync(fd);
+  }
+}
 const SEND_FILE_ACK_TIMEOUT_MS = 30_000;
 
 // Content-hash dedup: browser-driver agents often send the same snapshot repeatedly. Per-container.
@@ -52,8 +103,8 @@ const sentFileHashes = new Map<string, string>();
 
 // The prefix set is send_file's security boundary. Match on a path-separator boundary so a lookalike
 // (/workspace/workgroup-evil) cannot satisfy /workspace/workgroup. Mirrors poll-loop.ts's isAllowedFileEventPath.
-export function isAllowedFilePath(p: string): boolean {
-  return SEND_FILE_ALLOWED_PREFIXES.some((prefix) => {
+export function isAllowedFilePath(p: string, prefixes: readonly string[] = SEND_FILE_ALLOWED_PREFIXES): boolean {
+  return prefixes.some((prefix) => {
     const boundary = prefix.endsWith(path.sep) ? prefix : `${prefix}${path.sep}`;
     return p === prefix || p.startsWith(boundary);
   });
@@ -122,7 +173,7 @@ const THREAD_KEY_MAX_LENGTH = 128;
 const THREAD_KEY_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._:-]*$/;
 
 const THREAD_KEY_DESCRIPTION =
-  'Optional stable id for ONE incident or topic (e.g. "db-backup-job-42-since-run-9001"). First post with a key is a new top-level post; later posts with the SAME key — any fire, any day — go in that post\'s thread; a NEW key is a new top-level post, so mint a new key when an incident ends and another begins. Omit for ordinary messages. Letters, digits, . _ : - only; max 128 chars. No effect when posting into the current conversation\'s thread, unless continue_thread names the thread to post in.';
+  'Optional stable id for ONE incident or topic (e.g. "db-backup-job-42-since-run-9001"). First post with a key is a new top-level post; later posts with the SAME key — any fire, any day — go in that post\'s thread; a NEW key is a new top-level post, so mint a new key when an incident ends and another begins. Omit for ordinary messages. Letters, digits, . _ : - only; max 128 chars. Leaves the current thread, including in the channel you are in: to keep replying here, omit it.';
 
 const IN_PLACE_THREAD_KEY_DESCRIPTION =
   'Optional. The thread_key the target message was sent with, when it went into an incident thread — routes this to the message inside that thread. Omit otherwise.';
@@ -156,7 +207,7 @@ export function parseThreadKey(raw: unknown): { threadKey: string | null } | { e
  * `leaveThread` drops the inherited thread: the host only resolves a keyed
  * post (and the thread it continues) for a row that names no thread.
  */
-function resolveRouting(
+export function resolveRouting(
   to: string | undefined,
   leaveThread = false,
 ): { channel_type: string; platform_id: string; thread_id: string | null; resolvedName: string } | { error: string } {
@@ -269,11 +320,12 @@ export const sendMessage: McpToolDefinition = {
     const cont = parseContinueThread(args.continue_thread, key.threadKey);
     if ('error' in cont) return err(cont.error);
 
-    const routing = resolveRouting(args.to as string | undefined, cont.continueThread !== null);
+    const purpose = args.purpose;
+    const reportsOutcome = outcomeReportingEnabled() && purpose === 'outcome';
+    const routing = resolveRouting(args.to as string | undefined, key.threadKey !== null && !reportsOutcome);
     if ('error' in routing) return err(routing.error);
 
     const policy = outcomeReportingEnabled() && routing.channel_type !== 'agent';
-    const purpose = args.purpose;
     if (policy && !OUTCOME_PURPOSES.some((value) => value === purpose))
       return err(
         'Choose an explicit purpose: progress stays internal; outcome, reply, urgent, decision or actionable handoff may reach the channel.',
@@ -373,6 +425,10 @@ export const sendFile: McpToolDefinition = {
         filename: { type: 'string', description: 'Display name (default: basename of path)' },
         thread_key: { type: 'string', description: THREAD_KEY_DESCRIPTION },
         continue_thread: { type: 'string', description: CONTINUE_THREAD_DESCRIPTION },
+        expected_sha256: {
+          type: 'string',
+          description: 'Optional 64-character lowercase hex SHA-256; refuses to send if the opened file bytes differ.',
+        },
       },
       required: ['path'],
     },
@@ -380,6 +436,14 @@ export const sendFile: McpToolDefinition = {
   async handler(args) {
     const filePath = args.path as string;
     if (!filePath) return err('path is required');
+
+    let expectedSha256: string | null = null;
+    if (args.expected_sha256 !== undefined) {
+      if (typeof args.expected_sha256 !== 'string' || !/^[0-9a-f]{64}$/.test(args.expected_sha256)) {
+        return err('expected_sha256 must be a 64-character lowercase hex SHA-256 digest.');
+      }
+      expectedSha256 = args.expected_sha256;
+    }
 
     // Reject a caption wrapped in a routing envelope before anything is staged.
     let caption = '';
@@ -397,37 +461,50 @@ export const sendFile: McpToolDefinition = {
     const denial = chatSendDenial();
     if (denial) return err(denial);
 
-    const routing = resolveRouting(args.to as string | undefined, cont.continueThread !== null);
+    const routing = resolveRouting(args.to as string | undefined, key.threadKey !== null);
     if ('error' in routing) return err(routing.error);
 
     const resolvedPath = path.isAbsolute(filePath) ? filePath : path.resolve('/workspace/agent', filePath);
     if (!fs.existsSync(resolvedPath)) return err(`File not found: ${filePath}`);
 
-    // Follow symlinks for the allowlist check so a link inside /workspace
-    // pointing to a host-sensitive file can't sneak out via send_file.
     let realPath: string;
-    try {
-      realPath = fs.realpathSync(resolvedPath);
-    } catch {
-      return err('Path not allowed for send_file.');
-    }
-    if (!isAllowedFilePath(realPath)) {
-      return err(`Path not allowed for send_file. Files must be under ${SEND_FILE_ALLOWED_PREFIXES.join(', ')}.`);
-    }
+    let fileContent: Buffer;
+    if (isAgyGeneratedImagePath(resolvedPath)) {
+      const image = readAgyGeneratedImage(resolvedPath, SEND_FILE_MAX_BYTES);
+      if ('error' in image) return err(image.error);
+      realPath = resolvedPath;
+      fileContent = image.content;
+    } else {
+      // Follow symlinks for the allowlist check so a link inside /workspace
+      // pointing to a host-sensitive file can't sneak out via send_file.
+      try {
+        realPath = fs.realpathSync(resolvedPath);
+      } catch {
+        return err('Path not allowed for send_file.');
+      }
+      if (!isAllowedFilePath(realPath)) {
+        return err(`Path not allowed for send_file. Files must be under ${SEND_FILE_ALLOWED_PREFIXES.join(', ')}.`);
+      }
 
-    const stat = fs.statSync(realPath);
-    if (stat.size === 0) return err('File is empty.');
-    if (stat.size > SEND_FILE_MAX_BYTES) {
-      return err(
-        `File too large (${(stat.size / 1024 / 1024).toFixed(1)}MB). Max ${SEND_FILE_MAX_BYTES / 1024 / 1024}MB.`,
-      );
+      const stat = fs.statSync(realPath);
+      if (stat.size === 0) return err('File is empty.');
+      if (stat.size > SEND_FILE_MAX_BYTES) {
+        return err(
+          `File too large (${(stat.size / 1024 / 1024).toFixed(1)}MB). Max ${SEND_FILE_MAX_BYTES / 1024 / 1024}MB.`,
+        );
+      }
+      fileContent = fs.readFileSync(realPath);
     }
 
     // path.basename strips any traversal in the optional display name.
     const filename = path.basename((args.filename as string) || path.basename(realPath));
 
-    const fileContent = fs.readFileSync(realPath);
     const contentHash = crypto.createHash('sha256').update(fileContent).digest('hex');
+    if (expectedSha256 && contentHash !== expectedSha256) {
+      return err(
+        `Digest mismatch for "${filename}": file hashes to ${contentHash.slice(0, 12)}, expected ${expectedSha256.slice(0, 12)}. NOT sent.`,
+      );
+    }
     const prior = sentFileHashes.get(contentHash);
     if (prior) {
       return err(

@@ -267,7 +267,7 @@ def source_path(request, carrier):
     """The frozen file (a bare name under <run-dir>/intent/) a `sources` value
     names, or None when the value is not one of the three forms. `pr-body`
     resolves to the item's carrier (carrier_of its id), so a freeze
-    campaign's `pr1952/AC1` is searched in intent/pr-1952-body.md, never in
+    campaign's `prN/AC1` is searched in intent/pr-N-body.md, never in
     another carried PR's prose. The name is DERIVED here, from the validated
     request, every time it is needed -- a stored name is only ever compared
     against it, never trusted (#928 review 1)."""
@@ -286,7 +286,7 @@ def source_path(request, carrier):
 
 def carrier_of(item_id):
     """The PR body an item's `pr-body` source is searched in, DERIVED from its
-    id: `pr1952/AC1` -> pr-1952-body.md, an unprefixed id -> pr-body.md. A
+    id: `prN/AC1` -> pr-N-body.md, an unprefixed id -> pr-body.md. A
     stored `carrier` is only compared against this, never trusted -- it would
     otherwise alias `pr-body` onto any file in intent/ (#928 review 1)."""
     m = re.match(r"^pr([0-9]+)/", item_id) if isinstance(item_id, str) else None

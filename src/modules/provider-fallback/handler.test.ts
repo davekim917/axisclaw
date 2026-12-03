@@ -35,7 +35,7 @@ import { SYSTEM_ERROR_PARK_MAX_MS, handleProviderUnavailable, measuredResetAt } 
 import { handleProviderRetryPrimary } from './retry-primary.js';
 import { handleProviderTurnCompleted } from './turn-completed.js';
 import { handleCodexAccountExhausted } from './codex-account.js';
-import { isCodexAccountExhausted } from '../../codex-accounts.js';
+import { isCodexAccountExhausted, issueCodexLoginIds } from '../../codex-accounts.js';
 import { handleClaudeAccountExhausted } from './claude-account.js';
 import { claudeTokenFingerprint, isClaudeAccountSpent } from '../../claude-accounts.js';
 
@@ -341,14 +341,15 @@ describe('provider_turn_completed handler', () => {
 describe('codex_account_exhausted handler', () => {
   const HOME = `${TEST_DIR}/home`;
   const originalHome = process.env.HOME;
+  let ids: Record<string, string>;
 
   beforeEach(async () => {
     if (fs.existsSync(TEST_DIR)) fs.rmSync(TEST_DIR, { recursive: true });
-    for (const dir of ['.codex', '.codex-secondary']) {
-      fs.mkdirSync(`${HOME}/${dir}`, { recursive: true });
-      fs.writeFileSync(`${HOME}/${dir}/auth.json`, '{}');
-    }
     process.env.HOME = HOME;
+    ids = issueCodexLoginIds(session.id, [
+      { hostPath: `${HOME}/.codex-containers-primary/credential` },
+      { hostPath: `${HOME}/.codex-containers-secondary/credential` },
+    ]);
     await initMigratedTestDb();
     await createAgentGroup({
       id: GID,
@@ -357,7 +358,7 @@ describe('codex_account_exhausted handler', () => {
       agent_provider: null,
       created_at: new Date().toISOString(),
     });
-    writeConfig({ provider: 'codex', codexAuthFallbacks: ['~/.codex-secondary'] });
+    writeConfig({ provider: 'codex' });
   });
   afterEach(async () => {
     process.env.HOME = originalHome;
@@ -365,27 +366,41 @@ describe('codex_account_exhausted handler', () => {
     if (fs.existsSync(TEST_DIR)) fs.rmSync(TEST_DIR, { recursive: true });
   });
 
-  it('marks the host account behind the reported container home', async () => {
-    await handleCodexAccountExhausted({ home: '/home/node/.codex-fallback-1' }, session);
-    expect(isCodexAccountExhausted(`${HOME}/.codex-secondary`)).toBe(true);
-    expect(isCodexAccountExhausted(`${HOME}/.codex`)).toBe(false);
+  it('marks the login whose id the report quotes', async () => {
+    await handleCodexAccountExhausted(
+      { home: '/home/node/.codex-fallback-1', loginId: ids['/home/node/.codex-fallback-1'] },
+      session,
+    );
+    expect(isCodexAccountExhausted(`${HOME}/.codex-containers-secondary`)).toBe(true);
+    expect(isCodexAccountExhausted(`${HOME}/.codex-containers-primary`)).toBe(false);
   });
 
   it('holds the mark until the reset the container reported', async () => {
     const reset = Date.now() + 6 * 60 * 60_000;
     await handleCodexAccountExhausted(
-      { home: '/home/node/.codex-fallback-1', resetAt: new Date(reset).toISOString() },
+      {
+        home: '/home/node/.codex-fallback-1',
+        loginId: ids['/home/node/.codex-fallback-1'],
+        resetAt: new Date(reset).toISOString(),
+      },
       session,
     );
-    expect(isCodexAccountExhausted(`${HOME}/.codex-secondary`, reset - 1)).toBe(true);
-    expect(isCodexAccountExhausted(`${HOME}/.codex-secondary`, reset)).toBe(false);
+    expect(isCodexAccountExhausted(`${HOME}/.codex-containers-secondary`, reset - 1)).toBe(true);
+    expect(isCodexAccountExhausted(`${HOME}/.codex-containers-secondary`, reset)).toBe(false);
   });
 
-  it('ignores a path that is not one of the group Codex homes', async () => {
-    await handleCodexAccountExhausted({ home: `${HOME}/.codex` }, session);
-    await handleCodexAccountExhausted({ home: '/home/node/.codex-fallback-2' }, session);
+  it('ignores a report with no login id, one issued to another session, or one made up', async () => {
+    // A container from before login ids reports its old fallback slot: that is not the new login.
+    await handleCodexAccountExhausted({ home: '/home/node/.codex-fallback-1' }, session);
+    const other = issueCodexLoginIds('sess-other', [{ hostPath: `${HOME}/.codex-containers-secondary/credential` }]);
+    await handleCodexAccountExhausted(
+      { home: '/home/node/.codex-fallback-1', loginId: other['/home/node/.codex-fallback-1'] },
+      session,
+    );
+    await handleCodexAccountExhausted({ home: '/home/node/.codex-fallback-1', loginId: 'made-up' }, session);
     await handleCodexAccountExhausted({}, session);
-    expect(isCodexAccountExhausted(`${HOME}/.codex`)).toBe(false);
+    expect(isCodexAccountExhausted(`${HOME}/.codex-containers-primary`)).toBe(false);
+    expect(isCodexAccountExhausted(`${HOME}/.codex-containers-secondary`)).toBe(false);
   });
 });
 

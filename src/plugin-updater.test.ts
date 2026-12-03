@@ -27,7 +27,9 @@ vi.mock('./codex-skill-materialize.js', () => ({ refreshMaterializedCodexSkills:
 vi.mock('./design-artifact-loop-vendor.js', () => ({ vendorDesignArtifactLoop: vi.fn(() => []) }));
 vi.mock('./delivery.js', () => ({ getDeliveryAdapter: vi.fn() }));
 vi.mock('./host-lifecycle.js', () => ({ onHostStart: vi.fn(), onHostShutdown: vi.fn() }));
+vi.mock('./codex-plugin-snapshots.js', () => ({ requestCodexPluginSnapshotRefresh: vi.fn(async () => undefined) }));
 
+import { requestCodexPluginSnapshotRefresh } from './codex-plugin-snapshots.js';
 import { log } from './log.js';
 import { runPluginUpdates, startPluginUpdater, stopPluginUpdater } from './plugin-updater.js';
 
@@ -209,6 +211,9 @@ describe('with real git: installs only where the pulled range changed a lockfile
     const results = await runPluginUpdates();
 
     expect(results).toEqual([{ plugin: 'bootstrap', changed: true }]);
+    expect(vi.mocked(requestCodexPluginSnapshotRefresh).mock.calls).toEqual([
+      [{ reason: 'plugin-update', repos: ['bootstrap'] }],
+    ]);
     expect(npmCalls().sort()).toEqual([
       'bootstrap ci --ignore-scripts --prefix bootstrap',
       'bootstrap/plugins/changed ci --ignore-scripts --prefix bootstrap/plugins/changed',

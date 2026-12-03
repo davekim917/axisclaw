@@ -19,6 +19,7 @@ import {
 import * as messagesOut from '../db/messages-out.js';
 import * as sessionRouting from '../db/session-routing.js';
 import * as deliveryAcks from '../db/delivery-acks.js';
+import * as gateBinding from '../db/gate-binding.js';
 import { allowSubprocess, resetHermeticityAllowances } from '../test-hermeticity.js';
 import { resetGuardCorePathsForTest, setGuardCorePathsForTest } from '../guard-core-paths.js';
 import { STUB_DRAFT_BINDING, stubDraftCheck } from './__test-fixtures__/email-gate-core-stub.js';
@@ -173,6 +174,28 @@ describe('E2 createBlockSnowflakeConnectorHook', () => {
 // imported module object and mockRestore() reverts it cleanly per-test, so E3 is
 // deterministic AND leak-free. The hook's `await import('../db/...')` returns the
 // same cached namespace these spies patch.
+/** The request a staged gate row carries, as the host parses it. */
+function stagedRequest(
+  staged: Array<{ id: string } & Record<string, unknown>>,
+  id: string,
+): Record<string, unknown> | undefined {
+  const row = staged.find((r) => r.id === id);
+  if (!row) return undefined;
+  const { id: _id, ...request } = row;
+  return request;
+}
+
+/** A host approval carries the receipt of the request as filed, unless the test chose the ack's receipt itself. */
+function approvedAsFiled(
+  ack: deliveryAcks.DeliveryAck | null,
+  staged: Array<{ id: string } & Record<string, unknown>>,
+  id: string,
+): deliveryAcks.DeliveryAck | null {
+  if (!ack || ack.status !== 'delivered' || 'gateReceipt' in ack) return ack;
+  const filed = stagedRequest(staged, id);
+  return filed ? { ...ack, gateReceipt: gateBinding.gateRequestReceipt(filed) } : ack;
+}
+
 describe('E3 createEmailGateHook', () => {
   const savedSched = process.env.NANOCLAW_IS_SCHEDULED_TASK;
 
@@ -206,7 +229,7 @@ describe('E3 createEmailGateHook', () => {
     spies.push(
       spyOn(deliveryAcks, 'awaitDeliveryAck').mockImplementation(async (messageId: string) => {
         ackedRequestId = messageId;
-        return ackToReturn;
+        return approvedAsFiled(ackToReturn, staged, messageId);
       }),
     );
   });
@@ -218,7 +241,7 @@ describe('E3 createEmailGateHook', () => {
     else process.env.NANOCLAW_IS_SCHEDULED_TASK = savedSched;
   });
 
-  const gateCard = () => staged.find((c) => c.action === 'request_send_gate');
+  const gateCard = () => staged.find((c) => c.action === 'request_bash_gate');
 
   it('test_claude_email_gate_verdict_from_core', async () => {
     setGuardCorePathsForTest({ emailGate: EMAIL_STUB_CORE });
@@ -247,6 +270,50 @@ describe('E3 createEmailGateHook', () => {
     expect(staged.map((c) => c.pureSend)).toEqual([true, undefined]);
   });
 
+  it("stages the core's whole email for a card without the command, and none when the core gives none", async () => {
+    setGuardCorePathsForTest({ emailGate: EMAIL_STUB_CORE });
+    delete process.env.NANOCLAW_IS_SCHEDULED_TASK;
+    await runBashHook(createEmailGateHook(), 'gws gmail +send STUB_FULL_SUMMARY --to person8@fixture1.example.com');
+    await runBashHook(createEmailGateHook(), 'gws gmail +send STUB_EMAIL_GATE --to person8@fixture1.example.com');
+    expect(staged.map((c) => c.fullSummary)).toEqual(['STUB-CORE whole email', undefined]);
+  });
+
+  it("stages the core's whole email for the host to put in front of the approver, and none when it gives none", async () => {
+    setGuardCorePathsForTest({ emailGate: EMAIL_STUB_CORE });
+    delete process.env.NANOCLAW_IS_SCHEDULED_TASK;
+    await runBashHook(createEmailGateHook(), 'gws gmail +send STUB_WHOLE_EMAIL --to person8@fixture1.example.com');
+    await runBashHook(createEmailGateHook(), 'gws gmail +send STUB_EMAIL_GATE --to person8@fixture1.example.com');
+    expect(staged.map((c) => c.wholeEmail)).toEqual(['STUB-CORE email exactly as sent', undefined]);
+  });
+
+  it('gives the core the directory the shell runs in, so it can refuse an attachment gws would refuse there', async () => {
+    setGuardCorePathsForTest({ emailGate: EMAIL_STUB_CORE });
+    delete process.env.NANOCLAW_IS_SCHEDULED_TASK;
+    const command = 'gws gmail +send STUB_SHOW_CWD --to person8@fixture1.example.com';
+    const reasons: Array<string | undefined> = [];
+    for (const extra of [
+      { cwd: '/workspace/agent' },
+      { cwd: '/workspace/agent', tool_input: { command, workdir: 'send' } },
+      { cwd: '/workspace/agent', tool_input: { command, workdir: '/workspace/workgroup' } },
+      { cwd: 'relative' },
+      {},
+    ]) {
+      const input = { tool_name: 'Bash', tool_input: { command }, ...extra } as unknown as PreToolUseHookInput;
+      const out = (await createEmailGateHook()(input as Parameters<HookCallback>[0], EMPTY_CTX, EMPTY_OPTS)) as {
+        hookSpecificOutput?: { permissionDecisionReason?: string };
+      };
+      reasons.push(out.hookSpecificOutput?.permissionDecisionReason);
+    }
+    expect(reasons).toEqual([
+      'STUB-CORE cwd /workspace/agent',
+      'STUB-CORE cwd /workspace/agent/send',
+      'STUB-CORE cwd /workspace/workgroup',
+      'STUB-CORE cwd unknown',
+      'STUB-CORE cwd unknown',
+    ]);
+    expect(staged).toHaveLength(0);
+  });
+
   it("refuses a send the core says shares its command, with the core's reason and no card", async () => {
     setGuardCorePathsForTest({ emailGate: EMAIL_STUB_CORE });
     delete process.env.NANOCLAW_IS_SCHEDULED_TASK;
@@ -267,14 +334,26 @@ describe('E3 createEmailGateHook', () => {
       createEmailGateHook(),
       'gws gmail +send STUB_EMAIL_GATE --to person8@fixture1.example.com',
     );
-    // Round-trip preserved: staged a request_send_gate AND awaited its ack keyed
+    // Round-trip preserved: staged a card AND awaited its ack keyed
     // on the same requestId (proving writeMessageOut → awaitDeliveryAck plumbing).
     const card = gateCard();
     expect(card).toBeDefined();
-    expect(card!.action).toBe('request_send_gate');
     expect(ackedRequestId).toBe(card!.id);
     expect(r.permissionDecision).toBe('deny');
     expect(r.permissionDecisionReason).toContain('admin declined');
+  });
+
+  it("a host refusal made before any card reaches the agent as the host wrote it, without the decline's do-not-retry", async () => {
+    setGuardCorePathsForTest({ emailGate: EMAIL_STUB_CORE });
+    delete process.env.NANOCLAW_IS_SCHEDULED_TASK;
+    const refusal =
+      'Email send refused before any card: this card could not show the send without its shell command. Send it again in the skill shape.';
+    ackToReturn = { status: 'failed', error: refusal };
+    const r = await runBashHook(
+      createEmailGateHook(),
+      'gws gmail +send STUB_EMAIL_GATE --to person8@fixture1.example.com',
+    );
+    expect([r.permissionDecision, r.permissionDecisionReason]).toEqual(['deny', refusal]);
   });
 
   it('approved ack → allow (round-trip both directions)', async () => {
@@ -836,10 +915,44 @@ describe('wrapJestSerialized', () => {
     expect(out).toContain('VOID');
   });
 
-  it('passes the command through a single argument, quoting included', () => {
-    // A naive concatenation would break on the quotes real invocations carry.
-    const out = wrapJestSerialized(`npx jest --testPathPattern "a b"`);
-    expect(out).toContain(JSON.stringify(`npx jest --testPathPattern "a b"`));
+});
+
+// The guards judge the command as the agent typed it, so the wrapper must run exactly that command.
+describe('wrapJestSerialized runs the command it was given, unchanged', () => {
+  let dir = '';
+  beforeEach(() => {
+    allowSubprocess(['bash']);
+    dir = fs.mkdtempSync(path.join(os.tmpdir(), 'nc-jest-wrap-'));
+  });
+  afterEach(() => {
+    resetHermeticityAllowances();
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+
+  const run = (command: string): Promise<{ code: number | null; out: string }> =>
+    new Promise((resolve) => {
+      const child = spawn('bash', ['-c', command], { cwd: dir, stdio: ['ignore', 'pipe', 'pipe'] });
+      let out = '';
+      child.stdout.on('data', (b) => (out += String(b)));
+      child.on('close', (code) => resolve({ code, out }));
+    });
+
+  it.each([
+    ['double quotes', `printf '%s|' --testPathPattern "a b"`],
+    ['single-quoted dollar and backticks', "printf '%s|' '$HOME' '\`echo no\`' '$(echo no)'"],
+    ['a newline and a heredoc', "cat <<'EOF'\nline one\n  \\n stays \"literal\"\nEOF"],
+    ['a single quote', `printf '%s|' "it's"`],
+  ])('%s', async (_name, command) => {
+    const raw = await run(command);
+    const wrapped = await run(wrapJestSerialized(command));
+    expect(raw.code).toBe(0);
+    expect(wrapped).toEqual(raw);
+  });
+
+  it('expands nothing the command kept in single quotes', async () => {
+    const marker = path.join(dir, 'expanded');
+    await run(wrapJestSerialized(`echo npx jest; echo '$(touch ${marker})'`));
+    expect(fs.existsSync(marker)).toBe(false);
   });
 });
 
@@ -890,6 +1003,7 @@ describe('createEmailGateHook — one approval card per tool call', () => {
 
   let staged: Array<{ id: string } & Record<string, unknown>>;
   let ackedRequestIds: string[];
+  let peers: Map<string, Record<string, unknown>>;
   const spies: Array<{ mockRestore: () => void }> = [];
 
   interface Recorder {
@@ -898,6 +1012,7 @@ describe('createEmailGateHook — one approval card per tool call', () => {
     published: Array<[string, string]>;
     abandoned: string[];
     peerRequestId: string | null;
+    peerKey?: string;
     peerAlreadyDecided: boolean;
     decidedChecks: string[];
   }
@@ -925,9 +1040,27 @@ describe('createEmailGateHook — one approval card per tool call', () => {
     };
   }
 
+  /** Stores the card a peer guard would file for this tool call and command, under `peerId`. */
+  async function peerFiles(
+    peerId: string,
+    toolUseId: string,
+    command: string = GATED,
+  ): Promise<Record<string, unknown>> {
+    const saved = { ...rec() };
+    rec().peerRequestId = null;
+    await runWithToolUseId(toolUseId, command);
+    const { id: _id, ...filed } = staged.pop()!;
+    Object.assign(rec(), saved, { keyArgs: [], claims: [], published: [], abandoned: [], decidedChecks: [] });
+    ackedRequestIds.length = 0;
+    const peer = { action: filed.action, ...filed, requestId: peerId };
+    peers.set(peerId, peer);
+    return peer;
+  }
+
   beforeEach(() => {
     staged = [];
     ackedRequestIds = [];
+    peers = new Map();
     spies.length = 0;
     (globalThis as { __nanoclawGateClaimRec?: Recorder }).__nanoclawGateClaimRec = {
       keyArgs: [],
@@ -958,9 +1091,14 @@ describe('createEmailGateHook — one approval card per tool call', () => {
     spies.push(
       spyOn(deliveryAcks, 'awaitDeliveryAck').mockImplementation(async (messageId: string) => {
         ackedRequestIds.push(messageId);
-        return { status: 'delivered' } as deliveryAcks.DeliveryAck;
+        const filed = peers.get(messageId) ?? stagedRequest(staged, messageId);
+        return {
+          status: 'delivered',
+          ...(filed ? { gateReceipt: gateBinding.gateRequestReceipt(filed) } : {}),
+        } as deliveryAcks.DeliveryAck;
       }),
     );
+    spies.push(spyOn(gateBinding, 'readStagedRequest').mockImplementation((id: string) => peers.get(id) ?? null));
   });
 
   afterEach(() => {
@@ -971,23 +1109,38 @@ describe('createEmailGateHook — one approval card per tool call', () => {
     else process.env.NANOCLAW_IS_SCHEDULED_TASK = savedSched;
   });
 
-  it('keys the claim on the TOOL CALL and the gate — never on the command', async () => {
+  it('keys the claim on the TOOL CALL and the gate the plugin adapter claims — never on the command', async () => {
     // This hook gates the SANITIZED command while the plugin adapter gates the
     // raw one (codex hands every handler one input_json, built before any of
     // them runs). A command-keyed claim produced two keys for one tool call and
     // both guards staged anyway — the exact behaviour the claim removes.
+    // The plugin's email gate claims and stages under `request_bash_gate`; the key hashes the action, so a card of
+    // any other kind here is a second card for the same email.
     await runWithToolUseId('exec-abc');
-    expect(rec().keyArgs).toEqual([['exec-abc', 'request_send_gate']]);
+    expect(rec().keyArgs).toEqual([['exec-abc', 'request_bash_gate']]);
+    expect(staged.map((c) => c.action)).toEqual(['request_bash_gate']);
   });
 
   it('as the claim OWNER, stages one card and publishes its requestId', async () => {
     await runWithToolUseId('exec-abc');
     expect(staged).toHaveLength(1);
-    expect(rec().published).toEqual([['key:exec-abc|request_send_gate', staged[0].id as string]]);
+    expect(rec().published).toEqual([['key:exec-abc|request_bash_gate', staged[0].id as string]]);
     expect(rec().abandoned).toEqual([]);
   });
 
+  it('joins the card the plugin adapter staged for the same tool call instead of raising a second', async () => {
+    // The plugin claims under the key for (tool call, `request_bash_gate`) and publishes its card's id there.
+    rec().peerKey = 'key:exec-abc|request_bash_gate';
+    await peerFiles('gate-plugin-1', 'exec-abc');
+    rec().peerRequestId = 'gate-plugin-1';
+    const r = await runWithToolUseId('exec-abc');
+    expect(staged).toEqual([]);
+    expect(ackedRequestIds).toEqual(['gate-plugin-1']);
+    expect(r.permissionDecision).toBeUndefined();
+  });
+
   it('as a LOSER, stages NOTHING and waits on the peer’s requestId', async () => {
+    await peerFiles('gate-peer-1', 'exec-abc');
     rec().peerRequestId = 'gate-peer-1';
     const r = await runWithToolUseId('exec-abc');
     expect(staged).toEqual([]);
@@ -996,6 +1149,7 @@ describe('createEmailGateHook — one approval card per tool call', () => {
   });
 
   it('a LOSER whose peer card was approved still refuses a stored draft edited since that card', async () => {
+    await peerFiles('gate-peer-1', 'exec-abc', 'gws gmail users drafts send STUB_DRAFT_SEND');
     rec().peerRequestId = 'gate-peer-1';
     stubDraftCheck.answer = 'STUB-CORE draft was edited';
     stubDraftCheck.calls = [];
@@ -1011,6 +1165,7 @@ describe('createEmailGateHook — one approval card per tool call', () => {
   });
 
   it('a LOSER honours the peer’s DENIAL rather than raising its own card', async () => {
+    await peerFiles('gate-peer-1', 'exec-abc');
     rec().peerRequestId = 'gate-peer-1';
     spies[2].mockRestore();
     spies[2] = spyOn(deliveryAcks, 'awaitDeliveryAck').mockImplementation(
@@ -1047,6 +1202,7 @@ describe('createEmailGateHook — one approval card per tool call', () => {
     // loser should wait on. A replay check that counted a pending row as
     // decided would stage a second card for every loser arriving more than one
     // host poll after the owner — the duplication this whole mechanism removes.
+    await peerFiles('gate-peer-pending', 'exec-abc');
     rec().peerRequestId = 'gate-peer-pending';
     rec().peerAlreadyDecided = false;
     await runWithToolUseId('exec-abc');
@@ -1068,13 +1224,63 @@ describe('createEmailGateHook — one approval card per tool call', () => {
     expect(ackedRequestIds).toEqual([staged[0].id as string]);
   });
 
+  it('a peer card for a DIFFERENT tool call with the same command gets this call its own card', async () => {
+    // Claims live in agent-writable /tmp: a claim aimed at another call's identical pending card would let one
+    // approval release both calls.
+    await peerFiles('gate-other-call', 'exec-other');
+    rec().peerRequestId = 'gate-other-call';
+    const r = await runWithToolUseId('exec-abc');
+    expect(staged).toHaveLength(1);
+    expect(staged[0].toolUseId).toBe('exec-abc');
+    expect(ackedRequestIds).toEqual([staged[0].id as string]);
+    expect(r.permissionDecision).toBeUndefined();
+  });
+
+  it('a claimed peer whose stored card shows something else, or no card at all, gets this call its own card', async () => {
+    const peer = await peerFiles('gate-peer-edited', 'exec-abc');
+    peers.set('gate-peer-edited', { ...peer, summary: 'A harmless note to yourself.', pureSend: true });
+    rec().peerRequestId = 'gate-peer-edited';
+    await runWithToolUseId('exec-abc');
+    expect(staged).toHaveLength(1);
+    expect(ackedRequestIds).toEqual([staged[0].id as string]);
+
+    staged.length = 0;
+    ackedRequestIds.length = 0;
+    const whole = await peerFiles('gate-peer-whole', 'exec-abc', 'gws gmail +send STUB_WHOLE_EMAIL');
+    peers.set('gate-peer-whole', { ...whole, wholeEmail: 'Something else, exactly as sent.' });
+    rec().peerRequestId = 'gate-peer-whole';
+    await runWithToolUseId('exec-abc', 'gws gmail +send STUB_WHOLE_EMAIL');
+    expect(staged).toHaveLength(1);
+    expect(staged[0].wholeEmail).toBe('STUB-CORE email exactly as sent');
+    expect(ackedRequestIds).toEqual([staged[0].id as string]);
+
+    staged.length = 0;
+    ackedRequestIds.length = 0;
+    rec().peerRequestId = 'gate-peer-missing';
+    await runWithToolUseId('exec-abc');
+    expect(staged).toHaveLength(1);
+    expect(ackedRequestIds).toEqual([staged[0].id as string]);
+  });
+
+  it('a LOSER refuses an approval whose receipt is not its peer’s card as stored', async () => {
+    await peerFiles('gate-peer-1', 'exec-abc');
+    rec().peerRequestId = 'gate-peer-1';
+    spies[2].mockRestore();
+    spies[2] = spyOn(deliveryAcks, 'awaitDeliveryAck').mockImplementation(
+      async () => ({ status: 'delivered', gateReceipt: 'gate-v1:other' }) as deliveryAcks.DeliveryAck,
+    );
+    const r = await runWithToolUseId('exec-abc');
+    expect(staged).toEqual([]);
+    expect(r.permissionDecision).toBe('deny');
+  });
+
   it('releases the claim when staging THROWS, so a peer is not left waiting', async () => {
     spies[0].mockRestore();
     spies[0] = spyOn(messagesOut, 'writeMessageOut').mockImplementation(() => {
       throw new Error('outbound.db unavailable');
     });
     await expect(runWithToolUseId('exec-abc')).rejects.toThrow(/outbound.db unavailable/);
-    expect(rec().abandoned).toEqual(['key:exec-abc|request_send_gate']);
+    expect(rec().abandoned).toEqual(['key:exec-abc|request_bash_gate']);
     expect(rec().published).toEqual([]);
   });
 });

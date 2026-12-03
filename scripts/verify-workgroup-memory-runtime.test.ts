@@ -213,7 +213,7 @@ function seedAppliedWorkgroup(
   for (const member of members) insertMember.run(member.id, member.folder, member.provider, workgroupId);
 
   const canon = path.join(dataDir, 'workgroups', workgroupId, 'memory');
-  const memoryText = '# Canon\nInitech DNS is managed in Wix. GSC data is queried in Snowflake.\n';
+  const memoryText = '# Canon\nInitech DNS is managed in ExampleHost. GSC exports are read in ExampleWarehouse.\n';
   fs.mkdirSync(canon, { recursive: true });
   fs.writeFileSync(path.join(canon, 'index.md'), memoryText);
   for (const member of members) {
@@ -423,8 +423,8 @@ describe('verify-workgroup-memory-runtime', () => {
       { id: 'house-codex', nativeViews: ['verified'] },
       { id: 'house-opencode', nativeViews: ['verified'] },
     ]);
-    expect(result.stdout).not.toContain('Initech DNS is managed in Wix');
-    expect(result.stdout).not.toContain('GSC data is queried in Snowflake');
+    expect(result.stdout).not.toContain('Initech DNS is managed in ExampleHost');
+    expect(result.stdout).not.toContain('GSC exports are read in ExampleWarehouse');
     expect(filesystemFingerprint(root)).toBe(before);
   }, 15_000);
 

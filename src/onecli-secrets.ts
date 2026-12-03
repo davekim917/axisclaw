@@ -10,7 +10,7 @@ import { execFile } from 'child_process';
 import { ONECLI_API_BASE } from './config.js';
 import { log } from './log.js';
 import { isReservedAgent, reservedOwner, reservedTokenName } from './reserved-secrets.js';
-import { onecliAuthConfigLine, sanitizeCurlFailure } from './onecli-curl.js';
+import { OnecliCurlError, onecliAuthConfigLine, sanitizeCurlFailure } from './onecli-curl.js';
 
 interface OnecliAgent {
   id: string;
@@ -53,6 +53,11 @@ const identifierToUuid = new Map<string, string>();
 /** Anything not UUID-shaped is a secret NAME needing lookup. */
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const CURL_TIMEOUT_ARGS = ['--connect-timeout', '2', '--max-time', '10'] as const;
+/**
+ * OneCLI republishes its whole rule set on each grant write, in a transaction it abandons at 30 s. This outlasts
+ * that, so a timeout here means the server has settled and a re-read answers whether the write landed.
+ */
+const SPAWN_GRANT_TIMEOUT_ARGS = ['--connect-timeout', '2', '--max-time', '60'] as const;
 
 function isUuid(s: string): boolean {
   return UUID_RE.test(s);
@@ -109,26 +114,30 @@ function listViaApiOnce(resource: 'agents' | 'secrets'): Promise<unknown[]> {
   return tracked;
 }
 
+const locks = new Map<string | symbol, Promise<unknown>>();
+
 /**
  * Serializes the read-modify-write grant reconcile per identity: two concurrent spawns with different
  * declarations could otherwise each write the union of both sets.
  */
-const identityLocks = new Map<string, Promise<unknown>>();
+function withIdentityLock<T>(identity: string, fn: () => Promise<T>): Promise<T> {
+  return withLock(identity, fn);
+}
 
-async function withIdentityLock<T>(identity: string, fn: () => Promise<T>): Promise<T> {
-  const previous = identityLocks.get(identity) ?? Promise.resolve();
+async function withLock<T>(key: string | symbol, fn: () => Promise<T>): Promise<T> {
+  const previous = locks.get(key) ?? Promise.resolve();
   // Run whether the predecessor settled or threw, so one failure cannot wedge the next spawn.
   const run = previous.then(fn, fn);
   const guarded = run.then(
     () => undefined,
     () => undefined,
   );
-  identityLocks.set(identity, guarded);
+  locks.set(key, guarded);
   try {
     return await run;
   } finally {
     // Drop only when nothing queued behind us.
-    if (identityLocks.get(identity) === guarded) identityLocks.delete(identity);
+    if (locks.get(key) === guarded) locks.delete(key);
   }
 }
 
@@ -143,8 +152,12 @@ async function listViaApi(resource: 'agents' | 'secrets'): Promise<unknown[]> {
 }
 
 /** `curl -f`: every non-2xx rejects. Only UUIDs travel in URLs, never secret values. */
-async function requestViaApi(method: 'GET' | 'PUT' | 'DELETE', path: string): Promise<unknown> {
-  const args = ['-fsS', ...CURL_TIMEOUT_ARGS, '-X', method];
+async function requestViaApi(
+  method: 'GET' | 'PUT' | 'DELETE',
+  path: string,
+  timeoutArgs: readonly string[] = CURL_TIMEOUT_ARGS,
+): Promise<unknown> {
+  const args = ['-fsS', ...timeoutArgs, '-X', method];
   args.push(`${ONECLI_API_BASE}/v1/${path.replace(/^\//, '')}`);
   const out = await curl(args, `${method} /v1/${path.replace(/^\//, '')}`);
   return out.trim() ? (JSON.parse(out) as unknown) : undefined;
@@ -201,6 +214,33 @@ async function getAgentGrants(agentUuid: string): Promise<OnecliAgentGrants> {
   }
 
   return grants as OnecliAgentGrants;
+}
+
+/** Lock key for the grants spawns add. Removals and reserved-token writes are never queued behind them. */
+const SPAWN_GRANTS = Symbol('spawn grants');
+
+/**
+ * Adds one secret grant for a spawn, one at a time host-wide: adds sent together wait on OneCLI's lock inside their own
+ * transactions, and expire there. Queued per add, so a spawn adding one grant waits behind one add of each other agent,
+ * never behind all of them. `assertNotCancelled` throws once the spawn is cancelled, and is asked when the add's turn
+ * comes.
+ */
+async function addSpawnGrant(agentUuid: string, secretUuid: string, assertNotCancelled?: () => void): Promise<void> {
+  try {
+    await withLock(SPAWN_GRANTS, () => {
+      assertNotCancelled?.();
+      return requestViaApi(
+        'PUT',
+        `agents/${encodeURIComponent(agentUuid)}/grants/secrets/${encodeURIComponent(secretUuid)}`,
+        SPAWN_GRANT_TIMEOUT_ARGS,
+      );
+    });
+  } catch (err) {
+    if (!(err instanceof OnecliCurlError) || !err.timedOut) throw err;
+    const { secrets } = await getAgentGrants(agentUuid);
+    if (!secrets.some((grant) => grant.secretId === secretUuid)) throw err;
+    log.warn('OneCLI grant timed out but landed', { agentUuid, secretUuid });
+  }
 }
 
 async function listAgents(force = false): Promise<OnecliAgent[]> {
@@ -417,13 +457,25 @@ function matchDeclarations(
   return { resolved, unresolved };
 }
 
+export interface ApplyOnecliSecretsOptions {
+  /** Throws once the spawn this is for is cancelled; asked before each add. */
+  assertNotCancelled?: () => void;
+}
+
 /**
- * Reconcile the agent's secret grants to `declarations` (no-op when empty). Spawn callers MUST await it (tripwire
- * in `onecli-secrets.test.ts`). Connection grants are left untouched.
+ * Reconcile the agent's secret grants to `declarations` (no-op when empty). Spawn callers MUST await it (tripwire in
+ * `onecli-secrets.test.ts`). Connection grants are left untouched.
  */
-export function applyOnecliSecrets(agentIdentifier: string, declarations: string[] | undefined): Promise<void> {
-  if (!declarations || declarations.length === 0) return Promise.resolve();
-  return withIdentityLock(agentIdentifier, () => applyOnecliSecretsLocked(agentIdentifier, declarations));
+export function applyOnecliSecrets(
+  agentIdentifier: string,
+  declarations: string[] | undefined,
+  options?: ApplyOnecliSecretsOptions,
+): Promise<void> {
+  const list = declarations ?? [];
+  if (list.length === 0) return Promise.resolve();
+  return withIdentityLock(agentIdentifier, () =>
+    applyOnecliSecretsLocked(agentIdentifier, list, options?.assertNotCancelled),
+  );
 }
 
 /** Adds one secret grant to an agent and leaves every grant it already holds; a reserved token goes only to its agent. */
@@ -523,16 +575,22 @@ export async function enforceReservedSecret(
   return { removed, unremovable };
 }
 
-async function applyOnecliSecretsLocked(agentIdentifier: string, declarations: string[]): Promise<void> {
+async function applyOnecliSecretsLocked(
+  agentIdentifier: string,
+  declarations: string[],
+  assertNotCancelled?: () => void,
+): Promise<void> {
   const agentUuid = await resolveAgentUuid(agentIdentifier);
   const secretUuids = await resolveSecretUuids(declarations);
-  const reserved = await reservedSecretOwners();
-  for (const uuid of secretUuids) {
-    const r = reserved.get(uuid);
-    if (r && r.owner !== agentIdentifier) {
-      throw new Error(
-        `"${r.secret}" is reserved to OneCLI agent ${r.owner}; remove it from ${agentIdentifier}'s secrets`,
-      );
+  if (secretUuids.length > 0) {
+    const reserved = await reservedSecretOwners();
+    for (const uuid of secretUuids) {
+      const r = reserved.get(uuid);
+      if (r && r.owner !== agentIdentifier) {
+        throw new Error(
+          `"${r.secret}" is reserved to OneCLI agent ${r.owner}; remove it from ${agentIdentifier}'s secrets`,
+        );
+      }
     }
   }
   const grants = await getAgentGrants(agentUuid);
@@ -549,10 +607,7 @@ async function applyOnecliSecretsLocked(agentIdentifier: string, declarations: s
     );
   }
   for (const secretUuid of toAdd) {
-    await requestViaApi(
-      'PUT',
-      `agents/${encodeURIComponent(agentUuid)}/grants/secrets/${encodeURIComponent(secretUuid)}`,
-    );
+    await addSpawnGrant(agentUuid, secretUuid, assertNotCancelled);
   }
 
   log.info('OneCLI secrets applied', {
@@ -591,7 +646,7 @@ export function mergeWorkgroupAndGroupSecrets(
 const OPENCODE_SECRET_HOST = 'opencode.ai';
 
 export interface SpawnSecrets {
-  /** What the spawn grants: the union, holding at most one secret that injects on OPENCODE_SECRET_HOST. */
+  /** What the spawn grants: the union, holding at most one OpenCode secret. */
   secrets: string[];
   /** OpenCode secrets the union declared that lost to the one granted. */
   withheld: string[];
@@ -606,16 +661,31 @@ function findSecretRow(rows: readonly OnecliSecret[], declaration: string): Onec
   );
 }
 
+function findSecretRowById(rows: readonly OnecliSecret[], id: string): OnecliSecret | undefined {
+  for (let i = rows.length - 1; i >= 0; i--) {
+    const row = rows[i];
+    if (typeof row === 'object' && row !== null && row.id === id) return row;
+  }
+  return undefined;
+}
+
+/** Matches `matchDeclarations` (last-row-wins). */
+function findLastSecretRow(rows: readonly OnecliSecret[], declaration: string): OnecliSecret | undefined {
+  if (isUuid(declaration)) return findSecretRowById(rows, declaration);
+  for (let i = rows.length - 1; i >= 0; i--) {
+    const row = rows[i];
+    if (typeof row === 'object' && row !== null && row.name === declaration) return row;
+  }
+  return undefined;
+}
+
 function injectsOnOpenCode(row: OnecliSecret | undefined): boolean {
   return typeof row?.hostPattern === 'string' && row.hostPattern.trim().toLowerCase() === OPENCODE_SECRET_HOST;
 }
 
 /**
- * The workgroup ∪ group union, except that exactly one OpenCode secret survives: the group's own, else the
- * workgroup's, else `fleetOpenCodeSecret`. The gateway applies every granted secret whose host and path match, last
- * header write winning, over vault rows it reads in no defined order, so two would resolve arbitrarily. Within one
- * level the first declared wins, and a level that lists the fleet secret itself has not declared its own. A
- * declaration absent from the vault is left for `resolveSecretUuids` to refuse.
+ * The workgroup ∪ group union, except that exactly one OpenCode secret survives (group → workgroup → fleet default).
+ * Declarations absent from the vault are left for `resolveSecretUuids` to refuse.
  */
 export async function resolveSpawnSecrets(
   workgroupSecrets: string[] | undefined,
@@ -624,9 +694,11 @@ export async function resolveSpawnSecrets(
 ): Promise<SpawnSecrets> {
   const merged = mergeWorkgroupAndGroupSecrets(workgroupSecrets, groupSecrets);
   const configuredFleet = fleetOpenCodeSecret?.trim() || undefined;
-  const declared = configuredFleet && !merged.includes(configuredFleet) ? [...merged, configuredFleet] : merged;
-  // One group-level declaration cannot compete with another; a fleet default is always checked against the vault.
-  if (configuredFleet === undefined && declared.length <= 1) return { secrets: declared, withheld: [] };
+  const declared = [...merged];
+  if (configuredFleet && !declared.includes(configuredFleet)) declared.push(configuredFleet);
+  if (configuredFleet === undefined && declared.length <= 1) {
+    return { secrets: declared, withheld: [] };
+  }
 
   const first = await loadSecrets(false);
   let rows = first.secrets;
@@ -656,6 +728,86 @@ export async function resolveSpawnSecrets(
   return { secrets, withheld: merged.filter(loses) };
 }
 
+/** OneCLI v2.16.0 rejects agent identifiers longer than 50 characters. */
+const ONECLI_MAX_IDENTIFIER_LENGTH = 50;
+
+const ONECLI_NOSLACK_SUFFIX = '-noslack';
+export const ONECLI_PREVIEW_SUFFIX = '-preview';
+
+type DerivedIdentityRule =
+  | { suffix: string; kind: 'spawn'; slackWithheld: boolean }
+  | { suffix: string; kind: 'preview' };
+
+const ONECLI_DERIVED_RULES: readonly DerivedIdentityRule[] = [
+  { suffix: ONECLI_NOSLACK_SUFFIX, kind: 'spawn', slackWithheld: true },
+  { suffix: ONECLI_PREVIEW_SUFFIX, kind: 'preview' },
+];
+
+function boundOnecliIdentifier(base: string, suffix: string): string {
+  const plain = `${base}${suffix}`;
+  if (plain.length <= ONECLI_MAX_IDENTIFIER_LENGTH) return plain;
+  throw new Error(
+    `Derived OneCLI identifier "${plain}" exceeds OneCLI's ${ONECLI_MAX_IDENTIFIER_LENGTH}-character limit`,
+  );
+}
+
+export interface OnecliSpawnIdentityInput {
+  agentIdentifier: string;
+  groupName: string;
+  slackWithheld: boolean;
+}
+
+export interface OnecliSpawnIdentity {
+  identifier: string;
+  name: string;
+}
+
+export function resolveOnecliSpawnIdentity(input: OnecliSpawnIdentityInput): OnecliSpawnIdentity {
+  if (!input.slackWithheld) return { identifier: input.agentIdentifier, name: input.groupName };
+  return {
+    identifier: boundOnecliIdentifier(input.agentIdentifier, ONECLI_NOSLACK_SUFFIX),
+    name: `${input.groupName} (no Slack — non-owner-safe sessions)`,
+  };
+}
+
+function producesExternalId(candidate: string, rule: DerivedIdentityRule, externalId: string): boolean {
+  if (rule.kind === 'preview') {
+    return externalId.length <= ONECLI_MAX_IDENTIFIER_LENGTH && `${candidate}${ONECLI_PREVIEW_SUFFIX}` === externalId;
+  }
+  try {
+    return (
+      resolveOnecliSpawnIdentity({
+        agentIdentifier: candidate,
+        groupName: candidate,
+        slackWithheld: rule.slackWithheld,
+      }).identifier === externalId
+    );
+    // eslint-disable-next-line no-catch-all/no-catch-all -- a candidate rejected by boundOnecliIdentifier cannot produce externalId
+  } catch {
+    return false;
+  }
+}
+
+export function onecliIdentityBaseCandidates(externalId: string): string[] {
+  if (!externalId || !externalId.trim() || isReservedAgent(externalId)) return [];
+
+  const candidates: string[] = [];
+  const add = (candidate: string): void => {
+    if (candidate && !candidates.includes(candidate)) candidates.push(candidate);
+  };
+
+  add(externalId);
+
+  for (const rule of ONECLI_DERIVED_RULES) {
+    if (!externalId.endsWith(rule.suffix)) continue;
+    const stem = externalId.slice(0, -rule.suffix.length);
+    if (!stem) continue;
+    if (producesExternalId(stem, rule, externalId)) add(stem);
+  }
+
+  return candidates;
+}
+
 /**
  * Declarations that inject on the same host as another declaration, grouped by host. The gateway applies every
  * matching grant over rows it reads in no defined order, so two such grants resolve arbitrarily.
@@ -664,12 +816,12 @@ export async function sharedHostSecrets(declarations: string[]): Promise<Array<{
   if (declarations.length < 2) return [];
   const first = await loadSecrets(false);
   let rows = first.secrets;
-  if (first.fromCache && declarations.some((declaration) => findSecretRow(rows, declaration) === undefined)) {
+  if (first.fromCache && declarations.some((declaration) => findLastSecretRow(rows, declaration) === undefined)) {
     rows = (await loadSecrets(true)).secrets;
   }
   const byHost = new Map<string, Map<string, string>>();
   for (const declaration of declarations) {
-    const row = findSecretRow(rows, declaration);
+    const row = findLastSecretRow(rows, declaration);
     const host = row?.hostPattern?.trim().toLowerCase();
     if (!row || !host) continue;
     const secrets = byHost.get(host) ?? new Map<string, string>();
@@ -734,7 +886,7 @@ export function __setSecretsCacheForTest(secrets: OnecliSecret[]): void {
 export function __resetCachesForTest(): void {
   identifierToUuid.clear();
   secretsCache = null;
-  identityLocks.clear();
+  locks.clear();
   inFlightListings.clear();
 }
 

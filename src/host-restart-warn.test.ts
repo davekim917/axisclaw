@@ -66,6 +66,7 @@ import { hasRestartNoteSince } from './modules/mailbox/ops/lookups.js';
 import { getContainerState, getProcessingClaims } from './modules/mailbox/ops/sweep.js';
 import { insertDeferredMessageWithContextIfNew } from './modules/mailbox/ops/ingress.js';
 import { readWorkContinuation } from './modules/mailbox/ops/continuation.js';
+import { readMaxOutboundSeq } from './modules/mailbox/ops/session-state.js';
 import type { NanoclawMailboxSession } from './modules/mailbox/index.js';
 import type { Session } from './types.js';
 
@@ -86,6 +87,7 @@ function mailboxOver(inDb: Database.Database, outDb: Database.Database): Nanocla
     getProcessingClaimRows: () => getProcessingClaims(outDb),
     insertDeferredMessageWithContextIfNew: (message: Parameters<typeof insertDeferredMessageWithContextIfNew>[1]) =>
       insertDeferredMessageWithContextIfNew(inDb, message),
+    readMaxOutboundSeq: () => readMaxOutboundSeq(outDb),
   } as unknown as NanoclawMailboxSession;
 }
 
@@ -241,6 +243,23 @@ describe('warnSessionIfWorkInFlight', () => {
       warnSessionIfWorkInFlight(mailboxOver(inDb, outDb), fakeSession(), 'host startup after an unclean stop'),
     ).toBe(true);
     expect(noteRows(inDb)).toHaveLength(1);
+  });
+
+  it("stamps the note with the interrupted work's outbound watermark, so a person's stop before it is admitted ends it", () => {
+    const { inDb, outDb } = makeDbs();
+    outDb
+      .prepare("INSERT INTO messages_out (id, seq, timestamp, kind, content) VALUES ('o1', 7, ?, 'chat', '{}')")
+      .run(new Date().toISOString());
+    outDb
+      .prepare("INSERT INTO container_state (id, current_tool, tool_started_at, updated_at) VALUES (1, 'Bash', ?, ?)")
+      .run(new Date().toISOString(), new Date().toISOString());
+
+    warnSessionIfWorkInFlight(mailboxOver(inDb, outDb), fakeSession(), 'host startup after an unclean stop');
+
+    const row = inDb.prepare("SELECT content FROM messages_in WHERE id LIKE 'host-restart-%'").get() as {
+      content: string;
+    };
+    expect(JSON.parse(row.content)._system.request_seq).toBe(7);
   });
 
   it('fires when an explicit continuation is stored', () => {

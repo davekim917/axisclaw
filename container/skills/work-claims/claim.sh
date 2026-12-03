@@ -155,7 +155,7 @@ inspect() {
   local tid
   tid="$(jq -r '.thread_id // empty' "$f")"
   if [ "$now" -gt "$expires" ]; then printf 'stale\t%s\t%s\n' "$owner" "$note"
-  elif [ "$owner" = "$(me)" ] && [ -n "$tid" ] && [ -n "${NANOCLAW_THREAD_ID:-}" ] && [ "$tid" != "$NANOCLAW_THREAD_ID" ]; then
+  elif [ "$owner" = "$(me)" ] && [ -n "$tid" ] && [ "$tid" != "${NANOCLAW_THREAD_ID:-}" ]; then
     printf 'live\t%s\t%s\n' "$owner (another session of yours, thread $tid)" "$note"
   elif [ "$owner" = "$(me)" ]; then printf 'yours\t%s\t%s\n' "$owner" "$note"
   else printf 'live\t%s\t%s\n' "$owner" "$note"
@@ -200,6 +200,13 @@ cmd_take() {
   f="$(file_for "$slug")"
   IFS=$'\t' read -r state owner _ <<<"$(inspect "$f")"
 
+  local adopt=""
+  if [ "$state" = "yours" ] && [ -n "${NANOCLAW_THREAD_ID:-}" ] && [ -z "$(jq -r '.thread_id // empty' "$f")" ]; then
+    state=live
+    owner="$owner (a session of yours with no thread)"
+    adopt="If this thread is doing that work, record it first: claim.sh thread $slug"
+  fi
+
   if [ "$state" = "paused" ] && [ "$resume" -ne 1 ]; then
     echo "REFUSED — $slug is explicitly paused by the operator. Resume only after a new explicit instruction, with --resume." >&2
     exit 3
@@ -216,6 +223,7 @@ cmd_take() {
     echo "REFUSED — $slug is held live by $owner. Never take live work off a sibling." >&2
     echo "If they are genuinely gone, wait for it to go stale or escalate; --takeover only" >&2
     echo "records the override, it does not make it correct." >&2
+    [ -z "$adopt" ] || echo "$adopt" >&2
     exit 3
   fi
   [ "$state" = "live" ] && note="TAKEOVER from $owner: $note"
@@ -414,7 +422,7 @@ cmd_pause() {
 # take records thread_id once, at claim time, and only if the claiming session
 # had one. A relayer claiming on someone else's behalf, or a task session, has
 # no thread — and the agent that later works the claim IN a thread had no way to
-# say so. The Observatory renders a "steer in thread" link off this field, so a
+# say so. The live-work digest links a claim to its thread off this field, so a
 # claim without it is an ownership record nobody can reach. Hence: set it after
 # the fact, from wherever the work actually ended up.
 cmd_thread() {

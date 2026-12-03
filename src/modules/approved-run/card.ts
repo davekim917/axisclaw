@@ -166,7 +166,10 @@ function contextLine(s: Classification['statements'][number]): string {
     : s.schema
       ? `in ${s.database}.${s.schema}`
       : `in ${s.database}, default schema`;
-  return `▸ ${role} · ${where}`;
+  const warehouse = s.warehouse
+    ? ` · warehouse ${s.warehouse}${s.laneWarehouse ? ' (lane default)' : ''}`
+    : " · user's default warehouse";
+  return `▸ ${role} · ${where}${warehouse}`;
 }
 
 const KIND_LABELS: Record<string, string> = {

@@ -488,6 +488,61 @@ describe('buildArchiveProjection — workgroup-widened (B3)', () => {
 
 // ── B4: buildCentralProjection (per-table strategy, comment only) ─────────────
 
+describe('buildArchiveProjection — the file is replaced whole', () => {
+  it('leaves the projection already in place untouched when a rebuild fails', () => {
+    const src = makeArchiveSrc('whole-src');
+    addWorkgroup(src, 'wg1', 'ag-wg1');
+    addAgentWithWorkgroup(src, 'ag-wg1', 'group1', 'wg1');
+    addArchiveMsg(src, {
+      id: 'm-1',
+      agent_group_id: 'ag-wg1',
+      role: 'user',
+      sender_id: 'u-1',
+      text: 'already projected',
+      sent_at: '2026-01-01T10:00:00Z',
+    });
+    const dst = tmpPath('whole-dst');
+    buildArchiveProjection(src, dst, 'ag-wg1', ['ag-wg1']);
+
+    const unreadable = tmpPath('whole-unreadable-src');
+    fs.writeFileSync(unreadable, 'not a sqlite database, long enough to be read as one: '.repeat(20));
+    expect(() => buildArchiveProjection(unreadable, dst, 'ag-wg1', ['ag-wg1'])).toThrow();
+
+    expect(getAllArchiveRows(dst).map((row) => row.text)).toEqual(['already projected']);
+    expect(fs.readdirSync(path.dirname(dst)).filter((name) => name.startsWith(`${path.basename(dst)}.build-`))).toEqual(
+      [],
+    );
+  });
+
+  it('clears build files a killed host left beside the target before building', () => {
+    const src = makeArchiveSrc('orphan-build-src');
+    addWorkgroup(src, 'wg1', 'ag-wg1');
+    addAgentWithWorkgroup(src, 'ag-wg1', 'group1', 'wg1');
+    addArchiveMsg(src, {
+      id: 'm-1',
+      agent_group_id: 'ag-wg1',
+      role: 'user',
+      sender_id: 'u-1',
+      text: 'projected after the crash',
+      sent_at: '2026-01-01T10:00:00Z',
+    });
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ncproj-orphan-build-'));
+    try {
+      const dst = path.join(dir, 'ag-wg1.db');
+      fs.writeFileSync(`${dst}.build-1234-deadbeef`, 'half a database');
+      fs.mkdirSync(`${dst}.build-5678-feedface`);
+      fs.writeFileSync(path.join(dir, 'ag-other.db.build-1-aa'), 'another group, not this one');
+
+      buildArchiveProjection(src, dst, 'ag-wg1', ['ag-wg1']);
+
+      expect(getAllArchiveRows(dst).map((row) => row.text)).toEqual(['projected after the crash']);
+      expect(fs.readdirSync(dir).sort()).toEqual(['ag-other.db.build-1-aa', 'ag-wg1.db']);
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
+
 describe('buildCentralProjection — per-table isolation (B4)', () => {
   it('test_backlog_items_isolated_per_agent', () => {
     const src = makeSrcFileWithWorkgroups('b4-backlog-src');

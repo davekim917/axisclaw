@@ -19,7 +19,7 @@ import {
   isCodexNotificationForActiveTurn,
   materializeRawImageGeneration,
   mirrorCodexAgentsToHome,
-  refreshCodexAuthFromHost,
+  parseCodexLoginIds,
   resolveCodexRestartTransition,
   resolveQueryModel,
   resolveQueryEffort,
@@ -904,26 +904,14 @@ describe('codex OAuth fallback — rotation primitives', () => {
     });
   });
 
-  describe('refreshCodexAuthFromHost', () => {
-    it('copies changed host auth into the active CODEX_HOME', () => {
-      const active = makeHome();
-      const host = makeHome();
-      fs.writeFileSync(path.join(active, 'auth.json'), '{"token":"old"}');
-      fs.writeFileSync(path.join(host, 'auth.json'), '{"token":"new"}');
-
-      expect(refreshCodexAuthFromHost(active, host)).toBe(true);
-      expect(fs.readFileSync(path.join(active, 'auth.json'), 'utf-8')).toBe('{"token":"new"}');
-    });
-
-    it('returns false when host auth is identical or absent', () => {
-      const active = makeHome();
-      const host = makeHome();
-      fs.writeFileSync(path.join(active, 'auth.json'), '{"token":"same"}');
-      fs.writeFileSync(path.join(host, 'auth.json'), '{"token":"same"}');
-
-      expect(refreshCodexAuthFromHost(active, host)).toBe(false);
-      expect(refreshCodexAuthFromHost(active, undefined)).toBe(false);
-      expect(refreshCodexAuthFromHost(active, makeHome())).toBe(false);
+  describe('parseCodexLoginIds', () => {
+    it('reads the host map of Codex home to login id, and reads anything else as none', () => {
+      expect(parseCodexLoginIds('{"/home/node/.codex":"id-1","/home/node/.codex-fallback-1":"id-2"}')).toEqual({
+        '/home/node/.codex': 'id-1',
+        '/home/node/.codex-fallback-1': 'id-2',
+      });
+      expect(parseCodexLoginIds('{"/home/node/.codex":7}')).toEqual({});
+      for (const raw of [undefined, '', 'not json', '[]', 'null']) expect(parseCodexLoginIds(raw)).toEqual({});
     });
   });
 
@@ -1014,13 +1002,11 @@ describe('codex OAuth fallback — rotation primitives', () => {
       withEnv(
         {
           CODEX_HOME: '/home/node/.codex-primary',
-          CODEX_PRIMARY_HOST_HOME: '/host/.codex-primary',
           CODEX_FALLBACK_HOMES: '/home/node/.codex-fallback',
         },
         () => {
           const provider = new CodexProvider() as unknown as {
             primaryCodexHome: string;
-            primaryHostCodexHome: string | undefined;
             rotateCodexHome: (current: string, tried: ReadonlySet<string>) => string | null;
           };
 
@@ -1030,7 +1016,6 @@ describe('codex OAuth fallback — rotation primitives', () => {
           process.env.CODEX_HOME = '/home/node/.codex-fallback';
 
           expect(provider.primaryCodexHome).toBe('/home/node/.codex-primary');
-          expect(provider.primaryHostCodexHome).toBe('/host/.codex-primary');
         },
       );
     });
@@ -1180,37 +1165,17 @@ describe('codex OAuth fallback — rotation primitives', () => {
       expect(codeOnly).toMatch(/copyRolloutToFallback\([^)]*candidate\.path[^)]*candidate\.home[^)]*currentCodexHome/);
       // The repair happens BEFORE startOrResumeCodexThread, not after
       const repairIdx = codeOnly.indexOf('findNewestRolloutAcrossHomes(');
-      const resumeIdx = codeOnly.indexOf('await startOrResumeCodexThread(server, threadId, threadParams)');
+      const resumeIdx = codeOnly.indexOf(
+        'await startOrResumeCodexThread(server, threadId, threadParams, recordCodexSpeedTier)',
+      );
       expect(repairIdx).toBeGreaterThan(-1);
       expect(resumeIdx).toBeGreaterThan(-1);
       expect(repairIdx).toBeLessThan(resumeIdx);
     });
   });
 
-  describe('gen() primary auth refresh (source-anchored)', () => {
-    it('refreshes copied primary auth before fallback rotation or surfacing a system_error', () => {
-      const src = fs.readFileSync(new URL('./codex.ts', import.meta.url), 'utf8');
-      const codeOnly = src
-        .replace(/\/\*[\s\S]*?\*\//g, '')
-        .split('\n')
-        .map((l) => {
-          const i = l.indexOf('//');
-          return i >= 0 ? l.slice(0, i) : l;
-        })
-        .join('\n');
-
-      const refreshIdx = codeOnly.indexOf('refreshCodexAuthFromHost(currentCodexHome, self.primaryHostCodexHome)');
-      const fallbackIdx = codeOnly.indexOf('self.rotateCodexHome(currentCodexHome, triedHomes)');
-      const surfaceIdx = codeOnly.indexOf('yield ev;');
-      expect(refreshIdx).toBeGreaterThan(-1);
-      expect(fallbackIdx).toBeGreaterThan(refreshIdx);
-      expect(surfaceIdx).toBeGreaterThan(fallbackIdx);
-      expect(codeOnly).toContain('self.primaryCodexHome');
-      expect(codeOnly).toContain('self.primaryHostCodexHome');
-      expect(codeOnly).toContain('primaryAuthRefreshAttempted = true');
-    });
-
-    it('preserves a same-thread recovery prompt and dedupe state after direct primary-auth refresh', () => {
+  describe('resolveCodexRestartTransition', () => {
+    it('preserves a same-thread recovery prompt and dedupe state after a same-thread restart', () => {
       expect(
         resolveCodexRestartTransition({
           previousThreadId: 'thread-1',
@@ -1313,7 +1278,7 @@ describe('per-query model/effort overrides (-m/-e flags)', () => {
     it('resolves overrides from QueryInput before gen()', () => {
       expect(codeOnly).toMatch(/resolveQueryModel\(input\.model,\s*this\.model\)/);
       expect(codeOnly).toMatch(/resolveQueryEffort\(input\.effort,\s*this\.stickyConfig\)/);
-      expect(codeOnly).toMatch(/effectiveFast\s*=\s*input\.fast\s*===\s*true/);
+      expect(codeOnly).toMatch(/effectiveSpeedTier\s*=\s*input\.speedTier;/);
     });
 
     it('thread params and per-turn model use the resolved model', () => {
@@ -1326,7 +1291,7 @@ describe('per-query model/effort overrides (-m/-e flags)', () => {
       const starts = codeOnly.match(/startCodexAppServer\(\s*createCodexConfigOverrides\(([^)]*)\)/g) ?? [];
       expect(starts).toHaveLength(1);
       expect(starts[0]).toContain('effectiveConfig');
-      expect(starts[0]).toContain('effectiveFast');
+      expect(starts[0]).toContain('effectiveSpeedTier');
       expect(codeOnly.match(/startCodexAppServer\(/g)).toHaveLength(1);
     });
   });

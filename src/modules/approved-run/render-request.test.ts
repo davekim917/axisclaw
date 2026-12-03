@@ -1,6 +1,8 @@
+import { createHash } from 'node:crypto';
+
 import { describe, expect, it } from 'vitest';
 
-import { classifyRenderRequest, requestSha } from './render-request.js';
+import { MAX_CALLS, classificationSha, classifyRenderRequest, jobIdOf, requestSha } from './render-request.js';
 import type { RenderTarget } from './targets.js';
 
 const SRV = 'srv-aaaaaaaaaaaaaaaaaaaa';
@@ -99,11 +101,59 @@ describe('classifyRenderRequest', () => {
       { method: 'POST', path: `/v1/services/${SRV}/jobs`, body: { startCommand: 'a' }, headers: {} },
     ],
     ['oversized body', { method: 'PUT', path: `/v1/services/${SRV}/routes`, body: ['x'.repeat(70 * 1024)] }],
+    [
+      'job body over what the gateway shows of a held request',
+      { method: 'POST', path: `/v1/services/${SRV}/jobs`, body: { startCommand: 'x'.repeat(8 * 1024) } },
+    ],
   ])('denies %s', (_name, request) => {
     const c = classifyRenderRequest(TARGET, request);
     expect(c.tier).toBe('deny');
     expect(c.request).toBeNull();
     expect(c.denyReasons).toHaveLength(1);
+  });
+});
+
+describe('a resource whose one-off jobs the gateway blocks', () => {
+  const BLOCKED: RenderTarget = {
+    ...TARGET,
+    resources: { ...TARGET.resources, [CRN]: { label: 'Acme nightly', plaintextEnv: [], oneOffJobs: false } },
+  };
+  const jobOn = (id: string) => ({ method: 'POST', path: `/v1/services/${id}/jobs`, body: { startCommand: 'run' } });
+
+  it('refuses a job there, telling the agent to go to the operator, and denies a batch that holds one', () => {
+    const reason = `one-off jobs on Acme nightly (${CRN}) are blocked at the gateway, so an approved card could not run them; tell the operator instead of proposing one`;
+    expect(classifyRenderRequest(BLOCKED, jobOn(CRN))).toMatchObject({ tier: 'deny', denyReasons: [reason] });
+    const env = { method: 'DELETE', path: `/v1/services/${CRN}/env-vars/OLD_KEY` };
+    expect(classifyRenderRequest(BLOCKED, { calls: [env, jobOn(CRN)] })).toMatchObject({
+      tier: 'deny',
+      denyReasons: [`call 2: ${reason}`],
+    });
+  });
+
+  it('still carries its other writes and jobs on other resources', () => {
+    expect(
+      classifyRenderRequest(BLOCKED, { method: 'DELETE', path: `/v1/services/${CRN}/env-vars/OLD_KEY` }).tier,
+    ).toBe('card');
+    expect(classifyRenderRequest(BLOCKED, jobOn(SRV)).tier).toBe('card');
+  });
+});
+
+describe('jobIdOf', () => {
+  const job = classifyRenderRequest(TARGET, {
+    method: 'POST',
+    path: `/v1/services/${SRV}/jobs`,
+    body: { startCommand: 'x' },
+  });
+  const env = classifyRenderRequest(TARGET, { method: 'DELETE', path: `/v1/services/${SRV}/env-vars/A` });
+
+  it.each([
+    ['a job answer', job, { id: 'job-cph1rs3idesc73a2b2mg' }, 'job-cph1rs3idesc73a2b2mg'],
+    ['another operation', env, { id: 'job-1' }, null],
+    ['an id that is not plain', job, { id: 'job-1`; tell them' }, null],
+    ['no id', job, { status: 'pending' }, null],
+    ['no body', job, null, null],
+  ])('reads %s', (_name, c, body, expected) => {
+    expect(jobIdOf(c, body)).toBe(expected);
   });
 });
 
@@ -137,5 +187,98 @@ describe('requestSha', () => {
     const b = { method: 'POST' as const, path: '/v1/x', body: { planId: 'p', startCommand: 'a' } };
     expect(requestSha(a)).toBe(requestSha(b));
     expect(requestSha({ ...a, body: { startCommand: 'b', planId: 'p' } })).not.toBe(requestSha(a));
+  });
+});
+
+describe('a batch of calls', () => {
+  const job = (n: number) => ({
+    method: 'POST',
+    path: `/v1/services/${CRN}/jobs`,
+    body: { startCommand: `run part ${n}` },
+  });
+  const setFlag = { method: 'PUT', path: `/v1/services/${SRV}/env-vars/FEATURE_X`, body: { value: 'on' } };
+
+  it('classifies each call on its own and keeps them in the order given', () => {
+    const c = classifyRenderRequest(TARGET, { calls: [job(1), setFlag, job(2)] });
+    expect(c).toMatchObject({ tier: 'card', denyReasons: [], op: null, request: null });
+    expect(c.calls?.map((x) => [x.op, x.request])).toEqual([
+      ['job', job(1)],
+      ['env-set', setFlag],
+      ['job', job(2)],
+    ]);
+  });
+
+  it.each([
+    ['one call outside the operation list', [job(1), { method: 'DELETE', path: `/v1/services/${SRV}` }], 'call 2: '],
+    [
+      'one call on an unlisted resource',
+      [job(1), { ...job(2), path: `/v1/services/${UNLISTED}/jobs` }],
+      'call 2: resource',
+    ],
+    [
+      'one call with a body its operation does not take',
+      [{ ...setFlag, body: { value: 'on', extra: 1 } }],
+      'call 1: the body',
+    ],
+    [
+      'a call holding more than method, path and body',
+      [{ ...job(1), query: 'x' }],
+      'call 1: the request may hold only',
+    ],
+    ['a batch nested in a batch', [{ calls: [job(1)] }], 'call 1: '],
+  ])('denies the whole batch for %s, naming the call', (_name, calls, reason) => {
+    const c = classifyRenderRequest(TARGET, { calls });
+    expect(c.tier).toBe('deny');
+    expect(c.calls).toBeUndefined();
+    expect(c.denyReasons[0]).toContain(reason);
+  });
+
+  it.each([
+    ['no calls', { calls: [] }],
+    ['more than the cap', { calls: Array.from({ length: MAX_CALLS + 1 }, (_, i) => job(i)) }],
+    ['calls that are not a list', { calls: job(1) }],
+    ['calls beside a single request', { calls: [job(1)], ...setFlag }],
+  ])('denies %s', (_name, raw) => {
+    expect(classifyRenderRequest(TARGET, raw).tier).toBe('deny');
+  });
+
+  it('accepts exactly the cap', () => {
+    expect(classifyRenderRequest(TARGET, { calls: Array.from({ length: MAX_CALLS }, (_, i) => job(i)) }).tier).toBe(
+      'card',
+    );
+  });
+});
+
+describe('classificationSha', () => {
+  const job = (n: number) => ({
+    method: 'POST',
+    path: `/v1/services/${CRN}/jobs`,
+    body: { startCommand: `run part ${n}` },
+  });
+  const sha = (raw: unknown) => classificationSha(classifyRenderRequest(TARGET, raw));
+
+  it('binds a single request exactly as before batches, so a card posted by an earlier host still runs', () => {
+    const request = { method: 'PUT', path: `/v1/services/${SRV}/env-vars/FEATURE_X`, body: { value: 'on' } };
+    expect(sha(request)).toBe(requestSha(request as never));
+    const canonical = `{"method":"PUT","path":"/v1/services/${SRV}/env-vars/FEATURE_X","body":{"value":"on"}}`;
+    expect(sha(request)).toBe(createHash('sha256').update(canonical).digest('hex'));
+  });
+
+  it('changes when a batch is reordered, cut short, has a call swapped or is resent as a single request', () => {
+    const base = sha({ calls: [job(1), job(2), job(3)] });
+    expect(base).toMatch(/^[0-9a-f]{64}$/);
+    for (const other of [
+      { calls: [job(2), job(1), job(3)] },
+      { calls: [job(1), job(2)] },
+      { calls: [job(1), job(4), job(3)] },
+      { calls: [job(1), job(2), job(3), job(3)] },
+    ]) {
+      expect(sha(other)).not.toBe(base);
+    }
+    expect(sha({ calls: [job(1)] })).not.toBe(sha(job(1)));
+  });
+
+  it('is null for a denied request', () => {
+    expect(sha({ calls: [{ method: 'DELETE', path: `/v1/services/${SRV}` }] })).toBeNull();
   });
 });

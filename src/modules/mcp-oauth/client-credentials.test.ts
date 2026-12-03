@@ -1,5 +1,6 @@
 /**
- * Client-credentials integrations: the host holds a client id and secret and mints the bearer itself. Hermetic like
+ * Host-held grants: client-credentials integrations, where the host holds a client id and secret and mints the bearer
+ * itself. Hermetic like
  * refresh.test.ts: migrated in-memory DB, per-run DATA_DIR, the OneCLI writer and grant declaration mocked at their
  * module boundaries, every token request an injected stub.
  */
@@ -35,21 +36,42 @@ vi.mock('../../log.js', () => ({
 }));
 
 const secretWrites: Array<{ name: string; hostPattern: string; valueFormat: string; value: string }> = [];
-let existingSecretCheck: (name: string, host: string) => void = () => undefined;
+const secretDeletes: string[] = [];
+const secretIdsByName = new Map<string, string>();
+let nextSecretSeq = 1;
+let existingSecretCheck: (name: string, host: string) => { id: string; name: string } | undefined | void = () =>
+  undefined;
 let failSecretWrites = 0;
-vi.mock('../../onecli-secret-writer.js', () => ({
-  existingSecretOnHost: async (name: string, host: string) => existingSecretCheck(name, host),
-  putOnecliBearerSecret: async (spec: { name: string; hostPattern: string; valueFormat: string }, value: string) => {
+vi.mock('../../onecli-secret-writer.js', () => {
+  const recordWrite = (
+    spec: { name: string; hostPattern: string; pathPattern?: string | null; valueFormat: string },
+    value: string,
+  ) => {
     if (failSecretWrites > 0) {
       failSecretWrites--;
       throw new Error('vault down');
     }
     secretWrites.push({ name: spec.name, hostPattern: spec.hostPattern, valueFormat: spec.valueFormat, value });
-    return { id: 'secret-uuid-1', name: spec.name };
-  },
-  findOnecliSecretByName: async () => undefined,
-  deleteOnecliSecret: async () => true,
-}));
+    let id = secretIdsByName.get(spec.name);
+    if (!id) {
+      id = `00000000-0000-4000-8000-${String(nextSecretSeq++).padStart(12, '0')}`;
+      secretIdsByName.set(spec.name, id);
+    }
+    return { id, name: spec.name };
+  };
+  return {
+    existingSecretOnHost: async (name: string, host: string) => existingSecretCheck(name, host),
+    putOnecliBearerSecret: async (
+      spec: { name: string; hostPattern: string; pathPattern?: string | null; valueFormat: string },
+      value: string,
+    ) => recordWrite(spec, value),
+    findOnecliSecretByName: async () => undefined,
+    deleteOnecliSecret: async (id: string) => {
+      secretDeletes.push(id);
+      return true;
+    },
+  };
+});
 
 const declared: Array<[string, string]> = [];
 vi.mock('../../onecli-secret-grants.js', async (importOriginal) => ({
@@ -116,7 +138,10 @@ beforeEach(async () => {
     created_at: new Date().toISOString(),
   });
   secretWrites.length = 0;
+  secretDeletes.length = 0;
   declared.length = 0;
+  secretIdsByName.clear();
+  nextSecretSeq = 1;
   tokenRequests.length = 0;
   logged.length = 0;
   existingSecretCheck = () => undefined;

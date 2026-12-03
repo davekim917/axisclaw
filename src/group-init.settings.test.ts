@@ -57,6 +57,7 @@ describe('default settings.json for new groups', () => {
     expect(settings.env.CLAUDE_CODE_EXPERIMENTAL_AGENT_TEAMS).toBe('1');
     expect(settings.env.CLAUDE_CODE_ADDITIONAL_DIRECTORIES_CLAUDE_MD).toBe('1');
     expect(settings.env.CLAUDE_CODE_DISABLE_AUTO_MEMORY).toBe('1');
+    expect(settings.env.CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC).toBe('1');
     expect(settings.autoMemoryEnabled).toBe(false);
     expect(JSON.stringify(settings.hooks.PreCompact)).toContain('compact-instructions');
     expect(settings.hooks.PreToolUse).toBeUndefined();
@@ -101,6 +102,7 @@ describe('quota env reconciliation (PR #810 F2)', () => {
     fresh.env.CLAUDE_CODE_MAX_SUBAGENT_SPAWN_DEPTH = '5';
     fresh.env.CLAUDE_CODE_MAX_CONCURRENT_SUBAGENTS = '20';
     fresh.env.CLAUDE_CODE_SUBAGENT_PROMPT_CACHE_TTL = '5m';
+    fresh.env.CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC = '0';
     fresh.env.CLAUDE_CODE_AUTO_COMPACT_WINDOW = '1000000';
     // Every group initialized before 2026-09-19 carries this, because
     // REQUIRED_ENV pinned it. Removing it from REQUIRED_ENV alone would leave
@@ -118,6 +120,7 @@ describe('quota env reconciliation (PR #810 F2)', () => {
     expect(after.env.CLAUDE_CODE_MAX_SUBAGENT_SPAWN_DEPTH).toBe(CLAUDE_MAX_SUBAGENT_SPAWN_DEPTH);
     expect(after.env.CLAUDE_CODE_MAX_CONCURRENT_SUBAGENTS).toBe(CLAUDE_MAX_CONCURRENT_SUBAGENTS);
     expect(after.env.CLAUDE_CODE_SUBAGENT_PROMPT_CACHE_TTL).toBe(CLAUDE_SUBAGENT_PROMPT_CACHE_TTL);
+    expect(after.env.CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC).toBe('1');
     expect(after.env.CLAUDE_CODE_AUTO_COMPACT_WINDOW).toBeUndefined();
     expect(after.env.CLAUDE_AUTOCOMPACT_PCT_OVERRIDE).toBeUndefined();
     expect(after.env.CLAUDE_CODE_SUBAGENT_MODEL).toBeUndefined();
@@ -164,5 +167,31 @@ describe('skillOverrides (listing diet)', () => {
     expect(after['custom-skill']).toBe('off');
     expect(after.loop).toBe('user-invocable-only');
     expect(after['update-config']).toBe('user-invocable-only');
+  });
+});
+
+describe('commit and PR attribution', () => {
+  it('hides both on a new group, and an existing group predating the key gets it at reconcile', async () => {
+    const ag = await makeGroup('ag-attribution');
+    initGroupFilesystem(ag, {});
+    const file = path.join(TEST_ROOT, 'data', 'v2-sessions', ag.id, '.claude-shared', 'settings.json');
+    const fresh = JSON.parse(fs.readFileSync(file, 'utf-8'));
+    expect(fresh.attribution).toEqual({ commit: '', pr: '' });
+
+    delete fresh.attribution;
+    fs.writeFileSync(file, JSON.stringify(fresh, null, 2) + '\n');
+    initGroupFilesystem(ag, {});
+    expect(JSON.parse(fs.readFileSync(file, 'utf-8')).attribution).toEqual({ commit: '', pr: '' });
+  });
+
+  it('overrides a group-set attribution text but keeps its other attribution keys', async () => {
+    const ag = await makeGroup('ag-attribution-own');
+    initGroupFilesystem(ag, {});
+    const file = path.join(TEST_ROOT, 'data', 'v2-sessions', ag.id, '.claude-shared', 'settings.json');
+    const s = JSON.parse(fs.readFileSync(file, 'utf-8'));
+    s.attribution = { commit: 'Co-Authored-By: Example Bot <bot@example.test>', sessionUrl: false };
+    fs.writeFileSync(file, JSON.stringify(s, null, 2) + '\n');
+    initGroupFilesystem(ag, {});
+    expect(JSON.parse(fs.readFileSync(file, 'utf-8')).attribution).toEqual({ commit: '', pr: '', sessionUrl: false });
   });
 });

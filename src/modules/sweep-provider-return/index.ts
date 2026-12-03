@@ -131,42 +131,81 @@ export async function sweepProviderReturn(
       processingClaimCount: mailbox.getProcessingClaimRows().length,
     };
     if (!isBetweenTurns(current, current)) return 'busy';
-    writeSystemWake(
-      mailbox,
-      session,
-      `${PROVIDER_RETURN_ID_PREFIX}${Date.now()}`,
-      `[system] This session ran on ${fallbackProvider} while ${primaryProvider} was unavailable. Your container ` +
-        `was restarted between turns to move it back to ${primaryProvider}. Nothing was in flight, but if you are now ` +
-        `on ${primaryProvider} your conversation memory does not include what happened on ${fallbackProvider}: ` +
-        `catch up from this thread and your durable notes before acting. If work was underway, continue it; ` +
-        `otherwise stay silent.`,
-      { kind: 'provider_fallback_return', provider: primaryProvider, from: fallbackProvider },
-    );
-    return 'written';
+    const wakeId = `${PROVIDER_RETURN_ID_PREFIX}${Date.now()}`;
+    const system = { kind: 'provider_fallback_return', provider: primaryProvider, from: fallbackProvider };
+    if (current.workContinuation !== null) {
+      writeSystemWake(
+        mailbox,
+        session,
+        wakeId,
+        `[system] This session ran on ${fallbackProvider} while ${primaryProvider} was unavailable. Your container ` +
+          `was restarted between turns to move it back to ${primaryProvider}. Nothing was in flight, but if you are now ` +
+          `on ${primaryProvider} your conversation memory does not include what happened on ${fallbackProvider}: ` +
+          `catch up from this thread and your durable notes before acting. If work was underway, continue it; ` +
+          `otherwise stay silent.`,
+        system,
+      );
+      return 'wake';
+    }
+    // Idle between turns: record the gap notice as a non-triggering system metadata row (`on_wake = 1` hides it
+    // from the dying fallback container; `kind = 'system'` keeps it out of chat routing, task classification, and
+    // fresh-context resets; no recall partner means due-admission never promotes it).
+    mailbox.insertMessageIfNew({
+      id: wakeId,
+      kind: 'system',
+      timestamp: new Date().toISOString(),
+      platformId: session.agent_group_id,
+      channelType: 'agent',
+      threadId: null,
+      content: JSON.stringify({
+        subtype: 'provider_fallback_return',
+        text:
+          `[system] This session ran on ${fallbackProvider} while ${primaryProvider} was unavailable. Your container ` +
+          `was stopped between turns to move it back to ${primaryProvider}. If you are now on ${primaryProvider} ` +
+          `your conversation memory does not include what happened on ${fallbackProvider}: catch up from this thread ` +
+          `and your durable notes before acting.`,
+        _system: system,
+      }),
+      processAfter: null,
+      recurrence: null,
+      trigger: 0,
+      onWake: 1,
+    });
+    return 'stop_only';
   });
   // A replacement claims the phase so no later duty acts on the stale observation either.
   if (outcome === 'replaced') return true;
-  if (outcome !== 'written') return false;
+  if (outcome !== 'wake' && outcome !== 'stop_only') return false;
 
   if (!sameContainerIdentity(containerIdentityFor(session.id), target) || isContainerStopping(session.id)) return true;
-  log.warn('provider-return: primary available again — restarting the fallback container', {
+  fallbackMarkerBySession.delete(session.id);
+  if (outcome === 'wake') {
+    log.warn('provider-return: primary available again — restarting the fallback container', {
+      sessionId: session.id,
+      containerName: target.containerName,
+      primaryProvider,
+      fallbackProvider,
+    });
+    killContainer(
+      session.id,
+      'provider fallback ended — returning to the primary',
+      async () => {
+        await requestWake(session, 'container-restart', {
+          priority: 'interactive',
+          guard: sessionStillActive(session.id),
+        });
+      },
+      'respawn_after_stop',
+    );
+    return true;
+  }
+  log.warn('provider-return: primary available again — stopping idle fallback container', {
     sessionId: session.id,
     containerName: target.containerName,
     primaryProvider,
     fallbackProvider,
   });
-  fallbackMarkerBySession.delete(session.id);
-  killContainer(
-    session.id,
-    'provider fallback ended — returning to the primary',
-    async () => {
-      await requestWake(session, 'container-restart', {
-        priority: 'interactive',
-        guard: sessionStillActive(session.id),
-      });
-    },
-    'respawn_after_stop',
-  );
+  killContainer(session.id, 'provider fallback ended — returning to the primary');
   return true;
 }
 

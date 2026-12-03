@@ -17,11 +17,12 @@ import {
 } from '@anthropic-ai/claude-agent-sdk';
 
 import { clearContainerToolInFlight, setContainerToolInFlight } from '../db/container-state.js';
+import { createApprovedRunHintHook } from '../approved-run-hint.js';
 import { loadExcludedPlugins } from '../excluded-plugins.js';
 import { isExcludedPluginPath, type ExcludedPlugins } from '../plugin-exclusions.js';
 import { marketplaceSubPlugins } from '../plugin-marketplace.js';
 import { recordRateLimitSamples, type AccountIdentity, type RateLimitSample } from '../modules/mailbox/index.js';
-import { getCredentialSlot, setCredentialSlot } from '../modules/mailbox/session-state.js';
+import { getCredentialRefusals, setCredentialRefusals } from '../modules/mailbox/session-state.js';
 import type { MemorySessionHookRegistration } from '../memory/session-hook.js';
 import { appendActiveRuntimeContext } from '../runtime-context.js';
 import { recordContextTokens, recordServedModel, recordSubagent } from '../turn-status.js';
@@ -79,6 +80,7 @@ import type {
 import { autoCommitDirtyWorktrees } from '../worktree-autosave.js';
 import { withCodexShimPath } from '../codex-shim-path.js';
 import { guardCorePaths } from '../guard-core-paths.js';
+import { shellQuote } from '../shell-quote.js';
 import { createManagedGitMaintenanceHook } from '../managed-git-guard.js';
 import { readResumedModelUsage } from './claude-cost-state.js';
 import { transcriptContainsUserText } from './claude-transcript-prompt.js';
@@ -635,6 +637,23 @@ export function createPreCompactHook(assistantName?: string): HookCallback {
 
 const ANTHROPIC_FALLBACK_RE = /^ANTHROPIC_API_KEY_(\d+)$/;
 
+/** The host's spent-account marks use the same retry and cap, so a respawn and the host agree on when a slot is back. */
+const REFUSAL_RETRY_MS = 60 * 60_000;
+const REFUSAL_MAX_MS = 7 * 24 * 60 * 60_000;
+
+/** Keys a refusal to the token, not its slot name: a token edited in `.env` reaches the next spawn under the same name. */
+function tokenFingerprint(slot: CredentialSlot): string {
+  return createHash('sha256').update(slot.value).digest('hex');
+}
+
+function usableAgainAt(failure: unknown, nowMs = Date.now()): string {
+  const resetAt = (failure as { event?: { resetAt?: unknown } } | null | undefined)?.event?.resetAt;
+  const reset = typeof resetAt === 'string' ? Date.parse(resetAt) : Number.NaN;
+  const until =
+    Number.isFinite(reset) && reset > nowMs ? Math.min(reset, nowMs + REFUSAL_MAX_MS) : nowMs + REFUSAL_RETRY_MS;
+  return new Date(until).toISOString();
+}
+
 const OAUTH_FALLBACK_RE = /^CLAUDE_CODE_OAUTH_TOKEN_(\d+)$/;
 
 // `subscription_quota_exhausted` / `subscription_access_disabled` are our own markers: a quota or access failure
@@ -830,7 +849,7 @@ export function wrapJestSerialized(command: string): string {
   const oomRead = `$(awk '/^oom_kill /{print $2}' /sys/fs/cgroup/memory.events 2>/dev/null)`;
   return [
     `__nc_oom0=${oomRead};`,
-    `flock -n -E 126 ${JEST_LOCK} bash -c ${JSON.stringify(command)};`,
+    `flock -n -E 126 ${JEST_LOCK} bash -c ${shellQuote(command)};`,
     '__nc_rc=$?;',
     `__nc_oom1=${oomRead};`,
     // `-E 126`: flock's default conflict exit (1) is also jest's ordinary failure code.
@@ -851,8 +870,8 @@ export function wrapJestSerialized(command: string): string {
  * INVARIANT: the stdin prefix is a transport detail no guard may ever see (the email gate fails closed on `<` and
  * newlines). On the Claude SDK this hook, with `closeStdin`, must be the ONLY Bash PreToolUse hook returning
  * `updatedInput`: the tier's hooks run concurrently on the same input and the last `updatedInput` to complete wins,
- * so a second emitter would race it. Codex (runPreToolUseChain) runs it without `closeStdin`, first, and applies no
- * prefix at all; that asymmetry is deliberate.
+ * so a second emitter would race it. Codex (runPreToolUseChain) runs it without `closeStdin`, after every guard, and
+ * applies no prefix at all; that asymmetry is deliberate.
  */
 export function createBashCommandRewriteHook(opts: { closeStdin?: boolean } = {}): HookCallback {
   return async (input) => {
@@ -1136,10 +1155,12 @@ type EmailGateVerdict = {
   sendParts?: string[];
   deny?: string;
   pureSend?: boolean;
+  fullSummary?: string;
+  wholeEmail?: string;
   /** The stored draft the card showed; the approval covers only that version of it. */
   draft?: unknown;
 };
-type EmailGateEvaluator = (command: string, env: { isScheduledTask: boolean }) => EmailGateVerdict;
+type EmailGateEvaluator = (command: string, env: { isScheduledTask: boolean; cwd?: string }) => EmailGateVerdict;
 /** Null when the draft is still the version the card showed, else the refusal to give the agent. */
 type DraftChangeCheck = (binding: unknown) => string | null;
 type EmailGateCore = { evaluate: EmailGateEvaluator; draftChangedSince: DraftChangeCheck | null };
@@ -1250,6 +1271,27 @@ function isWellFormedEmailVerdict(v: unknown): v is EmailGateVerdict {
   return a === 'allow' || a === 'gate';
 }
 
+/**
+ * Where the shell command runs: Codex's `workdir`, relative to the hook's cwd, else the hook's cwd. Unknown without
+ * one; this process's own cwd is not the shell's.
+ */
+function shellCwd(pre: PreToolUseHookInput): string | undefined {
+  const hookCwd = typeof pre.cwd === 'string' && path.isAbsolute(pre.cwd) ? pre.cwd : undefined;
+  const workdir = (pre.tool_input as { workdir?: unknown } | undefined)?.workdir;
+  if (typeof workdir === 'string' && workdir) {
+    if (path.isAbsolute(workdir)) return workdir;
+    return hookCwd ? path.resolve(hookCwd, workdir) : undefined;
+  }
+  return hookCwd;
+}
+
+/**
+ * The plugin adapter files every email card under this action and claims under it too. The shared claim key hashes
+ * the action, so any other value here gives one Codex email two cards.
+ */
+const EMAIL_GATE_ACTION = 'request_bash_gate';
+const HOST_REFUSED_BEFORE_CARD = 'Email send refused before any card:';
+
 export function createEmailGateHook(opts?: {
   /**
    * Join the shared one-card-per-tool-call claim. Set ONLY by the in-tree Codex chain, which knows the plugin
@@ -1269,7 +1311,7 @@ export function createEmailGateHook(opts?: {
     let verdict: EmailGateVerdict;
     if (core) {
       try {
-        const v = core.evaluate(evalCommand, { isScheduledTask });
+        const v = core.evaluate(evalCommand, { isScheduledTask, cwd: shellCwd(pre) });
         // A malformed core verdict is untrusted: without the shape check `{}` or `{action:'bogus'}` would ALLOW a
         // real send unapproved.
         verdict = isWellFormedEmailVerdict(v) ? v : evaluateEmailSendInline(evalCommand, { isScheduledTask });
@@ -1291,6 +1333,7 @@ export function createEmailGateHook(opts?: {
     const { writeMessageOut } = await import('../db/messages-out.js');
     const { getSessionRouting } = await import('../db/session-routing.js');
     const { awaitDeliveryAck } = await import('../db/delivery-acks.js');
+    const binding = await import('../db/gate-binding.js');
 
     // Share ONE card with the peer guard gating this same tool call. Opt-in (see `GateClaimApi`): never armed on the
     // Claude path, where no peer exists.
@@ -1300,25 +1343,53 @@ export function createEmailGateHook(opts?: {
     // adapter gates the raw one, so a command-keyed claim would give each its own card.
     const claimKey =
       claimApi && typeof toolUseId === 'string' && toolUseId
-        ? claimApi.gateClaimKey(toolUseId, 'request_send_gate')
+        ? claimApi.gateClaimKey(toolUseId, EMAIL_GATE_ACTION)
         : null;
+
+    // Everything but the id this hook would file. A shared claim adds the tool call: a peer's card stands for this
+    // hook's command only when it was filed for the same call.
+    const request: Record<string, unknown> = {
+      action: EMAIL_GATE_ACTION,
+      label,
+      summary,
+      ...(Array.isArray(verdict.sendParts) && verdict.sendParts.every((p) => typeof p === 'string')
+        ? { sendParts: verdict.sendParts }
+        : {}),
+      ...(verdict.pureSend === true ? { pureSend: true } : {}),
+      ...(typeof verdict.fullSummary === 'string' && verdict.fullSummary ? { fullSummary: verdict.fullSummary } : {}),
+      ...(typeof verdict.wholeEmail === 'string' && verdict.wholeEmail ? { wholeEmail: verdict.wholeEmail } : {}),
+      // The host previews a bounded head+tail and keeps the full command in the approval record.
+      command: evalCommand,
+      ...(claimKey ? { toolUseId } : {}),
+    };
+
+    const decide = (ack: Awaited<ReturnType<typeof awaitDeliveryAck>>, receipt: string) => {
+      if (!ack) {
+        return denyBash(`Email ${action} blocked: timed out waiting for approval. Do not retry — ask the user.`);
+      }
+      if (ack.status === 'delivered') {
+        if (!binding.approvalCoversRequest(ack, receipt)) {
+          return denyBash(`Email ${action} blocked: ${binding.UNBOUND_APPROVAL}`);
+        }
+        const refusal = approvedDraftRefusal(verdict, core?.draftChangedSince ?? null);
+        return refusal === null ? {} : denyBash(refusal);
+      }
+      // No person declined this one: the host refused it before any card, and its text says how to send again.
+      if (ack.error?.startsWith(HOST_REFUSED_BEFORE_CARD)) return denyBash(ack.error);
+      return denyBash(`Email ${action} blocked: ${ack.error ?? 'declined'}. Do not retry — acknowledge briefly.`);
+    };
+
     if (claimKey && claimApi) {
       const claim = claimApi.claimGateRequest(claimKey);
       if (!claim.owner && claim.requestId && !claimApi.gateRequestAlreadyDecided(claim.requestId)) {
-        // A peer staged this card: wait on ITS decision so the human answers once.
-        const peerAck = await awaitDeliveryAck(claim.requestId, 60 * 60 * 1000);
-        if (!peerAck) {
-          return denyBash(
-            `Email ${action} blocked: timed out waiting for admin approval. Do not retry — ask the user.`,
-          );
+        // The claim lives in agent-writable /tmp, so the card it names is joined only when its stored request is
+        // the one this hook would file. Anything else gets this hook's own card below.
+        const peer = binding.readStagedRequest(claim.requestId);
+        if (peer && binding.peerRequestMatches(peer, claim.requestId, request)) {
+          // A peer staged this card: wait on ITS decision so the human answers once.
+          const receipt = binding.gateRequestReceipt(peer);
+          return decide(await awaitDeliveryAck(claim.requestId, 60 * 60 * 1000), receipt);
         }
-        if (peerAck.status === 'delivered') {
-          const refusal = approvedDraftRefusal(verdict, core?.draftChangedSince ?? null);
-          return refusal === null ? {} : denyBash(refusal);
-        }
-        return denyBash(
-          `Email ${action} blocked: ${peerAck.error ?? 'admin declined'}. Do not retry — acknowledge briefly.`,
-        );
       }
       // We own the claim, or nobody published in time: stage below. Two cards beats no gate.
     }
@@ -1326,27 +1397,19 @@ export function createEmailGateHook(opts?: {
     // A throw anywhere after the claim is taken must release it, or the peer waits out the full publish window for
     // a card that will never exist.
     let requestId: string;
+    let receipt: string;
     try {
       const routing = getSessionRouting();
       requestId = `gate-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+      const filed = { action: request.action, requestId, ...request };
+      receipt = binding.gateRequestReceipt(filed);
       await writeMessageOut({
         id: requestId,
         kind: 'system',
         platform_id: routing?.platform_id ?? null,
         channel_type: routing?.channel_type ?? null,
         thread_id: routing?.thread_id ?? null,
-        content: JSON.stringify({
-          action: 'request_send_gate',
-          requestId,
-          label,
-          summary,
-          ...(Array.isArray(verdict.sendParts) && verdict.sendParts.every((p) => typeof p === 'string')
-            ? { sendParts: verdict.sendParts }
-            : {}),
-          ...(verdict.pureSend === true ? { pureSend: true } : {}),
-          // The host previews a bounded head+tail and keeps the full command in the approval record.
-          command: evalCommand,
-        }),
+        content: JSON.stringify(filed),
       });
     } catch (err) {
       if (claimKey && claimApi) claimApi.abandonGateClaim(claimKey);
@@ -1354,15 +1417,7 @@ export function createEmailGateHook(opts?: {
     }
     if (claimKey && claimApi) claimApi.publishGateClaim(claimKey, requestId);
 
-    const ack = await awaitDeliveryAck(requestId, 60 * 60 * 1000);
-    if (!ack) {
-      return denyBash(`Email ${action} blocked: timed out waiting for admin approval. Do not retry — ask the user.`);
-    }
-    if (ack.status === 'delivered') {
-      const refusal = approvedDraftRefusal(verdict, core?.draftChangedSince ?? null);
-      return refusal === null ? {} : denyBash(refusal);
-    }
-    return denyBash(`Email ${action} blocked: ${ack.error ?? 'admin declined'}. Do not retry — acknowledge briefly.`);
+    return decide(await awaitDeliveryAck(requestId, 60 * 60 * 1000), receipt);
   };
 }
 
@@ -1491,7 +1546,7 @@ export function discoverPlugins(
   };
   let entries: string[] = [];
   try {
-    entries = fs.readdirSync(pluginsRoot);
+    entries = fs.readdirSync(pluginsRoot).sort();
   } catch {
     return { plugins: [], preToolUseGuards: [] };
   }
@@ -1518,7 +1573,7 @@ export function discoverPlugins(
     }
     let subs: string[] = [];
     try {
-      subs = fs.readdirSync(repoPath);
+      subs = fs.readdirSync(repoPath).sort();
     } catch {
       continue;
     }
@@ -1539,7 +1594,7 @@ export function discoverPlugins(
       if (sub === 'deprecated') continue;
       let sub2s: string[] = [];
       try {
-        sub2s = fs.readdirSync(subPath);
+        sub2s = fs.readdirSync(subPath).sort();
       } catch {
         continue;
       }
@@ -1702,17 +1757,22 @@ function ensureOpus1mSuffix(model: string): string {
   return /^claude-(?:opus-\d+(?:-\d+)?|fable-\d+(?:-\d+)?)$/i.test(model) ? `${model}[1m]` : model;
 }
 
+/** Claude CLI's `modelUsage` keys omit `[1m]` on newer releases while older ones keep it. */
+function normalizeUsageModelKey(model: string): string {
+  return model.replace(/\[1m\]$/i, '').toLowerCase();
+}
+
 /**
  * The concrete id a bare alias runs as, which is what `modelUsage` is keyed by: a bare alias compared against those
- * keys matches nothing, recording NULL effort. `ensureOpus1mSuffix` is reapplied because the keys carry the suffix.
- * An alias with no env answer is returned unchanged and simply won't match (under-claims, never guesses).
+ * keys matches nothing, recording NULL effort. An alias with no env answer is returned unchanged and simply won't
+ * match (under-claims, never guesses).
  */
 function canonicalUsageModel(model: string | undefined, env: Record<string, string | undefined>): string | undefined {
   if (!model) return model;
   const key = CLAUDE_FAMILY_ALIAS_ENV[model.toLowerCase()];
   if (!key) return model; // already a concrete id
   const resolved = env[key];
-  return resolved ? ensureOpus1mSuffix(resolved) : model;
+  return resolved || model;
 }
 
 /**
@@ -1773,8 +1833,8 @@ export class ClaudeProvider implements AgentProvider {
   private readonly stickyConfig: z.infer<typeof claudeConfigSchema>;
 
   /**
-   * API-key fallbacks (ANTHROPIC_API_KEY_N, sorted by N). Populated only under a non-Anthropic routing proxy
-   * (ANTHROPIC_BASE_URL); under OneCLI the proxy picks the key and this stays empty.
+   * API-key fallbacks (ANTHROPIC_API_KEY_N, sorted by N). The host forwards them only to a wiki maintenance
+   * container with no OAuth token; everywhere else this stays empty.
    */
   private fallbackKeys: Array<{ name: string; value: string }>;
   private nextFallback = 0;
@@ -1791,8 +1851,7 @@ export class ClaudeProvider implements AgentProvider {
   /** Names of slots the API refused. Env is fixed for the container's life, so a refused token stays refused. */
   private readonly rejectedOauthSlots = new Set<string>();
   private attemptActed = false;
-  /** The slot rotated onto and not yet proven: saved only once it serves a turn, so a respawn never resumes a dead one. */
-  private unprovenOauthSlot: string | undefined;
+  private refusedUntil = new Map<string, string>();
   private memorySessionHook?: MemorySessionHookRegistration;
 
   constructor(options: ProviderOptions = {}) {
@@ -1839,51 +1898,32 @@ export class ClaudeProvider implements AgentProvider {
   }
 
   /**
-   * Restores the ring position that last served a turn in this session, so a respawn doesn't burn a rejected turn on
-   * the primary. Position only; the token value comes from env. A slot the host marked spent is never restored: the
-   * container starts on the first slot not marked instead.
+   * Slot order is the operator's priority; plan utilization never reorders the ring.
    *
-   * Never called from the constructor or `query()`: `getCredentialSlot` opens the outbound session DB directly, so a
-   * provider built in a unit test would create a session DB at the production path. The runner entrypoint calls it
-   * once, after the mailbox has started. Best-effort: a read failure is logged and ignored. Plan utilization never
-   * reorders the ring; slot order is the operator's priority.
+   * Never called from the constructor or `query()`: session state lives in the outbound session DB, so a provider
+   * built in a unit test would create a session DB at the production path. The runner entrypoint calls it once,
+   * after the mailbox has started. Best-effort: a read failure is logged and ignored.
    */
   restorePersistedCredentialSlot(): void {
-    let persisted: string | undefined;
+    const now = Date.now();
+    let stored: Record<string, string> = {};
     try {
-      persisted = getCredentialSlot('claude');
+      stored = getCredentialRefusals('claude');
     } catch (err) {
-      log(`Could not read persisted credential slot: ${err instanceof Error ? err.message : String(err)}`);
+      log(`Could not read persisted credential refusals: ${err instanceof Error ? err.message : String(err)}`);
     }
+    this.refusedUntil = new Map(Object.entries(stored).filter(([, until]) => Date.parse(until) > now));
+    if (this.refusedUntil.size < Object.keys(stored).length) this.persistRefusals();
+
     const spent = new Set((process.env.CLAUDE_SPENT_SLOTS ?? '').split(',').filter(Boolean));
-
-    if (persisted && !spent.has(persisted)) {
-      const ringIndex = this.oauthRing.findIndex((entry) => entry.name === persisted);
-      if (ringIndex !== -1) {
-        this.oauthRingPos = ringIndex;
-        const active = this.oauthRing[ringIndex];
-        this.mirrorActiveCredential('CLAUDE_CODE_OAUTH_TOKEN', active.value);
-        log(
-          `Resumed credential slot ${active.name} (ring ${ringIndex + 1}/${this.oauthRing.length}) from session state`,
-        );
-        return;
-      }
-      // Deliberately no ANTHROPIC_API_KEY_N branch: that pool is forward-only (`nextFallback` never wraps), so a
-      // restored position could only advance past the end and the primary would never be eligible again. A respawn
-      // is that pool's only reset, so it is never persisted.
-      log(`Persisted credential slot "${persisted}" is not in the current pool — ignoring it`);
-    }
-
-    const start = this.oauthRing.findIndex((entry) => !spent.has(entry.name));
-    if (start === -1) return;
+    const firstSlot = (skip: (slot: CredentialSlot) => boolean) => this.oauthRing.findIndex((slot) => !skip(slot));
+    let start = firstSlot((slot) => spent.has(slot.name) || this.refusedUntil.has(tokenFingerprint(slot)));
+    if (start === -1) start = firstSlot((slot) => spent.has(slot.name));
+    if (start <= 0) return;
+    this.oauthRingPos = start;
     const active = this.oauthRing[start];
-    if (start > 0) {
-      this.oauthRingPos = start;
-      this.mirrorActiveCredential('CLAUDE_CODE_OAUTH_TOKEN', active.value);
-      log(`Starting on credential slot ${active.name}: the host marked the slots before it spent`);
-    }
-    // Saved once it serves, so a respawn after the host forgets its marks does not restore a spent slot.
-    if (start > 0 || (persisted && spent.has(persisted))) this.unprovenOauthSlot = active.name;
+    this.mirrorActiveCredential('CLAUDE_CODE_OAUTH_TOKEN', active.value);
+    log(`Starting on credential slot ${active.name}: the slots before it are marked spent or still refused`);
   }
 
   /**
@@ -1899,11 +1939,15 @@ export class ClaudeProvider implements AgentProvider {
   }
 
   /** Best-effort persist; never throws — a respawn just re-derives via rotation. */
-  private persistCredentialSlot(slotName: string): void {
+  private persistRefusals(): void {
+    const now = Date.now();
     try {
-      setCredentialSlot('claude', slotName);
+      setCredentialRefusals(
+        'claude',
+        Object.fromEntries([...this.refusedUntil].filter(([, until]) => Date.parse(until) > now)),
+      );
     } catch (err) {
-      log(`Failed to persist credential slot: ${err instanceof Error ? err.message : String(err)}`);
+      log(`Failed to persist credential refusals: ${err instanceof Error ? err.message : String(err)}`);
     }
   }
 
@@ -1956,8 +2000,13 @@ export class ClaudeProvider implements AgentProvider {
     return !this.env.ANTHROPIC_API_KEY && Boolean(this.env.CLAUDE_CODE_OAUTH_TOKEN);
   }
 
-  rotateApiKey(): { rotated: boolean; slot?: string; position?: number; ringSize?: number } {
+  rotateApiKey(failure?: unknown): { rotated: boolean; slot?: string; position?: number; ringSize?: number } {
     if (this.usingOauth()) {
+      const refused = this.oauthRing[this.oauthRingPos];
+      if (refused && !this.isTransientOverload(failure)) {
+        this.refusedUntil.set(tokenFingerprint(refused), usableAgainAt(failure));
+        this.persistRefusals();
+      }
       // Circular, giving up only once every OTHER credential was tried this cycle, so a healed primary is reachable
       // again on a later turn.
       const landing = this.nextOauthSlot();
@@ -1970,18 +2019,17 @@ export class ClaudeProvider implements AgentProvider {
         `Rotated CLAUDE_CODE_OAUTH_TOKEN → ${next.name} ` +
           `(ring ${this.oauthRingPos + 1}/${this.oauthRing.length}, cycle ${this.oauthRotationsThisCycle}/${this.oauthRing.length - 1})`,
       );
-      this.unprovenOauthSlot = next.name;
       return { rotated: true, slot: next.name, position: this.oauthRingPos + 1, ringSize: this.oauthRing.length };
     }
     if (this.nextFallback >= this.fallbackKeys.length) return { rotated: false };
     const next = this.fallbackKeys[this.nextFallback++];
     if (this.env.ANTHROPIC_API_KEY === next.value) {
       // The base key already equals this fallback: skip to the next.
-      return this.rotateApiKey();
+      return this.rotateApiKey(failure);
     }
     this.mirrorActiveCredential('ANTHROPIC_API_KEY', next.value);
     log(`Rotated ANTHROPIC_API_KEY → ${next.name} (${this.nextFallback}/${this.fallbackKeys.length})`);
-    // Never persisted: see restorePersistedCredentialSlot on the forward-only pool.
+    // Never persisted: this pool is forward-only (`nextFallback` never wraps), so a respawn is its only reset.
     return { rotated: true, slot: next.name, position: this.nextFallback + 1, ringSize: this.fallbackKeys.length + 1 };
   }
 
@@ -1994,7 +2042,7 @@ export class ClaudeProvider implements AgentProvider {
     if (event.window !== 'five_hour' && event.window !== 'seven_day') return null;
     return {
       slot: active.name,
-      fingerprint: createHash('sha256').update(active.value).digest('hex'),
+      fingerprint: tokenFingerprint(active),
       resetAt: typeof event.resetAt === 'string' ? event.resetAt : null,
     };
   }
@@ -2027,10 +2075,10 @@ export class ClaudeProvider implements AgentProvider {
     return this.rejectedOauthSlots.size < this.oauthRing.length;
   }
 
-  private saveProvenOauthSlot(): void {
-    if (!this.unprovenOauthSlot) return;
-    this.persistCredentialSlot(this.unprovenOauthSlot);
-    this.unprovenOauthSlot = undefined;
+  private clearServingSlotRefusal(): void {
+    const active = this.oauthRing[this.oauthRingPos];
+    if (!active || !this.usingOauth() || !this.refusedUntil.delete(tokenFingerprint(active))) return;
+    this.persistRefusals();
   }
 
   /**
@@ -2079,7 +2127,7 @@ export class ClaudeProvider implements AgentProvider {
   query(input: QueryInput): AgentQuery {
     if (!this.memorySessionHook) throw new Error('Claude memory session hook was not registered');
     const recordCredentialRejection = () => this.recordCredentialRejection();
-    const saveProvenOauthSlot = () => this.saveProvenOauthSlot();
+    const clearServingSlotRefusal = () => this.clearServingSlotRefusal();
     this.attemptActed = false;
     const markAttemptActed = () => {
       this.attemptActed = true;
@@ -2228,7 +2276,7 @@ export class ClaudeProvider implements AgentProvider {
             { matcher: TASK_LIST_TOOL_NAME, hooks: [createSubagentTaskListDenyHook()] },
           ],
           PostToolUse: [
-            { hooks: [postToolUseHook] },
+            { hooks: [postToolUseHook, createApprovedRunHintHook('PostToolUse')] },
             // A sync subagent's quota exhaustion arrives only as a tool_result inside this turn, so this hook is the
             // only place to see it (async ones land on task_notification in translateEvents).
             {
@@ -2243,7 +2291,7 @@ export class ClaudeProvider implements AgentProvider {
               ],
             },
           ],
-          PostToolUseFailure: [{ hooks: [postToolUseHook] }],
+          PostToolUseFailure: [{ hooks: [postToolUseHook, createApprovedRunHintHook('PostToolUseFailure')] }],
           PreCompact: [{ hooks: [createPreCompactHook(this.assistantName)] }],
         },
       },
@@ -2389,7 +2437,12 @@ export class ClaudeProvider implements AgentProvider {
                 classification: CREDENTIAL_REJECTED,
               });
             }
-            if (m.is_error !== true) saveProvenOauthSlot();
+            if (m.is_error !== true) clearServingSlotRefusal();
+            const answeredPrompts = stream.answer([
+              ...(m.user_message_uuids ?? []),
+              ...(m.user_message_uuid ? [m.user_message_uuid] : []),
+            ]);
+            turnActive = sessionStateSeen ? stream.outstanding.size > 0 : false;
             const effortHeldAllTurn = effortTransitionsThisTurn === 0;
             // Cleared BEFORE the yield: poll-loop applies settings while the generator is suspended there, so a later
             // reset would wipe transitions belonging to the NEXT turn.
@@ -2399,13 +2452,11 @@ export class ClaudeProvider implements AgentProvider {
               text,
               isError: m.is_error === true,
               // Cleared from the outstanding set before the yield, so hasQueuedWork is truthful at this result.
-              answeredPrompts: stream.answer([
-                ...(m.user_message_uuids ?? []),
-                ...(m.user_message_uuid ? [m.user_message_uuid] : []),
-              ]),
+              answeredPrompts,
               // Only the `activeModel` entry gets effort; see providers/turn-effort.ts.
               usage: attachTurnEffort(extractUsage(m), {
                 model: activeUsageModel,
+                normalizeModel: normalizeUsageModelKey,
                 // Unequal means the effort moved mid-turn, so neither half describes the aggregate: NULL both.
                 effective: effortHeldAllTurn ? activeEffort : null,
                 requested: effortHeldAllTurn ? activeRequestedEffort : null,
@@ -2524,6 +2575,7 @@ export class ClaudeProvider implements AgentProvider {
             sessionStateSeen = true;
             if ((message as { state?: string }).state === 'idle') {
               const unansweredPrompts = stream.settle();
+              if (stream.outstanding.size === 0) turnActive = false;
               if (unansweredPrompts.length > 0) yield { type: 'settled', unansweredPrompts };
               // Report the background level HERE, not at the membership change: the CLI withholds idle while
               // background agents run (CLI 2.1.272), so `live: 0` at idle confirms no follow-up turn is coming.
@@ -2535,6 +2587,7 @@ export class ClaudeProvider implements AgentProvider {
               yield { type: 'background_work', live: liveBackgroundTasks.size };
             }
           } else if (message.type === 'assistant') {
+            turnActive = true;
             const blocks = (message as { message?: { content?: unknown } }).message?.content;
             // A subagent's assistant messages ride this stream too; only the parent speaks to people.
             const topLevel = (message as { parent_tool_use_id?: string | null }).parent_tool_use_id == null;
@@ -2607,18 +2660,20 @@ export class ClaudeProvider implements AgentProvider {
     // Haiku 4.5 turn ("high configured, none sent") apart from one never configured.
     let activeEffort = effort;
     let activeRequestedEffort = requestedEffort;
-    // How many times the effort MOVED during the current turn; any movement makes that turn's usage unattributable
-    // (NULL). The SDK merges a follow-up pushed mid-turn into that turn's single `result`, and comparing endpoints
-    // misses high → low → high. Cleared only at `result`: whether a push starts or merges into a turn is unknowable
-    // at push time. A change BETWEEN turns therefore also NULLs the next turn; declining to answer is safe, a
-    // confidently wrong effort is not.
+    // How many times the effort MOVED while a turn was active; any mid-turn movement makes that turn's aggregate
+    // usage unattributable (NULL). An idle-boundary change completes its awaited applyFlagSettings round-trip before
+    // the next push() opens the turn, so it attributes cleanly to the new effort.
+    let turnActive = true;
     let effortTransitionsThisTurn = 0;
     // Separate from activeModel, which must stay in the form setModel/clampEffortForModel expect; attribution can only
     // compare canonical ids (see canonicalUsageModel).
     let activeUsageModel = canonicalUsageModel(model, perQueryEnv);
 
     return {
-      push: (msg) => stream.push(msg),
+      push: (msg) => {
+        turnActive = true;
+        return stream.push(msg);
+      },
       initialPromptId,
       // Holds the turn level while a prompt is unanswered, until its echo or the CLI's idle; there is no runner-side
       // timer, and the 30-minute ceiling stays the bound.
@@ -2706,8 +2761,11 @@ export class ClaudeProvider implements AgentProvider {
         if (s.ultracode !== undefined) settings.ultracode = s.ultracode;
         await sdkResult.applyFlagSettings(settings);
         // Only AFTER the control request lands, so a throw leaves the trackers describing what is really in effect.
-        // Counted only when the value MOVES: model-only changes call this too.
-        if (clamped !== activeEffort || requested !== activeRequestedEffort) effortTransitionsThisTurn++;
+        // Counted only when a turn is in flight and the value MOVES; an idle-boundary change finishes before push().
+        const turnInFlight = turnActive || (sessionStateSeen && (backgroundHold || stream.outstanding.size > 0));
+        if (turnInFlight && (clamped !== activeEffort || requested !== activeRequestedEffort)) {
+          effortTransitionsThisTurn++;
+        }
         activeEffort = clamped;
         activeRequestedEffort = requested;
         log(

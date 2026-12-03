@@ -1,13 +1,13 @@
 /**
  * Container-owned `session_state` keys other than the continuation record
  * (which lives in ops/continuation.ts): raw continuation presence and
- * force-clear, the done proposal, the worktree in-flight record and the task list.
+ * force-clear, the worktree in-flight record and the task list.
  */
 import type Database from 'better-sqlite3';
 
 /**
  * Deliberately NOT `readWorkContinuation`: a row that is present but
- * unparseable must not read as cleared to the thread-close path.
+ * unparseable must not read as cleared.
  */
 export interface ContinuationPresence {
   key: string;
@@ -44,34 +44,6 @@ export function clearWorkContinuation(outboundRw: Database.Database): Continuati
     outboundRw.prepare("DELETE FROM session_state WHERE key = 'pending_next'").run();
   })();
   return held;
-}
-
-export const CLOSE_REASON_MAX_CHARS = 500;
-
-export interface DoneProposal {
-  reason: string;
-  proposed_at: string;
-}
-
-/**
- * Validated as the container validates on write; anything unparseable is
- * absent. The ONLY way a proposal enters the host, so a one-confirmation close
- * always needs an agent that actually said it is finished.
- */
-export function readDoneProposal(outbound: Database.Database): DoneProposal | null {
-  try {
-    const row = outbound.prepare("SELECT value FROM session_state WHERE key = 'done_proposal'").get() as
-      | { value: string }
-      | undefined;
-    if (!row) return null;
-    const parsed = JSON.parse(row.value) as Partial<DoneProposal>;
-    if (typeof parsed.reason !== 'string' || parsed.reason.trim() === '') return null;
-    if (parsed.reason.length > CLOSE_REASON_MAX_CHARS) return null;
-    if (typeof parsed.proposed_at !== 'string' || Number.isNaN(Date.parse(parsed.proposed_at))) return null;
-    return { reason: parsed.reason.trim(), proposed_at: parsed.proposed_at };
-  } catch {
-    return null;
-  }
 }
 
 /** Written by the runner at each turn end (container/agent-runner/src/worktree-in-flight.ts). */
@@ -254,4 +226,31 @@ export function readTaskListInFlight(outbound: Database.Database): TaskListInFli
     else unfinished.push({ text: line, status: status === 'pending' || status === 'in_progress' ? status : 'open' });
   }
   return { at: open.touchedAt, title: recordedItemText(open.record.title), unfinished, waiting };
+}
+
+/**
+ * An outbound watermark the runner recorded: `stopped_through_seq`, the last stop's; `provider_failed_through_seq`,
+ * the last provider failure's. Null when never recorded.
+ */
+export type StateSeqKey = 'stopped_through_seq' | 'provider_failed_through_seq';
+
+export function readStateSeq(outbound: Database.Database, key: StateSeqKey): number | null {
+  const row = outbound.prepare('SELECT value FROM session_state WHERE key = ?').get(key) as
+    | { value: string }
+    | undefined;
+  const seq = row ? Number(row.value) : NaN;
+  return Number.isSafeInteger(seq) ? seq : null;
+}
+
+/** The highest outbound seq written so far, or null when nothing has been. */
+export function readMaxOutboundSeq(outbound: Database.Database): number | null {
+  const row = outbound.prepare('SELECT MAX(seq) AS seq FROM messages_out').get() as { seq: number | null } | undefined;
+  return row?.seq ?? null;
+}
+
+export function readOutboundSeq(outbound: Database.Database, messageId: string): number | null {
+  const row = outbound.prepare('SELECT seq FROM messages_out WHERE id = ?').get(messageId) as
+    | { seq: number | null }
+    | undefined;
+  return row?.seq ?? null;
 }

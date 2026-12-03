@@ -7,6 +7,8 @@
 import { spawnSync } from 'child_process';
 import fs from 'fs';
 
+import { shellQuote } from './shell-quote.js';
+
 export const CHURN_GATE_SCRIPT_PATHS = [
   '/home/node/.claude/skills/pr-review-loop/scripts/codex-review.sh',
   '/app/skills/pr-review-loop/scripts/codex-review.sh',
@@ -73,11 +75,6 @@ function defaultRun(
     stderr: res.stderr ?? '',
     error: res.error ?? undefined,
   };
-}
-
-/** Git allows `&` and backticks in branch names, and the override command is meant to be executed. */
-function shellQuote(value: string): string {
-  return `'${value.replace(/'/g, `'\\''`)}'`;
 }
 
 function refusalMessage(

@@ -121,3 +121,53 @@ describe('startTypingRefresh — instance forwarding', () => {
     }
   });
 });
+
+describe('ending typing on the platform', () => {
+  type Ended = { channelType: string; platformId: string; threadId: string | null; instance?: string };
+
+  function captureEnds() {
+    const ended: Ended[] = [];
+    setTypingAdapter({
+      async setTyping() {},
+      async clearTyping(channelType, platformId, threadId, instance) {
+        ended.push({ channelType, platformId, threadId, instance });
+      },
+    });
+    return ended;
+  }
+
+  const thread = { channelType: 'slack', platformId: 'slack:C1', threadId: 'slack:C1:1.1', instance: 'slack-tester' };
+
+  it('ends it once when the agent goes idle, so a platform working state does not outlive the work', async () => {
+    const ended = captureEnds();
+    startTypingRefresh('sess-1', 'ag-1', thread.channelType, thread.platformId, thread.threadId, thread.instance);
+
+    await vi.advanceTimersByTimeAsync(12_000);
+    expect(ended).toEqual([]);
+    // No heartbeat file: past the 15s grace the next tick finds the agent idle.
+    await vi.advanceTimersByTimeAsync(8_000);
+    expect(ended).toEqual([thread]);
+    await vi.advanceTimersByTimeAsync(8_000);
+    expect(ended).toHaveLength(1);
+  });
+
+  it('ends it when the refresh is stopped', async () => {
+    const ended = captureEnds();
+    startTypingRefresh('sess-1', 'ag-1', thread.channelType, thread.platformId, thread.threadId, thread.instance);
+    stopTypingRefresh('sess-1');
+    await vi.advanceTimersByTimeAsync(0);
+    expect(ended).toEqual([thread]);
+  });
+
+  it('ends it at the old address when the session moves to another, and not when it stays', async () => {
+    const ended = captureEnds();
+    startTypingRefresh('sess-1', 'ag-1', thread.channelType, thread.platformId, thread.threadId, thread.instance);
+    startTypingRefresh('sess-1', 'ag-1', thread.channelType, thread.platformId, thread.threadId, thread.instance);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(ended).toEqual([]);
+
+    startTypingRefresh('sess-1', 'ag-1', 'slack', 'slack:C2', 'slack:C2:2.2', 'slack-tester');
+    await vi.advanceTimersByTimeAsync(0);
+    expect(ended).toEqual([thread]);
+  });
+});

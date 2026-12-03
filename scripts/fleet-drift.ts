@@ -18,7 +18,9 @@ import Database from 'better-sqlite3';
 
 import { DATA_DIR, REPO_ROOT } from '../src/config.js';
 import { flattenClaudeMd } from '../src/agents-md-flatten.js';
+import { compareVersions, readArg } from '../src/container-updates.js';
 import { parseLogStamp } from '../src/log.js';
+import { resolveInboundDbPath } from '../src/modules/mailbox/host-inbound.js';
 
 export interface BandResult {
   breach: boolean;
@@ -134,8 +136,7 @@ export function computeSeriesStats(rowsDescBySeq: TaskRow[]): Map<string, Series
 
 // eslint-disable-next-line no-control-regex -- deliberately matches the ANSI CSI escape byte to strip src/log.ts's color codes
 const ANSI_RE = /\x1b\[[0-9;]*m/g;
-const ERROR_LINE_RE =
-  /^\[(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}\.\d{3})([+-]\d{2}:\d{2})?\] ERROR\b/;
+const ERROR_LINE_RE = /^\[(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}\.\d{3})([+-]\d{2}:\d{2})?\] ERROR\b/;
 // An offset-less legacy line's true instant is unrecoverable, so its window membership is best-effort.
 export function countRecentErrorLines(content: string, nowMs: number, windowMs = 24 * 60 * 60 * 1000): number {
   let count = 0;
@@ -189,7 +190,7 @@ function readPauseState(p: string): PauseState {
   }
 }
 
-function collectScheduledTaskHealth(dataDir: string): { pausedSeriesKeys: string[]; failedStreakMax: number } {
+export function collectScheduledTaskHealth(dataDir: string): { pausedSeriesKeys: string[]; failedStreakMax: number } {
   const sessionsRoot = path.join(dataDir, 'v2-sessions');
   const pausedSeriesKeys: string[] = [];
   let failedStreakMax = 0;
@@ -200,7 +201,8 @@ function collectScheduledTaskHealth(dataDir: string): { pausedSeriesKeys: string
     const groupPath = path.join(sessionsRoot, groupDir);
     if (!fs.statSync(groupPath).isDirectory()) continue;
     for (const sessDir of fs.readdirSync(groupPath)) {
-      const inboundPath = path.join(groupPath, sessDir, 'inbound.db');
+      if (!sessDir.startsWith('sess-')) continue;
+      const inboundPath = resolveInboundDbPath(path.join(groupPath, sessDir));
       if (!fs.existsSync(inboundPath)) continue;
 
       const db = new Database(inboundPath, { readonly: true });
@@ -755,6 +757,35 @@ export function checkHostGlobalInstructions(home: string): Breach[] {
   return breaches;
 }
 
+/**
+ * No update flow covers host tools, so host `snow` is held to the image's pin, which the weekly audit moves. Snowflake
+ * flags accounts whose clients are outdated. `~/.local/bin` comes first because interactive shells search it first and
+ * this timer's PATH lacks it.
+ */
+export function checkHostSnow(dockerfilePath: string, home: string, searchPath: string): Breach[] {
+  const bin = [path.join(home, '.local', 'bin'), ...searchPath.split(path.delimiter).filter(Boolean)]
+    .map((dir) => path.join(dir, 'snow'))
+    .find((candidate) => fs.existsSync(candidate));
+  if (!bin) return [];
+
+  const breach = (ruleDescription: string): Breach[] => [{ metric: 'hostSnowVersion', ruleDescription }];
+  const pin = readArg(fs.readFileSync(dockerfilePath, 'utf-8'), 'SNOWFLAKE_CLI_VERSION');
+  if (!pin) return breach(`no SNOWFLAKE_CLI_VERSION in ${dockerfilePath} to compare ${bin} with`);
+  let output: string;
+  try {
+    output = execFileSync(bin, ['--version'], { encoding: 'utf-8', timeout: 60_000 });
+  } catch (err) {
+    return breach(`${bin} --version failed: ${err instanceof Error ? err.message : String(err)}`);
+  }
+  const version = /\d+\.\S+/.exec(output)?.[0];
+  if (!version) return breach(`no version in ${bin} --version: ${JSON.stringify(output)}`);
+  if (compareVersions(version, pin) >= 0) return [];
+  return breach(
+    `${bin} is ${version}, older than the image's ${pin}. ` +
+      `Upgrade that install (with pipx: pipx install --force snowflake-cli==${pin})`,
+  );
+}
+
 function fetchOpenFleetDriftTitles(): string[] {
   const out = execFileSync(
     'gh',
@@ -856,23 +887,24 @@ function main(): number {
       );
     }
 
-    // A static tree check with no history: runs (and can file) even during warm-up.
-    const instructionStackBreaches = [
+    // Static checks with no history: run (and can file) even during warm-up.
+    const staticBreaches = [
       ...detectInstructionStackBreaches(
         path.join(REPO_ROOT, 'container', 'CLAUDE.md'),
         path.join(REPO_ROOT, 'groups'),
         path.join(REPO_ROOT, 'CLAUDE.md'),
       ),
       ...checkHostGlobalInstructions(os.homedir()),
+      ...checkHostSnow(path.join(REPO_ROOT, 'container', 'Dockerfile'), os.homedir(), process.env.PATH ?? ''),
     ];
 
     if (isWarmingUp(priorMetrics.length)) {
       console.log(`fleet-drift: warming up (${priorMetrics.length}/7 runs of history)`);
-      logAndFileBreaches(instructionStackBreaches, dryRun);
+      logAndFileBreaches(staticBreaches, dryRun);
       return 0;
     }
 
-    const breaches = [...detectBreaches(metrics, priorMetrics), ...instructionStackBreaches];
+    const breaches = [...detectBreaches(metrics, priorMetrics), ...staticBreaches];
     const status = breaches.length > 0 ? 'breach' : 'ok';
     console.log(`fleet-drift: ${status} metrics=${JSON.stringify(metrics)}`);
     logAndFileBreaches(breaches, dryRun);

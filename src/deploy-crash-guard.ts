@@ -23,6 +23,10 @@ const DEFAULT_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), 
 interface RollbackManifest {
   commit: string;
   imageBase: string;
+  /** Exact image reference deploy rebuilt and snapshotted (falls back to `<imageBase>:latest` for older manifests). */
+  imageRef?: string;
+  /** Distinct backup tag deploy snapshotted the prior image under (falls back to `<imageBase>:pre-deploy`). */
+  imageBackupRef?: string;
   timestamp: string;
   /** `node --version` at deploy time; the node_modules snapshot is ABI-tied to it. */
   node?: string;
@@ -173,14 +177,18 @@ export function performRollback(
     }
   }
   if (manifest.imageBase) {
-    try {
-      deps.execFile('docker', ['inspect', `${manifest.imageBase}:pre-deploy`], { cwd: root });
-      deps.execFile('docker', ['tag', `${manifest.imageBase}:pre-deploy`, `${manifest.imageBase}:latest`], {
-        cwd: root,
-      });
-      restored.push('image');
-    } catch {
-      // No pre-deploy tag (deploy didn't rebuild the image) — nothing to undo.
+    const backupRef = manifest.imageBackupRef || `${manifest.imageBase}:pre-deploy`;
+    const restoreRef = manifest.imageRef || `${manifest.imageBase}:latest`;
+    if (backupRef !== restoreRef) {
+      try {
+        deps.execFile('docker', ['inspect', backupRef], { cwd: root });
+        deps.execFile('docker', ['tag', backupRef, restoreRef], {
+          cwd: root,
+        });
+        restored.push('image');
+      } catch {
+        // No pre-deploy tag (deploy didn't rebuild the image) — nothing to undo.
+      }
     }
   }
   // `failed`, not a new status: an older restored announcer understands only ok/failed.

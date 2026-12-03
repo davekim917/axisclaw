@@ -46,7 +46,6 @@ import {
   hasChatOutboundAfter,
   maxOutboundSeq,
   claimPrimaryRetryRequest,
-  clearDoneProposal,
   clearPrimaryRetryRequest,
   clearStickyEffort,
   clearStickyModel,
@@ -55,7 +54,7 @@ import {
   getActiveRepositoryMountBarrier,
   getSessionSpawnTaskId,
   getStickyEffort,
-  getStickyFast,
+  getStickySpeedTier,
   getStickyModel,
   getStickyUltracode,
   getWorkContinuation,
@@ -74,7 +73,7 @@ import {
   markProviderQueryEvent,
   resetProviderQueryEvent,
   setStickyEffort,
-  setStickyFast,
+  setStickySpeedTier,
   setStickyModel,
   setStickyUltracode,
   shouldPostInfraWarning,
@@ -93,24 +92,34 @@ import {
   nativeSlashCommandPrompt,
   isClearCommand,
   isRunnerCommand,
+  isStopCommand,
   stripInternalTags,
   type RoutingContext,
 } from './formatter.js';
 import { isUploadTraceCommand, uploadTrace } from './upload-trace.js';
-import type {
-  AgentProvider,
-  AgentQuery,
-  ProviderEvent,
-  ProviderExchange,
-  PromptAttachment,
+import { splitAtStop, stopWork } from './stop-work.js';
+import {
+  ProviderRequestRejectedError,
+  type AgentProvider,
+  type AgentQuery,
+  type CodexSpeedTier,
+  type ProviderEvent,
+  type ProviderExchange,
+  type PromptAttachment,
 } from './providers/types.js';
 import { autoCommitDirtyWorktrees, type AutoSaveResult } from './worktree-autosave.js';
 import { recordWorktreeInFlight, snapshotWorktrees, type WorktreeBaseline } from './worktree-in-flight.js';
-import { isAdmissibleTrigger, pollableRows, retainCompleteRecallPairs } from './pending-batch.js';
+import {
+  isAdmissibleTrigger,
+  isProviderFallbackReturnNotice,
+  pollableRows,
+  retainCompleteRecallPairs,
+} from './pending-batch.js';
 import { buildSessionRecap, wrapRecap } from './session-recap.js';
 import { confirmProviderTurn, markProviderTurnUnconfirmed } from './provider-turn-completed.js';
 import { ensureFreshContextBootstrap } from './memory/bootstrap.js';
 import { isFreshContextTaskBatch, sessionHasOpenWork, startsFreshFire } from './fresh-context-task.js';
+import { rowsForNewQuery, rowsForQuery, waitsForOtherQuery } from './query-mode.js';
 import { loadTaskListState, markTaskListStale, taskListEnabled, taskListReminder } from './task-list.js';
 import { providerContract } from './providers/contract.js';
 
@@ -200,7 +209,7 @@ async function rotateOffCredential(
 ): Promise<ReturnType<NonNullable<AgentProvider['rotateApiKey']>> | undefined> {
   const spent = provider.spentCredential?.(failure);
   if (spent) await handleEvent({ type: 'claude_account_exhausted', ...spent }, routing);
-  const next = provider.rotateApiKey?.();
+  const next = provider.rotateApiKey?.(failure);
   if (next?.rotated && next.position !== undefined && next.ringSize !== undefined) {
     const reason = (failure instanceof ProviderEventError && failure.classification) || 'retryable error';
     const label = `${providerName.charAt(0).toUpperCase()}${providerName.slice(1)}`;
@@ -258,6 +267,17 @@ function errorText(err: unknown): string {
 
 function generateId(): string {
   return `msg-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+}
+
+async function postProviderError(routing: RoutingContext, text: string): Promise<void> {
+  await writeMessageOut({
+    id: generateId(),
+    kind: 'chat',
+    platform_id: routing.platformId,
+    channel_type: routing.channelType,
+    thread_id: routing.threadId,
+    content: JSON.stringify({ text }),
+  });
 }
 
 type ProviderErrorEvent = Extract<ProviderEvent, { type: 'error' }>;
@@ -371,6 +391,25 @@ async function reportProviderUnavailable(
   }
 }
 
+/** The host holds the login and its fix, so it pages the owner; the turn still fails over or shows its error. */
+async function reportProviderLoginRefused(message: string): Promise<void> {
+  let provider: string;
+  try {
+    provider = getConfig().provider;
+  } catch {
+    return;
+  }
+  try {
+    await writeMessageOut({
+      id: generateId(),
+      kind: 'system',
+      content: JSON.stringify({ action: 'provider_login_refused', provider, message: message.slice(0, 500) }),
+    });
+  } catch (err) {
+    log(`Failed to report the refused login: ${errorText(err)}`);
+  }
+}
+
 const FILE_EVENT_MAX_BYTES = 50 * 1024 * 1024;
 const FILE_EVENT_ALLOWED_PREFIXES = [
   '/home/node/.codex/generated_images',
@@ -430,6 +469,8 @@ export interface PollLoopConfig {
   worktreeBaseline?: WorktreeBaseline | null;
   /** The caller already made this container's first poll, so `on_wake` rows written since belong to a replacement. */
   firstPollDone?: boolean;
+  /** Idle `provider_fallback_return` notices captured on the caller's first poll (e.g. early task gate). */
+  carriedProviderReturnRows?: MessageInRow[];
 }
 
 async function checkpointTurnEnd(
@@ -497,7 +538,8 @@ export async function runPollLoop(config: PollLoopConfig): Promise<void> {
   clearStaleProcessingAcks();
 
   // Before the first turn, so nothing this container writes can land in the baseline.
-  const worktreeBaseline = config.recordWorktreeInFlight
+  // A stop re-takes it: work committed before the stop is not this container's to resume.
+  let worktreeBaseline = config.recordWorktreeInFlight
     ? null
     : config.worktreeBaseline !== undefined
       ? config.worktreeBaseline
@@ -506,14 +548,43 @@ export async function runPollLoop(config: PollLoopConfig): Promise<void> {
 
   let pollCount = 0;
   let isFirstPoll = config.firstPollDone !== true;
+  // Carry an idle provider-return notice observed on this fresh container's first poll (or handed off from the early
+  // task gate) if no primary turn has confirmed it yet, without reopening on_wake on later polls.
+  let carriedProviderReturnRows: MessageInRow[] =
+    config.providerFallbackActive === true ? [] : [...(config.carriedProviderReturnRows ?? [])];
+  const confirmedReturnNoticeIds = new Set<string>();
+  const recordConfirmedReturnNotices = (ids?: string[]): void => {
+    if (!ids?.length) return;
+    for (const id of ids) confirmedReturnNoticeIds.add(id);
+    carriedProviderReturnRows = carriedProviderReturnRows.filter((row) => !confirmedReturnNoticeIds.has(row.id));
+  };
   while (true) {
     if (config.signal?.aborted) return;
     if (evaluateAdmission()) {
       await sleep(POLL_INTERVAL_MS, config.signal);
       continue;
     }
-    // isFirstPoll: on_wake rows fire only on a fresh container's first poll.
-    const messages = pollableRows(getPendingMessages(isFirstPoll));
+    // isFirstPoll: on_wake rows fire only on a fresh container's first poll, except an idle provider_fallback_return
+    // notice stays eligible across all polls of a primary container (still gated on_wake=0 on fallback containers).
+    const rawPending = pollableRows(
+      getPendingMessages(isFirstPoll, { includeOnWakeProviderReturn: config.providerFallbackActive !== true }),
+    );
+    if (isFirstPoll) {
+      carriedProviderReturnRows =
+        config.providerFallbackActive === true ? [] : rawPending.filter(isProviderFallbackReturnNotice);
+    } else if (carriedProviderReturnRows.length > 0) {
+      carriedProviderReturnRows = carriedProviderReturnRows.filter(
+        (row) => !confirmedReturnNoticeIds.has(row.id) && getMessageIn(row.id)?.status === 'pending',
+      );
+    }
+    const mergedPending =
+      carriedProviderReturnRows.length > 0
+        ? [
+            ...carriedProviderReturnRows.filter((carried) => !rawPending.some((row) => row.id === carried.id)),
+            ...rawPending,
+          ]
+        : rawPending;
+    const messages = rowsForNewQuery(mergedPending);
     isFirstPoll = false;
     pollCount++;
 
@@ -562,7 +633,7 @@ export async function runPollLoop(config: PollLoopConfig): Promise<void> {
               model: settings.model,
               effort: settings.effort,
               ultracode: settings.ultracode,
-              fast: settings.fast,
+              speedTier: settings.speedTier,
               systemContext: config.systemContext,
             });
             if (config.signal?.aborted) query.abort();
@@ -595,6 +666,7 @@ export async function runPollLoop(config: PollLoopConfig): Promise<void> {
             query?.abort();
             if (continuation === undefined) continuation = getContinuation(config.providerName);
             const rotatable =
+              !(err instanceof ProviderRequestRejectedError) &&
               config.provider.isRetryable?.(err) &&
               !config.provider.isTransientOverload?.(err) &&
               getActiveRepositoryMountBarrier() === null;
@@ -615,6 +687,9 @@ export async function runPollLoop(config: PollLoopConfig): Promise<void> {
             requeueWorkContinuationIfMatches(runningWork.id, runnerId);
             idleSuppressedContinuationIds.add(runningWork.id);
             log(`Durable continuation paused after query error: ${errorText(err)}`);
+            if (err instanceof ProviderRequestRejectedError) {
+              await postProviderError(routing, `Error: ${err.message}`);
+            }
             return undefined;
           };
           try {
@@ -679,10 +754,11 @@ export async function runPollLoop(config: PollLoopConfig): Promise<void> {
     }
 
     // Command handling: the host router gates filtered and unauthorized
-    // admin commands before they reach the container. The only command
-    // the runner handles directly is /clear (session reset).
+    // admin commands before they reach the container. The runner handles
+    // /clear (session reset), /kill (stop) and /upload-trace itself.
     let normalMessages: MessageInRow[] = [];
     const commandIds: string[] = [];
+    const stops: MessageInRow[] = [];
 
     for (const msg of messages) {
       if ((msg.kind === 'chat' || msg.kind === 'chat-sdk') && isClearCommand(msg)) {
@@ -698,6 +774,22 @@ export async function runPollLoop(config: PollLoopConfig): Promise<void> {
           channel_type: routing.channelType,
           thread_id: routing.threadId,
           content: JSON.stringify({ text: 'Session cleared.' }),
+        });
+        commandIds.push(msg.id);
+        continue;
+      }
+      if (isStopCommand(msg)) {
+        const stopped = stopWork(msg);
+        log('Work stopped');
+        stops.push(msg);
+        if (worktreeBaseline !== null) worktreeBaseline = await snapshotWorktrees(worktreeBaseline.root, { log });
+        await writeMessageOut({
+          id: generateId(),
+          kind: 'chat',
+          platform_id: routing.platformId,
+          channel_type: routing.channelType,
+          thread_id: routing.threadId,
+          content: JSON.stringify({ text: stopped.note }),
         });
         commandIds.push(msg.id);
         continue;
@@ -718,6 +810,11 @@ export async function runPollLoop(config: PollLoopConfig): Promise<void> {
       normalMessages.push(msg);
     }
 
+    if (stops.length > 0) {
+      const split = splitAtStop(normalMessages, stops);
+      for (const m of split.ended) commandIds.push(m.id);
+      normalMessages = split.now;
+    }
     // Recall pairs survive command admission together or not at all.
     normalMessages = retainCompleteRecallPairs(messages, normalMessages);
 
@@ -781,9 +878,6 @@ export async function runPollLoop(config: PollLoopConfig): Promise<void> {
     }
     if (hasRealInbound(keep)) {
       resetWorkContinuationForRealInbound();
-      // Real input retracts a standing close proposal; system rows (close
-      // wrap-up, ceiling notice) deliberately do not.
-      clearDoneProposal();
       idleSuppressedContinuationIds.clear();
     }
 
@@ -803,7 +897,14 @@ export async function runPollLoop(config: PollLoopConfig): Promise<void> {
     const effectiveModel = flagBatch.model;
     const effectiveEffort = flagBatch.effort;
     const effectiveUltracode = flagBatch.ultracode;
-    const effectiveFast = flagBatch.fast;
+    const effectiveSpeedTier = flagBatch.speedTier;
+    const querySettings = {
+      model: effectiveModel,
+      effort: effectiveEffort,
+      ultracode: effectiveUltracode,
+      speedTier: effectiveSpeedTier,
+      oneTurnSpeed: flagBatch.oneTurnSpeed,
+    };
 
     // Format messages: passthrough commands get raw text (only if the
     // provider natively handles slash commands), others get XML.
@@ -830,7 +931,7 @@ export async function runPollLoop(config: PollLoopConfig): Promise<void> {
       `Processing ${keep.length} message(s), kinds: ${[...new Set(keep.map((m) => m.kind))].join(',')}` +
         (effectiveModel ? ` model=${effectiveModel}` : '') +
         (effectiveEffort ? ` effort=${effectiveEffort}` : '') +
-        (providerContract(config.providerName).turnFast ? ` fast=${effectiveFast ? 'on' : 'off'}` : ''),
+        (effectiveSpeedTier ? ` speed=${effectiveSpeedTier}` : ''),
     );
 
     // Per turn, so a since-healed credential is reachable again; otherwise a
@@ -849,7 +950,7 @@ export async function runPollLoop(config: PollLoopConfig): Promise<void> {
       model: effectiveModel,
       effort: effectiveEffort,
       ultracode: effectiveUltracode,
-      fast: effectiveFast,
+      speedTier: effectiveSpeedTier,
       systemContext: config.systemContext,
     });
 
@@ -929,7 +1030,7 @@ export async function runPollLoop(config: PollLoopConfig): Promise<void> {
         config.provider.onExchangeComplete?.bind(config.provider),
         prompt,
         continuation,
-        { model: effectiveModel, effort: effectiveEffort, ultracode: effectiveUltracode, fast: effectiveFast },
+        querySettings,
         runnerId,
         undefined,
         suppressContinuationUntilRealInbound,
@@ -938,6 +1039,7 @@ export async function runPollLoop(config: PollLoopConfig): Promise<void> {
         processQueryFallbackOptions,
       );
       mergeTaskTurns(result.taskTurns);
+      recordConfirmedReturnNotices(result.completedReturnNoticeIds);
       if (result.continuation && result.continuation !== continuation) {
         continuation = result.continuation;
         setContinuation(config.providerName, continuation);
@@ -949,16 +1051,17 @@ export async function runPollLoop(config: PollLoopConfig): Promise<void> {
       // recovery starts a fresh query, or it keeps burning failures on the
       // exhausted credential. abort() is idempotent.
       query.abort();
-      // Retries resume the session the fresh fire's first attempt stored at `init`.
-      if (freshFire && continuation === undefined) continuation = getContinuation(config.providerName);
+      // Retries resume the session the first attempt stored at `init` (whether a fresh fire or a new chat session).
+      if (continuation === undefined) continuation = getContinuation(config.providerName);
       const pausedWork = getWorkContinuation();
       if (pausedWork?.phase === 'queued') idleSuppressedContinuationIds.add(pausedWork.id);
 
       let recovered = false;
-      const repositoryRecoveryAllowed = (): boolean => {
+      let requestRejection = err instanceof ProviderRequestRejectedError ? err : null;
+      const canRecoverInTurn = (): boolean => {
         if (deferredForRepositoryBarrier) return false;
         const epoch = getActiveRepositoryMountBarrier();
-        if (epoch === null) return true;
+        if (epoch === null) return requestRejection === null;
         deferredForRepositoryBarrier = true;
         log(`Repository mount barrier ${epoch} suppressed in-turn provider recovery; requeueing the admitted batch`);
         return false;
@@ -966,7 +1069,7 @@ export async function runPollLoop(config: PollLoopConfig): Promise<void> {
 
       // Close the no-await seam now; each retry branch re-checks at its own
       // admission point, since backoffs can sleep while a fence lands.
-      repositoryRecoveryAllowed();
+      canRecoverInTurn();
 
       // Heartbeat across the sleep, or host-sweep reaps the container as stale.
       const backOff = async (sleepMs: number): Promise<void> => {
@@ -997,7 +1100,7 @@ export async function runPollLoop(config: PollLoopConfig): Promise<void> {
             model,
             effort: effectiveEffort,
             ultracode: effectiveUltracode,
-            fast: effectiveFast,
+            speedTier: effectiveSpeedTier,
           });
           const retryResult = await processQuery(
             retryQuery,
@@ -1007,7 +1110,7 @@ export async function runPollLoop(config: PollLoopConfig): Promise<void> {
             config.provider.onExchangeComplete?.bind(config.provider),
             prompt,
             from,
-            { model, effort: effectiveEffort, ultracode: effectiveUltracode, fast: effectiveFast },
+            { ...querySettings, model },
             runnerId,
             undefined,
             suppressContinuationUntilRealInbound,
@@ -1016,20 +1119,43 @@ export async function runPollLoop(config: PollLoopConfig): Promise<void> {
             processQueryFallbackOptions,
           );
           mergeTaskTurns(retryResult.taskTurns);
+          recordConfirmedReturnNotices(retryResult.completedReturnNoticeIds);
           if (retryResult.continuation && retryResult.continuation !== from) {
             continuation = retryResult.continuation;
             setContinuation(config.providerName, continuation);
           }
         } catch (retryErr) {
           retryQuery?.abort();
+          if (retryErr instanceof ProviderRequestRejectedError) requestRejection = retryErr;
           throw retryErr;
         }
       };
 
+      const isNativeSlashPrompt =
+        config.provider.supportsNativeSlashCommands &&
+        prompt.startsWith('/') &&
+        keep.some(
+          (msg) =>
+            (msg.kind === 'chat' || msg.kind === 'chat-sdk') &&
+            msg.trigger === 1 &&
+            categorizeMessage(msg).category === 'passthrough',
+        );
+
+      const buildSameSlotRetryPrompt = (): string =>
+        isNativeSlashPrompt
+          ? prompt
+          : formatCredentialRetryPrompt(
+              prompt,
+              keep,
+              undefined,
+              config.provider.transcriptHasPrompt?.(continuation, prompt, batchStartedAt) ?? false,
+              config.provider.lastAttemptActed?.() ?? true,
+            );
+
       // Transient server overload: the credential is fine, so rotating is
       // pointless; back off and retry the same prompt and continuation.
       const transient = config.provider.isTransientOverload?.(err) ?? false;
-      if (transient && repositoryRecoveryAllowed()) {
+      if (transient && canRecoverInTurn()) {
         for (let attempt = 0; attempt < TRANSIENT_OVERLOAD_MAX_TRIES && !recovered; attempt++) {
           const sleepMs = transientOverloadDelayMs(attempt);
           log(
@@ -1037,9 +1163,9 @@ export async function runPollLoop(config: PollLoopConfig): Promise<void> {
               `in ${sleepMs}ms (same prompt, no rotation)`,
           );
           await backOff(sleepMs);
-          if (!repositoryRecoveryAllowed()) break;
+          if (!canRecoverInTurn()) break;
           try {
-            await retryInTurn(prompt, continuation, effectiveModel);
+            await retryInTurn(buildSameSlotRetryPrompt(), continuation, effectiveModel);
             recovered = true;
           } catch (retryErr) {
             // A different error ends the loop. A quota hit here does not rotate
@@ -1059,12 +1185,12 @@ export async function runPollLoop(config: PollLoopConfig): Promise<void> {
 
       // Codex idle stalls recover on the next message, so retry the same prompt in place, bounded.
       const codexIdle = !recovered && err instanceof ProviderEventError && err.classification === 'idle_timeout';
-      if (codexIdle && repositoryRecoveryAllowed()) {
+      if (codexIdle && canRecoverInTurn()) {
         for (let attempt = 0; attempt < CODEX_IDLE_RETRY_MAX && !recovered; attempt++) {
           const sleepMs = CODEX_IDLE_RETRY_BASE_MS * (attempt + 1);
           log(`Codex idle-timeout — retry ${attempt + 1}/${CODEX_IDLE_RETRY_MAX} in ${sleepMs}ms`);
           await backOff(sleepMs);
-          if (!repositoryRecoveryAllowed()) break;
+          if (!canRecoverInTurn()) break;
           try {
             await retryInTurn(prompt, continuation, effectiveModel);
             recovered = true;
@@ -1085,16 +1211,10 @@ export async function runPollLoop(config: PollLoopConfig): Promise<void> {
       }
 
       const localCrash = config.provider.isLocalProcessCrash?.(err) ?? false;
-      if (!recovered && localCrash && repositoryRecoveryAllowed()) {
+      if (!recovered && localCrash && canRecoverInTurn()) {
         log(`Provider process crashed — replaying the batch once on a fresh process`);
         try {
-          const retryPrompt = formatCredentialRetryPrompt(
-            prompt,
-            keep,
-            undefined,
-            config.provider.transcriptHasPrompt?.(continuation, prompt, batchStartedAt) ?? false,
-          );
-          await retryInTurn(retryPrompt, continuation, effectiveModel);
+          await retryInTurn(buildSameSlotRetryPrompt(), continuation, effectiveModel);
           recovered = true;
         } catch (retryErr) {
           log(
@@ -1116,27 +1236,30 @@ export async function runPollLoop(config: PollLoopConfig): Promise<void> {
         return rotateOffCredential(config.provider, config.providerName, failure, routing);
       };
       let rotation =
-        !transient && !recovered && repositoryRecoveryAllowed() && config.provider.isRetryable?.(err)
+        !transient && !recovered && canRecoverInTurn() && config.provider.isRetryable?.(err)
           ? await rotateOff(err)
           : undefined;
       while (rotation?.rotated && !recovered) {
         log(`Upstream transient error — rotated credential, retrying same batch in-turn with provenance`);
-        if (!repositoryRecoveryAllowed()) break;
+        if (!canRecoverInTurn()) break;
         try {
-          const retryPrompt = formatCredentialRetryPrompt(
-            prompt,
-            keep,
-            rotation,
-            config.provider.transcriptHasPrompt?.(continuation, prompt, batchStartedAt) ?? false,
-            batchActed,
-          );
+          const retryPrompt = isNativeSlashPrompt
+            ? prompt
+            : formatCredentialRetryPrompt(
+                prompt,
+                keep,
+                rotation,
+                config.provider.transcriptHasPrompt?.(continuation, prompt, batchStartedAt) ?? false,
+                batchActed,
+              );
           await retryInTurn(retryPrompt, continuation, effectiveModel);
           recovered = true;
         } catch (retryErr) {
           const retryMsg = retryErr instanceof Error ? retryErr.message : String(retryErr);
           log(`Retry after credential rotation also failed: ${retryMsg}`);
           ringFailures.push(retryErr);
-          rotation = config.provider.isRetryable?.(retryErr) ? await rotateOff(retryErr) : undefined;
+          rotation =
+            !requestRejection && config.provider.isRetryable?.(retryErr) ? await rotateOff(retryErr) : undefined;
         }
       }
       const ringQuota = ringRateLimitQuota(ringFailures, !recovered && rotation?.rotated === false);
@@ -1144,7 +1267,7 @@ export async function runPollLoop(config: PollLoopConfig): Promise<void> {
       // Context-too-long: clear the continuation and retry once with a recap.
       // Gated on `continuation`: a first message already over the limit falls
       // through to a chat error.
-      if (!recovered && repositoryRecoveryAllowed() && continuation && config.provider.isContextTooLong?.(err)) {
+      if (!recovered && canRecoverInTurn() && continuation && config.provider.isContextTooLong?.(err)) {
         log(`Context-too-long detected — clearing session and retrying once with fresh continuation`);
         continuation = undefined;
         resetProviderContext(config.providerName);
@@ -1167,7 +1290,7 @@ export async function runPollLoop(config: PollLoopConfig): Promise<void> {
           continuation = undefined;
           clearContinuation(config.providerName);
         }
-      } else if (!recovered && repositoryRecoveryAllowed() && continuation && config.provider.isSessionInvalid(err)) {
+      } else if (!recovered && canRecoverInTurn() && continuation && config.provider.isSessionInvalid(err)) {
         // Stale session (transcript pruned, or id unknown in this container):
         // clear and retry once with a recap.
         log(`Stale session detected (${continuation}) — clearing and retrying with recap`);
@@ -1194,7 +1317,7 @@ export async function runPollLoop(config: PollLoopConfig): Promise<void> {
       // Codex yields a terminal systemError as an event, bypassing the
       // stale-session catch. A resumed thread in systemError is poison, so clear
       // once and retry fresh with a recap.
-      if (!recovered && repositoryRecoveryAllowed() && continuation && isProviderSystemError(err)) {
+      if (!recovered && canRecoverInTurn() && continuation && isProviderSystemError(err)) {
         log(`Provider system_error (${continuation}) - clearing session and retrying with recap`);
         continuation = undefined;
         resetProviderContext(config.providerName);
@@ -1231,7 +1354,7 @@ export async function runPollLoop(config: PollLoopConfig): Promise<void> {
       let reportErr = err;
       let reportQuota = quotaExhausted;
       let reportResetAt = ringQuota.exhausted ? ringQuota.resetAt : eventResetAt(err);
-      if (!recovered && repositoryRecoveryAllowed() && quotaExhausted && effectiveModel !== undefined) {
+      if (!recovered && canRecoverInTurn() && quotaExhausted && effectiveModel !== undefined) {
         log(`Quota rejection while pinned to ${effectiveModel} — retrying once on the group's default model`);
         try {
           await retryInTurn(prompt, continuation, undefined);
@@ -1258,12 +1381,13 @@ export async function runPollLoop(config: PollLoopConfig): Promise<void> {
       // routes to the fallback; only a recognized quota also silences the chat
       // error. The fire's failure is only recorded here: the `finally` decides
       // whether to write it, since `deferredToFallback` is set below.
-      if (fireOutcomes.size === 0) fireErrorMessage = errMsg;
+      if (fireOutcomes.size === 0) fireErrorMessage = requestRejection?.message ?? errMsg;
       if (deferredForRepositoryBarrier) releaseProcessingClaims(processingIds);
       const quotaHandled =
         !recovered &&
         !deferredForRepositoryBarrier &&
         !localCrash &&
+        !requestRejection &&
         (await reportProviderUnavailable(
           config.providerName,
           reportErr instanceof Error ? reportErr.message : String(reportErr),
@@ -1280,23 +1404,18 @@ export async function runPollLoop(config: PollLoopConfig): Promise<void> {
       if (!recovered && !quotaHandled && !deferredForRepositoryBarrier) {
         // Deliberately un-deduped: an unclassified error can be a real bug.
         const providerEventErr = err instanceof ProviderEventError && err.retryable === false;
-        const isInfraWarning = transient || codexIdle || providerEventErr;
-        const chatText = transient
-          ? `⚠️ Anthropic's API stayed overloaded across ${TRANSIENT_OVERLOAD_MAX_TRIES} retries — I couldn't finish this turn. I'll pick up from your next message.`
-          : codexIdle
-            ? `⚠️ The Codex app-server stalled across ${CODEX_IDLE_RETRY_MAX} retries — I couldn't finish this turn. I'll pick up from your next message.`
-            : providerEventErr
-              ? `⚠️ Turn ended with an error: ${err.message}. I'll pick up from your next message.`
-              : `Error: ${errMsg}`;
+        const isInfraWarning = !requestRejection && (transient || codexIdle || providerEventErr);
+        const chatText = requestRejection
+          ? `Error: ${requestRejection.message}`
+          : transient
+            ? `⚠️ Anthropic's API stayed overloaded across ${TRANSIENT_OVERLOAD_MAX_TRIES} retries — I couldn't finish this turn. I'll pick up from your next message.`
+            : codexIdle
+              ? `⚠️ The Codex app-server stalled across ${CODEX_IDLE_RETRY_MAX} retries — I couldn't finish this turn. I'll pick up from your next message.`
+              : providerEventErr
+                ? `⚠️ Turn ended with an error: ${err.message}. I'll pick up from your next message.`
+                : `Error: ${errMsg}`;
         if (!isInfraWarning || shouldPostInfraWarning(chatText)) {
-          await writeMessageOut({
-            id: generateId(),
-            kind: 'chat',
-            platform_id: routing.platformId,
-            channel_type: routing.channelType,
-            thread_id: routing.threadId,
-            content: JSON.stringify({ text: chatText }),
-          });
+          await postProviderError(routing, chatText);
         }
       }
     } finally {
@@ -1349,8 +1468,16 @@ export async function runPollLoop(config: PollLoopConfig): Promise<void> {
     } else if (deferredToFallback) {
       log(`Deferred ${processingIds.length} message(s) to the fallback provider — not marking completed`);
     } else {
-      markCompleted(processingIds);
-      log(`Completed ${processingIds.length} message(s) (commands=${commandIds.length}, skipped=${skipped.length})`);
+      const unconfirmedReturnIds = keep
+        .filter((m) => isProviderFallbackReturnNotice(m) && !confirmedReturnNoticeIds.has(m.id))
+        .map((m) => m.id);
+      const completableIds =
+        unconfirmedReturnIds.length > 0
+          ? processingIds.filter((id) => !unconfirmedReturnIds.includes(id))
+          : processingIds;
+      if (completableIds.length > 0) markCompleted(completableIds);
+      if (unconfirmedReturnIds.length > 0) releaseProcessingClaims(unconfirmedReturnIds);
+      log(`Completed ${completableIds.length} message(s) (commands=${commandIds.length}, skipped=${skipped.length})`);
     }
   }
 }
@@ -1446,9 +1573,9 @@ export function formatMessagesWithCommands(messages: MessageInRow[], nativeSlash
   const normalBatch: MessageInRow[] = [];
 
   for (const msg of messages) {
-    if (nativeSlashCommands && (msg.kind === 'chat' || msg.kind === 'chat-sdk')) {
+    if (nativeSlashCommands && (msg.kind === 'chat' || msg.kind === 'chat-sdk') && msg.trigger === 1) {
       const cmdInfo = categorizeMessage(msg);
-      if (cmdInfo.category === 'passthrough' || cmdInfo.category === 'admin') {
+      if (cmdInfo.category === 'passthrough') {
         // Native slash dispatch fires only when the command starts the prompt,
         // so never flush the preceding recall/context rows before it.
         commands.push(nativeSlashCommandPrompt(msg, cmdInfo.text));
@@ -1469,6 +1596,8 @@ interface QueryResult {
    * several fires. `key` is stable across retries of a turn, distinct between fires.
    */
   taskTurns?: TaskTurnRecord[];
+  /** Idle provider-return notice ids marked completed after confirmProviderTurn ran. */
+  completedReturnNoticeIds?: string[];
 }
 
 export interface TaskTurnRecord {
@@ -1487,7 +1616,13 @@ export async function processQuery(
   initialPrompt: string,
   initialContinuation: string | undefined,
   // Compared against current effective settings to detect a mid-turn change and reopen the query.
-  querySettings: { model?: string; effort?: string; ultracode?: boolean; fast?: boolean },
+  querySettings: {
+    model?: string;
+    effort?: string;
+    ultracode?: boolean;
+    speedTier?: CodexSpeedTier;
+    oneTurnSpeed?: boolean;
+  },
   runnerId: string = randomUUID(),
   initialContinuationId?: string,
   onContinuationPaused?: (id: string) => void,
@@ -1524,8 +1659,34 @@ export async function processQuery(
     };
   };
   const initialBatch = initialBatchIds.map((id) => getMessageIn(id)).filter((m): m is MessageInRow => m != null);
+  const returnNoticeIds = initialBatch.filter(isProviderFallbackReturnNotice).map((m) => m.id);
+  let initialReturnNoticesSettled = returnNoticeIds.length === 0;
+  let provisionalReturnConfirm = false;
+  const completedReturnNoticeIds: string[] = [];
   let humanReplyOwed: ReplyDebt | null = replyDebt(initialBatch, routing);
   let providerTurnConfirmed = false;
+  const confirmInitialReturnNotices = async (isError: boolean): Promise<void> => {
+    if (!providerTurnConfirmed && !isError) {
+      providerTurnConfirmed = true;
+      const returnNoticeHandled = await confirmProviderTurn(
+        initialBatch,
+        { providerName, onFallback: options.providerFallbackActive === true },
+        log,
+      );
+      if (!initialReturnNoticesSettled) {
+        initialReturnNoticesSettled = true;
+        if (returnNoticeHandled && !options.providerFallbackActive) {
+          markCompleted(returnNoticeIds);
+          completedReturnNoticeIds.push(...returnNoticeIds);
+        } else {
+          releaseProcessingClaims(returnNoticeIds);
+        }
+      }
+    } else if (!initialReturnNoticesSettled) {
+      initialReturnNoticesSettled = true;
+      releaseProcessingClaims(returnNoticeIds);
+    }
+  };
   // Retryable events (SDK `api_retry`) are the SDK's own mid-stream retry, not
   // turn-ending: surface the last only if the stream ends without a result.
   let sawResult = false;
@@ -1544,7 +1705,7 @@ export async function processQuery(
    * immutable `querySettings` after a live retarget makes a real change look
    * like none, and a human's turn silently inherits a task's settings.
    */
-  let liveSettings: { model?: string; effort?: string; ultracode?: boolean; fast?: boolean } = { ...querySettings };
+  let liveSettings = { ...querySettings };
   /**
    * One slot per admitted task turn, reported up via `onTaskOutcome`, never
    * written here: this call is one ATTEMPT, so only the caller can keep a fire
@@ -1635,11 +1796,29 @@ export async function processQuery(
     archivePrompts.shift();
   };
 
+  const continuationWaits = (): boolean => {
+    const queued = getWorkContinuation();
+    if (!queued?.source_message_id || !isWorkContinuationRunnable(queued, runnerId)) return false;
+    const source = getMessageIn(queued.source_message_id);
+    return source !== undefined && waitsForOtherQuery(source, routing.taskRun === true);
+  };
+  const pendingForFollowUp = (): MessageInRow[] =>
+    getPendingMessages(false, { includeOnWakeProviderReturn: options.providerFallbackActive !== true });
+  const otherModeWaits = (): boolean => {
+    const pending = pendingForFollowUp();
+    return (
+      rowsForQuery(pending, routing.taskRun === true).held ||
+      continuationWaits() ||
+      (options.providerFallbackActive !== true && pending.some(isProviderFallbackReturnNotice))
+    );
+  };
+
   /**
    * `ignoreLedger`: the poll tick saw provider idleness first-hand. Double launch
    * is impossible: markWorkContinuationRunning is a single-flight claim.
    */
   const maybeLaunchContinuation = (ignoreLedger: boolean): void => {
+    if (endedForCommand) return;
     // Queued real inbounds go first (their result revisits this), so a user stop
     // can cancel the record before its prompt is pushed.
     if (!ignoreLedger && archivePrompts.length > 0) return;
@@ -1649,6 +1828,12 @@ export async function processQuery(
     if (query.hasQueuedWork?.()) return;
     const queued = getWorkContinuation();
     if (!queued || !isWorkContinuationRunnable(queued, runnerId)) return;
+    if (otherModeWaits()) return;
+    if (liveSettings.oneTurnSpeed || liveSettings.speedTier !== stickySpeedForProvider(providerName)) {
+      endedForCommand = true;
+      query.end();
+      return;
+    }
     const running = markWorkContinuationRunning(queued.id, runnerId);
     if (!running) return;
     if (getActiveRepositoryMountBarrier() !== null) {
@@ -1678,6 +1863,7 @@ export async function processQuery(
   // claim age (see src/host-sweep.ts); if something is truly stuck, the host
   // will kill the container and messages get reset to pending.
   let pollInFlight = false;
+  let activeFollowUpPoll: Promise<void> | null = null;
   // Once ending for a command, stop polling so rows are not reclaimed mid-teardown.
   let endedForCommand = false;
   // A deferred change can wait a whole long turn despite the host's ⚙️ ack; say
@@ -1690,7 +1876,9 @@ export async function processQuery(
     if (done || pollInFlight || endedForCommand) return;
     pollInFlight = true;
 
-    void (async () => {
+    let pollSettled = false;
+    let poll: Promise<void> | undefined;
+    poll = (async () => {
       // Either suppresses the continuation launch at the bottom.
       let admittedInbound = false;
       let pollFailed = false;
@@ -1704,7 +1892,9 @@ export async function processQuery(
           query.end();
           return;
         }
-        const allPending = getPendingMessages();
+        const allPending = pendingForFollowUp();
+        // A command waiting for the other mode must not abort this query: a task run aborted here completes unrun.
+        const forQuery = rowsForQuery(allPending, routing.taskRun === true);
 
         // Slash commands need a fresh query: /clear resets the SDK's
         // resume id (fixed at sdkQuery() time); admin/passthrough commands
@@ -1716,10 +1906,20 @@ export async function processQuery(
         // not end: end() lets an in-flight turn run to completion, which
         // can block the command (e.g. /clear during a long task) for as
         // long as the turn takes.
-        if (allPending.some((m) => isRunnerCommand(m))) {
+        if (forQuery.rows.some((m) => isRunnerCommand(m))) {
           log('Pending slash command — aborting active stream so outer loop can process');
           endedForCommand = true;
           query.abort();
+          return;
+        }
+        // A due provider_fallback_return notice needs the outer loop's initial-batch delivery and confirmation path.
+        // Hold any follow-ups pending until the stream reaches idle, then end cleanly so the outer loop opens with both.
+        if (options.providerFallbackActive !== true && allPending.some(isProviderFallbackReturnNotice)) {
+          if (turnIdle && !resultScopeOpen && !query.hasQueuedWork?.() && !query.hasBackgroundWork?.()) {
+            log('Pending provider_fallback_return notice — ending the idle stream so outer loop can deliver it');
+            endedForCommand = true;
+            query.end();
+          }
           return;
         }
         // A due fresh-context fire needs the outer loop's reset. end() is safe
@@ -1738,28 +1938,66 @@ export async function processQuery(
           return;
         }
 
+        if (
+          (forQuery.held || continuationWaits()) &&
+          turnIdle &&
+          !resultScopeOpen &&
+          !query.hasQueuedWork?.() &&
+          !query.hasBackgroundWork?.()
+        ) {
+          log('Pending row for the other query mode — ending the idle stream so outer loop can start it');
+          endedForCommand = true;
+          query.end();
+          return;
+        }
+
         // Providers with immutable runtime context defer a flag batch until idle:
         // ending an active Claude input stream cuts off its control channel.
 
         // No thread_id filter: mismatched thread ids between batch and follow-ups
         // deadlocked, and per-thread sessions already isolate threads.
-        const candidates = selectInTurnFollowUps(allPending);
+        const candidates = selectInTurnFollowUps(forQuery.rows);
         if (candidates.length === 0) return;
 
         // Run pre-task scripts BEFORE claiming: a gated trigger would otherwise
         // leave the context rows hidden behind processing acks.
+        let carryWoken: ((rows: MessageInRow[]) => void) | undefined;
+        const shouldStopScripts = (): boolean => {
+          if (done || endedForCommand) return true;
+          try {
+            return getActiveRepositoryMountBarrier() !== null;
+          } catch {
+            // Fail-closed during script dispatch so the post-script barrier check handles the read error.
+            return true;
+          }
+        };
         // MODULE-HOOK:scheduling-pre-task-followup:start
-        const { applyPreTaskScripts } = await import('./scheduling/task-script.js');
-        const preTask = await applyPreTaskScripts(candidates);
+        const { applyPreTaskScripts, carryWokenTasks } = await import('./scheduling/task-script.js');
+        carryWoken = carryWokenTasks;
+        const preTask = await applyPreTaskScripts(candidates, { shouldStop: shouldStopScripts });
         const keep: MessageInRow[] = retainCompleteRecallPairs(candidates, preTask.keep);
         const skipped = preTask.skipped;
         // MODULE-HOOK:scheduling-pre-task-followup:end
 
+        if (skipped.length > 0) markScriptSkipped(skipped);
+
+        const preservePreTaskResults = (): void => {
+          carryWoken?.(keep);
+        };
+
+        const postScriptBarrier = getActiveRepositoryMountBarrier();
+        if (postScriptBarrier !== null) {
+          preservePreTaskResults();
+          log(`Repository mount barrier ${postScriptBarrier} observed after pre-task scripts — ending active query`);
+          endedForCommand = true;
+          query.end();
+          return;
+        }
+
         // No admissible trigger survived: never push context-only into the stream.
-        // Skipped task ids are still completed so the script is not re-run.
+        // Skipped task ids were already completed above so the script is not re-run.
         if (!keep.some(isAdmissibleTrigger)) {
           if (skipped.length > 0) {
-            markScriptSkipped(skipped);
             log(
               `Pre-task script skipped ${skipped.length} follow-up task(s); no admissible trigger remained, deferring context rows`,
             );
@@ -1769,8 +2007,8 @@ export async function processQuery(
 
         // Re-check done — the outer query may have finished while the script
         // was awaited. Pushing into a closed stream is wasted work.
-        if (done) {
-          if (skipped.length > 0) markScriptSkipped(skipped);
+        if (done || endedForCommand) {
+          preservePreTaskResults();
           return;
         }
 
@@ -1793,26 +2031,29 @@ export async function processQuery(
           );
           // The stream can end during this await; rows claimed against a dead
           // query sit until stale detection.
-          if (done) return;
+          if (done) {
+            preservePreTaskResults();
+            return;
+          }
         }
         const liveSettingsChanged =
           fb.model !== liveSettings.model ||
           fb.effort !== liveSettings.effort ||
           fb.ultracode !== liveSettings.ultracode;
-        const fastChanged = fb.fast !== (liveSettings.fast ?? false);
-        if (liveSettingsChanged || fastChanged) {
-          // Codex fast mode is fixed at app-server start: a tier change must end
-          // the query even when live controls exist.
+        const speedBoundary = fb.speedTier !== liveSettings.speedTier || liveSettings.oneTurnSpeed || fb.oneTurnSpeed;
+        if (liveSettingsChanged || speedBoundary) {
+          // Changing tiers also changes the app-server feature settings.
           let appliedLive = false;
+          const queryBusy =
+            !turnIdle || resultScopeOpen || Boolean(query.hasQueuedWork?.()) || Boolean(query.hasBackgroundWork?.());
           if (
             query.requiresRestartForRuntimeContext &&
             liveSettingsChanged &&
-            !fastChanged &&
+            !speedBoundary &&
             fb.model === liveSettings.model &&
             fb.effort !== 'max' &&
             query.applySettings &&
-            (!turnIdle || resultScopeOpen || query.hasQueuedWork?.() || query.hasBackgroundWork?.()) &&
-            onlyTypedStickyEffort(keep) &&
+            (!queryBusy || onlyTypedStickyEffort(keep)) &&
             liveEffortFailedFor !== JSON.stringify([fb.effort, fb.ultracode])
           ) {
             try {
@@ -1820,10 +2061,13 @@ export async function processQuery(
               appliedLive = true;
               modelInForce = query.resolvedModel ?? fb.model;
               setTurnSettings(modelInForce, query.resolvedEffort, fb.ultracode);
-              liveSettings = { model: fb.model, effort: fb.effort, ultracode: fb.ultracode, fast: fb.fast };
+              liveSettings = { model: fb.model, effort: fb.effort, ultracode: fb.ultracode, speedTier: fb.speedTier };
               runtimeUpdateNote = activeRuntimeEffortUpdate(query.resolvedEffort ?? null);
               deferredSettingsNotice = null;
-              log(`Live effort change applied mid-query: effort=${query.resolvedEffort ?? '(none)'}`);
+              log(
+                `Live effort change applied ${queryBusy ? 'mid-query' : 'at idle boundary'}: ` +
+                  `effort=${query.resolvedEffort ?? '(none)'}`,
+              );
             } catch (err) {
               liveEffortFailedFor = JSON.stringify([fb.effort, fb.ultracode]);
               log(
@@ -1831,14 +2075,17 @@ export async function processQuery(
                   'deferring to a fresh query at the next idle boundary',
               );
             }
-            if (done) return;
+            if (done) {
+              preservePreTaskResults();
+              return;
+            }
           }
           if (!appliedLive && query.requiresRestartForRuntimeContext && liveSettingsChanged) {
             // Claude's system prompt is fixed at query start, so a new model, or an
             // effort the live control cannot set, needs a new query. end() is only
             // safe between turns with no background work: closing input mid-turn closes
             // the control channel, and open input keeps background subagents alive.
-            if (!turnIdle || resultScopeOpen || query.hasQueuedWork?.() || query.hasBackgroundWork?.()) {
+            if (queryBusy) {
               log(
                 'Query settings changed but runtime context is immutable — deferring follow-up until the active query and result handling drain',
               );
@@ -1856,22 +2103,25 @@ export async function processQuery(
                   content: JSON.stringify({ text: notice }),
                 });
               }
+              preservePreTaskResults();
               return;
             }
             log(
               `Query settings changed (${liveSettings.model ?? 'default'} → ${fb.model ?? 'default'}) — ` +
                 'restarting at an idle boundary for a fresh runtime context; next query honors it',
             );
+            preservePreTaskResults();
             endedForCommand = true;
             query.end();
             return;
           }
-          if (!appliedLive && (fastChanged || !query.applySettings)) {
+          if (!appliedLive && (speedBoundary || !query.applySettings)) {
             log(
-              `Query settings changed (${liveSettings.model ?? 'default'} → ${fb.model ?? 'default'}, ` +
-                `fast=${liveSettings.fast ? 'on' : 'off'} → ${fb.fast ? 'on' : 'off'}) — ` +
+              `Fresh query needed (${liveSettings.model ?? 'default'} → ${fb.model ?? 'default'}, ` +
+                `speed=${liveSettings.speedTier ?? 'default'} → ${fb.speedTier ?? 'default'}) — ` +
                 'ending stream; next query honors it',
             );
+            preservePreTaskResults();
             endedForCommand = true;
             query.end();
             return;
@@ -1881,36 +2131,48 @@ export async function processQuery(
               modelInForce = query.resolvedModel ?? fb.model;
               // The provider's getter already reflects the retarget, so it beats the requested value.
               setTurnSettings(modelInForce, query.resolvedEffort, fb.ultracode);
-              liveSettings = { model: fb.model, effort: fb.effort, ultracode: fb.ultracode, fast: fb.fast };
+              liveSettings = { model: fb.model, effort: fb.effort, ultracode: fb.ultracode, speedTier: fb.speedTier };
             } catch (err) {
               log(
                 `Live applySettings failed (${err instanceof Error ? err.message : String(err)}) — ` +
                   'ending stream; outer loop reopens with the new model',
               );
+              preservePreTaskResults();
               endedForCommand = true;
               query.end();
               return;
             }
           }
           // The await widens the done-race; re-check before claiming.
-          if (done) return;
+          if (done) {
+            preservePreTaskResults();
+            return;
+          }
         }
 
         const keptIds = keep.map((m) => m.id);
+        // Check due provider_fallback_return BEFORE the repository barrier: a fence hides rows from pendingForFollowUp,
+        // so keeping getActiveRepositoryMountBarrier() last prevents a late fence from slipping into markProcessing.
+        if (options.providerFallbackActive !== true && pendingForFollowUp().some(isProviderFallbackReturnNotice)) {
+          preservePreTaskResults();
+          if (turnIdle && !resultScopeOpen && !query.hasQueuedWork?.() && !query.hasBackgroundWork?.()) {
+            log('Pending provider_fallback_return notice arrived before follow-up claim — ending idle stream');
+            endedForCommand = true;
+            query.end();
+          }
+          return;
+        }
         const lateRepositoryBarrier = getActiveRepositoryMountBarrier();
         if (lateRepositoryBarrier !== null) {
+          preservePreTaskResults();
           log(`Repository mount barrier ${lateRepositoryBarrier} committed before follow-up claim — ending query`);
           endedForCommand = true;
           query.end();
           return;
         }
         markProcessing(keptIds);
-        if (hasRealInbound(keep)) {
-          resetWorkContinuationForRealInbound();
-          clearDoneProposal();
-        }
+        if (hasRealInbound(keep)) resetWorkContinuationForRealInbound();
         if (skipped.length > 0) {
-          markScriptSkipped(skipped);
           log(`Pre-task script skipped ${skipped.length} follow-up task(s): ${skipped.map((s) => s.id).join(', ')}`);
         }
         const prompt = formatMessages(keep);
@@ -2002,8 +2264,11 @@ export async function processQuery(
           maybeLaunchContinuation(true);
         }
         pollInFlight = false;
+        pollSettled = true;
+        if (poll && activeFollowUpPoll === poll) activeFollowUpPoll = null;
       }
     })();
+    if (!pollSettled) activeFollowUpPoll = poll;
   }, ACTIVE_POLL_INTERVAL_MS);
 
   /**
@@ -2143,15 +2408,23 @@ export async function processQuery(
         // Do NOT set `done` here: the generator stays open for follow-up pushes
         // and polling gates on `done`, so it would starve every later trigger.
         // Complete the initial batch now so the sweep sees no stale claims
-        // while the query stays open.
-        markCompleted(initialBatchIds);
-        if (!providerTurnConfirmed && event.isError !== true) {
-          providerTurnConfirmed = true;
-          await confirmProviderTurn(
-            initialBatch,
-            { providerName, onFallback: options.providerFallbackActive === true },
-            log,
-          );
+        // while the query stays open; idle provider-return notices complete only after the notice-bearing prompt is
+        // actually consumed (not on a synthetic resume result with `answeredPrompts: []`).
+        if (returnNoticeIds.length === 0) {
+          markCompleted(initialBatchIds);
+        } else {
+          const nonReturnInitialIds = initialBatchIds.filter((id) => !returnNoticeIds.includes(id));
+          if (nonReturnInitialIds.length > 0) markCompleted(nonReturnInitialIds);
+        }
+        const initialPromptConsumed =
+          event.answeredPrompts === undefined ||
+          query.initialPromptId === undefined ||
+          event.answeredPrompts.includes(query.initialPromptId);
+        if (initialPromptConsumed) {
+          provisionalReturnConfirm = false;
+          await confirmInitialReturnNotices(event.isError === true);
+        } else if (!answersRunnerPrompt && !providerTurnConfirmed) {
+          provisionalReturnConfirm = event.isError !== true;
         }
         // Only pushes this result CONSUMED; one still queued stays claimed.
         const answered = event.answeredPrompts;
@@ -2344,6 +2617,14 @@ export async function processQuery(
         // echo was dropped; the last unmatched result consumed them.
         const settledIds = event.unansweredPrompts;
         completeConsumedFollowUps((f) => f.promptId !== undefined && settledIds.includes(f.promptId));
+        if (
+          (!providerTurnConfirmed || !initialReturnNoticesSettled) &&
+          query.initialPromptId !== undefined &&
+          settledIds.includes(query.initialPromptId)
+        ) {
+          await confirmInitialReturnNotices(!provisionalReturnConfirm);
+        }
+        provisionalReturnConfirm = false;
         if (routing.taskRun && provisional) {
           const held = provisional;
           const covered = event.unansweredPrompts.filter((id) => held.promptIds.includes(id));
@@ -2418,6 +2699,16 @@ export async function processQuery(
     // exits. Bounded by FOLLOW_UP_MAX_RELEASES per container (it cannot bump the
     // host-written `tries`), so a poison follow-up is completed, not redelivered
     // forever.
+    if (!initialReturnNoticesSettled) {
+      initialReturnNoticesSettled = true;
+      try {
+        releaseProcessingClaims(returnNoticeIds);
+      } catch (err) {
+        log(
+          `Failed to release unconsumed provider-return notice claims: ${err instanceof Error ? err.message : String(err)}`,
+        );
+      }
+    }
     if (pendingFollowUps.length > 0) {
       const unconsumed = pendingFollowUps.flatMap((f) => f.ids);
       pendingFollowUps = [];
@@ -2441,9 +2732,16 @@ export async function processQuery(
         log(`Failed to settle unconsumed follow-up claims: ${err instanceof Error ? err.message : String(err)}`);
       }
     }
+    if (activeFollowUpPoll) {
+      try {
+        await activeFollowUpPoll;
+      } catch {
+        // Inner poll catches and logs its own errors; never mask a query failure.
+      }
+    }
   }
 
-  return { continuation: queryContinuation, taskTurns };
+  return { continuation: queryContinuation, taskTurns, completedReturnNoticeIds };
 }
 
 function notifyExchangeComplete(
@@ -2476,17 +2774,14 @@ export async function handleEvent(event: ProviderEvent, routing: RoutingContext)
       if (event.retryable === false && event.classification === 'quota') {
         if (await reportProviderUnavailable(null, event.message, true, { resetAt: event.resetAt ?? null })) break;
       }
+      if (event.retryable === false && event.classification === 'login_refused') {
+        await reportProviderLoginRefused(event.message);
+        if (await reportProviderUnavailable(null, event.message, false)) break;
+      }
       if (event.retryable === false) {
         const chatText = `⚠️ Turn ended with an error: ${event.message}. I'll pick up from your next message.`;
         if (shouldPostInfraWarning(chatText)) {
-          await writeMessageOut({
-            id: generateId(),
-            kind: 'chat',
-            platform_id: routing.platformId,
-            channel_type: routing.channelType,
-            thread_id: routing.threadId,
-            content: JSON.stringify({ text: chatText }),
-          });
+          await postProviderError(routing, chatText);
         }
       }
       break;
@@ -2494,7 +2789,12 @@ export async function handleEvent(event: ProviderEvent, routing: RoutingContext)
       await writeMessageOut({
         id: generateId(),
         kind: 'system',
-        content: JSON.stringify({ action: 'codex_account_exhausted', home: event.home, resetAt: event.resetAt ?? null }),
+        content: JSON.stringify({
+          action: 'codex_account_exhausted',
+          home: event.home,
+          resetAt: event.resetAt ?? null,
+          loginId: event.loginId ?? null,
+        }),
       });
       break;
     case 'claude_account_exhausted':
@@ -3056,6 +3356,8 @@ interface FlagIntent {
   clearStickyUltracode?: boolean;
   stickyFast?: boolean;
   turnFast?: boolean;
+  stickySpeed?: 'standard' | 'ultrafast';
+  turnSpeed?: 'standard' | 'ultrafast';
 }
 
 // Chat budget (muteChat / chatLimit) is set before the provider runs and reset
@@ -3097,6 +3399,40 @@ function everyTriggerShares(
   });
 }
 
+function stickySpeedForProvider(providerName: string): CodexSpeedTier | undefined {
+  return providerContract(providerName).turnSpeedTier ? getStickySpeedTier() : undefined;
+}
+
+function requestedSpeedTier(speed?: CodexSpeedTier, fast?: boolean): CodexSpeedTier | undefined {
+  if (speed !== undefined) return speed;
+  if (fast !== undefined) return fast ? 'fast' : 'standard';
+  return undefined;
+}
+
+function applyStickyIntent(intent: FlagIntent, providerName: string): void {
+  if (intent.clearStickyModel) {
+    clearStickyModel();
+  } else if (intent.stickyModel) {
+    setStickyModel(intent.stickyModel);
+  }
+  if (intent.clearStickyEffort) {
+    clearStickyEffort();
+  } else if (intent.stickyEffort) {
+    setStickyEffort(intent.stickyEffort);
+  }
+  if (intent.clearStickyUltracode) {
+    clearStickyUltracode();
+  } else if (intent.stickyUltracode) {
+    setStickyUltracode(true);
+  } else if (intent.stickyEffort !== undefined) {
+    // A plain effort change (stickyEffort set without the ultracode flag)
+    // turns ultracode off — `-e high` after `-e ultracode` means plain high.
+    clearStickyUltracode();
+  }
+  const speedTier = requestedSpeedTier(intent.stickySpeed, intent.stickyFast);
+  if (providerContract(providerName).turnSpeedTier && speedTier !== undefined) setStickySpeedTier(speedTier);
+}
+
 export function applyFlagBatch(
   messages: MessageInRow[],
   _routing: RoutingContext,
@@ -3106,7 +3442,8 @@ export function applyFlagBatch(
   model?: string;
   effort?: string;
   ultracode?: boolean;
-  fast: boolean;
+  speedTier?: CodexSpeedTier;
+  oneTurnSpeed?: boolean;
   ignoredModel?: string;
   /**
    * The ignored pin was typed in THIS batch. Only a fresh `-m` asks for the
@@ -3114,8 +3451,7 @@ export function applyFlagBatch(
    */
   ignoredModelWasExplicit?: boolean;
 } {
-  let intent: FlagIntent | undefined;
-  let intentTyped = false;
+  const intents: Array<{ intent: FlagIntent; typed: boolean }> = [];
   for (const m of messages) {
     // Task rows carry per-fire flagIntent pins too.
     if (m.kind !== 'chat' && m.kind !== 'chat-sdk' && m.kind !== 'task') continue;
@@ -3124,43 +3460,28 @@ export function applyFlagBatch(
     if (options.ignoreTaskFlagIntents && m.kind === 'task') continue;
     try {
       const parsed = JSON.parse(m.content) as { flagIntent?: FlagIntent; flagAck?: unknown };
-      if (parsed.flagIntent) {
-        intent = parsed.flagIntent;
-        intentTyped = typeof parsed.flagAck === 'string';
-        break;
-      }
+      if (parsed.flagIntent) intents.push({ intent: parsed.flagIntent, typed: typeof parsed.flagAck === 'string' });
     } catch {
       // malformed content row
     }
   }
 
-  if (intent) {
-    if (intent.clearStickyModel) {
-      clearStickyModel();
-    } else if (intent.stickyModel) {
-      setStickyModel(intent.stickyModel);
-    }
-    if (intent.clearStickyEffort) {
-      clearStickyEffort();
-    } else if (intent.stickyEffort) {
-      setStickyEffort(intent.stickyEffort);
-    }
-    if (intent.clearStickyUltracode) {
-      clearStickyUltracode();
-    } else if (intent.stickyUltracode) {
-      setStickyUltracode(true);
-    } else if (intent.stickyEffort !== undefined) {
-      // A plain effort change (stickyEffort set without the ultracode flag)
-      // turns ultracode off — `-e high` after `-e ultracode` means plain high.
-      clearStickyUltracode();
-    }
-    if (providerContract(providerName).turnFast && intent.stickyFast !== undefined) {
-      setStickyFast(intent.stickyFast);
-    }
-  }
+  // A batch can hold several flag rows (two typed flags, or switches a call wrote unwoken), and each was already
+  // acknowledged in the thread, so each applies in order: a later row's set or clear replaces an earlier one's.
+  for (const { intent } of intents) applyStickyIntent(intent, providerName);
 
-  const turn = intent && (intentTyped || everyTriggerShares(messages, intent, options)) ? intent : undefined;
-  const requestedModel = turn?.turnModel ?? getStickyModel();
+  // A one-turn field comes from the last row that carries it among the rows that may steer this turn: a typed flag,
+  // or a pin every trigger in the batch shares. Rows passing the shared-pin test carry the same model and effort, so
+  // no pair is assembled that nobody configured.
+  const turn: FlagIntent = {};
+  let turnSpeedTier: CodexSpeedTier | undefined;
+  for (const { intent, typed } of intents) {
+    if (!typed && !everyTriggerShares(messages, intent, options)) continue;
+    turnSpeedTier = requestedSpeedTier(intent.turnSpeed, intent.turnFast) ?? turnSpeedTier;
+    for (const field of ['turnModel', 'turnEffort', 'turnUltracode'] as const)
+      if (intent[field] !== undefined) Object.assign(turn, { [field]: intent[field] });
+  }
+  const requestedModel = turn.turnModel ?? getStickyModel();
   // Pins are validated against the PRIMARY provider and stickies persist, so
   // under a fallback a pin can name the other provider's model. Ignore it for
   // this provider only; the sticky stays, and `ignoredModel` says so once.
@@ -3169,20 +3490,23 @@ export function applyFlagBatch(
   const ignoredModel = model === requestedModel ? undefined : requestedModel;
   // Explicit only when this batch carried a `-m`; the stored sticky is not a fresh request.
   const ignoredModelWasExplicit =
-    ignoredModel !== undefined && (turn?.turnModel !== undefined || intent?.stickyModel !== undefined);
+    ignoredModel !== undefined &&
+    (turn.turnModel !== undefined || intents.some(({ intent }) => intent.stickyModel !== undefined));
   // Effort here is USER INTENT ONLY: defaults belong to each provider, since
   // only it knows the final model.
-  const effort = turn?.turnEffort ?? getStickyEffort();
-  const ultracode = turn?.turnUltracode ?? getStickyUltracode() ?? false;
+  const effort = turn.turnEffort ?? getStickyEffort();
+  const ultracode = turn.turnUltracode ?? getStickyUltracode() ?? false;
   // A sticky survives provider migrations; a provider without the toggle must not see it, or it would
   // perturb the query or trigger a false mid-turn restart.
-  const fast = providerContract(providerName).turnFast ? (turn?.turnFast ?? getStickyFast() ?? false) : false;
+  const oneTurnSpeed = providerContract(providerName).turnSpeedTier && turnSpeedTier !== undefined;
+  const speedTier = oneTurnSpeed ? turnSpeedTier : stickySpeedForProvider(providerName);
 
   return {
     model,
     effort,
     ultracode,
-    fast,
+    speedTier,
+    ...(oneTurnSpeed ? { oneTurnSpeed } : {}),
     ...(ignoredModel !== undefined ? { ignoredModel, ignoredModelWasExplicit } : {}),
   };
 }
@@ -3330,7 +3654,8 @@ function effectiveTurnSettings(
   model?: string;
   effort?: string;
   ultracode?: boolean;
-  fast: boolean;
+  speedTier?: CodexSpeedTier;
+  oneTurnSpeed?: boolean;
   ignoredModel?: string;
   ignoredModelWasExplicit?: boolean;
 } {
@@ -3343,7 +3668,7 @@ function effectiveTurnSettings(
     // Task pins cannot express ultracode (`validateTaskPin` refuses it), so a
     // sticky one is pure inheritance.
     ultracode: false,
-    fast: flagBatch.fast,
+    speedTier: flagBatch.speedTier,
   };
 }
 

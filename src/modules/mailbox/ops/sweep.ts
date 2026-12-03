@@ -107,6 +107,11 @@ export function expireStalePending(db: Database.Database, maxAgeMs: number): num
               WHERE target.id = substr(messages_in.id, 8)
                 AND target.status IN ('pending', 'paused', 'processing')
            )
+         )
+         AND NOT (
+           kind = 'system'
+           AND json_valid(content)
+           AND json_extract(content, '$.subtype') IS 'provider_fallback_return'
          )`,
     )
     .run(cutoffIso, cutoffIso);

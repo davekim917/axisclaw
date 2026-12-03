@@ -74,7 +74,7 @@ function formatEnvReply(target: RenderTarget, service: string, read: EnvRead, ke
 
 function readTarget(content: Record<string, unknown>, agentGroupId: string): RenderTarget | { error: string } {
   if (typeof content.target !== 'string') return { error: 'target is required' };
-  const target = loadTarget(content.target);
+  const target = loadTarget(content.target, undefined, { agentGroupId, kind: 'render' });
   if ('error' in target) return target;
   if (target.kind !== 'render') return { error: `${target.label} is not a Render target` };
   if (!target.agentGroups.includes(agentGroupId)) return { error: `this agent may not read ${target.label}` };

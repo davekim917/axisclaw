@@ -142,4 +142,23 @@ describe('every declared ColumnDef name is normalization-safe', () => {
 
     expect(broken).toEqual([]);
   });
+
+  it('every declared alias is a key the dispatcher leaves as it is', () => {
+    // An alias is matched after normalization, so one with a hyphen could never be matched.
+    const offenders: string[] = [];
+    let visited = 0;
+    for (const resource of resources) {
+      for (const [verb, op] of Object.entries(resource.customOperations ?? {})) {
+        for (const def of op.args ?? []) {
+          for (const alias of def.aliases ?? []) {
+            visited += 1;
+            if (!/^[A-Za-z0-9_]+$/.test(alias) || alias === def.name)
+              offenders.push(`${resource.plural} ${verb}.${alias}`);
+          }
+        }
+      }
+    }
+    expect(offenders).toEqual([]);
+    expect(visited).toBeGreaterThan(0);
+  });
 });

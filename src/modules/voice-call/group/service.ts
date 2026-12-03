@@ -10,6 +10,7 @@ import { getMessagingGroup } from '../../../db/messaging-groups.js';
 import { getSession } from '../../../db/sessions.js';
 import { onHostShutdown, onHostStart } from '../../../host-lifecycle.js';
 import { log } from '../../../log.js';
+import type { AppliedMessageFlags } from '../../../message-flags.js';
 import { requestWake } from '../../../request-wake.js';
 import { SessionWriteRefusedError, writeSessionMessage } from '../../../session-manager.js';
 import { formatLocalTime } from '../../../timezone.js';
@@ -29,7 +30,14 @@ import {
   whoCanSee,
 } from './place.js';
 import { openLiveCall, readCodexLogin } from '../live.js';
-import { groupRequestText, platformName, sharedFileNote, sharedFileText, voiceMirror } from '../prompts.js';
+import {
+  CALL_NOTICE_MARK,
+  groupRequestText,
+  platformName,
+  sharedFileNote,
+  sharedFileText,
+  voiceMirror,
+} from '../prompts.js';
 import { groupCallSessions, type CallPageEvent, type CallRoute } from '../registry.js';
 import {
   deliverText,
@@ -43,6 +51,7 @@ import {
   voiceFor,
 } from '../service.js';
 import { followSessionFeed } from '../session-feed.js';
+import { switchCallSettings, writeCallMessage } from '../call-writes.js';
 import {
   FRAME_SECONDS,
   nameMatcher,
@@ -272,7 +281,7 @@ const byDm: LinkDelivery<LinkSent> = async (call, userId) => {
   return async (person) => {
     await deliverText(
       dmRoute(dm),
-      `📞 Tap to join the call with ${call.agentName}: ${groupCallUrl(person.linkId)}\nIt works once and expires at ${formatLocalTime(new Date(person.linkExpiresAt).toISOString(), TIMEZONE)}. Anyone with this link joins as you, so don't forward it.`,
+      `${CALL_NOTICE_MARK} Tap to join the call with ${call.agentName}: ${groupCallUrl(person.linkId)}\nIt works once and expires at ${formatLocalTime(new Date(person.linkExpiresAt).toISOString(), TIMEZONE)}. Anyone with this link joins as you, so don't forward it.`,
     );
     return linkSent(person);
   };
@@ -546,7 +555,7 @@ async function openOrFindCall<R extends LinkSent>(
   if (!('dm' in place))
     void deliverText(
       route,
-      `📞 ${neutralizeMentions(sent.sentTo)} started a call with ${call.agentName}. Anyone in this channel can join: ask ${call.agentName} to add you, and the link comes to your DM.`,
+      `${CALL_NOTICE_MARK} ${neutralizeMentions(sent.sentTo)} started a call with ${call.agentName}. Anyone in this channel can join: ask ${call.agentName} to add you, and the link comes to your DM.`,
     ).catch((err: unknown) => log.warn('Group call: thread post failed', { callId: call.id.slice(0, 8), err }));
   void setUpRoom(call);
   log.info('Group call started', { callId: call.id.slice(0, 8), sessionId: session.id });
@@ -922,6 +931,7 @@ async function startVoice(call: GroupCall): Promise<void> {
         callerName: 'dm' in call.place ? (call.people.get(call.place.ownerId)?.name ?? 'the caller') : 'the group',
         group: true,
         platform: platformName(call.route.channelType),
+        callId: call.id.slice(0, 8),
       },
       portsFor(call),
     );
@@ -959,8 +969,45 @@ async function admit(call: GroupCall, turn: string, now: number): Promise<Admitt
   };
 }
 
+const groupIdPrefix = (call: GroupCall) => `voice-${call.id}-`;
+
+/**
+ * No sender id: who spoke is a guess, so the host's privileged actions see an unidentified sender and ask for an
+ * approval instead of acting for anyone.
+ */
+function injectInGroup(
+  call: GroupCall,
+  text: string,
+  wake: boolean,
+  sender?: string,
+): { id: string; written: Promise<void> } {
+  call.requests += 1;
+  const id = `${groupIdPrefix(call)}${call.requests}`;
+  return { id, written: writeInGroup(call, id, text, wake, sender) };
+}
+
+function writeInGroup(
+  call: GroupCall,
+  id: string,
+  text: string,
+  wake: boolean,
+  sender?: string,
+  flags?: AppliedMessageFlags,
+): Promise<void> {
+  const content = JSON.stringify({ text, sender: sender ?? 'Group call' });
+  return writeCallMessage(
+    call,
+    { id, content, wake, flags },
+    () => !wake || call.state === 'live' || { ok: false, reason: 'the group call ended' },
+  ).then(async () => {
+    if (!wake) return;
+    const session = await getSession(call.sessionId);
+    if (session) await requestWake(session, 'inbound-message').catch(() => undefined);
+  });
+}
+
 function portsFor(call: GroupCall): CallPorts {
-  const prefix = `voice-${call.id}-`;
+  const prefix = groupIdPrefix(call);
   return {
     openLive: ({ offer, instructions, onEvent }) =>
       openLiveCall({
@@ -971,35 +1018,20 @@ function portsFor(call: GroupCall): CallPorts {
         voice: voiceFor(call.agentGroupId),
       }),
     feed: (onEvent) =>
-      followSessionFeed({ agentGroupId: call.agentGroupId, sessionId: call.sessionId }, call.route, prefix, onEvent),
+      followSessionFeed(
+        { agentGroupId: call.agentGroupId, sessionId: call.sessionId, agentName: call.agentName },
+        call.route,
+        prefix,
+        onEvent,
+      ),
     admit: (_delegationId, turn, arrivedAtMs) => admit(call, turn, arrivedAtMs),
-    // No sender id: who spoke is a guess, so the host's privileged actions see an unidentified sender and ask for
-    // an approval instead of acting for anyone.
-    inject: (text, wake, sender) => {
-      call.requests += 1;
-      const id = `${prefix}${call.requests}`;
-      const written = writeSessionMessage(
-        call.agentGroupId,
-        call.sessionId,
-        {
-          id,
-          kind: 'chat',
-          timestamp: new Date().toISOString(),
-          platformId: call.route.platformId,
-          channelType: call.route.channelType,
-          messagingGroupId: call.route.messagingGroupId,
-          threadId: call.route.threadId,
-          content: JSON.stringify({ text, sender: sender ?? 'Group call' }),
-          trigger: wake ? 1 : 0,
-        },
-        { guard: () => !wake || call.state === 'live' || { ok: false, reason: 'the group call ended' } },
-      ).then(async () => {
-        if (!wake) return;
-        const session = await getSession(call.sessionId);
-        if (session) await requestWake(session, 'inbound-message').catch(() => undefined);
-      });
-      return { id, written };
-    },
+    inject: (text, wake, sender) => injectInGroup(call, text, wake, sender),
+    switchSettings: (flags) =>
+      switchCallSettings(
+        { sessionId: call.sessionId, route: call.route, idPrefix: prefix },
+        flags,
+        (id, text, applied) => writeInGroup(call, id, text, false, 'Someone on the call (voice)', applied),
+      ),
     mirror: (text) =>
       void deliverText(call.route, neutralizeMentions(text)).catch((err: unknown) =>
         log.warn('Group call: thread post failed', { callId: call.id.slice(0, 8), err }),
@@ -1020,8 +1052,8 @@ async function endGroupCall(call: GroupCall, reason: string): Promise<void> {
   call.state = 'ended';
   call.settle();
   call.voice?.end({ dropped: false, reason });
-  void deliverText(call.route, `📞 Call with ${call.agentName} ended: ${reason}`).catch((err: unknown) =>
-    log.warn('Group call: thread post failed', { callId: call.id.slice(0, 8), err }),
+  void deliverText(call.route, `${CALL_NOTICE_MARK} Call with ${call.agentName} ended: ${reason}`).catch(
+    (err: unknown) => log.warn('Group call: thread post failed', { callId: call.id.slice(0, 8), err }),
   );
   for (const person of call.people.values()) {
     closeStreams(person, reason);

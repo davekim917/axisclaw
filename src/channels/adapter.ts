@@ -71,7 +71,8 @@ export interface ChannelConnectionRestored {
 export interface ChannelRecoveryTarget {
   platformId: string;
   threadId: string | null;
-  isDM: boolean;
+  /** A 1:1 DM; unset when nothing says either way. */
+  isDM?: boolean;
 }
 
 export interface ChannelRecoveryRequest extends ChannelConnectionRestored {
@@ -166,6 +167,8 @@ export interface InboundMessage {
   /** Inverse of isDM, kept for upstream paths that key off isGroup. */
   isGroup?: boolean;
   recovered?: boolean;
+  /** Made by the host for a platform event that is not a message (a Slack stop press): `id` names no platform message. */
+  synthetic?: true;
 }
 
 /** A file attachment to deliver alongside a message. */
@@ -184,6 +187,18 @@ export interface OutboundMessage {
    * thread opened for it outlasts a report thread, and a root post opens that thread at once.
    */
   workstreamThread?: boolean;
+  /**
+   * Set by the host from the posting task series' `--thread-hide`: how long a thread this post opens stays visible
+   * after its last message. Wins over `workstreamThread` for that duration. Platforms without auto-hide ignore it.
+   */
+  threadHide?: ThreadHide;
+}
+
+export const THREAD_HIDE_VALUES = ['1h', '1d', '3d', '1w'] as const;
+export type ThreadHide = (typeof THREAD_HIDE_VALUES)[number];
+
+export function isThreadHide(value: unknown): value is ThreadHide {
+  return typeof value === 'string' && (THREAD_HIDE_VALUES as readonly string[]).includes(value);
 }
 
 /** Discovered conversation info (from syncConversations). */
@@ -262,13 +277,21 @@ export function storedGroupDmMembers(name: string): { names: string[]; total: nu
   return { names, total: names.length + (overflow ? Number(overflow[1]) : 0), listed };
 }
 
-/** Discord's limit, the one platform here whose threads have names. */
+/** Discord's limit, the lower of the two platforms here whose threads have names (Slack agent sessions: 200). */
 export const MAX_THREAD_NAME_CHARS = 100;
 
 export class ChannelRateLimitedError extends Error {
   constructor(readonly retryAfterMs: number) {
     super(`Rate limited for ${retryAfterMs} ms`);
     this.name = 'ChannelRateLimitedError';
+  }
+}
+
+/** The platform refused the name itself: sending the same name again cannot succeed. */
+export class ChannelNameRefusedError extends Error {
+  constructor(message: string, options?: ErrorOptions) {
+    super(message, options);
+    this.name = 'ChannelNameRefusedError';
   }
 }
 
@@ -363,8 +386,13 @@ export interface ChannelAdapter {
   deliver(platformId: string, threadId: string | null, message: OutboundMessage): Promise<string | undefined>;
 
   // Optional
-  /** `status` is the platform's status-line text where it has one; others ignore it. */
-  setTyping?(platformId: string, threadId: string | null, status?: string): Promise<void>;
+  /**
+   * `status` is the platform's status-line text where it has one; others ignore it. `worker` names the host session
+   * that is working, so a conversation two sessions share stays working until both stop.
+   */
+  setTyping?(platformId: string, threadId: string | null, status?: string, worker?: string): Promise<void>;
+  /** `worker` stopped working here. For a platform whose working state outlives a post (a Slack agent session). */
+  clearTyping?(platformId: string, threadId: string | null, worker?: string): Promise<void>;
   /** Used by delivery to remove orphan thinking-status messages once the final reply lands. */
   deleteMessage?(platformId: string, threadId: string | null, messageId: string): Promise<void>;
   syncConversations?(): Promise<ConversationInfo[]>;
@@ -467,6 +495,12 @@ export interface ChannelAdapter {
   renameThread?(threadId: string, name: string): Promise<string>;
 
   /**
+   * The name `renameThread` is sent for `title`, for a platform that refuses some characters in a name. `strict` is the
+   * narrower form, tried once after a {@link ChannelNameRefusedError}. Absent: the title is sent as it is.
+   */
+  threadNameFor?(title: string, strict: boolean): string;
+
+  /**
    * Declared wiring-time defaults for this channel. Optional for backward
    * compatibility with stale adapter copies; absent → core fallback
    * (fallbackChannelDefaults(supportsThreads), see channel-registry.ts).
@@ -490,6 +524,8 @@ export interface ChannelRegistration {
    * modules pass the same const here and to the adapter/bridge.
    */
   defaults?: ChannelDefaults;
+  /** Classify a namespaced platform ID without instantiating the adapter. */
+  isDirectMessage?: (platformId: string) => boolean;
   containerConfig?: {
     mounts?: Array<{ hostPath: string; containerPath: string; readonly: boolean }>;
     env?: Record<string, string>;

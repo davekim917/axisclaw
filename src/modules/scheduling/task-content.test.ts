@@ -9,6 +9,7 @@ describe('parseTaskContent', () => {
       script: 'check.sh',
       scriptHost: true,
       threadAnchor: false,
+      threadHide: '1h',
       originSessionId: 'sess-1',
     });
     expect(parseTaskContent(raw)).toEqual({
@@ -16,6 +17,7 @@ describe('parseTaskContent', () => {
       script: 'check.sh',
       scriptHost: true,
       threadAnchor: false,
+      threadHide: '1h',
       originSessionId: 'sess-1',
     });
   });
@@ -29,8 +31,13 @@ describe('parseTaskContent', () => {
       script: null,
       scriptHost: false,
       threadAnchor: true,
+      threadHide: null,
       originSessionId: null,
     });
+  });
+
+  it('drops a thread-hide value the platform does not offer', () => {
+    expect(parseTaskContent(JSON.stringify({ prompt: 'x', threadHide: '2h' })).threadHide).toBeNull();
   });
 
   it('defaults missing fields on a partial JSON envelope', () => {
@@ -39,6 +46,7 @@ describe('parseTaskContent', () => {
       script: null,
       scriptHost: false,
       threadAnchor: true,
+      threadHide: null,
       originSessionId: null,
     });
   });

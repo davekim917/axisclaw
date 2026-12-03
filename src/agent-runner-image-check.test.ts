@@ -11,6 +11,7 @@ import {
   classifyLabels,
   computeAgentRunnerDepsHash,
   LABEL_RETRY_DELAY_MS,
+  readImageCodexVersion,
   DEPS_DRIFT_CACHE_TTL_MS,
   resetDepsDriftCacheForTests,
 } from './agent-runner-image-check.js';
@@ -163,6 +164,36 @@ describe('checkAgentRunnerDepsDrift label-read classification', () => {
     expect(r.lookup.kind).toBe('missing');
     expect(r.message).toMatch(/the image is labeled but carries no such label/);
     expect(r.message).toMatch(/rebuild: cd container\/agent-runner && bun install/);
+  });
+
+  it('reports the Codex version from the same read, and null for an image built before the label', async () => {
+    const expected = await computeAgentRunnerDepsHash();
+    const labeledCodex = scriptedInspect([
+      JSON.stringify({ 'nanoclaw.agentRunnerDepsHash': expected, 'nanoclaw.codexVersion': '0.172.0' }),
+    ]);
+
+    const r = await checkAgentRunnerDepsDrift(CONTAINER_IMAGE, { inspect: labeledCodex.run, retryDelayMs: 0 });
+
+    expect(r.ok).toBe(true);
+    expect(r.codexVersion).toBe('0.172.0');
+    expect(labeledCodex.calls()).toBe(1);
+    resetDepsDriftCacheForTests();
+    const unlabeled = scriptedInspect([labeled(expected)]);
+    expect(
+      (await checkAgentRunnerDepsDrift(CONTAINER_IMAGE, { inspect: unlabeled.run, retryDelayMs: 0 })).codexVersion,
+    ).toBeNull();
+  });
+
+  it('reads an image Codex version on its own, re-reading once through a mid-relabel empty map', async () => {
+    const codex = JSON.stringify({ 'nanoclaw.codexVersion': '0.172.0' });
+    expect(await readImageCodexVersion('example-image', scriptedInspect(['null', codex]).run, 0)).toBe('0.172.0');
+    expect(
+      await readImageCodexVersion('example-image', scriptedInspect([labeled('0000000000000000')]).run, 0),
+    ).toBeNull();
+    const failing = async () => {
+      throw new Error('Cannot connect to the Docker daemon');
+    };
+    expect(await readImageCodexVersion('example-image', failing, 0)).toBeNull();
   });
 
   it('still refuses on real drift, with no retry', async () => {

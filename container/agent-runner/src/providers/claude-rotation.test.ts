@@ -1,14 +1,14 @@
-import { afterEach, beforeEach, describe, expect, it } from 'bun:test';
+import { afterEach, beforeEach, describe, expect, it, setSystemTime } from 'bun:test';
+import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { MEMORY_SESSION_HOOK } from '../memory/session-hook.js';
 import { activeCredentialRing } from './claude-credential-ring.js';
 import { _setSdkQueryForTesting, ClaudeProvider } from './claude.js';
-import { getCredentialSlot, setCredentialSlot } from '../modules/mailbox/session-state.js';
+import { getCredentialRefusals, setCredentialRefusals } from '../modules/mailbox/session-state.js';
 import { initTestSessionDb } from '../modules/mailbox/testing.js';
 
-/** A slot is saved once it serves a turn, so a respawn can never resume one that was only rotated onto. */
 async function serveATurn(provider: ClaudeProvider): Promise<void> {
   const home = fs.mkdtempSync(path.join(os.tmpdir(), 'claude-rotation-'));
   const savedHome = process.env.HOME;
@@ -36,7 +36,7 @@ async function serveATurn(provider: ClaudeProvider): Promise<void> {
 // give up only after a full cycle, and reset that budget per turn.
 describe('ClaudeProvider OAuth circular rotation', () => {
   const saved = process.env.CLAUDE_CODE_OAUTH_TOKEN;
-  // rotateApiKey persists the slot name to session state, which opens the
+  // rotateApiKey records the refused slot in session state, which opens the
   // outbound session DB — every rotating test needs the in-memory one so no
   // test ever touches the production path.
   beforeEach(() => {
@@ -170,7 +170,7 @@ describe('ClaudeProvider ANTHROPIC_API_KEY fallback rotation reports slot/positi
     };
     const p = new ClaudeProvider({ env });
     p.rotateApiKey(); // → fallback-two (the last slot in this pool)
-    expect(getCredentialSlot('claude')).toBeUndefined();
+    expect(getCredentialRefusals('claude')).toEqual({});
 
     // A "respawn" is just a fresh instance over the same declared env — its
     // own `nextFallback` starts at 0 regardless of what the prior instance
@@ -187,106 +187,24 @@ describe('ClaudeProvider ANTHROPIC_API_KEY fallback rotation reports slot/positi
   });
 });
 
-// Deliverable C: the active ring/fallback slot survives a container respawn
-// by round-tripping through session_state, so a fresh container doesn't burn
-// a rejected turn on the primary before replaying its way back to the
-// credential that was already known-healthy.
-describe('ClaudeProvider credential slot persists across a simulated respawn', () => {
-  beforeEach(() => {
-    initTestSessionDb();
-  });
-  afterEach(() => {
-    delete process.env.CLAUDE_CODE_OAUTH_TOKEN_0;
-  });
+const HOUR_MS = 60 * 60_000;
+const later = (ms: number) => new Date(Date.now() + ms).toISOString();
+const fp = (token: string) => createHash('sha256').update(token).digest('hex');
 
-  const savedOauth = process.env.CLAUDE_CODE_OAUTH_TOKEN;
-  afterEach(() => {
-    if (savedOauth === undefined) delete process.env.CLAUDE_CODE_OAUTH_TOKEN;
-    else process.env.CLAUDE_CODE_OAUTH_TOKEN = savedOauth;
-  });
+/** A respawn is a fresh process and instance over the same env, its start chosen at `atMs` once the mailbox is up. */
+function respawn(env: Record<string, string>, atMs?: number): ClaudeProvider {
+  process.env.CLAUDE_CODE_OAUTH_TOKEN = env.CLAUDE_CODE_OAUTH_TOKEN;
+  const provider = new ClaudeProvider({ env });
+  if (atMs !== undefined) setSystemTime(new Date(atMs));
+  try {
+    provider.restorePersistedCredentialSlot();
+  } finally {
+    setSystemTime();
+  }
+  return provider;
+}
 
-  const oauthEnv = {
-    CLAUDE_CODE_OAUTH_TOKEN: 'primary',
-    CLAUDE_CODE_OAUTH_TOKEN_2: 'two',
-    CLAUDE_CODE_OAUTH_TOKEN_3: 'three',
-  };
-
-
-  it('a slot that served a turn is saved, and a fresh instance restores onto it', async () => {
-    const first = new ClaudeProvider({ env: oauthEnv });
-    first.resetRotationCycle();
-    first.rotateApiKey(); // → two
-    first.rotateApiKey(); // → three
-    expect(getCredentialSlot('claude')).toBeUndefined();
-    await serveATurn(first);
-    expect(getCredentialSlot('claude')).toBe('CLAUDE_CODE_OAUTH_TOKEN_3');
-
-    // Simulate a respawn: a brand-new instance, same env. The constructor
-    // deliberately does not touch session state; the runner entrypoint
-    // calls the restore once the mailbox is up, so the test does the same.
-    const second = new ClaudeProvider({ env: oauthEnv });
-    second.restorePersistedCredentialSlot();
-    expect(process.env.CLAUDE_CODE_OAUTH_TOKEN).toBe('three');
-    // The restored ring position is what the next rotation advances from —
-    // wrapping past "three" lands back on the primary, exactly as it would
-    // have on the ORIGINAL instance had it kept running.
-    second.resetRotationCycle();
-    expect(second.rotateApiKey()).toEqual({
-      rotated: true,
-      slot: 'CLAUDE_CODE_OAUTH_TOKEN',
-      position: 1,
-      ringSize: 3,
-    });
-  });
-
-  it('keeps every slot readable from process.env after the active one overwrites the primary', () => {
-    process.env.CLAUDE_CODE_OAUTH_TOKEN = 'primary';
-    process.env.CLAUDE_CODE_OAUTH_TOKEN_2 = 'two';
-    try {
-      const provider = new ClaudeProvider({ env: { CLAUDE_CODE_OAUTH_TOKEN: 'primary', CLAUDE_CODE_OAUTH_TOKEN_2: 'two' } });
-      provider.resetRotationCycle();
-      provider.rotateApiKey(); // → two
-
-      expect(process.env.CLAUDE_CODE_OAUTH_TOKEN).toBe('two');
-      expect(activeCredentialRing(process.env).map((slot) => slot.value)).toEqual(['two', 'primary']);
-    } finally {
-      delete process.env.CLAUDE_CODE_OAUTH_TOKEN_2;
-    }
-  });
-
-  it('an unknown persisted slot (env changed since it was written) is ignored, staying on the primary', () => {
-    setCredentialSlot('claude', 'CLAUDE_CODE_OAUTH_TOKEN_9');
-    const p = new ClaudeProvider({ env: oauthEnv });
-    p.restorePersistedCredentialSlot();
-    // Restore found nothing usable, so the ring stays at its default
-    // (primary) — proven the same way as the "no persisted slot" case.
-    p.resetRotationCycle();
-    expect(p.rotateApiKey()).toEqual({
-      rotated: true,
-      slot: 'CLAUDE_CODE_OAUTH_TOKEN_2',
-      position: 2,
-      ringSize: 3,
-    });
-  });
-
-  it('no persisted slot leaves a fresh instance on the primary', () => {
-    const p = new ClaudeProvider({ env: oauthEnv });
-    p.restorePersistedCredentialSlot();
-    expect(getCredentialSlot('claude')).toBeUndefined();
-    // Restore is a no-op with nothing persisted, so the ring position stays
-    // at its default (primary) — proven by the first rotation landing on
-    // slot 2, not somewhere already advanced.
-    p.resetRotationCycle();
-    expect(p.rotateApiKey()).toEqual({
-      rotated: true,
-      slot: 'CLAUDE_CODE_OAUTH_TOKEN_2',
-      position: 2,
-      ringSize: 3,
-    });
-  });
-});
-
-describe('ClaudeProvider never restores a slot the host marked spent', () => {
+describe('ClaudeProvider respawn start slot', () => {
   const savedOauth = process.env.CLAUDE_CODE_OAUTH_TOKEN;
   beforeEach(() => {
     initTestSessionDb();
@@ -304,42 +222,117 @@ describe('ClaudeProvider never restores a slot the host marked spent', () => {
     CLAUDE_CODE_OAUTH_TOKEN_3: 'three',
   };
 
-  it('restores the persisted slot when the host has not marked it', () => {
-    setCredentialSlot('claude', 'CLAUDE_CODE_OAUTH_TOKEN_3');
+  it('skips every slot it rotated off, and rotates on from the slot it starts on', async () => {
+    const first = new ClaudeProvider({ env: oauthEnv });
+    first.resetRotationCycle();
+    first.rotateApiKey(); // → two
+    first.rotateApiKey(); // → three
+    await serveATurn(first);
+
+    const second = respawn(oauthEnv);
+    expect(process.env.CLAUDE_CODE_OAUTH_TOKEN).toBe('three');
+    second.resetRotationCycle();
+    expect(second.rotateApiKey()).toEqual({
+      rotated: true,
+      slot: 'CLAUDE_CODE_OAUTH_TOKEN',
+      position: 1,
+      ringSize: 3,
+    });
+  });
+
+  it('holds a refusal that reported no reset for an hour', () => {
+    const first = new ClaudeProvider({ env: oauthEnv });
+    first.resetRotationCycle();
+    const refusedAt = Date.now();
+    first.rotateApiKey(new Error('upstream refused the turn'));
+
+    respawn(oauthEnv, refusedAt + HOUR_MS - 60_000);
+    expect(process.env.CLAUDE_CODE_OAUTH_TOKEN).toBe('two');
+    respawn(oauthEnv, refusedAt + HOUR_MS + 60_000);
+    expect(process.env.CLAUDE_CODE_OAUTH_TOKEN).toBe('primary');
+  });
+
+  it('drops refusals whose time has passed from session state', () => {
+    setCredentialRefusals('claude', { [fp('primary')]: later(-60_000), [fp('two')]: later(HOUR_MS) });
+    respawn(oauthEnv);
+    expect(process.env.CLAUDE_CODE_OAUTH_TOKEN).toBe('primary');
+    expect(Object.keys(getCredentialRefusals('claude'))).toEqual([fp('two')]);
+  });
+
+  it('keeps every slot readable from process.env after the active one overwrites the primary', () => {
+    process.env.CLAUDE_CODE_OAUTH_TOKEN = 'primary';
+    process.env.CLAUDE_CODE_OAUTH_TOKEN_2 = 'two';
+    try {
+      const provider = new ClaudeProvider({ env: { CLAUDE_CODE_OAUTH_TOKEN: 'primary', CLAUDE_CODE_OAUTH_TOKEN_2: 'two' } });
+      provider.resetRotationCycle();
+      provider.rotateApiKey(); // → two
+
+      expect(process.env.CLAUDE_CODE_OAUTH_TOKEN).toBe('two');
+      expect(activeCredentialRing(process.env).map((slot) => slot.value)).toEqual(['two', 'primary']);
+    } finally {
+      delete process.env.CLAUDE_CODE_OAUTH_TOKEN_2;
+    }
+  });
+
+  it('starts on a refused slot once its token was replaced', () => {
+    const first = new ClaudeProvider({ env: { ...oauthEnv, CLAUDE_CODE_OAUTH_TOKEN: 'retired-primary' } });
+    first.resetRotationCycle();
+    first.rotateApiKey(new Error('upstream refused the turn'));
+
+    const p = respawn(oauthEnv);
+    expect(process.env.CLAUDE_CODE_OAUTH_TOKEN).toBe('primary');
+    p.resetRotationCycle();
+    expect(p.rotateApiKey()).toEqual({
+      rotated: true,
+      slot: 'CLAUDE_CODE_OAUTH_TOKEN_2',
+      position: 2,
+      ringSize: 3,
+    });
+  });
+
+  it('no recorded refusal leaves a fresh instance on the primary', () => {
+    const p = respawn(oauthEnv);
+    expect(getCredentialRefusals('claude')).toEqual({});
+    p.resetRotationCycle();
+    expect(p.rotateApiKey()).toEqual({
+      rotated: true,
+      slot: 'CLAUDE_CODE_OAUTH_TOKEN_2',
+      position: 2,
+      ringSize: 3,
+    });
+  });
+
+  it('skips a slot the host marks spent as well as one the session holds refused', () => {
+    setCredentialRefusals('claude', { [fp('two')]: later(HOUR_MS) });
     process.env.CLAUDE_SPENT_SLOTS = 'CLAUDE_CODE_OAUTH_TOKEN';
-    new ClaudeProvider({ env: oauthEnv }).restorePersistedCredentialSlot();
+    respawn(oauthEnv);
     expect(process.env.CLAUDE_CODE_OAUTH_TOKEN).toBe('three');
   });
 
-  it('starts on the first unmarked slot when the persisted one is marked', () => {
-    setCredentialSlot('claude', 'CLAUDE_CODE_OAUTH_TOKEN_2');
+  it('starts on the first unmarked slot, and rotates on from it', () => {
     process.env.CLAUDE_SPENT_SLOTS = 'CLAUDE_CODE_OAUTH_TOKEN,CLAUDE_CODE_OAUTH_TOKEN_2';
-    const p = new ClaudeProvider({ env: oauthEnv });
-    p.restorePersistedCredentialSlot();
+    const p = respawn(oauthEnv);
     expect(process.env.CLAUDE_CODE_OAUTH_TOKEN).toBe('three');
     p.resetRotationCycle();
     expect(p.rotateApiKey()).toMatchObject({ rotated: true, slot: 'CLAUDE_CODE_OAUTH_TOKEN' });
   });
 
-  it('replaces a marked persisted slot with the primary once the primary serves', async () => {
-    process.env.CLAUDE_CODE_OAUTH_TOKEN = 'primary';
-    setCredentialSlot('claude', 'CLAUDE_CODE_OAUTH_TOKEN_2');
-    process.env.CLAUDE_SPENT_SLOTS = 'CLAUDE_CODE_OAUTH_TOKEN_2';
-    const p = new ClaudeProvider({ env: oauthEnv });
-    p.restorePersistedCredentialSlot();
+  it('with every slot refused or marked, lets the host marks decide, and a slot that serves drops its refusal', async () => {
+    setCredentialRefusals('claude', { [fp('primary')]: later(HOUR_MS) });
+    process.env.CLAUDE_SPENT_SLOTS = 'CLAUDE_CODE_OAUTH_TOKEN_2,CLAUDE_CODE_OAUTH_TOKEN_3';
+    const p = respawn(oauthEnv);
     expect(process.env.CLAUDE_CODE_OAUTH_TOKEN).toBe('primary');
     await serveATurn(p);
-    expect(getCredentialSlot('claude')).toBe('CLAUDE_CODE_OAUTH_TOKEN');
+    expect(getCredentialRefusals('claude')).toEqual({});
   });
 
-  it('starts past a marked primary when nothing was persisted, and stays on it otherwise', () => {
+  it('starts past a marked primary when nothing was refused, and stays on it otherwise', () => {
     process.env.CLAUDE_SPENT_SLOTS = 'CLAUDE_CODE_OAUTH_TOKEN';
-    new ClaudeProvider({ env: oauthEnv }).restorePersistedCredentialSlot();
+    respawn(oauthEnv);
     expect(process.env.CLAUDE_CODE_OAUTH_TOKEN).toBe('two');
 
-    process.env.CLAUDE_CODE_OAUTH_TOKEN = 'primary';
     process.env.CLAUDE_SPENT_SLOTS = 'CLAUDE_CODE_OAUTH_TOKEN_9';
-    new ClaudeProvider({ env: oauthEnv }).restorePersistedCredentialSlot();
+    respawn(oauthEnv);
     expect(process.env.CLAUDE_CODE_OAUTH_TOKEN).toBe('primary');
   });
 });

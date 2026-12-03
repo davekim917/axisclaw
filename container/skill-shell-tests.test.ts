@@ -7,7 +7,7 @@ import { promisify } from 'util';
 
 import type { Dirent } from 'fs';
 
-import { describe, expect, it } from 'vitest';
+import { afterAll, describe, expect, it } from 'vitest';
 
 import { allowSubprocess, enforceHermeticity } from '../src/test-hermeticity.js';
 
@@ -49,8 +49,8 @@ const SUITE_TIMEOUT_MS = 400_000;
  * Suites measured to need more than SUITE_TIMEOUT_MS, each with its own budget
  * and the measurement behind it. Timed on pristine main 44838b67 (2026-09-22),
  * run exactly as this file runs them, throttled: controller-live did not finish
- * inside 450s (the builder measured 523s with #2092's cases added); pr-gate took
- * 430s (462s on the #2092 branch). Both run hundreds of real controller fires
+ * inside 450s (the builder measured 523s with the pair-identity cases added); pr-gate took
+ * 430s (462s with them). Both run hundreds of real controller fires
  * or poll/claim loops -- they are long, not hung. A budget here is still a hang
  * detector: roughly 1.7x the slowest measurement. Every path is asserted to
  * exist below, so a rename cannot silently fall back to the default.
@@ -66,8 +66,41 @@ const SHARDED_SUITES: ReadonlyArray<string> = [
   'container/skills/smoke-test/scripts/smoke-pr-gate.test.sh',
 ];
 
-// Every shard of a suite runs at once, beside other vitest workers: keep it at 4 or below.
 const SHARDS_PER_SUITE = 4;
+
+/**
+ * Suite processes, shards included, that run at once. Each keeps about one core
+ * busy. In CI this file runs as the shell-suites job beside correctness, both
+ * under gh-runner.slice's 4-CPU cap, and correctness's serial host tests hold
+ * about one of those cores; more processes here would slow the job nearest its
+ * timeout.
+ */
+const SUITE_PROCESS_SLOTS = 3;
+
+/**
+ * Queue time counts toward vitest's clock, so a pooled case's vitest timeout is
+ * only a backstop. The hang detectors are the per-process kills in runSuite,
+ * which start when the process does.
+ */
+const POOLED_CASE_TIMEOUT_MS = 60 * 60_000;
+
+function processPool(slots: number): <T>(job: () => Promise<T>) => Promise<T> {
+  let busy = 0;
+  const waiting: Array<() => void> = [];
+  return async (job) => {
+    if (busy >= slots) await new Promise<void>((resolve) => waiting.push(resolve));
+    else busy++;
+    try {
+      return await job();
+    } finally {
+      const next = waiting.shift();
+      if (next) next();
+      else busy--;
+    }
+  };
+}
+
+const inSuiteSlot = processPool(SUITE_PROCESS_SLOTS);
 
 function suiteTimeoutMs(relPath: string): number {
   return SLOW_SUITE_TIMEOUT_MS[relPath] ?? SUITE_TIMEOUT_MS;
@@ -126,7 +159,35 @@ function discoverShellSuites(): string[] {
 }
 
 const ALL_SUITES = discoverShellSuites();
+
+/** Every __pycache__ directory under the discovery roots, repo-relative. */
+function bytecodeDirs(): string[] {
+  const found: string[] = [];
+  function walk(dir: string): void {
+    let entries: Dirent[];
+    try {
+      entries = readdirSync(dir, { withFileTypes: true });
+    } catch {
+      return;
+    }
+    for (const entry of entries) {
+      if (!entry.isDirectory() || entry.name === 'node_modules') continue;
+      const abs = path.join(dir, entry.name);
+      if (entry.name === '__pycache__') found.push(path.relative(REPO_ROOT, abs));
+      else walk(abs);
+    }
+  }
+  for (const root of DISCOVERY_ROOTS) walk(root);
+  return found.sort();
+}
+
+const BYTECODE_BEFORE = new Set(bytecodeDirs());
 const RUNNABLE_SUITES = ALL_SUITES.filter((relPath) => !EXCLUDED_REL_PATHS.has(relPath));
+// The sharded suites are the longest, so they claim slots first.
+const RUN_ORDER = [
+  ...RUNNABLE_SUITES.filter((relPath) => SHARDED_SUITES.includes(relPath)),
+  ...RUNNABLE_SUITES.filter((relPath) => !SHARDED_SUITES.includes(relPath)),
+];
 
 /**
  * A shell suite inherits only INHERITED_ENV from this process: no credentials,
@@ -152,41 +213,87 @@ function buildSuiteEnv(freshHome: string): NodeJS.ProcessEnv {
   };
 }
 
+/** What execFile's rejection carries, plus a cleanup error that came after it. */
+interface SuiteFailure {
+  code?: unknown;
+  signal?: unknown;
+  stdout?: unknown;
+  stderr?: unknown;
+  cleanupError?: unknown;
+}
+
 function formatShellSuiteFailure(relPath: string, err: unknown): string {
   const detail = err instanceof Error ? err.message : String(err);
-  const output = typeof err === 'object' && err !== null ? (err as { stdout?: unknown; stderr?: unknown }) : {};
-  return `${relPath} failed: ${detail}\n${output.stdout === undefined ? '' : String(output.stdout)}\n${
-    output.stderr === undefined ? '' : String(output.stderr)
-  }`;
+  const f: SuiteFailure = typeof err === 'object' && err !== null ? (err as SuiteFailure) : {};
+  const status = `exit code: ${String(f.code ?? 'none')}, signal: ${String(f.signal ?? 'none')}`;
+  const cleanup =
+    f.cleanupError === undefined
+      ? ''
+      : `\ncleanup also failed: ${f.cleanupError instanceof Error ? f.cleanupError.message : String(f.cleanupError)}`;
+  const stream = (value: unknown) => (value === undefined ? '' : String(value));
+  return `${relPath} failed: ${detail}\n${status}${cleanup}\n--- stdout ---\n${stream(f.stdout)}\n--- stderr ---\n${stream(f.stderr)}`;
+}
+
+/** Runs `run`, then `cleanUp`. A cleanup error rides along with the run's own failure instead of replacing it. */
+async function thenCleanUp<T>(run: () => Promise<T>, cleanUp: () => void): Promise<T> {
+  let result: T;
+  try {
+    result = await run();
+  } catch (err) {
+    const failure = typeof err === 'object' && err !== null ? err : new Error(String(err));
+    try {
+      cleanUp();
+    } catch (cleanupError) {
+      Object.assign(failure, { cleanupError });
+    }
+    throw failure;
+  }
+  cleanUp();
+  return result;
 }
 
 const execFileAsync = promisify(execFile);
 
+/** Past execFile's 1 MiB default a long suite's output was cut, and the run killed. */
+const SUITE_OUTPUT_MAX_BYTES = 64 * 1024 * 1024;
+
 async function runSuite(suitePath: string, budgetMs: number, shard: string | undefined): Promise<void> {
   const freshHome = mkdtempSync(path.join(tmpdir(), 'skill-shell-test-home-'));
-  try {
-    // The budget is enforced on the suite's whole PROCESS GROUP: vitest's own
-    // timeout only stops waiting. coreutils `timeout` runs the suite in its
-    // own process group and KILLs the group, so a hung grandchild (the 09-13
-    // orphans were a `trash` under a suite, alive 9 days) dies with it instead
-    // of outliving the run. execFile's own timeout is the backstop if
-    // `timeout` itself wedges.
-    await execFileAsync(
-      'bash',
-      ['-c', 'exec timeout -s KILL "$0" bash "$1" </dev/null', `${Math.ceil(budgetMs / 1000)}s`, suitePath],
-      {
-        encoding: 'utf-8',
-        env: { ...buildSuiteEnv(freshHome), ...(shard ? { SMOKE_SHARD: shard } : {}) },
-        timeout: budgetMs + 15_000,
-        killSignal: 'SIGKILL',
-      },
-    );
-  } finally {
-    rmSync(freshHome, { recursive: true, force: true });
-  }
+  return thenCleanUp(
+    async () => {
+      // The budget is enforced on the suite's whole PROCESS GROUP: vitest's own
+      // timeout only stops waiting. coreutils `timeout` runs the suite in its
+      // own process group and KILLs the group, so a hung grandchild (the 09-13
+      // orphans were a `trash` under a suite, alive 9 days) dies with it instead
+      // of outliving the run. execFile's own timeout is the backstop if
+      // `timeout` itself wedges.
+      await execFileAsync(
+        'bash',
+        ['-c', 'exec timeout -s KILL "$0" bash "$1" </dev/null', `${Math.ceil(budgetMs / 1000)}s`, suitePath],
+        {
+          encoding: 'utf-8',
+          env: { ...buildSuiteEnv(freshHome), ...(shard ? { SMOKE_SHARD: shard } : {}) },
+          timeout: budgetMs + 15_000,
+          killSignal: 'SIGKILL',
+          maxBuffer: SUITE_OUTPUT_MAX_BYTES,
+        },
+      );
+    },
+    () => rmSync(freshHome, { recursive: true, force: true }),
+  );
 }
 
 describe('every container skill shell test suite (*.test.sh)', () => {
+  // The suites run side by side, and smoke-acceptance fails if any __pycache__
+  // sits beside its scripts, so a suite that leaves one there fails this file
+  // whatever order the suites happened to run in.
+  afterAll(() => {
+    const left = bytecodeDirs().filter((dir) => !BYTECODE_BEFORE.has(dir));
+    expect(left, 'a suite wrote Python bytecode into the source tree: export PYTHONDONTWRITEBYTECODE=1 in it').toEqual(
+      [],
+    );
+  });
+
   it('discovery found the known shell suites (floor, not a fixed count)', () => {
     // A regression in the discovery glob (wrong directory depth, wrong
     // extension, wrong root) would otherwise silently collapse this to zero
@@ -326,6 +433,64 @@ describe('every container skill shell test suite (*.test.sh)', () => {
     }
   });
 
+  it('runs every pooled job, never more than the slot count at once', async () => {
+    const run = processPool(3);
+    let active = 0;
+    let peak = 0;
+    const done = await Promise.all(
+      Array.from({ length: 10 }, (_, i) =>
+        run(async () => {
+          active++;
+          peak = Math.max(peak, active);
+          await new Promise((resolve) => setTimeout(resolve, 5));
+          active--;
+          return i;
+        }),
+      ),
+    );
+    expect(done).toEqual(Array.from({ length: 10 }, (_, i) => i));
+    expect(peak).toBe(3);
+  });
+
+  it('reports the exit code and signal of a failed suite', () => {
+    const exited = Object.assign(new Error('Command failed'), { code: 3, signal: null });
+    const killed = Object.assign(new Error('Command failed'), { code: null, signal: 'SIGKILL' });
+    expect(formatShellSuiteFailure('container/example.test.sh', exited)).toContain('exit code: 3, signal: none');
+    expect(formatShellSuiteFailure('container/example.test.sh', killed)).toContain('exit code: none, signal: SIGKILL');
+  });
+
+  it('reports a cleanup error beside the failure it followed, not instead of it', async () => {
+    const failure = new Error('suite failed');
+    const run = thenCleanUp(
+      () => Promise.reject(failure),
+      () => {
+        throw new Error('rm failed');
+      },
+    );
+    await expect(run).rejects.toBe(failure);
+    const report = formatShellSuiteFailure('container/example.test.sh', failure);
+    expect(report).toContain('suite failed');
+    expect(report).toContain('cleanup also failed: rm failed');
+  });
+
+  it('keeps a long failing suite whole: its exit code and all of its output', async () => {
+    const dir = mkdtempSync(path.join(tmpdir(), 'skill-shell-test-long-'));
+    try {
+      const suite = path.join(dir, 'long.test.sh');
+      writeFileSync(suite, 'head -c 2097152 /dev/zero | tr "\\0" x\necho tail-marker\nexit 3\n');
+      const err: unknown = await runSuite(suite, 30_000, undefined).then(
+        () => undefined,
+        (e: unknown) => e,
+      );
+      const f = err as SuiteFailure;
+      expect(f.code).toBe(3);
+      expect(String(f.stdout).length).toBeGreaterThan(2_097_152);
+      expect(String(f.stdout)).toContain('tail-marker');
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
   it('keeps the runner error message with suite stdout and stderr', () => {
     const failure = Object.assign(new Error('spawn ENOENT'), { stdout: 'suite stdout', stderr: 'suite stderr' });
     expect(formatShellSuiteFailure('container/example.test.sh', failure)).toContain('spawn ENOENT');
@@ -333,16 +498,18 @@ describe('every container skill shell test suite (*.test.sh)', () => {
     expect(formatShellSuiteFailure('container/example.test.sh', failure)).toContain('suite stderr');
   });
 
-  for (const relPath of RUNNABLE_SUITES) {
+  for (const relPath of RUN_ORDER) {
     const suitePath = path.join(REPO_ROOT, relPath);
     const budgetMs = suiteTimeoutMs(relPath);
     const shards = SHARDED_SUITES.includes(relPath)
       ? Array.from({ length: SHARDS_PER_SUITE }, (_, i) => `${i + 1}/${SHARDS_PER_SUITE}`)
       : [undefined];
-    it(
+    it.concurrent(
       `passes: ${relPath}`,
       async () => {
-        const results = await Promise.allSettled(shards.map((shard) => runSuite(suitePath, budgetMs, shard)));
+        const results = await Promise.allSettled(
+          shards.map((shard) => inSuiteSlot(() => runSuite(suitePath, budgetMs, shard))),
+        );
         const failures = results.flatMap((result, i) =>
           result.status === 'rejected'
             ? [formatShellSuiteFailure(shards[i] ? `${relPath} [SMOKE_SHARD=${shards[i]}]` : relPath, result.reason)]
@@ -350,9 +517,9 @@ describe('every container skill shell test suite (*.test.sh)', () => {
         );
         if (failures.length > 0) throw new Error(failures.join('\n'));
       },
-      // Headroom over both kills in runSuite, so one of them is what fires and
-      // the suite's output reaches formatShellSuiteFailure.
-      budgetMs + 30_000,
+      // Over both kills in runSuite plus any queue time, so a kill is what fires
+      // and the suite's output reaches formatShellSuiteFailure.
+      POOLED_CASE_TIMEOUT_MS,
     );
   }
 });

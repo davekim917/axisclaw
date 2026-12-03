@@ -67,6 +67,11 @@ fields:
 `type` is always the first frontmatter line. When editing a file, never drop
 frontmatter fields you do not recognize.
 
+A file directly under `preferences/` is one person's, whole: it reaches them
+only through an `ids: [<platform id>, …]` frontmatter line naming their sender
+ids, written bare (unquoted), and an id that two files declare reaches neither, so add to that person's
+one file instead of starting another.
+
 A type names what kind of thing a concept is, in the vocabulary of the
 user's world. There is no fixed list: a personal assistant's memory might
 grow `person` and `pet`; a business assistant's `customer` and `deal`.

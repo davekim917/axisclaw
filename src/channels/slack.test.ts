@@ -245,6 +245,21 @@ describe('parseSlackWorkspaces', () => {
       { channelType: 'slack-example-labs-codex', botToken: 'xoxb-codex', signingSecret: 'sig-codex' },
     ]);
   });
+
+  it('opts a workspace into agent sessions only by its own SLACK_AGENT_SESSIONS_<SUFFIX>=true', () => {
+    const ws = parseSlackWorkspaces({
+      SLACK_BOT_TOKEN_PILOT: 'xoxb-pilot',
+      SLACK_APP_TOKEN_PILOT: 'xapp-pilot',
+      SLACK_AGENT_SESSIONS_PILOT: 'true',
+      SLACK_BOT_TOKEN_OTHER: 'xoxb-other',
+      SLACK_APP_TOKEN_OTHER: 'xapp-other',
+      SLACK_AGENT_SESSIONS_OTHER: 'yes',
+    });
+    expect(ws).toEqual([
+      { channelType: 'slack-pilot', botToken: 'xoxb-pilot', appToken: 'xapp-pilot', agentSessions: true },
+      { channelType: 'slack-other', botToken: 'xoxb-other', appToken: 'xapp-other' },
+    ]);
+  });
 });
 
 describe('extractSlackChannelId', () => {

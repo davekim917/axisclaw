@@ -807,16 +807,16 @@ describe('boot mount-change ordering', () => {
 
 describe('initializeManagedGitHooks runs after the boot door and before anything that can spawn', () => {
   // #666 review: at an earlier head this ran inside startHostModules, AFTER
-  // startDashboard/honorPendingStopIntents/initChannelAdapters had already
+  // honorPendingStopIntents/initChannelAdapters had already
   // opened paths that can spawn a container — a spawn racing ahead of the
   // refresh would have found the previous boot's hook copies (or none at
   // all). startNanoClaw() itself is not practical to drive end-to-end in a
-  // unit test (real DB, HTTP dashboard, channel adapters, an OneCLI network
+  // unit test (real DB, channel adapters, an OneCLI network
   // preflight — no existing test in this repo attempts it), so this
   // verifies the property the way this file already tests the mount door's
   // "nothing mutates before the door returns" invariant: as a fact about
   // src/main.ts's own source order, read once as text.
-  it('initializeManagedGitHooks() is called after runBootMountQuiescence(db) and before startDashboard()/honorPendingStopIntents(/initChannelAdapters(', () => {
+  it('initializeManagedGitHooks() is called after runBootMountQuiescence(db) and before honorPendingStopIntents(/initChannelAdapters(', () => {
     const source = fs.readFileSync(path.join(__dirname, 'main.ts'), 'utf8');
     const indexOf = (needle: string): number => {
       const idx = source.indexOf(needle);
@@ -826,12 +826,10 @@ describe('initializeManagedGitHooks runs after the boot door and before anything
 
     const doorCall = indexOf('await runBootMountQuiescence(db)');
     const initCall = indexOf('initializeManagedGitHooks();');
-    const dashboardCall = indexOf('startDashboard();');
     const stopIntentsCall = indexOf('await honorPendingStopIntents(');
     const channelAdaptersCall = indexOf('await initChannelAdapters(');
 
     expect(initCall).toBeGreaterThan(doorCall);
-    expect(initCall).toBeLessThan(dashboardCall);
     expect(initCall).toBeLessThan(stopIntentsCall);
     expect(initCall).toBeLessThan(channelAdaptersCall);
   });

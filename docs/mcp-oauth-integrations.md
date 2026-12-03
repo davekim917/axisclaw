@@ -250,6 +250,14 @@ Looker runs through it like this: the container holds only the instance URL. too
 forwarder sends each call to that one origin through the gateway, which replaces the placeholder `Authorization`
 with the vaulted token.
 
+## OneCLI path patterns
+
+A pattern ending in `*` matches the raw request path as a prefix without resolving dot segments, so
+`/v1internal:x/../../v1/projects` matches `/v1internal:*`; an exact pattern does not match that detour. The upstream
+service resolves the dot segments itself, so a wildcard path is never a boundary on a host that serves other APIs.
+
+agy's Google login is not an integration: see [agy-login.md](agy-login.md).
+
 ## One group per integration
 
 An integration's `--group` is fixed at its first `login`. A re-login naming a different group is
@@ -279,7 +287,7 @@ ncl integrations remove --name dropbox-files --delete-secret
 
 `--delete-secret` is **subtractive or nothing**. It refuses, deleting nothing, unless the owning
 group's workgroup and its own `container.json` are the only things that still depend on the bearer;
-when they are, it drops the declarations there and *then* deletes the vault secret, both inside the
+when they are, it drops the declarations there and _then_ deletes the vault secret, both inside the
 per-integration lock.
 
 The refusal is the important half, because a declaration lives in two kinds of place and the spawn

@@ -109,7 +109,7 @@ class FindingIssue(unittest.TestCase):
 
     def test_refused_create_records_ghs_stderr_in_the_decision_and_the_overdue_alarm(self):
         # The listing fails, so the owner's labels go out unchanged and GitHub
-        # refuses the create -- the #2126 shape. Its stderr is the only why.
+        # refuses the create. Its stderr is the only why.
         self.gh(labels=["smoke-finding", "severity:p3"])
         (self.state / "faults.json").write_text(json.dumps({"gh:label-list": ["fail-before"]}))
         self.assertEqual(self.c.github(RUN, "synthesis", "issue:CF-1"), "intent")
@@ -326,15 +326,15 @@ class FindingIssue(unittest.TestCase):
 
     def test_a_named_tracker_gets_one_comment_read_back_by_marker_and_no_new_issue(self):
         self.gh(labels=["smoke-finding", "severity:p3"],
-                issues=[self.tracker(3191), self.tracker(3192), self.tracker(3193), self.tracker(3194)])
-        self.synth({"id": "CF-1", "severity": "P3", "blocking": False, "confirmed": True, "existingIssue": 3191},
-                   {"id": "CF-2", "confirmed": True, "existingIssue": "#3192"},
-                   {"id": "CF-3", "confirmed": True, "issue": "https://github.com/acme/widget/issues/3193"})
+                issues=[self.tracker(9191), self.tracker(9192), self.tracker(9193), self.tracker(9194)])
+        self.synth({"id": "CF-1", "severity": "P3", "blocking": False, "confirmed": True, "existingIssue": 9191},
+                   {"id": "CF-2", "confirmed": True, "existingIssue": "#9192"},
+                   {"id": "CF-3", "confirmed": True, "issue": "https://github.com/acme/widget/issues/9193"})
         self.spec("CF-4", "Fourth finding")
         doc = json.loads((Path(self.c.args.run_root) / RUN / "controller" / "issues" / "CF-4.json").read_text())
         (Path(self.c.args.run_root) / RUN / "controller" / "issues" / "CF-4.json").write_text(
-            json.dumps(dict(doc, issue="#3194")))
-        for fid, number in (("CF-1", 3191), ("CF-2", 3192), ("CF-3", 3193), ("CF-4", 3194)):
+            json.dumps(dict(doc, issue="#9194")))
+        for fid, number in (("CF-1", 9191), ("CF-2", 9192), ("CF-3", 9193), ("CF-4", 9194)):
             self.assertEqual(self.c.github(RUN, "synthesis", "issue:" + fid), "done")
             [comment] = self.comments(number)
             marker = "<!-- smoke-ctl:{} -->".format(ctl.obligation_key(RUN, "gh", "issue:" + fid))
@@ -343,7 +343,7 @@ class FindingIssue(unittest.TestCase):
             self.assertEqual((ob["detail"]["via"], ob["detail"]["duplicateOf"], ob["detail"]["url"]),
                              ("tracker-comment", number, comment["html_url"]))
             self.assertEqual(self.c.decisions[-1]["duplicateOf"], number)
-        [first] = self.comments(3191)
+        [first] = self.comments(9191)
         line = first["body"].splitlines()[1]
         for part in (RUN, "a" * 40, "`CF-1`", "severity `P3`", "blocking `false`", "PR #7"):
             self.assertIn(part, line)
@@ -353,47 +353,47 @@ class FindingIssue(unittest.TestCase):
     def test_a_replay_finds_its_marker_and_posts_no_second_comment(self):
         # The comment lands but its read-back fails: unknown, and the next
         # attempt finds the marker instead of commenting again.
-        self.gh(labels=["smoke-finding"], issues=[self.tracker(3191)])
-        self.synth({"id": "CF-1", "confirmed": True, "existingIssue": 3191})
+        self.gh(labels=["smoke-finding"], issues=[self.tracker(9191)])
+        self.synth({"id": "CF-1", "confirmed": True, "existingIssue": 9191})
         # Calls: issue marker scan, tracker GET, comment scan, (comment), read-back.
         (self.state / "faults.json").write_text(json.dumps({"gh:api": ["pass", "pass", "pass", "fail-before"]}))
         self.assertEqual(self.c.github(RUN, "synthesis", "issue:CF-1"), "intent")
-        self.assertEqual(len(self.comments(3191)), 1)
+        self.assertEqual(len(self.comments(9191)), 1)
         self.assertEqual(self.c.github(RUN, "synthesis", "issue:CF-1"), "done")
-        self.assertEqual(len(self.comments(3191)), 1)
+        self.assertEqual(len(self.comments(9191)), 1)
         self.assertEqual(len(self.calls(["issue", "comment"])), 1)
         ob = self.c.obligations()[ctl.obligation_key(RUN, "gh", "issue:CF-1")]
-        self.assertEqual((ob["detail"]["via"], ob["detail"]["duplicateOf"]), ("tracker-comment", 3191))
+        self.assertEqual((ob["detail"]["via"], ob["detail"]["duplicateOf"]), ("tracker-comment", 9191))
 
     def test_a_closed_tracker_gets_the_comment_and_is_never_reopened_or_edited(self):
-        self.gh(labels=["smoke-finding"], issues=[self.tracker(3191, state="closed")])
-        self.synth({"id": "CF-1", "confirmed": True, "existingIssue": 3191})
+        self.gh(labels=["smoke-finding"], issues=[self.tracker(9191, state="closed")])
+        self.synth({"id": "CF-1", "confirmed": True, "existingIssue": 9191})
         self.assertEqual(self.c.github(RUN, "synthesis", "issue:CF-1"), "done")
-        self.assertEqual(len(self.comments(3191)), 1)
+        self.assertEqual(len(self.comments(9191)), 1)
         [issue] = self.filed()
         self.assertEqual((issue["state"], issue["labels"], issue["body"], issue["title"]),
-                         ("closed", ["bug"], "the tracker", "Tracked defect 3191"))
+                         ("closed", ["bug"], "the tracker", "Tracked defect 9191"))
         with open(os.environ["FAKE_LOG"]) as fh:
             ops = [json.loads(line)["argv"][:2] for line in fh]
         self.assertEqual([x for x in ops if x[0] != "api"], [["issue", "comment"]])
 
     def test_a_malformed_or_foreign_reference_takes_the_create_path(self):
-        refs = [("existingIssue", "WIDGET#3191"), ("existingIssue", "3191"), ("existingIssue", 0),
-                ("existingIssue", True), ("existingIssue", "https://github.com/acme/widget/issues/3191"),
-                ("issue", "https://github.com/other/repo/issues/3191"), ("issue", 3191),
-                ("issue", "https://github.com/acme/widget/pull/3191"), ("issue", "#3191 ")]
-        self.gh(labels=["smoke-finding"], issues=[self.tracker(3191)])
+        refs = [("existingIssue", "WIDGET#9191"), ("existingIssue", "9191"), ("existingIssue", 0),
+                ("existingIssue", True), ("existingIssue", "https://github.com/acme/widget/issues/9191"),
+                ("issue", "https://github.com/other/repo/issues/9191"), ("issue", 9191),
+                ("issue", "https://github.com/acme/widget/pull/9191"), ("issue", "#9191 ")]
+        self.gh(labels=["smoke-finding"], issues=[self.tracker(9191)])
         self.synth(*[{"id": "R-{}".format(k), "confirmed": True, field: value} for k, (field, value) in enumerate(refs)])
         for k in range(len(refs)):
             self.spec("R-{}".format(k), "Finding number {}".format(k))
             self.assertEqual(self.c.github(RUN, "synthesis", "issue:R-{}".format(k)), "done", refs[k])
             ob = self.c.obligations()[ctl.obligation_key(RUN, "gh", "issue:R-{}".format(k))]
             self.assertEqual(ob["detail"]["via"], "write", refs[k])
-        self.assertEqual(self.comments(3191), [])
+        self.assertEqual(self.comments(9191), [])
         self.assertEqual(len(self.calls(["issue", "create"])), len(refs))
 
     def test_no_reference_files_as_before_and_reads_no_tracker(self):
-        self.gh(labels=["smoke-finding"], issues=[self.tracker(3191)])
+        self.gh(labels=["smoke-finding"], issues=[self.tracker(9191)])
         self.synth({"id": "CF-1", "confirmed": True, "severity": "P3"})
         self.assertEqual(self.c.github(RUN, "synthesis", "issue:CF-1"), "done")
         self.assertEqual(len(self.calls(["issue", "create"])), 1)
@@ -401,20 +401,20 @@ class FindingIssue(unittest.TestCase):
         self.assertEqual([c for c in self.calls(["api"]) if "/comments" in c["argv"][1]], [])
 
     def test_a_tracker_comment_is_named_in_the_pr_run_record(self):
-        self.gh(labels=["smoke-finding"], issues=[self.tracker(3191)])
-        self.synth({"id": "CF-1", "confirmed": True, "existingIssue": 3191})
+        self.gh(labels=["smoke-finding"], issues=[self.tracker(9191)])
+        self.synth({"id": "CF-1", "confirmed": True, "existingIssue": 9191})
         self.c.github(RUN, "synthesis", "issue:CF-1")
         self.assertEqual(self.c.github(RUN, "synthesis", "pr-comment", hint={"verdict": "GO"}), "done")
         [comment] = self.comments(7)
-        self.assertIn("Finding CF-1: already tracked as #3191; re-observation commented there, not filed again",
+        self.assertIn("Finding CF-1: already tracked as #9191; re-observation commented there, not filed again",
                       comment["body"])
 
     def test_a_pull_request_number_is_never_a_tracker_and_files_as_before(self):
-        pr = dict(self.tracker(3191), pull_request={"url": "https://api.github.test/repos/acme/widget/pulls/3191"})
+        pr = dict(self.tracker(9191), pull_request={"url": "https://api.github.test/repos/acme/widget/pulls/9191"})
         self.gh(labels=["smoke-finding"], issues=[pr])
-        self.synth({"id": "CF-1", "confirmed": True, "existingIssue": 3191})
+        self.synth({"id": "CF-1", "confirmed": True, "existingIssue": 9191})
         self.assertEqual(self.c.github(RUN, "synthesis", "issue:CF-1"), "done")
-        self.assertEqual(self.comments(3191), [])
+        self.assertEqual(self.comments(9191), [])
         self.assertEqual(self.calls(["issue", "comment"]), [])
         self.assertEqual(len(self.calls(["issue", "create"])), 1)
         ob = self.c.obligations()[ctl.obligation_key(RUN, "gh", "issue:CF-1")]
@@ -423,18 +423,18 @@ class FindingIssue(unittest.TestCase):
         self.assertIn("pull request", self.c.decisions[-1]["trackerRejected"])
 
     def test_a_tracker_that_resolves_to_another_repo_is_rejected(self):
-        foreign = dict(self.tracker(3191), repository_url="https://api.github.com/repos/other/repo")
+        foreign = dict(self.tracker(9191), repository_url="https://api.github.com/repos/other/repo")
         self.gh(labels=["smoke-finding"], issues=[foreign])
-        self.synth({"id": "CF-1", "confirmed": True, "existingIssue": 3191})
+        self.synth({"id": "CF-1", "confirmed": True, "existingIssue": 9191})
         self.assertEqual(self.c.github(RUN, "synthesis", "issue:CF-1"), "done")
         ob = self.c.obligations()[ctl.obligation_key(RUN, "gh", "issue:CF-1")]
         self.assertEqual(ob["detail"]["via"], "write")
         self.assertIn("other/repo", ob["detail"]["trackerRejected"])
-        self.assertEqual(self.comments(3191), [])
+        self.assertEqual(self.comments(9191), [])
 
     def test_a_tracker_that_does_not_exist_is_rejected_but_a_failed_read_is_retried(self):
         self.gh(labels=["smoke-finding"], issues=[])
-        self.synth({"id": "CF-1", "confirmed": True, "existingIssue": 3191})
+        self.synth({"id": "CF-1", "confirmed": True, "existingIssue": 9191})
         (self.state / "faults.json").write_text(json.dumps({"gh:api": ["pass", "fail-before"]}))
         self.assertEqual(self.c.github(RUN, "synthesis", "issue:CF-1"), "intent")
         self.assertEqual(self.calls(["issue", "create"]), [])
@@ -443,15 +443,15 @@ class FindingIssue(unittest.TestCase):
         self.assertEqual(ob["detail"]["via"], "write")
         self.assertIn("not found", ob["detail"]["trackerRejected"])
         self.assertEqual(len(self.calls(["issue", "create"])), 1)
-        self.assertEqual(self.comments(3191), [])
+        self.assertEqual(self.comments(9191), [])
 
     def test_a_chosen_tracker_deleted_before_its_comment_lands_fails_to_terminal_not_forever(self):
-        self.gh(labels=["smoke-finding"], issues=[self.tracker(3191)])
-        self.synth({"id": "CF-1", "confirmed": True, "existingIssue": 3191})
+        self.gh(labels=["smoke-finding"], issues=[self.tracker(9191)])
+        self.synth({"id": "CF-1", "confirmed": True, "existingIssue": 9191})
         (self.state / "faults.json").write_text(json.dumps({"gh:issue-comment": ["fail-before"]}))
         self.assertEqual(self.c.github(RUN, "synthesis", "issue:CF-1"), "intent")
         db = json.loads((self.state / "gh.json").read_text())
-        db["issues"], db["deleted"] = [], [3191]
+        db["issues"], db["deleted"] = [], [9191]
         (self.state / "gh.json").write_text(json.dumps(db))
         states = [self.c.github(RUN, "synthesis", "issue:CF-1") for _ in range(ctl.MAX_EFFECT_FAILURES)]
         self.assertEqual(states[-1], "failed_terminal", states)
@@ -463,25 +463,25 @@ class FindingIssue(unittest.TestCase):
         # The comment lands, its read-back fails; the owner then re-points the
         # finding, or drops the reference. The replay still reconciles only
         # the tracker chosen before the write: no second post, no new issue.
-        for change in ({"existingIssue": 3192}, {}):
+        for change in ({"existingIssue": 9192}, {}):
             with self.subTest(change=change):
                 self.tearDown()
                 self.setUp()
-                self.gh(labels=["smoke-finding"], issues=[self.tracker(3191), self.tracker(3192)])
-                self.synth({"id": "CF-1", "confirmed": True, "existingIssue": 3191})
+                self.gh(labels=["smoke-finding"], issues=[self.tracker(9191), self.tracker(9192)])
+                self.synth({"id": "CF-1", "confirmed": True, "existingIssue": 9191})
                 (self.state / "faults.json").write_text(json.dumps({"gh:api": ["pass", "pass", "pass", "fail-before"]}))
                 self.assertEqual(self.c.github(RUN, "synthesis", "issue:CF-1"), "intent")
                 ob = self.c.obligations()[ctl.obligation_key(RUN, "gh", "issue:CF-1")]
                 dest = [h["detail"]["destination"] for h in ob["history"] if "destination" in (h.get("detail") or {})]
-                self.assertEqual(dest, [{"action": "tracker-comment", "repo": "acme/widget", "number": 3191}])
+                self.assertEqual(dest, [{"action": "tracker-comment", "repo": "acme/widget", "number": 9191}])
                 self.assertLess(next(i for i, h in enumerate(ob["history"]) if "destination" in (h.get("detail") or {})),
                                 next(i for i, h in enumerate(ob["history"]) if (h.get("detail") or {}).get("outcome")))
                 self.synth(dict({"id": "CF-1", "confirmed": True}, **change))
                 self.assertEqual(self.c.github(RUN, "synthesis", "issue:CF-1"), "done")
-                self.assertEqual((len(self.comments(3191)), len(self.comments(3192))), (1, 0))
+                self.assertEqual((len(self.comments(9191)), len(self.comments(9192))), (1, 0))
                 self.assertEqual(self.calls(["issue", "create"]), [])
                 ob = self.c.obligations()[ctl.obligation_key(RUN, "gh", "issue:CF-1")]
-                self.assertEqual((ob["detail"]["via"], ob["detail"]["duplicateOf"]), ("tracker-comment", 3191))
+                self.assertEqual((ob["detail"]["via"], ob["detail"]["duplicateOf"]), ("tracker-comment", 9191))
 
     # -- a finding with no tracker and no issue file is held, never wrapped ----
 
@@ -489,12 +489,12 @@ class FindingIssue(unittest.TestCase):
         (Path(self.c.args.run_root) / RUN / "controller" / "issues" / "{}.json".format(fid)).unlink()
 
     def test_a_tracker_named_only_in_prose_files_nothing_and_alarms_until_the_field_is_set(self):
-        self.gh(labels=["smoke-finding"], issues=[self.tracker(3191)])
+        self.gh(labels=["smoke-finding"], issues=[self.tracker(9191)])
         self.no_issue_file()
-        self.synth({"id": "CF-1", "confirmed": True, "disposition": "not-blocking:already tracked as #3191"})
+        self.synth({"id": "CF-1", "confirmed": True, "disposition": "not-blocking:already tracked as #9191"})
         self.assertEqual(self.c.github(RUN, "synthesis", "issue:CF-1"), "held")
         self.assertEqual(self.calls(["issue", "create"]), [])
-        self.assertEqual(self.comments(3191), [])
+        self.assertEqual(self.comments(9191), [])
         self.assertEqual(len(self.filed()), 1)
         ob = self.c.obligations()[ctl.obligation_key(RUN, "gh", "issue:CF-1")]
         self.assertEqual((ob["state"], ob["detail"]["outcome"]), ("failed", "held"))
@@ -502,19 +502,19 @@ class FindingIssue(unittest.TestCase):
         self.assertNotIn("destination", ob["detail"])
         self.assertEqual([t for t, _ in self.c.alarms], ["controller_finding_unrouted"])
         # Re-read on the next attempt: the field the owner adds routes it.
-        self.synth({"id": "CF-1", "confirmed": True, "disposition": "not-blocking:already tracked as #3191",
-                    "existingIssue": 3191})
+        self.synth({"id": "CF-1", "confirmed": True, "disposition": "not-blocking:already tracked as #9191",
+                    "existingIssue": 9191})
         self.assertEqual(self.c.github(RUN, "synthesis", "issue:CF-1"), "done")
         ob = self.c.obligations()[ctl.obligation_key(RUN, "gh", "issue:CF-1")]
-        self.assertEqual((ob["detail"]["via"], ob["detail"]["duplicateOf"]), ("tracker-comment", 3191))
-        self.assertEqual(len(self.comments(3191)), 1)
+        self.assertEqual((ob["detail"]["via"], ob["detail"]["duplicateOf"]), ("tracker-comment", 9191))
+        self.assertEqual(len(self.comments(9191)), 1)
         self.assertEqual(self.calls(["issue", "create"]), [])
 
     def test_a_rejected_tracker_with_no_issue_file_is_held_not_wrapped(self):
-        pr = dict(self.tracker(3191), pull_request={"url": "https://api.github.test/repos/acme/widget/pulls/3191"})
+        pr = dict(self.tracker(9191), pull_request={"url": "https://api.github.test/repos/acme/widget/pulls/9191"})
         self.gh(labels=["smoke-finding"], issues=[pr])
         self.no_issue_file()
-        self.synth({"id": "CF-1", "confirmed": True, "existingIssue": 3191})
+        self.synth({"id": "CF-1", "confirmed": True, "existingIssue": 9191})
         self.assertEqual(self.c.github(RUN, "synthesis", "issue:CF-1"), "held")
         self.assertEqual(self.calls(["issue", "create"]), [])
         ob = self.c.obligations()[ctl.obligation_key(RUN, "gh", "issue:CF-1")]
@@ -577,15 +577,15 @@ class FindingIssue(unittest.TestCase):
         run_dir = Path(self.c.args.run_root) / RUN
         self.no_issue_file()
         self.spec("CF-3", "Third finding")
-        (run_dir / "controller" / "issues" / "CF-5.json").write_text(json.dumps({"existingIssue": "#3195"}))
+        (run_dir / "controller" / "issues" / "CF-5.json").write_text(json.dumps({"existingIssue": "#9195"}))
         (run_dir / "controller" / "issues" / "CF-6.json").write_text(json.dumps({"title": "  ", "body": "x"}))
-        doc = {"findings": [{"id": "CF-1", "confirmed": True, "existingIssue": 3191},
-                            {"id": "CF-2", "confirmed": True, "disposition": "not-blocking:tracked as #3192"},
+        doc = {"findings": [{"id": "CF-1", "confirmed": True, "existingIssue": 9191},
+                            {"id": "CF-2", "confirmed": True, "disposition": "not-blocking:tracked as #9192"},
                             {"id": "CF-3", "confirmed": True},
                             {"id": "CF-4", "blocking": True},
                             {"id": "CF-5", "confirmed": True},
                             {"id": "CF-6", "confirmed": True},
-                            {"id": "CF-7", "confirmed": True, "issue": "https://github.com/acme/widget/issues/3197"}]}
+                            {"id": "CF-7", "confirmed": True, "issue": "https://github.com/acme/widget/issues/9197"}]}
         view = SimpleNamespace(dir=str(run_dir), markers=lambda: {
             "B1": {"doc": {"confirmedFindings": ["M-1", "CF-1"]}}, "A1": {"doc": None}})
         reasons = ctl.unrouted_findings(view, doc, "acme/widget")
@@ -740,14 +740,14 @@ class FindingIssue(unittest.TestCase):
 
     def test_the_gh_allowlist_admits_the_comment_calls_and_nothing_broader(self):
         allowed = ctl.EffectLayer._gh_call_allowed
-        self.assertTrue(allowed(["issue", "comment", "3191", "-R", "acme/widget", "--body-file", "x"]))
-        self.assertTrue(allowed(["api", "repos/acme/widget/issues/3191/comments?per_page=100", "--paginate", "--jq",
+        self.assertTrue(allowed(["issue", "comment", "9191", "-R", "acme/widget", "--body-file", "x"]))
+        self.assertTrue(allowed(["api", "repos/acme/widget/issues/9191/comments?per_page=100", "--paginate", "--jq",
                                  ".[]"]))
-        self.assertTrue(allowed(["api", "repos/acme/widget/issues/3191"]))
-        for rest in (["issue", "reopen", "3191"], ["issue", "edit", "3191", "--add-label", "x"],
-                     ["issue", "close", "3191"], ["api", "-X", "PATCH", "repos/acme/widget/issues/3191"],
-                     ["api", "repos/acme/widget/issues/3191", "-f", "state=open"],
-                     ["api", "repos/acme/widget/issues/3191", "--method", "PATCH"], ["repo", "delete"]):
+        self.assertTrue(allowed(["api", "repos/acme/widget/issues/9191"]))
+        for rest in (["issue", "reopen", "9191"], ["issue", "edit", "9191", "--add-label", "x"],
+                     ["issue", "close", "9191"], ["api", "-X", "PATCH", "repos/acme/widget/issues/9191"],
+                     ["api", "repos/acme/widget/issues/9191", "-f", "state=open"],
+                     ["api", "repos/acme/widget/issues/9191", "--method", "PATCH"], ["repo", "delete"]):
             self.assertFalse(allowed(rest), rest)
             with self.assertRaises(ctl.ControllerError):
                 self.fx._run(self.fx.gh + rest, 5)

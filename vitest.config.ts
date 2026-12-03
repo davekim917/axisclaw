@@ -38,13 +38,20 @@ import skillsConfig from './vitest.skills.config.js';
  * stale bookkeeping.
  *
  * VITEST_LANE=drift runs exactly these; VITEST_LANE=correctness runs everything
- * else; unset (plain `pnpm test`) runs both lanes together, as before.
+ * else except SHELL_TESTS; unset (plain `pnpm test`) runs every lane together.
  */
 const DRIFT_TESTS = [
   'src/mailbox-seam-upstream-tripwire.test.ts',
   'src/upstream-ratchet.test.ts',
   'src/design-artifact-loop-vendor.test.ts',
 ] as const;
+
+/**
+ * VITEST_LANE=shell runs exactly these, as ci-full.yml's own job beside `correctness`. They
+ * are the longest serial stretch of a suite that runs one file at a time, and they run
+ * bash, not the TypeScript the coverage report measures.
+ */
+const SHELL_TESTS = ['container/skill-shell-tests.test.ts'] as const;
 
 const lane = process.env.VITEST_LANE;
 
@@ -123,17 +130,19 @@ export default defineConfig({
     include:
       lane === 'drift'
         ? [...DRIFT_TESTS]
-        : [
-            'src/**/*.test.ts',
-            'setup/**/*.test.ts',
-            'scripts/**/*.test.ts',
-            'tests/**/*.test.ts',
-            'container/*.test.ts',
-            ...skillsConfig.test!.include!,
-          ],
-    // Only the correctness lane narrows `exclude`; the other two lanes leave it
+        : lane === 'shell'
+          ? [...SHELL_TESTS]
+          : [
+              'src/**/*.test.ts',
+              'setup/**/*.test.ts',
+              'scripts/**/*.test.ts',
+              'tests/**/*.test.ts',
+              'container/*.test.ts',
+              ...skillsConfig.test!.include!,
+            ],
+    // Only the correctness lane narrows `exclude`; the other lanes leave it
     // unset so vitest applies its own default unchanged.
-    ...(lane === 'correctness' ? { exclude: [...defaultExclude, ...DRIFT_TESTS] } : {}),
+    ...(lane === 'correctness' ? { exclude: [...defaultExclude, ...DRIFT_TESTS, ...SHELL_TESTS] } : {}),
     // Run one test FILE at a time.
     //
     // Historically this was load-bearing: 57 test files built fixtures under

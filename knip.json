@@ -37,6 +37,7 @@
         "setup/migrate-v2/channel-auth.ts",
         "setup/migrate-v2/switchover-prompt.ts",
         "scripts/storage-gc.ts",
+        "scripts/codex-container-login.ts",
         "scripts/topic-snapshot.ts",
         "scripts/upstream-dry-run-report.ts",
         "scripts/fleet-drift.ts",
@@ -45,6 +46,7 @@
         "scripts/print-storage-admission-policy.ts",
         "scripts/q.ts",
         "scripts/quarantine-planted-host-dirs.ts",
+        "scripts/unshallow-canonicals.ts",
         "scripts/write-deploy-json.mjs",
         "scripts/container-updates.ts",
         "scripts/init-cli-agent.ts",
@@ -81,21 +83,6 @@
       ],
       "project": ["src/**/*.ts", "setup/**/*.ts", "scripts/**/*.{ts,mjs}"],
       "ignoreFiles": ["src/db/transaction-fixtures/**"]
-    },
-    "dashboard": {
-      "entry": ["src/**/*.{ts,tsx}", "vite.config.ts"],
-      "project": ["src/**/*.{ts,tsx}"],
-      "includeEntryExports": false,
-      "vite": false,
-      "vitest": false,
-      "ignoreDependencies": [
-        "@fontsource-variable/geist",
-        "@fontsource-variable/geist-mono",
-        "@fontsource-variable/jetbrains-mono",
-        "@fontsource-variable/public-sans",
-        "tailwindcss"
-      ],
-      "ignoreBinaries": ["vite"]
     }
   }
 }

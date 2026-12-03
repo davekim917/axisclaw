@@ -23,6 +23,7 @@ import { requestWake } from '../../request-wake.js';
 import { getMessagingGroup } from '../../db/messaging-groups.js';
 import {
   deletePendingApproval,
+  claimLivePendingApproval,
   getPendingApproval,
   getSession,
   transitionPendingApprovalStatus,
@@ -44,9 +45,16 @@ import {
   notifyApprovalResolved,
   REJECT_WITH_REASON_VALUE,
   requiresAdminClick,
+  requiresNamedApprover,
   type ApprovalDeclined,
+  expireHostApproval,
+  getHostApprovalHandler,
+  isClickOnlyHostAction,
+  withHostApprovalInFlight,
+  type HostApprovalHandler,
 } from './primitive.js';
 import { clickedCopy, type ApprovalCardCopy } from './card-copies.js';
+import { isOwnerOnly } from '../../owner-only.js';
 import { armReasonCapture, claimReasonHold } from './reason-capture.js';
 
 /** Thread-target cards live in the originating chat, where thread access IS the approval authority. */
@@ -158,6 +166,9 @@ export async function resolveApprovalFromHost(
   if (getChoiceHandler(approval.action)) {
     return { resolved: false, error: 'Choice cards resolve by clicking one of their options, not approve/reject.' };
   }
+  if (isClickOnlyHostAction(approval.action)) {
+    return { resolved: false, error: 'Only an owner or global admin clicking this card can answer it.' };
+  }
   if (approval.status === 'awaiting_reason') {
     return { resolved: false, error: `Approval ${approvalId} was already rejected; it is waiting for the reason.` };
   }
@@ -180,6 +191,8 @@ async function handleRegisteredApproval(
   onCopy?: ApprovalCardCopy,
 ): Promise<{ claimed: boolean; declined?: string }> {
   if (!approval.session_id) {
+    const host = getHostApprovalHandler(approval.action);
+    if (host) return resolveHostApproval(approval, host, selectedOption, userId);
     await deletePendingApproval(approval.approval_id);
     return { claimed: true };
   }
@@ -219,6 +232,66 @@ async function handleRegisteredApproval(
     });
   }
   return { claimed, declined };
+}
+
+/** A host card's answer: claimed from pending like any other, then the handler runs on approve, and the row goes. */
+async function resolveHostApproval(
+  approval: PendingApproval,
+  handler: HostApprovalHandler,
+  selectedOption: string,
+  userId: string,
+): Promise<{ claimed: boolean; declined?: string }> {
+  if (selectedOption !== 'approve' && selectedOption !== 'reject') {
+    log.warn('Ignoring host approval response with an unknown option', {
+      approvalId: approval.approval_id,
+      action: approval.action,
+      selectedOption,
+      userId,
+    });
+    return { claimed: true };
+  }
+  return withHostApprovalInFlight(approval.approval_id, () =>
+    applyHostAnswer(approval, handler, selectedOption, userId),
+  );
+}
+
+async function applyHostAnswer(
+  approval: PendingApproval,
+  handler: HostApprovalHandler,
+  selectedOption: 'approve' | 'reject',
+  userId: string,
+): Promise<{ claimed: boolean; declined?: string }> {
+  const status = selectedOption === 'approve' ? 'approved' : 'rejected';
+  if (!(await claimLivePendingApproval(approval.approval_id, status))) {
+    const current = await getPendingApproval(approval.approval_id);
+    if (current?.status === 'pending' && (await expireHostApproval(current))) {
+      return { claimed: true, declined: 'This card had expired, so nothing was done.' };
+    }
+    log.warn('Ignoring a response to an approval already answered', {
+      approvalId: approval.approval_id,
+      selectedOption,
+      userId,
+    });
+    return { claimed: false };
+  }
+  let declined: string | undefined;
+  if (selectedOption === 'approve') {
+    try {
+      const result = await handler({ payload: JSON.parse(approval.payload), approval, userId });
+      if (result) declined = result.declined;
+      else log.info('Host approval handled', { approvalId: approval.approval_id, action: approval.action, userId });
+    } catch (err) {
+      log.error('Host approval handler threw', { approvalId: approval.approval_id, action: approval.action, err });
+      declined = `Approved, but applying it failed: ${err instanceof Error ? err.message : String(err)}`;
+    }
+  }
+  if (declined) {
+    await editApprovalCard(approval, [approval.title, approval.question, declined].filter(Boolean).join('\n\n'));
+  } else {
+    await editApprovalCardResolution(approval, selectedOption, userId);
+  }
+  await deletePendingApproval(approval.approval_id);
+  return declined ? { claimed: true, declined } : { claimed: true };
 }
 
 async function applyResponse(
@@ -305,8 +378,9 @@ async function clickRefusal(
 
 const NOT_COUNTED = ' Your click did not count.';
 
-export async function canAnswerApproval(approval: PendingApproval, userId: string): Promise<boolean> {
-  return (await answerRefusal(approval, userId)) === null;
+/** `asNamed`: answer as one of the people the card names, without the owner's override (who a copy goes to). */
+export async function canAnswerApproval(approval: PendingApproval, userId: string, asNamed = false): Promise<boolean> {
+  return (await answerRefusal(approval, userId, true, !asNamed)) === null;
 }
 
 /** Why `userId` may not answer this approval, or null when they may. */
@@ -314,10 +388,20 @@ export async function answerRefusal(
   approval: PendingApproval,
   userId: string,
   threadShortcut = true,
+  ownerOverride = true,
 ): Promise<string | null> {
-  // An approval may name a specific approver; only that user may resolve it, from any of their same-workspace bots.
+  const ownerMay = async (): Promise<boolean> =>
+    ownerOverride && !requiresNamedApprover(approval.action) && (await isOwnerClick(userId));
+  const cardGroupId =
+    approval.agent_group_id ?? (approval.session_id ? (await getSession(approval.session_id))?.agent_group_id : null);
+  if (cardGroupId && (await isOwnerOnly(cardGroupId))) {
+    if (!(await isOwnerClick(userId))) return 'Only the owner can answer this card.';
+    const named = requiresNamedApprover(approval.action) ? approval.approver_user_id : null;
+    return !named || equivalentSlackUserIds(userId).includes(named) ? null : await onlyNamed([named]);
+  }
+  // An approval may name a specific approver; only that user (from any same-workspace bot) or the owner may resolve it.
   if (approval.approver_user_id) {
-    return equivalentSlackUserIds(userId).includes(approval.approver_user_id)
+    return equivalentSlackUserIds(userId).includes(approval.approver_user_id) || (await ownerMay())
       ? null
       : await onlyNamed([approval.approver_user_id]);
   }
@@ -335,12 +419,11 @@ export async function answerRefusal(
     if (session && (await isThreadDelivery(approval, session))) return null;
   }
 
-  if (getChoiceHandler(approval.action) && !choiceClickAllowed(approval, userId)) {
+  if (getChoiceHandler(approval.action) && !choiceClickAllowed(approval, userId) && !(await ownerMay())) {
     return await onlyNamed(choiceApprovers(approval) ?? []);
   }
 
-  const agentGroupId =
-    approval.agent_group_id ?? (approval.session_id ? (await getSession(approval.session_id))?.agent_group_id : null);
+  const agentGroupId = cardGroupId;
 
   if (!agentGroupId) {
     const allowed = await withCentralSync(() => isOwner(userId) || isGlobalAdmin(userId), 'approval click authority');
@@ -351,7 +434,12 @@ export async function answerRefusal(
   return allowed ? null : 'Only an admin of this agent can answer this card.';
 }
 
-export async function onlyNamed(approvers: readonly string[]): Promise<string> {
+/** A card's named approvers never lock out the install owner; nobody else gets this, admins included. */
+function isOwnerClick(userId: string): Promise<boolean> {
+  return withCentralSync(() => isOwner(userId), 'approval click authority');
+}
+
+async function onlyNamed(approvers: readonly string[]): Promise<string> {
   const names: string[] = [];
   for (const id of approvers) {
     const name = (await getUser(id))?.display_name;

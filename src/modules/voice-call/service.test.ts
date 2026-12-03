@@ -2,6 +2,8 @@ import http from 'http';
 import type { AddressInfo } from 'net';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
+import type { LiveEvent } from './live.js';
+
 const { h } = vi.hoisted(() => ({
   h: {
     requester: 'slack-acme:U0RAE' as string | null,
@@ -12,8 +14,10 @@ const { h } = vi.hoisted(() => ({
     sessionLookupFails: false,
     wakeFails: false,
     liveGate: null as Promise<void> | null,
-    liveEvent: null as ((event: { type: 'delegation'; id: string; text: string }) => void) | null,
+    liveEvent: null as ((event: LiveEvent) => void) | null,
     liveVoice: undefined as string | undefined,
+    spokenTo: [] as Array<{ text: string; use: string }>,
+    threadNotices: [] as Array<{ id: string; threadId: string | null; content: string }>,
   },
 }));
 
@@ -112,9 +116,17 @@ vi.mock('../../request-wake.js', () => ({
     return true;
   },
 }));
+vi.mock('../mailbox/index.js', async (orig) => ({
+  ...(await orig<typeof import('../mailbox/index.js')>()),
+  withExistingNanoclawOutbound: async (
+    _agentGroupId: string,
+    _sessionId: string,
+    action: (outbound: { writeOutboundDirect: (row: (typeof h.threadNotices)[number]) => void }) => unknown,
+  ) => action({ writeOutboundDirect: (row) => h.threadNotices.push(row) }),
+}));
 vi.mock('./session-feed.js', async (orig) => ({
   ...(await orig<typeof import('./session-feed.js')>()),
-  followSessionFeed: () => ({ recent: [], close: () => undefined }),
+  followSessionFeed: () => ({ recent: Promise.resolve([]), close: () => undefined }),
 }));
 vi.mock('./live.js', async (orig) => ({
   ...(await orig<typeof import('./live.js')>()),
@@ -125,7 +137,7 @@ vi.mock('./live.js', async (orig) => ({
     if (h.liveGate) await h.liveGate;
     return {
       answer: 'v=0 answer',
-      context: () => undefined,
+      context: (text: string, use: string) => h.spokenTo.push({ text, use }),
       close: () => {
         h.liveClosed += 1;
       },
@@ -142,6 +154,8 @@ const { createAgentGroup } =
   await vi.importActual<typeof import('../../db/agent-groups.js')>('../../db/agent-groups.js');
 const svc = { ...(await import('./service.js')), ...(await import('./registry.js')) };
 const { handleVoiceCallRequest } = await import('./http.js');
+const { parseSessionMessageFlags } = await import('../../message-flags.js');
+const { getSession } = await import('../../db/sessions.js');
 
 const linkId = () => /https:\/\/([0-9a-f]{32})\.calls\.example\.test/.exec(h.deliveries[0].text)![1];
 
@@ -195,6 +209,8 @@ beforeEach(async () => {
   h.liveGate = null;
   h.liveEvent = null;
   h.liveVoice = undefined;
+  h.spokenTo = [];
+  h.threadNotices = [];
   server = http.createServer((req, res) => {
     const id = (req.headers.host ?? '').split('.')[0];
     if (!handleVoiceCallRequest(id, req, res)) {
@@ -592,5 +608,56 @@ describe('a claimed call', () => {
     );
     expect(h.writes.some((w) => w.content.includes('Check the nightly run.'))).toBe(true);
     expect(svc.getVoiceCall(call.id)?.state).toBe('live');
+  });
+
+  describe('a model or effort switch said on the call', () => {
+    const speak = (said: string) => {
+      h.liveEvent!({ type: 'transcript', role: 'caller', text: said });
+      h.liveEvent!({ type: 'turn-done', role: 'caller', transcript: said });
+    };
+    const flagRows = () => h.writes.filter((w) => 'flagIntent' in JSON.parse(w.content));
+    const outcomes = () => h.spokenTo.filter((s) => s.use === 'say' && /^(?:Set as asked|The switch)/.test(s.text));
+
+    it('writes the intent typing the same flag writes, waking nothing, posts its notice, and tells the voice once', async () => {
+      const call = await claim();
+      speak('Switch to extra high effort.');
+      await vi.waitFor(() => expect(outcomes()).toHaveLength(1));
+
+      const typed = await parseSessionMessageFlags((await getSession('sess-1'))!, null, '-e xhigh');
+      expect(flagRows()).toHaveLength(1);
+      expect(flagRows()[0].trigger).toBe(0);
+      expect(JSON.parse(flagRows()[0].content)).toEqual({
+        text: '',
+        sender: 'Rae Doe',
+        senderId: 'U0RAE',
+        flagIntent: typed.flags.flagIntent,
+        flagAck: typed.flags.flagAck,
+      });
+      expect(h.threadNotices).toEqual([
+        expect.objectContaining({
+          id: expect.stringMatching(new RegExp(`^voice-${call.id}-`)),
+          threadId: 'slack:C1:111.1',
+          content: JSON.stringify({ text: typed.notice }),
+        }),
+      ]);
+      expect(outcomes()).toEqual([{ text: expect.stringContaining('effort → xhigh'), use: 'say' }]);
+    });
+
+    it("writes nothing for a model the parser refuses, and the thread and the voice get the parser's error", async () => {
+      await claim();
+      speak('Use opus 4.5.');
+      await vi.waitFor(() => expect(outcomes()).toHaveLength(1));
+
+      const typed = await parseSessionMessageFlags((await getSession('sess-1'))!, null, '-m opus4.5');
+      expect(typed.flags.flagIntent).toBeUndefined();
+      expect(flagRows()).toEqual([]);
+      expect(h.threadNotices.map((n) => JSON.parse(n.content).text)).toEqual([typed.notice]);
+      expect(outcomes()).toEqual([
+        {
+          text: expect.stringMatching(/^The switch that was asked for did not happen: unknown model: opus4\.5/),
+          use: 'say',
+        },
+      ]);
+    });
   });
 });

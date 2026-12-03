@@ -26,6 +26,7 @@ import {
 } from './build-info.js';
 import { DATA_DIR, HOST_LEASE_TTL_MS, POST_DEPLOY_INBOUND_WINDOW_MS, REPO_ROOT } from './config.js';
 import { enforceStartupBackoff, resetCircuitBreaker } from './circuit-breaker.js';
+import { warnUnlistedCodexHomes } from './codex-accounts.js';
 import { shadowWrite } from './db/coordination.js';
 import { getDb, getRawDb, initDb } from './db/connection.js';
 import { runMigrations } from './db/migrations/index.js';
@@ -40,6 +41,7 @@ import type { ChannelNameSource, MessagingGroupUpdates } from './db/messaging-gr
 import { ensureContainerRuntimeRunning } from './container-runtime.js';
 import { warnActiveContainersOfShutdown, warnMarkedRunningSessionsOfStartup } from './host-restart-warn.js';
 import { notifyOwner } from './notify-owner.js';
+import { reportOwnerOnlyViolations } from './owner-only.js';
 import { checkNeutralReviewerRepos } from './neutral-reviewer-repos.js';
 import { requestWake } from './request-wake.js';
 import { getActiveSessions, resetPhantomContainerStatus } from './db/sessions.js';
@@ -58,6 +60,7 @@ import { setDeliveryAdapter, startActiveDeliveryPoll, startSweepDeliveryPoll, st
 import { getHostInstanceId, startHostInstanceLease, stopHostInstanceLease } from './host-instance.js';
 import { startHostSweep, stopHostSweep } from './host-sweep.js';
 import { ensureArchiveSchema } from './message-archive.js';
+import { recoverArchiveProjections } from './db/per-agent-projections.js';
 import { migrateArchiveSearchAtBoot } from './archive-search-sync.js';
 import { startHostModules, stopHostModules } from './host-lifecycle.js';
 import { runOnecliBootPreflight } from './onecli-preflight.js';
@@ -71,7 +74,6 @@ import './repo-freshness.js';
 import { initializeManagedGitHooks } from './managed-git-hooks.js';
 import './plugin-updater.js';
 import './commit-scan.js';
-import './backlog-canvas.js';
 import './daily-summary.js';
 import { restoreRemoteControl } from './remote-control.js';
 import { startDiscordSlashCommands, stopDiscordSlashCommands } from './channels/discord-slash-commands.js';
@@ -85,7 +87,6 @@ import { makeOnAction } from './channels/action-response.js';
 import { secretIntakeHooks } from './modules/secret-intake/service.js';
 import { routeInbound } from './router.js';
 import { log } from './log.js';
-import { startDashboard } from './dashboard/index.js';
 import { startBrowserTakeoverProxy } from './modules/browser-takeover/proxy.js';
 import { reportPreviewLost } from './modules/preview/notify.js';
 import { startPreviewProxy } from './modules/preview/proxy.js';
@@ -523,7 +524,7 @@ export async function runBootMountQuiescence(
   });
 
   // Only after the door has stopped the previous host's containers: a bind mount pins the directory, not its
-  // entries. `defaultReferencedPaths` reads docker, so adopted containers stay protected.
+  // entries. `runningContainerMounts` reads docker, so adopted containers stay protected.
   (deps.prune ?? pruneAgentRunnerSnapshots)();
 
   return { changedWorkgroupIds, scope, memoryReports };
@@ -581,6 +582,8 @@ export async function main(): Promise<void> {
   await checkNeutralReviewerRepos();
 
   registerSecretsFromEnv();
+  // After .env is in the environment, so a CODEX_HOME set there is seen too.
+  warnUnlistedCodexHomes();
 
   // Refuse to start if this install was updated outside the sanctioned path (raw `git pull`).
   enforceUpgradeTripwire();
@@ -600,9 +603,11 @@ export async function main(): Promise<void> {
     log.info('Host instance lease started', { instanceId: hostInstanceId, ttlMs: HOST_LEASE_TTL_MS });
   }
 
-  // Before ANY service that can spawn (the dashboard's run-now included): until the archive's row-mark schema
+  // Before ANY service that can spawn: until the archive's row-mark schema
   // exists every projection freshness stamp fails closed, and every spawn does the full rebuild.
   ensureArchiveSchema();
+  // Before session adoption: containers a killed host left running read the group projections it was writing.
+  recoverArchiveProjections();
   // Before session adoption, the channel adapters and the sweep: nothing writes or searches the archive until then.
   await migrateArchiveSearchAtBoot();
 
@@ -692,7 +697,7 @@ export async function main(): Promise<void> {
   // that accepted work. Failing exits before markDeployBootHealthy(), keeping the deploy rollback-eligible.
   await runOnecliBootPreflight();
 
-  // After runBootMountQuiescence and before startDashboard()/honorPendingStopIntents()/initChannelAdapters(),
+  // After runBootMountQuiescence and before honorPendingStopIntents()/initChannelAdapters(),
   // all of which can spawn: a spawn mounting a scan-policy repo depends on this having run once this process.
   initializeManagedGitHooks();
 
@@ -703,8 +708,6 @@ export async function main(): Promise<void> {
     log.error('Upstream policy snapshot failed at startup', { err });
   }
 
-  // After migrations (028) and before channel adapters, so the HTTP server is up regardless of channel config.
-  startDashboard();
   startBrowserTakeoverProxy();
   startPreviewProxy();
 
@@ -849,6 +852,7 @@ export async function main(): Promise<void> {
   // Everything that can mutate central-DB state on this process's behalf is up only now; an earlier `ncl` call
   // could read or write mid-setup state.
   markCliServerReady();
+  void reportOwnerOnlyViolations().catch((err) => log.warn('owner_only: boot check failed', { err }));
 
   await startHostModules({ db: getDb(), signal: hostAbortController.signal });
 
@@ -870,8 +874,8 @@ export async function main(): Promise<void> {
   startHostSweep();
   log.info('Host sweep started');
 
-  // Worktree cleanup, repo freshness, plugin updater, commit scan, daily summary and backlog canvas start via
-  // onHostStart (src/host-lifecycle.ts).
+  // Worktree cleanup, repo freshness, plugin updater, commit scan and daily summary start via onHostStart
+  // (src/host-lifecycle.ts).
 
   restoreRemoteControl();
 

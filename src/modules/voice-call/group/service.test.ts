@@ -99,18 +99,25 @@ vi.mock('../../../session-manager.js', () => ({
   SessionWriteRefusedError: class extends Error {},
 }));
 vi.mock('../../../request-wake.js', () => ({ requestWake: async () => undefined }));
+vi.mock('../../../message-flags.js', async (orig) => ({
+  ...(await orig<object>()),
+  parseSessionMessageFlags: async () => ({
+    flags: { flagIntent: { stickyEffort: 'max' }, cleanedText: '', flagAck: '⚙️ effort → max' },
+    notice: '⚙️ effort → max',
+  }),
+  postFlagNotice: async () => undefined,
+}));
 vi.mock('../session-feed.js', () => ({
   followSessionFeed: (_key: unknown, _route: unknown, _prefix: string, onEvent: (event: unknown) => void) => {
     H.feed = onEvent;
     H.feedsOpen += 1;
     return {
-      recent: [],
+      recent: Promise.resolve([]),
       close() {
         H.feedsOpen -= 1;
       },
     };
   },
-  startupContext: () => '',
 }));
 vi.mock('../service.js', async (orig) => ({
   ...(await orig<object>()),
@@ -444,6 +451,22 @@ describe('group calls', () => {
           'said:\n<request>Can you check whether the deploy finished?</request>',
         ),
       ),
+    );
+  });
+
+  it('still opens the first request with the call preamble when a switch was said before it', async () => {
+    const links = await callWith('U1');
+    await until(() => claimLink(links.U1));
+    const live = await until(() => H.live);
+    await until(() => linkFor(links.U1)!.call.present.size === 1);
+
+    live({ type: 'transcript', role: 'caller', text: 'Pixel, use max effort.' });
+    live({ type: 'turn-done', role: 'caller', transcript: 'Pixel, use max effort.' });
+    await until(() => H.written.some((row) => 'flagIntent' in JSON.parse(row.content)));
+    live({ type: 'delegation', id: 'd-1', text: 'Can you rerun the tests?' });
+    const request = await until(() => H.written.find((row) => row.content.includes('rerun the tests')) ?? null);
+    expect((JSON.parse(request.content) as { text: string }).text).toMatch(
+      /^\[Group voice call\] You are on a live voice call/,
     );
   });
 

@@ -670,6 +670,47 @@ describe('realScanners', () => {
       fs.rmSync(root, { recursive: true, force: true });
     }
   });
+
+  it('fails on a line the main branch already carried, which a hook scan would let through', async () => {
+    const { default: Database } = await import('better-sqlite3');
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'public-export-preexisting-'));
+    const env = { PATH: process.env.PATH ?? '', HOME: root, GIT_CONFIG_NOSYSTEM: '1' };
+    const git = (args: string[]) => execFileSync('git', ['-C', path.join(root, 'tree'), ...args], { env });
+    try {
+      const install = {
+        installRoot: path.join(root, 'install'),
+        dbPath: path.join(root, 'install', 'data', 'v2.db'),
+        identifiersPath: path.join(root, 'install', 'identifiers'),
+        allowlistPath: path.join(root, 'install', 'allowlist.json'),
+      };
+      fs.mkdirSync(path.dirname(install.dbPath), { recursive: true });
+      const db = new Database(install.dbPath);
+      db.exec('CREATE TABLE agent_groups (id TEXT, name TEXT, folder TEXT, workgroup_id TEXT)');
+      db.prepare('INSERT INTO agent_groups VALUES (?, ?, ?, NULL)').run('ag-zz', 'zzfixturecorp', 'zzfixturecorp');
+      db.close();
+      fs.writeFileSync(install.identifiersPath, 'zzfixturecorp\n');
+      fs.writeFileSync(install.allowlistPath, '{"entries":[]}\n');
+
+      const tree = path.join(root, 'tree');
+      fs.mkdirSync(tree, { recursive: true });
+      fs.writeFileSync(path.join(tree, 'x.md'), 'zzfixturecorp notes\n');
+      execFileSync('git', ['init', '-q', '-b', 'main', tree], { env });
+      git(['add', '-A']);
+      git(['-c', 'user.name=Gate Test', '-c', 'user.email=gate@example.invalid', 'commit', '-q', '-m', 'main']);
+      git(['update-ref', 'refs/remotes/origin/main', 'HEAD']);
+
+      const scanners = realScanners(install);
+      try {
+        expect(scanners.scanTree(tree).findings).toContainEqual(
+          expect.objectContaining({ file: 'x.md', line: 1, category: 'private-identifier' }),
+        );
+      } finally {
+        scanners.dispose();
+      }
+    } finally {
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  });
 });
 
 describe('AI input fencing', () => {
@@ -893,17 +934,36 @@ describe('public names', () => {
 
 describe("realAiRead keeps the operator's own files out of the read", () => {
   let bin: string;
+  const readRecords = () =>
+    fs
+      .readFileSync(path.join(bin, 'records.jsonl'), 'utf8')
+      .trim()
+      .split('\n')
+      .map(
+        (line) =>
+          JSON.parse(line) as {
+            argv: string[];
+            memory: string | null;
+            nonessentialTraffic: string | null;
+            stdin: string;
+          },
+      );
+
   beforeEach(() => {
     bin = fs.mkdtempSync(path.join(os.tmpdir(), 'public-export-fake-claude-'));
-    const record = path.join(bin, 'record.json');
+    const records = path.join(bin, 'records.jsonl');
     fs.writeFileSync(
       path.join(bin, 'claude'),
       [
         '#!/usr/bin/env node',
         'const fs = require("node:fs");',
-        `fs.writeFileSync(${JSON.stringify(record)}, JSON.stringify({ argv: process.argv.slice(2), memory: process.env.CLAUDE_CODE_DISABLE_AUTO_MEMORY ?? null }));`,
-        'process.stdin.resume();',
-        'process.stdin.on("end", () => process.stdout.write(JSON.stringify({ subtype: "success", is_error: false, structured_output: { verdict: "pass", findings: [] } })));',
+        'let stdin = "";',
+        'process.stdin.setEncoding("utf8");',
+        'process.stdin.on("data", (chunk) => { stdin += chunk; });',
+        'process.stdin.on("end", () => {',
+        `  fs.appendFileSync(${JSON.stringify(records)}, JSON.stringify({ argv: process.argv.slice(2), memory: process.env.CLAUDE_CODE_DISABLE_AUTO_MEMORY ?? null, nonessentialTraffic: process.env.CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC ?? null, stdin }) + "\\n");`,
+        '  process.stdout.write(JSON.stringify({ subtype: "success", is_error: false, structured_output: { verdict: "pass", findings: [] } }));',
+        '});',
       ].join('\n'),
       { mode: 0o755 },
     );
@@ -915,17 +975,40 @@ describe("realAiRead keeps the operator's own files out of the read", () => {
     fs.rmSync(bin, { recursive: true, force: true });
   });
 
-  it('loads no setting source, no slash command and no auto-memory', async () => {
+  it('loads no setting source, no slash command, no auto-memory, and disables nonessential traffic', async () => {
     const result = await realAiRead(['zz-private'], { model: 'm1', timeoutMs: 30_000 }, ['PublicCo'])('payload');
     expect(result).toMatchObject({ exitCode: 0, timedOut: false });
-    const seen = JSON.parse(fs.readFileSync(path.join(bin, 'record.json'), 'utf8')) as {
-      argv: string[];
-      memory: string;
-    };
+    const [seen] = readRecords();
     const sources = seen.argv.indexOf('--setting-sources');
     expect(sources).toBeGreaterThanOrEqual(0);
     expect(seen.argv[sources + 1]).toBe('');
     expect(seen.argv).toContain('--disable-slash-commands');
     expect(seen.memory).toBe('1');
+    expect(seen.nonessentialTraffic).toBe('1');
+  });
+
+  it('reuses one system-prompt nonce across batches in one run and mints a fresh nonce per run', async () => {
+    const systemPromptOf = (argv: string[]) => argv[argv.indexOf('--system-prompt') + 1];
+    const runA = realAiRead(['zz-private'], { model: 'm1', timeoutMs: 30_000 }, ['PublicCo']);
+    await runA('batch-1');
+    await runA('batch-2');
+    const runB = realAiRead(['zz-private'], { model: 'm1', timeoutMs: 30_000 }, ['PublicCo']);
+    await runB('batch-3');
+
+    const [a1, a2, b1] = readRecords();
+    const promptA1 = systemPromptOf(a1.argv);
+    const promptA2 = systemPromptOf(a2.argv);
+    const promptB1 = systemPromptOf(b1.argv);
+
+    expect(promptA1).toBe(promptA2);
+    expect(promptB1).not.toBe(promptA1);
+    const nonceA = /<<<UNTRUSTED-([0-9a-f]{32})/.exec(promptA1)?.[1];
+    const nonceB = /<<<UNTRUSTED-([0-9a-f]{32})/.exec(promptB1)?.[1];
+    expect(nonceA).toBeTruthy();
+    expect(nonceB).toBeTruthy();
+    expect(nonceB).not.toBe(nonceA);
+    expect(a1.stdin).toBe(fenceUntrusted('batch-1', nonceA!));
+    expect(a2.stdin).toBe(fenceUntrusted('batch-2', nonceA!));
+    expect(b1.stdin).toBe(fenceUntrusted('batch-3', nonceB!));
   });
 });

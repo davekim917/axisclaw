@@ -6,7 +6,9 @@
  */
 import type Database from 'better-sqlite3';
 
-import { cancelTask, clearRecurrence } from '../../../mailbox/sqlite/tasks.js';
+import type { ThreadHide } from '../../../channels/adapter.js';
+
+import { clearRecurrence } from '../../../mailbox/sqlite/tasks.js';
 import { migrateMessagesInTable } from '../schema.js';
 import { sqliteUtcToIso } from '../sqlite-utc.js';
 import { nextEvenSeq } from './ingress.js';
@@ -82,6 +84,8 @@ export interface TaskUpdate {
   scriptHost?: boolean;
   /** false = never glue this series' channel posts into a rolling day-thread (one-thread-per-item series). */
   threadAnchor?: boolean;
+  /** null clears the setting. */
+  threadHide?: ThreadHide | null;
   quietStatus?: boolean;
   /** true = fires resume one conversation instead of starting fresh. */
   continuous?: boolean;
@@ -139,6 +143,7 @@ export function updateTask(db: Database.Database, taskId: string, update: TaskUp
     update.script !== undefined ||
     update.scriptHost !== undefined ||
     update.threadAnchor !== undefined ||
+    update.threadHide !== undefined ||
     update.quietStatus !== undefined ||
     update.continuous !== undefined ||
     update.flagIntent !== undefined ||
@@ -178,6 +183,8 @@ export function updateTask(db: Database.Database, taskId: string, update: TaskUp
         // occurrence and retain its already-computed result.
         if (invalidatesScriptOutput) delete parsed.scriptOutput;
         if (update.threadAnchor !== undefined) parsed.threadAnchor = update.threadAnchor;
+        if (update.threadHide === null) delete parsed.threadHide;
+        else if (update.threadHide !== undefined) parsed.threadHide = update.threadHide;
         if (update.quietStatus !== undefined) parsed.quietStatus = update.quietStatus;
         if (update.continuous !== undefined) parsed.continuous = update.continuous;
         if (update.flagIntent !== undefined) {
@@ -445,39 +452,6 @@ export function hasMoveCancellationReceipt(db: Database.Database, receiptId: str
   return !!db
     .prepare("SELECT 1 FROM messages_in WHERE id = ? AND kind = 'system' AND status = 'completed' LIMIT 1")
     .get(receiptId);
-}
-
-/**
- * Board-cancel a series AND make it non-resurrectable: also clears recurrence on
- * TERMINAL rows of the series (crash residue), which `getCompletedRecurring`
- * would otherwise heal into a fresh successor. The count includes those terminal
- * clears, so cancelling a pure strand never reports 0.
- */
-export function cancelSeriesWithStrandClear(db: Database.Database, taskId: string): number {
-  return db.transaction(() => {
-    const liveCancelled = cancelTask(db, taskId);
-
-    // taskId may be a row id or a series_id; match the way cancelTask does.
-    const seriesRows = db
-      .prepare("SELECT DISTINCT series_id FROM messages_in WHERE (id = ? OR series_id = ?) AND kind = 'task'")
-      .all(taskId, taskId) as Array<{ series_id: string | null }>;
-    const seriesIds = seriesRows.map((r) => r.series_id).filter((s): s is string => s !== null);
-
-    // Rows cancelled above already have recurrence NULL, so no double-count.
-    let terminalCleared = 0;
-    for (const seriesId of seriesIds) {
-      terminalCleared += db
-        .prepare(
-          `UPDATE messages_in SET recurrence = NULL
-             WHERE series_id = ? AND kind = 'task'
-               AND status IN ('completed', 'failed', 'expired')
-               AND recurrence IS NOT NULL`,
-        )
-        .run(seriesId).changes;
-    }
-
-    return liveCancelled + terminalCleared;
-  })();
 }
 
 /**

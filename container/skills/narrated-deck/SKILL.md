@@ -40,7 +40,7 @@ the sentence is about.
 6. **Deliver** with `send_file`: the `.mp4` first (it plays inline on every
    device), then the `.html` player, then the `-1.5x.mp4` if you made one.
    Caption: the one-line headline plus the running time, e.g.
-   `Weekly review w/e 9/26 — gross 4.2M (USD), 0.1M under forecast. 2:18 narrated.`
+   `Weekly review w/e 3/7 — gross 6.0M (USD), 0.2M under forecast. 2:18 narrated.`
    Never send only the files: the caption must carry the headline so the user
    can triage without pressing play.
 
@@ -53,7 +53,7 @@ there, not as failures.
 
 ```json
 {
-  "title": "Weekly review — week ending Sep 26",
+  "title": "Weekly review — week ending Mar 7",
   "subtitle": "optional — shown in the player header",
   "theme": "dark",
   "voice": "optional ElevenLabs voice_id",
@@ -106,15 +106,15 @@ there, not as failures.
 
   | Written | Say instead |
   |---|---|
-  | `\$4.2M` | four point two million dollars |
-  | `-\$308K` | three hundred eight thousand behind |
-  | `9/23` | September twenty-third |
-  | `3+9`, `A/B` | three-plus-nine, A-B |
-  | `CAC`, `NCs`, `AOV`, `LE` | acquisition cost, new customers, order value, latest estimate |
+  | `\$6.0M` | six million dollars |
+  | `-\$590K` | five hundred ninety thousand behind |
+  | `3/7` | March seventh |
+  | `2+2`, `A/B` | two-plus-two, A-B |
+  | `CAC`, `AOV`, `YTD` | acquisition cost, order value, year to date |
   | an acronym said as letters (`QBR`) | Q-B-R |
 
-- **Round in speech, keep precision on screen.** Say "about three hundred
-  thousand"; show `−&#36;308K` on the slide.
+- **Round in speech, keep precision on screen.** Say "about six hundred
+  thousand"; show `−&#36;590K` on the slide.
 - **End with what needs the listener** — a decision, an ask, or "nothing needs
   you this week".
 
@@ -124,7 +124,7 @@ A narrated deck sounds authoritative, so an error in one is worse than in a doc.
 
 - Every figure on a slide or in the narration comes from the source you were
   given. If you compute a new figure (a sum, a share), say so in the narration.
-- Carry the source's hedges into the voice ("preliminary", "per the flash",
+- Carry the source's hedges into the voice ("preliminary", "early count",
   "one team hasn't reported yet").
 - If the source is ambiguous (a figure missing its unit, two sources
   disagreeing), say it out loud rather than picking one silently.
@@ -137,37 +137,37 @@ slide number is added for you.
 
 ```html
 <!-- Kicker + title -->
-<div class="kicker">Company · week ending Sep 26</div>
-<h2>Wholesale dragged; Direct and Retail offset</h2>   <!-- h1 for a title slide -->
+<div class="kicker">Company · week ending Mar 7</div>
+<h2>Catalog dragged; Online and Kiosk offset</h2>   <!-- h1 for a title slide -->
 <p class="lede">One muted supporting line.</p>
 
 <!-- One huge number -->
-<div class="big"><div class="v">&#36;4.2M</div><div class="l">gross revenue</div></div>
+<div class="big"><div class="v">&#36;6.0M</div><div class="l">gross revenue</div></div>
 
 <!-- KPI tiles (2–4) -->
 <div class="kpis">
-  <div class="kpi"><div class="l">Gross</div><div class="v">&#36;4.2M</div><div class="d down">−&#36;0.1M vs forecast</div></div>
+  <div class="kpi"><div class="l">Gross</div><div class="v">&#36;6.0M</div><div class="d down">−&#36;0.2M vs forecast</div></div>
 </div>
 
 <!-- Horizontal bars: --w is the bar length as a % of the largest magnitude -->
 <div class="bars">
-  <div class="bar down"><span class="l">Wholesale</span><span class="track"><i style="--w:100%"></i></span><span class="v down">−&#36;49K</span></div>
-  <div class="bar up"><span class="l">Retail</span><span class="track"><i style="--w:82%"></i></span><span class="v up">+&#36;40K</span></div>
+  <div class="bar down"><span class="l">Catalog</span><span class="track"><i style="--w:100%"></i></span><span class="v down">−&#36;590K</span></div>
+  <div class="bar up"><span class="l">Online</span><span class="track"><i style="--w:36%"></i></span><span class="v up">+&#36;210K</span></div>
 </div>
 
 <!-- Scannable table -->
 <table class="scan">
-  <thead><tr><th>Vertical</th><th class="n">Revenue</th><th class="n">vs forecast</th></tr></thead>
-  <tbody><tr class="hl"><td>Wholesale</td><td class="n">&#36;1.2M</td><td class="n down">−1.7%</td></tr></tbody>
+  <thead><tr><th>Channel</th><th class="n">Revenue</th><th class="n">vs forecast</th></tr></thead>
+  <tbody><tr class="hl"><td>Catalog</td><td class="n">&#36;1.6M</td><td class="n down">−27%</td></tr></tbody>
 </table>
 
 <!-- Callout and short points (≤ 3) -->
-<div class="callout warn">Hold the forecast — one order slipped.</div>   <!-- up | down | warn -->
-<ul class="points"><li>Revisit if the order hasn't landed by Oct 15</li></ul>
+<div class="callout warn">Hold the forecast — the spring issue printed late.</div>   <!-- up | down | warn -->
+<ul class="points"><li>Revisit if the issue hasn't mailed by Mar 27</li></ul>
 
 <!-- Layout -->
 <div class="cols"> … </div>        <!-- two equal columns; .cols.wide-left = 3:2 -->
-<div class="row"> … </div>         <!-- inline row; <span class="tag up">+&#36;0.2M vs plan</span> -->
+<div class="row"> … </div>         <!-- inline row; <span class="tag up">+&#36;0.3M vs plan</span> -->
 ```
 
 Text utilities: `.up .down .flat .warn .accent .muted`.

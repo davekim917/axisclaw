@@ -1,8 +1,9 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
-import { CHECK_IN_INTERVAL_MS, VoiceCallBridge, type CallPorts } from './call.js';
+import { log } from '../../log.js';
+import { CHECK_IN_INTERVAL_MS, SPEECH_IDLE_MS, SPEECH_START_MS, VoiceCallBridge, type CallPorts } from './call.js';
 import type { ContextUse, LiveEvent } from './live.js';
-import type { FeedEvent } from './session-feed.js';
+import type { FeedEvent, ThreadLine } from './session-feed.js';
 
 interface Harness {
   bridge: VoiceCallBridge;
@@ -16,9 +17,11 @@ interface Harness {
   instructions: string;
   liveClosed: boolean;
   written: Promise<void>;
+  /** The ⚙️ notice the thread gets for a switch. */
+  switched: (flags: string) => Promise<string>;
 }
 
-async function connect(recent: FeedEvent[] = [], group = false): Promise<Harness> {
+async function connect(recent: ThreadLine[] = [], group = false): Promise<Harness> {
   const h = {
     appended: [],
     injected: [],
@@ -28,6 +31,7 @@ async function connect(recent: FeedEvent[] = [], group = false): Promise<Harness
     instructions: '',
     liveClosed: false,
     written: Promise.resolve(),
+    switched: async (flags: string) => `⚙️ ${flags}`,
   } as unknown as Harness;
   const ports: CallPorts = {
     openLive: async ({ instructions, onEvent }) => {
@@ -43,11 +47,15 @@ async function connect(recent: FeedEvent[] = [], group = false): Promise<Harness
     },
     feed: (onEvent) => {
       h.agent = onEvent;
-      return { recent, close: () => undefined };
+      return { recent: Promise.resolve(recent), close: () => undefined };
     },
     inject: (text, wake) => {
       h.injected.push({ text, wake });
       return { id: `m${h.injected.length}`, written: h.written };
+    },
+    switchSettings: async (flags) => {
+      h.injected.push({ text: `switch ${flags}`, wake: true });
+      return h.switched(flags);
     },
     mirror: (text) => h.mirrored.push(text),
     status: () => undefined,
@@ -69,14 +77,22 @@ const say = (h: Harness, text: string) => {
   h.live({ type: 'turn-done', role: 'caller', transcript: text });
 };
 
+/** The voice says what it was last given and ends its turn. */
+const spoke = (h: Harness, text = 'Said.') => {
+  h.live({ type: 'transcript', role: 'voice', text });
+  h.live({ type: 'turn-done', role: 'voice', transcript: text });
+};
+
 describe('VoiceCallBridge', () => {
   it('tells a group voice who is on the call, greets one person by name, and announces only one-to-several crossings', async () => {
     const h = await connect([], true);
     h.live({ type: 'started' });
     h.bridge.peopleOnCall(['Rae']);
     h.bridge.audioConnected();
+    spoke(h);
     h.bridge.peopleOnCall(['Sam', 'Rae']);
     h.bridge.peopleOnCall(['Rae', 'Sam']);
+    spoke(h);
     h.bridge.peopleOnCall(['Rae', 'Sam', 'Lee']);
     h.bridge.peopleOnCall(['Rae']);
     expect(h.appended.map(({ text, use }) => [use, text])).toEqual([
@@ -110,10 +126,12 @@ describe('VoiceCallBridge', () => {
     let release!: () => void;
     const opened = new Promise<void>((r) => (release = r));
     let agent!: (event: FeedEvent) => void;
+    let live!: (event: LiveEvent) => void;
     const bridge = new VoiceCallBridge(
       { agentName: 'Atlas', callerName: 'Rae Doe', platform: 'Slack' },
       {
-        openLive: async () => {
+        openLive: async ({ onEvent }) => {
+          live = onEvent;
           await opened;
           return {
             answer: 'v=0 answer',
@@ -123,9 +141,10 @@ describe('VoiceCallBridge', () => {
         },
         feed: (onEvent) => {
           agent = onEvent;
-          return { recent: [], close: () => undefined };
+          return { recent: Promise.resolve([]), close: () => undefined };
         },
         inject: () => ({ id: 'm1', written: Promise.resolve() }),
+        switchSettings: async () => '',
         mirror: () => undefined,
         status: () => undefined,
         caption: () => undefined,
@@ -134,10 +153,14 @@ describe('VoiceCallBridge', () => {
     );
     const started = bridge.start('v=0 offer');
     agent({ type: 'reply', text: 'first', inReplyTo: null });
-    agent({ type: 'inbound', sender: 'Sam Roe', text: 'second' });
+    agent({ type: 'inbound', sender: 'Sam Roe', text: 'second', bot: false });
     release();
     await started;
     agent({ type: 'reply', text: 'third', inReplyTo: null });
+    for (let i = 0; i < 2; i++) {
+      live({ type: 'transcript', role: 'voice', text: 'Said.' });
+      live({ type: 'turn-done', role: 'voice', transcript: 'Said.' });
+    }
     expect(h.appended.map((a) => a.text)).toEqual([
       'Atlas posted in the thread: first',
       'In the thread, Sam Roe: second',
@@ -145,9 +168,56 @@ describe('VoiceCallBridge', () => {
     ]);
   });
 
-  it('gives the voice the recent thread as opening context', async () => {
-    const h = await connect([{ type: 'inbound', sender: 'Sam Roe', text: 'deploy is red' }]);
-    expect(h.instructions).toContain('Sam Roe: deploy is red');
+  it('opens with the thread so far as a silent note, newest last and bounded', async () => {
+    const thread: ThreadLine[] = [
+      ...Array.from({ length: 10 }, (_, i) => ({ speaker: i % 2 ? 'Atlas' : 'Sam Roe', text: `message ${i}` })),
+      { speaker: 'Atlas', text: `start ${'x'.repeat(3000)} end` },
+      { speaker: 'Sam Roe', text: 'deploy is red' },
+    ];
+    const h = await connect(thread);
+    h.live({ type: 'started' });
+    h.bridge.audioConnected();
+    expect(h.instructions).not.toContain('deploy is red');
+    const [primer, greeting] = h.appended;
+    expect(primer.use).toBe('know');
+    expect(greeting.use).toBe('say');
+    const lines = primer.text.split('\n').slice(1);
+    expect(lines.map((line) => line.slice(0, 24))).toEqual([
+      'Sam Roe: message 4',
+      'Atlas: message 5',
+      'Sam Roe: message 6',
+      'Atlas: message 7',
+      'Sam Roe: message 8',
+      'Atlas: message 9',
+      expect.stringMatching(/^Atlas: start x+$/),
+      'Sam Roe: deploy is red',
+    ]);
+    expect(lines[6]).toMatch(/^Atlas: start x+ …truncated… x+ end$/);
+    expect(Buffer.byteLength(lines[6])).toBeLessThanOrEqual(807);
+  });
+
+  it('drops the oldest messages to fit one append, so the voice never gets the note cut in its middle', async () => {
+    const thread: ThreadLine[] = Array.from({ length: 8 }, (_, i) => ({
+      speaker: i % 2 ? 'Atlas' : 'Sam Roe',
+      text: `${i}: ${'déjà vu — '.repeat(70)}${i}.`,
+    }));
+    const h = await connect(thread);
+    h.live({ type: 'started' });
+    const primer = h.appended[0].text;
+    const lines = primer.split('\n').slice(1);
+    expect(Buffer.byteLength(primer)).toBeLessThanOrEqual(4000);
+    expect(lines.length).toBeLessThan(8);
+    expect(lines[lines.length - 1]).toMatch(/^Atlas: 7: déjà vu/);
+    expect(lines[0]).not.toMatch(/: 0: /);
+    expect(lines.every((line) => /^(Atlas|Sam Roe): \d: déjà vu .*\d\.$/u.test(line))).toBe(true);
+    expect(primer).not.toContain('\uFFFD');
+  });
+
+  it('opens with no note when the thread has nothing in it yet', async () => {
+    const h = await connect([]);
+    h.live({ type: 'started' });
+    h.bridge.audioConnected();
+    expect(h.appended.map((a) => a.use)).toEqual(['say']);
   });
 
   it('captions both sides as they are spoken, closing each line at the end of its turn', async () => {
@@ -206,6 +276,7 @@ describe('VoiceCallBridge', () => {
     h.agent({ type: 'reply', text: 'Two tests fail.', inReplyTo: 'm1' });
     h.agent({ type: 'turn-end' });
     h.agent({ type: 'reply', text: 'Also, the nightly is green.', inReplyTo: 'other-message' });
+    spoke(h);
 
     expect(h.appended).toEqual([
       { text: 'Progress, not to be said: 🔧 Running vitest', use: 'know', delegationId: undefined },
@@ -233,6 +304,7 @@ describe('VoiceCallBridge', () => {
     h.agent({ type: 'turn-end' });
     h.agent({ type: 'progress', text: '🔧 Running vitest', inReplyTo: 'm1' });
     h.agent({ type: 'reply', text: 'Lint is clean.', inReplyTo: 'typed-7' });
+    spoke(h);
     expect(h.appended).toEqual([
       { text: 'Two tests fail.', use: 'say', delegationId: 'd1' },
       { text: 'Atlas posted in the thread: Lint is clean.', use: 'say', delegationId: undefined },
@@ -248,6 +320,8 @@ describe('VoiceCallBridge', () => {
     h.agent({ type: 'reply', text: 'Looking at lint now.', inReplyTo: 'm2' });
     h.agent({ type: 'progress', text: '🔧 Re-running the failing tests', inReplyTo: 'm1' });
     h.agent({ type: 'reply', text: 'Correction: three tests fail.', inReplyTo: 'm1' });
+    spoke(h);
+    spoke(h);
     expect(h.appended.map((a) => [a.text, a.delegationId])).toEqual([
       ['Two tests fail.', 'd1'],
       ['Looking at lint now.', 'd2'],
@@ -263,6 +337,7 @@ describe('VoiceCallBridge', () => {
     h.agent({ type: 'progress', text: '🔧 Running eslint', inReplyTo: 'm2' });
     h.agent({ type: 'turn-end' });
     h.agent({ type: 'reply', text: 'Lint is clean.', inReplyTo: 'm2' });
+    spoke(h);
     expect(h.appended.map((a) => [a.text, a.delegationId])).toEqual([
       ['Two tests fail.', 'd1'],
       ['Progress, not to be said: 🔧 Running eslint', undefined],
@@ -277,6 +352,7 @@ describe('VoiceCallBridge', () => {
     h.agent({ type: 'progress', text: 'tests running', inReplyTo: 'm1' });
     h.agent({ type: 'reply', text: 'Lint is clean.', inReplyTo: 'm2' });
     h.agent({ type: 'reply', text: 'Tests pass too.', inReplyTo: 'unknown' });
+    spoke(h);
     expect(h.appended.map((a) => [a.text, a.delegationId])).toEqual([
       ['Progress, not to be said: tests running', undefined],
       ['Lint is clean.', 'd2'],
@@ -294,14 +370,260 @@ describe('VoiceCallBridge', () => {
     expect(h.injected).toHaveLength(9);
   });
 
-  it('passes what others write in the thread as labelled background, never as a request', async () => {
+  it('speaks a person’s thread post, keeps another agent’s silent, and never a call notice', async () => {
     const h = await connect();
-    h.agent({ type: 'inbound', sender: 'Sam Roe', text: 'is the backfill done?' });
+    h.agent({ type: 'inbound', sender: 'Sam Roe', text: 'is the backfill done?', bot: false });
     h.agent({ type: 'progress', text: 'not tied to the call', inReplyTo: 'other-message' });
+    h.agent({ type: 'inbound', sender: 'Orbit', text: 'Quick update: the backfill is at 80%.', bot: true });
+    h.agent({ type: 'inbound', sender: 'Orbit', text: '📞 Call with Orbit ended: Everyone left the call.', bot: true });
+    h.agent({
+      type: 'inbound',
+      sender: 'Orbit',
+      text: ':telephone_receiver: Ida Vale started a call with Orbit.',
+      bot: true,
+    });
     expect(h.appended).toEqual([
       { text: 'In the thread, Sam Roe: is the backfill done?', use: 'say', delegationId: undefined },
+      {
+        text: 'In the thread, Orbit (an agent or app): Quick update: the backfill is at 80%.',
+        use: 'know',
+        delegationId: undefined,
+      },
     ]);
     expect(h.injected).toEqual([]);
+  });
+
+  describe('one thing at a time', () => {
+    afterEach(() => vi.useRealTimers());
+    const said = (h: Harness) => h.appended.filter((a) => a.use !== 'know').map((a) => a.text);
+    const callerSpeaks = (h: Harness) => h.live({ type: 'transcript', role: 'caller', text: 'Wait, ' });
+    const callerDone = (h: Harness) => h.live({ type: 'turn-done', role: 'caller', transcript: 'Wait, stop.' });
+    const voiceSpeaks = (h: Harness) => h.live({ type: 'transcript', role: 'voice', text: 'Two tests ' });
+    const voiceDone = (h: Harness) => h.live({ type: 'turn-done', role: 'voice', transcript: 'Two tests fail.' });
+
+    it.each([
+      {
+        name: 'a reply arriving while the voice speaks waits for its turn to end',
+        before: voiceSpeaks,
+        after: voiceDone,
+      },
+      {
+        name: 'a reply arriving while the caller speaks waits for their turn to end',
+        before: callerSpeaks,
+        after: callerDone,
+      },
+      {
+        name: 'a reply waits for the voice to finish the one before it',
+        before: (h: Harness) => h.agent({ type: 'reply', text: 'Two tests fail.', inReplyTo: 'm1' }),
+        after: (h: Harness) => spoke(h),
+      },
+    ])('$name', async ({ before, after }) => {
+      const h = await connect();
+      h.live({ type: 'delegation', id: 'd1', text: 'Check the tests.' });
+      before(h);
+      h.agent({ type: 'reply', text: 'Lint is clean.', inReplyTo: 'm1' });
+      expect(said(h)).not.toContain('Lint is clean.');
+      after(h);
+      expect(said(h)).toContain('Lint is clean.');
+      expect(h.appended.find((a) => a.text === 'Lint is clean.')?.delegationId).toBe('d1');
+    });
+
+    it('says two replies in order, the second only after the first is spoken', async () => {
+      const h = await connect();
+      h.live({ type: 'delegation', id: 'd1', text: 'Check the tests.' });
+      h.agent({ type: 'reply', text: 'Two tests fail.', inReplyTo: 'm1' });
+      h.agent({ type: 'reply', text: 'Lint is clean.', inReplyTo: 'm1' });
+      expect(said(h)).toEqual(['Two tests fail.']);
+      voiceSpeaks(h);
+      expect(said(h)).toEqual(['Two tests fail.']);
+      voiceDone(h);
+      expect(said(h)).toEqual(['Two tests fail.', 'Lint is clean.']);
+    });
+
+    it('holds silent notes while anyone speaks', async () => {
+      const h = await connect();
+      voiceSpeaks(h);
+      h.agent({ type: 'progress', text: 'step one', inReplyTo: null });
+      h.live({ type: 'delegation', id: 'd1', text: 'Check the tests.' });
+      h.agent({ type: 'progress', text: 'step two', inReplyTo: 'm1' });
+      expect(h.appended).toEqual([]);
+      voiceDone(h);
+      expect(h.appended.map((a) => a.text)).toEqual(['Progress, not to be said: step two']);
+    });
+
+    it('drops a queued check-in once its request has a reply, and keeps another request’s', async () => {
+      vi.useFakeTimers({ toFake: ['Date'] });
+      vi.setSystemTime(0);
+      const h = await connect();
+      h.live({ type: 'delegation', id: 'd1', text: 'Check the tests.' });
+      h.live({ type: 'delegation', id: 'd2', text: 'Check lint.' });
+      vi.setSystemTime(CHECK_IN_INTERVAL_MS + 1);
+      voiceSpeaks(h);
+      h.agent({ type: 'progress', text: 'tests half done', inReplyTo: 'm1' });
+      h.agent({ type: 'progress', text: 'lint half done', inReplyTo: 'm2' });
+      h.agent({ type: 'reply', text: 'Two tests fail.', inReplyTo: 'm1' });
+      voiceDone(h);
+      spoke(h);
+      expect(said(h)).toEqual([expect.stringContaining('lint half done'), 'Two tests fail.']);
+      expect(h.appended.find((a) => a.text.includes('lint half done'))?.delegationId).toBe('d2');
+    });
+
+    it('moves on when the voice never starts what it was given, or never ends its turn', async () => {
+      vi.useFakeTimers();
+      const h = await connect();
+      h.live({ type: 'delegation', id: 'd1', text: 'Check the tests.' });
+      h.agent({ type: 'reply', text: 'one', inReplyTo: 'm1' });
+      h.agent({ type: 'reply', text: 'two', inReplyTo: 'm1' });
+      h.agent({ type: 'reply', text: 'three', inReplyTo: 'm1' });
+      vi.advanceTimersByTime(SPEECH_START_MS - 1);
+      expect(said(h)).toEqual(['one']);
+      vi.advanceTimersByTime(1);
+      expect(said(h)).toEqual(['one', 'two']);
+      voiceSpeaks(h);
+      vi.advanceTimersByTime(SPEECH_IDLE_MS - 1);
+      expect(said(h)).toEqual(['one', 'two']);
+      vi.advanceTimersByTime(1);
+      expect(said(h)).toEqual(['one', 'two', 'three']);
+    });
+
+    it('releases what waits for a caller who stopped talking but whose turn never ended', async () => {
+      vi.useFakeTimers();
+      const h = await connect();
+      callerSpeaks(h);
+      h.agent({ type: 'reply', text: 'one', inReplyTo: null });
+      vi.advanceTimersByTime(SPEECH_IDLE_MS - 1);
+      expect(said(h)).toEqual([]);
+      vi.advanceTimersByTime(1);
+      expect(said(h)).toEqual(['Atlas posted in the thread: one']);
+    });
+
+    // Call-clock times as the service sent them on the rig: the voice's last word ended 800 ms before the caller's
+    // first, and its turn end arrived just after or just before the caller's first transcript.
+    const voiceWords = (h: Harness) => {
+      h.live({ type: 'transcript', role: 'voice', text: 'The migration is', startMs: 18_600, endMs: 18_800 });
+      h.live({ type: 'transcript', role: 'voice', text: ' on track', startMs: 19_200, endMs: 19_400 });
+    };
+    const voiceCut = (h: Harness) =>
+      h.live({
+        type: 'turn-done',
+        role: 'voice',
+        transcript: 'The migration is on track',
+        startMs: 16_200,
+        endMs: 20_400,
+      });
+    const callerBegins = (h: Harness, startMs: number) =>
+      h.live({ type: 'transcript', role: 'caller', text: 'Wait', startMs, endMs: startMs + 200 });
+    const callerEnds = (h: Harness) =>
+      h.live({
+        type: 'turn-done',
+        role: 'caller',
+        transcript: 'Wait, a different question',
+        startMs: 20_200,
+        endMs: 25_200,
+      });
+    const cutNotes = (h: Harness) => h.appended.filter((a) => a.text.startsWith('Earlier the caller talked over you'));
+
+    it.each([
+      { order: 'the caller’s first word, then the voice’s turn end', first: 'caller' },
+      { order: 'the voice’s turn end, then the caller’s first word', first: 'voice' },
+    ])('tells the voice where the caller cut in, once they have finished: $order', async ({ first }) => {
+      const h = await connect();
+      voiceWords(h);
+      if (first === 'caller') callerBegins(h, 20_200);
+      voiceCut(h);
+      if (first === 'voice') callerBegins(h, 20_200);
+      expect(cutNotes(h)).toEqual([]);
+      callerEnds(h);
+      expect(cutNotes(h)).toEqual([
+        {
+          text: expect.stringContaining('you were cut off after "The migration is on track"'),
+          use: 'know',
+          delegationId: undefined,
+        },
+      ]);
+    });
+
+    it.each([
+      {
+        name: 'the voice had finished well before the caller spoke',
+        caller: 21_400,
+        said: 'The migration is on track',
+      },
+      { name: 'the voice stopped at the end of a sentence', caller: 20_200, said: 'The migration is on track.' },
+    ])('sends no cut note when $name', async ({ caller, said }) => {
+      const h = await connect();
+      voiceWords(h);
+      h.live({ type: 'turn-done', role: 'voice', transcript: said, startMs: 16_200, endMs: 20_400 });
+      callerBegins(h, caller);
+      callerEnds(h);
+      expect(cutNotes(h)).toEqual([]);
+    });
+
+    it('ends a cut voice turn the service never ends as its turn end would, so a later turn is not taken as cut', async () => {
+      vi.useFakeTimers();
+      const h = await connect();
+      voiceWords(h);
+      callerBegins(h, 20_200);
+      callerEnds(h);
+      vi.advanceTimersByTime(SPEECH_IDLE_MS);
+      h.live({ type: 'transcript', role: 'voice', text: 'All good', startMs: 40_000, endMs: 40_400 });
+      h.live({ type: 'turn-done', role: 'voice', transcript: 'All good', startMs: 40_000, endMs: 40_400 });
+      expect(cutNotes(h).map((n) => n.text)).toEqual([
+        expect.stringContaining('cut off after "The migration is on track"'),
+      ]);
+    });
+
+    it('logs the call’s speech once, at its end, counting words the voice ran on with after its turn ended', async () => {
+      const info = vi.spyOn(log, 'info').mockImplementation(() => undefined);
+      try {
+        const h = await connect();
+        h.live({ type: 'delegation', id: 'd1', text: 'Check the tests.' });
+        const voice = (text: string, startMs: number) =>
+          h.live({ type: 'transcript', role: 'voice', text, startMs, endMs: startMs + 200 });
+        // The late stop on the rig, in the order its events arrived.
+        voice(' ahead of', 138_600);
+        voice(' plan', 139_000);
+        h.agent({ type: 'reply', text: 'Two tests fail.', inReplyTo: 'm1' });
+        callerBegins(h, 139_200);
+        h.live({
+          type: 'turn-done',
+          role: 'voice',
+          transcript: 'Revenue is ahead of plan',
+          startMs: 135_200,
+          endMs: 139_400,
+        });
+        voice('—west', 139_400);
+        voice(' closed', 140_000);
+        voice(' two', 140_400);
+        voice(' renewals', 140_600);
+        voice('.', 141_200);
+        voice(' Sure', 142_600);
+        callerEnds(h);
+        h.live({ type: 'turn-done', role: 'voice', transcript: '—west closed two renewals. Sure, go ahead.' });
+        h.agent({ type: 'reply', text: 'Lint is clean.', inReplyTo: 'm1' });
+        h.bridge.end({ dropped: false, reason: 'Call ended.' });
+        expect(cutNotes(h)).toEqual([]);
+        expect(info.mock.calls.filter(([message]) => message === 'Voice call speech')).toEqual([
+          [
+            'Voice call speech',
+            {
+              callId: undefined,
+              voiceTurns: 2,
+              cutIns: 1,
+              stopMsMedian: 2_200,
+              stopMsMax: 2_200,
+              queued: 1,
+              longestWaitMs: expect.any(Number),
+              droppedStale: 0,
+              unsaid: 1,
+              fallbacks: 0,
+            },
+          ],
+        ]);
+      } finally {
+        info.mockRestore();
+      }
+    });
   });
 
   it('on hang-up, wakes the agent with what was said after the last request', async () => {
@@ -345,7 +667,7 @@ describe('VoiceCallBridge', () => {
         live = onEvent;
         return { answer: 'v=0 answer', context: () => undefined, close: () => undefined };
       },
-      feed: () => ({ recent: [], close: () => undefined }),
+      feed: () => ({ recent: Promise.resolve([]), close: () => undefined }),
       admit: async (_id, turn, arrivedAtMs) => {
         arrivals.push(arrivedAtMs);
         if (turn.startsWith('Pixel, deploy')) await slow;
@@ -355,6 +677,7 @@ describe('VoiceCallBridge', () => {
         injected.push(text);
         return { id: `m${injected.length}`, written: Promise.resolve() };
       },
+      switchSettings: async () => '',
       mirror: () => undefined,
       status: () => undefined,
       caption: () => undefined,
@@ -387,9 +710,10 @@ describe('VoiceCallBridge', () => {
       },
       feed: () => {
         feeds += 1;
-        return { recent: [], close: () => undefined };
+        return { recent: Promise.resolve([]), close: () => undefined };
       },
       inject: () => ({ id: 'm1', written: Promise.resolve() }),
+      switchSettings: async () => '',
       mirror: () => undefined,
       status: () => undefined,
       caption: () => undefined,
@@ -418,6 +742,7 @@ describe('VoiceCallBridge', () => {
       for (let i = 0; i < 55; i++) {
         at(Math.round((i * 7 * 60_000) / 54));
         h.agent({ type: 'progress', text: `💭 note ${i}`, inReplyTo: 'm1' });
+        if (h.appended[h.appended.length - 1]?.use === 'check-in') spoke(h);
       }
       expect(h.appended.filter((a) => a.use === 'know')).toHaveLength(52);
       expect(h.appended.filter((a) => a.use !== 'know')).toEqual([
@@ -434,6 +759,7 @@ describe('VoiceCallBridge', () => {
       h.live({ type: 'delegation', id: 'd1', text: 'Check the nightly.' });
       at(CHECK_IN_INTERVAL_MS - 1);
       h.agent({ type: 'reply', text: 'Shard 3 failed; re-running it.', inReplyTo: 'm1' });
+      spoke(h);
       at(CHECK_IN_INTERVAL_MS + 1);
       h.agent({ type: 'progress', text: 'still re-running', inReplyTo: 'm1' });
       at(2 * CHECK_IN_INTERVAL_MS - 2);
@@ -541,6 +867,22 @@ describe('VoiceCallBridge', () => {
       },
     );
 
+    it('drops a check-in already waiting when the caller asks for no more updates', async () => {
+      const h = await runningRequest();
+      h.live({ type: 'transcript', role: 'voice', text: 'Still looking.' });
+      at(CHECK_IN_INTERVAL_MS + 1);
+      h.agent({ type: 'progress', text: 'shard 3 of 8', inReplyTo: 'm1' });
+      h.live({ type: 'turn-done', role: 'voice', transcript: 'Still looking.' });
+      expect(checkIns(h)).toEqual([expect.stringContaining('shard 3 of 8')]);
+      h.live({ type: 'transcript', role: 'voice', text: 'Shard three.' });
+      at(2 * CHECK_IN_INTERVAL_MS + 2);
+      h.agent({ type: 'progress', text: 'shard 5 of 8', inReplyTo: 'm1' });
+      sayWordByWord(h, 'stop updating me');
+      answered(h);
+      expect(checkIns(h)).toEqual([expect.stringContaining('shard 3 of 8')]);
+      expect(notes(h)).toEqual([expect.stringMatching(/^Status updates are now off/)]);
+    });
+
     it('mutes as the words arrive, and tells the voice only once it has answered', async () => {
       const h = await runningRequest();
       pieces(h, 'Stop updating me');
@@ -581,6 +923,8 @@ describe('VoiceCallBridge', () => {
       pieces(h, 'posted');
       at(CHECK_IN_INTERVAL_MS + 1);
       h.agent({ type: 'progress', text: 'shard 3 of 8', inReplyTo: 'm1' });
+      expect(checkIns(h)).toEqual([]);
+      h.live({ type: 'turn-done', role: 'caller', transcript: ' Actually keep me posted' });
       expect(checkIns(h)).toEqual([expect.stringContaining('shard 3 of 8')]);
     });
   });
@@ -598,6 +942,141 @@ describe('VoiceCallBridge', () => {
       { text: 'Rae shared plan.pdf.', use: 'know', delegationId: undefined },
       { text: 'Sam shared notes.pdf.', use: 'know', delegationId: undefined },
     ]);
+  });
+
+  describe('a model or effort switch said on the call', () => {
+    afterEach(() => vi.useRealTimers());
+    const flush = () => new Promise((r) => setTimeout(r, 0));
+    const words = (h: Harness, said: string) => {
+      for (const word of said.split(' ')) h.live({ type: 'transcript', role: 'caller', text: ` ${word}` });
+    };
+    const switches = (h: Harness) => h.injected.filter((i) => i.text.startsWith('switch ')).map((i) => i.text);
+    const outcomes = (h: Harness) =>
+      h.appended.filter((a) => a.use === 'say' && /^(?:Set as asked|The switch)/.test(a.text)).map((a) => a.text);
+    const pieces = (h: Harness, ...parts: string[]) => {
+      for (const text of parts) h.live({ type: 'transcript', role: 'caller', text });
+    };
+
+    it('acts once a word follows it, and tells the voice the outcome once, after the caller finishes', async () => {
+      const h = await connect();
+      words(h, 'Switch to extra high effort and');
+      await flush();
+      expect(switches(h)).toEqual([]);
+      words(h, 'then');
+      await flush();
+      expect(switches(h)).toEqual(['switch -e xhigh']);
+      expect(outcomes(h)).toEqual([]);
+
+      h.live({ type: 'turn-done', role: 'caller', transcript: 'Switch to extra high effort and then check the logs.' });
+      h.live({ type: 'turn-done', role: 'voice', transcript: "I'll pass that on." });
+      await flush();
+      expect(switches(h)).toEqual(['switch -e xhigh']);
+      expect(outcomes(h)).toEqual([
+        expect.stringMatching(/^Set as asked for Atlas: -e xhigh\. It applies from Atlas's next request\./),
+      ]);
+      expect(outcomes(h)[0]).not.toMatch(/switched/);
+    });
+
+    it.each([
+      ['a decimal version split at its point', ['Use opus 5', '.5', ' and redo it.']],
+      ['a decimal version split after its point', ['Use opus 5.', '5 and redo it.']],
+      ['a spoken version split between its digits', ['Use opus five', ' five', ' and redo it.']],
+    ])('never switches to the shorter model on %s', async (_name, parts) => {
+      const h = await connect();
+      pieces(h, ...parts);
+      h.live({ type: 'turn-done', role: 'caller', transcript: parts.join('') });
+      await flush();
+      expect(switches(h)).toEqual(['switch -m opus55']);
+    });
+
+    it('applies only the last switch of a kind in a turn, and writes a repeated one once', async () => {
+      const h = await connect();
+      pieces(h, 'Use sonnet,', ' no wait, use opus.', ' Use opus, I said.', ' And use max effort.');
+      h.live({ type: 'turn-done', role: 'caller', transcript: 'Use sonnet, no wait, use opus. Use opus, I said.' });
+      await flush();
+      expect(switches(h)).toEqual(['switch -m sonnet', 'switch -m opus', 'switch -e max']);
+    });
+
+    it('leaves a switch begun in the next turn to that turn, when the service ends the last one late', async () => {
+      const h = await connect();
+      pieces(h, 'Thanks.', ' Use opus five');
+      h.live({ type: 'turn-done', role: 'caller', transcript: 'Thanks.' });
+      pieces(h, ' five and redo it.');
+      h.live({ type: 'turn-done', role: 'caller', transcript: 'Use opus five five and redo it.' });
+      await flush();
+      expect(switches(h)).toEqual(['switch -m opus55']);
+    });
+
+    it('sends a request said in the same breath only once the switch is applied', async () => {
+      const h = await connect();
+      let applied!: (notice: string) => void;
+      h.switched = () => new Promise((resolve) => (applied = resolve));
+      say(h, 'Use max effort and redo the summary.');
+      h.live({ type: 'delegation', id: 'd1', text: 'Redo the summary.' });
+      await flush();
+      expect(h.injected.map((i) => i.text)).toEqual(['switch -e max']);
+
+      applied('⚙️ effort → max');
+      await flush();
+      expect(h.injected.map((i) => i.text)).toEqual(['switch -e max', expect.stringContaining('Redo the summary.')]);
+      expect(outcomes(h)).toEqual([expect.stringContaining('effort → max')]);
+    });
+
+    it('applies a switch at the end of a caller turn the service never ends, and starts the next turn afresh', async () => {
+      vi.useFakeTimers();
+      const h = await connect();
+      pieces(h, 'Use max', ' effort');
+      await vi.advanceTimersByTimeAsync(SPEECH_IDLE_MS);
+      expect(switches(h)).toEqual(['switch -e max']);
+      say(h, 'Use max effort.');
+      await vi.advanceTimersByTimeAsync(0);
+      expect(switches(h)).toEqual(['switch -e max', 'switch -e max']);
+    });
+
+    it.each([
+      { people: ['Rae', 'Sam'], said: "Let's use sonnet for the classifier.", switched: [] },
+      { people: ['Rae', 'Sam'], said: "Atlas, let's use sonnet for the classifier.", switched: ['switch -m sonnet'] },
+      { people: ['Rae', 'Sam'], said: "Let's use sonnet for the classifier, Atlas.", switched: ['switch -m sonnet'] },
+      { people: ['Rae', 'Sam'], said: 'Atlas go max effort on this.', switched: ['switch -e max'] },
+      { people: [], said: "Let's use sonnet for the classifier.", switched: [] },
+      { people: ['Rae'], said: "Let's use sonnet for the classifier.", switched: ['switch -m sonnet'] },
+    ])(
+      'on a group call with $people.length on it, switches on "$said" only when it is for the agent',
+      async ({ people, said, switched }) => {
+        const h = await connect([], true);
+        if (people.length > 0) h.bridge.peopleOnCall(people);
+        say(h, said);
+        h.live({ type: 'turn-done', role: 'voice', transcript: 'Okay.' });
+        await flush();
+        expect(switches(h)).toEqual(switched);
+        expect(outcomes(h)).toHaveLength(switched.length);
+      },
+    );
+
+    it('tells the voice the switch was not made when applying it fails', async () => {
+      const h = await connect();
+      h.switched = () => Promise.reject(new Error('session DB unavailable'));
+      say(h, 'Switch to opus.');
+      await flush();
+      expect(outcomes(h)).toEqual([expect.stringMatching(/^The switch that was asked for could not be made/)]);
+    });
+
+    it('still writes a request said before hang-up, ahead of the closing note, while a switch is applying', async () => {
+      const h = await connect();
+      let applied!: (notice: string) => void;
+      h.switched = () => new Promise((resolve) => (applied = resolve));
+      say(h, 'Use max effort and redo the summary.');
+      h.live({ type: 'delegation', id: 'd1', text: 'Redo the summary.' });
+      await flush();
+      h.bridge.end({ dropped: false, reason: 'Call ended.' });
+      applied('⚙️ effort → max');
+      await flush();
+      expect(h.injected.map((i) => i.text)).toEqual([
+        'switch -e max',
+        expect.stringContaining('Redo the summary.'),
+        expect.stringContaining('Rae Doe ended the voice call.'),
+      ]);
+    });
   });
 
   it('ends when the voice service closes the call', async () => {

@@ -1,4 +1,8 @@
 import { describe, it, expect, beforeEach, afterEach } from 'bun:test';
+import { execFileSync } from 'child_process';
+import fs from 'fs';
+import os from 'os';
+import path from 'path';
 
 import { getInboundDb, getOutboundDb } from './mailbox/sqlite/connection.js';
 import { closeSessionDb, initTestSessionDb } from './modules/mailbox/testing.js';
@@ -6,10 +10,12 @@ import { getUndeliveredMessages } from './db/messages-out.js';
 import { getPendingMessages } from './db/messages-in.js';
 import { getContinuation, setContinuation } from './db/session-state.js';
 import { cancelWorkContinuation, getWorkContinuation, queueWorkContinuation } from './modules/mailbox/index.js';
-import { getWorktreeInFlight } from './modules/mailbox/session-state.js';
+import { getWorktreeInFlight, setWorktreeInFlight } from './modules/mailbox/session-state.js';
 import { MockProvider } from './providers/mock.js';
 import type { ProviderExchange } from './providers/types.js';
 import { runPollLoop, type PollLoopConfig } from './poll-loop.js';
+import { snapshotWorktrees } from './worktree-in-flight.js';
+import { setProviderHealthState } from './modules/mailbox/container-state.js';
 
 beforeEach(() => {
   initTestSessionDb();
@@ -1150,3 +1156,388 @@ class BlockingProvider {
     };
   }
 }
+
+describe('poll loop — a person stops the work', () => {
+  it('ends the running turn, posts who stopped it, and leaves nothing that restarts the work on its own', async () => {
+    queueWorkContinuation('keep refactoring the loader');
+    getInboundDb()
+      .prepare(
+        `INSERT INTO messages_in (id, seq, kind, timestamp, status, process_after, platform_id, channel_type, content, trigger)
+         VALUES ('schedule-wake-w1', 1, 'chat', datetime('now'), 'pending', ?, 'chan-1', 'discord', '{"text":"[system] check CI"}', 1)`,
+      )
+      .run(new Date(Date.now() + 10 * 60_000).toISOString());
+    setWorktreeInFlight({
+      at: new Date().toISOString(),
+      checkouts: [
+        { name: 'loader', branch: 'wip', upstream: null, upstream_head: null, files: ['a.ts'], file_count: 1, unpushed: 0 },
+      ],
+    });
+
+    const prompts: string[] = [];
+    let aborts = 0;
+    const provider = new MockProvider();
+    provider.query = (input) => {
+      prompts.push(input.prompt);
+      let release: () => void = () => {};
+      const aborted = new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      return {
+        resolvedModel: 'mock:stop',
+        resolvedEffort: null,
+        push: () => {},
+        end: () => release(),
+        abort: () => {
+          aborts++;
+          release();
+        },
+        events: (async function* () {
+          yield { type: 'activity' as const };
+          yield { type: 'init' as const, continuation: 'stop-session' };
+          await aborted;
+        })(),
+      };
+    };
+
+    insertMessage('m1', { sender: 'Alice', text: 'refactor the loader' }, { platformId: 'chan-1', channelType: 'discord' });
+    const controller = new AbortController();
+    const loop = runPollLoopWithTimeout(provider, controller.signal, 10_000);
+    await waitFor(() => prompts.length === 1, 4000);
+
+    insertMessage(
+      'm2',
+      { sender: 'Blake', senderId: 'discord:not-an-admin', text: '/kill' },
+      { platformId: 'chan-1', channelType: 'discord' },
+    );
+    await waitFor(() => deliverableOut().some((m) => JSON.parse(m.content).text === 'Stopped by Blake.'), 4000);
+    // Several poll intervals: long enough for a continuation, a due wake or the stop's own words to start a turn.
+    await sleep(2500);
+    controller.abort();
+    await loop.catch(() => {});
+
+    expect(aborts).toBe(1);
+    expect(prompts).toHaveLength(1);
+    expect(getWorkContinuation()).toBeUndefined();
+    expect(getWorktreeInFlight()).toBeUndefined();
+    const ack = getOutboundDb()
+      .prepare("SELECT status FROM processing_ack WHERE message_id = 'schedule-wake-w1'")
+      .get() as { status: string } | null;
+    expect(ack?.status).toBe('completed');
+    expect(getPendingMessages()).toEqual([]);
+  });
+});
+
+describe('poll loop — a /kill addressed to another agent', () => {
+  it('is context: it neither stops this agent nor posts a stop note', async () => {
+    queueWorkContinuation('keep refactoring the loader');
+    getInboundDb()
+      .prepare(
+        `INSERT INTO messages_in (id, kind, timestamp, status, platform_id, channel_type, content, trigger)
+         VALUES ('m0', 'chat', datetime('now'), 'pending', 'chan-1', 'discord', ?, 0)`,
+      )
+      .run(JSON.stringify({ sender: 'Blake', text: '@other-agent /kill' }));
+    insertMessage('m1', { sender: 'Alice', text: 'status?' }, { platformId: 'chan-1', channelType: 'discord' });
+
+    const prompts: string[] = [];
+    const provider = new MockProvider({}, (prompt) => {
+      prompts.push(prompt);
+      return 'ok';
+    });
+    const controller = new AbortController();
+    const loop = runPollLoopWithTimeout(provider, controller.signal, 6000);
+    await waitFor(() => prompts.length > 0, 4000);
+    await sleep(500);
+    controller.abort();
+    await loop.catch(() => {});
+
+    expect(deliverableOut().some((m) => String(JSON.parse(m.content).text).startsWith('Stopped'))).toBe(false);
+    expect(prompts[0]).not.toMatch(/^\/kill/);
+    expect(prompts.some((p) => p.includes('keep refactoring the loader'))).toBe(true);
+  });
+});
+
+describe('poll loop — a stop in a batch with other rows', () => {
+  function insertAt(seq: number, id: string, content: object, trigger = 1) {
+    getInboundDb()
+      .prepare(
+        `INSERT INTO messages_in (id, seq, kind, timestamp, status, platform_id, channel_type, content, trigger)
+         VALUES (?, ?, 'chat', datetime('now'), 'pending', 'chan-1', 'discord', ?, ?)`,
+      )
+      .run(id, seq, JSON.stringify(content), trigger);
+  }
+
+  it('sends the model only what a person wrote after the stop: no recovery wake, nothing from before it', async () => {
+    insertAt(2, 'reap-respawn-1', { sender: 'system', senderId: 'system', text: '[system] resume the loader refactor' });
+    insertAt(4, 'm1', { sender: 'Alice', text: 'also rename the module' });
+    insertAt(6, 'm2', { sender: 'Blake', text: '/kill' });
+    insertAt(8, 'm3', { sender: 'Blake', text: 'what state is it in?' });
+
+    const prompts: string[] = [];
+    const provider = new MockProvider({}, (prompt) => {
+      prompts.push(prompt);
+      return 'ok';
+    });
+    const controller = new AbortController();
+    const loop = runPollLoopWithTimeout(provider, controller.signal, 6000);
+    await waitFor(() => prompts.length > 0, 4000);
+    await sleep(300);
+    controller.abort();
+    await loop.catch(() => {});
+
+    expect(prompts).toHaveLength(1);
+    expect(prompts[0]).toContain('what state is it in?');
+    expect(prompts[0]).not.toContain('resume the loader refactor');
+    expect(prompts[0]).not.toContain('also rename the module');
+    const acks = getOutboundDb().prepare('SELECT message_id, status FROM processing_ack ORDER BY message_id').all();
+    expect(acks).toContainEqual({ message_id: 'reap-respawn-1', status: 'completed' });
+    expect(acks).toContainEqual({ message_id: 'm1', status: 'completed' });
+    const watermark = getOutboundDb()
+      .prepare("SELECT value FROM session_state WHERE key = 'stopped_through_seq'")
+      .get() as { value: string } | null;
+    expect(Number.isSafeInteger(Number(watermark?.value))).toBe(true);
+  });
+});
+
+describe('poll loop — a stop moves the worktree baseline', () => {
+  let tmp = '';
+  afterEach(() => {
+    if (tmp) fs.rmSync(tmp, { recursive: true, force: true });
+  });
+
+  function git(cwd: string, args: string[]): void {
+    execFileSync('git', ['-c', 'user.email=t@t', '-c', 'user.name=t', '-c', 'init.defaultBranch=main', ...args], {
+      cwd,
+      stdio: 'pipe',
+    });
+  }
+
+  /** A provider whose every query answers once and ends, so each batch reaches its turn-end checkpoint. */
+  function finishingProvider(onPrompt: (prompt: string) => void): MockProvider {
+    const provider = new MockProvider();
+    provider.query = (input) => {
+      onPrompt(input.prompt);
+      return {
+        resolvedModel: 'mock:stop',
+        resolvedEffort: null,
+        push: () => {},
+        end: () => {},
+        abort: () => {},
+        events: (async function* () {
+          yield { type: 'init' as const, continuation: 'stop-baseline' };
+          yield { type: 'result' as const, text: '<message to="discord-test">ok</message>' };
+        })(),
+      };
+    };
+    return provider;
+  }
+
+  it('a status-only turn after a stop does not re-record the commit the stopped work made', async () => {
+    tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'stop-baseline-'));
+    const worktrees = path.join(tmp, 'worktrees');
+    fs.mkdirSync(worktrees);
+    const origin = path.join(tmp, 'origin.git');
+    git(tmp, ['init', '-q', '--bare', origin]);
+    const checkout = path.join(worktrees, 'app@feat-x');
+    git(tmp, ['clone', '-q', origin, checkout]);
+    fs.writeFileSync(path.join(checkout, 'a.ts'), 'a\n');
+    git(checkout, ['add', '.']);
+    git(checkout, ['commit', '-q', '-m', 'seed']);
+    git(checkout, ['push', '-q', '-u', 'origin', 'HEAD:main']);
+    const worktreeBaseline = await snapshotWorktrees(worktrees);
+
+    const prompts: string[] = [];
+    const provider = finishingProvider((prompt) => {
+      prompts.push(prompt);
+      if (prompt.includes('refactor the loader')) {
+        fs.writeFileSync(path.join(checkout, 'a.ts'), 'refactored\n');
+        git(checkout, ['commit', '-q', '-am', 'wip']);
+      }
+    });
+    const turnEnds = () =>
+      getUndeliveredMessages().filter(
+        (m) => m.kind === 'system' && (JSON.parse(m.content) as { action?: string }).action === 'turn_end',
+      ).length;
+
+    insertMessage('m1', { sender: 'Alice', text: 'refactor the loader' }, { platformId: 'chan-1', channelType: 'discord' });
+    const controller = new AbortController();
+    const loop = Promise.race([
+      runPollLoop({
+        provider,
+        providerName: 'mock',
+        cwd: tmp,
+        signal: controller.signal,
+        worktreeBaseline,
+        autosaveWorktrees: async () => ({ committed: [], skipped: [], failed: [] }),
+      }),
+      sleep(15_000),
+    ]);
+    await waitFor(() => turnEnds() === 1, 6000);
+    expect(getWorktreeInFlight()?.checkouts).toHaveLength(1);
+
+    insertMessage('m2', { sender: 'Blake', text: '/kill' }, { platformId: 'chan-1', channelType: 'discord' });
+    await waitFor(() => deliverableOut().some((m) => JSON.parse(m.content).text === 'Stopped by Blake.'), 4000);
+    insertMessage('m3', { sender: 'Blake', text: 'what state is it in?' }, { platformId: 'chan-1', channelType: 'discord' });
+    await waitFor(() => turnEnds() === 2, 6000);
+    controller.abort();
+    await loop.catch(() => {});
+
+    expect(getWorktreeInFlight()?.checkouts ?? []).toEqual([]);
+  }, 20_000);
+});
+
+describe('poll loop — what a stop leaves for later', () => {
+  function insertAt(seq: number, id: string, content: object, opts: { kind?: string; channelType?: string; trigger?: number } = {}) {
+    getInboundDb()
+      .prepare(
+        `INSERT INTO messages_in (id, seq, kind, timestamp, status, platform_id, channel_type, content, trigger)
+         VALUES (?, ?, ?, datetime('now'), 'pending', 'chan-1', ?, ?, ?)`,
+      )
+      .run(id, seq, opts.kind ?? 'chat', opts.channelType ?? 'discord', JSON.stringify(content), opts.trigger ?? 1);
+  }
+  const ackOf = (id: string): string | undefined =>
+    (getOutboundDb().prepare('SELECT status FROM processing_ack WHERE message_id = ?').get(id) as { status: string } | null)
+      ?.status;
+
+  async function run(prompts: string[], until: () => boolean, after?: () => void): Promise<void> {
+    const provider = new MockProvider({}, (prompt) => {
+      prompts.push(prompt);
+      return 'ok';
+    });
+    const controller = new AbortController();
+    const loop = runPollLoopWithTimeout(provider, controller.signal, 8000);
+    await waitFor(until, 5000);
+    after?.();
+    await sleep(1500);
+    controller.abort();
+    await loop.catch(() => {});
+  }
+
+  it('a wait the stopped work asked for, inserted after the stop ran, is ended unread; a later one runs', async () => {
+    insertAt(2, 'm1', { sender: 'Blake', text: '/kill' });
+    const prompts: string[] = [];
+    const stoppedThrough = (): number | null => {
+      const row = getOutboundDb().prepare("SELECT value FROM session_state WHERE key = 'stopped_through_seq'").get() as
+        | { value: string }
+        | null;
+      return row ? Number(row.value) : null;
+    };
+    await run(prompts, () => stoppedThrough() !== null, () => {
+      const through = stoppedThrough()!;
+      const wake = (id: string, requestSeq: number, text: string) =>
+        insertAt(Number(id.slice(-1)) * 10, `schedule-wake-${id}`, {
+          text,
+          sender: 'system',
+          senderId: 'system',
+          _system: { kind: 'agent_scheduled_wake', request_seq: requestSeq },
+        });
+      wake('w1', through, '[system] check CI for the stopped work');
+      wake('w2', through + 1, '[system] check the new deploy');
+    });
+
+    expect(ackOf('schedule-wake-w1')).toBe('completed');
+    expect(prompts.some((p) => p.includes('check CI for the stopped work'))).toBe(false);
+    expect(prompts.some((p) => p.includes('check the new deploy'))).toBe(true);
+  });
+
+  it('a recovery note queued before the stop but admitted after it is ended unread; one about later work runs', async () => {
+    insertAt(2, 'm1', { sender: 'Blake', text: '/kill' });
+    const prompts: string[] = [];
+    const stoppedThrough = (): number | null => {
+      const row = getOutboundDb().prepare("SELECT value FROM session_state WHERE key = 'stopped_through_seq'").get() as
+        | { value: string }
+        | null;
+      return row ? Number(row.value) : null;
+    };
+    await run(prompts, () => stoppedThrough() !== null, () => {
+      const through = stoppedThrough()!;
+      const note = (seq: number, id: string, requestSeq: number, text: string) =>
+        insertAt(seq, id, { text, sender: 'system', senderId: 'system', _system: { kind: 'agent_provider_heal', request_seq: requestSeq } });
+      note(20, 'provider-heal-stopped', through, '[system] resume the work the failed provider lost');
+      note(22, 'provider-heal-later', through + 1, '[system] account for the later request');
+    });
+
+    expect(ackOf('provider-heal-stopped')).toBe('completed');
+    expect(prompts.some((p) => p.includes('resume the work the failed provider lost'))).toBe(false);
+    expect(prompts.some((p) => p.includes('account for the later request'))).toBe(true);
+  });
+
+  it('a provider failure, then a stop inside self-heal\'s debounce: no failed status left, and the heal note is ended unread', async () => {
+    setProviderHealthState({
+      status: 'failed',
+      lastEventAt: null,
+      lastProbeAt: null,
+      probeFailures: 0,
+      recoveryAttempts: 0,
+      failureReason: 'stream closed',
+    });
+    const failedThrough = (): number | null => {
+      const row = getOutboundDb()
+        .prepare("SELECT value FROM session_state WHERE key = 'provider_failed_through_seq'")
+        .get() as { value: string } | null;
+      return row ? Number(row.value) : null;
+    };
+    insertAt(2, 'm1', { sender: 'Blake', text: '/kill' });
+    const prompts: string[] = [];
+    await run(
+      prompts,
+      () => deliverableOut().some((m) => JSON.parse(m.content).text === 'Stopped by Blake.'),
+      () =>
+        // What the host's heal writes once its debounce completes: the failure's watermark, not the insert's.
+        insertAt(20, 'provider-heal-1', {
+          text: '[system] resume what the failed provider lost',
+          sender: 'system',
+          senderId: 'system',
+          _system: { kind: 'agent_provider_heal', request_seq: failedThrough() },
+        }),
+    );
+
+    const status = getOutboundDb().prepare('SELECT provider_status FROM container_state WHERE id = 1').get() as {
+      provider_status: string;
+    };
+    expect(status.provider_status).toBe('idle');
+    expect(prompts.some((p) => p.includes('resume what the failed provider lost'))).toBe(false);
+    expect(ackOf('provider-heal-1')).toBe('completed');
+  });
+
+  it('ends a recovery note written before the stop, and leaves one written after it to run', async () => {
+    const note = (text: string) => ({ text, sender: 'system', senderId: 'system' });
+    insertAt(2, 'provider-heal-a', note('[system] resume the work the old container lost'));
+    insertAt(4, 'm1', { sender: 'Blake', text: '/kill' });
+    insertAt(6, 'provider-heal-b', note('[system] account for the later request'));
+    const prompts: string[] = [];
+    await run(prompts, () => prompts.length > 0);
+
+    expect(ackOf('provider-heal-a')).toBe('completed');
+    expect(prompts.some((p) => p.includes('resume the work the old container lost'))).toBe(false);
+    expect(prompts.some((p) => p.includes('account for the later request'))).toBe(true);
+  });
+
+  it("after a stop: a card answer reaches the model, a child's result does not, and a follow-up keeps its recall row", async () => {
+    const recall = (seq: number, target: string) =>
+      insertAt(seq, `recall-${target}`, { subtype: 'recall_context', text: `recall for ${target}` }, { kind: 'system', trigger: 0 });
+    recall(1, 'm1');
+    insertAt(2, 'm1', { sender: 'Blake', text: '/kill' });
+    recall(3, 'choice-answer-a1');
+    insertAt(
+      4,
+      'choice-answer-a1',
+      { text: 'choice_response choice_id=ship value=hold', sender: 'system', senderId: 'system', origin: 'host', event: 'choice_response' },
+      { channelType: 'agent' },
+    );
+    recall(5, 'child-done');
+    insertAt(6, 'child-done', { text: 'Task completed: t1. Summary: migrated', _task_update: { task_id: 't1', status: 'completed' } });
+    insertAt(7, 'recall-m2', { subtype: 'recall_context', text: 'RECALLED-CONTEXT-FOR-M2' }, { kind: 'system', trigger: 0 });
+    insertAt(8, 'm2', { sender: 'Blake', text: 'what state is it in?' });
+    const prompts: string[] = [];
+    await run(prompts, () => prompts.length > 0);
+
+    expect(prompts).toHaveLength(1);
+    expect(prompts[0]).toContain('choice_response choice_id=ship');
+    expect(prompts[0]).toContain('what state is it in?');
+    expect(prompts[0]).toContain('RECALLED-CONTEXT-FOR-M2');
+    expect(prompts[0]).not.toContain('migrated');
+    expect(prompts[0]).not.toContain('recall for child-done');
+    expect(ackOf('child-done')).toBe('completed');
+    expect(ackOf('recall-child-done')).toBe('completed');
+  });
+});

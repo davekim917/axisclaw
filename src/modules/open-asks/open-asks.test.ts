@@ -11,16 +11,9 @@ vi.mock('../../config.js', async (importOriginal) => ({
 import { closeDb, createAgentGroup, getDb, initMigratedTestDb } from '../../db/index.js';
 import { __resetArchiveConnectionForTest, archiveMessage } from '../../message-archive.js';
 import { setSiblingBotIdsProvider } from '../permissions/index.js';
-import {
-  leadingAddressees,
-  outcomeAskText,
-  planAlerts,
-  UNANSWERED_REMINDER_MS,
-  UNCLAIMED_ALERT_MS,
-  type Ask,
-  type AskMark,
-} from './asks.js';
+import { leadingAddressees, outcomeAskText, planAlerts, UNCLAIMED_ALERT_MS, type Ask, type AskMark } from './asks.js';
 import { runBackstop, type BackstopDeps } from './index.js';
+import { OPERATOR_ALERT_ONE_POST_CHARS, operatorAlertLength } from '../../operator-alert.js';
 import { claimWorkOutcome, settleWorkOutcome } from '../../db/work-outcome-receipts.js';
 import { flagNeedsInput } from '../orchestrator-dispatch/db/tasks.js';
 import { getMarks, listAsks, resolveAsk } from './store.js';
@@ -97,14 +90,11 @@ describe('planAlerts', () => {
   const since = NOW - 30 * 24 * HOUR;
   const plan = (asks: Ask[], marks: AskMark[] = [], sinceMs = since) => {
     const p = planAlerts(asks, new Map(marks.map((m) => [m.ask_id, m])), NOW, sinceMs);
-    return { alert: p.alert.map((a) => a.id), remind: p.remind.map((a) => a.id) };
+    return p.map((a) => a.id);
   };
 
   it('alerts an unclaimed operator ask once it passes 2h, not before', () => {
-    expect(plan([ask('young', UNCLAIMED_ALERT_MS - 60_000), ask('due', UNCLAIMED_ALERT_MS + 60_000)])).toEqual({
-      alert: ['due'],
-      remind: [],
-    });
+    expect(plan([ask('young', UNCLAIMED_ALERT_MS - 60_000), ask('due', UNCLAIMED_ALERT_MS + 60_000)])).toEqual(['due']);
   });
 
   it.each([
@@ -112,21 +102,24 @@ describe('planAlerts', () => {
     ['already alerted', [mark('a', { alerted_at: iso(-HOUR) })]],
     ['resolved elsewhere', [mark('a', { resolved_at: iso(-HOUR) })]],
   ])('does not alert an ask %s', (_label, marks) => {
-    expect(plan([ask('a', 3 * HOUR)], marks)).toEqual({ alert: [], remind: [] });
+    expect(plan([ask('a', 3 * HOUR)], marks)).toEqual([]);
   });
 
   it('never alerts an ask addressed to someone other than an operator', () => {
-    expect(plan([ask('a', 30 * HOUR, false)])).toEqual({ alert: [], remind: [] });
+    expect(plan([ask('a', 30 * HOUR, false)])).toEqual([]);
   });
 
   it('does not alert asks raised before the backstop existed', () => {
-    expect(plan([ask('a', 3 * HOUR)], [], NOW - 2 * HOUR)).toEqual({ alert: [], remind: [] });
+    expect(plan([ask('a', 3 * HOUR)], [], NOW - 2 * HOUR)).toEqual([]);
   });
 
-  it('reminds once at a day, claimed or not, and never again', () => {
-    const old = UNANSWERED_REMINDER_MS + HOUR;
-    expect(plan([ask('a', old)], [mark('a', { claimed_at: iso(-old) })])).toEqual({ alert: [], remind: ['a'] });
-    expect(plan([ask('a', old)], [mark('a', { reminded_at: iso(-HOUR) })])).toEqual({ alert: [], remind: [] });
+  it.each([
+    ['claimed', [mark('a', { claimed_at: iso(-20 * HOUR) })], []],
+    ['alerted at 2h', [mark('a', { alerted_at: iso(-23 * HOUR) })], []],
+    ['reminded before reminders were dropped', [mark('a', { reminded_at: iso(-HOUR) })], []],
+    ['never claimed or alerted', [], ['a']],
+  ] as const)('sends a day-old ask %s at most its one alert', (_label, marks, expected) => {
+    expect(plan([ask('a', 25 * HOUR)], [...marks])).toEqual(expected);
   });
 });
 
@@ -146,27 +139,75 @@ describe('runBackstop', () => {
         sent.push(text);
         return notify;
       },
-      stamp: async (ids, column) => {
-        stamped.push([column, ...ids]);
+      stamp: async (ids, nowIso) => {
+        stamped.push([nowIso, ...ids]);
       },
     };
   }
 
   it('stamps an alert only after a human was reached, so a failed delivery is retried next tick', async () => {
     const failed = deps(false);
-    expect(await runBackstop(failed)).toEqual({ alerted: 0, reminded: 0 });
+    expect(await runBackstop(failed)).toEqual({ alerted: 0 });
     expect(failed.sent).toHaveLength(1);
     expect(failed.stamped).toEqual([]);
 
     const delivered = deps(true);
-    expect(await runBackstop(delivered)).toEqual({ alerted: 1, reminded: 0 });
+    expect(await runBackstop(delivered)).toEqual({ alerted: 1 });
     expect(delivered.sent[0]).toContain('Approve the draft (due)');
-    expect(delivered.stamped).toEqual([['alerted_at', 'due']]);
+    expect(delivered.stamped).toEqual([[iso(0), 'due']]);
+  });
+
+  it('sends a day-old ask nothing more once it has been claimed: one alert is the last word', async () => {
+    const day = 25 * HOUR;
+    const d = {
+      ...deps(true),
+      sinceMs: async () => NOW - 2 * day,
+      listAsks: async () => [ask('day-old', day)],
+      getMarks: async () => new Map([['day-old', mark('day-old', { claimed_at: iso(-day + HOUR) })]]),
+    };
+    await runBackstop(d);
+    expect(d.sent).toEqual([]);
+    expect(d.stamped).toEqual([]);
+  });
+
+  it('stamps only the asks the DM listed, so an ask past the list is sent on a later scan', async () => {
+    const old = Array.from({ length: 10 }, (_, i) => ask(`old-${i}`, 5 * HOUR));
+    const d = { ...deps(true), listAsks: async () => [...old, ask('new', 3 * HOUR)] };
+    expect(await runBackstop(d)).toEqual({ alerted: 10 });
+    expect(d.sent[0]).toContain('…and 1 more');
+    expect(d.stamped).toEqual([[iso(0), ...old.map((a) => a.id)]]);
+  });
+
+  it('lists only the asks that fit one post, and a later scan sends the rest', async () => {
+    const batch = Array.from({ length: 6 }, (_, i) => ask(`long-${i}`, 3 * HOUR));
+    const marks = new Map<string, AskMark>();
+    const scan = () => ({
+      ...deps(true),
+      listAsks: async () => batch,
+      getMarks: async () => new Map(marks),
+      describe: async (a: Ask) => `• ${'z'.repeat(380)} (${a.id})`,
+    });
+
+    const first = scan();
+    expect(await runBackstop(first)).toEqual({ alerted: 3 });
+    expect(operatorAlertLength(first.sent[0])).toBeLessThanOrEqual(OPERATOR_ALERT_ONE_POST_CHARS);
+    expect(first.sent[0]).toContain('…and 3 more');
+    expect(first.stamped).toEqual([[iso(0), 'long-0', 'long-1', 'long-2']]);
+    for (const id of first.stamped[0].slice(1)) marks.set(id, mark(id, { alerted_at: iso(0) }));
+
+    const second = scan();
+    expect(await runBackstop(second)).toEqual({ alerted: 3 });
+    expect(second.stamped).toEqual([[iso(0), 'long-3', 'long-4', 'long-5']]);
+  });
+
+  it('still sends a single ask that is longer than one post on its own', async () => {
+    const d = { ...deps(true), describe: async (a: Ask) => `• ${'w'.repeat(2000)} (${a.id})` };
+    expect(await runBackstop(d)).toEqual({ alerted: 1 });
   });
 
   it('does nothing before the marks migration has run', async () => {
     const d = { ...deps(true), sinceMs: async () => null };
-    expect(await runBackstop(d)).toEqual({ alerted: 0, reminded: 0 });
+    expect(await runBackstop(d)).toEqual({ alerted: 0 });
     expect(d.sent).toEqual([]);
   });
 });

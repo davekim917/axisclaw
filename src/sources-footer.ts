@@ -1,5 +1,5 @@
 /**
- * The "Data read (recorded)" line under a data reply. The container sends what it recorded (`content.sources`); this
+ * The "Sources (recorded)" line under a data reply. The container sends what it recorded (`content.sources`); this
  * module validates it, builds every link from host config alone and hands the bridge a platform-neutral footer
  * (`content.sourcesFooter`). The label says "recorded" because the recorders do not see every path to a source (see
  * docs/sources-footer.md), so the line must never read as a complete list.
@@ -7,7 +7,7 @@
 import { readContainerConfig, resolveGroupTimezone } from './container-config.js';
 import { getAgentGroup } from './db/agent-groups.js';
 import { log } from './log.js';
-import { formatLocalTime } from './timezone.js';
+import { resolveTimezone } from './timezone.js';
 
 /** One Looker query run on an Explore: its exact URL, or none when only the Explore itself can be linked. */
 interface QueryLink {
@@ -40,9 +40,10 @@ export interface SourcesFooterContext {
   /** The group's own scoped Looker origin, or null: no Looker link is built without it. */
   lookerOrigin: string | null;
   timezone: string;
+  /** The moment the line is built, which decides whether the last call needs its date. */
+  now?: Date;
 }
 
-const LABEL = 'Data read (recorded)';
 const MAX_OBJECTS_PER_SYSTEM = 5;
 const MAX_TABS_SHOWN = 2;
 /** Visible length (link text, not URLs or escapes) the line is shortened to, name by name: about one line of small print. */
@@ -181,7 +182,7 @@ function lookerExploreSegments(raws: unknown[], origin: string): Map<string, Foo
     const o = rec(raw);
     if (!o || o.kind !== 'explore' || !LOOKML_NAME_RE.test(String(o.model)) || !LOOKML_NAME_RE.test(String(o.explore)))
       continue;
-    const text = `${String(o.model)}/${String(o.explore)}`;
+    const text = `${String(o.model)}.${String(o.explore)}`;
     let segment = byExplore.get(text);
     if (!segment) {
       segment = { text, url: `${origin}/explore/${String(o.model)}/${String(o.explore)}` };
@@ -302,7 +303,7 @@ export function buildSourcesFooter(sources: unknown, ctx: SourcesFooterContext):
       for (const raw of raws) {
         const o = rec(raw);
         if (o?.kind === 'explore') {
-          const segment = explores.get(`${String(o.model)}/${String(o.explore)}`);
+          const segment = explores.get(`${String(o.model)}.${String(o.explore)}`);
           if (segment && !placed.has(segment.text)) {
             placed.add(segment.text);
             objects.push(segment);
@@ -319,7 +320,33 @@ export function buildSourcesFooter(sources: unknown, ctx: SourcesFooterContext):
     systems.push({ name, calls, unit: calls === 1 ? unit[0] : unit[1], objects });
   }
   if (systems.length === 0) return null;
-  return { systems, lastCall: latest ? formatLocalTime(latest, ctx.timezone) : null };
+  return { systems, lastCall: latest ? formatLastCall(latest, ctx.timezone, ctx.now ?? new Date()) : null };
+}
+
+function zoneParts(date: Date, timeZone: string, options: Intl.DateTimeFormatOptions): Record<string, string> {
+  const parts = new Intl.DateTimeFormat('en-US', { timeZone, ...options }).formatToParts(date);
+  return Object.fromEntries(parts.map((p) => [p.type, p.value]));
+}
+
+/** `ET`, `PT`; a zone with no short generic name keeps its specific one (`UTC`, `GMT+5:30`). */
+function zoneName(date: Date, timeZone: string): string {
+  const generic = zoneParts(date, timeZone, { timeZoneName: 'shortGeneric' }).timeZoneName;
+  return /^[A-Z]{2,5}$/.test(generic) ? generic : zoneParts(date, timeZone, { timeZoneName: 'short' }).timeZoneName;
+}
+
+/** `11:57am ET` on the day the line is built, in the group's zone; `Nov 12, 11:57am ET` on another day. */
+function formatLastCall(iso: string, timezone: string, now: Date): string {
+  const zone = resolveTimezone(timezone);
+  const at = new Date(iso);
+  const dayOf = (d: Date) => zoneParts(d, zone, { year: 'numeric', month: 'short', day: 'numeric' });
+  const day = dayOf(at);
+  const today = dayOf(now);
+  const t = zoneParts(at, zone, { hour: 'numeric', minute: '2-digit', hour12: true });
+  const clock = `${t.hour}:${t.minute}${t.dayPeriod.toLowerCase()} ${zoneName(at, zone)}`;
+  if (day.year === today.year && day.month === today.month && day.day === today.day) return clock;
+  return day.year === today.year
+    ? `${day.month} ${day.day}, ${clock}`
+    : `${day.month} ${day.day}, ${day.year}, ${clock}`;
 }
 
 function escapeSlack(text: string): string {
@@ -362,22 +389,42 @@ function renderObject(segment: FooterSegment, markup: SubtextMarkup | undefined,
   return `${renderText(`${text} (`, markup)}${links.join(renderText(', ', markup))}${renderText(')', markup)}`;
 }
 
+/** "Source" only when the line names at most one thing in one system. */
+function label(footer: SourcesFooter): string {
+  const single = footer.systems.length === 1 && footer.systems[0].objects.length <= 1;
+  return `${single ? 'Source' : 'Sources'} (recorded)`;
+}
+
+/**
+ * Italic: Slack has only `_`. Discord takes `*`, since its `_` italic ends at the first bare `_`, and a URL inside a
+ * link may hold one; every URL here percent-encodes `*`, and escaping covers the text.
+ */
+function italic(text: string, markup: SubtextMarkup | undefined): string {
+  if (markup === 'slack-mrkdwn') {
+    // Slack cannot escape `_`, and one at a word edge in a name (`db_`) would close the italic early.
+    const shown = text.replace(/<[^|>]*\|/g, '<|');
+    return /(?:^|[^A-Za-z0-9])_|_(?:[^A-Za-z0-9]|$)/.test(shown) ? text : `_${text}_`;
+  }
+  if (markup === 'discord-markdown') return `*${text}*`;
+  return text;
+}
+
 function compose(
   footer: SourcesFooter,
   shown: readonly number[],
   markup: SubtextMarkup | undefined,
   degraded: Degraded = new Map(),
 ): string {
-  const parts = [renderText(LABEL, markup)];
-  footer.systems.forEach((system, i) => {
+  const systems = footer.systems.map((system, i) => {
     const k = shown[i];
-    const listed = system.objects.slice(0, k).map((o) => renderObject(o, markup, degraded));
-    const more = k > 0 && system.objects.length > k ? `, +${system.objects.length - k} more` : '';
-    const names = listed.length > 0 ? `: ${listed.join(', ')}${renderText(more, markup)}` : '';
-    parts.push(`${renderText(system.name, markup)}${names}${renderText(` (${system.calls} ${system.unit})`, markup)}`);
+    const parts = [system.name, ...system.objects.slice(0, k).map((o) => renderObject(o, markup, degraded))];
+    if (k > 0 && system.objects.length > k) parts.push(renderText(`+${system.objects.length - k} more`, markup));
+    parts.push(renderText(`${system.calls} ${system.unit}`, markup));
+    return parts.join(' · ');
   });
-  if (footer.lastCall) parts.push(renderText(`last call ${footer.lastCall}`, markup));
-  return parts.join(' · ');
+  const parts = [renderText(label(footer), markup), systems.join(' + ')];
+  if (footer.lastCall) parts.push(renderText(footer.lastCall, markup));
+  return italic(parts.join(' · '), markup);
 }
 
 /** The longest query URL still linked among the names shown, so swapping it for the Explore's saves the most. */

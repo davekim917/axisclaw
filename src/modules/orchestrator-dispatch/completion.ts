@@ -1,5 +1,6 @@
 import { randomUUID } from 'crypto';
 
+import { quoteThreadMarkers } from '../../command-gate.js';
 import { getSession } from '../../db/sessions.js';
 import { log } from '../../log.js';
 import { writeSessionMessage } from '../../session-manager.js';
@@ -25,18 +26,6 @@ export async function applySpawnComplete(content: Record<string, unknown>, calle
     return;
   }
 
-  void import('../../dashboard/api/events.js')
-    .then((mod) =>
-      mod.emitDashboardEvent('task_event', {
-        task_id: taskId,
-        kind: 'complete',
-        agent_group_id: task.parent_agent_group_id,
-      }),
-    )
-    .catch(() => {
-      /* dashboard module may not be initialized in tests */
-    });
-
   const parentSession = await getSession(task.parent_session_id);
   if (!parentSession) return;
 
@@ -46,7 +35,7 @@ export async function applySpawnComplete(content: Record<string, unknown>, calle
       kind: 'chat',
       timestamp: now,
       content: JSON.stringify({
-        text: `Task completed: ${taskId}. Summary: ${summary}`,
+        text: quoteThreadMarkers(`Task completed: ${taskId}. Summary: ${summary}`),
         _task_update: { task_id: taskId, status: 'completed', result_summary: summary },
       }),
     });
@@ -77,18 +66,6 @@ export async function applySpawnFailed(content: Record<string, unknown>, callerS
     return;
   }
 
-  void import('../../dashboard/api/events.js')
-    .then((mod) =>
-      mod.emitDashboardEvent('task_event', {
-        task_id: taskId,
-        kind: 'failed',
-        agent_group_id: task.parent_agent_group_id,
-      }),
-    )
-    .catch(() => {
-      /* dashboard module may not be initialized in tests */
-    });
-
   const parentSession = await getSession(task.parent_session_id);
   if (!parentSession) return;
 
@@ -98,7 +75,7 @@ export async function applySpawnFailed(content: Record<string, unknown>, callerS
       kind: 'chat',
       timestamp: now,
       content: JSON.stringify({
-        text: `Task failed: ${taskId}. Reason: ${failReason}. Summary: ${summary}`,
+        text: quoteThreadMarkers(`Task failed: ${taskId}. Reason: ${failReason}. Summary: ${summary}`),
         _task_update: {
           task_id: taskId,
           status: 'failed',

@@ -702,7 +702,10 @@ describe('scripts/check-build-clean.ts and scripts/write-build-info.ts', () => {
 
 describe('strayBuildArtifactDirs', () => {
   /** Stand-in for the real fs probe: these names are directories, nothing else is. */
-  const dirs = (...names: string[]) => (rel: string) => names.includes(rel);
+  const dirs =
+    (...names: string[]) =>
+    (rel: string) =>
+      names.includes(rel);
 
   it('flags a hand-rolled timestamped dist snapshot', () => {
     const d = 'dist.pre-spent-wait-20260907T194650Z';
@@ -733,10 +736,12 @@ describe('strayBuildArtifactDirs', () => {
   it('flags the sanctioned names if they ever reach git status', () => {
     // They are gitignored, so they normally never appear — but if a rule is
     // dropped, naming them is still the right remedy.
-    expect(strayBuildArtifactDirs(['dist.pre-deploy/', 'node_modules.failed/'], dirs('dist.pre-deploy', 'node_modules.failed'))).toEqual([
-      'dist.pre-deploy',
-      'node_modules.failed',
-    ]);
+    expect(
+      strayBuildArtifactDirs(
+        ['dist.pre-deploy/', 'node_modules.failed/'],
+        dirs('dist.pre-deploy', 'node_modules.failed'),
+      ),
+    ).toEqual(['dist.pre-deploy', 'node_modules.failed']);
   });
 
   it('does not flag dist/ or node_modules/ themselves', () => {
@@ -759,5 +764,38 @@ describe('strayBuildArtifactDirs', () => {
 
   it('returns nothing for an empty list', () => {
     expect(strayBuildArtifactDirs([], dirs())).toEqual([]);
+  });
+});
+
+describe('findLintErrors', () => {
+  it('runs eslint at niceness 10 when its caller already runs at 10, not 10 more', () => {
+    const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'find-lint-errors-')));
+    try {
+      const repoRoot = path.resolve(__dirname, '..');
+      fs.mkdirSync(path.join(root, 'node_modules', '.bin'), { recursive: true });
+      fs.writeFileSync(
+        path.join(root, 'node_modules', '.bin', 'eslint'),
+        `#!/usr/bin/env node\nrequire('fs').writeFileSync(${JSON.stringify(path.join(root, 'eslint-nice'))}, String(require('os').getPriority()));\nconsole.log('[]');\n`,
+        { mode: 0o755 },
+      );
+      const caller = path.join(root, 'caller.ts');
+      fs.writeFileSync(
+        caller,
+        `import { findLintErrors } from ${JSON.stringify(path.join(repoRoot, 'scripts', 'check-build-clean.ts'))};\n` +
+          `console.log(JSON.stringify(findLintErrors(['src/'], ${JSON.stringify(root)})));\n`,
+      );
+      // The caller starts at exactly niceness 10, as under scripts/test-safe.sh.
+      const toTen = String(Math.max(0, 10 - os.getPriority()));
+      const r = spawnSync('nice', ['-n', toTen, path.join(repoRoot, 'node_modules', '.bin', 'tsx'), caller], {
+        encoding: 'utf8',
+      });
+      expect(r.status, r.stderr).toBe(0);
+      expect(JSON.parse(r.stdout.trim().split('\n').pop() ?? '')).toEqual({ errors: [] });
+      expect(fs.readFileSync(path.join(root, 'eslint-nice'), 'utf8').trim()).toBe(
+        String(Math.max(10, os.getPriority())),
+      );
+    } finally {
+      fs.rmSync(root, { recursive: true, force: true });
+    }
   });
 });

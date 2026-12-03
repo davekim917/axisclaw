@@ -1,8 +1,47 @@
 diff --git a/dist/index.js b/dist/index.js
-index 4d42fc3..5bc33f5 100644
+index 4d42fc35c069ca64554767a05d6db246532b38b9..23798a34ae2c1f1b91fdf5145c03a341dfba719e 100644
 --- a/dist/index.js
 +++ b/dist/index.js
-@@ -1889,8 +1889,8 @@ var DiscordAdapter = class _DiscordAdapter {
+@@ -645,6 +645,29 @@ function getDiscordLinkStyle(source) {
+   return void 0;
+ }
+ var DiscordFormatConverter = class extends BaseFormatConverter {
++  /**
++   * Discord ends a list at a line that starts with neither a space nor a list
++   * marker, so the continuation lines of an item's first block are indented
++   * to its content column. A later block follows a blank line, which already
++   * ends the list, so its lines stay as written: indenting code there would
++   * shift the code itself.
++   */
++  renderListLines(node, indent, nodeConverter, unorderedBullet) {
++    const start = node.start ?? 1;
++    const firstBlockIndent = /* @__PURE__ */ new Map();
++    for (const [i, item] of getNodeChildren(node).entries()) {
++      const first = getNodeChildren(item)[0];
++      if (first && !isListNode(first)) {
++        const prefix = node.ordered ? `${start + i}.` : unorderedBullet;
++        firstBlockIndent.set(first, " ".repeat(`${indent}${prefix} `.length));
++      }
++    }
++    return super.renderListLines(node, indent, (child) => {
++      const text = nodeConverter(child);
++      const pad = firstBlockIndent.get(child);
++      return pad === void 0 ? text : text.replace(/\n(?=[^\n])/g, `\n${pad}`);
++    }, unorderedBullet);
++  }
+   /**
+    * Convert bare `@mentions` to Discord format (`@name` → `<@name>`), leaving
+    * emails, URLs, code spans, and existing `<@…>` tokens untouched.
+@@ -777,7 +800,7 @@ ${node.value}
+       return `[${linkText}](${node.url})`;
+     }
+     if (isBlockquoteNode(node)) {
+-      return getNodeChildren(node).map((child) => `> ${this.nodeToDiscordMarkdown(child)}`).join("\n");
++      return getNodeChildren(node).map((child) => this.nodeToDiscordMarkdown(child).split("\n").map((line) => `> ${line}`).join("\n")).join("\n");
+     }
+     if (isListNode(node)) {
+       return this.renderList(
+@@ -1889,8 +1912,8 @@ var DiscordAdapter = class _DiscordAdapter {
          "POST",
          {
            name: threadName,

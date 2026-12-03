@@ -1,4 +1,4 @@
-import { spawn, spawnSync } from 'node:child_process';
+import { type ChildProcess, spawn, spawnSync, type SpawnSyncOptionsWithStringEncoding } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -8,7 +8,7 @@ import { afterEach, describe, expect, it } from 'vitest';
 import { allowSubprocess, enforceHermeticity } from '../src/test-hermeticity.js';
 import { scaledTimeout } from '../src/test-timeout-scale.js';
 
-allowSubprocess(['bash', 'git']);
+allowSubprocess(['bash', 'git', 'env']);
 enforceHermeticity();
 
 /**
@@ -18,7 +18,42 @@ enforceHermeticity();
  */
 
 const SCRIPT = path.resolve('scripts/test-safe.sh');
+
+// A synchronous child blocks the worker, so neither the test timeout nor afterEach can stop it.
+// Setup git reads no system or user config, runs no hooks and signs nothing, so it starts no other process.
+function setupGit(args: string[], extraEnv: Record<string, string> = {}) {
+  return spawnBounded(
+    'git',
+    ['-c', 'core.hooksPath=/dev/null', '-c', 'commit.gpgsign=false', '-c', 'maintenance.auto=false', ...args],
+    {
+      env: {
+        PATH: process.env.PATH ?? '',
+        GIT_CONFIG_NOSYSTEM: '1',
+        GIT_CONFIG_GLOBAL: '/dev/null',
+        ...extraEnv,
+      },
+    },
+  );
+}
+
+function spawnBounded(command: string, args: string[], options: Omit<SpawnSyncOptionsWithStringEncoding, 'encoding'>) {
+  const result = spawnSync(command, args, { ...options, encoding: 'utf8', timeout: 10_000, killSignal: 'SIGKILL' });
+  if ((result.error as NodeJS.ErrnoException | undefined)?.code === 'ETIMEDOUT') {
+    throw new Error(`${command} ${args.join(' ')} ran past 10 s`);
+  }
+  return result;
+}
 const roots: string[] = [];
+// Every child a test spawns, and how to let it finish early, so afterEach reaps them before it removes a sandbox,
+// even when the test failed or timed out.
+const children: { child: ChildProcess }[] = [];
+const releases: (() => void)[] = [];
+
+function track(child: ChildProcess): Promise<number | null> {
+  const closed = new Promise<number | null>((resolve) => child.on('close', resolve));
+  children.push({ child });
+  return closed;
+}
 
 // `vitest list --filesOnly` prints the FAKE_TESTS paths that contain a filter (all of them with none), or
 // FAKE_CHANGED under --changed: vitest's own answers, so the wrapper's handling of them is what a test sees.
@@ -53,12 +88,13 @@ else
   sleep "\${FAKE_SLEEP:-0}"
 fi
 echo "end $(date +%s%N)" >>"$rec"
+[ "$1" = list ] || exit "\${FAKE_RUN_EXIT:-0}"
 `;
 
 function sandbox(): string {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'test-safe-'));
   roots.push(root);
-  spawnSync('git', ['init', '-q', root], { env: { PATH: process.env.PATH ?? '' } });
+  setupGit(['init', '-q', root], { HOME: root });
   for (const dir of ['node_modules/.bin', 'bin', 'records']) fs.mkdirSync(path.join(root, dir), { recursive: true });
   for (const fake of ['node_modules/.bin/vitest', 'bin/pnpm']) {
     fs.writeFileSync(path.join(root, fake), FAKE, { mode: 0o755 });
@@ -77,7 +113,7 @@ function env(root: string, extra: Record<string, string> = {}): NodeJS.ProcessEn
 }
 
 function run(root: string, args: string[], extra: Record<string, string> = {}) {
-  return spawnSync('bash', [SCRIPT, ...args], { cwd: root, env: env(root, extra), encoding: 'utf8' });
+  return start(root, args, extra).done;
 }
 
 interface Run {
@@ -116,24 +152,96 @@ interface Row {
 
 const expectedNice = Math.min(19, os.getPriority() + 10);
 
-afterEach(() => {
+interface Started {
+  done: Promise<{ status: number | null; stderr: string }>;
+  stderr: () => string;
+}
+
+function start(root: string, args: string[], extra: Record<string, string> = {}, shell = 'bash'): Started {
+  const child = spawn(shell, [SCRIPT, ...args], { cwd: root, env: env(root, extra), detached: true });
+  let stderr = '';
+  child.stderr.on('data', (d: Buffer) => (stderr += d.toString()));
+  const done = track(child).then((status) => ({ status, stderr }));
+  return { done, stderr: () => stderr };
+}
+
+async function until(check: () => boolean, what: string): Promise<void> {
+  const deadline = Date.now() + 5_000;
+  while (!check()) {
+    if (Date.now() > deadline) throw new Error(`timed out waiting for ${what}`);
+    await new Promise((r) => setTimeout(r, 20));
+  }
+}
+
+const vitestStarts = (root: string) =>
+  fs.readdirSync(path.join(root, 'records')).filter((f) => f.startsWith('vitest-')).length;
+const started = (root: string, n: number) => () => vitestStarts(root) >= n;
+// Both phases a run starts once admitted: the `vitest list` checks and the run itself.
+const phaseStarts = (root: string) =>
+  fs.readdirSync(path.join(root, 'records')).filter((f) => f.startsWith('vitest-') || f.startsWith('list-')).length;
+
+function groupAlive(pid: number): boolean {
+  try {
+    process.kill(-pid, 0);
+    return true;
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code === 'ESRCH') return false;
+    throw err;
+  }
+}
+
+async function groupsGone(pids: number[], ms: number): Promise<boolean> {
+  const deadline = Date.now() + ms;
+  while (pids.some(groupAlive)) {
+    if (Date.now() > deadline) return false;
+    await new Promise((r) => setTimeout(r, 50));
+  }
+  return true;
+}
+
+// A process group outlives its leader's 'close' when a descendant keeps the slot descriptor, so liveness is
+// asked of the group itself.
+afterEach(async () => {
+  const failures: unknown[] = [];
+  for (const release of releases.splice(0)) {
+    try {
+      release();
+    } catch (err) {
+      failures.push(err);
+    }
+  }
+  const pids = children.splice(0).flatMap(({ child }) => (child.pid === undefined ? [] : [child.pid]));
+  if (!(await groupsGone(pids, 5_000))) {
+    for (const pid of pids.filter(groupAlive)) {
+      try {
+        process.kill(-pid, 'SIGKILL');
+      } catch (err) {
+        if ((err as NodeJS.ErrnoException).code !== 'ESRCH') failures.push(err);
+      }
+    }
+    if (!(await groupsGone(pids, 2_000))) {
+      const kept = roots.splice(0);
+      throw new Error(`a test process group survived SIGKILL; sandbox kept: ${kept.join(', ')}`);
+    }
+  }
   for (const root of roots.splice(0)) fs.rmSync(root, { recursive: true, force: true });
+  if (failures.length > 0) throw failures[0];
 });
 
 describe('test-safe.sh', () => {
-  it('refuses an installed host checkout and never starts vitest', () => {
+  it('refuses an installed host checkout and never starts vitest', async () => {
     const root = sandbox();
     fs.mkdirSync(path.join(root, 'data'));
     fs.writeFileSync(path.join(root, 'data', 'v2.db'), '');
-    const r = run(root, ['src/a.test.ts']);
+    const r = await run(root, ['src/a.test.ts']);
     expect(r.status).toBe(2);
     expect(r.stderr).toContain('it is an installed host (data/v2.db exists)');
     expect(records(root, 'vitest')).toEqual([]);
   });
 
-  it('runs the named files on two workers at idle IO and ten nice levels lower', () => {
+  it('runs the named files on two workers at idle IO and ten nice levels lower', async () => {
     const root = sandbox();
-    const r = run(root, ['src/a.test.ts', '--reporter=dot']);
+    const r = await run(root, ['src/a.test.ts', '--reporter=dot']);
     expect(r.status, r.stderr).toBe(0);
     const [rec] = records(root, 'vitest');
     expect(rec.args).toEqual([
@@ -148,17 +256,17 @@ describe('test-safe.sh', () => {
     expect(rec.io).toBe('idle');
   });
 
-  it('refuses a named test file that matches no test file, and never starts the run', () => {
+  it('refuses a named test file that matches no test file, and never starts the run', async () => {
     const root = sandbox();
-    const r = run(root, ['src/a.test.ts', 'src/missing.test.ts']);
+    const r = await run(root, ['src/a.test.ts', 'src/missing.test.ts']);
     expect(r.status).toBe(2);
     expect(r.stderr).toContain('match no test file: src/missing.test.ts');
     expect(records(root, 'vitest')).toEqual([]);
   });
 
-  it('asks vitest which files each name matches under the same priority as the run', () => {
+  it('asks vitest which files each name matches under the same priority as the run', async () => {
     const root = sandbox();
-    const r = run(root, ['src/a.test.ts', 'ratchet'], { FAKE_TESTS: 'src/a.test.ts\\nsrc/x-ratchet.test.ts' });
+    const r = await run(root, ['src/a.test.ts', 'ratchet'], { FAKE_TESTS: 'src/a.test.ts\\nsrc/x-ratchet.test.ts' });
     expect(r.status, r.stderr).toBe(0);
     const lists = records(root, 'list');
     expect(lists.map((l) => l.args).sort()).toEqual([
@@ -173,16 +281,18 @@ describe('test-safe.sh', () => {
     const tests = 'src/a.test.ts\\nsrc/b.test.ts\\nsrc/c.test.ts';
 
     function withOriginMain(root: string): void {
-      const git = (...args: string[]) =>
-        spawnSync('git', ['-C', root, ...args], { env: { PATH: process.env.PATH ?? '', HOME: root } });
+      const git = (...args: string[]) => setupGit(['-C', root, ...args], { HOME: root });
       git('-c', 'user.name=t', '-c', 'user.email=t@example.invalid', 'commit', '-q', '--allow-empty', '-m', 'base');
       git('update-ref', 'refs/remotes/origin/main', 'HEAD');
     }
 
-    it('runs the test files vitest selects for the changes since origin/main', () => {
+    it('runs the test files vitest selects for the changes since origin/main', async () => {
       const root = sandbox();
       withOriginMain(root);
-      const r = run(root, ['changed', '--reporter=dot'], { FAKE_TESTS: tests, FAKE_CHANGED: 'src/b.test.ts\\nsrc/c.test.ts' });
+      const r = await run(root, ['changed', '--reporter=dot'], {
+        FAKE_TESTS: tests,
+        FAKE_CHANGED: 'src/b.test.ts\\nsrc/c.test.ts',
+      });
       expect(r.status, r.stderr).toBe(0);
       expect(records(root, 'list').map((l) => l.args)).toContainEqual(['list', '--filesOnly', '--changed=origin/main']);
       const [rec] = records(root, 'vitest');
@@ -206,18 +316,18 @@ describe('test-safe.sh', () => {
         status: 2,
         stderr: 'reach every host test',
       },
-    ])('$name', ({ changed, status, stderr }) => {
+    ])('$name', async ({ changed, status, stderr }) => {
       const root = sandbox();
       withOriginMain(root);
-      const r = run(root, ['changed'], { FAKE_TESTS: tests, FAKE_CHANGED: changed });
+      const r = await run(root, ['changed'], { FAKE_TESTS: tests, FAKE_CHANGED: changed });
       expect(r.status, r.stderr).toBe(status);
       expect(r.stderr).toContain(stderr);
       expect(records(root, 'vitest')).toEqual([]);
     });
 
-    it('is refused without origin/main to compare with', () => {
+    it('is refused without origin/main to compare with', async () => {
       const root = sandbox();
-      const r = run(root, ['changed'], { FAKE_TESTS: tests, FAKE_CHANGED: 'src/b.test.ts' });
+      const r = await run(root, ['changed'], { FAKE_TESTS: tests, FAKE_CHANGED: 'src/b.test.ts' });
       expect(r.status).toBe(2);
       expect(r.stderr).toContain('git fetch origin main');
       expect(records(root, 'vitest')).toEqual([]);
@@ -241,10 +351,10 @@ describe('test-safe.sh', () => {
       status: 2,
       leading: false,
     },
-  ])('$name', ({ extra, args, status, leading = true }) => {
+  ])('$name', async ({ extra, args, status, leading = true }) => {
     const root = sandbox();
     const argv = args === null ? ['--reporter=dot'] : leading ? ['src/a.test.ts', ...args] : args;
-    const r = run(root, argv, extra);
+    const r = await run(root, argv, extra);
     expect(r.status, r.stderr).toBe(status);
     const recs = records(root, 'vitest');
     if (status === 0) expect(recs[0].args.slice(0, 2)).toEqual(['run', '--maxWorkers=1']);
@@ -274,39 +384,225 @@ describe('test-safe.sh', () => {
       args: ['--coverage.include=src/a.ts'],
       timeouts: [],
     },
-  ])('$name', ({ args, timeouts }) => {
+  ])('$name', async ({ args, timeouts }) => {
     const root = sandbox();
-    const r = run(root, ['src/a.test.ts', ...args]);
+    const r = await run(root, ['src/a.test.ts', ...args]);
     expect(r.status, r.stderr).toBe(0);
     const [rec] = records(root, 'vitest');
     expect(rec.args.filter((a) => /^--(test|hook)-?[tT]imeout/.test(a))).toEqual(timeouts);
   });
 
-  it('runs the typed lint under the same priority', () => {
+  it.each([
+    [['lint'], ['exec', 'tsx', 'scripts/lint-changed.ts', '--worktree']],
+    [
+      ['lint', '--all'],
+      ['run', 'lint'],
+    ],
+  ])('%j runs the typed lint %j under the same priority', async (args, expected) => {
     const root = sandbox();
-    const r = run(root, ['lint']);
+    const r = await run(root, args);
     expect(r.status, r.stderr).toBe(0);
     const [rec] = records(root, 'pnpm');
-    expect(rec.args).toEqual(['run', 'lint']);
+    expect(rec.args).toEqual(expected);
     expect(rec.nice).toBe(expectedNice);
   });
 
+  it.each([[['lint', 'src/a.ts']], [['lint', '--all', 'x']]])('refuses %j and runs nothing', async (args) => {
+    const root = sandbox();
+    const r = await run(root, args);
+    expect(r.status).toBe(2);
+    expect(r.stderr).toContain("'lint' takes only --all");
+    expect(records(root, 'pnpm')).toEqual([]);
+  });
+
+  // The documented pause: one flock per slot path around a command, as an operator runs it.
+  function holdBoth(root: string, body: string): Promise<number | null> {
+    const script = path.join(root, 'held.sh');
+    fs.writeFileSync(script, `#!/usr/bin/env bash\n${body}\n`, { mode: 0o755 });
+    const lock = path.join(root, 'vitest.lock');
+    return track(
+      spawn('bash', ['-c', 'exec flock "$1" flock "$2" "$3"', 'pause', lock, `${lock}.2`, script], { detached: true }),
+    );
+  }
+
+  function holdFirstPath(root: string, ready: string): Promise<number | null> {
+    const release = path.join(root, 'older-release');
+    releases.push(() => fs.writeFileSync(release, ''));
+    return track(
+      spawn(
+        'bash',
+        [
+          '-c',
+          'exec 9>>"$1"; flock 9 || exit 1; touch "$2"; while [ ! -e "$3" ] && kill -0 "$4" 2>/dev/null; do sleep 0.05; done',
+          'older-run',
+          path.join(root, 'vitest.lock'),
+          ready,
+          release,
+          String(process.pid),
+        ],
+        { detached: true },
+      ),
+    );
+  }
+
+  // Each holder's children are tracked, so afterEach waits for them to exit.
+  it.each<{ name: string; hold: (root: string) => Promise<void> }>([
+    {
+      name: 'both slot paths held by hand',
+      hold: async (root) => {
+        const ready = path.join(root, 'holder-ready');
+        void holdBoth(root, `touch "${ready}"; sleep 3`);
+        await until(() => fs.existsSync(ready), 'the holder');
+      },
+    },
+    {
+      name: 'two runs in flight',
+      hold: async (root) => {
+        for (let i = 0; i < 2; i++) start(root, ['src/a.test.ts'], { FAKE_SLEEP: '3' });
+        await until(started(root, 2), 'both runs');
+      },
+    },
+    {
+      name: "an older checkout's run on the first slot path and one run in flight",
+      hold: async (root) => {
+        const ready = path.join(root, 'holder-ready');
+        void holdFirstPath(root, ready);
+        await until(() => fs.existsSync(ready), 'the older run');
+        start(root, ['src/a.test.ts'], { FAKE_SLEEP: '3' });
+        await until(started(root, 1), 'the run in flight');
+      },
+    },
+  ])(
+    'with TEST_SAFE_NO_WAIT=1, exits 75 at once under $name, and starts nothing',
+    async ({ hold }) => {
+      const root = sandbox();
+      await hold(root);
+      const before = phaseStarts(root);
+      const t0 = Date.now();
+      const r = await run(root, ['src/a.test.ts'], { TEST_SAFE_NO_WAIT: '1' });
+      expect(r.status, r.stderr).toBe(75);
+      expect(r.stderr).toContain('not waiting');
+      expect(Date.now() - t0).toBeLessThan(3_000);
+      expect(phaseStarts(root)).toBe(before);
+    },
+    scaledTimeout(20_000),
+  );
+
   it(
-    'a second run waits for the first instead of running beside it',
+    "an older checkout's run on the first slot path leaves the second slot free",
     async () => {
       const root = sandbox();
-      const start = () =>
-        new Promise<string>((resolve) => {
-          const child = spawn('bash', [SCRIPT, 'src/a.test.ts'], { cwd: root, env: env(root, { FAKE_SLEEP: '0.6' }) });
-          let stderr = '';
-          child.stderr.on('data', (d: Buffer) => (stderr += d.toString()));
-          child.on('close', () => resolve(stderr));
-        });
-      const stderrs = await Promise.all([start(), start()]);
-      const [a, b] = records(root, 'vitest').sort((x, y) => (x.start < y.start ? -1 : 1));
-      expect(b.start >= a.end).toBe(true);
-      expect(stderrs.some((s) => s.includes('another run holds'))).toBe(true);
+      const ready = path.join(root, 'holder-ready');
+      let olderExited = false;
+      void holdFirstPath(root, ready).then(() => (olderExited = true));
+      await until(() => fs.existsSync(ready), 'the older run');
+      const r = await run(root, ['src/a.test.ts'], { TEST_SAFE_NO_WAIT: '1' });
+      expect(r.status, r.stderr).toBe(0);
+      expect(vitestStarts(root)).toBe(1);
+      expect(olderExited).toBe(false);
     },
     scaledTimeout(15_000),
+  );
+
+  it('with TEST_SAFE_NO_WAIT=1, reports a check that exits 75 as a failure, not as a busy lock', async () => {
+    const root = sandbox();
+    const r = await run(root, ['src/a.test.ts'], { TEST_SAFE_NO_WAIT: '1', FAKE_RUN_EXIT: '75' });
+    expect(r.status).toBe(1);
+    expect(records(root, 'vitest')).toHaveLength(1);
+  });
+
+  it('refuses, and never answers 75, when the lock cannot be taken for another reason', async () => {
+    const root = sandbox();
+    const minimal = path.join(root, 'minimal-bin');
+    fs.mkdirSync(minimal);
+    for (const command of ['git']) {
+      const found = spawnBounded(
+        'env',
+        ['-i', `PATH=${process.env.PATH ?? ''}`, 'bash', '-c', `command -v ${command}`],
+        {},
+      ).stdout.trim();
+      fs.symlinkSync(path.resolve(found), path.join(minimal, command));
+    }
+
+    const r = await start(
+      root,
+      ['src/a.test.ts'],
+      { TEST_SAFE_NO_WAIT: '1', PATH: `${path.join(root, 'bin')}:${minimal}` },
+      '/bin/bash',
+    ).done;
+
+    expect(r.status).toBe(2);
+    expect(r.stderr).toContain('could not take');
+    expect(records(root, 'vitest')).toEqual([]);
+  });
+
+  it(
+    'two runs started together both run at once, even with TEST_SAFE_NO_WAIT=1',
+    async () => {
+      const root = sandbox();
+      const results = await Promise.all(
+        [0, 1].map(() => start(root, ['src/a.test.ts'], { FAKE_SLEEP: '2', TEST_SAFE_NO_WAIT: '1' }).done),
+      );
+      for (const r of results) expect(r.status, r.stderr).toBe(0);
+      const [a, b] = records(root, 'vitest').sort((x, y) => (x.start < y.start ? -1 : 1));
+      expect(b.start < a.end).toBe(true);
+      expect(
+        fs
+          .readdirSync(root)
+          .filter((f) => f.startsWith('vitest.lock'))
+          .sort(),
+      ).toEqual(['vitest.lock', 'vitest.lock.2']);
+    },
+    scaledTimeout(15_000),
+  );
+
+  it(
+    'a third run waits until one of the two in flight finishes',
+    async () => {
+      const root = sandbox();
+      const runs = [0, 1, 2].map(() => start(root, ['src/a.test.ts'], { FAKE_SLEEP: '2' }));
+      const results = await Promise.all(runs.map((r) => r.done));
+      for (const r of results) expect(r.status, r.stderr).toBe(0);
+      const [a, b, c] = records(root, 'vitest').sort((x, y) => (x.start < y.start ? -1 : 1));
+      expect(b.start < a.end).toBe(true);
+      expect(c.start >= (a.end < b.end ? a.end : b.end)).toBe(true);
+      expect(results.some((r) => r.stderr.includes('waiting for a free slot'))).toBe(true);
+    },
+    scaledTimeout(15_000),
+  );
+
+  it(
+    'holding both slot paths waits for the runs in flight, and a run started meanwhile waits until the command exits',
+    async () => {
+      const root = sandbox();
+      const mark = path.join(root, 'pause-mark');
+      const release = path.join(root, 'pause-release');
+      releases.push(() => fs.writeFileSync(release, ''));
+      const inFlight = [0, 1].map(() => start(root, ['src/a.test.ts'], { FAKE_SLEEP: '1' }));
+      await until(started(root, 2), 'both runs in flight');
+      const paused = holdBoth(
+        root,
+        `echo "start $(date +%s%N)" >"${mark}"; for _ in $(seq 200); do [ -e "${release}" ] && break; sleep 0.05; done; echo "end $(date +%s%N)" >>"${mark}"`,
+      );
+      await until(() => fs.existsSync(mark), 'the command to hold both slots');
+      const phasesBefore = phaseStarts(root);
+      const later = start(root, ['src/a.test.ts']);
+      await until(() => later.stderr().includes('waiting for a free slot'), 'the later run to wait');
+      expect(phaseStarts(root)).toBe(phasesBefore);
+      fs.writeFileSync(release, '');
+      const pauseStatus = await paused;
+      const results = await Promise.all([...inFlight, later].map((r) => r.done));
+      for (const r of results) expect(r.status, r.stderr).toBe(0);
+      expect(pauseStatus).toBe(0);
+      const [pStart, pEnd] = fs
+        .readFileSync(mark, 'utf8')
+        .trim()
+        .split('\n')
+        .map((l) => BigInt(l.split(' ')[1]));
+      const [a, b, c] = records(root, 'vitest').sort((x, y) => (x.start < y.start ? -1 : 1));
+      expect(pStart >= a.end && pStart >= b.end).toBe(true);
+      expect(c.start >= pEnd).toBe(true);
+    },
+    scaledTimeout(30_000),
   );
 });

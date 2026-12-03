@@ -9,6 +9,7 @@
 import fs from 'fs';
 import os from 'os';
 import path from 'path';
+import { reachesHostCodexPath } from '../../codex-accounts.js';
 import { DATA_DIR, MOUNT_ALLOWLIST_PATH } from '../../config.js';
 import { log } from '../../log.js';
 
@@ -250,6 +251,22 @@ function touchesMcpOAuthBundleRoot(realPath: string): ProtectedTreeHit {
   return touchesDataDirLeaf('mcp-oauth', realPath);
 }
 
+/** The fleet's agy login and every session's copy of it, which each agy spawn binds on its own. */
+function touchesAgyLoginRoot(realPath: string): ProtectedTreeHit {
+  return touchesDataDirLeaf('agy-login', realPath);
+}
+
+/**
+ * The host's CLI sockets answer whoever can connect as the host (`ncl` with host authority, the chat channel as the
+ * owner), and a read-only bind still allows connecting.
+ */
+function touchesHostSocket(realPath: string): string | null {
+  for (const socket of ['ncl.sock', 'cli.sock']) {
+    if (touchesDataDirLeaf(socket, realPath) === 'touches') return socket;
+  }
+  return null;
+}
+
 /**
  * Check if a path matches any blocked pattern
  */
@@ -393,6 +410,28 @@ export function validateMount(mount: AdditionalMount): MountValidationResult {
     return {
       allowed: false,
       reason: `Path "${realPath}" reaches the MCP OAuth bundle directory (refresh tokens) — refused unconditionally`,
+    };
+  }
+
+  if (reachesHostCodexPath(realPath)) {
+    return {
+      allowed: false,
+      reason: `Path "${realPath}" reaches a host Codex login (~/.codex*) — refused unconditionally`,
+    };
+  }
+
+  const socket = touchesHostSocket(realPath);
+  if (socket !== null) {
+    return {
+      allowed: false,
+      reason: `Path "${realPath}" reaches the host socket data/${socket} — refused unconditionally, read-only included`,
+    };
+  }
+
+  if (touchesAgyLoginRoot(realPath) === 'touches') {
+    return {
+      allowed: false,
+      reason: `Path "${realPath}" reaches the agy login directory — refused unconditionally, read-only included`,
     };
   }
 

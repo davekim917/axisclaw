@@ -17,7 +17,7 @@ import type { AgentGroup } from './types.js';
 import { gatewayRestHosts, mergeWorkgroupAndGroupSecrets, slackUserTokenSecrets } from './onecli-secrets.js';
 import { GITHUB_APP_SENTINEL, peekGitHubAppTokenExpiry } from './github-app-token.js';
 import { GH_TOKEN_CONTAINER_PATH, githubTokenDeliveredAsEnv } from './github-token-file.js';
-import { renderTargetsFor } from './modules/approved-run/targets.js';
+import { snowflakeRunRoles, targetsFor } from './modules/approved-run/targets.js';
 import { isOwnerSafeSlackSession } from './modules/permissions/slack-user-token-gate.js';
 import { getAllMessagingGroups } from './db/messaging-groups.js';
 import { loadPluginScopes, pluginAllowedForWorkgroup } from './plugin-scopes.js';
@@ -133,6 +133,11 @@ export interface SessionServicesSnapshot {
      * runner's fresh-context fallback.
      */
     retainUnderBudget?: boolean;
+    /**
+     * Approved-run targets that run this service's admin statements as a role the agent's own login lacks, after a
+     * card. The runner's tool-output hooks read it from `/workspace/capabilities.json` to answer a privilege error.
+     */
+    approvedRun?: Array<{ target: string; roles: string[] }>;
   }>;
 }
 
@@ -309,14 +314,54 @@ export async function buildSessionServicesSnapshot(
   );
 }
 
+const ROSTER_USE_CHARS = 200;
+
+function snowflakeSummary(connections: string[], lanes: Array<{ target: string; roles: string[] }>): string {
+  const sql =
+    connections.length > 0
+      ? `Run SQL on the warehouse: \`snow sql -c ${connections[0]}\` (connections: ${boundedNameList(connections)})`
+      : 'SQL on the warehouse — no matching connection in connections.toml';
+  if (lanes.length === 0) return sql;
+  const head = connections.length > 0 ? `SQL: \`snow sql -c ${connections[0]}\`` : 'No SQL connection';
+  const lane = lanes[0]!;
+  const full = `${head}; grants/roles/users your role can't do: \`propose_run\` target \`${lane.target}\` runs as ${lane.roles.join('/')} after a card`;
+  return full.length <= ROSTER_USE_CHARS
+    ? full
+    : `${head}; grants/roles/users your role can't do: \`propose_run\` (targets and roles: get_capabilities)`;
+}
+
+/** The system-role refusal stated as the classifier applies it, so an agent never rules out a role the target runs as. */
+function snowflakeLaneUse(lanes: Array<{ target: string; roles: string[] }>): string {
+  const targets = lanes.map((l) => `target \`${l.target}\` runs as ${l.roles.join(', ')}`).join('; ');
+  return (
+    `Admin SQL your own connection's role can't run (grants, roles, users, ownership) goes through \`propose_run\`: write the exact SQL to a file and propose it. ${targets}, once a named approver approves the card. ` +
+    'Begin the file with `USE ROLE <role>;`: every GRANT, REVOKE or ownership move needs one. ' +
+    'A privilege error on your own connection ("Insufficient privileges", "Grant not executed", or a role, user, warehouse, integration or share that "does not exist or not authorized") means propose it; never tell anyone it cannot be done before you have. A table or database that does not exist or is not authorized for a read is a data-access question, not a lane case. ' +
+    (lanes.some((l) => l.roles.includes('SECURITYADMIN'))
+      ? 'SECURITYADMIN holds MANAGE GRANTS by Snowflake default, so it can grant a role it does not own. '
+      : '') +
+    'Never name ACCOUNTADMIN or ORGADMIN anywhere in the file, not even in a comment: that refuses the whole file. ' +
+    "Besides any statement outside the shapes propose_run lists, refused: granting a system role (ACCOUNTADMIN, ORGADMIN, SECURITYADMIN, USERADMIN, SYSADMIN, PUBLIC) or granting anything to one, except rolling a role the same file created up to SYSADMIN; ownership of a role the file did not create; a USE ROLE off the target's list. Running as one of the listed roles is the normal case, not a system-role refusal."
+  );
+}
+
 /** Where a production change goes when Render's protected environments refuse it to the agents' own key. */
 function renderProdRouting(agentGroupId: string): string {
-  return renderTargetsFor(agentGroupId)
+  return targetsFor(agentGroupId, 'render')
     .map((t) => {
       const names = Object.values(t.resources)
         .map((r) => r.label)
         .join(', ');
-      return ` Production (${names}): your key deploys and reads status, events and logs. An env-var write or delete, a one-off job, an auto-deploy toggle, a custom domain or routes go through \`propose_render_change\` with target \`${t.id}\` (a named approver approves a card). Env reads go through \`render_env_read\` (secret values masked); for the database use the scoped login in your \`RENDER_PG_URL_*\` variables, never the owner connection string from Render. Deleting, suspending or creating services or databases, and any other setting, are dashboard steps for a human.`;
+      if (t.mode === 'read') {
+        return ` ${names}: env reads go through \`render_env_read\` with target \`${t.id}\` (secret values masked); changes to these are not proposed through approved runs.`;
+      }
+      const noJobs = Object.values(t.resources)
+        .filter((r) => r.oneOffJobs === false)
+        .map((r) => r.label);
+      const jobsBlocked = noJobs.length
+        ? ` One-off jobs on ${noJobs.join(', ')} are blocked at the gateway: don't propose them or try the render CLI; tell the operator.`
+        : '';
+      return ` Production (${names}): your key deploys and reads status, events and logs. An env-var write or delete, a one-off job, an auto-deploy toggle, a custom domain or routes go through \`propose_render_change\` with target \`${t.id}\` (a named approver approves a card; batch the calls of one decision, such as several jobs, into one request).${jobsBlocked} Env reads go through \`render_env_read\` (secret values masked); for the database use the scoped login in your \`RENDER_PG_URL_*\` variables, never the owner connection string from Render. Deleting, suspending or creating services or databases, and any other setting, are dashboard steps for a human.`;
     })
     .join('');
 }
@@ -403,8 +448,12 @@ export function buildSessionServicesSnapshotFrom(
   }
 
   // Scope suffix is the connection passed to `snow -c <name>`.
-  if (declared(['snowflake'])) {
-    const all = hostCredentialScopes('snowflake', os.homedir());
+  const snowflakeLanes = targetsFor(agentGroupId, 'snowflake').map((t) => ({
+    target: t.id,
+    roles: snowflakeRunRoles(t),
+  }));
+  if (declared(['snowflake']) || snowflakeLanes.length > 0) {
+    const all = declared(['snowflake']) ? hostCredentialScopes('snowflake', os.homedir()) : [];
     const effective = scopeIntersect('snowflake', all);
     services.push({
       name: 'Snowflake',
@@ -412,14 +461,14 @@ export function buildSessionServicesSnapshotFrom(
       declaredTools: declaredMatchingTools(['snowflake']),
       scopes: effective,
       credentialPaths: ['/home/node/.snowflake/connections.toml'],
-      summary:
-        effective.length > 0
-          ? `Run SQL on the warehouse: \`snow sql -c ${effective[0]}\` (connections: ${boundedNameList(effective)})`
-          : 'SQL on the warehouse — no matching connection in connections.toml',
+      summary: snowflakeSummary(effective, snowflakeLanes),
       activation:
         effective.length > 0
           ? `snow sql -q "SELECT ..." -c <connection>. Valid connections in this session: ${effective.join(', ')}.`
           : 'no matching connections found in connections.toml',
+      ...(snowflakeLanes.length > 0
+        ? { useFor: snowflakeLaneUse(snowflakeLanes), approvedRun: snowflakeLanes, retainUnderBudget: true }
+        : {}),
     });
   }
 
@@ -668,10 +717,10 @@ export function buildSessionServicesSnapshotFrom(
       scopes: [],
       credentialPaths: [],
       summary: baseUrl.set
-        ? 'Query explores, run raw SQL, inspect LookML, run saved Looks and dashboards'
+        ? 'Query explores and see their SQL, browse models/explores/fields, run and build Looks and dashboards'
         : 'Looker declared but no instance URL is configured — ask the operator',
       useFor: baseUrl.set
-        ? `Looker via Google's MCP Toolbox (--prebuilt looker), instance \`${process.env[baseUrl.name]}\`. The OneCLI gateway adds a short-lived Looker token; this container holds no Looker credential, and a 401 means the host's token refresh needs the operator. Use for: LookML inspection (\`mcp__looker__get_projects\`, \`get_project_files\`, \`get_project_file\`), inline queries against explores (\`mcp__looker__query\`), raw SQL (\`mcp__looker__query_sql\`), rerunning a UI URL (\`mcp__looker__query_url\`), browsing models/explores/dimensions/measures, listing/running saved Looks and dashboards, warehouse schema introspection (\`get_connection_*\`). Gaps: scheduled plans, alerts, user/role admin, PDT controls — fall back to direct Looker REST API via \`curl\` if needed.`
+        ? `Looker via Google's MCP Toolbox (--prebuilt looker), instance \`${process.env[baseUrl.name]}\`. The OneCLI gateway adds a short-lived Looker token; this container holds no Looker credential, and a 401 means the host's token refresh needs the operator. Use for: browsing models, explores and fields (\`mcp__looker__get_models\`, \`get_explores\`, \`get_dimensions\`, \`get_measures\`, \`get_filters\`, \`get_parameters\`, \`get_field_value_suggestions\`), inline queries against explores (\`query\`), the SQL Looker generates for a query (\`query_sql\`), a Looker UI URL for a query (\`query_url\`), saved Looks (\`get_looks\`, \`run_look\`, \`make_look\`), dashboards (\`get_dashboards\`, \`get_dashboard\`, \`run_dashboard\`, \`make_dashboard\`, \`add_dashboard_element\`, \`add_dashboard_filter\`, \`update_dashboard_element\`, \`create_dashboard_layout\`, \`update_dashboard_layout_component\`), and \`generate_embed_url\`. Listings show only what a business user sees: hidden models, explores and fields are left out, but a hidden field can still be queried by its exact name. Gaps: running arbitrary SQL (SQL Runner), LookML project files, connection/schema introspection, scheduled plans, alerts, user/role admin, PDT controls — fall back to direct Looker REST API via \`curl\` if needed.`
         : `Looker tool declared but LOOKER_BASE_URL is not set on host (looked for \`LOOKER_BASE_URL_${folder.toUpperCase().replace(/-/g, '_')}\` then unscoped fallback). Ask the operator.`,
     });
   }
@@ -731,7 +780,7 @@ export function buildSessionServicesSnapshotFrom(
         'WITHHELD IN THIS SESSION — no live Slack read/write here, by design. Pasted permalinks still resolve from the chat archive.';
     } else if (sessionKnown) {
       useFor =
-        'LIVE in THIS session: `curl https://slack.com/api/<method>` with NO auth header — the OneCLI gateway injects the owner’s user token; there is no Slack MCP. PERMALINK `…/archives/C0123/p1789080120758779` → channel `C0123`, ts `1789080120.758779` (dot before the last 6 digits); read it with `conversations.replies?channel=C0123&ts=<the link’s thread_ts if present, else that ts>`. Also `conversations.history`, `search.messages`, `users.info`, `conversations.list`, `auth.test`. ' +
+        'LIVE in THIS session: `curl https://slack.com/api/<method>` with NO auth header — the OneCLI gateway injects the owner’s user token; there is no Slack MCP. PERMALINK `…/archives/C0123/p1700000000100009` → channel `C0123`, ts `1700000000.100009` (dot before the last 6 digits); read it with `conversations.replies?channel=C0123&ts=<the link’s thread_ts if present, else that ts>`. Also `conversations.history`, `search.messages`, `users.info`, `conversations.list`, `auth.test`. ' +
         'SEARCH: `search.messages` needs `search:read`; a channels-only token instead searches channels with POST `assistant.search.context` (JSON `{"query":…,"channel_types":["public_channel","private_channel"]}`) and cannot search DMs. ' +
         'The token reads only what its scopes allow, which may exclude DMs, search and files: `missing_scope` is that limit, so tell the owner the token cannot, and do not retry or work around it. ' +
         'Never set your own `Authorization` header or ask for a token (the gateway overwrites it, so a 401 does NOT mean the credential is missing). ' +
@@ -743,7 +792,7 @@ export function buildSessionServicesSnapshotFrom(
         'LIVE here: slack.com/api by curl with NO auth header — read the channels, threads and permalinks its scopes cover';
     } else {
       useFor =
-        'Scoped to owner-safe Slack contexts (NOT `session_mode`): the owner’s 1:1 DM or a messaging group in `slack_user_token.also_allowed_in`; withheld everywhere else. Where present, all Slack read/write is `curl https://slack.com/api/<method>` with NO auth header (the OneCLI gateway injects the user token) — `conversations.history`/`conversations.replies` for a permalink (`p1789080120758779` → ts `1789080120.758779`), `search.messages` and `users.info`. There is no Slack MCP. ' +
+        'Scoped to owner-safe Slack contexts (NOT `session_mode`): the owner’s 1:1 DM or a messaging group in `slack_user_token.also_allowed_in`; withheld everywhere else. Where present, all Slack read/write is `curl https://slack.com/api/<method>` with NO auth header (the OneCLI gateway injects the user token) — `conversations.history`/`conversations.replies` for a permalink (`p1700000000100009` → ts `1700000000.100009`), `search.messages` and `users.info`. There is no Slack MCP. ' +
         writes +
         archive +
         'Bottom line: confirm for the current session with `curl https://slack.com/api/auth.test` or `get_capabilities` before telling the owner you can’t read something.';

@@ -108,7 +108,7 @@ Add the id to `also_allowed_in`. `also_allowed_in` holds exact messaging-group i
 ## How the agent uses it
 
 - Identity: `curl https://slack.com/api/auth.test`
-- A permalink `https://<ws>.slack.com/archives/C0123/p1789080120758779` is channel `C0123`, ts `1789080120.758779` (a dot before the last six digits); a `thread_ts` query parameter names the thread parent. Read it with `conversations.replies?channel=C0123&ts=<thread_ts, else that ts>`.
+- A permalink `https://<ws>.slack.com/archives/C0123/p1700000000100009` is channel `C0123`, ts `1700000000.100009` (a dot before the last six digits); a `thread_ts` query parameter names the thread parent. Read it with `conversations.replies?channel=C0123&ts=<thread_ts, else that ts>`.
 - `conversations.history`, `search.messages`, `users.info`, `conversations.list` for everything else.
 - Writes (`chat.*`, `files.*`, `reactions.*`) answer `missing_scope` on this token, whatever path spelling is used, because Slack checks the scope after it resolves the method. With `post_as_owner` on, the agent posts, edits and uploads through those tools instead.
 

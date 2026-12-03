@@ -168,7 +168,7 @@ def build(args):
             "gateVerdicts": "gate agent group runs/<runId>/verdict.json",
             "ghActual": "gh (read-only): PR issue comments in [claim, finish+2h] (time+author), smoke-finding issues created in that window (number+time), PR closedAt/mergedAt/state",
             "posts": "gate agent session outbound.db messages_out kind=chat naming the PR or runId in [claim-5m, finish+2h] (timestamps only); gh pr view headRefOid,headRefName",
-            "coordinatorTurns": "the CONTROLLER-SPEC s1 measurement (heuristic turn attribution; pr1483 predates it)",
+            "coordinatorTurns": "the CONTROLLER-SPEC s1 measurement (heuristic turn attribution; runs before it carry none)",
         },
         "scrub": "allowlisted fields only; clip-skip reasons redacted; no evidence content; install-private names replaced via --redact; refused if any credential pattern matches"},
         "runs": len(runs)}, sort_keys=True)]

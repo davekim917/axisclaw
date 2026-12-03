@@ -21,8 +21,8 @@ credentials there ([agent-runner-details.md](agent-runner-details.md)); the toke
 is still in the container, which is why this is no boundary either. The credentials:
 
 - the **Claude** ring, as env;
-- the **Codex** `auth.json` from `~/.codex-<folder>` where a group has its own
-  home, otherwise `~/.codex`, plus any `codexAuthFallbacks` homes;
+- the **Codex** container logins (`~/.codex-containers-primary`, then
+  `~/.codex-containers-secondary`), never a host session's login;
 - **OpenCode**: no credential at all. OpenCode sends a placeholder key and the
   OneCLI gateway injects the vault secret on `opencode.ai`, so no `auth.json`
   is staged and each spawn removes one left in the session tree. The agent can
@@ -31,8 +31,9 @@ is still in the container, which is why this is no boundary either. The credenti
 What crosses is the CREDENTIAL, not the host home. Every Codex home is staged
 per session: the container's `/home/node/.codex` (and each
 `/home/node/.codex-fallback-N`) is a session-owned directory with a generated
-`config.toml`, into which the host home's `auth.json` is bind-mounted as a
-single file so token refresh still writes back. No container can write the
+`config.toml`, whose `auth.json` links into the login's credential directory,
+mounted read-write so token refresh writes back
+([provider-fallback.md](provider-fallback.md#codex-container-logins)). No container can write the
 operator's `config.toml`, `hooks.json`, `hooks/` or `AGENTS.md`, so none can
 plant a hook a host-side `codex` run would execute. OpenCode's default-model
 config is staged into a session-private XDG tree.
@@ -60,28 +61,14 @@ cannot read. Plugin hooks (workflow-agents' `codex-guard.sh` among them) stay
 in each home's user layer: they are workflow aids, and the agent can remove
 them.
 
-One READ path is deliberately wider. A `provider: codex` group also gets its
-resolved host Codex home mounted READ-ONLY at `/home/node/.codex-host-primary`,
-because `refreshCodexAuthFromHost` re-reads `auth.json` from it when the host
-rotates a token mid-session, and a refresh source has to be a directory to see a
-file the host REPLACED. So a codex-provider container can read that home,
-transcripts included. It cannot write any of it. A fallback identity's
-`sessions/` is likewise mounted read-write, but only for `provider: codex`,
-where an in-session rotation lands on that home; peer containers get the
-credential alone.
-
-What *is* bounded is credential SCOPE, not presence — which account a group
-reaches, via the per-group ring and per-group home above — plus the one
-withholding lever, `excludePlugins: ["codex"]`, which withholds the Codex
+What _is_ bounded is credential SCOPE, not presence — which account a
+container reaches — plus the one withholding lever, `excludePlugins: ["codex"]`, which withholds the Codex
 plugin and the credential that rides on it together. A per-group opt-in flag
 for Codex host auth (`codexHostAuth`) used to sit in front of the mount; it is
 gone, because presence was the wrong thing to gate.
 
-Scope is *available*, not enforced by default. A per-group home exists only
-where an operator created one, and on this install almost none do: as of
-2026-09-17 no group has a `~/.codex-<folder>`, so all 27 share the one fleet
-Codex account; read "bounded by scope" there as a lever to pull per group,
-not a control that already holds. OpenCode scope is a vault grant: the spawn
+Codex scope is fleet-wide, not per group: every container shares the container
+logins, and none reaches a host session's login. OpenCode scope is a vault grant: the spawn
 grants exactly one `opencode.ai` secret — the group's own (`container.json`
 `onecliSecrets`), else its workgroup's, else `NANOCLAW_OPENCODE_FLEET_SECRET`
 (`resolveSpawnSecrets`, `src/onecli-secrets.ts`). This is the one narrowing of
@@ -146,6 +133,51 @@ channel must never be available to the other.
 own folder under `groups/`. `agent_groups.workgroup_id` determines whether
 their canonical memory and archive are shared or isolated.
 
+**Owner-only agent groups.** `"owner_only": true` in a group's `container.json`
+closes the group in Slack, where its owner shares workspaces with other people.
+Other platforms, the native CLI channels included, are not affected.
+
+- **Admission:** in Slack the router admits only an owner (`user_roles` role
+  `owner`) and this install's own Slack agent bots, matched by namespaced id
+  within one workspace. That verdict replaces the access and sender-scope gates,
+  so `sender_scope` and `unknown_sender_policy` neither widen nor narrow it.
+  Members and admins do not count. A refused message is neither answered,
+  carded, declined nor kept as context.
+- **Wiring:** in Slack the group may be wired, and may hold a channel destination,
+  only to the owner's DM or to a room listed in `"owner_only_rooms"` (messaging
+  group ids). Every write of a wiring or destination refuses anything else inside
+  its own transaction, whatever wrote it (`ncl`, register, auto-wire, a card).
+  Only another owner-only group may hold a send grant to it, so a sibling that
+  faces other people cannot relay their requests.
+- **Listed rooms:** keeping those rooms to the owner and the bots is the operator's
+  job; nothing checks their membership.
+- **Fail closed:** the host stores the last verdict it read, at spawn too. A group stored as
+  protected stays protected until its file says `"owner_only": false`. Turning
+  protection off takes that explicit `false`: a file without the key keeps it on
+  and spawns normally. A missing, unreadable or malformed file for such a group,
+  or a non-boolean `owner_only`, admits nobody and spawns nothing until it is
+  fixed; the spawn reads that group's file strictly, so it never boots from
+  defaults. The flag is read before any other setting, so an invalid unrelated
+  field cannot hide it. `owner_only_rooms` is read only when `owner_only` is true.
+- **Cards:** an owner-only group's approval and choice cards post where they
+  were asked, with a copy in the owner's DM, only where owner_only lets nobody
+  else see them: the owner's own DM, or a Discord channel, where membership is
+  the access decision. Anywhere else (a Slack room, `owner_only_rooms` included,
+  since it can hold other people; another platform's rooms; another 1:1
+  conversation such as the CLI's; a session with no conversation), and whenever
+  the conversation refuses the card, it goes to the owner's DM alone. Only
+  owners get copies and only an owner's click counts, on any copy; answering
+  one closes them all. No admin approver and no approvals-channel copy. A choice
+  answer goes to the session that asked, wherever the card was posted. An
+  action that must be approved by a named person (a background post's
+  `sends_as_user_id`) is refused unless that person is an owner, and then only
+  their click counts.
+- **Workgroup:** every agent group in an owner-only group's workgroup must be
+  owner-only too. Siblings share the chat archive, so an open sibling could
+  repeat a protected reply.
+- **Boot check:** at boot the host DMs the owner once about any existing wiring
+  or destination that breaks these rules.
+
 ---
 
 ## Bind sources
@@ -169,15 +201,15 @@ Decide the conversation boundary and memory boundary separately:
 
 ### Rules of Thumb
 
-| Scenario | Recommended Level |
-|----------|------------------|
-| Just you, multiple platforms (Telegram + Discord + Slack) | Same agent, separate sessions |
-| Just you, multiple groups on one platform (3 Telegram chats) | Same agent, separate sessions |
-| Webhook channel + chat channel (GitHub + Slack) | Shared session |
-| Channel with friend A and channel with friend B | Separate agent groups and workgroups |
-| Personal channel and work channel | Separate agent groups and workgroups |
-| Team channel with different access levels | Separate agent groups and workgroups |
-| Claude + Codex siblings on one project | Separate agent groups, same workgroup |
+| Scenario                                                     | Recommended Level                     |
+| ------------------------------------------------------------ | ------------------------------------- |
+| Just you, multiple platforms (Telegram + Discord + Slack)    | Same agent, separate sessions         |
+| Just you, multiple groups on one platform (3 Telegram chats) | Same agent, separate sessions         |
+| Webhook channel + chat channel (GitHub + Slack)              | Shared session                        |
+| Channel with friend A and channel with friend B              | Separate agent groups and workgroups  |
+| Personal channel and work channel                            | Separate agent groups and workgroups  |
+| Team channel with different access levels                    | Separate agent groups and workgroups  |
+| Claude + Codex siblings on one project                       | Separate agent groups, same workgroup |
 
 ### When in Doubt
 

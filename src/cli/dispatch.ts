@@ -22,7 +22,7 @@ import { registerApprovalHandler, requestApproval } from '../modules/approvals/i
 import type { PendingApproval } from '../types.js';
 import type { CallerContext, ErrorCode, RequestFrame, ResponseFrame } from './frame.js';
 import { localizeIsoTimestamps } from './format.js';
-import { getResource } from './crud.js';
+import { getResource, requestArgsProblem } from './crud.js';
 import { listVerbs, renderVerbHelp } from './help-render.js';
 import { commandGuard, listCommands, lookup } from './registry.js';
 
@@ -72,6 +72,11 @@ export async function dispatch(
 
   if (!cmd) {
     return err(req.id, 'unknown-command', unknownCommandMessage(req.command));
+  }
+
+  const argsProblem = requestArgsProblem(req.args);
+  if (argsProblem) {
+    return err(req.id, 'invalid-args', argsProblem);
   }
 
   const listed = Object.entries(req.args).find(

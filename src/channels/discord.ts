@@ -5,7 +5,7 @@
  * reverses), with optional `DISCORD_PUBLIC_KEY[_<SUFFIX>]` and `DISCORD_APPLICATION_ID[_<SUFFIX>]`. Slash commands
  * stay bound to the primary token.
  */
-import { createDiscordAdapter } from '@chat-adapter/discord';
+import { createDiscordAdapter, DiscordAdapter } from '@chat-adapter/discord';
 import type { CardElement } from 'chat';
 import {
   ChannelType,
@@ -23,9 +23,11 @@ import { readEnvFileMatching } from '../env.js';
 import { log } from '../log.js';
 import { getOwners } from '../modules/permissions/db/user-roles.js';
 import { transformOutsideProtectedRegions } from '../text-styles.js';
+import { chartPng } from './card-chart.js';
 import { discordCardPayload } from './card-spec.js';
-import { createChatSdkBridge, type OutboundBody, type ReplyContext } from './chat-sdk-bridge.js';
+import { createChatSdkBridge, type OutboundBody, type ReplyContext, type ThreadOpenHint } from './chat-sdk-bridge.js';
 import { createAdapterLogger } from './post-deploy-inbound.js';
+import { cutAtWord } from '../text-cut.js';
 import { registerChannelAdapter } from './channel-registry.js';
 import { linkDiscordChannelNames, warmChannelDirectory } from './channel-links.js';
 import {
@@ -33,6 +35,7 @@ import {
   MAX_THREAD_NAME_CHARS,
   type ChannelRecoveryRequest,
   type ChannelRecoveryTarget,
+  type ThreadHide,
 } from './adapter.js';
 
 interface DiscordRecoveryThread {
@@ -555,7 +558,10 @@ export function resolveIncomingDiscordMentions(
 }
 
 export interface DiscordRestClient {
-  post(route: `/${string}`, options?: { body?: unknown }): Promise<unknown>;
+  post(
+    route: `/${string}`,
+    options?: { body?: unknown; files?: Array<{ name: string; data: Buffer; contentType?: string }> },
+  ): Promise<unknown>;
 }
 
 /**
@@ -623,9 +629,14 @@ export async function discordPostCard(
   const target = await (
     adapter as unknown as { resolveThreadChannelId(channelId: string, threadId?: string): Promise<string> }
   ).resolveThreadChannelId(channelId, thread);
-  const { flags, components } = discordCardPayload(card);
+  const { flags, components, charts } = discordCardPayload(card);
+  const files = await Promise.all(
+    charts.map(async (chart, i) => ({ name: `chart_${i}.png`, data: await chartPng(chart), contentType: 'image/png' })),
+  );
+  const attachments = files.map((f, id) => ({ id, filename: f.name }));
   const msg = (await rest.post(Routes.channelMessages(target), {
-    body: { flags, components, allowed_mentions: { parse: [] } },
+    body: { flags, components, allowed_mentions: { parse: [] }, ...(files.length ? { attachments } : {}) },
+    ...(files.length ? { files } : {}),
   })) as { id: string };
   return msg.id;
 }
@@ -662,12 +673,7 @@ export function discordThreadNameFrom(content: string | undefined): string {
   const points = Array.from(line);
   if (points.length === 0) return 'Continued';
   if (points.length <= MAX_THREAD_NAME_CHARS) return line;
-  return (
-    points
-      .slice(0, MAX_THREAD_NAME_CHARS - 1)
-      .join('')
-      .trimEnd() + '…'
-  );
+  return cutAtWord(line, MAX_THREAD_NAME_CHARS - 1) + '…';
 }
 
 const DEFAULT_RETRY_AFTER_S = 1;
@@ -812,6 +818,13 @@ function isDiscordUnknownChannelError(err: unknown): boolean {
   return /\b404\b/.test(message) && new RegExp(`"code":\\s*${RESTJSONErrorCodes.UnknownChannel}\\b`).test(message);
 }
 
+const DISCORD_THREAD_HIDE: Record<ThreadHide, ThreadAutoArchiveDuration> = {
+  '1h': ThreadAutoArchiveDuration.OneHour,
+  '1d': ThreadAutoArchiveDuration.OneDay,
+  '3d': ThreadAutoArchiveDuration.ThreeDays,
+  '1w': ThreadAutoArchiveDuration.OneWeek,
+};
+
 /**
  * Makes `discord:<guild>:<channel>:<messageId>` postable when no thread exists on that message yet. NanoClaw anchors
  * multi-message output as `<platformId>:<parentMessageId>` (natural on Slack), but a Discord thread must be created
@@ -829,13 +842,13 @@ export function installMessageThreadAutoCreate(
   adapter: ReturnType<typeof createDiscordAdapter>,
   rest: DiscordThreadRestClient,
   addThreadMembers: (rest: DiscordThreadRestClient, threadId: string) => Promise<void> = addDiscordThreadMembers,
-): <T>(threadId: string, post: () => Promise<T>) => Promise<T> {
+): <T>(threadId: string, post: () => Promise<T>, hint?: ThreadOpenHint) => Promise<T> {
   const target = adapter as unknown as {
     postMessage: (threadId: string, message: unknown) => Promise<{ id?: string } | undefined>;
   };
   const original = target.postMessage.bind(adapter);
 
-  const openThread = async (channelId: string, messageId: string, workstreamThread: boolean | undefined) => {
+  const openThread = async (channelId: string, messageId: string, hint: ThreadOpenHint) => {
     let name = 'Continued';
     try {
       const parent = (await rest.get(Routes.channelMessage(channelId, messageId))) as { content?: string };
@@ -847,9 +860,11 @@ export function installMessageThreadAutoCreate(
       await rest.post(Routes.threads(channelId, messageId), {
         body: {
           name,
-          auto_archive_duration: workstreamThread
-            ? ThreadAutoArchiveDuration.OneWeek
-            : ThreadAutoArchiveDuration.OneDay,
+          auto_archive_duration: hint.threadHide
+            ? DISCORD_THREAD_HIDE[hint.threadHide]
+            : hint.workstreamThread
+              ? ThreadAutoArchiveDuration.OneWeek
+              : ThreadAutoArchiveDuration.OneDay,
         },
       });
     } catch (createErr) {
@@ -861,11 +876,7 @@ export function installMessageThreadAutoCreate(
     void addThreadMembers(rest, messageId);
   };
 
-  const inThread = async <T>(
-    threadId: string,
-    workstreamThread: boolean | undefined,
-    post: () => Promise<T>,
-  ): Promise<T> => {
+  const inThread = async <T>(threadId: string, hint: ThreadOpenHint, post: () => Promise<T>): Promise<T> => {
     const [scheme, guildId, channelId, messageId] = threadId.split(':');
     try {
       return await post();
@@ -873,7 +884,7 @@ export function installMessageThreadAutoCreate(
       if (scheme !== 'discord' || guildId === '@me' || !channelId || !messageId) throw err;
       if (!isDiscordUnknownChannelError(err)) throw err;
       try {
-        await openThread(channelId, messageId, workstreamThread);
+        await openThread(channelId, messageId, hint);
       } catch (createErr) {
         log.warn('Discord thread auto-create failed', {
           channelId,
@@ -888,10 +899,11 @@ export function installMessageThreadAutoCreate(
 
   target.postMessage = async (threadId, message) => {
     const [scheme, guildId, channelId, messageId] = threadId.split(':');
-    const { workstreamThread } = message as OutboundBody;
-    const posted = await inThread(threadId, workstreamThread, () => original(threadId, message));
+    const { workstreamThread, threadHide } = message as OutboundBody;
+    const hint: ThreadOpenHint = { workstreamThread, threadHide };
+    const posted = await inThread(threadId, hint, () => original(threadId, message));
     if (workstreamThread && scheme === 'discord' && guildId !== '@me' && channelId && !messageId && posted?.id) {
-      await openThread(channelId, posted.id, workstreamThread).catch((err: unknown) => {
+      await openThread(channelId, posted.id, hint).catch((err: unknown) => {
         log.warn('Discord thread open for a workstream post failed; the next post retries', {
           channelId,
           messageId: posted.id,
@@ -901,7 +913,7 @@ export function installMessageThreadAutoCreate(
     }
     return posted;
   };
-  return (threadId, post) => inThread(threadId, undefined, post);
+  return (threadId, post, hint = {}) => inThread(threadId, hint, post);
 }
 
 export interface DiscordWorkspace {
@@ -948,8 +960,16 @@ const workspaces = parseDiscordWorkspaces(
   readEnvFileMatching(/^DISCORD_(BOT_TOKEN|PUBLIC_KEY|APPLICATION_ID)(_[A-Za-z0-9_]+)?$/),
 );
 
+// The SDK's isDM and decodeThreadId only read the ID, so setup needs no authenticated instance.
+const isDiscordDirectMessage = (platformId: string): boolean => DiscordAdapter.prototype.isDM(platformId);
+
+if (workspaces.length === 0) {
+  registerChannelAdapter('discord', { isDirectMessage: isDiscordDirectMessage, factory: () => null });
+}
+
 for (const ws of workspaces) {
   registerChannelAdapter(ws.channelType, {
+    isDirectMessage: isDiscordDirectMessage,
     factory: async () => {
       await loadRelayPosts();
       // Registers this bot's identity so siblings can resolve `@username` → `<@id>`.
@@ -989,8 +1009,8 @@ for (const ws of workspaces) {
         adapter: discordAdapter,
         concurrency: 'concurrent',
         botToken: ws.botToken,
-        postCard: (threadId, card) =>
-          postInThread(threadId, () => discordPostCard(discordAdapter, rest, threadId, card)),
+        postCard: (threadId, card, hint) =>
+          postInThread(threadId, () => discordPostCard(discordAdapter, rest, threadId, card), hint),
         extractReplyContext,
         supportsThreads: true,
         maxTextLength: 1900,

@@ -30,7 +30,7 @@ import {
   _resetTitleBackendForTest,
   runSessionTitleSweep,
   setTitleBackendForTest,
-} from '../../dashboard/session-title-sweep.js';
+} from './session-title-sweep.js';
 // Side-effect import — registers this family's duties (via
 // `registerSweepDutySource`) so `_listSweepRegistrationsForTesting()` below
 // can find T15 by name.
@@ -104,8 +104,8 @@ vi.mock('../../env.js', async (importOriginal) => ({
 // `vi.fn(real.impl)`, not a `vi.spyOn`), so the existing direct-call cases in
 // this file keep exercising real behavior — the registered-duty describe
 // below only overrides the implementation `.mockImplementationOnce()`.
-vi.mock('../../dashboard/session-title-sweep.js', async (importOriginal) => {
-  const real = await importOriginal<typeof import('../../dashboard/session-title-sweep.js')>();
+vi.mock('./session-title-sweep.js', async (importOriginal) => {
+  const real = await importOriginal<typeof import('./session-title-sweep.js')>();
   return { ...real, runSessionTitleSweep: vi.fn(real.runSessionTitleSweep) };
 });
 
@@ -156,7 +156,7 @@ afterEach(async () => {
   _resetTitleBackendForTest();
   _resetCooldownForTest();
   fs.rmSync(h.tmpDir, { recursive: true, force: true });
-  // NOT vi.restoreAllMocks(): the `vi.mock('../../dashboard/session-title-sweep.js',
+  // NOT vi.restoreAllMocks(): the `vi.mock('./session-title-sweep.js',
   // importOriginal)` above wraps the real `runSessionTitleSweep` as
   // `vi.fn(real.impl)`, not a `vi.spyOn` — restoreAllMocks() would clear that
   // wrapping's implementation for the rest of this file (a bare vi.fn() has

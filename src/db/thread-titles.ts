@@ -29,6 +29,7 @@ export interface UnsettledThread {
   title: string | null;
   platform_name: string | null;
   sent_name: string | null;
+  sent_strict: number;
   attempts: number;
   session_id: string;
   agent_group_id: string;
@@ -70,7 +71,7 @@ export async function storeThreadPlatformName(threadId: string, name: string): P
 
 export function listUnsettledThreadsDue(nowMs: number, limit: number, offset: number): Promise<UnsettledThread[]> {
   return getDb().all<UnsettledThread>(
-    `SELECT t.thread_id, t.channel_type, t.title, t.platform_name, t.sent_name, t.attempts,
+    `SELECT t.thread_id, t.channel_type, t.title, t.platform_name, t.sent_name, t.sent_strict, t.attempts,
             s.id AS session_id, s.agent_group_id, s.title_basis_seq
        FROM thread_titles t
        JOIN sessions s ON s.thread_id = t.thread_id AND s.status = 'active'
@@ -107,12 +108,22 @@ export async function holdThreadTitleUntil(threadId: string, untilMs: number): P
   );
 }
 
+/** Holds the row out of the sweep for as long as it can stay unsettled. */
+export function holdThreadTitleWhileUnsettled(threadId: string, nowMs: number): Promise<void> {
+  return holdThreadTitleUntil(threadId, nowMs + FIRST_TITLE_WINDOW_MS + RENAME_COOLDOWN_MS);
+}
+
 export async function recordThreadNameSent(threadId: string, name: string): Promise<void> {
   await getDb().run(
-    `UPDATE thread_titles SET sent_name = ? WHERE thread_id = ? AND title_source = 'auto'`,
+    `UPDATE thread_titles SET sent_name = ?, sent_strict = 0 WHERE thread_id = ? AND title_source = 'auto'`,
     name,
     threadId,
   );
+}
+
+/** Marks `sent_name` as a strict form the platform accepted. */
+export async function recordThreadStrictNameLanded(threadId: string): Promise<void> {
+  await getDb().run(`UPDATE thread_titles SET sent_strict = 1 WHERE thread_id = ? AND title_source = 'auto'`, threadId);
 }
 
 export async function recordThreadRename(threadId: string, title: string): Promise<void> {

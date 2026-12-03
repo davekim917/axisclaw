@@ -1,15 +1,13 @@
 import { createHash } from 'crypto';
 
 import { archiveTenantKey } from '../../archive-search-index.js';
-import { resolveThreadPolicy } from '../../channels/channel-defaults.js';
-import { getChannelAdapter, getChannelDefaults } from '../../channels/channel-registry.js';
 import { neutralizeMentions } from '../../channels/neutralize-mentions.js';
 import { getKnownSlackBots } from '../../channels/slack-mentions.js';
 import { withCentralSync } from '../../db/central-lease.js';
 import { getAgentGroup } from '../../db/agent-groups.js';
 import { getDb } from '../../db/connection.js';
 import { getMessagingGroup, getMessagingGroupAgentByPair } from '../../db/messaging-groups.js';
-import { findSessionForAgent, getSession, isTaskThread, markSessionEngaged, updateSession } from '../../db/sessions.js';
+import { findSessionForAgent, getSession, isTaskThread, markSessionEngaged } from '../../db/sessions.js';
 import { insertAutoThreadTitle } from '../../db/thread-titles.js';
 import { isDiscordChannelType } from '../../discord-bot.js';
 import { shownThreadTitle } from '../../generated-title.js';
@@ -21,11 +19,17 @@ import {
   rowsInTenant,
   threadMessageById,
 } from '../../message-archive.js';
-import { openThreadFor, type OpenThreadError } from '../../open-thread.js';
-import { resolveSession, withExistingMailboxSession } from '../../session-manager.js';
+import {
+  openedThreadSession as threadSession,
+  openThreadFor,
+  repliesReachThread,
+  type OpenThreadError,
+  type ThreadPolicyFacts,
+} from '../../open-thread.js';
+import { withExistingMailboxSession } from '../../session-manager.js';
 import { isHumanChatSdkContent } from '../../task-list-host.js';
 import { parseUtcTimestampMs } from '../../thread-context.js';
-import type { MessagingGroup, MessagingGroupAgent, Session } from '../../types.js';
+import type { MessagingGroup, Session } from '../../types.js';
 import { getUser } from '../permissions/db/users.js';
 import {
   type CallPlace,
@@ -44,6 +48,7 @@ import {
   refuseIfCallCannotOpen,
   startOrJoinGroupCallAs,
 } from '../voice-call/group/service.js';
+import { CALL_NOTICE_MARK } from '../voice-call/prompts.js';
 import { mayCall, spokenName, voiceCallsEnabledFor, VoiceCallRefused } from '../voice-call/service.js';
 import { type ChannelNamer, channelNamer } from './channel-names.js';
 import { identitiesOf, inOwnWorkspace } from './identity.js';
@@ -161,9 +166,6 @@ interface AgentInChannel {
   agent_group_id: string;
   messaging_group_id: string;
 }
-
-type ThreadPolicyFacts = Pick<MessagingGroupAgent, 'threads' | 'session_mode'> &
-  Pick<MessagingGroup, 'channel_type' | 'instance' | 'is_group'>;
 
 interface Wiring extends AgentInChannel, ChannelFacts, ThreadPolicyFacts {
   channel_name: string | null;
@@ -1226,21 +1228,6 @@ async function lastActivePerWiring(wirings: Wiring[]): Promise<Map<string, strin
   return new Map(rows.map((row) => [agentKey(row), row.last_active]));
 }
 
-/**
- * Whether a typed reply in a new thread here reaches that thread's session, by the router's rule for this wiring.
- * Otherwise the reply goes to a session the call is not in.
- */
-function repliesReachThread(wiring: ThreadPolicyFacts): boolean {
-  const threadsEnabled = resolveThreadPolicy(
-    wiring.threads ?? null,
-    getChannelDefaults(wiring.instance ?? wiring.channel_type, wiring.channel_type),
-    wiring.is_group === 1,
-    getChannelAdapter(wiring.instance ?? wiring.channel_type)?.supportsThreads === true,
-  );
-  if (!threadsEnabled || wiring.session_mode === 'agent-shared') return false;
-  return wiring.is_group !== 0 || wiring.session_mode === 'per-thread';
-}
-
 export async function listPlaces(userId: string): Promise<{ places: Place[] }> {
   const wirings = (await callableWirings(userId)).filter(repliesReachThread);
   if (wirings.length === 0) return { places: [] };
@@ -1515,6 +1502,7 @@ type NewCall =
 
 const OPEN_THREAD_REFUSAL: Record<OpenThreadError, { status: number; error: string }> = {
   agent_not_wired_to_channel: { status: 404, error: CHANNEL_NOT_AVAILABLE },
+  replies_miss_thread: { status: 409, error: 'Calls in this channel start from the channel.' },
   channel_cannot_open_threads: { status: 409, error: 'This channel cannot open threads.' },
   thread_create_failed: { status: 503, error: 'The thread could not be posted. Try again in a minute.' },
 };
@@ -1528,13 +1516,13 @@ export async function openThreadForCall({ mg, agentGroupId, userId }: NewCallCha
   const opened = await openThreadFor(
     agentGroupId,
     mg.id,
-    `📞 ${who} opened a call with ${agent}. It continues in this thread.`,
+    `${CALL_NOTICE_MARK} ${who} opened a call with ${agent}. It continues in this thread.`,
     title,
     firstMessage,
   );
   if ('error' in opened) return OPEN_THREAD_REFUSAL[opened.error];
   try {
-    const session = await threadSessionForCall(agentGroupId, mg, opened.threadId);
+    const session = await threadSessionForCall(agentGroupId, mg.id, opened.threadId);
     await insertAutoThreadTitle(opened.threadId, mg.channel_type, firstMessage, opened.title);
     return await startOrJoinGroupCallAs({ sessionId: session.id, agentGroupId }, userId);
   } catch (err) {
@@ -1551,11 +1539,9 @@ export async function openThreadForCall({ mg, agentGroupId, userId }: NewCallCha
   }
 }
 
-async function threadSessionForCall(agentGroupId: string, mg: MessagingGroup, threadId: string): Promise<Session> {
-  // A person chose this exact thread, so a shared wiring must not fold it into a channel-wide session.
-  const { session } = await resolveSession(agentGroupId, mg.id, threadId, 'per-thread');
-  // Without activity the list has no row for it, and teammates could not find the call.
-  await updateSession(session.id, { last_active: new Date().toISOString() });
+/** The call is the agent's engagement, so the session is engaged as it opens. */
+async function threadSessionForCall(agentGroupId: string, mgId: string, threadId: string): Promise<Session> {
+  const session = await threadSession(agentGroupId, mgId, threadId);
   await markSessionEngaged(session.id);
   return session;
 }
@@ -1570,6 +1556,6 @@ export async function callInTaskThread({
   if (!wiring || !repliesReachThread({ ...mg, ...wiring }))
     throw new VoiceCallRefused('Calls in this channel start from the channel.');
   if (!(await findSessionForAgent(agentGroupId, mg.id, threadId))) refuseIfCallCannotOpen(agentGroupId);
-  const session = await threadSessionForCall(agentGroupId, mg, threadId);
+  const session = await threadSessionForCall(agentGroupId, mg.id, threadId);
   return startOrJoinGroupCallAs({ sessionId: session.id, agentGroupId }, userId);
 }

@@ -9,6 +9,8 @@
  * container-side hook blocks until its own timeout on every send.
  */
 
+import { createHash } from 'crypto';
+
 import { containerStartedAtMs, getContainerIdentity, hasPendingAdoption } from '../../container-runner.js';
 import { registerDeliveryAction } from '../../delivery.js';
 import { unguarded } from '../../guard/index.js';
@@ -79,6 +81,18 @@ interface BashGatePayload {
   summary: string;
   command: string;
   sessionId: string;
+  /** The receipt of the request this card was rendered from; absent on cards posted before receipts existed. */
+  receipt?: string;
+}
+
+/**
+ * Names the exact request a card is rendered from. The container's gate hook computes the same value over the request
+ * it filed and releases its command only when an approval carries a match, so a request rewritten in the
+ * agent-writable outbound DB before the host read it approves nothing. Every producer writes
+ * `JSON.stringify(request)`, which re-serializing the parsed object reproduces byte for byte.
+ */
+export function gateReceipt(content: Record<string, unknown>): string {
+  return 'gate-v1:' + createHash('sha256').update(JSON.stringify(content), 'utf8').digest('hex');
 }
 
 /**
@@ -94,7 +108,7 @@ async function writeGateAck(
 ): Promise<void> {
   await withExistingMailboxSession(session.agent_group_id, session.id, (mailbox) => {
     if (outcome === 'approved') {
-      mailbox.markDelivered(requestId, receipt);
+      mailbox.markGateApproved(requestId, receipt);
     } else {
       mailbox.markDeliveryFailed(requestId, errorText ?? outcome);
     }
@@ -123,9 +137,15 @@ interface GateCategory {
   chatlessToSender?: boolean;
   /**
    * The request may carry `pureSend`, which the container's email gate sets only when the command is the send alone and
-   * its summary shows all of it. The card then leaves the command off.
+   * its summary shows all of it, or `fullSummary`, the whole send when only a cut `summary` fits beside the command.
+   * Either one, when it fits, is the card without the command.
    */
   summaryMayStandForCommand?: boolean;
+  /**
+   * The card never shows the command, and a whole `what` too long for the card is posted beside it as a file. With
+   * `refusal`, a request the card cannot show whole is refused before any card; without, its card is the summary alone.
+   */
+  withoutCommand?: { refusal?: string; what: 'email' | 'post' };
 }
 
 function tailUnits(text: string, units: number): string {
@@ -160,28 +180,52 @@ function buildCardBody(
   summary: string,
   command: string,
   budget: number,
-  pureSend: boolean,
-): string {
+  standalone: { pureSend: boolean; fullSummary: string | null },
+  /** Heads a card that does not stand alone: where the whole message is, when the summary cuts it. */
+  lead: string | null = null,
+): { body: string; standsAlone: boolean } {
   const timeoutMinutes = BASH_GATE_TIMEOUT_MS / 60_000;
   const who = category.adminClickOnly ? ' Only an owner or admin of this agent can approve.' : '';
   const footer = `_Reject, or no answer within ${timeoutMinutes} min, cancels the ${category.kindNoun.toLowerCase()}.${who}_`;
   const separator = '\n\n';
-  if (pureSend) {
-    const card = [summary, footer].join(separator);
-    if (card.length <= budget) return card;
+  for (const alone of [standalone.fullSummary, standalone.pureSend ? summary : null]) {
+    if (alone === null) continue;
+    const card = [alone, footer].join(separator);
+    if (card.length <= budget) return { body: card, standsAlone: true };
   }
   const fence = (body: string) => '```\n' + body + '\n```';
-  const fixed = footer.length + separator.length + (command ? fence('').length + separator.length : 0);
+  const fixed =
+    footer.length +
+    separator.length +
+    (command ? fence('').length + separator.length : 0) +
+    (lead === null ? 0 : lead.length + separator.length);
   const summaryUnits = budget - fixed - Math.min(GATE_COMMAND_PREVIEW_MIN_UNITS, command.length);
   const shownSummary = summary.length <= summaryUnits ? summary : headUnits(summary, summaryUnits - 1) + '…';
-  const parts: string[] = [shownSummary];
+  const parts: string[] = lead === null ? [shownSummary] : [lead, shownSummary];
   if (command) {
     // The full command is persisted in the approval payload; the card preview
     // keeps head and tail so the approver never infers omitted final arguments.
     parts.push(fence(commandPreview(command, budget - fixed - shownSummary.length)));
   }
   parts.push(footer);
-  return parts.join(separator);
+  return { body: parts.join(separator), standsAlone: false };
+}
+
+export const CARD_NEEDS_COMMAND =
+  "Email send refused before any card: this card could not show the send without its shell command, and an email card never shows one. Send it again as its own Bash command in the email-composition skill's shape: the export line, a BODY heredoc, and the gws gmail call with plain values.";
+
+const NATIVE_TOOL_REQUEST = /^tool:\S+$/;
+
+function wholeText(what: string): string {
+  return `📎 The whole ${what}, exactly as it will be sent, for the approval card that follows.`;
+}
+
+function wholeFilename(what: string, requestId: string): string {
+  return `${what}-${requestId.replace(/[^A-Za-z0-9._-]/g, '-').slice(0, 64)}.txt`;
+}
+
+function wholeLead(what: string, filename: string): string {
+  return `📎 The whole ${what} is in the file \`${filename}\` posted here with this card.`;
 }
 
 function buildCardTitle(category: GateCategory, label: string): string {
@@ -223,10 +267,6 @@ export function chatlessCardBudget(dmChannelType: string | null, title: string):
   return cardBodyBudget(dmChannelType?.startsWith('slack') ? 'slack:' : undefined, title);
 }
 
-function commandCarries(command: string, text: string): boolean {
-  return command.includes(text) || command.includes(JSON.stringify(text).slice(1, -1));
-}
-
 /** The group's `sends_as_user_id`, while that person is an owner or admin of the group; null otherwise. */
 export async function chatlessSender(session: Session): Promise<string | null> {
   const group = await getAgentGroup(session.agent_group_id);
@@ -239,39 +279,103 @@ export async function chatlessSender(session: Session): Promise<string | null> {
   return allowed ? approverUserId : null;
 }
 
+/** How much of a post a card describes in place of the post: enough to recognise it, never a copy. */
+const POST_PREVIEW_UNITS = 300;
+
+/**
+ * Text shown as typed in a card's chat Markdown: an invisible space before each character chat would read as markup or
+ * an emoji placeholder, and after each & and each < that would ping or link, so no entity is decoded and no mention or
+ * link is parsed. Every character shows as itself. Plain text, never a code block a fence could end.
+ */
+function shownAsTyped(text: string): string {
+  return text
+    .replace(/[*_~`|>{}[\]\\]/g, (ch) => `\u200b${ch}`)
+    .replace(/&/g, '&\u200b')
+    .replace(/<(?=[!@#a-z])/gi, '<\u200b');
+}
+
+/** The start of `text` as quoted lines, with a line saying how much is left out. */
+function previewLines(text: string): string[] {
+  const shown = headUnits(text, POST_PREVIEW_UNITS);
+  const quoted = shownAsTyped(shown)
+    .split('\n')
+    .map((line) => `> ${line}`)
+    .join('\n');
+  const left = text.length - shown.length;
+  return [quoted, ...(left > 0 ? [`(${left.toLocaleString('en-US')} more characters not shown)`] : [])];
+}
+
+/** The post's parts as the hook sent them beside the summary; null when it sent none, or not in this shape. */
+function postFieldsOf(value: unknown): { text: string; channel?: string; notification?: string } | null {
+  if (!value || typeof value !== 'object') return null;
+  const { text, channel, notification } = value as Record<string, unknown>;
+  if (typeof text !== 'string') return null;
+  return {
+    text,
+    ...(typeof channel === 'string' ? { channel } : {}),
+    ...(typeof notification === 'string' ? { notification } : {}),
+  };
+}
+
+/**
+ * A post card that cannot show the post itself (a DM, or a thread where its file could not be posted): the summary's
+ * opening line, what the post is and where it goes, and the start of its text and notification, never a copy of it.
+ * Its parts come only from the hook's `postFields`, never from the summary's text.
+ */
+function postDescription(summary: string, postFields: unknown): string {
+  const fields = postFieldsOf(postFields);
+  const where = fields?.channel !== undefined ? `\`${fields.channel.replace(/`/g, 'ʼ')}\`` : 'Slack';
+  const count = (t: string) => t.length.toLocaleString('en-US');
+  if (fields === null) {
+    return [
+      summary.split('\n\n')[0],
+      'Post to Slack as you: not previewable on this card. It is sent exactly as the agent wrote it.',
+    ].join('\n\n');
+  }
+  return [
+    summary.split('\n\n')[0],
+    `Post to ${where} as you: ${count(fields.text)} characters with Slack formatting, not previewable on this card. It is sent exactly as the agent wrote it.`,
+    'It starts:',
+    ...previewLines(fields.text),
+    ...(fields.notification === undefined
+      ? []
+      : [`Notification text, ${count(fields.notification)} characters, starts:`, ...previewLines(fields.notification)]),
+  ].join('\n\n');
+}
+
 /**
  * The card for a gate filed where nobody is watching, or the refusal the agent reads instead. Only a post goes to a
- * person, and only to the one whose credentials it posts with; the card never cuts the command short, because that
- * person has no thread around it to fill in what a preview leaves out.
+ * person, and only to the one whose credentials it posts with; the card shows its whole text, because that person has
+ * no thread around it to fill in what a cut leaves out.
  */
 async function chatlessCard(
   category: GateCategory,
   session: Session,
   title: string,
-  summary: string,
-  command: string,
-  sendParts: unknown,
+  post: {
+    /** The post's summary when it shows the whole post. */
+    shown: string | null;
+    summary: string;
+    sendParts: unknown;
+    postFields: unknown;
+  },
 ): Promise<string | { approverUserId: string; question: string }> {
   if (!category.chatlessToSender) return NOBODY_WATCHING;
   const approverUserId = await chatlessSender(session);
   if (!approverUserId) return `${NOBODY_WATCHING} No one is set to approve posts from background sessions here.`;
+  const hasText = Array.isArray(post.sendParts) && typeof post.sendParts[0] === 'string';
+  // As on main: a background post is carded only when the hook read the exact text it sends.
+  if (!hasText) return `${NOBODY_WATCHING} The post's text could not be read from the command to show on a card.`;
 
-  const fence = (body: string) => '```\n' + body + '\n```';
-  const brief = taskBrief(session);
   const footer = `_Reject, or no answer within ${BASH_GATE_TIMEOUT_MS / 60_000} min, cancels the ${category.kindNoun}._`;
-  const head = [`_Asked by a background task with no conversation${brief ? `: ${brief}` : ''}_`, summary];
-  const text = Array.isArray(sendParts) && typeof sendParts[0] === 'string' ? sendParts[0] : null;
-  if (text === null) return `${NOBODY_WATCHING} The post's text could not be read from the command to show on a card.`;
+  // No line of the task's prompt: it can be the very command the card must not show.
+  const card = (body: string) => ['_Asked by a background task with no conversation_', body, footer].join('\n\n');
   const dmChannel = await resolveUserChannelType(approverUserId);
-  const budget = chatlessCardBudget(dmChannel, title);
-  const card = (parts: string[]) => [...parts, 'Command:', fence(command), footer].join('\n\n');
-  const withText = card([...head, 'Text, exactly as it will post:', fence(text)]);
-  if (withText.length <= budget) return { approverUserId, question: withText };
-  // The command alone shows the text only when it carries it verbatim; `--data @file` does not.
-  if (commandCarries(command, text) && card(head).length <= budget) {
-    return { approverUserId, question: card(head) };
+  // The post as the hook shows it whole, when that fits; else a description, which always does.
+  if (post.shown !== null && card(post.shown).length <= chatlessCardBudget(dmChannel, title)) {
+    return { approverUserId, question: card(post.shown) };
   }
-  return `${NOBODY_WATCHING} The post is too long to show in full on a card.`;
+  return { approverUserId, question: card(postDescription(post.summary, post.postFields)) };
 }
 
 function createGateHandler(category: GateCategory) {
@@ -279,8 +383,11 @@ function createGateHandler(category: GateCategory) {
     content: Record<string, unknown>,
     session: Session,
   ): Promise<{ deferAck: true }> {
+    // Taken before anything reads the request, over the same object every field below is rendered from.
+    const receipt = gateReceipt(content);
     const label = typeof content.label === 'string' ? content.label : category.defaultLabel;
-    const summary = typeof content.summary === 'string' ? content.summary : category.defaultSummary;
+    const summary =
+      typeof content.summary === 'string' && content.summary.trim() ? content.summary : category.defaultSummary;
     // Keep the full command: truncating would drop consequential trailing flags.
     const command = typeof content.command === 'string' ? content.command : '';
     const requestId = typeof content.requestId === 'string' ? (content.requestId as string) : '';
@@ -306,9 +413,42 @@ function createGateHandler(category: GateCategory) {
       return { deferAck: true };
     }
     const title = buildCardTitle(category, label);
+    const platformId = session.messaging_group_id
+      ? (await getMessagingGroup(session.messaging_group_id))?.platform_id
+      : undefined;
+    const budget = cardBodyBudget(platformId, title);
+    const standalone =
+      category.summaryMayStandForCommand === true
+        ? {
+            pureSend: content.pureSend === true,
+            fullSummary:
+              typeof content.fullSummary === 'string' && content.fullSummary.trim() ? content.fullSummary : null,
+          }
+        : { pureSend: false, fullSummary: null };
+    const wholeEmail =
+      category.summaryMayStandForCommand === true && typeof content.wholeEmail === 'string' && content.wholeEmail.trim()
+        ? content.wholeEmail
+        : null;
+    // The text alone goes in the file beside the card, which the summary says, so the file is always posted with it.
+    const textInFile =
+      category.summaryMayStandForCommand === true && content.textInFile === true && wholeEmail !== null;
+    const cardCommand = category.withoutCommand ? '' : command;
+    let card = buildCardBody(category, summary, cardCommand, budget, standalone);
+    // The whole request as its card would show it with no command; null when the hook gave no summary that stands alone.
+    const shownWhole =
+      typeof content.summary === 'string' && content.summary.trim()
+        ? textInFile
+          ? summary
+          : (standalone.fullSummary ?? (standalone.pureSend ? summary : null))
+        : null;
     let chatless: { approverUserId: string; question: string } | null = null;
     if (!session.messaging_group_id) {
-      const decided = await chatlessCard(category, session, title, summary, command, content.sendParts);
+      const decided = await chatlessCard(category, session, title, {
+        shown: textInFile ? null : shownWhole,
+        summary,
+        sendParts: content.sendParts,
+        postFields: content.postFields,
+      });
       if (typeof decided === 'string') {
         await writeGateAck(session, requestId, 'rejected', decided);
         log.info(`${category.logPrefix} gate refused: the session has no conversation`, {
@@ -318,6 +458,32 @@ function createGateHandler(category: GateCategory) {
         return { deferAck: true };
       }
       chatless = decided;
+    }
+    if (category.withoutCommand?.refusal) {
+      // A native tool's card is its summary alone, so that summary has to show something.
+      const nativeTool = NATIVE_TOOL_REQUEST.test(command);
+      const what = category.withoutCommand.what;
+      const unshowable = nativeTool
+        ? !(typeof content.summary === 'string' && content.summary.trim())
+        : textInFile
+          ? shownWhole === null ||
+            !buildCardBody(
+              category,
+              summary,
+              '',
+              budget,
+              standalone,
+              wholeLead(what, wholeFilename(what, requestId)),
+            ).body.includes(summary)
+          : shownWhole === null || (chatless === null && !card.standsAlone && wholeEmail === null);
+      if (unshowable) {
+        await writeGateAck(session, requestId, 'rejected', category.withoutCommand.refusal);
+        log.info(`${category.logPrefix} gate refused: the card would need the command`, {
+          sessionId: session.id,
+          requestId,
+        });
+        return { deferAck: true };
+      }
     }
     await supersedeOrphanedGates(session);
     sessionsWithActiveGates.add(session.id);
@@ -341,11 +507,37 @@ function createGateHandler(category: GateCategory) {
       summary,
       command,
       sessionId: session.id,
+      receipt,
     };
 
-    const platformId = session.messaging_group_id
-      ? (await getMessagingGroup(session.messaging_group_id))?.platform_id
-      : undefined;
+    // A card that does not stand alone shows a cut summary, and a command preview drops the middle of a long command.
+    const what = category.withoutCommand?.what ?? 'email';
+    const before =
+      chatless === null && (textInFile || !card.standsAlone) && wholeEmail !== null
+        ? {
+            text: wholeText(what),
+            files: [{ filename: wholeFilename(what, requestId), data: Buffer.from(wholeEmail, 'utf8') }],
+            // A post keeps its card when the file cannot be posted: the card then describes the post.
+            ...(category.withoutCommand?.what === 'post'
+              ? {
+                  withoutIt: buildCardBody(category, postDescription(summary, content.postFields), '', budget, {
+                    pureSend: true,
+                    fullSummary: null,
+                  }).body,
+                }
+              : {}),
+          }
+        : undefined;
+    if (before)
+      card = buildCardBody(
+        category,
+        summary,
+        cardCommand,
+        budget,
+        standalone,
+        wholeLead(what, before.files[0].filename),
+      );
+
     const approvalDelivered = await requestApproval({
       session,
       agentName: session.agent_group_id,
@@ -353,15 +545,8 @@ function createGateHandler(category: GateCategory) {
       requestId,
       payload: payload as unknown as Record<string, unknown>,
       title,
-      question:
-        chatless?.question ??
-        buildCardBody(
-          category,
-          summary,
-          command,
-          cardBodyBudget(platformId, title),
-          category.summaryMayStandForCommand === true && content.pureSend === true,
-        ),
+      question: chatless?.question ?? card.body,
+      ...(before ? { before } : {}),
       // In-thread: thread access IS the authority for work-level gates
       // (response-handler.ts doesn't check clicker identity) unless the category
       // is adminClickOnly. Self-mod and credential approvals stay admin-DM.
@@ -425,7 +610,7 @@ function createApprovalHandler(logPrefix: string) {
     }
 
     // Only invoked on Approve; Reject is handled in response-handler.ts.
-    await writeGateAck(session, p.requestId, 'approved');
+    await writeGateAck(session, p.requestId, 'approved', undefined, typeof p.receipt === 'string' ? p.receipt : null);
     log.info(`${logPrefix} gate approved`, { requestId: p.requestId, userId });
     // Best-effort, never awaited: an awaited rejection whose fallback notify
     // also fails leaves the approval row clickable, replaying the ack.
@@ -444,6 +629,7 @@ const BASH_GATE: GateCategory = {
   titleEmoji: '⚠️',
   kindNoun: 'command',
   summaryMayStandForCommand: true,
+  withoutCommand: { refusal: CARD_NEEDS_COMMAND, what: 'email' },
 };
 const DESTRUCTIVE_GATE: GateCategory = {
   deliveryAction: 'request_destructive_gate',
@@ -475,6 +661,7 @@ const SEND_GATE: GateCategory = {
   adminClickOnly: true,
   chatlessToSender: true,
   summaryMayStandForCommand: true,
+  withoutCommand: { what: 'post' },
 };
 const GATE_CATEGORIES = [BASH_GATE, DESTRUCTIVE_GATE, PROD_GATE, SEND_GATE];
 
@@ -486,6 +673,7 @@ for (const category of GATE_CATEGORIES) {
   );
   registerApprovalHandler(category.approvalAction, createApprovalHandler(category.logPrefix), {
     adminClickOnly: category.adminClickOnly,
+    namedApproverOnly: category.chatlessToSender,
   });
 }
 registerApprovalHandler(WITHDRAW_ACTION, handleWithdraw);
@@ -553,6 +741,18 @@ export async function expireOverdueGates(now: number = Date.now()): Promise<numb
   for (const category of GATE_CATEGORIES) {
     for (const p of await getPendingApprovalsByAction(category.approvalAction)) {
       if (!p.session_id || pendingTimeouts.has(p.request_id)) continue;
+      // A superseded gate is closed by its replacement; only one whose close never finished is left to tidy here.
+      if (p.status === 'superseded') {
+        if (gateAskedAtMs(p) + BASH_GATE_TIMEOUT_MS + GATE_HOOK_MARGIN_MS > now) continue;
+        try {
+          await editApprovalCard(p, supersededCardText(p));
+          await deletePendingApproval(p.approval_id);
+          await releaseActiveGate(p.session_id, p.approval_id);
+        } catch (err) {
+          log.warn('Failed to finish closing a superseded gate', { approvalId: p.approval_id, err });
+        }
+        continue;
+      }
       if (
         (p.status === 'approved' || p.status === 'rejected') &&
         gateAskedAtMs(p) + BASH_GATE_TIMEOUT_MS + GATE_HOOK_MARGIN_MS <= now
@@ -662,10 +862,18 @@ export async function openGateDeadlineMs(sessionId: string): Promise<number | nu
 
 const SUPERSEDED_ERROR = 'Superseded: the agent restarted and asked again.';
 
+function supersededCardText(p: PendingApproval): string {
+  return `⏭️ *${p.title}* — superseded\n\nThe agent restarted before this was answered and asked again in a newer card. Answer that one.`;
+}
+
 /** Closes the cards an earlier container of this session filed: that container is gone, so an answer reaches nobody. */
 async function supersedeOrphanedGates(session: Session): Promise<void> {
   for (const p of await getPendingApprovalsBySession(session.id)) {
     if (!isGateAction(p.action) || !filedByEarlierContainer(session.id, p.request_id)) continue;
+    // Claimed before the card is closed, so a copy still landing is refused and closes itself. Its own status, so the
+    // sweep and the gate's timer never take it for a timeout still being cleaned up.
+    if (p.status === 'pending' && !(await transitionPendingApprovalStatus(p.approval_id, 'pending', 'superseded')))
+      continue;
     try {
       await writeGateAck(session, p.request_id, 'rejected', SUPERSEDED_ERROR);
     } catch (err) {
@@ -673,10 +881,7 @@ async function supersedeOrphanedGates(session: Session): Promise<void> {
     }
     clearPending(p.request_id);
     try {
-      await editApprovalCard(
-        p,
-        `⏭️ *${p.title}* — superseded\n\nThe agent restarted before this was answered and asked again in a newer card. Answer that one.`,
-      );
+      await editApprovalCard(p, supersededCardText(p));
     } catch (err) {
       log.warn('Failed to edit superseded gate card', { approvalId: p.approval_id, err });
     }

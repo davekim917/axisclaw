@@ -91,7 +91,7 @@ table.scan tbody tr:nth-child(even) td { background: color-mix(in srgb, var(--pa
 table.scan .n { text-align: right; font-variant-numeric: tabular-nums; font-weight: 700; }
 table.scan tbody tr.hl td { background: color-mix(in srgb, var(--accent) 16%, transparent); }
 
-/* Horizontal bars: <div class="bars"><div class="bar"><span class="l">Direct</span><span class="track"><i style="--w:72%"></i></span><span class="v up">+$130K</span></div>…</div> */
+/* Horizontal bars: <div class="bars"><div class="bar"><span class="l">Online</span><span class="track"><i style="--w:72%"></i></span><span class="v up">+$210K</span></div>…</div> */
 .bars { display: flex; flex-direction: column; gap: 30px; }
 .bar { display: grid; grid-template-columns: 360px 1fr 260px; align-items: center; gap: 32px; }
 .bar .l { font-size: 38px; font-weight: 650; }

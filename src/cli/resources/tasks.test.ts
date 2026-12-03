@@ -45,7 +45,7 @@ import { closeDb, createAgentGroup, getRawDb, initMigratedTestDb } from '../../d
 import { createMessagingGroup } from '../../db/messaging-groups.js';
 import { ensureContainerConfig, updateContainerConfigScalars } from '../../db/container-configs.js';
 import { resolveGroupProvider } from '../../container-config.js';
-import { DEFAULT_SONNET_MODEL } from '../../flag-parser.js';
+import { CODEX_FAMILY_DEFAULTS, DEFAULT_SONNET_MODEL } from '../../flag-parser.js';
 import { auditTaskPins, formatStrandedPins, formatLateStrandedPins } from '../../modules/scheduling/pin-audit.js';
 import { validateTaskPin } from '../../modules/scheduling/task-flags.js';
 import { createSession, findSessionByAgentGroup, getSessionsByAgentGroup, taskThreadId } from '../../db/sessions.js';
@@ -1013,6 +1013,49 @@ describe('tasks CLI resource', () => {
     if (got.ok) expect((got.data as { thread_anchor: number }).thread_anchor).toBe(1);
   });
 
+  it('--thread-hide sets, lists and clears on a live series, and refuses an unknown duration', async () => {
+    const created = await dispatch(
+      {
+        id: 'th1',
+        command: 'tasks-create',
+        args: { prompt: 'digest', name: 'digest', process_after: '2999-01-01T00:00:00Z' },
+      },
+      agentCtx(),
+    );
+    expect(created.ok).toBe(true);
+    if (!created.ok) return;
+    const seriesId = (created.data as { series_id: string }).series_id;
+    const listed = async () => {
+      const list = await dispatch({ id: 'thl', command: 'tasks-list', args: {} }, agentCtx());
+      if (!list.ok) throw new Error(list.error.message);
+      return (list.data as Array<{ series_id: string; thread_hide: unknown }>).find((t) => t.series_id === seriesId)
+        ?.thread_hide;
+    };
+    expect(await listed()).toBeNull();
+
+    const set = await dispatch(
+      { id: 'th2', command: 'tasks-update', args: { id: seriesId, thread_hide: '1h' } },
+      agentCtx(),
+    );
+    expect(set.ok).toBe(true);
+    expect(await listed()).toBe('1h');
+
+    const bad = await dispatch(
+      { id: 'th3', command: 'tasks-update', args: { id: seriesId, thread_hide: '2h' } },
+      agentCtx(),
+    );
+    expect(bad.ok).toBe(false);
+    if (!bad.ok) expect(bad.error.message).toContain('--thread-hide must be one of 1h, 1d, 3d, 1w');
+    expect(await listed()).toBe('1h');
+
+    const cleared = await dispatch(
+      { id: 'th4', command: 'tasks-update', args: { id: seriesId, thread_hide: '' } },
+      agentCtx(),
+    );
+    expect(cleared.ok).toBe(true);
+    expect(await listed()).toBeNull();
+  });
+
   it('agents cannot set --script-host, change a host-flagged script, and can only clear the flag', async () => {
     // Agent tries to SET the flag on create → refused.
     const agentCreate = await dispatch(
@@ -1502,6 +1545,7 @@ describe('tasks CLI resource', () => {
       );
       expect(r.ok).toBe(true);
       if (!r.ok) return;
+      expect((r.data as { routed: unknown }).routed).toBeNull();
       const session = getRawDb()
         .prepare(
           `SELECT messaging_group_id, task_routing_platform_id FROM sessions
@@ -1546,22 +1590,6 @@ describe('tasks CLI resource', () => {
       const data = r.data as { routed: { thread_id: string | null }; routing_note?: string };
       expect(data.routed.thread_id).toBeNull();
       expect(data.routing_note).toMatch(/non-thread session/);
-    });
-
-    it('--isolated stamps nothing even from a messaging-group-wired session', async () => {
-      await createMg('mg-1');
-      await createMgSession('ag-1', 'chan-3', 'mg-1');
-      const r = await dispatch(
-        {
-          id: 'r5',
-          command: 'tasks-create',
-          args: { prompt: 'x', process_after: '2999-01-01T00:00:00Z', isolated: true },
-        },
-        agentCtx('ag-1', 'chan-3'),
-      );
-      expect(r.ok).toBe(true);
-      if (!r.ok) return;
-      expect((r.data as { routed: unknown }).routed).toBeNull();
     });
 
     it('an agent caller passing --messaging-group is rejected', async () => {
@@ -2651,13 +2679,10 @@ describe('provider vocabularies do not nest', () => {
     // case below). Pin validity is strictly narrower than chat validity, and
     // listing it as `true` here would assert the opposite.
     ['claude', 'ultra', false],
-    ['claude', 'xhigh', true],
     ['codex', 'ultra', true],
-    ['codex', 'ultracode', false],
     ['codex', 'xhigh', true],
     ['opencode', 'xhigh', false],
     ['opencode', 'ultra', false],
-    ['opencode', 'ultracode', false],
     ['opencode', 'high', true],
   ];
   it.each(cases)('effort %s on %s valid=%s', (provider, effort, valid) => {
@@ -2826,7 +2851,7 @@ describe('groups config update --provider refuses on stranded task pins', () => 
     // consequence rather than the implementation — with the row and the file
     // disagreeing, BOTH the audit and repin must answer with the file.
     await makePinGroup('ag-seam', 'codex');
-    const t = await makePinnedTask('ag-seam', 'seamed', { model: 'gpt-6-astra' });
+    const t = await makePinnedTask('ag-seam', 'seamed', { model: CODEX_FAMILY_DEFAULTS.astra });
     await updateContainerConfigScalars('ag-seam', { provider: 'claude' }); // projection lies
 
     // repin matches in the FILE's vocabulary (codex), not the row's (claude)
@@ -3506,9 +3531,9 @@ describe('ncl tasks repin', () => {
 
   it("--match-resolved resolves aliases in the TARGET GROUP's vocabulary, not always claude's", async () => {
     // `resolveEffectiveModel` only expands claude family aliases, so a codex
-    // group storing `gpt-6-astra` was unreachable via its own alias `astra`.
+    // group storing what `astra` names (`CODEX_FAMILY_DEFAULTS.astra`) was unreachable via that alias.
     await makePinGroup('ag-cxr', 'codex');
-    const t = await makePinnedTask('ag-cxr', 'astra-pin', { model: 'gpt-6-astra' });
+    const t = await makePinnedTask('ag-cxr', 'astra-pin', { model: CODEX_FAMILY_DEFAULTS.astra });
 
     const r = await repin({
       group: 'ag-cxr',
@@ -3542,9 +3567,9 @@ describe('ncl tasks repin', () => {
     // pin was WRITTEN in (always the group's current provider), validation asks
     // whether the new value will RUN (the target, when migrating). Resolving
     // `astra` with claude's tables because the group is moving to claude finds
-    // nothing — the stored value is `gpt-6-astra` in codex's.
+    // nothing — the stored value is `astra`'s release id in codex's.
     await makePinGroup('ag-mig', 'codex');
-    const t = await makePinnedTask('ag-mig', 'mig', { model: 'gpt-6-astra' });
+    const t = await makePinnedTask('ag-mig', 'mig', { model: CODEX_FAMILY_DEFAULTS.astra });
 
     const r = await repin({
       group: 'ag-mig',

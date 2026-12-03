@@ -704,7 +704,7 @@ describe('discordPermalink', () => {
     expect(discordPermalink(null)).toBeNull();
     expect(discordPermalink('discord:123456789000000001:123456789000000002')).toBeNull(); // channel, not thread
     expect(discordPermalink('discord:@me:123456789000000002:123456789000000003')).toBeNull();
-    expect(discordPermalink('slack:C0AAA:1786621514.008659')).toBeNull();
+    expect(discordPermalink('slack:C0AAA:1700000000.100001')).toBeNull();
   });
 
   it('links a channel separately', () => {
@@ -935,11 +935,14 @@ describe('installMessageThreadAutoCreate', () => {
       { kind: 'chat', content: { text: 'A'.repeat(30) + '\n' + 'B'.repeat(30) } },
     ],
   ])(
-    'through the bridge, %s opens a week-long workstream thread and a day-long report thread',
+    "through the bridge, %s opens the series' thread-hide duration, else a week-long workstream or day-long report thread",
     async (_, threadId, m) => {
-      for (const [workstreamThread, minutes] of [
-        [true, 10080],
-        [undefined, 1440],
+      for (const [hint, minutes] of [
+        [{ workstreamThread: true }, 10080],
+        [{}, 1440],
+        [{ threadHide: '1h' }, 60],
+        [{ threadHide: '1h', workstreamThread: true }, 60],
+        [{ threadHide: '3d' }, 4320],
       ] as const) {
         let opened = false;
         const postMessage = vi.fn(async (tid: string) => {
@@ -962,7 +965,7 @@ describe('installMessageThreadAutoCreate', () => {
           channelType: 'discord',
         });
 
-        await bridge.deliver('discord:guild1:chan1', threadId, { ...m, workstreamThread });
+        await bridge.deliver('discord:guild1:chan1', threadId, { ...m, ...hint });
 
         expect(rest.post).toHaveBeenCalledWith('/channels/chan1/messages/msg1/threads', {
           body: { name: 'Why did saves drop?', auto_archive_duration: minutes },
@@ -970,6 +973,43 @@ describe('installMessageThreadAutoCreate', () => {
       }
     },
   );
+
+  it("through the bridge, an agent card posted natively opens the series' thread-hide duration", async () => {
+    let opened = false;
+    const postCardRaw = vi.fn(async (tid: string) => {
+      if (tid === anchor && !opened) throw unknownChannel();
+      return 'card-1';
+    });
+    const rest = {
+      get: vi.fn().mockResolvedValue({ content: 'Digest' }),
+      post: vi.fn(async () => {
+        opened = true;
+        return { id: 'msg1' };
+      }),
+    };
+    const adapter = { postMessage: vi.fn() } as unknown as Parameters<typeof installMessageThreadAutoCreate>[0];
+    const postInThread = installMessageThreadAutoCreate(adapter, rest as unknown as DiscordThreadRestClient, vi.fn());
+    const bridge = createChatSdkBridge({
+      adapter: adapter as never,
+      supportsThreads: true,
+      channelType: 'discord',
+      postCard: (tid, _card, hint) => postInThread(tid, () => postCardRaw(tid), hint),
+    });
+
+    await bridge.deliver('discord:guild1:chan1', anchor, {
+      kind: 'chat-sdk',
+      content: {
+        type: 'card',
+        spec: { root: 'card', elements: { card: { type: 'Card', props: { title: 'Digest' }, children: [] } } },
+        fallbackText: 'Digest',
+      },
+      threadHide: '1h',
+    });
+
+    expect(rest.post).toHaveBeenCalledWith('/channels/chan1/messages/msg1/threads', {
+      body: { name: 'Digest', auto_archive_duration: 60 },
+    });
+  });
 
   describe('a workstream root post', () => {
     const root = 'discord:guild1:chan1';

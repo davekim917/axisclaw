@@ -2,7 +2,7 @@
   "_comment": "FICTIONAL data-only example for the made-up 'Lantern Library' app: a request asking for a warehouse re-check, with no screen or endpoint to drive. Same block shape as acceptance.example.json; the item's platform is data and then.surface names the relation it reads, data:<schema>.<table> or data:<database>.<schema>.<table>. The lane's result row for a data item adds object {relation, build} -- the fully qualified relation it actually queried and the CI run or build id that produced it -- and query, the run-relative file holding the SQL it ran; observed.kind is query. smoke-acceptance.test.sh freezes a fictional issue holding the quote.",
   "v": 1,
   "sources": {
-    "R1": "issue#413"
+    "R1": "issue#9013"
   },
   "items": [
     {

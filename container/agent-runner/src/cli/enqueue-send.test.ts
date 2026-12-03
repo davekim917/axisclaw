@@ -76,7 +76,7 @@ function code(fn: () => unknown): string {
 beforeEach(() => {
   initTestSessionDb();
   seedDestination('campaign-room', 'slack', 'slack:C0SMOKE');
-  seedSessionRouting('agent', 'ag-gate', 'system:tasks:pr-smoke-gate-7229');
+  seedSessionRouting('agent', 'ag-gate', 'system:tasks:example-gate-0001');
   tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'enqueue-send-'));
 });
 
@@ -96,6 +96,11 @@ describe('insert-or-verify', () => {
     expect(all[0].seq % 2).toBe(1);
     expect(all[0].platform_id).toBe('slack:C0SMOKE');
     expect(JSON.parse(all[0].content)).toEqual({ text: 'PR 7 smoke: root', threadKey: RUN });
+  });
+
+  test('writes the trimmed key it validated, not the padded input', () => {
+    enqueueSend(input({ threadKey: ` ${RUN} ` }));
+    expect(JSON.parse(rows()[0].content).threadKey).toBe(RUN);
   });
 
   test('re-running the same id and payload is a replay: same seq, one row, no budget spent', () => {
@@ -345,18 +350,17 @@ describe('cli exit contract', () => {
 });
 
 describe("the live wrapper's failure alarm", () => {
-  // The exact `data.alarm` a failing fire emits (smoke-controller-live-worker.py
-  // alarm_payload / smoke-controller-live.sh fail_json), captured from a real
-  // fire. The owner copies these straight onto the CLI
+  // The `data.alarm` shape a failing fire emits (smoke-controller-live-worker.py
+  // alarm_payload / smoke-controller-live.sh fail_json). The owner copies these straight onto the CLI
   // (references/controller-owner-router.md, "A failure wake"), so if this stops
   // being accepted, the wrapper's only way out is gone.
   const alarm = {
     to: 'campaign-room',
-    id: 'ctl.failure.gate-control-unreadable.20260920#1',
-    threadKey: 'ctl.failure-gate-control-unreadable-20260920',
-    runId: 'ctl.wrapper.20260920',
+    id: 'ctl.failure.gate-control-unreadable.20260101#1',
+    threadKey: 'ctl.failure-gate-control-unreadable-20260101',
+    runId: 'ctl.wrapper.20260101',
     fingerprint: 'gate-control-unreadable',
-    fire: '2026-09-20T00:36:02Z',
+    fire: '2026-01-01T00:00:00Z',
     text:
       'Smoke controller (live): a fire failed closed (gate-control-unreadable). It stopped part-way, so this ' +
       "fire's effects are UNCERTAIN -- a run may have been claimed, a post or a GitHub write may have landed. " +
@@ -383,7 +387,7 @@ describe("the live wrapper's failure alarm", () => {
     expect(code(() => enqueueSend({ ...alarm, id: `${KEY}#1`, fingerprint: 'gate control unreadable' }))).toBe(
       'invalid',
     );
-    expect(code(() => enqueueSend({ ...alarm, id: 'ctl.failure.slug/20260920#1' }))).toBe('invalid');
+    expect(code(() => enqueueSend({ ...alarm, id: 'ctl.failure.slug/20260101#1' }))).toBe('invalid');
   });
 
   test('an empty fire is refused, which is why the supervisor always carries one', () => {
@@ -394,7 +398,7 @@ describe("the live wrapper's failure alarm", () => {
 describe('parity with send_message', () => {
   test('same routing and content as send_message for the same destination, text and thread key', async () => {
     for (const session of [
-      ['agent', 'ag-gate', 'system:tasks:pr-smoke-gate-7229'],
+      ['agent', 'ag-gate', 'system:tasks:example-gate-0001'],
       ['slack', 'slack:C0SMOKE', '1726650000.000100'],
     ] as const) {
       closeSessionDb();
@@ -407,6 +411,7 @@ describe('parity with send_message', () => {
         .prepare('SELECT kind, channel_type, platform_id, thread_id, content FROM messages_out ORDER BY seq')
         .all();
       expect(viaHelper).toEqual(viaTool);
+      expect((viaHelper as { thread_id: string | null }).thread_id).toBeNull();
     }
   });
 });

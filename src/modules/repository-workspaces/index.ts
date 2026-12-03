@@ -16,12 +16,14 @@ import { MANAGED_GIT_HOOKS_SCAN_DIR, isScanPolicyRepositoryName } from '../../ma
 import { getAgentGroup } from '../../db/agent-groups.js';
 import { getDb } from '../../db/connection.js';
 import { getMessagingGroup } from '../../db/messaging-groups.js';
+import { updateSession } from '../../db/sessions.js';
 import { DEPENDENCY_CACHE_DIRNAME, type DependencyCacheMode } from '../../dependency-cache.js';
 import { registerDeliveryAction, type DeliveryActionResult } from '../../delivery.js';
 import { containerRunsAsHostUser } from '../../github-token-file.js';
 import { unguarded } from '../../guard/index.js';
 import { log } from '../../log.js';
 import { resolveStoragePolicy } from '../../storage-manager.js';
+import { reportCanonicalSharing } from './canonical-sharing.js';
 import { linkFarmsOffThread } from './farm-link-worker.js';
 import { REPOSITORY_REQUEST_ID_PATTERN, runRepositoryActionDetached } from './job-runner.js';
 import {
@@ -231,16 +233,8 @@ function fsyncParent(file: string): void {
   }
 }
 
-/**
- * The read-only half of sanitizeCanonicalConfig: refuse object alternates, a
- * config origin other than the requested one, and an unsupported object format.
- * It writes nothing, so it can validate a canonical that live containers mount.
- */
-function assertCanonicalConfigContract(
-  repoPath: string,
-  expectedOrigin: string,
-): { origin: string; objectFormat: string | null } {
-  const config = path.join(repoPath, '.git', 'config');
+/** A canonical reads every object from its own store: an alternates file that is not an empty regular file is refused. */
+export function assertNoObjectAlternates(repoPath: string): void {
   const objectsInfo = path.join(repoPath, '.git', 'objects', 'info');
   for (const name of ['alternates', 'http-alternates']) {
     const alternate = path.join(objectsInfo, name);
@@ -253,6 +247,19 @@ function assertCanonicalConfigContract(
       if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
     }
   }
+}
+
+/**
+ * The read-only half of sanitizeCanonicalConfig: refuse object alternates, a
+ * config origin other than the requested one, and an unsupported object format.
+ * It writes nothing, so it can validate a canonical that live containers mount.
+ */
+function assertCanonicalConfigContract(
+  repoPath: string,
+  expectedOrigin: string,
+): { origin: string; objectFormat: string | null } {
+  const config = path.join(repoPath, '.git', 'config');
+  assertNoObjectAlternates(repoPath);
   const origin = safeGitConfigGet(config, 'remote.origin.url');
   if (!origin || normalizeOrigin(origin) !== normalizeOrigin(expectedOrigin)) {
     throw new Error('repository config origin does not match the requested canonical');
@@ -406,6 +413,10 @@ export async function publishStagedCanonical(
       // crash post-rename is satisfied by the canonical though staging is gone.
       assertNormalClone(input.stagingPath, 'repository staging path');
       validateCloneOrigin(input.stagingPath, input.origin);
+      // Git never hardlinks from a shallow repository, so every clone checkout of one would copy its objects.
+      if (fs.lstatSync(path.join(input.stagingPath, '.git', 'shallow'), { throwIfNoEntry: false })) {
+        throw new Error('repository staging clone is shallow; a workgroup canonical must hold full history');
+      }
       sanitizeCanonicalConfig(input.stagingPath, input.origin);
       if (git(input.stagingPath, ['status', '--porcelain=v1', '--untracked-files=all'], 10_000) !== '') {
         throw new Error('repository staging clone has local modifications and was left untouched');
@@ -444,6 +455,7 @@ export async function refreshCanonicalFromLocalRefs(input: {
     input.workgroupId,
     input.repo,
     () => {
+      reportCanonicalSharingSafely(input.workgroupId, input.repo, input.dataDir);
       assertNormalClone(canonical, 'canonical repository');
       const status = git(canonical, ['status', '--porcelain=v1', '--untracked-files=all'], 10_000);
       if (status !== '') throw new Error('canonical repository has local modifications; refresh refused');
@@ -648,7 +660,7 @@ async function response(
 ): Promise<void> {
   const id = `repository-action-response-${requestId}`;
   const written = await withExistingMailboxSession(session.agent_group_id, session.id, async (mailbox) => {
-    if (mailbox.inboundHasMessage(id)) return true;
+    if (mailbox.inboundHasMessage(id)) return false;
     await mailbox.insertMessage({
       id,
       kind: 'system',
@@ -665,6 +677,21 @@ async function response(
   });
   if (written === undefined) {
     log.warn('Repository action response dropped — session mailbox is gone', { requestId, sessionId: session.id });
+    return;
+  }
+  // A sweep may have quiet-marked this session while the action ran (its container stopped meanwhile). Moving
+  // last_active ends that mark, so the next sweep applies the runner's ack to this row instead of skipping it.
+  if (!written) return;
+  try {
+    await updateSession(session.id, { last_active: new Date().toISOString() });
+  } catch (err) {
+    // The row is durable; a lost bump only delays settlement until the quiet mark lapses. Throwing here would
+    // fail the action after its answer was written, and a retried checkout would run the work twice.
+    log.warn('Repository action response written but the quiet mark was not cleared', {
+      requestId,
+      sessionId: session.id,
+      err,
+    });
   }
 }
 
@@ -870,24 +897,49 @@ function validateExistingCheckout(input: {
   return metadata.branch;
 }
 
-/** Judged by one pack's (else one loose object's) link count. */
-function objectsAreLinked(clonePath: string): boolean {
+function objectsAreLinked(clonePath: string, canonicalPath: string): boolean {
   const objects = path.join(clonePath, '.git', 'objects');
-  const list = (dir: string): string[] => {
+  const canonicalObjects = path.join(canonicalPath, '.git', 'objects');
+  const list = (dir: string): string[] | null => {
     try {
       return fs.readdirSync(dir).sort();
-    } catch {
-      return [];
+    } catch (error) {
+      return (error as NodeJS.ErrnoException).code === 'ENOENT' ? [] : null;
     }
   };
-  const pack = list(path.join(objects, 'pack')).find((name) => name.endsWith('.pack'));
-  if (pack) return fs.statSync(path.join(objects, 'pack', pack)).nlink >= 2;
-  for (const fanout of list(objects)) {
+  const sameFile = (relative: string): boolean => {
+    try {
+      const own = fs.lstatSync(path.join(objects, relative), { bigint: true });
+      const shared = fs.lstatSync(path.join(canonicalObjects, relative), { bigint: true });
+      return own.isFile() && own.dev === shared.dev && own.ino === shared.ino;
+    } catch {
+      return false;
+    }
+  };
+  const packDir = list(path.join(objects, 'pack'));
+  const fanouts = list(objects);
+  if (packDir === null || fanouts === null) return false;
+  const packs = packDir.filter((name) => name.endsWith('.pack'));
+  if (packs.length > 0) return packs.every((pack) => sameFile(path.join('pack', pack)));
+  for (const fanout of fanouts) {
     if (!/^[0-9a-f]{2}$/.test(fanout)) continue;
-    const loose = list(path.join(objects, fanout))[0];
-    if (loose) return fs.statSync(path.join(objects, fanout, loose)).nlink >= 2;
+    const loose = list(path.join(objects, fanout))?.[0];
+    if (loose) return sameFile(path.join(fanout, loose));
   }
   return false;
+}
+
+function reportCanonicalSharingSafely(workgroupId: string, repo: string, dataDir?: string): string[] {
+  try {
+    return reportCanonicalSharing({ workgroupId, repo, dataDir });
+  } catch (error) {
+    log.warn('Canonical object-sharing check could not run', {
+      workgroupId,
+      repo,
+      error: error instanceof Error ? error.message : String(error),
+    });
+    return [];
+  }
 }
 
 /** Under the repository flock because it reads the canonical. */
@@ -897,10 +949,14 @@ async function stageClone(input: { canonical: string; staging: string; branch: s
   objectsLinked: boolean;
 }> {
   const { canonical, staging, branch, pin } = input;
-  // Hardlinks the canonical's objects without writing alternates (no
-  // --shared), so canonical GC cannot break the clone.
-  await gitOffLoop(path.dirname(staging), ['clone', '--no-checkout', '--quiet', canonical, staging], 600_000);
-  const objectsLinked = objectsAreLinked(staging);
+  // The fetch below can trigger automatic maintenance that repacks the
+  // hardlinked packs into packs the clone owns, so gc and maintenance are off
+  // from the clone's first command.
+  await gitOffLoop(
+    path.dirname(staging),
+    ['clone', '--no-checkout', '--quiet', '-c', 'gc.auto=0', '-c', 'maintenance.auto=false', canonical, staging],
+    600_000,
+  );
 
   // Neither the refs clone maps into refs/remotes nor its guessed local branch
   // may survive: the disposability proof trusts --remotes.
@@ -927,6 +983,7 @@ async function stageClone(input: { canonical: string; staging: string; branch: s
     const originHead = tryGit(canonical, ['symbolic-ref', '--quiet', 'refs/remotes/origin/HEAD'], 10_000);
     if (originHead) git(staging, ['symbolic-ref', 'refs/remotes/origin/HEAD', originHead], 10_000);
   }
+  const objectsLinked = objectsAreLinked(staging, input.canonical);
 
   // Start point: the most complete known state of the branch (unpushed legacy
   // work in canonical refs/heads/B stays reachable).
@@ -1021,14 +1078,26 @@ async function createCheckout(input: {
   // Both in the topic state dir, which no container mounts.
   fs.mkdirSync(requestRoot, { recursive: true });
   fs.mkdirSync(input.topicRoot, { recursive: true });
-  let staged: { startedFrom: CheckoutStartedFrom; startCommit: string; objectsLinked: boolean };
+  let staged: {
+    startedFrom: CheckoutStartedFrom;
+    startCommit: string;
+    objectsLinked: boolean;
+    sharingProblems?: string[];
+  };
   let farmsLinked: number;
   let tagsRecorded = false;
   try {
     staged = await withHostRepositoryLock(
       input.workgroupId,
       input.repo,
-      () => stageClone({ canonical: input.canonical, staging, branch: target.branch, pin: input.pin }),
+      async () => {
+        const cloned = await stageClone({ canonical: input.canonical, staging, branch: target.branch, pin: input.pin });
+        if (cloned.objectsLinked) return cloned;
+        return {
+          ...cloned,
+          sharingProblems: reportCanonicalSharingSafely(input.workgroupId, input.repo, input.dataDir),
+        };
+      },
       input.dataDir,
     );
     if (!staged.objectsLinked) {
@@ -1036,10 +1105,10 @@ async function createCheckout(input: {
         repo: input.repo,
         dirName: target.dirName,
         canonical: input.canonical,
+        problems: staged.sharingProblems ?? [],
       });
     }
     await gitOffLoop(staging, ['checkout', '--quiet', '--force', target.branch], 600_000);
-    git(staging, ['config', 'gc.auto', '0'], 10_000);
     writeCheckoutMetadata(staging, {
       version: 1,
       repo: input.repo,

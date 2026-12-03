@@ -55,6 +55,17 @@ describe('slackUserApiFor', () => {
     expect(init.redirect).toBe('manual');
   });
 
+  it('reads a 429 as rate limited, with how long Slack asked to wait', async () => {
+    fetchMock.mockResolvedValue(
+      new Response(JSON.stringify({ ok: false, error: 'ratelimited' }), {
+        status: 429,
+        headers: { 'Retry-After': '7' },
+      }),
+    );
+    const api = await slackUserApiFor('ag-example');
+    expect(await api.postMessage('C0EXAMPLE9', 'x')).toEqual({ ok: false, error: 'ratelimited', retryAfterMs: 7000 });
+  });
+
   it("edits with chat.update, and reports Slack's own error", async () => {
     fetchMock.mockResolvedValue(json({ ok: false, error: 'cant_update_message' }));
     const api = await slackUserApiFor('ag-example');
@@ -179,6 +190,100 @@ describe('slackUserApiFor', () => {
       error: 'channel_not_found',
     });
     expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+
+  describe('conversationInfo', () => {
+    it('asks conversations.info for the channel and reads its id, privacy and archive state', async () => {
+      fetchMock.mockResolvedValueOnce(
+        json({ ok: true, channel: { id: 'C0EXAMPLE9', is_private: true, is_archived: false, name: 'status' } }),
+      );
+      const api = await slackUserApiFor('ag-example');
+
+      expect(await api.conversationInfo('C0EXAMPLE9')).toEqual({
+        ok: true,
+        conversation: { id: 'C0EXAMPLE9', isPrivate: true, isArchived: false },
+      });
+      const [url, init] = call(0);
+      expect([url, init.method]).toEqual(['https://slack.com/api/conversations.info', 'POST']);
+      expect(Object.fromEntries(new URLSearchParams(init.body as string))).toEqual({ channel: 'C0EXAMPLE9' });
+    });
+
+    it('reads a channel Slack does not mark private as public, and an archived one as archived', async () => {
+      fetchMock.mockResolvedValueOnce(json({ ok: true, channel: { id: 'C0EXAMPLE9', is_archived: true } }));
+      const api = await slackUserApiFor('ag-example');
+
+      expect(await api.conversationInfo('C0EXAMPLE9')).toEqual({
+        ok: true,
+        conversation: { id: 'C0EXAMPLE9', isPrivate: false, isArchived: true },
+      });
+    });
+
+    it.each([
+      ['an error', { ok: false, error: 'channel_not_found' }, 'channel_not_found'],
+      ['an ok answer with no channel id', { ok: true, channel: { is_private: true } }, 'no_answer'],
+    ])('reports a failure for %s, never a channel', async (_name, answer, error) => {
+      fetchMock.mockResolvedValueOnce(json(answer));
+      const api = await slackUserApiFor('ag-example');
+
+      expect(await api.conversationInfo('C0EXAMPLE9')).toEqual({ ok: false, error });
+    });
+  });
+
+  describe('conversationMembers', () => {
+    const page = (members: unknown[], nextCursor?: string) =>
+      json({
+        ok: true,
+        members,
+        ...(nextCursor === undefined ? {} : { response_metadata: { next_cursor: nextCursor } }),
+      });
+    const forms = () =>
+      fetchMock.mock.calls.map(([, init]) => Object.fromEntries(new URLSearchParams((init as Init).body as string)));
+
+    it('follows next_cursor across pages and returns every member id', async () => {
+      fetchMock
+        .mockResolvedValueOnce(page(['U0EXAMPLE1', 'U0EXAMPLE2'], 'cur-2'))
+        .mockResolvedValueOnce(page(['U0EXAMPLE3', 42, null], ''));
+      const api = await slackUserApiFor('ag-example');
+
+      expect(await api.conversationMembers('C0EXAMPLE9')).toEqual({
+        ok: true,
+        members: ['U0EXAMPLE1', 'U0EXAMPLE2', 'U0EXAMPLE3'],
+      });
+      expect(call(0)[0]).toBe('https://slack.com/api/conversations.members');
+      expect(forms()).toEqual([
+        { channel: 'C0EXAMPLE9', limit: '200' },
+        { channel: 'C0EXAMPLE9', limit: '200', cursor: 'cur-2' },
+      ]);
+    });
+
+    it('stops at a page with no response_metadata', async () => {
+      fetchMock.mockResolvedValueOnce(page(['U0EXAMPLE1']));
+      const api = await slackUserApiFor('ag-example');
+
+      expect(await api.conversationMembers('C0EXAMPLE9')).toEqual({ ok: true, members: ['U0EXAMPLE1'] });
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+    });
+
+    it('reports a failed page as a failure, not as the members read so far', async () => {
+      fetchMock
+        .mockResolvedValueOnce(page(['U0EXAMPLE1'], 'cur-2'))
+        .mockResolvedValueOnce(json({ ok: false, error: 'missing_scope' }));
+      const api = await slackUserApiFor('ag-example');
+
+      expect(await api.conversationMembers('C0EXAMPLE9')).toEqual({ ok: false, error: 'missing_scope' });
+    });
+
+    it('refuses, on the host, a channel still paging after ten pages', async () => {
+      fetchMock.mockImplementation(async () => page(['U0EXAMPLE1'], 'more'));
+      const api = await slackUserApiFor('ag-example');
+
+      expect(await api.conversationMembers('C0EXAMPLE9')).toEqual({
+        ok: false,
+        error: 'too_many_members',
+        local: true,
+      });
+      expect(fetchMock).toHaveBeenCalledTimes(10);
+    });
   });
 
   describe('shareFiles', () => {

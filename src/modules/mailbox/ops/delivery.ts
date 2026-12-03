@@ -75,8 +75,25 @@ export function markDeliveryFailed(db: Database.Database, messageOutId: string, 
      ON CONFLICT(message_out_id) DO UPDATE SET
        status = 'failed',
        error = excluded.error,
+       gate_receipt = NULL,
        delivered_at = excluded.delivered_at`,
   ).run(messageOutId, errorMessage ?? null, new Date().toISOString());
+}
+
+/**
+ * Approves a gate. `receipt` names the exact request the card was rendered from; the waiting hook releases only when
+ * it matches the request it filed, so null (a card posted before receipts existed) releases nothing on a current hook.
+ */
+export function markGateApproved(db: Database.Database, messageOutId: string, receipt: string | null): void {
+  db.prepare(
+    `INSERT INTO delivered (message_out_id, platform_message_id, status, gate_receipt, delivered_at)
+     VALUES (?, NULL, 'delivered', ?, ?)
+     ON CONFLICT(message_out_id) DO UPDATE SET
+       status = 'delivered',
+       error = NULL,
+       gate_receipt = excluded.gate_receipt,
+       delivered_at = excluded.delivered_at`,
+  ).run(messageOutId, receipt, new Date().toISOString());
 }
 
 /** Mark an existing delivered lifecycle row as terminal without changing its delivery identity. */

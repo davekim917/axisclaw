@@ -36,6 +36,7 @@
  */
 import type { AgentDestination } from '../../../types.js';
 import { getDb } from '../../../db/connection.js';
+import { assertOwnerOnlyDestination } from '../../../owner-only.js';
 import { deletePoliciesTouching, removeMessagePolicy } from './agent-message-policies.js';
 
 /**
@@ -45,6 +46,7 @@ import { deletePoliciesTouching, removeMessagePolicy } from './agent-message-pol
  * container's inbound.db. See the top-of-file invariant.
  */
 export async function createDestination(row: AgentDestination): Promise<void> {
+  await assertOwnerOnlyDestination(row.agent_group_id, row.target_type, row.target_id);
   await getDb().run(
     `INSERT INTO agent_destinations (agent_group_id, local_name, target_type, target_id, created_at)
        VALUES (@agent_group_id, @local_name, @target_type, @target_id, @created_at)`,

@@ -34,9 +34,9 @@ vi.mock('child_process', () => ({
 type ExecFileCallback = (err: Error | null, stdout: string, stderr: string) => void;
 
 /** The next `execFile` call answers `stdout`, or fails with `err`. */
-function execFileAnswers(answer: { stdout?: string; err?: Error }): void {
+function execFileAnswers(answer: { stdout?: string; stderr?: string; err?: Error }): void {
   mockExecFile.mockImplementationOnce((_bin: string, _args: string[], _opts: unknown, cb: ExecFileCallback) => {
-    queueMicrotask(() => cb(answer.err ?? null, answer.stdout ?? '', ''));
+    queueMicrotask(() => cb(answer.err ?? null, answer.stdout ?? '', answer.stderr ?? ''));
   });
 }
 
@@ -48,7 +48,9 @@ import {
   cleanupOrphans,
   cleanupOrphansStrict,
   listInstallContainersWithScope,
+  inspectContainerMounts,
   killContainerHard,
+  runRuntime,
   runtimeShowsRunning,
   RUNTIME_QUERY_TIMEOUT_MS,
   RUNTIME_STOP_TIMEOUT_MS,
@@ -229,6 +231,94 @@ describe('cleanupOrphansStrict', () => {
     mockExecSync.mockReturnValueOnce('nanoclaw-a-1\n').mockReturnValueOnce('').mockReturnValueOnce('nanoclaw-a-1\n');
 
     expect(() => cleanupOrphansStrict()).toThrow(/still running/);
+  });
+});
+
+/** The next `execFile` runs a real child, with the options it was given, that prints about 1.5 MiB of inspect JSON. */
+async function nextCallPrintsAgentInspect(): Promise<void> {
+  const { execFile } = await vi.importActual<typeof import('child_process')>('child_process');
+  // Twenty containers of three hundred mounts each, as agent containers carry.
+  const print =
+    "const m = { Type: 'bind', Source: '/host/' + 'x'.repeat(200), Destination: '/d' };" +
+    "process.stdout.write(JSON.stringify(Array.from({ length: 20 }, (_, i) => ({ Name: '/nc-' + i, Mounts: Array(300).fill(m) }))));";
+  mockExecFile.mockImplementationOnce((_bin: string, _args: string[], opts: object, cb: ExecFileCallback) =>
+    execFile(process.execPath, ['-e', print], { ...opts, env: {} }, cb),
+  );
+}
+
+describe('inspectContainerMounts', () => {
+  it("reads each container's structured mount records by name", async () => {
+    execFileAnswers({
+      stdout: JSON.stringify([
+        { Name: '/nc-a', Mounts: [{ Type: 'bind', Source: '/host/a,b', Destination: '/workspace' }] },
+        { Name: '/nc-b' },
+      ]),
+    });
+    const mounts = await inspectContainerMounts(['nc-a', 'nc-b']);
+    expect([...mounts.entries()]).toEqual([
+      ['nc-a', [{ type: 'bind', source: '/host/a,b', destination: '/workspace' }]],
+    ]);
+    const [, args] = mockExecFile.mock.calls[0] as [string, string[]];
+    expect(args).toEqual(['inspect', 'nc-a', 'nc-b']);
+  });
+
+  it("reads an inspect that prints more than a child process may by Node's default", async () => {
+    await nextCallPrintsAgentInspect();
+    const mounts = await inspectContainerMounts(Array.from({ length: 20 }, (_, i) => `nc-${i}`));
+    expect(mounts.size).toBe(20);
+    expect(mounts.get('nc-19')).toHaveLength(300);
+  });
+
+  it("leaves every other runtime call at Node's default output limit", async () => {
+    await nextCallPrintsAgentInspect();
+    await expect(runRuntime(['inspect', 'nc-0'], 10_000)).rejects.toMatchObject({
+      code: 'ERR_CHILD_PROCESS_STDIO_MAXBUFFER',
+    });
+  });
+
+  const exit = (code: number) => Object.assign(new Error('Command failed: docker inspect'), { code });
+  const FOUND = JSON.stringify([
+    { Name: '/nc-a', Mounts: [{ Type: 'bind', Source: '/host/a', Destination: '/workspace' }] },
+  ]);
+
+  it.each([
+    ['error: no such object: nc-gone\n', FOUND, ['nc-a']],
+    ['Error: No such object: nc-gone\n', FOUND, ['nc-a']],
+    ['Error: No such container: nc-gone\n', FOUND, ['nc-a']],
+    ['error: no such object: nc-a\nerror: no such object: nc-gone\n', '[]\n', []],
+  ])('leaves out a container that exited before the inspect and keeps the rest: %j', async (stderr, stdout, found) => {
+    execFileAnswers({ err: exit(1), stdout, stderr });
+    const mounts = await inspectContainerMounts(['nc-a', 'nc-gone']);
+    expect([...mounts.keys()]).toEqual(found);
+  });
+
+  it.each([
+    ['the daemon is down', exit(1), '[]\n', 'Cannot connect to the Docker daemon at unix:///var/run/docker.sock.\n'],
+    ['a missing name beside another failure', exit(1), FOUND, 'error: no such object: nc-gone\nerror: i/o timeout\n'],
+    ['a missing name nobody asked for', exit(1), FOUND, 'error: no such object: nc-other\n'],
+    ['no reason given', exit(1), FOUND, ''],
+    [
+      'no reason given though every record was printed',
+      exit(1),
+      JSON.stringify([
+        { Name: '/nc-a', Mounts: [] },
+        { Name: '/nc-gone', Mounts: [] },
+      ]),
+      '\n',
+    ],
+    ['a name neither found nor reported missing', exit(1), '[]', 'error: no such object: nc-gone\n'],
+    ['another exit code', exit(125), FOUND, 'error: no such object: nc-gone\n'],
+    ['unparseable output', exit(1), '[{"Name":', 'error: no such object: nc-gone\n'],
+    ['output that is not a list', exit(1), '{}', 'error: no such object: nc-gone\n'],
+    [
+      'a timeout',
+      Object.assign(new Error('killed'), { killed: true, code: null }),
+      FOUND,
+      'error: no such object: nc-gone\n',
+    ],
+  ])('rejects when the read itself failed: %s', async (_name, err, stdout, stderr) => {
+    execFileAnswers({ err, stdout, stderr });
+    await expect(inspectContainerMounts(['nc-a', 'nc-gone'])).rejects.toThrow('runtime inspect failed');
   });
 });
 

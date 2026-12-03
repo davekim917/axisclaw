@@ -8,6 +8,7 @@ import {
   type OpenCodeRuntimeHandle,
 } from './opencode.js';
 import type { ProviderEvent } from './types.js';
+import { memoryContextForSessionStart } from '../memory/session-hook.js';
 import { closeSessionDb, initTestSessionDb } from '../modules/mailbox/testing.js';
 
 // The empty-turn fallback reads session state through the outbound session DB
@@ -28,8 +29,10 @@ type Ev = { type: string; properties: Record<string, unknown> };
  * session received.
  */
 function makeRuntime(script: Ev[][], sessionIds: string[]) {
-  const prompts: Array<{ sessionId: string; parts: unknown[] }> = [];
+  const prompts: Array<{ sessionId: string; parts: unknown[]; bodyKeys: string[]; model?: unknown }> = [];
+  const turns: Array<{ model?: string; effort?: string; systemInstructions?: string }> = [];
   const created: string[] = [];
+  const permissionReplies: unknown[] = [];
   let turnIndex = 0;
   let nextSession = 0;
 
@@ -54,11 +57,17 @@ function makeRuntime(script: Ev[][], sessionIds: string[]) {
           return { data: { id } };
         },
         async promptAsync(params) {
-          prompts.push({ sessionId: params.path.id, parts: params.body.parts });
+          prompts.push({
+            sessionId: params.path.id,
+            parts: params.body.parts,
+            bodyKeys: Object.keys(params.body),
+            model: params.body.model,
+          });
           return {};
         },
       },
-      async postSessionIdPermissionsPermissionId() {
+      async postSessionIdPermissionsPermissionId(params) {
+        permissionReplies.push(params);
         return {};
       },
     },
@@ -75,8 +84,13 @@ function makeRuntime(script: Ev[][], sessionIds: string[]) {
     },
   };
 
-  const deps: OpenCodeRuntimeDeps = { getRuntime: async () => runtime };
-  return { deps, prompts, created };
+  const deps: OpenCodeRuntimeDeps = {
+    getRuntime: async (_options, _cwd, turn) => {
+      turns.push(turn);
+      return runtime;
+    },
+  };
+  return { deps, prompts, turns, created, permissionReplies };
 }
 
 function idle(sessionID: string): Ev {
@@ -156,9 +170,9 @@ describe('isEmptyOpenCodeResume', () => {
 });
 
 describe('OpenCodeProvider — empty-resume recovery', () => {
-  it('puts resolved provider, model, and effort ahead of an agent identity instruction', async () => {
+  it('passes resolved provider, model, and effort via turn systemInstructions alongside agent identity instructions', async () => {
     const sessionId = 'sess-runtime';
-    const { deps, prompts } = makeRuntime(
+    const { deps, prompts, turns } = makeRuntime(
       [[assistantEnvelope(sessionId, 'm1'), textPart(sessionId, 'm1', 'p1', 'done'), idle(sessionId)]],
       [sessionId],
     );
@@ -173,9 +187,32 @@ describe('OpenCodeProvider — empty-resume recovery', () => {
     await drainUntilResult(query.events);
 
     const promptText = (prompts.at(0)?.parts[0] as { text?: string } | undefined)?.text;
-    expect(promptText).toContain('You are the agent.');
-    expect(promptText).toContain('provider "opencode", model "opencode-go/test-model", and reasoning effort "medium"');
+    const systemText = turns.at(0)?.systemInstructions ?? '';
+    expect(promptText).toBe('hello');
+    expect(prompts.at(0)?.bodyKeys).not.toContain('system');
+    expect(systemText).toContain('You are the agent.');
+    expect(systemText).toContain('provider "opencode", model "opencode-go/test-model", and reasoning effort "medium"');
     query.abort();
+  });
+
+  it('sends a per-turn registry alias to the server as the slug it names', async () => {
+    process.env.NANOCLAW_OPENCODE_MODEL_ALIASES = JSON.stringify({ savant: 'subq/subq-savant-latest' });
+    try {
+      const sessionId = 'sess-alias';
+      const { deps, prompts, turns } = makeRuntime(
+        [[assistantEnvelope(sessionId, 'm1'), textPart(sessionId, 'm1', 'p1', 'done'), idle(sessionId)]],
+        [sessionId],
+      );
+
+      const query = newProvider(deps).query({ prompt: 'hello', cwd: '/workspace/agent', model: 'Savant' });
+      await drainUntilResult(query.events);
+
+      expect(turns.at(0)?.model).toBe('subq/subq-savant-latest');
+      expect(prompts.at(0)?.model).toEqual({ providerID: 'subq', modelID: 'subq-savant-latest' });
+      query.abort();
+    } finally {
+      delete process.env.NANOCLAW_OPENCODE_MODEL_ALIASES;
+    }
   });
 
   it('test_oc_resume_raises_stale_session: a silent resume raises rather than replaying inline', async () => {
@@ -330,5 +367,269 @@ describe('OpenCodeProvider — empty-resume recovery', () => {
     const err = await drainExpectingThrow(query.events);
     expect(err.message).toContain(EMPTY_RESUME_ERROR);
     query.abort();
+  });
+});
+
+describe('OpenCodeProvider — local-process crash classification', () => {
+  it('does not treat a session.error carrying the stream-end text as a dropped stream', async () => {
+    const sessionId = 'sess-error';
+    const { deps } = makeRuntime(
+      [
+        [
+          assistantEnvelope(sessionId, 'm1'),
+          {
+            type: 'session.error',
+            properties: {
+              sessionID: sessionId,
+              error: { data: { message: 'OpenCode SSE stream ended unexpectedly' } },
+            },
+          },
+        ],
+      ],
+      [sessionId],
+    );
+    const provider = newProvider(deps);
+    const err = await drainExpectingThrow(
+      provider.query({ prompt: 'hello', cwd: '/workspace/agent' }).events as AsyncGenerator<ProviderEvent>,
+    );
+    expect(err.message).toBe('OpenCode SSE stream ended unexpectedly');
+    expect(provider.isLocalProcessCrash(err)).toBe(false);
+  });
+});
+
+describe('OpenCodeProvider — permission replies', () => {
+  it('answers a permission request once, even when it arrives under both event names', async () => {
+    const sessionId = 'sess-permission';
+    const asked = { id: 'per_1', sessionID: sessionId, permission: 'bash', patterns: ['echo hi'] };
+    const { deps, permissionReplies } = makeRuntime(
+      [
+        [
+          { type: 'permission.asked', properties: asked },
+          { type: 'permission.updated', properties: asked },
+          assistantEnvelope(sessionId, 'm1'),
+          textPart(sessionId, 'm1', 'p1', 'done'),
+          idle(sessionId),
+        ],
+      ],
+      [sessionId],
+    );
+    const query = newProvider(deps).query({ prompt: 'hello', cwd: '/workspace/agent' });
+    await drainUntilResult(query.events as AsyncGenerator<ProviderEvent>);
+    query.end();
+    expect(permissionReplies).toEqual([{ path: { id: sessionId, permissionID: 'per_1' }, body: { response: 'once' } }]);
+  });
+});
+
+describe('OpenCodeProvider — plugin-backed system instruction layer without user-part duplication', () => {
+  const memoryStartup = memoryContextForSessionStart('startup');
+
+  it('keeps user parts raw on fresh and push() turns and supplies current instructions, Active Runtime, and memory guidance to the server runtime without body.system', async () => {
+    const sessionId = 'sess-fresh-push';
+    const { deps, prompts, turns } = makeRuntime(
+      [
+        [assistantEnvelope(sessionId, 'm1'), textPart(sessionId, 'm1', 'p1', 'first reply'), idle(sessionId)],
+        [assistantEnvelope(sessionId, 'm2'), textPart(sessionId, 'm2', 'p2', 'second reply'), idle(sessionId)],
+      ],
+      [sessionId],
+    );
+
+    const query = newProvider(deps).query({
+      prompt: 'turn one',
+      cwd: '/workspace/agent',
+      model: 'opencode-go/test-model',
+      effort: 'medium',
+      systemContext: { instructions: 'UNIQUE_AGENT_INSTRUCTIONS' },
+    });
+    const iter = query.events[Symbol.asyncIterator]();
+    const waitResult = async (): Promise<void> => {
+      for (;;) {
+        const { value, done } = await iter.next();
+        if (done) throw new Error('query stream ended before result');
+        if (value.type === 'result') return;
+      }
+    };
+    await waitResult();
+    query.push('turn two');
+    await waitResult();
+    query.abort();
+
+    expect(turns).toHaveLength(1);
+    const systemText = turns[0]?.systemInstructions ?? '';
+    expect(systemText).toContain('UNIQUE_AGENT_INSTRUCTIONS');
+    expect(systemText).toContain('## Active Runtime');
+    expect(systemText).toContain('provider "opencode", model "opencode-go/test-model", and reasoning effort "medium"');
+    if (memoryStartup) expect(systemText).toContain(memoryStartup);
+
+    expect(prompts).toHaveLength(2);
+    for (const [idx, expectedPrompt] of ['turn one', 'turn two'].entries()) {
+      const partText = (prompts[idx]?.parts[0] as { text?: string } | undefined)?.text ?? '';
+      expect(partText).toBe(expectedPrompt);
+      expect(partText).not.toContain('UNIQUE_AGENT_INSTRUCTIONS');
+      expect(partText).not.toContain('## Active Runtime');
+      expect(prompts[idx]?.bodyKeys).not.toContain('system');
+    }
+  });
+
+  it('passes updated channel rules and Active Runtime to the server runtime on a resumed turn after container respawn while keeping user parts raw', async () => {
+    const sessionId = 'sess-resumed-respawn';
+    const { deps, prompts, turns, created } = makeRuntime(
+      [
+        [assistantEnvelope(sessionId, 'm1'), textPart(sessionId, 'm1', 'p1', 'turn 1'), idle(sessionId)],
+        [assistantEnvelope(sessionId, 'm2'), textPart(sessionId, 'm2', 'p2', 'turn 2'), idle(sessionId)],
+      ],
+      [sessionId],
+    );
+
+    const provider1 = newProvider(deps);
+    const q1 = provider1.query({
+      prompt: 'first',
+      cwd: '/workspace/agent',
+      model: 'opencode-go/model-a',
+      effort: 'medium',
+      systemContext: { instructions: 'CHANNEL_RULES_V1' },
+    });
+    await drainUntilResult(q1.events);
+    q1.abort();
+
+    // Simulate a respawned container resuming the existing OpenCode session with new channel rules, model, and effort.
+    const provider2 = newProvider(deps);
+    const q2 = provider2.query({
+      prompt: 'after respawn',
+      continuation: sessionId,
+      cwd: '/workspace/agent',
+      model: 'opencode-go/model-b',
+      effort: 'high',
+      systemContext: { instructions: 'CHANNEL_RULES_V2' },
+    });
+    await drainUntilResult(q2.events);
+    q2.abort();
+
+    expect(created).toEqual([sessionId]);
+    expect(prompts).toHaveLength(2);
+    expect(turns).toHaveLength(2);
+    const p2Text = (prompts[1]?.parts[0] as { text?: string } | undefined)?.text ?? '';
+    const p2System = turns[1]?.systemInstructions ?? '';
+    expect(p2Text).toBe('after respawn');
+    expect(p2Text).not.toContain('CHANNEL_RULES_V2');
+    expect(p2Text).not.toContain('## Active Runtime');
+    expect(prompts[1]?.bodyKeys).not.toContain('system');
+    expect(p2System).toContain('CHANNEL_RULES_V2');
+    expect(p2System).not.toContain('CHANNEL_RULES_V1');
+    expect(p2System).toContain('provider "opencode", model "opencode-go/model-b", and reasoning effort "high"');
+    if (memoryStartup) expect(p2System).toContain(memoryStartup);
+  });
+
+  it('replays raw prompt parts with current turn systemInstructions on a fresh-session retry after an empty resume', async () => {
+    const dead = 'sess-dead';
+    const fresh = 'sess-fresh-after-dead';
+    const { deps, prompts, turns, created } = makeRuntime(
+      [
+        [assistantEnvelope(dead, 'm1'), idle(dead)],
+        [assistantEnvelope(fresh, 'm2'), textPart(fresh, 'm2', 'p2', 'recovered'), idle(fresh)],
+      ],
+      [fresh],
+    );
+
+    const provider = newProvider(deps);
+    const resumedQuery = provider.query({
+      prompt: 'hello',
+      continuation: dead,
+      cwd: '/workspace/agent',
+      systemContext: { instructions: 'UNIQUE_AGENT_INSTRUCTIONS' },
+    });
+    const err = await drainExpectingThrow(resumedQuery.events);
+    expect(err.message).toContain(EMPTY_RESUME_ERROR);
+    resumedQuery.abort();
+
+    const freshQuery = provider.query({
+      prompt: 'hello with recap',
+      continuation: undefined,
+      cwd: '/workspace/agent',
+      systemContext: { instructions: 'UNIQUE_AGENT_INSTRUCTIONS' },
+    });
+    await drainUntilResult(freshQuery.events);
+    freshQuery.abort();
+
+    expect(created).toEqual([fresh]);
+    expect(prompts).toHaveLength(2);
+    expect((prompts[0]?.parts[0] as { text?: string } | undefined)?.text).toBe('hello');
+    expect(prompts[0]?.bodyKeys).not.toContain('system');
+    expect(turns[0]?.systemInstructions).toContain('UNIQUE_AGENT_INSTRUCTIONS');
+    expect((prompts[1]?.parts[0] as { text?: string } | undefined)?.text).toBe('hello with recap');
+    expect(prompts[1]?.bodyKeys).not.toContain('system');
+    expect(turns[1]?.systemInstructions).toContain('UNIQUE_AGENT_INSTRUCTIONS');
+    expect(turns[1]?.systemInstructions).toContain('## Active Runtime');
+  });
+
+  it('does not yield init when promptAsync fails, and sends raw parts with runtime systemInstructions on retry', async () => {
+    const prompts: Array<{ sessionId: string; parts: unknown[]; bodyKeys: string[] }> = [];
+    const turns: Array<{ systemInstructions?: string }> = [];
+    let attempt = 0;
+    async function* stream(): AsyncGenerator<Ev, void, void> {
+      yield assistantEnvelope('sess-ok', 'm1');
+      yield textPart('sess-ok', 'm1', 'p1', 'ok');
+      yield idle('sess-ok');
+      await new Promise(() => {});
+    }
+    const runtime: OpenCodeRuntimeHandle = {
+      client: {
+        session: {
+          async create() {
+            attempt += 1;
+            return { data: { id: attempt === 1 ? 'sess-aborted' : 'sess-ok' } };
+          },
+          async promptAsync(params) {
+            prompts.push({ sessionId: params.path.id, parts: params.body.parts, bodyKeys: Object.keys(params.body) });
+            if (attempt === 1) return { error: { message: 'connection dropped before prompt accepted' } };
+            return {};
+          },
+        },
+        async postSessionIdPermissionsPermissionId() {
+          return {};
+        },
+      },
+      stream: stream() as OpenCodeRuntimeHandle['stream'],
+      questionClient: {
+        question: {
+          async reply() {
+            return { data: true };
+          },
+          async list() {
+            return { data: [] };
+          },
+        },
+      },
+    };
+    const provider = newProvider({
+      getRuntime: async (_options, _cwd, turn) => {
+        turns.push(turn);
+        return runtime;
+      },
+    });
+    const seenBeforeFail: ProviderEvent[] = [];
+    const failedQuery = provider.query({
+      prompt: 'first attempt',
+      cwd: '/workspace/agent',
+      systemContext: { instructions: 'UNIQUE_AGENT_INSTRUCTIONS' },
+    });
+    await expect(
+      (async () => {
+        for await (const ev of failedQuery.events) seenBeforeFail.push(ev);
+      })(),
+    ).rejects.toThrow(/connection dropped/);
+    expect(seenBeforeFail.filter((e) => e.type === 'init')).toEqual([]);
+    failedQuery.abort();
+
+    const retryQuery = provider.query({
+      prompt: 'second attempt',
+      cwd: '/workspace/agent',
+      systemContext: { instructions: 'UNIQUE_AGENT_INSTRUCTIONS' },
+    });
+    const retryEvents = await drainUntilResult(retryQuery.events);
+    expect(retryEvents.find((e) => e.type === 'init')).toEqual({ type: 'init', continuation: 'sess-ok' });
+    expect((prompts[1]?.parts[0] as { text?: string } | undefined)?.text).toBe('second attempt');
+    expect(prompts[1]?.bodyKeys).not.toContain('system');
+    expect(turns[1]?.systemInstructions).toContain('UNIQUE_AGENT_INSTRUCTIONS');
+    retryQuery.abort();
   });
 });

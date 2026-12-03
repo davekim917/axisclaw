@@ -1,14 +1,14 @@
 /**
  * Host-side container config for the `codex` provider. Each session gets a private ~/.codex; host coupling is
- * CREDENTIAL-ONLY. auth.json comes from `~/.codex-<folder>/` when present, else `~/.codex/`. config.toml is GENERATED:
+ * CREDENTIAL-ONLY. auth.json links to the primary container login, linked and mounted by the spawn's admission. config.toml is GENERATED:
  * the host's own carries host-personal state (trust table, TUI and hook state) that is meaningless or leaky in a
  * container. agents/ comes only from the group-owned `groups/<folder>/.codex/agents/`, with deliberately NO fallback
  * to a host `~/.codex*` dir.
  */
 import fs from 'fs';
-import os from 'os';
 import path from 'path';
 
+import { unlinkCodexLogin } from '../codex-accounts.js';
 import {
   assertRealDirectory,
   removeUntrustedPathEntry,
@@ -16,7 +16,6 @@ import {
   replaceUntrustedFile,
   resolveContainedRealDirectory,
 } from '../fs-safety.js';
-import { assertValidGroupFolder } from '../group-folder.js';
 import { registerProviderContainerConfig, type VolumeMount } from './provider-container-registry.js';
 
 export const CODEX_CHANNEL_DEFAULT_ENV = {
@@ -24,14 +23,8 @@ export const CODEX_CHANNEL_DEFAULT_ENV = {
   effort: 'NANOCLAW_CODEX_EFFORT_OVERRIDE',
 } as const;
 
-function resolveCodexSourceDir(agentGroupFolder: string | undefined, agentGroupId: string, hostHome: string): string {
-  const scopedFolder = agentGroupFolder || agentGroupId;
-  // folder/id reaches path.join, so traversal is rejected before the scoped path is formed.
-  assertValidGroupFolder(scopedFolder);
-  const scoped = path.join(hostHome, `.codex-${scopedFolder}`);
-  if (fs.existsSync(path.join(scoped, 'auth.json'))) return scoped;
-  return path.join(hostHome, '.codex');
-}
+const CODEX_MODEL_CONTEXT_WINDOW = 600_000;
+const CODEX_MODEL_AUTO_COMPACT_TOKEN_LIMIT = 540_000;
 
 const CONTAINER_TRUSTED_PROJECTS = ['/workspace/agent', '/workspace/workgroup', '/workspace/worktrees', '/tmp'];
 
@@ -47,8 +40,8 @@ export function buildContainerCodexConfig(): string {
     'sandbox_mode = "workspace-write"',
     'approval_policy = "on-request"',
     'approvals_reviewer = "auto_review"',
-    'model_context_window = 800000',
-    'model_auto_compact_token_limit = 720000',
+    `model_context_window = ${CODEX_MODEL_CONTEXT_WINDOW}`,
+    `model_auto_compact_token_limit = ${CODEX_MODEL_AUTO_COMPACT_TOKEN_LIMIT}`,
     'model_reasoning_effort = "high"',
     '',
     '[features]',
@@ -70,61 +63,66 @@ export function buildContainerCodexConfig(): string {
   ].join('\n');
 }
 
-registerProviderContainerConfig('codex', (ctx) => {
-  const codexDir = path.join(ctx.sessionDir, 'codex');
-  fs.mkdirSync(codexDir, { recursive: true });
-  assertRealDirectory(codexDir);
-  // Rebuilt on every spawn so an unchanged plugin version cannot leave stale bytes in a long-lived session dir.
-  removeUntrustedPathEntry(codexDir, 'plugins');
-  // The top-level `.tmp`, not `.tmp/marketplaces`: `.tmp` was container-writable and could redirect host cleanup
-  // through a planted intermediate symlink.
-  removeUntrustedPathEntry(codexDir, '.tmp');
-  // The guard chain is the image's /etc/codex layer, so the home carries no hooks.json of its own.
-  removeUntrustedPathEntry(codexDir, 'hooks.json');
-  const mounts: VolumeMount[] = [{ hostPath: codexDir, containerPath: '/home/node/.codex', readonly: false }];
+/** Codex rebuilds its remote plugin catalog when it next lists remote plugins, so no copy outlives a spawn. */
+export function removeCodexRemoteCatalog(codexHome: string): void {
+  const cache = path.join(codexHome, 'cache');
+  // A `cache` that is a planted link is left in place: removing beneath it would follow the link.
+  if (fs.lstatSync(cache, { throwIfNoEntry: false })?.isDirectory()) {
+    removeUntrustedPathEntry(cache, 'remote_plugin_catalog');
+  }
+}
 
-  const hostHome = ctx.hostEnv.HOME || os.homedir();
-  let authContents: Buffer | null = null;
-  if (hostHome) {
-    const sourceDir = resolveCodexSourceDir(ctx.agentGroupFolder, ctx.agentGroupId, hostHome);
-    const hostAuth = path.join(sourceDir, 'auth.json');
-    if (fs.existsSync(hostAuth)) {
-      authContents = fs.readFileSync(hostAuth);
+registerProviderContainerConfig(
+  'codex',
+  (ctx) => {
+    const codexDir = path.join(ctx.sessionDir, 'codex');
+    fs.mkdirSync(codexDir, { recursive: true });
+    assertRealDirectory(codexDir);
+    // Rebuilt on every spawn so an unchanged plugin version cannot leave stale bytes in a long-lived session dir.
+    removeUntrustedPathEntry(codexDir, 'plugins');
+    removeCodexRemoteCatalog(codexDir);
+    // The top-level `.tmp`, not `.tmp/marketplaces`: `.tmp` was container-writable and could redirect host cleanup
+    // through a planted intermediate symlink.
+    removeUntrustedPathEntry(codexDir, '.tmp');
+    // The guard chain is the image's /etc/codex layer, so the home carries no hooks.json of its own.
+    removeUntrustedPathEntry(codexDir, 'hooks.json');
+    const mounts: VolumeMount[] = [{ hostPath: codexDir, containerPath: '/home/node/.codex', readonly: false }];
+
+    const configContents = buildContainerCodexConfig();
+
+    // Mounted RO so the container cannot mutate role definitions and host re-syncs stay live. Deliberately no fallback
+    // to `~/.codex*`: host CLI config must never shape a container agent.
+    const groupAgents = path.join(ctx.groupDir, '.codex', 'agents');
+    const groupAgentsEntry = fs.lstatSync(groupAgents, { throwIfNoEntry: false });
+    const agentsDir = groupAgentsEntry ? resolveContainedRealDirectory(ctx.groupDir, '.codex', 'agents') : null;
+
+    // Every generated entry may have been replaced while the prior container owned this RW mount, so each is recreated
+    // without following prior symlinks.
+    // The login links are made at admission, under the login's lease, once it is known which login this spawn gets.
+    unlinkCodexLogin(codexDir);
+    replaceUntrustedFile(codexDir, 'config.toml', configContents);
+    removeUntrustedPathEntry(codexDir, 'agents');
+    if (agentsDir) {
+      replaceUntrustedDirectory(codexDir, 'agents');
+      mounts.push({
+        hostPath: agentsDir,
+        containerPath: '/home/node/.codex/agents',
+        readonly: true,
+        // groupDir is agent-writable: the runner's just-before-Docker realpath check aborts a post-validation swap.
+        overlayAllowedRoots: [fs.realpathSync(ctx.groupDir)],
+      });
     }
-  }
-  const configContents = buildContainerCodexConfig();
 
-  // Mounted RO so the container cannot mutate role definitions and host re-syncs stay live. Deliberately no fallback
-  // to `~/.codex*`: host CLI config must never shape a container agent.
-  const groupAgents = path.join(ctx.groupDir, '.codex', 'agents');
-  const groupAgentsEntry = fs.lstatSync(groupAgents, { throwIfNoEntry: false });
-  const agentsDir = groupAgentsEntry ? resolveContainedRealDirectory(ctx.groupDir, '.codex', 'agents') : null;
+    const env: Record<string, string> = {};
+    for (const key of ['OPENAI_API_KEY', 'CODEX_MODEL', 'OPENAI_BASE_URL'] as const) {
+      const value = ctx.hostEnv[key];
+      if (value) env[key] = value;
+    }
 
-  // Every generated entry may have been replaced while the prior container owned this RW mount, so each is recreated
-  // without following prior symlinks.
-  if (authContents) replaceUntrustedFile(codexDir, 'auth.json', authContents);
-  else removeUntrustedPathEntry(codexDir, 'auth.json');
-  replaceUntrustedFile(codexDir, 'config.toml', configContents);
-  removeUntrustedPathEntry(codexDir, 'agents');
-  if (agentsDir) {
-    replaceUntrustedDirectory(codexDir, 'agents');
-    mounts.push({
-      hostPath: agentsDir,
-      containerPath: '/home/node/.codex/agents',
-      readonly: true,
-      // groupDir is agent-writable: the runner's just-before-Docker realpath check aborts a post-validation swap.
-      overlayAllowedRoots: [fs.realpathSync(ctx.groupDir)],
-    });
-  }
-
-  const env: Record<string, string> = {};
-  for (const key of ['OPENAI_API_KEY', 'CODEX_MODEL', 'OPENAI_BASE_URL'] as const) {
-    const value = ctx.hostEnv[key];
-    if (value) env[key] = value;
-  }
-
-  return {
-    mounts,
-    env,
-  };
-});
+    return {
+      mounts,
+      env,
+    };
+  },
+  { channelDefaultEnv: CODEX_CHANNEL_DEFAULT_ENV },
+);

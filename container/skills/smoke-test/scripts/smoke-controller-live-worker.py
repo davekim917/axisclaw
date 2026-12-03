@@ -549,9 +549,9 @@ def alarm_queue():
 # -- the claim renewer's liveness (#1031) -------------------------------------------
 # A claimed run survives an owner step longer than the gate's 900 s lease only
 # because smoke-controller-renew.sh, its own scheduled series, keeps stamping
-# `progress` for it. Nothing verified that series existed: it merged on 09-20
-# (#955), was not created until 09-22, and campaign pr2055 lost its lease
-# mid-step in between. The renewer now records every tick in
+# `progress` for it. Nothing verified that series existed: code that is merged
+# before its series is created leaves a gap in which a campaign loses its lease
+# mid-step. The renewer now records every tick in
 # <out>/renewer/heartbeat.json (smoke-controller-renew.sh, THE HEARTBEAT), and
 # this fire reads it before it may POLL -- the poll being what claims new
 # campaigns (pr_build_settled) and what re-mints a stale one.

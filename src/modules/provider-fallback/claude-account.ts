@@ -22,7 +22,7 @@ export async function handleClaudeAccountExhausted(content: Record<string, unkno
   const auth = resolveAnthropicAuth(
     containerConfig.credentialFolder ?? agentGroup.folder,
     process.env,
-    readEnvFileMatching(/^(CLAUDE_CODE_OAUTH_TOKEN|ANTHROPIC_API_KEY)(_|$)/),
+    readEnvFileMatching(/^CLAUDE_CODE_OAUTH_TOKEN(_|$)/),
   );
   const forwarded = claudeOauthSlots(auth).some((entry) => claudeTokenFingerprint(entry.value) === fingerprint);
   if (!forwarded) {

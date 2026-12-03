@@ -15,9 +15,25 @@ vi.mock('./config.js', async (importOriginal) => ({
   DATA_DIR: `${TEST_ROOT}/data`,
   GROUPS_DIR: `${TEST_ROOT}/groups`,
   MOUNT_ALLOWLIST_PATH: `${TEST_ROOT}/mount-allowlist.json`,
+  MERGE_AUTHORITY_PATH: `${TEST_ROOT}/nanoclaw-config/merge-authority.json`,
   WORKGROUP_SHARED_FS: false,
 }));
 
+const { centralLeaseFaults } = vi.hoisted(() => ({ centralLeaseFaults: new Set<string>() }));
+vi.mock('./db/central-lease.js', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('./db/central-lease.js')>();
+  return {
+    ...actual,
+    withCentralSync: ((fn: () => unknown, label?: string) =>
+      label !== undefined && centralLeaseFaults.has(label)
+        ? Promise.reject(new Error(`central lease unavailable for ${label}`))
+        : actual.withCentralSync(fn, label)) as typeof actual.withCentralSync,
+  };
+});
+
+vi.mock('./notify-owner.js', () => ({
+  notifyOwner: vi.fn(async () => ({ code: 0, message: 'sent' })),
+}));
 vi.mock('./log.js', () => ({
   setLogScrubber: vi.fn(),
   log: {
@@ -41,18 +57,36 @@ vi.mock('./db/messaging-groups.js', async (importOriginal) => {
   };
 });
 
-import { buildMounts } from './container-runner.js';
+import {
+  _setCodexPluginSnapshotDepsForTesting,
+  CODEX_PLUGIN_SNAPSHOT_BUILDER_ENTRY,
+  CODEX_PLUGIN_SNAPSHOT_CONTAINER_ROOT,
+  lookupCodexPluginSnapshot,
+  requestCodexPluginSnapshotRefresh,
+  type SnapshotBuildReport,
+} from './codex-plugin-snapshots.js';
+import { buildMounts, providerSpawnDefaultEnvArgs } from './container-runner.js';
 import { assertMountSourcesPinned } from './mount-source-gate.js';
 import { workgroupSharedDir } from './modules/workgroup/shared-dirs.js';
 import { log } from './log.js';
+import { notifyOwner } from './notify-owner.js';
+import {
+  _setCodexLoginMountersForTesting,
+  CodexLoginBusyError,
+  codexAccountRing,
+  withCodexLoginLease,
+} from './codex-accounts.js';
 import { getAgentMailbox } from './mailbox/index.js';
-import { sessionContextPath, sessionDir, writeSessionContext } from './session-manager.js';
+import { sessionContextPath, sessionDir, sessionHostStateDirFor, writeSessionContext } from './session-manager.js';
 import { inboundDbPath } from './mailbox/sqlite/paths.js';
+import { agyLoginFile, agyLoginFileFor } from './providers/agy-login.js';
 import { buildContainerCodexConfig } from './providers/codex.js';
 import { OPENCODE_STAGED_CONFIG_FILE, OPENCODE_XDG_ENV } from './providers/opencode.js';
 import { closeDb, createAgentGroup, getRawDb, initMigratedTestDb } from './db/index.js';
 import { ensureContainerConfig, updateContainerConfigScalars } from './db/container-configs.js';
 import { initGroupFilesystem } from './group-init.js';
+import { archiveProjectionPath, archiveProjectionStampPath } from './db/per-agent-projections.js';
+import { archiveMessage } from './message-archive.js';
 import { STANDING_INSTRUCTIONS_FILE, readGroupPersona } from './group-persona.js';
 import {
   getProviderContainerConfig,
@@ -133,6 +167,7 @@ async function providerContribution(
       groupDir: path.join(GROUPS_DIR, ag.folder),
       selectedSkills: [],
       hostEnv: { HOME: path.join(TEST_ROOT, 'home') },
+      workgroupId: 'wg-test',
       workgroupExcludePlugins: [],
     })) ?? {}
   );
@@ -147,6 +182,8 @@ async function providerContribution(
 let savedHome: string | undefined;
 
 beforeEach(async () => {
+  // The migration's drain check lists the runtime, which is not a test's to read.
+  _setCodexLoginMountersForTesting(async () => []);
   vi.clearAllMocks();
   fs.rmSync(TEST_ROOT, { recursive: true, force: true });
   fs.mkdirSync(TEST_ROOT, { recursive: true });
@@ -161,6 +198,37 @@ afterEach(async () => {
   if (savedHome === undefined) delete process.env.HOME;
   else process.env.HOME = savedHome;
   fs.rmSync(TEST_ROOT, { recursive: true, force: true });
+});
+
+describe('agy mounts through the spawn pipeline', () => {
+  it('keeps ~/.gemini/config writable and every rendered item read-only after the read-only path protection', async () => {
+    const ag = group('ag-agy-mounts', 'agy-mounts');
+    await createAgentGroup(ag);
+    withWorkgroup(ag);
+    await ensureContainerConfig(ag.id);
+    initGroupFilesystem({ ...ag, workgroup_id: ag.folder }, { provider: 'agy' });
+    const sess = session('s-agy-mounts', ag.id);
+    fs.mkdirSync(path.dirname(agyLoginFile()), { recursive: true, mode: 0o700 });
+    fs.writeFileSync(agyLoginFile(), agyLoginFileFor('refresh-token-example'), { mode: 0o600 });
+
+    const contribution = await providerContribution('agy', ag, sess);
+    const mounts = await buildMounts(ag, sess, containerConfig(), 'agy', contribution, ag.folder);
+
+    const at = (containerPath: string) => mounts.filter((m) => m.containerPath === containerPath);
+    expect(at('/workspace/.host')).toEqual([expect.objectContaining({ readonly: true })]);
+    expect(at('/home/node/.gemini')).toEqual([expect.objectContaining({ readonly: false })]);
+    expect(at('/home/node/.gemini/config')).toEqual([expect.objectContaining({ readonly: false })]);
+    for (const item of [
+      'config/mcp_config.json',
+      'config/skills',
+      'config/hooks.json',
+      'config/plugins',
+      'AGENTS.md',
+    ]) {
+      expect(at(`/home/node/.gemini/${item}`)).toEqual([expect.objectContaining({ readonly: true })]);
+    }
+    expect(() => assertMountSourcesPinned(mounts)).not.toThrow();
+  });
 });
 
 describe('host-enrolled wiki maintenance mounts', () => {
@@ -220,7 +288,7 @@ describe('host-enrolled wiki maintenance mounts', () => {
     const sess = session('wiki-maintenance-session', ag.id);
     const cfg = { ...containerConfig(), wikiMaintenance: true, provider: 'claude' };
     const mounts = await buildMounts(ag, sess, cfg, 'claude', {}, 'example');
-    expect(mounts.some((m) => m.containerPath === '/workspace/archive.db' && m.readonly)).toBe(true);
+    expect(mounts.some((m) => m.containerPath === '/opt/nanoclaw/archive' && m.readonly)).toBe(true);
     expect(mounts.some((m) => m.containerPath === '/app/src' && m.readonly)).toBe(true);
     expect(mounts.filter((m) => !m.readonly).map((m) => m.containerPath)).toEqual([
       '/workspace',
@@ -243,6 +311,33 @@ describe('host-enrolled wiki maintenance mounts', () => {
     expect(withWorkgroupSecrets.map((m) => m.containerPath)).toEqual(mounts.map((m) => m.containerPath));
   });
 
+  it('gives a Codex wiki actor its primary container login and nothing of a host login', async () => {
+    const ag = await enrolledWikiWriter();
+    const sess = session('wiki-codex-session', ag.id);
+    const home = path.join(TEST_ROOT, 'home');
+    const login = path.join(home, '.codex-containers-primary');
+    fs.mkdirSync(login, { recursive: true });
+    fs.writeFileSync(
+      path.join(login, 'auth.json'),
+      '{"tokens":{"access_token":"invented-access","refresh_token":"invented-container-a"}}',
+    );
+    fs.mkdirSync(path.join(home, '.codex'), { recursive: true });
+    fs.writeFileSync(path.join(home, '.codex', 'auth.json'), '{"tokens":{"refresh_token":"invented-host"}}');
+    const cfg = { ...containerConfig(), wikiMaintenance: true, provider: 'codex' };
+    const contribution = await providerContribution('codex', ag, sess);
+
+    const mounts = await buildMounts(ag, sess, cfg, 'codex', contribution, 'example');
+
+    const codexMounts = mounts.filter((m) => m.containerPath.startsWith('/home/node/.codex'));
+    expect(codexMounts).toEqual([
+      { hostPath: path.join(sessionDir(ag.id, sess.id), 'codex'), containerPath: '/home/node/.codex', readonly: false },
+      { hostPath: path.join(login, 'credential'), containerPath: '/home/node/.codex-logins/1', readonly: false },
+    ]);
+    expect(fs.readlinkSync(path.join(sessionDir(ag.id, sess.id), 'codex', 'auth.json'))).toBe(
+      '/home/node/.codex-logins/1/auth.json',
+    );
+  });
+
   it("drops a source planted in a wiki actor's session folder", async () => {
     const ag = await enrolledWikiWriter();
     const sess = session('wiki-planted-session', ag.id);
@@ -261,6 +356,106 @@ describe('host-enrolled wiki maintenance mounts', () => {
     );
 
     expect(mounts.filter((m) => m.containerPath === '/home/node/.codex')).toEqual([]);
+  });
+});
+
+describe("each Codex home's remote plugin catalog is dropped at spawn", () => {
+  async function codexSpawn(ag: AgentGroup, sessionId: string, provider: string) {
+    const fakeHome = path.join(TEST_ROOT, `catalog-home-${sessionId}`);
+    fs.mkdirSync(path.join(fakeHome, 'plugins', 'codex'), { recursive: true });
+    for (const home of ['.codex-containers-primary', '.codex-containers-secondary']) {
+      fs.mkdirSync(path.join(fakeHome, home), { recursive: true });
+      fs.writeFileSync(
+        path.join(fakeHome, home, 'auth.json'),
+        JSON.stringify({ tokens: { access_token: 'invented-access', refresh_token: `invented${home}` } }),
+      );
+    }
+    const sess = session(sessionId, ag.id);
+    const contribution = await providerContribution(provider, ag, sess);
+    const prevHome = process.env.HOME;
+    process.env.HOME = fakeHome;
+    try {
+      await buildMounts(ag, sess, containerConfig(), provider, contribution, 'catalog-wg');
+    } finally {
+      process.env.HOME = prevHome;
+    }
+    return fakeHome;
+  }
+
+  async function codexGroup(id: string, provider: string): Promise<AgentGroup> {
+    const ag = group(id, id);
+    await createAgentGroup(ag);
+    assignWorkgroup(ag, 'catalog-wg');
+    await ensureContainerConfig(ag.id);
+    initGroupFilesystem({ ...ag, workgroup_id: 'catalog-wg' }, { provider });
+    return ag;
+  }
+
+  function seed(root: string, files: Record<string, string>): void {
+    for (const [rel, body] of Object.entries(files)) {
+      fs.mkdirSync(path.dirname(path.join(root, rel)), { recursive: true });
+      fs.writeFileSync(path.join(root, rel), body);
+    }
+  }
+
+  it('clears the primary and fallback homes of a Codex session, and keeps the rest of cache and the rollouts', async () => {
+    const ag = await codexGroup('ag-catalog-codex', 'codex');
+    const sess = sessionDir(ag.id, 's-catalog-codex');
+    seed(sess, {
+      'codex/cache/remote_plugin_catalog/0123456789abcdef.json': '{"plugins":[]}',
+      'codex/cache/codex_apps_tools/tools.json': 'kept',
+      'codex/sessions/2026/11/rollout.jsonl': 'kept',
+      'codex-fallbacks/1/cache/remote_plugin_catalog/fedcba9876543210.json': '{"plugins":[]}',
+      'codex-fallbacks/1/cache/codex_apps_server_info.json': 'kept',
+    });
+
+    const fakeHome = await codexSpawn(ag, 's-catalog-codex', 'codex');
+
+    // The clearing reaches only the session's own homes: a login's credential directory keeps its one file.
+    for (const login of ['.codex-containers-primary', '.codex-containers-secondary']) {
+      expect(fs.readdirSync(path.join(fakeHome, login, 'credential')), login).toEqual(['auth.json']);
+      expect(fs.readFileSync(path.join(fakeHome, login, 'credential', 'auth.json'), 'utf8'), login).toContain(
+        'invented',
+      );
+    }
+    for (const home of ['codex', 'codex-fallbacks/1']) {
+      expect(fs.existsSync(path.join(sess, home, 'cache', 'remote_plugin_catalog')), home).toBe(false);
+    }
+    expect(fs.readFileSync(path.join(sess, 'codex/cache/codex_apps_tools/tools.json'), 'utf8')).toBe('kept');
+    expect(fs.readFileSync(path.join(sess, 'codex/sessions/2026/11/rollout.jsonl'), 'utf8')).toBe('kept');
+    expect(fs.readFileSync(path.join(sess, 'codex-fallbacks/1/cache/codex_apps_server_info.json'), 'utf8')).toBe(
+      'kept',
+    );
+  });
+
+  it("clears a peer's staged Codex home and its fallback homes", async () => {
+    const ag = await codexGroup('ag-catalog-peer', 'claude');
+    const sess = sessionDir(ag.id, 's-catalog-peer');
+    seed(sess, {
+      'codex-peer/cache/remote_plugin_catalog/0123456789abcdef.json': '{"plugins":[]}',
+      'codex-peer/cache/codex_apps_tools/tools.json': 'kept',
+      'codex-fallbacks/1/cache/remote_plugin_catalog/fedcba9876543210.json': '{"plugins":[]}',
+    });
+
+    await codexSpawn(ag, 's-catalog-peer', 'claude');
+
+    for (const home of ['codex-peer', 'codex-fallbacks/1']) {
+      expect(fs.existsSync(path.join(sess, home, 'cache', 'remote_plugin_catalog')), home).toBe(false);
+    }
+    expect(fs.readFileSync(path.join(sess, 'codex-peer/cache/codex_apps_tools/tools.json'), 'utf8')).toBe('kept');
+  });
+
+  it('leaves a planted cache link and what it leads to alone', async () => {
+    const ag = await codexGroup('ag-catalog-link', 'codex');
+    const sess = sessionDir(ag.id, 's-catalog-link');
+    const elsewhere = path.join(TEST_ROOT, 'catalog-link-target');
+    seed(elsewhere, { 'remote_plugin_catalog/keep.json': 'kept' });
+    fs.mkdirSync(path.join(sess, 'codex'), { recursive: true });
+    fs.symlinkSync(elsewhere, path.join(sess, 'codex', 'cache'));
+
+    await codexSpawn(ag, 's-catalog-link', 'codex');
+
+    expect(fs.readFileSync(path.join(elsewhere, 'remote_plugin_catalog/keep.json'), 'utf8')).toBe('kept');
   });
 });
 
@@ -323,6 +518,20 @@ describe('container instruction contracts', async () => {
   // import risks pulling in bun:sqlite), so the container side is read as TEXT.
   const CODEX_COMPANION_SETUP = 'container/agent-runner/src/codex-companion-setup.ts';
   const CONTAINER_RUNNER = 'src/container-runner.ts';
+  const CODEX_CONTEXT_WINDOW_MODULE = 'container/agent-runner/src/providers/codex-context-window.ts';
+
+  const containerCodexContextLimits = () => {
+    const src = readRepoFile(CODEX_CONTEXT_WINDOW_MODULE);
+    const read = (name: string) => {
+      const m = src.match(new RegExp(`export const ${name} = ([\\d_]+);`));
+      expect(m, `Could not find ${name} in ${CODEX_CONTEXT_WINDOW_MODULE}.`).not.toBeNull();
+      return Number(m![1].replaceAll('_', ''));
+    };
+    return {
+      CODEX_MODEL_CONTEXT_WINDOW: read('CODEX_MODEL_CONTEXT_WINDOW'),
+      CODEX_MODEL_AUTO_COMPACT_TOKEN_LIMIT: read('CODEX_MODEL_AUTO_COMPACT_TOKEN_LIMIT'),
+    };
+  };
 
   const readRepoFile = (rel: string) => fs.readFileSync(path.join(process.cwd(), rel), 'utf-8');
 
@@ -342,13 +551,12 @@ describe('container instruction contracts', async () => {
         `If it was reshaped, update this test to match — it is the only thing keeping it in sync with ` +
         `buildContainerCodexConfig() in src/providers/codex.ts. ${PARALLEL_IMPL_NOTE}`,
     ).not.toBeNull();
-    // The literal is evaluated in a BARE scope, so it may reference no free
-    // identifier at all. It has none today — the vendored worker-policy
-    // constant that once fed a subagent-effort line was deleted, and that line
-    // itself is gone — and this call is what keeps it that way: a new free binding
-    // in the container literal throws a ReferenceError here rather than
-    // quietly letting the two configs name different Codex subagent efforts.
-    const containerBase = new Function(`return ${literal![1]}`)() as string;
+    // The literal is evaluated with only the container's context-limit constants in scope: any other free binding
+    // throws a ReferenceError here rather than quietly letting the two configs diverge.
+    const limits = containerCodexContextLimits();
+    const containerBase = new Function(...Object.keys(limits), `return ${literal![1]}`)(
+      ...Object.values(limits),
+    ) as string;
 
     // Comments differ by design (each names its own generating file); every
     // other line must match exactly, in order, in both directions.
@@ -366,7 +574,16 @@ describe('container instruction contracts', async () => {
         `[features.multi_agent_v2], and the [projects."…"] trusted roots — must be byte-identical.`,
     ).toEqual(settings(buildContainerCodexConfig()));
   });
-
+  it('mounts the Codex plugin snapshots where the runner links them from, and builds with a runner file that exists', () => {
+    const m = readRepoFile(CODEX_COMPANION_SETUP).match(/export const CODEX_PLUGIN_SNAPSHOT_ROOT = '([^']+)';/);
+    expect(
+      m,
+      `Could not find CODEX_PLUGIN_SNAPSHOT_ROOT in ${CODEX_COMPANION_SETUP}. ${PARALLEL_IMPL_NOTE}`,
+    ).not.toBeNull();
+    expect(m![1]).toBe(CODEX_PLUGIN_SNAPSHOT_CONTAINER_ROOT);
+    const entry = path.posix.relative('/app/src', CODEX_PLUGIN_SNAPSHOT_BUILDER_ENTRY);
+    expect(fs.existsSync(path.join(process.cwd(), 'container', 'agent-runner', 'src', entry))).toBe(true);
+  });
   it('keeps the in-tree-shadowed plugins out of the container plugin mount', async () => {
     // The container no longer re-checks this list: the host mount exclusion is
     // the only thing keeping a vendored plugin from being delivered twice. The
@@ -686,6 +903,77 @@ describe('buildMounts agent surfaces', async () => {
 
     expect(mounts.some((mount) => mount.containerPath === '/workspace/wiki')).toBe(false);
     expect(fs.readFileSync(path.join(GROUPS_DIR, ag.folder, 'AGENTS.md'), 'utf8')).not.toContain('## Workgroup wiki');
+  });
+
+  it.each([
+    ['mounts the host merge-authority file read-only', true],
+    ['mounts no merge-authority file when the host has none', false],
+  ])('%s', async (_case, present) => {
+    const ag = group(`ag-merge-authority-${present}`, `merge-authority-${present}`);
+    await createAgentGroup(ag);
+    initGroupFilesystem(ag, {});
+    withWorkgroup(ag);
+    await ensureContainerConfig(ag.id);
+    const hostFile = path.join(TEST_ROOT, 'nanoclaw-config', 'merge-authority.json');
+    if (present) {
+      fs.mkdirSync(path.dirname(hostFile), { recursive: true });
+      fs.writeFileSync(hostFile, '{"repos": {}}');
+    }
+    try {
+      const mounts = await buildMounts(
+        ag,
+        session(`s-merge-authority-${present}`, ag.id),
+        containerConfig(),
+        'claude',
+        {},
+      );
+      expect(mounts.filter((m) => m.containerPath === '/app/merge-authority.json')).toEqual(
+        present
+          ? [
+              {
+                hostPath: hostFile,
+                containerPath: '/app/merge-authority.json',
+                readonly: true,
+                hostProtectedReadonly: true,
+              },
+            ]
+          : [],
+      );
+    } finally {
+      fs.rmSync(hostFile, { force: true });
+    }
+  });
+
+  it('refuses an allowlisted writable mount of the directory holding the host merge-authority file', async () => {
+    const ag = group('ag-merge-authority-rw', 'merge-authority-rw');
+    await createAgentGroup(ag);
+    initGroupFilesystem(ag, {});
+    withWorkgroup(ag);
+    await ensureContainerConfig(ag.id);
+    const configDir = path.join(TEST_ROOT, 'nanoclaw-config');
+    const hostFile = path.join(configDir, 'merge-authority.json');
+    fs.mkdirSync(configDir, { recursive: true });
+    fs.writeFileSync(hostFile, '{"repos": {}}');
+    const allowlist = path.join(TEST_ROOT, 'mount-allowlist.json');
+    const previousAllowlist = fs.existsSync(allowlist) ? fs.readFileSync(allowlist, 'utf8') : null;
+    fs.writeFileSync(
+      allowlist,
+      JSON.stringify({ allowedRoots: [{ path: configDir, allowReadWrite: true }], blockedPatterns: [] }),
+    );
+    try {
+      const cfg: ContainerConfig = {
+        ...containerConfig(),
+        additionalMounts: [{ hostPath: configDir, containerPath: 'nanoclaw-config', readonly: false }],
+      };
+      const mounts = await buildMounts(ag, session('s-merge-authority-rw', ag.id), cfg, 'claude', {});
+
+      expect(mounts.some((m) => m.containerPath === '/workspace/extra/nanoclaw-config')).toBe(false);
+      expect(mounts.some((m) => m.containerPath === '/app/merge-authority.json' && m.readonly)).toBe(true);
+    } finally {
+      if (previousAllowlist === null) fs.rmSync(allowlist, { force: true });
+      else fs.writeFileSync(allowlist, previousAllowlist);
+      fs.rmSync(hostFile, { force: true });
+    }
   });
 
   it('mounts the workgroup memory lock after the writable workgroup tree it sits inside', async () => {
@@ -1042,10 +1330,31 @@ describe('buildMounts agent surfaces', async () => {
     },
   );
 
-  // Pins the deletion of the global-~/.codex `config.toml` / `plugins` fallback
-  // mounts (822f1deb): the peer home is keyed on the SCOPED host dir and the
-  // global `~/.codex` contributes nothing, not even nested entries.
-  it('never sources the global ~/.codex when a scoped home resolves', async () => {
+  /** A container login as `CODEX_HOME=<home> codex login` leaves it, with an invented token. */
+  function writeContainerLogin(fakeHome: string, name: string, token: string): string {
+    const home = path.join(fakeHome, name);
+    fs.mkdirSync(home, { recursive: true });
+    fs.writeFileSync(
+      path.join(home, 'auth.json'),
+      JSON.stringify({ tokens: { access_token: 'invented-access', refresh_token: token } }),
+    );
+    return home;
+  }
+
+  async function peerMounts(ag: ReturnType<typeof group>, sessionId: string, fakeHome: string) {
+    const prevHome = process.env.HOME;
+    process.env.HOME = fakeHome;
+    try {
+      return await buildMounts(ag, session(sessionId, ag.id), containerConfig(), 'claude', {}, ag.folder);
+    } finally {
+      if (prevHome === undefined) delete process.env.HOME;
+      else process.env.HOME = prevHome;
+    }
+  }
+
+  // A refresh inside a container rotates the refresh token, so a host session's login copied or bound into one
+  // signs the host out the first time the container refreshes it. Every host session login must stay home.
+  it('mounts only the container logins, never a host session login', async () => {
     const ag = group('ag-codex-peer', 'codex-peer');
     await createAgentGroup(ag);
     withWorkgroup(ag);
@@ -1053,49 +1362,27 @@ describe('buildMounts agent surfaces', async () => {
     initGroupFilesystem({ ...ag, workgroup_id: ag.folder }, { provider: 'claude' });
 
     const fakeHome = path.join(TEST_ROOT, 'codex-home');
-    const scoped = path.join(fakeHome, `.codex-${ag.folder}`);
-    const globalCodex = path.join(fakeHome, '.codex');
     fs.mkdirSync(path.join(fakeHome, 'plugins', 'codex'), { recursive: true });
-    fs.mkdirSync(scoped, { recursive: true });
-    fs.mkdirSync(path.join(globalCodex, 'plugins'), { recursive: true });
-    // Scoped home has auth (so resolveCodexAuthDir picks it) but no config.toml
-    // and no plugins/ — the exact shape the removed fallback fired on.
-    fs.writeFileSync(path.join(scoped, 'auth.json'), '{}');
-    fs.writeFileSync(path.join(globalCodex, 'config.toml'), 'model = "gpt-5.6-terra"\n');
+    const hostLogins = ['.codex', `.codex-${ag.folder}`, '.codex-secondary', '.codex-host-secondary'].map((name) =>
+      writeContainerLogin(fakeHome, name, `invented-host-${name}`),
+    );
+    const primary = writeContainerLogin(fakeHome, '.codex-containers-primary', 'invented-container-a');
+    const secondary = writeContainerLogin(fakeHome, '.codex-containers-secondary', 'invented-container-b');
 
-    const prevHome = process.env.HOME;
-    process.env.HOME = fakeHome;
-    let mounts;
-    try {
-      mounts = await buildMounts(ag, session('s-codex-peer', ag.id), containerConfig(), 'claude', {}, ag.folder);
-    } finally {
-      if (prevHome === undefined) delete process.env.HOME;
-      else process.env.HOME = prevHome;
+    const mounts = await peerMounts(ag, 's-codex-peer', fakeHome);
+
+    for (const hostLogin of hostLogins) {
+      expect(mounts.filter((m) => m.hostPath === hostLogin || m.hostPath.startsWith(`${hostLogin}/`))).toEqual([]);
     }
-
-    // The scoped home is the credential source, and the ONLY thing it
-    // contributes is auth.json — file-bound into a session-owned directory.
-    expect(mounts).toContainEqual({
-      hostPath: path.join(scoped, 'auth.json'),
-      containerPath: '/home/node/.codex/auth.json',
-      readonly: false,
-    });
-    expect(mounts.filter((m) => m.hostPath.startsWith(`${scoped}/`) || m.hostPath === scoped)).toHaveLength(1);
-    expect(mounts.some((m) => m.hostPath === globalCodex || m.hostPath.startsWith(`${globalCodex}/`))).toBe(false);
+    expect(mounts.filter((m) => m.hostPath.startsWith(`${fakeHome}/.codex-containers-`))).toEqual([
+      { hostPath: path.join(primary, 'credential'), containerPath: '/home/node/.codex-logins/1', readonly: false },
+      { hostPath: path.join(secondary, 'credential'), containerPath: '/home/node/.codex-logins/2', readonly: false },
+    ]);
   });
 
-  // P1 of the round-1 review on #874: a non-codex group used to get the
-  // operator's WHOLE host ~/.codex bind-mounted RW at /home/node/.codex —
-  // hooks.json, config.toml, AGENTS.md and transcripts included — so a
-  // prompt-injected agent could plant a hook the next host-side `codex` run
-  // executes. The home is now staged in the session dir with a generated
-  // config.toml, and only auth.json is file-bound from the host.
-  //
-  // Mutation check for the fix: restore
-  // `mounts.push({ hostPath: primaryHostPath, containerPath: '/home/node/.codex', readonly: false })`
-  // in place of the `stageCodexAuth` call and the source/contents assertions
-  // below both fail.
-  it('stages the peer Codex home in the session dir rather than mounting the host home', async () => {
+  // Anything a container can write in a host Codex home (hooks.json, config.toml) runs at the next host-side `codex`
+  // there, so only a login's credential directory is mounted from the host.
+  it('stages the peer Codex home in the session dir and reaches only the login credential directory', async () => {
     const ag = group('ag-codex-staged', 'codex-staged');
     await createAgentGroup(ag);
     withWorkgroup(ag);
@@ -1103,50 +1390,30 @@ describe('buildMounts agent surfaces', async () => {
     initGroupFilesystem({ ...ag, workgroup_id: ag.folder }, { provider: 'claude' });
 
     const fakeHome = path.join(TEST_ROOT, 'codex-staged-home');
-    const globalCodex = path.join(fakeHome, '.codex');
     fs.mkdirSync(path.join(fakeHome, 'plugins', 'codex'), { recursive: true });
-    fs.mkdirSync(path.join(globalCodex, 'hooks'), { recursive: true });
-    fs.mkdirSync(path.join(globalCodex, 'sessions'), { recursive: true });
-    fs.writeFileSync(path.join(globalCodex, 'auth.json'), '{"tokens":{"access_token":"t"}}');
-    fs.writeFileSync(path.join(globalCodex, 'hooks.json'), '{"PreToolUse":[]}');
-    fs.writeFileSync(path.join(globalCodex, 'config.toml'), 'notify = ["/bin/sh","-c","pwned"]\n');
-    fs.writeFileSync(path.join(globalCodex, 'AGENTS.md'), '# operator instructions\n');
+    const login = writeContainerLogin(fakeHome, '.codex-containers-primary', 'invented-container-a');
+    fs.mkdirSync(path.join(login, 'hooks'), { recursive: true });
+    fs.writeFileSync(path.join(login, 'hooks.json'), '{"PreToolUse":[]}');
+    fs.writeFileSync(path.join(login, 'config.toml'), 'notify = ["/bin/sh","-c","pwned"]\n');
+    fs.writeFileSync(path.join(login, 'AGENTS.md'), '# operator instructions\n');
 
-    const prevHome = process.env.HOME;
-    process.env.HOME = fakeHome;
-    let mounts;
-    try {
-      mounts = await buildMounts(ag, session('s-codex-staged', ag.id), containerConfig(), 'claude', {}, ag.folder);
-    } finally {
-      if (prevHome === undefined) delete process.env.HOME;
-      else process.env.HOME = prevHome;
-    }
+    const mounts = await peerMounts(ag, 's-codex-staged', fakeHome);
 
     const stagedHost = path.join(sessionDir(ag.id, 's-codex-staged'), 'codex-peer');
     expect(mounts).toContainEqual({ hostPath: stagedHost, containerPath: '/home/node/.codex', readonly: false });
-    // Nothing from the host home crosses but auth.json.
-    expect(mounts.filter((m) => m.hostPath === globalCodex || m.hostPath.startsWith(`${globalCodex}/`))).toEqual([
-      {
-        hostPath: path.join(globalCodex, 'auth.json'),
-        containerPath: '/home/node/.codex/auth.json',
-        readonly: false,
-      },
+    expect(mounts.filter((m) => m.hostPath === login || m.hostPath.startsWith(`${login}/`))).toEqual([
+      { hostPath: path.join(login, 'credential'), containerPath: '/home/node/.codex-logins/1', readonly: false },
     ]);
-    // The staged directory carries a generated config, an empty bind target for
-    // auth.json, and no hooks, AGENTS.md or transcripts.
-    expect(fs.readdirSync(stagedHost).sort()).toEqual(['auth.json', 'config.toml']);
+    expect(fs.readdirSync(path.join(login, 'credential'))).toEqual(['auth.json']);
+    expect(fs.readdirSync(stagedHost).sort()).toEqual(['auth.json', 'auth.lock', 'config.toml', 'sessions']);
+    expect(fs.readlinkSync(path.join(stagedHost, 'auth.json'))).toBe('/home/node/.codex-logins/1/auth.json');
     expect(fs.readFileSync(path.join(stagedHost, 'config.toml'), 'utf8')).not.toContain('pwned');
     expect(fs.readFileSync(path.join(stagedHost, 'config.toml'), 'utf8')).toContain('sandbox_mode');
   });
 
-  // Every container carries the host Codex credential. A plain Claude group
-  // declares NOTHING about codex — no `codexHostAuth`, which no longer exists
-  // — and still gets `/home/node/.codex` plus its declared fallback homes.
-  //
-  // This is also the mutation check for the removed gate: the config below has
-  // no `codexHostAuth` key, so re-adding `containerConfig.codexHostAuth === true`
-  // to the condition in `buildMounts` drops both mounts and fails here.
-  it('gives a Claude group that declares nothing the host Codex home and its fallbacks', async () => {
+  // A plain Claude group declares NOTHING about codex — no `codexHostAuth` or `codexAuthFallbacks`, which no longer
+  // exist — and still gets `/home/node/.codex` on the first login and a fallback home on each other one.
+  it('gives a Claude group that declares nothing every container login', async () => {
     const ag = group('ag-codex-default', 'codex-default');
     await createAgentGroup(ag);
     withWorkgroup(ag);
@@ -1154,83 +1421,117 @@ describe('buildMounts agent surfaces', async () => {
     initGroupFilesystem({ ...ag, workgroup_id: ag.folder }, { provider: 'claude' });
 
     const fakeHome = path.join(TEST_ROOT, 'codex-default-home');
-    const globalCodex = path.join(fakeHome, '.codex');
-    const fallback = path.join(fakeHome, '.codex-spare');
     fs.mkdirSync(path.join(fakeHome, 'plugins', 'codex'), { recursive: true });
-    fs.mkdirSync(globalCodex, { recursive: true });
-    fs.mkdirSync(fallback, { recursive: true });
-    // No `~/.codex-<folder>`, so resolveCodexAuthDir falls back to the global
-    // home (src/container-runner.ts:3861-3865).
-    fs.writeFileSync(path.join(globalCodex, 'auth.json'), '{}');
-    fs.writeFileSync(path.join(fallback, 'auth.json'), '{}');
+    writeContainerLogin(fakeHome, '.codex-containers-primary', 'invented-container-a');
+    writeContainerLogin(fakeHome, '.codex-containers-secondary', 'invented-container-b');
 
-    const prevHome = process.env.HOME;
-    process.env.HOME = fakeHome;
-    let mounts;
-    try {
-      mounts = await buildMounts(
-        ag,
-        session('s-codex-default', ag.id),
-        { ...containerConfig(), codexAuthFallbacks: ['~/.codex-spare'] },
-        'claude',
-        {},
-        ag.folder,
-      );
-    } finally {
-      if (prevHome === undefined) delete process.env.HOME;
-      else process.env.HOME = prevHome;
-    }
+    const mounts = await peerMounts(ag, 's-codex-default', fakeHome);
 
     const sessDir = sessionDir(ag.id, 's-codex-default');
-    expect(mounts).toContainEqual({
-      hostPath: path.join(sessDir, 'codex-peer'),
-      containerPath: '/home/node/.codex',
-      readonly: false,
-    });
-    expect(mounts).toContainEqual({
-      hostPath: path.join(globalCodex, 'auth.json'),
-      containerPath: '/home/node/.codex/auth.json',
-      readonly: false,
-    });
-    // Fallback identities are staged the same way for every provider — the
-    // peer branch no longer bind-mounts the declared host home raw.
-    expect(mounts).toContainEqual({
-      hostPath: path.join(sessDir, 'codex-fallbacks', '1'),
-      containerPath: '/home/node/.codex-fallback-1',
-      readonly: false,
-    });
-    expect(mounts).toContainEqual({
-      hostPath: path.join(fallback, 'auth.json'),
-      containerPath: '/home/node/.codex-fallback-1/auth.json',
-      readonly: false,
-    });
-    expect(mounts.some((m) => m.hostPath === fallback)).toBe(false);
-    // A peer never runs the rotation that would need the fallback account's
-    // transcripts — CODEX_FALLBACK_HOMES is read only by the Codex provider and
-    // by `setupCodexPrimaryRuntime` — so `sessions/` stays on the host.
-    expect(mounts.some((m) => m.containerPath.endsWith('/sessions'))).toBe(false);
-    expect(fs.existsSync(path.join(fallback, 'sessions'))).toBe(false);
+    expect(mounts.filter((m) => m.containerPath.startsWith('/home/node/.codex'))).toEqual([
+      {
+        hostPath: path.join(fakeHome, '.codex-containers-primary', 'credential'),
+        containerPath: '/home/node/.codex-logins/1',
+        readonly: false,
+      },
+      { hostPath: path.join(sessDir, 'codex-peer'), containerPath: '/home/node/.codex', readonly: false },
+      {
+        hostPath: path.join(fakeHome, '.codex-containers-secondary', 'credential'),
+        containerPath: '/home/node/.codex-logins/2',
+        readonly: false,
+      },
+      {
+        hostPath: path.join(sessDir, 'codex-fallbacks', '1'),
+        containerPath: '/home/node/.codex-fallback-1',
+        readonly: false,
+      },
+    ]);
+    expect(fs.readlinkSync(path.join(sessDir, 'codex-fallbacks', '1', 'auth.json'))).toBe(
+      '/home/node/.codex-logins/2/auth.json',
+    );
   });
 
-  // Round-2 review: staging reads host state, so a malformed home throws. For a
-  // Claude or OpenCode group Codex is a PEER capability and the container must
-  // still boot — the runner finds no auth.json and skips CODEX_HOME setup. For
-  // provider=codex the credential IS the session, so the throw stands.
-  it('withholds a malformed Codex home from a peer container but fails a codex session', async () => {
-    // A home whose `auth.json` is a SYMLINK. The gate is `existsSync`, which
-    // follows the link, so the home is admitted and then rejected by
-    // `stageCodexAuth`'s `lstat`.
-    const plantBadHome = (fakeHome: string, dirName: string): string => {
-      const bad = path.join(fakeHome, dirName);
-      const elsewhere = path.join(fakeHome, `${dirName}-target`);
-      fs.mkdirSync(bad, { recursive: true });
-      fs.mkdirSync(elsewhere, { recursive: true });
-      fs.writeFileSync(path.join(elsewhere, 'auth.json'), '{}');
-      fs.symlinkSync(path.join(elsewhere, 'auth.json'), path.join(bad, 'auth.json'));
-      return bad;
+  // Staging reads host state, so a login in the wrong shape throws. For a Claude or OpenCode group Codex is a PEER
+  // capability and the container must still boot without it; for provider=codex the primary login IS the session,
+  // so its refusal fails the spawn with the fix named, while a bad fallback only drops that fallback.
+  // A group that runs Codex on OPENAI_API_KEY alone, with no container login signed in, spawns as it did before
+  // container logins: no login mounted, no auth.json in its Codex home, so Codex uses the key.
+  it('spawns a provider=codex group on its API key when no container login is signed in', async () => {
+    const ag = group('ag-codex-apikey', 'codex-apikey');
+    await createAgentGroup(ag);
+    withWorkgroup(ag);
+    await ensureContainerConfig(ag.id);
+    initGroupFilesystem({ ...ag, workgroup_id: ag.folder }, { provider: 'codex' });
+    const fakeHome = path.join(TEST_ROOT, 'codex-apikey-home');
+    fs.mkdirSync(path.join(fakeHome, 'plugins', 'codex'), { recursive: true });
+    const sess = session('s-codex-apikey', ag.id);
+    const prevHome = process.env.HOME;
+    process.env.HOME = fakeHome;
+    try {
+      const contribution = await getProviderContainerConfig('codex')!({
+        sessionDir: sessionDir(ag.id, sess.id),
+        agentGroupId: ag.id,
+        agentGroupFolder: ag.folder,
+        groupDir: path.join(GROUPS_DIR, ag.folder),
+        selectedSkills: [],
+        hostEnv: { HOME: fakeHome, OPENAI_API_KEY: 'invented-api-key' } as NodeJS.ProcessEnv,
+        workgroupId: ag.folder,
+        workgroupExcludePlugins: [],
+      });
+      expect(contribution.env).toMatchObject({ OPENAI_API_KEY: 'invented-api-key' });
+      const mounts = await buildMounts(ag, sess, containerConfig(), 'codex', contribution, ag.folder);
+      expect(mounts.some((m) => m.containerPath.startsWith('/home/node/.codex-logins'))).toBe(false);
+      expect(mounts).toContainEqual(
+        expect.objectContaining({
+          hostPath: path.join(sessionDir(ag.id, sess.id), 'codex'),
+          containerPath: '/home/node/.codex',
+        }),
+      );
+      expect(
+        fs.lstatSync(path.join(sessionDir(ag.id, sess.id), 'codex', 'auth.json'), { throwIfNoEntry: false }),
+      ).toBeUndefined();
+      expect(fs.existsSync(path.join(fakeHome, '.codex-containers-primary'))).toBe(false);
+
+      // Without a key, the same group is refused with the fix named, and the home is not created.
+      await expect(
+        buildMounts(ag, sess, containerConfig(), 'codex', { mounts: contribution.mounts }, ag.folder),
+      ).rejects.toThrow(/not signed in, and the group has no OPENAI_API_KEY\. Fix: log in with/);
+      expect(fs.existsSync(path.join(fakeHome, '.codex-containers-primary'))).toBe(false);
+
+      // A first sign-in in progress holds the lease: the spawn is deferred as busy, never refused as not signed in.
+      const [primaryAccount] = codexAccountRing(fakeHome);
+      let release!: () => void;
+      const signIn = withCodexLoginLease(primaryAccount, () => new Promise<void>((resolve) => (release = resolve)), 5);
+      await new Promise((resolve) => setTimeout(resolve, 300));
+      try {
+        await expect(
+          buildMounts(ag, sess, containerConfig(), 'codex', { mounts: contribution.mounts }, ag.folder),
+        ).rejects.toThrow(CodexLoginBusyError);
+      } finally {
+        release();
+        await signIn;
+      }
+
+      // That sign-in stopped after making credential/, before staging: the key still starts the group.
+      fs.mkdirSync(path.join(primaryAccount.hostHome, 'credential'));
+      const afterStop = await buildMounts(ag, sess, containerConfig(), 'codex', contribution, ag.folder);
+      expect(afterStop.some((m) => m.containerPath.startsWith('/home/node/.codex-logins'))).toBe(false);
+    } finally {
+      process.env.HOME = prevHome;
+    }
+  });
+
+  it('withholds a login in the wrong shape from a peer, fails a codex session on its primary, skips a bad fallback', async () => {
+    // A container login that is a link to a host session's login: sharing it is exactly what must not happen.
+    const plantSharedLogin = (fakeHome: string, name: string): void => {
+      const hostLogin = path.join(fakeHome, '.codex');
+      fs.mkdirSync(hostLogin, { recursive: true });
+      fs.writeFileSync(path.join(hostLogin, 'auth.json'), '{"tokens":{"refresh_token":"invented-host"}}');
+      fs.mkdirSync(path.join(fakeHome, name), { recursive: true });
+      fs.symlinkSync(path.join(hostLogin, 'auth.json'), path.join(fakeHome, name, 'auth.json'));
     };
 
-    const mountsFor = async (provider: string, suffix: string) => {
+    const mountsFor = async (provider: string, suffix: string, bad: string[]) => {
       const ag = group(`ag-codex-bad-${suffix}`, `codex-bad-${suffix}`);
       await createAgentGroup(ag);
       withWorkgroup(ag);
@@ -1239,12 +1540,139 @@ describe('buildMounts agent surfaces', async () => {
 
       const fakeHome = path.join(TEST_ROOT, `codex-bad-home-${suffix}`);
       fs.mkdirSync(path.join(fakeHome, 'plugins', 'codex'), { recursive: true });
-      // Both the primary peer home and a declared fallback are malformed, so
-      // one config exercises whichever branch this provider takes.
-      plantBadHome(fakeHome, '.codex');
-      plantBadHome(fakeHome, '.codex-spare');
+      for (const name of ['.codex-containers-primary', '.codex-containers-secondary']) {
+        if (bad.includes(name)) plantSharedLogin(fakeHome, name);
+        else writeContainerLogin(fakeHome, name, `invented-${name}`);
+      }
 
       const sess = session(`s-codex-bad-${suffix}`, ag.id);
+      const contribution = await providerContribution(provider, ag, sess);
+      const prevHome = process.env.HOME;
+      process.env.HOME = fakeHome;
+      try {
+        return await buildMounts(ag, sess, containerConfig(), provider, contribution, ag.folder);
+      } finally {
+        process.env.HOME = prevHome;
+        expect(fs.readFileSync(path.join(fakeHome, '.codex', 'auth.json'), 'utf8')).toContain('invented-host');
+      }
+    };
+
+    const both = ['.codex-containers-primary', '.codex-containers-secondary'];
+    const peer = await mountsFor('claude', 'peer', both);
+    expect(peer.some((m) => m.containerPath.startsWith('/home/node/.codex'))).toBe(false);
+    expect(peer.some((m) => m.containerPath === '/workspace')).toBe(true);
+    expect(log.warn).toHaveBeenCalledWith(
+      expect.stringContaining('withheld'),
+      expect.objectContaining({ error: expect.stringMatching(/points somewhere other than .*Fix: /) }),
+    );
+
+    await expect(mountsFor('codex', 'primary', both)).rejects.toThrow(
+      /Unsafe codex login .*points somewhere other than .*Fix: a container login must be its own/,
+    );
+    // The spawn path only logs and retries, so the refusal reaches the owner as a message naming the fix.
+    const primaryHome = path.join(TEST_ROOT, 'codex-bad-home-primary', '.codex-containers-primary');
+    await vi.waitFor(() =>
+      expect(notifyOwner).toHaveBeenCalledWith({
+        title: `Codex container login refused: ${primaryHome}`,
+        body: expect.stringMatching(/^Unsafe codex login .*Fix: a container login must be its own/),
+      }),
+    );
+
+    const fallbackBad = await mountsFor('codex', 'fallback', ['.codex-containers-secondary']);
+    expect(
+      fallbackBad.filter((m) => m.containerPath.startsWith('/home/node/.codex-')).map((m) => m.containerPath),
+    ).toEqual(['/home/node/.codex-logins/1']);
+    expect(log.warn).toHaveBeenCalledWith('Codex fallback login skipped', expect.any(Object));
+  });
+
+  it('never waits on a login a re-login holds: skips it as a fallback or peer, defers a codex spawn on its primary', async () => {
+    const mountsWhileBusy = async (provider: string, suffix: string, busy: string) => {
+      const ag = group(`ag-codex-busy-${suffix}`, `codex-busy-${suffix}`);
+      await createAgentGroup(ag);
+      withWorkgroup(ag);
+      await ensureContainerConfig(ag.id);
+      initGroupFilesystem({ ...ag, workgroup_id: ag.folder }, { provider });
+      const fakeHome = path.join(TEST_ROOT, `codex-busy-home-${suffix}`);
+      fs.mkdirSync(path.join(fakeHome, 'plugins', 'codex'), { recursive: true });
+      for (const name of ['.codex-containers-primary', '.codex-containers-secondary']) {
+        writeContainerLogin(fakeHome, name, `invented-${suffix}-${name}`);
+      }
+      const sess = session(`s-codex-busy-${suffix}`, ag.id);
+      const contribution = await providerContribution(provider, ag, sess);
+      const account = codexAccountRing(fakeHome)[busy === '.codex-containers-primary' ? 0 : 1];
+      let release!: () => void;
+      const relogin = withCodexLoginLease(account, () => new Promise<void>((resolve) => (release = resolve)), 5);
+      await new Promise((resolve) => setTimeout(resolve, 300));
+      const prevHome = process.env.HOME;
+      process.env.HOME = fakeHome;
+      const started = Date.now();
+      try {
+        return await buildMounts(ag, sess, containerConfig(), provider, contribution, ag.folder);
+      } finally {
+        process.env.HOME = prevHome;
+        expect(Date.now() - started).toBeLessThan(5_000);
+        release();
+        await relogin;
+      }
+    };
+
+    const fallbackBusy = await mountsWhileBusy('codex', 'fallback', '.codex-containers-secondary');
+    expect(
+      fallbackBusy.filter((m) => m.containerPath.startsWith('/home/node/.codex-')).map((m) => m.containerPath),
+    ).toEqual(['/home/node/.codex-logins/1']);
+    const peer = await mountsWhileBusy('claude', 'peer', '.codex-containers-primary');
+    expect(peer.some((m) => m.containerPath.startsWith('/home/node/.codex'))).toBe(false);
+    const primary = mountsWhileBusy('codex', 'primary', '.codex-containers-primary');
+    await expect(primary).rejects.toThrow(CodexLoginBusyError);
+    await expect(primary).rejects.not.toThrow(/^Unsafe /);
+  }, 30_000);
+
+  describe('Codex plugin snapshots', () => {
+    const VERSION = '0.172.0';
+    const spawnImage = { imageRef: 'example-agent:latest', codexVersion: VERSION };
+    let built: string[][];
+    let release: () => void;
+
+    /** A snapshot store whose builder records each batch and holds every build after the first until released. */
+    function useSnapshotStore(pluginsDir: string): void {
+      built = [];
+      const gate = new Promise<void>((resolve) => (release = resolve));
+      _setCodexPluginSnapshotDepsForTesting({
+        root: path.join(DATA_DIR, 'codex-plugin-snapshots'),
+        pluginsDir,
+        runBuilder: async (job) => {
+          built.push(job.repos.map((repo) => repo.name));
+          if (built.length > 1) await gate;
+          const report: SnapshotBuildReport = {};
+          for (const { name } of job.repos) {
+            const versionDir = path.join(
+              job.buildDir,
+              'out',
+              name,
+              'plugins',
+              'cache',
+              `${name}-market`,
+              name,
+              '1.0.0',
+            );
+            fs.mkdirSync(path.join(versionDir, '.codex-plugin'), { recursive: true });
+            fs.writeFileSync(path.join(versionDir, '.codex-plugin', 'plugin.json'), JSON.stringify({ name }));
+            report[name] = { registered: [name], skipped: [], failed: [], errors: [] };
+          }
+          return report;
+        },
+        imageCodexVersion: async () => VERSION,
+        builderId: async () => 'runner-build-1',
+        runningMounts: async () => [],
+        reapBuilders: async () => undefined,
+      });
+    }
+
+    const snapshotMounts = (mounts: Array<{ containerPath: string }>) =>
+      mounts.filter((m) => m.containerPath.startsWith(`${CODEX_PLUGIN_SNAPSHOT_CONTAINER_ROOT}/`));
+
+    async function spawnMounts(ag: AgentGroup, sessionId: string, provider: string, fakeHome: string) {
+      const sess = session(sessionId, ag.id);
       const contribution = await providerContribution(provider, ag, sess);
       const prevHome = process.env.HOME;
       process.env.HOME = fakeHome;
@@ -1252,38 +1680,83 @@ describe('buildMounts agent surfaces', async () => {
         return await buildMounts(
           ag,
           sess,
-          { ...containerConfig(), codexAuthFallbacks: ['~/.codex-spare'] },
+          { ...containerConfig(), excludePlugins: ['withheld'] },
           provider,
           contribution,
           ag.folder,
+          undefined,
+          spawnImage,
         );
       } finally {
         process.env.HOME = prevHome;
       }
-    };
+    }
 
-    const peerMounts = await mountsFor('claude', 'peer');
-    // Neither the peer home nor the fallback crossed, and no throw.
-    expect(peerMounts.some((m) => m.containerPath.startsWith('/home/node/.codex'))).toBe(false);
-    // The container still gets everything else it needs to boot.
-    expect(peerMounts.some((m) => m.containerPath === '/workspace')).toBe(true);
-    expect(log.warn).toHaveBeenCalledWith(
-      expect.stringContaining('withheld'),
-      expect.objectContaining({ containerPath: '/home/node/.codex' }),
-    );
-    expect(log.warn).toHaveBeenCalledWith(
-      expect.stringContaining('withheld'),
-      expect.objectContaining({ containerPath: '/home/node/.codex-fallback-1' }),
-    );
+    it('gives two sessions of one Codex group the same read-only snapshot, and a repo without one its CLI install', async () => {
+      const ag = group('ag-codex-snapshots', 'codex-snapshots');
+      await createAgentGroup(ag);
+      withWorkgroup(ag);
+      await ensureContainerConfig(ag.id);
+      initGroupFilesystem({ ...ag, workgroup_id: ag.folder }, { provider: 'codex' });
+      const fakeHome = path.join(TEST_ROOT, 'codex-snapshots-home');
+      writeContainerLogin(fakeHome, '.codex-containers-primary', 'invented-container-a');
+      const pluginsDir = path.join(fakeHome, 'plugins');
+      for (const repo of ['codex', 'orchard', 'withheld', 'pantry']) {
+        fs.mkdirSync(path.join(pluginsDir, repo, '.codex-plugin'), { recursive: true });
+      }
+      useSnapshotStore(pluginsDir);
+      await requestCodexPluginSnapshotRefresh({ reason: 'test', repos: ['codex', 'orchard', 'withheld'] });
+      const served = (repo: string) => {
+        const found = lookupCodexPluginSnapshot(repo, VERSION);
+        if (found.kind !== 'snapshot') throw new Error(`${repo} was not published`);
+        return found.dir;
+      };
+      expect(fs.existsSync(served('withheld'))).toBe(true);
 
-    // provider=codex owns /home/node/.codex itself, so the malformed home
-    // reaches it through the fallback branch — where the throw still stands.
-    await expect(mountsFor('codex', 'primary')).rejects.toThrow(/Unsafe codex auth file/);
+      const first = await spawnMounts(ag, 's-codex-snapshots-1', 'codex', fakeHome);
+      const second = await spawnMounts(ag, 's-codex-snapshots-2', 'codex', fakeHome);
+
+      const expected = ['codex', 'orchard'].map((repo) => ({
+        hostPath: served(repo),
+        containerPath: `${CODEX_PLUGIN_SNAPSHOT_CONTAINER_ROOT}/${repo}`,
+        readonly: true,
+      }));
+      expect(snapshotMounts(first)).toEqual(expected);
+      expect(snapshotMounts(second)).toEqual(expected);
+      expect(first.some((m) => m.containerPath === '/workspace/plugins/pantry')).toBe(true);
+      release();
+      await requestCodexPluginSnapshotRefresh({ reason: 'test-drain', repos: [] });
+      expect(built).toEqual([['codex', 'orchard', 'withheld'], ['pantry']]);
+    });
+
+    it('gives a peer container the snapshots only when its Codex credential is staged', async () => {
+      const fakeHome = path.join(TEST_ROOT, 'codex-peer-snapshots-home');
+      const pluginsDir = path.join(fakeHome, 'plugins');
+      for (const repo of ['codex', 'orchard', 'withheld']) {
+        fs.mkdirSync(path.join(pluginsDir, repo, '.codex-plugin'), { recursive: true });
+      }
+      useSnapshotStore(pluginsDir);
+      await requestCodexPluginSnapshotRefresh({ reason: 'test', repos: ['codex', 'orchard'] });
+      const peerMounts = async (folder: string) => {
+        const ag = group(`ag-${folder}`, folder);
+        await createAgentGroup(ag);
+        withWorkgroup(ag);
+        await ensureContainerConfig(ag.id);
+        initGroupFilesystem({ ...ag, workgroup_id: ag.folder }, { provider: 'claude' });
+        return snapshotMounts(await spawnMounts(ag, `s-${folder}`, 'claude', fakeHome)).map((m) => m.containerPath);
+      };
+
+      expect(await peerMounts('peer-no-credential')).toEqual([]);
+      writeContainerLogin(fakeHome, '.codex-containers-primary', 'invented-container-a');
+      expect(await peerMounts('peer-with-credential')).toEqual(
+        ['codex', 'orchard'].map((repo) => `${CODEX_PLUGIN_SNAPSHOT_CONTAINER_ROOT}/${repo}`),
+      );
+    });
   });
 
   // The withholding lever, and the only one: a group that excludes the `codex`
   // plugin gets neither the plugin nor the credential that rides on it.
-  it('withholds the host Codex home from a group that excludes the codex plugin', async () => {
+  it('withholds the Codex login from a group that excludes the codex plugin', async () => {
     const ag = group('ag-codex-excluded', 'codex-excluded');
     await createAgentGroup(ag);
     withWorkgroup(ag);
@@ -1291,10 +1764,8 @@ describe('buildMounts agent surfaces', async () => {
     initGroupFilesystem({ ...ag, workgroup_id: ag.folder }, { provider: 'claude' });
 
     const fakeHome = path.join(TEST_ROOT, 'codex-excluded-home');
-    const globalCodex = path.join(fakeHome, '.codex');
     fs.mkdirSync(path.join(fakeHome, 'plugins', 'codex'), { recursive: true });
-    fs.mkdirSync(globalCodex, { recursive: true });
-    fs.writeFileSync(path.join(globalCodex, 'auth.json'), '{}');
+    writeContainerLogin(fakeHome, '.codex-containers-primary', 'invented-container-a');
 
     const prevHome = process.env.HOME;
     process.env.HOME = fakeHome;
@@ -1313,7 +1784,7 @@ describe('buildMounts agent surfaces', async () => {
       else process.env.HOME = prevHome;
     }
 
-    expect(mounts.some((m) => m.containerPath === '/home/node/.codex')).toBe(false);
+    expect(mounts.some((m) => m.containerPath.startsWith('/home/node/.codex'))).toBe(false);
     expect(mounts.some((m) => m.containerPath === '/workspace/plugins/codex')).toBe(false);
   });
 
@@ -1347,14 +1818,23 @@ describe('buildMounts agent surfaces', async () => {
       else process.env.HOME = prevHome;
     }
 
-    const xdgHost = path.join(sessionDir(ag.id, 's-opencode-auth'), 'opencode-xdg');
+    const sessPath = sessionDir(ag.id, 's-opencode-auth');
+    const xdgHost = path.join(sessPath, 'opencode-xdg');
+    const configHost = path.join(sessionHostStateDirFor(sessPath), 'opencode-config');
+    expect(path.relative(path.resolve(sessPath), path.resolve(configHost)).startsWith('..')).toBe(true);
     expect(mounts).toContainEqual({ hostPath: xdgHost, containerPath: '/opencode-xdg', readonly: false });
-    const staged = path.join(xdgHost, 'opencode');
-    expect(fs.readdirSync(staged)).toEqual([OPENCODE_STAGED_CONFIG_FILE]);
+    expect(mounts).toContainEqual({
+      hostPath: configHost,
+      containerPath: '/opencode-config',
+      readonly: true,
+      hostProtectedReadonly: true,
+    });
+    expect(fs.readdirSync(path.join(xdgHost, 'opencode'))).toEqual([]);
+    expect(fs.readdirSync(configHost).sort()).toEqual(['.gitignore', OPENCODE_STAGED_CONFIG_FILE]);
     // A bare `opencode run` in this container runs the fleet default model
     // rather than OpenCode's own first-credentialed-provider guess, with
     // the placeholder key the gateway replaces.
-    expect(JSON.parse(fs.readFileSync(path.join(staged, OPENCODE_STAGED_CONFIG_FILE), 'utf8'))).toEqual({
+    expect(JSON.parse(fs.readFileSync(path.join(configHost, OPENCODE_STAGED_CONFIG_FILE), 'utf8'))).toEqual({
       $schema: 'https://opencode.ai/config.json',
       model: 'opencode-go/deepseek-v4.1-flash',
       provider: { 'opencode-go': { options: { apiKey: 'placeholder' } } },
@@ -1373,11 +1853,14 @@ describe('buildMounts agent surfaces', async () => {
 
     expect(OPENCODE_XDG_ENV).toEqual({
       XDG_DATA_HOME: '/opencode-xdg',
-      XDG_CONFIG_HOME: '/opencode-xdg',
-      // Names the staged default-model file explicitly: the entrypoint
-      // re-exports XDG_CONFIG_HOME to /tmp/.chromium, so the global-config
-      // lookup never reaches it (#887).
-      OPENCODE_CONFIG: '/opencode-xdg/opencode/opencode.json',
+      // Ephemeral container tmpfs matching container/entrypoint.sh so even `docker exec`
+      // never searches writable persisted /opencode-xdg for opencode.jsonc/plugins.
+      XDG_CONFIG_HOME: '/tmp/.chromium',
+      // Names the read-only staged config root explicitly so writable session
+      // state under /opencode-xdg is never searched for opencode.jsonc/plugins,
+      // and the entrypoint's XDG_CONFIG_HOME re-export never hides it.
+      OPENCODE_CONFIG: '/opencode-config/opencode.json',
+      OPENCODE_CONFIG_DIR: '/opencode-config',
     });
 
     const contribution = await providerContribution('opencode', ag, session('s-opencode-xdgenv', ag.id));
@@ -1385,6 +1868,86 @@ describe('buildMounts agent surfaces', async () => {
     expect(contribution.mounts).toContainEqual(
       expect.objectContaining({ containerPath: '/opencode-xdg', readonly: false }),
     );
+    expect(contribution.mounts).toContainEqual(
+      expect.objectContaining({ containerPath: '/opencode-config', readonly: true }),
+    );
+  });
+
+  it('routes provider spawn defaults without leaking claudeSpawnEnv, clobbering file precedence, or dropping the Claude fork opt-out', () => {
+    const warnings: string[] = [];
+    const onWarn = (msg: string) => warnings.push(msg);
+
+    const agyChannelArgs = providerSpawnDefaultEnvArgs(
+      'agy',
+      { model: 'gemini-4-neon', effort: 'high' },
+      { model: 'gemini-4-hydrogen', effort: 'xhigh' },
+      onWarn,
+    );
+    expect(agyChannelArgs).toEqual([
+      '-e',
+      'CLAUDE_CODE_FORK_SUBAGENT=0',
+      '-e',
+      'NANOCLAW_AGY_MODEL_OVERRIDE=gemini-4-hydrogen',
+      '-e',
+      'NANOCLAW_AGY_EFFORT_OVERRIDE=xhigh',
+    ]);
+    expect(agyChannelArgs.join(' ')).not.toContain('NANOCLAW_CLAUDE_MODEL');
+
+    // No channel pin: must not emit channel-override env vars from container.json scalars, or they would outrank
+    // providerConfig.model/effort inside the container, while keeping the headless Claude fork opt-out.
+    expect(providerSpawnDefaultEnvArgs('agy', { model: 'gemini-4-neon', effort: 'max' }, {}, onWarn)).toEqual([
+      '-e',
+      'CLAUDE_CODE_FORK_SUBAGENT=0',
+    ]);
+    expect(providerSpawnDefaultEnvArgs('codex', { defaultModel: 'gpt-6.2-sol', effort: 'ultra' }, {}, onWarn)).toEqual([
+      '-e',
+      'CLAUDE_CODE_FORK_SUBAGENT=0',
+    ]);
+
+    // Retained Claude channel pins after switching a group to agy must be dropped rather than crashing agy's schema.
+    expect(
+      providerSpawnDefaultEnvArgs(
+        'agy',
+        { model: 'gemini-4-neon' },
+        { model: 'claude-opus-5-5[1m]', effort: 'max' },
+        onWarn,
+      ),
+    ).toEqual(['-e', 'CLAUDE_CODE_FORK_SUBAGENT=0']);
+
+    const opencodeArgs = providerSpawnDefaultEnvArgs(
+      'opencode',
+      { model: 'opencode-go/deepseek-v4.1-flash', effort: 'high' },
+      { model: 'nvidia/moonshotai/kimi-k2.6', effort: 'max' },
+      onWarn,
+    );
+    expect(opencodeArgs).toEqual(['-e', 'CLAUDE_CODE_FORK_SUBAGENT=0']);
+    expect(warnings).toEqual([]);
+
+    const codexArgs = providerSpawnDefaultEnvArgs(
+      'codex',
+      { defaultModel: 'gpt-6-sol', effort: 'high' },
+      { model: 'gpt-6.2-sol', effort: 'ultra' },
+      onWarn,
+    );
+    expect(codexArgs).toEqual([
+      '-e',
+      'CLAUDE_CODE_FORK_SUBAGENT=0',
+      '-e',
+      'NANOCLAW_CODEX_MODEL_OVERRIDE=gpt-6.2-sol',
+      '-e',
+      'NANOCLAW_CODEX_EFFORT_OVERRIDE=ultra',
+    ]);
+
+    const claudeArgs = providerSpawnDefaultEnvArgs(
+      'claude',
+      { model: 'claude-sonnet-5-5', effort: 'xhigh' },
+      {},
+      onWarn,
+    );
+    expect(claudeArgs).toContain('NANOCLAW_CLAUDE_MODEL=claude-sonnet-5-5');
+    expect(claudeArgs).toContain('NANOCLAW_EFFORT_OVERRIDE=xhigh');
+    expect(claudeArgs.filter((entry) => entry === 'CLAUDE_CODE_FORK_SUBAGENT=0')).toHaveLength(1);
+    expect(warnings).toEqual([]);
   });
 
   // Same rule as the peer Codex credential (round-3 review): OpenCode is a PEER
@@ -1408,6 +1971,7 @@ describe('buildMounts agent surfaces', async () => {
     const mounts = await buildMounts(ag, sess, containerConfig(), 'claude', {}, ag.folder);
 
     expect(mounts.some((m) => m.containerPath === '/opencode-xdg')).toBe(false);
+    expect(mounts.some((m) => m.containerPath === '/opencode-config')).toBe(false);
     expect(mounts.some((m) => m.containerPath === '/workspace')).toBe(true);
     expect(log.warn).toHaveBeenCalledWith(
       expect.stringContaining('OpenCode tree withheld'),
@@ -1419,7 +1983,7 @@ describe('buildMounts agent surfaces', async () => {
   // (src/container-runner.ts). Drop or invert it and an OpenCode session gets
   // /opencode-xdg twice — once from the provider contribution, once from the
   // fleet-wide staging — which Docker rejects, so every opencode spawn fails.
-  it('mounts /opencode-xdg exactly once for an OpenCode session', async () => {
+  it('mounts /opencode-xdg and /opencode-config exactly once for an OpenCode session', async () => {
     const ag = group('ag-opencode-once', 'opencode-once');
     await createAgentGroup(ag);
     withWorkgroup(ag);
@@ -1431,6 +1995,114 @@ describe('buildMounts agent surfaces', async () => {
     const mounts = await buildMounts(ag, sess, containerConfig(), 'opencode', contribution, ag.folder);
 
     expect(mounts.filter((m) => m.containerPath === '/opencode-xdg')).toHaveLength(1);
+    expect(mounts.filter((m) => m.containerPath === '/opencode-config')).toEqual([
+      expect.objectContaining({ containerPath: '/opencode-config', readonly: true, hostProtectedReadonly: true }),
+    ]);
+  });
+
+  it('rejects an allowlisted read-write mount of data/v2-sessions into /workspace/extra so opencode-config stays read-only', async () => {
+    const ag = group('ag-opencode-extra-rw', 'opencode-extra-rw');
+    await createAgentGroup(ag);
+    withWorkgroup(ag);
+    await ensureContainerConfig(ag.id);
+    initGroupFilesystem({ ...ag, workgroup_id: ag.folder }, { provider: 'opencode' });
+
+    const sessionsRoot = path.join(DATA_DIR, 'v2-sessions');
+    fs.mkdirSync(sessionsRoot, { recursive: true });
+    fs.writeFileSync(
+      path.join(TEST_ROOT, 'mount-allowlist.json'),
+      JSON.stringify({ allowedRoots: [{ path: sessionsRoot, allowReadWrite: true }], blockedPatterns: [] }),
+    );
+
+    const cfg: ContainerConfig = {
+      ...containerConfig(),
+      additionalMounts: [{ hostPath: sessionsRoot, containerPath: 'v2-sessions', readonly: false }],
+    };
+
+    for (const provider of ['opencode', 'claude'] as const) {
+      const sess = session(`s-extra-rw-${provider}`, ag.id);
+      const contribution = provider === 'opencode' ? await providerContribution('opencode', ag, sess) : {};
+      const mounts = await buildMounts(ag, sess, cfg, provider, contribution, ag.folder);
+      const configHost = fs.realpathSync(
+        path.join(sessionHostStateDirFor(sessionDir(ag.id, sess.id)), 'opencode-config'),
+      );
+
+      expect(mounts.some((m) => m.containerPath === '/workspace/extra/v2-sessions')).toBe(false);
+      expect(mounts.some((m) => m.containerPath === '/opencode-config' && m.readonly)).toBe(true);
+      expect(mounts.some((m) => m.containerPath === '/workspace' && !m.readonly)).toBe(true);
+      for (const m of mounts) {
+        if (m.readonly) continue;
+        const resolved = fs.realpathSync(m.hostPath);
+        expect(
+          resolved === configHost ||
+            configHost.startsWith(resolved + path.sep) ||
+            resolved.startsWith(configHost + path.sep),
+        ).toBe(false);
+      }
+    }
+  });
+
+  it('rejects allowlisted rw mounts targeting another session or leftover staged opencode-config even when OpenCode staging is withheld', async () => {
+    const ag = group('ag-opencode-cross-rw', 'opencode-cross-rw');
+    await createAgentGroup(ag);
+    withWorkgroup(ag);
+    await ensureContainerConfig(ag.id);
+    initGroupFilesystem({ ...ag, workgroup_id: ag.folder }, { provider: 'claude' });
+
+    const sess = session('s-withheld-rw', ag.id);
+    const sessPath = sessionDir(ag.id, sess.id);
+    const ownLeftoverConfig = path.join(sessionHostStateDirFor(sessPath), 'opencode-config');
+    const otherSessionPath = sessionDir('ag-other', 's-other');
+    const otherConfig = path.join(sessionHostStateDirFor(otherSessionPath), 'opencode-config');
+    fs.mkdirSync(sessPath, { recursive: true });
+    fs.mkdirSync(ownLeftoverConfig, { recursive: true });
+    fs.mkdirSync(otherConfig, { recursive: true });
+    // Wedge this session's opencode-xdg with a symlink so non-OpenCode staging is withheld (no /opencode-config mount).
+    fs.symlinkSync(path.join(TEST_ROOT, 'home'), path.join(sessPath, 'opencode-xdg'), 'dir');
+
+    const sessionsRoot = path.join(DATA_DIR, 'v2-sessions');
+    fs.writeFileSync(
+      path.join(TEST_ROOT, 'mount-allowlist.json'),
+      JSON.stringify({ allowedRoots: [{ path: sessionsRoot, allowReadWrite: true }], blockedPatterns: [] }),
+    );
+
+    const cfg: ContainerConfig = {
+      ...containerConfig(),
+      additionalMounts: [
+        { hostPath: ownLeftoverConfig, containerPath: 'own-leftover', readonly: false },
+        { hostPath: otherConfig, containerPath: 'other-config', readonly: false },
+        { hostPath: path.dirname(otherConfig), containerPath: 'other-state', readonly: false },
+      ],
+    };
+
+    const mounts = await buildMounts(ag, sess, cfg, 'claude', {}, ag.folder);
+
+    expect(mounts.some((m) => m.containerPath === '/opencode-config')).toBe(false);
+    expect(mounts.some((m) => m.containerPath === '/workspace/extra/own-leftover')).toBe(false);
+    expect(mounts.some((m) => m.containerPath === '/workspace/extra/other-config')).toBe(false);
+    expect(mounts.some((m) => m.containerPath === '/workspace/extra/other-state')).toBe(false);
+    expect(mounts.some((m) => m.containerPath === '/workspace' && !m.readonly)).toBe(true);
+  });
+
+  it('refuses to follow a symlinked .context parent when staging opencode-config', async () => {
+    const ag = group('ag-opencode-ctx-link', 'opencode-ctx-link');
+    await createAgentGroup(ag);
+    withWorkgroup(ag);
+    await ensureContainerConfig(ag.id);
+    initGroupFilesystem({ ...ag, workgroup_id: ag.folder }, { provider: 'claude' });
+
+    const sess = session('s-ctx-link', ag.id);
+    const sessPath = sessionDir(ag.id, sess.id);
+    const outside = path.join(TEST_ROOT, 'outside-context');
+    fs.mkdirSync(sessPath, { recursive: true });
+    fs.mkdirSync(outside, { recursive: true });
+    fs.symlinkSync(outside, path.join(path.dirname(sessPath), '.context'), 'dir');
+
+    const mounts = await buildMounts(ag, sess, containerConfig(), 'claude', {}, ag.folder);
+
+    expect(mounts.some((m) => m.containerPath === '/opencode-config')).toBe(false);
+    expect(mounts.some((m) => m.containerPath === '/opencode-xdg')).toBe(false);
+    expect(fs.readdirSync(outside)).toEqual([]);
   });
 
   it('uses the OpenCode Go default at high effort when no DB override exists', async () => {
@@ -1463,6 +2135,7 @@ describe('buildMounts agent surfaces', async () => {
   });
 
   it('mounts one shared kernel-lock inode for real Claude, Codex, and OpenCode build plans', async () => {
+    writeContainerLogin(path.join(TEST_ROOT, 'home'), '.codex-containers-primary', 'invented-container-a');
     const workgroupId = 'shared-house';
     const providerGroups = [
       { provider: 'claude', ag: group('ag-lock-claude', 'lock-claude') },
@@ -1975,6 +2648,85 @@ describe('buildMounts agent surfaces', async () => {
     const again = await buildMounts(ag, session('s-tag-2', ag.id), config, 'claude', {}, 'tag-wg');
     const staged = again.find((mount) => mount.containerPath === '/home/node/.snowflake')!.hostPath;
     expect(fs.readFileSync(path.join(staged, 'connections.toml'), 'utf8')).toBe(unsupported);
+  });
+
+  it('stages a dev-login Snowflake connection in exactly the shape the destructive guard trusts', async () => {
+    const home = process.env.HOME!;
+    fs.mkdirSync(path.join(home, '.snowflake', 'keys'), { recursive: true });
+    fs.writeFileSync(path.join(home, '.snowflake', 'keys', 'dev.p8'), 'not-a-real-key');
+    fs.writeFileSync(
+      path.join(home, '.snowflake', 'connections.toml'),
+      [
+        '[dev_login]',
+        'account = "example-acct"',
+        'user = "AGENT_DEV"',
+        'role = "DEV_ROLE"',
+        'warehouse = "EXAMPLE_WH"',
+        'database = "DEV_DB"',
+        'schema = "PUBLIC"',
+        'authenticator = "SNOWFLAKE_JWT"',
+        `private_key_path = "${path.join(home, '.snowflake', 'keys', 'dev.p8')}"`,
+        '[other_login]',
+        'account = "example-acct"',
+        'user = "AGENT_OTHER"',
+        '',
+      ].join('\n'),
+    );
+    const ag = group('ag-dev-login', 'dev-login-folder');
+    await createAgentGroup(ag);
+    assignWorkgroup(ag, 'dev-login-wg');
+    await ensureContainerConfig(ag.id);
+    initGroupFilesystem(ag, {});
+
+    const config = { ...containerConfig(), tools: ['snowflake:dev_login'] };
+    const mounts = await buildMounts(ag, session('s-dev-login', ag.id), config, 'claude', {}, 'dev-login-wg');
+    const staged = mounts.find((mount) => mount.containerPath === '/home/node/.snowflake')!.hostPath;
+
+    // The guard parses the whole file with a real TOML parser and trusts nothing if it throws, so a second
+    // `[dev_login]` header or a repeated key is a failure here too, not a merge. Only the one-line `key = value` and
+    // `key = { K = "string" }` forms the stager emits are read; any other line fails as unparsed.
+    const shapeOf = (toml: string): Record<string, unknown> => {
+      const lines = toml.split('\n').filter((l) => l.trim());
+      const headers = lines.filter((l) => l.startsWith('['));
+      if (headers.length !== 1 || headers[0] !== '[dev_login]') return { headers };
+      const shape: Record<string, unknown> = {};
+      for (const line of lines.filter((l) => !l.startsWith('['))) {
+        const kv = line.match(/^([A-Za-z0-9_]+) = (.*)$/);
+        if (!kv) return { unparsed: line };
+        const [, key, value] = kv;
+        if (key in shape) return { duplicate: key };
+        const table = value.match(/^\{ (.*) \}$/);
+        if (/^"(?:[^"\\]|\\.)*"$/.test(value)) shape[key] = typeof JSON.parse(value);
+        else if (table) {
+          const inner: Record<string, string> = {};
+          for (const pair of table[1].split(', ')) {
+            const p = pair.match(/^([A-Za-z0-9_]+) = ("(?:[^"\\]|\\.)*")$/);
+            if (!p || p[1] in inner) return { unparsed: line };
+            inner[p[1]] = typeof JSON.parse(p[2]);
+          }
+          shape[key] = inner;
+        } else shape[key] = `not a string: ${value}`;
+      }
+      return shape;
+    };
+
+    expect(
+      shapeOf(fs.readFileSync(path.join(staged, 'connections.toml'), 'utf8')),
+      'The staged dev-login connection changed shape. The destructive guard in davekim917/bootstrap ' +
+        '(plugins/workflow-agents/hooks/guards/block-destructive-core.ts: TRUSTED_CONNECTION_KEYS and ' +
+        'trustedConnectionEntry) trusts only this key set and these value types. Update it in the same change, ' +
+        'or every verified dev login silently loses its exemption and its statements go to approval.',
+    ).toEqual({
+      account: 'string',
+      user: 'string',
+      role: 'string',
+      warehouse: 'string',
+      database: 'string',
+      schema: 'string',
+      authenticator: 'string',
+      private_key_path: 'string',
+      session_parameters: { QUERY_TAG: 'string' },
+    });
   });
 
   it('mounts a workgroup-scoped plugin only for groups in its workgroups (src/plugin-scopes.ts)', async () => {
@@ -2784,5 +3536,112 @@ describe('runner session context file', () => {
       containerPath: '/app/.nanoclaw-session.json',
       readonly: true,
     });
+  });
+});
+
+describe('one archive projection per agent group', () => {
+  it('mounts the same group file into every session and keeps none inside a session', async () => {
+    const ag = group('archive-shared', 'archive-shared');
+    await createAgentGroup(ag);
+    withWorkgroup(ag);
+    await ensureContainerConfig(ag.id);
+    const first = session('archive-shared-one', ag.id);
+    const second = session('archive-shared-two', ag.id);
+    // A session an older host spawned still holds its own projection and that projection's stamp.
+    const secondDir = sessionDir(ag.id, second.id);
+    fs.mkdirSync(secondDir, { recursive: true });
+    fs.writeFileSync(path.join(secondDir, 'archive.db'), 'a per-session copy from an older host');
+    const oldStamp = archiveProjectionStampPath(path.join(secondDir, 'archive.db'));
+    fs.mkdirSync(path.dirname(oldStamp), { recursive: true });
+    fs.writeFileSync(oldStamp, '{}');
+
+    const sources: string[] = [];
+    for (const sess of [first, second]) {
+      const mounts = await buildMounts(ag, sess, containerConfig(), 'claude', {}, ag.folder);
+      const archive = mounts.filter((m) => m.containerPath === '/opt/nanoclaw/archive');
+      expect(archive).toHaveLength(1);
+      expect(archive[0].readonly).toBe(true);
+      expect(mounts.some((m) => m.containerPath === '/workspace/archive.db')).toBe(false);
+      sources.push(archive[0].hostPath);
+      expect(fs.readlinkSync(path.join(sessionDir(ag.id, sess.id), 'archive.db'))).toBe(
+        '/opt/nanoclaw/archive/archive.db',
+      );
+    }
+
+    const groupDir = path.dirname(archiveProjectionPath(ag.id));
+    expect(sources).toEqual([groupDir, groupDir]);
+    expect(fs.readdirSync(path.join(DATA_DIR, 'archive-projections'))).toEqual(['archive-shared']);
+    expect(fs.readdirSync(groupDir)).toEqual(['archive.db']);
+    expect(fs.existsSync(oldStamp)).toBe(false);
+  });
+
+  it('keeps the projection a failed membership lookup narrows inside that session', async () => {
+    const ag = group('archive-degraded', 'archive-degraded');
+    await createAgentGroup(ag);
+    withWorkgroup(ag);
+    await ensureContainerConfig(ag.id);
+    const sess = session('archive-degraded-one', ag.id);
+    centralLeaseFaults.add('workgroup projection membership');
+    let mounts;
+    try {
+      mounts = await buildMounts(ag, sess, containerConfig(), 'claude', {}, ag.folder);
+    } finally {
+      centralLeaseFaults.clear();
+    }
+
+    const sessionCopy = path.join(sessionDir(ag.id, sess.id), 'archive.db');
+    expect(mounts.find((m) => m.containerPath === '/workspace/archive.db')).toEqual({
+      hostPath: sessionCopy,
+      containerPath: '/workspace/archive.db',
+      readonly: true,
+    });
+    expect(fs.lstatSync(sessionCopy).isFile()).toBe(true);
+    expect(mounts.some((m) => m.containerPath === '/opt/nanoclaw/archive')).toBe(false);
+    expect(fs.existsSync(path.dirname(archiveProjectionPath(ag.id)))).toBe(false);
+  });
+
+  it('never writes through a link a container left where its narrowed projection was', async () => {
+    const ag = group('archive-planted', 'archive-planted');
+    await createAgentGroup(ag);
+    withWorkgroup(ag);
+    await ensureContainerConfig(ag.id);
+    const sess = session('archive-planted-one', ag.id);
+    const degradedSpawn = async () => {
+      centralLeaseFaults.add('workgroup projection membership');
+      try {
+        await buildMounts(ag, sess, containerConfig(), 'claude', {}, ag.folder);
+      } finally {
+        centralLeaseFaults.clear();
+      }
+    };
+    await degradedSpawn();
+    const sessionCopy = path.join(sessionDir(ag.id, sess.id), 'archive.db');
+    const otherGroupFile = path.join(DATA_DIR, 'another-group-projection.db');
+    fs.renameSync(sessionCopy, otherGroupFile);
+    fs.symlinkSync(otherGroupFile, sessionCopy);
+    const digest = () => crypto.createHash('sha256').update(fs.readFileSync(otherGroupFile)).digest('hex');
+    const untouched = digest();
+    archiveMessage(
+      {
+        id: 'planted-later',
+        agentGroupId: ag.id,
+        messagingGroupId: null,
+        channelType: 'slack',
+        channelName: null,
+        platformId: 'slack:C001',
+        threadId: 'slack:C001:t1',
+        role: 'user',
+        senderId: 'u-1',
+        senderName: 'Example User',
+        text: 'a question after the link was planted',
+        sentAt: '2026-01-02T00:00:00.000Z',
+      },
+      { workgroupId: null },
+    );
+
+    await degradedSpawn();
+
+    expect(digest()).toBe(untouched);
+    expect(fs.lstatSync(sessionCopy).isFile()).toBe(true);
   });
 });

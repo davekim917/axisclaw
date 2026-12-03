@@ -10,6 +10,7 @@ import path from 'path';
 
 import { readContainerConfig } from '../container-config.js';
 import { getContainerConfig } from '../db/container-configs.js';
+import { isOpenCodeModelSlug, vocabFor } from '../flag-parser.js';
 import {
   assertRealDirectory,
   removeUntrustedPathEntry,
@@ -33,6 +34,8 @@ import {
   resolvePluginRoots,
   resolveRealPath,
 } from '../plugin-skill-discovery.js';
+import { resolveOpenCodeModelAlias } from '../opencode-model-aliases.js';
+import { sessionHostStateDirFor } from '../session-manager.js';
 import { registerProviderContainerConfig, type VolumeMount } from './provider-container-registry.js';
 
 // The ONLY place the fleet default lives; no DB row shadows it. DeepSeek models on Go are China-hosted: the OpenCode
@@ -179,25 +182,26 @@ export function copyOpenCodeSkills(source: string, target: string, options: Copy
       if (stat === undefined) return false;
       // Only a LINK can still reach out of the plugin tree.
       if (!stat.isSymbolicLink()) return true;
-      // `dereference: true` copies whatever the link resolves to into a container mount, and a plugin link can be
-      // repointed after the mirror sync, so containment is re-decided here on a separator boundary.
-      const resolved = resolveRealPath(sourcePath);
-      // Dangling: a stale link must not wedge the spawn.
-      if (resolved === null) return false;
-      const roots = name ? rootsFor(name) : allowedRoots;
-      if (!roots.some((root) => isWithinResolvedRoot(resolved, root))) {
-        log.warn('OpenCode skill mirror link resolves outside its plugin repository; not copying it', {
-          link: sourcePath,
-          resolved,
-        });
-        return false;
-      }
-      // A FIFO, socket or device node passes containment and then makes `cpSync` throw, failing the whole spawn.
-      const targetStat = fs.statSync(resolved, { throwIfNoEntry: false });
-      if (targetStat === undefined || !(targetStat.isFile() || targetStat.isDirectory())) return false;
-      return true;
+      return skillLinkCopyAllowed(sourcePath, name ? rootsFor(name) : allowedRoots);
     },
   });
+}
+
+/**
+ * Whether a link in a host skill tree may be dereferenced into a container copy. A plugin link can be repointed at any
+ * time, so containment is decided at copy time, on a separator boundary.
+ */
+export function skillLinkCopyAllowed(link: string, roots: readonly string[]): boolean {
+  const resolved = resolveRealPath(link);
+  // Dangling: a stale link must not wedge the spawn.
+  if (resolved === null) return false;
+  if (!roots.some((root) => isWithinResolvedRoot(resolved, root))) {
+    log.warn('Skill link resolves outside its plugin repository; not copying it', { link, resolved });
+    return false;
+  }
+  // A FIFO, socket or device node passes containment and then makes `cpSync` throw, failing the whole spawn.
+  const targetStat = fs.statSync(resolved, { throwIfNoEntry: false });
+  return targetStat !== undefined && (targetStat.isFile() || targetStat.isDirectory());
 }
 
 /**
@@ -220,12 +224,14 @@ function resolveScopedOpenCodeEnv(
  * Read by the container provider at startup; inert when unset. CONTEXT_LIMIT and OUTPUT_LIMIT re-enable
  * auto-compaction for a model OpenCode's registry does not know (an undeclared model's limit is 0, which silently
  * disables it); a half-set pair is dropped. INPUT_MODALITIES (image, pdf, audio, video) lets non-text parts reach an
- * undeclared model at all.
+ * undeclared model at all. BEDROCK_REGION picks the `bedrock-runtime` endpoint's region, which must match the host
+ * pattern of the vault secret that authenticates it.
  */
 const OPENCODE_MODEL_CAPABILITY_VARS = [
   'OPENCODE_MODEL_CONTEXT_LIMIT',
   'OPENCODE_MODEL_OUTPUT_LIMIT',
   'OPENCODE_MODEL_INPUT_MODALITIES',
+  'OPENCODE_BEDROCK_REGION',
 ] as const;
 
 interface OpenCodeSourcePaths {
@@ -255,29 +261,8 @@ function resolveOpenCodeSourcePaths(
 /** Container path the session XDG tree is mounted at, for every provider. */
 export const OPENCODE_XDG_CONTAINER_PATH = '/opencode-xdg';
 
-/**
- * Points OpenCode at the staged tree: state under `$XDG_DATA_HOME/opencode/`, agents under
- * `$XDG_CONFIG_HOME/opencode/agent/`. Non-OpenCode containers get these too; nothing else in the image reads them.
- * `XDG_CONFIG_HOME` is DEAD for the runner and its children, since the entrypoint re-exports it after Docker applies
- * this env; both are still declared for `docker exec` shells, which skip the entrypoint. `OPENCODE_CONFIG` names the
- * staged default-model config explicitly for that reason; it ranks below the inline `OPENCODE_CONFIG_CONTENT` the
- * OpenCode provider's own container uses.
- */
-export const OPENCODE_XDG_ENV: Readonly<Record<string, string>> = Object.freeze({
-  XDG_DATA_HOME: OPENCODE_XDG_CONTAINER_PATH,
-  XDG_CONFIG_HOME: OPENCODE_XDG_CONTAINER_PATH,
-  OPENCODE_CONFIG: `${OPENCODE_XDG_CONTAINER_PATH}/opencode/opencode.json`,
-});
-
-export interface StagedOpenCodeXdg {
-  mounts: VolumeMount[];
-  env: Readonly<Record<string, string>>;
-  /** `<sessionDir>/opencode-xdg/opencode` — where the provider adds the rest. */
-  opencodeSubdir: string;
-}
-
-/** What OpenCode sends as the provider key; the gateway overwrites it with the vault secret for that host. */
-const OPENCODE_GATEWAY_API_KEY = 'placeholder';
+/** Container path the read-only staged OpenCode config, agents and skills are mounted at, for every provider. */
+export const OPENCODE_CONFIG_CONTAINER_PATH = '/opencode-config';
 
 /**
  * The global config in every staged tree: the fleet default model, and the gateway placeholder as its provider's key.
@@ -287,6 +272,41 @@ const OPENCODE_GATEWAY_API_KEY = 'placeholder';
  * this file.
  */
 export const OPENCODE_STAGED_CONFIG_FILE = 'opencode.json';
+
+/**
+ * Points OpenCode at two mounts: writable per-session state (`opencode.db`) under `$XDG_DATA_HOME/opencode/`, and
+ * read-only host-staged config/agents/skills under `$OPENCODE_CONFIG_DIR` (staged outside `sessionDir` under the
+ * session's host-owned state root so no writable `/workspace` path aliases it). `XDG_CONFIG_HOME` is pinned to the
+ * ephemeral `/tmp/.chromium` dir that `container/entrypoint.sh` also exports, so even `docker exec` shells never
+ * search writable persisted `/opencode-xdg` for `opencode.jsonc` or local plugins. Non-OpenCode containers get these
+ * too; nothing else in the image reads them. `OPENCODE_CONFIG` ranks below the inline `OPENCODE_CONFIG_CONTENT` the
+ * OpenCode provider's own container uses.
+ */
+export const OPENCODE_XDG_ENV: Readonly<Record<string, string>> = Object.freeze({
+  XDG_DATA_HOME: OPENCODE_XDG_CONTAINER_PATH,
+  XDG_CONFIG_HOME: '/tmp/.chromium',
+  OPENCODE_CONFIG: `${OPENCODE_CONFIG_CONTAINER_PATH}/${OPENCODE_STAGED_CONFIG_FILE}`,
+  OPENCODE_CONFIG_DIR: OPENCODE_CONFIG_CONTAINER_PATH,
+});
+
+export interface StagedOpenCodeXdg {
+  mounts: VolumeMount[];
+  env: Readonly<Record<string, string>>;
+  /** `<sessionDir>/opencode-xdg/opencode` — writable per-session state dir (`opencode.db`). */
+  opencodeSubdir: string;
+  /** `<sessionHostStateDir>/opencode-config` — host-owned read-only staged config root outside `sessionDir`. */
+  opencodeConfigDir: string;
+}
+
+/** What OpenCode sends as the provider key; the gateway overwrites it with the vault secret for that host. */
+const OPENCODE_GATEWAY_API_KEY = 'placeholder';
+
+/**
+ * Matches what pinned OpenCode v1.18.34's `Config.ensureGitignore` writes into `OPENCODE_CONFIG_DIR`; staging it on
+ * the host prevents an unhandled `EROFS` crash when `/opencode-config` is mounted read-only.
+ */
+const OPENCODE_STAGED_GITIGNORE_CONTENT = 'node_modules\npackage.json\nbun.lock\n.gitignore\n';
+
 function stagedOpenCodeConfig(): string {
   return (
     JSON.stringify(
@@ -302,35 +322,96 @@ function stagedOpenCodeConfig(): string {
 }
 
 /**
- * Stages the session-private OpenCode XDG tree with the default-model config and nothing more: every container gets
- * this so any agent can drive `opencode` headless, while agents, skills and opencode.db belong to the OpenCode
- * provider's contribution. An `auth.json` left by an earlier spawn or written by the prior container is removed, so
- * OpenCode never reads a credential from disk. The dirs were writable by the prior container, so every managed entry
- * is recreated without following a path it may have replaced with a symlink.
+ * Mirrors OpenCode's runtime effort clamp (`minimal` -> `low`, `xhigh` -> `high`) so existing DB rows stay consistent
+ * across respawns instead of jumping to `DEFAULT_OPENCODE_EFFORT`.
+ */
+function resolveOpenCodeDbEffort(raw: string | null | undefined): string {
+  const normalized = raw?.trim().toLowerCase();
+  if (!normalized) return DEFAULT_OPENCODE_EFFORT;
+  if (normalized === 'minimal') return 'low';
+  if (normalized === 'xhigh') return 'high';
+  return vocabFor('opencode').validEfforts.has(normalized) ? normalized : DEFAULT_OPENCODE_EFFORT;
+}
+
+/**
+ * Stages two session-private OpenCode trees: a writable XDG state tree for `opencode.db` (with `auth.json` and any
+ * legacy staged config/agents/skills removed so OpenCode never reads credentials or stale config from writable state),
+ * and a freshly recreated read-only config tree outside `sessionDir` (under `sessionHostStateDirFor`, reclaimed with
+ * the session) carrying `opencode.json` and `.gitignore`. Every container gets both mounts so any agent can drive
+ * `opencode` headless while agents, skills and opencode.db belong to the OpenCode provider's contribution. Because
+ * `sessionDir` is writable by the prior container, every managed entry is validated or replaced without following
+ * symlinks.
  */
 export function stageOpenCodeXdg(sessionDir: string): StagedOpenCodeXdg {
+  const groupSessionsDir = path.dirname(sessionDir);
+  const sessionsRoot = path.dirname(groupSessionsDir);
+  if (fs.lstatSync(groupSessionsDir, { throwIfNoEntry: false }) === undefined) {
+    fs.mkdirSync(groupSessionsDir, { recursive: true });
+  }
+  assertRealDirectory(groupSessionsDir);
+  if (fs.lstatSync(sessionDir, { throwIfNoEntry: false }) === undefined) {
+    fs.mkdirSync(sessionDir);
+  }
+  assertRealDirectory(sessionDir);
+
   const opencodeDir = path.join(sessionDir, 'opencode-xdg');
   const opencodeSubdir = path.join(opencodeDir, 'opencode');
-  if (fs.lstatSync(opencodeDir, { throwIfNoEntry: false }) === undefined)
-    fs.mkdirSync(opencodeDir, { recursive: true });
+  if (fs.lstatSync(opencodeDir, { throwIfNoEntry: false }) === undefined) {
+    fs.mkdirSync(opencodeDir);
+  }
   assertRealDirectory(opencodeDir);
   if (fs.lstatSync(opencodeSubdir, { throwIfNoEntry: false }) === undefined) fs.mkdirSync(opencodeSubdir);
   assertRealDirectory(opencodeSubdir);
 
   removeUntrustedPathEntry(opencodeSubdir, 'auth.json');
-  replaceUntrustedFile(opencodeSubdir, OPENCODE_STAGED_CONFIG_FILE, stagedOpenCodeConfig());
+  removeUntrustedPathEntry(opencodeSubdir, OPENCODE_STAGED_CONFIG_FILE);
+  removeUntrustedPathEntry(opencodeSubdir, 'agent');
+  removeUntrustedPathEntry(opencodeSubdir, 'skill');
+
+  // Validate every directory segment along `<sessionsRoot>/<group>/.context/<session>.state/opencode-config` so a
+  // symlinked `.context` or group parent cannot redirect staged config outside `sessionsRoot`, where
+  // `mount-source-gate.ts` would not match the session layout.
+  const hostStateDir = sessionHostStateDirFor(sessionDir);
+  const contextDir = path.dirname(hostStateDir);
+  if (fs.lstatSync(contextDir, { throwIfNoEntry: false }) === undefined) {
+    fs.mkdirSync(contextDir);
+  }
+  assertRealDirectory(contextDir);
+  if (fs.lstatSync(hostStateDir, { throwIfNoEntry: false }) === undefined) {
+    fs.mkdirSync(hostStateDir);
+  }
+  assertRealDirectory(hostStateDir);
+  const opencodeConfigDir = replaceUntrustedDirectory(hostStateDir, 'opencode-config');
+  assertRealDirectory(opencodeConfigDir);
+  const realSessionsRoot = fs.realpathSync(sessionsRoot);
+  const realConfigDir = fs.realpathSync(opencodeConfigDir);
+  const relFromSessionsRoot = path.relative(realSessionsRoot, realConfigDir);
+  if (!relFromSessionsRoot || relFromSessionsRoot.startsWith('..') || path.isAbsolute(relFromSessionsRoot)) {
+    throw new Error(`Unsafe runtime directory (staged opencode-config escapes sessions root): ${opencodeConfigDir}`);
+  }
+  replaceUntrustedFile(opencodeConfigDir, OPENCODE_STAGED_CONFIG_FILE, stagedOpenCodeConfig());
+  replaceUntrustedFile(opencodeConfigDir, '.gitignore', OPENCODE_STAGED_GITIGNORE_CONTENT);
 
   return {
-    mounts: [{ hostPath: opencodeDir, containerPath: OPENCODE_XDG_CONTAINER_PATH, readonly: false }],
+    mounts: [
+      { hostPath: opencodeDir, containerPath: OPENCODE_XDG_CONTAINER_PATH, readonly: false },
+      {
+        hostPath: opencodeConfigDir,
+        containerPath: OPENCODE_CONFIG_CONTAINER_PATH,
+        readonly: true,
+        hostProtectedReadonly: true,
+      },
+    ],
     env: OPENCODE_XDG_ENV,
     opencodeSubdir,
+    opencodeConfigDir,
   };
 }
 
 registerProviderContainerConfig('opencode', async (ctx) => {
   const hostHome = ctx.hostEnv.HOME || os.homedir();
   const staged = stageOpenCodeXdg(ctx.sessionDir);
-  const opencodeSubdir = staged.opencodeSubdir;
+  const opencodeConfigDir = staged.opencodeConfigDir;
 
   let hostAgentsDir: string | null = null;
   let hostSkillsDir: string | null = null;
@@ -340,21 +421,18 @@ registerProviderContainerConfig('opencode', async (ctx) => {
     if (fs.existsSync(source.skillsDir)) hostSkillsDir = source.skillsDir;
   }
 
-  removeUntrustedPathEntry(opencodeSubdir, 'agent');
   if (hostAgentsDir) {
-    // Copied per session, not bind-mounted, so the host-synced definitions stay read-only from the container's view.
-    const targetAgentsDir = replaceUntrustedDirectory(opencodeSubdir, 'agent');
+    const targetAgentsDir = replaceUntrustedDirectory(opencodeConfigDir, 'agent');
     for (const entry of fs.readdirSync(hostAgentsDir)) {
       if (!entry.endsWith('.md')) continue;
       fs.copyFileSync(path.join(hostAgentsDir, entry), path.join(targetAgentsDir, entry));
     }
   }
 
-  removeUntrustedPathEntry(opencodeSubdir, 'skill');
   if (hostSkillsDir) {
     // Dereferenced: the mirror's links point at plugin source the container does not mount. A stale link must not
     // wedge the spawn, and the host-owned source is never pruned; only the copy is filtered.
-    const targetSkillsDir = replaceUntrustedDirectory(opencodeSubdir, 'skill');
+    const targetSkillsDir = replaceUntrustedDirectory(opencodeConfigDir, 'skill');
     // Exclusions come from the authoritative container.json. The walk uses `os.homedir()`, the root the mirror was
     // built from, not `hostHome`: were they to differ, the drop set would be silently empty.
     const pluginsRoot = path.join(os.homedir(), 'plugins');
@@ -378,10 +456,16 @@ registerProviderContainerConfig('opencode', async (ctx) => {
     });
   }
 
-  // The code-level default is the floor and the DB value overrides it. No `.env` scoped model/provider vars: the DB is
-  // authoritative.
-  const dbConfig = await getContainerConfig(ctx.agentGroupId);
-  const model = dbConfig?.model ?? DEFAULT_OPENCODE_MODEL;
+  // The code-level default is the floor and the DB value overrides it when the row belongs to OpenCode. During a
+  // provider fallback (or when the DB row is for another primary provider) the DB's model/effort belong to the primary
+  // and must never leak into OpenCode; pinned fallback overrides are layered on top by container-runner.
+  const dbConfig = ctx.providerFallbackApplied ? undefined : await getContainerConfig(ctx.agentGroupId);
+  const dbProvider = dbConfig?.provider?.toLowerCase() ?? null;
+  const isOpenCodeDbRow = dbProvider === 'opencode';
+  const storedModel = dbProvider === null || isOpenCodeDbRow ? dbConfig?.model?.trim() : undefined;
+  const rawModel = storedModel ? resolveOpenCodeModelAlias(storedModel) : undefined;
+  const hasValidOpenCodeModel = Boolean(rawModel && isOpenCodeModelSlug(rawModel));
+  const model = hasValidOpenCodeModel ? rawModel! : DEFAULT_OPENCODE_MODEL;
   const slash = model.indexOf('/');
   const modelProvider = slash > 0 ? model.slice(0, slash) : DEFAULT_OPENCODE_PROVIDER;
 
@@ -392,7 +476,9 @@ registerProviderContainerConfig('opencode', async (ctx) => {
   // model prefix so the two cannot disagree. NOT dbConfig.provider, which selects the agent runtime.
   env.OPENCODE_PROVIDER = modelProvider;
 
-  env.OPENCODE_EFFORT = dbConfig?.effort ?? DEFAULT_OPENCODE_EFFORT;
+  // A NULL db provider represents Claude unless the row carries a valid OpenCode model slug.
+  const canReadDbEffort = isOpenCodeDbRow || (dbProvider === null && hasValidOpenCodeModel);
+  env.OPENCODE_EFFORT = resolveOpenCodeDbEffort(canReadDbEffort ? dbConfig?.effort : undefined);
 
   for (const varName of OPENCODE_MODEL_CAPABILITY_VARS) {
     const value = resolveScopedOpenCodeEnv(ctx.hostEnv, varName, ctx.agentGroupFolder);

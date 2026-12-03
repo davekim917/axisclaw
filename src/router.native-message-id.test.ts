@@ -151,6 +151,15 @@ describe('platformMsgId is stamped only from genuine adapter ingress', () => {
     expect(content).toMatchObject({ platformMsgId: 'native-msg-1' });
   });
 
+  it('a host-made press of a platform button, through the same producer, stamps nothing', async () => {
+    const adapter: IngressAdapter = { channelType: 'discord', instance: undefined };
+    const content = await routedContent(
+      adapterInboundEvent(adapter, 'chan-123', null, { ...inboundMessage({ id: 'stop-press:1:2' }), synthetic: true }),
+    );
+
+    expect(content.platformMsgId).toBeUndefined();
+  });
+
   it('the CLI adapter’s own plain chat, through the same producer, stamps nothing', async () => {
     // The CLI adapter reaches onInbound exactly like a platform adapter, but
     // its id is host-synthesized (`cli-<ms>-<rand>`, src/channels/cli.ts).

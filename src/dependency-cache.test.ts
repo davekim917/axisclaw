@@ -886,6 +886,7 @@ describe('dependency cache', () => {
     expect(processPackageDir(pass, 'wg-a', nonOptionalAbsent)).toBe('incomplete');
     expect(cacheEntries('wg-a')).toEqual([]);
     expect(pass.counters.adopted).toBe(0);
+    expect(pass.counters.incomplete).toBe(4);
   });
 
   it('converts a complete private tree into a farm of the matching entry', () => {
@@ -1344,7 +1345,7 @@ describe('dependency cache', () => {
     const secondOutcomes = trees.map((dir) => processPackageDir(second, 'wg-a', dir));
 
     expect(secondOutcomes).toEqual(['farm', 'farm', 'farm', 'farm', 'farm', 'converted', 'converted']);
-    expect(second.counters).toEqual(expect.objectContaining({ adopted: 0, converted: 2, deferred: 0 }));
+    expect(second.counters).toEqual(expect.objectContaining({ adopted: 0, converted: 2, deferred: 0, farm: 5 }));
     const entry = path.join(cacheRoot, 'wg-a', keyOf(trees[0]!));
     for (const dir of trees) expectFarmOf(dir, entry);
     // The deferred trees were untouched by the first pass (their inodes moved only in the second).

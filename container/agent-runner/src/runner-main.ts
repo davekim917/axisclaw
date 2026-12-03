@@ -179,7 +179,7 @@ export async function runAgent(handoff: AgentBootHandoff = {}): Promise<void> {
   const additionalDirectories: string[] = [];
   const extraBase = '/workspace/extra';
   if (fs.existsSync(extraBase)) {
-    for (const entry of fs.readdirSync(extraBase)) {
+    for (const entry of fs.readdirSync(extraBase).sort()) {
       const fullPath = path.join(extraBase, entry);
       if (fs.statSync(fullPath).isDirectory()) {
         additionalDirectories.push(fullPath);
@@ -270,6 +270,7 @@ export async function runAgent(handoff: AgentBootHandoff = {}): Promise<void> {
       systemContext: { instructions },
       worktreeBaseline: handoff.afterScripts?.worktreeBaseline,
       firstPollDone: handoff.afterScripts !== undefined,
+      carriedProviderReturnRows: handoff.afterScripts?.carriedProviderReturnRows,
     });
   } finally {
     process.off('SIGINT', stopForSignal);

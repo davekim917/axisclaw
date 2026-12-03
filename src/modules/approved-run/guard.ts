@@ -1,6 +1,8 @@
 import { DENY, HOLD, defineGuardedAction, type GuardInput } from '../../guard/index.js';
 import type { PendingApproval } from '../../types.js';
 
+import { stepContexts } from './classify.js';
+
 export const APPROVED_RUN_ACTION = 'approved-run';
 /** Approvers are often away; the request is sha-bound, so a late answer still runs exactly what was shown. */
 const CARD_TTL_MS = 24 * 60 * 60 * 1000;
@@ -25,7 +27,8 @@ function grantCoversRequest(grant: PendingApproval, input: GuardInput): boolean 
   return (
     held.sha256 === input.payload.sha256 &&
     held.target === input.payload.target &&
-    held.targetSha === input.payload.targetSha
+    held.targetSha === input.payload.targetSha &&
+    stepContexts(held.classification) === stepContexts(input.payload.classification)
   );
 }
 

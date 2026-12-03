@@ -10,6 +10,7 @@
 # missing / torn journal (-> hard error, never "empty"). Plus the shadow hard
 # property: no external command runs and nothing outside --out-dir changes.
 set -euo pipefail
+export PYTHONDONTWRITEBYTECODE=1
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 CTL="$SCRIPT_DIR/smoke-campaign-controller.py"

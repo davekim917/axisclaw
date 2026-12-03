@@ -13,6 +13,7 @@ import { withFileLock } from '../src/file-lock.js';
 import {
   applyGates,
   globToRegExp,
+  loadConfig,
   readManifest,
   restore,
   runBackup,
@@ -53,6 +54,7 @@ class FakeBucket implements Uploader, RestoreSource {
   tick = 0;
   failNextTree = false;
   partialFailNextTree = false;
+  treesBeforeFailure: number | null = null;
 
   private put(key: string, body: Buffer) {
     const at = new Date(Date.UTC(2026, 0, 1, 0, 0, this.tick++)).toISOString();
@@ -66,6 +68,10 @@ class FakeBucket implements Uploader, RestoreSource {
   }
 
   async uploadTree(dir: string, prefix: string) {
+    if (this.treesBeforeFailure !== null && this.treesBeforeFailure-- === 0) {
+      this.treesBeforeFailure = null;
+      throw new Error('simulated upload failure');
+    }
     if (this.failNextTree) {
       this.failNextTree = false;
       throw new Error('simulated upload failure');
@@ -173,6 +179,23 @@ describe('scanSources', () => {
     ]);
     expect(scan.skippedClones).toEqual([path.join(src, 'clone')]);
     expect(scan.files.find((f) => f.path.endsWith('link'))).toMatchObject({ kind: 'symlink', target: 'keep.txt' });
+  });
+
+  it('never uploads the agy login, whatever the config excludes or however a source reaches it', () => {
+    write('install/data/agy-login/.gemini/antigravity-cli/antigravity-oauth-token', 'login');
+    write('install/data/agy-login/sessions/sess-1/antigravity-oauth-token', 'copy');
+    write('install/data/v2-sessions/ag-1/sess-1/inbound.db', 'kept');
+    fs.symlinkSync(path.join(src, 'install', 'data'), path.join(tmp, 'data-alias'));
+    fs.symlinkSync(path.join(src, 'install', 'data', 'agy-login'), path.join(tmp, 'login-alias'));
+
+    const scan = scanSources([src, path.join(tmp, 'data-alias'), path.join(tmp, 'login-alias')], [], () => false);
+
+    expect(scan.files.map((f) => f.path).filter((p) => p.includes('agy-login') || p.includes('oauth-token'))).toEqual(
+      [],
+    );
+    expect(scan.files.map((f) => path.relative(src, f.path))).toContain(
+      'install/data/v2-sessions/ag-1/sess-1/inbound.db',
+    );
   });
 
   it('skips Python virtualenvs and bare repositories with a remote', () => {
@@ -316,6 +339,36 @@ describe('runBackup', () => {
     const retried = await runBackup(config, { uploader: bucket, ...quiet });
     expect(retried.uploadedFiles).toBe(1);
     expect(bucket.current(keyOf(a))?.toString()).toBe('one');
+  });
+
+  it('keeps the tombstone batches that finished when a later batch does not', async () => {
+    const bucket = new FakeBucket();
+    const paths = ['a.txt', 'b.txt', 'c.txt'].map((rel) => write(rel, rel));
+    const batched = { ...config, batchFiles: 2 };
+    await runBackup(batched, { uploader: bucket, ...quiet });
+    for (const p of paths) fs.rmSync(p);
+
+    bucket.treesBeforeFailure = 1;
+    const cut = await runBackup(batched, { uploader: bucket, ...quiet });
+    expect(cut.failures).toEqual(['upload of 1 tombstones failed: simulated upload failure']);
+    expect(paths.map((p) => bucket.current(keyOf(p))?.toString())).toEqual(['', '', 'c.txt']);
+
+    const next = await runBackup(batched, { uploader: bucket, ...quiet });
+    expect(next.tombstoned).toBe(1);
+    expect(next.failures).toEqual([]);
+    expect(paths.map((p) => bucket.versions.get(keyOf(p))?.length)).toEqual([2, 2, 2]);
+  });
+
+  it.each([0, -1, 1.5, '2', 2 ** 53])('refuses batchFiles %j when the config loads', (batchFiles) => {
+    const file = path.join(tmp, 'config.json');
+    fs.writeFileSync(file, JSON.stringify({ ...config, batchFiles }));
+    expect(() => loadConfig(file)).toThrow('"batchFiles" must be a positive integer');
+  });
+
+  it('loads a positive batchFiles', () => {
+    const file = path.join(tmp, 'config.json');
+    fs.writeFileSync(file, JSON.stringify({ ...config, batchFiles: 2 }));
+    expect(loadConfig(file).batchFiles).toBe(2);
   });
 
   it('re-uploads after a batch failed partway, even if the content went back to what was last recorded', async () => {
@@ -529,6 +582,60 @@ describe('snapshotSqlite', () => {
 
   it('refuses a path that better-sqlite3 would trim', async () => {
     await expect(snapshotSqlite(path.join(src, 'x.db '), path.join(tmp, 'out.db'))).rejects.toThrow(/trims/);
+  });
+
+  it('finishes a WAL database that another connection commits to throughout the copy', async () => {
+    const dbPath = path.join(src, 'busy-wal.db');
+    const writer = new Database(dbPath);
+    writer.pragma('journal_mode = WAL');
+    writer.exec('CREATE TABLE t (x BLOB)');
+    const insert = writer.prepare('INSERT INTO t VALUES (randomblob(4096))');
+    for (let i = 0; i < 200; i++) insert.run();
+    let commits = 0;
+    let writing = true;
+    const commit = () => {
+      if (!writing) return;
+      insert.run();
+      commits++;
+      setImmediate(commit);
+    };
+    setImmediate(commit);
+    const dest = path.join(tmp, 'out.db');
+    try {
+      await snapshotSqlite(dbPath, dest, { pagesPerStep: 1, budgetMs: 5_000 });
+    } finally {
+      writing = false;
+      writer.close();
+    }
+    expect(commits).toBeGreaterThan(100);
+    const copy = new Database(dest, { readonly: true });
+    expect(copy.prepare('SELECT count(*) AS n FROM t').get()).toEqual({ n: 200 });
+    copy.close();
+  });
+
+  it('never holds a rollback-journal writer out between steps', async () => {
+    const dbPath = path.join(src, 'rollback.db');
+    const writer = new Database(dbPath, { timeout: 0 });
+    writer.exec('CREATE TABLE t (x BLOB)');
+    const insert = writer.prepare('INSERT INTO t VALUES (randomblob(4096))');
+    for (let i = 0; i < 200; i++) insert.run();
+    const outcomes: string[] = [];
+    setImmediate(function commit() {
+      try {
+        insert.run();
+        outcomes.push('committed');
+      } catch (err) {
+        outcomes.push((err as { code?: string }).code ?? String(err));
+      }
+      if (outcomes.length < 20) setImmediate(commit);
+    });
+    const dest = path.join(tmp, 'out.db');
+    await snapshotSqlite(dbPath, dest, { pagesPerStep: 1, budgetMs: 5_000 });
+    writer.close();
+    expect(outcomes).toEqual(Array.from({ length: 20 }, () => 'committed'));
+    const copy = new Database(dest, { readonly: true });
+    expect(copy.prepare('SELECT count(*) AS n FROM t').get()).toEqual({ n: 220 });
+    copy.close();
   });
 
   it('gives up with an error once its time budget is spent', async () => {

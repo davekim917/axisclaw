@@ -6,6 +6,9 @@
 # dirs only, no network. The barrier and scaffold are never invoked -- nothing
 # here reads them, and that is the point (SKILL.md "Acceptance verifier").
 set -euo pipefail
+# Section 5 checks that the tool itself leaves no bytecode beside the scripts,
+# which a caller's redirect or suppression would hide.
+unset PYTHONPYCACHEPREFIX PYTHONDONTWRITEBYTECODE
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 TOOL="$SCRIPT_DIR/smoke-acceptance.py"
@@ -30,7 +33,7 @@ block_body() { # <block-json> [prose] -> a PR body carrying ONE fence
 new_run() { # [block-json]: a run whose intent/ holds the three frozen sources and a PR body
   rm -rf "$RUN"; mkdir -p "$RUN/intent" "$RUN/evidence/A1"
   # AC1's words, wrapped mid-sentence with a tab: provenance is whitespace-normalised
-  printf 'Issue 412\n\nWhen a loan is overdue, a borrower with an overdue loan sees\n   the fine on the borrower card\tbefore the librarian confirms a new loan (the card).\n' > "$RUN/intent/issue-412.md"
+  printf 'Issue 9012\n\nWhen a loan is overdue, a borrower with an overdue loan sees\n   the fine on the borrower card\tbefore the librarian confirms a new loan (the card).\n' > "$RUN/intent/issue-9012.md"
   printf '[thread example-desk/1726000000.000100]\ncarol: %s -- north must never read south.\n' "$Q2" > "$RUN/intent/slack-example-desk-1726000000.000100.md"
   block_body "${1:-$(cat "$EXAMPLE")}" > "$RUN/intent/pr-body.md"
 }
@@ -51,7 +54,7 @@ OUT="$(extract)"
 expect 1-example '.ok == true and .origin == "pr-body" and .itemCount == 3 and .problems == [] and .blocks == [{"carrier":"pr-body.md","status":"present","problems":[]}]' "$OUT"
 DOC="$(cat "$RUN/intent/acceptance.json")"
 expect 1-doc '.schemaVersion == 1 and .origin == "pr-body" and [.items[].id] == ["AC1","AC2","AC3"] and
-  .sources == {"R1":{"request":"issue#412"},"R2":{"request":"slack:example-desk/1726000000.000100"},"R3":{"request":"pr-body"}} and
+  .sources == {"R1":{"request":"issue#9012"},"R2":{"request":"slack:example-desk/1726000000.000100"},"R3":{"request":"pr-body"}} and
   .none == [] and (.items | all(.carrier == "pr-body.md" and (has("derived") | not)))' "$DOC"
 # Write-once: a second extract is refused unless forced.
 expect 1-write-once '.ok == false and (.error | test("written once"))' "$(extract)"
@@ -79,7 +82,7 @@ bad_block 1-unknown-top '.persist = true' 'unknown top-level key persist'
 bad_block 1-no-quote 'del(.items[0].quote)' 'quote must be'
 bad_block 1-no-when '.items[2].when = ""' 'when must be'
 bad_block 1-source-unknown '.items[0].source = "R9"' 'source must name a key of sources'
-bad_block 1-source-form '.sources.R1 = "issue 412"' 'is not issue#<n>, slack:'
+bad_block 1-source-form '.sources.R1 = "issue 9012"' 'is not issue#<n>, slack:'
 bad_block 1-surface '.items[0].then.surface = "/desk"' 'then.surface must be'
 bad_block 1-surface-api-method '.items[1].then.surface = "api:/api/fines"' 'then.surface must be'
 bad_block 1-no-expect 'del(.items[1].then.expect)' 'then.expect must be'
@@ -121,13 +124,13 @@ expect 1-none-check '.ok == true and .itemCount == 0' "$(check)"
 # A freeze campaign carries one block per PR: ids are prefixed `pr<n>/` and a
 # `pr-body` source resolves to THAT carrier, never another PR's prose.
 new_run; rm "$RUN/intent/pr-body.md"
-block_body "$(jq '.items |= [.[0]]' "$EXAMPLE")" > "$RUN/intent/pr-1952-body.md"
-block_body "$(jq '.items |= [.[2]]' "$EXAMPLE")" > "$RUN/intent/pr-1953-body.md"
+block_body "$(jq '.items |= [.[0]]' "$EXAMPLE")" > "$RUN/intent/pr-9071-body.md"
+block_body "$(jq '.items |= [.[2]]' "$EXAMPLE")" > "$RUN/intent/pr-9072-body.md"
 expect 1-freeze '.ok == true and .origin == "pr-body" and .itemCount == 2' "$(extract)"
-expect 1-freeze-ids '[.items[] | {id, source, carrier}] == [{"id":"pr1952/AC1","source":"pr1952/R1","carrier":"pr-1952-body.md"},{"id":"pr1953/AC3","source":"pr1953/R3","carrier":"pr-1953-body.md"}] and
-  .sources["pr1953/R3"] == {"request":"pr-body"}' "$(cat "$RUN/intent/acceptance.json")"
+expect 1-freeze-ids '[.items[] | {id, source, carrier}] == [{"id":"pr9071/AC1","source":"pr9071/R1","carrier":"pr-9071-body.md"},{"id":"pr9072/AC3","source":"pr9072/R3","carrier":"pr-9072-body.md"}] and
+  .sources["pr9072/R3"] == {"request":"pr-body"}' "$(cat "$RUN/intent/acceptance.json")"
 # One carried PR without a valid block makes the whole campaign unauthored.
-printf 'no block here\n' > "$RUN/intent/pr-1953-body.md"
+printf 'no block here\n' > "$RUN/intent/pr-9072-body.md"
 expect 1-freeze-half-authored '.origin == "absent" and .itemCount == 0 and (.blocks | map(.status)) == ["present","absent"]' "$(extract --force)"
 # The reviewer's collision: a single-PR block naming `pr2/R1: issue#1` beside
 # carried PR 2's `R1: issue#2` must not let an item quoting only issue 2 pass.
@@ -203,22 +206,22 @@ new_run; block_body "$(cat "$EXAMPLE")" | sed 's/$/\r/' > "$RUN/intent/pr-body.m
 expect 2-crlf-extract '.ok == true and .origin == "pr-body" and .itemCount == 3' "$(extract)"
 # Only the PR body is held to this: an issue that mentions acceptance-v1 is
 # still searched as frozen.
-new_run; printf 'see acceptance-v1\n' >> "$RUN/intent/issue-412.md"; extract >/dev/null
+new_run; printf 'see acceptance-v1\n' >> "$RUN/intent/issue-9012.md"; extract >/dev/null
 expect 2-issue-mention '.provenance.AC1 == "supported"' "$(check)"
 # `carrier` is derived from the item id, never trusted: a pr-body item stored
-# with carrier issue-412.md does not read the issue as the PR body.
+# with carrier issue-N.md does not read the issue as the PR body.
 new_run; extract >/dev/null
-jq --arg q "$Q1" '.items[2].carrier = "issue-412.md" | .items[2].quote = $q' "$RUN/intent/acceptance.json" > "$RUN/intent/a.tmp"
+jq --arg q "$Q1" '.items[2].carrier = "issue-9012.md" | .items[2].quote = $q' "$RUN/intent/acceptance.json" > "$RUN/intent/a.tmp"
 mv "$RUN/intent/a.tmp" "$RUN/intent/acceptance.json"
-expect 2-carrier-alias '.provenance.AC3 == "unsupported" and any(.unsupported[]; .reason | test("stores carrier .issue-412.md. but its id resolves to intent/pr-body.md"))' "$(check)"
+expect 2-carrier-alias '.provenance.AC3 == "unsupported" and any(.unsupported[]; .reason | test("stores carrier .issue-9012.md. but its id resolves to intent/pr-body.md"))' "$(check)"
 
 # A quote must match the named source, not any frozen file: AC1's words in the
 # Slack thread do not support an item that names the issue.
 new_run "$(jq '.items[0].source = "R2"' "$EXAMPLE")"; extract >/dev/null
 expect 2-wrong-source '.provenance.AC1 == "unsupported" and (.unsupported[0].reason | test("slack-example-desk"))' "$(check)"
 # An unfrozen source (named, never fetched) is unsupported, naming the file.
-new_run; rm "$RUN/intent/issue-412.md"; extract >/dev/null
-expect 2-unfrozen '.provenance.AC1 == "unsupported" and (.unsupported[0].reason | test("unfrozen: intent/issue-412.md is missing"))' "$(check)"
+new_run; rm "$RUN/intent/issue-9012.md"; extract >/dev/null
+expect 2-unfrozen '.provenance.AC1 == "unsupported" and (.unsupported[0].reason | test("unfrozen: intent/issue-9012.md is missing"))' "$(check)"
 # SOURCE BINDING IS DERIVED, NEVER TRUSTED (#928 reviews 1-2). A stored
 # `frozen` that differs from what the request resolves to -- another issue, a
 # traversal, an absolute path -- is unsupported, whatever is at that path.
@@ -228,24 +231,24 @@ alias_frozen() { # <jq-edit on sources> : rewrite the extracted doc's sources
 new_run; extract >/dev/null
 printf 'Issue 2: %s\n' "$Q1" > "$RUN/intent/issue-2.md"
 alias_frozen '.sources.R1.frozen = "issue-2.md"'
-expect 2-alias-other-issue '.provenance.AC1 == "unsupported" and (.unsupported[0].reason | test("stores frozen .issue-2.md. but its request resolves to intent/issue-412.md"))' "$(check)"
+expect 2-alias-other-issue '.provenance.AC1 == "unsupported" and (.unsupported[0].reason | test("stores frozen .issue-2.md. but its request resolves to intent/issue-9012.md"))' "$(check)"
 printf '%s\n' "$Q1" > "$RUN/evidence/A1/invented.txt"
 alias_frozen '.sources.R1.frozen = "../evidence/A1/invented.txt"'
 expect 2-alias-traversal '.provenance.AC1 == "unsupported"' "$(check)"
 alias_frozen ".sources.R1.frozen = \"$RUN/evidence/A1/invented.txt\""
 expect 2-alias-absolute '.provenance.AC1 == "unsupported"' "$(check)"
-alias_frozen '.sources.R1.frozen = "issue-412.md"'   # a stored name that AGREES is fine
+alias_frozen '.sources.R1.frozen = "issue-9012.md"'   # a stored name that AGREES is fine
 expect 2-alias-agreeing '.provenance.AC1 == "supported"' "$(check)"
 alias_frozen '.sources.R1.request = "issue#2"'       # the request decides: now it is issue-2.md
-expect 2-request-decides '.provenance.AC1 == "unsupported" and (.unsupported[0].reason | test("stores frozen .issue-412.md. but its request resolves to intent/issue-2.md"))' "$(check)"
+expect 2-request-decides '.provenance.AC1 == "unsupported" and (.unsupported[0].reason | test("stores frozen .issue-9012.md. but its request resolves to intent/issue-2.md"))' "$(check)"
 alias_frozen 'del(.sources.R1.frozen) | .sources.R1.request = "issue#2"'
 expect 2-request-decides-no-stored '.provenance.AC1 == "supported"' "$(check)"   # issue-2.md holds Q1
-alias_frozen '.sources.R1.request = "file:issue-412.md"'
+alias_frozen '.sources.R1.request = "file:issue-9012.md"'
 expect 2-request-form-checked 'any(.problems[]; test("sources.R1: must be"))' "$(check)"
 # A symlink anywhere on the way is refused: the file, or intent/ itself.
 new_run; extract >/dev/null
-mv "$RUN/intent/issue-412.md" "$RUN/evidence/A1/real-issue.md"; ln -s ../evidence/A1/real-issue.md "$RUN/intent/issue-412.md"
-expect 2-symlinked-source '.provenance.AC1 == "unsupported" and (.unsupported[0].reason | test("intent/issue-412.md is a symlink"))' "$(check)"
+mv "$RUN/intent/issue-9012.md" "$RUN/evidence/A1/real-issue.md"; ln -s ../evidence/A1/real-issue.md "$RUN/intent/issue-9012.md"
+expect 2-symlinked-source '.provenance.AC1 == "unsupported" and (.unsupported[0].reason | test("intent/issue-9012.md is a symlink"))' "$(check)"
 new_run; extract >/dev/null
 mv "$RUN/intent" "$WORK/intent-aside"; ln -s "$WORK/intent-aside" "$RUN/intent"
 expect 2-symlinked-intent-dir '.ok == false and (.provenance | to_entries | all(.value == "unsupported")) and (.unsupported[0].reason | test("reached through a symlink"))' "$(check)"
@@ -254,7 +257,7 @@ expect 2-symlink-restored '.provenance.AC1 == "supported"' "$(check)"
 # The parent-directory race (#928 review 2, finding 3): intent/ is swapped for
 # a link to a directory of fabricated sources AFTER it was opened. The read
 # must still come from the directory that was verified.
-mkdir -p "$WORK/fake"; printf 'fabricated\n' > "$WORK/fake/issue-412.md"
+mkdir -p "$WORK/fake"; printf 'fabricated\n' > "$WORK/fake/issue-9012.md"
 RACE="$(python3 - "$TOOL" "$RUN" "$WORK/fake" <<'PY'
 import importlib.util, os, sys
 sys.dont_write_bytecode = True
@@ -269,7 +272,7 @@ def racing_open(path, flags, *a, **kw):
         os.symlink(fake, os.path.join(run, "intent"))
     return fd
 acc.os.open = racing_open
-text, why = acc.read_frozen(run, "issue-412.md")
+text, why = acc.read_frozen(run, "issue-9012.md")
 os.unlink(os.path.join(run, "intent"))
 os.rename(os.path.join(run, "intent-aside"), os.path.join(run, "intent"))
 print("fabricated" if text and "fabricated" in text else "verified" if text else "error:" + why)
@@ -277,7 +280,7 @@ PY
 )"
 [ "$RACE" = verified ] || fail "2-parent-dir-race: $RACE"
 
-# Whitespace is normalised (issue-412.md wraps AC1 mid-sentence and holds a
+# Whitespace is normalised (issue-N.md wraps AC1 mid-sentence and holds a
 # tab); case and punctuation are not.
 new_run "$(jq '.items[0].quote |= ascii_upcase' "$EXAMPLE")"; extract >/dev/null
 expect 2-case-sensitive '.provenance.AC1 == "unsupported"' "$(check)"
@@ -352,7 +355,7 @@ expect 4-absent-refused '.ok == false and .origin == "absent" and any(.problems[
 [ "$(report)" = "Acceptance: absent — 0 unsupported, 0 missing rows" ] || fail "4-sentence-absent: $(report)"
 # The lane derives from the frozen request sources into the same file.
 derived() { # <jq-edit on the derived doc>
-  jq "$1" <<<'{"schemaVersion":1,"origin":"derived","sources":{"R1":{"request":"issue#412","frozen":"issue-412.md"},"R2":{"request":"slack:example-desk/1726000000.000100","frozen":"slack-example-desk-1726000000.000100.md"}},
+  jq "$1" <<<'{"schemaVersion":1,"origin":"derived","sources":{"R1":{"request":"issue#9012","frozen":"issue-9012.md"},"R2":{"request":"slack:example-desk/1726000000.000100","frozen":"slack-example-desk-1726000000.000100.md"}},
     "items":[{"id":"AC1","source":"R1","quote":"'"$Q1"'","when":"open the desk","then":{"surface":"web:/desk","expect":"fine shown"},"platform":"web","derived":true},
              {"id":"AC2","source":"R2","quote":"'"$Q2"'","when":"GET fines","then":{"surface":"api:GET /api/fines","expect":"403"},"platform":"api","derived":true}]}' > "$RUN/intent/acceptance.json"
 }
@@ -414,7 +417,7 @@ DATA="$SCRIPT_DIR/../references/acceptance.data.example.json"
 QD="$(jq -r '.items[0].quote' "$DATA")"
 new_data_run() { # [block-json]
   new_run "${1:-$(cat "$DATA")}"
-  printf 'Issue 413\n\nAfter the rebuild,\n  %s, and the desk total must agree.\n' "$QD" > "$RUN/intent/issue-413.md"
+  printf 'Issue 9013\n\nAfter the rebuild,\n  %s, and the desk total must agree.\n' "$QD" > "$RUN/intent/issue-9013.md"
   printf 'select count(*) from LANTERN_CI.PR_88_FINES.FCT_LOAN_FINES where fine_cents < 0;\n' > "$RUN/evidence/A1/ad1.sql"
   printf '[{"COUNT(*)":0}]\n' > "$RUN/evidence/A1/ad1.result.json"
 }
@@ -497,14 +500,14 @@ expect 6-data-lone-inner-quote '.ok == false and any(.rowProblems[].problems[]; 
 # source that was never frozen, is unsupported.
 new_data_run "$(jq '.items[0].quote = "fines are never negative"' "$DATA")"; extract >/dev/null
 rows "[$(data_row met)]"
-expect 6-data-bad-quote '.ok == false and .stopped == null and .provenance.AD1 == "unsupported" and (.unsupported[0].reason | test("quote not found in intent/issue-413.md"))' "$(check)"
-new_data_run "$(jq '.sources.R1 = "issue#414"' "$DATA")"; extract >/dev/null
+expect 6-data-bad-quote '.ok == false and .stopped == null and .provenance.AD1 == "unsupported" and (.unsupported[0].reason | test("quote not found in intent/issue-9013.md"))' "$(check)"
+new_data_run "$(jq '.sources.R1 = "issue#9014"' "$DATA")"; extract >/dev/null
 rows "[$(data_row met)]"
-expect 6-data-unfrozen-source '.ok == false and .provenance.AD1 == "unsupported" and (.unsupported[0].reason | test("unfrozen: intent/issue-414.md is missing"))' "$(check)"
+expect 6-data-unfrozen-source '.ok == false and .provenance.AD1 == "unsupported" and (.unsupported[0].reason | test("unfrozen: intent/issue-9014.md is missing"))' "$(check)"
 new_data_run; extract >/dev/null
-alias_frozen '.sources.R1.frozen = "issue-412.md"'
+alias_frozen '.sources.R1.frozen = "issue-9012.md"'
 rows "[$(data_row met)]"
-expect 6-data-source-alias '.provenance.AD1 == "unsupported" and (.unsupported[0].reason | test("stores frozen .issue-412.md. but its request resolves to intent/issue-413.md"))' "$(check)"
+expect 6-data-source-alias '.provenance.AD1 == "unsupported" and (.unsupported[0].reason | test("stores frozen .issue-9012.md. but its request resolves to intent/issue-9013.md"))' "$(check)"
 # A refused contract is a STOP, never a clean zero: the JSON names it and the
 # sentence cannot be mistaken for "nothing missing".
 new_run; derived '.items[1].platform = "ios"'

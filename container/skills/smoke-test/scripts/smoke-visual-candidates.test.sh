@@ -2,6 +2,7 @@
 # Hermetic: no browser, no network, no critic model. Fixtures are hand-built
 # manifest.json files in the shape smoke-contact-sheet.sh writes.
 set -euo pipefail
+export PYTHONDONTWRITEBYTECODE=1
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 VC="$SCRIPT_DIR/smoke-visual-candidates.py"
@@ -47,7 +48,7 @@ LANTERN="[$(screen lantern "$(w 01-lantern-1280.png)" "$(w 01-lantern-390.png)")
 export SMOKE_VISUAL_DISPOSITIONS=1
 unset SMOKE_LANE_ROLE
 barrier() { bash "$BARRIER" "$1" synthesis || true; }
-critic() { SMOKE_LANE_ROLE=coordinator python3 "$VC" record-critic "$1" --rubric "$TMP/design-rubric.md" --design-system-version 41c27273; }
+critic() { SMOKE_LANE_ROLE=coordinator python3 "$VC" record-critic "$1" --rubric "$TMP/design-rubric.md" --design-system-version 0a1b2c3d; }
 dispose() { SMOKE_LANE_ROLE="${SIDE:-challenger}" python3 "$VC" dispose "$@" --by ui-adversary; }
 
 # --- no user-visible surface: byte-identical barrier output ------------------
@@ -123,9 +124,9 @@ if printf 'FINE · 01-lantern-1280.png · ok\nlooks good to me\n' | critic "$RUN
 [ ! -e "$RUN/contact-sheet/critic.json" ] || fail "a refused critic record must write nothing"
 
 # --- BROKEN undispositioned => not ready; FINE is never a candidate -----------
-printf 'NOTE · design system changed since calibration (41c27273 → 99999999)\nFINE · 01-lantern-1280.png · ok at 1280\nBROKEN · 01-lantern-390.png · Shelf label clipped at 390\n' |
+printf 'NOTE · design system changed since calibration (0a1b2c3d → 99999999)\nFINE · 01-lantern-1280.png · ok at 1280\nBROKEN · 01-lantern-390.png · Shelf label clipped at 390\n' |
   critic "$RUN" | jq -e '.ok and .candidates == ["lantern@mobile"]' >/dev/null || fail "record-critic"
-jq -e '.rubric.sha256 and .designSystemVersion == "41c27273" and (.notes | length) == 1 and .side == "coordinator"
+jq -e '.rubric.sha256 and .designSystemVersion == "0a1b2c3d" and (.notes | length) == 1 and .side == "coordinator"
   and .manifestGeneratedAt == "2026-09-17T10:00:00Z"' "$RUN/contact-sheet/critic.json" >/dev/null || fail "critic.json shape"
 barrier "$RUN" | jq -e '.ready == false and .missing == [] and .invalid == ["contact-sheet/dispositions.json#lantern@mobile"]
   and (.invalidReasons[0] | contains("no owner") and contains("Shelf label clipped"))' >/dev/null ||

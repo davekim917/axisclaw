@@ -5021,7 +5021,7 @@ describe('a task’s posts in a channel', () => {
     await said('Ten it is.', { ...TASK_CHANNEL, threadId: null, role: 'assistant', messagingGroupId: 'mg-dc' });
     for (const [series, anchor, posts] of [
       ['meeting-prep', '1234567890100000001', ['**Meeting prep, Thu.** Two docs.', 'Budget review, 10:30.']],
-      ['career-journal', '1234567890100000002', ['Career journal, Wed.', 'Shipped the fix.']],
+      ['garden-journal', '1234567890100000002', ['Garden journal, Wed.', 'Shipped the fix.']],
     ] as const) {
       await siblingCopy(posts[0], null);
       await taskPosting(series, TASK_CHANNEL, anchor, [...posts]);
@@ -5030,7 +5030,7 @@ describe('a task’s posts in a channel', () => {
 
     expect(await rowsShown(key)).toEqual([
       ['#general', ['Standup moves to ten.', 'Ten it is.']],
-      ['Career journal, Wed.', ['Career journal, Wed.', 'Shipped the fix.']],
+      ['Garden journal, Wed.', ['Garden journal, Wed.', 'Shipped the fix.']],
       ['Meeting prep, Thu. Two docs.', ['**Meeting prep, Thu.** Two docs.', 'Budget review, 10:30.']],
     ]);
   });
@@ -5235,10 +5235,10 @@ describe('a task’s posts in a channel', () => {
     initSessionFolder('ag-voice', watch);
     await taskFire(watch, TASK_CHANNEL, '1234567890100000007', ['New mention: the pricing sheet.', 'Its follow-up.']);
     await getDb().run('DELETE FROM task_thread_anchors WHERE session_id = ?', watch);
-    await taskPosting('career-journal', TASK_CHANNEL, '1234567890100000008', ['Career journal, Wed.']);
+    await taskPosting('garden-journal', TASK_CHANNEL, '1234567890100000008', ['Garden journal, Wed.']);
 
     expect(await rowsShown(await pairedKey(PERSON))).toEqual([
-      ['#general', ['New mention: the pricing sheet.', 'Career journal, Wed.']],
+      ['#general', ['New mention: the pricing sheet.', 'Garden journal, Wed.']],
     ]);
   });
 
@@ -5258,7 +5258,7 @@ describe('a task’s posts in a channel', () => {
       '**Meeting prep, Thu.** Two docs.',
       'Budget review, 10:30.',
     ]);
-    await taskPosting('career-journal', TASK_CHANNEL, '1234567890100000002', ['Career journal, Wed.', 'Shipped.']);
+    await taskPosting('garden-journal', TASK_CHANNEL, '1234567890100000002', ['Garden journal, Wed.', 'Shipped.']);
     const reader = 'discord:123456789000000603';
     await createUser({ id: reader, kind: 'discord', display_name: 'Lee Example', created_at: NOW });
     await memberOf('ag-voice', reader);
@@ -5328,13 +5328,13 @@ describe('a task’s posts in a channel', () => {
     await upsertUserDm({ user_id: PERSON, channel_type: 'discord', messaging_group_id: 'mg-dm', resolved_at: NOW });
     await newSession({ messaging_group_id: 'mg-dm', thread_id: null });
     await taskPosting(
-      'career-journal',
+      'garden-journal',
       { channelType: 'discord', platformId: 'discord:@me:D2' },
       '1234567890100000003',
-      ['Career journal, Wed.'],
+      ['Garden journal, Wed.'],
     );
 
-    expect(await rowsShown(await pairedKey(PERSON))).toEqual([['DM with Juniper', ['Career journal, Wed.']]]);
+    expect(await rowsShown(await pairedKey(PERSON))).toEqual([['DM with Juniper', ['Garden journal, Wed.']]]);
   });
 });
 
@@ -6889,6 +6889,19 @@ describe('replying in Discord under the person’s name', () => {
     await reply(sendKey, threadKey, 'Still to the one that posted last.');
 
     expect(posted.map(({ channelType }) => channelType)).toEqual(['discord', 'discord-codex', 'discord', 'discord']);
+  });
+
+  it('carries words for no agent with a bot the person can call, unmentioned, where no agent has been addressed', async () => {
+    await inThread('ag-voice', null);
+    const { sendKey, threadKey } = await enabled();
+
+    const res = await reply(sendKey, threadKey, 'For whoever is here.', { agentId: null });
+
+    expect(res.status).toBe(200);
+    expect(posted.map(({ channelType }) => channelType)).toEqual(['discord']);
+    expect(
+      routed.map(({ channelType, message }) => [channelType, message.isMention, JSON.parse(message.content).text]),
+    ).toEqual([['discord', false, 'For whoever is here.']]);
   });
 
   it.each<[string, () => Promise<unknown>]>([

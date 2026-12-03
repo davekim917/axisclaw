@@ -16,9 +16,11 @@ type UpdateKind =
   | 'remotion-dependency'
   | 'dockerfile-pin'
   | 'codex-sync'
-  | 'plugin-version';
+  | 'plugin-version'
+  | 'package-successor';
 type UpdateSurface = 'host' | 'container' | 'bootstrap' | 'plugins';
-type AuditStatus = 'current' | 'outdated' | 'unknown' | 'blocked';
+/** `superseded`: a newer major ships under another package, so reaching it is a migration, never an apply. */
+type AuditStatus = 'current' | 'outdated' | 'unknown' | 'blocked' | 'superseded';
 
 export interface AuditItem {
   id: string;
@@ -39,6 +41,8 @@ export interface AuditItem {
   pairedWith?: string;
   /** Live I/O paths this package is on that have no real-library test; the CI dependency gate refuses the bump. */
   untestedLivePaths?: string[];
+  /** A newer major line under another package; status is `superseded` unless the item's own line is also outdated. */
+  successor?: { package: string; latest: string; note: string };
 }
 
 /** Client halves of client/server pairs with a local component; build and tests can't catch a wire break. */
@@ -261,9 +265,18 @@ interface PluginUpdateSource {
   ref?: string;
 }
 
+/** An npm package where a tracked item's newer major line is published once the item's own package stops at the old one. */
+interface PackageSuccessor {
+  /** The predecessor's audit item id, e.g. `docker:<id>` or `bun:<package>`. */
+  id: string;
+  package: string;
+  note: string;
+}
+
 interface UpdateSourcesManifest {
   schemaVersion: 1;
   dockerfile: DockerUpdateSource[];
+  successors?: PackageSuccessor[];
   codex?: {
     repo: string;
     sourcesFile: string;
@@ -477,7 +490,7 @@ async function audited<T>(name: string, action: () => Promise<T>): Promise<T | E
   }
 }
 
-function readArg(dockerfile: string, name: string): string | null {
+export function readArg(dockerfile: string, name: string): string | null {
   const match = dockerfile.match(new RegExp(`^ARG\\s+${name}=([^\\s#]+)`, 'm'));
   return match?.[1] ?? null;
 }
@@ -659,6 +672,54 @@ async function auditPluginVersions(manifest: UpdateSourcesManifest, fetchJson: J
   );
 }
 
+/** Folds each successor lookup into its predecessor's own item, so a superseded pin never reads `current`. */
+async function applySuccessors(
+  successors: PackageSuccessor[],
+  auditedItems: AuditItem[],
+  fetchJson: JsonFetcher,
+): Promise<{ items: AuditItem[]; orphans: AuditItem[] }> {
+  const byId = new Map(successors.map((entry) => [entry.id, entry]));
+  const known = new Set(auditedItems.map((item) => item.id));
+  const orphans = successors
+    .filter((entry) => !known.has(entry.id))
+    .map(
+      (entry): AuditItem => ({
+        id: `successor:${entry.id}`,
+        name: entry.package,
+        kind: 'package-successor',
+        surface: 'container',
+        current: 'missing',
+        latest: null,
+        status: 'blocked',
+        source: 'npm',
+        detail: `successor names no audited item: ${entry.id}`,
+      }),
+    );
+  const items = await Promise.all(
+    auditedItems.map(async (item): Promise<AuditItem> => {
+      const entry = byId.get(item.id);
+      if (!entry || (item.status !== 'current' && item.status !== 'outdated')) return item;
+      if (!/^\d+(?:\.\d+)+/.test(normalizeVersion(item.current))) {
+        return { ...item, status: 'blocked', detail: `${item.id} has no comparable version: ${item.current}` };
+      }
+      const result = await audited(entry.package, () =>
+        resolveSource({ kind: 'npm', package: entry.package }, fetchJson),
+      );
+      if (result instanceof Error || result.status === 'blocked') {
+        const reason =
+          result instanceof Error ? `successor ${result.message}` : `successor ${entry.package}: ${result.reason}`;
+        return item.status === 'current'
+          ? { ...item, status: result instanceof Error ? 'unknown' : 'blocked', detail: reason }
+          : { ...item, detail: item.detail ? `${item.detail}; ${reason}` : reason };
+      }
+      if (compareVersions(item.current, result.version) >= 0) return item;
+      const successor = { package: entry.package, latest: result.version, note: entry.note };
+      return item.status === 'current' ? { ...item, status: 'superseded', successor } : { ...item, successor };
+    }),
+  );
+  return { items, orphans };
+}
+
 export async function auditRepository(
   repoRoot: string,
   fetchJson: JsonFetcher = defaultFetchJson,
@@ -697,9 +758,15 @@ export async function auditRepository(
     auditCodexSources(manifest, fetchJson),
     auditPluginVersions(manifest, fetchJson),
   ]);
+  const { items: pinned, orphans } = await applySuccessors(
+    manifest.successors ?? [],
+    [...host, ...bun, ...remotion, ...docker],
+    fetchJson,
+  );
   const registry = readDependencyPathRegistry(repoRoot);
-  return [...host, ...bun, ...remotion, ...docker, ...codex, ...plugins]
+  return [...pinned, ...codex, ...plugins, ...orphans]
     .map((item) => {
+      if (item.kind === 'package-successor') return item;
       const untested = registry
         ? untestedLivePaths(registry, item.kind === 'dockerfile-pin' ? item.id : item.name)
         : [];
@@ -753,6 +820,15 @@ export function renderAuditMarkdown(items: AuditItem[]): string {
     for (const item of untested) lines.push(`- ${item.id}: ${item.untestedLivePaths!.join(', ')}`);
   }
 
+  const moved = items.filter((item) => item.successor);
+  if (moved.length > 0) {
+    lines.push('', '**A newer major ships under another package — a migration, never a version bump:**');
+    for (const item of moved) {
+      const { package: pkg, latest, note } = item.successor!;
+      lines.push(`- ${item.id} (${item.status}): \`${item.current}\`; \`${pkg}\` is at \`${latest}\`. ${note}`);
+    }
+  }
+
   const paired = actionable.filter((item) => item.pairedWith);
   if (paired.length > 0) {
     lines.push('', '**Client/server pairs — CANNOT be validated by building. Approve or skip as one unit:**');
@@ -767,16 +843,18 @@ export function buildScheduledAuditGate(
 ): { wakeAgent: boolean; data: unknown } {
   const outdated = items.filter((item) => item.status === 'outdated');
   const unresolved = items.filter((item) => item.status === 'blocked' || item.status === 'unknown');
+  const superseded = items.filter((item) => item.status === 'superseded');
   return {
-    wakeAgent: outdated.length > 0 || unresolved.length > 0,
+    wakeAgent: outdated.length > 0 || unresolved.length > 0 || superseded.length > 0,
     data: {
       schemaVersion: 1,
       summary: {
         outdated: outdated.length,
         unresolved: unresolved.length,
+        superseded: superseded.length,
         current: items.filter((item) => item.status === 'current').length,
       },
-      items: [...outdated, ...unresolved],
+      items: [...outdated, ...unresolved, ...superseded],
       ...(upstreamPolicy ? { upstreamPolicy } : {}),
     },
   };

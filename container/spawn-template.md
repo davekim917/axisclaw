@@ -37,18 +37,14 @@ Pause before implementation when a missing field changes the contract.
 1. Create or select the isolated worktree requested by the brief.
 2. Verify the current branch matches that worktree and is not an unrelated
    feature branch.
-3. Read every in-scope file and relevant repository instruction before
-   editing.
+3. Read the relevant repository instructions before editing.
 4. Call `spawn_progress` with the worktree, branch, and files inspected.
 
 ### 2. Implement
 
-1. Satisfy the brief without over-engineering or building ahead of need. Change
-   the code that already does the job rather than adding new code beside it; if
-   that code is outside the brief's scope, call `spawn_request_steer`.
-2. Preserve repository-local conventions and tenant boundaries.
-3. Do not expand scope merely because adjacent work is visible.
-4. Call `spawn_progress` with the files changed and the invariant each change
+1. Preserve repository-local conventions and tenant boundaries.
+2. A change outside the brief's scope goes through `spawn_request_steer`.
+3. Call `spawn_progress` with the files changed and the invariant each change
    satisfies.
 
 ### 3. Verify

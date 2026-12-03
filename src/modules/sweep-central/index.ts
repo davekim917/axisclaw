@@ -8,7 +8,6 @@ import { pruneChannelIngressReceipts } from '../../db/channel-ingress-receipts.j
 import { registerSweepDuty, registerSweepDutySource, SWEEP_DUTY_INVENTORY } from '../../host-sweep.js';
 import { log } from '../../log.js';
 import { sweepCoordinationOrphans } from './coordination-orphans.js';
-import { pruneSteerIdempotency } from './steer-idempotency.js';
 
 function registerCentralSweepDuties(): void {
   const id = SWEEP_DUTY_INVENTORY;
@@ -47,15 +46,6 @@ function registerCentralSweepDuties(): void {
   });
 
   registerSweepDuty({
-    name: id.T9,
-    phase: 'tick:housekeeping',
-    order: 30,
-    run: async () => {
-      await pruneSteerIdempotency();
-    },
-  });
-
-  registerSweepDuty({
     name: id.T10,
     phase: 'tick:housekeeping',
     order: 40,
@@ -81,22 +71,9 @@ function registerCentralSweepDuties(): void {
     // Titles young threads, then sessions lacking one (or with a ≥1h-old title
     // and ≥10 new messages). Capped at 3 per tick to bound API spend.
     run: () => {
-      void import('../../dashboard/session-title-sweep.js')
+      void import('./session-title-sweep.js')
         .then((mod) => mod.runSessionTitleSweep())
         .catch((err) => log.warn('session-title sweep failed', { err }));
-    },
-  });
-
-  registerSweepDuty({
-    name: id.T17,
-    phase: 'tick:housekeeping',
-    order: 120,
-    run: () => {
-      void import('../../dashboard/db/dashboard-tokens.js')
-        .then((mod) => mod.pruneDashboardTokens())
-        .catch(() => {
-          /* dashboard module may not be initialized in tests */
-        });
     },
   });
 

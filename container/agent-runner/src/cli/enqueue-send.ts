@@ -13,11 +13,9 @@ import crypto from 'crypto';
 import fs from 'fs';
 import path from 'path';
 
-import { getSessionRouting } from '../db/session-routing.js';
-import { findByName } from '../destinations.js';
 import { getAgentMailbox, readMailboxContext } from '../mailbox/index.js';
 import { writeControllerSendRow } from '../modules/mailbox/controller-send.js';
-import { isAllowedFilePath, parseThreadKey } from '../mcp-tools/core.js';
+import { isAllowedFilePath, parseThreadKey, resolveRouting } from '../mcp-tools/core.js';
 
 // Sized from measured campaigns: per-fire 4 (3 would have throttled real bursts), per-run 15, per-fingerprint 2.
 export const CONTROLLER_SEND_BUDGET = { perFire: 4, perRun: 15, perFingerprint: 2 } as const;
@@ -59,22 +57,11 @@ interface Routing {
   thread_id: string | null;
 }
 
-/**
- * The named-destination branch of core.ts resolveRouting; the parity test in enqueue-send.test.ts holds this to
- * send_message's actual row.
- */
+/** Every send here is keyed, so it routes as a keyed send_message does. */
 function resolveNamedRouting(to: string): Routing {
-  const dest = findByName(to);
-  if (!dest) throw new EnqueueSendError('invalid', `unknown destination "${to}"`);
-  if (dest.type === 'channel') {
-    const session = getSessionRouting();
-    return {
-      channel_type: dest.channelType!,
-      platform_id: dest.platformId!,
-      thread_id: session.platform_id === dest.platformId ? session.thread_id : null,
-    };
-  }
-  return { channel_type: 'agent', platform_id: dest.agentGroupId!, thread_id: null };
+  const routing = resolveRouting(to, true);
+  if ('error' in routing) throw new EnqueueSendError('invalid', routing.error);
+  return routing;
 }
 
 interface StagedFile {
@@ -105,7 +92,7 @@ function readAttachment(filePath: string): StagedFile {
   return { name: path.basename(real), bytes, sha256: crypto.createHash('sha256').update(bytes).digest('hex') };
 }
 
-function validate(input: EnqueueSendInput): void {
+function validate(input: EnqueueSendInput): string {
   if (!ID_PATTERN.test(input.id)) throw new EnqueueSendError('invalid', 'id must be <key>#<attempt> (attempt 1-999)');
   if (!input.to) throw new EnqueueSendError('invalid', 'to is required');
   if (!input.text && !(input.files && input.files.length))
@@ -118,6 +105,7 @@ function validate(input: EnqueueSendInput): void {
   const key = parseThreadKey(input.threadKey);
   if ('error' in key) throw new EnqueueSendError('invalid', key.error);
   if (!key.threadKey) throw new EnqueueSendError('invalid', 'threadKey is required');
+  return key.threadKey;
 }
 
 interface BudgetState {
@@ -170,7 +158,7 @@ function samePayload(a: RowPayload, b: RowPayload): boolean {
  * CLI) or initTestSessionDb() (tests).
  */
 export function enqueueSend(input: EnqueueSendInput): EnqueueSendResult & { ok: true } {
-  validate(input);
+  const threadKey = validate(input);
   const routing = resolveNamedRouting(input.to);
   const attachments = (input.files ?? []).map(readAttachment);
   const names = attachments.map((a) => a.name);
@@ -178,8 +166,8 @@ export function enqueueSend(input: EnqueueSendInput): EnqueueSendResult & { ok: 
   if (new Set(names).size !== names.length) throw new EnqueueSendError('invalid', 'attachment names must be unique');
   const content = JSON.stringify(
     names.length
-      ? { text: input.text, files: names, threadKey: input.threadKey }
-      : { text: input.text, threadKey: input.threadKey },
+      ? { text: input.text, files: names, threadKey }
+      : { text: input.text, threadKey },
   );
   const wanted: RowPayload = {
     kind: 'chat',

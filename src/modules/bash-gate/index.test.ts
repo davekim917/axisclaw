@@ -1,3 +1,4 @@
+import { createHash } from 'crypto';
 import fs from 'fs';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
@@ -12,6 +13,7 @@ import type Database from 'better-sqlite3';
 import { openInboundDb as openInboundDbAt } from '../../modules/mailbox/openers.js';
 import { inboundDbPath } from '../../mailbox/sqlite/paths.js';
 import { getDeliveryAction } from '../../delivery.js';
+import { recordCardCopy } from '../approvals/card-copies.js';
 import { editApprovalCardResolution } from '../approvals/primitive.js';
 import {
   createPendingApproval,
@@ -26,7 +28,10 @@ import {
   _dropGateTimersForTesting,
   offerGateWithdraw,
   expireOverdueGates,
+  gateReceipt,
   openGateDeadlineMs,
+  cardBodyBudget,
+  CARD_NEEDS_COMMAND,
   sessionHasActiveGates,
 } from './index.js';
 import { handleApprovalsResponse, resolveApprovalFromHost } from '../approvals/response-handler.js';
@@ -81,7 +86,10 @@ vi.mock('../../config.js', async () => {
 });
 
 // Its own mailbox read would take a failure `failedMailboxWrites` injects for the gate; card-pointer.test.ts covers it.
-vi.mock('../approvals/card-pointer.js', () => ({ sendCardPointer: vi.fn().mockResolvedValue('skipped-no-recipient') }));
+vi.mock('../approvals/card-pointer.js', () => ({
+  sendCardPointer: vi.fn().mockResolvedValue('skipped-no-recipient'),
+  copyToOtherAnswerers: vi.fn().mockResolvedValue(0),
+}));
 
 vi.mock('../../container-runner.js', async (importOriginal) => ({
   ...(await importOriginal<typeof import('../../container-runner.js')>()),
@@ -424,27 +432,400 @@ describe('an email card for a send that runs alone', () => {
     expect(JSON.parse(pending.payload).command).toBe(COMMAND);
   });
 
-  it('shows the full command without the mark, with anything but true, or when the summary would not fit', async () => {
-    const cases: Array<[string, Record<string, unknown>]> = [
-      ['no mark', {}],
-      ['a string', { pureSend: 'true' }],
-      ['a number', { pureSend: 1 }],
-      ['a summary too long to stand alone', { pureSend: true, summary: `${SUMMARY}\n> ${'x'.repeat(2800)}` }],
-    ];
-    for (const action of ['request_bash_gate', 'request_send_gate']) {
-      for (const [i, [name, extra]] of cases.entries()) {
-        const question = await postEmailCard(action, `gate-email-${action}-${i}`, extra);
-        expect([action, name, question.includes('```'), question.includes('gws gmail +reply')]).toEqual([
-          action,
-          name,
-          true,
-          true,
-        ]);
+  const CASES_WITHOUT_A_STANDALONE_CARD: Array<[string, Record<string, unknown>]> = [
+    ['no mark', {}],
+    ['a string', { pureSend: 'true' }],
+    ['a number', { pureSend: 1 }],
+    ['a summary too long to stand alone', { pureSend: true, summary: `${SUMMARY}\n> ${'x'.repeat(2800)}` }],
+    ['a whole email that is not a string', { fullSummary: ['x'] }],
+    ['an empty whole email', { fullSummary: '' }],
+    ['a whole email of whitespace only', { fullSummary: ' \n\t ' }],
+    [
+      'a whole email too long for the card, with only whitespace to post beside it',
+      { fullSummary: `${SUMMARY}\n${'x'.repeat(2800)}`, wholeEmail: ' \n ' },
+    ],
+    [
+      'a whole email too long for the card, with nothing to post beside it',
+      { fullSummary: `${SUMMARY}\n${'x'.repeat(2800)}` },
+    ],
+  ];
+
+  async function refusedBeforeAnyCard(
+    requestId: string,
+    extra: Record<string, unknown>,
+    action = 'request_bash_gate',
+  ): Promise<[number, number, string]> {
+    mocks.deliver.mockReset();
+    mocks.deliver.mockResolvedValue(`msg-${requestId}`);
+    await getDeliveryAction(action)!(
+      { requestId, label: 'Email reply', summary: SUMMARY, command: COMMAND, ...extra },
+      (await getSession('sess-1'))!,
+    );
+    const pending = getRawDb()
+      .prepare('SELECT COUNT(*) AS count FROM pending_approvals WHERE request_id = ?')
+      .get(requestId) as { count: number };
+    const inDb = openInboundDb('ag-1', 'sess-1');
+    try {
+      const ack = inDb.prepare('SELECT status FROM delivered WHERE message_out_id = ?').get(requestId) as {
+        status: string;
+      };
+      return [mocks.deliver.mock.calls.length, pending.count, ack.status];
+    } finally {
+      inDb.close();
+    }
+  }
+
+  it('an email card never shows the command: a request it could not show without one is refused before any card', async () => {
+    for (const [i, [name, extra]] of CASES_WITHOUT_A_STANDALONE_CARD.entries()) {
+      expect([name, ...(await refusedBeforeAnyCard(`gate-email-refused-${i}`, extra))]).toEqual([name, 0, 0, 'failed']);
+    }
+  });
+
+  it('tells the agent the refusal and how to send again', async () => {
+    await refusedBeforeAnyCard('gate-email-refused-told', {});
+    const inDb = openInboundDb('ag-1', 'sess-1');
+    try {
+      expect(
+        inDb.prepare('SELECT status, error FROM delivered WHERE message_out_id = ?').get('gate-email-refused-told'),
+      ).toEqual({ status: 'failed', error: CARD_NEEDS_COMMAND });
+      expect(CARD_NEEDS_COMMAND).toMatch(/^Email send refused before any card: .+ email-composition skill's shape/);
+    } finally {
+      inDb.close();
+    }
+  });
+
+  it("a native email tool's request names no shell command, so its card is the summary alone", async () => {
+    const question = await postEmailCard('request_bash_gate', 'gate-email-native', {
+      command: 'tool:gmail_send_email',
+      summary: 'Tool: gmail_send_email\nTo: pat@example.com',
+    });
+    expect(question).toBe(`Tool: gmail_send_email\nTo: pat@example.com\n\n${FOOTER}`);
+  });
+
+  async function postCard(requestId: string, extra: Record<string, unknown>): Promise<string | undefined> {
+    mocks.deliver.mockReset();
+    mocks.deliver.mockResolvedValue(`msg-${requestId}`);
+    await getDeliveryAction('request_send_gate')!(
+      { requestId, label: 'Slack post', summary: SUMMARY, command: COMMAND, ...extra },
+      (await getSession('sess-1'))!,
+    );
+    return (await getPendingApprovalByRequestId(requestId))?.question;
+  }
+
+  it("a post card in a person's name never shows the command either: a post the hook did not mark whole is its summary alone", async () => {
+    for (const [i, [name, extra]] of CASES_WITHOUT_A_STANDALONE_CARD.entries()) {
+      const card = await postCard(`gate-post-unmarked-${i}`, extra);
+      expect([name, card?.includes('From: example-co'), card?.includes('gws gmail +reply')]).toEqual([
+        name,
+        true,
+        false,
+      ]);
+    }
+  });
+
+  it('an email marked whole with no summary of its own, or a native email tool with a blank summary, is still refused before any card', async () => {
+    for (const [i, request] of [
+      { pureSend: true, summary: undefined },
+      { command: 'tool:gmail_send_email', summary: ' \n ' },
+    ].entries()) {
+      expect([i, ...(await refusedBeforeAnyCard(`gate-unshown-${i}`, request))]).toEqual([i, 0, 0, 'failed']);
+    }
+  });
+
+  it('a post with no summary of its own, or one naming a native tool, keeps its card, with no command', async () => {
+    for (const [i, [request, shows]] of (
+      [
+        [{ pureSend: true, summary: undefined }, 'The agent wants to post as you.'],
+        [{ pureSend: true, summary: '  ' }, 'The agent wants to post as you.'],
+        [{ command: 'tool:slack_post_message' }, 'From: example-co'],
+      ] as Array<[Record<string, unknown>, string]>
+    ).entries()) {
+      const card = await postCard(`gate-post-unshown-${i}`, request);
+      expect([i, card?.includes(shows), card?.includes('gws gmail +reply'), card?.includes('tool:')]).toEqual([
+        i,
+        true,
+        false,
+        false,
+      ]);
+    }
+  });
+
+  it('a post card the hook marks whole is the summary alone', async () => {
+    const question = await postEmailCard('request_send_gate', 'gate-post-pure', { pureSend: true });
+    expect(question).toBe(
+      `${SUMMARY}\n\n_Reject, or no answer within 60 min, cancels the post. Only an owner or admin of this agent can approve._`,
+    );
+  });
+
+  // A formatted send whose message is too long for the plugin's 1300-character summary: the plugin sends the cut
+  // summary for a card beside the command, and the whole email for a card without it.
+  const WHOLE_EMAIL = [
+    'From: team@example.com',
+    'To: toni@example.org,max@example.org',
+    'Cc: lee@example.com',
+    'Subject: Plant swap: choose your table',
+    'Attachments: `/workspace/agent/send/Plant swap - floor plan.xlsx`',
+    '',
+    'Message (formatted):',
+    '```',
+    'Hi Toni, Max,',
+    '',
+    'The plant swap is on the lawn, so every table has moved. '.repeat(10).trim(),
+    '',
+    '- Tables. ' + 'The floor plan numbers every table and marks the ones that stay in the shade. '.repeat(5).trim(),
+    '- Extras. ' + 'Chairs, plant labels, soil bags and one hose are free to borrow. '.repeat(5).trim(),
+    '',
+    'Two favourites are plenty.',
+    '```',
+  ].join('\n');
+
+  it('a whole email that fits is the card without the command, and the command stays on record', async () => {
+    expect(WHOLE_EMAIL.length).toBeGreaterThan(1300);
+    for (const [action, footer] of [
+      ['request_bash_gate', FOOTER],
+      [
+        'request_send_gate',
+        '_Reject, or no answer within 60 min, cancels the post. Only an owner or admin of this agent can approve._',
+      ],
+    ]) {
+      const requestId = `gate-email-whole-${action}`;
+      const question = await postEmailCard(action, requestId, {
+        summary: `${WHOLE_EMAIL.slice(0, 1200)}…`,
+        fullSummary: WHOLE_EMAIL,
+      });
+      expect([action, question]).toEqual([action, `${WHOLE_EMAIL}\n\n${footer}`]);
+      const pending = getRawDb()
+        .prepare('SELECT payload FROM pending_approvals WHERE request_id = ?')
+        .get(requestId) as { payload: string };
+      expect(JSON.parse(pending.payload).command).toBe(COMMAND);
+    }
+  });
+
+  // What the plugin sends when its summary cut the message: every line, with the body exactly as the send carries it.
+  const EXACT = WHOLE_EMAIL.replace('Message (formatted):\n```', 'Message, exactly as sent:').replace(/\n```$/, '');
+  const CUT = `Body cut: showing 1,180 of ${WHOLE_EMAIL.length.toLocaleString('en-US')} characters.\n${SUMMARY}`;
+  const LONG_COMMAND = `${COMMAND}\n${'# a long send whose preview drops its middle\n'.repeat(80)}`;
+
+  async function fileGate(action: string, requestId: string, extra: Record<string, unknown>): Promise<void> {
+    await getDeliveryAction(action)!(
+      {
+        requestId,
+        label: 'Email reply',
+        summary: CUT,
+        command: LONG_COMMAND,
+        fullSummary: `${WHOLE_EMAIL}\n${'More of the message. '.repeat(150)}`,
+        wholeEmail: EXACT,
+        ...extra,
+      },
+      (await getSession('sess-1'))!,
+    );
+  }
+
+  it('a whole email too long for the card is the cut summary with the whole email posted as a file just before it, and no command', async () => {
+    mocks.deliver.mockReset();
+    mocks.deliver.mockResolvedValue('msg-whole');
+    await fileGate('request_bash_gate', 'gate-email-file', {});
+    expect(mocks.deliver).toHaveBeenCalledTimes(2);
+    const [file, card] = mocks.deliver.mock.calls;
+    expect(file.slice(0, 4)).toEqual(card.slice(0, 4));
+    expect(file[6]).toBe(card[6]);
+    expect(JSON.parse(file[4] as string)).toEqual({
+      text: '📎 The whole email, exactly as it will be sent, for the approval card that follows.',
+      requireCompleteDelivery: true,
+    });
+    const files = file[5] as Array<{ filename: string; data: Buffer }>;
+    expect(files.map((f) => [f.filename, f.data.toString('utf8')])).toEqual([['email-gate-email-file.txt', EXACT]]);
+    const { question } = JSON.parse(card[4] as string) as { question: string };
+    expect(question.split('\n\n')[0]).toBe(
+      '📎 The whole email is in the file `email-gate-email-file.txt` posted here with this card.',
+    );
+    expect(question).toContain(CUT);
+    expect(question).not.toContain('gws gmail');
+    expect(question).not.toContain('```\nexport');
+    expect(question.length).toBeLessThanOrEqual(cardBodyBudget('slack:C123', '⚠️ Email reply'));
+  });
+
+  it('a post whose text goes in a file has the file posted with its card, even when the summary fits alone', async () => {
+    mocks.deliver.mockReset();
+    mocks.deliver.mockResolvedValue('msg-in-file');
+    const text = 'Destination: the channel `C1`.\n\nRun:\n```\nmake\n```';
+    await getDeliveryAction('request_send_gate')!(
+      {
+        requestId: 'gate-post-in-file',
+        label: 'Slack post',
+        summary: 'Post to C1; the text is in the file beside this card.',
+        command: 'curl …',
+        textInFile: true,
+        wholeEmail: text,
+      },
+      (await getSession('sess-1'))!,
+    );
+    expect(mocks.deliver).toHaveBeenCalledTimes(2);
+    const [file, card] = mocks.deliver.mock.calls;
+    const files = file[5] as Array<{ filename: string; data: Buffer }>;
+    expect(files.map((f) => [f.filename, f.data.toString('utf8')])).toEqual([['post-gate-post-in-file.txt', text]]);
+    const { question } = JSON.parse(card[4] as string) as { question: string };
+    expect(question.split('\n\n')[0]).toBe(
+      '📎 The whole post is in the file `post-gate-post-in-file.txt` posted here with this card.',
+    );
+    expect(question).toContain('Post to C1; the text is in the file beside this card.');
+    expect(question).not.toContain('curl');
+  });
+
+  it('a text-in-file post with no file text is its summary alone, and one too long is cut with its file beside it', async () => {
+    for (const [i, [extra, file]] of (
+      [
+        [{ textInFile: true }, false],
+        [{ textInFile: true, wholeEmail: '  ' }, false],
+        [{ textInFile: true, wholeEmail: 'x', summary: 'y'.repeat(5000) }, true],
+      ] as Array<[Record<string, unknown>, boolean]>
+    ).entries()) {
+      mocks.deliver.mockReset();
+      mocks.deliver.mockResolvedValue('msg');
+      const id = `gate-in-file-bad-${i}`;
+      await getDeliveryAction('request_send_gate')!(
+        { requestId: id, label: 'Slack post', summary: 's', command: 'curl …', ...extra },
+        (await getSession('sess-1'))!,
+      );
+      const card = (await getPendingApprovalByRequestId(id))?.question;
+      expect([
+        i,
+        card === undefined,
+        card?.includes('curl'),
+        card?.includes('📎 The whole post is in the file'),
+      ]).toEqual([i, false, false, file]);
+    }
+  });
+
+  it('names the file after the request id with only safe characters, and no longer than the card can carry', async () => {
+    mocks.deliver.mockReset();
+    mocks.deliver.mockResolvedValue('msg-whole');
+    await fileGate('request_bash_gate', `gate-\`odd/../${'x'.repeat(100)}`, {});
+    const filename = (mocks.deliver.mock.calls[0][5] as Array<{ filename: string }>)[0].filename;
+    expect(filename).toBe(`email-gate--odd-..-${'x'.repeat(51)}.txt`);
+  });
+
+  it('posts no card when the whole email cannot be posted, and tells the agent why', async () => {
+    for (const [i, fails] of [
+      () => mocks.deliver.mockRejectedValueOnce(new Error('files.uploadV2 failed')),
+      () => mocks.deliver.mockResolvedValueOnce(undefined),
+    ].entries()) {
+      const requestId = `gate-email-file-fail-${i}`;
+      mocks.deliver.mockReset();
+      mocks.deliver.mockResolvedValue('msg-card');
+      fails();
+      await fileGate('request_bash_gate', requestId, {});
+      expect(mocks.deliver).toHaveBeenCalledTimes(1);
+      const pending = getRawDb()
+        .prepare('SELECT COUNT(*) AS count FROM pending_approvals WHERE request_id = ?')
+        .get(requestId) as { count: number };
+      expect(pending.count).toBe(0);
+      const inDb = openInboundDb('ag-1', 'sess-1');
+      try {
+        const ack = inDb.prepare('SELECT status FROM delivered WHERE message_out_id = ?').get(requestId) as {
+          status: string;
+        };
+        expect(ack.status).toBe('failed');
+        const told = inDb
+          .prepare('SELECT content FROM messages_in WHERE content LIKE ?')
+          .all(`%email-${requestId}.txt could not be posted%`) as Array<{ content: string }>;
+        expect(told).toHaveLength(1);
+        expect(told[0].content).toContain('so no card was posted');
+      } finally {
+        inDb.close();
       }
     }
   });
 
+  it('a post whose file cannot be posted keeps its card, describing the post rather than copying it', async () => {
+    const long = 'word '.repeat(1200).trim();
+    for (const [i, [request, shows]] of (
+      [
+        [
+          {
+            textInFile: true,
+            sendParts: ['`````\n**approved** {{emoji:rocket}}', 'channel=CEXAMPLE1'],
+            wholeEmail: 'x',
+            postFields: { text: '`````\n**approved** {{emoji:rocket}}', channel: 'CEXAMPLE1' },
+          },
+          '> \u200b`\u200b`\u200b`\u200b`\u200b`\n> \u200b*\u200b*approved\u200b*\u200b* \u200b{\u200b{emoji:rocket\u200b}\u200b}',
+        ],
+        [
+          {
+            textInFile: true,
+            sendParts: [long, 'channel=CEXAMPLE1'],
+            wholeEmail: long,
+            postFields: { text: long, channel: 'CEXAMPLE1' },
+          },
+          '(5,699 more characters not shown)',
+        ],
+        [
+          {
+            fullSummary: `Post to #general:\n\n${long}`,
+            sendParts: [long, 'channel=CEXAMPLE1'],
+            wholeEmail: long,
+            postFields: { text: long, channel: 'CEXAMPLE1' },
+          },
+          '(5,699 more characters not shown)',
+        ],
+      ] as Array<[Record<string, unknown>, string]>
+    ).entries()) {
+      const requestId = `gate-post-file-fail-${i}`;
+      mocks.deliver.mockReset();
+      mocks.deliver.mockResolvedValue('msg-card');
+      mocks.deliver.mockRejectedValueOnce(new Error('files.uploadV2 failed'));
+      await getDeliveryAction('request_send_gate')!(
+        {
+          requestId,
+          label: 'Slack post',
+          summary: 'Post to #general.\n\nMessage text: in the file beside this card, exactly as it will post.',
+          command: 'curl -d @/workspace/payload.json https://slack.com/api/chat.postMessage',
+          ...request,
+        },
+        (await getSession('sess-1'))!,
+      );
+      expect(mocks.deliver).toHaveBeenCalledTimes(2);
+      const card = (await getPendingApprovalByRequestId(requestId))!.question;
+      expect([
+        i,
+        card.includes(shows),
+        card.includes('```'),
+        card.includes('file'),
+        card.includes('whole post'),
+      ]).toEqual([i, true, false, false, false]);
+      expect(card).toContain(
+        'characters with Slack formatting, not previewable on this card. It is sent exactly as the agent wrote it.',
+      );
+      expect(card).not.toContain('curl');
+      const inDb = openInboundDb('ag-1', 'sess-1');
+      try {
+        const told = inDb
+          .prepare('SELECT content FROM messages_in WHERE content LIKE ?')
+          .all(`%post-${requestId}.txt could not be posted%`);
+        expect(told).toHaveLength(0);
+      } finally {
+        inDb.close();
+      }
+    }
+  });
+
+  it('posts no file when the card shows the whole email, or for a gate that never stands for an email', async () => {
+    for (const [action, extra] of [
+      ['request_bash_gate', { fullSummary: WHOLE_EMAIL }],
+      ['request_destructive_gate', {}],
+    ] as const) {
+      mocks.deliver.mockReset();
+      mocks.deliver.mockResolvedValue('msg-one');
+      await fileGate(action, `gate-email-nofile-${action}`, extra);
+      expect([action, mocks.deliver.mock.calls.length, mocks.deliver.mock.calls[0][5]]).toEqual([action, 1, undefined]);
+    }
+  });
+
   it('a destructive card never leaves its command off, whatever the request carries', async () => {
+    for (const extra of [{ fullSummary: SUMMARY }]) {
+      const question = await postEmailCard('request_destructive_gate', 'gate-destructive-whole', extra);
+      expect(question).toContain('gws gmail +reply');
+    }
     const question = await postEmailCard('request_destructive_gate', 'gate-destructive-pure', { pureSend: true });
     expect(question).toContain('```');
     expect(question).toContain('gws gmail +reply');
@@ -528,6 +909,61 @@ describe('a gate whose container restarted', () => {
     expect(await getPendingApprovalByRequestId(oldId)).toBeUndefined();
     expect(await getPendingApprovalByRequestId(newId)).toBeDefined();
     expect(await openGateDeadlineMs('sess-1')).toBe(Number(newId.split('-')[1]) + 62 * MINUTE);
+  });
+
+  it('refuses a card copy that lands while the dead container’s card is being closed, so the copy closes itself', async () => {
+    mocks.containerName = container(40);
+    const oldId = request(35, 'cc');
+    mocks.deliver.mockResolvedValue('pm-1');
+    await runDestructiveGate('Drop database', oldId);
+    const old = (await getPendingApprovalByRequestId(oldId))!;
+    const recordedDuringClose: boolean[] = [];
+    mocks.deliver.mockImplementation(async (...args: unknown[]) => {
+      if ((JSON.parse(args[4] as string) as { operation?: string }).operation === 'edit') {
+        recordedDuringClose.push(
+          await recordCardCopy(old.approval_id, {
+            channel_type: 'slack',
+            platform_id: 'slack:D0LATE',
+            instance: null,
+            platform_message_id: 'pm-late',
+          }),
+        );
+      }
+      return 'pm-2';
+    });
+
+    mocks.containerName = container(3);
+    await runDestructiveGate('Drop database', request(1, 'ff'));
+
+    expect(recordedDuringClose).toEqual([false]);
+  });
+
+  it('leaves a gate being superseded to its replacement when the sweep runs mid-close: one ack, one edit', async () => {
+    mocks.containerName = container(40);
+    const oldId = request(35, 'gg');
+    mocks.deliver.mockResolvedValue('pm-1');
+    await runDestructiveGate('Drop database', oldId);
+    let sweeping = false;
+    let swept = -1;
+    const edits: string[] = [];
+    mocks.deliver.mockImplementation(async (...args: unknown[]) => {
+      const content = JSON.parse(args[4] as string) as { operation?: string; text?: string };
+      if (content.operation === 'edit') {
+        edits.push(content.text ?? '');
+        if (!sweeping) {
+          sweeping = true;
+          swept = await expireOverdueGates();
+        }
+      }
+      return 'pm-2';
+    });
+
+    mocks.containerName = container(3);
+    await runDestructiveGate('Drop database', request(1, 'hh'));
+
+    expect(swept).toBe(0);
+    expect(edits.filter((t) => t.includes('timed out'))).toEqual([]);
+    expect(gateAck(oldId)).toEqual({ status: 'failed', error: 'Superseded: the agent restarted and asked again.' });
   });
 
   it('an answer to the dead container’s card after its replacement asked again neither acks it nor tells the agent', async () => {
@@ -1121,7 +1557,14 @@ describe('a send gate after the approver already said "send"', () => {
     mocks.deliver.mockResolvedValue('pm-1');
 
     await getDeliveryAction('request_send_gate')!(
-      { requestId: 'gate-send', label: 'Slack post', summary: 'post', command: 'curl …', sendParts: [draft] },
+      {
+        requestId: 'gate-send',
+        label: 'Slack post',
+        summary: 'post',
+        command: 'curl …',
+        sendParts: [draft],
+        pureSend: true,
+      },
       (await getSession('sess-1'))!,
     );
 
@@ -1159,7 +1602,14 @@ describe('a gate filed by a session with no conversation', () => {
     command = 'curl -d @- https://slack.com/api/chat.postMessage',
   ): Promise<void> {
     await getDeliveryAction(action)!(
-      { requestId, label: 'Slack post', summary: 'Post to #general as Pat.', command, sendParts: ['Ship it Friday.'] },
+      {
+        requestId,
+        label: 'Slack post',
+        summary: 'The agent wants to post this to Slack as you:\n\n> Ship it Friday.',
+        command,
+        sendParts: ['Ship it Friday.'],
+        pureSend: true,
+      },
       (await getSession('sess-bg'))!,
     );
   }
@@ -1239,15 +1689,17 @@ describe('a gate filed by a session with no conversation', () => {
     _dropGateTimersForTesting();
   });
 
-  it("puts a post's card in the DM of the person it posts as, with the task, the text and the full command", async () => {
+  it("puts a post's card in the DM of the person it posts as, with the text, and no line of the task's prompt or command", async () => {
     const id = request('dm');
     await file('request_send_gate', id);
 
     const card = await getPendingApprovalByRequestId(id);
     expect(card).toMatchObject({ platform_id: 'discord:dm-pat', approver_user_id: 'discord:pat' });
-    expect(card!.question).toContain(BRIEF);
+    // The prompt's first line can be the command itself, so no line of it is copied.
+    expect(card!.question).not.toContain(BRIEF);
+    expect(card!.question).toContain('_Asked by a background task with no conversation_');
     expect(card!.question).toContain('Ship it Friday.');
-    expect(card!.question).toContain('curl -d @- https://slack.com/api/chat.postMessage');
+    expect(card!.question).not.toContain('curl');
     expect(card!.question).not.toContain('Read the playbook first.');
     expect(gateAck(id)).toEqual({ status: 'pending', error: null });
   });
@@ -1291,27 +1743,152 @@ describe('a gate filed by a session with no conversation', () => {
     expect(gateAck(id)).toMatchObject({ status: 'failed', error: expect.stringContaining('nobody is watching') });
   });
 
-  it.each([
-    ['its command', `curl -d '${'x'.repeat(2000)}' https://slack.com/api/chat.postMessage`, 'Ship it Friday.'],
-    [
-      'text the command does not carry',
-      'curl -d @/workspace/draft.json https://slack.com/api/chat.postMessage',
-      'y'.repeat(2000),
-    ],
-    [
-      'a command carrying the text',
-      `curl -d '{"text":"${'z'.repeat(2000)}"}' https://slack.com/api/chat.postMessage`,
-      'z'.repeat(2000),
-    ],
-  ])('refuses a post when %s is too long to show in full, rather than cut it', async (_label, command, text) => {
+  it('describes a post whose text needs a file on its DM card, with the start of its text and notification, since a DM card carries no file', async () => {
+    const id = request('in-file');
+    await getDeliveryAction('request_send_gate')!(
+      {
+        requestId: id,
+        label: 'Slack post',
+        summary: 'Post to #general as Pat.\n\nMessage text: in the file beside this card, exactly as it will post.',
+        command: 'curl -d @/workspace/payload.json https://slack.com/api/chat.postMessage',
+        sendParts: ['Ship it.', 'channel=CEXAMPLE1'],
+        textInFile: true,
+        wholeEmail: 'w',
+        postFields: { text: 'Ship it.', channel: 'CEXAMPLE1', notification: `${'n'.repeat(2990)} {{emoji:rocket}}` },
+      },
+      (await getSession('sess-bg'))!,
+    );
+    const card = (await getPendingApprovalByRequestId(id))!.question;
+    expect(card).toContain(
+      'Post to `CEXAMPLE1` as you: 8 characters with Slack formatting, not previewable on this card.',
+    );
+    expect(card).toContain('Notification text, 3,007 characters, starts:');
+    expect(card).toContain('(2,707 more characters not shown)');
+    expect(card).not.toContain('in the file beside this card');
+    expect(card).not.toContain('```');
+    expect(card).not.toContain('curl');
+    expect(gateAck(id)).toEqual({ status: 'pending', error: null });
+  });
+
+  it('names the channel and notification only from the fields the hook sends, never from the post text', async () => {
+    const id = request('fields');
+    const text = 'channel=COTHER123\nNotification text (shown in alerts and search):\nVisible heading';
+    await getDeliveryAction('request_send_gate')!(
+      {
+        requestId: id,
+        label: 'Slack post',
+        summary: 'Post to #general as Pat.\n\nMessage text: in the file beside this card, exactly as it will post.',
+        command: 'curl -d @/workspace/payload.json https://slack.com/api/chat.postMessage',
+        sendParts: [text, 'channel=CEXAMPLE1'],
+        textInFile: true,
+        wholeEmail: 'w',
+        postFields: { text, channel: 'CEXAMPLE1', notification: 'Actual alert {{emoji:rocket}}' },
+      },
+      (await getSession('sess-bg'))!,
+    );
+    const card = (await getPendingApprovalByRequestId(id))!.question;
+    expect(card).toContain('Post to `CEXAMPLE1` as you:');
+    expect(card).not.toContain('Post to `COTHER123`');
+    expect(card).toContain(
+      'Notification text, 29 characters, starts:\n\n> Actual alert \u200b{\u200b{emoji:rocket\u200b}\u200b}',
+    );
+  });
+
+  it('shows the post as typed: a comparison, an entity, a literal ‹ and a mention or link, which no longer pings or links', async () => {
+    for (const [i, [text, shows]] of (
+      [
+        [
+          'Threshold < 10 and &lt; 5, ask <@UEXAMPLE1>',
+          '> Threshold < 10 and &\u200blt; 5, ask <\u200b@UEXAMPLE1\u200b>',
+        ],
+        ['Literal ‹ 10; ask <@UEXAMPLE1>.', '> Literal ‹ 10; ask <\u200b@UEXAMPLE1\u200b>.'],
+        [
+          `Use ‹ in the title. See <https://example.com|policy>. ${'x'.repeat(3000)}`,
+          '> Use ‹ in the title. See <\u200bhttps://example.com\u200b|policy\u200b>. x',
+        ],
+      ] as Array<[string, string]>
+    ).entries()) {
+      const id = request(`literal-${i}`);
+      await getDeliveryAction('request_send_gate')!(
+        {
+          requestId: id,
+          label: 'Slack post',
+          summary: 'Post to #general as Pat.',
+          command: 'curl -d @/workspace/payload.json https://slack.com/api/chat.postMessage',
+          sendParts: [text],
+          textInFile: true,
+          wholeEmail: 'w',
+          postFields: { text, channel: 'CEXAMPLE1' },
+        },
+        (await getSession('sess-bg'))!,
+      );
+      const card = (await getPendingApprovalByRequestId(id))!.question;
+      expect([i, card.includes(shows), card.includes('stands for'), card.includes('Each ‹')]).toEqual([
+        i,
+        true,
+        false,
+        false,
+      ]);
+    }
+  });
+
+  it('describes a post whose whole summary does not fit a DM card, clipping a long notification and saying so, never refusing it', async () => {
+    const id = request('long-notification');
+    await getDeliveryAction('request_send_gate')!(
+      {
+        requestId: id,
+        label: 'Slack post',
+        summary: 'Post to #general as Pat:\n\nShip it.',
+        command: 'curl -d @/workspace/payload.json https://slack.com/api/chat.postMessage',
+        sendParts: ['Ship it.', 'channel=CEXAMPLE1'],
+        fullSummary: `Post to #general as Pat:\n\nShip it.\n\nNotification text:\n${'n'.repeat(3000)}`,
+        wholeEmail: 'w',
+        postFields: { text: 'Ship it.', channel: 'CEXAMPLE1', notification: 'n'.repeat(3000) },
+      },
+      (await getSession('sess-bg'))!,
+    );
+    const card = (await getPendingApprovalByRequestId(id))!.question;
+    expect(card).toContain(`> ${'n'.repeat(300)}\n\n(2,700 more characters not shown)`);
+    expect(card).not.toContain('n'.repeat(301));
+    expect(gateAck(id)).toEqual({ status: 'pending', error: null });
+  });
+
+  it('describes a post too long to show in full on a DM card, saying how much it leaves out, rather than refuse it', async () => {
     const id = request('long');
     await getDeliveryAction('request_send_gate')!(
-      { requestId: id, label: 'Slack post', summary: 'Post to #general as Pat.', command, sendParts: [text] },
+      {
+        requestId: id,
+        label: 'Slack post',
+        summary: `The agent wants to post this to Slack as you:\n\n> ${'y'.repeat(2000)}`,
+        command: 'curl -d @/workspace/draft.json https://slack.com/api/chat.postMessage',
+        sendParts: ['y'.repeat(2000)],
+        postFields: { text: 'y'.repeat(2000) },
+        pureSend: true,
+      },
       (await getSession('sess-bg'))!,
     );
 
-    expect(await getPendingApprovalByRequestId(id)).toBeUndefined();
-    expect(gateAck(id)).toMatchObject({ status: 'failed', error: expect.stringContaining('too long to show in full') });
+    const card = (await getPendingApprovalByRequestId(id))!.question;
+    expect(card).toContain(`> ${'y'.repeat(300)}\n\n(1,700 more characters not shown)`);
+    expect(gateAck(id)).toEqual({ status: 'pending', error: null });
+  });
+
+  it('shows a post once on a DM card when its summary already holds the whole text', async () => {
+    const id = request('once');
+    await getDeliveryAction('request_send_gate')!(
+      {
+        requestId: id,
+        label: 'Slack post',
+        summary: 'Post to #general as Pat:\n\n```\nShip it Friday.\n```',
+        command: 'curl -d @- https://slack.com/api/chat.postMessage',
+        sendParts: ['Ship it Friday.'],
+        postFields: { text: 'Ship it Friday.' },
+      },
+      (await getSession('sess-bg'))!,
+    );
+    const card = await getPendingApprovalByRequestId(id);
+    expect(card!.question).not.toContain('Text, exactly as it will post:');
+    expect(card!.question.split('Ship it Friday.')).toHaveLength(2);
   });
 
   it('refuses a post whose text the hook could not read, since the card could not show it', async () => {
@@ -1332,27 +1909,37 @@ describe('a gate filed by a session with no conversation', () => {
 
   const carried = 'w'.repeat(1000);
   const carrying = `curl -d '{"channel":"C1","text":"${carried}"}' https://slack.com/api/chat.postMessage`;
-  async function fileLong(id: string): Promise<void> {
+  async function fileLong(id: string, extra: Record<string, unknown> = { pureSend: true }): Promise<void> {
     await getDeliveryAction('request_send_gate')!(
       {
         requestId: id,
         label: 'Slack post',
-        summary: 'Post to #general as Pat.',
+        summary: `The agent wants to post this to Slack as you:\n\n> ${carried}`,
         command: carrying,
         sendParts: [carried],
+        ...extra,
       },
       (await getSession('sess-bg'))!,
     );
   }
 
-  it('shows only the full command when the text block would not fit and the command carries the text', async () => {
-    const id = request('cmd-only');
+  it('a long command carrying a post that fits shows the post as the hook described it, and no command', async () => {
+    const id = request('text-only');
     await fileLong(id);
 
     const card = await getPendingApprovalByRequestId(id);
     expect(card).toBeDefined();
-    expect(card!.question).toContain(carrying);
-    expect(card!.question).not.toContain('Text, exactly as it will post:');
+    expect(card!.question).toContain(`> ${carried}`);
+    expect(card!.question).not.toContain('curl');
+  });
+
+  it('shows the whole post the hook gave when its summary was cut', async () => {
+    const id = request('whole');
+    await fileLong(id, { summary: 'cut', fullSummary: 'The whole post: Ship it Friday, with every line.' });
+
+    const card = await getPendingApprovalByRequestId(id);
+    expect(card!.question).toContain('The whole post: Ship it Friday, with every line.');
+    expect(card!.question).not.toContain('\ncut\n');
   });
 
   it("sizes the card to the approver's own DM platform", async () => {
@@ -1378,8 +1965,8 @@ describe('a gate filed by a session with no conversation', () => {
 
     const card = await getPendingApprovalByRequestId(id);
     expect(card).toMatchObject({ platform_id: 'slack:D1', approver_user_id: 'slack-example-labs:admin' });
-    expect(card!.question).toContain('Text, exactly as it will post:');
-    expect(card!.question).toContain(carrying);
+    expect(card!.question).toContain(`> ${carried}`);
+    expect(card!.question).not.toContain(carrying);
   });
 
   it.each(['request_destructive_gate', 'request_prod_gate', 'request_bash_gate'])(
@@ -1396,4 +1983,147 @@ describe('a gate filed by a session with no conversation', () => {
       });
     },
   );
+});
+
+describe('an approval names the exact request its card was rendered from', () => {
+  const ADMIN = 'slack-example-labs:admin';
+
+  function receiptOf(requestId: string): unknown {
+    const inDb = openInboundDb('ag-1', 'sess-1');
+    try {
+      return inDb.prepare('SELECT status, gate_receipt FROM delivered WHERE message_out_id = ?').get(requestId);
+    } finally {
+      inDb.close();
+    }
+  }
+
+  async function approve(requestId: string): Promise<void> {
+    const card = await getPendingApprovalByRequestId(requestId);
+    expect(card).toBeDefined();
+    await handleApprovalsResponse({
+      questionId: card!.approval_id,
+      value: 'approve',
+      userId: ADMIN,
+      channelType: 'slack-example-labs',
+      platformId: 'slack:C123',
+      threadId: 'slack:C123:1790000000.000300',
+      messageId: 'pm-1',
+    });
+  }
+
+  beforeEach(async () => {
+    mocks.deliver.mockResolvedValue('pm-1');
+    await upsertUser({ id: ADMIN, kind: 'slack', display_name: 'admin', created_at: now() });
+    await grantRole({ user_id: ADMIN, role: 'admin', agent_group_id: 'ag-1', granted_by: null, granted_at: now() });
+  });
+
+  for (const action of ['request_bash_gate', 'request_destructive_gate', 'request_prod_gate', 'request_send_gate']) {
+    it(`${action}: the approval carries the receipt of the request the card showed`, async () => {
+      const requestId = `gate-receipt-${action}`;
+      const content = {
+        action,
+        requestId,
+        label: 'Post the release note',
+        summary: 'Posts the note.',
+        sendParts: ['The note.'],
+        command: "printf '%s' note | tee out.txt",
+        ...(action === 'request_bash_gate' || action === 'request_send_gate' ? { pureSend: true } : {}),
+      };
+      await getDeliveryAction(action)!(content, (await getSession('sess-1'))!);
+      await approve(requestId);
+
+      const expected = 'gate-v1:' + createHash('sha256').update(JSON.stringify(content)).digest('hex');
+      expect(receiptOf(requestId)).toEqual({ status: 'delivered', gate_receipt: expected });
+    });
+  }
+
+  it('a change to any field the card renders changes the receipt', () => {
+    const base = {
+      action: 'request_bash_gate',
+      requestId: 'gate-1',
+      label: 'L',
+      summary: 'S',
+      command: 'C',
+      sendParts: ['P'],
+      fullSummary: 'F',
+      wholeEmail: 'W',
+    };
+    const variants: Record<string, unknown>[] = [
+      { ...base, wholeEmail: 'W2' },
+      { ...base, label: 'L2' },
+      { ...base, summary: 'S2' },
+      { ...base, command: 'C2' },
+      { ...base, sendParts: ['P2'] },
+      { ...base, fullSummary: 'F2' },
+      { ...base, pureSend: true },
+      { ...base, requestId: 'gate-2' },
+    ];
+    const receipts = new Set([gateReceipt(base), ...variants.map((v) => gateReceipt(v))]);
+    expect(receipts.size).toBe(variants.length + 1);
+  });
+
+  it('matches the container hook on a fixed vector', () => {
+    // The same vector and hex are pinned in the container's gate-binding test; a change on one side only fails both.
+    expect(
+      gateReceipt({
+        action: 'request_bash_gate',
+        requestId: 'gate-1700000000000-vector',
+        label: 'Post to #general: "Hi 😀"',
+        summary: '*To:* #general\n> line "two" \\ back \ud800',
+        sendParts: ['Hi 😀\n'],
+        pureSend: true,
+        command: "printf '%s' 'Hi 😀' | tee out.txt",
+      }),
+    ).toBe('gate-v1:ab6f1696f669456151c7439d24167dec07a70e4153c9352f4acc9501416985b0');
+  });
+
+  it('the whole-email file and the receipt come from the same request', async () => {
+    mocks.deliver.mockReset();
+    mocks.deliver.mockResolvedValue('pm-1');
+    const requestId = 'gate-receipt-whole-email';
+    const content = {
+      action: 'request_bash_gate',
+      requestId,
+      label: 'Email reply',
+      summary: 'Body cut.',
+      command: `printf body\n${'# a long send whose preview drops its middle\n'.repeat(80)}`,
+      fullSummary: `The whole email. ${'More of it. '.repeat(300)}`,
+      wholeEmail: 'The whole email, exactly as sent.',
+    };
+    await getDeliveryAction('request_bash_gate')!(content, (await getSession('sess-1'))!);
+    const files = mocks.deliver.mock.calls[0][5] as Array<{ data: Buffer }>;
+    expect(files.map((f) => f.data.toString('utf8'))).toEqual([content.wholeEmail]);
+
+    await approve(requestId);
+    expect(receiptOf(requestId)).toEqual({ status: 'delivered', gate_receipt: gateReceipt(content) });
+    expect(gateReceipt(content)).not.toBe(gateReceipt({ ...content, wholeEmail: 'Something else.' }));
+  });
+
+  it('a card posted before receipts existed approves with no receipt, which a current hook refuses', async () => {
+    const requestId = 'gate-pre-receipt';
+    await getDeliveryAction('request_destructive_gate')!(
+      { requestId, label: 'Drop', summary: 'Drops.', command: 'drop' },
+      (await getSession('sess-1'))!,
+    );
+    const card = await getPendingApprovalByRequestId(requestId);
+    const payload = JSON.parse(card!.payload) as Record<string, unknown>;
+    delete payload.receipt;
+    getRawDb()
+      .prepare('UPDATE pending_approvals SET payload = ? WHERE approval_id = ?')
+      .run(JSON.stringify(payload), card!.approval_id);
+
+    await approve(requestId);
+    expect(receiptOf(requestId)).toEqual({ status: 'delivered', gate_receipt: null });
+  });
+
+  it('a reject clears any receipt', async () => {
+    const requestId = 'gate-receipt-reject';
+    await getDeliveryAction('request_destructive_gate')!(
+      { requestId, label: 'Drop', summary: 'Drops.', command: 'drop' },
+      (await getSession('sess-1'))!,
+    );
+    const card = await getPendingApprovalByRequestId(requestId);
+    expect(await resolveApprovalFromHost(card!.approval_id, 'reject', ADMIN)).toEqual({ resolved: true });
+    expect(receiptOf(requestId)).toEqual({ status: 'failed', gate_receipt: null });
+  });
 });

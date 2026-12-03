@@ -21,7 +21,13 @@ import type { OutboundFile } from './channels/adapter.js';
 import { DATA_DIR } from './config.js';
 import { assertChannelRoutingConsistency } from './delivery.js';
 import { ensureContainedInboxDir, isPathInside } from './inbox-safety.js';
-import { stripPlatformMessageId, withoutHostFields, withPlatformMessageId } from './host-origin.js';
+import {
+  stripPlatformMessageId,
+  stripRelayVia,
+  withoutHostFields,
+  withPlatformMessageId,
+  withRelayVia,
+} from './host-origin.js';
 import { acquireStorageActivityLease } from './storage-activity.js';
 import { evaluateGuardSync, withCentralSync } from './db/central-lease.js';
 import { getMessagingGroup } from './db/messaging-groups.js';
@@ -74,6 +80,20 @@ export function sessionContextPath(agentGroupId: string, sessionId: string): str
  */
 export function sessionContextPathFor(sessionPath: string): string {
   return path.join(path.dirname(sessionPath), '.context', `${path.basename(sessionPath)}.json`);
+}
+
+/**
+ * Host-owned state a provider mounts writable into the container, beside the runner context. Nothing else mounts
+ * it: a source inside the session dir's read-only `.host` would be forced read-only by protectReadonlyHostPaths.
+ */
+export function sessionHostStateDirFor(sessionPath: string): string {
+  return path.join(path.dirname(sessionPath), '.context', `${path.basename(sessionPath)}.state`);
+}
+
+/** What a session keeps outside its own directory; removing the directory leaks it. */
+export function removeSessionHostState(sessionPath: string): void {
+  fs.rmSync(sessionContextPathFor(sessionPath), { force: true });
+  fs.rmSync(sessionHostStateDirFor(sessionPath), { recursive: true, force: true });
 }
 
 /**
@@ -366,7 +386,7 @@ export function initSessionFolder(agentGroupId: string, sessionId: string): void
 /** Destroy one session's implementation-owned mailbox after its container stops. */
 export async function destroySessionMailbox(agentGroupId: string, sessionId: string): Promise<void> {
   await getAgentMailbox().destroy(mailboxKey(agentGroupId, sessionId));
-  fs.rmSync(sessionContextPath(agentGroupId, sessionId), { force: true });
+  removeSessionHostState(sessionDir(agentGroupId, sessionId));
 }
 
 /**
@@ -530,7 +550,7 @@ export function isAdmissiblePreTurnTrigger(message: SessionMessageInput): boolea
   if (message.kind === 'system') return false;
   if (
     (message.kind === 'chat' || message.kind === 'chat-sdk') &&
-    latestUserText(message.content).toLocaleLowerCase('en-US').startsWith('/clear')
+    latestUserText(message.content).toLocaleLowerCase('en-US').split(/\s/)[0] === '/clear'
   ) {
     return false;
   }
@@ -553,6 +573,8 @@ export interface RecallCentral {
   provider: string;
   services: SessionServicesCentral;
   liveWork: LiveWorkDigest | null;
+  /** Resolved now, as a spawn would resolve it: a container already running keeps its own spawn's Slack verdict. */
+  slackSafetyMessagingGroupId: string | null;
 }
 
 export async function resolveRecallCentral(agentGroupId: string, sessionId: string): Promise<RecallCentral> {
@@ -561,6 +583,9 @@ export async function resolveRecallCentral(agentGroupId: string, sessionId: stri
     provider: resolveProviderName(session?.agent_provider, (await getContainerConfig(agentGroupId))?.provider),
     services: await resolveSessionServicesCentral(agentGroupId),
     liveWork: await buildLiveWorkDigest(agentGroupId, sessionId),
+    slackSafetyMessagingGroupId: session
+      ? await (await import('./modules/permissions/task-slack-subject.js')).resolveSlackSafetyMessagingGroupId(session)
+      : null,
   };
 }
 
@@ -605,6 +630,7 @@ function buildRecallRow(
         includeBootstrap: lifecycle.includeBootstrap,
         seenEvidenceFingerprints: lifecycle.seenEvidenceFingerprints,
         servicesCentral: central.services,
+        slackSafetyMessagingGroupId: central.slackSafetyMessagingGroupId,
       }),
       ...(central.liveWork ? { liveWork: central.liveWork } : {}),
     }),
@@ -747,6 +773,8 @@ export interface WriteSessionMessageOptions {
    * write first strips any caller-claimed id, so only the router's own routed-message write can set one.
    */
   platformMessageId?: string;
+  /** Stamped as the relay marker; every write strips a caller-claimed one first. Sole caller: `ncl threads steer`. */
+  relayVia?: string;
 }
 
 /** Thrown when a write's guard refuses at the last instant. No row is written. */
@@ -790,6 +818,7 @@ export async function writeSessionMessage(
     options.guard,
     options.hostOrigin === true,
     options.platformMessageId,
+    options.relayVia,
   );
 }
 
@@ -808,6 +837,7 @@ export async function writeSessionMessageIfNew(
     options.guard,
     options.hostOrigin === true,
     options.platformMessageId,
+    options.relayVia,
   );
 }
 
@@ -819,6 +849,7 @@ async function writeSessionMessageInternal(
   guard: WriteGuard | undefined,
   hostOrigin: boolean,
   platformMessageId: string | undefined,
+  relayVia: string | undefined,
 ): Promise<boolean> {
   // A session mid-archival is about to lose its directory; re-provisioning would resurrect it and lose the
   // message. Only raw-session-id paths reach here, so fail loudly.
@@ -840,6 +871,7 @@ async function writeSessionMessageInternal(
       guard,
       hostOrigin,
       platformMessageId,
+      relayVia,
     );
   } finally {
     await lease.release();
@@ -854,6 +886,7 @@ async function writeSessionMessageLocked(
   guard: WriteGuard | undefined,
   hostOrigin: boolean,
   platformMessageId: string | undefined,
+  relayVia: string | undefined,
 ): Promise<boolean> {
   // Decide AFTER the lease wait whether a reclaim deleted this session meanwhile. The reclaim journal is the identity
   // (appended and fsynced before any removal, never un-appended) but records INTENT: a reclaim whose CAS lost keeps
@@ -894,10 +927,13 @@ async function writeSessionMessageLocked(
   const strippedContent = hostOrigin ? message.content : withoutHostFields(message.content, message.kind);
   // platformMsgId: stripped from caller content on every write, reapplied only from `platformMessageId`.
   const withoutClaimedPlatformMsgId = stripPlatformMessageId(strippedContent, message.kind);
-  const messageContent =
+  const withPlatformId =
     platformMessageId !== undefined
       ? withPlatformMessageId(withoutClaimedPlatformMsgId, message.kind, platformMessageId)
       : withoutClaimedPlatformMsgId;
+  const withoutClaimedRelay = stripRelayVia(withPlatformId, message.kind);
+  const messageContent =
+    relayVia !== undefined ? withRelayVia(withoutClaimedRelay, message.kind, relayVia) : withoutClaimedRelay;
   const { content, writtenPaths } = extractAttachmentFiles(agentGroupId, sessionId, message.id, messageContent);
 
   // Scheduled occurrences are always inert until the due-time admission seam
@@ -967,18 +1003,6 @@ async function writeSessionMessageLocked(
 
   await updateSession(sessionId, { last_active: new Date().toISOString() });
 
-  // Inbox-board SSE. Lazy import (init order with the dashboard); a missing module must not break routing.
-  void import('./dashboard/api/events.js')
-    .then((mod) =>
-      mod.emitSessionEvent({
-        session_id: sessionId,
-        agent_group_id: agentGroupId,
-        kind: 'inbound',
-      }),
-    )
-    .catch(() => {
-      /* dashboard module not initialized — tests + early boot */
-    });
   return true;
 }
 
@@ -1583,44 +1607,17 @@ export function clearOutbox(agentGroupId: string, sessionId: string, messageId: 
   }
 }
 
-/**
- * Push an inbox-board `session_event` for a container-state transition (best-effort). Exported for the fenced
- * finish in container-runner, which emits after its transaction commits.
- */
-export async function _emitContainerStateEvent(
-  sessionId: string,
-  containerStatus: 'running' | 'idle' | 'stopped',
-): Promise<void> {
-  const sess = await getSession(sessionId);
-  if (!sess) return;
-  void import('./dashboard/api/events.js')
-    .then((mod) =>
-      mod.emitSessionEvent({
-        session_id: sessionId,
-        agent_group_id: sess.agent_group_id,
-        kind: 'container_state',
-        container_status: containerStatus,
-      }),
-    )
-    .catch(() => {
-      /* dashboard module not initialized */
-    });
-}
-
 /** Mark a container as running for a session. */
 export async function markContainerRunning(sessionId: string): Promise<void> {
   await updateSession(sessionId, { container_status: 'running', last_active: new Date().toISOString() });
-  await _emitContainerStateEvent(sessionId, 'running');
 }
 
 /** Mark a container as idle for a session. */
 export async function markContainerIdle(sessionId: string): Promise<void> {
   await updateSession(sessionId, { container_status: 'idle' });
-  await _emitContainerStateEvent(sessionId, 'idle');
 }
 
 /** Mark a container as stopped for a session. */
 export async function markContainerStopped(sessionId: string): Promise<void> {
   await updateSession(sessionId, { container_status: 'stopped' });
-  await _emitContainerStateEvent(sessionId, 'stopped');
 }

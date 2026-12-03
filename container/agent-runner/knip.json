@@ -9,6 +9,7 @@
     "src/memory/hook.ts",
     "src/codex-hooks/cli.ts",
     "src/codex-plugin-registration.ts",
+    "src/codex-plugin-snapshot-build.ts",
     "src/remote-mcp-bridge.ts",
     "src/psql-record.ts",
     "src/granola-mcp-server.ts",

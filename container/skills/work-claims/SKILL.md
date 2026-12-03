@@ -29,7 +29,7 @@ one before starting anything a conversation could also start (a dispatched ask,
 a fix, an analysis), and release it when the run is done.
 
 `<slug>` is a stable id for the unit of work, not a random token —
-`acme-pr-733`, `acme-seam-publish-gate`. Reuse the same slug every time you
+`acme-pr-42`, `acme-seam-widget-intake`. Reuse the same slug every time you
 touch that PR/seam/issue so siblings recognize it.
 
 Claim shape:
@@ -38,10 +38,10 @@ Claim shape:
 {
   "owner": "ava",
   "session_id": "a1b2c3d4",
-  "thread_id": "slack:C0AAA:1786621514.008659",
+  "thread_id": "slack:C0AAA:1700000000.000200",
   "claimed_at": "2026-08-10T18:22:00Z",
   "ttl_hours": 4,
-  "note": "publish-gate seam, PR #733"
+  "note": "widget-intake seam, PR #42"
 }
 ```
 
@@ -92,7 +92,7 @@ you cannot proceed until they reply — `park` it right away rather than
 sitting on it live:
 
 ```bash
-bash $CLAIM park acme-pr-733 "waiting on the operator: which OAuth flow for the retry path?"
+bash $CLAIM park acme-pr-42 "waiting on the operator: which OAuth flow for the retry path?"
 ```
 
 Use the note shape `waiting on <person>: <what you asked>` — it lets a
@@ -116,13 +116,13 @@ backstop, not a Slack alert.
 ```bash
 CLAIM=/app/skills/work-claims/claim.sh
 
-bash $CLAIM check   acme-pr-733
-bash $CLAIM take    acme-pr-733 4 "publish-gate seam, PR #733" --source "QA hand-off run r123"
-bash $CLAIM park    acme-pr-733 "not done: schema done, handlers TODO"
-bash $CLAIM pause   acme-pr-733 "operator explicitly paused this release lane; resume only on a new instruction"
-bash $CLAIM resume  acme-pr-733 4 "operator resumed the release lane in #dispatch"
-bash $CLAIM thread  acme-pr-733            # or: thread acme-pr-733 <thread-id>
-bash $CLAIM release acme-pr-733
+bash $CLAIM check   acme-pr-42
+bash $CLAIM take    acme-pr-42 4 "widget-intake seam, PR #42" --source "QA hand-off run r123"
+bash $CLAIM park    acme-pr-42 "not done: schema done, handlers TODO"
+bash $CLAIM pause   acme-pr-42 "operator explicitly paused this release lane; resume only on a new instruction"
+bash $CLAIM resume  acme-pr-42 4 "operator resumed the release lane in #dispatch"
+bash $CLAIM thread  acme-pr-42            # or: thread acme-pr-42 <thread-id>
+bash $CLAIM release acme-pr-42
 bash $CLAIM list
 ```
 
@@ -133,13 +133,15 @@ you might want to record (PR, branch, files) belongs in the note as prose.
 **When you begin working a claim in a thread and the claim carries no
 `thread_id`, run `bash $CLAIM thread <slug>` as part of your first post in that
 thread.** `take` can only stamp the thread it was itself run from, so a claim
-made by a relayer on your behalf, or from a task session (an Observatory
-assignment, a scheduled job), arrives with the field missing and nothing ever
-backfills it. The Observatory renders "steer in thread" off that field: a claim
+made by a relayer on your behalf, or from a task session (a scheduled job),
+arrives with the field missing and nothing ever backfills it. The live-work
+digest links a claim to its thread off that field: a claim
 without it is an ownership record no operator can reach — they see the work,
 they see you own it, and they have nowhere to say "stop". With no argument the
 verb uses your own `$NANOCLAW_THREAD_ID`; pass an explicit id only when you are
-recording a thread that is not the one you are running in. It overwrites, so
+recording a thread that is not the one you are running in — that hands the claim
+to that thread, so from then on only a session there can park, pause or release
+it. It overwrites, so
 re-running it when the work moves threads is correct, and it appends a `thread`
 line to the ledger. Same ownership rule as `park` and `release` — your own
 claim only, and only from the session that holds it: a live claim whose
@@ -165,8 +167,12 @@ What the script enforces, so you do not have to:
   override; it does not make one correct. Taking a **parked** claim is always
   allowed, whoever parked it — the note records `resumed parked work from <them>:`.
 - "Yours" means this session, not your name: a live claim under your name whose
-  `thread_id` names another thread belongs to another session of yours, so `check`
-  reads it LIVE and `take` refuses it, exactly as for a sibling.
+  `thread_id` names another thread belongs to another session of yours (a
+  channel-level session, which has no thread, included), so `check` reads it LIVE
+  and `take` refuses it, exactly as for a sibling.
+- A live claim under your name with no `thread_id` reads YOURS, but a thread session's `take` refuses it
+  (exit 3): it may be a channel-level session's work, and `take` would overwrite it. If it was claimed for
+  this thread, `claim.sh thread <slug>` records that, and `take` then works.
 - A stale takeover keeps the previous owner in the note instead of erasing them.
 - A claim with no parseable expiry counts as **stale**, never an indefinite lock —
   a corrupt file must not wedge a slug forever. `parked` overrides this: a parked
@@ -199,7 +205,7 @@ anyone reading the directory. If you're stopping without finishing, that's
 
 `claims/ledger.ndjson` is append-only history: one JSON line per `released`,
 `parked`, `paused`, `thread`, or `cleared_merged` event, each carrying the full note at that
-moment. Read it ad hoc with `jq` (e.g. `jq 'select(.slug=="acme-pr-733")' claims/ledger.ndjson`
+moment. Read it ad hoc with `jq` (e.g. `jq 'select(.slug=="acme-pr-42")' claims/ledger.ndjson`
 for one slug's history) — never edit it, and it never shows up in `list`.
 
 ## Attribution events — who reviewed, who merged

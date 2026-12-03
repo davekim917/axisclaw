@@ -85,26 +85,6 @@ export const CONFIG: Entry[] = [
     placeholder: 'oc_…',
     validate: (v) => (v.startsWith('oc_') ? undefined : 'Must start with oc_'),
   },
-  {
-    key: 'anthropicBaseUrl',
-    label: 'Anthropic API base URL',
-    help: 'Use a proxy or alternative endpoint instead of api.anthropic.com.',
-    surface: 'flag+ui',
-    group: 'Anthropic',
-    type: 'url',
-    placeholder: 'https://api.anthropic.com',
-    validate: httpUrl,
-  },
-  {
-    key: 'anthropicAuthToken',
-    label: 'Anthropic auth token',
-    help: 'Bearer token for the custom Anthropic endpoint. Used together with --anthropic-base-url.',
-    surface: 'flag+ui',
-    group: 'Anthropic',
-    type: 'string',
-    secret: true,
-    validate: (v) => (v.trim() ? undefined : 'Required'),
-  },
 
   // Existing env-var knobs — flag-only so they don't clutter the UI screen.
   {

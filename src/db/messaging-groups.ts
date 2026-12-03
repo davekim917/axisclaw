@@ -14,18 +14,30 @@ import {
   getDestinationByTarget,
   normalizeName,
 } from '../modules/agent-to-agent/db/agent-destinations.js';
+import { assertOwnerOnlyWiring } from '../owner-only.js';
 import { centralTransaction } from './central-lease.js';
 import { getDb, hasTable } from './connection.js';
+import {
+  RESERVED_PLATFORM_SQL,
+  ReservedChannelError,
+  isReservedLocalAgentMessagingGroup,
+  unlessReservationTableMissing,
+} from './local-agent-channels.js';
 import { updateColumnsById } from './update-columns.js';
 
 // ── Messaging Groups ──
 
+/** Refuses a reserved local-agents channel in the same statement as the insert, so a reservation cannot slip between. */
 export async function createMessagingGroup(group: MessagingGroup): Promise<void> {
-  await getDb().run(
-    `INSERT INTO messaging_groups (id, channel_type, platform_id, instance, name, is_group, unknown_sender_policy, created_at)
-       VALUES (@id, @channel_type, @platform_id, @instance, @name, @is_group, @unknown_sender_policy, @created_at)`,
-    { ...group, instance: group.instance ?? group.channel_type },
+  const row = { ...group, instance: group.instance ?? group.channel_type };
+  const columns = '(id, channel_type, platform_id, instance, name, is_group, unknown_sender_policy, created_at)';
+  const values = '@id, @channel_type, @platform_id, @instance, @name, @is_group, @unknown_sender_policy, @created_at';
+  const result = await unlessReservationTableMissing(
+    () =>
+      getDb().run(`INSERT INTO messaging_groups ${columns} SELECT ${values} WHERE NOT ${RESERVED_PLATFORM_SQL}`, row),
+    () => getDb().run(`INSERT INTO messaging_groups ${columns} VALUES (${values})`, row),
   );
+  if (result.changes === 0) throw new ReservedChannelError(group.platform_id);
 }
 
 /**
@@ -248,9 +260,28 @@ export async function setMessagingGroupDeniedAt(id: string, deniedAt: string | n
  * identity falls back to the group folder for pre-workgroup rows, matching
  * container-runner's resolution.
  */
-// Runs inside two central transaction closures (`createMessagingGroupAgent` and `cli/resources/wirings.ts`), which
-// exist to make this guard and the INSERT atomic: one driver read, nothing else.
-export async function assertSameWorkgroupWiring(messagingGroupId: string, agentGroupId: string): Promise<void> {
+/** Thrown when a wiring targets a channel reserved as a read-only local-agents channel. */
+export class ReservedChannelWiringError extends Error {
+  constructor(messagingGroupId: string) {
+    super(
+      `Cannot wire messaging group ${messagingGroupId}: its channel is reserved as a read-only local-agents channel. ` +
+        `Clear the reservation first (ncl local-agents channel clear).`,
+    );
+    this.name = 'ReservedChannelWiringError';
+  }
+}
+
+/** The one check every wiring write runs, inside its central transaction, before the insert. */
+export async function assertWiringAllowed(messagingGroupId: string, agentGroupId: string): Promise<void> {
+  if (await isReservedLocalAgentMessagingGroup(messagingGroupId))
+    throw new ReservedChannelWiringError(messagingGroupId);
+  await assertSameWorkgroupWiring(messagingGroupId, agentGroupId);
+  await assertOwnerOnlyWiring(messagingGroupId, agentGroupId);
+}
+
+// Runs inside the central transaction closures of every wiring write, which exist to make this guard and the INSERT
+// atomic: one driver read, nothing else.
+async function assertSameWorkgroupWiring(messagingGroupId: string, agentGroupId: string): Promise<void> {
   // Scope: THIS row only. An identical platform_id on another row may be the same channel via a sibling bot app (must
   // share) or a colliding workspace (must not), so cross-row isolation is enforced where sharing happens: thread
   // worktree and cache paths are namespaced by workgroup. The row-level rule is unconditional: the workgroup is the
@@ -299,7 +330,7 @@ export async function createMessagingGroupAgent(mga: MessagingGroupAgent): Promi
  * workspace-trust auto-wire. DB-only.
  */
 export async function createMessagingGroupAgentInTransaction(mga: MessagingGroupAgent): Promise<void> {
-  await assertSameWorkgroupWiring(mga.messaging_group_id, mga.agent_group_id);
+  await assertWiringAllowed(mga.messaging_group_id, mga.agent_group_id);
   await insertMessagingGroupAgentRow(mga);
   await ensureAgentDestinationForWiring(mga);
 }

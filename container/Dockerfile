@@ -40,7 +40,7 @@ ARG VERCEL_VERSION=62.4.0
 ARG BUN_VERSION=1.4.2
 ARG MMDC_VERSION=12.0.0
 ARG GWS_VERSION=0.22.5
-ARG CODEX_VERSION=0.163.0
+ARG CODEX_VERSION=0.172.0
 ARG OPENCODE_VERSION=1.18.34
 ARG WIX_CLI_VERSION=1.1.256
 ARG DBT_MCP_VERSION=2.10.0
@@ -61,6 +61,9 @@ ARG AWS_CLI_VERSION=2.37.9
 # postgresql-15 + redis-server: a live preview runs the app's backend inside the
 # container. bookworm ships Postgres 15 only; the createcluster override stops
 # the package from initialising a root-owned cluster the agent cannot use.
+# trash-cli: the destructive-command guard sends `rm` to `trash`. Debian's
+# package, because PyPI publishes trash-cli only as source, which the image
+# would have to build.
 RUN --mount=type=cache,target=/var/cache/apt,sharing=locked \
     --mount=type=cache,target=/var/lib/apt,sharing=locked \
     mkdir -p /etc/postgresql-common/createcluster.d \
@@ -89,6 +92,7 @@ RUN --mount=type=cache,target=/var/cache/apt,sharing=locked \
         git \
         less \
         tini \
+        trash-cli \
         unzip \
         xz-utils \
         postgresql-client \
@@ -269,6 +273,31 @@ RUN ARCH=$(dpkg --print-architecture) \
        else \
          echo "flowctl: no upstream build for $ARCH, skipping" >&2; \
        fi
+
+# agy (Google Antigravity CLI), the agy provider's agent CLI. Upstream publishes no .sha256 sidecar, so each pin is
+# the digest GitHub records for the release asset, the same convention as flowctl
+# (`gh api repos/google-antigravity/antigravity-cli/releases/tags/$V --jq '.assets[] | .name + " " + .digest'`).
+# The glibc builds need GLIBC_2.26 at most, so they run on this Debian 12 base. agy updates itself in place unless
+# told not to, which would replace the pinned binary at runtime.
+ARG AGY_VERSION=1.5.16
+ARG AGY_SHA256_amd64=9bdab234d06bad1a61be2321072652eb06be78baff1acbfae47331da5a090abc
+ARG AGY_SHA256_arm64=7ddeec790084e550af18adb04a5b6c5fdf2db3e1026854f49901a04cb4265c7e
+ENV AGY_CLI_DISABLE_AUTO_UPDATE=true
+RUN ARCH=$(dpkg --print-architecture) \
+    && case "$ARCH" in \
+         amd64) RARCH=x64;   SHA="$AGY_SHA256_amd64" ;; \
+         arm64) RARCH=arm64; SHA="$AGY_SHA256_arm64" ;; \
+         *) echo "Unsupported arch for agy: $ARCH" >&2; exit 1 ;; \
+       esac \
+    && curl -fsSL "https://github.com/google-antigravity/antigravity-cli/releases/download/${AGY_VERSION}/agy_cli_linux_${RARCH}.tar.gz" \
+       -o /tmp/agy.tar.gz \
+    && echo "$SHA  /tmp/agy.tar.gz" | sha256sum -c - \
+    && mkdir /tmp/agy \
+    && tar -xzf /tmp/agy.tar.gz -C /tmp/agy antigravity \
+    && install -o root -g root -m 0755 /tmp/agy/antigravity /usr/local/bin/agy \
+    && rm -rf /tmp/agy /tmp/agy.tar.gz \
+    && [ "$(HOME=/tmp/agy-version-home /usr/local/bin/agy --version)" = "${AGY_VERSION}" ] \
+    && rm -rf /tmp/agy-version-home
 
 # Chromium path for agent-browser / Playwright / mmdc consumers
 ENV AGENT_BROWSER_EXECUTABLE_PATH=/usr/bin/chromium
@@ -617,6 +646,10 @@ LABEL nanoclaw.commit=$NANOCLAW_COMMIT
 # `docker build --label` is silently dropped on fully-cached rebuilds.
 ARG AGENT_RUNNER_DEPS_HASH=unknown
 LABEL nanoclaw.agentRunnerDepsHash=$AGENT_RUNNER_DEPS_HASH
+
+# The Codex CLI installed above. A spawn mounts the plugin snapshot built by this same CLI
+# (src/codex-plugin-snapshots.ts): the snapshot's layout is whatever its `codex plugin add` wrote.
+LABEL nanoclaw.codexVersion=$CODEX_VERSION
 
 # Pressure-aware storage cleanup reads these immutable labels before deleting
 # any managed image. Keeping them in an ARG-driven final layer renews a

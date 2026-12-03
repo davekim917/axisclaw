@@ -14,8 +14,12 @@ import {
   ensureOnecliAgent,
   grantOnecliSecretToAgent,
   mergeWorkgroupAndGroupSecrets,
+  ONECLI_PREVIEW_SUFFIX,
+  onecliIdentityBaseCandidates,
+  resolveOnecliSpawnIdentity,
   resolveSecretUuids,
   resolveSpawnSecrets,
+  sharedHostSecrets,
   slackUserTokenSecrets,
   __resetCachesForTest,
   __setSecretsCacheForTest,
@@ -748,12 +752,137 @@ describe('resolveSpawnSecrets — exactly one OpenCode secret per agent', async 
     expect(granted.sort()).toEqual(['e3e3e3e3-e3e3-e3e3-e3e3-e3e3e3e3e3e3', 'e4e4e4e4-e4e4-e4e4-e4e4-e4e4e4e4e4e4']);
   });
 
-  test('the spawn path resolves its grants through resolveSpawnSecrets with the fleet default', () => {
+  test('the spawn path resolves its grants through resolveSpawnSecrets with the fleet default and identity isolation', () => {
     const source = readFileSync(new URL('./container-runner.ts', import.meta.url), 'utf-8');
     expect(source).toMatch(
       /await resolveSpawnSecrets\(\s*access\.onecliSecrets,\s*containerConfig\.onecliSecrets,\s*OPENCODE_FLEET_SECRET,?\s*\)/,
     );
+    expect(source).toMatch(/resolveOnecliSpawnIdentity\(/);
     expect(source).not.toMatch(/mergeWorkgroupAndGroupSecrets\(/);
+  });
+});
+
+const EXA_ID = 'e4e4e4e4-e4e4-e4e4-e4e4-e4e4e4e4e4e4';
+
+describe('resolveSpawnSecrets — vault reads', async () => {
+  beforeEach(() => {
+    respond(() => JSON.stringify({ data: OPENCODE_ROWS }));
+  });
+
+  test('uses a warm cache without hitting OneCLI and returns declaration names verbatim', async () => {
+    __setSecretsCacheForTest(OPENCODE_ROWS);
+    respond(() => {
+      throw new Error('OneCLI control API unavailable');
+    });
+
+    expect(await resolveSpawnSecrets([], ['Exa'], undefined)).toEqual({
+      secrets: ['Exa'],
+      withheld: [],
+    });
+    expect(await resolveSpawnSecrets(['Exa'], ['Hex'], undefined)).toEqual({
+      secrets: ['Exa', 'Hex'],
+      withheld: [],
+    });
+    expect(mockedExec.mock.calls.filter(isSecretsListCall)).toHaveLength(0);
+  });
+
+  test('preserves first-match OpenCode selection on duplicate-named vault rows', async () => {
+    __setSecretsCacheForTest([
+      ...OPENCODE_ROWS,
+      {
+        id: 'd7d7d7d7-d7d7-4d7d-8d7d-d7d7d7d7d7d7',
+        name: 'DupOpenCode',
+        hostPattern: 'opencode.ai',
+        pathPattern: null,
+      },
+      { id: 'd8d8d8d8-d8d8-4d8d-8d8d-d8d8d8d8d8d8', name: 'DupOpenCode', hostPattern: 'api.exa.ai', pathPattern: null },
+    ]);
+
+    expect(await resolveSpawnSecrets(['Fleet OpenCode'], ['DupOpenCode'], undefined)).toEqual({
+      secrets: ['DupOpenCode'],
+      withheld: ['Fleet OpenCode'],
+    });
+  });
+
+  test('sharedHostSecrets uses last-row-wins on duplicate names and detects the host conflict that matchDeclarations grants', async () => {
+    __setSecretsCacheForTest([
+      { id: 'c1c1c1c1-c1c1-4c1c-8c1c-c1c1c1c1c1c1', name: 'DupApi', hostPattern: 'api.other.test', pathPattern: null },
+      { id: 'c2c2c2c2-c2c2-4c2c-8c2c-c2c2c2c2c2c2', name: 'DupApi', hostPattern: 'api.exa.ai', pathPattern: null },
+      { id: EXA_ID, name: 'Exa', hostPattern: 'api.exa.ai', pathPattern: null },
+    ]);
+
+    expect(await sharedHostSecrets(['DupApi', 'Exa'])).toEqual([{ host: 'api.exa.ai', secrets: ['DupApi', 'Exa'] }]);
+  });
+});
+
+describe('resolveOnecliSpawnIdentity — -noslack isolation within the 50-char limit', () => {
+  test('keeps the base identity unless the Slack token is withheld', () => {
+    expect(
+      resolveOnecliSpawnIdentity({
+        agentIdentifier: 'example-group',
+        groupName: 'Example Group',
+        slackWithheld: false,
+      }),
+    ).toEqual({ identifier: 'example-group', name: 'Example Group' });
+    expect(
+      resolveOnecliSpawnIdentity({ agentIdentifier: 'example-group', groupName: 'Example Group', slackWithheld: true }),
+    ).toEqual({ identifier: 'example-group-noslack', name: 'Example Group (no Slack — non-owner-safe sessions)' });
+  });
+
+  test('fits an ag-<uuid> group with -noslack, and fails closed past 50 chars', () => {
+    const uuidGroup = 'ag-12345678-1234-4123-8123-1234567890ab';
+    const withheld = resolveOnecliSpawnIdentity({ agentIdentifier: uuidGroup, groupName: 'A', slackWithheld: true });
+    expect(withheld.identifier).toBe(`${uuidGroup}-noslack`);
+    expect(withheld.identifier.length).toBeLessThanOrEqual(50);
+    expect(() => assertNotReservedIdentity(withheld.identifier)).not.toThrow();
+
+    const longNonUuid = 'custom-group-identifier-that-is-way-too-long-here';
+    expect(() =>
+      resolveOnecliSpawnIdentity({ agentIdentifier: longNonUuid, groupName: 'Long Group', slackWithheld: true }),
+    ).toThrow(/exceeds OneCLI's 50-character limit/);
+  });
+});
+
+describe('onecliIdentityBaseCandidates — inverse of derived OneCLI identities', () => {
+  const UUID_GROUP = 'ag-12345678-1234-4123-8123-1234567890ab';
+
+  test.each(['main', 'acme-agy', UUID_GROUP])('round-trips every spawn identity and -preview for %s', (base) => {
+    const variants = [false, true].map(
+      (slackWithheld) =>
+        resolveOnecliSpawnIdentity({ agentIdentifier: base, groupName: 'Example', slackWithheld }).identifier,
+    );
+    variants.push(`${base}${ONECLI_PREVIEW_SUFFIX}`);
+
+    for (const derived of variants) {
+      const candidates = onecliIdentityBaseCandidates(derived);
+      expect(candidates[0]).toBe(derived);
+      expect(new Set(candidates).size).toBe(candidates.length);
+      expect(derived === base ? candidates[0] : candidates[1]).toBe(base);
+    }
+  });
+
+  test('places the exact identifier before stripped stems', () => {
+    expect(onecliIdentityBaseCandidates('acme-agy')).toEqual(['acme-agy']);
+    expect(onecliIdentityBaseCandidates('acme-noslack')).toEqual(['acme-noslack', 'acme']);
+    expect(onecliIdentityBaseCandidates('acme-preview')).toEqual(['acme-preview', 'acme']);
+  });
+
+  test('adds no stem a producer could not have emitted', () => {
+    const overLimitPreview = `${'a'.repeat(43)}-preview`;
+    expect(overLimitPreview.length).toBeGreaterThan(50);
+    expect(onecliIdentityBaseCandidates(overLimitPreview)).toEqual([overLimitPreview]);
+    const overLimitNoslack = `${'a'.repeat(43)}-noslack`;
+    expect(onecliIdentityBaseCandidates(overLimitNoslack)).toEqual([overLimitNoslack]);
+  });
+
+  test('returns no candidates for empty, whitespace, or reserved approved-run-* identities and never emits empty stems', () => {
+    expect(onecliIdentityBaseCandidates('')).toEqual([]);
+    expect(onecliIdentityBaseCandidates('   ')).toEqual([]);
+    expect(onecliIdentityBaseCandidates('approved-run-acme')).toEqual([]);
+    expect(onecliIdentityBaseCandidates('approved-run-acme-noslack')).toEqual([]);
+    expect(onecliIdentityBaseCandidates('approved-run-acme-preview')).toEqual([]);
+    expect(onecliIdentityBaseCandidates('-noslack')).toEqual(['-noslack']);
+    expect(onecliIdentityBaseCandidates('-preview')).toEqual(['-preview']);
   });
 });
 
@@ -1160,6 +1289,238 @@ function fakeVault(opts: {
   });
   return log;
 }
+
+/** A vault whose grant writes park until answered: by the server, or by curl giving up with `exitCode`. */
+function parkedWriteVault(initial: Record<string, string[]> = {}) {
+  const grants = new Map(Object.entries(initial).map(([agent, ids]) => [agent, new Set(ids)]));
+  const parked: Array<{
+    method: string;
+    agent: string;
+    argv: string[];
+    answer: (how: { landed: boolean; exitCode?: number }) => void;
+  }> = [];
+  const state = {
+    grants,
+    parked,
+    writes: 0,
+    readsFail: false,
+    parkReads: false,
+    parkedReads: [] as Array<() => void>,
+  };
+  mockedExec.mockImplementation((_bin: unknown, rawArgs: unknown, _options: unknown, callback: unknown) => {
+    const done = callback as ExecFileCallback;
+    const argv = rawArgs as string[];
+    const mutation = grantMutation(['curl', argv]);
+    if (mutation) {
+      const [, agent, secret] = mutation.url.match(/\/agents\/([^/]+)\/grants\/secrets\/([^/?\s]+)/) ?? [];
+      state.writes++;
+      const call = {
+        method: mutation.method,
+        agent,
+        argv,
+        answer: ({ landed, exitCode }: { landed: boolean; exitCode?: number }) => {
+          parked.splice(parked.indexOf(call), 1);
+          const held = grants.get(agent) ?? new Set<string>();
+          if (landed && mutation.method === 'PUT') held.add(secret);
+          if (landed && mutation.method === 'DELETE') held.delete(secret);
+          grants.set(agent, held);
+          done(exitCode === undefined ? null : Object.assign(new Error('curl'), { code: exitCode }), '', '');
+        },
+      };
+      parked.push(call);
+      return undefined;
+    }
+    const url = argv.join(' ');
+    const agentId = url.match(/\/v1\/agents\/([^/]+)\/grants/)?.[1];
+    const effective = url.match(/\/v1\/agents\/([^/]+)\/effective-credentials/)?.[1];
+    const body = effective
+      ? { secrets: [...(grants.get(effective) ?? [])].map((id) => ({ id })) }
+      : agentId
+        ? {
+            agentId,
+            mode: 'grants',
+            connections: [],
+            secrets: [...(grants.get(agentId) ?? [])].map((secretId) => ({ secretId })),
+          }
+        : url.includes('/v1/agents')
+          ? { data: [...AGENT_FIXTURE.data, { id: LANE, name: 'lane', identifier: 'approved-run-acme' }] }
+          : { data: [...SECRET_FIXTURE.data, { id: TOKEN, name: TOKEN_NAME }] };
+    const failing = agentId && state.readsFail;
+    const reply = () => done(failing ? Object.assign(new Error('curl'), { code: 7 }) : null, JSON.stringify(body), '');
+    if (agentId && state.parkReads) state.parkedReads.push(reply);
+    else queueMicrotask(reply);
+    return undefined;
+  });
+  return state;
+}
+
+describe('grant writes', () => {
+  test('two agents gaining grants at once write one at a time, taking turns', async () => {
+    const vault = parkedWriteVault();
+    const spawns = Promise.all([
+      applyOnecliSecrets('example-retail', ['Hex', 'Anthropic']),
+      applyOnecliSecrets('example-labs-codex', ['Hex', 'Anthropic']),
+    ]);
+
+    const order: string[] = [];
+    for (let write = 1; write <= 4; write++) {
+      await vi.waitFor(() => expect(vault.writes).toBe(write));
+      expect(vault.parked).toHaveLength(1);
+      order.push(vault.parked[0].agent);
+      vault.parked[0].answer({ landed: true });
+    }
+    await spawns;
+    expect(order).toEqual([RETAIL, CODEX, RETAIL, CODEX]);
+  });
+
+  test("a spawn with nothing to change does not wait for another agent's write", async () => {
+    const vault = parkedWriteVault({ [CODEX]: [HEX] });
+    const writing = applyOnecliSecrets('example-retail', ['Hex']);
+    await vi.waitFor(() => expect(vault.parked).toHaveLength(1));
+
+    await applyOnecliSecrets('example-labs-codex', ['Hex']);
+
+    expect(vault.parked).toHaveLength(1);
+    vault.parked[0].answer({ landed: true });
+    await writing;
+  });
+
+  test('a failed write does not hold up the next agent', async () => {
+    const vault = parkedWriteVault();
+    const failing = expect(applyOnecliSecrets('example-retail', ['Hex'])).rejects.toThrow('HTTP error');
+    const next = applyOnecliSecrets('example-labs-codex', ['Hex']);
+    await vi.waitFor(() => expect(vault.parked).toHaveLength(1));
+    vault.parked[0].answer({ landed: false, exitCode: 22 });
+    await failing;
+    await vi.waitFor(() => expect(vault.parked).toHaveLength(1));
+    vault.parked[0].answer({ landed: true });
+    await next;
+  });
+
+  const maxTime = (argv: string[]): number => Number(argv[argv.indexOf('--max-time') + 1]);
+
+  test("a spawn's add outlasts OneCLI's 30 s transaction", async () => {
+    const vault = parkedWriteVault();
+    const spawn = applyOnecliSecrets('example-retail', ['Hex']);
+    await vi.waitFor(() => expect(vault.parked).toHaveLength(1));
+    expect(maxTime(vault.parked[0].argv)).toBeGreaterThan(30);
+    vault.parked[0].answer({ landed: true });
+    await spawn;
+  });
+
+  test.each([
+    ["a spawn's removal", 'DELETE', CODEX, () => applyOnecliSecrets('example-labs-codex', ['Datafold-ExampleRetail'])],
+    [
+      'the reserved-token cleanup',
+      'DELETE',
+      CODEX,
+      () => enforceReservedSecret(TOKEN_NAME, 'approved-run-acme', () => undefined),
+    ],
+    [
+      'a reserved-token grant',
+      'PUT',
+      LANE,
+      () => grantOnecliSecretToAgent('approved-run-acme', { id: TOKEN, name: TOKEN_NAME }),
+    ],
+  ])(
+    '%s is sent while a spawn is adding a grant, with the ordinary 10 s limit',
+    async (_name, method, agent, write) => {
+      const vault = parkedWriteVault({ [CODEX]: [TOKEN, DATAFOLD] });
+      const adding = applyOnecliSecrets('example-retail', ['Hex']);
+      await vi.waitFor(() => expect(vault.parked).toHaveLength(1));
+      const written = write();
+
+      await vi.waitFor(() =>
+        expect(vault.parked.map((call) => [call.method, call.agent])).toEqual([
+          ['PUT', RETAIL],
+          [method, agent],
+        ]),
+      );
+      expect(maxTime(vault.parked[1].argv)).toBe(10);
+      vault.parked[1].answer({ landed: true });
+      await written;
+      vault.parked[0].answer({ landed: true });
+      await adding;
+    },
+  );
+
+  async function timeOut(
+    held: string[],
+    declared: string[],
+    { landed, readsFail = false }: { landed: boolean; readsFail?: boolean },
+  ) {
+    const vault = parkedWriteVault({ [RETAIL]: held });
+    const spawn = Promise.allSettled([applyOnecliSecrets('example-retail', declared)]);
+    await vi.waitFor(() => expect(vault.parked).toHaveLength(1));
+    vault.readsFail = readsFail;
+    vault.parked[0].answer({ landed, exitCode: 28 });
+    return (await spawn)[0];
+  }
+
+  test('an add that times out lets the spawn go on when the grant landed', async () => {
+    expect(await timeOut([], ['Hex'], { landed: true })).toMatchObject({ status: 'fulfilled' });
+  });
+
+  test('an add that times out refuses the spawn when the grant did not land', async () => {
+    expect(await timeOut([], ['Hex'], { landed: false })).toMatchObject({
+      status: 'rejected',
+      reason: { message: expect.stringContaining('timed out') },
+    });
+  });
+
+  test('an add that times out refuses the spawn when the re-read fails', async () => {
+    expect(await timeOut([], ['Hex'], { landed: true, readsFail: true })).toMatchObject({
+      status: 'rejected',
+      reason: { message: expect.stringContaining('could not connect') },
+    });
+  });
+
+  test('a removal that times out refuses the spawn even when it landed', async () => {
+    expect(await timeOut([HEX, DATAFOLD], ['Datafold-ExampleRetail'], { landed: true })).toMatchObject({
+      status: 'rejected',
+      reason: { message: expect.stringContaining('timed out') },
+    });
+  });
+
+  test('a queued add is never sent once its spawn is cancelled', async () => {
+    const vault = parkedWriteVault();
+    let cancelled = false;
+    const assertNotCancelled = () => {
+      if (cancelled) throw new Error('host shutdown');
+    };
+    const first = applyOnecliSecrets('example-retail', ['Hex']);
+    const queued = Promise.allSettled([applyOnecliSecrets('example-labs-codex', ['Hex'], { assertNotCancelled })]);
+    await vi.waitFor(() => expect(vault.parked).toHaveLength(1));
+    cancelled = true;
+    vault.parked[0].answer({ landed: true });
+
+    await first;
+    expect((await queued)[0]).toMatchObject({ status: 'rejected', reason: { message: 'host shutdown' } });
+    expect(vault.writes).toBe(1);
+  });
+
+  test("a timed-out add's re-read holds up its own agent, and no other agent's write", async () => {
+    const vault = parkedWriteVault();
+    const reading = applyOnecliSecrets('example-retail', ['Hex']);
+    const other = applyOnecliSecrets('example-labs-codex', ['Hex']);
+    await vi.waitFor(() => expect(vault.parked.map((write) => write.agent)).toEqual([RETAIL]));
+    vault.parkReads = true;
+    vault.parked[0].answer({ landed: true, exitCode: 28 });
+
+    await vi.waitFor(() => expect(vault.parked.map((write) => write.agent)).toEqual([CODEX]));
+    expect(vault.parkedReads).toHaveLength(1);
+    const sameAgent = applyOnecliSecrets('example-retail', ['Hex']);
+    vault.parked[0].answer({ landed: true });
+    await other;
+    expect(vault.parkedReads).toHaveLength(1);
+
+    vault.parkReads = false;
+    vault.parkedReads[0]();
+    await reading;
+    await sameAgent;
+    expect(vault.writes).toBe(2);
+  });
+});
 
 describe('agentsHoldingSecret', () => {
   test('names every agent the gateway would inject the secret for, by grant or by any other rule', async () => {

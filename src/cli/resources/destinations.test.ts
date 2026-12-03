@@ -147,4 +147,71 @@ describe('destinations CLI custom ops project to inbound.db (#2465)', () => {
     expect(readSessionDestinations(SOURCE, SESSION_A)).toEqual([]);
     expect(readSessionDestinations(SOURCE, SESSION_B)).toEqual([]);
   });
+
+  describe('a group-scoped agent listing destinations', () => {
+    const agentCtx = {
+      caller: 'agent' as const,
+      sessionId: SESSION_A,
+      agentGroupId: SOURCE,
+      messagingGroupId: 'mg-source',
+    };
+
+    beforeEach(async () => {
+      for (const [owner, localName, target] of [
+        [SOURCE, 'own-peer', TARGET],
+        [TARGET, 'foreign-peer', SOURCE],
+      ]) {
+        const added = await dispatch(
+          {
+            id: `req-seed-${localName}`,
+            command: 'destinations-add',
+            args: { agent_group_id: owner, local_name: localName, target_type: 'agent', target_id: target },
+          },
+          { caller: 'host' },
+        );
+        expect(added.ok).toBe(true);
+      }
+    });
+
+    it('refuses a second spelling of --agent-group-id that names another group', async () => {
+      const resp = await dispatch(
+        {
+          id: 'req-alias',
+          command: 'destinations-list',
+          args: { agent_group_id: SOURCE, 'agent-group-id': TARGET },
+        },
+        agentCtx,
+      );
+
+      expect(resp).toMatchObject({ ok: false, error: { code: 'invalid-args' } });
+      expect(JSON.stringify(resp)).not.toContain('foreign-peer');
+    });
+
+    it('refuses an empty --agent-group-id, which the handler would read as no filter', async () => {
+      const resp = await dispatch(
+        { id: 'req-empty', command: 'destinations-list', args: { agent_group_id: '' } },
+        agentCtx,
+      );
+
+      expect(resp).toMatchObject({ ok: false, error: { code: 'forbidden' } });
+      expect(JSON.stringify(resp)).not.toContain('foreign-peer');
+    });
+
+    it.each([
+      ['the hyphen spelling alone', { 'agent-group-id': SOURCE }],
+      [
+        'both spellings with one value, as an approval replays an auto-filled frame',
+        {
+          'agent-group-id': SOURCE,
+          agent_group_id: SOURCE,
+        },
+      ],
+    ])('lists only its own group for %s', async (_label, args) => {
+      const resp = await dispatch({ id: 'req-own', command: 'destinations-list', args }, agentCtx);
+
+      expect(resp.ok).toBe(true);
+      const rows = (resp as { ok: true; data: Array<{ agent_group_id: string; local_name: string }> }).data;
+      expect(rows.map((r) => [r.agent_group_id, r.local_name])).toEqual([[SOURCE, 'own-peer']]);
+    });
+  });
 });

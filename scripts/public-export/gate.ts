@@ -401,20 +401,24 @@ function aiReadArgs(
  * The operator's own files never reach the read: `--setting-sources ''` drops user and project settings, hooks and
  * CLAUDE.md, and auto-memory is off by env (no settings key does it; `--bare` would, but it refuses OAuth login).
  */
-const AI_READ_ENV = { CLAUDE_CODE_DISABLE_AUTO_MEMORY: '1' };
+const AI_READ_ENV = {
+  CLAUDE_CODE_DISABLE_AUTO_MEMORY: '1',
+  CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: '1',
+};
 
 export function realAiRead(
   knownPrivateNames: string[],
   options: AiReadOptions,
   publicNames: string[] = [],
 ): (payload: string) => Promise<AiResult> {
+  const nonce = randomBytes(16).toString('hex');
+  const args = aiReadArgs(knownPrivateNames, options, publicNames, nonce);
   return (payload) =>
     new Promise((resolve) => {
-      const nonce = randomBytes(16).toString('hex');
       let stdinFailed = false;
       const child = execFile(
         'claude',
-        aiReadArgs(knownPrivateNames, options, publicNames, nonce),
+        args,
         {
           timeout: options.timeoutMs,
           maxBuffer: 64 * 1024 * 1024,

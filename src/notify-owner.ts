@@ -13,6 +13,7 @@ import Database from 'better-sqlite3';
 import { readEnvValue } from './env-file.js';
 import { botTokenKeyForChannelType, slackPostMessage } from './channels/slack-lib.js';
 import { extractSlackChannelId } from './channels/slack.js';
+import { scrubErrorText } from './secret-scrubber.js';
 import { formatLocalStamp, isValidTimezone } from './timezone.js';
 import { discordApiBase, discordBotTokenKey, isDiscordChannelType } from './discord-bot.js';
 
@@ -88,9 +89,7 @@ async function postToAlertChannel(
     if (discord) await discordPostMessage(token, channelId, `**${title}** (${stamp})\n\n${body}`);
     else await slackPostMessage(token, channelId, `*${title}* (${stamp})\n\n${body}`, 'notify-owner');
   } catch (err) {
-    // fetch rejects a malformed header value (e.g. an embedded newline) by quoting the whole value.
-    const message = err instanceof Error ? err.message : String(err);
-    return { code: 1, message: message.split(token).join('[redacted]') };
+    return { code: 1, message: scrubErrorText(err, token) };
   }
   return { code: 0, message: `delivered to ${channel.channelType}:${channelId}` };
 }
@@ -137,6 +136,8 @@ export interface NotifyOwnerOptions {
   rootDir?: string;
   timezone?: string;
   now?: Date;
+  /** Only the owner's DM, never the configured alert channel. */
+  dmOnly?: boolean;
 }
 
 /** Never throws: every failure mode returns a NotifyResult. */
@@ -153,7 +154,7 @@ export async function notifyOwner(opts: NotifyOwnerOptions): Promise<NotifyResul
   } catch {
     alertChannelId = undefined;
   }
-  if (!alertChannelId) return notifyOwnerDm(opts, dbPath, rootDir, stamp);
+  if (!alertChannelId || opts.dmOnly) return notifyOwnerDm(opts, dbPath, rootDir, stamp);
 
   const channel = await postToAlertChannel(dbPath, rootDir, alertChannelId, opts.title, opts.body, stamp);
   if (channel.code === 0) return channel;
@@ -212,7 +213,7 @@ async function notifyOwnerDm(
   try {
     await slackPostMessage(token, channelId, text, 'notify-owner');
   } catch (err) {
-    return { code: 1, message: err instanceof Error ? err.message : String(err) };
+    return { code: 1, message: scrubErrorText(err, token) };
   }
 
   return { code: 0, message: `delivered to ${owner.channelType}:${channelId}` };

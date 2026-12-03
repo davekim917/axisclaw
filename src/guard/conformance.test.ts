@@ -18,14 +18,6 @@ import '../cli/commands/index.js';
 import '../modules/index.js';
 import '../cli/delivery-action.js';
 import '../cli/dispatch.js'; // registers the cli_command approval handler
-// Thread close defines its catalog entry at its own module edge. Imported by
-// name (the leaf guard file, not the handler) so the catalog assertion below
-// covers it without dragging the dashboard's route graph into this test.
-import '../dashboard/thread-close-guard.js';
-// Same shape for the assign path — the leaf guard file, not `assign.ts`, so the
-// catalog assertion below covers it without pulling the dashboard's route graph
-// (and the CLI dispatcher behind it) into this test.
-import '../dashboard/observatory-assign-guard.js';
 
 import { commandGuard, listCommands } from '../cli/registry.js';
 import { getChoiceHandler } from '../modules/approvals/choices.js';
@@ -62,8 +54,6 @@ describe('guard conformance', () => {
       'self_mod.add_mcp_server',
       'senders.admit',
       'channels.register',
-      'threads.close',
-      'observatory.assign',
       'approved_run.execute',
     ]) {
       expect(actions.has(expected), `catalog is missing "${expected}"`).toBe(true);

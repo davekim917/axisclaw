@@ -18,7 +18,7 @@ import {
   GROUPS_DIR,
   INSTALL_SLUG,
 } from './config.js';
-import { REGENERABLE_SWEEP_DIR_NAMES } from './checkout-proof.js';
+import { isRegenerableNodeModules, REGENERABLE_SWEEP_DIR_NAMES } from './checkout-proof.js';
 import { runningContainerMounts as inspectRunningContainerMounts } from './container-mounts.js';
 import { CONTAINER_RUNTIME_BIN } from './container-runtime.js';
 import {
@@ -51,7 +51,13 @@ import { STORAGE_INTERNAL_ENTRY_NAMES, tryRunWithStorageCleanupClaim } from './s
 // worker over an injected sessions root the DATA_DIR-keyed mailbox cannot address. They are read-only, never
 // provision, and answer `null` ("could not tell", fail closed). Nothing else on the host opens a session DB.
 import { resolveInboundDbPath, sessionMailboxDir, sessionMailboxPath } from './modules/mailbox/index.js';
-import { sessionContextPathFor, sessionsBaseDir, threadsBaseDir, threadWorktreeDir } from './session-manager.js';
+import {
+  removeSessionHostState,
+  sessionHostStateDirFor,
+  sessionsBaseDir,
+  threadsBaseDir,
+  threadWorktreeDir,
+} from './session-manager.js';
 
 const DOCKER_PRUNE_IMAGE_LABEL = 'nanoclaw.commit';
 const DEFAULT_CLEANUP_THRESHOLD_PCT = 85;
@@ -174,6 +180,29 @@ export interface FilesystemUsage {
   usagePct: number;
 }
 
+export type SessionArchiveSkipReason =
+  | 'deadline'
+  | 'cleanup-claim-held'
+  | 'container-running'
+  | 'open-work'
+  | 'activity-changed'
+  | 'row-claim-lost'
+  | 'row-changed-after-archive'
+  | 'unremovable';
+
+function emptySessionArchiveSkips(): Record<SessionArchiveSkipReason, number> {
+  return {
+    deadline: 0,
+    'cleanup-claim-held': 0,
+    'container-running': 0,
+    'open-work': 0,
+    'activity-changed': 0,
+    'row-claim-lost': 0,
+    'row-changed-after-archive': 0,
+    unremovable: 0,
+  };
+}
+
 interface StorageActionReport {
   id: string;
   pool: StoragePool;
@@ -184,6 +213,7 @@ interface StorageActionReport {
   reason: string;
   safety: string;
   status: 'planned' | 'applied' | 'skipped' | 'failed';
+  skipReason?: SessionArchiveSkipReason;
   error?: string;
 }
 
@@ -299,7 +329,31 @@ export function classifyDockerImage(
 }
 
 interface StorageAction extends StorageActionReport {
-  apply: () => void | boolean;
+  apply: () => void | boolean | SessionArchiveSkipReason;
+}
+
+function recordApplyOutcome(action: StorageAction): void {
+  const outcome = action.apply();
+  if (typeof outcome === 'string') {
+    action.status = 'skipped';
+    action.skipReason = outcome;
+    return;
+  }
+  action.status = outcome === false ? 'skipped' : 'applied';
+}
+
+/** One pass's session reclaim, from selection through apply; null when the pass scanned nothing. */
+export interface SessionReclaimReport {
+  /** Age-eligible sessions plus the overflow wanted above the active cap. */
+  eligible: number;
+  selected: number;
+  archived: number;
+  failed: number;
+  skipped: Record<SessionArchiveSkipReason, number>;
+  /** When the longest-waiting age-eligible candidate became eligible; null when none is age-eligible. */
+  oldestEligibleSince: string | null;
+  /** Newest reclaim-journal entry once the pass is done; null when nothing was ever archived. */
+  lastArchivedAt: string | null;
 }
 
 export interface StorageReport {
@@ -342,6 +396,7 @@ export interface StorageReport {
     noActivitySessions: number;
     budgetDeferredSessions: number;
   };
+  sessionReclaim: SessionReclaimReport | null;
   warnings: string[];
   /** Present when the dependency cache ran in this pass (flag not `off`). */
   dependencyCache?: DependencyCacheReport;
@@ -624,6 +679,35 @@ function isPathInside(parent: string, child: string): boolean {
  * hardlinked file keeps its blocks. Real usage still comes from `df`.
  */
 export function dirSizeBytes(root: string): number {
+  return walkTreeBytes(root);
+}
+
+/** Unlinking an entry needs write and search on the directory holding it, whatever the entry's own mode. */
+function canUnlinkEntries(dir: string): boolean {
+  try {
+    fs.accessSync(dir, fs.constants.W_OK | fs.constants.X_OK);
+    return true;
+  } catch (err) {
+    return (err as NodeJS.ErrnoException).code === 'ENOENT';
+  }
+}
+
+/** `dirSizeBytes` plus the first directory (the root's parent included) a recursive delete of `root` may fail in. */
+function sessionTreeFootprint(root: string): { bytes: number; unremovableDir: string | null } {
+  const parent = path.dirname(root);
+  let unremovableDir: string | null = canUnlinkEntries(parent) ? null : parent;
+  const bytes = walkTreeBytes(root, (dir, listing) => {
+    if (unremovableDir !== null) return;
+    const blocked = Array.isArray(listing) ? listing.length > 0 && !canUnlinkEntries(dir) : listing.code !== 'ENOENT';
+    if (blocked) unremovableDir = dir;
+  });
+  return { bytes, unremovableDir };
+}
+
+function walkTreeBytes(
+  root: string,
+  onDir?: (dir: string, listing: fs.Dirent[] | NodeJS.ErrnoException) => void,
+): number {
   let total = 0;
   const stack: string[] = [root];
   while (stack.length > 0) {
@@ -631,9 +715,11 @@ export function dirSizeBytes(root: string): number {
     let entries: fs.Dirent[];
     try {
       entries = fs.readdirSync(dir, { withFileTypes: true });
-    } catch {
+    } catch (err) {
+      onDir?.(dir, err as NodeJS.ErrnoException);
       continue;
     }
+    onDir?.(dir, entries);
     for (const entry of entries) {
       const full = path.join(dir, entry.name);
       try {
@@ -941,7 +1027,12 @@ function isRealDirectory(dirPath: string): boolean {
 let reclaimPassDepth = 0;
 let reclaimBudgetRemaining = 0;
 let reclaimEpochStartMs = 0;
-let reclaimDeadlineAt = Number.POSITIVE_INFINITY;
+let reclaimArchiveMaxMs = 0;
+let reclaimDeadlineAt: number | null = null;
+// Refusal order of sessions whose archive was refused or failed at apply time. Selection queues them behind every
+// other candidate, so one that is refused every pass cannot hold the head of an oldest-first queue.
+const reclaimRefusalRank = new Map<string, number>();
+let reclaimRefusalSeq = 0;
 
 // A lease on a stretch of time, not a per-call allowance: a pressure bypass or force prune between hourly ticks
 // draws from the open epoch instead of minting a fresh budget.
@@ -949,8 +1040,8 @@ const RECLAIM_BUDGET_EPOCH_MS = 45 * 60 * 1000;
 
 function beginReclaimPass(perTick: number, maxMs: number, now: number): void {
   if (reclaimPassDepth === 0) {
-    // Real elapsed time, not the injectable logical `now`: the deadline protects a real host from a real long tar.
-    reclaimDeadlineAt = Date.now() + Math.max(0, maxMs);
+    reclaimArchiveMaxMs = Math.max(0, maxMs);
+    reclaimDeadlineAt = null;
     if (now - reclaimEpochStartMs >= RECLAIM_BUDGET_EPOCH_MS) {
       reclaimEpochStartMs = now;
       reclaimBudgetRemaining = Math.max(0, perTick);
@@ -961,10 +1052,13 @@ function beginReclaimPass(perTick: number, maxMs: number, now: number): void {
 
 function endReclaimPass(): void {
   reclaimPassDepth = Math.max(0, reclaimPassDepth - 1);
-  if (reclaimPassDepth === 0) reclaimDeadlineAt = Number.POSITIVE_INFINITY;
+  if (reclaimPassDepth === 0) reclaimDeadlineAt = null;
 }
 
+/** The bound caps time spent archiving, so the pass's first archive attempt starts it, not the pass. */
 function reclaimDeadlinePassed(): boolean {
+  // Real elapsed time, not the injectable logical `now`: the deadline protects a real host from a real long tar.
+  reclaimDeadlineAt ??= Date.now() + reclaimArchiveMaxMs;
   return Date.now() >= reclaimDeadlineAt;
 }
 
@@ -975,9 +1069,40 @@ function takeReclaimBudget(want: number): number {
   return granted;
 }
 
+function refundReclaimBudget(): void {
+  reclaimBudgetRemaining += 1;
+}
+
 export const SESSION_RESCUES_DIRNAME = 'session-rescues';
 // Secret material never enters a rescue archive: creds/ is re-materialized on every spawn.
 const SESSION_ARCHIVE_EXTRA_EXCLUDES = ['creds'];
+// Codex homes' credentials (links into a mounted container login; a session from before that layout holds a copied token),
+// plugin copies (git history included) and caches, all re-materialized by the next spawn or refetched by Codex.
+// Paths under the session root, matched anchored: a directory named `cache` elsewhere in the session is work.
+const SESSION_ARCHIVE_CODEX_HOME_EXCLUDES = [
+  'codex/auth.json',
+  'codex/plugins',
+  'codex/cache',
+  'codex-peer/auth.json',
+  'codex-fallbacks/*/auth.json',
+  'codex/.auth-*',
+  'codex-peer/.auth-*',
+  'codex-fallbacks/*/.auth-*',
+  'codex/.auth.json.refresh-*',
+  'codex-fallbacks/*/plugins',
+  'codex-fallbacks/*/cache',
+];
+
+/** Tar excludes for the Codex home paths of the session archived as `sessionRoot` (its top-level member name). */
+function sessionArchiveCodexHomeExcludes(sessionRoot: string): string[] {
+  // A glob character in the root would turn these patterns into a different match; such a session keeps them.
+  if (!/^[A-Za-z0-9._-]+$/.test(sessionRoot)) return [];
+  return [
+    '--anchored',
+    '--no-wildcards-match-slash',
+    ...SESSION_ARCHIVE_CODEX_HOME_EXCLUDES.map((rel) => `--exclude=${sessionRoot}/${rel}`),
+  ];
+}
 // A live session dir makes tar warn "file changed as we read it", which overflows execFileSync's 1MB default
 // maxBuffer (ENOBUFS) exactly when disk pressure needs reclaim to work. Applied to every tar call below.
 const TAR_MAX_BUFFER_BYTES = 64 * 1024 * 1024;
@@ -1079,6 +1204,14 @@ export function readReclaimJournal(rescuesDir: string): Map<string, SessionRecla
   return entries;
 }
 
+function lastReclaimJournalTs(rescuesDir: string): string | null {
+  let newest: string | null = null;
+  for (const entry of readReclaimJournal(rescuesDir).values()) {
+    if (typeof entry.ts === 'string' && (newest === null || entry.ts > newest)) newest = entry.ts;
+  }
+  return newest;
+}
+
 let reclaimJournalIdCache: { path: string; key: string; ids: Set<string> } | undefined;
 
 /**
@@ -1160,7 +1293,7 @@ function releaseArchivingRow(db: RawStatements, sessionId: string): 'active' | '
  * readable archive: revalidate, CAS active->archiving, temp tar, validate, atomic publish, journal, CAS
  * archiving->closed, rm. `finishInterruptedSessionArchivals` resolves whatever a crash left behind.
  */
-function createArchiveSessionAction(args: {
+interface ArchiveSessionArgs {
   id: string;
   sessionId: string;
   agentGroupId: string;
@@ -1171,8 +1304,11 @@ function createArchiveSessionAction(args: {
   estimatedBytes: number;
   reason: string;
   collectedActivityMs: number;
+  unremovableDir: string | null;
   isContainerRunning: (sessionId: string) => boolean;
-}): StorageAction {
+}
+
+function createArchiveSessionAction(args: ArchiveSessionArgs): StorageAction {
   return {
     id: args.id,
     pool: 'session-cache',
@@ -1184,122 +1320,171 @@ function createArchiveSessionAction(args: {
       'Whole long-idle session dir; DBs and worktree content preserved in a zstd rescue archive before removal (creds and regenerable trees excluded). Re-validated immediately before acting, and the row is held in "archiving" until the archive is published so the next inbound message creates a fresh session.',
     status: 'planned',
     apply: () => {
-      // Past the pass's archiving time: leave the rest for the next tick.
-      if (reclaimDeadlinePassed()) return false;
-      let acted = true;
-      const claimed = tryRunWithStorageCleanupClaim(args.sessPath, () => {
-        if (!isPathInside(args.sessionsRoot, args.sessPath)) {
-          throw new Error(`refusing to archive path outside sessions root: ${args.sessPath}`);
-        }
-        const st = fs.lstatSync(args.sessPath);
-        if (!st.isDirectory() || st.isSymbolicLink()) {
-          throw new Error(`refusing to archive non-directory or symlink: ${args.sessPath}`);
-        }
-
-        // Minutes of tar work can separate collection from apply; anything that made this session live wins.
-        if (args.isContainerRunning(args.sessionId)) {
-          acted = false;
-          return;
-        }
-        if (sessionHasOpenWork(args.agentGroupId, args.sessionId, args.sessPath) !== false) {
-          acted = false;
-          return;
-        }
-        if (sessionLastActivityMs(args.sessPath) !== args.collectedActivityMs) {
-          acted = false;
-          return;
-        }
-
-        // Claim the row before touching the disk; an 'unavailable' DB throws and the dir is kept.
-        if (args.sessionStatus === 'active') {
-          const claimedRow = getRawDb()
-            .prepare("UPDATE sessions SET status = 'archiving' WHERE id = ? AND status = 'active'")
-            .run(args.sessionId).changes;
-          if (claimedRow !== 1) {
-            acted = false;
-            return;
-          }
-        }
-
-        fs.mkdirSync(args.rescuesDir, { recursive: true });
-        const stamp = new Date().toISOString().replace(/[:.]/g, '-');
-        const archiveName = `${args.sessPath.slice(args.sessionsRoot.length + 1).replace(/[/\\]/g, '__')}-${stamp}.tar.zst`;
-        const archivePath = path.join(args.rescuesDir, archiveName);
-        const tempPath = `${archivePath}.tmp`;
-        try {
-          fs.rmSync(tempPath, { force: true });
-          tarCreate(
-            [
-              '-I',
-              'zstd -T0',
-              // Expected on a live tree (see tarCreate); the -tf verify decides correctness. Other warnings stay on.
-              '--warning=no-file-changed',
-              ...ARCHIVE_EXCLUDED_DIR_NAMES.map((name) => `--exclude=${name}`),
-              ...SESSION_ARCHIVE_EXTRA_EXCLUDES.map((name) => `--exclude=${name}`),
-              '-cf',
-              tempPath,
-              '-C',
-              path.dirname(args.sessPath),
-              path.basename(args.sessPath),
-            ],
-            { stdio: ['pipe', 'pipe', 'pipe'], timeout: 60 * 60 * 1000, maxBuffer: TAR_MAX_BUFFER_BYTES },
-          );
-          const archiveSt = fs.statSync(tempPath);
-          if (!archiveSt.isFile() || archiveSt.size === 0) {
-            throw new Error(`rescue archive missing or empty: ${tempPath}`);
-          }
-          // Readable, not merely present: a truncated zstd stream would still license the delete.
-          execFileSync('tar', ['-I', 'zstd -T0', '-tf', tempPath], {
-            stdio: ['pipe', 'pipe', 'pipe'],
-            timeout: 60 * 60 * 1000,
-            maxBuffer: TAR_MAX_BUFFER_BYTES,
-          });
-          // The content must be durable too, or a crash publishes an empty archive that licenses deleting the
-          // only copy.
-          const tempFd = fs.openSync(tempPath, fs.constants.O_RDONLY);
-          try {
-            fs.fsyncSync(tempFd);
-          } finally {
-            fs.closeSync(tempFd);
-          }
-          // Publish atomically: a rescue path only ever exists complete.
-          fs.renameSync(tempPath, archivePath);
-          fsyncDir(args.rescuesDir);
-        } catch (err) {
-          fs.rmSync(tempPath, { force: true });
-          if (args.sessionStatus === 'active') releaseArchivingRow(getRawDb(), args.sessionId);
-          throw err;
-        }
-
-        appendReclaimJournal(args.rescuesDir, {
-          ts: new Date().toISOString(),
-          session_id: args.sessionId,
-          agent_group_id: args.agentGroupId,
-          prior_status: args.sessionStatus,
-          rescue_path: archivePath,
-        });
-        if (args.sessionStatus === 'active') {
-          const closed = getRawDb()
-            .prepare("UPDATE sessions SET status = 'closed' WHERE id = ? AND status = 'archiving'")
-            .run(args.sessionId).changes;
-          // The row stopped being ours after the claim; the archive is published and journaled, but removing the
-          // dir is no longer our call.
-          if (closed !== 1) {
-            log.error('storage-manager: archiving row changed under an archival; dir kept', {
-              sessionId: args.sessionId,
-              rescuePath: archivePath,
-            });
-            acted = false;
-            return;
-          }
-        }
-        fs.rmSync(args.sessPath, { recursive: true, force: true });
-        // The runner context file is a sibling of the session directory, so removing the directory leaks it.
-        fs.rmSync(sessionContextPathFor(args.sessPath), { force: true });
-      });
-      return claimed && acted;
+      // Past the pass's archiving time: leave the rest for the next tick, at their place in the queue.
+      if (reclaimDeadlinePassed()) {
+        refundReclaimBudget();
+        return 'deadline';
+      }
+      let outcome: SessionArchiveSkipReason | 'archived';
+      const progress = { dirRemoved: false };
+      try {
+        outcome = archiveSessionDir(args, progress);
+      } catch (err) {
+        if (!progress.dirRemoved) refuseSessionArchive(args.sessPath);
+        throw err;
+      }
+      if (outcome === 'archived') {
+        reclaimRefusalRank.delete(args.sessPath);
+        return true;
+      }
+      refuseSessionArchive(args.sessPath);
+      return outcome;
     },
   };
+}
+
+function refuseSessionArchive(sessPath: string): void {
+  refundReclaimBudget();
+  reclaimRefusalRank.set(sessPath, reclaimRefusalSeq++);
+}
+
+function archiveSessionDir(
+  args: ArchiveSessionArgs,
+  progress: { dirRemoved: boolean },
+): SessionArchiveSkipReason | 'archived' {
+  const refusal: { reason: SessionArchiveSkipReason | null } = { reason: null };
+  const claimed = tryRunWithStorageCleanupClaim(args.sessPath, () => {
+    if (!isPathInside(args.sessionsRoot, args.sessPath)) {
+      throw new Error(`refusing to archive path outside sessions root: ${args.sessPath}`);
+    }
+    const st = fs.lstatSync(args.sessPath);
+    if (!st.isDirectory() || st.isSymbolicLink()) {
+      throw new Error(`refusing to archive non-directory or symlink: ${args.sessPath}`);
+    }
+
+    // Minutes of tar work can separate collection from apply; anything that made this session live wins.
+    if (args.isContainerRunning(args.sessionId)) {
+      refusal.reason = 'container-running';
+      return;
+    }
+    if (sessionHasOpenWork(args.agentGroupId, args.sessionId, args.sessPath) !== false) {
+      refusal.reason = 'open-work';
+      return;
+    }
+    if (sessionLastActivityMs(args.sessPath) !== args.collectedActivityMs) {
+      refusal.reason = 'activity-changed';
+      return;
+    }
+    // Removal is the last step, after the row closes and the journal names the session; failing there leaves a
+    // kept-looking session that every later pass re-archives.
+    if (args.unremovableDir !== null) {
+      log.warn('storage-manager: session tree holds a directory the host cannot remove entries from; archive refused', {
+        sessionId: args.sessionId,
+        path: args.unremovableDir,
+      });
+      refusal.reason = 'unremovable';
+      return;
+    }
+
+    // The host-owned state dir is removed with the session, so it rides in the same archive, at its own relative
+    // path: extracting into the group's sessions dir restores both. Looked up before the row is claimed, so a
+    // failure here leaves the row untouched.
+    const hostState = sessionHostStateDirFor(args.sessPath);
+    const members = [path.basename(args.sessPath)];
+    if (fs.lstatSync(hostState, { throwIfNoEntry: false })?.isDirectory()) {
+      members.push(path.relative(path.dirname(args.sessPath), hostState));
+    }
+
+    // Claim the row before touching the disk; an 'unavailable' DB throws and the dir is kept.
+    if (args.sessionStatus === 'active') {
+      const claimedRow = getRawDb()
+        .prepare("UPDATE sessions SET status = 'archiving' WHERE id = ? AND status = 'active'")
+        .run(args.sessionId).changes;
+      if (claimedRow !== 1) {
+        refusal.reason = 'row-claim-lost';
+        return;
+      }
+    }
+
+    fs.mkdirSync(args.rescuesDir, { recursive: true });
+    const stamp = new Date().toISOString().replace(/[:.]/g, '-');
+    const archiveName = `${args.sessPath.slice(args.sessionsRoot.length + 1).replace(/[/\\]/g, '__')}-${stamp}.tar.zst`;
+    const archivePath = path.join(args.rescuesDir, archiveName);
+    const tempPath = `${archivePath}.tmp`;
+    try {
+      fs.rmSync(tempPath, { force: true });
+      tarCreate(
+        [
+          '-I',
+          'zstd -T0',
+          // Expected on a live tree (see tarCreate); the -tf verify decides correctness. Other warnings stay on.
+          '--warning=no-file-changed',
+          ...ARCHIVE_EXCLUDED_DIR_NAMES.map((name) => `--exclude=${name}`),
+          ...SESSION_ARCHIVE_EXTRA_EXCLUDES.map((name) => `--exclude=${name}`),
+          ...sessionArchiveCodexHomeExcludes(path.basename(args.sessPath)),
+          '-cf',
+          tempPath,
+          '-C',
+          path.dirname(args.sessPath),
+          ...members,
+        ],
+        { stdio: ['pipe', 'pipe', 'pipe'], timeout: 60 * 60 * 1000, maxBuffer: TAR_MAX_BUFFER_BYTES },
+      );
+      const archiveSt = fs.statSync(tempPath);
+      if (!archiveSt.isFile() || archiveSt.size === 0) {
+        throw new Error(`rescue archive missing or empty: ${tempPath}`);
+      }
+      // Readable, not merely present: a truncated zstd stream would still license the delete.
+      execFileSync('tar', ['-I', 'zstd -T0', '-tf', tempPath], {
+        stdio: ['pipe', 'pipe', 'pipe'],
+        timeout: 60 * 60 * 1000,
+        maxBuffer: TAR_MAX_BUFFER_BYTES,
+      });
+      // The content must be durable too, or a crash publishes an empty archive that licenses deleting the
+      // only copy.
+      const tempFd = fs.openSync(tempPath, fs.constants.O_RDONLY);
+      try {
+        fs.fsyncSync(tempFd);
+      } finally {
+        fs.closeSync(tempFd);
+      }
+      // Publish atomically: a rescue path only ever exists complete.
+      fs.renameSync(tempPath, archivePath);
+      fsyncDir(args.rescuesDir);
+    } catch (err) {
+      fs.rmSync(tempPath, { force: true });
+      if (args.sessionStatus === 'active') releaseArchivingRow(getRawDb(), args.sessionId);
+      throw err;
+    }
+
+    appendReclaimJournal(args.rescuesDir, {
+      ts: new Date().toISOString(),
+      session_id: args.sessionId,
+      agent_group_id: args.agentGroupId,
+      prior_status: args.sessionStatus,
+      rescue_path: archivePath,
+    });
+    if (args.sessionStatus === 'active') {
+      const closed = getRawDb()
+        .prepare("UPDATE sessions SET status = 'closed' WHERE id = ? AND status = 'archiving'")
+        .run(args.sessionId).changes;
+      // The row stopped being ours after the claim; the archive is published and journaled, but removing the
+      // dir is no longer our call.
+      if (closed !== 1) {
+        log.error('storage-manager: archiving row changed under an archival; dir kept', {
+          sessionId: args.sessionId,
+          rescuePath: archivePath,
+        });
+        refusal.reason = 'row-changed-after-archive';
+        return;
+      }
+    }
+    fs.rmSync(args.sessPath, { recursive: true, force: true });
+    progress.dirRemoved = true;
+    removeSessionHostState(args.sessPath);
+  });
+  if (!claimed) return 'cleanup-claim-held';
+  return refusal.reason ?? 'archived';
 }
 
 /**
@@ -1343,7 +1528,7 @@ export async function finishInterruptedSessionArchivals(sessionsRoot: string = s
               continue;
             }
             if (fs.existsSync(sessPath)) fs.rmSync(sessPath, { recursive: true, force: true });
-            fs.rmSync(sessionContextPathFor(sessPath), { force: true });
+            removeSessionHostState(sessPath);
             result.finished += 1;
             continue;
           }
@@ -1390,6 +1575,8 @@ interface SessionReclaimCandidate {
   sessPath: string;
   sessionStatus: 'active' | 'closed' | 'orphan';
   newestActivityMs: number;
+  /** The age-signal reading the idle gate was judged on. */
+  idleSignalMs: number;
   ageEligible: boolean;
   /**
    * The full-list mtime reading taken with the signals this candidate was judged on. Apply refuses on any
@@ -1417,7 +1604,12 @@ function activeSessionCount(): number | null {
 function selectSessionsToArchive(
   candidates: SessionReclaimCandidate[],
   policy: StoragePolicy,
-): { selected: Set<string>; deferred: number } {
+): { selected: SessionReclaimCandidate[]; deferred: number; eligible: number } {
+  const candidatePaths = new Set(candidates.map((candidate) => candidate.sessPath));
+  for (const sessPath of reclaimRefusalRank.keys()) {
+    if (!candidatePaths.has(sessPath)) reclaimRefusalRank.delete(sessPath);
+  }
+
   const ageEligible = candidates.filter((candidate) => candidate.ageEligible);
   const cap = policy.sessionActiveCap;
   const activeCount = cap > 0 ? activeSessionCount() : null;
@@ -1426,13 +1618,19 @@ function selectSessionsToArchive(
     deficit > 0 ? candidates.filter((candidate) => !candidate.ageEligible && candidate.sessionStatus === 'active') : [];
 
   const want = ageEligible.length + Math.min(deficit, overflowPool.length);
-  if (want === 0) return { selected: new Set(), deferred: 0 };
+  if (want === 0) return { selected: [], deferred: 0, eligible: 0 };
 
   const granted = takeReclaimBudget(Math.min(want, policy.sessionReclaimPerTick));
-  const union = [...ageEligible, ...overflowPool].sort((a, b) => a.newestActivityMs - b.newestActivityMs);
+  const byAge = (a: SessionReclaimCandidate, b: SessionReclaimCandidate) => a.newestActivityMs - b.newestActivityMs;
+  const queueRank = (candidate: SessionReclaimCandidate): number => reclaimRefusalRank.get(candidate.sessPath) ?? -1;
+  const byQueue = (a: SessionReclaimCandidate, b: SessionReclaimCandidate) =>
+    queueRank(a) - queueRank(b) || byAge(a, b);
+  const overflowWanted = [...overflowPool].sort(byQueue).slice(0, deficit);
+  const union = [...ageEligible, ...overflowWanted].sort(byQueue);
   return {
-    selected: new Set(union.slice(0, granted).map((candidate) => candidate.sessPath)),
+    selected: union.slice(0, granted),
     deferred: want - granted,
+    eligible: want,
   };
 }
 
@@ -1444,6 +1642,7 @@ function collectSessionCacheActions(args: {
   skipped: StorageReport['skipped'];
   projectionSources: SessionProjectionSources;
   warnings: string[];
+  reclaim: SessionReclaimReport;
 }): StorageAction[] {
   const actions: StorageAction[] = [];
   const dataRoot = path.dirname(args.root);
@@ -1508,6 +1707,7 @@ function collectSessionCacheActions(args: {
         sessPath,
         sessionStatus: row === null ? 'orphan' : row.status === 'closed' ? 'closed' : 'active',
         newestActivityMs: newestActivity,
+        idleSignalMs: ageSignal,
         ageEligible: args.now - newestActivity >= args.policy.sessionReclaimMs,
         // The full-list reading from the same instant the gates above were evaluated.
         collectedActivityMs: lastActivity,
@@ -1516,14 +1716,33 @@ function collectSessionCacheActions(args: {
   }
 
   // Pass 2: bounded selection; everything not selected falls through to ordinary cache pruning.
-  const { selected, deferred } = selectSessionsToArchive(candidates, args.policy);
+  const { selected, deferred, eligible } = selectSessionsToArchive(candidates, args.policy);
   args.skipped.budgetDeferredSessions += deferred;
+  args.reclaim.eligible += eligible;
+  args.reclaim.selected += selected.length;
+  const oldestEligibleSinceMs = candidates.reduce(
+    (oldest, candidate) =>
+      candidate.ageEligible
+        ? Math.min(
+            oldest,
+            Math.max(
+              candidate.idleSignalMs + args.policy.idleArtifactMs,
+              candidate.newestActivityMs + args.policy.sessionReclaimMs,
+            ),
+          )
+        : oldest,
+    Number.POSITIVE_INFINITY,
+  );
+  if (Number.isFinite(oldestEligibleSinceMs)) {
+    args.reclaim.oldestEligibleSince = new Date(oldestEligibleSinceMs).toISOString();
+  }
 
+  const selectedPaths = new Set(selected.map((candidate) => candidate.sessPath));
   for (const candidate of candidates) {
-    if (!selected.has(candidate.sessPath)) {
-      cacheOnly.push(candidate);
-      continue;
-    }
+    if (!selectedPaths.has(candidate.sessPath)) cacheOnly.push(candidate);
+  }
+  for (const candidate of selected) {
+    const footprint = sessionTreeFootprint(candidate.sessPath);
     actions.push(
       createArchiveSessionAction({
         id: `session-reclaim:${candidate.groupName}:${candidate.sessionId}`,
@@ -1533,9 +1752,10 @@ function collectSessionCacheActions(args: {
         sessPath: candidate.sessPath,
         sessionsRoot: args.root,
         rescuesDir,
-        estimatedBytes: dirSizeBytes(candidate.sessPath),
+        estimatedBytes: footprint.bytes,
         reason: `session ${candidate.sessionStatus === 'active' ? 'idle' : candidate.sessionStatus} for at least ${Math.round(args.policy.sessionReclaimMs / 86400000)}d — archived to ${SESSION_RESCUES_DIRNAME}/ then reclaimed`,
         collectedActivityMs: candidate.collectedActivityMs,
+        unremovableDir: footprint.unremovableDir,
         isContainerRunning: args.isContainerRunning,
       }),
     );
@@ -1780,20 +2000,6 @@ function collectThreadCacheActions(args: {
 }
 
 /**
- * Lockfiles that make a `node_modules` reconstructible. Reconstructibility is per instance, not per name: the same
- * `node_modules` is unique state in a checkout with no lockfile, so each candidate must show one. `.pnpm-store`
- * (content-addressed), `.turbo` (input-hashed cache) and `__pycache__` (needs its `.py`) carry their reproducer
- * structurally. A lockfile proves a recorded state, not the current tree (`--no-save` packages are lost, as in CI).
- * `bun.lockb` and `npm-shrinkwrap.json` are omitted on purpose: omission only ever preserves a tree.
- */
-const NODE_MODULES_REPRODUCERS = ['package-lock.json', 'pnpm-lock.yaml', 'yarn.lock', 'bun.lock'];
-
-function hasRecordedReproducer(parentDir: string, name: string): boolean {
-  if (name !== 'node_modules') return true;
-  return NODE_MODULES_REPRODUCERS.some((manifest) => fs.existsSync(path.join(parentDir, manifest)));
-}
-
-/**
  * Real regenerable directories under a topic worktree subtree. Symlinks are never returned or descended: a
  * lockfile does not record that a tree was a link, so `node_modules -> ../shared` is unique state. Dependency-cache
  * temp names are never descended either (mid-convert they hold a private tree); their package dirs are reported in
@@ -1942,9 +2148,8 @@ type SweepRefusal =
   | 'no-recorded-reproducer';
 
 /**
- * Scan-time eligibility for one candidate; `null` means sweepable. Scan-time only: the reproducer gate already
- * makes losing any race a wasted `npm ci`, so apply re-runs only the container-mount lookup. The mtime checks
- * cannot be re-read once the pass starts, since this sweep writes into the tree it would be reading.
+ * Scan-time eligibility for one candidate; `null` means sweepable. The mtime checks cannot be re-read once the pass
+ * starts, since this sweep writes into the tree it would be reading.
  */
 function sweepEligibility(args: {
   now: number;
@@ -1972,15 +2177,21 @@ function sweepEligibility(args: {
 
   if (args.mounts.some((mount) => pathsOverlap(args.topicDir, mount))) return 'container-mounted';
 
-  if (!hasRecordedReproducer(path.dirname(args.target), path.basename(args.target))) {
-    return 'no-recorded-reproducer';
-  }
+  if (!hasRegenerableReproducer(worktreeRoot, args.target)) return 'no-recorded-reproducer';
   return null;
 }
 
+function hasRegenerableReproducer(worktreeRoot: string, target: string): boolean {
+  if (path.basename(target) !== 'node_modules') return true;
+  const [checkoutName, ...inCheckout] = path.relative(worktreeRoot, target).split(path.sep);
+  const bound = inCheckout.length === 0 ? worktreeRoot : path.join(worktreeRoot, checkoutName!);
+  // A workspace lockfile stays off for this permanent delete: deletion does not yet pin the checkout it was judged in.
+  return isRegenerableNodeModules(target, bound, null);
+}
+
 /**
- * The one condition re-proven immediately before each delete: no container mounts the topic. A failed lookup
- * refuses. Safe under the cleanup claim because it reads the runtime, not the claim root.
+ * Re-proven immediately before each delete: no container mounts the topic. A failed lookup refuses. Safe under the
+ * cleanup claim because it reads the runtime, not the claim root.
  */
 function topicIsUnmounted(topicDir: string, lookup: () => string[] | null): boolean {
   const mounts = lookup();
@@ -2094,12 +2305,14 @@ function collectTopicRegenerableActions(args: {
             reason: `topic worktree idle for at least ${idleDays}d — ${path.basename(target)} is regenerated from a recorded manifest`,
             targetType: 'directory',
             kind: 'sweep-regenerable-tree',
-            // Re-prove the mount lookup (an agent waking in the gap) and a newly pending conversion (possibly
-            // private work) under the claim; other scan decisions are covered by the reproducer gate.
+            // Between collection and apply an agent can wake, a conversion can start (possibly private work) and the
+            // lockfile can change.
             canApply: () =>
-              topicIsUnmounted(topicDir, args.runningMounts) && !hasPendingConversion(path.dirname(target)),
+              topicIsUnmounted(topicDir, args.runningMounts) &&
+              !hasPendingConversion(path.dirname(target)) &&
+              hasRegenerableReproducer(worktreeRoot, target),
             safety:
-              'Dependency-install tree under an idle topic worktree with a recorded manifest beside it, re-proven unmounted by the container runtime immediately before deletion.',
+              'Dependency-install tree under an idle topic worktree with a lockfile that records it, its lockfile and the container runtime re-checked immediately before deletion.',
           }),
         );
       }
@@ -2906,6 +3119,7 @@ export function createStorageStatusReport(
     actions: [],
     pools: summarize([]),
     skipped: emptySkipped(),
+    sessionReclaim: null,
     warnings,
   };
 }
@@ -2922,6 +3136,7 @@ export function getStorageReport(options: StorageReportOptions = {}): StorageRep
 }
 
 function runStorageReportPass(options: StorageReportOptions, policy: StoragePolicy): StorageReport {
+  const passStartedAt = Date.now();
   const mode = options.mode ?? 'dry-run';
   const now = options.now ?? Date.now();
   const warnings: string[] = [];
@@ -2946,6 +3161,7 @@ function runStorageReportPass(options: StorageReportOptions, policy: StoragePoli
       actions: [],
       pools: summarize([]),
       skipped,
+      sessionReclaim: null,
       warnings: ['storage manager disabled by NANOCLAW_STORAGE_MANAGER_ENABLED=0'],
     };
   }
@@ -2970,6 +3186,7 @@ function runStorageReportPass(options: StorageReportOptions, policy: StoragePoli
       actions: [],
       pools: summarize([]),
       skipped,
+      sessionReclaim: null,
       warnings: ['expensive storage scan skipped by cadence throttle'],
     };
   }
@@ -2986,6 +3203,15 @@ function runStorageReportPass(options: StorageReportOptions, policy: StoragePoli
       )
     : { actions: [], images: [] };
   const dependencyCacheOut: { report?: DependencyCacheReport } = {};
+  const sessionReclaim: SessionReclaimReport = {
+    eligible: 0,
+    selected: 0,
+    archived: 0,
+    failed: 0,
+    skipped: emptySessionArchiveSkips(),
+    oldestEligibleSince: null,
+    lastArchivedAt: null,
+  };
   const actions: StorageAction[] = [
     ...collectSessionCacheActions({
       now,
@@ -2995,6 +3221,7 @@ function runStorageReportPass(options: StorageReportOptions, policy: StoragePoli
       skipped,
       projectionSources: sessionProjectionSources(sessionsRoot),
       warnings,
+      reclaim: sessionReclaim,
     }),
     ...collectThreadCacheActions({
       now,
@@ -3019,11 +3246,11 @@ function runStorageReportPass(options: StorageReportOptions, policy: StoragePoli
 
   lastStorageMaintenanceMs = now;
 
+  const applyStartedAt = Date.now();
   if (mode === 'apply') {
     for (const action of actions) {
       try {
-        const applied = action.apply();
-        action.status = applied === false ? 'skipped' : 'applied';
+        recordApplyOutcome(action);
       } catch (err) {
         action.status = 'failed';
         action.error = err instanceof Error ? err.message : String(err);
@@ -3031,6 +3258,15 @@ function runStorageReportPass(options: StorageReportOptions, policy: StoragePoli
       }
     }
   }
+
+  const applyMs = Date.now() - applyStartedAt;
+  for (const action of actions) {
+    if (action.kind !== 'archive-session') continue;
+    if (action.status === 'applied') sessionReclaim.archived += 1;
+    else if (action.status === 'failed') sessionReclaim.failed += 1;
+    else if (action.skipReason) sessionReclaim.skipped[action.skipReason] += 1;
+  }
+  sessionReclaim.lastArchivedAt = lastReclaimJournalTs(path.join(path.dirname(sessionsRoot), SESSION_RESCUES_DIRNAME));
 
   const usageAfter = mode === 'apply' ? getFilesystemUsage(policy.filesystemPath) : usageBefore;
   const actualReclaimedBytes =
@@ -3054,7 +3290,17 @@ function runStorageReportPass(options: StorageReportOptions, policy: StoragePoli
       failedActions: actionReports.filter((a) => a.status === 'failed').length,
       skippedActions: actionReports.filter((a) => a.status === 'skipped').length,
       skipped,
-      dependencyCache: dependencyCacheOut.report?.counters ?? null,
+      sessionReclaim,
+      collectionMs: applyStartedAt - passStartedAt,
+      applyMs,
+      dependencyCache: dependencyCacheOut.report?.counters ?? {
+        notRun:
+          (policy.dependencyCacheMode ?? 'off') === 'off'
+            ? 'NANOCLAW_DEPENDENCY_CACHE is off'
+            : policy.regenerableSweepMs <= 0
+              ? 'regenerable sweep disabled'
+              : (warnings.find((warning) => warning.startsWith('regenerable sweep skipped')) ?? 'no topics root'),
+      },
     });
   }
 
@@ -3069,6 +3315,7 @@ function runStorageReportPass(options: StorageReportOptions, policy: StoragePoli
     actions: actionReports,
     pools: summarize(actionReports),
     skipped,
+    sessionReclaim,
     warnings,
     ...(dependencyCacheOut.report ? { dependencyCache: dependencyCacheOut.report } : {}),
   };
@@ -3143,7 +3390,8 @@ export function pruneIdleThreadArtifacts(
   let estimated = 0;
   for (const action of actions) {
     try {
-      if (action.apply() === false) continue;
+      recordApplyOutcome(action);
+      if (action.status !== 'applied') continue;
       applied += 1;
       estimated += action.estimatedBytes;
     } catch (err) {
@@ -3166,7 +3414,10 @@ export function _resetStorageManagerThrottleForTesting(): void {
   reclaimPassDepth = 0;
   reclaimBudgetRemaining = 0;
   reclaimEpochStartMs = 0;
-  reclaimDeadlineAt = Number.POSITIVE_INFINITY;
+  reclaimArchiveMaxMs = 0;
+  reclaimDeadlineAt = null;
+  reclaimRefusalRank.clear();
+  reclaimRefusalSeq = 0;
   warnedInvalidKnobs.clear();
   loggedSessionReclaimConfig = false;
 }

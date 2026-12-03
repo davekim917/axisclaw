@@ -589,10 +589,13 @@ describe('router', () => {
     expect(rows).toHaveLength(2);
   });
 
-  it('fans out to every matching agent, each in its own session', async () => {
+  it('fans out to every matching agent, each in its own session, while the first is still spawning', async () => {
     const { routeInbound } = await import('./router.js');
     const { wakeContainer } = await import('./container-runner.js');
-    (wakeContainer as unknown as ReturnType<typeof vi.fn>).mockClear();
+    let firstSpawned!: (woke: boolean) => void;
+    vi.mocked(wakeContainer)
+      .mockClear()
+      .mockReturnValueOnce(new Promise((resolve) => (firstSpawned = resolve)));
 
     // Wire a second agent to the same messaging group.
     await createAgentGroup({
@@ -621,7 +624,7 @@ describe('router', () => {
       created_at: now(),
     });
 
-    await routeInbound({
+    const routed = routeInbound({
       channelType: 'discord',
       platformId: 'chan-123',
       threadId: null,
@@ -629,7 +632,12 @@ describe('router', () => {
     });
 
     // Both agents should now have their own session and be woken.
-    expect(wakeContainer).toHaveBeenCalledTimes(2);
+    try {
+      await vi.waitFor(() => expect(wakeContainer).toHaveBeenCalledTimes(2));
+    } finally {
+      firstSpawned(true);
+      await routed;
+    }
 
     const { getSessionsByAgentGroup } = await import('./db/sessions.js');
     expect(await getSessionsByAgentGroup('ag-1')).toHaveLength(1);

@@ -16,6 +16,8 @@
  * `import './<name>.js';` to `src/providers/index.ts` (the barrel).
  */
 
+import type { McpServerConfig } from '../container-config.js';
+
 export interface VolumeMount {
   hostPath: string;
   containerPath: string;
@@ -27,6 +29,8 @@ export interface VolumeMount {
   overlayAllowedRoots?: string[];
   /** Revalidated just before Docker receives the pathname: source archives can change while other mounts assemble. */
   workgroupReadAccess?: true;
+  /** Host-owned read-only mount whose host source must never be exposed read-write through any overlapping mount. */
+  hostProtectedReadonly?: true;
 }
 
 export interface ProviderContainerContext {
@@ -51,8 +55,22 @@ export interface ProviderContainerContext {
   selectedSkills: string[];
   /** `process.env` at spawn time — pull passthrough values from here. */
   hostEnv: NodeJS.ProcessEnv;
+  /** The spawn's workgroup key, the one the plugin mount checks plugin scopes against. */
+  workgroupId: string;
   /** The group's workgroup plugin opt-outs; a consumer of `excludePlugins` unions them with the group's own. */
   workgroupExcludePlugins: readonly string[];
+  /** True when this spawn runs on a fallback provider rather than the group's primary. */
+  providerFallbackApplied?: boolean;
+}
+
+/** How a provider that truncates each instruction file, and runs no plugin hooks, takes the composed AGENTS.md. */
+export interface ProviderInstructionLayout {
+  /** Compose refuses the spawn when the stack does not fit in the workspace AGENTS.md plus one overflow file. */
+  maxBytesPerFile: number;
+  /** Host path of the second auto-loaded file; written empty when the stack fits in one. */
+  overflowPath: string;
+  /** Composes plugins' always-on rulesets as text, since no plugin SessionStart hook will deliver them. */
+  composesPluginRulesets: boolean;
 }
 
 export interface ProviderContainerContribution {
@@ -60,6 +78,12 @@ export interface ProviderContainerContribution {
   mounts?: VolumeMount[];
   /** Extra env vars to pass to the container (`-e KEY=VALUE`). */
   env?: Record<string, string>;
+  instructions?: ProviderInstructionLayout;
+  /**
+   * Called with the spawn's final MCP server map (the same one the runner receives) for a provider whose MCP config
+   * the host writes, because a container-writable config would let a stdio entry run a command no tool guard sees.
+   */
+  renderMcpServers?: (servers: Record<string, McpServerConfig>, containerEnv: Readonly<Record<string, string>>) => void;
 }
 
 /**
@@ -78,6 +102,8 @@ export interface ProviderHostCapabilities {
    * today's behavior.
    */
   readonly providesAgentSurfaces?: boolean;
+  /** Env var names for forwarding per-channel/group model and effort defaults into the container. */
+  readonly channelDefaultEnv?: { readonly model: string; readonly effort: string };
 }
 
 export type ProviderContainerConfigFn = (
@@ -115,6 +141,13 @@ export function getProviderContainerConfig(name: string): ProviderContainerConfi
 export function providerProvidesAgentSurfaces(name: string | null | undefined): boolean {
   if (!name) return false;
   return registry.get(name)?.capabilities.providesAgentSurfaces === true;
+}
+
+export function providerChannelDefaultEnv(
+  name: string | null | undefined,
+): { readonly model: string; readonly effort: string } | undefined {
+  if (!name) return undefined;
+  return registry.get(name)?.capabilities.channelDefaultEnv;
 }
 
 export function listProviderContainerConfigNames(): string[] {

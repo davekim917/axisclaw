@@ -4,15 +4,17 @@
  * diverge where the clamp acts (a Haiku 4.5 turn sends none), and recording only one would hide that.
  *
  * Attach effort only to a usage entry that unambiguously represents the model it was resolved for. On a
- * multi-model Claude turn only the entry whose id equals the query's current model gets it; subagent rows stay
- * NULL, meaning "not attributable", not "no effort". The exact id match is safe because `modelUsage` keys are the
- * strings we sent.
+ * multi-model Claude turn only the entry whose id matches the query's current model gets it; subagent rows stay
+ * NULL, meaning "not attributable", not "no effort". Providers whose billing keys drop a client-only suffix pass
+ * `normalizeModel` so matching stays exact on the base id without altering `entry.model`.
  */
 import type { TurnUsageInfo } from './types.js';
 
 export interface TurnEffortAttribution {
   /** Same spelling the provider sends the API; nullish makes every row of a multi-entry turn NULL. */
   model: string | null | undefined;
+  /** Optional key normalizer for multi-entry matching; leaves each entry's reported `model` untouched. */
+  normalizeModel?: (model: string) => string;
   /** Post-clamp value actually sent to the provider. NULL = deliberately none. */
   effective: string | null | undefined;
   /** Pre-clamp result of the effort resolution chain. */
@@ -28,9 +30,14 @@ export function attachTurnEffort(
   const effort = attribution.effective ?? null;
   const effortRequested = attribution.requested ?? null;
   if (!Array.isArray(usage)) return { ...usage, effort, effortRequested };
-  const target = attribution.model ?? null;
+  const normalize = (value: string | null | undefined): string | null => {
+    if (!value) return null;
+    const key = attribution.normalizeModel ? attribution.normalizeModel(value) : value;
+    return key || null;
+  };
+  const target = normalize(attribution.model);
   return usage.map((entry) =>
-    target !== null && entry.model === target
+    target !== null && normalize(entry.model) === target
       ? { ...entry, effort, effortRequested }
       : // Explicit NULLs so a provider cannot leak a value onto an unattributable row.
         { ...entry, effort: null, effortRequested: null },

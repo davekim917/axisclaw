@@ -30,7 +30,11 @@ import { requestWake } from '../../request-wake.js';
 import { log } from '../../log.js';
 import { heldAwakeUntilMs } from './held-awake.js';
 import type { Session } from '../../types.js';
-import { type ForkContainerStateRow as ContainerState, type NanoclawMailboxSession } from '../mailbox/index.js';
+import {
+  type ForkContainerStateRow as ContainerState,
+  type NanoclawMailboxSession,
+  withExistingNanoclawOutboundSync,
+} from '../mailbox/index.js';
 import { parseSqliteUtc } from '../mailbox/sqlite-utc.js';
 import {
   ABSOLUTE_CEILING_MS,
@@ -109,6 +113,29 @@ function providerHealLastAttemptAgeMs(mailbox: NanoclawMailboxSession, now: numb
   return Number.isFinite(at) ? Math.max(0, now - at) : null;
 }
 
+/** Read the session's outbound state synchronously, so a caller can act on it with no await in between. */
+type OutboundReaderNow = (
+  session: Session,
+  read: (outbound: Pick<NanoclawMailboxSession, 'getContainerState' | 'readStateSeq'>) => boolean,
+) => boolean | undefined;
+
+const readSessionOutboundNow: OutboundReaderNow = (session, read) =>
+  withExistingNanoclawOutboundSync(session.agent_group_id, session.id, read);
+
+/**
+ * Is the failure a heal was decided on still the session's current one? A readable status other than `failed` (a
+ * person's stop resets it) or a different failure watermark says no. An unreadable state is not evidence either way,
+ * so the decision stands.
+ */
+function failureStillCurrent(
+  mailbox: Pick<NanoclawMailboxSession, 'getContainerState' | 'readStateSeq'>,
+  observedFailedThrough: number | null,
+): boolean {
+  const state = mailbox.getContainerState();
+  if (state && state.provider_status !== 'failed') return false;
+  return mailbox.readStateSeq('provider_failed_through_seq') === observedFailedThrough;
+}
+
 /** Newest provider-heal marker id — the per-episode idempotency key for the parked notice. */
 function providerHealLastAttemptId(mailbox: NanoclawMailboxSession): string | null {
   return mailbox.latestRecoveryMarkerId(PROVIDER_HEAL_ID_PREFIX);
@@ -126,7 +153,8 @@ async function applyProviderHeal(
   agentGroupFolder: string,
   containerState: ContainerState | null,
   target: ContainerIdentity | null,
-): Promise<'healed' | 'stale-target'> {
+  observedFailedThrough: number | null,
+): Promise<'healed' | 'stale-target' | 'stale-failure'> {
   const failureReason = containerState?.provider_failure_reason ?? null;
   let primaryProvider: string | null = null;
   let routedTo: string | null = null;
@@ -154,8 +182,8 @@ async function applyProviderHeal(
   // that window, the marker would be charged to a healthy container and the
   // kill would take it down. Refuse, keeping the attempt budget.
   const registered = containerIdentityFor(session.id);
-  if (identityChanged(registered, target)) {
-    log.info('self-heal: heal target was replaced before the marker — refusing', {
+  if (!sameContainerIdentity(registered, target)) {
+    log.info('self-heal: heal target was replaced (or is respawning) before the marker — refusing', {
       class: 'failed-provider',
       sessionId: session.id,
       expected: target?.containerName ?? null,
@@ -163,9 +191,19 @@ async function applyProviderHeal(
     });
     return 'stale-target';
   }
+  // The routing awaits above yield too: a stop in that window clears the failure, and the turn after it is not
+  // the failed one, so neither the note nor the kill may follow.
+  if (!failureStillCurrent(mailbox, observedFailedThrough)) {
+    log.info('self-heal: the failure was cleared (a stop) or replaced since the decision — refusing', {
+      class: 'failed-provider',
+      sessionId: session.id,
+    });
+    return 'stale-failure';
+  }
 
   const routedNote =
     routedTo && primaryProvider && routedTo !== primaryProvider ? `; this session is now running on ${routedTo}` : '';
+  const failedThrough = observedFailedThrough;
   writeSystemWake(
     mailbox,
     session,
@@ -175,7 +213,14 @@ async function applyProviderHeal(
       `Check your durable checkpoints, resume what is safely resumable, and post ONE message accounting for ` +
       `state — done / lost / next. Re-check any work claims in claims/ before resuming a seam. ` +
       `If nothing was in flight, say so in one line.`,
-    { kind: 'agent_provider_heal', provider: primaryProvider, routed_to: routedTo, failure_reason: failureReason },
+    {
+      kind: 'agent_provider_heal',
+      provider: primaryProvider,
+      routed_to: routedTo,
+      failure_reason: failureReason,
+      // The failed work's watermark, not this insert's: a stop between the failure and now postdates the stamp.
+      ...(failedThrough !== null ? { request_seq: failedThrough } : {}),
+    },
   );
 
   log.warn('self-heal: restarting container on failed provider', {
@@ -193,10 +238,24 @@ async function applyProviderHeal(
  * cleanup open sessions on this key. Identity-fenced on `target`, because
  * `killContainer` kills whichever container is registered.
  */
-function killForProviderHeal(session: Session, target: ContainerIdentity | null): void {
+function killForProviderHeal(
+  session: Session,
+  target: ContainerIdentity | null,
+  observedFailedThrough: number | null,
+  readOutboundNow: OutboundReaderNow,
+): void {
+  // Revalidated, fenced and killed in one synchronous run: an await anywhere in it would let a stop or a
+  // replacement land unseen before the kill.
+  if (readOutboundNow(session, (outbound) => !failureStillCurrent(outbound, observedFailedThrough))) {
+    log.info('self-heal: the failure was cleared (a stop) or replaced before the kill — leaving it alone', {
+      class: 'failed-provider',
+      sessionId: session.id,
+    });
+    return;
+  }
   const registered = containerIdentityFor(session.id);
-  if (identityChanged(registered, target)) {
-    log.info('self-heal: heal target was replaced before the kill — leaving the live container alone', {
+  if (!sameContainerIdentity(registered, target)) {
+    log.info('self-heal: heal target was replaced (or is respawning) before the kill — leaving it alone', {
       class: 'failed-provider',
       sessionId: session.id,
       expected: target?.containerName ?? null,
@@ -290,15 +349,17 @@ async function sweepProviderHeal(
   containerState: ContainerState | null,
   observedContainer: ContainerIdentity | null,
   writeParkedMessage?: Parameters<typeof notifyProviderHealParked>[3],
+  readOutboundNow: OutboundReaderNow = readSessionOutboundNow,
 ): Promise<boolean> {
   const providerStatus = containerState?.provider_status ?? null;
   const consecutiveFailedTicks = observeProviderStatus(session.id, providerStatus);
   const budget = await run((mailbox) => ({
     priorAttempts: countProviderHealAttemptsSinceRealInbound(mailbox),
     msSinceLastAttempt: providerHealLastAttemptAgeMs(mailbox, Date.now()),
+    failedThrough: mailbox.readStateSeq('provider_failed_through_seq'),
   }));
   if (!budget) return false;
-  const { priorAttempts, msSinceLastAttempt } = budget;
+  const { priorAttempts, msSinceLastAttempt, failedThrough } = budget;
   const decision = decideProviderHeal({
     alive: true,
     providerStatus,
@@ -360,9 +421,13 @@ async function sweepProviderHeal(
     // outbound.db has one writer, so the notice rides the container's exit: the kill only requests the stop. The
     // exit work is bookkeeping, not a respawn: the stop intent stays `stop` until real inbound.
     log.warn('self-heal: provider heal budget exhausted — parking', bounds);
-    // Fenced again because a replacement can land between the checks.
-    if (identityChanged(containerIdentityFor(session.id), target)) {
-      log.info('self-heal: park target was replaced before the kill — leaving the live container alone', bounds);
+    // Revalidated, fenced and killed in one synchronous run: an await anywhere in it would let a stop or a
+    // replacement land unseen before the kill.
+    if (readOutboundNow(session, (outbound) => !failureStillCurrent(outbound, failedThrough))) {
+      log.info(
+        'self-heal: the failure was cleared (a stop) or replaced before the park kill — leaving it alone',
+        bounds,
+      );
       return true;
     }
     const notice = (): Promise<void> =>
@@ -378,23 +443,28 @@ async function sweepProviderHeal(
           ),
         ),
       ).then(() => undefined);
-    const wasThere = isContainerRunning(session.id) || isContainerSpawning(session.id);
-    killContainer(
-      session.id,
-      'provider-failed-selfheal-parked',
-      wasThere ? () => trackPostKill(notice(), session.id) : undefined,
-    );
-    // Nothing to kill: no exit will fire, and ownership is already false.
-    if (!wasThere) trackPostKill(notice(), session.id);
+    const registeredNow = containerIdentityFor(session.id);
+    if (registeredNow === null && !isContainerRunning(session.id) && !isContainerSpawning(session.id)) {
+      // Nothing to kill: no exit will fire, and ownership is already false.
+      trackPostKill(notice(), session.id);
+      return true;
+    }
+    if (!sameContainerIdentity(registeredNow, target)) {
+      log.info('self-heal: park target was replaced (or is respawning) before the kill — leaving it alone', bounds);
+      return true;
+    }
+    killContainer(session.id, 'provider-failed-selfheal-parked', () => trackPostKill(notice(), session.id));
     return true;
   }
 
   // Wake row first (durably counted even if the kill fizzles), then the kill.
-  const outcome = await run((mailbox) => applyProviderHeal(mailbox, session, agentGroupFolder, containerState, target));
+  const outcome = await run((mailbox) =>
+    applyProviderHeal(mailbox, session, agentGroupFolder, containerState, target, failedThrough),
+  );
   if (outcome === undefined) return false;
   // A refused heal still claims the phase, for the same reason as above.
-  if (outcome === 'stale-target') return true;
-  killForProviderHeal(session, target);
+  if (outcome === 'stale-target' || outcome === 'stale-failure') return true;
+  killForProviderHeal(session, target, failedThrough, readOutboundNow);
   return true;
 }
 
@@ -415,6 +485,8 @@ export function _sweepProviderHealForTesting(
     containerState,
     observedContainer,
     writeParkedMessage,
+    // The injected session is the outbound state too: the synchronous reader opens files by path.
+    (_session, read) => read(mailbox),
   );
 }
 

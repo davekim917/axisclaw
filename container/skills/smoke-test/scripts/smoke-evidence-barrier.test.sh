@@ -84,7 +84,7 @@ bash "$SCRIPT_DIR/smoke-evidence-barrier.sh" "$DISP_DIR" disposition \
 [ ! -e "$DISP_DIR/coordinator/browser.complete.json" ]
 rm -rf "$(dirname "$DISP_DIR")"
 
-# --- generation/staleness (2026-08-24, PR #1188 run) ------------------------
+# --- generation/staleness ---------------------------------------------------
 # A marker from a superseded dispatch, or written against a lane definition
 # the contract has since re-scaffolded, must NOT satisfy the barrier — see
 # the `generation` comment block in smoke-evidence-barrier.sh for the two live
@@ -115,8 +115,7 @@ cat >"$GEN_DIR/markers/B1.json" <<'JSON'
 JSON
 
 # B2's marker was written against generation 1 (the lane's OLD meaning, before
-# a re-scaffold bumped the contract to generation 2) — same shape PR #1188's
-# stale B2 marker actually had. It must be reported invalid, and reported as
+# a re-scaffold bumped the contract to generation 2). It must be reported invalid, and reported as
 # stale specifically, not as any other failure mode.
 cat >"$GEN_DIR/markers/B2.json" <<'JSON'
 {"schemaVersion":1,"lane":"B2","sourceSha":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","status":"pass","completedAt":"2026-08-24T16:30:00Z","evidence":["evidence/b2.txt"]}
@@ -622,7 +621,7 @@ pi_expect() { # <phase> <jq predicate> <message>
 }
 pi_contract required
 
-# The #2088 shape from the start: nothing frozen, no lane run yet. Normal first
+# From the start: nothing frozen, no lane run yet. Normal first
 # step, so it is progress (missing), not a refusal the owner is woken for.
 pi_expect lanes '.ready == false and (.missing | index("coordinator/identity.json") != null) and .invalid == []' \
   "an unfrozen run with no lane evidence yet must list identity.json as missing, not refuse"
@@ -633,7 +632,7 @@ pi_expect lanes '.invalid == ["coordinator/identity.json"]
     and (.invalidReasons[0] | contains("never frozen") and contains("smoke-pair-identity.sh start")
          and contains("never the develop pair"))' \
   "lane evidence with no frozen pair must be refused with the start command"
-# #2045's shape: frozen, never checked. Lanes still running -> missing.
+# Frozen, never checked. Lanes still running -> missing.
 pi_freeze
 pi_expect lanes '.invalid == [] and (.missing | index("coordinator/identity-checks.ndjson") != null)' \
   "a frozen run with lanes still outstanding must list the check record as missing"

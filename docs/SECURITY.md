@@ -128,7 +128,7 @@ boundary while preventing cross-workgroup disclosure.
 
 ### 4. Credential Isolation (OneCLI Agent Vault)
 
-Real API credentials **never enter containers**. NanoClaw uses [OneCLI's Agent Vault](https://github.com/onecli/onecli) to proxy outbound requests and inject credentials at the gateway level.
+Real API credentials **never enter containers**, with one owner-approved exception: the fleet's agy login, copied into each agy container ([agy-login.md](agy-login.md)). NanoClaw uses [OneCLI's Agent Vault](https://github.com/onecli/onecli) to proxy outbound requests and inject credentials at the gateway level.
 
 **How it works:**
 
@@ -212,7 +212,7 @@ memory budget.
 | `CONTAINER_MEMORY_RESERVATION` | same as memory limit      | Install-wide admission request and `--memory-reservation` fallback.             |
 | `CONTAINER_MEMORY_SWAP_LIMIT`  | same as memory limit      | Docker RAM-plus-swap total. Equal to the memory limit disables container swap.  |
 | `CONTAINER_MEMORY_BUDGET`      | 80% of Docker-visible RAM | Maximum sum of active and in-flight container memory requests.                  |
-| `CONTAINER_PIDS_LIMIT`         | `1024`                    | Per-container PID ceiling.                                                      |
+| `CONTAINER_PIDS_LIMIT`         | `4096`                    | Per-container PID ceiling.                                                      |
 | `MAX_CONCURRENT_CONTAINERS`    | `24`                      | Secondary container-count ceiling. `0` disables only this count cap.            |
 
 Per-group overrides are file-canonical in `groups/<folder>/container.json`:
@@ -227,7 +227,7 @@ Per-group overrides are file-canonical in `groups/<folder>/container.json`:
     },
     "cpus": 2,
     "cpuShares": 512,
-    "pidsLimit": 1024
+    "pidsLimit": 4096
   }
 }
 ```

@@ -4,7 +4,7 @@ import { readContainerConfig, updateContainerConfig } from './container-config.j
 export async function declareGroupSecret(agentGroupId: string, secretName: string): Promise<boolean> {
   const group = await getAgentGroup(agentGroupId);
   if (!group) return false;
-  // `updateContainerConfig` rewrites the file under a lock even when nothing changes; the OAuth refresh calls this.
+  // The OAuth refresh calls this on every token refresh; reading first skips `updateContainerConfig`'s cross-process lock.
   if ((readContainerConfig(group.folder).onecliSecrets ?? []).includes(secretName)) return false;
   let added = false;
   await updateContainerConfig(group.folder, (config) => {

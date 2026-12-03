@@ -344,10 +344,8 @@ export async function routeAgentMessage(
     return;
   }
 
-  // Slash-command parity with the channel path: a peer agent can never hold
-  // admin privilege, so admin-only commands (`/clear`, `/compact`, ...) are
-  // dropped, not denied — there is no human to explain a refusal to.
-  const commandGate = await gateCommand(msg.content, null, targetAgentGroupId);
+  // Dropped, not denied: there is no human to explain a refusal to.
+  const commandGate = await gateCommand(msg.content, null, targetAgentGroupId, { fromAgent: true });
   if (commandGate.action !== 'pass') {
     log.warn('agent-route: dropping privileged slash command from a peer agent', {
       from: sourceAgentGroupId,

@@ -1930,6 +1930,36 @@ describe('rolling task-thread anchor (fleet-hardening 1.4)', () => {
     expect(await getTaskThreadAnchor(session.id, 'telegram', 'telegram:123')).toBeNull();
   });
 
+  it("hands the adapter the series' --thread-hide on every post, and nothing for a series without one", async () => {
+    await seedAgentAndChannel();
+    grantChannelDestination('ag-1', 'mg-1');
+    const seen: Record<string, unknown[]> = {};
+    for (const [series, threadHide] of [
+      ['series-hidden', '1h'],
+      ['series-default', undefined],
+    ] as const) {
+      const { session } = await resolveTaskSession('ag-1', series);
+      const inDb = new Database(inboundDbPath('ag-1', session.id));
+      inDb
+        .prepare("INSERT INTO messages_in (id, kind, timestamp, series_id, content) VALUES (?, 'task', ?, ?, ?)")
+        .run(`task-${series}`, now(), series, JSON.stringify({ prompt: 'p', ...(threadHide ? { threadHide } : {}) }));
+      inDb.close();
+      insertTaskChat('ag-1', session.id, `root-${series}`, '2026-08-10T09:00:00.000Z');
+      insertTaskChat('ag-1', session.id, `next-${series}`, '2026-08-10T10:00:00.000Z');
+      seen[series] = [];
+      setDeliveryAdapter({
+        async deliver(_ct, _pid, _tid, _kind, _content, _files, _instance, _workstream, hide) {
+          seen[series].push(hide);
+          return `plat-${series}-${seen[series].length}`;
+        },
+      });
+
+      await deliverSessionMessages(session);
+    }
+
+    expect(seen).toEqual({ 'series-hidden': ['1h', '1h'], 'series-default': [undefined, undefined] });
+  });
+
   it('a threadAnchor:false campaign keeps same-fire evidence under its fresh root', async () => {
     await seedAgentAndChannel();
     grantChannelDestination('ag-1', 'mg-1');
@@ -2395,6 +2425,22 @@ describe('keyed thread anchors (content.threadKey, migration 081)', () => {
     await deliverSessionMessages(session);
 
     expect(calls).toEqual([{ threadId: null }, { threadId: null }]);
+  });
+
+  it('a keyed post from a session bound to a thread opens the key at root, then threads under it', async () => {
+    await seedAgentAndChannel();
+    const { session } = await resolveSession('ag-1', 'mg-1', 'telegram:123:thread-1', 'per-thread');
+    insertChat('ag-1', session.id, 'out-1', { text: 'status', threadKey: 'inc-4' }, { inReplyTo: 'turn-A' });
+    const calls = recordingAdapter();
+
+    await deliverSessionMessages(session);
+    insertChat('ag-1', session.id, 'out-2', { text: 'follow-up', threadKey: 'inc-4' }, { inReplyTo: 'turn-A' });
+    await deliverSessionMessages(session);
+
+    expect(calls).toEqual([{ threadId: null }, { threadId: 'telegram:123:plat-1' }]);
+    expect(keyRows().map((r) => [r.messaging_group_id, r.thread_key, r.thread_platform_id])).toEqual([
+      ['mg-1', 'inc-4', 'plat-1'],
+    ]);
   });
 
   it('a key unused past the retention window is a new incident, and recording prunes stale keys', async () => {
@@ -3365,6 +3411,42 @@ describe('per-work-item outcome delivery', () => {
       reporting: { version: 1, purpose: 'outcome', summary, outcome: data },
     };
   }
+
+  it('logs a Codex guard hook failure record at WARN with its group and session, and no routine record', async () => {
+    const session = await prepare();
+    setDeliveryAdapter({ deliver: vi.fn() });
+    const warn = vi.spyOn(log, 'warn');
+    try {
+      insertOutboundKind('ag-1', session.id, 'routine', 'work_log', 'telegram', 'telegram:123', {
+        text: 'Checking again',
+      });
+      insertOutboundKind('ag-1', session.id, 'hook-failed', 'work_log', 'telegram', 'telegram:123', {
+        text: '[codex-hook] PreToolUse failed closed at module load on apply_patch',
+        hookFailure: {
+          stage: 'module load',
+          detail: 'Error: module did not load',
+          tool: 'apply_patch',
+          decision: 'deny',
+        },
+      });
+      await deliverSessionMessages(session);
+      expect(warn.mock.calls).toEqual([
+        [
+          'Codex guard hook failed',
+          {
+            agentGroupId: 'ag-1',
+            sessionId: session.id,
+            stage: 'module load',
+            detail: 'Error: module did not load',
+            tool: 'apply_patch',
+            decision: 'deny',
+          },
+        ],
+      ]);
+    } finally {
+      warn.mockRestore();
+    }
+  });
 
   it('retains routine records without platform calls and preserves legacy human replies and native questions', async () => {
     const session = await prepare();

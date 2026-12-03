@@ -12,6 +12,9 @@ useless. S3's default SSE-S3 applies. Read access is the control (below).
 `/etc/nanoclaw-backup/config.json` lists `sources` (files or directories) and `exclude` globs
 over absolute paths (`**` crosses `/`, `*` and `?` do not). Beyond those globs, every run:
 
+- leaves out `data/agy-login/`, the agy login and every session's copy of it, by configured path and, while the data directory keeps the name `data`, by real path
+  (`ALWAYS_EXCLUDE` in `scripts/host-backup.ts`): a restored install logs agy in again ([agy-login.md](agy-login.md)).
+
 - skips any directory below a source that is a git clone, worktree or bare repository with a
   remote. A source root that is itself a clone keeps its files but not its `.git`, so a clone
   that also holds untracked data (a workgroup pool, say) goes in as its own source. The check passes
@@ -24,10 +27,14 @@ over absolute paths (`**` crosses `/`, `*` and `?` do not). Beyond those globs, 
   owner's uid, and never uploads `-journal`/`-wal`/`-shm` sidecars. The copy is stored in
   rollback-journal mode; a writer that wants WAL sets it again on open. Running as the owner
   means SQLite can never leave a root-owned sidecar next to a live database. The copy goes
-  in steps of 1,024 pages, because a reader in a rollback-journal database blocks writers, and
-  the host writes `archive.db` synchronously on its event loop. A commit between steps
-  restarts the copy. A database kept busy for 10 minutes fails the run rather than stalling
-  the host. A copy that comes back empty (the source stayed locked) is a failure, not a backup;
+  in steps of 1,024 pages. A WAL database is copied inside one read transaction, so commits
+  never restart it; they only keep its WAL from being reset until the copy ends. Commits and passive
+  checkpoints go on meanwhile, but a blocking checkpoint (`wal_checkpoint` FULL, RESTART or TRUNCATE)
+  run then can hold the writer lock until the copy ends, so a writer can wait that long or get
+  `SQLITE_BUSY`. A rollback-journal
+  database is never held across steps, because its reader blocks writers and the host writes
+  `archive.db` synchronously on its event loop, so there a commit between steps restarts the
+  copy. A copy not finished in 10 minutes fails the run rather than stalling the host. A copy that comes back empty (the source stayed locked) is a failure, not a backup;
 - records symlinks (target only) and restores them; sockets and FIFOs are ignored;
 - runs `commands` (e.g. a database dump) and backs up each one's stdout as
   `<stateDir>/generated/<name>`;
@@ -60,7 +67,8 @@ A dry run prints the scan size without uploading:
 The host's key can only `PutObject`, so each run diffs against a local state file
 (`<stateDir>/state.db`, a SQLite table: size, mtime, inode, mode, owner, sha256 last uploaded) and uploads
 only what changed. A path that disappears gets an empty object on top, so its last content
-becomes a noncurrent version. Before each upload, the paths in it are marked dirty in the
+becomes a noncurrent version. Tombstones go up in batches, so a run cut short keeps the ones it
+finished. Before each upload, the paths in it are marked dirty in the
 state file. Only a successful upload clears the mark, and a dirty path is always uploaded
 again. A partly failed batch therefore cannot leave a manifest that points at a version the
 bucket no longer treats as current.
@@ -93,7 +101,8 @@ remove one.
 
 1. `/etc/nanoclaw-backup/` (root 0700) holds:
    - `config.json`: `bucket`, `region`, `stateDir` (e.g. `/var/lib/nanoclaw-backup`),
-     `sources`, `exclude`, optional `commands` and `batchBytes` (default 8 GiB staged per upload);
+     `sources`, `exclude`, optional `commands`, `batchBytes` (default 8 GiB staged per upload)
+     and `batchFiles` (tombstones per upload, a positive integer, default 50,000);
    - `aws-credentials` (0600): a `[default]` profile holding the writer key;
    - `aws-config`: `[default]` with `region`, plus an `s3 =` block that bounds the upload, e.g.
      `max_concurrent_requests = 4` and `max_bandwidth = 25MB/s`.

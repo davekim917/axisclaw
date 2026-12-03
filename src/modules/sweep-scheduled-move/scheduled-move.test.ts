@@ -111,8 +111,7 @@ vi.mock('../../container-runner.js', async (importOriginal) => {
   return {
     ...real,
     isContainerRunning: () => false,
-    // `containerOwnsOutbound` moved from host-sweep.ts into container-runner.ts
-    // (mailbox PR 4 round 8 — thread-close's finalizer is its second caller).
+    // `containerOwnsOutbound` moved from host-sweep.ts into container-runner.ts.
     // Composed from the MOCKED checks: spreading `...real` alone leaves the
     // real predicate reading live module state, so every guard in this suite's
     // duty graph would silently bypass this mock. Same composition
@@ -139,11 +138,6 @@ vi.mock('../../session-manager.js', async (importOriginal) => {
 vi.mock('../../modules/scheduling/host-script.js', async (importOriginal) => ({
   ...(await importOriginal<typeof import('../../modules/scheduling/host-script.js')>()),
   runHostGatedTaskScripts: async () => undefined,
-}));
-vi.mock('../../dashboard/thread-close.js', async (importOriginal) => ({
-  ...(await importOriginal<typeof import('../../dashboard/thread-close.js')>()),
-  advanceThreadClosures: () => undefined,
-  syncDoneProposalMirror: () => undefined,
 }));
 vi.mock('../orchestrator-dispatch/reconciler.js', async (importOriginal) => ({
   ...(await importOriginal<typeof import('../orchestrator-dispatch/reconciler.js')>()),
@@ -202,13 +196,9 @@ vi.mock('../approvals/index.js', async (importOriginal) => ({
   ...(await importOriginal<typeof import('../approvals/index.js')>()),
   sweepAwaitingReasonRejects: async () => undefined,
 }));
-vi.mock('../../dashboard/session-title-sweep.js', async (importOriginal) => ({
-  ...(await importOriginal<typeof import('../../dashboard/session-title-sweep.js')>()),
+vi.mock('../sweep-central/session-title-sweep.js', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('../sweep-central/session-title-sweep.js')>()),
   runSessionTitleSweep: async () => undefined,
-}));
-vi.mock('../../dashboard/db/dashboard-tokens.js', async (importOriginal) => ({
-  ...(await importOriginal<typeof import('../../dashboard/db/dashboard-tokens.js')>()),
-  pruneDashboardTokens: () => undefined,
 }));
 vi.mock('../../container-config.js', async (importOriginal) => {
   const real = await importOriginal<typeof import('../../container-config.js')>();

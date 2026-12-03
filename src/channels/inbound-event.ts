@@ -30,7 +30,7 @@ export function adapterInboundEvent(
       isMention: message.isMention,
       isGroup: message.isGroup,
       // Trust-bearing only for genuine platform ingress; see adapter.ts InboundEvent.message.nativeId.
-      nativeId: adapter.channelType === 'cli' ? undefined : message.id,
+      nativeId: adapter.channelType === 'cli' || message.synthetic ? undefined : message.id,
     },
   };
 }

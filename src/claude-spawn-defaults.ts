@@ -25,6 +25,8 @@ export const CLAUDE_MAX_SUBAGENT_SPAWN_DEPTH = '2';
 export const CLAUDE_MAX_CONCURRENT_SUBAGENTS = '5';
 /** The CLI defaults everything outside the main conversation (subagents, workflows, helpers) to a 5-minute cache. */
 export const CLAUDE_SUBAGENT_PROMPT_CACHE_TTL = '1h';
+/** Claude Code enables fork subagents in headless/SDK sessions by default; every container receives this opt-out. */
+export const CLAUDE_FORK_SUBAGENT_OPT_OUT = 'CLAUDE_CODE_FORK_SUBAGENT=0';
 
 export interface ClaudeSpawnDefaults {
   /** Resolved concrete id for NANOCLAW_CLAUDE_MODEL; never lands in ANTHROPIC_DEFAULT_OPUS_MODEL. */
@@ -133,7 +135,9 @@ export function claudeSpawnEnv(
     `CLAUDE_CODE_SUBAGENT_PROMPT_CACHE_TTL=${CLAUDE_SUBAGENT_PROMPT_CACHE_TTL}`,
     // Claude Code enables fork subagents in SDK sessions by default, and a fork inherits the parent's whole context.
     '-e',
-    'CLAUDE_CODE_FORK_SUBAGENT=0',
+    CLAUDE_FORK_SUBAGENT_OPT_OUT,
+    '-e',
+    'CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1',
   );
   return env;
 }

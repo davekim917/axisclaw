@@ -9,7 +9,6 @@ export {
   cancelTask,
   pauseTask,
   // Fork-only semantics (routing columns, inert inserts, recall invalidation).
-  cancelSeriesWithStrandClear,
   getCompletedRecurring,
   insertRecurrence,
   insertTaskRow,

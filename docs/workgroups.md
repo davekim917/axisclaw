@@ -208,19 +208,9 @@ The per-agent projection (built by the host at every container spawn) widens **o
 | `tasks`                    | No (filtered by `parent_agent_group_id` — schema column name; refers to the orchestrating agent) | Dispatch ownership is per-agent                                          |
 | `agent_group_capabilities` | No (agent-scoped)                                                                                | Orchestrator role is per-agent — pooling would silently widen capability |
 
+The archive projection is one file per agent group, `data/archive-projections/<agent-group-id>/archive.db`. Its directory is bound read-only at `/opt/nanoclaw/archive` in every session of that group, and the session's `/workspace/archive.db` is a link to the file there. Each spawn brings it current: new rows are appended in place, so running sessions of the group see them, and any other change rebuilds it into a new file renamed over the old one, which a running session's next search reopens. Because containers see the directory, they also see the projection's rollback journal: a host killed mid-commit leaves their reads failing rather than returning half-written rows, until the host rolls the journal back at boot or at the group's next spawn. Two siblings in one workgroup hold the same rows in two files, each labelled with its own agent group.
+
 The structural test at `tests/structural/projection-chokepoint.test.ts` enforces this invariant: any future MCP tool query against `messages_archive` must go through the projection's chokepoint, and the agent-scoped tables retain their in-container `WHERE agent_group_id = ?` filters.
-
-### Attention sources pool too — and so do the items they produce
-
-`workgroups.attention_sources` (migration 057) is declared on the **workgroup** row, and the files it points at live under `groups/<workgroup>/<root>`. Both sides of that are workgroup data by the same rule as the shared files around them, so the items read out of it pool as well.
-
-| Table / source                 | Pool to workgroup?                       | Why                                                             |
-| ------------------------------ | ---------------------------------------- | --------------------------------------------------------------- |
-| `workgroups.attention_sources` | **Yes** — the column is on the workgroup | The declared root is a directory in the shared workgroup folder |
-
-The consequence is worth stating outright, because it is coarser than every other row on the Observatory's thread endpoint: **a caller entitled to any ONE agent group in a workgroup sees every attention item that workgroup declares.** An attention item is ownerless by construction — that is what makes it an attention item — so it carries no `agent_group_id` to filter on, and there is nothing finer to gate against without inventing an owner.
-
-The reader that enforces the other half of this boundary is `readReleaseBoardSource` (`src/dashboard/api/board-attention.ts`): the declared `root` is resolved through symlinks and checked to still be inside `groups/<workgroup>/` before anything is read, because that directory is bind-mounted read-write into the workgroup's own containers. Pooling **within** a workgroup is the design; reading **across** two of them is not.
 
 ---
 
@@ -261,6 +251,17 @@ default) makes a standard linked worktree of the canonical, as before. `clone`
 has the host build an independent clone (`repository_checkout`): it hardlinks
 the canonical's objects, is built in a staging dir beside `worktrees/` that no
 container mounts, and appears with one rename only once fully initialized.
+Automatic gc is off in the clone from its first command, or the staging fetch
+can repack the canonical's linked packs into packs the clone owns once the packs
+gc counts number over `gc.autoPackLimit`. Git never hardlinks from a shallow canonical, so a clone of
+one copies its objects, and the checkout logs a WARN saying so. A shallow clone
+is never published or adopted as a canonical. Sharing relies on hardlinks, so
+canonical packs must never be rewritten. Each refresh of a canonical runs a
+best-effort check, logging a WARN when it is shallow, has object alternates,
+allows automatic gc or maintenance in `.git/config` (includes are not read), or
+lost packs since the last record it stored, and an INFO once the problems clear.
+A failed record write can make it miss or repeat a pack-loss warning, and a
+canonical the refresh duty cannot use is not checked.
 With `NANOCLAW_DEPENDENCY_CACHE=apply`, each package dir whose lockfile has a
 verified cache entry holding every package npm would install on this platform
 gets a shared read-only `node_modules` farm; any other gets none, and `npm ci`
@@ -466,6 +467,57 @@ ncl groups config set-approvals-channel --workgroup <workgroup-id> --clear
 the same team (`approvalsChannelFor`, `src/modules/approvals/approvals-channel.ts`); any other platform keeps the DM
 copy, since one bot there can span tenants. The setting is the `approvals_channel` column
 on the `workgroups` row and takes effect for the next card.
+
+### Local-agents status channel
+
+A workgroup can reserve one private Slack channel as the read-only status channel for its local agent sessions
+(Claude Code and Codex sessions working on the host). A reserved channel is never a room an agent works in: no message
+posted there routes, reaches an interceptor or starts a session, and no wiring can be created for it, by auto-wire,
+a registration approval, the CLI or Slack attach. A mention there is recorded in `unregistered_senders` with reason
+`read_only_channel`.
+
+```bash
+ncl local-agents channel set --workgroup <workgroup-id> --channel slack:<channel-id> --poster <approved-run-agent>
+ncl local-agents channel live --workgroup <workgroup-id> [--off]
+ncl local-agents channel clear --workgroup <workgroup-id>
+```
+
+Invite only the poster before `set`, and keep every agent bot out until it succeeds. `set` asks Slack, as the poster,
+whose team it is in and what the channel is, and refuses a public or archived channel or a poster outside the team of
+the workgroup's Slack bots. It then refuses, in one central transaction, a channel already reserved, a second channel
+for the workgroup, a channel an agent is wired to on any bot instance, and one with a pending registration card. A new
+reservation starts in dry-run; `live` switches that off. `clear` releases the channel, which then routes like any
+other. The setting is the `local_agent_channels` table (`src/local-agent-channels.ts`).
+
+A local session posts only once its claim is bound. `ncl local-agents bind --claim <claim-id> --scope workgroup:<id>[/<project>]
+--workgroup <id> --label <name>` posts an approval card to an owner or global admin. Only a click on that card by an
+owner or global admin creates the binding: `ncl approvals approve|reject` refuses it. Another session claiming the
+same scope later has another claim id and posts nothing. `ncl local-agents unbind --claim <claim-id>` stops it.
+
+Events arrive through `ncl local-agents event --stdin-json`
+(`{claim_id, scope, kind: start|status|milestone|done, status?, milestone_kind?, links?, worker?}`, with `claimId`
+and `milestoneKind` taken for agent-anderton's emitter); any other field is refused. Each session gets one root post, edited in place: `Local session · <label>[ / <worker>] · working | idle |
+waiting on its dev | done · since <time>`. A worker's name is the one its Anderton's spawn record under that claim
+gives it (`LOCAL_AGENT_WORKER_RECORDS_DIR`, agent-anderton's `anderton/workers`); any other name shows as `worker`.
+A wait shows only once it has lasted two minutes, and a root is edited at most once a minute. Thread posts are fixed
+labels (`Result`, `Question for its dev`, `Blocked`, `Done`) with PR and issue links rebuilt from the workgroup's
+own repository origin pins; every other link, and any text a session wrote, is dropped.
+
+Before every write, the poster asks Slack whether the channel is the same private, unarchived one, with exactly the members `ncl local-agents channel audience --workgroup <id>
+--users <U…,U…>` set, when one is set, then reads the reservation and binding again and calls the write with nothing
+awaited in between. A changed reservation stops that pass. A failed check, or a write Slack
+refuses, posts nothing and DMs the owner, naming a known Slack error code or "unknown error"; an undelivered alert is
+tried again. A 429 holds the channel for Slack's `Retry-After`. Each thread post is marked as being sent just before its write; one Slack never answered, or one still marked after a
+restart, is settled unknown, never sent again, and counts against the cap.
+A root post Slack never answered may be in the channel, so that session holds until `ncl local-agents thread reset
+--thread <id>` (the alert names the opaque thread id, and is retried until the owner gets it); no later event
+releases it. Check the channel first: the next pass posts a new root. At most 30
+thread posts an hour go to a channel. The poster's token is used only for `auth.test`, `conversations.info`,
+`conversations.members`, `chat.postMessage` and `chat.update` (`src/local-agent-poster.ts`).
+
+While the channel is in dry-run, the poster logs what it would post and calls nothing. Every post carries the mode it
+was queued in: a line queued in dry-run is never posted live, and nothing logged in dry-run counts against the live
+channel's dedupe or cap.
 
 ---
 

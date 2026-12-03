@@ -217,6 +217,11 @@ export async function readThreadMessages(
   thread: ThreadToRead,
   people: AvatarCache = personAvatars,
 ): Promise<{ messages: ShownMessage[]; avatars?: Record<string, string> }> {
+  return withAvatars(await threadAsShown(thread), people);
+}
+
+/** The thread's messages as the app shows them, oldest first, without pictures. */
+export async function threadAsShown(thread: ThreadToRead): Promise<Array<ShownMessage & { who: Speaker }>> {
   const { platformId, threadId } = thread;
   // A thread id that is the platform id names the top level, where delivery archives an agent's posts with no thread.
   const shapes = threadId === platformId ? [threadId, null] : [threadId];
@@ -238,5 +243,5 @@ export async function readThreadMessages(
     thread,
     reads.flatMap((read) => read.rows),
   );
-  return withAvatars(shownMessages(platformId, threadId, reads, new Set(bots.values()), names), people);
+  return shownMessages(platformId, threadId, reads, new Set(bots.values()), names);
 }

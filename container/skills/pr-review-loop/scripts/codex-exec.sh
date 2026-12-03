@@ -3,8 +3,14 @@
 # usage limit.
 #
 #   codex-exec.sh [--prompt-file <file>|-] [--] <codex exec arguments…>
-#   codex-exec.sh --start-home [--] [app-server arguments…]
+#   codex-exec.sh --start-home [--same-store] [--for-thread <thread-id>] [--] [codex arguments…]
+#   codex-exec.sh --record-thread <thread-id>
 #   codex-exec.sh --check-fallback [--] [codex exec arguments…]
+#   codex-exec.sh --mark-limited <CODEX_HOME> [--message <usage-limit text>]
+#   codex-exec.sh --move-thread <thread-id> [--message <usage-limit text>] [--] [codex arguments…]
+#   codex-exec.sh --wait-released <thread-id>
+#   codex-exec.sh --locate-thread <thread-id>
+#   codex-exec.sh --is-limited
 #   codex-exec.sh --real-bin
 #   codex-exec.sh --ensure-home
 #
@@ -20,23 +26,78 @@
 # --start-home prints the CODEX_HOME a long-lived codex (app-server) should start
 # on: the current account, unless a codex-exec run found it at its usage limit
 # and that mark has not expired, and a fallback passes the hook check below. Nothing runs
-# codex exec in that mode.
+# codex exec in that mode. When another account shares the current one's
+# sessions/, only such an account is named, so the session can move back; with
+# --same-store (a TUI, a resume) that holds always. --for-thread <id> runs the
+# hook check in the thread's saved directory (staying put when that cannot be
+# read) and records the home for --move-thread; --record-thread records
+# $CODEX_HOME (else ~/.codex) for it.
+# A home sharing the current one's sessions/ counts only when its
+# archived_sessions/, thread-writer-locks/, hooks/, hooks.json and rules/
+# resolve to the same places and its sqlite_home is the same directory; one
+# that does not is refused by name.
 #
 # --check-fallback prints the account a usage limit would move to and exits 0,
 # or names each refused account and the hooks it would skip and exits 3 (1 when
 # no fallback has an auth.json). Nothing runs codex exec in that mode either.
 #
+# --mark-limited records that a home hit its usage limit, for a long-lived codex
+# that found it outside codex exec (a daemon turn): the mark lasts as a codex exec
+# run's does, read from --message when it holds codex's usage-limit text.
+#
+# --move-thread marks the account the thread last ran on limited ($CODEX_HOME,
+# else the home it last opened on through this script or the shim, else ~/.codex
+# while it is unmarked; exit 2 when it is marked) and prints the next account whose
+# sessions/ is the same directory, for `codex resume <thread-id>` under it. On
+# the host that pair is ~/.codex and ~/.codex-host-secondary, whose sessions/,
+# archived_sessions/ and thread-writer-locks/ link to ~/.codex's and whose
+# sqlite_home is ~/.codex: a rollout holds the conversation and no account
+# binding, so nothing is copied, and codex's own writer lock refuses a second
+# process on one thread. The next account is the
+# first fallback not marked limited that passes the hook check below, run in the
+# thread's own directory with the codex arguments after -- (the ones the resume
+# will use). Exit 4, marking nothing, when no rollout of the thread exists, 5
+# while a codex holds its writer lock, else as --check-fallback does when no
+# account qualifies.
+#
+# --wait-released only checks the writer lock. CODEX_MOVE_WAIT_SECONDS sets
+# the timeout in seconds (default 180); exit 5 if the lock is still held.
+#
+# --is-limited exits 0 while $CODEX_HOME (else ~/.codex) holds an unexpired
+# usage-limit mark, else 1.
+#
+# --locate-thread prints the home whose managed daemon has the thread open, of
+# the homes sharing the current one's sessions/. Exit 4 when no rollout of the
+# thread exists, 7 when no such daemon has it open.
+#
 # Accounts: the current one is $CODEX_HOME, else ~/.codex. The rerun uses the
-# first of ~/.codex-fallback-<n> (a container's staged fallbacks, in order) or
-# ~/.codex-secondary that holds an auth.json and under which codex's hooks/list
-# reports every hook it dispatches under the current home. Hook trust is keyed on
+# first of ~/.codex-fallback-<n> (a container's staged fallbacks, in order),
+# ~/.codex-host-secondary or ~/.codex-secondary (and from either, ~/.codex), on
+# an account other than the current one, that holds an auth.json and under which
+# codex's hooks/list
+# reports every hook it dispatches under the current home. An account is its
+# auth.json: homes whose auth.json resolves to one file are one account, and share
+# a usage-limit mark. Hook trust is keyed on
 # each home's own hooks.json path, and a container stages a fallback as a bare
 # credential, so a home can hold the same files and still run without the
 # guards. When the only gap is a hook whose handler the fallback holds byte for
 # byte but has not trusted, the fallback is trusted for it first (codex-hook-set.mjs
 # --sync, through codex's own config write) and the run says so: that trusts
-# nothing the current home does not already run. Pass -m explicitly: a fallback
-# may carry no config.toml.
+# nothing the current home does not already run.
+#
+# Model: codex has no family aliases and rejects one, so a family word given to
+# -m (`-m sol`, `-msol`, `-m=sol`, `--model sol`, `--model=sol`) becomes the
+# fleet's current id of that family: NANOCLAW_CODEX_MODEL_ALIASES in a container,
+# else CODEX_FAMILY_DEFAULTS read from this checkout's src/flag-parser.ts. A run
+# with no -m/--model gets `-m <sol id>`, so a fallback account with no
+# `model =` line runs the same model as the first. -m outranks a model set
+# through -c, --profile or a config file, so name a different model with -m.
+# When the map cannot be read, a family word refuses the run (exit 2); a word the
+# map does not name goes to codex unchanged, for the provider to accept or reject.
+# --help, --version and --oss (a local provider's own model names) skip all of
+# this. The id passed with -m is printed to stderr as `codex-exec: model=<id>`
+# before codex starts; `exec review` reviews on a configured review_model
+# instead, so a review receipt reads codex's own output.
 #
 # A container that defers Codex plugin registration to the first codex call sets
 # NANOCLAW_CODEX_REGISTER and leaves CODEX_HOME at a nonexistent sentinel. Every
@@ -59,6 +120,15 @@ start_home_only=0
 check_fallback_only=0
 real_bin_only=0
 ensure_home_only=0
+is_limited_only=0
+mark_home=""
+move_thread=""
+wait_thread=""
+locate_thread=""
+for_thread=""
+record_thread=""
+same_store=0
+limit_message=""
 while [ $# -gt 0 ]; do
   case "$1" in
     --prompt-file)
@@ -66,6 +136,20 @@ while [ $# -gt 0 ]; do
       prompt_file="$2"; shift 2 ;;
     --start-home) start_home_only=1; shift ;;
     --check-fallback) check_fallback_only=1; shift ;;
+    --mark-limited | --move-thread | --wait-released | --locate-thread | --for-thread | --record-thread | --message)
+      [ $# -ge 2 ] && [ -n "$2" ] || { echo "codex-exec: $1 needs a value" >&2; exit 2; }
+      case "$1" in
+        --mark-limited) mark_home="$2" ;;
+        --move-thread) move_thread="$2" ;;
+        --wait-released) wait_thread="$2" ;;
+        --locate-thread) locate_thread="$2" ;;
+        --for-thread) for_thread="$2" ;;
+        --record-thread) record_thread="$2" ;;
+        --message) limit_message="$2" ;;
+      esac
+      shift 2 ;;
+    --is-limited) is_limited_only=1; shift ;;
+    --same-store) same_store=1; shift ;;
     --real-bin) real_bin_only=1; shift ;;
     --ensure-home) ensure_home_only=1; shift ;;
     --) shift; break ;;
@@ -121,46 +205,44 @@ fi
 
 # codex prints a failed turn as `ERROR: <message>` on stderr and exits 1; the
 # prompt is echoed to stderr too, so only an ERROR line counts. Under --json the
-# failure is a `turn.failed` event on stdout instead, whose only text is the
-# error. Every usage-limit sentence in the codex CLI starts "You've hit your
-# usage limit".
-usage_limited() {
-  sed $'s/\x1b\\[[0-9;]*m//g' "$work/err" | grep -q -E '^ERROR: .*hit your usage limit' ||
-    grep -q -E '^\{"type":"turn\.failed",.*hit your usage limit' "$work/out"
-}
-
-# A mark lasts until the usage-limit message's "try again at" time, at most a
-# week, else an hour: the same rule as the host's Codex account marks.
-mark_dir="${XDG_STATE_HOME:-$HOME/.local/state}/codex-exec/exhausted"
-mark_file() {
-  local real
-  real=$(readlink -f "$1") || real="$1"
-  printf '%s/%s\n' "$mark_dir" "$(printf '%s' "$real" | tr '/' '%')"
-}
-# Only the failure itself: the last `ERROR:` usage-limit line, or a turn.failed
-# event's message. A prompt quoting an older limit message is echoed earlier.
-limit_reset_epoch() {
+# failure is a `turn.failed` event on stdout instead. Every usage-limit sentence
+# in the codex CLI starts "You've hit your usage limit", so only a message that
+# starts so counts, never a tool's output that merely contains the words; where
+# the failure carries codex's structured error kind, that kind decides.
+# limit.cjs match|reset <err> <out>: match exits 0 on a usage-limit failure;
+# reset prints the epoch its "try again at" names, or exits 1.
+limit_js() {
   local js
-  js=$(command -v node || command -v bun) || return 1
-  [ -f "$work/reset.cjs" ] || cat >"$work/reset.cjs" <<'JS'
+  js=$(command -v node || command -v bun) || return 2
+  [ -f "$work/limit.cjs" ] || cat >"$work/limit.cjs" <<'JS'
 const fs = require('fs');
-const [errFile, outFile] = process.argv.slice(2);
+const [mode, errFile, outFile] = process.argv.slice(2);
 const strip = (s) => s.replace(/\x1b\[[0-9;]*m/g, '');
-const errors = strip(fs.readFileSync(errFile, 'utf8'))
+const LIMIT = /^You['\u{2019}]ve hit your usage limit/u;
+const kindOf = (error) => {
+  for (const [key, value] of Object.entries(error ?? {})) {
+    if (/^codex_?error_?info$/i.test(key)) return value;
+  }
+  return undefined;
+};
+const lines = fs.readFileSync(outFile, 'utf8').split('\n');
+const failures = lines.flatMap((l) => {
+  if (!l.startsWith('{"type":"turn.failed"')) return [];
+  try { return [JSON.parse(l).error ?? {}]; } catch { return []; }
+});
+const structured = failures.filter((error) => kindOf(error) !== undefined && kindOf(error) !== null);
+const errors = structured.length ? [] : strip(fs.readFileSync(errFile, 'utf8'))
   .split('\n')
-  .filter((l) => /^ERROR: .*hit your usage limit/.test(l));
-const failed = fs
-  .readFileSync(outFile, 'utf8')
-  .split('\n')
-  .flatMap((l) => {
-    if (!l.startsWith('{"type":"turn.failed"')) return [];
-    try {
-      const msg = JSON.parse(l).error?.message;
-      return typeof msg === 'string' && msg.includes('hit your usage limit') ? [msg] : [];
-    } catch {
-      return [];
-    }
-  });
+  .flatMap((l) => (l.startsWith('ERROR: ') && LIMIT.test(l.slice(7)) ? [l.slice(7)] : []));
+// A structured kind, where codex gives one, decides alone; else codex's own words.
+const failed = (structured.length ? structured : failures).flatMap((error) => {
+  const kind = kindOf(error);
+  if (kind !== undefined && kind !== null) {
+    return typeof kind === 'string' && /^usage_?limit_?exceeded$/i.test(kind) ? [String(error.message ?? '')] : [];
+  }
+  return typeof error.message === 'string' && LIMIT.test(error.message) ? [error.message] : [];
+});
+if (mode === 'match') process.exit(errors.length + failed.length ? 0 : 1);
 const text = failed.at(-1) ?? errors.at(-1) ?? '';
 // codex prints local time, with the date only when the reset falls on a later day.
 const dated = /try again at ([A-Za-z]{3,9}\.? \d{1,2}(?:st|nd|rd|th)?,? \d{4},? \d{1,2}:\d{2}(?::\d{2})? ?(?:AM|PM)?)/i.exec(text);
@@ -178,12 +260,75 @@ const now = Date.now();
 if (!Number.isFinite(at) || at <= now) process.exit(1);
 console.log(Math.floor(Math.min(at, now + 7 * 24 * 60 * 60 * 1000) / 1000));
 JS
-  "$js" "$work/reset.cjs" "$work/err" "$work/out"
+  "$js" "$work/limit.cjs" "$1" "$work/err" "$work/out"
+}
+usage_limited() {
+  limit_js match
+  case $? in
+    0) return 0 ;;
+    1) return 1 ;;
+  esac
+  # Without node or bun: a --json failure decides from stdout alone.
+  if grep -q '^{"type":"turn\.failed"' "$work/out"; then
+    grep -q -E '^\{"type":"turn\.failed","error":\{"message":"You.ve hit your usage limit' "$work/out"
+    return
+  fi
+  sed $'s/\x1b\\[[0-9;]*m//g' "$work/err" | grep -q -E "^ERROR: You've hit your usage limit"
+}
+
+# A mark lasts until the usage-limit message's "try again at" time, at most a
+# week, else an hour: the same rule as the host's Codex account marks.
+account_of() {
+  readlink -f "$1/auth.json" 2>/dev/null || readlink -f "$1" 2>/dev/null || printf '%s\n' "$1"
+}
+store_of() {
+  readlink -f "$1/sessions" 2>/dev/null || printf '%s\n' "$1/sessions"
+}
+# Where codex keeps a home's SQLite DBs: $CODEX_SQLITE_HOME, else config.toml's
+# top-level sqlite_home, else the home.
+sqlite_home_of() {
+  local configured=""
+  if [ -n "${CODEX_SQLITE_HOME:-}" ]; then
+    configured=$CODEX_SQLITE_HOME
+  elif [ -f "$1/config.toml" ] && sed -n '/^\[/q; p' "$1/config.toml" | grep -q -E '^[[:space:]]*sqlite_home[[:space:]]*='; then
+    configured=$(sed -n '/^\[/q; p' "$1/config.toml" | sed -n -E "s/^[[:space:]]*sqlite_home[[:space:]]*=[[:space:]]*(\"([^\"\\\\]*)\"|'([^']*)')[[:space:]]*(#.*)?$/\\2\\3/p" | head -1)
+    # A value this cannot read never matches another home's.
+    [ -n "$configured" ] || { printf 'unreadable:%s\n' "$1"; return 0; }
+    case $configured in \~/*) configured="$HOME/${configured#\~/}" ;; esac
+  fi
+  readlink -f "${configured:-$1}" 2>/dev/null || printf '%s\n' "${configured:-$1}"
+}
+# Two homes on one sessions/ are one home with two accounts only when codex also
+# shares what keeps a thread single-writer and consistent (its writer locks, its
+# thread index) and what guards it (hooks, rules); anything else lets two writers
+# append to one rollout. Names the first entry that differs.
+shared_home_gap() {
+  local entry
+  for entry in archived_sessions thread-writer-locks hooks hooks.json rules; do
+    [ "$(readlink -f "$1/$entry" 2>/dev/null || echo "$1/$entry")" = "$(readlink -f "$2/$entry" 2>/dev/null || echo "$2/$entry")" ] ||
+      { printf '%s\n' "$entry"; return 0; }
+  done
+  [ "$(sqlite_home_of "$1")" = "$(sqlite_home_of "$2")" ] || { echo "config.toml sqlite_home"; return 0; }
+  return 1
+}
+mark_dir="${XDG_STATE_HOME:-$HOME/.local/state}/codex-exec/exhausted"
+mark_file() {
+  local real
+  real=$(account_of "$1")
+  printf '%s/%s\n' "$mark_dir" "$(printf '%s' "$real" | tr '/' '%')"
+}
+# Only the failure itself, as usage_limited reads it: a prompt quoting an older
+# limit message is echoed earlier, and never as codex's own ERROR line.
+limit_reset_epoch() {
+  limit_js reset
 }
 mark_exhausted() {
-  local file until
+  local file until was
   file=$(mark_file "$1")
   until=$(limit_reset_epoch 2>/dev/null) || until=$(($(date +%s) + 3600))
+  # A mark only grows: a later limit with no reset time keeps the known one.
+  was=$(cat "$file" 2>/dev/null) || was=0
+  [[ "$was" =~ ^[0-9]+$ ]] && [ "$was" -gt "$until" ] && return 0
   mkdir -p "$mark_dir" 2>/dev/null && echo "$until" >"$file.$$" 2>/dev/null && mv -f "$file.$$" "$file"
   return 0
 }
@@ -204,20 +349,35 @@ trap 'forward_signal TERM 143' TERM
 trap 'forward_signal INT 130' INT
 trap 'forward_signal HUP 129' HUP
 
+# codex's stderr goes to a file, not a pipe: its npm launcher leaves the stderr
+# it hands the native binary O_NONBLOCK once Node has written to it (as
+# NODE_USE_ENV_PROXY's startup warning does), and the binary panics (exit 101)
+# on the EAGAIN a pipe whose reader falls behind returns. tee, not tail, writes
+# to our own stderr, which may be non-blocking too: GNU tee 9.4 waits for it to
+# drain where tail gives up. A tail with no --pid (BSD, macOS) cannot follow,
+# so there the file is printed once codex exits. Each attempt writes new files,
+# so a process the first one left behind cannot write into the rerun's.
+follow=0
+tail --pid=$$ -n 0 /dev/null >/dev/null 2>&1 && follow=1
 attempt() {
-  local home="$1" stdin_src=/dev/null rc tee_pid
+  local home="$1" stdin_src=/dev/null rc relay=""
   shift
   [ -n "$prompt_file" ] && stdin_src="$prompt_file"
-  rm -f "$work/err.pipe" && mkfifo "$work/err.pipe" || return 1
-  tee "$work/err" <"$work/err.pipe" >&2 &
-  tee_pid=$!
-  # The FIFO opens first, so a failing redirect after it still releases tee.
-  CODEX_HOME="$home" "$codex_bin" exec "$@" 2>"$work/err.pipe" <"$stdin_src" >"$work/out" &
+  rm -f "$work/err" "$work/out" && : >"$work/err" || return 1
+  CODEX_HOME="$home" "$codex_bin" exec "$@" 2>"$work/err" <"$stdin_src" >"$work/out" &
   child=$!
+  if [ "$follow" -eq 1 ]; then
+    tail -n +1 -s 0.2 -f --pid="$child" "$work/err" | tee >&2 &
+    relay=$!
+  fi
   wait "$child"
   rc=$?
   child=""
-  wait "$tee_pid"
+  if [ -z "$relay" ]; then
+    tee <"$work/err" >&2 &
+    relay=$!
+  fi
+  wait "$relay"
   return "$rc"
 }
 
@@ -267,9 +427,143 @@ scan_args() {
     esac
   done
 }
-scan_args "$@"
+script_dir=$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")" && pwd)
+script_root=$(cd "$script_dir/../../../.." && pwd)
+family_js='
+const fs = require("fs");
+const { pathToFileURL } = require("url");
+const word = process.env.CODEX_EXEC_FAMILY.toLowerCase();
+const source = process.env.CODEX_EXEC_FAMILY_SOURCE;
+const load = async () => {
+  const env = process.env.NANOCLAW_CODEX_MODEL_ALIASES;
+  if (env) return [JSON.parse(env), "NANOCLAW_CODEX_MODEL_ALIASES"];
+  if (!fs.existsSync(source)) throw new Error("NANOCLAW_CODEX_MODEL_ALIASES is unset and " + source + " does not exist");
+  return [(await import(pathToFileURL(source).href)).CODEX_FAMILY_DEFAULTS, source];
+};
+load().then(([map, from]) => {
+  if (!map || typeof map !== "object" || Array.isArray(map)) throw new Error(from + " holds no Codex family map");
+  if (!Object.hasOwn(map, word)) {
+    if (process.env.CODEX_EXEC_FAMILY_REQUIRED) throw new Error(from + " names no model for \"" + word + "\"");
+    return console.log("model-id:" + process.env.CODEX_EXEC_FAMILY);
+  }
+  const id = map[word];
+  if (typeof id !== "string" || !/^[a-z0-9][a-z0-9.-]*$/.test(id) || !/[0-9]/.test(id)) throw new Error(from + " maps \"" + word + "\" to no model id");
+  console.log("model-id:" + id);
+}).catch((err) => {
+  console.error(err.message);
+  process.exit(1);
+});
+'
+# node imports TypeScript by default from 22.18 and behind --experimental-strip-types
+# before that; bun on every version, but reads a .env and a bunfig.toml (whose
+# preload runs code) from its working directory, so it runs from / with neither.
+run_family_js() {
+  case "$1" in
+    node) (cd / && node -e "$family_js") ;;
+    node-strip) (cd / && node --experimental-strip-types -e "$family_js") ;;
+    bun) (cd / && bun --no-env-file --config=/dev/null -e "$family_js") ;;
+  esac
+}
+model_id() {
+  local rt id err out="no node or bun on PATH" ok=0
+  case "$1" in
+    "" | *[!A-Za-z]*) printf '%s\n' "$1"; return 0 ;;
+  esac
+  err=$(mktemp) || return 1
+  for rt in node node-strip bun; do
+    command -v "${rt%-strip}" >/dev/null || continue
+    if out=$(CODEX_EXEC_FAMILY="$1" CODEX_EXEC_FAMILY_REQUIRED="${2:-}" CODEX_EXEC_FAMILY_SOURCE="$script_root/src/flag-parser.ts" \
+      NODE_NO_WARNINGS=1 run_family_js "$rt" 2>"$err") &&
+      id=$(printf '%s\n' "$out" | sed -n 's/^model-id://p' | tail -1) && [ -n "$id" ]; then
+      ok=1
+      break
+    fi
+    out=$(cat "$err")
+  done
+  rm -f "$err"
+  if [ "$ok" -eq 0 ]; then
+    echo "codex-exec: cannot resolve the Codex model family '$1': $(printf '%s' "$out" | tr '\n' ' ' | sed 's/ *$//'); pass a full model id with -m" >&2
+    return 1
+  fi
+  printf '%s\n' "$id"
+}
 
-if [ "$passthrough" -eq 1 ] && [ "$start_home_only" -eq 0 ] && [ "$check_fallback_only" -eq 0 ]; then
+model_set=0
+model_used=""
+run_args=()
+checked_model_id() {
+  local id
+  id=$(model_id "$@") || return 1
+  if [ "$id" != "$1" ] && [[ ! "$id" =~ ^[a-z0-9][a-z0-9.-]*[0-9][a-z0-9.-]*$ ]]; then
+    echo "codex-exec: '$1' resolved to '$id', which is not a model id; pass a full model id with -m" >&2
+    return 1
+  fi
+  printf '%s\n' "$id"
+}
+is_word() {
+  case "$1" in "" | *[!A-Za-z]*) return 1 ;; esac
+}
+resolve_models() {
+  local arg id
+  while [ $# -gt 0 ]; do
+    arg="$1"
+    case "$arg" in
+      --) run_args+=("$@"); return 0 ;;
+      -m | --model)
+        model_set=1
+        run_args+=("$arg")
+        shift
+        [ $# -gt 0 ] || return 0
+        model_used="$1"
+        if is_word "$1"; then
+          id=$(checked_model_id "$1") || return 1
+          model_used="$id"
+        fi
+        run_args+=("$model_used") ;;
+      --model=* | -m?*)
+        model_set=1
+        id="${arg#--model=}"
+        [ "$id" = "$arg" ] && { id="${arg#-m}"; id="${id#=}"; }
+        model_used="$id"
+        if is_word "$id"; then
+          id=$(checked_model_id "$id") || return 1
+          model_used="$id"
+          case "$arg" in --model=*) run_args+=("--model=$id") ;; *) run_args+=(-m "$id") ;; esac
+        else
+          run_args+=("$arg")
+        fi ;;
+      *) run_args+=("$arg") ;;
+    esac
+    shift
+  done
+}
+pin_model() {
+  local arg handle=1
+  for arg in "$@"; do
+    case "$arg" in
+      --) break ;;
+      -h | --help | -V | --version | --oss) handle=0; break ;;
+    esac
+  done
+  [ "$start_home_only" -eq 0 ] && [ "$check_fallback_only" -eq 0 ] && [ "$is_limited_only" -eq 0 ] && [ -z "$mark_home$move_thread$wait_thread$locate_thread$record_thread" ] || handle=0
+  if [ "$handle" -eq 0 ]; then
+    run_args=("$@")
+    scan_args "$@"
+    return 0
+  fi
+  resolve_models "$@" || return 1
+  scan_args "${run_args[@]}"
+  if [ "$model_set" -eq 0 ] && [ "$passthrough" -eq 0 ]; then
+    model_used=$(checked_model_id sol required) || return 1
+    run_args=(-m "$model_used" "${run_args[@]}")
+  fi
+  [ -n "$model_used" ] && echo "codex-exec: model=$model_used" >&2
+  return 0
+}
+pin_model "$@" || exit 2
+set -- "${run_args[@]}"
+
+if [ "$passthrough" -eq 1 ] && [ "$start_home_only" -eq 0 ] && [ "$check_fallback_only" -eq 0 ] && [ "$is_limited_only" -eq 0 ] && [ -z "$mark_home$move_thread$wait_thread$locate_thread$record_thread" ]; then
   if [ -n "$prompt_file" ] && [ "$prompt_file" != - ]; then
     exec "$codex_bin" exec "$@" <"$prompt_file"
   fi
@@ -334,7 +628,7 @@ hook_set() {
   local js
   [ "$probe_reproducible" -eq 1 ] || return 1
   js=$(command -v node || command -v bun) || return 1
-  "$js" "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/codex-hook-set.mjs" "$@" "${probe_args[@]}"
+  "$js" "$script_dir/codex-hook-set.mjs" "$@" "${probe_args[@]}"
 }
 
 missing_hooks() {
@@ -373,15 +667,40 @@ same_guard_chain() {
 }
 
 fallback_home() {
-  local current="$1" skip_exhausted="${2:-0}" candidate n=1 unguarded=0
+  local current="$1" skip_exhausted="${2:-0}" need_store="${3:-0}" candidate n=1 unguarded=0 gap
   local candidates=()
   while [ -d "$HOME/.codex-fallback-$n" ]; do
     candidates+=("$HOME/.codex-fallback-$n")
     n=$((n + 1))
   done
-  candidates+=("$HOME/.codex-secondary")
+  candidates+=("$HOME/.codex-host-secondary" "$HOME/.codex-secondary")
+  # The host's ~/.codex pairs with ~/.codex-host-secondary, so a session moved
+  # there can come back. A container's ~/.codex is its runtime home's own staged
+  # credential.
+  if [ "$current" -ef "$HOME/.codex-host-secondary" ] || [ "$current" -ef "$HOME/.codex-secondary" ]; then
+    candidates+=("$HOME/.codex")
+  fi
+  # 2: a new session stays on the current home's store whenever another account shares it.
+  if [ "$need_store" -eq 2 ]; then
+    need_store=0
+    for candidate in "${candidates[@]}"; do
+      if [ ! "$candidate" -ef "$current" ] && [ -f "$candidate/auth.json" ] &&
+        [ "$(account_of "$candidate")" != "$(account_of "$current")" ] &&
+        [ "$(store_of "$candidate")" = "$(store_of "$current")" ]; then
+        need_store=1
+        break
+      fi
+    done
+  fi
   for candidate in "${candidates[@]}"; do
     [ ! "$candidate" -ef "$current" ] && [ -f "$candidate/auth.json" ] || continue
+    [ "$(account_of "$candidate")" != "$(account_of "$current")" ] || continue
+    [ "$need_store" -eq 0 ] || [ "$(store_of "$candidate")" = "$(store_of "$current")" ] || continue
+    if [ "$(store_of "$candidate")" = "$(store_of "$current")" ] && gap=$(shared_home_gap "$current" "$candidate"); then
+      echo "codex-exec: $candidate shares $current's sessions/ but not its $gap, so it is not used: two codex processes could write one conversation" >&2
+      unguarded=1
+      continue
+    fi
     [ "$skip_exhausted" -eq 1 ] && is_exhausted "$candidate" && continue
     if ! same_guard_chain "$current" "$candidate"; then
       unguarded=1
@@ -402,17 +721,238 @@ finish() {
 
 current="${CODEX_HOME:-$HOME/.codex}"
 
+# The homes that hold the current home's conversations: every account this script
+# can name whose sessions/ is the current one's.
+store_homes() {
+  local n=1 home store seen="" homes=("$current" "$HOME/.codex" "$HOME/.codex-host-secondary")
+  store=$(store_of "$current")
+  while [ -d "$HOME/.codex-fallback-$n" ]; do
+    homes+=("$HOME/.codex-fallback-$n")
+    n=$((n + 1))
+  done
+  homes+=("$HOME/.codex-secondary")
+  for home in "${homes[@]}"; do
+    [ -d "$home" ] && [ "$(store_of "$home")" = "$store" ] || continue
+    case $'\n'"$seen" in *$'\n'"$(readlink -f "$home")"$'\n'*) continue ;; esac
+    seen+="$(readlink -f "$home")"$'\n'
+    printf '%s\n' "$home"
+  done
+}
+# thread.cjs exists|born|cwd <thread-id> -- <homes…>: exits 4 when no rollout of
+# the thread is in their sessions/ or archived_sessions/; born prints when its
+# first rollout was created (epoch seconds); cwd prints the directory it was
+# started in.
+thread_js() {
+  local js mode=$1 thread=$2 homes=()
+  js=$(command -v node || command -v bun) || { echo "codex-exec: no node or bun on PATH to read the thread with" >&2; return 1; }
+  mapfile -t homes < <(store_homes)
+  [ -f "$work/thread.cjs" ] || cat >"$work/thread.cjs" <<'JS'
+const fs = require('fs');
+const path = require('path');
+const [mode, thread, , ...homes] = process.argv.slice(2);
+const name = new RegExp('^rollout-.+-' + thread + '\\.jsonl(\\.zst)?$');
+const find = (dir, depth) => {
+  let entries;
+  try { entries = fs.readdirSync(dir, { withFileTypes: true }); } catch { return []; }
+  return entries.flatMap((e) => {
+    const full = path.join(dir, e.name);
+    if (depth < 3) return e.isDirectory() ? find(full, depth + 1) : [];
+    return e.isFile() && name.test(e.name) ? [full] : [];
+  });
+};
+const rollouts = homes.flatMap((h) => [...find(path.join(h, 'sessions'), 0), ...find(path.join(h, 'archived_sessions'), 3)]);
+if (rollouts.length === 0) process.exit(4);
+if (mode === 'born') {
+  const born = Math.min(...rollouts.map((f) => { const s = fs.statSync(f); return s.birthtimeMs || s.mtimeMs; }));
+  console.log(Math.floor(born / 1000));
+  process.exit(0);
+}
+if (mode === 'cwd') {
+  const plain = rollouts.filter((f) => f.endsWith('.jsonl')).sort((a, b) => fs.statSync(b).mtimeMs - fs.statSync(a).mtimeMs);
+  for (const f of plain) {
+    try {
+      const meta = JSON.parse(fs.readFileSync(f, 'utf8').split('\n', 1)[0]);
+      if (meta.type === 'session_meta' && typeof meta.payload?.cwd === 'string') { console.log(meta.payload.cwd); process.exit(0); }
+    } catch {}
+  }
+  process.exit(1);
+}
+JS
+  "$js" "$work/thread.cjs" "$mode" "$thread" -- "${homes[@]}"
+}
+# codex holds a thread's writer lock (an flock on thread-writer-locks/<id>.lock)
+# while a process has the thread open; /proc/locks names the lock by device and
+# inode, and the process that took it. Prints those pids.
+lock_holders() {
+  local home lock dev inode seen=""
+  [ -r /proc/locks ] || return 0
+  while IFS= read -r home; do
+    lock="$home/thread-writer-locks/$1.lock"
+    read -r dev inode < <(stat -L -c '%d %i' "$lock" 2>/dev/null) || continue
+    case " $seen " in *" $dev:$inode "*) continue ;; esac
+    seen+=" $dev:$inode"
+    dev=$(printf '%02x:%02x' $(((dev >> 8) & 0xfff)) $(((dev & 0xff) | ((dev >> 12) & 0xfff00))))
+    sed -n -E "s/^[0-9]+: FLOCK +ADVISORY +WRITE +([0-9]+) +$dev:$inode .*/\1/p" /proc/locks
+  done < <(store_homes)
+}
+writer_held() {
+  [ -n "$(lock_holders "$1")" ]
+}
+refuse_writer_held() {
+  echo "codex-exec: a codex still holds thread $1 open (its writer lock), so it stays where it is; close it first${2:-}" >&2
+  exit 5
+}
+wait_released() {
+  local thread=$1 timeout=${CODEX_MOVE_WAIT_SECONDS:-180} duration
+  if ! [[ "$timeout" =~ ^[0-9]+$ ]] || ! [ "$timeout" -gt 0 ] 2>/dev/null; then
+    echo "codex-exec: CODEX_MOVE_WAIT_SECONDS must be a positive integer" >&2
+    exit 2
+  fi
+  writer_held "$thread" || exit 0
+  duration="$timeout s"
+  [ "$timeout" -ne 180 ] || duration="3 min"
+  SECONDS=0
+  echo "codex-move: waiting for Codex to release thread $thread (up to $duration)…" >&2
+  while :; do
+    sleep 1 || exit 1
+    writer_held "$thread" || exit 0
+    [ "$SECONDS" -lt "$timeout" ] || break
+  done
+  [ "$timeout" -ne 180 ] || duration="3 minutes"
+  refuse_writer_held "$thread" "; still open after $duration: is a Codex window still showing it?"
+}
+# The home whose managed daemon holds the thread open.
+daemon_home() {
+  local home pid holders
+  holders=" $(lock_holders "$1" | tr '\n' ' ') "
+  while IFS= read -r home; do
+    pid=$(sed -n -E 's/^\{"pid":([0-9]+).*/\1/p' "$home/app-server-daemon/daemon.pid" 2>/dev/null)
+    [ -n "$pid" ] && case $holders in *" $pid "*) printf '%s\n' "$home"; return 0 ;; esac
+  done < <(store_homes)
+  return 1
+}
+# The home a thread last opened on, as this script or the shim chose it: a closed
+# conversation names no account of its own.
+thread_record() {
+  printf '%s/threads/%s\n' "${XDG_STATE_HOME:-$HOME/.local/state}/codex-exec" "$1"
+}
+record_thread_home() {
+  local file held
+  # A thread another home's daemon has open stays there: codex will refuse this
+  # open as a second writer.
+  if [[ "$1" =~ ^[0-9a-f]{8}- ]] && held=$(daemon_home "$1") && [ ! "$held" -ef "$2" ]; then
+    return 0
+  fi
+  file=$(thread_record "$1")
+  mkdir -p "${file%/*}" 2>/dev/null && printf '%s\n' "$2" >"$file.$$" 2>/dev/null && mv -f "$file.$$" "$file"
+  return 0
+}
+mark_with_message() {
+  [ -n "$limit_message" ] && printf 'ERROR: %s\n' "$limit_message" >"$work/err"
+  : >"$work/out"
+  mark_exhausted "$1"
+}
+
+if [ -n "$mark_home" ]; then
+  mark_with_message "$mark_home"
+  exit 0
+fi
+
+if [ "$is_limited_only" -eq 1 ]; then
+  is_exhausted "$current"
+  exit $?
+fi
+
+if [ -n "$move_thread$wait_thread$locate_thread" ]; then
+  thread="$move_thread$wait_thread$locate_thread"
+  if [[ ! "$thread" =~ ^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$ ]]; then
+    echo "codex-exec: a thread id is a UUID, not '$thread'" >&2
+    exit 2
+  fi
+  thread_js exists "$thread"
+  case $? in
+    0) ;;
+    4) echo "codex-exec: no sessions/ sharing $current's holds a rollout of thread $thread" >&2; exit 4 ;;
+    *) exit 1 ;;
+  esac
+  if [ -n "$wait_thread" ]; then
+    wait_released "$thread"
+  fi
+  if [ -n "$locate_thread" ]; then
+    daemon_home "$thread" && exit 0
+    echo "codex-exec: no Codex daemon sharing $current's sessions/ has thread $thread open" >&2
+    exit 7
+  fi
+  if writer_held "$thread"; then
+    refuse_writer_held "$thread"
+  fi
+  # A closed thread names no account. Without CODEX_HOME it ran where it last
+  # opened through this script or the shim; with no such record, on ~/.codex while
+  # that account is unmarked, since a new session starts there.
+  if [ -z "${CODEX_HOME:-}" ]; then
+    recorded=$(cat "$(thread_record "$thread")" 2>/dev/null) || recorded=""
+    if [ -n "$recorded" ] && [ -d "$recorded" ] && [ "$(store_of "$recorded")" = "$(store_of "$current")" ]; then
+      current=$recorded
+    elif is_exhausted "$current" || ! born=$(thread_js born "$thread") ||
+      { away=$(stat -c %Y "$(thread_record x)" 2>/dev/null) && [ "$away" -ge "$born" ]; }; then
+      echo "codex-exec: no record says where thread $thread last opened, and a new session may have started on another account since it began; set CODEX_HOME to the home it hit its limit on" >&2
+      exit 2
+    fi
+  fi
+  # Hooks codex dispatches depend on the session's directory (a project's own
+  # hooks), so the check runs where the thread was started.
+  if thread_cwd=$(thread_js cwd "$thread") && [ -d "$thread_cwd" ]; then
+    cd "$thread_cwd" || exit 1
+  fi
+  mark_with_message "$current"
+  next=$(fallback_home "$current" 1 1)
+  case $? in
+    0) ;;
+    3) echo "codex-exec: no account sharing $current's sessions/ is confirmed to dispatch every hook $current does, so thread $move_thread stays there" >&2; exit 3 ;;
+    *) echo "codex-exec: no account other than $current shares its sessions/ with an auth.json and no usage-limit mark, so thread $move_thread stays there" >&2; exit 1 ;;
+  esac
+  printf '%s\n' "$next"
+  exit 0
+fi
+
+if [ -n "$record_thread" ]; then
+  [[ "$record_thread" =~ ^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$ ]] || exit 2
+  record_thread_home "$record_thread" "$(cd "$current" 2>/dev/null && pwd -P || echo "$current")"
+  exit 0
+fi
+
 if [ "$check_fallback_only" -eq 1 ]; then
   fallback_home "$current"
   exit $?
 fi
 
 if [ "$start_home_only" -eq 1 ]; then
-  if is_exhausted "$current" && next=$(fallback_home "$current" 1); then
-    printf '%s\n' "$next"
-  else
-    printf '%s\n' "$current"
+  if [ -n "$for_thread" ]; then
+    [[ "$for_thread" =~ ^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$ ]] || { echo "codex-exec: --for-thread needs a thread id" >&2; exit 2; }
+    # A resume runs in the thread's saved directory, so its project hooks are
+    # the ones to check.
+    if thread_cwd=$(thread_js cwd "$for_thread" 2>/dev/null) && [ -d "$thread_cwd" ]; then
+      cd "$thread_cwd" || exit 1
+    else
+      # Its hooks cannot be judged where it will run, so it stays.
+      record_thread_home "$for_thread" "$(cd "$current" 2>/dev/null && pwd -P || echo "$current")"
+      printf '%s\n' "$current"
+      exit 0
+    fi
   fi
+  if is_exhausted "$current" && next=$(fallback_home "$current" 1 $((same_store == 1 ? 1 : 2))); then
+    start=$next
+  else
+    start=$current
+  fi
+  if [ -n "$for_thread" ]; then
+    record_thread_home "$for_thread" "$(cd "$start" 2>/dev/null && pwd -P || echo "$start")"
+  elif [ "$same_store" -eq 1 ] && [ ! "$start" -ef "$current" ]; then
+    # A new session away from ~/.codex has no id yet; --move-thread asks for
+    # CODEX_HOME for any unrecorded thread begun before this.
+    record_thread_home x "$start"
+  fi
+  printf '%s\n' "$start"
   exit 0
 fi
 

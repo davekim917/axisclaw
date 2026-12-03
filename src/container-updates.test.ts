@@ -480,6 +480,128 @@ describe('audit rendering', () => {
   });
 });
 
+describe('package successors', () => {
+  async function successorRepo(): Promise<string> {
+    const root = await mkdtemp(path.join(tmpdir(), 'container-updates-'));
+    for (const dir of ['container/agent-runner', 'container/remotion']) {
+      await mkdir(path.join(root, dir), { recursive: true });
+      await writeFile(path.join(root, dir, 'package.json'), '{}\n');
+    }
+    await writeFile(path.join(root, 'package.json'), '{}\n');
+    await writeFile(path.join(root, 'container', 'Dockerfile'), 'ARG OLDTOOL_VERSION=1.4.0\n');
+    await writeFile(
+      path.join(root, 'container', 'update-sources.json'),
+      JSON.stringify({
+        schemaVersion: 1,
+        dockerfile: [
+          { id: 'oldtool', name: 'Old Tool', arg: 'OLDTOOL_VERSION', source: { kind: 'npm', package: 'oldtool' } },
+        ],
+        successors: [
+          { id: 'docker:oldtool', package: '@newscope/tool', note: 'Port the plugins first.' },
+          { id: 'docker:retired', package: '@newscope/other', note: 'unused' },
+        ],
+      }),
+    );
+    return root;
+  }
+
+  const SUCCESSOR = { package: '@newscope/tool', latest: '2.0.0', note: 'Port the plugins first.' };
+
+  it('reports a pin whose own line is current but whose successor is newer as superseded, never current', async () => {
+    const root = await successorRepo();
+    const items = await auditRepository(root, async (url) =>
+      url.endsWith('/oldtool') ? { 'dist-tags': { latest: '1.4.0' } } : { 'dist-tags': { latest: '2.0.0' } },
+    );
+    expect(items.find((item) => item.id === 'docker:oldtool')).toMatchObject({
+      current: '1.4.0',
+      status: 'superseded',
+    });
+    expect(buildScheduledAuditGate(items)).toMatchObject({
+      wakeAgent: true,
+      data: { summary: { superseded: 1, current: 0 } },
+    });
+  });
+
+  it.each([
+    ['1.5.0', '2.0.0', { status: 'outdated', latest: '1.5.0' }, SUCCESSOR],
+    ['1.4.0', '1.4.0', { status: 'current', latest: '1.4.0' }, undefined],
+    [
+      '1.4.0',
+      new Error('registry timeout'),
+      { status: 'unknown', detail: 'successor @newscope/tool: registry timeout' },
+      undefined,
+    ],
+    ['1.4.0', '3.0.0-rc.1', { status: 'blocked' }, undefined],
+    [
+      '1.5.0',
+      '3.0.0-rc.1',
+      { status: 'outdated', detail: 'successor @newscope/tool: npm latest tag is not a stable release: 3.0.0-rc.1' },
+      undefined,
+    ],
+  ] as const)(
+    'folds own latest %s and successor latest %s into the pinned item',
+    async (own, successorLatest, expected, successor) => {
+      const root = await successorRepo();
+      const items = await auditRepository(root, async (url) => {
+        if (url.endsWith('/oldtool')) return { 'dist-tags': { latest: own } };
+        if (successorLatest instanceof Error) throw successorLatest;
+        return { 'dist-tags': { latest: successorLatest } };
+      });
+      const pinned = items.find((item) => item.id === 'docker:oldtool');
+      expect(pinned).toMatchObject({ current: '1.4.0', ...expected });
+      expect(pinned?.successor).toEqual(successor);
+      expect(items.find((item) => item.id === 'successor:docker:oldtool')).toBeUndefined();
+      expect(items.find((item) => item.id === 'successor:docker:retired')).toMatchObject({
+        status: 'blocked',
+        detail: 'successor names no audited item: docker:retired',
+      });
+    },
+  );
+
+  it('leaves a pin with no comparable version blocked instead of consulting its successor', async () => {
+    const root = await successorRepo();
+    await writeFile(path.join(root, 'container', 'Dockerfile'), 'ARG OTHER_VERSION=1.0.0\n');
+    const items = await auditRepository(root, async () => ({ 'dist-tags': { latest: '2.0.0' } }));
+    expect(items.find((item) => item.id === 'docker:oldtool')).toMatchObject({
+      status: 'blocked',
+      current: 'missing',
+    });
+    expect(items.find((item) => item.id === 'docker:oldtool')?.successor).toBeUndefined();
+  });
+
+  it('blocks a pin that is not a version instead of comparing it to its successor', async () => {
+    const root = await successorRepo();
+    await writeFile(path.join(root, 'container', 'Dockerfile'), 'ARG OLDTOOL_VERSION=${LEGACY_VERSION}\n');
+    const items = await auditRepository(root, async () => ({ 'dist-tags': { latest: '2.0.0' } }));
+    const pinned = items.find((item) => item.id === 'docker:oldtool');
+    expect(pinned).toMatchObject({
+      status: 'blocked',
+      detail: 'docker:oldtool has no comparable version: ${LEGACY_VERSION}',
+    });
+    expect(pinned?.successor).toBeUndefined();
+  });
+
+  it('renders a superseded pin in the migration section and refuses to apply it', async () => {
+    const superseded: AuditItem = {
+      id: 'docker:oldtool',
+      name: 'Old Tool',
+      kind: 'dockerfile-pin',
+      surface: 'container',
+      current: '1.4.0',
+      latest: '1.4.0',
+      status: 'superseded',
+      source: 'npm',
+      successor: SUCCESSOR,
+    };
+    expect(renderAuditMarkdown([superseded])).toContain(
+      '- docker:oldtool (superseded): `1.4.0`; `@newscope/tool` is at `2.0.0`. Port the plugins first.',
+    );
+    await expect(
+      applySelectedUpdates({ repoRoot: await successorRepo(), items: [superseded], selectedIds: [superseded.id] }),
+    ).rejects.toThrow('update item is not actionable: docker:oldtool');
+  });
+});
+
 describe('tracked repository update surfaces', () => {
   it('maps every Docker package VERSION argument and keeps pnpm host parity', async () => {
     const root = path.resolve(import.meta.dirname, '..');

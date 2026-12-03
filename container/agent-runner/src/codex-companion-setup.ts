@@ -1,6 +1,6 @@
 /**
  * Peer-mode CODEX_HOME for a Claude/OpenCode container: `/home/node/.codex-runtime/`. Its only input from the host
- * CLI's Codex home is the auth.json symlink (OAuth refresh must persist there); config, MCP servers and plugins are
+ * CLI's Codex home is the auth.json and auth.lock symlinks (OAuth refresh must persist there, under the login's lock); config, MCP servers and plugins are
  * generated in-container, and agents/ links the host-populated group roster. `~/.codex/config.toml` can't hold them:
  * the host regenerates it on every spawn.
  */
@@ -40,6 +40,7 @@ import {
   readPluginDenySiblings,
   syncSkillSymlinks as syncDiscoveredSkillSymlinks,
 } from './plugin-skill-discovery.js';
+import { CODEX_MODEL_AUTO_COMPACT_TOKEN_LIMIT, CODEX_MODEL_CONTEXT_WINDOW } from './providers/codex-context-window.js';
 import { providerContract } from './providers/contract.js';
 import {
   FAILED_CODEX_HOME,
@@ -55,6 +56,8 @@ const HOST_CODEX_DIR = '/home/node/.codex';
 const CONTAINER_CLAUDE_SKILLS_DIR = '/home/node/.claude/skills';
 const CONTAINER_PLUGINS_DIR = '/workspace/plugins';
 const CONTAINER_AGENTS_SKILLS_DIR = '/home/node/.agents/skills';
+/** The host's CODEX_PLUGIN_SNAPSHOT_CONTAINER_ROOT; src/provider-surfaces.test.ts holds the two equal. */
+export const CODEX_PLUGIN_SNAPSHOT_ROOT = '/opt/nanoclaw/codex-plugin-snapshots';
 const DEFERRED_REGISTRATION_CLI = path.join(
   path.dirname(fileURLToPath(import.meta.url)),
   'codex-plugin-registration.ts',
@@ -67,8 +70,8 @@ const CONTAINER_CODEX_CONFIG_BASE = [
   'sandbox_mode = "workspace-write"',
   'approval_policy = "on-request"',
   'approvals_reviewer = "auto_review"',
-  'model_context_window = 800000',
-  'model_auto_compact_token_limit = 720000',
+  `model_context_window = ${CODEX_MODEL_CONTEXT_WINDOW}`,
+  `model_auto_compact_token_limit = ${CODEX_MODEL_AUTO_COMPACT_TOKEN_LIMIT}`,
   'model_reasoning_effort = "high"',
   '',
   '[features]',
@@ -263,16 +266,22 @@ export function systemGuardHookKeys(systemHooksPath: string = SYSTEM_CODEX_HOOKS
 
 /**
  * Only plugins `planCodexPluginRegistration` registers are trusted; codex-hook-trust.ts says why plugin hooks are
- * trusted at all.
+ * trusted at all, and `trustedPluginRoot` which read-only tree each is read from.
  */
-function pluginsHookTrustEntries(pluginsRoot: string): CodexHookTrustEntry[] {
+function pluginsHookTrustEntries(
+  codexHome: string,
+  pluginsRoot: string,
+  snapshotRoot: string | null,
+): CodexHookTrustEntry[] {
   if (!fs.existsSync(pluginsRoot)) return [];
-  return planCodexPluginRegistration(pluginsRoot).flatMap(pluginHookTrustEntries);
+  return planCodexPluginRegistration(pluginsRoot).flatMap((plan) =>
+    pluginHookTrustEntries(plan, trustedPluginRoot(codexHome, plan, snapshotRoot)),
+  );
 }
 
-function pluginHookTrustEntries(plan: CodexPluginRegistrationPlan): CodexHookTrustEntry[] {
-  if (plan.action !== 'register' || !plan.pluginDir || !plan.entryName || !plan.marketplaceName) return [];
-  return collectPluginHookTrustEntries({ pluginId: `${plan.entryName}@${plan.marketplaceName}`, dir: plan.pluginDir });
+function pluginHookTrustEntries(plan: CodexPluginRegistrationPlan, dir = plan.pluginDir): CodexHookTrustEntry[] {
+  if (plan.action !== 'register' || !dir || !plan.entryName || !plan.marketplaceName) return [];
+  return collectPluginHookTrustEntries({ pluginId: `${plan.entryName}@${plan.marketplaceName}`, dir });
 }
 
 /**
@@ -335,9 +344,13 @@ export async function verifyCodexHookTrust(
  * as managed). Idempotent and keyed on the home passed in: safe to re-run after `codex plugin add` or an OAuth
  * rotation.
  */
-export function syncCodexHookTrust(codexHome: string, opts?: { pluginsRoot?: string }): void {
+export function syncCodexHookTrust(
+  codexHome: string,
+  opts?: { pluginsRoot?: string; snapshotRoot?: string | null },
+): void {
   const configPath = path.join(codexHome, 'config.toml');
-  const entries = pluginsHookTrustEntries(opts?.pluginsRoot ?? CONTAINER_PLUGINS_DIR);
+  const snapshotRoot = opts?.snapshotRoot === undefined ? CODEX_PLUGIN_SNAPSHOT_ROOT : opts.snapshotRoot;
+  const entries = pluginsHookTrustEntries(codexHome, opts?.pluginsRoot ?? CONTAINER_PLUGINS_DIR, snapshotRoot);
   try {
     fs.mkdirSync(codexHome, { recursive: true });
     // Asserting variant: the trust rows are the one table nothing else can restore.
@@ -353,6 +366,29 @@ export function syncCodexHookTrust(codexHome: string, opts?: { pluginsRoot?: str
     throw new Error(`could not write Codex hook trust entries to ${configPath}: ${detail}`);
   }
   log(`Hook trust: ${entries.length} entry(ies) written to ${configPath}`);
+}
+
+const PLUGIN_HOOK_BASELINE_DIR = '.hook-trust';
+
+/**
+ * Codex pins the first content it sees of a plugin here and refuses the plugin's hooks once it differs, and the home
+ * outlives a plugin update. Called only as the plugins are installed: on a later call Codex would pin a session's edit
+ * to a CLI-installed copy.
+ */
+function forgetPluginHookBaselines(home: string): string[] {
+  const dir = path.join(home, PLUGIN_HOOK_BASELINE_DIR);
+  try {
+    const entry = fs.lstatSync(home, { throwIfNoEntry: false });
+    if (!entry) return [];
+    if (!entry.isDirectory()) throw new Error('the home is not a real directory');
+    // A link planted at `dir` or inside it is removed, not followed.
+    fs.rmSync(dir, { recursive: true, force: true });
+    return [];
+  } catch (err) {
+    const error = `${dir}: not cleared, so hooks of a plugin that changed will not run — ${errorText(err)}`;
+    log(error);
+    return [error];
+  }
 }
 
 /**
@@ -385,10 +421,13 @@ export function setupCodexRuntime(
   } catch {
     /* not present — fine */
   }
+  const runtimeLock = path.join(RUNTIME_CODEX_DIR, 'auth.lock');
   try {
     fs.symlinkSync(hostAuth, runtimeAuth);
+    fs.rmSync(runtimeLock, { force: true });
+    fs.symlinkSync(path.join(HOST_CODEX_DIR, 'auth.lock'), runtimeLock);
   } catch (err) {
-    return failClosed('could not symlink auth.json', err);
+    return failClosed('could not symlink auth.json and auth.lock', err);
   }
 
   // Group-owned roster, never the host's ~/.codex/agents: host CLI config must not shape a container agent.
@@ -460,7 +499,13 @@ export function codexRuntimeEnv(home: string): Record<string, string> {
  * only after both succeed, so a failed or partial registration never becomes a home codex runs in.
  */
 export function completeDeferredCodexRegistration(
-  opts: { home?: string; pluginsRoot?: string; fallbackHomes?: string[]; systemHooksPath?: string } = {},
+  opts: {
+    home?: string;
+    pluginsRoot?: string;
+    fallbackHomes?: string[];
+    systemHooksPath?: string;
+    snapshotRoot?: string | null;
+  } = {},
 ): string {
   const home = opts.home ?? RUNTIME_CODEX_DIR;
   const marker = path.join(home, PLUGINS_REGISTERED_MARKER);
@@ -470,7 +515,7 @@ export function completeDeferredCodexRegistration(
   }
   systemGuardHookKeys(opts.systemHooksPath);
 
-  const registration = registerContainerCodexPlugins(home, opts.pluginsRoot);
+  const registration = registerContainerCodexPlugins(home, opts.pluginsRoot, { snapshotRoot: opts.snapshotRoot });
   // A plugin without hooks that fails to register costs its skills, not a guard, so only a hooked one refuses.
   const hooked = new Set(
     planCodexPluginRegistration(opts.pluginsRoot ?? CONTAINER_PLUGINS_DIR)
@@ -483,13 +528,13 @@ export function completeDeferredCodexRegistration(
       `plugin registration failed for ${guardGaps.join(', ')}, whose hooks would not run: ${registration.errors.join('; ')}`,
     );
   }
-  syncCodexHookTrust(home, { pluginsRoot: opts.pluginsRoot });
+  syncCodexHookTrust(home, { pluginsRoot: opts.pluginsRoot, snapshotRoot: opts.snapshotRoot });
 
   const fallbackHomes = (opts.fallbackHomes ?? configuredFallbackHomes()).filter((fallback) =>
     fs.existsSync(path.join(fallback, 'auth.json')),
   );
-  const projection = projectPluginsIntoFallbacks(home, fallbackHomes, opts.pluginsRoot);
-  for (const error of projection.errors) log(`Codex fallback NOT given the registered plugins: ${error}`);
+  const projection = projectPluginsIntoFallbacks(home, fallbackHomes, opts.pluginsRoot, opts.snapshotRoot);
+  for (const error of projection.errors) log(`Codex fallback projection: ${error}`);
 
   fs.writeFileSync(`${marker}.tmp`, `${new Date().toISOString()} ${registration.registered.join(',')}\n`);
   fs.renameSync(`${marker}.tmp`, marker);
@@ -515,6 +560,7 @@ function projectPluginsIntoFallbacks(
   primaryHome: string,
   fallbackHomes: string[],
   pluginsRoot?: string,
+  snapshotRoot?: string | null,
 ): { projected: string[]; errors: string[] } {
   const projected: string[] = [];
   const errors: string[] = [];
@@ -542,7 +588,8 @@ function projectPluginsIntoFallbacks(
       writeCodexConfigToml(path.join(fallbackHome, 'config.toml'), (fallbackConfig) =>
         projectCodexPluginConfig(primaryConfig, fallbackConfig),
       );
-      syncCodexHookTrust(fallbackHome, { pluginsRoot });
+      syncCodexHookTrust(fallbackHome, { pluginsRoot, snapshotRoot });
+      errors.push(...forgetPluginHookBaselines(fallbackHome));
       projected.push(fallbackHome);
     } catch (err) {
       errors.push(`${fallbackHome}: fallback projection failed — ${err instanceof Error ? err.message : String(err)}`);
@@ -607,18 +654,18 @@ export function setupCodexFallbackRuntimes(
  */
 export function setupCodexPrimaryRuntime(
   fallbackHomes: string[] = configuredFallbackHomes(),
-  roots: { home?: string; pluginsRoot?: string } = {},
-): { registered: string[]; skipped: string[]; errors: string[]; projectedFallbacks: string[] } {
+  roots: { home?: string; pluginsRoot?: string; snapshotRoot?: string | null } = {},
+): { registered: string[]; linked: string[]; skipped: string[]; errors: string[]; projectedFallbacks: string[] } {
   const home = roots.home ?? HOST_CODEX_DIR;
-  const registration = registerContainerCodexPlugins(home, roots.pluginsRoot);
+  const registration = registerContainerCodexPlugins(home, roots.pluginsRoot, { snapshotRoot: roots.snapshotRoot });
   // Recorded, not thrown: the spawn re-derives trust and refuses on failure, so a startup error must not
   // crash-loop the container.
   try {
-    syncCodexHookTrust(home, { pluginsRoot: roots.pluginsRoot });
+    syncCodexHookTrust(home, { pluginsRoot: roots.pluginsRoot, snapshotRoot: roots.snapshotRoot });
   } catch (err) {
     registration.errors.push(`${home}: hook trust sync failed — ${err instanceof Error ? err.message : String(err)}`);
   }
-  const projection = projectPluginsIntoFallbacks(home, fallbackHomes, roots.pluginsRoot);
+  const projection = projectPluginsIntoFallbacks(home, fallbackHomes, roots.pluginsRoot, roots.snapshotRoot);
   registration.errors.push(...projection.errors);
   const projectedFallbacks = projection.projected;
 
@@ -774,27 +821,144 @@ function describeSpawnFailure(result: SpawnSyncReturns<string>): string {
   return stderr || `exit code ${result.status ?? 'unknown'}`;
 }
 
-/** Never throws: one bad plugin must not break container startup, so failures land in `errors`. */
-export function registerContainerCodexPlugins(
-  runtimeHome: string,
-  pluginsRoot: string = CONTAINER_PLUGINS_DIR,
-): { registered: string[]; skipped: string[]; failed: string[]; errors: string[] } {
-  const registered: string[] = [];
-  const skipped: string[] = [];
-  const failed: string[] = [];
-  const errors: string[] = [];
-
-  if (!fs.existsSync(pluginsRoot)) {
-    return { registered, skipped, failed, errors };
+/** Codex's own pick of the version dir it loads: a real (never symlinked) directory, `local` first, else the highest. */
+export function activeCodexPluginVersion(pluginBaseDir: string): string | null {
+  let entries: fs.Dirent[];
+  try {
+    entries = fs.readdirSync(pluginBaseDir, { withFileTypes: true });
+  } catch {
+    return null;
   }
+  const versions = entries
+    .filter((entry) => entry.isDirectory() && CODEX_PLUGIN_VERSION_SEGMENT.test(entry.name) && entry.name !== '.')
+    .map((entry) => entry.name);
+  if (versions.length === 0) return null;
+  if (versions.includes('local')) return 'local';
+  return versions.sort(compareCodexPluginVersions).at(-1) ?? null;
+}
 
-  const plans = planCodexPluginRegistration(pluginsRoot);
+const CODEX_PLUGIN_VERSION_SEGMENT = /^[A-Za-z0-9._+-]+$/;
+const SEMVER = /^(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.-]+))?(?:\+[0-9A-Za-z.-]+)?$/;
+
+function compareCodexPluginVersions(left: string, right: string): number {
+  const a = left.match(SEMVER);
+  const b = right.match(SEMVER);
+  if (!a || !b) return left < right ? -1 : left > right ? 1 : 0;
+  for (let i = 1; i <= 3; i++) {
+    const diff = Number(a[i]) - Number(b[i]);
+    if (diff !== 0) return diff;
+  }
+  if (a[4] === b[4]) return 0;
+  if (a[4] === undefined) return 1;
+  if (b[4] === undefined) return -1;
+  const leftIds = a[4].split('.');
+  const rightIds = b[4].split('.');
+  for (let i = 0; i < Math.min(leftIds.length, rightIds.length); i++) {
+    const [x, y] = [leftIds[i], rightIds[i]];
+    if (x === y) continue;
+    const [xn, yn] = [/^\d+$/.test(x), /^\d+$/.test(y)];
+    if (xn && yn) return Number(x) - Number(y);
+    if (xn !== yn) return xn ? -1 : 1;
+    return x < y ? -1 : 1;
+  }
+  return leftIds.length - rightIds.length;
+}
+
+function pluginCacheDir(codexHome: string, plan: CodexPluginRegistrationPlan): string {
+  return path.join(codexHome, 'plugins', 'cache', plan.marketplaceName!, plan.entryName!);
+}
+
+function snapshotPluginDir(snapshotRoot: string, plan: CodexPluginRegistrationPlan): string {
+  return path.join(snapshotRoot, plan.repoName ?? plan.name, plan.marketplaceName!, plan.entryName!);
+}
+
+/**
+ * Where a plan's hooks are trusted from: the read-only snapshot when this home holds the link the runner made to
+ * it, else the read-only mounted source. Never the home's own copy, which the session can rewrite.
+ */
+function trustedPluginRoot(
+  codexHome: string,
+  plan: CodexPluginRegistrationPlan,
+  snapshotRoot: string | null,
+): string | undefined {
+  if (!snapshotRoot || !plan.marketplaceName || !plan.entryName) return plan.pluginDir;
+  const snapshotDir = snapshotPluginDir(snapshotRoot, plan);
+  try {
+    if (fs.readlinkSync(pluginCacheDir(codexHome, plan)) !== snapshotDir) return plan.pluginDir;
+  } catch {
+    return plan.pluginDir;
+  }
+  const version = activeCodexPluginVersion(snapshotDir);
+  return version ? path.join(snapshotDir, version) : plan.pluginDir;
+}
+
+export function removeGitEntries(root: string): void {
+  let entries: fs.Dirent[];
+  try {
+    entries = fs.readdirSync(root, { withFileTypes: true });
+  } catch {
+    return;
+  }
+  for (const entry of entries) {
+    const full = path.join(root, entry.name);
+    if (entry.name === '.git') fs.rmSync(full, { recursive: true, force: true });
+    else if (entry.isDirectory()) removeGitEntries(full);
+  }
+}
+
+function enableCodexPlugins(toml: string, pluginIds: readonly string[]): string {
+  const present = new Set(
+    toml
+      .split('\n')
+      .map(parseTomlTableHeader)
+      .filter((header): header is string => header !== null),
+  );
+  const added = pluginIds
+    .filter((id) => !present.has(`plugins."${id}"`))
+    .map((id) => `[plugins."${id}"]\nenabled = true\n`);
+  return added.length === 0 ? toml : [toml.trimEnd(), ...added].filter(Boolean).join('\n\n');
+}
+
+export interface CodexPluginRegistrationResult {
+  registered: string[];
+  /** Registered by linking the host's read-only snapshot, so nothing was copied. */
+  linked: string[];
+  skipped: string[];
+  failed: string[];
+  errors: string[];
+}
+
+export interface CodexPluginInstallOptions {
+  /** Where the host mounts one read-only snapshot per plugin repo; null installs every plan through the CLI. */
+  snapshotRoot?: string | null;
+}
+
+/**
+ * Never throws: one bad plugin must not break container startup, so failures land in `errors`. A plan whose
+ * repo has a snapshot holding the plugin is linked at the plugin level (Codex ignores a symlinked version dir);
+ * any other is copied by the CLI and then stripped of `.git`. CLI installs run first because `codex plugin add`
+ * rewrites config.toml, and the links' tables are added after it in one write.
+ */
+export function installCodexPluginPlans(
+  runtimeHome: string,
+  pluginsRoot: string,
+  plans: readonly CodexPluginRegistrationPlan[],
+  opts: CodexPluginInstallOptions = {},
+): CodexPluginRegistrationResult {
+  const result: CodexPluginRegistrationResult = { registered: [], linked: [], skipped: [], failed: [], errors: [] };
+  const snapshotRoot = opts.snapshotRoot === undefined ? CODEX_PLUGIN_SNAPSHOT_ROOT : opts.snapshotRoot;
   const env = { ...process.env, CODEX_HOME: runtimeHome };
   const addedMarketplaces = new Set<string>();
+  const links: Array<{ plan: CodexPluginRegistrationPlan; snapshotDir: string }> = [];
 
   for (const plan of plans) {
     if (plan.action === 'skip') {
-      skipped.push(plan.name);
+      result.skipped.push(plan.name);
+      continue;
+    }
+    const snapshotDir = snapshotRoot ? snapshotPluginDir(snapshotRoot, plan) : null;
+    if (snapshotDir && activeCodexPluginVersion(snapshotDir)) {
+      links.push({ plan, snapshotDir });
       continue;
     }
 
@@ -807,8 +971,8 @@ export function registerContainerCodexPlugins(
         encoding: 'utf-8',
       });
       if (addMarketplace.status !== 0) {
-        failed.push(plan.name);
-        errors.push(`${plan.name}: marketplace add failed — ${describeSpawnFailure(addMarketplace)}`);
+        result.failed.push(plan.name);
+        result.errors.push(`${plan.name}: marketplace add failed — ${describeSpawnFailure(addMarketplace)}`);
         continue;
       }
       addedMarketplaces.add(dir);
@@ -820,21 +984,67 @@ export function registerContainerCodexPlugins(
       encoding: 'utf-8',
     });
     if (addPlugin.status !== 0) {
-      failed.push(plan.name);
-      errors.push(`${plan.name}: plugin add failed — ${describeSpawnFailure(addPlugin)}`);
+      result.failed.push(plan.name);
+      result.errors.push(`${plan.name}: plugin add failed — ${describeSpawnFailure(addPlugin)}`);
       continue;
     }
+    try {
+      removeGitEntries(pluginCacheDir(runtimeHome, plan));
+    } catch (err) {
+      result.errors.push(`${plan.name}: installed, but its .git could not be removed — ${errorText(err)}`);
+    }
+    result.registered.push(plan.name);
+  }
 
-    registered.push(plan.name);
+  const linkedIds: string[] = [];
+  for (const { plan, snapshotDir } of links) {
+    try {
+      const linkPath = pluginCacheDir(runtimeHome, plan);
+      fs.rmSync(linkPath, { recursive: true, force: true });
+      fs.mkdirSync(path.dirname(linkPath), { recursive: true });
+      fs.symlinkSync(snapshotDir, linkPath, 'dir');
+      linkedIds.push(`${plan.entryName}@${plan.marketplaceName}`);
+      result.linked.push(plan.name);
+    } catch (err) {
+      result.failed.push(plan.name);
+      result.errors.push(`${plan.name}: snapshot link failed — ${errorText(err)}`);
+    }
+  }
+  if (linkedIds.length > 0) {
+    try {
+      writeCodexConfigToml(path.join(runtimeHome, 'config.toml'), (existing) =>
+        enableCodexPlugins(existing, linkedIds),
+      );
+      result.registered.push(...result.linked);
+    } catch (err) {
+      result.failed.push(...result.linked);
+      result.errors.push(`${result.linked.join(', ')}: snapshot links not enabled in config.toml — ${errorText(err)}`);
+      result.linked = [];
+    }
   }
 
   log(
     `Container Codex plugin registration (${runtimeHome}): ` +
-      `${registered.length} registered, ${skipped.length} skipped, ${errors.length} errors` +
-      (errors.length > 0 ? ` — ${errors.join('; ')}` : ''),
+      `${result.registered.length} registered (${result.linked.length} from snapshots), ${result.skipped.length} skipped, ` +
+      `${result.errors.length} errors` +
+      (result.errors.length > 0 ? ` — ${result.errors.join('; ')}` : ''),
   );
+  return result;
+}
 
-  return { registered, skipped, failed, errors };
+function errorText(err: unknown): string {
+  return err instanceof Error ? err.message : String(err);
+}
+
+export function registerContainerCodexPlugins(
+  runtimeHome: string,
+  pluginsRoot: string = CONTAINER_PLUGINS_DIR,
+  opts: CodexPluginInstallOptions = {},
+): CodexPluginRegistrationResult {
+  if (!fs.existsSync(pluginsRoot)) return { registered: [], linked: [], skipped: [], failed: [], errors: [] };
+  const result = installCodexPluginPlans(runtimeHome, pluginsRoot, planCodexPluginRegistration(pluginsRoot), opts);
+  result.errors.push(...forgetPluginHookBaselines(runtimeHome));
+  return result;
 }
 
 /** Codex scans this dir (verified via `codex debug prompt-input`); needed for codex-primary and codex-as-peer. */

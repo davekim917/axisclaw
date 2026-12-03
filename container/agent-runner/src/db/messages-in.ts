@@ -4,7 +4,13 @@
 import { getConfig } from '../config.js';
 import { getAgentMailbox } from '../mailbox/index.js';
 import type { InboundMessage } from '../mailbox/types.js';
-import { dropCarriedScriptWakes, type NanoclawInboundMessage } from '../modules/mailbox/index.js';
+import {
+  dropCarriedScriptWakes,
+  getStoppedThroughSeq,
+  type NanoclawInboundMessage,
+  type NanoclawMailboxOperations,
+  type PendingSelectionOptions,
+} from '../modules/mailbox/index.js';
 
 export interface MessageInRow {
   id: string;
@@ -85,8 +91,46 @@ function getMaxMessagesPerPrompt(): number {
  * ack filter would then empty it, and genuinely new rows beyond the window
  * would be invisible for the rest of the turn.
  */
-export function getPendingMessages(isFirstPoll = false): MessageInRow[] {
-  return getAgentMailbox().operations.getPendingMessages(getMaxMessagesPerPrompt(), isFirstPoll).map(messageRow);
+export function getPendingMessages(isFirstPoll = false, options?: PendingSelectionOptions): MessageInRow[] {
+  const ops = getAgentMailbox().operations as NanoclawMailboxOperations;
+  const rows =
+    options === undefined
+      ? ops.getPendingMessages(getMaxMessagesPerPrompt(), isFirstPoll)
+      : ops.getPendingMessages(getMaxMessagesPerPrompt(), isFirstPoll, options);
+  return withoutStoppedWakes(rows.map(messageRow));
+}
+
+/**
+ * A wake for work a person has since stopped is ended unread, with its recall row: a `wait` the stopped work asked
+ * for, or a host recovery note about it. The host stamps each with the outbound seq of the work it is about; one at
+ * or below the stop watermark was admitted after the stop's own scan.
+ */
+function withoutStoppedWakes(rows: MessageInRow[]): MessageInRow[] {
+  const stoppedThrough = getStoppedThroughSeq();
+  if (stoppedThrough === null) return rows;
+  const ended = new Set(
+    rows
+      .filter((row) => {
+        const requestSeq = wakeRequestSeq(row);
+        return requestSeq !== null && requestSeq <= stoppedThrough;
+      })
+      .map((row) => row.id),
+  );
+  if (ended.size === 0) return rows;
+  const dropped = rows.filter((row) => ended.has(row.id) || ended.has(row.id.replace(/^recall-/, '')));
+  markCompleted(dropped.map((row) => row.id));
+  return rows.filter((row) => !dropped.includes(row));
+}
+
+function wakeRequestSeq(row: MessageInRow): number | null {
+  try {
+    const content = JSON.parse(row.content) as { senderId?: unknown; _system?: { request_seq?: unknown } };
+    if (content.senderId !== 'system') return null;
+    const seq = content._system?.request_seq;
+    return typeof seq === 'number' && Number.isSafeInteger(seq) ? seq : null;
+  } catch {
+    return null;
+  }
 }
 
 export function markProcessing(ids: string[]): void {

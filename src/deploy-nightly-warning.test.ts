@@ -18,6 +18,9 @@ const ORIGIN = 'https://example.invalid/fixture-owner/fixture-repo.git';
 const HANG_TIMEOUT_MS = scaledTimeout(15_000);
 /** The five-second budget, plus what the script itself costs on a loaded runner. */
 const BUDGET_MS = 6_000;
+const LOOKUP_BUDGET_SECONDS = 5;
+const SLOW_RUN_LOOKUP_SECONDS = 3;
+const FAKE_HANG_SECONDS = 30;
 
 interface FakeRun {
   status: string;
@@ -33,8 +36,12 @@ const run = (conclusion: string, date: string, status = 'completed'): FakeRun =>
 
 interface GhBehaviour {
   runs?: FakeRun[];
-  runsMode?: 'fail' | 'hang' | 'slow';
+  runsMode?: 'fail' | 'hang';
   issue?: string;
+  /** The open issue's title; defaults to the main red-nightly title. */
+  issueTitle?: string;
+  /** Open issues, in gh's order; when set, `issue` and `issueTitle` are ignored. */
+  issues?: { number: number; title: string }[];
   issueMode?: 'fail' | 'hang';
 }
 
@@ -49,18 +56,27 @@ let bin: string;
 function writeFakeGh(behaviour: GhBehaviour): void {
   const runsFile = path.join(dir, 'runs.json');
   fs.writeFileSync(runsFile, JSON.stringify(behaviour.runs ?? []));
+  const issuesFile = path.join(dir, 'issues.json');
+  fs.writeFileSync(
+    issuesFile,
+    JSON.stringify(
+      behaviour.issues ??
+        (behaviour.issue
+          ? [{ number: Number(behaviour.issue), title: behaviour.issueTitle ?? 'Nightly CI is red on main' }]
+          : []),
+    ),
+  );
   const decoyFile = path.join(dir, 'decoy.json');
   fs.writeFileSync(decoyFile, JSON.stringify([run('success', '2099-01-01')]));
   const fake = [
     '#!/bin/bash',
     'args=" $* "',
     `[[ "$args" == *" --repo ${ORIGIN} "* ]] || exit 1`,
-    'while [ $# -gt 0 ]; do [ "$1" = "--jq" ] && prog="$2"; shift; done',
+    'while [ $# -gt 0 ]; do [ "$1" = "--jq" ] && prog="$2"; [ "$1" = "--search" ] && search="$2"; shift; done',
     'if [[ "$args" == *" run list "* ]]; then',
     `  case "${behaviour.runsMode ?? ''}" in`,
     '    fail) echo "HTTP 502" >&2; exit 1 ;;',
-    '    hang) exec sleep 30 ;;',
-    '    slow) sleep 3 ;;',
+    `    hang) exec sleep ${FAKE_HANG_SECONDS} ;;`,
     '  esac',
     `  fixture="${decoyFile}"`,
     '  if [[ "$args" == *" --workflow ci-full.yml "* && "$args" == *" --branch main "* && "$args" == *" --event schedule "* ]]; then',
@@ -70,11 +86,34 @@ function writeFakeGh(behaviour: GhBehaviour): void {
     'fi',
     `case "${behaviour.issueMode ?? ''}" in`,
     '  fail) exit 1 ;;',
-    '  hang) exec sleep 30 ;;',
+    `  hang) exec sleep ${FAKE_HANG_SECONDS} ;;`,
     'esac',
-    `[[ "$args" == *" --state open "* ]] && echo "${behaviour.issue ?? ''}"`,
+    'phrase=${search#\\"}; phrase=${phrase%%\\"*}',
+    `[[ "$args" == *" --state open "* ]] || exit 0`,
+    `exec jq -r --arg phrase "$phrase" "map(select(.title | contains(\\$phrase))) | $prog" "${issuesFile}"`,
   ].join('\n');
   fs.writeFileSync(path.join(bin, 'gh'), `${fake}\n`, { mode: 0o755 });
+}
+
+/** Records the limit the script sets on each command, then enforces it with the real `timeout`. */
+function writeRecordingTimeout(): void {
+  const recorder = [
+    '#!/bin/bash',
+    `printf '%s\\n' "$*" >> "${path.join(dir, 'timeouts.log')}"`,
+    'exec "$(PATH="${PATH#*:}"; type -P timeout)" "$@"',
+  ].join('\n');
+  fs.writeFileSync(path.join(bin, 'timeout'), `${recorder}\n`, { mode: 0o755 });
+}
+
+/** The hard limit on each `gh` lookup, in call order; NaN for one that SIGKILL at a plain number of seconds does not bound. */
+function lookupLimits(): { lookup: string; seconds: number }[] {
+  return fs
+    .readFileSync(path.join(dir, 'timeouts.log'), 'utf-8')
+    .split('\n')
+    .flatMap((line) => {
+      const call = /^(.*?) ?gh (run|issue) list /.exec(line);
+      return call ? [{ lookup: call[2], seconds: Number(/^-s KILL ([\d.]+)$/.exec(call[1])?.[1] ?? NaN) }] : [];
+    });
 }
 
 function deploy(behaviour: GhBehaviour): { stdout: string; exitCode: number | null; ms: number; error: string } {
@@ -103,6 +142,11 @@ beforeEach(() => {
     path.join(repo, 'scripts', 'write-deploy-json.mjs'),
   );
   fs.writeFileSync(path.join(bin, 'sudo'), '#!/bin/sh\nexit 99\n', { mode: 0o755 });
+  fs.mkdirSync(path.join(dir, '.claude', 'anderton'), { recursive: true });
+  fs.writeFileSync(
+    path.join(dir, '.claude', 'anderton', 'repo.json'),
+    JSON.stringify({ root: repo, scope: null, pid: process.pid }),
+  );
   const git = (...args: string[]) =>
     execFileSync('git', args, { cwd: repo, env: { PATH: process.env.PATH, HOME: dir }, stdio: 'ignore' });
   git('init', '-q', '-b', 'main');
@@ -176,6 +220,29 @@ describe('deploy preflight nightly warning', () => {
     HANG_TIMEOUT_MS,
   );
 
+  it('names the open coverage-ratchet issue when that is the red one', () => {
+    const result = deploy({
+      runs: [run('failure', '2031-03-09')],
+      issue: '4343',
+      issueTitle: 'Nightly coverage ratchet is red on main',
+    });
+    expect(result.stdout).toBe('NIGHTLY RED on main since 2031-03-09: #4343\n');
+    expectDeployCarriedOn(result);
+  });
+
+  it('names every open red-nightly issue, by exact title, and no other issue the search matches', () => {
+    const result = deploy({
+      runs: [run('failure', '2031-03-09')],
+      issues: [
+        { number: 4343, title: 'Nightly coverage ratchet is red on main' },
+        { number: 4444, title: 'Weekly CI is red on main' },
+        { number: 4242, title: 'Nightly CI is red on main' },
+      ],
+    });
+    expect(result.stdout).toBe('NIGHTLY RED on main since 2031-03-09: #4343 #4242\n');
+    expectDeployCarriedOn(result);
+  });
+
   it('still reports red when the issue lookup fails', () => {
     const result = deploy({ runs: [run('failure', '2031-03-09')], issueMode: 'fail' });
     expect(result.stdout).toBe('NIGHTLY RED on main since 2031-03-09\n');
@@ -189,14 +256,19 @@ describe('deploy preflight nightly warning', () => {
   });
 
   it(
-    'a slow run lookup and a hung issue lookup stay inside the budget together',
+    'the two lookups share one budget, and a hung issue lookup is cut off without losing the red verdict',
     () => {
-      const result = deploy({ runs: [run('failure', '2031-03-09')], runsMode: 'slow', issueMode: 'hang' });
+      writeRecordingTimeout();
+      const result = deploy({ runs: [run('failure', '2031-03-09')], issueMode: 'hang' });
       expect(result.stdout).toBe('NIGHTLY RED on main since 2031-03-09\n');
-      expect(result.ms).toBeLessThan(BUDGET_MS);
+      expect(result.ms).toBeLessThan(FAKE_HANG_SECONDS * 1000);
+      const limits = lookupLimits();
+      expect(limits.map(({ lookup }) => lookup)).toEqual(['run', 'issue']);
+      expect(limits[0].seconds).toBeGreaterThan(SLOW_RUN_LOOKUP_SECONDS);
+      expect(limits[0].seconds + limits[1].seconds).toBeLessThanOrEqual(LOOKUP_BUDGET_SECONDS);
       expectDeployCarriedOn(result);
     },
-    HANG_TIMEOUT_MS,
+    scaledTimeout((FAKE_HANG_SECONDS + 30) * 1000),
   );
 
   it('records the warning in the deploy log, which is all a detached deploy leaves', () => {

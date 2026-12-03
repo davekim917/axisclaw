@@ -1277,3 +1277,306 @@ describe('default-on outcome reporting instruction parity', () => {
     expect(docOf(disabled.folder)).not.toContain('## Work-item reporting');
   });
 });
+
+describe('a provider instruction layout splits AGENTS.md into two capped files at section boundaries', () => {
+  const MAX = 4000;
+
+  function layoutFor(folder: string) {
+    return {
+      maxBytesPerFile: MAX,
+      overflowPath: path.join(TEST_ROOT, 'agy-config', folder, 'AGENTS.md'),
+      composesPluginRulesets: true,
+    };
+  }
+
+  /** One composed section per plugin, each a 2-byte character run so bytes and characters differ. */
+  function seedRulesets(count: number, bodyBytes: number): string {
+    const home = path.join(TEST_ROOT, 'home');
+    for (let i = 0; i < count; i++) {
+      const repo = path.join(home, 'plugins', `ruleset-${i}`);
+      fs.mkdirSync(repo, { recursive: true });
+      fs.writeFileSync(
+        path.join(repo, '.nanoclaw-always-on.md'),
+        `START_RULESET_${i}\n${'é'.repeat(bodyBytes / 2)}\nEND_RULESET_${i}\n`,
+      );
+    }
+    return home;
+  }
+
+  function read(file: string): string {
+    return fs.existsSync(file) ? fs.readFileSync(file, 'utf-8') : '';
+  }
+
+  async function composeWith(folder: string, count: number, bodyBytes: number) {
+    const homedirSpy = vi.spyOn(os, 'homedir').mockReturnValue(seedRulesets(count, bodyBytes));
+    const ag = group(`ag-${folder}`, folder);
+    await seed(ag);
+    const layout = layoutFor(folder);
+    fs.mkdirSync(path.dirname(layout.overflowPath), { recursive: true });
+    try {
+      await composeGroupClaudeMd(ag, 'agy', { instructionLayout: layout });
+    } finally {
+      homedirSpy.mockRestore();
+    }
+    return { workspace: path.join(GROUPS_DIR, folder, 'AGENTS.md'), overflow: layout.overflowPath };
+  }
+
+  it('writes one file and empties a stale overflow file when the stack fits', async () => {
+    const overflow = layoutFor('fits-one').overflowPath;
+    fs.mkdirSync(path.dirname(overflow), { recursive: true });
+    fs.writeFileSync(overflow, 'STALE_OVERFLOW');
+
+    const files = await composeWith('fits-one', 2, 200);
+
+    const doc = read(files.workspace);
+    expect(doc).toContain(SHARED_BASE_SENTINEL);
+    expect(doc).toContain('END_RULESET_1');
+    expect(fs.readFileSync(files.overflow, 'utf-8')).toBe('');
+  });
+
+  it('splits between whole sections, each file within the byte cap, nothing lost or repeated', async () => {
+    const files = await composeWith('splits', 4, 1000);
+
+    const workspace = read(files.workspace);
+    const overflow = read(files.overflow);
+    expect(Buffer.byteLength(workspace, 'utf-8')).toBeLessThanOrEqual(MAX);
+    expect(Buffer.byteLength(overflow, 'utf-8')).toBeLessThanOrEqual(MAX);
+    expect(overflow).not.toBe('');
+    expect(workspace).toContain(SHARED_BASE_SENTINEL);
+    for (let i = 0; i < 4; i++) {
+      const inWorkspace = workspace.includes(`START_RULESET_${i}`);
+      expect(inWorkspace || overflow.includes(`START_RULESET_${i}`)).toBe(true);
+      expect((workspace + overflow).split(`START_RULESET_${i}`).length).toBe(2);
+      // Both ends of a section land in the same file: no section is cut.
+      expect(inWorkspace ? workspace : overflow).toContain(`END_RULESET_${i}`);
+    }
+    expect(read(path.join(GROUPS_DIR, 'splits', 'CLAUDE.md'))).toContain('END_RULESET_3');
+  });
+
+  it('refuses the stack when it needs a third file, naming the group and the byte counts', async () => {
+    await expect(composeWith('too-big', 7, 1500)).rejects.toThrow(
+      /group "too-big" do not fit in two files of 4000 bytes: \d+ bytes/,
+    );
+  });
+
+  it('refuses a single section larger than the cap even when the total would fit in two files', async () => {
+    await expect(composeWith('one-huge', 1, 4200)).rejects.toThrow(/group "one-huge" do not fit/);
+  });
+
+  it("composes plugins' own always-on rulesets for a layout that declares no plugin hooks run", async () => {
+    const home = path.join(TEST_ROOT, 'home');
+    const sub = path.join(home, 'plugins', 'example', 'plugins', 'rules');
+    fs.mkdirSync(sub, { recursive: true });
+    fs.writeFileSync(path.join(sub, 'always-on.md'), 'SENTINEL_SUB_PLUGIN_RULES_9d1e\n');
+    declareSubPlugin(sub);
+    const homedirSpy = vi.spyOn(os, 'homedir').mockReturnValue(home);
+    try {
+      const ag = group('ag-layout-rules', 'layout-rules');
+      await seed(ag);
+      fs.mkdirSync(path.dirname(layoutFor('layout-rules').overflowPath), { recursive: true });
+      await composeGroupClaudeMd(ag, 'agy', { instructionLayout: layoutFor('layout-rules') });
+    } finally {
+      homedirSpy.mockRestore();
+    }
+    expect(read(path.join(GROUPS_DIR, 'layout-rules', 'AGENTS.md'))).toContain('SENTINEL_SUB_PLUGIN_RULES_9d1e');
+  });
+});
+
+describe('plugin always-on.md ruleset deduplication', () => {
+  function countOccurrences(haystack: string, needle: string): number {
+    return haystack.split(needle).length - 1;
+  }
+
+  function agentsDoc(folder: string): string {
+    return fs.readFileSync(path.join(GROUPS_DIR, folder, 'AGENTS.md'), 'utf-8');
+  }
+
+  function setExcludePlugins(folder: string, entries: string[]): void {
+    const dir = path.join(GROUPS_DIR, folder);
+    fs.mkdirSync(dir, { recursive: true });
+    fs.writeFileSync(path.join(dir, 'container.json'), JSON.stringify({ excludePlugins: entries }, null, 2));
+  }
+
+  function seedTwinSubPlugins(body: string, secondBody: string = body): string {
+    const home = path.join(TEST_ROOT, 'home');
+    const repo = path.join(home, 'plugins', 'bootstrap');
+    const claudeTwin = path.join(repo, 'plugins', 'workflow');
+    const codexTwin = path.join(repo, 'plugins', 'workflow-agents');
+    fs.mkdirSync(claudeTwin, { recursive: true });
+    fs.mkdirSync(codexTwin, { recursive: true });
+    declareSubPlugin(claudeTwin, 'claude');
+    declareSubPlugin(codexTwin, 'codex');
+    fs.writeFileSync(path.join(claudeTwin, 'always-on.md'), body);
+    fs.writeFileSync(path.join(codexTwin, 'always-on.md'), secondBody);
+    return home;
+  }
+
+  it('emits identical always-on.md across Claude and Codex sibling sub-plugins exactly once for opencode and agy', async () => {
+    const sentinel = 'SENTINEL_TWIN_WORKFLOW_RULES_4a2c';
+    const body = `# Workflow rules\n\n${sentinel}\n`;
+    const home = seedTwinSubPlugins(body);
+    const homedirSpy = vi.spyOn(os, 'homedir').mockReturnValue(home);
+    try {
+      const oc = group('ag-dedupe-opencode', 'dedupe-opencode');
+      await seed(oc);
+      await composeGroupClaudeMd(oc, 'opencode', {});
+      expect(countOccurrences(docOf(oc.folder), sentinel)).toBe(1);
+      expect(countOccurrences(agentsDoc(oc.folder), sentinel)).toBe(1);
+
+      const agy = group('ag-dedupe-agy', 'dedupe-agy');
+      await seed(agy);
+      const overflowPath = path.join(TEST_ROOT, 'agy-config', agy.folder, 'AGENTS.md');
+      fs.mkdirSync(path.dirname(overflowPath), { recursive: true });
+      await composeGroupClaudeMd(agy, 'agy', {
+        instructionLayout: { maxBytesPerFile: 23500, overflowPath, composesPluginRulesets: true },
+      });
+      const overflow = fs.readFileSync(overflowPath, 'utf-8');
+      expect(countOccurrences(docOf(agy.folder), sentinel)).toBe(1);
+      expect(countOccurrences(agentsDoc(agy.folder) + overflow, sentinel)).toBe(1);
+    } finally {
+      homedirSpy.mockRestore();
+    }
+  });
+
+  it('lets an agy splitAgentsDoc group fit within maxBytesPerFile when two identical copies would overflow', async () => {
+    const MAX = 3500;
+    const sentinel = 'SENTINEL_AGY_CAP_FIT_7e1b';
+    const payload = `${sentinel}\n${'x'.repeat(2400)}\n`;
+    const distinctPayload = `${sentinel}_ALT\n${'y'.repeat(2400)}\n`;
+
+    const homedirSpy = vi.spyOn(os, 'homedir').mockReturnValue(seedTwinSubPlugins(payload));
+    try {
+      const fits = group('ag-dedupe-agy-fits', 'dedupe-agy-fits');
+      await seed(fits);
+      const overflowPath = path.join(TEST_ROOT, 'agy-config', fits.folder, 'AGENTS.md');
+      fs.mkdirSync(path.dirname(overflowPath), { recursive: true });
+      await composeGroupClaudeMd(fits, 'agy', {
+        instructionLayout: { maxBytesPerFile: MAX, overflowPath, composesPluginRulesets: true },
+      });
+      const workspace = agentsDoc(fits.folder);
+      const overflow = fs.readFileSync(overflowPath, 'utf-8');
+      expect(Buffer.byteLength(workspace, 'utf-8')).toBeLessThanOrEqual(MAX);
+      expect(Buffer.byteLength(overflow, 'utf-8')).toBeLessThanOrEqual(MAX);
+      expect(countOccurrences(workspace + overflow, sentinel)).toBe(1);
+      expect(countOccurrences(docOf(fits.folder), sentinel)).toBe(1);
+    } finally {
+      homedirSpy.mockRestore();
+    }
+
+    const homedirSpy2 = vi.spyOn(os, 'homedir').mockReturnValue(seedTwinSubPlugins(payload, distinctPayload));
+    try {
+      const overflows = group('ag-dedupe-agy-overflow', 'dedupe-agy-overflow');
+      await seed(overflows);
+      const overflowPath = path.join(TEST_ROOT, 'agy-config', overflows.folder, 'AGENTS.md');
+      fs.mkdirSync(path.dirname(overflowPath), { recursive: true });
+      await expect(
+        composeGroupClaudeMd(overflows, 'agy', {
+          instructionLayout: { maxBytesPerFile: MAX, overflowPath, composesPluginRulesets: true },
+        }),
+      ).rejects.toThrow(/do not fit in two files of 3500 bytes/);
+    } finally {
+      homedirSpy2.mockRestore();
+    }
+  });
+
+  it('still emits the remaining twin once when excludePlugins excludes the first twin', async () => {
+    const sentinel = 'SENTINEL_EXCLUDED_FIRST_TWIN_9b3d';
+    const home = seedTwinSubPlugins(`${sentinel}\n`);
+    const homedirSpy = vi.spyOn(os, 'homedir').mockReturnValue(home);
+    try {
+      const exclWorkflow = group('ag-dedupe-excl-workflow', 'dedupe-excl-workflow');
+      await seed(exclWorkflow);
+      setExcludePlugins(exclWorkflow.folder, ['bootstrap/plugins/workflow']);
+      await composeGroupClaudeMd(exclWorkflow, 'opencode', {});
+      expect(countOccurrences(agentsDoc(exclWorkflow.folder), sentinel)).toBe(1);
+
+      const exclAgents = group('ag-dedupe-excl-agents', 'dedupe-excl-agents');
+      await seed(exclAgents);
+      setExcludePlugins(exclAgents.folder, ['bootstrap/plugins/workflow-agents']);
+      await composeGroupClaudeMd(exclAgents, 'opencode', {});
+      expect(countOccurrences(agentsDoc(exclAgents.folder), sentinel)).toBe(1);
+    } finally {
+      homedirSpy.mockRestore();
+    }
+  });
+
+  it('emits both rulesets when two sub-plugins have distinct always-on.md content', async () => {
+    const first = 'SENTINEL_DISTINCT_FIRST_2c8f';
+    const second = 'SENTINEL_DISTINCT_SECOND_6d4a';
+    const home = seedTwinSubPlugins(`${first}\n`, `${second}\n`);
+    const homedirSpy = vi.spyOn(os, 'homedir').mockReturnValue(home);
+    try {
+      const ag = group('ag-dedupe-distinct', 'dedupe-distinct');
+      await seed(ag);
+      await composeGroupClaudeMd(ag, 'opencode', {});
+      const doc = agentsDoc(ag.folder);
+      expect(countOccurrences(doc, first)).toBe(1);
+      expect(countOccurrences(doc, second)).toBe(1);
+    } finally {
+      homedirSpy.mockRestore();
+    }
+  });
+
+  it('emits once when operator .nanoclaw-always-on.md matches a sub-plugin always-on.md', async () => {
+    const sentinel = 'SENTINEL_OVERRIDE_DUP_SUB_5e2a';
+    const home = seedTwinSubPlugins(`${sentinel}\n`);
+    fs.writeFileSync(path.join(home, 'plugins', 'bootstrap', '.nanoclaw-always-on.md'), `${sentinel}\n`);
+    const homedirSpy = vi.spyOn(os, 'homedir').mockReturnValue(home);
+    try {
+      const ag = group('ag-dedupe-override', 'dedupe-override');
+      await seed(ag);
+      await composeGroupClaudeMd(ag, 'opencode', {});
+      expect(countOccurrences(docOf(ag.folder), sentinel)).toBe(1);
+      expect(countOccurrences(agentsDoc(ag.folder), sentinel)).toBe(1);
+    } finally {
+      homedirSpy.mockRestore();
+    }
+  });
+
+  it('treats CRLF and LF identical always-on.md files as duplicates and emits once', async () => {
+    const line1 = 'SENTINEL_CRLF_LINE_ONE_3f1c';
+    const line2 = 'SENTINEL_CRLF_LINE_TWO_8a9e';
+    const home = seedTwinSubPlugins(`${line1}\r\n\r\n${line2}\r\n`, `${line1}\n\n${line2}\n`);
+    const homedirSpy = vi.spyOn(os, 'homedir').mockReturnValue(home);
+    try {
+      const ag = group('ag-dedupe-crlf', 'dedupe-crlf');
+      await seed(ag);
+      await composeGroupClaudeMd(ag, 'opencode', {});
+      const doc = agentsDoc(ag.folder);
+      expect(countOccurrences(doc, line1)).toBe(1);
+      expect(countOccurrences(doc, line2)).toBe(1);
+    } finally {
+      homedirSpy.mockRestore();
+    }
+  });
+
+  it('keeps the earliest surviving key in sorted emission order across walked layouts', async () => {
+    const dupSentinel = 'SENTINEL_SORTED_DUP_1d7c';
+    const middleSentinel = 'SENTINEL_SORTED_MIDDLE_4e9b';
+    const home = path.join(TEST_ROOT, 'home');
+    const repo = path.join(home, 'plugins', 'bootstrap');
+    const rootAlpha = path.join(repo, 'alpha');
+    const rootMiddle = path.join(repo, 'middle');
+    const nestedBeta = path.join(repo, 'plugins', 'beta');
+    for (const [dir, text] of [
+      [rootAlpha, `${dupSentinel}\n`],
+      [rootMiddle, `${middleSentinel}\n`],
+      [nestedBeta, `${dupSentinel}\n`],
+    ] as const) {
+      fs.mkdirSync(dir, { recursive: true });
+      declareSubPlugin(dir);
+      fs.writeFileSync(path.join(dir, 'always-on.md'), text);
+    }
+    const homedirSpy = vi.spyOn(os, 'homedir').mockReturnValue(home);
+    try {
+      const ag = group('ag-dedupe-order', 'dedupe-order');
+      await seed(ag);
+      await composeGroupClaudeMd(ag, 'opencode', {});
+      const doc = agentsDoc(ag.folder);
+      expect(countOccurrences(doc, dupSentinel)).toBe(1);
+      expect(doc.indexOf(dupSentinel)).toBeLessThan(doc.indexOf(middleSentinel));
+    } finally {
+      homedirSpy.mockRestore();
+    }
+  });
+});

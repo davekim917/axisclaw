@@ -34,7 +34,7 @@ import { HostInboundProvenanceError, SessionDbMissingError } from './errors.js';
  * level would be enumerated as sessions by `resourceRoots` and other walkers.
  * Appears in the container as `/workspace/.host`.
  */
-export const HOST_INBOUND_DIR_NAME = '.host';
+const HOST_INBOUND_DIR_NAME = '.host';
 
 const SIDECAR_SUFFIXES = ['-journal', '-wal', '-shm'] as const;
 

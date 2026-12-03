@@ -3,7 +3,6 @@ import http from 'http';
 import type { Chat } from 'chat';
 
 import { log } from './log.js';
-import { register, dispatch } from './dashboard/router.js';
 
 const DEFAULT_PORT = 3000;
 
@@ -16,7 +15,7 @@ const webhookRoutes = new Map<string, WebhookEntry>();
 let server: http.Server | null = null;
 
 /** Convert Node.js IncomingMessage to a Web API Request. */
-// 8 MiB cap: every endpoint takes small JSON, and this stops one multi-GB POST (even unauthenticated) from OOMing.
+// 8 MiB cap: every webhook takes small JSON, and this stops one multi-GB POST (even unauthenticated) from OOMing.
 const MAX_REQUEST_BODY_BYTES = 8 * 1024 * 1024;
 
 class RequestTooLargeError extends Error {
@@ -79,26 +78,31 @@ export function registerWebhookAdapter(chat: Chat, adapterName: string, routingP
   const key = routingPath ?? adapterName;
   webhookRoutes.set(key, { chat, adapterName });
 
-  register('POST', `/webhook/${key}`, async (webReq) => {
-    const entry = webhookRoutes.get(key);
-    if (!entry) {
-      return new Response(`Unknown adapter: ${key}`, { status: 404 });
-    }
-    // eslint-disable-next-line @typescript-eslint/no-explicit-any
-    const webhooks = entry.chat.webhooks as Record<string, (r: Request, opts?: any) => Promise<Response>>;
-    const handler = webhooks[entry.adapterName];
-    return handler(webReq, {
-      waitUntil: (p: Promise<unknown>) => {
-        p.catch(() => {});
-      },
-    });
-  });
-
   ensureServerStarted();
   log.info('Webhook adapter registered', { adapter: adapterName, path: `/webhook/${key}` });
 }
 
-/** Idempotent; the dashboard bootstrap calls it too, so the server is up with no webhook adapter registered. */
+async function dispatch(webReq: Request): Promise<Response> {
+  const { pathname } = new URL(webReq.url);
+  const key = pathname.startsWith('/webhook/') ? pathname.slice('/webhook/'.length) : null;
+  const entry = webReq.method === 'POST' && key !== null ? webhookRoutes.get(key) : undefined;
+  if (!entry) {
+    return new Response(JSON.stringify({ error: 'not_found' }), {
+      status: 404,
+      headers: { 'Content-Type': 'application/json' },
+    });
+  }
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  const webhooks = entry.chat.webhooks as Record<string, (r: Request, opts?: any) => Promise<Response>>;
+  const handler = webhooks[entry.adapterName];
+  return handler(webReq, {
+    waitUntil: (p: Promise<unknown>) => {
+      p.catch(() => {});
+    },
+  });
+}
+
+/** Idempotent. */
 export function ensureServerStarted(): void {
   if (server) return;
 
@@ -108,12 +112,7 @@ export function ensureServerStarted(): void {
     // The body is fully try/caught, so this IIFE never rejects and `void` is safe.
     void (async () => {
       try {
-        const webReq = await toWebRequest(req);
-        const result = await dispatch(webReq, req, res);
-        if (result !== null) {
-          await fromWebResponse(result, res);
-        }
-        // null → handler already wrote to res directly (SSE bypass)
+        await fromWebResponse(await dispatch(await toWebRequest(req)), res);
       } catch (err) {
         if (err instanceof RequestTooLargeError) {
           log.warn('Request body too large — rejected', { url: req.url, max: MAX_REQUEST_BODY_BYTES });

@@ -44,7 +44,7 @@ import { createDestination } from '../agent-to-agent/db/agent-destinations.js';
 import { registerApprovalHandler, requestApproval } from '../approvals/primitive.js';
 import { handleApprovalsResponse, resolveApprovalFromHost } from '../approvals/response-handler.js';
 import { upsertUser } from '../permissions/db/users.js';
-import { grantRole } from '../permissions/db/user-roles.js';
+import { grantRole, revokeRole } from '../permissions/db/user-roles.js';
 import { formatChoiceResponse, REQUEST_CHOICE_ACTION, retireUnscopedReleaseCards, SUPERSEDED_LINE } from './choice.js';
 
 vi.mock('../../container-runner.js', async (importOriginal) => ({
@@ -1089,6 +1089,7 @@ describe('request_choice click authority and resolution', () => {
       messageId: 'pm-1',
       text: `${ASK_TEXT}\n\n✅ Ship all (2) — Admin One`,
       clearActions: true,
+      outcome: '✅ Ship all (2) — Admin One',
     });
   });
 
@@ -1265,6 +1266,32 @@ describe('request_choice click authority and resolution', () => {
 });
 
 describe('request_choice approvers', () => {
+  const CARD_OWNER = `${CHANNEL}:owner-9`;
+
+  beforeEach(async () => {
+    await upsertUser({ id: CARD_OWNER, kind: CHANNEL, display_name: 'Owner Nine', created_at: now() });
+    await grantRole({ user_id: CARD_OWNER, role: 'owner', agent_group_id: null, granted_by: null, granted_at: now() });
+  });
+
+  it('the owner answers a card that names only someone else', async () => {
+    const row = (await ask(session, { approvers: [ADMIN] }))!;
+
+    await click(row.approval_id, 'hold', CARD_OWNER);
+
+    expect(notes()).toHaveLength(1);
+    expect(notes()[0].text).toContain('user_id=slack-fixture%3Aowner-9');
+    expect(await getPendingApproval(row.approval_id)).toBeUndefined();
+  });
+
+  it('a card naming the owner and an admin takes the admin click', async () => {
+    const row = (await ask(session, { approvers: [CARD_OWNER, ADMIN] }))!;
+
+    await click(row.approval_id, 'hold', ADMIN);
+
+    expect(notes()).toHaveLength(1);
+    expect(notes()[0].text).toContain('user_id=slack-fixture%3Aadmin-1');
+  });
+
   it('a narrowed card refuses an admin who is not listed, and answers for one who is', async () => {
     const row = (await ask(session, { approvers: [ADMIN] }))!;
 
@@ -1456,16 +1483,52 @@ describe('ncl approvals choose: the owner answers from the host', () => {
     expect(notes()).toEqual([]);
   });
 
-  it('refuses a card whose approvers do not include the owner, naming them, and leaves it open', async () => {
+  it('answers as the listed owner when two owners share the card channel', async () => {
+    const second = `${CHANNEL}:owner-2`;
+    await upsertUser({ id: second, kind: CHANNEL, display_name: 'Owner Two', created_at: now() });
+    await grantRole({ user_id: second, role: 'owner', agent_group_id: null, granted_by: null, granted_at: now() });
+    const row = (await ask(session, { approvers: [second, ADMIN] }))!;
+
+    expect((await choose(row.approval_id, 'hold')).ok).toBe(true);
+    expect(notes()[0].text).toContain('user_id=slack-fixture%3Aowner-2');
+  });
+
+  it('refuses a card that names neither of two owners on its channel, and leaves it open', async () => {
+    const second = `${CHANNEL}:owner-2`;
+    await upsertUser({ id: second, kind: CHANNEL, display_name: 'Owner Two', created_at: now() });
+    await grantRole({ user_id: second, role: 'owner', agent_group_id: null, granted_by: null, granted_at: now() });
+    const row = (await ask(session, { approvers: [ADMIN] }))!;
+
+    const message = refusal(await choose(row.approval_id, 'hold'));
+
+    expect(message).toMatch(/^More than one owner identity could answer this card \(.+\); answer on the card\.$/);
+    expect(message).toContain(OWNER);
+    expect(message).toContain(second);
+    expect((await getPendingApproval(row.approval_id))?.status).toBe('pending');
+    expect(notes()).toEqual([]);
+  });
+
+  it('refuses when no owner has an identity on the card channel, and leaves it open', async () => {
+    await revokeRole(OWNER, 'owner', null);
+    const elsewhere = 'discord-fixture:owner-9';
+    await upsertUser({ id: elsewhere, kind: 'discord-fixture', display_name: 'Owner Elsewhere', created_at: now() });
+    await grantRole({ user_id: elsewhere, role: 'owner', agent_group_id: null, granted_by: null, granted_at: now() });
     const row = (await ask(session, { approvers: [ADMIN] }))!;
 
     expect(refusal(await choose(row.approval_id, 'hold'))).toBe(
-      "The owner is not among this card's approvers. Only Admin One can answer this card.",
+      `The owner has no identity on this card's channel (${CHANNEL}), so cannot answer it.`,
     );
     expect((await getPendingApproval(row.approval_id))?.status).toBe('pending');
     expect(notes()).toEqual([]);
-    expect(after(1)).toEqual([]);
-    expect(vi.mocked(notifyOwner)).not.toHaveBeenCalled();
+  });
+
+  it('answers a card whose approvers do not include the owner', async () => {
+    const row = (await ask(session, { approvers: [ADMIN] }))!;
+
+    expect((await choose(row.approval_id, 'hold')).ok).toBe(true);
+    expect(await getPendingApproval(row.approval_id)).toBeUndefined();
+    expect(notes()).toHaveLength(1);
+    expect(notes()[0].text).toContain('value=hold');
   });
 
   it('refuses an option the card does not offer and leaves it open', async () => {

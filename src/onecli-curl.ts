@@ -19,12 +19,13 @@ export function onecliAuthConfigLine(): string | undefined {
   return ONECLI_API_KEY ? `header = "Authorization: Bearer ${curlConfigEscape(ONECLI_API_KEY)}"\n` : undefined;
 }
 
+const CURL_EXIT_TIMED_OUT = 28;
 const CURL_EXIT_MEANINGS: Record<number, string> = {
   3: 'malformed URL',
   6: 'could not resolve host',
   7: 'could not connect',
   22: 'HTTP error response',
-  28: 'timed out',
+  [CURL_EXIT_TIMED_OUT]: 'timed out',
   35: 'TLS handshake failed',
   52: 'empty reply from server',
   56: 'failure receiving data',
@@ -35,6 +36,8 @@ export class OnecliCurlError extends Error {
   constructor(
     readonly label: string,
     readonly detail: string,
+    /** The server may have carried the request out: only curl's own limit passed. */
+    readonly timedOut = false,
   ) {
     super(`OneCLI ${label} failed: ${detail}`);
     this.name = 'OnecliCurlError';
@@ -50,7 +53,11 @@ export function sanitizeCurlFailure(label: string, error: unknown): OnecliCurlEr
   if (typeof e.signal === 'string' && e.signal) return new OnecliCurlError(label, `curl killed by ${e.signal}`);
   if (typeof e.code === 'number') {
     const meaning = CURL_EXIT_MEANINGS[e.code];
-    return new OnecliCurlError(label, `curl exit code ${e.code}${meaning ? ` (${meaning})` : ''}`);
+    return new OnecliCurlError(
+      label,
+      `curl exit code ${e.code}${meaning ? ` (${meaning})` : ''}`,
+      e.code === CURL_EXIT_TIMED_OUT,
+    );
   }
   // A string `code` is Node's own (ENOENT, EPIPE): a fixed identifier, not text.
   if (typeof e.code === 'string' && e.code) return new OnecliCurlError(label, `curl could not be run (${e.code})`);

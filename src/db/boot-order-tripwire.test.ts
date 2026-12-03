@@ -9,7 +9,7 @@
  * failure would land at boot — but as an opaque throw from a helper rather than
  * as a named invariant, which is why the ordering is pinned here instead.
  *
- * Same style, and the same reason for existing, as the #370 ordering case in
+ * Same style, and the same reason for existing, as the ordering case in
  * src/archive-write-path.test.ts ("materializes the archive schema before
  * anything that can spawn"): a text scan over src/main.ts with comment lines
  * stripped first, because the prose in that file names these calls on purpose.
@@ -32,13 +32,6 @@ describe('central-DB boot order in src/main.ts', () => {
     expect(index, `src/main.ts no longer contains ${needle}`).toBeGreaterThan(-1);
     return index;
   };
-
-  it('awaits initDb', () => {
-    expect(
-      main,
-      'initDb() is async from seam 3 PR 1; an unawaited call leaves the driver unset for everything below it',
-    ).toMatch(/await initDb\(/);
-  });
 
   it('runs migrations only after the driver exists', () => {
     expect(at('await initDb(')).toBeLessThan(at('runMigrations('));

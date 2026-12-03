@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it } from 'bun:test';
+import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -7,7 +8,7 @@ import { _resetConfig, _setConfigForTest } from './config.js';
 import { getUndeliveredMessages } from './db/messages-out.js';
 import { getInboundDb } from './mailbox/sqlite/connection.js';
 import { MEMORY_SESSION_HOOK } from './memory/session-hook.js';
-import { getCredentialSlot, queueWorkContinuation, setCredentialSlot } from './modules/mailbox/session-state.js';
+import { getCredentialRefusals, queueWorkContinuation } from './modules/mailbox/session-state.js';
 import { closeSessionDb, initTestSessionDb } from './modules/mailbox/testing.js';
 import { runPollLoop } from './poll-loop.js';
 import { _setSdkQueryForTesting, ClaudeProvider } from './providers/claude.js';
@@ -151,16 +152,22 @@ afterEach(() => {
   fs.rmSync(home, { recursive: true, force: true });
 });
 
-describe('a saved slot the API refuses', () => {
-  it('moves the turn to the next slot, saves that slot, and the next spawn starts there', async () => {
-    setCredentialSlot('claude', 'CLAUDE_CODE_OAUTH_TOKEN_2');
-    outcomes.b = 'revoked';
+const refused = () => {
+  const held = Object.keys(getCredentialRefusals('claude'));
+  return Object.entries(RING)
+    .filter(([, token]) => held.includes(createHash('sha256').update(token).digest('hex')))
+    .map(([name]) => name);
+};
+
+describe('a slot the API refuses', () => {
+  it('moves the turn to the next slot, records the refusal, and the next spawn skips the refused slot', async () => {
+    outcomes.a = 'revoked';
     inbound('m1');
 
     await runUntil(spawnProvider(), answered);
 
-    expect(asked).toEqual(['b', 'c']);
-    expect(getCredentialSlot('claude')).toBe('CLAUDE_CODE_OAUTH_TOKEN_3');
+    expect(asked).toEqual(['a', 'b']);
+    expect(refused()).toEqual(['CLAUDE_CODE_OAUTH_TOKEN']);
     expect(chat().join()).not.toContain('Failed to authenticate');
     // The CLI strips only the name it reads, so the kept primary must never reach its children.
     expect(cliEnvNames).not.toContain('CLAUDE_CODE_OAUTH_TOKEN_0');
@@ -168,23 +175,23 @@ describe('a saved slot the API refuses', () => {
     asked = [];
     inbound('m2');
     await runUntil(spawnProvider(), () => asked.length > 0);
-    expect(asked).toEqual(['c']);
+    expect(asked).toEqual(['b']);
   });
 });
 
 describe('a rate-limit rotation that lands on a refused slot', () => {
-  it('goes on to a working slot and saves that one', async () => {
+  it('goes on to a working slot and records both refusals', async () => {
     outcomes = { a: 'limited', b: 'revoked', c: 'ok' };
     inbound('m1');
 
     await runUntil(spawnProvider(), answered);
 
     expect(asked).toEqual(['a', 'b', 'c']);
-    expect(getCredentialSlot('claude')).toBe('CLAUDE_CODE_OAUTH_TOKEN_3');
+    expect(refused()).toEqual(['CLAUDE_CODE_OAUTH_TOKEN', 'CLAUDE_CODE_OAUTH_TOKEN_2']);
     expect(chat().join()).not.toContain('Failed to authenticate');
   });
 
-  it('with nowhere left to go, is not a recovery and saves nothing', async () => {
+  it('with nowhere left to go, is not a recovery, and records every refused slot', async () => {
     const { CLAUDE_CODE_OAUTH_TOKEN, CLAUDE_CODE_OAUTH_TOKEN_2 } = RING;
     const env = { CLAUDE_CODE_OAUTH_TOKEN, CLAUDE_CODE_OAUTH_TOKEN_2 };
     outcomes = { a: 'limited', b: 'revoked' };
@@ -194,7 +201,7 @@ describe('a rate-limit rotation that lands on a refused slot', () => {
     await runUntil(provider, () => chat().length > 0);
 
     expect(asked).toEqual(['a', 'b']);
-    expect(getCredentialSlot('claude')).toBeUndefined();
+    expect(refused()).toEqual(['CLAUDE_CODE_OAUTH_TOKEN', 'CLAUDE_CODE_OAUTH_TOKEN_2']);
     expect(chat().join()).toContain('hit your session limit');
     expect(chat().join()).not.toContain('Failed to authenticate');
 
@@ -204,7 +211,17 @@ describe('a rate-limit rotation that lands on a refused slot', () => {
     inbound('m2');
     await runUntil(provider, answered);
     expect(asked).toEqual(['b', 'a']);
-    expect(getCredentialSlot('claude')).toBe('CLAUDE_CODE_OAUTH_TOKEN');
+    expect(refused()).toEqual(['CLAUDE_CODE_OAUTH_TOKEN_2']);
+  });
+
+  it('records no refusal for a slot that answered the retry with a server overload', async () => {
+    outcomes = { a: 'limited', b: 'overloaded', c: 'ok' };
+    inbound('m1');
+
+    await runUntil(spawnProvider(), answered);
+
+    expect(asked).toEqual(['a', 'b', 'c']);
+    expect(refused()).toEqual(['CLAUDE_CODE_OAUTH_TOKEN']);
   });
 
   it('never tries that slot again in this container', async () => {
@@ -223,7 +240,7 @@ describe('a rate-limit rotation that lands on a refused slot', () => {
 });
 
 describe('when no slot can take the turn', () => {
-  it('ends every-slot-refused with the error, once each, and saves nothing', async () => {
+  it('ends every-slot-refused with the error, once each', async () => {
     outcomes = { a: 'revoked', b: 'revoked', c: 'revoked' };
     inbound('m1');
 
@@ -232,7 +249,7 @@ describe('when no slot can take the turn', () => {
     expect(asked).toEqual(['a', 'b', 'c']);
     expect(chat()).toHaveLength(1);
     expect(chat()[0]).toContain(REVOKED_TEXT);
-    expect(getCredentialSlot('claude')).toBeUndefined();
+    expect(refused()).toEqual(['CLAUDE_CODE_OAUTH_TOKEN', 'CLAUDE_CODE_OAUTH_TOKEN_2']);
   });
 
   it.each([
@@ -260,7 +277,7 @@ describe('a durable continuation', () => {
     await runUntil(spawnProvider(), () => asked.includes('b'));
 
     expect(asked).toEqual(['a', 'b']);
-    expect(getCredentialSlot('claude')).toBe('CLAUDE_CODE_OAUTH_TOKEN_2');
+    expect(refused()).toEqual(['CLAUDE_CODE_OAUTH_TOKEN']);
   });
 
   it('stays on its slot through a server overload, which says the credential is fine', async () => {
@@ -270,7 +287,7 @@ describe('a durable continuation', () => {
     await runUntil(spawnProvider(), () => asked.length > 0);
 
     expect(asked).toEqual(['a']);
-    expect(getCredentialSlot('claude')).toBeUndefined();
+    expect(refused()).toEqual([]);
   });
 
   it('does not start another attempt once a repository fence has landed', async () => {

@@ -4,13 +4,13 @@
 # PR. See groups/_ops/specs/fleet-hardening/phase5-preview-envs.md ("Freeze
 # PRs") for the verified mechanics this implements:
 #
-#   - An EMPTY commit on a branch produces zero previews (verified live,
-#     PR #759: 35 minutes, zero preview events). Render only builds a preview
+#   - An EMPTY commit on a branch produces zero previews (verified live:
+#     35 minutes, zero preview events). Render only builds a preview
 #     when the PR diff touches the service's rootDir, so this script instead
 #     adds ONE marker commit creating `.render-freeze` (containing the target
 #     SHA) under each service's root dir (the *_PREFIX env) — build-inert (nothing
 #     imports a dotfile), but a real diff.
-#   - Draft PRs DO trigger previews (verified live, PR #775: draft from
+#   - Draft PRs DO trigger previews (verified live: draft from
 #     creation, labeled at creation, both previews within 30s). Draft is also
 #     the right shape independent of that fact: a placeholder that can't be
 #     merged by accident and never enters review lanes.

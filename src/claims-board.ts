@@ -1,13 +1,12 @@
 /**
- * Work claims rendered as a board section. Owns no staleness rule of its own: it uses
+ * Reads a workgroup's work claims for the dashboard and digests. Owns no staleness rule of its own: it uses
  * `modules/claims/escalation.ts`, so the board and the dashboard's `escalated` badge can't disagree.
  */
 
 import fs from 'fs';
 import path from 'path';
 
-import { TIMEZONE } from './config.js';
-import { containedRealpath, readContainedFile } from './dashboard/api/attention-fs.js';
+import { containedRealpath, readContainedFile } from './contained-fs.js';
 import { log } from './log.js';
 import {
   claimsBaseDir,
@@ -16,7 +15,6 @@ import {
   isStalePastGrace,
   noteHeadline,
 } from './modules/claims/escalation.js';
-import { formatLocalTime } from './timezone.js';
 
 /** Past its TTL but inside the grace window — not yet an alert, already worth seeing. */
 type ClaimState = 'live' | 'expiring' | 'stale' | 'parked' | 'paused';
@@ -154,56 +152,4 @@ export function readClaims(workgroupId: string, now: number, root: string = clai
   return claims;
 }
 
-function duration(ms: number): string {
-  const mins = Math.round(Math.abs(ms) / 60000);
-  if (mins < 60) return `${mins}m`;
-  const hours = Math.abs(ms) / 3600000;
-  return hours < 10 ? `${hours.toFixed(1)}h` : `${Math.round(hours)}h`;
-}
-
-const SECTION: Record<ClaimState, { icon: string; label: string }> = {
-  stale: { icon: '🔴', label: 'Stale — nobody is coming back for these' },
-  paused: { icon: '⏸️', label: 'Paused — explicit operator hold' },
-  parked: { icon: '🅿️', label: 'Parked — needs an owner' },
-  expiring: { icon: '🟡', label: 'Past TTL — still inside the grace window' },
-  live: { icon: '🟢', label: 'Live' },
-};
 export const PARK_GRACE_MS = 24 * 60 * 60 * 1000;
-
-const ORDER: ClaimState[] = ['stale', 'paused', 'parked', 'expiring', 'live'];
-
-function stampLine(): string {
-  return `_claims as of ${formatLocalTime(new Date().toISOString(), TIMEZONE)} — source of truth: the claims/ directory_`;
-}
-
-export function renderClaims(claims: BoardClaim[], linkFor: (threadId: string) => string | null = () => null): string {
-  if (claims.length === 0) {
-    return `**Who’s on what** — _nothing claimed right now._\n\n${stampLine()}`;
-  }
-
-  const lines: string[] = [`**Who’s on what — ${claims.length}**`, ''];
-  for (const state of ORDER) {
-    const group = claims.filter((c) => c.state === state).sort((a, b) => b.staleMs - a.staleMs);
-    if (group.length === 0) continue;
-
-    lines.push(`${SECTION[state].icon} ${SECTION[state].label} · ${group.length}`);
-    for (const c of group) {
-      const age =
-        c.state === 'live'
-          ? `${duration(c.staleMs)} left`
-          : c.state === 'paused'
-            ? `paused ${duration(c.staleMs)}`
-            : c.state === 'parked'
-              ? `parked ${duration(c.staleMs)}`
-              : `${duration(c.staleMs)} past TTL`;
-      const url = c.threadId ? linkFor(c.threadId) : null;
-      const thread = url ? ` · [thread](${url})` : '';
-      const flagged = c.escalated ? ' · _escalated_' : '';
-      const note = c.note ? ` — ${c.note}` : '';
-      lines.push(`- \`${c.slug}\` — **${c.owner}**, ${age}${note}${thread}${flagged}`);
-    }
-    lines.push('');
-  }
-  lines.push(stampLine());
-  return lines.join('\n').trimEnd();
-}

@@ -54,13 +54,14 @@ function now(): string {
   return new Date().toISOString();
 }
 
-function humanMessage(id: string): InboundEvent {
+function humanMessage(id: string, native = true): InboundEvent {
   return {
     channelType: 'slack',
     platformId: 'slack:C0AAA',
     threadId: null,
     message: {
       id,
+      nativeId: native ? id : undefined,
       kind: 'chat-sdk',
       timestamp: now(),
       content: JSON.stringify({ text: 'run the migration', author: { userId: 'U1', fullName: 'Dana', isBot: false } }),
@@ -110,15 +111,21 @@ afterEach(async () => {
 describe('receipt reaction', () => {
   it('fires once for a message the agent took, not again for its duplicate delivery', async () => {
     const { routeInbound } = await import('./router.js');
-    await routeInbound(humanMessage('1786621700.000200'));
-    await routeInbound(humanMessage('1786621700.000200'));
-    expect(vi.mocked(ackInboundReceipt).mock.calls.map((c) => c[3])).toEqual(['1786621700.000200']);
+    await routeInbound(humanMessage('1700000700.000200'));
+    await routeInbound(humanMessage('1700000700.000200'));
+    expect(vi.mocked(ackInboundReceipt).mock.calls.map((c) => c[3])).toEqual(['1700000700.000200']);
+  });
+
+  it('never fires for a host-made inbound, which has no platform message to react to', async () => {
+    const { routeInbound } = await import('./router.js');
+    await routeInbound(humanMessage('stop-press:1700000700.000100:1', false));
+    expect(ackInboundReceipt).not.toHaveBeenCalled();
   });
 
   it('never fires when the inbound row could not be written', async () => {
     const { routeInbound } = await import('./router.js');
     state.failInsert = true;
-    await routeInbound(humanMessage('1786621700.000300')).catch(() => undefined);
+    await routeInbound(humanMessage('1700000700.000300')).catch(() => undefined);
     expect(ackInboundReceipt).not.toHaveBeenCalled();
   });
 });

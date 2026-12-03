@@ -101,9 +101,9 @@
 # across the seat; loading the same saved state file locally isn't a login).
 # One shared session for the whole run used to carry a previous screen's DOM
 # state — e.g. a nav drawer opened by an earlier screen's `steps` — into every
-# later screenshot; acme-pr-pr1792-cac47f6f1153-20260912T113129Z's three 390px
-# shots all showed the drawer open, and the shadow critic graded all three
-# BROKEN partly on that capture artifact, which corrupts the agreement score
+# later screenshot, so narrow shots showed the drawer open
+# and the shadow critic graded them BROKEN on that capture
+# artifact, which corrupts the agreement score
 # the whole critic feature is judged on. A same-URL, same-viewport `open` can
 # look like a fresh load while a SPA keeps UI state in localStorage/session
 # state across it (see `record start` dropping `localStorage` for the same
@@ -113,7 +113,7 @@
 # reader can tell a real default state from a leftover one.
 #
 # Real syntax verified against agent-browser 0.33.0 in the agent image
-# (`docker run --rm --entrypoint bash nanoclaw-agent-v2-2a38bd3e:latest`):
+# (`docker run --rm --entrypoint bash <agent image>`):
 #   - `click "text=..."` is NOT a selector agent-browser understands — CSS/
 #     XPath only (`click --help`). The text locator is `find text "<v>" click`.
 #   - `state load <path>` must run BEFORE `open`, in the same session: it sets
@@ -151,8 +151,8 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 MAX_SHOTS=8
 # Settling is measured, not slept: a capture is settled when the live page
-# still matches it pixel for pixel. A resize-driven drawer in the PR #1857
-# campaign was mid-slide right after the 390px switch; the freeze below stops
+# still matches it pixel for pixel. A resize-driven drawer
+# can be mid-slide right after the 390px switch; the freeze below stops
 # CSS-driven motion outright and this loop covers what CSS cannot (JS-driven
 # motion, late data).
 SETTLE_MAX_ATTEMPTS=4

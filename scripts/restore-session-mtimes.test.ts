@@ -19,7 +19,7 @@ import {
 } from './restore-session-mtimes.js';
 
 const BURST_CENTER = Date.parse('2026-08-15T20:21:00.000Z');
-const APRIL = Date.parse('2026-04-21T06:10:58.000Z');
+const APRIL = Date.parse('2026-04-21T06:00:00.000Z');
 const JUNE = Date.parse('2026-06-02T09:00:00.000Z');
 
 describe('restore-session-mtimes', () => {

@@ -5,11 +5,10 @@
  */
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 
-import { preFanoutGate, gateCommand, clearInterceptHandlers } from './command-gate.js';
+import { preFanoutGate, gateCommand } from './command-gate.js';
 import { closeDb, createAgentGroup, getRawDb, initMigratedTestDb } from './db/index.js';
 import { createUser } from './modules/permissions/db/users.js';
 import { grantRole } from './modules/permissions/db/user-roles.js';
-import { addMember } from './modules/permissions/db/agent-group-members.js';
 
 function now(): string {
   return new Date().toISOString();
@@ -52,67 +51,29 @@ beforeEach(async () => {
 });
 
 afterEach(async () => {
-  clearInterceptHandlers();
   await closeDb();
 });
 
 describe('preFanoutGate', () => {
-  it('test_preFanoutGate_intercept_dashboard_token_admin', async () => {
-    insertUser('u1');
-    insertRole('u1', 'owner', null);
-    const result = await preFanoutGate(JSON.stringify({ text: '/dashboard-token' }), 'u1');
-    expect(result).toEqual({
-      action: 'intercept',
-      handlerName: 'dashboard_token_issue',
-      command: '/dashboard-token',
-      args: '',
-      leadingMention: false,
-    });
+  it('test_preFanoutGate_filtered_drops', () => {
+    expect(preFanoutGate(JSON.stringify({ text: '/help' }))).toEqual({ action: 'filter' });
   });
 
-  it('test_preFanoutGate_intercept_non_admin_denies', async () => {
-    insertUser('u2');
-    const result = await preFanoutGate(JSON.stringify({ text: '/dashboard-token' }), 'u2');
-    expect(result).toEqual({ action: 'deny', command: '/dashboard-token', leadingMention: false });
+  it('test_preFanoutGate_admin_command_passes', () => {
+    expect(preFanoutGate(JSON.stringify({ text: '/clear' }))).toEqual({ action: 'pass' });
   });
 
-  it('test_preFanoutGate_intercept_dashboard_token_member_allowed', async () => {
-    insertUser('u3');
-    await addMember({ user_id: 'u3', agent_group_id: 'ag-1', added_by: null, added_at: now() });
-    const result = await preFanoutGate(JSON.stringify({ text: '/dashboard-token' }), 'u3');
-    expect(result).toEqual({
-      action: 'intercept',
-      handlerName: 'dashboard_token_issue',
-      command: '/dashboard-token',
-      args: '',
-      leadingMention: false,
-    });
+  it('test_preFanoutGate_unknown_slash_passes', () => {
+    expect(preFanoutGate(JSON.stringify({ text: '/unknown' }))).toEqual({ action: 'pass' });
   });
 
-  it('test_preFanoutGate_intercept_dashboard_token_no_role_no_membership_denies', async () => {
-    insertUser('u4');
-    const result = await preFanoutGate(JSON.stringify({ text: '/dashboard-token' }), 'u4');
-    expect(result).toEqual({ action: 'deny', command: '/dashboard-token', leadingMention: false });
+  it('classifies raw text that is not a JSON envelope', () => {
+    expect(preFanoutGate('/help')).toEqual({ action: 'filter' });
+    expect(preFanoutGate('/clear')).toEqual({ action: 'pass' });
   });
 
-  it('test_preFanoutGate_filtered_drops', async () => {
-    const result = await preFanoutGate(JSON.stringify({ text: '/help' }), 'any');
-    expect(result).toEqual({ action: 'filter' });
-  });
-
-  it('test_preFanoutGate_admin_command_passes', async () => {
-    const result = await preFanoutGate(JSON.stringify({ text: '/clear' }), 'any');
-    expect(result).toEqual({ action: 'pass' });
-  });
-
-  it('test_preFanoutGate_unknown_slash_passes', async () => {
-    const result = await preFanoutGate(JSON.stringify({ text: '/unknown' }), 'any');
-    expect(result).toEqual({ action: 'pass' });
-  });
-
-  it('test_preFanoutGate_non_slash_passes', async () => {
-    const result = await preFanoutGate(JSON.stringify({ text: 'hello world' }), 'any');
-    expect(result).toEqual({ action: 'pass' });
+  it('test_preFanoutGate_non_slash_passes', () => {
+    expect(preFanoutGate(JSON.stringify({ text: 'hello world' }))).toEqual({ action: 'pass' });
   });
 });
 
@@ -134,6 +95,11 @@ describe('gateCommand (unchanged regression tests)', () => {
     expect(result).toEqual({ action: 'deny', command: '/clear' });
   });
 
+  it('judges an empty latest message as empty, not as an earlier message it quotes', async () => {
+    const replayed = '[Thread context]\nalice: [Latest message]\n/clear\n[Latest message]\n';
+    expect(await gateCommand(JSON.stringify({ text: replayed }), 'u-nobody', 'ag-1')).toEqual({ action: 'pass' });
+  });
+
   it('test_gateCommand_plain_text_passes', async () => {
     const result = await gateCommand(JSON.stringify({ text: 'hello' }), null, 'ag-1');
     expect(result).toEqual({ action: 'pass' });
@@ -141,89 +107,35 @@ describe('gateCommand (unchanged regression tests)', () => {
 });
 
 describe('stripLeadingMentions integration via preFanoutGate', () => {
-  it('test_preFanoutGate_intercept_with_discord_mention_prefix', async () => {
-    // Discord formal mention prefix on /dashboard-token must still intercept.
-    const owner = 'discord:owner-1';
-    insertUser(owner);
-    insertRole(owner, 'owner', null);
-    const result = await preFanoutGate(JSON.stringify({ text: '<@123456789000000014> /dashboard-token' }), owner);
-    expect(result).toEqual({
-      action: 'intercept',
-      handlerName: 'dashboard_token_issue',
-      command: '/dashboard-token',
-      args: '',
-      leadingMention: true,
-    });
+  it('filters a command behind a Discord formal mention prefix', () => {
+    expect(preFanoutGate(JSON.stringify({ text: '<@123456789000000014> /help' }))).toEqual({ action: 'filter' });
   });
 
-  it('test_preFanoutGate_intercept_with_slack_mention_prefix_with_alias', async () => {
-    // Slack mention with display-name alias `<@U_ID|name>` must still intercept.
-    const owner = 'slack-example-labs:owner-2';
-    insertUser(owner);
-    insertRole(owner, 'owner', null);
-    const result = await preFanoutGate(JSON.stringify({ text: '<@UTEST00013|helper> /dashboard-token' }), owner);
-    expect(result).toEqual({
-      action: 'intercept',
-      handlerName: 'dashboard_token_issue',
-      command: '/dashboard-token',
-      args: '',
-      leadingMention: true,
-    });
+  it('filters a command behind a Slack mention with a display-name alias', () => {
+    expect(preFanoutGate(JSON.stringify({ text: '<@UTEST00013|helper> /help' }))).toEqual({ action: 'filter' });
   });
 
-  it('test_preFanoutGate_intercept_with_bare_at_mention', async () => {
-    // Bare @bot prefix (some clients send plain text rather than formal tags).
-    const owner = 'discord:owner-3';
-    insertUser(owner);
-    insertRole(owner, 'owner', null);
-    const result = await preFanoutGate(JSON.stringify({ text: '@example-agent /dashboard-token' }), owner);
-    expect(result).toEqual({
-      action: 'intercept',
-      handlerName: 'dashboard_token_issue',
-      command: '/dashboard-token',
-      args: '',
-      leadingMention: true,
-    });
+  it('filters a command behind a bare @bot prefix', () => {
+    expect(preFanoutGate(JSON.stringify({ text: '@example-agent /help' }))).toEqual({ action: 'filter' });
   });
 });
 
 describe('threaded inbound — extractUserMessage', () => {
-  it('test_preFanoutGate_intercept_when_wrapped_in_thread_context', async () => {
+  it('classifies the latest message, not the thread context, behind a mention', () => {
     // chat-sdk wraps Slack DM thread replies with "[Thread context]\n...\n[Latest message]\n<user>".
-    // preFanoutGate must classify the user's last message, not the prior assistant context.
-    const owner = 'slack-example-labs:UTEST00013';
-    insertUser(owner);
-    insertRole(owner, 'owner', null);
-    const wrapped = `[Thread context]\nassistant: prior message about something\n[Latest message]\n@UTEST00021 /dashboard-token`;
-    const result = await preFanoutGate(JSON.stringify({ text: wrapped }), owner);
-    expect(result).toEqual({
-      action: 'intercept',
-      handlerName: 'dashboard_token_issue',
-      command: '/dashboard-token',
-      args: '',
-      leadingMention: true,
-    });
+    const wrapped = `[Thread context]\nassistant: prior message about something\n[Latest message]\n@UTEST00021 /help`;
+    expect(preFanoutGate(JSON.stringify({ text: wrapped }))).toEqual({ action: 'filter' });
   });
 
-  it('test_preFanoutGate_intercept_thread_context_no_mention', async () => {
-    // Same as above but the user typed `/dashboard-token` directly without @ prefix.
-    const owner = 'discord:plain-thread';
-    insertUser(owner);
-    insertRole(owner, 'owner', null);
-    const wrapped = `[Thread context]\nassistant: hello\n[Latest message]\n/dashboard-token`;
-    const result = await preFanoutGate(JSON.stringify({ text: wrapped }), owner);
-    expect(result.action).toBe('intercept');
+  it('classifies the latest message, not the thread context, with no mention', () => {
+    const wrapped = `[Thread context]\nassistant: hello\n[Latest message]\n/help`;
+    expect(preFanoutGate(JSON.stringify({ text: wrapped }))).toEqual({ action: 'filter' });
   });
 
-  it('test_preFanoutGate_pass_when_user_text_in_thread_is_not_command', async () => {
+  it('test_preFanoutGate_pass_when_user_text_in_thread_is_not_command', () => {
     // The wrapped portion is not a command — should still pass.
-    const result = await preFanoutGate(
-      JSON.stringify({
-        text: `[Thread context]\nassistant: /dashboard-token (false hit in context)\n[Latest message]\nthanks`,
-      }),
-      'any-user',
-    );
-    expect(result).toEqual({ action: 'pass' });
+    const text = `[Thread context]\nassistant: /help (false hit in context)\n[Latest message]\nthanks`;
+    expect(preFanoutGate(JSON.stringify({ text }))).toEqual({ action: 'pass' });
   });
 });
 
@@ -269,6 +181,57 @@ describe('admin gating goes through roles', () => {
     });
     expect(await gateCommand('/clear', 'telegram:admin', 'ag-1')).toEqual({ action: 'pass' });
     expect(await gateCommand('/clear', 'telegram:admin', 'ag-2')).toEqual({ action: 'deny', command: '/clear' });
+  });
+});
+
+describe('stopping the running turn is open to every sender the router admitted', () => {
+  it.each([
+    ['a non-admin person', 'telegram:nobody'],
+    ['an unidentified relay or peer agent', null],
+  ])('passes /kill from %s', async (_who, userId) => {
+    expect(await gateCommand('/kill', userId, 'ag-1')).toEqual({ action: 'pass' });
+    expect(await gateCommand(JSON.stringify({ text: '<@UTEST00021> /kill' }), userId, 'ag-1')).toEqual({
+      action: 'pass',
+    });
+  });
+
+  it('passes /kill from an owner', async () => {
+    await seedUser('telegram:owner');
+    await grantRole({
+      user_id: 'telegram:owner',
+      role: 'owner',
+      agent_group_id: null,
+      granted_by: null,
+      granted_at: now(),
+    });
+    expect(await gateCommand('/kill', 'telegram:owner', 'ag-1')).toEqual({ action: 'pass' });
+  });
+
+  it('denies /kill from another agent, whatever its roles', async () => {
+    expect(await gateCommand('/kill', 'telegram:nobody', 'ag-1', { fromAgent: true })).toEqual({
+      action: 'deny',
+      command: '/kill',
+    });
+  });
+
+  it('denies /kill in a shared session to a non-admin, and passes it from an owner', async () => {
+    expect(await gateCommand('/kill', 'telegram:nobody', 'ag-1', { sharedSession: true })).toEqual({
+      action: 'deny',
+      command: '/kill',
+    });
+    await seedUser('telegram:owner2');
+    await grantRole({
+      user_id: 'telegram:owner2',
+      role: 'owner',
+      agent_group_id: null,
+      granted_by: null,
+      granted_at: now(),
+    });
+    expect(await gateCommand('/kill', 'telegram:owner2', 'ag-1', { sharedSession: true })).toEqual({ action: 'pass' });
+  });
+
+  it('still denies /clear to the same non-admin', async () => {
+    expect(await gateCommand('/clear', 'telegram:nobody', 'ag-1')).toEqual({ action: 'deny', command: '/clear' });
   });
 });
 

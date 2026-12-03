@@ -144,7 +144,7 @@ describe('what the command can reach', () => {
 
   it('refuses every other threads verb at group scope', async () => {
     const others = listCommands().filter((cmd) => cmd.resource === 'threads' && cmd.name !== 'threads-rename');
-    expect(others.map((cmd) => cmd.name).sort()).toEqual(['threads-help', 'threads-open']);
+    expect(others.map((cmd) => cmd.name).sort()).toEqual(['threads-help', 'threads-open', 'threads-steer']);
 
     for (const cmd of others) {
       expect(codeOf(await run(cmd.name, {})), cmd.name).toBe('forbidden');

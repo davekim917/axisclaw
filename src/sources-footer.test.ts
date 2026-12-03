@@ -14,8 +14,9 @@ import {
 } from './sources-footer.js';
 
 const ORIGIN = 'https://acme.looker.example';
-const ctx: SourcesFooterContext = { lookerOrigin: ORIGIN, timezone: 'America/New_York' };
-const LAST_CALL = 'last call Nov 3, 2026, 9:02 AM EST';
+const NOW = new Date('2026-11-03T20:00:00.000Z');
+const ctx: SourcesFooterContext = { lookerOrigin: ORIGIN, timezone: 'America/New_York', now: NOW };
+const SHEET_URL = 'https://docs.google.com/spreadsheets/d/SHEET_ID_1234/edit';
 
 const payload = {
   version: 1,
@@ -43,17 +44,60 @@ const payload = {
 };
 
 describe('buildSourcesFooter + renderSourcesFooter', () => {
-  it('renders one labelled line with links built from host config', () => {
+  it('renders one italic line, systems joined by +, with links built from host config', () => {
     const segments = buildSourcesFooter(payload, ctx)!;
     expect(renderSourcesFooter(segments, undefined)).toBe(
-      `Data read (recorded) · Looker: sales/orders (3 queries) · Snowflake: ANALYTICS.FCT_ORDERS (1 query) · Sheets: Summary (2 reads) · ${LAST_CALL}`,
+      'Sources (recorded) · Looker · sales.orders · 3 queries + Snowflake · ANALYTICS.FCT_ORDERS · 1 query + Sheets · Summary · 2 reads · 9:02am ET',
     );
     expect(renderSourcesFooter(segments, 'slack-mrkdwn')).toBe(
-      `Data read (recorded) · Looker: <${ORIGIN}/explore/sales/orders|sales/orders> (3 queries) · Snowflake: ANALYTICS.FCT_ORDERS (1 query) · Sheets: <https://docs.google.com/spreadsheets/d/SHEET_ID_1234/edit|Summary> (2 reads) · ${LAST_CALL}`,
+      `_Sources (recorded) · Looker · <${ORIGIN}/explore/sales/orders|sales.orders> · 3 queries + Snowflake · ANALYTICS.FCT_ORDERS · 1 query + Sheets · <${SHEET_URL}|Summary> · 2 reads · 9:02am ET_`,
     );
     expect(renderSourcesFooter(segments, 'discord-markdown')).toBe(
-      `Data read \\(recorded\\) · Looker: [sales/orders](<${ORIGIN}/explore/sales/orders>) \\(3 queries\\) · Snowflake: ANALYTICS.FCT\\_ORDERS \\(1 query\\) · Sheets: [Summary](<https://docs.google.com/spreadsheets/d/SHEET_ID_1234/edit>) \\(2 reads\\) · ${LAST_CALL.replace(/[(),]/g, (c) => (c === ',' ? c : `\\${c}`))}`,
+      `*Sources \\(recorded\\) · Looker · [sales.orders](<${ORIGIN}/explore/sales/orders>) · 3 queries + Snowflake · ANALYTICS.FCT\\_ORDERS · 1 query + Sheets · [Summary](<${SHEET_URL}>) · 2 reads · 9:02am ET*`,
     );
+  });
+
+  it('says Source for one object in one system, and dates a last call from another day in the group zone', () => {
+    const one = {
+      version: 1,
+      systems: [
+        {
+          system: 'looker',
+          origin: ORIGIN,
+          calls: 6,
+          lastAt: '2026-11-12T16:57:00.000Z',
+          objects: [{ kind: 'explore', model: 'acme_retail', explore: 'order_items' }],
+        },
+      ],
+    };
+    const url = `${ORIGIN}/explore/acme_retail/order_items`;
+    const sameDay = buildSourcesFooter(one, { ...ctx, now: new Date('2026-11-12T23:00:00.000Z') })!;
+    expect(renderSourcesFooter(sameDay, 'slack-mrkdwn')).toBe(
+      `_Source (recorded) · Looker · <${url}|acme_retail.order_items> · 6 queries · 11:57am ET_`,
+    );
+    expect(renderSourcesFooter(sameDay, 'discord-markdown')).toBe(
+      `*Source \\(recorded\\) · Looker · [acme\\_retail.order\\_items](<${url}>) · 6 queries · 11:57am ET*`,
+    );
+    // 04:30 UTC on the 13th is still the 12th in New York, so the date stays off.
+    const lateEvening = buildSourcesFooter(one, { ...ctx, now: new Date('2026-11-13T04:30:00.000Z') })!;
+    expect(renderSourcesFooter(lateEvening, undefined)).toBe(
+      'Source (recorded) · Looker · acme_retail.order_items · 6 queries · 11:57am ET',
+    );
+    const nextDay = buildSourcesFooter(one, { ...ctx, now: new Date('2026-11-13T15:00:00.000Z') })!;
+    expect(renderSourcesFooter(nextDay, 'slack-mrkdwn')).toBe(
+      `_Source (recorded) · Looker · <${url}|acme_retail.order_items> · 6 queries · Nov 12, 11:57am ET_`,
+    );
+    expect(renderSourcesFooter(nextDay, 'discord-markdown')).toBe(
+      `*Source \\(recorded\\) · Looker · [acme\\_retail.order\\_items](<${url}>) · 6 queries · Nov 12, 11:57am ET*`,
+    );
+    const nextYear = buildSourcesFooter(one, { ...ctx, now: new Date('2027-01-05T15:00:00.000Z') })!;
+    expect(renderSourcesFooter(nextYear, undefined)).toMatch(/ · Nov 12, 2026, 11:57am ET$/);
+    const kolkata = buildSourcesFooter(one, {
+      ...ctx,
+      timezone: 'Asia/Kolkata',
+      now: new Date('2026-11-12T17:30:00.000Z'),
+    })!;
+    expect(renderSourcesFooter(kolkata, undefined)).toMatch(/ · 10:27pm GMT\+5:30$/);
   });
 
   it('shows nothing of a Looker instance that is not the group own', () => {
@@ -61,7 +105,7 @@ describe('buildSourcesFooter + renderSourcesFooter', () => {
       const line = renderSourcesFooter(buildSourcesFooter(payload, { ...ctx, lookerOrigin })!, 'slack-mrkdwn');
       expect(line).not.toContain('Looker');
       expect(line).not.toContain('sales/orders');
-      expect(line).toContain('Snowflake: ANALYTICS.FCT_ORDERS');
+      expect(line).toContain('Snowflake · ANALYTICS.FCT_ORDERS');
     }
     const unstamped = { version: 1, systems: [{ ...payload.systems[0], origin: undefined }] };
     expect(buildSourcesFooter(unstamped, ctx)).toBeNull();
@@ -157,7 +201,7 @@ describe('buildSourcesFooter + renderSourcesFooter', () => {
   });
 
   it('renders a reply that read many tables and tabs as one readable line, names kept', () => {
-    const tabs = ['Plan', 'Summary', 'How it works', 'Notes', 'Changes', 'Daily Avg', 'Retail', 'Search', 'Links'];
+    const tabs = ['Plan', 'Summary', 'Lane notes', 'Depots', 'Carriers', 'Weekly Avg', 'Parcels', 'Routes', 'Index'];
     const ranges = Array.from({ length: 42 }, (_, i) => ({
       kind: 'range',
       spreadsheetId: 'SHEET_ID_1234',
@@ -171,27 +215,27 @@ describe('buildSourcesFooter + renderSourcesFooter', () => {
             system: 'looker',
             origin: ORIGIN,
             calls: 1,
-            lastAt: '2026-11-04T00:29:57.664Z',
-            objects: [{ kind: 'explore', model: 'marketing', explore: 'channel_performance' }],
+            lastAt: '2026-11-03T23:10:00.000Z',
+            objects: [{ kind: 'explore', model: 'logistics', explore: 'example_lane_totals' }],
           },
           {
             system: 'snowflake',
-            calls: 27,
-            lastAt: '2026-11-04T00:58:37.074Z',
+            calls: 24,
+            lastAt: '2026-11-03T23:30:00.000Z',
             objects: [
-              'WAREHOUSE.MARKETING.ACQUISITION_CHANNEL_PERFORMANCE',
-              'WAREHOUSE.MARKETING.ACQUISITION_NC_MAPPED_CHANNEL',
-              'WAREHOUSE.CORE.ORDERS',
-              'warehouse.marketing.int_first_order_attribution',
+              'WAREHOUSE.LOGISTICS.EXAMPLE_PARCEL_LANE_DAILY_COUNT',
+              'WAREHOUSE.LOGISTICS.EXAMPLE_PARCEL_LANE_BY_REGION',
+              'WAREHOUSE.DEMO.ORDERS',
+              'warehouse.logistics.int_example_first_lane_scan',
             ].map((name) => ({ kind: 'table', name })),
           },
-          { system: 'sheets', calls: 51, lastAt: '2026-11-04T00:59:50.059Z', objects: ranges },
+          { system: 'sheets', calls: 48, lastAt: '2026-11-03T23:45:00.000Z', objects: ranges },
         ],
       },
       ctx,
     )!;
     expect(renderSourcesFooter(footer, undefined)).toBe(
-      'Data read (recorded) · Looker: marketing/channel_performance (1 query) · Snowflake: WAREHOUSE.MARKETING.ACQUISITION_CHANNEL_PERFORMANCE, WAREHOUSE.MARKETING.ACQUISITION_NC_MAPPED_CHANNEL, +2 more (27 queries) · Sheets: Plan, Summary +7 tabs (51 reads) · last call Nov 3, 2026, 7:59 PM EST',
+      'Sources (recorded) · Looker · logistics.example_lane_totals · 1 query + Snowflake · WAREHOUSE.LOGISTICS.EXAMPLE_PARCEL_LANE_DAILY_COUNT · WAREHOUSE.LOGISTICS.EXAMPLE_PARCEL_LANE_BY_REGION · WAREHOUSE.DEMO.ORDERS · +1 more · 24 queries + Sheets · Plan, Summary +7 tabs · 48 reads · 6:45pm ET',
     );
     expect(renderSourcesFooter(footer, 'discord-markdown').length).toBeLessThanOrEqual(1000);
   });
@@ -205,7 +249,7 @@ describe('buildSourcesFooter + renderSourcesFooter', () => {
       )!,
       undefined,
     );
-    expect(line).toContain('Snowflake: S.T0, S.T1, S.T2, S.T3, S.T4, +3 more (8 queries)');
+    expect(line).toContain('Snowflake · S.T0 · S.T1 · S.T2 · S.T3 · S.T4 · +3 more · 8 queries');
   });
 
   it.each([
@@ -240,7 +284,7 @@ describe('buildSourcesFooter + renderSourcesFooter', () => {
     )!;
     const line = renderSourcesFooter(segments, 'slack-mrkdwn');
     expect(line).toBe(
-      `Data read (recorded) · Looker: <${ORIGIN}/explore/m/ok|m/ok> (1 query) · Snowflake (1 query) · Sheets (1 read)`,
+      `_Sources (recorded) · Looker · <${ORIGIN}/explore/m/ok|m.ok> · 1 query + Snowflake · 1 query + Sheets · 1 read_`,
     );
   });
 
@@ -263,10 +307,21 @@ describe('buildSourcesFooter + renderSourcesFooter', () => {
       ctx,
     )!;
     expect(renderSourcesFooter(segments, 'slack-mrkdwn')).toBe(
-      'Data read (recorded) · Postgres: app_dev.public.order_lines, public.events, reporting (2 queries)',
+      '_Sources (recorded) · Postgres · app_dev.public.order_lines · public.events · reporting · 2 queries_',
     );
     expect(renderSourcesFooter(segments, 'discord-markdown')).toBe(
-      'Data read \\(recorded\\) · Postgres: app\\_dev.public.order\\_lines, public.events, reporting \\(2 queries\\)',
+      '*Sources \\(recorded\\) · Postgres · app\\_dev.public.order\\_lines · public.events · reporting · 2 queries*',
+    );
+  });
+
+  it('leaves the Slack line upright when a name has an underscore at a word edge, which Slack cannot escape', () => {
+    const footer = buildSourcesFooter(
+      { version: 1, systems: [{ system: 'postgres', calls: 2, objects: [{ kind: 'database', name: 'db_' }] }] },
+      ctx,
+    )!;
+    expect(renderSourcesFooter(footer, 'slack-mrkdwn')).toBe('Source (recorded) · Postgres · db_ · 2 queries');
+    expect(renderSourcesFooter(footer, 'discord-markdown')).toBe(
+      '*Source \\(recorded\\) · Postgres · db\\_ · 2 queries*',
     );
   });
 
@@ -292,7 +347,7 @@ describe('buildSourcesFooter + renderSourcesFooter', () => {
       },
       ctx,
     )!;
-    expect(renderSourcesFooter(segments, 'slack-mrkdwn')).toBe('Data read (recorded) · Postgres (1 query)');
+    expect(renderSourcesFooter(segments, 'slack-mrkdwn')).toBe('_Source (recorded) · Postgres · 1 query_');
   });
 });
 
@@ -323,10 +378,10 @@ describe('Looker query links', () => {
   it('links one query to its expanded Explore URL, which reads back as the exact query', () => {
     const footer = lookerFooter([explore(QUERY)]);
     expect(renderSourcesFooter(footer, 'slack-mrkdwn')).toBe(
-      `Data read (recorded) · Looker: <${QUERY_URL}|acme_sales/orders> (1 query)`,
+      `_Source (recorded) · Looker · <${QUERY_URL}|acme_sales.orders> · 1 query_`,
     );
     expect(renderSourcesFooter(footer, 'discord-markdown')).toBe(
-      `Data read \\(recorded\\) · Looker: [acme\\_sales/orders](<${QUERY_URL}>) \\(1 query\\)`,
+      `*Source \\(recorded\\) · Looker · [acme\\_sales.orders](<${QUERY_URL}>) · 1 query*`,
     );
     const params = new URL(QUERY_URL).searchParams;
     expect(params.get('fields')).toBe(QUERY.fields.join(','));
@@ -359,20 +414,20 @@ describe('Looker query links', () => {
     const footer = lookerFooter([explore(QUERY), explore(other)]);
     const otherUrl = QUERY_URL.replace('limit=50', 'limit=10');
     expect(renderSourcesFooter(footer, 'slack-mrkdwn')).toBe(
-      `Data read (recorded) · Looker: acme_sales/orders (<${QUERY_URL}|q1>, <${otherUrl}|q2>) (2 queries)`,
+      `_Source (recorded) · Looker · acme_sales.orders (<${QUERY_URL}|q1>, <${otherUrl}|q2>) · 2 queries_`,
     );
     expect(renderSourcesFooter(footer, 'discord-markdown')).toBe(
-      `Data read \\(recorded\\) · Looker: acme\\_sales/orders \\([q1](<${QUERY_URL}>), [q2](<${otherUrl}>)\\) \\(2 queries\\)`,
+      `*Source \\(recorded\\) · Looker · acme\\_sales.orders \\([q1](<${QUERY_URL}>), [q2](<${otherUrl}>)\\) · 2 queries*`,
     );
     expect(renderSourcesFooter(footer, undefined)).toBe(
-      'Data read (recorded) · Looker: acme_sales/orders (q1, q2) (2 queries)',
+      'Source (recorded) · Looker · acme_sales.orders (q1, q2) · 2 queries',
     );
   });
 
   it('links the same query run twice once', () => {
     const footer = lookerFooter([explore(QUERY), explore({ ...QUERY })]);
     expect(renderSourcesFooter(footer, 'slack-mrkdwn')).toBe(
-      `Data read (recorded) · Looker: <${QUERY_URL}|acme_sales/orders> (2 queries)`,
+      `_Source (recorded) · Looker · <${QUERY_URL}|acme_sales.orders> · 2 queries_`,
     );
   });
 
@@ -400,7 +455,7 @@ describe('Looker query links', () => {
 
   it('links an object from a runner without query definitions to its Explore, unmarked', () => {
     expect(renderSourcesFooter(lookerFooter([explore()]), 'slack-mrkdwn')).toBe(
-      `Data read (recorded) · Looker: <${EXPLORE_URL}|acme_sales/orders> (1 query)`,
+      `_Source (recorded) · Looker · <${EXPLORE_URL}|acme_sales.orders> · 1 query_`,
     );
   });
 
@@ -419,8 +474,13 @@ describe('Looker query links', () => {
     ['a read past the Explore row cap', { ...QUERY, limit: 5001 }],
     ['a filter value no URL can encode', { ...QUERY, filters: { 'orders.city': '\ud800' } }],
   ])('links the Explore, marked, for %s', (_name, query) => {
-    const line = renderSourcesFooter(lookerFooter([explore(query)]), 'slack-mrkdwn');
-    expect(line).toBe(`Data read (recorded) · Looker: <${EXPLORE_URL}|acme_sales/orders (Explore only)> (1 query)`);
+    const footer = lookerFooter([explore(query)]);
+    expect(renderSourcesFooter(footer, 'slack-mrkdwn')).toBe(
+      `_Source (recorded) · Looker · <${EXPLORE_URL}|acme_sales.orders (Explore only)> · 1 query_`,
+    );
+    expect(renderSourcesFooter(footer, 'discord-markdown')).toBe(
+      `*Source \\(recorded\\) · Looker · [acme\\_sales.orders \\(Explore only\\)](<${EXPLORE_URL}>) · 1 query*`,
+    );
   });
 
   it('never builds a link to another origin', () => {

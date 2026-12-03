@@ -6,17 +6,21 @@ import { err, generateId, log, ok } from './tool-helpers.js';
 import type { McpToolDefinition } from './types.js';
 
 const MAX_FILE_BYTES = 256 * 1024;
+const SQL_FILE_DIR = '/workspace/agent/';
 
 export const proposeRun: McpToolDefinition = {
   tool: {
     name: 'propose_run',
     description:
-      'Propose an exact privileged SQL file for a host-run target (for example Snowflake admin SQL such as role, grant, user or ownership changes, or a migration that creates tables and views and merges rows) instead of asking a human to paste it on the host. Nothing runs without a named approver: the host accepts only a set of statement shapes (USE, SHOW, CREATE ROLE/USER/WAREHOUSE/DATABASE/SCHEMA/DATABASE ROLE/STAGE/FILE FORMAT with plain settings, ALTER SCHEMA ... ENABLE MANAGED ACCESS, GRANT/REVOKE/OWNERSHIP of named privileges, CREATE TABLE with a column list, CREATE [OR REPLACE] VIEW or DYNAMIC TABLE, MERGE, and read-only SELECT, calling only built-in functions), and refuses the whole file if any statement falls outside them, touches a system role (ACCOUNTADMIN, SECURITYADMIN, SYSADMIN and the like), or creates or merges into a schema the target does not list. Write rendered SQL with plain names, no comments other than --, no placeholders, and no GRANT ALL; USE ROLE is allowed only for the roles the target permits, and every GRANT, REVOKE or ownership move needs a USE ROLE before it. A file too long to show on one card, or with a long VALUES list, also needs source: the commit and path where the same file is merged to develop or main, which the host checks byte for byte and links on the card. Results arrive as messages; nothing runs in your container.',
+      'Propose an exact privileged SQL file for a host-run target (for example Snowflake admin SQL such as role, grant, user or ownership changes, or a migration that creates tables and views and merges rows) instead of asking a human to paste it on the host, and instead of saying it cannot be done: when your own connection lacks a privilege, this is the path. The Snowflake capability (get_capabilities) names your targets and the roles each runs as. Nothing runs without a named approver: the host accepts only a set of statement shapes (USE, SHOW, CREATE ROLE/USER/WAREHOUSE/DATABASE/SCHEMA/DATABASE ROLE/STAGE/FILE FORMAT with plain settings, ALTER SCHEMA ... ENABLE MANAGED ACCESS, GRANT/REVOKE/OWNERSHIP of named privileges, CREATE TABLE with a column list, CREATE [OR REPLACE] VIEW or DYNAMIC TABLE, MERGE, and read-only SELECT, calling only built-in functions), and refuses the whole file if any statement falls outside them, grants a system role (ACCOUNTADMIN, ORGADMIN, SECURITYADMIN, USERADMIN, SYSADMIN, PUBLIC) or grants anything to one (except rolling a role the same file created up to SYSADMIN), creates one or sets a DEFAULT_ROLE to one, or creates or merges into a schema the target does not list. Running as a system role the target permits, such as USE ROLE SECURITYADMIN before a GRANT, is the normal case and is not refused. Write rendered SQL with plain names, no comments other than --, no placeholders, and no GRANT ALL; USE ROLE is allowed only for the roles the target permits, and every GRANT, REVOKE or ownership move needs a USE ROLE before it. Put every statement of one decision in one file: one card covers it. A file too long to show on one card, or with a long VALUES list, also needs source: the commit and path where the same file is merged to develop or main, which the host checks byte for byte and links on the card. Results arrive as messages; nothing runs in your container.',
     inputSchema: {
       type: 'object' as const,
       properties: {
         target: { type: 'string', description: 'Target id configured on the host, e.g. "example-snowflake".' },
-        file: { type: 'string', description: 'Absolute path to the SQL file to run, exactly as it should run.' },
+        file: {
+          type: 'string',
+          description: `Absolute path of an existing SQL file to run, exactly as it should run: a path, not SQL text. Write the SQL to a file under ${SQL_FILE_DIR} first.`,
+        },
         reason: { type: 'string', description: 'One line: what this does and why (shown as the card title).' },
         source: {
           type: 'object',
@@ -36,6 +40,11 @@ export const proposeRun: McpToolDefinition = {
     const file = typeof args.file === 'string' ? args.file : '';
     const reason = typeof args.reason === 'string' ? args.reason.trim() : '';
     if (!target || !file || !reason) return err('target, file and reason are required');
+    if (!fs.existsSync(file)) {
+      return err(
+        `file takes the path of an existing SQL file, not SQL text, and nothing exists at that path. Write the SQL to a file under ${SQL_FILE_DIR} (for example ${SQL_FILE_DIR}grant.sql) and pass that path.`,
+      );
+    }
     let sql: string;
     try {
       if (fs.statSync(file).size > MAX_FILE_BYTES) return err(`file is over ${MAX_FILE_BYTES / 1024} KB; split it`);
@@ -67,7 +76,7 @@ export const proposeRenderChange: McpToolDefinition = {
   tool: {
     name: 'propose_render_change',
     description:
-      'Propose one Render API write on a production resource your own Render key may not make (set or delete an env var, run a one-off job, turn auto-deploy on or off, add or verify a custom domain, replace routes). The host accepts only those operations, on resources the target lists, with exactly the body each allows; it shows the request on a card only the named approvers can answer and, on approval, sends it once as an Admin key. Env values are masked on the card unless the key is listed as non-secret. Deleting, suspending or creating services and databases, and any other service setting, are dashboard steps for a human. Results arrive as messages; nothing runs in your container.',
+      'Propose a Render API write on a production resource your own Render key may not make (set or delete an env var, run a one-off job, turn auto-deploy on or off, add or verify a custom domain, replace routes): one call as method, path and body, or an ordered list of up to 20 as calls. Batch the calls of one decision into one request, and propose a production one-off job here first rather than trying the render CLI, unless the Render capability says one-off jobs on that resource are blocked at the gateway: then tell the operator instead. The host accepts only those operations, on resources the target lists, with exactly the body each allows; it shows every call on one card only the named approvers or the install owner can answer and, on approval, sends each once, in order, as an Admin key, stopping at the first that fails. Env values are masked on the card unless the key is listed as non-secret. Deleting, suspending or creating services and databases, and any other service setting, are dashboard steps for a human. Results arrive as messages; nothing runs in your container.',
     inputSchema: {
       type: 'object' as const,
       properties: {
@@ -75,19 +84,49 @@ export const proposeRenderChange: McpToolDefinition = {
         method: { type: 'string', enum: ['POST', 'PUT', 'PATCH', 'DELETE'] },
         path: { type: 'string', description: 'Render API path, e.g. /v1/services/srv-…/env-vars/FEATURE_FLAG' },
         body: { description: 'JSON body exactly as Render takes it; omit for DELETE and verify.' },
+        calls: {
+          type: 'array',
+          description: 'Instead of method, path and body: up to 20 calls, in the order they are sent.',
+          items: {
+            type: 'object',
+            properties: {
+              method: { type: 'string', enum: ['POST', 'PUT', 'PATCH', 'DELETE'] },
+              path: { type: 'string' },
+              body: { description: 'JSON body exactly as Render takes it; omit for DELETE and verify.' },
+            },
+            required: ['method', 'path'],
+          },
+        },
         reason: { type: 'string', description: 'One line: what this does and why (shown as the card title).' },
       },
-      required: ['target', 'method', 'path', 'reason'],
+      required: ['target', 'reason'],
     },
   },
   async handler(args) {
     const target = typeof args.target === 'string' ? args.target.trim() : '';
     const reason = typeof args.reason === 'string' ? args.reason.trim() : '';
-    if (!target || !reason || typeof args.method !== 'string' || typeof args.path !== 'string') {
-      return err('target, method, path and reason are required');
+    if (!target || !reason) return err('target and reason are required');
+    const one = (c: Record<string, unknown>) => ({
+      method: c.method,
+      path: c.path,
+      ...(c.body === undefined ? {} : { body: c.body }),
+    });
+    let request: Record<string, unknown>;
+    let shown: string;
+    if (args.calls !== undefined) {
+      if (args.method !== undefined || args.path !== undefined || args.body !== undefined) {
+        return err('give either calls or method, path and body, not both');
+      }
+      if (!Array.isArray(args.calls) || args.calls.length === 0) return err('calls must be a non-empty list');
+      request = { calls: (args.calls as Array<Record<string, unknown>>).map((c) => one(c ?? {})) };
+      shown = `${args.calls.length} calls`;
+    } else {
+      if (typeof args.method !== 'string' || typeof args.path !== 'string') {
+        return err('method and path are required, or calls');
+      }
+      request = one(args);
+      shown = `${args.method} ${args.path}`;
     }
-    const request: Record<string, unknown> = { method: args.method, path: args.path };
-    if (args.body !== undefined) request.body = args.body;
     const requestId = generateId();
     await writeMessageOut({
       id: requestId,
@@ -96,7 +135,7 @@ export const proposeRenderChange: McpToolDefinition = {
     });
     log(`propose_render_change: ${requestId} target=${target}`);
     return ok(
-      `Submitted ${args.method} ${args.path} for ${target} (request ${requestId}). The host tells you whether it waits for a named approver or is refused. Nothing has been sent yet.`,
+      `Submitted ${shown} for ${target} (request ${requestId}). The host tells you whether it waits for a named approver or is refused. Nothing has been sent yet.`,
     );
   },
 };
@@ -172,7 +211,7 @@ export const renderEnvRead: McpToolDefinition = {
   tool: {
     name: 'render_env_read',
     description:
-      "Read a production Render service's env vars through the host. Every key comes back; a value is shown in plaintext only when the key is listed as non-secret, otherwise as its length and a keyed HMAC (equal values give the same HMAC, so you can tell whether a value is set, changed, or matches another). No card, no approval. For database access use the RENDER_PG_URL_* variables in your environment instead of reading connection strings here.",
+      'Read the env vars of a Render service a configured target lists, through the host. Every key comes back; a value is shown in plaintext only when the key is listed as non-secret, otherwise as its length and a keyed HMAC (equal values give the same HMAC, so you can tell whether a value is set, changed, or matches another). No card, no approval. For database access use the RENDER_PG_URL_* variables in your environment instead of reading connection strings here.',
     inputSchema: {
       type: 'object' as const,
       properties: {

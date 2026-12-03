@@ -2,6 +2,7 @@
 import { randomBytes } from 'crypto';
 
 import type { SecretIntakeHooks } from '../../channels/adapter.js';
+import { plainNote } from '../../channels/neutralize-mentions.js';
 import { TIMEZONE } from '../../config.js';
 import { withCentralSync, withRawDb } from '../../db/central-lease.js';
 import { readContainerConfig } from '../../container-config.js';
@@ -13,6 +14,7 @@ import { getDeliveryAdapter } from '../../delivery.js';
 import { log } from '../../log.js';
 import { declareGroupSecret } from '../../onecli-secret-grants.js';
 import { assertSecretNotReserved } from '../../onecli-secrets.js';
+import { getUsersOfDm } from '../../owner-only.js';
 import {
   createOnecliSecret,
   deleteOnecliSecret,
@@ -31,7 +33,7 @@ import {
   writeReservedTokenAlone,
 } from '../../reserved-token-store.js';
 import { isDiscordChannelType, isSlackChannelType } from '../../router.js';
-import { equivalentSlackUserIds } from '../../slack-user-identity.js';
+import { displayNameAcrossBots, equivalentSlackUserIds } from '../../slack-user-identity.js';
 import { formatLocalTime } from '../../timezone.js';
 import type { AgentGroup } from '../../types.js';
 import { OAuthTokenError } from '../mcp-oauth/oauth-client.js';
@@ -46,16 +48,22 @@ import { resolveUserChannelType } from '../permissions/user-dm.js';
 const INTAKE_TTL_MS = 24 * 60 * 60_000;
 const FINISHED_RETENTION_MS = 60 * 60_000;
 const SECRET_NAME_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
-const HEADER_NAME_RE = /^[A-Za-z0-9!#$%&'*+.^_`|~-]{1,128}$/;
+const HEADER_NAME_RE = /^[A-Za-z0-9!#$%&'*+.^_|~-]{1,128}$/;
 const HOST_PATTERN_RE = /^([A-Za-z0-9-]+\.)+[A-Za-z0-9-]+$/;
-const PATH_PATTERN_RE = /^\/[!-~]{0,255}$/;
-const VALUE_FORMAT_RE = /^[ -~]{1,200}$/;
+// The card must show a path, header and format exactly, so what a channel would read as a link, mention or the end of a
+// code span is refused instead of rewritten.
+const PATH_PATTERN_RE = /^(?!.*:\/\/)\/(?:(?![<>`])[!-~]){0,255}$/;
+const VALUE_FORMAT_RE = /^(?!.*:\/\/)(?:(?![<>`])[ -~]){1,200}$/;
 const MAX_PENDING_PER_SESSION = 3;
 const OPEN_AUTHORITY_WAIT_MS = 1000;
 const FIELD_ID_RE = /^[a-z][a-z0-9_]{0,31}$/;
 const LABEL_RE = /^[^|\n]{1,40}$/;
 const MAX_FIELDS = 5;
 const MAX_HOSTS = 4;
+const MAX_SHOWN_NAME = 40;
+const MAX_SHOWN_AGENT = 80;
+/** Slack cuts a card's text at 3000, counted after its emoji expand; delivery refuses a longer body. */
+const NAMED_BODY_MAX = 2900;
 
 type SecretIntakeStatus = 'pending' | 'storing' | 'stored' | 'failed' | 'expired';
 
@@ -127,6 +135,8 @@ interface Intake {
     messageId: string | null;
   };
   deliveredTo: string;
+  /** The person whose DM has the form; null when it went to the requesting conversation. */
+  deliveredToUser: string | null;
   expiresAt: number;
   status: SecretIntakeStatus;
   detail: string | null;
@@ -141,6 +151,8 @@ export interface SecretIntakeView {
   status: SecretIntakeStatus;
   detail: string | null;
   deliveredTo: string;
+  /** The person whose DM has the form; null when it went to the requesting conversation. */
+  deliveredToUser: string | null;
   expiresAt: string;
   groups: string[];
   workgroups: string[];
@@ -161,6 +173,7 @@ function view(intake: Intake): SecretIntakeView {
     status: intake.status,
     detail: intake.detail,
     deliveredTo: intake.deliveredTo,
+    deliveredToUser: intake.deliveredToUser,
     expiresAt: new Date(intake.expiresAt).toISOString(),
     groups: intake.groups,
     workgroups: intake.workgroups,
@@ -260,7 +273,7 @@ function hostsAndPath(input: StartSecretIntakeInput): { hosts: HostEntry[]; path
   }
   const pathPattern = input.pathPattern?.trim() || null;
   if (pathPattern !== null && !PATH_PATTERN_RE.test(pathPattern)) {
-    throw new Error('--path-pattern must start with / and contain no spaces.');
+    throw new Error('--path-pattern must start with / and contain no spaces, "://" or any of < > `.');
   }
   return { hosts, pathPattern };
 }
@@ -287,7 +300,9 @@ function headerAndFormat(rawHeader: string | undefined, rawFormat: string | unde
   if (!HEADER_NAME_RE.test(headerName)) throw new Error(`Invalid header name: "${headerName}"`);
   const valueFormat = rawFormat ?? defaultFormat;
   if (!VALUE_FORMAT_RE.test(valueFormat) || !valueFormat.includes('{value}')) {
-    throw new Error(`Value format "${valueFormat}" must be one line of plain text containing {value}.`);
+    throw new Error(
+      `Value format "${valueFormat}" must be one line of plain text containing {value}, with no "://" or any of < > and backtick.`,
+    );
   }
   return { headerName, valueFormat };
 }
@@ -309,8 +324,10 @@ function parseFieldSpec(spec: string): FieldSpec {
   if (!FIELD_ID_RE.test(id)) {
     throw new Error(`Field name "${id}" must be 1-32 lowercase letters, digits or "_", starting with a letter.`);
   }
-  const label = rawLabel?.trim() || id;
-  if (!LABEL_RE.test(label)) throw new Error(`Field label "${label}" must be one line of at most 40 characters.`);
+  const rawText = rawLabel?.trim() || id;
+  const label = plainNote(rawText, rawText.length) || id;
+  if (!LABEL_RE.test(rawText) || !LABEL_RE.test(label))
+    throw new Error(`Field label "${label}" must be one line of at most 40 characters.`);
   return {
     id,
     label,
@@ -354,6 +371,8 @@ function planForm(
   if (specs.length > MAX_FIELDS) throw new Error(`At most ${MAX_FIELDS} --field entries.`);
   const duplicate = specs.find((spec, i) => specs.findIndex((other) => other.id === spec.id) !== i);
   if (duplicate) throw new Error(`Field "${duplicate.id}" is declared twice.`);
+  const sameLabel = specs.find((spec, i) => specs.findIndex((other) => other.label === spec.label) !== i);
+  if (sameLabel) throw new Error(`Two fields would both be shown as "${sameLabel.label}".`);
   const compose = (input.compose ?? (specs.length === 1 ? 'single' : 'separate')) as Compose;
   const plain = (spec: FieldSpec): FormField => ({ id: spec.id, label: spec.label, optional: spec.optional });
 
@@ -729,13 +748,23 @@ export async function startSecretIntake(input: StartSecretIntakeInput): Promise<
 
   const session = caller.kind === 'agent' ? await getSession(caller.sessionId) : undefined;
   const originMg = session?.messaging_group_id ? await getMessagingGroup(session.messaging_group_id) : undefined;
+  const requester =
+    caller.kind === 'agent' && callerGroup
+      ? { agentGroupId: callerGroup.id, agentName: callerGroup.name, workgroupId: callerGroup.workgroup_id ?? null }
+      : null;
   let card: Intake['card'];
   let deliveredTo: string;
+  let deliveredToUser: string | null = null;
+  const opensForm =
+    originMg && (isSlackChannelType(originMg.channel_type) || isDiscordChannelType(originMg.channel_type));
+  const dmPerson =
+    opensForm && !input.rotate ? await unauthorizedDmPerson(originMg.id, { rotate, requester, enteredBy }) : null;
+  const memberDm = dmPerson !== null;
   const formInThread =
-    originMg &&
+    opensForm &&
     session &&
     callerGroup &&
-    (isSlackChannelType(originMg.channel_type) || isDiscordChannelType(originMg.channel_type)) &&
+    !memberDm &&
     (!input.rotate || (await ownerSafeConversation(callerGroup, originMg.id)));
   if (enteredBy) {
     const target = await enteredByDm(enteredBy.userId);
@@ -747,7 +776,7 @@ export async function startSecretIntake(input: StartSecretIntakeInput): Promise<
       instance: target.messagingGroup.instance ?? target.messagingGroup.channel_type,
       messageId: null,
     };
-    deliveredTo = target.userId;
+    deliveredTo = deliveredToUser = target.userId;
   } else if (formInThread) {
     card = {
       channelType: originMg.channel_type,
@@ -765,11 +794,11 @@ export async function startSecretIntake(input: StartSecretIntakeInput): Promise<
       if (group) tenants.add(group.workgroup_id ?? group.folder);
       else if (hostStore) throw new Error(`Agent group ${id} no longer exists, so no workgroup can receive the form.`);
     }
-    const target = await ownerFormDm([...tenants]);
+    const target = await formDm([...tenants], memberDm ? requester : null);
     if (!target) {
       throw new Error(
         tenants.size === 1
-          ? `No owner or global admin has a reachable Slack or Discord DM on a surface of workgroup "${[...tenants][0]}", so the form was not posted; it is never sent to another workgroup's workspace.`
+          ? `No owner${memberDm ? `, global admin or an admin of "${requester?.agentName}"` : ' or global admin'} has a reachable Slack or Discord DM on a surface of workgroup "${[...tenants][0]}", so the form was not posted; it is never sent to another workgroup's workspace.`
           : 'No owner or global admin has a reachable Slack DM to receive the secret form.',
       );
     }
@@ -780,7 +809,7 @@ export async function startSecretIntake(input: StartSecretIntakeInput): Promise<
       instance: target.messagingGroup.instance ?? target.messagingGroup.channel_type,
       messageId: null,
     };
-    deliveredTo = target.userId;
+    deliveredTo = deliveredToUser = target.userId;
   }
   const adapter = getDeliveryAdapter();
   if (!adapter) throw new Error('Channel delivery is not ready yet; try again in a moment.');
@@ -798,31 +827,39 @@ export async function startSecretIntake(input: StartSecretIntakeInput): Promise<
     clientCredentials: hostStore,
     enteredBy,
     sessionId: caller.kind === 'agent' ? caller.sessionId : null,
-    requester:
-      caller.kind === 'agent' && callerGroup
-        ? { agentGroupId: callerGroup.id, agentName: callerGroup.name, workgroupId: callerGroup.workgroup_id ?? null }
-        : null,
+    requester,
     card,
     deliveredTo,
+    deliveredToUser,
     expiresAt: now + INTAKE_TTL_MS,
     status: 'pending',
     detail: null,
     finishedAt: null,
   };
 
-  const requester = callerGroup ? `Agent "${callerGroup.name}"` : 'The host operator';
-  const body = [
-    `${requester} is asking for this secret.`,
-    ...targetLines({ compose, fields, targets }),
-    ...(hostStore ? [] : [grantsLine(groups, workgroups, rotate, reservedFor)]),
-    enteredBy
-      ? `You, an owner or a global admin can enter it.`
-      : callerGroup && !input.rotate
-        ? `An owner, a global admin, or an admin of "${callerGroup.name}" can enter it.`
-        : 'Only an owner or global admin can enter it.',
-    fieldsLine(compose, fields),
-    `${hostStore ? 'The pair goes straight to the host store' : 'The value goes straight to the vault'} — no agent sees it. Expires ${formatLocalTime(new Date(intake.expiresAt).toISOString(), TIMEZONE)}.`,
-  ].join('\n');
+  const agentShown = callerGroup ? plainNote(callerGroup.name, MAX_SHOWN_AGENT) || callerGroup.id : null;
+  const asker = agentShown !== null ? `Agent "${agentShown}"` : 'The host operator';
+  const bodyFrom = (person: string | null) =>
+    [
+      `${asker} is asking for this secret.`,
+      ...(person !== null
+        ? [`Asked for in a direct message with ${person} who may not enter it, so the form came to you.`]
+        : []),
+      ...targetLines({ compose, fields, targets }),
+      ...(hostStore ? [] : [grantsLine(groups, workgroups, rotate, reservedFor)]),
+      enteredBy
+        ? `You, an owner or a global admin can enter it.`
+        : callerGroup && !input.rotate
+          ? `An owner, a global admin, or an admin of "${agentShown}" can enter it.`
+          : 'Only an owner or global admin can enter it.',
+      fieldsLine(compose, fields),
+      `${hostStore ? 'The pair goes straight to the host store' : 'The value goes straight to the vault'} — no agent sees it. Expires ${formatLocalTime(new Date(intake.expiresAt).toISOString(), TIMEZONE)}.`,
+    ].join('\n');
+  const person = dmPerson === null ? null : await shownAs(dmPerson);
+  // Saying who asked is never what makes a form undeliverable.
+  const named = bodyFrom(person && `${person},`);
+  const body =
+    person === null ? named : ([named, bodyFrom('someone')].find((b) => b.length <= NAMED_BODY_MAX) ?? bodyFrom(null));
 
   // Checked here, after the last await, so two concurrent requests cannot both pass.
   const pending = [...intakes.values()].filter((other) => other.status === 'pending' || other.status === 'storing');
@@ -892,11 +929,13 @@ export function getSecretIntake(intakeId: string): SecretIntakeView | undefined 
 
 async function editCard(intake: Intake, text: string): Promise<void> {
   if (!intake.card.messageId) return;
+  const head = `${cardTitle(intake)}\n\n`;
   await deliverToCard(intake, 'chat-sdk', {
     operation: 'edit',
     messageId: intake.card.messageId,
     text,
     clearActions: true,
+    ...(text.startsWith(head) ? { outcome: text.slice(head.length) } : {}),
   });
 }
 
@@ -929,7 +968,22 @@ function mayEnter(intake: Intake): string {
   return `Only ${who} can enter this secret.`;
 }
 
-function authorityOf(intake: Intake, namespacedUserId: string): Promise<Authority> {
+type AuthorityRule = Pick<Intake, 'rotate' | 'requester' | 'enteredBy'>;
+
+/** Whose 1:1 DM this is, when they may not enter the secret: a form posted there expires unseen by anyone who can. */
+async function unauthorizedDmPerson(messagingGroupId: string, rule: AuthorityRule): Promise<string | null> {
+  const people = await getUsersOfDm(messagingGroupId);
+  for (const userId of people) if ((await authorityOf(rule, userId)) !== null) return null;
+  return people[0] ?? null;
+}
+
+/** The id stays beside the name: people choose their own names. */
+async function shownAs(userId: string): Promise<string> {
+  const name = plainNote((await displayNameAcrossBots(userId)) ?? '', MAX_SHOWN_NAME);
+  return name ? `${name} (${userId})` : userId;
+}
+
+function authorityOf(intake: AuthorityRule, namespacedUserId: string): Promise<Authority> {
   return withCentralSync(() => {
     if (isOwner(namespacedUserId) || isGlobalAdmin(namespacedUserId)) return 'owner' as const;
     const named = intake.enteredBy;
@@ -948,13 +1002,16 @@ function authorityOf(intake: Intake, namespacedUserId: string): Promise<Authorit
 }
 
 /**
- * An owner's DM that can open the form. A form whose grants reach exactly one workgroup goes only to a surface that
+ * The DM of someone who may enter the secret, on a channel that opens the form: owners, then global admins, then
+ * `requester`'s group admins when it is given. A form whose grants reach exactly one workgroup goes only to a surface that
  * workgroup's agents are wired to (Slack first, then Discord), so one tenant's secret never appears in another's
- * workspace under its bot; otherwise, the first owner with a Slack DM.
+ * workspace under its bot; otherwise, the first with a Slack DM.
  */
-async function ownerFormDm(workgroups: string[]): ReturnType<typeof pickApprovalDelivery> {
+async function formDm(workgroups: string[], requester: Intake['requester']): ReturnType<typeof pickApprovalDelivery> {
   const own = workgroups.length === 1 ? new Set(await getWorkgroupChannelTypes(workgroups[0])) : null;
-  const owners = await pickOwnersFirst(null);
+  // A role row names one bot's identity of a person who may also be reachable through a sibling bot of that workspace.
+  const roleHolders = await pickOwnersFirst(requester?.agentGroupId ?? null);
+  const owners = [...new Set(roleHolders.flatMap((id) => equivalentSlackUserIds(id)))];
   for (const opensForm of own ? [isSlackChannelType, isDiscordChannelType] : [isSlackChannelType]) {
     for (const userId of owners) {
       const type = await resolveUserChannelType(userId);
@@ -972,18 +1029,21 @@ async function noticeOwners(
   stored: string[],
   partial: boolean,
   partialDetail?: string,
+  creatorUnproven = false,
 ): Promise<void> {
   try {
     const adapter = getDeliveryAdapter();
     const target = await pickApprovalDelivery(await pickOwnersFirst(null), '');
     if (!adapter || !target) throw new Error('no owner DM is reachable');
     const who = (await getUser(namespacedUserId))?.display_name || namespacedUserId;
-    const where = targetLines({ ...intake, targets: intake.targets.filter((x) => stored.includes(x.name)) }).join(' ');
+    const where = creatorUnproven
+      ? 'This request cannot confirm which host it is sent to, or in which header.'
+      : targetLines({ ...intake, targets: intake.targets.filter((x) => stored.includes(x.name)) }).join(' ');
+    const verb = creatorUnproven ? 'may have stored' : intake.rotate ? 'rotated' : 'stored';
     const granted = partial
       ? (partialDetail ?? 'A later write failed, so nothing was granted.')
       : `${grantsLine(intake.groups, intake.workgroups, intake.rotate, intake.reservedFor)}.`;
     const forWhom = intake.reservedFor ? `the approved-run lane` : `agent "${intake.requester?.agentName}"`;
-    const verb = intake.rotate ? 'rotated' : 'stored';
     const text = `🔐 ${who} ${verb} ${quoted(stored)} for ${forWhom}. ${where} ${granted}`;
     await adapter.deliver(
       target.messagingGroup.channel_type,
@@ -1072,25 +1132,29 @@ function answered(err: unknown): boolean {
   return /with HTTP \d{3}\b/.test(messageOf(err));
 }
 
-async function undoSet(
-  stem: string,
-  stored: OnecliSecretRef[],
-  failure: { name: string; err: unknown },
-): Promise<Error> {
+/** A create answered with a server error, such as a gateway timeout, may still commit; only a 4xx rules that out. */
+function createRefused(err: unknown): boolean {
+  return /with HTTP 4\d{2}\b/.test(messageOf(err));
+}
+
+async function undoSet(stored: OnecliSecretRef[], failure: { name: string; err: unknown }): Promise<Error> {
   const failed = `"${failure.name}" failed: ${messageOf(failure.err)}`;
-  let kept: OnecliSecretRef | undefined;
+  // Vault names are not unique, so only an id a create returned proves this request made a secret: a name match is
+  // reported, never deleted.
+  const leave = 'this request cannot tell whether it or another writer created it, so leave it alone';
   let unchecked: string | null = null;
   try {
-    kept = await findOnecliSecretByName(failure.name);
+    if (await findOnecliSecretByName(failure.name)) {
+      unchecked = `"${failure.name}" is in the vault: ${leave}`;
+    } else if (!createRefused(failure.err)) {
+      unchecked = `"${failure.name}" may still be stored: its create got no answer that rules that out, and the vault does not show it yet; if it appears, ${leave}`;
+    }
   } catch (err) {
-    unchecked = `"${failure.name}" may be in the vault (checking failed: ${messageOf(err)})`;
-  }
-  if (!kept && !unchecked && !answered(failure.err)) {
-    unchecked = `"${failure.name}" may still be stored: its create got no answer and the vault does not show it yet`;
+    unchecked = `"${failure.name}" may be in the vault (checking failed: ${messageOf(err)}); if it is, ${leave}`;
   }
   const stuck: OnecliSecretRef[] = [];
   const stuckWhy: string[] = [];
-  for (const ref of kept ? [...stored, kept] : stored) {
+  for (const ref of stored) {
     try {
       await deleteOnecliSecret(ref.id);
     } catch (err) {
@@ -1103,9 +1167,15 @@ async function undoSet(
       cause: failure.err,
     });
   }
-  const left = [...(stuck.length ? [`removing ${stuckWhy.join(', ')} failed`] : []), ...(unchecked ? [unchecked] : [])];
+  const ids = stuck.map((ref) => ref.id).join(', ');
+  const left = [
+    ...(stuck.length
+      ? [`removing ${stuckWhy.join(', ')} failed, and this request created it: delete by hand only ${ids}`]
+      : []),
+    ...(unchecked ? [unchecked] : []),
+  ];
   return new UnknownStoreError(
-    `${failed}; ${left.join('; ')}: look in the vault for "${stem}-…" and delete what remains by hand`,
+    `${failed}; ${left.join('; ')}`,
     [...stuck.map((ref) => ref.name), ...(unchecked ? [failure.name] : [])],
     { cause: failure.err },
   );
@@ -1150,9 +1220,11 @@ async function completeIntake(
   const { stored: storedRefs, failure } = await writeVault(writes);
   const stored = storedRefs.map((ref) => ref.name);
   if (failure && !intake.rotate && intake.compose === 'single' && intake.targets.length > 1) {
-    const err = await undoSet(intake.secretName, storedRefs, failure);
+    const err = await undoSet(storedRefs, failure);
     if (authority === 'group-admin' && err instanceof UnknownStoreError) {
-      await noticeOwners(intake, namespacedUserId, err.mayRemain, true, `It did not finish: ${err.message}.`);
+      const detail = `It did not finish: ${err.message}.`;
+      const creatorUnproven = err.mayRemain.includes(failure.name);
+      await noticeOwners(intake, namespacedUserId, err.mayRemain, true, detail, creatorUnproven);
     }
     throw err;
   }

@@ -225,6 +225,19 @@ describe('applySpawnNeedsInput', () => {
     expect((msg as { content: { text: string } }).content.text).toContain('Needs your input');
   });
 
+  it('scrubs a credential-labelled value from the question the platform receives', async () => {
+    await setupDb();
+    await seedGroups();
+    await makeTask();
+    await stubChildMgPresent();
+
+    await applySpawnNeedsInput({ task_id: 'task-1', question: 'is password: Fake-Pw-1 right?' }, makeChildSession());
+
+    const text = (deliverMock.mock.calls[0]![2] as { content: { text: string } }).content.text;
+    expect(text).toContain('password: [redacted]');
+    expect(text).not.toContain('Fake-Pw-1');
+  });
+
   it('does not double-notify when worker re-asks with the same question', async () => {
     await setupDb();
     await seedGroups();

@@ -2,6 +2,7 @@ import { execFileSync } from 'child_process';
 import fs from 'fs';
 import path from 'path';
 
+import Database from 'better-sqlite3';
 import { afterEach, beforeEach, describe, it, expect } from 'vitest';
 
 import {
@@ -23,6 +24,8 @@ import {
   checkInstructionStack,
   instructionStackBreachKind,
   checkHostGlobalInstructions,
+  checkHostSnow,
+  collectScheduledTaskHealth,
 } from './fleet-drift.js';
 
 /** Mirrors src/log.ts's `ts()` — local wall-clock, not UTC. Kept TZ-agnostic by building both the log
@@ -962,5 +965,91 @@ describe('checkHostGlobalInstructions', () => {
     fs.rmSync(path.join(home, '.claude', 'CLAUDE.md'));
     fs.rmSync(path.join(home, '.codex-secondary', 'AGENTS.md'));
     expect(metrics(home)).toEqual(['hostGlobalInstructions:codexLink:.codex']);
+  });
+});
+
+describe('checkHostSnow', () => {
+  function fixture(installs: { local?: string; onPath?: string }, pin = 'ARG SNOWFLAKE_CLI_VERSION=3.28.0\n') {
+    const root = globalThis.uniqueTmpRoot('fleet-drift-host-snow');
+    const home = path.join(root, 'home');
+    const pathDir = path.join(root, 'usr-bin');
+    fs.mkdirSync(root, { recursive: true });
+    const install = (dir: string, output: string) => {
+      fs.mkdirSync(dir, { recursive: true });
+      fs.writeFileSync(path.join(dir, 'snow'), `#!/bin/sh\necho '${output}'\n`, { mode: 0o755 });
+    };
+    if (installs.local) install(path.join(home, '.local', 'bin'), installs.local);
+    if (installs.onPath) install(pathDir, installs.onPath);
+    const dockerfile = path.join(root, 'Dockerfile');
+    fs.writeFileSync(dockerfile, pin);
+    return { check: () => checkHostSnow(dockerfile, home, `${path.join(root, 'empty')}:${pathDir}`), home };
+  }
+
+  it.each(['3.15.0', '3.9.9', '3.27.99'])('reports %s as older than the pinned 3.28.0', (version) => {
+    const breaches = fixture({ onPath: `Snowflake CLI version: ${version}` }).check();
+    expect(breaches.map((b) => b.metric)).toEqual(['hostSnowVersion']);
+    expect(breaches[0].ruleDescription).toContain(`is ${version}, older than the image's 3.28.0`);
+    expect(breaches[0].ruleDescription).toContain('pipx install --force snowflake-cli==3.28.0');
+  });
+
+  it.each(['3.28.0', '3.34.0', '4.0.0'])('passes %s', (version) => {
+    expect(fixture({ onPath: `Snowflake CLI version: ${version}` }).check()).toEqual([]);
+  });
+
+  it('checks the ~/.local/bin install, not an older one it shadows on PATH', () => {
+    const current = { local: 'Snowflake CLI version: 3.34.0', onPath: 'Snowflake CLI version: 3.15.0' };
+    expect(fixture(current).check()).toEqual([]);
+    const { check, home } = fixture({ local: current.onPath, onPath: current.local });
+    expect(check()[0].ruleDescription).toContain(path.join(home, '.local', 'bin', 'snow'));
+  });
+
+  it('is quiet on a host with no snow', () => {
+    expect(fixture({}).check()).toEqual([]);
+  });
+
+  it('reports, rather than throwing away the other checks, when it cannot compare', () => {
+    const reason = (f: ReturnType<typeof fixture>) => f.check().map((b) => b.ruleDescription);
+    expect(reason(fixture({ onPath: 'unknown' }))).toEqual([expect.stringContaining('no version in')]);
+    expect(reason(fixture({ onPath: `'; exit 3; '` }))).toEqual([expect.stringContaining('--version failed')]);
+    expect(reason(fixture({ onPath: 'Snowflake CLI version: 3.34.0' }, 'FROM scratch\n'))).toEqual([
+      expect.stringContaining('no SNOWFLAKE_CLI_VERSION'),
+    ]);
+  });
+});
+
+describe('collectScheduledTaskHealth', () => {
+  function group(): string {
+    const dataDir = globalThis.uniqueTmpRoot('fleet-drift-task-health');
+    const groupDir = path.join(dataDir, 'v2-sessions', 'ag-example');
+    fs.mkdirSync(path.join(groupDir, 'sess-1'), { recursive: true });
+    const db = new Database(path.join(groupDir, 'sess-1', 'inbound.db'));
+    db.exec('CREATE TABLE messages_in (id TEXT, series_id TEXT, kind TEXT, status TEXT, seq INTEGER, timestamp TEXT)');
+    db.exec("INSERT INTO messages_in VALUES ('t1', 'series-1', 'task', 'paused', 2, '2026-01-01T00:00:00.000Z')");
+    db.close();
+    return dataDir;
+  }
+
+  it('reads session directories only, so a stray empty inbound.db beside them does not stop the check', () => {
+    const dataDir = group();
+    const stray = path.join(dataDir, 'v2-sessions', 'ag-example', '.claude-shared');
+    fs.mkdirSync(stray);
+    fs.writeFileSync(path.join(stray, 'inbound.db'), '');
+    expect(collectScheduledTaskHealth(dataDir)).toEqual({ pausedSeriesKeys: ['series-1'], failedStreakMax: 0 });
+  });
+
+  it('reads the host-owned database, not a stray file at the legacy path', () => {
+    const dataDir = group();
+    const session = path.join(dataDir, 'v2-sessions', 'ag-example', 'sess-1');
+    fs.mkdirSync(path.join(session, '.host'));
+    fs.renameSync(path.join(session, 'inbound.db'), path.join(session, '.host', 'inbound.db'));
+    fs.writeFileSync(path.join(session, 'inbound.db'), '');
+    expect(collectScheduledTaskHealth(dataDir).pausedSeriesKeys).toEqual(['series-1']);
+  });
+
+  it('still fails closed on a session whose inbound.db has no messages table', () => {
+    const dataDir = group();
+    fs.mkdirSync(path.join(dataDir, 'v2-sessions', 'ag-example', 'sess-2'));
+    fs.writeFileSync(path.join(dataDir, 'v2-sessions', 'ag-example', 'sess-2', 'inbound.db'), '');
+    expect(() => collectScheduledTaskHealth(dataDir)).toThrow('no such table');
   });
 });

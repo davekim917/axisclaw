@@ -22,6 +22,7 @@ import {
   updateContainerConfig,
   validateExcludePlugins,
   writeContainerConfig,
+  writeContainerConfigScalars,
 } from './container-config.js';
 import { TIMEZONE } from './config.js';
 import { createAgentGroup } from './db/agent-groups.js';
@@ -190,6 +191,17 @@ describe('readContainerConfigStrict', () => {
     fs.writeFileSync(path.join(dir, 'container.json'), '{not-json\n');
     expect(() => readContainerConfigStrict('test-strict-malformed')).toThrow();
     expect(() => readContainerConfigForSpawn('test-strict-malformed', true)).toThrow();
+  });
+
+  it('spawns past a retired key left in container.json and drops it from the snapshot', () => {
+    writeGroupConfig('test-retired-key', {
+      workgroup_id: 'workgroup-a',
+      backlogCanvas: { messagingGroupId: 'mg-example', linearTeam: 'ENG' },
+    });
+    for (const config of [readContainerConfigStrict('test-retired-key'), readContainerConfig('test-retired-key')]) {
+      expect(config.workgroup_id).toBe('workgroup-a');
+      expect(config).not.toHaveProperty('backlogCanvas');
+    }
   });
 });
 
@@ -971,6 +983,49 @@ describe('excludePlugins', () => {
   });
 });
 
+describe('updateContainerConfig writes only what the mutation changed', () => {
+  const original = {
+    sourcesFooter: true,
+    outcomeReportingExternalChannels: [],
+    mcpServers: {},
+    imageTag: 'nanoclaw-agent:old',
+    operatorNote: 'kept by hand',
+    skills: 'all',
+  };
+
+  it.each([
+    ['the same image tag', 'nanoclaw-agent:old', original],
+    ['a new image tag', 'nanoclaw-agent:new', { ...original, imageTag: 'nanoclaw-agent:new' }],
+  ])('%s leaves every other byte of container.json alone', async (_label, tag, expected) => {
+    writeGroupConfig('minimal-write', original);
+    const file = path.join(GROUPS_DIR, 'minimal-write', 'container.json');
+
+    await updateContainerConfig('minimal-write', (config) => {
+      config.imageTag = tag;
+    });
+
+    expect(fs.readFileSync(file, 'utf8')).toBe(JSON.stringify(expected, null, 2) + '\n');
+  });
+
+  it('a mutation that changes nothing still refuses a malformed file and runs no projection', async () => {
+    const dir = path.join(GROUPS_DIR, 'minimal-write-malformed');
+    fs.mkdirSync(dir, { recursive: true });
+    fs.writeFileSync(path.join(dir, 'container.json'), '{not-json\n');
+    const project = vi.fn(async () => {});
+
+    await expect(updateContainerConfig('minimal-write-malformed', () => {}, project)).rejects.toThrow(
+      /refusing to overwrite/,
+    );
+    expect(project).not.toHaveBeenCalled();
+  });
+
+  it('a mutation that changes nothing still creates a missing file', async () => {
+    await updateContainerConfig('minimal-write-absent', () => {});
+
+    expect(fs.existsSync(path.join(GROUPS_DIR, 'minimal-write-absent', 'container.json'))).toBe(true);
+  });
+});
+
 describe('outcome reporting fleet default', () => {
   it('keeps omission distinct from explicit rollback and does not pin it during writeback', async () => {
     writeGroupConfig('outcome-config', {
@@ -996,5 +1051,77 @@ describe('outcome reporting fleet default', () => {
     expect(
       JSON.parse(fs.readFileSync(path.join(GROUPS_DIR, 'outcome-absent', 'container.json'), 'utf8')),
     ).not.toHaveProperty('outcomeReporting');
+  });
+});
+
+describe('writeContainerConfigScalars prunes stale providerConfig model/effort', () => {
+  beforeEach(async () => {
+    await initMigratedTestDb();
+    await createAgentGroup({
+      id: 'ag-scalars',
+      name: 'Scalars Test',
+      folder: 'scalars-test',
+      agent_provider: null,
+      created_at: new Date().toISOString(),
+    });
+    await ensureContainerConfig('ag-scalars');
+  });
+
+  afterEach(async () => {
+    await closeDb();
+  });
+
+  it('clears stale providerConfig.model and effort while preserving unrelated keys', async () => {
+    writeGroupConfig('scalars-test', {
+      provider: 'codex',
+      model: 'gpt-6-sol',
+      effort: 'medium',
+      providerConfig: {
+        model: 'gpt-6-sol',
+        effort: 'medium',
+        reasoning_effort: 'medium',
+        max_concurrent_threads_per_session: 7,
+      },
+    });
+
+    await writeContainerConfigScalars('ag-scalars', 'scalars-test', { model: 'gpt-6.2-sol' });
+    let saved = JSON.parse(fs.readFileSync(path.join(GROUPS_DIR, 'scalars-test', 'container.json'), 'utf8')) as Record<
+      string,
+      unknown
+    >;
+    expect(saved.model).toBe('gpt-6.2-sol');
+    expect(saved.providerConfig).toEqual({
+      effort: 'medium',
+      reasoning_effort: 'medium',
+      max_concurrent_threads_per_session: 7,
+    });
+
+    await writeContainerConfigScalars('ag-scalars', 'scalars-test', { effort: 'xhigh' });
+    saved = JSON.parse(fs.readFileSync(path.join(GROUPS_DIR, 'scalars-test', 'container.json'), 'utf8')) as Record<
+      string,
+      unknown
+    >;
+    expect(saved.effort).toBe('xhigh');
+    expect(saved.providerConfig).toEqual({ max_concurrent_threads_per_session: 7 });
+  });
+
+  it('deletes providerConfig cleanly when pruning leaves it empty', async () => {
+    writeGroupConfig('scalars-test', {
+      provider: 'claude',
+      model: 'claude-opus-5[1m]',
+      effort: 'high',
+      providerConfig: { model: 'claude-opus-5[1m]', effort: 'high' },
+    });
+
+    await writeContainerConfigScalars('ag-scalars', 'scalars-test', {
+      model: 'claude-sonnet-5-5',
+      effort: 'medium',
+    });
+    const saved = JSON.parse(
+      fs.readFileSync(path.join(GROUPS_DIR, 'scalars-test', 'container.json'), 'utf8'),
+    ) as Record<string, unknown>;
+    expect(saved.model).toBe('claude-sonnet-5-5');
+    expect(saved.effort).toBe('medium');
+    expect(saved).not.toHaveProperty('providerConfig');
   });
 });

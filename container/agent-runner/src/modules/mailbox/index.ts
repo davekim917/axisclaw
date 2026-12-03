@@ -21,6 +21,7 @@ import {
   retainCompleteRecallUnits,
   selectPendingRows,
   type PendingSelectionDiagnostics,
+  type PendingSelectionOptions,
 } from './selection.js';
 import {
   beginProviderBusyScope,
@@ -147,6 +148,7 @@ export function getPendingMessagesWithDiagnostics(
 }
 
 export interface NanoclawMailboxOperations extends MailboxOperations {
+  getPendingMessages(limit: number, isFirstPoll: boolean, options?: PendingSelectionOptions): InboundMessage[];
   /** JSON `[epoch, generation]` while the host holds a repository ingress fence. */
   getActiveRepositoryMountBarrier(): string | null;
   acknowledgeRepositoryMountBarrier(epoch: string): void;
@@ -185,8 +187,12 @@ export class NanoclawAgentMailbox extends SqliteAgentMailbox {
     ensureNanoclawOutboundSchema(getOutboundDb());
   }
 
-  override getPendingMessages(limit: number, isFirstPoll: boolean): NanoclawInboundMessage[] {
-    return selectPendingRows(limit, isFirstPoll).flatMap((row) => {
+  override getPendingMessages(
+    limit: number,
+    isFirstPoll: boolean,
+    options?: PendingSelectionOptions,
+  ): NanoclawInboundMessage[] {
+    return selectPendingRows(limit, isFirstPoll, undefined, options).flatMap((row) => {
       const message = parseInboundMessage(row);
       return message ? [message] : [];
     });

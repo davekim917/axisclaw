@@ -4,9 +4,17 @@
  * Channels self-register on import. The host calls initChannelAdapters() at startup
  * to instantiate and set up all registered adapters.
  */
-import type { ChannelAdapter, ChannelDefaults, ChannelRegistration, ChannelSetup, OutboundFile } from './adapter.js';
+import type {
+  ChannelAdapter,
+  ChannelDefaults,
+  ChannelRegistration,
+  ChannelSetup,
+  OutboundFile,
+  ThreadHide,
+} from './adapter.js';
 import type { ChannelDeliveryAdapter } from '../delivery.js';
 import { log } from '../log.js';
+import { scrubSecrets } from '../secret-scrubber.js';
 
 const SETUP_RETRY_DELAYS_MS = [2000, 5000, 10000];
 
@@ -30,6 +38,18 @@ type ChannelAdapterStartResult = 'started' | 'already-active' | 'no-credentials'
 /** Register a channel adapter factory. Called by channel modules on import. */
 export function registerChannelAdapter(name: string, registration: ChannelRegistration): void {
   registry.set(name, registration);
+}
+
+export function inferPlatformIdIsGroup(channelType: string, platformId: string): boolean | undefined {
+  const isDirectMessage = registry.get(channelType)?.isDirectMessage;
+  if (!isDirectMessage) return undefined;
+  try {
+    return !isDirectMessage(platformId);
+  } catch (err) {
+    // Older registrations accepted IDs the SDK's decoder may reject (e.g. a Discord ID without a guild).
+    if (err instanceof Error && err.name === 'ValidationError') return undefined;
+    throw err;
+  }
 }
 
 /** Get a live adapter by its EXACT registry key (instance name; default
@@ -109,12 +129,19 @@ export function createChannelDeliveryAdapter(): ChannelDeliveryAdapter {
       files?: OutboundFile[],
       instance?: string,
       workstreamThread?: boolean,
+      threadHide?: ThreadHide,
     ): Promise<string | undefined> {
       const adapter = getChannelAdapterExact(instance ?? channelType);
       if (!adapter) {
         throw new MissingChannelAdapterError(channelType, instance);
       }
-      return adapter.deliver(platformId, threadId, { kind, content: JSON.parse(content), files, workstreamThread });
+      return adapter.deliver(platformId, threadId, {
+        kind,
+        content: JSON.parse(scrubSecrets(content)),
+        files,
+        workstreamThread,
+        ...(threadHide ? { threadHide } : {}),
+      });
     },
     async setTyping(
       channelType: string,
@@ -122,9 +149,19 @@ export function createChannelDeliveryAdapter(): ChannelDeliveryAdapter {
       threadId: string | null,
       instance?: string,
       status?: string,
+      worker?: string,
     ): Promise<void> {
       const adapter = getChannelAdapterExact(instance ?? channelType);
-      await adapter?.setTyping?.(platformId, threadId, status);
+      await adapter?.setTyping?.(platformId, threadId, status === undefined ? status : scrubSecrets(status), worker);
+    },
+    async clearTyping(
+      channelType: string,
+      platformId: string,
+      threadId: string | null,
+      instance?: string,
+      worker?: string,
+    ) {
+      await getChannelAdapterExact(instance ?? channelType)?.clearTyping?.(platformId, threadId, worker);
     },
     // Exact-keyed so a support thread or a status deletion never lands on a sibling bot of the same platform.
     async deleteMessage(
@@ -141,7 +178,7 @@ export function createChannelDeliveryAdapter(): ChannelDeliveryAdapter {
     async postParent(channelType: string, platformId: string, text: string): Promise<{ messageId: string }> {
       const adapter = getChannelAdapterExact(channelType);
       if (!adapter?.postParent) throw new Error(`adapter ${channelType} doesn't support postParent`);
-      return adapter.postParent(platformId, text);
+      return adapter.postParent(platformId, scrubSecrets(text));
     },
     async createThread(
       channelType: string,
@@ -152,7 +189,7 @@ export function createChannelDeliveryAdapter(): ChannelDeliveryAdapter {
     ): Promise<{ threadId: string; messageId: string }> {
       const adapter = getChannelAdapterExact(channelType);
       if (!adapter?.createThread) throw new Error(`adapter ${channelType} doesn't support createThread`);
-      return adapter.createThread(platformId, parentMessageId, title, firstMessage);
+      return adapter.createThread(platformId, parentMessageId, scrubSecrets(title), scrubSecrets(firstMessage));
     },
   };
 }

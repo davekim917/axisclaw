@@ -5,21 +5,38 @@ import { CronExpressionParser } from 'cron-parser';
 
 import { GROUPS_DIR, REPO_ROOT, TIMEZONE } from '../../config.js';
 import { resolveGroupProvider, resolveGroupTimezone } from '../../container-config.js';
-import { isSessionContainerLive } from '../../container-runner.js';
+import { isSessionContainerLive, sessionStillActive } from '../../container-runner.js';
 import { getAgentGroup, getAllAgentGroups } from '../../db/agent-groups.js';
 import { getMessagingGroup } from '../../db/messaging-groups.js';
 import {
+  findSystemSession,
   findTaskSessions,
   getActiveSessions,
   getSession,
+  markSessionEngaged,
   taskSeriesId,
+  taskThreadId,
   withQuietInvalidationSync,
   setTaskRoutingPlatformId,
 } from '../../db/sessions.js';
+import { THREAD_KEY_PATTERN } from '../../db/thread-key-anchors.js';
+import {
+  getDispatchContextSession,
+  moveDispatchContextSession,
+  noteDispatchBrief,
+  recordDispatchContextSession,
+  type DispatchContextSession,
+} from '../../db/dispatch-context-sessions.js';
+import { keyedThreadFor, openedThreadSession, repliesReachThreadIn } from '../../open-thread.js';
 import { withCentralSync } from '../../db/central-lease.js';
 import { type TaskUpdate } from '../../modules/scheduling/db.js';
 import type { CliTaskRow, NanoclawMailboxSession } from '../../modules/mailbox/index.js';
-import { dispatchSeriesId, isDispatchSeries, validateDispatchKey } from '../../modules/mailbox/index.js';
+import {
+  dispatchEventId,
+  dispatchSeriesId,
+  isDispatchSeries,
+  validateDispatchKey,
+} from '../../modules/mailbox/index.js';
 import {
   enforceRecurrenceLimit,
   makeTaskId,
@@ -29,10 +46,17 @@ import {
 } from '../../modules/scheduling/create.js';
 import { resolveTaskFlagIntent, validateTaskPin } from '../../modules/scheduling/task-flags.js';
 import { parseTaskContent, parseTaskPin } from '../../modules/scheduling/task-content.js';
+import { isThreadHide, THREAD_HIDE_VALUES } from '../../channels/adapter.js';
 import { taskFiresFresh } from '../../modules/scheduling/fresh-context.js';
-import { writeAudit } from '../../dashboard/api/scheduled-shared.js';
-import { moveTaskAsHost } from '../../dashboard/api/scheduled-move.js';
-import { resolveTaskSession, withExistingMailboxSession } from '../../session-manager.js';
+import { writeAudit } from '../../modules/scheduling/scheduled-shared.js';
+import { moveTaskAsHost } from '../../modules/scheduling/scheduled-move.js';
+import {
+  admitDueTaskContextsFor,
+  resolveRecallCentral,
+  resolveTaskSession,
+  withExistingMailboxSession,
+} from '../../session-manager.js';
+import { requestWake } from '../../request-wake.js';
 import { resolveEffectiveModel, vocabFor } from '../../flag-parser.js';
 import { yieldToEventLoop } from '../../event-loop-yield.js';
 import { log } from '../../log.js';
@@ -40,6 +64,7 @@ import { registerResource } from '../crud.js';
 import { appendRunLog } from '../../modules/scheduling/run-log.js';
 import { formatTasksTable } from '../format-tasks.js';
 import type { CallerContext } from '../frame.js';
+import type { Session } from '../../types.js';
 
 type TaskStatus = 'pending' | 'paused';
 
@@ -195,6 +220,7 @@ function toOutput(session: ScopedSession, row: TaskRow) {
     has_script: content.script ? 1 : 0,
     script_host: content.scriptHost ? 1 : 0,
     thread_anchor: content.threadAnchor ? 1 : 0,
+    thread_hide: content.threadHide,
     context: taskFiresFresh(row.content) ? 'fresh' : 'continuous',
     origin_session_id: content.originSessionId, // which session created the task (null for CLI-created)
     // The per-fire pin exactly as stored.
@@ -342,6 +368,128 @@ async function createTask(args: Record<string, unknown>, ctx: CallerContext) {
   return routingNote ? { ...output, routing_note: routingNote } : output;
 }
 
+type DispatchPlace =
+  | { bound: true; session: Session; routing: TaskRouting }
+  | { bound: false; session: Session; reason?: string };
+
+/** Keyed work runs in the session a reply in its key's thread reaches, so the work and the replies are one conversation. */
+async function placeDispatch(
+  group: string,
+  seriesId: string,
+  threadKey: string | undefined,
+  eventRowId: string,
+): Promise<DispatchPlace> {
+  const recorded = await getDispatchContextSession(group, seriesId);
+  if (recorded) return recordedPlace(group, seriesId, recorded, threadKey, eventRowId);
+  const place = await firstPlace(group, seriesId, threadKey);
+  const won = await recordDispatchContextSession(
+    group,
+    seriesId,
+    place.bound
+      ? {
+          sessionId: place.session.id,
+          threadKey: threadKey!,
+          messagingGroupId: place.session.messaging_group_id,
+          threadId: place.session.thread_id,
+        }
+      : { sessionId: place.session.id, threadKey: null, messagingGroupId: null, threadId: null },
+    new Date().toISOString(),
+  );
+  return won.sessionId === place.session.id ? place : recordedPlace(group, seriesId, won, threadKey, eventRowId);
+}
+
+async function holdsEvent(group: string, sessionId: string, rowId: string): Promise<boolean> {
+  const row = await withExistingMailboxSession(group, sessionId, (mailbox) => mailbox.getCliTaskRow(rowId));
+  return row?.row_id === rowId;
+}
+
+async function recordedPlace(
+  group: string,
+  seriesId: string,
+  recorded: DispatchContextSession,
+  threadKey: string | undefined,
+  eventRowId: string,
+): Promise<DispatchPlace> {
+  if (recorded.threadKey === null) {
+    return {
+      bound: false,
+      session: await dispatchTaskSession(group, seriesId),
+      ...(threadKey !== undefined ? { reason: 'this context already runs in its own task session' } : {}),
+    };
+  }
+  if (threadKey !== recorded.threadKey) {
+    throw new Error(
+      `dispatch context collision: this context runs in the thread of key ${recorded.threadKey}; pass --thread-key ${recorded.threadKey}`,
+    );
+  }
+  const roomId = recorded.messagingGroupId;
+  const reaches = roomId !== null && (await repliesReachThreadIn(group, roomId));
+  if (!reaches && !(await holdsEvent(group, recorded.sessionId, eventRowId))) {
+    throw new Error(
+      'this context runs in a thread whose replies no longer reach its session, or in a room this agent left; dispatch the work under a new context key',
+    );
+  }
+  let session = await getSession(recorded.sessionId);
+  if (reaches && roomId && session?.status !== 'active' && recorded.threadId) {
+    // Storage reclaim archives an idle session; a reply in the thread would open a new one there, and so does the work.
+    const fresh = await openedThreadSession(group, roomId, recorded.threadId);
+    const moved = await moveDispatchContextSession(group, seriesId, recorded.sessionId, fresh.id);
+    if (moved.sessionId !== fresh.id) return recordedPlace(group, seriesId, moved, threadKey, eventRowId);
+    session = fresh;
+  }
+  const mg = session?.messaging_group_id ? await getMessagingGroup(session.messaging_group_id) : undefined;
+  if (!session || session.status !== 'active' || !mg) {
+    throw new Error(`the thread session this context runs in (${recorded.sessionId}) is no longer active`);
+  }
+  return {
+    bound: true,
+    session,
+    routing: { platformId: mg.platform_id, channelType: mg.channel_type, threadId: session.thread_id },
+  };
+}
+
+async function firstPlace(group: string, seriesId: string, threadKey: string | undefined): Promise<DispatchPlace> {
+  let reason: string | undefined;
+  if (threadKey !== undefined) {
+    if (await findSystemSession(group, taskThreadId(seriesId))) {
+      reason = 'this context already runs in its own task session';
+    } else {
+      const thread = await keyedThreadFor(group, threadKey);
+      if (thread.bound) {
+        return {
+          bound: true,
+          session: await openedThreadSession(group, thread.messagingGroupId, thread.threadId),
+          routing: { platformId: thread.platformId, channelType: thread.channelType, threadId: thread.threadId },
+        };
+      }
+      reason = thread.reason;
+    }
+  }
+  return { bound: false, session: await dispatchTaskSession(group, seriesId), ...(reason ? { reason } : {}) };
+}
+
+async function dispatchTaskSession(group: string, seriesId: string): Promise<Session> {
+  // A colliding replay must not mutate the existing route, so no re-stamp.
+  return (await resolveTaskSession(group, seriesId)).session;
+}
+
+function threadKeyArg(args: Record<string, unknown>): string | undefined {
+  const value = args.thread_key;
+  if (value === undefined) return undefined;
+  if (typeof value !== 'string' || !THREAD_KEY_PATTERN.test(value)) {
+    throw new Error('--thread-key must be 1–128 ASCII letters, digits or . _ : - starting with a letter or digit');
+  }
+  for (const flag of ['thread', 'isolated', 'messaging_group', 'thread_id'] as const) {
+    if (args[flag] !== undefined) {
+      throw new Error(`--thread-key names the thread the work runs in; drop --${flag.replace(/_/g, '-')}`);
+    }
+  }
+  if (bool(args.mute_chat)) {
+    throw new Error('--mute-chat would also silence replies to people in the thread while the work runs');
+  }
+  return value;
+}
+
 async function dispatchTask(args: Record<string, unknown>, ctx: CallerContext) {
   const group = groupArg(args, ctx);
   if (!group) throw new Error('--group is required');
@@ -354,14 +502,24 @@ async function dispatchTask(args: Record<string, unknown>, ctx: CallerContext) {
   if (retryOf !== undefined) validateDispatchKey(retryOf, '--retry-of');
   const prompt = str(args.prompt);
   if (!prompt?.trim() || prompt.length > 64_000) throw new Error('--prompt must contain 1–64000 characters');
-  const { routing, note } = await resolveTaskRouting(args, ctx);
-  // A colliding replay must not mutate the existing route, so no re-stamp.
-  const { session } = await resolveTaskSession(group, dispatchSeriesId(contextKey));
+  const threadKey = threadKeyArg(args);
+  const seriesId = dispatchSeriesId(contextKey);
+  const unbound = await resolveTaskRouting(args, ctx);
+  const thread = await placeDispatch(group, seriesId, threadKey, dispatchEventId(contextKey, eventKey));
+  const { session } = thread;
+  const routing = thread.bound ? thread.routing : unbound.routing;
+  const note = thread.bound ? undefined : unbound.note;
+  const threadWarning =
+    !thread.bound && thread.reason
+      ? `thread key ${threadKey}: ${thread.reason}, so this work runs in its own task session and a reply in that thread reaches a different session`
+      : undefined;
+  if (threadWarning) log.warn('Keyed dispatch runs outside its thread', { agentGroupId: group, threadKey, seriesId });
+  const recallCentral = thread.bound ? await resolveRecallCentral(group, session.id) : null;
   const admitted = await withInbound(session, (mailbox) =>
     withCentralSync(
       () =>
-        withQuietInvalidationSync(session.id, () =>
-          mailbox.dispatchTaskEvent(
+        withQuietInvalidationSync(session.id, () => {
+          const result = mailbox.dispatchTaskEvent(
             {
               contextKey,
               eventKey,
@@ -371,15 +529,32 @@ async function dispatchTask(args: Record<string, unknown>, ctx: CallerContext) {
               ...routing,
               muteChat: bool(args.mute_chat),
               quietStatus: bool(args.quiet_status),
+              ...(thread.bound ? { threadKey } : {}),
             },
             isSessionContainerLive(session),
-          ),
-        ),
+          );
+          if (recallCentral) admitDueTaskContextsFor(mailbox, group, session.id, recallCentral);
+          return result;
+        }),
       'ncl tasks dispatch',
     ),
   );
   if (!admitted) throw new Error('task session mailbox unavailable');
-  if (routing.platformId !== null && session.task_routing_platform_id !== routing.platformId) {
+  if (thread.bound) {
+    if (admitted.admission === 'inserted') {
+      await noteDispatchBrief(group, seriesId, {
+        contextKey,
+        originSessionId: ctx.caller === 'agent' ? ctx.sessionId : null,
+        brief: prompt,
+      });
+    }
+    // Only once the work is stored: an unengaged thread session replays the thread to a person's first reply.
+    await markSessionEngaged(session.id);
+    // Not awaited: a spawn can take tens of seconds, and a failed wake leaves the row due for the sweep.
+    void requestWake(session, 'due-message', { guard: sessionStillActive(session.id) }).catch((err) =>
+      log.warn('Keyed dispatch wake failed; the sweep retries', { sessionId: session.id, err }),
+    );
+  } else if (routing.platformId !== null && session.task_routing_platform_id !== routing.platformId) {
     await setTaskRoutingPlatformId(session.id, routing.platformId);
   }
   if (admitted.admission === 'inserted')
@@ -400,6 +575,8 @@ async function dispatchTask(args: Record<string, unknown>, ctx: CallerContext) {
     agent_group_id: group,
     status: admitted.status,
     attempt: admitted.attempt,
+    ...(thread.bound ? { thread_id: routing.threadId } : {}),
+    ...(threadWarning ? { thread_warning: threadWarning } : {}),
     ...(note ? { routing_note: note } : {}),
   };
 }
@@ -666,6 +843,13 @@ async function updateTaskCommand(args: Record<string, unknown>, ctx: CallerConte
     update.scriptHost = scriptHost;
   }
   if (args.thread_anchor !== undefined) update.threadAnchor = bool(args.thread_anchor);
+  const threadHide = normalizeNullableString(args.thread_hide);
+  if (threadHide !== undefined) {
+    if (threadHide !== null && !isThreadHide(threadHide)) {
+      throw new Error(`--thread-hide must be one of ${THREAD_HIDE_VALUES.join(', ')}, or "" to clear`);
+    }
+    update.threadHide = threadHide;
+  }
   // `--model ""` (or this verb's `null`/`none`) CLEARS the per-fire pin. `str()` would collapse the empty string,
   // which on this flag is the whole request.
   const model = normalizeNullableString(args.model);
@@ -933,7 +1117,7 @@ interface RepinRejection {
  */
 /**
  * In the vocabulary of the task's group: provider spellings normalize first, then family names expand, so `astra`
- * also finds a codex pin stored as `gpt-6-astra`.
+ * also finds a codex pin stored as the release id it currently names.
  */
 function modelResolverFor(provider: string): (v: string) => string {
   const vocab = vocabFor(provider);
@@ -1311,7 +1495,7 @@ registerResource({
     dispatch: {
       access: 'open',
       description:
-        'Admit an immediate event exactly once within an isolated context. Identical retries return the original admission; changed content or routing rejects. New context keys create fresh sessions. Admission is not successful work. Retain rows/sessions while keys can replay; manual deletion invalidates dedupe. Only failed or expired events may recover, at most twice, using --retry-of.',
+        'Admit an immediate event exactly once within an isolated context. Identical retries return the original admission; changed content or routing rejects. New context keys create fresh sessions, except that --thread-key runs the work in the thread session of its key. Admission is not successful work. Retain rows/sessions while keys can replay; manual deletion invalidates dedupe. Only failed or expired events may recover, at most twice, using --retry-of.',
       args: [
         {
           name: 'context_key',
@@ -1342,6 +1526,12 @@ registerResource({
         { name: 'quiet_status', type: 'boolean', description: 'Disable streaming status posts.' },
         { name: 'messaging_group', type: 'string', description: 'Host-only output messaging group.' },
         { name: 'thread_id', type: 'string', description: 'Host-only output thread, with --messaging-group.' },
+        {
+          name: 'thread_key',
+          type: 'string',
+          description:
+            "The thread_key the work posts under. When this group's opening post under that key is in a room where a reply reaches the thread's own session, the work runs in that session, so replies in the thread reach the work. Otherwise it runs in its own task session and the result carries thread_warning. Not with --thread, --isolated, --messaging-group, --thread-id or --mute-chat.",
+        },
       ],
       handler: async (args, ctx) => dispatchTask(args, ctx),
     },
@@ -1572,6 +1762,12 @@ registerResource({
           type: 'boolean',
           description:
             "false = this series' channel posts are never glued into a rolling day-thread (one-thread-per-item series).",
+        },
+        {
+          name: 'thread_hide',
+          type: 'string',
+          description:
+            'How long a thread this series\' posts open stays visible after its last message: 1h, 1d, 3d or 1w. "" clears it (bot reports 1d, workstreams 1w). Discord only; Slack threads never hide.',
         },
         {
           name: 'group',

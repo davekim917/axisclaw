@@ -1,6 +1,4 @@
-import { writeMessageOut } from '../db/messages-out.js';
-
-export type HookFailureStage = 'mailbox start' | 'hook chain';
+export type HookFailureStage = 'module load' | 'mailbox start' | 'hook chain';
 
 const ERROR_SUMMARY_MAX = 200;
 
@@ -18,14 +16,25 @@ export function hookFailureDenyReason(stage: HookFailureStage, err: unknown): st
   );
 }
 
-/** Best effort: the work_log row outlives the container; stderr does not. */
-export async function recordHookFailure(stage: HookFailureStage, err: unknown): Promise<void> {
+/**
+ * Best effort: the work_log row outlives the container; stderr does not. `hookFailure` makes the host log it at WARN.
+ * The writer is imported here, not at load, so the hook CLI can import this module before anything that may fail to load.
+ */
+export async function recordHookFailure(
+  stage: HookFailureStage,
+  err: unknown,
+  call?: { tool: string; decision: 'deny' | 'allow' },
+): Promise<void> {
+  const detail = summarizeHookError(err);
+  const outcome = call?.decision === 'allow' ? 'failed open' : 'failed closed';
   try {
+    const { writeMessageOut } = await import('../db/messages-out.js');
     await writeMessageOut({
       id: `hook-failure-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
       kind: 'work_log',
       content: JSON.stringify({
-        text: `[codex-hook] PreToolUse failed closed at ${stage}, ${new Date().toISOString()}: ${summarizeHookError(err)}`,
+        text: `[codex-hook] PreToolUse ${outcome} at ${stage}${call ? ` on ${call.tool}` : ''}, ${new Date().toISOString()}: ${detail}`,
+        hookFailure: { stage, detail, ...call },
       }),
     });
   } catch {

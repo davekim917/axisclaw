@@ -5,17 +5,26 @@
 import type { MessageInRow } from './db/messages-in.js';
 import { isClearCommand } from './formatter.js';
 
-/** System rows are MCP tool responses; only recall_context reaches the prompt. */
+/** System rows are MCP tool responses; only recall_context and provider_fallback_return reach the prompt. */
 export function pollableRows(messages: MessageInRow[]): MessageInRow[] {
   return messages.filter((m) => {
     if (m.kind !== 'system') return true;
     try {
       const parsed = JSON.parse(m.content) as { subtype?: string };
-      return parsed.subtype === 'recall_context';
+      return parsed.subtype === 'recall_context' || parsed.subtype === 'provider_fallback_return';
     } catch {
       return false;
     }
   });
+}
+
+export function isProviderFallbackReturnNotice(m: MessageInRow): boolean {
+  if (m.kind !== 'system') return false;
+  try {
+    return (JSON.parse(m.content) as { subtype?: unknown }).subtype === 'provider_fallback_return';
+  } catch {
+    return false;
+  }
 }
 
 export function isAdmissibleTrigger(m: MessageInRow): boolean {

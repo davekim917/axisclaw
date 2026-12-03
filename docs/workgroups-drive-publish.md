@@ -41,13 +41,14 @@ A config that is present but malformed is **fatal**, and nothing is published. T
 | `include_roots` | non-empty string[] | Repo-relative directories. The first component is the workgroup folder. No absolute paths and no `.`, `..` or hidden components. A root that does not exist is skipped with a warning. A root that is a symlink, or that resolves outside the tree, is refused and fails the run. |
 | `extensions` | non-empty string[] | Allowed file extensions, without the dot. Matching ignores case. |
 | `exclude_dirs` | string[] | Directory-name globs (`find -name`). Matching directories are pruned, so they are never walked. |
+| `exclude_paths` | string[], optional | Repo-relative file paths that never reach Drive, from either source. Tracked files are included: use it for a tracked file that must stay in git but must not leave the host, such as a script that names people. Each entry must equal a git path exactly. No absolute path, empty, `.` or `..` component, trailing slash, or directory; an invalid entry is fatal. An entry that matches no file is logged `WARN`. A file excluded after it was published stays on Drive (one-way) and is logged `WOULD-REMOVE`. |
 | `max_file_mb` | positive integer | Per-file cap. A larger file is skipped and logged `SKIP oversize`. The cap is checked again on the upload snapshot, so a file that grows after enumeration is still skipped. |
 
 Unknown keys are rejected, so a typo such as `include_root` fails loudly instead of being ignored.
 
 ### Hard filters that the config cannot loosen
 
-These apply to allowlisted files. Tracked files are already curated by the repo's `.gitignore` and are exempt.
+These apply to allowlisted files. Tracked files are already curated by the repo's `.gitignore` and are exempt, except from `exclude_paths`.
 
 - **Hidden entries.** Hidden directories, `.git` included, are pruned. Dotfiles are skipped (`SKIP dotfile`).
 - **Secret-looking names.** A file is skipped (`SKIP secret-pattern`) if any component of its path matches `.env*`, `*.pem`, `*.key`, `*.p12`, `*.pfx`, `*credential*`, `*token*`, `*secret*`, `*password*` or `id_{rsa,dsa,ecdsa,ed25519}*`. Matching ignores case and applies regardless of extension.
@@ -59,6 +60,8 @@ These apply to allowlisted files. Tracked files are already curated by the repo'
 ```bash
 bash scripts/publish-workgroups-drive.sh --dry-run
 ```
+
+`--list` prints every repo-relative path a real run would consider for upload, one per line, sorted, under the same rules. It is a superset of what is uploaded (a file that is gone, a symlink or refused at upload is still listed), so a path it omits is never published. Use it to check that an `exclude_paths` entry took effect: `bash scripts/publish-workgroups-drive.sh --list | grep -Fxf <excluded-paths-file>` prints nothing.
 
 The dry run prints a TSV to stdout with one row per workgroup: `tracked`, `allowlist_files`, `allowlist_bytes`, and the subset of allowlisted files not yet in the state file (`unpublished_files` and `unpublished_bytes`). A summary line of skip counts follows the rows. The dry run needs no `DRIVE_ROOT_NAME`, makes no gws call, takes no lock and writes nothing. Per-file skip reasons go to stderr.
 

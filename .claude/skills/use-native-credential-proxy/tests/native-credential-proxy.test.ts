@@ -73,17 +73,12 @@ describe('native-credential-proxy', () => {
     expect(nativeCredentialEnvArgs()).toEqual(['-e', 'ANTHROPIC_API_KEY=sk-ant-test123']);
   });
 
-  it('reads an OAuth token from .env and forwards an optional base URL', () => {
+  it('reads an OAuth token from .env and never forwards a base URL beside it', () => {
     const dir = writeEnv('CLAUDE_CODE_OAUTH_TOKEN=oauth-tok-xyz\nANTHROPIC_BASE_URL=https://gw.example/v1\n');
     process.chdir(dir);
     process.env[NATIVE_CREDENTIALS_FLAG] = 'true';
 
-    expect(nativeCredentialEnvArgs()).toEqual([
-      '-e',
-      'CLAUDE_CODE_OAUTH_TOKEN=oauth-tok-xyz',
-      '-e',
-      'ANTHROPIC_BASE_URL=https://gw.example/v1',
-    ]);
+    expect(nativeCredentialEnvArgs()).toEqual(['-e', 'CLAUDE_CODE_OAUTH_TOKEN=oauth-tok-xyz']);
   });
 
   it('throws when enabled but no credential is present in .env', () => {

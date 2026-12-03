@@ -40,7 +40,7 @@ export function isDispatchSeries(seriesId: string | null | undefined): boolean {
   return seriesId?.startsWith(DISPATCH_SERIES_PREFIX) ?? false;
 }
 
-function dispatchEventId(contextKey: string, eventKey: string): string {
+export function dispatchEventId(contextKey: string, eventKey: string): string {
   validateDispatchKey(contextKey, 'context key');
   validateDispatchKey(eventKey, 'event key');
   return `event-${createHash('sha256')
@@ -59,6 +59,8 @@ export interface TaskDispatchInput {
   threadId: string | null;
   muteChat: boolean;
   quietStatus: boolean;
+  /** The key whose thread this work runs in; absent for work that runs in its own task session. */
+  threadKey?: string;
 }
 
 export interface TaskDispatchResult {
@@ -74,6 +76,7 @@ interface DispatchMetadata {
   eventKey: string;
   retryOf: string | null;
   attempt: number;
+  threadKey?: string;
 }
 
 interface StoredEvent {
@@ -160,7 +163,13 @@ export function dispatchTaskEvent(
           muteChat: input.muteChat,
           quietStatus: input.quietStatus,
           threadAnchor: false,
-          dispatch: { contextKey: input.contextKey, eventKey: input.eventKey, retryOf: input.retryOf ?? null, attempt },
+          dispatch: {
+            contextKey: input.contextKey,
+            eventKey: input.eventKey,
+            retryOf: input.retryOf ?? null,
+            attempt,
+            ...(input.threadKey !== undefined ? { threadKey: input.threadKey } : {}),
+          },
         }),
       };
       if (existing) {

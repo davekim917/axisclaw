@@ -20,23 +20,32 @@
  * exposing just user-roles/user-dms) is more churn than it's worth. Revisit
  * if either module becomes genuinely optional.
  */
+import type { OutboundFile } from '../../channels/adapter.js';
 import { normalizeOptions, type NormalizedOption, type RawOption } from '../../channels/ask-question.js';
-import { getMessagingGroup } from '../../db/messaging-groups.js';
+import { getMessagingGroup, getMessagingGroupByPlatform } from '../../db/messaging-groups.js';
 import {
   createPendingApproval,
   deletePendingApproval,
   getPendingApproval,
+  getPendingApprovalsByAction,
   getSession,
+  transitionPendingApprovalStatus,
   updatePendingApprovalMessageId,
+  updatePendingApprovalQuestion,
 } from '../../db/sessions.js';
-import { getDeliveryAdapter, settleSessionStatusAfterPublicDelivery } from '../../delivery.js';
+import {
+  getDeliveryAdapter,
+  settleSessionStatusAfterPublicDelivery,
+  type ChannelDeliveryAdapter,
+} from '../../delivery.js';
 import { requestWake } from '../../request-wake.js';
 import { log } from '../../log.js';
 import { writeSessionMessage } from '../../session-manager.js';
 import type { MessagingGroup, PendingApproval, Session } from '../../types.js';
-import { getAdminsOfAgentGroup, getGlobalAdmins, getOwners } from '../permissions/db/user-roles.js';
+import { getAdminsOfAgentGroup, getGlobalAdmins, getOwners, isOwnerAsync } from '../permissions/db/user-roles.js';
 import { displayNameAcrossBots } from '../../slack-user-identity.js';
 import { ensureUserDm, resolveUserChannelType } from '../permissions/user-dm.js';
+import { isOwnerOnly, ownerOnlyCardMayShowIn } from '../../owner-only.js';
 import { cardCopies, closeCardPlace, copyPlace, type CardPlace } from './card-copies.js';
 
 /**
@@ -86,10 +95,13 @@ export type ApprovalHandler = (ctx: ApprovalHandlerContext) => Promise<void | Ap
 
 const approvalHandlers = new Map<string, ApprovalHandler>();
 const adminClickActions = new Set<string>();
+const namedApproverActions = new Set<string>();
 
 export interface ApprovalHandlerOptions {
   /** Only an owner or admin of the agent group may answer, even on a card posted in the requesting thread. */
   adminClickOnly?: boolean;
+  /** A card naming its approver acts as that person, so only they may answer it; the owner may not answer for them. */
+  namedApproverOnly?: boolean;
 }
 
 export function registerApprovalHandler(
@@ -103,10 +115,16 @@ export function registerApprovalHandler(
   approvalHandlers.set(action, handler);
   if (options.adminClickOnly) adminClickActions.add(action);
   else adminClickActions.delete(action);
+  if (options.namedApproverOnly) namedApproverActions.add(action);
+  else namedApproverActions.delete(action);
 }
 
 export function requiresAdminClick(action: string): boolean {
   return adminClickActions.has(action);
+}
+
+export function requiresNamedApprover(action: string): boolean {
+  return namedApproverActions.has(action);
 }
 
 export function getApprovalHandler(action: string): ApprovalHandler | undefined {
@@ -167,6 +185,7 @@ export async function notifyApprovalResolved(event: ApprovalResolvedEvent): Prom
  * group. Preference: admins @ that group → global admins → owners.
  */
 export async function pickApprover(agentGroupId: string | null): Promise<string[]> {
+  if (agentGroupId && (await isOwnerOnly(agentGroupId))) return (await getOwners()).map((r) => r.user_id);
   const approvers: string[] = [];
   const seen = new Set<string>();
   const add = (id: string): void => {
@@ -290,7 +309,8 @@ export interface RequestApprovalOptions {
   /** Card body shown to the admin. */
   question: string;
   /**
-   * `'admin'` (default) DMs the first reachable admin. `'thread'` posts into the
+   * `'admin'` (default) DMs the first reachable admin, and a copy to every other person in that DM's workspace who can
+   * answer it. `'thread'` posts into the
    * originating conversation, and thread access IS the approval authority there:
    * the clicker is not checked against pickApprover (choice actions excepted).
    */
@@ -304,13 +324,33 @@ export interface RequestApprovalOptions {
    * click check otherwise asks about the session's own agent group, not the action's.
    */
   onlyRecipientAnswers?: boolean;
+  /** An admin card meant for the owner: its copies go only to the other owners who can answer it, never to an admin. */
+  copiesToOwnersOnly?: boolean;
   /** Custom buttons; pair with registerChoiceHandler on the same action, or clicks get approve/reject semantics. */
   options?: RawOption[];
+  /**
+   * An owner-only group's card asked for a thread records `answerToRequester: true` in its payload, so the answer
+   * returns to the session that asked wherever the card was posted and whatever the policy says when it is clicked.
+   */
+  recordAnswerToRequester?: boolean;
   /**
    * With deliveryTarget 'thread': post here instead of the session's own
    * conversation. The caller must already have authorized it.
    */
   conversation?: { channelType: string; platformId: string; threadId: string | null; instance?: string | null };
+  /**
+   * Posted where the card goes, just before it: what the approver must see that the card cannot hold. When it cannot
+   * be posted, the card goes with `withoutIt` as its question, or, without that, no card is and the agent is told why.
+   */
+  before?: ApprovalBefore;
+}
+
+/** A message with files that goes where a card goes, just before it. */
+export interface ApprovalBefore {
+  text: string;
+  files: OutboundFile[];
+  /** The card's question when this cannot be posted: the card then goes without it, instead of not at all. */
+  withoutIt?: string;
 }
 
 /**
@@ -338,15 +378,46 @@ export async function requestApprovalOutcome(opts: RequestApprovalOptions): Prom
     title,
     question,
     agentName,
-    deliveryTarget = 'admin',
-    approverUserId,
-    approvers: approverOverride,
+    deliveryTarget: requestedTarget = 'admin',
+    approverUserId: requestedApprover,
+    approvers: requestedApprovers,
     onlyRecipientAnswers = false,
     options: customOptions,
   } = opts;
   const cardOptions = customOptions ?? APPROVAL_OPTIONS;
+  // An owner-only group's cards are answered by an owner alone, whoever the caller named. An action that must be
+  // approved by the person it names keeps that person, who must then be an owner.
+  const ownerOnly = await isOwnerOnly(session.agent_group_id);
+  const keepsNamed = !!requestedApprover && requiresNamedApprover(action);
+  if (ownerOnly && keepsNamed && !(await isOwnerAsync(requestedApprover))) {
+    await notifyAgent(
+      session,
+      `${action} failed: this agent answers only its owner, and the person who must approve this is not an owner.`,
+    );
+    return 'failed';
+  }
+  let deliveryTarget = requestedTarget;
+  if (ownerOnly && requestedTarget === 'thread') {
+    const c = opts.conversation;
+    const askedIn = c
+      ? await getMessagingGroupByPlatform(c.channelType, c.platformId, c.instance ?? undefined)
+      : session.messaging_group_id
+        ? await getMessagingGroup(session.messaging_group_id)
+        : undefined;
+    if (!askedIn || !(await ownerOnlyCardMayShowIn(askedIn))) deliveryTarget = 'admin';
+  }
+  const storedPayload =
+    opts.recordAnswerToRequester && ownerOnly && requestedTarget === 'thread'
+      ? { ...payload, answerToRequester: true }
+      : payload;
+  const toOwnerDm = (): Promise<ApprovalOutcome> =>
+    requestApprovalOutcome({ ...opts, payload: storedPayload, deliveryTarget: 'admin', conversation: undefined });
+  const dmFallback = ownerOnly && deliveryTarget === 'thread';
+  const approverUserId = ownerOnly && !keepsNamed ? undefined : requestedApprover;
+  const approverOverride = ownerOnly ? undefined : requestedApprovers;
 
   let answerer = approverUserId ?? null;
+  let dmRecipient: string | null = null;
   let destination: {
     channelType: string;
     platformId: string;
@@ -397,6 +468,7 @@ export async function requestApprovalOutcome(opts: RequestApprovalOptions): Prom
       return 'failed';
     }
     if (onlyRecipientAnswers) answerer = target.userId;
+    dmRecipient = target.userId;
     destination = {
       channelType: target.messagingGroup.channel_type,
       platformId: target.messagingGroup.platform_id,
@@ -414,7 +486,7 @@ export async function requestApprovalOutcome(opts: RequestApprovalOptions): Prom
     agent_group_id: session.agent_group_id,
     request_id: opts.requestId ?? approvalId,
     action,
-    payload: JSON.stringify(payload),
+    payload: JSON.stringify(storedPayload),
     created_at: new Date().toISOString(),
     title,
     question,
@@ -451,6 +523,42 @@ export async function requestApprovalOutcome(opts: RequestApprovalOptions): Prom
     return 'failed';
   }
 
+  let before = opts.before;
+  let cardQuestion = question;
+  if (before) {
+    let beforeId: string | undefined;
+    let cause = 'the channel returned no message id';
+    try {
+      beforeId = await adapter.deliver(
+        destination.channelType,
+        destination.platformId,
+        destination.threadId,
+        'chat-sdk',
+        JSON.stringify({ text: before.text, requireCompleteDelivery: true }),
+        before.files,
+        destination.instance ?? undefined,
+      );
+      // eslint-disable-next-line no-catch-all/no-catch-all -- any failure to post it means no card, which the agent is told below
+    } catch (err) {
+      cause = err instanceof Error ? err.message.slice(0, 300) : String(err).slice(0, 300);
+      log.error('Failed to deliver what goes before an approval card', { action, approvalId, err });
+    }
+    if (!beforeId && before.withoutIt !== undefined) {
+      log.warn('Approval card posted without what goes before it', { action, approvalId, cause });
+      cardQuestion = before.withoutIt;
+      await updatePendingApprovalQuestion(approvalId, cardQuestion);
+      before = undefined;
+    } else if (!beforeId) {
+      await deletePendingApproval(approvalId);
+      if (dmFallback) return toOwnerDm();
+      await notifyAgent(
+        session,
+        `${action} failed: ${before.files.map((f) => f.filename).join(', ')} could not be posted to ${destination.label} (${cause}), and the card needs it, so no card was posted. Do not retry; tell the user.`,
+      );
+      return 'failed';
+    }
+  }
+
   try {
     const platformMsgId = await adapter.deliver(
       destination.channelType,
@@ -461,7 +569,7 @@ export async function requestApprovalOutcome(opts: RequestApprovalOptions): Prom
         type: 'ask_question',
         questionId: approvalId,
         title,
-        question,
+        question: cardQuestion,
         options: cardOptions,
       }),
       undefined,
@@ -473,6 +581,7 @@ export async function requestApprovalOutcome(opts: RequestApprovalOptions): Prom
   } catch (err) {
     await deletePendingApproval(approvalId);
     log.error('Failed to deliver approval card', { action, approvalId, target: destination.label, err });
+    if (dmFallback) return toOwnerDm();
     await notifyAgent(session, `${action} failed: could not deliver approval request to ${destination.label}.`);
     return 'failed';
   }
@@ -487,10 +596,17 @@ export async function requestApprovalOutcome(opts: RequestApprovalOptions): Prom
   });
 
   log.info('Approval requested', { action, approvalId, agentName, target: destination.label, deliveryTarget });
-  if (deliveryTarget === 'thread') {
-    // Not awaited: a slow or failing DM must not hold the caller, which may still have to mark its request pending.
+  // Not awaited: a slow or failing DM must not hold the caller, which may still have to mark its request pending.
+  if (dmRecipient) {
+    const reached = dmRecipient;
     void import('./card-pointer.js')
-      .then(({ sendCardPointer }) => sendCardPointer(approvalId, session))
+      .then(({ copyToOtherAnswerers }) =>
+        copyToOtherAnswerers(approvalId, [reached], { before, ownersOnly: opts.copiesToOwnersOnly }),
+      )
+      .catch((err: unknown) => log.warn('Card copies to other answerers failed', { approvalId, err }));
+  } else if (deliveryTarget === 'thread') {
+    void import('./card-pointer.js')
+      .then(({ sendCardPointer }) => sendCardPointer(approvalId, session, before))
       .catch((err: unknown) => log.warn('Card pointer DM failed', { approvalId, err }));
   }
   return 'posted';
@@ -534,12 +650,211 @@ async function cardLocations(approval: PendingApproval): Promise<CardPlace[]> {
 }
 
 /** Edits the card and every copy of it, so answering any one of them closes them all. */
-export async function editApprovalCard(approval: PendingApproval, newBody: string): Promise<void> {
-  const adapter = getDeliveryAdapter();
+/**
+ * A card with no agent session behind it: the host asks, and the approver chain of `agentGroupId` (with none, the
+ * owners and global admins) answers in a DM. The row is the record a click, an expiry or a restart resolves from.
+ */
+export interface HostApprovalCard {
+  approvalId: string;
+  action: string;
+  requestId: string;
+  agentGroupId: string | null;
+  title: string;
+  /** Rendered only once an approver with a DM is found, so a render fault never displaces those denials. */
+  question: () => string;
+  options: Array<{ label: string; selectedLabel: string; value: string; style?: 'primary' | 'danger' }>;
+  /** Built once the approver is known, so the row can record whom the card reached. */
+  payload: (approverUserId: string) => Record<string, unknown>;
+  expiresAt: string | null;
+  /** Names the caller in this primitive's own log lines. */
+  logLabel: string;
+}
+
+export type HostApprovalPost =
+  | { posted: true; approverUserId: string }
+  | { posted: false; reason: 'no-approver' }
+  | { posted: false; reason: 'no-dm'; approverCount: number }
+  | { posted: false; reason: 'delivery-failed'; err: unknown };
+
+/** Nothing is recorded unless the card was delivered; copies to the other answerers follow without being awaited. */
+export async function postHostApprovalCard(
+  card: HostApprovalCard,
+  /** Read at delivery time: an adapter stopped during the lookups above posts nothing. */
+  adapter: () => ChannelDeliveryAdapter | null,
+): Promise<HostApprovalPost> {
+  const approvers = await pickApprover(card.agentGroupId);
+  if (approvers.length === 0) return { posted: false, reason: 'no-approver' };
+  // No origin channel preference: a host request carries none, so the first approver with a reachable DM wins.
+  const target = await pickApprovalDelivery(approvers, '');
+  if (!target) return { posted: false, reason: 'no-dm', approverCount: approvers.length };
+  const question = card.question();
+
+  let platformMessageId: string | undefined;
+  try {
+    const live = adapter();
+    if (!live) throw new Error('the delivery adapter stopped before the card was posted');
+    platformMessageId = await live.deliver(
+      target.messagingGroup.channel_type,
+      target.messagingGroup.platform_id,
+      null,
+      'chat-sdk',
+      JSON.stringify({
+        type: 'ask_question',
+        questionId: card.approvalId,
+        title: card.title,
+        question,
+        options: card.options,
+      }),
+      undefined,
+      // ensureUserDm may resolve the DM through a named instance (its registry lookup falls back across instances of a
+      // channel type); dispatch is exact-key, so the card must be addressed to the instance that owns the conversation.
+      target.messagingGroup.instance,
+    );
+    // eslint-disable-next-line no-catch-all/no-catch-all -- an undelivered card is reported to the caller, which decides
+  } catch (err) {
+    return { posted: false, reason: 'delivery-failed', err };
+  }
+
+  await createPendingApproval({
+    approval_id: card.approvalId,
+    session_id: null,
+    request_id: card.requestId,
+    action: card.action,
+    payload: JSON.stringify(card.payload(target.userId)),
+    created_at: new Date().toISOString(),
+    agent_group_id: card.agentGroupId,
+    channel_type: target.messagingGroup.channel_type,
+    platform_id: target.messagingGroup.platform_id,
+    instance: target.messagingGroup.instance ?? null,
+    platform_message_id: platformMessageId ?? null,
+    expires_at: card.expiresAt,
+    status: 'pending',
+    title: card.title,
+    question,
+    options_json: JSON.stringify(card.options),
+  });
+  void import('./card-pointer.js')
+    .then(({ copyToOtherAnswerers }) => copyToOtherAnswerers(card.approvalId, [target.userId]))
+    .catch((err: unknown) =>
+      log.warn(`${card.logLabel} card copies to other answerers failed`, { approvalId: card.approvalId, err }),
+    );
+  return { posted: true, approverUserId: target.userId };
+}
+
+interface HostApprovalHandlerContext {
+  payload: Record<string, unknown>;
+  /** Still live here; resolution deletes it after the handler returns. */
+  approval: PendingApproval;
+  userId: string;
+}
+
+export type HostApprovalHandler = (ctx: HostApprovalHandlerContext) => Promise<void | ApprovalDeclined>;
+
+export const ONECLI_ACTION = 'onecli_credential';
+
+const hostApprovalHandlers = new Map<string, HostApprovalHandler>();
+/** Actions whose cards only a click resolves: no host CLI answer counts, from anyone. */
+const clickOnlyHostActions = new Set<string>();
+/**
+ * Host cards this process is answering or expiring right now, counted per call: a losing duplicate adds and removes
+ * only its own count, never the winner's. Any other claimed row was cut off by a restart.
+ */
+const hostApprovalsInFlight = new Map<string, number>();
+
+/** What an approved host card does. Clicks, `ncl approvals approve` and the sweep all resolve by the row. */
+export function registerHostApprovalHandler(
+  action: string,
+  handler: HostApprovalHandler,
+  opts: { clickOnly?: boolean } = {},
+): void {
+  if (action === ONECLI_ACTION) {
+    throw new Error('OneCLI credential rows are resolved and expired by the OneCLI handler only.');
+  }
+  if (hostApprovalHandlers.has(action)) log.warn('Host approval handler re-registered (overwriting)', { action });
+  hostApprovalHandlers.set(action, handler);
+  if (opts.clickOnly) clickOnlyHostActions.add(action);
+  else clickOnlyHostActions.delete(action);
+}
+
+export function isClickOnlyHostAction(action: string): boolean {
+  return clickOnlyHostActions.has(action);
+}
+
+/** Runs `fn` with the approval marked in flight, so the sweep leaves it to this process. */
+export async function withHostApprovalInFlight<T>(approvalId: string, fn: () => Promise<T>): Promise<T> {
+  hostApprovalsInFlight.set(approvalId, (hostApprovalsInFlight.get(approvalId) ?? 0) + 1);
+  try {
+    return await fn();
+  } finally {
+    const left = (hostApprovalsInFlight.get(approvalId) ?? 1) - 1;
+    if (left > 0) hostApprovalsInFlight.set(approvalId, left);
+    else hostApprovalsInFlight.delete(approvalId);
+  }
+}
+
+async function closeHostCard(row: PendingApproval, resolution: string): Promise<void> {
+  await editApprovalCard(row, [row.title, row.question, resolution].filter(Boolean).join('\n\n'));
+  await deletePendingApproval(row.approval_id);
+}
+
+const TIMED_OUT = '⏱️ Timed out — no response';
+const OUTCOME_UNKNOWN =
+  '✅ Approved, but the host restarted before this answer finished, so whether it was applied is unknown. Nothing was retried; check before asking again.';
+
+/** Claims an overdue pending host card as expired, then closes it. False when something else claimed it first. */
+export async function expireHostApproval(row: PendingApproval): Promise<boolean> {
+  return withHostApprovalInFlight(row.approval_id, async () => {
+    if (!(await transitionPendingApprovalStatus(row.approval_id, 'pending', 'expired'))) return false;
+    await closeHostCard(row, TIMED_OUT);
+    log.info('Host approval expired', { approvalId: row.approval_id, action: row.action });
+    return true;
+  });
+}
+
+export function getHostApprovalHandler(action: string): HostApprovalHandler | undefined {
+  return hostApprovalHandlers.get(action);
+}
+
+/**
+ * Each tick, over every registered host action's rows: an overdue pending card expires, and a claim this process is
+ * not working on (a restart cut it off) is closed with what is known. An approved action is never replayed: whether it
+ * was applied is unknown, and the card says so.
+ */
+export async function sweepHostApprovals(now = Date.now()): Promise<void> {
+  for (const action of hostApprovalHandlers.keys()) {
+    for (const row of await getPendingApprovalsByAction(action)) {
+      if (row.session_id || hostApprovalsInFlight.has(row.approval_id)) continue;
+      if (row.status === 'pending') {
+        if (row.expires_at !== null && new Date(row.expires_at).getTime() <= now) await expireHostApproval(row);
+        continue;
+      }
+      if (row.status === 'approved') {
+        log.warn('Host approval was claimed before a restart and its outcome is unknown; closed without replaying it', {
+          approvalId: row.approval_id,
+          action,
+        });
+        await closeHostCard(row, OUTCOME_UNKNOWN);
+      } else if (row.status === 'rejected') {
+        await closeHostCard(row, '❌ Rejected');
+      } else if (row.status === 'expired') {
+        await closeHostCard(row, TIMED_OUT);
+      }
+    }
+  }
+}
+
+export async function editApprovalCard(
+  approval: PendingApproval,
+  newBody: string,
+  adapter = getDeliveryAdapter(),
+): Promise<void> {
   if (!adapter) return;
+  // What follows the card's own title and question is the outcome; a body that rewrites them is the outcome whole.
+  const head = [approval.title, approval.question].filter(Boolean).join('\n\n');
+  const outcome = head && newBody.startsWith(`${head}\n\n`) ? newBody.slice(head.length + 2) : newBody;
   for (const place of await cardLocations(approval)) {
     try {
-      await closeCardPlace(adapter, approval.approval_id, place, newBody);
+      await closeCardPlace(adapter, approval.approval_id, place, newBody, outcome);
     } catch (err) {
       log.warn('Failed to edit approval card', { approvalId: approval.approval_id, messageId: place.messageId, err });
     }

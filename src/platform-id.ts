@@ -25,5 +25,5 @@ export function namespacedPlatformId(channel: string, raw: string): string {
   if (raw.includes('@')) return raw;
   if (raw.startsWith('+') || raw.startsWith('group:')) return raw;
   if (channel === 'deltachat') return raw;
-  return `${channel}:${raw}`;
+  return `${channel.startsWith('slack-') ? 'slack' : channel}:${raw}`;
 }

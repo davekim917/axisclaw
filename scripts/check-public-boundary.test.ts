@@ -1273,6 +1273,195 @@ describe('identifiers derived from the install', () => {
   });
 });
 
+describe('hook scans block only what the change adds since its merge base', () => {
+  const registered = 'Fictional Registry House';
+  // A name registered after main already carried it: an unrelated commit must not be blocked by it.
+  function mainCarryingName(): string {
+    const root = initInstallRepo(registered, 'Fictional Local Team');
+    fs.writeFileSync(path.join(root, 'old.md'), `intro\nThe ${registered} notes.\noutro\n`);
+    fs.mkdirSync(path.join(root, 'fictional-registry-house'));
+    fs.writeFileSync(path.join(root, 'fictional-registry-house', 'readme.md'), 'plain\n');
+    execFileSync('git', ['add', 'old.md', 'fictional-registry-house/readme.md'], { cwd: root });
+    execFileSync('git', ['commit', '-q', '-m', 'main'], { cwd: root });
+    execFileSync('git', ['update-ref', 'refs/remotes/origin/main', 'HEAD'], { cwd: root });
+    return root;
+  }
+  const stage = (root: string, file: string, text: string) => {
+    fs.mkdirSync(path.dirname(path.join(root, file)), { recursive: true });
+    fs.writeFileSync(path.join(root, file), text);
+    execFileSync('git', ['add', file], { cwd: root });
+  };
+  const hookScan = (root: string) =>
+    runReport(resolveOptions(['--root', root, '--index', '--introduced-since', 'origin/main'], root));
+  const where = (findings: { file: string; line: number; inPath?: true }[] = []) =>
+    findings.map((finding) => `${finding.file}:${finding.inPath ? 'path' : finding.line}`);
+
+  it('passes an unrelated change over an unchanged line holding the name, which a full-tree run still fails', () => {
+    const root = mainCarryingName();
+    stage(root, 'new.md', 'nothing private\n');
+    const report = hookScan(root);
+    expect(where(report.findings)).toEqual([]);
+    expect(where(report.preexisting)).toEqual(['<redacted>/readme.md:path', 'old.md:2']);
+    expect(where(run(resolveOptions(['--root', root, '--index'], root)))).toEqual([
+      '<redacted>/readme.md:path',
+      'old.md:2',
+    ]);
+
+    const stdout = vi.spyOn(process.stdout, 'write').mockImplementation(() => true);
+    const stderr = vi.spyOn(process.stderr, 'write').mockImplementation(() => true);
+    expect(main(['--root', root, '--index', '--introduced-since', 'origin/main'])).toBe(0);
+    expect(stderr.mock.calls.flat().join('')).toContain(
+      'WARNING: 2 finding(s) in 2 file(s) sit on lines this change does not touch',
+    );
+    expect(main(['--root', root, '--index'])).toBe(1);
+    stdout.mockRestore();
+  });
+
+  // Counts, not lines, decide: which of the two occurrences is the new one is not knowable, so both report.
+  it('blocks a second occurrence added to a file that already has one', () => {
+    const root = mainCarryingName();
+    stage(root, 'old.md', `new ${registered} line\nintro\nThe ${registered} notes.\noutro\n`);
+    expect(where(hookScan(root).findings)).toEqual(['old.md:1', 'old.md:3']);
+  });
+
+  it('passes an edit to a line that keeps the name it already held', () => {
+    const root = mainCarryingName();
+    stage(root, 'old.md', `intro\nThe revised ${registered} notes, reworded.\noutro\n`);
+    const report = hookScan(root);
+    expect(where(report.findings)).toEqual([]);
+    expect(where(report.preexisting)).toContain('old.md:2');
+  });
+
+  it('blocks a name completed across a line wrap on a changed line', () => {
+    const root = mainCarryingName();
+    stage(root, 'wrap.md', 'The Fictional Registry\nnotes.\n');
+    execFileSync('git', ['commit', '-q', '-m', 'wrap'], { cwd: root });
+    execFileSync('git', ['update-ref', 'refs/remotes/origin/main', 'HEAD'], { cwd: root });
+    stage(root, 'wrap.md', 'The Fictional Registry\nHouse notes.\n');
+    expect(where(hookScan(root).findings)).toEqual(['wrap.md:1']);
+  });
+
+  it.each([
+    [
+      'blocks a new occurrence beside a decoded entity',
+      `The ${registered} caf&#233;\n`,
+      `The ${registered} caf\u{e9}\nAnother ${registered} line\n`,
+      ['entity.md:1', 'entity.md:2'],
+    ],
+    [
+      'blocks a decoded-only occurrence added beside a kept raw-only one',
+      `The ${registered}\\u{41}\n`,
+      `The ${registered}\\u{41}\nThe Fictional&#45;Registry House\n`,
+      ['entity.md:1', 'entity.md:2'],
+    ],
+    ['passes encoding a neighbouring character', `The ${registered} caf\u{e9}\n`, `The ${registered} caf&#233;\n`, []],
+  ])('%s, comparing each spelling on its own', (_case, before, after, blocked) => {
+    const root = mainCarryingName();
+    stage(root, 'entity.md', before);
+    execFileSync('git', ['commit', '-q', '-m', 'entity'], { cwd: root });
+    execFileSync('git', ['update-ref', 'refs/remotes/origin/main', 'HEAD'], { cwd: root });
+    stage(root, 'entity.md', after);
+    expect(where(hookScan(root).findings)).toEqual(blocked);
+  });
+
+  it.each([
+    ['passes adding a context word beside a short name it already held', 'See Zed.\n', 'See Zed group.\n', []],
+    [
+      'blocks a new short-name line added while a context word goes',
+      'See Zed group.\n',
+      'See Zed.\nZed again.\n',
+      ['zed.md:1', 'zed.md:2'],
+    ],
+    [
+      'blocks a second name that is itself a context word, beside the first',
+      '# Ag\n',
+      '# Ag\n\nAg owns the rollout.\n',
+      ['zed.md:1', 'zed.md:3'],
+      'Ag',
+    ],
+    [
+      'passes rewording around two names that are context words for each other',
+      '# Ag\n\nAg owns the rollout.\n',
+      '# Ag\n\nThe Ag team owns the rollout.\n',
+      [],
+      'Ag',
+    ],
+  ])('%s, counting one occurrence its two patterns both match once', (_case, before, after, blocked, name = 'Zed') => {
+    const root = initInstallRepo(name, 'Fictional Local Team');
+    stage(root, 'zed.md', before);
+    execFileSync('git', ['commit', '-q', '-m', 'zed'], { cwd: root });
+    execFileSync('git', ['update-ref', 'refs/remotes/origin/main', 'HEAD'], { cwd: root });
+    stage(root, 'zed.md', after);
+    expect(where(hookScan(root).findings)).toEqual(blocked);
+  });
+
+  it('passes an unrelated change beside an unchanged submodule path holding the name', () => {
+    const root = mainCarryingName();
+    const commit = execFileSync('git', ['rev-parse', 'HEAD'], { cwd: root, encoding: 'utf8' }).trim();
+    execFileSync('git', ['update-index', '--add', '--cacheinfo', `160000,${commit},fictional-registry-house-sub`], {
+      cwd: root,
+    });
+    execFileSync('git', ['commit', '-q', '-m', 'submodule'], { cwd: root });
+    execFileSync('git', ['update-ref', 'refs/remotes/origin/main', 'HEAD'], { cwd: root });
+    stage(root, 'new.md', 'nothing private\n');
+    const report = hookScan(root);
+    expect(where(report.findings)).toEqual([]);
+    expect(where(report.preexisting)).toContain('<redacted>:path');
+  });
+
+  it('blocks swapping a baselined name for another, which the line-count baseline holds', () => {
+    const root = mainCarryingName();
+    stage(root, '.public-boundary-baseline.json', '{"files":{"old.md":1}}\n');
+    execFileSync('git', ['commit', '-q', '-m', 'baseline'], { cwd: root });
+    execFileSync('git', ['update-ref', 'refs/remotes/origin/main', 'HEAD'], { cwd: root });
+    stage(root, 'old.md', 'intro\nThe Fictional Local Team notes.\noutro\n');
+    expect(where(run(resolveOptions(['--root', root, '--index'], root)))).toEqual(['<redacted>/readme.md:path']);
+    expect(where(hookScan(root).findings)).toEqual(['old.md:2']);
+  });
+
+  it('blocks a line a commit ahead of the merge base added, with nothing staged', () => {
+    const root = mainCarryingName();
+    stage(root, 'later.md', `The ${registered} again.\n`);
+    execFileSync('git', ['commit', '-q', '-m', 'ahead'], { cwd: root });
+    expect(where(hookScan(root).findings)).toEqual(['later.md:1']);
+  });
+
+  it('keeps every category but a registry name blocking on an unchanged line', () => {
+    const root = mainCarryingName();
+    // Joined at runtime: written whole, the address would be a finding in this file.
+    stage(root, 'contact.md', `Write to ${['pat', 'fictional-house.invalid'].join('@')}.\n`);
+    execFileSync('git', ['commit', '-q', '-m', 'contact'], { cwd: root });
+    execFileSync('git', ['update-ref', 'refs/remotes/origin/main', 'HEAD'], { cwd: root });
+    stage(root, 'new.md', 'nothing private\n');
+    expect(hookScan(root).findings).toEqual([{ file: 'contact.md', line: 1, category: 'email-address' }]);
+  });
+
+  it('blocks a moved file and a new path holding the name, so a rename hides nothing', () => {
+    const root = mainCarryingName();
+    execFileSync('git', ['mv', 'old.md', 'moved.md'], { cwd: root });
+    execFileSync('git', ['mv', 'fictional-registry-house', 'fictional-registry-house-two'], { cwd: root });
+    expect(where(hookScan(root).findings)).toEqual(['<redacted>/readme.md:path', 'moved.md:2']);
+  });
+
+  it('blocks every finding when no merge base resolves', () => {
+    const root = mainCarryingName();
+    execFileSync('git', ['update-ref', '-d', 'refs/remotes/origin/main'], { cwd: root });
+    stage(root, 'new.md', 'nothing private\n');
+    const report = hookScan(root);
+    expect(report.introducedBase).toBeNull();
+    expect(where(report.findings)).toEqual(['<redacted>/readme.md:path', 'old.md:2']);
+  });
+
+  it('refuses the scope outside an --index gate', () => {
+    expect(() => resolveOptions(['--introduced-since', 'origin/main'])).toThrow('--introduced-since');
+    expect(() => resolveOptions(['--message', 'm', '--introduced-since', 'origin/main'])).toThrow('--introduced-since');
+    expect(() => resolveOptions(['--write-baseline', '--introduced-since', 'origin/main'])).toThrow(
+      '--introduced-since',
+    );
+    expect(() => resolveOptions(['--introduced-since'])).toThrow('requires a ref');
+  });
+});
+
 describe('baseline ratchet', () => {
   const finding = (file: string, line: number): { file: string; line: number; category: 'private-identifier' } => ({
     file,

@@ -20,6 +20,14 @@
       "reason": "Host and runner must agree on what an exclusion entry means; the two package trees share no modules, so the file is duplicated verbatim and src/plugin-exclusions-parity.test.ts fails on drift."
     },
     {
+      "files": ["src/plugin-mcp.ts", "container/agent-runner/src/plugin-mcp.ts"],
+      "reason": "Plugin MCP server expansion, run by the runner for the providers it configures and by the host for agy's host-written MCP config; src/plugin-mcp-parity.test.ts fails unless the two differ only in their type import."
+    },
+    {
+      "files": ["src/nanoclaw-mcp-env.ts", "container/agent-runner/src/nanoclaw-mcp-env.ts"],
+      "reason": "The built-in MCP server's env table, rendered by the runner for Codex and by the host for agy; src/nanoclaw-mcp-env-parity.test.ts fails unless the two are byte-identical."
+    },
+    {
       "files": ["src/plugin-skill-discovery.ts", "container/agent-runner/src/plugin-skill-discovery.ts"],
       "reason": "Host and container discover plugin skills by the same rules; src/plugin-skill-discovery-parity-tripwire.test.ts asserts the runner copy stays logically identical."
     },
@@ -53,10 +61,6 @@
         "container/agent-runner/src/dispatch/derive-task-id.ts"
       ],
       "reason": "Host and runner must derive the same dispatch task id; the runner copy states it is the identical algorithm."
-    },
-    {
-      "files": ["src/command-gate.ts", "container/agent-runner/src/formatter.ts"],
-      "reason": "The runner mirrors the host's user-message extraction and mention stripping, as formatter.ts states, so both sides classify the same commands."
     }
   ]
 }

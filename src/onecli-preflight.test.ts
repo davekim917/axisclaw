@@ -60,22 +60,19 @@ function directMainCallNames(source: string): string[] {
 
 describe('boot wiring', () => {
   /**
-   * The gate has to close before anything can accept work. Past the dashboard
-   * and the channel adapters an inbound message reaches routeInbound() and can
+   * The gate has to close before anything can accept work. Past the channel
+   * adapters an inbound message reaches routeInbound() and can
    * wake a container mid-probe, which both contends with the probe and means
    * the exit would kill a host that has already taken work on.
    */
-  it('runs the preflight before the dashboard and the channel adapters', () => {
+  it('runs the preflight before the channel adapters', () => {
     const source = fs.readFileSync(path.join(import.meta.dirname, 'main.ts'), 'utf-8');
     const calls = directMainCallNames(source);
     const preflight = calls.indexOf('await runOnecliBootPreflight');
-    const dashboard = calls.indexOf('startDashboard');
     const adapters = calls.indexOf('await initChannelAdapters');
 
     expect(preflight).toBeGreaterThan(-1);
-    expect(dashboard).toBeGreaterThan(-1);
     expect(adapters).toBeGreaterThan(-1);
-    expect(preflight).toBeLessThan(dashboard);
     expect(preflight).toBeLessThan(adapters);
   });
 

@@ -141,6 +141,8 @@ import {
   writeCheckoutInheritedTags,
   writeTransferTombstone,
 } from './repository-workspaces.js';
+import { MAIN_THREAD_BUDGET } from './checkout-proof.js';
+import { openCheckoutProofs, type CheckoutProofs } from './checkout-proof-worker.js';
 import { SESSION_RECLAIM_JOURNAL_FILENAME, SESSION_RESCUES_DIRNAME } from './storage-manager.js';
 
 function git(cwd: string, args: string[]): string {
@@ -1009,14 +1011,23 @@ describe('branch clone checkouts', () => {
       expect(fs.existsSync(checkout)).toBe(true);
     });
 
-    it.each([
-      ['says the clone is disposable', { ok: true, reason: 'clean-and-pushed' }],
-      ['gives no answer', null],
-    ])('still proves under the lock when the worker %s, so only that proof can delete', async (_name, answer) => {
-      const checkout = dirtyClone(`p1725-${answer ? 'passed' : 'silent'}`);
+    it('still proves under the lock when the worker said the clone was disposable, so only that proof can delete', async () => {
+      const checkout = dirtyClone('p1725-passed');
+      const prove = vi
+        .fn<CheckoutProofs['prove']>()
+        .mockResolvedValueOnce({ ok: true, reason: 'clean-and-pushed' })
+        .mockResolvedValue({ ok: false, reason: 'dirty' });
+      await runWorktreeCleanupOnce(state.dataDir, { prove, close: vi.fn() });
+      expect(prove).toHaveBeenCalledTimes(2);
+      expect(fs.existsSync(checkout)).toBe(true);
+      expect(state.trashed).toEqual([]);
+    });
+
+    it('proves under the lock on the main thread when the worker gives no answer', async () => {
+      const checkout = dirtyClone('p1725-silent');
       const mainThreadProof = vi.spyOn(disposability, 'proveCheckoutDisposable');
       try {
-        await runWorktreeCleanupOnce(state.dataDir, { prove: async () => answer, close: vi.fn() });
+        await runWorktreeCleanupOnce(state.dataDir, { prove: async () => null, close: vi.fn() });
         expect(mainThreadProof).toHaveBeenCalledOnce();
       } finally {
         mainThreadProof.mockRestore();
@@ -1197,6 +1208,10 @@ describe('branch clone checkouts', () => {
       // The change itself: the topic stays open, its idle clean pushed clone goes to the trash, and the topic dir stays.
       // A regenerable ignored tree and another checkout's transfer tombstone do not hold it.
       const clean = cloneCheckout(canon, 'p1400-clean', 'repo-a@feat', 'feat');
+      fs.writeFileSync(path.join(clean.checkout, 'package-lock.json'), '{"lockfileVersion":3}\n');
+      git(clean.checkout, ['add', 'package-lock.json']);
+      git(clean.checkout, ['commit', '-qm', 'lockfile']);
+      git(clean.checkout, ['push', '-q', 'origin', 'HEAD:refs/heads/p1400-clean']);
       fs.writeFileSync(path.join(clean.checkout, '.git', 'info', 'exclude'), 'node_modules/\n');
       fs.mkdirSync(path.join(clean.checkout, 'node_modules', 'left-pad'), { recursive: true });
       fs.writeFileSync(path.join(clean.checkout, 'node_modules', 'left-pad', 'index.js'), '\n');
@@ -1263,27 +1278,426 @@ describe('branch clone checkouts', () => {
 
   it(
     'lets build output go with an open-topic clone, and keeps refusing other ignored entries',
-    { timeout: 30_000 },
+    { timeout: 90_000 },
     () => {
       const canon = canonicalFixture('repo-a');
       const cases: Array<{
         exclude: string;
-        files: string[];
+        files?: string[];
         reason: string;
         repository?: string;
         bareRepository?: string;
         committed?: string;
+        tracked?: Record<string, string>;
+        contents?: Record<string, string>;
+        symlink?: string;
+        links?: Record<string, string>;
+        trackedLink?: [string, string];
         unreadable?: string;
       }> = [
-        { exclude: 'allure-results/', files: ['allure-results/run-result.json'], reason: 'clean-and-pushed' },
-        { exclude: '.pytest_cache/', files: ['.pytest_cache/v/cache/lastfailed'], reason: 'clean-and-pushed' },
-        { exclude: '.ruff_cache/', files: ['.ruff_cache/0.6.0/index'], reason: 'clean-and-pushed' },
+        {
+          exclude: 'allure-results/',
+          files: [
+            'allure-results/0b6a3c3e-1d2f-4a5b-8c9d-0e1f2a3b4c5d-result.json',
+            'allure-results/7f3e2d1c-0b9a-4876-9543-210fedcba987-container.json',
+            'allure-results/0b6a3c3e-1d2f-4a5b-8c9d-0e1f2a3b4c5d-attachment.png',
+          ],
+          reason: 'clean-and-pushed',
+        },
+        {
+          exclude: '.pytest_cache/',
+          files: ['.pytest_cache/v/cache/lastfailed', '.pytest_cache/.gitignore', '.pytest_cache/CACHEDIR.TAG'],
+          reason: 'clean-and-pushed',
+        },
+        { exclude: '.ruff_cache/', files: ['.ruff_cache/0.6.0/12345678901234567890'], reason: 'clean-and-pushed' },
+        {
+          exclude: '.pytest_cache/',
+          committed: 'tests/test_orders.py',
+          files: ['tests/.pytest_cache/v/cache/nodeids'],
+          reason: 'clean-and-pushed',
+        },
+        { exclude: '.ruff_cache/', files: ['.tools/.ruff_cache/index'], reason: 'ignored-files' },
+        { exclude: 'allure-results', files: ['allure-results'], reason: 'ignored-files' },
+        { exclude: 'allure-results/*', files: ['allure-results/run-result.json'], reason: 'ignored-files' },
+        {
+          exclude: 'allure-results/',
+          files: ['allure-results/0b6a3c3e-1d2f-4a5b-8c9d-0e1f2a3b4c5d-result.json'],
+          links: {
+            'allure-results/7f3e2d1c-0b9a-4876-9543-210fedcba987-result.json':
+              '0b6a3c3e-1d2f-4a5b-8c9d-0e1f2a3b4c5d-result.json',
+          },
+          reason: 'unlisted-output-file',
+        },
+        {
+          exclude: '.pytest_cache/',
+          files: ['.pytest_cache/CACHEDIR.TAG', '.pytest_cache/v/cache/nodeids'],
+          unreadable: '.pytest_cache/v',
+          reason: 'unlisted-output-file',
+        },
+        {
+          exclude: '.pytest_cache/',
+          files: ['.pytest_cache/v/clone/notes.md'],
+          repository: '.pytest_cache/v/clone',
+          reason: 'unlisted-output-file',
+        },
+        {
+          exclude: '.ruff_cache/',
+          files: ['.ruff_cache/index'],
+          bareRepository: '.ruff_cache/b.git',
+          reason: 'unlisted-output-file',
+        },
+        {
+          exclude: '.ruff_cache/',
+          files: ['.ruff_cache/w/HEAD', '.ruff_cache/w/commondir'],
+          reason: 'unlisted-output-file',
+        },
+        {
+          exclude: '.ruff_cache/',
+          files: ['.ruff_cache/r/HEAD', '.ruff_cache/r/refs/heads/main'],
+          reason: 'unlisted-output-file',
+        },
+        {
+          exclude: '.ruff_cache/',
+          files: ['.ruff_cache/shared/objects/ab/cdef01', '.ruff_cache/shared/refs/heads/main'],
+          reason: 'unlisted-output-file',
+        },
+        { exclude: '.pytest_cache/', files: ['.pytest_cache/v/backup.bundle'], reason: 'unlisted-output-file' },
+        { exclude: '.ruff_cache/', files: ['.ruff_cache/backup'], reason: 'unlisted-output-file' },
+        { exclude: '.ruff_cache/', files: ['.ruff_cache/ab/cdef0123456789'], reason: 'unlisted-output-file' },
+        { exclude: 'allure-results/', files: ['allure-results/run-result.json'], reason: 'unlisted-output-file' },
+        {
+          exclude: 'allure-results/',
+          files: ['allure-results/0b6a3c3e-1d2f-4a5b-8c9d-0e1f2a3b4c5d-attachment.bundle'],
+          reason: 'unlisted-output-file',
+        },
+        {
+          exclude: 'allure-results/',
+          files: ['allure-results/0b6a3c3e-1d2f-4a5b-8c9d-0e1f2a3b4c5d-attachment.pack'],
+          reason: 'unlisted-output-file',
+        },
+        {
+          exclude: 'allure-results/',
+          files: ['allure-results/0b6a3c3e-1d2f-4a5b-8c9d-0e1f2a3b4c5d-attachment.idx'],
+          reason: 'unlisted-output-file',
+        },
+        {
+          exclude: 'allure-results/',
+          files: ['allure-results/0b6a3c3e-1d2f-4a5b-8c9d-0e1f2a3b4c5d-ATTACHMENT.csv'],
+          reason: 'unlisted-output-file',
+        },
+        {
+          exclude: 'allure-results/',
+          files: ['allure-results/0b6a3c3e-1d2f-4a5b-8c9d-0e1f2a3b4c5d-Result.json'],
+          reason: 'unlisted-output-file',
+        },
+        { exclude: '.pytest_cache/', files: ['.pytest_cache/v/cache/export.csv'], reason: 'unlisted-output-file' },
+        {
+          exclude: '.pytest_cache/',
+          committed: '.turbo/keep.txt',
+          files: ['.turbo/.pytest_cache/v/clone/notes.md'],
+          repository: '.turbo/.pytest_cache/v/clone',
+          reason: 'ignored-files',
+        },
+        {
+          exclude: '.pytest_cache/nested/.pytest_cache/',
+          committed: '.pytest_cache/nested/keep.txt',
+          files: ['.pytest_cache/nested/.pytest_cache/v/cache/lastfailed'],
+          reason: 'ignored-files',
+        },
+        {
+          exclude: 'dist/',
+          tracked: { 'package.json': '{}' },
+          files: ['dist/HEAD/index.js', 'dist/objects/index.js'],
+          reason: 'clean-and-pushed',
+        },
+        {
+          exclude: '',
+          contents: { '.pytest_cache/.gitignore': '# Created by pytest automatically.\n*\n' },
+          files: ['.pytest_cache/v/cache/lastfailed'],
+          reason: 'ignored-files',
+        },
+        { exclude: '.turbo/', files: ['.turbo/cache/a1b2.tar.zst'], reason: 'clean-and-pushed' },
+        {
+          exclude: '',
+          contents: { 'exports/.gitignore': '*\n' },
+          files: ['exports/customers.csv'],
+          reason: 'ignored-files',
+        },
         {
           exclude: '*.tsbuildinfo',
           files: ['tsconfig.tsbuildinfo', 'tsconfig.build.tsbuildinfo'],
           reason: 'clean-and-pushed',
         },
-        { exclude: 'node_modules/', files: ['node_modules/left-pad/index.js'], reason: 'clean-and-pushed' },
+        { exclude: 'node_modules/', files: ['node_modules/left-pad/index.js'], reason: 'ignored-files' },
+        {
+          exclude: 'node_modules/',
+          tracked: { 'package-lock.json': '{"lockfileVersion":3}' },
+          files: ['node_modules/left-pad/index.js'],
+          reason: 'clean-and-pushed',
+        },
+        {
+          exclude: 'node_modules/',
+          tracked: {
+            'pnpm-workspace.yaml': "packages:\n  - 'packages/*'\n",
+            'pnpm-lock.yaml':
+              "lockfileVersion: '9.0'\n\nimporters:\n\n  .: {}\n\n  packages/web:\n    dependencies:\n      left-pad:\n        specifier: ^1.3.0\n        version: 1.3.0\n\npackages:\n\n  left-pad@1.3.0:\n    resolution: {integrity: sha512-pad}\n",
+            'packages/web/package.json': '{}',
+            'packages/api/package.json': '{}',
+          },
+          files: ['packages/web/node_modules/left-pad/index.js'],
+          reason: 'clean-and-pushed',
+        },
+        {
+          exclude: 'node_modules/',
+          tracked: {
+            'pnpm-workspace.yaml': "packages:\n  - 'packages/*'\n",
+            'pnpm-lock.yaml':
+              "lockfileVersion: '9.0'\n\nimporters:\n\n  .: {}\n\n  packages/web:\n    dependencies:\n      left-pad:\n        specifier: ^1.3.0\n        version: 1.3.0\n\npackages:\n\n  left-pad@1.3.0:\n    resolution: {integrity: sha512-pad}\n",
+            'packages/web/package.json': '{}',
+            'packages/api/package.json': '{}',
+          },
+          files: ['packages/api/node_modules/left-pad/index.js'],
+          reason: 'ignored-files',
+        },
+        {
+          exclude: 'node_modules',
+          tracked: { 'package-lock.json': '{"lockfileVersion":3}' },
+          symlink: 'node_modules',
+          reason: 'ignored-files',
+        },
+        { exclude: '.env', files: ['.env'], reason: 'ignored-files' },
+        {
+          exclude: '.turbo/.env',
+          files: ['.turbo/.env'],
+          committed: '.turbo/keep.txt',
+          reason: 'ignored-files',
+        },
+        {
+          exclude: 'dist/',
+          tracked: { '.secrets/package.json': '{}' },
+          files: ['.secrets/dist/index.js'],
+          reason: 'ignored-files',
+        },
+        {
+          exclude: 'dbt_packages/',
+          tracked: { 'dbt_project.yml': 'name: shop\n' },
+          files: ['dbt_packages/dbt_utils/dbt_project.yml', 'dbt_packages/dbt_utils/macros/star.sql'],
+          reason: 'ignored-files',
+        },
+        {
+          exclude: 'target/',
+          tracked: { 'dbt_project.yml': 'name: shop\n' },
+          files: ['target/manifest.json', 'target/compiled/shop/orders.sql'],
+          reason: 'ignored-files',
+        },
+        {
+          exclude: 'logs/',
+          tracked: { 'dbt_project.yml': 'name: shop\n' },
+          files: ['logs/dbt.log'],
+          reason: 'clean-and-pushed',
+        },
+        {
+          exclude: 'logs/',
+          tracked: { 'dbt_project.yml': 'name: shop\n' },
+          files: ['logs/dbt.log', 'logs/run_results.json'],
+          reason: 'unlisted-output-file',
+        },
+        {
+          exclude: 'dist/',
+          tracked: { 'package.json': '{}' },
+          files: ['dist/index.js', 'dist/index.js.map'],
+          reason: 'clean-and-pushed',
+        },
+        {
+          exclude: 'dist/',
+          tracked: { 'packages/web/package.json': '{}' },
+          files: ['packages/web/dist/index.js'],
+          reason: 'clean-and-pushed',
+        },
+        {
+          exclude: 'dist/',
+          tracked: { 'package.json': '{}' },
+          files: [
+            'dist/index.js',
+            'dist/index.css',
+            'dist/index.css.map',
+            'dist/types/index.d.ts',
+            'dist/types/index.d.ts.map',
+          ],
+          reason: 'clean-and-pushed',
+        },
+        {
+          exclude: 'dist/',
+          tracked: { 'package.json': '{}' },
+          files: ['dist/index.js', 'dist/index.html'],
+          reason: 'unlisted-output-file',
+        },
+        {
+          exclude: 'dist/',
+          tracked: { 'package.json': '{}' },
+          files: ['dist/index.js', 'dist/level.map'],
+          reason: 'unlisted-output-file',
+        },
+        {
+          exclude: 'dist/',
+          tracked: { 'package.json': '{}' },
+          files: ['dist/index.js', 'dist/fonts/custom.ttf'],
+          reason: 'unlisted-output-file',
+        },
+        {
+          exclude: 'dist/',
+          tracked: { 'package.json': '{}' },
+          files: ['dist/index.js', 'dist/fonts/custom.woff2'],
+          reason: 'unlisted-output-file',
+        },
+        {
+          exclude: 'dist/',
+          tracked: { 'package.json': '{}' },
+          files: ['dist/index.js', 'dist/engine.wasm'],
+          reason: 'unlisted-output-file',
+        },
+        {
+          exclude: 'logs/',
+          tracked: { 'dbt_project.yml': 'name: shop\n' },
+          files: ['logs/dbt.log', 'logs/access.log'],
+          reason: 'unlisted-output-file',
+        },
+        {
+          exclude: 'logs/',
+          tracked: { 'dbt_project.yml': 'name: shop\n' },
+          files: ['logs/dbt.log', 'logs/dbt.log.1'],
+          reason: 'clean-and-pushed',
+        },
+        {
+          exclude: 'dist/',
+          tracked: { 'package.json': '{}' },
+          files: ['dist/index.js', 'dist/logo.svg'],
+          reason: 'unlisted-output-file',
+        },
+        {
+          exclude: 'dist/',
+          tracked: { 'package.json': '{}' },
+          files: ['dist/index.js', 'dist/README'],
+          reason: 'unlisted-output-file',
+        },
+        {
+          exclude: 'dist/',
+          tracked: { 'package.json': '{}' },
+          files: ['dist/index.js', 'dist/.env.js'],
+          reason: 'unlisted-output-file',
+        },
+        {
+          exclude: 'dist/',
+          tracked: { 'package.json': '{}' },
+          files: ['dist/index.js', 'dist/deploy.pem'],
+          reason: 'unlisted-output-file',
+        },
+        {
+          exclude: 'dist/',
+          tracked: { 'package.json': '{}' },
+          files: ['dist/index.js', 'dist/customers.csv.gz'],
+          reason: 'unlisted-output-file',
+        },
+        {
+          exclude: 'dist/',
+          tracked: { 'package.json': '{}' },
+          files: ['dist/index.js', 'dist/client.crt'],
+          reason: 'unlisted-output-file',
+        },
+        {
+          exclude: 'dist/',
+          tracked: { 'package.json': '{}' },
+          files: ['dist/index.js', 'dist/backup.rar'],
+          reason: 'unlisted-output-file',
+        },
+        {
+          exclude: 'dist/',
+          tracked: { 'package.json': '{}' },
+          files: ['dist/index.js', 'dist/backup.tbz2'],
+          reason: 'unlisted-output-file',
+        },
+        {
+          exclude: 'dist/',
+          tracked: { 'package.json': '{}' },
+          files: ['dist/index.js', 'dist/backup.tar.Z'],
+          reason: 'unlisted-output-file',
+        },
+        {
+          exclude: 'dist/',
+          tracked: { 'package.json': '{}' },
+          files: ['dist/index.js', 'dist/customers.xlsm'],
+          reason: 'unlisted-output-file',
+        },
+        {
+          exclude: 'dist/',
+          tracked: { 'package.json': '{}' },
+          files: ['dist/index.js', 'dist/customers.ods'],
+          reason: 'unlisted-output-file',
+        },
+        {
+          exclude: 'dist/',
+          tracked: { 'package.json': '{}' },
+          files: ['dist/index.js', 'dist/service-signing-key.p8'],
+          reason: 'unlisted-output-file',
+        },
+        {
+          exclude: 'dist/',
+          tracked: { 'package.json': '{}' },
+          files: ['dist/index.js', 'dist/client.ppk'],
+          reason: 'unlisted-output-file',
+        },
+        {
+          exclude: 'dist/',
+          tracked: { 'package.json': '{}' },
+          files: ['dist/index.js', 'dist/customers.csv.gz.xz'],
+          reason: 'unlisted-output-file',
+        },
+        {
+          exclude: 'dist/',
+          tracked: { 'package.json': '{}' },
+          files: ['dist/index.js', 'dist/.aws/credentials'],
+          reason: 'unlisted-output-file',
+        },
+        {
+          exclude: 'dist/',
+          tracked: { 'package.json': '{}' },
+          files: ['dist/index.js', 'dist/orders.parquet/part-00000'],
+          reason: 'unlisted-output-file',
+        },
+        {
+          exclude: 'dist/',
+          tracked: { 'package.json': '{}' },
+          files: ['dist/index.js', 'dist/payload.js'],
+          links: { 'dist/report.js': 'payload.js' },
+          reason: 'unlisted-output-file',
+        },
+        {
+          exclude: 'dist/',
+          tracked: { 'package.json': '{}' },
+          files: ['dist/index.js'],
+          links: { 'dist/latest.js': '../../exports/customers.js' },
+          reason: 'unlisted-output-file',
+        },
+        {
+          exclude: 'dist/',
+          trackedLink: ['package.json', 'missing/package.json'],
+          files: ['dist/index.js'],
+          reason: 'ignored-files',
+        },
+        {
+          exclude: 'dist/',
+          tracked: { 'package.json': '{}' },
+          files: ['dist/site/index.js'],
+          repository: 'dist/site',
+          reason: 'unlisted-output-file',
+        },
+        {
+          exclude: 'dist/',
+          tracked: { 'package.json': '{}' },
+          files: ['dist/index.js'],
+          bareRepository: 'dist/b.git',
+          reason: 'unlisted-output-file',
+        },
         { exclude: 'dist/', files: ['dist/index.js'], reason: 'ignored-files' },
         { exclude: '.venv/', files: ['.venv/lib/site.py'], reason: 'ignored-files' },
         { exclude: 'deployment_packages/', files: ['deployment_packages/bundle.zip'], reason: 'ignored-files' },
@@ -1298,50 +1712,83 @@ describe('branch clone checkouts', () => {
           reason: 'ignored-files',
         },
         // A listed name that is a file, not the output directory.
-        { exclude: 'allure-results', files: ['allure-results'], reason: 'ignored-files' },
+        { exclude: 'dist', tracked: { 'package.json': '{}' }, files: ['dist'], reason: 'ignored-files' },
         // Git collapses a directory that is not ignored when everything in it is.
-        { exclude: '*.csv', files: ['allure-results/customers.csv'], reason: 'ignored-files' },
-        // `check-ignore allure-results/` matches these; the directory itself is not ignored.
-        { exclude: '*/*', files: ['allure-results/customers.csv'], reason: 'ignored-files' },
-        { exclude: 'allure-results/*', files: ['allure-results/customers.csv'], reason: 'ignored-files' },
-        { exclude: '*\n!allure-results', files: ['allure-results/customers.csv'], reason: 'ignored-files' },
+        { exclude: '*.js', tracked: { 'package.json': '{}' }, files: ['dist/index.js'], reason: 'ignored-files' },
+        // `check-ignore dist/` matches these; the directory itself is not ignored.
+        { exclude: '*/*', tracked: { 'package.json': '{}' }, files: ['dist/index.js'], reason: 'ignored-files' },
+        { exclude: 'dist/*', tracked: { 'package.json': '{}' }, files: ['dist/index.js'], reason: 'ignored-files' },
         {
-          exclude: '.ruff_cache/',
-          files: ['.ruff_cache/index'],
-          bareRepository: '.ruff_cache/b.git',
+          exclude: '*\n!dist\n!package.json',
+          tracked: { 'package.json': '{}' },
+          files: ['dist/index.js'],
           reason: 'ignored-files',
         },
-        // A `:` directory name is pathspec magic to check-ignore: `:/allure-results` means the top-level one.
+        // A `:` directory name is pathspec magic to check-ignore: `:/dist` means the top-level one.
         {
-          exclude: '*.csv\n/allure-results',
-          committed: ':/keep.txt',
-          files: [':/allure-results/customers.csv'],
+          exclude: '*.js\n/dist',
+          tracked: { ':/package.json': '{}' },
+          files: [':/dist/index.js'],
           reason: 'ignored-files',
         },
         // Git still lists the directory; only the walk sees that part of it cannot be read.
         {
-          exclude: 'allure-results/',
-          files: ['allure-results/run-result.json', 'allure-results/sub/r.json'],
-          unreadable: 'allure-results/sub',
-          reason: 'ignored-files',
-        },
-        // A repository anywhere inside a listed directory may hold commits that exist nowhere else.
-        {
-          exclude: '.pytest_cache/',
-          files: ['.pytest_cache/v/clone/notes.md'],
-          repository: '.pytest_cache/v/clone',
-          reason: 'ignored-files',
+          exclude: 'dist/',
+          tracked: { 'package.json': '{}' },
+          files: ['dist/index.js', 'dist/sub/a.js'],
+          unreadable: 'dist/sub',
+          reason: 'unlisted-output-file',
         },
       ];
-      const verdicts = cases.map(({ exclude, files, repository, bareRepository, committed, unreadable }, index) => {
+      const verdicts = cases.map((testCase, index) => {
+        const {
+          exclude,
+          files = [],
+          repository,
+          bareRepository,
+          committed,
+          tracked,
+          contents,
+          symlink,
+          links,
+          trackedLink,
+          unreadable,
+        } = testCase;
         const { checkout } = cloneCheckout(canon, `p1404-ignorable-${index}`, 'repo-a@feat', 'feat');
         fs.writeFileSync(path.join(checkout, '.git', 'info', 'exclude'), `${exclude}\n`);
+        if (tracked) {
+          for (const [file, content] of Object.entries(tracked)) {
+            fs.mkdirSync(path.dirname(path.join(checkout, file)), { recursive: true });
+            fs.writeFileSync(path.join(checkout, file), content);
+          }
+          git(checkout, ['add', '--', ...Object.keys(tracked).map((file) => `./${file}`)]);
+          git(checkout, ['commit', '-qm', 'manifests']);
+          git(checkout, ['push', '-q', 'origin', `HEAD:refs/heads/p1404-ignorable-${index}`]);
+        }
+        if (trackedLink) {
+          fs.symlinkSync(trackedLink[1], path.join(checkout, trackedLink[0]));
+          git(checkout, ['add', '--', `./${trackedLink[0]}`]);
+          git(checkout, ['commit', '-qm', 'linked manifest']);
+          git(checkout, ['push', '-q', 'origin', `HEAD:refs/heads/p1404-ignorable-${index}`]);
+        }
+        for (const [file, content] of Object.entries(contents ?? {})) {
+          fs.mkdirSync(path.dirname(path.join(checkout, file)), { recursive: true });
+          fs.writeFileSync(path.join(checkout, file), content);
+        }
+        for (const [link, target] of Object.entries(links ?? {})) {
+          fs.mkdirSync(path.dirname(path.join(checkout, link)), { recursive: true });
+          fs.symlinkSync(target, path.join(checkout, link));
+        }
+        if (symlink) {
+          fs.mkdirSync(path.join(state.dataDir, 'shared-modules', 'left-pad'), { recursive: true });
+          fs.symlinkSync(path.join(state.dataDir, 'shared-modules'), path.join(checkout, symlink));
+        }
         if (committed) {
           fs.mkdirSync(path.dirname(path.join(checkout, committed)), { recursive: true });
           fs.writeFileSync(path.join(checkout, committed), 'tracked\n');
           git(checkout, ['add', '--', `./${committed}`]);
           git(checkout, ['commit', '-qm', 'tracked']);
-          git(checkout, ['push', '-q', 'origin', 'feat']);
+          git(checkout, ['push', '-q', 'origin', `HEAD:refs/heads/p1404-ignorable-${index}`]);
         }
         for (const file of files) {
           fs.mkdirSync(path.dirname(path.join(checkout, file)), { recursive: true });
@@ -1369,6 +1816,119 @@ describe('branch clone checkouts', () => {
       expect(verdicts).toEqual(cases.map((entry) => entry.reason));
     },
   );
+
+  it(
+    'collects an open-topic clone whose ignored output, across trees, is too large to walk on the main thread, on the proof worker',
+    { timeout: 120_000 },
+    async () => {
+      const canon = canonicalFixture('repo-a');
+      const fixture = cloneCheckout(canon, 'p-output-large', 'repo-a@feat', 'feat');
+      for (const manifest of ['package.json', 'packages/web/package.json']) {
+        fs.mkdirSync(path.dirname(path.join(fixture.checkout, manifest)), { recursive: true });
+        fs.writeFileSync(path.join(fixture.checkout, manifest), '{}');
+      }
+      git(fixture.checkout, ['add', 'package.json', 'packages/web/package.json']);
+      git(fixture.checkout, ['commit', '-qm', 'manifests']);
+      git(fixture.checkout, ['push', '-q', 'origin', 'HEAD:refs/heads/p-output-large']);
+      fs.writeFileSync(path.join(fixture.checkout, '.git', 'info', 'exclude'), 'dist/\n');
+      // Each tree is under the main thread's limit; together they are over it.
+      for (const [tree, extension] of [
+        ['dist', '.js'],
+        ['packages/web/dist', '.mjs'],
+      ]) {
+        fs.mkdirSync(path.join(fixture.checkout, tree), { recursive: true });
+        for (let i = 0; i <= MAIN_THREAD_BUDGET.entries / 2; i++) {
+          fs.writeFileSync(path.join(fixture.checkout, tree, `${i}${extension}`), '');
+        }
+      }
+      age(fixture.checkout);
+      state.rows = [
+        {
+          ...row('s-p-output-large', 'p-output-large', 'active'),
+          folder: 'folder-a',
+          idle_since: new Date().toISOString(),
+        },
+      ];
+      const target = (await _discoverWorktreesForTesting(state.dataDir)).find(
+        (t) => t.worktreePath === fixture.checkout,
+      );
+      expect(
+        disposability.proveCheckoutDisposable({
+          path: fixture.checkout,
+          shape: 'clone',
+          inheritedTagsRecord: checkoutInheritedTagsPath(fixture.checkout),
+          liveTopic: true,
+        }).reason,
+      ).toBe('ignored-files');
+
+      const proofs = openCheckoutProofs();
+      try {
+        expect(await _cleanupOneForTesting(target!, state.dataDir, proofs)).toEqual({
+          collected: true,
+          reason: 'clean-and-pushed',
+        });
+      } finally {
+        proofs.close();
+      }
+      expect(state.trashed).toHaveLength(1);
+      expect(fs.existsSync(fixture.checkout)).toBe(false);
+    },
+  );
+
+  it('refuses ignored output holding a name that is not valid UTF-8, which the walk would read as its lookalike', () => {
+    const canon = canonicalFixture('repo-a');
+    const { checkout } = cloneCheckout(canon, 'p-invalid-utf8-walk', 'repo-a@feat', 'feat');
+    fs.writeFileSync(path.join(checkout, 'package.json'), '{}');
+    git(checkout, ['add', 'package.json']);
+    git(checkout, ['commit', '-qm', 'manifest']);
+    git(checkout, ['push', '-q', 'origin', 'HEAD:refs/heads/p-invalid-utf8-walk']);
+    fs.writeFileSync(path.join(checkout, '.git', 'info', 'exclude'), 'dist/\n');
+    const invalid = Buffer.concat([Buffer.from(`${checkout}/dist/out`), Buffer.from([0xff])]);
+    fs.mkdirSync(invalid, { recursive: true });
+    fs.writeFileSync(Buffer.concat([invalid, Buffer.from('/customers.csv')]), 'a,b\n');
+    const lookalike = path.join(checkout, 'dist', `out${String.fromCharCode(0xfffd)}`);
+    fs.mkdirSync(lookalike);
+    fs.writeFileSync(path.join(lookalike, 'index.js'), 'output\n');
+    age(checkout);
+
+    expect(
+      disposability.proveCheckoutDisposable({
+        path: checkout,
+        shape: 'clone',
+        inheritedTagsRecord: checkoutInheritedTagsPath(checkout),
+        liveTopic: true,
+      }).reason,
+    ).toBe('unlisted-output-file');
+  });
+
+  it('refuses an ignored path whose name is not valid UTF-8, which could stand for another directory', () => {
+    const canon = canonicalFixture('repo-a');
+    const { checkout } = cloneCheckout(canon, 'p-invalid-utf8', 'repo-a@feat', 'feat');
+    const invalid = Buffer.concat([Buffer.from(`${checkout}/out`), Buffer.from([0xff])]);
+    const lookalike = path.join(checkout, `out${String.fromCharCode(0xfffd)}`);
+    for (const dir of [invalid, Buffer.from(lookalike)]) {
+      fs.mkdirSync(dir, { recursive: true });
+      fs.writeFileSync(Buffer.concat([dir, Buffer.from('/package.json')]), '{}');
+    }
+    git(checkout, ['add', '-A']);
+    git(checkout, ['commit', '-qm', 'two packages']);
+    git(checkout, ['push', '-q', 'origin', 'HEAD:refs/heads/p-invalid-utf8']);
+    fs.writeFileSync(path.join(checkout, '.git', 'info', 'exclude'), 'dist/\n');
+    fs.mkdirSync(Buffer.concat([invalid, Buffer.from('/dist')]));
+    fs.writeFileSync(Buffer.concat([invalid, Buffer.from('/dist/customers.csv')]), 'a,b\n');
+    fs.mkdirSync(path.join(lookalike, 'dist'));
+    fs.writeFileSync(path.join(lookalike, 'dist', 'index.js'), 'output\n');
+    age(checkout);
+
+    expect(
+      disposability.proveCheckoutDisposable({
+        path: checkout,
+        shape: 'clone',
+        inheritedTagsRecord: checkoutInheritedTagsPath(checkout),
+        liveTopic: true,
+      }).reason,
+    ).toBe('ignored-files');
+  });
 
   it('never runs a filter an embedded repository configures while proving a clone in an open topic', async () => {
     const canon = canonicalFixture('repo-a');

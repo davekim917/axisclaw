@@ -11,16 +11,18 @@
  * line that never runs. So these tests run the real tail of the script against
  * a fake `systemctl` that records every invocation and, for `nanoclaw-v2`,
  * SIGKILLs its caller the way systemd's default `control-group` KillMode does
- * (`src/channels/discord-slash-commands.ts:110-118` spawns the deploy detached,
- * which changes its process group but not its cgroup). Anything on the far side
+ * (a detached launch changes the deploy's process group but not its cgroup).
+ * Anything on the far side
  * of that restart is therefore unreachable in the harness too.
  */
 import fs from 'fs';
 import os from 'os';
 import path from 'path';
-import { spawnSync, type SpawnSyncReturns } from 'child_process';
+import { spawn, spawnSync, type SpawnSyncReturns } from 'child_process';
 import { fileURLToPath } from 'url';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+
+import { scaledTimeout } from './test-timeout-scale.js';
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const script = fs.readFileSync(path.join(root, 'scripts', 'deploy.sh'), 'utf-8');
@@ -109,7 +111,7 @@ function writeFakes(bin: string, unitsFile: string, callsFile: string): void {
       '        first=0',
       // Deliberately not alphabetical, and Id in the middle: systemctl does not
       // promise an order, so the parser must key on the property name.
-      '        printf "Type=%s\\nWorkingDirectory=%s\\nId=%s\\n" "$type" "$wd" "$id"',
+      '        printf "Type=%s\\nWorkingDirectory=%s\\nId=%s\\nEnvironment=\\n" "$type" "$wd" "$id"',
       `      done < "${unitsFile}"`,
       '    done',
       '    ;;',
@@ -149,6 +151,52 @@ function runProbe(body: string, env: Record<string, string> = {}): SpawnSyncRetu
     cwd: harness.dir,
     env: { ...process.env, PATH: `${harness.bin}:${process.env.PATH}`, ...env },
     encoding: 'utf8',
+  });
+}
+
+function runProbeBounded(
+  body: string,
+  env: Record<string, string>,
+  timeoutMs: number,
+): Promise<{ status: number | null; stdout: string; stderr: string; timedOut: boolean }> {
+  const probe = path.join(harness.dir, 'probe.sh');
+  fs.writeFileSync(probe, body);
+  return new Promise((resolve, reject) => {
+    const child = spawn('bash', [probe], {
+      cwd: harness.dir,
+      env: { ...process.env, PATH: `${harness.bin}:${process.env.PATH}`, ...env },
+      detached: true,
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    let stdout = '';
+    let stderr = '';
+    let timedOut = false;
+    child.stdout.setEncoding('utf8');
+    child.stderr.setEncoding('utf8');
+    child.stdout.on('data', (chunk: string) => {
+      stdout += chunk;
+    });
+    child.stderr.on('data', (chunk: string) => {
+      stderr += chunk;
+    });
+    const timer = setTimeout(() => {
+      timedOut = true;
+      if (child.pid !== undefined) {
+        try {
+          process.kill(-child.pid, 'SIGKILL');
+        } catch (err) {
+          if ((err as NodeJS.ErrnoException).code !== 'ESRCH') throw err;
+        }
+      }
+    }, timeoutMs);
+    child.on('error', (err) => {
+      clearTimeout(timer);
+      reject(err);
+    });
+    child.on('close', (status) => {
+      clearTimeout(timer);
+      resolve({ status, stdout, stderr, timedOut });
+    });
   });
 }
 
@@ -510,5 +558,404 @@ describe('deploy rollback puts restarted siblings back on the restored build', (
     const run = runProbe(rollbackProbe(' M src/foo.ts'));
     expect(run.status).toBe(1);
     expect(restartCalls()).toEqual([]);
+  });
+});
+
+describe('deploy resolves and restores custom CONTAINER_IMAGE from config', () => {
+  it('parses CONTAINER_IMAGE ref, snapshot base, tag, and a distinct backup tag including :pre-deploy collisions', () => {
+    const distDir = path.join(harness.dir, 'dist');
+    fs.mkdirSync(distDir, { recursive: true });
+    const probe = ['#!/usr/bin/env bash', shellFunction('resolve_spawn_image'), 'resolve_spawn_image', ''].join('\n');
+
+    const cases: Array<[image: string, base: string, expected: [string, string, string, string]]> = [
+      [
+        'registry:5000/org/agent:custom-v2',
+        'nanoclaw-agent',
+        [
+          'registry:5000/org/agent:custom-v2',
+          'registry:5000/org/agent',
+          'custom-v2',
+          'registry:5000/org/agent:pre-deploy',
+        ],
+      ],
+      [
+        'registry:5000/org/agent',
+        'nanoclaw-agent',
+        ['registry:5000/org/agent', 'registry:5000/org/agent', 'latest', 'registry:5000/org/agent:pre-deploy'],
+      ],
+      ['custom-base:latest', 'custom-base', ['custom-base:latest', 'custom-base', 'latest', 'custom-base:pre-deploy']],
+      [
+        'example-agent:pre-deploy',
+        'example-agent',
+        ['example-agent:pre-deploy', 'example-agent', 'pre-deploy', 'example-agent:pre-deploy-backup'],
+      ],
+    ];
+    for (const [image, base, expected] of cases) {
+      fs.writeFileSync(
+        path.join(distDir, 'config.js'),
+        `export const CONTAINER_IMAGE = ${JSON.stringify(image)};\nexport const CONTAINER_IMAGE_BASE = ${JSON.stringify(base)};\n`,
+      );
+      const out = runProbe(probe, { CONTAINER_IMAGE: '', CONTAINER_IMAGE_BASE: '' });
+      expect(out.status, out.stderr).toBe(0);
+      expect(out.stdout.trimEnd().split('\t')).toEqual(expected);
+      expect(expected[3]).not.toBe(expected[0]);
+    }
+  });
+
+  it('fails closed when ambient shell CONTAINER_IMAGE or CONTAINER_IMAGE_BASE disagrees with .env/service', () => {
+    const distDir = path.join(harness.dir, 'dist');
+    fs.mkdirSync(distDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(harness.dir, '.env'),
+      'CONTAINER_IMAGE=example-agent:prod\nCONTAINER_IMAGE_BASE=example-agent\n',
+    );
+    fs.writeFileSync(
+      path.join(distDir, 'config.js'),
+      [
+        'import fs from "node:fs";',
+        'const env = Object.fromEntries(fs.readFileSync(".env", "utf8").trim().split("\\n").map((l) => l.split("=")));',
+        'export const CONTAINER_IMAGE_BASE = env.CONTAINER_IMAGE_BASE || "default-base";',
+        'export const CONTAINER_IMAGE = env.CONTAINER_IMAGE || `${CONTAINER_IMAGE_BASE}:latest`;',
+        '',
+      ].join('\n'),
+    );
+    const probe = ['#!/usr/bin/env bash', shellFunction('resolve_spawn_image'), 'resolve_spawn_image', ''].join('\n');
+
+    const clean = runProbe(probe, { CONTAINER_IMAGE: '', CONTAINER_IMAGE_BASE: '' });
+    expect(clean.status, clean.stderr).toBe(0);
+    expect(clean.stdout.trimEnd().split('\t')).toEqual([
+      'example-agent:prod',
+      'example-agent',
+      'prod',
+      'example-agent:pre-deploy',
+    ]);
+
+    const matching = runProbe(probe, {
+      CONTAINER_IMAGE: 'example-agent:prod',
+      CONTAINER_IMAGE_BASE: 'example-agent',
+    });
+    expect(matching.status, matching.stderr).toBe(0);
+
+    const mismatchImage = runProbe(probe, {
+      CONTAINER_IMAGE: 'example-agent:shell-override',
+      CONTAINER_IMAGE_BASE: '',
+    });
+    expect(mismatchImage.status).toBe(1);
+    expect(mismatchImage.stderr).toContain('ambient CONTAINER_IMAGE');
+    expect(mismatchImage.stderr).toContain('example-agent:prod');
+
+    const mismatchBase = runProbe(probe, {
+      CONTAINER_IMAGE: '',
+      CONTAINER_IMAGE_BASE: 'shell-only-base',
+    });
+    expect(mismatchBase.status).toBe(1);
+    expect(mismatchBase.stderr).toContain('ambient CONTAINER_IMAGE_BASE');
+  });
+
+  it(
+    'resolves CONTAINER_IMAGE from .env only and fails closed before calling docker when any systemd unit source mentions CONTAINER_IMAGE, is non-regular/invalid, or disagrees with ambient env',
+    async () => {
+      const distDir = path.join(harness.dir, 'dist');
+      fs.mkdirSync(distDir, { recursive: true });
+      const dotenvPath = path.join(harness.dir, '.env');
+      const defaultDotenv = 'CONTAINER_IMAGE=example-agent:from-dotenv\nCONTAINER_IMAGE_BASE=example-agent\n';
+      fs.writeFileSync(dotenvPath, defaultDotenv);
+      fs.writeFileSync(
+        path.join(distDir, 'config.js'),
+        [
+          'import fs from "node:fs";',
+          'const env = Object.fromEntries(fs.readFileSync(".env", "utf8").trim().split("\\n").map((l) => l.split("=")));',
+          'export const CONTAINER_IMAGE_BASE = env.CONTAINER_IMAGE_BASE || "default-base";',
+          'export const CONTAINER_IMAGE = env.CONTAINER_IMAGE || `${CONTAINER_IMAGE_BASE}:latest`;',
+          '',
+        ].join('\n'),
+      );
+      const systemdPropsFile = path.join(harness.dir, 'systemd-props');
+      fs.writeFileSync(
+        path.join(harness.bin, 'systemctl'),
+        [
+          `#!${process.execPath}`,
+          'const fs = require("node:fs");',
+          'if (process.env.SYSTEMCTL_BROKEN) process.exit(1);',
+          'const props = new Set(',
+          '  process.argv.slice(2).filter((a) => a.startsWith("--property=")).map((a) => a.slice("--property=".length)),',
+          ');',
+          `const raw = fs.readFileSync(${JSON.stringify(systemdPropsFile)});`,
+          'let start = 0;',
+          'while (start < raw.length) {',
+          '  let end = raw.indexOf(0x0a, start);',
+          '  if (end === -1) end = raw.length;',
+          '  const line = raw.subarray(start, end);',
+          '  const eq = line.indexOf(0x3d);',
+          '  if (eq > 0 && props.has(line.subarray(0, eq).toString("utf8"))) {',
+          '    process.stdout.write(line);',
+          '    process.stdout.write("\\n");',
+          '  }',
+          '  start = end + 1;',
+          '}',
+          '',
+        ].join('\n'),
+        { mode: 0o755 },
+      );
+      const dockerCallsFile = path.join(harness.dir, 'docker-calls-systemd');
+      fs.writeFileSync(path.join(harness.bin, 'docker'), `#!/bin/sh\necho "$*" >> "${dockerCallsFile}"\nexit 0\n`, {
+        mode: 0o755,
+      });
+      const resolveBlockStart = script.indexOf('resolve_spawn_image() {');
+      const imageCommitLine = script.match(/^IMAGE_COMMIT=\$\(docker inspect "\$SPAWN_IMAGE".*$/m)?.[0];
+      expect(resolveBlockStart, 'resolve_spawn_image missing from deploy.sh').toBeGreaterThan(0);
+      expect(imageCommitLine, 'IMAGE_COMMIT docker inspect call missing from deploy.sh').toBeDefined();
+      const resolveBlockEnd = script.indexOf(imageCommitLine!, resolveBlockStart) + imageCommitLine!.length;
+      const productionResolveAndInspect = script.slice(resolveBlockStart, resolveBlockEnd);
+      const resolveLogFile = path.join(harness.dir, 'resolve-deploy.log');
+      const probe = [
+        '#!/usr/bin/env bash',
+        `LOG="${resolveLogFile}"`,
+        ': > "$LOG"',
+        'trap \'[ -f "$LOG" ] && cat "$LOG" >&2\' EXIT',
+        'write_status() { printf "STATUS:%s:%s:%s\\n" "$1" "$2" "$3" >&2; }',
+        productionResolveAndInspect,
+        'printf "%s\\t%s\\t%s\\t%s\\n" "$SPAWN_IMAGE" "$SPAWN_IMAGE_BASE" "$SPAWN_TAG" "$SPAWN_BACKUP_IMAGE"',
+        '',
+      ].join('\n');
+      const unitErr = 'set CONTAINER_IMAGE in .env, not in the systemd unit';
+
+      const envDir = path.join(harness.dir, 'env-files');
+      const spacedDir = path.join(envDir, 'my env dir');
+      fs.mkdirSync(spacedDir, { recursive: true });
+      const unrelatedFile = path.join(spacedDir, 'unrelated.env');
+      fs.writeFileSync(unrelatedFile, "# comment\n; semicolon comment\n\nNO_EQUALS_LINE\nNOTES=don't retry\nOTHER=1\n");
+      const missingOptional = path.join(envDir, 'does-not-exist.env');
+      fs.writeFileSync(
+        systemdPropsFile,
+        [
+          'Environment=HOME=/srv',
+          'PassEnvironment=LANG',
+          'UnsetEnvironment=DEBUG',
+          `EnvironmentFiles=${unrelatedFile} (ignore_errors=no)`,
+          `EnvironmentFiles=${missingOptional} (ignore_errors=yes)`,
+          `EnvironmentFiles=${spacedDir} (ignore_errors=yes)`,
+          '',
+        ].join('\n'),
+      );
+      const cleanDotenv = runProbe(probe, { CONTAINER_IMAGE: '', CONTAINER_IMAGE_BASE: '' });
+      expect(cleanDotenv.status, cleanDotenv.stderr).toBe(0);
+      expect(cleanDotenv.stdout.trimEnd().split('\t')).toEqual([
+        'example-agent:from-dotenv',
+        'example-agent',
+        'from-dotenv',
+        'example-agent:pre-deploy',
+      ]);
+      expect(fs.readFileSync(dockerCallsFile, 'utf8')).toContain('inspect example-agent:from-dotenv');
+
+      fs.rmSync(dockerCallsFile, { force: true });
+      for (const unitProp of [
+        'Environment=HOME=/srv CONTAINER_IMAGE=example-agent:from-unit\nEnvironmentFiles=\n',
+        'Environment=HOME=/srv CONTAINER_IMAGE_BASE=example-agent\nEnvironmentFiles=\n',
+        'Environment=HOME=/srv\nPassEnvironment=CONTAINER_IMAGE\nEnvironmentFiles=\n',
+        'Environment=HOME=/srv\nUnsetEnvironment=CONTAINER_IMAGE\nEnvironmentFiles=\n',
+      ]) {
+        fs.writeFileSync(systemdPropsFile, unitProp);
+        const res = runProbe(probe, { CONTAINER_IMAGE: '', CONTAINER_IMAGE_BASE: '' });
+        expect(res.status).toBe(1);
+        expect(res.stderr).toContain(unitErr);
+        expect(fs.existsSync(dockerCallsFile)).toBe(false);
+      }
+
+      for (const [name, content] of [
+        ['plain-image.env', 'CONTAINER_IMAGE=example-agent:from-file\n'],
+        ['bom-image.env', '\uFEFFCONTAINER_IMAGE=example-agent:from-file\n'],
+        ['base-image.env', 'CONTAINER_IMAGE_BASE=example-agent\n'],
+      ] as const) {
+        const file = path.join(envDir, name);
+        fs.writeFileSync(file, content, 'utf8');
+        fs.writeFileSync(systemdPropsFile, `Environment=HOME=/srv\nEnvironmentFiles=${file} (ignore_errors=yes)\n`);
+        const res = runProbe(probe, { CONTAINER_IMAGE: '', CONTAINER_IMAGE_BASE: '' });
+        expect(res.status).toBe(1);
+        expect(res.stderr).toContain(unitErr);
+        expect(fs.existsSync(dockerCallsFile)).toBe(false);
+      }
+
+      const fifoPath = path.join(envDir, 'dynamic.fifo');
+      const mkfifoRes = runProbe(`#!/usr/bin/env bash\nmkfifo "${fifoPath}"\n`);
+      expect(mkfifoRes.status, mkfifoRes.stderr).toBe(0);
+      fs.writeFileSync(systemdPropsFile, `Environment=HOME=/srv\nEnvironmentFiles=${fifoPath} (ignore_errors=yes)\n`);
+      const fifoRefused = await runProbeBounded(probe, { CONTAINER_IMAGE: '', CONTAINER_IMAGE_BASE: '' }, 5_000);
+      expect(fifoRefused.timedOut).toBe(false);
+      expect(fifoRefused.status).toBe(1);
+      expect(fifoRefused.stderr).toContain(unitErr);
+      expect(fs.existsSync(dockerCallsFile)).toBe(false);
+
+      fs.writeFileSync(
+        systemdPropsFile,
+        `Environment=HOME=/srv\nEnvironmentFiles=${missingOptional} (ignore_errors=no)\n`,
+      );
+      const missingRequired = runProbe(probe, { CONTAINER_IMAGE: '', CONTAINER_IMAGE_BASE: '' });
+      expect(missingRequired.status).toBe(1);
+      expect(missingRequired.stderr).toContain('cannot read systemd EnvironmentFile');
+      expect(fs.existsSync(dockerCallsFile)).toBe(false);
+
+      fs.writeFileSync(systemdPropsFile, `Environment=HOME=/srv\nEnvironmentFiles=${spacedDir} (ignore_errors=no)\n`);
+      const requiredDirRefused = runProbe(probe, { CONTAINER_IMAGE: '', CONTAINER_IMAGE_BASE: '' });
+      expect(requiredDirRefused.status).toBe(1);
+      expect(requiredDirRefused.stderr).toContain('not a regular file');
+      expect(fs.existsSync(dockerCallsFile)).toBe(false);
+
+      const requiredNulFile = path.join(envDir, 'required-nul.env');
+      fs.writeFileSync(requiredNulFile, Buffer.from('OTHER=ok\0tail\n', 'latin1'));
+      fs.writeFileSync(
+        systemdPropsFile,
+        `Environment=HOME=/srv\nEnvironmentFiles=${requiredNulFile} (ignore_errors=no)\n`,
+      );
+      const requiredNulRefused = runProbe(probe, { CONTAINER_IMAGE: '', CONTAINER_IMAGE_BASE: '' });
+      expect(requiredNulRefused.status).toBe(1);
+      expect(requiredNulRefused.stderr).toContain('NUL');
+      expect(fs.existsSync(dockerCallsFile)).toBe(false);
+
+      const requiredBadUtf8File = path.join(envDir, 'required-bad-utf8.env');
+      fs.writeFileSync(requiredBadUtf8File, Buffer.from([0x4f, 0x54, 0x48, 0x45, 0x52, 0x3d, 0xff, 0xfe, 0x0a]));
+      fs.writeFileSync(
+        systemdPropsFile,
+        `Environment=HOME=/srv\nEnvironmentFiles=${requiredBadUtf8File} (ignore_errors=no)\n`,
+      );
+      const requiredBadUtf8Refused = runProbe(probe, { CONTAINER_IMAGE: '', CONTAINER_IMAGE_BASE: '' });
+      expect(requiredBadUtf8Refused.status).toBe(1);
+      expect(requiredBadUtf8Refused.stderr).toContain('invalid UTF-8');
+      expect(fs.existsSync(dockerCallsFile)).toBe(false);
+
+      fs.writeFileSync(
+        systemdPropsFile,
+        `Environment=HOME=/srv\nEnvironmentFiles=${path.join(envDir, '*.env')} (ignore_errors=yes)\n`,
+      );
+      const wildcardRefused = runProbe(probe, { CONTAINER_IMAGE: '', CONTAINER_IMAGE_BASE: '' });
+      expect(wildcardRefused.status).toBe(1);
+      expect(wildcardRefused.stderr).toContain('wildcard EnvironmentFile');
+      expect(fs.existsSync(dockerCallsFile)).toBe(false);
+
+      fs.writeFileSync(systemdPropsFile, Buffer.from('Environment=HOME=/srv\0tail\nEnvironmentFiles=\n', 'latin1'));
+      const literalNul = runProbe(probe, { CONTAINER_IMAGE: '', CONTAINER_IMAGE_BASE: '' });
+      expect(literalNul.status).toBe(1);
+      expect(literalNul.stderr).toContain('NUL');
+      expect(fs.existsSync(dockerCallsFile)).toBe(false);
+
+      fs.writeFileSync(systemdPropsFile, 'Environment=HOME=/srv\nEnvironmentFiles=\n');
+      try {
+        fs.writeFileSync(
+          dotenvPath,
+          'CONTAINER_IMAGE=example-agent@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\nCONTAINER_IMAGE_BASE=example-agent\n',
+        );
+        const digestRefused = runProbe(probe, { CONTAINER_IMAGE: '', CONTAINER_IMAGE_BASE: '' });
+        expect(digestRefused.status).toBe(1);
+        expect(digestRefused.stderr).toContain('digest-pinned CONTAINER_IMAGE');
+        expect(digestRefused.stderr).toContain('repository:tag');
+        expect(fs.existsSync(dockerCallsFile)).toBe(false);
+
+        fs.writeFileSync(dotenvPath, 'CONTAINER_IMAGE=example-agent:from-dotenv\nCONTAINER_IMAGE_BASE=example base\n');
+        const badDotenvBase = runProbe(probe, { CONTAINER_IMAGE: '', CONTAINER_IMAGE_BASE: '' });
+        expect(badDotenvBase.status).toBe(1);
+        expect(badDotenvBase.stderr).toContain('whitespace or control');
+        expect(fs.existsSync(dockerCallsFile)).toBe(false);
+
+        fs.writeFileSync(
+          dotenvPath,
+          'CONTAINER_IMAGE=example-agent:from-dotenv\nCONTAINER_IMAGE_BASE=example\x7fbase\n',
+        );
+        const delDotenvBase = runProbe(probe, { CONTAINER_IMAGE: '', CONTAINER_IMAGE_BASE: '' });
+        expect(delDotenvBase.status).toBe(1);
+        expect(delDotenvBase.stderr).toContain('whitespace or control');
+        expect(fs.existsSync(dockerCallsFile)).toBe(false);
+      } finally {
+        fs.writeFileSync(dotenvPath, defaultDotenv);
+      }
+
+      const broken = runProbe(probe, { CONTAINER_IMAGE: '', CONTAINER_IMAGE_BASE: '', SYSTEMCTL_BROKEN: '1' });
+      expect(broken.status).toBe(1);
+      expect(broken.stderr).toContain('systemctl show failed');
+      expect(fs.existsSync(dockerCallsFile)).toBe(false);
+
+      fs.writeFileSync(systemdPropsFile, 'Environment=HOME=/srv\nEnvironmentFiles=\n');
+      const ambientMismatch = runProbe(probe, {
+        CONTAINER_IMAGE: 'example-agent:shell-override',
+        CONTAINER_IMAGE_BASE: '',
+      });
+      expect(ambientMismatch.status).toBe(1);
+      expect(ambientMismatch.stderr).toContain('ambient CONTAINER_IMAGE');
+      expect(fs.existsSync(dockerCallsFile)).toBe(false);
+
+      const noSystemctlBin = path.join(harness.dir, 'no-systemctl-bin');
+      fs.mkdirSync(noSystemctlBin, { recursive: true });
+      fs.symlinkSync(process.execPath, path.join(noSystemctlBin, 'node'));
+      fs.writeFileSync(path.join(noSystemctlBin, 'docker'), `#!/bin/sh\necho "$*" >> "${dockerCallsFile}"\nexit 0\n`, {
+        mode: 0o755,
+      });
+      const noSystemctl = runProbe(
+        [
+          '#!/usr/bin/env bash',
+          `LOG="${resolveLogFile}"`,
+          ': > "$LOG"',
+          'trap \'[ -f "$LOG" ] && /bin/cat "$LOG" >&2\' EXIT',
+          `export PATH="${noSystemctlBin}"`,
+          'write_status() { printf "STATUS:%s:%s:%s\\n" "$1" "$2" "$3" >&2; }',
+          productionResolveAndInspect,
+          '',
+        ].join('\n'),
+        {
+          CONTAINER_IMAGE: '',
+          CONTAINER_IMAGE_BASE: '',
+        },
+      );
+      expect(noSystemctl.status).toBe(1);
+      expect(noSystemctl.stderr).toContain('systemctl not found');
+      expect(fs.existsSync(dockerCallsFile)).toBe(false);
+    },
+    scaledTimeout(15_000),
+  );
+
+  it('records imageRef and imageBackupRef in deploy-rollback.json and retags IMAGE_SAVED_BACKUP_REF on rollback', () => {
+    const probeWithImage = tailProbe().replace(
+      'IMAGE_SAVED_BASE=""',
+      'IMAGE_SAVED_BASE="example-agent"\nIMAGE_SAVED_REF="example-agent:pre-deploy"\nIMAGE_SAVED_BACKUP_REF="example-agent:pre-deploy-backup"',
+    );
+    runProbe(probeWithImage, { KILL_ON: 'nanoclaw-v2' });
+    const saved = JSON.parse(fs.readFileSync(path.join(harness.dir, 'data', 'deploy-rollback.json'), 'utf-8')) as {
+      imageBase?: string;
+      imageRef?: string;
+      imageBackupRef?: string;
+    };
+    expect(saved.imageBase).toBe('example-agent');
+    expect(saved.imageRef).toBe('example-agent:pre-deploy');
+    expect(saved.imageBackupRef).toBe('example-agent:pre-deploy-backup');
+
+    const dockerCallsFile = path.join(harness.dir, 'docker-calls');
+    fs.writeFileSync(path.join(harness.bin, 'docker'), `#!/bin/sh\necho "$*" >> "${dockerCallsFile}"\nexit 0\n`, {
+      mode: 0o755,
+    });
+    fs.writeFileSync(path.join(harness.bin, 'git'), '#!/bin/sh\nif [ "$1" = "status" ]; then printf ""; fi\nexit 0\n', {
+      mode: 0o755,
+    });
+    const run = runProbe(
+      [
+        '#!/usr/bin/env bash',
+        `STATUS_FILE="${path.join(harness.dir, 'status.json')}"`,
+        `LOG="${path.join(harness.dir, 'deploy.log')}"`,
+        'PRE_COMMIT="0000000000000000000000000000000000000000"',
+        'IMAGE_SAVED_BASE="example-agent"',
+        'IMAGE_SAVED_REF="example-agent:pre-deploy"',
+        'IMAGE_SAVED_BACKUP_REF="example-agent:pre-deploy-backup"',
+        'ROLLBACK_READY=1',
+        'DEPLOY_HANDOFF=0',
+        'COMMIT_RESTORED=0',
+        'RESTART_ATTEMPTED_UNITS=""',
+        shellFunction('tracked_changes'),
+        shellFunction('restore_before_restart'),
+        'false',
+        'restore_before_restart',
+        '',
+      ].join('\n'),
+    );
+    expect(run.status).toBe(1);
+    expect(fs.readFileSync(dockerCallsFile, 'utf-8').trim()).toBe(
+      'tag example-agent:pre-deploy-backup example-agent:pre-deploy',
+    );
   });
 });

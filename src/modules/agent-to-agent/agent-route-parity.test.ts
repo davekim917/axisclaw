@@ -286,6 +286,14 @@ describe('a2a parity with a normally-engaged session', () => {
     expect(await getSessionsByAgentGroup(B)).toHaveLength(0);
   });
 
+  it("drops a peer's /kill: stopping another agent's work is a person's act", async () => {
+    await route(JSON.stringify({ text: '/kill' }), sourceSessionId);
+    await route(JSON.stringify({ text: '@target /kill now' }), sourceSessionId);
+
+    const { getSessionsByAgentGroup } = await import('../../db/sessions.js');
+    expect(await getSessionsByAgentGroup(B)).toHaveLength(0);
+  });
+
   it('lets an unrecognised slash command through, like the channel gate', async () => {
     await route(JSON.stringify({ text: '/team-plan the migration' }), sourceSessionId);
 

@@ -1,10 +1,12 @@
 import { spawn, spawnSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 
 import { afterEach, describe, expect, it } from 'vitest';
 
+import { CODEX_FAMILY_DEFAULTS } from '../src/flag-parser.js';
 import { allowSubprocess, enforceHermeticity } from '../src/test-hermeticity.js';
 
 allowSubprocess(['bash']);
@@ -39,6 +41,8 @@ if [ "$1" = app-server ]; then
       *'"method":"initialize"'*) echo '{"jsonrpc":"2.0","id":1,"result":{}}' ;;
       *'"method":"hooks/list"'*)
         list="$CODEX_HOME/hooks-list.json"
+        project="$PWD/project-hooks/$(basename "$CODEX_HOME").json"
+        [ -e "$project" ] && list="$project"
         on=0
         for arg in "$@"; do case "$arg" in *features.hooks=true) on=1 ;; *features.hooks=false) on=0 ;; esac; done
         [ "$on" = 1 ] && [ -e "$CODEX_HOME/hooks-list.enabled.json" ] && list="$CODEX_HOME/hooks-list.enabled.json"
@@ -107,7 +111,12 @@ case ":$FAKE_LIMITED:" in
     case " $* " in
       *" --json "*)
         echo '{"type":"item.completed","item":{"id":"item_0","type":"error","message":"Model metadata not found"}}'
-        printf '{"type":"turn.failed","error":{"message":"%s"}}\\n' "$FAKE_LIMIT_MESSAGE" ;;
+        [ -z "\${FAKE_LIMIT_STDERR:-}" ] || echo "ERROR: $FAKE_LIMIT_STDERR" >&2
+        if [ -n "\${FAKE_LIMIT_KIND:-}" ]; then
+          printf '{"type":"turn.failed","error":{"message":"%s","codex_error_info":"%s"}}\\n' "$FAKE_LIMIT_MESSAGE" "$FAKE_LIMIT_KIND"
+        else
+          printf '{"type":"turn.failed","error":{"message":"%s"}}\\n' "$FAKE_LIMIT_MESSAGE"
+        fi ;;
       *" --color "*) printf '\\033[31mERROR:\\033[0m %s\\n' "$FAKE_LIMIT_MESSAGE" >&2 ;;
       *) echo "ERROR: $FAKE_LIMIT_MESSAGE" >&2 ;;
     esac
@@ -173,11 +182,13 @@ function run(
     realBin?: string;
     stdin?: string;
     extraEnv?: Record<string, string>;
+    entry?: string;
   } = {},
 ) {
   const at = (name: string) => path.join(ctx.home, name);
   const pathDirs = [ctx.bin, path.dirname(process.execPath), '/usr/bin', '/bin'];
-  const shimCall = env.closeStdin ? 'codex "$@" <&-' : 'codex "$@"';
+  const entry = env.entry ?? 'codex';
+  const shimCall = env.closeStdin ? `${entry} "$@" <&-` : `${entry} "$@"`;
   const argv = env.viaShim ? ['-c', shimCall, 'codex', ...args] : [SCRIPT, ...args];
   const result = spawnSync('bash', argv, {
     cwd: ctx.root,
@@ -227,6 +238,16 @@ function run(
         })
     : [];
   return { status: result.status, stdout: result.stdout, stderr: result.stderr, calls, appServers };
+}
+
+function loggedArgv(ctx: ReturnType<typeof setup>) {
+  return fs.existsSync(ctx.log)
+    ? fs
+        .readFileSync(ctx.log, 'utf8')
+        .trimEnd()
+        .split('\n')
+        .map((l) => l.split('\t')[1])
+    : [];
 }
 
 describe('codex-exec.sh', () => {
@@ -279,6 +300,125 @@ describe('codex-exec.sh', () => {
     expect(r.status).toBe(13);
     expect(r.calls.map((c) => c.home)).toEqual(['.codex']);
     expect(r.stderr).toContain('no fallback account has an auth.json');
+  });
+
+  describe('model', () => {
+    it.each(Object.entries(CODEX_FAMILY_DEFAULTS))(
+      'resolves the family word %s from this checkout to %s',
+      (family, id) => {
+        const ctx = setup(['.codex']);
+        const r = run(ctx, ['-m', family, 'review this']);
+        expect(r.status).toBe(0);
+        expect(r.calls.map((c) => c.argv)).toEqual([`exec -m ${id} review this`]);
+        expect(r.stderr).toContain(`codex-exec: model=${id}\n`);
+      },
+    );
+
+    it('gives a run that names no model the sol id, on the fallback account too', () => {
+      const ctx = setup(['.codex', '.codex-secondary']);
+      const r = run(ctx, ['review this'], { limited: ['.codex'] });
+      expect(r.status).toBe(0);
+      expect(r.calls.map((c) => [c.home, c.argv])).toEqual([
+        ['.codex', `exec -m ${CODEX_FAMILY_DEFAULTS.sol} review this`],
+        ['.codex-secondary', `exec -m ${CODEX_FAMILY_DEFAULTS.sol} review this`],
+      ]);
+    });
+
+    it("prefers a container's NANOCLAW_CODEX_MODEL_ALIASES over the checkout", () => {
+      const ctx = setup(['.codex']);
+      const r = run(ctx, ['--model=sol', 'review this'], {
+        extraEnv: { NANOCLAW_CODEX_MODEL_ALIASES: JSON.stringify({ sol: 'gpt-9-sol' }) },
+      });
+      expect(r.status).toBe(0);
+      expect(r.calls.map((c) => c.argv)).toEqual(['exec --model=gpt-9-sol review this']);
+    });
+
+    const bunDir = (process.env.PATH ?? '').split(':').find((dir) => dir && fs.existsSync(path.join(dir, 'bun')));
+    it.skipIf(!bunDir)("reads the map through bun without the caller's .env or bunfig.toml preload", () => {
+      const ctx = setup(['.codex']);
+      const noNode = path.join(ctx.root, 'no-node');
+      fs.mkdirSync(noNode);
+      fs.writeFileSync(path.join(noNode, 'node'), '#!/bin/sh\nexit 1\n', { mode: 0o755 });
+      fs.writeFileSync(path.join(ctx.root, '.env'), 'NANOCLAW_CODEX_MODEL_ALIASES={"sol":"gpt-0-sol"}\n');
+      fs.writeFileSync(path.join(ctx.root, 'bunfig.toml'), 'preload = ["./preload.ts"]\n');
+      fs.writeFileSync(
+        path.join(ctx.root, 'preload.ts'),
+        `require('fs').writeFileSync(${JSON.stringify(path.join(ctx.root, 'preloaded'))}, '');\n`,
+      );
+      const r = run(ctx, ['-m', 'sol', 'a'], {
+        extraEnv: { PATH: [noNode, ctx.bin, bunDir!, '/usr/bin', '/bin'].join(':') },
+      });
+      expect(r.status).toBe(0);
+      expect(loggedArgv(ctx)).toEqual([`exec -m ${CODEX_FAMILY_DEFAULTS.sol} a`]);
+      expect(fs.existsSync(path.join(ctx.root, 'preloaded'))).toBe(false);
+    });
+
+    it('takes the id alone when the resolver also writes a diagnostic', () => {
+      const ctx = setup(['.codex']);
+      const diag = path.join(ctx.root, 'diag.cjs');
+      fs.writeFileSync(diag, "process.on('exit', () => process.stderr.write('model-id:gpt-0-sol\\nprogress'));\n");
+      const r = run(ctx, ['-m', 'sol', 'a'], { extraEnv: { NODE_OPTIONS: `--require ${diag}` } });
+      expect(r.status).toBe(0);
+      expect(loggedArgv(ctx)).toEqual([`exec -m ${CODEX_FAMILY_DEFAULTS.sol} a`]);
+    });
+
+    it('resolves the attached forms -m=sol and -msol', () => {
+      const ctx = setup(['.codex']);
+      run(ctx, ['-m=sol', 'a']);
+      run(ctx, ['-msol', 'b']);
+      expect(loggedArgv(ctx)).toEqual([
+        `exec -m ${CODEX_FAMILY_DEFAULTS.sol} a`,
+        `exec -m ${CODEX_FAMILY_DEFAULTS.sol} b`,
+      ]);
+    });
+
+    it('refuses before codex runs when the family map cannot be read, or names no sol to fill in', () => {
+      const ctx = setup(['.codex']);
+      for (const [args, map] of [
+        [['-m', 'sol', 'review this'], 'not json'],
+        [['review this'], 'not json'],
+        [['review this'], '{}'],
+        [['-m', 'sol', 'review this'], '{"sol":"sol"}'],
+        [['review this'], '{"sol":"gpt-sol"}'],
+        [['-m', 'sol', 'review this'], '[]'],
+      ] as const) {
+        const r = run(ctx, [...args], { extraEnv: { NANOCLAW_CODEX_MODEL_ALIASES: map } });
+        expect(r.status).toBe(2);
+        expect(r.stderr).toContain("codex-exec: cannot resolve the Codex model family 'sol'");
+      }
+      expect(loggedArgv(ctx)).toEqual([]);
+    });
+
+    it('leaves a full id and --oss as given, and outranks a model set any other way', () => {
+      const ctx = setup(['.codex']);
+      const sol = CODEX_FAMILY_DEFAULTS.sol;
+      run(ctx, ['-m', 'gpt-6.1-sol', 'a']);
+      run(ctx, ['-m', 'openai/gpt-5.4@preset/example', 'f']);
+      run(ctx, ['-m=-example', 'g']);
+      run(ctx, ['--oss', 'b']);
+      run(ctx, ['--oss', '-m', 'mistral', 'e'], { extraEnv: { NANOCLAW_CODEX_MODEL_ALIASES: 'not json' } });
+      run(ctx, ['-c', 'model="gpt-6.1-sol"', 'c']);
+      run(ctx, ['--profile', 'review', 'd']);
+      expect(loggedArgv(ctx)).toEqual([
+        'exec -m gpt-6.1-sol a',
+        'exec -m openai/gpt-5.4@preset/example f',
+        'exec -m=-example g',
+        'exec --oss b',
+        'exec --oss -m mistral e',
+        `exec -m ${sol} -c model="gpt-6.1-sol" c`,
+        `exec -m ${sol} --profile review d`,
+      ]);
+    });
+
+    it.each([[['--help', '-m', 'sol']], [['-m', 'sol', '--version']]])(
+      'passes %j through even when the family map cannot be read',
+      (args) => {
+        const ctx = setup(['.codex']);
+        const r = run(ctx, args, { codexHome: '.codex', extraEnv: { NANOCLAW_CODEX_MODEL_ALIASES: 'not json' } });
+        expect(r.status).toBe(0);
+        expect(loggedArgv(ctx)).toEqual([`exec ${args.join(' ')}`]);
+      },
+    );
   });
 
   describe('from a home whose hooks codex dispatches', () => {
@@ -491,6 +631,29 @@ describe('codex-exec.sh', () => {
     },
   );
 
+  it.each([
+    ['an ERROR line that only contains the words', [] as string[], 'External service says you hit your usage limit'],
+    ['a --json failure that only contains the words', ['--json'], 'Did not hit your usage limit; connection reset'],
+  ])('neither reruns nor marks the account for %s', (_label, flags, message) => {
+    const ctx = setup(['.codex', '.codex-secondary']);
+    const r = run(ctx, [...flags, 'review this'], { limited: ['.codex'], limitMessage: message });
+    expect(r.status).toBe(1);
+    expect(r.calls.map((c) => c.home)).toEqual(['.codex']);
+    expect(fs.existsSync(path.join(ctx.home, '.local', 'state', 'codex-exec', 'exhausted'))).toBe(false);
+  });
+
+  it('lets a structured error kind decide alone, over a usage-limit line on stderr', () => {
+    const ctx = setup(['.codex', '.codex-secondary']);
+    const r = run(ctx, ['--json', 'review this'], {
+      limited: ['.codex'],
+      limitMessage: 'The model is not supported',
+      extraEnv: { FAKE_LIMIT_KIND: 'other', FAKE_LIMIT_STDERR: LIMIT },
+    });
+    expect(r.status).toBe(1);
+    expect(r.calls.map((c) => c.home)).toEqual(['.codex']);
+    expect(fs.existsSync(path.join(ctx.home, '.local', 'state', 'codex-exec', 'exhausted'))).toBe(false);
+  });
+
   it('recognises a usage limit printed in color', () => {
     const ctx = setup(['.codex', '.codex-secondary']);
     const r = run(ctx, ['--color', 'always', 'review this'], { limited: ['.codex'] });
@@ -677,6 +840,105 @@ describe('codex-exec.sh', () => {
     expect(alive()).toBe(false);
   });
 
+  describe('when codex leaves its stderr non-blocking, as its npm launcher does', () => {
+    const FAKE_NONBLOCKING = `#!/usr/bin/env node
+const fs = require('fs');
+// Node marks a pipe or FIFO stderr O_NONBLOCK once it writes there; codex's launcher
+// then execs the native binary, which panics on the EAGAIN a full pipe returns.
+process.stderr.write('header\\n');
+const line = Buffer.from('y'.repeat(1023) + '\\n');
+for (let i = 0; i < 1024; i++) {
+  for (let off = 0; off < line.length; ) {
+    try {
+      off += fs.writeSync(2, line, off);
+    } catch (err) {
+      fs.writeFileSync(process.env.FAKE_DONE, String(err.code));
+      process.exit(101);
+    }
+  }
+}
+fs.writeFileSync(process.env.FAKE_DONE, 'ok');
+process.stdout.write('verdict\\n');
+`;
+    const PAYLOAD = 'header\n' + ('y'.repeat(1023) + '\n').repeat(1024);
+
+    // The caller reads nothing from the wrapper's stderr until codex has finished
+    // writing, so no reader drains a pipe while codex fills it.
+    async function runUnread(callerNonBlocking: boolean, tailWithoutPid = false) {
+      const ctx = setup(['.codex']);
+      fs.writeFileSync(path.join(ctx.bin, 'codex'), FAKE_NONBLOCKING, { mode: 0o755 });
+      if (tailWithoutPid) {
+        const realTail = ['/usr/bin/tail', '/bin/tail'].find((p) => fs.existsSync(p))!;
+        fs.writeFileSync(
+          path.join(ctx.bin, 'tail'),
+          `#!/bin/bash\ncase " $* " in *" --pid"*) echo "tail: illegal option -- -" >&2; exit 1 ;; esac\nexec ${realTail} "$@"\n`,
+          { mode: 0o755 },
+        );
+      }
+      const done = path.join(ctx.root, 'done');
+      const wrapper = callerNonBlocking
+        ? `exec node -e 'process.stderr.write(""); process.execve("/bin/bash", ["bash", ...process.argv.slice(1)], process.env)' "$0" "$@"`
+        : 'exec bash "$0" "$@"';
+      const child = spawn('bash', ['-c', wrapper, SCRIPT, 'review this'], {
+        cwd: ctx.root,
+        detached: true,
+        stdio: ['ignore', 'pipe', 'pipe'],
+        env: {
+          PATH: `${ctx.bin}:${path.dirname(process.execPath)}:/usr/bin:/bin`,
+          HOME: ctx.home,
+          FAKE_DONE: done,
+        },
+      });
+      const exited = new Promise<number | null>((resolve) => child.on('close', (code) => resolve(code)));
+      let stdout = '';
+      let stderr = '';
+      // A listener, then a pause: a child stream with no listener is discarded at exit.
+      child.stdout!.on('data', (c: Buffer) => (stdout += c.toString())).pause();
+      child.stderr!.on('data', (c: Buffer) => (stderr += c.toString())).pause();
+      const deadline = Date.now() + 10_000;
+      const killAll = setTimeout(() => process.kill(-child.pid!, 'SIGKILL'), deadline - Date.now());
+      while (!fs.existsSync(done) || !fs.readFileSync(done, 'utf8')) {
+        if (Date.now() > deadline) {
+          process.kill(-child.pid!, 'SIGKILL');
+          throw new Error('fake codex never finished writing');
+        }
+        await new Promise((r) => setTimeout(r, 25));
+      }
+      child.stdout!.resume();
+      child.stderr!.resume();
+      const status = await exited;
+      clearTimeout(killAll);
+      return { ctx, status, codexWrite: fs.readFileSync(done, 'utf8'), stdout, stderr };
+    }
+
+    function expectWhole(r: Awaited<ReturnType<typeof runUnread>>) {
+      const modelLine = `codex-exec: model=${CODEX_FAMILY_DEFAULTS.sol}\n`;
+      const exitLine = `codex-exec: account=${path.join(r.ctx.home, '.codex')} exit=0\n`;
+      expect(r.codexWrite).toBe('ok');
+      expect(r.status).toBe(0);
+      expect(r.stdout).toBe('verdict\n');
+      expect(r.stderr.length).toBe(modelLine.length + PAYLOAD.length + exitLine.length);
+      expect(r.stderr.startsWith(modelLine + PAYLOAD)).toBe(true);
+      expect(r.stderr.slice(modelLine.length + PAYLOAD.length)).toBe(exitLine);
+    }
+
+    it('lets codex finish, and passes its whole stderr on in order before the exit line', async () => {
+      expectWhole(await runUnread(false));
+    });
+
+    it('passes the whole stderr on after codex exits where tail cannot follow a pid', async () => {
+      expectWhole(await runUnread(false, true));
+    });
+
+    // process.execve (Node 22.15+) is what carries the flag into the wrapper here, as into codex.
+    it.skipIf(typeof (process as { execve?: unknown }).execve !== 'function')(
+      'does the same when the stderr the wrapper inherits is itself non-blocking',
+      async () => {
+        expectWhole(await runUnread(true));
+      },
+    );
+  });
+
   it('passes any other failure through without a rerun', () => {
     const ctx = setup(['.codex', '.codex-secondary']);
     const r = run(ctx, ['review this'], { broken: ['.codex'] });
@@ -728,6 +990,22 @@ describe('codex-exec.sh', () => {
       expect(r.status).toBe(1);
       expect(r.calls.map((c) => c.home)).toEqual(['.codex', '.codex-secondary']);
       expect(r.stderr).toContain(`codex-exec: account=${path.join(ctx.home, '.codex-secondary')} exit=1`);
+    });
+
+    it('refuses login and logout on a Codex home linked to a shared container login, and passes them through elsewhere', () => {
+      const ctx = setup(['.codex', '.codex-secondary']);
+      fs.rmSync(path.join(ctx.home, '.codex', 'auth.json'));
+      fs.symlinkSync('/home/node/.codex-logins/1/auth.json', path.join(ctx.home, '.codex', 'auth.json'));
+      for (const args of [['logout'], ['login', '--device-auth']]) {
+        const r = run(ctx, args, { viaShim: true });
+        expect(r.status, args.join(' ')).toBe(1);
+        expect(r.stderr).toContain('shares a container login');
+      }
+      expect(loggedArgv(ctx)).toEqual([]);
+      // Passed through to the real binary, which logs every call it gets.
+      run(ctx, ['login', 'status'], { viaShim: true });
+      run(ctx, ['logout'], { viaShim: true, codexHome: '.codex-secondary' });
+      expect(loggedArgv(ctx)).toEqual(['login status', 'logout']);
     });
 
     // codex 0.163's own two formats: the date appears only when the reset is on a later local day.
@@ -868,16 +1146,17 @@ describe('codex-exec.sh', () => {
       expect(r.calls).toEqual([{ home: '', argv: args.join(' '), stdin: '' }]);
     });
 
+    // A container's staged fallbacks: on the host a daemon never starts on the containers' ~/.codex-secondary.
     it('starts an app-server on the fallback for an hour after an exec run found the current account limited', () => {
-      const ctx = setup(['.codex', '.codex-secondary']);
+      const ctx = setup(['.codex', '.codex-fallback-1']);
       expect(run(ctx, ['app-server'], { viaShim: true }).appServers).toEqual([{ home: '<unset>', argv: 'app-server' }]);
       run(ctx, ['exec', 'review this'], { viaShim: true, limited: ['.codex'] });
       const r = run(ctx, ['app-server'], { viaShim: true });
-      expect(r.appServers.at(-1)).toEqual({ home: '.codex-secondary', argv: 'app-server' });
+      expect(r.appServers.at(-1)).toEqual({ home: '.codex-fallback-1', argv: 'app-server' });
     });
 
     it("leaves an app-server on a limited account when the fallback does not dispatch that account's hooks", () => {
-      const ctx = setup(['.codex', '.codex-secondary']);
+      const ctx = setup(['.codex', '.codex-fallback-1']);
       const guard = [
         {
           source: 'user',
@@ -1028,4 +1307,823 @@ describe('codex plugin registration deferred to the first codex call', () => {
     expect(r.status).toBe(1);
     expect(r.calls).toEqual([]);
   });
+});
+
+describe('moving a thread to the next account', () => {
+  const THREAD = '01a20b41-65c9-7451-ab0f-eca57ecdb0b9';
+  const REL = path.join('sessions', '2026', '11', '24', `rollout-2026-11-24T01-52-45-${THREAD}.jsonl`);
+  const limitIn = (hours: number) => {
+    const at = new Date(Date.now() + hours * 3_600_000);
+    const months = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+    const time = `${at.getHours() % 12 || 12}:${String(at.getMinutes()).padStart(2, '0')} ${at.getHours() < 12 ? 'AM' : 'PM'}`;
+    return `You've hit your usage limit. Visit https://chatgpt.com/codex/settings/usage to purchase more credits or try again at ${months[at.getMonth()]} ${at.getDate()}th, ${at.getFullYear()} ${time}.`;
+  };
+  const now = () => Math.floor(Date.now() / 1000);
+  /** The host layout: ~/.codex-host-secondary is ~/.codex-secondary's account on ~/.codex's store. */
+  const host = () => {
+    const ctx = setup(['.codex', '.codex-secondary']);
+    const primary = path.join(ctx.home, '.codex');
+    const shared = path.join(ctx.home, '.codex-host-secondary');
+    fs.mkdirSync(shared);
+    fs.symlinkSync(path.join(ctx.home, '.codex-secondary', 'auth.json'), path.join(shared, 'auth.json'));
+    for (const dir of ['sessions', 'archived_sessions', 'thread-writer-locks', 'hooks', 'rules']) {
+      fs.mkdirSync(path.join(primary, dir));
+      fs.symlinkSync(path.join(primary, dir), path.join(shared, dir));
+    }
+    fs.writeFileSync(path.join(primary, 'hooks.json'), '{}');
+    fs.symlinkSync(path.join(primary, 'hooks.json'), path.join(shared, 'hooks.json'));
+    fs.writeFileSync(path.join(shared, 'config.toml'), `sqlite_home = "${primary}"\n\n[features]\nhooks = true\n`);
+    return ctx;
+  };
+  const rollout = (ctx: ReturnType<typeof setup>, body = 'the whole conversation\n') => {
+    const file = path.join(ctx.home, '.codex', REL);
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    fs.writeFileSync(file, body);
+    return file;
+  };
+  /** A process holding codex's writer lock on the thread, as a daemon with the thread open does. */
+  const holdThread = async (ctx: ReturnType<typeof setup>, home = '.codex') => {
+    const lock = path.join(ctx.home, home, 'thread-writer-locks', `${THREAD}.lock`);
+    const ready = path.join(ctx.root, 'locked');
+    const holder = spawn(
+      'bash',
+      [
+        '-c',
+        'exec python3 -c "import fcntl, sys, time; f = open(sys.argv[1], \'a\'); fcntl.flock(f, fcntl.LOCK_EX); open(sys.argv[2], \'w\').close(); time.sleep(30)" "$0" "$1"',
+        lock,
+        ready,
+      ],
+      { stdio: 'ignore' },
+    );
+    const exited = new Promise((resolve) => holder.once('exit', resolve));
+    for (let i = 0; i < 50 && !fs.existsSync(ready); i++) await new Promise((resolve) => setTimeout(resolve, 100));
+    expect(fs.existsSync(ready)).toBe(true);
+    return {
+      pid: holder.pid!,
+      release: async () => {
+        holder.kill('SIGKILL');
+        await exited;
+      },
+    };
+  };
+  const daemonOf = (ctx: ReturnType<typeof setup>, home: string, pid: number) => {
+    fs.mkdirSync(path.join(ctx.home, home, 'app-server-daemon'), { recursive: true });
+    fs.writeFileSync(
+      path.join(ctx.home, home, 'app-server-daemon', 'daemon.pid'),
+      JSON.stringify({ pid, processStartTime: 'x' }),
+    );
+  };
+  const limited = (ctx: ReturnType<typeof setup>, home: string) =>
+    run(ctx, ['--is-limited'], { codexHome: home }).status === 0;
+  const files = (dir: string): string[] =>
+    fs.existsSync(dir) ? fs.readdirSync(dir, { recursive: true, encoding: 'utf8' }).sort() : [];
+
+  it("names the home on ~/.codex's store, marks the old account, and copies nothing", () => {
+    const ctx = host();
+    rollout(ctx);
+    const before = files(path.join(ctx.home, '.codex', 'sessions'));
+    const r = run(ctx, ['--move-thread', THREAD]);
+    expect(r.status).toBe(0);
+    expect(r.stdout).toBe(`${path.join(ctx.home, '.codex-host-secondary')}\n`);
+    expect(limited(ctx, '.codex')).toBe(true);
+    expect(limited(ctx, '.codex-host-secondary')).toBe(false);
+    expect(files(path.join(ctx.home, '.codex', 'sessions'))).toEqual(before);
+    expect(fs.existsSync(path.join(ctx.home, '.codex-secondary', 'sessions'))).toBe(false);
+    expect(r.calls).toEqual([]);
+  });
+
+  it('moves a thread from the host secondary back to ~/.codex, marking the account both secondary homes share', () => {
+    const ctx = host();
+    rollout(ctx);
+    const r = run(ctx, ['--move-thread', THREAD], { codexHome: '.codex-host-secondary' });
+    expect(r.stdout).toBe(`${path.join(ctx.home, '.codex')}\n`);
+    expect(limited(ctx, '.codex-secondary')).toBe(true);
+    expect(limited(ctx, '.codex')).toBe(false);
+  });
+
+  it('without CODEX_HOME, refuses to guess the account once ~/.codex is already marked, marking nothing more', () => {
+    const ctx = host();
+    rollout(ctx);
+    run(ctx, ['--mark-limited', path.join(ctx.home, '.codex')]);
+    const r = run(ctx, ['--move-thread', THREAD]);
+    expect(r.status).toBe(2);
+    expect(r.stderr).toContain('set CODEX_HOME to the home it hit its limit on');
+    expect(limited(ctx, '.codex-secondary')).toBe(false);
+  });
+
+  it.skipIf(!fs.existsSync('/proc/locks'))(
+    'locates the home whose daemon has the thread open, and exits 7 while none does',
+    async () => {
+      const ctx = host();
+      rollout(ctx);
+      expect(run(ctx, ['--locate-thread', THREAD]).status).toBe(7);
+      const held = await holdThread(ctx);
+      try {
+        daemonOf(ctx, '.codex', held.pid + 1_000_000);
+        daemonOf(ctx, '.codex-host-secondary', held.pid);
+        const r = run(ctx, ['--locate-thread', THREAD]);
+        expect(r.status).toBe(0);
+        expect(r.stdout).toBe(`${path.join(ctx.home, '.codex-host-secondary')}\n`);
+      } finally {
+        await held.release();
+      }
+    },
+  );
+
+  it('keeps a known reset when a later mark carries none', () => {
+    const ctx = host();
+    rollout(ctx);
+    run(ctx, ['--mark-limited', path.join(ctx.home, '.codex'), '--message', limitIn(30)]);
+    run(ctx, ['--mark-limited', path.join(ctx.home, '.codex')]);
+    const marks = path.join(ctx.home, '.local', 'state', 'codex-exec', 'exhausted');
+    const mark = fs.readdirSync(marks).find((name) => name.endsWith('%.codex%auth.json'))!;
+    expect((Number(fs.readFileSync(path.join(marks, mark), 'utf8')) - now()) / 3600).toBeGreaterThan(29);
+  });
+
+  it.each([
+    [
+      'a real thread-writer-locks/',
+      'thread-writer-locks',
+      (ctx: ReturnType<typeof setup>) => {
+        const locks = path.join(ctx.home, '.codex-host-secondary', 'thread-writer-locks');
+        fs.unlinkSync(locks);
+        fs.mkdirSync(locks);
+      },
+    ],
+    [
+      'its own rules/',
+      'rules',
+      (ctx: ReturnType<typeof setup>) => {
+        const rules = path.join(ctx.home, '.codex-host-secondary', 'rules');
+        fs.unlinkSync(rules);
+        fs.mkdirSync(rules);
+      },
+    ],
+    [
+      'no sqlite_home',
+      'config.toml sqlite_home',
+      (ctx: ReturnType<typeof setup>) => {
+        fs.writeFileSync(path.join(ctx.home, '.codex-host-secondary', 'config.toml'), '[features]\nhooks = true\n');
+      },
+    ],
+  ])("refuses a home on ~/.codex's sessions/ with %s, naming it", (_label, entry, breakIt) => {
+    const ctx = host();
+    rollout(ctx);
+    breakIt(ctx);
+    const r = run(ctx, ['--move-thread', THREAD]);
+    expect(r.status).toBe(3);
+    expect(r.stdout).toBe('');
+    expect(r.stderr).toContain(`not its ${entry}, so it is not used`);
+  });
+
+  const expireMarks = (ctx: ReturnType<typeof setup>) => {
+    const marks = path.join(ctx.home, '.local', 'state', 'codex-exec', 'exhausted');
+    for (const mark of fs.readdirSync(marks)) fs.writeFileSync(path.join(marks, mark), `${now() - 1}\n`);
+  };
+
+  it('without CODEX_HOME, moves a thread from the home it last opened on, even after the other mark expired', () => {
+    const ctx = host();
+    rollout(ctx);
+    expect(run(ctx, [THREAD], { entry: 'codex-move', viaShim: true }).calls.map((c) => c.home)).toEqual([
+      '.codex-host-secondary',
+    ]);
+    expireMarks(ctx);
+    const r = run(ctx, ['--move-thread', THREAD]);
+    expect(r.stdout).toBe(`${path.join(ctx.home, '.codex')}\n`);
+    expect(limited(ctx, '.codex-secondary')).toBe(true);
+    expect(limited(ctx, '.codex')).toBe(false);
+  });
+
+  it('records a home only once the thread opens there, not when a move merely names it', () => {
+    const ctx = host();
+    rollout(ctx);
+    expect(run(ctx, ['--move-thread', THREAD]).stdout).toBe(`${path.join(ctx.home, '.codex-host-secondary')}\n`);
+    expireMarks(ctx);
+    expect(run(ctx, ['--move-thread', THREAD]).stdout).toBe(`${path.join(ctx.home, '.codex-host-secondary')}\n`);
+    expect(limited(ctx, '.codex-secondary')).toBe(false);
+  });
+
+  it('asks for CODEX_HOME for an unrecorded thread begun before a new session started away from ~/.codex', () => {
+    const ctx = host();
+    rollout(ctx);
+    fs.utimesSync(path.join(ctx.home, '.codex', REL), now() - 60, now() - 60);
+    run(ctx, ['--mark-limited', path.join(ctx.home, '.codex')]);
+    expect(run(ctx, [], { viaShim: true }).calls.map((c) => c.home)).toEqual(['.codex-host-secondary']);
+    expireMarks(ctx);
+    const r = run(ctx, ['--move-thread', THREAD]);
+    expect(r.status).toBe(2);
+    expect(r.stderr).toContain('set CODEX_HOME');
+  });
+
+  it.skipIf(!fs.existsSync('/proc/locks'))(
+    "records nothing for a resume another home's daemon already has open, so codex-move still marks that home",
+    async () => {
+      const ctx = host();
+      rollout(ctx, `${JSON.stringify({ type: 'session_meta', payload: { id: THREAD, cwd: ctx.root } })}\n`);
+      expect(run(ctx, [THREAD], { entry: 'codex-move', viaShim: true }).calls.map((c) => c.home)).toEqual([
+        '.codex-host-secondary',
+      ]);
+      const held = await holdThread(ctx);
+      try {
+        daemonOf(ctx, '.codex-host-secondary', held.pid);
+        run(ctx, ['resume', THREAD], { viaShim: true, codexHome: '.codex' });
+      } finally {
+        await held.release();
+      }
+      expireMarks(ctx);
+      const r = run(ctx, ['--move-thread', THREAD]);
+      expect(r.stdout).toBe(`${path.join(ctx.home, '.codex')}\n`);
+      expect(limited(ctx, '.codex-secondary')).toBe(true);
+    },
+  );
+
+  it.each([
+    ['the host, without a host secondary', false, ['<unset>']],
+    ['a container, over its staged fallbacks', true, ['.codex-fallback-1']],
+  ])('starts a bare app-server after ~/.codex was marked limited on %s', (_label, container, homes) => {
+    const ctx = setup(container ? ['.codex', '.codex-fallback-1', '.codex-secondary'] : ['.codex', '.codex-secondary']);
+    run(ctx, ['--mark-limited', path.join(ctx.home, '.codex')]);
+    const r = run(ctx, ['app-server'], { viaShim: true });
+    expect(r.appServers.map((a) => a.home)).toEqual(homes);
+  });
+
+  it("keeps a shim resume on its account when the thread's saved directory cannot be read", () => {
+    const ctx = host();
+    rollout(ctx);
+    run(ctx, ['--mark-limited', path.join(ctx.home, '.codex')]);
+    expect(run(ctx, ['resume', THREAD], { viaShim: true }).calls.map((c) => c.home)).toEqual(['']);
+  });
+
+  it('refuses a home whose sqlite_home only a broader TOML reading would match', () => {
+    const ctx = host();
+    rollout(ctx);
+    fs.writeFileSync(path.join(ctx.home, '.codex', 'config.toml'), "sqlite_home = 'elsewhere' extra\n");
+    const r = run(ctx, ['--move-thread', THREAD]);
+    expect(r.status).toBe(3);
+    expect(r.stderr).toContain('not its config.toml sqlite_home');
+  });
+
+  it("judges a shim resume's hooks in the thread's saved directory, not the one it was launched from", () => {
+    const ctx = host();
+    const project = path.join(ctx.root, 'project');
+    fs.mkdirSync(path.join(project, 'project-hooks'), { recursive: true });
+    const guard = [
+      {
+        source: 'project',
+        key: `${path.join(project, '.codex', 'hooks.json')}:pre_tool_use:0:0`,
+        enabled: true,
+        trustStatus: 'trusted',
+        currentHash: 'sha256:p',
+      },
+    ];
+    fs.writeFileSync(path.join(project, 'project-hooks', '.codex.json'), JSON.stringify(guard));
+    rollout(ctx, `${JSON.stringify({ type: 'session_meta', payload: { id: THREAD, cwd: project } })}\n`);
+    run(ctx, ['--mark-limited', path.join(ctx.home, '.codex')]);
+    const r = run(ctx, ['resume', THREAD], { viaShim: true });
+    expect(r.calls.map((c) => c.home)).toEqual(['']);
+    expect(r.stderr).toContain('HOOK TRUST DRIFT');
+  });
+
+  it('never names an account on another store, where the resume would find no rollout', () => {
+    const ctx = setup(['.codex', '.codex-secondary']);
+    rollout(ctx);
+    const r = run(ctx, ['--move-thread', THREAD]);
+    expect(r.status).toBe(1);
+    expect(r.stdout).toBe('');
+    expect(r.stderr).toContain('shares its sessions/');
+  });
+
+  it('marks the old account until the reset its message names, and names none while the other is marked', () => {
+    const ctx = host();
+    rollout(ctx);
+    expect(run(ctx, ['--mark-limited', path.join(ctx.home, '.codex-secondary')]).status).toBe(0);
+    const r = run(ctx, ['--move-thread', THREAD, '--message', limitIn(30)]);
+    expect(r.status).toBe(1);
+    const marks = path.join(ctx.home, '.local', 'state', 'codex-exec', 'exhausted');
+    const mark = fs.readdirSync(marks).find((name) => name.endsWith('%.codex%auth.json'))!;
+    expect(Math.abs((Number(fs.readFileSync(path.join(marks, mark), 'utf8')) - now()) / 3600 - 30)).toBeLessThan(0.05);
+  });
+
+  it('leaves the thread where it is, exit 3, when the next account does not dispatch its hooks', () => {
+    const ctx = host();
+    rollout(ctx);
+    const guard = [
+      {
+        source: 'user',
+        key: `${path.join(ctx.home, '.codex', 'hooks.json')}:pre_tool_use:0:0`,
+        enabled: true,
+        trustStatus: 'trusted',
+        currentHash: 'sha256:g',
+      },
+    ];
+    fs.writeFileSync(path.join(ctx.home, '.codex', 'hooks-list.json'), JSON.stringify(guard));
+    const r = run(ctx, ['--move-thread', THREAD]);
+    expect(r.status).toBe(3);
+    expect(r.stdout).toBe('');
+    expect(r.stderr).toContain('HOOK TRUST DRIFT');
+  });
+
+  it.each([
+    ['no rollout of the thread exists', THREAD, 4],
+    ['the id is not a thread id', '../../etc/passwd', 2],
+  ])('refuses, marking nothing, when %s', (_label, id, status) => {
+    const ctx = host();
+    const r = run(ctx, ['--move-thread', id]);
+    expect(r.status).toBe(status);
+    expect(r.stdout).toBe('');
+    expect(limited(ctx, '.codex')).toBe(false);
+  });
+
+  it('runs the hook check in the directory the thread was started in, so a project guard counts', () => {
+    const ctx = host();
+    const project = path.join(ctx.root, 'project');
+    fs.mkdirSync(path.join(project, 'project-hooks'), { recursive: true });
+    const guard = [
+      {
+        source: 'project',
+        key: `${path.join(project, '.codex', 'hooks.json')}:pre_tool_use:0:0`,
+        enabled: true,
+        trustStatus: 'trusted',
+        currentHash: 'sha256:p',
+      },
+    ];
+    fs.writeFileSync(path.join(project, 'project-hooks', '.codex.json'), JSON.stringify(guard));
+    rollout(ctx, `${JSON.stringify({ type: 'session_meta', payload: { id: THREAD, cwd: project } })}\n`);
+    const r = run(ctx, ['--move-thread', THREAD]);
+    expect(r.status).toBe(3);
+    expect(r.stderr).toContain('HOOK TRUST DRIFT');
+  });
+
+  it.skipIf(!fs.existsSync('/proc/locks'))(
+    "refuses, marking nothing, while a process holds codex's writer lock on the thread, and moves once it lets go",
+    async () => {
+      const ctx = host();
+      rollout(ctx);
+      const lock = path.join(ctx.home, '.codex', 'thread-writer-locks', `${THREAD}.lock`);
+      const ready = path.join(ctx.root, 'locked');
+      const holder = spawn('bash', ['-c', 'exec 9>"$0"; flock 9; : >"$1"; sleep 30', lock, ready], { stdio: 'ignore' });
+      try {
+        for (let i = 0; i < 50 && !fs.existsSync(ready); i++) await new Promise((resolve) => setTimeout(resolve, 100));
+        const r = run(ctx, ['--move-thread', THREAD]);
+        expect(r.status).toBe(5);
+        expect(r.stderr).toContain(`still holds thread ${THREAD} open`);
+        expect(limited(ctx, '.codex')).toBe(false);
+      } finally {
+        holder.kill('SIGKILL');
+        await new Promise((resolve) => holder.on('exit', resolve));
+      }
+      expect(run(ctx, ['--move-thread', THREAD]).status).toBe(0);
+    },
+  );
+
+  it.each([
+    ['the host secondary, which shares the store', true, ['.codex-host-secondary']],
+    ['~/.codex, when no other account shares the store', false, ['']],
+  ])('reopens a conversation through the shim, after ~/.codex was marked limited, on %s', (_label, shared, homes) => {
+    const ctx = shared ? host() : setup(['.codex', '.codex-secondary']);
+    rollout(ctx, `${JSON.stringify({ type: 'session_meta', payload: { id: THREAD, cwd: ctx.root } })}\n`);
+    run(ctx, ['--mark-limited', path.join(ctx.home, '.codex')]);
+    const r = run(ctx, ['resume', THREAD], { viaShim: true });
+    expect(r.calls.map((c) => c.home)).toEqual(homes);
+  });
+
+  it("starts a new session on ~/.codex's store when another account shares it, even past a free account elsewhere", () => {
+    const ctx = host();
+    fs.mkdirSync(path.join(ctx.home, '.codex-fallback-1'));
+    fs.writeFileSync(path.join(ctx.home, '.codex-fallback-1', 'auth.json'), '{"other": true}');
+    run(ctx, ['--mark-limited', path.join(ctx.home, '.codex')]);
+    run(ctx, ['--mark-limited', path.join(ctx.home, '.codex-host-secondary')]);
+    expect(run(ctx, [], { viaShim: true }).calls.map((c) => c.home)).toEqual(['']);
+  });
+
+  it.each([['--last'], ['--all']])(
+    'keeps resume %s, which picks among the current account’s own conversations, on ~/.codex',
+    (flag) => {
+      const ctx = host();
+      run(ctx, ['--mark-limited', path.join(ctx.home, '.codex')]);
+      expect(run(ctx, ['resume', flag], { viaShim: true }).calls.map((c) => c.home)).toEqual(['']);
+    },
+  );
+
+  it('reruns a limited host exec on the host secondary, never on the same account under ~/.codex-secondary', () => {
+    const ctx = host();
+    expect(run(ctx, ['review this'], { limited: ['.codex'] }).calls.map((c) => c.home)).toEqual([
+      '.codex',
+      '.codex-host-secondary',
+    ]);
+    const back = run(host(), ['review this'], {
+      codexHome: '.codex-host-secondary',
+      limited: ['.codex-host-secondary'],
+    });
+    expect(back.calls.map((c) => c.home)).toEqual(['.codex-host-secondary', '.codex']);
+  });
+
+  it('codex-move refuses --last, which would open some other conversation', () => {
+    const ctx = host();
+    rollout(ctx);
+    const r = run(ctx, [THREAD, '--last'], { entry: 'codex-move', viaShim: true });
+    expect(r.status).toBe(2);
+    expect(r.calls).toEqual([]);
+    expect(limited(ctx, '.codex')).toBe(false);
+  });
+
+  it('--wait-released returns silently when the thread has no writer', () => {
+    const ctx = host();
+    rollout(ctx);
+    const r = run(ctx, ['--wait-released', THREAD]);
+    expect(r).toMatchObject({ status: 0, stdout: '', stderr: '', calls: [], appServers: [] });
+    expect(limited(ctx, '.codex')).toBe(false);
+  });
+
+  it.skipIf(!fs.existsSync('/proc/locks'))(
+    '--wait-released exits 4 when a writer holds the lock but the rollout is missing',
+    async () => {
+      const ctx = host();
+      const held = await holdThread(ctx);
+      try {
+        const r = run(ctx, ['--wait-released', THREAD], { extraEnv: { CODEX_MOVE_WAIT_SECONDS: '1' } });
+        expect(r.status, r.stderr).toBe(4);
+        expect(r.stderr).toContain(`holds a rollout of thread ${THREAD}`);
+        expect(r.stderr).not.toContain('waiting for Codex to release thread');
+      } finally {
+        await held.release();
+      }
+    },
+  );
+
+  it('codex-move judges hooks under the options the resume gets, and refuses a move they would leave unguarded', () => {
+    const ctx = host();
+    rollout(ctx);
+    const guard = [
+      {
+        source: 'user',
+        key: `${path.join(ctx.home, '.codex', 'hooks.json')}:pre_tool_use:0:0`,
+        enabled: true,
+        trustStatus: 'trusted',
+        currentHash: 'sha256:g',
+      },
+    ];
+    fs.writeFileSync(path.join(ctx.home, '.codex', 'hooks-list.enabled.json'), JSON.stringify(guard));
+    const r = run(ctx, [THREAD, '-c', 'features.hooks=true'], { entry: 'codex-move', viaShim: true });
+    expect(r.status).toBe(3);
+    expect(r.calls).toEqual([]);
+  });
+
+  const claimsDir = (ctx: ReturnType<typeof setup>) => path.join(ctx.home, '.claude', 'anderton');
+  /** agent-anderton names a project's claim by the git blob hash of its root. */
+  const projectKey = (root: string) =>
+    createHash('sha1')
+      .update(`blob ${Buffer.byteLength(root)}\0${root}`)
+      .digest('hex');
+  const checkout = (ctx: ReturnType<typeof setup>) => {
+    const repo = fs.realpathSync(fs.mkdtempSync(path.join(ctx.root, 'repo-')));
+    const init = spawnSync('bash', ['-c', 'git init -q "$0"', repo], {
+      env: { PATH: '/usr/bin:/bin', HOME: ctx.home },
+    });
+    expect(init.status).toBe(0);
+    return repo;
+  };
+  const andertonClaim = (ctx: ReturnType<typeof setup>, claim: Record<string, unknown>, name?: string) => {
+    fs.mkdirSync(claimsDir(ctx), { recursive: true });
+    const file = path.join(claimsDir(ctx), name ?? `${projectKey(String(claim.root))}.json`);
+    fs.writeFileSync(file, JSON.stringify(claim));
+    return file;
+  };
+  const installAnderton = (ctx: ReturnType<typeof setup>, body: string, extraRecords: string[] = []) => {
+    const install = path.join(ctx.root, 'plugin');
+    const scripts = path.join(install, 'skills', 'anderton', 'scripts');
+    fs.mkdirSync(scripts, { recursive: true });
+    fs.writeFileSync(path.join(scripts, 'codex-anderton.sh'), `#!/usr/bin/env bash\n${body}\n`, { mode: 0o755 });
+    fs.mkdirSync(path.join(ctx.home, '.claude', 'plugins'), { recursive: true });
+    fs.writeFileSync(
+      path.join(ctx.home, '.claude', 'plugins', 'installed_plugins.json'),
+      JSON.stringify({
+        plugins: {
+          'agent-anderton@agent-anderton': [...extraRecords, install].map((installPath) => ({ installPath })),
+        },
+      }),
+    );
+  };
+  const launcherLog = (ctx: ReturnType<typeof setup>) => path.join(ctx.root, 'launcher.log');
+  const moveHandler = (ctx: ReturnType<typeof setup>) =>
+    `if [ "\${1:-}" = --move ]; then :; fi\nprintf '%s\\n' "$PWD" "$*" "\${CLAUDE_CODE_SESSION_ID-unset}" "\${CLAUDE_PID-unset}" > ${JSON.stringify(launcherLog(ctx))}`;
+  const refusedBeforeRotation = (ctx: ReturnType<typeof setup>, r: ReturnType<typeof run>) => {
+    expect(r.status).toBe(2);
+    expect(fs.existsSync(launcherLog(ctx))).toBe(false);
+    expect(r.calls).toEqual([]);
+    expect(limited(ctx, '.codex')).toBe(false);
+  };
+
+  it.skipIf(!fs.existsSync('/proc/locks')).each(['wait helper', 'plain thread', 'Anderton'])(
+    '%s waits for a writer to release, or refuses before moving if it stays open',
+    async (entry) => {
+      const ctx = host();
+      rollout(ctx);
+      const anderton = entry === 'Anderton';
+      const lockHome = anderton ? '.codex-host-secondary' : '.codex';
+      if (anderton) {
+        const repo = checkout(ctx);
+        andertonClaim(ctx, {
+          provider: 'codex',
+          sessionId: THREAD,
+          codexHome: path.join(ctx.home, lockHome),
+          root: repo,
+        });
+        installAnderton(ctx, moveHandler(ctx));
+      }
+      const invoke = (seconds: string) => {
+        const extraEnv = { CODEX_MOVE_WAIT_SECONDS: seconds };
+        return entry === 'wait helper'
+          ? run(ctx, ['--wait-released', THREAD], { extraEnv })
+          : run(ctx, [THREAD], { entry: 'codex-move', viaShim: true, extraEnv });
+      };
+      const held = await holdThread(ctx, lockHome);
+      try {
+        const timedOut = invoke('1');
+        expect(timedOut).toMatchObject({ status: 5, stdout: '', calls: [], appServers: [] });
+        expect(timedOut.stderr).toContain(`still holds thread ${THREAD} open (its writer lock)`);
+        expect(timedOut.stderr).toContain('still open after 1 s: is a Codex window still showing it?');
+        expect(fs.existsSync(launcherLog(ctx))).toBe(false);
+        expect(limited(ctx, '.codex')).toBe(false);
+
+        fs.writeFileSync(
+          path.join(ctx.bin, 'sleep'),
+          `#!/usr/bin/env bash\nkill -KILL ${held.pid}\nexec /usr/bin/sleep "$@"\n`,
+          { mode: 0o755 },
+        );
+        const released = invoke('5');
+        expect(released.status, released.stderr).toBe(0);
+        expect(released.stderr.match(/waiting for Codex to release thread/g)).toHaveLength(1);
+        if (anderton) {
+          expect(fs.readFileSync(launcherLog(ctx), 'utf8')).toContain(`\n--move ${THREAD}\n`);
+        } else if (entry === 'plain thread') {
+          expect(released.calls).toEqual([{ home: '.codex-host-secondary', argv: `resume ${THREAD}`, stdin: '' }]);
+        } else {
+          expect(released).toMatchObject({ stdout: '', calls: [], appServers: [] });
+          expect(limited(ctx, '.codex')).toBe(false);
+        }
+      } finally {
+        await held.release();
+      }
+    },
+  );
+
+  it("codex-move hands a Codex Anderton's thread to the installed agent-anderton's --move, from the claim's checkout", () => {
+    const ctx = host();
+    rollout(ctx);
+    const repo = checkout(ctx);
+    andertonClaim(ctx, { provider: 'codex', sessionId: THREAD, codexHome: path.join(ctx.home, '.codex'), root: repo });
+    installAnderton(ctx, moveHandler(ctx));
+    const r = run(ctx, [THREAD, '-c', 'k=v'], {
+      entry: 'codex-move',
+      viaShim: true,
+      extraEnv: { CLAUDE_CODE_SESSION_ID: 'a-calling-claude-session', CLAUDE_PID: '1' },
+    });
+    expect(r.status).toBe(0);
+    expect(r.stderr).not.toContain('waiting for Codex to release thread');
+    expect(fs.readFileSync(launcherLog(ctx), 'utf8')).toBe(`${repo}\n--move ${THREAD} -c k=v\nunset\nunset\n`);
+    expect(r.calls).toEqual([]);
+    expect(limited(ctx, '.codex')).toBe(false);
+  });
+
+  it('codex-move hands over a scoped claim, whose file agent-anderton finds by its root', () => {
+    const ctx = host();
+    rollout(ctx);
+    const repo = checkout(ctx);
+    andertonClaim(
+      ctx,
+      { provider: 'codex', sessionId: THREAD, root: repo, scope: 'workgroup:acme/ops' },
+      'any-name.json',
+    );
+    installAnderton(ctx, moveHandler(ctx));
+    const r = run(ctx, [THREAD], { entry: 'codex-move', viaShim: true });
+    expect(r.status).toBe(0);
+    expect(fs.readFileSync(launcherLog(ctx), 'utf8')).toBe(`${repo}\n--move ${THREAD}\nunset\nunset\n`);
+  });
+
+  it.each([
+    ['has no --move', 'exec codex "$@"', 'no installed agent-anderton can move one'],
+    ['names --move only in a comment', 'NOTE_ONLY', 'no installed agent-anderton can move one'],
+  ])('codex-move refuses, moving nothing, a Codex Anderton whose installed launcher %s', (_label, body, message) => {
+    const ctx = host();
+    rollout(ctx);
+    andertonClaim(ctx, { provider: 'codex', sessionId: THREAD, root: checkout(ctx) });
+    installAnderton(
+      ctx,
+      body === 'NOTE_ONLY'
+        ? `# a later version: if [ "\${1:-}" = --move ]; then\nprintf '%s\\n' "$*" > ${JSON.stringify(launcherLog(ctx))}`
+        : body,
+    );
+    const r = run(ctx, [THREAD], { entry: 'codex-move', viaShim: true });
+    refusedBeforeRotation(ctx, r);
+    expect(r.stderr).toContain(message);
+  });
+
+  it('codex-move finds the launcher through the installed plugin records, past a stale one', () => {
+    const ctx = host();
+    rollout(ctx);
+    const repo = checkout(ctx);
+    andertonClaim(ctx, { provider: 'codex', sessionId: THREAD, root: repo });
+    installAnderton(ctx, moveHandler(ctx), [path.join(ctx.root, 'gone')]);
+    const r = run(ctx, [THREAD], { entry: 'codex-move', viaShim: true });
+    expect(r.status).toBe(0);
+    expect(fs.readFileSync(launcherLog(ctx), 'utf8')).toBe(`${repo}\n--move ${THREAD}\nunset\nunset\n`);
+    expect(r.calls).toEqual([]);
+  });
+
+  it('codex-move refuses, moving nothing, when the plugin records hold more than one agent-anderton launcher', () => {
+    const ctx = host();
+    rollout(ctx);
+    andertonClaim(ctx, { provider: 'codex', sessionId: THREAD, root: checkout(ctx) });
+    const other = path.join(ctx.root, 'other-plugin');
+    const otherScripts = path.join(other, 'skills', 'anderton', 'scripts');
+    fs.mkdirSync(otherScripts, { recursive: true });
+    fs.writeFileSync(path.join(otherScripts, 'codex-anderton.sh'), `#!/usr/bin/env bash\n${moveHandler(ctx)}\n`, {
+      mode: 0o755,
+    });
+    installAnderton(ctx, moveHandler(ctx), [other]);
+    const r = run(ctx, [THREAD], { entry: 'codex-move', viaShim: true });
+    refusedBeforeRotation(ctx, r);
+    expect(r.stderr).toContain('2 agent-anderton install records');
+    expect(r.stderr).toContain(other);
+  });
+
+  it('codex-move refuses, moving nothing and naming both, a thread two Codex claims hold', () => {
+    const ctx = host();
+    rollout(ctx);
+    const first = andertonClaim(ctx, { provider: 'codex', sessionId: THREAD, root: checkout(ctx) });
+    const second = andertonClaim(
+      ctx,
+      { provider: 'codex', sessionId: THREAD, root: checkout(ctx), scope: 'x' },
+      'second.json',
+    );
+    installAnderton(ctx, moveHandler(ctx));
+    const r = run(ctx, [THREAD], { entry: 'codex-move', viaShim: true });
+    refusedBeforeRotation(ctx, r);
+    expect(r.stderr).toContain(first);
+    expect(r.stderr).toContain(second);
+  });
+
+  it('codex-move refuses, moving nothing and naming it, a claim file it cannot parse', () => {
+    const ctx = host();
+    rollout(ctx);
+    fs.mkdirSync(claimsDir(ctx), { recursive: true });
+    const broken = path.join(claimsDir(ctx), 'broken.json');
+    fs.writeFileSync(broken, `{"provider":"codex","sessionId":"${THREAD}",`);
+    installAnderton(ctx, moveHandler(ctx));
+    const r = run(ctx, [THREAD], { entry: 'codex-move', viaShim: true });
+    refusedBeforeRotation(ctx, r);
+    expect(r.stderr).toContain(broken);
+  });
+
+  it('codex-move moves a plain thread past an unparseable claim that does not name it, saying so', () => {
+    const ctx = host();
+    rollout(ctx);
+    fs.mkdirSync(claimsDir(ctx), { recursive: true });
+    const broken = path.join(claimsDir(ctx), 'broken.json');
+    fs.writeFileSync(broken, '{"provider":"codex","sessionId":"another-thread",');
+    const r = run(ctx, [THREAD], { entry: 'codex-move', viaShim: true });
+    expect(r.status).toBe(0);
+    expect(r.calls).toEqual([{ home: '.codex-host-secondary', argv: `resume ${THREAD}`, stdin: '' }]);
+    expect(r.stderr).toContain(`skipping unparseable Anderton claim ${broken}`);
+  });
+
+  it.skipIf(process.getuid?.() === 0).each([
+    ['present', false],
+    ['absent', true],
+  ])('codex-move refuses, moving nothing and naming it, a claim file it cannot read, jq %s', (_label, withoutJq) => {
+    const ctx = host();
+    rollout(ctx);
+    const unreadable = andertonClaim(ctx, { provider: 'claude', sessionId: 'another-session', root: checkout(ctx) });
+    fs.chmodSync(unreadable, 0o000);
+    const r = run(ctx, [THREAD], {
+      entry: 'codex-move',
+      viaShim: true,
+      ...(withoutJq ? { extraEnv: { PATH: pathWithoutJq(ctx) } } : {}),
+    });
+    refusedBeforeRotation(ctx, r);
+    expect(r.stderr).toContain(`the Anderton claim ${unreadable} cannot be read`);
+  });
+
+  it('codex-move hands the launcher a relative CLAUDE_CONFIG_DIR made absolute before it enters the claim root', () => {
+    const ctx = host();
+    rollout(ctx);
+    const repo = checkout(ctx);
+    andertonClaim(ctx, { provider: 'codex', sessionId: THREAD, root: repo });
+    installAnderton(
+      ctx,
+      `if [ "\${1:-}" = --move ]; then :; fi\nprintf '%s\\n' "$PWD" "$CLAUDE_CONFIG_DIR" > ${JSON.stringify(launcherLog(ctx))}`,
+    );
+    const r = run(ctx, [THREAD], {
+      entry: 'codex-move',
+      viaShim: true,
+      extraEnv: { CLAUDE_CONFIG_DIR: path.join('home', '.claude') },
+    });
+    expect(r.status).toBe(0);
+    expect(fs.readFileSync(launcherLog(ctx), 'utf8')).toBe(
+      `${repo}\n${path.join(fs.realpathSync(ctx.root), 'home', '.claude')}\n`,
+    );
+  });
+
+  it.each([
+    ['a subdirectory of a checkout, not its root', true],
+    ['a checkout whose claim file is named for no root', false],
+  ])('codex-move refuses, moving nothing, a Codex claim whose root is %s', (_label, subdirectory) => {
+    const ctx = host();
+    rollout(ctx);
+    const repo = checkout(ctx);
+    const root = subdirectory ? path.join(repo, 'sub') : repo;
+    fs.mkdirSync(root, { recursive: true });
+    andertonClaim(ctx, { provider: 'codex', sessionId: THREAD, root }, subdirectory ? undefined : 'claim.json');
+    installAnderton(ctx, moveHandler(ctx));
+    const r = run(ctx, [THREAD], { entry: 'codex-move', viaShim: true });
+    refusedBeforeRotation(ctx, r);
+    expect(r.stderr).toContain('does not hold it');
+  });
+
+  it("codex-move moves a thread whose only claim is another provider's as any other", () => {
+    const ctx = host();
+    rollout(ctx);
+    andertonClaim(ctx, { provider: 'claude', sessionId: THREAD, root: checkout(ctx) });
+    const r = run(ctx, [THREAD], { entry: 'codex-move', viaShim: true });
+    expect(r.calls).toEqual([{ home: '.codex-host-secondary', argv: `resume ${THREAD}`, stdin: '' }]);
+  });
+
+  /** A PATH holding every tool the host has except jq. */
+  const pathWithoutJq = (ctx: ReturnType<typeof setup>) => {
+    const dir = path.join(ctx.root, 'no-jq');
+    fs.mkdirSync(dir);
+    for (const name of fs.readdirSync('/usr/bin')) {
+      if (name !== 'jq') fs.symlinkSync(path.join('/usr/bin', name), path.join(dir, name));
+    }
+    return [SHIM_DIR, ctx.bin, dir].join(':');
+  };
+
+  it('codex-move without jq moves a thread no claim names, past an unrelated claim, exactly as before', () => {
+    const ctx = host();
+    rollout(ctx);
+    andertonClaim(ctx, { provider: 'claude', sessionId: 'another-session', root: checkout(ctx) });
+    const r = run(ctx, [THREAD], { entry: 'codex-move', viaShim: true, extraEnv: { PATH: pathWithoutJq(ctx) } });
+    expect(r.status).toBe(0);
+    expect(r.calls).toEqual([{ home: '.codex-host-secondary', argv: `resume ${THREAD}`, stdin: '' }]);
+  });
+
+  it('codex-move without jq refuses, moving nothing, a thread a claim file names', () => {
+    const ctx = host();
+    rollout(ctx);
+    andertonClaim(ctx, { provider: 'codex', sessionId: THREAD, root: checkout(ctx) });
+    const r = run(ctx, [THREAD], { entry: 'codex-move', viaShim: true, extraEnv: { PATH: pathWithoutJq(ctx) } });
+    refusedBeforeRotation(ctx, r);
+    expect(r.stderr).toContain('jq is not on PATH');
+  });
+
+  it('codex-move resumes the thread under the account it moved to', () => {
+    const ctx = host();
+    rollout(ctx);
+    const r = run(ctx, [THREAD], { entry: 'codex-move', viaShim: true });
+    expect(r.status).toBe(0);
+    expect(r.stderr).not.toContain('waiting for Codex to release thread');
+    expect(r.calls).toEqual([{ home: '.codex-host-secondary', argv: `resume ${THREAD}`, stdin: '' }]);
+  });
+
+  it('--is-limited answers from the mark alone: limited until the mark expires', () => {
+    const ctx = setup(['.codex', '.codex-secondary']);
+    expect(run(ctx, ['--is-limited'], { entry: 'codex-accounts', viaShim: true }).status).toBe(1);
+    run(ctx, ['--mark-limited', path.join(ctx.home, '.codex')]);
+    expect(run(ctx, ['--is-limited'], { entry: 'codex-accounts', viaShim: true }).status).toBe(0);
+    const marks = path.join(ctx.home, '.local', 'state', 'codex-exec', 'exhausted');
+    const [mark] = fs.readdirSync(marks);
+    fs.writeFileSync(path.join(marks, mark), `${now() - 1}\n`);
+    const r = run(ctx, ['--is-limited'], { entry: 'codex-accounts', viaShim: true });
+    expect(r.status).toBe(1);
+    expect(r.calls).toEqual([]);
+  });
+
+  it('codex-accounts runs only the account modes, and moves a thread as --move-thread does', () => {
+    const ctx = host();
+    rollout(ctx);
+    expect(run(ctx, ['review this'], { entry: 'codex-accounts', viaShim: true }).status).toBe(2);
+    const r = run(ctx, ['--move-thread', THREAD], { entry: 'codex-accounts', viaShim: true });
+    expect(r.status).toBe(0);
+    expect(r.stdout).toBe(`${path.join(ctx.home, '.codex-host-secondary')}\n`);
+    expect(r.calls).toEqual([]);
+  });
+
+  it.each([
+    [[], true, '.codex-host-secondary'],
+    [['--yolo'], true, '.codex-host-secondary'],
+    [[], false, ''],
+    [['fix the bug'], true, ''],
+    [['--remote', 'unix://'], true, ''],
+    [['-c', 'k=v', 'logout'], true, ''],
+    [['--cd', '/elsewhere'], true, ''],
+  ])(
+    "starts the interactive command line %j (host secondary present: %j) on %j after ~/.codex was marked limited, never on the containers' ~/.codex-secondary",
+    (args, shared, home) => {
+      const ctx = shared ? host() : setup(['.codex', '.codex-secondary']);
+      run(ctx, ['--mark-limited', path.join(ctx.home, '.codex')]);
+      const r = run(ctx, args, { viaShim: true });
+      expect(r.calls.map((c) => c.home)).toEqual([home]);
+    },
+  );
 });

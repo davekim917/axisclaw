@@ -1,8 +1,44 @@
 # Migration: the Codex default model
 
-## Current: GPT-6.1 Sol at `high` (2026-09-29)
+## Current: GPT-6.2 Sol and Astra (2026-11-18)
 
-This section is the current migration. Effort does not move, and Luna, Astra and Terra do not move.
+**What moves.** The unpinned Codex default and the `sol` family move from `gpt-6.1-sol` to `gpt-6.2-sol`. The `astra` family moves from `gpt-6-astra` to `gpt-6.2-astra`. This includes Codex fallbacks with no model and any task, wiring, group or sticky stored as the family word. Explicit model ids and version aliases keep their selected model. New version aliases `gpt6.2-sol` and `gpt6.2-astra` select the new ids explicitly. Default effort stays `high`; Luna and Terra stay on their existing targets.
+
+**Detect.** Before deployment, inspect `groups/*/container.json` for `model`, legacy `defaultModel`, `providerConfig.model`, `providerFallback.model` and `imageTag`. Read wiring pins with:
+
+```bash
+pnpm exec tsx scripts/q.ts data/v2.db "select id, agent_group_id, default_model from messaging_group_agents where lower(default_model) in ('sol','astra','gpt-6.1-sol','gpt-6-astra')"
+ncl tasks list --all --json
+docker ps --format '{{.Names}} {{.Image}} {{.Label "nanoclaw-session"}}'
+```
+
+Repeat the task inventory after in-flight fires finish: pending and paused series alone do not describe a currently processing fire. Inspect session `sticky_model` values with the sweep in History: 2026-09-22 below; do not clear or rewrite them as part of a default bump. A pure scheduled-task fire ignores session stickies.
+
+Check `CODEX_MODEL` in both the service environment and `.env`: it overrides the unpinned install default. For Codex, session model precedence is sticky, wiring, group `model`, legacy `defaultModel`, `providerConfig.model`, host `CODEX_MODEL`, then the install default.
+
+**Why and compatibility.** The operator selected the [GPT-6.2 release](https://learn.chatgpt.com/docs/whats-new/gpt-62-astra-sol). The [official model reference](https://learn.chatgpt.com/docs/models) names `gpt-6.2-sol` and `gpt-6.2-astra` for Codex. Read the current image CLI pin from `versions.json`. The compatibility table uses the validated `0.170.0` release as a conservative floor. Check both models under the fleet's ChatGPT auth in the rebuilt image before activation. The real-CLI live-path test separately checks streamed turns and saved-thread resume against a local API fixture.
+
+**Fix: keep an older model on a path.** Set an explicit id before deployment:
+
+```bash
+ncl groups config update --id <group-id> --model gpt-6.1-sol
+ncl wirings update <wiring-id> --default-model gpt-6-astra
+ncl tasks update --id <series-id> --group <group-id> --model gpt-6.1-sol
+```
+
+For a fallback or a legacy/provider-config pin, edit that field in the authoritative `container.json`. These commands illustrate preserving each old model; choose the id appropriate to the path. Existing explicit pins need no edits.
+
+**Deploy.** Update the host CLI with `codex update`, rebuild the install's base image with `./container/build.sh`, then rebuild every `imageTag` override from that base before restarting the host. Package images use `buildAgentGroupImage`; other custom tags use their own build process. `ncl groups restart --rebuild` also stops that group's containers, so obtain operator approval before using it on live work. A rebuild alone changes future spawns only.
+
+Restart the host only with operator approval. The new host sends the updated family map and captures the new runner source; running containers are adopted and keep their old CLI, runner and alias map. Let them finish naturally, or recycle them with `ncl groups restart --id <group-id>` after obtaining approval. Do not repin tasks or session stickies to the new models while their sessions still use an unverified older image.
+
+**Verify.** Compare `codex --version` on the host and in each rebuilt base/custom image with `versions.json`. Run the real CLI transport test in the candidate image. Probe both `gpt-6.2-sol` and `gpt-6.2-astra` with ChatGPT auth, then confirm a fresh container receives the new `NANOCLAW_CODEX_MODEL_ALIASES` map. Check `turn_usage` after activation for actual `gpt-6.2-sol` or `gpt-6.2-astra` turns; an image version or alias-map check alone does not prove natural adoption. List live containers again immediately before reporting, because sessions can roll over during verification.
+
+**Rollback.** Restore `DEFAULT_CODEX_MODEL` and `CODEX_FAMILY_DEFAULTS.sol` to `gpt-6.1-sol` and `CODEX_FAMILY_DEFAULTS.astra` to `gpt-6-astra`, deploy, and let sessions roll over or recycle with approval. CLI `0.170.0` can remain. Explicit GPT-6.2 pins do not roll back with the defaults: restore those separately before rolling back to an image that has not been checked with GPT-6.2. The standalone host install retains earlier versions under `~/.codex/packages/standalone/releases/`.
+
+## History: 2026-09-29 — GPT-6.1 Sol at `high`
+
+This section records the previous migration. Effort did not move, and Luna, Astra and Terra did not move.
 
 **What moves.** `DEFAULT_CODEX_MODEL` (`container/agent-runner/src/providers/codex.ts`) is `gpt-6.1-sol`, replacing `gpt-6-sol`, and the `sol` family alias (`CODEX_FAMILY_DEFAULTS`, `src/flag-parser.ts`) names it too, so the unpinned default and a `sol` pin run the same model (`setup/lib/codex-model-min-cli.test.ts` fails when they differ). New pinned alias: `gpt6.1-sol`; `gpt6-sol` still pins `gpt-6-sol`. `DEFAULT_CODEX_EFFORT` stays `high`: OpenAI's own API default for this model is `medium`, and the fleet's `high` is operator policy.
 

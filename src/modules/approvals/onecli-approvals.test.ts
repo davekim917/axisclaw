@@ -37,7 +37,7 @@ vi.mock('@onecli-sh/sdk', () => ({
   },
 }));
 
-const dm = vi.hoisted(() => ({ ensure: vi.fn() }));
+const dm = vi.hoisted(() => ({ ensure: vi.fn(), channelType: vi.fn() }));
 
 // Only the platform call is stubbed, and at the leaf: `ensureUserDm` is what
 // would otherwise open a real DM. Both `pickApprover` and `pickApprovalDelivery`
@@ -52,6 +52,8 @@ const dm = vi.hoisted(() => ({ ensure: vi.fn() }));
 vi.mock('../permissions/user-dm.js', async (importOriginal) => ({
   ...(await importOriginal<typeof import('../permissions/user-dm.js')>()),
   ensureUserDm: dm.ensure,
+  // Stubbed for the same reason: the real one would read users from the first test's database.
+  resolveUserChannelType: dm.channelType,
 }));
 
 vi.mock('../../container-runner.js', async (importOriginal) => ({
@@ -161,6 +163,8 @@ beforeEach(() => {
   sdk.stop.mockClear();
   dm.ensure.mockReset();
   dm.ensure.mockImplementation(async (userId: string) => (userId === ADMIN ? DM : null));
+  dm.channelType.mockReset();
+  dm.channelType.mockImplementation(async (userId: string) => userId.slice(0, userId.indexOf(':')));
 });
 
 afterEach(() => {
@@ -226,7 +230,8 @@ describe('OneCLI approvals survive a host restart', () => {
     const resolved = cardCalls(adapter2).filter((c) => c.operation === 'edit');
     expect(resolved).toHaveLength(1);
     expect(resolved[0].messageId).toBe('slack-msg-1');
-    expect(await second.sessions.getPendingApproval(approvalId)).toBeUndefined();
+    // Kept as the delivered decision until its TTL and a margin pass, for a repeat of the same request.
+    expect((await second.sessions.getPendingApproval(approvalId))?.status).toBe('delivered');
   });
 
   it('keeps the cross-tenant approver check after the restart, with the in-memory set gone', async () => {
@@ -440,7 +445,8 @@ describe('decisions made before the gateway redelivers', () => {
     const redelivered = sdk.callbacks[0](gatewayRequest('req-uuid-held', inFuture));
     await expect(redelivered).resolves.toBe('approve');
     expect(cardCalls(adapter).filter((c) => c.type === 'ask_question')).toHaveLength(0);
-    expect(await second.sessions.getPendingApproval('oa-held')).toBeUndefined();
+    // Kept as the delivered decision until its TTL and a margin pass, for a repeat of the same request.
+    expect((await second.sessions.getPendingApproval('oa-held'))?.status).toBe('delivered');
   });
 
   it('carries a held rejection through to the redelivered request', async () => {
@@ -537,5 +543,420 @@ describe('approver-set authorization', () => {
     // approver set that still resolves, with a warning — fork behavior kept.
     expect(await first.approvals.resolveOneCLIApproval(approvalId, 'approve', '')).toBe(true);
     await expect(held).resolves.toBe('approve');
+  });
+});
+
+describe('a OneCLI card reaches every approver', () => {
+  const OWNER = 'slack:U-OWNER';
+  const OWNER_DM: MessagingGroup = { ...DM, id: 'mg-dm-owner', platform_id: 'D-OWNER' };
+
+  it("copies the card to the owner as well as the group admin, and the owner's answer closes both", async () => {
+    const booted = await boot(true);
+    const users = await import('../permissions/db/users.js');
+    const roles = await import('../permissions/db/user-roles.js');
+    await users.upsertUser({ id: OWNER, kind: 'human', display_name: 'Owner', created_at: '2026-09-01T00:00:00.000Z' });
+    await roles.grantRole({
+      user_id: OWNER,
+      role: 'owner',
+      agent_group_id: null,
+      granted_by: null,
+      granted_at: '2026-09-01T00:00:00.000Z',
+    });
+    dm.ensure.mockImplementation(async (userId: string) =>
+      userId === ADMIN ? DM : userId === OWNER ? OWNER_DM : null,
+    );
+    (await import('../../channels/slack-mentions.js')).registerSlackBot('slack', {
+      userId: 'U-BOT',
+      username: 'bot',
+      teamId: 'T-ACME',
+    });
+    const adapter = makeAdapter();
+    adapter.deliver.mockResolvedValueOnce('slack-msg-1').mockResolvedValueOnce('slack-msg-2');
+    (await import('../../delivery.js')).setDeliveryAdapter(adapter);
+    booted.approvals.startOneCLIApprovalHandler(adapter);
+    await settle();
+
+    const decided = sdk.callbacks[0](gatewayRequest('req-uuid-fanout', new Date(Date.now() + 300_000).toISOString()));
+    const [row] = await vi.waitFor(async () => {
+      const rows = await booted.sessions.getPendingApprovalsByAction('onecli_credential');
+      expect(JSON.parse(rows[0]?.card_copies ?? '[]')).toHaveLength(1);
+      return rows;
+    }, 10_000);
+    expect(
+      adapter.deliver.mock.calls
+        .filter((c) => (JSON.parse(c[4] as string) as { type?: string }).type === 'ask_question')
+        .map((c) => c[1]),
+    ).toEqual(['D-ADMIN', 'D-OWNER']);
+
+    expect(await booted.approvals.resolveOneCLIApproval(row.approval_id, 'approve', OWNER)).toBe(true);
+    await expect(decided).resolves.toBe('approve');
+    expect(
+      adapter.deliver.mock.calls
+        .filter((c) => (JSON.parse(c[4] as string) as { operation?: string }).operation === 'edit')
+        .map((c) => [c[1], (JSON.parse(c[4] as string) as { messageId: string }).messageId]),
+    ).toEqual([
+      ['D-ADMIN', 'slack-msg-1'],
+      ['D-OWNER', 'slack-msg-2'],
+    ]);
+  });
+
+  it('hands the gateway its decision before any card edit finishes', async () => {
+    const booted = await boot(true);
+    const users = await import('../permissions/db/users.js');
+    const roles = await import('../permissions/db/user-roles.js');
+    await users.upsertUser({ id: OWNER, kind: 'human', display_name: 'Owner', created_at: '2026-09-01T00:00:00.000Z' });
+    await roles.grantRole({
+      user_id: OWNER,
+      role: 'owner',
+      agent_group_id: null,
+      granted_by: null,
+      granted_at: '2026-09-01T00:00:00.000Z',
+    });
+    dm.ensure.mockImplementation(async (userId: string) =>
+      userId === ADMIN ? DM : userId === OWNER ? OWNER_DM : null,
+    );
+    (await import('../../channels/slack-mentions.js')).registerSlackBot('slack', {
+      userId: 'U-BOT',
+      username: 'bot',
+      teamId: 'T-ACME',
+    });
+    let releaseEdits!: () => void;
+    const editsHeld = new Promise<void>((resolve) => (releaseEdits = resolve));
+    const deliver = vi.fn<(...args: unknown[]) => Promise<string>>(async (...args) => {
+      if ((JSON.parse(args[4] as string) as { operation?: string }).operation === 'edit') await editsHeld;
+      return 'slack-msg-x';
+    });
+    const adapter = { deliver } as unknown as ChannelDeliveryAdapter;
+    (await import('../../delivery.js')).setDeliveryAdapter(adapter);
+    booted.approvals.startOneCLIApprovalHandler(adapter);
+    await settle();
+
+    const decided = sdk.callbacks[0](gatewayRequest('req-uuid-slow', new Date(Date.now() + 300_000).toISOString()));
+    const [row] = await vi.waitFor(async () => {
+      const rows = await booted.sessions.getPendingApprovalsByAction('onecli_credential');
+      expect(JSON.parse(rows[0]?.card_copies ?? '[]')).toHaveLength(1);
+      return rows;
+    }, 10_000);
+
+    const resolving = booted.approvals.resolveOneCLIApproval(row.approval_id, 'approve', OWNER);
+    const first = await Promise.race([
+      decided,
+      new Promise((resolve) => setTimeout(() => resolve('still waiting'), 1000)),
+    ]);
+    releaseEdits();
+    await resolving;
+
+    expect(first).toBe('approve');
+  });
+
+  it('never relabels a delivered approval as lost, when the sweep runs while the card edits are still going', async () => {
+    const booted = await boot(true);
+    let releaseEdits!: () => void;
+    const editsHeld = new Promise<void>((resolve) => (releaseEdits = resolve));
+    const texts: string[] = [];
+    const deliver = vi.fn<(...args: unknown[]) => Promise<string>>(async (...args) => {
+      const content = JSON.parse(args[4] as string) as { operation?: string; text?: string };
+      if (content.operation === 'edit') {
+        texts.push(content.text ?? '');
+        await editsHeld;
+      }
+      return 'slack-msg-1';
+    });
+    const adapter = { deliver } as unknown as ChannelDeliveryAdapter;
+    (await import('../../delivery.js')).setDeliveryAdapter(adapter);
+    booted.approvals.startOneCLIApprovalHandler(adapter);
+    await settle();
+
+    const decided = sdk.callbacks[0](gatewayRequest('req-uuid-late', new Date(Date.now() + 300_000).toISOString()));
+    const [row] = await vi.waitFor(async () => {
+      const rows = await booted.sessions.getPendingApprovalsByAction('onecli_credential');
+      expect(rows).toHaveLength(1);
+      return rows;
+    });
+    const resolving = booted.approvals.resolveOneCLIApproval(row.approval_id, 'approve', ADMIN);
+    await expect(decided).resolves.toBe('approve');
+    // The decision is out and the card edit is still held: let the request's time run out, then sweep.
+    await (await import('../../db/connection.js'))
+      .getDb()
+      .run(
+        'UPDATE pending_approvals SET expires_at = ? WHERE approval_id = ?',
+        '2000-01-01T00:00:00.000Z',
+        row.approval_id,
+      );
+    await booted.approvals.expireOverdueApprovals();
+    releaseEdits();
+    await resolving;
+
+    expect(texts.filter((t) => t.includes('ended when the host restarted'))).toEqual([]);
+  });
+
+  it('answers a repeat of a request whose decision was already handed over with that decision, and posts no new card', async () => {
+    const booted = await boot(true);
+    const adapter = makeAdapter();
+    (await import('../../delivery.js')).setDeliveryAdapter(adapter);
+    booted.approvals.startOneCLIApprovalHandler(adapter);
+    await settle();
+    const request = gatewayRequest('req-uuid-repoll', new Date(Date.now() + 300_000).toISOString());
+
+    const first = sdk.callbacks[0](request);
+    const [row] = await vi.waitFor(async () => {
+      const rows = await booted.sessions.getPendingApprovalsByAction('onecli_credential');
+      expect(rows).toHaveLength(1);
+      return rows;
+    });
+    await booted.approvals.resolveOneCLIApproval(row.approval_id, 'approve', ADMIN);
+    await expect(first).resolves.toBe('approve');
+    const cardsBefore = cardCalls(adapter).filter((c) => c.type === 'ask_question').length;
+
+    // The SDK's submit failed, so the gateway hands the same request over again.
+    await expect(sdk.callbacks[0](request)).resolves.toBe('approve');
+
+    expect(cardCalls(adapter).filter((c) => c.type === 'ask_question')).toHaveLength(cardsBefore);
+  });
+
+  it('never relabels a row the sweep read as held when it was handed over before the sweep reached it', async () => {
+    const booted = await boot(true);
+    let releaseFirstEdit!: () => void;
+    const firstEditHeld = new Promise<void>((resolve) => (releaseFirstEdit = resolve));
+    const edits: Array<{ messageId: string; text: string }> = [];
+    const deliver = vi.fn<(...args: unknown[]) => Promise<string>>(async (...args) => {
+      const content = JSON.parse(args[4] as string) as { operation?: string; messageId?: string; text?: string };
+      if (content.operation === 'edit') {
+        edits.push({ messageId: content.messageId ?? '', text: content.text ?? '' });
+        if (content.messageId === 'msg-a') await firstEditHeld;
+      }
+      return 'msg-x';
+    });
+    const adapter = { deliver } as unknown as ChannelDeliveryAdapter;
+    (await import('../../delivery.js')).setDeliveryAdapter(adapter);
+    booted.approvals.startOneCLIApprovalHandler(adapter);
+    await settle();
+    const past = new Date(Date.now() - 60_000).toISOString();
+    for (const [id, requestId, messageId] of [
+      ['oa-held-a', 'req-held-a', 'msg-a'],
+      ['oa-held-b', 'req-held-b', 'msg-b'],
+    ]) {
+      await booted.sessions.createPendingApproval({
+        approval_id: id,
+        session_id: null,
+        request_id: requestId,
+        action: 'onecli_credential',
+        payload: JSON.stringify({}),
+        created_at: '2026-09-01T00:00:00.000Z',
+        agent_group_id: 'ag-1',
+        channel_type: 'slack',
+        platform_id: 'D-ADMIN',
+        instance: 'slack-acme',
+        platform_message_id: messageId,
+        expires_at: past,
+        status: 'approved',
+        title: 'Credentials Request',
+        question: '*Agent:* Acme',
+        options_json: '[]',
+      } as Partial<PendingApproval> as Parameters<typeof booted.sessions.createPendingApproval>[0]);
+    }
+
+    const sweeping = booted.approvals.expireOverdueApprovals();
+    await vi.waitFor(() => expect(edits.map((e) => e.messageId)).toContain('msg-a'));
+    await expect(sdk.callbacks[0](gatewayRequest('req-held-b', past))).resolves.toBe('approve');
+    releaseFirstEdit();
+    await sweeping;
+
+    expect(edits.filter((e) => e.messageId === 'msg-b')).toEqual([]);
+  });
+
+  it('drops a delivered decision once its TTL and the margin have passed, with no card edit', async () => {
+    const booted = await boot(true);
+    const adapter = makeAdapter();
+    booted.approvals.startOneCLIApprovalHandler(adapter);
+    await settle();
+    for (const [id, minutesAgo] of [
+      ['oa-spent', 6],
+      ['oa-recent', 1],
+    ] as const) {
+      await booted.sessions.createPendingApproval({
+        approval_id: id,
+        session_id: null,
+        request_id: `req-${id}`,
+        action: 'onecli_credential',
+        payload: JSON.stringify({ deliveredDecision: 'approve' }),
+        created_at: '2026-09-01T00:00:00.000Z',
+        agent_group_id: 'ag-1',
+        channel_type: 'slack',
+        platform_id: 'D-ADMIN',
+        instance: 'slack-acme',
+        platform_message_id: `msg-${id}`,
+        expires_at: new Date(Date.now() - minutesAgo * 60_000).toISOString(),
+        status: 'delivered',
+        title: 'Credentials Request',
+        question: '*Agent:* Acme',
+        options_json: '[]',
+      } as Partial<PendingApproval> as Parameters<typeof booted.sessions.createPendingApproval>[0]);
+    }
+
+    await booted.approvals.expireOverdueApprovals();
+
+    expect(await booted.sessions.getPendingApproval('oa-spent')).toBeUndefined();
+    expect((await booted.sessions.getPendingApproval('oa-recent'))?.status).toBe('delivered');
+    expect(cardCalls(adapter).filter((c) => c.operation === 'edit')).toEqual([]);
+  });
+});
+
+describe('derived OneCLI identities resolve to their originating agent group', () => {
+  const UUID_GROUP = 'ag-12345678-1234-4123-8123-1234567890ab';
+  const GROUPS = [
+    { id: 'acme', name: 'Acme Base', folder: 'acme-base', admin: 'slack:U-ACME', dmId: 'D-ACME' },
+    { id: 'acme-agy', name: 'Acme Agy', folder: 'acme-agy', admin: 'slack:U-ACME-AGY', dmId: 'D-ACME-AGY' },
+    { id: 'northstar', name: 'Northstar', folder: 'northstar', admin: 'slack:U-NORTHSTAR', dmId: 'D-NORTHSTAR' },
+    { id: UUID_GROUP, name: 'Uuid Group', folder: 'uuid-group', admin: 'slack:U-UUID', dmId: 'D-UUID' },
+  ] as const;
+
+  async function bootWithGroups(): Promise<{
+    booted: Boot;
+    adapter: ChannelDeliveryAdapter & { deliver: ReturnType<typeof vi.fn> };
+  }> {
+    const booted = await boot(true);
+    const agentGroups = await import('../../db/agent-groups.js');
+    const users = await import('../permissions/db/users.js');
+    const roles = await import('../permissions/db/user-roles.js');
+    for (const g of GROUPS) {
+      await agentGroups.createAgentGroup({
+        id: g.id,
+        name: g.name,
+        folder: g.folder,
+        agent_provider: null,
+        created_at: '2026-09-01T00:00:00.000Z',
+      });
+      await users.upsertUser({
+        id: g.admin,
+        kind: 'human',
+        display_name: g.admin,
+        created_at: '2026-09-01T00:00:00.000Z',
+      });
+      await roles.grantRole({
+        user_id: g.admin,
+        role: 'admin',
+        agent_group_id: g.id,
+        granted_by: g.admin,
+        granted_at: '2026-09-01T00:00:00.000Z',
+      });
+    }
+    const dmByAdmin = new Map<string, MessagingGroup>(
+      GROUPS.map((g) => [g.admin, { ...DM, id: `mg-${g.id}`, platform_id: g.dmId, instance: `slack-${g.id}` }]),
+    );
+    dm.ensure.mockImplementation(async (userId: string) => dmByAdmin.get(userId) ?? null);
+    const adapter = makeAdapter();
+    booted.approvals.startOneCLIApprovalHandler(adapter);
+    await settle();
+    return { booted, adapter };
+  }
+
+  it.each([
+    {
+      label: '<group>-noslack',
+      externalId: 'northstar-noslack',
+      agentName: 'Northstar (no Slack — non-owner-safe sessions)',
+      expectedGroupId: 'northstar',
+      expectedName: 'Northstar',
+      expectedAdmin: 'slack:U-NORTHSTAR',
+      otherAdmin: 'slack:U-ACME',
+      expectedDm: 'D-NORTHSTAR',
+    },
+    {
+      label: '<group>-preview',
+      externalId: 'northstar-preview',
+      agentName: 'Northstar (live preview backend)',
+      expectedGroupId: 'northstar',
+      expectedName: 'Northstar',
+      expectedAdmin: 'slack:U-NORTHSTAR',
+      otherAdmin: 'slack:U-ACME',
+      expectedDm: 'D-NORTHSTAR',
+    },
+    {
+      label: 'exact <group-ending-in-agy> when a group of the stem exists',
+      externalId: 'acme-agy',
+      agentName: 'Acme Agy',
+      expectedGroupId: 'acme-agy',
+      expectedName: 'Acme Agy',
+      expectedAdmin: 'slack:U-ACME-AGY',
+      otherAdmin: 'slack:U-ACME',
+      expectedDm: 'D-ACME-AGY',
+    },
+  ])(
+    'resolves $label to its originating group, populates agent_group_id, and routes only to its admins',
+    async ({ externalId, agentName, expectedGroupId, expectedName, expectedAdmin, otherAdmin, expectedDm }) => {
+      const { booted, adapter } = await bootWithGroups();
+      const inFuture = new Date(Date.now() + 300_000).toISOString();
+      const req = {
+        ...gatewayRequest(`req-${externalId}`, inFuture),
+        agent: { id: 'onecli-agent', name: agentName, externalId },
+      };
+
+      const decided = sdk.callbacks[0](req);
+      await settle();
+
+      const cards = adapter.deliver.mock.calls.filter(
+        (c) => (JSON.parse(c[4] as string) as { type?: string }).type === 'ask_question',
+      );
+      expect(cards).toHaveLength(1);
+      expect(cards[0][1]).toBe(expectedDm);
+      const question = (JSON.parse(cards[0][4] as string) as { question: string }).question;
+      expect(question.split('\n')[0]).toBe(`*Agent:* ${expectedName}`);
+
+      const rows = await booted.sessions.getPendingApprovalsByAction('onecli_credential');
+      expect(rows).toHaveLength(1);
+      expect(rows[0].agent_group_id).toBe(expectedGroupId);
+
+      expect(await booted.approvals.resolveOneCLIApproval(rows[0].approval_id, 'approve', otherAdmin)).toBe(true);
+      expect((await booted.sessions.getPendingApproval(rows[0].approval_id))?.status).toBe('pending');
+
+      expect(await booted.approvals.resolveOneCLIApproval(rows[0].approval_id, 'approve', expectedAdmin)).toBe(true);
+      await expect(decided).resolves.toBe('approve');
+      booted.approvals.stopOneCLIApprovalHandler();
+    },
+  );
+
+  it('does not strip suffixes from reserved approved-run-* identities even if a matching group exists', async () => {
+    const { booted, adapter } = await bootWithGroups();
+    const agentGroups = await import('../../db/agent-groups.js');
+    const users = await import('../permissions/db/users.js');
+    const roles = await import('../permissions/db/user-roles.js');
+    await agentGroups.createAgentGroup({
+      id: 'approved-run-northstar',
+      name: 'Reserved Shadow',
+      folder: 'reserved-shadow',
+      agent_provider: null,
+      created_at: '2026-09-01T00:00:00.000Z',
+    });
+    await users.upsertUser({
+      id: 'slack:U-RESERVED',
+      kind: 'human',
+      display_name: 'Reserved Admin',
+      created_at: '2026-09-01T00:00:00.000Z',
+    });
+    await roles.grantRole({
+      user_id: 'slack:U-RESERVED',
+      role: 'admin',
+      agent_group_id: 'approved-run-northstar',
+      granted_by: 'slack:U-RESERVED',
+      granted_at: '2026-09-01T00:00:00.000Z',
+    });
+    const prevEnsure = dm.ensure.getMockImplementation();
+    dm.ensure.mockImplementation(async (userId: string) => {
+      if (userId === 'slack:U-RESERVED') {
+        return { ...DM, id: 'mg-reserved', platform_id: 'D-RESERVED', instance: 'slack-reserved' };
+      }
+      return prevEnsure ? prevEnsure(userId) : null;
+    });
+    const inFuture = new Date(Date.now() + 300_000).toISOString();
+    const req = {
+      ...gatewayRequest('req-reserved', inFuture),
+      agent: { id: 'onecli-agent', name: 'Reserved Lane', externalId: 'approved-run-northstar-agy' },
+    };
+
+    await expect(sdk.callbacks[0](req)).resolves.toBe('deny');
+    expect(adapter.deliver).not.toHaveBeenCalled();
+    expect(await booted.sessions.getPendingApprovalsByAction('onecli_credential')).toEqual([]);
+    booted.approvals.stopOneCLIApprovalHandler();
   });
 });

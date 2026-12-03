@@ -41,7 +41,15 @@
     ] },
     { "id": "flowctl", "name": "Estuary flowctl", "arg": "FLOWCTL_VERSION", "source": { "kind": "github", "repo": "estuary/flow" }, "checksums": [
       { "arg": "FLOWCTL_SHA256_amd64", "url": "https://api.github.com/repos/estuary/flow/releases/tags/v{version}", "githubReleaseAsset": "flowctl-x86_64-linux" }
+    ] },
+    { "id": "agy", "name": "agy (Antigravity CLI)", "arg": "AGY_VERSION", "source": { "kind": "github", "repo": "google-antigravity/antigravity-cli" }, "checksums": [
+      { "arg": "AGY_SHA256_amd64", "url": "https://api.github.com/repos/google-antigravity/antigravity-cli/releases/tags/{version}", "githubReleaseAsset": "agy_cli_linux_x64.tar.gz" },
+      { "arg": "AGY_SHA256_arm64", "url": "https://api.github.com/repos/google-antigravity/antigravity-cli/releases/tags/{version}", "githubReleaseAsset": "agy_cli_linux_arm64.tar.gz" }
     ] }
+  ],
+  "successors": [
+    { "id": "docker:opencode", "package": "@opencode/cli", "note": "`opencode-ai` carries only OpenCode 1.x; 2.x replaces the plugin API, the server API and its clients, so moving to it is a provider migration." },
+    { "id": "bun:@opencode-ai/sdk", "package": "@opencode/client", "note": "The OpenCode 2.x server API client; it moves together with the `@opencode/cli` binary, never alone." }
   ],
   "codex": {
     "repo": "openai/codex-plugin-cc",

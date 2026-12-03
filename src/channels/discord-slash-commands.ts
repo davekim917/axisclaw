@@ -1,12 +1,9 @@
 /**
- * Discord admin slash commands: /deploy, /update-container (dependency drift audit via an injected chat message that
- * asks an agent to open PRs), /update-plugins.
+ * Discord admin slash commands: /update-container (dependency drift audit via an injected chat message that asks an
+ * agent to open PRs), /update-plugins, plus a boot-time post of the last deploy's outcome to the deploy channel.
  * A dedicated discord.js Client beside the chat adapter, gated on ENABLE_DISCORD_SLASH_COMMANDS=1 and scoped by
- * DISCORD_SLASH_CHANNEL_IDS so accidental invocations elsewhere cannot deploy. Bound to the PRIMARY DISCORD_BOT_TOKEN
- * only.
+ * DISCORD_SLASH_CHANNEL_IDS. Bound to the PRIMARY DISCORD_BOT_TOKEN only.
  */
-import { spawn } from 'child_process';
-import fs from 'fs';
 import path from 'path';
 
 import {
@@ -29,13 +26,10 @@ import { runPluginUpdates } from '../plugin-updater.js';
 import { routeInbound } from '../router.js';
 
 const COMMANDS = [
-  { name: 'deploy', description: 'Pull, build, and restart NanoClaw v2 from main' },
   { name: 'update-container', description: 'Audit stable dependency drift and open reviewed PRs' },
   { name: 'update-plugins', description: 'Run git pull on all ~/plugins repos now' },
 ];
 
-const DEPLOY_SCRIPT = path.resolve(REPO_ROOT, 'scripts', 'deploy.sh');
-const DEPLOY_LOG = path.resolve(REPO_ROOT, 'logs', 'deploy.log');
 let client: Client | null = null;
 
 async function registerCommands(botToken: string, clientId: string, guildId: string): Promise<void> {
@@ -87,52 +81,8 @@ function getInteractionParentId(interaction: ChatInputCommandInteraction): strin
   return interaction.channelId ?? null;
 }
 
-function spawnDetachedLogged(script: string): void {
-  const logFd = fs.openSync(DEPLOY_LOG, 'a');
-  const child = spawn('bash', [script], {
-    cwd: REPO_ROOT,
-    detached: true,
-    stdio: ['ignore', logFd, logFd],
-  });
-  child.unref();
-  fs.closeSync(logFd);
-  log.info('Detached deploy spawned', { pid: child.pid });
-}
-
 function formatFailure(status: DeployStatus): string {
   return `Deploy failed at **${status.step ?? 'unknown'}**: ${status.error ?? 'no detail'}`;
-}
-
-/**
- * Catches failures before the restart; on success the service restarts mid-poll and announceDeployStatus reports it
- * at next boot.
- */
-function pollDeployStatus(interaction: ChatInputCommandInteraction): void {
-  const startTime = Date.now();
-  let stopped = false;
-
-  const poll = async (): Promise<void> => {
-    if (stopped) return;
-    const status = readDeployStatus();
-    if (status && status.mtimeMs >= startTime) {
-      if (status.status === 'failed') {
-        stopped = true;
-        await interaction.followUp({ content: formatFailure(status) });
-        consumeDeployStatus();
-        return;
-      }
-      if (status.status === 'ok') {
-        stopped = true;
-        return;
-      }
-    }
-    if (Date.now() - startTime > 120_000) {
-      stopped = true;
-      return;
-    }
-    setTimeout(() => void poll(), 2_000);
-  };
-  setTimeout(() => void poll(), 2_000);
 }
 
 /** One-shot at boot: posts the outcome of a deploy-status.json written in the last 5 minutes. */
@@ -166,16 +116,6 @@ async function getTextChannel(channelId: string): Promise<TextChannel | null> {
   }
 }
 
-async function handleDeploy(interaction: ChatInputCommandInteraction): Promise<void> {
-  await interaction.reply({ content: 'Deploying v2: pulling main, building, restarting…' });
-  if (!fs.existsSync(DEPLOY_SCRIPT)) {
-    await interaction.followUp({ content: `Deploy script missing at ${DEPLOY_SCRIPT}` });
-    return;
-  }
-  spawnDetachedLogged(DEPLOY_SCRIPT);
-  pollDeployStatus(interaction);
-}
-
 async function handleUpdatePlugins(interaction: ChatInputCommandInteraction): Promise<void> {
   await interaction.reply({ content: 'Running git pull on all ~/plugins…' });
   try {
@@ -206,6 +146,8 @@ export const UPDATE_CONTAINER_PROMPT = [
   'Treat the JSON as the source of truth. Do not parse Dockerfiles, package manifests, registries, or upstream tables yourself.',
   'If every item is current, reply with one concise no-op result and stop.',
   'If any item is unknown or blocked, report the exact diagnostic; never call it current and never apply it.',
+  'If an item is superseded, report its `successor` (package, latest, note): its own line is current, the newer major ships under that package, and reaching it is a migration to plan, so never offer it for approval and never apply it.',
+  "When an outdated item carries a `successor`, report that beside its in-line bump and say the bump stays on the old package line; when an outdated item's `detail` says the successor check failed, report that too.",
   '',
   'Present outdated items grouped by activation boundary:',
   '- host: host package.json/pnpm-lock changes; these require the host deploy flow after manual merge.',
@@ -332,8 +274,7 @@ async function onInteraction(interaction: Interaction): Promise<void> {
   }
 
   try {
-    if (interaction.commandName === 'deploy') await handleDeploy(interaction);
-    else if (interaction.commandName === 'update-container') await handleUpdateContainer(interaction);
+    if (interaction.commandName === 'update-container') await handleUpdateContainer(interaction);
     else if (interaction.commandName === 'update-plugins') await handleUpdatePlugins(interaction);
     else {
       await interaction.reply({ content: `Unknown command: ${interaction.commandName}`, ephemeral: true });

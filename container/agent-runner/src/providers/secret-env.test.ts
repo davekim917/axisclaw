@@ -1,7 +1,12 @@
 import { describe, it, expect } from 'bun:test';
 import fs from 'fs';
 
-import { MCP_HEADER_ONLY_SECRET_VARS, ANTHROPIC_KEY_RE, OAUTH_KEY_RE } from './secret-env.js';
+import {
+  MCP_HEADER_ONLY_SECRET_VARS,
+  ANTHROPIC_KEY_RE,
+  OAUTH_KEY_RE,
+  stripMcpHeaderOnlySecrets,
+} from './secret-env.js';
 
 describe('secret-env', () => {
   // test_header_only_list_is_exactly_the_mcp_headers — the ONLY list this module
@@ -79,5 +84,18 @@ describe('secret-env', () => {
     expect(/import\s+['"]@anthropic-ai\//.test(code)).toBe(false);
     // Nothing references the SDK package in code at all.
     expect(code).not.toContain('@anthropic-ai/claude-agent-sdk');
+  });
+
+  it('stripMcpHeaderOnlySecrets drops every MCP header-only var without mutating input or dropping other vars', () => {
+    const source: NodeJS.ProcessEnv = {
+      GRANOLA_ACCESS_TOKEN: 'tok-granola',
+      EXA_API_KEY: 'tok-exa',
+      BRAINTRUST_API_KEY: 'tok-braintrust',
+      OPENAI_API_KEY: 'tok-openai',
+      PATH: '/usr/bin',
+    };
+    const cleaned = stripMcpHeaderOnlySecrets(source);
+    expect(cleaned).toEqual({ OPENAI_API_KEY: 'tok-openai', PATH: '/usr/bin' });
+    expect(source.EXA_API_KEY).toBe('tok-exa');
   });
 });

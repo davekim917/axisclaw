@@ -26,3 +26,4 @@ import './voice.js';
 import './mobile.js';
 import './asks.js';
 import './threads.js';
+import './local-agents.js';

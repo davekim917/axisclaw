@@ -64,6 +64,8 @@ async function applyOwnerEscalation(content: Record<string, unknown>, session: S
     question,
     deliveryTarget: 'admin',
     approvers: await escalationApprovers(session.agent_group_id),
+    // The question may be about an admin's own instruction, so a copy never goes to another admin.
+    copiesToOwnersOnly: true,
   });
   if (!delivered) {
     // requestApproval already notified the agent about the specific failure.

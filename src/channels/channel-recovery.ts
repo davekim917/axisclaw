@@ -1,5 +1,5 @@
 import type { ChannelAdapter, ChannelConnectionRestored, ChannelRecoveryTarget } from './adapter.js';
-import { getActiveAdapters } from './channel-registry.js';
+import { getActiveAdapters, inferPlatformIdIsGroup } from './channel-registry.js';
 import { getMessagingGroupsByChannel } from '../db/messaging-groups.js';
 import { getActiveSessions } from '../db/sessions.js';
 import { log } from '../log.js';
@@ -133,7 +133,9 @@ export async function getChannelRecoveryTargets(
 
   const targets = new Map<string, ChannelRecoveryTarget>();
   for (const group of groups) {
-    const isDM = group.is_group === 0;
+    const isGroup = inferPlatformIdIsGroup(group.channel_type, group.platform_id);
+    // is_group = 0 is also the column default and what Slack metadata gives a group DM, so it never means a 1:1 DM.
+    const isDM = group.is_group === 1 || isGroup ? false : isGroup === undefined ? undefined : true;
     const root: ChannelRecoveryTarget = { platformId: group.platform_id, threadId: null, isDM };
     targets.set(`${group.platform_id}\u0000`, root);
     for (const threadId of sessionsByGroup.get(group.id) ?? []) {

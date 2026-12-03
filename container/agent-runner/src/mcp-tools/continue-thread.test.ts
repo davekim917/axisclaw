@@ -149,12 +149,6 @@ describe('send_message / send_file — continue_thread', () => {
         expect(getUndeliveredMessages()).toHaveLength(0);
       });
     });
-
-    it('a key alone stays in the session thread', async () => {
-      await sendMessage.handler({ to: 'team', text: 'a', thread_key: 'topic-a' });
-
-      expect(getUndeliveredMessages()[0].thread_id).toBe(here);
-    });
   });
 
   it('both tools advertise continue_thread as optional', () => {

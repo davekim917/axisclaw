@@ -5,7 +5,6 @@
  */
 import type Database from 'better-sqlite3';
 
-/** One shape for every board surface, so an extra field doesn't mint another near-identical query. */
 export interface ScheduledTaskRow {
   id: string;
   /** Distinguishes "the row I approved" from one rewritten in place (admission mutates rows). */
@@ -42,107 +41,9 @@ function scheduledColumns(db: Database.Database): string {
 }
 
 /**
- * Series with more than one live recurring successor (manual runs share the
- * series id but have no recurrence).
- */
-export function listDuplicateLiveTaskSeriesIds(db: Database.Database): string[] {
-  const rows = db
-    .prepare(
-      `SELECT series_id FROM messages_in
-        WHERE status IN ('pending', 'paused') AND kind = 'task' AND recurrence IS NOT NULL
-        GROUP BY series_id HAVING COUNT(*) > 1`,
-    )
-    .all() as Array<{ series_id: string | null }>;
-  return rows.map((r) => r.series_id).filter((s): s is string => s !== null);
-}
-
-/**
- * A newer manual occurrence must not hide the still-armed chain. Terminal
- * recurring rows are included: the strand detector needs them.
- */
-export function listLatestRecurringSeriesRows(db: Database.Database): ScheduledTaskRow[] {
-  return db
-    .prepare(
-      `SELECT ${scheduledColumns(db)}
-         FROM messages_in
-        WHERE recurrence IS NOT NULL
-          AND status != 'cancelled'
-          AND seq = (SELECT MAX(m2.seq) FROM messages_in m2
-            WHERE m2.series_id = messages_in.series_id AND m2.recurrence IS NOT NULL)`,
-    )
-    .all() as ScheduledTaskRow[];
-}
-
-/** Manual runs of recurring series stay in their series. */
-export function listLiveOneOffTaskRows(db: Database.Database): ScheduledTaskRow[] {
-  return db
-    .prepare(
-      `SELECT ${scheduledColumns(db)}
-         FROM messages_in
-        WHERE recurrence IS NULL AND kind = 'task' AND status IN ('pending', 'paused')
-          AND NOT EXISTS (SELECT 1 FROM messages_in recurring
-            WHERE recurring.series_id = messages_in.series_id AND recurring.recurrence IS NOT NULL
-              AND recurring.status != 'cancelled')
-          AND seq = (SELECT MAX(m2.seq) FROM messages_in m2 WHERE m2.series_id = messages_in.series_id)`,
-    )
-    .all() as ScheduledTaskRow[];
-}
-
-/** Session-wide: the consolidation migration walks a whole legacy backlog. */
-export function listLiveTaskRows(db: Database.Database): ScheduledTaskRow[] {
-  return db
-    .prepare(
-      `SELECT ${scheduledColumns(db)}
-         FROM messages_in
-        WHERE kind = 'task' AND status IN ('pending', 'paused')
-        ORDER BY seq DESC`,
-    )
-    .all() as ScheduledTaskRow[];
-}
-
-export function listLiveTaskRowsForSeries(db: Database.Database, seriesId: string): ScheduledTaskRow[] {
-  return db
-    .prepare(
-      `SELECT ${scheduledColumns(db)}
-         FROM messages_in
-        WHERE series_id = ? AND status IN ('pending', 'paused') AND kind = 'task'`,
-    )
-    .all(seriesId) as ScheduledTaskRow[];
-}
-
-/**
- * The live recurring chain, or newest LIVE one-off; a terminal chain resolves
- * via getLatestSeriesRow, never a manual run. Kind-agnostic on purpose.
- */
-export function getLiveSeriesRow(db: Database.Database, seriesId: string): ScheduledTaskRow | null {
-  return (
-    (db
-      .prepare(
-        `SELECT ${scheduledColumns(db)} FROM messages_in
-          WHERE series_id = ? AND status IN ('pending', 'paused')
-            AND (recurrence IS NOT NULL OR NOT EXISTS (SELECT 1 FROM messages_in chain
-              WHERE chain.series_id = messages_in.series_id AND chain.recurrence IS NOT NULL AND chain.status != 'cancelled'))
-          ORDER BY (recurrence IS NOT NULL) DESC, seq DESC LIMIT 1`,
-      )
-      .get(seriesId) as ScheduledTaskRow | undefined) ?? null
-  );
-}
-
-export function getLatestSeriesRow(db: Database.Database, seriesId: string): ScheduledTaskRow | null {
-  return (
-    (db
-      .prepare(
-        `SELECT ${scheduledColumns(db)} FROM messages_in WHERE series_id = ?
-          ORDER BY (recurrence IS NOT NULL AND status != 'cancelled') DESC, seq DESC LIMIT 1`,
-      )
-      .get(seriesId) as ScheduledTaskRow | undefined) ?? null
-  );
-}
-
-/**
- * Kind-filtered twin of `getLiveSeriesRow`: a non-task row sharing the series
- * id must never be edited, paused or moved. A terminal chain has no editable
- * schedule, even with a pending manual run.
+ * The live recurring chain, or the newest live one-off. Kind-filtered: a
+ * non-task row sharing the series id must never be edited, paused or moved. A
+ * terminal chain has no editable schedule, even with a pending manual run.
  */
 export function getLiveTaskRow(db: Database.Database, seriesId: string): ScheduledTaskRow | null {
   return (
@@ -181,57 +82,8 @@ export function getTaskRowById(db: Database.Database, rowId: string): ScheduledT
   );
 }
 
-export function getLatestTaskRow(db: Database.Database, seriesId: string): ScheduledTaskRow | null {
-  return (
-    (db
-      .prepare(
-        `SELECT ${scheduledColumns(db)} FROM messages_in WHERE series_id = ? AND kind = 'task'
-          ORDER BY (recurrence IS NOT NULL AND status != 'cancelled') DESC, seq DESC LIMIT 1`,
-      )
-      .get(seriesId) as ScheduledTaskRow | undefined) ?? null
-  );
-}
-
-export interface TaskFireRow {
-  id: string;
-  status: string;
-  process_after: string | null;
-  timestamp: string;
-}
-
-/** TERMINAL fires only, newest first. */
-export function listRecentTaskFires(db: Database.Database, seriesId: string, limit: number): TaskFireRow[] {
-  return db
-    .prepare(
-      `SELECT id, status, process_after, timestamp
-         FROM messages_in
-        WHERE series_id = ? AND kind = 'task'
-          AND status IN ('completed', 'failed', 'expired', 'cancelled')
-        ORDER BY seq DESC LIMIT ?`,
-    )
-    .all(seriesId, limit) as TaskFireRow[];
-}
-
-export function listProcessingClaimedMessageIds(db: Database.Database): string[] {
-  return (
-    db.prepare("SELECT message_id FROM processing_ack WHERE status = 'processing'").all() as Array<{
-      message_id: string;
-    }>
-  ).map((r) => r.message_id);
-}
-
 /** The continuation family owns the statement; this is its read-side name. */
 export { hasWorkContinuationRow as hasWorkContinuation } from './continuation.js';
-
-/** Only whether a fire "said something" matters, so only the timestamp comes back. */
-export function latestReplyTimestampByTrigger(db: Database.Database): Map<string, string> {
-  const rows = db
-    .prepare(
-      'SELECT in_reply_to, MAX(timestamp) AS ts FROM messages_out WHERE in_reply_to IS NOT NULL GROUP BY in_reply_to',
-    )
-    .all() as Array<{ in_reply_to: string; ts: string }>;
-  return new Map(rows.map((r) => [r.in_reply_to, r.ts]));
-}
 
 /**
  * Optional fields postdate the table: an older container's rows lack the keys
@@ -270,12 +122,6 @@ export function listTurnUsageSince(db: Database.Database, afterId: number): Sess
   return db.prepare('SELECT * FROM turn_usage WHERE id > ? ORDER BY id ASC').all(afterId) as SessionTurnUsageRow[];
 }
 
-/** `null` on an empty mailbox (the caller falls back to a synthetic id). */
-export function latestInboundMessageId(db: Database.Database): string | null {
-  const row = db.prepare('SELECT id FROM messages_in ORDER BY seq DESC LIMIT 1').get() as { id: string } | undefined;
-  return row?.id ?? null;
-}
-
 export interface DeliveredPost {
   message_out_id: string;
   platform_message_id: string;
@@ -291,20 +137,6 @@ export function listDeliveredSince(db: Database.Database, since: string, limit: 
         LIMIT ?`,
     )
     .all(since, limit) as DeliveredPost[];
-}
-
-/** A session parked on the stale boundary is not idle if something still recurs. */
-export function hasPendingRecurrence(db: Database.Database): boolean {
-  return (
-    db
-      .prepare(
-        `SELECT 1 FROM messages_in
-          WHERE status IN ('pending', 'paused')
-            AND recurrence IS NOT NULL
-          LIMIT 1`,
-      )
-      .get() !== undefined
-  );
 }
 
 /**

@@ -427,9 +427,8 @@ if [ "$DEPLOY_LAG_ENABLED" = 1 ] && [ "$JQ_OK" = 1 ] && git rev-parse -q --verif
   # markdown, CI config, tests and the reference unit copies in data/systemd/
   # never execute here, and alerting on them would teach the owner to ignore
   # this vital. What counts splits by how it goes live:
-  #  - RESTART_PATHS need a build and a restart: the compiled host and
-  #    dashboard (the isMaterialPath() set, src/build-info.ts:143) and
-  #    container/, whose agent-runner is a boot snapshot rather than the
+  #  - RESTART_PATHS need a build and a restart: the compiled host (the
+  #    isMaterialPath() set in src/build-info.ts) and container/, whose agent-runner is a boot snapshot rather than the
   #    checkout (src/container-runner.ts:4722). Timed against BUILD_INFO on
   #    the DEPLOY_LAG_MAX_S bound.
   #  - Everything else, scripts/ and container/skills/ (mounted from this
@@ -438,7 +437,7 @@ if [ "$DEPLOY_LAG_ENABLED" = 1 ] && [ "$JQ_OK" = 1 ] && git rev-parse -q --verif
   #    on the longer DEPLOY_LAG_PULL_MAX_S bound, so it rides the next deploy
   #    instead of prompting a restart that interrupts live sessions.
   EXCLUDE=(':(exclude)docs' ':(exclude,glob)*.md' ':(exclude).github' ':(exclude)data/systemd' ':(exclude,glob)**/*.test.*')
-  RESTART_PATHS=(src dashboard package.json pnpm-lock.yaml container ':(exclude)container/skills' "${EXCLUDE[@]}")
+  RESTART_PATHS=(src package.json pnpm-lock.yaml container ':(exclude)container/skills' "${EXCLUDE[@]}")
   RUNTIME_PATHS=(. "${EXCLUDE[@]}")
   merges_behind() { # <from> <pathspec...> -> "<count> <committer time of the first merge>"
     local from=$1; shift

@@ -18,7 +18,7 @@ registerResource({
     'Open asks: every place an agent is waiting on a person — an outcome whose "Needs you" line has had no human ' +
     'reply in its thread, an unanswered ask_question card, or a task that needs input. Openness is read from those ' +
     'sources each time; this table only records who picked an ask up, why one was settled elsewhere, and which owner ' +
-    'alerts went out. An operator ask nobody claims within 2h alerts the owner; one still open at 24h is reminded once.',
+    'alerts went out. An operator ask nobody claims within 2h alerts the owner once; a claimed ask is left to its claimer.',
   idColumn: 'ask_id',
   columns: [
     { name: 'ask_id', type: 'string', description: 'outcome:<message id>, question:<session>:<ms> or task:<task id>.' },
@@ -28,7 +28,11 @@ registerResource({
     { name: 'resolved_at', type: 'string', description: 'When it was closed outside its thread.' },
     { name: 'resolution', type: 'string', description: 'Why it is settled, e.g. where the call was made.' },
     { name: 'alerted_at', type: 'string', description: 'When the owner was alerted that nobody had claimed it.' },
-    { name: 'reminded_at', type: 'string', description: 'When the owner was reminded it was still unanswered.' },
+    {
+      name: 'reminded_at',
+      type: 'string',
+      description: 'When the owner was reminded at 24h; set only before that reminder was dropped.',
+    },
   ],
   operations: {},
   customOperations: {

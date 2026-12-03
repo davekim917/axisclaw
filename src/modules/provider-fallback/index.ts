@@ -6,6 +6,7 @@ import { registerDeliveryAction } from '../../delivery.js';
 import { unguarded } from '../../guard/index.js';
 import { handleClaudeAccountExhausted } from './claude-account.js';
 import { handleCodexAccountExhausted } from './codex-account.js';
+import { handleProviderLoginRefused } from '../../providers/agy-login.js';
 import { handleProviderUnavailable } from './handler.js';
 import { handleProviderRetryPrimary } from './retry-primary.js';
 import { handleProviderTurnCompleted } from './turn-completed.js';
@@ -30,6 +31,11 @@ const CLAUDE_ACCOUNT_EXHAUSTED_ACTION = unguarded(
   'reports that one of the calling session own forwarded Claude OAuth tokens hit an account-wide limit; the handler only marks that token, when the group still forwards it and for at most a week, so new containers start on a later slot, and the runner still rotates through every slot if the mark is wrong',
 );
 registerDeliveryAction('claude_account_exhausted', handleClaudeAccountExhausted, CLAUDE_ACCOUNT_EXHAUSTED_ACTION);
+
+const PROVIDER_LOGIN_REFUSED_ACTION = unguarded(
+  'reports that the calling session own provider login was refused; the handler only pages the owner, once per login file',
+);
+registerDeliveryAction('provider_login_refused', handleProviderLoginRefused, PROVIDER_LOGIN_REFUSED_ACTION);
 
 /** Strictly weaker than `provider_unavailable`: it can only clear a window older than the reported turn. */
 const PROVIDER_TURN_COMPLETED_ACTION = unguarded(

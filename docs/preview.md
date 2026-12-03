@@ -84,7 +84,7 @@ checkouts.` pnpm resolves Vite's client and dependencies to the checkout's own `
   point a preview at another container or at the host.
 - **Previews are same-site with each other.** Every preview is a sibling subdomain of one suffix, and with any other
   site under the same registrable domain. A preview page is agent-written code, so anything that trusts same-site
-  requests must check `Origin`. The dashboard's state-changing routes and the takeover proxy both do. A suffix on a
+  requests must check `Origin`. The takeover proxy does. A suffix on a
   registrable domain of its own avoids the question.
 
 ## Setup

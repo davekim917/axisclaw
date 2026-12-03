@@ -14,6 +14,13 @@ const HOST_ONLY_FIELDS = ['origin', 'event'] as const;
  */
 const PLATFORM_MSG_ID_FIELD = 'platformMsgId';
 
+/**
+ * Marks a row as words a host session relayed (`ncl threads steer`), which the operator-correction readers count.
+ * Stripped from EVERY write; only `withRelayVia` re-adds it, from the writer's `relayVia` option, so neither a peer
+ * agent nor a person can make their own message read as a relay.
+ */
+const RELAY_VIA_FIELD = '_via';
+
 /** Only chat and chat-sdk rows get these fields rendered; other kinds' same-named fields (a webhook `event`) differ. */
 const HOST_MARKED_KINDS: readonly string[] = ['chat', 'chat-sdk'];
 
@@ -36,31 +43,45 @@ export function withoutHostFields(content: string, kind: string): string {
 
 /** Runs on every write, before `withPlatformMessageId` re-adds the trusted value, so content cannot forge it. */
 export function stripPlatformMessageId(content: string, kind: string): string {
-  if (!HOST_MARKED_KINDS.includes(kind)) return content;
-  let parsed: unknown;
-  try {
-    parsed = JSON.parse(content);
-    // eslint-disable-next-line no-catch-all/no-catch-all -- non-JSON content has no field to strip
-  } catch {
-    return content;
-  }
-  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return content;
-  if (!Object.hasOwn(parsed, PLATFORM_MSG_ID_FIELD)) return content;
-  const copy = { ...(parsed as Record<string, unknown>) };
-  delete copy[PLATFORM_MSG_ID_FIELD];
-  return JSON.stringify(copy);
+  return withoutField(content, kind, PLATFORM_MSG_ID_FIELD);
 }
 
 /** Non-object content is returned unchanged rather than manufacturing an object the kind never expected. */
 export function withPlatformMessageId(content: string, kind: string, platformMessageId: string): string {
-  if (!HOST_MARKED_KINDS.includes(kind)) return content;
+  return withField(content, kind, PLATFORM_MSG_ID_FIELD, platformMessageId);
+}
+
+/** Runs on every write, before `withRelayVia` re-adds the trusted value, so content cannot pose as a relay. */
+export function stripRelayVia(content: string, kind: string): string {
+  return withoutField(content, kind, RELAY_VIA_FIELD);
+}
+
+export function withRelayVia(content: string, kind: string, relayVia: string): string {
+  return withField(content, kind, RELAY_VIA_FIELD, relayVia);
+}
+
+function markedObject(content: string, kind: string): Record<string, unknown> | null {
+  if (!HOST_MARKED_KINDS.includes(kind)) return null;
   let parsed: unknown;
   try {
     parsed = JSON.parse(content);
-    // eslint-disable-next-line no-catch-all/no-catch-all -- non-JSON content has no object to annotate
+    // eslint-disable-next-line no-catch-all/no-catch-all -- non-JSON content has no field to strip or annotate
   } catch {
-    return content;
+    return null;
   }
-  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return content;
-  return JSON.stringify({ ...(parsed as Record<string, unknown>), [PLATFORM_MSG_ID_FIELD]: platformMessageId });
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return null;
+  return parsed as Record<string, unknown>;
+}
+
+function withoutField(content: string, kind: string, field: string): string {
+  const parsed = markedObject(content, kind);
+  if (!parsed || !Object.hasOwn(parsed, field)) return content;
+  const copy = { ...parsed };
+  delete copy[field];
+  return JSON.stringify(copy);
+}
+
+function withField(content: string, kind: string, field: string, value: string): string {
+  const parsed = markedObject(content, kind);
+  return parsed ? JSON.stringify({ ...parsed, [field]: value }) : content;
 }

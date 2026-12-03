@@ -147,7 +147,7 @@ describe('managed repository Git maintenance guard', () => {
       expect(evaluateManagedGitCommand(command, managedEnv)).toEqual({ action: 'allow' });
     }
     expect(evaluateManagedGitCommand('git worktree prune', {})).toEqual({ action: 'allow' });
-    expect(MANAGED_GIT_OPENCODE_PLUGIN_PATH).toBe('/app/src/managed-git-guard-opencode.ts');
+    expect(MANAGED_GIT_OPENCODE_PLUGIN_PATH).toBe(path.join(import.meta.dir, 'managed-git-guard-opencode.ts'));
   });
 
   it('is enforced by the Claude, Codex, and OpenCode tool adapters', async () => {

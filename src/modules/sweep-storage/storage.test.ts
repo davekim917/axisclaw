@@ -190,11 +190,14 @@ describe('F-16.2', () => {
     const source = fs.readFileSync(path.resolve('src/container-runner.ts'), 'utf8');
 
     expect(source.match(/(?<!\w)buildArchiveProjection\(/g) ?? []).toEqual([]);
-    // Both ordinary and isolated wiki spawns hand the work off to the worker;
+    // Both ordinary and isolated wiki spawns hand the work off to the worker through the one mount helper;
     // neither may race its projection.
     const projectionHandoffs = source.match(/(?<!\w)ensureArchiveProjection\(/g) ?? [];
     expect(projectionHandoffs).toHaveLength(2);
     expect(source.match(/await ensureArchiveProjection\(/g) ?? []).toHaveLength(projectionHandoffs.length);
+    const spawnPaths = source.match(/(?<!\w)sessionArchiveMount\(/g) ?? [];
+    expect(spawnPaths).toHaveLength(3);
+    expect(source.match(/await sessionArchiveMount\(/g) ?? []).toHaveLength(spawnPaths.length - 1);
   });
 });
 

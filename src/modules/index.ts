@@ -43,7 +43,8 @@ import './provider-fallback/index.js';
 import './repository-workspaces/index.js';
 import './sweep-storage/index.js';
 import './sweep-oauth-slots/index.js';
-import './sweep-codex-rollouts/index.js';
+import './sweep-codex-plugin-snapshots/index.js';
+import './sweep-codex-cutover/index.js';
 
 import './escalation/index.js';
 
@@ -71,4 +72,5 @@ import './sweep-task-escalation/index.js';
 import './sweep-orphan-containers/index.js';
 
 import './mcp-oauth/index.js';
+import './local-agents/index.js';
 import './email-signatures/index.js';

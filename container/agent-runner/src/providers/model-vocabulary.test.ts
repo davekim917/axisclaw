@@ -1,32 +1,42 @@
 import { describe, expect, it } from 'bun:test';
 
 import {
+  AGENT_CHANGE_MODEL_EFFORTS,
+  ALL_SESSION_EFFORTS,
+  agentChangeModelEffortsForProvider,
   isCodexFamilyName,
   modelBelongsToProvider,
   resolveCodexFamily,
   resolveFamilyModel,
+  sessionEffortsForProvider,
+  supportedEffortsForModel,
 } from './model-vocabulary.js';
+import { clampOpenCodeEffort } from './opencode-custom-providers.js';
 
 describe('modelBelongsToProvider', () => {
-  // One table, three providers: the partition must be exhaustive and
+  // One table, four providers: the partition must be exhaustive and
   // disjoint, or a pin could be dropped by every provider (or by none).
-  const cases: Array<[model: string, claude: boolean, codex: boolean, opencode: boolean]> = [
-    ['gpt-6-astra', false, true, false],
-    ['gpt-5.5', false, true, false],
-    ['claude-opus-5[1m]', true, false, false],
-    ['claude-fable-5-1', true, false, false],
-    ['opus', true, false, false],
-    ['fable', true, false, false],
-    ['sol', false, true, false],
-    ['astra', false, true, false],
-    ['opencode-go/kimi-k2.7-code', false, false, true],
-    ['nvidia/meta/llama-3.3-70b-instruct', false, false, true],
+  // A Gemini pin reaches Claude only after an agy group fell back to it, and must be dropped there.
+  const cases: Array<[model: string, claude: boolean, codex: boolean, opencode: boolean, agy: boolean]> = [
+    ['gpt-6-astra', false, true, false, false],
+    ['gpt-5.5', false, true, false, false],
+    ['claude-opus-5[1m]', true, false, false, false],
+    ['claude-fable-5-1', true, false, false, false],
+    ['opus', true, false, false, false],
+    ['fable', true, false, false, false],
+    ['sol', false, true, false, false],
+    ['astra', false, true, false, false],
+    ['opencode-go/kimi-k2.7-code', false, false, true, false],
+    ['nvidia/meta/llama-3.3-70b-instruct', false, false, true, false],
+    ['gemini-4-neon', false, false, false, true],
+    ['gemini-3.8-flash-low', false, false, false, true],
   ];
-  for (const [model, claude, codex, opencode] of cases) {
-    it(`${model} → claude=${claude} codex=${codex} opencode=${opencode}`, () => {
+  for (const [model, claude, codex, opencode, agy] of cases) {
+    it(`${model} → claude=${claude} codex=${codex} opencode=${opencode} agy=${agy}`, () => {
       expect(modelBelongsToProvider(model, 'claude')).toBe(claude);
       expect(modelBelongsToProvider(model, 'codex')).toBe(codex);
       expect(modelBelongsToProvider(model, 'opencode')).toBe(opencode);
+      expect(modelBelongsToProvider(model, 'agy')).toBe(agy);
     });
   }
 
@@ -74,5 +84,80 @@ describe('resolveFamilyModel', () => {
     expect(resolveFamilyModel('gpt-6-astra', env)).toBe('gpt-6-astra');
     expect(resolveFamilyModel('constructor', env)).toBe('constructor');
     expect(resolveFamilyModel('opus', env)).toBe('opus'); // no env answer: unchanged
+  });
+});
+
+describe('sessionEffortsForProvider', () => {
+  it('returns each provider effort vocabulary accurately, matching the host flag-parser', () => {
+    expect([...sessionEffortsForProvider('claude')]).toEqual(['low', 'medium', 'high', 'xhigh', 'max']);
+    expect([...sessionEffortsForProvider('codex')]).toEqual(['low', 'medium', 'high', 'xhigh', 'max', 'ultra']);
+    expect([...sessionEffortsForProvider('opencode')]).toEqual(['low', 'medium', 'high', 'max']);
+    expect([...sessionEffortsForProvider('agy')]).toEqual(['low', 'medium', 'high', 'xhigh']);
+    expect([...sessionEffortsForProvider('CODEX')]).toEqual(['low', 'medium', 'high', 'xhigh', 'max', 'ultra']);
+    expect([...sessionEffortsForProvider('mock')]).toEqual(['low', 'medium', 'high', 'xhigh', 'max']);
+    expect([...ALL_SESSION_EFFORTS]).toEqual(['low', 'medium', 'high', 'xhigh', 'max', 'ultra']);
+  });
+
+  it('excludes ultra from autonomous change_model efforts while keeping human session efforts intact', () => {
+    expect([...AGENT_CHANGE_MODEL_EFFORTS]).toEqual(['low', 'medium', 'high', 'xhigh', 'max']);
+    expect([...agentChangeModelEffortsForProvider('codex')]).toEqual(['low', 'medium', 'high', 'xhigh', 'max']);
+    expect([...agentChangeModelEffortsForProvider('claude')]).toEqual(['low', 'medium', 'high', 'xhigh', 'max']);
+    expect([...agentChangeModelEffortsForProvider('opencode')]).toEqual(['low', 'medium', 'high', 'max']);
+    expect([...agentChangeModelEffortsForProvider('agy')]).toEqual(['low', 'medium', 'high', 'xhigh']);
+  });
+
+  it('enforces model-specific Claude effort support matching host MODEL_EFFORT_SUPPORT', () => {
+    expect([...supportedEffortsForModel('claude', 'claude-opus-4-6[1m]')]).toEqual(['low', 'medium', 'high', 'max']);
+    expect([...supportedEffortsForModel('claude', 'opus46')]).toEqual(['low', 'medium', 'high', 'max']);
+    expect([...supportedEffortsForModel('claude', 'claude-haiku-4-5')]).toEqual([]);
+    expect([...supportedEffortsForModel('claude', 'claude-haiku-4-5-20251001')]).toEqual([]);
+    expect([...supportedEffortsForModel('claude', 'claude-opus-5-5[1m]')]).toEqual([
+      'low',
+      'medium',
+      'high',
+      'xhigh',
+      'max',
+    ]);
+    expect([...supportedEffortsForModel('codex', 'gpt-6.2-sol')]).toEqual([
+      'low',
+      'medium',
+      'high',
+      'xhigh',
+      'max',
+      'ultra',
+    ]);
+  });
+
+  it.each([undefined, 'opencode-go/glm-5.3-flash', 'bedrock-runtime/global.amazon.ergo-1.0'])(
+    'clamps OpenCode effort levels for %p by the default map',
+    (model) => {
+      expect(clampOpenCodeEffort('minimal', model)).toBe('low');
+      expect(clampOpenCodeEffort('low', model)).toBe('low');
+      expect(clampOpenCodeEffort('medium', model)).toBe('medium');
+      expect(clampOpenCodeEffort('high', model)).toBe('high');
+      expect(clampOpenCodeEffort('xhigh', model)).toBe('high');
+      expect(clampOpenCodeEffort('max', model)).toBe('max');
+      expect(clampOpenCodeEffort('ultra', model)).toBeNull();
+      expect(clampOpenCodeEffort('constructor', model)).toBeNull();
+      expect(clampOpenCodeEffort(undefined, model)).toBeNull();
+    },
+  );
+
+  it.each([
+    ['minimal', 'low'],
+    ['low', 'low'],
+    ['medium', 'high'],
+    ['high', 'high'],
+    ['xhigh', 'max'],
+    ['max', 'max'],
+    ['none', null],
+    ['ultra', null],
+    [undefined, null],
+  ])('sends SubQ Savant effort %p as %p, never a level it rejects or a disabled reasoning', (effort, sent) => {
+    for (const model of ['subq/subq-savant-latest', 'subq/subq-savant-1.4', 'subq/unregistered']) {
+      const value = clampOpenCodeEffort(effort, model);
+      expect(value).toBe(sent);
+      if (value !== null) expect(['low', 'high', 'max']).toContain(value);
+    }
   });
 });

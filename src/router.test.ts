@@ -1,7 +1,6 @@
 /**
- * Tests for pre-fanout intercept dispatch in routeInbound (Task C2).
- * These tests exercise only the intercept/filter/pass paths added in C2,
- * using vi.mock to stub out all I/O (DB, session, container wake).
+ * Tests for routeInbound's pre-fanout gate and fan-out paths, using vi.mock to stub out all I/O (DB, session,
+ * container wake).
  */
 import { afterEach, beforeEach, describe, it, expect, vi } from 'vitest';
 
@@ -38,6 +37,12 @@ vi.mock('./db/messaging-groups.js', async (importOriginal) => ({
   // (#482 round 2): the wrapper opens its own transaction and the lease
   // refuses to nest. Mocked at the seam the router actually reaches for.
   createMessagingGroupAgentInTransaction: vi.fn(),
+}));
+
+// No channel here is a reserved local-agents channel; that refusal has its own real-DB suite.
+vi.mock('./db/local-agent-channels.js', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('./db/local-agent-channels.js')>()),
+  isReservedLocalAgentChannel: vi.fn(async () => false),
 }));
 
 vi.mock('./db/agent-groups.js', async (importOriginal) => ({
@@ -176,7 +181,6 @@ vi.mock('./modules/permissions/db/user-roles.js', async (importOriginal) => ({
 
 vi.mock('./modules/permissions/db/agent-group-members.js', async (importOriginal) => ({
   ...(await importOriginal<typeof import('./modules/permissions/db/agent-group-members.js')>()),
-  hasAnyMembership: vi.fn(async () => false),
 }));
 
 vi.mock('./delivery.js', async (importOriginal) => ({
@@ -210,8 +214,6 @@ import { getSession } from './db/sessions.js';
 import { isAnyAdmin } from './modules/permissions/db/user-roles.js';
 import { formatFlagConfirmation, parseMessageFlags } from './flag-parser.js';
 import { claimChannelIngress, completeChannelIngress, deferChannelIngress } from './db/channel-ingress-receipts.js';
-import { registerInterceptHandler, clearInterceptHandlers } from './command-gate.js';
-import { getDeliveryAdapter } from './delivery.js';
 import { archiveMessage } from './message-archive.js';
 import { log } from './log.js';
 import type { ChannelAdapter, InboundEvent } from './channels/adapter.js';
@@ -268,19 +270,8 @@ function makeChatEvent(text: string, overrides: Partial<InboundEvent> = {}): Inb
   };
 }
 
-/** Stub the driver for the sole-intercept-responder tiebreak query in router.ts —
- *  it runs a single `getDb().get(sql, mgId, platformId)` and expects
- *  `{ mg_id }` (the deterministic winner) or undefined. */
-function mockInterceptTiebreakWinner(winnerMgId: string | undefined): void {
-  vi.mocked(getDb).mockReturnValue({
-    get: vi.fn(async () => (winnerMgId === undefined ? undefined : { mg_id: winnerMgId })),
-    // eslint-disable-next-line @typescript-eslint/no-explicit-any
-  } as any);
-}
-
 beforeEach(() => {
   vi.clearAllMocks();
-  clearInterceptHandlers();
   sessionFiles.inbound = true;
   sessionFiles.outbound = true;
   // Reset singleton hook state
@@ -293,86 +284,7 @@ beforeEach(() => {
   vi.mocked(claimChannelIngress).mockResolvedValue(true);
 });
 
-afterEach(() => {
-  clearInterceptHandlers();
-});
-
-describe('C2: pre-fanout intercept dispatch', () => {
-  it('drops a replay before intercept handlers run', async () => {
-    vi.mocked(claimChannelIngress).mockResolvedValue(false);
-    const handlerSpy = vi.fn().mockResolvedValue(undefined);
-    registerInterceptHandler('dashboard_token_issue', handlerSpy);
-
-    await routeInbound(makeChatEvent('/dashboard-token'));
-
-    expect(handlerSpy).not.toHaveBeenCalled();
-    expect(completeChannelIngress).not.toHaveBeenCalled();
-  });
-
-  it('test_routeInbound_intercept_skips_fanout', async () => {
-    const mg = makeMg();
-    vi.mocked(getMessagingGroupWithAgentCount).mockResolvedValue({ mg, agentCount: 1 });
-    vi.mocked(getMessagingGroupAgents).mockResolvedValue([makeAgent()]);
-
-    const handlerSpy = vi.fn().mockResolvedValue(undefined);
-    registerInterceptHandler('dashboard_token_issue', handlerSpy);
-
-    const event = makeChatEvent('/dashboard-token');
-    await routeInbound(event);
-
-    expect(handlerSpy).toHaveBeenCalledOnce();
-    expect(handlerSpy).toHaveBeenCalledWith({
-      userId: 'u1',
-      replyMessagingGroupId: 'mg-1',
-      command: '/dashboard-token',
-      args: '',
-    });
-    expect(writeSessionMessageIfNew).not.toHaveBeenCalled();
-    expect(wakeContainer).not.toHaveBeenCalled();
-  });
-
-  it('test_routeInbound_intercept_fanout_with_multiple_agents', async () => {
-    const mg = makeMg();
-    vi.mocked(getMessagingGroupWithAgentCount).mockResolvedValue({ mg, agentCount: 2 });
-    vi.mocked(getMessagingGroupAgents).mockResolvedValue([
-      makeAgent({ id: 'mga-1', agent_group_id: 'ag-1' }),
-      makeAgent({ id: 'mga-2', agent_group_id: 'ag-2' }),
-    ]);
-
-    const handlerSpy = vi.fn().mockResolvedValue(undefined);
-    registerInterceptHandler('dashboard_token_issue', handlerSpy);
-
-    const event = makeChatEvent('/dashboard-token');
-    await routeInbound(event);
-
-    // Must be called EXACTLY ONCE — pre-fanout, not per-agent
-    expect(handlerSpy).toHaveBeenCalledOnce();
-    expect(writeSessionMessageIfNew).not.toHaveBeenCalled();
-  });
-
-  it('test_routeInbound_intercept_5s_timeout', async () => {
-    vi.useFakeTimers();
-
-    const mg = makeMg();
-    vi.mocked(getMessagingGroupWithAgentCount).mockResolvedValue({ mg, agentCount: 1 });
-    vi.mocked(getMessagingGroupAgents).mockResolvedValue([makeAgent()]);
-
-    const neverResolves = new Promise<void>(() => {});
-    registerInterceptHandler('dashboard_token_issue', () => neverResolves);
-
-    const event = makeChatEvent('/dashboard-token');
-    const routePromise = routeInbound(event);
-
-    // Advance timers past 5s timeout
-    await vi.advanceTimersByTimeAsync(6000);
-    await routePromise;
-
-    // Should have returned without crashing; no session messages written
-    expect(writeSessionMessageIfNew).not.toHaveBeenCalled();
-
-    vi.useRealTimers();
-  });
-
+describe('C2: pre-fanout gate', () => {
   it('test_routeInbound_pass_path_unchanged', async () => {
     const { getAgentGroup } = await import('./db/agent-groups.js');
     const mg = makeMg();
@@ -671,24 +583,24 @@ describe('thread context fetch', () => {
     const fetchThreadHistory = vi.fn().mockResolvedValue([
       {
         sender: 'Operator',
-        text: '@Example Agent do you have access to my Pocket meetings?',
-        timestamp: '2026-06-28T22:00:00.000Z',
+        text: '@Example Agent can you open my Recorder notes?',
+        timestamp: '2026-01-15T09:00:00.000Z',
         isAnchor: true,
       },
       {
         sender: 'assistant',
-        text: 'Pocket yes, fully wired.',
-        timestamp: '2026-06-28T22:39:40.000Z',
+        text: 'Recorder yes, set up.',
+        timestamp: '2026-01-15T09:40:00.000Z',
       },
       {
         sender: 'Operator',
         text: 'old user follow-up before the prior response finished',
-        timestamp: '2026-06-28T22:38:00.000Z',
+        timestamp: '2026-01-15T09:38:00.000Z',
       },
       {
-        sender: 'Sam',
+        sender: 'Test Person Three',
         text: 'fresh context after the prior response',
-        timestamp: '2026-06-28T23:00:00.000Z',
+        timestamp: '2026-01-15T10:00:00.000Z',
       },
     ]);
 
@@ -729,20 +641,20 @@ describe('thread context fetch', () => {
         agent_provider: null,
         status: 'active',
         container_status: 'idle',
-        last_active: '2026-06-28T22:36:57.000Z',
-        last_outbound_at: '2026-06-28 22:39:40',
+        last_active: '2026-01-15T09:30:00.000Z',
+        last_outbound_at: '2026-01-15 09:40:00',
         // A session that has posted an outbound is engaged by definition —
         // migration 052 backfills exactly this for pre-existing rows. Without
         // it the fixture would describe a state that cannot occur, and the
         // backfill would (correctly) replay the thread from the top.
-        engaged_at: '2026-06-28T22:36:57.000Z',
+        engaged_at: '2026-01-15T09:30:00.000Z',
         created_at: new Date().toISOString(),
       },
       created: false,
     });
 
     await routeInbound(
-      makeChatEvent('@Example Agent great, I created staging', {
+      makeChatEvent('@Example Agent thanks, the sample page is ready', {
         channelType: 'discord',
         platformId: 'discord:g:c',
         threadId: 'discord:g:c:t',
@@ -750,8 +662,8 @@ describe('thread context fetch', () => {
         message: {
           id: 'latest-msg',
           kind: 'chat-sdk',
-          content: JSON.stringify({ sender: 'Operator', text: '@Example Agent great, I created staging' }),
-          timestamp: '2026-06-28T23:32:27.486Z',
+          content: JSON.stringify({ sender: 'Operator', text: '@Example Agent thanks, the sample page is ready' }),
+          timestamp: '2026-01-15T10:30:00.000Z',
           isMention: true,
           isGroup: true,
         },
@@ -766,10 +678,10 @@ describe('thread context fetch', () => {
     const written = vi.mocked(writeSessionMessageIfNew).mock.calls[0]![2];
     const text = JSON.parse(written.content).text as string;
     expect(text).toContain('[New in thread since last response]');
-    expect(text).toContain('Sam: fresh context after the prior response');
-    expect(text).toContain('[Latest message]\n@Example Agent great, I created staging');
-    expect(text).not.toContain('Pocket meetings');
-    expect(text).not.toContain('Pocket yes');
+    expect(text).toContain('Test Person Three: fresh context after the prior response');
+    expect(text).toContain('[Latest message]\n@Example Agent thanks, the sample page is ready');
+    expect(text).not.toContain('Recorder notes');
+    expect(text).not.toContain('Recorder yes');
     expect(text).not.toContain('old user follow-up');
   });
 });
@@ -971,131 +883,11 @@ describe('workspace-trust auto-wire inherits voice and engagement defaults', () 
   });
 });
 
-describe('34: pre-fanout intercept fan-out dedup + denial reply', () => {
-  it('always intercepts in a DM even without a platform-confirmed mention', async () => {
-    const mg = makeMg({ id: 'mg-1', is_group: 0 });
-    vi.mocked(getMessagingGroupWithAgentCount).mockResolvedValue({ mg, agentCount: 1 });
-    vi.mocked(getMessagingGroupAgents).mockResolvedValue([makeAgent()]);
-    const handlerSpy = vi.fn().mockResolvedValue(undefined);
-    registerInterceptHandler('dashboard_token_issue', handlerSpy);
-
-    const text = '/dashboard-token';
-    const event = makeChatEvent(text, { isDM: true, message: { ...makeChatEvent(text).message, isMention: false } });
-    await routeInbound(event);
-
-    expect(handlerSpy).toHaveBeenCalledOnce();
-  });
-
-  it('skips interception when the raw text names a different bot (not addressed to me)', async () => {
-    const mg = makeMg({ id: 'mg-1', is_group: 1 });
-    vi.mocked(getMessagingGroupWithAgentCount).mockResolvedValue({ mg, agentCount: 1 });
-    vi.mocked(getMessagingGroupAgents).mockResolvedValue([makeAgent()]);
-    const handlerSpy = vi.fn().mockResolvedValue(undefined);
-    registerInterceptHandler('dashboard_token_issue', handlerSpy);
-
-    // Platform-confirmed isMention is false for THIS bot (only some other bot
-    // was actually @-mentioned) — my own inbound event never claims isMention.
-    const text = '<@OTHERBOT> /dashboard-token';
-    const event = makeChatEvent(text, { isDM: false, message: { ...makeChatEvent(text).message, isMention: false } });
-    await routeInbound(event);
-
-    expect(handlerSpy).not.toHaveBeenCalled();
-    expect(getDeliveryAdapter).not.toHaveBeenCalled();
-  });
-
-  it('a bare unmentioned command in a group picks itself when it wins the deterministic tiebreak', async () => {
-    const mg = makeMg({ id: 'mg-1', is_group: 1 });
-    vi.mocked(getMessagingGroupWithAgentCount).mockResolvedValue({ mg, agentCount: 1 });
-    vi.mocked(getMessagingGroupAgents).mockResolvedValue([makeAgent()]);
-    mockInterceptTiebreakWinner('mg-1');
-    const handlerSpy = vi.fn().mockResolvedValue(undefined);
-    registerInterceptHandler('dashboard_token_issue', handlerSpy);
-
-    const text = '/dashboard-token';
-    const event = makeChatEvent(text, { isDM: false, message: { ...makeChatEvent(text).message, isMention: false } });
-    await routeInbound(event);
-
-    expect(handlerSpy).toHaveBeenCalledOnce();
-  });
-
-  it('a bare unmentioned command stays silent when a sibling wiring wins the tiebreak', async () => {
-    const mg = makeMg({ id: 'mg-1', is_group: 1 });
-    vi.mocked(getMessagingGroupWithAgentCount).mockResolvedValue({ mg, agentCount: 1 });
-    vi.mocked(getMessagingGroupAgents).mockResolvedValue([makeAgent()]);
-    mockInterceptTiebreakWinner('mg-sibling-wins');
-    const handlerSpy = vi.fn().mockResolvedValue(undefined);
-    registerInterceptHandler('dashboard_token_issue', handlerSpy);
-
-    const text = '/dashboard-token';
-    const event = makeChatEvent(text, { isDM: false, message: { ...makeChatEvent(text).message, isMention: false } });
-    await routeInbound(event);
-
-    expect(handlerSpy).not.toHaveBeenCalled();
-  });
-
-  it('fails open (still answers) when the tiebreak query finds no sibling candidates', async () => {
-    const mg = makeMg({ id: 'mg-1', is_group: 1 });
-    vi.mocked(getMessagingGroupWithAgentCount).mockResolvedValue({ mg, agentCount: 1 });
-    vi.mocked(getMessagingGroupAgents).mockResolvedValue([makeAgent()]);
-    mockInterceptTiebreakWinner(undefined);
-    const handlerSpy = vi.fn().mockResolvedValue(undefined);
-    registerInterceptHandler('dashboard_token_issue', handlerSpy);
-
-    const text = '/dashboard-token';
-    const event = makeChatEvent(text, { isDM: false, message: { ...makeChatEvent(text).message, isMention: false } });
-    await routeInbound(event);
-
-    expect(handlerSpy).toHaveBeenCalledOnce();
-  });
-
-  it('replies with a safe, non-leaky denial exactly once when the addressed agent denies', async () => {
-    vi.mocked(isAnyAdmin).mockResolvedValue(false);
-    const mg = makeMg({ id: 'mg-1', channel_type: 'slack-test', platform_id: 'platform-1', is_group: 0 });
-    vi.mocked(getMessagingGroupWithAgentCount).mockResolvedValue({ mg, agentCount: 1 });
-    vi.mocked(getMessagingGroupAgents).mockResolvedValue([makeAgent()]);
-    // eslint-disable-next-line @typescript-eslint/no-explicit-any
-    const deliverSpy = vi.fn().mockResolvedValue(undefined) as any;
-    vi.mocked(getDeliveryAdapter).mockReturnValue({ deliver: deliverSpy });
-
-    await routeInbound(makeChatEvent('/dashboard-token'));
-
-    expect(deliverSpy).toHaveBeenCalledOnce();
-    const [channelType, platformId, , kind, content] = deliverSpy.mock.calls[0];
-    expect(channelType).toBe('slack-test');
-    expect(platformId).toBe('platform-1');
-    expect(kind).toBe('chat');
-    const parsed = JSON.parse(content as string);
-    expect(parsed.text).toBe("You don't have access to run /dashboard-token. Ask an admin to add you.");
-    // No credential value, internal role-table name, or user-id leakage.
-    expect(parsed.text.toLowerCase()).not.toMatch(/owner|scoped|user_role|\bu1\b/);
-    expect(writeOutboundDirect).not.toHaveBeenCalled();
-    // The notices go through the outbound funnel now, so this guard names
-    // that spy too — asserting only on the session op would be vacuous.
-    expect(outboundSessionWrite).not.toHaveBeenCalled();
-  });
-
-  it('does not send a duplicate denial from a non-responding sibling', async () => {
-    vi.mocked(isAnyAdmin).mockResolvedValue(false);
-    const mg = makeMg({ id: 'mg-1', is_group: 1 });
-    vi.mocked(getMessagingGroupWithAgentCount).mockResolvedValue({ mg, agentCount: 1 });
-    vi.mocked(getMessagingGroupAgents).mockResolvedValue([makeAgent()]);
-    mockInterceptTiebreakWinner('mg-sibling-wins');
-    // eslint-disable-next-line @typescript-eslint/no-explicit-any
-    const deliverSpy = vi.fn().mockResolvedValue(undefined) as any;
-    vi.mocked(getDeliveryAdapter).mockReturnValue({ deliver: deliverSpy });
-
-    const text = '/dashboard-token';
-    const event = makeChatEvent(text, { isDM: false, message: { ...makeChatEvent(text).message, isMention: false } });
-    await routeInbound(event);
-
-    expect(deliverSpy).not.toHaveBeenCalled();
-  });
-
+describe('34: ordinary fan-out is untouched by addressing', () => {
   it('regression: non-command messages still fan out normally regardless of addressing', async () => {
     const { getAgentGroup } = await import('./db/agent-groups.js');
     const mg = makeMg({ id: 'mg-1', is_group: 1 });
-    // pattern engage_mode with isMention:false — proves the new sole-responder
-    // gate (intercept/deny only) never touches ordinary engage evaluation.
+    // pattern engage_mode with isMention:false: ordinary engage evaluation, no command gate involved.
     const agent = makeAgent({ engage_mode: 'pattern', engage_pattern: '.' });
     vi.mocked(getMessagingGroupWithAgentCount).mockResolvedValue({ mg, agentCount: 1 });
     vi.mocked(getMessagingGroupAgents).mockResolvedValue([agent]);
@@ -1242,13 +1034,13 @@ describe('router notices survive a session whose inbound.db is gone', () => {
   it('writes the flag confirmation when only outbound.db is present', async () => {
     sessionFiles.inbound = false;
     sessionFiles.outbound = true;
-    vi.mocked(parseMessageFlags).mockReturnValue({
+    vi.mocked(parseMessageFlags).mockReturnValueOnce({
       intent: { turnEffort: 'max' },
       errors: [],
       warnings: [],
       cleanedText: 'hello',
     });
-    vi.mocked(formatFlagConfirmation).mockReturnValue('Effort set to max.');
+    vi.mocked(formatFlagConfirmation).mockReturnValueOnce('Effort set to max.');
 
     await routeAs('-e max hello');
 
@@ -1443,5 +1235,73 @@ describe('an addressed message that wakes no agent says why', () => {
     expect(deferChannelIngress).toHaveBeenCalledOnce();
     expect(completeChannelIngress).not.toHaveBeenCalled();
     expect(notWokenLines()).toEqual([]);
+  });
+});
+
+describe('/kill at the router: a person in a room, never a bot, and only an admin for a shared session', () => {
+  const session = {
+    id: 's-1',
+    agent_group_id: 'ag-1',
+    messaging_group_id: 'mg-1',
+    thread_id: null,
+    agent_provider: null,
+    status: 'active' as const,
+    container_status: 'idle' as const,
+    last_active: null,
+    created_at: new Date().toISOString(),
+  };
+
+  async function routeKill(opts: {
+    isBot?: boolean;
+    sessionMode?: MessagingGroupAgent['session_mode'];
+  }): Promise<void> {
+    const { getAgentGroup } = await import('./db/agent-groups.js');
+    const mg = makeMg({ id: 'mg-1', channel_type: 'slack-test', platform_id: 'platform-1', is_group: 0 });
+    vi.mocked(getMessagingGroupWithAgentCount).mockResolvedValue({ mg, agentCount: 1 });
+    vi.mocked(getMessagingGroupAgents).mockResolvedValue([
+      makeAgent({ session_mode: opts.sessionMode ?? 'per-thread' }),
+    ]);
+    vi.mocked(getAgentGroup).mockResolvedValue({
+      id: 'ag-1',
+      name: 'Test Agent',
+      folder: 'test',
+      agent_provider: null,
+      created_at: new Date().toISOString(),
+    });
+    vi.mocked(resolveSession).mockResolvedValue({ session, created: false });
+    vi.mocked(getSession).mockResolvedValue(session);
+    vi.mocked(wakeContainer).mockResolvedValue(false);
+    const event = makeChatEvent('/kill');
+    event.message.content = JSON.stringify({ text: '/kill', author: { isBot: opts.isBot === true } });
+    await routeInbound(event);
+  }
+
+  const written = (): string[] =>
+    vi.mocked(writeSessionMessageIfNew).mock.calls.map((c) => JSON.parse(c[2].content).text as string);
+  const denials = (): unknown[] => outboundSessionWrite.mock.calls;
+
+  it("writes a non-admin person's /kill into a per-thread session", async () => {
+    await routeKill({});
+    expect(written()).toEqual(['/kill']);
+    expect(denials()).toHaveLength(0);
+  });
+
+  it("drops a bot's /kill, a sibling agent's included, without writing or answering it", async () => {
+    await routeKill({ isBot: true });
+    expect(written()).toEqual([]);
+    expect(denials()).toHaveLength(0);
+  });
+
+  it("refuses a non-admin's /kill for an agent-shared session, and tells them", async () => {
+    await routeKill({ sessionMode: 'agent-shared' });
+    expect(written()).toEqual([]);
+    expect(JSON.parse((denials()[0] as [{ content: string }])[0].content).text).toContain('Permission denied: /kill');
+  });
+
+  it("writes an admin's /kill for an agent-shared session", async () => {
+    const { hasAdminPrivilege } = await import('./modules/permissions/db/user-roles.js');
+    vi.mocked(hasAdminPrivilege).mockReturnValue(true);
+    await routeKill({ sessionMode: 'agent-shared' });
+    expect(written()).toEqual(['/kill']);
   });
 });

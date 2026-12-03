@@ -109,13 +109,31 @@ vi.mock('./modules/approvals/index.js', async (importOriginal) => ({
   ...(await importOriginal<typeof import('./modules/approvals/index.js')>()),
   sweepAwaitingReasonRejects: async () => undefined,
 }));
-vi.mock('./dashboard/session-title-sweep.js', async (importOriginal) => ({
-  ...(await importOriginal<typeof import('./dashboard/session-title-sweep.js')>()),
-  runSessionTitleSweep: async () => undefined,
+const oauth = vi.hoisted(() => ({ refreshHangs: false, rows: [] as unknown[] }));
+vi.mock('./modules/mcp-oauth/service.js', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('./modules/mcp-oauth/service.js')>()),
+  refreshExpiringMcpOAuthIntegrations: () =>
+    oauth.refreshHangs
+      ? new Promise(() => undefined)
+      : Promise.resolve({ checked: 0, refreshed: [], failed: [], needsLogin: [] }),
 }));
-vi.mock('./dashboard/db/dashboard-tokens.js', async (importOriginal) => ({
-  ...(await importOriginal<typeof import('./dashboard/db/dashboard-tokens.js')>()),
-  pruneDashboardTokens: () => undefined,
+vi.mock('./db/mcp-oauth-integrations.js', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('./db/mcp-oauth-integrations.js')>()),
+  listMcpOAuthIntegrations: async () => oauth.rows,
+}));
+const ownerPages = vi.hoisted(() => [] as Array<{ title: string; body: string; code: number; dmOnly?: boolean }>);
+const pageFailures = vi.hoisted(() => ({ remaining: 0 }));
+vi.mock('./notify-owner.js', () => ({
+  notifyOwner: async (opts: { title: string; body: string; dmOnly?: boolean }) => {
+    const code = pageFailures.remaining > 0 ? 1 : 0;
+    if (code) pageFailures.remaining--;
+    ownerPages.push({ title: opts.title, body: opts.body, code, dmOnly: opts.dmOnly });
+    return { code, message: code ? 'slack down' : 'delivered' };
+  },
+}));
+vi.mock('./modules/sweep-central/session-title-sweep.js', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('./modules/sweep-central/session-title-sweep.js')>()),
+  runSessionTitleSweep: async () => undefined,
 }));
 
 import { SWEEP_INTERVAL_MS, SWEEP_TICK_STALL_MS, startHostSweep, stopHostSweep } from './host-sweep.js';
@@ -127,6 +145,7 @@ import './modules/sweep-orchestrator/index.js';
 // T13 (storage-maintenance), the probe for how far a tick got; its body is the
 // storage worker mock above.
 import './modules/sweep-storage/index.js';
+import './modules/mcp-oauth/index.js';
 
 describe('host sweep reschedule', () => {
   beforeEach(() => {
@@ -136,6 +155,8 @@ describe('host sweep reschedule', () => {
     // Truncate, never reassign: the tripwire factory closed over THIS array.
     spawnAttempts.length = 0;
     storageRuns.count = 0;
+    ownerPages.length = 0;
+    pageFailures.remaining = 0;
   });
 
   afterEach(() => {
@@ -205,6 +226,116 @@ describe('host sweep reschedule', () => {
     await vi.advanceTimersByTimeAsync(SWEEP_INTERVAL_MS);
     await vi.waitFor(() => expect(mockRunReconcilerSweep).toHaveBeenCalledTimes(2));
     error.mockRestore();
+  });
+
+  it("pages the owner's DM when it abandons a stalled duty, and again only after the duty recovered and stuck again", async () => {
+    let release: () => void = () => {};
+    mockRunReconcilerSweep.mockImplementationOnce(
+      () =>
+        new Promise<void>((resolve) => {
+          release = resolve;
+        }),
+    );
+    const error = vi.spyOn(log, 'error').mockImplementation(() => {});
+
+    startHostSweep();
+    await vi.waitFor(() => expect(mockRunReconcilerSweep).toHaveBeenCalledTimes(1));
+    expect(ownerPages).toEqual([]);
+
+    await vi.advanceTimersByTimeAsync(SWEEP_TICK_STALL_MS);
+    await vi.waitFor(() => expect(ownerPages).toHaveLength(1));
+    expect(ownerPages[0]).toMatchObject({ title: 'Host sweep stalled on orchestrator-reconciler', dmOnly: true });
+    expect(ownerPages[0].body).toContain('sudo systemctl restart nanoclaw-v2');
+    await vi.advanceTimersByTimeAsync(SWEEP_INTERVAL_MS);
+    expect(ownerPages).toHaveLength(1);
+
+    release();
+    await vi.advanceTimersByTimeAsync(SWEEP_INTERVAL_MS);
+    mockRunReconcilerSweep.mockImplementationOnce(() => new Promise<void>((resolve) => (release = resolve)));
+    await vi.advanceTimersByTimeAsync(SWEEP_INTERVAL_MS);
+    await vi.advanceTimersByTimeAsync(SWEEP_TICK_STALL_MS);
+    await vi.waitFor(() => expect(ownerPages).toHaveLength(2));
+    release();
+    await vi.advanceTimersByTimeAsync(0);
+    error.mockRestore();
+  });
+
+  it('pages a stalled duty again on a later tick when the first page could not be sent', async () => {
+    let release: () => void = () => {};
+    mockRunReconcilerSweep.mockImplementationOnce(
+      () =>
+        new Promise<void>((resolve) => {
+          release = resolve;
+        }),
+    );
+    pageFailures.remaining = 1;
+    const error = vi.spyOn(log, 'error').mockImplementation(() => {});
+    const warn = vi.spyOn(log, 'warn').mockImplementation(() => {});
+
+    startHostSweep();
+    await vi.waitFor(() => expect(mockRunReconcilerSweep).toHaveBeenCalledTimes(1));
+    await vi.advanceTimersByTimeAsync(SWEEP_TICK_STALL_MS);
+    await vi.waitFor(() => expect(ownerPages).toHaveLength(1));
+    expect(ownerPages[0].code).toBe(1);
+
+    await vi.advanceTimersByTimeAsync(SWEEP_INTERVAL_MS);
+    await vi.waitFor(() => expect(ownerPages).toHaveLength(2));
+    expect(ownerPages[1]).toMatchObject({ title: 'Host sweep stalled on orchestrator-reconciler', code: 0 });
+
+    await vi.advanceTimersByTimeAsync(SWEEP_INTERVAL_MS);
+    expect(ownerPages).toHaveLength(2);
+    release();
+    await vi.advanceTimersByTimeAsync(0);
+    error.mockRestore();
+    warn.mockRestore();
+  });
+
+  it('keeps paging OAuth integrations while the refresh duty is stuck under an abandoned tick', async () => {
+    oauth.refreshHangs = true;
+    const now = Date.now();
+    oauth.rows = [
+      {
+        name: 'alpha-docs',
+        agent_group_id: 'ag-test',
+        mcp_url: 'https://alpha-docs.example.test/mcp',
+        resource: null,
+        grant_type: 'authorization_code',
+        authorization_endpoint: 'https://auth.alpha-docs.example.test/authorize',
+        token_endpoint: 'https://auth.alpha-docs.example.test/token',
+        registration_endpoint: null,
+        issuer: null,
+        scopes: null,
+        redirect_uri: 'http://127.0.0.1:8765/callback',
+        bearer_secret_name: 'alpha-docs-bearer',
+        bearer_secret_id: 'id-alpha-docs',
+        host_pattern: 'alpha-docs.example.test',
+        path_pattern: null,
+        status: 'active',
+        status_detail: null,
+        expires_at: new Date(now + 5 * 60_000).toISOString(),
+        last_refresh_at: new Date(now - 55 * 60_000).toISOString(),
+        created_at: new Date(now - 120 * 60_000).toISOString(),
+        updated_at: new Date(now - 55 * 60_000).toISOString(),
+      },
+    ];
+    const error = vi.spyOn(log, 'error').mockImplementation(() => {});
+    const warn = vi.spyOn(log, 'warn').mockImplementation(() => {});
+
+    startHostSweep();
+    await vi.advanceTimersByTimeAsync(SWEEP_TICK_STALL_MS);
+    await vi.advanceTimersByTimeAsync(3 * SWEEP_INTERVAL_MS);
+    await vi.waitFor(() =>
+      expect(ownerPages.map((p) => p.title)).toEqual(
+        expect.arrayContaining([
+          'Host sweep stalled on mcp-oauth-refresh',
+          'OAuth integration alpha-docs: token expired',
+        ]),
+      ),
+    );
+    oauth.refreshHangs = false;
+    oauth.rows = [];
+    error.mockRestore();
+    warn.mockRestore();
   });
 
   // A session the host cannot open used to return the same silent quiet-until

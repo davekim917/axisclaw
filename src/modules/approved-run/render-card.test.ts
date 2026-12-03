@@ -2,9 +2,10 @@ import { createHash } from 'node:crypto';
 
 import { describe, expect, it } from 'vitest';
 
+import { QUESTION_MAX } from './card.js';
 import { renderCardQuestion, renderResponseForAgent, renderRunReport } from './render-card.js';
 import { maskValue, requestRef } from './render-mask.js';
-import { classifyRenderRequest } from './render-request.js';
+import { MAX_CALLS, classifyRenderRequest } from './render-request.js';
 import type { RenderTarget } from './targets.js';
 
 const SRV = 'srv-aaaaaaaaaaaaaaaaaaaa';
@@ -137,5 +138,195 @@ describe('renderResponseForAgent', () => {
     expect(text).toContain(maskValue('hunter2', KEY));
     expect(text).not.toContain('"hunter2"');
     expect(renderResponseForAgent(TARGET, c, { kind: 'unknown', detail: 'x' }, KEY)).toBe('');
+  });
+});
+
+describe('a batch card', () => {
+  const CRN = SRV;
+  const job = (from: string) => ({
+    method: 'POST',
+    path: `/v1/services/${CRN}/jobs`,
+    body: {
+      startCommand: `/app/widget-sync/worker/run-task.sh forecast-backfillx acmeclient ${from} 2026-03-01 2026-04-01`,
+      planId: 'plan-xyz-001',
+    },
+  });
+  const ask = (calls: unknown[]) =>
+    renderCardQuestion(TARGET, classifyRenderRequest(TARGET, { calls }), 'a'.repeat(64), ['Alice'], KEY);
+
+  it('shows every call verbatim and numbered, says a shared sentence once, and that calls go back to back', () => {
+    const calls = ['2025-11-01', '2026-02-01', '2026-05-01', '2026-08-01'].map(job);
+    const q = ask(calls);
+    for (const [i, call] of calls.entries()) {
+      expect(q).toContain(`${i + 1}. POST ${call.path}`);
+      expect(q).toContain(call.body.startCommand);
+    }
+    expect(q.split('Runs a one-off job on **Acme backend**')).toHaveLength(2);
+    expect(q).toContain('4 calls · on approval: the host sends them once each, in this order');
+    expect(q).toContain('without waiting for a job one starts to finish');
+    expect(q).toContain('it stops at the first call Render refuses or does not answer');
+  });
+
+  it('fits four production back-test jobs on one Discord-sized card', () => {
+    expect(ask(['2025-11-01', '2026-02-01', '2026-05-01', '2026-08-01'].map(job)).length).toBeLessThanOrEqual(
+      QUESTION_MAX,
+    );
+  });
+  it('masks each env value by its own key, and gives each masked value its own warning', () => {
+    const q = ask([
+      { method: 'PUT', path: `/v1/services/${SRV}/env-vars/NODE_ENV`, body: { value: 'production' } },
+      { method: 'PUT', path: `/v1/services/${SRV}/env-vars/JWT_SECRET`, body: { value: 'hunter2' } },
+    ]);
+    expect(q).toContain('"value": "production"');
+    expect(q).toContain(maskValue('hunter2', KEY));
+    expect(q).not.toContain('hunter2"');
+    expect(q).toContain(
+      `Sets env var \`JWT_SECRET\` on **Acme backend** (\`${SRV}\`). The old value is not kept; undoing this means setting it again. The card masks`,
+    );
+    expect(q.split('The card masks')).toHaveLength(2);
+  });
+
+  it('refuses, never truncates, a batch too long for the card', () => {
+    expect(() => ask(Array.from({ length: MAX_CALLS }, (_, i) => job(`2026-01-${i}`)))).toThrow(
+      'the calls are too long to show in full on one card; send fewer calls per request',
+    );
+  });
+
+  it('refuses a batch holding a call it could not show as written', () => {
+    expect(() =>
+      ask([
+        job('2026-01-01'),
+        { method: 'POST', path: `/v1/services/${SRV}/jobs`, body: { startCommand: 'echo ```' } },
+      ]),
+    ).toThrow(/cannot show as written/);
+  });
+});
+
+describe('a batch report', () => {
+  const calls = [
+    { method: 'DELETE', path: `/v1/services/${SRV}/env-vars/A` },
+    { method: 'DELETE', path: `/v1/services/${SRV}/env-vars/B` },
+    { method: 'DELETE', path: `/v1/services/${SRV}/env-vars/C` },
+  ];
+  const c = classifyRenderRequest(TARGET, { calls });
+  const SHA = 'a'.repeat(64);
+  const head = `Approved by Alice. Acme Render run \`r-1\` (request \`${requestRef(SHA, KEY)}\`), 3 calls`;
+  const line = (n: number, letter: string) => `${n}. \`DELETE /v1/services/${SRV}/env-vars/${letter}\``;
+
+  it.each([
+    [
+      { kind: 'refused' as const, detail: 'the token belongs to usr-x' },
+      `${head}: nothing was sent. the token belongs to usr-x`,
+    ],
+    [
+      {
+        kind: 'batch' as const,
+        total: 3,
+        results: [1, 2, 3].map(() => ({ kind: 'ok' as const, status: 204, body: null })),
+      },
+      `${head}: all 3 calls done.\n✓ ${line(1, 'A')}: done (HTTP 204)\n✓ ${line(2, 'B')}: done (HTTP 204)\n✓ ${line(3, 'C')}: done (HTTP 204)`,
+    ],
+    [
+      {
+        kind: 'batch' as const,
+        total: 3,
+        results: [
+          { kind: 'ok' as const, status: 204, body: null },
+          { kind: 'failed' as const, status: 404, body: {} },
+        ],
+      },
+      `${head}: 1 of 3 calls done.\n✓ ${line(1, 'A')}: done (HTTP 204)\n✗ ${line(2, 'B')}: Render refused it (HTTP 404); nothing changed\n· ${line(3, 'C')}: not sent\nNothing after call 2 was sent; a retry is a new proposal for calls 3–3.`,
+    ],
+    [
+      {
+        kind: 'batch' as const,
+        total: 3,
+        results: [{ kind: 'unknown' as const, detail: 'no answer from Render: timeout' }],
+      },
+      `${head}: 0 of 3 calls done.\n? ${line(1, 'A')}: outcome unknown (no answer from Render: timeout)\n· ${line(2, 'B')}: not sent\n· ${line(3, 'C')}: not sent\nCheck the resource in the Render dashboard before proposing call 1 again.\nNothing after call 1 was sent; a retry is a new proposal for calls 2–3.`,
+    ],
+  ])('says which calls landed, which is unknown and which were never sent (%#)', (result, text) => {
+    expect(renderRunReport(TARGET, 'r-1', SHA, 'Alice', c, result, KEY)).toBe(text);
+  });
+
+  it('names the job each done call started', () => {
+    const batch = classifyRenderRequest(TARGET, {
+      calls: [
+        { method: 'POST', path: `/v1/services/${SRV}/jobs`, body: { startCommand: 'x' } },
+        { method: 'DELETE', path: `/v1/services/${SRV}/env-vars/A` },
+      ],
+    });
+    const text = renderRunReport(
+      TARGET,
+      'r-1',
+      SHA,
+      'Alice',
+      batch,
+      {
+        kind: 'batch',
+        total: 2,
+        results: [
+          { kind: 'ok', status: 201, body: { id: 'job-1' } },
+          { kind: 'ok', status: 204, body: { id: 'not-a-job' } },
+        ],
+      },
+      KEY,
+    );
+    expect(text).toContain(`✓ 1. \`POST /v1/services/${SRV}/jobs\`: done (HTTP 201, job \`job-1\`)`);
+    expect(text).toContain(`✓ ${line(2, 'A')}: done (HTTP 204)`);
+    expect(text).not.toContain('not-a-job');
+  });
+
+  it("gives the agent each call's answer, masked by that call", () => {
+    const batch = classifyRenderRequest(TARGET, {
+      calls: [
+        { method: 'POST', path: `/v1/services/${SRV}/jobs`, body: { startCommand: 'x' } },
+        { method: 'PUT', path: `/v1/services/${SRV}/env-vars/JWT_SECRET`, body: { value: 'hunter2' } },
+      ],
+    });
+    const text = renderResponseForAgent(
+      TARGET,
+      batch,
+      {
+        kind: 'batch',
+        total: 2,
+        results: [
+          { kind: 'ok', status: 201, body: { id: 'job-1' } },
+          { kind: 'ok', status: 200, body: { key: 'JWT_SECRET', value: 'hunter2' } },
+        ],
+      },
+      KEY,
+    );
+    expect(text).toContain('Call 1: job job-1; {"id":"job-1"}');
+    const big = renderResponseForAgent(
+      TARGET,
+      batch,
+      {
+        kind: 'batch',
+        total: 2,
+        results: [
+          { kind: 'ok', status: 201, body: { log: 'x'.repeat(10_000) } },
+          { kind: 'ok', status: 201, body: { id: 'job-2' } },
+        ],
+      },
+      KEY,
+    );
+    expect(big).toContain('Call 2: {"id":"job-2"}');
+    const late = renderResponseForAgent(
+      TARGET,
+      batch,
+      {
+        kind: 'batch',
+        total: 2,
+        results: [
+          { kind: 'ok', status: 201, body: { log: 'x'.repeat(10_000), id: 'job-3' } },
+          { kind: 'ok', status: 200, body: {} },
+        ],
+      },
+      KEY,
+    );
+    expect(late).toContain('Call 1: job job-3; {"log":"xxx');
+    expect(text).toContain(maskValue('hunter2', KEY));
+    expect(text).not.toContain('"hunter2"');
   });
 });

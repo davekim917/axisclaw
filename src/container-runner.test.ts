@@ -141,7 +141,7 @@ import {
   serializeMcpServersEnv,
   resolveAnthropicAuth,
   assertWikiEgressAllowed,
-  materializeCodexFallbackRuntime,
+  stageCodexHome,
   resolveProviderName,
   channelInstructionsMounts,
   captureContainerStderr,
@@ -168,9 +168,10 @@ import {
   renderCapabilitiesSnapshot,
   resolveScanPolicyHooksMount,
   canonicalGitControlMounts,
-  codexFamilyAliasEnv,
+  modelAliasEnv,
 } from './container-runner.js';
 import { CODEX_FAMILY_DEFAULTS } from './flag-parser.js';
+import { buildContainerCodexConfig } from './providers/codex.js';
 import { effectiveMcpServers } from './fleet-mcp-servers.js';
 import { DEFAULT_FLEET_MCP_SERVERS } from './fleet-mcp-default-servers.js';
 import type { McpServerConfig } from './container-config.js';
@@ -183,7 +184,6 @@ import {
 import { repositoryConfigPath, safeGitConfigSet } from './safe-git.js';
 import { formatMemoryMb, resolveContainerResources } from './container-resources.js';
 import { mergeWorkgroupAndGroupSecrets } from './onecli-secrets.js';
-import { getProviderContainerConfig } from './providers/provider-container-registry.js';
 import { log } from './log.js';
 import { closeDb, getRawDb, initTestDb } from './db/connection.js';
 import { withCentralSync } from './db/central-lease.js';
@@ -191,6 +191,7 @@ import { initMigratedTestDb } from './db/index.js';
 import { allowSubprocess } from './test-hermeticity.js';
 import type { MemoryAdmissionResult } from './memory-admission.js';
 import type { Session } from './types.js';
+import { openCodeModelAliases } from './opencode-model-aliases.js';
 
 // The public export seeds no fleet MCP servers; src/fleet-mcp-default-servers.test.ts keeps the seed non-empty here.
 const itSeeded = it.skipIf(Object.keys(DEFAULT_FLEET_MCP_SERVERS).length === 0);
@@ -1165,251 +1166,92 @@ describe('Docker environment argument materialization', () => {
   });
 });
 
-describe('codex provider host auth', () => {
-  function makeHome(): string {
-    return fs.mkdtempSync(path.join(os.tmpdir(), 'nanoclaw-codex-home-'));
-  }
+describe('stageCodexHome', () => {
+  const account = {
+    hostHome: '/host/.codex-containers-secondary',
+    containerPath: '/home/node/.codex-fallback-1',
+    loginMountPath: '/home/node/.codex-logins/2',
+  };
 
-  function makeSessionDir(): string {
-    return fs.mkdtempSync(path.join(os.tmpdir(), 'nanoclaw-codex-session-'));
-  }
-
-  function writeAuth(dir: string, value: string): void {
-    fs.mkdirSync(dir, { recursive: true });
-    fs.writeFileSync(path.join(dir, 'auth.json'), JSON.stringify({ account: value }));
-  }
-
-  function copiedAuth(sessionDir: string): unknown {
-    return JSON.parse(fs.readFileSync(path.join(sessionDir, 'codex', 'auth.json'), 'utf-8'));
-  }
-
-  it('copies scoped Codex auth for the agent group folder without DB lookup', async () => {
-    const home = makeHome();
-    const sessionDir = makeSessionDir();
-    writeAuth(path.join(home, '.codex'), 'global');
-    writeAuth(path.join(home, '.codex-example-retail-codex'), 'example-retail');
-
-    const fn = getProviderContainerConfig('codex');
-    expect(fn).toBeDefined();
-    const contribution = await fn!({
-      sessionDir,
-      agentGroupId: 'ag-does-not-match-folder',
-      agentGroupFolder: 'example-retail-codex',
-      groupDir: sessionDir,
-      selectedSkills: [],
-      hostEnv: { HOME: home } as NodeJS.ProcessEnv,
-      workgroupExcludePlugins: [],
-    });
-
-    expect(copiedAuth(sessionDir)).toEqual({ account: 'example-retail' });
-    expect(contribution.mounts?.[0]).toMatchObject({
-      hostPath: path.join(sessionDir, 'codex'),
-      containerPath: '/home/node/.codex',
-      readonly: false,
-    });
-  });
-
-  it('falls back to global Codex auth when no scoped auth exists', async () => {
-    const home = makeHome();
-    const sessionDir = makeSessionDir();
-    writeAuth(path.join(home, '.codex'), 'global');
-
-    const fn = getProviderContainerConfig('codex');
-    expect(fn).toBeDefined();
-    await fn!({
-      sessionDir,
-      agentGroupId: 'example-retail-codex',
-      agentGroupFolder: 'example-retail-codex',
-      groupDir: sessionDir,
-      selectedSkills: [],
-      hostEnv: { HOME: home } as NodeJS.ProcessEnv,
-      workgroupExcludePlugins: [],
-    });
-
-    expect(copiedAuth(sessionDir)).toEqual({ account: 'global' });
-  });
-});
-
-describe('materializeCodexFallbackRuntime', () => {
-  it('mounts only mutable auth and rollout state from the host home', () => {
+  it('stages a generated config and links into the mounted login; no host path is mounted', () => {
     const root = fs.mkdtempSync(path.join(os.tmpdir(), 'nanoclaw-codex-fb-runtime-'));
-    const hostHome = path.join(root, 'host-home');
     const runtimeHome = path.join(root, 'session', 'fallback-1');
-    fs.mkdirSync(path.join(hostHome, 'sessions'), { recursive: true });
-    fs.mkdirSync(path.join(hostHome, 'plugins', 'cache', 'stale-host-plugin'), { recursive: true });
-    fs.writeFileSync(path.join(hostHome, 'auth.json'), '{"token":"opaque"}');
-    fs.writeFileSync(
-      path.join(hostHome, 'config.toml'),
-      '[plugins."stale@host"]\nenabled = true\n[features]\ncodex_hooks = true\n',
-    );
-
     try {
-      const mounts = materializeCodexFallbackRuntime(
-        { hostPath: hostHome, containerPath: '/home/node/.codex-fallback-1' },
-        runtimeHome,
-      );
+      const mounts = stageCodexHome(runtimeHome, account);
 
       expect(mounts).toEqual([
         { hostPath: runtimeHome, containerPath: '/home/node/.codex-fallback-1', readonly: false },
-        {
-          hostPath: path.join(hostHome, 'auth.json'),
-          containerPath: '/home/node/.codex-fallback-1/auth.json',
-          readonly: false,
-        },
-        {
-          hostPath: path.join(hostHome, 'sessions'),
-          containerPath: '/home/node/.codex-fallback-1/sessions',
-          readonly: false,
-        },
       ]);
       const generated = fs.readFileSync(path.join(runtimeHome, 'config.toml'), 'utf8');
-      expect(generated).toContain('[features]');
-      expect(generated).toContain('[agents]');
-      expect(generated).toContain('multi_agent = true');
-      expect(generated).toContain('fast_mode = false');
-      expect(generated).toContain('context_management = true');
-      expect(generated).not.toContain('remote_control');
-      // Host config never reaches the runtime home — generated base only.
-      expect(generated).not.toContain('stale@host');
-      expect(generated).not.toContain('codex_hooks');
-      expect(fs.existsSync(path.join(runtimeHome, 'auth.json'))).toBe(true);
-      expect(mounts.some((mount) => mount.hostPath.includes('/plugins'))).toBe(false);
+      expect(generated).toBe(buildContainerCodexConfig());
+      expect(fs.readlinkSync(path.join(runtimeHome, 'auth.json'))).toBe('/home/node/.codex-logins/2/auth.json');
+      expect(fs.readlinkSync(path.join(runtimeHome, 'auth.lock'))).toBe('/home/node/.codex-logins/2/auth.lock');
+      expect(fs.lstatSync(path.join(runtimeHome, 'sessions')).isDirectory()).toBe(true);
     } finally {
       fs.rmSync(root, { recursive: true, force: true });
     }
   });
 
-  it('creates first-use rollout persistence and replaces poisoned runtime entries without following them', () => {
+  it('replaces poisoned runtime entries without following them and keeps its own rollouts', () => {
     const root = fs.mkdtempSync(path.join(os.tmpdir(), 'nanoclaw-codex-fb-poisoned-'));
-    const hostHome = path.join(root, 'host-home');
     const runtimeHome = path.join(root, 'session', 'fallback-1');
     const outside = path.join(root, 'outside');
-    fs.mkdirSync(hostHome, { recursive: true });
     fs.mkdirSync(runtimeHome, { recursive: true });
     fs.mkdirSync(path.join(outside, 'tmp', 'marketplaces'), { recursive: true });
     fs.mkdirSync(path.join(outside, 'plugins'), { recursive: true });
     fs.mkdirSync(path.join(outside, 'sessions'), { recursive: true });
-    fs.writeFileSync(path.join(hostHome, 'auth.json'), '{"token":"opaque"}');
-    fs.writeFileSync(path.join(hostHome, 'config.toml'), 'model = "gpt-5.6-terra"\n');
-    fs.writeFileSync(path.join(outside, 'config-victim'), 'keep');
-    fs.writeFileSync(path.join(outside, 'auth-victim'), 'keep');
-    fs.writeFileSync(path.join(outside, 'hooks-victim'), 'keep');
-    fs.symlinkSync(path.join(outside, 'hooks-victim'), path.join(runtimeHome, 'hooks.json'));
+    for (const victim of ['config-victim', 'auth-victim', 'hooks-victim', 'lock-victim']) {
+      fs.writeFileSync(path.join(outside, victim), 'keep');
+    }
     fs.writeFileSync(path.join(outside, 'tmp', 'marketplaces', 'sentinel'), 'keep');
     fs.writeFileSync(path.join(outside, 'plugins', 'sentinel'), 'keep');
     fs.writeFileSync(path.join(outside, 'sessions', 'sentinel'), 'keep');
+    fs.symlinkSync(path.join(outside, 'hooks-victim'), path.join(runtimeHome, 'hooks.json'));
     fs.symlinkSync(path.join(outside, 'tmp'), path.join(runtimeHome, '.tmp'), 'dir');
     fs.symlinkSync(path.join(outside, 'plugins'), path.join(runtimeHome, 'plugins'), 'dir');
     fs.symlinkSync(path.join(outside, 'config-victim'), path.join(runtimeHome, 'config.toml'));
     fs.symlinkSync(path.join(outside, 'auth-victim'), path.join(runtimeHome, 'auth.json'));
+    fs.symlinkSync(path.join(outside, 'lock-victim'), path.join(runtimeHome, 'auth.lock'));
     fs.symlinkSync(path.join(outside, 'sessions'), path.join(runtimeHome, 'sessions'), 'dir');
 
     try {
-      const mounts = materializeCodexFallbackRuntime(
-        { hostPath: hostHome, containerPath: '/home/node/.codex-fallback-1' },
-        runtimeHome,
-      );
-
-      expect(fs.readFileSync(path.join(outside, 'config-victim'), 'utf8')).toBe('keep');
-      expect(fs.readFileSync(path.join(outside, 'auth-victim'), 'utf8')).toBe('keep');
-      expect(fs.readFileSync(path.join(outside, 'hooks-victim'), 'utf8')).toBe('keep');
-      // The guard chain is the image's /etc/codex layer: the home keeps no hooks.json of its own.
-      expect(fs.existsSync(path.join(runtimeHome, 'hooks.json'))).toBe(false);
+      stageCodexHome(runtimeHome, account);
+      for (const victim of ['config-victim', 'auth-victim', 'hooks-victim', 'lock-victim']) {
+        expect(fs.readFileSync(path.join(outside, victim), 'utf8')).toBe('keep');
+      }
       expect(fs.readFileSync(path.join(outside, 'tmp', 'marketplaces', 'sentinel'), 'utf8')).toBe('keep');
       expect(fs.readFileSync(path.join(outside, 'plugins', 'sentinel'), 'utf8')).toBe('keep');
       expect(fs.readFileSync(path.join(outside, 'sessions', 'sentinel'), 'utf8')).toBe('keep');
-      expect(fs.lstatSync(path.join(runtimeHome, 'config.toml')).isFile()).toBe(true);
-      // The host home's config (with its model pin) must not leak; the runtime
-      // gets the generated container base instead.
-      const rewritten = fs.readFileSync(path.join(runtimeHome, 'config.toml'), 'utf8');
-      expect(rewritten).not.toContain('gpt-5.6-terra');
-      expect(rewritten).toContain('sandbox_mode = "workspace-write"');
-      expect(fs.lstatSync(path.join(runtimeHome, 'auth.json')).isFile()).toBe(true);
-      expect(fs.lstatSync(path.join(runtimeHome, 'sessions')).isDirectory()).toBe(true);
+      // The guard chain is the image's /etc/codex layer: the home keeps no hooks.json of its own.
+      expect(fs.existsSync(path.join(runtimeHome, 'hooks.json'))).toBe(false);
       expect(fs.existsSync(path.join(runtimeHome, '.tmp'))).toBe(false);
       expect(fs.existsSync(path.join(runtimeHome, 'plugins'))).toBe(false);
-      expect(fs.lstatSync(path.join(hostHome, 'sessions')).isDirectory()).toBe(true);
-      expect(mounts).toContainEqual({
-        hostPath: path.join(hostHome, 'sessions'),
-        containerPath: '/home/node/.codex-fallback-1/sessions',
-        readonly: false,
-      });
+      expect(fs.readlinkSync(path.join(runtimeHome, 'auth.json'))).toBe('/home/node/.codex-logins/2/auth.json');
+      expect(fs.readlinkSync(path.join(runtimeHome, 'auth.lock'))).toBe('/home/node/.codex-logins/2/auth.lock');
+      expect(fs.lstatSync(path.join(runtimeHome, 'sessions')).isDirectory()).toBe(true);
+
+      // A later spawn keeps the rollouts the last container wrote.
+      const rollout = path.join(runtimeHome, 'sessions', 'rollout-1.jsonl');
+      fs.writeFileSync(rollout, '{}\n');
+      stageCodexHome(runtimeHome, account);
+      expect(fs.readFileSync(rollout, 'utf8')).toBe('{}\n');
     } finally {
       fs.rmSync(root, { recursive: true, force: true });
     }
   });
 
-  it('rejects symlinked runtime roots and fallback source entries', () => {
+  it('rejects a symlinked runtime root', () => {
     const root = fs.mkdtempSync(path.join(os.tmpdir(), 'nanoclaw-codex-fb-root-link-'));
-    const hostHome = path.join(root, 'host-home');
     const outside = path.join(root, 'outside');
     const linkedRuntime = path.join(root, 'runtime-link');
-    fs.mkdirSync(hostHome);
     fs.mkdirSync(outside);
-    fs.writeFileSync(path.join(hostHome, 'auth.json'), '{}');
     fs.symlinkSync(outside, linkedRuntime, 'dir');
-
     try {
-      expect(() =>
-        materializeCodexFallbackRuntime(
-          { hostPath: hostHome, containerPath: '/home/node/.codex-fallback-1' },
-          linkedRuntime,
-        ),
-      ).toThrow(/Unsafe runtime directory/);
-
-      fs.unlinkSync(linkedRuntime);
-      fs.symlinkSync(outside, path.join(hostHome, 'sessions'), 'dir');
-      expect(() =>
-        materializeCodexFallbackRuntime(
-          { hostPath: hostHome, containerPath: '/home/node/.codex-fallback-1' },
-          path.join(root, 'runtime'),
-        ),
-      ).toThrow(/Unsafe fallback sessions directory/);
-
-      fs.unlinkSync(path.join(hostHome, 'sessions'));
-      fs.mkdirSync(path.join(hostHome, 'sessions'));
-      fs.symlinkSync(outside, path.join(hostHome, 'config.toml'), 'dir');
-      // Host config.toml is never read anymore (generated base instead), so a
-      // symlinked host config is inert rather than an error.
-      const mounts = materializeCodexFallbackRuntime(
-        { hostPath: hostHome, containerPath: '/home/node/.codex-fallback-1' },
-        path.join(root, 'runtime'),
-      );
-      expect(mounts.length).toBeGreaterThan(0);
-      expect(fs.readFileSync(path.join(root, 'runtime', 'config.toml'), 'utf8')).toContain('sandbox_mode');
-
-      fs.unlinkSync(path.join(hostHome, 'config.toml'));
-      fs.unlinkSync(path.join(hostHome, 'auth.json'));
-      fs.symlinkSync(outside, path.join(hostHome, 'auth.json'), 'dir');
-      expect(() =>
-        materializeCodexFallbackRuntime(
-          { hostPath: hostHome, containerPath: '/home/node/.codex-fallback-1' },
-          path.join(root, 'runtime'),
-        ),
-      ).toThrow(/Unsafe codex auth file/);
+      expect(() => stageCodexHome(linkedRuntime, account)).toThrow(/Unsafe runtime directory/);
+      expect(fs.readdirSync(outside)).toEqual([]);
     } finally {
       fs.rmSync(root, { recursive: true, force: true });
     }
-  });
-});
-
-describe('codex provider primary auth refresh mount', () => {
-  it('mounts the selected host Codex home separately when provider=codex owns /home/node/.codex', () => {
-    const src = fs.readFileSync(new URL('./container-runner.ts', import.meta.url), 'utf8');
-
-    const hostPrimaryConstantIdx = src.indexOf("'/home/node/.codex-host-primary'");
-    const providerMountIdx = src.indexOf('if (providerHasCodexMount');
-    const authJsonIdx = src.indexOf("'auth.json'", providerMountIdx);
-    const mountTargetIdx = src.indexOf('containerPath: CODEX_PRIMARY_HOST_HOME_CONTAINER_PATH', authJsonIdx);
-    const readOnlyIdx = src.indexOf('readonly: true', mountTargetIdx);
-    const envIdx = src.indexOf('CODEX_PRIMARY_HOST_HOME=${CODEX_PRIMARY_HOST_HOME_CONTAINER_PATH}');
-
-    expect(hostPrimaryConstantIdx).toBeGreaterThan(-1);
-    expect(providerMountIdx).toBeGreaterThan(-1);
-    expect(authJsonIdx).toBeGreaterThan(providerMountIdx);
-    expect(mountTargetIdx).toBeGreaterThan(authJsonIdx);
-    expect(readOnlyIdx).toBeGreaterThan(mountTargetIdx);
-    expect(envIdx).toBeGreaterThan(readOnlyIdx);
   });
 });
 
@@ -2774,13 +2616,18 @@ describe('canonicalGitControlMounts commondir sentinel (#669)', () => {
   });
 });
 
-describe('Codex family alias map at spawn', () => {
-  it('carries the host map verbatim', () => {
-    const [flag, pair] = codexFamilyAliasEnv();
-    expect(flag).toBe('-e');
-    const [key, value] = [pair.slice(0, pair.indexOf('=')), pair.slice(pair.indexOf('=') + 1)];
-    expect(key).toBe('NANOCLAW_CODEX_MODEL_ALIASES');
-    expect(JSON.parse(value)).toEqual(CODEX_FAMILY_DEFAULTS);
+describe('model alias maps at spawn', () => {
+  it('carries the Codex family map and the OpenCode registry aliases verbatim', () => {
+    const args = modelAliasEnv();
+    expect(args.filter((_, i) => i % 2 === 0)).toEqual(['-e', '-e']);
+    const pairs = Object.fromEntries(
+      args
+        .filter((_, i) => i % 2 === 1)
+        .map((pair) => [pair.slice(0, pair.indexOf('=')), pair.slice(pair.indexOf('=') + 1)]),
+    );
+    expect(JSON.parse(pairs.NANOCLAW_CODEX_MODEL_ALIASES)).toEqual(CODEX_FAMILY_DEFAULTS);
+    expect(JSON.parse(pairs.NANOCLAW_OPENCODE_MODEL_ALIASES)).toEqual(openCodeModelAliases());
+    expect(Object.keys(JSON.parse(pairs.NANOCLAW_OPENCODE_MODEL_ALIASES)).sort()).toEqual(['ergo', 'savant']);
   });
 
   it('is emitted by both spawn branches', () => {
@@ -2789,10 +2636,10 @@ describe('Codex family alias map at spawn', () => {
     // early, and without its own call a Codex wiki actor's family pin falls
     // back to the default.
     const src = fs.readFileSync(new URL('./container-runner.ts', import.meta.url), 'utf8');
-    expect(src.match(/args\.push\(\.\.\.codexFamilyAliasEnv\(\)\);/g)).toHaveLength(2);
+    expect(src.match(/args\.push\(\.\.\.modelAliasEnv\(\)\);/g)).toHaveLength(2);
     const wikiReturn = src.indexOf("args.push('--entrypoint', 'bash', CONTAINER_IMAGE");
     expect(wikiReturn).toBeGreaterThan(-1);
-    expect(src.indexOf('args.push(...codexFamilyAliasEnv());')).toBeLessThan(wikiReturn);
+    expect(src.indexOf('args.push(...modelAliasEnv());')).toBeLessThan(wikiReturn);
   });
 });
 

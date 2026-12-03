@@ -849,3 +849,27 @@ describe('approved creation follow-up', () => {
     }
   });
 });
+
+describe('host-bound provider', () => {
+  // agy's login is copied into its containers; an agent must not hand it to a group it creates.
+  it.each(['agy', ' AGY ', 'Agy'])(
+    'refuses provider=%j at request time and when a saved approval replays into apply',
+    async (spelling) => {
+      const { writeSessionMessage } = await import('../../session-manager.js');
+      const session = makeSession();
+
+      await runCreateAgent({ requestId: 'r-agy', name: 'X', provider: spelling }, session);
+      await applySavedApproval(
+        { name: 'X', instructions: null, provider: spelling, providerConfig: null, requestId: 'r-agy-saved' },
+        session,
+      );
+
+      expect(capturedApprovalRequests).toHaveLength(0);
+      const calls = (writeSessionMessage as ReturnType<typeof vi.fn>).mock.calls;
+      const refusals = calls.filter((c) => (JSON.parse(c[2].content as string).text as string).includes('/add-agy'));
+      expect(refusals).toHaveLength(2);
+      expect(await getAgentGroupByFolder('x')).toBeUndefined();
+      expect(fs.existsSync(path.join(TEST_GROUPS_DIR, 'x'))).toBe(false);
+    },
+  );
+});

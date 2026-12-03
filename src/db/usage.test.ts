@@ -6,6 +6,7 @@ import {
   getUsageWatermark,
   rollupSessionUsage,
   listUsageDaily,
+  presentUsageDailyRow,
   pruneOldTurnUsage,
   summarizeTurnUsage,
 } from './usage.js';
@@ -589,6 +590,37 @@ describe('summarizeTurnUsage', () => {
  * zero or a stored sum there is exactly the number nobody may quote.
  */
 describe('untrusted Claude usage window (#1061)', () => {
+  it('presents a stored row for a host job that reads usage_daily itself', () => {
+    const stored = {
+      date: '2026-09-01',
+      agent_group_id: 'ag-qa',
+      model: 'model-a',
+      turns: 4,
+      input_tokens: 100,
+      output_tokens: 50,
+      cache_read_tokens: 10,
+      cache_write_tokens: 5,
+      cost_usd: 0.5,
+    };
+    expect(presentUsageDailyRow({ ...stored, provider: 'claude' })).toEqual({
+      ...stored,
+      provider: 'claude',
+      input_tokens: null,
+      output_tokens: null,
+      cache_read_tokens: null,
+      cache_write_tokens: null,
+      cost_usd: null,
+      untrusted: UNTRUSTED_USAGE_NOTE,
+      cost_applicable: true,
+    });
+    expect(presentUsageDailyRow({ ...stored, provider: 'codex' })).toEqual({
+      ...stored,
+      provider: 'codex',
+      untrusted: null,
+      cost_applicable: false,
+    });
+  });
+
   beforeEach(async () => {
     await initMigratedTestDb();
     await createAgentGroup({

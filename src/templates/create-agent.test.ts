@@ -3,7 +3,10 @@ import fs from 'fs';
 import path from 'path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
-const { TEST_ROOT } = vi.hoisted(() => ({ TEST_ROOT: uniqueTmpRoot('create-agent-test') }));
+const { TEST_ROOT, defaultProviderBox } = vi.hoisted(() => ({
+  TEST_ROOT: uniqueTmpRoot('create-agent-test'),
+  defaultProviderBox: { value: 'claude' },
+}));
 const GROUPS_DIR = path.join(TEST_ROOT, 'groups');
 const DATA_DIR = path.join(TEST_ROOT, 'data');
 const TEMPLATES_DIR = path.join(TEST_ROOT, 'templates');
@@ -13,6 +16,9 @@ vi.mock('../config.js', async (importOriginal) => ({
   GROUPS_DIR: `${TEST_ROOT}/groups`,
   DATA_DIR: `${TEST_ROOT}/data`,
   TEMPLATES_DIR: `${TEST_ROOT}/templates`,
+  get DEFAULT_AGENT_PROVIDER() {
+    return defaultProviderBox.value;
+  },
 }));
 
 // NOT spread: log.ts installs process-wide uncaughtException/unhandledRejection
@@ -78,6 +84,7 @@ beforeEach(async () => {
 });
 
 afterEach(async () => {
+  defaultProviderBox.value = 'claude';
   await closeDb();
   fs.rmSync(TEST_ROOT, { recursive: true, force: true });
 });
@@ -164,6 +171,23 @@ describe('createAgentFromTemplate', () => {
   it('ignores an invalid timezone — the group follows the install default', async () => {
     const { group: g } = await createAgentFromTemplate('sales/sdr', { name: 'SDR Bad TZ', timezone: 'Not/AZone' });
     expect((await getContainerConfig(g.id))?.timezone).toBeNull();
+  });
+
+  it('stamps a non-claude DEFAULT_AGENT_PROVIDER into both container_configs and container.json', async () => {
+    defaultProviderBox.value = 'codex';
+
+    const { group: g } = await createAgentFromTemplate('sales/sdr', {
+      name: 'SDR Codex',
+      timezone: 'Asia/Tokyo',
+    });
+    expect((await getContainerConfig(g.id))?.provider).toBe('codex');
+    expect((await getContainerConfig(g.id))?.timezone).toBe('Asia/Tokyo');
+    const fileConfig = JSON.parse(fs.readFileSync(path.join(GROUPS_DIR, g.folder, 'container.json'), 'utf8')) as {
+      provider?: string;
+      timezone?: string;
+    };
+    expect(fileConfig.provider).toBe('codex');
+    expect(fileConfig.timezone).toBe('Asia/Tokyo');
   });
 
   it('writes template MCP servers into container.json, not only the DB projection', async () => {

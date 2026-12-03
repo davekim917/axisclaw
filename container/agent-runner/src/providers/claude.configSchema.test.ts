@@ -142,8 +142,8 @@ describe('claudeConfigSchema', () => {
     const prompt =
       '/wwbd ?\n\n' +
       '[Thread context]\n' +
-      'Decision bot: Chain consent: which rule should the save drawer mirror?\n' +
-      'Option A mirrors the chain enforcer; Option B mirrors market scope.';
+      'Decision bot: Shed paint: which colour should the garden shed be?\n' +
+      'Option A is the pale green; Option B is the dark blue.';
 
     makeClaudeProvider().query({ prompt, cwd: '/tmp' });
 
@@ -292,6 +292,33 @@ describe('Claude plugin discovery', () => {
       fs.mkdirSync(path.join(named, '.claude-plugin'), { recursive: true });
       fs.writeFileSync(path.join(named, '.claude-plugin', 'plugin.json'), '{"name":"deprecated"}');
       expect(discoverPlugins(pluginsRoot).plugins).toContainEqual({ type: 'local', path: named });
+    } finally {
+      fs.rmSync(pluginsRoot, { recursive: true, force: true });
+    }
+  });
+
+  it('returns plugins in deterministic lexicographical order across directory depths', () => {
+    const pluginsRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'nanoclaw-plugin-order-'));
+    try {
+      const dirs = [
+        path.join(pluginsRoot, 'zeta'),
+        path.join(pluginsRoot, 'alpha'),
+        path.join(pluginsRoot, 'mono', 'plugins', 'second'),
+        path.join(pluginsRoot, 'mono', 'plugins', 'first'),
+        path.join(pluginsRoot, 'mono', 'beta'),
+      ];
+      for (const dir of dirs) {
+        fs.mkdirSync(path.join(dir, '.claude-plugin'), { recursive: true });
+        fs.writeFileSync(path.join(dir, '.claude-plugin', 'plugin.json'), '{"name":"x"}');
+      }
+      const relativePaths = discoverPlugins(pluginsRoot).plugins.map((p) => path.relative(pluginsRoot, p.path));
+      expect(relativePaths).toEqual([
+        'alpha',
+        path.join('mono', 'beta'),
+        path.join('mono', 'plugins', 'first'),
+        path.join('mono', 'plugins', 'second'),
+        'zeta',
+      ]);
     } finally {
       fs.rmSync(pluginsRoot, { recursive: true, force: true });
     }

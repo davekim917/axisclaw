@@ -23,6 +23,12 @@ export interface SlackResult {
   scopes?: string[];
   /** The host's time just before it asked Slack to share the files: their message is no older. */
   sharingFrom?: string;
+  /** What `conversationInfo` read: the channel id Slack answered for, and whether it is private or archived. */
+  conversation?: { id: string; isPrivate: boolean; isArchived: boolean };
+  /** What `conversationMembers` read: the channel's member user ids. */
+  members?: string[];
+  /** A 429: how long Slack asked the caller to wait before trying this method again. */
+  retryAfterMs?: number;
 }
 
 /** A file on this host's disk to share, by the name and type it goes up as. */
@@ -42,6 +48,10 @@ export interface SlackUserApi {
     opts: { threadTs?: string; title?: string; comment?: string },
   ): Promise<SlackResult>;
   authTest(): Promise<SlackResult>;
+  /** `conversations.info`: needs `channels:read` for a public channel, `groups:read` for a private one. */
+  conversationInfo(channel: string): Promise<SlackResult>;
+  /** `conversations.members`, every page: needs `groups:read` for a private channel. */
+  conversationMembers(channel: string): Promise<SlackResult>;
   /**
    * Shares files in one message, with `comment` as its text. The bytes go to Slack's pre-signed upload URL straight from
    * the host, never through the gateway, so no token rides with them. Slack does not say the message's ts, so the
@@ -68,6 +78,8 @@ const ORIGIN = 'https://slack.com/api/';
 /** Slack's own errors after which the call may have partly succeeded (its Web API error reference). */
 const PARTLY_DONE_ERRORS = new Set(['internal_error', 'fatal_error', 'request_timeout', 'service_unavailable']);
 const REQUEST_TIMEOUT_MS = 60_000;
+/** A private channel past this many 200-member pages is not a channel whose audience can be checked exactly. */
+const MAX_MEMBER_PAGES = 10;
 /** Where Slack's pre-signed upload URLs point; any other answer is refused rather than sent the bytes. */
 const UPLOAD_HOST = 'files.slack.com';
 
@@ -104,7 +116,15 @@ export async function slackUserApiFor(onecliAgent: string): Promise<SlackUserApi
     // eslint-disable-next-line no-catch-all/no-catch-all -- no request has been made, so every call is known not sent
   } catch {
     const unsent = async (): Promise<SlackResult> => ({ ok: false, error: 'no gateway identity', local: true });
-    return { postMessage: unsent, updateMessage: unsent, uploadFile: unsent, authTest: unsent, shareFiles: unsent };
+    return {
+      postMessage: unsent,
+      updateMessage: unsent,
+      uploadFile: unsent,
+      authTest: unsent,
+      conversationInfo: unsent,
+      conversationMembers: unsent,
+      shareFiles: unsent,
+    };
   }
   const call = async (
     method: string,
@@ -139,6 +159,10 @@ export async function slackUserApiFor(onecliAgent: string): Promise<SlackUserApi
     }
     // A server error, JSON or not, may come after Slack already took the request.
     if (res.status >= 500) return { ok: false, error: NO_ANSWER };
+    if (res.status === 429) {
+      const seconds = Number(res.headers.get('retry-after'));
+      return { ok: false, error: 'ratelimited', retryAfterSec: Number.isFinite(seconds) && seconds > 0 ? seconds : 30 };
+    }
     try {
       return JSON.parse(text) as Record<string, unknown>;
       // eslint-disable-next-line no-catch-all/no-catch-all -- a non-JSON body (a gateway error page) is reported by status
@@ -150,6 +174,7 @@ export async function slackUserApiFor(onecliAgent: string): Promise<SlackUserApi
   const failed = (r: Record<string, unknown>): SlackResult => ({
     ok: false,
     error: typeof r.error !== 'string' || PARTLY_DONE_ERRORS.has(r.error) ? NO_ANSWER : r.error,
+    ...(typeof r.retryAfterSec === 'number' ? { retryAfterMs: r.retryAfterSec * 1000 } : {}),
   });
 
   return {
@@ -197,6 +222,27 @@ export async function slackUserApiFor(onecliAgent: string): Promise<SlackUserApi
       return r.ok === true && typeof r.user_id === 'string' && typeof r.team_id === 'string'
         ? { ok: true, userId: r.user_id, teamId: r.team_id, scopes }
         : failed(r);
+    },
+    async conversationInfo(channel) {
+      const r = await call('conversations.info', { form: { channel } });
+      const c = r.channel as { id?: unknown; is_private?: unknown; is_archived?: unknown } | undefined;
+      return r.ok === true && typeof c?.id === 'string'
+        ? { ok: true, conversation: { id: c.id, isPrivate: c.is_private === true, isArchived: c.is_archived === true } }
+        : failed(r);
+    },
+    async conversationMembers(channel) {
+      const members: string[] = [];
+      let cursor = '';
+      for (let page = 0; page < MAX_MEMBER_PAGES; page += 1) {
+        const r = await call('conversations.members', {
+          form: { channel, limit: '200', ...(cursor ? { cursor } : {}) },
+        });
+        if (r.ok !== true || !Array.isArray(r.members)) return failed(r);
+        members.push(...r.members.filter((m): m is string => typeof m === 'string'));
+        cursor = (r.response_metadata as { next_cursor?: unknown } | undefined)?.next_cursor as string;
+        if (typeof cursor !== 'string' || cursor === '') return { ok: true, members };
+      }
+      return { ok: false, error: 'too_many_members', local: true };
     },
     async shareFiles(channel, files, { threadTs, comment }) {
       const uploaded: Array<{ id: string; title: string }> = [];

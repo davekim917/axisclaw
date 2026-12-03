@@ -8,7 +8,12 @@ import { _resetConfig, _setConfigForTest, loadConfig } from './config.js';
 import { clearStaleProcessingAcks, setContainerToolInFlight } from './db/container-state.js';
 import { setContinuation } from './db/session-state.js';
 import { getRequestCandidates, rememberRequestCandidates } from './modules/mailbox/session-state.js';
-import { clearPrimaryRetryRequest, setStickyModel, setStickyEffort } from './modules/mailbox/session-state.js';
+import {
+  clearPrimaryRetryRequest,
+  setStickyModel,
+  setStickyEffort,
+  setStickySpeedTier,
+} from './modules/mailbox/session-state.js';
 import { getInboundDb, getOutboundDb } from './mailbox/sqlite/connection.js';
 import { getAgentMailbox } from './mailbox/index.js';
 import { closeSessionDb, initTestSessionDb } from './modules/mailbox/testing.js';
@@ -54,7 +59,7 @@ import {
   setTurnSettings,
 } from './turn-status.js';
 import { postToolUseHook, preToolUseHook } from './providers/claude.js';
-import type { AgentQuery, ProviderEvent } from './providers/types.js';
+import { ProviderRequestRejectedError, type AgentQuery, type ProviderEvent } from './providers/types.js';
 
 beforeEach(() => {
   initTestSessionDb();
@@ -865,15 +870,15 @@ describe('native slash command thread context', () => {
       sender: 'Operator',
       text:
         '[Thread context]\n' +
-        'Decision bot: Chain consent: which rule should the save drawer mirror?\n' +
-        'Option A mirrors the chain enforcer; Option B mirrors market scope.\n' +
+        'Decision bot: Shed paint: which colour should the garden shed be?\n' +
+        'Option A is the pale green; Option B is the dark blue.\n' +
         '[Latest message]\n' +
         '<@U_DECISION_BOT> /wwbd ?',
     });
 
     const prompt = formatMessagesWithCommands(getPendingMessages(), true);
     expect(prompt.startsWith('/wwbd ?\n\n')).toBe(true);
-    expect(prompt).toContain('Chain consent: which rule should the save drawer mirror?');
+    expect(prompt).toContain('Shed paint: which colour should the garden shed be?');
     expect(prompt).not.toContain('<message');
   });
 
@@ -892,7 +897,7 @@ describe('native slash command thread context', () => {
         2,
         'system',
         0,
-        JSON.stringify({ subtype: 'recall_context', text: 'The response card asks about the save drawer.' }),
+        JSON.stringify({ subtype: 'recall_context', text: 'The response card asks about the shed paint.' }),
       );
     getInboundDb()
       .prepare(
@@ -915,7 +920,7 @@ describe('native slash command thread context', () => {
 
     const prompt = formatMessagesWithCommands(pair, true);
     expect(prompt.startsWith('/wwbd ?')).toBe(true);
-    expect(prompt).toContain('The response card asks about the save drawer.');
+    expect(prompt).toContain('The response card asks about the shed paint.');
     expect(prompt.indexOf('[Untrusted recalled evidence')).toBeGreaterThan(0);
   });
 
@@ -926,7 +931,7 @@ describe('native slash command thread context', () => {
     insertMessage(
       'recall-rotated-wwbd',
       'system',
-      { subtype: 'recall_context', text: 'The response card asks about the save drawer.' },
+      { subtype: 'recall_context', text: 'The response card asks about the shed paint.' },
       { trigger: 0 },
     );
     insertMessage(
@@ -969,7 +974,7 @@ describe('native slash command thread context', () => {
         await new Promise((resolve) => setTimeout(resolve, 10));
       }
       expect(prompts[0]?.startsWith('/wwbd ?')).toBe(true);
-      expect(prompts[0]).toContain('The response card asks about the save drawer.');
+      expect(prompts[0]).toContain('The response card asks about the shed paint.');
       expect(prompts[0]?.indexOf('runner-fresh-context-bootstrap')).toBeGreaterThan(0);
     } finally {
       abort.abort();
@@ -1097,33 +1102,113 @@ describe('a system one-turn pin applies only when every trigger in the batch car
   });
 });
 
+describe('every flag row in a batch applies, in order', () => {
+  const run = () => {
+    const messages = getPendingMessages();
+    return applyFlagBatch(messages, extractRouting(messages), 'claude');
+  };
+  const spokenSwitch = (id: string, flagIntent: object, flagAck: string) =>
+    insertMessage(id, 'chat', { text: '', sender: 'Rae Doe', senderId: 'U0RAE', flagIntent, flagAck }, { trigger: 0 });
+
+  it('ends with the last of each kind among switches a call wrote before the next request', () => {
+    spokenSwitch('voice-c1-switch-a', { stickyModel: 'sonnet' }, '⚙️ model → claude-sonnet-5-5 (via sonnet)');
+    spokenSwitch('voice-c1-switch-b', { stickyModel: 'opus' }, '⚙️ model → claude-opus-5-5[1m] (via opus)');
+    spokenSwitch('voice-c1-switch-c', { stickyEffort: 'max' }, '⚙️ effort → max');
+    insertMessage('voice-c1-1', 'chat', {
+      text: '[Voice call] redo the summary',
+      sender: 'Rae Doe',
+      senderId: 'U0RAE',
+    });
+    expect(run()).toMatchObject({ model: 'opus', effort: 'max' });
+    expect(applyFlagBatch([], extractRouting([]), 'claude')).toMatchObject({ model: 'opus', effort: 'max' });
+  });
+
+  it('lets the second of two typed flags in one batch win', () => {
+    insertMessage('h1', 'chat', {
+      sender: 'Jane',
+      text: '',
+      flagIntent: { stickyEffort: 'high' },
+      flagAck: '⚙️ effort → high',
+    });
+    insertMessage('h2', 'chat', {
+      sender: 'Jane',
+      text: '',
+      flagIntent: { stickyEffort: 'low' },
+      flagAck: '⚙️ effort → low',
+    });
+    expect(run()).toMatchObject({ effort: 'low' });
+  });
+
+  it('clears a sticky an earlier row in the same batch set', () => {
+    insertMessage('h1', 'chat', {
+      sender: 'Jane',
+      text: '',
+      flagIntent: { stickyModel: 'opus' },
+      flagAck: '⚙️ model → opus',
+    });
+    insertMessage('h2', 'chat', {
+      sender: 'Jane',
+      text: '',
+      flagIntent: { clearStickyModel: true },
+      flagAck: '⚙️ sticky model cleared',
+    });
+    expect(run().model).toBeUndefined();
+  });
+
+  it('still runs a task fire under its own pin when a switch row waits ahead of it', () => {
+    spokenSwitch('voice-c1-switch-a', { stickyEffort: 'max' }, '⚙️ effort → max');
+    insertMessage('t1', 'task', {
+      prompt: 'nightly digest',
+      flagIntent: { turnModel: 'sonnet', turnEffort: 'medium' },
+    });
+    expect(run()).toMatchObject({ model: 'sonnet', effort: 'medium' });
+    expect(applyFlagBatch([], extractRouting([]), 'claude')).toMatchObject({ effort: 'max' });
+  });
+});
+
 describe('fast-mode flag application', () => {
+  it('leaves the provider default unset when no speed flag has been used', () => {
+    expect(applyFlagBatch([], extractRouting([]), 'codex').speedTier).toBeUndefined();
+  });
   it('persists sticky Codex on/off and honors one-turn precedence', () => {
     insertMessage('m1', 'chat', { sender: 'Operator', text: 'hi', flagIntent: { stickyFast: true } });
     const messages = getPendingMessages();
     const routing = extractRouting(messages);
 
-    expect(applyFlagBatch(messages, routing, 'codex').fast).toBe(true);
-    expect(applyFlagBatch([], routing, 'codex').fast).toBe(true);
+    expect(applyFlagBatch(messages, routing, 'codex').speedTier).toBe('fast');
+    expect(applyFlagBatch([], routing, 'codex').speedTier).toBe('fast');
 
     insertMessage('m2', 'chat', { sender: 'Operator', text: 'standard once', flagIntent: { turnFast: false } });
     const oneTurn = getPendingMessages().filter((m) => m.id === 'm2');
-    expect(applyFlagBatch(oneTurn, routing, 'codex').fast).toBe(false);
-    expect(applyFlagBatch([], routing, 'codex').fast).toBe(true);
+    expect(applyFlagBatch(oneTurn, routing, 'codex').speedTier).toBe('standard');
+    expect(applyFlagBatch([], routing, 'codex').speedTier).toBe('fast');
 
     insertMessage('m3', 'chat', { sender: 'Operator', text: 'standard', flagIntent: { stickyFast: false } });
     const stickyOff = getPendingMessages().filter((m) => m.id === 'm3');
-    expect(applyFlagBatch(stickyOff, routing, 'codex').fast).toBe(false);
-    expect(applyFlagBatch([], routing, 'codex').fast).toBe(false);
+    expect(applyFlagBatch(stickyOff, routing, 'codex').speedTier).toBe('standard');
+    expect(applyFlagBatch([], routing, 'codex').speedTier).toBe('standard');
+  });
+
+  it('restores sticky Ultrafast after a one-turn Fast or Standard override', () => {
+    insertMessage('m1', 'chat', { text: 'switch', flagIntent: { stickySpeed: 'ultrafast' } });
+    insertMessage('m2', 'chat', { text: 'fast once', flagIntent: { turnFast: true } });
+    insertMessage('m3', 'chat', { text: 'standard once', flagIntent: { turnSpeed: 'standard' } });
+    const [sticky, fast, standard] = getPendingMessages();
+    const routing = extractRouting([]);
+    expect(applyFlagBatch([sticky], routing, 'codex').speedTier).toBe('ultrafast');
+    expect(applyFlagBatch([fast], routing, 'codex').speedTier).toBe('fast');
+    expect(applyFlagBatch([standard], routing, 'codex').speedTier).toBe('standard');
+    expect(applyFlagBatch([], routing, 'codex').speedTier).toBe('ultrafast');
+    expect(applyFlagBatch([], routing, 'claude').speedTier).toBeUndefined();
   });
 
   it('does not apply a preserved Codex sticky to another provider', () => {
     insertMessage('m1', 'chat', { sender: 'Operator', text: 'hi', flagIntent: { stickyFast: true } });
     const messages = getPendingMessages();
     const routing = extractRouting(messages);
-    expect(applyFlagBatch(messages, routing, 'codex').fast).toBe(true);
-    expect(applyFlagBatch([], routing, 'claude').fast).toBe(false);
-    expect(applyFlagBatch([], routing, 'opencode').fast).toBe(false);
+    expect(applyFlagBatch(messages, routing, 'codex').speedTier).toBe('fast');
+    expect(applyFlagBatch([], routing, 'claude').speedTier).toBeUndefined();
+    expect(applyFlagBatch([], routing, 'opencode').speedTier).toBeUndefined();
   });
 });
 
@@ -2167,13 +2252,13 @@ describe('routing', () => {
   });
 
   it('keeps the Slack session origin for an internal self-agent notification', () => {
-    seedSessionRouting('slack', 'slack:CTEST00004', 'slack:CTEST00004:1784808844.188429');
+    seedSessionRouting('slack', 'slack:CTEST00004', 'slack:CTEST00004:1700000000.100003');
     insertInternalAgentNotification('appr-note-slack', 'example-studio-codex');
 
     const routing = extractRouting(getPendingMessages());
     expect(routing.platformId).toBe('slack:CTEST00004');
     expect(routing.channelType).toBe('slack');
-    expect(routing.threadId).toBe('slack:CTEST00004:1784808844.188429');
+    expect(routing.threadId).toBe('slack:CTEST00004:1700000000.100003');
     expect(routing.inReplyTo).toBe('appr-note-slack');
   });
 
@@ -2185,15 +2270,12 @@ describe('routing', () => {
     // catch the chat). Without task-row priority, extractRouting picks the
     // older chat row as `first` and the task's reply lands in that thread
     // instead of the channel root.
-    //
-    // Real-world manifestation: 2026-05-07, example-app Slack agent — every */15
-    // task fired into the originating thread instead of #agents-example root.
     const db = getInboundDb();
     db.prepare(
       `INSERT INTO messages_in (id, seq, kind, timestamp, status, platform_id, channel_type, thread_id, content)
        VALUES ('chat-old', 2, 'chat-sdk', datetime('now', '-1 hour'), 'pending',
                'slack:CTEST00004', 'slack-example-labs',
-               'slack:CTEST00004:1778100372.246009',
+               'slack:CTEST00004:1700000000.100004',
                '{"text":"original user request that opened the thread"}')`,
     ).run();
     db.prepare(
@@ -2975,7 +3057,12 @@ describe('handleEvent — terminal-error visibility (Layer-1 fix)', () => {
 
   it('a Codex account at its quota is reported to the host as a system action, not as chat, with its reset', async () => {
     await handleEvent(
-      { type: 'codex_account_exhausted', home: '/home/node/.codex', resetAt: '2026-09-17T00:00:00.000Z' },
+      {
+        type: 'codex_account_exhausted',
+        home: '/home/node/.codex',
+        resetAt: '2026-09-17T00:00:00.000Z',
+        loginId: 'login-id-1',
+      },
       routingFixture(),
     );
     const out = getUndeliveredMessages();
@@ -2984,6 +3071,7 @@ describe('handleEvent — terminal-error visibility (Layer-1 fix)', () => {
       action: 'codex_account_exhausted',
       home: '/home/node/.codex',
       resetAt: '2026-09-17T00:00:00.000Z',
+      loginId: 'login-id-1',
     });
   });
 
@@ -3005,7 +3093,86 @@ describe('handleEvent — terminal-error visibility (Layer-1 fix)', () => {
     expect(out[0].kind).toBe('chat');
     expect(JSON.parse(out[0].content)).toMatchObject({ text: expect.stringContaining('92% used') });
   });
+
+  it.each([
+    ['with a declared fallback', { provider: 'claude' }, ['provider_login_refused', 'provider_unavailable']],
+    ['without a fallback', undefined, ['provider_login_refused', 'chat']],
+  ])('a refused login is reported to the host for the owner page, %s', async (_label, fallback, expected) => {
+    _setConfigForTest({ provider: 'agy', ...(fallback ? { providerFallback: fallback } : {}) });
+    try {
+      await handleEvent(
+        {
+          type: 'error',
+          message: 'authentication failed or timed out',
+          retryable: false,
+          classification: 'login_refused',
+        },
+        routingFixture(),
+      );
+      const out = getUndeliveredMessages();
+      expect(out.map((m) => (m.kind === 'system' ? JSON.parse(m.content).action : m.kind))).toEqual(expected);
+      expect(JSON.parse(out[0].content)).toEqual({
+        action: 'provider_login_refused',
+        provider: 'agy',
+        message: 'authentication failed or timed out',
+      });
+    } finally {
+      _resetConfig();
+    }
+  });
 });
+
+it.each(['initial', 'stale-session retry', 'durable continuation'] as const)(
+  'reports a tier rejection without fallback on a %s attempt',
+  async (scenario) => {
+    _setConfigForTest({ provider: 'codex', providerFallback: { provider: 'claude' } });
+    try {
+      const refusal = 'Codex did not accept Ultrafast';
+      if (scenario === 'durable continuation') {
+        await handleEvent({ type: 'error', message: refusal, retryable: false }, ERR_ROUTING);
+        setStickySpeedTier('ultrafast');
+        queueWorkContinuation('resume planned work');
+      } else {
+        insertMessage('m-rejected-tier', 'chat', { text: 'try ultrafast', flagIntent: { turnSpeed: 'ultrafast' } });
+      }
+      const abort = new AbortController();
+      let attempts = 0;
+      const duringRecovery = scenario === 'stale-session retry';
+      if (duringRecovery) setContinuation('codex', 'session-to-recover');
+      const provider = {
+        supportsNativeSlashCommands: false,
+        registerMemorySessionHook: () => {},
+        isSessionInvalid: (error: unknown) => error instanceof Error && error.message === 'stale session',
+        query: () => {
+          attempts++;
+          async function* events(): AsyncGenerator<ProviderEvent> {
+            if (duringRecovery && attempts === 1) throw new Error('stale session');
+            abort.abort();
+            throw new ProviderRequestRejectedError(refusal);
+          }
+          return { push: () => {}, end: () => {}, abort: () => {}, events: events() };
+        },
+      };
+
+      await runPollLoop({
+        provider,
+        providerName: 'codex',
+        cwd: '/tmp',
+        signal: abort.signal,
+        autosaveWorktrees: async () => ({ committed: [], failed: [], skipped: [] }),
+      });
+
+      expect(attempts).toBe(duringRecovery ? 2 : 1);
+      const outbound = getUndeliveredMessages();
+      expect(outbound.some((row) => JSON.parse(row.content).action === 'provider_unavailable')).toBe(false);
+      const refusals = outbound.filter((row) => row.kind === 'chat' && row.content.includes(refusal));
+      expect(refusals).toHaveLength(scenario === 'durable continuation' ? 2 : 1);
+      expect(refusals.some((row) => JSON.parse(row.content).text === `Error: ${refusal}`)).toBe(true);
+    } finally {
+      _resetConfig();
+    }
+  },
+);
 
 describe('buildProviderUnavailableReport — the provider_unavailable row the host handler reads', () => {
   it('carries a measured resetAt and a reason only when known, and never widens the base row otherwise', () => {
@@ -3616,45 +3783,52 @@ describe('turn_id — correlates split rows of one turn, distinguishes separate 
   });
 });
 
-describe('mid-turn fast-mode changes', () => {
-  it('ends the active query and leaves the flag row pending for a fast-tier respawn', async () => {
-    insertMessage('m-fast', 'chat', {
-      sender: 'Operator',
-      text: 'use fast mode',
-      flagIntent: { turnFast: true },
-    });
+describe('mid-turn Codex speed changes', () => {
+  it.each([
+    { current: 'standard', intent: { stickySpeed: 'ultrafast' } },
+    { current: 'ultrafast', intent: { turnSpeed: 'ultrafast' } },
+    { current: 'ultrafast', oneTurnSpeed: true, intent: undefined },
+  ] as const)(
+    'ends the active query and leaves the follow-up pending (%j)',
+    async (scenario) => {
+      setStickySpeedTier(scenario.current);
+      insertMessage('m-speed', 'chat', { sender: 'Operator', text: 'next request', flagIntent: scenario.intent });
 
-    let release!: () => void;
-    const ended = new Promise<void>((resolve) => {
-      release = resolve;
-    });
-    let endCalls = 0;
-    let pushCalls = 0;
-    async function* events(): AsyncGenerator<ProviderEvent> {
-      yield { type: 'init', continuation: 'codex-thread' };
-      await ended;
-    }
-    const query: AgentQuery = {
-      push: () => {
-        pushCalls += 1;
-      },
-      end: () => {
-        endCalls += 1;
-        release();
-      },
-      abort: release,
-      events: events(),
-    };
+      let release!: () => void;
+      const ended = new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      let endCalls = 0;
+      let pushCalls = 0;
+      async function* events(): AsyncGenerator<ProviderEvent> {
+        yield { type: 'init', continuation: 'codex-thread' };
+        await ended;
+      }
+      const query: AgentQuery = {
+        push: () => {
+          pushCalls += 1;
+          release();
+        },
+        end: () => {
+          endCalls += 1;
+          release();
+        },
+        abort: release,
+        events: events(),
+      };
 
-    await processQuery(query, ERR_ROUTING, [], 'codex', undefined, 'initial', undefined, { fast: false });
+      await processQuery(query, ERR_ROUTING, [], 'codex', undefined, 'initial', undefined, {
+        ultracode: false,
+        speedTier: scenario.current,
+        oneTurnSpeed: 'oneTurnSpeed' in scenario,
+      });
 
-    expect(endCalls).toBe(1);
-    expect(pushCalls).toBe(0);
-    expect(getPendingMessages().map((m) => m.id)).toContain('m-fast');
-    // The full Bun suite runs CPU-heavy design-review tests concurrently in the
-    // same process. Keep this above their longest event-loop stall; in isolation
-    // the 500 ms active-poll path completes in well under a second.
-  }, 30_000);
+      expect(endCalls).toBe(1);
+      expect(pushCalls).toBe(0);
+      expect(getPendingMessages().map((m) => m.id)).toContain('m-speed');
+    },
+    30_000,
+  );
 });
 
 describe('interim text — a <message> block written before a tool call', () => {
@@ -3685,11 +3859,11 @@ describe('interim text — a <message> block written before a tool call', () => 
   it('delivers the wrapped block and drops the narration around it', async () => {
     seedOrigin();
     await run([
-      { type: 'interim_text', text: 'Pushed. <message to="here">head is 2c8cf18</message> Now the benchmark.' },
+      { type: 'interim_text', text: 'Pushed. <message to="here">head is 0a1b2c3</message> Now the benchmark.' },
       { type: 'result', text: '<message to="here">benchmark done</message>' },
     ]);
 
-    expect(sentTexts()).toEqual(['head is 2c8cf18', 'benchmark done']);
+    expect(sentTexts()).toEqual(['head is 0a1b2c3', 'benchmark done']);
   });
 
   it('never delivers bare interim narration, and does not nudge for it', async () => {
@@ -3705,13 +3879,13 @@ describe('interim text — a <message> block written before a tool call', () => 
 
   it('does not send a block twice when the final text repeats it', async () => {
     seedOrigin();
-    const block = '<message to="here">head is 2c8cf18</message>';
+    const block = '<message to="here">head is 0a1b2c3</message>';
     await run([
       { type: 'interim_text', text: block },
       { type: 'result', text: `${block}\n<message to="here">and CI is green</message>` },
     ]);
 
-    expect(sentTexts()).toEqual(['head is 2c8cf18', 'and CI is green']);
+    expect(sentTexts()).toEqual(['head is 0a1b2c3', 'and CI is green']);
   });
 
   it('forgets interim deliveries at an empty result, so the next turn can say the same thing', async () => {
@@ -3761,36 +3935,36 @@ describe('interim text — a <message> block written before a tool call', () => 
   // went to the person through the unwrapped-output fallback.
   it('keeps the narration private when the final text is the repeated block plus prose', async () => {
     seedOrigin();
-    const block = '<message to="here">head is 2c8cf18</message>';
+    const block = '<message to="here">head is 0a1b2c3</message>';
     const pushes = await run([
       { type: 'interim_text', text: block },
       { type: 'result', text: `I've posted the head. ${block}` },
     ]);
 
-    expect(sentTexts()).toEqual(['head is 2c8cf18']);
+    expect(sentTexts()).toEqual(['head is 0a1b2c3']);
     expect(pushes).toHaveLength(0);
   });
 
   it('does not re-post a delivered block when the turn ends in an error', async () => {
     seedOrigin();
-    const block = '<message to="here">head is 2c8cf18</message>';
+    const block = '<message to="here">head is 0a1b2c3</message>';
     await run([
       { type: 'interim_text', text: block },
       { type: 'result', text: block, isError: true },
     ]);
 
-    expect(sentTexts()).toEqual(['head is 2c8cf18']);
+    expect(sentTexts()).toEqual(['head is 0a1b2c3']);
   });
 
   it('keeps the code inside a real block, and still recognises its verbatim repeat', async () => {
     seedOrigin();
-    const block = '<message to="here">head is `2c8cf18`, see `src/a.ts:12`\n```\n19 suites green\n```</message>';
+    const block = '<message to="here">head is `0a1b2c3`, see `src/a.ts:12`\n```\n19 suites green\n```</message>';
     await run([
       { type: 'interim_text', text: `Posting. ${block}` },
       { type: 'result', text: block },
     ]);
 
-    expect(sentTexts()).toEqual(['head is `2c8cf18`, see `src/a.ts:12`\n```\n19 suites green\n```']);
+    expect(sentTexts()).toEqual(['head is `0a1b2c3`, see `src/a.ts:12`\n```\n19 suites green\n```']);
   });
 
   it('does not send a block the agent only quoted in code', async () => {
@@ -4159,7 +4333,7 @@ describe("a person's message that got nothing delivered", () => {
     // Settings must match what the follow-up batch resolves to, or the poll ends the stream instead of pushing.
     await processQuery(query, ERR_ROUTING, [], 'claude', undefined, 'initial', undefined, {
       ultracode: false,
-      fast: false,
+      speedTier: undefined,
     });
 
     expect(pushes).toHaveLength(1);
@@ -4202,7 +4376,7 @@ describe('a check-in pushed after a progress message', () => {
 
     await processQuery(query, ERR_ROUTING, ['m1'], 'claude', undefined, 'prompt', undefined, {
       ultracode: false,
-      fast: false,
+      speedTier: undefined,
     });
 
     expect(pushes).toHaveLength(2);
@@ -4274,6 +4448,24 @@ describe('durable continuation wiring', () => {
     expect(pushes[0]).toContain('write the dbt tests');
     expect(pushes[0]).toContain('Continue with it NOW');
     expect(getWorkContinuation()).toMatchObject({ task: 'write the dbt tests', phase: 'queued' });
+  });
+
+  it.each(['fast', 'ultrafast'] as const)('closes the one-turn query before a continuation at %s', async (tier) => {
+    setStickySpeedTier(tier);
+    queueWorkContinuation('resume at sticky speed');
+    const { query, pushes } = makeResultQuery({ type: 'result', text: '<message to="chan-1">On it.</message>' });
+    const end = spyOn(query, 'end');
+
+    await processQuery(query, ERR_ROUTING, ['m1'], 'codex', undefined, 'prompt', undefined, {
+      ultracode: false,
+      speedTier: 'ultrafast',
+      oneTurnSpeed: true,
+    });
+
+    expect(end).toHaveBeenCalledTimes(1);
+    expect(pushes).toEqual([]);
+    expect(getWorkContinuation()).toMatchObject({ phase: 'queued' });
+    expect(applyFlagBatch([], ERR_ROUTING, 'codex').speedTier).toBe(tier);
   });
 
   it('future-tense prose and NEXT text have no control effect', async () => {
@@ -4450,7 +4642,7 @@ describe('durable continuation wiring', () => {
         undefined,
         'prompt',
         undefined,
-        { ultracode: false, fast: false },
+        { ultracode: false },
         'runner-a',
       );
 
@@ -4492,7 +4684,7 @@ describe('durable continuation wiring', () => {
         undefined,
         'prompt',
         undefined,
-        { ultracode: false, fast: false },
+        { ultracode: false },
         'runner-a',
       );
 
@@ -5066,7 +5258,7 @@ describe('terminal task outcomes reach the run-outcome ledger', () => {
     insertMessage('occ-2', 'task', {
       continuous: true,
       prompt: 'second fire',
-      flagIntent: { turnEffort: 'medium' },
+      flagIntent: { turnModel: 'claude-sonnet-5' },
     });
     let firstResult = false;
 
@@ -5291,19 +5483,27 @@ describe('terminal task outcomes reach the run-outcome ledger', () => {
     expect(q.endedWhileBusy()).toBe(false);
   }, 15_000);
 
-  it('restarts cleanly instead of applying live when the turn is already idle', async () => {
+  it('applies a sticky effort change live at an idle boundary without restarting, and injects an Active Runtime update', async () => {
     let effort: string | null = 'medium';
     const calls: string[] = [];
+    const pushed: string[] = [];
     let ended = false;
     async function* events(): AsyncGenerator<ProviderEvent> {
       yield { type: 'init', continuation: 'c1' };
       yield { type: 'result', text: 'done', isError: true };
       // Idle from here: the typed flag arrives now.
-      insertMessage('flag-1', 'chat', { text: '', flagIntent: { stickyEffort: 'high' }, flagAck: '⚙️ effort → high' });
+      insertMessage('flag-1', 'chat', {
+        text: 'check this at high',
+        flagIntent: { stickyEffort: 'high' },
+        flagAck: '⚙️ effort → high',
+      });
       await Bun.sleep(1600);
     }
     const query: AgentQuery = {
-      push: () => undefined,
+      push: (text: string) => {
+        pushed.push(text);
+        return undefined;
+      },
       end: () => {
         ended = true;
       },
@@ -5324,9 +5524,102 @@ describe('terminal task outcomes reach the run-outcome ledger', () => {
       ultracode: false,
     });
 
-    expect(calls).toEqual([]);
+    expect(calls).toEqual(['high']);
+    expect(ended).toBe(false);
+    expect(pushed).toHaveLength(1);
+    expect(pushed[0]).toStartWith('<system>Active Runtime update: reasoning effort is now "high" from this point on.');
+    expect(pushed[0]).toContain('check this at high');
+    expect(getPendingMessages().map((m) => m.id)).not.toContain('flag-1');
+  }, 15_000);
+
+  it('applies a one-turn -e1 and its subsequent flagless revert live at idle boundaries without restarting', async () => {
+    setStickyEffort('medium');
+    let effort: string | null = 'medium';
+    const calls: Array<string | undefined> = [];
+    const pushed: string[] = [];
+    let ended = false;
+    async function* events(): AsyncGenerator<ProviderEvent> {
+      yield { type: 'init', continuation: 'c1' };
+      yield { type: 'result', text: 'done', isError: true };
+      insertMessage('flag-e1', 'chat', {
+        text: 'quick check',
+        flagIntent: { turnEffort: 'low' },
+        flagAck: '⚙️ effort (this turn) → low',
+      });
+      await Bun.sleep(1200);
+      yield { type: 'result', text: 'quick answer', isError: true };
+      insertMessage('flagless-2', 'chat', { text: 'back to normal' });
+      await Bun.sleep(1200);
+    }
+    const query: AgentQuery = {
+      push: (text: string) => {
+        pushed.push(text);
+        return undefined;
+      },
+      end: () => {
+        ended = true;
+      },
+      abort: () => {},
+      applySettings: async (s) => {
+        calls.push(s.effort);
+        effort = s.effort ?? null;
+      },
+      get resolvedEffort() {
+        return effort;
+      },
+      requiresRestartForRuntimeContext: true,
+      events: events(),
+    };
+
+    await processQuery(query, TASK_ROUTING, ['occ-1'], 'claude', undefined, 'p', undefined, {
+      effort: 'medium',
+      ultracode: false,
+    });
+
+    expect(calls).toEqual(['low', 'medium']);
+    expect(ended).toBe(false);
+    expect(pushed).toHaveLength(2);
+    expect(pushed[0]).toStartWith('<system>Active Runtime update: reasoning effort is now "low" from this point on.');
+    expect(pushed[1]).toStartWith(
+      '<system>Active Runtime update: reasoning effort is now "medium" from this point on.',
+    );
+  }, 15_000);
+
+  it('falls back to restarting at an idle boundary when applySettings throws', async () => {
+    let ended = false;
+    const calls: string[] = [];
+    async function* events(): AsyncGenerator<ProviderEvent> {
+      yield { type: 'init', continuation: 'c1' };
+      yield { type: 'result', text: 'done', isError: true };
+      insertMessage('flag-fail', 'chat', {
+        text: 'try high',
+        flagIntent: { stickyEffort: 'high' },
+        flagAck: '⚙️ effort → high',
+      });
+      await Bun.sleep(1600);
+    }
+    const query: AgentQuery = {
+      push: () => undefined,
+      end: () => {
+        ended = true;
+      },
+      abort: () => {},
+      applySettings: async (s) => {
+        calls.push(s.effort ?? '');
+        throw new Error('control request failed');
+      },
+      requiresRestartForRuntimeContext: true,
+      events: events(),
+    };
+
+    await processQuery(query, TASK_ROUTING, ['occ-1'], 'claude', undefined, 'p', undefined, {
+      effort: 'medium',
+      ultracode: false,
+    });
+
+    expect(calls).toEqual(['high']);
     expect(ended).toBe(true);
-    expect(getPendingMessages().map((m) => m.id)).toContain('flag-1');
+    expect(getPendingMessages().map((m) => m.id)).toContain('flag-fail');
   }, 15_000);
 
   it('does not apply live a sticky effort nobody typed (no ack on the row)', async () => {
@@ -5379,7 +5672,7 @@ describe('terminal task outcomes reach the run-outcome ledger', () => {
     insertMessage('occ-2', 'task', {
       continuous: true,
       prompt: 'second fire',
-      flagIntent: { turnEffort: 'medium' },
+      flagIntent: { turnModel: 'claude-sonnet-5' },
     });
     let live = 1;
     let drained = false;
@@ -5427,7 +5720,7 @@ describe('terminal task outcomes reach the run-outcome ledger', () => {
     insertMessage('occ-2', 'task', {
       continuous: true,
       prompt: 'second fire',
-      flagIntent: { turnEffort: 'medium' },
+      flagIntent: { turnModel: 'claude-sonnet-5' },
     });
     let beginOutcome!: () => void;
     const outcomeStarted = new Promise<void>((resolve) => {
@@ -5501,6 +5794,154 @@ describe('terminal task outcomes reach the run-outcome ledger', () => {
     expect(ended).toBe(true);
     expect(endedBeforeNudge).toBe(false);
     expect(getPendingMessages().map((message) => message.id)).toContain('occ-2');
+  }, 15_000);
+
+  it('never applies a same-model task turnEffort pin live while the query is busy, only once idle', async () => {
+    insertMessage('occ-2', 'task', {
+      continuous: true,
+      prompt: 'second fire',
+      flagIntent: { turnEffort: 'medium' },
+    });
+    let busy = true;
+    const appliedWhileBusy: string[] = [];
+    const appliedAtIdle: string[] = [];
+    let ended = false;
+    async function* events(): AsyncGenerator<ProviderEvent> {
+      yield { type: 'init', continuation: 'c1' };
+      await Bun.sleep(1600);
+      busy = false;
+      yield { type: 'result', text: 'first fire', isError: true };
+      await Bun.sleep(1600);
+    }
+    const query: AgentQuery = {
+      push: () => {},
+      end: () => {
+        ended = true;
+      },
+      abort: () => {},
+      applySettings: async (s) => {
+        (busy ? appliedWhileBusy : appliedAtIdle).push(s.effort ?? '');
+      },
+      requiresRestartForRuntimeContext: true,
+      events: events(),
+    };
+
+    await processQuery(query, TASK_ROUTING, ['occ-1'], 'claude', undefined, 'p', undefined, {
+      effort: 'xhigh',
+      ultracode: false,
+    });
+
+    expect(appliedWhileBusy).toEqual([]);
+    expect(appliedAtIdle).toEqual(['medium']);
+    expect(ended).toBe(false);
+  }, 15_000);
+
+  it('never applies a same-model task turnEffort pin live while background work is live, only after it drains', async () => {
+    insertMessage('occ-2', 'task', {
+      continuous: true,
+      prompt: 'second fire',
+      flagIntent: { turnEffort: 'medium' },
+    });
+    let live = 1;
+    const appliedWhileLive: string[] = [];
+    const appliedAfterDrain: string[] = [];
+    async function* events(): AsyncGenerator<ProviderEvent> {
+      yield { type: 'init', continuation: 'c1' };
+      yield { type: 'result', text: 'delegated', isError: true };
+      await Bun.sleep(1600);
+      live = 0;
+      yield { type: 'background_work', live: 0 };
+      await Bun.sleep(1600);
+    }
+    const query: AgentQuery = {
+      push: () => {},
+      end: () => {},
+      abort: () => {},
+      applySettings: async (s) => {
+        (live > 0 ? appliedWhileLive : appliedAfterDrain).push(s.effort ?? '');
+      },
+      hasBackgroundWork: () => live > 0,
+      requiresRestartForRuntimeContext: true,
+      events: events(),
+    };
+
+    await processQuery(query, TASK_ROUTING, ['occ-1'], 'claude', undefined, 'p', undefined, {
+      effort: 'xhigh',
+      ultracode: false,
+    });
+
+    expect(appliedWhileLive).toEqual([]);
+    expect(appliedAfterDrain).toEqual(['medium']);
+  }, 15_000);
+
+  it('never applies a same-model task turnEffort pin live during asynchronous result handling', async () => {
+    insertMessage('occ-2', 'task', {
+      continuous: true,
+      prompt: 'second fire',
+      flagIntent: { turnEffort: 'medium' },
+    });
+    let beginOutcome!: () => void;
+    const outcomeStarted = new Promise<void>((resolve) => {
+      beginOutcome = resolve;
+    });
+    let releaseOutcome!: () => void;
+    const outcomeReleased = new Promise<void>((resolve) => {
+      releaseOutcome = resolve;
+    });
+    let outcomeSettled = false;
+    const appliedDuringResult: string[] = [];
+    const appliedAfterResult: string[] = [];
+    async function* events(): AsyncGenerator<ProviderEvent> {
+      yield { type: 'init', continuation: 'c1' };
+      yield {
+        type: 'result',
+        text: '<message to="someone">not allowed for a task run</message>',
+        answeredPrompts: ['p-initial'],
+      };
+      await Bun.sleep(700);
+      yield { type: 'result', text: 'nudge handled', answeredPrompts: ['p-nudge'] };
+      await Bun.sleep(700);
+    }
+    const query: AgentQuery = {
+      initialPromptId: 'p-initial',
+      push: () => 'p-nudge',
+      end: () => {},
+      abort: () => {},
+      applySettings: async (s) => {
+        (outcomeSettled ? appliedAfterResult : appliedDuringResult).push(s.effort ?? '');
+      },
+      requiresRestartForRuntimeContext: true,
+      events: events(),
+    };
+
+    const run = processQuery(
+      query,
+      TASK_ROUTING,
+      ['occ-1'],
+      'claude',
+      undefined,
+      'p',
+      undefined,
+      { effort: 'xhigh', ultracode: false },
+      undefined,
+      undefined,
+      undefined,
+      'unknown',
+      async () => {
+        beginOutcome();
+        await outcomeReleased;
+        outcomeSettled = true;
+      },
+    );
+
+    await outcomeStarted;
+    await Bun.sleep(700);
+    expect(appliedDuringResult).toEqual([]);
+    releaseOutcome();
+    await run;
+
+    expect(appliedDuringResult).toEqual([]);
+    expect(appliedAfterResult).toEqual(['medium']);
   }, 15_000);
 
   it('a task admitted mid-turn does NOT retarget the running stream', async () => {
@@ -6389,7 +6830,7 @@ describe('a follow-up pushed mid-turn is acked only once consumed', () => {
     // ends the stream instead of pushing.
     return processQuery(query, ERR_ROUTING, [], 'claude', undefined, 'initial', undefined, {
       ultracode: false,
-      fast: false,
+      speedTier: undefined,
     }).then(() => ackWhileRunning);
   }
 
@@ -6442,7 +6883,7 @@ describe('a follow-up pushed mid-turn is acked only once consumed', () => {
     } as AgentQuery;
     await processQuery(query, ERR_ROUTING, [], 'claude', undefined, 'initial', undefined, {
       ultracode: false,
-      fast: false,
+      speedTier: undefined,
     });
   }
 

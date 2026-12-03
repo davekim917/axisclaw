@@ -256,4 +256,9 @@ describe('agent-browser stream contract', () => {
     const dockerfile = fs.readFileSync(path.join(process.cwd(), 'container/Dockerfile'), 'utf8');
     expect(dockerfile).toMatch(/^ARG AGENT_BROWSER_VERSION=0\.38\.2$/m);
   });
+
+  it('leaves the idle timeout out of the image, which the sidecar shares: an owner slow to open the link must still find its browser', () => {
+    const dockerfile = fs.readFileSync(path.join(process.cwd(), 'container/Dockerfile'), 'utf8');
+    expect(dockerfile).not.toContain('AGENT_BROWSER_IDLE_TIMEOUT_MS');
+  });
 });

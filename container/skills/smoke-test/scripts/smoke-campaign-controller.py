@@ -132,9 +132,9 @@ MAX_SEND_ATTEMPTS = 3
 
 # Controller-send budget. Measured over the 30 finished PR campaigns of
 # 2026-09-05..18 (gate agent outbound.db, chat rows naming the PR or run id, claim-5m
-# to finish+2h): per campaign p50 3, max 12 (pr1896, incl. human-thread
-# replies); max 4 inside any 10-minute window (one */10 fire), in 2/30 runs
-# (pr1553, pr1686). Per-run and per-fire budgets sit at/above the measured
+# to finish+2h): per campaign p50 3, max 12 (incl. human-thread
+# replies); max 4 inside any 10-minute window (one */10 fire), in 2/30 runs.
+# Per-run and per-fire budgets sit at/above the measured
 # maxima so the budget never throttles a burst the legacy coordinator really
 # made; the per-fingerprint cap is the spec's (a third alarm for one cause is
 # the overdue path's job, not another post).
@@ -196,9 +196,9 @@ def owner_step_sla(step):
 
 # A phase dispatch whose admission this controller still cannot confirm after
 # this long is alarmed (controller_dispatch_unconfirmed). Replaying the same
-# event is safe and stays the recovery, but it is silent: pr2121 replayed its
-# intake dispatch for hours because every `ncl` answer was misread, and
-# nothing said so. Three fires at the controller's ~10-minute cadence.
+# event is safe and stays the recovery, but it is silent: a controller replays its
+# intake dispatch for hours when every `ncl` answer is misread, and
+# nothing says so. Three fires at the controller's ~10-minute cadence.
 DISPATCH_UNCONFIRMED_ALARM_SECONDS = 1800
 # A send awaiting its delivery receipt, or a GitHub write awaiting its marker
 # read-back, older than this raises controller_obligation_overdue (once). It
@@ -324,8 +324,8 @@ def refusal_digest(doc):
       writing. Folding it in would wake the owner on every marker it banks,
       which trains it to ignore the wake that matters.
     - the reasons, not just the file names, because a repair commonly moves the
-      refusal without moving the file: run pr2055's scope-dispositions.json went
-      from `dispositions[3]/[30]/[31]` to `[3]/[30]/[32]` between fires, one
+      refusal without moving the file: scope-dispositions.json can go
+      from `dispositions[2]/[17]/[18]` to `[2]/[17]/[19]` between fires, one
       file throughout. Keying on `invalid[]` alone would call that unchanged and
       leave the owner working against a stale diagnosis.
     - the barrier's own order, not sorted: it is deterministic for a given tree
@@ -789,8 +789,8 @@ def last_json_line(text):
     PRETTY-PRINTS its one response across many lines
     (container/agent-runner/src/cli/ncl.ts:286, `JSON.stringify(resp, null,
     2)`), and a line scan alone reads that as a bare `{` and answers None: every
-    phase-dispatch admission then looked unknown, and pr2121 replayed its
-    intake dispatch for hours with no alarm. So: the whole output first, then
+    phase-dispatch admission then looks unknown, and the intake dispatch
+    replays for hours with no alarm. So: the whole output first, then
     the last top-level object -- an unindented `{` line through the end --
     then the old last-line rule."""
     text = (text or "").strip()
@@ -1776,8 +1776,8 @@ class EffectLayer:
         # transition (smoke-run-scaffold.sh:696, and its own header says so) --
         # then dies in begin_active_run_fence's owner check
         # (smoke-run-scaffold.sh:267-269)
-        # with no legitimate way back. One campaign, run
-        # acme-pr-pr2055-dacf01328421-20260921T193111Z. It is refreshed on EVERY
+        # with no legitimate way back to the run.
+        # It is refreshed on EVERY
         # step so the file the brief points at always names the live token.
         # AN ACK NEVER OUTLIVES THE BRIEF IT ACKNOWLEDGED. The ack is the
         # owner's first act on a wake and the controller only tests it for
@@ -1851,11 +1851,11 @@ class EffectLayer:
         why (smoke-evidence-barrier.sh -> invalid[]/invalidReasons[]). Before
         this, the controller kept that to its own decisions journal -- truncated
         to three reasons -- and woke the owner with a STATIC brief that said
-        nothing about it (run
-        acme-pr-pr2055-dacf01328421-20260921T193111Z: the lanes barrier named
-        journeys/scope-dispositions.json invalid on the 19:51:35Z fire and the
-        owner, the only party that could repair it, first learned of it at
-        20:58Z by running the barrier itself). The file is rewritten every fire
+        nothing about it. The barrier can name an artifact invalid on the first
+        lanes fire, before a lane has run, and the owner, the only party that
+        can repair it, then learned of it only by running the barrier itself,
+        long after the lanes it had been woken to run.
+        The file is rewritten every fire
         the phase is refused and removed the moment it passes, so it is never
         stale advice."""
         run_id, phase, doc = effect["runId"], effect["phase"], effect["barrier"]
@@ -1901,7 +1901,7 @@ class EffectLayer:
         if step in BARRIER_STEPS:
             report = os.path.join(run, "controller", "barrier-{}.json".format(step))
             # The loud lead is for CONTENT the barrier rejects -- the thing only
-            # the owner can repair and the thing #2055 never heard about. A
+            # the owner can repair and the thing the owner otherwise never hears about. A
             # barrier that is merely waiting for markers the step is about to
             # write is not news, and saying it in the same words would train the
             # owner to skim past the one line that matters.
@@ -1972,8 +1972,8 @@ class EffectLayer:
 
         the controller required a clean pair-identity record for GO
         (validate_synthesis) and no brief ever asked for one, so the cadence
-        ran only when an owner remembered SKILL.md -- pr2081's did, pr2088's
-        did not, and pr2088 published BLOCKED over a clean GO. What the owner
+        ran only when an owner remembered SKILL.md, and one that did not
+        published BLOCKED over a clean GO. What the owner
         cannot be expected to remember is exactly what is mechanical here: the
         PR preview ids come from the gate's own resolution (`check <pr>`
         prints frontendPreviewId/backendPreviewId, smoke-pr-gate.sh:3066-3072,
@@ -2418,8 +2418,8 @@ class RunView:
         its directory is visible and every directory in it can be listed and
         every regular file in it opened. Symlinks are not followed (never
         evidence). An entry that vanishes mid-walk is an atomic replace, not
-        blindness. Live PR runs are a few hundred files (the largest recent
-        one, pr2045, 674 files in 45 directories), so the walk is cheap."""
+        blindness. Live PR runs are a few hundred files (674 in 45
+        directories at the largest), so the walk is cheap."""
         seen = self.visibility(expected)
         if seen != "present":
             return seen, {"path": self.dir}
@@ -3483,8 +3483,8 @@ class Controller:
         the new one, because `controller/wake.json` -- the only file that
         carries it, and the file the intake brief names -- was written once, at
         intake. So the owner the controller itself dispatched can never satisfy
-        the fence, and stops -- which is the correct behaviour, and why run
-        pr2055 banked 4 of 14 markers with the other 8 lanes' evidence complete
+        the fence, and stops -- which is the correct behaviour, and why a
+        run can bank few markers with the other lanes' evidence complete
         on disk.
 
         THE INVARIANT, and why this is not the poll-reclaim edge it started as:
@@ -3574,7 +3574,7 @@ class Controller:
         publishes the new refusal and returns `ownerWake: null`, because
         owner_step re-offers a wake only while the `.ack` is ABSENT
         (:2738-2748). The diagnosis is on disk and nobody is told to read it --
-        the same dead end, reached the way run pr2055 actually reached it.
+        the same dead end, reached the other way.
 
         THE TRIGGER IS A CHANGE IN THE REFUSAL, NOT "INVALID". Narrower than
         "the published answer changed", which would include `missing[]` and so
@@ -4012,13 +4012,13 @@ class Controller:
         self._alarm_overdue(run_id, None)
 
         # -- phase derivation (derived, never stored) --
-        # THE CHALLENGER DEADLINE IS EVALUATED BEFORE INTAKE CAN RETURN (issue
-        # #2093). Intake returns on every fire until a readable contract exists
+        # THE CHALLENGER DEADLINE IS EVALUATED BEFORE INTAKE CAN RETURN.
+        # Intake returns on every fire until a readable contract exists
         # and the intake step settles, and before this the deadline was only
         # evaluated further down, so a run whose owner never wrote a contract
         # (a provider park, a declination) held its PR slot with no terminal
-        # path at all: run acme-pr-pr2075-0f94c66c2d32-20260922T002109Z blew
-        # its deadline at 01:51:10Z and sat fifteen hours. It runs here only
+        # path at all, past its deadline and for as long as nobody looked.
+        # It runs here only
         # while the run has never posted its root (or its contract is
         # unreadable, where intake returns before the root post on every fire
         # anyway), because the root post is driven to its receipt only on the
@@ -4102,7 +4102,7 @@ class Controller:
         # every later one, whatever the phase files now say: live receipts
         # land a fire after the send, and a late challenger disposition must
         # not park a frozen challenger-timeout BLOCKED back in `lanes` (found
-        # by the live replay, pr1896: finish slipped 57h). A frozen non-GO is
+        # by the live replay). A frozen non-GO is
         # replayed as is; a frozen GO is re-validated and can only fall.
         vob = self.obligations().get(obligation_key(run_id, "verdict", "validated"))
         if vob and vob["state"] == "done":
@@ -4294,7 +4294,7 @@ class Controller:
         """Ruling on spec gap 3: the challenger concluded BLOCKED and the owner's
         synthesis step is past its SLA -> finish BLOCKED with no model. It can
         never produce GO (the verdict is fixed here), so it is fail-safe. Seen in
-        the replay (pr1945, pr1953): the historical coordinator finished BLOCKED
+        the replay: the historical coordinator finished BLOCKED
         straight from the challenger and never wrote a synthesis."""
         ob = self.obligations().get(obligation_key(run_id, "owner", "synthesis"))
         if not ob or ob["state"] not in ("intent", "enqueued"):
@@ -4332,10 +4332,10 @@ class Controller:
         1. A non-GO verdict frozen on an earlier fire settles, whatever the
            phase files say now. The challenger-timeout this function raises
            takes two fires -- its verdict post is receipted on the second
-           (issue comment, run pr2075) -- and a disposition landing between
+           (issue comment) -- and a disposition landing between
            them makes the timeout condition false; without this the second
            fire would fall back into intake and the frozen verdict would never
-           finish, which is the pr1896 stall the ladder's own replay exists to
+           finish, which is the stall the ladder's own replay exists to
            end. A frozen GO is left to the ladder: it needs a disposition, so
            the deadline cannot be what ended it, and its re-validation waits
            on the root post the ladder drives.

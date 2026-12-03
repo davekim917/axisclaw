@@ -8,14 +8,12 @@
  *    boot-quiescence door added later in the seam computes its scoped stop set
  *    from the container runtime, because the in-process `activeContainers`
  *    registry is empty at startup and cannot see a survivor.
- * 2. `CONTAINER_NAME_PREFIX`, which is load-bearing in a way that is easy to
- *    miss. `pruneAgentRunnerSnapshots` selects live containers by name prefix
- *    (src/agent-runner-source.ts); a SUCCESSFUL `docker ps` that matches
- *    nothing returns an empty set, and only a docker FAILURE returns null. So
- *    adopting upstream's `ncl-…` grammar, or letting one of the two sites keep
- *    a literal while the other moves to the constant, makes the pruner delete
- *    every snapshot except the active one — including one a running container
- *    has bind-mounted, which empties its /app/src live.
+ * 2. `CONTAINER_NAME_PREFIX`, which every container already running on an
+ *    install carries and boot adoption selects by. The snapshot pruners no
+ *    longer filter by it: they protect whatever ANY running container mounts
+ *    (src/container-mounts.ts), so a prefix change cannot make them delete a
+ *    live container's /app/src. A second file naming the constant is a second
+ *    place the grammar can drift.
  *
  * See docs/specs/upstream-restart-survival-seam/plan.md §3.5 divergence 1
  * and §7.C.
@@ -51,7 +49,7 @@ const REPO_ROOT = path.resolve(__dirname, '..');
  * importer means a third place the grammar can drift, and this file is the
  * one place that says so.
  */
-const PREFIX_IMPORTERS: readonly string[] = ['src/agent-runner-source.ts', 'src/container-runner.ts'];
+const PREFIX_IMPORTERS: readonly string[] = ['src/container-runner.ts'];
 
 /** Defines the constant, so it is not an importer. */
 const PREFIX_DEFINER = 'src/config.ts';
@@ -106,7 +104,7 @@ describe('container scope labels', () => {
 
   it('the container name uses the pinned prefix', () => {
     // The value itself is the pin: every container already running on an
-    // install carries it, and the pruner below selects by it.
+    // install carries it, and boot adoption selects by it.
     expect(CONTAINER_NAME_PREFIX).toBe('nanoclaw-v2-');
 
     // The spawn path builds its name from the constant, not from a literal
@@ -121,7 +119,7 @@ describe('container scope labels', () => {
     expect(built.startsWith(CONTAINER_NAME_PREFIX)).toBe(true);
   });
 
-  it('the snapshot pruner and the spawn name share one prefix constant', () => {
+  it('only the spawn path names the container prefix constant', () => {
     const files = listTsFiles();
     // Guards the scanner: a broken walk would report an empty set and pass
     // the assertions below while checking nothing.
@@ -135,15 +133,15 @@ describe('container scope labels', () => {
     const added = [...current].filter((f) => !pinned.has(f)).sort();
     expect(
       added,
-      'a NEW file names CONTAINER_NAME_PREFIX. The set only shrinks: the prefix is how the ' +
-        'snapshot pruner filters live containers, so every extra site is another place it can drift. ' +
+      'a NEW file names CONTAINER_NAME_PREFIX. The set only shrinks: the prefix is how boot adoption ' +
+        'recognizes a session container, so every extra site is another place it can drift. ' +
         'See docs/specs/upstream-restart-survival-seam/plan.md §3.5 divergence 1.',
     ).toEqual([]);
 
     const removed = PREFIX_IMPORTERS.filter((f) => !current.has(f));
     expect(removed, 'these pinned files no longer name the constant — did one revert to a literal?').toEqual([]);
 
-    // The literal must not reappear at either site: a file can import the
+    // The literal must not reappear at a pinned site: a file can import the
     // constant and still hard-code the old string somewhere else in it.
     for (const rel of PREFIX_IMPORTERS) {
       expect(

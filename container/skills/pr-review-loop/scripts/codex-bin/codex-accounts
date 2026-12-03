@@ -1,0 +1,16 @@
+#!/usr/bin/env bash
+# codex-exec.sh's Codex account choice, under a name other tools find on PATH:
+#
+#   codex-accounts --start-home | --check-fallback | --is-limited | --mark-limited <home> […]
+#                  | --move-thread <thread-id> […] | --locate-thread <thread-id>
+#
+# The modes and exit codes are codex-exec.sh's; nothing here runs codex exec.
+set -uo pipefail
+
+case "${1:-}" in
+  --start-home | --check-fallback | --is-limited | --mark-limited | --move-thread | --locate-thread) ;;
+  *)
+    echo "usage: codex-accounts --start-home | --check-fallback | --is-limited | --mark-limited <home> | --move-thread <thread-id> | --locate-thread <thread-id>" >&2
+    exit 2 ;;
+esac
+exec bash "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/../codex-exec.sh" "$@"

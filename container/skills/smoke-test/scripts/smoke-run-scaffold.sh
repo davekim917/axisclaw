@@ -431,8 +431,8 @@ contract)
   # Re-freezing on a NEW build already invalidates every old marker — the
   # barrier's sourceSha check does that, loudly, and nothing here needs to
   # help. The hole is the SAME sourceSha: a freeze PR pins one SHA for the
-  # whole campaign, so a lane repurposed mid-run (the documented incident: B2
-  # went from "permission crossings" to "publish/exports") overwrote the
+  # whole campaign, so a lane repurposed mid-run (B2
+  # going from "seed labels" to "bed labels") overwrote the
   # contract while its old marker stayed sourceSha-correct, lane-id-correct and
   # terminal — and generation defaulted to 1 on both sides, so it validated
   # against a definition it had never seen.

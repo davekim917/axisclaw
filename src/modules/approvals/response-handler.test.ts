@@ -255,6 +255,48 @@ describe('approval response authorization', () => {
     expect(handler).toHaveBeenCalledTimes(1);
     expect(await getPendingApproval('appr-4')).toBeUndefined();
   });
+
+  it('an approval naming someone else refuses an admin of the group, and the owner resolves it', async () => {
+    const { registerApprovalHandler } = await import('./primitive.js');
+    const { handleApprovalsResponse } = await import('./response-handler.js');
+    const handler = vi.fn().mockResolvedValue(undefined);
+    registerApprovalHandler('addressed_action', handler);
+    for (const [id, role, scope] of [
+      ['telegram:owner', 'owner', null],
+      ['telegram:gale', 'admin', 'ag-1'],
+    ] as const) {
+      await upsertUser({ id, kind: 'telegram', display_name: id, created_at: now() });
+      await grantRole({ user_id: id, role, agent_group_id: scope, granted_by: null, granted_at: now() });
+    }
+    await createPendingApproval({
+      approval_id: 'appr-5',
+      session_id: 'sess-1',
+      request_id: 'appr-5',
+      action: 'addressed_action',
+      payload: JSON.stringify({}),
+      created_at: now(),
+      title: 'Addressed approval',
+      options_json: JSON.stringify([]),
+      approver_user_id: 'telegram:dana',
+    });
+    const press = (userId: string) =>
+      handleApprovalsResponse({
+        questionId: 'appr-5',
+        value: 'approve',
+        userId,
+        channelType: 'telegram',
+        platformId: `dm-${userId}`,
+        threadId: null,
+      });
+
+    await press('gale');
+    expect(handler).not.toHaveBeenCalled();
+    expect(await getPendingApproval('appr-5')).toBeDefined();
+
+    await press('owner');
+    expect(handler).toHaveBeenCalledWith(expect.objectContaining({ userId: 'telegram:owner' }));
+    expect(await getPendingApproval('appr-5')).toBeUndefined();
+  });
 });
 
 describe('answering an approval twice', () => {

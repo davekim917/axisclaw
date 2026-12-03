@@ -28,6 +28,10 @@ function retentionCutoff(nowIso: string): string {
   return new Date(Date.parse(nowIso) - THREAD_KEY_RETENTION_MS).toISOString();
 }
 
+function outlivedRetention(lastUsedAt: string, nowIso: string): boolean {
+  return Date.parse(lastUsedAt) < Date.parse(nowIso) - THREAD_KEY_RETENTION_MS;
+}
+
 /** Null when none exists or it outlived the retention window. */
 export async function getThreadKeyAnchor(addr: ThreadKeyAddress, nowIso: string): Promise<ThreadKeyAnchor | null> {
   const row = await getDb().get<{ thread_platform_id: string; last_used_at: string }>(
@@ -40,8 +44,28 @@ export async function getThreadKeyAnchor(addr: ThreadKeyAddress, nowIso: string)
   if (!row) return null;
   // Expiry is decided here, not only by the prune, so whether a key threads never depends on when another key last
   // pruned.
-  if (Date.parse(row.last_used_at) < Date.parse(nowIso) - THREAD_KEY_RETENTION_MS) return null;
+  if (outlivedRetention(row.last_used_at, nowIso)) return null;
   return { threadPlatformId: row.thread_platform_id, lastUsedAt: row.last_used_at };
+}
+
+export async function liveThreadKeyAnchors(
+  agentGroupId: string,
+  threadKey: string,
+  nowIso: string,
+): Promise<Array<ThreadKeyAnchor & { messagingGroupId: string }>> {
+  const rows = await getDb().all<{ messaging_group_id: string; thread_platform_id: string; last_used_at: string }>(
+    `SELECT messaging_group_id, thread_platform_id, last_used_at FROM thread_key_anchors
+      WHERE agent_group_id = ? AND thread_key = ?`,
+    agentGroupId,
+    threadKey,
+  );
+  return rows
+    .filter((row) => !outlivedRetention(row.last_used_at, nowIso))
+    .map((row) => ({
+      messagingGroupId: row.messaging_group_id,
+      threadPlatformId: row.thread_platform_id,
+      lastUsedAt: row.last_used_at,
+    }));
 }
 
 /** Records or replaces a key's root post, then prunes stale keys: a new root post is the only thing that adds a row. */

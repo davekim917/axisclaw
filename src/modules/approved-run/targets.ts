@@ -51,7 +51,7 @@ export interface ExecuteConfig {
   secret: string;
   /** An `approved-run-*` agent, the only one that may hold `secret`; the host makes every call as this agent. */
   onecliAgent: string;
-  /** Warehouse for the identity check, when the account needs one; null leaves the user's default. */
+  /** Warehouse for the identity check and for every step the file gives no USE WAREHOUSE; null leaves the user's default. */
   warehouse: string | null;
 }
 
@@ -61,6 +61,8 @@ export interface RenderResource {
   label: string;
   /** Env keys whose values may be shown in plaintext, on env reads and on env-write cards; every other value is masked. */
   plaintextEnv: string[];
+  /** false: the gateway refuses one-off jobs on this resource, so the lane refuses them before any card. */
+  oneOffJobs?: false;
 }
 
 export interface RenderExecuteConfig {
@@ -71,10 +73,10 @@ export interface RenderExecuteConfig {
   adminUserId: string;
 }
 
-/** The host sends one structured Render API request per approval, as the target's reserved Admin identity. */
+/** The host sends the structured Render API requests an approval names, in order, as the target's reserved Admin identity. */
 export interface RenderTarget extends Common {
   kind: 'render';
-  mode: 'execute';
+  mode: 'execute' | 'read';
   execute: RenderExecuteConfig;
   /** The only resource ids a request may name, keyed by id. */
   resources: Record<string, RenderResource>;
@@ -159,7 +161,8 @@ function stringList(value: unknown, re: RegExp): string[] | null {
 
 function parseRender(common: Common, t: Record<string, unknown>): RenderTarget | { error: string } {
   const at = (field: string) => ({ error: `target ${common.id}: ${field} is invalid` });
-  if (t.mode !== 'execute') return at('mode');
+  if (t.mode !== 'execute' && t.mode !== 'read') return at('mode');
+  const mode: RenderTarget['mode'] = t.mode;
   const e = t.execute as Record<string, unknown> | undefined;
   if (!e || typeof e.onecliAgent !== 'string' || !isReservedAgent(e.onecliAgent)) return at('execute');
   if (typeof e.adminUserId !== 'string' || !RENDER_USER_RE.test(e.adminUserId)) return at('execute');
@@ -173,12 +176,13 @@ function parseRender(common: Common, t: Record<string, unknown>): RenderTarget |
     const plaintextEnv =
       Array.isArray(r.plaintextEnv) && r.plaintextEnv.length === 0 ? [] : stringList(r.plaintextEnv, ENV_KEY_RE);
     if (!plaintextEnv) return at('resources');
-    resources[id] = { label: r.label.trim(), plaintextEnv };
+    if (r.oneOffJobs !== undefined && typeof r.oneOffJobs !== 'boolean') return at('resources');
+    resources[id] = { label: r.label.trim(), plaintextEnv, ...(r.oneOffJobs === false ? { oneOffJobs: false } : {}) };
   }
   return {
     ...common,
     kind: 'render',
-    mode: 'execute',
+    mode,
     execute: { secret: reservedTokenName(e.onecliAgent), onecliAgent: e.onecliAgent, adminUserId: e.adminUserId },
     resources,
   };
@@ -315,7 +319,7 @@ function parseTarget(raw: unknown): ApprovedRunTarget | { error: string } {
   return execute ? { ...base, mode: 'execute', execute } : at('execute');
 }
 
-export function loadTarget(id: string, targetsPath: string = TARGETS_PATH): ApprovedRunTarget | { error: string } {
+function readEntries(targetsPath: string): unknown[] | { error: string } {
   let raw: unknown;
   try {
     raw = JSON.parse(fs.readFileSync(targetsPath, 'utf8'));
@@ -324,31 +328,60 @@ export function loadTarget(id: string, targetsPath: string = TARGETS_PATH): Appr
     return { error: 'no approved-run targets are configured on this host' };
   }
   const list = (raw as { targets?: unknown } | null)?.targets;
-  if (!Array.isArray(list)) return { error: 'approved-run targets config is malformed' };
-  const match = list.find((t) => (t as { id?: unknown } | null)?.id === id);
-  if (!match) return { error: `unknown approved-run target "${id}"` };
-  return parseTarget(match);
+  return Array.isArray(list) ? list : { error: 'approved-run targets config is malformed' };
+}
+
+function validIn(entries: unknown[]): ApprovedRunTarget[] {
+  return entries.map(parseTarget).filter((t): t is ApprovedRunTarget => !('error' in t));
+}
+
+/**
+ * With `scope`, an unknown id is answered with the ids of the targets that list that agent group (of `kind`, when
+ * given), so the agent can correct its guess. Ids only: nothing else about a target is named.
+ */
+export function loadTarget(
+  id: string,
+  targetsPath: string = TARGETS_PATH,
+  scope?: { agentGroupId: string; kind?: ApprovedRunTarget['kind'] },
+): ApprovedRunTarget | { error: string } {
+  const entries = readEntries(targetsPath);
+  if (!Array.isArray(entries)) return entries;
+  const match = entries.find((t) => (t as { id?: unknown } | null)?.id === id);
+  if (match) return parseTarget(match);
+  const unknown = `unknown approved-run target "${id}"`;
+  if (!scope) return { error: unknown };
+  const ids = validIn(entries)
+    .filter((t) => t.agentGroups.includes(scope.agentGroupId) && (!scope.kind || t.kind === scope.kind))
+    .map((t) => `"${t.id}"`)
+    .sort();
+  const kind = scope.kind ? `${scope.kind} ` : '';
+  return {
+    error: ids.length
+      ? `${unknown}; the ${kind}targets this agent may use are ${ids.join(', ')}`
+      : `${unknown}; no ${kind}target on this host lists this agent`,
+  };
 }
 
 /** Every valid target in the config; unreadable or invalid entries are skipped. */
 function validTargets(targetsPath: string): ApprovedRunTarget[] {
-  let raw: unknown;
-  try {
-    raw = JSON.parse(fs.readFileSync(targetsPath, 'utf8'));
-    // eslint-disable-next-line no-catch-all/no-catch-all -- a missing or unreadable config means no targets
-  } catch {
-    return [];
-  }
-  const list = (raw as { targets?: unknown } | null)?.targets;
-  if (!Array.isArray(list)) return [];
-  return list.map(parseTarget).filter((t): t is ApprovedRunTarget => !('error' in t));
+  const entries = readEntries(targetsPath);
+  return Array.isArray(entries) ? validIn(entries) : [];
 }
 
-/** Every Render target that lists this agent group. */
-export function renderTargetsFor(agentGroupId: string, targetsPath: string = TARGETS_PATH): RenderTarget[] {
+/** Every target of `kind` that lists this agent group. */
+export function targetsFor<K extends ApprovedRunTarget['kind']>(
+  agentGroupId: string,
+  kind: K,
+  targetsPath: string = TARGETS_PATH,
+): Extract<ApprovedRunTarget, { kind: K }>[] {
   return validTargets(targetsPath).filter(
-    (t): t is RenderTarget => t.kind === 'render' && t.agentGroups.includes(agentGroupId),
+    (t): t is Extract<ApprovedRunTarget, { kind: K }> => t.kind === kind && t.agentGroups.includes(agentGroupId),
   );
+}
+
+/** The roles a Snowflake target's file may run as: its default role and every role it may switch to. */
+export function snowflakeRunRoles(target: SnowflakeTarget): string[] {
+  return [...new Set([...target.allowedRoles, target.defaultRole])];
 }
 
 /**

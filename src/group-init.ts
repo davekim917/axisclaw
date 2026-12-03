@@ -18,6 +18,7 @@ const REQUIRED_ENV: Record<string, string> = {
   CLAUDE_CODE_EXPERIMENTAL_AGENT_TEAMS: '1',
   CLAUDE_CODE_ADDITIONAL_DIRECTORIES_CLAUDE_MD: '1',
   CLAUDE_CODE_DISABLE_AUTO_MEMORY: '1',
+  CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: '1',
   // BASH_DEFAULT_TIMEOUT_MS deliberately unset so ordinary Bash calls keep the shorter default.
   BASH_MAX_TIMEOUT_MS: '3600000',
   // Fleet constants, so pinning them is safe and stops a hand-edited settings.json shadowing the spawn `-e`.
@@ -50,7 +51,9 @@ const REQUIRED_SETTINGS: Record<string, unknown> = {
   // Resolves via the install-wide ANTHROPIC_DEFAULT_OPUS_MODEL, so it means Opus in every group; the group's own
   // model travels as NANOCLAW_CLAUDE_MODEL.
   model: 'opus',
-  outputStyle: 'Proactive',
+  outputStyle: 'Concise',
+  // Not includeCoAuthoredBy: deprecated, and the CLI ignores it once attribution.commit or .pr is set.
+  attribution: { commit: '', pr: '' },
   // Hides unused bundled skills (re-read every model call). Not plugin skills: use container.json excludePlugins.
   skillOverrides: {
     'update-config': 'user-invocable-only',
@@ -66,10 +69,7 @@ const REQUIRED_SETTINGS: Record<string, unknown> = {
     'workflow-authoring': 'user-invocable-only',
     'claude-api': 'name-only',
     welcome: 'name-only',
-    'vercel-cli': 'name-only',
     hex: 'name-only',
-    'frontend-engineer': 'name-only',
-    'self-customize': 'name-only',
     'slack-a2a-rooms': 'name-only',
   },
 };

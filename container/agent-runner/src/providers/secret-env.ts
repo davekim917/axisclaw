@@ -24,3 +24,9 @@ export const MCP_HEADER_ONLY_SECRET_VARS: readonly string[] = [
   'EXA_API_KEY',
   'BRAINTRUST_API_KEY',
 ];
+
+export function stripMcpHeaderOnlySecrets(env: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
+  const clean: NodeJS.ProcessEnv = { ...env };
+  for (const key of MCP_HEADER_ONLY_SECRET_VARS) delete clean[key];
+  return clean;
+}

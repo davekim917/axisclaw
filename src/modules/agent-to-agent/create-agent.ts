@@ -22,14 +22,27 @@ import type { AgentGroup, Session } from '../../types.js';
 import { requestApproval, type ApprovalHandler } from '../approvals/index.js';
 import { createDestination, getDestinationByName, normalizeName } from './db/agent-destinations.js';
 import { writeDestinations } from './write-destinations.js';
+import { isOwnerOnly } from '../../owner-only.js';
 
 /** The runner's test-only providers; the container's MCP check is no trust boundary, so request and apply refuse them too. */
 export const TEST_ONLY_AGENT_PROVIDERS: ReadonlySet<string> = new Set(['mock']);
 
+/** Providers whose login sits in the container, which only the owner hands a new group, from the host. */
+const HOST_BOUND_AGENT_PROVIDERS: ReadonlySet<string> = new Set(['agy']);
+
+/** The spelling a spawn resolves the provider to, so a refusal and the stored value cannot disagree with it. */
+function normalizeProvider(provider: string | undefined): string | undefined {
+  return typeof provider === 'string' ? provider.trim().toLowerCase() : provider;
+}
+
 function refuseTestOnlyProvider(provider: string | undefined): string | null {
-  return provider !== undefined && TEST_ONLY_AGENT_PROVIDERS.has(provider)
-    ? `create_agent failed: provider '${provider}' is test-only and cannot back a new agent.`
-    : null;
+  if (provider !== undefined && TEST_ONLY_AGENT_PROVIDERS.has(provider)) {
+    return `create_agent failed: provider '${provider}' is test-only and cannot back a new agent.`;
+  }
+  if (provider !== undefined && HOST_BOUND_AGENT_PROVIDERS.has(provider)) {
+    return `create_agent failed: provider '${provider}' runs on a login only the operator hands a group, from the host. Create the agent on another provider and ask the operator to run /add-${provider} for it.`;
+  }
+  return null;
 }
 
 export interface CreateAgentFollowUpContext {
@@ -107,15 +120,16 @@ export async function handleCreateAgent(content: Record<string, unknown>, sessio
   const requestId = (content.requestId as string) || '';
   const name = content.name as string;
   const instructions = content.instructions as string | null;
-  const provider = content.provider as string | undefined;
+  const rawProvider = content.provider as string | undefined;
   const providerConfig = content.provider_config as Record<string, unknown> | undefined;
 
   // Envelope guard — defense in depth; full per-provider validation already
   // happened in the container-side MCP handler.
-  if (provider !== undefined && (typeof provider !== 'string' || provider.trim() === '')) {
+  if (rawProvider !== undefined && (typeof rawProvider !== 'string' || rawProvider.trim() === '')) {
     await notifyAgent(session, 'create_agent failed: provider must be a non-empty string.');
     return;
   }
+  const provider = normalizeProvider(rawProvider);
   if (
     providerConfig !== undefined &&
     (typeof providerConfig !== 'object' || providerConfig === null || Array.isArray(providerConfig))
@@ -137,6 +151,11 @@ export async function handleCreateAgent(content: Record<string, unknown>, sessio
   if (!sourceGroup) {
     await notifyAgent(session, `create_agent failed: source agent group not found.`);
     log.warn('create_agent failed: missing source group', { sessionAgentGroup: session.agent_group_id, name });
+    return;
+  }
+  // The child would hold a send grant back to its parent, which only an owner-only group may hold.
+  if (await isOwnerOnly(sourceGroup.id)) {
+    await notifyAgent(session, 'create_agent failed: an owner-only agent cannot create agents.');
     return;
   }
 
@@ -169,7 +188,7 @@ export async function handleCreateAgent(content: Record<string, unknown>, sessio
 export const applyCreateAgent: ApprovalHandler = async ({ session, payload, notify }) => {
   const name = payload.name as string;
   const instructions = (payload.instructions as string | null) ?? null;
-  const provider = (payload.provider as string | null) ?? undefined;
+  const provider = normalizeProvider((payload.provider as string | null) ?? undefined);
   const providerConfig = (payload.providerConfig as Record<string, unknown> | null) ?? undefined;
 
   const testOnlyRefusal = refuseTestOnlyProvider(provider);

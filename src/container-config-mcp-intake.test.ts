@@ -66,6 +66,17 @@ describe('add_mcp_server intake on the host', () => {
     expect(() => intake({ name: 'srv', ...fields })).toThrow();
   });
 
+  const X5C_JWT = `eyJ${'a'.repeat(4_000)}.eyJzdWIiOiIxIn0.abc123def456`;
+  it.each([
+    ['a JWT behind a prefix in a query value', { url: `${URL_OK}?route=proxy-${JWT}` }],
+    ['an x5c-length JWT behind a prefix in a query value', { url: `${URL_OK}?route=proxy-${X5C_JWT}` }],
+    ['an x5c-length JWT in a query value', { url: `${URL_OK}?code=${X5C_JWT}` }],
+    ['an x5c-length JWT in the url path', { url: `https://example.com/callback/${X5C_JWT}` }],
+    ['an x5c-length JWT in a header', { url: URL_OK, headers: { 'User-Agent': X5C_JWT } }],
+  ])('rejects %s as a raw credential', (_label, fields) => {
+    expect(() => intake({ name: 'srv', ...fields })).toThrow(/raw credential/);
+  });
+
   it.each(['bad name!', '__proto__', 'constructor', 'prototype', 'nanoclaw'])('rejects the server name %j', (name) => {
     expect(() => intake({ name, url: URL_OK })).toThrow();
   });

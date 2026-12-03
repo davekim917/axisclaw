@@ -41,6 +41,7 @@ describe('isUploadTraceCommand', () => {
   it('does not match other text or commands', () => {
     expect(isUploadTraceCommand(make('hello'))).toBe(false);
     expect(isUploadTraceCommand(make('/upload'))).toBe(false);
+    expect(isUploadTraceCommand(make('/upload-trace-extra'))).toBe(false);
     expect(isUploadTraceCommand(make('/clear'))).toBe(false);
     expect(isUploadTraceCommand({ content: 'not json' } as MessageInRow)).toBe(false);
   });

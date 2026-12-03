@@ -2,13 +2,14 @@ import os from 'os';
 import path from 'path';
 
 import { readEnvFile } from './env.js';
-import { getContainerImageBase, getDefaultContainerImage, getInstallSlug } from './install-slug.js';
+import { getContainerImageBase, getInstallSlug } from './install-slug.js';
 import { isValidTimezone } from './timezone.js';
 
 // Read config values from .env (falls back to process.env).
 const envConfig = readEnvFile([
   'ASSISTANT_NAME',
   'ASSISTANT_HAS_OWN_NUMBER',
+  'DEFAULT_AGENT_PROVIDER',
   'ONECLI_URL',
   'ONECLI_API_KEY',
   'NANOCLAW_OPENCODE_FLEET_SECRET',
@@ -17,6 +18,10 @@ const envConfig = readEnvFile([
   'NANOCLAW_SELF_HEAL',
   'NANOCLAW_SELF_HEAL_TAKEOVER',
   'NANOCLAW_TASK_LIST',
+  'CONTAINER_IMAGE_BASE',
+  'CONTAINER_IMAGE',
+  'CONTAINER_TIMEOUT',
+  'CONTAINER_MAX_OUTPUT_SIZE',
   'CONTAINER_CPU_LIMIT',
   'CONTAINER_CPU_SHARES',
   'CONTAINER_MEMORY_LIMIT',
@@ -24,6 +29,8 @@ const envConfig = readEnvFile([
   'CONTAINER_MEMORY_SWAP_LIMIT',
   'CONTAINER_MEMORY_BUDGET',
   'CONTAINER_PIDS_LIMIT',
+  'MAX_MESSAGES_PER_PROMPT',
+  'IDLE_TIMEOUT',
   'MAX_CONCURRENT_CONTAINERS',
   'NANOCLAW_EGRESS_LOCKDOWN',
   'NANOCLAW_EGRESS_NETWORK',
@@ -31,6 +38,7 @@ const envConfig = readEnvFile([
   'NANOCLAW_REPOSITORY_QUIESCE_TIMEOUT_MS',
   'NANOCLAW_POST_DEPLOY_INBOUND_WINDOW_MS',
   'ONECLI_GATEWAY_CONTAINER',
+  'ONECLI_GATEWAY_URL',
   'BROWSER_TAKEOVER_ORIGIN',
   'BROWSER_TAKEOVER_PORT',
   'PREVIEW_ORIGIN_SUFFIX',
@@ -74,9 +82,17 @@ const HOME_DIR = process.env.HOME || os.homedir();
 // Mount security: allowlist stored OUTSIDE project root, never mounted into containers
 export const MOUNT_ALLOWLIST_PATH = path.join(HOME_DIR, '.config', 'nanoclaw', 'mount-allowlist.json');
 export const SENDER_ALLOWLIST_PATH = path.join(HOME_DIR, '.config', 'nanoclaw', 'sender-allowlist.json');
+// The merge gate's list of repos only their repository Anderton merges; mounted read-only into every container.
+export const MERGE_AUTHORITY_PATH = path.join(HOME_DIR, '.config', 'nanoclaw', 'merge-authority.json');
 export const STORE_DIR = path.resolve(PROJECT_ROOT, 'store');
 export const GROUPS_DIR = path.resolve(PROJECT_ROOT, 'groups');
 export const DATA_DIR = path.resolve(PROJECT_ROOT, 'data');
+/** agent-anderton's worker spawn records, the only source of a local session's worker name. */
+export const LOCAL_AGENT_WORKER_RECORDS_DIR = path.join(
+  process.env.CLAUDE_CONFIG_DIR || path.join(HOME_DIR, '.claude'),
+  'anderton',
+  'workers',
+);
 export const CENTRAL_DB_PATH = path.join(DATA_DIR, 'v2.db');
 export const REPO_ROOT = PROJECT_ROOT;
 
@@ -131,8 +147,8 @@ export const TEMPLATES_DIR = process.env.NANOCLAW_TEMPLATES_DIR
 
 // Per-checkout image tag so two installs on the same host don't share
 // `nanoclaw-agent:latest` and clobber each other on rebuild.
-export const CONTAINER_IMAGE_BASE = process.env.CONTAINER_IMAGE_BASE || getContainerImageBase(PROJECT_ROOT);
-export const CONTAINER_IMAGE = process.env.CONTAINER_IMAGE || getDefaultContainerImage(PROJECT_ROOT);
+export const CONTAINER_IMAGE_BASE = envConfig.CONTAINER_IMAGE_BASE || getContainerImageBase(PROJECT_ROOT);
+export const CONTAINER_IMAGE = envConfig.CONTAINER_IMAGE || `${CONTAINER_IMAGE_BASE}:latest`;
 // Install slug — stamped onto every spawned container via --label so
 // cleanupOrphans only reaps containers from this install, not peers.
 export const INSTALL_SLUG = getInstallSlug(PROJECT_ROOT);
@@ -146,16 +162,22 @@ export const CONTAINER_GROUP_LABEL_KEY = 'nanoclaw-group';
 export const CONTAINER_SESSION_LABEL_KEY = 'nanoclaw-session';
 export const CONTAINER_WORKGROUP_LABEL_KEY = 'nanoclaw-workgroup';
 export const CONTAINER_ROLE_LABEL_KEY = 'nanoclaw-role';
-export const CONTAINER_TIMEOUT = parseInt(process.env.CONTAINER_TIMEOUT || '1800000', 10);
-export const CONTAINER_MAX_OUTPUT_SIZE = parseInt(process.env.CONTAINER_MAX_OUTPUT_SIZE || '10485760', 10);
+export const CONTAINER_TIMEOUT = parseInt(
+  process.env.CONTAINER_TIMEOUT || envConfig.CONTAINER_TIMEOUT || '1800000',
+  10,
+);
+export const CONTAINER_MAX_OUTPUT_SIZE = parseInt(
+  process.env.CONTAINER_MAX_OUTPUT_SIZE || envConfig.CONTAINER_MAX_OUTPUT_SIZE || '10485760',
+  10,
+);
 export const CONTAINER_MEMORY_LIMIT = process.env.CONTAINER_MEMORY_LIMIT || envConfig.CONTAINER_MEMORY_LIMIT || '3g';
 export const CONTAINER_MEMORY_RESERVATION =
   process.env.CONTAINER_MEMORY_RESERVATION || envConfig.CONTAINER_MEMORY_RESERVATION || CONTAINER_MEMORY_LIMIT;
 export const CONTAINER_MEMORY_SWAP_LIMIT =
   process.env.CONTAINER_MEMORY_SWAP_LIMIT || envConfig.CONTAINER_MEMORY_SWAP_LIMIT || CONTAINER_MEMORY_LIMIT;
 export const CONTAINER_MEMORY_BUDGET = process.env.CONTAINER_MEMORY_BUDGET || envConfig.CONTAINER_MEMORY_BUDGET || '';
-// Codex gives every native subagent its own MCP process tree, so a coordinator with five workers needs over 512.
-export const DEFAULT_CONTAINER_PIDS_LIMIT = 1024;
+// Counts threads too: one headless Chrome is about 170, and Codex gives every native subagent its own MCP process tree.
+export const DEFAULT_CONTAINER_PIDS_LIMIT = 4096;
 export const CONTAINER_PIDS_LIMIT = Math.max(
   1,
   parseInt(
@@ -167,12 +189,17 @@ export const ONECLI_URL = process.env.ONECLI_URL || envConfig.ONECLI_URL;
 /** The OneCLI control API (`/v1`). Under OneCLI 2.x it is the api service (port 10256, set via ONECLI_URL) and only `ONECLI_API_KEY` opens it. */
 export const ONECLI_API_BASE = (ONECLI_URL || 'http://127.0.0.1:10254').replace(/\/+$/, '');
 export const ONECLI_API_KEY = process.env.ONECLI_API_KEY || envConfig.ONECLI_API_KEY;
+// The gateway as the host reaches it, for the approval poll; unset, the SDK asks the OneCLI api, whose answer can be wrong.
+export const ONECLI_GATEWAY_URL = process.env.ONECLI_GATEWAY_URL || envConfig.ONECLI_GATEWAY_URL || undefined;
 // The OneCLI secret (name or id) that injects on opencode.ai for a group whose own container.json and workgroup
 // declare none. Unset grants no fleet default.
 export const OPENCODE_FLEET_SECRET =
   process.env.NANOCLAW_OPENCODE_FLEET_SECRET || envConfig.NANOCLAW_OPENCODE_FLEET_SECRET || undefined;
-export const MAX_MESSAGES_PER_PROMPT = Math.max(1, parseInt(process.env.MAX_MESSAGES_PER_PROMPT || '10', 10) || 10);
-export const IDLE_TIMEOUT = parseInt(process.env.IDLE_TIMEOUT || '1800000', 10); // 30min default — how long to keep container alive after last result
+export const MAX_MESSAGES_PER_PROMPT = Math.max(
+  1,
+  parseInt(process.env.MAX_MESSAGES_PER_PROMPT || envConfig.MAX_MESSAGES_PER_PROMPT || '10', 10) || 10,
+);
+export const IDLE_TIMEOUT = parseInt(process.env.IDLE_TIMEOUT || envConfig.IDLE_TIMEOUT || '1800000', 10); // 30min default — how long to keep container alive after last result
 // 0 disables the host-level admission cap.
 const parsedMaxConcurrentContainers = parseInt(
   process.env.MAX_CONCURRENT_CONTAINERS || envConfig.MAX_CONCURRENT_CONTAINERS || '24',

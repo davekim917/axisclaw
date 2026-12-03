@@ -1,6 +1,7 @@
 import { describe, expect, it, afterEach } from 'bun:test';
 
 import { parseRawConfig } from './config.js';
+import { AgyProvider } from './providers/agy.js';
 
 const BASE = { provider: 'codex', model: 'gpt-5.6-sol' };
 
@@ -10,10 +11,105 @@ function clearEnv(): void {
   delete process.env.NANOCLAW_PROVIDER_FALLBACK_APPLIED;
   delete process.env.NANOCLAW_CODEX_MODEL_OVERRIDE;
   delete process.env.NANOCLAW_CODEX_EFFORT_OVERRIDE;
+  delete process.env.NANOCLAW_AGY_MODEL_OVERRIDE;
+  delete process.env.NANOCLAW_AGY_EFFORT_OVERRIDE;
 }
 
 describe('parseRawConfig provider fallback bridge', () => {
   afterEach(clearEnv);
+
+  it('boots an agy group and copies its model/effort into providerConfig using the effort key', () => {
+    clearEnv();
+    const config = parseRawConfig({ provider: 'agy', model: 'gemini-4-neon', providerConfig: { effort: 'high' } });
+    expect(config.provider).toBe('agy');
+    expect(config.model).toBe('gemini-4-neon');
+    expect(config.effort).toBe('high');
+    expect(config.providerConfig).toEqual({ model: 'gemini-4-neon', effort: 'high' });
+  });
+
+  it('applies primary agy channel model and effort overrides over file config without writing reasoning_effort', () => {
+    clearEnv();
+    process.env.NANOCLAW_AGY_MODEL_OVERRIDE = 'gemini-4-hydrogen';
+    process.env.NANOCLAW_AGY_EFFORT_OVERRIDE = 'xhigh';
+    const config = parseRawConfig({
+      provider: 'agy',
+      model: 'gemini-4-neon',
+      effort: 'high',
+      providerConfig: { model: 'gemini-4-neon', effort: 'high' },
+    });
+    expect(config.model).toBe('gemini-4-hydrogen');
+    expect(config.effort).toBe('xhigh');
+    expect(config.providerConfig).toEqual({ model: 'gemini-4-hydrogen', effort: 'xhigh' });
+    expect(config.providerConfig).not.toHaveProperty('reasoning_effort');
+  });
+
+  it('drops incompatible retained Claude channel model and scalar effort=max when switched to agy without crashing startup', () => {
+    clearEnv();
+    process.env.NANOCLAW_AGY_MODEL_OVERRIDE = 'claude-opus-5-5[1m]';
+    process.env.NANOCLAW_AGY_EFFORT_OVERRIDE = 'max';
+    const config = parseRawConfig({
+      provider: 'agy',
+      model: 'gemini-4-neon',
+      effort: 'max',
+      providerConfig: {},
+    });
+    expect(config.model).toBe('gemini-4-neon');
+    expect(config.effort).toBeUndefined();
+    expect(config.providerConfig).toEqual({ model: 'gemini-4-neon' });
+    // Strict agyConfigSchema must accept the parsed providerConfig without throwing.
+    expect(
+      () => new AgyProvider({ providerConfig: config.providerConfig, model: config.model, effort: config.effort }),
+    ).not.toThrow();
+  });
+
+  it('preserves providerConfig.model over scalar model when no channel override is set, and falls back to defaultModel/defaultEffort', () => {
+    clearEnv();
+    const competing = parseRawConfig({
+      provider: 'agy',
+      model: 'gemini-4-neon',
+      effort: 'low',
+      providerConfig: { model: 'gemini-4-hydrogen', effort: 'high' },
+    });
+    expect(competing.model).toBe('gemini-4-hydrogen');
+    expect(competing.effort).toBe('high');
+    expect(competing.providerConfig).toEqual({ model: 'gemini-4-hydrogen', effort: 'high' });
+
+    const defaultsOnly = parseRawConfig({
+      provider: 'codex',
+      defaultModel: 'gpt-6.2-sol',
+      defaultEffort: 'high',
+    });
+    expect(defaultsOnly.model).toBe('gpt-6.2-sol');
+    expect(defaultsOnly.effort).toBe('high');
+    expect(defaultsOnly.providerConfig).toEqual({ model: 'gpt-6.2-sol', reasoning_effort: 'high' });
+
+    const invalidScalarFallsThrough = parseRawConfig({
+      provider: 'agy',
+      model: 'claude-opus-5-5[1m]',
+      defaultModel: 'gemini-4-neon',
+      effort: 'max',
+      defaultEffort: 'high',
+    });
+    expect(invalidScalarFallsThrough.model).toBe('gemini-4-neon');
+    expect(invalidScalarFallsThrough.effort).toBe('high');
+    expect(invalidScalarFallsThrough.providerConfig).toEqual({ model: 'gemini-4-neon', effort: 'high' });
+  });
+
+  it('does not leak agy channel overrides into a provider fallback', () => {
+    clearEnv();
+    process.env.NANOCLAW_PROVIDER_OVERRIDE = 'claude';
+    process.env.NANOCLAW_AGY_MODEL_OVERRIDE = 'gemini-4-hydrogen';
+    process.env.NANOCLAW_AGY_EFFORT_OVERRIDE = 'xhigh';
+    const config = parseRawConfig({
+      provider: 'agy',
+      model: 'gemini-4-neon',
+      providerFallback: { provider: 'claude', model: 'claude-opus-5[1m]', effort: 'high' },
+    });
+    expect(config.provider).toBe('claude');
+    expect(config.model).toBe('claude-opus-5[1m]');
+    expect(config.effort).toBe('high');
+    expect(config.providerConfig).toEqual({});
+  });
 
   it('uses container.json when the host sends no override', () => {
     clearEnv();

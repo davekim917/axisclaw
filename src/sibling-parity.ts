@@ -23,12 +23,12 @@ export const SIBLING_BOUND_FIELDS: ReadonlySet<string> = new Set([
   'gitIdentity',
   // Provider-bound (the reason siblings exist)
   'provider',
-  'codexAuthFallbacks',
   // Its target is another provider than the group's own, so a sibling on that provider names a different one.
   'providerFallback',
-  // Retired key, still ignored: parity-check reads the RAW container.json, where existing files disagree on it.
-  // Remove once no `groups/*/container.json` carries it.
+  // Retired keys, still ignored: parity-check reads the RAW container.json, where existing files disagree on them.
+  // Remove each once no `groups/*/container.json` carries it.
   'codexHostAuth',
+  'codexAuthFallbacks',
   // Operator-tunable runtime
   'model',
   'effort',

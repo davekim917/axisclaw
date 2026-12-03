@@ -200,7 +200,6 @@ describe('reconcileSurvivorWakeRows — the op', () => {
     expect(trigger.on_wake).toBe(0);
     expect(recall.on_wake).toBe(0);
     expect(trigger.trigger).toBe(1);
-    // The spacing `taskPairIsAdmitted` and the admission checker rely on.
     expect(recall.seq).toBe(trigger.seq - 2);
     // Re-seqed to the FRONT: a row left where it was can fall outside the
     // survivor's `ORDER BY seq DESC LIMIT n` window and never surface.

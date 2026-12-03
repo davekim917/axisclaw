@@ -21,6 +21,7 @@ import {
 } from './modules/mailbox/index.js';
 import type { HostWorkContinuation } from './modules/mailbox/ops/continuation.js';
 import { log } from './log.js';
+import { syncStalledDutyPages } from './sweep-stall-alert.js';
 import { withExistingMailboxSession } from './session-manager.js';
 import {
   containerIdentityFor,
@@ -455,7 +456,7 @@ async function runTickPhase(ctx: SweepTickContext, phase: SweepPhase, generation
       log.warn('Host sweep duty still running under an abandoned tick — skipped', { duty: duty.name, window: phase });
       continue;
     }
-    tickDutiesRunning.add(duty.name);
+    tickDutiesRunning.set(duty.name, generation);
     try {
       await runDutyBody(duty.name, phase, () => duty.run(ctx));
     } catch (err) {
@@ -554,15 +555,12 @@ export const SWEEP_DUTY_INVENTORY: Readonly<Record<string, string>> = {
   T5: 'approvals-reason-sweep',
   T6: 'orchestrator-reconciler',
   T7: 'github-app-token-refresh',
-  T8: 'thread-close-advance',
-  T9: 'steer-idempotency-prune',
   T10: 'channel-ingress-receipt-prune',
   T11: 'scheduled-move-recovery',
   T12: 'audit-body-prune',
   T13: 'storage-maintenance',
   T14: 'completed-task-auto-archive',
   T15: 'session-title-sweep',
-  T17: 'dashboard-token-prune',
   T19: 'usage-rollup',
   T20: 'claims-reconcile',
   T21: 'claims-self-heal',
@@ -582,13 +580,16 @@ export const SWEEP_DUTY_INVENTORY: Readonly<Record<string, string>> = {
   FORK10: 'approved-run-token-guard',
   FORK11: 'oauth-slot-health',
   FORK12: 'mobile-channel-visibility',
-  FORK13: 'codex-rollout-prune',
+  FORK13: 'codex-login-cutover',
   FORK14: 'email-signature-refresh',
+  FORK15: 'host-approval-expiry',
+  FORK16: 'local-agents-poster',
+  FORK17: 'codex-plugin-snapshots',
+  FORK18: 'mcp-oauth-pages',
   S2: 'processing-ack-sync',
   S3: 'stale-pending-expiry',
   S4: 'pre-wake-orphan-claim-reset',
   S5: 'due-wake-admission',
-  S6: 'done-proposal-mirror',
   S7: 'continuation-read',
   S8: 'continuation-recovery-parking',
   S9a: 'continuation-wake-eligibility',
@@ -654,7 +655,10 @@ export async function withStoppedContainerSession<T>(
 
 /**
  * Write one deferred on-wake accountability row (plus its inert recall marker) into inbound. The row id doubles as
- * the durable marker the per-class attempt caps count, so every self-heal action goes through here.
+ * the durable marker the per-class attempt caps count, so every self-heal action goes through here. It carries the
+ * outbound watermark of the work it is about (`request_seq`): if a person stops that work before the row is
+ * admitted, the runner ends it unread. A caller that knows when the failure was observed passes that watermark;
+ * otherwise it is the one at insertion.
  */
 export function writeSystemWake(
   mailbox: NanoclawMailboxSession,
@@ -672,11 +676,17 @@ export function writeSystemWake(
     platformId: session.agent_group_id,
     channelType: 'agent',
     threadId: null,
-    content: JSON.stringify({ text, sender: 'system', senderId: 'system', _system: system }),
+    content: JSON.stringify({ text, sender: 'system', senderId: 'system', _system: withRequestSeq(mailbox, system) }),
     processAfter: null,
     recurrence: null,
     onWake,
   });
+}
+
+function withRequestSeq(mailbox: NanoclawMailboxSession, system: Record<string, unknown>): Record<string, unknown> {
+  if (typeof system.request_seq === 'number') return system;
+  const requestSeq = mailbox.readMaxOutboundSeq();
+  return requestSeq === null ? system : { ...system, request_seq: requestSeq };
 }
 
 // Stays here, not in sweep-container-health: the driver's `!alive` cleanup below must stay synchronous (a dynamic
@@ -698,7 +708,7 @@ let tickGeneration = 0;
 /** Duty bodies in flight, innermost last: what a stalled tick is stuck in. */
 const activeDuties: Array<{ duty: string; window: SweepWindow; startedAtMs: number }> = [];
 /** Tick duties and sessions still running, possibly under an abandoned tick: never re-entered. */
-const tickDutiesRunning = new Set<string>();
+const tickDutiesRunning = new Map<string, number>();
 const sessionsRunning = new Map<string, number>(); // session → the generation sweeping it
 
 export function startHostSweep(): void {
@@ -720,6 +730,7 @@ export function stopHostSweep(): void {
 let quietCacheWarmed = false;
 
 async function sweep(): Promise<void> {
+  void syncStalledDutyPages(tickDutiesRunning, sessionsRunning);
   const generation = ++tickGeneration;
   let stallTimer: ReturnType<typeof setTimeout> | undefined;
   try {
@@ -758,6 +769,7 @@ function abandonStalledTick(generation: number): void {
     window: stuck?.window ?? null,
     dutyElapsedMs: stuck ? Date.now() - stuck.startedAtMs : null,
   });
+  void syncStalledDutyPages(tickDutiesRunning, sessionsRunning);
 }
 
 /** Last completed tick, so tests can await a fast tick that `Host sweep tick timing` (> 1 s only) never logs. */

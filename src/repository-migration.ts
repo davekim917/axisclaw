@@ -2333,6 +2333,16 @@ function importObjectStore(canonical: string, store: string): void {
     fs.chmodSync(destination, stat.mode & 0o7777);
   };
   assertObjectStoreAlternatesDisabled(store);
+  // The import omits the shallow boundary, so a canonical seeded from a shallow store would not know it is shallow.
+  if (fs.lstatSync(path.join(store, 'commondir'), { throwIfNoEntry: false })) {
+    throw new Error(`object store names a commondir and cannot seed a canonical: ${store}`);
+  }
+  if (
+    fs.lstatSync(path.join(store, 'shallow'), { throwIfNoEntry: false }) ||
+    git(['--git-dir', store, 'rev-parse', '--is-shallow-repository']) !== 'false'
+  ) {
+    throw new Error(`object store is shallow and cannot seed a canonical with full history: ${store}`);
+  }
   for (const name of fs.readdirSync(sourceObjects)) {
     const source = path.join(sourceObjects, name);
     const stat = fs.lstatSync(source);

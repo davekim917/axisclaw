@@ -76,8 +76,8 @@ class Backend(http.server.BaseHTTPRequestHandler):
             return
         if self.path.startswith("/users/login"):
             out = {"access_token": token_for(SEAT_TENANTS[(body or {}).get("email")])}
-        elif self.path == "/users/switch-role":
-            out = {"data": {"accessToken": token_for({"sub": "9", "role": (body or {}).get("roleType")})}}
+        elif self.path == "/users/change-seat":
+            out = {"data": {"accessToken": token_for({"sub": "9", "role": (body or {}).get("seatKind")})}}
         elif self.command == "POST":
             new_id = "fx-{}".format(900 + len(Backend.store))
             Backend.store["{}/{}".format(self.path, new_id)] = dict(body or {}, id=new_id)
@@ -244,8 +244,8 @@ class Guard(Harness):
         h = self.client("M")
         for i, path in enumerate(("/forecasts/nightly-resync", "/catalog/Rebuild", "/orders/archive",
                                   "/stats/reindex/all", "/history/backfill", "/admin/cron/trigger",
-                                  "/budget/publishDraft", "/reports/jobs/run", "/imports/jobs/77/run",
-                                  "/cache/refresh-all", "/jobs/7/runs", "/jobs/7/execute", "/jobs/run-all",
+                                  "/garden/publishDraft", "/reports/jobs/run", "/imports/jobs/77/run",
+                                  "/shelf/refresh-all", "/jobs/7/runs", "/jobs/7/execute", "/jobs/run-all",
                                   "/job/trigger")):
             self.assertFalse(api.denied(api.load_scope(self.run_dir), api.route_of(path)), "not an exact rule")
             self.assert_blocked(h, "s%d" % i, "POST", path, {"k": 1}, "tenant-wide-shape")
@@ -901,7 +901,7 @@ class OwnedDelete(Harness):
             self.assertFalse(os.path.exists(os.path.join(self.run_dir, api.SCOPE_FILE)), entries)
 
 
-SEAT_SCOPE = dict(SCOPE, tenants=[], authPaths=["/users/login", "/users/switch-role"], seats=["n@example.test"])
+SEAT_SCOPE = dict(SCOPE, tenants=[], authPaths=["/users/login", "/users/change-seat"], seats=["n@example.test"])
 PASSWORD = "fictional-file-pw-7Qx"
 
 
@@ -973,7 +973,7 @@ class SeatScope(Harness):
         self.pin(SEAT_SCOPE)
         h = self.file_client("N")
         first = h.tok["N"]
-        self.assertEqual(h.call("sw", "N", "POST", "/users/switch-role", {"roleType": "store"})[0], 201)
+        self.assertEqual(h.call("sw", "N", "POST", "/users/change-seat", {"seatKind": "store"})[0], 201)
         self.assertNotEqual(h.tok["N"], first)
         self.assert_sent(h, "after", "POST", "/notes", {"k": 1}, seat="N")
         self.assertEqual(Backend.auths[-1], "Bearer " + h.tok["N"], "the write carries the switched token")
@@ -987,7 +987,7 @@ class SeatScope(Harness):
         self.pin(SEAT_SCOPE)
         h = self.file_client("N", "O")
         own, other = h.tok["N"], h.tok["O"]
-        role = "/users/switch-role"
+        role = "/users/change-seat"
         rows = (("partial", own, role, 201, {"access_token": token_for({"sub": "9", "userId": "77"})}),
                 ("rejected", own, role, 401, {"access_token": token_for({"sub": "9", "role": "admin"})}),
                 ("not-auth", own, "/notes", 201, {"token": token_for({"sub": "9", "role": "admin"})}),

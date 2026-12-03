@@ -78,19 +78,7 @@ export async function postFlagNotice(
   );
 }
 
-/** Parse, then post the notice before the caller writes the row. */
-export async function applyMessageFlags(opts: {
-  session: Session;
-  agentGroupProvider: string | null | undefined;
-  rawText: string;
-  noticeAddress: FlagNoticeAddress;
-}): Promise<AppliedMessageFlags> {
-  const { flags, notice } = await parseSessionMessageFlags(opts.session, opts.agentGroupProvider, opts.rawText);
-  await postFlagNotice(opts.session, notice, opts.noticeAddress);
-  return flags;
-}
-
-/** Folds an `applyMessageFlags` result into a row's JSON content; unchanged when the text carried no flags. */
+/** Folds a `parseSessionMessageFlags` result into a row's JSON content; unchanged when the text carried no flags. */
 export function withMessageFlags(content: string, flags: AppliedMessageFlags): string {
   if (!flags.flagIntent && flags.cleanedText === null) return content;
   const parsed = JSON.parse(content) as Record<string, unknown>;

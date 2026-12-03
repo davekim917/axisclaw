@@ -18,7 +18,7 @@ import {
   type TaskListState,
 } from './task-list.js';
 
-const SLACK = { channelType: 'slack', platformId: 'slack:C0AAA', threadId: 'slack:C0AAA:1786621514.008659' };
+const SLACK = { channelType: 'slack', platformId: 'slack:C0AAA', threadId: 'slack:C0AAA:1700000000.100001' };
 
 /** In-memory store + outbound log standing in for the mailbox and the host. */
 function harness(opts: { deliver?: 'ok' | 'pending' | 'failed'; messagesAfter?: number; inboundSeq?: number } = {}) {
@@ -40,7 +40,7 @@ function harness(opts: { deliver?: 'ok' | 'pending' | 'failed'; messagesAfter?: 
       const id = `out-${writes.length + 1}`;
       seq += 2;
       writes.push({ id, seq, content });
-      platformIds.set(id, `1786621600.00${writes.length}`);
+      platformIds.set(id, `1700000600.00${writes.length}`);
       fates.set(id, opts.deliver ?? 'ok');
       return { id, seq };
     },
@@ -200,7 +200,7 @@ describe('applyTaskListUpdate', () => {
     expect(h.writes).toHaveLength(1);
     expect(h.writes[0].content.operation).toBeUndefined();
     expect(h.writes[0].content.taskList).toEqual({ generation: 1, revision: 1, activeText: 'Run it' });
-    expect(h.state).toMatchObject({ generation: 1, postOutboundId: 'out-1', platformMessageId: '1786621600.001' });
+    expect(h.state).toMatchObject({ generation: 1, postOutboundId: 'out-1', platformMessageId: '1700000600.001' });
   });
 
   it('edits the same message in place, with the new title and items', async () => {
@@ -212,7 +212,7 @@ describe('applyTaskListUpdate', () => {
       h.deps,
     );
     expect(out).toMatchObject({ ok: true, action: 'edited' });
-    expect(h.writes[1].content).toMatchObject({ operation: 'edit', messageId: '1786621600.001' });
+    expect(h.writes[1].content).toMatchObject({ operation: 'edit', messageId: '1700000600.001' });
     // A changed headline is the same list, not a new one.
     expect(h.state?.generation).toBe(1);
   });
@@ -246,7 +246,7 @@ describe('applyTaskListUpdate', () => {
     expect(out).toMatchObject({ ok: true, action: 'posted' });
     expect(h.state?.generation).toBe(2);
     expect(h.writes).toHaveLength(3);
-    expect(h.writes[2].content).toEqual({ operation: 'delete', messageId: '1786621600.001' });
+    expect(h.writes[2].content).toEqual({ operation: 'delete', messageId: '1700000600.001' });
   });
 
   it('new_list starts a separate list even while the old one is unfinished', async () => {
@@ -277,7 +277,7 @@ describe('applyTaskListUpdate', () => {
     expect(h.state?.generation).toBe(2);
     expect(h.state?.finished).toBe(false);
     expect(h.writes).toHaveLength(2);
-    expect(h.writes[1].content).toMatchObject({ operation: 'edit', messageId: '1786621600.001' });
+    expect(h.writes[1].content).toMatchObject({ operation: 'edit', messageId: '1700000600.001' });
     expect(String(h.writes[1].content.text)).toContain('Second');
   });
 
@@ -303,7 +303,7 @@ describe('applyTaskListUpdate', () => {
     expect(out).toMatchObject({ ok: true, action: 'reposted' });
     expect(h.state?.generation).toBe(1);
     expect(h.state?.postOutboundId).toBe('out-2');
-    expect(h.writes[2].content).toEqual({ operation: 'delete', messageId: '1786621600.001' });
+    expect(h.writes[2].content).toEqual({ operation: 'delete', messageId: '1700000600.001' });
   });
 
   it('counts busy-thread traffic from each mailbox’s own cursor', async () => {
@@ -324,11 +324,11 @@ describe('applyTaskListUpdate', () => {
     await applyTaskListUpdate(input('T', items(['A', 'done'], ['B', 'in_progress'])), SLACK, h.deps);
     // The repost has not shown: the old copy is still the visible list.
     expect(h.writes).toHaveLength(2);
-    expect(h.state?.supersedes).toEqual({ outboundId: 'out-1', platformMessageId: '1786621600.001' });
+    expect(h.state?.supersedes).toEqual({ outboundId: 'out-1', platformMessageId: '1700000600.001' });
     h.setDeliver('ok');
     await applyTaskListUpdate(input('T', items(['A', 'done'], ['B', 'done'])), SLACK, h.deps);
-    expect(h.writes[2].content).toEqual({ operation: 'delete', messageId: '1786621600.001' });
-    expect(h.writes[3].content).toMatchObject({ operation: 'edit', messageId: '1786621600.002' });
+    expect(h.writes[2].content).toEqual({ operation: 'delete', messageId: '1700000600.001' });
+    expect(h.writes[3].content).toMatchObject({ operation: 'edit', messageId: '1700000600.002' });
     expect(h.state?.supersedes).toBeNull();
   });
 
@@ -338,10 +338,10 @@ describe('applyTaskListUpdate', () => {
     h.setDeliver('failed');
     await applyTaskListUpdate(input('Next', items(['B', 'in_progress']), true), SLACK, h.deps);
     expect(h.writes).toHaveLength(2);
-    expect(h.state?.supersedes).toEqual({ outboundId: 'out-1', platformMessageId: '1786621600.001' });
+    expect(h.state?.supersedes).toEqual({ outboundId: 'out-1', platformMessageId: '1700000600.001' });
     h.setDeliver('ok');
     await applyTaskListUpdate(input('Next', items(['B', 'done'])), SLACK, h.deps);
-    expect(h.writes[3].content).toEqual({ operation: 'delete', messageId: '1786621600.001' });
+    expect(h.writes[3].content).toEqual({ operation: 'delete', messageId: '1700000600.001' });
     expect(h.state?.supersedes).toBeNull();
   });
 
@@ -352,7 +352,7 @@ describe('applyTaskListUpdate', () => {
     h.advance(TASK_LIST_DISCORD_REPOST_AFTER_MS);
     const out = await applyTaskListUpdate(input('T', items(['A', 'done'], ['B', 'in_progress'])), DISCORD, h.deps);
     expect(out).toMatchObject({ action: 'reposted' });
-    expect(h.writes[2].content).toEqual({ operation: 'delete', messageId: '1786621600.001' });
+    expect(h.writes[2].content).toEqual({ operation: 'delete', messageId: '1700000600.001' });
   });
 
   it('does not repost a quiet thread', async () => {
@@ -391,7 +391,7 @@ describe('applyTaskListUpdate', () => {
   it('a list in another thread is left alone', async () => {
     const h = harness();
     await applyTaskListUpdate(input('T', items(['A', 'in_progress'])), SLACK, h.deps);
-    const other = { ...SLACK, threadId: 'slack:C0AAA:1786629999.000100' };
+    const other = { ...SLACK, threadId: 'slack:C0AAA:1700009999.000100' };
     await applyTaskListUpdate(input('U', items(['B', 'in_progress'])), other, h.deps);
     expect(h.writes).toHaveLength(2);
     expect(h.writes[1].content.operation).toBeUndefined();

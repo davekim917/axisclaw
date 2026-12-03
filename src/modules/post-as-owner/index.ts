@@ -14,6 +14,7 @@ import { readContainerConfig } from '../../container-config.js';
 import { reenterGuardedDeliveryAction, registerDeliveryAction } from '../../delivery.js';
 import { DENY, HOLD, defineGuardedAction, type GuardInput } from '../../guard/index.js';
 import { log } from '../../log.js';
+import { scrubSecrets } from '../../secret-scrubber.js';
 import { isReservedAgent } from '../../reserved-secrets.js';
 import { readOutboxFiles, withExistingMailboxSession } from '../../session-manager.js';
 import type { PendingApproval, Session } from '../../types.js';
@@ -72,6 +73,8 @@ interface Request {
   ts?: string;
   text: string;
   file?: string;
+  /** The name the card shows and Slack receives; `file` stays the outbox name the bytes are read from. */
+  uploadName?: string;
   title?: string;
 }
 
@@ -93,7 +96,8 @@ function parse(content: Record<string, unknown>): Request | string {
   const ts = str(content.ts);
   if (op === 'update' && (!ts || !TS_RE.test(ts))) return 'editing a message needs its ts';
   if (op === 'update' && threadTs !== undefined) return 'an edit takes no thread_ts: the message stays where it is';
-  const text = typeof content.text === 'string' ? content.text : '';
+  // The card shows, and the approval sends, the same scrubbed text: an approver never okays one text and sends another.
+  const text = typeof content.text === 'string' ? scrubSecrets(content.text) : '';
   if (op !== 'upload' && !text.trim()) return 'text is required';
   if (text.length > MAX_TEXT_CHARS) return `text is over ${MAX_TEXT_CHARS} characters; split it into shorter posts`;
   const file = str(content.file);
@@ -106,7 +110,8 @@ function parse(content: Record<string, unknown>): Request | string {
     ts: op === 'update' ? ts : undefined,
     text,
     file,
-    title: str(content.title),
+    uploadName: file === undefined ? undefined : scrubSecrets(file),
+    title: str(content.title) === undefined ? undefined : scrubSecrets(str(content.title)!),
   };
 }
 
@@ -232,6 +237,8 @@ function grantCoversRequest(grant: PendingApproval, input: GuardInput): boolean 
     fileSha256: input.payload.fileSha256 as string | undefined,
     fileSize: input.payload.fileSize as number | undefined,
   });
+  // A grant stored before upload names were scrubbed still covers the upload when scrubbing left its name unchanged.
+  if (!('uploadName' in was) && now.uploadName === now.file) was = { ...was, uploadName: now.uploadName };
   const keys = new Set([...Object.keys(was), ...Object.keys(now)]);
   return [...keys].every((k) => was[k] === now[k]);
 }
@@ -264,7 +271,7 @@ function cardBody(req: Request, size: number | undefined, sha: string | undefine
   if (req.op === 'update') parts.push(`Edit your message ${req.ts} in ${where} to exactly:`, fence(req.text));
   else if (req.op === 'upload') {
     parts.push(
-      `Upload \`${req.file}\` (${size} bytes, sha256 ${sha?.slice(0, 12)}) to ${where}${req.title ? `, titled "${req.title}"` : ''}.`,
+      `Upload \`${req.uploadName}\` (${size} bytes, sha256 ${sha?.slice(0, 12)}) to ${where}${req.title ? `, titled "${req.title}"` : ''}.`,
     );
     if (req.text) parts.push('With this comment, exactly:', fence(req.text));
   } else parts.push(`Post to ${where}, exactly:`, fence(req.text));
@@ -337,7 +344,7 @@ async function send(api: SlackUserApi, session: Session, req: Request, sha: unkn
   }
   return api.uploadFile(
     req.channel,
-    { name: req.file!, bytes: data },
+    { name: req.uploadName!, bytes: data },
     { threadTs: req.threadTs, title: req.title, comment: req.text || undefined },
   );
 }
@@ -429,7 +436,7 @@ registerApprovalHandler(
       return { declined: refused };
     }
   },
-  { adminClickOnly: true },
+  { adminClickOnly: true, namedApproverOnly: true },
 );
 
 /** A reject with a reason resolves twice (at the click and when the hold ends); the agent hears it once. */

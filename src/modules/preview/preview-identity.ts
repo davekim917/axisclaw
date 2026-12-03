@@ -3,6 +3,7 @@ import {
   applyOnecliSecrets,
   assertNotReservedIdentity,
   ensureOnecliAgent,
+  ONECLI_PREVIEW_SUFFIX,
   sharedHostSecrets,
 } from '../../onecli-secrets.js';
 
@@ -18,11 +19,12 @@ export async function previewProxyEnv(input: {
   agentIdentifier: string;
   groupName: string;
   declarations: string[] | undefined;
+  assertNotCancelled?: () => void;
   getContainerConfig: (options: { agent: string }) => Promise<{ env: Record<string, string> }>;
 }): Promise<string[]> {
   const declarations = input.declarations ?? [];
   if (declarations.length === 0) return [];
-  const identity = `${input.agentIdentifier}-preview`;
+  const identity = `${input.agentIdentifier}${ONECLI_PREVIEW_SUFFIX}`;
   try {
     const conflicts = await sharedHostSecrets(declarations);
     if (conflicts.length > 0) {
@@ -31,7 +33,8 @@ export async function previewProxyEnv(input: {
     }
     assertNotReservedIdentity(identity);
     await ensureOnecliAgent({ name: `${input.groupName} (live preview backend)`, identifier: identity });
-    await applyOnecliSecrets(identity, declarations);
+    const { assertNotCancelled } = input;
+    await applyOnecliSecrets(identity, declarations, ...(assertNotCancelled ? [{ assertNotCancelled }] : []));
     const proxy = (await input.getContainerConfig({ agent: identity })).env.HTTPS_PROXY;
     if (!proxy) {
       log.warn('Preview gateway identity has no proxy address', { identity });

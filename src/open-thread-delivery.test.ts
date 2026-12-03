@@ -24,7 +24,6 @@ import { getSession, taskSeriesId, taskThreadId } from './db/sessions.js';
 import { getTaskThreadAnchor } from './db/task-thread-anchors.js';
 import { deliverSessionMessages, setDeliveryAdapter } from './delivery.js';
 import { inboundDbPath, outboundDbPath } from './mailbox/sqlite/paths.js';
-import { startThreadTask } from './open-thread.js';
 import { renderWorkOutcome } from './outcome-reporting-schema.js';
 import { admitDueTaskContexts, withExistingMailboxSession } from './session-manager.js';
 import type { Session } from './types.js';
@@ -70,18 +69,6 @@ async function taskSession(seriesId: string): Promise<Session> {
   const session = row ? await getSession(row.id) : undefined;
   if (!session) throw new Error('task session not created');
   return session;
-}
-
-async function startTaskInThread(threadId: string): Promise<Session> {
-  const started = await startThreadTask({
-    agentGroupId: 'ag-1',
-    messagingGroupId: 'mg-1',
-    threadId,
-    name: 'thread nightly export check',
-    prompt: 'Work it in THIS thread.',
-  });
-  if (!started.ok || !started.seriesId) throw new Error(`task not started: ${JSON.stringify(started)}`);
-  return taskSession(started.seriesId);
 }
 
 async function startTaskInChannel(extra: Record<string, unknown> = {}): Promise<Session> {
@@ -201,7 +188,7 @@ const SHAPES = [
 describe.each(SHAPES)('a task started in an opened $platform thread', ({ channelType, platformId, threadId }) => {
   it('delivers its threadless posts into that thread and writes no anchor', async () => {
     await seedWiredRoom(channelType, platformId);
-    const session = await startTaskInThread(threadId);
+    const session = await startTaskInChannel({ thread_id: threadId });
     const calls = recordDeliveries();
 
     writeThreadlessPost(session, 'out-1', channelType, platformId);
@@ -222,7 +209,7 @@ describe.each(SHAPES)(
   ({ channelType, platformId, threadId }) => {
     it('lands in that thread and writes no anchor', async () => {
       await seedWiredRoom(channelType, platformId);
-      const session = await startTaskInThread(threadId);
+      const session = await startTaskInChannel({ thread_id: threadId });
       const calls = recordDeliveries();
 
       writeTaskOutcome(session, await admitTask(session), 'outcome-1', channelType, platformId);
@@ -350,7 +337,7 @@ describe('a task started in an opened thread, posting elsewhere', () => {
   it('does not carry the thread into another room', async () => {
     await seedWiredRoom(channelType, platformId);
     await wireRoom('mg-2', channelType, 'slack:C0EXAMPLE2');
-    const session = await startTaskInThread(threadId);
+    const session = await startTaskInChannel({ thread_id: threadId });
     const calls = recordDeliveries();
 
     writeThreadlessPost(session, 'out-1', channelType, 'slack:C0EXAMPLE2');
@@ -361,7 +348,7 @@ describe('a task started in an opened thread, posting elsewhere', () => {
 
   it('leaves a keyed post to its key', async () => {
     await seedWiredRoom(channelType, platformId);
-    const session = await startTaskInThread(threadId);
+    const session = await startTaskInChannel({ thread_id: threadId });
     const calls = recordDeliveries();
 
     writeThreadlessPost(session, 'out-1', channelType, platformId, { text: 'item', threadKey: 'item-1' });
@@ -376,7 +363,7 @@ describe('an edit from a task started in an opened thread', () => {
 
   it('reaches a root post the thread does not hold', async () => {
     await seedWiredRoom(channelType, platformId);
-    const session = await startTaskInThread(threadId);
+    const session = await startTaskInChannel({ thread_id: threadId });
     const calls: Array<{ threadId: string | null }> = [];
     setDeliveryAdapter({
       async deliver(_channelType, _platformId, threadId) {

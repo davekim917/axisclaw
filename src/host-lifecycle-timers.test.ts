@@ -5,9 +5,9 @@ import os from 'os';
 import path from 'path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
-// The twelve start/stop symbols the six main.ts timers used to hold directly,
+// The ten start/stop symbols the five main.ts timers used to hold directly,
 // plus stopStorageMaintenanceWorker (its start half, T13, was never in
-// main.ts — only the stop was). main.ts must reference none of them; the six
+// main.ts — only the stop was). main.ts must reference none of them; the five
 // side-effect imports (`import './worktree-cleanup.js';` etc.) are allowed
 // and must NOT match, since they name the file, not the symbol.
 const RETIRED_MAIN_TS_SYMBOLS = [
@@ -21,38 +21,35 @@ const RETIRED_MAIN_TS_SYMBOLS = [
   'stopCommitScan',
   'startDailySummary',
   'stopDailySummary',
-  'startBacklogCanvas',
-  'stopBacklogCanvas',
   'stopStorageMaintenanceWorker',
 ];
 
-const SIX_TIMER_MODULE_SPECIFIERS = [
+const TIMER_MODULE_SPECIFIERS = [
   './worktree-cleanup.js',
   './repo-freshness.js',
   './plugin-updater.js',
   './commit-scan.js',
   './daily-summary.js',
-  './backlog-canvas.js',
 ];
 
 describe('main.ts starts no duty timer directly', () => {
-  it('references none of the twelve start/stop symbols or stopStorageMaintenanceWorker', () => {
+  it('references none of the ten start/stop symbols or stopStorageMaintenanceWorker', () => {
     const source = fs.readFileSync(path.resolve('src/main.ts'), 'utf8');
     for (const symbol of RETIRED_MAIN_TS_SYMBOLS) {
       expect(source).not.toMatch(new RegExp(`\\b${symbol}\\b`));
     }
   });
 
-  it('still imports the six timer modules for their onHostStart/onHostShutdown registration side effects', () => {
+  it('still imports the five timer modules for their onHostStart/onHostShutdown registration side effects', () => {
     const source = fs.readFileSync(path.resolve('src/main.ts'), 'utf8');
-    for (const specifier of SIX_TIMER_MODULE_SPECIFIERS) {
+    for (const specifier of TIMER_MODULE_SPECIFIERS) {
       expect(source).toContain(`'${specifier}'`);
     }
   });
 });
 
 /**
- * Heavy-dep mocks for the six timer modules, reusing the pattern each
+ * Heavy-dep mocks for the five timer modules, reusing the pattern each
  * module's own test suite already establishes (worktree-cleanup.test.ts,
  * repo-freshness.test.ts, daily-summary.test.ts) rather than inventing a new
  * one. Every case here uses `vi.resetModules()` + `vi.doMock` + a fresh
@@ -110,7 +107,7 @@ function mockWorktreeCleanupDeps(
   logMock: Record<string, ReturnType<typeof vi.fn>>,
   dataDir = '/tmp/host-lifecycle-timers-test',
 ): void {
-  // The six modules' import graph reaches chat-sdk-bridge.ts, which reads
+  // The five modules' import graph reaches chat-sdk-bridge.ts, which reads
   // config constants at import time, so the real module is spread and only
   // the checkout-rooted paths are redirected into the test-owned dir.
   vi.doMock('./config.js', async (importOriginal) => ({
@@ -325,7 +322,7 @@ describe("module intervals are unref'd and cleared on shutdown", () => {
     vi.doUnmock('node:child_process');
   });
 
-  it("T-4: every timer handle the six modules create is unref'd, and none remain pending after stopHostModules", async () => {
+  it("T-4: every timer handle the five modules create is unref'd, and none remain pending after stopHostModules", async () => {
     vi.resetModules();
     vi.useFakeTimers();
 
@@ -420,12 +417,11 @@ describe("module intervals are unref'd and cleared on shutdown", () => {
       await import('./plugin-updater.js');
       await import('./commit-scan.js');
       await import('./daily-summary.js');
-      await import('./backlog-canvas.js');
 
       await startHostModules({ db: {} as never, signal: new AbortController().signal });
 
       // Advance far enough to trigger the first self-reschedule of the
-      // self-rescheduling chains (commit-scan/daily-summary/backlog-canvas),
+      // self-rescheduling chains (commit-scan/daily-summary),
       // so their RESCHEDULED handle — not just the initial one — is checked
       // too. This also crosses plugin-updater's 5-minute startup delay,
       // which is exactly why the os.js seam mock above matters: without it

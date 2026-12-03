@@ -21,12 +21,11 @@ import { getDb } from './db/connection.js';
 import { persistInboundAttachments } from './attachment-downloader.js';
 import { getChannelAdapter, getChannelDefaults, hasDeclaredChannelDefaults } from './channels/channel-registry.js';
 import { resolveThreadPolicy, resolveUnknownSenderPolicy } from './channels/channel-defaults.js';
-import { gateCommand, preFanoutGate, getInterceptHandler } from './command-gate.js';
-import type { InterceptContext } from './command-gate.js';
+import { gateCommand, preFanoutGate } from './command-gate.js';
 import { getAgentGroup } from './db/agent-groups.js';
-import { getDeliveryAdapter } from './delivery.js';
 import { ackInboundReceipt, isHumanChatSdkContent } from './task-list-host.js';
 import { recordDroppedMessage } from './db/dropped-messages.js';
+import { ReservedChannelError, isReservedLocalAgentChannel } from './db/local-agent-channels.js';
 import {
   channelNameProvenance,
   createMessagingGroup,
@@ -48,6 +47,7 @@ import {
   type ChannelIngressReceiptKey,
 } from './db/channel-ingress-receipts.js';
 import { findSessionForAgent, markSessionEngaged } from './db/sessions.js';
+import { seedDispatchedThreadContext } from './dispatched-thread-context.js';
 import { buildThreadContextBlock, withThreadContext } from './thread-context.js';
 import { trackOpenedThread } from './thread-title.js';
 import { offerGateWithdraw, sessionHasActiveGates } from './modules/bash-gate/index.js';
@@ -57,9 +57,11 @@ import { resolveSession, sessionMessageExists, writeSessionMessageIfNew } from '
 import { withExistingNanoclawOutbound } from './modules/mailbox/index.js';
 import { archiveTenancyOf } from './archive-tenancy.js';
 import { archiveMessage } from './message-archive.js';
-import { applyMessageFlags, withMessageFlags } from './message-flags.js';
+import { parseSessionMessageFlags, postFlagNotice, withMessageFlags } from './message-flags.js';
 import { sessionStillActive } from './container-runner.js';
 import { requestWake } from './request-wake.js';
+import { isOwnerOnly, ownerOnlyChannel } from './owner-only.js';
+import { ownerOnlyAdmission } from './modules/permissions/owner-only.js';
 import type { AgentGroup, ChannelType, MessagingGroup, MessagingGroupAgent } from './types.js';
 import { isChannelVariant } from './types.js';
 import type { InboundEvent } from './channels/adapter.js';
@@ -151,44 +153,17 @@ async function inheritedAgentGroupFor(
     });
     return null;
   }
+  // Tested on the unique incumbent, never by filtering candidates: filtering would let a workspace that refuses
+  // today (several groups) start auto-wiring to whichever group is left.
+  if (ownerOnlyChannel(mg.channel_type) && (await isOwnerOnly(rows[0].agent_group_id))) {
+    log.info('auto-wire refused: the workspace incumbent is owner-only', {
+      channelType: mg.channel_type,
+      platformId: mg.platform_id,
+      agentGroupId: rows[0].agent_group_id,
+    });
+    return null;
+  }
   return { id: rows[0].agent_group_id, sourceMessagingGroupId: rows[0].messaging_group_id };
-}
-
-/**
- * Whether THIS sibling bot answers an intercepted command: each sibling receives its own copy of a message, so
- * there is no fan-out loop to dedupe in. Addressed to this bot (mention or DM): yes. Another bot named: no. Nobody
- * named: exactly one sibling, the highest-priority wiring across same-platform-id siblings in the workgroup.
- */
-async function isSoleInterceptResponder(
-  mg: MessagingGroup,
-  isMention: boolean,
-  leadingMention: boolean,
-): Promise<boolean> {
-  if (isMention || mg.is_group === 0) return true;
-  if (leadingMention) return false;
-
-  const winner = await getDb().get<{ mg_id: string }>(
-    `WITH my_wg AS (
-         SELECT DISTINCT COALESCE(ag.workgroup_id, ag.folder) AS wg
-         FROM messaging_group_agents mga
-         JOIN agent_groups ag ON ag.id = mga.agent_group_id
-        WHERE mga.messaging_group_id = ?
-       )
-       SELECT mg2.id AS mg_id
-         FROM messaging_groups mg2
-         JOIN messaging_group_agents mga2 ON mga2.messaging_group_id = mg2.id
-         JOIN agent_groups ag2 ON ag2.id = mga2.agent_group_id
-        WHERE mg2.platform_id = ?
-          AND COALESCE(ag2.workgroup_id, ag2.folder) IN (SELECT wg FROM my_wg)
-        GROUP BY mg2.id
-        ORDER BY MAX(mga2.priority) DESC, mg2.channel_type ASC, mg2.id ASC
-        LIMIT 1`,
-    mg.id,
-    mg.platform_id,
-  );
-
-  // No workgroup context to disambiguate: fail open so the request is answered, not dropped by every candidate.
-  return winner === undefined || winner.mg_id === mg.id;
 }
 
 function generateId(): string {
@@ -243,19 +218,29 @@ export function setAccessGate(fn: AccessGateFn): void {
   accessGate = fn;
 }
 
-/** Insert the auto-created messaging group, or adopt the row a concurrent route won (both can miss the lookup). */
+/**
+ * Insert the auto-created messaging group, or adopt the row a concurrent route won (both can miss the lookup). Null
+ * when the channel was reserved as a read-only local-agents channel after this route's first lookup.
+ */
 export async function autoCreateMessagingGroup(
   mg: MessagingGroup,
   instance: string,
-): Promise<{ mg: MessagingGroup; agentCount: number }> {
+): Promise<{ mg: MessagingGroup; agentCount: number } | null> {
   // Carry the winner's wiring count out, so an adopted row keeps its wirings instead of reading 0.
   let adoptedAgentCount = 0;
-  const { row, created } = await insertOrAdopt(mg, createMessagingGroup, async () => {
-    const winner = await getMessagingGroupWithAgentCount(mg.channel_type, mg.platform_id, instance);
-    if (!winner) return undefined;
-    adoptedAgentCount = winner.agentCount;
-    return winner.mg;
-  });
+  let outcome: { row: MessagingGroup; created: boolean };
+  try {
+    outcome = await insertOrAdopt(mg, createMessagingGroup, async () => {
+      const winner = await getMessagingGroupWithAgentCount(mg.channel_type, mg.platform_id, instance);
+      if (!winner) return undefined;
+      adoptedAgentCount = winner.agentCount;
+      return winner.mg;
+    });
+  } catch (err) {
+    if (err instanceof ReservedChannelError) return null;
+    throw err;
+  }
+  const { row, created } = outcome;
   if (!created) return { mg: row, agentCount: adoptedAgentCount };
   log.info('Auto-created messaging group', { id: mg.id, channelType: mg.channel_type, platformId: mg.platform_id });
   return { mg: row, agentCount: 0 };
@@ -460,7 +445,25 @@ async function routeClaimedInbound(event: InboundEvent, receipt: ChannelIngressR
   }
 }
 
+async function refuseReadOnlyChannel(event: InboundEvent, outcome: RouteOutcome): Promise<void> {
+  outcome.notWokenReason = 'read_only_channel';
+  if (event.message.isMention !== true) return;
+  const parsed = safeParseContent(event.message.content);
+  await recordDroppedMessage({
+    channel_type: event.channelType,
+    platform_id: event.platformId,
+    user_id: null,
+    sender_name: parsed.sender ?? null,
+    reason: 'read_only_channel',
+    messaging_group_id: null,
+    agent_group_id: null,
+  });
+}
+
 async function routeInboundClaimed(event: InboundEvent, outcome: RouteOutcome): Promise<void> {
+  // First, before any interceptor can consume the message: a reserved local-agents channel never routes, so no
+  // pending card, armed prompt or auto-wire can turn a message there into an agent's turn.
+  if (await isReservedLocalAgentChannel(event.platformId)) return refuseReadOnlyChannel(event, outcome);
   // Pre-route interceptors — let modules consume messages before any routing
   // (e.g. free-text DM replies during multi-step approval flows). They run in
   // registration order; the first to claim the message stops routing. The
@@ -526,6 +529,7 @@ async function routeInboundClaimed(event: InboundEvent, outcome: RouteOutcome): 
       created_at: new Date().toISOString(),
     };
     const created = await autoCreateMessagingGroup(mg, event.instance ?? event.channelType);
+    if (!created) return refuseReadOnlyChannel(event, outcome);
     mg = created.mg;
     agentCount = created.agentCount;
   } else {
@@ -697,79 +701,13 @@ async function routeInboundClaimed(event: InboundEvent, outcome: RouteOutcome): 
     }
   }
 
-  // 2b. Pre-fan-out intercept gate: runs ONCE per inbound, before agents
-  //     are resolved. Handles /dashboard-token and other INTERCEPT_COMMANDS.
-  //     FILTERED commands are dropped. Unknown/ADMIN commands fall through.
+  // 2b. Pre-fan-out gate: runs ONCE per inbound, before agents are resolved. FILTERED commands are dropped;
+  //     unknown/ADMIN commands fall through.
   if (userId !== null && (event.message.kind === 'chat' || event.message.kind === 'chat-sdk')) {
-    const preGate = await preFanoutGate(event.message.content, userId);
-    if (preGate.action === 'intercept' || preGate.action === 'deny') {
-      // Each sibling bot gets its OWN inbound event for one platform message, so only one sibling may intercept.
-      if (!(await isSoleInterceptResponder(mg, isMention, preGate.leadingMention === true))) {
-        log.debug('Pre-fanout intercept skipped — not the addressed or deterministic sibling', {
-          command: preGate.command,
-          messagingGroupId: mg.id,
-        });
-        outcome.notWokenReason = 'command_left_to_sibling';
-        return;
-      }
-    }
-    if (preGate.action === 'intercept') {
-      const handler = getInterceptHandler(preGate.handlerName);
-      if (handler) {
-        const ctx: InterceptContext = {
-          userId,
-          replyMessagingGroupId: mg.id,
-          command: preGate.command,
-          args: preGate.args,
-        };
-        try {
-          await Promise.race([
-            handler(ctx),
-            new Promise<never>((_, reject) => setTimeout(() => reject(new Error('intercept handler timeout')), 5000)),
-          ]);
-        } catch (err) {
-          const isTimeout = err instanceof Error && err.message === 'intercept handler timeout';
-          if (isTimeout) {
-            log.warn('Intercept handler timed out', { handlerName: preGate.handlerName, command: preGate.command });
-          } else {
-            log.error('Intercept handler threw', {
-              handlerName: preGate.handlerName,
-              command: preGate.command,
-              err: err instanceof Error ? err.message : String(err),
-            });
-          }
-        }
-      } else {
-        log.warn('No intercept handler registered', { handlerName: preGate.handlerName });
-      }
-      outcome.notWokenReason = 'command_intercepted';
-      return;
-    }
-    if (preGate.action === 'filter') {
+    if (preFanoutGate(event.message.content).action === 'filter') {
       outcome.notWokenReason = 'command_filtered';
       return;
     }
-    if (preGate.action === 'deny') {
-      log.info('Pre-fanout intercept denied (not admin)', { command: preGate.command, userId });
-      // A user without a role gets a short, non-leaky refusal rather than silence.
-      const deliveryAdapter = getDeliveryAdapter();
-      if (deliveryAdapter) {
-        await deliveryAdapter
-          .deliver(
-            mg.channel_type,
-            mg.platform_id,
-            event.threadId,
-            'chat',
-            JSON.stringify({ text: `You don't have access to run ${preGate.command}. Ask an admin to add you.` }),
-          )
-          .catch((err) => {
-            log.warn('Pre-fanout deny reply failed to deliver', { command: preGate.command, err: String(err) });
-          });
-      }
-      outcome.notWokenReason = 'command_denied';
-      return;
-    }
-    // 'pass' — fall through to fan-out
   }
 
   // 3. Fetch wired agents in full (we already know the count is > 0; now
@@ -827,11 +765,23 @@ async function routeInboundClaimed(event: InboundEvent, outcome: RouteOutcome): 
 
     const engages = await evaluateEngage(agent, messageText, isMention, userId, mg, effectiveThreadId, supportsThreads);
 
+    // Before the access gate, which cards or notifies on refusal, and ahead of accumulate: an owner-only group
+    // neither answers nor keeps a refused sender's message as context, and its verdict replaces both gates.
+    const ownerOnly = await ownerOnlyAdmission(userId, agent.agent_group_id, mg.channel_type);
+    if (ownerOnly === 'refuse') {
+      outcome.declined.push(`${agent.agent_group_id}:owner_only_refused`);
+      continue;
+    }
+    const gated = ownerOnly === null;
+
     const accessDecision =
-      engages && accessGate ? await accessGate(event, userId, mg, agent.agent_group_id, effectiveThreadId) : null;
+      engages && gated && accessGate
+        ? await accessGate(event, userId, mg, agent.agent_group_id, effectiveThreadId)
+        : null;
     if (accessDecision && !accessDecision.allowed && accessDecision.replayPending) outcome.replayPending = true;
     const accessOk = engages && (!accessDecision || accessDecision.allowed);
-    const scopeOk = engages && (!senderScopeGate || (await senderScopeGate(event, userId, mg, agent)).allowed);
+    const scopeOk =
+      engages && (!gated || !senderScopeGate || (await senderScopeGate(event, userId, mg, agent)).allowed);
 
     if (engages && accessOk && scopeOk) {
       const notDelivered = await deliverToAgent(
@@ -1122,6 +1072,10 @@ async function deliverToAgent(
     return 'already_delivered';
   }
 
+  if (created && effectiveSessionMode === 'per-thread' && effectiveThreadId !== null) {
+    await seedDispatchedThreadContext(session, mg.id, effectiveThreadId);
+  }
+
   if (!created && wake && parsedContent.author?.isBot !== true && sessionHasActiveGates(session.id)) {
     offerGateWithdraw(session.id, userId).catch((err) => {
       log.warn('offerGateWithdraw failed', { sessionId: session.id, err });
@@ -1154,14 +1108,34 @@ async function deliverToAgent(
     threadId: effectiveThreadId,
   };
 
+  // Flags are parsed before the command gate and posted only after it: the gate must judge the text the runner sees
+  // once flags are stripped. Only when `wake`: a sibling's accumulate path must not echo or store flags meant for
+  // another agent.
+  const isChat = event.message.kind === 'chat' || event.message.kind === 'chat-sdk';
+  const parsedFlags =
+    wake && isChat
+      ? await parseSessionMessageFlags(session, agentGroup.agent_provider, parsedContent.text ?? '')
+      : null;
+
   // Command gate: classify slash commands before they reach the container.
   // Filtered commands are dropped silently. Denied admin commands get a
   // permission-denied response written directly to messages_out.
-  if (event.message.kind === 'chat' || event.message.kind === 'chat-sdk') {
-    const gate = await gateCommand(event.message.content, userId, agent.agent_group_id);
+  if (isChat) {
+    const fromAgent = parsedContent.author?.isBot === true;
+    const gate = await gateCommand(
+      parsedFlags ? withMessageFlags(event.message.content, parsedFlags.flags) : event.message.content,
+      userId,
+      agent.agent_group_id,
+      { fromAgent, sharedSession: effectiveSessionMode === 'agent-shared' },
+    );
     if (gate.action === 'filter') {
       log.debug('Filtered command dropped by gate', { agentGroupId: agent.agent_group_id });
       return 'command_filtered';
+    }
+    // A bot is never answered: a refusal it can read invites a reply loop between agents.
+    if (gate.action === 'deny' && fromAgent) {
+      log.info('Command from a bot dropped by gate', { command: gate.command, agentGroupId: agent.agent_group_id });
+      return 'command_denied';
     }
     if (gate.action === 'deny') {
       // Outbound-keyed and existing-only: never provision a mailbox for a denial, and an inbound-keyed funnel would
@@ -1182,16 +1156,8 @@ async function deliverToAgent(
   }
 
   // The host posts the flag confirmation directly and attaches structured intent (the container never re-parses).
-  // Only when `wake`: a sibling's accumulate path must not echo or store flags meant for another agent.
-  const flags =
-    wake && (event.message.kind === 'chat' || event.message.kind === 'chat-sdk')
-      ? await applyMessageFlags({
-          session,
-          agentGroupProvider: agentGroup.agent_provider,
-          rawText: parsedContent.text ?? '',
-          noticeAddress: deliveryAddr,
-        })
-      : null;
+  if (parsedFlags) await postFlagNotice(session, parsedFlags.notice, deliveryAddr);
+  const flags = parsedFlags?.flags ?? null;
 
   // On engaged mentions in a thread, prepend recent platform thread history (the cutoff rule is shared with the
   // agent-to-agent wake path in src/thread-context.ts).
@@ -1261,9 +1227,11 @@ async function deliverToAgent(
 
   // Stamped AFTER the backfill read (needs pre-wake state) and the write (a failed or duplicate insert never engages).
   if (wake) await markSessionEngaged(session.id);
-  // The 👀 receipt only once durable, and only for a live human message (not a replayed one).
-  if (wake && !event.recovered && isHumanChatSdkContent(event.message.kind, event.message.content)) {
-    ackInboundReceipt(event.channelType, event.platformId, effectiveThreadId, event.message.id, mg.instance);
+  // The 👀 receipt only once durable, only for a live human message (not a replayed one), and only on a message the
+  // platform itself sent: a host-made inbound has no message to react to.
+  const nativeId = event.message.nativeId;
+  if (wake && nativeId && !event.recovered && isHumanChatSdkContent(event.message.kind, event.message.content)) {
+    ackInboundReceipt(event.channelType, event.platformId, effectiveThreadId, nativeId, mg.instance);
   }
 
   log.info('Message routed', {
@@ -1292,14 +1260,20 @@ async function deliverToAgent(
     }
     {
       // Priority is applied atomically inside the wake; the liveness proof is the wake's own guard.
-      const woke = await requestWake(session, 'inbound-message', {
+      // Detached: a spawn can wait minutes on credential grants, and the fan-out's next agent must not wait with it.
+      // A refused or failed spawn leaves the inbound row pending for the host sweep, so only the typing indicator
+      // started above needs stopping.
+      void requestWake(session, 'inbound-message', {
         priority: 'interactive',
         guard: sessionStillActive(session.id),
-      });
-      // wakeContainer never throws — it returns false on transient spawn
-      // failure (host-sweep retries). Stop the typing indicator we just
-      // started so it doesn't leak; the inbound row stays pending.
-      if (!woke) stopTypingRefresh(session.id);
+      })
+        .then((woke) => {
+          if (!woke) stopTypingRefresh(session.id);
+        })
+        .catch((err: unknown) => {
+          stopTypingRefresh(session.id);
+          log.warn('router: wake failed', { sessionId: session.id, err });
+        });
     }
   }
 }

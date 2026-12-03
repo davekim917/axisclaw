@@ -42,13 +42,18 @@ afterEach(() => {
   closeSessionDb();
 });
 
-function insertRow(id: string, kind: string, content: object, opts: { onWake?: 0 | 1; seq?: number } = {}): void {
+function insertRow(
+  id: string,
+  kind: string,
+  content: object,
+  opts: { onWake?: 0 | 1; seq?: number; trigger?: 0 | 1 } = {},
+): void {
   getInboundDb()
     .prepare(
       `INSERT INTO messages_in (id, seq, kind, timestamp, status, trigger, on_wake, content)
-       VALUES (?, ?, ?, datetime('now'), 'pending', 1, ?, ?)`,
+       VALUES (?, ?, ?, datetime('now'), 'pending', ?, ?, ?)`,
     )
-    .run(id, opts.seq ?? null, kind, opts.onWake ?? 0, JSON.stringify(content));
+    .run(id, opts.seq ?? null, kind, opts.trigger ?? 1, opts.onWake ?? 0, JSON.stringify(content));
 }
 
 /** Occurrence id → carried script output, as stored in outbound.db's session_state. */
@@ -115,6 +120,7 @@ async function bootUntilCompleted(id: string, gate: Awaited<ReturnType<typeof ru
     autosaveWorktrees: async () => ({ committed: [], failed: [], skipped: [] }),
     recordWorktreeInFlight: async () => {},
     firstPollDone: gate.afterScripts !== undefined,
+    carriedProviderReturnRows: gate.afterScripts?.carriedProviderReturnRows,
   });
   const deadline = Date.now() + 3_000;
   while (ackStatus(id) !== 'completed') {
@@ -268,6 +274,31 @@ describe('early task gate', () => {
     expect(gateRows()).toEqual([{ occurrenceId: 't-codex', wakeAgent: false, observation: FAILED_CODEX_HOME }]);
     expect(process.env.CODEX_HOME).toBeUndefined();
   });
+
+  it('hands off an idle on_wake=1 provider_fallback_return notice through afterScripts when a scripted fire wakes the agent', async () => {
+    insertRow(
+      'provider-return-idle',
+      'system',
+      {
+        subtype: 'provider_fallback_return',
+        text: '[system] This session ran on claude while codex was unavailable.',
+        _system: { kind: 'provider_fallback_return', provider: 'codex', from: 'claude' },
+      },
+      { onWake: 1, trigger: 0, seq: 1 },
+    );
+    insertGatedTask('t-wake-return', '{"wakeAgent": true, "data": {"items": 1}}');
+
+    const gate = await runEarlyTaskGate(deps);
+    expect(gate.exit).toBe(false);
+    if (gate.exit) throw new Error('expected gate not to exit');
+    expect(gate.afterScripts?.carriedProviderReturnRows?.map((r) => r.id)).toEqual(['provider-return-idle']);
+
+    const prompts = await bootUntilCompleted('t-wake-return', gate);
+    expect(prompts).toHaveLength(1);
+    expect(prompts[0]).toContain('<system_notice kind="provider_fallback_return">');
+    expect(prompts[0]).toContain('This session ran on claude while codex was unavailable.');
+    expect(prompts[0]).toContain('"items": 1');
+  }, 10_000);
 });
 
 describe('process entry', () => {

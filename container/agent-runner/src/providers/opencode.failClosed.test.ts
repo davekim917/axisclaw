@@ -21,7 +21,11 @@ import { CODEX_SHIM_DIR, withCodexShimPath } from '../codex-shim-path.js';
 // touch the real filesystem here — every test stubs fs.existsSync so "present"
 // and "absent" are controlled, not dependent on the runner's /workspace layout.
 const GUARD_PLUGIN = '/workspace/plugins/bootstrap/plugins/workflow/hooks/guards/opencode-guard.ts';
-const MANAGED_GIT_GUARD_PLUGIN = '/app/src/managed-git-guard-opencode.ts';
+const RUNNER_SRC = path.resolve(import.meta.dir, '..');
+const MANAGED_GIT_GUARD_PLUGIN = path.join(RUNNER_SRC, 'managed-git-guard-opencode.ts');
+const APPROVED_RUN_HINT_PLUGIN = path.join(RUNNER_SRC, 'approved-run-hint-opencode.ts');
+const GEMINI_REQUEST_SCHEMA_PLUGIN = path.join(RUNNER_SRC, 'gemini-request-schema-opencode.ts');
+const SYSTEM_INSTRUCTIONS_PLUGIN = path.join(RUNNER_SRC, 'providers', 'opencode-system-instructions-plugin.ts');
 
 // spyOn the live fs namespace (same object opencode.ts imports) and restore per
 // test — mock.restore() does NOT undo mock.module(), so we deliberately avoid
@@ -68,7 +72,13 @@ describe('buildOpenCodeConfig — fail-closed guard (F1)', () => {
   it('test_oc_provider_plugin_always_present: returned config always includes both guard plugins', () => {
     stubGuardPresent(true);
     const cfg = buildOpenCodeConfig({}, {}) as { plugin?: unknown; permission?: unknown };
-    expect(cfg.plugin).toEqual([MANAGED_GIT_GUARD_PLUGIN, GUARD_PLUGIN]);
+    expect(cfg.plugin).toEqual([
+      MANAGED_GIT_GUARD_PLUGIN,
+      GUARD_PLUGIN,
+      APPROVED_RUN_HINT_PLUGIN,
+      GEMINI_REQUEST_SCHEMA_PLUGIN,
+      SYSTEM_INSTRUCTIONS_PLUGIN,
+    ]);
     // Sanity: the auto-approve setting the guard is protecting against is present,
     // so the guard's presence is load-bearing, not cosmetic. The permission map
     // replaced the old `'allow'` string shorthand; every executing category is
@@ -145,7 +155,13 @@ describe('buildOpenCodeConfig — fail-closed guard (F1)', () => {
     stubGuardPresent(true);
     const guarded = buildOpenCodeConfig({}, {}) as { plugin?: unknown; permission?: Record<string, string> };
     expect(guarded.permission?.bash).toBe('allow');
-    expect(guarded.plugin).toEqual([MANAGED_GIT_GUARD_PLUGIN, GUARD_PLUGIN]);
+    expect(guarded.plugin).toEqual([
+      MANAGED_GIT_GUARD_PLUGIN,
+      GUARD_PLUGIN,
+      APPROVED_RUN_HINT_PLUGIN,
+      GEMINI_REQUEST_SCHEMA_PLUGIN,
+      SYSTEM_INSTRUCTIONS_PLUGIN,
+    ]);
 
     // Reset and exercise the opt-out path.
     for (const s of spies.splice(0)) s.mockRestore();
@@ -156,7 +172,13 @@ describe('buildOpenCodeConfig — fail-closed guard (F1)', () => {
     // harmlessly ignores a missing plugin path — verified on opencode@1.15.7), so
     // there is no auto-approve-without-plugin config anywhere.
     expect(optout.permission?.bash).toBe('allow');
-    expect(optout.plugin).toEqual([MANAGED_GIT_GUARD_PLUGIN, GUARD_PLUGIN]);
+    expect(optout.plugin).toEqual([
+      MANAGED_GIT_GUARD_PLUGIN,
+      GUARD_PLUGIN,
+      APPROVED_RUN_HINT_PLUGIN,
+      GEMINI_REQUEST_SCHEMA_PLUGIN,
+      SYSTEM_INSTRUCTIONS_PLUGIN,
+    ]);
   });
 
   it('gives an anthropic/* model the gateway placeholder key, with effort on the registered model', () => {
@@ -231,6 +253,19 @@ describe('OpenCode gateway routing', () => {
 
     expect(goB).toBe(goA);
     expect(nvidia).not.toBe(goA);
+  });
+});
+
+describe("buildOpencodeServerEnv — OpenCode's startup plugin install", () => {
+  it('skips the npm audit, whatever the container env says', () => {
+    expect(buildOpencodeServerEnv({}, {}).npm_config_audit).toBe('false');
+    const childEnv = buildOpencodeServerEnv(
+      { npm_config_audit: 'true', NPM_CONFIG_AUDIT: 'true', Npm_Config_Audit: 'true' },
+      {},
+    );
+    expect(Object.entries(childEnv).filter(([k]) => k.toLowerCase() === 'npm_config_audit')).toEqual([
+      ['npm_config_audit', 'false'],
+    ]);
   });
 });
 
@@ -388,7 +423,13 @@ describe('buildOpenCodeConfig + buildOpencodeServerEnv — combined spawn (F3)',
       mcp?: Record<string, unknown>;
       model?: unknown;
     };
-    expect(cfg.plugin).toEqual([MANAGED_GIT_GUARD_PLUGIN, GUARD_PLUGIN]);
+    expect(cfg.plugin).toEqual([
+      MANAGED_GIT_GUARD_PLUGIN,
+      GUARD_PLUGIN,
+      APPROVED_RUN_HINT_PLUGIN,
+      GEMINI_REQUEST_SCHEMA_PLUGIN,
+      SYSTEM_INSTRUCTIONS_PLUGIN,
+    ]);
     expect(cfg.permission).toEqual(OPENCODE_PERMISSIONS);
     expect(cfg.model).toBe('anthropic/claude-opus-4-8');
     expect(cfg.mcp?.nanoclaw).toBeDefined();
@@ -420,7 +461,14 @@ describe('comment-rule feedback plugin', () => {
   it('is added after the guards when the plugin is mounted', () => {
     stubPresent([GUARD_PLUGIN, COMMENT_RULE_PLUGIN]);
     const cfg = buildOpenCodeConfig({}, {}) as { plugin?: unknown };
-    expect(cfg.plugin).toEqual([MANAGED_GIT_GUARD_PLUGIN, GUARD_PLUGIN, COMMENT_RULE_PLUGIN]);
+    expect(cfg.plugin).toEqual([
+      MANAGED_GIT_GUARD_PLUGIN,
+      GUARD_PLUGIN,
+      APPROVED_RUN_HINT_PLUGIN,
+      GEMINI_REQUEST_SCHEMA_PLUGIN,
+      SYSTEM_INSTRUCTIONS_PLUGIN,
+      COMMENT_RULE_PLUGIN,
+    ]);
   });
 
   it('is left out when it is not mounted or the group excludes it', () => {
@@ -435,10 +483,27 @@ describe('comment-rule feedback plugin', () => {
 });
 
 describe('a required OpenCode plugin must leave its load receipt', () => {
-  it('requires both guards, and the opt-out drops only the destructive-action guard', () => {
-    expect(requiredOpenCodePluginReceipts()).toEqual(['managed-git-guard', 'nanoclaw-guard']);
+  it('requires both guards and system-instructions, and the opt-out drops only the destructive-action guard', () => {
+    expect(requiredOpenCodePluginReceipts()).toEqual(['managed-git-guard', 'system-instructions', 'nanoclaw-guard']);
     process.env.OPENCODE_ALLOW_UNGUARDED = '1';
-    expect(requiredOpenCodePluginReceipts()).toEqual(['managed-git-guard']);
+    expect(requiredOpenCodePluginReceipts()).toEqual(['managed-git-guard', 'system-instructions']);
+  });
+
+  it('refreshes runtimeConfigKey when systemInstructions change and strips ambient system-instructions env vars from baseEnv', () => {
+    const keyV1 = runtimeConfigKey({}, undefined, { systemInstructions: 'CHANNEL_RULES_V1' });
+    const keyV2 = runtimeConfigKey({}, undefined, { systemInstructions: 'CHANNEL_RULES_V2' });
+    expect(keyV1).not.toBe(keyV2);
+
+    const childEnv = buildOpencodeServerEnv(
+      {
+        ...process.env,
+        NANOCLAW_OPENCODE_SYSTEM_INSTRUCTIONS: 'ambient-stale',
+        NANOCLAW_OPENCODE_SYSTEM_INSTRUCTIONS_FILE: '/tmp/ambient-stale/instructions.txt',
+      },
+      {},
+    );
+    expect(childEnv.NANOCLAW_OPENCODE_SYSTEM_INSTRUCTIONS).toBeUndefined();
+    expect(childEnv.NANOCLAW_OPENCODE_SYSTEM_INSTRUCTIONS_FILE).toBeUndefined();
   });
 
   it('names each receipt that is missing', () => {

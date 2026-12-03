@@ -2,6 +2,7 @@ import { getDb, hasTable } from '../../db/connection.js';
 import { getSessionsByAgentGroup } from '../../db/sessions.js';
 import { yieldToEventLoop } from '../../event-loop-yield.js';
 import { log } from '../../log.js';
+import { assertOwnerOnlyDestination } from '../../owner-only.js';
 import { registerResource } from '../crud.js';
 
 /**
@@ -108,6 +109,7 @@ registerResource({
           throw new Error('--target-type must be channel or agent');
         }
         if (!targetId) throw new Error('--target-id is required');
+        await assertOwnerOnlyDestination(agentGroupId, targetType, targetId);
         await getDb().run(
           `INSERT INTO agent_destinations (agent_group_id, local_name, target_type, target_id, created_at)
            VALUES (?, ?, ?, ?, ?)`,

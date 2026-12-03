@@ -121,10 +121,10 @@ num_env PREFLIGHT_REARM_FLOOR_SECONDS SMOKE_GATE_PREFLIGHT_REARM_FLOOR_SECONDS 9
 num_env WARMUP_TIMEOUT SMOKE_GATE_WARMUP_TIMEOUT 600
 # How long a labeled PR may sit with unfetchable gate facts before it alarms.
 # Facts come from several fetches (PR files, CI, Render services/deploys); any
-# of them failing means the PR can never settle, and before 2026-08-12 that
-# state was completely silent — freeze PR #786 sat fully built and warm for
-# 6.5 hours while the CI fetch returned nothing on every 10-minute poll, and
-# nothing anywhere said so. A gate that cannot settle must be loud.
+# of them failing means the PR can never settle, and a silent
+# version of that state leaves a freeze PR fully built and warm for
+# hours while the CI fetch returns nothing on every 10-minute poll, and
+# nothing anywhere says so. A gate that cannot settle must be loud.
 num_env FACTS_STUCK_TIMEOUT SMOKE_GATE_FACTS_STUCK_SECONDS 3600
 # A walk PR (smoke-freeze-pr.sh --walk) is one task run's preview. Its run
 # closes it; past this age poll closes it, because a container that died
@@ -166,9 +166,9 @@ MIGRATIONS_JQ='def migration: . as $f | any($mig | split(",")[]; . as $p | $f | 
 FREEZE_MARKER_BACKEND="${BACKEND_PREFIX}.render-freeze"
 FREEZE_MARKER_FRONTEND="${FRONTEND_PREFIX}.render-freeze"
 
-# Preview-identity disambiguation (#1536). Render has twice provisioned two
-# services sharing one display name under the same parent (PR #1533, PR
-# #1637); positional `[0]` silently took whichever the API listed first — a
+# Preview-identity disambiguation. Render can provision two
+# services sharing one display name under the same parent;
+# positional `[0]` silently took whichever the API listed first — a
 # wrong-twin suspend POST at the mutating `finish` site, and a browser lane
 # attested against a backend the served frontend never actually calls. Same
 # bundle-extraction technique smoke-build-identity.sh already uses (fetch the
@@ -179,7 +179,7 @@ FREEZE_MARKER_FRONTEND="${FRONTEND_PREFIX}.render-freeze"
 # SMOKE_BUILD_ID_BUNDLE_PATTERN so both move together if the shape of Vite's
 # hashed output ever changes; default already includes `-` (base64url content
 # hashes legitimately contain it, e.g. `index-Ab1c-d23.js` — shaped like a real
-# bundle name) rather than deferring that gap the way #1366 did.
+# bundle name) rather than deferring that gap.
 BUNDLE_PATTERN="${SMOKE_GATE_BUNDLE_PATTERN:-assets/index-[A-Za-z0-9_-]+\.js}"
 num_env IDENTITY_TIMEOUT SMOKE_GATE_IDENTITY_TIMEOUT 10
 
@@ -1672,8 +1672,8 @@ fetch_services() {  # [<pr> <head ref>]
   timeout 10 curl -fsS --max-time 10 "https://api.render.com/v1/services?limit=100" 2>/dev/null
 }
 
-# Enumerates EVERY match, never just the positional first (#1536's original
-# defect). Returns a JSON array of {id,name,url}, empty when nothing matches.
+# Enumerates EVERY match, never just the positional first (taking the
+# first was a defect). Returns a JSON array of {id,name,url}, empty when nothing matches.
 find_preview_candidates() {
   local services_json="$1" parent_id="$2" pr="$3"
   if [ "$PREVIEW_PROVIDER" = static ]; then
@@ -1792,7 +1792,7 @@ resolve_backend_identity() {
     "refusing to select a backend preview for PR #" + $pr + ": " +
     (length | tostring) + " services share that name — " +
     ([.[] | ((.name // "unnamed") + " (" + (.id // "no id") + ")")] | join(", ")) +
-    ". " + $why + " (#1536)."
+    ". " + $why + "."
   ' <<<"$candidates")"
   jq -cn --argjson c "$candidates" --arg reason "$full_reason" \
     '{selected:null, method:"ambiguous", candidates:$c, reason:$reason}'
@@ -1848,7 +1848,7 @@ resolve_frontend_identity() {
     "refusing to select a frontend preview for PR #" + $pr + ": " +
     (length | tostring) + " services share that name — " +
     ([.[] | ((.name // "unnamed") + " (" + (.id // "no id") + ")")] | join(", ")) +
-    ". " + $why + "; a unique live deployment is required (#1536)."
+    ". " + $why + "; a unique live deployment is required."
   ' <<<"$candidates")"
   jq -cn --argjson c "$candidates" --arg reason "$full_reason" \
     '{selected:null, method:"ambiguous", candidates:$c, reason:$reason}'
@@ -2716,8 +2716,8 @@ evaluate_pr() {
   # `repos/<repo>/commits/<sha>/check-runs`, which works with an operator token
   # but returns nothing to the agent container's scoped GitHub token — so every
   # in-container poll computed ci_total=0 / fetch_ok=false and silently refused
-  # to settle. Freeze PR #786 was fully built, warm and correct for 6.5 hours on
-  # 2026-08-12 and never ran. smoke-develop-gate.sh:540 has always used this
+  # to settle: a freeze PR sat fully built, warm and correct for hours
+  # and never ran. smoke-develop-gate.sh has always used this
   # same `gh run list` call and has worked in-container for months; both gates
   # now read CI through the one mechanism proven under the container's token.
   ci_ready=false
@@ -2765,10 +2765,10 @@ evaluate_pr() {
   fi
 
   # Frontend identity is resolved FIRST and unconditionally — not gated on
-  # frontend_required — for two reasons (#1536): its URL is the disambiguation
+  # frontend_required — for two reasons: its URL is the disambiguation
   # oracle backend resolution needs below, and a backend-only PR whose
-  # frontend twin exists is exactly the shape that let #1533 recur unnoticed
-  # (the closed-then-reopened disposition's point 6: frontendPreviewUrl was
+  # frontend twin exists is exactly the shape that recurred unnoticed
+  # (frontendPreviewUrl was
   # null on backend-only PRs, which hid the recurring gap rather than proving
   # anything).
   frontend_identity="$(resolve_frontend_identity "$services_json" "$pr")"
@@ -2807,7 +2807,7 @@ evaluate_pr() {
   # gated on frontend_required, a backend-only PR with two frontend twins
   # reported previewAmbiguous:false and a null reason — byte-identical to "the
   # frontend preview is not created yet", which the previewAmbiguous contract
-  # below forbids, on exactly the PR shape that let #1533 recur unnoticed. It
+  # below forbids, on exactly the PR shape that recurred unnoticed. It
   # BLOCKS settling (fetch_ok=false) only when the frontend is required for
   # this PR; otherwise a backend-only PR would be held by a frontend duplicate
   # it never needed resolved.
@@ -2942,7 +2942,7 @@ evaluate_pr() {
       frontendDeploySha: (if $frontendDeploySha == "" then null else $frontendDeploySha end),
       frontendReady: $frontendReady,
       healthzReady: $healthzReady, settled: $settled,
-      # #1536: every backend/frontend match Render returned for this PR
+      # Every backend/frontend match Render returned for this PR
       # suffix, how the selection was made (single / bundle-disambiguated /
       # ambiguous / none), and the resulting refusal state. previewAmbiguous
       # is the RECORDED refusal — a duplicate same-named preview was found and
@@ -4577,7 +4577,7 @@ if [ "$COMMAND" = "finish" ]; then
   SUSPEND_STATUS="null"
   SUSPEND_REASON=""
   if SERVICES_JSON="$(fetch_services "$PR")" && jq -e 'type == "array"' <<<"$SERVICES_JSON" >/dev/null 2>&1; then
-    # THE mutating site (#1536) — a wrong-twin pick here POSTs suspend against
+    # THE mutating site — a wrong-twin pick here POSTs suspend against
     # a service nobody chose. Same candidate-enumeration + bundle-oracle
     # resolution as evaluate_pr, so this site can never disagree with what a
     # coordinator was told during the campaign.
@@ -5486,15 +5486,15 @@ while IFS= read -r ROW; do
     continue
   fi
 
-  # #1603: a SHA this gate already finished, and whose backend preview this
+  # A SHA this gate already finished, and whose backend preview this
   # gate's own `finish` therefore suspended, keeps reporting backendReady:true
   # (the deploy is still the right SHA) with healthzReady:false (503 Service
   # Suspended — by design, not an outage). That is not a stuck warm-up; it is
   # this gate's own prior suspend still in effect. Checked BEFORE the warmup
-  # alarm fires — four consecutive campaigns (#1560, #1600, #1617, #1644) cost
-  # a wake and a container spawn each to manually distinguish "our gate
-  # suspended this" from a real stuck warm-up, with the alarm's inputs
-  # unchanged across all four. COMPLETED_SHA is read once here and reused
+  # alarm fires: otherwise each campaign costs a wake
+  # and a container spawn to distinguish "our gate
+  # suspended this" from a real stuck warm-up.
+  # COMPLETED_SHA is read once here and reused
   # below rather than duplicating the same jq read.
   COMPLETED_SHA="$(jq -r '.completedSha // empty' <<<"$STATE")"
   HEALTHZ_READY="$(jq -r '.healthzReady' <<<"$FACTS")"

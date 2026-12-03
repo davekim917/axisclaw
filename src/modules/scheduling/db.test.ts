@@ -30,7 +30,6 @@ import {
   updateTask,
   getCompletedRecurring,
   restoreTaskRow,
-  cancelSeriesWithStrandClear,
   type RecurringMessage,
   type TaskRowSnapshot,
 } from './db.js';
@@ -111,11 +110,11 @@ describe('insertTaskRow', () => {
       recurrence: '*/10 * * * *',
       platformId: 'CTEST00004',
       channelType: 'slack',
-      threadId: 'CTEST00004:1779996680.937799',
+      threadId: 'CTEST00004:1700000000.100007',
       content: JSON.stringify({ prompt: 'loop' }),
     });
     const row = db.prepare('SELECT thread_id FROM messages_in WHERE id = ?').get('task-thr') as { thread_id: string };
-    expect(row.thread_id).toBe('CTEST00004:1779996680.937799');
+    expect(row.thread_id).toBe('CTEST00004:1700000000.100007');
     db.close();
   });
 
@@ -792,76 +791,6 @@ describe('restoreTaskRow', () => {
     restoreTaskRow(db, snapshot);
     const row = db.prepare('SELECT status FROM messages_in WHERE id = ?').get('restored-2') as { status: string };
     expect(row.status).toBe('pending');
-    db.close();
-  });
-});
-
-describe('cancelSeriesWithStrandClear', () => {
-  it('test_cancel_strand_clear_clears_terminal_recurrence', () => {
-    // A pure strand: one terminal (completed) row still carrying recurrence,
-    // no live row. getCompletedRecurring would mint a successor, silently
-    // undoing the operator's cancel. cancelSeriesWithStrandClear clears it.
-    const db = freshDb();
-    insertBasicTask(db, 'task-strand', '0 9 * * *');
-    db.prepare("UPDATE messages_in SET status = 'completed' WHERE id = 'task-strand'").run();
-    // Precondition: the strand is resurrectable.
-    expect(getCompletedRecurring(db).some((r) => r.series_id === 'task-strand')).toBe(true);
-
-    const count = cancelSeriesWithStrandClear(db, 'task-strand');
-
-    const row = db.prepare("SELECT recurrence FROM messages_in WHERE id = 'task-strand'").get() as {
-      recurrence: string | null;
-    };
-    expect(row.recurrence).toBeNull();
-    expect(count).toBeGreaterThanOrEqual(1);
-    // No longer resurrectable.
-    expect(getCompletedRecurring(db).some((r) => r.series_id === 'task-strand')).toBe(false);
-    db.close();
-  });
-
-  it('test_cancel_strand_clear_live_and_terminal', () => {
-    // One live pending row + one terminal recurrence-set row in the same
-    // series. The live row → completed + recurrence NULL (cancelTask); the
-    // terminal row → recurrence NULL (strand clear). Count === 2.
-    const db = freshDb();
-    // Terminal recurrence-set row (crash residue / swallowed-parse strand).
-    insertBasicTask(db, 'series-term', '0 9 * * *');
-    db.prepare("UPDATE messages_in SET status = 'completed' WHERE id = 'series-term'").run();
-    // Live pending follow-up sharing the same series_id.
-    const msg: RecurringMessage = {
-      id: 'series-term',
-      kind: 'task',
-      content: JSON.stringify({ prompt: 'noop' }),
-      recurrence: '0 9 * * *',
-      process_after: null,
-      platform_id: null,
-      channel_type: null,
-      thread_id: null,
-      series_id: 'series-term',
-    };
-    insertRecurrence(db, msg, 'series-live', new Date(Date.now() + 86400000).toISOString());
-
-    const count = cancelSeriesWithStrandClear(db, 'series-term');
-
-    const live = db.prepare("SELECT status, recurrence FROM messages_in WHERE id = 'series-live'").get() as {
-      status: string;
-      recurrence: string | null;
-    };
-    const term = db.prepare("SELECT recurrence FROM messages_in WHERE id = 'series-term'").get() as {
-      recurrence: string | null;
-    };
-    expect(live.status).toBe('cancelled');
-    expect(live.recurrence).toBeNull();
-    expect(term.recurrence).toBeNull();
-    expect(count).toBe(2);
-    // Series is no longer resurrectable.
-    expect(getCompletedRecurring(db).some((r) => r.series_id === 'series-term')).toBe(false);
-    db.close();
-  });
-
-  it('returns 0 on a fully-absent series (no live rows, no terminal recurrence)', () => {
-    const db = freshDb();
-    expect(cancelSeriesWithStrandClear(db, 'nonexistent')).toBe(0);
     db.close();
   });
 });

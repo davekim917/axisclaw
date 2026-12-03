@@ -4,6 +4,12 @@
  */
 import { getKnownSlackBots } from '../../channels/slack-mentions.js';
 import { getDb } from '../../db/connection.js';
+import { isOwnerOnly } from '../../owner-only.js';
+import {
+  RESERVED_PLATFORM_SQL,
+  isReservedLocalAgentChannel,
+  unlessReservationTableMissing,
+} from '../../db/local-agent-channels.js';
 
 export interface ApprovalsChannel {
   /** The bot that posts and deletes there; it must be a member of the channel. */
@@ -43,7 +49,7 @@ export async function approvalsChannelFor(
   agentGroupId: string | null,
   cardChannelType: string,
 ): Promise<ApprovalsChannel | null> {
-  if (!agentGroupId) return null;
+  if (!agentGroupId || (await isOwnerOnly(agentGroupId))) return null;
   const row = await getDb().get<{ approvals_channel: string | null }>(
     'SELECT w.approvals_channel FROM workgroups w JOIN agent_groups a ON a.workgroup_id = w.id WHERE a.id = ?',
     agentGroupId,
@@ -53,7 +59,7 @@ export async function approvalsChannelFor(
 }
 
 /** A non-Slack bot can span tenants (one Discord bot is in many guilds), so only a shared Slack team counts. */
-function sameWorkspace(a: string, b: string): boolean {
+export function sameWorkspace(a: string, b: string): boolean {
   const bots = getKnownSlackBots();
   const teamA = bots.get(a)?.teamId;
   return !!teamA && teamA === bots.get(b)?.teamId;
@@ -69,10 +75,25 @@ export async function setWorkgroupApprovalsChannel(
   if (channel && !/^slack:[A-Z0-9]+$/.test(channel.platformId)) {
     throw new Error('--channel takes a Slack channel id as slack:<channel-id>, e.g. slack:C0EXAMPLE1.');
   }
-  const result = await getDb().run(
-    'UPDATE workgroups SET approvals_channel = ? WHERE id = ?',
-    channel ? JSON.stringify(channel) : null,
-    workgroupId,
+  const params = {
+    value: channel ? JSON.stringify(channel) : null,
+    id: workgroupId,
+    platform_id: channel?.platformId ?? '',
+  };
+  const result = await unlessReservationTableMissing(
+    () =>
+      getDb().run(
+        `UPDATE workgroups SET approvals_channel = @value WHERE id = @id AND NOT ${RESERVED_PLATFORM_SQL}`,
+        params,
+      ),
+    () => getDb().run('UPDATE workgroups SET approvals_channel = @value WHERE id = @id', params),
   );
-  if (result.changes === 0) throw new Error(`No workgroup: ${workgroupId}`);
+  if (result.changes === 0) {
+    if (channel && (await isReservedLocalAgentChannel(channel.platformId))) {
+      throw new Error(
+        `${channel.platformId} is reserved as a read-only local-agents channel; it cannot hold approval cards.`,
+      );
+    }
+    throw new Error(`No workgroup: ${workgroupId}`);
+  }
 }

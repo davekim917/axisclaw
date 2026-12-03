@@ -29,7 +29,7 @@ export interface InboundRow {
 export interface OperatorMessage {
   key: string;
   timestamp: string;
-  source: 'chat' | 'dashboard';
+  source: 'chat' | 'dashboard' | 'relay';
   agentGroupIds: string[];
   text: string;
 }
@@ -47,6 +47,7 @@ function parse(content: string): Record<string, unknown> | null {
 function sourceOf(row: InboundRow, content: Record<string, unknown>): OperatorMessage['source'] | null {
   if (isHumanChatSdkContent(row.kind, row.content)) return 'chat';
   if (row.kind === 'chat' && content._via === 'dashboard') return 'dashboard';
+  if (row.kind === 'chat' && content._via === 'ncl') return 'relay';
   return null;
 }
 

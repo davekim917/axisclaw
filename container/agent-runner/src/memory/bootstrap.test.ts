@@ -175,7 +175,7 @@ describe('ensureFreshContextBootstrap', () => {
   });
 
   it('keeps a raw native slash command ahead of a runner-created bootstrap', () => {
-    const command = '/wwbd ?\n\n[Thread context]\nThe decision card asks about a save drawer.';
+    const command = '/wwbd ?\n\n[Thread context]\nThe decision card asks about the shed paint.';
 
     const result = ensureFreshContextBootstrap(command, {
       capabilities: CAPABILITIES,

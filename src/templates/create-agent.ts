@@ -10,7 +10,7 @@ import {
   type ParsedMcpServerConfig,
 } from '../container-config.js';
 import { createAgentGroup } from '../db/agent-groups.js';
-import { ensureContainerConfig } from '../db/container-configs.js';
+import { ensureContainerConfig, normalizeStampedProvider } from '../db/container-configs.js';
 import { assertValidGroupFolder, resolveGroupFolderPath } from '../group-folder.js';
 import { canonicalizeIanaTimezone } from '../timezone.js';
 import { stageGroupPersona } from '../group-persona.js';
@@ -127,8 +127,14 @@ export async function createAgentFromTemplate(ref: string, opts?: CreateAgentOpt
 
   const group: AgentGroup = { id, name, folder, agent_provider: null, created_at: new Date().toISOString() };
   await createAgentGroup(group);
-  await ensureContainerConfig(id);
-  if (timezone) await writeContainerConfigScalars(id, folder, { timezone });
+  const defaultProvider = normalizeStampedProvider();
+  await ensureContainerConfig(id, defaultProvider);
+  if (defaultProvider || timezone) {
+    await writeContainerConfigScalars(id, folder, {
+      ...(defaultProvider ? { provider: defaultProvider } : {}),
+      ...(timezone ? { timezone } : {}),
+    });
+  }
 
   // group-init.ts owns the mkdir at first spawn, but it isn't called here — so we
   // create the dir ourselves to land the standing-instructions file + context/.

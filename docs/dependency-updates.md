@@ -9,9 +9,15 @@ bun scripts/container-updates.ts apply --repo <writable-clone> --items <id,id,..
 
 The policy is latest stable, including major releases. Prerelease, beta, RC, dev, nightly, draft, yanked, and incompatible releases are not candidates. One opt-in exception: a Docker pin whose npm source sets `allowPrerelease: true` in `container/update-sources.json` follows npm's `latest` tag even when it is a prerelease, for a tool that has never published a stable release (`cf` today). Drop the flag once that tool's `latest` is stable. Registry failures remain unknown. Exact Docker pins and committed pnpm and Bun locks remain mandatory.
 
+A tracked package whose newer major line ships under a different npm package names that package in `container/update-sources.json`'s `successors` list, keyed by the predecessor's audit item id. The audit folds the successor's latest stable into the predecessor's own item. A pin whose own line is current becomes `superseded` when the successor is newer, `unknown` when the lookup fails and `blocked` when the successor's latest is not stable; it is never reported `current` without the successor checked. A pin whose own line is outdated stays `outdated`, so its in-line bump can still be applied, and carries the successor beside it. A superseded item wakes the scheduled audit, is counted as superseded rather than current, and is never applied, because reaching it means a migration, not an ARG or manifest bump. A `successors` entry naming no audited item is reported as a blocked `successor:<id>` item.
+
 The weekly task runs the audit as a pre-task script. A deterministic all-current result does not wake the agent and declares an `empty` observation ([Observations](scheduled-tasks.md#observations)); otherwise the agent posts an advisory only. It never edits, opens a PR, merges, deploys, or restarts. `/update-container` presents exact item IDs, waits for human selection, applies only those IDs in writable clones, writes the behaviour-change ledger, runs the relevant gates, and opens unmerged PRs.
 
 Host and container changes use separate NanoClaw PRs. Host changes activate through the host build/deploy/restart path. Container changes activate through an image rebuild. Codex-synchronized files target the bootstrap repository and use a third PR.
+
+## Host tools
+
+The audit reads the image, not the host. The one host tool checked is `snow`: the daily `scripts/fleet-drift.ts` files an issue when the host's version is older than the image's `SNOWFLAKE_CLI_VERSION`, because Snowflake flags an account whose clients are outdated. The operator upgrades the install the issue names by hand; one shadowed by a newer `~/.local/bin/snow` is not checked.
 
 ## The mobile app
 

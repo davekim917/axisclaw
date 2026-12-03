@@ -17,7 +17,7 @@ import path from 'path';
 
 import { MAX_CLAIM_BYTES, PARK_GRACE_MS, readClaims, resolveClaimsDir, type BoardClaim } from '../../claims-board.js';
 import { SELF_HEAL_ENABLED, SELF_HEAL_TAKEOVER_ENABLED } from '../../config.js';
-import { readContainedFile } from '../../dashboard/api/attention-fs.js';
+import { readContainedFile } from '../../contained-fs.js';
 import { log } from '../../log.js';
 import { claimsBaseDir, declaresItselfFinished } from './escalation.js';
 
@@ -425,7 +425,7 @@ async function taskSeriesCandidates(workgroupId: string, threadId: string): Prom
 export async function wiredCandidates(workgroupId: string, threadId: string): Promise<WiredCandidate[]> {
   const [{ getDb }, { threadPlatformId }, { isTaskThread }] = await Promise.all([
     import('../../db/connection.js'),
-    import('../../dashboard/api/observatory.js'),
+    import('../../thread-links.js'),
     import('../../db/sessions.js'),
   ]);
   if (isTaskThread(threadId)) return taskSeriesCandidates(workgroupId, threadId);
@@ -579,7 +579,7 @@ async function defaultIsOwnerLive(
 }
 
 async function defaultResolveThreadUrl(threadId: string): Promise<string | null> {
-  const { threadPermalink } = await import('../../dashboard/api/observatory.js');
+  const { threadPermalink } = await import('../../thread-links.js');
   return threadPermalink(threadId);
 }
 

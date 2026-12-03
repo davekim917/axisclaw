@@ -37,6 +37,8 @@ function assertContainerName(name: string): void {
  */
 export const RUNTIME_STOP_TIMEOUT_MS = 30_000;
 export const RUNTIME_QUERY_TIMEOUT_MS = 10_000;
+/** Node's default output limit (1 MiB) is less than a `docker inspect` of about seven agent containers prints. */
+const MOUNTS_INSPECT_MAX_BYTES = 64 * 1024 * 1024;
 
 let stopTimeoutMs = RUNTIME_STOP_TIMEOUT_MS;
 let queryTimeoutMs = RUNTIME_QUERY_TIMEOUT_MS;
@@ -53,20 +55,38 @@ export class RuntimeCallTimeoutError extends Error {
   }
 }
 
-export function runRuntime(args: string[], timeoutMs: number): Promise<string> {
-  return new Promise((resolve, reject) => {
+/** Never rejects. The output stays off the error, which gets logged: an inspect prints every container's env. */
+function callRuntime(
+  args: string[],
+  timeoutMs: number,
+  maxBuffer?: number,
+): Promise<{ stdout: string; stderr: string; err: ExecFileException | null }> {
+  return new Promise((resolve) => {
     execFile(
       CONTAINER_RUNTIME_BIN,
       args,
-      { encoding: 'utf-8', timeout: timeoutMs, killSignal: 'SIGKILL' },
-      (err: ExecFileException | null, stdout: string) => {
-        if (!err) resolve(stdout);
-        else if (err.killed && err.code !== 'ERR_CHILD_PROCESS_STDIO_MAXBUFFER')
-          reject(new RuntimeCallTimeoutError(args, timeoutMs, { cause: err }));
-        else reject(err);
+      {
+        encoding: 'utf-8',
+        timeout: timeoutMs,
+        killSignal: 'SIGKILL',
+        ...(maxBuffer === undefined ? {} : { maxBuffer }),
+      },
+      (err: ExecFileException | null, stdout: string, stderr: string) => {
+        const timedOut = err?.killed && err.code !== 'ERR_CHILD_PROCESS_STDIO_MAXBUFFER';
+        resolve({
+          stdout,
+          stderr,
+          err: timedOut ? new RuntimeCallTimeoutError(args, timeoutMs, { cause: err }) : err,
+        });
       },
     );
   });
+}
+
+export async function runRuntime(args: string[], timeoutMs: number): Promise<string> {
+  const { stdout, err } = await callRuntime(args, timeoutMs);
+  if (err) throw err;
+  return stdout;
 }
 
 /**
@@ -211,7 +231,7 @@ function labelOrNull(value: string | undefined): string | null {
  * `listInstallContainersStrict`. A container older than the scope labels reads null in every field but `name`, which
  * the caller must treat as unknown scope.
  */
-export async function listInstallContainersWithScope(): Promise<InstallContainerScope[]> {
+export async function listInstallContainersWithScope(timeoutMs = 0): Promise<InstallContainerScope[]> {
   const format = [
     '{{.Names}}',
     `{{.Label "${CONTAINER_WORKGROUP_LABEL_KEY}"}}`,
@@ -220,8 +240,8 @@ export async function listInstallContainersWithScope(): Promise<InstallContainer
   ].join('\\t');
   let output: string;
   try {
-    // No bound: an inventory that times out would fail the boot door closed where a slow one completes.
-    output = await runRuntime(['ps', '--filter', `label=${CONTAINER_INSTALL_LABEL}`, '--format', format], 0);
+    // No bound by default: an inventory that times out would fail the boot door closed where a slow one completes.
+    output = await runRuntime(['ps', '--filter', `label=${CONTAINER_INSTALL_LABEL}`, '--format', format], timeoutMs);
   } catch (err) {
     throw new Error('Cannot prove install-scoped container absence: runtime listing failed', { cause: err });
   }
@@ -239,6 +259,59 @@ export async function listInstallContainersWithScope(): Promise<InstallContainer
       };
     })
     .filter((entry) => entry.name !== '');
+}
+
+export interface ContainerMountRecord {
+  type: string;
+  source: string;
+  destination: string;
+}
+
+/** The requested names an inspect's stderr says do not exist, or null when it says anything else. */
+function missingNames(stderr: string, names: readonly string[]): Set<string> | null {
+  const missing = new Set<string>();
+  for (const line of stderr.split('\n').filter((l) => l.trim() !== '')) {
+    const name = /^error: no such (?:object|container): (\S+)\s*$/i.exec(line)?.[1];
+    if (!name || !names.includes(name)) return null;
+    missing.add(name);
+  }
+  return missing.size > 0 ? missing : null;
+}
+
+/**
+ * Each container's mounts from the runtime's structured records, keyed by name (no leading `/`). A name missing from
+ * the result was not found or carried no mount record; a failed call rejects.
+ */
+export async function inspectContainerMounts(names: readonly string[]): Promise<Map<string, ContainerMountRecord[]>> {
+  const result = new Map<string, ContainerMountRecord[]>();
+  if (names.length === 0) return result;
+  names.forEach(assertContainerName);
+  let records: Array<{ Name?: string; Mounts?: Array<{ Type?: string; Source?: string; Destination?: string }> }>;
+  try {
+    const { stdout, stderr, err } = await callRuntime(['inspect', ...names], queryTimeoutMs, MOUNTS_INSPECT_MAX_BYTES);
+    // One missing name makes the runtime exit 1 after printing the records it found.
+    const missing = err?.code === 1 ? missingNames(stderr, names) : null;
+    if (err && !missing) throw err;
+    records = JSON.parse(stdout);
+    if (!Array.isArray(records)) throw new Error('runtime inspect did not print a list');
+    const found = new Set(records.map((record) => (record.Name ?? '').replace(/^\//, '')));
+    if (missing && !names.every((name) => found.has(name) || missing.has(name))) throw err;
+  } catch (err) {
+    throw new Error('Cannot read container mounts: runtime inspect failed', { cause: err });
+  }
+  for (const record of records) {
+    const name = (record.Name ?? '').replace(/^\//, '');
+    if (!name || !Array.isArray(record.Mounts)) continue;
+    result.set(
+      name,
+      record.Mounts.map((mount) => ({
+        type: mount.Type ?? '',
+        source: mount.Source ?? '',
+        destination: mount.Destination ?? '',
+      })),
+    );
+  }
+  return result;
 }
 
 /** Stop this install's leftovers and prove quiescence; a precondition for filesystem authority changes, fail-closed. */

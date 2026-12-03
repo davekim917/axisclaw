@@ -16,14 +16,11 @@ import {
   NanoclawAgentMailbox,
   acknowledgeRepositoryMountBarrier,
   cancelWorkContinuation,
-  clearDoneProposal,
   clearWorkContinuationIfMatches,
-  getDoneProposal,
   getStickyEffort,
   getStickyModel,
   getWorkContinuation,
   markWorkContinuationRunning,
-  proposeDone,
   queueWorkContinuation,
   setProviderHealthState,
   setStickyEffort,
@@ -242,12 +239,7 @@ describe('runner mailbox seam', () => {
     expect(clearWorkContinuationIfMatches(id)).toBe(true);
     expect(getWorkContinuation()).toBeUndefined();
 
-    expect(proposeDone('nothing left to do').reason).toBe('nothing left to do');
-    expect(getDoneProposal()?.reason).toBe('nothing left to do');
-    // Taking on more work retracts the proposal.
     queueWorkContinuation('one more thing');
-    expect(getDoneProposal()).toBeUndefined();
-    expect(clearDoneProposal()).toBe(false);
     expect(cancelWorkContinuation()).toBe(true);
 
     // Sticky settings survive a batch that set no flags.

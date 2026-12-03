@@ -293,7 +293,7 @@ probe_health() {  # <url> → PROBE_CODE, PROBE_COMMIT, PROBE_PROBLEM
   fi
 }
 
-# Verify the backend is actually reachable and bound — the pr1142 failure. A
+# Verify the backend is actually reachable and bound : a
 # frontend that serves fine while its API host resolves to nothing must fail
 # here, loudly, independent of whether the bundle checks above passed.
 BACKEND_REACHABLE=false

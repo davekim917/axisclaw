@@ -1,6 +1,6 @@
 import type { Migration } from './index.js';
 
-export const SIGNAL_SCHEMA = `
+const SIGNAL_SCHEMA = `
   CREATE TABLE observatory_projects (
     id TEXT PRIMARY KEY,
     workgroup_id TEXT NOT NULL REFERENCES workgroups(id),

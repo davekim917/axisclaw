@@ -90,6 +90,19 @@ subcommand). It's how one script drives the same browser across multiple
 `agent-browser` invocations — e.g. loading auth state once, then navigating
 and capturing several screens without re-authenticating each time.
 
+Close each session as soon as you are done with it
+(`agent-browser --session <name> close`, or `agent-browser close --all` when
+no other agent in this container is browsing). Every open session is its own Chrome
+of about 170 processes and threads, and the container has a limit on those.
+
+A session left idle closes itself. Its tabs, page state and any login you had
+not saved are gone, and the next command starts a blank browser: `state load`
+your saved login (see Signing in) and reopen the page. An idle close also ends
+a recording or a HAR capture, and a later `har stop` then writes an empty HAR
+without an error. Stop either before a long pause, or keep the session open
+with `--idle-timeout 1h` on every command for it (a different value restarts
+its browser).
+
 ### Screenshots, PDF & video
 
 ```bash

@@ -482,12 +482,12 @@ describe('resolveSlackMentions', () => {
     it('normalizes a known bot ID inside inline code to the plain name (gate syntax)', () => {
       expect(
         resolveSlackMentions(
-          'reply `<@U-CODEX> ship 302 300 295` in the channel',
+          'reply `<@U-CODEX> ship 11 12 13` in the channel',
           'slack-example-labs',
           makeBots(),
           makeHumans(),
         ),
-      ).toBe('reply `@helper-codex ship 302 300 295` in the channel');
+      ).toBe('reply `@helper-codex ship 11 12 13` in the channel');
     });
 
     it('leaves unknown and human IDs inside inline code untouched', () => {
@@ -696,18 +696,18 @@ describe('resolveInboundSlackIds', () => {
       teamId: 'T-INBOUND',
     });
     registerSlackWorkspaceHumans('T-INBOUND', [
-      { userId: 'U-HUMAN1', username: 'alice.w', realName: 'Alice Woods', teamId: 'T-INBOUND' },
+      { userId: 'U-HUMAN1', username: 'alice.p', realName: 'Alice Placeholder', teamId: 'T-INBOUND' },
     ]);
     try {
-      expect(resolveInboundSlackIds('<@U-GATEBOT> hold 304 before <@U-HUMAN1> replies', 'slack-test-inbound')).toBe(
-        '@skipper hold 304 before @Alice Woods replies',
+      expect(resolveInboundSlackIds('<@U-GATEBOT> hold 7101 before <@U-HUMAN1> replies', 'slack-test-inbound')).toBe(
+        '@skipper hold 7101 before @Alice Placeholder replies',
       );
       // Label form and unknown id
       expect(resolveInboundSlackIds('<@U-GATEBOT|skipper> vs <@U-UNKNOWN9>', 'slack-test-inbound')).toBe(
         '@skipper vs <@U-UNKNOWN9>',
       );
       expect(resolveInboundSlackIds('@U-GATEBOT ship 100 before @U-HUMAN1 replies', 'slack-test-inbound')).toBe(
-        '@skipper ship 100 before @Alice Woods replies',
+        '@skipper ship 100 before @Alice Placeholder replies',
       );
       expect(resolveInboundSlackIds('@U-UNKNOWN9 ship 100', 'slack-test-inbound')).toBe('@U-UNKNOWN9 ship 100');
       expect(resolveInboundSlackIds('no mentions here', 'slack-test-inbound')).toBe('no mentions here');
@@ -815,7 +815,7 @@ describe('normalizeSlackOrderedListContinuations', () => {
 // discord.test.ts patched-adapter suite). The vendor `finalize()` rewrote
 // bare `@name` to `<@name>` across the WHOLE markdown string — code spans
 // included — so the documented gate syntax the agent correctly wrote as
-// `` `@skipper hold 281` `` reached Slack as `<@skipper>`, was resolved
+// `` `@skipper hold 7103` `` reached Slack as `<@skipper>`, was resolved
 // server-side to the raw `<@USERID>` form, and rendered as unreadable
 // literal text inside the code span. The patch scopes the rewrite to
 // non-code segments only.
@@ -830,11 +830,11 @@ describe('patched @chat-adapter/slack finalize (code spans stay literal)', async
   }
 
   it('keeps gate syntax inside inline code as plain @name', () => {
-    expect(payload('confirm here, or `@skipper hold 281`')).toBe('confirm here, or `@skipper hold 281`');
+    expect(payload('confirm here, or `@skipper hold 7103`')).toBe('confirm here, or `@skipper hold 7103`');
   });
 
   it('keeps fenced blocks untouched', () => {
-    expect(payload('```\n@skipper ship 297\n```')).toBe('```\n@skipper ship 297\n```');
+    expect(payload('```\n@skipper ship 7104\n```')).toBe('```\n@skipper ship 7104\n```');
   });
 
   it('still rewrites bare mentions in prose', () => {
@@ -930,7 +930,7 @@ describe('release digest incident regression', async () => {
     (adapter as unknown as { chat: unknown }).chat = { getState: () => state };
     const resolved = await (
       adapter as unknown as { resolveOutgoingMentions(text: string, threadId: string): Promise<string> }
-    ).resolveOutgoingMentions(transformed, 'slack:CTESTCHAN1:1785755345.439779');
+    ).resolveOutgoingMentions(transformed, 'slack:CTESTCHAN1:1700000000.100005');
     const payload = new SlackFormatConverter().toSlackPayload({ markdown: resolved });
 
     expect(payload).toEqual({
@@ -948,16 +948,16 @@ describe('release digest incident regression', async () => {
   });
 });
 
-// Slack fires app_mention for a literal `@name` inside backticks (observed
-// live: a sibling's report documenting the gate syntax `@skipper ship 356`
-// woke the gate bot, which replied "Nothing needs you" to its own docs).
+// Slack fires app_mention for a literal `@name` inside backticks, so a report
+// that documents the gate syntax (`@skipper ship <n>`) wakes the gate bot,
+// which then answers its own docs.
 // The refine hook demotes a platform mention whose only occurrence is
 // inside code regions.
 describe('slackMentionOutsideCode', () => {
   const identity = { userId: 'U-GATEBOT', username: 'gatebot', displayName: 'skipper', teamId: 'T-X' };
 
   it('demotes when the mention is only inside inline code', () => {
-    expect(slackMentionOutsideCode('ready for the gate. Reply `@skipper ship 356` to merge.', identity)).toBe(false);
+    expect(slackMentionOutsideCode('ready for the gate. Reply `@skipper ship 42` to merge.', identity)).toBe(false);
   });
 
   it('demotes when the mention is only inside a fenced block', () => {
@@ -1060,8 +1060,8 @@ describe('slackPermalink', () => {
   it('builds a Slack thread link from the routing thread id', () => {
     register('https://acme.slack.com/');
 
-    expect(slackPermalink(CHANNEL_TYPE, 'slack:C0AAA', 'slack:C0AAA:1786621514.008659')).toBe(
-      'https://acme.slack.com/archives/C0AAA/p1786621514008659?thread_ts=1786621514.008659&cid=C0AAA',
+    expect(slackPermalink(CHANNEL_TYPE, 'slack:C0AAA', 'slack:C0AAA:1700000000.100001')).toBe(
+      'https://acme.slack.com/archives/C0AAA/p1700000000100001?thread_ts=1700000000.100001&cid=C0AAA',
     );
   });
 
@@ -1072,38 +1072,38 @@ describe('slackPermalink', () => {
   it('names the thread in the query, not just the message in the path', () => {
     register('https://acme.slack.com/');
 
-    const url = new URL(slackPermalink(CHANNEL_TYPE, 'slack:C0AAA', 'slack:C0AAA:1786621514.008659')!);
-    expect(url.pathname).toBe('/archives/C0AAA/p1786621514008659');
-    expect(url.searchParams.get('thread_ts')).toBe('1786621514.008659');
+    const url = new URL(slackPermalink(CHANNEL_TYPE, 'slack:C0AAA', 'slack:C0AAA:1700000000.100001')!);
+    expect(url.pathname).toBe('/archives/C0AAA/p1700000000100001');
+    expect(url.searchParams.get('thread_ts')).toBe('1700000000.100001');
     expect(url.searchParams.get('cid')).toBe('C0AAA');
   });
 
   it('tolerates a workspace url with no trailing slash', () => {
     register('https://acme.slack.com');
 
-    expect(slackPermalink(CHANNEL_TYPE, 'slack:C0AAA', 'slack:C0AAA:1786621514.008659')).toBe(
-      'https://acme.slack.com/archives/C0AAA/p1786621514008659?thread_ts=1786621514.008659&cid=C0AAA',
+    expect(slackPermalink(CHANNEL_TYPE, 'slack:C0AAA', 'slack:C0AAA:1700000000.100001')).toBe(
+      'https://acme.slack.com/archives/C0AAA/p1700000000100001?thread_ts=1700000000.100001&cid=C0AAA',
     );
   });
 
   it('falls back to the platform id when the thread id is a bare ts', () => {
     register('https://acme.slack.com/');
 
-    expect(slackPermalink(CHANNEL_TYPE, 'slack:C0AAA', '1786621514.008659')).toBe(
-      'https://acme.slack.com/archives/C0AAA/p1786621514008659?thread_ts=1786621514.008659&cid=C0AAA',
+    expect(slackPermalink(CHANNEL_TYPE, 'slack:C0AAA', '1700000000.100001')).toBe(
+      'https://acme.slack.com/archives/C0AAA/p1700000000100001?thread_ts=1700000000.100001&cid=C0AAA',
     );
   });
 
   it('declines rather than guessing when the workspace url is unknown', () => {
     register(undefined);
 
-    expect(slackPermalink(CHANNEL_TYPE, 'slack:C0AAA', 'slack:C0AAA:1786621514.008659')).toBeNull();
+    expect(slackPermalink(CHANNEL_TYPE, 'slack:C0AAA', 'slack:C0AAA:1700000000.100001')).toBeNull();
   });
 
   it('declines for an unregistered channel type, a null thread, and a non-ts thread id', () => {
     register('https://acme.slack.com/');
 
-    expect(slackPermalink('slack-unregistered', 'slack:C0AAA', 'slack:C0AAA:1786621514.008659')).toBeNull();
+    expect(slackPermalink('slack-unregistered', 'slack:C0AAA', 'slack:C0AAA:1700000000.100001')).toBeNull();
     expect(slackPermalink(CHANNEL_TYPE, 'slack:C0AAA', null)).toBeNull();
     expect(slackPermalink(CHANNEL_TYPE, 'slack:C0AAA', 'slack:C0AAA:not-a-timestamp')).toBeNull();
   });
@@ -1147,29 +1147,29 @@ describe('slackMessagePermalink', () => {
     register('https://acme.slack.com/');
 
     const url = new URL(
-      slackMessagePermalink(CHANNEL_TYPE, 'slack:C0AAA', 'slack:C0AAA:1786621514.008659', '1786621599.000100')!,
+      slackMessagePermalink(CHANNEL_TYPE, 'slack:C0AAA', 'slack:C0AAA:1700000000.100001', '1700000085.000100')!,
     );
     expect(url.origin).toBe('https://acme.slack.com');
-    expect(url.pathname).toBe('/archives/C0AAA/p1786621599000100');
-    expect(url.searchParams.get('thread_ts')).toBe('1786621514.008659');
+    expect(url.pathname).toBe('/archives/C0AAA/p1700000085000100');
+    expect(url.searchParams.get('thread_ts')).toBe('1700000000.100001');
     expect(url.searchParams.get('cid')).toBe('C0AAA');
   });
 
   it('links a top-level message with no thread query', () => {
     register('https://acme.slack.com');
 
-    expect(slackMessagePermalink(CHANNEL_TYPE, 'slack:C0AAA', null, '1786621599.000100')).toBe(
-      'https://acme.slack.com/archives/C0AAA/p1786621599000100',
+    expect(slackMessagePermalink(CHANNEL_TYPE, 'slack:C0AAA', null, '1700000085.000100')).toBe(
+      'https://acme.slack.com/archives/C0AAA/p1700000085000100',
     );
   });
 
   it('declines rather than guessing', () => {
     register(undefined);
-    expect(slackMessagePermalink(CHANNEL_TYPE, 'slack:C0AAA', null, '1786621599.000100')).toBeNull();
+    expect(slackMessagePermalink(CHANNEL_TYPE, 'slack:C0AAA', null, '1700000085.000100')).toBeNull();
 
     register('https://acme.slack.com/');
-    expect(slackMessagePermalink('slack-unregistered', 'slack:C0AAA', null, '1786621599.000100')).toBeNull();
+    expect(slackMessagePermalink('slack-unregistered', 'slack:C0AAA', null, '1700000085.000100')).toBeNull();
     expect(slackMessagePermalink(CHANNEL_TYPE, 'slack:C0AAA', null, 'not-a-ts')).toBeNull();
-    expect(slackMessagePermalink(CHANNEL_TYPE, 'slack:C0AAA', 'slack:C0AAA:not-a-ts', '1786621599.000100')).toBeNull();
+    expect(slackMessagePermalink(CHANNEL_TYPE, 'slack:C0AAA', 'slack:C0AAA:not-a-ts', '1700000085.000100')).toBeNull();
   });
 });

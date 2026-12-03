@@ -4,8 +4,8 @@ import { humanizeOutboundContent, humanizeVerdictTokens } from './verdict-tokens
 
 describe('humanizeVerdictTokens', () => {
   it('rewrites the incident sentence', () => {
-    expect(humanizeVerdictTokens('**Verdict: do not ship — `NO_GO` on develop lineage `a276e08f`.**')).toBe(
-      '**Verdict: do not ship — No-go on develop lineage `a276e08f`.**',
+    expect(humanizeVerdictTokens('**Verdict: do not ship — `NO_GO` on develop lineage `0a1b2c3d`.**')).toBe(
+      '**Verdict: do not ship — No-go on develop lineage `0a1b2c3d`.**',
     );
   });
 

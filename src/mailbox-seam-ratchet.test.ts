@@ -225,17 +225,17 @@ describe('no raw session-DB access or passed session handle outside the mailbox 
   it('flags an inbound-keyed session doing an outbound-only read', () => {
     const bad = `
       async function readSessionProposal(agentGroupId: string, sessionId: string) {
-        return (await withExistingMailboxSession(agentGroupId, sessionId, (mailbox) => mailbox.readDoneProposal())) ?? null;
+        return (await withExistingMailboxSession(agentGroupId, sessionId, (mailbox) => mailbox.readTaskListInFlight())) ?? null;
       }`;
     const hits = findOutboundOnlySessions([{ file: 'fixture.ts', src: bad }], computeOpSides());
     expect(hits).toHaveLength(1);
-    expect(hits[0].ops).toEqual(['readDoneProposal']);
+    expect(hits[0].ops).toEqual(['readTaskListInFlight']);
   });
 
   it('does not flag a session that also touches inbound', () => {
     const fine = `
       await withExistingMailboxSession(a, b, (mailbox) => {
-        mailbox.readDoneProposal();
+        mailbox.readTaskListInFlight();
         return mailbox.inboundHasMessage('m-1');
       });`;
     expect(findOutboundOnlySessions([{ file: 'fixture.ts', src: fine }], computeOpSides())).toEqual([]);
@@ -258,7 +258,7 @@ describe('host outbound writes go through the stopped-container guard', () => {
     const writes = outboundWriteOps();
     expect(writes.has('writeOutboundDirect'), 'fork half: forkOps over writableOutbound').toBe(true);
     expect(writes.has('deleteOrphanProcessingClaims'), 'upstream half: wrapSqliteOutbound over writable()').toBe(true);
-    for (const read of ['readDoneProposal', 'readWorkContinuation', 'getDueMessages', 'getProcessingClaims']) {
+    for (const read of ['readTaskListInFlight', 'readWorkContinuation', 'getDueMessages', 'getProcessingClaims']) {
       expect(writes.has(read), `${read} is a read and must not be in the write set`).toBe(false);
     }
   });
@@ -524,7 +524,7 @@ describe('host outbound writes go through the stopped-container guard', () => {
       ' * two',
       ' */',
       'const x = 1;',
-      'await withExistingMailboxSession(a, b, (m) => m.readDoneProposal());',
+      'await withExistingMailboxSession(a, b, (m) => m.readTaskListInFlight());',
     ].join('\n');
     const hits = findOutboundOnlySessions([{ file: 'fixture.ts', src }], computeOpSides());
     expect(hits).toHaveLength(1);

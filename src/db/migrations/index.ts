@@ -97,6 +97,11 @@ import { migration096 } from './096-mobile-send-keys.js';
 import { migration097 } from './097-discord-relay-posts.js';
 import { migration098 } from './098-workgroup-approvals-channel.js';
 import { migration099 } from './099-choice-receipt-answered-from.js';
+import { migration100 } from './100-dispatch-context-sessions.js';
+import { migration101 } from './101-thread-title-sent-strict.js';
+import { migration102 } from './102-local-agent-channels.js';
+import { migration103 } from './103-local-agent-bindings.js';
+import { migration104 } from './104-container-config-owner-only.js';
 import { migration014 as containerConfigs } from './014-container-configs.js';
 import { migration015 as cliScope } from './015-cli-scope.js';
 // Upstream's 016: an idempotent messaging_groups recreate that backfills instance = channel_type.
@@ -234,6 +239,11 @@ export const migrations: Migration[] = [
   migration097,
   migration098,
   migration099,
+  migration100,
+  migration101,
+  migration102,
+  migration103,
+  migration104,
   // Last on purpose: normalizes naive timestamps left by everything above (016's recreate copies created_at as-is).
   migration053,
 ];

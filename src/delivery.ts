@@ -70,8 +70,8 @@ import {
 import { flagNeedsInput, getTaskByChildSession } from './modules/orchestrator-dispatch/db/tasks.js';
 import { appendRunLog } from './modules/scheduling/run-log.js';
 import { isGateRow, orderGateRowsBySeq, recordGateRow } from './modules/scheduling/gate-row.js';
-import { emitDashboardEvent, emitSessionEvent } from './dashboard/api/events.js';
-import type { OutboundFile } from './channels/adapter.js';
+import type { OutboundFile, ThreadHide } from './channels/adapter.js';
+import { parseTaskContent } from './modules/scheduling/task-content.js';
 import { isChannelVariant, type PendingApproval, type Session } from './types.js';
 import { attachSourcesFooter, sourcesFooterContext } from './sources-footer.js';
 
@@ -591,6 +591,8 @@ export interface ChannelDeliveryAdapter {
     instance?: string,
     /** See `OutboundMessage.workstreamThread`. */
     workstreamThread?: boolean,
+    /** See `OutboundMessage.threadHide`. */
+    threadHide?: ThreadHide,
   ): Promise<string | undefined>;
   setTyping?(
     channelType: string,
@@ -598,6 +600,14 @@ export interface ChannelDeliveryAdapter {
     threadId: string | null,
     instance?: string,
     status?: string,
+    worker?: string,
+  ): Promise<void>;
+  clearTyping?(
+    channelType: string,
+    platformId: string,
+    threadId: string | null,
+    instance?: string,
+    worker?: string,
   ): Promise<void>;
   deleteMessage?(
     channelType: string,
@@ -915,8 +925,7 @@ async function drainSession(session: Session): Promise<DrainOutcome> {
         sentAwaitingAck.delete(ackKey);
         if (answer && !result.recordOnly) heldListPosts.clear();
         deliveredNow.add(msg.id);
-        // Mirror into the central row for the inbox board; only operator-visible platform sends count, or dormant
-        // sessions never reach the stale lane.
+        // Mirror into the central row; only platform sends count.
         if (!result.recordOnly && msg.kind !== 'system' && msg.channel_type !== 'agent') {
           const tag = outboundKindTag(msg);
           try {
@@ -927,12 +936,6 @@ async function drainSession(session: Session): Promise<DrainOutcome> {
               err: err instanceof Error ? err.message : String(err),
             });
           }
-          emitSessionEvent({
-            session_id: session.id,
-            agent_group_id: session.agent_group_id,
-            kind: 'outbound',
-            outbound_kind: tag,
-          });
         }
       }
       await clearAttemptRow(msg.id);
@@ -1065,13 +1068,15 @@ export async function runSweepDeliveryCycle(nowMs: number = Date.now()): Promise
 interface TaskSeriesRoute {
   /** `--thread-anchor false`: one new thread per item, so no rolling anchor. */
   anchorExempt: boolean;
-  /** The series' routing stamp; a thread here is where the series was started, e.g. by `ncl threads open`. */
+  /** The series' routing stamp; a thread here is where the series was started, e.g. by an Observatory steer. */
   stamp: RoutedTaskRow | null;
+  /** `--thread-hide`: how long a thread the series' posts open stays visible. */
+  threadHide: ThreadHide | null;
 }
 
 const taskSeriesRouteCache = new Map<string, { route: TaskSeriesRoute; at: number }>();
 const TASK_SERIES_ROUTE_CACHE_TTL_MS = 5 * 60 * 1000;
-const NO_TASK_SERIES_ROUTE: TaskSeriesRoute = { anchorExempt: false, stamp: null };
+const NO_TASK_SERIES_ROUTE: TaskSeriesRoute = { anchorExempt: false, stamp: null, threadHide: null };
 
 async function readTaskSeriesRoute(session: Session): Promise<TaskSeriesRoute> {
   const prefix = `${TASKS_SYSTEM_THREAD_ID}:`;
@@ -1087,10 +1092,11 @@ async function readTaskSeriesRoute(session: Session): Promise<TaskSeriesRoute> {
       routed: mailbox.getLatestRoutedTaskRow(seriesId),
     }));
     if (read) {
+      const content = read.content !== null ? parseTaskContent(read.content) : null;
       route = {
-        anchorExempt:
-          read.content !== null && (JSON.parse(read.content) as { threadAnchor?: unknown }).threadAnchor === false,
+        anchorExempt: content?.threadAnchor === false,
         stamp: read.routed,
+        threadHide: content?.threadHide ?? null,
       };
     }
   } catch {
@@ -1115,6 +1121,37 @@ async function isRecurringSeries(session: Session): Promise<boolean> {
   }
 }
 
+/** A thread session's own thread names no series, so a dispatch event's run summary takes the one its task row names. */
+async function answeredDispatchSeries(session: Session, inReplyTo: string | null | undefined): Promise<string | null> {
+  if (!inReplyTo) return null;
+  const seriesId = await withExistingMailboxSession(
+    session.agent_group_id,
+    session.id,
+    (mailbox) => mailbox.getCliTaskRow(inReplyTo)?.series_id ?? null,
+  );
+  return seriesId && isDispatchSeries(seriesId) ? seriesId : null;
+}
+
+/** A Codex guard hook that failed inside a container records a work_log row; the host's WARN is where it is seen. */
+function warnOnHookFailure(content: string, session: Session): void {
+  let failure: unknown;
+  try {
+    failure = (JSON.parse(content) as { hookFailure?: unknown }).hookFailure;
+  } catch {
+    return;
+  }
+  if (!failure || typeof failure !== 'object' || Array.isArray(failure)) return;
+  const { stage, detail, tool, decision } = failure as Record<string, unknown>;
+  log.warn('Codex guard hook failed', {
+    agentGroupId: session.agent_group_id,
+    sessionId: session.id,
+    stage: typeof stage === 'string' ? stage : 'unknown',
+    detail: typeof detail === 'string' ? detail : 'unknown',
+    ...(typeof tool === 'string' && { tool }),
+    ...(typeof decision === 'string' && { decision }),
+  });
+}
+
 async function deliverMessage(
   msg: {
     id: string;
@@ -1132,7 +1169,10 @@ async function deliverMessage(
   recordOnly?: true;
   taskListRoute?: string;
 }> {
-  if (msg.kind === 'work_log') return { recordOnly: true };
+  if (msg.kind === 'work_log') {
+    warnOnHookFailure(msg.content, session);
+    return { recordOnly: true };
+  }
   if (await recordGateRow(msg, session)) return { recordOnly: true };
   assertChannelRoutingConsistency({ channelType: msg.channel_type, platformId: msg.platform_id });
 
@@ -1189,7 +1229,7 @@ async function deliverMessage(
     }
   }
 
-  // An `ask_question` from a spawn child lights the dashboard's Needs You lane like `spawn_request_steer`.
+  // An `ask_question` from a spawn child flags its task as needing input, like `spawn_request_steer`.
   if (msg.kind === 'chat-sdk' && content && typeof content === 'object') {
     const c = content as Record<string, unknown>;
     if (c.type === 'ask_question') {
@@ -1199,13 +1239,7 @@ async function deliverMessage(
         const questionText = typeof c.question === 'string' ? c.question : null;
         const summary = title ?? questionText ?? null;
         try {
-          if (await flagNeedsInput(task.task_id, summary ? summary.slice(0, 500) : null)) {
-            emitDashboardEvent('task_event', {
-              task_id: task.task_id,
-              kind: 'needs_input',
-              agent_group_id: task.parent_agent_group_id,
-            });
-          }
+          await flagNeedsInput(task.task_id, summary ? summary.slice(0, 500) : null);
         } catch (err) {
           log.warn('delivery: ask_question → flagNeedsInput failed', {
             taskId: task.task_id,
@@ -1235,8 +1269,11 @@ async function deliverMessage(
   if (msg.kind === 'task_log') {
     // `taskSeriesId`, not a raw slice (a legacy `system:tasks` yields an EMPTY id that would reach the run-outcome
     // ledger). A session naming no series has nothing to append or record: drop the row.
-    const series = taskSeriesId(session.thread_id);
-    if (session.messaging_group_id === null && series !== null) {
+    const series =
+      session.messaging_group_id === null
+        ? taskSeriesId(session.thread_id)
+        : await answeredDispatchSeries(session, msg.in_reply_to);
+    if (series !== null) {
       const text = typeof content.text === 'string' ? content.text : '';
       try {
         await appendRunLog(session.agent_group_id, series, text);
@@ -1654,6 +1691,7 @@ async function deliverMessage(
   // so the key alone does not say which it is.
   const isHandoff = content.reporting?.version === 1 && content.reporting.purpose === 'handoff';
   const workstreamThread = keyedEligible && (isHandoff || isDispatchSeries(taskSeriesId(session.thread_id)));
+  const threadHide = taskSeriesRoute.threadHide ?? undefined;
 
   const taskAnchorEligible =
     !isRoutineOutcome && !keyedEligible && isTaskSessionPost && baseThreadId === null && !taskSeriesRoute.anchorExempt;
@@ -1813,6 +1851,7 @@ async function deliverMessage(
       files,
       deliverInstance,
       workstreamThread,
+      threadHide,
     );
   } catch (err) {
     if (outcomeClaim) {
@@ -1857,6 +1896,7 @@ async function deliverMessage(
       files,
       deliverInstance,
       workstreamThread,
+      threadHide,
     );
   }
 

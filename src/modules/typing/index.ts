@@ -52,6 +52,14 @@ interface TypingAdapter {
     threadId: string | null,
     instance?: string,
     status?: string,
+    worker?: string,
+  ): Promise<void>;
+  clearTyping?(
+    channelType: string,
+    platformId: string,
+    threadId: string | null,
+    instance?: string,
+    worker?: string,
   ): Promise<void>;
 }
 
@@ -87,12 +95,22 @@ async function triggerTyping(
   threadId: string | null,
   instance?: string,
   status?: string,
+  worker?: string,
 ): Promise<void> {
   try {
-    await adapter?.setTyping?.(channelType, platformId, threadId, instance, status);
+    await adapter?.setTyping?.(channelType, platformId, threadId, instance, status, worker);
   } catch {
     // Typing is best-effort — don't let it fail delivery or routing.
   }
+}
+
+function endTyping(
+  sessionId: string,
+  target: Pick<TypingTarget, 'channelType' | 'platformId' | 'threadId' | 'instance'>,
+): void {
+  adapter
+    ?.clearTyping?.(target.channelType, target.platformId, target.threadId, target.instance, sessionId)
+    .catch(() => {});
 }
 
 function isHeartbeatFresh(agentGroupId: string, sessionId: string): boolean {
@@ -120,9 +138,15 @@ export function startTypingRefresh(
     // the container-wake latency budget. Also clear any lingering
     // post-delivery pause: a new inbound means the user expects
     // typing to show immediately.
-    triggerTyping(channelType, platformId, threadId, instance, statusFor(sessionId)).catch(() => {});
+    triggerTyping(channelType, platformId, threadId, instance, statusFor(sessionId), sessionId).catch(() => {});
     existing.startedAt = Date.now();
     existing.pausedUntil = 0;
+    const moved =
+      existing.channelType !== channelType ||
+      existing.platformId !== platformId ||
+      existing.threadId !== threadId ||
+      existing.instance !== instance;
+    if (moved) endTyping(sessionId, existing);
     // Keep the stored entry self-consistent: a re-trigger can arrive from
     // a different chat address (agent-shared sessions span messaging
     // groups, possibly on different platforms/instances), so the address
@@ -137,7 +161,7 @@ export function startTypingRefresh(
   }
 
   // Immediate tick + periodic refresh.
-  triggerTyping(channelType, platformId, threadId, instance, statusFor(sessionId)).catch(() => {});
+  triggerTyping(channelType, platformId, threadId, instance, statusFor(sessionId), sessionId).catch(() => {});
   const startedAt = Date.now();
   const interval = setInterval(() => {
     const entry = typingRefreshers.get(sessionId);
@@ -150,9 +174,14 @@ export function startTypingRefresh(
 
     const withinGrace = Date.now() - entry.startedAt < TYPING_GRACE_MS;
     if (withinGrace || isHeartbeatFresh(entry.agentGroupId, sessionId)) {
-      triggerTyping(entry.channelType, entry.platformId, entry.threadId, entry.instance, statusFor(sessionId)).catch(
-        () => {},
-      );
+      triggerTyping(
+        entry.channelType,
+        entry.platformId,
+        entry.threadId,
+        entry.instance,
+        statusFor(sessionId),
+        sessionId,
+      ).catch(() => {});
       return;
     }
 
@@ -160,6 +189,7 @@ export function startTypingRefresh(
     clearInterval(entry.interval);
     typingRefreshers.delete(sessionId);
     setTypingStatusText(sessionId, null);
+    endTyping(sessionId, entry);
   }, TYPING_REFRESH_MS);
   // unref so a stale refresher can't hold the event loop alive.
   interval.unref();
@@ -193,4 +223,5 @@ export function stopTypingRefresh(sessionId: string): void {
   if (!entry) return;
   clearInterval(entry.interval);
   typingRefreshers.delete(sessionId);
+  endTyping(sessionId, entry);
 }

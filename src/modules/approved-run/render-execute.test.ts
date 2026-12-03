@@ -206,4 +206,139 @@ describe('executeRenderRun', () => {
     const [run] = interruptedRuns(root);
     expect(run).toMatchObject({ ran: 0, open: 1, meta: { runId: 'ag-1--req-1', steps: 1, kind: 'render' } });
   });
+
+  describe('a batch', () => {
+    const job = (n: number): RenderRequest => ({
+      method: 'POST',
+      path: `/v1/services/srv-aaaaaaaaaaaaaaaaaaaa/jobs`,
+      body: { startCommand: `run part ${n}` },
+    });
+    const BATCH = classifyRenderRequest(TARGET, { calls: [job(1), REQUEST, job(2)] });
+
+    function answers(...list: Array<RenderApiResponse | Error>): () => RenderApiResponse | Error {
+      return () => list.shift() ?? new Error('no more answers');
+    }
+
+    it('sends every call once, in order, and reports each', async () => {
+      const result = await executeRenderRun(
+        TARGET,
+        BATCH,
+        meta(),
+        deps(
+          answers(
+            { status: 201, body: { id: 'job-1' } },
+            { status: 200, body: {} },
+            { status: 201, body: { id: 'job-2' } },
+          ),
+        ),
+        root,
+      );
+      expect(writes).toEqual([`POST ${job(1).path}`, `PUT ${REQUEST.path}`, `POST ${job(2).path}`]);
+      expect(result).toEqual({
+        kind: 'batch',
+        total: 3,
+        results: [
+          { kind: 'ok', status: 201, body: { id: 'job-1' } },
+          { kind: 'ok', status: 200, body: {} },
+          { kind: 'ok', status: 201, body: { id: 'job-2' } },
+        ],
+      });
+      expect(settled).toEqual([result]);
+    });
+
+    it.each([
+      ['a refused call', { status: 422, body: {} }, 'failed'],
+      ['a lost answer', new Error('socket hang up'), 'unknown'],
+      ["Render's own 5xx", { status: 503, body: {} }, 'unknown'],
+    ])('stops at %s and sends nothing after it', async (_name, second, kind) => {
+      const result = await executeRenderRun(
+        TARGET,
+        BATCH,
+        meta(),
+        deps(answers({ status: 201, body: {} }, second, { status: 201, body: {} })),
+        root,
+      );
+      expect(writes).toHaveLength(2);
+      expect(result).toMatchObject({ kind: 'batch', total: 3, results: [{ kind: 'ok' }, { kind }] });
+    });
+
+    it('sends nothing at all when the identity check fails', async () => {
+      const result = await executeRenderRun(
+        TARGET,
+        BATCH,
+        meta(),
+        deps(() => ({ status: 200, body: {} }), { user: 'usr-bbbbbbbbbbbbbbbbbbbb' }),
+        root,
+      );
+      expect(result.kind).toBe('refused');
+      expect(writes).toEqual([]);
+    });
+
+    it('stores each env value Render echoes masked by its own call', async () => {
+      await executeRenderRun(
+        TARGET,
+        BATCH,
+        meta(),
+        deps(
+          answers(
+            { status: 201, body: {} },
+            { status: 200, body: { key: 'FEATURE_X', value: 'on' } },
+            { status: 201, body: {} },
+          ),
+        ),
+        root,
+      );
+      const stored = JSON.parse(fs.readFileSync(path.join(root, 'ag-1--req-1', 'finished.json'), 'utf8')) as {
+        results: Array<{ body: unknown }>;
+      };
+      expect(stored.results[1].body).toEqual({ key: 'FEATURE_X', value: maskValue('on', KEY) });
+    });
+
+    it('leaves a record the next boot reads as calls done, the one in flight, and the total', async () => {
+      await executeRenderRun(
+        TARGET,
+        BATCH,
+        meta(),
+        deps(answers({ status: 201, body: {} }, new Error('host killed'))),
+        root,
+      );
+      fs.rmSync(path.join(root, 'ag-1--req-1', 'finished.json'));
+      const [run] = interruptedRuns(root);
+      expect(run).toMatchObject({ ran: 1, open: 2, meta: { steps: 3, kind: 'render' } });
+    });
+
+    it.each([
+      ['a batch of one call', { calls: [job(1)] }, { batch: true }],
+      ['a bare request', job(1), {}],
+    ])('records whether %s was proposed as a batch, for the next boot to word', async (_name, raw, extra) => {
+      await executeRenderRun(
+        TARGET,
+        classifyRenderRequest(TARGET, raw),
+        meta(),
+        deps(() => new Error('host killed')),
+        root,
+      );
+      fs.rmSync(path.join(root, 'ag-1--req-1', 'finished.json'));
+      const [run] = interruptedRuns(root);
+      expect(run.meta).toEqual({ ...meta(), decidedAt: run.meta.decidedAt, kind: 'render', steps: 1, ...extra });
+    });
+
+    it("records each call's outcome and the job a call started, for the next boot to report", async () => {
+      await executeRenderRun(
+        TARGET,
+        BATCH,
+        meta(),
+        deps(answers({ status: 201, body: { id: 'job-1' } }, { status: 422, body: {} })),
+        root,
+      );
+      fs.rmSync(path.join(root, 'ag-1--req-1', 'finished.json'));
+      const [run] = interruptedRuns(root);
+      expect(run.records).toEqual(
+        new Map([
+          [1, { status: 'ok', http: 201, jobId: 'job-1' }],
+          [2, { status: 'failed', http: 422 }],
+        ]),
+      );
+    });
+  });
 });

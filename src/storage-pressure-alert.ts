@@ -1,11 +1,17 @@
+import { TIMEZONE } from './config.js';
 import { log } from './log.js';
 import { notifyOperators } from './operator-alert.js';
-import type { StorageReport } from './storage-manager.js';
+import type { SessionReclaimReport, StorageReport } from './storage-manager.js';
+import { formatLocalTime } from './timezone.js';
 
 const ALERT_REPEAT_MS = 6 * 60 * 60 * 1000;
+const RECLAIM_STALL_ALERT_MS = 24 * 60 * 60 * 1000;
 
 let pressureEpisodeActive = false;
 let lastAlertMs = 0;
+let reclaimStallEpisodeActive = false;
+let reclaimStallEpisodeLastArchivedMs = -Infinity;
+let reclaimBacklogFirstSeenMs: number | null = null;
 
 function formatBytes(bytes: number): string {
   if (bytes < 1024) return `${bytes} B`;
@@ -42,7 +48,59 @@ function alertText(report: StorageReport): string {
   ].join('\n');
 }
 
+function isoMs(value: string | null): number | null {
+  if (value === null) return null;
+  const ms = Date.parse(value);
+  return Number.isFinite(ms) ? ms : null;
+}
+
+/**
+ * Since when the reclaimer has had a backlog and archived nothing. Both anchors are
+ * durable (the journal's newest line, the oldest candidate's eligibility instant), so a host restart does not reset
+ * the clock; only an overflow-only backlog, whose eligibility instant is unknown, falls back to the first sighting.
+ */
+function reclaimStalledSinceMs(reclaim: SessionReclaimReport, now: number): number {
+  reclaimBacklogFirstSeenMs ??= now;
+  const backlogSinceMs = Math.min(reclaimBacklogFirstSeenMs, isoMs(reclaim.oldestEligibleSince) ?? Infinity);
+  return Math.max(backlogSinceMs, isoMs(reclaim.lastArchivedAt) ?? -Infinity);
+}
+
+function reclaimStallText(reclaim: SessionReclaimReport, stalledMs: number): string {
+  const skips = Object.entries(reclaim.skipped)
+    .filter(([, count]) => count > 0)
+    .map(([reason, count]) => `${reason} ${count}`)
+    .join(', ');
+  return [
+    `Session reclaim has archived nothing for ${Math.floor(stalledMs / 3_600_000)}h while ${reclaim.eligible} sessions are eligible, so idle session storage keeps growing.`,
+    `Last archive: ${reclaim.lastArchivedAt ? formatLocalTime(reclaim.lastArchivedAt, TIMEZONE) : 'never'}.`,
+    `Last pass: selected ${reclaim.selected}, failed ${reclaim.failed}, skipped ${skips || 'none'}.`,
+  ].join('\n');
+}
+
+async function handleSessionReclaimStall(report: StorageReport, now: number): Promise<void> {
+  const reclaim = report.sessionReclaim;
+  // A pass that scanned nothing is evidence of neither progress nor a stall.
+  if (!reclaim) return;
+  // An archive by a pass this handler never saw (a forced cleanup) still shows up as a newer journal line.
+  const lastArchivedMs = isoMs(reclaim.lastArchivedAt) ?? -Infinity;
+  const archivedSinceAlert = reclaimStallEpisodeActive && lastArchivedMs > reclaimStallEpisodeLastArchivedMs;
+  if (reclaim.eligible === 0 || reclaim.archived > 0 || archivedSinceAlert) {
+    reclaimStallEpisodeActive = false;
+    if (reclaim.eligible === 0) reclaimBacklogFirstSeenMs = null;
+    return;
+  }
+  const stalledSinceMs = reclaimStalledSinceMs(reclaim, now);
+  if (reclaimStallEpisodeActive || now - stalledSinceMs < RECLAIM_STALL_ALERT_MS) return;
+  reclaimStallEpisodeActive = true;
+  reclaimStallEpisodeLastArchivedMs = lastArchivedMs;
+  log.warn('storage-manager: session reclaim stalled', { sessionReclaim: reclaim, stalledSinceMs });
+  if (!(await notifyOperators(reclaimStallText(reclaim, now - stalledSinceMs), { source: 'storage-manager' }))) {
+    reclaimStallEpisodeActive = false;
+  }
+}
+
 export async function handleStoragePressureAlert(report: StorageReport, now = Date.now()): Promise<void> {
+  await handleSessionReclaimStall(report, now);
   const usagePct = (report.filesystem.after ?? report.filesystem.before)?.usagePct;
   if (usagePct === undefined || usagePct < report.policy.admissionRefusePct) {
     pressureEpisodeActive = false;
@@ -64,4 +122,7 @@ export async function handleStoragePressureAlert(report: StorageReport, now = Da
 export function _resetStoragePressureAlertForTesting(): void {
   pressureEpisodeActive = false;
   lastAlertMs = 0;
+  reclaimStallEpisodeActive = false;
+  reclaimStallEpisodeLastArchivedMs = -Infinity;
+  reclaimBacklogFirstSeenMs = null;
 }

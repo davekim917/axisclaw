@@ -13,3 +13,8 @@ export function getCentralDb(): Database | null {
     return null;
   }
 }
+
+/** Test seam: install or clear a mock/in-memory central DB handle without touching `/workspace/central.db`. */
+export function _setCentralDbForTest(db: Database | null): void {
+  _central = db;
+}

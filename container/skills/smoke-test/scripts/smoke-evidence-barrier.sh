@@ -83,13 +83,13 @@ MISSING=()
 INVALID=()
 INVALID_REASONS=()
 
-# Generation binds a marker to the CURRENT dispatch of its lane — added
-# 2026-08-24 after PR #1188's run bit this three times: a re-dispatched lane's
-# OLD terminal marker still satisfied this barrier (it was still sourceSha-
+# Generation binds a marker to the CURRENT dispatch of its
+# lane. Without it a re-dispatched lane's OLD terminal marker
+# still satisfied this barrier (it was still sourceSha-
 # correct and still terminal), so the barrier reported ready while a live
-# worker was mid-flight, caught only by hand each time. The SAME hole let a
+# worker was mid-flight, caught only by hand. The SAME hole let a
 # contract re-scaffold silently pass too: lane B2 was repurposed from
-# "permission crossings" to "publish/exports" under the same sourceSha, and
+# "seed labels" to "bed labels" under the same sourceSha, and
 # the OLD B2 marker (written against the old meaning) still validated because
 # nothing here has ever read what a lane id currently MEANS.
 #
@@ -533,7 +533,7 @@ done < <(jq -r '.requiredLaneMarkers[]' "$CONTRACT")
 # this, the only enforcement point was the campaign controller's verdict
 # (validate_synthesis, GO branch only), reached after every lane had run: two
 # campaigns synthesised GO and published BLOCKED on "pair identity not ok
-# (last check: none)" alone (pr2088 never ran `start`, pr2045 ran
+# (last check: none)" alone (one never ran `start`, one ran
 # `start` and never `check`), while this barrier reported ready with the file
 # absent. Here it is refused where the owner can still act on it, and through
 # the channel the controller already publishes and re-offers on

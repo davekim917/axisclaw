@@ -49,6 +49,7 @@ async function captureError(promise: Promise<unknown>): Promise<SlackApiError> {
 
 afterEach(() => {
   vi.unstubAllGlobals();
+  vi.unstubAllEnvs();
 });
 
 describe('slackCall request shaping', () => {
@@ -114,6 +115,40 @@ describe('slackCall error shaping', () => {
     expect(err.step).toBe('origin-auth');
     expect(err.message).toBe('slack auth.test failed: The operation was aborted due to timeout');
     expect(err.message).not.toContain(TOKEN);
+  });
+
+  it.each([
+    ['a second line', 'xoxb-FAKE-first-line\nFAKEsecondline'],
+    ['a Windows line ending', 'xoxb-FAKE-first-line\r\nFAKEsecondline'],
+    ['a space', 'xoxb-FAKE-first-line FAKEsecondline'],
+    ['a non-ASCII character', 'xoxb-FAKE-first-lineé-FAKEsecondline'],
+  ])('refuses a token holding %s before real fetch can quote it', async (_name, token) => {
+    vi.stubEnv('SLACK_API_URL', 'http://127.0.0.1:9/');
+    const err = await captureError(slackCall(token, 'chat.postMessage', {}, 's'));
+
+    expect(err.step).toBe('s');
+    expect(err.message).toBe('slack chat.postMessage failed: the bot token is not one line of printable characters');
+  });
+
+  it.each([
+    ['whole', `rejected "Bearer ${TOKEN}"`],
+    ['the middle of it', 'rejected ...cret-test-tok...'],
+  ])('never repeats a token the network error quotes %s', async (_name, message) => {
+    mockFetch(async () => {
+      throw new TypeError(message);
+    });
+
+    const err = await captureError(slackCall(TOKEN, 'auth.test', {}, 's'));
+
+    expect(err.message).toBe('slack auth.test failed: [REDACTED]');
+  });
+
+  it('never repeats a token Slack itself echoes', async () => {
+    mockFetch(async () => jsonResponse({ ok: false, error: `invalid token ${TOKEN}` }));
+
+    const err = await captureError(slackCall(TOKEN, 'auth.test', {}, 's'));
+
+    expect(err.message).toBe('slack auth.test failed: [REDACTED]');
   });
 
   it('reports non-JSON bodies as HTTP <status>, non-JSON body', async () => {

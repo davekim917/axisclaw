@@ -32,6 +32,7 @@ import './escalate.js';
 import './approved-run.js';
 import './post-as-owner.js';
 import './task-list.js';
+import { registerSaveGeneratedImageTool } from './save-generated-image.js';
 import { startMcpServer, mountSpawnTools } from './server.js';
 
 function log(msg: string): void {
@@ -41,6 +42,7 @@ function log(msg: string): void {
 // This child process doesn't share the runner's config cache, and tool handlers call getConfig(): load it first.
 loadConfig();
 registerProviderSpecificSelfModTools();
+registerSaveGeneratedImageTool();
 
 // Starts its own mailbox (shares nothing with the runner); no stop(): startMcpServer resolves before serving ends.
 async function main(): Promise<void> {

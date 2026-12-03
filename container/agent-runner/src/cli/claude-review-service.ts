@@ -37,6 +37,7 @@ export interface ClaudeReviewServiceOptions {
 
 function childEnv(snapshot: NodeJS.ProcessEnv, slot: CredentialSlot | undefined): NodeJS.ProcessEnv {
   const env = { ...snapshot };
+  env.CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC ??= '1';
   if (!slot) return env;
   for (const name of Object.keys(env)) {
     if (ANTHROPIC_KEY_RE.test(name) || OAUTH_KEY_RE.test(name)) delete env[name];

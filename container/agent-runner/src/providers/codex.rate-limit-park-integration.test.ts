@@ -98,6 +98,11 @@ const lines = readline.createInterface({ input: process.stdin });
 lines.on('line', (line) => {
   const request = JSON.parse(line);
   log({ method: request.method, params: request.params });
+  // A resume without a pinned speed tier reads the configured tier first; an unset tier resumes at null.
+  if (request.method === 'config/read') {
+    send({ id: request.id, result: { config: {} } });
+    return;
+  }
   if (request.method === 'initialize') {
     const silent = (process.env.FAKE_CODEX_SILENT_INIT_INSTANCES ?? '').split(',').map(Number);
     if (silent.includes(instance)) return;
@@ -361,7 +366,7 @@ describe('Codex rate-limit read → park through gen()', () => {
       events.some((e) => e.type === 'progress' && String(e.message).includes('Codex OAuth rotating (quota)')),
     ).toBe(true);
     expect(events.filter((e) => e.type === 'codex_account_exhausted')).toEqual([
-      { type: 'codex_account_exhausted', home: path.join(tmpDir, 'codex-home'), resetAt: RESET_ISO },
+      { type: 'codex_account_exhausted', home: path.join(tmpDir, 'codex-home'), resetAt: RESET_ISO, loginId: null },
     ]);
     // Instance 1 was parked before any turn; instance 2 ran the one turn.
     const starts = requests.filter((r) => r.method === 'turn/start');
@@ -402,7 +407,7 @@ describe('Codex rate-limit read → park through gen()', () => {
     });
     expect(spawned).toBe(2);
     expect(events.filter((e) => e.type === 'codex_account_exhausted')).toEqual([
-      { type: 'codex_account_exhausted', home: fallbackHome, resetAt: RESET_ISO },
+      { type: 'codex_account_exhausted', home: fallbackHome, resetAt: RESET_ISO, loginId: null },
     ]);
     expect(requests.filter((r) => r.method === 'turn/start').map((r) => r.instance)).toEqual([2]);
     expect(events.filter((e) => e.type === 'result')).toHaveLength(1);

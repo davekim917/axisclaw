@@ -12,13 +12,13 @@ mkdir -p "$ROOT/workgroup/claims" "$ROOT/bin"
 export CLAIMS_DIR="$ROOT/workgroup/claims"
 export PATH="$ROOT/bin:$PATH"
 export NANOCLAW_ASSISTANT_NAME=ava
-export NANOCLAW_THREAD_ID=slack:C0AAA:1786621514.008659
+export NANOCLAW_THREAD_ID=slack:C0AAA:1700000000.000200
 
 # gh stub — PR number decides the state, so both branches are exercised.
 cat > "$ROOT/bin/gh" <<'STUB'
 #!/usr/bin/env bash
 case "$3" in
-  733) echo MERGED ;;
+  42) echo MERGED ;;
   *)   echo OPEN ;;
 esac
 STUB
@@ -27,59 +27,68 @@ chmod +x "$ROOT/bin/gh" "$CLAIM"
 fail() { echo "FAIL: $*" >&2; exit 1; }
 
 # 1. Unclaimed reads free.
-bash "$CLAIM" check acme-pr-733 | grep -q '^unclaimed' || fail "fresh slug not unclaimed"
+bash "$CLAIM" check acme-pr-42 | grep -q '^unclaimed' || fail "fresh slug not unclaimed"
 
 # 2. Taking records every field, including thread_id from the environment.
-bash "$CLAIM" take acme-pr-733 4 publish-gate seam >/dev/null
+bash "$CLAIM" take acme-pr-42 4 widget-intake seam >/dev/null
 jq -e '
   .owner == "ava" and .ttl_hours == 4 and
-  .thread_id == "slack:C0AAA:1786621514.008659" and
-  .note == "publish-gate seam" and (.claimed_at | endswith("Z"))
-' "$CLAIMS_DIR/acme-pr-733.json" >/dev/null || fail "claim fields wrong"
+  .thread_id == "slack:C0AAA:1700000000.000200" and
+  .note == "widget-intake seam" and (.claimed_at | endswith("Z"))
+' "$CLAIMS_DIR/acme-pr-42.json" >/dev/null || fail "claim fields wrong"
 
 # 3. Your own live claim reads YOURS, not LIVE — you are not blocked by yourself.
-bash "$CLAIM" check acme-pr-733 | grep -q '^YOURS' || fail "own claim not YOURS"
+bash "$CLAIM" check acme-pr-42 | grep -q '^YOURS' || fail "own claim not YOURS"
 
 # 3b. Your name on a claim from another thread is another session of yours, not
 #     you: check reads LIVE and take refuses, exactly as for a sibling.
 OTHER_THREAD=slack:C0BBB:1786700000.000100
-out="$(NANOCLAW_THREAD_ID=$OTHER_THREAD bash "$CLAIM" check acme-pr-733 2>&1)" && fail "own name, other thread checked free"
+out="$(NANOCLAW_THREAD_ID=$OTHER_THREAD bash "$CLAIM" check acme-pr-42 2>&1)" && fail "own name, other thread checked free"
 grep -q '^LIVE — held by ava (another session of yours' <<<"$out" || fail "own name, other thread not LIVE: $out"
-NANOCLAW_THREAD_ID=$OTHER_THREAD bash "$CLAIM" take acme-pr-733 4 duplicate build >/dev/null 2>&1 \
+NANOCLAW_THREAD_ID=$OTHER_THREAD bash "$CLAIM" take acme-pr-42 4 duplicate build >/dev/null 2>&1 \
   && fail "took another session's live claim"
-[ "$(jq -r .note "$CLAIMS_DIR/acme-pr-733.json")" = "publish-gate seam" ] || fail "refused take still wrote"
+[ "$(jq -r .note "$CLAIMS_DIR/acme-pr-42.json")" = "widget-intake seam" ] || fail "refused take still wrote"
 
 # 3c. Nor may that other session re-point the claim's thread at itself: that is
 #     how a park refused by 3b was walked around (thread to self, park, thread back).
-[ "$(NANOCLAW_THREAD_ID=$OTHER_THREAD bash "$CLAIM" thread acme-pr-733 >/dev/null 2>&1; echo $?)" = 3 ] \
+[ "$(NANOCLAW_THREAD_ID=$OTHER_THREAD bash "$CLAIM" thread acme-pr-42 >/dev/null 2>&1; echo $?)" = 3 ] \
   || fail "another session of yours re-pointed the claim's thread"
-[ "$(jq -r .thread_id "$CLAIMS_DIR/acme-pr-733.json")" = "slack:C0AAA:1786621514.008659" ] \
+[ "$(jq -r .thread_id "$CLAIMS_DIR/acme-pr-42.json")" = "slack:C0AAA:1700000000.000200" ] \
   || fail "refused thread retarget still wrote"
-NANOCLAW_THREAD_ID=$OTHER_THREAD bash "$CLAIM" park acme-pr-733 parked from the wrong thread >/dev/null 2>&1 \
+NANOCLAW_THREAD_ID=$OTHER_THREAD bash "$CLAIM" park acme-pr-42 parked from the wrong thread >/dev/null 2>&1 \
   && fail "another session of yours parked the claim"
-[ "$(jq -r '.status // "live"' "$CLAIMS_DIR/acme-pr-733.json")" = live ] || fail "refused park still wrote"
+[ "$(jq -r '.status // "live"' "$CLAIMS_DIR/acme-pr-42.json")" = live ] || fail "refused park still wrote"
 
 # 3d. Nor may it release the claim: deleting another session's live work is the
 #     same failure as parking it.
-[ "$(NANOCLAW_THREAD_ID=$OTHER_THREAD bash "$CLAIM" release acme-pr-733 >/dev/null 2>&1; echo $?)" = 3 ] \
+[ "$(NANOCLAW_THREAD_ID=$OTHER_THREAD bash "$CLAIM" release acme-pr-42 >/dev/null 2>&1; echo $?)" = 3 ] \
   || fail "another session of yours released the claim"
-jq -e '.note == "publish-gate seam" and .thread_id == "slack:C0AAA:1786621514.008659"' \
-  "$CLAIMS_DIR/acme-pr-733.json" >/dev/null || fail "refused release still wrote"
+jq -e '.note == "widget-intake seam" and .thread_id == "slack:C0AAA:1700000000.000200"' \
+  "$CLAIMS_DIR/acme-pr-42.json" >/dev/null || fail "refused release still wrote"
 
 # 3e. Nor may it walk around 3c through a pause: pause, resume onto its own
 #     thread, park, then point the thread back. Every step is refused.
-[ "$(NANOCLAW_THREAD_ID=$OTHER_THREAD bash "$CLAIM" pause acme-pr-733 operator hold >/dev/null 2>&1; echo $?)" = 3 ] \
+[ "$(NANOCLAW_THREAD_ID=$OTHER_THREAD bash "$CLAIM" pause acme-pr-42 operator hold >/dev/null 2>&1; echo $?)" = 3 ] \
   || fail "another session of yours paused the claim"
-[ "$(NANOCLAW_THREAD_ID=$OTHER_THREAD bash "$CLAIM" take acme-pr-733 4 --resume resuming >/dev/null 2>&1; echo $?)" = 3 ] \
+[ "$(NANOCLAW_THREAD_ID=$OTHER_THREAD bash "$CLAIM" take acme-pr-42 4 --resume resuming >/dev/null 2>&1; echo $?)" = 3 ] \
   || fail "another session of yours resumed the live claim"
-[ "$(NANOCLAW_THREAD_ID=$OTHER_THREAD bash "$CLAIM" park acme-pr-733 parked after resume >/dev/null 2>&1; echo $?)" = 3 ] \
+[ "$(NANOCLAW_THREAD_ID=$OTHER_THREAD bash "$CLAIM" park acme-pr-42 parked after resume >/dev/null 2>&1; echo $?)" = 3 ] \
   || fail "another session of yours parked the claim after a pause attempt"
-[ "$(NANOCLAW_THREAD_ID=$OTHER_THREAD bash "$CLAIM" thread acme-pr-733 slack:C0AAA:1786621514.008659 >/dev/null 2>&1; echo $?)" = 3 ] \
+[ "$(NANOCLAW_THREAD_ID=$OTHER_THREAD bash "$CLAIM" thread acme-pr-42 slack:C0AAA:1700000000.000200 >/dev/null 2>&1; echo $?)" = 3 ] \
   || fail "another session of yours pointed the thread back"
-jq -e '.note == "publish-gate seam" and .thread_id == "slack:C0AAA:1786621514.008659" and (has("status") | not)' \
-  "$CLAIMS_DIR/acme-pr-733.json" >/dev/null || fail "refused pause walk-around still wrote"
+jq -e '.note == "widget-intake seam" and .thread_id == "slack:C0AAA:1700000000.000200" and (has("status") | not)' \
+  "$CLAIMS_DIR/acme-pr-42.json" >/dev/null || fail "refused pause walk-around still wrote"
 
-# 3f. Once that claim is stale it is abandoned work, not another session's live
+# 3f. A channel-level session (no thread) of the same agent is another session
+#     too: check reads LIVE and take refuses, leaving the claim's thread intact.
+out="$(NANOCLAW_THREAD_ID= bash "$CLAIM" check acme-pr-42 2>&1)" && fail "own name, channel-level session checked free"
+grep -q '^LIVE — held by ava (another session of yours' <<<"$out" || fail "own name, channel-level session not LIVE: $out"
+[ "$(NANOCLAW_THREAD_ID= bash "$CLAIM" take acme-pr-42 4 duplicate build >/dev/null 2>&1; echo $?)" = 3 ] \
+  || fail "channel-level session took another session's live claim"
+jq -e '.note == "widget-intake seam" and .thread_id == "slack:C0AAA:1700000000.000200"' \
+  "$CLAIMS_DIR/acme-pr-42.json" >/dev/null || fail "refused channel-level take still wrote"
+
+# 3g. Once that claim is stale it is abandoned work, not another session's live
 #     work: the session that picks it up may move its thread.
 bash "$CLAIM" take acme-stale-thread 4 task run died mid-way >/dev/null
 jq '.claimed_at = "2020-01-01T00:00:00Z"' "$CLAIMS_DIR/acme-stale-thread.json" > "$ROOT/t" \
@@ -90,25 +99,25 @@ jq -e --arg t "$OTHER_THREAD" '.thread_id == $t' "$CLAIMS_DIR/acme-stale-thread.
   || fail "thread on a stale claim did not rewrite thread_id"
 
 # 4. A sibling's live claim is refused with exit 3, and the file is untouched.
-NANOCLAW_ASSISTANT_NAME=quin bash "$CLAIM" take acme-pr-733 4 stealing it >/dev/null 2>&1 \
+NANOCLAW_ASSISTANT_NAME=quin bash "$CLAIM" take acme-pr-42 4 stealing it >/dev/null 2>&1 \
   && fail "took a live claim off a sibling"
-[ "$(NANOCLAW_ASSISTANT_NAME=quin bash "$CLAIM" check acme-pr-733 >/dev/null 2>&1; echo $?)" = 3 ] \
+[ "$(NANOCLAW_ASSISTANT_NAME=quin bash "$CLAIM" check acme-pr-42 >/dev/null 2>&1; echo $?)" = 3 ] \
   || fail "sibling check did not exit 3 on a live claim"
-[ "$(jq -r .owner "$CLAIMS_DIR/acme-pr-733.json")" = ava ] || fail "refused take still wrote"
+[ "$(jq -r .owner "$CLAIMS_DIR/acme-pr-42.json")" = ava ] || fail "refused take still wrote"
 
 # 5. A sibling may not delete it either.
-NANOCLAW_ASSISTANT_NAME=quin bash "$CLAIM" release acme-pr-733 >/dev/null 2>&1 \
+NANOCLAW_ASSISTANT_NAME=quin bash "$CLAIM" release acme-pr-42 >/dev/null 2>&1 \
   && fail "sibling deleted a live claim"
-[ -f "$CLAIMS_DIR/acme-pr-733.json" ] || fail "refused release still deleted"
+[ -f "$CLAIMS_DIR/acme-pr-42.json" ] || fail "refused release still deleted"
 
 # 6. Past its TTL the same claim goes stale and is takeable, and the takeover
 #    is recorded in the note rather than silently overwriting the history.
-jq '.claimed_at = "2020-01-01T00:00:00Z"' "$CLAIMS_DIR/acme-pr-733.json" > "$ROOT/t" \
-  && mv "$ROOT/t" "$CLAIMS_DIR/acme-pr-733.json"
-bash "$CLAIM" check acme-pr-733 | grep -q '^STALE' || fail "expired claim not stale"
-NANOCLAW_ASSISTANT_NAME=quin bash "$CLAIM" take acme-pr-733 4 resuming >/dev/null
+jq '.claimed_at = "2020-01-01T00:00:00Z"' "$CLAIMS_DIR/acme-pr-42.json" > "$ROOT/t" \
+  && mv "$ROOT/t" "$CLAIMS_DIR/acme-pr-42.json"
+bash "$CLAIM" check acme-pr-42 | grep -q '^STALE' || fail "expired claim not stale"
+NANOCLAW_ASSISTANT_NAME=quin bash "$CLAIM" take acme-pr-42 4 resuming >/dev/null
 jq -e '.owner == "quin" and (.note | startswith("took over stale claim from ava"))' \
-  "$CLAIMS_DIR/acme-pr-733.json" >/dev/null || fail "stale takeover not recorded"
+  "$CLAIMS_DIR/acme-pr-42.json" >/dev/null || fail "stale takeover not recorded"
 
 # 7. An unparseable claim is stale, never an indefinite lock on the slug.
 echo '{"owner":"ghost","note":"no timestamps"}' > "$CLAIMS_DIR/broken.json"
@@ -116,11 +125,11 @@ bash "$CLAIM" check broken | grep -q '^STALE' || fail "unparseable claim wedged 
 
 # 8. The merged-PR exception verifies with gh instead of trusting the caller:
 #    an OPEN pr is refused, a MERGED one clears a sibling's completed claim.
-bash "$CLAIM" release acme-pr-733 --merged-pr 999 >/dev/null 2>&1 \
+bash "$CLAIM" release acme-pr-42 --merged-pr 999 >/dev/null 2>&1 \
   && fail "cleared a sibling claim on an OPEN pr"
-[ -f "$CLAIMS_DIR/acme-pr-733.json" ] || fail "OPEN-pr release still deleted"
-bash "$CLAIM" release acme-pr-733 --merged-pr 733 >/dev/null || fail "MERGED release refused"
-[ -f "$CLAIMS_DIR/acme-pr-733.json" ] && fail "MERGED release did not delete"
+[ -f "$CLAIMS_DIR/acme-pr-42.json" ] || fail "OPEN-pr release still deleted"
+bash "$CLAIM" release acme-pr-42 --merged-pr 42 >/dev/null || fail "MERGED release refused"
+[ -f "$CLAIMS_DIR/acme-pr-42.json" ] && fail "MERGED release did not delete"
 
 # 9. Releasing your own claim deletes it; releasing nothing is not an error.
 bash "$CLAIM" take acme-seam 2 my own work >/dev/null
@@ -132,6 +141,24 @@ bash "$CLAIM" release never-existed >/dev/null || fail "releasing a missing clai
 NANOCLAW_THREAD_ID= bash "$CLAIM" take acme-chan 4 channel level >/dev/null
 jq -e 'has("thread_id") | not' "$CLAIMS_DIR/acme-chan.json" >/dev/null \
   || fail "empty thread id was written"
+
+# 10b. A thread session may not take its own agent's live channel-level claim: the
+#      rewrite would erase the other session's note, source and claimed_at with no
+#      record. Recording the thread first is the way a relayed claim is adopted.
+NANOCLAW_THREAD_ID= bash "$CLAIM" take acme-chan 4 channel level --source "operator, #build" >/dev/null
+[ "$(bash "$CLAIM" take acme-chan 4 duplicate build >/dev/null 2>&1; echo $?)" = 3 ] \
+  || fail "a thread session took its agent's live channel-level claim"
+jq -e '.note == "channel level" and .source == "operator, #build" and (has("thread_id") | not)' \
+  "$CLAIMS_DIR/acme-chan.json" >/dev/null || fail "refused take rewrote the channel-level claim"
+bash "$CLAIM" take acme-chan 4 forced --takeover >/dev/null
+jq -e '.note | startswith("TAKEOVER from ava (a session of yours with no thread)")' "$CLAIMS_DIR/acme-chan.json" >/dev/null \
+  || fail "takeover of a channel-level claim was not recorded"
+NANOCLAW_THREAD_ID= bash "$CLAIM" take acme-relay 4 relayed >/dev/null
+NANOCLAW_THREAD_ID= bash "$CLAIM" take acme-relay 4 refreshed by its holder >/dev/null \
+  || fail "a channel-level session could not refresh its own claim"
+bash "$CLAIM" check acme-relay | grep -q '^YOURS' || fail "a relayed claim did not read YOURS to the thread it is for"
+bash "$CLAIM" thread acme-relay >/dev/null && bash "$CLAIM" take acme-relay 4 working it here >/dev/null \
+  || fail "the thread that recorded itself on a relayed claim could not take it"
 
 # 11. A note is mandatory, and a non-numeric ttl is rejected.
 bash "$CLAIM" take acme-nonote 4 >/dev/null 2>&1 && fail "accepted a claim with no note"
@@ -242,10 +269,10 @@ tail -n1 "$CLAIMS_DIR/ledger.ndjson" | jq -e '
 
 # 21. --merged-pr clearing (a different owner than the caller) writes a
 #     cleared_merged ledger line with the pr number.
-NANOCLAW_ASSISTANT_NAME=quin bash "$CLAIM" take acme-pr-733 4 publish-gate seam >/dev/null
-bash "$CLAIM" release acme-pr-733 --merged-pr 733 >/dev/null
+NANOCLAW_ASSISTANT_NAME=quin bash "$CLAIM" take acme-pr-42 4 widget-intake seam >/dev/null
+bash "$CLAIM" release acme-pr-42 --merged-pr 42 >/dev/null
 tail -n1 "$CLAIMS_DIR/ledger.ndjson" | jq -e '
-  .event == "cleared_merged" and .slug == "acme-pr-733" and .pr == 733 and .owner == "quin"
+  .event == "cleared_merged" and .slug == "acme-pr-42" and .pr == 42 and .owner == "quin"
 ' >/dev/null || fail "merged-pr release did not write cleared_merged with pr number"
 
 # 22. Every ledger line is valid single-line JSON.
@@ -276,11 +303,11 @@ NANOCLAW_THREAD_ID= bash "$CLAIM" take acme-backfill 4 claimed by a relayer >/de
 jq -e 'has("thread_id") | not' "$CLAIMS_DIR/acme-backfill.json" >/dev/null \
   || fail "backfill fixture started with a thread_id"
 bash "$CLAIM" thread acme-backfill >/dev/null
-jq -e '.thread_id == "slack:C0AAA:1786621514.008659"' "$CLAIMS_DIR/acme-backfill.json" >/dev/null \
+jq -e '.thread_id == "slack:C0AAA:1700000000.000200"' "$CLAIMS_DIR/acme-backfill.json" >/dev/null \
   || fail "thread did not backfill from the environment"
 tail -n1 "$CLAIMS_DIR/ledger.ndjson" | jq -e '
   .event == "thread" and .slug == "acme-backfill" and .owner == "ava" and
-  .thread_id == "slack:C0AAA:1786621514.008659" and .note == "claimed by a relayer"
+  .thread_id == "slack:C0AAA:1700000000.000200" and .note == "claimed by a relayer"
 ' >/dev/null || fail "thread did not write a ledger line"
 bash "$CLAIM" thread acme-backfill discord:987:654 >/dev/null
 jq -e '.thread_id == "discord:987:654" and .note == "claimed by a relayer" and .ttl_hours == 4' \

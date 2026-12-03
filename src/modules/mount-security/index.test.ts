@@ -168,6 +168,43 @@ describe('approved-run handoff tree', () => {
   });
 });
 
+describe('agy login', () => {
+  const login = () =>
+    path.join(mockState.dataDir, 'agy-login', '.gemini', 'antigravity-cli', 'antigravity-oauth-token');
+  const copy = () => path.join(mockState.dataDir, 'agy-login', 'sessions', 'sess-example', 'antigravity-oauth-token');
+
+  it.each([
+    ['the login directory', () => path.join(mockState.dataDir, 'agy-login')],
+    ['the login file', login],
+    ["a session's copy", copy],
+  ])('refuses a read-only mount of %s', (_name, target) => {
+    for (const file of [login(), copy()]) {
+      fs.mkdirSync(path.dirname(file), { recursive: true });
+      fs.writeFileSync(file, '{}');
+    }
+    writeAllowlist({ allowedRoots: [{ path: tmpDir, allowReadWrite: true }], blockedPatterns: [] });
+    const result = validateMount({ hostPath: target(), readonly: true });
+    expect(result.allowed).toBe(false);
+    expect(result.reason).toMatch(/agy login directory/);
+  });
+});
+
+describe('host sockets', () => {
+  it.each(['ncl.sock', 'cli.sock'])('refuses a read-only bind of data/%s, directly or through a link', (socket) => {
+    fs.mkdirSync(mockState.dataDir, { recursive: true });
+    const target = path.join(mockState.dataDir, socket);
+    fs.writeFileSync(target, '');
+    const link = path.join(tmpDir, `${socket}-link`);
+    fs.symlinkSync(target, link);
+    writeAllowlist({ allowedRoots: [{ path: tmpDir, allowReadWrite: true }], blockedPatterns: [] });
+    for (const hostPath of [target, link]) {
+      const result = validateMount({ hostPath, readonly: true });
+      expect(result.allowed).toBe(false);
+      expect(result.reason).toContain(`host socket data/${socket}`);
+    }
+  });
+});
+
 describe('managed git-hooks tree containment (#666 review B9)', () => {
   function managedHooksScanDir(): string {
     const dir = path.join(mockState.dataDir, 'managed-git-hooks', 'scan');
@@ -431,5 +468,34 @@ describe('an unresolvable DATA_DIR fails closed with an accurate reason', () => 
     expect(result.allowed).toBe(false);
     expect(result.reason).toMatch(/cannot be resolved/);
     expect(result.reason).not.toMatch(/host-managed git-hooks tree/);
+  });
+});
+
+describe('a host Codex login is unreachable through an additional mount', () => {
+  it('refuses the login, a path in it, an ancestor of it and an alias of it, and leaves a sibling alone', () => {
+    const home = path.join(tmpDir, 'home');
+    fs.mkdirSync(path.join(home, '.codex'), { recursive: true });
+    fs.writeFileSync(path.join(home, '.codex', 'auth.json'), '{}');
+    fs.mkdirSync(path.join(home, 'work'));
+    fs.symlinkSync(path.join(home, '.codex'), path.join(tmpDir, 'alias'), 'dir');
+    const savedHome = process.env.HOME;
+    process.env.HOME = home;
+    try {
+      writeAllowlist({ allowedRoots: [{ path: tmpDir, allowReadWrite: true }], blockedPatterns: [] });
+      for (const hostPath of [
+        path.join(home, '.codex'),
+        path.join(home, '.codex', 'auth.json'),
+        home,
+        path.join(tmpDir, 'alias'),
+      ]) {
+        const result = validateMount({ hostPath, readonly: true });
+        expect(result.allowed, hostPath).toBe(false);
+        expect(result.reason, hostPath).toMatch(/reaches a host Codex login/);
+      }
+      expect(validateMount({ hostPath: path.join(home, 'work'), readonly: true }).allowed).toBe(true);
+    } finally {
+      if (savedHome === undefined) delete process.env.HOME;
+      else process.env.HOME = savedHome;
+    }
   });
 });

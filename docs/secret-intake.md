@@ -17,7 +17,7 @@ ncl secrets grant --name <n> [--groups <ids>] [--workgroups <ids>]
 
 1. `intake` validates the name, the injection rule and the grant targets, checks the vault (a new name must
    not exist; a rotation must), and posts a card. An agent's request goes into the conversation and thread it
-   was asked from; a host request, or an agent session with no conversation, goes to the first reachable owner
+   was asked from, unless that is a DM with someone who may not enter it (below); a host request, or an agent session with no conversation, goes to the first reachable owner
    or global admin DM (`pickOwnersFirst` → `pickApprovalDelivery`). The card states who asked, the host the key
    will be sent to, who gets it, and who may enter it. The call returns at once with an intake id.
 2. The card's button (`ncs:<intakeId>`) opens a modal, private to whoever clicked it: others in the channel
@@ -99,7 +99,12 @@ or rotation by an `--entered-by` user does too, once the lane token's attach and
 end with the value possibly live. Each notice names who, which secret, the host and the grants — never the value. A failed notice is logged at error. A key
 a group admin stores for their workgroup is used by every agent in it.
 
-An agent's new-secret request goes into its own thread on Slack or Discord, the platforms that open the form.
+An agent's new-secret request goes into its own thread on Slack or Discord, the platforms that open the form. In a 1:1
+DM whose person may not enter it (`user_dms` says whose DM it is), the form goes instead to the DM of the first owner,
+global admin or admin of that agent's group who can be reached on a surface of the workgroup, and the agent's result
+names them. The card names the person who asked, with their id. Field labels and that name are shown as plain text, and a path, header
+or format holding a link, mention or code-span character is refused. If none can be, the request fails at once. A shared room is not checked for whether anyone in it may enter
+the secret.
 A rotation, which only an owner can fill, goes into that thread only when the conversation is already judged
 the owner's own: their DM with the agent, or a messaging group listed in the group's
 `slack_user_token.also_allowed_in` (`isOwnerSafeSlackSession`, the same judgement that decides where the owner's
@@ -118,10 +123,13 @@ so a wrong or hostile host gets the key. It is the one decision the form cannot 
 Some APIs take the same key on several hosts. A vault secret has one host, so `--host-pattern` repeats, up to
 four times, and one pasted value is stored once per host as `<name>-1of<n>` … `<name>-<n>of<n>`. Each host is
 listed on the card with the header it will be sent as. `host=format` gives that host its own value format, and
-the others use `--value-format`. The set is stored whole or not at all: if a host's write fails, the secrets
-already written are deleted. If the vault can't confirm what it kept, the intake reports an unknown state and
-says to check by hand; it never claims that nothing was stored. The intake grants every member. `ncl secrets grant`
-takes one vault name at a time, so granting a set later means naming each member.
+the others use `--value-format`. If a host's write fails, the secrets already written are deleted, by the ids their
+creates returned, so a set is normally stored whole or not at all. Part of it can stay when one of those deletes fails,
+which the message names by id for a person to delete, or when the failed write landed anyway. A secret under the failed
+member's name is never deleted, because another writer may have created it: the message says to leave it alone. The
+intake grants nothing it leaves behind. If the vault can't confirm what it kept, the intake reports an unknown state;
+it never claims that nothing was stored. The intake grants every member of a set it stored. `ncl secrets grant` takes one vault name at a time, so granting a set later means naming
+each member.
 `--rotate --name <name>` rotates the whole set with one value, and refuses unless every member from 1 to `n` is
 in the vault exactly once. A partial set never gets a new value, because its hosts would then disagree. A rotation
 that fails partway is reported as partly stored and names the members that already have the new value. A

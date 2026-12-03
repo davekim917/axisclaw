@@ -53,6 +53,12 @@ not restart `nanoclaw-v2.service`, replace an active container, or make the
 candidate live. Rollout is a separate decision that must check in-flight turns
 before activation.
 
+Both `src/config.ts` and `scripts/deploy.sh` resolve `CONTAINER_IMAGE` and
+`CONTAINER_IMAGE_BASE` only from `.env` or the install default — ignoring
+inherited process env and systemd unit settings. `scripts/deploy.sh` fails
+closed before touching Docker if any systemd unit source (`Environment=`,
+`PassEnvironment=`, `UnsetEnvironment=`, or `EnvironmentFile=`) mentions either.
+
 ## Session wake (two paths)
 
 1. **Base image ENTRYPOINT** — used for stdin-piped test invocations like the sample in `container/build.sh`: `tini --> entrypoint.sh` captures stdin to `/tmp/input.json`, then `exec bun run src/index.ts`.
@@ -78,7 +84,7 @@ Channel recovery is an adapter contract rather than a Discord special case. Befo
 6. `pnpm exec vitest run` (host tests)
 7. `bun run test` in `container/agent-runner/` (container tests; the package script adds the hermeticity tripwire preload, and the suite shares process-global session fixtures)
 
-A failure here does **not** fail a PR by itself: this workflow runs nightly on `main` and on demand. A red nightly opens or updates the issue "Nightly CI is red on main" (the `report` job, schedule runs only), to be fixed forward the same day. `scripts/deploy.sh` prints that state at preflight, warn-only: `NIGHTLY RED on main since <date>: #<issue>`, or `nightly state unknown` when it cannot tell. A PR is blocked only by its own `CI` typecheck run and, if someone dispatched `CI full` on that PR head (`gh workflow run ci-full.yml --ref <branch>`), by that run — the merge gate reads a red or unfinished run on the head as blocking. Everything else is the author's local test run before pushing (CLAUDE.md, Development).
+A failure here does **not** fail a PR by itself: this workflow runs nightly on `main` and on demand. A red nightly opens or updates the issue "Nightly CI is red on main" (the `report` job, schedule runs only), to be fixed forward the same day; a night whose only unsuccessful step is the risk-path coverage ratchet, with bookkeeping green and no job cancelled or timed out, uses its own issue, "Nightly coverage ratchet is red on main", so a coverage row cannot hide a test regression. Each post names the steps that did not succeed, and the deploy preflight names every open issue of either title. `scripts/deploy.sh` prints that state at preflight, warn-only: `NIGHTLY RED on main since <date>: #<issue>`, or `nightly state unknown` when it cannot tell. A PR is blocked only by its own `CI` typecheck run and, if someone dispatched `CI full` on that PR head (`gh workflow run ci-full.yml --ref <branch>`), by that run — the merge gate reads a red or unfinished run on the head as blocking. Everything else is the author's local test run before pushing (CLAUDE.md, Development).
 
 ### Self-hosted CI runners
 
@@ -97,7 +103,7 @@ Host configuration, outside the repo:
 
 - **Users:** `ghrunner` and `ghrunner-pr`, with no login shell, no sudo and no `docker` group. Pin the IDs explicitly: `useradd --system` hands out IDs just under 1000, and container images run their own users at those IDs (the OneCLI vault's postgres runs as UID 999), so a default system ID would let CI jobs signal or own the same host files as a container's database.
 - **Services:** `gh-runner@.service` (trusted: `gh-runner@r1`) and `gh-runner-pr@.service` (`gh-runner-pr@r2`, `gh-runner-pr@r3`). They are identical apart from `User`/`Group`. Each runs `run.sh` with its own `HOME` (`/opt/gh-runner/<rN>/home`), because setup actions such as `pnpm/action-setup` install into `$HOME` and two concurrent jobs sharing one home race and fail with `ENOTEMPTY`. Both use `ProtectHome=yes`, so a job cannot read the operator's home directory, plus `ProtectSystem=full`, `NoNewPrivileges`, `Nice=10`, idle IO, and `KillMode=mixed`, so stopping a runner also ends its job processes (`KillMode=process` left orphaned jobs running).
-- **Slice:** `gh-runner.slice` caps all runners together at 4 CPUs (`CPUQuota=400%`), `MemoryMax=16G` and `CPUWeight`/`IOWeight` 10, so a nightly suite cannot starve the agent fleet. Under that cap the host tests alone take about 40 minutes, hence `ci-full.yml`'s 75-minute timeout.
+- **Slice:** `gh-runner.slice` caps all runners together at 4 CPUs (`CPUQuota=400%`), `MemoryMax=16G` and `CPUWeight`/`IOWeight` 10, so a nightly suite cannot starve the agent fleet. Under that cap the host tests took 61–90 minutes on main's nightly runs of 2026-11-20 to 11-24, 23–30 of them in `container/skill-shell-tests.test.ts`, against the `correctness` job's 105-minute timeout; when the fleet is busy the slice's low `CPUWeight` stretches them further. So that file runs as its own `shell-suites` job (`VITEST_LANE=shell`, 75-minute timeout) beside `correctness`, and a nightly whose job times out ends `cancelled`, which the `report` job treats as red.
 
 To re-register a runner (for example after the host is rebuilt), fetch a token with `gh api -X POST repos/<owner>/<repo>/actions/runners/registration-token -q .token`, then run as that lane's user:
 
@@ -106,6 +112,12 @@ To re-register a runner (for example after the host is rebuilt), fetch a token w
 ```
 
 Then start it with `sudo systemctl enable --now gh-runner@<rN>` (trusted) or `gh-runner-pr@<rN>` (PR). A job needing a tool the host lacks fails on the runner; install it host-wide rather than widening a runner's privileges.
+
+### Local test runs on this host
+
+`scripts/test-safe.sh` is the one way to run vitest or the typed lint on the production host. At most two runs go at a time host-wide, each holding one of two slot locks: `/tmp/nanoclaw-vitest.lock` and `/tmp/nanoclaw-vitest.lock.2`. A run from a checkout older than the second slot takes the first slot's path, so it counts against the same cap. Each run uses two vitest workers at most (`TEST_SAFE_MAX_WORKERS=1` lowers that to one), at idle IO priority and `nice 10`. A run that finds both slots busy waits for one; `TEST_SAFE_NO_WAIT=1` exits 75 instead (the pre-push hook). `scripts/test-safe.sh lint` runs the PR lane's typed lint (`scripts/lint-changed.ts`, which takes the whole tree when the eslint config, a root `tsconfig*.json` or `pnpm-lock.yaml` changed) over the files changed since origin/main, committed or not; the PR lane itself reads the commits only. `lint --all` lints the whole tree. The script refuses the installed host checkout and the full suite.
+
+To pause every test run, for a deploy check say, hold both slots while a command runs: `flock /tmp/nanoclaw-vitest.lock flock /tmp/nanoclaw-vitest.lock.2 <command>`. It waits for the runs holding each slot to finish, and runs start again when the command exits. The command must not itself run `test-safe.sh`, which would wait on the slots its own caller holds. Keep its work in the foreground: a process it leaves running in the background inherits both slot locks and keeps runs paused until that process exits, unless it closes the inherited descriptors.
 
 ## Test hermeticity
 
@@ -160,6 +172,25 @@ Under `enforce`, the end-of-scope teardown therefore fails on any recorded
 escape that was never acknowledged, whether or not the throw survived. A test
 that means to assert on the record calls `clearHermeticityAttempts()` once it
 has done so.
+
+## Single-deployer mode and merge authority
+
+Only the session holding a checkout's repository Anderton claim deploys it. The claim is a record in `~/.claude/anderton/` with a null `scope` (project and workgroup Andertons hold scoped ones). It is matched to the caller's own agent session: for agy, the agy process the caller runs under; else the Claude session id; else, for Codex, its thread and Codex home. A caller that has one of these never matches by another, and never through a claimed pid among its ancestors, so a worker started under an Anderton does not inherit its claim. Only a caller with no session identity of its own matches a claimed pid among its ancestors. The agy id, `agy-<pid>-<first 12 hex of the sha256 of its start time>`, is the one agent-anderton's `agy_session_env` derives, read from the process tree, never from an environment variable. `scripts/deploy.sh` exits 4 for anyone else, who sends the repository Anderton `DEPLOY:`. A descendant of the `nanoclaw-v2` service (a host task script) may deploy too, logged as via host, and `ANDERTON_DEPLOY_OVERRIDE=operator` goes around the guard and alerts the owner.
+
+Claims also decide who merges the repos the host names in `~/.config/nanoclaw/merge-authority.json`, each with the checkout whose claims may merge it. A listed repo merges for its repository Anderton alone, unless `~/.config/nanoclaw/merge-any-anderton.json`, beside it, also names it. Then any Anderton claim on that checkout may merge it: the repository Anderton's, or a project or workgroup Anderton's, since a project Anderton is the repository Anderton narrowed to one topic and gates its own merges. Leave out a repo whose merge reaches agents with no deploy step.
+
+```json
+{ "repos": { "<owner>/<name>": "<absolute checkout path>" } }
+{ "repos": ["<owner>/<name>"] }
+```
+
+The first shape is `merge-authority.json`, the second `merge-any-anderton.json`. For a listed repo, `codex-review.sh merge` exits 32 unless the caller holds a claim the rule accepts for that checkout, matched as for deploys. A scoped Codex or agy claim counts only under the file name `claim.sh` gives that scope. When a claim names the caller's agy process (pid and start) under another id, the merge refusal says so, since agent-anderton's id format may have changed; `deploy.sh` refuses without that note. The refusal names whom to send the PR to: the repository Anderton, or that project's or the repository's Anderton. With `REPO` set it checks before any GitHub read. Either way it checks again once repo and PR discovery settle the repo, which `BRANCH` can move to a fork's parent, and before any merge read. When discovery fails nothing can merge, and the failure still names the repos the file lists and the handoff. Everyone else, workers and plain sessions included, stops at an approved PR and sends it where the refusal says. Deploys stay with the repository Anderton alone. `merge-check`, `receipt` and `audit` stay open to every session, and the operator's own `gh pr merge` is outside the gate. `audit` does not replay the check, so a merge made around it is judged on the gate's other rules alone. The lists live on the host, never in a repo: public repos cannot name host paths. Both scripts call one claim check, `container/skills/pr-review-loop/scripts/anderton-claim.sh`. `deploy.sh` asks for the repository claim; the gate asks for any claim or the repository claim, as `merge-any-anderton.json` says.
+
+- **Agent containers.** The host bind-mounts `merge-authority.json` read-only at `/app/merge-authority.json` in every agent container that carries the gate, and the gate knows it runs in one by `/workspace/agent`, the group folder. The restricted wiki runtime gets no bind; it mounts no skills and cannot merge. The bind is host-protected, so no allowlisted writable mount of the directory holding the host file is let through. No claim can be held in a container, so a container's merge of a listed repo is always refused, and `merge-any-anderton.json` is never mounted; since a container cannot know the host's rule, its refusal sends the PR to the repository Anderton, who may merge it under either. A repo the file does not name (a client repo) merges as before. A container keeps the file it was bound at spawn: a rewrite that replaces the file, as most editors do, reaches it at its next spawn, and a container spawned before the file existed sees none.
+- **Missing or malformed files.** A missing or malformed `merge-authority.json` limits nothing: merges go on as before, with a warning, on the host wherever `~/.claude/anderton/` exists and in any container. A missing, malformed or non-listing `merge-any-anderton.json` keeps each listed repo with its repository Anderton, with a warning when it is malformed. So a gate that predates the second file, or a stale copy of one, is only ever stricter. Malformed means anything but exactly one JSON document of its shape, an empty file and two concatenated documents included. A repo named twice in different case is ambiguous, not malformed, and the rest of the file still holds. In `merge-authority.json` that repo stays with its repository Anderton, whose claim must hold for every checkout its names give; in `merge-any-anderton.json` it stays with its repository Anderton. Either way the gate warns, naming it. A listed repo whose checkout no longer exists refuses every merge.
+- **Names.** Repo names match case-insensitively. A renamed repo that GitHub still redirects needs each name it can be reached by.
+
+None of this holds against a process set on getting around it under the same Unix user: any session can write a claim record, edit the file, or call `gh pr merge` itself. It is a guard against mistakes, and going around it is never an accident.
 
 ## Key invariants
 

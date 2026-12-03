@@ -280,7 +280,13 @@ export function carryWokenTasks(rows: MessageInRow[]): void {
  *   formatter renders it into the prompt.
  * Non-task messages and tasks without scripts pass through unchanged.
  */
-export async function applyPreTaskScripts(messages: MessageInRow[]): Promise<TaskScriptOutcome> {
+export async function applyPreTaskScripts(
+  messages: MessageInRow[],
+  options?: {
+    shouldStop?: () => boolean;
+    classify?: (script: string) => Promise<{ safe: boolean; reason?: string }>;
+  },
+): Promise<TaskScriptOutcome> {
   const keep: MessageInRow[] = [];
   const skipped: Array<{ id: string; reason: ScriptSkipReason }> = [];
 
@@ -311,12 +317,24 @@ export async function applyPreTaskScripts(messages: MessageInRow[]): Promise<Tas
     }
     const carried = getCarriedScriptWake(msg.id);
     if (carried) {
+      if (carried.gatePending) {
+        if (options?.shouldStop?.()) break;
+        const retryResult = {
+          wakeAgent: true,
+          ...(carried.hasObservation ? { observation: carried.observation } : {}),
+        };
+        if (!(await writeGateRow(msg.id, retryResult, 'script produced no result'))) continue;
+        carryScriptWake(msg.id, carried.output);
+      }
       content.scriptOutput = carried.output;
       keep.push({ ...msg, content: JSON.stringify(content) });
       continue;
     }
 
-    const verdict = await classifyScript(script);
+    if (options?.shouldStop?.()) break;
+
+    const verdict = await (options?.classify ?? classifyScript)(script);
+    if (options?.shouldStop?.()) break;
     if (!verdict.safe) {
       log(`task ${msg.id} BLOCKED: destructive pre-task script refused — ${verdict.reason}`);
       if (
@@ -339,6 +357,17 @@ export async function applyPreTaskScripts(messages: MessageInRow[]): Promise<Tas
     let failure = 'script produced no result';
     try {
       result = await runScript(script, msg.id, undefined, (reason) => (failure = reason));
+      if (result?.wakeAgent) {
+        // Persist immediately before busy-scope cleanup or writeGateRow so a failure in either retries from
+        // the saved carry instead of rerunning a cursor-advancing script.
+        const hasObservation = Object.prototype.hasOwnProperty.call(result, 'observation');
+        carryScriptWake(msg.id, result.data ?? null, {
+          gatePending: true,
+          ...(hasObservation
+            ? { hasObservation: true, observation: (result as { observation?: unknown }).observation }
+            : {}),
+        });
+      }
     } finally {
       endProviderBusyScope();
     }
@@ -353,7 +382,9 @@ export async function applyPreTaskScripts(messages: MessageInRow[]): Promise<Tas
     }
 
     log(`task ${msg.id} wakeAgent=true, enriching prompt`);
-    content.scriptOutput = result.data ?? null;
+    const scriptOutput = result.data ?? null;
+    content.scriptOutput = scriptOutput;
+    carryScriptWake(msg.id, scriptOutput);
     keep.push({ ...msg, content: JSON.stringify(content) });
   }
 

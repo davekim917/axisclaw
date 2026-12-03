@@ -1,11 +1,11 @@
 /**
- * The two READ-ONLY session funnels for operator surfaces (the dashboard fans
- * out across every session in the fleet). Not `withExistingMailboxSession` or
- * the read-write openers: those open inbound.db read-write, run migrations
- * (DDL) on first touch, set journal_mode (a header write) and plant a
- * reclaim-blocking marker, and a console poll must never write to or migrate a
- * session it is only listing. Opens are `readonly` with a 1s busy_timeout so a
- * slow session degrades to `unreadable` instead of stalling the console.
+ * The two READ-ONLY session funnels for sweeps and operator reads that look
+ * into sessions they do not own. Not `withExistingMailboxSession` or the
+ * read-write openers: those open inbound.db read-write, run migrations (DDL) on
+ * first touch, set journal_mode (a header write) and plant a reclaim-blocking
+ * marker, and a read must never write to or migrate a session it is only
+ * inspecting. Opens are `readonly` with a 1s busy_timeout so a slow session
+ * degrades to `unreadable` instead of stalling the caller.
  *
  * Shared with the read-write funnels: the failure classification. A gone file
  * answers `undefined`; a present-but-unreadable one THROWS, so it is counted
@@ -17,38 +17,23 @@ import path from 'path';
 import { DATA_DIR } from '../../config.js';
 import { getContainerState, getProcessingClaims, type ContainerState, type ProcessingClaim } from './ops/sweep.js';
 import { resolveInboundDbPath } from './host-inbound.js';
-import { inboundHasMessage } from './ops/ingress.js';
 import {
   countLiveSeriesRows,
   type DeliveredPost,
-  getLatestSeriesRow,
   getLatestTaskDeliveryRoute,
   getLatestTaskEvent,
   getLatestTaskRoutingStamp,
-  getLatestTaskRow,
-  getLiveSeriesRow,
   getTaskRowById,
   getLiveTaskRow,
-  getLiveTaskRowById,
-  hasPendingRecurrence,
   hasTriggeredInboundRow,
   hasWorkContinuation,
-  latestInboundMessageId,
-  latestReplyTimestampByTrigger,
   listDeliveredSince,
-  listDuplicateLiveTaskSeriesIds,
   listInboundFeed,
   listInboundHead,
   listInboundTail,
-  listLatestRecurringSeriesRows,
-  listLiveOneOffTaskRows,
-  listLiveTaskRows,
-  listLiveTaskRowsForSeries,
   listOutboundFeed,
   listOutboundChatHead,
   listOutboundTail,
-  listProcessingClaimedMessageIds,
-  listRecentTaskFires,
   listTurnUsageSince,
   type MessageFeedRow,
   type MessageTailRow,
@@ -56,7 +41,6 @@ import {
   type SessionTurnUsageRow,
   type TaskDeliveryRoute,
   type TaskEvent,
-  type TaskFireRow,
   type TaskRoutingStamp,
 } from './ops/reads.js';
 import { hasMoveCancellationReceipt } from './ops/tasks.js';
@@ -93,23 +77,10 @@ export interface SessionReadOptions {
 }
 
 export interface InboundSessionRead {
-  inboundHasMessage(messageId: string): boolean;
-  listDuplicateLiveTaskSeriesIds(): string[];
-  listLatestRecurringSeriesRows(): ScheduledTaskRow[];
-  listLiveOneOffTaskRows(): ScheduledTaskRow[];
-  listLiveTaskRows(): ScheduledTaskRow[];
-  listLiveTaskRowsForSeries(seriesId: string): ScheduledTaskRow[];
-  getLiveSeriesRow(seriesId: string): ScheduledTaskRow | null;
-  getLatestSeriesRow(seriesId: string): ScheduledTaskRow | null;
   getLiveTaskRow(seriesId: string): ScheduledTaskRow | null;
-  getLiveTaskRowById(rowId: string): ScheduledTaskRow | null;
   getTaskRowById(rowId: string): ScheduledTaskRow | null;
   hasMoveCancellationReceipt(receiptId: string): boolean;
-  getLatestTaskRow(seriesId: string): ScheduledTaskRow | null;
-  listRecentTaskFires(seriesId: string, limit: number): TaskFireRow[];
-  latestInboundMessageId(): string | null;
   listDeliveredSince(since: string, limit: number): DeliveredPost[];
-  hasPendingRecurrence(): boolean;
   hasTriggeredInboundRow(): boolean;
   listInboundHead(limit: number): MessageTailRow[];
   listInboundTail(limit: number): MessageTailRow[];
@@ -123,9 +94,7 @@ export interface InboundSessionRead {
 export interface OutboundSessionRead {
   getContainerState(): ContainerState | null;
   getProcessingClaimRows(): ProcessingClaim[];
-  listProcessingClaimedMessageIds(): string[];
   hasWorkContinuation(): boolean;
-  latestReplyTimestampByTrigger(): Map<string, string>;
   listTurnUsageSince(afterId: number): SessionTurnUsageRow[];
   listOutboundChatHead(limit: number, threadId: string | null): MessageTailRow[];
   listOutboundTail(limit: number): MessageTailRow[];
@@ -193,23 +162,10 @@ export function readSessionInbound<T>(
   if (!db) return undefined;
   try {
     return action({
-      inboundHasMessage: (messageId) => inboundHasMessage(db, messageId),
-      listDuplicateLiveTaskSeriesIds: () => listDuplicateLiveTaskSeriesIds(db),
-      listLatestRecurringSeriesRows: () => listLatestRecurringSeriesRows(db),
-      listLiveOneOffTaskRows: () => listLiveOneOffTaskRows(db),
-      listLiveTaskRows: () => listLiveTaskRows(db),
-      listLiveTaskRowsForSeries: (seriesId) => listLiveTaskRowsForSeries(db, seriesId),
-      getLiveSeriesRow: (seriesId) => getLiveSeriesRow(db, seriesId),
-      getLatestSeriesRow: (seriesId) => getLatestSeriesRow(db, seriesId),
       getLiveTaskRow: (seriesId) => getLiveTaskRow(db, seriesId),
-      getLiveTaskRowById: (rowId) => getLiveTaskRowById(db, rowId),
       getTaskRowById: (rowId) => getTaskRowById(db, rowId),
       hasMoveCancellationReceipt: (receiptId) => hasMoveCancellationReceipt(db, receiptId),
-      getLatestTaskRow: (seriesId) => getLatestTaskRow(db, seriesId),
-      listRecentTaskFires: (seriesId, limit) => listRecentTaskFires(db, seriesId, limit),
-      latestInboundMessageId: () => latestInboundMessageId(db),
       listDeliveredSince: (since, limit) => listDeliveredSince(db, since, limit),
-      hasPendingRecurrence: () => hasPendingRecurrence(db),
       hasTriggeredInboundRow: () => hasTriggeredInboundRow(db),
       listInboundHead: (limit) => listInboundHead(db, limit),
       listInboundTail: (limit) => listInboundTail(db, limit),
@@ -237,9 +193,7 @@ export function readSessionOutbound<T>(
     return action({
       getContainerState: () => getContainerState(db),
       getProcessingClaimRows: () => getProcessingClaims(db),
-      listProcessingClaimedMessageIds: () => listProcessingClaimedMessageIds(db),
       hasWorkContinuation: () => hasWorkContinuation(db),
-      latestReplyTimestampByTrigger: () => latestReplyTimestampByTrigger(db),
       listTurnUsageSince: (afterId) => listTurnUsageSince(db, afterId),
       listOutboundChatHead: (limit, threadId) => listOutboundChatHead(db, limit, threadId),
       listOutboundTail: (limit) => listOutboundTail(db, limit),

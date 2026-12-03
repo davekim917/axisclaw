@@ -3,7 +3,7 @@
 # (container/skill-shell-tests.test.ts) discovers only *.test.sh, so until
 # this runner existed the Python suites here -- the phase-dispatch admission
 # tests included -- ran nowhere: the parser that could not read a real
-# `ncl --json` answer (pr2121) shipped past them. Globbed, so a new suite is
+# `ncl --json` answer shipped past them. Globbed, so a new suite is
 # gated the day it lands; an empty glob is a failure, not a pass.
 set -uo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")" || exit 1

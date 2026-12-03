@@ -12,6 +12,9 @@ import { SCHEDULE_WAKE_ID_PREFIX, SCHEDULE_WAKE_SYSTEM_KIND } from '../mailbox/o
 import { withExistingMailboxSession } from '../../session-manager.js';
 import type { Session } from '../../types.js';
 
+/** The id the runner's `wait` tool gives the outbound request row (container/agent-runner/src/mcp-tools/wait.ts). */
+const WAIT_REQUEST_ID_PREFIX = 'wait-sys-';
+
 const MAX_PROMPT_CHARS = 2000;
 const MAX_DELAY_MS = 30 * 24 * 60 * 60 * 1000; // 30 days — host-side backstop; the tool caps at 7.
 const ALLOWED_KEYS = new Set(['action', 'wake_id', 'process_after', 'prompt', 'in_reply_to', 'dedupe_key']);
@@ -67,6 +70,11 @@ export async function applyScheduleWake(
   const processAfter = new Date(Math.max(fireAtMs, now)).toISOString();
 
   const inserted = await withExistingMailboxSession(session.agent_group_id, session.id, (mailbox) => {
+    // A request the stopped work made, delivered after the runner ended its waits, must not arm a wake now. The
+    // runner re-checks the stamped seq when it picks the wake up, which closes the window between here and the insert.
+    const requestSeq = wakeId !== '' ? mailbox.readOutboundSeq(`${WAIT_REQUEST_ID_PREFIX}${wakeId}`) : null;
+    const stoppedThrough = mailbox.readStateSeq('stopped_through_seq');
+    if (requestSeq !== null && stoppedThrough !== null && requestSeq <= stoppedThrough) return 'stopped' as const;
     const anchoredRouting = inReplyTo ? mailbox.getInboundRoutingAnchor(inReplyTo) : null;
     if (inReplyTo && !anchoredRouting) {
       log.warn('schedule_wake rejected: reply anchor is not in the caller session', {
@@ -89,13 +97,17 @@ export async function applyScheduleWake(
         text: `[system] ${prompt}\n\n(Scheduled wake: bare final text is NOT delivered. Use the send_message tool for anything that should post, following its available schema and communication rules; if nothing needs posting, end with no message at all.)`,
         sender: 'system',
         senderId: 'system',
-        _system: { kind: SCHEDULE_WAKE_SYSTEM_KIND },
+        _system: { kind: SCHEDULE_WAKE_SYSTEM_KIND, ...(requestSeq !== null ? { request_seq: requestSeq } : {}) },
       }),
       processAfter,
       recurrence: null,
     });
   });
 
+  if (inserted === 'stopped') {
+    log.info('schedule_wake dropped: requested by work a person has since stopped', { sessionId: session.id, wakeId });
+    return undefined;
+  }
   if (inserted === undefined) {
     log.warn('schedule_wake rejected: session mailbox is gone', { sessionId: session.id });
     throw new Error('schedule_wake rejected: session mailbox is gone');

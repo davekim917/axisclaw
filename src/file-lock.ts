@@ -58,10 +58,29 @@ export function ensureLockFile(file: string): string {
 }
 
 export interface FileLockOptions {
-  /** How long `flock` itself waits for the lock, in seconds. */
+  /** How long `flock` itself waits for the lock, in seconds; 0 fails at once when another holder has it. */
   waitSec?: number;
   /** Named in the timeout error, so a stuck lock says which one. */
   label?: string;
+  /** A shared lock: any number of shared holders at once, none beside an exclusive one. */
+  shared?: boolean;
+  /**
+   * The most seconds the lock is held. Its holder runs in a session of its own, out of reach of a job-control stop
+   * (Ctrl-Z) of this process, and is killed at the limit, which releases the lock whatever this process is doing.
+   */
+  holdSec?: number;
+}
+
+/** Another holder kept the lock for the whole wait: the lock works and is busy, unlike every other failure here. */
+export class FileLockBusyError extends Error {}
+
+/** `flock`'s exit status when another holder kept the lock; distinct from its own error statuses. */
+const FLOCK_CONFLICT_EXIT = 75;
+
+export interface FileLockHandle {
+  release(): Promise<void>;
+  /** Settles once the lock is gone: released, or ended by `holdSec` or by its holder dying. */
+  ended: Promise<void>;
 }
 
 /**
@@ -74,14 +93,41 @@ export async function withFileLock<T>(
   fn: () => Promise<T> | T,
   options: FileLockOptions = {},
 ): Promise<T> {
+  const lock = await acquireFileLock(lockFile, options);
+  try {
+    return await fn();
+  } finally {
+    await lock.release();
+  }
+}
+
+/**
+ * The lock `withFileLock` takes, held until `release` for a holder whose critical section is not one call. The
+ * dev/ino re-check runs before this resolves.
+ */
+export async function acquireFileLock(lockFile: string, options: FileLockOptions = {}): Promise<FileLockHandle> {
   const waitSec = options.waitSec ?? 120;
   const label = options.label ?? lockFile;
   ensureLockFile(lockFile);
   const before = fs.lstatSync(lockFile);
-  // `read _` parks the holder on stdin: closing stdin in the `finally` releases the lock.
-  const holder = spawn('flock', ['-x', '-w', String(waitSec), lockFile, 'sh', '-c', 'printf ready; read _'], {
-    stdio: ['pipe', 'pipe', 'pipe'],
-  });
+  const wait = waitSec <= 0 ? ['-n'] : ['-w', String(waitSec)];
+  // `read _` parks the holder on stdin: closing stdin in `release` releases the lock.
+  const holder = spawn(
+    'flock',
+    [
+      options.shared ? '-s' : '-x',
+      ...wait,
+      '-E',
+      String(FLOCK_CONFLICT_EXIT),
+      lockFile,
+      ...(options.holdSec === undefined ? [] : ['timeout', '-s', 'KILL', String(options.holdSec)]),
+      'sh',
+      '-c',
+      'printf ready; read _',
+    ],
+    { stdio: ['pipe', 'pipe', 'pipe'], detached: options.holdSec !== undefined },
+  );
+  const ended = new Promise<void>((resolve) => holder.once('close', () => resolve()));
   // Writing to a dead holder's stdin raises an async EPIPE that would be uncaught in the host; the lock is already
   // released.
   holder.stdin.on('error', () => {
@@ -104,7 +150,7 @@ export async function withFileLock<T>(
     const timeout = setTimeout(
       () => {
         abandonHolder();
-        reject(new Error(`timed out acquiring lock for ${label}`));
+        reject(new FileLockBusyError(`timed out acquiring lock for ${label}`));
       },
       (waitSec + 5) * 1000,
     );
@@ -128,23 +174,31 @@ export async function withFileLock<T>(
     holder.once('close', (code) => {
       if (!output.includes('ready')) {
         clearTimeout(timeout);
-        reject(new Error(`failed to acquire lock for ${label} (${code}): ${stderr.trim()}`));
+        reject(
+          code === FLOCK_CONFLICT_EXIT
+            ? new FileLockBusyError(`timed out acquiring lock for ${label}`)
+            : new Error(`failed to acquire lock for ${label} (${code}): ${stderr.trim()}`),
+        );
       }
     });
   });
 
-  try {
-    const after = fs.lstatSync(lockFile);
-    if (!after.isFile() || after.isSymbolicLink() || before.dev !== after.dev || before.ino !== after.ino) {
-      throw new Error(`lock file identity changed for ${label}`);
-    }
-    return await fn();
-  } finally {
-    holder.stdin.end('\n');
-    await new Promise<void>((resolve) => {
+  let released: Promise<void> | null = null;
+  const release = (): Promise<void> =>
+    (released ??= new Promise<void>((resolve) => {
+      holder.stdin.end('\n');
       // A signal-killed holder already closed; waiting for another 'close' would hang forever.
       if (holder.exitCode !== null || holder.signalCode !== null) return resolve();
       holder.once('close', () => resolve());
-    });
+    }));
+  try {
+    const after = fs.lstatSync(lockFile, { throwIfNoEntry: false });
+    if (!after?.isFile() || after.isSymbolicLink() || before.dev !== after.dev || before.ino !== after.ino) {
+      throw new Error(`lock file identity changed for ${label}`);
+    }
+  } catch (err) {
+    await release();
+    throw err;
   }
+  return { release, ended };
 }

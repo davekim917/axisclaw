@@ -32,6 +32,8 @@ export interface StatementFact {
   database?: string | null;
   schema?: string | null;
   warehouse?: string | null;
+  /** Set by the host when `warehouse` is the target's lane warehouse because the file names none. */
+  laneWarehouse?: true;
   /** Set by the classifier for a statement no approval may run. */
   deny?: string;
   grantee?: string | null;
@@ -134,6 +136,27 @@ export function classifyFacts(
   const tier: Tier = ran.length === 0 || denyReasons.length > 0 ? 'deny' : 'card';
   if (ran.length === 0) denyReasons.push('the file runs no statements');
   return { tier, statements, denyReasons, classifierSha256 };
+}
+
+function withLaneWarehouse(c: Classification, lane: string | null): Classification {
+  if (!lane) return c;
+  return {
+    ...c,
+    statements: c.statements.map((s) =>
+      s.tier === 'card' && !s.warehouse ? { ...s, warehouse: lane, laneWarehouse: true as const } : s,
+    ),
+  };
+}
+
+/** What each approved step runs as and on; an approval binds it beside the file's sha256. */
+export function stepContexts(c: unknown): string | null {
+  const statements = (c as { statements?: unknown } | null | undefined)?.statements;
+  if (!Array.isArray(statements)) return null;
+  return JSON.stringify(
+    (statements as Classification['statements'])
+      .filter((s) => s?.tier === 'card')
+      .map((s) => [s.text, s.role ?? null, s.database ?? null, s.schema ?? null, s.warehouse ?? null]),
+  );
 }
 
 export function sha256(text: string | Buffer): string {
@@ -258,11 +281,14 @@ export async function classify(target: SnowflakeTarget, sql: string): Promise<Cl
     );
     const facts = parseFacts(stdout);
     if (!facts) return { error: `the ${target.label} classifier returned output the host can't read` };
-    return classifyFacts(
-      facts,
-      classifierSha,
-      new Set([...target.allowedRoles, target.defaultRole]),
-      new Set(target.schemas),
+    return withLaneWarehouse(
+      classifyFacts(
+        facts,
+        classifierSha,
+        new Set([...target.allowedRoles, target.defaultRole]),
+        new Set(target.schemas),
+      ),
+      target.execute.warehouse,
     );
     // eslint-disable-next-line no-catch-all/no-catch-all -- a crashed or timed-out classifier refuses the request
   } catch (err) {

@@ -16,16 +16,16 @@ import { buildQuestions, productFor, readGroupTaxonomy, triageSupportEmail } fro
 import type { SupportTaxonomy, SupportTriage } from './support-triage.js';
 
 const TAXONOMY: SupportTaxonomy = {
-  productRules: [{ product: 'legacy_sunset', keywords: ['legacy'] }],
+  productRules: [{ product: 'old_catalog', keywords: ['legacy'] }],
   defaultProduct: 'main_product',
-  features: { planner: 'The planner screen.', routes: 'Routes and visits.' },
-  processes: { data_feeds: 'Nightly syncs and file drops.' },
+  features: { catalog: 'The catalog screen.', beds: 'Beds and plantings.' },
+  processes: { mail_runs: 'Parcels and letters.' },
 };
 
 const EMAIL = {
-  subject: 'Route planner broken',
+  subject: 'Seed catalog broken',
   sender: 'person9@fixture1.example.com',
-  bodyText: 'Accounts do not appear.',
+  bodyText: 'Seeds do not appear.',
 };
 
 function jevResponse(answers: Record<string, unknown>, status = 200): typeof fetch {
@@ -35,7 +35,7 @@ function jevResponse(answers: Record<string, unknown>, status = 200): typeof fet
 
 const GOOD = {
   area_type: { type: 'choice', choice: 'feature', confidence: 0.97 },
-  feature: { type: 'choice', choice: 'routes', confidence: 0.93 },
+  feature: { type: 'choice', choice: 'beds', confidence: 0.93 },
   process: { type: 'choice', choice: 'none', confidence: 0.99 },
   category: { type: 'choice', choice: 'bug', confidence: 0.9 },
   urgency: { type: 'score', score: 1.2, confidence: 0.6 },
@@ -60,7 +60,7 @@ describe('triageSupportEmail', () => {
     expect(t).toMatchObject({
       product: 'main_product',
       areaType: 'feature',
-      area: 'routes',
+      area: 'beds',
       areaConfidence: 0.93,
       category: 'bug',
       urgency: 1.2,
@@ -69,11 +69,11 @@ describe('triageSupportEmail', () => {
   });
 
   it('lets a product rule override the default', () => {
-    expect(productFor(TAXONOMY, 'Can we change the Legacy filter?')).toBe('legacy_sunset');
-    expect(productFor(TAXONOMY, 'Route planner broken')).toBe('main_product');
+    expect(productFor(TAXONOMY, 'Can we change the Legacy filter?')).toBe('old_catalog');
+    expect(productFor(TAXONOMY, 'Seed catalog broken')).toBe('main_product');
     expect(productFor(TAXONOMY, 'our legacyfeed failed')).toBe('main_product'); // whole words only
-    const multi = { ...TAXONOMY, productRules: [{ product: 'two_word', keywords: ['Route Planner'] }] };
-    expect(productFor(multi, 'the route-planner is down')).toBe('two_word');
+    const multi = { ...TAXONOMY, productRules: [{ product: 'two_word', keywords: ['Seed Catalog'] }] };
+    expect(productFor(multi, 'the seed-catalog is down')).toBe('two_word');
   });
 
   it('matches product keywords in linear time, even on a hostile email', () => {
@@ -84,8 +84,8 @@ describe('triageSupportEmail', () => {
 
   it('adds a none option to both area questions and asks them speculatively together', () => {
     const q = buildQuestions(TAXONOMY) as Record<string, { criteria: Record<string, string> }>;
-    expect(Object.keys(q.feature.criteria)).toEqual(['planner', 'routes', 'none']);
-    expect(Object.keys(q.process.criteria)).toEqual(['data_feeds', 'none']);
+    expect(Object.keys(q.feature.criteria)).toEqual(['catalog', 'beds', 'none']);
+    expect(Object.keys(q.process.criteria)).toEqual(['mail_runs', 'none']);
   });
 
   it('reports no area for a general email, and none as no area', async () => {
@@ -118,7 +118,7 @@ describe('triageSupportEmail', () => {
       { ...GOOD, urgency: { type: 'score', score: 99, confidence: 0.6 } },
       { ...GOOD, escaped_defect: { type: 'noul', noul: -0.2 } },
       { ...GOOD, escaped_defect: { type: 'choice', choice: 'yes', confidence: 0.9 } },
-      { ...GOOD, feature: { type: 'choice', choice: 'routes' } },
+      { ...GOOD, feature: { type: 'choice', choice: 'beds' } },
       { ...GOOD, feature: { type: 'choice', choice: 'none' } },
     ]) {
       expect(await triageSupportEmail(EMAIL, { ...deps, fetch: jevResponse(answers) })).toBeNull();
@@ -147,7 +147,7 @@ describe('taxonomy validation — nothing in it may stop a dispatch', () => {
     expect(() => readGroupTaxonomy(write({ ...TAXONOMY, productRules: [{ product: 'x', pattern: '(' }] }))).toThrow();
     expect(() => readGroupTaxonomy(write({ ...TAXONOMY, productRules: [{ product: 'x', keywords: [] }] }))).toThrow();
     expect(() => readGroupTaxonomy(write({ ...TAXONOMY, productRules: [{ product: 'x', keywords: ['--'] }] }))).toThrow();
-    expect(() => readGroupTaxonomy(write({ ...TAXONOMY, features: { 'Route Planner': 'x' } }))).toThrow();
+    expect(() => readGroupTaxonomy(write({ ...TAXONOMY, features: { 'Seed Catalog': 'x' } }))).toThrow();
     expect(() => readGroupTaxonomy(write({ ...TAXONOMY, defaultProduct: 'Main Product' }))).toThrow();
   });
 
@@ -177,7 +177,7 @@ describe('dispatch_support_issue with triage', () => {
     model: 'jev-1.13.0',
     product: 'main_product',
     areaType: 'feature',
-    area: 'routes',
+    area: 'beds',
     areaConfidence: 0.93,
     category: 'bug',
     categoryConfidence: 0.9,

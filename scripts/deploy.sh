@@ -5,12 +5,73 @@
 # Writes JSON status to logs/deploy-status.json so the post-restart
 # process can announce the result.
 
-REPO_ROOT="${NANOCLAW_DEPLOY_ROOT:-$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)}"
+DEPLOY_SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)" || exit 1
+REPO_ROOT="${NANOCLAW_DEPLOY_ROOT:-$(dirname "$DEPLOY_SCRIPT_DIR")}"
 cd "$REPO_ROOT" || exit 1
 
 STATUS_FILE="logs/deploy-status.json"
 LOG="logs/deploy.log"
 POST_PULL="${NANOCLAW_DEPLOY_POST_PULL:-0}"
+
+# Single-deployer mode: only the session holding this checkout's repository Anderton
+# claim (scope null; a project or workgroup Anderton holds a scoped one) may deploy.
+# Everyone else sends that session DEPLOY:. The post-pull re-exec checks again, since
+# NANOCLAW_DEPLOY_POST_PULL is only an env var; exec keeps the pid, ancestry and env,
+# so a deploy that passed the first leg passes the second.
+#
+# A descendant of the nanoclaw-v2 service process (a host-run task script) is
+# allowed too, logged as via host.
+#
+# Under one Unix user none of this is unforgeable: any session can set the override.
+# What it buys is that going around the guard is never silent.
+ANDERTON_CLAIM_HELPER="$DEPLOY_SCRIPT_DIR/../container/skills/pr-review-loop/scripts/anderton-claim.sh"
+. "$ANDERTON_CLAIM_HELPER" || {
+  echo "deploy.sh: cannot load the Anderton claim check from $ANDERTON_CLAIM_HELPER; not deploying" >&2
+  exit 4
+}
+
+deploy_caller() {
+  local p="$PPID" chain="" session="" reg
+  while [[ "$p" =~ ^[0-9]+$ ]] && [ "$p" -gt 1 ]; do
+    chain="${chain:+$chain <- }$p $(ps -o comm= -p "$p" 2>/dev/null)"
+    reg="$HOME/.claude/sessions/$p.json"
+    if [ -z "$session" ] && [ -f "$reg" ]; then
+      session="$(jq -r '"\(.name // "unnamed") (session \(.sessionId // "unknown"), pid \(.pid))"' "$reg" 2>/dev/null)"
+    fi
+    p="$(ps -o ppid= -p "$p" 2>/dev/null | tr -d ' ')"
+  done
+  printf 'session: %s\ncaller chain: %s\n' "${session:-none found}" "${chain:-unknown}"
+}
+
+if [ "${ANDERTON_DEPLOY_OVERRIDE:-}" = "operator" ]; then
+  # The re-exec inherits fd 9 on the lock; only the run that started the deploy reports it.
+  if [ "$(readlink /proc/self/fd/9 2>/dev/null)" != "$(realpath -m logs/deploy.lock)" ]; then
+    mkdir -p logs
+    OVERRIDE_REPORT="scripts/deploy.sh ran under ANDERTON_DEPLOY_OVERRIDE=operator, around the repository Anderton.
+when: $(date -u '+%Y-%m-%dT%H:%M:%SZ')
+checkout: $REPO_ROOT at $(git rev-parse --short HEAD 2>/dev/null || echo unknown)
+user: $(id -un 2>/dev/null), pid $$
+$(deploy_caller)"
+    printf '%s Deploy guard overridden\n%s\n' "$(date -u '+%Y-%m-%dT%H:%M:%SZ')" "$OVERRIDE_REPORT" >> "$LOG"
+    if node_modules/.bin/tsx scripts/notify-owner.ts --title "Deploy guard overridden" --body "$OVERRIDE_REPORT" >> "$LOG" 2>&1; then
+      echo "$(date -u '+%Y-%m-%dT%H:%M:%SZ') Override reported through notify-owner" >> "$LOG"
+    else
+      echo "$(date -u '+%Y-%m-%dT%H:%M:%SZ') Override NOT reported: notify-owner failed" >> "$LOG"
+      echo "deploy.sh: could not alert the owner about this override; it is in $LOG" >&2
+    fi
+  fi
+elif anderton_holds_repository_claim "$REPO_ROOT"; then
+  :
+elif host_pid="$(systemctl show -p MainPID --value nanoclaw-v2 2>/dev/null)" &&
+  [[ "$host_pid" =~ ^[0-9]+$ ]] && [ "$host_pid" -gt 1 ] && is_ancestor "$host_pid"; then
+  if [ "$(readlink /proc/self/fd/9 2>/dev/null)" != "$(realpath -m logs/deploy.lock)" ]; then
+    mkdir -p logs
+    echo "$(date -u '+%Y-%m-%dT%H:%M:%SZ') Deploy authorised via host (nanoclaw-v2 MainPID $host_pid is an ancestor), at $(git rev-parse --short HEAD 2>/dev/null || echo unknown)" >> "$LOG"
+  fi
+else
+  echo "deploy.sh: only the repository Anderton deploys; send it DEPLOY: <what and why>" >&2
+  exit 4
+fi
 
 # One deploy at a time. The lock rides on fd 9 so the post-pull re-exec of this
 # script (same process) keeps it: re-locking the same open file description
@@ -31,6 +92,8 @@ PRE_COMMIT="${NANOCLAW_DEPLOY_PRE_COMMIT:-}"
 ROLLBACK_READY=0
 DEPLOY_HANDOFF=0
 IMAGE_SAVED_BASE=""
+IMAGE_SAVED_REF=""
+IMAGE_SAVED_BACKUP_REF=""
 # Units this deploy has asked systemd to restart, recorded BEFORE the attempt so
 # a unit whose restart failed is still put back by the rollback. nanoclaw-v2 is
 # not in here — it restarts last, under its own guard.
@@ -103,8 +166,10 @@ nightly_state_warning() {
     green) return 0 ;;
     red\ *)
       issue="$(GH_PROMPT_DISABLED=1 timeout -s KILL 1.5 gh issue list --repo "$repo" --state open \
-        --search '"Nightly CI is red on main" in:title' --json number --jq '.[0].number // empty' 2>/dev/null)" || issue=""
-      notice="NIGHTLY RED on main since ${verdict#red }${issue:+: #$issue}"
+        --search '"is red on main" in:title' --json number,title --jq '
+          map(select(.title == "Nightly CI is red on main" or .title == "Nightly coverage ratchet is red on main")
+            | "#\(.number)") | join(" ")' 2>/dev/null)" || issue=""
+      notice="NIGHTLY RED on main since ${verdict#red }${issue:+: $issue}"
       ;;
     *) notice="nightly state unknown" ;;
   esac
@@ -239,7 +304,7 @@ restore_before_restart() {
   fi
 
   if [ -n "$IMAGE_SAVED_BASE" ]; then
-    docker tag "${IMAGE_SAVED_BASE}:pre-deploy" "${IMAGE_SAVED_BASE}:latest" >> "$LOG" 2>&1 || true
+    docker tag "${IMAGE_SAVED_BACKUP_REF:-${IMAGE_SAVED_BASE}:pre-deploy}" "${IMAGE_SAVED_REF:-${IMAGE_SAVED_BASE}:latest}" >> "$LOG" 2>&1 || true
   fi
   rm -f data/deploy-rollback.json data/deploy-rollback.json.tmp data/deploy-boot-attempts.json
   echo "$(date -u '+%Y-%m-%dT%H:%M:%SZ') Pre-restart rollback restored ${restored:-nothing}" >> "$LOG"
@@ -259,7 +324,7 @@ if [ "$POST_PULL" != "1" ]; then
   # Automatic rollback uses git reset. Refuse before mutating anything when
   # tracked customizations exist; silently deleting them is never an option.
   if tracked_changes; then
-    write_status "failed" "preflight" "tracked source changes present — commit or stash them before /deploy"
+    write_status "failed" "preflight" "tracked source changes present — commit or stash them before deploying"
     exit 1
   fi
 
@@ -339,58 +404,168 @@ write_status "running" "build" ""
 # `build` is bare `tsc` — it never prunes dist/. A renamed or deleted source
 # file leaves an orphan .js behind that the service (ExecStart runs
 # dist/index.js) still resolves at runtime. Clean first.
-#
-# This also wipes `dist/dashboard-spa/`. That is safe *because* the SPA build
-# gate (scripts/build-dashboard-spa.ts) keeps its bundle cache under `data/`,
-# outside dist/ — so the steps below repopulate the bundle on every deploy
-# whether they rebuild it or restore it. Do not move that cache into dist/.
 rm -rf dist
-
-# Dashboard SPA is a separate Vite project outside the pnpm workspace, so it
-# needs its own install. Without this step `/deploy` could ship server code
-# with stale SPA assets (browser keeps loading the previous bundle hash).
-#
-# MUST run before `pnpm run build` below (#309): `build` reaches `build:spa`,
-# which never installs. If `build:spa` ran first against a deploy that both
-# bumps a dashboard dependency and imports it, the typecheck+vite build fails
-# against the PREVIOUS deploy's stale dashboard/node_modules and the deploy
-# exits before ever reaching the install that would have fixed it. Running
-# the frozen install here first means `build:spa` below always sees
-# dashboard/node_modules that matches the current lockfile.
-#
-# Both this and `build:spa` below route through scripts/build-dashboard-spa.ts,
-# which rebuilds only when the content hash of dashboard/ changed and otherwise
-# restores the cached bundle. Unchanged dashboard/ => this step is a file copy,
-# not a `pnpm install` + `vite build`. DASHBOARD_BUILD_FORCE=1 bypasses it.
-# build-dashboard-spa.ts's cache is only ever seeded by the --install path
-# (depsVerified), so this must also run before `build:spa` for the cache to
-# be populated for that restore.
-write_status "running" "dashboard build" ""
-if ! pnpm run build:dashboard >> "$LOG" 2>&1; then
-  write_status "failed" "dashboard build" "Vite SPA build failed"
-  exit 1
-fi
 
 if ! pnpm run build >> "$LOG" 2>&1; then
   write_status "failed" "build" "TypeScript build failed"
   exit 1
 fi
 
-# Rebuild the container image the host spawns from if any container/ files
-# changed since it was built. The host spawns from CONTAINER_IMAGE
-# (src/config.ts -> getDefaultContainerImage = <install-slug-base>:latest), so
-# we must inspect and rebuild *that exact tag*. The legacy `nanoclaw-agent:v2`
-# name used here was wrong on both base (unslugged) and tag (`v2` vs `latest`):
-# the inspect always missed -> CONTAINER_CHANGES="no-image" -> a full rebuild
-# every deploy, and `build.sh v2` produced a tag nothing ever spawns from, so
-# the container rebuild only ever took effect because the rebuild watcher
-# (which builds the correct tag) happened to run too. Mirrors the fix already
-# in src/container-rebuild-watcher.ts.
-PROJECT_ROOT="$(pwd)"
-# shellcheck source=setup/lib/install-slug.sh
-source "setup/lib/install-slug.sh"
-SPAWN_TAG="latest"
-SPAWN_IMAGE="$(container_image_base):${SPAWN_TAG}"
+resolve_spawn_image() {
+  node --input-type=module -e '
+      import { execFileSync } from "node:child_process";
+      import fs from "node:fs";
+      const fail = (msg) => {
+        process.stderr.write(`deploy: ${msg}\n`);
+        process.exit(1);
+      };
+      const unitConfigErr = "set CONTAINER_IMAGE in .env, not in the systemd unit";
+      const shellImage = process.env.CONTAINER_IMAGE || "";
+      const shellBase = process.env.CONTAINER_IMAGE_BASE || "";
+      delete process.env.CONTAINER_IMAGE;
+      delete process.env.CONTAINER_IMAGE_BASE;
+
+      let rawBuf;
+      try {
+        rawBuf = execFileSync(
+          "systemctl",
+          [
+            "show",
+            "--no-pager",
+            "--property=Environment",
+            "--property=PassEnvironment",
+            "--property=UnsetEnvironment",
+            "--property=EnvironmentFiles",
+            "nanoclaw-v2.service",
+          ],
+          { stdio: ["ignore", "pipe", "pipe"] },
+        );
+      } catch (err) {
+        if (err && err.code === "ENOENT") {
+          fail("systemctl not found — refusing to resolve CONTAINER_IMAGE without service environment");
+        }
+        fail("systemctl show failed for nanoclaw-v2.service — refusing to resolve CONTAINER_IMAGE without service environment");
+      }
+      if (rawBuf.includes(0)) {
+        fail("NUL byte not allowed in systemd unit properties");
+      }
+      let unitProps;
+      try {
+        unitProps = new TextDecoder("utf-8", { fatal: true }).decode(rawBuf);
+      } catch {
+        fail("invalid UTF-8 in systemctl show output");
+      }
+
+      const imageNeedle = Buffer.from("CONTAINER_IMAGE", "utf8");
+      const inspectEnvFile = (filePath, ignoreErrors) => {
+        if (/[*?[]/.test(filePath)) {
+          fail(`wildcard EnvironmentFile path (${filePath}) is not supported — list explicit files before deploying`);
+        }
+        let stat;
+        try {
+          stat = fs.statSync(filePath);
+        } catch (err) {
+          if (err && err.code === "ENOENT" && ignoreErrors) return;
+          fail(`cannot read systemd EnvironmentFile (${filePath}): ${err && err.code ? err.code : String(err)}`);
+        }
+        if (stat.isDirectory()) {
+          if (ignoreErrors) return;
+          fail(`systemd EnvironmentFile (${filePath}) is a directory, not a regular file`);
+        }
+        if (!stat.isFile()) {
+          fail(unitConfigErr);
+        }
+        let fileBuf;
+        try {
+          fileBuf = fs.readFileSync(filePath);
+        } catch (err) {
+          fail(`cannot read systemd EnvironmentFile (${filePath}): ${err && err.code ? err.code : String(err)}`);
+        }
+        if (fileBuf.includes(imageNeedle)) {
+          fail(unitConfigErr);
+        }
+        if (!ignoreErrors) {
+          if (fileBuf.includes(0)) {
+            fail(`NUL byte not allowed in required systemd EnvironmentFile (${filePath})`);
+          }
+          try {
+            new TextDecoder("utf-8", { fatal: true }).decode(fileBuf);
+          } catch {
+            fail(`invalid UTF-8 in required systemd EnvironmentFile (${filePath})`);
+          }
+        }
+      };
+
+      let sawEnvironment = false;
+      const envFiles = [];
+      for (const line of unitProps.split(/\r?\n/)) {
+        if (line.startsWith("EnvironmentFiles=")) {
+          const rest = line.slice("EnvironmentFiles=".length);
+          if (rest.length > 0) {
+            const m = rest.match(/^(.*) \(ignore_errors=(yes|no)\)$/);
+            if (!m || !m[1]) {
+              fail(`malformed EnvironmentFiles= entry (${rest})`);
+            }
+            envFiles.push({ filePath: m[1], ignoreErrors: m[2] === "yes" });
+          }
+        } else if (line.startsWith("Environment=")) {
+          sawEnvironment = true;
+          if (line.slice("Environment=".length).includes("CONTAINER_IMAGE")) {
+            fail(unitConfigErr);
+          }
+        } else if (line.startsWith("PassEnvironment=")) {
+          if (line.slice("PassEnvironment=".length).includes("CONTAINER_IMAGE")) {
+            fail(unitConfigErr);
+          }
+        } else if (line.startsWith("UnsetEnvironment=")) {
+          if (line.slice("UnsetEnvironment=".length).includes("CONTAINER_IMAGE")) {
+            fail(unitConfigErr);
+          }
+        }
+      }
+      if (!sawEnvironment) {
+        fail("systemctl show output missing Environment= for nanoclaw-v2.service");
+      }
+      for (const { filePath, ignoreErrors } of envFiles) {
+        inspectEnvFile(filePath, ignoreErrors);
+      }
+
+      const hasCtrlOrWs = (s) => /[\x00-\x20\x7f]/.test(s);
+      const { CONTAINER_IMAGE, CONTAINER_IMAGE_BASE } = await import("./dist/config.js");
+      if (shellImage && shellImage !== CONTAINER_IMAGE) {
+        fail(`ambient CONTAINER_IMAGE (${shellImage}) disagrees with .env CONTAINER_IMAGE (${CONTAINER_IMAGE}) — update .env or unset CONTAINER_IMAGE`);
+      }
+      if (shellBase && shellBase !== CONTAINER_IMAGE_BASE) {
+        fail(`ambient CONTAINER_IMAGE_BASE (${shellBase}) disagrees with .env CONTAINER_IMAGE_BASE (${CONTAINER_IMAGE_BASE}) — update .env or unset CONTAINER_IMAGE_BASE`);
+      }
+      const ref = CONTAINER_IMAGE;
+      if (hasCtrlOrWs(ref) || hasCtrlOrWs(CONTAINER_IMAGE_BASE)) {
+        fail(`resolved CONTAINER_IMAGE/CONTAINER_IMAGE_BASE contains whitespace or control characters (ref=${JSON.stringify(ref)}, base=${JSON.stringify(CONTAINER_IMAGE_BASE)})`);
+      }
+      if (ref.includes("@") || CONTAINER_IMAGE_BASE.includes("@")) {
+        fail(`digest-pinned CONTAINER_IMAGE (${ref}) cannot be built or tagged — configure a taggable repository:tag reference`);
+      }
+      const lastSlash = ref.lastIndexOf("/");
+      const lastColon = ref.lastIndexOf(":");
+      const hasTag = lastColon > lastSlash;
+      const base = hasTag ? ref.slice(0, lastColon) : (ref || CONTAINER_IMAGE_BASE);
+      const tag = hasTag ? ref.slice(lastColon + 1) : "latest";
+      const backupTag = tag === "pre-deploy" ? "pre-deploy-backup" : "pre-deploy";
+      const backupRef = `${base}:${backupTag}`;
+      if (!ref || !base || !tag || backupRef === ref || [ref, base, tag, backupRef].some(hasCtrlOrWs)) {
+        fail(`invalid spawn image resolution (ref=${JSON.stringify(ref)}, backup=${JSON.stringify(backupRef)})`);
+      }
+      process.stdout.write(`${ref}\t${base}\t${tag}\t${backupRef}\n`);
+    '
+}
+
+if ! RESOLVE_OUT="$(resolve_spawn_image 2>> "$LOG")" \
+  || ! IFS=$'\t' read -r SPAWN_IMAGE SPAWN_IMAGE_BASE SPAWN_TAG SPAWN_BACKUP_IMAGE <<< "$RESOLVE_OUT" \
+  || [ -z "$SPAWN_IMAGE" ] || [ -z "$SPAWN_IMAGE_BASE" ] || [ -z "$SPAWN_BACKUP_IMAGE" ] \
+  || [ "$SPAWN_BACKUP_IMAGE" = "$SPAWN_IMAGE" ]; then
+  write_status "failed" "container image" "could not resolve CONTAINER_IMAGE from dist/config.js — check deploy.log"
+  exit 1
+fi
 
 # Compare the commit baked into the image (nanoclaw.commit LABEL, stamped by
 # container/build.sh) against HEAD. Created-timestamp + `git log --before`
@@ -405,14 +580,17 @@ else
 fi
 if [ -n "$CONTAINER_CHANGES" ]; then
   # Keep the current spawn image reachable for the crash guard's rollback:
-  # the rebuild replaces :latest, so retag it first. Record that THIS deploy
-  # saved it — the guard must never retag a stale tag from an older deploy.
+  # the rebuild replaces SPAWN_IMAGE, so retag it to a distinct backup tag first.
+  # Record that THIS deploy saved it — the guard must never retag a stale tag
+  # from an older deploy.
   if docker inspect "$SPAWN_IMAGE" >/dev/null 2>&1; then
-    if ! docker tag "$SPAWN_IMAGE" "$(container_image_base):pre-deploy" >> "$LOG" 2>&1; then
+    if ! docker tag "$SPAWN_IMAGE" "$SPAWN_BACKUP_IMAGE" >> "$LOG" 2>&1; then
       write_status "failed" "container snapshot" "could not preserve the current agent image — build not started"
       exit 1
     fi
-    IMAGE_SAVED_BASE="$(container_image_base)"
+    IMAGE_SAVED_BASE="$SPAWN_IMAGE_BASE"
+    IMAGE_SAVED_REF="$SPAWN_IMAGE"
+    IMAGE_SAVED_BACKUP_REF="$SPAWN_BACKUP_IMAGE"
   fi
   echo "$(date -u '+%Y-%m-%dT%H:%M:%SZ') Container changed (or image unlabeled), rebuilding ${SPAWN_IMAGE}..." >> "$LOG"
   write_status "running" "container build" ""
@@ -608,6 +786,8 @@ if [ -z "$MIGRATION_CHANGES" ]; then
   # shellcheck disable=SC2086
   if ! NANOCLAW_ROLLBACK_COMMIT="$PRE_COMMIT" \
     NANOCLAW_ROLLBACK_IMAGE_BASE="$IMAGE_SAVED_BASE" \
+    NANOCLAW_ROLLBACK_IMAGE_REF="${IMAGE_SAVED_REF:-}" \
+    NANOCLAW_ROLLBACK_IMAGE_BACKUP_REF="${IMAGE_SAVED_BACKUP_REF:-}" \
     NANOCLAW_ROLLBACK_TIMESTAMP="$(date -u '+%Y-%m-%dT%H:%M:%SZ')" \
     NANOCLAW_ROLLBACK_NODE="$(node --version 2>/dev/null)" \
     NANOCLAW_ROLLBACK_UNITS="$(printf '%s\n' $RESTART_ATTEMPTED_UNITS)" \

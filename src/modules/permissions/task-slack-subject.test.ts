@@ -131,7 +131,7 @@ describe('resolveSlackSafetyMessagingGroupId', () => {
   it('resolves a task session to the destination it posts to', async () => {
     // The regression: this used to return null, so the gate fail-closed and
     // every scheduled fire spawned under the `-noslack` identity.
-    const s = await makeSession('sess-task', taskThreadId('career-journal-daily-c1fe'));
+    const s = await makeSession('sess-task', taskThreadId('example-journal-daily-0001'));
     addTaskRow('sess-task', 'discord', DM_PLATFORM);
     expect(await resolveSlackSafetyMessagingGroupId(s)).toBe('mg-dm');
   });
@@ -144,7 +144,7 @@ describe('resolveSlackSafetyMessagingGroupId', () => {
   // would fail to resolve its route and fall through to the fail-closed null —
   // which is what spawns every scheduled fire under the `-noslack` identity.
   it("threads the replaced open's 5s timeout and journal recovery, not the fan-out defaults", async () => {
-    const s = await makeSession('sess-task-opts', taskThreadId('career-journal-daily-c1fe'));
+    const s = await makeSession('sess-task-opts', taskThreadId('example-journal-daily-0001'));
     addTaskRow('sess-task-opts', 'discord', DM_PLATFORM);
     readOptions.last = undefined;
 

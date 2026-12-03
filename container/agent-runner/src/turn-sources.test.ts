@@ -400,6 +400,22 @@ describe('summarizeSources', () => {
     ).toBeNull();
   });
 
+  it("treats a query on Looker's own usage logs as metadata: not counted, not named", () => {
+    const activity = (model: string) =>
+      looker('query', { model, explore: 'history', fields: ['history.query_run_count'] });
+    expect(summarizeSources([activity('system__activity'), activity('i__looker')])).toBeNull();
+    const mixed = summarizeSources([
+      activity('system__activity'),
+      looker('query', { model: 'acme_retail', explore: 'orders', fields: ['orders.count'] }),
+      activity('system__activity'),
+    ]);
+    expect(mixed?.systems).toHaveLength(1);
+    expect(mixed?.systems[0].calls).toBe(1);
+    expect(mixed?.systems[0].objects.map((o) => o.kind === 'explore' && `${o.model}.${o.explore}`)).toEqual([
+      'acme_retail.orders',
+    ]);
+  });
+
   it('keeps a read whose other relation cannot be named, and a quoted table that only looks like a catalog view', () => {
     expect(
       summarizeSources([

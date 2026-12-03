@@ -14,6 +14,7 @@ import { promisify } from 'util';
 import { OneCLI } from '@onecli-sh/sdk';
 
 import { agentRunnerSourcePath } from './agent-runner-source.js';
+import { codexPluginSnapshotMounts } from './codex-plugin-snapshots.js';
 import { assertWikiActorConfig, wikiEnrollment } from './wiki-admission/policy.js';
 import { privateWikiRuntime, wikiProviderContribution, wikiRuntimeEnvironment } from './wiki-admission/runtime.js';
 import { getHostCapabilities } from './capabilities.js';
@@ -33,6 +34,7 @@ import {
   HOST_LEASE_TTL_MS,
   INSTALL_SLUG,
   MAX_CONCURRENT_CONTAINERS,
+  MERGE_AUTHORITY_PATH,
   ONECLI_API_KEY,
   ONECLI_URL,
   OPENCODE_FLEET_SECRET,
@@ -84,11 +86,20 @@ import {
 } from './agent-runner-image-check.js';
 import { claudeOauthSlots, spentClaudeSlots } from './claude-accounts.js';
 import {
+  admitCodexLogin,
+  holdCodexLoginLeasesUntilListed,
+  releaseCodexLoginLeases,
+  assertNoHostCodexLoginMount,
+  CodexLoginBusyError,
+  codexAccountRing,
   codexStartHome,
-  resolveCodexAuthDir,
-  resolveCodexAuthFallbacks,
-  type CodexAuthFallback,
+  linkCodexLogin,
+  issueCodexLoginIds,
+  scrubSessionCodexCredentials,
+  unlinkCodexLogin,
+  type CodexAccount,
 } from './codex-accounts.js';
+import type { FileLockHandle } from './file-lock.js';
 import { MIN_RETRY_INTERVAL_MS, requestContainerRebuild } from './container-rebuild-watcher.js';
 import { EGRESS_NETWORK, egressNetworkArgs, ensureEgressNetwork } from './egress-lockdown.js';
 import {
@@ -98,8 +109,8 @@ import {
   replaceUntrustedFile,
 } from './fs-safety.js';
 import { composeGroupClaudeMd } from './claude-md-compose.js';
-import { claudeSpawnEnv } from './claude-spawn-defaults.js';
-import { CODEX_FAMILY_DEFAULTS } from './flag-parser.js';
+import { CLAUDE_FORK_SUBAGENT_OPT_OUT, claudeSpawnEnv } from './claude-spawn-defaults.js';
+import { CODEX_FAMILY_DEFAULTS, vocabFor } from './flag-parser.js';
 import { readEnvFileMatching } from './env.js';
 import {
   FLOWCTL_NO_PROXY_HOSTS,
@@ -128,18 +139,24 @@ import {
 import { getHostInstanceId, startHostInstanceLease } from './host-instance.js';
 import { getMessagingGroup } from './db/messaging-groups.js';
 import { getSession, SESSION_BY_ID_SQL, updateSession } from './db/sessions.js';
-import { buildCentralProjection } from './db/per-agent-projections.js';
+import {
+  archiveProjectionPath,
+  buildCentralProjection,
+  removeArchiveProjectionStamp,
+} from './db/per-agent-projections.js';
 import { ensureArchiveProjection } from './db/archive-projection-worker.js';
 import { initGroupFilesystem } from './group-init.js';
 import { stopTypingRefresh } from './modules/typing/index.js';
 import { copySecretFile, DBT_CONTAINER_DIR, stageDbtProfiles, tagSnowflakeConnections } from './credential-stage.js';
 import { log } from './log.js';
+import { recordOwnerOnlyFlag, spawnReadsConfigStrictly } from './owner-only.js';
 import { applyOnecliContainerConfig, describeDiagnosis } from './onecli-apply.js';
 import { previewProxyEnv } from './modules/preview/preview-identity.js';
 import {
   applyOnecliSecrets,
   assertNotReservedIdentity,
   ensureOnecliAgent,
+  resolveOnecliSpawnIdentity,
   resolveSpawnSecrets,
   slackUserTokenSecrets,
 } from './onecli-secrets.js';
@@ -154,6 +171,7 @@ import {
 import { browserStateMount, privateBrowserStateMount } from './modules/browser-takeover/state-dir.js';
 import { endPreviewForContainer } from './modules/preview/service.js';
 import { validateAdditionalMounts } from './modules/mount-security/index.js';
+import { removeSessionAgyLogin } from './providers/agy-login.js';
 import { assertMountSourcesPinned, exposedReadonlyOverlays, pinMountSources } from './mount-source-gate.js';
 import {
   isInside,
@@ -195,12 +213,18 @@ import { filterConfigSections, isToolEnabled } from './scoped-env.js';
 import './providers/index.js';
 import {
   getProviderContainerConfig,
+  providerChannelDefaultEnv,
   providerProvidesAgentSurfaces,
   type ProviderContainerContribution,
   type VolumeMount,
 } from './providers/provider-container-registry.js';
-import { buildContainerCodexConfig, CODEX_CHANNEL_DEFAULT_ENV } from './providers/codex.js';
-import { OPENCODE_XDG_CONTAINER_PATH, OPENCODE_XDG_ENV, stageOpenCodeXdg } from './providers/opencode.js';
+import { buildContainerCodexConfig, removeCodexRemoteCatalog } from './providers/codex.js';
+import {
+  OPENCODE_CONFIG_CONTAINER_PATH,
+  OPENCODE_XDG_CONTAINER_PATH,
+  OPENCODE_XDG_ENV,
+  stageOpenCodeXdg,
+} from './providers/opencode.js';
 import { getSessionClaudeMounts } from './session-claude-mounts.js';
 import { getAgentMailbox } from './mailbox/index.js';
 import { assertHostOwnedInboundDb, hostInboundMounts, migrateInboundDbToHostDir } from './modules/mailbox/index.js';
@@ -209,7 +233,6 @@ import {
   heartbeatPath,
   markContainerRunning,
   markContainerStopped,
-  _emitContainerStateEvent,
   sessionContextPath,
   sessionDir,
   withExistingMailboxSession,
@@ -249,6 +272,7 @@ import { folderDbEnvNames } from './folder-db-env.js';
 import { neutralReviewerReposEnvArgs } from './neutral-reviewer-repos.js';
 import { effectiveExcludePlugins, WORKGROUP_EXCLUDE_PLUGINS_ENV } from './plugin-exclusions.js';
 import type { AgentGroup, Session } from './types.js';
+import { openCodeModelAliases } from './opencode-model-aliases.js';
 
 // The same 610s as the runner bridge's cap in looker-mcp.ts: just past toolbox's own 600s Looker timeout.
 const LOOKER_TOOL_TIMEOUT_MS = 610_000;
@@ -312,11 +336,16 @@ export function gitIdentityEnv(identity?: GitIdentity): Record<string, string> {
 const onecli = new OneCLI({ url: ONECLI_URL, apiKey: ONECLI_API_KEY, timeout: 30_000 });
 
 /**
- * Emitted for every provider and both spawn branches: a Claude-primary group can fall back to Codex, whose CLI
- * has no family aliases of its own.
+ * Emitted for every provider and both spawn branches: a Claude-primary group can fall back to Codex or OpenCode,
+ * neither of which knows these words. The OpenCode map comes off the runner's registry entries.
  */
-export function codexFamilyAliasEnv(): string[] {
-  return ['-e', `NANOCLAW_CODEX_MODEL_ALIASES=${JSON.stringify(CODEX_FAMILY_DEFAULTS)}`];
+export function modelAliasEnv(): string[] {
+  return [
+    '-e',
+    `NANOCLAW_CODEX_MODEL_ALIASES=${JSON.stringify(CODEX_FAMILY_DEFAULTS)}`,
+    '-e',
+    `NANOCLAW_OPENCODE_MODEL_ALIASES=${JSON.stringify(openCodeModelAliases())}`,
+  ];
 }
 
 /**
@@ -338,6 +367,8 @@ interface ActiveContainerEntry {
    */
   spawnedAt: number;
   adopted: boolean;
+  /** The provider this host spawned it on; unknown for an adopted entry. */
+  provider?: string;
   /** null for an adopted entry: this host holds no lease for a container it did not spawn. */
   storageActivity: StorageActivityLease | null;
   claimIncarnation?: number;
@@ -529,6 +560,12 @@ export function isAdoptedContainer(sessionId: string): boolean {
 
 export function getAdoptedSessionIds(): string[] {
   return [...activeContainers.entries()].filter(([, entry]) => entry.adopted).map(([sessionId]) => sessionId);
+}
+
+/** The provider this host spawned the session's running container on, or null when it did not spawn one. */
+export function containerSpawnProvider(sessionId: string): string | null {
+  const entry = activeContainers.get(sessionId);
+  return entry && !entry.adopted ? (entry.provider ?? null) : null;
 }
 
 /**
@@ -1065,9 +1102,11 @@ async function spawnReservedContainer(caller: Session, guard?: WakeGuard): Promi
     // Read once at the spawn boundary; this snapshot supplies the workgroup and every spawn option.
     spawnContainerConfig = readContainerConfigForSpawn(
       spawnAgentGroup.folder,
-      process.env.NANOCLAW_CONTAINER_SPAWN_WORKGROUP_ALLOWLIST !== undefined,
+      process.env.NANOCLAW_CONTAINER_SPAWN_WORKGROUP_ALLOWLIST !== undefined ||
+        (await spawnReadsConfigStrictly(session.agent_group_id)),
     );
     spawnWorkgroupId = await resolveWorkgroupIdAtSpawn(spawnAgentGroup, spawnContainerConfig);
+    await recordOwnerOnlyFlag(session.agent_group_id, spawnContainerConfig.owner_only);
   } catch (err) {
     log.warn('Container wake rejected — unable to resolve authoritative spawn configuration', {
       sessionId: session.id,
@@ -1438,182 +1477,204 @@ async function spawnContainer(
     agentGroup,
     containerConfig,
     workgroupAccess.excludePlugins,
+    resolvedWgId ?? agentGroup.workgroup_id ?? agentGroup.folder,
+    providerDecision.fallbackApplied,
   );
 
   const buildMountsStartedAt = Date.now();
-  const mounts = await buildMounts(
-    agentGroup,
-    session,
-    containerConfig,
-    provider,
-    contribution,
-    resolvedWgId,
-    workgroupAccess,
-  );
-  logSpawnStage('build-mounts', buildMountsStartedAt);
-  const containerName = `${CONTAINER_NAME_PREFIX}${agentGroup.folder}-${Date.now()}`;
-  const agentIdentifier = agentGroup.id;
-  // Per-wiring defaults outrank container.json; sessions with no messaging group skip the lookup.
-  let channelDefaultModel: string | null = null;
-  let channelDefaultEffort: string | null = null;
-  let channelDefaultTone: string | null = null;
-  let channelInstructionsProfile: string | null = null;
-  if (session.messaging_group_id) {
-    const { getMessagingGroupAgentByPair } = await import('./db/messaging-groups.js');
-    const wiring = await getMessagingGroupAgentByPair(session.messaging_group_id, agentGroup.id);
-    if (wiring) {
-      channelDefaultModel = wiring.default_model;
-      channelDefaultEffort = wiring.default_effort;
-      channelDefaultTone = wiring.default_tone;
-      channelInstructionsProfile = wiring.instructions_profile;
-    }
-  }
-
-  // For a task session (no messaging group) this is the series' delivery destination, so the Slack gate judges
-  // where the task posts instead of failing closed on null.
-  const { resolveSlackSafetyMessagingGroupId } = await import('./modules/permissions/task-slack-subject.js');
-  const slackSafetyMessagingGroupId = await resolveSlackSafetyMessagingGroupId(session);
-
-  const args = await buildContainerArgs(
-    mounts,
-    containerName,
-    session.id,
-    agentGroup,
-    containerConfig,
-    provider,
-    contribution,
-    agentIdentifier,
-    {
-      channelDefaultModel,
-      channelDefaultEffort,
-      channelDefaultTone,
-      channelInstructionsProfile,
-    },
-    session.messaging_group_id ?? null,
-    resolvedWgId,
-    providerDecision.fallbackApplied,
-    session.thread_id ?? null,
-    repositoryWorkUnit,
-    slackSafetyMessagingGroupId,
-    mailboxEnvironment,
-    workgroupAccess,
-  );
-
-  // Credentials go in a 0600 host-only env file, never `docker run -e KEY=value` (visible to any host process on
-  // the command line). It lives in the host-private `.context` dir, never `<session>/.host`, which is mounted
-  // read-only into the container.
-  const dockerEnvironmentDir = path.dirname(sessionContextPath(agentGroup.id, session.id));
-
-  // Deliberately AFTER buildContainerArgs: that resolves the GitHub token, and the snapshot's expiresAt must
-  // describe the credential this spawn injects.
-  if (!wikiActor) await writeCapabilitiesSnapshot(agentGroup.id, session.id, slackSafetyMessagingGroupId, resolvedWgId);
-
-  log.info('Spawning container', { sessionId: session.id, agentGroup: agentGroup.name, containerName });
-
-  // THE CROSS-PROCESS SPAWN FENCE: winning the claim licenses touching this session's runtime state (the heartbeat
-  // clear below included).
-  const claimIncarnation = await claimSessionRun(session.id, containerName);
-  if (claimIncarnation === null) {
-    throw new Error(`session ${session.id} is claimed by another live host process — not spawning a duplicate`);
-  }
-
-  // THE GUARD POINT and the spawn, in ONE synchronous block under the central lease: the only place where "still
-  // true?" and "the process now exists" are adjacent, and a test pins that nothing is awaited between them.
-  // Pending kills are checked here too; nothing awaits between that check and registration, so a kill either
-  // lands here or takes the running-container path.
-  let channel: SupervisionChannel;
-  let dockerEnvironmentFile: string | null = null;
-  const stderrTail: string[] = [];
-  // ChildProcess emits `close` after `error`; finalize this exact channel once.
-  let finalized = false;
-  const finalizeContainer = (): void => {
-    if (finalized) return;
-    finalized = true;
-    removeDockerEnvironmentFile(dockerEnvironmentFile);
-    dockerEnvironmentFile = null;
-    finalizeSession(session.id, channel, storageActivity, containerName);
-  };
+  // Held from the logins' checks until the container is listed running; released on any failure before that.
+  const codexLeases: FileLockHandle[] = [];
+  let codexLeasesHeld = false;
   try {
-    await withCentralSync(() => {
-      // Clear any orphan heartbeat: its stale mtime could trigger an immediate ceiling kill before the new
-      // container touches the file.
-      fs.rmSync(heartbeatPath(agentGroup.id, session.id), { force: true });
-
-      // Shutdown may have begun during async preparation; refuse so stopAllContainers cannot miss this spawn.
-      if (containerShutdownInProgress) {
-        throw new Error('Container spawn cancelled because host shutdown is in progress');
+    const mounts = await buildMounts(
+      agentGroup,
+      session,
+      containerConfig,
+      provider,
+      contribution,
+      resolvedWgId,
+      workgroupAccess,
+      { imageRef: spawnImageRef, codexVersion: depsCheck.codexVersion ?? null },
+      codexLeases,
+    );
+    logSpawnStage('build-mounts', buildMountsStartedAt);
+    const containerName = `${CONTAINER_NAME_PREFIX}${agentGroup.folder}-${Date.now()}`;
+    const agentIdentifier = agentGroup.id;
+    // Per-wiring defaults outrank container.json; sessions with no messaging group skip the lookup.
+    let channelDefaultModel: string | null = null;
+    let channelDefaultEffort: string | null = null;
+    let channelDefaultTone: string | null = null;
+    let channelInstructionsProfile: string | null = null;
+    if (session.messaging_group_id) {
+      const { getMessagingGroupAgentByPair } = await import('./db/messaging-groups.js');
+      const wiring = await getMessagingGroupAgentByPair(session.messaging_group_id, agentGroup.id);
+      if (wiring) {
+        channelDefaultModel = wiring.default_model;
+        channelDefaultEffort = wiring.default_effort;
+        channelDefaultTone = wiring.default_tone;
+        channelInstructionsProfile = wiring.instructions_profile;
       }
-      const lateCancellation = pendingKillCancellation(session.id);
-      if (lateCancellation) throw lateCancellation;
-      const guardRefusal = wakeRefusalFrom(guard);
-      if (guardRefusal !== null) {
-        throw new Error(`Container spawn refused by its guard: ${guardRefusal}`);
-      }
-      const dockerEnvironment = materializeDockerEnvironment(args, dockerEnvironmentDir, session.id);
-      dockerEnvironmentFile = dockerEnvironment.file;
-      const mountPinCheckStartedAt = Date.now();
-      assertMountSourcesPinned(mounts);
-      logSpawnStage('mount-sources-pinned', mountPinCheckStartedAt);
-      const child = spawn(CONTAINER_RUNTIME_BIN, dockerEnvironment.args, { stdio: ['ignore', 'pipe', 'pipe'] });
+    }
 
-      channel = { kind: 'spawned', process: child };
-      activeContainers.set(session.id, {
-        channel,
-        containerName,
-        spawnedAt: Date.now(),
-        adopted: false,
-        storageActivity,
-        claimIncarnation,
-      });
+    // For a task session (no messaging group) this is the series' delivery destination, so the Slack gate judges
+    // where the task posts instead of failing closed on null.
+    const { resolveSlackSafetyMessagingGroupId } = await import('./modules/permissions/task-slack-subject.js');
+    const slackSafetyMessagingGroupId = await resolveSlackSafetyMessagingGroupId(session);
 
-      // Every child listener is attached HERE, in the same synchronous turn as the spawn: a runtime that cannot
-      // launch emits `error` from a nextTick queued inside it, and an `error` with no listener crashes the host.
+    const args = await buildContainerArgs(
+      mounts,
+      containerName,
+      session.id,
+      agentGroup,
+      containerConfig,
+      provider,
+      contribution,
+      agentIdentifier,
+      {
+        channelDefaultModel,
+        channelDefaultEffort,
+        channelDefaultTone,
+        channelInstructionsProfile,
+      },
+      session.messaging_group_id ?? null,
+      resolvedWgId,
+      providerDecision.fallbackApplied,
+      session.thread_id ?? null,
+      repositoryWorkUnit,
+      slackSafetyMessagingGroupId,
+      mailboxEnvironment,
+      workgroupAccess,
+      () => assertSpawnNotCancelled(session.id),
+    );
 
-      // Keep a stderr tail for a non-zero exit: a container that dies at boot explains itself only here.
-      captureContainerStderr(child.stderr, containerName, stderrTail);
+    // Credentials go in a 0600 host-only env file, never `docker run -e KEY=value` (visible to any host process on
+    // the command line). It lives in the host-private `.context` dir, never `<session>/.host`, which is mounted
+    // read-only into the container.
+    const dockerEnvironmentDir = path.dirname(sessionContextPath(agentGroup.id, session.id));
 
-      // stdout is unused in v2 (all IO is via session DB)
-      child.stdout?.on('data', () => {});
+    // Deliberately AFTER buildContainerArgs: that resolves the GitHub token, and the snapshot's expiresAt must
+    // describe the credential this spawn injects.
+    if (!wikiActor)
+      await writeCapabilitiesSnapshot(agentGroup.id, session.id, slackSafetyMessagingGroupId, resolvedWgId);
 
-      // No host-side idle timeout: stuck detection is host-sweep's (heartbeat mtime, claim age, container_state).
+    log.info('Spawning container', { sessionId: session.id, agentGroup: agentGroup.name, containerName });
 
-      child.on('close', (code) => {
-        finalizeContainer();
-        const hostStopped = !settleUnexpectedExit(session.id, containerName);
-        // code null = killed by signal (normal shutdown path), not a boot failure.
-        if (code === 137) {
-          log.warn('Container exited 137 — likely OOM kill or forced SIGKILL', {
-            sessionId: session.id,
-            containerName,
-            memoryRequestMb: effectiveResources.memory.requestMb,
-            memoryLimitMb: effectiveResources.memory.limitMb,
-            stderrTail,
-          });
-        } else if (hostStopped) {
-          // A host stop exits 143 by design; logging it as non-zero would fire the crash-loop vital on every reap.
-          log.info('Container stopped by host', { sessionId: session.id, code, containerName });
-        } else if (code !== 0 && code !== null && stderrTail.length > 0) {
-          log.warn('Container exited non-zero', { sessionId: session.id, code, containerName, stderrTail });
-        } else {
-          log.info('Container exited', { sessionId: session.id, code, containerName });
+    // THE CROSS-PROCESS SPAWN FENCE: winning the claim licenses touching this session's runtime state (the heartbeat
+    // clear below included).
+    const claimIncarnation = await claimSessionRun(session.id, containerName);
+    if (claimIncarnation === null) {
+      throw new Error(`session ${session.id} is claimed by another live host process — not spawning a duplicate`);
+    }
+
+    // THE GUARD POINT and the spawn, in ONE synchronous block under the central lease: the only place where "still
+    // true?" and "the process now exists" are adjacent, and a test pins that nothing is awaited between them.
+    // Pending kills are checked here too; nothing awaits between that check and registration, so a kill either
+    // lands here or takes the running-container path.
+    let channel: SupervisionChannel;
+    let dockerEnvironmentFile: string | null = null;
+    const stderrTail: string[] = [];
+    // ChildProcess emits `close` after `error`; finalize this exact channel once.
+    let finalized = false;
+    const finalizeContainer = (): void => {
+      if (finalized) return;
+      finalized = true;
+      removeDockerEnvironmentFile(dockerEnvironmentFile);
+      dockerEnvironmentFile = null;
+      finalizeSession(session.id, channel, storageActivity, containerName);
+    };
+    try {
+      await withCentralSync(() => {
+        // Clear any orphan heartbeat: its stale mtime could trigger an immediate ceiling kill before the new
+        // container touches the file.
+        fs.rmSync(heartbeatPath(agentGroup.id, session.id), { force: true });
+
+        // Shutdown may have begun during async preparation; refuse so stopAllContainers cannot miss this spawn.
+        assertSpawnNotCancelled(session.id);
+        const guardRefusal = wakeRefusalFrom(guard);
+        if (guardRefusal !== null) {
+          throw new Error(`Container spawn refused by its guard: ${guardRefusal}`);
         }
-      });
+        const dockerEnvironment = materializeDockerEnvironment(args, dockerEnvironmentDir, session.id);
+        dockerEnvironmentFile = dockerEnvironment.file;
+        const mountPinCheckStartedAt = Date.now();
+        assertMountSourcesPinned(mounts);
+        logSpawnStage('mount-sources-pinned', mountPinCheckStartedAt);
+        const child = spawn(CONTAINER_RUNTIME_BIN, dockerEnvironment.args, { stdio: ['ignore', 'pipe', 'pipe'] });
+        holdCodexLoginLeasesUntilListed(child, codexLeases, () => runtimeShowsRunning(containerName));
+        codexLeasesHeld = true;
 
-      child.on('error', (err) => {
-        finalizeContainer();
-        log.error('Container spawn error', { sessionId: session.id, err });
-      });
-    }, 'wake guard at spawn');
-  } catch (err) {
-    removeDockerEnvironmentFile(dockerEnvironmentFile);
-    dockerEnvironmentFile = null;
-    // Refusals above hold the claim with no process to release it: release here, or the next wake is fenced out.
-    await releaseClaimQuietly(session.id, claimIncarnation);
-    throw err;
+        channel = { kind: 'spawned', process: child };
+        activeContainers.set(session.id, {
+          channel,
+          containerName,
+          spawnedAt: Date.now(),
+          adopted: false,
+          provider,
+          storageActivity,
+          claimIncarnation,
+        });
+
+        // Every child listener is attached HERE, in the same synchronous turn as the spawn: a runtime that cannot
+        // launch emits `error` from a nextTick queued inside it, and an `error` with no listener crashes the host.
+
+        // Keep a stderr tail for a non-zero exit: a container that dies at boot explains itself only here.
+        captureContainerStderr(child.stderr, containerName, stderrTail);
+
+        // stdout is unused in v2 (all IO is via session DB)
+        child.stdout?.on('data', () => {});
+
+        // No host-side idle timeout: stuck detection is host-sweep's (heartbeat mtime, claim age, container_state).
+
+        child.on('close', (code) => {
+          finalizeContainer();
+          const hostStopped = !settleUnexpectedExit(session.id, containerName);
+          const exited = {
+            sessionId: session.id,
+            code,
+            containerName,
+            // `--rm` has already removed the cgroup and its pids.events; only the kernel log still says.
+            ...(code === 134 && {
+              likelyCause: 'pids limit (kernel log: "fork rejected by pids controller")',
+              pidsLimit: effectiveResources.pidsLimit,
+            }),
+          };
+          // code null = killed by signal (normal shutdown path), not a boot failure.
+          if (code === 137) {
+            log.warn('Container exited 137 — likely OOM kill or forced SIGKILL', {
+              sessionId: session.id,
+              containerName,
+              memoryRequestMb: effectiveResources.memory.requestMb,
+              memoryLimitMb: effectiveResources.memory.limitMb,
+              stderrTail,
+            });
+          } else if (hostStopped) {
+            // A host stop exits 143 by design; logging it as non-zero would fire the crash-loop vital on every reap.
+            log.info('Container stopped by host', { sessionId: session.id, code, containerName });
+          } else if (code !== 0 && code !== null && stderrTail.length > 0) {
+            log.warn('Container exited non-zero', { ...exited, stderrTail });
+          } else {
+            log.info('Container exited', exited);
+          }
+        });
+
+        child.on('error', (err) => {
+          finalizeContainer();
+          log.error('Container spawn error', { sessionId: session.id, err });
+        });
+      }, 'wake guard at spawn');
+    } catch (err) {
+      removeDockerEnvironmentFile(dockerEnvironmentFile);
+      dockerEnvironmentFile = null;
+      // Refusals above hold the claim with no process to release it: release here, or the next wake is fenced out.
+      await releaseClaimQuietly(session.id, claimIncarnation);
+      throw err;
+    }
+    // Only now may this function yield: the `running` write is awaited after the exit handlers exist, so a
+    // container dying at boot cannot emit close/error before they do.
+    await markContainerRunning(session.id);
+  } finally {
+    if (!codexLeasesHeld) await releaseCodexLoginLeases(codexLeases);
   }
-  // Only now may this function yield: the `running` write is awaited after the exit handlers exist, so a
-  // container dying at boot cannot emit close/error before they do.
-  await markContainerRunning(session.id);
 }
 
 /**
@@ -1712,8 +1773,7 @@ async function finishSessionBookkeeping(sessionId: string, claimIncarnation: num
   }
   if (fenced === 'stale') return;
   try {
-    if (fenced === 'ours') await _emitContainerStateEvent(sessionId, 'stopped');
-    else if (fenced === 'unfenced') await markContainerStopped(sessionId);
+    if (fenced === 'unfenced') await markContainerStopped(sessionId);
   } catch (err) {
     log.warn('markContainerStopped failed after container exit', { sessionId, err });
   }
@@ -2900,6 +2960,14 @@ function pendingKillCancellation(sessionId: string): Error | null {
   return pending ? new Error(`Container spawn cancelled by a kill request: ${pending.reason}`) : null;
 }
 
+function assertSpawnNotCancelled(sessionId: string): void {
+  if (containerShutdownInProgress) {
+    throw new Error('Container spawn cancelled because host shutdown is in progress');
+  }
+  const cancellation = pendingKillCancellation(sessionId);
+  if (cancellation) throw cancellation;
+}
+
 /** Called from `trackWake`'s completion, where every wake ends, so a wake that dies early still settles the request. */
 function settlePendingKill(sessionId: string): void {
   const pending = pendingKills.get(sessionId);
@@ -3116,8 +3184,6 @@ export function assertWikiEgressAllowed(egressLockdown: boolean): void {
   if (egressLockdown) throw new Error('Wiki maintenance requires direct model egress');
 }
 
-const CODEX_PRIMARY_HOST_HOME_CONTAINER_PATH = '/home/node/.codex-host-primary';
-
 /**
  * A credential-staging failure caused by HOST STATE: a syscall error (bare `E…` code; Node's own `ERR_…`
  * validation codes are bugs and must rethrow), an `Unsafe …` staging refusal, or `Invalid group folder` (live
@@ -3133,53 +3199,146 @@ function isHostStateFailure(err: unknown): err is Error {
 }
 
 /**
- * A session-local CODEX_HOME whose only host coupling is `auth.json`, FILE-bind-mounted so an in-container OAuth
- * refresh writes back to the host; the rest of the host home (config, hooks, AGENTS.md, transcripts) never reaches
- * the container.
+ * A session-owned CODEX_HOME for one container login: a generated config.toml and links into the login's mounted
+ * credential directory. Its rollouts stay in the session; nothing of a host Codex home reaches it.
  */
-export function stageCodexAuth(hostHomePath: string, runtimeHostPath: string, containerPath: string): VolumeMount[] {
+export function stageCodexHome(runtimeHostPath: string, account: CodexAccount): VolumeMount[] {
   fs.mkdirSync(runtimeHostPath, { recursive: true });
   assertRealDirectory(runtimeHostPath);
-  assertRealDirectory(hostHomePath);
   removeUntrustedPathEntry(runtimeHostPath, 'plugins');
+  removeCodexRemoteCatalog(runtimeHostPath);
   removeUntrustedPathEntry(runtimeHostPath, '.tmp');
   // The guard chain is the image's /etc/codex layer, so no staged home carries a hooks.json of its own.
   removeUntrustedPathEntry(runtimeHostPath, 'hooks.json');
-
-  const hostAuth = path.join(hostHomePath, 'auth.json');
-  const hostAuthStat = fs.lstatSync(hostAuth, { throwIfNoEntry: false });
-  if (!hostAuthStat || hostAuthStat.isSymbolicLink() || !hostAuthStat.isFile()) {
-    throw new Error(`Unsafe codex auth file: ${hostAuth}`);
-  }
   replaceUntrustedFile(runtimeHostPath, 'config.toml', buildContainerCodexConfig());
-
-  // Docker file bind targets must exist before the parent runtime-home mount.
-  replaceUntrustedFile(runtimeHostPath, 'auth.json', '');
-
-  return [
-    { hostPath: runtimeHostPath, containerPath, readonly: false },
-    { hostPath: hostAuth, containerPath: `${containerPath}/auth.json`, readonly: false },
-  ];
+  linkCodexLogin(runtimeHostPath, account);
+  if (!fs.lstatSync(path.join(runtimeHostPath, 'sessions'), { throwIfNoEntry: false })?.isDirectory()) {
+    replaceUntrustedDirectory(runtimeHostPath, 'sessions');
+  }
+  return [{ hostPath: runtimeHostPath, containerPath: account.containerPath, readonly: false }];
 }
 
-/** Adds `sessions/`, the one piece of mutable history a rotated-to identity must keep. */
-export function materializeCodexFallbackRuntime(fallback: CodexAuthFallback, runtimeHostPath: string): VolumeMount[] {
-  const mounts = stageCodexAuth(fallback.hostPath, runtimeHostPath, fallback.containerPath);
+/** The refusal the owner was last told about, per login home; cleared when that login prepares again. */
+const codexLoginRefusalAlerts = new Map<string, string>();
 
-  const hostSessions = path.join(fallback.hostPath, 'sessions');
-  const hostSessionsStat = fs.lstatSync(hostSessions, { throwIfNoEntry: false });
-  if (hostSessionsStat === undefined) {
-    fs.mkdirSync(hostSessions);
-  } else if (hostSessionsStat.isSymbolicLink() || !hostSessionsStat.isDirectory()) {
-    throw new Error(`Unsafe fallback sessions directory: ${hostSessions}`);
+/** The spawn path only logs a failure and retries, so a refused shared login is told to the owner, once per refusal. */
+function alertCodexLoginRefused(account: CodexAccount, message: string): void {
+  if (codexLoginRefusalAlerts.get(account.hostHome) === message) return;
+  codexLoginRefusalAlerts.set(account.hostHome, message);
+  const forget = (detail: unknown): void => {
+    codexLoginRefusalAlerts.delete(account.hostHome);
+    log.warn('Codex login refusal: could not alert the owner', { hostHome: account.hostHome, detail });
+  };
+  // Dynamic: notify-owner imports the Slack adapter module, which registers the adapter as it loads.
+  void import('./notify-owner.js')
+    .then(({ notifyOwner }) =>
+      notifyOwner({
+        title: `Codex container login refused: ${account.hostHome}`,
+        body:
+          `${message}\n\nNo container uses this login until it is fixed: a Codex agent whose first login it is ` +
+          'cannot start, and every other container runs without it. The next spawn after the fix picks it up.',
+      }),
+    )
+    .then((result) => {
+      if (result.code !== 0) forget(result);
+    })
+    .catch(forget);
+}
+
+/**
+ * The container logins' mounts: each login's credential directory, and a session-owned home per login linked into it
+ * (the primary's is the provider's own `/home/node/.codex` for a provider=codex container). Admission never waits:
+ * each login is checked under its maintenance lease held shared, and a lease a re-login holds is busy at once. A busy
+ * fallback or peer login is skipped for this spawn; a busy primary defers a provider=codex spawn to the sweep. The
+ * leases go into `leases` for the caller to hold until its container is listed running; without it each is released
+ * here. A login never signed in is the API-key path for a provider=codex container that has `OPENAI_API_KEY` (no
+ * login is mounted and its home has no `auth.json`), is skipped as a fallback, and gives a peer no Codex. A refused
+ * login fails a provider=codex spawn when it is the primary; a fallback is skipped, and a peer gets no Codex login.
+ */
+export async function codexLoginMounts(opts: {
+  providerOwnsPrimary: boolean;
+  sessionRoot: string;
+  agentGroupId: string;
+  apiKeyAuth?: boolean;
+  ring?: readonly CodexAccount[];
+  /** The provider's own Codex home on the host, linked to the primary login (provider=codex only). */
+  primaryHome?: string;
+  leases?: FileLockHandle[];
+}): Promise<VolumeMount[]> {
+  const ring = opts.ring ?? codexAccountRing();
+  const mounts: VolumeMount[] = [];
+  const held: FileLockHandle[] = [];
+  try {
+    for (const [index, account] of ring.entries()) {
+      const ownsThis = index === 0 && opts.providerOwnsPrimary;
+      try {
+        let admitted: { credentialDir: string; lease: FileLockHandle } | null;
+        try {
+          admitted = await admitCodexLogin(account);
+          if (admitted !== null) codexLoginRefusalAlerts.delete(account.hostHome);
+        } catch (err) {
+          if (err instanceof Error && err.message.startsWith('Unsafe codex login ')) {
+            alertCodexLoginRefused(account, err.message);
+          }
+          throw err;
+        }
+        if (admitted === null) {
+          if (ownsThis && !opts.apiKeyAuth) {
+            const message = `Unsafe codex login ${account.hostHome}: not signed in, and the group has no OPENAI_API_KEY. Fix: log in with: pnpm exec tsx scripts/codex-container-login.ts primary (see docs/provider-fallback.md)`;
+            alertCodexLoginRefused(account, message);
+            throw new Error(message);
+          }
+          log.info('Codex container login not signed in — not mounted', {
+            agentGroupId: opts.agentGroupId,
+            hostHome: account.hostHome,
+            apiKey: ownsThis,
+          });
+          if (ownsThis && opts.primaryHome) unlinkCodexLogin(opts.primaryHome);
+          if (index === 0) return [];
+          continue;
+        }
+        held.push(admitted.lease);
+        const staged = ownsThis
+          ? []
+          : stageCodexHome(
+              path.join(opts.sessionRoot, index === 0 ? 'codex-peer' : path.join('codex-fallbacks', String(index))),
+              account,
+            );
+        if (ownsThis && opts.primaryHome) linkCodexLogin(opts.primaryHome, account);
+        mounts.push(
+          { hostPath: admitted.credentialDir, containerPath: account.loginMountPath, readonly: false },
+          ...staged,
+        );
+      } catch (err) {
+        if (err instanceof CodexLoginBusyError) {
+          if (ownsThis) throw err;
+          log.info(
+            index === 0 ? 'Codex login busy — withheld from peer container' : 'Codex fallback login busy — skipped',
+            {
+              agentGroupId: opts.agentGroupId,
+              hostHome: account.hostHome,
+            },
+          );
+          if (index === 0) return [];
+          continue;
+        }
+        if (!isHostStateFailure(err) || ownsThis) throw err;
+        log.warn(index === 0 ? 'Codex login withheld from peer container' : 'Codex fallback login skipped', {
+          agentGroupId: opts.agentGroupId,
+          hostHome: account.hostHome,
+          error: err.message,
+        });
+        if (index === 0) return [];
+      }
+    }
+    return mounts;
+  } catch (err) {
+    await releaseCodexLoginLeases(held.splice(0));
+    throw err;
+  } finally {
+    if (opts.leases) opts.leases.push(...held);
+    else await releaseCodexLoginLeases(held);
   }
-  replaceUntrustedDirectory(runtimeHostPath, 'sessions');
-  mounts.push({
-    hostPath: hostSessions,
-    containerPath: `${fallback.containerPath}/sessions`,
-    readonly: false,
-  });
-  return mounts;
 }
 
 /**
@@ -3261,14 +3420,15 @@ export function stripEnvEntry(args: string[], key: string, onlyValue?: string): 
 
 export const LOOPBACK_NO_PROXY_HOSTS = ['localhost', '127.0.0.1'];
 
+const NO_PROXY_KEYS = ['NO_PROXY', 'no_proxy'] as const;
+
 /**
  * Merges into existing entries; adds both NO_PROXY and no_proxy when neither exists (Node reads uppercase, many
  * Python/Go tools only lowercase). Mutates args in place.
  */
 export function mergeNoProxy(args: string[], host: string): void {
-  const keys = ['NO_PROXY', 'no_proxy'];
   let touchedAny = false;
-  for (const key of keys) {
+  for (const key of NO_PROXY_KEYS) {
     const prefix = `${key}=`;
     for (let i = 0; i < args.length - 1; i++) {
       if (args[i] !== '-e' || !args[i + 1].startsWith(prefix)) continue;
@@ -3404,8 +3564,11 @@ async function resolveProviderContribution(
   agentGroup: AgentGroup,
   containerConfig: import('./container-config.js').ContainerConfig,
   workgroupExcludePlugins: readonly string[],
+  workgroupId: string,
+  providerFallbackApplied = false,
 ): Promise<{ provider: string; contribution: ProviderContainerContribution }> {
   const provider = resolveProviderName(session.agent_provider, containerConfig.provider);
+  if (provider !== 'agy') removeSessionAgyLogin(session.id);
   const fn = getProviderContainerConfig(provider);
   const contribution = fn
     ? await fn({
@@ -3415,7 +3578,9 @@ async function resolveProviderContribution(
         groupDir: path.resolve(GROUPS_DIR, agentGroup.folder),
         selectedSkills: selectedSkillNames(containerConfig),
         hostEnv: process.env,
+        workgroupId,
         workgroupExcludePlugins,
+        providerFallbackApplied,
       })
     : {};
   return { provider, contribution };
@@ -3537,6 +3702,51 @@ function logSpawnStage(stage: string, startedAt: number): void {
   log.info('Spawn stage timing', { stage, ms: Date.now() - startedAt });
 }
 
+/**
+ * Bound as a directory, not a file, so a container sees the projection's rollback journal: after a host dies
+ * mid-commit its reads then fail instead of returning half-written rows.
+ */
+const ARCHIVE_PROJECTION_CONTAINER_DIR = '/opt/nanoclaw/archive';
+
+/**
+ * The group's one archive projection, made current and bound read-only. The session's `archive.db` becomes a link to
+ * it, which also deletes a per-session copy an older host built there.
+ * A failed membership lookup narrows the scope to this agent alone, so that projection is built in the session itself
+ * and never replaces the file the group's other sessions bind.
+ */
+async function sessionArchiveMount(
+  agentGroupId: string,
+  sessDir: string,
+  workgroupMemberIds: string[] | undefined,
+  opts: { membershipDegraded?: boolean } = {},
+): Promise<VolumeMount> {
+  const archiveSrc = path.join(DATA_DIR, 'archive.db');
+  const sessionCopy = path.join(sessDir, 'archive.db');
+  if (opts.membershipDegraded) {
+    // The session directory is container-writable, so the entry may be a link the container repointed; the build
+    // would write through it.
+    const current = fs.lstatSync(sessionCopy, { throwIfNoEntry: false });
+    if (current && !current.isFile()) {
+      removeUntrustedPathEntry(sessDir, 'archive.db');
+      removeArchiveProjectionStamp(sessionCopy);
+    }
+    await ensureArchiveProjection(archiveSrc, sessionCopy, agentGroupId, workgroupMemberIds);
+    return { hostPath: sessionCopy, containerPath: '/workspace/archive.db', readonly: true };
+  }
+  const projection = archiveProjectionPath(agentGroupId);
+  await ensureArchiveProjection(archiveSrc, projection, agentGroupId, workgroupMemberIds);
+  removeArchiveProjectionStamp(sessionCopy);
+  const link = path.posix.join(ARCHIVE_PROJECTION_CONTAINER_DIR, path.basename(projection));
+  const current = fs.lstatSync(sessionCopy, { throwIfNoEntry: false });
+  if (!current?.isSymbolicLink() || fs.readlinkSync(sessionCopy) !== link) {
+    removeUntrustedPathEntry(sessDir, 'archive.db');
+    fs.symlinkSync(link, sessionCopy);
+  }
+  return { hostPath: path.dirname(projection), containerPath: ARCHIVE_PROJECTION_CONTAINER_DIR, readonly: true };
+}
+
+const CONTAINER_MERGE_AUTHORITY_PATH = '/app/merge-authority.json';
+
 export async function buildMounts(
   agentGroup: AgentGroup,
   session: Session,
@@ -3546,10 +3756,15 @@ export async function buildMounts(
   // Reconciled by spawnContainer so every subsystem sees one value; direct callers (tests) fall back to the row.
   resolvedWgId?: string,
   workgroupAccess?: WorkgroupAccess,
+  // The spawn image and its Codex version; without it no plugin snapshot is mounted or built.
+  codexPluginSnapshots?: { imageRef: string; codexVersion: string | null },
+  // The spawn's sink for Codex login leases it must hold through `docker run`; without it none outlives this call.
+  codexLeases?: FileLockHandle[],
 ): Promise<VolumeMount[]> {
   const projectRoot = process.cwd();
   const wgKey = resolvedWgId ?? agentGroup.workgroup_id ?? agentGroup.folder;
   const wikiActor = wikiEnrollment(agentGroup.id, containerConfig.wikiMaintenance === true);
+  scrubSessionCodexCredentials(sessionDir(agentGroup.id, session.id));
   if (wikiActor) {
     assertWikiActorConfig(containerConfig, wikiActor, wgKey);
     if (provider !== (containerConfig.provider ?? 'claude')) throw new Error('Wiki provider override refused');
@@ -3566,8 +3781,7 @@ export async function buildMounts(
       'wiki archive membership',
     );
     if (!members.includes(agentGroup.id)) throw new Error('Wiki actor is outside its workgroup');
-    const archiveDst = path.join(sessDir, 'archive.db');
-    await ensureArchiveProjection(path.join(DATA_DIR, 'archive.db'), archiveDst, agentGroup.id, members);
+    const archiveMount = await sessionArchiveMount(agentGroup.id, sessDir, members);
     const contribution = wikiProviderContribution(providerContribution, sessDir, provider);
     const mounts: VolumeMount[] = [
       { hostPath: sessDir, containerPath: '/workspace', readonly: false },
@@ -3578,14 +3792,28 @@ export async function buildMounts(
         readonly: true,
       },
       { hostPath: agentRunnerSourcePath(), containerPath: '/app/src', readonly: true },
-      { hostPath: archiveDst, containerPath: '/workspace/archive.db', readonly: true },
+      archiveMount,
       ...privateWikiRuntime(
         path.join(DATA_DIR, 'wiki-admission', 'runtime', agentGroup.id, session.id),
         containerConfig,
       ),
       ...contribution.mounts,
     ];
-    return pinMountSources(mounts, [], agentGroup.id);
+    const pinned = pinMountSources(mounts, [], agentGroup.id);
+    assertNoHostCodexLoginMount(pinned);
+    if (!pinned.some((m) => m.containerPath === '/home/node/.codex')) return pinned;
+    const loginMounts = await codexLoginMounts({
+      providerOwnsPrimary: true,
+      sessionRoot: sessDir,
+      agentGroupId: agentGroup.id,
+      apiKeyAuth: Boolean(contribution.env.OPENAI_API_KEY),
+      ring: codexAccountRing().slice(0, 1),
+      primaryHome: pinned.find((m) => m.containerPath === '/home/node/.codex')?.hostPath,
+      leases: codexLeases,
+    });
+    const withLogin = pinMountSources([...mounts, ...loginMounts], [], agentGroup.id);
+    assertNoHostCodexLoginMount(withLogin);
+    return withLogin;
   }
   const access = workgroupAccess ?? (await getWorkgroupAccessById(wgKey));
   const workgroupReadAccessStartedAt = Date.now();
@@ -3636,6 +3864,7 @@ export async function buildMounts(
       workgroupWikiInstructions: workgroupWikiInstructions(workgroupWiki),
       workgroupMcpServers: access.mcpServers,
       workgroupExcludePlugins: access.excludePlugins,
+      instructionLayout: providerContribution.instructions,
     });
     logSpawnStage('claude-md-compose', claudeMdStartedAt);
   }
@@ -3858,8 +4087,6 @@ export async function buildMounts(
 
   // Per-agent projections, NEVER the global archive.db / v2.db: the container has raw SQLite access, so mounting
   // the globals would expose every tenant's chat history. Each spawn gets a projection of its own rows only.
-  const archiveSrc = path.join(DATA_DIR, 'archive.db');
-  const archiveDst = path.join(sessionDir(agentGroup.id, session.id), 'archive.db');
   // Defensive: projections need the session dir even when getSessionClaudeMounts (which also creates it) is skipped.
   fs.mkdirSync(sessionDir(agentGroup.id, session.id), { recursive: true });
 
@@ -3870,6 +4097,7 @@ export async function buildMounts(
 
   const workgroupMembershipStartedAt = Date.now();
   let workgroupMemberIds: string[] | undefined;
+  let workgroupMembershipDegraded = false;
   try {
     // One lease block: the membership read and the fail-closed check below
     // see a single snapshot of agent_groups.
@@ -3922,15 +4150,19 @@ export async function buildMounts(
       err: err instanceof Error ? err.message : String(err),
       agentGroupId: agentGroup.id,
     });
+    workgroupMembershipDegraded = true;
   }
   logSpawnStage('workgroup-membership', workgroupMembershipStartedAt);
 
   // Rebuilt on a worker thread, only when its inputs moved: a synchronous rebuild stalls the host event loop for
   // seconds. A build that throws aborts the spawn.
   const archiveProjectionStartedAt = Date.now();
-  await ensureArchiveProjection(archiveSrc, archiveDst, agentGroup.id, workgroupMemberIds);
+  mounts.push(
+    await sessionArchiveMount(agentGroup.id, sessionDir(agentGroup.id, session.id), workgroupMemberIds, {
+      membershipDegraded: workgroupMembershipDegraded,
+    }),
+  );
   logSpawnStage('archive-projection', archiveProjectionStartedAt);
-  mounts.push({ hostPath: archiveDst, containerPath: '/workspace/archive.db', readonly: true });
   // The workgroup's domain wiki, read-only, when the host keeps one (src/workgroup-wiki.ts).
   if (workgroupWiki) mounts.push(workgroupWiki.mount);
 
@@ -3950,6 +4182,16 @@ export async function buildMounts(
   const skillsSrc = path.join(projectRoot, 'container', 'skills');
   if (fs.existsSync(skillsSrc)) {
     mounts.push({ hostPath: skillsSrc, containerPath: '/app/skills', readonly: true });
+  }
+
+  // codex-review.sh merge refuses, in a container, a repo this host file names: no repository Anderton runs there.
+  if (fs.existsSync(MERGE_AUTHORITY_PATH)) {
+    mounts.push({
+      hostPath: MERGE_AUTHORITY_PATH,
+      containerPath: CONTAINER_MERGE_AUTHORITY_PATH,
+      readonly: true,
+      hostProtectedReadonly: true,
+    });
   }
 
   // Host-shared template overlaying the group folder, so `/workspace/agent/spawn-template.md` is stable and cannot
@@ -3990,6 +4232,9 @@ export async function buildMounts(
   // honoured here; a sub-path entry is honoured by each runner/composer walker that would REGISTER the sub-plugin
   // (`isExcludedPluginPath`), because the host cannot predict container-side path resolution (masking with an
   // empty mount failed: an absolute symlink is absent to the host and live in the container).
+  const providerCodexHome = providerContribution.mounts?.find((m) => m.containerPath === '/home/node/.codex')?.hostPath;
+  const providerHasCodexMount = providerCodexHome !== undefined;
+  let codexLoginsMounted = false;
   const pluginsHostDir = path.join(os.homedir(), 'plugins');
   if (fs.existsSync(pluginsHostDir)) {
     // Capability ships in-tree: mounting would duplicate the skill and start a second MCP server.
@@ -4006,6 +4251,7 @@ export async function buildMounts(
       log.warn('Failed to read ~/plugins directory', { err });
     }
     warnUnmatchedPluginScopes(pluginScopes, entries);
+    const mountedPlugins: string[] = [];
     // Every declared exclusion must equal an entry on disk (exact `readdirSync` string, sub-paths segment by
     // segment), else REFUSE the spawn: an exclusion that matches nothing silently fails open (e.g. `codex` declared
     // withheld while the plugin and the host Codex OAuth session mount anyway), and no string validator can catch
@@ -4032,7 +4278,9 @@ export async function buildMounts(
         containerPath: `/workspace/plugins/${entry}`,
         readonly: true,
       });
+      mountedPlugins.push(entry);
     }
+    let peerCodexStaged = false;
 
     // Opt-in via `wixHostAuth`. RW because the Wix CLI rewrites its auth on refresh; mounted at /home/node/.wix
     // directly because additionalMounts sandboxes under /workspace/extra, where the CLI would never look.
@@ -4043,68 +4291,37 @@ export async function buildMounts(
       }
     }
 
-    // Codex credential for every container; the withholding lever is excluding the `codex` plugin (made
-    // fail-closed by the refusal above).
-    if (!excluded.has('codex') && entries.includes('codex')) {
-      const providerHasCodexMount = providerContribution.mounts?.some((m) => m.containerPath === '/home/node/.codex');
-
-      // Staging throws on a malformed host home. Fatal for provider=codex (the credential IS the session); for any
-      // other provider Codex is a PEER capability, so a host-state failure is logged and WITHHELD rather than
-      // crash-looping every container.
-      const stageOrWithhold = (what: string, stage: () => VolumeMount[]): VolumeMount[] => {
-        try {
-          return stage();
-        } catch (err) {
-          if (providerHasCodexMount || !isHostStateFailure(err)) throw err;
-          log.warn('Codex credential withheld from peer container (staging failed)', {
-            agentGroupId: agentGroup.id,
-            containerPath: what,
-            error: err.message,
-          });
-          return [];
-        }
-      };
-
-      // provider=codex also gets the RO host home, the ONE place a container sees a whole host Codex home:
-      // `refreshCodexAuthFromHost` re-reads auth.json there when the host REPLACES it, which a file bind would miss.
-      const primaryHostPath = resolveCodexAuthDir(agentGroup.folder);
-      if (providerHasCodexMount && fs.existsSync(path.join(primaryHostPath, 'auth.json'))) {
-        mounts.push({
-          hostPath: primaryHostPath,
-          containerPath: CODEX_PRIMARY_HOST_HOME_CONTAINER_PATH,
-          readonly: true,
-        });
-      }
-
-      if (!providerHasCodexMount && fs.existsSync(path.join(primaryHostPath, 'auth.json'))) {
-        // STAGED, not bind-mounted: only `auth.json` is file-bound, so a prompt-injected agent cannot reach or plant
-        // the operator's hooks/config/AGENTS.md that the next host-side `codex` run would execute. Keyed on
-        // `agentGroup.folder`, NOT `credentialFolder`: a codex sibling usually wants its own ChatGPT identity.
-        mounts.push(
-          ...stageOrWithhold('/home/node/.codex', () =>
-            stageCodexAuth(
-              primaryHostPath,
-              path.join(sessionDir(agentGroup.id, session.id), 'codex-peer'),
-              '/home/node/.codex',
-            ),
-          ),
-        );
-      }
-
-      // Fallback OAuth identities at /home/node/.codex-fallback-N/. Only provider=codex fallbacks carry `sessions/`
-      // (rotation lands mid-session there); a peer's fallback is a credential only, since no peer runner reads it.
-      const resolvedFallbacks = resolveCodexAuthFallbacks(containerConfig.codexAuthFallbacks, primaryHostPath);
-      resolvedFallbacks.forEach((entry, index) => {
-        const fallbackRuntime = path.join(sessionDir(agentGroup.id, session.id), 'codex-fallbacks', String(index + 1));
-        mounts.push(
-          ...stageOrWithhold(entry.containerPath, () =>
-            providerHasCodexMount
-              ? materializeCodexFallbackRuntime(entry, fallbackRuntime)
-              : stageCodexAuth(entry.hostPath, fallbackRuntime, entry.containerPath),
-          ),
-        );
+    // Codex logins for every container; the withholding lever for a peer is excluding the `codex` plugin (made
+    // fail-closed by the refusal above). provider=codex always gets them: the login IS its session.
+    if (providerHasCodexMount || (!excluded.has('codex') && entries.includes('codex'))) {
+      const loginMounts = await codexLoginMounts({
+        providerOwnsPrimary: providerHasCodexMount,
+        sessionRoot: sessionDir(agentGroup.id, session.id),
+        agentGroupId: agentGroup.id,
+        apiKeyAuth: Boolean(providerContribution.env?.OPENAI_API_KEY),
+        primaryHome: providerCodexHome,
+        leases: codexLeases,
       });
+      peerCodexStaged = !providerHasCodexMount && loginMounts.length > 0;
+      codexLoginsMounted = true;
+      mounts.push(...loginMounts);
     }
+
+    if (codexPluginSnapshots && (providerHasCodexMount || peerCodexStaged)) {
+      mounts.push(...codexPluginSnapshotMounts(mountedPlugins, codexPluginSnapshots));
+    }
+  }
+  if (providerHasCodexMount && !codexLoginsMounted) {
+    mounts.push(
+      ...(await codexLoginMounts({
+        providerOwnsPrimary: true,
+        sessionRoot: sessionDir(agentGroup.id, session.id),
+        agentGroupId: agentGroup.id,
+        apiKeyAuth: Boolean(providerContribution.env?.OPENAI_API_KEY),
+        primaryHome: providerCodexHome,
+        leases: codexLeases,
+      })),
+    );
   }
 
   // Staged OpenCode tree (default-model config, no credential) for every non-OpenCode container. Withheld on a
@@ -4554,10 +4771,12 @@ export async function buildMounts(
     .map((dir) => path.join(dir, 'container.json'))
     .filter((config) => fs.existsSync(config))
     .map(realOrResolved);
-  return protectReadonlyHostPaths(pinned, {
+  const admitted = protectReadonlyHostPaths(pinned, {
     ...readonlyPaths,
     protectedPaths: [...readonlyPaths.protectedPaths, ...memberConfigs, ...exposedReadonlyOverlays(pinned)],
   });
+  assertNoHostCodexLoginMount(admitted);
+  return admitted;
 }
 
 export function resolveWorkgroupMemoryMount(workgroupId: string, dataDir: string = DATA_DIR): VolumeMount {
@@ -4920,6 +5139,8 @@ export function removeDockerEnvironmentFile(file: string | null): void {
   }
 }
 
+const AGENT_BROWSER_IDLE_ENV = 'AGENT_BROWSER_IDLE_TIMEOUT_MS=600000';
+
 export async function buildContainerArgs(
   mounts: VolumeMount[],
   containerName: string,
@@ -4954,6 +5175,8 @@ export async function buildContainerArgs(
   /** Non-secret mailbox runner config; merged first so nothing below can be shadowed by it. */
   mailboxEnvironment?: Record<string, string>,
   workgroupAccess?: WorkgroupAccess,
+  /** Throws once this spawn is cancelled: its queued grants must not outlive it. */
+  assertNotCancelled?: () => void,
 ): Promise<string[]> {
   const wikiActor = wikiEnrollment(agentGroup.id, containerConfig.wikiMaintenance === true);
   if (wikiActor) {
@@ -4999,7 +5222,9 @@ export async function buildContainerArgs(
     ];
     for (const [key, value] of Object.entries(env)) args.push('-e', `${key}=${value}`);
     if (provider === 'claude') args.push(...claudeSpawnEnv(containerConfig));
-    args.push(...codexFamilyAliasEnv());
+    else args.push('-e', CLAUDE_FORK_SUBAGENT_OPT_OUT);
+    args.push(...modelAliasEnv());
+    args.push('-e', AGENT_BROWSER_IDLE_ENV);
     for (const mount of mounts) {
       if (fs.realpathSync(mount.hostPath) !== mount.hostPath) throw new Error('Wiki runtime mount changed');
       args.push('-v', `${mount.hostPath}:${mount.containerPath}${mount.readonly ? ':ro' : ''}`);
@@ -5030,6 +5255,7 @@ export async function buildContainerArgs(
   // Allow long foreground worker-codex calls without lengthening the default
   // timeout for ordinary Bash calls.
   args.push('-e', 'BASH_MAX_TIMEOUT_MS=3600000');
+  args.push('-e', AGENT_BROWSER_IDLE_ENV);
   // CLAUDE_CODE_AUTO_COMPACT_WINDOW and the subagent caps come from claudeSpawnEnv so the early-returning wiki
   // branch gets the same values.
 
@@ -5039,28 +5265,20 @@ export async function buildContainerArgs(
   const activeChannelModel = providerFallbackApplied ? null : channelDefaults?.channelDefaultModel;
   const activeChannelEffort = providerFallbackApplied ? null : channelDefaults?.channelDefaultEffort;
 
-  args.push(...codexFamilyAliasEnv());
-  if (provider === 'codex') {
-    // Overlaid onto the Codex providerConfig by the runner, so a per-channel pin beats container.json without
-    // mutating the mounted file.
-    const codexModel = activeChannelModel ?? containerConfig.model ?? containerConfig.defaultModel;
-    const codexEffort = activeChannelEffort ?? containerConfig.effort ?? containerConfig.defaultEffort;
-    if (codexModel) args.push('-e', `${CODEX_CHANNEL_DEFAULT_ENV.model}=${codexModel}`);
-    if (codexEffort) args.push('-e', `${CODEX_CHANNEL_DEFAULT_ENV.effort}=${codexEffort}`);
-  } else {
-    // claudeSpawnEnv resolves family and short aliases and adds the Opus 1M suffix (a bare `claude-opus-*` would
-    // collapse the auto-compact window to 200k). The chat ack uses the same function. NANOCLAW_EFFORT_OVERRIDE is
-    // emitted only when configured; absent means the per-model-family default.
-    args.push(
-      ...claudeSpawnEnv(containerConfig, { model: activeChannelModel, effort: activeChannelEffort }, (message) =>
+  args.push(...modelAliasEnv());
+  args.push(
+    ...providerSpawnDefaultEnvArgs(
+      provider,
+      containerConfig,
+      { model: activeChannelModel, effort: activeChannelEffort },
+      (message) =>
         log.warn('Claude spawn default refused', {
           sessionId,
           agentGroup: agentGroup.name,
           detail: message,
         }),
-      ),
-    );
-  }
+    ),
+  );
 
   // container.json is not rewritten per spawn, so a fallback travels as env. The explicit marker is required even
   // when the target equals the file's provider.
@@ -5197,19 +5415,19 @@ export async function buildContainerArgs(
     args.push('-e', `CODEX_FALLBACK_HOMES=${codexFallbackPaths.join(':')}`);
   }
 
-  const codexStart = codexStartHome(provider, agentGroup.folder, containerConfig.codexAuthFallbacks);
-  if (codexStart) args.push('-e', `CODEX_START_HOME=${codexStart}`);
-
-  if (mounts.some((m) => m.containerPath === CODEX_PRIMARY_HOST_HOME_CONTAINER_PATH)) {
-    args.push('-e', `CODEX_PRIMARY_HOST_HOME=${CODEX_PRIMARY_HOST_HOME_CONTAINER_PATH}`);
+  const codexLoginIds = issueCodexLoginIds(sessionId, mounts);
+  if (Object.keys(codexLoginIds).length > 0) {
+    args.push('-e', `NANOCLAW_CODEX_LOGIN_IDS=${JSON.stringify(codexLoginIds)}`);
   }
+
+  const codexStart = codexStartHome(provider);
+  if (codexStart) args.push('-e', `CODEX_START_HOME=${codexStart}`);
 
   // `credentialFolder` lets siblings inherit the source group's scoped credentials (env vars, OAuth, Codex dir).
   //
   // Identity-bound concerns (container name, group dir mount, log fields) stay on `agentGroup.folder`.
   const credentialFolder = containerConfig.credentialFolder ?? agentGroup.folder;
 
-  // Null for every group without a key file; drives the ADC env vars and the googleapis.com proxy bypass.
   const gcpKey = resolveGcpServiceAccountKey(credentialFolder);
 
   // Reads `.env` fresh at spawn so per-group token edits apply on respawn without a host restart (see
@@ -5217,11 +5435,8 @@ export async function buildContainerArgs(
   const auth = resolveAnthropicAuth(
     credentialFolder,
     process.env,
-    readEnvFileMatching(/^(CLAUDE_CODE_OAUTH_TOKEN|ANTHROPIC_API_KEY)(_|$)/),
+    readEnvFileMatching(/^CLAUDE_CODE_OAUTH_TOKEN(_|$)/),
   );
-
-  // Custom-upstream auth (ANTHROPIC_BASE_URL + key) is forwarded in the OneCLI gateway block below, after the
-  // gateway applies, so its host can join NO_PROXY and the forwarded key is authoritative.
 
   // OAuth primary + `_N` fallbacks are forwarded so the provider can rotate accounts on retryable errors, and
   // api.anthropic.com joins NO_PROXY: the OneCLI proxy would overwrite the OAuth header with its single vault
@@ -5324,16 +5539,24 @@ export async function buildContainerArgs(
   if (provider === 'opencode') {
     const opencodeModel = activeChannelModel ?? (providerFallbackApplied ? containerConfig.model : undefined);
     const opencodeEffort = activeChannelEffort ?? (providerFallbackApplied ? containerConfig.effort : undefined);
-    if (opencodeModel) providerEnv.OPENCODE_MODEL = opencodeModel;
+    if (opencodeModel) {
+      providerEnv.OPENCODE_MODEL = opencodeModel;
+      const slash = opencodeModel.indexOf('/');
+      if (slash > 0) providerEnv.OPENCODE_PROVIDER = opencodeModel.slice(0, slash);
+    }
     if (opencodeEffort) providerEnv.OPENCODE_EFFORT = opencodeEffort;
   }
   for (const [key, value] of Object.entries(providerEnv)) {
     args.push('-e', `${key}=${value}`);
   }
 
-  // Keyed on the MOUNT: an OpenCode session gets this env from its provider contribution, and a withheld staging
+  // Keyed on the MOUNTS: an OpenCode session gets this env from its provider contribution, and a withheld staging
   // must not be pointed at a path it has no mount for.
-  if (provider !== 'opencode' && mounts.some((m) => m.containerPath === OPENCODE_XDG_CONTAINER_PATH)) {
+  if (
+    provider !== 'opencode' &&
+    mounts.some((m) => m.containerPath === OPENCODE_XDG_CONTAINER_PATH) &&
+    mounts.some((m) => m.containerPath === OPENCODE_CONFIG_CONTAINER_PATH)
+  ) {
     for (const [key, value] of Object.entries(OPENCODE_XDG_ENV)) {
       args.push('-e', `${key}=${value}`);
     }
@@ -5343,11 +5566,8 @@ export async function buildContainerArgs(
   // identifier. Gateway failure throws: the inbound message stays pending and the sweep retries (a container with
   // no credentials would only mask the misconfiguration).
   {
-    // Defaults to the per-group identity; reassigned to `<group>-noslack` below for non-owner-safe sessions.
     let effectiveIdentifier = agentIdentifier;
     if (agentIdentifier) {
-      // Workgroup secrets are the baseline and per-group onecliSecrets extend them, except that one OpenCode secret
-      // replaces the others. Fail-closed; a no-op when the list is empty.
       const spawnSecrets = await resolveSpawnSecrets(
         access.onecliSecrets,
         containerConfig.onecliSecrets,
@@ -5366,8 +5586,8 @@ export async function buildContainerArgs(
       // whose secret set excludes the token, and Slack calls fail closed. `-noslack` because OneCLI identifiers
       // allow only lowercase letters, digits and hyphens.
       const slackSecrets = slackUserTokenSecrets(mergedSecrets, containerConfig.slack_user_token?.onecli_secret_names);
-      let identity = agentIdentifier;
-      let effectiveSecrets = mergedSecrets;
+      let slackWithheld = false;
+      let effectiveGrantDeclarations = mergedSecrets;
       if (slackSecrets.length > 0) {
         const { isOwnerSafeSlackSession } = await import('./modules/permissions/slack-user-token-gate.js');
         const ownerSafe = await withCentralSync(
@@ -5383,26 +5603,31 @@ export async function buildContainerArgs(
           'slack owner-safe check',
         );
         if (!ownerSafe) {
-          identity = `${agentIdentifier}-noslack`;
-          effectiveSecrets = mergedSecrets.filter((s) => !slackSecrets.includes(s));
-          log.info('Slack user-token secret withheld for non-owner-safe session', {
-            folder: agentGroup.folder,
-            sessionMessagingGroupId: sessionMessagingGroupId ?? null,
-            slackSafetyMessagingGroupId: slackSafetyMessagingGroupId ?? null,
-            withheld: slackSecrets,
-            identity,
-          });
+          slackWithheld = true;
+          const withheldSlack = new Set(slackSecrets);
+          effectiveGrantDeclarations = mergedSecrets.filter((secret) => !withheldSlack.has(secret));
         }
       }
 
+      const { identifier: identity, name: onecliAgentName } = resolveOnecliSpawnIdentity({
+        agentIdentifier,
+        groupName: agentGroup.name,
+        slackWithheld,
+      });
+      if (slackWithheld) {
+        log.info('Slack user-token secret withheld for non-owner-safe session', {
+          folder: agentGroup.folder,
+          sessionMessagingGroupId: sessionMessagingGroupId ?? null,
+          slackSafetyMessagingGroupId: slackSafetyMessagingGroupId ?? null,
+          withheld: slackSecrets,
+          identity,
+        });
+      }
       assertNotReservedIdentity(identity);
       // Awaited: synchronous control-API calls stall the host event loop for the round trip.
-      await ensureOnecliAgent({
-        name:
-          identity === agentIdentifier ? agentGroup.name : `${agentGroup.name} (no Slack — non-owner-safe sessions)`,
-        identifier: identity,
-      });
-      await applyOnecliSecrets(identity, effectiveSecrets);
+      await ensureOnecliAgent({ name: onecliAgentName, identifier: identity });
+      const gate = assertNotCancelled && { assertNotCancelled };
+      await applyOnecliSecrets(identity, effectiveGrantDeclarations, ...(gate ? [gate] : []));
       effectiveIdentifier = identity;
     }
     // Retried once for the proved-transient class only (src/onecli-apply.ts); a deterministic 4xx throws.
@@ -5431,6 +5656,7 @@ export async function buildContainerArgs(
           agentIdentifier,
           groupName: agentGroup.name,
           declarations: containerConfig.previewOnecliSecrets,
+          assertNotCancelled,
           getContainerConfig: (options) => onecli.getContainerConfig(options),
         })),
       );
@@ -5462,8 +5688,7 @@ export async function buildContainerArgs(
     if (ghToken) {
       mergeNoProxy(args, 'github.com');
     }
-    // The SA key is self-authenticating and gcloud/google-auth trust only their bundled roots; one `googleapis.com`
-    // entry suffix-matches every Google API host.
+    // The SA key is self-authenticating, so its API calls need no injection.
     if (gcpKey) {
       mergeNoProxy(args, 'googleapis.com');
     }
@@ -5486,7 +5711,7 @@ export async function buildContainerArgs(
     if (oauthBypassAnthropic) {
       mergeNoProxy(args, 'api.anthropic.com');
       // OneCLI also injects `ANTHROPIC_API_KEY=placeholder`, which the SDK prefers over OAuth: strip only the
-      // sentinel, so a real key forwarded by the custom-upstream block below still wins.
+      // sentinel, so a real key set for this container still wins.
       stripEnvEntry(args, 'ANTHROPIC_API_KEY', PLACEHOLDER_SENTINEL);
       stripEnvEntry(args, 'CLAUDE_CODE_OAUTH_TOKEN');
       args.push('-e', `CLAUDE_CODE_OAUTH_TOKEN=${hostOauth}`);
@@ -5494,25 +5719,6 @@ export async function buildContainerArgs(
         const key = `CLAUDE_CODE_OAUTH_TOKEN_${fb.index}`;
         stripEnvEntry(args, key);
         args.push('-e', `${key}=${fb.value}`);
-      }
-    }
-
-    // Custom upstream via ANTHROPIC_BASE_URL: exclude that host from the proxy and authenticate with the forwarded
-    // key (+ `_N` rotation). Forwarded here, after the gateway applied, so these are the authoritative values.
-    if (process.env.ANTHROPIC_BASE_URL) {
-      args.push('-e', `ANTHROPIC_BASE_URL=${process.env.ANTHROPIC_BASE_URL}`);
-      if (auth.apiKeyPrimary) {
-        args.push('-e', `ANTHROPIC_API_KEY=${auth.apiKeyPrimary}`);
-      }
-      for (const fb of auth.apiKeyFallbacks) {
-        args.push('-e', `ANTHROPIC_API_KEY_${fb.index}=${fb.value}`);
-      }
-      try {
-        mergeNoProxy(args, new URL(process.env.ANTHROPIC_BASE_URL).hostname);
-      } catch {
-        log.warn('ANTHROPIC_BASE_URL is not a valid URL — no NO_PROXY bypass added', {
-          value: process.env.ANTHROPIC_BASE_URL,
-        });
       }
     }
   }
@@ -5669,6 +5875,19 @@ export async function buildContainerArgs(
   const mcpServersEnv = serializeMcpServersEnv(mcpServers, containerConfig.mcpServers ?? {});
   if (mcpServersEnv) {
     args.push('-e', mcpServersEnv);
+  }
+  if (providerContribution.renderMcpServers) {
+    const containerEnv: Record<string, string> = {};
+    for (let index = 0; index < args.length - 1; index += 1) {
+      if (args[index] !== '-e' && args[index] !== '--env') continue;
+      const assignment = args[++index]!;
+      const separator = assignment.indexOf('=');
+      if (separator > 0) containerEnv[assignment.slice(0, separator)] = assignment.slice(separator + 1);
+    }
+    providerContribution.renderMcpServers(
+      validateMcpServers(mcpServers as Record<string, McpServerConfig>),
+      containerEnv,
+    );
   }
 
   // Skip tini's stdin-read wait (no stdin is piped) and run entrypoint.sh via bash so credential and provider
@@ -5919,4 +6138,36 @@ async function buildAgentGroupImageNow(agentGroupId: string, adding: { apt: stri
   await writeContainerConfigScalars(agentGroup.id, agentGroup.folder, { image_tag: imageTag });
 
   log.info('Per-agent-group image built', { agentGroupId, imageTag });
+}
+
+export function providerSpawnDefaultEnvArgs(
+  provider: string,
+  containerConfig: Pick<ContainerConfig, 'model' | 'effort' | 'defaultModel' | 'defaultEffort' | 'autoCompactWindow'>,
+  channelDefaults: { model?: string | null; effort?: string | null },
+  onClaudeWarn?: (message: string) => void,
+): string[] {
+  const envNames = providerChannelDefaultEnv(provider);
+  if (envNames) {
+    // Emit only validated per-channel pins: container.json's own providerConfig/model/effort are read in-container,
+    // so forwarding file fields here would reverse providerConfig > scalar precedence or crash strict schemas after a
+    // provider switch.
+    const vocab = vocabFor(provider);
+    const out: string[] = ['-e', CLAUDE_FORK_SUBAGENT_OPT_OUT];
+    if (channelDefaults.model) {
+      const resolvedModel = vocab.resolveModel(channelDefaults.model);
+      if (vocab.isValidModel(resolvedModel)) out.push('-e', `${envNames.model}=${resolvedModel}`);
+    }
+    if (channelDefaults.effort) {
+      const normalizedEffort = channelDefaults.effort.trim().toLowerCase();
+      if (vocab.validEfforts.has(normalizedEffort)) out.push('-e', `${envNames.effort}=${normalizedEffort}`);
+    }
+    return out;
+  }
+  if (provider === 'claude') {
+    // claudeSpawnEnv resolves family and short aliases and adds the Opus 1M suffix (a bare `claude-opus-*` would
+    // collapse the auto-compact window to 200k). The chat ack uses the same function. NANOCLAW_EFFORT_OVERRIDE is
+    // emitted only when configured; absent means the per-model-family default.
+    return claudeSpawnEnv(containerConfig, channelDefaults, onClaudeWarn);
+  }
+  return ['-e', CLAUDE_FORK_SUBAGENT_OPT_OUT];
 }

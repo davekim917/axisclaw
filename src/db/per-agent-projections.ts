@@ -2,16 +2,18 @@
  * Per-agent projections of `archive.db` and `central.db` (`v2.db`).
  * SECURITY: the container has shell and raw SQLite access at /workspace, so mounting the global files would expose
  * every tenant's chat history and topology (the MCP query filters are advisory). Each container gets a projection
- * holding ONLY its own scope's rows, regenerated at spawn; host writes mid-session appear at the next wake. Files
- * live at `data/v2-sessions/<ag>/<sess>/archive.db` and `central.db`.
+ * holding ONLY its own scope's rows, brought current at spawn. The archive projection is one file per agent group,
+ * `data/archive-projections/<ag>/archive.db`, shared read-only by every session of the group; `central.db` is per
+ * session, at `data/v2-sessions/<ag>/<sess>/central.db`.
  */
-import { createHash } from 'crypto';
+import { createHash, randomBytes } from 'crypto';
 import fs from 'fs';
 import path from 'path';
 
 import Database from 'better-sqlite3';
 
 import { DATA_DIR } from '../config.js';
+import { removeUntrustedPathEntry } from '../fs-safety.js';
 import { log } from '../log.js';
 
 /**
@@ -62,15 +64,15 @@ const ARCHIVE_SCHEMA_SQL = `
 /**
  * Removes rollback-journal/WAL sidecars beside a projection before the host opens it read-write; returns the suffixes
  * deleted.
- * The session directory is mounted READ-WRITE at `/workspace` (only `archive.db` itself is re-overlaid read-only), so
- * a container can plant `archive.db-journal`. SQLite replays a well-formed journal beside a non-empty database as a
+ * A projection inside a session directory (`central.db`) sits in a tree mounted READ-WRITE at `/workspace`, so a
+ * container can plant `central.db-journal`. SQLite replays a well-formed journal beside a non-empty database as a
  * HOT journal on the next read-write open, writing attacker-chosen pages into the host-owned projection (the journal
- * is not bound to the database's identity; verified against better-sqlite3 11.10.0), and seeding would copy the
- * poison into other sessions.
+ * is not bound to the database's identity; verified against better-sqlite3 11.10.0).
  * Deleting is safe: the host is the sole legitimate writer, never opens one file twice concurrently, and every close
  * under `journal_mode = DELETE` removes its journal. A host crash mid-append leaves no freshness stamp, so the next
- * spawn rebuilds rather than replaying. Called at BOTH write opens, so safety does not rest on SQLite treating a
- * journal beside a zero-page file as stale.
+ * spawn rebuilds; a group projection's journal is replayed into its file first (`settleProjectionSidecars`). Called
+ * before every write open and before a rebuilt file is renamed into place, so a new file is never paired with an old
+ * file's journal.
  */
 export function removeStaleProjectionSidecars(dstPath: string): string[] {
   const removed: string[] = [];
@@ -113,8 +115,35 @@ export function buildArchiveProjection(
   agentGroupId: string,
   workgroupMemberIds?: string[],
 ): number {
-  removeStaleProjectionSidecars(dstPath);
-  if (fs.existsSync(dstPath)) fs.unlinkSync(dstPath);
+  // Built beside the target and renamed over it, so a reader opening the path gets the old file or the whole new one,
+  // never a partial one.
+  const dir = path.dirname(dstPath);
+  fs.mkdirSync(dir, { recursive: true });
+  // Builds are serialized, so any other build file beside the target was left by a host killed mid-build.
+  const buildPrefix = `${path.basename(dstPath)}.build-`;
+  for (const entry of fs.readdirSync(dir)) {
+    if (entry.startsWith(buildPrefix)) removeUntrustedPathEntry(dir, entry);
+  }
+  const buildPath = `${dstPath}.build-${process.pid}-${randomBytes(6).toString('hex')}`;
+  try {
+    const rows = writeArchiveProjection(srcPath, buildPath, agentGroupId, workgroupMemberIds);
+    settleProjectionSidecars(dstPath);
+    fs.renameSync(buildPath, dstPath);
+    return rows;
+  } catch (err) {
+    log.error('buildArchiveProjection failed', { err, agentGroupId, dstPath });
+    for (const leftover of [buildPath, `${buildPath}-journal`]) fs.rmSync(leftover, { force: true });
+    // Rethrow: the spawn must abort rather than mount an empty projection that looks valid.
+    throw err;
+  }
+}
+
+function writeArchiveProjection(
+  srcPath: string,
+  dstPath: string,
+  agentGroupId: string,
+  workgroupMemberIds?: string[],
+): number {
   const dst = new Database(dstPath);
   try {
     dst.exec(ARCHIVE_SCHEMA_SQL);
@@ -175,10 +204,6 @@ export function buildArchiveProjection(
     } finally {
       src.close();
     }
-  } catch (err) {
-    log.error('buildArchiveProjection failed', { err, agentGroupId, dstPath });
-    // Rethrow: the spawn must abort rather than mount an empty projection that looks valid.
-    throw err;
   } finally {
     dst.close();
   }
@@ -208,10 +233,6 @@ export interface ArchiveProjectionStamp {
 
 type ArchiveProjectionIdentity = Pick<ArchiveProjectionStamp, 'version' | 'agentGroupId' | 'scope'>;
 
-/**
- * The ONE identity check (same builder version, agent and scope), shared by local reuse and sibling seeding so they
- * cannot drift.
- */
 function sameProjectionIdentity(a: ArchiveProjectionIdentity, b: ArchiveProjectionIdentity): boolean {
   return (
     a.version === ARCHIVE_PROJECTION_STAMP_VERSION &&
@@ -339,6 +360,77 @@ export function computeArchiveProjectionStamp(
  */
 const PROJECTION_STAMPS_DIR = path.join(DATA_DIR, 'projection-stamps');
 
+const ARCHIVE_PROJECTIONS_DIR = path.join(DATA_DIR, 'archive-projections');
+
+/**
+ * The agent group's one archive projection, alone in its own directory outside every session tree a container can
+ * write. Containers bind that directory, so the projection's rollback journal is visible to them.
+ */
+export function archiveProjectionPath(agentGroupId: string): string {
+  if (!/^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(agentGroupId)) {
+    throw new Error(`Invalid agent group id for an archive projection path: ${JSON.stringify(agentGroupId)}`);
+  }
+  return path.join(ARCHIVE_PROJECTIONS_DIR, agentGroupId, 'archive.db');
+}
+
+function isGroupProjection(dstPath: string): boolean {
+  const rel = path.relative(ARCHIVE_PROJECTIONS_DIR, path.resolve(dstPath));
+  return rel !== '' && !rel.startsWith('..') && !path.isAbsolute(rel);
+}
+
+/**
+ * Rolls a hot journal back into the projection it belongs to; returns whether one was there. Running containers read
+ * the same inode, so a journal left by a host killed mid-commit must be replayed, never deleted: without it a reader
+ * that cannot see the journal returns the half-written rows. The directory is host-only, so the journal is the host's.
+ */
+export function recoverGroupProjectionJournal(dstPath: string): boolean {
+  if (!fs.existsSync(`${dstPath}-journal`) || !fs.existsSync(dstPath)) return false;
+  const db = new Database(dstPath);
+  try {
+    db.prepare('SELECT count(*) FROM sqlite_master').get();
+  } finally {
+    db.close();
+  }
+  return true;
+}
+
+/**
+ * Before the host's read-write open: a group projection's journal is replayed, any other projection's discarded. A
+ * journal that cannot be replayed is discarded too, so one bad file cannot block every spawn of the group; the
+ * rebuild that follows a failed append replaces the file.
+ */
+function settleProjectionSidecars(dstPath: string): void {
+  if (isGroupProjection(dstPath)) {
+    try {
+      recoverGroupProjectionJournal(dstPath);
+    } catch (err) {
+      log.error('Archive projection journal could not be rolled back; discarding it', { err, dstPath });
+    }
+  }
+  removeStaleProjectionSidecars(dstPath);
+}
+
+/** Boot: replays any journal a killed host left, before containers it left running read the projection again. */
+export function recoverArchiveProjections(): string[] {
+  let groups: string[];
+  try {
+    groups = fs.readdirSync(ARCHIVE_PROJECTIONS_DIR);
+  } catch {
+    return [];
+  }
+  const recovered: string[] = [];
+  for (const group of groups) {
+    const dstPath = path.join(ARCHIVE_PROJECTIONS_DIR, group, 'archive.db');
+    try {
+      if (recoverGroupProjectionJournal(dstPath)) recovered.push(group);
+    } catch (err) {
+      log.error('Archive projection journal could not be rolled back', { err, dstPath });
+    }
+  }
+  if (recovered.length > 0) log.warn('Archive projection journals rolled back at boot', { groups: recovered });
+  return recovered;
+}
+
 export function archiveProjectionStampPath(dstPath: string): string {
   const digest = createHash('sha256').update(path.resolve(dstPath)).digest('hex').slice(0, 32);
   return path.join(PROJECTION_STAMPS_DIR, `${digest}.json`);
@@ -355,98 +447,6 @@ export function readArchiveProjectionStamp(dstPath: string): ArchiveProjectionSt
     return null;
   } finally {
     if (handle !== undefined) fs.closeSync(handle);
-  }
-}
-
-interface ArchiveSeedCandidate {
-  dstPath: string;
-  stamp: ArchiveProjectionStamp;
-}
-
-/**
- * An existing projection from THIS SAME agent group and scope that a new session can be seeded from instead of a full
- * rebuild.
- * Same-agent only, via `sameProjectionIdentity`: a full build labels every row with the caller's id, so such a
- * candidate's bytes are exactly what a build would write, with no relabel (relabeling a sibling's copy re-triggers
- * FTS indexing on every row). A widened scope matches only the same sorted member set. Any mismatch returns no
- * candidate, which means a full rebuild, never a wrong seed. `seedArchiveProjectionFrom` re-verifies the agent half
- * against the copied bytes; the member-set half rests on the stamp, which is host-only.
- * Only reached when this session has no local projection file.
- */
-function findArchiveSeedCandidate(stamp: ArchiveProjectionStamp, excludeDstPath: string): ArchiveSeedCandidate | null {
-  let entries: string[];
-  try {
-    entries = fs.readdirSync(PROJECTION_STAMPS_DIR);
-  } catch {
-    return null;
-  }
-  const excludeResolved = path.resolve(excludeDstPath);
-  let best: ArchiveSeedCandidate | null = null;
-  for (const entry of entries) {
-    if (!entry.endsWith('.json')) continue;
-    let parsed: (ArchiveProjectionStamp & { dstPath?: unknown }) | null;
-    try {
-      parsed = JSON.parse(fs.readFileSync(path.join(PROJECTION_STAMPS_DIR, entry), 'utf-8'));
-    } catch {
-      continue;
-    }
-    if (!parsed) continue;
-    if (typeof parsed.dstPath !== 'string' || parsed.dstPath === excludeResolved) continue;
-    if (!sameProjectionIdentity(parsed, stamp)) continue;
-
-    try {
-      // `lstat`, not `stat`: this is the ONLY barrier against a symlinked candidate (a stamp may describe a file
-      // later replaced by a link to a wider-scope projection). `size === 0` is just a short-circuit; the seed's own
-      // fail-closed catch covers missing and empty files, and a build that died mid-write has no stamp.
-      const st = fs.lstatSync(parsed.dstPath);
-      if (!st.isFile() || st.size === 0) continue;
-    } catch {
-      continue; // The stamp outlived its projection.
-    }
-
-    // Prefer the most complete candidate so the append has the least to do.
-    if (!best || parsed.rows.maxRowid > best.stamp.rows.maxRowid) {
-      best = { dstPath: parsed.dstPath, stamp: parsed as ArchiveProjectionStamp };
-    }
-  }
-  return best;
-}
-
-/**
- * Copies a same-agent candidate's projection verbatim. The MIN/MAX check re-verifies fail-closed that every row is
- * labeled with the caller; it cannot see the member set, which is trusted from the host-only stamp (no mount covers
- * `DATA_DIR/v2-sessions/` for writing archive.db or `DATA_DIR/projection-stamps/`). A foreign label means the file
- * disagrees with its stamp.
- * MIN and MAX are two queries: a combined `SELECT MIN(x), MAX(x)` scans the covering index, while each alone is an
- * index lookup.
- * `COPYFILE_EXCL` refuses to copy through anything at `dstPath`, dangling symlink included (existsSync reads false
- * for one); the caller removes it and falls back to a full build. `fsync` because this copy becomes the durable
- * baseline for later appends.
- */
-function seedArchiveProjectionFrom(candidate: ArchiveSeedCandidate, dstPath: string, agentGroupId: string): void {
-  fs.copyFileSync(candidate.dstPath, dstPath, fs.constants.COPYFILE_EXCL);
-  const fd = fs.openSync(dstPath, 'r+');
-  try {
-    fs.fsyncSync(fd);
-  } finally {
-    fs.closeSync(fd);
-  }
-  const dst = new Database(dstPath, { readonly: true });
-  let lo: string | null;
-  let hi: string | null;
-  try {
-    lo = (dst.prepare(`SELECT MIN(agent_group_id) AS v FROM messages_archive`).get() as { v: string | null }).v;
-    hi = (dst.prepare(`SELECT MAX(agent_group_id) AS v FROM messages_archive`).get() as { v: string | null }).v;
-  } finally {
-    dst.close();
-  }
-  // An empty table passes: nothing foreign in it.
-  const foreign = (lo !== null && lo !== agentGroupId) || (hi !== null && hi !== agentGroupId);
-  if (foreign) {
-    throw new Error(
-      `Archive projection seed candidate ${candidate.dstPath} contains a foreign agent_group_id ` +
-        `(expected only ${agentGroupId}, saw range [${lo}, ${hi}])`,
-    );
   }
 }
 
@@ -477,15 +477,11 @@ export function removeArchiveProjectionStamp(dstPath: string): void {
   fs.rmSync(archiveProjectionStampPath(dstPath), { force: true });
 }
 
-/**
- * 'seeded': a session with no local file was copied from a same-scope sibling (then reused or appended); distinct so
- * logs can tell a first-spawn seed from steady state.
- */
-export type ArchiveProjectionMode = 'reused' | 'appended' | 'rebuilt' | 'seeded';
+export type ArchiveProjectionMode = 'reused' | 'appended' | 'rebuilt';
 
 export interface ArchiveProjectionResult {
   mode: ArchiveProjectionMode;
-  /** 0 for a reuse; for an append or seed, only rows that survived dedup. */
+  /** 0 for a reuse; for an append, only rows that survived dedup. */
   rows: number;
   /** Append only: cross-batch duplicates folded into an existing row because they carried metadata it lacked. */
   merged: number;
@@ -493,7 +489,6 @@ export interface ArchiveProjectionResult {
   ms: number;
   /** Null for 'reused' and 'rebuilt'. */
   sinceRowid: number | null;
-  seededFrom: string | null;
 }
 
 /**
@@ -587,8 +582,7 @@ export function appendArchiveProjection(
     src.close();
   }
 
-  // Discard container-planted sidecars before the read-write open; see removeStaleProjectionSidecars.
-  removeStaleProjectionSidecars(dstPath);
+  settleProjectionSidecars(dstPath);
   const dst = new Database(dstPath);
   try {
     const colList = ARCHIVE_COLS.join(', ');
@@ -666,8 +660,8 @@ function nullSafeFold(fn: 'MIN' | 'MAX', column: string): string {
 }
 
 /**
- * The single reuse/append/seed/rebuild implementation, run on the projection worker (or in process as a fallback),
- * never on the host's main thread: the decision queries the source per session.
+ * The single reuse/append/rebuild implementation, run on the projection worker (or in process as a fallback), never
+ * on the host's main thread: the decision queries the source on every spawn.
  * The stamp is removed BEFORE any write and rewritten only after success. It is computed before the rows are read, so
  * it can only under-describe the projection; the next spawn re-offers rows the dedup guard already covers.
  */
@@ -679,56 +673,16 @@ export function materializeArchiveProjection(
 ): ArchiveProjectionResult {
   const startedAt = Date.now();
   const stamp = computeArchiveProjectionStamp(srcPath, agentGroupId, workgroupMemberIds);
-  let previous = readArchiveProjectionStamp(dstPath);
-  let seededFrom: string | null = null;
-
-  // Any session with no local file may seed, including one whose file the storage reclaimer deleted (it leaves an
-  // orphan stamp). The file decides freshness here. Seed validity rests on `sameProjectionIdentity` against the
-  // freshly computed stamp plus the post-copy label check, never on this local stamp.
-  if (!fs.existsSync(dstPath)) {
-    // Defensive: drop the orphan stamp so no later path reads a stamp describing a missing file.
-    if (previous !== null) {
-      removeArchiveProjectionStamp(dstPath);
-      previous = null;
-    }
-    const candidate = findArchiveSeedCandidate(stamp, dstPath);
-    if (candidate) {
-      try {
-        seedArchiveProjectionFrom(candidate, dstPath, agentGroupId);
-        // The copy is byte-for-byte the candidate's file, so its watermark is the candidate's stamp, reconciled below
-        // against the live one.
-        previous = candidate.stamp;
-        writeArchiveProjectionStamp(dstPath, previous);
-        seededFrom = path.relative(DATA_DIR, candidate.dstPath);
-      } catch (err) {
-        log.warn('Archive projection seed copy failed — falling back to a full rebuild', {
-          err,
-          agentGroupId,
-          dstPath,
-          seedSource: candidate.dstPath,
-        });
-        try {
-          fs.rmSync(dstPath, { force: true });
-        } catch {
-          /* ignore */
-        }
-        removeArchiveProjectionStamp(dstPath);
-        previous = null;
-      }
-    }
-  }
-
-  const decision = decideArchiveProjectionMode(dstPath, previous, stamp);
+  const decision = decideArchiveProjectionMode(dstPath, readArchiveProjectionStamp(dstPath), stamp);
 
   if (decision.mode === 'reused') {
     return {
-      mode: seededFrom ? 'seeded' : 'reused',
+      mode: 'reused',
       rows: 0,
       merged: 0,
       bytes: projectionBytes(dstPath),
       ms: Date.now() - startedAt,
       sinceRowid: null,
-      seededFrom,
     };
   }
 
@@ -744,23 +698,21 @@ export function materializeArchiveProjection(
       );
       writeArchiveProjectionStamp(dstPath, stamp);
       return {
-        mode: seededFrom ? 'seeded' : 'appended',
+        mode: 'appended',
         rows: written,
         merged,
         bytes: projectionBytes(dstPath),
         ms: Date.now() - startedAt,
         sinceRowid: decision.sinceRowid,
-        seededFrom,
       };
     } catch (err) {
-      // The full build replaces the file outright and is the recovery path for any append failure, including a seed
-      // that failed to append.
+      // The full build replaces the file outright and is the recovery path for any append failure, including a
+      // sibling session's container holding a read lock on the shared file past the busy timeout.
       log.warn('Archive projection append failed — falling back to a full rebuild', {
         err,
         agentGroupId,
         dstPath,
         sinceRowid: decision.sinceRowid,
-        seededFrom,
       });
     }
   }
@@ -775,7 +727,6 @@ export function materializeArchiveProjection(
     bytes: projectionBytes(dstPath),
     ms: Date.now() - startedAt,
     sinceRowid: null,
-    seededFrom: null,
   };
 }
 

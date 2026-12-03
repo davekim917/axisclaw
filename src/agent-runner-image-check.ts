@@ -28,6 +28,8 @@ const execFileAsync = promisify(execFile);
 
 const LABEL_KEY = 'nanoclaw.agentRunnerDepsHash';
 export const BASE_IMAGE_ID_LABEL = 'nanoclaw.baseImageId';
+/** The Codex CLI version container/Dockerfile installs; a per-agent image inherits it from its base. */
+const CODEX_VERSION_LABEL = 'nanoclaw.codexVersion';
 const PKG_PATH = path.join(REPO_ROOT, 'container/agent-runner/package.json');
 const LOCK_PATH = path.join(REPO_ROOT, 'container/agent-runner/bun.lock');
 
@@ -46,6 +48,8 @@ export interface DepsDriftCheck {
   lookup: LabelLookup;
   retried: boolean;
   message: string;
+  /** From the same label read; null when the image carries none (built before the label existed). */
+  codexVersion: string | null;
 }
 
 /** Clears a BuildKit export window while an unlabeled image still fails well inside one sweep cycle. */
@@ -178,17 +182,36 @@ function inspectFailure(err: unknown): LabelLookup {
 interface ImageLabels {
   deps: LabelLookup;
   base: LabelLookup;
+  codex: LabelLookup;
 }
 
 /** Distinguishes daemon failure, missing image, unresolved map and missing label; each has a different remedy. */
 async function lookupImageLabels(imageRef: string, inspect: InspectRunner): Promise<ImageLabels> {
   try {
     const stdout = await inspect(imageRef);
-    return { deps: classifyLabels(stdout), base: classifyLabels(stdout, BASE_IMAGE_ID_LABEL) };
+    return {
+      deps: classifyLabels(stdout),
+      base: classifyLabels(stdout, BASE_IMAGE_ID_LABEL),
+      codex: classifyLabels(stdout, CODEX_VERSION_LABEL),
+    };
   } catch (err) {
     const failure = inspectFailure(err);
-    return { deps: failure, base: failure };
+    return { deps: failure, base: failure, codex: failure };
   }
+}
+
+/** The Codex version an image was built with, or null when it carries no label or cannot be inspected. */
+export async function readImageCodexVersion(
+  imageRef: string,
+  inspect: InspectRunner = dockerInspectLabels,
+  retryDelayMs: number = LABEL_RETRY_DELAY_MS,
+): Promise<string | null> {
+  let labels = await lookupImageLabels(imageRef, inspect);
+  if (labels.codex.kind === 'unresolved') {
+    await sleep(retryDelayMs);
+    labels = await lookupImageLabels(imageRef, inspect);
+  }
+  return labels.codex.kind === 'found' ? labels.codex.value : null;
 }
 
 /** The base image's current ID, as `docker inspect` reports it: what a per-agent build records and a check compares. */
@@ -271,6 +294,7 @@ async function performDriftCheck(
       actual: null,
       lookup: currentBase,
       retried: false,
+      codexVersion: null,
       message: `agent image check: docker inspect ${CONTAINER_IMAGE} failed, so the base ${imageRef} is built on could not be compared (${currentBase.reason}). This is an inspect failure, NOT drift — verify the container runtime is reachable before rebuilding anything.`,
     };
   }
@@ -299,7 +323,7 @@ async function performDriftCheck(
   }
   const lookup = labels.deps;
 
-  const depsResult: DepsDriftCheck = ((): DepsDriftCheck => {
+  const depsResult: Omit<DepsDriftCheck, 'codexVersion'> = ((): Omit<DepsDriftCheck, 'codexVersion'> => {
     switch (lookup.kind) {
       case 'inspect-error':
         return {
@@ -368,7 +392,10 @@ async function performDriftCheck(
     }
   })();
 
-  const result = depsResult.ok && derived ? baseDriftResult(imageRef, currentBase, labels.base, retried) : depsResult;
+  const result: DepsDriftCheck = {
+    ...(depsResult.ok && derived ? baseDriftResult(imageRef, currentBase, labels.base, retried) : depsResult),
+    codexVersion: labels.codex.kind === 'found' ? labels.codex.value : null,
+  };
   if (result.ok) {
     okResultCache.set(imageRef, { fingerprint, baseImageId: currentBaseId, result, cachedAt: Date.now() });
   }
@@ -381,7 +408,7 @@ function baseDriftResult(
   currentBase: LabelLookup | null,
   recorded: LabelLookup,
   retried: boolean,
-): DepsDriftCheck {
+): Omit<DepsDriftCheck, 'codexVersion'> {
   if (currentBase?.kind !== 'found') {
     return {
       ok: false,

@@ -53,7 +53,7 @@ import {
 // The post-kill follow-up chain is started from `killContainer`'s `onExit` and
 // therefore outlives the tick (Codex final); this is how a case waits for it.
 import { _settlePostKillForTesting } from '../sweep-container-health/index.js';
-// Importing the module registers S6/S7/S8/S9a/S9b/S15/S10 as a duty source —
+// Importing the module registers S7/S8/S9a/S9b/S15/S10 as a duty source —
 // needed so the registry lookups below and `_sweepSessionForTesting` (F-13.2,
 // F-13.4) see the real duties rather than the driver's remaining set.
 import './index.js';
@@ -129,7 +129,6 @@ const mockIsContainerSpawning = vi.fn();
 const mockGetContainerSpawnedAt = vi.fn().mockReturnValue(0);
 const mockGetSession = vi.fn();
 const mockAdmitDueTaskContexts = vi.fn().mockReturnValue(0);
-const mockSyncDoneProposalMirror = vi.fn();
 
 vi.mock('../../container-runner.js', async (importOriginal) => {
   const real = await importOriginal<typeof import('../../container-runner.js')>();
@@ -137,8 +136,7 @@ vi.mock('../../container-runner.js', async (importOriginal) => {
     ...real,
     isContainerRunning: (...args: unknown[]) => mockIsContainerRunning(...args),
     isContainerSpawning: (...args: unknown[]) => mockIsContainerSpawning(...args),
-    // `containerOwnsOutbound` moved from host-sweep.ts into container-runner.ts
-    // (mailbox PR 4 round 8 — thread-close's finalizer is its second caller).
+    // `containerOwnsOutbound` moved from host-sweep.ts into container-runner.ts.
     // Composed from the MOCKED checks: spreading `...real` alone leaves the
     // real predicate reading live module state, so every guard in this suite's
     // duty graph would silently bypass this mock. Same composition
@@ -163,11 +161,6 @@ vi.mock('../../session-manager.js', async (importOriginal) => {
     admitDueTaskContexts: (...args: unknown[]) => mockAdmitDueTaskContexts(...args),
     writeSessionMessage: async () => undefined,
   };
-});
-
-vi.mock('../../dashboard/thread-close.js', async (importOriginal) => {
-  const real = await importOriginal<typeof import('../../dashboard/thread-close.js')>();
-  return { ...real, syncDoneProposalMirror: (...args: unknown[]) => mockSyncDoneProposalMirror(...args) };
 });
 
 vi.mock('../orchestrator-dispatch/db/tasks.js', async (importOriginal) => {
@@ -1035,7 +1028,6 @@ beforeEach(() => {
   mockGetContainerSpawnedAt.mockReset().mockReturnValue(0);
   mockGetSession.mockReset();
   mockAdmitDueTaskContexts.mockReset().mockReturnValue(0);
-  mockSyncDoneProposalMirror.mockReset();
 });
 
 describe('S2-PR13 — continuation and ceiling accountability, through the registry', () => {
@@ -1496,46 +1488,7 @@ describe('S2-PR13 — continuation and ceiling accountability, through the regis
   });
 });
 
-describe('registered S6/S7/S8/S9a/S9b/S15/S10 entries reach their bodies', () => {
-  it('S6: the registered done-proposal mirror forwards the parsed proposal and survives a mirror failure', async () => {
-    const s6 = duty(SWEEP_DUTY_INVENTORY.S6);
-    expect([s6.phase, s6.order]).toEqual(['session:plan', 50]);
-
-    const { outDb, mailbox } = makeSessionDbs();
-    outDb
-      .prepare(`INSERT INTO session_state (key, value, updated_at) VALUES ('done_proposal', ?, ?)`)
-      .run(JSON.stringify({ reason: 'shipped', proposed_at: '2026-09-03T10:00:00.000Z' }), new Date().toISOString());
-
-    await s6.run(sessionCtx(mailbox, emptyPlan()));
-    // The PARSED proposal is what crosses the seam — no handle leaves the
-    // session (mailbox seam PR 4).
-    expect(mockSyncDoneProposalMirror).toHaveBeenCalledWith('sess-test', {
-      reason: 'shipped',
-      proposed_at: '2026-09-03T10:00:00.000Z',
-    });
-
-    // The isolation the body's own try/catch buys: a mirror failure costs this
-    // session nothing, and keeps its log string.
-    const warn = vi.spyOn(log, 'warn').mockImplementation(() => undefined);
-    mockSyncDoneProposalMirror.mockImplementationOnce(() => {
-      throw new Error('central db locked');
-    });
-    // `run` is synchronous here; Promise.resolve keeps the assertion honest
-    // for either shape without changing what is being asserted.
-    await expect(Promise.resolve(s6.run(sessionCtx(mailbox, emptyPlan())))).resolves.toBeUndefined();
-    expect(warn).toHaveBeenCalledWith(
-      'done_proposal mirror failed',
-      expect.objectContaining({ err: expect.any(Error) }),
-    );
-    warn.mockRestore();
-
-    // No outbound file → nothing read, nothing mirrored (constraint 20).
-    mockSyncDoneProposalMirror.mockClear();
-    const noOutbound = { hasOutbound: () => false } as unknown as NanoclawMailboxSession;
-    await s6.run(sessionCtx(noOutbound, emptyPlan()));
-    expect(mockSyncDoneProposalMirror).not.toHaveBeenCalled();
-  });
-
+describe('registered S7/S8/S9a/S9b/S15/S10 entries reach their bodies', () => {
   it('S7: the registered continuation read puts the stored record on the WakePlan', async () => {
     const s7 = duty(SWEEP_DUTY_INVENTORY.S7);
     expect([s7.phase, s7.order]).toEqual(['session:plan', 60]);

@@ -1,0 +1,86 @@
+import fs from 'fs';
+import path from 'path';
+
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+
+const { TEST_DATA_DIR, TEST_GROUPS_DIR } = vi.hoisted(() => ({
+  TEST_DATA_DIR: uniqueTmpRoot('browser-idle-spawn-env'),
+  TEST_GROUPS_DIR: uniqueTmpRoot('browser-idle-spawn-env-groups'),
+}));
+
+vi.mock('./config.js', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('./config.js')>()),
+  DATA_DIR: TEST_DATA_DIR,
+  GROUPS_DIR: TEST_GROUPS_DIR,
+  EGRESS_LOCKDOWN: false,
+}));
+
+vi.mock('./onecli-apply.js', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('./onecli-apply.js')>()),
+  applyOnecliContainerConfig: async () => ({ applied: true, attempts: 1, durationsMs: [0], attemptDiagnoses: [] }),
+}));
+
+vi.mock('./onecli-secrets.js', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('./onecli-secrets.js')>()),
+  ensureOnecliAgent: async () => ({ created: false }),
+  applyOnecliSecrets: async () => undefined,
+}));
+
+vi.mock('./wiki-admission/policy.js', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('./wiki-admission/policy.js')>()),
+  wikiEnrollment: (_groupId: string, marked: boolean) =>
+    marked ? { policy: { workgroupId: 'example' }, role: 'writer', digest: 'test' } : null,
+}));
+
+import type { ContainerConfig } from './container-config.js';
+import { buildContainerArgs } from './container-runner.js';
+import { closeDb, initMigratedTestDb } from './db/index.js';
+
+const FOLDER = 'example-browser';
+const agentGroup = { id: 'ag-example-browser', name: FOLDER, folder: FOLDER, agent_provider: null, created_at: '' };
+const base: ContainerConfig = {
+  mcpServers: {},
+  packages: { apt: [], npm: [] },
+  additionalMounts: [],
+  skills: [],
+};
+
+const idleTimeouts = (args: string[]): string[] =>
+  args.filter((arg, i) => args[i - 1] === '-e' && arg.startsWith('AGENT_BROWSER_IDLE_TIMEOUT_MS='));
+
+describe('browser idle timeout at spawn', () => {
+  beforeEach(async () => {
+    await initMigratedTestDb();
+    fs.mkdirSync(path.join(TEST_GROUPS_DIR, FOLDER), { recursive: true });
+    vi.stubEnv('GITHUB_TOKEN', 'dummy');
+  });
+
+  afterEach(async () => {
+    vi.unstubAllEnvs();
+    await closeDb();
+  });
+
+  it('closes an idle browser after ten minutes in an ordinary session', async () => {
+    const args = await buildContainerArgs([], 'c', 's', agentGroup, base, 'claude', {}, agentGroup.id);
+    expect(idleTimeouts(args)).toEqual(['AGENT_BROWSER_IDLE_TIMEOUT_MS=600000']);
+  });
+
+  it('closes an idle browser after ten minutes in a wiki session, which builds its own environment', async () => {
+    const config: ContainerConfig = { ...base, wikiMaintenance: true, provider: 'codex' };
+    const args = await buildContainerArgs(
+      [],
+      'c',
+      's',
+      agentGroup,
+      config,
+      'codex',
+      {},
+      agentGroup.id,
+      undefined,
+      null,
+      'example',
+    );
+    expect(args).toContain('NANOCLAW_WIKI_MAINTENANCE=1');
+    expect(idleTimeouts(args)).toEqual(['AGENT_BROWSER_IDLE_TIMEOUT_MS=600000']);
+  });
+});

@@ -82,8 +82,14 @@
 #       longer can't help, so this is never a timeout
 #   31  ci-wait: the PR conflicts with its base — GitHub runs no `pull_request` workflow
 #       on a conflicting PR, so it fails fast rather than waiting out the window
+#   32  merge: the host's merge-authority file limits this repo to its
+#       repository Anderton (or, where merge-any-anderton.json also names it,
+#       to any Anderton claim on its checkout) and this session holds no such
+#       claim, as no session in an agent container can (`merge_authority`);
+#       the refusal names whom to send the PR to; checked before merge-check,
+#       so nothing is read or merged
 #   `merge` passes merge-check's 1, 24, 25 (after one re-check) and 26 through unchanged,
-#   and merges only on its 0.
+#   and merges only on its 0. merge-check, receipt and audit never check who runs them.
 #
 # `gate` is the rule the advisory detector never was: three rounds on ONE
 # finding class (or one seam, severity not falling) is a design defect at a
@@ -106,6 +112,152 @@
 # quotes code or documentation manufacture an unavailable verdict.
 CODEX_REVIEW_USAGE_LIMIT_RE='(^|\n)\s*(?:you\s+have\s+reached\s+your\s+codex\s+usage\s+limits?\s+for\s+code\s+reviews?|codex\s+usage\s+limits?\s+have\s+been\s+reached\s+for\s+code\s+reviews?)\b'
 set -euo pipefail
+
+HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+
+# Repos the host limits to their repository Anderton at `merge`, and the
+# checkout whose claims (anderton-claim.sh) may merge each. A host file, never a
+# repo's own config, since a public repo cannot name host paths. The host
+# mounts it read-only at /app/merge-authority.json in every agent container
+# that runs this gate (where /workspace/agent is the group folder); no
+# Anderton runs there, so a container merge of a repo it names is always
+# refused. CODEX_REVIEW_CONTAINER_MERGE_AUTHORITY stands in for that mount and
+# probe. A file that is missing (on the host: where Andertons run) or is not
+# exactly one such JSON document limits nothing and says so.
+#
+# The widening lives in a second host file beside it, which only the host
+# reads: a listed repo it also names merges for any Anderton claim on its
+# checkout, a project or workgroup Anderton's included. A gate that does not
+# know that file, or finds it missing or malformed, keeps every listed repo to
+# its repository Anderton, so a stale gate is only ever stricter.
+if [ -n "${CODEX_REVIEW_CONTAINER_MERGE_AUTHORITY:-}" ]; then
+  MERGE_AUTHORITY_CONFIG="$CODEX_REVIEW_CONTAINER_MERGE_AUTHORITY" MERGE_AUTHORITY_IN_CONTAINER=1
+elif [ -d /workspace/agent ]; then
+  MERGE_AUTHORITY_CONFIG=/app/merge-authority.json MERGE_AUTHORITY_IN_CONTAINER=1
+else
+  MERGE_AUTHORITY_CONFIG="${HOME:-}/.config/nanoclaw/merge-authority.json" MERGE_AUTHORITY_IN_CONTAINER=""
+fi
+MERGE_ANY_ANDERTON_CONFIG="${HOME:-}/.config/nanoclaw/merge-any-anderton.json"
+MERGE_AUTHORITY_SHAPE='{"repos": {"<owner>/<name>": "<absolute checkout path>"}}'
+MERGE_ANY_ANDERTON_SHAPE='{"repos": ["<owner>/<name>", ...]}'
+# The validators for those shapes, over the file read with jq -s. Names that
+# differ only by case are one repo: one named twice is held to its repository
+# Anderton, and the rest of the file still holds.
+MERGE_AUTHORITY_VALID='def repo_name: type == "string" and test("^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+\\z");
+def valid: length == 1 and (.[0] | type == "object" and keys == ["repos"] and (.repos | type) == "object"
+  and all(.repos | to_entries[];
+    (.key | repo_name) and (.value | type == "string" and startswith("/") and (test("[\\n\\r]") | not))));
+def any_valid: length == 1 and (.[0] | type == "object" and keys == ["repos"] and (.repos | type) == "array"
+  and all(.repos[]; repo_name));'
+MERGE_AUTHORITY_WARNED=""
+
+merge_authority_warn() {
+  [ -z "$MERGE_AUTHORITY_WARNED" ] || return 0
+  MERGE_AUTHORITY_WARNED=1
+  echo "merge: warning: $MERGE_AUTHORITY_CONFIG $1, so no repo is limited to its Andertons; any session may merge $2" >&2
+}
+
+# Whether the host opens repo $1 to any Anderton on its checkout; anything but
+# a well-formed file naming it keeps the repository Anderton's rule.
+merge_any_anderton() {
+  local listed
+  [ -e "$MERGE_ANY_ANDERTON_CONFIG" ] || return 1
+  if ! listed=$(jq -sj --arg repo "${1,,}" "$MERGE_AUTHORITY_VALID"'
+      if any_valid then [.[0].repos[] | select(ascii_downcase == $repo)] | length else error("malformed") end' \
+      "$MERGE_ANY_ANDERTON_CONFIG" 2>/dev/null); then
+    echo "merge: warning: $MERGE_ANY_ANDERTON_CONFIG is not $MERGE_ANY_ANDERTON_SHAPE, so $1 stays with its repository Anderton" >&2
+    return 1
+  fi
+  if [ "$listed" -gt 1 ]; then
+    echo "merge: warning: $MERGE_ANY_ANDERTON_CONFIG names $1 more than once in different case, so it stays with its repository Anderton" >&2
+    return 1
+  fi
+  [ "$listed" = 1 ]
+}
+
+# merge_authority_check <head> <owner/name>: returns when this process may
+# merge that repo; otherwise exits 32 with who may.
+merge_authority_check() {
+  local head="$1" repo="$2" checkout entries ambiguous="" path
+  if [ ! -e "$MERGE_AUTHORITY_CONFIG" ]; then
+    if [ -n "$MERGE_AUTHORITY_IN_CONTAINER" ] || [ -d "${HOME:-}/.claude/anderton" ]; then
+      merge_authority_warn "does not exist" "$repo"
+    fi
+    return 0
+  fi
+  if ! entries=$(jq -sr --arg repo "${repo,,}" "$MERGE_AUTHORITY_VALID"'
+      if valid then .[0].repos | to_entries[] | select((.key | ascii_downcase) == $repo) | .value
+      else error("malformed") end' "$MERGE_AUTHORITY_CONFIG" 2>/dev/null); then
+    merge_authority_warn "is not $MERGE_AUTHORITY_SHAPE" "$repo"
+    return 0
+  fi
+  [ -n "$entries" ] || return 0
+  checkout="${entries%%$'\n'*}"
+  if [ "$entries" != "$checkout" ]; then
+    ambiguous=1
+    checkout="$(printf '%s\n' "$entries" | awk 'NR > 1 { printf " and " } { printf "%s", $0 }')"
+    echo "merge: warning: $MERGE_AUTHORITY_CONFIG names $repo more than once in different case, so it stays with its repository Anderton, whose claim must hold for $checkout" >&2
+  fi
+  if [ -n "$MERGE_AUTHORITY_IN_CONTAINER" ]; then
+    echo "merge=refused head=$head: merge_authority: only the session holding the repository Anderton claim for $checkout merges $repo; stop at an approved PR and send it to the repository Anderton" >&2
+    exit 32
+  fi
+  if ! . "$HERE/anderton-claim.sh"; then
+    echo "merge=error head=$head: $repo merges only through its Andertons, and the claim check $HERE/anderton-claim.sh could not be loaded; nothing merged" >&2
+    exit 1
+  fi
+  if [ -n "$ambiguous" ]; then
+    while IFS= read -r path; do
+      anderton_holds_repository_claim "$path" || {
+        echo "merge=refused head=$head: merge_authority: only the session holding the repository Anderton claim for $checkout merges $repo; stop at an approved PR and send it to the repository Anderton" >&2
+        exit 32
+      }
+    done <<< "$entries"
+    return 0
+  fi
+  if merge_any_anderton "$repo"; then
+    anderton_holds_any_claim "$checkout" && return 0
+    echo "merge=refused head=$head: merge_authority: $repo (claims on $checkout): only an Anderton for this repository merges it; stop at an approved PR and send it to that project's or the repository's Anderton" >&2
+  else
+    anderton_holds_repository_claim "$checkout" && return 0
+    echo "merge=refused head=$head: merge_authority: only the session holding the repository Anderton claim for $checkout merges $repo; stop at an approved PR and send it to the repository Anderton" >&2
+  fi
+  if [ -n "${ANDERTON_AGY_ID_MISMATCH:-}" ]; then
+    echo "merge_authority: an agy Anderton claim is on this checkout but its session id doesn't match this process ($ANDERTON_AGY_ID_MISMATCH derived); agent-anderton's agy session id format may have changed" >&2
+  fi
+  exit 32
+}
+
+# Prints the repos the config lists, one per line; nothing when merge_authority_check would ignore it.
+merge_authority_listed() {
+  jq -sr "$MERGE_AUTHORITY_VALID"'if valid then .[0].repos | keys[] else empty end' \
+    "$MERGE_AUTHORITY_CONFIG" 2>/dev/null || true
+}
+
+# Discovery failed, so nothing merges; still name who may merge the listed repos.
+merge_authority_discovery_failed() {
+  local status="$1" listed
+  [ "$status" -ne 0 ] || return 0
+  [ -e "$MERGE_AUTHORITY_CONFIG" ] || return 0
+  listed=$(merge_authority_listed | paste -sd, - | sed 's/,/, /g')
+  [ -n "$listed" ] || return 0
+  if [ -n "$MERGE_AUTHORITY_IN_CONTAINER" ]; then
+    echo "merge=error head=$merge_authority_head: could not resolve the repo or PR to merge, so nothing merged; this host lets only their Andertons merge $listed: if this is one, stop at an approved PR and send it to the repository Anderton" >&2
+  else
+    echo "merge=error head=$merge_authority_head: could not resolve the repo or PR to merge, so nothing merged; this host lets only their Andertons merge $listed: if this is one, stop at an approved PR and send it to that project's or the repository's Anderton" >&2
+  fi
+}
+
+if [ "${1:-}" = merge ]; then
+  merge_authority_head=unknown
+  for merge_authority_arg in "$@"; do
+    [[ "$merge_authority_arg" =~ ^[0-9a-f]{40}$ ]] && merge_authority_head="$merge_authority_arg"
+  done
+  if [ -n "${REPO:-}" ]; then
+    merge_authority_check "$merge_authority_head" "$REPO"
+  fi
+  trap 'merge_authority_discovery_failed $?' EXIT
+fi
 
 REPO="${REPO:-$(gh repo view --json nameWithOwner -q .nameWithOwner)}"
 # BRANCH resolves the PR from a named ref instead of the checkout. A caller that
@@ -159,7 +311,7 @@ if [ -z "${PR:-}" ] && [ -n "${BRANCH:-}" ]; then
   REPO=$(base_repo "$BRANCH")
   PR_LIST=$(resolve_pr_list "$BRANCH" "$REPO")
   [ -n "$PR_LIST" ] || { echo "no open PR for branch $BRANCH" >&2; exit 1; }
-  PR=$(printf '%s\n' "$PR_LIST" | head -1)
+  PR=${PR_LIST%%$'\n'*}
 fi
 PR="${PR:-$(gh pr view --json number -q .number)}"
 # An explicitly named PR is exactly one; a branch may have resolved to several.
@@ -167,7 +319,12 @@ PR_LIST="${PR_LIST:-$PR}"
 OWNER="${REPO%/*}"
 NAME="${REPO#*/}"
 
-HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# Discovery settled the repo, which BRANCH may have moved to a fork's parent.
+if [ "${1:-}" = merge ]; then
+  trap - EXIT
+  merge_authority_check "$merge_authority_head" "$REPO"
+fi
+
 CHURN_JS="$HERE/review-churn.mjs"
 
 jq_here() { (cd "$HERE" && jq -L "$HERE" "$@"); }
@@ -1202,9 +1359,9 @@ receipt_input_refusal() {
   esac
 }
 
-# Prints file $2 as it is at base commit $1. Read through the API, never the
-# checkout, since a PR can edit its own copy, and only at a commit scope_eval
-# resolved, never by branch name. Returns 3 when that commit has no such file,
+# Prints file $2 as it is at commit $1, the base or the head. Read through the
+# API, never the checkout, since a PR can edit its own copy, and only at a
+# commit scope_eval resolved, never by branch name. Returns 3 when that commit has no such file,
 # which is GitHub's plain path-not-found 404 alone. A ref GitHub cannot find is
 # a 404 too ("No commit found for the ref ..."), and that, like any other
 # failure, returns 1 for the caller to fail closed on. gh prints the error body
@@ -1221,6 +1378,19 @@ base_file() {
     return 3
   fi
   return 1
+}
+
+# Whether $1 contains $2, with case significant whatever nocasematch the
+# caller (or BASHOPTS) set; the caller's setting is restored. A shell pattern,
+# not a grep, so there is no pipe or here-string whose setup can fail and read
+# as no match.
+contains_exact() {
+  local was_set=false found=1
+  if shopt -q nocasematch; then was_set=true; fi
+  shopt -u nocasematch
+  if [[ $1 == *"$2"* ]]; then found=0; fi
+  if [ "$was_set" = true ]; then shopt -s nocasematch; fi
+  return "$found"
 }
 
 # Sets SCOPE_MODE to `risk-scoped` or `legacy`, and LABELER_YML to the file it
@@ -1250,7 +1420,7 @@ repo_mode() {
       ;;
   esac
   LABELER_YML="$raw"
-  if printf '%s\n' "$raw" | grep -qF -e 'risk:high' -e '\'; then
+  if contains_exact "$raw" 'risk:high' || contains_exact "$raw" '\'; then
     SCOPE_MODE=risk-scoped
   else
     SCOPE_MODE=legacy
@@ -1268,7 +1438,9 @@ repo_mode() {
 # on the PR. Anything that keeps the files from being judged is `review` as
 # well: a failed listing, one at GitHub's 300-file cap for a comparison or not
 # matching the PR's file count, a head that moved while they were read, and a
-# labeler.yml risk-scope.jq cannot read.
+# labeler.yml risk-scope.jq cannot read. A head none of that selects is `skip`
+# only while requireReview in BASE's REVIEW_LOOP_CONFIG reads as false or absent;
+# `audit` gets no verdict when it cannot be read.
 SCOPE_HEAD=""
 SCOPE_BASE=""
 SCOPE_BASE_REF=""
@@ -1282,6 +1454,7 @@ SCOPE_REASON=""
 # scope_eval, and a legacy repo, which never lists files). The review-notes
 # rule reads it, and never reads `null` as a touch.
 SCOPE_FILES=null
+SCOPE_FILES_TRUNCATED=false
 
 # `audit` alone sets these, to judge a merged PR as of its merge: the commit it
 # merged onto, the moment its evidence must predate, and the labels it had then
@@ -1306,8 +1479,9 @@ base_tip() {
 }
 
 scope_eval() {
-  local pr_json base files after decision
+  local pr_json base files after decision require_review yml_file
   SCOPE_FILES=null
+  SCOPE_FILES_TRUNCATED=false
   pr_json=$(gh pr view "$PR" --repo "$REPO" --json headRefOid,baseRefName,labels) || return 1
   pr_json=$(labels_as_of "$pr_json") || return 1
   SCOPE_HEAD=$(printf '%s' "$pr_json" | jq -er .headRefOid) || return 1
@@ -1366,12 +1540,20 @@ scope_eval() {
     SCOPE_HEAD="$after"
     return 0
   fi
-  # The comparison goes through stdin, not --argjson: with its patches it can
-  # exceed the kernel's per-argument limit. The reason names the first few
-  # matches. complete_listing is every check that makes the verdict fail
-  # closed on the listing, defined once so the `files` this also returns (for
-  # SCOPE_FILES) have passed exactly the checks the verdict's files did.
-  decision=$(printf '%s' "$files" | jq_here -c --arg yml "$LABELER_YML" --argjson pr "$pr_json" '
+  require_review=$(review_loop_flag requireReview false) || require_review=unreadable
+  # The comparison goes through stdin, not --argjson, and the labeler through a
+  # file, not --arg: either can exceed the kernel's per-argument limit. The
+  # file is written whole before jq starts, because a process substitution's
+  # writer can fail unseen and hand jq a shorter labeler with fewer globs. It is
+  # opened here, as fd 3, because jq_here changes directory and mktemp answers
+  # a relative path under a relative TMPDIR. The reason names the first few matches. complete_listing is every check that
+  # makes the verdict fail closed on the listing, defined once so the `files`
+  # this also returns (for SCOPE_FILES) have passed exactly the checks the
+  # verdict's files did.
+  yml_file=$(mktemp) || return 1
+  printf '%s' "$LABELER_YML" >"$yml_file" || { rm -f "$yml_file"; return 1; }
+  decision=$(printf '%s' "$files" | jq_here -c --rawfile yml /dev/fd/3 --argjson pr "$pr_json" \
+    --arg requireReview "$require_review" --arg config "$REVIEW_LOOP_CONFIG" --arg base "$SCOPE_BASE" --arg asof "$GATE_AS_OF" '
     include "risk-scope";
     def complete_listing:
       if (.files | type) == "array" then .files else error("the comparison lists no files") end
@@ -1381,7 +1563,8 @@ scope_eval() {
         elif ($pr.changedFiles | type) != "number" then error("GitHub did not say how many files this PR changes")
         elif $pr.changedFiles != $listed then error("the PR changes \($pr.changedFiles) files but the comparison lists \($listed)")
         else . end;
-    [ $pr.labels[]?.name | select(. == "risk:high" or . == "review:requested") | "labeled \(.)" ] as $labeled
+    . as $listing
+    | [ $pr.labels[]?.name | select(. == "risk:high" or . == "review:requested") | "labeled \(.)" ] as $labeled
     | (try (complete_listing | [ .[] | select(.status != "removed") | .filename ]) catch null) as $present
     | (try (
         ($yml | risk_high_globs | map(glob_regex)) as $regexes
@@ -1391,12 +1574,21 @@ scope_eval() {
           else [ "changes risk:high path\(if length > 1 then "s" else "" end) \(.[:3] | join(", "))\(if length > 3 then " and \(length - 3) more" else "" end)" ] end
       ) catch [ "fail closed: \(.)" ])
     | . + $labeled
-    | if length == 0 then { verdict: "skip", reason: "no changed file matches a risk:high glob in .github/labeler.yml, and neither risk:high nor review:requested is on the PR" }
-      else { verdict: "review", reason: join("; ") } end
-    | .files = $present') || return 1
+    | "no changed file matches a risk:high glob in .github/labeler.yml, and neither risk:high nor review:requested is on the PR" as $ordinary
+    | if length > 0 then { verdict: "review", reason: join("; ") }
+      elif $requireReview == "false" then { verdict: "skip", reason: $ordinary }
+      elif $requireReview == "true" then { verdict: "review", reason: "\($config) at \($base) sets requireReview, so every PR needs a review; \($ordinary)" }
+      else "could not read \($config) at \($base) as an object with a boolean requireReview" as $unread
+        | if $asof != "" then error($unread) else { verdict: "review", reason: "fail closed: \($unread); \($ordinary)" } end end
+    | .files = $present
+    | .truncated = ($present == null and ($pr.changedFiles | type) == "number"
+        and ($listing | (.files | type) == "array" and all(.files[]; (.filename | type) == "string")
+          and $pr.changedFiles > ([ .files[].filename ] | unique | length)))' 3<"$yml_file") || { rm -f "$yml_file"; return 1; }
+  rm -f "$yml_file"
   SCOPE_VERDICT=$(printf '%s' "$decision" | jq -er .verdict) || return 1
   SCOPE_REASON=$(printf '%s' "$decision" | jq -er .reason) || return 1
   SCOPE_FILES=$(printf '%s' "$decision" | jq -c .files) || return 1
+  SCOPE_FILES_TRUNCATED=$(printf '%s' "$decision" | jq -r '.truncated == true') || return 1
 }
 
 # merge-check's last read before it allows a merge. `gh pr merge
@@ -1688,6 +1880,21 @@ changes_receipt_state() {
       else "none" end'
 }
 
+# Absent means GitHub's plain path-not-found 404 (base_file returns 3); any other
+# failure leaves the touch unknown.
+fragment_touch_by_contents() {
+  local fragment="$REVIEW_NOTES_DIR/$PR.md" at_head=0 at_base=0
+  base_file "$SCOPE_HEAD" "$fragment" >/dev/null || at_head=$?
+  base_file "$SCOPE_BASE" "$fragment" >/dev/null || at_base=$?
+  if [ "$at_head" -eq 0 ] && [ "$at_base" -eq 3 ]; then
+    jq -cn --arg f "$fragment" '[$f]'
+  elif [ "$at_head" -eq 3 ]; then
+    echo '[]'
+  else
+    echo null
+  fi
+}
+
 # The review-notes rule, merge-check's and audit's (docs/review-policy.md,
 # "Review notes and fix links"): once any substitute receipt on the PR has
 # asked for changes (changes_receipt_state), the current PR adds its own
@@ -1695,7 +1902,8 @@ changes_receipt_state() {
 # (<reason>)` with a non-empty reason, outside code fences and HTML comments
 # as the Fixes-PR line is read. The touch comes from SCOPE_FILES — the pinned
 # comparison scope_eval checked, containing only non-deleted post-image paths
-# — and a listing it could not check never counts as one. `audit` deliberately
+# — and a listing it could not check never counts as one, except a truncated one
+# (fragment_touch_by_contents). `audit` deliberately
 # applies this current rule too: normal push audits use the merged commit's own
 # skill copy, while a manual newer-code backfill must expose its new rule.
 # Prints exactly `ok` when the rule holds or does not apply — its callers read
@@ -1704,14 +1912,15 @@ changes_receipt_state() {
 # merge-check, as it stood at the merge for audit. Non-zero when the receipts
 # cannot be read.
 review_notes_state() {
-  local state
+  local state files="$SCOPE_FILES"
   state=$(changes_receipt_state) || return 1
   if [ "$state" = none ]; then echo ok; return 0; fi
+  if [ "$files" = null ] && [ "$SCOPE_FILES_TRUNCATED" = true ]; then files=$(fragment_touch_by_contents); fi
   printf '%s' "$1" | jq_here -r --arg state "$state" --arg lineRe "$REVIEW_NOTES_NONE_LINE_RE" \
     --arg candidateRe "$REVIEW_NOTES_NONE_CANDIDATE_RE" --arg anywhereRe "$REVIEW_NOTES_NONE_ANYWHERE_RE" \
     --arg splitRe "$REVIEW_NOTES_REASON_SPLIT_RE" \
     --arg notes "$REVIEW_NOTES_FILE" --arg fragment "$REVIEW_NOTES_DIR/$PR.md" \
-    --argjson files "$SCOPE_FILES" '
+    --argjson files "$files" '
     include "pr-body";
     include "visible-text";
     # A replacement pr-body.jq can drop the shape check in pr_body_text, so it is
@@ -3047,7 +3256,7 @@ case "${1:?usage: open|churn|classes|gate|push|body|reply|resolve|status|wait|ci
       REPO=$(base_repo "$PUSH_DEST")
       PR_LIST=$(resolve_pr_list "$PUSH_DEST" "$REPO")
       [ -n "$PR_LIST" ] || { echo "no open PR for branch $PUSH_DEST" >&2; exit 1; }
-      PR=$(printf '%s\n' "$PR_LIST" | head -1)
+      PR=${PR_LIST%%$'\n'*}
     fi
     if [ -n "$PUSH_HEAD" ]; then
       run_gate --committed-only --head "$PUSH_HEAD"
@@ -3679,7 +3888,9 @@ $body
 <!-- pr-review-loop:substitute-receipt head=$head outcome=$outcome -->$claim_completion"
     if [ "$neutral" = true ]; then
       model_id=$(reviewer_model_id "$reviewer")
-      if printf '%s' "$comment" | grep -qiF -- "$model_id"; then
+      # Folded both ways: the long s reaches S only upward, the Kelvin sign
+      # reaches k only downward. This refuses everything grep -i matched, and more.
+      if contains_exact "${comment,,}" "${model_id,,}" || contains_exact "${comment^^}" "${model_id^^}"; then
         echo "receipt: the comment would name the reviewer's model id ($model_id) in its body or claim, which the base's $REVIEW_LOOP_CONFIG keeps out of PR comments; remove it and post again" >&2
         exit 2
       fi

@@ -51,8 +51,7 @@ the spent account to the host (`codex_account_exhausted`, with the reset the
 app-server measured when it has one), and until then the host starts every Codex
 container that mounts that account on the next one instead (`CODEX_START_HOME`).
 
-The mark is keyed by the host Codex home, so groups that share an account share
-the mark. It lasts until the reported reset, at most a week, or an hour when
+The mark is keyed by the container login, so every group shares it. It lasts until the reported reset, at most a week, or an hour when
 none was reported; then containers start on the account again, until one of
 them finds it still spent and renews the mark. Host-side `codex exec` runs keep
 their own marks in the same shape (`codex-exec.sh`, from the usage-limit
@@ -60,6 +59,79 @@ message's "try again at" time).
 It lives in host memory (`src/codex-accounts.ts`); a host restart forgets
 it, which costs one extra app-server start. With every account marked, the
 container starts on the primary and the ladder above runs as usual.
+
+### Codex: host sessions on the daemon
+
+A host Codex session that is not a `codex exec` run (an interactive TUI, a Codex
+Anderton or worker on the managed app-server daemon) holds its account for its
+whole life, so it fails over by resuming its conversation on another account,
+not by rerunning a prompt. A rollout carries the whole conversation and no
+account binding, so the host's second account lives in `~/.codex-host-secondary`,
+a home that shares `~/.codex`'s store:
+
+- `auth.json` links to `~/.codex-secondary/auth.json`. Codex writes a refreshed
+  token through the link into its target, so both homes stay on one credential.
+  No container mounts either home (see [container logins](#codex-container-logins)).
+- `sessions/`, `archived_sessions/` and `thread-writer-locks/` link to
+  `~/.codex`'s. A thread resumes under either home with no copy, and the
+  shared writer locks make codex itself refuse a second process on one thread
+  (`already has an active writer`).
+- Its `config.toml` sets `sqlite_home = "/home/ubuntu/.codex"`, so codex keeps
+  one thread index, queue and goals for both homes. A per-home index would
+  disagree after a `thread/revert`, which repoints only the reverting home's row
+  at the new rollout, and that row is what a resume opens.
+- It also turns off `background_paginated_rollout_migration` and
+  `local_thread_store_compression` (both off by default in codex 0.172), so
+  only `~/.codex` may rewrite the shared rollouts.
+
+A home on `~/.codex`'s `sessions/` is used only when its `archived_sessions/`,
+`thread-writer-locks/`, `hooks/`, `hooks.json` and `rules/` resolve to
+`~/.codex`'s and its `sqlite_home` is `~/.codex`. Otherwise it is refused, naming
+the entry: a partial setup lets two processes write one conversation. The check
+reads `sqlite_home` as a bare TOML key; a quoted key (`"sqlite_home" = …`) reads
+as absent, and the home is refused.
+
+`codex-exec.sh --move-thread <id>` refuses while a codex holds the thread's
+writer lock and marks the account the thread last ran on. That is `$CODEX_HOME`,
+else the home the thread last opened on through the shim (a record under
+`~/.local/state/codex-exec/threads/`, written when it opens, not when a move
+names a home), else `~/.codex`. With no record, the move exits 2 and asks for
+`CODEX_HOME` when `~/.codex` is marked or a new session has started away from
+`~/.codex` since the thread began. It then prints the next
+account sharing its `sessions/` that passes the same hook check (run in the
+thread's directory, under the options the resume will get) with no unexpired
+mark. An account is its `auth.json`, so `~/.codex-host-secondary` and
+`~/.codex-secondary` share one mark, and a mark only grows: one with no reset
+time keeps a known later reset. `--locate-thread` names the home whose managed
+daemon has the thread open (its pid in `app-server-daemon/daemon.pid` holds the
+writer lock), `--mark-limited` records a limit a daemon
+session found, and `--is-limited` says whether a mark is still live. A usage
+limit counts only as codex's own error (its structured kind where the output
+carries one, else a message starting "You've hit your usage limit"), never words
+a tool printed.
+
+The rotation shim's directory also holds `codex-move <id>`, which does that and
+reopens the conversation with `codex resume` under the new home. A thread that
+holds a Codex Anderton's role (a codex claim under `~/.claude/anderton/`) is
+handed instead to the one agent-anderton install `installed_plugins.json`
+records, whose `codex-anderton.sh --move` runs from the claim's repository, so
+its claim and watch follow it. It refuses, before marking any account, when
+no recorded install has a launcher, more than one does, or it has no `--move`;
+when two codex claims name the thread; when a claim file that contains the
+thread id cannot be parsed (one that does not is skipped, with a note); when a
+claim file cannot be read at all, since it may be the thread's own (rare: it
+blocks every move until the file is fixed); and when the claim's root is not
+the project that holds it. Without jq a thread moves as before unless a
+claim file contains its id. The directory also holds
+`codex-accounts`, the same modes under a name agent-anderton finds on PATH: its
+watch moves a Codex worker whose turn failed at the limit, once the old daemon
+has unloaded it, and reopens the worker's pane on the new home's daemon. A new
+interactive session, and `codex resume <id>`, through the shim start on the
+`--start-home` account, only ever one on `~/.codex`'s store, never
+`~/.codex-secondary`. A resume's hooks are checked in the thread's
+saved directory. `codex resume` with no id, `--last` and `--all` stay on the
+current account: codex picks among that account's own conversations for them.
+`~/.codex` is in the ring too, so a moved session can move back.
 
 ### Codex: a Claude or OpenCode agent's own `codex exec`
 
@@ -74,13 +146,157 @@ runtime home's config, generated guard chain and plugins under its own path
 (`setupCodexFallbackRuntimes`); one it cannot build is left for the wrapper to
 refuse. With no skills mount, PATH is left as it was and plain codex runs.
 
-Rollouts accumulate in every host Codex home, and a review that is not
-`--ephemeral` keeps its source bundle there, so a daily host sweep duty
-(`codex-rollout-prune`, `src/codex-rollout-prune.ts`) deletes rollouts last
-written over 30 days ago from each fallback home a group's account ring names.
-A primary home is never pruned: it is the operator's own Codex history. A
-provider=codex thread that rotated to a fallback and then sat idle past 30
-days loses its rollout, so a resume starts a fresh thread.
+### Codex: container logins
+
+Containers run Codex only on two dedicated logins, `~/.codex-containers-primary`
+and then `~/.codex-containers-secondary` (`src/codex-accounts.ts`; not
+configurable), never on a host session's login. A refresh rotates the refresh
+token, so a login copied into a container, or shared with a host session, signs
+every other holder out the first time one of them refreshes it.
+
+The host session logins are one explicit list, from a plain directory listing (a path that cannot be inspected stays protected and never fails a spawn):
+
+- `~/.codex`, `~/.codex-secondary` and `~/.codex-host-secondary`;
+- every other `~/.codex*` directory.
+
+Nothing else is enforced. A `CODEX_HOME=` in a systemd unit or drop-in (`/etc/systemd/system`, `/run/systemd/system`, `/etc/systemd/user`, `~/.config/systemd/user`), in `~/.config/environment.d`, or in the host process's environment that does not begin with a listed home is logged at boot, after `.env` is loaded (`A CODEX_HOME outside the host Codex home list`, with the file and line number only, never the line itself, which may carry other secrets). That home has no mount or duplicate-login protection: keep host logins under a `~/.codex*` name.
+
+Each one, and the real target file of its `auth.json` (the file, not its directory), is protected. A spawn refuses a container login that is the same file, or carries the same refresh token, as any of them.
+
+Each login home keeps its `auth.json` alone in `credential/`, with the home's
+own `auth.json` a relative link to it:
+
+```
+~/.codex-containers-primary/
+  auth.json -> credential/auth.json
+  credential/          (0700; mounted read-write at /home/node/.codex-logins/1)
+    auth.json
+    auth.lock          (created by Codex)
+  .maintenance.lock    (host-owned lease; never mounted)
+  ...                  (the rest of the home never reaches a container)
+```
+
+A container's Codex homes (`/home/node/.codex` on the first login,
+`/home/node/.codex-fallback-1` on the second) are session-owned directories whose
+`auth.json` and `auth.lock` link into the mounted credential directory. So every
+container on a login refreshes one file, through Codex's rename-into-place save,
+under one lock. Rollouts stay in the session's own homes.
+
+Every spawn removes credential leftovers from the session's Codex homes before the session tree is mounted, whatever the provider. Those are:
+
+- a copied `auth.json`;
+- host-refresh temps (`.auth.json.refresh-*`);
+- Codex's own save temps (`.auth-*`).
+
+Only files and links by those names are removed; a directory named like one is left alone.
+
+Session rescue archives leave the same files out.
+
+**API key.** A provider=codex group whose primary login has never been signed in
+(no home, or no `auth.json` anywhere in it, and at most the empty `credential/` a
+first sign-in leaves when it stops before staging) runs on `OPENAI_API_KEY` when the
+host has one, as before container logins: no login is mounted and its Codex home
+has no `auth.json`. Without a key it is refused, naming the fix. That is judged
+under the login's lease, so a first sign-in still running makes the spawn busy, not
+refused.
+
+**Admission.** No mount may reach a host Codex path. The final mount set of every
+spawn is checked, and `src/modules/mount-security/` refuses an additional mount
+unconditionally when it is, sits inside, contains (`/` included) or aliases a
+protected path. The one exception is a container login's `credential/`.
+
+**The maintenance lease.** `<home>/.maintenance.lock` is an `flock`. A spawn
+takes it **shared** while it checks that login and keeps it until `docker ps` lists
+its container running (or the launch fails), so a re-login's drain always sees it.
+Spawns hold it side by side. A migration and a re-login take it **exclusive**. A
+spawn never waits on it: a fallback or peer login whose lease is busy is skipped
+for that spawn, and a provider=codex spawn whose primary is busy is deferred to the
+sweep (logged, no owner alert), so a re-login never ties up shared spawn capacity.
+A lease file that cannot be opened is an `Unsafe codex login` refusal like any
+other.
+
+**Migration.** A freshly logged-in home (a plain `auth.json`, no `credential/`),
+or one with a re-login's install left staged, is changed by the first spawn that
+needs it, under the lease held exclusive, and only once no running container
+mounts any part of the home (structured `docker inspect`). The file gets a second
+name under `credential/` (a hard link, so no token byte is read or rewritten),
+then the home's own name is swapped atomically for the link, and each directory
+change is fsynced. Both steps are logged. A settled home is only checked, never
+changed: its `auth.json` must be exactly the link `credential/auth.json`, and
+every entry in `credential/` a regular file (an entry that vanishes while it is
+checked, a Codex save temp, is ignored). The login is read once, through a
+no-follow, non-blocking descriptor that must be a regular file under 1 MiB holding
+a ChatGPT sign-in (access and refresh tokens) or an API key; `{}` is refused.
+
+Every check runs before the first change. Any other shape is refused with an
+`Unsafe codex login …` error that names the fix. The refused shapes:
+
+- no login at all;
+- a link anywhere but `credential/auth.json`;
+- two different logins in the two places;
+- a second hard link;
+- a non-regular entry in `credential/`;
+- a file that is not a Codex login;
+- a sign-in shared with a host session;
+- a container still mounting the home during a move.
+
+A refused primary fails a provider=codex spawn, a refused fallback is skipped with
+a warning, and a Claude or OpenCode container gets no Codex login (a malformed
+login never fails their spawn). Each refusal is also sent to the owner once
+(`Codex container login refused: <home>`), since a failed spawn otherwise only
+logs and retries.
+
+**Signing a container login in again.** Use
+`pnpm exec tsx scripts/codex-container-login.ts <primary|secondary> [--device-auth]`.
+It takes the lease exclusive, waits for every running container that mounts the
+login to exit, and finishes any install a crash left staged. Then it runs `codex
+login` (file store) in a scratch home inside the login home. It validates the new
+`auth.json` (a single regular file, a ChatGPT sign-in, not a host session's) and
+the destination's layout, but never reads the old login: a broken old login, or
+one that duplicates a host sign-in, is exactly what it replaces. It stages the new
+file in `credential/`, makes the home's `auth.json` the link, writes a new
+`.login-generation` and only then renames the staged file over
+`credential/auth.json`. An interruption at any point leaves the old login or a
+staged one that the next run (or spawn) finishes. Never run
+`CODEX_HOME=~/.codex-containers-… codex login`: it unlinks the home's link,
+revokes the old grant and writes a second login that the next spawn refuses.
+The lease is held at most `NANOCLAW_CODEX_LOGIN_LEASE_SEC` (default 15 minutes),
+the wait for containers included. Its holder runs in its own session, so a
+suspended sign-in (Ctrl-Z) still loses it at the limit and Codex spawns resume;
+on resuming, the script kills `codex login` and installs nothing. A login whose
+containers take longer than that to exit needs a longer limit or a retry. A run
+removes any `.relogin-*` scratch home a killed run left behind.
+Inside a container, the `codex` shim refuses `codex login` and `codex logout` on a
+home linked to a shared container login (`codex login status` still works), since
+either would revoke the grant every other container on that login uses.
+
+**Cutover.** A container started before this layout keeps its old mounts (a host
+login file-bound in, or a session copy) until its own next spawn. Nothing stops it
+early: in-flight work is never interrupted. The `codex-login-cutover` sweep duty
+lists this install's containers (bounded at 60 s) and reads their mounts from
+structured `docker inspect` every 10 minutes. It checks each for a host-login bind
+and for credential leftovers in the session tree it mounts at `/workspace`, and
+logs a verdict: clear, stragglers, or unknown when the listing fails or times out,
+or a record is missing. While the verdict is not clear, it DMs the owner, naming
+each container and its last heartbeat. The DM goes a day before the next host
+login falls due for refresh (its access token's expiry less five minutes;
+advisory, since a 401 refreshes earlier), or at once when no host login shows a
+future refresh time; the refresh time is read before the check, so a slow check
+cannot carry a finding past it. Confirmed stragglers alert at once, once per
+window for each container, so one confirmed later still alerts. An `unknown`
+verdict that confirms none alerts once per window, and only on the third in a
+row, checked again on the next sweep ticks, or at once within 45 minutes of the
+refresh. The count of unknowns in a row is kept on disk beside the alerts sent,
+so a host restart does not reset it. Every one is logged at WARN with its cause.
+
+**Quota reports.** Each spawn gives every login it mounts a fresh login id
+(`NANOCLAW_CODEX_LOGIN_IDS`, keyed by Codex home), bound to the login's current
+sign-in generation (`<home>/.login-generation`, rewritten by every install), and
+the container quotes it on `codex_account_exhausted`. Only an id issued to that
+session for the current sign-in marks a login, and a mark lapses when the login is
+signed in again. So a report from an older container, from before a re-login, or
+with no id marks nothing. The ids live in host memory, so after a host restart an
+adopted container's reports mark nothing until it respawns.
 
 ### Claude: skipping a slot whose account is spent
 
@@ -91,8 +307,19 @@ slot is refused at an account-wide window (`five_hour` or `seven_day`; a
 model-scoped window leaves the account serving other models), the runner
 reports it (`claude_account_exhausted`, with the window's `resetAt`), and the
 host tells later containers that forward that token which slots are marked
-(`CLAUDE_SPENT_SLOTS`). A container restores its session's persisted slot
-unless that slot is marked, and otherwise starts on the first slot not marked.
+(`CLAUDE_SPENT_SLOTS`).
+
+The session also records, in its own `session_state`, each token it was
+refused on (by the same hash the host's marks use) and when it is usable again:
+the reported reset (capped at a week), or an hour from the refusal when none
+was reported. A server overload records nothing, and a token that serves a turn
+drops its record. A respawned container starts on the first slot in ring order
+that is neither marked by the host nor still inside its recorded time, so a
+session that rotated off slot 1 goes back to it once slot 1's limit has reset;
+when every slot is held, the host's marks alone decide. A running container
+never moves back on its own; only a respawn re-picks. Because the record is
+keyed by token rather than slot name, a token replaced in `.env` (which the next
+spawn picks up) starts with no refusal held against it.
 
 The mark is keyed by a hash of the token, so groups that share a token share
 the mark. It lasts until the reported reset, at most a week, or an hour when

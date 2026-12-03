@@ -78,7 +78,10 @@ vi.mock('../approvals/primitive.js', async (importOriginal) => {
 const DB_PASSWORD = 'pw';
 
 vi.mock('./sql-api.js', () => ({ sqlApiFor: vi.fn() }));
-vi.mock('./render-api.js', () => ({ renderApiFor: vi.fn() }));
+vi.mock('./render-api.js', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('./render-api.js')>()),
+  renderApiFor: vi.fn(),
+}));
 vi.mock('./migrate-repo.js', () => ({ repoReader: vi.fn() }));
 vi.mock('./migrate-facts.js', () => ({ migrationFacts: vi.fn() }));
 vi.mock('./migrate-relay.js', async (importOriginal) => ({
@@ -108,7 +111,7 @@ const RUN_DIR = path.join(TEST_DIR, 'approved-run');
 
 /**
  * One fact per non-blank line, whose text is the line itself:
- * `<kind> [dev] [deny=<reason>] [grantee=<name>] [granted=<role>] [role=<name>] [db=<name>] [drops] [swap]
+ * `<kind> [dev] [deny=<reason>] [grantee=<name>] [granted=<role>] [role=<name>] [db=<name>] [wh=<name>] [drops] [swap]
  * [obj=<name>] [replaces] [actions=<a>,<b>] [sources=<t>,<u>] [cut=<rows>]` (`_` in an action reads as a space; `cut` reports a VALUES
  * list of that many rows cut from the shown text). A line
  * without role= runs as the target's default role, as the real classifier reports it. `swap` rewrites
@@ -133,6 +136,7 @@ for line in open(sys.argv[-1]).read().splitlines():
         if w.startswith("grantee="): f["grantee"] = w[8:]
         if w.startswith("role="): f["role"] = w[5:]
         if w.startswith("db="): f["database"] = w[3:]
+        if w.startswith("wh="): f["warehouse"] = w[3:]
         if w == "drops": f["drops_grants"] = True
         if w.startswith("granted="): f["granted"] = w[8:]; f["grantee_kind"] = "role"
         if w.startswith("obj="): f["object"] = w[4:]
@@ -254,7 +258,7 @@ function snowflake(fails?: string): void {
       return { status: 200, body: { data: [['APPROVED_RUN_ACME', role, '{"roles":"","value":""}']] } };
     }
     sent.push(statement);
-    sentContext.push({ statement, role: body?.role, database: body?.database });
+    sentContext.push({ statement, role: body?.role, database: body?.database, warehouse: body?.warehouse });
     if (statementStall) await statementStall;
     return statement === fails
       ? { status: 422, body: { message: 'SQL compilation error' } }
@@ -429,6 +433,30 @@ describe('request_approved_run', () => {
     expect(notes().at(-1)).toContain('mode is invalid');
   });
 
+  it('answers an unknown target with the ids this agent group may propose to, or that there are none', async () => {
+    writeTargets();
+    const file = path.join(RUN_DIR, 'targets.json');
+    const [acme] = (JSON.parse(fs.readFileSync(file, 'utf8')) as { targets: Array<Record<string, unknown>> }).targets;
+    const targets = [
+      acme,
+      { ...acme, id: 'zeta-snowflake' },
+      { ...acme, id: 'beta-snowflake' },
+      { ...acme, id: 'other-snowflake', agentGroups: ['ag-other'] },
+      { id: 'broken-snowflake', agentGroups: ['ag-1'] },
+    ];
+    fs.writeFileSync(file, JSON.stringify({ targets }));
+    await propose('grant', { target: 'acme-prod' });
+    expect(notes().at(-1)).toContain(
+      'unknown approved-run target "acme-prod"; the targets this agent may use are "acme-snowflake", "beta-snowflake", "zeta-snowflake"',
+    );
+    fs.writeFileSync(file, JSON.stringify({ targets: targets.slice(3) }));
+    await propose('grant', { target: 'acme-prod' });
+    expect(notes().at(-1)).toContain(
+      'unknown approved-run target "acme-prod"; no target on this host lists this agent',
+    );
+    expect(await getPendingApprovalsByAction(APPROVED_RUN_ACTION)).toEqual([]);
+  });
+
   it('refuses an agent group the target does not list', async () => {
     writeTargets({ agentGroups: ['ag-other'] });
     await propose('grant');
@@ -503,6 +531,19 @@ describe('answering the card', () => {
     expect(await canAnswerApproval(card, OTHER_ADMIN)).toBe(false);
   });
 
+  it('an owner the target does not name may answer, and Run it runs', async () => {
+    const owner = 'slack:U-owner';
+    await upsertUser({ id: owner, kind: 'slack', display_name: 'Owner', created_at: now() });
+    await grantRole({ user_id: owner, role: 'owner', agent_group_id: null, granted_by: null, granted_at: now() });
+    const sql = 'grant grantee=ACME_PROD_R';
+    await propose(sql);
+    const card = await onlyCard();
+    expect(await canAnswerApproval(card, owner)).toBe(true);
+    await resolveChoice(card, 'run', owner);
+    await runsSettled();
+    expect(sent).toEqual([sql]);
+  });
+
   it('Run it sends the approved statement once, and a second replay of the same grant runs nothing', async () => {
     const sql = 'grant grantee=ACME_PROD_R';
     await propose(sql);
@@ -528,6 +569,43 @@ describe('answering the card', () => {
       { statement: 'read_metadata db=DEV_DB role=SYSADMIN', role: 'SYSADMIN', database: 'DEV_DB' },
       { statement: 'create_object dev db=DEV_DB', role: 'ACME_DEPLOY', database: 'DEV_DB' },
     ]);
+  });
+
+  it.each([
+    [
+      'runs a step the file gives no warehouse on the lane warehouse, and says so on the card',
+      'select',
+      'LANE_WH',
+      ' (lane default)',
+    ],
+    ['keeps the warehouse the file declares over the lane one', 'select wh=FILE_WH', 'FILE_WH', ''],
+  ])('%s', async (_name, sql, warehouse, label) => {
+    writeTargets({ execute: { ...EXECUTE, warehouse: 'LANE_WH' } });
+    await propose(sql);
+    const card = await onlyCard();
+    expect(card.question).toContain(`▸ role ACME_DEPLOY · default database · warehouse ${warehouse}${label}\n${sql}`);
+    await resolveChoice(card, 'run', ALICE);
+    await runsSettled();
+    expect(sentContext).toEqual([{ statement: sql, role: 'ACME_DEPLOY', warehouse }]);
+  });
+
+  it('runs nothing from a card whose stored steps ran on another warehouse than the host would now send', async () => {
+    writeTargets({ execute: { ...EXECUTE, warehouse: 'LANE_WH' } });
+    await propose('select');
+    const card = await onlyCard();
+    const held = JSON.parse(card.payload) as { classification: { statements: Array<Record<string, unknown>> } };
+    for (const s of held.classification.statements) {
+      s.warehouse = null;
+      delete s.laneWarehouse;
+    }
+    const payload = JSON.stringify(held);
+    await getDb().run('UPDATE pending_approvals SET payload = ? WHERE approval_id = ?', payload, card.approval_id);
+
+    await resolveChoice({ ...card, payload }, 'run', ALICE);
+    expect(sent).toEqual([]);
+    expect(posts().at(-1)).toMatch(
+      /^Nothing ran: this approval no longer covers the request .*Propose it again for a fresh card\.$/,
+    );
   });
 
   it('a request re-delivered as a second card still runs once', async () => {
@@ -797,11 +875,13 @@ describe('the card', () => {
     );
   });
 
-  it('shows where each statement resolves its unqualified names', async () => {
+  it('shows where each statement resolves its unqualified names, and that no warehouse leaves the service user’s default', async () => {
     await propose('ownership db=PROD_DB role=SYSADMIN\ngrant');
     const question = (await onlyCard()).question;
-    expect(question).toContain('▸ role SYSADMIN · in PROD_DB, default schema\nownership db=PROD_DB role=SYSADMIN');
-    expect(question).toContain('▸ role ACME_DEPLOY · default database\ngrant');
+    expect(question).toContain(
+      "▸ role SYSADMIN · in PROD_DB, default schema · user's default warehouse\nownership db=PROD_DB role=SYSADMIN",
+    );
+    expect(question).toContain("▸ role ACME_DEPLOY · default database · user's default warehouse\ngrant");
   });
 
   it('warns that a role-to-role grant flows up to every role above the grantee', async () => {
@@ -1047,7 +1127,9 @@ describe('data statements', () => {
     );
     expect(question).not.toContain(first);
     expect(question.split('▸ role ACME_DEPLOY · default database').length).toBe(2);
-    expect(question).toContain('▸ role SYSADMIN · default database\ngrant grantee=READER role=SYSADMIN');
+    expect(question).toContain(
+      "▸ role SYSADMIN · default database · user's default warehouse\ngrant grantee=READER role=SYSADMIN",
+    );
   });
 
   it('posts no card for statements too long to show in full when there is no source to link', async () => {
@@ -1261,7 +1343,11 @@ describe('Render targets', () => {
   const ADMIN = 'usr-aaaaaaaaaaaaaaaaaaaa';
   let sent: Array<{ method: string; path: string; body: unknown }>;
 
-  function writeRenderTarget(agentGroups = ['ag-1']): void {
+  function writeRenderTarget(
+    agentGroups = ['ag-1'],
+    mode = 'execute',
+    resource: Record<string, unknown> = { label: 'Acme backend', plaintextEnv: ['NODE_ENV'] },
+  ): void {
     fs.writeFileSync(
       path.join(RUN_DIR, 'targets.json'),
       JSON.stringify({
@@ -1270,11 +1356,11 @@ describe('Render targets', () => {
             id: 'acme-render',
             label: 'Acme Render',
             kind: 'render',
-            mode: 'execute',
+            mode,
             agentGroups,
             approvers: [ALICE, BOB],
             execute: { onecliAgent: 'approved-run-acme-render', adminUserId: ADMIN },
-            resources: { [SRV]: { label: 'Acme backend', plaintextEnv: ['NODE_ENV'] } },
+            resources: { [SRV]: resource },
           },
         ],
       }),
@@ -1442,6 +1528,81 @@ describe('Render targets', () => {
     expect(posts().at(-1)).toContain('Nothing ran: the stored request no longer matches');
   });
 
+  const JOB = (n: number) => ({
+    method: 'POST',
+    path: `/v1/services/${SRV}/jobs`,
+    body: { startCommand: `run part ${n}` },
+  });
+
+  it('posts one card for a batch, and Run it sends every call once, in order', async () => {
+    const calls = [JOB(1), JOB(2), JOB(3)];
+    await proposeRender({ calls });
+    const card = await onlyCard();
+    for (const call of calls) expect(card.question).toContain(call.body.startCommand);
+    await resolveChoice(card, 'run', ALICE);
+    await runsSettled();
+    expect(sent).toEqual(calls);
+    expect(posts().at(-1)).toMatch(/^Approved by Alice\. Acme Render run .*, 3 calls: all 3 calls done\./);
+    await resolveChoice(card, 'run', BOB);
+    await runsSettled();
+    expect(sent).toHaveLength(3);
+  });
+
+  it.each([
+    ['reordered', [JOB(2), JOB(1), JOB(3)]],
+    ['cut short', [JOB(1), JOB(2)]],
+    ['with a call swapped', [JOB(1), JOB(9), JOB(3)]],
+  ])('runs nothing when the stored batch was %s after the card was posted', async (_name, calls) => {
+    await proposeRender({ calls: [JOB(1), JOB(2), JOB(3)] });
+    const card = await onlyCard();
+    const tampered = { ...JSON.parse(card.payload), request: { calls } };
+    await getDb().run(
+      'UPDATE pending_approvals SET payload = ? WHERE approval_id = ?',
+      JSON.stringify(tampered),
+      card.approval_id,
+    );
+    await resolveChoice({ ...card, payload: JSON.stringify(tampered) }, 'run', ALICE);
+    expect(sent).toEqual([]);
+    expect(posts().at(-1)).toContain('Nothing ran: the stored request no longer matches');
+  });
+
+  it('refuses before posting a batch from a Slack thread that fits a Slack card but not a Discord one', async () => {
+    const long = (n: number) => ({
+      method: 'POST',
+      path: `/v1/services/${SRV}/jobs`,
+      body: { startCommand: `${n}${'x'.repeat(400)}` },
+    });
+    await proposeRender({ calls: [long(1), long(2), long(3)] });
+    expect(await getPendingApprovalsByAction(APPROVED_RUN_ACTION)).toEqual([]);
+    expect(notes().at(-1)).toContain('the calls are too long to show in full on one card');
+    expect(sent).toEqual([]);
+  });
+
+  it('refuses a one-off job on a resource whose jobs the gateway blocks, before any card, and still carries its other writes', async () => {
+    writeRenderTarget(['ag-1'], 'execute', { label: 'Acme backend', plaintextEnv: [], oneOffJobs: false });
+    await proposeRender({ calls: [SET_SECRET, JOB(1)] });
+    expect(await getPendingApprovalsByAction(APPROVED_RUN_ACTION)).toEqual([]);
+    expect(notes().at(-1)).toContain(
+      `call 2: one-off jobs on Acme backend (${SRV}) are blocked at the gateway, so an approved card could not run them; tell the operator`,
+    );
+    await proposeRender(SET_SECRET);
+    expect(await getPendingApprovalsByAction(APPROVED_RUN_ACTION)).toHaveLength(1);
+  });
+
+  it('refuses a target whose oneOffJobs is not a boolean', async () => {
+    writeRenderTarget(['ag-1'], 'execute', { label: 'Acme backend', plaintextEnv: [], oneOffJobs: 'no' });
+    await proposeRender(SET_SECRET);
+    expect(await getPendingApprovalsByAction(APPROVED_RUN_ACTION)).toEqual([]);
+    expect(notes().at(-1)).toContain('resources is invalid');
+  });
+
+  it('refuses a batch holding one call outside the operation list, without a card', async () => {
+    await proposeRender({ calls: [JOB(1), { method: 'DELETE', path: `/v1/services/${SRV}` }] });
+    expect(await getPendingApprovalsByAction(APPROVED_RUN_ACTION)).toEqual([]);
+    expect(notes().at(-1)).toContain('call 2: ');
+    expect(sent).toEqual([]);
+  });
+
   it('answers an env read with every key, masking all but the listed ones, and no card', async () => {
     await getDeliveryAction('request_render_env_read')!(
       { action: 'request_render_env_read', requestId: 'r-1', target: 'acme-render', service: SRV },
@@ -1475,19 +1636,110 @@ describe('Render targets', () => {
       '; its request was not sent or Render refused it, so nothing changed, and a retry is a new proposal.',
     ],
   ])('tells the thread how a Render run the host restarted during ended (%j)', async (log, ending) => {
+    await restartedDuring(log, 1);
+    expect(posts()[0]).toBe(`The host restarted during approved Render run \`ag-1--req-r\`${ending}`);
+  });
+
+  it.each([
+    [
+      [
+        { step: 1, status: 'ok', http: 201 },
+        { step: 2, status: 'sending' },
+      ],
+      ': call 1 of 3 was done; whether Render applied call 2 is unknown, so check it in the Render dashboard before proposing it again. Nothing after call 2 was sent.',
+    ],
+    [
+      [
+        { step: 1, status: 'ok', http: 201 },
+        { step: 2, status: 'failed', http: 422 },
+      ],
+      ': call 1 of 3 was done; Render refused call 2 (HTTP 422), so it changed nothing, and nothing after it was sent. A retry is a new proposal for calls 2–3.',
+    ],
+    [
+      [],
+      ': none of its 3 calls was done; call 1 was not sent, and nothing after it was sent. A retry is a new proposal for calls 1–3.',
+    ],
+    [
+      [
+        { step: 1, status: 'ok', http: 201, jobId: 'job-abc1' },
+        { step: 2, status: 'ok', http: 201, jobId: 'job-abc2' },
+      ],
+      ': calls 1–2 of 3 were done (call 1 started job `job-abc1`, call 2 started job `job-abc2`); call 3 was not sent, and nothing after it was sent. A retry is a new proposal for call 3.',
+    ],
+    [
+      [
+        { step: 1, status: 'ok', http: 201, jobId: 'job-abc1' },
+        { step: 2, status: 'sending' },
+      ],
+      ': call 1 of 3 was done (call 1 started job `job-abc1`); whether Render applied call 2 is unknown, so check it in the Render dashboard before proposing it again. Nothing after call 2 was sent.',
+    ],
+    [[1, 2, 3].map((step) => ({ step, status: 'ok', http: 201 })), ' after Render accepted all 3 calls; it is done.'],
+  ])('tells the thread how a Render batch the host restarted during ended (%j)', async (log, ending) => {
+    await restartedDuring(log, 3);
+    expect(posts()[0]).toBe(`The host restarted during approved Render run \`ag-1--req-r\`${ending}`);
+  });
+
+  it.each([
+    [
+      [
+        { step: 1, status: 'sending' },
+        { step: 1, status: 'failed', http: 422 },
+      ],
+      ': none of its 1 call was done; Render refused call 1 (HTTP 422), so it changed nothing, and nothing after it was sent. A retry is a new proposal for call 1.',
+    ],
+    [
+      [
+        { step: 1, status: 'sending' },
+        { step: 1, status: 'ok', http: 201, jobId: 'job-abc1' },
+      ],
+      ' after Render accepted its 1 call (call 1 started job `job-abc1`); it is done.',
+    ],
+    [
+      [{ step: 1, status: 'sending' }],
+      ': none of its 1 call was done; whether Render applied call 1 is unknown, so check it in the Render dashboard before proposing it again. Nothing after call 1 was sent.',
+    ],
+  ])(
+    'tells the thread how a batch of one call the host restarted during ended, call by call (%j)',
+    async (log, ending) => {
+      await restartedDuring(log, 1, true);
+      expect(posts()[0]).toBe(`The host restarted during approved Render run \`ag-1--req-r\`${ending}`);
+    },
+  );
+
+  it("keeps main's single-request wording for a bare request whose log records a refusal", async () => {
+    await restartedDuring(
+      [
+        { step: 1, status: 'sending' },
+        { step: 1, status: 'failed', http: 422 },
+      ],
+      1,
+      false,
+    );
+    expect(posts()[0]).toBe(
+      'The host restarted during approved Render run `ag-1--req-r`; its request was not sent or Render refused it, so nothing changed, and a retry is a new proposal.',
+    );
+  });
+
+  async function restartedDuring(log: Array<Record<string, unknown>>, steps: number, batch = steps > 1): Promise<void> {
     const dir = path.join(RUN_DIR, 'runs', 'ag-1--req-r');
     fs.mkdirSync(dir, { recursive: true });
     const route = { channelType: 'slack', platformId: 'C-work', threadId: 'T-1', instance: 'acme-bot' };
     fs.writeFileSync(
       path.join(dir, 'meta.json'),
-      JSON.stringify({ runId: 'ag-1--req-r', sessionId: 'sess-1', route, steps: 1, kind: 'render' }),
+      JSON.stringify({
+        runId: 'ag-1--req-r',
+        sessionId: 'sess-1',
+        route,
+        steps,
+        kind: 'render',
+        ...(batch ? { batch } : {}),
+      }),
     );
     fs.writeFileSync(path.join(dir, 'log.jsonl'), log.map((e) => `${JSON.stringify(e)}\n`).join(''));
     const start = getHostStartCallbacks().find((cb) => cb.name === 'approvedRunInterruptedHostStart');
     await start!({ db: getDb(), signal: new AbortController().signal });
     await vi.waitFor(() => expect(posts()).toHaveLength(1));
-    expect(posts()[0]).toBe(`The host restarted during approved Render run \`ag-1--req-r\`${ending}`);
-  });
+  }
 
   async function envRead(extra: Record<string, unknown>): Promise<string> {
     await getDeliveryAction('request_render_env_read')!(
@@ -1534,9 +1786,42 @@ describe('Render targets', () => {
   it.each([
     [{ service: 'srv-zzzzzzzzzzzzzzzzzzzz' }, 'service must be one of the resources this target lists'],
     [{ key: 'not a key' }, 'key must be a plain env var name'],
-    [{ target: 'nope' }, 'unknown approved-run target "nope"'],
+    [{ target: 'nope' }, 'unknown approved-run target "nope"; the render targets this agent may use are "acme-render"'],
   ])('refuses a read it cannot scope (%j)', async (extra, why) => {
     expect(await envRead(extra)).toBe(`Render env read refused: ${why}`);
+  });
+
+  it('answers an unknown env-read target with only the Render targets this agent may read', async () => {
+    const file = path.join(RUN_DIR, 'targets.json');
+    const read = () => (JSON.parse(fs.readFileSync(file, 'utf8')) as { targets: unknown[] }).targets;
+    writeTargets();
+    const snowflake = read();
+    writeRenderTarget();
+    fs.writeFileSync(file, JSON.stringify({ targets: [...snowflake, ...read()] }));
+    expect(await envRead({ target: 'nope' })).toBe(
+      'Render env read refused: unknown approved-run target "nope"; the render targets this agent may use are "acme-render"',
+    );
+    fs.writeFileSync(file, JSON.stringify({ targets: snowflake }));
+    expect(await envRead({ target: 'nope' })).toBe(
+      'Render env read refused: unknown approved-run target "nope"; no render target on this host lists this agent',
+    );
+  });
+
+  it('a read-only target answers env reads masked and refuses a change before any card', async () => {
+    writeRenderTarget(['ag-1'], 'read');
+    await getDeliveryAction('request_render_env_read')!(
+      { action: 'request_render_env_read', requestId: 'r-ro', target: 'acme-render', service: SRV },
+      session,
+    );
+    const reply = notes().at(-1) as string;
+    expect(reply).toContain('NODE_ENV=production');
+    expect(reply).toContain(`JWT_SECRET=${maskValue('s3cret', maskKey('acme-render'))}`);
+    await proposeRender(SET_SECRET);
+    expect(await getPendingApprovalsByAction(APPROVED_RUN_ACTION)).toHaveLength(0);
+    expect(sent).toEqual([]);
+    expect(notes().at(-1)).toBe(
+      'Approved run refused: Acme Render is read-only: read its env with render_env_read; it runs no changes',
+    );
   });
 
   it('refuses an env read from an agent group the target does not list', async () => {

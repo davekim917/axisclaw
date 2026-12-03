@@ -1,6 +1,13 @@
 import { describe, expect, it } from 'vitest';
 
-import { groupCallEndedText, groupRequestText, relayedWords, voiceRequestText } from './prompts.js';
+import {
+  groupCallEndedText,
+  groupRequestText,
+  groupVoiceInstructions,
+  relayedWords,
+  voiceInstructions,
+  voiceRequestText,
+} from './prompts.js';
 
 describe('groupRequestText', () => {
   it('keeps both the start and the end of a relay too long for one message', () => {
@@ -28,5 +35,15 @@ describe('relayedWords', () => {
     ['a call notice with no request', groupCallEndedText()],
   ])('is null for %s', (_name, text) => {
     expect(relayedWords(text)).toBeNull();
+  });
+});
+
+describe('the voice instructions', () => {
+  it.each([
+    ['a one-to-one call', voiceInstructions('Atlas', 'Rae', 'Slack')],
+    ['a group call', groupVoiceInstructions('Atlas', 'Slack')],
+  ])("say on %s that switching the model or effort is not the voice's to do or to claim", (_name, instructions) => {
+    expect(instructions).toContain("You cannot change Atlas's model or effort level, and never say you did or will.");
+    expect(instructions).toMatch(/say only that you are passing it on/);
   });
 });

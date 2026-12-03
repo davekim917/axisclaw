@@ -183,6 +183,16 @@ register({
 });
 
 register({
+  name: 'host-only-flag-cmd',
+  description: 'test command with a flag only the host may pass (like groups config update --provider)',
+  resource: 'groups',
+  access: 'approval',
+  hostOnlyArgs: ['provider'],
+  parseArgs: (raw) => raw,
+  handler: async (args) => ({ echo: args }),
+});
+
+register({
   name: 'approval-context-command',
   description: 'approval command that records caller context',
   resource: 'groups',
@@ -340,6 +350,37 @@ describe('host-only commands (operator-only)', () => {
   it('passes the gate for a host (operator) caller', async () => {
     const resp = await dispatch({ id: '1', command: 'host-only-cmd', args: { x: 1 } }, { caller: 'host' });
     expect(resp.ok).toBe(true);
+  });
+});
+
+describe('host-only flags', () => {
+  it('refuses an agent caller that names one, at global scope and with no approval card', async () => {
+    mockGetContainerConfig.mockReturnValue({ cli_scope: 'global' });
+    const resp = await dispatch(
+      { id: '1', command: 'host-only-flag-cmd', args: { id: 'g1', provider: 'agy' } },
+      agentCtx(),
+    );
+    expect(resp.ok).toBe(false);
+    if (!resp.ok) {
+      expect(resp.error.code).toBe('forbidden');
+      expect(resp.error.message).toContain('--provider on "host-only-flag-cmd" is operator-only');
+    }
+    expect(approvalState.requestApproval).not.toHaveBeenCalled();
+  });
+
+  it('leaves the rest of the verb to its approval, and the flag to the host', async () => {
+    mockGetContainerConfig.mockReturnValue({ cli_scope: 'global' });
+    mockGetSession.mockReturnValue({ id: 's1', agent_group_id: 'g1', messaging_group_id: 'mg1' });
+    mockGetAgentGroup.mockReturnValue({ id: 'g1', name: 'Group One' });
+    const held = await dispatch({ id: '1', command: 'host-only-flag-cmd', args: { id: 'g1', model: 'x' } }, agentCtx());
+    expect(held.ok).toBe(false);
+    expect(approvalState.requestApproval).toHaveBeenCalledTimes(1);
+
+    const host = await dispatch(
+      { id: '1', command: 'host-only-flag-cmd', args: { id: 'g1', provider: 'agy' } },
+      { caller: 'host' },
+    );
+    expect(host).toMatchObject({ ok: true, data: { echo: { provider: 'agy' } } });
   });
 });
 

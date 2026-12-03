@@ -713,7 +713,7 @@ describe('storage-manager.ts / storage-activity.ts contain no literal seam call'
   // honest boundary this test draws, not a gap it hides.
   it('storage-manager.ts imports exactly this complete relative-import manifest', () => {
     expect(collectRelativeImportManifest('src/storage-manager.ts')).toEqual({
-      'src/checkout-proof.ts': ['REGENERABLE_SWEEP_DIR_NAMES'],
+      'src/checkout-proof.ts': ['isRegenerableNodeModules', 'REGENERABLE_SWEEP_DIR_NAMES'],
       'src/config.ts': [
         'CONTAINER_IMAGE',
         'CONTAINER_IMAGE_BASE',
@@ -761,7 +761,13 @@ describe('storage-manager.ts / storage-activity.ts contain no literal seam call'
       // database, so this widens the manifest without widening seam reach.
       'src/modules/mailbox/index.ts': ['resolveInboundDbPath', 'sessionMailboxDir', 'sessionMailboxPath'],
       'src/repository-workspaces.ts': ['listTopicCheckouts', 'resolveRepositoryWorkUnit'],
-      'src/session-manager.ts': ['sessionContextPathFor', 'sessionsBaseDir', 'threadsBaseDir', 'threadWorktreeDir'],
+      'src/session-manager.ts': [
+        'removeSessionHostState',
+        'sessionHostStateDirFor',
+        'sessionsBaseDir',
+        'threadsBaseDir',
+        'threadWorktreeDir',
+      ],
       'src/storage-activity.ts': ['STORAGE_INTERNAL_ENTRY_NAMES', 'tryRunWithStorageCleanupClaim'],
       // `import type { ContainerConfigRow }` — a whole-clause type-only
       // import, erased at compile time. discoverRelativeModules still
@@ -817,7 +823,7 @@ describe('worktree-cleanup.ts contains no literal seam call, and the only contai
       'src/checkout-proof-worker.ts': ['openCheckoutProofs'],
       'src/checkout-proof.ts': ['git', 'isWorktreeLocked', 'provenDisposable', 'safeDirectories'],
       'src/config.ts': ['DATA_DIR', 'GROUPS_DIR'],
-      'src/container-mounts.ts': ['runningContainerMounts'],
+      'src/container-mounts.ts': ['mountRelation', 'relationToMounts', 'runningContainerMounts'],
       'src/container-runner.ts': ['isContainerRunning', 'isContainerSpawning'],
       // Seam 3 PR 6 (#460 round 4): the session inventory reads through the
       // central lease — this module runs on the host from the onHostStart

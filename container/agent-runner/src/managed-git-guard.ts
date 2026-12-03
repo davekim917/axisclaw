@@ -1,8 +1,11 @@
 import path from 'path';
+import { fileURLToPath } from 'url';
 
 import type { HookCallback, PreToolUseHookInput } from '@anthropic-ai/claude-agent-sdk';
 
-export const MANAGED_GIT_OPENCODE_PLUGIN_PATH = '/app/src/managed-git-guard-opencode.ts';
+export const MANAGED_GIT_OPENCODE_PLUGIN_PATH = fileURLToPath(
+  new URL('./managed-git-guard-opencode.ts', import.meta.url),
+);
 
 const PROTECTED_WORKTREE_ACTIONS = new Set(['add', 'lock', 'move', 'prune', 'remove', 'repair', 'unlock']);
 const PROTECTED_GIT_COMMANDS = new Set(['gc', 'maintenance', 'pack-refs', 'prune', 'repack']);

@@ -71,6 +71,14 @@ export function isOwner(userId: string): boolean {
   );
 }
 
+/** `isOwner` through the async driver, for callers inside a central transaction, where the raw handle is refused. */
+export async function isOwnerAsync(userId: string): Promise<boolean> {
+  return hasEquivalentRoleAsync(
+    userId,
+    async (candidate) => (await getDb().get(GLOBAL_ROLE_SQL, candidate, 'owner')) !== undefined,
+  );
+}
+
 /** Synchronous, lease-only — see the file header. */
 export function isGlobalAdmin(userId: string): boolean {
   return withRawDb((db) =>

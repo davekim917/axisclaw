@@ -108,31 +108,54 @@ When a second service instance is active with a stale binary, it has no channel 
 
 **Diagnosis:**
 ```bash
-# Check for duplicate running instances
-ps aux | grep 'nanoclaw/dist/index.js' | grep -v grep
+# Check for duplicate running instances (and map any running PID to its owning unit without dumping journal lines)
+ps aux | grep 'dist/index.js' | grep -v grep
+systemctl status --no-pager -n 0 <pid>
 
-# Check which services are active (Linux)
-systemctl --user list-units 'nanoclaw*' --all
+# Check active `nanoclaw*` systemd units in BOTH managers (Linux):
+# setup installs per-checkout nanoclaw-v2-<slug>.service (user manager for non-root,
+# system manager for root); some deployments run a fixed system unit such as
+# nanoclaw-v2.service instead of a per-checkout unit.
+systemctl list-units 'nanoclaw*' --all
+systemctl --user list-units 'nanoclaw*' --all 2>/dev/null || true
 
-# Confirm channel adapters registered by the current process
-grep "Channel adapter started" logs/nanoclaw.log | tail -10
+# Verify which loaded unit owns this checkout and inspect its stop behavior
+# (use `show`, not `cat`, so you inspect loaded manager state including drop-ins):
+systemctl show <unit>.service -p WorkingDirectory -p ExecStart -p FragmentPath -p ExecStop -p KillMode
+systemctl --user show <unit>.service -p WorkingDirectory -p ExecStart -p FragmentPath -p ExecStop -p KillMode
+
+# Confirm channel adapters registered by the current process (extract timestamp + channel/type from anchored INFO events in logs/nanoclaw.log only, or count matches in a UTC window without dumping raw lines)
+node -e "const fs=require('fs'); try { const out=[]; for (const raw of fs.readFileSync('logs/nanoclaw.log','utf8').split('\n')) { const m=/^\[(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}\.\d{3}(?:[+-]\d{2}:\d{2})?)\] INFO Channel adapter started channel=\"([^\"\\\\]+)\" type=\"([^\"\\\\]+)\"/.exec(raw.replace(/\x1b\[[0-9;]*m/g,'')); if (m) out.push(m[1]+' channel='+m[2]+' type='+m[3]); } for (const l of out.slice(-10)) console.log(l); } catch {}"
+pnpm exec tsx scripts/log-window.ts --since <ISO> --match "Channel adapter started"
 ```
 
 **Fix:**
-1. Identify which service has the correct binary and EnvironmentFile (the one whose log shows the expected channels — e.g. `signal`, `telegram`, `cli` — all started).
-2. Stop and disable the stale duplicate service:
+1. Identify which loaded unit belongs to this checkout (`systemctl show <unit>.service -p WorkingDirectory -p ExecStart -p FragmentPath -p ExecStop -p KillMode` or `systemctl --user show ...`, plus `systemctl status --no-pager -n 0 <pid>` for any custom-named unit) and which service has the expected binary and channel adapters (the one whose log shows the expected channels — e.g. `signal`, `telegram`, `cli` — all started).
+2. Before asking for approval to stop a stale duplicate unit, inspect that **stale** unit's loaded `ExecStop` and `KillMode` (`systemctl show <identified-stale-unit>.service -p ExecStop -p KillMode` or `systemctl --user show ...`) and disclose the full impact to the human — in particular, warn that if the stale unit has a container-sweeping `ExecStop` loaded (matching `scripts/nanoclaw-v2.service`), stopping it can also kill running `nanoclaw-v2-` containers belonging to the healthy installation. Get explicit human approval before stopping, disabling, or restarting any service unit, and pass the exact verified unit name in whichever manager owns it:
    ```bash
-   systemctl --user stop nanoclaw.service   # or whichever is the old one
-   systemctl --user disable nanoclaw.service
+   # Inspect the stale duplicate's loaded stop behavior BEFORE asking approval to stop it:
+   systemctl show <identified-stale-unit>.service -p ExecStop -p KillMode
+   systemctl --user show <identified-stale-unit>.service -p ExecStop -p KillMode 2>/dev/null || true
+
+   # If the stale duplicate is in the system manager (after explicit human approval):
+   sudo systemctl stop <identified-stale-unit>.service
+   sudo systemctl disable <identified-stale-unit>.service
+   # If the stale duplicate is in the user manager (after explicit human approval):
+   systemctl --user stop <identified-stale-unit>.service
+   systemctl --user disable <identified-stale-unit>.service
    ```
-3. If the remaining service unit is missing `EnvironmentFile`, add it:
+3. Only if a custom unit file or drop-in itself needs repair (note that setup-managed units intentionally omit `EnvironmentFile` because the host loads `.env` itself at startup — do not treat a missing `EnvironmentFile` as a fault or add it to a working setup-managed unit), edit that unit's `FragmentPath` or drop-in (`/etc/systemd/system/<unit>.service` for system units — such as a fixed `nanoclaw-v2.service` or root setup-managed unit — or `~/.config/systemd/user/<unit>.service` for non-root setup-managed user units). After `daemon-reload`, recheck the reloaded `WorkingDirectory`, `ExecStart`, `FragmentPath`, `ExecStop`, and `KillMode` with `show`. **Stop without restarting** if `WorkingDirectory` or `ExecStart` no longer match this checkout **or** if container-preserving stop behavior is missing or changed when live containers should survive restart — specifically, setup-generated units use `KillMode=process` with no `ExecStop` (do not treat `KillMode=process` as broken on a setup-generated unit), whereas fixed units overriding a container-sweeping base `ExecStop` require a survival drop-in setting `KillMode=mixed` and an empty `ExecStop`. Once verified, restart the exact unit only after explicit human approval:
    ```bash
-   # Edit the service unit — add this line under [Service]:
-   # EnvironmentFile=/home/[user]/nanoclaw/.env
+   # System-manager unit (for example a fixed nanoclaw-v2.service or a root setup-managed unit):
+   sudo systemctl daemon-reload
+   systemctl show <identified-unit>.service -p WorkingDirectory -p ExecStart -p FragmentPath -p ExecStop -p KillMode
+   sudo systemctl restart <identified-unit>.service
+   # User-manager unit (non-root setup-managed unit):
    systemctl --user daemon-reload
-   systemctl --user restart nanoclaw-v2-<id>.service
+   systemctl --user show <identified-unit>.service -p WorkingDirectory -p ExecStart -p FragmentPath -p ExecStop -p KillMode
+   systemctl --user restart <identified-unit>.service
    ```
-4. Verify only one instance runs: `ps aux | grep nanoclaw/dist/index.js | grep -v grep`
+4. Verify only one instance runs: `ps aux | grep 'dist/index.js' | grep -v grep`
 
 Messages marked delivered with a null `platform_message_id` are not automatically retried. Ask the user to resend.
 
@@ -140,12 +163,16 @@ Messages marked delivered with a null `platform_message_id` are not automaticall
 
 A spawned container that exits without writing to `outbound.db` shows up in `logs/nanoclaw.log` as a `Container exited` line with a non-zero `code`, often preceded by streamed `container=<folder>` stderr (at debug level).
 
-**Authentication errors:** secrets are injected per request by the OneCLI gateway — none are passed in env vars or chat context. A `401` from an API whose credential is in the vault usually means the agent is in `selective` secret mode and that secret was never assigned:
+**Authentication errors:** secrets are injected per request by the OneCLI gateway — none are passed in env vars or chat context. OneCLI 2.x has no per-agent secret mode (there is no inject-everything setting), so a new agent receives no secrets until they are granted. A `401` from an API whose credential is in the vault usually means the secret has not been granted to that group or its workgroup. Grants (`ncl secrets grant`) and `groups/<folder>/container.json` (`onecliSecrets`) edits take effect on the **next container spawn**; running `ncl groups restart --id <group-id>` from the host executes directly and targets running containers in that group (stopping active sessions and resolved pending survivors while leaving unresolved pending survivors untouched), so **require explicit human approval** before forcing an immediate group restart:
 ```bash
-onecli agents list                                        # check secretMode
-onecli agents set-secret-mode --id <agent-id> --mode all  # inject all matching secrets
+# Grant an existing vault secret to the workgroup (every member inherits) or one group
+ncl secrets grant --name <secret-name> --workgroups <workgroup-id>
+ncl secrets grant --name <secret-name> --groups <group-id>
+# Or declare it in groups/<folder>/container.json `onecliSecrets` (applies on next container spawn).
+# Only after explicit human approval if running containers must be restarted immediately:
+ncl groups restart --id <group-id>
 ```
-If the gateway itself is unreachable, the container runner refuses to spawn (`OneCLI gateway not applied — refusing to spawn container without credentials` in the host log). Confirm the gateway is up at `http://127.0.0.1:10254`.
+If the gateway or control API itself is unreachable, boot preflight fails or the container runner refuses to spawn (`OneCLI gateway not applied — refusing to spawn container without credentials` in the host log; healthy startup logs `OneCLI preflight ok`). Check the configured OneCLI control endpoint in `ONECLI_URL` (read from `.env` or process env; defaults to `http://127.0.0.1:10254` when unset, while under OneCLI 2.x the `/v1` control API typically runs on the api service, e.g. port `10256`, authenticated with `ONECLI_API_KEY`) rather than assuming port `10254`.
 
 **MCP server failures:** a misconfigured MCP server can abort the agent run. Look for MCP initialization errors in the streamed container stderr (`LOG_LEVEL=debug`).
 
@@ -193,8 +220,11 @@ ncl groups config get --id <group-id>   # look at cli_scope: disabled | group | 
 
 ## Restarting a session's container
 
+From the host, `ncl groups restart --id <group-id>` executes directly and targets running containers in that group (stopping active sessions and resolved pending survivors while leaving unresolved pending survivors untouched) — get explicit human approval before running it.
+
 ```bash
-# Restart all containers for an agent group
+# Target running containers in an agent group after explicit human approval on the host
+# (leaves unresolved pending survivors untouched)
 ncl groups restart --id <group-id>
 
 # Restart and rebuild the image first (after package/Dockerfile changes)
@@ -278,8 +308,19 @@ docker info &>/dev/null && echo "OK" || echo "NOT RUNNING - start Docker Desktop
 echo -e "\n2. Agent image exists?"
 docker run --rm --entrypoint /bin/echo nanoclaw-agent:latest "OK" 2>/dev/null || echo "MISSING - run ./container/build.sh"
 
-echo -e "\n3. OneCLI gateway reachable?"
-curl -fsS http://127.0.0.1:10254/ >/dev/null 2>&1 && echo "OK" || echo "CHECK - gateway not responding on 127.0.0.1:10254"
+echo -e "\n3. OneCLI endpoint HTTP reachability & current-boot preflight?"
+ONECLI_TARGET=$(pnpm exec tsx -e "import { ONECLI_API_BASE } from './src/config.ts'; if (/^https?:\/\//i.test(ONECLI_API_BASE)) { try { const u = new URL(ONECLI_API_BASE); if (u.protocol === 'http:' || u.protocol === 'https:') console.log(u.origin + '/'); } catch {} }" 2>/dev/null)
+if [ -n "$ONECLI_TARGET" ]; then
+  if HTTP_CODE=$(curl -sS --connect-timeout 2 -o /dev/null -w '%{http_code}' "$ONECLI_TARGET" 2>/dev/null) && [ "$HTTP_CODE" != "000" ]; then
+    echo "HTTP reachable (HTTP ${HTTP_CODE}; unauthenticated reachability only)"
+  else
+    echo "CHECK - unreachable (configured OneCLI endpoint did not respond)"
+  fi
+else
+  echo "CHECK - invalid or unresolved ONECLI_API_BASE in src/config.ts"
+fi
+PREFLIGHT_TS=$(node -e "const fs=require('fs'); try { const lines=fs.readFileSync('logs/nanoclaw.log','utf8').split('\n'); let ts=''; for (const raw of lines) { const m=/^\[(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}\.\d{3}(?:[+-]\d{2}:\d{2})?)\] INFO OneCLI preflight ok(?:\s|$)/.exec(raw.replace(/\x1b\[[0-9;]*m/g,'')); if (m) ts=m[1]; } if (ts) console.log(ts); } catch {}" 2>/dev/null)
+[ -n "$PREFLIGHT_TS" ] && echo "Last INFO OneCLI preflight ok timestamp (logs/nanoclaw.log only; confirm it is from the current boot): ${PREFLIGHT_TS}" || echo "CHECK - no INFO 'OneCLI preflight ok' event in logs/nanoclaw.log (check ONECLI_URL / ONECLI_API_KEY)"
 
 echo -e "\n4. Central DB present?"
 [ -f data/v2.db ] && echo "OK" || echo "MISSING - run setup"
@@ -291,6 +332,6 @@ echo -e "\n6. Single host instance running?"
 N=$(ps aux | grep 'nanoclaw/dist/index.js' | grep -vc grep)
 [ "$N" -le 1 ] && echo "OK ($N)" || echo "DUPLICATE - $N instances; stop the stale one (see issue 1)"
 
-echo -e "\n7. Recent host errors?"
-tail -n 5 logs/nanoclaw.error.log 2>/dev/null || echo "No error log yet"
+echo -e "\n7. Host error log status?"
+[ -f logs/nanoclaw.error.log ] && echo "Present ($(wc -l < logs/nanoclaw.error.log | tr -d ' ') lines; inspect logs/nanoclaw.error.log locally rather than dumping raw lines into transcripts)" || echo "No error log yet"
 ```

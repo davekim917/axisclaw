@@ -23,6 +23,8 @@ beforeEach(() => {
     INSERT INTO container_state (
       id, current_tool, tool_declared_timeout_ms, tool_started_at, updated_at
     ) VALUES (1, 'CodexItem', 3600000, '2026-07-15T11:22:53.000Z', '2026-07-15T11:22:53.000Z');
+    CREATE TABLE session_state (key TEXT PRIMARY KEY, value TEXT NOT NULL, updated_at TEXT NOT NULL);
+    CREATE TABLE messages_out (id TEXT PRIMARY KEY, seq INTEGER UNIQUE, timestamp TEXT NOT NULL, kind TEXT NOT NULL, content TEXT NOT NULL);
   `);
 });
 
@@ -52,6 +54,26 @@ describe('provider health state', () => {
       provider_probe_failures: 2,
       provider_failure_reason: 'probe timeout',
     });
+  });
+
+  it('a failed transition records the outbound watermark at the failure, for the host to stamp its heal note with', () => {
+    outbound.exec("INSERT INTO messages_out (id, seq, timestamp, kind, content) VALUES ('o1', 11, 'now', 'chat', '{}')");
+    const failed = {
+      status: 'failed' as const,
+      lastEventAt: null,
+      lastProbeAt: null,
+      probeFailures: 0,
+      recoveryAttempts: 0,
+      failureReason: 'stream closed',
+    };
+    setProviderHealthState(failed, outbound);
+    outbound.exec("INSERT INTO messages_out (id, seq, timestamp, kind, content) VALUES ('o2', 13, 'now', 'chat', '{}')");
+    setProviderHealthState({ ...failed, status: 'idle', failureReason: null }, outbound);
+
+    const row = outbound.prepare("SELECT value FROM session_state WHERE key = 'provider_failed_through_seq'").get() as {
+      value: string;
+    };
+    expect(row.value).toBe('11');
   });
 
   it('clears provider diagnostics without mutating the independent tool state', () => {

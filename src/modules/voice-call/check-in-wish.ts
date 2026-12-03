@@ -20,9 +20,10 @@ const RESUME_CHECK_IN_PHRASES: readonly RegExp[] = [
 const NOT_A_REQUEST_IN_CLAUSE =
   /\b(?:not|never|why|no need|[a-z]+n't|dont|didnt|doesnt|wont|wouldnt|shouldnt|cant|couldnt|isnt|arent)\b/;
 
-const CLAUSE_BREAK = '|';
+export const CLAUSE_BREAK = '|';
 
-const normalize = (said: string) =>
+/** Lower case, words split by single spaces, and each run of punctuation a clause break. */
+export const normalizeSpeech = (said: string) =>
   said
     .toLocaleLowerCase()
     .replace(/[‘’]/g, "'")
@@ -31,13 +32,20 @@ const normalize = (said: string) =>
     .replace(/\s+/g, ' ')
     .trim();
 
+/** Whether a word earlier in the clause that `index` falls in makes what starts there something other than a request. */
+export function notARequestAt(text: string, index: number, alsoNot?: RegExp): boolean {
+  const before = text.slice(0, index);
+  const clause = before.slice(before.lastIndexOf(CLAUSE_BREAK) + 1);
+  return NOT_A_REQUEST_IN_CLAUSE.test(clause) || (alsoNot?.test(clause) ?? false);
+}
+
 /**
  * Whether what a caller has said so far asks for the spoken check-ins to stop ('off') or resume ('on'): the last such
  * request wins, and null when it asks neither. Every phrase names the caller, and a match stands whatever words follow
  * it, so a request is acted on before its turn ends.
  */
 export function checkInWish(said: string): 'off' | 'on' | null {
-  const text = normalize(said);
+  const text = normalizeSpeech(said);
   let wish: 'off' | 'on' | null = null;
   let at = -1;
   for (const [phrases, meaning] of [
@@ -46,8 +54,7 @@ export function checkInWish(said: string): 'off' | 'on' | null {
   ] as const) {
     for (const phrase of phrases) {
       for (const match of text.matchAll(phrase)) {
-        const before = text.slice(0, match.index);
-        if (NOT_A_REQUEST_IN_CLAUSE.test(before.slice(before.lastIndexOf(CLAUSE_BREAK) + 1))) continue;
+        if (notARequestAt(text, match.index)) continue;
         if (match.index > at) {
           at = match.index;
           wish = meaning;

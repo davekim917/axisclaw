@@ -721,6 +721,9 @@ interface DependencyCacheCounters {
   adopted: number;
   converted: number;
   convertMismatch: number;
+  /** Outcome `farm`: the tree already shares an entry's inodes, or in a report pass is the would-be entry's source. */
+  farm: number;
+  incomplete: number;
   linked: number;
   quarantined: number;
   gcDeleted: number;
@@ -805,6 +808,8 @@ export function startDependencyCachePass(options: {
       adopted: 0,
       converted: 0,
       convertMismatch: 0,
+      farm: 0,
+      incomplete: 0,
       linked: 0,
       quarantined: 0,
       gcDeleted: 0,
@@ -1608,6 +1613,13 @@ export function convertPackageDir(
  * never re-sealed. Report passes count a would-be entry as existing.
  */
 export function processPackageDir(pass: DependencyCachePass, workgroupId: string, pkgDir: string): PackageOutcome {
+  const outcome = decidePackageDir(pass, workgroupId, pkgDir);
+  if (outcome === 'farm') pass.counters.farm += 1;
+  else if (outcome === 'incomplete') pass.counters.incomplete += 1;
+  return outcome;
+}
+
+function decidePackageDir(pass: DependencyCachePass, workgroupId: string, pkgDir: string): PackageOutcome {
   const pkg = preparePackage(pass, workgroupId, pkgDir);
   if (typeof pkg === 'string') return pkg;
   if (!isRealDir(pkg.nodeModulesDir)) return 'no-tree';

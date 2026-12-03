@@ -14,8 +14,10 @@
 import { randomUUID } from 'node:crypto';
 
 import { getChannelAdapter } from '../../channels/channel-registry.js';
+import { quoteThreadMarkers } from '../../command-gate.js';
 import { readContainerConfig } from '../../container-config.js';
 import { requestWake } from '../../request-wake.js';
+import { scrubSecrets } from '../../secret-scrubber.js';
 import { getAgentGroup } from '../../db/agent-groups.js';
 import { getMessagingGroup, getMessagingGroupByPlatform } from '../../db/messaging-groups.js';
 import { getSession } from '../../db/sessions.js';
@@ -224,7 +226,7 @@ function withTurnFlags(
 ): Record<string, unknown> {
   const light = flagIntent && isLightTurn(triage) ? triage : null;
   return {
-    text: light ? `${text}\n\n${escalationStep(light)}` : text,
+    text: quoteThreadMarkers(light ? `${text}\n\n${escalationStep(light)}` : text),
     sender: 'system',
     senderId: 'system',
     ...(light ? { flagIntent } : {}),
@@ -455,13 +457,13 @@ async function dispatchSupportIssue(
 
   const { messageId: parentMsgId } = await adapter.postParent(
     mg.platform_id,
-    announcementText(subject, sender, linearIssue, linearTeam),
+    scrubSecrets(announcementText(subject, sender, linearIssue, linearTeam)),
   );
   const { threadId: bareThreadId } = await adapter.createThread(
     mg.platform_id,
     parentMsgId,
-    subject.slice(0, 80),
-    threadOpener(sender, date, content.bodyText, linearIssue, triage),
+    scrubSecrets(subject).slice(0, 80),
+    scrubSecrets(threadOpener(sender, date, content.bodyText, linearIssue, triage)),
   );
   // chat-sdk needs the encoded thread id for routing.
   const encodedThreadId = bareThreadId.includes(':') ? bareThreadId : `${mg.platform_id}:${bareThreadId}`;
@@ -547,7 +549,7 @@ export async function handleUpdateSupportTicket(content: Record<string, unknown>
       try {
         await adapter.deliver(mg.platform_id, null, {
           kind: 'chat',
-          content: { operation: 'edit', messageId: row.slack_parent_msg_id, text },
+          content: { operation: 'edit', messageId: row.slack_parent_msg_id, text: scrubSecrets(text) },
         });
       } catch (err) {
         log.warn('update_support_ticket: announcement edit failed (non-fatal)', {

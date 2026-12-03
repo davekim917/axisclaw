@@ -504,11 +504,7 @@ describe('NanoclawAgentMailbox', () => {
     raw(dbPath(key, 'outbound'), (db) =>
       db
         .prepare('INSERT INTO session_state (key, value, updated_at) VALUES (?, ?, ?)')
-        .run(
-          'done_proposal',
-          JSON.stringify({ reason: 'done here', proposed_at: new Date().toISOString() }),
-          new Date().toISOString(),
-        ),
+        .run('work_continuation', JSON.stringify({ id: 'wc-1', task: 'finish the report' }), new Date().toISOString()),
     );
     // The host-owned half goes; the container's half stays.
     fs.rmSync(dbPath(key, 'inbound'));
@@ -516,14 +512,14 @@ describe('NanoclawAgentMailbox', () => {
     // The inbound-keyed funnel is blind to it.
     expect(await getAgentMailbox().exists(key)).toBe(false);
     expect(
-      await withExistingMailboxSession(key.agentGroupId, key.sessionId, (m) => fork(m).readDoneProposal()),
+      await withExistingMailboxSession(key.agentGroupId, key.sessionId, (m) => fork(m).readContinuationPresence()),
     ).toBeUndefined();
 
     // The outbound-keyed one reads the record that is really there.
-    const proposal = await withExistingNanoclawOutbound(key.agentGroupId, key.sessionId, (outbound) =>
-      outbound.readDoneProposal(),
+    const presence = await withExistingNanoclawOutbound(key.agentGroupId, key.sessionId, (outbound) =>
+      outbound.readContinuationPresence(),
     );
-    expect(proposal).toMatchObject({ reason: 'done here' });
+    expect(presence).toEqual({ key: 'work_continuation', id: 'wc-1', task: 'finish the report' });
   });
 
   // The funnel closes its handles the moment the action RETURNS, so an async
@@ -539,7 +535,7 @@ describe('NanoclawAgentMailbox', () => {
       // nothing can supply — this line ceasing to error IS the regression.
       await withExistingNanoclawOutbound('ag-compile', 'sess-compile', async (outbound) => {
         await Promise.resolve();
-        return outbound.readDoneProposal();
+        return outbound.readContinuationPresence();
       });
     };
     expect(typeof wouldNotCompile).toBe('function');
@@ -560,7 +556,9 @@ describe('NanoclawAgentMailbox', () => {
     fs.rmSync(dbPath(key, 'outbound'));
 
     expect(
-      await withExistingNanoclawOutbound(key.agentGroupId, key.sessionId, (outbound) => outbound.readDoneProposal()),
+      await withExistingNanoclawOutbound(key.agentGroupId, key.sessionId, (outbound) =>
+        outbound.readContinuationPresence(),
+      ),
     ).toBeUndefined();
     // A read never provisions the file the container owns.
     expect(fs.existsSync(dbPath(key, 'outbound'))).toBe(false);
@@ -602,11 +600,10 @@ describe('NanoclawAgentMailbox', () => {
         outboundIds: session.listOutboundMessageIds(),
         noticed: session.outboundHasContentLike('anything'),
         answered: session.hasNonStatusReplyTo('m-inbound-only'),
-        // These three opened the accessors directly, ignoring the degrade this
+        // These two opened the accessors directly, ignoring the degrade this
         // whole case documents. The reads threw; worse, the CLEAR took the
         // WRITABLE handle and authored the container-owned outbound.db the
         // host must never create (invariant I-10) — checked below.
-        proposal: session.readDoneProposal(),
         continuationPresence: session.readContinuationPresence(),
         cleared: session.clearWorkContinuation(),
       };
@@ -623,7 +620,6 @@ describe('NanoclawAgentMailbox', () => {
       outboundIds: [],
       noticed: false,
       answered: false,
-      proposal: null,
       continuationPresence: null,
       cleared: null,
     });

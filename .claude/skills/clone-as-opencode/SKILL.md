@@ -129,7 +129,7 @@ Create a new Discord application at [discord.com/developers/applications](https:
    - Bot Permissions: `Send Messages`, `Read Message History`, `Add Reactions`, `Attach Files`, `Use Slash Commands`
 5. Copy the generated URL, open it, and invite the bot to the **same guild** the source bot is already in.
 
-> **Note on slash commands**: `/deploy`, `/update-container`, `/update-plugins` etc. stay bound to the primary `DISCORD_BOT_TOKEN` only. Sibling bots receive `@`-mentions but don't expose admin slash commands.
+> **Note on slash commands**: `/update-container`, `/update-plugins` etc. stay bound to the primary `DISCORD_BOT_TOKEN` only. Sibling bots receive `@`-mentions but don't expose admin slash commands.
 
 ### 3. Add the sibling's env vars
 

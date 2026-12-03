@@ -70,6 +70,17 @@ describe('propose_run', () => {
     expect(systemRows()).toHaveLength(0);
   });
 
+  it.each([
+    ['SQL text in place of a path', 'USE ROLE EXAMPLE_ADMIN;\nGRANT ROLE EXAMPLE_READER TO ROLE EXAMPLE_APP;\n'],
+    ['a path where no file exists', '/workspace/agent/missing-example.sql'],
+  ])('refuses %s, saying it takes a path and where to write the SQL, and writes nothing', async (_label, file) => {
+    const result = await proposeRun.handler({ target: 'example-snowflake', file, reason: 'r' });
+    expect(result.isError).toBe(true);
+    expect(result.content[0]?.text).toContain('file takes the path of an existing SQL file, not SQL text');
+    expect(result.content[0]?.text).toContain('Write the SQL to a file under /workspace/agent/');
+    expect(systemRows()).toHaveLength(0);
+  });
+
   it('refuses a file over 256 KB without reading it into a request', async () => {
     const file = path.join(dir, 'big.sql');
     fs.writeFileSync(file, 'x'.repeat(256 * 1024 + 1));
@@ -88,7 +99,7 @@ describe('propose_run', () => {
   });
 
   it('reports an unreadable path as an error, not a submission', async () => {
-    const result = await proposeRun.handler({ target: 't', file: path.join(dir, 'missing.sql'), reason: 'r' });
+    const result = await proposeRun.handler({ target: 't', file: dir, reason: 'r' });
     expect(result.isError).toBe(true);
     expect(result.content[0]?.text).toContain('cannot read');
     expect(systemRows()).toHaveLength(0);
@@ -115,6 +126,27 @@ describe('propose_render_change', () => {
       reason: 'turn the flag on',
     });
     expect(result.content[0]?.text).toContain('Nothing has been sent yet');
+  });
+
+  it('sends a batch of calls in the order given, each body only where given', async () => {
+    const calls = [
+      { method: 'POST', path: '/v1/services/crn-x/jobs', body: { startCommand: 'run part 1' } },
+      { method: 'DELETE', path: '/v1/services/srv-x/env-vars/A' },
+    ];
+    const result = await proposeRenderChange.handler({ target: 't', calls, reason: 'r' });
+    expect(result.isError).toBeFalsy();
+    expect(systemRows()[0].content.request).toEqual({ calls });
+    expect(result.content[0]?.text).toContain('Submitted 2 calls for t');
+  });
+
+  it.each([
+    [{ calls: [{ method: 'DELETE', path: '/v1/services/srv-x/env-vars/A' }], method: 'DELETE', path: '/p' }],
+    [{ calls: [] }],
+    [{ calls: 'POST /v1/services/crn-x/jobs' }],
+  ])('refuses calls given beside a single request, or not as a list, and writes nothing (%j)', async (args) => {
+    const result = await proposeRenderChange.handler({ target: 't', reason: 'r', ...args });
+    expect(result.isError).toBe(true);
+    expect(systemRows()).toHaveLength(0);
   });
 
   it('leaves the body out when none is given, so a DELETE carries none', async () => {

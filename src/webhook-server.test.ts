@@ -2,8 +2,7 @@
  * Tests for the refactored webhook-server:
  * - ensureServerStarted() is idempotent
  * - existing /webhook/:adapter routes still work
- * - dashboard routes dispatch via the shared router
- * - SSE-style handlers returning null bypass fromWebResponse
+ * - anything that is not a registered webhook POST is a 404
  */
 import http from 'http';
 import type { AddressInfo } from 'net';
@@ -84,7 +83,7 @@ describe('webhook-server', () => {
 
     // Server should be up and answering
     const result = await httpGet(port, '/health-check-does-not-exist');
-    // 404 from router means one server instance is running
+    // A 404 means one server instance is running
     expect(result.status).toBe(404);
 
     await stopWebhookServer();
@@ -117,49 +116,18 @@ describe('webhook-server', () => {
     delete process.env.WEBHOOK_PORT;
   });
 
-  it('test_dashboard_route_via_dispatch', async () => {
+  it('answers 404 for a GET on a registered webhook path and for an unregistered adapter', async () => {
     const port = await getFreePort();
     process.env.WEBHOOK_PORT = String(port);
 
-    // Register a test route via the shared router before starting the server
-    const routerMod = await import('./dashboard/router.js');
-    routerMod.register('GET', '/test-route', async () => new Response('ok', { status: 200 }));
+    const { registerWebhookAdapter, stopWebhookServer } = await import('./webhook-server.js');
+    const mockHandlerFn = vi.fn().mockResolvedValue(new Response('webhook-ok', { status: 200 }));
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    registerWebhookAdapter({ webhooks: { 'mock-adapter': mockHandlerFn } } as any, 'mock-adapter');
 
-    const { ensureServerStarted, stopWebhookServer } = await import('./webhook-server.js');
-    ensureServerStarted();
-
-    const result = await httpGet(port, '/test-route');
-    expect(result.status).toBe(200);
-    expect(result.body).toBe('ok');
-
-    await stopWebhookServer();
-    delete process.env.WEBHOOK_PORT;
-  });
-
-  it('test_sse_null_return_no_fromWebResponse_call', async () => {
-    const port = await getFreePort();
-    process.env.WEBHOOK_PORT = String(port);
-
-    const routerMod = await import('./dashboard/router.js');
-    let rawWriteCalled = false;
-
-    routerMod.register('GET', '/test-sse', async (_req, _params, ctx) => {
-      if (ctx.rawNodeRes) {
-        ctx.rawNodeRes.writeHead(200, { 'Content-Type': 'text/event-stream' });
-        ctx.rawNodeRes.write(':keepalive\n\n');
-        ctx.rawNodeRes.end();
-        rawWriteCalled = true;
-      }
-      return null;
-    });
-
-    const { ensureServerStarted, stopWebhookServer } = await import('./webhook-server.js');
-    ensureServerStarted();
-
-    const result = await httpGet(port, '/test-sse');
-    // The handler wrote directly; response arrives
-    expect(result.status).toBe(200);
-    expect(rawWriteCalled).toBe(true);
+    expect((await httpGet(port, '/webhook/mock-adapter')).status).toBe(404);
+    expect((await httpPost(port, '/webhook/other-adapter', '{}')).status).toBe(404);
+    expect(mockHandlerFn).not.toHaveBeenCalled();
 
     await stopWebhookServer();
     delete process.env.WEBHOOK_PORT;

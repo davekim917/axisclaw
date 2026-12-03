@@ -20,7 +20,7 @@ import { initSessionFolder } from './session-manager.js';
 const AG = 'ag-live';
 const ME = 'sess-me';
 const MY_THREAD = 'slack:CREVIEW:1.000';
-const NOW = Date.parse('2026-10-06T22:03:11.000Z');
+const NOW = Date.parse('2026-10-06T22:00:00.000Z');
 const HOUR = 60 * 60 * 1000;
 const CLAIMS_ROOT = path.join(TEST_DATA_DIR, 'claims-root');
 const linkFor = (threadId: string) => Promise.resolve(`https://chat.example/${threadId}`);

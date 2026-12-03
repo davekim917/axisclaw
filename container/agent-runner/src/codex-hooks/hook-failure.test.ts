@@ -56,6 +56,20 @@ describe('recordHookFailure', () => {
     expect(text).toMatch(/\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z/);
   });
 
+  it('marks the row as a hook failure the host logs, naming the call and what was decided', async () => {
+    initTestSessionDb();
+    await recordHookFailure('module load', new Error('Cannot find module'), { tool: 'view_image', decision: 'allow' });
+    const [row] = getUndeliveredMessages().filter((r) => r.kind === 'work_log');
+    const content = JSON.parse(row.content) as { text: string; hookFailure: unknown };
+    expect(content.hookFailure).toEqual({
+      stage: 'module load',
+      detail: 'Error: Cannot find module',
+      tool: 'view_image',
+      decision: 'allow',
+    });
+    expect(content.text).toContain('PreToolUse failed open at module load on view_image');
+  });
+
   it('resolves without throwing when no mailbox is available', async () => {
     await expect(recordHookFailure('mailbox start', new Error('unable to open database file'))).resolves.toBeUndefined();
   });
@@ -92,5 +106,130 @@ describe('codex hook CLI fail-closed deny', () => {
     expect(out.hookSpecificOutput.permissionDecisionReason).toContain('at mailbox start (');
     expect(out.hookSpecificOutput.permissionDecisionReason).toContain('retry the command once');
     expect(proc.stderr.toString()).toContain('runtime error in PreToolUse at mailbox start');
+  });
+
+
+  function runCli(cwdTree: string | null, input: unknown): { status: number | null; out: unknown; stderr: string } {
+    const inputFile = path.join(BASE, 'input.json');
+    fs.writeFileSync(inputFile, typeof input === 'string' ? input : JSON.stringify(input));
+    const cli = cwdTree ? path.join(cwdTree, 'codex-hooks', 'cli.ts') : path.join(import.meta.dir, 'cli.ts');
+    const proc = Bun.spawnSync(['bun', cli, 'PreToolUse'], { stdin: Bun.file(inputFile) });
+    const stdout = proc.stdout.toString();
+    return { status: proc.exitCode, out: stdout ? JSON.parse(stdout) : null, stderr: proc.stderr.toString() };
+  }
+
+  /** The real hook CLI beside the real modules it imports first, with the rest replaced by `stubs`. */
+  function treeWith(stubs: Record<string, string>): string {
+    const tree = path.join(BASE, 'tree');
+    fs.mkdirSync(path.join(tree, 'codex-hooks'), { recursive: true });
+    for (const name of ['cli.ts', 'hook-failure.ts', 'tool-names.ts']) {
+      const source = path.join(import.meta.dir, name);
+      if (fs.existsSync(source)) fs.copyFileSync(source, path.join(tree, 'codex-hooks', name));
+    }
+    for (const [relative, body] of Object.entries(stubs)) {
+      fs.mkdirSync(path.dirname(path.join(tree, relative)), { recursive: true });
+      fs.writeFileSync(path.join(tree, relative), body);
+    }
+    return tree;
+  }
+
+  const deny = { hookSpecificOutput: expect.objectContaining({ permissionDecision: 'deny' }) };
+  const MAILBOX_STUB = 'export const getAgentMailbox = () => ({ start: async () => {} });\nexport const readMailboxContext = async () => null;\n';
+
+  it.skipIf(fs.existsSync('/workspace/outbound.db'))('lets a read tool run when the mailbox cannot start', () => {
+    const result = runCli(null, { hook_event_name: 'PreToolUse', tool_name: 'view_image', tool_input: { path: 'a.png' } });
+    expect([result.status, result.out]).toEqual([0, { continue: true }]);
+  });
+
+  it.skipIf(fs.existsSync('/workspace/outbound.db'))('denies a call whose tool it cannot read', () => {
+    const result = runCli(null, { hook_event_name: 'PreToolUse', tool_input: { command: 'echo hi' } });
+    expect([result.status, result.out]).toEqual([0, deny]);
+  });
+
+  it.each([
+    ['apply_patch', deny],
+    ['Bash', deny],
+    ['view_image', { continue: true }],
+  ])('answers %s when a module fails to load', (toolName, expected) => {
+    const tree = treeWith({ 'codex-hooks/runner.ts': 'throw new Error("module did not load");\n' });
+    const result = runCli(tree, { hook_event_name: 'PreToolUse', tool_name: toolName, tool_input: {} });
+    expect([result.status, result.out]).toEqual([0, expected]);
+    expect(result.stderr).toContain('at module load: Error: module did not load');
+  });
+
+  it('answers when the guard chain leaves a rejection unhandled', () => {
+    const tree = treeWith({
+      'modules/index.ts': 'export {};\n',
+      'mailbox/index.ts': MAILBOX_STUB,
+      'codex-hooks/runner.ts':
+        'export async function runHookForCodex() { void Promise.reject(new Error("late")); return new Promise(() => {}); }\n',
+    });
+    const result = runCli(tree, { hook_event_name: 'PreToolUse', tool_name: 'Bash', tool_input: { command: 'ls' } });
+    expect([result.status, result.out]).toEqual([0, deny]);
+    expect(result.stderr).toContain('at hook chain: Error: late');
+  });
+
+  it('passes a healthy decision through byte for byte', () => {
+    const tree = treeWith({
+      'modules/index.ts': 'export {};\n',
+      'mailbox/index.ts': MAILBOX_STUB,
+      'codex-hooks/runner.ts': 'export async function runHookForCodex() { return { continue: true }; }\n',
+    });
+    const inputFile = path.join(BASE, 'input.json');
+    fs.writeFileSync(inputFile, JSON.stringify({ hook_event_name: 'PreToolUse', tool_name: 'Bash', tool_input: {} }));
+    const proc = Bun.spawnSync(['bun', path.join(tree, 'codex-hooks', 'cli.ts'), 'PreToolUse'], { stdin: Bun.file(inputFile) });
+    expect([proc.exitCode, proc.stdout.toString(), proc.stderr.toString()]).toEqual([0, '{"continue":true}', '']);
+  });
+
+  it('answers before a slow failure record, which still lands from its own process', () => {
+    const marker = path.join(BASE, 'recorded');
+    const tree = treeWith({
+      'modules/index.ts': 'export {};\n',
+      'mailbox/index.ts': MAILBOX_STUB,
+      'db/messages-out.ts': `export function writeMessageOut() { Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 3000); require('fs').writeFileSync(${JSON.stringify(marker)}, 'x'); }\n`,
+      'codex-hooks/runner.ts': 'export async function runHookForCodex() { throw new Error("guard chain broke"); }\n',
+    });
+    const started = Date.now();
+    const result = runCli(tree, { hook_event_name: 'PreToolUse', tool_name: 'Bash', tool_input: { command: 'ls' } });
+    expect(Date.now() - started).toBeLessThan(3000);
+    expect([result.status, result.out]).toEqual([0, deny]);
+    const until = Date.now() + 10_000;
+    while (!fs.existsSync(marker) && Date.now() < until) Bun.sleepSync(100);
+    expect(fs.existsSync(marker)).toBe(true);
+  }, 15_000);
+
+  it('answers when the failure itself cannot be turned into text', () => {
+    const tree = treeWith({
+      'modules/index.ts': 'export {};\n',
+      'mailbox/index.ts': MAILBOX_STUB,
+      'codex-hooks/runner.ts':
+        'export async function runHookForCodex() { throw { toString() { throw new Error("no text"); } }; }\n',
+    });
+    const result = runCli(tree, { hook_event_name: 'PreToolUse', tool_name: 'apply_patch', tool_input: {} });
+    expect([result.status, result.out]).toEqual([0, deny]);
+  });
+
+  it.each([
+    ['blank stdin', '  \n'],
+    ['an empty tool name', { hook_event_name: 'PreToolUse', tool_name: '', tool_input: {} }],
+    ['a whitespace tool name', { hook_event_name: 'PreToolUse', tool_name: '  ', tool_input: {} }],
+  ])('denies %s when the runner fails to load', (_name, input) => {
+    const tree = treeWith({ 'codex-hooks/runner.ts': 'throw new Error("module did not load");\n' });
+    const result = runCli(tree, input);
+    expect([result.status, result.out]).toEqual([0, deny]);
+  });
+
+  it.each([
+    ['no tool name', { hook_event_name: 'PreToolUse', tool_input: {} }],
+    ['an empty tool name', { hook_event_name: 'PreToolUse', tool_name: '', tool_input: {} }],
+    ['a whitespace tool name', { hook_event_name: 'PreToolUse', tool_name: ' \t', tool_input: {} }],
+  ])('denies %s even when the runner would allow it', (_name, input) => {
+    const tree = treeWith({
+      'modules/index.ts': 'export {};\n',
+      'mailbox/index.ts': MAILBOX_STUB,
+      'codex-hooks/runner.ts': 'export async function runHookForCodex() { return { continue: true }; }\n',
+    });
+    const result = runCli(tree, input);
+    expect([result.status, result.out]).toEqual([0, deny]);
   });
 });

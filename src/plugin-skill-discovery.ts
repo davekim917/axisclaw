@@ -112,9 +112,14 @@ const DENY_SUB_PLUGIN_SKILL_DIRS_BY_RUNTIME: Record<AgentRuntime, Set<string>> =
     'bootstrap/plugins/orchestrate/skills',
     // workflow-agents is NOT denied: opencode has no codex-plugin loader, and the skill text still helps.
   ]),
+  agy: new Set<string>([
+    // Neither has Claude's Skill or Agent tool; agy, like OpenCode, has no codex-plugin loader either.
+    'bootstrap/plugins/workflow/skills',
+    'bootstrap/plugins/orchestrate/skills',
+  ]),
 };
 
-const AGENT_RUNTIMES = ['claude', 'codex', 'opencode'] as const;
+const AGENT_RUNTIMES = ['claude', 'codex', 'opencode', 'agy'] as const;
 export type AgentRuntime = (typeof AGENT_RUNTIMES)[number];
 
 function isAgentRuntime(value: unknown): value is AgentRuntime {

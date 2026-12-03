@@ -95,14 +95,30 @@ function observation(overrides: Partial<ContainerObservation> = {}): ContainerOb
 }
 
 const wakeRows: Array<Record<string, unknown>> = [];
-function context(overrides: { plan?: Partial<WakePlan>; observed?: ContainerObservation | null } = {}) {
+const contextRows: Array<Record<string, unknown>> = [];
+function context(
+  overrides: {
+    plan?: Partial<WakePlan>;
+    observed?: ContainerObservation | null;
+    liveWorkContinuation?: WakePlan['workContinuation'];
+  } = {},
+) {
+  const workContinuation =
+    overrides.liveWorkContinuation !== undefined
+      ? overrides.liveWorkContinuation
+      : (overrides.plan?.workContinuation ?? null);
   const mailbox = {
     countDueMessages: () => 0,
-    readWorkContinuation: () => null,
+    readWorkContinuation: () => workContinuation,
     getContainerState: () => ({ provider_executing: 0 }),
     getProcessingClaimRows: () => Array.from({ length: state.liveClaims }),
+    readMaxOutboundSeq: () => null,
     insertDeferredMessageWithContextIfNew: (row: Record<string, unknown>) => {
       wakeRows.push(row);
+      return true;
+    },
+    insertMessageIfNew: (row: Record<string, unknown>) => {
+      contextRows.push(row);
       return true;
     },
   };
@@ -127,6 +143,7 @@ beforeEach(() => {
   requestWake.mockClear();
   outboundWrites.length = 0;
   wakeRows.length = 0;
+  contextRows.length = 0;
   _resetProviderReturnForTesting();
 });
 
@@ -154,10 +171,37 @@ describe('isBetweenTurns', () => {
 });
 
 describe('sweepProviderReturn', () => {
-  it('restarts a fallback container between turns once the primary is available, and respawns it without a thread line', async () => {
+  it('stops an idle fallback container with a non-triggering system return notice and does not cold-boot the primary', async () => {
     const readMarker = vi.fn(() => true);
     await expect(sweepProviderReturn(context(), { readMarker })).resolves.toBe(true);
 
+    expect(wakeRows).toHaveLength(0);
+    expect(contextRows).toHaveLength(1);
+    expect(contextRows[0]).toMatchObject({ kind: 'system', trigger: 0, onWake: 1 });
+    const parsed = JSON.parse(String(contextRows[0].content)) as Record<string, unknown>;
+    expect(parsed.subtype).toBe('provider_fallback_return');
+    expect(parsed.sender).toBeUndefined();
+    expect(parsed.senderId).toBeUndefined();
+    expect(String(parsed.text)).toContain('move it back to claude');
+    expect(parsed._system).toEqual({
+      kind: 'provider_fallback_return',
+      provider: 'claude',
+      from: 'codex',
+    });
+    expect(killContainer).toHaveBeenCalledTimes(1);
+    expect(killContainer).toHaveBeenCalledWith('sess-1', 'provider fallback ended — returning to the primary');
+    expect(requestWake).not.toHaveBeenCalled();
+    expect(outboundWrites).toHaveLength(0);
+  });
+
+  it('restarts and wakes the primary when a queued work continuation is waiting between turns', async () => {
+    const queued = { phase: 'queued' } as WakePlan['workContinuation'];
+    const readMarker = vi.fn(() => true);
+    await expect(sweepProviderReturn(context({ plan: { workContinuation: queued } }), { readMarker })).resolves.toBe(
+      true,
+    );
+
+    expect(contextRows).toHaveLength(0);
     expect(wakeRows).toHaveLength(1);
     expect(wakeRows[0]).toMatchObject({ onWake: 1 });
     expect(String(wakeRows[0].content)).toContain('move it back to claude');

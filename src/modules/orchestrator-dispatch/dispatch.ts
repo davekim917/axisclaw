@@ -1,35 +1,9 @@
 import { randomUUID } from 'crypto';
+import { quoteThreadMarkers } from '../../command-gate.js';
 
 import { getChannelAdapter } from '../../channels/channel-registry.js';
 import { centralTransaction } from '../../db/central-lease.js';
 import { getDb } from '../../db/connection.js';
-// Lazy import avoids a module-init cycle. The overloads below are re-declared
-// explicitly: `Parameters<typeof f>` only resolves an overloaded function's LAST
-// overload, which would force callers into one event kind.
-import type {
-  InboundMessagePayload as _IMP,
-  TaskEventPayload as _TEP,
-  SessionEventPayload as _SEP,
-} from '../../dashboard/api/events.js';
-let _emitDashboardEvent: (typeof import('../../dashboard/api/events.js'))['emitDashboardEvent'] | null = null;
-async function lazyEmit(kind: 'inbound_message', payload: _IMP): Promise<void>;
-async function lazyEmit(kind: 'task_event', payload: _TEP): Promise<void>;
-async function lazyEmit(kind: 'session_event', payload: _SEP): Promise<void>;
-async function lazyEmit(kind: string, payload: _IMP | _TEP | _SEP): Promise<void> {
-  if (!_emitDashboardEvent) {
-    try {
-      const mod = await import('../../dashboard/api/events.js');
-      _emitDashboardEvent = mod.emitDashboardEvent;
-    } catch {
-      return;
-    }
-  }
-  try {
-    (_emitDashboardEvent as (k: string, p: unknown) => void)(kind, payload);
-  } catch {
-    // non-fatal
-  }
-}
 import { getMessagingGroup } from '../../db/messaging-groups.js';
 import { getSession } from '../../db/sessions.js';
 import { log } from '../../log.js';
@@ -195,15 +169,6 @@ export async function applySpawnTask(content: Record<string, unknown>, callerSes
   void requestWake(callerSession, 'inbound-message').catch((err) =>
     log.warn('wakeContainer(caller) failed after admit notification', { err }),
   );
-
-  // Only AFTER commit.
-  void lazyEmit('task_event', {
-    task_id: admittedTask.task_id,
-    kind: 'admit',
-    agent_group_id: admittedTask.parent_agent_group_id,
-    status: admittedTask.status,
-    admitted_at: admittedTask.admitted_at,
-  });
 
   // Tests assert on this exact setImmediate(fn, ...args) call shape.
   setImmediate(
@@ -470,7 +435,7 @@ async function _notifyParent(task: Task, message: string): Promise<void> {
       id: randomUUID(),
       kind: 'chat',
       timestamp: new Date().toISOString(),
-      content: JSON.stringify({ text: message }),
+      content: JSON.stringify({ text: quoteThreadMarkers(message) }),
     });
   } catch (err) {
     log.warn('completeSpawnSideEffects: failed to notify parent', { taskId: task.task_id, err });

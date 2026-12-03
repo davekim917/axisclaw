@@ -17,9 +17,15 @@ export function shouldReapIdleTaskContainer(
 ): boolean {
   return (
     isTaskThread(threadId) &&
-    dueMessageCount === 0 &&
-    processingClaimCount === 0 &&
-    !providerExecuting &&
-    !hasActiveContinuation
+    executionIdle(dueMessageCount, processingClaimCount, providerExecuting, hasActiveContinuation)
   );
+}
+
+export function executionIdle(
+  dueMessageCount: number,
+  processingClaimCount: number,
+  providerExecuting: boolean,
+  hasActiveContinuation: boolean,
+): boolean {
+  return dueMessageCount === 0 && processingClaimCount === 0 && !providerExecuting && !hasActiveContinuation;
 }

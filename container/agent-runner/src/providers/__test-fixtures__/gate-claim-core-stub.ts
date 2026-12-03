@@ -16,6 +16,8 @@ interface Recorder {
   abandoned: string[];
   /** When set, `claimGateRequest` answers as a LOSER with this peer requestId. */
   peerRequestId: string | null;
+  /** When set, only a claim under this key finds the peer; any other key owns its own claim. */
+  peerKey?: string;
   /**
    * When true, the peer requestId reads back as an already-DECIDED replay
    * (`delivered`/`failed`). A live peer's card sits at `pending`, which is NOT
@@ -48,8 +50,8 @@ export function gateClaimKey(...args: unknown[]): string {
 
 export function claimGateRequest(key: string): { owner: boolean; requestId?: string | null } {
   rec().claims.push(key);
-  const peer = rec().peerRequestId;
-  return peer ? { owner: false, requestId: peer } : { owner: true };
+  const { peerRequestId: peer, peerKey } = rec();
+  return peer && (peerKey === undefined || peerKey === key) ? { owner: false, requestId: peer } : { owner: true };
 }
 
 export function publishGateClaim(key: string, requestId: string): void {

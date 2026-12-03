@@ -52,7 +52,10 @@ vi.mock('../../session-manager.js', async (importOriginal) => {
       )) as typeof actual.withExistingMailboxSession,
   };
 });
-vi.mock('../approvals/card-pointer.js', () => ({ sendCardPointer: vi.fn().mockResolvedValue('skipped-no-recipient') }));
+vi.mock('../approvals/card-pointer.js', () => ({
+  sendCardPointer: vi.fn().mockResolvedValue('skipped-no-recipient'),
+  copyToOtherAnswerers: vi.fn().mockResolvedValue(0),
+}));
 vi.mock('../../container-runner.js', async (importOriginal) => ({
   ...(await importOriginal<typeof import('../../container-runner.js')>()),
   wakeContainer: vi.fn().mockResolvedValue(undefined),
@@ -76,6 +79,11 @@ const fakeSlack: SlackUserApi = {
   updateMessage: async (...args) => (sent.push({ call: 'updateMessage', args }), { ok: true, ts: String(args[1]) }),
   uploadFile: async (...args) => (sent.push({ call: 'uploadFile', args }), { ok: true, fileId: 'F0EXAMPLE' }),
   authTest: async () => (sent.push({ call: 'authTest', args: [] }), { ok: false, error: 'unused' }),
+  conversationInfo: async (...args) => (sent.push({ call: 'conversationInfo', args }), { ok: false, error: 'unused' }),
+  conversationMembers: async (...args) => (
+    sent.push({ call: 'conversationMembers', args }),
+    { ok: false, error: 'unused' }
+  ),
   shareFiles: async (...args) => (sent.push({ call: 'shareFiles', args }), { ok: false, error: 'unused' }),
 };
 const fakeApiFor = vi.fn(async (_agent: string) => fakeSlack);
@@ -343,6 +351,30 @@ describe('a post with no send', () => {
     });
   });
 
+  it.each([
+    ['post', {}, 'postMessage', (text: string) => ['C0EXAMPLE9', text, undefined]],
+    [
+      'update',
+      { ts: '1790000000.000222' },
+      'updateMessage',
+      (text: string) => ['C0EXAMPLE9', '1790000000.000222', text],
+    ],
+  ] as const)('a %s shows and sends the same scrubbed text', async (op, extra, call, args) => {
+    const requestId = `req-scrub-${op}`;
+    await request('sess-1', {
+      requestId,
+      op,
+      channel: 'C0EXAMPLE9',
+      text: 'Seat login, password: ToyOnly77 ok',
+      ...extra,
+    });
+
+    expect(cardsPosted()[0].question).toContain('Seat login, password: [redacted] ok');
+    expect(cardsPosted()[0].question).not.toContain('ToyOnly77');
+    await click(requestId, 'slack-example-labs:owner');
+    expect(sent).toEqual([{ call, args: args('Seat login, password: [redacted] ok') }]);
+  });
+
   it('an edit shows and sends the exact new text for that message', async () => {
     await request('sess-1', {
       requestId: 'req-edit',
@@ -492,6 +524,67 @@ describe('an upload', () => {
     ]);
   });
 
+  it('scrubs the comment and title it shows and uploads', async () => {
+    handOver('req-up-scrub', 'a,b\n1,2\n');
+    await request('sess-1', {
+      requestId: 'req-up-scrub',
+      op: 'upload',
+      channel: 'C0EXAMPLE9',
+      file: 'report.csv',
+      title: 'Seats, pw: Fake-9y',
+      text: 'The passcode is Fake-8z',
+    });
+
+    const q = cardsPosted()[0].question;
+    expect(q).toContain('titled "Seats, pw: [redacted]"');
+    expect(q).toContain('With this comment, exactly:\n\n```\nThe passcode is [redacted]');
+    await click('req-up-scrub', 'slack-example-labs:owner');
+    expect(sent[0].args[2]).toEqual({
+      threadTs: undefined,
+      title: 'Seats, pw: [redacted]',
+      comment: 'The passcode is [redacted]',
+    });
+  });
+
+  it('shows and sends the same scrubbed file name, reading the bytes by the outbox name', async () => {
+    const dir = `${TEST_DIR}/v2-sessions/ag-1/sess-1/outbox/req-up-name`;
+    fs.mkdirSync(dir, { recursive: true });
+    fs.writeFileSync(`${dir}/Password=ToyOnly77.7z`, 'zz');
+    await request('sess-1', {
+      requestId: 'req-up-name',
+      op: 'upload',
+      channel: 'C0EXAMPLE9',
+      file: 'Password=ToyOnly77.7z',
+      text: '',
+    });
+
+    expect(cardsPosted()[0].question).toContain('Upload `Password=[redacted]` (2 bytes');
+    await click('req-up-name', 'slack-example-labs:owner');
+    expect(sent[0].args[1]).toEqual({ name: 'Password=[redacted]', bytes: Buffer.from('zz') });
+  });
+
+  it.each([
+    ['report.csv', true],
+    ['Password=ToyOnly77.7z', false],
+  ])(
+    'an approval stored before upload names were scrubbed (%s) sends only when scrubbing leaves the name as approved',
+    async (name, sends) => {
+      const requestId = `req-pre-${sends ? 'same' : 'changed'}`;
+      const dir = `${TEST_DIR}/v2-sessions/ag-1/sess-1/outbox/${requestId}`;
+      fs.mkdirSync(dir, { recursive: true });
+      fs.writeFileSync(`${dir}/${name}`, 'zz');
+      await request('sess-1', { requestId, op: 'upload', channel: 'C0EXAMPLE9', file: name, text: '' });
+      // The payload as main stored it: no uploadName.
+      await getDb().run(
+        "UPDATE pending_approvals SET payload = json_remove(payload, '$.uploadName') WHERE request_id = ?",
+        requestId,
+      );
+      await click(requestId, 'slack-example-labs:owner');
+
+      expect(sent.map((s) => s.call)).toEqual(sends ? ['uploadFile'] : []);
+    },
+  );
+
   it('a file rewritten between the approval check and the upload is not uploaded', async () => {
     handOver('req-race', 'a,b\n1,2\n');
     await request('sess-1', {
@@ -539,6 +632,18 @@ describe('who may ask', () => {
     expect(sent).toEqual([]);
     await click('req-bg', 'slack-example-labs:owner');
     expect(sent).toHaveLength(1);
+  });
+
+  it("a background task's post is not approved by another owner", async () => {
+    const other = 'slack-example-labs:owner-two';
+    await upsertUser({ id: other, kind: 'slack', display_name: other, created_at: now() });
+    await grantRole({ user_id: other, role: 'owner', agent_group_id: null, granted_by: null, granted_at: now() });
+    await request('sess-bg', { requestId: 'req-bg-other', op: 'post', channel: 'C0EXAMPLE9', text: TEXT });
+
+    await click('req-bg-other', other);
+
+    expect(sent).toEqual([]);
+    expect((await getPendingApprovalByRequestId('req-bg-other'))?.status).toBe('pending');
   });
 
   it.each([

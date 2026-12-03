@@ -4,11 +4,11 @@
  * removes a snapshot no running container mounts: a bind mount pins the directory, not its entries.
  * `NANOCLAW_AGENT_RUNNER_SRC_LIVE=1` mounts the checkout directly for local dev.
  */
-import { execFileSync } from 'child_process';
 import fs from 'fs';
 import path from 'path';
 
-import { CONTAINER_NAME_PREFIX, DATA_DIR, REPO_ROOT } from './config.js';
+import { DATA_DIR, REPO_ROOT } from './config.js';
+import { runningContainerMounts } from './container-mounts.js';
 import { log } from './log.js';
 
 const DEFAULT_SOURCE_DIR = path.join(REPO_ROOT, 'container', 'agent-runner', 'src');
@@ -74,41 +74,6 @@ export function agentRunnerSourcePath(): string {
 }
 
 /**
- * Host mount sources of every running `CONTAINER_NAME_PREFIX` container, via `docker inspect`; the prefix must be
- * the spawn path's own, since a listing matching nothing prunes a live snapshot. Null (never an empty set) when
- * docker cannot be queried, so a hiccup prunes nothing.
- */
-function defaultReferencedPaths(): Set<string> | null {
-  try {
-    const psOut = execFileSync('docker', ['ps', '-q', '--filter', `name=${CONTAINER_NAME_PREFIX}`], {
-      encoding: 'utf-8',
-    });
-    const ids = psOut
-      .split('\n')
-      .map((s) => s.trim())
-      .filter(Boolean);
-    const referenced = new Set<string>();
-    for (const id of ids) {
-      const inspectOut = execFileSync(
-        'docker',
-        ['inspect', '--format', '{{range .Mounts}}{{.Source}}{{"\\n"}}{{end}}', id],
-        { encoding: 'utf-8' },
-      );
-      for (const line of inspectOut.split('\n')) {
-        const trimmed = line.trim();
-        if (trimmed) referenced.add(trimmed);
-      }
-    }
-    return referenced;
-  } catch (err) {
-    log.warn('agent-runner source: could not list running container mounts, pruning nothing', {
-      err: err instanceof Error ? err.message : String(err),
-    });
-    return null;
-  }
-}
-
-/**
  * Remove every snapshot except the active one and any a running container mounts (read from docker, so adopted
  * containers count). Best-effort: failures are logged, never thrown. Call only after the boot quiescence door has
  * proved its stop set gone.
@@ -118,7 +83,7 @@ export function pruneAgentRunnerSnapshots(opts?: {
   referencedPaths?: () => Set<string> | null;
 }): void {
   const dataDir = opts?.dataDir ?? DATA_DIR;
-  const referencedPathsFn = opts?.referencedPaths ?? defaultReferencedPaths;
+  const referencedPathsFn = opts?.referencedPaths ?? runningContainerMountSet;
   const root = path.join(dataDir, 'agent-runner-src');
 
   let entries: string[];
@@ -148,6 +113,12 @@ export function pruneAgentRunnerSnapshots(opts?: {
       });
     }
   }
+}
+
+/** Null (never an empty set) when docker cannot be queried, so a hiccup prunes nothing. */
+function runningContainerMountSet(): Set<string> | null {
+  const mounts = runningContainerMounts();
+  return mounts === null ? null : new Set(mounts);
 }
 
 export function resetAgentRunnerSourceForTesting(): void {

@@ -24,11 +24,11 @@
 #     gate as the legacy coordinator, so it is refused `claimantMismatch`
 #     (references/controller-owner-router.md:113-115).
 #
-# So any judgment step longer than 900 s dropped the lease under itself: on
-# run acme-pr-pr2022-...-20260920T052052Z the lanes step went `enqueued` at
-# 06:20:47Z, the lease lapsed at 06:35:49Z, four lane markers were refused by
-# smoke-run-scaffold.sh, a recovery poll rebound the lease to a fresh token,
-# and the run finished BLOCKED.
+# So any judgment step longer than 900 s dropped
+# the lease under itself: the lane markers are
+# refused by smoke-run-scaffold.sh, a recovery
+# poll can rebind the lease to a fresh token, and
+# the run can finish BLOCKED.
 #
 # This tick closes that hole from OUTSIDE both clocks: its own series, its own
 # session (one session per series -- src/session-manager.ts:428-433), so
@@ -41,8 +41,8 @@
 # (smoke-pr-gate.sh:3495-3502); the second half matters, because a lease kept
 # live while `activeProgressAt` went stale is exactly the state in which the
 # next `poll` reclaims the run under a fresh token (active_run_is_live:1491,
-# PROGRESS_STALE_SECONDS:68) -- the `recovery_owner_token_mismatch` wedge that
-# followed the same run at 07:15Z. It never claims, never finishes, never
+# PROGRESS_STALE_SECONDS:68) -- the `recovery_owner_token_mismatch` wedge.
+# It never claims, never finishes, never
 # posts, never writes the journal, never writes a run artifact, never writes
 # `activeRunId`/`activeLeaseOwner`/`activeClaimant`. It reads the controller's
 # journal and the briefs' ack files; the gate owns every write. Its one file
@@ -62,18 +62,18 @@
 #      token the controller claimed with;
 #   5. the step is younger than the CEILING.
 #
-# FRESHNESS. The ack is written ONCE and never again: the router creates it
-# (controller-owner-router.md:31), the controller only ever tests it for
-# existence (smoke-campaign-controller.py:2740) and re-offers the wake only
-# while it is ABSENT (:2738-2748), and a step that needs more than one turn
+# FRESHNESS. The ack is written ONCE per brief: the router creates it, and the
+# controller retries that brief's wake only while the ack is ABSENT. A new token
+# or a new barrier refusal makes a new brief, which clears the ack. A step that
+# needs more than one turn (same brief)
 # continues through `continue_work` (router :43), which resumes in-session and
-# does not re-run the router's first act. Nothing in this repo refreshes or
-# removes it. So its mtime is the time of the FIRST wake, and treating that as
-# a liveness signal would have stopped renewing PR #2022's `lanes` step at
-# 06:41:06Z -- five minutes AFTER the 06:35:49Z expiry this script exists to
-# prevent. (Run …-20260920T052052Z: one `brief-lanes.ack` at 06:21:06Z for a
-# step that ran to ~07:08Z. `brief-intake.ack` has three mtimes only because
-# that morning a human withdrew it twice by hand; that is not a mechanism.)
+# does not re-run the router's first act. Nothing refreshes or removes
+# it while that brief is in effect. So its mtime is the time of the
+# FIRST wake, and treating that as a liveness signal would stop renewing a long
+# `lanes` step and let the lease expire, which this script exists to prevent.
+# (A step that runs for most of an hour has one `brief-<step>.ack`, written as
+# it starts. A newer one appears only after that one is removed, by a person or
+# when the controller writes a new brief.)
 #
 # What a live owner DOES refresh is the run tree: it writes its artifacts
 # there continuously. Freshness is therefore
@@ -81,7 +81,7 @@
 # against RENEW_FRESHNESS_SECONDS (1200 s). "Owner write" is the controller's
 # rule, `smoke_owner_activity.py`, which also decides when an overdue owner
 # step alarms: it leaves out <run>/challenger/ and the files the controller
-# itself rewrites in <run>/controller/. Measured on that same step: 507
+# itself rewrites in <run>/controller/. Measured on one long step: 507
 # writes over 46 minutes, largest gap between writes 253 s (next 153, 126,
 # 123). 1200 s clears the worst real gap by 4.7x -- anyone tightening this
 # window needs that number, because below ~300 s it starts cutting into
@@ -154,8 +154,8 @@ GATE_FAILURES=0
 # THE HEARTBEAT (#1031). This tick's only other output is task stdout, which
 # nothing keeps, so nothing could tell "the renewer ran and had nothing to do"
 # from "the renewer's series was never created, or was paused" -- which is how
-# campaign pr2055 lost its lease mid-step: the renewer merged on
-# 09-20 and its series was not created until 09-22, and nothing noticed. So
+# a campaign loses its lease mid-step: the renewer is merged
+# before its series is created, and nothing notices. So
 # every tick that knows the controller's out-dir records that it ran, and how
 # it ended, in ONE file of its own: <out>/renewer/heartbeat.json. The live
 # worker reads it before every poll and refuses to claim new work while it is

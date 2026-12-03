@@ -11,9 +11,10 @@ import { getMessagingGroup } from '../../db/messaging-groups.js';
 import { getSession } from '../../db/sessions.js';
 import { getDeliveryAdapter } from '../../delivery.js';
 import { log } from '../../log.js';
+import type { AppliedMessageFlags } from '../../message-flags.js';
 import { requestWake } from '../../request-wake.js';
 import { scrubSecrets } from '../../secret-scrubber.js';
-import { SessionWriteRefusedError, writeSessionMessage } from '../../session-manager.js';
+import { SessionWriteRefusedError } from '../../session-manager.js';
 import { formatLocalTime } from '../../timezone.js';
 import { isChannelVariant, type AgentGroup, type MessagingGroup } from '../../types.js';
 import { agentGroupAccessUnderLease } from '../permissions/access.js';
@@ -24,7 +25,8 @@ import { openLiveCall, readCodexLogin } from './live.js';
 import { calls, type CallPageEvent, type CallRoute, type VoiceCall } from './registry.js';
 import { followSessionFeed } from './session-feed.js';
 import { isDiscordChannelType } from '../../discord-bot.js';
-import { platformName } from './prompts.js';
+import { CALL_NOTICE_MARK, platformName } from './prompts.js';
+import { switchCallSettings, writeCallMessage } from './call-writes.js';
 
 export const RING_MS = 5 * 60_000;
 export const MAX_CALL_MS = 60 * 60_000;
@@ -114,9 +116,15 @@ function injectAsCaller(call: VoiceCall, text: string, wake: boolean): { id: str
   return { id, written: writeAsCaller(call, id, text, wake) };
 }
 
-async function writeAsCaller(call: VoiceCall, id: string, text: string, wake: boolean): Promise<void> {
+async function writeAsCaller(
+  call: VoiceCall,
+  id: string,
+  text: string,
+  wake: boolean,
+  flags?: AppliedMessageFlags,
+): Promise<void> {
   try {
-    await write(call, id, text, wake);
+    await write(call, id, text, wake, flags);
   } catch (err) {
     if (err instanceof SessionWriteRefusedError) finish(call, ACCESS_CHANGED);
     throw err;
@@ -130,25 +138,13 @@ async function writeAsCaller(call: VoiceCall, id: string, text: string, wake: bo
   }
 }
 
-function write(call: VoiceCall, id: string, text: string, wake: boolean): Promise<void> {
-  return writeSessionMessage(
-    call.agentGroupId,
-    call.sessionId,
-    {
-      id,
-      kind: 'chat',
-      timestamp: new Date().toISOString(),
-      platformId: call.route.platformId,
-      channelType: call.route.channelType,
-      messagingGroupId: call.route.messagingGroupId,
-      threadId: call.route.threadId,
-      content: JSON.stringify({ text, sender: call.callerName, senderId: call.callerHandle }),
-      trigger: wake ? 1 : 0,
-    },
-    {
-      guard: () =>
-        mayCall(call.callerId, call.agentGroupId) || { ok: false, reason: 'the caller may no longer make voice calls' },
-    },
+function write(call: VoiceCall, id: string, text: string, wake: boolean, flags?: AppliedMessageFlags): Promise<void> {
+  const content = JSON.stringify({ text, sender: call.callerName, senderId: call.callerHandle });
+  return writeCallMessage(
+    call,
+    { id, content, wake, flags },
+    () =>
+      mayCall(call.callerId, call.agentGroupId) || { ok: false, reason: 'the caller may no longer make voice calls' },
   );
 }
 
@@ -164,12 +160,18 @@ function portsFor(call: VoiceCall): CallPorts {
       }),
     feed: (onEvent) =>
       followSessionFeed(
-        { agentGroupId: call.agentGroupId, sessionId: call.sessionId },
+        { agentGroupId: call.agentGroupId, sessionId: call.sessionId, agentName: call.agentName },
         call.route,
         requestIdPrefix(call),
         onEvent,
       ),
     inject: (text, wake) => injectAsCaller(call, text, wake),
+    switchSettings: (flags) =>
+      switchCallSettings(
+        { sessionId: call.sessionId, route: call.route, idPrefix: requestIdPrefix(call) },
+        flags,
+        (id, text, applied) => writeAsCaller(call, id, text, false, applied),
+      ),
     mirror: (text) =>
       void deliverText(call.route, neutralizeMentions(text)).catch((err: unknown) =>
         log.warn('Voice call: thread post failed', { callId: call.id.slice(0, 8), err }),
@@ -259,7 +261,7 @@ export async function mintVoiceCall(input: { sessionId: string; agentGroupId: st
   try {
     await deliverText(
       dmRoute(dm),
-      `📞 Tap to call ${call.agentName}: ${voiceCallUrl(id)}\nIt works once and expires at ${formatLocalTime(new Date(call.expiresAt).toISOString(), TIMEZONE)}. Anyone with this link can speak as you, so don't forward it.`,
+      `${CALL_NOTICE_MARK} Tap to call ${call.agentName}: ${voiceCallUrl(id)}\nIt works once and expires at ${formatLocalTime(new Date(call.expiresAt).toISOString(), TIMEZONE)}. Anyone with this link can speak as you, so don't forward it.`,
     );
   } catch (err) {
     finish(call, 'The call link could not be sent.');
@@ -284,7 +286,12 @@ export async function answerVoiceCall(call: VoiceCall, offer: string): Promise<{
   );
   call.timer.unref();
   const bridge = new VoiceCallBridge(
-    { agentName: call.agentName, callerName: call.callerName, platform: platformName(call.route.channelType) },
+    {
+      agentName: call.agentName,
+      callerName: call.callerName,
+      platform: platformName(call.route.channelType),
+      callId: call.id.slice(0, 8),
+    },
     portsFor(call),
   );
   call.bridge = bridge;

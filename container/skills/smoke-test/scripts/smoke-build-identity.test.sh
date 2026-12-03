@@ -119,7 +119,7 @@ OUT="$(bash "$SCRIPT" "$FRONTEND" "$BACKEND" 2>&1)" && RC=0 || RC=$?
 [ "$RC" -eq 1 ] || { echo "expected exit 1 for unextractable bundle, got $RC" >&2; exit 1; }
 jq -e '.ok == false and .bundleUrl == null and (.reason | test("could not extract"))' <<<"$OUT" >/dev/null
 
-# --- 5. pr1142 case: frontend build identity is correct, backend is dead ---
+# --- 5. frontend build identity is correct, backend is dead ---
 reset_stubs
 export STUB_HEALTHZ_CODE=503
 OUT="$(bash "$SCRIPT" "$FRONTEND" "$BACKEND" 2>&1)" && RC=0 || RC=$?

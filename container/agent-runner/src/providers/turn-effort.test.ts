@@ -55,10 +55,11 @@ describe('attachTurnEffort', () => {
   });
 
   it('leaves every row of a multi-model turn NULL when the active model is unknown', () => {
-    const out = attachTurnEffort(
-      [{ model: 'a' }, { model: 'b' }],
-      { model: null, effective: 'high', requested: 'high' },
-    ) as TurnUsageInfo[];
+    const out = attachTurnEffort([{ model: 'a' }, { model: 'b' }], {
+      model: null,
+      effective: 'high',
+      requested: 'high',
+    }) as TurnUsageInfo[];
     expect(out.every((u) => u.effort === null && u.effortRequested === null)).toBe(true);
   });
 
@@ -70,5 +71,31 @@ describe('attachTurnEffort', () => {
 
   it('passes an absent usage report through as undefined', () => {
     expect(attachTurnEffort(undefined, { model: 'm', effective: 'high', requested: 'high' })).toBeUndefined();
+  });
+
+  it('matches multi-entry turns through normalizeModel without altering the reported model string', () => {
+    const strip1m = (m: string) => m.replace(/\[1m\]$/i, '').toLowerCase();
+    const out = attachTurnEffort(
+      [
+        { model: 'claude-opus-5-5', inputTokens: 100 },
+        { model: 'claude-haiku-4-5-20251001', inputTokens: 20 },
+      ],
+      { model: 'claude-opus-5-5[1m]', normalizeModel: strip1m, effective: 'xhigh', requested: 'xhigh' },
+    ) as TurnUsageInfo[];
+
+    expect(out).toEqual([
+      { model: 'claude-opus-5-5', inputTokens: 100, effort: 'xhigh', effortRequested: 'xhigh' },
+      { model: 'claude-haiku-4-5-20251001', inputTokens: 20, effort: null, effortRequested: null },
+    ]);
+  });
+
+  it('never matches when normalizeModel produces an empty string', () => {
+    const out = attachTurnEffort([{ model: '[1m]' }, { model: 'claude-opus-5-5' }], {
+      model: '[1m]',
+      normalizeModel: (m) => m.replace(/\[1m\]$/i, ''),
+      effective: 'high',
+      requested: 'high',
+    }) as TurnUsageInfo[];
+    expect(out.every((u) => u.effort === null && u.effortRequested === null)).toBe(true);
   });
 });

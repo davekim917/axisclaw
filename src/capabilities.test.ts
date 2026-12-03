@@ -267,8 +267,8 @@ describe('buildSessionServicesSnapshot', () => {
       ]) {
         expect(slack?.useFor).toContain(method);
       }
-      expect(slack?.useFor).toContain('p1789080120758779');
-      expect(slack?.useFor).toContain('1789080120.758779');
+      expect(slack?.useFor).toContain('p1700000000100009');
+      expect(slack?.useFor).toContain('1700000000.100009');
       expect(slack?.useFor).not.toMatch(/mcp__slack|user-token MCP|MCP \(if loaded\)/);
       // Posting needs an optional scope; the entry must not promise it unconditionally.
       expect(slack?.useFor).toContain('chat:write');
@@ -309,7 +309,7 @@ describe('buildSessionServicesSnapshot', () => {
 
       expect(kept).toContain('curl https://slack.com/api/<method>');
       expect(kept).toContain('NO auth header');
-      expect(kept).toContain('1789080120.758779');
+      expect(kept).toContain('1700000000.100009');
       expect(kept).toContain('conversations.replies?channel=C0123&ts=');
     });
 
@@ -601,8 +601,12 @@ describe('buildSessionServicesSnapshot', () => {
 
     const looker = (await buildSessionServicesSnapshot(ag.id)).services.find((s) => s.name === 'Looker');
 
-    expect(looker?.summary).toBe('Query explores, run raw SQL, inspect LookML, run saved Looks and dashboards');
+    expect(looker?.summary).toBe(
+      'Query explores and see their SQL, browse models/explores/fields, run and build Looks and dashboards',
+    );
     expect(looker?.useFor).toContain('OneCLI gateway adds a short-lived Looker token');
+    expect(looker?.useFor).toContain('a hidden field can still be queried by its exact name');
+    expect(looker?.useFor).not.toMatch(/get_project|get_connection/);
     expect(JSON.stringify(looker)).not.toMatch(/LOOKER_CLIENT_|client_secret/);
   });
 
@@ -708,17 +712,13 @@ describe('buildSessionServicesSnapshot', () => {
     // blocks used to sit, and marked `retainUnderBudget` because a fleet
     // default is the fleet's baseline, not a group's extra.
     //
-    // The "19 -> 22 services / 8,954 -> 9,773 chars" figure this comment used
-    // to quote is THIS fixture, not a production group. The fixture is
-    // modelled on the widest live group but is not it: that group measured 23
-    // services / 14,307 chars of raw snapshot on 2026-09-17, six services past
-    // the budget. See the roster test below for the live numbers.
+    // The fixture is an invented wide group, not any production group.
     insertWorkgroup('wide-shop', ['Slack-User-Token-WideShop']);
     const ag = group('ag-wide-shop', 'wide-shop');
     await createGroupInWorkgroup(ag, 'wide-shop');
     const OWNER_SAFE_MG = 'mg-owner-dm-wide';
-    // The widest-wired group's real container.json shape, trimmed to what this
-    // file can build: its tool list, its three mcpServers (two
+    // A wide group's container.json shape, trimmed to what this file can
+    // build: a tool list, three mcpServers (two
     // remote-mcp-bridge stdio servers and one http), and owner-safe Slack.
     writeContainerConfig(ag.folder, {
       mcpServers: {
@@ -842,12 +842,10 @@ describe('buildSessionServicesSnapshot', () => {
     }
 
     /**
-     * The widest-wired live group's shape (its `groups/<folder>/container.json`
-     * as of 2026-09-17), widened so EVERY hand-written entry in
-     * `buildSessionServicesSnapshotFrom` is present — Linear, Render,
-     * Cloudflare, Wix and the env-gated `dbt Cloud` (curl) entry are not on
-     * that one group, but a roster budget asserted only against the services
-     * one group happens to hold is a ratchet a newly added service can walk
+     * An invented wide group with nearly every hand-written entry in
+     * `buildSessionServicesSnapshotFrom` present, the env-gated `dbt Cloud`
+     * (curl) entry included. A roster budget asserted only against the
+     * services one group happens to hold is a ratchet a newly added service can walk
      * past. Every service this file can build is in here, so a long hint
      * authored for any of them trips the budget assertion.
      */
@@ -935,14 +933,12 @@ describe('buildSessionServicesSnapshot', () => {
 
     it('drops NOTHING on the widest-wired shape, and fits the roster budget', async () => {
       // The whole point of the change. Before it, the block carried every
-      // service's full `useFor`/`activation` prose: the widest LIVE group
-      // measured 23 services / 14,307 chars against a 10,000-char budget that
-      // evicts from the end, so Fivetran, Profound, SELECT, Hex, Looker and
-      // dbt-mcp were never announced to that agent at all — the exact "I can't
+      // service's full `useFor`/`activation` prose, and a wide group's block
+      // overran the 10,000-char budget that evicts from the end, so its last
+      // services were never announced to that agent at all — the exact "I can't
       // do that about a tool I have" failure the block exists to prevent.
-      // Same group as a roster: 23 services, 3,314 chars, nothing evicted.
-      // This fixture is that shape WIDENED to every hand-written entry, so it
-      // is larger than any one live group.
+      // This fixture carries every hand-written entry, so it is wider than a
+      // real group.
       const ag = await widestGroup();
       const snapshot = await buildSessionServicesSnapshot(ag.id, OWNER_SAFE_MG);
       const notices: ContextNotice[] = [];
@@ -975,8 +971,7 @@ describe('buildSessionServicesSnapshot', () => {
       // always-on text — as one preamble sentence, plus per-service instances
       // on the entries whose specific mistake has actually been made.
       //
-      // Two shapes, taken from the two live groups that hold the relevant
-      // services: one with GitHub + Google Workspace + a Cloudflare MCP + the
+      // Two invented shapes that hold the relevant services: one with GitHub + Google Workspace + a Cloudflare MCP + the
       // Wix CLI, and one with GitHub + Google Workspace + Snowflake + dbt +
       // Render + Linear + AWS.
 
@@ -1053,20 +1048,20 @@ describe('buildSessionServicesSnapshot', () => {
         expect(await renderActivation()).not.toContain('propose_render_change');
 
         fs.mkdirSync(`${dirs.DATA_DIR}/approved-run`, { recursive: true });
-        const target = (agentGroups: string[]) => ({
+        const target = (agentGroups: string[], mode = 'execute', oneOffJobs?: false) => ({
           id: 'initech-render',
           label: 'Initech Render',
           kind: 'render',
-          mode: 'execute',
+          mode,
           agentGroups,
           approvers: ['slack:U0EXAMPLE1'],
           execute: { onecliAgent: 'approved-run-initech-render', adminUserId: 'usr-aaaaaaaaaaaaaaaaaaaa' },
-          resources: { 'srv-aaaaaaaaaaaaaaaaaaaa': { label: 'Initech backend', plaintextEnv: [] } },
+          resources: { 'srv-aaaaaaaaaaaaaaaaaaaa': { label: 'Initech backend', plaintextEnv: [], oneOffJobs } },
         });
-        const write = (agentGroups: string[]) =>
+        const write = (agentGroups: string[], mode?: string, oneOffJobs?: false) =>
           fs.writeFileSync(
             `${dirs.DATA_DIR}/approved-run/targets.json`,
-            JSON.stringify({ targets: [target(agentGroups)] }),
+            JSON.stringify({ targets: [target(agentGroups, mode, oneOffJobs)] }),
           );
 
         write(['ag-someone-else']);
@@ -1079,6 +1074,101 @@ describe('buildSessionServicesSnapshot', () => {
         expect(text).toContain('`RENDER_PG_URL_*`');
         expect(text).toContain('never the owner connection string from Render');
         expect(text).toContain('dashboard steps for a human');
+        expect(text).not.toContain('blocked at the gateway');
+
+        write([ag.id], 'execute', false);
+        expect(await renderActivation()).toContain(
+          "One-off jobs on Initech backend are blocked at the gateway: don't propose them or try the render CLI; tell the operator.",
+        );
+
+        write([ag.id], 'read');
+        const readOnly = await renderActivation();
+        expect(readOnly).toContain(
+          'Initech backend: env reads go through `render_env_read` with target `initech-render`',
+        );
+        expect(readOnly).not.toContain('propose_render_change');
+        expect(readOnly).not.toContain('Production (Initech backend)');
+      });
+
+      it('names each Snowflake approved-run target and the roles it runs as, only for a group the target lists', async () => {
+        const ag = await warehouseShaped();
+        const snowflake = async (id = ag.id) =>
+          (await buildSessionServicesSnapshot(id)).services.find((s) => s.name === 'Snowflake');
+        expect((await snowflake())?.approvedRun).toBeUndefined();
+        expect((await snowflake())?.summary).not.toContain('propose_run');
+
+        fs.mkdirSync(`${dirs.DATA_DIR}/approved-run`, { recursive: true });
+        const write = (agentGroups: string[], allowedRoles: string[]) =>
+          fs.writeFileSync(
+            `${dirs.DATA_DIR}/approved-run/targets.json`,
+            JSON.stringify({
+              targets: [
+                {
+                  id: 'initech-snowflake',
+                  label: 'Initech Snowflake',
+                  kind: 'snowflake',
+                  mode: 'execute',
+                  agentGroups,
+                  approvers: ['slack:U0EXAMPLE1'],
+                  allowedRoles,
+                  defaultRole: 'USERADMIN',
+                  classifier: {
+                    path: '/opt/example/classify.py',
+                    sha256: 'a'.repeat(64),
+                    snowRoot: '/opt/example/snow',
+                  },
+                  execute: {
+                    account: 'example-account',
+                    user: 'APPROVED_RUN_EXAMPLE',
+                    onecliAgent: 'approved-run-example',
+                    warehouse: null,
+                  },
+                },
+              ],
+            }),
+          );
+
+        write(['ag-someone-else'], ['SECURITYADMIN']);
+        expect((await snowflake())?.approvedRun).toBeUndefined();
+
+        write([ag.id], ['SECURITYADMIN', 'SYSADMIN']);
+        const listed = await snowflake();
+        expect(listed?.approvedRun).toEqual([
+          { target: 'initech-snowflake', roles: ['SECURITYADMIN', 'SYSADMIN', 'USERADMIN'] },
+        ]);
+        expect(listed?.retainUnderBudget).toBe(true);
+        expect(listed?.summary).toBe(
+          "No SQL connection; grants/roles/users your role can't do: `propose_run` target `initech-snowflake` runs as SECURITYADMIN/SYSADMIN/USERADMIN after a card",
+        );
+        expect(listed?.useFor).toContain('target `initech-snowflake` runs as SECURITYADMIN, SYSADMIN, USERADMIN');
+        expect(listed?.useFor).toContain(
+          'refused: granting a system role (ACCOUNTADMIN, ORGADMIN, SECURITYADMIN, USERADMIN, SYSADMIN, PUBLIC) or granting anything to one',
+        );
+        expect(listed?.useFor).toContain('Running as one of the listed roles is the normal case');
+        expect(listed?.useFor).toContain('Never name ACCOUNTADMIN or ORGADMIN anywhere in the file');
+        expect(listed?.useFor).toContain('SECURITYADMIN holds MANAGE GRANTS');
+
+        const longRoles = Array.from({ length: 6 }, (_, i) => `EXAMPLE_RELEASE_OWNER_ROLE_${i}`);
+        write([ag.id], longRoles);
+        const crowded = await snowflake();
+        expect(crowded?.summary?.length).toBeLessThanOrEqual(PRE_TURN_BOUNDS.capabilityRosterUseChars);
+        expect(crowded?.summary).toContain('`propose_run` (targets and roles: get_capabilities)');
+        expect(crowded?.approvedRun?.[0]?.roles).toEqual([...longRoles, 'USERADMIN']);
+        expect(crowded?.useFor).not.toContain('MANAGE GRANTS');
+
+        const noTool = group('ag-no-snowflake-tool', 'no-snowflake-tool');
+        await createAgentGroup(noTool);
+        writeContainerConfig(noTool.folder, {
+          mcpServers: {},
+          packages: { apt: [], npm: [] },
+          additionalMounts: [],
+          skills: 'all',
+          tools: [],
+        });
+        write([noTool.id], ['SECURITYADMIN']);
+        expect((await snowflake(noTool.id))?.approvedRun).toEqual([
+          { target: 'initech-snowflake', roles: ['SECURITYADMIN', 'USERADMIN'] },
+        ]);
       });
 
       it.each([

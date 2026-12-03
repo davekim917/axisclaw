@@ -5,6 +5,7 @@
  * fails here.
  */
 import { afterAll, afterEach, beforeAll, describe, expect, it } from 'bun:test';
+import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -14,7 +15,7 @@ import { closeSessionDb, initTestSessionDb } from '../modules/mailbox/testing.js
 import { allowNetwork, allowSubprocess, allowWritesTo } from '../test-hermeticity.js';
 import { ClaudeProvider, IMAGE_CLAUDE_CODE_EXECUTABLE, _setClaudeCodeExecutableForTesting } from './claude.js';
 import { claudeCyclePlan } from '../cli/claude-cycle.js';
-import { getCredentialSlot } from '../modules/mailbox/session-state.js';
+import { getCredentialRefusals } from '../modules/mailbox/session-state.js';
 import type { ProviderEvent } from './types.js';
 
 const SDK = '@anthropic-ai/claude-agent-sdk';
@@ -242,10 +243,10 @@ describe.skipIf(sdkMocked)('provider-claude live path', () => {
     expect(provider.isRetryable(failure)).toBe(true);
     expect((failure as Error).message).toContain('OAuth token revoked');
 
-    expect(provider.rotateApiKey()).toMatchObject({ rotated: true, slot: 'CLAUDE_CODE_OAUTH_TOKEN_2' });
+    expect(provider.rotateApiKey(failure)).toMatchObject({ rotated: true, slot: 'CLAUDE_CODE_OAUTH_TOKEN_2' });
     const result = await runTurn({ prompt: 'ping', model: 'claude-sonnet-5-5' }, provider);
     expect(result.text).toContain('served by the next slot');
-    expect(getCredentialSlot('claude')).toBe('CLAUDE_CODE_OAUTH_TOKEN_2');
+    expect(Object.keys(getCredentialRefusals('claude'))).toEqual([createHash('sha256').update(REVOKED_TOKEN).digest('hex')]);
   }, 60_000);
 
   it('spawns the CLI in a form the claude launcher leaves to the provider', async () => {

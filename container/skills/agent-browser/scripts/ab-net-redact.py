@@ -61,7 +61,11 @@ CRED_KEYS = re.compile(
     r"refresh_token|token|accessToken|access_token|apiKey|api_key|x-api-key|"
     r"authorization|cookie|set-cookie|proxy-authorization|x-auth-token|"
     r"x-access-token|x-refresh-token|x-csrf-token|x-xsrf-token|"
-    r"x-amz-security-token|api-key|id_token|idToken|client_secret|clientSecret)$",
+    r"x-amz-security-token|api-key|id_token|idToken|client_secret|clientSecret|"
+    r"x-goog-api-key|x-goog-iam-authorization-token|x-goog-encryption-key|"
+    r"x-goog-copy-source-encryption-key|x-goog-drive-resource-keys|x-guploader-uploadid|"
+    r"x-goog-upload-url|resourceKey|targetResourceKey|keyString|privateKeyData|"
+    r"debugToken|debug_token)$",
     re.I,
 )
 BODY_KEYS = {"postData", "body", "responseBody", "requestBody", "postDataEntries", "response", "content", "text"}
@@ -76,7 +80,7 @@ QUERY_CRED_PARAMS = (
     "access_token", "id_token", "refresh_token", "token", "api_key", "apikey", "key",
     "client_secret", "password", "secret", "code", "sig", "signature",
     "x-amz-signature", "x-amz-credential", "x-amz-security-token",
-    "x-goog-signature", "x-goog-credential",
+    "x-goog-signature", "x-goog-credential", "$key", "%24key", "keystring", "upload_id", "resourcekey",
 )
 QUERY_PARAM_RE = re.compile(
     r"([?&#](?:" + "|".join(re.escape(p) for p in QUERY_CRED_PARAMS) + r")=)([^&#]+)",

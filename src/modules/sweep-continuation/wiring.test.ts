@@ -51,7 +51,7 @@ describe('the production modules barrel registers the continuation duty source',
 
     const { duties, killFollowUps } = _listSweepRegistrationsForTesting();
     const dutyNames = duties.map((d) => d.name);
-    for (const id of ['S6', 'S7', 'S8', 'S9a', 'S9b'] as const) {
+    for (const id of ['S7', 'S8', 'S9a', 'S9b'] as const) {
       expect(dutyNames, `duty ${id}`).toContain(SWEEP_DUTY_INVENTORY[id]);
     }
     const followUpNames = killFollowUps.map((f) => f.name);

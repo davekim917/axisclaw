@@ -19,6 +19,7 @@
 # poll, no write under the run root); the claimant the gate is called with;
 # and the env-file rules.
 set -uo pipefail
+export PYTHONDONTWRITEBYTECODE=1
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # Overridable so a reviewer can point the same suite at an older revision of
@@ -219,7 +220,7 @@ START="$(/usr/bin/date -u +%s)"
 claim_files "$START"
 in_flight_at "$START"
 BEFORE_PROGRESS="$(progress_at)"
-# 50 minutes of owner turn, the shape of PR #2022's lanes step. No renewer
+# 50 minutes of owner turn, the shape of a long lanes step. No renewer
 # runs — the controller cannot fire during the turn and the owner may not
 # stamp progress itself.
 FAKE_CLOCK_OFFSET=3000

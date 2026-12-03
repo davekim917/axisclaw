@@ -15,7 +15,7 @@ import { withExistingMailboxSession } from '../../session-manager.js';
 import { readSessionInbound } from '../mailbox/index.js';
 import { type TaskRowSnapshot } from '../scheduling/db.js';
 import { countLiveRowsInSessions } from '../scheduling/live-count.js';
-import { purgeIntentBody } from '../../dashboard/api/scheduled-shared.js';
+import { purgeIntentBody } from '../scheduling/scheduled-shared.js';
 import {
   registerSweepDuty,
   registerSweepDutySource,

@@ -177,7 +177,7 @@ world_writes() { # tick
   fi
   [ "$n" -ge 1 ] || return 0
   # NO_CONTRACT: an owner that never writes a completion contract -- a
-  # provider park, a declination (run pr2075).
+  # provider park, a declination.
   [ -z "${NO_CONTRACT:-}" ] || return 0
   if [ ! -e "$R/completion-contract.json" ]; then
     contract
@@ -1185,21 +1185,17 @@ unset variant name t want
 
 if smoke_case 12-barrier-refusal; then
 # --- a barrier refusal must reach the OWNER ------------------------
-# Run acme-pr-pr2055-dacf01328421-20260921T193111Z: the lanes barrier answered
-# `invalid: ["journeys/scope-dispositions.json"]` on the 19:51:35Z fire -- the
-# FIRST lanes fire, before a single lane had run -- and every fire after it. The
-# controller journaled that as an `escalate` decision with the reasons truncated
-# to three, wrote the owner a brief from the STATIC OWNER_BRIEF template that
-# said nothing about it, and woke the owner to run 14 lanes. The owner, the only
-# party that could repair the artifact, discovered the refusal at 20:58Z by
-# running the barrier by hand -- 67 minutes and a collapsed lease later.
+# The lanes barrier can answer `invalid: ["journeys/scope-dispositions.json"]`
+# on the FIRST lanes fire, before a single lane has run. A controller that only
+# journals that and wakes the owner with the STATIC OWNER_BRIEF leaves the one
+# party that can repair the artifact to find the refusal by hand.
 #
 # The barrier's own content rules are smoke-journeys.test.sh's subject; what is
 # regressed here is the CONTROLLER's duty to carry whatever invalid[] it gets
 # back to the owner. The contract below is refused by the real
 # smoke-evidence-barrier.sh for its own content, from the first lanes fire, the
-# same shape as #2055's intake-authored artifact.
-new_case ctl-2047-barrier-refusal-reaches-owner
+# shape of an artifact authored at intake.
+new_case ctl-barrier-refusal-reaches-owner
 contract
 mkdir -p "$R/contact-sheet"
 printf 'png\n' >"$R/contact-sheet/sheet.png"
@@ -1213,55 +1209,53 @@ campaign 3
 jq -e '.invalid == ["../elsewhere/markers/A1.json"] and (.invalidReasons | length) == 1
        and .ready == false and .phase == "lanes"' \
   "$R/controller/barrier-lanes.json" >/dev/null \
-  || fail "#2047: the lanes barrier's answer is not published for the owner: $(cat "$R/controller/barrier-lanes.json" 2>&1)"
+  || fail "barrier-refusal: the lanes barrier's answer is not published for the owner: $(cat "$R/controller/barrier-lanes.json" 2>&1)"
 grep -q 'controller/barrier-lanes.json' "$R/controller/brief-lanes.md" \
-  || fail "#2047: the lanes brief does not point the owner at the barrier's answer"
+  || fail "barrier-refusal: the lanes brief does not point the owner at the barrier's answer"
 grep -q 'THE BARRIER IS ALREADY REFUSING THIS PHASE' "$R/controller/brief-lanes.md" \
-  || fail "#2047: a brief written while the barrier already refuses does not say so"
+  || fail "barrier-refusal: a brief written while the barrier already refuses does not say so"
 # The reasons are complete in the file even though the journal keeps three.
 jq -e '.invalidReasons[0] | test("path-traversal marker path")' "$R/controller/barrier-lanes.json" >/dev/null \
-  || fail "#2047: the published reason is not the barrier's own"
+  || fail "barrier-refusal: the published reason is not the barrier's own"
 
 # ...and it is removed the moment the phase passes, so it can never be read as
 # a live refusal that is over.
-new_case ctl-2047-barrier-report-cleared
+new_case ctl-barrier-report-cleared
 campaign 3
 [ ! -e "$R/controller/barrier-lanes.json" ] \
-  || fail "#2047: a passed lanes barrier left a refusal file behind"
+  || fail "barrier-refusal: a passed lanes barrier left a refusal file behind"
 grep -q 'controller/barrier-lanes.json' "$R/controller/brief-lanes.md" \
-  || fail "#2047: a barrier-backed brief must name the barrier file even when nothing is refused yet"
+  || fail "barrier-refusal: a barrier-backed brief must name the barrier file even when nothing is refused yet"
 grep -q 'CHECK THE BARRIER, DO NOT ASSUME IT' "$R/controller/brief-lanes.md" \
-  || fail "#2047: a barrier that is only waiting for markers must not shout like one refusing content"
+  || fail "barrier-refusal: a barrier that is only waiting for markers must not shout like one refusing content"
 
 fi
 if smoke_case 13-owner-token-reissue; then
 # --- a re-minted owner token must be re-ISSUED to the owner --------
-# Same run. The controller's fires stopped for 40 minutes (19:51:19Z ->
-# 20:31:42Z, wrapper/fires.ndjson) while the gate's coordinator lease is 900 s
-# (smoke-pr-gate.sh:220), so the lease lapsed under a live owner and its eight
-# completed lanes were refused their markers. The next `poll` then did what it
-# is supposed to do on a stale run: it resumed the run id and minted a FRESH
-# owner token (smoke-pr-gate.sh:5475 -> :5510/:5499/:5539). The controller
-# picked the new token up for itself, and stopped there. controller/wake.json --
-# the only file that carries the token to the owner, and the file the intake
-# brief tells it to read -- still named the retired one, and the lanes brief is
-# re-offered only while its `.ack` is ABSENT, which it was not. So the owner the
-# controller itself dispatched could satisfy neither begin_active_run_fence nor
-# `adopt`, the verb that exists for exactly this transition. It correctly
-# refused to work around it and the campaign ended BLOCKED with 4 of 14 markers.
+# When the controller's fires stop for longer than the gate's 900 s coordinator
+# lease, the lease lapses under a live owner and its completed lanes are refused
+# their markers. The next `poll` then does what it is supposed to do on a stale
+# run: it resumes the run id and mints a FRESH owner token. A controller that
+# only picks the new token up for itself leaves controller/wake.json -- the only
+# file that carries the token to the owner, and the file the intake brief tells
+# it to read -- naming the retired one, and the lanes brief is re-offered only
+# while its `.ack` is ABSENT, which it is not. The owner the controller itself
+# dispatched could then satisfy neither begin_active_run_fence nor `adopt`, the
+# verb that exists for exactly this transition, and an owner that correctly
+# refuses to work around it ends the campaign BLOCKED.
 #
 # Neither the re-mint nor adopt's fence is the defect: the missing step is the
 # controller re-issuing the token it just received to the owner it dispatched.
-new_case ctl-2046-owner-token-reissued
+new_case ctl-remint-owner-token-reissued
 campaign 2   # contract + critic in, the lanes step enqueued under $TOKEN
 # The simulated owner acks at the START of a tick, so the brief written by the
-# last fire is acked here -- the same state the real run was in at 20:31Z.
+# last fire is acked here -- the state a run is in when its lease lapses.
 for b in "$R"/controller/brief-*.md; do [ -e "${b%.md}.ack" ] || : >"${b%.md}.ack"; done
 jq -e --arg t "$TOKEN" '.coordinatorOwnerToken == $t' "$R/controller/wake.json" >/dev/null \
-  || fail "#2046: precondition -- the run tree should hold the original token"
+  || fail "token-remint: precondition -- the run tree should hold the original token"
 STEP_BEFORE="$(jq -sr '[.[] | select(.kind=="owner" and .state=="enqueued")] | last | .slot' "$C/out/journal.ndjson")"
-[ -n "$STEP_BEFORE" ] && [ "$STEP_BEFORE" != null ] || fail "#2046: precondition -- no owner step is in flight"
-[ -e "$R/controller/brief-$STEP_BEFORE.ack" ] || fail "#2046: precondition -- the owner never acked $STEP_BEFORE"
+[ -n "$STEP_BEFORE" ] && [ "$STEP_BEFORE" != null ] || fail "token-remint: precondition -- no owner step is in flight"
+[ -e "$R/controller/brief-$STEP_BEFORE.ack" ] || fail "token-remint: precondition -- the owner never acked $STEP_BEFORE"
 
 REMINT=owner-ctl-remint-2222
 claim "" controller "$REMINT"
@@ -1270,31 +1264,31 @@ inputs_from_fakes
 step_ok "$(tick_time 3)" --poll-json "$C/wake-remint.json"
 
 jq -e --arg t "$REMINT" '.coordinatorOwnerToken == $t' "$R/controller/wake.json" >/dev/null \
-  || fail "#2046: the re-minted token was never issued to the owner (wake.json still names the retired one)"
+  || fail "token-remint: the re-minted token was never issued to the owner (wake.json still names the retired one)"
 grep -q 'YOUR OWNER TOKEN CHANGED' "$R/controller/brief-$STEP_BEFORE.md" \
-  || fail "#2046: the re-offered brief does not tell the owner its token changed"
+  || fail "token-remint: the re-offered brief does not tell the owner its token changed"
 grep -q 'smoke-run-scaffold.sh adopt' "$R/controller/brief-$STEP_BEFORE.md" \
-  || fail "#2046: the re-offered brief does not name the one legitimate recovery, adopt"
+  || fail "token-remint: the re-offered brief does not name the one legitimate recovery, adopt"
 grep -q 'Do NOT copy a token out of gate state' "$R/controller/brief-$STEP_BEFORE.md" \
-  || fail "#2046: the brief does not rule out the impersonation route the run's own recovery record refused"
+  || fail "token-remint: the brief does not rule out the impersonation route the run's own recovery record refused"
 jq -se --arg s "$STEP_BEFORE" '[.[] | select(.kind=="owner" and .slot==$s and .state=="intent"
        and (.detail.tokenReissued == true))] | length == 1' "$C/out/journal.ndjson" >/dev/null \
-  || fail "#2046: the in-flight owner step was not re-offered for adoption"
+  || fail "token-remint: the in-flight owner step was not re-offered for adoption"
 jq -se '[.[] | select(.kind=="send" and (.slot | startswith("alarm:token-reissued:")))] | length > 0' \
   "$C/out/journal.ndjson" >/dev/null \
-  || fail "#2046: a mid-run owner-token re-mint is not alarmed"
+  || fail "token-remint: a mid-run owner-token re-mint is not alarmed"
 # The owner is woken again -- a brief nobody is told to re-read is not an issue.
 [ "$(jq -r '.ownerWake.step // ""' <<<"$STEP_OUT")" = "$STEP_BEFORE" ] \
-  || fail "#2046: the owner was not re-woken for the step it must adopt into: $STEP_OUT"
+  || fail "token-remint: the owner was not re-woken for the step it must adopt into: $STEP_OUT"
 
 # Re-running the same fire hands the token over exactly once.
 BEFORE_LINES="$(wc -l <"$C/out/journal.ndjson")"
 step_ok "$(tick_time 3)" --poll-json "$C/wake-remint.json"
 jq -se --arg s "$STEP_BEFORE" '[.[] | select(.kind=="owner" and .slot==$s and .state=="intent"
        and (.detail.tokenReissued == true))] | length == 1' "$C/out/journal.ndjson" >/dev/null \
-  || fail "#2046: the retry of the same fire re-offered the step a second time ($BEFORE_LINES lines before)"
+  || fail "token-remint: the retry of the same fire re-offered the step a second time ($BEFORE_LINES lines before)"
 # A step that is over is never re-offered: nothing is in flight to adopt into.
-new_case ctl-2046-no-reissue-without-a-step-in-flight
+new_case ctl-remint-no-reissue-without-a-step-in-flight
 campaign 6
 REMINT=owner-ctl-remint-3333
 claim "" controller "$REMINT"
@@ -1303,7 +1297,7 @@ inputs_from_fakes
 step_ok "$(tick_time 7)" --poll-json "$C/wake-remint.json"
 jq -se '[.[] | select(.kind=="owner" and .state=="intent" and (.detail.tokenReissued == true))] | length == 0' \
   "$C/out/journal.ndjson" >/dev/null \
-  || fail "#2046: a finished run re-offered an owner step it has no use for"
+  || fail "token-remint: a finished run re-offered an owner step it has no use for"
 
 
 fi
@@ -1321,7 +1315,7 @@ if smoke_case 14-synthesis-barrier; then
 # candidate check on PHASE = synthesis) and so cannot be confused with a lanes
 # refusal.
 export SMOKE_VISUAL_DISPOSITIONS=1
-new_case ctl-2047b-synthesis-barrier-wakes-owner
+new_case ctl-refusalb-synthesis-barrier-wakes-owner
 # Broken BEFORE the run first reaches synthesis, so what is under test is the
 # arrival at a refusing barrier, not a later fire finding an already-briefed
 # step. campaign 4 stops at await_challenger; world 5 lands the challenger's
@@ -1336,18 +1330,18 @@ step_ok "$(tick_time 5)"
 jq -e '.phase == "synthesis" and .ready == false
        and (.invalid | index("contact-sheet/manifest.json") != null)' \
   "$R/controller/barrier-synthesis.json" >/dev/null \
-  || fail "#2047(synthesis): the barrier's answer is not published: $(cat "$R/controller/barrier-synthesis.json" 2>&1)"
+  || fail "barrier-refusal(synthesis): the barrier's answer is not published: $(cat "$R/controller/barrier-synthesis.json" 2>&1)"
 [ -e "$R/controller/brief-synthesis.md" ] \
-  || fail "#2047(synthesis): a refusing synthesis barrier wrote no brief -- nobody is told and nobody is invoked"
+  || fail "barrier-refusal(synthesis): a refusing synthesis barrier wrote no brief -- nobody is told and nobody is invoked"
 grep -q 'controller/barrier-synthesis.json' "$R/controller/brief-synthesis.md" \
-  || fail "#2047(synthesis): the brief does not point the owner at the barrier's answer"
+  || fail "barrier-refusal(synthesis): the brief does not point the owner at the barrier's answer"
 grep -q 'THE BARRIER IS ALREADY REFUSING THIS PHASE' "$R/controller/brief-synthesis.md" \
-  || fail "#2047(synthesis): the brief does not say the barrier is refusing content"
+  || fail "barrier-refusal(synthesis): the brief does not say the barrier is refusing content"
 jq -se '[.[] | select(.kind=="owner" and .slot=="synthesis" and .state=="enqueued"
         and .detail.outcome=="brief_written")] | length == 1' "$C/out/journal.ndjson" >/dev/null \
-  || fail "#2047(synthesis): no owner:synthesis obligation, so the overdue-BLOCKED net can never fire either"
+  || fail "barrier-refusal(synthesis): no owner:synthesis obligation, so the overdue-BLOCKED net can never fire either"
 [ "$(jq -r '.ownerWake.step // ""' <<<"$STEP_OUT")" = synthesis ] \
-  || fail "#2047(synthesis): the owner was not woken for the step only it can repair: $STEP_OUT"
+  || fail "barrier-refusal(synthesis): the owner was not woken for the step only it can repair: $STEP_OUT"
 unset SMOKE_VISUAL_DISPOSITIONS
 
 fi
@@ -1361,7 +1355,7 @@ if smoke_case 15-reissue-survives-crash; then
 # at the real seam (crash_point "after-reclaim-record"), and the fire that
 # follows carries NO poll wake, which is what the gate actually gives once it
 # has latched one.
-new_case ctl-2046b-reissue-survives-a-crash-at-the-claim-record
+new_case ctl-remintb-reissue-survives-a-crash-at-the-claim-record
 campaign 2
 for b in "$R"/controller/brief-*.md; do [ -e "${b%.md}.ack" ] || : >"${b%.md}.ack"; done
 REMINT=owner-ctl-remint-crash-4444
@@ -1369,29 +1363,29 @@ claim "" controller "$REMINT"
 jq -c --arg t "$REMINT" '.data.coordinatorOwnerToken = $t' "$C/wake.json" >"$C/wake-remint.json"
 inputs_from_fakes
 SMOKE_CONTROLLER_CRASH_AT=after-reclaim-record:run:claim step "$(tick_time 3)" --poll-json "$C/wake-remint.json"
-[ "$STEP_RC" = 137 ] || fail "#2046(crash): the fire was not killed at the claim-record window (rc=$STEP_RC)"
+[ "$STEP_RC" = 137 ] || fail "token-remint(crash): the fire was not killed at the claim-record window (rc=$STEP_RC)"
 jq -se --arg t "$REMINT" '[.[] | select(.kind=="run" and .slot=="claim")] | last | .detail.ownerToken == $t' \
   "$C/out/journal.ndjson" >/dev/null \
-  || fail "#2046(crash): precondition -- the claim record did not land before the kill"
+  || fail "token-remint(crash): precondition -- the claim record did not land before the kill"
 jq -e --arg t "$REMINT" '.coordinatorOwnerToken != $t' "$R/controller/wake.json" >/dev/null \
-  || fail "#2046(crash): precondition -- the re-issue must not have completed before the kill"
+  || fail "token-remint(crash): precondition -- the re-issue must not have completed before the kill"
 
 # The next fire has no wake at all. Recovery must come from durable state.
 inputs_from_fakes
 step_ok "$(tick_time 4)"
 jq -e --arg t "$REMINT" '.coordinatorOwnerToken == $t' "$R/controller/wake.json" >/dev/null \
-  || fail "#2046(crash): a kill at the claim record stranded the re-issue -- wake.json still names the retired token"
+  || fail "token-remint(crash): a kill at the claim record stranded the re-issue -- wake.json still names the retired token"
 grep -q 'YOUR OWNER TOKEN CHANGED' "$R/controller/brief-lanes.md" \
-  || fail "#2046(crash): the recovered fire did not re-offer the step for adoption"
+  || fail "token-remint(crash): the recovered fire did not re-offer the step for adoption"
 jq -se '[.[] | select(.kind=="owner" and .state=="intent" and (.detail.tokenReissued == true))] | length == 1' \
   "$C/out/journal.ndjson" >/dev/null \
-  || fail "#2046(crash): the re-offer was not journalled exactly once"
+  || fail "token-remint(crash): the re-offer was not journalled exactly once"
 # Idempotent: a further fire with nothing changed re-offers nothing.
 inputs_from_fakes
 step_ok "$(tick_time 5)"
 jq -se '[.[] | select(.kind=="owner" and .state=="intent" and (.detail.tokenReissued == true))] | length == 1' \
   "$C/out/journal.ndjson" >/dev/null \
-  || fail "#2046(crash): a later fire re-offered the step again after the transition completed"
+  || fail "token-remint(crash): a later fire re-offered the step again after the transition completed"
 
 fi
 if smoke_case 16-ack-outlives-brief; then
@@ -1399,23 +1393,23 @@ if smoke_case 16-ack-outlives-brief; then
 # owner_step re-offers a wake only while `brief-<step>.ack` is ABSENT, so a
 # brief rewritten under a new token inherited the previous brief's ack and was
 # read as already taken -- the second half of the same wedge.
-new_case ctl-2046c-ack-does-not-outlive-its-brief
+new_case ctl-remintc-ack-does-not-outlive-its-brief
 campaign 2
 for b in "$R"/controller/brief-*.md; do [ -e "${b%.md}.ack" ] || : >"${b%.md}.ack"; done
-[ -e "$R/controller/brief-lanes.ack" ] || fail "#2046(ack): precondition -- the owner never acked the lanes brief"
+[ -e "$R/controller/brief-lanes.ack" ] || fail "token-remint(ack): precondition -- the owner never acked the lanes brief"
 REMINT=owner-ctl-remint-ack-5555
 claim "" controller "$REMINT"
 jq -c --arg t "$REMINT" '.data.coordinatorOwnerToken = $t' "$C/wake.json" >"$C/wake-remint.json"
 inputs_from_fakes
 step_ok "$(tick_time 3)" --poll-json "$C/wake-remint.json"
 [ ! -e "$R/controller/brief-lanes.ack" ] \
-  || fail "#2046(ack): the superseded brief's ack survived the re-offer, so the new brief reads as already taken"
+  || fail "token-remint(ack): the superseded brief's ack survived the re-offer, so the new brief reads as already taken"
 # ...and because it is gone, an owner that does not come back is re-offered
 # rather than assumed to hold the step.
 inputs_from_fakes
 step_ok "$(tick_time 4)"
 [ "$(jq -r '.ownerWake.step // ""' <<<"$STEP_OUT")" = lanes ] \
-  || fail "#2046(ack): an un-acked re-offered brief was not re-offered: $STEP_OUT"
+  || fail "token-remint(ack): an un-acked re-offered brief was not re-offered: $STEP_OUT"
 
 fi
 if smoke_case 17-router-cites; then
@@ -1449,20 +1443,20 @@ fi
 if smoke_case 18-refusal-after-ack; then
 # --- round 3, finding 1: a refusal that appears AFTER the ack re-offers ------
 # Round 1 covered first arrival -- already refusing when the brief was written.
-# The likelier order, and the one run pr2055 actually took, is the reverse: the
+# The likelier order, and the one a run takes, is the reverse: the
 # brief is issued while the barrier is merely waiting for markers, the owner
 # acks it, and THEN the owner writes evidence the barrier rejects. owner_step
 # re-offers only while the ack is absent, so the next fire published the new
 # refusal and returned ownerWake:null -- the diagnosis on disk and nobody told
 # to read it. Driven as the real sequence, not a synthetic state.
-new_case ctl-2047c-refusal-after-ack-reoffers
+new_case ctl-refusalc-refusal-after-ack-reoffers
 # The brief is issued while the barrier is only WAITING for markers, and the
 # owner acks it. Nothing is refused yet.
 campaign 2
 for b in "$R"/controller/brief-*.md; do [ -e "${b%.md}.ack" ] || : >"${b%.md}.ack"; done
-[ -e "$R/controller/brief-lanes.ack" ] || fail "#2047(after-ack): precondition -- the lanes brief was never acked"
+[ -e "$R/controller/brief-lanes.ack" ] || fail "barrier-refusal(after-ack): precondition -- the lanes brief was never acked"
 jq -e '(.invalid | length) == 0 and (.missing | length) > 0' "$R/controller/barrier-lanes.json" >/dev/null \
-  || fail "#2047(after-ack): precondition -- the barrier was already refusing content before the ack: $(cat "$R/controller/barrier-lanes.json" 2>&1)"
+  || fail "barrier-refusal(after-ack): precondition -- the barrier was already refusing content before the ack: $(cat "$R/controller/barrier-lanes.json" 2>&1)"
 BRIEF_BEFORE="$(cat "$R/controller/brief-lanes.md")"
 
 # NOW the owner, mid-step, writes a marker the REAL barrier rejects.
@@ -1473,18 +1467,18 @@ inputs_from_fakes
 step_ok "$(tick_time 3)"
 
 jq -e '(.invalid | index("markers/A1.json") != null)' "$R/controller/barrier-lanes.json" >/dev/null \
-  || fail "#2047(after-ack): precondition -- the barrier does not reject the evidence: $(cat "$R/controller/barrier-lanes.json")"
+  || fail "barrier-refusal(after-ack): precondition -- the barrier does not reject the evidence: $(cat "$R/controller/barrier-lanes.json")"
 [ "$(jq -r '.ownerWake.step // ""' <<<"$STEP_OUT")" = lanes ] \
-  || fail "#2047(after-ack): a refusal that appeared after the ack woke nobody: $STEP_OUT"
+  || fail "barrier-refusal(after-ack): a refusal that appeared after the ack woke nobody: $STEP_OUT"
 [ ! -e "$R/controller/brief-lanes.ack" ] \
-  || fail "#2047(after-ack): the re-offered brief kept the ack of the brief it superseded"
+  || fail "barrier-refusal(after-ack): the re-offered brief kept the ack of the brief it superseded"
 grep -q 'THE BARRIER IS ALREADY REFUSING THIS PHASE' "$R/controller/brief-lanes.md" \
-  || fail "#2047(after-ack): the re-offered brief does not say the barrier is refusing content"
+  || fail "barrier-refusal(after-ack): the re-offered brief does not say the barrier is refusing content"
 [ "$BRIEF_BEFORE" != "$(cat "$R/controller/brief-lanes.md")" ] \
-  || fail "#2047(after-ack): the brief was not rewritten against the new refusal"
+  || fail "barrier-refusal(after-ack): the brief was not rewritten against the new refusal"
 jq -se '[.[] | select(.kind=="owner" and .slot=="lanes" and .state=="intent"
         and (.detail.refusalChanged == true))] | length == 1' "$C/out/journal.ndjson" >/dev/null \
-  || fail "#2047(after-ack): the re-offer was not journalled exactly once"
+  || fail "barrier-refusal(after-ack): the re-offer was not journalled exactly once"
 
 # The trigger is the REFUSAL, not the published answer. An unchanged refusal
 # says nothing new...
@@ -1493,7 +1487,7 @@ inputs_from_fakes
 step_ok "$(tick_time 4)"
 jq -se '[.[] | select(.kind=="owner" and .slot=="lanes" and .state=="intent"
         and (.detail.refusalChanged == true))] | length == 1' "$C/out/journal.ndjson" >/dev/null \
-  || fail "#2047(after-ack): an unchanged refusal re-offered the step again"
+  || fail "barrier-refusal(after-ack): an unchanged refusal re-offered the step again"
 
 # ...and a refusal that CLEARS says nothing either, even though missing[] moved
 # -- the owner banking its own markers must never wake it.
@@ -1502,10 +1496,10 @@ for b in "$R"/controller/brief-*.md; do [ -e "${b%.md}.ack" ] || : >"${b%.md}.ac
 inputs_from_fakes
 step_ok "$(tick_time 5)"
 jq -e '(.invalid | length) == 0 and (.missing | length) > 0' "$R/controller/barrier-lanes.json" >/dev/null \
-  || fail "#2047(after-ack): precondition -- the repair did not clear the refusal"
+  || fail "barrier-refusal(after-ack): precondition -- the repair did not clear the refusal"
 jq -se '[.[] | select(.kind=="owner" and .slot=="lanes" and .state=="intent"
         and (.detail.refusalChanged == true))] | length == 1' "$C/out/journal.ndjson" >/dev/null \
-  || fail "#2047(after-ack): a cleared refusal, or the owner's own progress, re-offered the step"
+  || fail "barrier-refusal(after-ack): a cleared refusal, or the owner's own progress, re-offered the step"
 
 fi
 if smoke_case 19-backfill; then
@@ -1515,13 +1509,13 @@ if smoke_case 19-backfill; then
 # token the owner is holding. Backfilling the gate's current token would make
 # every later fire see equality and skip the reissue permanently: the owner
 # fenced out with no path back, which is the wedge this PR exists to end.
-new_case ctl-2046d-backfill-reads-the-run-tree
+new_case ctl-remintd-backfill-reads-the-run-tree
 campaign 2
 for b in "$R"/controller/brief-*.md; do [ -e "${b%.md}.ack" ] || : >"${b%.md}.ack"; done
 # Exactly what a pre-upgrade journal looks like: the step in flight, no
 # briefedToken anywhere on it. wake.json keeps the token the owner was issued.
 jq -e '.coordinatorOwnerToken != null' "$R/controller/wake.json" >/dev/null \
-  || fail "#2046(backfill): precondition -- the run tree carries no issued token"
+  || fail "token-remint(backfill): precondition -- the run tree carries no issued token"
 
 # Exactly the state origin/main leaves behind: its poll-reclaim branch recorded
 # the NEW token on the claim and did nothing else, so the journal has moved on,
@@ -1555,16 +1549,16 @@ inputs_from_fakes
 step_ok "$(tick_time 3)"
 
 jq -e --arg t "$REMINT" '.coordinatorOwnerToken == $t' "$R/controller/wake.json" >/dev/null \
-  || fail "#2046(backfill): the run tree's retired token was backfilled away instead of recognised as a re-mint"
+  || fail "token-remint(backfill): the run tree's retired token was backfilled away instead of recognised as a re-mint"
 grep -q 'YOUR OWNER TOKEN CHANGED' "$R/controller/brief-lanes.md" \
-  || fail "#2046(backfill): the owner was not told its token changed"
+  || fail "token-remint(backfill): the owner was not told its token changed"
 jq -se '[.[] | select(.type=="wake_owner" and .evidence=="run-tree")] | length >= 1' \
   "$C/out/$RUN/decisions.ndjson" >/dev/null \
-  || fail "#2046(backfill): the re-offer does not record that the run tree was the evidence"
+  || fail "token-remint(backfill): the re-offer does not record that the run tree was the evidence"
 
 # ...and a pre-upgrade step whose run tree AGREES with the gate is backfilled
 # silently: absence of a journal field is not, on its own, a re-mint.
-new_case ctl-2046e-backfill-agreeing-run-tree-is-silent
+new_case ctl-reminte-backfill-agreeing-run-tree-is-silent
 campaign 2
 for b in "$R"/controller/brief-*.md; do [ -e "${b%.md}.ack" ] || : >"${b%.md}.ack"; done
 python3 - "$C/out/journal.ndjson" <<'PY'
@@ -1583,49 +1577,49 @@ BRIEF_BEFORE="$(cat "$R/controller/brief-lanes.md")"
 inputs_from_fakes
 step_ok "$(tick_time 3)"
 grep -q 'YOUR OWNER TOKEN CHANGED' "$R/controller/brief-lanes.md" \
-  && fail "#2046(backfill): a run tree that agrees with the gate was reported as a re-mint"
+  && fail "token-remint(backfill): a run tree that agrees with the gate was reported as a re-mint"
 [ "$BRIEF_BEFORE" = "$(cat "$R/controller/brief-lanes.md")" ] \
-  || fail "#2046(backfill): an agreeing run tree rewrote the brief"
+  || fail "token-remint(backfill): an agreeing run tree rewrote the brief"
 jq -se '[.[] | select(.kind=="owner" and .slot=="lanes" and .detail.briefedToken != null)] | length >= 1' \
   "$C/out/journal.ndjson" >/dev/null \
-  || fail "#2046(backfill): an agreeing run tree was not backfilled, so it is re-read every fire"
+  || fail "token-remint(backfill): an agreeing run tree was not backfilled, so it is re-read every fire"
 
 fi
 if smoke_case 20-pair-identity; then
 # --- a clean GO synthesis with no pair identity is caught at lanes --
-# Run pr2088's real shape: the owner never runs smoke-pair-identity.sh (neither
+# The shape: the owner never runs smoke-pair-identity.sh (neither
 # identity.json nor identity-checks.ndjson), every lane passes, the challenger
 # clears and the owner synthesises GO. The controller's only enforcement point
 # was validate_synthesis's GO branch, so the campaign was spent and published
 # BLOCKED on "pair identity not ok (last check: none)" alone, over a clean GO.
 # Driven through the real barrier, with the owner acking every brief exactly as
 # the router does -- so the only way it hears about this is a re-offer.
-new_case ctl-2092-go-without-pair-identity
+new_case ctl-go-without-pair-identity
 PAIR_REQUIRED=1 NO_IDENTITY=1 campaign 8
 [ -e "$R/synthesis.json" ] && jq -e '.verdict == "GO"' "$R/synthesis.json" >/dev/null \
-  || fail "#2092: precondition -- the owner never reached a GO synthesis"
+  || fail "pair-identity: precondition -- the owner never reached a GO synthesis"
 [ ! -e "$R/coordinator/identity.json" ] && [ ! -e "$R/coordinator/identity-checks.ndjson" ] \
-  || fail "#2092: precondition -- this owner was supposed never to run pair identity"
+  || fail "pair-identity: precondition -- this owner was supposed never to run pair identity"
 # Not spent: no terminal gate verb, no verdict post, no PR comment.
 [ "$(jq -s '[.[] | select(.tool=="gate" and (.op=="finish" or .op=="challenger-timeout"))] | length' "$FAKE_LOG")" = 0 ] \
-  || fail "#2092: the campaign was finished with no pair identity: $(finish_verdict) $(jr '[.[] | select(.kind=="verdict")] | last')"
+  || fail "pair-identity: the campaign was finished with no pair identity: $(finish_verdict) $(jr '[.[] | select(.kind=="verdict")] | last')"
 jr '[.[] | select(.kind=="send" and .slot=="verdict")] | length == 0' | grep -qx true \
-  || fail "#2092: a verdict was posted for a run with no pair identity"
+  || fail "pair-identity: a verdict was posted for a run with no pair identity"
 # Held at lanes, with the refusal published where the owner reads it.
 jq -e '.invalid == ["coordinator/identity.json"]
     and (.invalidReasons[0] | contains("never frozen") and contains("smoke-pair-identity.sh start"))' \
   "$R/controller/barrier-lanes.json" >/dev/null \
-  || fail "#2092: the lanes barrier report does not name the unfrozen pair: $(cat "$R/controller/barrier-lanes.json" 2>&1)"
+  || fail "pair-identity: the lanes barrier report does not name the unfrozen pair: $(cat "$R/controller/barrier-lanes.json" 2>&1)"
 # Told, and told again the moment the lanes finished without it: every brief
 # was acked, so only a re-offer on the changed refusal could reach the owner.
 jq -se '[.[] | select(.kind=="owner" and .slot=="lanes" and .state=="intent" and .detail.refusalChanged == true)]
         | length >= 1' "$C/out/journal.ndjson" >/dev/null \
-  || fail "#2092: the finished-without-identity refusal never re-offered the acknowledged lanes step"
+  || fail "pair-identity: the finished-without-identity refusal never re-offered the acknowledged lanes step"
 grep -q 'THE BARRIER IS ALREADY REFUSING THIS PHASE' "$R/controller/brief-lanes.md" \
-  || fail "#2092: the re-offered lanes brief does not lead with the refusal"
+  || fail "pair-identity: the re-offered lanes brief does not lead with the refusal"
 grep -Fq "PAIR IDENTITY: NOT FROZEN" "$R/controller/brief-lanes.md" \
   && grep -Fq "$C/bin/gate.sh check $PR" "$R/controller/brief-lanes.md" \
-  || fail "#2092: the lanes brief does not give this run's start command and where the preview ids come from"
+  || fail "pair-identity: the lanes brief does not give this run's start command and where the preview ids come from"
 # A LATE freeze must not launder that evidence (#1039 review). The owner, told
 # at last, runs the REAL `start` now -- after both lanes wrote markers -- and
 # one ok `check`. On the first cut of this fix that cleared the barrier and the
@@ -1636,35 +1630,35 @@ printf '[{"deploy":{"id":"dep-prfe00000001","status":"live","commit":{"id":"%s"}
 printf '[{"deploy":{"id":"dep-prbe00000001","status":"live","commit":{"id":"%s"}}}]' "$SHA" >"$PAIRFX/be.json"
 pair() { SMOKE_PAIR_FIXTURE_DIR="$PAIRFX" SMOKE_GATE_FRONTEND_SERVICE=srv-prfe00000001 \
   SMOKE_GATE_BACKEND_SERVICE=srv-prbe00000001 bash "$SCRIPT_DIR/smoke-pair-identity.sh" "$@"; }
-pair start "$R" >/dev/null 2>"$C/pair.err" || fail "#2092(late): the late start was refused: $(cat "$C/pair.err")"
+pair start "$R" >/dev/null 2>"$C/pair.err" || fail "pair-identity(late): the late start was refused: $(cat "$C/pair.err")"
 pair check "$R" lanes-after-late-start >/dev/null 2>&1 \
-  || fail "#2092(late): precondition -- the check after the late start was not ok"
+  || fail "pair-identity(late): precondition -- the check after the late start was not ok"
 for n in 9 10 11 12; do
   world "$n"; inputs_from_fakes; step_ok "$(tick_time "$n")"
 done
 [ "$(jq -s '[.[] | select(.tool=="gate" and (.op=="finish" or .op=="challenger-timeout"))] | length' "$FAKE_LOG")" = 0 ] \
-  || fail "#2092(late): a late freeze plus one ok check laundered the pre-freeze lanes into a verdict: $(finish_verdict)"
+  || fail "pair-identity(late): a late freeze plus one ok check laundered the pre-freeze lanes into a verdict: $(finish_verdict)"
 jq -e '(.invalid | sort) == ["markers/A1.json","markers/B1.json"]
     and all(.invalidReasons[]; contains("frozen LATE") and contains("redispatch"))' \
   "$R/controller/barrier-lanes.json" >/dev/null \
-  || fail "#2092(late): the lanes refusal does not name both pre-freeze lanes for redispatch: $(cat "$R/controller/barrier-lanes.json" 2>&1)"
+  || fail "pair-identity(late): the lanes refusal does not name both pre-freeze lanes for redispatch: $(cat "$R/controller/barrier-lanes.json" 2>&1)"
 jq -se '[.[] | select(.kind=="owner" and .slot=="lanes" and .state=="intent" and .detail.refusalChanged == true)]
         | length >= 2' "$C/out/journal.ndjson" >/dev/null \
-  || fail "#2092(late): the changed refusal (redo the lanes) was not re-offered to the owner"
+  || fail "pair-identity(late): the changed refusal (redo the lanes) was not re-offered to the owner"
 # Recovery is real: redispatch both lanes, re-run them with checks, re-synthesise
 # against the new generations -- and the SAME campaign certifies GO.
 jq -c '.lanes |= map(.generation += 1)' "$R/completion-contract.json" >"$R/.contract.tmp"
 mv "$R/.contract.tmp" "$R/completion-contract.json"
 marker A1 2 pass; marker B1 3 pass
-pair check "$R" lanes-rerun-end >/dev/null 2>&1 || fail "#2092(late): precondition -- the re-run check was not ok"
+pair check "$R" lanes-rerun-end >/dev/null 2>&1 || fail "pair-identity(late): precondition -- the re-run check was not ok"
 synthesis GO '.laneGenerations = {A1:2, B1:3}'
 for n in 13 14 15 16; do
   world "$n"; inputs_from_fakes; step_ok "$(tick_time "$n")"
 done
 [ "$(finish_verdict)" = '"GO"' ] \
-  || fail "#2092(late): redispatched lanes on the frozen pair did not let the GO through: $(finish_verdict) $STEP_OUT"
+  || fail "pair-identity(late): redispatched lanes on the frozen pair did not let the GO through: $(finish_verdict) $STEP_OUT"
 [ ! -e "$R/controller/barrier-lanes.json" ] \
-  || fail "#2092: the lanes refusal was left published after the phase passed"
+  || fail "pair-identity: the lanes refusal was left published after the phase passed"
 
 fi
 # --- the challenger deadline ends a run from EVERY phase ------------
@@ -1693,61 +1687,61 @@ phase_waited() { # label step at: on fire <at> -- before the deadline, with the 
       jq -cs '[.[] | select(.type=="wait") | [.at,.step,.reason]] | unique' "$C/out/$RUN/decisions.ndjson")"
 }
 
-# a) run pr2075's shape: the owner never writes a contract. Intake is offered
+# a) the shape: the owner never writes a contract. Intake is offered
 #    before the deadline; the first fire past it validates BLOCKED, the next
 #    one (its verdict post receipted) finishes -- two fires, as the issue's
 #    correction observed -- and nothing is posted or woken for a dead run.
-if smoke_case 21-t2093-no-contract; then
-new_case t2093-no-contract
+if smoke_case 21-deadline-no-contract; then
+new_case deadline-no-contract
 NO_CONTRACT=1 DEADLINE="$DL" campaign 6
-timed_out "#2093(no contract)"
+timed_out "challenger-deadline(no contract)"
 [ "${WAKES[0]:-}" = intake ] && [[ "${WAKE_TIMES[0]}" < "$DL" ]] \
-  || fail "#2093: precondition -- intake was offered before the deadline: ${WAKES[*]} ${WAKE_TIMES[*]}"
+  || fail "challenger-deadline: precondition -- intake was offered before the deadline: ${WAKES[*]} ${WAKE_TIMES[*]}"
 for i in "${!WAKES[@]}"; do
-  [[ "${WAKE_TIMES[$i]}" < "$DL" ]] || fail "#2093: owner woken for ${WAKES[$i]} at ${WAKE_TIMES[$i]}, past the deadline"
+  [[ "${WAKE_TIMES[$i]}" < "$DL" ]] || fail "challenger-deadline: owner woken for ${WAKES[$i]} at ${WAKE_TIMES[$i]}, past the deadline"
 done
-[ ! -e "$R/completion-contract.json" ] || fail "#2093: precondition -- the owner wrote no contract"
+[ ! -e "$R/completion-contract.json" ] || fail "challenger-deadline: precondition -- the owner wrote no contract"
 jr '[.[] | select(.kind=="verdict" and .slot=="validated") | .at] | first == "2026-09-18T10:30:00Z"' | grep -qx true \
-  || fail "#2093: BLOCKED is validated on the FIRST fire past the deadline, not before and not later: $(jr '[.[]|select(.kind=="verdict")]')"
+  || fail "challenger-deadline: BLOCKED is validated on the FIRST fire past the deadline, not before and not later: $(jr '[.[]|select(.kind=="verdict")]')"
 jr '[.[] | select(.kind=="gate" and .state=="done") | .at] | first == "2026-09-18T10:40:00Z"' | grep -qx true \
-  || fail "#2093: finish lands the fire after the verdict post is receipted"
+  || fail "challenger-deadline: finish lands the fire after the verdict post is receipted"
 jr '[.[] | select(.kind=="send") | .slot] | unique' | grep -qx '\["verdict"\]' \
-  || fail "#2093: the verdict is posted and the root post never is (no campaign ever started): $(jr '[.[]|select(.kind=="send")|.slot]|unique')"
+  || fail "challenger-deadline: the verdict is posted and the root post never is (no campaign ever started): $(jr '[.[]|select(.kind=="send")|.slot]|unique')"
 
 # b) the challenger files between the two fires: the timeout condition is then
 #    false, and the frozen BLOCKED must still settle rather than fall back into
-#    an intake it can never leave (the ladder's pr1896 replay, from intake) --
+#    an intake it can never leave (the ladder's replay, from intake) --
 #    through `finish`, since the real gate refuses the frozen verb now.
-new_case t2093-late-disposition
+new_case deadline-late-disposition
 NO_CONTRACT=1 LATE_DISPOSITION=4 DEADLINE="$DL" campaign 6
-late_disposition_finished "#2093(late disposition)" "$DL" 2026-09-18T10:40:00Z
-[ ! -e "$R/completion-contract.json" ] || fail "#2093(late): precondition -- the run never left intake"
-[ "$(jq -r '.prs["7"].state' "$C/fake/gh.json")" = CLOSED ] || fail "#2093(late): the freeze PR is closed after the finish"
-assert_once "#2093(late disposition)"
+late_disposition_finished "challenger-deadline(late disposition)" "$DL" 2026-09-18T10:40:00Z
+[ ! -e "$R/completion-contract.json" ] || fail "challenger-deadline(late): precondition -- the run never left intake"
+[ "$(jq -r '.prs["7"].state' "$C/fake/gh.json")" = CLOSED ] || fail "challenger-deadline(late): the freeze PR is closed after the finish"
+assert_once "challenger-deadline(late disposition)"
 
 # b2) the same race one step later: the disposition lands between the
 #     controller's read of the run tree and the gate's own. The gate refuses the
 #     timeout (definitively -- failed_terminal), and the next fire must finish
 #     BLOCKED through `finish` rather than re-send the refused verb forever --
 #     in the SAME fire, so the retry of that fire performs nothing.
-new_case t2093-disposition-race
+new_case deadline-disposition-race
 jq -cn '{"gate:challenger-timeout":["disposition-lands"]}' >"$C/fake/faults.json"
 NO_CONTRACT=1 DEADLINE="$DL" campaign 6
 [ "$(jq -s '[.[] | select(.tool=="gate" and .op=="disposition-filed")] | length' "$FAKE_LOG")" = 1 ] \
-  || fail "#2093(race): precondition -- the gate refused exactly one timeout because the disposition had landed: $(jq -sc '[.[]|select(.tool=="gate")|.op]' "$FAKE_LOG")"
+  || fail "challenger-deadline(race): precondition -- the gate refused exactly one timeout because the disposition had landed: $(jq -sc '[.[]|select(.tool=="gate")|.op]' "$FAKE_LOG")"
 jr '[.[] | select(.kind=="gate" and .slot=="challenger-timeout") | .state] | last == "failed_terminal"' | grep -qx true \
-  || fail "#2093(race): precondition -- the refusal was recorded as the definitive one it is"
-[ "$(finish_verdict)" = '"BLOCKED"' ] || fail "#2093(race): the run holds its slot after the refused timeout: $(finish_verdict)"
+  || fail "challenger-deadline(race): precondition -- the refusal was recorded as the definitive one it is"
+[ "$(finish_verdict)" = '"BLOCKED"' ] || fail "challenger-deadline(race): the run holds its slot after the refused timeout: $(finish_verdict)"
 jr '[.[] | select(.kind=="gate" and .state=="done") | .slot] == ["finish"]' | grep -qx true \
-  || fail "#2093(race): the frozen BLOCKED finishes through finish, once: $(jr '[.[] | select(.kind=="gate")]')"
+  || fail "challenger-deadline(race): the frozen BLOCKED finishes through finish, once: $(jr '[.[] | select(.kind=="gate")]')"
 [ "$(jq -s '[.[] | select(.tool=="gate" and .op=="challenger-timeout")] | length' "$FAKE_LOG")" = 0 ] \
-  || fail "#2093(race): the refused timeout was re-sent"
-assert_once "#2093(disposition race)"
+  || fail "challenger-deadline(race): the refused timeout was re-sent"
+assert_once "challenger-deadline(disposition race)"
 
 # b3) an EMPTY disposition.md is no disposition, to the gate (`[ -s ]`,
 #     smoke-pr-gate.sh:4666) and so to the controller: the timeout is still
 #     published through challenger-timeout, which records no-disposition.
-new_case t2093-empty-disposition
+new_case deadline-empty-disposition
 claim "$DL"; wake_json
 mkdir -p "$R/challenger"; : >"$R/challenger/disposition.md"
 for n in 0 3 4 5; do
@@ -1755,12 +1749,12 @@ for n in 0 3 4 5; do
   if [ "$n" = 0 ]; then step_ok "$(tick_time 0)" --poll-json "$C/wake.json"; else step_ok "$(tick_time "$n")"; fi
 done
 [ -e "$R/challenger/disposition.md" ] && [ ! -s "$R/challenger/disposition.md" ] \
-  || fail "#2093(empty): precondition -- the disposition file exists and is empty"
+  || fail "challenger-deadline(empty): precondition -- the disposition file exists and is empty"
 [ "$(jq -s '[.[] | select(.tool=="gate" and .op=="challenger-timeout")] | length' "$FAKE_LOG")" = 1 ] \
-  || fail "#2093(empty): an empty disposition must not divert the timeout off challenger-timeout: $(jq -sc '[.[]|select(.tool=="gate")|.op]' "$FAKE_LOG")"
+  || fail "challenger-deadline(empty): an empty disposition must not divert the timeout off challenger-timeout: $(jq -sc '[.[]|select(.tool=="gate")|.op]' "$FAKE_LOG")"
 [ "$(jq -r '.challengerDisposition' "$C/state/pr-$PR-state.json")" = no-disposition ] \
-  || fail "#2093(empty): the gate recorded no-disposition"
-[ "$(finish_verdict)" = '"BLOCKED"' ] || fail "#2093(empty): BLOCKED: $(finish_verdict)"
+  || fail "challenger-deadline(empty): the gate recorded no-disposition"
+[ "$(finish_verdict)" = '"BLOCKED"' ] || fail "challenger-deadline(empty): BLOCKED: $(finish_verdict)"
 
 # b4) a non-empty SYMLINKED disposition (PR #1066 round 2). The controller's
 #     evidence read refuses symlinks (nonempty_file), so the challenger has not
@@ -1768,22 +1762,22 @@ done
 #     `[ -s ]` follows the link and would refuse challenger-timeout. The verb
 #     choice predicts with the gate's own test, so the BLOCKED goes out
 #     through `finish` with no refused call at all.
-new_case t2093-symlinked-disposition
+new_case deadline-symlinked-disposition
 mkdir -p "$C/elsewhere" "$R/challenger"
 printf 'filed, but through a link\n' >"$C/elsewhere/disposition.md"
 ln -s "$C/elsewhere/disposition.md" "$R/challenger/disposition.md"
 NO_CONTRACT=1 DEADLINE="$DL" campaign 6
 [ -L "$R/challenger/disposition.md" ] && [ -s "$R/challenger/disposition.md" ] \
-  || fail "#2093(symlink): precondition -- a non-empty symlinked disposition"
+  || fail "challenger-deadline(symlink): precondition -- a non-empty symlinked disposition"
 jr '[.[] | select(.kind=="verdict" and .slot=="validated") | .detail | [.terminalVerb, .failedChecks]]
     == [["challenger-timeout", ["challenger-timeout: no disposition by '"$DL"'"]]]' | grep -qx true \
-  || fail "#2093(symlink): precondition -- the ladder did not take the link as a disposition; it timed out: $(jr '[.[]|select(.kind=="verdict")]')"
+  || fail "challenger-deadline(symlink): precondition -- the ladder did not take the link as a disposition; it timed out: $(jr '[.[]|select(.kind=="verdict")]')"
 [ "$(jq -s '[.[] | select(.tool=="gate" and .argv[0]=="challenger-timeout")] | length' "$FAKE_LOG")" = 0 ] \
-  || fail "#2093(symlink): challenger-timeout was sent although the gate sees the linked disposition: $(jq -sc '[.[]|select(.tool=="gate")|.op]' "$FAKE_LOG")"
+  || fail "challenger-deadline(symlink): challenger-timeout was sent although the gate sees the linked disposition: $(jq -sc '[.[]|select(.tool=="gate")|.op]' "$FAKE_LOG")"
 jr '[.[] | select(.kind=="gate" and .state=="done") | [.slot, .at]] == [["finish","2026-09-18T10:40:00Z"]]' | grep -qx true \
-  || fail "#2093(symlink): the BLOCKED finishes through finish on the fire after its post is receipted: $(jr '[.[]|select(.kind=="gate")]')"
-[ "$(finish_verdict)" = '"BLOCKED"' ] || fail "#2093(symlink): BLOCKED: $(finish_verdict)"
-assert_once "#2093(symlinked disposition)"
+  || fail "challenger-deadline(symlink): the BLOCKED finishes through finish on the fire after its post is receipted: $(jr '[.[]|select(.kind=="gate")]')"
+[ "$(finish_verdict)" = '"BLOCKED"' ] || fail "challenger-deadline(symlink): BLOCKED: $(finish_verdict)"
+assert_once "challenger-deadline(symlinked disposition)"
 
 # b5) the gate refuses with `disposition-filed` although the controller sees
 #     no disposition at all (scripted: the two read the run tree differently --
@@ -1791,22 +1785,22 @@ assert_once "#2093(symlinked disposition)"
 #     proves the timeout's premise false, and the refusal RECORD is the ground
 #     truth: the BLOCKED goes out through `finish` in the SAME fire and
 #     challenger-timeout is never sent again.
-new_case t2093-unpredicted-disposition
+new_case deadline-unpredicted-disposition
 jq -cn '{"gate:challenger-timeout":["refuse-code:disposition-filed"]}' >"$C/fake/faults.json"
 NO_CONTRACT=1 DEADLINE="$DL" campaign 6
 [ ! -e "$R/challenger/disposition.md" ] \
-  || fail "#2093(unpredicted): precondition -- the controller has no disposition to see; only the gate's answer says so"
+  || fail "challenger-deadline(unpredicted): precondition -- the controller has no disposition to see; only the gate's answer says so"
 [ "$(jq -s '[.[] | select(.tool=="gate" and .argv[0]=="challenger-timeout")] | length' "$FAKE_LOG")" = 1 ] \
-  || fail "#2093(unpredicted): challenger-timeout is sent exactly once and never after its refusal: $(jq -sc '[.[]|select(.tool=="gate")|.op]' "$FAKE_LOG")"
+  || fail "challenger-deadline(unpredicted): challenger-timeout is sent exactly once and never after its refusal: $(jq -sc '[.[]|select(.tool=="gate")|.op]' "$FAKE_LOG")"
 jr '[.[] | select(.kind=="gate" and .slot=="challenger-timeout")] | last | [.state, .detail.refusal]
     == ["failed_terminal","disposition-filed"]' | grep -qx true \
-  || fail "#2093(unpredicted): precondition -- the refusal was recorded as definitive, with its code"
+  || fail "challenger-deadline(unpredicted): precondition -- the refusal was recorded as definitive, with its code"
 jr '[.[] | select(.kind=="gate" and .state=="done") | [.slot, .at]] == [["finish","2026-09-18T10:40:00Z"]]' | grep -qx true \
-  || fail "#2093(unpredicted): finish lands on the fire of the refusal: $(jr '[.[]|select(.kind=="gate")]')"
-[ "$(finish_verdict)" = '"BLOCKED"' ] || fail "#2093(unpredicted): the run holds its slot after the refusal: $(finish_verdict)"
+  || fail "challenger-deadline(unpredicted): finish lands on the fire of the refusal: $(jr '[.[]|select(.kind=="gate")]')"
+[ "$(finish_verdict)" = '"BLOCKED"' ] || fail "challenger-deadline(unpredicted): the run holds its slot after the refusal: $(finish_verdict)"
 jr '[.[] | select(.kind=="send" and (.slot | startswith("alarm:gate-refused:")))] | length == 0' | grep -qx true \
-  || fail "#2093(unpredicted): a moot timeout is expected, not an operator fault -- no gate-refused alarm"
-assert_once "#2093(unpredicted disposition)"
+  || fail "challenger-deadline(unpredicted): a moot timeout is expected, not an operator fault -- no gate-refused alarm"
+assert_once "challenger-deadline(unpredicted disposition)"
 
 # b6) the gate CANNOT SEE: SMOKE_GATE_RUN_ROOT is unreadable at the timeout
 #     (a mount fault). That is never evidence that nothing was filed: no
@@ -1814,8 +1808,8 @@ assert_once "#2093(unpredicted disposition)"
 #     however many fires it lasts, and the timeout is retried -- so when the
 #     mount recovers, the next fire times out through challenger-timeout.
 fi
-if smoke_case 21-t2093-gate-blind; then
-new_case t2093-gate-blind
+if smoke_case 21-deadline-gate-blind; then
+new_case deadline-gate-blind
 claim "$DL"; wake_json
 blind_fire() { # tick
   inputs_from_fakes
@@ -1826,25 +1820,25 @@ blind_fire 3                                        # 10:30 BLOCKED validated, i
 export SMOKE_GATE_RUN_ROOT="$C/no-such-mount"       # the gate's mount goes away
 blind_fire 4; blind_fire 5; blind_fire 6            # three fires with a blind gate
 [ "$(jq -s '[.[] | select(.tool=="gate" and .op=="run-root-unreadable")] | length' "$FAKE_LOG")" = 3 ] \
-  || fail "#2093(blind): precondition -- the timeout reached the blind gate on each of the three fires (retried, not given up): $(jq -sc '[.[]|select(.tool=="gate")|.op]' "$FAKE_LOG")"
+  || fail "challenger-deadline(blind): precondition -- the timeout reached the blind gate on each of the three fires (retried, not given up): $(jq -sc '[.[]|select(.tool=="gate")|.op]' "$FAKE_LOG")"
 [ "$(jq -s '[.[] | select(.tool=="gate" and .argv[0]=="finish")] | length' "$FAKE_LOG")" = 0 ] \
-  || fail "#2093(blind): a gate that cannot look must never be answered with finish BLOCKED"
+  || fail "challenger-deadline(blind): a gate that cannot look must never be answered with finish BLOCKED"
 jr '[.[] | select(.kind=="gate" and .slot=="challenger-timeout")] | last | [.state, .detail.refusal]
     == ["intent","run-root-unreadable"]' | grep -qx true \
-  || fail "#2093(blind): the blind refusal leaves the timeout open (intent), never failed_terminal: $(jr '[.[]|select(.kind=="gate")]|last')"
+  || fail "challenger-deadline(blind): the blind refusal leaves the timeout open (intent), never failed_terminal: $(jr '[.[]|select(.kind=="gate")]|last')"
 jr '[.[] | select(.kind=="send" and (.slot | startswith("alarm:gate-blind:"))) | .slot] | unique | length == 1' \
-  | grep -qx true || fail "#2093(blind): exactly one deduped operator alarm for the blind gate"
+  | grep -qx true || fail "challenger-deadline(blind): exactly one deduped operator alarm for the blind gate"
 jr '[.[] | select(.kind=="send" and (.slot | startswith("alarm:gate-refused:")))] | length == 0' | grep -qx true \
-  || fail "#2093(blind): a blind gate is not escalated as a permanent refusal"
-[ "$(finish_verdict)" = null ] || fail "#2093(blind): nothing finished while the gate was blind: $(finish_verdict)"
+  || fail "challenger-deadline(blind): a blind gate is not escalated as a permanent refusal"
+[ "$(finish_verdict)" = null ] || fail "challenger-deadline(blind): nothing finished while the gate was blind: $(finish_verdict)"
 export SMOKE_GATE_RUN_ROOT="$C/runs"                # the mount recovers
 blind_fire 7; blind_fire 8
 jr '[.[] | select(.kind=="gate" and .state=="done") | [.slot, .at]] == [["challenger-timeout","2026-09-18T11:10:00Z"]]' \
-  | grep -qx true || fail "#2093(blind): the first fire after recovery times out through challenger-timeout: $(jr '[.[]|select(.kind=="gate")]')"
+  | grep -qx true || fail "challenger-deadline(blind): the first fire after recovery times out through challenger-timeout: $(jr '[.[]|select(.kind=="gate")]')"
 [ "$(jq -r '.challengerDisposition' "$C/state/pr-$PR-state.json")" = no-disposition ] \
-  || fail "#2093(blind): the recovered gate recorded no-disposition itself"
-[ "$(finish_verdict)" = '"BLOCKED"' ] || fail "#2093(blind): BLOCKED after recovery: $(finish_verdict)"
-assert_once "#2093(gate blind)"
+  || fail "challenger-deadline(blind): the recovered gate recorded no-disposition itself"
+[ "$(finish_verdict)" = '"BLOCKED"' ] || fail "challenger-deadline(blind): BLOCKED after recovery: $(finish_verdict)"
+assert_once "challenger-deadline(gate blind)"
 
 # b7) a PERMANENT refusal that does not prove the premise false -- a code this
 #     controller does not know, and `no-deadline` -- fails closed: the gate
@@ -1853,46 +1847,46 @@ assert_once "#2093(gate blind)"
 #     precede every terminal call by design; what is withheld is the gate's
 #     verdict, which is what ends a run.)
 for code in some-future-refusal no-deadline; do
-  new_case "t2093-permanent-$code"
+  new_case "deadline-permanent-$code"
   jq -cn --arg c "refuse-code:$code" '{"gate:challenger-timeout":[$c]}' >"$C/fake/faults.json"
   NO_CONTRACT=1 DEADLINE="$DL" campaign 6
   [ "$(jq -s --arg c "$code" '[.[] | select(.tool=="gate" and .op==$c)] | length' "$FAKE_LOG")" = 1 ] \
-    || fail "#2093($code): precondition -- the timeout reached the gate and was refused with $code, once: $(jq -sc '[.[]|select(.tool=="gate")|.op]' "$FAKE_LOG")"
+    || fail "challenger-deadline($code): precondition -- the timeout reached the gate and was refused with $code, once: $(jq -sc '[.[]|select(.tool=="gate")|.op]' "$FAKE_LOG")"
   [ "$(jq -s '[.[] | select(.tool=="gate" and (.argv[0]=="finish" or .argv[0]=="challenger-timeout"))] | length' "$FAKE_LOG")" = 1 ] \
-    || fail "#2093($code): after a permanent refusal nothing is sent again -- no finish, no second timeout"
+    || fail "challenger-deadline($code): after a permanent refusal nothing is sent again -- no finish, no second timeout"
   jr '[.[] | select(.kind=="gate" and .slot=="challenger-timeout")] | last | [.state, .detail.refusal]
       == ["failed_terminal","'"$code"'"]' | grep -qx true \
-    || fail "#2093($code): the refusal is recorded permanent, with its code"
-  [ "$(finish_verdict)" = null ] || fail "#2093($code): an unproven verdict was published: $(finish_verdict)"
+    || fail "challenger-deadline($code): the refusal is recorded permanent, with its code"
+  [ "$(finish_verdict)" = null ] || fail "challenger-deadline($code): an unproven verdict was published: $(finish_verdict)"
   [ "$(jq -r '.activeRunId' "$C/state/pr-$PR-state.json")" = "$RUN" ] \
-    || fail "#2093($code): the slot is still held -- the gate recorded no verdict"
+    || fail "challenger-deadline($code): the slot is still held -- the gate recorded no verdict"
   jr '[.[] | select(.kind=="send" and (.slot | startswith("alarm:gate-refused:")))] | length >= 1' | grep -qx true \
-    || fail "#2093($code): the refusal is escalated to an operator"
+    || fail "challenger-deadline($code): the refusal is escalated to an operator"
 done
 
 # b8) `deadline-not-passed`: the gate's clock has not reached the deadline the
 #     controller's clock has. A wait, not a refusal: retried, never
 #     failed_terminal, never alarmed; the next attempt times out normally.
-new_case t2093-gate-clock-behind
+new_case deadline-gate-clock-behind
 jq -cn '{"gate:challenger-timeout":["refuse-code:deadline-not-passed"]}' >"$C/fake/faults.json"
 FAULTY=1 NO_CONTRACT=1 DEADLINE="$DL" campaign 6
 [ "$(jq -s '[.[] | select(.tool=="gate" and .op=="deadline-not-passed")] | length' "$FAKE_LOG")" = 1 ] \
-  || fail "#2093(clock): precondition -- the gate answered deadline-not-passed once"
+  || fail "challenger-deadline(clock): precondition -- the gate answered deadline-not-passed once"
 jr '[.[] | select(.kind=="gate" and .state=="done") | .slot] == ["challenger-timeout"]' | grep -qx true \
-  || fail "#2093(clock): the retried timeout went through challenger-timeout: $(jr '[.[]|select(.kind=="gate")]')"
+  || fail "challenger-deadline(clock): the retried timeout went through challenger-timeout: $(jr '[.[]|select(.kind=="gate")]')"
 jr '[.[] | select(.kind=="gate" and .slot=="challenger-timeout" and .state=="failed_terminal")] | length == 0' \
-  | grep -qx true || fail "#2093(clock): a wait is never recorded failed_terminal"
+  | grep -qx true || fail "challenger-deadline(clock): a wait is never recorded failed_terminal"
 jr '[.[] | select(.kind=="send" and (.slot | startswith("alarm:gate-")))] | length == 0' | grep -qx true \
-  || fail "#2093(clock): a wait raises no alarm"
-[ "$(finish_verdict)" = '"BLOCKED"' ] || fail "#2093(clock): BLOCKED: $(finish_verdict)"
-assert_once "#2093(gate clock behind)"
+  || fail "challenger-deadline(clock): a wait raises no alarm"
+[ "$(finish_verdict)" = '"BLOCKED"' ] || fail "challenger-deadline(clock): BLOCKED: $(finish_verdict)"
+assert_once "challenger-deadline(gate clock behind)"
 
 # c) a kill anywhere in the timeout's own sequence is recovered on re-entry,
 #    each effect exactly once (campaign re-runs every fire and asserts it).
 for point in after-intent:send:verdict after-intent:gate:challenger-timeout after-effect:gate:challenger-timeout; do
-  new_case "t2093-crash-${point//:/-}"
+  new_case "deadline-crash-${point//:/-}"
   NO_CONTRACT=1 CRASH="$point" DEADLINE="$DL" campaign 7
-  timed_out "#2093(crash $point)"
+  timed_out "challenger-deadline(crash $point)"
 done
 
 # d) an owner's own HUMAN_DECISION is never pre-empted. Contract and synthesis
@@ -1900,46 +1894,46 @@ done
 #    the new pre-root check is the first thing that fire reaches, and it must
 #    defer to the verdict the owner wrote. (A guard, not a regression: main
 #    reaches this verdict too, because there the timeout sat below it.)
-new_case t2093-owner-verdict-wins
+new_case deadline-owner-verdict-wins
 claim "$DL"; wake_json
 step_ok 2026-09-18T10:00:00Z --poll-json "$C/wake.json"
 contract
 synthesis HUMAN_DECISION
 for now in 2026-09-18T10:30:00Z 2026-09-18T10:40:00Z; do inputs_from_fakes; step_ok "$now"; done
-[ ! -e "$R/challenger/disposition.md" ] || fail "#2093(d): precondition -- no disposition, so the timeout condition held"
+[ ! -e "$R/challenger/disposition.md" ] || fail "challenger-deadline(d): precondition -- no disposition, so the timeout condition held"
 jr '[.[] | select(.kind=="verdict" and .slot=="validated") | .at] | first == "2026-09-18T10:30:00Z"' | grep -qx true \
-  || fail "#2093(d): precondition -- the verdict was taken on a fire past the deadline"
+  || fail "challenger-deadline(d): precondition -- the verdict was taken on a fire past the deadline"
 [ "$(finish_verdict)" = '"HUMAN_DECISION"' ] \
-  || fail "#2093(d): the owner's HUMAN_DECISION was pre-empted by the deadline: $(finish_verdict)"
+  || fail "challenger-deadline(d): the owner's HUMAN_DECISION was pre-empted by the deadline: $(finish_verdict)"
 jr '[.[] | select(.kind=="gate") | .slot] | unique == ["finish"]' | grep -qx true \
-  || fail "#2093(d): no challenger-timeout call at all: $(jr '[.[]|select(.kind=="gate")]')"
+  || fail "challenger-deadline(d): no challenger-timeout call at all: $(jr '[.[]|select(.kind=="gate")]')"
 
 # e) phase-dispatch route: the contract is written but the intake owner never
 #    settles, so intake returns on the done=True gate (_phase_owner_step).
-new_case t2093-intake-unsettled
+new_case deadline-intake-unsettled
 OWNER_DISPATCH=1 DEADLINE="$DL" campaign 6
-phase_waited "#2093(intake unsettled)" intake 2026-09-18T10:10:00Z
-timed_out "#2093(intake unsettled)"
-[ -e "$R/completion-contract.json" ] || fail "#2093(e): precondition -- the contract exists; the owner step is what never settles"
+phase_waited "challenger-deadline(intake unsettled)" intake 2026-09-18T10:10:00Z
+timed_out "challenger-deadline(intake unsettled)"
+[ -e "$R/completion-contract.json" ] || fail "challenger-deadline(e): precondition -- the contract exists; the owner step is what never settles"
 
 # f) phase-dispatch: lanes evidence is complete but the lanes owner never
 #    settles. The old sites were all inside phases this return sits above.
 #    STALL=1 lands the markers a tick after the lanes owner is dispatched.
 fi
 DL=2026-09-18T10:45:00Z
-if smoke_case 21-t2093-unsettled; then
-new_case t2093-lanes-unsettled
+if smoke_case 21-deadline-unsettled; then
+new_case deadline-lanes-unsettled
 OWNER_DISPATCH=1 SETTLE=intake NO_CHALLENGER=1 STALL=1 DEADLINE="$DL" campaign 7
-phase_waited "#2093(lanes unsettled)" lanes 2026-09-18T10:40:00Z
-timed_out "#2093(lanes unsettled)"
-[ -e "$R/markers/B1.json" ] || fail "#2093(f): precondition -- the lanes evidence is complete"
+phase_waited "challenger-deadline(lanes unsettled)" lanes 2026-09-18T10:40:00Z
+timed_out "challenger-deadline(lanes unsettled)"
+[ -e "$R/markers/B1.json" ] || fail "challenger-deadline(f): precondition -- the lanes evidence is complete"
 
 # g) phase-dispatch: the preliminary is written but its owner never settles.
-new_case t2093-preliminary-unsettled
+new_case deadline-preliminary-unsettled
 OWNER_DISPATCH=1 SETTLE="intake lanes" NO_CHALLENGER=1 DEADLINE="$DL" campaign 7
-phase_waited "#2093(preliminary unsettled)" preliminary 2026-09-18T10:40:00Z
-timed_out "#2093(preliminary unsettled)"
-[ -e "$R/coordinator/preliminary.md" ] || fail "#2093(g): precondition -- the preliminary exists"
+phase_waited "challenger-deadline(preliminary unsettled)" preliminary 2026-09-18T10:40:00Z
+timed_out "challenger-deadline(preliminary unsettled)"
+[ -e "$R/coordinator/preliminary.md" ] || fail "challenger-deadline(g): precondition -- the preliminary exists"
 unset STALL
 
 fi
@@ -2437,19 +2431,19 @@ if smoke_case 28-tracker-comment; then
 # The owner names the finding's existing tracker: the campaign comments there
 # once, files no wrapper issue, lists it in the PR's run record, and finishes.
 new_case tracker-comment
-jq -cn '{comments:{}, prs:{}, issues:[{number:3191,title:"Checkout drift",body:"tracker",state:"open",labels:[],
-  html_url:"https://github.test/issues/3191"}]}' >"$C/fake/gh.json"
-TRACKER=3191 FINDING=F1 campaign 9
+jq -cn '{comments:{}, prs:{}, issues:[{number:9191,title:"Checkout drift",body:"tracker",state:"open",labels:[],
+  html_url:"https://github.test/issues/9191"}]}' >"$C/fake/gh.json"
+TRACKER=9191 FINDING=F1 campaign 9
 # Exactly once, apart from the seeded tracker: the one body no run wrote.
 r="$(effects_once)"
 jq -e '.errors == ["GitHub write without a marker"] and .terminal == 1' <<<"$r" >/dev/null \
   || fail "tracker-comment: effects not exactly once: $r"
 [ "$(jq '.issues | length' "$C/fake/gh.json")" = 1 ] || fail "tracker-comment: no wrapper issue: $(jq -c .issues "$C/fake/gh.json")"
-jq -e --arg m "<!-- smoke-ctl:$(key "$RUN" gh issue:F1) -->" '.comments["3191"] | length == 1 and (.[0].body | contains($m))' \
-  "$C/fake/gh.json" >/dev/null || fail "tracker-comment: one marked comment on #3191"
-jq -e '.comments["7"][0].body | contains("Finding F1: already tracked as #3191")' "$C/fake/gh.json" >/dev/null \
+jq -e --arg m "<!-- smoke-ctl:$(key "$RUN" gh issue:F1) -->" '.comments["9191"] | length == 1 and (.[0].body | contains($m))' \
+  "$C/fake/gh.json" >/dev/null || fail "tracker-comment: one marked comment on #9191"
+jq -e '.comments["7"][0].body | contains("Finding F1: already tracked as #9191")' "$C/fake/gh.json" >/dev/null \
   || fail "tracker-comment: the PR run record names the tracker"
-jr '[.[] | select(.kind=="gh" and .slot=="issue:F1" and .state=="done") | .detail | [.via, .duplicateOf]] == [["tracker-comment", 3191]]' \
+jr '[.[] | select(.kind=="gh" and .slot=="issue:F1" and .state=="done") | .detail | [.via, .duplicateOf]] == [["tracker-comment", 9191]]' \
   | grep -qx true || fail "tracker-comment: done via tracker-comment"
 [ "$(finish_verdict)" = '"GO"' ] || fail "tracker-comment: GO"
 unset TRACKER
@@ -2460,9 +2454,9 @@ if smoke_case 28-unrouted-finding; then
 # finishes. The synthesis is refused in the barrier's invalid[] and re-offered;
 # once the owner sets existingIssue, the tracker gets its one comment.
 new_case unrouted-finding
-jq -cn '{comments:{}, prs:{}, issues:[{number:3191,title:"Checkout drift",body:"tracker",state:"open",labels:[],
-  html_url:"https://github.test/issues/3191"}]}' >"$C/fake/gh.json"
-PROSE_TRACKER=3191 FINDING=F1 campaign 7
+jq -cn '{comments:{}, prs:{}, issues:[{number:9191,title:"Checkout drift",body:"tracker",state:"open",labels:[],
+  html_url:"https://github.test/issues/9191"}]}' >"$C/fake/gh.json"
+PROSE_TRACKER=9191 FINDING=F1 campaign 7
 unset PROSE_TRACKER
 [ "$(jq '.issues | length' "$C/fake/gh.json")" = 1 ] || fail "unrouted-finding: filed while unrouted: $(jq -c .issues "$C/fake/gh.json")"
 jq -e '.comments == {}' "$C/fake/gh.json" >/dev/null || fail "unrouted-finding: commented while unrouted: $(jq -c .comments "$C/fake/gh.json")"
@@ -2476,13 +2470,13 @@ jr '[.[] | select(.kind=="owner" and .slot=="synthesis" and .state=="intent" and
     | length == 1' | grep -qx true || fail "unrouted-finding: the synthesis step was not re-offered once"
 grep -q 'THE BARRIER IS ALREADY REFUSING THIS PHASE' "$R/controller/brief-synthesis.md" \
   || fail "unrouted-finding: the re-offered brief does not lead with the refusal"
-jq -c '.findings[0].existingIssue = 3191' "$R/synthesis.json" >"$R/.synthesis.tmp"
+jq -c '.findings[0].existingIssue = 9191' "$R/synthesis.json" >"$R/.synthesis.tmp"
 mv "$R/.synthesis.tmp" "$R/synthesis.json"
 for n in 8 9 10 11; do world "$n"; inputs_from_fakes; step_ok "$(tick_time "$n")"; done
 [ "$(jq '.issues | length' "$C/fake/gh.json")" = 1 ] || fail "unrouted-finding: a wrapper was filed: $(jq -c .issues "$C/fake/gh.json")"
-jq -e --arg m "<!-- smoke-ctl:$(key "$RUN" gh issue:F1) -->" '.comments["3191"] | length == 1 and (.[0].body | contains($m))' \
-  "$C/fake/gh.json" >/dev/null || fail "unrouted-finding: one marked comment on #3191 after the repair"
-jr '[.[] | select(.kind=="gh" and .slot=="issue:F1" and .state=="done") | .detail | [.via, .duplicateOf]] == [["tracker-comment", 3191]]' \
+jq -e --arg m "<!-- smoke-ctl:$(key "$RUN" gh issue:F1) -->" '.comments["9191"] | length == 1 and (.[0].body | contains($m))' \
+  "$C/fake/gh.json" >/dev/null || fail "unrouted-finding: one marked comment on #9191 after the repair"
+jr '[.[] | select(.kind=="gh" and .slot=="issue:F1" and .state=="done") | .detail | [.via, .duplicateOf]] == [["tracker-comment", 9191]]' \
   | grep -qx true || fail "unrouted-finding: done via tracker-comment"
 [ "$(finish_verdict)" = '"GO"' ] || fail "unrouted-finding: GO after the repair, got $(finish_verdict)"
 
@@ -2503,9 +2497,9 @@ if smoke_case 28-unrouted-phase-dispatch; then
 # never admitted, so nothing on it can time the refusal. It still expires, the
 # held issue still files nothing, and the run finishes BLOCKED.
 new_case unrouted-phase-dispatch
-jq -cn '{comments:{}, prs:{}, issues:[{number:3191,title:"Checkout drift",body:"tracker",state:"open",labels:[],
-  html_url:"https://github.test/issues/3191"}]}' >"$C/fake/gh.json"
-OWNER_DISPATCH=1 SETTLE=intake VERDICT=BLOCKED PROSE_TRACKER=3191 FINDING=F1 campaign 22
+jq -cn '{comments:{}, prs:{}, issues:[{number:9191,title:"Checkout drift",body:"tracker",state:"open",labels:[],
+  html_url:"https://github.test/issues/9191"}]}' >"$C/fake/gh.json"
+OWNER_DISPATCH=1 SETTLE=intake VERDICT=BLOCKED PROSE_TRACKER=9191 FINDING=F1 campaign 22
 unset PROSE_TRACKER
 VERDICT=GO
 jr '[.[] | select(.kind=="owner" and .slot=="synthesis")] | length == 0' | grep -qx true \
@@ -2526,9 +2520,9 @@ if smoke_case 28-unrouted-worker-unsettled; then
 # Phase dispatch with the synthesis worker admitted but never settling: the
 # expired refusal finishes BLOCKED without waiting on it, and files nothing.
 new_case unrouted-worker-unsettled
-jq -cn '{comments:{}, prs:{}, issues:[{number:3191,title:"Checkout drift",body:"tracker",state:"open",labels:[],
-  html_url:"https://github.test/issues/3191"}]}' >"$C/fake/gh.json"
-OWNER_DISPATCH=1 SETTLE="intake lanes preliminary" PROSE_TRACKER=3191 FINDING=F1 campaign 22
+jq -cn '{comments:{}, prs:{}, issues:[{number:9191,title:"Checkout drift",body:"tracker",state:"open",labels:[],
+  html_url:"https://github.test/issues/9191"}]}' >"$C/fake/gh.json"
+OWNER_DISPATCH=1 SETTLE="intake lanes preliminary" PROSE_TRACKER=9191 FINDING=F1 campaign 22
 unset PROSE_TRACKER
 jr '[.[] | select(.kind=="owner" and .slot=="synthesis")] | (length > 0) and (map(.state) | index("done") == null)' \
   | grep -qx true || fail "unrouted-worker-unsettled: precondition -- the synthesis worker was not admitted, or settled"

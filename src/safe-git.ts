@@ -51,10 +51,13 @@ export function safeGitArgs(
   args: readonly string[],
   localConfigPath?: string,
   additionalFilterNames: readonly string[] = [],
+  options: { timeoutMs?: number } = {},
 ): string[] {
   const overrides = [...BASE_CONFIG];
   const filterNames = new Set(additionalFilterNames);
-  if (localConfigPath) for (const name of localFilterNames(localConfigPath)) filterNames.add(name);
+  if (localConfigPath) {
+    for (const name of localFilterNames(localConfigPath, options.timeoutMs)) filterNames.add(name);
+  }
   for (const name of [...filterNames].sort()) {
     overrides.push(
       `--config-env=filter.${name}.process=NANOCLAW_GIT_EMPTY`,
@@ -79,7 +82,7 @@ export function safeGitFilterNames(gitDir: string, workTree?: string): string[] 
   return filterNamesFrom(args);
 }
 
-function localFilterNames(configPath: string): string[] {
+function localFilterNames(configPath: string, timeoutMs?: number): string[] {
   let stat: fs.Stats;
   try {
     stat = fs.lstatSync(configPath);
@@ -88,7 +91,7 @@ function localFilterNames(configPath: string): string[] {
     throw error;
   }
   if (stat.isSymbolicLink() || !stat.isFile()) throw new Error(`unsafe Git config path: ${configPath}`);
-  return filterNamesFrom(['config', '--file', configPath, '--includes']);
+  return filterNamesFrom(['config', '--file', configPath, '--includes'], timeoutMs);
 }
 
 const FILTER_VARIABLES = ['clean', 'smudge', 'process', 'required'];
@@ -118,13 +121,13 @@ export function parseFilterKeys(output: Buffer): string[] {
   return [...names].sort();
 }
 
-function filterNamesFrom(configArgs: string[]): string[] {
+function filterNamesFrom(configArgs: string[], timeoutMs = 10_000): string[] {
   let output: Buffer;
   try {
     output = execFileSync('git', [...configArgs, ...FILTER_DISCOVERY_ARGS], {
       env: safeGitEnv(FILTER_DISCOVERY_ENV),
       stdio: ['ignore', 'pipe', 'pipe'],
-      timeout: 10_000,
+      timeout: timeoutMs,
     });
   } catch (error) {
     const status = (error as NodeJS.ErrnoException & { status?: number }).status;

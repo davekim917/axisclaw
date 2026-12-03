@@ -1,7 +1,6 @@
 import type { AgentGroupMember } from '../../../types.js';
 import { withRawDb } from '../../../db/central-lease.js';
 import { getDb } from '../../../db/connection.js';
-import { equivalentSlackUserIds } from '../../../slack-user-identity.js';
 import { isAdminOfAgentGroup, isGlobalAdmin, isOwner } from './user-roles.js';
 
 /**
@@ -43,34 +42,4 @@ export function isMember(userId: string, agentGroupId: string): boolean {
 /** Direct row lookup — does not honor the admin/owner implicit-membership rule. Lease-only. */
 export function hasMembershipRow(userId: string, agentGroupId: string): boolean {
   return withRawDb((db) => db.prepare(MEMBERSHIP_ROW_SQL).get(userId, agentGroupId) !== undefined);
-}
-
-/**
- * Resolves same-workspace Slack sibling identities, so a member messaging from
- * a sibling adapter keeps their membership. Synchronous, lease-only.
- */
-export function getMembershipGroupIds(userId: string): string[] {
-  const ids = equivalentSlackUserIds(userId);
-  const placeholders = ids.map(() => '?').join(', ');
-  const rows = withRawDb(
-    (db) =>
-      db
-        .prepare(`SELECT DISTINCT agent_group_id FROM agent_group_members WHERE user_id IN (${placeholders})`)
-        .all(...ids) as { agent_group_id: string }[],
-  );
-  return rows.map((r) => r.agent_group_id);
-}
-
-/**
- * True if the user (or an equivalent same-workspace identity) has any
- * membership row.
- *
- * Sequential, not `Promise.all`: the driver forbids concurrent central statements.
- */
-export async function hasAnyMembership(userId: string): Promise<boolean> {
-  for (const candidate of equivalentSlackUserIds(userId)) {
-    const row = await getDb().get('SELECT 1 FROM agent_group_members WHERE user_id = ? LIMIT 1', candidate);
-    if (row) return true;
-  }
-  return false;
 }

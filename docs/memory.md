@@ -83,12 +83,42 @@ other.
 
 The topic files are not read automatically by anything either. Recall touches
 only `index.md` and the sender's `preferences/<name>.md` file. A preference file
-reaches a sender only through its `ids:` frontmatter (`---\nids: [U0EXAMPLE1, 1234567890]\n---`,
-bare platform ids or full `<channel>:<id>`); names are never matched, since they
-change at will. It holds how a person wants to be talked to and nothing else:
+reaches a sender only through one `ids:` line in its leading frontmatter,
+beside any other keys:
+
+```yaml
+---
+type: preference
+description: How to talk to Jordan
+ids: [U0EXAMPLE1, 1234567890, discord:U0EXAMPLE2]
+---
+```
+
+Entries are bare platform ids or full `<channel>:<id>`, split at every comma
+and read literally: quotes are not stripped, so a quote stays part of its
+entry. The lint flags a file whose ids are all quoted, because platform sender
+ids almost never contain quotes. The line sits at
+column 0, in a block that opens on the file's first line and closes at the
+first `---` line (LF line endings). Inside, the first line is a `key:` line
+(a key that starts with a letter or `_`, then letters, digits, `_`, `-`
+or `.`), and the rest are `key:` lines,
+indented continuations, or blank lines; a block-list `ids:`, a
+second `ids:` line, or an `ids:` in the body or a later block declares
+nothing. The whole block is stripped before injection. Names are never matched, since they change
+at will.
+
+**One file per person.** An id declared by two files is ignored for both (a
+`preference-id-conflict` notice), so the guard against a planted second file
+also silences a person whose notes are split across several files. Keep all of
+a person's preferences in one file under their `ids:`; a note that is not one
+person's preferences belongs outside `preferences/`. The memory lint below
+reports every file that no sender can match.
+
+A preference file holds how a person wants to be talked to and nothing else:
 a line about approvals, sign-off, production, merges or deploys is withheld
 from the injected text with a `preference-lines-withheld` notice, because who
-may do what comes from roles and guards. An agent
+may do what comes from roles and guards. The everyday sense of "don't prod me" and
+"permission to be blunt" is delivered, and a file with nothing left is not injected. An agent
 reaches a topic file by navigating from `index.md` or by grepping
 `/workspace/workgroup/memory` itself. They are ordinary OKF concept files;
 nothing about reading or hand-editing them is special:
@@ -112,6 +142,58 @@ links as ordinary `- [Title](target.md)` bullets under an unindented ATX
 `## Map` heading, and keep `index.md` inside the 2,500-byte bound it is
 injected under — it is the map the agent navigates by, so a truncated one costs
 reachability, and detail belongs in the linked files.
+
+## Checking the tree
+
+The `memory-lint` container skill checks a tree and changes nothing. It is one
+dependency-free script, `container/skills/memory-lint/memory-lint.mjs`. An
+agent runs it in its own container:
+`node /app/skills/memory-lint/memory-lint.mjs /workspace/workgroup/memory`.
+The operator runs the same file from the checkout against
+`data/workgroups/<workgroup-id>/memory`. It makes no model call. It prints
+counts and paths relative to the memory root, never file content. It exits 0
+when clean, 1 on findings and 2 when it cannot run. An agent fixes the
+findings with `write_memory_file`.
+
+- **Root `index.md` over 2,500 bytes.** The host cuts it at 2,500 characters,
+  including a `[truncated:markdown-file]` marker. The runner's fallback
+  bootstrap cuts it at 2,500 bytes. Over 2,500 bytes, at least one of those
+  paths cuts the map. Sub-indexes are never injected. An agent reads them
+  whole when it needs them, so they have no size limit.
+- **Index links to missing paths.** This covers `](…)` links in any
+  `index.md` whose destination is a relative `.md` path or a folder ending in
+  `/`. URLs and paths that leave the tree are skipped.
+- **Unreachable files.** These are Markdown files that no chain of references
+  from the root `index.md` reaches. The chain can run through any file. A
+  reference is any path in the raw text ending in `.md` (or `/` for a folder,
+  which reaches its `index.md`) that names an existing entry, relative to the
+  citing file or to the root. Files directly under `preferences/` are exempt,
+  because they reach a sender through their `ids:`.
+- **Preference file findings.** A file directly under
+  `preferences/` that declares no usable ids, or only ids another preference
+  file also declares, or whose name is not `<stem>.md`, is never injected for
+  anyone. A file whose ids are all quoted is flagged too, as probably an
+  authoring mistake: quotes are kept literally, so these ids match only a
+  sender whose id contains the quotes. An idless `index.md` there is the folder's map and is
+  not flagged; one that declares ids is checked like any other file. The lint reads ids with the host's own rules and
+  read bound, which a test pins. It checks declarations only: it cannot tell
+  whether a sender's exact `<channel>:<id>` file shadows a bare-id one.
+  The fix is one file per person: merge a person's notes into the file that
+  carries their `ids:` rather than stamping the same id on each, and move a
+  note that is not one person's preferences out of `preferences/`.
+- **Byte-identical Markdown files.**
+
+Files under a folder named `imports`, `imported`, `generated` or
+`node_modules`, at any depth, are exempt from all three per-file findings: they
+hold the migration's preserved copies, build output and packages, which stay
+unindexed on purpose. The lint lists each such folder (outermost one, if they
+nest) with its Markdown file count, outside the findings total, so no fix links,
+moves or deletes them.
+
+The lint reads memory as an agent does, as raw text, not as rendered Markdown,
+so a path inside a code block or a quote counts. Symlinks are not followed or
+checked. It runs where its caller runs, never in the host process, so an
+agent-written tree can cost only the agent's own container.
 
 ## Memory writes
 
@@ -145,9 +227,9 @@ a hint of roughly 80 characters — headed by the three sentences that make it
 usable ("every service here is wired into this session"; "call
 `get_capabilities` with that service's name before first use"; "never run an
 interactive login and never set your own `Authorization` header"). The roster
-is what the capability budgets bound, and it is small enough that they never
-fire on real content: the widest-wired group measures 23 services / ~3.9k
-chars against a 10,000-char budget.
+is what the capability budgets bound: they cap the service count and the
+serialized size, and past either evict the last entry not marked
+`retainUnderBudget`, and only then a retained one.
 
 That third sentence is the one class of text that deliberately does **not**
 move behind the tool call. The rest of a service's prose is reference an agent
@@ -163,20 +245,16 @@ tool and endpoint names, known failure shapes — stays in the session's
 `/workspace/capabilities.json` and is served verbatim by
 `get_capabilities({ service: "<name>" })`, matched case-insensitively on the
 service name, its CLI, or its MCP namespace. This split is the fix for the
-failure the block exists to prevent: carrying every manual, that same group's
-block came to 14,307 chars, and budget eviction silently dropped the last six
-services (Hex and Looker among them) so the agent was never told it had them.
+failure the block exists to prevent: carrying every manual, a wide group's
+block overran the budget, and eviction silently dropped its last services, so
+the agent was never told it had them.
 
 Every pair then contains only the newly relevant evidence delta:
 
-1. the preference files of the conversation's involved senders, matched by name
-   slug — both the per-message display name and, resolved via the archive's
-   stable sender id, the sender's canonical `users.display_name` — and
-   injected whole — deterministic, never ranked. A file may instead open with
-   an `ids: [...]` frontmatter block declaring the person's platform sender
-   ids (colon-namespaced for an exact match, or bare for a raw suffix shared
-   across sibling-bot namespaces); an id match wins over name matching and the
-   frontmatter itself is stripped before injection;
+1. the preference files of the conversation's involved senders, matched only
+   by the platform sender ids each file declares in its `ids:` frontmatter
+   (above), never by name, and injected with the frontmatter stripped:
+   deterministic, never ranked;
 2. up to three lexical archive excerpts, preferring the current thread;
 3. a separately bounded exact Slack/Discord permalink lane when the input
    contains a supported message link;

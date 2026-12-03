@@ -67,28 +67,20 @@ export interface AskMark {
 }
 
 export const UNCLAIMED_ALERT_MS = 2 * 60 * 60_000;
-export const UNANSWERED_REMINDER_MS = 24 * 60 * 60_000;
-
-export interface AlertPlan {
-  alert: Ask[];
-  remind: Ask[];
-}
 
 /**
  * Asks raised before the backstop existed (`sinceMs`) were never promised an alert; alerting them at once would bury
- * the live ones. A reminder is the last word on an ask.
+ * the live ones.
  */
-export function planAlerts(asks: Ask[], marks: Map<string, AskMark>, nowMs: number, sinceMs: number): AlertPlan {
-  const plan: AlertPlan = { alert: [], remind: [] };
+export function planAlerts(asks: Ask[], marks: Map<string, AskMark>, nowMs: number, sinceMs: number): Ask[] {
+  const alert: Ask[] = [];
   for (const ask of asks) {
     if (!ask.forOperator) continue;
     const askedMs = parseUtcTimestampMs(ask.askedAt);
     if (askedMs === null || askedMs < sinceMs) continue;
     const mark = marks.get(ask.id);
     if (mark?.resolved_at || mark?.reminded_at) continue;
-    const age = nowMs - askedMs;
-    if (age >= UNANSWERED_REMINDER_MS) plan.remind.push(ask);
-    else if (age >= UNCLAIMED_ALERT_MS && !mark?.claimed_at && !mark?.alerted_at) plan.alert.push(ask);
+    if (nowMs - askedMs >= UNCLAIMED_ALERT_MS && !mark?.claimed_at && !mark?.alerted_at) alert.push(ask);
   }
-  return plan;
+  return alert;
 }

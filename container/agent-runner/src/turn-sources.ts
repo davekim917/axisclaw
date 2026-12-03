@@ -93,11 +93,18 @@ function canonicalJson(value: unknown): string {
   return JSON.stringify(value) ?? 'null';
 }
 
+/**
+ * Looker's own usage logs (System Activity; `i__looker` on older instances) answer which Explores and Looks exist and
+ * who ran them. Like a catalog view in Snowflake they are metadata, not data a reply rests on.
+ */
+const LOOKER_ACTIVITY_MODELS = new Set(['system__activity', 'i__looker']);
+
 function recognizeLooker(tool: string, args: unknown, env: NodeJS.ProcessEnv): Recognized | null {
   const a = (args && typeof args === 'object' ? args : {}) as Record<string, unknown>;
   if (tool === 'query') {
     const model = str(a.model);
     const explore = str(a.explore);
+    if (model && LOOKER_ACTIVITY_MODELS.has(model.toLowerCase())) return null;
     return {
       system: 'looker',
       objects: model && explore ? [{ kind: 'explore', model, explore, query: lookerQueryDefinition(a, env) }] : [],

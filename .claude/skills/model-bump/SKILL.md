@@ -35,9 +35,13 @@ grep -E '^\s*CODEX_MODEL=' .env
 pnpm exec tsx scripts/q.ts data/v2.db "select mga.id, mg.name, mga.agent_group_id, mga.default_model, mga.default_effort from messaging_group_agents mga join messaging_groups mg on mg.id = mga.messaging_group_id where coalesce(mga.default_model,'') <> '' or coalesce(mga.default_effort,'') <> ''"
 # Scheduled-task pins
 ncl tasks list --json   # rows with model_pin / effort_pin
-# Host-side Codex defaults outside the fleet: a `model =` line in either config sets the default for every host codex call that passes no `-m`
-grep -Hn '^model = ' ~/.codex/config.toml ~/.codex-secondary/config.toml   # remove the line so Codex uses its own current default
-# Full model ids written into plugins (Codex has no aliases): review commands, dispatch rubric codex tiers, lints that assert the string
+# Reviewer and verifier commands name no Codex id: they pass `-m sol`, and codex-exec.sh (also the `codex` shim on the host PATH and in containers)
+# resolves it from CODEX_FAMILY_DEFAULTS at call time and gives every new `codex exec` run with no model and no `--oss` the sol id (resume and fork keep their thread's). Nothing to edit there on a bump.
+# A `model =` line still governs codex started outside that wrapper (interactive, app-server, top-level `codex review`); with none, codex runs
+# the first listed model of its server catalog (`codex debug models`). Set an existing line to the new Sol id.
+grep -Hn '^model = ' ~/.codex/config.toml ~/.codex-secondary/config.toml
+# Full model ids written into plugins or trunk instructions: none should remain. A hit in a command is a regression to fix, not to bump;
+# recorded runs (docs/specs/*/run.md, evals/review-recall/cases) and test fixtures are history and stay as written.
 grep -rnE 'gpt-[0-9]' ~/plugins --include=*.md --include=*.json --include=*.mjs --include=*.toml -l --exclude-dir=node_modules --exclude-dir=.git
 # Subagent defs: group-local, then plugin agents
 grep -rHE '^(model|effort):' groups/*/.claude/agents

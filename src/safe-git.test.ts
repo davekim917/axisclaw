@@ -90,3 +90,16 @@ describe('safeGitArgs filter neutralization', () => {
     ).toThrow(/missing environment variable/);
   });
 });
+
+describe('safeGitArgs config discovery', () => {
+  it('stops reading the repository config at the timeout it is given', () => {
+    const config = path.join(root, 'config');
+    const fifo = path.join(root, 'included');
+    execFileSync('mkfifo', [fifo]);
+    fs.writeFileSync(config, `[include]\n\tpath = ${fifo}\n`);
+    const started = Date.now();
+
+    expect(() => safeGitArgs(['status'], config, [], { timeoutMs: 300 })).toThrow();
+    expect(Date.now() - started).toBeLessThan(5_000);
+  });
+});

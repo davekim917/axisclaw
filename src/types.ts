@@ -30,6 +30,7 @@ export interface ContainerConfigRow {
   security_json: string | null; // JSON: SecurityConfig | null
   timezone: string | null; // IANA id; NULL = follow the install-global timezone
   speed: string | null; // provider speed tier ('standard' | 'fast' for claude); NULL = provider default
+  owner_only?: number | null; // last owner_only verdict read from container.json; NULL = never seen protected
   updated_at: string;
 }
 
@@ -225,7 +226,15 @@ export interface PendingQuestion {
 
 // ── Pending approvals (central DB) ──
 
-export const PENDING_APPROVAL_STATUSES = ['pending', 'approved', 'rejected', 'expired', 'awaiting_reason'] as const;
+export const PENDING_APPROVAL_STATUSES = [
+  'pending',
+  'approved',
+  'rejected',
+  'expired',
+  'awaiting_reason',
+  'superseded',
+  'delivered',
+] as const;
 type PendingApprovalStatus = (typeof PENDING_APPROVAL_STATUSES)[number];
 
 export interface PendingApproval {

@@ -5,6 +5,7 @@
 # dirs only, no network. The gate-side wiring is covered by
 # smoke-pr-gate.test.sh section 5k.
 set -euo pipefail
+export PYTHONDONTWRITEBYTECODE=1
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 TOOL="$SCRIPT_DIR/smoke-journeys.py"
@@ -352,7 +353,7 @@ marker branch-scope-crossing blocked '[]'; marker mobile-scan-return completed '
 expect 5-packet-issued-is-terminal '.ready == true' "$(barrier)"
 marker mobile-scan-return pass '["manual-packet.md"]'
 expect 5-packet-is-not-a-pass 'any(.invalidReasons[]; test("named tester"))' "$(barrier)"
-mkdir -p "$RUN/manual-results"; printf 'passed on build 412 by the named tester' > "$RUN/manual-results/mobile-scan-return.md"
+mkdir -p "$RUN/manual-results"; printf 'passed on build 9012 by the named tester' > "$RUN/manual-results/mobile-scan-return.md"
 marker mobile-scan-return pass '["manual-results/mobile-scan-return.md"]'
 expect 5-recorded-result-passes '.ready == true' "$(barrier)"
 new_run '[{"id":"mobile-scan-return","kind":"floor","evidence":"api"},{"id":"branch-scope-crossing","kind":"floor","evidence":"api"}]'

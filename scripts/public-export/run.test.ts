@@ -16,6 +16,7 @@ import {
   loadExportPolicy,
   parseAuthor,
   policyDir,
+  verdictLine,
 } from './run.js';
 
 function gitInit(dir: string): void {
@@ -220,10 +221,15 @@ describe('the AI hold store', () => {
     ['a record with fewer quotes than findings', JSON.stringify([{ ...record, findings: [], texts: record.texts }])],
     [
       'a record with a finding none of its quotes stands for',
-      JSON.stringify([{ ...record, findings: [...record.findings, { file: 'src/b.ts', text: 'another zz-acme line' }] }]),
+      JSON.stringify([
+        { ...record, findings: [...record.findings, { file: 'src/b.ts', text: 'another zz-acme line' }] },
+      ]),
     ],
     ['a record with a quote too short to stand for its line', JSON.stringify([{ ...record, texts: ['zz-acme'] }])],
-    ['a record quoting part of a finding that elides nothing', JSON.stringify([{ ...record, texts: ['use the zz-acme'] }])],
+    [
+      'a record quoting part of a finding that elides nothing',
+      JSON.stringify([{ ...record, texts: ['use the zz-acme'] }]),
+    ],
   ])('fails the run on a store that is %s', (_name, text) => {
     const file = path.join(dir, 'ai-holds.json');
     fs.writeFileSync(file, text);
@@ -243,6 +249,27 @@ describe('the AI hold store', () => {
     expect(deps.readHeldDetail()).toBeNull();
     deps.writeHeldDetail({ sha: 'abc', aiFindings: record.findings });
     expect(deps.readHeldDetail()).toEqual({ sha: 'abc', aiFindings: record.findings });
+  });
+});
+
+describe('verdictLine', () => {
+  const status = { at: '2026-01-01T00:00:00.000Z', dryRun: false, lastPublished: null, lastPassing: null };
+
+  it('names the held commit and what kind of hold it is, never a path, a detail or an error', () => {
+    const reasons = [
+      { source: 'scanner' as const, where: 'assets/private-client.png', category: 'unreviewed-binary' },
+      { source: 'scanner' as const, where: 'tree', category: 'discovery-problem:private-client is unreadable' },
+      { source: 'ai' as const, where: 'earlier run', category: 'recorded-ai-hold' },
+      { source: 'ai' as const, where: 'ai read batch 2/3', category: 'recorded-ai-hold' },
+    ];
+    expect(verdictLine({ ...status, status: 'held', held: { sha: 'abc123', reasons } })).toBe(
+      'public export: held abc123: scanner unreviewed-binary, scanner discovery-problem, ai recorded-ai-hold',
+    );
+    expect(verdictLine({ ...status, status: 'failed', error: 'private-client: bad JSON' })).toBe(
+      'public export: failed',
+    );
+    expect(verdictLine({ ...status, status: 'ok' })).toBe('public export: ok');
+    expect(verdictLine(null)).toBe('public export: failed, and no status was written');
   });
 });
 

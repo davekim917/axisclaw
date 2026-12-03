@@ -139,10 +139,24 @@ describe('card pointer wiring', () => {
 
     await vi.waitFor(() => expect(sendCardPointer).toHaveBeenCalledTimes(1));
     const [row] = await getPendingApprovalsByAction('test_action');
-    expect(sendCardPointer).toHaveBeenCalledWith(row.approval_id, threaded);
+    expect(sendCardPointer).toHaveBeenCalledWith(row.approval_id, threaded, undefined);
 
     await editApprovalCard(row, 'edited');
     expect(sendCardPointer).toHaveBeenCalledTimes(1);
+  });
+
+  it('hands the pointer what was posted ahead of the card, so a copy carries it too', async () => {
+    setDeliveryAdapter(okAdapter);
+    const threaded = await threadSession();
+    const before = { text: 'All of it.', files: [{ filename: 'all.txt', data: Buffer.from('all') }] };
+
+    expect(await requestApprovalOutcome({ ...base, session: threaded, deliveryTarget: 'thread', before })).toBe(
+      'posted',
+    );
+
+    await vi.waitFor(() => expect(sendCardPointer).toHaveBeenCalledTimes(1));
+    const [row] = await getPendingApprovalsByAction('test_action');
+    expect(sendCardPointer).toHaveBeenCalledWith(row.approval_id, threaded, before);
   });
 
   it('sends no pointer for a card already delivered to an admin DM', async () => {

@@ -134,6 +134,9 @@ function rest(method: string, path: string, body: Record<string, unknown>, auth?
     return [201, { ...thread, id: ANCHOR }];
   }
   if (method === 'POST' && /^\/channels\/\d+\/messages$/.test(path)) {
+    // Discord refuses plain content on a Components V2 message.
+    if ((Number(body.flags) & (1 << 15)) !== 0 && body.content !== undefined)
+      return [400, { message: 'Invalid Form Body', code: 50035 }];
     posted.push({ path, body });
     return [200, { id: '123456789000000099', channel_id: path.split('/')[2], content: body.content, author: botUser }];
   }
@@ -145,11 +148,52 @@ function rest(method: string, path: string, body: Record<string, unknown>, auth?
   return [404, { message: 'Unknown', code: 0 }];
 }
 
+interface Upload {
+  field: string;
+  filename: string;
+  contentType: string;
+  data: Buffer;
+}
+
+/** A multipart post, as discord.js sends one with files: its `payload_json` part is the body, its files ride along. */
+function multipart(raw: Buffer, boundary: string): Record<string, unknown> {
+  const body: Record<string, unknown> = {};
+  const files: Upload[] = [];
+  const delimiter = Buffer.from(`--${boundary}`);
+  let at = raw.indexOf(delimiter);
+  while (at !== -1) {
+    const next = raw.indexOf(delimiter, at + delimiter.length);
+    if (next === -1) break;
+    const part = raw.subarray(at + delimiter.length + 2, next - 2);
+    const split = part.indexOf('\r\n\r\n');
+    const head = part.subarray(0, split).toString();
+    const data = part.subarray(split + 4);
+    const field = /name="([^"]+)"/.exec(head)?.[1] ?? '';
+    const filename = /filename="([^"]+)"/.exec(head)?.[1];
+    if (field === 'payload_json') Object.assign(body, JSON.parse(data.toString()));
+    else if (filename)
+      files.push({
+        field,
+        filename,
+        contentType: /content-type:\s*(\S+)/i.exec(head)?.[1] ?? '',
+        data: Buffer.from(data),
+      });
+    at = next;
+  }
+  return { ...body, ...(files.length ? { files } : {}) };
+}
+
 function readBody(req: http.IncomingMessage): Promise<Record<string, unknown>> {
   return new Promise((resolve) => {
-    let raw = '';
-    req.on('data', (chunk) => (raw += chunk));
-    req.on('end', () => resolve(raw && (req.headers['content-type'] ?? '').includes('json') ? JSON.parse(raw) : {}));
+    const chunks: Buffer[] = [];
+    req.on('data', (chunk: Buffer) => chunks.push(chunk));
+    req.on('end', () => {
+      const raw = Buffer.concat(chunks);
+      const type = req.headers['content-type'] ?? '';
+      const boundary = /boundary=(?:"([^"]+)"|([^;]+))/.exec(type);
+      if (raw.length && boundary) resolve(multipart(raw, (boundary[1] ?? boundary[2])!));
+      else resolve(raw.length && type.includes('json') ? JSON.parse(raw.toString()) : {});
+    });
   });
 }
 
@@ -486,6 +530,82 @@ describe('Discord inbound and outbound through the real adapter and discord.js g
     expect(JSON.stringify(posted)).toContain('a reply from the agent');
   });
 
+  // Discord quotes only a run of lines that each start `> `, and ends a list at a line that starts with neither a
+  // space nor a list marker. Lettered sub-items are not list markers on either side.
+  it.each([
+    {
+      shape: 'a quote holding numbered items with lettered and bullet sub-items, a blank quote line, then text',
+      text: [
+        'Here is the draft:',
+        '',
+        '> Hi team - quick plan for the launch:',
+        '> 1. Ship the beta on Monday.',
+        '>     a. Alex owns the release notes',
+        '>     b. Sam checks the dashboards',
+        '> 2. Collect feedback for a week.',
+        '>     - a survey link in the app',
+        '>     - office hours on Thursday',
+        '>',
+        '> Does that work for everyone?',
+        '',
+        "Say send and I'll post it.",
+      ].join('\n'),
+      sent: [
+        'Here is the draft:',
+        '',
+        '> Hi team - quick plan for the launch:',
+        '> 1. Ship the beta on Monday.',
+        '>    a. Alex owns the release notes',
+        '>    b. Sam checks the dashboards',
+        '> 2. Collect feedback for a week.',
+        '>    - a survey link in the app',
+        '>    - office hours on Thursday',
+        '> Does that work for everyone?',
+        '',
+        "Say send and I'll post it.",
+      ].join('\n'),
+    },
+    {
+      shape: 'a numbered list with lettered sub-items outside a quote',
+      text: '1. Ship the beta.\n    a. Alex owns the notes\n2. Collect feedback.',
+      sent: '1. Ship the beta.\n   a. Alex owns the notes\n2. Collect feedback.',
+    },
+    {
+      shape: 'a code block after text in a list item, unchanged',
+      text: '1. Create the script:\n\n   ```python\n   import os\n   ```\n2. Run it.',
+      sent: '1. Create the script:\n\n   ```python\nimport os\n```\n2. Run it.',
+    },
+    {
+      shape: 'a two-line quote',
+      text: '> first line of the quote\n> second line of the quote',
+      sent: '> first line of the quote\n> second line of the quote',
+    },
+    {
+      shape: 'a quote of one-line paragraphs, unchanged',
+      text: 'Intro.\n\n> One line quoted.\n>\n> Another paragraph, one line.\n\nAfter.',
+      sent: 'Intro.\n\n> One line quoted.\n> Another paragraph, one line.\n\nAfter.',
+    },
+    {
+      shape: 'an indented code block holding a `>` line, unchanged',
+      text: 'Run this:\n\n    echo one\n    > not a quote\n\nDone.',
+      sent: 'Run this:\n\n```\necho one\n> not a quote\n```\n\nDone.',
+    },
+    {
+      shape: 'a fenced block holding quote lines, unchanged',
+      text: 'Example:\n\n```\n> quoted inside a fence\n>     a. still code\n```\n\nDone.',
+      sent: 'Example:\n\n```\n> quoted inside a fence\n>     a. still code\n```\n\nDone.',
+    },
+  ])('posts $shape as Discord renders it', async ({ text, sent }) => {
+    const adapter = registry.getChannelAdapterExact('discord')!;
+    posted.length = 0;
+    await adapter.deliver(`discord:${GUILD}:${CHANNEL}`, `discord:${GUILD}:${CHANNEL}:${THREAD}`, {
+      kind: 'chat',
+      content: { text },
+    });
+
+    expect(posted.map((p) => p.body.content)).toEqual([sent]);
+  });
+
   it('posts an agent card as a Components V2 message, with no embed a client could hide', async () => {
     const adapter = registry.getChannelAdapterExact('discord')!;
     posted.length = 0;
@@ -522,6 +642,52 @@ describe('Discord inbound and outbound through the real adapter and discord.js g
       .map((c) => c.content)
       .join('\n');
     for (const piece of ['Weekly deploys', 'Deploys', '12', 'ledger-api']) expect(text).toContain(piece);
+  });
+
+  it('posts a card Chart as a PNG it uploads with the message, shown from the card by its attachment name', async () => {
+    const adapter = registry.getChannelAdapterExact('discord')!;
+    posted.length = 0;
+    await adapter.deliver(`discord:${GUILD}:${CHANNEL}`, `discord:${GUILD}:${CHANNEL}:${THREAD}`, {
+      kind: 'chat-sdk',
+      content: {
+        type: 'card',
+        fallbackText: 'Signups: Mon 212, Tue 198',
+        spec: {
+          root: 'card',
+          elements: {
+            card: { type: 'Card', props: { title: 'Signups' }, children: ['trend'] },
+            trend: {
+              type: 'Chart',
+              props: {
+                title: 'Daily signups',
+                chart: {
+                  type: 'line',
+                  categories: ['Mon', 'Tue'],
+                  series: [
+                    { name: 'This week', values: [212, 198] },
+                    { name: 'Last week', values: [188, 190] },
+                  ],
+                },
+              },
+              children: [],
+            },
+          },
+        },
+      },
+    });
+
+    expect(posted).toHaveLength(1);
+    const { body } = posted[0]!;
+    expect(body.flags).toBe(1 << 15);
+    expect(body.attachments).toEqual([{ id: 0, filename: 'chart_0.png' }]);
+    const [container] = body.components as Array<{ components: Array<{ type: number; items?: unknown[] }> }>;
+    expect(container!.components.find((c) => c.type === 12)!.items).toEqual([
+      { media: { url: 'attachment://chart_0.png' }, description: expect.stringContaining('This week') },
+    ]);
+    const [upload] = body.files as Upload[];
+    expect(upload).toMatchObject({ filename: 'chart_0.png', contentType: 'image/png' });
+    expect(upload!.data.subarray(0, 8)).toEqual(Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]));
+    expect(upload!.data.length).toBeGreaterThan(5_000);
   });
 
   it('opens the thread on an anchor message that has none, then posts the card in it', async () => {

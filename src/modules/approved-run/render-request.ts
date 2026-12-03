@@ -1,7 +1,8 @@
 /**
  * The Render request an agent proposes, judged in-tree: Render has no classifier to pin, so this table is the whole
  * policy. A request is accepted only as one of the operations below, against a resource the target lists, with a
- * body of exactly the shape that operation allows. Everything else is denied and nothing is shown.
+ * body of exactly the shape that operation allows. Everything else is denied and nothing is shown. A batch is an
+ * ordered list of such requests under one card; one call that fails these checks denies the whole batch.
  */
 import { createHash } from 'node:crypto';
 
@@ -26,9 +27,15 @@ export interface RenderClassification {
   key: string | null;
   /** The request exactly as it will be sent; its sha256 binds the card. */
   request: RenderRequest | null;
+  /** A batch: each call classified on its own, in the order they are sent. The fields above are then null. */
+  calls?: RenderClassification[];
 }
 
+export const MAX_CALLS = 20;
+
 const MAX_BODY_BYTES = 64 * 1024;
+/** OneCLI's held request carries at most 8 KiB of its body, and a job is approved by matching all of it. */
+const MAX_JOB_BODY_BYTES = 8 * 1024;
 const DOMAIN_RE = /^(?=.{1,253}$)([a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$/;
 const METHODS = new Set<string>(['POST', 'PUT', 'PATCH', 'DELETE']);
 /** Characters a path segment may hold; nothing that could re-route the request once a URL parser reads it. */
@@ -81,7 +88,9 @@ const OPS: OpSpec[] = [
       typeof b.startCommand === 'string' &&
       b.startCommand.trim() !== '' &&
       (b.planId === undefined || typeof b.planId === 'string')
-        ? null
+        ? Buffer.byteLength(JSON.stringify(b), 'utf8') <= MAX_JOB_BODY_BYTES
+          ? null
+          : `a job body may be at most ${MAX_JOB_BODY_BYTES / 1024} KB`
         : 'the body must be {"startCommand": "<command>"} with an optional "planId"',
   },
   {
@@ -147,6 +156,23 @@ function matchTemplate(
 }
 
 export function classifyRenderRequest(target: RenderTarget, raw: unknown): RenderClassification {
+  if (isPlainObject(raw) && 'calls' in raw) return classifyBatch(target, raw);
+  return classifyCall(target, raw);
+}
+
+function classifyBatch(target: RenderTarget, raw: Record<string, unknown>): RenderClassification {
+  if (!exactKeys(raw, ['calls'])) return deny('a batch may hold only calls');
+  const list = raw.calls;
+  if (!Array.isArray(list) || list.length === 0 || list.length > MAX_CALLS) {
+    return deny(`calls must be a list of 1 to ${MAX_CALLS} requests`);
+  }
+  const calls = list.map((call) => classifyCall(target, call));
+  const denyReasons = calls.flatMap((c, i) => c.denyReasons.map((r) => `call ${i + 1}: ${r}`));
+  if (denyReasons.length) return { ...deny(denyReasons[0]), denyReasons };
+  return { tier: 'card', denyReasons: [], op: null, resource: null, key: null, request: null, calls };
+}
+
+function classifyCall(target: RenderTarget, raw: unknown): RenderClassification {
   if (!isPlainObject(raw)) return deny('the request must be an object with method, path and body');
   if (!exactKeys(raw, ['method', 'path'], ['body'])) return deny('the request may hold only method, path and body');
   const { method, path, body } = raw;
@@ -166,6 +192,12 @@ export function classifyRenderRequest(target: RenderTarget, raw: unknown): Rende
     if (!target.resources[m.id]) return deny(`resource ${m.id} is not one this target may change`);
     if (!op.resourcePrefixes.some((p) => m.id.startsWith(`${p}-`))) {
       return deny(`this operation does not apply to resource ${m.id}`);
+    }
+    const resource = target.resources[m.id];
+    if (op.kind === 'job' && resource.oneOffJobs === false) {
+      return deny(
+        `one-off jobs on ${resource.label} (${m.id}) are blocked at the gateway, so an approved card could not run them; tell the operator instead of proposing one`,
+      );
     }
     const bodyProblem = op.body(body);
     if (bodyProblem) return deny(bodyProblem);
@@ -198,4 +230,29 @@ function canonicalRequest(request: RenderRequest): string {
 
 export function requestSha(request: RenderRequest): string {
   return createHash('sha256').update(canonicalRequest(request)).digest('hex');
+}
+
+/** What the card binds: one request's sha256, or for a batch the sha256 of every call in order; null when denied. */
+export function classificationSha(c: RenderClassification): string | null {
+  if (c.calls) {
+    const parts = c.calls.map((call) => (call.request ? canonicalRequest(call.request) : null));
+    if (parts.includes(null)) return null;
+    return createHash('sha256')
+      .update(JSON.stringify(['batch', ...parts]))
+      .digest('hex');
+  }
+  return c.request ? requestSha(c.request) : null;
+}
+
+const JOB_ID_RE = /^[A-Za-z0-9_-]{1,64}$/;
+
+/** The id of the job a one-off job call started, from Render's answer; null for any other call or answer. */
+export function jobIdOf(c: RenderClassification, body: unknown): string | null {
+  if (c.op !== 'job' || !isPlainObject(body)) return null;
+  return typeof body.id === 'string' && JOB_ID_RE.test(body.id) ? body.id : null;
+}
+
+/** The calls a classification sends, in order: a single request is a batch of one. */
+export function callsOf(c: RenderClassification): RenderClassification[] {
+  return c.calls ?? [c];
 }

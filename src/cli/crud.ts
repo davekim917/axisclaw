@@ -42,6 +42,11 @@ export interface ColumnDef {
    * per-channel overrides NULL (fall through to the group default) and `''` (suppress it) differ.
    */
   nullable?: boolean;
+  /**
+   * Other keys accepted for this flag, already in normalized form, for a caller in another repository that cannot
+   * change in step. Not shown in help; giving both spellings is refused.
+   */
+  aliases?: string[];
 }
 
 export interface CustomOperation {
@@ -60,6 +65,8 @@ export interface CustomOperation {
   examples?: string[];
   /** Operator-only: never runnable from inside a container (see CommandDef.hostOnly). */
   hostOnly?: boolean;
+  /** See CommandDef.hostOnlyArgs. */
+  hostOnlyArgs?: readonly string[];
   groupScopeVerb?: boolean;
   handler: (args: Record<string, unknown>, ctx: CallerContext) => Promise<unknown>;
   /** Presentational renderer for human mode — see CommandDef.formatHuman. */
@@ -431,12 +438,34 @@ function genericDelete(def: ResourceDef) {
 // parseArgs helper: normalizes --hyphen-keys to underscore_keys
 // ---------------------------------------------------------------------------
 
+function argKey(raw: string): string {
+  return raw.replace(/-/g, '_');
+}
+
 function normalizeArgs(raw: Record<string, unknown>): Record<string, unknown> {
-  const out: Record<string, unknown> = {};
-  for (const [k, v] of Object.entries(raw)) {
-    out[k.replace(/-/g, '_')] = v;
+  return Object.fromEntries(Object.entries(raw).map(([k, v]) => [argKey(k), v]));
+}
+
+const PROTOTYPE_ARG_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
+
+/**
+ * Why a request's args cannot be dispatched, or undefined. The guard reads the args as sent and a handler reads them
+ * after `normalizeArgs`, so a key that normalizes onto the prototype, or two spellings of one flag carrying different
+ * values, would let the handler act on an argument the guard never saw. Equal-valued spellings pass: dispatch's
+ * auto-fill adds the underscore form beside a client's hyphen form, and an approval replays that frame.
+ */
+export function requestArgsProblem(args: Record<string, unknown>): string | undefined {
+  const seen = new Map<string, string>();
+  for (const key of Object.keys(args)) {
+    const name = argKey(key);
+    if (PROTOTYPE_ARG_KEYS.has(name)) return `"${key}" is not an argument name`;
+    const prior = seen.get(name);
+    if (prior !== undefined && !Object.is(args[prior], args[key])) {
+      return `"${prior}" and "${key}" name the same flag with different values`;
+    }
+    seen.set(name, key);
   }
-  return out;
+  return undefined;
 }
 
 // ---------------------------------------------------------------------------
@@ -450,6 +479,21 @@ function normalizeArgs(raw: Record<string, unknown>): Record<string, unknown> {
  */
 const DISPATCH_INJECTED_KEYS = ['id', 'agent_group_id', 'group'] as const;
 
+function resolveAliases(defs: ColumnDef[], args: Record<string, unknown>): Record<string, unknown> {
+  const out = { ...args };
+  for (const def of defs) {
+    for (const alias of def.aliases ?? []) {
+      if (!Object.hasOwn(out, alias)) continue;
+      if (Object.hasOwn(out, def.name)) {
+        throw new Error(`--${def.name.replace(/_/g, '-')} and --${alias} are the same flag; give one`);
+      }
+      out[def.name] = out[alias];
+      delete out[alias];
+    }
+  }
+  return out;
+}
+
 /**
  * Validate `args` (already underscore-normalized) against a ColumnDef list:
  * unknown-flag rejection, required, enum, and type coercion per the declared
@@ -459,11 +503,12 @@ const DISPATCH_INJECTED_KEYS = ['id', 'agent_group_id', 'group'] as const;
  */
 export function validateArgs(
   defs: ColumnDef[],
-  args: Record<string, unknown>,
+  given: Record<string, unknown>,
   opts: { allowExtra?: readonly string[] } = {},
 ): Record<string, unknown> {
   const declared = new Map(defs.map((d) => [d.name, d]));
   const allowed = new Set<string>([...declared.keys(), ...(opts.allowExtra ?? DISPATCH_INJECTED_KEYS)]);
+  const args = resolveAliases(defs, given);
 
   for (const key of Object.keys(args)) {
     if (!allowed.has(key)) {
@@ -612,9 +657,12 @@ export function registerResource(def: ResourceDef): void {
         description: op.description,
         access: op.access,
         hostOnly: op.hostOnly,
+        hostOnlyArgs: op.hostOnlyArgs,
         groupScopeVerb: op.groupScopeVerb,
         resource: def.plural,
-        listArgs: (declared ?? []).filter((a) => a.multiple || a.type === 'json').map((a) => a.name),
+        listArgs: (declared ?? [])
+          .filter((a) => a.multiple || a.type === 'json')
+          .flatMap((a) => [a.name, ...(a.aliases ?? [])]),
         parseArgs: declared
           ? (raw) => {
               try {

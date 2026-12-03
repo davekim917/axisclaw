@@ -94,6 +94,18 @@ function message(body: Record<string, unknown>): string {
   return `${text.slice(0, 300)}${code}`;
 }
 
+/**
+ * Snowflake ignores a request's warehouse when the role holds no USAGE on it, without an error, and then answers a
+ * statement that needs compute with 391920 as if no warehouse had been given.
+ */
+function noWarehouseHint(answer: Record<string, unknown>, request: Record<string, unknown>): string {
+  if (answer.code !== '391920') return '';
+  const { role, warehouse } = request;
+  return typeof warehouse === 'string'
+    ? `; either ${String(role)} holds no USAGE on warehouse ${warehouse}, or that warehouse does not exist`
+    : '; no warehouse was set: the file has no USE WAREHOUSE and the target names no warehouse';
+}
+
 function transient(status: number): boolean {
   return status === 429 || status >= 500;
 }
@@ -150,7 +162,7 @@ async function runStatement(deps: ExecuteDeps, body: Record<string, unknown>, re
   // A timeout cancels the statement, but DDL may have committed before the cancel landed.
   if (res.status === 408) return { status: 'unknown', detail: `timed out: ${message(res.body)}` };
   if (res.status === 422 || !mayHaveRun)
-    return { status: 'failed', detail: `HTTP ${res.status}: ${message(res.body)}` };
+    return { status: 'failed', detail: `HTTP ${res.status}: ${message(res.body)}${noWarehouseHint(res.body, body)}` };
   return { status: 'unknown', detail: `HTTP ${res.status} after Snowflake may have taken it: ${message(res.body)}` };
 }
 
@@ -330,10 +342,19 @@ async function runClaimed(
   return settle({ kind: 'done', steps: done, total: steps.length });
 }
 
+/** A step's last entry in the log, as far as the log can be read. */
+export interface StepRecord {
+  status: string;
+  http?: number;
+  jobId?: string;
+}
+
 export interface InterruptedRun {
   meta: RunMeta & { steps: number };
   ran: number;
   open: number | null;
+  /** By step number. */
+  records: Map<number, StepRecord>;
   /** The step log exists but could not be read, so nothing is known about what ran. */
   logUnreadable?: true;
 }
@@ -365,10 +386,11 @@ function interruptedRun(dir: string, name: string): InterruptedRun | null {
     // eslint-disable-next-line no-catch-all/no-catch-all -- any read failure means nothing is known of what ran, which is itself the report
   } catch (err) {
     log.error('Approved-run step log unreadable; reporting its outcome as unknown', { run: name, err });
-    return { meta: m as RunMeta & { steps: number }, ran: 0, open: null, logUnreadable: true };
+    return { meta: m as RunMeta & { steps: number }, ran: 0, open: null, records: new Map(), logUnreadable: true };
   }
   let ran = 0;
   let open: number | null = null;
+  const records = new Map<number, StepRecord>();
   for (const line of lines) {
     let entry: unknown;
     try {
@@ -377,16 +399,21 @@ function interruptedRun(dir: string, name: string): InterruptedRun | null {
     } catch {
       break;
     }
-    const e = entry as { step?: unknown; status?: unknown } | null;
+    const e = entry as { step?: unknown; status?: unknown; http?: unknown; jobId?: unknown } | null;
     // Anything that is not a step entry ends what the log can prove, like a torn line.
     if (!e || typeof e !== 'object' || typeof e.step !== 'number' || typeof e.status !== 'string') break;
+    records.set(e.step, {
+      status: e.status,
+      ...(typeof e.http === 'number' ? { http: e.http } : {}),
+      ...(typeof e.jobId === 'string' ? { jobId: e.jobId } : {}),
+    });
     if (e.status === 'ok') {
       ran = e.step;
       open = null;
     } else if (e.status === 'failed') open = null;
     else open = e.step;
   }
-  return { meta: m as RunMeta & { steps: number }, ran, open };
+  return { meta: m as RunMeta & { steps: number }, ran, open, records };
 }
 
 /** Runs a dead host left mid-flight: what its log proves ran, and the step whose outcome nobody saw. */

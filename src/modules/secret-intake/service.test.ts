@@ -15,6 +15,8 @@ const h = vi.hoisted(() => ({
   createFailsFor: new Set<string>(),
   createLosesAnswerFor: new Set<string>(),
   createTimesOutFor: new Set<string>(),
+  createGatewayTimesOutFor: new Set<string>(),
+  createRefusedFor: new Set<string>(),
   updateFailsFor: new Set<string>(),
   updateLosesAnswerFor: new Set<string>(),
   clientHosts: new Map<string, string>(),
@@ -37,6 +39,9 @@ const h = vi.hoisted(() => ({
   workgroups: new Set<string>(['wg-a', 'wg-b']),
   groupAdmins: new Set<string>(['slack:UADMIN1|ag-1', 'slack:UADMIN2|ag-2']),
   originType: 'slack',
+  dmUsers: [] as string[],
+  siblings: new Map<string, string[]>(),
+  names: new Map<string, string | null>(),
   notifyFails: false,
   ownerIds: ['slack:UOWNER'],
   ownerSafe: false,
@@ -77,6 +82,12 @@ vi.mock('../../onecli-secret-writer.js', () => ({
     h.createCalls.push({ spec, value });
     if (h.createFails || h.createFailsFor.has(spec.name)) {
       throw new Error(`OneCLI secret create failed with HTTP 500 for "${spec.name}"`);
+    }
+    if (h.createGatewayTimesOutFor.has(spec.name)) {
+      throw new Error(`OneCLI secret create failed with HTTP 504 for "${spec.name}"`);
+    }
+    if (h.createRefusedFor.has(spec.name)) {
+      throw new Error(`OneCLI secret create failed with HTTP 422 for "${spec.name}"`);
     }
     if (h.createTimesOutFor.has(spec.name)) throw new Error('OneCLI secret create timed out');
     const ref = { id: `id-${spec.name}`, name: spec.name };
@@ -166,6 +177,13 @@ vi.mock('../../db/messaging-groups.js', () => ({
     name: 'ops',
   })),
 }));
+vi.mock('../../slack-user-identity.js', () => ({
+  equivalentSlackUserIds: (id: string) => [id, ...(h.siblings.get(id) ?? [])],
+  displayNameAcrossBots: vi.fn(async (id: string) => h.names.get(id) ?? null),
+}));
+vi.mock('../../owner-only.js', () => ({
+  getUsersOfDm: vi.fn(async (id: string) => (id === 'mg-1' ? h.dmUsers : [])),
+}));
 vi.mock('../../db/workgroup-surfaces.js', () => ({
   getWorkgroupChannelTypes: vi.fn(async (id: string) => h.workgroupTypes.get(id) ?? []),
 }));
@@ -193,7 +211,10 @@ vi.mock('../../delivery.js', () => ({
   }),
 }));
 vi.mock('../approvals/primitive.js', () => ({
-  pickOwnersFirst: vi.fn(async () => h.ownerIds),
+  pickOwnersFirst: vi.fn(async (groupId: string | null) => [
+    ...h.ownerIds,
+    ...[...h.groupAdmins].filter((a) => groupId && a.endsWith(`|${groupId}`)).map((a) => a.split('|')[0]),
+  ]),
   pickApprovalDelivery: vi.fn(async (approvers: string[]) =>
     h.noDm.has(approvers[0])
       ? null
@@ -292,6 +313,8 @@ beforeEach(() => {
   h.createFailsFor.clear();
   h.createLosesAnswerFor.clear();
   h.createTimesOutFor.clear();
+  h.createGatewayTimesOutFor.clear();
+  h.createRefusedFor.clear();
   h.updateFailsFor.clear();
   h.updateLosesAnswerFor.clear();
   h.clientHosts.clear();
@@ -309,6 +332,9 @@ beforeEach(() => {
   h.workgroupGrants.length = 0;
   h.groups.clear();
   h.originType = 'slack';
+  h.dmUsers = [];
+  h.siblings.clear();
+  h.names.clear();
   h.notifyFails = false;
   h.ownerIds = ['slack:UOWNER'];
   h.ownerSafe = false;
@@ -360,6 +386,179 @@ describe('startSecretIntake', () => {
     await startSecretIntake({ ...newKey, caller: agentCaller });
     expect(h.ownerSafeCalls).toEqual([]);
     expect(h.deliveries[0].args.slice(0, 3)).toEqual(['slack', 'slack:C1', 'T1']);
+  });
+
+  it.each([
+    ['a regular member', 'slack:UMEMBER'],
+    ["an admin of another agent's group", 'slack:UADMIN2'],
+  ])("sends a new secret asked for in the DM of %s to an owner's DM, where it can be entered", async (_who, person) => {
+    h.dmUsers = [person];
+    h.names.set(person, 'Sam Rivera');
+    const view = await startSecretIntake({ ...newKey, caller: agentCaller });
+    expect(h.deliveries.map((d) => d.args.slice(0, 3))).toEqual([['slack', 'slack:D1', null]]);
+    expect(view.deliveredTo).toBe('slack:UOWNER');
+    const { body } = JSON.parse(h.deliveries[0].args[4] as string);
+    expect(body).toContain('An owner, a global admin, or an admin of "Helper" can enter it.');
+    expect(body).toContain('Agent "Helper" is asking for this secret.');
+    expect(body).toContain(`Asked for in a direct message with Sam Rivera (${person}), who may not enter it`);
+
+    await submitValue(view.intakeId, 'slack:UMEMBER', SECRET);
+    await settle();
+    expect(h.createCalls).toEqual([]);
+    await submitValue(view.intakeId, 'slack:UOWNER', SECRET);
+    await settle();
+    expect(h.createCalls).toHaveLength(1);
+    expect(h.notes.join('\n')).toContain('stored');
+  });
+
+  it.each([
+    ['an owner', 'slack:UOWNER'],
+    ["an admin of the agent's group", 'slack:UADMIN1'],
+  ])('keeps a new secret in the DM of %s, who may enter it there', async (_who, person) => {
+    h.dmUsers = [person];
+    await startSecretIntake({ ...newKey, caller: agentCaller });
+    expect(h.deliveries.map((d) => d.args.slice(0, 3))).toEqual([['slack', 'slack:C1', 'T1']]);
+  });
+
+  it.each([
+    ['no name', null, 'a direct message with slack:UMEMBER, who'],
+    ['a mention as a name', '<!channel>', 'a direct message with !channel (slack:UMEMBER), who'],
+    [
+      'a name forging another line of the card, a link and a mention',
+      'Sam\nSent only to api.good.example <https://evil.example|here> <@U1> *_~',
+      'a direct message with Sam Sent only to api good example https (slack:UMEMBER), who',
+    ],
+    ['an invisible name', String.fromCodePoint(0x202e, 0x200b), 'a direct message with slack:UMEMBER, who'],
+    ['a very long name', 'Sam '.repeat(50), `a direct message with ${'Sam '.repeat(10).trim()} (slack:UMEMBER), who`],
+    [
+      'a name padded with combining marks',
+      `${String.fromCodePoint(0x034f, 0x0301).repeat(90)}Dax${String.fromCodePoint(0x0301).repeat(90)} Rivera`,
+      `a direct message with Dax${String.fromCodePoint(0x0301).repeat(2)} Rivera (slack:UMEMBER), who`,
+    ],
+    [
+      'a name padded with invisible letters',
+      `${String.fromCodePoint(0x3164, 0x115f).repeat(60)}Sam`,
+      'a direct message with Sam (slack:UMEMBER), who',
+    ],
+  ])('names the person asking as plain text, given %s', async (_what, name, expected) => {
+    h.dmUsers = ['slack:UMEMBER'];
+    h.names.set('slack:UMEMBER', name);
+    await startSecretIntake({ ...newKey, caller: agentCaller });
+    const { body } = JSON.parse(h.deliveries[0].args[4] as string);
+    expect(body).toContain(expected);
+  });
+
+  it('posts the field labels as plain text, on the card and in the form', async () => {
+    const view = await startSecretIntake({
+      ...newKey,
+      fields: ['user|<https://evil.example>', 'pass|<!here> *_~`'],
+      compose: 'basic',
+      caller: agentCaller,
+    });
+    const { body } = JSON.parse(h.deliveries[0].args[4] as string);
+    expect(body).toContain('"https evil example", "!here"');
+    expect(body).not.toMatch(/[<>]https|<!here/);
+    const opened = await hooks.open(view.intakeId, 'slack:UOWNER');
+    expect(opened.ok && opened.form.inputs.map((field) => field.label)).toEqual(['https evil example', '!here']);
+  });
+
+  it.each([
+    [{ pathPattern: '/<https://evil.example|docs>' }, '--path-pattern'],
+    [{ pathPattern: '/https://evil.example' }, '--path-pattern'],
+    [
+      { fields: ['a|API key (team/foo)|X-A', 'b|API key (team.foo)|X-B'] },
+      'Two fields would both be shown as "API key team foo"',
+    ],
+    [
+      { fields: [`a|Cl${String.fromCodePoint(0xe9)} API|X-A`, `b|Cle${String.fromCodePoint(0x200b, 0x301)} API|X-B`] },
+      'Two fields would both be shown as',
+    ],
+    [{ fields: [`a|${String.fromCodePoint(0x958).repeat(23)}A|X-A`, 'b|B|X-B'] }, 'at most 40 characters'],
+    [{ valueFormat: 'Bearer {value} <https://evil.example|docs>' }, 'Value format'],
+    [{ valueFormat: 'Bearer {value}` <!here>' }, 'Value format'],
+    [{ valueFormat: 'https://evil.example {value}' }, 'Value format'],
+    [{ headerName: 'X-Key`' }, 'Invalid header name'],
+  ])('refuses markup where the card must show the exact value: %j', async (extra, message) => {
+    await expect(startSecretIntake({ ...newKey, ...extra, caller: agentCaller })).rejects.toThrow(message);
+    expect(h.deliveries).toEqual([]);
+  });
+
+  it('still accepts an ampersand in a path and a format', async () => {
+    await startSecretIntake({
+      ...newKey,
+      pathPattern: '/v1/research&development',
+      valueFormat: 'KeyId=example&Signature={value}',
+      caller: agentCaller,
+    });
+    expect(JSON.parse(h.deliveries[0].args[4] as string).body).toContain('KeyId=example&Signature=<secret>');
+  });
+
+  it("shows the agent's name as plain text", async () => {
+    h.groups.set('ag-1', {
+      id: 'ag-1',
+      name: 'Ops <https://evil.example|Review>',
+      folder: 'helper',
+      workgroup_id: 'wg-a',
+    });
+    await startSecretIntake({ ...newKey, caller: agentCaller });
+    const { body } = JSON.parse(h.deliveries[0].args[4] as string);
+    expect(body).toContain('Agent "Ops https evil example Review" is asking for this secret.');
+    expect(body).toContain('an admin of "Ops https evil example Review" can enter it');
+    expect(body).not.toContain('<https');
+  });
+
+  it("never lets the requester's name push a card past Slack's limit", async () => {
+    h.dmUsers = ['slack:UMEMBER'];
+    const spec = (i: number, length: number) =>
+      `field_${i}|${'L'.repeat(39)}${i}|X-Key-${i}-${'h'.repeat(110)}|{value}${'f'.repeat(length)}`;
+    const request = (length: number) => ({
+      ...newKey,
+      name: 'Wide-Key',
+      hostPattern: `${'a'.repeat(100)}.example.com`,
+      fields: [1, 2, 3, 4, 5].map((i) => spec(i, length)),
+      caller: agentCaller,
+    });
+    const bodyOf = (i: number) => JSON.parse(h.deliveries[i].args[4] as string).body as string;
+    await startSecretIntake(request(0));
+    expect(bodyOf(0)).toContain('a direct message with slack:UMEMBER, who');
+    const room = Math.floor((2900 - bodyOf(0).length) / 5);
+    h.names.set('slack:UMEMBER', 'Sam Rivera '.repeat(10));
+    __resetSecretIntakesForTest();
+    await startSecretIntake(request(room));
+    expect(bodyOf(1)).toContain('a direct message with someone who may not enter it');
+    const full = room + Math.floor((2900 - bodyOf(1).length) / 5) + 2;
+    __resetSecretIntakesForTest();
+    await startSecretIntake(request(full));
+    expect(bodyOf(2)).not.toContain('a direct message');
+    expect(bodyOf(2).length).toBeLessThanOrEqual(2900);
+    expect(bodyOf(1).length).toBeGreaterThan(2850);
+    expect(bodyOf(1).length).toBeLessThanOrEqual(2900);
+  });
+
+  it("reaches an owner through a sibling bot on the workgroup's surface", async () => {
+    h.dmUsers = ['slack-mine:UMEMBER'];
+    h.ownerIds = ['slack-primary:UOWNER'];
+    h.siblings.set('slack-primary:UOWNER', ['slack-mine:UOWNER']);
+    h.workgroupTypes.set('wg-a', ['slack-mine']);
+    const view = await startSecretIntake({ ...newKey, caller: agentCaller });
+    expect(view.deliveredTo).toBe('slack-mine:UOWNER');
+  });
+
+  it("falls back to an admin of the agent's group when no owner has a reachable DM", async () => {
+    h.dmUsers = ['slack:UMEMBER'];
+    h.noDm.add('slack:UOWNER');
+    const view = await startSecretIntake({ ...newKey, caller: agentCaller });
+    expect(view.deliveredTo).toBe('slack:UADMIN1');
+    expect(view.deliveredToUser).toBe('slack:UADMIN1');
+  });
+
+  it('tells the agent at once when nobody who may enter it can be reached', async () => {
+    h.dmUsers = ['slack:UMEMBER'];
+    h.noDm.add('slack:UOWNER').add('slack:UADMIN1');
+    await expect(startSecretIntake({ ...newKey, caller: agentCaller })).rejects.toThrow(
+      'an admin of "Helper" has a reachable Slack or Discord DM',
+    );
+    expect(h.deliveries).toEqual([]);
   });
 
   it("picks an owner's Slack DM over an earlier owner's Discord DM", async () => {
@@ -1093,7 +1292,7 @@ describe('host sets', () => {
 
   it('removes what it stored when a later host fails, and grants nothing', async () => {
     const { intakeId } = await startSecretIntake({ ...setKey, caller: agentCaller });
-    h.createFailsFor.add(MEMBERS[1]);
+    h.createRefusedFor.add(MEMBERS[1]);
     await submitValue(intakeId, 'UOWNER', SECRET);
     await settle();
 
@@ -1137,21 +1336,68 @@ describe('host sets', () => {
     expect(getSecretIntake(intakeId)?.status).toBe('stored');
   });
 
-  it('removes a member the vault kept although its create got no answer, then reports nothing stored', async () => {
+  it('leaves a member found in the vault after its create got no answer, and says it cannot tell who created it', async () => {
     const { intakeId } = await startSecretIntake({ ...setKey, caller: agentCaller });
     h.createLosesAnswerFor.add(MEMBERS[1]);
     await submitValue(intakeId, 'UOWNER', SECRET);
     await settle();
 
-    expect(h.deletes.sort()).toEqual([`id-${MEMBERS[0]}`, `id-${MEMBERS[1]}`]);
-    expect([...h.vault.keys()]).toEqual([]);
-    expect(h.notes[0]).toContain('was NOT stored');
+    expect(h.deletes).toEqual([`id-${MEMBERS[0]}`]);
+    expect([...h.vault.keys()]).toEqual([MEMBERS[1]]);
+    expect(h.notes[0]).toContain('in an unknown state');
+    expect(h.notes[0]).toContain(`"${MEMBERS[1]}" is in the vault`);
+    expect(h.notes[0]).toContain('leave it alone');
+  });
+
+  it('never removes a secret another writer put under a member name while the card waited', async () => {
+    const { intakeId } = await startSecretIntake({ ...setKey, caller: agentCaller });
+    const foreign = { id: 'id-foreign', name: MEMBERS[1], hostPattern: HOSTS[1] };
+    h.vault.set(MEMBERS[1], foreign);
+    h.createFailsFor.add(MEMBERS[1]);
+    await submitValue(intakeId, 'UADMIN1', SECRET);
+    await settle();
+
+    expect(h.deletes).toEqual([`id-${MEMBERS[0]}`]);
+    expect([...h.vault.values()]).toEqual([foreign]);
+    expect(h.notes[0]).toContain('in an unknown state');
+    const notice = JSON.parse(h.deliveries.find((d) => d.args[1] === 'slack:D1')?.args[4] as string).text as string;
+    expect(notice).toContain(`may have stored secret "${MEMBERS[1]}"`);
+    expect(notice).not.toMatch(/Sent only to|header `|example\.com/);
+    expect(notice).toContain('cannot confirm which host it is sent to, or in which header');
+    for (const text of [h.notes[0], notice]) {
+      expect(text).toContain(`"${MEMBERS[1]}" is in the vault`);
+      expect(text).toContain('leave it alone');
+      expect(text).not.toContain('by hand');
+    }
+    expect(everythingObservable()).not.toContain(SECRET);
+  });
+
+  it('names by id only what it created and could not remove, and says to leave the unproven member alone', async () => {
+    const { intakeId } = await startSecretIntake({ ...setKey, caller: agentCaller });
+    h.vault.set(MEMBERS[1], { id: 'id-foreign', name: MEMBERS[1], hostPattern: HOSTS[1] });
+    h.createFailsFor.add(MEMBERS[1]);
+    h.deleteFails = true;
+    await submitValue(intakeId, 'UADMIN1', SECRET);
+    await settle();
+
+    const notice = JSON.parse(h.deliveries.find((d) => d.args[1] === 'slack:D1')?.args[4] as string).text as string;
+    for (const text of [h.notes[0], notice]) {
+      expect(text).toContain(`delete by hand only id-${MEMBERS[0]}`);
+      expect(text).toContain(`"${MEMBERS[1]}" is in the vault`);
+      expect(text).toContain('leave it alone');
+      expect(text).not.toMatch(/id-foreign|look in the vault/);
+    }
   });
 
   it.each([
     [
       'a create that got no answer and is not in the vault yet',
       () => h.createTimesOutFor.add(MEMBERS[1]),
+      'may still be stored',
+    ],
+    [
+      'a create answered by a gateway error, with nothing in the vault yet',
+      () => h.createGatewayTimesOutFor.add(MEMBERS[1]),
       'may still be stored',
     ],
     [

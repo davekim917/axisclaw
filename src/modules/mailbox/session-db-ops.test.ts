@@ -1161,6 +1161,72 @@ describe('expireStalePending', () => {
       db.close();
     }
   });
+
+  it('never expires a pending provider_fallback_return system notice past maxAgeMs while expiring ordinary stale rows', () => {
+    const db = makeInboundDb();
+    try {
+      const oldTs = new Date(Date.now() - 48 * 60 * 60 * 1000).toISOString();
+      insertRow(db, { id: 'old-chat', timestamp: oldTs, kind: 'chat' });
+      insertRow(db, { id: 'old-system', timestamp: oldTs, kind: 'system' });
+      db.prepare(
+        `INSERT INTO messages_in (id, seq, kind, timestamp, status, content, process_after, series_id, trigger, on_wake)
+         VALUES ('provider-return-1', 99, 'system', ?, 'pending', ?, NULL, 'provider-return-1', 0, 1)`,
+      ).run(
+        oldTs,
+        JSON.stringify({
+          subtype: 'provider_fallback_return',
+          text: '[system] Returned to primary.',
+          _system: { kind: 'provider_fallback_return', provider: 'claude', from: 'codex' },
+        }),
+      );
+
+      expect(expireStalePending(db, 24 * 60 * 60 * 1000)).toBe(2);
+      expect(db.prepare('SELECT id, status FROM messages_in ORDER BY id').all()).toEqual([
+        { id: 'old-chat', status: 'expired' },
+        { id: 'old-system', status: 'expired' },
+        { id: 'provider-return-1', status: 'pending' },
+      ]);
+    } finally {
+      db.close();
+    }
+  });
+
+  it('deferForFreshContextRetry keeps a provider_fallback_return row immediately eligible without backoff or tries bump while still backing off ordinary rows', () => {
+    const db = makeInboundDb();
+    try {
+      const nowIso = new Date().toISOString();
+      insertRow(db, { id: 'ordinary-chat', timestamp: nowIso, kind: 'chat' });
+      db.prepare(
+        `INSERT INTO messages_in (id, seq, kind, timestamp, status, content, process_after, series_id, trigger, on_wake, tries)
+         VALUES ('provider-return-crash', 99, 'system', ?, 'pending', ?, ?, 'provider-return-crash', 0, 1, 0)`,
+      ).run(
+        nowIso,
+        JSON.stringify({
+          subtype: 'provider_fallback_return',
+          text: '[system] Returned to primary.',
+          _system: { kind: 'provider_fallback_return', provider: 'claude', from: 'codex' },
+        }),
+        new Date(Date.now() + 60_000).toISOString(),
+      );
+
+      deferForFreshContextRetry(db, 'provider-return-crash', 60);
+      deferForFreshContextRetry(db, 'ordinary-chat', 60);
+
+      const notice = db
+        .prepare("SELECT status, process_after, tries, on_wake FROM messages_in WHERE id = 'provider-return-crash'")
+        .get() as { status: string; process_after: string | null; tries: number; on_wake: number };
+      expect(notice).toEqual({ status: 'pending', process_after: null, tries: 0, on_wake: 1 });
+
+      const ordinary = db
+        .prepare("SELECT status, process_after, tries FROM messages_in WHERE id = 'ordinary-chat'")
+        .get() as { status: string; process_after: string | null; tries: number };
+      expect(ordinary.status).toBe('pending');
+      expect(ordinary.tries).toBe(1);
+      expect(ordinary.process_after).not.toBeNull();
+    } finally {
+      db.close();
+    }
+  });
 });
 
 // ---------------------------------------------------------------------------

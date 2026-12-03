@@ -24,6 +24,21 @@ const SQLITE_CHUNK_FILES = 200;
 const BATCH_FILES = 50_000;
 const RESTORE_CONCURRENCY = 128;
 const MANIFEST_KEY = /^manifests\/\d{4}-\d{2}-\d{2}T\d{2}-\d{2}-\d{2}Z\.jsonl\.gz$/;
+/**
+ * Never uploaded, whatever the config says: `data/agy-login` holds the fleet's agy login and every session's copy of
+ * it, a live Google credential. Matched on the real path too, so a source reached through a link cannot carry it. A
+ * restored install logs agy in again (docs/agy-login.md).
+ */
+const ALWAYS_EXCLUDE = ['**/data/agy-login', '**/data/agy-login/**'];
+const AGY_LOGIN_REAL_PATH = /\/data\/agy-login(\/|$)/;
+
+function reachesAgyLogin(p: string): boolean {
+  try {
+    return AGY_LOGIN_REAL_PATH.test(fs.realpathSync(p));
+  } catch {
+    return false;
+  }
+}
 
 export interface BackupConfig {
   bucket: string;
@@ -34,6 +49,7 @@ export interface BackupConfig {
   commands?: { name: string; argv: string[] }[];
   gated?: { flag: string; sources?: string[]; exclude?: string[]; commands?: { name: string; argv: string[] }[] }[];
   batchBytes?: number;
+  batchFiles?: number;
 }
 
 export function applyGates(config: BackupConfig): BackupConfig {
@@ -186,7 +202,7 @@ function* walkSources(
   remoteCheck: (dir: string) => boolean = hasRemote,
   knownKind: (file: string, stamp: string) => EntryKind | undefined = () => undefined,
 ): Generator<ScanItem> {
-  const excludes = exclude.map(globToRegExp);
+  const excludes = [...exclude, ...ALWAYS_EXCLUDE].map(globToRegExp);
   const excluded = (p: string) => excludes.some((re) => re.test(p));
   const walked = new Set<string>();
   const fileSources = new Set(sources.map((src) => path.resolve(src)));
@@ -296,8 +312,9 @@ function* walkSources(
         continue;
       }
       if (!st) continue;
-      if (st.isDirectory()) yield* visitDir(p, false);
-      else {
+      if (st.isDirectory()) {
+        if (!reachesAgyLogin(p)) yield* visitDir(p, false);
+      } else {
         const file = visitFile(p, st, siblings);
         if (file) yield { file };
       }
@@ -306,7 +323,7 @@ function* walkSources(
 
   for (const src of sources) {
     const root = path.resolve(src);
-    if (excluded(root)) continue;
+    if (excluded(root) || reachesAgyLogin(root)) continue;
     const ancestors: string[] = [];
     for (let up = path.dirname(root); ; up = path.dirname(up)) {
       ancestors.unshift(up);
@@ -381,6 +398,9 @@ export async function snapshotSqlite(
   let lastRemaining = Infinity;
   let copied: { totalPages: number; remainingPages: number };
   try {
+    // A read transaction pins one WAL snapshot, so commits cannot restart the copy; a rollback-journal one would lock
+    // the writer out for the whole copy.
+    if (db.pragma('journal_mode', { simple: true }) === 'wal') db.exec('BEGIN; SELECT 1 FROM sqlite_schema LIMIT 1');
     copied = await db.backup(dest, {
       progress: ({ remainingPages }) => {
         if (remainingPages > lastRemaining) restarts++;
@@ -717,6 +737,7 @@ async function runLocked(config: BackupConfig, opts: RunOptions): Promise<RunRes
   const generated = path.join(config.stateDir, 'generated');
   const manifestDir = path.join(config.stateDir, 'manifests');
   const batchBytes = config.batchBytes ?? DEFAULT_BATCH_BYTES;
+  const batchFiles = config.batchFiles ?? BATCH_FILES;
   const failures: string[] = [];
   const report: ScanReport = { unreadable: [], skippedClones: [], skippedVenvs: [], warnings: [] };
   const result: RunResult = {
@@ -909,24 +930,25 @@ async function runLocked(config: BackupConfig, opts: RunOptions): Promise<RunRes
       log(`host-backup: dry run, would stage up to ${gib(changedBytes)} and tombstone ${gone.length} paths`);
       return result;
     }
-    if (gone.length > 0) {
-      const empties = gone
-        .filter((g) => g.kind !== 'symlink')
-        .map((g) => g.path)
-        .filter((p) => {
-          try {
-            fs.mkdirSync(path.dirname(stagedPath(p)), { recursive: true });
-            fs.writeFileSync(stagedPath(p), '');
-            return true;
-          } catch (err) {
-            failures.push(`could not stage the tombstone for ${p}: ${message(err)}`);
-            return false;
-          }
-        });
-      const staged = new Set(empties);
-      const all = gone.filter((g) => g.kind === 'symlink' || staged.has(g.path)).map((g) => g.path);
-      if (empties.length === 0) store.remove(all);
-      else await commit(empties, `${empties.length} tombstones`, () => store.remove(all));
+    store.remove(gone.filter((g) => g.kind === 'symlink').map((g) => g.path));
+    const goneFiles = gone.filter((g) => g.kind !== 'symlink').map((g) => g.path);
+    let tombstonesUploaded = 0;
+    for (let i = 0; i < goneFiles.length; i += batchFiles) {
+      const empties = goneFiles.slice(i, i + batchFiles).filter((p) => {
+        try {
+          fs.mkdirSync(path.dirname(stagedPath(p)), { recursive: true });
+          fs.writeFileSync(stagedPath(p), '');
+          return true;
+        } catch (err) {
+          failures.push(`could not stage the tombstone for ${p}: ${message(err)}`);
+          return false;
+        }
+      });
+      if (empties.length === 0) continue;
+      if (await commit(empties, `${empties.length} tombstones`, () => store.remove(empties))) {
+        tombstonesUploaded += empties.length;
+        log(`host-backup: tombstoned ${tombstonesUploaded} of ${goneFiles.length} paths so far`);
+      }
     }
 
     const manifestFile = path.join(manifestDir, `${runId}.jsonl.gz`);
@@ -1340,8 +1362,10 @@ function applyMetadata(out: string, meta: { mode: number; uid: number; gid: numb
   if (!fs.lstatSync(out).isSymbolicLink()) fs.chmodSync(out, meta.mode & 0o7777);
 }
 
-function loadConfig(file: string): BackupConfig {
+export function loadConfig(file: string): BackupConfig {
   const config = JSON.parse(fs.readFileSync(file, 'utf8')) as BackupConfig;
+  if (config.batchFiles !== undefined && !(Number.isSafeInteger(config.batchFiles) && config.batchFiles > 0))
+    throw new Error(`${file}: "batchFiles" must be a positive integer`);
   for (const key of ['bucket', 'region', 'stateDir'] as const) {
     if (typeof config[key] !== 'string' || !config[key]) throw new Error(`${file}: "${key}" is required`);
   }

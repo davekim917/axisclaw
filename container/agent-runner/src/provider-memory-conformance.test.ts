@@ -55,7 +55,7 @@ afterAll(() => _setSdkQueryForTesting());
 /** Let the fake SDK's prompt drain run. */
 const flush = (): Promise<void> => new Promise((resolve) => setTimeout(resolve, 0));
 
-const PROVIDERS = ['claude', 'codex', 'opencode'] as const;
+const PROVIDERS = ['claude', 'codex', 'opencode', 'agy'] as const;
 let nextSeq = 1;
 let testClaudeConfigDir = '';
 const originalClaudeConfigDir = process.env.CLAUDE_CONFIG_DIR;
@@ -117,6 +117,7 @@ describe('provider memory lifecycle conformance', () => {
       claude: 'ClaudeProvider',
       codex: 'CodexProvider',
       opencode: 'OpenCodeProvider',
+      agy: 'AgyProvider',
     };
 
     for (const providerName of PROVIDERS) {

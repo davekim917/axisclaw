@@ -139,7 +139,7 @@ If the deploy carries a migration, take a hot backup first. Never `cp` a live SQ
 cd "$R" && node -e "const D=require('better-sqlite3'); new D('data/v2.db',{readonly:true}).backup('data/v2.db.pre-sync-'+Date.now()).then(()=>process.exit(0))"
 ```
 
-Deploy with `scripts/deploy.sh` or the Discord `/deploy` command. It pulls, builds the host, rebuilds the agent image when `container/` changed, and restarts. Its crash guard rolls back a boot crash, but it doesn't arm when the deploy ships a migration. A host restart leaves running containers for the new host to adopt; boot stops only the ones it cannot adopt.
+Deploy with `scripts/deploy.sh`, run by the repository Anderton. It pulls, builds the host, rebuilds the agent image when `container/` changed, and restarts. Its crash guard rolls back a boot crash, but it doesn't arm when the deploy ships a migration. A host restart leaves running containers for the new host to adopt; boot stops only the ones it cannot adopt.
 
 Before launching the deploy, checkpoint both logs to a file; shell variables don't survive between tool calls:
 

@@ -5,7 +5,7 @@ import Database from 'better-sqlite3';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 const { CAPABILITY_STATE, TEST_DATA_DIR } = vi.hoisted(() => ({
-  CAPABILITY_STATE: { revision: 'initial' },
+  CAPABILITY_STATE: { revision: 'initial', slackSubjects: [] as Array<string | null | undefined> },
   // This file's fixtures rmSync their own subtrees of DATA_DIR, so a constant
   // path made any two concurrent runs — from any two worktrees on the host —
   // delete each other's session directories mid-test. Measured: 20-33 of ~50
@@ -30,6 +30,7 @@ vi.mock('./capabilities.js', async (importOriginal) => {
     // pre-resolved), so that is the seam the test capability rides on.
     buildSessionServicesSnapshotFrom: (...args: Parameters<typeof actual.buildSessionServicesSnapshotFrom>) => {
       const snapshot = actual.buildSessionServicesSnapshotFrom(...args);
+      CAPABILITY_STATE.slackSubjects.push(args[2]);
       return {
         ...snapshot,
         services: [
@@ -65,7 +66,7 @@ import {
 } from './session-manager.js';
 import { inboundDbPath, outboundDbPath } from './mailbox/sqlite/paths.js';
 import { closeDb, createAgentGroup, createMessagingGroup, getRawDb, initMigratedTestDb } from './db/index.js';
-import { createSession } from './db/sessions.js';
+import { createSession, taskThreadId } from './db/sessions.js';
 import { insertDeferredMessageWithContextIfNew } from './modules/mailbox/ops/ingress.js';
 import { insertRecurrence, insertTaskRow, type RecurringMessage } from './modules/scheduling/db.js';
 import { getSessionClaudeMounts } from './session-claude-mounts.js';
@@ -113,14 +114,14 @@ async function deferMessageForFreshContextRetry(
 
 describe('threadWorktreeDir', () => {
   it('uses thread_id directly as the key when present', async () => {
-    const got = threadWorktreeDir('slack:CTEST00004', 'slack:CTEST00004:1778800261.935259');
-    expect(got).toBe(path.join(threadsBaseDir(), 'slack_CTEST00004_1778800261.935259', 'worktrees'));
+    const got = threadWorktreeDir('slack:CTEST00004', 'slack:CTEST00004:1700000000.100008');
+    expect(got).toBe(path.join(threadsBaseDir(), 'slack_CTEST00004_1700000000.100008', 'worktrees'));
   });
 
   it('produces NO colons in the path (Docker -v safety)', async () => {
     // Docker's -v flag treats `:` as source:target:options separator.
     // A colon anywhere in the host path causes Docker to reject with exit 125.
-    const got = threadWorktreeDir('slack:CTEST00004', 'slack:CTEST00004:1778800261.935259');
+    const got = threadWorktreeDir('slack:CTEST00004', 'slack:CTEST00004:1700000000.100008');
     expect(got).not.toContain(':');
   });
 
@@ -130,7 +131,7 @@ describe('threadWorktreeDir', () => {
     // get the same platform_id and the same thread_id from chat-sdk-bridge.
     // The mg ids differ (one per channelType), but the worktree path must
     // match for shared collaboration.
-    const tid = 'slack:CTEST00004:1778800261.935259';
+    const tid = 'slack:CTEST00004:1700000000.100008';
     const fromHelper = threadWorktreeDir('slack:CTEST00004', tid);
     const fromCodex = threadWorktreeDir('slack:CTEST00004', tid);
     expect(fromHelper).toBe(fromCodex);
@@ -921,7 +922,7 @@ describe('writeSessionMessage re-provisions a deleted session folder', () => {
       'pending-before-upgrade',
       2,
       'chat-sdk',
-      '2026-07-25T23:47:02.398Z',
+      '2026-07-25T23:47:02.100Z',
       'pending',
       1,
       'slack:C1',
@@ -934,7 +935,7 @@ describe('writeSessionMessage re-provisions a deleted session folder', () => {
       'processing-before-upgrade',
       4,
       'chat-sdk',
-      '2026-07-25T23:47:03.398Z',
+      '2026-07-25T23:47:03.100Z',
       'processing',
       1,
       'slack:C1',
@@ -1060,7 +1061,7 @@ describe('writeSessionMessage re-provisions a deleted session folder', () => {
         'legacy-pending',
         2,
         'chat-sdk',
-        '2026-07-25T23:47:02.398Z',
+        '2026-07-25T23:47:02.100Z',
         'pending',
         'slack:C1',
         'slack',
@@ -1234,6 +1235,48 @@ describe('writeSessionMessage re-provisions a deleted session folder', () => {
     });
     db.close();
   });
+
+  it.each([
+    ['a registered delivery destination', 'discord:guild:task-room', 'mg-task-room'],
+    ['a destination no messaging group owns', 'discord:guild:unknown-room', null],
+  ])(
+    "judges a task session's Slack roster entry by its delivery route, as the spawn does: %s",
+    async (_label, platformId, expected) => {
+      getRawDb().prepare('UPDATE sessions SET thread_id = ? WHERE id = ?').run(taskThreadId('series-route'), SESS);
+      await createMessagingGroup({
+        id: 'mg-task-room',
+        channel_type: 'discord',
+        platform_id: 'discord:guild:task-room',
+        name: 'task-room',
+        is_group: 1,
+        unknown_sender_policy: 'strict',
+        created_at: new Date().toISOString(),
+      });
+      initSessionFolder(AG, SESS);
+      const db = new Database(inboundDbPath(AG, SESS));
+      insertRecurrence(
+        db,
+        {
+          id: 'task-route-original',
+          kind: 'task',
+          content: JSON.stringify({ prompt: 'routed task' }),
+          recurrence: '0 9 * * *',
+          process_after: '2020-01-01T00:00:00.000Z',
+          platform_id: platformId,
+          channel_type: 'discord',
+          thread_id: null,
+          series_id: 'series-route',
+        },
+        'task-route-next',
+        '2020-01-02T00:00:00.000Z',
+      );
+      CAPABILITY_STATE.slackSubjects = [];
+
+      expect(await admitDueTaskContexts(AG, SESS)).toBe(1);
+      expect(CAPABILITY_STATE.slackSubjects).toEqual([expected]);
+      db.close();
+    },
+  );
 
   it('admits a due recurrence clone through the same adjacent-pair seam', async () => {
     initSessionFolder(AG, SESS);
@@ -1548,6 +1591,27 @@ describe('writeSessionMessage re-provisions a deleted session folder', () => {
     try {
       expect(db.prepare('SELECT id FROM messages_in WHERE id = ?').get(id)).toEqual({ id });
       expect(db.prepare('SELECT id FROM messages_in WHERE id = ?').get(`recall-${id}`)).toBeUndefined();
+    } finally {
+      db.close();
+    }
+  });
+
+  it('pairs a longer command that only starts with /clear, which the runner does not treat as /clear', async () => {
+    const content = '{"text":"/clearance for the export"}';
+    expect(
+      isAdmissiblePreTurnTrigger({ id: 'clearance', kind: 'chat-sdk', timestamp: new Date().toISOString(), content }),
+    ).toBe(true);
+    await writeSessionMessage(AG, SESS, {
+      id: 'clearance',
+      kind: 'chat-sdk',
+      timestamp: new Date().toISOString(),
+      content,
+    });
+    const db = new Database(inboundDbPath(AG, SESS), { readonly: true });
+    try {
+      expect(db.prepare('SELECT id FROM messages_in WHERE id = ?').get('recall-clearance')).toEqual({
+        id: 'recall-clearance',
+      });
     } finally {
       db.close();
     }
@@ -2065,7 +2129,7 @@ describe('session migration pass preserves the idle clock', () => {
 
 describe('threadWorktreeDir — workgroup namespace', () => {
   it('same workgroup + same thread share one scoped path; different workgroups do not', async () => {
-    const tid = 'slack:CTEST10001:1778800261.935259';
+    const tid = 'slack:CTEST10001:1700000000.100008';
     const a1 = threadWorktreeDir('slack:CTEST10001', tid, 'acme');
     const a2 = threadWorktreeDir('slack:CTEST10001', tid, 'acme');
     const b = threadWorktreeDir('slack:CTEST10001', tid, 'bluesky');
@@ -2076,8 +2140,8 @@ describe('threadWorktreeDir — workgroup namespace', () => {
   });
 
   it('serves the legacy un-namespaced dir while it exists (in-flight threads)', async () => {
-    const tid = 'slack:CTEST10002:1778800261.935259';
-    const legacy = path.join(threadsBaseDir(), 'slack_CTEST10002_1778800261.935259', 'worktrees');
+    const tid = 'slack:CTEST10002:1700000000.100008';
+    const legacy = path.join(threadsBaseDir(), 'slack_CTEST10002_1700000000.100008', 'worktrees');
     fs.mkdirSync(legacy, { recursive: true });
     try {
       const got = threadWorktreeDir('slack:CTEST10002', tid, 'acme');
@@ -2088,8 +2152,8 @@ describe('threadWorktreeDir — workgroup namespace', () => {
   });
 
   it('refuses to adopt a legacy dir stamped by a DIFFERENT workgroup', async () => {
-    const tid = 'slack:CTEST10004:1778800261.935259';
-    const legacyState = path.join(threadsBaseDir(), 'slack_CTEST10004_1778800261.935259');
+    const tid = 'slack:CTEST10004:1700000000.100008';
+    const legacyState = path.join(threadsBaseDir(), 'slack_CTEST10004_1700000000.100008');
     fs.mkdirSync(path.join(legacyState, 'worktrees'), { recursive: true });
     fs.writeFileSync(path.join(legacyState, '.wg-owner'), 'bluesky\n');
     try {
@@ -2103,9 +2167,9 @@ describe('threadWorktreeDir — workgroup namespace', () => {
   });
 
   it('without a workgroup id resolves to the legacy path (back-compat callers)', async () => {
-    const tid = 'slack:CTEST10003:1778800261.935259';
+    const tid = 'slack:CTEST10003:1700000000.100008';
     expect(threadWorktreeDir('slack:CTEST10003', tid)).toBe(
-      path.join(threadsBaseDir(), 'slack_CTEST10003_1778800261.935259', 'worktrees'),
+      path.join(threadsBaseDir(), 'slack_CTEST10003_1700000000.100008', 'worktrees'),
     );
   });
 });

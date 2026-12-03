@@ -197,8 +197,8 @@ def ncl_out(doc, rc=0):
     PRETTY-PRINTED, `JSON.stringify(resp, null, 2) + '\\n'`
     (container/agent-runner/src/cli/ncl.ts:286), and exit 0 whether or not the
     host said ok (--json sets no exit code for a refusal). A one-line fake is
-    how the controller shipped a parser that never read a live dispatch
-    (pr2121). smoke-python-suites.test.sh pins this against node's own output."""
+    how the controller shipped a parser that never read a live dispatch.
+    smoke-python-suites.test.sh pins this against node's own output."""
     NCL_FRAMES[0] += 1
     frame = dict({"id": "cli-fake-{}".format(NCL_FRAMES[0])}, **doc)
     sys.stdout.write(json.dumps(frame, indent=2, ensure_ascii=False) + "\n")

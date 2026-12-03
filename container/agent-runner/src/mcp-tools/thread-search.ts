@@ -1,4 +1,5 @@
 import { Database } from 'bun:sqlite';
+import fs from 'node:fs';
 
 import { findByName } from '../destinations.js';
 import { getSessionRouting } from '../db/session-routing.js';
@@ -12,14 +13,45 @@ function log(msg: string): void {
   console.error(`[thread-search] ${msg}`);
 }
 
+/**
+ * The archive is the agent group's one projection, shared by its sessions, so the host can be appending to it while
+ * this container reads: wait out its write lock rather than fail the search.
+ */
+const ARCHIVE_BUSY_TIMEOUT_MS = 5000;
+
+export function openArchiveDb(filePath: string): Database {
+  const db = new Database(filePath, { readonly: true });
+  db.run(`PRAGMA busy_timeout = ${ARCHIVE_BUSY_TIMEOUT_MS}`);
+  return db;
+}
+
+let archivePath = ARCHIVE_PATH;
 let _db: Database | null = null;
-function getDb(): Database | null {
-  if (_db) return _db;
+/** Null for a test-injected handle, which is never reopened. */
+let _dbInode: number | null = null;
+
+function currentInode(): number | null {
   try {
-    _db = new Database(ARCHIVE_PATH, { readonly: true });
+    return fs.statSync(archivePath).ino;
+  } catch {
+    return null;
+  }
+}
+
+/** A rebuild renames a new projection over the path, so a handle on the replaced file is reopened. */
+function getDb(): Database | null {
+  const inode = currentInode();
+  if (_db && (_dbInode === null || _dbInode === inode)) return _db;
+  if (_db) {
+    _db.close();
+    _db = null;
+  }
+  try {
+    _db = openArchiveDb(archivePath);
+    _dbInode = inode;
     return _db;
   } catch (e) {
-    log(`Archive not available at ${ARCHIVE_PATH}: ${e instanceof Error ? e.message : String(e)}`);
+    log(`Archive not available at ${archivePath}: ${e instanceof Error ? e.message : String(e)}`);
     return null;
   }
 }
@@ -27,6 +59,12 @@ function getDb(): Database | null {
 /** Test seam. Tests must not `mock.module('bun:sqlite')`: bun module mocks are process-global and survive `mock.restore()`. */
 export function _setArchiveDbForTest(db: Database | null): void {
   _db = db;
+  _dbInode = null;
+}
+
+/** Test seam: the archive path, normally the session's link to its group projection. */
+export function _setArchivePathForTest(filePath: string | null): void {
+  archivePath = filePath ?? ARCHIVE_PATH;
 }
 
 /**
@@ -162,6 +200,106 @@ interface TranscriptRow {
   text: string;
   sent_at: string;
   channel_name: string | null;
+  total: number;
+}
+
+const DEFAULT_TRANSCRIPT_LIMIT = 200;
+const MAX_TRANSCRIPT_LIMIT = 500;
+
+interface TranscriptPage {
+  rows: TranscriptRow[];
+  total: number;
+  offset: number;
+  limit: number;
+  clampedFrom: number | null;
+}
+
+function transcriptPaging(args: Record<string, unknown>): { limit: number; offset: number; clampedFrom: number | null } {
+  const asked = typeof args.limit === 'number' && Number.isFinite(args.limit) ? args.limit : null;
+  const limit =
+    asked === null ? DEFAULT_TRANSCRIPT_LIMIT : Math.min(Math.max(1, Math.floor(asked)), MAX_TRANSCRIPT_LIMIT);
+  const offset =
+    typeof args.offset === 'number' && Number.isFinite(args.offset)
+      ? Math.min(Math.max(0, Math.floor(args.offset)), Number.MAX_SAFE_INTEGER)
+      : 0;
+  return { limit, offset, clampedFrom: asked !== null && asked > MAX_TRANSCRIPT_LIMIT ? asked : null };
+}
+
+const MESSAGE_KEY_SQL =
+  "platform_id, thread_id, sent_at, CASE WHEN sender_id IS NULL THEN NULL ELSE substr(sender_id, instr(sender_id, ':') + 1) END, text";
+
+/**
+ * One page of a thread, oldest first, one row per message. Every workgroup sibling archives its own copy of a
+ * message (under its own channel_type, sender_id prefixed with that adapter), so rows are grouped on the host's
+ * archive message key: platform, thread, sent_at, sender without its adapter prefix, text. Without that, a thread
+ * read by three siblings returns each message three times and the page limit covers a third of the thread.
+ */
+function readTranscriptPage(
+  db: Database,
+  where: string,
+  params: Array<string | null>,
+  paging: { limit: number; offset: number; clampedFrom: number | null },
+): TranscriptPage {
+  const rows = db
+    .prepare(
+      `WITH messages AS (
+         SELECT MIN(id) AS first_id, MIN(role) AS role, MAX(sender_name) AS sender_name, text, sent_at,
+                MAX(channel_name) AS channel_name
+         FROM messages_archive
+         WHERE ${where}
+         GROUP BY ${MESSAGE_KEY_SQL}
+       )
+       SELECT role, sender_name, text, sent_at, channel_name, COUNT(*) OVER () AS total
+       FROM messages
+       ORDER BY sent_at ASC, first_id ASC
+       LIMIT ? OFFSET ?`,
+    )
+    .all(...params, paging.limit, paging.offset) as TranscriptRow[];
+  const total =
+    rows[0]?.total ??
+    (
+      db
+        .prepare(`SELECT COUNT(*) AS n FROM (SELECT 1 FROM messages_archive WHERE ${where} GROUP BY ${MESSAGE_KEY_SQL})`)
+        .get(...params) as { n: number }
+    ).n;
+  return { rows, total, ...paging };
+}
+
+/**
+ * The first line carries the completeness verdict because a long transcript can exceed the caller's tool-result
+ * limit and be saved to a file, where a trailing notice is the part least likely to be read.
+ */
+function transcriptHeader(label: string, page: TranscriptPage, repeat: string): string {
+  const { rows, total, offset, limit, clampedFrom } = page;
+  if (offset === 0 && rows.length === total) return `${label} (${total} message(s)):`;
+  const clamp = clampedFrom === null ? '' : ` limit ${clampedFrom} is above the maximum of ${MAX_TRANSCRIPT_LIMIT}; used ${limit}.`;
+  if (rows.length === 0) {
+    return `${label}: INCOMPLETE — offset ${offset} is past the end; the thread has ${total} message(s). Read from offset=0.${clamp}`;
+  }
+  const oldest = rows[0];
+  const newest = rows[rows.length - 1];
+  const first = offset + 1;
+  const last = offset + rows.length;
+  const after = total - last;
+  const parts = [
+    `${label}: INCOMPLETE — messages ${first}-${last} of ${total}, oldest first, ${oldest?.sent_at} to ${newest?.sent_at}.`,
+  ];
+  if (offset > 0) parts.push(`${offset} earlier message(s) not shown (offset=0 reads from the start).`);
+  if (after > 0) {
+    parts.push(
+      `${after} later message(s) not shown. Call ${repeat} and offset=${last} for the next page` +
+        (after > limit ? `, or offset=${total - limit} for the newest ${limit}.` : '.'),
+    );
+  }
+  return `${parts.join(' ')}${clamp}`;
+}
+
+function renderTranscriptPage(label: string, page: TranscriptPage, repeat = 'again with the same arguments'): string {
+  if (page.total === 0) return 'No archived messages found.';
+  const header = transcriptHeader(label, page, repeat);
+  if (page.rows.length === 0) return header;
+  const transcript = page.rows.map((r) => `[${r.sent_at}] ${r.sender_name ?? r.role}: ${r.text}`).join('\n');
+  return `${header}\n\n${transcript}`;
 }
 
 function parseSlackUrl(url: string): { channel: string; ts: string; threadTs?: string } | null {
@@ -190,14 +328,15 @@ export const resolveThreadLinkTool: McpToolDefinition = {
       type: 'object' as const,
       properties: {
         url: { type: 'string', description: 'Slack or Discord message/thread URL.' },
-        limit: { type: 'number', description: 'Max messages to return (default 200).' },
+        limit: { type: 'number', description: 'Max messages to return (default 200, max 500).' },
+        offset: { type: 'number', description: 'Messages to skip from the oldest, to read the next page (default 0).' },
       },
       required: ['url'],
     },
   },
   handler: async (args: Record<string, unknown>) => {
     const url = typeof args.url === 'string' ? args.url : '';
-    const limit = typeof args.limit === 'number' ? Math.min(Math.max(1, args.limit), 500) : 200;
+    const paging = transcriptPaging(args);
     if (!url.trim()) return err('url is required');
 
     const db = getDb();
@@ -228,33 +367,22 @@ export const resolveThreadLinkTool: McpToolDefinition = {
       return err('Could not parse URL — only Slack and Discord thread links are supported.');
     }
 
-    let rows: TranscriptRow[];
+    let page: TranscriptPage;
     try {
-      rows = db
-        .prepare(
-          `SELECT role, sender_name, text, sent_at, channel_name
-           FROM messages_archive
-           WHERE channel_type LIKE ?
-             AND platform_id = ?
-             AND thread_id = ?
-           ORDER BY sent_at ASC
-           LIMIT ?`,
-        )
-        .all(channelType, platformId, threadId, limit) as TranscriptRow[];
+      page = readTranscriptPage(
+        db,
+        'channel_type LIKE ? AND platform_id = ? AND thread_id = ?',
+        [channelType, platformId, threadId],
+        paging,
+      );
     } catch (e) {
       return err(`lookup failed: ${e instanceof Error ? e.message : String(e)}`);
     }
 
-    if (rows.length === 0) return ok('No archived messages found for that link.');
+    if (page.total === 0) return ok('No archived messages found for that link.');
 
-    const channelName = rows.find((r) => r.channel_name)?.channel_name ?? null;
-    const header = channelName
-      ? `Thread transcript from #${channelName} (${rows.length} message(s)):`
-      : `Thread transcript (${rows.length} message(s)):`;
-    const transcript = rows
-      .map((r) => `[${r.sent_at}] ${r.sender_name ?? r.role}: ${r.text}`)
-      .join('\n');
-    return ok(`${header}\n\n${transcript}`);
+    const channelName = page.rows.find((r) => r.channel_name)?.channel_name ?? null;
+    return ok(renderTranscriptPage(channelName ? `Thread transcript from #${channelName}` : 'Thread transcript', page));
   },
 };
 
@@ -317,19 +445,11 @@ function resolveRouting(args: {
   };
 }
 
-function renderTranscript(rows: TranscriptRow[], header: string): string {
-  if (rows.length === 0) return 'No archived messages found.';
-  const transcript = rows
-    .map((r) => `[${r.sent_at}] ${r.sender_name ?? r.role}: ${r.text}`)
-    .join('\n');
-  return `${header}\n\n${transcript}`;
-}
-
 export const readThreadTool: McpToolDefinition = {
   tool: {
     name: 'read_thread',
     description:
-      'Read the archived transcript of a thread. Designed for cross-thread lookups ("what did we decide in #other-channel", "pull up the thread about Y") AND for recovering deep context inside the current thread when recent history isn\'t enough. When `thread_id` is omitted the tool returns the single most recent thread in the resolved channel — and refuses if the resolved channel is the same as the current session, because "most recent" is unreliable in busy channels (it could pick a sibling thread). To read the current thread, pass `thread_id` explicitly.',
+      'Read the archived transcript of a thread. Designed for cross-thread lookups ("what did we decide in #other-channel", "pull up the thread about Y") AND for recovering deep context inside the current thread when recent history isn\'t enough. When `thread_id` is omitted the tool returns the single most recent thread in the resolved channel — and refuses if the resolved channel is the same as the current session, because "most recent" is unreliable in busy channels (it could pick a sibling thread). To read the current thread, pass `thread_id` explicitly. Returns at most `limit` messages, oldest first; when the thread holds more, the first line starts INCOMPLETE and names the `offset` that reads the next page.',
     inputSchema: {
       type: 'object' as const,
       properties: {
@@ -338,6 +458,7 @@ export const readThreadTool: McpToolDefinition = {
         platform_id: { type: 'string', description: 'Raw platform id. Used with channel_type.' },
         thread_id: { type: 'string', description: 'Specific thread id to load. If omitted, loads the most recent thread in the channel — refused when that channel is the current session\'s channel (pass thread_id explicitly).' },
         limit: { type: 'number', description: 'Max messages to return (default 200, max 500).' },
+        offset: { type: 'number', description: 'Messages to skip from the oldest, to read the next page (default 0).' },
       },
     },
   },
@@ -345,7 +466,7 @@ export const readThreadTool: McpToolDefinition = {
     const routing = resolveRouting(args);
     if (typeof routing === 'string') return err(routing);
     const threadId = typeof args.thread_id === 'string' && args.thread_id.trim() ? args.thread_id.trim() : null;
-    const limit = typeof args.limit === 'number' ? Math.min(Math.max(1, args.limit), 500) : 200;
+    const paging = transcriptPaging(args);
 
     const db = getDb();
     if (!db) return err('archive database not mounted');
@@ -381,27 +502,26 @@ export const readThreadTool: McpToolDefinition = {
       }
     }
 
-    let rows: TranscriptRow[];
+    let page: TranscriptPage;
     try {
-      rows = db
-        .prepare(
-          `SELECT role, sender_name, text, sent_at, channel_name
-           FROM messages_archive
-           WHERE (channel_type = ? OR channel_type LIKE ?)
-             AND platform_id = ?
-             AND (thread_id = ? OR (thread_id IS NULL AND ? IS NULL))
-           ORDER BY sent_at ASC
-           LIMIT ?`,
-        )
-        .all(family, familyLike, routing.platformId, resolvedThreadId, resolvedThreadId, limit) as TranscriptRow[];
+      page = readTranscriptPage(
+        db,
+        '(channel_type = ? OR channel_type LIKE ?) AND platform_id = ? AND (thread_id = ? OR (thread_id IS NULL AND ? IS NULL))',
+        [family, familyLike, routing.platformId, resolvedThreadId, resolvedThreadId],
+        paging,
+      );
     } catch (e) {
       return err(`lookup failed: ${e instanceof Error ? e.message : String(e)}`);
     }
 
     const channelLabel = routing.channelName ?? `${routing.channelType}:${routing.platformId}`;
     const threadLabel = resolvedThreadId ? ` thread=${resolvedThreadId}` : '';
-    const header = `Thread transcript from ${channelLabel}${threadLabel} (${rows.length} message(s)):`;
-    return ok(renderTranscript(rows, header));
+    // A thread picked as the channel's most recent can change between calls, so the next page names it.
+    const repeat =
+      threadId || !resolvedThreadId
+        ? undefined
+        : `read_thread with channel_type="${routing.channelType}", platform_id="${routing.platformId}", thread_id="${resolvedThreadId}", limit=${paging.limit}`;
+    return ok(renderTranscriptPage(`Thread transcript from ${channelLabel}${threadLabel}`, page, repeat));
   },
 };
 
@@ -415,6 +535,7 @@ const readThreadByKeyTool: McpToolDefinition = {
       properties: {
         key: { type: 'string', description: 'Destination name (key) from the destinations map.' },
         limit: { type: 'number', description: 'Max messages to return (default 200, max 500).' },
+        offset: { type: 'number', description: 'Messages to skip from the oldest, to read the next page (default 0).' },
       },
       required: ['key'],
     },
@@ -422,7 +543,7 @@ const readThreadByKeyTool: McpToolDefinition = {
   handler: async (args: Record<string, unknown>) => {
     const key = typeof args.key === 'string' ? args.key.trim() : '';
     if (!key) return err('key is required');
-    return readThreadTool.handler({ channel: key, limit: args.limit });
+    return readThreadTool.handler({ channel: key, limit: args.limit, offset: args.offset });
   },
 };
 
@@ -435,6 +556,7 @@ const readCurrentThreadTool: McpToolDefinition = {
       type: 'object' as const,
       properties: {
         limit: { type: 'number', description: 'Max messages to return (default 200, max 500).' },
+        offset: { type: 'number', description: 'Messages to skip from the oldest, to read the next page (default 0).' },
       },
     },
   },
@@ -458,6 +580,7 @@ const readCurrentThreadTool: McpToolDefinition = {
       platform_id: session.platform_id,
       thread_id: session.thread_id,
       limit: args.limit,
+      offset: args.offset,
     });
   },
 };

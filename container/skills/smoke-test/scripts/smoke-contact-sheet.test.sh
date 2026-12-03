@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 set -euo pipefail
+export PYTHONDONTWRITEBYTECODE=1
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 SCRIPT="$SCRIPT_DIR/smoke-contact-sheet.sh"
@@ -480,9 +481,8 @@ echo "9/19 malformed source sha is refused, never written into the manifest ok"
 # --- 10. Every screen gets its own fresh session (state load THEN open, in
 # that session, before any other screen's session is ever touched) — and the
 # per-screen pattern is identical regardless of which order the screens are
-# listed in. This is the regression for acme-pr-pr1792-cac47f6f1153-20260912T113129Z,
-# where one shared session let an earlier screen's open nav drawer bleed into
-# every later 390px shot and the shadow critic graded all three BROKEN on
+# listed in. One shared session lets an earlier screen's open nav drawer bleed into
+# every later 390px shot, which the shadow critic then grades BROKEN on
 # that capture artifact alone.
 check_fresh_nav() {
   local run_dir="$1" home_path="$2" pricing_path="$3"
@@ -501,7 +501,7 @@ check_fresh_nav() {
   [ -n "$home_session" ] || { echo "fresh nav ($run_dir): no session opened $home_url" >&2; exit 1; }
   [ -n "$pricing_session" ] || { echo "fresh nav ($run_dir): no session opened $pricing_url" >&2; exit 1; }
   [ "$home_session" != "$pricing_session" ] \
-    || { echo "fresh nav ($run_dir): home and pricing shared one session ($home_session) — this is the pr1792 bleed" >&2; exit 1; }
+    || { echo "fresh nav ($run_dir): home and pricing shared one session ($home_session) — one screen bleeds into another" >&2; exit 1; }
 
   # Each screen's own session did a `state load` of the SAME saved auth file
   # BEFORE its `open` — a fresh context loading the existing state, not a

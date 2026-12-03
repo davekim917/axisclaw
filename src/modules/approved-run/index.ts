@@ -30,6 +30,7 @@ import {
   tokenHolding,
   type RunMeta,
   type RunResult,
+  type StepRecord,
 } from './execute.js';
 import { deliverQueued, queueReport, type Leg, type Route } from './outbox.js';
 import { sqlApiFor } from './sql-api.js';
@@ -37,7 +38,7 @@ import { renderApiFor } from './render-api.js';
 import { renderCardQuestion, renderResponseForAgent, renderRunReport } from './render-card.js';
 import { executeRenderRun, type RenderRunResult } from './render-execute.js';
 import { maskKey, requestRef } from './render-mask.js';
-import { classifyRenderRequest, requestSha, type RenderClassification } from './render-request.js';
+import { classificationSha, classifyRenderRequest, type RenderClassification } from './render-request.js';
 import {
   migrateCardQuestion,
   migrateInterruptedText,
@@ -132,7 +133,7 @@ async function precheck(content: Record<string, unknown>, session: Session): Pro
     report(content, session, `reason must be 1–${MAX_REASON_CHARS} characters`);
     return false;
   }
-  const target = loadTarget(targetId);
+  const target = loadTarget(targetId, undefined, { agentGroupId: session.agent_group_id });
   if ('error' in target) {
     report(content, session, target.error);
     return false;
@@ -147,6 +148,10 @@ async function precheck(content: Record<string, unknown>, session: Session): Pro
       session,
       `${target.label}'s entry in the approved-run config changed after the card was posted (its connection, approvers, roles or classifier pin), so this approval no longer covers it. Propose it again for a fresh card.`,
     );
+    return false;
+  }
+  if (target.kind === 'render' && target.mode === 'read') {
+    report(content, session, `${target.label} is read-only: read its env with render_env_read; it runs no changes`);
     return false;
   }
   if (target.kind === 'snowflake') {
@@ -194,9 +199,7 @@ async function precheck(content: Record<string, unknown>, session: Session): Pro
 
 function precheckRender(content: Record<string, unknown>, session: Session, target: RenderTarget): boolean {
   const classification = classifyRenderRequest(target, content.request);
-  const sha = classification.request
-    ? requestSha(classification.request)
-    : sha256(JSON.stringify(content.request ?? null));
+  const sha = classificationSha(classification) ?? sha256(JSON.stringify(content.request ?? null));
   if (typeof content.approvalId === 'string' && content.sha256 !== sha) {
     report(content, session, 'the stored request no longer matches the sha256 the card showed');
     return false;
@@ -475,7 +478,18 @@ async function executeRender(
     throw err;
   }
   afterClaim(running, meta.runId, (result) =>
-    log.info('Approved Render run executed', { runId: meta.runId, target: target.id, result: result.kind }),
+    log.info('Approved Render run executed', {
+      runId: meta.runId,
+      target: target.id,
+      result:
+        result.kind === 'batch'
+          ? runResultLabel({
+              kind: 'done',
+              steps: result.results.map((r) => ({ outcome: { status: r.kind } })),
+              total: result.total,
+            })
+          : result.kind,
+    }),
   );
 }
 
@@ -580,10 +594,40 @@ function renderInterruptedText(
   lead: string,
   runId: string,
   ran: number,
+  steps: number,
+  batch: boolean,
   open: number | null,
+  records: Map<number, StepRecord>,
   logUnreadable: boolean,
 ): string {
   const head = `${lead} approved Render run \`${runId}\``;
+  if (batch) {
+    const range = (from: number, to: number) => (from === to ? `call ${from}` : `calls ${from}–${to}`);
+    const count = `${steps} call${steps === 1 ? '' : 's'}`;
+    if (logUnreadable) {
+      return `${head}, and its call log cannot be read, so which of its ${count} Render applied is unknown; check the resources in the Render dashboard before proposing any again.`;
+    }
+    const jobs = [...records.entries()]
+      .filter(([step, r]) => step <= ran && r.status === 'ok' && r.jobId)
+      .map(([step, r]) => `call ${step} started job \`${r.jobId}\``);
+    const started = jobs.length ? ` (${jobs.join(', ')})` : '';
+    const landed = ran
+      ? `${range(1, ran)} of ${steps} ${ran === 1 ? 'was' : 'were'} done${started}`
+      : `none of its ${count} was done`;
+    if (open) {
+      return `${head}: ${landed}; whether Render applied call ${open} is unknown, so check it in the Render dashboard before proposing it again. Nothing after call ${open} was sent.`;
+    }
+    if (ran === steps) {
+      return `${head} after Render accepted ${steps === 1 ? 'its 1 call' : `all ${count}`}${started}; it is done.`;
+    }
+    const next = ran + 1;
+    const refused = records.get(next);
+    const stopped =
+      refused?.status === 'failed'
+        ? `Render refused call ${next}${refused.http === undefined ? '' : ` (HTTP ${refused.http})`}, so it changed nothing`
+        : `call ${next} was not sent`;
+    return `${head}: ${landed}; ${stopped}, and nothing after it was sent. A retry is a new proposal for ${range(next, steps)}.`;
+  }
   if (logUnreadable || open) {
     return `${head}, and whether Render applied its request is unknown; check the resource in the Render dashboard before proposing it again.`;
   }
@@ -601,13 +645,22 @@ function closeInterrupted(lead: string, only?: string): void {
     log.error('Could not read approved-run records', { only, err });
     return;
   }
-  for (const { meta, ran, open, logUnreadable } of runs) {
+  for (const { meta, ran, open, records, logUnreadable } of runs) {
     // Each record recovers on its own: one that throws anywhere must not stop the host booting or the others.
     try {
       const kind = (meta as { kind?: unknown }).kind;
       const text =
         kind === 'render'
-          ? renderInterruptedText(lead, meta.runId, ran, open, logUnreadable === true)
+          ? renderInterruptedText(
+              lead,
+              meta.runId,
+              ran,
+              meta.steps,
+              (meta as { batch?: unknown }).batch === true || meta.steps > 1,
+              open,
+              records,
+              logUnreadable === true,
+            )
           : kind === 'repo-migrate'
             ? migrateInterruptedText(
                 lead,

@@ -1,9 +1,9 @@
 /**
- * An approval card can be posted in more than one place: the card itself, and a copy in the DM of whoever has to
+ * An approval card can be posted in more than one place: the card itself, and a copy in the DM of each person who can
  * answer it or in the workgroup's approvals channel. Only the host records a copy, so a click counts on the card or
  * on a recorded copy, never on a card an agent posted with the same approval id.
  */
-import { getPendingApproval, updatePendingApprovalCardCopies } from '../../db/sessions.js';
+import { appendPendingApprovalCardCopy, getPendingApproval } from '../../db/sessions.js';
 import { getDeliveryAdapter, type ChannelDeliveryAdapter } from '../../delivery.js';
 import { log } from '../../log.js';
 import type { PendingApproval } from '../../types.js';
@@ -32,6 +32,15 @@ function isCopy(raw: unknown): raw is ApprovalCardCopy {
   );
 }
 
+function holdsCopyList(approval: Pick<PendingApproval, 'card_copies'>): boolean {
+  try {
+    return Array.isArray(JSON.parse(approval.card_copies ?? '[]'));
+    // eslint-disable-next-line no-catch-all/no-catch-all -- a corrupt list is not a list
+  } catch {
+    return false;
+  }
+}
+
 export function cardCopies(approval: Pick<PendingApproval, 'card_copies'>): ApprovalCardCopy[] {
   try {
     const parsed: unknown = JSON.parse(approval.card_copies ?? '[]');
@@ -56,11 +65,31 @@ export function clickedCopy(
   );
 }
 
-/** Records one more copy of the card; false when the approval is gone. The card pointer is the only caller. */
+/** Records one more copy of the card while it is open; false otherwise. Only card-pointer.ts records copies. */
 export async function recordCardCopy(approvalId: string, copy: ApprovalCardCopy): Promise<boolean> {
-  const current = await getPendingApproval(approvalId);
-  if (!current) return false;
-  return updatePendingApprovalCardCopies(approvalId, JSON.stringify([...cardCopies(current), copy]));
+  return appendPendingApprovalCardCopy(approvalId, JSON.stringify(copy));
+}
+
+const SETTLE_POLL_MS = 250;
+const SETTLE_MAX_MS = 10_000;
+
+/**
+ * For a copy that landed while an answer held the card: records it whenever the card is open again within
+ * SETTLE_MAX_MS (a choice whose answer could not be relayed goes back to pending, perhaps more than once), and returns
+ * false once the card is gone, its stored list is not a list, or the deadline passes, so the copy is closed.
+ */
+export async function recordOnceSettled(approvalId: string, copy: ApprovalCardCopy): Promise<boolean> {
+  const deadline = Date.now() + SETTLE_MAX_MS;
+  for (;;) {
+    const row = await getPendingApproval(approvalId);
+    if (!row) return false;
+    if (row.status === 'pending') {
+      if (!holdsCopyList(row)) return false;
+      if (await recordCardCopy(approvalId, copy)) return true;
+    }
+    if (Date.now() >= deadline) return false;
+    await new Promise((resolve) => setTimeout(resolve, SETTLE_POLL_MS));
+  }
 }
 
 export interface CardPlace {
@@ -85,13 +114,15 @@ export function copyPlace(copy: ApprovalCardCopy): CardPlace {
 
 /**
  * Shows `newBody` with no buttons in one place. An approvals-channel copy is deleted instead, so that channel holds
- * only open cards; one that cannot be deleted is closed in place like any other.
+ * only open cards; one that cannot be deleted is closed in place like any other. `outcome`, the part of `newBody`
+ * after the card's own text, is what a card that keeps its layout when closed (Discord's) shows in place of its buttons.
  */
 export async function closeCardPlace(
   adapter: ChannelDeliveryAdapter,
   approvalId: string,
   place: CardPlace,
   newBody: string,
+  outcome?: string,
 ): Promise<void> {
   if (place.queue && adapter.deleteMessage) {
     try {
@@ -107,13 +138,24 @@ export async function closeCardPlace(
     place.platformId,
     place.threadId,
     'chat-sdk',
-    JSON.stringify({ operation: 'edit', messageId: place.messageId, text: newBody, clearActions: true }),
+    JSON.stringify({
+      operation: 'edit',
+      messageId: place.messageId,
+      text: newBody,
+      clearActions: true,
+      ...(outcome !== undefined ? { outcome } : {}),
+    }),
     undefined,
     place.instance,
   );
 }
 
-export async function closeLateCardCopy(approvalId: string, copy: ApprovalCardCopy, newBody: string): Promise<void> {
+export async function closeLateCardCopy(
+  approvalId: string,
+  copy: ApprovalCardCopy,
+  newBody: string,
+  outcome?: string,
+): Promise<void> {
   const adapter = getDeliveryAdapter();
-  if (adapter) await closeCardPlace(adapter, approvalId, copyPlace(copy), newBody);
+  if (adapter) await closeCardPlace(adapter, approvalId, copyPlace(copy), newBody, outcome);
 }

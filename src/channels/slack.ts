@@ -3,7 +3,7 @@
  * `SLACK_BOT_TOKEN` (+ `SLACK_SIGNING_SECRET` or `SLACK_APP_TOKEN`) → channelType "slack"; `SLACK_BOT_TOKEN_<SUFFIX>`
  * → "slack-<suffix>". Each workspace is its own Slack app. Suffix is [A-Za-z0-9_]+, lowercased for the channelType.
  */
-import { cardToFallbackText, createSlackAdapter } from '@chat-adapter/slack';
+import { cardToFallbackText, createSlackAdapter, SlackAdapter } from '@chat-adapter/slack';
 import { WebClient, type Block } from '@slack/web-api';
 import type { CardElement } from 'chat';
 
@@ -21,6 +21,7 @@ import { slackApiUrl } from './slack-lib.js';
 import { installSlackSubtextBlocks } from './slack-subtext.js';
 import { linkSlackChannelNames, warmChannelDirectory } from './channel-links.js';
 import { createSlackHopGovernor, type SlackHopGovernor } from './slack-hop-limit.js';
+import { createSlackAgentSessions, slackSessionTitle } from './slack-agent-sessions.js';
 import {
   fetchSlackBotIdentity,
   getSlackBotSenderName,
@@ -69,6 +70,9 @@ export const SLACK_DEFAULTS: ChannelDefaults = {
   },
   mentions: 'platform',
 };
+
+// The SDK's isDM and decodeThreadId only read the ID, so setup needs no authenticated instance.
+const isSlackDirectMessage = (platformId: string): boolean => SlackAdapter.prototype.isDM(platformId);
 
 /**
  * Bridge `inboundFilter` for the sibling-bot loop governor. Sibling detection is registry-based and team-scoped, and
@@ -177,6 +181,8 @@ export interface SlackWorkspace {
   signingSecret?: string;
   /** App-level token (`xapp-…`); its presence IS the Socket Mode switch. */
   appToken?: string;
+  /** `SLACK_AGENT_SESSIONS[_<SUFFIX>]=true`: the app was switched to `agent_view`, so its threads are agent sessions. */
+  agentSessions?: boolean;
 }
 
 interface SlackRecoveryMessage {
@@ -421,16 +427,20 @@ export async function slackChannelDisplayName(
 }
 
 export function parseSlackWorkspaces(env: Record<string, string>): SlackWorkspace[] {
-  const bySuffix = new Map<string, { botToken?: string; signingSecret?: string; appToken?: string }>();
+  const bySuffix = new Map<
+    string,
+    { botToken?: string; signingSecret?: string; appToken?: string; agentSessions?: boolean }
+  >();
 
   for (const [key, value] of Object.entries(env)) {
-    const m = key.match(/^SLACK_(BOT_TOKEN|SIGNING_SECRET|APP_TOKEN)(?:_([A-Za-z0-9_]+))?$/);
+    const m = key.match(/^SLACK_(BOT_TOKEN|SIGNING_SECRET|APP_TOKEN|AGENT_SESSIONS)(?:_([A-Za-z0-9_]+))?$/);
     if (!m) continue;
     const [, kind, rawSuffix] = m;
     const suffix = rawSuffix ? rawSuffix.toLowerCase().replace(/_/g, '-') : '';
     const entry = bySuffix.get(suffix) ?? {};
     if (kind === 'BOT_TOKEN') entry.botToken = value;
     else if (kind === 'APP_TOKEN') entry.appToken = value;
+    else if (kind === 'AGENT_SESSIONS') entry.agentSessions = value.trim().toLowerCase() === 'true';
     else entry.signingSecret = value;
     bySuffix.set(suffix, entry);
   }
@@ -451,6 +461,7 @@ export function parseSlackWorkspaces(env: Record<string, string>): SlackWorkspac
     };
     if (pair.signingSecret) workspace.signingSecret = pair.signingSecret;
     if (pair.appToken) workspace.appToken = pair.appToken;
+    if (pair.agentSessions) workspace.agentSessions = true;
     workspaces.push(workspace);
   }
   return workspaces;
@@ -490,7 +501,7 @@ export function declarationOnlySlackTypes(env: Record<string, string>): string[]
   return types;
 }
 
-const SLACK_ENV_PATTERN = /^SLACK_(BOT_TOKEN|SIGNING_SECRET|APP_TOKEN)(_[A-Za-z0-9_]+)?$/;
+const SLACK_ENV_PATTERN = /^SLACK_(BOT_TOKEN|SIGNING_SECRET|APP_TOKEN|AGENT_SESSIONS)(_[A-Za-z0-9_]+)?$/;
 
 /** The one entry point; callers outside this module must not re-derive the env pattern. */
 export function loadSlackWorkspaces(): SlackWorkspace[] {
@@ -554,6 +565,23 @@ export async function slackPostCard(
   }
 }
 
+/** Replaces a posted card's blocks with the ones slackPostCard would post for `card`. */
+export async function slackEditCard(
+  adapter: ReturnType<typeof createSlackAdapter>,
+  client: WebClient,
+  threadId: string,
+  messageId: string,
+  card: CardElement,
+): Promise<void> {
+  const { channel } = adapter.decodeThreadId(threadId);
+  await client.chat.update({
+    channel,
+    ts: messageId,
+    text: cardToFallbackText(card),
+    blocks: slackCardBlocks(card) as Block[],
+  });
+}
+
 /** threadId IS the parent message's ts (Slack's thread_ts), not reply.ts. */
 export async function slackCreateThread(
   client: SlackPostMessageClient,
@@ -578,7 +606,11 @@ const workspaces = parseSlackWorkspaces(slackEnv);
 // Declaration-only registrations run BEFORE the live ones so a complete workspace's real factory wins the key, while
 // a half-configured Slack still gets its declaration.
 for (const channelType of declarationOnlySlackTypes(slackEnv)) {
-  registerChannelAdapter(channelType, { defaults: SLACK_DEFAULTS, factory: () => null });
+  registerChannelAdapter(channelType, {
+    defaults: SLACK_DEFAULTS,
+    isDirectMessage: isSlackDirectMessage,
+    factory: () => null,
+  });
 }
 
 /**
@@ -637,12 +669,48 @@ function trackRenderedNames(slackAdapter: ReturnType<typeof createSlackAdapter>,
   return () => [...names];
 }
 
+/**
+ * Slack's stop event, handled at the adapter seam. The SDK's own handler awaits `setStatus active` before it tells the
+ * bridge, so a refused press would clear the loader of a turn still running, and a rate-limited write would hold an
+ * accepted `/kill` back. Here the press goes straight to the bridge, and the session's status follows the outcome:
+ * an accepted `/kill` ends the turn, and the typing lifecycle then writes `active`. An app not taking part in
+ * sessions ignores the event.
+ */
+function routeStopPressesWithoutStatusWrite(
+  slackAdapter: ReturnType<typeof createSlackAdapter>,
+  takesPart: () => boolean,
+): void {
+  type StopEvent = { channel: string; thread_ts: string; user: string; streaming_message_ts?: string[] };
+  const seam = slackAdapter as unknown as {
+    handleAgentSessionStopped?: (event: StopEvent, options?: unknown) => void;
+    chat?: { processAgentSessionStopped(event: unknown, options?: unknown): void } | null;
+  };
+  if (typeof seam.handleAgentSessionStopped !== 'function') {
+    log.warn('Slack adapter exposes no handleAgentSessionStopped; Slack stop presses are not routed');
+  }
+  seam.handleAgentSessionStopped = (event, options) => {
+    if (!takesPart() || !seam.chat) return;
+    seam.chat.processAgentSessionStopped(
+      {
+        adapter: slackAdapter,
+        channelId: event.channel,
+        streamingMessageTs: event.streaming_message_ts ?? [],
+        threadId: slackAdapter.encodeThreadId({ channel: event.channel, threadTs: event.thread_ts }),
+        threadTs: event.thread_ts,
+        userId: event.user,
+      },
+      options,
+    );
+  };
+}
+
 /** Provisioning calls this after adding a token pair so the adapter starts without a host restart. */
 export function registerSlackWorkspace(ws: SlackWorkspace): void {
   registerChannelAdapter(ws.channelType, {
     // Also on the registration so offline creation paths resolve the same declaration without instantiating the
     // adapter.
     defaults: SLACK_DEFAULTS,
+    isDirectMessage: isSlackDirectMessage,
     factory: async () => {
       // Socket Mode when an app-level token is configured, webhook otherwise.
       const slackAdapter = createSlackAdapter({
@@ -667,9 +735,35 @@ export function registerSlackWorkspace(ws: SlackWorkspace): void {
       const client = new WebClient(ws.botToken, { slackApiUrl: slackApiUrl() });
 
       // Setup publishes the identity provisionally before Socket Mode can deliver inbound events, and rolls it back
-      // if setup fails.
-      const identity = await fetchSlackBotIdentity(client);
+      // if setup fails. The same auth.test reports the token's scopes.
+      let scopes: string[] | null = null;
+      const identity = await fetchSlackBotIdentity({
+        auth: {
+          test: async () => {
+            const res = await client.auth.test();
+            scopes = res.response_metadata?.scopes ?? null;
+            return res;
+          },
+        },
+      });
       const renderedBotNames = identity ? trackRenderedNames(slackAdapter, identity.userId) : () => [];
+
+      const sessions = createSlackAgentSessions({
+        // Fails fast: a rename hands its wait to the caller rather than sleeping through a rate limit.
+        client: new WebClient(ws.botToken, {
+          slackApiUrl: slackApiUrl(),
+          rejectRateLimitedCalls: true,
+          retryConfig: { retries: 0 },
+        }),
+        channelType: ws.channelType,
+        declared: ws.agentSessions === true,
+        scopes,
+        onDisabled: () => {
+          delete bridge.renameThread;
+          delete bridge.threadNameFor;
+        },
+      });
+      routeStopPressesWithoutStatusWrite(slackAdapter, () => sessions.enabled);
 
       // One governor per bridge instance: each is one bot identity.
       const hopGovernor = createSlackHopGovernor(ws.channelType);
@@ -680,6 +774,7 @@ export function registerSlackWorkspace(ws: SlackWorkspace): void {
         extractRawText: extractSlackRawText,
         concurrency: 'concurrent',
         postCard: (threadId, card) => slackPostCard(slackAdapter, client, threadId, card),
+        editCard: (threadId, messageId, card) => slackEditCard(slackAdapter, client, threadId, messageId, card),
         supportsThreads: true,
         defaults: SLACK_DEFAULTS,
         maxTextLength: SLACK_MESSAGE_MAX_TEXT_LENGTH,
@@ -750,6 +845,30 @@ export function registerSlackWorkspace(ws: SlackWorkspace): void {
         fetchRecoveryPage: makeSlackRecoveryPageFetcher(slackAdapter, client),
         discoverRecoveryTargets: (request) => discoverSlackRecoveryTargets(client, request),
         classifyRecoveryError: classifySlackRecoveryError,
+        platformStop: {
+          accepts: () => sessions.enabled,
+          // The button belongs to the sessions this app shows working in the thread; no other wiring is touched.
+          press: async ({ threadId, userId, pressId }) => {
+            const working = sessions.workingSessions(threadId);
+            if (working.length === 0) {
+              log.info('Slack stop press with no session working in the thread', {
+                channelType: ws.channelType,
+                threadId,
+              });
+              return;
+            }
+            // Loaded at press time: stop-work reaches the container runner, which reaches the channels.
+            const { requestStop } = await import('../stop-work.js');
+            for (const sessionId of working) {
+              // One session's mailbox failure must not keep the others running.
+              try {
+                await requestStop({ sessionId, userId, threadId, pressId });
+              } catch (err) {
+                log.warn('Slack stop press could not stop a session', { channelType: ws.channelType, sessionId, err });
+              }
+            }
+          },
+        },
       });
       bridge.resolveChannelName = (platformId) => slackChannelDisplayName(client, platformId);
       bridge.resolveConversation = (platformId) => resolveSlackConversation(client, platformId);
@@ -760,6 +879,15 @@ export function registerSlackWorkspace(ws: SlackWorkspace): void {
       bridge.postParent = (platformId, text) => slackPostParent(client, platformId, text);
       bridge.createThread = (platformId, parentMessageId, title, firstMessage) =>
         slackCreateThread(client, platformId, parentMessageId, title, firstMessage);
+
+      if (sessions.enabled) {
+        const setTyping = bridge.setTyping!.bind(bridge);
+        bridge.setTyping = (platformId, threadId, status, worker) =>
+          sessions.working(threadId, worker, () => setTyping(platformId, threadId, status));
+        bridge.clearTyping = (_platformId, threadId, worker) => sessions.idle(threadId, worker);
+        bridge.renameThread = (threadId, name) => sessions.rename(threadId, name);
+        bridge.threadNameFor = slackSessionTitle;
+      }
 
       let startedPostSetup = false;
       let workspaceHumansRefresh: ReturnType<typeof setInterval> | undefined;

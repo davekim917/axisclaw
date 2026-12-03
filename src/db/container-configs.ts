@@ -67,6 +67,11 @@ export async function createContainerConfig(config: ContainerConfigRow): Promise
  * `claude` and an absent value that resolves to claude are stored as NULL — the
  * column means "follows the built-in default", matching pre-feature rows.
  */
+export function normalizeStampedProvider(provider?: string | null): string | null {
+  const normalized = (provider ?? DEFAULT_AGENT_PROVIDER).toLowerCase();
+  return normalized && normalized !== 'claude' ? normalized : null;
+}
+
 export async function ensureContainerConfig(agentGroupId: string, provider?: string | null): Promise<void> {
   // Single chokepoint for the instance default: a fresh row with no explicit
   // provider is stamped with DEFAULT_AGENT_PROVIDER, so every new-group creation
@@ -79,8 +84,7 @@ export async function ensureContainerConfig(agentGroupId: string, provider?: str
   // explicitly and override the default.
   // `claude` (the built-in default) and casing normalize to NULL/lowercase so the
   // column matches what resolution lowercases to.
-  const normalized = (provider ?? DEFAULT_AGENT_PROVIDER).toLowerCase();
-  const stamped = normalized && normalized !== 'claude' ? normalized : null;
+  const stamped = normalizeStampedProvider(provider);
   await getDb().run(
     `INSERT OR IGNORE INTO container_configs (agent_group_id, provider, updated_at)
        VALUES (?, ?, ?)`,

@@ -18,7 +18,6 @@ import {
   containerOwnsOutbound,
 } from '../../container-runner.js';
 import { requestWake } from '../../request-wake.js';
-import { syncDoneProposalMirror } from '../../dashboard/thread-close.js';
 import { log } from '../../log.js';
 import { withExistingMailboxSession } from '../../session-manager.js';
 import type { Session } from '../../types.js';
@@ -404,25 +403,6 @@ export function _settleDetachedWakesForTesting(): Promise<void> {
 
 function registerContinuationSweepDuties(): void {
   const id = SWEEP_DUTY_INVENTORY;
-
-  registerSweepDuty({
-    name: id.S6,
-    phase: 'session:plan',
-    order: 50,
-    // Mirror `propose_done` onto the central row for the Observatory list. NOT
-    // the copy the close path trusts. Isolated: a mirror failure must never cost
-    // this session its sweep.
-    run: async (ctx) => {
-      const { session, mailbox } = asSessionContext(ctx);
-      if (mailbox!.hasOutbound()) {
-        try {
-          await syncDoneProposalMirror(session.id, mailbox!.readDoneProposal());
-        } catch (err) {
-          log.warn('done_proposal mirror failed', { sessionId: session.id, err });
-        }
-      }
-    },
-  });
 
   registerSweepDuty({
     name: id.S7,

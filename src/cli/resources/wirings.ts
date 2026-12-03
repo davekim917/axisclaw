@@ -10,7 +10,7 @@ import { getAgentGroup, getAgentGroupByFolder } from '../../db/agent-groups.js';
 import { centralTransaction } from '../../db/central-lease.js';
 import { getDb } from '../../db/connection.js';
 import {
-  assertSameWorkgroupWiring,
+  assertWiringAllowed,
   ensureAgentDestinationForWiring,
   getMessagingGroup,
   getMessagingGroupAgentByPair,
@@ -356,7 +356,7 @@ registerResource({
         // One IMMEDIATE central transaction, so the guard, insert and companion row are atomic against a concurrent
         // wiring and a failing companion rolls back the wiring.
         await centralTransaction(async () => {
-          await assertSameWorkgroupWiring(values.messaging_group_id as string, agId);
+          await assertWiringAllowed(values.messaging_group_id as string, agId);
           await getDb().run(
             `INSERT INTO messaging_group_agents (${colNames.join(', ')}) VALUES (${placeholders.join(', ')})`,
             values,

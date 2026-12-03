@@ -138,6 +138,7 @@ export function warnSessionIfWorkInFlight(
       (state?.tool_started_at ?? processingClaimKey ?? `heartbeat-${Math.floor(heartbeatMs! / 60_000)}`);
   const episodeBucket = Math.floor(now / RESTART_NOTE_DEDUPE_MS);
   const recoveryHash = createHash('sha256').update(recoveryKey).digest('hex').slice(0, 16);
+  const requestSeq = mailbox.readMaxOutboundSeq();
   const inserted = mailbox.insertDeferredMessageWithContextIfNew({
     id: `host-restart-${episodeBucket}-${recoveryHash}`,
     kind: 'chat',
@@ -152,7 +153,8 @@ export function warnSessionIfWorkInFlight(
         `done / lost / next — then resume from durable checkpoints or the stored continue_work task.`,
       sender: 'system',
       senderId: 'system',
-      _system: { kind: RESTART_NOTE_MARKER, reason },
+      // The outbound watermark of the interrupted work: a person's stop before the note is admitted ends it unread.
+      _system: { kind: RESTART_NOTE_MARKER, reason, ...(requestSeq !== null ? { request_seq: requestSeq } : {}) },
     }),
     processAfter: null,
     recurrence: null,

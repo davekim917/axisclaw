@@ -39,6 +39,7 @@ import {
   _resetStallRecoveryCooldownForTesting,
 } from './channel-recovery.js';
 import type { ChannelAdapter } from './adapter.js';
+import { registerChannelAdapter } from './channel-registry.js';
 
 function adapter(
   channelType: string,
@@ -92,6 +93,40 @@ describe('channel recovery coordinator', () => {
     slack.recoveryDiscoversThreads = true;
 
     expect(await getChannelRecoveryTargets(slack)).toEqual([{ platformId: 'slack:C1', threadId: null, isDM: false }]);
+  });
+
+  it('takes DM evidence from the platform id, never from is_group = 0', async () => {
+    registerChannelAdapter('declared', {
+      isDirectMessage: (platformId) => platformId.startsWith('declared:D'),
+      factory: () => null,
+    });
+    const group = (channel_type: string, platform_id: string, is_group: number) => ({
+      id: platform_id,
+      channel_type,
+      instance: channel_type,
+      platform_id,
+      is_group,
+    });
+    mocks.groups = [
+      group('declared', 'declared:C1', 0),
+      group('declared', 'declared:D1', 0),
+      group('declared', 'declared:D2', 1),
+      group('undeclared', 'undeclared:1', 0),
+      group('undeclared', 'undeclared:2', 1),
+    ];
+    mocks.sessions = [{ messaging_group_id: 'declared:C1', thread_id: 'declared:C1:t' }];
+
+    const dmOf = async (channelType: string) =>
+      Object.fromEntries(
+        (await getChannelRecoveryTargets(adapter(channelType))).map((t) => [t.threadId ?? t.platformId, t.isDM]),
+      );
+    expect(await dmOf('declared')).toEqual({
+      'declared:C1': false,
+      'declared:C1:t': false,
+      'declared:D1': true,
+      'declared:D2': false,
+    });
+    expect(await dmOf('undeclared')).toEqual({ 'undeclared:1': undefined, 'undeclared:2': false });
   });
 
   it('invokes the same recovery contract for every active channel type after a host stall', async () => {

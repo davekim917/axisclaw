@@ -1,4 +1,5 @@
 import { randomUUID } from 'crypto';
+import { quoteThreadMarkers } from '../../command-gate.js';
 
 import { getSession } from '../../db/sessions.js';
 import { log } from '../../log.js';
@@ -44,18 +45,6 @@ export async function applySpawnCancel(content: Record<string, unknown>, callerS
       return;
     }
 
-    void import('../../dashboard/api/events.js')
-      .then((mod) =>
-        mod.emitDashboardEvent('task_event', {
-          task_id: taskId,
-          kind: 'cancel',
-          agent_group_id: task.parent_agent_group_id,
-        }),
-      )
-      .catch(() => {
-        /* dashboard module may not be initialized in tests */
-      });
-
     if (task.status === 'running' && task.child_session_id) {
       const childSession = await getSession(task.child_session_id);
       if (childSession) {
@@ -86,7 +75,7 @@ export async function applySpawnCancel(content: Record<string, unknown>, callerS
           kind: 'chat',
           timestamp: now,
           content: JSON.stringify({
-            text: `Task cancelled: ${taskId}. Reason: ${reason}`,
+            text: quoteThreadMarkers(`Task cancelled: ${taskId}. Reason: ${reason}`),
             _task_update: { task_id: taskId, status: 'cancelled', reason },
           }),
         });

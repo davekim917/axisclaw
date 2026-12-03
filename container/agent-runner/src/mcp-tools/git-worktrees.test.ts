@@ -27,6 +27,7 @@ import {
 } from './git-worktrees';
 import { checkoutDirName } from './checkout-layout';
 import { builtInNanoclawMcpEnv } from '../nanoclaw-mcp-env.js';
+import { getPendingMessages } from '../db/messages-in.js';
 import { closeSessionDb, initTestSessionDb } from '../modules/mailbox/testing.js';
 describe('topic-linked worktree topology', () => {
   let root: string;
@@ -1774,6 +1775,51 @@ describe('topic-linked worktree topology', () => {
 
         expect(readFileSync(join(secondaryPath, 'dirty.txt'), 'utf8')).toBe(dirtyBefore);
         expect(git(secondaryPath, ['stash', 'list'])).toBe(stashListBefore);
+      } finally {
+        closeSessionDb();
+      }
+    });
+
+    test('a response that lands after the tool stopped waiting is acked; an on-time one is consumed', async () => {
+      process.env.NANOCLAW_CHECKOUT_MODE = 'clone';
+      process.env.NANOCLAW_REPOSITORY_CHECKOUT_TIMEOUT_MS = '150';
+      const { inbound, outbound } = initTestSessionDb();
+      delete process.env.NANOCLAW_REPOSITORY_ACTION_TRANSPORT;
+      const responseId = (requestId: string) => `repository-action-response-${requestId}`;
+      const ackOf = (requestId: string) =>
+        outbound.query('SELECT status FROM processing_ack WHERE message_id = ?').get(responseId(requestId));
+      try {
+        const seen = new Set<string>();
+        const lateBranch = 'late-answer-branch';
+        const timedOutPromise = createWorktreeTool.handler({ repo: 'proj', branch: lateBranch });
+        const late = await waitForOutboundAction(outbound, 'repository_checkout', seen);
+        expect((await timedOutPromise).isError).toBe(true);
+
+        writeRepositoryActionResponse(inbound, late.requestId, {
+          ok: true,
+          dirName: checkoutDirName('proj', lateBranch),
+          branch: lateBranch,
+          created: true,
+          startedFrom: 'origin-head',
+        });
+        expect(ackOf(late.requestId)).toEqual({ status: 'completed' });
+        expect(getPendingMessages().map((row) => row.id)).not.toContain(responseId(late.requestId));
+
+        process.env.NANOCLAW_REPOSITORY_CHECKOUT_TIMEOUT_MS = '120000';
+        const branch = 'on-time-branch';
+        const dirName = checkoutDirName('proj', branch);
+        createHostClone(remote, join(firstTopic, dirName), { repo: 'proj', branch, startedFrom: 'origin-head' });
+        const callPromise = createWorktreeTool.handler({ repo: 'proj', branch });
+        const request = await waitForOutboundAction(outbound, 'repository_checkout', seen);
+        writeRepositoryActionResponse(inbound, request.requestId, {
+          ok: true,
+          dirName,
+          branch,
+          created: true,
+          startedFrom: 'origin-head',
+        });
+        expect((await callPromise).isError).toBeFalsy();
+        expect(ackOf(request.requestId)).toEqual({ status: 'completed' });
       } finally {
         closeSessionDb();
       }

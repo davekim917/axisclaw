@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 set -uo pipefail
+export PYTHONDONTWRITEBYTECODE=1
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 L="${SMOKE_SEAT_LEASE_SCRIPT:-$SCRIPT_DIR/smoke-seat-lease.py}"

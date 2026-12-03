@@ -5,31 +5,20 @@ import type { PromptAttachment } from './providers/types.js';
 import { TIMEZONE, formatLocalTime, formatLocalDateTimeFull } from './timezone.js';
 
 /**
- * Command categories for messages starting with '/'.
- * - admin: sender must be in NANOCLAW_ADMIN_USER_IDS
- * - filtered: silently drop (mark completed without processing)
+ * Command categories for messages starting with '/'. Who may send a command is the host command gate's decision
+ * (src/command-gate.ts), made before the row is written; the runner never judges the sender.
+ * - filtered: format as ordinary text
  * - passthrough: pass raw to the agent (no XML wrapping)
  * - none: not a command — format normally
  */
-type CommandCategory = 'admin' | 'filtered' | 'passthrough' | 'none';
+type CommandCategory = 'filtered' | 'passthrough' | 'none';
 
-const ADMIN_COMMANDS = new Set([
-  '/remote-control',
-  '/clear',
-  '/compact',
-  '/context',
-  '/cost',
-  '/files',
-  '/kill',
-  '/upload-trace',
-]);
 const FILTERED_COMMANDS = new Set(['/help', '/login', '/logout', '/doctor', '/config', '/start']);
 
 export interface CommandInfo {
   category: CommandCategory;
   command: string; // the command name (e.g., '/clear')
   text: string; // full original text
-  senderId: string | null;
 }
 
 /**
@@ -39,8 +28,7 @@ export interface CommandInfo {
 function extractUserText(text: string): string {
   const marker = '[Latest message]\n';
   const idx = text.lastIndexOf(marker);
-  if (idx === -1) return text;
-  return text.substring(idx + marker.length).trim();
+  return (idx === -1 ? text : text.substring(idx + marker.length)).trim();
 }
 
 /** Strip leading `<@U123>` / `@bot` mentions so `/compact` is still dispatched. Mirrors `stripLeadingMentions` in src/command-gate.ts. */
@@ -58,36 +46,23 @@ function stripLeadingMentions(text: string): string {
 /**
  * Categorize a message as a command or not.
  * Only applies to chat/chat-sdk messages.
- *
- * The extracted `senderId` is compared against `NANOCLAW_ADMIN_USER_IDS`
- * which stores ids in the namespaced form `<channel_type>:<raw>` (see
- * src/db/users.ts). chat-sdk-bridge serializes `author.userId` as a raw
- * platform id with no prefix, so we prefix it here. If the id already
- * contains a `:` we assume it's pre-namespaced (non-chat-sdk adapters
- * that populate `senderId` directly) and leave it alone.
  */
 export function categorizeMessage(msg: MessageInRow): CommandInfo {
   const content = parseContent(msg.content);
-  const rawText = (content.text || '').trim();
-  const text = stripLeadingMentions(extractUserText(rawText));
-  const senderId = extractSenderId(msg, content);
-
+  // Untrimmed: trimming first drops the newline of an empty latest message's marker and exposes an earlier one.
+  const text = stripLeadingMentions(extractUserText(content.text || ''));
   if (!text.startsWith('/')) {
-    return { category: 'none', command: '', text, senderId };
+    return { category: 'none', command: '', text };
   }
 
   // Extract the command name (e.g., '/clear' from '/clear some args')
   const command = text.split(/\s/)[0].toLowerCase();
 
-  if (ADMIN_COMMANDS.has(command)) {
-    return { category: 'admin', command, text, senderId };
-  }
-
   if (FILTERED_COMMANDS.has(command)) {
-    return { category: 'filtered', command, text, senderId };
+    return { category: 'filtered', command, text };
   }
 
-  return { category: 'passthrough', command, text, senderId };
+  return { category: 'passthrough', command, text };
 }
 
 /** Put the raw native command first (Claude Code only dispatches it raw and first) and the thread transcript after it, so the skill still sees its subject. */
@@ -102,27 +77,35 @@ export function nativeSlashCommandPrompt(msg: MessageInRow, commandText: string)
   return threadContext ? `${commandText}\n\n${threadContext}` : commandText;
 }
 
-/**
- * Narrow check for /clear — the only command the runner handles directly.
- * All other command gating (filtered, admin) is done by the host router
- */
+/** The display name a chat row carries for its author, or null when it carries none. */
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
+export function senderName(content: any): string | null {
+  return content?.sender || content?.author?.fullName || content?.author?.userName || null;
+}
+
+/** Narrow check for /clear, which the runner handles itself (session reset). */
 export function isClearCommand(msg: MessageInRow): boolean {
-  const content = parseContent(msg.content);
-  const rawText = (content.text || '').trim();
-  const text = stripLeadingMentions(extractUserText(rawText));
-  return text.toLowerCase().startsWith('/clear');
+  return categorizeMessage(msg).command === '/clear';
+}
+
+/** Narrow check for /kill, which the runner handles itself: it stops the work in this session. */
+export function isStopCommand(msg: MessageInRow): boolean {
+  return isAddressedChat(msg) && categorizeMessage(msg).command === '/kill';
+}
+
+/** A chat row that woke this agent. An accumulated row (`trigger` 0) is context another agent was addressed in. */
+function isAddressedChat(msg: MessageInRow): boolean {
+  return (msg.kind === 'chat' || msg.kind === 'chat-sdk') && msg.trigger === 1;
 }
 
 /**
  * True for any chat that needs the outer loop's command path: /clear plus
- * admin/passthrough slash commands the SDK can only dispatch when they are
+ * passthrough slash commands the SDK can only dispatch when they are
  * a query's first input. Used by the follow-up poller to bail out and let
  * the outer loop reopen the query.
  */
 export function isRunnerCommand(msg: MessageInRow): boolean {
-  if (msg.kind !== 'chat' && msg.kind !== 'chat-sdk') return false;
-  const cat = categorizeMessage(msg).category;
-  return cat === 'admin' || cat === 'passthrough';
+  return isAddressedChat(msg) && categorizeMessage(msg).category === 'passthrough';
 }
 
 /**
@@ -138,17 +121,6 @@ export function hasFlagIntent(msg: MessageInRow): boolean {
   } catch {
     return false;
   }
-}
-
-// eslint-disable-next-line @typescript-eslint/no-explicit-any
-function extractSenderId(msg: MessageInRow, content: any): string | null {
-  const raw: string | null = content?.senderId || content?.author?.userId || null;
-  if (!raw) return null;
-  // Already namespaced (e.g. "telegram:123") — use as-is.
-  if (raw.includes(':')) return raw;
-  // Raw platform id from chat-sdk serialization — prefix with channel type.
-  if (!msg.channel_type) return raw;
-  return `${msg.channel_type}:${raw}`;
 }
 
 /**
@@ -341,7 +313,7 @@ function formatSingleChat(msg: MessageInRow): string {
     return `<message${idAttr}${fromAttr} sender="orchestrator" time="${escapeXml(time)}">${escapeXml(envelope.text)}</message>`;
   }
 
-  const sender = content.sender || content.author?.fullName || content.author?.userName || 'Unknown';
+  const sender = senderName(content) ?? 'Unknown';
   const time = formatLocalTime(msg.timestamp, TIMEZONE);
   const text = content.text || '';
   const idAttr = msg.seq != null ? ` id="${msg.seq}"` : '';
@@ -448,6 +420,10 @@ function formatSystemMessage(msg: MessageInRow): string {
   // request. Collision-safe JSON escaping stops recalled strings from impersonating the trusted section.
   if (content.subtype === 'recall_context') {
     return [formatRecallContext(content), formatLiveWork(content.liveWork)].filter(Boolean).join('\n\n');
+  }
+
+  if (content.subtype === 'provider_fallback_return' && typeof content.text === 'string') {
+    return `<system_notice kind="provider_fallback_return">${escapeXml(content.text)}</system_notice>`;
   }
 
   // Spawn cancellation: render as a structured directive, not raw JSON.

@@ -8,6 +8,7 @@
 import { execFileSync } from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -183,7 +184,13 @@ export interface LintError {
   message: string;
 }
 
-/** eslint's errors in `targets`, at idle priority; `failure` when eslint could not run or its report was unreadable. */
+/** eslint's niceness. A caller already at or past it (scripts/test-safe.sh, a runner's Nice=) adds nothing. */
+const LINT_NICENESS = 10;
+
+/**
+ * eslint's errors in `targets`, at idle IO priority and niceness LINT_NICENESS; `failure` when eslint could not run
+ * or its report was unreadable.
+ */
 export function findLintErrors(
   targets: string[],
   cwd: string = REPO_ROOT,
@@ -192,7 +199,8 @@ export function findLintErrors(
   const eslintArgs = ['--quiet', '-f', 'json', ...targets];
   let stdout: string;
   try {
-    stdout = execCaptureStdout('ionice', ['-c3', 'nice', '-n', '10', eslintBin, ...eslintArgs], { cwd });
+    const bump = String(Math.max(0, LINT_NICENESS - os.getPriority()));
+    stdout = execCaptureStdout('ionice', ['-c3', 'nice', '-n', bump, eslintBin, ...eslintArgs], { cwd });
   } catch (err) {
     if ((err as NodeJS.ErrnoException).code !== 'ENOENT') {
       return { failure: `could not run.\n${err instanceof Error ? err.message : String(err)}` };

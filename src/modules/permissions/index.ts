@@ -67,6 +67,8 @@ import {
   getPendingSenderApproval,
 } from './db/pending-sender-approvals.js';
 import { hasAdminPrivilege } from './db/user-roles.js';
+import { ownerOnlyAdmission } from './owner-only.js';
+import { isOwnerOnly, ownerOnlyChannel } from '../../owner-only.js';
 import { getUser, upsertUser } from './db/users.js';
 import { inboundSender } from './inbound-sender.js';
 import './grant.js';
@@ -231,26 +233,18 @@ export function isOwnBotSender(userId: string): boolean {
   return isSiblingBotSender(userId, getSiblingBotIds());
 }
 
-setAccessGate(async (event, userId, mg, agentGroupId, effectiveThreadId): Promise<AccessGateResult> => {
-  // Public channels skip the access check entirely.
-  if (mg.unknown_sender_policy === 'public') {
-    return { allowed: true };
-  }
+type AdmissionDecision = { allowed: true } | { allowed: false; reason: string };
 
-  if (!userId) {
-    await handleUnknownSender(mg, null, agentGroupId, 'unknown_user', event, effectiveThreadId);
-    return {
-      allowed: false,
-      reason: 'unknown_user',
-      replayPending: false,
-    };
-  }
-
+/** The access gate's decision, with none of its refusal side effects (approval cards, dropped-message rows). */
+async function accessDecision(
+  userId: string | null,
+  mg: MessagingGroup,
+  agentGroupId: string,
+): Promise<AdmissionDecision> {
+  if (mg.unknown_sender_policy === 'public') return { allowed: true };
+  if (!userId) return { allowed: false, reason: 'unknown_user' };
   const decision = await canAccessAgentGroup(userId, agentGroupId);
-  if (decision.allowed) {
-    return { allowed: true };
-  }
-
+  if (decision.allowed) return { allowed: true };
   // Our own sibling bots pass the strict / request_approval gate so they can
   // hand off to each other; unknown humans and third-party bots do not.
   if (isOwnBotSender(userId)) {
@@ -262,36 +256,46 @@ setAccessGate(async (event, userId, mg, agentGroupId, effectiveThreadId): Promis
     });
     return { allowed: true };
   }
-
-  const replayPending = await handleUnknownSender(mg, userId, agentGroupId, decision.reason, event, effectiveThreadId);
-  return {
-    allowed: false,
-    reason: decision.reason,
-    replayPending,
-  };
-});
+  return { allowed: false, reason: decision.reason };
+}
 
 /**
  * Per-wiring sender-scope enforcement. Stricter than the messaging-group
  * `unknown_sender_policy` — a wiring can require `sender_scope='known'`
  * (explicit owner / admin / member) even on a 'public' messaging group.
- *
- * 'all' is a no-op; any sender passes. 'known' requires a userId that
- * canAccessAgentGroup accepts (owner, admin, or group member).
  */
+async function senderScopeDecision(userId: string | null, agent: MessagingGroupAgent): Promise<AdmissionDecision> {
+  if (agent.sender_scope === 'all') return { allowed: true };
+  if (!userId) return { allowed: false, reason: 'unknown_user_scope' };
+  const decision = await canAccessAgentGroup(userId, agent.agent_group_id);
+  if (decision.allowed) return { allowed: true };
+  return { allowed: false, reason: `sender_scope_${decision.reason}` };
+}
+
+/** Would the router admit a message from this sender on this wiring? Both inbound gates, without their side effects. */
+export async function senderAdmitted(
+  userId: string | null,
+  mg: MessagingGroup,
+  agent: MessagingGroupAgent,
+): Promise<boolean> {
+  const ownerOnly = await ownerOnlyAdmission(userId, agent.agent_group_id, mg.channel_type);
+  if (ownerOnly !== null) return ownerOnly === 'admit';
+  return (
+    (await accessDecision(userId, mg, agent.agent_group_id)).allowed &&
+    (await senderScopeDecision(userId, agent)).allowed
+  );
+}
+
+setAccessGate(async (event, userId, mg, agentGroupId, effectiveThreadId): Promise<AccessGateResult> => {
+  const decision = await accessDecision(userId, mg, agentGroupId);
+  if (decision.allowed) return decision;
+  const replayPending = await handleUnknownSender(mg, userId, agentGroupId, decision.reason, event, effectiveThreadId);
+  return { allowed: false, reason: decision.reason, replayPending: userId ? replayPending : false };
+});
+
 setSenderScopeGate(
-  async (
-    _event: InboundEvent,
-    userId: string | null,
-    _mg: MessagingGroup,
-    agent: MessagingGroupAgent,
-  ): Promise<AccessGateResult> => {
-    if (agent.sender_scope === 'all') return { allowed: true };
-    if (!userId) return { allowed: false, reason: 'unknown_user_scope' };
-    const decision = await canAccessAgentGroup(userId, agent.agent_group_id);
-    if (decision.allowed) return { allowed: true };
-    return { allowed: false, reason: `sender_scope_${decision.reason}` };
-  },
+  async (_event: InboundEvent, userId: string | null, _mg: MessagingGroup, agent: MessagingGroupAgent) =>
+    senderScopeDecision(userId, agent),
 );
 
 /**
@@ -648,7 +652,7 @@ async function handleChannelApprovalResponse(payload: ResponsePayload): Promise<
     if (!adapter) return true;
 
     const agentGroups = await getAllAgentGroups();
-    const options = await buildAgentSelectionOptions(agentGroups, approverId);
+    const options = await buildAgentSelectionOptions(agentGroups, approverId, originMg?.channel_type ?? '');
     const title = '📋 Choose an agent';
     const question = `Which agent should handle this channel? ${AGENT_ACCESS_SCOPE_WARNING}`;
     await updatePendingChannelApprovalCard(row.messaging_group_id, title, question, JSON.stringify(options));
@@ -739,6 +743,15 @@ async function handleChannelApprovalResponse(payload: ResponsePayload): Promise<
       });
       await deletePendingChannelApproval(row.messaging_group_id);
       await completeStoredDeferredInbound(row.original_message);
+      return true;
+    }
+    // A card delivered before the group turned owner-only still carries its connect value.
+    if (ownerOnlyChannel(originMg?.channel_type ?? '') && (await isOwnerOnly(targetAgentGroupId))) {
+      log.warn('Channel registration: target agent group is owner-only and is never wired from a card', {
+        messagingGroupId: row.messaging_group_id,
+        targetAgentGroupId,
+        approverId,
+      });
       return true;
     }
     if (!(await withCentralSync(() => hasAdminPrivilege(approverId, targetAgentGroupId), 'channel approval target'))) {

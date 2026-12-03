@@ -119,6 +119,30 @@ export class CallHaikuHttpError extends Error {
   }
 }
 
+class CallHaikuTimeoutError extends Error {
+  constructor(timeoutMs: number) {
+    super(`callHaiku: claude CLI did not answer within ${timeoutMs} ms`);
+    this.name = 'CallHaikuTimeoutError';
+  }
+}
+
+class CallHaikuSpawnError extends Error {
+  constructor(message: string, options?: { cause?: unknown }) {
+    super(message, options);
+    this.name = 'CallHaikuSpawnError';
+  }
+}
+
+class CallHaikuCliError extends Error {
+  readonly providerMessage: string;
+
+  constructor(message: string, providerMessage: string) {
+    super(message);
+    this.name = 'CallHaikuCliError';
+    this.providerMessage = providerMessage;
+  }
+}
+
 interface CliResult {
   is_error?: boolean;
   result?: string;
@@ -161,7 +185,6 @@ async function callHaikuOnce(
     // Every title call shares this config dir; no settings key turns auto-memory off, so one thread could leak into another's title.
     CLAUDE_CODE_DISABLE_AUTO_MEMORY: '1',
   };
-  if (process.env['ANTHROPIC_BASE_URL']) env['ANTHROPIC_BASE_URL'] = process.env['ANTHROPIC_BASE_URL'];
   const args = [
     '-p',
     '--model',
@@ -190,7 +213,7 @@ async function callHaikuOnce(
       let err = '';
       const timer = setTimeout(() => {
         child.kill('SIGKILL');
-        reject(new Error(`callHaiku: claude CLI did not answer within ${options.timeoutMs} ms`));
+        reject(new CallHaikuTimeoutError(options.timeoutMs));
       }, options.timeoutMs);
       child.stdout.setEncoding('utf8').on('data', (chunk: string) => (out += chunk));
       child.stderr.setEncoding('utf8').on('data', (chunk: string) => (err += chunk));
@@ -198,9 +221,11 @@ async function callHaikuOnce(
         clearTimeout(timer);
         if ((error as NodeJS.ErrnoException).code === 'ENOENT') {
           reject(
-            new Error('callHaiku: no claude CLI on PATH; install it with setup/install-claude.sh', { cause: error }),
+            new CallHaikuSpawnError('callHaiku: no claude CLI on PATH; install it with setup/install-claude.sh', {
+              cause: error,
+            }),
           );
-        } else reject(error);
+        } else reject(new CallHaikuSpawnError(error.message, { cause: error }));
       });
       child.on('close', (exitCode) => {
         clearTimeout(timer);
@@ -216,18 +241,24 @@ async function callHaikuOnce(
     parsed = JSON.parse(stdout) as CliResult;
   } catch (error) {
     if (!(error instanceof SyntaxError)) throw error;
-    throw new Error(
-      `callHaiku: claude CLI exited ${code} without a result: ${truncateProviderMessage(stderr.trim())}`,
-      {
-        cause: error,
-      },
-    );
+    const stderrText = stderr.trim();
+    const stdoutText = stdout.trim();
+    const rawDetail = stderrText || stdoutText;
+    const shownDetail = stderrText
+      ? truncateProviderMessage(stderrText)
+      : stdoutText
+        ? `malformed JSON output (${stdoutText.length} chars)`
+        : 'empty output';
+    throw new CallHaikuCliError(`callHaiku: claude CLI exited ${code} without a result: ${shownDetail}`, rawDetail);
   }
   if (parsed.is_error || typeof parsed.result !== 'string') {
     const errors = Array.isArray(parsed.errors) ? parsed.errors.filter((e) => typeof e === 'string').join('; ') : '';
     const message = typeof parsed.result === 'string' ? parsed.result : errors || stderr.trim() || null;
     if (typeof parsed.api_error_status === 'number') throw new CallHaikuHttpError(parsed.api_error_status, message);
-    throw new Error(`callHaiku: claude CLI failed: ${truncateProviderMessage(message) ?? 'no result'}`);
+    throw new CallHaikuCliError(
+      `callHaiku: claude CLI failed: ${truncateProviderMessage(message) ?? 'no result'}`,
+      message ?? '',
+    );
   }
   return parsed.result.trim();
 }
@@ -236,6 +267,28 @@ export interface CallHaikuOptions {
   system?: string;
   timeoutMs?: number;
   model?: string;
+}
+
+// Mirrors container/agent-runner/src/providers/claude-review-classification.ts (separate package tree).
+const CLI_QUOTA_EMBEDDED_RE =
+  /You['’]?(?:re|ve) (?:out of (?:extra |daily |weekly )?usage|(?:hit|reached) your (?:(?:org['’]?s |team['’]?s |account['’]?s |individual |session |usage |weekly |daily |monthly |annual |spend(?:ing)? |token |credit )*)limit)\b/i;
+const CLI_SUBSCRIPTION_BLOCKED_RE =
+  /Your (?:organization|org|team|admin|account) has disabled Claude(?: Code)?(?: subscription)? access\b/i;
+const CLI_AUTH_OR_RATE_LIMIT_RE =
+  /\b(?:unauthori[sz]ed|authentication|not logged in|invalid api key|oauth|token (?:revoked|expired)|rate.?limit|overloaded|credit balance)\b/i;
+
+function shouldTryNextCredentialSlot(err: unknown): boolean {
+  if (err instanceof CallHaikuHttpError) {
+    return err.status === 401 || err.status === 403 || err.status === 429 || err.status >= 500;
+  }
+  if (err instanceof CallHaikuCliError) {
+    return (
+      CLI_QUOTA_EMBEDDED_RE.test(err.providerMessage) ||
+      CLI_SUBSCRIPTION_BLOCKED_RE.test(err.providerMessage) ||
+      CLI_AUTH_OR_RATE_LIMIT_RE.test(err.providerMessage)
+    );
+  }
+  return false;
 }
 
 /** One request per configured key, in order; the first success wins. The caller owns any retry or throttling. */
@@ -253,16 +306,20 @@ export async function callHaiku(prompt: string, options: CallHaikuOptions = {}):
   }
   let lastErr: unknown;
   let rateLimitErr: unknown;
-  for (const credential of credentials) {
+  for (let i = 0; i < credentials.length; i++) {
+    const credential = credentials[i];
     try {
       return await callHaikuOnce(prompt, resolved, credential);
     } catch (err) {
       lastErr = err;
       if (err instanceof CallHaikuHttpError && err.status === 429) rateLimitErr = err;
-      log.info('callHaiku: key failed, trying the next one', {
-        slot: credential.slot,
-        err: (err as Error).message,
-      });
+      if (!shouldTryNextCredentialSlot(err)) break;
+      if (i < credentials.length - 1) {
+        log.info('callHaiku: key failed, trying the next one', {
+          slot: credential.slot,
+          err: (err as Error).message,
+        });
+      }
     }
   }
   // A 429 from any key outranks a later different failure: callers' rate-limit handling keys on it.

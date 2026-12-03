@@ -1,6 +1,10 @@
 import { afterEach, describe, expect, it } from 'bun:test';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 
 import { lookerOrigin, makeLookerForwarder, serveLookerForwarder } from './looker-mcp.js';
+import { allowSubprocess, allowWritesTo, resetHermeticityAllowances } from './test-hermeticity.js';
 
 const ORIGIN = 'https://looker.example.com';
 
@@ -163,5 +167,45 @@ describe('makeLookerForwarder', () => {
   it('sends an absolute-form request line naming another host to the configured origin only', async () => {
     await rawRequest('GET http://evil.example.net/api/4.0/me HTTP/1.1\r\nHost: SELF\r\nConnection: close\r\n\r\n');
     expect(calls.map((c) => new URL(c.url).origin)).toEqual([ORIGIN]);
+  });
+});
+
+describe('toolbox spawn', () => {
+  it('starts toolbox with hidden models, explores and fields switched off', async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'looker-spawn-'));
+    allowWritesTo(dir);
+    allowSubprocess([process.execPath]);
+    try {
+      const dump = path.join(dir, 'toolbox.env');
+      fs.writeFileSync(path.join(dir, 'toolbox'), `#!/bin/sh\nenv > "${dump}"\nexit 0\n`, { mode: 0o755 });
+      const child = Bun.spawn([process.execPath, path.join(import.meta.dir, 'looker-mcp.ts')], {
+        env: {
+          PATH: `${dir}:/usr/bin:/bin`,
+          HOME: dir,
+          LOOKER_BASE_URL: 'https://looker.example.com',
+          LOOKER_SHOW_HIDDEN_FIELDS: 'true',
+        },
+        stdin: 'ignore',
+        stdout: 'ignore',
+        stderr: 'ignore',
+      });
+      await child.exited;
+
+      const env = Object.fromEntries(
+        fs
+          .readFileSync(dump, 'utf8')
+          .split('\n')
+          .filter((line) => line.includes('='))
+          .map((line) => [line.slice(0, line.indexOf('=')), line.slice(line.indexOf('=') + 1)]),
+      );
+      expect({
+        models: env.LOOKER_SHOW_HIDDEN_MODELS,
+        explores: env.LOOKER_SHOW_HIDDEN_EXPLORES,
+        fields: env.LOOKER_SHOW_HIDDEN_FIELDS,
+      }).toEqual({ models: 'false', explores: 'false', fields: 'false' });
+    } finally {
+      resetHermeticityAllowances();
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
   });
 });

@@ -71,6 +71,8 @@ export interface ScanOptions {
   // A committed message is history, not an editor buffer: scan its scissors and comment text too.
   messageRaw: boolean;
   baselinePath?: string;
+  // A hook scan: block only findings on lines the change adds since its merge base with this ref.
+  introducedSince?: string;
   writeBaseline: boolean;
   acceptGrowth: boolean;
 }
@@ -212,6 +214,7 @@ const GENERIC_IDENTIFIERS = new Set([
   'codex',
   // Common words that can also be channel names; the channel's platform ID stays banned.
   'commercial',
+  'consulting',
   'dbt cloud',
   'discord',
   'dispatch',
@@ -322,11 +325,12 @@ interface IdentifierMatcher {
   unicode: boolean;
 }
 
+// Groups 2 and 3 hold the name itself, whichever side its context word is on.
 function contextualPattern(identifier: string, word: string, flags: string): RegExp {
   const other = word === 'A-Za-z0-9' ? '[^A-Za-z0-9]' : `[^${word}]`;
   return new RegExp(
-    `(^|${other})(?:${CONTEXT_WORDS}${other}{1,4}${identifier}|${identifier}${other}{1,4}${CONTEXT_WORDS})(?=$|${other})`,
-    flags,
+    `(^|${other})(?:${CONTEXT_WORDS}${other}{1,4}(${identifier})|(${identifier})${other}{1,4}${CONTEXT_WORDS})(?=$|${other})`,
+    `${flags}d`,
   );
 }
 
@@ -844,6 +848,10 @@ function decodeEscapes(text: string): string {
 
 interface Match {
   line: number;
+  /** The registry or inventory name a private-identifier match is for. */
+  identifier?: string;
+  /** Where the name itself sits: a contextual match also spans its context word. */
+  name?: [start: number, end: number];
   category: ScanCategory;
   start: number;
   end: number;
@@ -884,8 +892,11 @@ function findMatches(
       // Every matching line: the baseline ratchet counts lines.
       for (const match of identifierText.matchAll(pattern)) {
         const start = match.index + (match[1]?.length ?? 0);
+        const name = match.indices?.[2] ?? match.indices?.[3];
         matches.push({
           line: identifierLine(start),
+          identifier,
+          name: name ? [name[0], name[1]] : [start, match.index + match[0].length],
           category: 'private-identifier',
           start,
           end: match.index + match[0].length,
@@ -910,44 +921,66 @@ function redactPath(file: string, matches: Match[]): string {
     .join('/');
 }
 
+function identifierNormalizer(matchers: IdentifierMatcher[]): (text: string) => string {
+  return matchers.some((matcher) => matcher.unicode) ? (text) => text.normalize('NFC') : (text) => text;
+}
+
+// Both spellings a reader sees: the text as written, and with its escape sequences decoded.
+function textVariantMatches(
+  file: string,
+  text: string,
+  matchers: IdentifierMatcher[],
+  allowlist: AllowlistEntry[],
+  forIdentifiers: (text: string) => string,
+): Match[][] {
+  const unescaped = decodeEscapes(text);
+  return (unescaped === text ? [text] : [text, unescaped]).map((variant) =>
+    findMatches(file, variant, forIdentifiers(variant), matchers, allowlist),
+  );
+}
+
+// The tracked paths behind each finding: a redacted name, or two paths deduplicated into one finding, hide which.
+const findingSources = new WeakMap<Finding, string[]>();
+
 export function scanInputs(
   inputs: ScanInput[],
   privateIdentifiers: Set<string>,
   allowlist: AllowlistEntry[],
 ): Finding[] {
   const findings = new Map<string, Finding>();
-  const addFinding = (finding: Finding): void => {
+  const addFinding = (finding: Finding, source: string): void => {
     const key = [finding.file, finding.line, finding.category, finding.inPath ?? ''].join('\0');
-    if (!findings.has(key)) findings.set(key, finding);
+    const existing = findings.get(key);
+    if (existing) findingSources.get(existing)?.push(source);
+    else {
+      findings.set(key, finding);
+      findingSources.set(finding, [source]);
+    }
   };
   const matchers = [...privateIdentifiers].map(identifierMatcher);
-  const normalize = matchers.some((matcher) => matcher.unicode);
-  const forIdentifiers = (text: string): string => (normalize ? text.normalize('NFC') : text);
+  const forIdentifiers = identifierNormalizer(matchers);
   for (const input of inputs) {
     const pathText = forIdentifiers(input.file);
     const pathMatches = findMatches(input.file, pathText, pathText, matchers, allowlist);
     const file = pathMatches.length > 0 ? redactPath(pathText, pathMatches) : input.file;
-    for (const match of pathMatches) addFinding({ file, line: 0, category: match.category, inPath: true });
+    for (const match of pathMatches) addFinding({ file, line: 0, category: match.category, inPath: true }, input.file);
 
     if (FORBIDDEN_PATHS.some((pattern) => pattern.test(input.file))) {
-      addFinding({ file, line: 1, category: 'forbidden-artifact-path' });
+      addFinding({ file, line: 1, category: 'forbidden-artifact-path' }, input.file);
     }
     if (input.content === null) continue;
     if (input.content === 'unreadable') {
-      addFinding({ file, line: 1, category: 'unreadable-content' });
+      addFinding({ file, line: 1, category: 'unreadable-content' }, input.file);
       continue;
     }
     const decoded = decodeContent(input.file, input.content);
     if (decoded.kind === 'binary') continue;
     if (decoded.kind === 'unscannable') {
-      addFinding({ file, line: 1, category: 'unscannable-content' });
+      addFinding({ file, line: 1, category: 'unscannable-content' }, input.file);
       continue;
     }
-    const unescaped = decodeEscapes(decoded.text);
-    for (const text of unescaped === decoded.text ? [decoded.text] : [decoded.text, unescaped]) {
-      for (const match of findMatches(input.file, text, forIdentifiers(text), matchers, allowlist)) {
-        addFinding({ file, line: match.line, category: match.category });
-      }
+    for (const match of textVariantMatches(input.file, decoded.text, matchers, allowlist, forIdentifiers).flat()) {
+      addFinding({ file, line: match.line, category: match.category }, input.file);
     }
   }
   return [...findings.values()].sort(
@@ -1039,6 +1072,81 @@ function trackedInputs(root: string, index: boolean): ScanInput[] {
   });
 }
 
+// Every tracked path at the merge base, submodules included, to its object: renames off, so a moved file is absent there
+// and counts from zero.
+function mergeBaseTree(root: string, ref: string): { base: string; paths: Map<string, string> } | null {
+  const git = (args: string[]) => spawnSync('git', args, { cwd: root, encoding: 'utf8', maxBuffer: MAX_INDEX_BYTES });
+  const mergeBase = git(['merge-base', 'HEAD', ref]);
+  const base = mergeBase.status === 0 ? mergeBase.stdout.trim() : '';
+  if (!/^[0-9a-f]{40,64}$/.test(base)) return null;
+  const tree = git(['ls-tree', '-r', '-z', '--full-tree', base]);
+  if (tree.status !== 0) return null;
+  const paths = new Map<string, string>();
+  for (const record of tree.stdout.split('\0').filter(Boolean)) {
+    const entry = /^\d+ \w+ ([0-9a-f]+)\t(.+)$/s.exec(record);
+    if (!entry) return null;
+    paths.set(entry[2], entry[1]);
+  }
+  return { base, paths };
+}
+
+// Per spelling (as written, then escape-decoded; text with no escapes reads the same both ways), each identifier's
+// count: a total or a maximum across spellings lets one spelling's new match hide behind another's old one.
+// A short name's bare-word and contextual patterns can both match one occurrence, so names whose own spans overlap
+// count once; the context word stays out of the span, or a name that is also a context word would merge two.
+function identifierCounts(variants: Match[][]): Array<Map<string, number>> {
+  return [variants[0] ?? [], variants[1] ?? variants[0] ?? []].map((matches) => {
+    const counts = new Map<string, number>();
+    const spans = matches
+      .flatMap(({ identifier, name }) => (identifier && name ? [{ identifier, start: name[0], end: name[1] }] : []))
+      .sort((a, b) => a.start - b.start);
+    const reachedBy = new Map<string, number>();
+    for (const { identifier, start, end } of spans) {
+      const reached = reachedBy.get(identifier);
+      if (reached === undefined || start >= reached) counts.set(identifier, (counts.get(identifier) ?? 0) + 1);
+      reachedBy.set(identifier, Math.max(reached ?? end, end));
+    }
+    return counts;
+  });
+}
+
+// Whole-file match counts, not lines: a line edited around a word it keeps adds nothing, and a name completed across
+// a wrap adds a match that starts on an unchanged line.
+function risenIdentifierLines(
+  inputs: ScanInput[],
+  sources: Set<string>,
+  tree: { paths: Map<string, string> },
+  root: string,
+  privateIdentifiers: Set<string>,
+  allowlist: AllowlistEntry[],
+): Map<string, Set<number>> {
+  const matchers = [...privateIdentifiers].map(identifierMatcher);
+  const forIdentifiers = identifierNormalizer(matchers);
+  const matchesIn = (file: string, content: Buffer | undefined) => {
+    const decoded = content ? decodeContent(file, content) : null;
+    return decoded?.kind === 'text' ? textVariantMatches(file, decoded.text, matchers, allowlist, forIdentifiers) : [];
+  };
+  const baseOids = [...sources].flatMap((source) => tree.paths.get(source) ?? []);
+  const baseBlobs = readIndexBlobs(root, [...new Set(baseOids)]);
+  const risen = new Map<string, Set<number>>();
+  for (const input of inputs) {
+    if (!sources.has(input.file) || !Buffer.isBuffer(input.content)) continue;
+    const oid = tree.paths.get(input.file);
+    const before = identifierCounts(matchesIn(input.file, oid ? baseBlobs.get(oid) : undefined));
+    const head = matchesIn(input.file, input.content);
+    const after = identifierCounts(head);
+    const lines = head
+      .flat()
+      .flatMap(({ identifier, line }) =>
+        identifier && after.some((counts, i) => (counts.get(identifier) ?? 0) > (before[i].get(identifier) ?? 0))
+          ? [line]
+          : [],
+      );
+    risen.set(input.file, new Set(lines));
+  }
+  return risen;
+}
+
 export function resolveOptions(argv: string[], cwd = process.cwd()): ScanOptions {
   const options: ScanOptions = {
     root: cwd,
@@ -1066,6 +1174,7 @@ export function resolveOptions(argv: string[], cwd = process.cwd()): ScanOptions
     else if (arg === '--baseline') options.baselinePath = argv[++i] ?? '';
     else if (arg === '--write-baseline') options.writeBaseline = true;
     else if (arg === '--accept-growth') options.acceptGrowth = true;
+    else if (arg === '--introduced-since') options.introducedSince = argv[++i] ?? '';
     else throw new Error(`unknown argument: ${arg}`);
   }
   if (!options.root) throw new Error('--root requires a path');
@@ -1073,6 +1182,9 @@ export function resolveOptions(argv: string[], cwd = process.cwd()): ScanOptions
   if (options.messageRaw && !options.messagePath) throw new Error('--message-raw requires --message');
   if (options.baselinePath === '') throw new Error('--baseline requires a path');
   if (options.allowlistPath === '') throw new Error('--allowlist requires a path');
+  if (options.introducedSince === '') throw new Error('--introduced-since requires a ref');
+  if (options.introducedSince !== undefined && (!options.index || options.messagePath || options.writeBaseline))
+    throw new Error('--introduced-since scopes an --index gate, not a worktree or message scan or a baseline write');
   if (options.acceptGrowth && !options.writeBaseline) throw new Error('--accept-growth requires --write-baseline');
   if (options.writeBaseline && (options.messagePath || options.portable))
     throw new Error('--write-baseline scans the tracked tree with install identifiers');
@@ -1136,6 +1248,10 @@ export interface RunReport {
   /** Identifier sources that exist but could not be read, or names the matcher cannot express. */
   discoveryProblems: string[];
   contextOnlyIdentifiers: number;
+  /** An --introduced-since scan only: the merge base, or null when none resolved and every finding blocks. */
+  introducedBase?: string | null;
+  /** An --introduced-since scan only: findings on lines the change leaves as they were at the merge base. */
+  preexisting?: Finding[];
 }
 
 /** Per-file private-identifier line counts, never values; a file absent from it may hold none. */
@@ -1404,11 +1520,34 @@ export function runReport(options: ScanOptions): RunReport {
     );
     return { ...base, findings, baseline: EMPTY_BASELINE_OUTCOME };
   }
-  const scanned = scanInputs(trackedInputs(options.root, options.index), privateIdentifiers, allowlist);
+  const inputs = trackedInputs(options.root, options.index);
+  const scanned = scanInputs(inputs, privateIdentifiers, allowlist);
+  const tree = options.introducedSince === undefined ? undefined : mergeBaseTree(options.root, options.introducedSince);
+  // A hook scan counts raw matches against the merge base; a per-file line baseline would let a swap through.
+  if (tree) {
+    const isRegistryContent = (finding: Finding) => finding.category === 'private-identifier' && !finding.inPath;
+    const sourcesOf = (finding: Finding) => findingSources.get(finding) ?? [finding.file];
+    const sources = new Set(scanned.filter(isRegistryContent).flatMap(sourcesOf));
+    const risen = risenIdentifierLines(inputs, sources, tree, options.root, privateIdentifiers, allowlist);
+    // Only the registry grows under a tree that did not change; every other category blocks wherever it sits.
+    const blocks = (finding: Finding) =>
+      finding.category !== 'private-identifier' ||
+      sourcesOf(finding).some((source) =>
+        finding.inPath ? !tree.paths.has(source) : (risen.get(source)?.has(finding.line) ?? true),
+      );
+    return {
+      ...base,
+      findings: scanned.filter(blocks),
+      baseline: EMPTY_BASELINE_OUTCOME,
+      introducedBase: tree.base,
+      preexisting: scanned.filter((finding) => !blocks(finding)),
+    };
+  }
   const baseline = loadBaseline(options);
   const { findings, outcome } = applyBaseline(scanned, baseline ?? { files: {} });
   outcome.missing = baseline === null;
-  return { ...base, findings, baseline: outcome };
+  if (options.introducedSince === undefined) return { ...base, findings, baseline: outcome };
+  return { ...base, findings, baseline: outcome, introducedBase: null, preexisting: [] };
 }
 
 /** Without --accept-growth it only ratchets down; a file above its count is refused, not absorbed. */
@@ -1543,6 +1682,17 @@ export function main(argv = process.argv.slice(2)): number {
     if (below.length > 0) {
       process.stdout.write(
         `${below.length} file(s) are below their baseline count; run with --write-baseline to ratchet it down\n`,
+      );
+    }
+    if (report.introducedBase === null) {
+      process.stderr.write(
+        `WARNING: no merge base with ${options.introducedSince}; every finding in the tree blocks, not only the change's own\n`,
+      );
+    }
+    const preexisting = report.preexisting ?? [];
+    if (preexisting.length > 0) {
+      process.stderr.write(
+        `WARNING: ${preexisting.length} finding(s) in ${new Set(preexisting.map((f) => f.file)).size} file(s) sit on lines this change does not touch; they do not block it, but a full-tree run and the public export still fail on them\n`,
       );
     }
     if (findings.length === 0) {

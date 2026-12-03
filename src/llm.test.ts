@@ -166,8 +166,20 @@ describe('callHaiku', () => {
     it.each([
       ['a 429', { isError: true, apiErrorStatus: 429, result: 'limit' }],
       ['a 401', { isError: true, apiErrorStatus: 401, result: 'auth' }],
+      ['a 403', { isError: true, apiErrorStatus: 403, result: 'forbidden' }],
       ['a 529', { isError: true, apiErrorStatus: 529, result: 'overloaded' }],
-      ['a CLI failure', { raw: 'crashed', exitCode: 1 }],
+      [
+        'a CLI auth refusal without HTTP status',
+        { isError: true, result: 'Failed to authenticate: OAuth token revoked' },
+      ],
+      ['a CLI quota refusal without HTTP status', { isError: true, result: "You've hit your session limit" }],
+      ['a CLI extra-usage refusal without HTTP status', { isError: true, result: "You're out of extra usage" }],
+      [
+        'a CLI subscription-disabled refusal without HTTP status',
+        { isError: true, result: 'Your organization has disabled Claude Code access' },
+      ],
+      ['a CLI not-logged-in output', { raw: 'Not logged in', exitCode: 1 }],
+      ['a CLI non-JSON quota output on stdout', { raw: "You're out of extra usage", exitCode: 1 }],
     ])('moves to the next key on %s', async (_label, failure) => {
       cli.script({ 'oauth-slot-1-token': failure, 'oauth-slot-2-token': { result: 'from slot 2' } });
 
@@ -176,6 +188,34 @@ describe('callHaiku', () => {
         'oauth-slot-1-token',
         'oauth-slot-2-token',
       ]);
+    });
+
+    it('redacts malformed stdout text from thrown error messages while still classifying quota text for rotation', async () => {
+      cli.script({
+        'oauth-slot-1-token': { raw: 'PRIVATE_DRAFT_SNIPPET_42 not valid json', exitCode: 1 },
+        'oauth-slot-2-token': { result: 'unused' },
+      });
+
+      const err = await callHaiku('hello').catch((e: unknown) => e);
+      expect(err).toBeInstanceOf(Error);
+      expect((err as Error).message).toContain('malformed JSON output (39 chars)');
+      expect((err as Error).message).not.toContain('PRIVATE_DRAFT_SNIPPET_42');
+      // Drop the SyntaxError cause so raw stdout never leaks via err.cause either.
+      expect((err as Error & { cause?: unknown }).cause).toBeUndefined();
+      expect(cli.calls()).toHaveLength(1);
+    });
+
+    it.each([
+      ['a 400 bad request', { isError: true, apiErrorStatus: 400, result: 'invalid request' }, 10_000, /400/],
+      ['a timeout', { result: 'late', delayMs: 2_000 }, 300, /did not answer within 300 ms/],
+      ['a timeout whose ms value is 429', { result: 'late', delayMs: 2_000 }, 429, /did not answer within 429 ms/],
+      ['a non-credential CLI crash', { raw: 'crashed', exitCode: 1 }, 10_000, /exited 1 without a result/],
+      ['a non-credential CLI error', { isError: true, result: 'boom' }, 10_000, /claude CLI failed: boom/],
+    ])('does not burn the next key on %s', async (_label, failure, timeoutMs, expected) => {
+      cli.script({ 'oauth-slot-1-token': failure, 'oauth-slot-2-token': { result: 'from slot 2' } });
+
+      await expect(callHaiku('hello', { timeoutMs })).rejects.toThrow(expected);
+      expect(cli.calls().map((c) => c.env.CLAUDE_CODE_OAUTH_TOKEN)).toEqual(['oauth-slot-1-token']);
     });
 
     it('rethrows a 429 over a later key’s different failure', async () => {

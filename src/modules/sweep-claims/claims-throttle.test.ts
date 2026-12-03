@@ -123,8 +123,8 @@ function writeClaim(claimedAtMs: number): void {
         owner: 'agent-a', // matches agent_groups.name below on the FIRST candidate check
         claimed_at: new Date(claimedAtMs).toISOString(),
         ttl_hours: 4,
-        note: 'wallet tie-out seam',
-        thread_id: 'slack:C0AAA:1786621514.008659',
+        note: 'widget recount seam',
+        thread_id: 'slack:C0AAA:1700000000.100001',
       },
       null,
       2,
@@ -173,7 +173,7 @@ describe('F-6.1', () => {
       INSERT INTO agent_groups VALUES ('ag-1', 'agent-a', 'agent-a', 'claude', 'wg-a', '2026-08-01T00:00:00Z');
       INSERT INTO messaging_groups VALUES ('mg-1', 'slack-example', 'slack:C0AAA', NULL, '#channel-a', '2026-08-01T00:00:00Z');
       INSERT INTO messaging_group_agents VALUES ('w-1', 'mg-1', 'ag-1', '2026-08-01T00:00:00Z');
-      INSERT INTO sessions VALUES ('sess-1', 'ag-1', 'mg-1', 'slack:C0AAA:1786621514.008659', 'active', 'stopped',
+      INSERT INTO sessions VALUES ('sess-1', 'ag-1', 'mg-1', 'slack:C0AAA:1700000000.100001', 'active', 'stopped',
         '2026-08-19T06:00:00.000Z', '2026-08-01T00:00:00Z');
     `);
   });

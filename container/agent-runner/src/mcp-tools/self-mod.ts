@@ -15,10 +15,20 @@
  */
 import { getCentralDb } from '../central-db.js';
 import { writeMessageOut } from '../db/messages-out.js';
-import { setStickyModel, setStickyEffort } from '../modules/mailbox/index.js';
+import { getStickyEffort, getStickyModel, setStickyModel, setStickyEffort } from '../modules/mailbox/index.js';
 import { getConfig } from '../config.js';
 import { providerContract } from '../providers/contract.js';
-import { resolveFamilyModel } from '../providers/model-vocabulary.js';
+import {
+  AGENT_CHANGE_MODEL_EFFORTS,
+  agentChangeModelEffortsForProvider,
+  isOpenCodeModelAlias,
+  modelBelongsToProvider,
+  resolveFamilyModel,
+  resolveOpenCodeModelAlias,
+  sessionPinVocabulary,
+  supportedEffortsForModel,
+} from '../providers/model-vocabulary.js';
+import { clampOpenCodeEffort } from '../providers/opencode-custom-providers.js';
 import { registerTools } from './server.js';
 import { err, generateId, log, ok } from './tool-helpers.js';
 import type { McpToolDefinition } from './types.js';
@@ -171,7 +181,8 @@ export const listModels: McpToolDefinition = {
       .filter((l) => l.length > 0 && !l.startsWith('#'));
 
     const central = getCentralDb();
-    const agentGroupId = getConfig().agentGroupId;
+    const runnerConfig = getConfig();
+    const agentGroupId = runnerConfig.agentGroupId;
     if (!agentGroupId) return err('No agent group ID — container not properly initialized.');
 
     // Missing projection tables on an older session must not kill the tool.
@@ -185,11 +196,12 @@ export const listModels: McpToolDefinition = {
       } catch (e) {
         log(`list_models: container_configs unavailable (${e instanceof Error ? e.message : String(e)})`);
       }
-      if (config?.provider) {
+      const activeProvider = (runnerConfig.provider || config?.provider || '').trim().toLowerCase();
+      if (activeProvider) {
         try {
           const deniedRows = central
             .prepare('SELECT slug FROM denied_models WHERE provider = ?')
-            .all(config.provider) as Array<{ slug: string }>;
+            .all(activeProvider) as Array<{ slug: string }>;
           deniedSet = new Set(deniedRows.map((r) => r.slug));
         } catch (e) {
           log(`list_models: denied_models unavailable (${e instanceof Error ? e.message : String(e)})`);
@@ -210,9 +222,33 @@ export const listModels: McpToolDefinition = {
       grouped[prefix].push(slug);
     }
 
+    const activeProvider = (runnerConfig.provider || config?.provider || '').trim().toLowerCase() || null;
+    const envModel = process.env.OPENCODE_MODEL?.trim() || null;
+    const envEffort = process.env.OPENCODE_EFFORT?.trim() || null;
+    const rawStickyModel = getStickyModel();
+    const stickyModel =
+      rawStickyModel && activeProvider && modelBelongsToProvider(rawStickyModel, activeProvider)
+        ? rawStickyModel
+        : null;
+    const rawStickyEffort = getStickyEffort()?.trim() || undefined;
+    const rawEffectiveEffort =
+      rawStickyEffort ??
+      (runnerConfig.fallbackApplied
+        ? (runnerConfig.effort ?? envEffort)
+        : (envEffort ?? config?.effort ?? runnerConfig.effort ?? null));
+    const currentModel =
+      resolveOpenCodeModelAlias(
+        stickyModel ??
+          (runnerConfig.fallbackApplied
+            ? (runnerConfig.model ?? envModel)
+            : (envModel ?? config?.model ?? runnerConfig.model ?? undefined)),
+      ) ?? null;
     const payload = {
-      provider: config?.provider ?? null,
-      current: { model: config?.model ?? null, effort: config?.effort ?? null },
+      provider: activeProvider,
+      current: {
+        model: currentModel,
+        effort: clampOpenCodeEffort(rawEffectiveEffort ?? undefined, currentModel ?? undefined),
+      },
       total: slugs.length - denied,
       denied,
       grouped,
@@ -221,11 +257,14 @@ export const listModels: McpToolDefinition = {
   },
 };
 
+const PROVIDER_EFFORT_HELP = (['claude', 'codex', 'opencode', 'agy'] as const)
+  .map((p) => `${p}: ${agentChangeModelEffortsForProvider(p).join('|')}`)
+  .join('; ');
+
 export const changeModel: McpToolDefinition = {
   tool: {
     name: 'change_model',
-    description:
-      "Switch the model for YOUR session — exactly like the user's `-m <slug>` flag. Takes effect on your NEXT turn with NO container restart; this turn finishes on the current model. Session-scoped (does NOT change the group default — that's `ncl groups config update`). Use list_models first for valid slugs. Optional effort: low|medium|high|max (max only on models that support it, e.g. DeepSeek V4). The operator deny list is the only hard block.",
+    description: `Switch the model for YOUR session — exactly like the user's \`-m <slug>\` flag. Takes effect on your NEXT turn with NO container restart; this turn finishes on the current model. Session-scoped (does NOT change the group default — that's \`ncl groups config update\`). Use list_models first for valid slugs. Optional effort depends on the active provider and model (${PROVIDER_EFFORT_HELP}). The operator deny list is the only hard block.`,
     inputSchema: {
       type: 'object' as const,
       properties: {
@@ -236,9 +275,8 @@ export const changeModel: McpToolDefinition = {
         },
         effort: {
           type: 'string',
-          enum: ['low', 'medium', 'high', 'max'],
-          description:
-            'Optional effort level (max is supported by some models, e.g. DeepSeek V4). Omit to keep current.',
+          enum: [...AGENT_CHANGE_MODEL_EFFORTS],
+          description: `Optional effort level supported by the active provider and model (${PROVIDER_EFFORT_HELP}). Omit to keep current.`,
         },
       },
       required: ['slug'],
@@ -246,17 +284,32 @@ export const changeModel: McpToolDefinition = {
   },
   async handler(args) {
     const slug = (args.slug as string)?.trim();
-    const effort = args.effort as string | undefined;
+    const rawEffort = args.effort as string | undefined;
+    const effort = rawEffort?.trim().toLowerCase() || undefined;
     if (!slug) return err('slug is required');
-    if (effort && !['low', 'medium', 'high', 'max'].includes(effort)) {
-      return err('effort must be one of: low, medium, high, max');
+    const provider = getConfig().provider.trim().toLowerCase();
+    // A value the provider's runner would drop — or a human-only tier like Codex `ultra` — must not be persisted.
+    const pinVocabulary = sessionPinVocabulary(provider);
+    const efforts = agentChangeModelEffortsForProvider(provider);
+    if (effort && !efforts.includes(effort)) {
+      return err(`effort must be one of: ${efforts.join(', ')}`);
+    }
+    if (effort) {
+      const modelEfforts = supportedEffortsForModel(provider, slug);
+      if (!modelEfforts.includes(effort)) {
+        return modelEfforts.length === 0
+          ? err(`"${slug}" does not support effort`)
+          : err(`"${slug}" does not support effort "${effort}" (supported: ${modelEfforts.join(', ')})`);
+      }
+    }
+    if (pinVocabulary && !pinVocabulary.model.test(slug)) {
+      return err(`"${slug}" is not a model this provider runs — use ${pinVocabulary.modelHint}.`);
     }
 
-    const provider = getConfig().provider;
     const listing = providerContract(provider).modelListing;
     // The pattern mirrors the host flag-parser's OPENCODE_VALID_MODEL_RE exactly (the container can't import it): a
     // looser check lets malformed slugs persist, after which splitModelSlug silently drops the model.
-    if (listing && !listing.slugPattern.test(slug)) {
+    if (listing && !listing.slugPattern.test(slug) && !isOpenCodeModelAlias(slug)) {
       return err(
         `"${slug}" is not a valid opencode model slug — use the provider-prefixed form ` +
           `(e.g. opencode-go/kimi-k2.7-code, nvidia/moonshotai/kimi-k2.6). Run list_models for exact ids.`,

@@ -1,7 +1,7 @@
 import { QUESTION_MAX, UNSHOWABLE, listOf } from './card.js';
 import { maskRenderResponse, requestRef, showEnvValue } from './render-mask.js';
-import type { RenderRunResult } from './render-execute.js';
-import type { RenderClassification, RenderRequest } from './render-request.js';
+import type { RenderCallResult, RenderRunResult } from './render-execute.js';
+import { callsOf, jobIdOf, type RenderClassification, type RenderRequest } from './render-request.js';
 import type { RenderTarget } from './targets.js';
 
 const RESPONSE_FOR_AGENT_MAX = 4000;
@@ -45,6 +45,16 @@ function shownRequest(target: RenderTarget, c: RenderClassification, maskKey: Bu
   return { ...request, body: { value: showEnvValue(resource, c.key as string, value, maskKey) } };
 }
 
+function shownBlock(target: RenderTarget, c: RenderClassification, maskKey: Buffer): string {
+  const shown = shownRequest(target, c, maskKey);
+  const bodyText = shown.body === null ? '' : `\n${JSON.stringify(shown.body, null, 2)}`;
+  const block = `${shown.method} ${shown.path}${bodyText}`;
+  if (UNSHOWABLE.test(block)) {
+    throw new Error('the request holds text a card cannot show as written (``` or an invisible character); remove it');
+  }
+  return block;
+}
+
 export function renderCardQuestion(
   target: RenderTarget,
   c: RenderClassification,
@@ -52,17 +62,59 @@ export function renderCardQuestion(
   approverNames: string[],
   maskKey: Buffer,
 ): string {
-  const shown = shownRequest(target, c, maskKey);
-  const bodyText = shown.body === null ? '' : `\n${JSON.stringify(shown.body, null, 2)}`;
-  const block = `${shown.method} ${shown.path}${bodyText}`;
-  if (UNSHOWABLE.test(block)) {
-    throw new Error('the request holds text a card cannot show as written (``` or an invisible character); remove it');
-  }
-  const meta = `request \`${requestRef(sha, maskKey)}\` · on approval: the host sends this one request once, as the target's Admin key; a lost answer is reported as unknown and never resent`;
   const foot = `_Only ${listOf(approverNames, false, ' or ')} can answer. Silence runs nothing._`;
-  const question = [plainSentence(target, c, maskKey), meta, '```\n' + block + '\n```', foot].join('\n\n');
-  if (question.length > QUESTION_MAX) throw new Error('the request is too long to show in full on one card');
+  const ref = `request \`${requestRef(sha, maskKey)}\``;
+  let parts: string[];
+  if (c.calls) {
+    const calls = c.calls;
+    const sentences = [...new Set(calls.map((call) => plainSentence(target, call, maskKey)))];
+    const blocks = calls.map((call, i) => `${i + 1}. ${shownBlock(target, call, maskKey)}`);
+    const meta = `${ref} · ${calls.length} calls · on approval: the host sends them once each, in this order, as the target's Admin key, without waiting for a job one starts to finish; it stops at the first call Render refuses or does not answer, which is reported as unknown and never resent`;
+    parts = [...sentences, meta, '```\n' + blocks.join('\n\n') + '\n```', foot];
+  } else {
+    const meta = `${ref} · on approval: the host sends this one request once, as the target's Admin key; a lost answer is reported as unknown and never resent`;
+    parts = [plainSentence(target, c, maskKey), meta, '```\n' + shownBlock(target, c, maskKey) + '\n```', foot];
+  }
+  const question = parts.join('\n\n');
+  // An owner-only card can reach a Discord DM whatever the thread's platform, so every Render card fits Discord.
+  if (question.length > QUESTION_MAX) {
+    throw new Error(
+      c.calls
+        ? 'the calls are too long to show in full on one card; send fewer calls per request'
+        : 'the request is too long to show in full on one card',
+    );
+  }
   return question;
+}
+
+function callLine(c: RenderClassification, n: number, r: RenderCallResult | undefined): string {
+  const request = c.request as RenderRequest;
+  const call = `${n}. \`${request.method} ${request.path}\``;
+  if (!r) return `· ${call}: not sent`;
+  if (r.kind === 'ok') {
+    const jobId = jobIdOf(c, r.body);
+    return `✓ ${call}: done (HTTP ${r.status}${jobId ? `, job \`${jobId}\`` : ''})`;
+  }
+  if (r.kind === 'failed') return `✗ ${call}: Render refused it (HTTP ${r.status}); nothing changed`;
+  return `? ${call}: outcome unknown (${r.detail})`;
+}
+
+function batchReport(head: string, c: RenderClassification, results: RenderCallResult[], total: number): string {
+  const calls = callsOf(c);
+  const lines = calls.map((call, i) => callLine(call, i + 1, results[i]));
+  const done = results.filter((r) => r.kind === 'ok').length;
+  const stopped = results.findIndex((r) => r.kind !== 'ok');
+  let tail = '';
+  if (stopped >= 0) {
+    const n = stopped + 1;
+    tail =
+      results[stopped].kind === 'unknown'
+        ? `\nCheck the resource in the Render dashboard before proposing call ${n} again.`
+        : '';
+    if (n < total) tail += `\nNothing after call ${n} was sent; a retry is a new proposal for calls ${n + 1}–${total}.`;
+  }
+  const summary = done === total ? `all ${total} calls done` : `${done} of ${total} calls done`;
+  return `${head}: ${summary}.\n${lines.join('\n')}${tail}`;
 }
 
 export function renderRunReport(
@@ -74,6 +126,13 @@ export function renderRunReport(
   result: RenderRunResult,
   maskKey: Buffer,
 ): string {
+  if (c.calls) {
+    const head = `Approved by ${approvedBy ?? 'a named approver'}. ${target.label} run \`${runId}\` (request \`${requestRef(sha, maskKey)}\`), ${c.calls.length} calls`;
+    if (result.kind === 'refused') return `${head}: nothing was sent. ${result.detail}`;
+    if (result.kind !== 'batch') throw new Error('a batch settled with a single result');
+    return batchReport(head, c, result.results, result.total);
+  }
+  if (result.kind === 'batch') throw new Error('a single request settled with a batch result');
   const request = c.request as RenderRequest;
   const head = `Approved by ${approvedBy ?? 'a named approver'}. ${target.label} run \`${runId}\` (request \`${requestRef(sha, maskKey)}\`), \`${request.method} ${request.path}\``;
   switch (result.kind) {
@@ -95,6 +154,17 @@ export function renderResponseForAgent(
   result: RenderRunResult,
   maskKey: Buffer,
 ): string {
+  if (result.kind === 'batch') {
+    const calls = callsOf(c);
+    const answers = result.results.flatMap((r, i) => {
+      if (r.kind !== 'ok' && r.kind !== 'failed') return [];
+      const text = JSON.stringify(maskRenderResponse(target, calls[i], r.body, maskKey));
+      const jobId = jobIdOf(calls[i], r.body);
+      const job = jobId ? `job ${jobId}; ` : '';
+      return text ? [`Call ${i + 1}: ${job}${text.slice(0, Math.floor(RESPONSE_FOR_AGENT_MAX / calls.length))}`] : [];
+    });
+    return answers.length ? `\n\nRender answered:\n${answers.join('\n')}` : '';
+  }
   if (result.kind !== 'ok' && result.kind !== 'failed') return '';
   const text = JSON.stringify(maskRenderResponse(target, c, result.body, maskKey));
   return text ? `\n\nRender answered: ${text.slice(0, RESPONSE_FOR_AGENT_MAX)}` : '';

@@ -11,7 +11,6 @@ PRODUCT_FILES = glob(
         "container/**",
         "setup/**",
         "scripts/**",
-        "dashboard/**",
         "assets/**",
         "bin/**",
         "config-examples/**",
@@ -99,6 +98,9 @@ PRODUCT_FILES = glob(
         # This host's own systemd units; setup/service.ts writes an install's units.
         "scripts/nanoclaw-v2.service",
         "scripts/nanoclaw-codex-sync.service",
+        # This host's Anderton probe engine: it reads this install's own databases and chat archive for the
+        # operator's sessions, and its callers' configs name client channels.
+        "scripts/anderton-probe/**",
         "container/skills/smoke-test/scripts/testdata/controller-replay-corpus.ndjson",
         "container/skills/smoke-test/scripts/smoke-controller-shadow-report.test.sh",
         "data/**",
@@ -133,7 +135,7 @@ PUBLIC_OVERLAY = core.move("public-overlay", "")
 # `before` no longer matches would export silently: allowlist.test.ts asserts each one matches its file once.
 #
 # The prebuild gate refuses a dirty tree or a HEAD other than origin/main, which is every public install after
-# a channel skill copies its adapter in. A public build is tsc plus the dashboard bundle.
+# a channel skill copies its adapter in. A public build is tsc.
 PUBLIC_BUILD = core.replace(
     before = """    "prebuild": "tsx scripts/check-build-clean.ts",
 """,
@@ -183,7 +185,7 @@ PUBLIC_HOOKS = [
 # tsx, not `pnpm run`: pnpm exits 0 when a write to its own stdout fails with
 # EPIPE, so `git commit 2>&1 | head` turned a failed scan into a created commit.
 worktree_root=$$(git rev-parse --show-toplevel)
-(cd "$$repo_root" && "$$repo_root/node_modules/.bin/tsx" "$$repo_root/scripts/check-public-boundary.ts" --root "$$worktree_root" --staged)
+(cd "$$repo_root" && "$$repo_root/node_modules/.bin/tsx" "$$repo_root/scripts/check-public-boundary.ts" --root "$$worktree_root" --staged --introduced-since refs/remotes/origin/main)
 """,
         after = "",
         multiline = True,

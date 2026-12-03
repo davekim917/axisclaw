@@ -29,6 +29,8 @@ const SHA = 'a'.repeat(40);
 interface Manifest {
   commit: string;
   imageBase: string;
+  imageRef?: string;
+  imageBackupRef?: string;
   timestamp: string;
   node: string;
   restartedUnits?: unknown;
@@ -82,6 +84,24 @@ describe('write-deploy-json: rollback-manifest', () => {
     expect(m.imageBase).toBe('image\\with"both');
     expect(m.node).toBe('v22\\"0');
     expect(m.timestamp).toBe('2026-09-15T00:00:00Z');
+  });
+
+  it('round-trips imageRef and imageBackupRef when set and omits them when empty', () => {
+    const withRef = parsed({
+      NANOCLAW_ROLLBACK_IMAGE_BASE: 'registry:5000/org/agent',
+      NANOCLAW_ROLLBACK_IMAGE_REF: 'registry:5000/org/agent:pre-deploy',
+      NANOCLAW_ROLLBACK_IMAGE_BACKUP_REF: 'registry:5000/org/agent:pre-deploy-backup',
+    });
+    expect(withRef.imageRef).toBe('registry:5000/org/agent:pre-deploy');
+    expect(withRef.imageBackupRef).toBe('registry:5000/org/agent:pre-deploy-backup');
+
+    const emptyRef = parsed({
+      NANOCLAW_ROLLBACK_IMAGE_BASE: 'nanoclaw-test',
+      NANOCLAW_ROLLBACK_IMAGE_REF: '',
+      NANOCLAW_ROLLBACK_IMAGE_BACKUP_REF: '',
+    });
+    expect(Object.keys(emptyRef)).not.toContain('imageRef');
+    expect(Object.keys(emptyRef)).not.toContain('imageBackupRef');
   });
 
   it('splits the list on newlines only, and always emits the key', () => {

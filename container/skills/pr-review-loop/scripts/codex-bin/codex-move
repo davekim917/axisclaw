@@ -1,0 +1,150 @@
+#!/usr/bin/env bash
+# Reopen a Codex conversation on the next Codex account, for one that hit its
+# usage limit:
+#
+#   codex-move <thread-id> [codex resume options…]
+#
+# Close the conversation's window first. Wait for its writer lock to clear
+# (up to CODEX_MOVE_WAIT_SECONDS, default 180). A Codex Anderton's thread is
+# handed to agent-anderton's codex-anderton.sh --move, from the claim's
+# repository. Any other thread:
+# codex-exec.sh --move-thread marks the old account limited and picks the
+# next account sharing its sessions/ whose hooks match; this then runs
+# `codex resume <thread-id>` under that account. The thread id is the session id
+# /status shows.
+set -uo pipefail
+
+if [ $# -lt 1 ] || [ "${1#-}" != "$1" ]; then
+  echo "usage: codex-move <thread-id> [codex resume options…]" >&2
+  exit 2
+fi
+thread=$1
+shift
+for arg; do
+  case "$arg" in
+    --last | --all) echo "codex-move: $arg would open a conversation other than $thread" >&2; exit 2 ;;
+  esac
+done
+codex_exec="$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/../codex-exec.sh"
+# A caller whose CODEX_HOME shares no sessions/ with the thread's store finds no
+# rollout here (exit 4): nothing was waited for, and the move below resolves the
+# store from the claim and refuses on its own terms.
+wait_status=0
+bash "$codex_exec" --wait-released "$thread" || wait_status=$?
+case $wait_status in
+  0 | 4) ;;
+  *) exit "$wait_status" ;;
+esac
+# A thread holding a Codex Anderton's role moves through agent-anderton, which
+# reopens it on the new account's daemon with its pane context and hands the
+# claim and its watch over; a plain resume here would leave the role behind.
+# Every refusal below comes before any account is marked.
+config="${CLAUDE_CONFIG_DIR:-$HOME/.claude}"
+# The launcher runs from the claim's root, so it must read the same directory.
+case $config in
+  /*) ;;
+  *) config="$PWD/$config" ;;
+esac
+[ -z "${CLAUDE_CONFIG_DIR:-}" ] || export CLAUDE_CONFIG_DIR="$config"
+refuse() {
+  echo "codex-move: $*; nothing was moved" >&2
+  exit 2
+}
+# Whether claim file $1 contains the thread id. A file that cannot be read may
+# be the thread's own claim, so it refuses.
+names_thread() {
+  grep -qF -- "$thread" "$1" 2>/dev/null
+  case $? in
+    0) return 0 ;;
+    1) return 1 ;;
+    *) refuse "the Anderton claim $1 cannot be read, so whether it holds thread $thread is unknown" ;;
+  esac
+}
+claims=()
+for f in "$config"/anderton/*.json; do
+  [ -f "$f" ] && claims+=("$f")
+done
+claim=""
+if [ ${#claims[@]} -gt 0 ]; then
+  if ! command -v jq >/dev/null; then
+    # A claim file that does not contain the thread id cannot be its claim.
+    for f in "${claims[@]}"; do
+      if names_thread "$f"; then
+        refuse "jq is not on PATH, so whether thread $thread holds a Codex Anderton role cannot be read"
+      fi
+    done
+  else
+    matches=()
+    for f in "${claims[@]}"; do
+      kind=$(jq -rs --arg id "$thread" '
+        if length == 1 and (.[0] | type) == "object"
+        then (.[0] | if .provider == "codex" and .sessionId == $id then "match" else "other" end)
+        else "unreadable" end' "$f" 2>/dev/null) || kind=unreadable
+      case $kind in
+        match) matches+=("$f") ;;
+        other) ;;
+        *)
+          if names_thread "$f"; then
+            refuse "the Anderton claim $f names thread $thread but cannot be parsed"
+          fi
+          echo "codex-move: skipping unparseable Anderton claim $f, which does not name thread $thread" >&2
+          ;;
+      esac
+    done
+    if [ ${#matches[@]} -gt 1 ]; then
+      refuse "thread $thread is held by ${#matches[@]} Codex Anderton claims: ${matches[*]}"
+    fi
+    claim=${matches[0]:-}
+  fi
+fi
+if [ -n "$claim" ]; then
+  # agent-anderton finds the claim from the repository it runs in: the
+  # project's own claim by the name it derives from the project root, a scoped
+  # one by its root. The root must be such a project and this file its claim.
+  root=$(jq -r '.root // empty' "$claim")
+  scoped=$(jq -r 'if .scope != null then "yes" else "" end' "$claim")
+  project=""
+  if [ -n "$root" ] && [ -d "$root" ]; then
+    if common=$(git -C "$root" rev-parse --path-format=absolute --git-common-dir 2>/dev/null); then
+      case $common in
+        */.git) project=$(dirname "$common") ;;
+        *) project=$common ;;
+      esac
+    elif ! project=$(git -C "$root" rev-parse --show-toplevel 2>/dev/null); then
+      project=$(cd "$root" && pwd -P)
+    fi
+  fi
+  holds=""
+  if [ -n "$project" ] && [ "$project" = "$root" ]; then
+    if [ -n "$scoped" ]; then
+      holds=yes
+    elif key=$(printf '%s' "$root" | git hash-object --stdin 2>/dev/null) && [ "$claim" -ef "$config/anderton/$key.json" ]; then
+      holds=yes
+    fi
+  fi
+  [ -n "$holds" ] || refuse "the Codex Anderton claim $claim names root '$root', which does not hold it"
+  registry="$config/plugins/installed_plugins.json"
+  installs=()
+  while IFS= read -r install; do
+    [ -e "$install/skills/anderton/scripts/codex-anderton.sh" ] && installs+=("$install")
+  done < <(jq -r '.plugins // {} | to_entries[] | select(.key | startswith("agent-anderton@")) | .value[]? | .installPath // ""' \
+    "$registry" 2>/dev/null)
+  if [ ${#installs[@]} -ne 1 ]; then
+    refuse "thread $thread holds a Codex Anderton role, and $registry has ${#installs[@]} agent-anderton install records with a launcher (${installs[*]}), not one"
+  fi
+  launcher="${installs[0]}/skills/anderton/scripts/codex-anderton.sh"
+  if [ ! -x "$launcher" ] || ! grep -Eq '^[[:space:]]*if \[ "\$\{1:-\}" = --move \]; then' "$launcher"; then
+    refuse "thread $thread holds a Codex Anderton role, and no installed agent-anderton can move one ($launcher has no --move)"
+  fi
+  launcher=$(readlink -f "$launcher")
+  cd "$root" || refuse "cannot enter $root"
+  # agent-anderton takes a calling Claude session's directory over its own, so
+  # it is run as no Claude session's child: it then reads the claim's root.
+  unset CLAUDE_CODE_SESSION_ID CLAUDE_PID
+  echo "codex-move: thread $thread is a Codex Anderton; moving it with $launcher --move" >&2
+  exec "$launcher" --move "$thread" "$@"
+fi
+# The hook check runs under the options the resume gets.
+to=$(bash "$codex_exec" --move-thread "$thread" -- "$@") || exit $?
+echo "codex-move: resuming $thread under CODEX_HOME=$to" >&2
+CODEX_HOME="$to" exec codex resume "$thread" "$@"

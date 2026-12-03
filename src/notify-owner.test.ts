@@ -14,13 +14,17 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
  */
 const posts: { token: string; channel: string; text: string }[] = [];
 let slackBehavior: 'ok' | 'ok-false' | 'network-error' = 'ok';
+/** Set to make the mocked post fail with this text, or to 'real' to let it reach the real client. */
+let slackFailure: string | null = null;
 
 vi.mock('./channels/slack-lib.js', async (importOriginal) => {
   const actual = await importOriginal<typeof import('./channels/slack-lib.js')>();
   return {
     ...actual,
     slackPostMessage: vi.fn(async (token: string, channel: string, text: string) => {
+      if (slackFailure === 'real') return actual.slackPostMessage(token, channel, text, 'notify-owner');
       posts.push({ token, channel, text });
+      if (slackFailure !== null) throw new Error(slackFailure);
       if (slackBehavior === 'ok-false') {
         throw new actual.SlackApiError('post-message', 'slack chat.postMessage failed: channel_not_found');
       }
@@ -52,6 +56,7 @@ describe('src/notify-owner.ts', () => {
   beforeEach(() => {
     posts.length = 0;
     slackBehavior = 'ok';
+    slackFailure = null;
     rootDir = fs.mkdtempSync(path.join(os.tmpdir(), 'notify-owner-root-'));
     dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'notify-owner-db-'));
     dbPath = path.join(dataDir, 'v2.db');
@@ -124,6 +129,38 @@ describe('src/notify-owner.ts', () => {
     expect(result.message).not.toContain(FAKE_TOKEN);
     expect(posts).toHaveLength(1);
   });
+
+  const TWO_LINE_TOKEN = 'xoxb-FAKE-first-line\nFAKEsecondline';
+
+  it('(c2) a two-line Slack token reaches neither message nor stderr through the real client', async () => {
+    createDb([{ channelType: CHANNEL_TYPE, platformId: 'slack:DTEST00001' }]);
+    vi.stubEnv(TOKEN_KEY, TWO_LINE_TOKEN);
+    vi.stubEnv('SLACK_API_URL', 'http://127.0.0.1:9/');
+    slackFailure = 'real';
+    const result = await notifyOwner({ title: 'Title', body: 'Body', dbPath, rootDir, timezone: 'UTC' });
+    expect(result.code).toBe(1);
+    expect(result.message).toContain('slack chat.postMessage failed');
+    expect(result.message).not.toMatch(/FAKE|first-line|secondline/);
+  });
+
+  it.each<[string, string, string?]>([
+    ['verbatim', `"Bearer ${TWO_LINE_TOKEN}" is invalid`],
+    ['with the newline escaped', '"Bearer xoxb-FAKE-first-line\\nFAKEsecondline" is invalid'],
+    ['only its first line', 'bad value xoxb-FAKE-first-line'],
+    ['only its second line', 'bad value FAKEsecondline'],
+    ['only part of a line', 'bad value ...AKEsecondl...'],
+    ['of two very short lines', '"Bearer Q7\nZ9" is invalid', 'Q7\nZ9'],
+    ['of two very short lines, escaped', '"Bearer Q7\\nZ9" is invalid', 'Q7\nZ9'],
+  ])(
+    '(c3) an owner-DM failure quoting the token %s withholds the text',
+    async (_name, message, token = TWO_LINE_TOKEN) => {
+      createDb([{ channelType: CHANNEL_TYPE, platformId: 'slack:DTEST00001' }]);
+      vi.stubEnv(TOKEN_KEY, token);
+      slackFailure = message;
+      const result = await notifyOwner({ title: 'Title', body: 'Body', dbPath, rootDir, timezone: 'UTC' });
+      expect(result).toEqual({ code: 1, message: '[REDACTED]' });
+    },
+  );
 
   it('(d) Slack API returns ok:true -> exit 0, safe channel id only, token never appears', async () => {
     createDb([{ channelType: CHANNEL_TYPE, platformId: 'slack:DTEST00001' }]);
@@ -341,6 +378,21 @@ describe('src/notify-owner.ts', () => {
       expect(result.message).toContain('OPERATOR_ALERT_CHANNEL=mg-alerts failed');
       expect(result.message).not.toContain('fake-discord-secret');
       expect(posts).toHaveLength(1);
+    });
+
+    it('withholds an alert-channel failure that quotes part of the token', async () => {
+      const token = 'fake-discord-secret-value';
+      vi.stubEnv(DISCORD_TOKEN_KEY, token);
+      writeEnv('mg-alerts');
+      vi.stubGlobal(
+        'fetch',
+        vi.fn(async () => {
+          throw new TypeError('bad header ...cord-secret-va...');
+        }),
+      );
+      const result = await notify();
+      expect(result.message).toContain('OPERATOR_ALERT_CHANNEL=mg-alerts failed ([REDACTED])');
+      expect(result.message).not.toContain('secret');
     });
 
     it('an unreadable .env with the key unset still reaches the owner DM rather than throwing', async () => {

@@ -71,4 +71,30 @@ describe('Looker credentials at spawn', () => {
       timeout: 610_000,
     });
   });
+
+  it("hands a provider's MCP renderer the same final map the runner gets, injected servers included", async () => {
+    const agentGroup = { id: 'ag-example-looker', name: FOLDER, folder: FOLDER, agent_provider: null, created_at: '' };
+    const config = {
+      mcpServers: {},
+      packages: { apt: [], npm: [] },
+      additionalMounts: [],
+      skills: 'all' as const,
+      tools: ['looker'],
+    };
+    const rendered: Array<{ servers: Record<string, unknown>; env: Readonly<Record<string, string>> }> = [];
+
+    const args = await buildContainerArgs([], 'c', 's', agentGroup, config, 'claude', {
+      renderMcpServers: (servers, env) => rendered.push({ servers, env }),
+    });
+
+    const runnerMap = JSON.parse(
+      args.find((arg) => arg.startsWith('NANOCLAW_MCP_SERVERS='))!.slice('NANOCLAW_MCP_SERVERS='.length),
+    );
+    expect(rendered).toHaveLength(1);
+    expect(Object.keys(rendered[0].servers).sort()).toEqual(Object.keys(runnerMap).sort());
+    expect(rendered[0].servers.looker).toMatchObject({ command: 'bun', args: ['/app/src/looker-mcp.ts'] });
+    // The container env the runner would forward to the built-in server, taken from the same args.
+    expect(rendered[0].env.NANOCLAW_ASSISTANT_NAME).toBeTruthy();
+    expect(rendered[0].env.NANOCLAW_MCP_SERVERS).toBe(JSON.stringify(runnerMap));
+  });
 });

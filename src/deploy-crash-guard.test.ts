@@ -258,6 +258,85 @@ describe('performRollback', () => {
     };
     expect(status.error).toContain('tracked source changes preserved');
   });
+
+  it('retags the exact saved imageRef when present, and falls back to imageBase:latest for legacy manifests', () => {
+    const calls: string[][] = [];
+    const deps = fakeDeps(calls);
+    deps.execFile = (cmd: string, args: string[]) => {
+      calls.push([cmd, ...args]);
+      return '';
+    };
+    vi.spyOn(console, 'error').mockImplementation(() => {});
+
+    expect(() =>
+      performRollback(
+        root,
+        {
+          commit: 'b'.repeat(40),
+          imageBase: 'registry:5000/org/agent',
+          imageRef: 'registry:5000/org/agent:custom-v2',
+          timestamp: new Date().toISOString(),
+        },
+        3,
+        deps,
+      ),
+    ).toThrow(exitError);
+    expect(calls).toContainEqual(['docker', 'inspect', 'registry:5000/org/agent:pre-deploy']);
+    expect(calls).toContainEqual([
+      'docker',
+      'tag',
+      'registry:5000/org/agent:pre-deploy',
+      'registry:5000/org/agent:custom-v2',
+    ]);
+
+    const collidingCalls: string[][] = [];
+    const collidingDeps = fakeDeps(collidingCalls);
+    collidingDeps.execFile = (cmd: string, args: string[]) => {
+      collidingCalls.push([cmd, ...args]);
+      return '';
+    };
+    expect(() =>
+      performRollback(
+        root,
+        {
+          commit: 'd'.repeat(40),
+          imageBase: 'example-agent',
+          imageRef: 'example-agent:pre-deploy',
+          imageBackupRef: 'example-agent:pre-deploy-backup',
+          timestamp: new Date().toISOString(),
+        },
+        3,
+        collidingDeps,
+      ),
+    ).toThrow(exitError);
+    expect(collidingCalls).toContainEqual(['docker', 'inspect', 'example-agent:pre-deploy-backup']);
+    expect(collidingCalls).toContainEqual([
+      'docker',
+      'tag',
+      'example-agent:pre-deploy-backup',
+      'example-agent:pre-deploy',
+    ]);
+
+    const legacyCalls: string[][] = [];
+    const legacyDeps = fakeDeps(legacyCalls);
+    legacyDeps.execFile = (cmd: string, args: string[]) => {
+      legacyCalls.push([cmd, ...args]);
+      return '';
+    };
+    expect(() =>
+      performRollback(
+        root,
+        {
+          commit: 'c'.repeat(40),
+          imageBase: 'nanoclaw-test',
+          timestamp: new Date().toISOString(),
+        },
+        3,
+        legacyDeps,
+      ),
+    ).toThrow(exitError);
+    expect(legacyCalls).toContainEqual(['docker', 'tag', 'nanoclaw-test:pre-deploy', 'nanoclaw-test:latest']);
+  });
 });
 
 /**

@@ -690,4 +690,90 @@ describe('publish-workgroups-drive.sh', () => {
       expect(r.uploads).toContain('UPLOAD f/a.md a');
     });
   });
+  describe('exclude_paths', () => {
+    it('counts a tracked excluded file under an include root once', () => {
+      const f = fixture({ 'wg1/artifacts/names.md': 'names', 'wg1/artifacts/deck.md': 'deck' });
+      config(f, { exclude_paths: ['wg1/artifacts/names.md'] });
+
+      const r = run(f);
+
+      expect(r.status, r.stderr).toBe(0);
+      expect(r.uploads).not.toContain('names');
+      expect(r.stderr).toMatch(/path_excluded=1 /);
+    });
+
+    it('keeps an excluded tracked file and an excluded allowlisted file off Drive, and publishes the rest', () => {
+      const f = fixture(
+        { 'wg1/ops/names.sh': 'PEOPLE="U0FAKE1 U0FAKE2"', 'wg1/ops/gate.sh': 'gate' },
+        { 'wg1/artifacts/roster.md': 'a named roster', 'wg1/artifacts/deck.pdf': 'deck' },
+      );
+      config(f, { exclude_paths: ['wg1/ops/names.sh', 'wg1/artifacts/roster.md'] });
+
+      const r = run(f);
+
+      expect(r.status, r.stderr).toBe(0);
+      expect(r.uploads).not.toContain('U0FAKE1');
+      expect(r.uploads).not.toContain('a named roster');
+      expect(statePaths(f)).toEqual(['wg1/artifacts/deck.pdf', 'wg1/ops/gate.sh']);
+      expect(r.stderr).toMatch(/done: .* tracked=1 allowlisted=1 .*path_excluded=2 /);
+    });
+
+    it('--list prints exactly what a real run would publish, with no Drive call and no state', () => {
+      const f = fixture(
+        { 'wg1/ops/names.sh': 'names', 'wg1/ops/gate.sh': 'gate', 'wg1/.hidden/ack.py': 'ack' },
+        { 'wg1/artifacts/deck.pdf': 'deck' },
+      );
+      config(f, { exclude_paths: ['wg1/ops/names.sh', 'wg1/.hidden/ack.py'] });
+
+      const r = run(f, {}, ['--list']);
+
+      expect(r.status, r.stderr).toBe(0);
+      expect(r.stdout.trim().split('\n')).toEqual(['wg1/artifacts/deck.pdf', 'wg1/ops/gate.sh']);
+      expect(r.calls).toBe('');
+      expect(fs.existsSync(f.state)).toBe(false);
+    });
+
+    it('a file excluded after it was published stays on Drive and is dropped from state', () => {
+      const f = fixture({ 'wg1/ops/names.sh': 'names', 'wg1/ops/gate.sh': 'gate' });
+      config(f);
+      expect(run(f).status).toBe(0);
+      expect(statePaths(f)).toEqual(['wg1/ops/gate.sh', 'wg1/ops/names.sh']);
+
+      config(f, { exclude_paths: ['wg1/ops/names.sh'] });
+      const r = run(f);
+
+      expect(r.status, r.stderr).toBe(0);
+      expect(r.stderr).toMatch(/WOULD-REMOVE wg1\/ops\/names\.sh/);
+      expect(r.calls).not.toMatch(/delete/);
+      expect(statePaths(f)).toEqual(['wg1/ops/gate.sh']);
+    });
+
+    it.each([
+      ['an absolute path', ['/wg1/ops/names.sh'], /FATAL invalid exclude_paths entry in .*: '\/wg1\/ops\/names\.sh'/],
+      ['a parent component', ['wg1/../wg1/ops/names.sh'], /FATAL invalid exclude_paths entry in .*: 'wg1\/\.\.\//],
+      ['a trailing slash', ['wg1/ops/'], /FATAL invalid exclude_paths entry in .*: 'wg1\/ops\/'/],
+      ['an empty entry', [''], /FATAL invalid exclude_paths entry in .*: ''/],
+      ['a directory', ['wg1/ops'], /FATAL invalid exclude_paths entry in .*: 'wg1\/ops'/],
+      ['a non-string entry', [7], /FATAL invalid config .*exclude_paths must be an array of strings/],
+    ])('refuses %s and publishes nothing', (_label, entries, error) => {
+      const f = fixture({ 'wg1/ops/names.sh': 'names' });
+      config(f, { exclude_paths: entries });
+
+      const r = run(f);
+
+      expect(r.status).not.toBe(0);
+      expect(r.stderr).toMatch(error);
+      expect(r.uploads).toBe('');
+    });
+
+    it('warns about an entry that matches no file', () => {
+      const f = fixture({ 'wg1/ops/gate.sh': 'gate' });
+      config(f, { exclude_paths: ['wg1/ops/typo.sh'] });
+
+      const r = run(f);
+
+      expect(r.status, r.stderr).toBe(0);
+      expect(r.stderr).toMatch(/WARN exclude_paths entry wg1\/ops\/typo\.sh matches no file/);
+    });
+  });
 });

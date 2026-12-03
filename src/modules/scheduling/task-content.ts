@@ -1,3 +1,5 @@
+import { isThreadHide, type ThreadHide } from '../../channels/adapter.js';
+
 /**
  * The task content envelope in each task row's `content` column. `muteChat` is
  * also written into it but deliberately not parsed here: only the runner reads it.
@@ -7,6 +9,8 @@ export interface TaskContent {
   script: string | null;
   scriptHost: boolean;
   threadAnchor: boolean;
+  /** `--thread-hide`: how long a thread the series' posts open stays visible; null keeps the platform default rule. */
+  threadHide: ThreadHide | null;
   originSessionId: string | null;
 }
 
@@ -19,12 +23,20 @@ export function parseTaskContent(raw: string): TaskContent {
       script: typeof parsed.script === 'string' ? parsed.script : null,
       scriptHost: parsed.scriptHost === true,
       threadAnchor: parsed.threadAnchor !== false,
+      threadHide: isThreadHide(parsed.threadHide) ? parsed.threadHide : null,
       originSessionId: typeof parsed.originSessionId === 'string' ? parsed.originSessionId : null,
     };
   } catch {
     // LEGACY-COMPAT(v1-tasks): plain-string content from rows that predate the
     // JSON envelope. Removable once no pre-v2 session DBs remain in the wild.
-    return { prompt: raw, script: null, scriptHost: false, threadAnchor: true, originSessionId: null };
+    return {
+      prompt: raw,
+      script: null,
+      scriptHost: false,
+      threadAnchor: true,
+      threadHide: null,
+      originSessionId: null,
+    };
   }
 }
 

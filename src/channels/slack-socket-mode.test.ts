@@ -144,9 +144,9 @@ describe('parseSlackWorkspaces — each mode needs only its own second credentia
 
 describe('one env load, so no second reader can miss a mode', () => {
   /**
-   * backlog-canvas had its own copy of the env regex; the copy predated
-   * APP_TOKEN, so a Socket Mode workspace looked credential-less to it while
-   * working fine for the adapter. Both now go through loadSlackWorkspaces.
+   * A second reader with its own copy of the env regex predated APP_TOKEN, so
+   * a Socket Mode workspace looked credential-less to it while working fine
+   * for the adapter. Every reader goes through loadSlackWorkspaces.
    */
   it('exposes a Socket Mode workspace to every caller of loadSlackWorkspaces', async () => {
     vi.resetModules();

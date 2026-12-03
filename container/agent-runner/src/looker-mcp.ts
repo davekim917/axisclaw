@@ -135,6 +135,11 @@ async function main(): Promise<void> {
         ...process.env,
         LOOKER_BASE_URL: `http://${selfHost}`,
         LOOKER_USE_CLIENT_OAUTH: 'true',
+        // The prebuilt defaults these to true, which lists the keys and helpers a LookML author kept out of the
+        // field picker.
+        LOOKER_SHOW_HIDDEN_MODELS: 'false',
+        LOOKER_SHOW_HIDDEN_EXPLORES: 'false',
+        LOOKER_SHOW_HIDDEN_FIELDS: 'false',
       },
       stdin: 'ignore',
       // stdout belongs to the MCP protocol of this process.

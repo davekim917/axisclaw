@@ -9,25 +9,30 @@
 #      config (docs/workgroups-drive-publish.md): include roots, allowed
 #      extensions, excluded directory names, and a per-file size cap. Absent
 #      config = the tracked set only, exactly as before this existed.
+# The config's optional exclude_paths names repo-relative files kept off Drive
+# from either source, tracked included (a tracked script that names people).
 #
 # This script never writes to the tree and never deletes on Drive; a file that
 # vanished locally is logged and dropped from state instead.
 #
-# Usage: publish-workgroups-drive.sh [--dry-run]
+# Usage: publish-workgroups-drive.sh [--dry-run | --list]
 #   --dry-run prints, per workgroup, how many files and bytes the allowlist adds
 #   (and how many of those have never been published), then exits. It needs no
 #   Drive root, makes no gws call, takes no lock and writes no state.
+#   --list prints every repo-relative path a real run would publish, one per
+#   line, under the same no-Drive, no-state rules.
 #
 # PATH TRAP: workgroup content is read from data/workgroups/. Never from
 # groups/<folder>/<shared-dir>/ — those are container-absolute compat symlinks
 # into /workspace/workgroup and do not resolve on the host.
 set -uo pipefail
 
-DRY_RUN=0
+DRY_RUN=0 LIST=0
 case "${1:-}" in
   --dry-run) DRY_RUN=1 ;;
+  --list) DRY_RUN=1; LIST=1 ;;
   "") ;;
-  *) echo "usage: $0 [--dry-run]" >&2; exit 2 ;;
+  *) echo "usage: $0 [--dry-run | --list]" >&2; exit 2 ;;
 esac
 
 # DRIVE_REPO exists so the publisher can be exercised end to end against a
@@ -62,19 +67,20 @@ elif [[ -e "$REPO_REAL/.drive-publish.json" || -L "$REPO_REAL/.drive-publish.jso
   CONFIG="$REPO_REAL/.drive-publish.json"
 fi
 
-INCLUDE_ROOTS=() EXTS=() EXCLUDES=()
+INCLUDE_ROOTS=() EXTS=() EXCLUDES=() EXCLUDE_PATHS=()
 MAX_BYTES=0
 if [[ -n "$CONFIG" ]]; then
   verdict="$(jq -r '
     def strs: type == "array" and all(.[]; type == "string");
     if type != "object" then "top level must be a JSON object"
-    elif ((keys - ["include_roots","extensions","exclude_dirs","max_file_mb"]) | length) > 0
-      then "unknown key(s): \(keys - ["include_roots","extensions","exclude_dirs","max_file_mb"] | join(", "))"
+    elif ((keys - ["include_roots","extensions","exclude_dirs","exclude_paths","max_file_mb"]) | length) > 0
+      then "unknown key(s): \(keys - ["include_roots","extensions","exclude_dirs","exclude_paths","max_file_mb"] | join(", "))"
     elif ((.include_roots | strs) and (.include_roots | length) > 0) | not
       then "include_roots must be a non-empty array of strings"
     elif ((.extensions | strs) and (.extensions | length) > 0) | not
       then "extensions must be a non-empty array of strings"
     elif (.exclude_dirs | strs) | not then "exclude_dirs must be an array of strings"
+    elif has("exclude_paths") and ((.exclude_paths | strs) | not) then "exclude_paths must be an array of strings"
     elif (.max_file_mb | type) != "number" or .max_file_mb <= 0 or (.max_file_mb | floor) != .max_file_mb
       then "max_file_mb must be a positive integer"
     else "ok" end' "$CONFIG" 2>&1)"
@@ -82,6 +88,7 @@ if [[ -n "$CONFIG" ]]; then
   mapfile -t INCLUDE_ROOTS < <(jq -r '.include_roots[]' "$CONFIG")
   mapfile -t EXTS < <(jq -r '.extensions[] | ascii_downcase' "$CONFIG")
   mapfile -t EXCLUDES < <(jq -r '.exclude_dirs[]' "$CONFIG")
+  mapfile -t EXCLUDE_PATHS < <(jq -r '(.exclude_paths // [])[]' "$CONFIG")
   MAX_BYTES="$(jq -r '.max_file_mb * 1048576 | floor' "$CONFIG")"
   for r in "${INCLUDE_ROOTS[@]}"; do
     # Relative, no empty/./.. or hidden component, no control characters: a
@@ -97,6 +104,15 @@ if [[ -n "$CONFIG" ]]; then
   done
   for x in "${EXCLUDES[@]}"; do
     if [[ -z "$x" || "$x" == */* ]]; then log "FATAL invalid exclude_dirs entry in $CONFIG: '$x'"; exit 1; fi
+  done
+  for x in "${EXCLUDE_PATHS[@]}"; do
+    # A repo-relative file path, compared verbatim with git's paths: an entry
+    # that could never equal one would silently exclude nothing.
+    bad=""
+    [[ -z "$x" || "$x" == /* || "$x" == */ || "$x" == *$'\t'* || -d "$x" ]] && bad=1
+    IFS=/ read -r -a comps <<< "$x"
+    for c in "${comps[@]}"; do [[ -z "$c" || "$c" == . || "$c" == .. ]] && bad=1; done
+    if [[ -n "$bad" ]]; then log "FATAL invalid exclude_paths entry in $CONFIG: '$x'"; exit 1; fi
   done
 fi
 
@@ -259,7 +275,7 @@ if [[ $DRY_RUN -eq 0 ]]; then
   }
 fi
 
-declare -A FOLDER OLD_SHA OLD_ID NEWDIR LIVE DONE IN_SET IS_ALLOW HASH
+declare -A FOLDER OLD_SHA OLD_ID NEWDIR LIVE DONE IN_SET IS_ALLOW HASH EXCLUDED
 DORDER=()
 # --- load previous state (read-only here; rewritten only by a real run) ---
 if [[ -f "$STATE" ]]; then
@@ -283,6 +299,18 @@ refuse() {
 
 mapfile -t TRACKED < <(git -C "$REPO" ls-files | grep '/')
 if [[ ${#TRACKED[@]} -eq 0 ]]; then log "no tracked files; aborting"; exit 1; fi
+declare -A EXCLUDED_HIT=()
+if [[ ${#EXCLUDE_PATHS[@]} -gt 0 ]]; then
+  for x in "${EXCLUDE_PATHS[@]}"; do EXCLUDED["$x"]=1; done
+  KEPT=()
+  for p in "${TRACKED[@]}"; do
+    if [[ -n "${EXCLUDED[$p]:-}" ]]; then EXCLUDED_HIT["$p"]=1; else KEPT+=("$p"); fi
+  done
+  TRACKED=("${KEPT[@]}")
+  for x in "${EXCLUDE_PATHS[@]}"; do
+    [[ -e "$x" || -L "$x" ]] || log "WARN exclude_paths entry $x matches no file"
+  done
+fi
 for p in "${TRACKED[@]}"; do IN_SET["$p"]=1; done
 
 # --- allowlist enumeration -------------------------------------------------
@@ -340,6 +368,7 @@ enumerate_root() {
   # sort keys on it so runs are deterministic.
   while IFS=$'\t' read -r -d '' ftype fsize fpath; do
     [[ -n "${IN_SET[$fpath]:-}" ]] && continue
+    [[ -n "${EXCLUDED[$fpath]:-}" ]] && { EXCLUDED_HIT["$fpath"]=1; continue; }
     if [[ "$fpath" == *$'\n'* || "$fpath" == *$'\t'* ]]; then
       log "SKIP unsafe-name $(printf '%q' "$fpath")"; excluded=$((excluded+1)); continue
     fi
@@ -369,6 +398,12 @@ enumerate_root() {
 }
 
 for r in "${INCLUDE_ROOTS[@]}"; do enumerate_root "$r"; done
+
+if [[ $LIST -eq 1 ]]; then
+  printf '%s\n' "${TRACKED[@]}" "${ALLOW[@]}" | sort
+  [[ $refused -gt 0 || $enum_failed -gt 0 ]] && exit 1
+  exit 0
+fi
 
 if [[ $DRY_RUN -eq 1 ]]; then
   printf 'DRY RUN: no uploads, no state writes. config: %s\n' "${CONFIG:-none (tracked set only)}"
@@ -575,8 +610,9 @@ worker_fd="${WORKER[1]}" worker_pid="$WORKER_PID"
 exec {worker_fd}>&-
 wait "$worker_pid"
 
+path_excluded=${#EXCLUDED_HIT[@]}
 summary="done: added=$added updated=$updated skipped=$skipped failed=$failed refused=$refused folders_created=$folders_made tracked=${#TRACKED[@]}"
-if [[ -n "$CONFIG" ]]; then summary+=" allowlisted=${#ALLOW[@]} oversize=$oversize excluded=$excluded incomplete_roots=$enum_failed"; fi
+if [[ -n "$CONFIG" ]]; then summary+=" allowlisted=${#ALLOW[@]} oversize=$oversize excluded=$excluded path_excluded=$path_excluded incomplete_roots=$enum_failed"; fi
 log "$summary"
 if [[ $failed -gt 0 || $refused -gt 0 || $enum_failed -gt 0 ]]; then exit 1; fi
 exit 0

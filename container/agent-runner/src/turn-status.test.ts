@@ -17,6 +17,7 @@ import {
   stampStatusSubtext,
   formatStatusSubtext,
   formatTokens,
+  recordCodexSpeedTier,
   recordContextTokens,
   resetTurnStatus,
   setTurnSettings,
@@ -85,6 +86,17 @@ describe('formatStatusSubtext', () => {
     // should still tell the operator what it is running on.
     setTurnSettings('gpt-5.4-codex', 'xhigh');
     expect(formatStatusSubtext()).toBe('gpt-5.4-codex · xhigh');
+  });
+
+  it.each([
+    ['fast', 'Fast'],
+    ['ultrafast', 'Ultrafast'],
+  ] as const)('shows %s until the next query', (tier, label) => {
+    setTurnSettings('gpt-6.2-sol', 'high');
+    recordCodexSpeedTier(tier);
+    expect(formatStatusSubtext()).toBe(`gpt-6.2-sol · high · ${label}`);
+    setTurnSettings('gpt-6.2-sol', 'high');
+    expect(formatStatusSubtext()).toBe('gpt-6.2-sol · high');
   });
 
   it('shows ultracode in place of the effort level it forces', () => {
@@ -307,6 +319,14 @@ describe('cross-process snapshot failure handling (#1023)', () => {
     _resetConfig();
     const { closeSessionDb } = await import('./modules/mailbox/testing.js');
     closeSessionDb();
+  });
+
+  it('stamps the saved speed tier from the MCP process', () => {
+    setTurnSettings('gpt-6.2-sol', 'high');
+    setOwnConversation('discord', 'chan-A');
+    recordCodexSpeedTier('ultrafast');
+    _forgetOwnershipForTest();
+    expect(sub(stampStatusSubtext(chat('chan-A')))).toBe('gpt-6.2-sol · high · Ultrafast');
   });
 
   it('does not stamp from a previous turn when the snapshot read fails', () => {

@@ -195,6 +195,8 @@ describe('claudeSpawnEnv', () => {
       'CLAUDE_CODE_SUBAGENT_PROMPT_CACHE_TTL=1h',
       '-e',
       'CLAUDE_CODE_FORK_SUBAGENT=0',
+      '-e',
+      'CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1',
     ]);
   });
 
@@ -217,8 +219,9 @@ describe('claudeSpawnEnv', () => {
       CLAUDE_CODE_MAX_CONCURRENT_SUBAGENTS: '5',
       CLAUDE_CODE_SUBAGENT_PROMPT_CACHE_TTL: '1h',
       CLAUDE_CODE_FORK_SUBAGENT: '0',
+      CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: '1',
     });
-    expect(env).toHaveLength(22);
+    expect(env).toHaveLength(24);
   });
 
   it('claude_spawn_env_matches_the_live_fleet_baseline', () => {
@@ -364,6 +367,9 @@ describe('claudeSpawnEnv — quota caps', () => {
     expect(wikiBranchStart).toBeGreaterThan(0);
     expect(callSites.some((i) => i > wikiBranchStart && i < wikiReturn)).toBe(true);
     expect(callSites.some((i) => i > wikiReturn)).toBe(true);
+    // The non-Claude wiki branch must also emit CLAUDE_FORK_SUBAGENT_OPT_OUT so headless `claude -p` stays guarded.
+    const wikiSlice = runner.slice(wikiBranchStart, wikiReturn);
+    expect(wikiSlice).toContain('CLAUDE_FORK_SUBAGENT_OPT_OUT');
 
     for (const name of QUOTA_VARS) {
       expect(runner.includes(`'${name}=`), `${name} pushed ad hoc in container-runner.ts`).toBe(false);

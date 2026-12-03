@@ -79,9 +79,7 @@ afterEach(() => {
  * Run one turn and persist its usage the way poll-loop.ts does — one
  * recordTurnUsage per model entry, all sharing the turn's meta.
  */
-async function runTurnAndRecord(
-  input: { model?: string; effort?: string; continuation?: string } = {},
-): Promise<void> {
+async function runTurnAndRecord(input: { model?: string; effort?: string; continuation?: string } = {}): Promise<void> {
   // Faithful to production: index.ts constructs the provider with
   // `env: { ...process.env }`, which is how the host-injected alias env
   // (ANTHROPIC_DEFAULT_*_MODEL) reaches the resolution used for attribution.
@@ -489,10 +487,10 @@ describe('claude turn effort -> turn_usage row', () => {
     expect(rows[1]?.effortRequested).toBeNull();
   });
 
-  it('records NULL for a turn whose effort changed between turns — constancy is not provable', async () => {
-    // The ordinary path, and the one a naive "did effort ever change" flag
-    // would wrongly void: nothing is in flight, the setting changes, then the
-    // next turn runs entirely under it. That turn IS attributable.
+  it('attributes the next turn to the new effort when applySettings lands between turns at idle', async () => {
+    // Nothing is in flight after `result` closes turn 1: `applyFlagSettings`
+    // completes its awaited control round-trip before `push` opens turn 2, so
+    // turn 2 runs wholly under the new effort and records it cleanly.
     process.env.ANTHROPIC_DEFAULT_OPUS_MODEL = 'claude-opus-5[1m]';
     sdkMessages.length = 0;
     sdkMessages.push(
@@ -512,24 +510,53 @@ describe('claude turn effort -> turn_usage row', () => {
       if (e.type !== 'result') continue;
       const usage = e.usage as TurnUsageInfo | TurnUsageInfo[] | undefined;
       rows.push(Array.isArray(usage) ? usage[0] : usage);
-      // Change effort AFTER the first turn closed, then push — which is what
-      // poll-loop does, and what actually starts the next turn. Both steps
-      // matter: the change lands with nothing in flight, and the push is the
-      // boundary that opens the new turn's effort window.
       if (rows.length === 1) {
         await q.applySettings!({ effort: 'xhigh' });
         q.push('follow-up');
       }
     }
 
-    expect(rows[0]?.effort).toBe('high'); // untouched turn keeps its effort
-    // Deliberately NULL, not 'xhigh'. The change lands between two turns, but
-    // whether it took effect before the CLI picked up the next prompt is not
-    // observable from here — so it cannot be PROVEN to have governed the whole
-    // turn. The invariant is fail-safe: decline rather than guess. Recovering
-    // this case would need a boundary on the push path, which is the shape
-    // that produced two regressions.
-    expect(rows[1]?.effort).toBeNull();
+    expect(rows[0]?.effort).toBe('high');
+    expect(rows[0]?.effortRequested).toBe('high');
+    expect(rows[1]?.effort).toBe('xhigh');
+    expect(rows[1]?.effortRequested).toBe('xhigh');
+  });
+
+  it('attributes the next turn cleanly after session_state_changed idle settles an unechoed prompt', async () => {
+    process.env.ANTHROPIC_DEFAULT_OPUS_MODEL = 'claude-opus-5[1m]';
+    sdkMessages.length = 0;
+    sdkMessages.push(
+      { type: 'system', subtype: 'init', session_id: 'sess-1' },
+      { type: 'system', subtype: 'session_state_changed', state: 'running' },
+      // No user_message_uuid on this result: `stream.outstanding` still holds initialPromptId until idle settles it.
+      resultWithModels(['claude-opus-5[1m]']),
+      { type: 'system', subtype: 'session_state_changed', state: 'idle' },
+      { type: 'assistant', message: { content: [] } },
+      resultWithModels(['claude-opus-5[1m]']),
+    );
+
+    const provider = new ClaudeProvider({ env: { ...process.env } });
+    provider.registerMemorySessionHook(MEMORY_SESSION_HOOK);
+    const q = provider.query({ prompt: 'hi', cwd: tmp, effort: 'high' });
+    const it = q.events[Symbol.asyncIterator]();
+    const rows: Array<TurnUsageInfo | undefined> = [];
+    let switched = false;
+    for (let ev = await it.next(); !ev.done; ev = await it.next()) {
+      const e = ev.value;
+      if (e.type === 'result') {
+        const usage = e.usage as TurnUsageInfo | TurnUsageInfo[] | undefined;
+        rows.push(Array.isArray(usage) ? usage[0] : usage);
+      } else if (e.type === 'settled' && !switched) {
+        switched = true;
+        await q.applySettings!({ effort: 'xhigh' });
+        q.push('follow-up');
+      }
+    }
+
+    expect(switched).toBe(true);
+    expect(rows[0]?.effort).toBe('high');
+    expect(rows[1]?.effort).toBe('xhigh');
+    expect(rows[1]?.effortRequested).toBe('xhigh');
   });
 
   it('attributes a bare `opus` alias through the host-injected alias env', async () => {
@@ -640,6 +667,115 @@ describe('claude turn effort -> turn_usage row', () => {
       ['claude-opus-5[1m]', 'high'],
       ['claude-sonnet-5', null],
       ['claude-haiku-4-5-20251001', null],
+    ]);
+  });
+
+  it('attributes bare claude-opus-5-5 modelUsage keys when configured as claude-opus-5-5[1m] or opus alias', async () => {
+    process.env.ANTHROPIC_DEFAULT_OPUS_MODEL = 'claude-opus-5-5[1m]';
+
+    sdkMessages.length = 0;
+    sdkMessages.push({ type: 'system', subtype: 'init', session_id: 'sess-1' }, resultWithModels(['claude-opus-5-5']));
+    await runTurnAndRecord({ model: 'opus', effort: 'xhigh' });
+
+    sdkMessages.length = 0;
+    sdkMessages.push({ type: 'system', subtype: 'init', session_id: 'sess-1' }, resultWithModels(['claude-opus-5-5']));
+    await runTurnAndRecord({ model: 'claude-opus-5-5[1m]', effort: 'high' });
+
+    sdkMessages.length = 0;
+    sdkMessages.push({ type: 'system', subtype: 'init', session_id: 'sess-1' }, resultWithModels(['claude-opus-5-5']));
+    await runTurnAndRecord({ model: 'claude-opus-5-5', effort: 'medium' });
+
+    expect(getTurnUsageRows().map((r) => [r.model, r.effort, r.effort_requested])).toEqual([
+      ['claude-opus-5-5', 'xhigh', 'xhigh'],
+      ['claude-opus-5-5', 'high', 'high'],
+      ['claude-opus-5-5', 'medium', 'medium'],
+    ]);
+  });
+
+  it('still attributes suffixed claude-opus-5-5[1m] modelUsage keys for alias, bare, and suffixed configs', async () => {
+    process.env.ANTHROPIC_DEFAULT_OPUS_MODEL = 'claude-opus-5-5';
+
+    for (const model of ['opus', 'claude-opus-5-5', 'claude-opus-5-5[1m]']) {
+      sdkMessages.length = 0;
+      sdkMessages.push(
+        { type: 'system', subtype: 'init', session_id: 'sess-1' },
+        resultWithModels(['claude-opus-5-5[1m]']),
+      );
+      await runTurnAndRecord({ model, effort: 'high' });
+    }
+
+    expect(getTurnUsageRows().map((r) => [r.model, r.effort, r.effort_requested])).toEqual([
+      ['claude-opus-5-5[1m]', 'high', 'high'],
+      ['claude-opus-5-5[1m]', 'high', 'high'],
+      ['claude-opus-5-5[1m]', 'high', 'high'],
+    ]);
+  });
+
+  it('attributes only bare primary Opus in a multi-model turn, never secondary models or other Opus versions', async () => {
+    process.env.ANTHROPIC_DEFAULT_OPUS_MODEL = 'claude-opus-5-5[1m]';
+    sdkMessages.length = 0;
+    sdkMessages.push(
+      { type: 'system', subtype: 'init', session_id: 'sess-1' },
+      resultWithModels(['claude-opus-5-5', 'claude-sonnet-5-5', 'claude-haiku-4-5-20251001', 'claude-opus-5']),
+    );
+
+    await runTurnAndRecord({ model: 'opus', effort: 'xhigh' });
+
+    expect(getTurnUsageRows().map((r) => [r.model, r.effort, r.effort_requested])).toEqual([
+      ['claude-opus-5-5', 'xhigh', 'xhigh'],
+      ['claude-sonnet-5-5', null, null],
+      ['claude-haiku-4-5-20251001', null, null],
+      ['claude-opus-5', null, null],
+    ]);
+  });
+
+  it('attributes bare claude-fable-5-2 modelUsage keys for fable alias and claude-fable-5-2[1m]', async () => {
+    process.env.ANTHROPIC_DEFAULT_FABLE_MODEL = 'claude-fable-5-2[1m]';
+
+    sdkMessages.length = 0;
+    sdkMessages.push(
+      { type: 'system', subtype: 'init', session_id: 'sess-1' },
+      resultWithModels(['claude-fable-5-2', 'claude-haiku-4-5-20251001']),
+    );
+    await runTurnAndRecord({ model: 'fable', effort: 'high' });
+
+    sdkMessages.length = 0;
+    sdkMessages.push(
+      { type: 'system', subtype: 'init', session_id: 'sess-1' },
+      resultWithModels(['claude-fable-5-2', 'claude-opus-5-5']),
+    );
+    await runTurnAndRecord({ model: 'claude-fable-5-2[1m]', effort: 'xhigh' });
+
+    expect(getTurnUsageRows().map((r) => [r.model, r.effort, r.effort_requested])).toEqual([
+      ['claude-fable-5-2', 'high', 'high'],
+      ['claude-haiku-4-5-20251001', null, null],
+      ['claude-fable-5-2', 'xhigh', 'xhigh'],
+      ['claude-opus-5-5', null, null],
+    ]);
+  });
+
+  it('matches bare claude-opus-5-5 modelUsage after a live -m opus switch via applySettings', async () => {
+    process.env.ANTHROPIC_DEFAULT_OPUS_MODEL = 'claude-opus-5-5[1m]';
+    process.env.ANTHROPIC_DEFAULT_SONNET_MODEL = 'claude-sonnet-5-5';
+    sdkMessages.length = 0;
+    sdkMessages.push(
+      { type: 'system', subtype: 'init', session_id: 'sess-1' },
+      resultWithModels(['claude-opus-5-5', 'claude-haiku-4-5-20251001']),
+    );
+
+    const provider = new ClaudeProvider({ env: { ...process.env } });
+    provider.registerMemorySessionHook(MEMORY_SESSION_HOOK);
+    const q = provider.query({ prompt: 'hi', cwd: tmp, model: 'sonnet', effort: 'high' });
+    await q.applySettings!({ model: 'opus' });
+    for await (const e of q.events) {
+      if (e.type !== 'result') continue;
+      const usage = e.usage as TurnUsageInfo | TurnUsageInfo[] | undefined;
+      for (const u of Array.isArray(usage) ? usage : [usage]) recordTurnUsage('claude', u ?? {}, undefined, 'sess-1');
+    }
+
+    expect(getTurnUsageRows().map((r) => [r.model, r.effort, r.effort_requested])).toEqual([
+      ['claude-opus-5-5', 'high', 'high'],
+      ['claude-haiku-4-5-20251001', null, null],
     ]);
   });
 });

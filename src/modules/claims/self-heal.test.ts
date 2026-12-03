@@ -93,8 +93,8 @@ function claim(hoursAgo: number, extra: Record<string, unknown> = {}) {
     owner: 'ava',
     claimed_at: new Date(NOW - hoursAgo * HOUR).toISOString(),
     ttl_hours: 4,
-    note: 'wallet tie-out seam',
-    thread_id: 'slack:C0AAA:1786621514.008659',
+    note: 'widget recount seam',
+    thread_id: 'slack:C0AAA:1700000000.100001',
     ...extra,
   };
 }
@@ -110,7 +110,7 @@ function readClaimFile(dir: string, slug: string): Record<string, unknown> {
 const BOARD_CLAIM = {
   slug: 'seam',
   owner: 'ava',
-  note: 'wallet tie-out',
+  note: 'widget recount',
   threadId: 'slack:C0AAA:1',
   state: 'stale' as const,
   staleMs: 30 * HOUR,
@@ -167,7 +167,7 @@ describe('exclusions — the claims self-heal must never touch', () => {
       handed: claim(80, {
         status: 'parked',
         parked_at: new Date(NOW - 40 * HOUR).toISOString(),
-        note: 'not done: schema landed, handlers still TODO — start at src/wallet/tieout.ts',
+        note: 'not done: schema landed, handlers still TODO — start at src/widget/recount.ts',
       }),
     });
     const d = deps(dir);
@@ -209,7 +209,7 @@ describe('exclusions — the claims self-heal must never touch', () => {
 
   it('separates a handoff note from a walk-away by whether it names state AND next step', () => {
     expect(isHandedOffPark({ status: 'parked', note: 'not done: schema done, handlers TODO' })).toBe(true);
-    expect(isHandedOffPark({ status: 'Parked', note: 'publish-gate seam, PR #733' })).toBe(true);
+    expect(isHandedOffPark({ status: 'Parked', note: 'widget-intake seam, PR #42' })).toBe(true);
     expect(isHandedOffPark({ status: 'parked', note: 'parked' })).toBe(false);
     expect(isHandedOffPark({ status: 'parked', note: 'not done' })).toBe(false);
     expect(isHandedOffPark({ status: 'parked', note: '   ' })).toBe(false);
@@ -250,7 +250,7 @@ describe('ladder', () => {
     expect(outcome).toMatchObject({ slug: 'seam', action: 'nudge', applied: true, target: 'ag-owner' });
     expect(d.sent).toHaveLength(1);
     expect(d.sent[0].target).toEqual(OWNER);
-    expect(d.sent[0].claim.threadId).toBe('slack:C0AAA:1786621514.008659');
+    expect(d.sent[0].claim.threadId).toBe('slack:C0AAA:1700000000.100001');
     expect(d.sent[0].prompt).toContain('Automatic nudge 1 of 2');
   });
 
@@ -439,7 +439,7 @@ describe('accountability', () => {
     expect(after.auto_nudged_at).toBe(new Date(NOW).toISOString());
     // The stamp is additive — the claim's own fields survive verbatim.
     expect(after.owner).toBe('ava');
-    expect(after.note).toBe('wallet tie-out seam');
+    expect(after.note).toBe('widget recount seam');
   });
 
   it('names the claim and the three-option contract in the prompt the agent receives', async () => {
@@ -565,7 +565,7 @@ describe('prompt builders', () => {
 });
 
 describe('a claim whose owning session is still working', () => {
-  const THREAD = 'slack:C0AAA:1786621514.008659';
+  const THREAD = 'slack:C0AAA:1700000000.100001';
 
   beforeEach(async () => {
     await initMigratedTestDb();
@@ -865,7 +865,7 @@ describe('wiredCandidates — where a claim can actually be reached', () => {
     // The 78% case: a `system:tasks:*` thread has no messaging group of its
     // own, so the channel join returns nothing and the claim was un-nudgeable
     // forever. The session row IS the owner; the anchor is where it speaks.
-    anchor('slack-example', 'slack:C0AAA', '1787250153.097109', '2026-08-20T18:22:33Z');
+    anchor('slack-example', 'slack:C0AAA', '1700000000.200001', '2026-08-18T12:00:00Z');
 
     expect(await wiredCandidates('wg-a', 'system:tasks:nightly-sweep-abcd')).toEqual([
       {
@@ -873,7 +873,7 @@ describe('wiredCandidates — where a claim can actually be reached', () => {
         messagingGroupId: 'mg-1',
         name: 'agent-a',
         folder: 'agent-a',
-        deliverThreadId: 'slack:C0AAA:1787250153.097109',
+        deliverThreadId: 'slack:C0AAA:1700000000.200001',
       },
     ]);
   });
@@ -914,11 +914,11 @@ describe('wiredCandidates — where a claim can actually be reached', () => {
     // The two are not the same fact: an anchor is where output actually went,
     // the stamp is only where an unaddressed reply falls back to. Collapsing
     // them nudges into the default channel for any series that posts elsewhere.
-    anchor('slack-example', 'slack:C0AAA', '1787250153.097109', '2026-08-20T18:22:33Z');
+    anchor('slack-example', 'slack:C0AAA', '1700000000.200001', '2026-08-18T12:00:00Z');
     stampRouting('slack:C0AAA', 'slack-example', null);
 
     const [row] = await wiredCandidates('wg-a', 'system:tasks:nightly-sweep-abcd');
-    expect(row.deliverThreadId).toBe('slack:C0AAA:1787250153.097109');
+    expect(row.deliverThreadId).toBe('slack:C0AAA:1700000000.200001');
   });
 
   // The read funnel defaults to the console fan-out's 1s busy_timeout and no
@@ -978,12 +978,12 @@ describe('wiredCandidates — where a claim can actually be reached', () => {
   });
 
   it('never crosses a workgroup boundary', async () => {
-    anchor('slack-example', 'slack:C0AAA', '1787250153.097109', '2026-08-20T18:22:33Z');
+    anchor('slack-example', 'slack:C0AAA', '1700000000.200001', '2026-08-18T12:00:00Z');
     expect(await wiredCandidates('wg-other', 'system:tasks:nightly-sweep-abcd')).toEqual([]);
   });
 
   it('still resolves an ordinary channel thread through the wiring join', async () => {
-    const rows = await wiredCandidates('wg-a', 'slack:C0AAA:1786621514.008659');
+    const rows = await wiredCandidates('wg-a', 'slack:C0AAA:1700000000.100001');
     expect(rows).toEqual([{ agentGroupId: 'ag-1', messagingGroupId: 'mg-1', name: 'agent-a', folder: 'agent-a' }]);
   });
 });
@@ -994,7 +994,7 @@ describe('human-blocked claims — a suppression window, not an exemption', () =
     return claim(hoursAgo + 4, {
       status: 'parked',
       parked_at: new Date(NOW - hoursAgo * HOUR).toISOString(),
-      note: 'waiting on the operator: approve the migration window before the freeze',
+      note: 'waiting on the operator: choose the paint colour before the weekend',
       ...extra,
     });
   }
@@ -1049,12 +1049,12 @@ describe('human-blocked claims — a suppression window, not an exemption', () =
     ['nudge', () => claim(30)],
     ['takeover', () => claim(30, { auto_nudge_count: 2, auto_nudged_at: new Date(NOW - 25 * HOUR).toISOString() })],
   ])('a %s says its post lands in the claim thread, so it never sends the reader away from it', async (_rung, body) => {
-    const url = 'https://acme.slack.com/archives/C0AAA/p1786621514008659?thread_ts=1786621514.008659&cid=C0AAA';
+    const url = 'https://acme.slack.com/archives/C0AAA/p1700000000100001?thread_ts=1700000000.100001&cid=C0AAA';
     const resolveThreadUrl = vi.fn(async () => url);
     const d = deps(root({ held: body() }), { resolveThreadUrl });
     await sweepClaimsSelfHeal(NOW, d);
 
-    expect(resolveThreadUrl).toHaveBeenCalledWith('slack:C0AAA:1786621514.008659');
+    expect(resolveThreadUrl).toHaveBeenCalledWith('slack:C0AAA:1700000000.100001');
     const prompt = d.sent[0].prompt;
     expect(prompt).toContain(`lands in the claim's thread (${url})`);
     expect(prompt).not.toContain('not under your post');
@@ -1064,7 +1064,7 @@ describe('human-blocked claims — a suppression window, not an exemption', () =
   });
 
   it.each([
-    ['the claim thread', OWNER, 'slack:C0AAA:1786621514.008659'],
+    ['the claim thread', OWNER, 'slack:C0AAA:1700000000.100001'],
     [
       "a task-series claim's delivery thread",
       { ...OWNER, deliverThreadId: 'slack:C0BBB:1786000000.000001' },

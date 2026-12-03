@@ -11,7 +11,7 @@ import {
   type TaskDispatchResult,
 } from './ops/task-dispatch.js';
 import { readTaskSettlement, type TaskSettlement } from './ops/task-settlement.js';
-export { dispatchSeriesId, isDispatchSeries, validateDispatchKey } from './ops/task-dispatch.js';
+export { dispatchEventId, dispatchSeriesId, isDispatchSeries, validateDispatchKey } from './ops/task-dispatch.js';
 
 import { sessionMailboxDir, sessionMailboxPath } from '../../mailbox/sqlite/paths.js';
 import { SqliteAgentMailbox, wrapSqliteInbound, wrapSqliteOutbound } from '../../mailbox/sqlite/index.js';
@@ -71,6 +71,7 @@ import {
   outboundStorageStat,
   markDelivered,
   markDeliveryFailed,
+  markGateApproved,
   markLifecycleTerminal,
   markPending,
   type OutboundMessage as ForkOutboundMessage,
@@ -115,14 +116,11 @@ import {
   listDueAdmissionRows,
   listUnpairedPendingUpgradeRows,
   reconcileSurvivorWakeRows,
-  restoreInertTaskSchedule,
-  taskPairIsAdmitted,
   type DueAdmissionRow,
   type PendingUpgradeRow,
 } from './ops/admission.js';
 import {
   armNextTask,
-  cancelSeriesWithStrandClear,
   cancelTaskRow,
   cancelTaskRowWithMoveReceipt,
   getCliTaskRow,
@@ -161,11 +159,13 @@ import {
 import {
   clearWorkContinuation,
   readContinuationPresence,
-  readDoneProposal,
   readTaskListInFlight,
   readWorktreeInFlight,
+  readMaxOutboundSeq,
+  readOutboundSeq,
+  readStateSeq,
   type ContinuationPresence,
-  type DoneProposal,
+  type StateSeqKey,
   type TaskListInFlight,
   type WorktreeInFlight,
 } from './ops/session-state.js';
@@ -222,7 +222,6 @@ export { type ProviderRecallState } from './ops/recall.js';
 export { type DestinationRow, type MessageInsert } from './ops/ingress.js';
 export { cancelTask, pauseTask } from '../../mailbox/sqlite/tasks.js';
 export {
-  cancelSeriesWithStrandClear,
   getCompletedRecurring,
   insertRecurrence,
   insertTaskRow,
@@ -234,21 +233,13 @@ export {
   type TaskRowSnapshot,
   type TaskUpdate,
 } from './ops/tasks.js';
-export {
-  CLOSE_REASON_MAX_CHARS,
-  clearWorkContinuation,
-  readDoneProposal,
-  type DoneProposal,
-  type TaskListInFlight,
-  type WorktreeInFlight,
-} from './ops/session-state.js';
+export type { TaskListInFlight, WorktreeInFlight } from './ops/session-state.js';
 
 /** The layout, for callers that only need a PATH; for the data, open a mailbox session. */
 export { sessionMailboxDir, sessionMailboxPath } from '../../mailbox/sqlite/paths.js';
 
 /** The host-owned inbound layout and the spawn path's one-time migration onto it. */
 export {
-  HOST_INBOUND_DIR_NAME,
   assertHostOwnedInboundDb,
   hostInboundDbPathFor,
   hostInboundDirFor,
@@ -258,9 +249,8 @@ export {
 } from './host-inbound.js';
 
 /** Read-only session access for operator surfaces; see read-only.ts. */
-export { readSessionInbound, readSessionOutbound, type SessionReadLocation } from './read-only.js';
-export type { MessageTailRow, ScheduledTaskRow, TaskFireRow } from './ops/reads.js';
-export type { ContainerState } from './ops/sweep.js';
+export { readSessionInbound, readSessionOutbound } from './read-only.js';
+export type { MessageTailRow, ScheduledTaskRow } from './ops/reads.js';
 
 /**
  * Path-level (needed before any handle opens, and for sessions with no
@@ -307,6 +297,8 @@ export interface NanoclawMailboxSession extends MailboxSession {
   markDelivered(messageOutId: string, platformMessageId: string | null, taskListRoute?: string): void;
   /** UPSERT that records the adapter's error message. */
   markDeliveryFailed(messageOutId: string, errorMessage?: string): void;
+  /** Approves a gate, recording the receipt of the request its card was rendered from. */
+  markGateApproved(messageOutId: string, receipt: string | null): void;
   /** Preserve the delivery receipt while marking its activity line terminal. */
   markLifecycleTerminal(messageOutId: string): boolean;
   /** Tiered column read: provider health and memory telemetry when present. */
@@ -434,7 +426,6 @@ export interface NanoclawMailboxSession extends MailboxSession {
    * undoing by `series_id` would cancel a sibling occurrence.
    */
   restoreTaskSeries(touchedId: string, prior: TaskSeriesSnapshot | null, priorRecall: TaskSeriesSnapshot | null): void;
-  cancelSeriesWithStrandClear(taskId: string): number;
   /** The by-id twin of upstream's series-wide `cancelTask`. */
   cancelTaskRow(rowId: string): number;
   cancelTaskRowWithMoveReceipt(rowId: string, receiptId: string): number;
@@ -481,8 +472,6 @@ export interface NanoclawMailboxSession extends MailboxSession {
   listUnpairedPendingUpgradeRows(): PendingUpgradeRow[];
   admitPendingUpgradeRow(recall: MessageInsert, messageId: string): boolean;
   deferForFreshContextRetry(messageId: string, backoffSec: number): void;
-  taskPairIsAdmitted(taskId: string): boolean;
-  restoreInertTaskSchedule(taskId: string, processAfter: string | null): void;
 
   readProviderRecallState(provider: string): ProviderRecallState;
   listOpenChatContents(): Array<{ content: string }>;
@@ -492,9 +481,11 @@ export interface NanoclawMailboxSession extends MailboxSession {
   readContinuationPresence(): ContinuationPresence | null;
   /** Opens outbound.db read-write. The only host write to a container-owned key. */
   clearWorkContinuation(): ContinuationPresence | null;
-  readDoneProposal(): DoneProposal | null;
   readWorktreeInFlight(): WorktreeInFlight | null;
   readTaskListInFlight(): TaskListInFlight | null;
+  readStateSeq(key: StateSeqKey): number | null;
+  readOutboundSeq(messageId: string): number | null;
+  readMaxOutboundSeq(): number | null;
   hasRestartNoteSince(since: string): boolean;
 
   readRepoIngressFence(): RepoIngressFence | null;
@@ -542,16 +533,18 @@ type NanoclawOutboundRead = Pick<
   | 'getContainerState'
   | 'getProcessingClaimRows'
   | 'readRepositoryMountBarrierAck'
-  | 'readDoneProposal'
   | 'readWorktreeInFlight'
   | 'readTaskListInFlight'
   | 'readContinuationPresence'
+  | 'readStateSeq'
+  | 'readOutboundSeq'
+  | 'readMaxOutboundSeq'
 >;
 
 /**
  * The reads plus the three outbound WRITES the host performs, each valid only
  * with the container stopped or append-only: `clearWorkContinuation`
- * (thread-close force-clear), `deleteOrphanProcessingClaims`, and
+ * (closed-session expiry), `deleteOrphanProcessingClaims`, and
  * `writeOutboundDirect` (router notices, outbound-keyed so they still land when
  * inbound.db was reclaimed).
  */
@@ -695,9 +688,11 @@ function composeOutboundOps(
     // These honour `outboundPresent` too, and `clearWorkContinuation` must:
     // otherwise it would author the container-owned outbound.db the host must
     // never create.
-    readDoneProposal: () => readOutbound(null, readDoneProposal),
     readWorktreeInFlight: () => readOutbound(null, readWorktreeInFlight),
     readTaskListInFlight: () => readOutbound(null, readTaskListInFlight),
+    readStateSeq: (key: StateSeqKey) => readOutbound(null, (outbound) => readStateSeq(outbound, key)),
+    readOutboundSeq: (id: string) => readOutbound(null, (outbound) => readOutboundSeq(outbound, id)),
+    readMaxOutboundSeq: () => readOutbound(null, readMaxOutboundSeq),
     readContinuationPresence: () => readOutbound(null, readContinuationPresence),
     clearWorkContinuation: () => (outboundPresent ? clearWorkContinuation(writableOutbound()) : null),
     // Rebinds upstream's op: upstream's takes `writable()` unconditionally and
@@ -736,8 +731,8 @@ export async function withExistingNanoclawOutbound<T>(
 
 /**
  * Synchronous form, for reading SEVERAL sessions as of ONE instant: a
- * `Promise.all` fan-out resolves each at its own moment, and thread-close
- * deciding from stale state kills a working agent. Same body as the async form.
+ * `Promise.all` fan-out resolves each at its own moment, so a digest built
+ * from it mixes instants. Same body as the async form.
  */
 export function withExistingNanoclawOutboundSync<T>(
   agentGroupId: string,
@@ -832,6 +827,7 @@ function forkOps(
     markDelivered: (messageOutId, platformMessageId, taskListRoute) =>
       markDelivered(inbound, messageOutId, platformMessageId, taskListRoute),
     markDeliveryFailed: (messageOutId, errorMessage) => markDeliveryFailed(inbound, messageOutId, errorMessage),
+    markGateApproved: (messageOutId, receipt) => markGateApproved(inbound, messageOutId, receipt),
     markLifecycleTerminal: (messageOutId) => markLifecycleTerminal(inbound, messageOutId),
     insertMessage: async (message) => {
       runInsertMessage(inbound, toMessageInsert(message), false);
@@ -933,7 +929,6 @@ function forkOps(
       armNextTask(inbound, originalId, msg, newId, nextRun, status),
     restoreTaskRow: (snapshot) => restoreTaskRow(inbound, snapshot),
     restoreTaskSeries: (touchedId, prior, priorRecall) => restoreTaskSeries(inbound, touchedId, prior, priorRecall),
-    cancelSeriesWithStrandClear: (taskId) => cancelSeriesWithStrandClear(inbound, taskId),
     cancelTaskRow: (rowId) => cancelTaskRow(inbound, rowId),
     cancelTaskRowWithMoveReceipt: (rowId, receiptId) => cancelTaskRowWithMoveReceipt(inbound, rowId, receiptId),
     hasMoveCancellationReceipt: (receiptId) => hasMoveCancellationReceipt(inbound, receiptId),
@@ -954,8 +949,6 @@ function forkOps(
     listUnpairedPendingUpgradeRows: () => listUnpairedPendingUpgradeRows(inbound),
     admitPendingUpgradeRow: (recall, messageId) => admitPendingUpgradeRow(inbound, recall, messageId),
     deferForFreshContextRetry: (messageId, backoffSec) => deferForFreshContextRetry(inbound, messageId, backoffSec),
-    taskPairIsAdmitted: (taskId) => taskPairIsAdmitted(inbound, taskId),
-    restoreInertTaskSchedule: (taskId, processAfter) => restoreInertTaskSchedule(inbound, taskId, processAfter),
 
     readProviderRecallState: (provider) => readProviderRecallState(readableOutbound(), provider),
     listOpenChatContents: () => listOpenChatContents(inbound),

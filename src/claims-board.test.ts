@@ -5,7 +5,7 @@ import path from 'path';
 
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
-import { readClaims, renderClaims, type BoardClaim } from './claims-board.js';
+import { readClaims } from './claims-board.js';
 import { log } from './log.js';
 
 const HOUR = 60 * 60 * 1000;
@@ -27,7 +27,7 @@ function claim(hoursAgo: number, extra: Record<string, unknown> = {}) {
     owner: 'ava',
     claimed_at: new Date(NOW - hoursAgo * HOUR).toISOString(),
     ttl_hours: 4,
-    note: 'wallet tie-out',
+    note: 'widget recount',
     ...extra,
   };
 }
@@ -60,13 +60,13 @@ describe('readClaims', () => {
 
   it('carries thread_id and the escalated flag, and defaults a missing owner', () => {
     const dir = root({
-      linked: claim(9, { thread_id: 'slack:C0AAA:1786621514.008659', escalated_at: '2026-08-13T10:00:00Z' }),
+      linked: claim(9, { thread_id: 'slack:C0AAA:1700000000.100001', escalated_at: '2026-08-13T10:00:00Z' }),
       anon: claim(1, { owner: undefined }),
     });
 
     const byslug = Object.fromEntries(readClaims('wg-a', NOW, dir).map((c) => [c.slug, c]));
 
-    expect(byslug.linked).toMatchObject({ threadId: 'slack:C0AAA:1786621514.008659', escalated: true });
+    expect(byslug.linked).toMatchObject({ threadId: 'slack:C0AAA:1700000000.100001', escalated: true });
     expect(byslug.anon).toMatchObject({ owner: 'unknown', threadId: null, escalated: false });
   });
 
@@ -101,7 +101,7 @@ describe('readClaims', () => {
       parked: claim(9, {
         released_at: '2026-08-12T01:40:00Z',
         status: 'released',
-        note: 'RELEASED, HELD not done. PR #768 open with do-not-merge, 8 review threads.',
+        note: 'RELEASED, HELD not done. PR #42 open with a hold, 3 comments left.',
       }),
     });
 
@@ -145,7 +145,7 @@ describe('readClaims', () => {
       handoff: claim(9, {
         status: 'parked',
         parked_at: new Date(NOW - 1 * HOUR).toISOString(),
-        note: 'RELEASED, not done. Needs a QA re-verification run only.',
+        note: 'RELEASED, not done. Needs a second proofread only.',
       }),
     });
 
@@ -168,115 +168,14 @@ describe('readClaims', () => {
   it('truncates a paragraph-long note to its first sentence', () => {
     const dir = root({
       verbose: claim(1, {
-        note: 'Dev activation verified live. OPEN: screenshots, migration decision. DO NOT flip prod.',
+        note: 'Sample switch checked. OPEN: pictures, colour choice. DO NOT paint the shed.',
       }),
     });
 
     const note = readClaims('wg-a', NOW, dir)[0].note;
 
-    expect(note).toBe('Dev activation verified live. …');
-    expect(note).not.toContain('DO NOT flip prod');
-  });
-});
-
-describe('renderClaims', () => {
-  const claims: BoardClaim[] = [
-    {
-      slug: 'live-one',
-      owner: 'kit',
-      note: 'seam',
-      threadId: null,
-      state: 'live',
-      staleMs: -2 * HOUR,
-      escalated: false,
-    },
-    { slug: 'gone', owner: 'ava', note: 'drift', threadId: 't', state: 'stale', staleMs: 3 * HOUR, escalated: true },
-    {
-      slug: 'soon',
-      owner: 'quin',
-      note: 'guard',
-      threadId: null,
-      state: 'expiring',
-      staleMs: 30 * 60000,
-      escalated: false,
-    },
-    {
-      slug: 'handoff',
-      owner: 'kit',
-      note: 'stepped off',
-      threadId: null,
-      state: 'parked',
-      staleMs: 5 * HOUR,
-      escalated: false,
-    },
-    {
-      slug: 'held',
-      owner: 'ava',
-      note: 'explicit operator hold',
-      threadId: null,
-      state: 'paused',
-      staleMs: 5 * HOUR,
-      escalated: false,
-    },
-  ];
-
-  it('puts what needs a human first, parked next, and live work last', () => {
-    const out = renderClaims(claims)
-      .split('\n')
-      .filter(
-        (l) =>
-          l.startsWith('🔴') || l.startsWith('⏸️') || l.startsWith('🅿️') || l.startsWith('🟡') || l.startsWith('🟢'),
-      );
-
-    expect(out[0]).toContain('Stale');
-    expect(out[1]).toContain('Paused');
-    expect(out[2]).toContain('Parked');
-    expect(out[3]).toContain('Past TTL');
-    expect(out[4]).toContain('Live');
-  });
-
-  it('renders parked age as "parked <duration>", not past-TTL phrasing', () => {
-    const out = renderClaims(claims);
-
-    expect(out).toContain('parked 5.0h');
-    expect(out).not.toContain('5.0h past TTL');
-  });
-
-  it('renders an explicit hold as paused, not past-TTL work', () => {
-    const out = renderClaims(claims);
-
-    expect(out).toContain('paused 5.0h');
-  });
-
-  it('renders a thread link only when the claim recorded one', () => {
-    const out = renderClaims(claims, (t) => (t === 't' ? 'https://acme.slack.com/archives/C0/p1' : null));
-
-    expect(out).toContain('[thread](https://acme.slack.com/archives/C0/p1)');
-    expect(out.match(/\[thread\]/g)).toHaveLength(1);
-  });
-
-  it('marks an escalated claim so a reader does not re-report it', () => {
-    expect(renderClaims(claims)).toContain('_escalated_');
-  });
-
-  it('says remaining time for live work and elapsed time past TTL for the rest', () => {
-    const out = renderClaims(claims);
-
-    expect(out).toContain('2.0h left');
-    expect(out).toContain('3.0h past TTL');
-    expect(out).toContain('30m past TTL');
-  });
-
-  it('renders an explicit empty state rather than a bare heading', () => {
-    expect(renderClaims([])).toContain('nothing claimed right now');
-  });
-
-  it('stamps a populated render with when it was drawn and what the source of truth is', () => {
-    expect(renderClaims(claims)).toMatch(/_claims as of .+ — source of truth: the claims\/ directory_$/);
-  });
-
-  it('stamps the empty render too', () => {
-    expect(renderClaims([])).toMatch(/_claims as of .+ — source of truth: the claims\/ directory_$/);
+    expect(note).toBe('Sample switch checked. …');
+    expect(note).not.toContain('DO NOT paint the shed');
   });
 });
 
@@ -342,7 +241,7 @@ describe('readClaims hostile-directory handling', () => {
     // truncating a merely wordy one.
     const dir = root({});
     tmpdirs.push(dir);
-    const padded = { ...claim(1), note: 'wallet tie-out. ' + 'y'.repeat(32 * 1024) };
+    const padded = { ...claim(1), note: 'widget recount. ' + 'y'.repeat(32 * 1024) };
     fs.writeFileSync(path.join(claimsDirOf(dir), 'verbose.json'), JSON.stringify(padded));
 
     expect(readClaims('wg-a', NOW, dir).map((c) => c.slug)).toEqual(['verbose']);
@@ -469,7 +368,7 @@ describe('readClaims hostile-directory handling', () => {
     const byslug = Object.fromEntries(readClaims('wg-a', NOW, dir).map((c) => [c.slug, c]));
 
     expect(Object.keys(byslug).sort()).toEqual(['abandoned', 'expiring', 'fresh']);
-    expect(byslug.fresh).toMatchObject({ state: 'live', owner: 'ava', note: 'wallet tie-out' });
+    expect(byslug.fresh).toMatchObject({ state: 'live', owner: 'ava', note: 'widget recount' });
     expect(byslug.expiring.state).toBe('expiring');
     expect(byslug.abandoned.state).toBe('stale');
   });

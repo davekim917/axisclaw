@@ -25,11 +25,14 @@
  * failures a single-process test cannot otherwise produce — a CAS that loses to
  * a concurrent claimant, and a write that fails.
  */
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
-const { TEST_DATA_DIR, TEST_GROUPS_DIR } = vi.hoisted(() => {
+const { TEST_DATA_DIR, TEST_GROUPS_DIR, realHome } = vi.hoisted(() => {
   const root = uniqueTmpRoot('session-claim-spawn');
-  return { TEST_DATA_DIR: `${root}/data`, TEST_GROUPS_DIR: `${root}/groups` };
+  const realHome = process.env.HOME;
+  // A spawn leases the Codex container logins it finds under the home directory.
+  process.env.HOME = `${root}/home`;
+  return { TEST_DATA_DIR: `${root}/data`, TEST_GROUPS_DIR: `${root}/groups`, realHome };
 });
 
 // Both roots move under one temp tree: the spawn path reads the group's folder
@@ -138,6 +141,8 @@ const hooks = vi.hoisted(() => ({
   /** Fake `docker wait` observers handed to the adopter. */
   waiters: [] as Array<{ exitCode: number | null; emit: (event: string, ...args: unknown[]) => boolean }>,
   EventEmitter: null as null | typeof import('node:events').EventEmitter,
+  /** What the last spawn handed the grant writes, to ask before each one. */
+  assertNotCancelled: null as (() => void) | null,
   reset(): void {
     this.waiters = [];
     this.events.length = 0;
@@ -157,6 +162,7 @@ const hooks = vi.hoisted(() => ({
     this.spawnErrorsInMicrotask = false;
     this.spawnHeld = false;
     this.heldChildren = [];
+    this.assertNotCancelled = null;
   },
 }));
 
@@ -292,7 +298,13 @@ vi.mock('./onecli-apply.js', async (importOriginal) => ({
 vi.mock('./onecli-secrets.js', async (importOriginal) => ({
   ...(await importOriginal<typeof import('./onecli-secrets.js')>()),
   ensureOnecliAgent: async () => undefined,
-  applyOnecliSecrets: async () => undefined,
+  applyOnecliSecrets: async (
+    _identity: string,
+    _declarations: string[],
+    options?: { assertNotCancelled?: () => void },
+  ) => {
+    hooks.assertNotCancelled = options?.assertNotCancelled ?? null;
+  },
 }));
 
 vi.mock('./storage-maintenance-worker.js', async (importOriginal) => {
@@ -380,6 +392,7 @@ import { getAgentMailbox } from './mailbox/index.js';
 import { closeDb, getDb, initDb } from './db/connection.js';
 import { runMigrations } from './db/index.js';
 import { getHostInstanceId, startHostInstanceLease, stopHostInstanceLease } from './host-instance.js';
+import { CONTAINER_PIDS_LIMIT } from './config.js';
 import { log } from './log.js';
 import { allowSubprocess } from './test-hermeticity.js';
 import type { MemoryAdmissionResult } from './memory-admission.js';
@@ -515,6 +528,11 @@ async function waitForFinalize(sessionId: string): Promise<void> {
   // The claim release is a detached tail on the exit handler; let it settle.
   await new Promise((resolve) => setTimeout(resolve, 20));
 }
+
+afterAll(() => {
+  if (realHome === undefined) delete process.env.HOME;
+  else process.env.HOME = realHome;
+});
 
 describe('claim-first spawn', () => {
   beforeEach(async () => {
@@ -888,6 +906,42 @@ describe('claim-first spawn', () => {
     );
   });
 
+  it.each([
+    ['a 134 exit', 134, 'panic(main thread): abort() called\n', 'warn', 'Container exited non-zero', true],
+    ['a 134 exit with no stderr', 134, null, 'info', 'Container exited', true],
+    ['another non-zero exit', 1, 'error: boot failed\n', 'warn', 'Container exited non-zero', false],
+  ] as const)(
+    '%s is logged on its stream, with the pids limit named only for 134',
+    async (_name, code, stderr, level, message, labelled) => {
+      const sessionId = `sess-exit-${code}-${level}`;
+      vi.mocked(log.warn).mockClear();
+      vi.mocked(log.info).mockClear();
+      await seedSession(sessionId);
+      hooks.spawnHeld = true;
+      await wakeContainer(callerSnapshot(sessionId));
+      const child = hooks.heldChildren[0];
+      if (stderr) child.stderr.emit('data', Buffer.from(stderr));
+      child.emit('close', code);
+      await waitForFinalize(sessionId);
+
+      const exits = (['warn', 'info'] as const).flatMap((at) =>
+        vi
+          .mocked(log[at])
+          .mock.calls.filter(([text]) => String(text).startsWith('Container exited'))
+          .map(([text, context]) => ({ at, text, context })),
+      );
+      expect(exits).toEqual([{ at: level, text: message, context: expect.objectContaining({ code }) }]);
+      expect(exits[0].context).toEqual(
+        labelled
+          ? expect.objectContaining({
+              likelyCause: expect.stringContaining('pids limit'),
+              pidsLimit: CONTAINER_PIDS_LIMIT,
+            })
+          : expect.not.objectContaining({ likelyCause: expect.anything() }),
+      );
+    },
+  );
+
   it('a stale finish does not release a fresh claim', async () => {
     await seedSession('sess-stale');
     // Hold each runtime's release at its own incarnation, so the two land in an
@@ -1077,7 +1131,7 @@ describe('claim-first spawn', () => {
   // LAST runtime case in the file, deliberately: `stopAllContainers()` latches
   // `containerShutdownInProgress` for the life of the module, and nothing
   // resets it — every later wake would be refused before it reached a claim.
-  it('a shutdown-in-progress refusal releases the claim', async () => {
+  it('a shutdown-in-progress refusal releases the claim, and stops the grant writes the spawn still has queued', async () => {
     await seedSession('sess-shutdown');
     let release!: () => void;
     // Park inside the claim read, i.e. past `spawnReservedContainer`'s own
@@ -1088,7 +1142,9 @@ describe('claim-first spawn', () => {
 
     const wake = wakeContainer(callerSnapshot('sess-shutdown'));
     await untilEvent('pre-claim:sess-shutdown');
+    expect(hooks.assertNotCancelled).not.toThrow();
     await stopAllContainers(0);
+    expect(hooks.assertNotCancelled).toThrow('host shutdown is in progress');
     release();
 
     await expect(wake).resolves.toBe(false);

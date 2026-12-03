@@ -29,6 +29,17 @@ export function containerRunsAsHostUser(uid: number | undefined = process.getuid
   return uid != null && uid !== 0 && uid !== 1000;
 }
 
+/** The image's own user and group: the Dockerfile remaps `node` to these ids. */
+const IMAGE_USER_ID = 1001;
+
+/** Who a container's processes run as: the host user under `--user`, else the image's own user. */
+export function containerRuntimeUser(
+  uid: number | undefined = process.getuid?.(),
+  gid: number | undefined = process.getgid?.(),
+): { uid: number; gid: number } {
+  return containerRunsAsHostUser(uid) && gid != null ? { uid: uid!, gid } : { uid: IMAGE_USER_ID, gid: IMAGE_USER_ID };
+}
+
 /** Shared by the spawn plan and the capabilities snapshot, so the snapshot can't misdescribe the agent's env. */
 export function githubTokenDeliveredAsEnv(env: NodeJS.ProcessEnv = process.env, uid?: number): boolean {
   return githubTokenInEnv(env) || !containerRunsAsHostUser(uid);

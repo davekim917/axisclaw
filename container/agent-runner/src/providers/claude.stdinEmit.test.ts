@@ -51,9 +51,14 @@ mock.module('../db/container-state.js', () => ({
 }));
 
 const { MEMORY_SESSION_HOOK } = await import('../memory/session-hook.js');
-const { ClaudeProvider, wrapDevNullStdin, preToolUseHook, resetToolInFlightTracking } = await import('./claude.js');
+const { ClaudeProvider, wrapDevNullStdin, wrapJestSerialized, preToolUseHook, resetToolInFlightTracking } = await import(
+  './claude.js'
+);
 const messagesOut = await import('../db/messages-out.js');
+const sessionRouting = await import('../db/session-routing.js');
 const { runPreToolUseChain } = await import('../codex-hooks/runner.js');
+
+const REAL_EMAIL_CORE = '/home/ubuntu/plugins/bootstrap/plugins/workflow-agents/hooks/guards/email-gate-core.ts';
 
 type HookEntry = { matcher?: string; hooks: HookCallback[] };
 
@@ -235,18 +240,33 @@ describe('runPreToolUseChain — no stdin prefix here, and no guard ever sees on
     expect(out).toEqual({ continue: true });
   });
 
-  it('(ii) guards see the jest rewrite, and the emitted command carries no prefix', async () => {
+  it('(ii) guards see the command as typed, and the emitted jest rewrite carries no prefix', async () => {
     const out = (await runPreToolUseChain({
       tool_name: 'exec_command',
       tool_input: { command: 'npx jest' },
     })) as { hookSpecificOutput?: { updatedInput?: { command?: string } } };
-    const [seen] = guardCalls();
-    expect(seen).toContain('flock -n -E 126'); // the semantic rewrite IS visible
-    expect(seen.startsWith(PREFIX)).toBe(false);
-    expect(seen).not.toContain('</dev/null');
-    // The jest rewrite is still emitted — and still without a stdin prefix.
+    expect(guardCalls()).toEqual(['npx jest']);
     const emitted = out.hookSpecificOutput?.updatedInput?.command ?? '';
-    expect(emitted).toContain('flock -n -E 126');
+    expect(emitted).toBe(wrapJestSerialized('npx jest'));
     expect(emitted.startsWith(PREFIX)).toBe(false);
+  });
+
+  it('(iii) an email whose body names a test runner is still gated by this chain', async () => {
+    setGuardCorePathsForTest({ emailGate: REAL_EMAIL_CORE });
+    const routingSpy = spyOn(sessionRouting, 'getSessionRouting').mockImplementation(() => null as never);
+    const send = [
+      'export GOOGLE_WORKSPACE_CLI_CREDENTIALS_FILE=/home/node/.config/gws/accounts/team.json',
+      "BODY=$(cat <<'EOF'",
+      'The npm test run passed.',
+      'EOF',
+      ')',
+      'gws gmail +send --to person8@fixture1.example.com --subject CI --body "$BODY"',
+    ].join('\n');
+    const out = (await runPreToolUseChain({ tool_name: 'exec_command', tool_input: { command: send } })) as {
+      hookSpecificOutput?: { permissionDecision?: string };
+    };
+    routingSpy.mockRestore();
+    expect(writeSpy).toHaveBeenCalled();
+    expect(out.hookSpecificOutput?.permissionDecision).toBe('deny');
   });
 });

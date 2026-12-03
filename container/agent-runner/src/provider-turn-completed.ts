@@ -37,15 +37,16 @@ export async function confirmProviderTurn(
   messages: readonly MessageInRow[],
   opts: { providerName: string; onFallback: boolean },
   log: (message: string) => void,
-): Promise<void> {
+): Promise<boolean> {
   let fallbackProvider: string | undefined;
   try {
     fallbackProvider = getConfig().providerFallback?.provider;
   } catch {
-    return;
+    return false;
   }
-  if (!fallbackProvider) return;
+  if (!fallbackProvider) return false;
 
+  let handledReturnNotice = false;
   const back = opts.onFallback ? null : fallbackReturnIn(messages);
   if (back && back.provider.toLowerCase() === opts.providerName.toLowerCase()) {
     try {
@@ -61,12 +62,13 @@ export async function confirmProviderTurn(
           _system: { kind: 'provider_fallback_return', provider: back.provider, from: back.from },
         }),
       });
+      handledReturnNotice = true;
     } catch (err) {
       log(`Failed to post the provider-return note: ${err instanceof Error ? err.message : String(err)}`);
     }
   }
 
-  if (!unconfirmed) return;
+  if (!unconfirmed) return handledReturnNotice;
   try {
     await writeMessageOut({
       id: `provider-turn-completed-${randomUUID()}`,
@@ -81,4 +83,5 @@ export async function confirmProviderTurn(
   } catch (err) {
     log(`Failed to report a completed provider turn: ${err instanceof Error ? err.message : String(err)}`);
   }
+  return handledReturnNotice;
 }

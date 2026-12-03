@@ -14,7 +14,14 @@ What `ncl help` won't tell you:
   then `ncl groups restart`.
 - **On `ncl tasks create`, `--recurrence` alone sets a schedule** (the first
   run derives from it); add `--process-after` only for a one-shot.
-- **Author recurring monitors script-first.** A `wakeAgent:false` line declares
+- **A scheduled check of a project's data or systems is project work, not an
+  `ncl tasks` job.** Querying, comparing, posting a result: even one-off or
+  read-only, build it in that project's own infra. Following up on your own
+  work's state, such as the CI of a PR or a build you started, is what `wait`
+  is for; checking the data that work produces is not. If the
+  check is needed before the project's version exists, tell the operator and
+  let them decide; don't arm a host task.
+- A monitor script's `wakeAgent:false` line declares
   its observation (`empty`, `unreadable`, `blocked`, `unfinished` with `since`),
   printed with the `task-observation` skill's helper; only `empty` is a quiet
   success. Pass compact evidence when waking; never encode a failed observation

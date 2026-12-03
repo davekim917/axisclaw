@@ -14,7 +14,7 @@ import { clearStaleProcessingAcks } from '../db/container-state.js';
 import { getPendingMessages, type MessageInRow } from '../db/messages-in.js';
 import { activateGcpServiceAccount } from '../gcp-auth-setup.js';
 import { getWorkContinuation } from '../modules/mailbox/index.js';
-import { isAdmissibleTrigger, pollableRows } from '../pending-batch.js';
+import { isAdmissibleTrigger, isProviderFallbackReturnNotice, pollableRows } from '../pending-batch.js';
 import { snapshotWorktrees, type WorktreeBaseline } from '../worktree-in-flight.js';
 import { carryWokenTasks, gateBatchScripts } from './task-script.js';
 
@@ -22,6 +22,8 @@ import { carryWokenTasks, gateBatchScripts } from './task-script.js';
 export interface AfterGateScripts {
   /** Taken before the scripts, so their writes are never attributed to the agent. */
   worktreeBaseline: WorktreeBaseline | null;
+  /** Idle `provider_fallback_return` notices read on the gate's first poll, handed off so `firstPollDone` keeps them. */
+  carriedProviderReturnRows?: MessageInRow[];
 }
 
 export type EarlyGateResult = { exit: true } | { exit: false; afterScripts?: AfterGateScripts };
@@ -78,9 +80,13 @@ export async function runEarlyTaskGate(deps: EarlyGateDeps): Promise<EarlyGateRe
   const batch = pollableRows(getPendingMessages(true));
   if (!isGatedFireBatch(batch)) return { exit: false };
 
+  const providerReturnRows = batch.filter(isProviderFallbackReturnNotice);
   activateGcpServiceAccount(log);
   trustGatewayCaForChromium({ log });
-  const afterScripts = { worktreeBaseline: await (deps.snapshot ?? (() => snapshotWorktrees(undefined, { log })))() };
+  const afterScripts: AfterGateScripts = {
+    worktreeBaseline: await (deps.snapshot ?? (() => snapshotWorktrees(undefined, { log })))(),
+    ...(providerReturnRows.length > 0 ? { carriedProviderReturnRows: providerReturnRows } : {}),
+  };
   const { keep } = await withFailClosedCodexHome(() => gateBatchScripts(batch));
   carryWokenTasks(keep);
   if (keep.some(isAdmissibleTrigger)) return { exit: false, afterScripts };

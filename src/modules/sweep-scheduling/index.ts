@@ -1,11 +1,10 @@
 /**
- * Scheduled-task lifecycle and thread-close duties. Nothing here kills or
+ * Scheduled-task lifecycle duties. Nothing here kills or
  * wakes: every body runs inside the session the driver already opened and
  * never opens a second session on the same key.
  */
 import { isContainerRunning } from '../../container-runner.js';
-import { advanceThreadClosures } from '../../dashboard/thread-close.js';
-import { hasUnresolvedMoveIntent } from '../../dashboard/api/scheduled-shared.js';
+import { hasUnresolvedMoveIntent } from '../scheduling/scheduled-shared.js';
 import { isTaskThread, updateSession } from '../../db/sessions.js';
 import {
   SWEEP_DUTY_INVENTORY,
@@ -171,22 +170,6 @@ function registerSchedulingSweepDuties(): void {
         // boot by `drainClosedSessionPendingBacklog`.
         expireClosedSessionWork(mailbox!, session, 'spent-task-session-gc');
         log.info('Closed spent task session', { sessionId: session.id, threadId: session.thread_id });
-      }
-    },
-  });
-
-  registerSweepDuty({
-    name: id.T8,
-    phase: 'tick:post-session',
-    order: 20,
-    // Advance operator-confirmed thread closes. Nothing here can START a
-    // close; only an operator can.
-    run: async () => {
-      try {
-        // Awaited, or the duty reports success while the close is mid-flight.
-        await advanceThreadClosures();
-      } catch (err) {
-        log.warn('thread-close sweep step failed', { err });
       }
     },
   });

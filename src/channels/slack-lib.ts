@@ -4,6 +4,8 @@
  * Tokens travel only in the Authorization header and must never appear in messages or logs.
  */
 
+import { scrubErrorText } from '../secret-scrubber.js';
+
 /** The Web API base, ending in `/`. `SLACK_API_URL` is the override the Slack adapter itself reads. */
 export function slackApiUrl(): string {
   const configured = process.env.SLACK_API_URL;
@@ -57,6 +59,9 @@ async function send(
   body: string,
   step: string,
 ): Promise<Record<string, unknown>> {
+  if (!/^[\x21-\x7e]+$/.test(token)) {
+    throw new SlackApiError(step, `slack ${method} failed: the bot token is not one line of printable characters`);
+  }
   let res: Response;
   try {
     res = await fetch(`${slackApiUrl()}${method}`, {
@@ -69,7 +74,7 @@ async function send(
       signal: AbortSignal.timeout(30_000),
     });
   } catch (err) {
-    throw new SlackApiError(step, `slack ${method} failed: ${err instanceof Error ? err.message : String(err)}`);
+    throw new SlackApiError(step, `slack ${method} failed: ${scrubErrorText(err, token)}`);
   }
   let json: Record<string, unknown>;
   try {
@@ -78,7 +83,10 @@ async function send(
     throw new SlackApiError(step, `slack ${method} failed: HTTP ${res.status}, non-JSON body`);
   }
   if (json.ok !== true) {
-    throw new SlackApiError(step, `slack ${method} failed: ${String(json.error ?? `HTTP ${res.status}`)}`);
+    throw new SlackApiError(
+      step,
+      `slack ${method} failed: ${scrubErrorText(json.error ?? `HTTP ${res.status}`, token)}`,
+    );
   }
   return json;
 }

@@ -18,12 +18,12 @@ import {
   resolveWiringDefaults,
   validateEngageAgainstChannel,
 } from '../src/channels/channel-defaults.js';
-import { hasDeclaredChannelDefaults } from '../src/channels/channel-registry.js';
-import { DATA_DIR } from '../src/config.js';
+import { hasDeclaredChannelDefaults, inferPlatformIdIsGroup } from '../src/channels/channel-registry.js';
+import { DATA_DIR, GROUPS_DIR } from '../src/config.js';
+import { reconcileContainerConfigProvider } from '../src/container-config.js';
 import { initDb, getRawDb } from '../src/db/connection.js';
 import { runMigrations } from '../src/db/migrations/index.js';
 import { createAgentGroup, getAgentGroupByFolder } from '../src/db/agent-groups.js';
-import { ensureContainerConfig } from '../src/db/container-configs.js';
 import {
   createMessagingGroup,
   createMessagingGroupAgent,
@@ -53,8 +53,8 @@ interface RegisterArgs {
   assistantName: string;
   /** Session mode: 'shared' (one session per channel) or 'per-thread' */
   sessionMode: string;
-  /** Whether the messaging group is a multi-user chat (default: true) */
-  isGroup: boolean;
+  /** Explicit group/DM override; omitted = infer from the platform ID */
+  isGroup?: boolean;
   /** Explicit engage mode override; omitted = channel declaration / heuristic */
   engageMode?: 'pattern' | 'mention' | 'mention-sticky';
   /** Explicit unknown_sender_policy override; omitted = channel declaration / 'strict' */
@@ -74,7 +74,6 @@ function parseArgs(args: string[]): RegisterArgs {
     requiresTrigger: false,
     assistantName: 'Andy',
     sessionMode: 'per-thread',
-    isGroup: true,
   };
 
   for (let i = 0; i < args.length; i++) {
@@ -138,7 +137,6 @@ function generateId(prefix: string): string {
 }
 
 export async function run(args: string[]): Promise<void> {
-  const projectRoot = process.cwd();
   const parsed = parseArgs(args);
 
   if (!parsed.channel) {
@@ -180,18 +178,14 @@ export async function run(args: string[]): Promise<void> {
   log.info('Registering channel', { ...parsed });
 
   // Init v2 central DB
-  fs.mkdirSync(path.join(projectRoot, 'data'), { recursive: true });
+  fs.mkdirSync(DATA_DIR, { recursive: true });
   const dbPath = path.join(DATA_DIR, 'v2.db');
   await initDb(dbPath);
   const db = getRawDb();
   runMigrations(db);
 
-  // 1. Create or find agent group. The workspace is scaffolded at the first
-  // spawn (group-init), where the DB-resolved provider is known; here we only
-  // seed the config row — stamped with the instance default so a newly wired
-  // channel group is created on the operator's chosen provider (per-group
-  // `ncl groups config update --provider` still overrides). A reused group
-  // keeps its existing provider (INSERT OR IGNORE).
+  // 1. Create or find agent group, then atomically reconcile container.json and
+  // the container_configs provider projection under the group config lock.
   let agentGroup = await getAgentGroupByFolder(parsed.folder);
   if (!agentGroup) {
     const agId = generateId('ag');
@@ -205,25 +199,24 @@ export async function run(args: string[]): Promise<void> {
     agentGroup = (await getAgentGroupByFolder(parsed.folder))!;
     log.info('Created agent group', { id: agId, folder: parsed.folder });
   }
-  await ensureContainerConfig(agentGroup.id);
+  await reconcileContainerConfigProvider(agentGroup.id, agentGroup.folder);
 
   // 2. Create or find messaging group
   let messagingGroup = await getMessagingGroupByPlatform(parsed.channel, parsed.platformId);
   if (!messagingGroup) {
     const mgId = generateId('mg');
+    const isGroup = parsed.isGroup ?? inferPlatformIdIsGroup(parsed.channel, parsed.platformId) ?? true;
     // Policy: explicit flag → channel declaration → legacy 'strict' (stale
     // adapters without a declaration must keep pre-declaration behavior).
     const unknownSenderPolicy =
       parsed.unknownSenderPolicy ??
-      (hasDeclaredChannelDefaults(parsed.channel)
-        ? resolveUnknownSenderPolicy(parsed.channel, parsed.isGroup)
-        : 'strict');
+      (hasDeclaredChannelDefaults(parsed.channel) ? resolveUnknownSenderPolicy(parsed.channel, isGroup) : 'strict');
     await createMessagingGroup({
       id: mgId,
       channel_type: parsed.channel,
       platform_id: parsed.platformId,
       name: parsed.name,
-      is_group: parsed.isGroup ? 1 : 0,
+      is_group: isGroup ? 1 : 0,
       unknown_sender_policy: unknownSenderPolicy,
       created_at: new Date().toISOString(),
     });
@@ -299,7 +292,7 @@ export async function run(args: string[]): Promise<void> {
       null,
       parsed.sessionMode as 'shared' | 'per-thread' | 'agent-shared',
     );
-    writeSessionMessage(agentGroup.id, session.id, {
+    await writeSessionMessage(agentGroup.id, session.id, {
       id: generateId('onboard'),
       kind: 'task',
       timestamp: new Date().toISOString(),
@@ -329,7 +322,7 @@ export async function run(args: string[]): Promise<void> {
   // `groups/<folder>/CLAUDE.md`.
   let nameUpdated = false;
   if (parsed.assistantName !== 'Andy') {
-    const mdFile = path.join(projectRoot, 'groups', parsed.folder, 'CLAUDE.md');
+    const mdFile = path.join(GROUPS_DIR, parsed.folder, 'CLAUDE.md');
     if (fs.existsSync(mdFile)) {
       const before = fs.readFileSync(mdFile, 'utf-8');
       const after = before

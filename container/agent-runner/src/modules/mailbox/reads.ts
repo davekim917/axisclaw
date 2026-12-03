@@ -63,13 +63,24 @@ export interface DeliveredRow {
   status: string;
   platform_message_id: string | null;
   error: string | null;
+  /** Absent when the host predates gate receipts. */
+  gate_receipt?: string | null;
 }
 
 /** The host's delivery verdict for one outbound row, or undefined until it lands. */
 export function readDeliveredRow(messageOutId: string): DeliveredRow | undefined {
-  return getInboundDb()
-    .prepare('SELECT status, platform_message_id, error FROM delivered WHERE message_out_id = ?')
-    .get(messageOutId) as DeliveredRow | undefined;
+  // `*`, not a column list: a host that predates a column must read as that column absent, not as a failed query.
+  return getInboundDb().prepare('SELECT * FROM delivered WHERE message_out_id = ?').get(messageOutId) as
+    | DeliveredRow
+    | undefined;
+}
+
+/** The stored content of one outbound row, or undefined when there is none. */
+export function readOutboundContent(id: string): string | undefined {
+  const row = getOutboundDb().prepare('SELECT content FROM messages_out WHERE id = ?').get(id) as
+    | { content: string }
+    | undefined;
+  return row?.content;
 }
 
 /** Highest outbound seq written so far, 0 when none — a watermark for `hasChatOutboundAfter`. */
@@ -110,6 +121,33 @@ export function hasChatOutboundAfter(
     );
   } catch {
     return true;
+  }
+}
+
+/**
+ * Every wake written before `seq` and not yet run to an end, due or not: `wait` wakes and the host's recovery wakes.
+ * One claimed by the current batch is included. A wake written after it is for later work.
+ */
+export function unfinishedWakeIdsBefore(seq: number): string[] {
+  const inbound = openInboundDb();
+  try {
+    const ids = inbound
+      .prepare(
+        `SELECT id FROM messages_in WHERE status = 'pending' AND seq < ?
+           AND (id LIKE 'schedule-wake-%' OR id LIKE 'ceiling-respawn-%' OR id LIKE 'reap-respawn-%'
+             OR id LIKE 'host-restart-%' OR id LIKE 'provider-heal-%')`,
+      )
+      .all(seq) as Array<{ id: string }>;
+    const ended = new Set(
+      (
+        getOutboundDb()
+          .prepare("SELECT message_id FROM processing_ack WHERE status IN ('completed', 'failed', 'script-skip:error')")
+          .all() as Array<{ message_id: string }>
+      ).map(({ message_id }) => message_id),
+    );
+    return ids.map(({ id }) => id).filter((id) => !ended.has(id));
+  } finally {
+    inbound.close();
   }
 }
 

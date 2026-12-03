@@ -134,7 +134,7 @@ Create a new Discord application at [discord.com/developers/applications](https:
 
 The Discord adapter in trunk supports multiple bots in one host process via the env-var suffix convention (mirrors Slack). The host registers a new `channelType` value `discord-<env_suffix-lowercased-with-dashes>` on the next restart.
 
-> **Note on slash commands**: `/deploy`, `/update-container`, `/update-plugins` etc. stay bound to the primary `DISCORD_BOT_TOKEN` only. Sibling bots receive `@`-mentions but don't expose admin slash commands. This is intentional — admin surface lives on the primary identity.
+> **Note on slash commands**: `/update-container`, `/update-plugins` etc. stay bound to the primary `DISCORD_BOT_TOKEN` only. Sibling bots receive `@`-mentions but don't expose admin slash commands. This is intentional — admin surface lives on the primary identity.
 
 ### 3. Add the sibling's env vars
 
@@ -284,34 +284,18 @@ diff <(jq -S "$DEL" groups/${SOURCE_FOLDER}/container.json) \
 ```
 
 **Why `credentialFolder`**: container-runner's per-group credential lookups
-(LOOKER_*, DBT_*, GITHUB_TOKEN_*, RENDER_PG_*, GIT_AUTHOR_*, Claude OAuth,
+(LOOKER*\*, DBT*_, GITHUB*TOKEN*_, RENDER*PG*_, GIT*AUTHOR*_, Claude OAuth,
 Snowflake, etc.) key on `<BASE>_<FOLDER_UPPER>`. Without this field a
 sibling folder like `example-retail-codex` would look for
 `LOOKER_BASE_URL_EXAMPLE_RETAIL_CODEX`, which doesn't exist — leaving the
 codex sibling stripped of every per-group credential. `credentialFolder`
 redirects ONLY the credential lookups to the source folder; identity-bound
 paths (container name and group dir mount) stay on
-the sibling's own folder. The Codex auth dir lookup (~/.codex-<folder>/)
-also stays on the sibling's folder so per-sibling Codex accounts work
-correctly.
+the sibling's own folder.
 
-### 6. Per-group Codex account (optional — skip for shared account)
+### 6. Codex account (nothing to do)
 
-By default, every codex-provider container mounts the host's primary `~/.codex/` (single OpenAI/ChatGPT account shared across groups). To run this sibling on a **different OpenAI account** — e.g., a client-provided Codex account distinct from your personal one — create a scoped `~/.codex-<sibling-folder>/` dir on the host:
-
-```bash
-# Codex refuses to start if CODEX_HOME doesn't already exist, so create
-# the dir first. Then login launches a browser, you authenticate against
-# a SEPARATE OpenAI/ChatGPT account, and auth.json lands in the scoped
-# dir. Requires browser auth — run from a host terminal, not from inside
-# a container or Claude Code subshell.
-mkdir -p ~/.codex-${SIBLING_FOLDER}
-CODEX_HOME=~/.codex-${SIBLING_FOLDER} codex login
-```
-
-`container-runner.ts:resolveCodexAuthDir` resolves `~/.codex-${SIBLING_FOLDER}/auth.json` first; falls back to the global `~/.codex/` when the scoped dir is absent. No env var to set, no container.json field to flip — just create the dir.
-
-Mirrors the per-group OAuth pattern Claude already uses via scoped `CLAUDE_CODE_OAUTH_TOKEN_<FOLDER>` env vars (see `resolveAnthropicAuth`).
+Every Codex container runs on the fleet's container logins ([provider-fallback.md](../../../docs/provider-fallback.md#codex-container-logins)); there is no per-group Codex account to set up.
 
 ### 7. Insert the agent_groups row
 
@@ -463,8 +447,9 @@ This is unique to Discord because Discord's primary channelType is bare `discord
 
 > **Functional checks first — the parity audit (step 11) is structural and will
 > NOT catch the two runtime failures siblings can hit:**
+>
 > 1. **Double-prefixed `platform_id`** → delivery fails with `Invalid
->    Discord/Slack thread ID`. The register step prepends the channel_type even
+Discord/Slack thread ID`. The register step prepends the channel_type even
 >    when the adapter already base-prefixed the id. (Direct-inserting the
 >    messaging group avoids it; the `setup register` path does not.)
 > 2. **Auth not wired** → the agent replies with an auth/`Error:` message instead
@@ -511,7 +496,7 @@ Expected: a path under `/pnpm` or `/usr/local/bin`, followed by an
 `agent-browser` version. Failure means the sibling is not at capability parity;
 rebuild/fix the image or remove the custom `imageTag` before shipping.
 
-> **Note on rebuilds:** an agent-runner *source* change does **not** need
+> **Note on rebuilds:** an agent-runner _source_ change does **not** need
 > `./container/build.sh` — `container/agent-runner/src` is bind-mounted read-only
 > into the container, so a respawn (`ncl groups restart` or host restart) reloads
 > it. Only dep / Dockerfile changes need an image rebuild.
@@ -527,8 +512,9 @@ In a Slack channel where both bots have been invited, post a message:
 - `@<source> can you @<sibling-slack-name> help with this?` → both fire (each on its own real mention).
 
 If the sibling fires once but never picks up a follow-up `@`-mention from the source agent, check that:
+
 - The sibling bot user is invited to that Slack channel.
-- The source bot user is *also* invited (same channel).
+- The source bot user is _also_ invited (same channel).
 - Both apps subscribe to `message.channels` (per the add-slack skill).
 
 #### Discord path
@@ -540,6 +526,7 @@ In a Discord channel where both bots are in the guild, post a message:
 - `@<source-bot-name> can you @<sibling-bot-name> help with this?` → both fire (each on its own real mention).
 
 If the sibling responds but the back-and-forth handoff doesn't continue, check:
+
 - Both bots are in the guild (member list) with permission to read messages in the channel.
 - The bot was given `Message Content Intent` in the Discord developer portal.
 - `groups/${SIBLING_FOLDER}/AGENTS.md` was composed cleanly (no `agents-md-flatten: failed` markers). If it was, the sibling-handoff guidance may be truncated; redeploy and respawn the container.
@@ -641,6 +628,7 @@ Optionally, uninstall the sibling's bot app from the platform — `api.slack.com
 ### Credentials in the sibling's shell
 
 A sibling's shell inherits the credential its container runs on — `claude -p`, `codex exec` and `opencode run` all work headless in-session. The controls that bound credential reach are provider-agnostic:
+
 - Per-agent-group credential rings and OneCLI secret assignment — a sibling holds only its own group's credentials.
 - OneCLI injects the real value per request at the proxy boundary; the container-side value is frequently just the `placeholder` sentinel.
 - Host-side `scrubSecrets` on outbound delivery filters registered secret values out of chat replies.
@@ -696,6 +684,7 @@ Today `/clone-as-codex` hardcodes `provider: "codex"`. A generalized version wou
 ```
 
 Implementation when it's worth doing:
+
 - Parameterize the sibling folder suffix (default to `-<provider>`).
 - Parameterize `container.json` `provider` value.
 - Wrap the existing steps in a single skill that takes `(source, provider)`.

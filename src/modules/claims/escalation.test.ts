@@ -81,15 +81,13 @@ describe('shouldEscalate', () => {
   // status "done" — one naming the merge commit that closed it.
   /**
    * "Released" is how agents say they stepped OFF work, not that it is done.
-   * Both fixtures are real claims from 2026-08-13 that carried released_at and
-   * status:"released" over genuinely open work — one an open do-not-merge PR
-   * with 8 unresolved review threads. Filtering these was the bug: unowned
-   * open work is the exact state this badge exists to surface.
+   * Filtering these would be the bug: unowned open work is the exact state
+   * this badge exists to surface.
    */
   describe('a claim whose note contradicts its own released flag still escalates', () => {
     for (const note of [
-      'RELEASED, not done. Needs a QA re-verification run only.',
-      'RELEASED, HELD not done. PR #768 open with do-not-merge, 8 review threads.',
+      'RELEASED, not done. Needs a second proofread only.',
+      'RELEASED, HELD not done. PR #42 open with a hold, 3 comments left.',
       'Done with my part; the migration is NOT COMPLETE.',
     ]) {
       it(`escalates: ${note.slice(0, 34)}…`, () => {
@@ -139,7 +137,7 @@ describe('shouldEscalate', () => {
     });
 
     it('note opening with RELEASED', () => {
-      expect(shouldEscalate({ ...stale, note: 'RELEASED. PR #757 merged at 15:17:47Z' }, NOW)).toBe(false);
+      expect(shouldEscalate({ ...stale, note: 'RELEASED. PR #1234 merged at 10:00:00Z' }, NOW)).toBe(false);
     });
 
     it('the exact live shape that misfired — released_at + status + note together', () => {
@@ -148,7 +146,7 @@ describe('shouldEscalate', () => {
         released_at: '2026-08-11T15:21:00Z',
         ttl_hours: 0,
         status: 'done',
-        note: 'RELEASED. PR #757 merged by davekim917 at 15:17:47Z (squash, ab61511f).',
+        note: 'RELEASED. PR #1234 merged by example-bot at 10:00:00Z (squash, abc1234).',
       };
       expect(shouldEscalate(claim, Date.parse('2026-08-12T04:18:25Z'))).toBe(false);
     });
@@ -156,7 +154,7 @@ describe('shouldEscalate', () => {
     it('still escalates a live claim whose note merely mentions a release elsewhere', () => {
       // Only a note that OPENS with "released" counts — otherwise any claim
       // discussing a release would silence its own alarm.
-      const claim = { ...stale, note: 'blocked until the 172 migration is released to dev' };
+      const claim = { ...stale, note: 'blocked until the example migration is released to dev' };
       expect(shouldEscalate(claim, NOW)).toBe(true);
     });
 

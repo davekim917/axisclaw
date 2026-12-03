@@ -13,7 +13,7 @@ The skill is **additive**: it ships its proxy logic and tests in this folder, co
 
 ## How it works
 
-- `src/native-credential-proxy.ts` exports `nativeCredentialEnvArgs()`. It reads `ANTHROPIC_API_KEY` / `ANTHROPIC_AUTH_TOKEN` / `CLAUDE_CODE_OAUTH_TOKEN` (and optional `ANTHROPIC_BASE_URL`) from `.env` via core's `readEnvFile`, and returns the Docker `-e VAR=value` arguments.
+- `src/native-credential-proxy.ts` exports `nativeCredentialEnvArgs()`. It reads `ANTHROPIC_API_KEY` / `ANTHROPIC_AUTH_TOKEN` / `CLAUDE_CODE_OAUTH_TOKEN` from `.env` via core's `readEnvFile`, and returns the Docker `-e VAR=value` arguments.
 - All gating lives inside that function: it returns an empty array unless `NANOCLAW_NATIVE_CREDENTIALS=true`. So the reach-in in core is a single unconditional `args.push(...nativeCredentialEnvArgs())`.
 - The seam is `buildContainerArgs` in `src/container-runner.ts`, right after the `TZ` env line — the same place container env vars are assembled, just before the OneCLI gateway is applied. With the flag on, the direct credential env vars take precedence in the container; with it off, nothing changes.
 
@@ -79,8 +79,6 @@ Append to `.env.example`:
 # One of the following is required when the flag is true:
 # ANTHROPIC_API_KEY=
 # CLAUDE_CODE_OAUTH_TOKEN=
-# Optional custom endpoint:
-# ANTHROPIC_BASE_URL=https://api.anthropic.com
 ```
 
 ### Validate
@@ -120,10 +118,6 @@ Tell the user to get an API key from https://console.anthropic.com/settings/keys
 grep -q '^NANOCLAW_NATIVE_CREDENTIALS=' .env && sed -i.bak 's/^NANOCLAW_NATIVE_CREDENTIALS=.*/NANOCLAW_NATIVE_CREDENTIALS=true/' .env && rm -f .env.bak || echo 'NANOCLAW_NATIVE_CREDENTIALS=true' >> .env
 echo 'ANTHROPIC_API_KEY=<key>' >> .env
 ```
-
-### Optional custom endpoint
-
-For a custom API endpoint, add `ANTHROPIC_BASE_URL=<url>` to `.env` (it is forwarded into the container when present; defaults to `https://api.anthropic.com`).
 
 ## Phase 4: Restart and verify
 

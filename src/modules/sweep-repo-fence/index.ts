@@ -42,6 +42,20 @@ function registerSweepRepoFenceDuties(): void {
   });
 
   registerSweepDuty({
+    name: id.FORK15,
+    phase: 'tick:housekeeping',
+    order: 13,
+    run: async () => {
+      try {
+        const { sweepHostApprovals } = await import('../approvals/primitive.js');
+        await sweepHostApprovals();
+      } catch (err) {
+        log.error('Host approval expiry sweep failed', { err });
+      }
+    },
+  });
+
+  registerSweepDuty({
     name: id.FORK8,
     phase: 'tick:housekeeping',
     order: 12,

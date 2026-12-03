@@ -23,7 +23,6 @@ const ORIGINAL_ENV = {
   FAKE_CODEX_STATE: process.env.FAKE_CODEX_STATE,
   FAKE_CODEX_LOG: process.env.FAKE_CODEX_LOG,
   FAKE_CODEX_FAILURE_MODE: process.env.FAKE_CODEX_FAILURE_MODE,
-  CODEX_PRIMARY_HOST_HOME: process.env.CODEX_PRIMARY_HOST_HOME,
   CODEX_FALLBACK_HOMES: process.env.CODEX_FALLBACK_HOMES,
 };
 
@@ -90,6 +89,11 @@ const lines = readline.createInterface({ input: process.stdin });
 lines.on('line', (line) => {
   const request = JSON.parse(line);
   log({ method: request.method, params: request.params });
+  // A resume without a pinned speed tier reads the configured tier first; an unset tier resumes at null.
+  if (request.method === 'config/read') {
+    send({ id: request.id, result: { config: {} } });
+    return;
+  }
   if (request.method === 'initialize') {
     send({ id: request.id, result: { userAgent: 'fake-codex' } });
     return;
@@ -266,16 +270,13 @@ lines.on('line', (line) => {
   }
 });
 
-it('runs a third no-fallback attempt after control-plane recovery and same-thread primary-auth refresh', async () => {
+it('runs a second no-fallback attempt after control-plane recovery on the same thread', async () => {
   const binDir = path.join(tmpDir, 'bin');
   const codexHome = path.join(tmpDir, 'codex-home');
-  const hostCodexHome = path.join(tmpDir, 'host-codex-home');
   const statePath = path.join(tmpDir, 'spawn-count');
   const logPath = path.join(tmpDir, 'requests.jsonl');
   fs.mkdirSync(binDir, { recursive: true });
   fs.mkdirSync(codexHome, { recursive: true });
-  fs.mkdirSync(hostCodexHome, { recursive: true });
-  fs.writeFileSync(path.join(hostCodexHome, 'auth.json'), '{"access_token":"fresh"}');
 
   fs.writeFileSync(
     path.join(binDir, 'codex'),
@@ -295,6 +296,11 @@ const lines = readline.createInterface({ input: process.stdin });
 lines.on('line', (line) => {
   const request = JSON.parse(line);
   log({ method: request.method, params: request.params });
+  // A resume without a pinned speed tier reads the configured tier first; an unset tier resumes at null.
+  if (request.method === 'config/read') {
+    send({ id: request.id, result: { config: {} } });
+    return;
+  }
   if (request.method === 'initialize') {
     send({ id: request.id, result: { userAgent: 'fake-codex' } });
     return;
@@ -368,12 +374,10 @@ lines.on('line', (line) => {
             },
           },
         });
-      } else if (instance === 2) {
-        send({ method: 'thread/status/changed', params: { threadId: 'thread-1', status: { type: 'systemError' } } });
       } else {
         send({
           method: 'item/agentMessage/delta',
-          params: { threadId: 'thread-1', turnId, delta: 'third-attempt result' },
+          params: { threadId: 'thread-1', turnId, delta: 'second-attempt result' },
         });
         send({
           method: 'turn/completed',
@@ -398,7 +402,6 @@ lines.on('line', (line) => {
   process.env.PATH = `${binDir}:${process.env.PATH ?? ''}`;
   process.env.FAKE_CODEX_SYSTEM_HOOKS = SYSTEM_HOOKS;
   process.env.CODEX_HOME = codexHome;
-  process.env.CODEX_PRIMARY_HOST_HOME = hostCodexHome;
   delete process.env.CODEX_FALLBACK_HOMES;
   process.env.FAKE_CODEX_STATE = statePath;
   process.env.FAKE_CODEX_LOG = logPath;
@@ -419,10 +422,9 @@ lines.on('line', (line) => {
     if (event.type === 'result') query.end();
   }
 
-  expect(fs.readFileSync(statePath, 'utf8')).toBe('3');
-  expect(events.find((event) => event.type === 'result')).toMatchObject({ text: 'third-attempt result' });
+  expect(fs.readFileSync(statePath, 'utf8')).toBe('2');
+  expect(events.find((event) => event.type === 'result')).toMatchObject({ text: 'second-attempt result' });
   expect(events.some((event) => event.type === 'error')).toBe(false);
-  expect(fs.readFileSync(path.join(codexHome, 'auth.json'), 'utf8')).toBe('{"access_token":"fresh"}');
 
   const starts = fs
     .readFileSync(logPath, 'utf8')
@@ -430,12 +432,9 @@ lines.on('line', (line) => {
     .split('\n')
     .map((line) => JSON.parse(line) as { method: string; params?: { input?: Array<{ text?: string }> } })
     .filter((request) => request.method === 'turn/start');
-  expect(starts).toHaveLength(3);
+  expect(starts).toHaveLength(2);
   expect(starts[0]?.params?.input?.[0]?.text).toBe('perform the original task once');
   expect(starts[1]?.params?.input?.[0]?.text).toContain(
-    'Continue the same user request from the persisted thread state',
-  );
-  expect(starts[2]?.params?.input?.[0]?.text).toContain(
     'Continue the same user request from the persisted thread state',
   );
   expect(
@@ -537,6 +536,11 @@ const lines = readline.createInterface({ input: process.stdin });
 lines.on('line', (line) => {
   const request = JSON.parse(line);
   log({ method: request.method, params: request.params });
+  // A resume without a pinned speed tier reads the configured tier first; an unset tier resumes at null.
+  if (request.method === 'config/read') {
+    send({ id: request.id, result: { config: {} } });
+    return;
+  }
   if (request.method === 'initialize') {
     send({ id: request.id, result: { userAgent: 'fake-codex' } });
     return;
@@ -795,6 +799,11 @@ const lines = readline.createInterface({ input: process.stdin });
 lines.on('line', (line) => {
   const request = JSON.parse(line);
   log({ method: request.method, params: request.params });
+  // A resume without a pinned speed tier reads the configured tier first; an unset tier resumes at null.
+  if (request.method === 'config/read') {
+    send({ id: request.id, result: { config: {} } });
+    return;
+  }
   if (request.method === 'initialize') {
     send({ id: request.id, result: { userAgent: 'fake-codex' } });
     return;

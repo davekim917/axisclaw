@@ -41,14 +41,13 @@ afterEach(() => {
 
 describe('the production modules barrel registers the scheduling duty source', () => {
   it('the production modules barrel registers the scheduling duty source', async () => {
-    // T8, S5, S18 and S19 are registered duties after importing the real
+    // S5, S18 and S19 are registered duties after importing the real
     // barrel (`src/modules/index.js`) — NOT `./index.js`, which every other
     // case in this directory already proves registers in isolation.
     await import('../index.js');
     const { _listSweepRegistrationsForTesting, SWEEP_DUTY_INVENTORY } = await import('../../host-sweep.js');
 
     const names = new Set(_listSweepRegistrationsForTesting().duties.map((d) => d.name));
-    expect(names.has(SWEEP_DUTY_INVENTORY.T8)).toBe(true);
     expect(names.has(SWEEP_DUTY_INVENTORY.S5)).toBe(true);
     expect(names.has(SWEEP_DUTY_INVENTORY.S18)).toBe(true);
     expect(names.has(SWEEP_DUTY_INVENTORY.S19)).toBe(true);

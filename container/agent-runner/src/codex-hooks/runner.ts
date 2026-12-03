@@ -10,12 +10,12 @@ import {
   createBlockGitCloneHook,
   createEmailGateHook,
 } from '../providers/claude.js';
+import { approvedRunHint } from '../approved-run-hint.js';
 import { guardCorePaths } from '../guard-core-paths.js';
+import { shellQuote } from '../shell-quote.js';
 import { createManagedGitMaintenanceHook } from '../managed-git-guard.js';
 import { hookFailureDenyReason } from './hook-failure.js';
-
-/** Normalized to `Bash` because the shared hooks match on `tool_name === 'Bash'`. */
-const CODEX_SHELL_ALIASES = new Set(['exec_command', 'local_shell_call', 'shell']);
+import { CODEX_SHELL_ALIASES } from './tool-names.js';
 
 export interface CodexHookInput {
   tool_name?: string;
@@ -31,20 +31,26 @@ export interface CodexHookInput {
   [key: string]: unknown;
 }
 
-const ARGV_SHELLS = new Set(['bash', 'sh', 'zsh', 'dash', 'ksh', 'fish']);
+/** The guard core's reader for a command given as argv: the plugin's codex-guard reads the same call with it. */
+export type ArgvReader = (command: unknown) => string;
 
 /**
- * The command line an argv runs. `[shell, -lc, script]` is how a harness wraps a command line, so it is the script;
- * any other argv is shell-quoted, since a bare join loses its word boundaries.
+ * The command line an argv runs. Read by the guard core when one loaded, so this chain and the plugin's codex-guard
+ * see one text for one tool call (and the email gate's shared card matches field for field). Without a core every
+ * Bash call is denied anyway, so the words are only quoted, not unwrapped.
  */
-function argvCommandLine(argv: unknown[]): string {
-  const words = argv.map(String);
-  const shell = (words[0] ?? '').split('/').pop() ?? '';
-  if (words.length === 3 && ARGV_SHELLS.has(shell) && /^-[A-Za-z]*c[A-Za-z]*$/.test(words[1])) return words[2];
-  return words.map((w) => (/^[\w@%+=:,./-]+$/.test(w) ? w : `'${w.replace(/'/g, `'\\''`)}'`)).join(' ');
+function argvCommandLine(argv: unknown[], readArgv: ArgvReader | undefined): string {
+  if (readArgv) {
+    try {
+      return readArgv(argv);
+    } catch {
+      // The core refuses argv it cannot read; quoting below keeps the command non-empty, so the guards still judge it.
+    }
+  }
+  return argv.map((w) => (/^[\w@%+=:,./-]+$/.test(String(w)) ? String(w) : shellQuote(String(w)))).join(' ');
 }
 
-export function normalizeCodexHookInput(input: CodexHookInput): CodexHookInput {
+export function normalizeCodexHookInput(input: CodexHookInput, readArgv?: ArgvReader): CodexHookInput {
   if (!input || typeof input !== 'object') return input;
   const out: CodexHookInput = { ...input };
 
@@ -54,10 +60,10 @@ export function normalizeCodexHookInput(input: CodexHookInput): CodexHookInput {
 
   if (out.tool_input && typeof out.tool_input === 'object') {
     const ti = { ...out.tool_input } as Record<string, unknown>;
-    if (Array.isArray(ti.command)) ti.command = argvCommandLine(ti.command);
+    if (Array.isArray(ti.command)) ti.command = argvCommandLine(ti.command, readArgv);
     if (!ti.command) {
       if (typeof ti.cmd === 'string') ti.command = ti.cmd;
-      else if (Array.isArray(ti.cmd)) ti.command = argvCommandLine(ti.cmd);
+      else if (Array.isArray(ti.cmd)) ti.command = argvCommandLine(ti.cmd, readArgv);
     }
     out.tool_input = ti;
   }
@@ -88,6 +94,8 @@ type GuardCore = {
     toolUseId?: string,
   ) => 'approved' | 'denied' | 'timeout';
   IS_NANOCLAW: boolean;
+  /** Optional: a core that predates it leaves argv quoted, not unwrapped. */
+  commandLineOf?: ArgvReader;
 };
 
 type GuardCoreLoad = { ok: true; core: GuardCore } | { ok: false; reason: string };
@@ -119,6 +127,14 @@ async function loadGuardCore(): Promise<GuardCoreLoad> {
     return { ok: false, reason };
   }
   return { ok: true, core: mod as unknown as GuardCore };
+}
+
+/** Loads the core only for a call that sent argv, so a call with a command string never touches it here. */
+async function argvReaderFor(input: CodexHookInput): Promise<ArgvReader | undefined> {
+  const ti = input?.tool_input;
+  if (!ti || typeof ti !== 'object' || (!Array.isArray(ti.command) && !Array.isArray(ti.cmd))) return undefined;
+  const loaded = await loadGuardCore();
+  return loaded.ok && typeof loaded.core.commandLineOf === 'function' ? loaded.core.commandLineOf : undefined;
 }
 
 /** Every verdict, including the post-approval re-checks, is shape-checked: an unknown action denies. */
@@ -317,7 +333,7 @@ function denyInheritedSpawn(toolName: string, input: unknown): ReturnType<typeof
 
 /** Stops at the first block or deny, carrying `updatedInput` forward across hooks. */
 export async function runPreToolUseChain(input: CodexHookInput): Promise<unknown> {
-  const normalized = normalizeCodexHookInput(input);
+  const normalized = normalizeCodexHookInput(input, await argvReaderFor(input));
 
   // Non-Bash tools also pass through here so the in-flight tracker stays current.
   const first = await preToolUseHook(
@@ -340,9 +356,9 @@ export async function runPreToolUseChain(input: CodexHookInput): Promise<unknown
     return first ?? { continue: true };
   }
 
-  // Rewrite first, so every guardrail after it evaluates the same command text.
+  // Every guard judges the command Codex sent, as the plugin's codex-guard does; the rewrite runs last and only wraps
+  // the command in a lock, so what runs is what was judged.
   const chain: HookCallback[] = [
-    createBashCommandRewriteHook(),
     createManagedGitMaintenanceHook(),
     createSelfApprovalBlockHook(),
     createBlockSnowflakeConnectorHook(),
@@ -350,6 +366,7 @@ export async function runPreToolUseChain(input: CodexHookInput): Promise<unknown
     // The only caller that arms the shared approval claim: the plugin adapter gates the same tool call.
     createEmailGateHook({ sharedApprovalClaim: true }),
   ];
+  const rewrite = createBashCommandRewriteHook();
   let currentInput: CodexHookInput = normalized;
   let mergedUpdatedInput: Record<string, unknown> | undefined;
 
@@ -389,20 +406,34 @@ export async function runPreToolUseChain(input: CodexHookInput): Promise<unknown
     }
   }
 
-  // Runs on the rewritten command, after the chain.
   const guardCommand = (currentInput.tool_input as { command?: string } | undefined)?.command ?? '';
   // Keyed on the raw string tool_use_id exactly as codex-guard.ts keys it: any divergence means two cards.
   const toolUseId = typeof normalized.tool_use_id === 'string' ? normalized.tool_use_id : undefined;
   const guardDeny = await runDestructiveGuard(guardCommand, toolUseId);
   if (guardDeny) return guardDeny;
 
+  const rewritten = (await rewrite(
+    currentInput as Parameters<HookCallback>[0],
+    {} as Parameters<HookCallback>[1],
+    {} as Parameters<HookCallback>[2],
+  )) as { hookSpecificOutput?: { updatedInput?: Record<string, unknown> } } | undefined;
+  if (rewritten?.hookSpecificOutput?.updatedInput) {
+    mergedUpdatedInput = {
+      ...(mergedUpdatedInput ?? currentInput.tool_input),
+      ...rewritten.hookSpecificOutput.updatedInput,
+    };
+  }
+
   // No `exec </dev/null` stdin prefix here: nothing shows Codex needs it, and whether Codex honours
   // `updatedInput` on every Bash call is unverified. The Claude side applies it at its own emit point.
 
+  // Codex 0.170 applies updatedInput only beside permissionDecision "allow"; alone it fails the hook and runs the
+  // original command.
   if (mergedUpdatedInput) {
     return {
       hookSpecificOutput: {
         hookEventName: 'PreToolUse',
+        permissionDecision: 'allow',
         updatedInput: mergedUpdatedInput,
       },
     };
@@ -411,7 +442,7 @@ export async function runPreToolUseChain(input: CodexHookInput): Promise<unknown
 }
 
 async function runPostToolUseChain(input: CodexHookInput): Promise<unknown> {
-  const normalized = normalizeCodexHookInput(input);
+  const normalized = normalizeCodexHookInput(input, await argvReaderFor(input));
 
   await postToolUseHook(
     normalized as Parameters<HookCallback>[0],
@@ -419,7 +450,8 @@ async function runPostToolUseChain(input: CodexHookInput): Promise<unknown> {
     {} as Parameters<HookCallback>[2],
   );
 
-  return { continue: true };
+  const hint = approvedRunHint(normalized.tool_output);
+  return hint ? { hookSpecificOutput: { hookEventName: 'PostToolUse', additionalContext: hint } } : { continue: true };
 }
 
 export async function runHookForCodex(eventName: HookEvent, input: CodexHookInput): Promise<unknown> {

@@ -19,7 +19,7 @@ import type { NanoclawMailboxSession } from '../modules/mailbox/index.js';
 // The row shape is the mailbox module's. Optional fields postdate the original table, so rows from older containers
 // lack them and every read goes through `??`.
 
-export interface StoredUsageDailyRow {
+interface StoredUsageDailyRow {
   date: string;
   agent_group_id: string;
   provider: string;
@@ -66,7 +66,10 @@ function isCostApplicable(provider: string): boolean {
   return !PROVIDERS_WITHOUT_COST.has(provider);
 }
 
-/** The one way a stored usage_daily row reaches a reader. */
+/**
+ * The one way a stored usage_daily row reaches a reader. Exported for host jobs outside this repo that import this
+ * module and present the rows they read themselves.
+ */
 export function presentUsageDailyRow(row: StoredUsageDailyRow): UsageDailyRow {
   const base = { ...row, cost_applicable: isCostApplicable(row.provider) };
   if (!isUntrustedUsageDay(row.provider, row.date)) return { ...base, untrusted: null };

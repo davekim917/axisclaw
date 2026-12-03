@@ -64,7 +64,7 @@ export interface AgentProvider {
    * When `rotated`, `slot` is the now-active env var name, `position` its 1-based ring place (primary is 1) and
    * `ringSize` the ring length; the poll-loop tells the replayed turn it runs on a different credential.
    */
-  rotateApiKey?(): { rotated: boolean; slot?: string; position?: number; ringSize?: number };
+  rotateApiKey?(failure?: unknown): { rotated: boolean; slot?: string; position?: number; ringSize?: number };
 
   /**
    * The active credential slot, when `err` says its whole account is spent until a window resets (not a
@@ -88,8 +88,8 @@ export interface AgentProvider {
   resetRotationCycle?(): void;
 
   /**
-   * Restore the credential slot a previous container of this session persisted. Reads session state, so call it
-   * only after the mailbox has started, never from the constructor or `query()`.
+   * Choose the starting credential slot from what earlier containers of this session recorded. Reads session state,
+   * so call it only after the mailbox has started, never from the constructor or `query()`.
    */
   restorePersistedCredentialSlot?(): void;
 
@@ -201,9 +201,12 @@ export interface QueryInput {
    */
   ultracode?: boolean;
 
-  /** Codex fast service tier; other providers ignore it. Effective: one-turn override → sticky → false. */
-  fast?: boolean;
+  speedTier?: CodexSpeedTier;
 }
+
+export class ProviderRequestRejectedError extends Error {}
+
+export type CodexSpeedTier = 'standard' | 'fast' | 'ultrafast';
 
 export type McpServerConfig = StdioMcpServerConfig | HttpMcpServerConfig | SseMcpServerConfig;
 
@@ -409,7 +412,7 @@ export type ProviderEvent =
    * The Codex account at `home` (a CODEX_HOME inside the container) is at its quota and the provider is moving to
    * the next one. Reported to the host so new containers start past it.
    */
-  | { type: 'codex_account_exhausted'; home: string; resetAt?: string | null }
+  | { type: 'codex_account_exhausted'; home: string; resetAt?: string | null; loginId?: string | null }
   /**
    * The Claude OAuth slot named `slot` (its container env name) hit an account-wide limit until `resetAt`.
    * `fingerprint` (sha256 hex of the token) is what the host marks: the slot name can name a different token by

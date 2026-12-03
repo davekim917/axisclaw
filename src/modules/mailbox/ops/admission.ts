@@ -29,6 +29,25 @@ export interface DueAdmissionRow {
 export function deferForFreshContextRetry(db: Database.Database, messageId: string, backoffSec: number): void {
   const processAfter = new Date(Date.now() + backoffSec * 1000).toISOString();
   db.transaction(() => {
+    // An idle provider-return notice is a host lifecycle signal, never a failing turn: keep it immediately eligible
+    // for the next primary container rather than hiding it behind retry backoff or exhausting tries.
+    const isProviderReturn =
+      db
+        .prepare(
+          `SELECT 1 FROM messages_in
+            WHERE id = ?
+              AND kind = 'system'
+              AND json_valid(content)
+              AND json_extract(content, '$.subtype') IS 'provider_fallback_return'
+            LIMIT 1`,
+        )
+        .get(messageId) !== undefined;
+    if (isProviderReturn) {
+      db.prepare(
+        "UPDATE messages_in SET status = 'pending', process_after = NULL WHERE id = ? AND status IN ('pending', 'processing')",
+      ).run(messageId);
+      return;
+    }
     const recallId = `recall-${messageId}`;
     const hasRecall =
       db.prepare("SELECT 1 FROM messages_in WHERE id = ? AND kind = 'system' LIMIT 1").get(recallId) !== undefined;
@@ -241,39 +260,6 @@ function convertWakePair(db: Database.Database, messageId: string): boolean {
     }
     return moved;
   })();
-}
-
-/**
- * Proves a run-now admission landed before a fire is reported; anything less
- * turns a failed request into a silent later run.
- */
-export function taskPairIsAdmitted(db: Database.Database, taskId: string): boolean {
-  return (
-    db
-      .prepare(
-        `SELECT 1
-           FROM messages_in AS task
-           JOIN messages_in AS recall
-             ON recall.id = 'recall-' || task.id
-            AND recall.seq = task.seq - 2
-            AND recall.kind = 'system'
-            AND recall.trigger = 0
-          WHERE task.id = ?
-            AND task.kind = 'task'
-            AND task.status = 'pending'
-            AND task.trigger = 1`,
-      )
-      .get(taskId) !== undefined
-  );
-}
-
-/** Run-now's undo: the row stayed inert, so no early fire results. */
-export function restoreInertTaskSchedule(db: Database.Database, taskId: string, processAfter: string | null): void {
-  db.prepare(
-    `UPDATE messages_in
-        SET process_after = ?
-      WHERE id = ? AND kind = 'task' AND status = 'pending' AND trigger = 0`,
-  ).run(processAfter, taskId);
 }
 
 export interface PendingUpgradeRow extends DueAdmissionRow {

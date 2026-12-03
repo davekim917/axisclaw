@@ -35,7 +35,7 @@ for f in .env .env.example; do
 done
 ```
 
-> Leave `ANTHROPIC_API_KEY` / `CLAUDE_CODE_OAUTH_TOKEN` / `ANTHROPIC_BASE_URL` in place if OneCLI or another tool still uses them; delete them from `.env` only if you no longer want `.env`-based credentials at all.
+> Leave `ANTHROPIC_API_KEY` / `CLAUDE_CODE_OAUTH_TOKEN` in place if OneCLI or another tool still uses them; delete them from `.env` only if you no longer want `.env`-based credentials at all.
 
 ## 4. Rebuild and restart
 

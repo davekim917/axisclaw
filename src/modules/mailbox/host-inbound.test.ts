@@ -377,11 +377,11 @@ describe('a journal planted at the container-writable path is never applied — 
 
     const seen = readSessionInbound(
       { agentGroupId: fixture.agentGroupId, sessionId: fixture.sessionId, dataDir: fixture.dataDir },
-      (mailbox) => mailbox.inboundHasMessage('forged-wake'),
+      (mailbox) => mailbox.listInboundTail(10),
       { busyTimeoutMs: 5000, recoverJournal: true },
     );
 
-    expect(seen).toBe(false);
+    expect(seen?.some((row) => row.content.includes('forged'))).toBe(false);
     expect(rowIds(hostInboundDbPathFor(fixture.sess), 'messages_in')).toEqual(['m-real']);
   });
 

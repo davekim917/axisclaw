@@ -3,8 +3,10 @@
 Every group gets one more small-print line under replies that used a data source:
 
 ```
-Data read (recorded) · Looker: sales/orders (3 queries) · Snowflake: ANALYTICS.FCT_ORDERS (1 query) · Postgres: app_dev.public.orders (2 queries) · Sheets: Summary!A2:B9 (2 reads) · last call Nov 3, 2026, 9:02 AM EST
+Sources (recorded) · Looker · sales.orders · 3 queries + Snowflake · ANALYTICS.FCT_ORDERS · 1 query + Postgres · app_dev.public.orders · 2 queries + Sheets · Summary · 2 reads · 9:02am ET
 ```
+
+On Slack and Discord the whole line is italic and each Looker and Sheets name is a link.
 
 It is on by default. A group opts out with `sourcesFooter: false` in `container.json`
 (`ncl groups config update --id <id> --sources-footer off`, then a restart); `--sources-footer on` erases the key.
@@ -19,7 +21,8 @@ is the Node recorder. `psql --version` takes 39 ms through the shim off and 60 m
 binary.
 
 The line lists the data the agent read while working on the reply, dead ends and cross-checks included. It is not a
-claim about which of those the final numbers rest on, which is why it says "Data read" rather than "Sources".
+claim about which of those the final numbers rest on, and it is never a complete list: "recorded" in the label says
+both.
 
 The line is built only from calls the container recorded. The agent cannot add a source it did not call, and it
 cannot drop one that a recorder saw.
@@ -77,7 +80,7 @@ cannot drop one that a recorder saw.
 
 | System    | Counted                                                                                                                                                                        | Not counted                                                                                                                                                                                                                                                                                                                                                |
 | --------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Looker    | `query`, `run_look`, `run_dashboard` that returned without error                                                                                                               | `query_sql` (returns SQL, not rows), metadata tools, failures                                                                                                                                                                                                                                                                                              |
+| Looker    | `query`, `run_look`, `run_dashboard` that returned without error                                                                                                               | `query_sql` (returns SQL, not rows), metadata tools, a `query` on Looker's own usage logs (the `system__activity` model, `i__looker` on older instances), failures                                                                                                                                                                                         |
 | Snowflake | Every `SELECT`/`WITH` statement that returned and reads data, not only catalog views, named by the tables it reads where those can be read                                     | DDL, DML, `SHOW`, `describe()`, a single-relation lookup of one `INFORMATION_SCHEMA`/`SNOWFLAKE.ACCOUNT_USAGE` view, session commands, failures                                                                                                                                                                                                            |
 | Postgres  | A `psql` call that exits 0 and runs a `SELECT`/`WITH`/`TABLE` reading a relation, or a `COPY ... TO`/`\copy ... to`, named as `<database>.<schema>.<table>` from `-c` commands | writes (including a data-modifying CTE, a CTE followed by `UPDATE`/`DELETE`, and `SELECT ... INTO`), DDL, `COPY ... FROM` and its inline data, session and meta-commands, a `SELECT` of no stored relation (`select 1`, a function, `VALUES`), reads of `information_schema`/`pg_catalog` alone, `-l`, failures, a call that can only reach a local server |
 | Sheets    | `gws sheets +read`, `spreadsheets values get/batchGet`, exit 0                                                                                                                 | writes, `--dry-run`, failures                                                                                                                                                                                                                                                                                                                              |
@@ -123,7 +126,20 @@ made one shows less than it read. This is why the line says "recorded" and never
 
 The result cache is not visible to any recorder, so the line never says "live". It shows the time of the last call.
 
+Looker's usage logs are dropped in the runner, where catalog-only Snowflake reads are: the runner is the one place that
+sees each call, so a call it drops is neither counted nor named. The host gets only a system's total and its objects,
+and dropping the object there would leave the call in the count. A `run_look` or `run_dashboard` of a System Activity
+Look still counts, since its id does not say which model it reads.
+
 ## Shape of the line
+
+The label reads "Source (recorded)" when the line names at most one thing in one system, "Sources (recorded)"
+otherwise. Each system lists its name, its objects and its count, separated by `·`; several systems are joined by
+`+`. The last call is shown in the group's timezone, short (`11:57am ET`), with the date only when it is not the day
+the line was built in that zone (`Nov 12, 11:57am ET`, and the year when that differs too). A zone with no short
+generic name keeps its specific one (`UTC`, `GMT+5:30`). Slack italicises the line with `_`, unless a name holds an underscore at a word edge (`db_`), which Slack cannot
+escape and would end the italic early: that line goes out upright; Discord with `*`, since
+its `_` italic ends at the first bare `_`, which a link's URL may hold.
 
 Each spreadsheet appears once, linked, named by the tabs it read (`Plan, Summary +7 tabs`), not by every range.
 
@@ -131,7 +147,7 @@ A Looker Explore links to the exact query that ran, not to the Explore. The runn
 on its Explore object, one object per distinct query (keys sorted, so the same query run twice is one), and the host
 rebuilds Looker's expanded Explore URL from them (`?fields=…&f[view.field]=…&pivots=…&sorts=…&limit=…&query_timezone=…&dynamic_fields=…`),
 with no Looker API call and nothing written to Looker. One query on an Explore: the Explore's name links to it. Several:
-`sales/orders (q1, q2)`, each numbered link its own query. A query links to the Explore instead, marked `Explore only`,
+`sales.orders (q1, q2)`, each numbered link its own query. A query links to the Explore instead, marked `Explore only`,
 when its definition fails validation (a field or sort that is not a LookML name, a non-text filter value), when it
 asks for more rows than an Explore shows (`limit` above 5,000, or `-1`), when it carries an argument no documented URL parameter holds (`filter_expression`, Looker's custom filter, is one: a link
 that dropped it would show different rows), or when its URL does not fit the line. An Explore object without a query

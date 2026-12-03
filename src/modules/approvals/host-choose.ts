@@ -16,7 +16,7 @@ import {
   type ChoiceOutcome,
 } from './choices.js';
 import { ONECLI_ACTION } from './onecli-approvals.js';
-import { answerRefusal, onlyNamed } from './response-handler.js';
+import { answerRefusal } from './response-handler.js';
 
 /**
  * `ncl approvals choose`: the owner answers a choice card from the host. It resolves exactly as the owner's own click
@@ -111,8 +111,7 @@ async function tellOwnerOfHostAnswer(
 
 /**
  * The owner's id as a click on this card would carry it: the card's own channel form of an owner identity (a
- * same-workspace Slack sibling counts, as it does for a click). On a card that names approvers, only an owner form
- * the card lists.
+ * same-workspace Slack sibling counts, as it does for a click), whoever the card names.
  */
 async function ownerOnCard(approval: PendingApproval): Promise<{ userId: string } | { error: string }> {
   const channelType = approval.channel_type;
@@ -121,12 +120,10 @@ async function ownerOnCard(approval: PendingApproval): Promise<{ userId: string 
   for (const { user_id } of await getOwners()) {
     for (const id of equivalentSlackUserIds(user_id)) if (id.startsWith(`${channelType}:`)) forms.add(id);
   }
-  const approvers = choiceApprovers(approval);
-  const candidates = [...forms].filter((id) => choiceClickAllowed(approval, id));
+  const listed = choiceApprovers(approval) ? [...forms].filter((id) => choiceClickAllowed(approval, id)) : [];
+  const candidates = listed.length > 0 ? listed : [...forms];
   if (candidates.length === 0) {
-    return approvers === undefined
-      ? { error: `The owner has no identity on this card's channel (${channelType}), so cannot answer it.` }
-      : { error: `The owner is not among this card's approvers. ${await onlyNamed(approvers)}` };
+    return { error: `The owner has no identity on this card's channel (${channelType}), so cannot answer it.` };
   }
   if (candidates.length > 1) {
     return {

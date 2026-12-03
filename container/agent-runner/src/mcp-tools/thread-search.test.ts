@@ -17,10 +17,20 @@
  */
 import { describe, it, expect, beforeEach, afterEach, afterAll } from 'bun:test';
 import { Database } from 'bun:sqlite';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 
 import { initTestSessionDb, closeSessionDb } from '../modules/mailbox/testing.js';
 import { getInboundDb } from '../mailbox/sqlite/connection.js';
-import { searchThreadsTool, resolveThreadLinkTool, readThreadTool, _setArchiveDbForTest } from './thread-search.js';
+import {
+  searchThreadsTool,
+  resolveThreadLinkTool,
+  readThreadTool,
+  _setArchiveDbForTest,
+  _setArchivePathForTest,
+  openArchiveDb,
+} from './thread-search.js';
 
 function seedSessionRouting(): void {
   const db = getInboundDb();
@@ -461,5 +471,274 @@ describe('thread-search workgroup-pooled tests', () => {
     expect(text).toContain('bot-alpha');
     expect(text).toContain('bot-beta');
     expect(text).toContain('alice');
+  });
+  it('reads a sibling-pooled thread once per message and pages past the limit', async () => {
+    const copies = ['slack-acme', 'slack-acme-codex', 'slack-acme-opencode'];
+    for (let m = 1; m <= 5; m++) {
+      for (const [c, channelType] of copies.entries()) {
+        insertMsg(sharedDb, {
+          id: `msg-page-${m}:ag-page-${c}`,
+          agent_group_id: `ag-page-${c}`,
+          channel_type: channelType,
+          platform_id: 'slack:C950',
+          thread_id: 'slack:C950:t1',
+          role: 'user',
+          sender_id: `${channelType}:U777`,
+          sender_name: 'dana',
+          text: `budget note ${m}`,
+          sent_at: `2024-02-01T09:0${m}:00Z`,
+        });
+      }
+    }
+    insertMsg(sharedDb, {
+      id: 'msg-page-echo:ag-page-0',
+      agent_group_id: 'ag-page-0',
+      channel_type: 'slack-acme',
+      platform_id: 'slack:C950',
+      thread_id: 'slack:C950:t1',
+      role: 'user',
+      sender_id: 'slack-acme:U888',
+      sender_name: 'gale',
+      text: 'budget note 5',
+      sent_at: '2024-02-01T09:05:00Z',
+    });
+    const read = async (extra: Record<string, unknown>) =>
+      getText(
+        await readThreadTool.handler({
+          channel_type: 'slack-acme',
+          platform_id: 'slack:C950',
+          thread_id: 'slack:C950:t1',
+          ...extra,
+        }),
+      );
+
+    const whole = await read({});
+    expect(whole.split('\n')[0]).toBe('Thread transcript from slack-acme:slack:C950 thread=slack:C950:t1 (6 message(s)):');
+    expect(whole.match(/budget note 3/g)).toHaveLength(1);
+    expect(whole).toContain('gale: budget note 5');
+
+    const first = await read({ limit: 2 });
+    const firstHeader = first.split('\n')[0];
+    expect(firstHeader).toContain('INCOMPLETE — messages 1-2 of 6, oldest first, 2024-02-01T09:01:00Z to 2024-02-01T09:02:00Z.');
+    expect(firstHeader).toContain('4 later message(s) not shown. Call again with the same arguments and offset=2 for the next page, or offset=4 for the newest 2.');
+    expect(first).toContain('budget note 2');
+    expect(first).not.toContain('budget note 3');
+
+    const last = await read({ limit: 2, offset: 4 });
+    expect(last.split('\n')[0]).toContain('INCOMPLETE — messages 5-6 of 6');
+    expect(last.split('\n')[0]).toContain('4 earlier message(s) not shown');
+    expect(last.split('\n')[0]).not.toContain('later');
+    expect(last).toContain('budget note 5');
+  });
+
+  it('says so when the requested limit is above the maximum and the thread is longer', async () => {
+    const insertMany = sharedDb.transaction(() => {
+      for (let m = 0; m < 501; m++) {
+        insertMsg(sharedDb, {
+          id: `msg-cap-${m}`,
+          agent_group_id: 'ag-self',
+          channel_type: 'slack',
+          platform_id: 'slack:C951',
+          thread_id: 'slack:C951:t1',
+          role: 'user',
+          sender_name: 'erin',
+          text: `line ${m}`,
+          sent_at: new Date(Date.UTC(2024, 1, 2, 0, 0, m)).toISOString(),
+        });
+      }
+    });
+    insertMany();
+
+    const text = getText(
+      await readThreadTool.handler({ channel_type: 'slack', platform_id: 'slack:C951', thread_id: 'slack:C951:t1', limit: 5000 }),
+    );
+    const header = text.split('\n')[0];
+    const fractional = getText(
+      await readThreadTool.handler({ channel_type: 'slack', platform_id: 'slack:C951', thread_id: 'slack:C951:t1', limit: 500.5 }),
+    );
+    expect(fractional.split('\n')[0]).toContain('limit 500.5 is above the maximum of 500; used 500.');
+    expect(header).toContain('INCOMPLETE — messages 1-500 of 501');
+    expect(header).toContain('offset=500 for the next page');
+    expect(header).toContain('limit 5000 is above the maximum of 500; used 500.');
+  });
+
+  it('resolve_thread_link reports a partial thread on its first line', async () => {
+    for (let m = 1; m <= 3; m++) {
+      insertMsg(sharedDb, {
+        id: `msg-link-${m}`,
+        agent_group_id: 'ag-self',
+        channel_type: 'slack',
+        platform_id: 'slack:C952',
+        thread_id: 'slack:C952:1700002000.000000',
+        role: 'user',
+        sender_name: 'finn',
+        text: `link message ${m}`,
+        sent_at: `2024-02-03T10:0${m}:00Z`,
+        channel_name: 'ops',
+      });
+    }
+    const url = 'https://workspace.slack.com/archives/C952/p1700002000000000?thread_ts=1700002000.000000';
+
+    const text = getText(await resolveThreadLinkTool.handler({ url, limit: 1, offset: 1 }));
+    expect(text.split('\n')[0]).toBe(
+      'Thread transcript from #ops: INCOMPLETE — messages 2-2 of 3, oldest first, 2024-02-03T10:02:00Z to 2024-02-03T10:02:00Z. ' +
+        '1 earlier message(s) not shown (offset=0 reads from the start). ' +
+        '1 later message(s) not shown. Call again with the same arguments and offset=2 for the next page.',
+    );
+    expect(text).toContain('link message 2');
+    expect(text).not.toContain('link message 3');
+  });
+  it("names the thread it picked as the channel's most recent, so the next page reads that thread", async () => {
+    for (let m = 1; m <= 2; m++) {
+      insertMsg(sharedDb, {
+        id: `msg-pin-${m}`,
+        agent_group_id: 'ag-self',
+        channel_type: 'slack',
+        platform_id: 'slack:C953',
+        thread_id: 'slack:C953:t-newest',
+        role: 'user',
+        sender_name: 'hana',
+        text: `pinned ${m}`,
+        sent_at: `2024-02-04T10:0${m}:00Z`,
+      });
+    }
+
+    const text = getText(await readThreadTool.handler({ channel_type: 'slack', platform_id: 'slack:C953', limit: 1 }));
+    expect(text.split('\n')[0]).toContain(
+      'Call read_thread with channel_type="slack", platform_id="slack:C953", thread_id="slack:C953:t-newest", limit=1 and offset=1 for the next page.',
+    );
+  });
+});
+
+describe('reading the archive while the host appends to it', () => {
+  it('waits for a writer holding the lock instead of failing the read', async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'thread-search-busy-'));
+    const file = path.join(dir, 'archive.db');
+    try {
+      const seed = new Database(file);
+      seed.exec(ARCHIVE_SCHEMA_SQL);
+      insertMsg(seed, {
+        id: 'm1',
+        agent_group_id: 'ag-busy',
+        channel_type: 'slack',
+        platform_id: 'slack:C001',
+        thread_id: 't1',
+        role: 'user',
+        sender_name: 'Example User',
+        text: 'before the append',
+        sent_at: '2026-01-01T00:00:00Z',
+      });
+      seed.close();
+
+      const writer = Bun.spawn(
+        [
+          process.execPath,
+          '-e',
+          `const { Database } = require('bun:sqlite');
+           const db = new Database(process.argv[1]);
+           db.exec('BEGIN EXCLUSIVE');
+           db.exec("UPDATE messages_archive SET text = 'after the append' WHERE id = 'm1'");
+           console.log('locked');
+           Bun.sleepSync(400);
+           db.exec('COMMIT');`,
+          file,
+        ],
+        { stdout: 'pipe', stderr: 'inherit', env: { PATH: process.env.PATH ?? '' } },
+      );
+      const reader = writer.stdout.getReader();
+      const first = await reader.read();
+      expect(new TextDecoder().decode(first.value)).toContain('locked');
+
+      const db = openArchiveDb(file);
+      try {
+        const row = db.prepare("SELECT text FROM messages_archive WHERE id = 'm1'").get() as { text: string };
+        expect(row.text).toBe('after the append');
+      } finally {
+        db.close();
+      }
+      expect(await writer.exited).toBe(0);
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe('the group projection the host refreshes under a running session', () => {
+  let dir: string;
+
+  beforeEach(() => {
+    initTestSessionDb();
+    seedSessionRouting();
+    dir = fs.mkdtempSync(path.join(os.tmpdir(), 'thread-search-projection-'));
+    _setArchiveDbForTest(null);
+  });
+
+  afterEach(() => {
+    closeSessionDb();
+    _setArchivePathForTest(null);
+    _setArchiveDbForTest(sharedDb);
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+
+  function projection(file: string, rows: Array<{ id: string; text: string }>): string {
+    const db = new Database(file);
+    db.exec(ARCHIVE_SCHEMA_SQL);
+    for (const row of rows) {
+      insertMsg(db, {
+        id: row.id,
+        agent_group_id: 'ag-self',
+        channel_type: 'slack',
+        platform_id: 'slack:C001',
+        thread_id: `slack:C001:${row.id}`,
+        role: 'user',
+        sender_name: 'Example User',
+        text: row.text,
+        sent_at: '2026-01-01T00:00:00Z',
+      });
+    }
+    db.close();
+    return file;
+  }
+
+  it('searches the rebuilt file once the host renames it over the path', async () => {
+    const live = projection(path.join(dir, 'archive.db'), [{ id: 'm1', text: 'harbour inventory' }]);
+    _setArchivePathForTest(live);
+    expect(getText(await searchThreadsTool.handler({ query: 'harbour' }))).toMatch(/Found 1 thread/);
+
+    fs.renameSync(projection(path.join(dir, 'archive.db.build-1'), [{ id: 'm2', text: 'lighthouse ledger' }]), live);
+
+    expect(getText(await searchThreadsTool.handler({ query: 'lighthouse' }))).toMatch(/Found 1 thread/);
+  });
+
+  it("fails a search through the session's link while a killed writer's journal is unreplayed", async () => {
+    fs.mkdirSync(path.join(dir, 'group'));
+    const file = projection(
+      path.join(dir, 'group', 'archive.db'),
+      Array.from({ length: 400 }, (_, i) => ({ id: `m${i}`, text: `original harbour note ${'x'.repeat(400)}` })),
+    );
+    const writer = Bun.spawnSync(
+      [
+        process.execPath,
+        '-e',
+        `const { Database } = require('bun:sqlite');
+         const db = new Database(process.argv[1]);
+         db.run('PRAGMA cache_size = 2');
+         db.run('BEGIN');
+         db.run("UPDATE messages_archive SET text = 'uncommitted harbour note'");
+         process.kill(process.pid, 'SIGKILL');`,
+        file,
+      ],
+      { env: { PATH: process.env.PATH ?? '' } },
+    );
+    expect(writer.signalCode).toBe('SIGKILL');
+    expect(fs.existsSync(`${file}-journal`)).toBe(true);
+    const link = path.join(dir, 'session-archive.db');
+    fs.symlinkSync(file, link);
+    _setArchivePathForTest(link);
+
+    const result = await searchThreadsTool.handler({ query: 'harbour' });
+
+    expect(result.isError).toBe(true);
+    expect(getText(result)).not.toContain('Found');
   });
 });

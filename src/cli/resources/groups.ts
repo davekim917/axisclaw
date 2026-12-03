@@ -51,7 +51,12 @@ import { getDb, hasTable } from '../../db/connection.js';
 import { insertOrAdopt } from '../../db/insert-or-adopt.js';
 import { getSession } from '../../db/sessions.js';
 import { writeSessionMessage } from '../../session-manager.js';
-import { ensureContainerConfig, getContainerConfig, resolveProviderName } from '../../db/container-configs.js';
+import {
+  ensureContainerConfig,
+  getContainerConfig,
+  normalizeStampedProvider,
+  resolveProviderName,
+} from '../../db/container-configs.js';
 import { PROVIDER_SPEED_TIERS } from '../../container-config.js';
 import { getDenialFor } from '../../db/denied-models.js';
 import { auditTaskPins, formatStrandedPins, formatLateStrandedPins } from '../../modules/scheduling/pin-audit.js';
@@ -73,6 +78,7 @@ import {
 } from '../../modules/approvals/approvals-channel.js';
 import type { AgentGroup, ContainerConfigRow } from '../../types.js';
 import { registerResource } from '../crud.js';
+import { vocabFor } from '../../flag-parser.js';
 
 async function requireConfiguredGroup(id: string): Promise<AgentGroup> {
   const group = await getAgentGroup(id);
@@ -368,11 +374,17 @@ registerResource({
         // config + folder in `createAgentFromTemplate`; this covers the bare
         // path. Mirrors what `setup/register.ts` does after creating an agent
         // group via the setup flow.
-        initGroupFilesystem(group);
+        const defaultProvider = normalizeStampedProvider();
+        initGroupFilesystem(group, defaultProvider ? { provider: defaultProvider } : undefined);
         // `initGroupFilesystem` does not insert the config row (its create-agent caller runs before the agent_groups
-        // insert, where the FK would fail), so stamp it here; otherwise the timezone write below updates zero rows.
-        await ensureContainerConfig(id);
-        if (timezone) await writeContainerConfigScalars(id, folder, { timezone });
+        // insert, where the FK would fail), so stamp it here; otherwise the scalar write below updates zero rows.
+        await ensureContainerConfig(id, defaultProvider);
+        if (defaultProvider || timezone) {
+          await writeContainerConfigScalars(id, folder, {
+            ...(defaultProvider ? { provider: defaultProvider } : {}),
+            ...(timezone ? { timezone } : {}),
+          });
+        }
         return await getAgentGroupByFolder(folder);
       },
     },
@@ -617,12 +629,15 @@ registerResource({
     },
     'config update': {
       access: 'approval',
+      // The owner's call alone: a provider can bring a credential into the group's containers (agy's login).
+      hostOnlyArgs: ['provider'],
       description:
         'Update container config fields. Changes are saved but do NOT take effect until you run `ncl groups restart`. ' +
         'Use --id <group-id> and scalar flags, or resource flags: --memory-request-mb, --memory-limit-mb, ' +
         '--memory-swap-limit-mb, --cpus, --cpu-shares, --pids-limit. ' +
         '--speed sets the provider speed tier (claude: standard|fast, the SDK fast serving tier; other providers accept only "", which clears). Takes effect at the next restart. ' +
         '--timezone takes an IANA id like "Europe/Lisbon" ("" clears back to the install default). Tasks created or edited afterwards use the new zone; an already-armed occurrence keeps its absolute fire time and the series moves onto the new grid at its next re-arm. The container clock follows after a restart. ' +
+        '--provider is host-only: a container request naming it is refused, approval or not. ' +
         '--provider REFUSES the switch when any armed scheduled-task pin would be invalid under the new provider (model/effort vocabularies do not nest: claude has ultracode, codex has ultra, opencode has neither and no xhigh). ' +
         'Task pins are never rewritten for you and there is no --force: clear the refusal with `ncl tasks repin --target-provider <new>`, which validates against the provider you are moving TO and therefore works before the switch. ' +
         "--status-subtext on|off controls the small model/effort/context line under this group's own replies (on everywhere by default; turn it off for a group whose conversations include people outside the fleet). It is written to container.json only and takes effect at the next restart. " +
@@ -725,9 +740,15 @@ registerResource({
         // The host cannot tell whether a model is reachable, but it can enforce the operator's deny list, against the
         // new provider when it changes in the same call.
         if (updates.model !== undefined && updates.model !== null) {
-          const effectiveProvider = updates.provider ?? row.provider;
-          if (!effectiveProvider) {
-            throw new Error('Cannot validate --model without a provider set on the group');
+          updates.model = updates.model.trim();
+          // container.json, which the spawn reads, decides the provider when the call does not change it.
+          const effectiveProvider =
+            updates.provider !== undefined
+              ? resolveProviderName(null, updates.provider)
+              : await resolveGroupProvider(id);
+          const vocab = vocabFor(effectiveProvider);
+          if (!vocab.isValidModel(vocab.resolveModel(updates.model))) {
+            throw new Error(`unknown model: ${updates.model}${vocab.modelHint}`);
           }
           const denied = await getDenialFor(effectiveProvider, updates.model);
           if (denied) {
@@ -1133,13 +1154,14 @@ registerResource({
       },
     },
     'parity-check': {
-      access: 'approval',
+      access: 'open',
+      hostOnly: true,
       description:
-        'Diff a sibling group against its source group on the capability-parity invariant. ' +
+        'Diff a sibling group against its source group on the capability-parity invariant. OPERATOR-ONLY. ' +
         'Use --source <source-folder> --sibling <sibling-folder>. Reads container.json from disk for non-DB fields ' +
         'and compares OneCLI secrets, tools, MCP servers and opt-outs as applied: each group’s workgroup row plus its ' +
         'own declarations. Reports drift, does NOT auto-fix.',
-      handler: async (args, ctx) => {
+      handler: async (args) => {
         const sourceFolder = (args.source ?? args['source-folder']) as string | undefined;
         const siblingFolder = (args.sibling ?? args['sibling-folder']) as string | undefined;
         if (!sourceFolder || !siblingFolder) {
@@ -1148,18 +1170,6 @@ registerResource({
         // Caller-controlled folder names: reject traversal and reserved names before any filesystem path is built.
         assertValidGroupFolder(sourceFolder);
         assertValidGroupFolder(siblingFolder);
-        // Agent callers may only diff folders of their own agent group, or another group's container.json leaks.
-        if (ctx.caller === 'agent') {
-          const srcGroup = await getAgentGroupByFolder(sourceFolder);
-          const sibGroup = await getAgentGroupByFolder(siblingFolder);
-          const callerId = ctx.agentGroupId;
-          if (!srcGroup || srcGroup.id !== callerId || !sibGroup || sibGroup.id !== callerId) {
-            throw new Error(
-              `parity-check from cli_scope='group' is restricted to the caller's own agent_group (${callerId}); ` +
-                `requested source=${sourceFolder} sibling=${siblingFolder} resolved to different groups`,
-            );
-          }
-        }
         const readJson = (folder: string): Record<string, unknown> => {
           const p = path.join(GROUPS_DIR, folder, 'container.json');
           if (!fs.existsSync(p)) throw new Error(`container.json missing for ${folder}`);

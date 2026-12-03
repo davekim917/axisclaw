@@ -25,7 +25,7 @@ describe('dispatch_support_issue tool', () => {
       linearTeam: 'EXAMPLE',
       subject: 'help',
       sender: 'person8@fixture1.example.com',
-      date: 'Fri, 17 Jul 2026 16:40:55 -0400',
+      date: 'Mon, 05 Jan 2026 09:00:00 -0500',
       bodyText: 'something is broken',
       lastMessageId: '<person18@fixture1.example.com>',
     });
@@ -37,7 +37,7 @@ describe('dispatch_support_issue tool', () => {
     expect(c.action).toBe('dispatch_support_issue');
     expect(c.gmailThreadId).toBe('gt-1');
     expect(c.linearIssue).toBe('EXAMPLE-9');
-    expect(c.date).toBe('Fri, 17 Jul 2026 16:40:55 -0400');
+    expect(c.date).toBe('Mon, 05 Jan 2026 09:00:00 -0500');
     expect(c.lastMessageId).toBe('<person18@fixture1.example.com>');
   });
 

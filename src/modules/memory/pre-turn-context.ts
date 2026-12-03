@@ -99,6 +99,7 @@ export interface PreTurnContextInput {
    * awaits (it runs between a write guard and its insert).
    */
   servicesCentral: SessionServicesCentral;
+  slackSafetyMessagingGroupId?: string | null;
 }
 
 export interface ContextNotice {
@@ -162,16 +163,37 @@ const PREFERENCES_DIR = 'preferences/';
 const NON_COMMUNICATION_LINE =
   /\b(?:approv\w*|sign(?:s|ed)?[- ]?off|go-ahead|permission\w*|authori[sz]\w*|prod(?:uction)?|deploy\w*|merg(?:e|es|ed|ing)|gated?|gates|needs? (?:a |an |my |his |her |their |an explicit |explicit )?(?:yes|ok|okay|go))\b/i;
 
+// The same words in their everyday sense, taken out of a line before it is tested. Anything not recognised here stays
+// withheld, so each pattern needs the surrounding words that only the everyday sense has.
+const PERSON_TALK =
+  '(?:messages?|reply|replies|responses?|updates?|answers?|questions?|notes?|posts?|summary|summaries|reminders?|notifications?|pings?|nudges?|follow-ups?)';
+const ORDINARY_USES: readonly RegExp[] = [
+  // "prod" as a verb with a person as its object, never the environment ("ship to prod me first").
+  /(?:(?:^[\s>*\-\d.)]*|[.;!?]\s+)[Pp]rod|\b(?:(?:[Dd]o|[Dd]oes|must|should|may|can|could|will|would) not|[Dd]o(?:es)?n['’]?t|[Nn]ever|[Pp]lease|[Aa]lways|[Gg]ently|[Pp]olitely|can|could|may|might|should|must|will|would|[Ff]eel free to|(?:needs?|wants?|have|has|likes?|ok|okay|fine|remember|[Tt]ry) to)\s+(?:(?:nudge|ping|poke|push|chase|nag|remind|bug|press)\s+or\s+)?prod)\s+(?:me|him|them|her(?=\s*(?:[.,;!?]|$)|\s+(?:if|when|with|about|for|to|again|unless|until|before|after|by|on|at|more|twice)\b))(?=\s|$|[.,;:!?)"'”’]+(?:\s|$))/g,
+  new RegExp(
+    `\\b(?:[Dd]o not|[Dd]on['’]?t|[Nn]ever) prod [A-Z][a-z]+ (?:with|for) (?:(?:a|an|any|more|quick|constant) ){0,2}${PERSON_TALK}\\b`,
+    'g',
+  ),
+  // The whole line: whatever else it says must not slip through with it.
+  /^[\s>*\-\d.)]*(?:you|agents|anyone|everyone) (?:always )?(?:have|has) permission to be (?:blunt|direct|brief|terse|honest|frank|critical|informal|casual|funny)(?: with (?:me|us|him|them))?[.!]?\s*$/gi,
+];
+
+function gatesSomething(line: string): boolean {
+  return NON_COMMUNICATION_LINE.test(ORDINARY_USES.reduce((rest, use) => rest.replace(use, ' '), line));
+}
+
 /** A preference file's body without the lines that gate or authorize something. */
 function communicationLinesOf(body: string): { body: string; withheld: number } {
   let withheld = 0;
   const kept = body.split('\n').filter((line) => {
-    if (!NON_COMMUNICATION_LINE.test(line)) return true;
+    if (!gatesSomething(line)) return true;
     withheld += 1;
     return false;
   });
   return { body: kept.join('\n'), withheld };
 }
+
+const FRONTMATTER_KEY = /^[A-Za-z_][\w.-]*:/;
 
 export interface PreferenceFrontmatter {
   ids: string[];
@@ -179,33 +201,48 @@ export interface PreferenceFrontmatter {
 }
 
 /**
- * Optional leading frontmatter declaring platform sender ids:
+ * A preference file's sender ids, from one column-0 `ids: [...]` line among
+ * any other keys of a leading frontmatter block:
  *
  *   ---
- *   ids: [U0TEST111AAA, U0TEST222BBB]
+ *   type: preference
+ *   ids: [U0TEST111AAA, discord:U0TEST222BBB]
  *   ---
  *
- * Deliberately not YAML: exactly that shape, else `ids` is empty and `body` is
- * the unchanged content. Never throws.
+ * Deliberately not YAML, and entries are literal (no quote handling): ids
+ * decide whose file an agent trusts, so a block counts only when it opens with
+ * a key and holds nothing a frontmatter reader wouldn't take as one.
+ * Anything else gives empty `ids` and the unchanged content; on a match the
+ * whole block is stripped. Never throws.
  */
 export function parsePreferenceFrontmatter(content: string): PreferenceFrontmatter {
-  const OPEN = '---\n';
-  if (!content.startsWith(OPEN)) return { ids: [], body: content };
-  const idsLineEnd = content.indexOf('\n', OPEN.length);
-  if (idsLineEnd === -1) return { ids: [], body: content };
-  const idsLine = content.slice(OPEN.length, idsLineEnd);
-  const idsMatch = idsLine.match(/^ids:\s*\[([^\]]*)\]\s*$/);
-  if (!idsMatch) return { ids: [], body: content };
-  const afterIdsLine = idsLineEnd + 1;
-  const CLOSE = '---\n';
-  if (content.slice(afterIdsLine, afterIdsLine + CLOSE.length) !== CLOSE) {
-    return { ids: [], body: content };
+  const none = { ids: [], body: content };
+  if (!content.startsWith('---\n')) return none;
+  const lines = content.split('\n');
+  const close = lines.indexOf('---', 1);
+  if (close === -1) return none;
+  const block = lines.slice(1, close);
+  let sawKey = false;
+  for (const line of block) {
+    if (FRONTMATTER_KEY.test(line)) sawKey = true;
+    else if (!sawKey || (line.trim().length > 0 && !/^\s+\S/.test(line))) return none;
   }
+  const idsLines = block.filter((line) => line.startsWith('ids:'));
+  if (idsLines.length !== 1) return none;
+  const idsMatch = idsLines[0]!.match(/^ids:\s*\[([^\]]*)\]\s*$/);
+  if (!idsMatch) return none;
   const ids = idsMatch[1]!
     .split(',')
     .map((entry) => entry.trim())
     .filter((entry) => entry.length > 0);
-  return { ids, body: content.slice(afterIdsLine + CLOSE.length) };
+  return { ids, body: lines.slice(close + 1).join('\n') };
+}
+
+/** A cut read without its partial last line, so a fence the cut and its marker form never closes a block. */
+function completeLinesOf(read: { content: string; truncated: boolean }): string {
+  if (!read.truncated) return read.content;
+  const text = read.content.slice(0, -TRUNCATED_MARKDOWN_FILE.length);
+  return text.slice(0, text.lastIndexOf('\n') + 1);
 }
 
 function extractSenderName(normalizedContent: string): string | null {
@@ -986,13 +1023,15 @@ function readMemoryEvidence(
     const preferenceStems = listDirectMarkdownStems(root, PREFERENCES_DIR, notices);
     // Each file is read AT MOST ONCE per turn, which also keeps a read failure
     // from silently succeeding on a second attempt and hiding its notice.
-    const preferenceFileReads = new Map<string, { content: string } | { error: unknown }>();
-    const readPreferenceFile = (relative: string): { content: string } | { error: unknown } => {
+    type PreferenceRead = { content: string; truncated: boolean } | { error: unknown };
+    const preferenceFileReads = new Map<string, PreferenceRead>();
+    const readPreferenceFile = (relative: string): PreferenceRead => {
       const cached = preferenceFileReads.get(relative);
       if (cached) return cached;
-      let result: { content: string } | { error: unknown };
+      let result: PreferenceRead;
       try {
-        result = { content: readBoundedFile(path.join(root, relative), canonicalRoot).content };
+        const { content, truncated } = readBoundedFile(path.join(root, relative), canonicalRoot);
+        result = { content, truncated };
       } catch (error) {
         result = { error };
       }
@@ -1037,7 +1076,7 @@ function readMemoryEvidence(
         reportReadFailure(relative, read.error);
         return undefined;
       }
-      const ids = parsePreferenceFrontmatter(read.content).ids;
+      const ids = parsePreferenceFrontmatter(completeLinesOf(read)).ids;
       if (stat?.isFile()) PREFERENCE_ID_CACHE.set(absolute, { mtimeMs: stat.mtimeMs, size: stat.size, ids });
       return ids;
     };
@@ -1116,6 +1155,7 @@ function readMemoryEvidence(
           detail: `${relative}: withheld ${withheld} line${withheld === 1 ? '' : 's'} that gate or authorize something; a preference file holds only how a person wants to be talked to`,
         });
       }
+      if (body.trim() === '') continue;
       const text = boundedText(body, PRE_TURN_BOUNDS.preferenceExcerptChars, TRUNCATED_MARKDOWN_EXCERPT);
       preferenceExcerpts.push({
         path: relative,
@@ -1500,7 +1540,11 @@ export function buildPreTurnContext(input: PreTurnContextInput): PreTurnContext 
   if (includeBootstrap) {
     try {
       trustedCapabilities = boundedCapabilities(
-        buildSessionServicesSnapshotFrom(input.agentGroupId, input.servicesCentral, currentMessagingGroupId),
+        buildSessionServicesSnapshotFrom(
+          input.agentGroupId,
+          input.servicesCentral,
+          currentMessagingGroupId ?? input.slackSafetyMessagingGroupId ?? null,
+        ),
         notices,
       );
     } catch (error) {

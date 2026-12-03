@@ -32,6 +32,8 @@ function rollbackManifest() {
     // "" is meaningful: this deploy did not retag :pre-deploy, so the guard must
     // not retag anything (deploy.sh, and `if (manifest.imageBase)` in the guard).
     imageBase: env.NANOCLAW_ROLLBACK_IMAGE_BASE ?? '',
+    ...(env.NANOCLAW_ROLLBACK_IMAGE_REF ? { imageRef: env.NANOCLAW_ROLLBACK_IMAGE_REF } : {}),
+    ...(env.NANOCLAW_ROLLBACK_IMAGE_BACKUP_REF ? { imageBackupRef: env.NANOCLAW_ROLLBACK_IMAGE_BACKUP_REF } : {}),
     timestamp: env.NANOCLAW_ROLLBACK_TIMESTAMP ?? '',
     node: env.NANOCLAW_ROLLBACK_NODE ?? '',
     // Always emitted, `[]` included: an ABSENT key means an older deploy.sh wrote this, which

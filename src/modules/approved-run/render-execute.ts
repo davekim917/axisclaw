@@ -2,23 +2,30 @@
  * An approved Render request, run once by the host as the target's reserved Admin identity. Before the write, the
  * vault must inject the token for that agent alone and `GET /v1/users` must name the configured Admin user. The write
  * is sent exactly once: a lost answer is recorded as unknown and never resent, because a second env-var change or job
- * is a second change.
+ * is a second change. A batch sends its calls in order, each once, and stops at the first that is refused or whose
+ * outcome is unknown.
  */
 import path from 'node:path';
 
 import { APPROVED_RUN_DIR, type RenderExecuteConfig, type RenderTarget } from './targets.js';
 import { append, claimRun, finish, tokenHeldOnlyBy, type RunMeta } from './execute.js';
-import type { RenderApi } from './render-api.js';
+import { renderBody, type RenderApi } from './render-api.js';
+import { armRenderCall, NONCE_HEADER } from './render-job-gate.js';
 import { maskRenderResponse } from './render-mask.js';
-import type { RenderClassification, RenderRequest } from './render-request.js';
+import { callsOf, jobIdOf, type RenderClassification, type RenderRequest } from './render-request.js';
 
 const RUNS_DIR = path.join(APPROVED_RUN_DIR, 'runs');
 
-export type RenderRunResult =
-  | { kind: 'refused'; detail: string }
+export type RenderCallResult =
   | { kind: 'ok'; status: number; body: unknown }
   | { kind: 'failed'; status: number; body: unknown }
   | { kind: 'unknown'; detail: string };
+
+/** A batch's `results` hold the calls that were sent, in order; any after the last were never sent. */
+export type RenderRunResult =
+  | { kind: 'refused'; detail: string }
+  | RenderCallResult
+  | { kind: 'batch'; results: RenderCallResult[]; total: number };
 
 export interface RenderExecuteDeps {
   api: RenderApi;
@@ -53,22 +60,35 @@ export function executeRenderRun(
   deps: RenderExecuteDeps,
   root = RUNS_DIR,
 ): Promise<RenderRunResult> {
-  return runClaimed(target, c, deps, claimRun(root, meta, { kind: 'render', steps: 1 }));
+  return runClaimed(
+    target,
+    c,
+    deps,
+    meta.runId,
+    claimRun(root, meta, { kind: 'render', steps: callsOf(c).length, ...(c.calls ? { batch: true } : {}) }),
+  );
 }
 
 async function runClaimed(
   target: RenderTarget,
   c: RenderClassification,
   deps: RenderExecuteDeps,
+  runId: string,
   dir: string,
 ): Promise<RenderRunResult> {
   const execute = target.execute;
-  const request = c.request as RenderRequest;
+  const calls = callsOf(c);
+  const masked = (call: RenderClassification, r: RenderCallResult): RenderCallResult =>
+    'body' in r ? { ...r, body: maskRenderResponse(target, call, r.body, deps.maskKey) } : r;
   const settle = (result: RenderRunResult): RenderRunResult => {
     deps.settled(result);
     finish(
       dir,
-      'body' in result ? { ...result, body: maskRenderResponse(target, c, result.body, deps.maskKey) } : result,
+      result.kind === 'batch'
+        ? { ...result, results: result.results.map((r, i) => masked(calls[i], r)) }
+        : result.kind === 'refused'
+          ? result
+          : masked(c, result),
     );
     return result;
   };
@@ -77,26 +97,60 @@ async function runClaimed(
   const identity = await checkAdmin(deps, execute);
   if (identity) return settle({ kind: 'refused', detail: identity });
 
-  append(dir, { step: 1, status: 'sending' });
+  const results: RenderCallResult[] = [];
+  for (const [i, call] of calls.entries()) {
+    const result = await sendOnce(deps, dir, i + 1, call, {
+      runId,
+      targetId: target.id,
+      entrySha: target.entrySha,
+      onecliAgent: execute.onecliAgent,
+    });
+    results.push(result);
+    if (result.kind !== 'ok') break;
+  }
+  return settle(c.calls ? { kind: 'batch', results, total: calls.length } : results[0]);
+}
+
+async function sendOnce(
+  deps: RenderExecuteDeps,
+  dir: string,
+  step: number,
+  call: RenderClassification,
+  run: { runId: string; targetId: string; entrySha: string; onecliAgent: string },
+): Promise<RenderCallResult> {
+  const request = call.request as RenderRequest;
+  append(dir, { step, status: 'sending' });
+  const armed =
+    call.op === 'job'
+      ? armRenderCall({ ...run, method: request.method, path: request.path, body: renderBody(request.body) })
+      : null;
   let res;
   try {
-    res = await deps.api(request.method, request.path, request.body);
+    res = await deps.api(
+      request.method,
+      request.path,
+      request.body,
+      armed ? { [NONCE_HEADER]: armed.nonce } : undefined,
+    );
     // eslint-disable-next-line no-catch-all/no-catch-all -- once sent, a lost answer is an unknown outcome, never a resend
   } catch (err) {
     const detail = `no answer from Render: ${errorText(err)}`;
-    append(dir, { step: 1, status: 'unknown', detail });
-    return settle({ kind: 'unknown', detail });
+    append(dir, { step, status: 'unknown', detail });
+    return { kind: 'unknown', detail };
+  } finally {
+    armed?.disarm();
   }
   if (res.status >= 200 && res.status < 300) {
-    append(dir, { step: 1, status: 'ok', http: res.status });
-    return settle({ kind: 'ok', status: res.status, body: res.body });
+    const jobId = jobIdOf(call, res.body);
+    append(dir, { step, status: 'ok', http: res.status, ...(jobId ? { jobId } : {}) });
+    return { kind: 'ok', status: res.status, body: res.body };
   }
   // A 5xx is Render's own error, and the change may have landed before it; only a 4xx is a clean refusal.
   if (res.status >= 500) {
     const detail = `Render answered HTTP ${res.status}, so the change may or may not have applied`;
-    append(dir, { step: 1, status: 'unknown', detail });
-    return settle({ kind: 'unknown', detail });
+    append(dir, { step, status: 'unknown', detail });
+    return { kind: 'unknown', detail };
   }
-  append(dir, { step: 1, status: 'failed', http: res.status });
-  return settle({ kind: 'failed', status: res.status, body: res.body });
+  append(dir, { step, status: 'failed', http: res.status });
+  return { kind: 'failed', status: res.status, body: res.body };
 }

@@ -639,7 +639,7 @@ describe('escapeInvisibles', () => {
 });
 
 describe('add_mcp_server card through the chat-sdk bridge', () => {
-  it('delivers the card subtitle with the fence intact and escapes still visible', async () => {
+  it('delivers the card body with the fence intact and escapes still visible', async () => {
     await submitAddMcpServer(
       {
         name: 'safe',
@@ -665,11 +665,24 @@ describe('add_mcp_server card through the chat-sdk bridge', () => {
     await bridge.deliver('slack:C1', null, { kind: 'chat-sdk', content: cardContent });
 
     expect(posts).toHaveLength(1);
-    const msg = posts[0].message as { card?: { subtitle?: string } };
-    const text = msg.card?.subtitle ?? '';
+    const msg = posts[0].message as {
+      card?: {
+        children?: Array<{ type: string; content?: string; children?: Array<{ label?: string; value?: string }> }>;
+      };
+    };
+    const units = (msg.card?.children ?? []).flatMap((child) =>
+      child.type === 'text'
+        ? [child.content ?? '']
+        : child.type === 'fields'
+          ? (child.children ?? []).flatMap((field) => [field.label ?? '', field.value ?? ''])
+          : [],
+    );
+    const fenced = units.filter((unit) => unit.includes('```'));
+    expect(fenced).toHaveLength(1);
+    const text = fenced[0]!;
     expect(text.split('```')).toHaveLength(3);
     expect(text).toContain('\\u0060');
-    expect(text).not.toContain('\u202e');
     expect(text).toContain('\\u202e');
+    for (const unit of units) expect(unit).not.toContain('\u202e');
   });
 });

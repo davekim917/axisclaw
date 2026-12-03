@@ -1,6 +1,6 @@
 import type Database from 'better-sqlite3';
 import { taskThreadId } from '../../../db/sessions.js';
-import { shouldReapIdleTaskContainer } from '../../sweep-idle-reap/task-idle.js';
+import { executionIdle } from '../../sweep-idle-reap/task-idle.js';
 import { countDueMessages, getContainerState, getProcessingClaims } from './sweep.js';
 import { readContinuationPresence } from './session-state.js';
 
@@ -89,8 +89,7 @@ export function readTaskSettlement(
     const state = getContainerState(outbound);
     if (!state || (state.provider_executing !== 0 && state.provider_executing !== 1))
       return result('unknown', 'execution-state-unavailable');
-    const idle = shouldReapIdleTaskContainer(
-      threadId,
+    const idle = executionIdle(
       countDueMessages(inbound),
       getProcessingClaims(outbound).length,
       containerLive && state.provider_executing === 1,
@@ -108,7 +107,9 @@ export function readTaskSettlement(
         ? IS NOT NULL AND kind = 'task' AND series_id = ? AND recurrence IS NOT NULL
         AND status = 'pending' AND trigger = 0 AND datetime(process_after) > datetime('now')), 0)
       AND NOT (? AND status = 'pending' AND process_after IS NOT NULL
-        AND datetime(process_after) > datetime('now'))`,
+        AND datetime(process_after) > datetime('now'))
+      AND NOT (trigger = 0 AND kind IN ('chat', 'chat-sdk') AND (json_extract(content, '$.author') IS NOT NULL
+        OR json_extract(content, '$._system.kind') IS 'dispatched_thread_context'))`,
         )
         .get(observerSeries, observerSeries, futureInputs ? 1 : 0) as { n: number }
     ).n;

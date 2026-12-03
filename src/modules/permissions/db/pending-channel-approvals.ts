@@ -11,6 +11,7 @@
  */
 import { withRawDb } from '../../../db/central-lease.js';
 import { getDb } from '../../../db/connection.js';
+import { unlessReservationTableMissing } from '../../../db/local-agent-channels.js';
 
 export interface PendingChannelApproval {
   messaging_group_id: string;
@@ -26,17 +27,22 @@ export interface PendingChannelApproval {
   options_json: string;
 }
 
+/** False when a card is already pending, or the channel is a reserved local-agents channel (checked in the insert). */
 export async function createPendingChannelApproval(row: PendingChannelApproval): Promise<boolean> {
-  const result = await getDb().run(
-    `INSERT OR IGNORE INTO pending_channel_approvals (
-         messaging_group_id, agent_group_id, original_message,
-         approver_user_id, created_at, title, question, options_json
-       )
-       VALUES (
-         @messaging_group_id, @agent_group_id, @original_message,
-         @approver_user_id, @created_at, @title, @question, @options_json
-       )`,
-    row,
+  const columns =
+    '(messaging_group_id, agent_group_id, original_message, approver_user_id, created_at, title, question, options_json)';
+  const values =
+    '@messaging_group_id, @agent_group_id, @original_message, @approver_user_id, @created_at, @title, @question, @options_json';
+  const result = await unlessReservationTableMissing(
+    () =>
+      getDb().run(
+        `INSERT OR IGNORE INTO pending_channel_approvals ${columns} SELECT ${values}
+          WHERE NOT EXISTS (SELECT 1 FROM local_agent_channels lac
+                              JOIN messaging_groups mg ON mg.platform_id = lac.platform_id
+                             WHERE mg.id = @messaging_group_id)`,
+        row,
+      ),
+    () => getDb().run(`INSERT OR IGNORE INTO pending_channel_approvals ${columns} VALUES (${values})`, row),
   );
   return result.changes > 0;
 }

@@ -7,6 +7,9 @@ import { execFileSync } from 'child_process';
 import fs from 'fs';
 import path from 'path';
 
+import { isMap, isScalar, parseAllDocuments, type YAMLMap } from 'yaml';
+
+import { containedRealpath, openContainedFile, readOpenFile } from './contained-fs.js';
 import { log } from './log.js';
 import { safeGitArgs, safeGitEnv, safeGitFilterNames } from './safe-git.js';
 
@@ -21,6 +24,161 @@ export const REGENERABLE_SWEEP_DIR_NAMES: ReadonlySet<string> = new Set<string>(
   '.turbo',
   '__pycache__',
 ]);
+
+/**
+ * A lockfile proves a recorded state, not the current tree (`--no-save` packages are lost). `bun.lockb` and
+ * `npm-shrinkwrap.json` are omitted on purpose: omission only ever preserves a tree.
+ */
+const NODE_MODULES_REPRODUCERS = ['package-lock.json', 'pnpm-lock.yaml', 'yarn.lock', 'bun.lock'];
+const PNPM_WORKSPACE_MANIFEST = 'pnpm-workspace.yaml';
+const PNPM_LOCKFILE = 'pnpm-lock.yaml';
+const PNPM_IMPORTERS_MEMO_MAX_KEYS = 200_000;
+const pnpmImportersMemo = new Map<string, { signature: string; importers: ReadonlySet<string> | null }>();
+let pnpmImportersMemoKeys = 0;
+
+function isRegularFile(file: string): boolean {
+  try {
+    return fs.lstatSync(file).isFile();
+  } catch {
+    return false;
+  }
+}
+
+function readCheckoutFile(
+  realRoot: string,
+  file: string,
+  maxBytes: number,
+  reuse?: (stat: fs.Stats) => boolean,
+): { text: string | null; stat: fs.Stats } | null {
+  const opened = openContainedFile(realRoot, file);
+  if ('refused' in opened) return null;
+  try {
+    // After the open, so a swap either way between the two leaves different inodes.
+    const named = fs.lstatSync(file);
+    if (!named.isFile() || named.dev !== opened.stat.dev || named.ino !== opened.stat.ino) return null;
+    if (reuse?.(opened.stat)) return { text: null, stat: opened.stat };
+    if (opened.stat.size > maxBytes) return null;
+    return { text: readOpenFile(opened.fd, opened.stat.size).toString('utf8'), stat: opened.stat };
+  } catch {
+    return null;
+  } finally {
+    fs.closeSync(opened.fd);
+  }
+}
+
+function isInside(root: string, candidate: string): boolean {
+  const relative = path.relative(root, candidate);
+  return relative === '' || (!relative.startsWith('..') && !path.isAbsolute(relative));
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+/** pnpm rejects a duplicate key; `uniqueKeys: false` hands that check to this linear one. */
+function hasDistinctScalarKeys(map: YAMLMap): boolean {
+  const keys = new Set<unknown>();
+  for (const item of map.items) {
+    if (!isScalar(item.key) || keys.has(item.key.value)) return false;
+    keys.add(item.key.value);
+  }
+  return true;
+}
+
+/**
+ * The `importers:` keys of the lockfile document pnpm reads, or `null` for anything it would not read as one. A file
+ * that opens with `---` carries pnpm's env lockfile first, and the lockfile proper follows the next `---` line.
+ */
+function lockfileImporters(text: string): ReadonlySet<string> | null {
+  const separator = text.startsWith('---\n') ? text.indexOf('\n---\n', 4) : -1;
+  const main = separator < 0 ? text : text.slice(separator + 5);
+  // uniqueKeys: the duplicate-key check compares every key with each earlier one, and the file is container-written.
+  const documents = parseAllDocuments(main, { uniqueKeys: false, logLevel: 'silent' });
+  if (!Array.isArray(documents) || documents.length !== 1) return null;
+  const document = documents[0]!;
+  if (document.errors.length > 0 || document.warnings.length > 0) return null;
+  if (!isMap(document.contents) || !hasDistinctScalarKeys(document.contents)) return null;
+  const importersNode = document.contents.get('importers', true);
+  if (!isMap(importersNode) || !hasDistinctScalarKeys(importersNode)) return null;
+  let lockfile: unknown;
+  try {
+    lockfile = document.toJS({ maxAliasCount: 0 });
+  } catch {
+    return null;
+  }
+  const importers = isRecord(lockfile) ? lockfile.importers : undefined;
+  if (!isRecord(importers) || !Object.values(importers).every(isRecord)) return null;
+  return new Set(Object.keys(importers));
+}
+
+function pnpmImporters(realRoot: string, lockfile: string, maxBytes: number): ReadonlySet<string> | null {
+  // ctime too: a rewrite can keep the size and set the mtime back, but not the ctime.
+  const signatureOf = (stat: fs.Stats): string =>
+    `${stat.dev}:${stat.ino}:${stat.size}:${stat.mtimeMs}:${stat.ctimeMs}`;
+  const memo = pnpmImportersMemo.get(lockfile);
+  const contained = readCheckoutFile(realRoot, lockfile, maxBytes, (stat) => memo?.signature === signatureOf(stat));
+  if (!contained) return null;
+  if (contained.text === null) return memo!.importers;
+  const importers = lockfileImporters(contained.text);
+  const cost = 1 + (importers?.size ?? 0);
+  if (cost > PNPM_IMPORTERS_MEMO_MAX_KEYS) return importers;
+  if (pnpmImportersMemoKeys + cost > PNPM_IMPORTERS_MEMO_MAX_KEYS) {
+    pnpmImportersMemo.clear();
+    pnpmImportersMemoKeys = 0;
+  }
+  pnpmImportersMemoKeys += cost;
+  pnpmImportersMemo.set(lockfile, { signature: signatureOf(contained.stat), importers });
+  return importers;
+}
+
+/** A pnpm workspace member counts when its workspace lockfile lists it; `lockfileMaxBytes` bounds that parse. */
+export interface WorkspaceImporterCheck {
+  lockfileMaxBytes: number;
+}
+
+/**
+ * A lockfile does not record that a tree was a link, so the tree must be a real directory. With `workspace` null only
+ * a lockfile beside the tree counts.
+ */
+export function isRegenerableNodeModules(
+  nodeModulesDir: string,
+  root: string,
+  workspace: WorkspaceImporterCheck | null,
+): boolean {
+  let realRoot: string;
+  try {
+    realRoot = fs.realpathSync(root);
+  } catch {
+    return false;
+  }
+  const lexicalPackageDir = path.dirname(path.resolve(nodeModulesDir));
+  const inRoot = path.relative(path.resolve(root), lexicalPackageDir);
+  if (inRoot.startsWith('..') || path.isAbsolute(inRoot)) return false;
+  const packageDir = containedRealpath(realRoot, lexicalPackageDir);
+  if (packageDir !== path.join(realRoot, inRoot)) return false;
+  try {
+    if (!fs.lstatSync(path.join(packageDir, path.basename(nodeModulesDir))).isDirectory()) return false;
+  } catch {
+    return false;
+  }
+  if (NODE_MODULES_REPRODUCERS.some((lockfile) => isRegularFile(path.join(packageDir, lockfile)))) return true;
+  if (workspace === null || !isRegularFile(path.join(packageDir, 'package.json'))) return false;
+  for (let dir = packageDir; isInside(realRoot, dir); dir = path.dirname(dir)) {
+    let manifest: fs.Stats | undefined;
+    try {
+      manifest = fs.lstatSync(path.join(dir, PNPM_WORKSPACE_MANIFEST));
+    } catch {
+      manifest = undefined;
+    }
+    if (manifest) {
+      if (!manifest.isFile()) return false;
+      const member = path.relative(dir, packageDir).split(path.sep).join('/') || '.';
+      return pnpmImporters(realRoot, path.join(dir, PNPM_LOCKFILE), workspace.lockfileMaxBytes)?.has(member) ?? false;
+    }
+    if (dir === realRoot) break;
+  }
+  return false;
+}
 
 export function git(
   cwd: string,
@@ -85,34 +243,140 @@ export function safeDirectories(directory: string): string[] | null {
 }
 
 /**
- * Ignored output a clean, fully pushed checkout may take to the trash beyond REGENERABLE_SWEEP_DIR_NAMES, which the
- * regenerable sweep deletes from live checkouts with no git proof and so must stay narrow. `dist` is not here: a
- * gh-pages clone or a hand-placed export commonly lives in it.
+ * Ignored output a clean, fully pushed checkout may take to the trash beyond REGENERABLE_SWEEP_DIR_NAMES. A build tree
+ * must sit beside the tracked manifest that rebuilds it and hold only listed compiler output: no extension an export
+ * could also use (json, html, csv, sql, text, images), and no asset a build only copies (fonts, wasm), which may exist
+ * nowhere else. A `.map` passes only as a source map named after its file, because a level editor exports standalone
+ * `.map` files; in `logs/` only dbt's own rotating `dbt.log` passes.
  */
-const RECLAIM_IGNORABLE_DIR_NAMES: ReadonlySet<string> = new Set(['allure-results', '.pytest_cache', '.ruff_cache']);
-const RECLAIM_IGNORABLE_FILE_SUFFIX = '.tsbuildinfo';
-const NESTED_REPOSITORY_SCAN_LIMIT = 50_000;
+const DIST_EXTENSIONS = [
+  '.cjs',
+  '.cjs.map',
+  '.css',
+  '.css.map',
+  '.d.cts',
+  '.d.cts.map',
+  '.d.mts',
+  '.d.mts.map',
+  '.d.ts',
+  '.d.ts.map',
+  '.js',
+  '.js.map',
+  '.mjs',
+  '.mjs.map',
+  '.tsbuildinfo',
+];
+interface OutputTree {
+  manifest: string | null;
+  /** `relative` is the path inside the tree. */
+  accepts: (relative: string, isDirectory: boolean) => boolean;
+  refused: (name: string) => boolean;
+}
+const basenameOf = (relative: string) => relative.slice(relative.lastIndexOf('/') + 1).toLowerCase();
+const buildTree = (manifest: string, written: (lowerName: string) => boolean): OutputTree => ({
+  manifest,
+  accepts: (relative, isDirectory) => isDirectory || written(basenameOf(relative)),
+  refused: (name) => name.startsWith('.'),
+});
+/**
+ * Second to a cache tree's layout: a layout lists only its tool's names, and these refuse even where a pattern would
+ * take them, since a bundle or pack file is a repository's contents.
+ */
+const GIT_DATA_NAMES: ReadonlySet<string> = new Set([
+  '.git',
+  'HEAD',
+  'commondir',
+  'gitdir',
+  'objects',
+  'packed-refs',
+  'refs',
+]);
+const GIT_DATA_SUFFIXES = ['.bundle', '.idx', '.pack'];
+const cacheTree = (directories: RegExp, files: RegExp): OutputTree => ({
+  manifest: null,
+  accepts: (relative, isDirectory) => (isDirectory ? directories : files).test(relative),
+  refused: (name) =>
+    GIT_DATA_NAMES.has(name) || GIT_DATA_SUFFIXES.some((suffix) => name.toLowerCase().endsWith(suffix)),
+});
+const UUID = '[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}';
+const NOTHING = /(?!)/;
+const OUTPUT_TREES: ReadonlyMap<string, OutputTree> = new Map([
+  ['dist', buildTree('package.json', (name) => DIST_EXTENSIONS.some((extension) => name.endsWith(extension)))],
+  ['logs', buildTree('dbt_project.yml', (name) => /^dbt\.log(\.\d+)?$/.test(name))],
+  [
+    'allure-results',
+    cacheTree(NOTHING, new RegExp(`^${UUID}-(result\\.json|container\\.json|attachment(\\.[a-z0-9]+)?)$`)),
+  ],
+  [
+    '.pytest_cache',
+    cacheTree(/^v(\/cache)?$/, /^(\.gitignore|CACHEDIR\.TAG|README\.md|v\/cache\/(lastfailed|nodeids|stepwise))$/),
+  ],
+  ['.ruff_cache', cacheTree(/^\d+\.\d+\.\d+$/, /^(\.gitignore|CACHEDIR\.TAG|\d+\.\d+\.\d+\/\d+)$/)],
+]);
 
-/** No repository, `.git` or bare, anywhere under `root`; a tree too large or unreadable to finish refuses. */
-function holdsNoRepository(root: string): boolean {
-  const stack = [root];
-  let seen = 0;
+const RECLAIM_IGNORABLE_FILE_SUFFIX = '.tsbuildinfo';
+
+/** On the host's main thread a long walk or parse stalls every channel, so a larger tree or lockfile is unprovable. */
+export interface ProofBudget {
+  entries: number;
+  lockfileBytes: number;
+}
+export const MAIN_THREAD_BUDGET: Readonly<ProofBudget> = { entries: 50_000, lockfileBytes: 1024 * 1024 };
+export const WORKER_BUDGET: Readonly<ProofBudget> = { entries: 2_000_000, lockfileBytes: 32 * 1024 * 1024 };
+
+/**
+ * Names from git and from `opendir` reach us as UTF-8, so an invalid byte decodes to U+FFFD and the path can name
+ * another directory.
+ */
+const UNDECODABLE = '\uFFFD';
+
+const OVER_BUDGET = Symbol('over budget');
+
+function firstUnlistedFile(
+  root: string,
+  tree: OutputTree,
+  budget: { remaining: number },
+): string | null | typeof OVER_BUDGET {
+  const stack = [''];
   while (stack.length > 0) {
-    const current = stack.pop()!;
-    let entries: fs.Dirent[];
+    const relative = stack.pop()!;
+    let dir: fs.Dir;
     try {
-      entries = fs.readdirSync(current, { withFileTypes: true });
+      dir = fs.opendirSync(path.join(root, relative));
     } catch {
-      return false;
+      return relative || '.';
     }
-    const names = new Set(entries.map((entry) => entry.name));
-    if (names.has('HEAD') && names.has('objects')) return false;
-    for (const entry of entries) {
-      if (entry.name === '.git' || ++seen > NESTED_REPOSITORY_SCAN_LIMIT) return false;
-      if (entry.isDirectory() && !entry.isSymbolicLink()) stack.push(path.join(current, entry.name));
+    try {
+      for (let entry = dir.readSync(); entry !== null; entry = dir.readSync()) {
+        if (--budget.remaining < 0) return OVER_BUDGET;
+        const child = relative ? `${relative}/${entry.name}` : entry.name;
+        if (entry.name.includes(UNDECODABLE) || tree.refused(entry.name)) return child;
+        if (entry.isDirectory() && !entry.isSymbolicLink()) {
+          if (!tree.accepts(child, true)) return child;
+          stack.push(child);
+          continue;
+        }
+        if (!entry.isFile() || !tree.accepts(child, false)) return child;
+      }
+    } catch {
+      return relative || '.';
+    } finally {
+      dir.closeSync();
     }
   }
-  return true;
+  return null;
+}
+
+interface IgnoredEntryChecks {
+  isIgnoredDirectory: (entry: string) => boolean;
+  isTracked: (file: string) => boolean;
+  scanBudget: { remaining: number };
+  workspace: WorkspaceImporterCheck;
+}
+
+interface IgnoredEntryRefusal {
+  reason: 'ignored-files' | 'unlisted-output-file';
+  path: string;
 }
 
 /**
@@ -121,15 +385,32 @@ function holdsNoRepository(root: string): boolean {
  * That question goes without the trailing slash: `check-ignore dir/` also matches `dir/*`, which ignores only the
  * contents.
  */
-function reclaimIgnorable(dir: string, entry: string, isIgnoredDirectory: (entry: string) => boolean): boolean {
+function ignoredEntryRefusal(dir: string, entry: string, checks: IgnoredEntryChecks): IgnoredEntryRefusal | null {
+  const kept: IgnoredEntryRefusal = { reason: 'ignored-files', path: entry };
   const segments = entry.split('/').filter(Boolean);
-  if (segments.some((segment) => REGENERABLE_SWEEP_DIR_NAMES.has(segment))) return true;
-  if (!entry.endsWith('/')) return segments.at(-1)?.endsWith(RECLAIM_IGNORABLE_FILE_SUFFIX) ?? false;
-  return (
-    RECLAIM_IGNORABLE_DIR_NAMES.has(segments.at(-1) ?? '') &&
-    isIgnoredDirectory(entry.slice(0, -1)) &&
-    holdsNoRepository(path.join(dir, entry))
-  );
+  if (entry.includes(UNDECODABLE)) return kept;
+  const regenerable = segments.findIndex((segment) => REGENERABLE_SWEEP_DIR_NAMES.has(segment));
+  const treeAt =
+    regenerable < 0 && entry.endsWith('/') && OUTPUT_TREES.has(segments.at(-1) ?? '') ? segments.length - 1 : -1;
+  const hidden = (segment: string, index: number) =>
+    segment.startsWith('.') && !REGENERABLE_SWEEP_DIR_NAMES.has(segment) && index !== treeAt;
+  if (segments.some(hidden)) return kept;
+  if (regenerable >= 0) {
+    if (segments[regenerable] !== 'node_modules') return null;
+    const nodeModules = path.join(dir, ...segments.slice(0, regenerable + 1));
+    return isRegenerableNodeModules(nodeModules, dir, checks.workspace) ? null : kept;
+  }
+  if (!entry.endsWith('/')) return segments.at(-1)?.endsWith(RECLAIM_IGNORABLE_FILE_SUFFIX) ? null : kept;
+  const tree = OUTPUT_TREES.get(segments.at(-1) ?? '');
+  if (tree === undefined || !checks.isIgnoredDirectory(entry.slice(0, -1))) return kept;
+  if (tree.manifest !== null) {
+    const manifestPath = [...segments.slice(0, -1), tree.manifest].join('/');
+    if (!checks.isTracked(manifestPath) || !isRegularFile(path.join(dir, manifestPath))) return kept;
+  }
+  const unlisted = firstUnlistedFile(path.join(dir, entry), tree, checks.scanBudget);
+  if (unlisted === null) return null;
+  if (unlisted === OVER_BUDGET) return kept;
+  return { reason: 'unlisted-output-file', path: `${entry}${unlisted}` };
 }
 
 /**
@@ -150,7 +431,8 @@ export function provenDisposable(
   scope: 'head' | 'all',
   inheritedTags: ReadonlyMap<string, string> | null = null,
   liveTopic = false,
-): { ok: boolean; reason: string } {
+  budget: Readonly<ProofBudget> = MAIN_THREAD_BUDGET,
+): { ok: boolean; reason: string; path?: string } {
   if (isWorktreeLocked(dir)) return { ok: false, reason: 'worktree-locked' };
   const env = checkoutGitEnv(dir);
 
@@ -192,19 +474,23 @@ export function provenDisposable(
       filters,
     );
     if (ignored === null) return { ok: false, reason: 'status-unprovable' };
-    const kept = ignored
-      .split('\0')
-      .filter((entry) => entry.startsWith('!! '))
-      .some(
-        (entry) =>
-          !reclaimIgnorable(
-            dir,
-            entry.slice(3),
-            // A leading `./` keeps a name that starts with `:` from reading as pathspec magic.
-            (candidate) => git(dir, ['check-ignore', '-q', '--', `./${candidate}`], env, filters) !== null,
-          ),
-      );
-    if (kept) return { ok: false, reason: 'ignored-files' };
+    let tracked: ReadonlySet<string> | undefined;
+    const checks: IgnoredEntryChecks = {
+      // A leading `./` keeps a name that starts with `:` from reading as pathspec magic.
+      isIgnoredDirectory: (candidate) =>
+        git(dir, ['check-ignore', '-q', '--', `./${candidate}`], env, filters) !== null,
+      isTracked: (file) => {
+        tracked ??= new Set(git(dir, ['ls-files', '-z'], env, filters)?.split('\0') ?? []);
+        return tracked.has(file);
+      },
+      scanBudget: { remaining: budget.entries },
+      workspace: { lockfileMaxBytes: budget.lockfileBytes },
+    };
+    for (const entry of ignored.split('\0')) {
+      if (!entry.startsWith('!! ')) continue;
+      const refusal = ignoredEntryRefusal(dir, entry.slice(3), checks);
+      if (refusal) return { ok: false, ...refusal };
+    }
   }
 
   const stashVerdict = (): { ok: boolean; reason: string } | null => {

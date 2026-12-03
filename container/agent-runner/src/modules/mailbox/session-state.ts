@@ -4,11 +4,12 @@ import { randomUUID } from 'node:crypto';
 import { getOutboundDb } from '../../mailbox/sqlite/connection.js';
 import { sqliteDeleteState, sqliteGetState, sqliteSetState } from '../../mailbox/sqlite/operations.js';
 import { isAdmissibleOutcomeRequestSource } from '../../outcome-reporting-schema.js';
+import type { CodexSpeedTier } from '../../providers/types.js';
 
 const STICKY_MODEL_KEY = 'sticky_model';
 const STICKY_EFFORT_KEY = 'sticky_effort';
 const STICKY_ULTRACODE_KEY = 'sticky_ultracode';
-const STICKY_FAST_KEY = 'sticky_fast';
+const STICKY_SPEED_TIER_KEY = 'sticky_fast';
 const REPOSITORY_MOUNT_BARRIER_ACK_KEY = 'repository_mount_barrier_ack';
 
 function memoryContextEpochKey(providerName: string): string {
@@ -23,17 +24,29 @@ function credentialSlotKey(providerName: string): string {
 }
 
 /**
- * The last OAuth ring slot that served a turn, persisted so a respawn doesn't restart at the primary and burn a
- * rejected turn.
- * Stores the env var NAME, never the credential. Only Claude's circular OAuth ring writes it: the forward-only
+ * Keyed by the token's sha256, the fingerprint the host's spent marks use, never the credential itself. Only Claude's circular OAuth ring writes it: the forward-only
  * API-key pool relies on a respawn as its reset, and Codex keeps its slot in CODEX_HOME.
  */
-export function getCredentialSlot(providerName: string): string | undefined {
-  return getValue(credentialSlotKey(providerName));
+export function getCredentialRefusals(providerName: string): Record<string, string> {
+  const raw = getValue(credentialSlotKey(providerName));
+  if (raw === undefined) return {};
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    return {};
+  }
+  if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) return {};
+  return Object.fromEntries(
+    Object.entries(parsed).filter(
+      (entry): entry is [string, string] => typeof entry[1] === 'string' && Number.isFinite(Date.parse(entry[1])),
+    ),
+  );
 }
 
-export function setCredentialSlot(providerName: string, slot: string): void {
-  setValue(credentialSlotKey(providerName), slot);
+export function setCredentialRefusals(providerName: string, refusals: Record<string, string>): void {
+  if (Object.keys(refusals).length === 0) deleteValue(credentialSlotKey(providerName));
+  else setValue(credentialSlotKey(providerName), JSON.stringify(refusals));
 }
 
 function getValue(key: string): string | undefined {
@@ -119,15 +132,15 @@ export function clearStickyUltracode(): void {
   deleteValue(STICKY_ULTRACODE_KEY);
 }
 
-/** Codex fast service-tier override (`-f on|off`). */
-export function getStickyFast(): boolean | undefined {
-  const v = getValue(STICKY_FAST_KEY);
-  if (v === undefined) return undefined;
-  return v === '1';
+export function getStickySpeedTier(): CodexSpeedTier | undefined {
+  const stored = getValue(STICKY_SPEED_TIER_KEY);
+  if (stored === 'ultrafast') return stored;
+  if (stored === undefined) return undefined;
+  return stored === '1' ? 'fast' : 'standard';
 }
 
-export function setStickyFast(on: boolean): void {
-  setValue(STICKY_FAST_KEY, on ? '1' : '0');
+export function setStickySpeedTier(tier: CodexSpeedTier): void {
+  setValue(STICKY_SPEED_TIER_KEY, tier === 'ultrafast' ? tier : tier === 'fast' ? '1' : '0');
 }
 
 const WORK_CONTINUATION_KEY = 'work_continuation';
@@ -250,8 +263,6 @@ export function queueWorkContinuation(task: string, sourceMessageId?: string | n
     recovery_episode: 0,
   };
   setValue(WORK_CONTINUATION_KEY, JSON.stringify(continuation));
-  // Taking on more work retracts any standing done proposal: the newer statement must win.
-  clearDoneProposal();
   return { accepted: true, continuation };
 }
 
@@ -350,48 +361,6 @@ export function clearPrimaryRetryRequest(): void {
   // Read first: this runs every turn, and a session that never asked must not DELETE per turn.
   if (sqliteGetState(PRIMARY_RETRY_REQUEST_KEY) === undefined) return;
   deleteValue(PRIMARY_RETRY_REQUEST_KEY);
-}
-
-const DONE_PROPOSAL_KEY = 'done_proposal';
-
-export const DONE_PROPOSAL_REASON_MAX_CHARS = 500;
-
-/**
- * The agent's "this thread is finished" record. Proposing is NOT closing: nothing in the runner reads it; the
- * host surfaces it and an operator decides. The timestamp lives in the record because the host compares it
- * to its wrap-up request; it must not ride on `session_state.updated_at`.
- */
-export interface DoneProposal {
-  reason: string;
-  /** ISO-8601 UTC, always — CLAUDE.md's timestamp rule. */
-  proposed_at: string;
-}
-
-export function getDoneProposal(): DoneProposal | undefined {
-  const raw = getValue(DONE_PROPOSAL_KEY);
-  if (raw === undefined) return undefined;
-  try {
-    const parsed = JSON.parse(raw) as Partial<DoneProposal>;
-    if (typeof parsed.reason !== 'string' || parsed.reason.trim() === '') return undefined;
-    if (parsed.reason.length > DONE_PROPOSAL_REASON_MAX_CHARS) return undefined;
-    if (typeof parsed.proposed_at !== 'string' || Number.isNaN(Date.parse(parsed.proposed_at))) return undefined;
-    return { reason: parsed.reason.trim(), proposed_at: parsed.proposed_at };
-  } catch {
-    return undefined;
-  }
-}
-
-export function proposeDone(reason: string): DoneProposal {
-  const proposal: DoneProposal = { reason: reason.trim(), proposed_at: new Date().toISOString() };
-  setValue(DONE_PROPOSAL_KEY, JSON.stringify(proposal));
-  return proposal;
-}
-
-/** Dropped when the agent takes on more work or real user input arrives: a stale proposal would offer a close over restarted work. */
-export function clearDoneProposal(): boolean {
-  const existed = getValue(DONE_PROPOSAL_KEY) !== undefined;
-  deleteValue(DONE_PROPOSAL_KEY);
-  return existed;
 }
 
 export function resetWorkContinuationForRealInbound(): WorkContinuation | undefined {
@@ -528,6 +497,19 @@ export function clearWorktreeInFlight(): void {
   deleteValue(WORKTREE_IN_FLIGHT_KEY);
 }
 
+/** The host drops a `wait` request whose outbound row is at or below this: the work that made it was stopped. */
+export function setStoppedThroughSeq(seq: number): void {
+  setValue(STOPPED_THROUGH_SEQ_KEY, String(seq));
+}
+
+export function getStoppedThroughSeq(): number | null {
+  const raw = getValue(STOPPED_THROUGH_SEQ_KEY);
+  const seq = raw === undefined ? NaN : Number(raw);
+  return Number.isSafeInteger(seq) ? seq : null;
+}
+
+const STOPPED_THROUGH_SEQ_KEY = 'stopped_through_seq';
+
 /**
  * Output of pre-task scripts that woke before the agent booted, keyed by occurrence id. Durable because the boot can
  * still die after the script ran, and a stateful script (one that advances a cursor) would answer `false` the
@@ -536,7 +518,14 @@ export function clearWorktreeInFlight(): void {
 const CARRIED_SCRIPT_WAKES_KEY = 'carried_script_wakes';
 const CARRIED_SCRIPT_WAKE_MAX_AGE_MS = 24 * 60 * 60 * 1000;
 
-type CarriedScriptWakes = Record<string, { output: unknown; at: string }>;
+type CarriedScriptWakeEntry = {
+  output: unknown;
+  at: string;
+  gatePending?: true;
+  hasObservation?: true;
+  observation?: unknown;
+};
+type CarriedScriptWakes = Record<string, CarriedScriptWakeEntry>;
 
 function readCarriedScriptWakes(): CarriedScriptWakes {
   const raw = getValue(CARRIED_SCRIPT_WAKES_KEY);
@@ -554,19 +543,39 @@ function writeCarriedScriptWakes(wakes: CarriedScriptWakes): void {
   else setValue(CARRIED_SCRIPT_WAKES_KEY, JSON.stringify(wakes));
 }
 
-export function carryScriptWake(occurrenceId: string, output: unknown, nowMs = Date.now()): void {
+export function carryScriptWake(
+  occurrenceId: string,
+  output: unknown,
+  nowOrOptions:
+    | number
+    | { nowMs?: number; gatePending?: boolean; hasObservation?: boolean; observation?: unknown } = Date.now(),
+): void {
+  const opts = typeof nowOrOptions === 'number' ? { nowMs: nowOrOptions } : nowOrOptions;
+  const nowMs = opts.nowMs ?? Date.now();
   const wakes = readCarriedScriptWakes();
   for (const [id, wake] of Object.entries(wakes)) {
     if (!(nowMs - Date.parse(wake.at) < CARRIED_SCRIPT_WAKE_MAX_AGE_MS)) delete wakes[id];
   }
-  wakes[occurrenceId] = { output: output ?? null, at: new Date(nowMs).toISOString() };
+  wakes[occurrenceId] = {
+    output: output ?? null,
+    at: new Date(nowMs).toISOString(),
+    ...(opts.gatePending ? { gatePending: true } : {}),
+    ...(opts.gatePending && opts.hasObservation ? { hasObservation: true, observation: opts.observation } : {}),
+  };
   writeCarriedScriptWakes(wakes);
 }
 
 /** Kept across reads: a batch can still be dropped unclaimed (a fence landing at admission) and polled again. */
-export function getCarriedScriptWake(occurrenceId: string): { output: unknown } | undefined {
+export function getCarriedScriptWake(
+  occurrenceId: string,
+): { output: unknown; gatePending?: true; hasObservation?: true; observation?: unknown } | undefined {
   const wake = readCarriedScriptWakes()[occurrenceId];
-  return wake === undefined ? undefined : { output: wake.output };
+  if (wake === undefined) return undefined;
+  return {
+    output: wake.output,
+    ...(wake.gatePending ? { gatePending: true } : {}),
+    ...(wake.hasObservation ? { hasObservation: true, observation: wake.observation } : {}),
+  };
 }
 
 /** A claimed occurrence's carry ends, so a retry after a failed turn runs its script again as before. */

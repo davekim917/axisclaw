@@ -43,6 +43,13 @@ describe('selectOperatorMessages', () => {
     expect(out.map((m) => [m.key, m.source])).toEqual([['s1', 'dashboard']]);
   });
 
+  it('counts an ncl threads steer as a relay, apart from dashboard steers', () => {
+    const out = selectOperatorMessages([
+      { agentGroupId: 'ag-a', row: row('r1', 'chat', JSON.stringify({ text: 'relayed', _via: 'ncl' })) },
+    ]);
+    expect(out.map((m) => [m.key, m.source])).toEqual([['r1', 'relay']]);
+  });
+
   it('labels every count an upper bound, because a user-token post looks exactly like a typed one', () => {
     expect(PROVENANCE_CAVEAT).toMatch(/^upper bound: .*user token/);
   });

@@ -3,6 +3,7 @@ import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { INBOUND_SCHEMA, OUTBOUND_SCHEMA } from '../../mailbox/sqlite/schema.js';
 import { migrateMessagesInTable } from './schema.js';
 import { dispatchTaskEvent as dispatchEvent, type TaskDispatchInput } from './ops/task-dispatch.js';
+import { syncProcessingAcks } from './ops/sweep.js';
 import { readTaskSettlement } from './ops/task-settlement.js';
 import { taskThreadId } from '../../db/sessions.js';
 
@@ -153,6 +154,23 @@ describe('keyed task admission and settlement', () => {
       expect(readTaskSettlement(inbound, outbound, rowId, taskThreadId(seriesId), true).state).toBe('unknown');
     },
   );
+  it('a response row the runner acked before it landed stops blocking settlement once acks sync', () => {
+    const { rowId, seriesId } = dispatchTaskEvent(inbound, input);
+    complete(rowId);
+    const read = () => readTaskSettlement(inbound, outbound, rowId, taskThreadId(seriesId), false);
+    const responseId = 'repository-action-response-repo-1-0123456789abcdef';
+    outbound
+      .prepare("INSERT INTO processing_ack(message_id,status,status_changed) VALUES(?,'completed',?)")
+      .run(responseId, new Date().toISOString());
+    inbound
+      .prepare(
+        "INSERT INTO messages_in(id,seq,kind,timestamp,content,status,trigger) VALUES(?,8,'system',?,'{}','pending',0)",
+      )
+      .run(responseId, new Date().toISOString());
+    expect(read()).toMatchObject({ state: 'busy', reason: 'execution-or-input-outstanding' });
+    syncProcessingAcks(inbound, outbound);
+    expect(read().state).toBe('settled');
+  });
   it('future waits, paused inputs and undelivered actions block phase advancement', () => {
     const { rowId, seriesId } = dispatchTaskEvent(inbound, input);
     complete(rowId);
@@ -184,6 +202,32 @@ describe('keyed task admission and settlement', () => {
       .prepare("UPDATE messages_out SET content=? WHERE id='outcome'")
       .run(JSON.stringify({ auto: true, taskMessageIds: [rowId], isError: true }));
     expect(read().state).toBe('unknown'); // terminal action never turns a failed provider outcome into success
+  });
+  it("settles an event that runs in a thread's own session once execution is idle", () => {
+    const thread = 'discord:1:2:3';
+    const { rowId } = dispatchTaskEvent(inbound, {
+      ...input,
+      platformId: 'discord:1:2',
+      channelType: 'discord',
+      threadId: thread,
+      threadKey: 'topic-1',
+    });
+    complete(rowId);
+    const read = () => readTaskSettlement(inbound, outbound, rowId, thread, true);
+    // A message kept as context for a later turn (another bot was addressed) is not work this event left behind.
+    inbound
+      .prepare(
+        "INSERT INTO messages_in(id,seq,kind,timestamp,content,status,trigger) VALUES('context',4,'chat-sdk',?,'{\"author\":{\"userId\":\"person-2\"}}','pending',0)",
+      )
+      .run(new Date().toISOString());
+    inbound
+      .prepare(
+        'INSERT INTO messages_in(id,seq,kind,timestamp,content,status,trigger) VALUES(\'thread-context\',5,\'chat\',?,\'{"sender":"system","_system":{"kind":"dispatched_thread_context"}}\',\'pending\',0)',
+      )
+      .run(new Date().toISOString());
+    expect(read()).toMatchObject({ state: 'settled', outcome: 'success', executionSettled: true });
+    outbound.prepare('UPDATE container_state SET provider_executing=1').run();
+    expect(read().state).toBe('busy');
   });
   it('fails closed on missing execution metadata, outcomes or outbound store', () => {
     const { rowId, seriesId } = dispatchTaskEvent(inbound, input);

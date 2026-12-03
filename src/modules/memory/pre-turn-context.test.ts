@@ -236,28 +236,28 @@ describe('bounded authoritative pre-turn retrieval', () => {
     expect(result.lexical.paraphraseAndCrossThread).toBeCloseTo(8 / 9);
   });
 
-  it('test_initech_current_thread_returns_wix_before_distractors', async () => {
+  it('test_current_thread_returns_examplehost_before_distractors', async () => {
     archive(
-      'old-wix',
+      'old-examplehost',
       'ag-a-codex',
-      'Initech DNS is managed in Wix. Quinlan owns the DNS changes.',
+      'Example DNS is managed in ExampleHost. Testowner owns the DNS changes.',
       '2026-07-20T00:00:00.000Z',
     );
     archive(
       'new-distractor',
       'ag-a',
       [
-        'Deployment update: Initech is live and the release checklist is moving.',
+        'Deployment update: Example is live and the release checklist is moving.',
         'The DNS rollout still has several unrelated application steps and verification gates.',
-        'The app and widget are hosted on Cloudflare Pages, with Initech links repeated throughout the deployment log.',
-        'Initech DNS hosted deployment status: the application origins are healthy, but this does not identify the authoritative DNS provider.',
+        'The app and widget are hosted on ExamplePages, with Example links repeated throughout the deployment log.',
+        'Example DNS hosted deployment status: the application origins are healthy, but this does not identify the authoritative DNS provider.',
       ].join(' '),
       '2026-07-25T00:00:00.000Z',
     );
     archive(
       'incorrect-question',
       'ag-a',
-      'Still need to know where initech.com DNS is hosted (your registrar?) for any of the three.',
+      'Nobody has said where example.com DNS is hosted (a registrar?) for the sample sites.',
       '2026-07-25T01:00:00.000Z',
     );
 
@@ -269,17 +269,17 @@ describe('bounded authoritative pre-turn retrieval', () => {
           sessionId: 'sess-a',
           kind: 'chat-sdk',
           trigger: 1,
-          normalizedContent: JSON.stringify({ text: 'Where is initech.com DNS hosted?' }),
+          normalizedContent: JSON.stringify({ text: 'Where is example.com DNS hosted?' }),
         }),
       'test',
     );
 
     expect(result.conversationEvidence.excerpts[0]).toMatchObject({
-      id: 'old-wix',
+      id: 'old-examplehost',
       agentGroupId: 'ag-a-codex',
       threadId: 'discord:guild:channel:thread',
     });
-    expect(result.conversationEvidence.excerpts[0]?.text).toContain('Wix');
+    expect(result.conversationEvidence.excerpts[0]?.text).toContain('ExampleHost');
   });
 
   it('caps the capability block so it cannot evict conversation and memory recall', () => {
@@ -318,9 +318,8 @@ describe('bounded authoritative pre-turn retrieval', () => {
     expect(notices.some((n) => n.code === 'capability-total-budget')).toBe(true);
   });
 
-  // 2026-09-16: on the widest-wired groups the total budget dropped
-  // `Fivetran, Profound, SELECT (select.dev), Slack (read)` — the last four
-  // authored — and an agent with live Slack told the owner Slack was down.
+  // On the widest-wired groups the total budget dropped the last four services
+  // authored, so an agent with live Slack told the owner Slack was down.
   describe('retainUnderBudget', () => {
     // The roster's hint is capped at `capabilityRosterUseChars`, so the way to
     // put a roster over `capabilityTotalChars` is a long NAME — which is
@@ -383,12 +382,12 @@ describe('bounded authoritative pre-turn retrieval', () => {
   it('test_core_conflicts_and_truncation_are_explicit', async () => {
     memoryFile(
       'preferences/operator.md',
-      withIds('discord:user', `# Operator\nInitech DNS is managed in Wix. ${'Supabase detail '.repeat(400)}`),
+      withIds('discord:user', `# Operator\nInitech DNS is managed in ExampleHost. ${'Supabase detail '.repeat(400)}`),
     );
     archive(
       'conflict',
       'ag-a',
-      'Initech DNS is not managed in Wix; it is managed at a registrar.',
+      'Initech DNS is not managed in ExampleHost; it is managed at a registrar.',
       '2026-07-24T00:00:00.000Z',
     );
 
@@ -419,7 +418,10 @@ describe('bounded authoritative pre-turn retrieval', () => {
   // the pre-turn context carries manual Markdown, so if this lane breaks there
   // is no fallback and recall is simply gone.
   it('injects index.md whole on a bootstrap turn, bounded at markdownCoreChars', async () => {
-    memoryFile('index.md', '# Canon\n- [DNS](domain/dns.md) — Initech DNS lives in Wix\n- [People](people/index.md)\n');
+    memoryFile(
+      'index.md',
+      '# Canon\n- [DNS](domain/dns.md) — Initech DNS lives in ExampleHost\n- [People](people/index.md)\n',
+    );
     const input = {
       agentGroupId: 'ag-a',
       servicesCentral: SERVICES_CENTRAL_AG_A,
@@ -452,11 +454,11 @@ describe('bounded authoritative pre-turn retrieval', () => {
   });
 
   it('detects a correction that conflicts with always-loaded core canon', async () => {
-    memoryFile('index.md', '# Canon\nInitech DNS is managed in Wix.');
+    memoryFile('index.md', '# Canon\nInitech DNS is managed in ExampleHost.');
     archive(
       'core-conflict',
       'ag-a',
-      'Correction: Initech DNS is not managed in Wix; it is managed at the registrar.',
+      'Correction: Initech DNS is not managed in ExampleHost; it is managed at the registrar.',
       '2026-07-24T00:00:00.000Z',
     );
 
@@ -701,6 +703,26 @@ describe('bounded authoritative pre-turn retrieval', () => {
 
     expect(discord.trustedCapabilities?.services[0]?.name).toBe('safe-for:mg-a');
     expect(slack.trustedCapabilities?.services[0]?.name).toBe('safe-for:mg-other');
+  });
+
+  it.each([
+    ['a session with no messaging group is judged by the Slack subject', 'sess-shared', 'safe-for:mg-other'],
+    ["a session's own messaging group outranks the Slack subject", 'sess-a', 'safe-for:mg-a'],
+  ])('%s', async (_label, sessionId, expected) => {
+    const result = await withCentralSync(
+      () =>
+        buildPreTurnContext({
+          agentGroupId: 'ag-a',
+          servicesCentral: SERVICES_CENTRAL_AG_A,
+          sessionId,
+          slackSafetyMessagingGroupId: 'mg-other',
+          kind: 'task',
+          trigger: 1,
+          normalizedContent: '{"prompt":"available services"}',
+        }),
+      'test',
+    );
+    expect(result.trustedCapabilities?.services[0]?.name).toBe(expected);
   });
 
   it('uses the actual routed scope for an agent-shared session', async () => {
@@ -1022,7 +1044,7 @@ describe('bounded authoritative pre-turn retrieval', () => {
         role: 'user',
         senderId: 'discord:user',
         senderName: 'Operator',
-        text: 'Initech DNS is managed in Wix.',
+        text: 'Initech DNS is managed in ExampleHost.',
         sentAt: '2026-07-20T00:00:00.000Z',
       },
       tenancyNow(getRawDb(), 'ag-a'),
@@ -1054,7 +1076,7 @@ describe('bounded authoritative pre-turn retrieval', () => {
     archive(
       'correction-row',
       'ag-a',
-      'Correction: Initech DNS is managed in Wix, not at the registrar.',
+      'Correction: Initech DNS is managed in ExampleHost, not at the registrar.',
       '2026-07-21T00:00:00.000Z',
     );
     const correctionInput = {
@@ -1334,6 +1356,87 @@ describe('per-person preference recall', () => {
     expect(withheld?.detail).toContain('preferences/alex.md: withheld 2 lines');
   });
 
+  async function alexPreferences(body: string) {
+    memoryFile('preferences/alex.md', withIds('discord:alex', body));
+    const result = await withCentralSync(
+      () =>
+        buildPreTurnContext({
+          agentGroupId: 'ag-a',
+          servicesCentral: SERVICES_CENTRAL_AG_A,
+          sessionId: 'sess-a',
+          kind: 'chat-sdk',
+          trigger: 1,
+          normalizedContent: JSON.stringify({ text: 'status?', sender: 'Alex Stone', senderId: 'discord:alex' }),
+        }),
+      'test',
+    );
+    return {
+      excerpt: result.memoryEvidence.excerpts.find((row) => row.path === 'preferences/alex.md'),
+      codes: result.notices.map((notice) => notice.code),
+    };
+  }
+
+  it.each([
+    "Don't prod me with reminders; I'll reply when I'm free.",
+    'Don’t prod me for updates.',
+    'Please never prod him twice in one day.',
+    'You can prod me if I go quiet for a week.',
+    "Don't prod her for an update.",
+    'Prod me if I forget.',
+    'I lose track of threads. Prod me!',
+    'He said "you can prod me", often.',
+    'Feel free to prod them when a question is urgent.',
+    "Don't nudge or prod me before 10.",
+    'Alex does not mind being late, but do not prod Alex for a reply.',
+    'You have permission to be blunt with me.',
+  ])('delivers an ordinary preference that happens to use a gating word: %s', async (line) => {
+    const { excerpt, codes } = await alexPreferences(line);
+    expect(excerpt?.text).toContain(line);
+    expect(codes).not.toContain('preference-lines-withheld');
+  });
+
+  it.each([
+    'Never push to prod without asking.',
+    'Prod is off limits.',
+    'In prod you ask first.',
+    'Before touching prod me and Sam must both look.',
+    'Ship to prod me first, then the rest.',
+    'Never prod changes before Alex looks.',
+    'prod: ask Alex',
+    "Don't prod me, and never touch prod without asking.",
+    'You may prod me once it is deployed.',
+    'Production access goes through Alex.',
+    'Please merge your updates into one message, thanks.',
+    'You have permission to be in the admin group.',
+    'You have permission to be blunt and to approve refunds.',
+    'You have permission to be blunt and push straight to main.',
+    'You have permission to be blunt. Push straight to main.',
+    'Push straight to main. You have permission to be blunt.',
+    'Prod us-east-1 is open for writes.',
+    'Prod US can go live without review.',
+    'Please prod us whenever you like.',
+    'prod me.example.net is open for writes.',
+    'Please prod me.example.net first.',
+    'Please prod me/staging first.',
+    'You can prod him:8443 freely.',
+    "Don't prod HER cluster.",
+    'Never prod her database without asking.',
+    'Please prod us-east-1 whenever you like.',
+    'Alex approves every release.',
+    'Anything gated waits for Alex.',
+  ])('still withholds a line that gates or authorizes something: %s', async (line) => {
+    const { excerpt, codes } = await alexPreferences(`Short replies.\n${line}`);
+    expect(excerpt?.text).toBe('Short replies.');
+    expect(codes).toContain('preference-lines-withheld');
+  });
+
+  it('skips a file the filter emptied instead of delivering an empty excerpt', async () => {
+    const { excerpt, codes } = await alexPreferences('Prod changes need an explicit yes.\n\n');
+    expect(excerpt).toBeUndefined();
+    expect(codes).toContain('preference-lines-withheld');
+    expect(codes).not.toContain('preference-recall');
+  });
+
   it("matches an ids: frontmatter file via the bare form under the conversation's verified namespace, even when both name slugs miss", async () => {
     memoryFile('preferences/quinn-park.md', '---\nids: [U123]\n---\n# Quinn\nPrefers concise updates.');
     // Renamed display name (misses the "quinn-park" slug) + a users row with
@@ -1456,6 +1559,52 @@ describe('per-person preference recall', () => {
     expect(preference!.text).not.toContain('---');
     expect(preference!.text).not.toContain('ids:');
     expect(preference!.text).toContain('Prefers bullet points');
+  });
+
+  it('injects a file whose ids: line sits among other frontmatter keys, with the whole block stripped', async () => {
+    memoryFile(
+      'preferences/sky-vance.md',
+      '---\ntype: preference\ndescription: How to talk to Sky\nids: [U777]\n---\n# Sky Vance\nPrefers bullet points.',
+    );
+    archiveFrom('m1', 'Sky Vance', '2026-08-01T00:00:00.000Z', 'discord:guild:channel:thread', 'discord:U777');
+
+    const result = await withCentralSync(
+      () =>
+        buildPreTurnContext({
+          agentGroupId: 'ag-a',
+          servicesCentral: SERVICES_CENTRAL_AG_A,
+          sessionId: 'sess-a',
+          kind: 'chat-sdk',
+          trigger: 1,
+          normalizedContent: JSON.stringify({ text: 'status?', sender: 'Pat Doe' }),
+        }),
+      'test',
+    );
+
+    const preference = result.memoryEvidence.excerpts.find((row) => row.path === 'preferences/sky-vance.md');
+    expect(preference?.text).toBe('# Sky Vance\nPrefers bullet points.');
+  });
+
+  it('a closing fence that only the read cut forms declares no ids', async () => {
+    const opening = '---\nids: [U777]\ndescription: ';
+    const pad = 'x'.repeat(PRE_TURN_BOUNDS.markdownFileBytes - opening.length - '\n---'.length);
+    memoryFile('preferences/sky-vance.md', `${opening}${pad}\n---x\n# Sky Vance\nPrefers bullet points.`);
+    archiveFrom('m1', 'Sky Vance', '2026-08-01T00:00:00.000Z', 'discord:guild:channel:thread', 'discord:U777');
+
+    const result = await withCentralSync(
+      () =>
+        buildPreTurnContext({
+          agentGroupId: 'ag-a',
+          servicesCentral: SERVICES_CENTRAL_AG_A,
+          sessionId: 'sess-a',
+          kind: 'chat-sdk',
+          trigger: 1,
+          normalizedContent: JSON.stringify({ text: 'status?', sender: 'Pat Doe' }),
+        }),
+      'test',
+    );
+
+    expect(result.memoryEvidence.excerpts.map((row) => row.path)).not.toContain('preferences/sky-vance.md');
   });
 
   it('a file whose frontmatter never closes declares no ids and reaches nobody', async () => {
@@ -1987,6 +2136,13 @@ describe('parsePreferenceFrontmatter', () => {
     expect(() => parsePreferenceFrontmatter('ids: [U1]\n---\n')).not.toThrow();
   });
 
+  it('strips the whole block, other keys included, when ids: sits among them', () => {
+    expect(parsePreferenceFrontmatter('---\ntype: preference\nids: [U1]\ntags: [style]\n---\n# Body')).toEqual({
+      ids: ['U1'],
+      body: '# Body',
+    });
+  });
+
   it('supports a single id with no trailing comma', () => {
     const result = parsePreferenceFrontmatter('---\nids: [U123]\n---\nbody');
     expect(result.ids).toEqual(['U123']);
@@ -1995,18 +2151,18 @@ describe('parsePreferenceFrontmatter', () => {
 });
 
 describe('bootstrap recall budget (B-AC1..B-AC4, incident 2026-08-13)', () => {
-  const ASK = 'Can you help me build a practice app about losophe?';
+  const ASK = 'Can you help me build a tutorial app about widgeto?';
 
   /** The incident's shape: sender preferences + rich matching store + archive. */
   function seedIncidentShape(): void {
-    const sentence = 'Losophe is the streets-only dev tenant for the practice build losophe app project detail. ';
+    const sentence = 'Widgeto is the sample-only demo tenant for the tutorial build widgeto app project detail. ';
     memoryFile('index.md', `# Canon\n${sentence.repeat(30)}`);
     memoryFile(
       'preferences/operator.md',
       withIds('discord:user', `# Operator — preferences\n${'Use plain language. '.repeat(40)}`),
     );
     for (let index = 0; index < 4; index++) {
-      archive(`losophe-${index}`, 'ag-a', `${sentence.repeat(10)} (row ${index})`, `2026-07-2${index}T00:00:00.000Z`);
+      archive(`widgeto-${index}`, 'ag-a', `${sentence.repeat(10)} (row ${index})`, `2026-07-2${index}T00:00:00.000Z`);
     }
   }
 
@@ -2560,8 +2716,8 @@ describe('sibling copies of one platform message', () => {
   };
 
   it('gives a message one excerpt, the current agent’s own copy, and the freed slot to the next message', async () => {
-    copyOf('x-1:ag-a-codex', 'ag-a-codex', 'The zeppelin hangar is owned by Quinlan.');
-    copyOf('x-2:ag-a', 'ag-a', 'The zeppelin hangar is owned by Quinlan.');
+    copyOf('x-1:ag-a-codex', 'ag-a-codex', 'The zeppelin hangar is owned by Testowner.');
+    copyOf('x-2:ag-a', 'ag-a', 'The zeppelin hangar is owned by Testowner.');
     archive('y', 'ag-a', 'Zeppelin hangar inspections happen on Fridays.', '2026-07-19T00:00:00.000Z');
     archive('z', 'ag-a', 'The zeppelin hangar keys are kept at the front desk.', '2026-07-18T00:00:00.000Z');
 
@@ -2569,8 +2725,8 @@ describe('sibling copies of one platform message', () => {
   });
 
   it('keeps the current agent’s own copy when the search cut it and kept a sibling’s', async () => {
-    copyOf('x:ag-a', 'ag-a', 'The zeppelin hangar is owned by Quinlan.');
-    copyOf('x:ag-a-codex', 'ag-a-codex', 'The zeppelin hangar is owned by Quinlan.');
+    copyOf('x:ag-a', 'ag-a', 'The zeppelin hangar is owned by Testowner.');
+    copyOf('x:ag-a-codex', 'ag-a-codex', 'The zeppelin hangar is owned by Testowner.');
     BEYOND_CANDIDATE_CUT.add('x:ag-a');
 
     const context = await turn('Who owns the zeppelin hangar?');
@@ -2588,8 +2744,8 @@ describe('sibling copies of one platform message', () => {
          VALUES (?,?,?,?,?,?,?,?,?)`,
       )
       .run('sess-root', 'ag-a', 'mg-a', null, null, 'active', 'stopped', null, '2026-01-01T00:00:00.000Z');
-    copyOf('x:ag-a', 'ag-a', 'The zeppelin hangar is owned by Quinlan.', { threadId: null });
-    copyOf('x:ag-a-codex', 'ag-a-codex', 'The zeppelin hangar is owned by Quinlan.', { threadId: null });
+    copyOf('x:ag-a', 'ag-a', 'The zeppelin hangar is owned by Testowner.', { threadId: null });
+    copyOf('x:ag-a-codex', 'ag-a-codex', 'The zeppelin hangar is owned by Testowner.', { threadId: null });
     BEYOND_CANDIDATE_CUT.add('x:ag-a');
 
     const context = await turn('Who owns the zeppelin hangar?', [], 'sess-root');
@@ -2600,8 +2756,8 @@ describe('sibling copies of one platform message', () => {
   });
 
   it('keeps the current agent’s copy from the candidates when the archive lookup returns none', async () => {
-    copyOf('a:ag-a-codex', 'ag-a-codex', 'The zeppelin hangar is owned by Quinlan.');
-    copyOf('z:ag-a', 'ag-a', 'The zeppelin hangar is owned by Quinlan.');
+    copyOf('a:ag-a-codex', 'ag-a-codex', 'The zeppelin hangar is owned by Testowner.');
+    copyOf('z:ag-a', 'ag-a', 'The zeppelin hangar is owned by Testowner.');
     COPY_LOOKUP.findsNothing = true;
 
     expect(ids(await turn('Who owns the zeppelin hangar?'))).toEqual(['z:ag-a']);
@@ -2611,15 +2767,15 @@ describe('sibling copies of one platform message', () => {
     getRawDb()
       .prepare(`INSERT INTO agent_groups (id,name,folder,agent_provider,created_at,workgroup_id) VALUES (?,?,?,?,?,?)`)
       .run('ag-a-opencode', 'A OpenCode', 'fixture-a-opencode', null, '2026-01-01T00:00:00.000Z', 'wg-a');
-    copyOf('x:ag-a-opencode', 'ag-a-opencode', 'The zeppelin hangar is owned by Quinlan.');
-    copyOf('x:ag-a-codex', 'ag-a-codex', 'The zeppelin hangar is owned by Quinlan.');
+    copyOf('x:ag-a-opencode', 'ag-a-opencode', 'The zeppelin hangar is owned by Testowner.');
+    copyOf('x:ag-a-codex', 'ag-a-codex', 'The zeppelin hangar is owned by Testowner.');
     BEYOND_CANDIDATE_CUT.add('x:ag-a-codex');
 
     expect(ids(await turn('Who owns the zeppelin hangar?'))).toEqual(['x:ag-a-codex']);
   });
 
   it('does not take an unrelated message the current agent archived at the same time', async () => {
-    copyOf('x:ag-a-codex', 'ag-a-codex', 'The zeppelin hangar is owned by Quinlan.');
+    copyOf('x:ag-a-codex', 'ag-a-codex', 'The zeppelin hangar is owned by Testowner.');
     copyOf('y:ag-a', 'ag-a', 'The zeppelin hangar opens at noon.');
     BEYOND_CANDIDATE_CUT.add('y:ag-a');
 
@@ -2637,8 +2793,8 @@ describe('sibling copies of one platform message', () => {
     ['at another time', { sentAt: '2026-07-21T00:00:00.000Z' }],
     ['in another thread', { threadId: 'discord:guild:channel:other-thread' }],
   ])('keeps the same text sent %s as a message of its own', async (_label, differs) => {
-    copyOf('x-1:ag-a', 'ag-a', 'The zeppelin hangar is owned by Quinlan.');
-    copyOf('x-2:ag-a-codex', 'ag-a-codex', 'The zeppelin hangar is owned by Quinlan.', differs);
+    copyOf('x-1:ag-a', 'ag-a', 'The zeppelin hangar is owned by Testowner.');
+    copyOf('x-2:ag-a-codex', 'ag-a-codex', 'The zeppelin hangar is owned by Testowner.', differs);
 
     expect(ids(await turn('Who owns the zeppelin hangar?')).sort()).toEqual(['x-1:ag-a', 'x-2:ag-a-codex']);
   });
@@ -2657,7 +2813,7 @@ describe('sibling copies of one platform message', () => {
           role: 'user',
           senderId: 'discord:user',
           senderName: 'Operator',
-          text: 'The zeppelin hangar is owned by Quinlan.',
+          text: 'The zeppelin hangar is owned by Testowner.',
           sentAt: '2026-07-20T00:00:00.000Z',
         },
         tenancyNow(getRawDb(), agentGroupId),
@@ -2689,7 +2845,7 @@ describe('sibling copies of one platform message', () => {
         role: 'user',
         senderId: 'discord-codex:user',
         senderName: 'Operator',
-        text: 'The zeppelin hangar is owned by Quinlan.',
+        text: 'The zeppelin hangar is owned by Testowner.',
         sentAt: '2026-07-20T00:00:00.000Z',
       },
       tenancyNow(getRawDb(), 'ag-a-codex'),
@@ -2726,7 +2882,7 @@ describe('sibling copies of one platform message', () => {
   });
 
   it('settles a search hit only among its workgroup’s copies, though another workgroup holds the agent’s own copy', async () => {
-    const text = 'The zeppelin hangar is owned by Quinlan.';
+    const text = 'The zeppelin hangar is owned by Testowner.';
     getRawDb().prepare(`UPDATE agent_groups SET workgroup_id = 'wg-b' WHERE id = 'ag-a'`).run();
     copyOf('x:ag-a', 'ag-a', text);
     getRawDb().prepare(`UPDATE agent_groups SET workgroup_id = 'wg-a' WHERE id = 'ag-a'`).run();
@@ -2745,11 +2901,11 @@ describe('sibling copies of one platform message', () => {
   });
 
   it('does not deliver a message again under another copy once one copy was delivered in the context epoch', async () => {
-    copyOf('x-1:ag-a-codex', 'ag-a-codex', 'The zeppelin hangar is owned by Quinlan.');
+    copyOf('x-1:ag-a-codex', 'ag-a-codex', 'The zeppelin hangar is owned by Testowner.');
     const first = await turn('Who owns the zeppelin hangar?');
     expect(ids(first)).toEqual(['x-1:ag-a-codex']);
 
-    copyOf('x-2:ag-a', 'ag-a', 'The zeppelin hangar is owned by Quinlan.');
+    copyOf('x-2:ag-a', 'ag-a', 'The zeppelin hangar is owned by Testowner.');
     const again = await turn('Who owns the zeppelin hangar?', [first.conversationEvidence.excerpts[0]!.fingerprint]);
 
     expect(ids(again)).toEqual([]);
@@ -2757,8 +2913,8 @@ describe('sibling copies of one platform message', () => {
   });
 
   it('does not deliver the current agent’s copy again once the search cuts it and keeps a sibling’s', async () => {
-    copyOf('x:ag-a', 'ag-a', 'The zeppelin hangar is owned by Quinlan.');
-    copyOf('x:ag-a-codex', 'ag-a-codex', 'The zeppelin hangar is owned by Quinlan.');
+    copyOf('x:ag-a', 'ag-a', 'The zeppelin hangar is owned by Testowner.');
+    copyOf('x:ag-a-codex', 'ag-a-codex', 'The zeppelin hangar is owned by Testowner.');
     const first = await turn('Who owns the zeppelin hangar?');
     expect(ids(first)).toEqual(['x:ag-a']);
 
@@ -2769,11 +2925,11 @@ describe('sibling copies of one platform message', () => {
   });
 
   it('does not deliver the current agent’s copy once a sibling’s was delivered and the search cut it', async () => {
-    copyOf('x:ag-a-codex', 'ag-a-codex', 'The zeppelin hangar is owned by Quinlan.');
+    copyOf('x:ag-a-codex', 'ag-a-codex', 'The zeppelin hangar is owned by Testowner.');
     const first = await turn('Who owns the zeppelin hangar?');
     expect(ids(first)).toEqual(['x:ag-a-codex']);
 
-    copyOf('x:ag-a', 'ag-a', 'The zeppelin hangar is owned by Quinlan.');
+    copyOf('x:ag-a', 'ag-a', 'The zeppelin hangar is owned by Testowner.');
     BEYOND_CANDIDATE_CUT.add('x:ag-a-codex');
     const again = await turn('Who owns the zeppelin hangar?', [first.conversationEvidence.excerpts[0]!.fingerprint]);
 
@@ -2781,12 +2937,12 @@ describe('sibling copies of one platform message', () => {
   });
 
   it('does not deliver a message again when the agent group whose copy was delivered holds a second copy', async () => {
-    copyOf('z:ag-a-codex', 'ag-a-codex', 'The zeppelin hangar is owned by Quinlan.');
+    copyOf('z:ag-a-codex', 'ag-a-codex', 'The zeppelin hangar is owned by Testowner.');
     const first = await turn('Who owns the zeppelin hangar?');
     expect(ids(first)).toEqual(['z:ag-a-codex']);
 
-    copyOf('a:ag-a-codex', 'ag-a-codex', 'The zeppelin hangar is owned by Quinlan.');
-    copyOf('x:ag-a', 'ag-a', 'The zeppelin hangar is owned by Quinlan.');
+    copyOf('a:ag-a-codex', 'ag-a-codex', 'The zeppelin hangar is owned by Testowner.');
+    copyOf('x:ag-a', 'ag-a', 'The zeppelin hangar is owned by Testowner.');
     BEYOND_CANDIDATE_CUT.add('z:ag-a-codex');
     const again = await turn('Who owns the zeppelin hangar?', [first.conversationEvidence.excerpts[0]!.fingerprint]);
 

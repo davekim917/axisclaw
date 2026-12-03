@@ -107,14 +107,14 @@ jq -e '.pairIdentity == "required"' "$FIXTURE_DIR/completion-contract.json" >/de
   echo "expected SMOKE_CONTRACT_EXTRA not to be able to drop pairIdentity" >&2; exit 1; }
 # A contract that predates the field keeps its terms through a rewrite: the
 # run started without the requirement and must not have it land mid-run.
-jq 'del(.pairIdentity)' "$FIXTURE_DIR/completion-contract.json" > "$FIXTURE_DIR/.pre-2092" &&
-  mv "$FIXTURE_DIR/.pre-2092" "$FIXTURE_DIR/completion-contract.json"
+jq 'del(.pairIdentity)' "$FIXTURE_DIR/completion-contract.json" > "$FIXTURE_DIR/.pre-identity" &&
+  mv "$FIXTURE_DIR/.pre-identity" "$FIXTURE_DIR/completion-contract.json"
 scaffold contract "$FIXTURE_DIR" "$SHA" B1:browser S1:source --regenerate >/dev/null
 jq -e 'has("pairIdentity") | not' "$FIXTURE_DIR/completion-contract.json" >/dev/null || {
   echo "expected --regenerate over a pre-requirement contract to keep it without pairIdentity" >&2; exit 1; }
 # ...and one that carries it keeps it.
-jq '.pairIdentity = "required"' "$FIXTURE_DIR/completion-contract.json" > "$FIXTURE_DIR/.post-2092" &&
-  mv "$FIXTURE_DIR/.post-2092" "$FIXTURE_DIR/completion-contract.json"
+jq '.pairIdentity = "required"' "$FIXTURE_DIR/completion-contract.json" > "$FIXTURE_DIR/.post-identity" &&
+  mv "$FIXTURE_DIR/.post-identity" "$FIXTURE_DIR/completion-contract.json"
 scaffold contract "$FIXTURE_DIR" "$SHA" B1:browser S1:source --regenerate >/dev/null
 jq -e '.pairIdentity == "required"' "$FIXTURE_DIR/completion-contract.json" >/dev/null || {
   echo "expected --regenerate to keep a contract's pairIdentity requirement" >&2; exit 1; }
@@ -173,7 +173,7 @@ done
 # P1 regression: being the right ROLE is not the same as still OWNING the run.
 # `--takeover` (and an ordinary stale reclaim) flips the gate's activeRunId and
 # nothing else — a displaced coordinator kept writing markers into the run tree
-# its successor was now using, which is where pr1105's damage happened. Fail
+# its successor was now using, which is where the damage happens. Fail
 # closed on a state dir that cannot be read at all, too: an unverifiable claim
 # is not a claim.
 gate_owns "some-other-run"
@@ -488,13 +488,13 @@ mkdir -p "$EARLY/coordinator" "$EARLY/challenger"
 printf '# p\n' >"$EARLY/coordinator/preliminary.md"
 printf '# d\n' >"$EARLY/challenger/disposition.md"
 gate_owns "$(basename "$EARLY")"
-scaffold contract "$EARLY" "$SHA" B1:browser B2:browser:'permission crossings' >/dev/null
+scaffold contract "$EARLY" "$SHA" B1:browser B2:browser:'seed labels' >/dev/null
 [ -z "$(ls -A "$EARLY/markers" 2>/dev/null)" ] || { echo "fixture: expected no markers yet" >&2; exit 1; }
-OUT="$(scaffold contract "$EARLY" "$SHA" B1:browser B2:browser:'publish exports' 2>&1 || true)"
+OUT="$(scaffold contract "$EARLY" "$SHA" B1:browser B2:browser:'bed labels' 2>&1 || true)"
 jq -e '.ok == false and (.error | test("SAME sourceSha"))' <<<"$OUT" >/dev/null || {
   echo "expected a same-SHA re-scaffold with NO markers yet to be refused, got: $OUT" >&2
   exit 1; }
-jq -e '.lanes[1].title == "permission crossings"' "$EARLY/completion-contract.json" >/dev/null
+jq -e '.lanes[1].title == "seed labels"' "$EARLY/completion-contract.json" >/dev/null
 
 # N1-B regression: a contract file that exists but does NOT read as one
 # (truncated mid-write, corrupt) must refuse too. `-s`/parse-failure used to
@@ -503,7 +503,7 @@ jq -e '.lanes[1].title == "permission crossings"' "$EARLY/completion-contract.js
 scaffold marker "$EARLY" B1 pass 'stale one' >/dev/null
 scaffold marker "$EARLY" B2 pass 'stale two' >/dev/null
 : > "$EARLY/completion-contract.json"
-OUT="$(scaffold contract "$EARLY" "$SHA" B1:browser B2:browser:'publish exports' 2>&1 || true)"
+OUT="$(scaffold contract "$EARLY" "$SHA" B1:browser B2:browser:'bed labels' 2>&1 || true)"
 jq -e '.ok == false and (.error | test("truncated or corrupt"))' <<<"$OUT" >/dev/null || {
   echo "expected a truncated contract to refuse rather than fail open, got: $OUT" >&2
   exit 1; }
@@ -511,7 +511,7 @@ jq -e '.ok == false and (.error | test("truncated or corrupt"))' <<<"$OUT" >/dev
 # ...and --regenerate over a truncated contract must still bump PAST the
 # markers on disk. There are no lanes[] left to read, so a contract-only scan
 # would reset to 1 and re-bless the very markers it was asked to retire.
-scaffold contract "$EARLY" "$SHA" B1:browser B2:browser:'publish exports' --regenerate \
+scaffold contract "$EARLY" "$SHA" B1:browser B2:browser:'bed labels' --regenerate \
   | jq -e '.ok == true' >/dev/null
 jq -e 'all(.lanes[]; .generation == 2)' "$EARLY/completion-contract.json" >/dev/null || {
   echo "expected --regenerate over a truncated contract to bump past the markers on disk" >&2

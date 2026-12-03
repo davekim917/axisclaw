@@ -1,4 +1,7 @@
-/** Codex sanitizes env inheritance for stdio MCP servers; keep this forwarding narrow and explicit. */
+/**
+ * The built-in MCP server's env table, rendered into a provider's MCP config because a provider may not pass its own
+ * environment to stdio servers (Codex sanitizes it). The host and the runner run these same bytes.
+ */
 
 import path from 'path';
 

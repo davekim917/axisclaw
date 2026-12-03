@@ -368,14 +368,29 @@ function alertDeps(config: RunConfig): AlertDeps {
   };
 }
 
+function readStatus(config: RunConfig): Status | null {
+  try {
+    return (readJson(config.statusFile) as Status | undefined) ?? null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Fixed words only: a reason's path or text after its category's name, and a failure's message, can quote private
+ * text, and this goes to the journal.
+ */
+export function verdictLine(status: Status | null): string {
+  if (!status) return 'public export: failed, and no status was written';
+  if (status.status === 'ok') return 'public export: ok';
+  if (status.status === 'failed') return 'public export: failed';
+  const reasons = (status.held?.reasons ?? []).map((reason) => `${reason.source} ${reason.category.split(':')[0]}`);
+  return `public export: held ${status.held?.sha ?? 'unknown commit'}: ${[...new Set(reasons)].join(', ')}`;
+}
+
 async function alert(config: RunConfig): Promise<void> {
   try {
-    let status: Status | null = null;
-    try {
-      status = (readJson(config.statusFile) as Status | undefined) ?? null;
-    } catch {
-      status = null;
-    }
+    const status = readStatus(config);
     const outcome = await alertOwner(status, config.publicRemote === undefined, alertDeps(config));
     if (outcome === 'undelivered') process.stderr.write('public export: the owner alert was not delivered\n');
   } catch (error) {
@@ -438,11 +453,13 @@ async function main(): Promise<number> {
       fs.rmSync(config.statusFile, { force: true });
     }
     await alert(config);
+    process.stderr.write(`${verdictLine(readStatus(config))}\n`);
     return 1;
   }
 
   const code = await runExport(buildDeps(config));
   await alert(config);
+  process.stderr.write(`${verdictLine(readStatus(config))}\n`);
   return code;
 }
 

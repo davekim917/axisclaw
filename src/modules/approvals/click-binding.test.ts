@@ -721,17 +721,28 @@ describe('a press that is refused discloses nothing of the approval it named', (
     ]);
   });
 
-  it('an owner pressing a card that names another approver is told who can answer, and nothing is decided', async () => {
+  it('an owner pressing a card that names another approver answers it', async () => {
     await createUser({ id: 'slack:UMORGAN', kind: 'slack', display_name: 'Morgan', created_at: now() });
     await seedChoice('appr-named', 'named-card', ['slack:UMORGAN']);
 
     await click('appr-named', 0, 'UOWNER', 'named-card');
 
+    expect(answered.map((a) => a.userId)).toEqual([OWNER]);
+    expect(await getPendingApproval('appr-named')).toBeUndefined();
+    expect(ephemerals).toEqual([]);
+  });
+
+  it('anyone else pressing a card that names another approver is told who can answer, and nothing is decided', async () => {
+    await createUser({ id: 'slack:UMORGAN', kind: 'slack', display_name: 'Morgan', created_at: now() });
+    await seedChoice('appr-named', 'named-card', ['slack:UMORGAN']);
+
+    await click('appr-named', 0, 'UNOBODY', 'named-card');
+
     expect(answered).toEqual([]);
     expect((await getPendingApproval('appr-named'))?.status).toBe('pending');
     expect(bridgeEdits).toEqual([]);
     expect(ephemerals).toEqual([
-      { userId: 'UOWNER', message: 'Only Morgan can answer this card. Your click did not count.' },
+      { userId: 'UNOBODY', message: 'Only Morgan can answer this card. Your click did not count.' },
     ]);
   });
 
@@ -742,7 +753,7 @@ describe('a press that is refused discloses nothing of the approval it named', (
     }
     await seedChoice('appr-many', 'many-card', approvers);
 
-    await click('appr-many', 0, 'UOWNER', 'many-card');
+    await click('appr-many', 0, 'UNOBODY', 'many-card');
 
     expect(answered).toEqual([]);
     expect(ephemerals).toHaveLength(1);
@@ -867,7 +878,7 @@ describe('a copy of the card in a DM', () => {
     await seedChoice('appr-copy', 'real-card', ['slack:UMORGAN']);
     await copy('appr-copy', 'stub:DM-1', 'copy-card');
 
-    await click('appr-copy', 0, 'UOWNER', 'copy-card', 'DM-1');
+    await click('appr-copy', 0, 'UNOBODY', 'copy-card', 'DM-1');
 
     expect(answered).toEqual([]);
     expect((await getPendingApproval('appr-copy'))?.status).toBe('pending');

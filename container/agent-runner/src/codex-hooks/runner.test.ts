@@ -1,7 +1,13 @@
 import { describe, it, expect, beforeEach, afterEach } from 'bun:test';
 
 import { resetGuardCorePathsForTest, setGuardCorePathsForTest } from '../guard-core-paths.js';
-import { normalizeCodexHookInput, runPreToolUseChain } from './runner.js';
+import { normalizeCodexHookInput, runPreToolUseChain, type ArgvReader } from './runner.js';
+
+// The plugin's codex-guard reads a Codex argv with this core's `commandLineOf`; both sides must read one text.
+const REAL_CORE = '/home/ubuntu/plugins/bootstrap/plugins/workflow-agents/hooks/guards/block-destructive-core.ts';
+const realReader = async (): Promise<ArgvReader> =>
+  ((await import(REAL_CORE)) as { commandLineOf: ArgvReader }).commandLineOf;
+const SEND = 'gws gmail +send --to person8@fixture1.example.com --body hi';
 
 describe('normalizeCodexHookInput', () => {
   it('translates exec_command → Bash', () => {
@@ -14,25 +20,55 @@ describe('normalizeCodexHookInput', () => {
     expect(out.tool_name).toBe('Bash');
   });
 
-  it('joins array commands', () => {
-    const out = normalizeCodexHookInput({ tool_name: 'shell', tool_input: { command: ['ls', '-la'] } });
-    expect((out.tool_input as { command: string }).command).toBe('ls -la');
+  // The core is the bootstrap plugin's, installed on this host; the Actions runners cannot read it and have no
+  // locked install of its dependencies. Anywhere else a missing core fails these rows rather than skipping them.
+  describe.skipIf(process.env.GITHUB_ACTIONS === 'true')('with the installed plugin core', () => {
+    it('joins array commands', async () => {
+      const out = normalizeCodexHookInput(
+        { tool_name: 'shell', tool_input: { command: ['ls', '-la'] } },
+        await realReader(),
+      );
+      expect((out.tool_input as { command: string }).command).toBe('ls -la');
+    });
+
+    it.each([
+      [['bash', '-lc', 'git status'], 'git status'],
+      [['/bin/zsh', '-c', 'rm -rf build'], 'rm -rf build'],
+      [['echo', 'a; rm -rf ~'], "echo 'a; rm -rf ~'"],
+      [['bash', '-c', 'echo hi', 'extra'], "bash -c 'echo hi' extra"],
+      [['printf', "it's"], "printf 'it'\\''s'"],
+      [['bash', '-l', '-c', SEND], SEND],
+      [['bash', '--login', '-c', SEND], SEND],
+      [['bash', '-c', '--', SEND], SEND],
+    ])('reads argv %j as the command line %s, as the plugin guard reads it', async (argv, expected) => {
+      const read = await realReader();
+      const out = normalizeCodexHookInput({ tool_name: 'shell', tool_input: { command: argv } }, read);
+      expect((out.tool_input as { command: string }).command).toBe(expected);
+      expect(read(argv)).toBe(expected);
+    });
+
+    it('reads an array cmd the same way', async () => {
+      const out = normalizeCodexHookInput(
+        { tool_name: 'exec_command', tool_input: { cmd: ['bash', '-lc', 'ls -la'] } },
+        await realReader(),
+      );
+      expect((out.tool_input as { command: string }).command).toBe('ls -la');
+    });
   });
 
-  it.each([
-    [['bash', '-lc', 'git status'], 'git status'],
-    [['/bin/zsh', '-c', 'rm -rf build'], 'rm -rf build'],
-    [['echo', 'a; rm -rf ~'], "echo 'a; rm -rf ~'"],
-    [['bash', '-c', 'echo hi', 'extra'], "bash -c 'echo hi' extra"],
-    [['printf', "it's"], "printf 'it'\\''s'"],
-  ])('reads argv %j as the command line %s', (argv, expected) => {
-    const out = normalizeCodexHookInput({ tool_name: 'shell', tool_input: { command: argv } });
-    expect((out.tool_input as { command: string }).command).toBe(expected);
+  it('with no core to read argv, quotes only the words that need it and unwraps nothing', () => {
+    const out = normalizeCodexHookInput({ tool_name: 'shell', tool_input: { command: ['bash', '-lc', 'git status'] } });
+    expect((out.tool_input as { command: string }).command).toBe("bash -lc 'git status'");
+    const send = normalizeCodexHookInput({ tool_name: 'shell', tool_input: { command: SEND.split(' ') } });
+    expect((send.tool_input as { command: string }).command).toBe(SEND);
   });
 
-  it('reads an array cmd the same way', () => {
-    const out = normalizeCodexHookInput({ tool_name: 'exec_command', tool_input: { cmd: ['bash', '-lc', 'ls -la'] } });
-    expect((out.tool_input as { command: string }).command).toBe('ls -la');
+  it('a core that refuses the argv leaves it quoted, never empty', () => {
+    const refuse = () => {
+      throw new Error('BLOCKED: not an array of strings');
+    };
+    const out = normalizeCodexHookInput({ tool_name: 'shell', tool_input: { command: ['rm', 7] } }, refuse);
+    expect((out.tool_input as { command: string }).command).toBe('rm 7');
   });
 
   it('falls back to cmd when command absent', () => {
@@ -117,6 +153,18 @@ describe('runPreToolUseChain — guardrails', () => {
     // is prepended any more, so the chain returns a plain continue. The stdin
     // prefix is Claude-only and must not appear here.
     expect(out).toEqual({ continue: true });
+  });
+
+  it('rewrites a jest run in the shape Codex accepts: updatedInput only beside permissionDecision allow', async () => {
+    const command = 'npx jest src/a.test.ts';
+    const out = (await runPreToolUseChain({ tool_name: 'Bash', tool_input: { command } })) as {
+      hookSpecificOutput?: { hookEventName?: string; permissionDecision?: string; updatedInput?: { command?: string } };
+    };
+    expect(Object.keys(out.hookSpecificOutput ?? {}).sort()).toEqual(['hookEventName', 'permissionDecision', 'updatedInput']);
+    expect(out.hookSpecificOutput?.hookEventName).toBe('PreToolUse');
+    expect(out.hookSpecificOutput?.permissionDecision).toBe('allow');
+    expect(out.hookSpecificOutput?.updatedInput?.command).not.toBe(command);
+    expect(out.hookSpecificOutput?.updatedInput?.command).toContain(command);
   });
 
   it('allows /tmp-only git clone', async () => {
@@ -650,5 +698,36 @@ describe('runPreToolUseChain — one approval card per tool call (#833)', () => 
       tool_use_id: 'exec-raw-id',
     });
     expect(recorded().toolUseId).toBe('exec-raw-id');
+  });
+});
+
+describe('runPreToolUseChain — a Codex argv is read by the loaded guard core', () => {
+  const FIXTURE = new URL('./__test-fixtures__/guard-command-recorder/block-destructive-core.ts', import.meta.url)
+    .pathname;
+  let sink = '';
+  const saved = process.env.NANOCLAW_TEST_GUARD_COMMAND_SINK;
+  beforeEach(() => {
+    setGuardCorePathsForTest({ destructive: FIXTURE });
+    sink = `/tmp/nanoclaw-argv-reader-${process.pid}.jsonl`;
+    require('fs').rmSync(sink, { force: true });
+    process.env.NANOCLAW_TEST_GUARD_COMMAND_SINK = sink;
+  });
+  afterEach(() => {
+    resetGuardCorePathsForTest();
+    require('fs').rmSync(sink, { force: true });
+    if (saved === undefined) delete process.env.NANOCLAW_TEST_GUARD_COMMAND_SINK;
+    else process.env.NANOCLAW_TEST_GUARD_COMMAND_SINK = saved;
+  });
+
+  it.each([
+    ['command', ['bash', '-l', '-c', 'git status']],
+    ['cmd', ['bash', '-c', '--', 'git status']],
+  ])('argv given as %s', async (field, argv) => {
+    await runPreToolUseChain({ tool_name: 'exec_command', tool_input: { [field]: argv } });
+    const seen = (require('fs').readFileSync(sink, 'utf8') as string)
+      .trim()
+      .split('\n')
+      .map((l) => JSON.parse(l));
+    expect(seen).toEqual([`core-read:${JSON.stringify(argv)}`]);
   });
 });

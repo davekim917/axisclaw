@@ -86,7 +86,7 @@ async function loadDashboard(): Promise<void> {
       return { ...actual, DATA_DIR: testDir, ASSISTANT_NAME: 'Test Assistant' };
     });
     vi.doMock(path.join(root, 'src/env.ts'), () => ({ readEnvFile: () => ({}) }));
-    vi.doMock(path.join(root, 'src/log.ts'), () => ({ log: { info() {}, debug() {}, error() {} } }));
+    vi.doMock(path.join(root, 'src/log.ts'), () => ({ log: { info() {}, debug() {}, error() {} }, setLogScrubber() {} }));
     db = (await import(pathToFileURL(target.db).href)) as DbTestApi;
     dashboard = (await import(pathToFileURL(target.pusher).href)) as DashboardApi;
   } catch (error) {

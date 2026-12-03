@@ -14,10 +14,12 @@ import { createMessagingGroup } from '../../db/messaging-groups.js';
 import {
   createPendingApproval,
   createSession,
+  deletePendingApproval,
   getPendingApproval,
   updatePendingApprovalStatus,
 } from '../../db/sessions.js';
 import { setDeliveryAdapter, type ChannelDeliveryAdapter } from '../../delivery.js';
+import * as sessions from '../../db/sessions.js';
 import { inboundDbPath } from '../../mailbox/sqlite/paths.js';
 import { initSessionFolder } from '../../session-manager.js';
 import type { Session } from '../../types.js';
@@ -25,6 +27,7 @@ import { upsertUser } from '../permissions/db/users.js';
 import { upsertUserDm } from '../permissions/db/user-dms.js';
 import { grantRole } from '../permissions/db/user-roles.js';
 import { setWorkgroupApprovalsChannel } from './approvals-channel.js';
+import { recordCardCopy, recordOnceSettled } from './card-copies.js';
 import { sendCardPointer } from './card-pointer.js';
 import { registerChoiceHandler, retireChoice } from './choices.js';
 import { registerApprovalHandler, REJECT_WITH_REASON_VALUE } from './primitive.js';
@@ -44,9 +47,9 @@ vi.mock('../../config.js', async () => {
 
 const CHANNEL = 'slack-example';
 const WORK_PLATFORM = 'slack:C0WORK';
-const THREAD = 'slack:C0WORK:1786621514.008659';
-const CARD_TS = '1786621599.000100';
-const CARD_LINK = `https://example-labs.slack.com/archives/C0WORK/p1786621599000100?thread_ts=1786621514.008659&cid=C0WORK`;
+const THREAD = 'slack:C0WORK:1700000000.100001';
+const CARD_TS = '1700000085.000100';
+const CARD_LINK = `https://example-labs.slack.com/archives/C0WORK/p1700000085000100?thread_ts=1700000000.100001&cid=C0WORK`;
 
 vi.mock('../../channels/channel-registry.js', async (importOriginal) => {
   const actual = await importOriginal<typeof import('../../channels/channel-registry.js')>();
@@ -110,6 +113,12 @@ function insertInbound(content: Record<string, unknown>, opts: { kind?: string; 
   } finally {
     db.close();
   }
+}
+
+/** An answer that ran to the end: claimed, then its row deleted. */
+async function answerAndClose(approvalId: string): Promise<void> {
+  await updatePendingApprovalStatus(approvalId, 'approved');
+  await deletePendingApproval(approvalId);
 }
 
 function humanSays(userId: string, timestamp?: string): void {
@@ -237,7 +246,7 @@ describe('sendCardPointer', () => {
 
     expect(await sendCardPointer(approvalId, session)).toBe('copied-requester');
 
-    expect(delivered).toHaveLength(2);
+    expect(delivered).toHaveLength(4);
     expect(delivered[0]).toMatchObject({ channelType: CHANNEL, platformId: 'slack:D0REQ', threadId: null });
     expect(delivered[0].content).toEqual({
       type: 'ask_question',
@@ -247,9 +256,25 @@ describe('sendCardPointer', () => {
       options: [],
     });
     expect(delivered[1]).toMatchObject({ platformId: 'slack:D0REQ', threadId: null });
-    expect(delivered[1].text).toBe(`This is a copy of ${CARD_LINK}; answering either one closes both.`);
+    expect(delivered[1].text).toBe(`This is a copy of ${CARD_LINK}; answering it anywhere closes it everywhere.`);
+    expect(delivered.slice(2).map((d) => [d.platformId, d.content.type ?? d.text])).toEqual([
+      ['slack:D0ADMIN', 'ask_question'],
+      ['slack:D0ADMIN', `This is a copy of ${CARD_LINK}; answering it anywhere closes it everywhere.`],
+    ]);
     expect(JSON.parse((await getPendingApproval(approvalId))?.card_copies ?? '[]')).toEqual([
       { channel_type: CHANNEL, platform_id: 'slack:D0REQ', instance: CHANNEL, platform_message_id: 'pm-dm' },
+      { channel_type: CHANNEL, platform_id: 'slack:D0ADMIN', instance: CHANNEL, platform_message_id: 'pm-dm' },
+    ]);
+  });
+
+  it('copies the card to the others who can answer it when the requester who can answer has no reachable DM', async () => {
+    humanSays('U0NODM');
+    const approvalId = await card();
+
+    expect(await sendCardPointer(approvalId, session)).toBe('skipped-no-recipient');
+    expect(delivered.map((d) => [d.platformId, d.content.type ?? 'note'])).toEqual([
+      ['slack:D0ADMIN', 'ask_question'],
+      ['slack:D0ADMIN', 'note'],
     ]);
   });
 
@@ -265,7 +290,12 @@ describe('sendCardPointer', () => {
     );
 
     expect(await sendCardPointer(await card(), session)).toBe('copied-requester');
-    expect(delivered.map((d) => d.platformId)).toEqual(['slack:D0REQ', 'slack:D0REQ']);
+    expect(delivered.map((d) => d.platformId)).toEqual([
+      'slack:D0REQ',
+      'slack:D0REQ',
+      'slack:D0ADMIN',
+      'slack:D0ADMIN',
+    ]);
   });
 
   it('copies a card nobody asked for to its answerer, without an "asked" line: only bots and host notes are in the session', async () => {
@@ -276,14 +306,17 @@ describe('sendCardPointer', () => {
     expect(await sendCardPointer(approvalId, session)).toBe('copied-approver');
     expect(delivered.map((d) => d.platformId)).toEqual(['slack:D0ADMIN', 'slack:D0ADMIN']);
     expect(delivered[0].content).toMatchObject({ type: 'ask_question', questionId: approvalId });
-    expect(delivered[1].text).toBe(`This is a copy of ${CARD_LINK}; answering either one closes both.`);
+    expect(delivered[1].text).toBe(`This is a copy of ${CARD_LINK}; answering it anywhere closes it everywhere.`);
   });
 
-  it('sends nothing when nobody asked and the only named approver cannot answer the card', async () => {
+  it('sends no pointer when the only named approver cannot answer the card, and copies it to the owner, who can', async () => {
     const approvalId = await card({ action: CHOICE_ACTION, payload: { approvers: [REQUESTER] } });
 
     expect(await sendCardPointer(approvalId, session)).toBe('skipped-no-recipient');
-    expect(delivered).toHaveLength(0);
+    expect(delivered.map((d) => [d.platformId, d.content.type ?? 'note'])).toEqual([
+      ['slack:D0ADMIN', 'ask_question'],
+      ['slack:D0ADMIN', 'note'],
+    ]);
   });
 
   it('copies a card once: a second pointer for the same card sends nothing', async () => {
@@ -304,7 +337,7 @@ describe('sendCardPointer', () => {
     expect(delivered.map((d) => d.platformId)).toEqual(['slack:D0ADMIN', 'slack:D0ADMIN']);
     expect(delivered[0].content).toMatchObject({ type: 'ask_question', questionId: approvalId });
     expect(delivered[1].text).toBe(
-      `This is a copy of ${CARD_LINK}; answering either one closes both.\nRiley Requester asked, and can't answer this card.`,
+      `This is a copy of ${CARD_LINK}; answering it anywhere closes it everywhere.\nRiley Requester asked, and can't answer this card.`,
     );
   });
 
@@ -325,15 +358,35 @@ describe('sendCardPointer', () => {
     const approvalId = await card({ action: CHOICE_ACTION, payload: { approvers: [other] } });
 
     expect(await sendCardPointer(approvalId, session)).toBe('copied-approver');
-    expect(delivered.map((d) => d.platformId)).toEqual(['slack:D0OTHER', 'slack:D0OTHER']);
+    expect(delivered.map((d) => d.platformId)).toEqual([
+      'slack:D0OTHER',
+      'slack:D0OTHER',
+      'slack:D0ADMIN',
+      'slack:D0ADMIN',
+    ]);
   });
 
-  it('sends nothing when nobody who can answer the card is reachable', async () => {
+  it('does not tell the named approver that an owner who asked cannot answer', async () => {
+    humanSays('U0ADMIN');
+    const other = `${CHANNEL}:U0OTHER`;
+    await upsertUser({ id: other, kind: CHANNEL, display_name: 'Other Admin', created_at: now() });
+    await grantRole({ user_id: other, role: 'admin', agent_group_id: 'ag-1', granted_by: null, granted_at: now() });
+    await dmRow('mg-dm-other', 'slack:D0OTHER', other);
+
+    await sendCardPointer(await card({ action: CHOICE_ACTION, payload: { approvers: [other] } }), session);
+
+    expect(delivered[1].text).toBe(`This is a copy of ${CARD_LINK}; answering it anywhere closes it everywhere.`);
+  });
+
+  it('copies the card to the owner when the approver it names is unreachable', async () => {
     humanSays('U0REQ');
     const approvalId = await card({ action: CHOICE_ACTION, payload: { approvers: [`${CHANNEL}:U0GONE`] } });
 
     expect(await sendCardPointer(approvalId, session)).toBe('skipped-no-recipient');
-    expect(delivered).toHaveLength(0);
+    expect(delivered.map((d) => [d.platformId, d.content.type ?? 'note'])).toEqual([
+      ['slack:D0ADMIN', 'ask_question'],
+      ['slack:D0ADMIN', 'note'],
+    ]);
   });
 
   it('sends nothing for a card already posted into a DM', async () => {
@@ -368,7 +421,7 @@ describe('sendCardPointer', () => {
     const approvalId = await card({ threadId: 'slack:C0WORK:not-a-ts' });
 
     expect(await sendCardPointer(approvalId, session)).toBe('copied-requester');
-    expect(delivered[1].text).toBe('This is a copy of the card in work; answering either one closes both.');
+    expect(delivered[1].text).toBe('This is a copy of the card in work; answering it anywhere closes it everywhere.');
   });
 
   /** A delivery adapter whose card posts behave as `onCard` says; every other post lands. */
@@ -412,13 +465,70 @@ describe('sendCardPointer', () => {
 
     expect(await sendCardPointer(approvalId, session)).toBe(outcome);
 
-    const copies = delivered.filter((d) => d.content.type === 'ask_question');
+    const approverDm = dmPlatform === 'slack' ? 'slack:D0APPR' : 'discord:@me:D0APPR';
+    const toApprover = delivered.filter((d) => d.platformId === approverDm);
+    const copies = toApprover.filter((d) => d.content.type === 'ask_question');
     expect(copies.map((d) => d.content.question)).toEqual(outcome === 'copied-approver' ? [question] : []);
-    expect(delivered.at(-1)?.platformId).toBe(dmPlatform === 'slack' ? 'slack:D0APPR' : 'discord:@me:D0APPR');
+    expect(delivered.slice(0, toApprover.length)).toEqual(toApprover);
+    expect(delivered.slice(toApprover.length).map((d) => [d.platformId, d.content.type ?? 'note'])).toEqual([
+      ['slack:D0ADMIN', 'ask_question'],
+      ['slack:D0ADMIN', 'note'],
+    ]);
     if (outcome === 'sent-approver') {
-      expect(delivered.at(-1)?.text).toMatch(/^Your call is needed: Run the migration\? — /);
-      expect((await getPendingApproval(approvalId))?.card_copies).toBe('[]');
+      expect(toApprover.at(-1)?.text).toMatch(/^Your call is needed: Run the migration\? — /);
+      expect(JSON.parse((await getPendingApproval(approvalId))?.card_copies ?? '[]')).toEqual([
+        { channel_type: CHANNEL, platform_id: 'slack:D0ADMIN', instance: CHANNEL, platform_message_id: 'pm-dm' },
+      ]);
     }
+  });
+
+  describe('a card that something was posted ahead of', () => {
+    const BEFORE = {
+      text: 'The whole email, for the card that follows.',
+      files: [{ filename: 'email-x.txt', data: Buffer.from('all of it') }],
+    };
+    let sent: Array<{ platformId: string; content: Record<string, unknown>; files?: string[] }>;
+    function adapterThat(failBefore: boolean): void {
+      sent = [];
+      setDeliveryAdapter({
+        async deliver(_channelType, platformId, _threadId, _kind, content, files) {
+          const parsed = JSON.parse(content) as Record<string, unknown>;
+          sent.push({ platformId, content: parsed, ...(files ? { files: files.map((f) => f.filename) } : {}) });
+          if (failBefore && files) throw new Error('files.uploadV2 failed');
+          return 'pm-dm';
+        },
+        async deleteMessage() {},
+      });
+    }
+
+    it('posts it again just before the copy, so an approver answering the copy has it too', async () => {
+      humanSays('U0REQ');
+      const approvalId = await card();
+      adapterThat(false);
+      expect(await sendCardPointer(approvalId, session, BEFORE)).toBe('copied-requester');
+      expect(sent.map((d) => [d.platformId, d.content.type ?? d.content.text, d.files])).toEqual([
+        ['slack:D0REQ', BEFORE.text, ['email-x.txt']],
+        ['slack:D0REQ', 'ask_question', undefined],
+        ['slack:D0REQ', `This is a copy of ${CARD_LINK}; answering it anywhere closes it everywhere.`, undefined],
+        ['slack:D0ADMIN', BEFORE.text, ['email-x.txt']],
+        ['slack:D0ADMIN', 'ask_question', undefined],
+        ['slack:D0ADMIN', `This is a copy of ${CARD_LINK}; answering it anywhere closes it everywhere.`, undefined],
+      ]);
+    });
+
+    it('posts no copy when it cannot post it, only the link to the card where it is', async () => {
+      humanSays('U0REQ');
+      const approvalId = await card();
+      adapterThat(true);
+      expect(await sendCardPointer(approvalId, session, BEFORE)).toBe('sent-requester');
+      expect(sent.map((d) => [d.platformId, d.content.type ?? d.content.text])).toEqual([
+        ['slack:D0REQ', BEFORE.text],
+        ['slack:D0REQ', `Your call is needed: Run the migration? — ${CARD_LINK}`],
+        ['slack:D0ADMIN', BEFORE.text],
+        ['slack:D0ADMIN', `Your call is needed: Run the migration? — ${CARD_LINK}`],
+      ]);
+      expect((await getPendingApproval(approvalId))?.card_copies).toBe('[]');
+    });
   });
 
   it('falls back to the link alone when the copy comes back with no message id, and records nothing', async () => {
@@ -427,7 +537,12 @@ describe('sendCardPointer', () => {
     cardPostsDo(async () => undefined);
 
     expect(await sendCardPointer(approvalId, session)).toBe('sent-requester');
-    expect(delivered.map((d) => d.text)).toEqual([undefined, `Your call is needed: Run the migration? — ${CARD_LINK}`]);
+    expect(delivered.map((d) => [d.platformId, d.text])).toEqual([
+      ['slack:D0REQ', undefined],
+      ['slack:D0REQ', `Your call is needed: Run the migration? — ${CARD_LINK}`],
+      ['slack:D0ADMIN', undefined],
+      ['slack:D0ADMIN', `Your call is needed: Run the migration? — ${CARD_LINK}`],
+    ]);
     expect((await getPendingApproval(approvalId))?.card_copies).toBe('[]');
   });
 
@@ -456,7 +571,7 @@ describe('sendCardPointer', () => {
     });
 
     expect(await sendCardPointer(approvalId, session)).toBe('copied-requester');
-    expect(JSON.parse((await getPendingApproval(approvalId))?.card_copies ?? '[]')).toHaveLength(1);
+    expect(JSON.parse((await getPendingApproval(approvalId))?.card_copies ?? '[]')).toHaveLength(2);
   });
 
   it('still reports the copy when closing a late one fails', async () => {
@@ -466,7 +581,7 @@ describe('sendCardPointer', () => {
       async deliver(_channelType, _platformId, _threadId, _kind, content) {
         const parsed = JSON.parse(content) as { type?: string; operation?: string };
         if (parsed.operation === 'edit') throw new Error('message deleted');
-        if (parsed.type === 'ask_question') await updatePendingApprovalStatus(approvalId, 'approved');
+        if (parsed.type === 'ask_question') await answerAndClose(approvalId);
         return 'pm-late';
       },
     });
@@ -478,7 +593,7 @@ describe('sendCardPointer', () => {
     humanSays('U0REQ');
     const approvalId = await card();
     cardPostsDo(async () => {
-      await updatePendingApprovalStatus(approvalId, 'approved');
+      await answerAndClose(approvalId);
       return 'pm-late';
     });
 
@@ -488,7 +603,135 @@ describe('sendCardPointer', () => {
       messageId: 'pm-late',
       text: 'Run the migration?\n\nIt drops a column.\n\nNo longer open.',
       clearActions: true,
+      outcome: 'No longer open.',
     });
+  });
+
+  it('closes a posted copy it cannot record, so no unrecorded copy keeps live buttons', async () => {
+    humanSays('U0REQ');
+    const approvalId = await card();
+    await getDb().run('UPDATE pending_approvals SET card_copies = ? WHERE approval_id = ?', '{not json', approvalId);
+
+    expect(await sendCardPointer(approvalId, session)).toBe('copied-requester');
+
+    const closed = delivered
+      .filter((d) => d.content.operation === 'edit')
+      .map((d) => [d.platformId, d.content.clearActions]);
+    expect(closed).toEqual([
+      ['slack:D0REQ', true],
+      ['slack:D0ADMIN', true],
+    ]);
+  });
+
+  it('closes a posted copy when the stored list is valid JSON but not a list', async () => {
+    humanSays('U0REQ');
+    const approvalId = await card();
+    await getDb().run('UPDATE pending_approvals SET card_copies = ? WHERE approval_id = ?', '{}', approvalId);
+
+    expect(await sendCardPointer(approvalId, session)).toBe('copied-requester');
+
+    expect(
+      delivered.filter((d) => d.content.operation === 'edit').map((d) => [d.platformId, d.content.clearActions]),
+    ).toEqual([
+      ['slack:D0REQ', true],
+      ['slack:D0ADMIN', true],
+    ]);
+  });
+
+  it('gives up on an open card whose stored list is not JSON, rather than throwing or waiting it out', async () => {
+    const approvalId = await card();
+    await getDb().run('UPDATE pending_approvals SET card_copies = ? WHERE approval_id = ?', '{not json', approvalId);
+    const copy = { channel_type: CHANNEL, platform_id: 'slack:D0REQ', instance: null, platform_message_id: 'pm-dm' };
+
+    await expect(recordOnceSettled(approvalId, copy)).resolves.toBe(false);
+    expect((await getPendingApproval(approvalId))?.card_copies).toBe('{not json');
+  });
+
+  it('records a copy whose first append met a click that claimed the card and then gave it back', async () => {
+    humanSays('U0REQ');
+    const approvalId = await card({ action: CHOICE_ACTION });
+    const realAppend = sessions.appendPendingApprovalCardCopy;
+    let calls = 0;
+    const append = vi.spyOn(sessions, 'appendPendingApprovalCardCopy').mockImplementation(async (id, json) => {
+      calls++;
+      if (calls === 1) {
+        // The copy lands while a click holds the card; its relay then fails and gives the card back.
+        await updatePendingApprovalStatus(approvalId, 'approved');
+        setTimeout(() => void updatePendingApprovalStatus(approvalId, 'pending'), 300);
+        return realAppend(id, json);
+      }
+      if (calls === 2) {
+        // A second click claims the reopened card just as the wait tries again, and gives it back as well.
+        await updatePendingApprovalStatus(approvalId, 'approved');
+        const recorded = await realAppend(id, json);
+        await updatePendingApprovalStatus(approvalId, 'pending');
+        return recorded;
+      }
+      return realAppend(id, json);
+    });
+    try {
+      await sendCardPointer(approvalId, session);
+    } finally {
+      append.mockRestore();
+    }
+
+    expect(delivered.filter((d) => d.content.operation === 'edit')).toEqual([]);
+    expect(
+      JSON.parse((await getPendingApproval(approvalId))?.card_copies ?? '[]').map(
+        (c: { platform_id: string }) => c.platform_id,
+      ),
+    ).toEqual(['slack:D0ADMIN']);
+  });
+
+  it('records a copy when a click claims the card during the retry and the relay then gives it back in time', async () => {
+    humanSays('U0REQ');
+    const approvalId = await card({ action: CHOICE_ACTION });
+    const realAppend = sessions.appendPendingApprovalCardCopy;
+    let calls = 0;
+    const append = vi.spyOn(sessions, 'appendPendingApprovalCardCopy').mockImplementation(async (id, json) => {
+      calls++;
+      if (calls <= 3) {
+        // Each try meets a click that has just claimed the card; the third relay gives it back only after a while.
+        await updatePendingApprovalStatus(approvalId, 'approved');
+        const recorded = await realAppend(id, json);
+        if (calls < 3) await updatePendingApprovalStatus(approvalId, 'pending');
+        else setTimeout(() => void updatePendingApprovalStatus(approvalId, 'pending'), 600);
+        return recorded;
+      }
+      return realAppend(id, json);
+    });
+    try {
+      await sendCardPointer(approvalId, session);
+    } finally {
+      append.mockRestore();
+    }
+
+    expect(calls).toBeGreaterThan(3);
+    expect(delivered.filter((d) => d.content.operation === 'edit')).toEqual([]);
+    expect(
+      JSON.parse((await getPendingApproval(approvalId))?.card_copies ?? '[]').map(
+        (c: { platform_id: string }) => c.platform_id,
+      ),
+    ).toEqual(['slack:D0ADMIN']);
+  });
+
+  it('keeps a copy that lands while an answer is being relayed open, and records it, when the card opens again', async () => {
+    humanSays('U0REQ');
+    const approvalId = await card({ action: CHOICE_ACTION });
+    cardPostsDo(async () => {
+      await updatePendingApprovalStatus(approvalId, 'approved');
+      setTimeout(() => void updatePendingApprovalStatus(approvalId, 'pending'), 300);
+      return 'pm-held';
+    });
+
+    await sendCardPointer(approvalId, session);
+
+    expect(delivered.filter((d) => d.content.operation === 'edit')).toEqual([]);
+    expect(
+      JSON.parse((await getPendingApproval(approvalId))?.card_copies ?? '[]').map(
+        (c: { platform_message_id: string }) => c.platform_message_id,
+      ),
+    ).toContain('pm-held');
   });
 
   it('never throws when the DM delivery fails', async () => {
@@ -533,7 +776,10 @@ describe('sendCardPointer with a workgroup approvals channel', () => {
 
     expect(await sendCardPointer(approvalId, session)).toBe('queued');
 
-    expect(delivered).toHaveLength(1);
+    expect(delivered.slice(1).map((d) => [d.platformId, d.content.type ?? 'note'])).toEqual([
+      ['slack:D0ADMIN', 'ask_question'],
+      ['slack:D0ADMIN', 'note'],
+    ]);
     expect(delivered[0]).toMatchObject({ channelType: QUEUE_BOT, platformId: QUEUE, threadId: null });
     expect(delivered[0].content).toEqual({
       type: 'ask_question',
@@ -542,7 +788,22 @@ describe('sendCardPointer with a workgroup approvals channel', () => {
       question: `It drops a column.\n\nFrom ${CARD_LINK}.\n\nRiley Requester asked, and can't answer this card.`,
       options: [],
     });
-    expect(JSON.parse((await getPendingApproval(approvalId))?.card_copies ?? '[]')).toEqual([QUEUE_COPY]);
+    expect(JSON.parse((await getPendingApproval(approvalId))?.card_copies ?? '[]')).toEqual([
+      QUEUE_COPY,
+      { channel_type: CHANNEL, platform_id: 'slack:D0ADMIN', instance: CHANNEL, platform_message_id: 'pm-dm' },
+    ]);
+  });
+
+  it('posts a card narrowed past an owner requester into the channel for the person it names', async () => {
+    humanSays('U0ADMIN');
+    const other = `${CHANNEL}:U0OTHER`;
+    await upsertUser({ id: other, kind: CHANNEL, display_name: 'Other Admin', created_at: now() });
+    await grantRole({ user_id: other, role: 'admin', agent_group_id: 'ag-1', granted_by: null, granted_at: now() });
+
+    const approvalId = await card({ action: CHOICE_ACTION, payload: { approvers: [other] } });
+
+    expect(await sendCardPointer(approvalId, session)).toBe('queued');
+    expect(delivered.map((d) => d.platformId)).toEqual([QUEUE, 'U0OTHER', 'U0OTHER', 'slack:D0ADMIN', 'slack:D0ADMIN']);
   });
 
   it('posts a card nobody asked for into the channel, with no "asked" line', async () => {
@@ -551,6 +812,8 @@ describe('sendCardPointer with a workgroup approvals channel', () => {
     expect(await sendCardPointer(approvalId, session)).toBe('queued');
     expect(delivered.map((d) => [d.platformId, d.content.question])).toEqual([
       [QUEUE, `It drops a column.\n\nFrom ${CARD_LINK}.`],
+      ['slack:D0ADMIN', 'It drops a column.'],
+      ['slack:D0ADMIN', undefined],
     ]);
   });
 
@@ -558,7 +821,12 @@ describe('sendCardPointer with a workgroup approvals channel', () => {
     humanSays('U0REQ');
 
     expect(await sendCardPointer(await card(), session)).toBe('copied-requester');
-    expect(delivered.map((d) => d.platformId)).toEqual(['slack:D0REQ', 'slack:D0REQ']);
+    expect(delivered.map((d) => d.platformId)).toEqual([
+      'slack:D0REQ',
+      'slack:D0REQ',
+      'slack:D0ADMIN',
+      'slack:D0ADMIN',
+    ]);
   });
 
   it('falls back to the DM copy when the channel post fails, so the card is never stranded', async () => {
@@ -580,11 +848,11 @@ describe('sendCardPointer with a workgroup approvals channel', () => {
     ]);
   });
 
-  it('posts nothing into the channel for a card nobody can answer', async () => {
+  it('posts nothing into the channel for a card only the owner can answer, and copies it to the owner', async () => {
     const approvalId = await card({ action: CHOICE_ACTION, payload: { approvers: [REQUESTER] } });
 
     expect(await sendCardPointer(approvalId, session)).toBe('skipped-no-recipient');
-    expect(delivered).toHaveLength(0);
+    expect(delivered.map((d) => d.platformId)).toEqual(['slack:D0ADMIN', 'slack:D0ADMIN']);
   });
 
   it.each([
@@ -628,7 +896,10 @@ describe('sendCardPointer with a workgroup approvals channel', () => {
     ]);
     expect(
       delivered.filter((d) => d.content.operation === 'edit').map((d) => [d.platformId, d.content.messageId]),
-    ).toEqual([[WORK_PLATFORM, CARD_TS]]);
+    ).toEqual([
+      [WORK_PLATFORM, CARD_TS],
+      ['slack:D0ADMIN', 'pm-dm'],
+    ]);
   });
 
   it('closes the channel copy in place when it cannot be deleted', async () => {
@@ -650,6 +921,7 @@ describe('sendCardPointer with a workgroup approvals channel', () => {
     expect(edits.map((d) => [d.channelType, d.platformId, d.content.messageId, d.content.clearActions])).toEqual([
       [CHANNEL, WORK_PLATFORM, CARD_TS, true],
       [QUEUE_BOT, QUEUE, 'pm-queue', true],
+      [CHANNEL, 'slack:D0ADMIN', 'pm-dm', true],
     ]);
   });
 
@@ -657,7 +929,7 @@ describe('sendCardPointer with a workgroup approvals channel', () => {
     const approvalId = await card({ action: ADMIN_GATE_ACTION });
     setDeliveryAdapter({
       async deliver() {
-        await updatePendingApprovalStatus(approvalId, 'approved');
+        await answerAndClose(approvalId);
         return 'pm-queue';
       },
       async deleteMessage(channelType, platformId, _threadId, messageId, instance) {
@@ -688,6 +960,7 @@ describe('sendCardPointer with a workgroup approvals channel', () => {
     expect(delivered.map((d) => [d.channelType, d.platformId])).toEqual([
       [QUEUE_BOT, 'U0ADMIN'],
       [CHANNEL, WORK_PLATFORM],
+      [CHANNEL, 'slack:D0ADMIN'],
     ]);
   });
 
@@ -699,6 +972,8 @@ describe('sendCardPointer with a workgroup approvals channel', () => {
     expect(delivered.map((d) => [d.channelType, d.platformId])).toEqual([
       ['slack-elsewhere', 'U0FAR'],
       ['slack-elsewhere', 'U0FAR'],
+      [CHANNEL, 'slack:D0ADMIN'],
+      [CHANNEL, 'slack:D0ADMIN'],
     ]);
   });
 
@@ -726,5 +1001,27 @@ describe('sendCardPointer with a workgroup approvals channel', () => {
     await click(approvalId, { channelType: QUEUE_BOT, platformId: QUEUE, messageId: 'pm-queue' }, 'U0ADMIN');
 
     expect(await getPendingApproval(approvalId)).toBeUndefined();
+  });
+});
+
+describe('closing a choice card', () => {
+  it('also closes a copy recorded after the closing path read the card', async () => {
+    const approvalId = await card({ action: CHOICE_ACTION });
+    const readEarlier = (await getPendingApproval(approvalId))!;
+    await recordCardCopy(approvalId, {
+      channel_type: CHANNEL,
+      platform_id: 'slack:D0LATE',
+      instance: CHANNEL,
+      platform_message_id: 'pm-late',
+    });
+
+    expect(await retireChoice(readEarlier, 'Expired')).toBe(true);
+
+    expect(
+      delivered.filter((d) => d.content.operation === 'edit').map((d) => [d.platformId, d.content.messageId]),
+    ).toEqual([
+      [WORK_PLATFORM, CARD_TS],
+      ['slack:D0LATE', 'pm-late'],
+    ]);
   });
 });

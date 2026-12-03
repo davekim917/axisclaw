@@ -44,9 +44,10 @@ regeneration, adversarial verification, a gap analysis), runs on a frontier
 model at `high` effort. There is no list of approved models, because vendors
 ship new frontier models faster than a list can be edited. Routine reviews
 default to **Opus on Claude** (`--model opus`, or a subagent's `opus` alias) and
-**`gpt-6.1-sol` on Codex** (`codex exec -m gpt-6.1-sol`, passed explicitly
-because an alternate `CODEX_HOME` may configure no model); `opencode run` uses
-its configured model unless given `-m`. `gpt-6-astra` and Fable review only
+**Sol on Codex** (`codex-exec.sh -m sol`: the wrapper turns the family word into
+the fleet's current Sol id at call time and passes that id to every account it
+tries, so a fallback `CODEX_HOME` with no configured model runs the same one);
+`opencode run` uses its configured model unless given `-m`. Astra and Fable review only
 when a human explicitly asks for that model in the request — never by default,
 by inheritance, or because the dispatching session runs on one — and a receipt
 naming either cites that request (who, when, and a link or message id). Effort is a runtime setting — a native spawn's own field, or
@@ -69,13 +70,14 @@ Gemini 3.8-flash are frontier-class; `gemini-3.5-flash-lite` is refused for
 name carries none of those words passes until it is added.
 
 The reviewer reports its **exact model id from its own runtime** — a Claude
-subagent from its system prompt, Codex from the `-m` it ran with or
-`codex exec`'s session metadata, OpenCode from `-m` — as that first word, and
-the receipt's `--reviewer` copies it verbatim, e.g. `claude-opus-5 (opus)`,
-`gpt-6.1-sol high (codex exec)` or `opencode/deepseek-v4.1-flash (opencode run)`.
+subagent from its system prompt, Codex from the `codex-exec: model=<id>` line
+the wrapper prints or `codex exec`'s session metadata, OpenCode from `-m` — as
+that first word, and the receipt's `--reviewer` copies it verbatim, e.g.
+`claude-opus-5 (opus)`, `<printed id> high (codex exec)` or
+`opencode/deepseek-v4.1-flash (opencode run)`.
 Everything after the first word is free text. Nobody has to be free for this:
 the author may start that reviewer as a fresh process
-(`container/skills/pr-review-loop/scripts/codex-exec.sh -m gpt-6.1-sol -c model_reasoning_effort=high`,
+(`container/skills/pr-review-loop/scripts/codex-exec.sh -m sol -c model_reasoning_effort=high`,
 which moves to the next Codex account once on a usage limit,
 `claude -p --model opus --effort high --safe-mode --no-session-persistence
 --permission-mode plan --tools '' --strict-mcp-config --output-format json < prompt`,
@@ -85,6 +87,24 @@ container signed in with an OAuth token only that tool-less form reaches the
 runner's credentials, and any other flag set fails with "Not logged in" (see
 [agent-runner-details.md](agent-runner-details.md)). With no tools, the prompt
 must carry the diff and the files.
+
+A substitute reviewer run on Claude also gets the PR body, then
+`container/skills/pr-review-loop/references/claims-and-guards.md` verbatim,
+before this policy, and its receipt body carries the line
+`Prompt: claims-and-guards`. The file has it list the body's claims, block a
+finding that the code at head shows makes one false, apply the safety-guard
+rule below, and still review for destructive defects. Reviewers on other providers do not get it; its effect
+was measured on Claude reviewing from a prompt alone. Its retire signal is a
+claim-based block caused by a wording nit: one whose right fix edits the PR
+body without changing what it says the change does. A claim the code at head
+shows false is the policy working, not the signal. Read it from the stored
+substitute receipts carrying that line, where a claim-based finding quotes
+the claim. Take the first 10 claim-based blocking findings in those
+receipts, or every one posted in the first four weeks after this paragraph
+landed if there are fewer; when
+most of them (6 of 10, or a majority of a smaller set) were wording nits,
+remove the file, this paragraph and the pr-review-loop skill's sentence that
+hands the file to a Claude substitute.
 
 Record a durable review receipt tied to the exact final SHA: reviewer and
 runtime, complete-diff and relevant-file scope, outcome, and every finding with
@@ -135,7 +155,7 @@ are independent of each other:
 
 - **Who may review.** Any frontier model; nothing to edit when a new one
   ships. Eligibility is not dispatch: routine reviews still run on the Opus /
-  `gpt-6.1-sol` defaults above, and `gpt-6-astra` or Fable only on an explicit
+  Sol defaults above, and Astra or Fable only on an explicit
   human request. Only the small-tier denylist, `REVIEWER_DENIED_TIERS` in
   `container/skills/pr-review-loop/scripts/codex-review.sh`, changes — add a
   word when a vendor names a new small tier.
@@ -159,17 +179,23 @@ merge-check re-reads the receipt against the current rule. Add a tier word only
 for a genuinely small tier.
 
 **Which reviewer is dispatched** follows the defaults above — Opus or
-`gpt-6.1-sol` routinely, `gpt-6-astra` or Fable only on an explicit human
+Sol routinely, Astra or Fable only on an explicit human
 request; within those, a reviewer is chosen for independence from the
 artifact's author, not for a worker tier.
 
 Containers read the generated config at spawn, so an effort change reaches a
 running agent only when its container restarts on the new image.
 
+## Who may merge
+
+Review decides whether a head may merge; it does not decide who merges it. A host can limit repos to their repository Anderton, or open one to any Anderton on its checkout, so `codex-review.sh merge` refuses everyone else with exit 32 and they hand the approved PR to whoever the refusal names. The list, its file and its limits are in [Build & Runtime](build-and-runtime.md#single-deployer-mode-and-merge-authority).
+
 ## Review notes and fix links
 
-Before writing or reviewing code, the author and the reviewer read
-`docs/review-notes.md` and every `docs/review-notes/<PR>.md` fragment.
+Before writing or reviewing code, the author and the reviewer read the
+`## Classes` registry in `docs/review-notes.md`. Consult historical fragments
+under `docs/review-notes/*.md` on demand (for example, by grepping a class name
+or touched module) rather than bulk-reading every fragment.
 
 Every review verdict this fleet produces is posted as a receipt
 (`codex-review.sh receipt`), `changes` included: a verdict that stays in chat
@@ -206,8 +232,16 @@ without one, which is where that fix belongs.
 
 When the PR carries `risk:*` dimension labels, they scope the reviewer's
 brief. Labels are for reading: `codex-review.sh scope` decides whether a head
-is reviewed at all from the PR's changed files, and a label can only add
-review, never remove it.
+is reviewed at all from the PR's changed files and the base's `requireReview`
+setting, and a label can only add review, never remove it.
+
+In a risk-scoped repo whose base branch sets `"requireReview": true` in
+`.github/pr-review-loop.json`, every PR needs an approving review of its exact
+head before it merges, whatever files it changes: `scope` answers `review` for
+it, and `merge-check` takes the same evidence it takes for a `risk:high` PR.
+NanoClaw sets it. Without it, a PR that `scope` answers `skip` for merges on
+green CI. The base's setting decides, so a PR that changes it is judged by the
+old one, and a setting that cannot be read as a boolean counts as on.
 
 Every `fix` PR carries `Fixes-PR: #<n>`, naming the PR it fixes, or
 `Fixes-PR: none` in its body; `codex-review.sh merge-check` enforces it. A
@@ -268,15 +302,28 @@ automated review, QA, humans using the thing.
   or reported wrong; tenant or scope isolation breached; auth or permission
   bypassed; credentials exposed; a migration whose undo does not exist.
   Blocks at any round; no deadline lowers the bar.
+- **Blocks — a safety guard weakened.** A change that lets through something
+  the base's safety guard stopped (the destructive-command guard, a permission
+  check, the secret scanner, any guard whose job is to refuse an action) blocks,
+  as a permission bypass. A gap the guard already had at the base is recorded
+  like any other non-destructive finding; it does not block. Example: a parser
+  change that lets a force-push past the destructive-command guard blocks; a
+  force-push spelling the guard never caught is recorded.
 - **Does not block — record it and merge.** Everything else, including real
   defects that are narrow, cosmetic, adjacent, pre-existing, or hardening
   niceties. Record the finding wherever the deployment collects them, link
   it from the thread, resolve the thread, merge.
-- **Exception — a finding that contradicts a claim in the PR body never
-  merely gets recorded, at any severity.** Fix the code or fix the body.
-  Pasted test output is a claim. Correcting the body is usually the right
-  branch — it costs no push, so review coverage at head stands, and the
-  finding stays recorded.
+- **Exception — a finding that contradicts a behavioral, security, scope, or
+  test-outcome claim (passes, failures, skips, or coverage) in the PR body
+  never merely gets recorded, at any severity.** Fix the code or fix the body.
+  Pasted test output is a test-outcome claim. Correcting the body is usually
+  the right branch — it costs no push, so review coverage at head stands, and
+  the finding stays recorded. Purely clerical or non-behavioral PR-body
+  inaccuracies on unchanged code — e.g. off-by-one line-number citations,
+  stale test totals, or historical phrasing that does not misstate behavior,
+  security, scope, or test pass/fail/skip/coverage outcomes — do not trigger
+  this exception: record them as non-blocking `P3` notes rather than forcing
+  an `outcome=changes` re-review loop.
 
 State the classification in one line in the thread. An unnamed call cannot
 be overruled, and a human overruling you is the point.

@@ -2,6 +2,7 @@
 import { getOutboundDb, openInboundDb } from '../../mailbox/sqlite/connection.js';
 import { isClearCommand } from '../../formatter.js';
 import type { MessageInRow } from '../../db/messages-in.js';
+import { isProviderFallbackReturnNotice } from '../../pending-batch.js';
 
 // inbound.db is opened read-only, so an older session DB without on_wake degrades instead of ALTERing.
 let _hasOnWake: boolean | null = null;
@@ -118,6 +119,11 @@ export function retainCompleteRecallUnits(rows: MessageInRow[]): MessageInRow[] 
   });
 }
 
+export interface PendingSelectionOptions {
+  /** Primary containers keep `provider_fallback_return` eligible across all polls; fallback containers keep `on_wake = 0`. */
+  includeOnWakeProviderReturn?: boolean;
+}
+
 /**
  * Most recent `limit` logical trigger units, chronological, excluding rows acked in outbound.db. A
  * `recall-<X>` row and `<X>` are one unit, so a prompt boundary never splits the pair.
@@ -126,6 +132,7 @@ export function selectPendingRows(
   limit: number,
   isFirstPoll: boolean,
   diagnostics?: PendingSelectionDiagnostics,
+  options?: PendingSelectionOptions,
 ): MessageInRow[] {
   if (takeTickRepositoryBarrier()) return [];
   const inbound = openInboundDb();
@@ -137,17 +144,18 @@ export function selectPendingRows(
     const maxUnits = Math.max(1, Math.floor(limit));
     const recentLimit = maxUnits * 4 + 8;
     const wakeLimit = maxUnits + 2;
-    // +2: an exact bootstrap lookup, so a cold burst can't strand the once-per-context capability/index pair.
-    const inboundRowBudget = 2 * (recentLimit + wakeLimit) + 2;
+    // +3: exact lookups for bootstrap recall and a pending idle provider-return notice outside the unit budget.
+    const inboundRowBudget = 2 * (recentLimit + wakeLimit) + 3;
     if (diagnostics) {
       diagnostics.inboundRowsRead = 0;
       diagnostics.inboundRowBudget = inboundRowBudget;
     }
 
     const onWakeFilter = hasOnWakeColumn(inbound) && !isFirstPoll ? 'AND on_wake = 0' : '';
-    const dueFilter = `
+    const baseDueFilter = `
          status = 'pending'
-         AND (process_after IS NULL OR datetime(process_after) <= datetime('now'))
+         AND (process_after IS NULL OR datetime(process_after) <= datetime('now'))`;
+    const dueFilter = `${baseDueFilter}
          ${onWakeFilter}`;
     const recent = inbound
       .prepare(
@@ -184,11 +192,31 @@ export function selectPendingRows(
       )
       .get() as MessageInRow | undefined;
 
-    if (diagnostics) diagnostics.inboundRowsRead += recent.length + wakes.length + (bootstrap ? 1 : 0);
-    if (recent.length === 0 && wakes.length === 0 && !bootstrap) return [];
+    const providerReturnDueFilter = options?.includeOnWakeProviderReturn === true ? baseDueFilter : dueFilter;
+    const providerReturn = inbound
+      .prepare(
+        `SELECT * FROM messages_in
+         WHERE ${providerReturnDueFilter}
+           AND kind = 'system'
+           AND json_valid(content)
+           AND json_extract(content, '$.subtype') = 'provider_fallback_return'
+         ORDER BY seq DESC
+         LIMIT 1`,
+      )
+      .get() as MessageInRow | undefined;
+
+    if (diagnostics)
+      diagnostics.inboundRowsRead += recent.length + wakes.length + (bootstrap ? 1 : 0) + (providerReturn ? 1 : 0);
+    if (recent.length === 0 && wakes.length === 0 && !bootstrap && !providerReturn) return [];
 
     const candidateById = new Map<string, MessageInRow>();
-    for (const row of [...recent, ...wakes, ...(bootstrap ? [bootstrap] : [])]) candidateById.set(row.id, row);
+    for (const row of [
+      ...recent,
+      ...wakes,
+      ...(bootstrap ? [bootstrap] : []),
+      ...(providerReturn ? [providerReturn] : []),
+    ])
+      candidateById.set(row.id, row);
 
     // Complete recall pairs split by either window; at most one exact partner per candidate.
     const partnerIds = new Set<string>();
@@ -333,6 +361,24 @@ export function selectPendingRows(
       }
     }
 
+    // Pin a pending idle provider-return notice outside maxUnits so maxMessagesPerPrompt=1 still delivers it.
+    const providerReturnRow = paired.find((row) => {
+      if (row.kind !== 'system') return false;
+      try {
+        return (JSON.parse(row.content) as { subtype?: unknown }).subtype === 'provider_fallback_return';
+      } catch {
+        return false;
+      }
+    });
+    if (providerReturnRow) {
+      const returnKey = unitKey(providerReturnRow);
+      if (!selectedSet.has(returnKey)) {
+        selectedKeys.push(returnKey);
+        selectedSet.add(returnKey);
+      }
+      protectedKeys.add(returnKey);
+    }
+
     // Reverse the selected DESC rows so the prompt remains chronological.
     return paired.filter((m) => selectedSet.has(unitKey(m))).reverse();
   } finally {
@@ -362,12 +408,13 @@ function isSystemAuthored(m: MessageInRow): boolean {
  * `on_wake`. `continuation` is hardcoded by poll-loop.ts, which has no representative row.
  */
 export function classifyTrigger(rows: MessageInRow[]): TurnTrigger {
-  if (rows.some(isSystemAuthored)) {
-    return rows.some((m) => m.id.startsWith(CEILING_RESPAWN_ID_PREFIX)) ? 'ceiling_respawn' : 'on_wake';
+  const triggerRows = rows.filter((m) => !isProviderFallbackReturnNotice(m));
+  if (triggerRows.some(isSystemAuthored)) {
+    return triggerRows.some((m) => m.id.startsWith(CEILING_RESPAWN_ID_PREFIX)) ? 'ceiling_respawn' : 'on_wake';
   }
-  if (rows.some((m) => m.channel_type === 'agent')) return 'agent';
-  if (rows.some((m) => m.kind === 'task')) return 'scheduled';
-  if (rows.some((m) => m.kind === 'chat' || m.kind === 'chat-sdk')) return 'human';
+  if (triggerRows.some((m) => m.channel_type === 'agent')) return 'agent';
+  if (triggerRows.some((m) => m.kind === 'task')) return 'scheduled';
+  if (triggerRows.some((m) => m.kind === 'chat' || m.kind === 'chat-sdk')) return 'human';
   return 'unknown';
 }
 

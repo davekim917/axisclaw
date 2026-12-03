@@ -31,7 +31,7 @@ describe('coverage-risk-baseline.json covers every risk file', () => {
     );
     expect(
       missing,
-      'risk file(s) with no coverage floor: add each to coverage-risk-baseline.json at the value a coverage run measures (pnpm run test:coverage:risk, or gh workflow run ci-full.yml on the branch); "untested" is only for a file with no test at all',
+      'risk file(s) with no coverage floor: add each to coverage-risk-baseline.json at the value a coverage run measures. The full suite does not run on this host, so measure it in CI: gh workflow run ci-full.yml --ref <branch>, then gh run download <run-id> -n risk-coverage-reports and copy the file\'s value from coverage-risk-baseline-candidate.json. "untested" is only for a file with no test at all',
     ).toEqual([]);
   });
 });

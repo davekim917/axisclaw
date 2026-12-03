@@ -151,6 +151,11 @@ describe('central migration registry', () => {
       'discord-relay-posts',
       'workgroup-approvals-channel',
       'choice-receipt-answered-from',
+      'dispatch-context-sessions',
+      'thread-title-sent-strict',
+      'local-agent-channels',
+      'local-agent-bindings',
+      'container-config-owner-only',
     ]);
     const liveSchema = schemaObjects(live);
     // Canary: two empty snapshots compare equal, so assert the query actually

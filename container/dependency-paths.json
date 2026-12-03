@@ -34,7 +34,7 @@
     },
     "provider-opencode": {
       "description": "Agent turns through OpenCode in the container",
-      "tests": []
+      "tests": ["container/agent-runner/src/providers/opencode-live-path.test.ts"]
     },
     "mcp-tools": {
       "description": "The agent-runner's MCP servers and clients",
@@ -56,6 +56,7 @@
     "@slack/web-api": { "kind": "live", "paths": ["slack-inbound", "slack-outbound"] },
     "ws": { "kind": "dev" },
     "@onecli-sh/sdk": { "kind": "live", "paths": ["onecli-gateway"] },
+    "@resvg/resvg-js": { "kind": "runtime" },
 
     "@clack/core": { "kind": "runtime" },
     "@clack/prompts": { "kind": "runtime" },
@@ -146,6 +147,7 @@
     "docker:yq": { "kind": "runtime" },
     "docker:jq": { "kind": "runtime" },
     "docker:hex-cli": { "kind": "runtime" },
-    "docker:flowctl": { "kind": "runtime" }
+    "docker:flowctl": { "kind": "runtime" },
+    "docker:agy": { "kind": "runtime" }
   }
 }

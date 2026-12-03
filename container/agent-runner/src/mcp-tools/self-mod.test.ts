@@ -1,8 +1,10 @@
+import { Database } from 'bun:sqlite';
 import { afterEach, beforeEach, describe, expect, it, mock, spyOn } from 'bun:test';
 
+import { _setCentralDbForTest } from '../central-db.js';
 import { _resetConfig, _setConfigForTest } from '../config.js';
 import { getOutboundDb } from '../mailbox/sqlite/connection.js';
-import { getStickyEffort, getStickyModel } from '../modules/mailbox/index.js';
+import { getStickyEffort, getStickyModel, setStickyEffort, setStickyModel } from '../modules/mailbox/index.js';
 import { closeSessionDb, initTestSessionDb } from '../modules/mailbox/testing.js';
 
 const registeredToolNames: string[][] = [];
@@ -52,8 +54,13 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+  _setCentralDbForTest(null);
   closeSessionDb();
   _resetConfig();
+  delete process.env.NANOCLAW_PROVIDER_OVERRIDE;
+  delete process.env.NANOCLAW_PROVIDER_FALLBACK_APPLIED;
+  delete process.env.OPENCODE_MODEL;
+  delete process.env.OPENCODE_EFFORT;
 });
 
 /** Text of a tool result, for either outcome. */
@@ -151,10 +158,102 @@ describe('change_model sets the session-sticky model like the -m flag', () => {
     expect(text(await changeModel.handler({}))).toContain('slug is required');
     expect(text(await changeModel.handler({ slug: '   ' }))).toContain('slug is required');
     expect(text(await changeModel.handler({ slug: 'opus', effort: 'extreme' }))).toContain(
-      'effort must be one of: low, medium, high, max',
+      'effort must be one of: low, medium, high, xhigh, max',
+    );
+    expect(text(await changeModel.handler({ slug: 'opus', effort: 'ultra' }))).toContain(
+      'effort must be one of: low, medium, high, xhigh, max',
     );
     expect(getStickyModel()).toBeUndefined();
     expect(getStickyEffort()).toBeUndefined();
+  });
+
+  it('accepts xhigh on claude and codex, and excludes ultra from change_model on every provider', async () => {
+    const schemaEffort = (changeModel.tool.inputSchema.properties as { effort: { enum: string[] } }).effort;
+    expect(schemaEffort.enum).not.toContain('ultra');
+    expect(changeModel.tool.description).not.toContain('ultra');
+
+    _setConfigForTest({ provider: 'claude' });
+    expect((await changeModel.handler({ slug: 'opus', effort: 'xhigh' })).isError).toBeUndefined();
+    expect(getStickyEffort()).toBe('xhigh');
+    expect((await changeModel.handler({ slug: 'opus', effort: 'ultra' })).isError).toBe(true);
+    expect(getStickyEffort()).toBe('xhigh');
+
+    _setConfigForTest({ provider: 'codex' });
+    expect((await changeModel.handler({ slug: 'gpt-6.2-sol', effort: 'xhigh' })).isError).toBeUndefined();
+    expect(getStickyEffort()).toBe('xhigh');
+    expect((await changeModel.handler({ slug: 'gpt-6.2-sol', effort: 'max' })).isError).toBeUndefined();
+    expect(getStickyEffort()).toBe('max');
+    const codexUltra = await changeModel.handler({ slug: 'gpt-6.2-sol', effort: 'ultra' });
+    expect(codexUltra.isError).toBe(true);
+    expect(text(codexUltra)).toContain('effort must be one of: low, medium, high, xhigh, max');
+    expect(getStickyEffort()).toBe('max');
+
+    _setConfigForTest({ provider: 'agy' });
+    expect((await changeModel.handler({ slug: 'gemini-4-neon', effort: 'ultra' })).isError).toBe(true);
+
+    _setConfigForTest({ provider: 'opencode' });
+    expect((await changeModel.handler({ slug: 'opencode-go/kimi-k2.6', effort: 'xhigh' })).isError).toBe(true);
+    expect((await changeModel.handler({ slug: 'opencode-go/kimi-k2.6', effort: 'ultra' })).isError).toBe(true);
+  });
+
+  it('enforces model-specific Claude effort support before persisting', async () => {
+    _setConfigForTest({ provider: 'claude' });
+    const opus46 = await changeModel.handler({ slug: 'claude-opus-4-6[1m]', effort: 'xhigh' });
+    expect(opus46.isError).toBe(true);
+    expect(text(opus46)).toContain('does not support effort "xhigh"');
+    expect(getStickyModel()).toBeUndefined();
+    expect(getStickyEffort()).toBeUndefined();
+
+    const haiku45 = await changeModel.handler({ slug: 'claude-haiku-4-5', effort: 'low' });
+    expect(haiku45.isError).toBe(true);
+    expect(text(haiku45)).toContain('does not support effort');
+    expect(getStickyModel()).toBeUndefined();
+
+    const opus46Ok = await changeModel.handler({ slug: 'claude-opus-4-6[1m]', effort: 'max' });
+    expect(opus46Ok.isError).toBeUndefined();
+    expect(getStickyModel()).toBe('claude-opus-4-6[1m]');
+    expect(getStickyEffort()).toBe('max');
+  });
+
+  it('on opencode, takes a registry alias exactly as it takes the slug it names, deny list included', async () => {
+    process.env.NANOCLAW_OPENCODE_MODEL_ALIASES = JSON.stringify({ savant: 'subq/subq-savant-latest' });
+    const db = new Database(':memory:');
+    db.exec('CREATE TABLE denied_models (provider TEXT, slug TEXT, reason TEXT);');
+    _setCentralDbForTest(db);
+    try {
+      _setConfigForTest({ provider: 'opencode' });
+      db.prepare('INSERT INTO denied_models VALUES (?, ?, ?)').run('opencode', 'subq/subq-savant-latest', 'not yet');
+      for (const slug of ['savant', 'subq/subq-savant-latest']) {
+        const denied = await changeModel.handler({ slug });
+        expect(denied.isError).toBe(true);
+        expect(text(denied)).toContain('operator deny list (not yet)');
+      }
+      expect(getStickyModel()).toBeUndefined();
+
+      db.exec('DELETE FROM denied_models');
+      expect((await changeModel.handler({ slug: 'Savant', effort: 'high' })).isError).toBeUndefined();
+      expect(getStickyModel()).toBe('Savant');
+    } finally {
+      delete process.env.NANOCLAW_OPENCODE_MODEL_ALIASES;
+      db.close();
+    }
+  });
+
+  it('on agy, persists only the models and efforts its runner passes on', async () => {
+    _setConfigForTest({ provider: 'agy' });
+    for (const args of [{ slug: 'gemini-4-neon', effort: 'max' }, { slug: 'claude-opus-5[1m]' }]) {
+      expect((await changeModel.handler(args)).isError).toBe(true);
+    }
+    expect(text(await changeModel.handler({ slug: 'gemini-4-neon', effort: 'max' }))).toContain(
+      'effort must be one of: low, medium, high, xhigh',
+    );
+    expect(getStickyModel()).toBeUndefined();
+    expect(getStickyEffort()).toBeUndefined();
+
+    const result = await changeModel.handler({ slug: 'gemini-4-neon', effort: 'xhigh' });
+    expect(result.isError).toBeUndefined();
+    expect(getStickyModel()).toBe('gemini-4-neon');
+    expect(getStickyEffort()).toBe('xhigh');
   });
 
   it('refuses an OpenCode slug without a provider prefix', async () => {
@@ -229,6 +328,23 @@ describe('list_models inventories OpenCode slugs', () => {
     }
   });
 
+  it("reports a sticky registry alias as the slug it names, with that model's effort", async () => {
+    _setConfigForTest({ provider: 'opencode', agentGroupId: 'ag-1' });
+    setStickyModel('savant');
+    setStickyEffort('medium');
+    const savedAliases = process.env.NANOCLAW_OPENCODE_MODEL_ALIASES;
+    process.env.NANOCLAW_OPENCODE_MODEL_ALIASES = JSON.stringify({ savant: 'subq/subq-savant-latest' });
+    const spawn = fakeOpencode('subq/subq-savant-latest\n');
+    try {
+      const inventory = JSON.parse(text(await listModels.handler({}))) as { current: unknown };
+      expect(inventory.current).toEqual({ model: 'subq/subq-savant-latest', effort: 'high' });
+    } finally {
+      spawn.mockRestore();
+      if (savedAliases === undefined) delete process.env.NANOCLAW_OPENCODE_MODEL_ALIASES;
+      else process.env.NANOCLAW_OPENCODE_MODEL_ALIASES = savedAliases;
+    }
+  });
+
   it('reports a failed or unrunnable opencode as an error', async () => {
     _setConfigForTest({ provider: 'opencode', agentGroupId: 'ag-1' });
     let spawn = fakeOpencode('', 2, 'not logged in\n');
@@ -256,6 +372,133 @@ describe('list_models inventories OpenCode slugs', () => {
       expect(text(await listModels.handler({}))).toContain('No agent group ID');
     } finally {
       spawn.mockRestore();
+    }
+  });
+
+  it('queries denied_models using the active runtime provider during fallback instead of the DB primary provider', async () => {
+    const db = new Database(':memory:');
+    db.exec(`
+      CREATE TABLE container_configs (agent_group_id TEXT PRIMARY KEY, provider TEXT, model TEXT, effort TEXT);
+      CREATE TABLE denied_models (provider TEXT, slug TEXT, reason TEXT);
+    `);
+    db.prepare('INSERT INTO container_configs VALUES (?, ?, ?, ?)').run(
+      'ag-fallback',
+      'claude',
+      'claude-opus-5-5[1m]',
+      'high',
+    );
+    db.prepare('INSERT INTO denied_models VALUES (?, ?, ?)').run('opencode', 'opencode-go/blocked-model', 'cost');
+    db.prepare('INSERT INTO denied_models VALUES (?, ?, ?)').run(
+      'claude',
+      'opencode-go/allowed-model',
+      'wrong-provider',
+    );
+    _setCentralDbForTest(db);
+
+    process.env.NANOCLAW_PROVIDER_OVERRIDE = 'opencode';
+    process.env.NANOCLAW_PROVIDER_FALLBACK_APPLIED = '1';
+    _setConfigForTest({
+      provider: 'claude',
+      agentGroupId: 'ag-fallback',
+      providerFallback: { provider: 'opencode', model: 'opencode-go/allowed-model', effort: 'medium' },
+    });
+
+    const spawn = fakeOpencode('opencode-go/allowed-model\nopencode-go/blocked-model\n');
+    try {
+      const inventory = JSON.parse(text(await listModels.handler({}))) as {
+        provider: string;
+        current: { model: string | null; effort: string | null };
+        total: number;
+        denied: number;
+        grouped: Record<string, string[]>;
+      };
+      expect(inventory.provider).toBe('opencode');
+      expect(inventory.current).toEqual({ model: 'opencode-go/allowed-model', effort: 'medium' });
+      expect(inventory.total).toBe(1);
+      expect(inventory.denied).toBe(1);
+      expect(inventory.grouped).toEqual({ 'opencode-go': ['opencode-go/allowed-model'] });
+    } finally {
+      spawn.mockRestore();
+      db.close();
+    }
+  });
+
+  it('normalizes mixed-case provider names for denied_models and reports runtime env selectors under unpinned fallback', async () => {
+    const db = new Database(':memory:');
+    db.exec(`
+      CREATE TABLE container_configs (agent_group_id TEXT PRIMARY KEY, provider TEXT, model TEXT, effort TEXT);
+      CREATE TABLE denied_models (provider TEXT, slug TEXT, reason TEXT);
+    `);
+    db.prepare('INSERT INTO container_configs VALUES (?, ?, ?, ?)').run(
+      'ag-mixed',
+      'opencode',
+      'opencode-go/kimi-k2.6',
+      'high',
+    );
+    db.prepare('INSERT INTO denied_models VALUES (?, ?, ?)').run('opencode', 'opencode-go/blocked-model', 'cost');
+    _setCentralDbForTest(db);
+
+    const spawn = fakeOpencode('opencode-go/allowed-model\nopencode-go/blocked-model\n');
+    try {
+      // Mixed-case provider in container.json must still hit lowercase `denied_models.provider = 'opencode'`.
+      _setConfigForTest({ provider: 'OpenCode', agentGroupId: 'ag-mixed' });
+      const mixed = JSON.parse(text(await listModels.handler({}))) as {
+        provider: string;
+        denied: number;
+        total: number;
+      };
+      expect(mixed.provider).toBe('opencode');
+      expect(mixed.denied).toBe(1);
+      expect(mixed.total).toBe(1);
+
+      // Unpinned fallback has no fallback model/effort in container.json; effective runtime comes from OPENCODE_*.
+      process.env.NANOCLAW_PROVIDER_OVERRIDE = 'opencode';
+      process.env.NANOCLAW_PROVIDER_FALLBACK_APPLIED = '1';
+      process.env.OPENCODE_MODEL = 'opencode-go/deepseek-v4.1-flash';
+      process.env.OPENCODE_EFFORT = 'high';
+      _setConfigForTest({
+        provider: 'claude',
+        agentGroupId: 'ag-mixed',
+        providerFallback: { provider: 'opencode' },
+      });
+      const unpinned = JSON.parse(text(await listModels.handler({}))) as {
+        provider: string;
+        current: { model: string | null; effort: string | null };
+      };
+      expect(unpinned.provider).toBe('opencode');
+      expect(unpinned.current).toEqual({ model: 'opencode-go/deepseek-v4.1-flash', effort: 'high' });
+
+      // Primary OpenCode: host-resolved channel overrides in OPENCODE_* beat DB container_configs values.
+      delete process.env.NANOCLAW_PROVIDER_OVERRIDE;
+      delete process.env.NANOCLAW_PROVIDER_FALLBACK_APPLIED;
+      process.env.OPENCODE_MODEL = 'nvidia/moonshotai/kimi-k2.6';
+      process.env.OPENCODE_EFFORT = 'max';
+      _setConfigForTest({ provider: 'opencode', agentGroupId: 'ag-mixed' });
+      const channelOverride = JSON.parse(text(await listModels.handler({}))) as {
+        current: { model: string | null; effort: string | null };
+      };
+      expect(channelOverride.current).toEqual({ model: 'nvidia/moonshotai/kimi-k2.6', effort: 'max' });
+
+      // Retained Claude sticky model is discarded under OpenCode fallback, while retained sticky effort `xhigh`
+      // is forwarded by the poll-loop and clamped by OpenCode runtime to `high` even when OPENCODE_EFFORT is `max`.
+      process.env.NANOCLAW_PROVIDER_OVERRIDE = 'opencode';
+      process.env.NANOCLAW_PROVIDER_FALLBACK_APPLIED = '1';
+      process.env.OPENCODE_MODEL = 'opencode-go/deepseek-v4.1-flash';
+      process.env.OPENCODE_EFFORT = 'max';
+      _setConfigForTest({
+        provider: 'claude',
+        agentGroupId: 'ag-mixed',
+        providerFallback: { provider: 'opencode' },
+      });
+      setStickyModel('claude-opus-5-5[1m]');
+      setStickyEffort('xhigh');
+      const retainedSticky = JSON.parse(text(await listModels.handler({}))) as {
+        current: { model: string | null; effort: string | null };
+      };
+      expect(retainedSticky.current).toEqual({ model: 'opencode-go/deepseek-v4.1-flash', effort: 'high' });
+    } finally {
+      spawn.mockRestore();
+      db.close();
     }
   });
 });

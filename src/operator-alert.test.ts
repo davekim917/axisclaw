@@ -1,7 +1,7 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 const mocks = vi.hoisted(() => ({
-  roleRows: [] as Array<{ user_id: string }>,
+  roleRows: [] as Array<{ user_id: string; priority?: number }>,
   deliver: vi.fn<(...a: unknown[]) => Promise<string>>(),
   ensureUserDm: vi.fn(),
   adapter: null as unknown,
@@ -25,8 +25,15 @@ vi.mock('./log.js', () => ({
   isSurvivableIoError: vi.fn(() => false),
 }));
 
-import { OPERATOR_ALERT_DEADLINE_MS, OPERATOR_ALERT_STEP_TIMEOUT_MS, notifyOperators } from './operator-alert.js';
+import {
+  HOST_NOTICE_HEADER,
+  OPERATOR_ALERT_DEADLINE_MS,
+  OPERATOR_ALERT_STEP_TIMEOUT_MS,
+  notifyOperators,
+} from './operator-alert.js';
 import { registerSecrets } from './secret-scrubber.js';
+import type { Adapter } from 'chat';
+import { createChatSdkBridge } from './channels/chat-sdk-bridge.js';
 
 beforeEach(() => {
   mocks.roleRows = [{ user_id: 'discord:owner-1' }];
@@ -144,6 +151,60 @@ describe('notifyOperators', () => {
     mocks.roleRows = [{ user_id: 'discord:owner-1' }, { user_id: 'slack:owner-1' }];
     expect(await notifyOperators('something broke')).toBe(true);
     expect(mocks.deliver).toHaveBeenCalledTimes(1);
+  });
+
+  it('tries the primary Discord bot before its siblings, keeping every other route in its usual place', async () => {
+    mocks.roleRows = [
+      { user_id: 'discord-codex:owner-1', priority: 0 },
+      { user_id: 'discord-opencode:owner-1', priority: 0 },
+      { user_id: 'discord:owner-1', priority: 0 },
+      { user_id: 'slack-team:owner-1', priority: 0 },
+      { user_id: 'slack:owner-1', priority: 0 },
+      { user_id: 'discord-codex:admin-2', priority: 1 },
+      { user_id: 'discord:admin-2', priority: 1 },
+    ];
+    mocks.ensureUserDm.mockResolvedValue(null);
+    expect(await notifyOperators('something broke')).toBe(false);
+    expect(mocks.ensureUserDm.mock.calls.map((c) => c[0])).toEqual([
+      'discord:owner-1',
+      'discord-codex:owner-1',
+      'discord-opencode:owner-1',
+      'slack-team:owner-1',
+      'slack:owner-1',
+      'discord:admin-2',
+      'discord-codex:admin-2',
+    ]);
+  });
+
+  it('opens every alert with a line saying the host sent it, not the agent', async () => {
+    await notifyOperators('something broke');
+    const body = JSON.parse(mocks.deliver.mock.calls[0]![4] as string) as { text: string };
+    expect(body.text).toBe(`${HOST_NOTICE_HEADER}\nsomething broke`);
+  });
+
+  it('with requireCompleteDelivery, an alert whose continuation fails through the real bridge is not delivered', async () => {
+    let posts = 0;
+    const bridge = createChatSdkBridge({
+      adapter: {
+        name: 'stub',
+        postMessage: async () => {
+          posts += 1;
+          if (posts === 2) throw new Error('connection reset');
+          return { id: `id-${posts}`, threadId: 'x', raw: {} };
+        },
+      } as unknown as Adapter,
+      supportsThreads: true,
+      maxTextLength: 120,
+    });
+    mocks.adapter = {
+      deliver: (_type: string, platformId: string, threadId: string | null, kind: string, content: string) =>
+        bridge.deliver(platformId, threadId, { kind, content: JSON.parse(content) }),
+    };
+    const long = `${'A'.repeat(100)}\n${'B'.repeat(100)}`;
+
+    expect(await notifyOperators(long, {}, { requireCompleteDelivery: true })).toBe(false);
+    posts = 0;
+    expect(await notifyOperators(long)).toBe(true);
   });
 
   it('falls over to the next recipient when the first is unreachable', async () => {

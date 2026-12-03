@@ -12,12 +12,12 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 SPG="$SCRIPT_DIR/scratch-pg"
 export SCRATCH_PG_ROOT
 SCRATCH_PG_ROOT="$(mktemp -d /tmp/scratch-pg-test.XXXXXX)"
-PORT=$((20000 + RANDOM % 20000))
+WORK="$(mktemp -d)"
 LISTENER=""
 cleanup() {
   [[ -n "$LISTENER" ]] && kill "$LISTENER" 2>/dev/null || true
   bash "$SPG" stop >/dev/null 2>&1 || true
-  rm -rf "$SCRATCH_PG_ROOT"
+  rm -rf "$SCRATCH_PG_ROOT" "$WORK"
 }
 trap cleanup EXIT
 
@@ -27,6 +27,24 @@ if ! ls /usr/lib/postgresql/*/bin/initdb >/dev/null 2>&1 && [[ -z "${SCRATCH_PG_
 fi
 
 fail() { echo "FAIL: $*" >&2; exit 1; }
+# A port the kernel reports free. Another process can still take it before postgres binds, so every start retries
+# on a fresh one when that attempt's own log says the address was in use.
+free_port() { python3 -c 'import socket; s = socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])'; }
+# start_scratch <root> [start args...]: sets START_PORT and START_OUT. Each attempt starts from an empty root, so
+# postgres writes a fresh postgres.log, kept as $WORK/<root>.<try>.log.
+start_scratch() {
+  local root="$1"; shift
+  local try log
+  for try in 1 2 3 4 5; do
+    START_PORT="$(free_port)"
+    if START_OUT="$(SCRATCH_PG_ROOT="$root" bash "$SPG" start --port "$START_PORT" "$@" 2>&1)"; then return 0; fi
+    log="$WORK/$(basename "$root").$try.log"
+    mv "$root/postgres.log" "$log" 2>/dev/null || : >"$log"
+    grep -qs 'Address already in use' "$log" || fail "start in $root: $START_OUT; postgres.log: $(cat "$log")"
+    find "$root" -mindepth 1 -delete
+  done
+  fail "start in $root: port taken on all $try tries; last postgres.log: $(cat "$log")"
+}
 refuses() {
   local want="$1"; shift
   local out
@@ -42,7 +60,9 @@ guard() {
 }
 
 # 1. Start brings up a cluster under /tmp on 127.0.0.1; a second start is a no-op on the same postmaster.
-bash "$SPG" start --port "$PORT" | grep -q "running on 127.0.0.1:$PORT" || fail "start"
+start_scratch "$SCRATCH_PG_ROOT"
+PORT="$START_PORT"
+grep -q "running on 127.0.0.1:$PORT" <<<"$START_OUT" || fail "start: $START_OUT"
 pid="$(sed -n 1p "$SCRATCH_PG_ROOT/data/postmaster.pid")"
 bash "$SPG" start | grep -q "already running on 127.0.0.1:$PORT" || fail "second start not a no-op"
 [[ "$(sed -n 1p "$SCRATCH_PG_ROOT/data/postmaster.pid")" == "$pid" ]] || fail "second start restarted postgres"
@@ -100,14 +120,15 @@ refuses 'must be superuser to create superusers' bash "$SPG" psql postgres -c 'c
 # 6. --role names the login role a test harness expects; it is still not a superuser, and the harness's own drop goes
 # through without approval.
 ROLE_ROOT="$(mktemp -d /tmp/scratch-pg-role.XXXXXX)"
-ROLE_PORT=$((PORT + 1))
 refuses 'setup superuser' env SCRATCH_PG_ROOT="$ROLE_ROOT" bash "$SPG" start --role scratch_admin
 refuses 'lowercase letters' env SCRATCH_PG_ROOT="$ROLE_ROOT" bash "$SPG" start --role 'x;drop'
 for word in all sameuser samerole replication public none; do
   refuses 'reserved word in pg_hba.conf' env SCRATCH_PG_ROOT="$ROLE_ROOT" bash "$SPG" start --role "$word"
 done
 refuses 'starting with pg_' env SCRATCH_PG_ROOT="$ROLE_ROOT" bash "$SPG" start --role pg_harness
-SCRATCH_PG_ROOT="$ROLE_ROOT" bash "$SPG" start --port "$ROLE_PORT" --role harness_user | grep -q "role harness_user" || fail "start --role"
+start_scratch "$ROLE_ROOT" --role harness_user
+ROLE_PORT="$START_PORT"
+grep -q "role harness_user" <<<"$START_OUT" || fail "start --role: $START_OUT"
 refuses 'set up for role harness_user' env SCRATCH_PG_ROOT="$ROLE_ROOT" bash "$SPG" start --role other
 SCRATCH_PG_ROOT="$ROLE_ROOT" bash "$SPG" createdb x_test
 [[ "$("$PSQL" -X -qtA -h 127.0.0.1 -p "$ROLE_PORT" -U harness_user -d postgres -c 'select rolsuper from pg_roles where rolname = current_user')" == f ]] ||
@@ -125,13 +146,11 @@ rm -rf "$ROLE_ROOT"
 # --extra-role makes roles a migration expects to find, with no login and no privileges; :member lets the login
 # role SET ROLE to one. The login role still can't grant itself a predefined role.
 EXTRA_ROOT="$(mktemp -d /tmp/scratch-pg-extra.XXXXXX)"
-EXTRA_PORT=$((PORT + 3))
 refuses 'starting with pg_' env SCRATCH_PG_ROOT="$EXTRA_ROOT" bash "$SPG" start --extra-role pg_x
 refuses 'reserved word in pg_hba.conf' env SCRATCH_PG_ROOT="$EXTRA_ROOT" bash "$SPG" start --extra-role all:member
 refuses 'lowercase letters' env SCRATCH_PG_ROOT="$EXTRA_ROOT" bash "$SPG" start --extra-role x:owner
 refuses 'is the login role' env SCRATCH_PG_ROOT="$EXTRA_ROOT" bash "$SPG" start --role app_user --extra-role app_user
-SCRATCH_PG_ROOT="$EXTRA_ROOT" bash "$SPG" start --port "$EXTRA_PORT" --role app_user --extra-role prov_role --extra-role prov_owner:member >/dev/null ||
-  fail "start --extra-role"
+start_scratch "$EXTRA_ROOT" --role app_user --extra-role prov_role --extra-role prov_owner:member
 xq() { SCRATCH_PG_ROOT="$EXTRA_ROOT" bash "$SPG" psql postgres -qtA -c "$1"; }
 [[ "$(xq "select string_agg(rolname || ':' || (rolcanlogin or rolsuper or rolcreatedb or rolcreaterole or rolinherit or rolreplication or rolbypassrls)::text, ',' order by rolname) from pg_roles where rolname like 'prov_%'")" == 'prov_owner:false,prov_role:false' ]] ||
   fail "extra roles' attributes"
@@ -151,17 +170,24 @@ rm -rf "$EXTRA_ROOT"
 # so is its own one after pg_hba.conf was edited. A cluster from before the role existed is told to start over.
 SUPER_ROOT="$(mktemp -d /tmp/scratch-pg-super.XXXXXX)"
 "$(dirname "$PSQL")/initdb" -D "$SUPER_ROOT/data" -U scratch_admin --auth=trust >/dev/null
-"$(dirname "$PSQL")/pg_ctl" -D "$SUPER_ROOT/data" -o "-p $((PORT + 2)) -k $SUPER_ROOT -c listen_addresses=127.0.0.1" -w start >/dev/null
-"$PSQL" -X -q -h "$SUPER_ROOT" -p $((PORT + 2)) -U scratch_admin -d postgres -c 'create role harness_user superuser login'
+# pg_ctl -l appends, so each attempt gets its own log and only that attempt's decides a retry.
+for try in 1 2 3 4 5; do
+  SUPER_PORT="$(free_port)"
+  super_log="$SUPER_ROOT/pg.$try.log"
+  "$(dirname "$PSQL")/pg_ctl" -D "$SUPER_ROOT/data" -l "$super_log" -o "-p $SUPER_PORT -k $SUPER_ROOT -c listen_addresses=127.0.0.1" -w start >/dev/null && break
+  grep -qs 'Address already in use' "$super_log" || fail "superuser cluster did not start: $(cat "$super_log")"
+  [[ "$try" != 5 ]] || fail "superuser cluster: port taken on all 5 tries; last log: $(cat "$super_log")"
+done
+"$PSQL" -X -q -h "$SUPER_ROOT" -p "$SUPER_PORT" -U scratch_admin -d postgres -c 'create role harness_user superuser login'
 # A test harness's own cluster under /tmp, with a superuser login: the same drop gets no exemption.
 if [[ -n "${GUARD_CORE:-}" ]]; then
-  [[ "$(guard "$PSQL -X -h 127.0.0.1 -p $((PORT + 2)) -U harness_user -d postgres -c 'DROP DATABASE x_test'")" == block ]] ||
+  [[ "$(guard "$PSQL -X -h 127.0.0.1 -p "$SUPER_PORT" -U harness_user -d postgres -c 'DROP DATABASE x_test'")" == block ]] ||
     fail "the guard exempts a harness's own cluster"
 fi
 "$(dirname "$PSQL")/pg_ctl" -D "$SUPER_ROOT/data" -m fast -w stop >/dev/null
-refuses 'was not set up by scratch-pg' env SCRATCH_PG_ROOT="$SUPER_ROOT" bash "$SPG" start --port $((PORT + 2)) --role harness_user
+refuses 'was not set up by scratch-pg' env SCRATCH_PG_ROOT="$SUPER_ROOT" bash "$SPG" start --port "$SUPER_PORT" --role harness_user
 "$(dirname "$PSQL")/pg_ctl" -D "$SUPER_ROOT/data" -m fast -w stop >/dev/null 2>&1 || true
-printf 'port=%s\nuser=postgres\n' $((PORT + 2)) >"$SUPER_ROOT/state"
+printf 'port=%s\nuser=postgres\n' "$SUPER_PORT" >"$SUPER_ROOT/state"
 refuses 'predates the scratch role' env SCRATCH_PG_ROOT="$SUPER_ROOT" bash "$SPG" psql postgres -c 'select 1'
 rm -f "$SUPER_ROOT/state"
 refuses 'no scratch cluster was started here' env SCRATCH_PG_ROOT="$SUPER_ROOT" bash "$SPG" url app
@@ -170,12 +196,21 @@ rm -rf "$SUPER_ROOT"
 # 7. Stopped, or with something other than the scratch postgres on the recorded port, every client refuses.
 bash "$SPG" stop >/dev/null
 refuses 'not running' bash "$SPG" psql postgres -c 'select 1'
+# The fake listener binds a port the kernel picks and holds it from then on, so nothing can take the port between
+# postgres stopping and the fake binding. It reports that port once it is listening; the cluster's recorded port
+# then names it.
 python3 -c "
-import socket, time
-s = socket.socket(); s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-s.bind(('127.0.0.1', $PORT)); s.listen(); time.sleep(120)" &
+import os, socket, sys, time
+s = socket.socket(); s.bind(('127.0.0.1', 0)); s.listen()
+with open(sys.argv[1] + '.tmp', 'w') as f: f.write(str(s.getsockname()[1]))
+os.rename(sys.argv[1] + '.tmp', sys.argv[1]); time.sleep(120)" "$WORK/listening" &
 LISTENER=$!
-for _ in $(seq 50); do awk -v p="$(printf ':%04X' "$PORT")" '$4 == "0A" && $2 ~ p"$" { f = 1 } END { exit !f }' /proc/net/tcp && break; sleep 0.1; done
+for _ in $(seq 100); do [[ -e "$WORK/listening" ]] && break; kill -0 "$LISTENER" 2>/dev/null || break; sleep 0.1; done
+[[ -e "$WORK/listening" ]] || fail "the fake listener did not start"
+FAKE_PORT="$(cat "$WORK/listening")"
+sed -i "s/^port=.*/port=$FAKE_PORT/" "$SCRATCH_PG_ROOT/state"
+[[ "$(bash "$SPG" url postgres)" == *":$FAKE_PORT/postgres" ]] || fail "the recorded port is not the fake listener's"
+line="${line/ -p $PORT / -p $FAKE_PORT }"
 # A postmaster.pid that names a live postgres from this data directory is gone, so the proof fails first on that.
 refuses 'not running' bash "$SPG" psql postgres -c 'drop table if exists t'
 # Even with a stale postmaster.pid pointing at the forwarder, the listener's holder is checked.

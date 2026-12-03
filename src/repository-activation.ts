@@ -175,6 +175,21 @@ export function normalizeGitHubOrigin(origin: string): string | null {
   return parsed.toString().replace(/\/+$/, '');
 }
 
+/** Git reads a dangling or unreadable shallow entry as not shallow, so any entry counts, as does Git's own verdict. */
+function isShallowRepository(repoPath: string): boolean {
+  if (fs.lstatSync(path.join(repoPath, '.git', 'shallow'), { throwIfNoEntry: false })) return true;
+  return tryGit(repoPath, ['rev-parse', '--is-shallow-repository'], 30_000) !== 'false';
+}
+
+/** A symlinked root or `.git`, or a commondir, can point elsewhere, and a relative one resolves differently once moved. */
+function notSelfContained(repoPath: string): boolean {
+  const root = fs.lstatSync(repoPath, { throwIfNoEntry: false });
+  if (!root || root.isSymbolicLink() || !root.isDirectory()) return true;
+  const gitDir = fs.lstatSync(path.join(repoPath, '.git'), { throwIfNoEntry: false });
+  if (!gitDir || gitDir.isSymbolicLink() || !gitDir.isDirectory()) return true;
+  return fs.lstatSync(path.join(repoPath, '.git', 'commondir'), { throwIfNoEntry: false }) !== undefined;
+}
+
 function classify(repo: string, checkoutPath: string): LegacyCheckout {
   const linked = fs.lstatSync(path.join(checkoutPath, '.git')).isFile();
   const base: LegacyCheckout = {
@@ -219,6 +234,15 @@ function classify(repo: string, checkoutPath: string): LegacyCheckout {
   const inProgress = inProgressOperation(checkoutPath);
   if (inProgress) {
     return { ...detail, reason: `${inProgress} is in progress; finish or abort it before adopting this checkout` };
+  }
+  if (notSelfContained(checkoutPath)) {
+    return {
+      ...detail,
+      reason: 'its .git is a symlink or names a commondir; a workgroup canonical must be a self-contained clone',
+    };
+  }
+  if (isShallowRepository(checkoutPath)) {
+    return { ...detail, reason: 'shallow history; a workgroup canonical must hold full history' };
   }
   return { ...detail, reusable: true };
 }
@@ -366,6 +390,14 @@ export async function activateCanonicalRepository(input: {
     workgroupId,
     checkout.repo,
     async () => {
+      if (fs.lstatSync(checkout.path, { throwIfNoEntry: false })) {
+        if (notSelfContained(checkout.path)) {
+          throw new Error(`checkout is not self-contained and cannot become the workgroup canonical: ${checkout.path}`);
+        }
+        if (isShallowRepository(checkout.path)) {
+          throw new Error(`checkout has shallow history and cannot become the workgroup canonical: ${checkout.path}`);
+        }
+      }
       const existingPin = readOriginPin(workgroupId, checkout.repo, dataDir);
       if (existingPin && (existingPin.kind === 'local-only' || existingPin.origin !== origin)) {
         throw new Error(`origin pin conflict for ${workgroupId}/${checkout.repo}`);

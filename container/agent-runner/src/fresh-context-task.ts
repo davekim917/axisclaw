@@ -4,7 +4,8 @@
  * src/modules/scheduling/fresh-context.ts. Only an all-task batch resets (system
  * rows ignored): any other row is input to the existing conversation, and
  * resetting under it drops the memory it was sent to. A thread-bound task row
- * still starts fresh: task rows only land in their own task session.
+ * still starts fresh: only a dispatch row, which never resets, lands outside
+ * its own task session.
  */
 import type { MessageInRow } from './db/messages-in.js';
 import { hasFutureSelfWake } from './modules/mailbox/reads.js';

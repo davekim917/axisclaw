@@ -252,9 +252,10 @@ const MODEL_NAME_EXEMPTIONS: ModelNameExemption[] = [
       'sonnet',
       'haiku',
       'fable',
+      'sol',
       'luna',
+      'astra',
       'terra',
-      'gpt-6-astra',
       'gemini-3.8-flash',
       'gemini-3.5-flash-lite',
       'claude-opus-5',
@@ -265,7 +266,7 @@ const MODEL_NAME_EXEMPTIONS: ModelNameExemption[] = [
   },
   {
     file: 'container/skills/pr-review-loop/SKILL.md',
-    names: ['gpt-6.1-sol', 'high` effort', 'effort=high', 'effort_level=high', 'effort high'],
+    names: ['high` effort', 'effort=high', 'effort_level=high', 'effort high'],
     reason: 'a reviewer model and effort pinned in prose rather than config; tracked in issue 1580',
   },
 ];

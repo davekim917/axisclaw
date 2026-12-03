@@ -1975,16 +1975,16 @@ do its job without. Both used to stay in the controller's own journal.
   `:1579-1580` and unlinks on `doc is None` at `:1565-1573`), and every
   barrier-backed brief names that file (`:1600-1623`). `invalid[]` is artifact
   CONTENT the barrier rejects; only the owner can repair it, and no amount of
-  lane work clears it. Run `acme-pr-pr2055-…` spent 67 minutes
-  running lanes while the barrier had already named
-  `journeys/scope-dispositions.json` invalid on the first lanes fire — the
-  journal said so, the brief did not, and the owner found out by running the
-  barrier by hand.
+  lane work clears it. Before
+  briefs carried it, a run could spend an hour running lanes while the barrier
+  had already named `journeys/scope-dispositions.json` invalid on the first
+  lanes fire — the journal said so, the brief did not, and the owner found out
+  by running the barrier by hand.
 
   **A refusal that appears AFTER the brief was acknowledged re-offers the
   step.** The first fix covered first arrival — the barrier already refusing
-  when the brief was written. The commoner order, and the one run
-  `acme-pr-pr2055-…` actually took, is the reverse: the brief is issued while
+  when the brief was written. The commoner order, and the one a run
+  usually takes, is the reverse: the brief is issued while
   the barrier is merely waiting for markers, the owner acks it, and then the
   owner writes evidence the barrier rejects. `owner_step` re-offers a wake only
   while the `.ack` is absent (`smoke-campaign-controller.py:2738-2740`), so that
@@ -1996,9 +1996,9 @@ do its job without. Both used to stay in the controller's own journal.
   deliberately neither of its neighbours: not "the published answer changed",
   which includes `missing[]` and would wake the owner on every marker it banks;
   and not "became invalid", which would leave an owner working against a
-  refusal that has since moved to different files or different reasons (pr2055's
-  `scope-dispositions.json` went from `dispositions[3]/[30]/[31]` to
-  `[3]/[30]/[32]` with the file name unchanged). A refusal that *clears*
+  refusal that has since moved to different files or different reasons (a
+  `scope-dispositions.json` can go from `dispositions[2]/[17]/[18]` to
+  `[2]/[17]/[19]` with the file name unchanged). A refusal that *clears*
   re-offers nothing. Re-offering does not extend the step's SLA, which is
   measured from the obligation's first record (`smoke-campaign-controller.py:2758`), so an owner that keeps producing
   invalid evidence still ends at the overdue path.
@@ -2028,8 +2028,8 @@ do its job without. Both used to stay in the controller's own journal.
   `wake.json` and run `smoke-run-scaffold.sh adopt` before writing anything.
   That re-issue is the only legitimate route: a token copied out of gate state
   passes the fence by impersonating its holder, which is what the fence exists
-  to prevent (the owner on `acme-pr-pr2055-…` was asked to do
-  exactly that and correctly refused, leaving eight completed lanes
+  to prevent (an owner asked to do
+  exactly that is right to refuse, even with completed lanes
   unbankable).
 
   Two properties make that recoverable rather than merely correct on the happy
@@ -2074,8 +2074,8 @@ Without it, a judgment step longer than the gate's 900-second lease strands
 its run. The lease's only stamp is `progress`, and neither party can issue one
 during a long step: the controller's series arms its next occurrence only when
 the current one resolves, so it cannot fire while the owner's turn is running,
-and the owner is refused `progress` as a claimant mismatch. On PR #2022 that
-cost a 13-lane step four lane markers and finished the run `BLOCKED`
+and the owner is refused `progress` as a claimant mismatch. That can
+cost a long step its lane markers and finish the run `BLOCKED`
 (a lease that expired mid-step).
 
 **Phase-dispatch installs can retire it.** A phase-dispatch owner step runs
@@ -2146,7 +2146,7 @@ owner write under <run>/)`, where an owner write is the controller's rule in
 `scripts/smoke_owner_activity.py`: any regular file except `<run>/challenger/`
 and the files the controller itself writes in `<run>/controller/`
 (`barrier-*.json` is rewritten every fire its barrier refuses, so it would keep
-a dead lanes owner fresh). Measured on PR #2022's
+a dead lanes owner fresh). Measured on one
 46-minute lanes step: 507 writes, largest gap between them 253 s — 1200 s
 clears that by 4.7×. **`<run>/challenger/` is excluded on purpose**: the
 challenger runs in its own session with its own lifetime, and the lease being
@@ -3016,9 +3016,7 @@ publish file and ledger line then all name a build the campaign never
 examined. A mismatch is refused before any side effect, with `claimedSha` in
 the response and the slot left held, so re-running `finish` with that SHA
 completes normally. There is no legitimate case for a difference: a PR head
-that moved mid-campaign does not change which build was tested. Origin:
-2026-08-25, freeze PR #1211 — the wrong argument raised a promotion hold
-naming PR #1199's commit and exited `ok:true`.
+that moved mid-campaign does not change which build was tested.
 
 **Freeze PRs** turn the same mechanism into an on-demand frozen environment
 for an arbitrary develop SHA — useful when a campaign needs a still target
@@ -3189,8 +3187,8 @@ services sharing one display name under the same parent more than once (a
 the hashed JS bundle path (`SMOKE_GATE_BUNDLE_PATTERN`, same technique and
 knob-naming as `smoke-build-identity.sh`'s `SMOKE_BUILD_ID_BUNDLE_PATTERN` —
 this one's default already accepts the `-` that base64url content hashes
-legitimately contain, e.g. `index-Cg8w-v89.js`; `SMOKE_BUILD_ID_BUNDLE_PATTERN`
-still lacks it, tracked separately as #1366), fetches the bundle, and prefers
+legitimately contain, e.g. `index-Ab1c-d23.js`; `SMOKE_BUILD_ID_BUNDLE_PATTERN`
+still lacks it), fetches the bundle, and prefers
 whichever candidate's host the
 bundle actually references — but ONLY when that resolves to exactly one
 candidate. Any other outcome (no frontend URL to check against, the fetch
@@ -3236,13 +3234,19 @@ slot; a failing helper wakes `develop_freeze_failed`, throttled like a
 failing preflight command. With `SMOKE_GATE_PR_STATE_DIR` pointed at the PR
 gate's own state dir (read-only; unset = inert), every poll holding a handoff
 carries `campaignTrace.disposition` — `never_started`, `campaign_live`,
-`stalled` or `terminal_unreported` — and so do `develop_freeze_stale` and
+`stalled`, `terminal_unreported`, or `unknown` when that dir is missing, has no
+state for the PR, or holds state that does not parse; `unknown` never means the
+freeze is abandoned — and so do `develop_freeze_stale` and
 `develop_freeze_abandoned`, whose hint then says whether closing the PR is
-right. A freeze still `never_started` after
+right. A freeze still `never_started` or `unknown` after
 `SMOKE_GATE_HANDOFF_UNCLAIMED_SECONDS` (default 5400) wakes
 `develop_freeze_unclaimed` once per freeze PR: do not close the PR or start a
 campaign from that wake — find out why the PR-gate poll series has not picked
-the freeze up, and report it. In handoff mode the develop gate also refuses `claim`: chat-requested campaigns cut a freeze PR (`smoke-freeze-pr.sh`) and claim on the PR gate — shared dev is never a campaign environment.
+the freeze up (for `unknown`, whether it has), and report it. A freeze PR that
+goes stale while `unknown` is closed by a person, never by the agent that was
+woken: tell them the PR number, that its previews are still up, that a campaign may be
+running on it and the PR gate may not be polling, and that the PR stays open until
+they have confirmed no campaign is running. In handoff mode the develop gate also refuses `claim`: chat-requested campaigns cut a freeze PR (`smoke-freeze-pr.sh`) and claim on the PR gate — shared dev is never a campaign environment.
 
 The other half lives in `smoke-pr-gate.sh`'s `finish`: `SMOKE_GATE_PUBLISH_FILE`
 / `SMOKE_GATE_HOLD_FILE` / `SMOKE_GATE_HANDOFF_LEDGER` (all no-ops unless set,
@@ -3281,26 +3285,33 @@ than leaving a recorded `NO_GO` with promotion open.
 
 ## Evidence retention
 
-Run evidence is never pruned automatically by anything in this skill. Nothing
-here schedules `scripts/smoke-evidence-retention.sh` — deploy it as a periodic
-task (e.g. weekly `ncl tasks`) if the run root is expected to grow unbounded,
-which it otherwise will: screenshots and clips accumulate per lane per run
-with nothing to bound them.
+The host's daily storage GC runs `scripts/smoke-evidence-retention.sh` over each
+run root listed in its `data/smoke-evidence-retention.json`. An install without
+that file prunes nothing on its own.
 
-The script prunes media (screenshots, clips, other binaries — by extension)
-older than `SMOKE_RETENTION_MEDIA_DAYS` (default 14). The markdown/JSON record
-(`run-record.md`, lane files, markers, manifests, dispositions, verdicts) is
-the audit trail and survives independently — forever unless
-`SMOKE_RETENTION_RECORD_DAYS` is explicitly set to also remove the whole run
-directory past that age. It never touches a run that is currently active (per
-the gate's own state), or one named by the current published verdict, the
-current promotion hold, or a recent handoff-ledger entry — see the script's
-header comment for the exact protection rule.
+A child of the root is a run only when it holds `run-record.md` or
+`completion-contract.json` at its top; anything else is left alone. A run is
+eligible only when no file anywhere in it was written for
+`SMOKE_RETENTION_MEDIA_DAYS` (default 7). An eligible run loses its media
+(screenshots, clips, by extension). With `SMOKE_RETENTION_MAX_FILE_BYTES` set
+(default 0, off) it also loses larger files at least two directories below the
+run (`<run>/<area>/<sub>/…`), and nothing else: files directly in an area, the
+record (markdown, markers, manifests, dispositions, verdicts, contracts,
+syntheses, `acceptance-*.json`), and everything under `intent/`, `journeys/`,
+`contact-sheet/`, `coordinator/` or `controller/` stay. Media goes from
+everywhere in the run. The record survives forever unless
+`SMOKE_RETENTION_RECORD_DAYS` is explicitly set to remove the whole run
+directory past that age. A run that is active in a gate's state, or named by a
+published verdict, a promotion hold or a recent handoff-ledger entry, is
+skipped — the script's header has the exact rule.
+
+Markers keep naming the evidence paths and hashes a prune removed, so a missing
+file behind a `pass` marker in an old run is expected, not tampering.
 
 **It is dry-run by default.** Run it without `--delete` first and read the
-JSON report — `runsPruned`, `mediaBytes`, `oldestAffectedRun`/
-`newestAffectedRun`, and the `affected` array name exactly what a real run
-would remove. Only pass `--delete` once that looks right.
+JSON report — `runsPruned`, `mediaBytes`, `oversizeBytes`, and the `affected`
+array name exactly what a real run would remove. Only pass `--delete` once that
+looks right.
 
 ```bash
 bash /app/skills/smoke-test/scripts/smoke-evidence-retention.sh <run-root>            # dry run

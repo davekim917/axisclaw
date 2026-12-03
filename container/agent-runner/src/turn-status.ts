@@ -3,6 +3,7 @@ import { getTaskSeriesId } from './db/session-routing.js';
 import { getAgentMailbox } from './mailbox/index.js';
 import { discardUncredited, takeUncredited } from './source-ledger.js';
 import { summarizeSources } from './turn-sources.js';
+import type { CodexSpeedTier } from './providers/types.js';
 
 /**
  * Context occupancy is kept here, not on `TurnUsageInfo`: the usage ledger
@@ -19,6 +20,7 @@ let contextTokens: number | null = null;
 let model: string | null = null;
 let effort: string | null = null;
 let ultracode = false;
+let speedTier: CodexSpeedTier = 'standard';
 
 /**
  * The model id the provider reports actually served the turn. `model` may be a
@@ -73,6 +75,13 @@ export function setTurnSettings(nextModel?: string | null, nextEffort?: string |
   model = nextModel ?? null;
   effort = nextEffort ?? null;
   ultracode = nextUltracode === true;
+  speedTier = 'standard';
+  persist();
+}
+
+export function recordCodexSpeedTier(tier: CodexSpeedTier): void {
+  if (tier === speedTier && !persistFailed) return;
+  speedTier = tier;
   persist();
 }
 
@@ -133,6 +142,7 @@ interface Snapshot {
   model: string | null;
   effort: string | null;
   ultracode: boolean;
+  speedTier?: CodexSpeedTier;
   contextTokens: number | null;
   servedModel?: string | null;
   ownChannelType: string | null;
@@ -152,6 +162,7 @@ function persist(): void {
     model,
     effort,
     ultracode,
+    speedTier,
     contextTokens,
     servedModel,
     ownChannelType,
@@ -187,6 +198,7 @@ export function hydrateTurnStatus(): boolean {
     model = snap.model ?? null;
     effort = snap.effort ?? null;
     ultracode = snap.ultracode === true;
+    speedTier = snap.speedTier ?? 'standard';
     contextTokens = typeof snap.contextTokens === 'number' ? snap.contextTokens : null;
     servedModel = typeof snap.servedModel === 'string' ? snap.servedModel : null;
     ownChannelType = snap.ownChannelType ?? null;
@@ -211,6 +223,7 @@ function forgetForeignState(): void {
   model = null;
   effort = null;
   ultracode = false;
+  speedTier = 'standard';
   ownChannelType = null;
   ownPlatformId = null;
   subagents.clear();
@@ -251,6 +264,7 @@ export function resetTurnStatus(): void {
   model = null;
   effort = null;
   ultracode = false;
+  speedTier = 'standard';
   ownChannelType = null;
   ownPlatformId = null;
   subagents.clear();
@@ -271,6 +285,7 @@ export function _forgetOwnershipForTest(): void {
   model = null;
   effort = null;
   ultracode = false;
+  speedTier = 'standard';
   ownChannelType = null;
   ownPlatformId = null;
   subagents.clear();
@@ -335,6 +350,7 @@ export function formatStatusSubtext(): string | null {
   // displaces the effort value rather than printing `xhigh`.
   if (ultracode) parts.push('ultracode');
   else if (effort) parts.push(effort);
+  if (speedTier !== 'standard') parts.push(speedTier === 'ultrafast' ? 'Ultrafast' : 'Fast');
   if (contextTokens !== null) parts.push(`${formatTokens(contextTokens)} context`);
   // Variable-length, so last: it must not push the fixed facts off a narrow display.
   const roster = formatSubagentRoster();

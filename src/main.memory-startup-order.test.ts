@@ -304,11 +304,9 @@ it('admits pending upgrade contexts after memory cutover and before any runtime 
   // Destructuring-agnostic: series E reads `scope` off the same return.
   const memoryCutover = source.indexOf('= await runBootMountQuiescence(db);');
   const pendingUpgrade = source.indexOf('const pendingUpgrade = await reconcilePendingUpgradeContexts(');
-  const dashboard = source.indexOf('startDashboard();');
   const channels = source.indexOf('await initChannelAdapters(');
 
   expect(memoryCutover).toBeGreaterThanOrEqual(0);
   expect(pendingUpgrade).toBeGreaterThan(memoryCutover);
-  expect(dashboard).toBeGreaterThan(pendingUpgrade);
   expect(channels).toBeGreaterThan(pendingUpgrade);
 });

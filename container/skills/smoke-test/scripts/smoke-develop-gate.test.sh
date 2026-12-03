@@ -3,6 +3,7 @@
 # progress liveness verb, and the poll/claim/reclaim path (gh + curl stubbed
 # via PATH so the network poll runs offline against fixtures).
 set -euo pipefail
+export PYTHONDONTWRITEBYTECODE=1
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 GATE="$SCRIPT_DIR/smoke-develop-gate.sh"
@@ -394,7 +395,7 @@ jq -e '.unsettledSha == null and .unsettledWakeSha == null' "$STATE_DIR2/develop
 run_row() { printf '{"headSha":"%s","status":"%s","conclusion":"%s","workflowName":"%s"}' "$STUB_SOURCE_SHA" "$1" "$2" "$3"; }
 fresh_state
 export SMOKE_GATE_UNSETTLED_ALERT_SECONDS=0
-export STUB_RUN_LIST_JSON="[$(run_row in_progress "" "Backend CI"),$(run_row completed success "Master Data CI")]"
+export STUB_RUN_LIST_JSON="[$(run_row in_progress "" "Backend CI"),$(run_row completed success "Widget Data CI")]"
 INFLIGHT_CHECK="$(bash "$GATE" check)"
 jq -e '.settled == false and .ciReady == false and .checkCount == 2 and
        .pendingChecks == 1 and .failedChecks == 0 and .succeededChecks == 1' <<<"$INFLIGHT_CHECK" >/dev/null || {
@@ -409,7 +410,7 @@ jq -e '.wakeAgent == true and .data.trigger == "develop_unsettled" and
 # conclusion), alongside a queued run that does not; settled stays false.
 fresh_state
 export SMOKE_GATE_UNSETTLED_ALERT_SECONDS=0
-export STUB_RUN_LIST_JSON="[$(run_row completed failure "Frontend CI"),$(run_row completed cancelled "Mobile CI"),$(run_row completed timed_out "E2E"),$(run_row completed "" "Lint"),$(run_row queued "" "Backend CI"),$(run_row completed success "Master Data CI"),$(run_row completed skipped "Docs")]"
+export STUB_RUN_LIST_JSON="[$(run_row completed failure "Frontend CI"),$(run_row completed cancelled "Mobile CI"),$(run_row completed timed_out "E2E"),$(run_row completed "" "Lint"),$(run_row queued "" "Backend CI"),$(run_row completed success "Widget Data CI"),$(run_row completed skipped "Docs")]"
 MIXED_CHECK="$(bash "$GATE" check)"
 jq -e '.settled == false and .ciReady == false and .checkCount == 7 and
        .pendingChecks == 1 and .failedChecks == 4 and .succeededChecks == 1' <<<"$MIXED_CHECK" >/dev/null || {
@@ -942,7 +943,7 @@ export SMOKE_GATE_PR_STATE_DIR="$PR_DIR" SMOKE_GATE_HANDOFF_UNCLAIMED_SECONDS=54
 uc_age 600
 bash "$GATE" poll | jq -e '
   .wakeAgent == false and .data.trigger == "already_active" and .data.freezePr == 61 and
-  .data.campaignTrace.disposition == "never_started" and
+  .data.campaignTrace.disposition == "unknown" and
   .data.campaignTrace.detail == "no_pr_gate_state"
 ' >/dev/null || uc_fail "young unclaimed freeze was not a silent classified no-wake"
 jq -e '.handoffUnclaimedAlertFor == null' "$STATE_DIR2/develop-state.json" >/dev/null
@@ -955,8 +956,9 @@ jq -e --arg sha "$UC_TARGET" '
   .wakeAgent == true and .data.trigger == "develop_freeze_unclaimed" and
   .data.freezePr == 61 and .data.targetSha == $sha and .data.ageSeconds >= 6000 and
   .data.unclaimedAfterSeconds == 5400 and .data.staleAfterSeconds == 14400 and
-  .data.campaignTrace.disposition == "never_started" and
-  (.data.hint | test("Do NOT close"))
+  .data.campaignTrace.disposition == "unknown" and
+  (.data.hint | test("Do NOT close")) and 
+  (.data.hint | test("no campaign has started|why the PR gate has not picked it up") | not)
 ' <<<"$UC_OUT" >/dev/null || uc_fail "no-watcher freeze did not alarm: $UC_OUT"
 jq -e '.handoffFreezePr == 61 and .handoffUnclaimedAlertFor == "61"' "$STATE_DIR2/develop-state.json" >/dev/null
 # No repeated noise: latched for this freeze PR.
@@ -1002,7 +1004,7 @@ jq -cn --arg sha "$UC_FREEZE" '{schemaVersion:1,pr:62,activeRunId:null,deployLiv
 uc_age 6000
 bash "$GATE" poll | jq -e '
   .wakeAgent == true and .data.trigger == "develop_freeze_unclaimed" and .data.freezePr == 62 and
-  .data.campaignTrace.detail == "observed_not_claimed"
+  .data.campaignTrace.detail == "observed_not_claimed" and (.data.hint | test("no campaign has started"))
 ' >/dev/null || uc_fail "observed-but-unclaimed freeze did not alarm"
 bash "$GATE" poll | jq -e '.wakeAgent == false' >/dev/null
 # An unreadable per-PR state file fails toward the alarm, never aborts the poll.
@@ -1027,8 +1029,8 @@ uc_age 6000
 UC_OUT="$(bash "$GATE" poll)"
 jq -e --arg sha "$UC_TARGET" '
   .wakeAgent == true and .data.trigger == "develop_freeze_unclaimed" and .data.freezePr == 64 and
-  .data.targetSha == $sha and .data.campaignTrace.disposition == "never_started"
-' <<<"$UC_OUT" >/dev/null || uc_fail "never-started freeze stayed silent while develop was red: $UC_OUT"
+  .data.targetSha == $sha and .data.campaignTrace.disposition == "unknown"
+' <<<"$UC_OUT" >/dev/null || uc_fail "unclaimed freeze stayed silent while develop was red: $UC_OUT"
 jq -e '.handoffFreezePr == 64 and .handoffUnclaimedAlertFor == "64" and .unsettledSha != null' \
   "$STATE_DIR2/develop-state.json" >/dev/null || uc_fail "red-develop alarm lost the slot or the unsettled bookkeeping"
 bash "$GATE" poll | jq -e '.wakeAgent == false and .data.trigger == "waiting_for_settled_build"' >/dev/null ||
@@ -1080,10 +1082,47 @@ uc_stale() {  # <pr> <pr-state-json or ""> → prints the stale poll line
     uc_fail "stale wake for PR $1 did not free the slot"
 }
 # Never started: stale outranks the unclaimed alarm, and says what it is.
-uc_stale 70 "" | jq -e '
+uc_stale 70 '{"activeRunId":null,"completedSha":null}' | jq -e '
   .data.trigger == "develop_freeze_stale" and .data.campaignTrace.disposition == "never_started" and
   (.data.hint | test("NO campaign ever started")) and (.data.hint | test("never-started"))
 ' >/dev/null || uc_fail "never-started supersession not accounted for"
+# Not being able to see a run is not evidence there is none: the run below is
+# LIVE in the PR gate's real dir, and the gate is looking somewhere else.
+uc_open 78
+REAL_PR_DIR="$PR_DIR"
+SMOKE_GATE_STATE_DIR="$REAL_PR_DIR" bash "$SCRIPT_DIR/smoke-pr-gate.sh" claim run-uc-78 78 "$UC_FREEZE" >/dev/null
+uc_age 20000
+export STUB_SOURCE_SHA="$UC_MOVED" SMOKE_GATE_HANDOFF_UNCLAIMED_SECONDS=5400
+cp "$STATE_DIR2/develop-state.json" "$STATE_DIR2/uc-78.saved"
+UC_BLIND="$(mktemp -d)"
+mkdir "$UC_BLIND/empty" "$UC_BLIND/corrupt" "$UC_BLIND/shapeless" "$UC_BLIND/blank" "$UC_BLIND/mistyped" "$UC_BLIND/two-docs"
+: > "$UC_BLIND/plain-file"
+mkdir "$UC_BLIND/fifo"
+mkfifo "$UC_BLIND/fifo/pr-78-state.json"
+printf 'not json\n' > "$UC_BLIND/corrupt/pr-78-state.json"
+printf '{}\n' > "$UC_BLIND/shapeless/pr-78-state.json"
+: > "$UC_BLIND/blank/pr-78-state.json"
+printf '{"activeRunId":7}\n' > "$UC_BLIND/mistyped/pr-78-state.json"
+printf '{"activeRunId":null}\n{"activeRunId":null}\n' > "$UC_BLIND/two-docs/pr-78-state.json"
+for UC_CASE in missing:pr_state_dir_unavailable plain-file:pr_state_dir_unavailable empty:no_pr_gate_state \
+               corrupt:pr_gate_state_unreadable shapeless:pr_gate_state_unreadable blank:pr_gate_state_unreadable \
+               mistyped:pr_gate_state_unreadable fifo:pr_gate_state_unreadable two-docs:pr_gate_state_unreadable; do
+  cp "$STATE_DIR2/uc-78.saved" "$STATE_DIR2/develop-state.json"
+  UC_OUT="$(SMOKE_GATE_PR_STATE_DIR="$UC_BLIND/${UC_CASE%%:*}" bash "$GATE" poll)"
+  jq -e --arg detail "${UC_CASE#*:}" '
+    .data.trigger == "develop_freeze_stale" and .data.campaignTrace.disposition == "unknown" and
+    .data.campaignTrace.detail == $detail and (.data.hint | test("UNKNOWN")) and (.data.hint | test("Do NOT close")) and
+    (.data.hint | test("NO campaign ever started") | not) and
+    (.data.hint | test("Tell a person that freeze PR 78 is still open, that its previews are still up")) and
+    (.data.hint | test("a campaign may be running on it, that the PR gate may not be polling")) and
+    (.data.hint | test("stays open until they have confirmed no campaign is running; only then does a person close it")) and
+    (.data.hint | test("pr-status|close freeze PR|: close") | not)
+  ' <<<"$UC_OUT" >/dev/null || uc_fail "unseen run called abandoned (${UC_CASE%%:*}): $UC_OUT"
+done
+cp "$STATE_DIR2/uc-78.saved" "$STATE_DIR2/develop-state.json"
+SMOKE_GATE_PR_STATE_DIR="$REAL_PR_DIR" bash "$GATE" poll | jq -e '
+  .data.campaignTrace.disposition == "campaign_live" and .data.campaignTrace.runId == "run-uc-78"
+' >/dev/null || uc_fail "the same run was not seen from the right dir"
 # Campaign live: never "close".
 uc_stale 71 "$(jq -cn --arg now "$(uc_ago 120)" --arg old "$(uc_ago 19000)" \
   '{activeRunId:"run-uc-71",activeStartedAt:$old,activeProgressAt:$now}')" | jq -e '
@@ -1407,19 +1446,18 @@ bash "$GATE" poll | jq -e '.data.trigger == "develop_build_settled"' >/dev/null
 # directly — supported, and it deliberately bypasses the cadence floor. It also
 # bypasses the handoff bookkeeping, so its ledger line could never be adopted:
 # `completedSha` never advanced and the SHA just tested stayed eligible to be
-# frozen and tested AGAIN. Live: #1195 re-froze `8dfca446` after #1188 had
-# already produced a verdict for it.
+# frozen and tested AGAIN after it already had a verdict.
 fresh_state
 OOB_SHA="$(printf '9%.0s' $(seq 40))"
 export STUB_SOURCE_SHA="$OOB_SHA"
 export SMOKE_GATE_FREEZE_HANDOFF=true SMOKE_GATE_FREEZE_HELPER="$STUB_BIN/freeze-helper"
-jq -cn --arg target "$OOB_SHA" --arg freeze "deadbeef" --argjson pr 1195 \
-  --arg run "acme-pr-pr1195-oob" --arg verdict "HUMAN_DECISION" --arg now "2026-08-25T10:45:07Z" \
+jq -cn --arg target "$OOB_SHA" --arg freeze "deadbeef" --argjson pr 4 \
+  --arg run "acme-pr-pr4-oob" --arg verdict "HUMAN_DECISION" --arg now "2026-08-25T10:00:00Z" \
   '{schemaVersion:1,targetSha:$target,freezeSha:$freeze,freezePr:$pr,runId:$run,verdict:$verdict,finishedAt:$now}' \
   > "$STATE_DIR2/handoff-ledger.jsonl"
 bash "$GATE" poll >/dev/null
 bash "$GATE" poll | jq -e '.data.trigger == "already_completed"' >/dev/null
-jq -e --arg sha "$OOB_SHA" --arg run "acme-pr-pr1195-oob" '
+jq -e --arg sha "$OOB_SHA" --arg run "acme-pr-pr4-oob" '
   .completedSha == $sha and .completedRunId == $run and .completedVerdict == "HUMAN_DECISION"
 ' "$STATE_DIR2/develop-state.json" >/dev/null
 
@@ -1442,9 +1480,9 @@ jq -cn --arg target "$OOB2_SHA" --arg freeze "zzz" --argjson pr 99 \
 bash "$GATE" poll | jq -e '.data.trigger == "develop_freeze_ledger_tampered"' >/dev/null
 jq -e '.completedRunId != "rival-run"' "$STATE_DIR2/develop-state.json" >/dev/null
 
-# --- 39c. A deliberate re-smoke of the SAME SHA is adopted (#1108) -------
-# Live: develop@6a0b65df froze as one campaign (void, BLOCKED, adopted), then was
-# re-smoked as #2126 (HUMAN_DECISION, hold raised). Adoption keyed on SHA only,
+# --- 39c. A deliberate re-smoke of the SAME SHA is adopted ---------------
+# One head froze as one campaign (void, BLOCKED, adopted), then was
+# re-smoked as another (HUMAN_DECISION, hold raised). Adoption keyed on SHA only,
 # so state kept the void BLOCKED -- which implies no hold, so the reconciler
 # watched nothing and the live hold could be deleted unnoticed. A newer line
 # for the same SHA (different run, later finishedAt) is adopted; an older,
@@ -1462,18 +1500,18 @@ ledger_line() {  # <run> <verdict> <finishedAt> <freezePr>
 }
 rs_fail() { echo "39c: $1" >&2; exit 1; }
 completed() { jq -c '[.completedRunId, .completedVerdict, .completedAt]' "$STATE_DIR2/develop-state.json"; }
-ledger_line run-void BLOCKED 2026-09-23T11:31:24Z 2121
+ledger_line run-void BLOCKED 2026-09-23T11:00:00Z 1
 bash "$GATE" poll >/dev/null
 bash "$GATE" poll | jq -e '.data.trigger == "already_completed"' >/dev/null
-[ "$(completed)" = '["run-void","BLOCKED","2026-09-23T11:31:24Z"]' ] || rs_fail "first line not adopted: $(completed)"
+[ "$(completed)" = '["run-void","BLOCKED","2026-09-23T11:00:00Z"]' ] || rs_fail "first line not adopted: $(completed)"
 # The re-smoke raises its hold, then its line lands: adopted, hold byte-identical,
 # and the reconciler now expects that hold and finds it (no tamper wake).
 hold_up run-resmoke "$RS_SHA"
 HOLD_SUM="$(sha256sum "$HOLD_FILE")"
-ledger_line run-resmoke HUMAN_DECISION 2026-09-23T16:50:56Z 2126
+ledger_line run-resmoke HUMAN_DECISION 2026-09-23T16:00:00Z 2
 bash "$GATE" poll | jq -e '.data.trigger == "already_completed"' >/dev/null \
   || rs_fail "re-smoke adoption must not alarm"
-[ "$(completed)" = '["run-resmoke","HUMAN_DECISION","2026-09-23T16:50:56Z"]' ] \
+[ "$(completed)" = '["run-resmoke","HUMAN_DECISION","2026-09-23T16:00:00Z"]' ] \
   || rs_fail "same-SHA re-smoke not adopted: $(completed)"
 [ "$(sha256sum "$HOLD_FILE")" = "$HOLD_SUM" ] || rs_fail "adoption touched the hold"
 # Tamper detection is live again: deleting the re-smoke's hold now alarms.
@@ -1487,7 +1525,7 @@ for spec in 'run-older GO 2026-09-23T12:00:00Z' 'run-resmoke GO 2026-09-24T09:00
   read -r rs_run rs_verdict rs_at <<<"$spec"
   ledger_line "$rs_run" "$rs_verdict" "$rs_at" 1
   bash "$GATE" poll >/dev/null
-  [ "$(completed)" = '["run-resmoke","HUMAN_DECISION","2026-09-23T16:50:56Z"]' ] \
+  [ "$(completed)" = '["run-resmoke","HUMAN_DECISION","2026-09-23T16:00:00Z"]' ] \
     || rs_fail "adopted a line it must not ($spec): $(completed)"
 done
 # A forged NEWER GO line is adopted -- and only makes the reconciler louder:
@@ -1498,10 +1536,10 @@ bash "$GATE" poll | jq -e '.data.trigger == "gate_hold_tampered" and .data.holdI
 [ "$(sha256sum "$HOLD_FILE")" = "$HOLD_SUM" ] || rs_fail "a forged line touched the hold"
 unset SMOKE_GATE_HOLD_FILE
 
-# --- 39d. A freeze whose target develop has moved past is adopted (#1134) --
-# Another campaign froze fe92bc76; develop reached ef798620 mid-run. Keyed on the
-# current head, its NO_GO line was never adopted: state kept #2161 while the
-# hold named #2176, and the reconciler woke gate_hold_tampered "mismatched".
+# --- 39d. A freeze whose target develop has moved past is adopted ----------
+# Another campaign froze one head; develop moved on mid-run. Keyed on the
+# current head, its NO_GO line was never adopted: state kept the first run while the
+# hold named the later one, and the reconciler woke gate_hold_tampered "mismatched".
 # The newest later line is adopted whatever its target; completedAt never
 # moves backwards; the hold is never touched.
 fresh_state
@@ -1517,23 +1555,23 @@ mv_line() {  # <target> <run> <verdict> <finishedAt>
     '{schemaVersion:1,targetSha:$t,freezeSha:"f00d",freezePr:1,runId:$run,verdict:$v,finishedAt:$at}' >>"$LEDGER"
 }
 mv_state() { jq -c '[.completedSha[0:1], .completedRunId, .completedVerdict, .completedAt]' "$STATE_DIR2/develop-state.json"; }
-# #2161's round, adopted as the state's record (its hold stands).
-mv_line "$OLD_T" run-2161 NO_GO 2026-09-24T11:31:03Z
-jq -cn --arg sha "$OLD_T" '{schemaVersion:1,sha:$sha,runId:"run-2161",verdict:"NO_GO",raisedAt:"2026-09-24T11:31:03Z",reason:"no_go"}' >"$HOLD_FILE"
+# The first round, adopted as the state's record (its hold stands).
+mv_line "$OLD_T" run-first NO_GO 2026-09-24T11:00:00Z
+jq -cn --arg sha "$OLD_T" '{schemaVersion:1,sha:$sha,runId:"run-first",verdict:"NO_GO",raisedAt:"2026-09-24T11:00:00Z",reason:"no_go"}' >"$HOLD_FILE"
 bash "$GATE" poll >/dev/null; bash "$GATE" poll >/dev/null
-[ "$(mv_state)" = '["a","run-2161","NO_GO","2026-09-24T11:31:03Z"]' ] || mv_fail "first line not adopted: $(mv_state)"
-# #2176 freezes an older head, finishes NO_GO and replaces the hold; develop has moved on.
-jq -cn --arg sha "$FROZEN_T" '{schemaVersion:1,sha:$sha,runId:"run-2176",verdict:"NO_GO",raisedAt:"2026-09-24T17:52:05Z",reason:"no_go"}' >"$HOLD_FILE"
+[ "$(mv_state)" = '["a","run-first","NO_GO","2026-09-24T11:00:00Z"]' ] || mv_fail "first line not adopted: $(mv_state)"
+# The later round freezes an older head, finishes NO_GO and replaces the hold; develop has moved on.
+jq -cn --arg sha "$FROZEN_T" '{schemaVersion:1,sha:$sha,runId:"run-later",verdict:"NO_GO",raisedAt:"2026-09-24T17:00:00Z",reason:"no_go"}' >"$HOLD_FILE"
 HOLD_SUM="$(sha256sum "$HOLD_FILE")"
-mv_line "$FROZEN_T" run-2176 NO_GO 2026-09-24T17:52:05Z
+mv_line "$FROZEN_T" run-later NO_GO 2026-09-24T17:00:00Z
 OUT="$(bash "$GATE" poll)"
 jq -e '.data.trigger != "gate_hold_tampered"' <<<"$OUT" >/dev/null || mv_fail "a moved-past freeze read as tamper: $OUT"
-[ "$(mv_state)" = '["b","run-2176","NO_GO","2026-09-24T17:52:05Z"]' ] || mv_fail "moved-past freeze not adopted: $(mv_state)"
+[ "$(mv_state)" = '["b","run-later","NO_GO","2026-09-24T17:00:00Z"]' ] || mv_fail "moved-past freeze not adopted: $(mv_state)"
 [ "$(sha256sum "$HOLD_FILE")" = "$HOLD_SUM" ] || mv_fail "adoption touched the hold"
 # Never backwards: an OLDER line for another target, appended later, is not adopted.
 mv_line "$OLD_T" run-late-append GO 2026-09-24T12:00:00Z
 bash "$GATE" poll >/dev/null
-[ "$(mv_state)" = '["b","run-2176","NO_GO","2026-09-24T17:52:05Z"]' ] || mv_fail "adopted an older line: $(mv_state)"
+[ "$(mv_state)" = '["b","run-later","NO_GO","2026-09-24T17:00:00Z"]' ] || mv_fail "adopted an older line: $(mv_state)"
 unset SMOKE_GATE_HOLD_FILE
 
 # --- 39e. A finished freeze is adopted while develop is unsettled -----------
@@ -1946,7 +1984,7 @@ pf_poll 'echo "3 of 8 QA seats could not be verified"; exit 1' | jq -e '.wakeAge
 unset SMOKE_GATE_PREFLIGHT_ALERT_SECONDS
 
 # --- 52. MUST-FIX: `finish` must validate the SHA, not just the run id ------
-# The PR gate grew this guard after the live #1211 incident; this gate carries
+# The PR gate has this guard; this gate carries
 # identical verdict authority and had the identical hole. Any well-formed SHA
 # was accepted, publishing a verdict for a build nobody examined and advancing
 # completedSha to an untested commit so it is never campaigned.

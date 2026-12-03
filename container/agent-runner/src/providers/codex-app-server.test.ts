@@ -5,6 +5,7 @@ import path from 'path';
 
 import {
   type AppServer,
+  buildCodexAppServerEnv,
   createCodexConfigOverrides,
   interruptCodexTurn,
   listCodexHooks,
@@ -20,6 +21,7 @@ import {
   writeCodexMcpConfigToml,
 } from './codex-app-server.js';
 import { CodexProvider } from './codex.js';
+import { ProviderRequestRejectedError } from './types.js';
 
 interface RecordedRequest {
   id: number;
@@ -226,8 +228,10 @@ describe('createCodexConfigOverrides', () => {
     expect(overrides).toContain('features.use_linux_sandbox_bwrap=false');
   });
 
-  it('disables the native fast-mode feature', () => {
-    expect(createCodexConfigOverrides()).toContain('features.fast_mode=false');
+  it('keeps the legacy default config when no thread speed is selected', () => {
+    const overrides = createCodexConfigOverrides();
+    expect(overrides).toContain('features.fast_mode=false');
+    expect(overrides.some((value) => /^(features\.ultrafast_mode|service_tier)=/.test(value))).toBe(false);
   });
 
   it("always raises project_doc_max_bytes above Codex's 32KB default", () => {
@@ -236,13 +240,13 @@ describe('createCodexConfigOverrides', () => {
     // regress back to Codex's default on a future refactor.
     expect(createCodexConfigOverrides()).toContain('project_doc_max_bytes=262144');
     expect(createCodexConfigOverrides({ reasoning_effort: 'xhigh' })).toContain('project_doc_max_bytes=262144');
-    expect(createCodexConfigOverrides(undefined, true)).toContain('project_doc_max_bytes=262144');
+    expect(createCodexConfigOverrides(undefined, 'fast')).toContain('project_doc_max_bytes=262144');
   });
 
   it('keeps context limits on CLI overrides through fallback-home rotation', () => {
     const overrides = createCodexConfigOverrides();
-    expect(overrides).toContain('model_context_window=800000');
-    expect(overrides).toContain('model_auto_compact_token_limit=720000');
+    expect(overrides).toContain('model_context_window=600000');
+    expect(overrides).toContain('model_auto_compact_token_limit=540000');
   });
 
   it('uses the configured native subagent concurrency default', () => {
@@ -261,9 +265,14 @@ describe('createCodexConfigOverrides', () => {
     );
   });
 
-  it('sets the fast service tier only when requested', () => {
-    expect(createCodexConfigOverrides(undefined, true)).toContain('service_tier="fast"');
-    expect(createCodexConfigOverrides(undefined, false)).not.toEqual(
+  it('enables only the gate for the selected speed tier', () => {
+    expect(createCodexConfigOverrides(undefined, 'fast')).toEqual(
+      expect.arrayContaining(['features.fast_mode=true', 'features.ultrafast_mode=false', 'service_tier="fast"']),
+    );
+    expect(createCodexConfigOverrides(undefined, 'ultrafast')).toEqual(
+      expect.arrayContaining(['features.fast_mode=false', 'features.ultrafast_mode=true', 'service_tier="ultrafast"']),
+    );
+    expect(createCodexConfigOverrides(undefined, 'standard')).not.toEqual(
       expect.arrayContaining([expect.stringMatching(/^service_tier=/)]),
     );
     expect(createCodexConfigOverrides()).not.toEqual(expect.arrayContaining([expect.stringMatching(/^service_tier=/)]));
@@ -287,6 +296,23 @@ describe('createCodexConfigOverrides', () => {
     expect(createCodexConfigOverrides({ reasoning_effort: 'xhigh' })).toContain('model_reasoning_effort="xhigh"');
     expect(createCodexConfigOverrides({ reasoning_effort: 'max' })).toContain('model_reasoning_effort="max"');
     expect(createCodexConfigOverrides({ reasoning_effort: 'ultra' })).toContain('model_reasoning_effort="ultra"');
+  });
+});
+
+describe('buildCodexAppServerEnv', () => {
+  it('strips MCP header-only secret vars while preserving provider and ordinary env vars', () => {
+    const env = buildCodexAppServerEnv({
+      GRANOLA_ACCESS_TOKEN: 'granola-secret',
+      EXA_API_KEY: 'exa-secret',
+      BRAINTRUST_API_KEY: 'bt-secret',
+      OPENAI_API_KEY: 'openai-key',
+      CODEX_HOME: '/home/node/.codex',
+    });
+    expect(env).not.toHaveProperty('GRANOLA_ACCESS_TOKEN');
+    expect(env).not.toHaveProperty('EXA_API_KEY');
+    expect(env).not.toHaveProperty('BRAINTRUST_API_KEY');
+    expect(env.OPENAI_API_KEY).toBe('openai-key');
+    expect(env.CODEX_HOME).toBe('/home/node/.codex');
   });
 });
 
@@ -331,7 +357,7 @@ describe('MCP server startup', () => {
     'error resuming thread: Fatal error: Failed to initialize session: required MCP servers failed to initialize: nanoclaw: handshake failed',
     'error resuming thread: Fatal error: Failed to initialize session: required MCP servers failed to initialize: nanoclaw: timed out after 10s',
   ];
-  const PARAMS: ThreadParams = { model: 'gpt-test', cwd: '/workspace' };
+  const PARAMS: ThreadParams = { model: 'gpt-test', cwd: '/workspace', serviceTier: null };
 
   it.each(REQUIRED_FAILURES)(
     'rejects the resume and keeps the thread when the required server fails: %s',
@@ -362,6 +388,35 @@ describe('MCP server startup', () => {
     } finally {
       jest.useRealTimers();
     }
+  });
+
+  it.each(['flex', null])('resumes an unpinned thread at the configured tier %s', async (tier) => {
+    const { server, requests } = fakeAppServer(({ method }) => ({
+      result: method === 'config/read' ? { config: { service_tier: tier } } : { serviceTier: tier },
+    }));
+    await startOrResumeCodexThread(server, 'fixture-thread', { ...PARAMS, serviceTier: undefined });
+    expect(requests.map(({ method }) => method)).toEqual(['config/read', 'thread/resume']);
+    expect(requests[1]?.params?.serviceTier).toBe(tier);
+  });
+
+  it('reports the accepted speed from thread start and resume', async () => {
+    const { server, requests } = fakeAppServer(({ method }) => ({
+      result: { thread: { id: 'fixture-thread' }, serviceTier: method === 'thread/start' ? 'priority' : 'ultrafast' },
+    }));
+    const speeds: string[] = [];
+    await startOrResumeCodexThread(server, undefined, { ...PARAMS, serviceTier: 'fast' }, (tier) => speeds.push(tier));
+    await startOrResumeCodexThread(server, 'fixture-thread', { ...PARAMS, serviceTier: 'ultrafast' }, (tier) =>
+      speeds.push(tier),
+    );
+    expect(requests.map(({ params }) => params?.serviceTier)).toEqual(['fast', 'ultrafast']);
+    expect(speeds).toEqual(['fast', 'ultrafast']);
+  });
+
+  it('rejects a thread that did not accept requested Ultrafast', async () => {
+    const { server } = fakeAppServer(() => ({ result: { thread: { id: 'fixture-thread' }, serviceTier: null } }));
+    await expect(
+      startOrResumeCodexThread(server, undefined, { ...PARAMS, serviceTier: 'ultrafast' }),
+    ).rejects.toBeInstanceOf(ProviderRequestRejectedError);
   });
 
   it('still starts a fresh thread when the stored thread is gone', async () => {

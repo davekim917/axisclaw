@@ -36,6 +36,7 @@ const h = await vi.hoisted(async () => {
     sessions: [] as Session[],
     agentGroup: { id: 'ag-1', name: 'ag', folder: 'ag-folder' } as unknown,
     running: new Set<string>(),
+    registered: new Set<string>(),
     stopping: new Set<string>(),
     spawnedAtMs: 0,
     heartbeatFile: '',
@@ -169,6 +170,11 @@ vi.mock('./container-runner.js', async (importOriginal) => {
   return {
     ...real,
     isContainerRunning: (id: string) => h.running.has(id),
+    // Opt-in per case: a container a case registers here has an identity for the fences to compare.
+    containerIdentityFor: (id: string) =>
+      h.registered.has(id)
+        ? { containerName: `nanoclaw-${id}`, claimIncarnation: undefined }
+        : real.containerIdentityFor(id),
     isContainerStopping: (id: string) => h.stopping.has(id),
     getContainerSpawnedAt: () => h.spawnedAtMs,
     getActiveContainerSessionIds: () => [...h.running],
@@ -198,6 +204,10 @@ vi.mock('./session-manager.js', async (importOriginal) => {
   };
 });
 
+vi.mock('./codex-plugin-snapshots.js', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('./codex-plugin-snapshots.js')>()),
+  requestCodexPluginSnapshotRefresh: async () => undefined,
+}));
 vi.mock('./modules/scheduling/host-script.js', async (importOriginal) => ({
   ...(await importOriginal<typeof import('./modules/scheduling/host-script.js')>()),
   runHostGatedTaskScripts: async () => undefined,
@@ -205,11 +215,6 @@ vi.mock('./modules/scheduling/host-script.js', async (importOriginal) => ({
 vi.mock('./modules/scheduling/recurrence.js', async (importOriginal) => ({
   ...(await importOriginal<typeof import('./modules/scheduling/recurrence.js')>()),
   handleRecurrence: async () => undefined,
-}));
-vi.mock('./dashboard/thread-close.js', async (importOriginal) => ({
-  ...(await importOriginal<typeof import('./dashboard/thread-close.js')>()),
-  advanceThreadClosures: () => undefined,
-  syncDoneProposalMirror: () => undefined,
 }));
 vi.mock('./modules/orchestrator-dispatch/reconciler.js', async (importOriginal) => ({
   ...(await importOriginal<typeof import('./modules/orchestrator-dispatch/reconciler.js')>()),
@@ -282,13 +287,9 @@ vi.mock('./modules/approvals/index.js', async (importOriginal) => ({
   requestApproval: async () => undefined,
   notifyAgent: async () => undefined,
 }));
-vi.mock('./dashboard/session-title-sweep.js', async (importOriginal) => ({
-  ...(await importOriginal<typeof import('./dashboard/session-title-sweep.js')>()),
+vi.mock('./modules/sweep-central/session-title-sweep.js', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('./modules/sweep-central/session-title-sweep.js')>()),
   runSessionTitleSweep: async () => undefined,
-}));
-vi.mock('./dashboard/db/dashboard-tokens.js', async (importOriginal) => ({
-  ...(await importOriginal<typeof import('./dashboard/db/dashboard-tokens.js')>()),
-  pruneDashboardTokens: () => undefined,
 }));
 vi.mock('./container-config.js', async (importOriginal) => {
   const real = await importOriginal<typeof import('./container-config.js')>();
@@ -354,7 +355,7 @@ import './modules/sweep-container-health/index.js';
 // not just the in-file built-ins) still surfaces the moved duties for R-7,
 // R-10 and R-11.
 import './modules/sweep-session-core/index.js';
-// S2-PR13's family registers S6/S7/S8/S9a/S9b/S15/S10 as its own duty source
+// The continuation family registers S7/S8/S9a/S9b/S15/S10 as its own duty source
 // at import time; without this line R-7's inventory is seven registrations
 // short. Import for side effects only.
 import './modules/sweep-continuation/index.js';
@@ -367,8 +368,8 @@ import { _resetDetachedWakesForTesting, _settleDetachedWakesForTesting } from '.
 // the kill. Settling after every tick is a no-op when nothing is in flight and
 // restores exactly the accounting the previous in-tick `await` gave.
 import { _resetPostKillForTesting, _settlePostKillForTesting } from './modules/sweep-container-health/index.js';
-// Registers the scheduling family's duty source (S2-PR11: T8, S5, S18, S19) —
-// without it R-7's inventory is four registrations short and R-10's W2 branch
+// Registers the scheduling family's duty source (S5, S18, S19) —
+// without it R-7's inventory is three registrations short and R-10's W2 branch
 // has nothing to make a session due.
 import './modules/sweep-scheduling/index.js';
 // Registers T24 (task-failure-escalation) as its own duty source at import
@@ -379,11 +380,13 @@ import './modules/sweep-task-escalation/index.js';
 // is reachable from this registration alone.
 import './modules/mcp-oauth/index.js';
 import './modules/email-signatures/index.js';
+import './modules/local-agents/index.js';
 import './modules/sweep-promise-watch/index.js';
 import './modules/open-asks/index.js';
 import './modules/approved-run/token-guard.js';
 import './modules/sweep-oauth-slots/index.js';
-import './modules/sweep-codex-rollouts/index.js';
+import './modules/sweep-codex-cutover/index.js';
+import './modules/sweep-codex-plugin-snapshots/index.js';
 import './modules/sweep-provider-return/index.js';
 import './modules/sweep-orphan-containers/index.js';
 import './modules/wiki-admission/index.js';
@@ -451,9 +454,6 @@ function fakeMailbox(overrides: Record<string, unknown> = {}): NanoclawMailboxSe
     expireStalePending: () => 0,
     getProcessingClaimRows: () => [],
     hasOutbound: () => true,
-    // Added with the mailbox PR 4 merge: S6's mirror now reads the parsed
-    // proposal through the session instead of taking the outbound handle.
-    readDoneProposal: () => null,
     countDueMessages: () => 0,
     getDueWakePriority: () => 'interactive',
     readWorkContinuation: () => null,
@@ -477,6 +477,8 @@ function fakeMailbox(overrides: Record<string, unknown> = {}): NanoclawMailboxSe
     markInboundCompletedIfPending: () => undefined,
     markMessageFailed: () => undefined,
     insertDeferredMessageWithContextIfNew: () => true,
+    readMaxOutboundSeq: () => null,
+    readStateSeq: () => null,
     incrementWorkContinuationResumeAttempt: () => null,
     migrateLegacyWorkContinuationForRecovery: () => null,
     restoreWorkContinuationResumeAttempt: () => undefined,
@@ -531,6 +533,7 @@ describe('sweep duty registry (S2-PR2)', () => {
     h.selfHeal = false;
     h.sessions = [];
     h.running = new Set();
+    h.registered = new Set();
     h.stopping = new Set();
     h.spawnedAtMs = 0;
     h.heartbeatFile = path.join(h.dataDir, 'no-such-heartbeat');
@@ -1365,7 +1368,6 @@ describe('sweep duty registry (S2-PR2)', () => {
     ['duty', 'stale-pending-expiry', 'session:plan', 20],
     ['duty', 'pre-wake-orphan-claim-reset', 'session:plan', 30],
     ['duty', 'due-wake-admission', 'session:plan', 40],
-    ['duty', 'done-proposal-mirror', 'session:plan', 50],
     ['duty', 'continuation-read', 'session:plan', 60],
     ['duty', 'continuation-recovery-parking', 'session:plan', 70],
     ['duty', 'continuation-wake-eligibility', 'session:plan', 80],
@@ -1379,16 +1381,16 @@ describe('sweep duty registry (S2-PR2)', () => {
     ['duty', 'recurrence-fanout', 'session:tail', 20],
     ['duty', 'spent-task-session-gc', 'session:tail', 30],
     ['duty', 'orchestrator-reconciler', 'tick:post-session', 10],
-    ['duty', 'thread-close-advance', 'tick:post-session', 20],
     ['duty', 'storage-maintenance', 'tick:post-session', 30],
     ['duty', 'usage-rollup', 'tick:post-session', 40],
     ['duty', 'orphaned-repo-fence-release', 'tick:post-session', 50],
     ['duty', 'approvals-reason-sweep', 'tick:housekeeping', 10],
     ['duty', 'gate-expiry', 'tick:housekeeping', 12],
+    ['duty', 'host-approval-expiry', 'tick:housekeeping', 13],
     ['duty', 'github-app-token-refresh', 'tick:housekeeping', 20],
     ['duty', 'github-token-file-refresh', 'tick:housekeeping', 25],
     ['duty', 'mcp-oauth-refresh', 'tick:housekeeping', 27],
-    ['duty', 'steer-idempotency-prune', 'tick:housekeeping', 30],
+    ['duty', 'mcp-oauth-pages', 'tick:housekeeping', 28],
     ['duty', 'channel-ingress-receipt-prune', 'tick:housekeeping', 40],
     ['duty', 'cli-request-execution-prune', 'tick:housekeeping', 42],
     ['duty', 'scheduled-move-recovery', 'tick:housekeeping', 50],
@@ -1397,7 +1399,6 @@ describe('sweep duty registry (S2-PR2)', () => {
     ['duty', 'session-title-sweep', 'tick:housekeeping', 80],
     ['duty', 'claims-reconcile', 'tick:housekeeping', 100],
     ['duty', 'claims-self-heal', 'tick:housekeeping', 110],
-    ['duty', 'dashboard-token-prune', 'tick:housekeeping', 120],
     ['duty', 'coordination-orphans', 'tick:housekeeping', 130],
     ['duty', 'task-failure-escalation', 'tick:housekeeping', 135],
     ['duty', 'promise-watch', 'tick:housekeeping', 136],
@@ -1406,8 +1407,10 @@ describe('sweep duty registry (S2-PR2)', () => {
     ['duty', 'oauth-slot-health', 'tick:housekeeping', 139],
     ['duty', 'orphan-containers', 'tick:housekeeping', 140],
     ['duty', 'mobile-channel-visibility', 'tick:housekeeping', 141],
-    ['duty', 'codex-rollout-prune', 'tick:housekeeping', 142],
+    ['duty', 'codex-login-cutover', 'tick:housekeeping', 142],
     ['duty', 'email-signature-refresh', 'tick:housekeeping', 143],
+    ['duty', 'codex-plugin-snapshots', 'tick:housekeeping', 144],
+    ['duty', 'local-agents-poster', 'tick:housekeeping', 145],
     ['duty', 'wiki-admission-recovery', 'tick:housekeeping', 9500],
     ['sla-observation-hook', 'container-oom-notice', 'sla-observation-hook', 10],
     ['kill-follow-up', 'kill-ceiling-notice', 'kill-follow-up', 10],
@@ -1436,12 +1439,12 @@ describe('sweep duty registry (S2-PR2)', () => {
     // Surface, name, phase AND order, in run order — a swap anywhere fails.
     expect(actual).toEqual(EXPECTED_REGISTRATIONS);
 
-    // The 37 registrations left from the seam-2 port (36 unique names, one
+    // The 33 registrations left from the seam-2 port (32 unique names, one
     // registered twice — see below) plus the fork additions:
     // github-token-file-refresh, cli-request-execution-prune,
     // coordination-orphans (seam 4 series A', issue #430),
     // task-failure-escalation, mcp-oauth-refresh, promise-watch,
-    // provider-fallback-return, orphan-containers, gate-expiry, open-asks-backstop, approved-run-token-guard, oauth-slot-health, mobile-channel-visibility, codex-rollout-prune and email-signature-refresh.
+    // provider-fallback-return, orphan-containers, gate-expiry, open-asks-backstop, approved-run-token-guard, oauth-slot-health, mobile-channel-visibility, codex-login-cutover, email-signature-refresh, host-approval-expiry, local-agents-poster, codex-plugin-snapshots and mcp-oauth-pages.
     expect(actual).toHaveLength(53);
     const names = new Set(actual.map((r) => r[1]));
     expect(names.size).toBe(52);
@@ -1470,17 +1473,12 @@ describe('sweep duty registry (S2-PR2)', () => {
   });
 
   // ── F-5.4 (S2-PR5, plan.md §8) ───────────────────────────────────────────────
-  it('reconciler and thread-close run in tick:post-session', () => {
+  it('the reconciler runs in tick:post-session', () => {
     // The container-state ordering constraint (plan.md §4.3 constraint 1)
-    // survives the move of T6 into src/modules/sweep-orchestrator/. T8
-    // thread-close is S2-PR11's family — assert its declared phase only, not
-    // its behavior.
+    // survives the move of T6 into src/modules/sweep-orchestrator/.
     const { duties } = _listSweepRegistrationsForTesting();
     const byName = new Map(duties.map((d) => [d.name, d]));
-    for (const name of [SWEEP_DUTY_INVENTORY.T6, SWEEP_DUTY_INVENTORY.T8]) {
-      expect(byName.get(name), `duty ${name}`).toBeDefined();
-      expect(byName.get(name)?.phase, `duty ${name}`).toBe('tick:post-session');
-    }
+    expect(byName.get(SWEEP_DUTY_INVENTORY.T6)?.phase).toBe('tick:post-session');
   });
 
   // ── F-6.3 (S2-PR6) ───────────────────────────────────────────────────────────
@@ -1870,7 +1868,7 @@ describe('sweep duty registry (S2-PR2)', () => {
     // `mcp-oauth-refresh` from `mcp-oauth`, and FORK6
     // `provider-fallback-return` from `sweep-provider-return`. The numbers here
     // said 39/38/38 from before those landed; the tuple comparison above was
-    // already right, which is why it never failed.
+    // already right, which is why it never failed. FORK15 `host-approval-expiry` from `sweep-repo-fence` and FORK16 `local-agents-poster` from `local-agents` add two, and FORK17 `codex-plugin-snapshots` one more, and FORK18 `mcp-oauth-pages` from `mcp-oauth` another.
     expect(actual).toHaveLength(53);
     const names = new Set(actual.map((r) => r[1]));
     expect(names.size).toBe(52);
@@ -2581,6 +2579,8 @@ describe('sweep duty registry (S2-PR2)', () => {
     it('provider self-heal: the heal kill, its onExit wake, and the parked kill', async () => {
       h.selfHeal = true;
       aliveSession('sess-heal');
+      // The heal fences on the registered identity of the container it observed failing.
+      h.registered.add('sess-heal');
       h.mailbox = fakeMailbox({
         getContainerState: () => ({ provider_status: 'failed', provider_failure_reason: 'gone' }),
       });

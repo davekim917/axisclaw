@@ -5,18 +5,18 @@ export interface CodexLogin {
   accountId: string;
 }
 
-export type ContextChannel = 'speakable' | 'commentary';
+export type ContextUse = 'say' | 'check-in' | 'know';
 
 export type LiveEvent =
   | { type: 'started' }
   | { type: 'delegation'; id: string; text: string }
-  | { type: 'transcript'; role: 'caller' | 'voice'; text: string }
-  | { type: 'turn-done'; role: 'caller' | 'voice'; transcript: string }
+  | { type: 'transcript'; role: 'caller' | 'voice'; text: string; startMs?: number; endMs?: number }
+  | { type: 'turn-done'; role: 'caller' | 'voice'; transcript: string; startMs?: number; endMs?: number }
   | { type: 'closed'; reason: string | null };
 
 export interface LiveCall {
   answer: string;
-  context(text: string, channel: ContextChannel, delegationId?: string): void;
+  context(text: string, use: ContextUse, delegationId?: string): void;
   close(): void;
 }
 

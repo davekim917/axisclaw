@@ -12,6 +12,7 @@
  * via any in-memory helper, so they exercise the real process boundary.
  */
 import { describe, it, test, expect, beforeEach, afterEach, spyOn } from 'bun:test';
+import crypto from 'crypto';
 import fs from 'fs';
 import os from 'os';
 import path from 'path';
@@ -19,7 +20,16 @@ import path from 'path';
 import { getInboundDb, getOutboundDb } from '../mailbox/sqlite/connection.js';
 import { closeSessionDb, initTestSessionDb } from '../modules/mailbox/testing.js';
 import { getUndeliveredMessages } from '../db/messages-out.js';
-import { addReaction, editMessage, sendFile, sendMessage, isAllowedFilePath, parseThreadKey } from './core.js';
+import {
+  addReaction,
+  editMessage,
+  isAgyGeneratedImagePath,
+  readAgyGeneratedImage,
+  sendFile,
+  sendMessage,
+  isAllowedFilePath,
+  parseThreadKey,
+} from './core.js';
 import { sendCard } from './interactive.js';
 
 /**
@@ -124,7 +134,7 @@ describe('send_message MCP tool — in_reply_to plumbing', () => {
 
 describe('sends from a shared session thread into the conversation being answered', () => {
   const CHAT = 'slack:CTEST00004';
-  const THREAD = 'slack:CTEST00004:1780316121.601669';
+  const THREAD = 'slack:CTEST00004:1700000000.100002';
 
   const bindSession = (threadId: string | null) => bindRouting(CHAT, threadId);
 
@@ -291,7 +301,7 @@ describe('send_message MCP tool — default replies in the current conversation'
       'CREATE TABLE IF NOT EXISTS session_routing (id INTEGER PRIMARY KEY, channel_type TEXT, platform_id TEXT, thread_id TEXT)',
     );
     db.prepare(
-      "INSERT INTO session_routing (id, channel_type, platform_id, thread_id) VALUES (1, 'slack', 'slack:CTEST00004', 'slack:CTEST00004:1780316121.601669')",
+      "INSERT INTO session_routing (id, channel_type, platform_id, thread_id) VALUES (1, 'slack', 'slack:CTEST00004', 'slack:CTEST00004:1700000000.100002')",
     ).run();
     // An owner-DM destination the agent could (wrongly) redirect to.
     db.prepare(
@@ -506,7 +516,7 @@ describe('send_message MCP tool — default replies in the current conversation'
     const out = getUndeliveredMessages();
     expect(out).toHaveLength(1);
     expect(out[0].platform_id).toBe('slack:CTEST00004');
-    expect(out[0].thread_id).toBe('slack:CTEST00004:1780316121.601669');
+    expect(out[0].thread_id).toBe('slack:CTEST00004:1700000000.100002');
   });
 
   it('explicit `to` still redirects to the DM (channel-root, no thread)', async () => {
@@ -533,7 +543,7 @@ describe('send_message MCP tool — default replies in the current conversation'
     const out = getUndeliveredMessages();
     expect(out).toHaveLength(1);
     expect(out[0].channel_type).toBe('slack-sibling');
-    expect(out[0].thread_id).toBe('slack:CTEST00004:1780316121.601669');
+    expect(out[0].thread_id).toBe('slack:CTEST00004:1700000000.100002');
   });
 });
 
@@ -618,6 +628,102 @@ describe('send_message / send_file MCP tools — thread_key', () => {
       expect(t.tool.inputSchema.properties).toHaveProperty('thread_key');
       expect(t.tool.inputSchema.required).not.toContain('thread_key');
     }
+  });
+});
+
+describe('thread_key from a session bound to a thread', () => {
+  const CHAT = 'slack:CTEST00004';
+  const THREAD = 'slack:CTEST00004:1780316121.601669';
+
+  beforeEach(() => {
+    bindRouting(CHAT, THREAD);
+    getInboundDb()
+      .prepare(
+        `INSERT INTO destinations (name, display_name, type, channel_type, platform_id, agent_group_id)
+         VALUES ('team', 'Team', 'channel', 'slack', '${CHAT}', NULL)`,
+      )
+      .run();
+  });
+
+  it('a keyed send_message names no thread, so the host routes it by key, with or without `to`', async () => {
+    await sendMessage.handler({ to: 'team', text: 'status update', thread_key: 'inc-12' });
+    await sendMessage.handler({ text: 'status update', thread_key: 'inc-12' });
+    await sendMessage.handler({ to: 'team', text: 'unkeyed reply' });
+
+    expect(getUndeliveredMessages().map((m) => [m.platform_id, m.thread_id])).toEqual([
+      [CHAT, null],
+      [CHAT, null],
+      [CHAT, THREAD],
+    ]);
+  });
+
+  it('a keyed send_file names no thread', async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'nanoclaw-send-file-bound-key-'));
+    const filePath = path.join(tmpDir, 'summary.txt');
+    fs.writeFileSync(filePath, `bound-thread keyed file ${Date.now()}`);
+    const realMkdirSync = fs.mkdirSync.bind(fs);
+    const realWriteFileSync = fs.writeFileSync.bind(fs);
+    const mkdirSpy = spyOn(fs, 'mkdirSync').mockImplementation((target, opts) => {
+      if (typeof target === 'string' && target.startsWith('/workspace/outbox')) return undefined;
+      return realMkdirSync(target, opts as never);
+    });
+    const writeFileSpy = spyOn(fs, 'writeFileSync').mockImplementation((target, data, opts) => {
+      if (typeof target === 'string' && target.startsWith('/workspace/outbox')) return undefined;
+      return realWriteFileSync(target, data as never, opts as never);
+    });
+    try {
+      const { row } = await withHostVerdict(
+        () => sendFile.handler({ to: 'team', path: filePath, thread_key: 'inc-12' }),
+        'delivered',
+      );
+      expect([row.platform_id, row.thread_id]).toEqual([CHAT, null]);
+    } finally {
+      mkdirSpy.mockRestore();
+      writeFileSpy.mockRestore();
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it('edit_message and add_reaction on a keyed post name no thread and carry the key', async () => {
+    await sendMessage.handler({ to: 'team', text: 'incident', thread_key: 'inc-7' });
+    const [original] = getUndeliveredMessages();
+
+    await editMessage.handler({ messageId: original.seq, text: 'amended', thread_key: 'inc-7' });
+    await addReaction.handler({ messageId: original.seq, emoji: 'eyes', thread_key: 'inc-7' });
+
+    const [, edit, reaction] = getUndeliveredMessages();
+    expect([edit.thread_id, JSON.parse(edit.content).threadKey]).toEqual([null, 'inc-7']);
+    expect([reaction.thread_id, JSON.parse(reaction.content).threadKey]).toEqual([null, 'inc-7']);
+  });
+
+  describe('with outcome reporting on', () => {
+    beforeEach(() => {
+      process.env.NANOCLAW_OUTCOME_REPORTING = '1';
+    });
+    afterEach(() => {
+      delete process.env.NANOCLAW_OUTCOME_REPORTING;
+    });
+
+    it('a keyed reply names no thread', async () => {
+      await sendMessage.handler({ purpose: 'reply', text: 'a', thread_key: 'topic-a' });
+
+      expect(getUndeliveredMessages()[0].thread_id).toBeNull();
+    });
+
+    it('a keyed outcome keeps the inherited reply route, since the host ignores its key', async () => {
+      const { row } = await withHostVerdict(
+        () =>
+          sendMessage.handler({
+            purpose: 'outcome',
+            text: 'Fixed.',
+            outcome: { workItem: 'https://github.com/org/repo/pull/17', verified: 'Tests passed' },
+            thread_key: 'topic-a',
+          }),
+        'delivered',
+      );
+
+      expect(row.thread_id).toBe(THREAD);
+    });
   });
 });
 
@@ -814,6 +920,58 @@ describe('send_file MCP tool — thread_key on a successful delivery', () => {
       fs.rmSync(tmpDir, { recursive: true, force: true });
     }
   });
+
+  it('refuses mismatched or malformed expected_sha256 before writing outbox and allows matching digest', async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'nanoclaw-send-file-sha-'));
+    const filePath = path.join(tmpDir, 'still.png');
+    const bytes = Buffer.from(`verified-still-${Date.now()}`);
+    fs.writeFileSync(filePath, bytes);
+    const actualSha = crypto.createHash('sha256').update(bytes).digest('hex');
+
+    const realMkdirSync = fs.mkdirSync.bind(fs);
+    const realWriteFileSync = fs.writeFileSync.bind(fs);
+    const outboxWrites: string[] = [];
+    const mkdirSpy = spyOn(fs, 'mkdirSync').mockImplementation((target, opts) => {
+      if (typeof target === 'string' && target.startsWith('/workspace/outbox')) return undefined;
+      return realMkdirSync(target, opts as never);
+    });
+    const writeFileSpy = spyOn(fs, 'writeFileSync').mockImplementation((target, data, opts) => {
+      if (typeof target === 'string' && target.startsWith('/workspace/outbox')) {
+        outboxWrites.push(target);
+        return undefined;
+      }
+      return realWriteFileSync(target, data as never, opts as never);
+    });
+
+    try {
+      const badFmt = await sendFile.handler({ to: 'peer', path: filePath, expected_sha256: 'not-a-sha' });
+      expect(badFmt.isError).toBe(true);
+      expect(badFmt.content[0].text).toContain('64-character lowercase hex');
+
+      const mismatch = await sendFile.handler({ to: 'peer', path: filePath, expected_sha256: '0'.repeat(64) });
+      expect(mismatch.isError).toBe(true);
+      expect(mismatch.content[0].text).toContain('Digest mismatch');
+      expect(outboxWrites).toEqual([]);
+      expect(getUndeliveredMessages()).toHaveLength(0);
+
+      const handlerPromise = sendFile.handler({ to: 'peer', path: filePath, expected_sha256: actualSha });
+      let out = getUndeliveredMessages();
+      for (let i = 0; i < 100 && out.length === 0; i++) {
+        await new Promise((resolve) => setTimeout(resolve, 20));
+        out = getUndeliveredMessages();
+      }
+      expect(out).toHaveLength(1);
+      expect(outboxWrites).toHaveLength(1);
+      getInboundDb()
+        .prepare("INSERT INTO delivered (message_out_id, status, delivered_at) VALUES (?, 'delivered', ?)")
+        .run(out[0].id, new Date().toISOString());
+      expect((await handlerPromise).isError).toBeUndefined();
+    } finally {
+      mkdirSpy.mockRestore();
+      writeFileSpy.mockRestore();
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
 });
 
 describe('send_file allowlist (Group G — workgroup shared tree)', () => {
@@ -825,9 +983,15 @@ describe('send_file allowlist (Group G — workgroup shared tree)', () => {
     expect(isAllowedFilePath('/workspace/worktrees/svc/y.txt')).toBe(true);
   });
 
+  test("agy's artifacts dir is not on the allowlist: it holds transcripts and tool output", () => {
+    expect(isAllowedFilePath('/home/node/.gemini/antigravity-cli/brain/0f3c2a1e-5b6d-4c7e-8f90-a1b2c3d4e5f6/red_circle_1795662701105.jpg')).toBe(false);
+  });
+
   test('test_send_file_rejects_outside: a path outside all prefixes is rejected', () => {
     expect(isAllowedFilePath('/etc/passwd')).toBe(false);
     expect(isAllowedFilePath('/home/node/.codex/auth.json')).toBe(false);
+    expect(isAllowedFilePath('/home/node/.gemini/antigravity-cli/antigravity-oauth-token')).toBe(false);
+    expect(isAllowedFilePath('/home/node/.gemini/config/hooks.json')).toBe(false);
     expect(isAllowedFilePath('/workspace/secrets')).toBe(false);
   });
 
@@ -838,6 +1002,54 @@ describe('send_file allowlist (Group G — workgroup shared tree)', () => {
     expect(isAllowedFilePath('/workspace/agentXYZ/secret')).toBe(false);
     // ...while the genuine prefixed path still passes.
     expect(isAllowedFilePath('/workspace/workgroup/x')).toBe(true);
+  });
+});
+
+describe("send_file and agy's generated images", () => {
+  const conv = '0f3c2a1e-5b6d-4c7e-8f90-a1b2c3d4e5f6';
+  const brain = '/home/node/.gemini/antigravity-cli/brain';
+
+  test.each([
+    ['a generated image', `${brain}/${conv}/red_circle_1795662701105.jpg`, true],
+    ['a generated png with a multi-word name', `${brain}/${conv}/blue_square_v2_42.png`, true],
+    ['a transcript', `${brain}/${conv}/.system_generated/logs/transcript_full.jsonl`, false],
+    ['a jpeg not named like a generated image', `${brain}/${conv}/photo.jpg`, false],
+    ['an image-named file one level deeper', `${brain}/${conv}/scratch/red_circle_1795662701105.jpg`, false],
+    ['an image-named file outside a conversation dir', `${brain}/red_circle_1795662701105.jpg`, false],
+    ['a traversal out of the conversation dir', `${brain}/${conv}/../${conv}/red_circle_1.jpg`, false],
+  ])('%s: sendable %s', (_name, p, expected) => {
+    expect(isAgyGeneratedImagePath(p)).toBe(expected);
+  });
+
+  test('the image is read from the descriptor that was checked; a link or a directory in its place is refused', () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-brain-'));
+    try {
+      const dir = path.join(root, conv);
+      fs.mkdirSync(dir);
+      const image = path.join(dir, 'red_circle_1795662701105.jpg');
+      fs.writeFileSync(image, 'jpeg-bytes');
+      expect(readAgyGeneratedImage(image, 1024, root)).toEqual({ content: Buffer.from('jpeg-bytes') });
+
+      const secret = path.join(root, 'secret.txt');
+      fs.writeFileSync(secret, 'token');
+      const linked = path.join(dir, 'linked_1.jpg');
+      fs.symlinkSync(secret, linked);
+      expect(readAgyGeneratedImage(linked, 1024, root)).toEqual({ error: 'Path not allowed for send_file.' });
+
+      fs.mkdirSync(path.join(dir, 'folder_2.png'));
+      expect(readAgyGeneratedImage(path.join(dir, 'folder_2.png'), 1024, root)).toEqual({ error: 'Path not allowed for send_file.' });
+
+      const elsewhere = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-elsewhere-'));
+      const linkedConv = '1f3c2a1e-5b6d-4c7e-8f90-a1b2c3d4e5f6';
+      fs.writeFileSync(path.join(elsewhere, 'red_circle_3.jpg'), 'outside');
+      fs.symlinkSync(elsewhere, path.join(root, linkedConv));
+      expect(readAgyGeneratedImage(path.join(root, linkedConv, 'red_circle_3.jpg'), 1024, root)).toEqual({ error: 'Path not allowed for send_file.' });
+      fs.rmSync(elsewhere, { recursive: true, force: true });
+
+      expect(readAgyGeneratedImage(image, 4, root)).toMatchObject({ error: expect.stringMatching(/^File too large/) });
+    } finally {
+      fs.rmSync(root, { recursive: true, force: true });
+    }
   });
 });
 

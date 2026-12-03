@@ -1,5 +1,10 @@
 /** Carries the title sweep's names to the platform. A thread with no `thread_titles` row is never touched. */
-import { ChannelRateLimitedError, MAX_THREAD_NAME_CHARS, type ChannelAdapter } from './channels/adapter.js';
+import {
+  ChannelNameRefusedError,
+  ChannelRateLimitedError,
+  MAX_THREAD_NAME_CHARS,
+  type ChannelAdapter,
+} from './channels/adapter.js';
 import { getChannelAdapter } from './channels/channel-registry.js';
 import { neutralizeMentions } from './channels/neutralize-mentions.js';
 import { getMessagingGroup } from './db/messaging-groups.js';
@@ -7,15 +12,18 @@ import { getSession } from './db/sessions.js';
 import {
   getThreadTitleOwner,
   holdThreadTitleUntil,
+  holdThreadTitleWhileUnsettled,
   insertAutoThreadTitle,
   recordThreadNamedByPerson,
   recordThreadNameSent,
+  recordThreadStrictNameLanded,
   recordThreadPinned,
   recordThreadRename,
   storeThreadPlatformName,
   type UnsettledThread,
 } from './db/thread-titles.js';
 import { log } from './log.js';
+import { scrubSecrets } from './secret-scrubber.js';
 
 /** `seq` rises by 2 per message on each side of a session, so this is one new exchange. */
 const REFRESH_MIN_NEW_SEQ = 2;
@@ -81,26 +89,62 @@ async function renameOnPlatform(thread: UnsettledThread, title: string, adapter:
       return recordThreadNamedByPerson(threadId, live);
     }
   }
-  if (title === thread.title) return;
-  let stored = title;
-  if (adapter.renameThread) {
-    await recordThreadNameSent(threadId, title);
-    stored = await adapter.renameThread(threadId, title);
-  }
+  const name = adapter.threadNameFor?.(title, false) ?? title;
+  if (name === thread.title) return;
+  if (thread.sent_strict === 1 && adapter.threadNameFor?.(title, true) === thread.sent_name) return;
+  const stored = adapter.renameThread
+    ? await sendThreadName(adapter, threadId, title, {
+        beforeSend: (sent) => recordThreadNameSent(threadId, sent),
+        strictLanded: () => recordThreadStrictNameLanded(threadId),
+      })
+    : name;
   await recordRename(thread, stored);
+}
+
+/** Sends the platform's form of `title`; a refused name gets one try in the strict form, never a resend of itself. */
+async function sendThreadName(
+  adapter: ChannelAdapter,
+  threadId: string,
+  title: string,
+  record: { beforeSend?: (name: string) => Promise<void>; strictLanded?: () => Promise<void> } = {},
+): Promise<string> {
+  const send = async (name: string): Promise<string> => {
+    if (!name) throw new ChannelNameRefusedError('Nothing is left of the title in a name this platform accepts.');
+    await record.beforeSend?.(name);
+    return adapter.renameThread!(threadId, name);
+  };
+  const usual = adapter.threadNameFor?.(title, false) ?? title;
+  const strict = adapter.threadNameFor?.(title, true) ?? usual;
+  try {
+    return await send(usual);
+  } catch (err) {
+    if (!(err instanceof ChannelNameRefusedError) || strict === usual || !keepsTheTitle(strict, usual)) throw err;
+    log.info('Thread title: the platform refused the name, trying its strict form', { threadId });
+  }
+  const stored = await send(strict);
+  await record.strictLanded?.();
+  return stored;
+}
+
+const letters = (s: string): number => s.match(/\p{L}/gu)?.length ?? 0;
+
+/** A strict form worth showing: two words or more, and most of the letters of the name it stands in for. */
+function keepsTheTitle(strict: string, usual: string): boolean {
+  return strict.split(' ').filter((word) => letters(word) > 0).length >= 2 && letters(strict) * 2 > letters(usual);
 }
 
 export async function applyThreadTitle(thread: UnsettledThread, title: string): Promise<boolean> {
   const adapter = getChannelAdapter(thread.channel_type);
   if (!adapter) return false;
   try {
-    await renameOnPlatform(thread, title, adapter);
+    await renameOnPlatform(thread, scrubSecrets(title), adapter);
     return true;
   } catch (err) {
     log.warn('Thread title: rename failed, the thread keeps its name', { threadId: thread.thread_id, err });
     if (err instanceof ChannelRateLimitedError) {
       await holdThreadTitleUntil(thread.thread_id, Date.now() + err.retryAfterMs);
     }
+    if (err instanceof ChannelNameRefusedError) await holdThreadTitleWhileUnsettled(thread.thread_id, Date.now());
     return false;
   }
 }
@@ -108,7 +152,7 @@ export async function applyThreadTitle(thread: UnsettledThread, title: string): 
 const NOT_IN_A_THREAD = 'This conversation is not in a thread, so there is no thread to rename.';
 
 function askedForTitle(raw: string): string {
-  const title = neutralizeMentions(raw.replace(/\s+/g, ' ').trim());
+  const title = scrubSecrets(neutralizeMentions(raw.replace(/\s+/g, ' ').trim()));
   if (!title) throw new Error('--title must not be empty.');
   const chars = [...title].length;
   if (chars > MAX_THREAD_NAME_CHARS) {
@@ -124,7 +168,7 @@ const spokenWait = (ms: number): string => {
 
 async function renameForSomeone(adapter: ChannelAdapter, threadId: string, title: string): Promise<string> {
   try {
-    return await adapter.renameThread!(threadId, title);
+    return await sendThreadName(adapter, threadId, title);
   } catch (err) {
     const why =
       err instanceof ChannelRateLimitedError

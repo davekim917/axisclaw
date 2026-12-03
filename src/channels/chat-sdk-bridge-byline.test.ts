@@ -225,8 +225,8 @@ describe('chat-sdk-bridge approval-card byline', () => {
 
     expect(actions).toEqual(['interactive-1:proceed:U1']);
     expect(edits[0].card?.title).toBe('Choose a path');
-    expect(edits[0].card?.subtitle).toBe('Which deployment path should I use?');
-    expect(edits[0].card?.children?.[0]?.content).toContain('✅ Proceeded — gavriel');
+    expect(edits[0].card?.children?.[0]?.content).toBe('Which deployment path should I use?');
+    expect(edits[0].card?.children?.[1]?.content).toBe('Decision: ✅ Proceeded — gavriel');
   });
 
   it('does not turn an unresolved indexed button into a rejection', async () => {

@@ -1,9 +1,9 @@
 /** A control session's own sweep can die unnoticed (a session cron expires after 7 days), so the host owns this. */
-import { threadPermalink } from '../../dashboard/api/observatory.js';
+import { threadPermalink } from '../../thread-links.js';
 import { getAgentGroup } from '../../db/agent-groups.js';
 import { registerSweepDuty, registerSweepDutySource, SWEEP_DUTY_INVENTORY } from '../../host-sweep.js';
 import { log } from '../../log.js';
-import { notifyOperators } from '../../operator-alert.js';
+import { notifyOperators, OPERATOR_ALERT_ONE_POST_CHARS, operatorAlertLength } from '../../operator-alert.js';
 import { planAlerts, type Ask } from './asks.js';
 import { backstopSinceMs, getMarks, listAsks, stampAlerts } from './store.js';
 
@@ -34,60 +34,46 @@ async function describeAsk(ask: Ask, nowMs: number): Promise<string> {
   return `• ${group}, ${age}: ${ask.text}${link ? ` — ${link}` : ''} (id \`${ask.id}\`)`;
 }
 
-async function message(heading: string, asks: Ask[], deps: BackstopDeps): Promise<string> {
-  const lines = await Promise.all(asks.slice(0, MAX_LISTED).map((a) => deps.describe(a)));
-  const more = asks.length > MAX_LISTED ? [`…and ${asks.length - MAX_LISTED} more: \`ncl asks list\``] : [];
+function message(n: number, lines: string[]): string {
+  const rest = n - lines.length;
   return [
-    heading,
+    `${n} ask${n === 1 ? ' has' : 's have'} waited over 2h for you, with no Anderton on ${n === 1 ? 'it' : 'them'}:`,
     ...lines,
-    ...more,
+    ...(rest > 0 ? [`…and ${rest} more, sent on a later scan: \`ncl asks list\``] : []),
     'Reply in the thread, or close one settled elsewhere with `ncl asks resolve --id <id> --reason "…"`.',
   ].join('\n');
 }
 
-export async function runBackstop(deps: BackstopDeps): Promise<{ alerted: number; reminded: number }> {
+/**
+ * Lists only what fits one post, so the asks it stamps are the ones delivered; the rest stay unstamped for a later scan.
+ * The first ask is listed even alone over the limit, or it would never be sent.
+ */
+export async function runBackstop(deps: BackstopDeps): Promise<{ alerted: number }> {
   const sinceMs = await deps.sinceMs();
-  if (sinceMs === null) return { alerted: 0, reminded: 0 };
+  if (sinceMs === null) return { alerted: 0 };
   const nowMs = deps.now();
   const asks = await deps.listAsks(nowMs);
-  const plan = planAlerts(asks, await deps.getMarks(asks.map((a) => a.id)), nowMs, sinceMs);
-  const nowIso = new Date(nowMs).toISOString();
+  const due = planAlerts(asks, await deps.getMarks(asks.map((a) => a.id)), nowMs, sinceMs);
+  if (due.length === 0) return { alerted: 0 };
 
-  let alerted = 0;
-  let reminded = 0;
-  if (plan.alert.length > 0) {
-    const n = plan.alert.length;
-    const text = await message(
-      `${n} ask${n === 1 ? ' has' : 's have'} waited over 2h for you, with no Anderton on ${n === 1 ? 'it' : 'them'}:`,
-      plan.alert,
-      deps,
-    );
-    if (await deps.notify(text)) {
-      await deps.stamp(
-        plan.alert.map((a) => a.id),
-        'alerted_at',
-        nowIso,
-      );
-      alerted = n;
+  const lines: string[] = [];
+  for (const ask of due.slice(0, MAX_LISTED)) {
+    const line = await deps.describe(ask);
+    if (
+      lines.length > 0 &&
+      operatorAlertLength(message(due.length, [...lines, line])) > OPERATOR_ALERT_ONE_POST_CHARS
+    ) {
+      break;
     }
+    lines.push(line);
   }
-  if (plan.remind.length > 0) {
-    const n = plan.remind.length;
-    const text = await message(
-      `Reminder: ${n} ask${n === 1 ? ' is' : 's are'} still unanswered after a day:`,
-      plan.remind,
-      deps,
-    );
-    if (await deps.notify(text)) {
-      await deps.stamp(
-        plan.remind.map((a) => a.id),
-        'reminded_at',
-        nowIso,
-      );
-      reminded = n;
-    }
-  }
-  return { alerted, reminded };
+  if (!(await deps.notify(message(due.length, lines)))) return { alerted: 0 };
+  const listed = due.slice(0, lines.length);
+  await deps.stamp(
+    listed.map((a) => a.id),
+    new Date(nowMs).toISOString(),
+  );
+  return { alerted: listed.length };
 }
 
 let scanning = false;
@@ -109,11 +95,11 @@ function registerOpenAsksSweepDuties(): void {
         getMarks,
         sinceMs: backstopSinceMs,
         describe: (ask) => describeAsk(ask, Date.now()),
-        notify: (text) => notifyOperators(text, { source: 'open-asks' }),
+        notify: (text) => notifyOperators(text, { source: 'open-asks' }, { requireCompleteDelivery: true }),
         stamp: stampAlerts,
       })
         .then((r) => {
-          if (r.alerted || r.reminded) log.info('open-asks: owner alerted', r);
+          if (r.alerted) log.info('open-asks: owner alerted', r);
         })
         .catch((err) => log.warn('open-asks backstop failed', { err }))
         .finally(() => {

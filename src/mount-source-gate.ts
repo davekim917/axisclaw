@@ -1,6 +1,7 @@
 import fs from 'fs';
 import path from 'path';
 
+import { DATA_DIR, GROUPS_DIR } from './config.js';
 import { log } from './log.js';
 import type { VolumeMount } from './providers/provider-container-registry.js';
 import { isInside, realOrResolved } from './workgroup-readonly-paths.js';
@@ -40,17 +41,68 @@ function agentWritableTrees(mounts: readonly VolumeMount[]): string[] {
  * `knownTrees` holds what this spawn's own writable mounts cannot show: folders a sibling's container writes. A source
  * in one records its roots on the mount, so the last check before `docker run` still knows to look at it.
  */
+const overlaps = (a: string, b: string): boolean => a === b || isInside(a, b) || isInside(b, a);
+
+function hostPathCandidates(hostPath: string): string[] {
+  const lexical = path.resolve(hostPath);
+  const real = resolveSource(hostPath);
+  return real && real !== lexical ? [lexical, real] : [lexical];
+}
+
+/**
+ * Whether `candidate` equals, contains, or lies inside ANY session's staged read-only OpenCode config directory
+ * (`<sessionsRoot>/<group>/.context/<session>.state/opencode-config`). Checked unconditionally so an allowlisted
+ * writable mount cannot reach another session's staged config or a leftover config on a spawn that withheld its own.
+ */
+function overlapsStagedOpenCodeConfigPath(candidate: string, sessionsRoot: string): boolean {
+  if (candidate === sessionsRoot || isInside(sessionsRoot, candidate)) return true;
+  if (!isInside(candidate, sessionsRoot)) return false;
+  const segments = path.relative(sessionsRoot, candidate).split(path.sep);
+  // `<sessionsRoot>/<group>` is an ancestor of `<group>/.context/<session>.state/opencode-config`.
+  if (segments.length === 1) return true;
+  if (segments[1] !== '.context') return false;
+  if (segments.length === 2) return true;
+  if (!segments[2].endsWith('.state')) return false;
+  if (segments.length === 3) return true;
+  return segments[3] === 'opencode-config';
+}
+
 export function pinMountSources(
   mounts: VolumeMount[],
   knownTrees: readonly string[],
   agentGroupId: string,
+  sessionsRoot: string = path.join(DATA_DIR, 'v2-sessions'),
+  reservedStagingRoots: readonly string[] = [path.join(DATA_DIR, 'locks'), path.join(GROUPS_DIR, '.tmp-config-stage')],
 ): VolumeMount[] {
-  const writable = agentWritableTrees(mounts).map(realOrResolved);
+  // Reject any writable mount overlapping a host-protected read-only mount, either host-only config staging root
+  // (`data/locks` or `groups/.tmp-config-stage`), OR any session's staged OpenCode config layout under `sessionsRoot`,
+  // BEFORE building `agentWritableTrees` so rejected mounts cannot widen the remaining checks either.
+  const protectedSources = [
+    ...mounts.filter((m) => m.readonly && m.hostProtectedReadonly).flatMap((m) => hostPathCandidates(m.hostPath)),
+    ...reservedStagingRoots.flatMap((root) => hostPathCandidates(root)),
+  ];
+  const sessionRoots = hostPathCandidates(sessionsRoot);
+  const candidateMounts = mounts.filter((mount) => {
+    if (mount.readonly) return true;
+    const candidates = hostPathCandidates(mount.hostPath);
+    const hitsProtected =
+      candidates.some((candidate) => protectedSources.some((target) => overlaps(candidate, target))) ||
+      candidates.some((candidate) => sessionRoots.some((root) => overlapsStagedOpenCodeConfigPath(candidate, root)));
+    if (!hitsProtected) return true;
+    log.warn('Refusing writable mount overlapping a host-protected read-only source', {
+      agentGroupId,
+      source: mount.hostPath,
+      containerPath: mount.containerPath,
+    });
+    return false;
+  });
+
+  const writable = agentWritableTrees(candidateMounts).map(realOrResolved);
   const trees = [...knownTrees, ...writable];
   const allowed = trees.map(realOrResolved);
   const lexical = [...trees.map((tree) => path.resolve(tree)), ...allowed];
-  const readonlyTargets = new Set(mounts.filter((m) => m.readonly).map((m) => m.containerPath));
-  return mounts.flatMap((mount) => {
+  const readonlyTargets = new Set(candidateMounts.filter((m) => m.readonly).map((m) => m.containerPath));
+  return candidateMounts.flatMap((mount) => {
     if (!mount.readonly && readonlyTargets.has(mount.containerPath)) {
       log.warn('Refusing writable bind over a read-only path', {
         agentGroupId,

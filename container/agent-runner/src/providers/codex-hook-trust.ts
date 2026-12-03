@@ -279,7 +279,9 @@ function normalizeMcpToolHandler(
  */
 function normalizeHandler(event: CodexHookEvent, handler: CodexHookHandler): Record<string, unknown> | null {
   if (handler.type === 'command') {
-    return typeof handler.command === 'string' && handler.command.trim() ? normalizeCommandHandler(event, handler) : null;
+    return typeof handler.command === 'string' && handler.command.trim()
+      ? normalizeCommandHandler(event, handler)
+      : null;
   }
   if (handler.type === 'mcp_tool') {
     if (event === 'SessionEnd') return null;
@@ -508,8 +510,8 @@ export function formatCodexHookTrustProblem(problem: CodexHookTrustProblem): str
   return `${problem.key} (${problem.reason}, trustStatus=${problem.trustStatus}, enabled=${problem.enabled}${who})`;
 }
 
-// Plugin hooks are trusted: the mount is operator-curated and read-only, and the Claude provider already runs
-// these same hooks unconditionally.
+// Plugin hooks are trusted: the tree they are read from, the mounted source or the host's snapshot of it, is
+// operator-curated and read-only, and the Claude provider already runs these same hooks unconditionally.
 
 /** `<plugin>@<marketplace>` — the `plugin_id.as_key()` half of a plugin key. */
 export interface CodexPluginHookSource {
@@ -592,7 +594,8 @@ export function resolvePluginHookBlocks(pluginDir: string): CodexPluginHookBlock
     return blocks;
   }
 
-  const declared = typeof raw === 'string' ? [raw] : Array.isArray(raw) && raw.every((e) => typeof e === 'string') ? raw : null;
+  const declared =
+    typeof raw === 'string' ? [raw] : Array.isArray(raw) && raw.every((e) => typeof e === 'string') ? raw : null;
   if (declared === null) return conventional();
   const resolved = declared
     .map(resolveDeclaredPluginHookPath)

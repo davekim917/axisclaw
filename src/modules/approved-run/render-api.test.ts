@@ -9,7 +9,7 @@ vi.mock('../../onecli-agent-proxy.js', () => ({
   agentProxyUrl: vi.fn(async (agent: string) => `http://x:token-of-${agent}@127.0.0.1:10255`),
 }));
 
-import { renderApiFor } from './render-api.js';
+import { renderApiFor, renderBody } from './render-api.js';
 
 beforeEach(() => fetchMock.mockReset());
 
@@ -44,6 +44,17 @@ describe('renderApiFor', () => {
     const [, init] = fetchMock.mock.calls[0] as [URL, { headers: Record<string, string>; body?: string }];
     expect(init.body).toBeUndefined();
     expect(init.headers['Content-Type']).toBeUndefined();
+  });
+
+  it('sends exactly the bytes renderBody gives, and the headers it is handed, which the gateway approval is matched against', async () => {
+    fetchMock.mockResolvedValue(new Response(JSON.stringify({ id: 'job-1' }), { status: 201 }));
+    const api = await renderApiFor('approved-run-acme-render');
+    const body = { startCommand: 'node run.js --note "é"', planId: 'plan-1' };
+    await api('POST', '/v1/services/crn-a/jobs', body, { 'X-OneCLI-Batch': 'nonce-1' });
+    const [, init] = fetchMock.mock.calls[0] as [URL, { body: string; headers: Record<string, string> }];
+    expect(init.headers['X-OneCLI-Batch']).toBe('nonce-1');
+    expect(init.body).toBe('{"startCommand":"node run.js --note \\"é\\"","planId":"plan-1"}');
+    expect(renderBody(body)).toBe(init.body);
   });
 
   it('reads an empty answer as a null body', async () => {

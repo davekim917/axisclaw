@@ -131,6 +131,40 @@ describe('legacy checkout classification', () => {
     expect(() => git(needsRepair, 'symbolic-ref', '--quiet', 'refs/remotes/origin/HEAD')).toThrow();
   });
 
+  it.each([
+    ['a boundary commit', (dir: string): string => `${git(dir, 'rev-parse', 'HEAD~1')}\n`],
+    ['nothing, which Git still reads as shallow', (): string => ''],
+    ['a dangling link, which Git reads as not shallow', null],
+  ] as const)('never adopts a checkout whose shallow file holds %s', (_label, shallow) => {
+    const dir = legacyCheckout('app');
+    if (shallow) fs.writeFileSync(path.join(dir, '.git', 'shallow'), shallow(dir));
+    else fs.symlinkSync('missing-boundary', path.join(dir, '.git', 'shallow'));
+
+    const plan = planRepositoryActivation(WG, root);
+
+    expect(plan.adopt).toEqual([]);
+    expect(plan.skip.find((entry) => entry.repo === 'app')?.reason).toMatch(/^shallow history/);
+  });
+
+  it.each([
+    ['names a commondir', (dir: string): void => fs.writeFileSync(path.join(dir, '.git', 'commondir'), '.\n')],
+    [
+      'is a symlink',
+      (dir: string): void => {
+        fs.renameSync(path.join(dir, '.git'), path.join(dir, '..', 'app-git'));
+        fs.symlinkSync('../app-git', path.join(dir, '.git'));
+      },
+    ],
+  ] as const)('never adopts a checkout whose .git %s', (_label, change) => {
+    const dir = legacyCheckout('app');
+    change(dir);
+
+    const plan = planRepositoryActivation(WG, root);
+
+    expect(plan.adopt).toEqual([]);
+    expect(plan.skip.find((entry) => entry.repo === 'app')?.reason).toMatch(/self-contained clone/);
+  });
+
   it('never treats a linked worktree or a non-github checkout as a canonical', () => {
     const canonicalSource = legacyCheckout('app');
     const linked = path.join(workgroupLegacyRoot(WG, root), 'app-pr688');
@@ -146,6 +180,29 @@ describe('legacy checkout classification', () => {
 });
 
 describe('canonical adoption', () => {
+  it('refuses a checkout root replaced by a symlink after it was planned', async () => {
+    const dir = legacyCheckout('app');
+    const [checkout] = planRepositoryActivation(WG, root).adopt;
+    fs.renameSync(dir, `${dir}-moved`);
+    fs.symlinkSync(`${path.basename(dir)}-moved`, dir);
+
+    await expect(activateCanonicalRepository({ workgroupId: WG, checkout: checkout!, dataDir: root })).rejects.toThrow(
+      /not self-contained/,
+    );
+    expect(fs.existsSync(canonicalRepoDir(WG, 'app', root))).toBe(false);
+  });
+
+  it('refuses a checkout that became shallow after it was planned', async () => {
+    const dir = legacyCheckout('app');
+    const [checkout] = planRepositoryActivation(WG, root).adopt;
+    fs.writeFileSync(path.join(dir, '.git', 'shallow'), `${git(dir, 'rev-parse', 'HEAD~1')}\n`);
+
+    await expect(activateCanonicalRepository({ workgroupId: WG, checkout: checkout!, dataDir: root })).rejects.toThrow(
+      /shallow history/,
+    );
+    expect(fs.existsSync(canonicalRepoDir(WG, 'app', root))).toBe(false);
+  });
+
   it('detaches at origin/HEAD rather than assuming main', async () => {
     legacyCheckout('app', { defaultBranch: 'develop' });
     const [checkout] = planRepositoryActivation(WG, root).adopt;

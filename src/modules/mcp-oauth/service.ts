@@ -170,7 +170,8 @@ async function startLoginLocked(input: LoginInput, fetchImpl: FetchLike): Promis
   const group = await getAgentGroup(input.agentGroupId);
   if (!group) throw new Error(`Agent group not found: ${input.agentGroupId}`);
 
-  if ((await getMcpOAuthIntegration(input.name))?.grant_type === 'client_credentials') {
+  const held = await getMcpOAuthIntegration(input.name);
+  if (held?.grant_type === 'client_credentials') {
     throw new Error(
       `"${input.name}" holds client credentials; replace them with \`ncl integrations add-client --replace\`.`,
     );
@@ -532,7 +533,7 @@ async function finalizeToken(
     last_refresh_at: new Date(nowMs).toISOString(),
   });
 
-  const declaredOn = await ensureGroupSecretDeclared(row.agent_group_id, row.bearer_secret_name);
+  const declaredOn = await redeclareBearer(row);
 
   log.info('MCP OAuth integration connected', {
     integration: row.name,
@@ -636,7 +637,7 @@ async function ensureSecretUndeclared(agentGroupId: string, spellings: string[])
     }
   }
   const drop = new Set(spellings);
-  // Read-only fast path: `updateContainerConfig` rewrites the file even when nothing changes.
+  // Read-only fast path: skips `updateContainerConfig`'s cross-process lock when nothing would change.
   if (!(readContainerConfig(group.folder).onecliSecrets ?? []).some((name) => drop.has(name))) return removed;
   await updateContainerConfig(group.folder, (config) => {
     const current = config.onecliSecrets ?? [];
@@ -775,7 +776,7 @@ function parkedTokenIsSpent(parked: ParkedSecretWrite, nowMs: number): boolean {
   return expiresMs - nowMs <= REFRESH_MARGIN_MS;
 }
 
-function putIntegrationBearer(
+async function putIntegrationBearer(
   row: McpOAuthIntegration,
   tokenType: string,
   accessToken: string,
@@ -790,6 +791,10 @@ function putIntegrationBearer(
     },
     accessToken,
   );
+}
+
+function redeclareBearer(row: McpOAuthIntegration): Promise<SecretDeclaration> {
+  return ensureGroupSecretDeclared(row.agent_group_id, row.bearer_secret_name);
 }
 
 /** Retry ONLY the vault write, with the token that was already minted. */
@@ -811,7 +816,7 @@ async function retryPendingSecretWrite(
       last_refresh_at: new Date(parked.mintedAtMs).toISOString(),
     });
     // Same tail as `finalizeToken`: the bearer must be declared to be granted at spawn.
-    await ensureGroupSecretDeclared(row.agent_group_id, row.bearer_secret_name);
+    await redeclareBearer(row);
     outcome.refreshed.push(row.name);
     log.info('MCP OAuth bearer write recovered', {
       integration: row.name,
@@ -936,7 +941,6 @@ async function refreshOne(name: string, outcome: RefreshOutcome, fetchImpl: Fetc
       scopes: row.scopes ?? undefined,
       resource: row.resource ?? undefined,
     });
-
     // Refresh-token ROTATION lands on disk FIRST, before the fallible OneCLI
     // write (see `finalizeToken`). An omitted `refresh_token` on a refresh means
     // "keep the one you have" (RFC 6749 §6), so the fallback is correct HERE.
@@ -978,6 +982,42 @@ async function refreshOne(name: string, outcome: RefreshOutcome, fetchImpl: Fetc
   }
 }
 
+async function activateMintedBearer(
+  row: McpOAuthIntegration,
+  token: TokenResponse,
+  secret: OnecliSecretRef,
+  logDetail: Record<string, unknown>,
+): Promise<void> {
+  pendingSecretWrites.delete(row.name);
+
+  await markMcpOAuthIntegration(row.name, {
+    status: 'active',
+    status_detail: null,
+    expires_at: expiryFrom(token, Date.now()),
+    // Track any narrowing the server applied (see `finalizeToken`).
+    scopes: token.scope ?? row.scopes,
+    bearer_secret_id: secret.id,
+    last_refresh_at: new Date().toISOString(),
+  });
+  // Re-declare on every refresh: a declaration that failed in `finalizeToken`
+  // would otherwise never be retried. Logged, not rethrown: the bearer is in
+  // the vault, and `error` would force a fresh grant per tick for a config problem.
+  try {
+    await redeclareBearer(row);
+  } catch (err) {
+    log.warn('MCP OAuth bearer refreshed but declaring it failed', {
+      integration: row.name,
+      secretName: row.bearer_secret_name,
+      err,
+    });
+  }
+  log.info('MCP OAuth access token refreshed', {
+    integration: row.name,
+    expiresAt: expiryFrom(token, Date.now()),
+    ...logDetail,
+  });
+}
+
 async function storeMintedBearer(
   row: McpOAuthIntegration,
   token: TokenResponse,
@@ -1004,35 +1044,8 @@ async function storeMintedBearer(
     return;
   }
 
-  pendingSecretWrites.delete(row.name);
-
-  await markMcpOAuthIntegration(row.name, {
-    status: 'active',
-    status_detail: null,
-    expires_at: expiryFrom(token, Date.now()),
-    // Track any narrowing the server applied (see `finalizeToken`).
-    scopes: token.scope ?? row.scopes,
-    bearer_secret_id: secret.id,
-    last_refresh_at: new Date().toISOString(),
-  });
-  // Re-declare on every refresh: a declaration that failed in `finalizeToken`
-  // would otherwise never be retried. Logged, not rethrown: the bearer is in
-  // the vault, and `error` would force a fresh grant per tick for a config problem.
-  try {
-    await ensureGroupSecretDeclared(row.agent_group_id, row.bearer_secret_name);
-  } catch (err) {
-    log.warn('MCP OAuth bearer refreshed but declaring it failed', {
-      integration: row.name,
-      secretName: row.bearer_secret_name,
-      err,
-    });
-  }
+  await activateMintedBearer(row, token, secret, logDetail);
   outcome.refreshed.push(row.name);
-  log.info('MCP OAuth access token refreshed', {
-    integration: row.name,
-    expiresAt: expiryFrom(token, Date.now()),
-    ...logDetail,
-  });
 }
 
 const replaceClientHint = (name: string): string =>

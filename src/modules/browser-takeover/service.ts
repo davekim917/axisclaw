@@ -9,6 +9,7 @@ import { containerIdentityFor } from '../../container-runner.js';
 import { readContainerConfig } from '../../container-config.js';
 import { CONTAINER_RUNTIME_BIN } from '../../container-runtime.js';
 import { getAgentGroup } from '../../db/agent-groups.js';
+import { plainNote } from '../../channels/neutralize-mentions.js';
 import { replaceUntrustedFile } from '../../fs-safety.js';
 import { notifyOperators } from '../../operator-alert.js';
 import { DASHBOARD_CONTAINER_PORT } from './bridge.js';
@@ -26,9 +27,6 @@ const MAX_REASON_CHARS = 200;
 const SITE_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
 // `new URL` keeps backticks, asterisks and quotes in a hostname, and this one is printed to the owner as their check.
 const PRINTABLE_HOST_RE = /^(?:[a-z0-9._-]+|\[[0-9a-f:.]+\])$/;
-// A note passes through the secret scrubber and each channel's markdown converter on its way to the owner, and neither
-// keeps an enclosure intact. Words and plain punctuation leave no link, mention, entity or bare domain to protect against.
-const NOT_PLAIN_NOTE_RE = /[^\p{L}\p{M}\p{N} ,'?!-]+/gu;
 const SIDECAR_STATE_PATH = '/tmp/takeover-state.json';
 const SIDECAR_VIEWPORT = [430, 900] as const;
 
@@ -247,11 +245,7 @@ export async function startBrowserTakeover(input: TakeoverRequest): Promise<{ ex
   const linkToken = randomBytes(24).toString('base64url');
   links.set(linkToken, { sessionId: input.sessionId, expiresAt: now + LINK_TTL_MS });
 
-  const reason = (input.reason ?? '')
-    .replace(NOT_PLAIN_NOTE_RE, ' ')
-    .replace(/ +/g, ' ')
-    .trim()
-    .slice(0, MAX_REASON_CHARS);
+  const reason = plainNote(input.reason ?? '', MAX_REASON_CHARS);
   const reached = await notifyOperators(
     `${group.name} needs you to sign in to ${url.host}\n` +
       `${BROWSER_TAKEOVER_ORIGIN}/t/${linkToken}\n` +

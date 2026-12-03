@@ -11,6 +11,12 @@ describe('/update-container deterministic workflow', () => {
     expect(UPDATE_CONTAINER_PROMPT).toContain('Never merge, deploy, restart services');
   });
 
+  it('tells the agent to report a package that moved, and never to apply a superseded item', () => {
+    expect(UPDATE_CONTAINER_PROMPT).toMatch(/superseded[^\n]*`successor`[^\n]*never apply it/);
+    expect(UPDATE_CONTAINER_PROMPT).toMatch(/outdated item[^\n]*`successor`/);
+    expect(UPDATE_CONTAINER_PROMPT).toMatch(/outdated item[^\n]*`detail`/);
+  });
+
   it('does not ask the agent to scrape release sources itself', () => {
     expect(UPDATE_CONTAINER_PROMPT).not.toContain('npm view');
     expect(UPDATE_CONTAINER_PROMPT).not.toContain('gh release view');

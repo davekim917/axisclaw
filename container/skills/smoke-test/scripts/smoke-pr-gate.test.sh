@@ -5,6 +5,7 @@
 # non-active run. gh and curl are stubbed via PATH so every scenario runs
 # offline against fixtures, same pattern as smoke-develop-gate.test.sh.
 set -euo pipefail
+export PYTHONDONTWRITEBYTECODE=1
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 . "$SCRIPT_DIR/smoke-case.sh"
@@ -186,7 +187,7 @@ set -u
 [ -n "${STUB_BACKEND_DEPLOYS+x}" ] || STUB_BACKEND_DEPLOYS='[]'
 [ -n "${STUB_FRONTEND_DEPLOYS+x}" ] || STUB_FRONTEND_DEPLOYS='[]'
 [ -n "${STUB_DEPLOYS_BY_SERVICE_JSON+x}" ] || STUB_DEPLOYS_BY_SERVICE_JSON=''
-# #1536 bundle-disambiguation oracle fixtures. Only exercised when the gate
+# Bundle-disambiguation oracle fixtures. Only exercised when the gate
 # actually has 2+ backend candidates to disambiguate — every pre-existing
 # scenario has 0 or 1, so these never fire outside the new tests below.
 [ -n "${STUB_FRONTEND_HTML_EXIT+x}" ] || STUB_FRONTEND_HTML_EXIT=0
@@ -242,7 +243,7 @@ fi
 if printf '%s' "$ARGS" | grep -qF '/services?limit'; then
   printf '%s' "$STUB_SERVICES"; exit 0
 fi
-# #1536: the bundle-disambiguation oracle's two fetches. Bundle path checked
+# The bundle-disambiguation oracle's two fetches. Bundle path checked
 # first (it also lives under the same onrender.com host as the frontend root).
 if printf '%s' "$ARGS" | grep -qE '\.js($| )'; then
   [ "$STUB_BUNDLE_EXIT" = 0 ] || exit "$STUB_BUNDLE_EXIT"
@@ -657,8 +658,8 @@ flap_poll "6 of 8 QA seats could not be verified" | jq -e '
 unset SMOKE_GATE_PREFLIGHT_CMD
 
 # --- 3d. Settle payload carries campaignSize/sizeReason through for a LIGHT
-# PR — the coordinator's run record for pr1792 read no campaignSize at all
-# because this field never rode the pr_build_settled wake, even though the
+# PR — a coordinator's run record reads no campaignSize at all
+# when this field does not ride the pr_build_settled wake, even though the
 # gate computed it into $facts; regression for that gap.
 fresh_state
 export SMOKE_GATE_REPO=org/repo SMOKE_GATE_BACKEND_SERVICE=srv-backend-base \
@@ -835,7 +836,7 @@ jq -e --arg parent "$PARENT_SHA" --arg head "$FREEZE_SHA" --arg base "$BASE_SHA"
 [ ! -e "$STATE_DIR/pr-9-state.json" ]
 
 # --- 5a. INTENTIONAL POLICY CHANGE. A freeze whose range carries a migration
-# used to be refused outright (MG-1, migration 222, 2026-08-24). It now
+# used to be refused outright (MG-1). It now
 # SETTLES when it is otherwise ready: the migration is a fact about campaign
 # scope, reported by name, and the failure MG-1 was about — a backend that
 # cannot boot — is caught by backendReady/healthz (5a-ii), not by refusing
@@ -849,13 +850,13 @@ BASE_SHA="$(sha a)"
 export SMOKE_GATE_HANDOFF_LEDGER="$STATE_DIR/dev-gate/handoff-ledger.jsonl"
 seed_ledger_receipt "$SMOKE_GATE_HANDOFF_LEDGER" run-go-base GO "$BASE_SHA" "$(sha b)" 5
 freeze_ready_fixture 10 "$FREEZE_SHA" "$PARENT_SHA"
-export STUB_COMPARE_FILES='{"status":"ahead","ahead_by":2,"behind_by":0,"files":[{"filename":"api/migrations/222_undo_edit_prior_actor.sql"},{"filename":"api/src/other.ts"}]}'
+export STUB_COMPARE_FILES='{"status":"ahead","ahead_by":2,"behind_by":0,"files":[{"filename":"api/migrations/012_add_sample_column.sql"},{"filename":"api/src/other.ts"}]}'
 T5A_OUT="$(bash "$GATE" check 10)"
 jq -e '
   .isFreezePr == true and .migrationsTouched == true and .settled == true and .fetchOk == true and
   .migrationsDeterminable == true and
-  .migrationFiles == ["api/migrations/222_undo_edit_prior_actor.sql"] and
-  .migrationsInRange == ["api/migrations/222_undo_edit_prior_actor.sql"] and
+  .migrationFiles == ["api/migrations/012_add_sample_column.sql"] and
+  .migrationsInRange == ["api/migrations/012_add_sample_column.sql"] and
   .campaignRange.determinable == true
 ' <<<"$T5A_OUT" >/dev/null || { echo "5a: a ready migration-bearing freeze did not settle: $T5A_OUT" >&2; exit 1; }
 T5A_POLL="$(bash "$GATE" poll)"
@@ -864,7 +865,7 @@ jq -e --arg base "$BASE_SHA" --arg parent "$PARENT_SHA" '
   .data.isFreezePr == true and
   .data.campaignRange.baselineSha == $base and .data.campaignRange.targetSha == $parent and
   .data.campaignRange.determinable == true and
-  .data.migrationsInRange == ["api/migrations/222_undo_edit_prior_actor.sql"]
+  .data.migrationsInRange == ["api/migrations/012_add_sample_column.sql"]
 ' <<<"$T5A_POLL" >/dev/null || { echo "5a: poll did not settle the freeze with its range: $T5A_POLL" >&2; exit 1; }
 jq -e '.refusedAlertSha == null' "$STATE_DIR/pr-10-state.json" >/dev/null
 jq -e '.activeFreezeProbe == {sha:.activeSha,isFreezePr:true} and .activeSha != null' "$STATE_DIR/pr-10-state.json" >/dev/null ||
@@ -875,10 +876,10 @@ fresh_state
 export SMOKE_GATE_HANDOFF_LEDGER="$STATE_DIR/dev-gate/handoff-ledger.jsonl"
 seed_ledger_receipt "$SMOKE_GATE_HANDOFF_LEDGER" run-go-base GO "$BASE_SHA" "$(sha b)" 5
 freeze_ready_fixture 10 "$FREEZE_SHA" "$PARENT_SHA"
-export STUB_COMPARE_FILES='{"status":"ahead","ahead_by":3,"behind_by":0,"files":[{"filename":"api/migrations/222_undo_edit_prior_actor.sql"},{"filename":"data/migrations/043_sheet.sql"},{"filename":"data/seed.sql"}]}'
+export STUB_COMPARE_FILES='{"status":"ahead","ahead_by":3,"behind_by":0,"files":[{"filename":"api/migrations/012_add_sample_column.sql"},{"filename":"data/migrations/043_sheet.sql"},{"filename":"data/seed.sql"}]}'
 T5L_OUT="$(SMOKE_GATE_MIGRATIONS_PREFIX=api/migrations/,data/migrations/ bash "$GATE" check 10)"
 jq -e '.migrationsTouched == true and .settled == true and
-  .migrationFiles == ["api/migrations/222_undo_edit_prior_actor.sql","data/migrations/043_sheet.sql"] and
+  .migrationFiles == ["api/migrations/012_add_sample_column.sql","data/migrations/043_sheet.sql"] and
   .migrationsInRange == .migrationFiles' <<<"$T5L_OUT" >/dev/null ||
   { echo "5a-list: a file under the second migrations tree was not a migration: $T5L_OUT" >&2; exit 1; }
 for bad in 'api/migrations/,' 'api/migrations/,,data/migrations/' 'api/migrations/,api/migrations/' 'api/migrations/,web/' 'api/migrations/,/data/'; do
@@ -897,7 +898,7 @@ export SMOKE_GATE_REPO=org/repo SMOKE_GATE_BACKEND_SERVICE=srv-backend-base \
 export SMOKE_GATE_HANDOFF_LEDGER="$STATE_DIR/dev-gate/handoff-ledger.jsonl"
 seed_ledger_receipt "$SMOKE_GATE_HANDOFF_LEDGER" run-go-base GO "$BASE_SHA" "$(sha b)" 5
 freeze_ready_fixture 10 "$FREEZE_SHA" "$PARENT_SHA"
-export STUB_COMPARE_FILES='{"status":"ahead","ahead_by":2,"behind_by":0,"files":[{"filename":"api/migrations/222_undo_edit_prior_actor.sql"}]}'
+export STUB_COMPARE_FILES='{"status":"ahead","ahead_by":2,"behind_by":0,"files":[{"filename":"api/migrations/012_add_sample_column.sql"}]}'
 export STUB_HEALTHZ_CODE=503
 bash "$GATE" check 10 | jq -e '.settled == false and .healthzReady == false' >/dev/null
 bash "$GATE" poll | jq -e '.wakeAgent == false' >/dev/null
@@ -2154,10 +2155,8 @@ jq -e '.activeSha == null and .activeRunId == null' "$STATE_DIR/pr-5-state.json"
 # ACTIVE_STALE_SECONDS used to be ANDed into liveness, so a coordinator that
 # had stamped `progress` four minutes earlier went "not live" the instant it
 # crossed 4h — and the next claim/poll started a SECOND coordinator on the
-# same PR and the same frozen SHA with nothing telling the first. That is
-# exactly how run …-20260822T023125Z was displaced at 4h00m03s, after which
-# two coordinators drove the same seat for hours and no verdict was ever
-# published. Simulated by setting the ceiling to 0, which makes every active
+# same PR and the same frozen SHA with nothing telling the first, so two
+# coordinators drove the same seat and no verdict was published. Simulated by setting the ceiling to 0, which makes every active
 # run instantly "overrun".
 fresh_state
 DUP_SHA="$(sha 9)"
@@ -2458,7 +2457,7 @@ fi
 if smoke_case 7d-12-finish; then
 # --- 7d. challenger-timeout ends a run that never left intake ------
 # The controller now times a run out while it is still in intake -- no
-# completion contract, possibly no run directory at all (run pr2075). That
+# completion contract, possibly no run directory at all. That
 # rests on the verb needing neither: it reads the claim, the deadline and the
 # ABSENCE of challenger/disposition.md under a readable run root, then runs the
 # ordinary finish BLOCKED. Asserted here against the real verb, not the fake.
@@ -2958,9 +2957,8 @@ jq -e '.ciTotal == 5 and .ciPending == 1 and .ciFailed == 3 and .ciSucceeded == 
   echo "16b: completed non-success runs were not all counted as failed: $PR_MIXED" >&2; exit 1; }
 
 # --- 17. A PR that can never settle alarms instead of failing silently ----
-# The 2026-08-12 outage in one test: freeze PR #786 was built, live and warm
-# for 6.5h while its CI fetch returned nothing, and every poll skipped it
-# without a word. Unfetchable facts must alarm once past the window.
+# A freeze PR is built, live and warm while its CI fetch returns nothing, and
+# every poll skips it without a word. Unfetchable facts must alarm once past the window.
 fresh_state
 export SMOKE_GATE_REPO=org/repo SMOKE_GATE_BACKEND_SERVICE=srv-backend-base \
   SMOKE_GATE_FRONTEND_SERVICE=srv-frontend-base
@@ -3112,12 +3110,10 @@ jq -e '.activeRunId == null and .completedRunId == "run-old"' "$STATE_DIR/pr-92-
 bash "$GATE" claim run-new 92 "$TO_SHA" --takeover | jq -e '.ok == true and .runId == "run-new"' >/dev/null
 
 # --- 22. P1 regression: `finish` must refuse a SHA that is not the one this
-# run claimed. Live on 2026-08-25 (freeze PR #1211): the coordinator passed
-# the TARGET develop sha instead of the freeze-marker sha it had claimed and
-# tested. detect_freeze walks the supplied sha's first parent, so the walk
-# landed one commit early and the hold, publish file and ledger line all went
-# out naming PR #1199's commit — a build the campaign never examined — while
-# `finish` exited ok:true. The gate already holds the claimed sha in
+# run claimed. Without that check, a TARGET develop sha given in place of the
+# freeze-marker sha sends detect_freeze down its first parent, one commit early,
+# so the hold, publish file and ledger line would all name a build the campaign
+# never examined and `finish` would exit ok:true. The gate holds the claimed sha in
 # activeSha; the whole fix is to compare against it before any side effect.
 fresh_state
 export SMOKE_GATE_REPO=org/repo SMOKE_GATE_BACKEND_SERVICE=srv-backend-base \
@@ -4005,9 +4001,9 @@ bash "$GATE" check 302 | jq -e '
 unset SMOKE_SIZING_RULES
 
 # =============================================================================
-# #1536 / #1603 — preview-identity disambiguation and the post-finish warm-up
-# false alarm. Render has twice provisioned two services sharing one display
-# name under the same parent (PR #1533, PR #1637); the gate used to take
+# Preview-identity disambiguation and the post-finish warm-up
+# false alarm. Render can provision two services sharing one display
+# name under the same parent; the gate used to take
 # whichever the API listed first. These fixtures pin: candidate enumeration,
 # bundle-based backend disambiguation, unconditional refusal (never a guess)
 # when disambiguation cannot resolve to exactly one candidate, the frontend
@@ -4029,7 +4025,7 @@ export STUB_SERVICES="[\
 {\"id\":\"srv-frontend-pr-80\",\"name\":\"WIDGET-WEB PR #80\",\"serviceDetails\":{\"parentServer\":{\"id\":\"srv-frontend-base\"},\"url\":\"https://widget-web-pr-80.onrender.com\"}},\
 {\"id\":\"srv-backend-pr-80-a\",\"name\":\"WIDGET-API PR #80\",\"serviceDetails\":{\"parentServer\":{\"id\":\"srv-backend-base\"},\"url\":\"https://widget-api-pr-80-a.onrender.com\"}},\
 {\"id\":\"srv-backend-pr-80-b\",\"name\":\"WIDGET-API PR #80\",\"serviceDetails\":{\"parentServer\":{\"id\":\"srv-backend-base\"},\"url\":\"https://widget-api-pr-80-b.onrender.com\"}}]"
-export STUB_FRONTEND_HTML='<html><body><script type="module" src="/assets/index-Cg8w-v89.js"></script></body></html>'
+export STUB_FRONTEND_HTML='<html><body><script type="module" src="/assets/index-Ab1c-d23.js"></script></body></html>'
 export STUB_BUNDLE_JS='fetch("https://widget-api-pr-80-b.onrender.com/api")'
 export STUB_BACKEND_DEPLOYS="[{\"status\":\"live\",\"commit\":{\"id\":\"$D_SHA\"}}]"
 export STUB_FRONTEND_DEPLOYS="[{\"status\":\"live\",\"commit\":{\"id\":\"$D_SHA\"}}]"
@@ -4059,7 +4055,7 @@ export STUB_SERVICES="[\
 {\"id\":\"srv-frontend-pr-81\",\"name\":\"WIDGET-WEB PR #81\",\"serviceDetails\":{\"parentServer\":{\"id\":\"srv-frontend-base\"},\"url\":\"https://widget-web-pr-81.onrender.com\"}},\
 {\"id\":\"srv-backend-pr-81-a\",\"name\":\"WIDGET-API PR #81\",\"serviceDetails\":{\"parentServer\":{\"id\":\"srv-backend-base\"},\"url\":\"https://widget-api-pr-81-a.onrender.com\"}},\
 {\"id\":\"srv-backend-pr-81-b\",\"name\":\"WIDGET-API PR #81\",\"serviceDetails\":{\"parentServer\":{\"id\":\"srv-backend-base\"},\"url\":\"https://widget-api-pr-81-b.onrender.com\"}}]"
-export STUB_FRONTEND_HTML='<html><body><script type="module" src="/assets/index-Cg8w-v89.js"></script></body></html>'
+export STUB_FRONTEND_HTML='<html><body><script type="module" src="/assets/index-Ab1c-d23.js"></script></body></html>'
 export STUB_BUNDLE_JS='fetch("/api/local")'
 N_ERR="$STATE_DIR/n-check-stderr.txt"
 N_CHECK="$(bash "$GATE" check 81 2>"$N_ERR")"
@@ -4244,7 +4240,7 @@ export STUB_SERVICES="[\
 {\"id\":\"srv-frontend-pr-85\",\"name\":\"WIDGET-WEB PR #85\",\"serviceDetails\":{\"parentServer\":{\"id\":\"srv-frontend-base\"},\"url\":\"https://widget-web-pr-85.onrender.com\"}},\
 {\"id\":\"srv-backend-pr-85-a\",\"name\":\"WIDGET-API PR #85\",\"serviceDetails\":{\"parentServer\":{\"id\":\"srv-backend-base\"},\"url\":\"https://widget-api-pr-85-a.onrender.com\"}},\
 {\"id\":\"srv-backend-pr-85-b\",\"name\":\"WIDGET-API PR #85\",\"serviceDetails\":{\"parentServer\":{\"id\":\"srv-backend-base\"},\"url\":\"https://widget-api-pr-85-b.onrender.com\"}}]"
-export STUB_FRONTEND_HTML='<html><body><script type="module" src="/assets/index-Dw8AA3y4.js"></script></body></html>'
+export STUB_FRONTEND_HTML='<html><body><script type="module" src="/assets/index-Zz9yx8w7.js"></script></body></html>'
 export STUB_BUNDLE_JS='fetch("https://widget-api-pr-85-a.onrender.com/api")'
 export STUB_SUSPEND_CODE=202
 bash "$GATE" finish "$S_SHA" run-disambig-finish GO | jq -e '
@@ -4255,12 +4251,12 @@ bash "$GATE" finish "$S_SHA" run-disambig-finish GO | jq -e '
 grep -qF 'srv-backend-pr-85-a/suspend' "$STUB_SUSPEND_LOG" \
   || { echo "38: the suspend POST did not target the bundle-referenced twin:" >&2; cat "$STUB_SUSPEND_LOG" >&2; exit 1; }
 
-# --- 39. #1603: a preview THIS GATE ITSELF SUSPENDED after finishing never
+# --- 39. A preview THIS GATE ITSELF SUSPENDED after finishing never
 # re-alarms as pr_warmup_stuck. Real completedSha==headSha state, produced by
 # an actual finish call (not hand-crafted), then a poll cycle whose facts show
 # backendReady:true (deploy sha still matches) and healthzReady:false (503
-# Service Suspended — by design). Four consecutive campaigns (#1560, #1600,
-# #1617, #1644) burned a wake and a container spawn each on exactly this.
+# Service Suspended — by design). Each such campaign
+# would burn a wake and a container spawn on exactly this.
 fresh_state
 export SMOKE_GATE_REPO=org/repo SMOKE_GATE_BACKEND_SERVICE=srv-backend-base \
   SMOKE_GATE_FRONTEND_SERVICE=srv-frontend-base

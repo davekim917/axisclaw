@@ -3,6 +3,7 @@
 # wrapper. It judges the environment the wrapper hands the gate, answers with
 # key names only, and touches no state, lock or network. Fictional install.
 set -u
+export PYTHONDONTWRITEBYTECODE=1
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 T="$(mktemp -d)"; trap 'rm -rf "$T"' EXIT
 FAIL=0

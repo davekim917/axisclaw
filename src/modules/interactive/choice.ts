@@ -406,6 +406,7 @@ async function handleRequestChoice(content: Record<string, unknown>, session: Se
     deliveryTarget: 'thread',
     conversation,
     options,
+    recordAnswerToRequester: true,
   });
 
   if (outcome === 'duplicate-request') {
@@ -474,6 +475,15 @@ async function supersedeOpenChoices(agentGroupId: string, key: string, newest: P
 function createdBefore(row: PendingApproval, newest: PendingApproval): boolean {
   if (row.created_at !== newest.created_at) return row.created_at < newest.created_at;
   return row.approval_id < newest.approval_id;
+}
+
+function answersRequester(row: PendingApproval): boolean {
+  try {
+    return (JSON.parse(row.payload) as { answerToRequester?: unknown }).answerToRequester === true;
+    // eslint-disable-next-line no-catch-all/no-catch-all -- a corrupt payload records no destination
+  } catch {
+    return false;
+  }
 }
 
 function payloadKey(row: PendingApproval): string | undefined {
@@ -567,7 +577,9 @@ export function formatChoiceResponse(fields: {
 }
 
 async function relayChoice(ctx: ChoiceHandlerContext): Promise<Session | null> {
-  const target = (await cardConversationSession(ctx.approval, ctx.requester)) ?? ctx.requester;
+  const target = answersRequester(ctx.approval)
+    ? ctx.requester
+    : ((await cardConversationSession(ctx.approval, ctx.requester)) ?? ctx.requester);
   if (!target) return null;
   // The click carries no display name, so it comes from the clicker's users row.
   const user = await getUser(ctx.userId);

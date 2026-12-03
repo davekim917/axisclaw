@@ -18,6 +18,7 @@ import { getContainerConfig } from '../../db/container-configs.js';
 import { getDenialFor } from '../../db/denied-models.js';
 import { getSession } from '../../db/sessions.js';
 import { isOpenCodeModelSlug } from '../../flag-parser.js';
+import { openCodeModelAliases } from '../../opencode-model-aliases.js';
 import {
   assertMcpServerNotPluginOwned,
   isOneCliPlaceholder,
@@ -238,11 +239,12 @@ export async function applyAddMcpServer(payload: Record<string, unknown>, sessio
  */
 export async function performModelChange(
   session: Session,
-  slug: string,
+  requestedSlug: string,
   effort: string | null,
   notify: (message: string) => void | Promise<void>,
   logContext: Record<string, unknown> = {},
 ): Promise<void> {
+  const slug = requestedSlug.trim();
   const agentGroup = await getAgentGroup(session.agent_group_id);
   if (!agentGroup) {
     await notify('change_model failed: agent group missing.');
@@ -258,7 +260,12 @@ export async function performModelChange(
 
   // Opencode slugs MUST be provider-prefixed: the host derives the routing
   // provider from the prefix, and a bare slug restarts into an unresolvable model.
-  if (provider === 'opencode' && !isOpenCodeModelSlug(slug)) {
+  // A registry alias is stored as typed and resolved at spawn, like `-m`.
+  if (
+    provider === 'opencode' &&
+    !isOpenCodeModelSlug(slug) &&
+    !Object.hasOwn(openCodeModelAliases(), slug.toLowerCase())
+  ) {
     await notify(
       `change_model failed: "${slug}" is not a valid opencode slug — it must be provider-prefixed ` +
         `(e.g. opencode-go/kimi-k2.7-code, nvidia/meta/llama-3.3-70b-instruct). Run list_models for exact ids.`,

@@ -873,16 +873,21 @@ async function pollRepositoryActionResponse(
   requestId: string,
   timeoutMs: number,
 ): Promise<RepositoryActionResponsePayload | null> {
+  const responseId = `repository-action-response-${requestId}`;
   const deadline = Date.now() + timeoutMs;
-  while (Date.now() < deadline) {
+  for (;;) {
     // getMessageIn opens a fresh read-only handle per call (cross-mount visibility).
-    const row = getMessageIn(`repository-action-response-${requestId}`);
+    const row = getMessageIn(responseId);
     if (row && row.status === 'pending') {
       markCompleted([row.id]);
       return JSON.parse(row.content) as RepositoryActionResponsePayload;
     }
+    if (Date.now() >= deadline) break;
     await Bun.sleep(200);
   }
+  // The host still answers after we stop waiting, and no turn ever consumes a response row. The host sweep applies
+  // an ack whenever its row appears, so acking now settles that late answer instead of leaving the session busy.
+  markCompleted([responseId]);
   return null;
 }
 
