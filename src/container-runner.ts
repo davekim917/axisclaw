@@ -5567,6 +5567,7 @@ export async function buildContainerArgs(
   // no credentials would only mask the misconfiguration).
   {
     let effectiveIdentifier = agentIdentifier;
+    let modalBlenderHost: string | undefined;
     if (agentIdentifier) {
       const spawnSecrets = await resolveSpawnSecrets(
         access.onecliSecrets,
@@ -5626,8 +5627,13 @@ export async function buildContainerArgs(
       assertNotReservedIdentity(identity);
       // Awaited: synchronous control-API calls stall the host event loop for the round trip.
       await ensureOnecliAgent({ name: onecliAgentName, identifier: identity });
-      const gate = assertNotCancelled && { assertNotCancelled };
-      await applyOnecliSecrets(identity, effectiveGrantDeclarations, ...(gate ? [gate] : []));
+      await applyOnecliSecrets(identity, effectiveGrantDeclarations, {
+        ...(assertNotCancelled ? { assertNotCancelled } : {}),
+        folder: agentGroup.folder,
+        onModalBlenderAllowedHost: (host) => {
+          modalBlenderHost = host;
+        },
+      });
       effectiveIdentifier = identity;
     }
     // Retried once for the proved-transient class only (src/onecli-apply.ts); a deterministic 4xx throws.
@@ -5649,6 +5655,8 @@ export async function buildContainerArgs(
       attempts: applyResult.attempts,
       durationsMs: applyResult.durationsMs,
     });
+    stripEnvEntry(args, 'MODAL_BLENDER_ALLOWED_HOST');
+    args.push('-e', `MODAL_BLENDER_ALLOWED_HOST=${modalBlenderHost ?? ''}`);
 
     if (agentIdentifier) {
       args.push(

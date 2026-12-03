@@ -920,7 +920,7 @@
 "src/container-runner.claims.test.ts":{"diff":165,"mode":"100644","sha256":null,"deleted":true},
 "src/container-runner.orphans.test.ts":{"diff":170,"mode":"100644","sha256":null,"deleted":true},
 "src/container-runner.test.ts":{"diff":2981,"mode":"100644","sha256":"f71bc0fba49cabc4f89544a662e25c659c199409e8ac047c7926bf15bad076f3"},
-"src/container-runner.ts":{"diff":7073,"mode":"100644","sha256":"2d831b9d5ef3dda2f9ef5af98c7de0c1d8079a622911d8a9d3be1fb5f1c934e2"},
+"src/container-runner.ts":{"diff":7081,"mode":"100644","sha256":"fb64c7358dc05576fc4ca9c42ef27d684f63fa16205885e63a34b6ffd02db1e2"},
 "src/container-runtime.ts":{"diff":348,"mode":"100644","sha256":"f285ecf7775a9a8fa71c470708881b7d1a782be5042b609a6bfabb1ed8e4cb04"},
 "src/db/agent-groups.ts":{"diff":93,"mode":"100644","sha256":"18d8815b35d23180fb4dab41d984e40d6a878ab1005cba82a2945d8e681ad546"},
 "src/db/compose.ts":{"diff":0,"mode":"100644","sha256":"9a3759ea37c30edb19789ddec35b377483156361d8bf32500710eb82f33314e6"},

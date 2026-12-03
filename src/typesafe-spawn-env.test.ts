@@ -65,7 +65,11 @@ describe('TypeSafe grant at spawn', () => {
 
     const args = await buildContainerArgs([], 'c', 's', agentGroup, config, 'claude', {}, agentGroup.id);
 
-    expect(applySecrets).toHaveBeenCalledWith(agentGroup.id, ['TypeSafe']);
+    expect(applySecrets).toHaveBeenCalledWith(
+      agentGroup.id,
+      ['TypeSafe'],
+      expect.objectContaining({ folder: 'example', onModalBlenderAllowedHost: expect.any(Function) }),
+    );
     expect(args.filter((arg) => arg.startsWith('TYPESAFE_API_KEY'))).toEqual([]);
   });
 });

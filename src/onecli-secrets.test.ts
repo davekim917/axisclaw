@@ -2,6 +2,7 @@ import { readFileSync } from 'fs';
 
 import { describe, expect, test, vi, beforeEach, afterEach } from 'vitest';
 
+import { log } from './log.js';
 import {
   agentsHoldingSecret,
   assertNotReservedIdentity,
@@ -16,6 +17,7 @@ import {
   mergeWorkgroupAndGroupSecrets,
   ONECLI_PREVIEW_SUFFIX,
   onecliIdentityBaseCandidates,
+  resolveModalBlenderAllowedHost,
   resolveOnecliSpawnIdentity,
   resolveSecretUuids,
   resolveSpawnSecrets,
@@ -60,7 +62,7 @@ function toCallbackImpl(fn: (bin: unknown, argv: unknown) => string) {
     const done = callback as ExecFileCallback;
     const out = fn(bin, argv);
     queueMicrotask(() => done(null, out, ''));
-    return undefined;
+    return { stdin: { on: () => undefined, end: () => undefined } };
   };
 }
 
@@ -1654,5 +1656,556 @@ describe('a reserved token', () => {
     expect(() => assertSecretNotReserved(TOKEN_NAME, null)).toThrow('reserved to OneCLI agent approved-run-acme');
     expect(() => assertSecretNotReserved(TOKEN_NAME, 'approved-run-acme')).not.toThrow();
     expect(() => assertSecretNotReserved('Hex', null)).not.toThrow();
+  });
+});
+
+describe('resolveModalBlenderAllowedHost', () => {
+  const AGENT_ID = 'example-studio';
+  const AGENT_UUID = 'cccccccc-cccc-4ccc-8ccc-cccccccccccc';
+  const MODAL_KEY_ID = '11111111-1111-4111-8111-111111111111';
+  const MODAL_SECRET_ID = '22222222-2222-4222-8222-222222222222';
+  const MODAL_ALT_KEY_ID = '33333333-3333-4333-8333-333333333333';
+  const MODAL_ALT_SECRET_ID = '44444444-4444-4444-8444-444444444444';
+  const MODAL_WILDCARD_KEY_ID = '55555555-5555-4555-8555-555555555555';
+  const MODAL_WILDCARD_SECRET_ID = '66666666-6666-4666-8666-666666666666';
+  const NON_MODAL_KEY_ID = '77777777-7777-4777-8777-777777777777';
+  const NON_MODAL_SECRET_ID = '88888888-8888-4888-8888-888888888888';
+  const OTHER_AUTH_ID = '99999999-9999-4999-8999-999999999999';
+  const MODAL_HOST = 'studio--blender-cycles-render.modal.run';
+  const MODAL_ALT_HOST = 'studio--blender-alt-render.modal.run';
+
+  const BASE_ROWS = [
+    {
+      id: MODAL_KEY_ID,
+      name: 'Modal-Blender-Key',
+      hostPattern: MODAL_HOST,
+      pathPattern: null,
+      injectionConfig: { headerName: 'Modal-Key', valueFormat: '{value}' },
+    },
+    {
+      id: MODAL_SECRET_ID,
+      name: 'Modal-Blender-Secret',
+      hostPattern: MODAL_HOST.toUpperCase(),
+      pathPattern: null,
+      injectionConfig: { headerName: 'modal-secret', valueFormat: null },
+    },
+    {
+      id: MODAL_ALT_KEY_ID,
+      name: 'Modal-Alt-Key',
+      hostPattern: MODAL_ALT_HOST,
+      pathPattern: null,
+      injectionConfig: { headerName: 'Modal-Key', valueFormat: '{value}' },
+    },
+    {
+      id: MODAL_ALT_SECRET_ID,
+      name: 'Modal-Alt-Secret',
+      hostPattern: MODAL_ALT_HOST,
+      pathPattern: null,
+      injectionConfig: { headerName: 'Modal-Secret', valueFormat: '{value}' },
+    },
+    {
+      id: MODAL_WILDCARD_KEY_ID,
+      name: 'Modal-Wildcard-Key',
+      hostPattern: '*.modal.run',
+      pathPattern: null,
+      injectionConfig: { headerName: 'Modal-Key', valueFormat: '{value}' },
+    },
+    {
+      id: MODAL_WILDCARD_SECRET_ID,
+      name: 'Modal-Wildcard-Secret',
+      hostPattern: '*.modal.run',
+      pathPattern: null,
+      injectionConfig: { headerName: 'Modal-Secret', valueFormat: '{value}' },
+    },
+    {
+      id: NON_MODAL_KEY_ID,
+      name: 'Example-ModalHeader-Key',
+      hostPattern: 'api.example.com',
+      pathPattern: null,
+      injectionConfig: { headerName: 'Modal-Key', valueFormat: '{value}' },
+    },
+    {
+      id: NON_MODAL_SECRET_ID,
+      name: 'Example-ModalHeader-Secret',
+      hostPattern: 'api.example.com',
+      pathPattern: null,
+      injectionConfig: { headerName: 'Modal-Secret', valueFormat: '{value}' },
+    },
+    {
+      id: OTHER_AUTH_ID,
+      name: 'Anthropic',
+      hostPattern: 'api.anthropic.com',
+      pathPattern: null,
+      injectionConfig: { headerName: 'Authorization', valueFormat: 'Bearer {value}' },
+    },
+  ];
+
+  function mockEffectiveVault(effectiveIds: string[], rows: unknown[] = BASE_ROWS): void {
+    respond((_bin, argv) => {
+      const url = (argv as string[]).find((a) => a.includes('/v1/')) ?? '';
+      if (url.includes('/v1/agents?')) {
+        return JSON.stringify({ data: [{ id: AGENT_UUID, identifier: AGENT_ID, name: 'Studio' }] });
+      }
+      if (url.includes('/effective-credentials')) {
+        return JSON.stringify({ secrets: effectiveIds.map((id) => ({ id })) });
+      }
+      if (url.includes('/v1/secrets')) {
+        return JSON.stringify({ data: rows });
+      }
+      return '';
+    });
+  }
+
+  beforeEach(() => {
+    __resetCachesForTest();
+    mockedExec.mockReset();
+  });
+
+  test('fetches fresh secret metadata bypassing warm cache so host rotation on an existing UUID takes effect immediately', async () => {
+    __setSecretsCacheForTest([
+      {
+        id: MODAL_KEY_ID,
+        name: 'Modal-Blender-Key',
+        hostPattern: MODAL_ALT_HOST,
+        injectionConfig: { headerName: 'Modal-Key', valueFormat: '{value}' },
+      },
+      {
+        id: MODAL_SECRET_ID,
+        name: 'Modal-Blender-Secret',
+        hostPattern: MODAL_ALT_HOST,
+        injectionConfig: { headerName: 'Modal-Secret', valueFormat: '{value}' },
+      },
+    ]);
+    mockEffectiveVault([OTHER_AUTH_ID, MODAL_KEY_ID, MODAL_SECRET_ID], BASE_ROWS);
+
+    const host = await resolveModalBlenderAllowedHost(AGENT_ID);
+    expect(host).toBe(MODAL_HOST);
+  });
+
+  test('fails closed for wildcard *.modal.run and non-modal hosts', async () => {
+    mockEffectiveVault([MODAL_WILDCARD_KEY_ID, MODAL_WILDCARD_SECRET_ID]);
+    expect(await resolveModalBlenderAllowedHost(AGENT_ID)).toBeUndefined();
+
+    mockEffectiveVault([NON_MODAL_KEY_ID, NON_MODAL_SECRET_ID]);
+    expect(await resolveModalBlenderAllowedHost(AGENT_ID)).toBeUndefined();
+  });
+
+  test('fails closed when only one of Modal-Key or Modal-Secret is effective', async () => {
+    mockEffectiveVault([MODAL_KEY_ID, OTHER_AUTH_ID]);
+    expect(await resolveModalBlenderAllowedHost(AGENT_ID)).toBeUndefined();
+
+    mockEffectiveVault([MODAL_SECRET_ID, OTHER_AUTH_ID]);
+    expect(await resolveModalBlenderAllowedHost(AGENT_ID)).toBeUndefined();
+
+    mockEffectiveVault([MODAL_KEY_ID]);
+    expect(await resolveModalBlenderAllowedHost(AGENT_ID)).toBeUndefined();
+  });
+
+  test('fails closed and warns when two conflicting Modal hosts are effective (including via policy rule)', async () => {
+    const warnSpy = vi.spyOn(log, 'warn').mockImplementation(() => undefined);
+    try {
+      mockEffectiveVault([MODAL_KEY_ID, MODAL_SECRET_ID, MODAL_ALT_KEY_ID]);
+      expect(await resolveModalBlenderAllowedHost(AGENT_ID, 'example-studio')).toBeUndefined();
+      expect(warnSpy).toHaveBeenCalledWith(
+        'Conflicting Modal hosts in effective OneCLI secrets; omitting MODAL_BLENDER_ALLOWED_HOST',
+        { folder: 'example-studio', agentIdentifier: AGENT_ID, hosts: [MODAL_ALT_HOST, MODAL_HOST] },
+      );
+    } finally {
+      warnSpy.mockRestore();
+    }
+  });
+
+  test('rejects /**, */*, and non-root pathPattern on qualifying pairs while allowing null, /, *, and /*', async () => {
+    const rows = [
+      {
+        id: MODAL_KEY_ID,
+        name: 'Modal-DoubleStar-Key',
+        hostPattern: MODAL_HOST,
+        pathPattern: '/**',
+        injectionConfig: { headerName: 'Modal-Key', valueFormat: '{value}' },
+      },
+      {
+        id: MODAL_SECRET_ID,
+        name: 'Modal-Root-Secret',
+        hostPattern: MODAL_HOST,
+        pathPattern: '/*',
+        injectionConfig: { headerName: 'Modal-Secret', valueFormat: '{value}' },
+      },
+      {
+        id: MODAL_ALT_KEY_ID,
+        name: 'Modal-Root-Key',
+        hostPattern: MODAL_HOST,
+        pathPattern: '/',
+        injectionConfig: { headerName: 'Modal-Key', valueFormat: '{value}' },
+      },
+      {
+        id: MODAL_ALT_SECRET_ID,
+        name: 'Modal-Health-Key',
+        hostPattern: MODAL_HOST,
+        pathPattern: '/health',
+        injectionConfig: { headerName: 'Modal-Key', valueFormat: '{value}' },
+      },
+    ];
+    mockEffectiveVault([MODAL_KEY_ID, MODAL_SECRET_ID], rows);
+    expect(await resolveModalBlenderAllowedHost(AGENT_ID)).toBeUndefined();
+
+    mockEffectiveVault([MODAL_ALT_SECRET_ID, MODAL_SECRET_ID], rows);
+    expect(await resolveModalBlenderAllowedHost(AGENT_ID)).toBeUndefined();
+
+    mockEffectiveVault([MODAL_ALT_KEY_ID, MODAL_SECRET_ID], rows);
+    expect(await resolveModalBlenderAllowedHost(AGENT_ID)).toBe(MODAL_HOST);
+  });
+
+  test('fails closed and warns when an effective secret UUID is missing from vault metadata or has non-string pathPattern', async () => {
+    const warnSpy = vi.spyOn(log, 'warn').mockImplementation(() => undefined);
+    try {
+      const missingId = 'ffffffff-ffff-4fff-8fff-ffffffffffff';
+      mockEffectiveVault([MODAL_KEY_ID, MODAL_SECRET_ID, missingId], BASE_ROWS);
+      expect(await resolveModalBlenderAllowedHost(AGENT_ID, 'example-studio')).toBeUndefined();
+      expect(warnSpy).toHaveBeenCalledWith(
+        'Effective OneCLI secret missing from vault metadata; omitting MODAL_BLENDER_ALLOWED_HOST',
+        { folder: 'example-studio', agentIdentifier: AGENT_ID, secretId: missingId },
+      );
+
+      warnSpy.mockClear();
+      mockEffectiveVault(
+        [MODAL_KEY_ID, MODAL_SECRET_ID],
+        [
+          ...BASE_ROWS.slice(0, 1),
+          {
+            id: MODAL_SECRET_ID,
+            name: 'Modal-Malformed-Path',
+            hostPattern: MODAL_HOST,
+            pathPattern: 42 as unknown as string,
+            injectionConfig: { headerName: 'Modal-Secret', valueFormat: '{value}' },
+          },
+        ],
+      );
+      expect(await resolveModalBlenderAllowedHost(AGENT_ID, 'example-studio')).toBeUndefined();
+      expect(warnSpy).toHaveBeenCalledWith(
+        'Malformed pathPattern in OneCLI secret metadata; omitting MODAL_BLENDER_ALLOWED_HOST',
+        { folder: 'example-studio', agentIdentifier: AGENT_ID, secretId: MODAL_SECRET_ID },
+      );
+    } finally {
+      warnSpy.mockRestore();
+    }
+  });
+
+  test('fails closed and warns on competing glob hostPattern (including partial-label glob) or duplicate exact Modal secrets', async () => {
+    const warnSpy = vi.spyOn(log, 'warn').mockImplementation(() => undefined);
+    try {
+      const partialGlobId = 'eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee';
+      const rows = [
+        ...BASE_ROWS,
+        {
+          id: partialGlobId,
+          name: 'Modal-Partial-Glob-Key',
+          hostPattern: 'studio--*.modal.run',
+          pathPattern: '*/*',
+          injectionConfig: { headerName: 'Modal-Key', valueFormat: '{value}' },
+        },
+        {
+          id: 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb',
+          name: 'Modal-Blender-Key-Duplicate',
+          hostPattern: MODAL_HOST,
+          pathPattern: null,
+          injectionConfig: { headerName: 'Modal-Key', valueFormat: '{value}' },
+        },
+      ];
+
+      mockEffectiveVault([MODAL_KEY_ID, MODAL_SECRET_ID, partialGlobId], rows);
+      expect(await resolveModalBlenderAllowedHost(AGENT_ID, 'example-studio')).toBeUndefined();
+      expect(warnSpy).toHaveBeenCalledWith(
+        'Competing wildcard Modal secret in effective OneCLI secrets; omitting MODAL_BLENDER_ALLOWED_HOST',
+        { folder: 'example-studio', agentIdentifier: AGENT_ID, host: MODAL_HOST },
+      );
+
+      warnSpy.mockClear();
+      mockEffectiveVault([MODAL_KEY_ID, 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb', MODAL_SECRET_ID], rows);
+      expect(await resolveModalBlenderAllowedHost(AGENT_ID, 'example-studio')).toBeUndefined();
+      expect(warnSpy).toHaveBeenCalledWith(
+        'Ambiguous duplicate Modal secrets in effective OneCLI secrets; omitting MODAL_BLENDER_ALLOWED_HOST',
+        { folder: 'example-studio', agentIdentifier: AGENT_ID, host: MODAL_HOST },
+      );
+
+      warnSpy.mockClear();
+      const doubleSlashGlobId = '12121212-1212-4121-8121-121212121212';
+      mockEffectiveVault(
+        [MODAL_KEY_ID, MODAL_SECRET_ID, doubleSlashGlobId],
+        [
+          ...BASE_ROWS,
+          {
+            id: doubleSlashGlobId,
+            name: 'Modal-DoubleSlash-Competitor',
+            hostPattern: 'studio--*.modal.run',
+            pathPattern: '//*',
+            injectionConfig: { headerName: 'Modal-Key', valueFormat: '{value}' },
+          },
+        ],
+      );
+      expect(await resolveModalBlenderAllowedHost(AGENT_ID, 'example-studio')).toBeUndefined();
+      expect(warnSpy).toHaveBeenCalledWith(
+        'Competing wildcard Modal secret in effective OneCLI secrets; omitting MODAL_BLENDER_ALLOWED_HOST',
+        { folder: 'example-studio', agentIdentifier: AGENT_ID, host: MODAL_HOST },
+      );
+
+      const nonRootWildcardId = '56565656-5656-4565-8565-565656565656';
+      mockEffectiveVault(
+        [MODAL_KEY_ID, MODAL_SECRET_ID, nonRootWildcardId],
+        [
+          ...BASE_ROWS,
+          {
+            id: nonRootWildcardId,
+            name: 'Modal-NonRoot-Wildcard',
+            hostPattern: 'studio--*.modal.run',
+            pathPattern: '/*/health',
+            injectionConfig: { headerName: 'Modal-Key', valueFormat: '{value}' },
+          },
+        ],
+      );
+      expect(await resolveModalBlenderAllowedHost(AGENT_ID, 'example-studio')).toBe(MODAL_HOST);
+    } finally {
+      warnSpy.mockRestore();
+    }
+  });
+
+  test('uses ASCII-only case folding so Unicode Kelvin sign does not match ASCII k in hostPattern or headerName', async () => {
+    const kelvinHostKeyId = '67676767-6767-4676-8676-676767676767';
+    const kelvinHostSecretId = '78787878-7878-4787-8787-787878787878';
+    mockEffectiveVault(
+      [kelvinHostKeyId, kelvinHostSecretId],
+      [
+        {
+          id: kelvinHostKeyId,
+          name: 'Modal-Kelvin-Key',
+          hostPattern: 'studio--\u212aey.modal.run',
+          pathPattern: null,
+          injectionConfig: { headerName: 'Modal-Key', valueFormat: '{value}' },
+        },
+        {
+          id: kelvinHostSecretId,
+          name: 'Modal-Kelvin-Secret',
+          hostPattern: 'studio--\u212aey.modal.run',
+          pathPattern: null,
+          injectionConfig: { headerName: 'Modal-Secret', valueFormat: '{value}' },
+        },
+      ],
+    );
+    expect(await resolveModalBlenderAllowedHost(AGENT_ID)).toBeUndefined();
+  });
+
+  test('fails closed and warns when an effective secret has missing hostPattern or matches the Modal host with missing headerName', async () => {
+    const warnSpy = vi.spyOn(log, 'warn').mockImplementation(() => undefined);
+    try {
+      const missingHostId = '23232323-2323-4232-8232-232323232323';
+      mockEffectiveVault(
+        [MODAL_KEY_ID, MODAL_SECRET_ID, missingHostId],
+        [
+          ...BASE_ROWS,
+          {
+            id: missingHostId,
+            name: 'Modal-NoHost',
+            hostPattern: null,
+            pathPattern: null,
+            injectionConfig: { headerName: 'Modal-Key', valueFormat: '{value}' },
+          },
+        ],
+      );
+      expect(await resolveModalBlenderAllowedHost(AGENT_ID, 'example-studio')).toBeUndefined();
+      expect(warnSpy).toHaveBeenCalledWith(
+        'Effective OneCLI secret missing hostPattern; omitting MODAL_BLENDER_ALLOWED_HOST',
+        { folder: 'example-studio', agentIdentifier: AGENT_ID, secretId: missingHostId },
+      );
+
+      warnSpy.mockClear();
+      const missingHeaderId = '34343434-3434-4343-8343-343434343434';
+      mockEffectiveVault(
+        [MODAL_KEY_ID, MODAL_SECRET_ID, missingHeaderId],
+        [
+          ...BASE_ROWS,
+          {
+            id: missingHeaderId,
+            name: 'Modal-NoHeader',
+            hostPattern: 'studio--*.modal.run',
+            pathPattern: null,
+            injectionConfig: null,
+          },
+        ],
+      );
+      expect(await resolveModalBlenderAllowedHost(AGENT_ID, 'example-studio')).toBeUndefined();
+      expect(warnSpy).toHaveBeenCalledWith(
+        'Effective OneCLI secret matching Modal host missing headerName; omitting MODAL_BLENDER_ALLOWED_HOST',
+        { folder: 'example-studio', agentIdentifier: AGENT_ID, host: MODAL_HOST },
+      );
+
+      // Non-modal secret on an unrelated host without headerName does not block a valid pair.
+      const nonModalNoHeaderId = '45454545-4545-4454-8454-454545454545';
+      mockEffectiveVault(
+        [MODAL_KEY_ID, MODAL_SECRET_ID, nonModalNoHeaderId],
+        [
+          ...BASE_ROWS,
+          {
+            id: nonModalNoHeaderId,
+            name: 'Unrelated-NoHeader',
+            hostPattern: 'api.example.com',
+            pathPattern: null,
+            injectionConfig: null,
+          },
+        ],
+      );
+      expect(await resolveModalBlenderAllowedHost(AGENT_ID, 'example-studio')).toBe(MODAL_HOST);
+
+      // Off-root secret without headerName on the Modal host cannot match '/' and does not suppress the root pair.
+      const offRootNoHeaderId = '89898989-8989-4898-8898-898989898989';
+      mockEffectiveVault(
+        [MODAL_KEY_ID, MODAL_SECRET_ID, offRootNoHeaderId],
+        [
+          ...BASE_ROWS,
+          {
+            id: offRootNoHeaderId,
+            name: 'Modal-OffRoot-NoHeader',
+            hostPattern: MODAL_HOST,
+            pathPattern: '/*/health',
+            injectionConfig: null,
+          },
+        ],
+      );
+      expect(await resolveModalBlenderAllowedHost(AGENT_ID, 'example-studio')).toBe(MODAL_HOST);
+    } finally {
+      warnSpy.mockRestore();
+    }
+  });
+
+  test('rejects Modal secrets whose valueFormat is not raw {value} or empty/null', async () => {
+    const rows = [
+      {
+        id: MODAL_KEY_ID,
+        name: 'Modal-Bearer-Key',
+        hostPattern: MODAL_HOST,
+        pathPattern: null,
+        injectionConfig: { headerName: 'Modal-Key', valueFormat: 'Bearer {value}' },
+      },
+      {
+        id: MODAL_SECRET_ID,
+        name: 'Modal-Literal-Secret',
+        hostPattern: MODAL_HOST,
+        pathPattern: null,
+        injectionConfig: { headerName: 'Modal-Secret', valueFormat: 'static-literal' },
+      },
+    ];
+    mockEffectiveVault([MODAL_KEY_ID, MODAL_SECRET_ID], rows);
+    expect(await resolveModalBlenderAllowedHost(AGENT_ID)).toBeUndefined();
+  });
+
+  test('ignores non-modal headers on a second modal.run host without breaking a valid pair', async () => {
+    const bearerId = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
+    const rows = [
+      ...BASE_ROWS,
+      {
+        id: bearerId,
+        name: 'Modal-Alt-Bearer',
+        hostPattern: MODAL_ALT_HOST,
+        pathPattern: null,
+        injectionConfig: { headerName: 'Authorization', valueFormat: 'Bearer {value}' },
+      },
+    ];
+    mockEffectiveVault([MODAL_KEY_ID, MODAL_SECRET_ID, bearerId], rows);
+    expect(await resolveModalBlenderAllowedHost(AGENT_ID)).toBe(MODAL_HOST);
+
+    mockEffectiveVault([OTHER_AUTH_ID, bearerId], rows);
+    expect(await resolveModalBlenderAllowedHost(AGENT_ID)).toBeUndefined();
+  });
+
+  test('resolves a policy-granted Modal pair inside applyOnecliSecrets even with 0 local declarations and serializes concurrent spawns', async () => {
+    const order: string[] = [];
+    let currentGrants = new Set<string>([MODAL_KEY_ID, MODAL_SECRET_ID]);
+    respond((_bin, argv) => {
+      const args = argv as string[];
+      const url = args.find((a) => a.includes('/v1/')) ?? '';
+      if (url.includes('/v1/agents?')) {
+        return JSON.stringify({ data: [{ id: AGENT_UUID, identifier: AGENT_ID, name: 'Studio' }] });
+      }
+      if (url.includes('/effective-credentials')) {
+        order.push('effective');
+        return JSON.stringify({ secrets: [...currentGrants].map((id) => ({ id })) });
+      }
+      if (url.includes('/grants/secrets/')) {
+        const methodIdx = args.indexOf('-X');
+        const method = methodIdx >= 0 ? args[methodIdx + 1] : '';
+        const secretId = url.split('/grants/secrets/')[1];
+        if (method === 'PUT') {
+          order.push(`put:${secretId}`);
+          currentGrants.add(secretId);
+        } else if (method === 'DELETE') {
+          order.push(`del:${secretId}`);
+          currentGrants.delete(secretId);
+        }
+        return '';
+      }
+      if (url.includes('/grants')) {
+        return JSON.stringify({
+          agentId: AGENT_UUID,
+          mode: 'grants',
+          connections: [],
+          secrets: [...currentGrants].map((secretId) => ({ secretId })),
+        });
+      }
+      if (url.includes('/v1/secrets')) {
+        return JSON.stringify({ data: BASE_ROWS });
+      }
+      return '';
+    });
+
+    let policyOnlyHost: string | undefined;
+    await applyOnecliSecrets(AGENT_ID, [], {
+      folder: 'example-studio',
+      onModalBlenderAllowedHost: (host) => {
+        policyOnlyHost = host;
+      },
+    });
+    expect(policyOnlyHost).toBe(MODAL_HOST);
+
+    order.length = 0;
+    currentGrants = new Set<string>();
+    let firstHost: string | undefined;
+    let secondHost: string | undefined;
+    await Promise.all([
+      applyOnecliSecrets(AGENT_ID, ['Modal-Blender-Key', 'Modal-Blender-Secret'], {
+        onModalBlenderAllowedHost: (host) => {
+          firstHost = host;
+        },
+      }),
+      applyOnecliSecrets(AGENT_ID, ['Modal-Alt-Key', 'Modal-Alt-Secret'], {
+        onModalBlenderAllowedHost: (host) => {
+          secondHost = host;
+        },
+      }),
+    ]);
+    expect(firstHost).toBe(MODAL_HOST);
+    expect(secondHost).toBe(MODAL_ALT_HOST);
+    expect(order.indexOf('effective')).toBeLessThan(order.indexOf(`del:${MODAL_KEY_ID}`));
+  });
+
+  test('fails closed and warns when effective-credentials cannot be read or returns unexpected shape', async () => {
+    const warnSpy = vi.spyOn(log, 'warn').mockImplementation(() => undefined);
+    try {
+      respond((_bin, argv) => {
+        const url = (argv as string[]).find((a) => a.includes('/v1/')) ?? '';
+        if (url.includes('/v1/agents?')) {
+          return JSON.stringify({ data: [{ id: AGENT_UUID, identifier: AGENT_ID, name: 'Studio' }] });
+        }
+        if (url.includes('/effective-credentials')) {
+          return JSON.stringify({ unexpected: true });
+        }
+        return '';
+      });
+      expect(await resolveModalBlenderAllowedHost(AGENT_ID, 'example-studio')).toBeUndefined();
+      expect(warnSpy).toHaveBeenCalledWith(
+        'Failed to resolve Modal Blender allowed host from OneCLI; omitting MODAL_BLENDER_ALLOWED_HOST',
+        expect.objectContaining({ folder: 'example-studio', agentIdentifier: AGENT_ID }),
+      );
+    } finally {
+      warnSpy.mockRestore();
+    }
   });
 });

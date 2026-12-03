@@ -19,12 +19,18 @@ interface OnecliAgent {
   secretMode?: string;
 }
 
+interface OnecliInjectionConfig {
+  headerName?: string | null;
+  valueFormat?: string | null;
+}
+
 interface OnecliSecret {
   id: string;
   name: string;
   /** Where the gateway injects it; present on the list API's rows. */
   hostPattern?: string | null;
   pathPattern?: string | null;
+  injectionConfig?: OnecliInjectionConfig | null;
 }
 
 interface OnecliAgentSecretGrant {
@@ -83,8 +89,8 @@ function curl(args: string[], label: string): Promise<string> {
     });
     if (auth) {
       // An unhandled stream 'error' is an uncaught exception; the execFile callback reports the failure anyway.
-      child.stdin?.on('error', () => undefined);
-      child.stdin?.end(auth);
+      child?.stdin?.on('error', () => undefined);
+      child?.stdin?.end(auth);
     }
   });
 }
@@ -460,11 +466,13 @@ function matchDeclarations(
 export interface ApplyOnecliSecretsOptions {
   /** Throws once the spawn this is for is cancelled; asked before each add. */
   assertNotCancelled?: () => void;
+  folder?: string;
+  onModalBlenderAllowedHost?: (host: string | undefined) => void;
 }
 
 /**
- * Reconcile the agent's secret grants to `declarations` (no-op when empty). Spawn callers MUST await it (tripwire in
- * `onecli-secrets.test.ts`). Connection grants are left untouched.
+ * Reconcile the agent's secret grants to `declarations` (no-op when empty unless `onModalBlenderAllowedHost` is set).
+ * Spawn callers MUST await it (tripwire in `onecli-secrets.test.ts`). Connection grants are left untouched.
  */
 export function applyOnecliSecrets(
   agentIdentifier: string,
@@ -472,10 +480,8 @@ export function applyOnecliSecrets(
   options?: ApplyOnecliSecretsOptions,
 ): Promise<void> {
   const list = declarations ?? [];
-  if (list.length === 0) return Promise.resolve();
-  return withIdentityLock(agentIdentifier, () =>
-    applyOnecliSecretsLocked(agentIdentifier, list, options?.assertNotCancelled),
-  );
+  if (list.length === 0 && !options?.onModalBlenderAllowedHost) return Promise.resolve();
+  return withIdentityLock(agentIdentifier, () => applyOnecliSecretsLocked(agentIdentifier, list, options));
 }
 
 /** Adds one secret grant to an agent and leaves every grant it already holds; a reserved token goes only to its agent. */
@@ -578,46 +584,54 @@ export async function enforceReservedSecret(
 async function applyOnecliSecretsLocked(
   agentIdentifier: string,
   declarations: string[],
-  assertNotCancelled?: () => void,
+  options?: ApplyOnecliSecretsOptions,
 ): Promise<void> {
-  const agentUuid = await resolveAgentUuid(agentIdentifier);
-  const secretUuids = await resolveSecretUuids(declarations);
-  if (secretUuids.length > 0) {
-    const reserved = await reservedSecretOwners();
-    for (const uuid of secretUuids) {
-      const r = reserved.get(uuid);
-      if (r && r.owner !== agentIdentifier) {
-        throw new Error(
-          `"${r.secret}" is reserved to OneCLI agent ${r.owner}; remove it from ${agentIdentifier}'s secrets`,
-        );
+  let agentUuid: string | undefined;
+  if (declarations.length > 0) {
+    agentUuid = await resolveAgentUuid(agentIdentifier);
+    const secretUuids = await resolveSecretUuids(declarations);
+    if (secretUuids.length > 0) {
+      const reserved = await reservedSecretOwners();
+      for (const uuid of secretUuids) {
+        const r = reserved.get(uuid);
+        if (r && r.owner !== agentIdentifier) {
+          throw new Error(
+            `"${r.secret}" is reserved to OneCLI agent ${r.owner}; remove it from ${agentIdentifier}'s secrets`,
+          );
+        }
       }
     }
-  }
-  const grants = await getAgentGrants(agentUuid);
-  const declaredSet = new Set(secretUuids);
-  const grantedSet = new Set(grants.secrets.map((secret) => secret.secretId));
-  const toRemove = [...grantedSet].filter((secretUuid) => !declaredSet.has(secretUuid));
-  const toAdd = [...declaredSet].filter((secretUuid) => !grantedSet.has(secretUuid));
+    const grants = await getAgentGrants(agentUuid);
+    const declaredSet = new Set(secretUuids);
+    const grantedSet = new Set(grants.secrets.map((secret) => secret.secretId));
+    const toRemove = [...grantedSet].filter((secretUuid) => !declaredSet.has(secretUuid));
+    const toAdd = [...declaredSet].filter((secretUuid) => !grantedSet.has(secretUuid));
 
-  // Remove before adding: a failed request aborts the spawn instead of leaving a broadened partial state.
-  for (const secretUuid of toRemove) {
-    await requestViaApi(
-      'DELETE',
-      `agents/${encodeURIComponent(agentUuid)}/grants/secrets/${encodeURIComponent(secretUuid)}`,
-    );
-  }
-  for (const secretUuid of toAdd) {
-    await addSpawnGrant(agentUuid, secretUuid, assertNotCancelled);
+    // Remove before adding: a failed request aborts the spawn instead of leaving a broadened partial state.
+    for (const secretUuid of toRemove) {
+      await requestViaApi(
+        'DELETE',
+        `agents/${encodeURIComponent(agentUuid)}/grants/secrets/${encodeURIComponent(secretUuid)}`,
+      );
+    }
+    for (const secretUuid of toAdd) {
+      await addSpawnGrant(agentUuid, secretUuid, options?.assertNotCancelled);
+    }
+
+    log.info('OneCLI secrets applied', {
+      agentIdentifier,
+      agentUuid,
+      declared: declarations.length,
+      resolved: secretUuids.length,
+      added: toAdd.length,
+      removed: toRemove.length,
+    });
   }
 
-  log.info('OneCLI secrets applied', {
-    agentIdentifier,
-    agentUuid,
-    declared: declarations.length,
-    resolved: secretUuids.length,
-    added: toAdd.length,
-    removed: toRemove.length,
-  });
+  if (options?.onModalBlenderAllowedHost) {
+    const host = await resolveModalBlenderAllowedHostLocked(agentIdentifier, options.folder, agentUuid);
+    options.onModalBlenderAllowedHost(host);
+  }
 }
 
 /** Workgroup secrets first, then per-group additions. Union only: neither list can subtract from the other. */
@@ -877,6 +891,214 @@ export function gatewayRestHosts(declarations: string[]): Array<{ name: string; 
     out.push({ name: secret.name, host });
   }
   return out;
+}
+
+/** Exact Modal web-endpoint host shape (`<workspace>--<label>.modal.run`); matches `render_3d_modal.py`. */
+const MODAL_ENDPOINT_HOST_RE = /^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?--[a-z0-9](?:[a-z0-9-]*[a-z0-9])?\.modal\.run$/;
+const MODAL_KEY_HEADER = 'modal-key';
+const MODAL_SECRET_HEADER = 'modal-secret';
+
+function toAsciiLowerCase(s: string): string {
+  return s.replace(/[A-Z]/g, (c) => c.toLowerCase());
+}
+
+function globToAnchoredRegExp(pattern: string): RegExp {
+  const escaped = pattern.replace(/[.+?^${}()|[\]\\]/g, '\\$&').replace(/\*/g, '.*');
+  return new RegExp(`^${escaped}$`);
+}
+
+function onecliSegmentMatches(segment: string, pattern: string): boolean {
+  const star = pattern.indexOf('*');
+  if (star < 0) return segment === pattern;
+  const prefix = pattern.slice(0, star);
+  const suffix = pattern.slice(star + 1);
+  return segment.startsWith(prefix) && segment.endsWith(suffix) && segment.length >= prefix.length + suffix.length;
+}
+
+function onecliSegmentWildcardMatches(path: string, pattern: string): boolean {
+  const pathSegs = path.split('/');
+  const patSegs = pattern.split('/');
+  if (
+    patSegs.length > 1 &&
+    patSegs[patSegs.length - 1] === '' &&
+    pathSegs[pathSegs.length - 1] !== '' &&
+    pathSegs.length + 1 === patSegs.length
+  ) {
+    pathSegs.push('');
+  }
+  const trailingWild = patSegs[patSegs.length - 1] === '*';
+  const fixedPats = trailingWild ? patSegs.slice(0, -1) : patSegs;
+  const lengthOk = trailingWild ? pathSegs.length >= fixedPats.length + 1 : pathSegs.length === patSegs.length;
+  if (!lengthOk) return false;
+  return fixedPats.every((pat, i) => onecliSegmentMatches(pathSegs[i], pat));
+}
+
+/** Exact port of OneCLI v2.16.0 `path_matches("/", pattern)` (no trimming). */
+function onecliPathMatchesRoot(pathPattern: string | null | undefined): boolean {
+  if (pathPattern == null || pathPattern === '') return true;
+  if (pathPattern === '*') return true;
+  if (pathPattern.length > 1 && pathPattern.slice(0, -1).includes('*')) {
+    return onecliSegmentWildcardMatches('/', pathPattern);
+  }
+  if (pathPattern.endsWith('/*')) {
+    const prefix = pathPattern.slice(0, -2);
+    return '/' === prefix || ('/'.startsWith(prefix) && '/'[prefix.length] === '/');
+  }
+  if (pathPattern.endsWith('*')) {
+    return '/'.startsWith(pathPattern.slice(0, -1));
+  }
+  return '/' === pathPattern;
+}
+
+function globMatchesHost(hostPattern: string, host: string): boolean {
+  return globToAnchoredRegExp(hostPattern).test(host);
+}
+
+function isModalRawValueFormat(valueFormat: unknown): boolean {
+  if (valueFormat == null) return true;
+  if (typeof valueFormat !== 'string') return false;
+  const trimmed = valueFormat.trim();
+  return trimmed === '' || trimmed === '{value}';
+}
+
+export function resolveModalBlenderAllowedHost(agentIdentifier: string, folder?: string): Promise<string | undefined> {
+  return withIdentityLock(agentIdentifier, () => resolveModalBlenderAllowedHostLocked(agentIdentifier, folder));
+}
+
+async function resolveModalBlenderAllowedHostLocked(
+  agentIdentifier: string,
+  folder?: string,
+  knownAgentUuid?: string,
+): Promise<string | undefined> {
+  const logMeta = folder ? { folder, agentIdentifier } : { agentIdentifier };
+
+  let effectiveIds: Set<string>;
+  let rows: OnecliSecret[];
+  try {
+    const agentUuid = knownAgentUuid ?? (await resolveAgentUuid(agentIdentifier));
+    const effective = await effectiveSecrets(agentUuid);
+    effectiveIds = new Set<string>();
+    for (const entry of effective) {
+      if (!isUuid(entry.id)) {
+        log.warn('Malformed effective OneCLI secret ID; omitting MODAL_BLENDER_ALLOWED_HOST', {
+          ...logMeta,
+          secretId: entry.id,
+        });
+        return undefined;
+      }
+      effectiveIds.add(entry.id);
+    }
+    if (effectiveIds.size < 2) return undefined;
+    rows = (await loadSecrets(true)).secrets;
+    // eslint-disable-next-line no-catch-all/no-catch-all -- fail closed on any vault read/parse error without blocking spawn
+  } catch (err) {
+    log.warn('Failed to resolve Modal Blender allowed host from OneCLI; omitting MODAL_BLENDER_ALLOWED_HOST', {
+      ...logMeta,
+      err,
+    });
+    return undefined;
+  }
+
+  const headerIdsByHost = new Map<string, Map<string, Set<string>>>();
+  const invalidModalHosts = new Set<string>();
+  const wildcardHostPatterns: string[] = [];
+  const unknownHeaderHostPatterns: string[] = [];
+
+  for (const id of effectiveIds) {
+    const row = findSecretRowById(rows, id);
+    if (!row || typeof row.id !== 'string' || !isUuid(row.id)) {
+      log.warn('Effective OneCLI secret missing from vault metadata; omitting MODAL_BLENDER_ALLOWED_HOST', {
+        ...logMeta,
+        secretId: id,
+      });
+      return undefined;
+    }
+    if (row.pathPattern != null && typeof row.pathPattern !== 'string') {
+      log.warn('Malformed pathPattern in OneCLI secret metadata; omitting MODAL_BLENDER_ALLOWED_HOST', {
+        ...logMeta,
+        secretId: row.id,
+      });
+      return undefined;
+    }
+    if (typeof row.hostPattern !== 'string' || row.hostPattern.trim() === '') {
+      log.warn('Effective OneCLI secret missing hostPattern; omitting MODAL_BLENDER_ALLOWED_HOST', {
+        ...logMeta,
+        secretId: row.id,
+      });
+      return undefined;
+    }
+    const host = toAsciiLowerCase(row.hostPattern);
+    if (!onecliPathMatchesRoot(row.pathPattern)) continue;
+    const header =
+      typeof row.injectionConfig?.headerName === 'string' && row.injectionConfig.headerName.trim() !== ''
+        ? toAsciiLowerCase(row.injectionConfig.headerName)
+        : '';
+    if (!header) {
+      unknownHeaderHostPatterns.push(host);
+      continue;
+    }
+    if (header !== MODAL_KEY_HEADER && header !== MODAL_SECRET_HEADER) continue;
+    if (MODAL_ENDPOINT_HOST_RE.test(host)) {
+      if (!isModalRawValueFormat(row.injectionConfig?.valueFormat)) {
+        invalidModalHosts.add(host);
+        continue;
+      }
+      const byHeader = headerIdsByHost.get(host) ?? new Map<string, Set<string>>();
+      const ids = byHeader.get(header) ?? new Set<string>();
+      ids.add(row.id);
+      byHeader.set(header, ids);
+      headerIdsByHost.set(host, byHeader);
+    } else if (host.includes('*')) {
+      wildcardHostPatterns.push(host);
+    }
+  }
+
+  if (headerIdsByHost.size === 0) return undefined;
+  if (headerIdsByHost.size > 1) {
+    log.warn('Conflicting Modal hosts in effective OneCLI secrets; omitting MODAL_BLENDER_ALLOWED_HOST', {
+      ...logMeta,
+      hosts: [...headerIdsByHost.keys()].sort(),
+    });
+    return undefined;
+  }
+
+  const [[host, byHeader]] = [...headerIdsByHost.entries()];
+  if (invalidModalHosts.has(host)) {
+    log.warn('Invalid or non-root Modal secret in effective OneCLI secrets; omitting MODAL_BLENDER_ALLOWED_HOST', {
+      ...logMeta,
+      host,
+    });
+    return undefined;
+  }
+  if (
+    unknownHeaderHostPatterns.some(
+      (pattern) => pattern === host || (pattern.includes('*') && globMatchesHost(pattern, host)),
+    )
+  ) {
+    log.warn('Effective OneCLI secret matching Modal host missing headerName; omitting MODAL_BLENDER_ALLOWED_HOST', {
+      ...logMeta,
+      host,
+    });
+    return undefined;
+  }
+  const keyIds = byHeader.get(MODAL_KEY_HEADER);
+  const secretIds = byHeader.get(MODAL_SECRET_HEADER);
+  if (!keyIds?.size || !secretIds?.size) return undefined;
+  if (keyIds.size > 1 || secretIds.size > 1) {
+    log.warn('Ambiguous duplicate Modal secrets in effective OneCLI secrets; omitting MODAL_BLENDER_ALLOWED_HOST', {
+      ...logMeta,
+      host,
+    });
+    return undefined;
+  }
+  if (wildcardHostPatterns.some((pattern) => globMatchesHost(pattern, host))) {
+    log.warn('Competing wildcard Modal secret in effective OneCLI secrets; omitting MODAL_BLENDER_ALLOWED_HOST', {
+      ...logMeta,
+      host,
+    });
+    return undefined;
+  }
+  return host;
 }
 
 export function __setSecretsCacheForTest(secrets: OnecliSecret[]): void {
