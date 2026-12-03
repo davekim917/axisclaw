@@ -2127,3 +2127,185 @@ describe('moving a thread to the next account', () => {
     },
   );
 });
+
+describe('codex-exec.sh memory scope', () => {
+  const uid = process.getuid?.() ?? 0;
+  const userSlice = `/user.slice/user-${uid}.slice`;
+  const herdr = `${userSlice}/user@${uid}.service/app.slice/herdr.service`;
+  const start = (limit: string) =>
+    new RegExp(
+      `^--user call org\\.freedesktop\\.systemd1 /org/freedesktop/systemd1 org\\.freedesktop\\.systemd1\\.Manager StartTransientUnit ssa\\(sv\\)a\\(sa\\(sv\\)\\) codex-exec-(\\d+)-\\d+\\.scope fail 5 PIDs au 1 (\\d+) ${limit} OOMPolicy s stop Description s codex-exec CollectMode s inactive-or-failed 0$`,
+    );
+  const GIB8 = `MemoryMax t ${8 * 1024 ** 3}`;
+
+  // leaf: the cgroup codex-exec.sh starts in. limits: memory.max of cgroups on its path; the rest read as unlimited.
+  function scoped(extraEnv: Record<string, string> = {}, leaf = herdr, limits: Record<string, string> = {}) {
+    const ctx = setup(['.codex', '.codex-secondary']);
+    fs.copyFileSync(path.resolve('scripts/__fixtures__/fake-busctl.sh'), path.join(ctx.bin, 'busctl'));
+    fs.chmodSync(path.join(ctx.bin, 'busctl'), 0o755);
+    const fsRoot = path.join(ctx.root, 'fs');
+    fs.mkdirSync(path.join(fsRoot, 'proc', 'self'), { recursive: true });
+    fs.writeFileSync(path.join(fsRoot, 'proc', 'self', 'cgroup'), `0::${leaf}\n`);
+    fs.writeFileSync(path.join(fsRoot, 'proc', 'self', 'oom_score_adj'), '0');
+    for (const [cgroup, max] of Object.entries(limits)) {
+      fs.mkdirSync(path.join(fsRoot, 'sys/fs/cgroup', cgroup), { recursive: true });
+      fs.writeFileSync(path.join(fsRoot, 'sys/fs/cgroup', cgroup, 'memory.max'), `${max}\n`);
+    }
+    const scopeLog = path.join(ctx.root, 'scope.log');
+    const env: Record<string, string> = {
+      XDG_RUNTIME_DIR: ctx.root,
+      MEMORY_SCOPE_ROOT: fsRoot,
+      SCOPE_LOG: scopeLog,
+      ...extraEnv,
+    };
+    const busCalls = () => (fs.existsSync(scopeLog) ? fs.readFileSync(scopeLog, 'utf8').trimEnd().split('\n') : []);
+    const adj = () => fs.readFileSync(path.join(fsRoot, 'proc', 'self', 'oom_score_adj'), 'utf8');
+    return { ctx, env, busCalls, adj };
+  }
+
+  it('moves each attempt, the rerun included, into a scope of its own under 8G and then raises it to oom_score_adj 1000', () => {
+    const { ctx, env, busCalls, adj } = scoped({}, herdr, { [userSlice]: '42949672960' });
+    const r = run(ctx, ['-m', 'some-model', 'review this'], { limited: ['.codex'], extraEnv: env });
+    expect(r.status, r.stderr).toBe(0);
+    expect(r.calls.map((c) => c.home)).toEqual(['.codex', '.codex-secondary']);
+    expect(busCalls()).toHaveLength(2);
+    for (const line of busCalls()) {
+      const m = line.match(start(GIB8));
+      expect(m, line).not.toBeNull();
+      expect(m?.[2]).toBe(m?.[1]);
+    }
+    expect(adj()).toBe('1000');
+    expect(r.stderr).not.toContain('memory-scope:');
+  });
+
+  it('moves a resume, which it passes to codex once and directly, into a scope too', () => {
+    const { ctx, env, busCalls } = scoped();
+    const r = run(ctx, ['resume', '--last'], { extraEnv: env });
+    expect(r.calls).toEqual([{ home: '', argv: 'exec resume --last', stdin: '' }]);
+    expect(busCalls()).toHaveLength(1);
+    expect(busCalls()[0]).toMatch(start(GIB8));
+  });
+
+  it.each([
+    ['3G', `${3n * 1024n ** 3n}`],
+    ['8388607T, the largest size below 2^63 bytes', `${8388607n * 1024n ** 4n}`],
+  ])('takes the limit %s from CODEX_EXEC_MEMORY_MAX', (limit, bytes) => {
+    const { ctx, env, busCalls } = scoped({ CODEX_EXEC_MEMORY_MAX: limit.split(',')[0] });
+    const r = run(ctx, ['-m', 'some-model', 'review this'], { extraEnv: env });
+    expect(r.status, r.stderr).toBe(0);
+    expect(busCalls()[0]).toMatch(start(`MemoryMax t ${bytes}`));
+  });
+
+  it.each([
+    ['the limit is infinity', { CODEX_EXEC_MEMORY_MAX: 'infinity' }, herdr, {}],
+    ['there is no XDG_RUNTIME_DIR', { XDG_RUNTIME_DIR: '' }, herdr, {}],
+    ['it runs on a CI runner', {}, '/gh.slice/gh-runner.slice/ci-runner.service', {}],
+    ['it runs in a system service', {}, '/system.slice/nanoclaw-v2.service', {}],
+    [
+      'its own cgroup has a memory limit',
+      {},
+      `${userSlice}/user@${uid}.service/app.slice/codex-exec-1-2.scope`,
+      { [`${userSlice}/user@${uid}.service/app.slice/codex-exec-1-2.scope`]: '8589934592' },
+    ],
+    [
+      'a cgroup between it and the user slice has a memory limit',
+      {},
+      herdr,
+      { [`${userSlice}/user@${uid}.service`]: '34359738368' },
+    ],
+  ])('leaves codex unscoped, run once and without a note, when %s', (_why, extra, leaf, limits) => {
+    const { ctx, env, busCalls, adj } = scoped(extra, leaf, limits);
+    if (env.XDG_RUNTIME_DIR === '') delete env.XDG_RUNTIME_DIR;
+    const r = run(ctx, ['-m', 'some-model', 'review this'], { extraEnv: env });
+    expect(r.status, r.stderr).toBe(0);
+    expect(r.calls).toEqual([{ home: '.codex', argv: 'exec -m some-model review this', stdin: '' }]);
+    expect(busCalls()).toEqual([]);
+    expect(adj()).toBe('0');
+    expect(r.stderr).not.toContain('memory-scope:');
+  });
+
+  it.each([
+    [
+      'the limit has more than 15 digits',
+      { CODEX_EXEC_MEMORY_MAX: '1234567890123456' },
+      [],
+      /CODEX_EXEC_MEMORY_MAX is not an absolute size/,
+    ],
+    [
+      'the limit is exactly 2^63 bytes',
+      { CODEX_EXEC_MEMORY_MAX: '8388608T' },
+      [],
+      /CODEX_EXEC_MEMORY_MAX is not an absolute size/,
+    ],
+    [
+      'the limit would pass 2^63 bytes',
+      { CODEX_EXEC_MEMORY_MAX: '9999999999T' },
+      [],
+      /CODEX_EXEC_MEMORY_MAX is not an absolute size/,
+    ],
+    [
+      'systemd refuses the scope',
+      { SCOPE_START: 'refuse' },
+      ['StartTransientUnit', 'GetUnit'],
+      /systemd did not move it into codex-exec-\d+-\d+\.scope within 1 s: Call failed: Access denied/,
+    ],
+    [
+      'systemd accepts the scope but does not move it',
+      { SCOPE_START: 'quiet' },
+      ['StartTransientUnit', 'GetUnit', 'get-property'],
+      /systemd did not move it into codex-exec-\d+-\d+\.scope within 1 s$/m,
+    ],
+    [
+      'systemd does not answer, so it cancels the start it may still have queued',
+      { SCOPE_START: 'hang', SCOPE_JOB: '7' },
+      ['StartTransientUnit', 'GetUnit', 'get-property', 'CancelJob u 7'],
+      /systemd did not move it into codex-exec-\d+-\d+\.scope within 1 s$/m,
+    ],
+  ])(
+    'runs codex exactly once, unscoped at its own oom_score_adj, and says why, when %s',
+    (_why, extra, calls, note) => {
+      const { ctx, env, busCalls, adj } = scoped({ MEMORY_SCOPE_TIMEOUT: '1', ...extra });
+      const r = run(ctx, ['-m', 'some-model', 'review this'], { extraEnv: env });
+      expect(r.status, r.stderr).toBe(0);
+      expect(r.calls).toEqual([{ home: '.codex', argv: 'exec -m some-model review this', stdin: '' }]);
+      expect(busCalls().map((c) => calls.find((k) => c.includes(k)) ?? c)).toEqual(calls);
+      expect(adj()).toBe('0');
+      expect(r.stderr).toMatch(
+        new RegExp(`memory-scope: running codex-exec without a memory limit, because ${note.source}`, 'm'),
+      );
+    },
+  );
+
+  it('keeps the scope when the start it gave up on ran before it could cancel it', () => {
+    const { ctx, env, busCalls, adj } = scoped({
+      MEMORY_SCOPE_TIMEOUT: '1',
+      SCOPE_START: 'hang',
+      SCOPE_LATE_MOVE: '1',
+    });
+    const r = run(ctx, ['-m', 'some-model', 'review this'], { extraEnv: env });
+    expect(r.status, r.stderr).toBe(0);
+    expect(r.calls).toHaveLength(1);
+    const kinds = ['StartTransientUnit', 'GetUnit', 'get-property', 'CancelJob'];
+    expect(busCalls().map((c) => kinds.find((k) => c.includes(k)) ?? c)).toEqual([
+      'StartTransientUnit',
+      'GetUnit',
+      'get-property',
+    ]);
+    expect(adj()).toBe('1000');
+    expect(r.stderr).not.toContain('memory-scope:');
+  });
+
+  it('names the variable, never its value, when the value could forge a usage-limit line codex-exec reads', () => {
+    const value = `50%\nERROR: ${LIMIT}`;
+    const { ctx, env, busCalls } = scoped({ CODEX_EXEC_MEMORY_MAX: value });
+    const r = run(ctx, ['-m', 'some-model', 'review this'], { broken: ['.codex'], extraEnv: env });
+    expect(r.status).toBe(1);
+    expect(r.calls.map((c) => c.home)).toEqual(['.codex']);
+    expect(r.stderr).toContain(
+      'memory-scope: running codex-exec without a memory limit, because CODEX_EXEC_MEMORY_MAX is not an absolute size',
+    );
+    expect(r.stderr).not.toContain('50%');
+    expect(r.stderr).not.toContain(LIMIT);
+    expect(busCalls()).toEqual([]);
+  });
+});

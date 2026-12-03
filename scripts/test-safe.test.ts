@@ -63,6 +63,7 @@ if [ "$1" = list ]; then rec="$RECORD_DIR/list-$$"; else rec="$RECORD_DIR/$(base
   echo "start $(date +%s%N)"
   echo "nice $(nice)"
   echo "io $(ionice -p $$)"
+  [ -z "\${MEMORY_SCOPE_ROOT:-}" ] || echo "cgroup $(cat "$MEMORY_SCOPE_ROOT/proc/self/cgroup")"
   printf 'arg %s\\n' "$@"
 } >"$rec"
 if [ "$1" = list ]; then
@@ -605,4 +606,66 @@ describe('test-safe.sh', () => {
     },
     scaledTimeout(30_000),
   );
+});
+
+describe('test-safe.sh memory scope', () => {
+  const uid = process.getuid?.() ?? 0;
+
+  function scopeSandbox() {
+    const root = sandbox();
+    fs.copyFileSync(path.resolve('scripts/__fixtures__/fake-busctl.sh'), path.join(root, 'bin', 'busctl'));
+    fs.chmodSync(path.join(root, 'bin', 'busctl'), 0o755);
+    const fsRoot = path.join(root, 'fs');
+    fs.mkdirSync(path.join(fsRoot, 'proc', 'self'), { recursive: true });
+    fs.writeFileSync(
+      path.join(fsRoot, 'proc', 'self', 'cgroup'),
+      `0::/user.slice/user-${uid}.slice/user@${uid}.service/app.slice/herdr.service\n`,
+    );
+    fs.writeFileSync(path.join(fsRoot, 'proc', 'self', 'oom_score_adj'), '0');
+    const scopeLog = path.join(root, 'scope.log');
+    return {
+      root,
+      fsRoot,
+      scopeLog,
+      scopeEnv: { XDG_RUNTIME_DIR: root, MEMORY_SCOPE_ROOT: fsRoot, SCOPE_LOG: scopeLog },
+    };
+  }
+
+  it.each([
+    ['by default', {}, 6],
+    ['from TEST_SAFE_MEMORY_MAX, in no-wait mode too', { TEST_SAFE_MEMORY_MAX: '3G', TEST_SAFE_NO_WAIT: '1' }, 3],
+  ])(
+    'moves the run into a scope of its own, at oom_score_adj 1000, before vitest lists or runs, with the limit %s',
+    async (_how, extra, gib) => {
+      const { root, fsRoot, scopeLog, scopeEnv } = scopeSandbox();
+      const r = await run(root, ['src/a.test.ts'], { ...scopeEnv, ...extra });
+      expect(r.status, r.stderr).toBe(0);
+      const calls = fs.readFileSync(scopeLog, 'utf8').trimEnd().split('\n');
+      expect(calls).toHaveLength(1);
+      const unit = calls[0].match(/ (test-safe-\d+-\d+\.scope) fail /)?.[1];
+      expect(calls[0]).toBe(
+        `--user call org.freedesktop.systemd1 /org/freedesktop/systemd1 org.freedesktop.systemd1.Manager StartTransientUnit ssa(sv)a(sa(sv)) ${unit} fail 5 PIDs au 1 ${unit?.split('-')[2]} MemoryMax t ${gib * 1024 ** 3} OOMPolicy s stop Description s test-safe CollectMode s inactive-or-failed 0`,
+      );
+      expect(fs.readFileSync(path.join(fsRoot, 'proc', 'self', 'oom_score_adj'), 'utf8')).toBe('1000');
+      const scoped = `cgroup 0::/user.slice/user-${uid}.slice/user@${uid}.service/app.slice/${unit}`;
+      const recordsDir = path.join(root, 'records');
+      const recs = fs.readdirSync(recordsDir).filter((f) => f.startsWith('list-') || f.startsWith('vitest-'));
+      expect(recs.filter((f) => f.startsWith('list-'))).toHaveLength(1);
+      expect(recs.filter((f) => f.startsWith('vitest-'))).toHaveLength(1);
+      for (const f of recs) expect(fs.readFileSync(path.join(recordsDir, f), 'utf8')).toContain(scoped);
+      const [rec] = records(root, 'vitest');
+      expect([rec.nice, rec.io]).toEqual([expectedNice, 'idle']);
+    },
+  );
+
+  it('still runs the lint once, unscoped, when the scope fails and its stderr is closed', async () => {
+    const { root, scopeEnv } = scopeSandbox();
+    const child = spawn('bash', ['-c', 'exec 2>&-; exec bash "$@"', 'bash', SCRIPT, 'lint'], {
+      cwd: root,
+      env: env(root, { ...scopeEnv, SCOPE_START: 'quiet', MEMORY_SCOPE_TIMEOUT: '1' }),
+      detached: true,
+    });
+    expect(await track(child)).toBe(0);
+    expect(records(root, 'pnpm')).toHaveLength(1);
+  });
 });

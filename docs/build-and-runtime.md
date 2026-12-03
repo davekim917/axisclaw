@@ -119,6 +119,27 @@ Then start it with `sudo systemctl enable --now gh-runner@<rN>` (trusted) or `gh
 
 To pause every test run, for a deploy check say, hold both slots while a command runs: `flock /tmp/nanoclaw-vitest.lock flock /tmp/nanoclaw-vitest.lock.2 <command>`. It waits for the runs holding each slot to finish, and runs start again when the command exits. The command must not itself run `test-safe.sh`, which would wait on the slots its own caller holds. Keep its work in the foreground: a process it leaves running in the background inherits both slot locks and keeps runs paused until that process exits, unless it closes the inherited descriptors.
 
+### Memory limits on this host
+
+The host has no swap, so a process that outgrows memory is killed rather than paged out. Three limits stop one runaway from taking the host down:
+
+- **Per run.** Run from a host login (under `/user.slice/user-<uid>.slice`), `scripts/test-safe.sh` and each `codex exec` run through `codex-exec.sh` move into a transient systemd user scope of their own before starting any work: `test-safe-<pid>-<random>.scope` once a test run holds a slot, before `vitest list`; `codex-exec-<pid>-<random>.scope` for every attempt, and for a resume or fork.
+  - The limit is 6G for a test run (`TEST_SAFE_MEMORY_MAX`) and 8G for a Codex run (`CODEX_EXEC_MEMORY_MAX`). Each limit is an absolute size (e.g. 8G); a run outside the user's own slice, or already under a limit set below that slice, is not scoped. Exact validation rules are in `container/skills/pr-review-loop/scripts/memory-scope.sh` and its tests.
+  - `OOMPolicy=stop` ends the whole run, its test workers and builds included, when the kernel kills any process in it.
+  - Once in the scope, the run raises its `oom_score_adj` to 1000, so when a limit above it fires first, the kernel kills from the run before an interactive session.
+  - A run that already sits under a memory limit below the user slice, such as a test run a Codex run starts, stays where it is, under that limit.
+  - The scope's description and start message carry a fixed label. The D-Bus calls carry no part of the command line.
+  - `memory-scope.sh` does this with a `busctl` call, bounded at 10 s, that moves the shell itself. If the shell has not moved by then, it cancels the start job systemd may still hold, so the shell cannot move once the work has begun.
+  - CI runners, system services and containers are outside the user slice and run unscoped, as before.
+  - When the scope cannot be had, the work still runs exactly once, unscoped and at its own `oom_score_adj`, and prints one line to stderr saying why. A closed stderr does not stop it.
+- **Interactive sessions.** `user-1001.slice` holds every host login session and herdr under `MemoryMax=40G` (host config, set with `systemctl set-property`).
+  - It has no `MemoryHigh`: without swap, a cgroup over `MemoryHigh` stalls rather than being killed.
+- **herdr.** pairfob starts the herdr server as the transient unit `pairfob-herdr-<hex>.service`. Its default `OOMPolicy=stop` ends every session when the kernel kills a single process in it.
+  - The drop-in `~/.config/systemd/user/pairfob-herdr-.service.d/50-oom-continue.conf` sets `OOMPolicy=continue` for every such unit.
+  - Started by hand from a login with no server running, `herdr` starts its server inside that login session instead. It is then outside the unit, though still inside the slice.
+
+`memhist.timer` samples per-cgroup memory every minute into `/var/log/memhist/`, kept for 30 days, so these limits can be sized from history.
+
 ## Test hermeticity
 
 Unit tests on both trees run behind a tripwire that records and reports any call

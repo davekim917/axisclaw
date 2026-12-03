@@ -19,6 +19,12 @@
 # /tmp/nanoclaw-vitest.lock.2. To pause every run, hold both while a foreground command runs (it must not run
 # this script): flock /tmp/nanoclaw-vitest.lock flock /tmp/nanoclaw-vitest.lock.2 <command>. TEST_SAFE_LOCK moves
 # both slots, for tests of this script only.
+#
+# Run from a host login (under /user.slice/user-<uid>.slice), a run moves into its own transient scope,
+# test-safe-<pid>-<random>.scope, once it holds a slot and before it asks vitest for anything. The scope's MemoryMax is
+# TEST_SAFE_MEMORY_MAX (default 6G; infinity runs it unscoped), at oom_score_adj 1000. A run that passes the limit is
+# killed with every worker it started, instead of growing into the memory the interactive sessions share. A run
+# started inside a Codex run's scope stays in it, under that run's limit.
 set -euo pipefail
 
 die() {
@@ -45,6 +51,10 @@ case "$workers" in
 esac
 
 lock="${TEST_SAFE_LOCK:-/tmp/nanoclaw-vitest.lock}"
+here=${BASH_SOURCE[0]%/*}
+[ "$here" != "${BASH_SOURCE[0]}" ] || here=.
+# shellcheck source=../container/skills/pr-review-loop/scripts/memory-scope.sh
+. "$here/../container/skills/pr-review-loop/scripts/memory-scope.sh"
 throttle=(ionice -c3 nice -n 10)
 
 mode=files
@@ -128,6 +138,7 @@ until admitted; do
   fi
   sleep 1
 done
+memory_scope_enter test-safe TEST_SAFE_MEMORY_MAX 6G
 
 list() {
   "${throttle[@]}" "$vitest" list --filesOnly "$@"

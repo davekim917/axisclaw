@@ -108,6 +108,15 @@
 # registration exits 1 without running codex. --ensure-home does only that and
 # prints the home, for the codex shim.
 #
+# Memory: run from a host login (under /user.slice/user-<uid>.slice), each attempt,
+# and a resume or fork run once, goes in its own transient scope,
+# codex-exec-<pid>-<random>.scope, under MemoryMax set by CODEX_EXEC_MEMORY_MAX
+# (default 8G), at oom_score_adj 1000. The kernel kills inside the scope when a run
+# and everything it started (test runners, builds) passes that limit, and the scope
+# then stops the rest of the run. CODEX_EXEC_MEMORY_MAX=infinity runs it unscoped.
+# Containers, CI runners and system services run unscoped, as before
+# (memory-scope.sh).
+#
 # Exit: codex's own exit code, or 13 when the last attempt also hit the usage
 # limit, when the first hit it after taking an action or left no rollout to
 # show it took none (--ephemeral; a rerun could repeat it), or when no usable
@@ -364,7 +373,10 @@ attempt() {
   shift
   [ -n "$prompt_file" ] && stdin_src="$prompt_file"
   rm -f "$work/err" "$work/out" && : >"$work/err" || return 1
-  CODEX_HOME="$home" "$codex_bin" exec "$@" 2>"$work/err" <"$stdin_src" >"$work/out" &
+  (
+    memory_scope_enter codex-exec CODEX_EXEC_MEMORY_MAX 8G
+    CODEX_HOME="$home" exec "$codex_bin" exec "$@"
+  ) 2>"$work/err" <"$stdin_src" >"$work/out" &
   child=$!
   if [ "$follow" -eq 1 ]; then
     tail -n +1 -s 0.2 -f --pid="$child" "$work/err" | tee >&2 &
@@ -428,6 +440,8 @@ scan_args() {
   done
 }
 script_dir=$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")" && pwd)
+# shellcheck source=memory-scope.sh
+. "$script_dir/memory-scope.sh"
 script_root=$(cd "$script_dir/../../../.." && pwd)
 family_js='
 const fs = require("fs");
@@ -564,6 +578,7 @@ pin_model "$@" || exit 2
 set -- "${run_args[@]}"
 
 if [ "$passthrough" -eq 1 ] && [ "$start_home_only" -eq 0 ] && [ "$check_fallback_only" -eq 0 ] && [ "$is_limited_only" -eq 0 ] && [ -z "$mark_home$move_thread$wait_thread$locate_thread$record_thread" ]; then
+  memory_scope_enter codex-exec CODEX_EXEC_MEMORY_MAX 8G
   if [ -n "$prompt_file" ] && [ "$prompt_file" != - ]; then
     exec "$codex_bin" exec "$@" <"$prompt_file"
   fi
