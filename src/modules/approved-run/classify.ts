@@ -14,7 +14,8 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { promisify } from 'node:util';
 
-import { APPROVED_RUN_DIR, type SnowflakeTarget } from './targets.js';
+import type { SourceLink } from './snowflake-source.js';
+import { APPROVED_RUN_DIR, type SnowflakeTarget, type VerifiedSource } from './targets.js';
 
 const execFileAsync = promisify(execFile);
 const CLASSIFIER_TIMEOUT_MS = 60_000;
@@ -34,6 +35,10 @@ export interface StatementFact {
   warehouse?: string | null;
   /** Set by the host when `warehouse` is the target's lane warehouse because the file names none. */
   laneWarehouse?: true;
+  /** A CREATE TABLE written IF NOT EXISTS, which a verified source requires: it can never drop or replace a table. */
+  ifNotExists?: boolean;
+  /** Set by the host when the file's verified source is what admits this statement; its link may then stand in for it. */
+  viaVerifiedSource?: true;
   /** Set by the classifier for a statement no approval may run. */
   deny?: string;
   grantee?: string | null;
@@ -43,8 +48,10 @@ export interface StatementFact {
   object?: string | null;
   /** An ownership move with REVOKE CURRENT GRANTS: the object's existing grants are dropped. */
   dropsGrants?: boolean;
-  /** CREATE OR REPLACE of a view or dynamic table: an existing object of that name is rebuilt. */
+  /** CREATE OR REPLACE of a view, dynamic table or procedure: an existing object of that name is rebuilt. */
   replaces?: boolean;
+  /** A procedure's EXECUTE AS: OWNER runs it with its owner role's privileges for anyone granted USAGE. */
+  executeAs?: ExecuteAs;
   /** For a MERGE: what each WHEN clause does to the target's rows, e.g. `INSERT`, `UPDATE 2 columns`, `DELETE`. */
   actions?: string[];
   /** For a MERGE: every table it reads. A MERGE that reads a stream advances it, so each must be in a listed schema. */
@@ -79,10 +86,25 @@ const CARD_KINDS = [
   'create_dynamic_table',
   'merge',
   'select',
+  'create_procedure',
 ] as const;
 const CARD = new Set<string>(CARD_KINDS);
 /** Kinds that create or write a table or view; each must land in a schema the target lists. */
-const DATA_WRITE_KINDS: ReadonlySet<string> = new Set(['create_table', 'create_view', 'create_dynamic_table', 'merge']);
+const DATA_WRITE_KINDS: ReadonlySet<string> = new Set([
+  'create_table',
+  'create_view',
+  'create_dynamic_table',
+  'merge',
+  'create_procedure',
+]);
+
+/** Kinds no file may run unless it was verified at a verified source that covers the statement's role and schema. */
+const VERIFIED_ONLY_KINDS: ReadonlySet<string> = new Set(['create_procedure']);
+/** Kinds a verified source admits beyond the target's own schemas. Nothing else in a verified file gains anything. */
+const VERIFIED_KINDS: ReadonlySet<string> = new Set(['create_procedure', 'create_table']);
+
+type ExecuteAs = 'OWNER' | 'CALLER' | 'RESTRICTED CALLER';
+const EXECUTE_AS: ReadonlySet<string> = new Set(['OWNER', 'CALLER', 'RESTRICTED CALLER']);
 
 function tierOf(s: StatementFact): { tier: Tier | 'none'; why?: string } {
   if (s.deny) return { tier: 'deny', why: s.deny };
@@ -97,11 +119,17 @@ function schemaOf(object: string | null | undefined): string | null {
   return parts.length === 3 && parts.every(Boolean) ? `${parts[0]}.${parts[1]}` : null;
 }
 
+/** The verified source a checked link points into; a link into the target's own repository widens nothing. */
+function verifiedSourceOf(target: SnowflakeTarget, link: SourceLink | null): VerifiedSource | null {
+  return (link && target.verifiedSources.find((v) => v.repo === link.repo && v.branches.includes(link.branch))) ?? null;
+}
+
 export function classifyFacts(
   facts: StatementFact[],
   classifierSha256: string,
   roles: ReadonlySet<string>,
   schemas: ReadonlySet<string>,
+  verified: VerifiedSource | null = null,
 ): Classification {
   const statements = facts.map((s) => {
     const tiered = { ...s, ...tierOf(s) };
@@ -111,8 +139,22 @@ export function classifyFacts(
     if (!s.role || !roles.has(s.role)) {
       return { ...tiered, tier: 'deny' as const, why: `a statement would run as ${s.role ?? 'no named role'}` };
     }
-    if (DATA_WRITE_KINDS.has(s.kind)) {
-      const schema = schemaOf(s.object);
+    const schema = schemaOf(s.object);
+    const coveredByVerified =
+      VERIFIED_KINDS.has(s.kind) &&
+      verified !== null &&
+      (s.kind !== 'create_table' || s.ifNotExists === true) &&
+      verified.roles.includes(s.role) &&
+      schema !== null &&
+      verified.schemas.includes(schema);
+    if (VERIFIED_ONLY_KINDS.has(s.kind) && !coveredByVerified) {
+      return {
+        ...tiered,
+        tier: 'deny' as const,
+        why: `a statement creates procedure ${s.object ?? 'with no name'} as ${s.role}, which runs only from a file verified at a source this target lists for that role and schema`,
+      };
+    }
+    if (DATA_WRITE_KINDS.has(s.kind) && !coveredByVerified) {
       if (!schema || !schemas.has(schema)) {
         return {
           ...tiered,
@@ -129,7 +171,7 @@ export function classifyFacts(
         };
       }
     }
-    return tiered;
+    return coveredByVerified ? { ...tiered, viaVerifiedSource: true as const } : tiered;
   });
   const denyReasons = statements.filter((s) => s.tier === 'deny').map((s) => s.why ?? 'denied');
   const ran = statements.filter((s) => s.tier !== 'none');
@@ -215,6 +257,9 @@ function parseFacts(stdout: string): StatementFact[] | null {
     const sources = s.sources === undefined ? undefined : s.sources;
     if (sources !== undefined && (!Array.isArray(sources) || !sources.every((x) => typeof x === 'string'))) return null;
     if (actions === null || collapsed === null || (s.kind === 'merge' && (!actions || !sources))) return null;
+    const executeAs = s.execute_as === undefined ? undefined : s.execute_as;
+    if (executeAs !== undefined && (typeof executeAs !== 'string' || !EXECUTE_AS.has(executeAs))) return null;
+    if (s.kind === 'create_procedure' && executeAs === undefined) return null;
     if (
       (s.display === undefined) !== (collapsed === undefined) ||
       (s.display !== undefined && typeof s.display !== 'string')
@@ -235,15 +280,21 @@ function parseFacts(stdout: string): StatementFact[] | null {
       granteeKind: typeof s.grantee_kind === 'string' ? s.grantee_kind : null,
       dropsGrants: s.drops_grants === true,
       replaces: s.replaces === true,
+      ...(s.if_not_exists === true ? { ifNotExists: true } : {}),
       ...(actions ? { actions } : {}),
       ...(sources ? { sources: sources as string[] } : {}),
+      ...(executeAs ? { executeAs: executeAs as ExecuteAs } : {}),
       ...(collapsed ? { display: s.display as string, collapsed } : {}),
     });
   }
   return facts;
 }
 
-export async function classify(target: SnowflakeTarget, sql: string): Promise<Classification | { error: string }> {
+export async function classify(
+  target: SnowflakeTarget,
+  sql: string,
+  source: SourceLink | null,
+): Promise<Classification | { error: string }> {
   let classifierBytes: Buffer;
   try {
     classifierBytes = fs.readFileSync(target.classifier.path);
@@ -287,6 +338,7 @@ export async function classify(target: SnowflakeTarget, sql: string): Promise<Cl
         classifierSha,
         new Set([...target.allowedRoles, target.defaultRole]),
         new Set(target.schemas),
+        verifiedSourceOf(target, source),
       ),
       target.execute.warehouse,
     );

@@ -3,7 +3,7 @@ import { APPROVAL_RESOLUTION_MAX_UNITS } from '../approvals/primitive.js';
 import { sha256, type Classification } from './classify.js';
 import type { RunResult } from './execute.js';
 import type { SourceLink } from './snowflake-source.js';
-import type { SnowflakeTarget } from './targets.js';
+import { sameRepo, type SnowflakeTarget } from './targets.js';
 
 export const RUN_VALUE = 'run';
 const DECLINE_VALUE = 'decline';
@@ -69,6 +69,7 @@ function plainSentence(target: SnowflakeTarget, c: Classification): string {
   const dynamic = count(c, ['create_dynamic_table']);
   const merges = new Set(c.statements.filter((s) => s.kind === 'merge').map((s) => s.object)).size;
   const reads = count(c, ['select']);
+  const procedures = count(c, ['create_procedure']);
   const parts: string[] = [];
   if (access) parts.push(`changes who can do what (${plural(access, 'grant')} or ownership moves)`);
   if (creates) parts.push(`creates ${plural(creates, 'object')}`);
@@ -76,11 +77,13 @@ function plainSentence(target: SnowflakeTarget, c: Classification): string {
   if (tables) parts.push(`creates ${plural(tables, 'table')}`);
   if (views) parts.push(`creates or replaces ${plural(views, 'view')}`);
   if (dynamic) parts.push(`creates or replaces ${plural(dynamic, 'dynamic table')}`);
+  if (procedures) parts.push(`creates or replaces ${plural(procedures, 'procedure')}`);
   if (merges) parts.push(`writes rows into ${plural(merges, 'table')} with MERGE`);
   if (reads) parts.push(`runs ${reads} read-only ${reads === 1 ? 'query' : 'queries'}`);
   if (parts.length === 0) parts.push(`reads metadata in ${plural(count(c, ['read_metadata']), 'statement')}`);
   const deletes = deletingMerges(c).length;
-  const replaced = onCard(c).filter((s) => s.replaces).length;
+  const replaced = onCard(c).filter((s) => s.replaces && s.kind !== 'create_procedure').length;
+  const replacedProcedures = onCard(c).filter((s) => s.replaces && s.kind === 'create_procedure').length;
   const ownership = count(c, ['ownership']);
   const dropped = c.statements.filter((s) => s.tier === 'card' && s.dropsGrants).length;
   const caveats = [
@@ -91,11 +94,27 @@ function plainSentence(target: SnowflakeTarget, c: Classification): string {
     replaced
       ? `${replaced === 1 ? 'one statement replaces' : `${replaced} statements replace`} any existing view or dynamic table of the same name`
       : '',
+    replacedProcedures
+      ? `${replacedProcedures === 1 ? 'one statement replaces' : `${replacedProcedures} statements replace`} any existing procedure of the same name`
+      : '',
+    ...ownersRights(c).map(
+      ([role, n]) =>
+        `${n === 1 ? 'one procedure runs as its owner (EXECUTE AS OWNER), so anyone granted USAGE on it' : `${n} procedures run as their owner (EXECUTE AS OWNER), so anyone granted USAGE on one`} runs it with the privileges of whichever role owns it once created: ${role}, unless a future ownership grant on its schema or database names another`,
+    ),
   ].filter(Boolean);
   const deleted = deletes
     ? `${deletes === 1 ? 'one MERGE deletes' : `${deletes} MERGEs delete`} the rows its WHEN … THEN DELETE matches`
     : 'nothing is deleted';
   return `In ${target.label}, this ${parts.join(', ')}; ${deleted}${caveats.length ? `, but ${caveats.join(', and ')}` : ''}.`;
+}
+
+/** Each owner role and how many EXECUTE AS OWNER procedures this file creates as it. */
+function ownersRights(c: Classification): Array<[string, number]> {
+  const byRole = new Map<string, number>();
+  for (const s of onCard(c).filter((p) => p.kind === 'create_procedure' && p.executeAs === 'OWNER')) {
+    byRole.set(s.role ?? '?', (byRole.get(s.role ?? '?') ?? 0) + 1);
+  }
+  return [...byRole];
 }
 
 type Add = (n: number, text: string, kinds: string[], field: 'grantee' | 'object', joiner: string) => void;
@@ -106,6 +125,7 @@ function dataLines(c: Classification, withNames: boolean, lines: string[], add: 
     ['create_table', 'New tables'],
     ['create_view', 'Views created or replaced'],
     ['create_dynamic_table', 'Dynamic tables created or replaced'],
+    ['create_procedure', 'Procedures created or replaced'],
   ] as const) {
     add(count(c, [kind]), label, [kind], 'object', ': ');
   }
@@ -122,13 +142,16 @@ function dataLines(c: Classification, withNames: boolean, lines: string[], add: 
 }
 
 /** Every hazard line always appears; under a tight budget only the names after its count are dropped. */
-function summaryLines(c: Classification, withNames: boolean, reference: boolean): string[] {
+function summaryLines(c: Classification, withNames: boolean, byRef: (s: Statement) => boolean): string[] {
   const lines: string[] = [];
-  const add: Add = (n, text, kinds, field, joiner) => {
-    if (n === 0) return;
-    const list = withNames ? names(c, kinds, field) : '';
-    lines.push(`• ${text}: ${n}${list ? `${joiner}${list}` : ''}`);
-  };
+  const adder =
+    (view: Classification): Add =>
+    (n, text, kinds, field, joiner) => {
+      if (n === 0) return;
+      const list = withNames ? names(view, kinds, field) : '';
+      lines.push(`• ${text}: ${n}${list ? `${joiner}${list}` : ''}`);
+    };
+  const add = adder(c);
   add(count(c, ['grant']), 'Grants', ['grant'], 'grantee', ', to ');
   add(count(c, ['revoke']), 'Revokes', ['revoke'], 'grantee', ', from ');
   add(count(c, ['ownership']), 'Ownership moves', ['ownership'], 'grantee', ', to ');
@@ -142,7 +165,8 @@ function summaryLines(c: Classification, withNames: boolean, reference: boolean)
   ] as const) {
     add(count(c, [kind]), label, [kind], 'object', ': ');
   }
-  if (!reference) dataLines(c, withNames, lines, add);
+  const inFullView = { ...c, statements: c.statements.filter((s) => !byRef(s)) };
+  dataLines(inFullView, withNames, lines, adder(inFullView));
   const lifted = c.statements.filter(
     (s) => s.tier === 'card' && s.kind === 'grant' && s.granted && s.granteeKind === 'role',
   );
@@ -150,6 +174,16 @@ function summaryLines(c: Classification, withNames: boolean, reference: boolean)
     const grantees = withNames ? `: ${listOf(lifted.map((s) => s.grantee))}` : '';
     lines.push(
       `• Role-to-role grants: ${lifted.length}. Each grantee may sit under other roles, and what it gains flows up to all of them${grantees}`,
+    );
+  }
+  const owners = onCard(c).filter((s) => s.kind === 'create_procedure' && s.executeAs === 'OWNER');
+  if (owners.length) {
+    const named = withNames ? `: ${listOf(owners.map((s) => s.object))}` : '';
+    lines.push(
+      `• EXECUTE AS OWNER: ${owners.length}, each running for anyone granted USAGE with its owner's privileges: the creating role (${listOf(
+        owners.map((s) => s.role),
+        false,
+      )}) unless a future ownership grant on its schema or database names another${named}`,
     );
   }
   const roles = listOf(c.statements.map((s) => s.role));
@@ -178,6 +212,7 @@ const KIND_LABELS: Record<string, string> = {
   create_dynamic_table: 'CREATE DYNAMIC TABLE',
   merge: 'MERGE INTO',
   select: 'SELECT',
+  create_procedure: 'CREATE PROCEDURE',
 };
 const FIRST_LINE_MAX = 80;
 
@@ -205,7 +240,8 @@ function restatesHead(first: string, s: Statement): boolean {
 function byReference(s: Statement): string {
   const lines = s.text.trim().split('\n');
   const first = (lines.find((l) => l.trim() && !l.trim().startsWith('--')) ?? lines[0]).trim();
-  const head = `${KIND_LABELS[s.kind]}${s.object ? ` ${s.object}` : ''}${s.replaces ? ' (OR REPLACE)' : ''} · sha256 \`${sha256(s.text).slice(0, 12)}\``;
+  const runsAs = s.executeAs ? ` · EXECUTE AS ${s.executeAs}` : '';
+  const head = `${KIND_LABELS[s.kind]}${s.object ? ` ${s.object}` : ''}${s.replaces ? ' (OR REPLACE)' : ''}${runsAs} · sha256 \`${sha256(s.text).slice(0, 12)}\``;
   return [
     head,
     ...(restatesHead(first, s)
@@ -216,14 +252,14 @@ function byReference(s: Statement): string {
   ].join('\n');
 }
 
-function cardStatements(c: Classification, reference: boolean): string {
+function cardStatements(c: Classification, reference: (s: Statement) => boolean): string {
   const card = onCard(c);
   if (card.some((s) => UNSHOWABLE.test(s.text) || UNSHOWABLE.test(s.display ?? ''))) {
     throw new Error('a statement holds text a card cannot show as written (``` or an invisible character); remove it');
   }
   let context = '';
   const shown = card.map((s) => {
-    const body = reference && s.kind in KIND_LABELS ? byReference(s) : inFull(s);
+    const body = reference(s) ? byReference(s) : inFull(s);
     const line = contextLine(s);
     if (line === context) return body;
     context = line;
@@ -260,15 +296,18 @@ export function cardQuestion(
   const meta = `${plural(statements, 'statement')} · sha256 \`${fileSha.slice(0, 12)}\` · on approval: ${onApproval}`;
   const link = source ? `Source (on ${source.branch}, same bytes): ${source.url}` : '';
   const foot = `_Only ${listOf(approverNames, false, ' or ')} can answer. Silence runs nothing._`;
-  const referenced = onCard(c).filter((s) => s.kind in KIND_LABELS).length;
+  const ownLink = source !== null && sameRepo(source.repo, target.repo);
+  const referable = (s: Statement) =>
+    s.kind in KIND_LABELS && source !== null && (ownLink || s.viaVerifiedSource === true);
+  const referenced = onCard(c).filter(referable).length;
   const build = (withNames: boolean, reference: boolean) =>
     [
       reference ? `${plural(referenced, 'statement')} shown by reference; read them at the link.` : '',
       plainSentence(target, c),
-      summaryLines(c, withNames, reference).join('\n'),
+      summaryLines(c, withNames, (s) => reference && referable(s)).join('\n'),
       meta,
       link,
-      cardStatements(c, reference),
+      cardStatements(c, (s) => reference && referable(s)),
       foot,
     ]
       .filter(Boolean)
@@ -277,13 +316,13 @@ export function cardQuestion(
   let question = [build(true, false), build(false, false)].find(fits);
   if (!question && referenced && source) question = [build(true, true), build(false, true)].find(fits);
   if (!question) {
-    if (referenced && !source)
+    if (!source && onCard(c).some((s) => s.kind in KIND_LABELS))
       throw needsSource(target, 'the statements that need approval are too long to show in full on one card');
     throw new Error(
       'the statements that need approval are too long to show in full on one card; split the file into smaller proposals',
     );
   }
-  if (!source && onCard(c).some((s) => s.collapsed)) throw needsSource(target, 'a long VALUES list is shown cut');
+  if (!ownLink && onCard(c).some((s) => s.collapsed)) throw needsSource(target, 'a long VALUES list is shown cut');
   return question;
 }
 

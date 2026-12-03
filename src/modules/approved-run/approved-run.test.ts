@@ -112,7 +112,8 @@ const RUN_DIR = path.join(TEST_DIR, 'approved-run');
 /**
  * One fact per non-blank line, whose text is the line itself:
  * `<kind> [dev] [deny=<reason>] [grantee=<name>] [granted=<role>] [role=<name>] [db=<name>] [wh=<name>] [drops] [swap]
- * [obj=<name>] [replaces] [actions=<a>,<b>] [sources=<t>,<u>] [cut=<rows>]` (`_` in an action reads as a space; `cut` reports a VALUES
+ * [obj=<name>] [replaces] [ine] [as=<execute as>] [actions=<a>,<b>] [sources=<t>,<u>] [cut=<rows>]` (`_` in an action or
+ * `as=` reads as a space; `cut` reports a VALUES
  * list of that many rows cut from the shown text). A line
  * without role= runs as the target's default role, as the real classifier reports it. `swap` rewrites
  * the target's approvers while classification is running, the window a config change can land in. A file holding
@@ -141,6 +142,8 @@ for line in open(sys.argv[-1]).read().splitlines():
         if w.startswith("granted="): f["granted"] = w[8:]; f["grantee_kind"] = "role"
         if w.startswith("obj="): f["object"] = w[4:]
         if w == "replaces": f["replaces"] = True
+        if w == "ine": f["if_not_exists"] = True
+        if w.startswith("as="): f["execute_as"] = w[3:].replace("_", " ")
         if w.startswith("actions="): f["actions"] = [a.replace("_", " ") for a in w[8:].split(",")]; f.setdefault("sources", [])
         if w.startswith("sources="): f["sources"] = w[8:].split(",")
         if w.startswith("cut="): f["display"] = line + " [cut]"; f["collapsed"] = [{"rows": int(w[4:]), "sha256": "a" * 64}]
@@ -961,7 +964,7 @@ describe('data statements', () => {
       c,
       'f'.repeat(64),
       ['Alice'],
-      { url: 'https://github.com/acme/warehouse/blob/x/y.sql', branch: 'develop' },
+      { url: 'https://github.com/acme/warehouse/blob/x/y.sql', branch: 'develop', repo: 'acme/warehouse' },
       QUESTION_MAX,
     );
     expect(question.split('\n')[0]).toBe('3 statements shown by reference; read them at the link.');
@@ -1147,6 +1150,223 @@ describe('data statements', () => {
     await propose('select');
     expect(await getPendingApprovalsByAction(APPROVED_RUN_ACTION)).toEqual([]);
     expect(notes().at(-1)).toMatch(/target acme-snowflake: (schemas|repo) is invalid/);
+  });
+});
+
+describe('procedures from a verified source', () => {
+  const COMMIT = 'b2'.repeat(20);
+  const FILE = 'deploy/holds.sql';
+  const ANALYTICS = 'acme/analytics';
+  const VERIFIED = { repo: ANALYTICS, branches: ['main'], roles: ['ENG_R'], schemas: ['DEV_DB.CONFIG'] };
+  const PROC = 'create_procedure obj=DEV_DB.CONFIG.SP_HOLD as=OWNER replaces role=ENG_R';
+  let onBranch: 'develop' | 'main' | null;
+  let merged: string | null;
+  let holders: Set<string>;
+  let fetchFails: boolean;
+
+  beforeEach(() => {
+    writeTargets({
+      allowedRoles: ['SECURITYADMIN', 'ENG_R'],
+      schemas: ['DEV_DB.APP'],
+      repo: 'acme/warehouse',
+      verifiedSources: [VERIFIED],
+    });
+    onBranch = 'main';
+    merged = null;
+    holders = new Set([ANALYTICS]);
+    fetchFails = false;
+    vi.mocked(repoReader).mockImplementation((repo) => ({
+      refresh: async () => {
+        if (fetchFails) throw new Error('git fetch failed: no route');
+      },
+      branchOf: async () => onBranch,
+      blob: async (_c, f) => (f === FILE && merged !== null && holders.has(repo) ? Buffer.from(merged) : null),
+      blobId: async () => null,
+      names: async () => [],
+      extract: async () => undefined,
+    }));
+  });
+
+  async function proposeFrom(sql: string, repo: string | undefined = ANALYTICS): Promise<void> {
+    merged = sql;
+    await propose(sql, { source: { ...(repo ? { repo } : {}), commit: COMMIT, path: FILE } });
+  }
+
+  async function refused(why: string): Promise<void> {
+    expect(await getPendingApprovalsByAction(APPROVED_RUN_ACTION)).toEqual([]);
+    expect(notes().at(-1)).toContain(why);
+  }
+
+  it('cards a procedure and a table from a file verified on main, and says plainly who the owner-rights procedure runs as', async () => {
+    await proposeFrom(
+      `create_table obj=DEV_DB.CONFIG.HOLDS ine role=ENG_R\n${PROC}\ngrant grantee=RUNNER_R role=ENG_R`,
+    );
+    const question = (await onlyCard()).question;
+    expect(question.split('\n')[0]).toContain(
+      'one procedure runs as its owner (EXECUTE AS OWNER), so anyone granted USAGE on it runs it with the privileges of whichever role owns it once created: ENG_R, unless a future ownership grant on its schema or database names another',
+    );
+    expect(question).toContain(
+      "• EXECUTE AS OWNER: 1, each running for anyone granted USAGE with its owner's privileges: the creating role (ENG_R) unless a future ownership grant on its schema or database names another: `DEV_DB.CONFIG.SP_HOLD`",
+    );
+    expect(question).toContain(`Source (on main, same bytes): https://github.com/${ANALYTICS}/blob/${COMMIT}/${FILE}`);
+  });
+
+  it('names EXECUTE AS on each procedure a card shows by reference', async () => {
+    const long = `${PROC} ${'x'.repeat(2400)}`;
+    await proposeFrom(long);
+    const question = (await onlyCard()).question;
+    expect(question).toContain('CREATE PROCEDURE DEV_DB.CONFIG.SP_HOLD (OR REPLACE) · EXECUTE AS OWNER · sha256');
+    expect(question).toContain('• EXECUTE AS OWNER: 1');
+  });
+
+  it.each([
+    ['no source at all', async () => propose(PROC), 'runs only from a file verified at a source'],
+    [
+      "a source in the target's own repository",
+      async () => {
+        holders.add('acme/warehouse');
+        await proposeFrom(PROC, 'acme/warehouse');
+      },
+      'runs only from a file verified at a source',
+    ],
+    [
+      'a commit only on a branch the verified source does not list',
+      async () => {
+        onBranch = 'develop';
+        await proposeFrom(PROC);
+      },
+      `is not on main of ${ANALYTICS}`,
+    ],
+    [
+      'a repository the target does not verify against',
+      async () => proposeFrom(PROC, 'acme/elsewhere'),
+      'acme/elsewhere is not a repository Acme Snowflake verifies files against',
+    ],
+    [
+      'a role the verified source does not list',
+      async () => proposeFrom('create_procedure obj=DEV_DB.CONFIG.SP_HOLD as=OWNER role=SECURITYADMIN'),
+      'creates procedure DEV_DB.CONFIG.SP_HOLD as SECURITYADMIN',
+    ],
+    [
+      'a schema the verified source does not list',
+      async () => proposeFrom('create_procedure obj=DEV_DB.APP.SP_HOLD as=OWNER role=ENG_R'),
+      'creates procedure DEV_DB.APP.SP_HOLD as ENG_R',
+    ],
+    [
+      'a link the agent supplies itself',
+      async () => propose(PROC, { sourceLink: { url: 'https://example.test/x', branch: 'main', repo: ANALYTICS } }),
+      'runs only from a file verified at a source',
+    ],
+  ])('posts no procedure card for %s', async (_name, act, why) => {
+    await act();
+    await refused(why);
+  });
+
+  it.each([
+    ['a view', 'create_view obj=DEV_DB.CONFIG.V role=ENG_R'],
+    ['a merge', 'merge obj=DEV_DB.CONFIG.HOLDS actions=INSERT role=ENG_R'],
+    [
+      'a table under a role the verified source does not list',
+      'create_table obj=DEV_DB.CONFIG.HOLDS ine role=SECURITYADMIN',
+    ],
+    ['a table not written IF NOT EXISTS', 'create_table obj=DEV_DB.CONFIG.HOLDS role=ENG_R'],
+  ])('widens nothing else in a verified file: %s in its schema is still refused', async (_name, line) => {
+    await proposeFrom(line);
+    await refused('outside the schemas this target lists');
+  });
+
+  it('posts no procedure card for a target with no verified sources', async () => {
+    writeTargets({ allowedRoles: ['ENG_R'], schemas: ['DEV_DB.CONFIG'], repo: ANALYTICS });
+    await proposeFrom(PROC, undefined);
+    await refused('runs only from a file verified at a source');
+  });
+
+  it.each([
+    ['the merged file changed', () => (merged = 'something else')],
+    ['the commit left main', () => (onBranch = null)],
+  ])('runs nothing on Run it when %s since the card', async (_name, change) => {
+    await proposeFrom(PROC);
+    const card = await onlyCard();
+    change();
+    await resolveChoice(card, 'run', ALICE);
+    await runsSettled();
+    expect(sent).toEqual([]);
+    expect(posts().at(-1)).toContain("Nothing ran: the file's source no longer checks out");
+  });
+
+  it('runs a card from a target without verified sources on Run it without fetching its source again', async () => {
+    writeTargets({ schemas: ['DEV_DB.APP'], repo: ANALYTICS });
+    const sql = `create_view obj=DEV_DB.APP.V replaces ${'x'.repeat(2600)}`;
+    await proposeFrom(sql, undefined);
+    const card = await onlyCard();
+    fetchFails = true;
+    await resolveChoice(card, 'run', ALICE);
+    await runsSettled();
+    expect(sent).toEqual([sql]);
+  });
+
+  it('runs nothing on Run it, and says so, when the source cannot be fetched again', async () => {
+    await proposeFrom(PROC);
+    const card = await onlyCard();
+    fetchFails = true;
+    await resolveChoice(card, 'run', ALICE);
+    await runsSettled();
+    expect(sent).toEqual([]);
+    expect(posts().at(-1)).toContain("Nothing ran: the host couldn't check the file's source again");
+  });
+
+  it.each([
+    ['a long query', `select ${'x'.repeat(2600)}`],
+    ['a long table it does not admit', `create_table obj=DEV_DB.APP.T role=SECURITYADMIN ${'x'.repeat(2600)}`],
+  ])(
+    'lets its link stand in only for what it admits: %s beside a procedure still needs showing in full',
+    async (_n, line) => {
+      await proposeFrom(`${PROC}\n${line}`);
+      await refused('too long to show in full on one card; split the file');
+    },
+  );
+
+  it('keeps the summary of a statement it shows in full while a procedure is shown by reference', async () => {
+    await proposeFrom(
+      `${PROC} ${'x'.repeat(2400)}\nmerge obj=DEV_DB.APP.T actions=DELETE sources=DEV_DB.APP.U role=ENG_R`,
+    );
+    const question = (await onlyCard()).question;
+    expect(question).toContain('CREATE PROCEDURE DEV_DB.CONFIG.SP_HOLD (OR REPLACE) · EXECUTE AS OWNER · sha256');
+    expect(question).toContain('• MERGE into `DEV_DB.APP.T`: DELETE; reads `DEV_DB.APP.U`');
+  });
+
+  it('runs the procedure on Run it while its source still checks out', async () => {
+    await proposeFrom(PROC);
+    await resolveChoice(await onlyCard(), 'run', ALICE);
+    await runsSettled();
+    expect(sent).toEqual([PROC]);
+  });
+
+  it.each([
+    ['a procedure with no EXECUTE AS', 'create_procedure obj=DEV_DB.CONFIG.SP_HOLD role=ENG_R'],
+    ['an EXECUTE AS the host does not know', 'create_procedure obj=DEV_DB.CONFIG.SP_HOLD as=DEFINER role=ENG_R'],
+  ])('refuses classifier output with %s', async (_name, line) => {
+    await proposeFrom(line);
+    await refused("returned output the host can't read");
+  });
+
+  it.each([
+    ['a system role', { ...VERIFIED, roles: ['SYSADMIN'] }],
+    ['a role the target does not run as', { ...VERIFIED, roles: ['OTHER_R'] }],
+    ["the target's own repository", { ...VERIFIED, repo: 'acme/warehouse' }],
+    ["the target's own repository spelled in another case", { ...VERIFIED, repo: 'Acme/Warehouse' }],
+    ['a branch other than develop or main', { ...VERIFIED, branches: ['release'] }],
+    ['no schemas', { ...VERIFIED, schemas: [] }],
+    ['a field it does not know', { ...VERIFIED, mode: 'any' }],
+  ])('refuses a target whose verified source names %s', async (_name, source) => {
+    writeTargets({
+      allowedRoles: ['SECURITYADMIN', 'SYSADMIN', 'ENG_R'],
+      schemas: ['DEV_DB.APP'],
+      repo: 'acme/warehouse',
+      verifiedSources: [source],
+    });
+    await propose('select');
+    await refused('target acme-snowflake: verifiedSources is invalid');
   });
 });
 

@@ -448,10 +448,14 @@ export function buildSessionServicesSnapshotFrom(
   }
 
   // Scope suffix is the connection passed to `snow -c <name>`.
-  const snowflakeLanes = targetsFor(agentGroupId, 'snowflake').map((t) => ({
-    target: t.id,
-    roles: snowflakeRunRoles(t),
-  }));
+  const snowflakeTargets = targetsFor(agentGroupId, 'snowflake');
+  const snowflakeLanes = snowflakeTargets.map((t) => ({ target: t.id, roles: snowflakeRunRoles(t) }));
+  const verifiedLanes = snowflakeTargets.flatMap((t) =>
+    t.verifiedSources.map(
+      (v) =>
+        `target \`${t.id}\` also creates procedures and tables in ${v.schemas.join(', ')} as ${v.roles.join('/')}, only from a file merged on ${v.branches.join(' or ')} of ${v.repo} and proposed with source { repo: "${v.repo}", commit, path }`,
+    ),
+  );
   if (declared(['snowflake']) || snowflakeLanes.length > 0) {
     const all = declared(['snowflake']) ? hostCredentialScopes('snowflake', os.homedir()) : [];
     const effective = scopeIntersect('snowflake', all);
@@ -467,7 +471,11 @@ export function buildSessionServicesSnapshotFrom(
           ? `snow sql -q "SELECT ..." -c <connection>. Valid connections in this session: ${effective.join(', ')}.`
           : 'no matching connections found in connections.toml',
       ...(snowflakeLanes.length > 0
-        ? { useFor: snowflakeLaneUse(snowflakeLanes), approvedRun: snowflakeLanes, retainUnderBudget: true }
+        ? {
+            useFor: snowflakeLaneUse(snowflakeLanes) + (verifiedLanes.length ? ` ${verifiedLanes.join('; ')}.` : ''),
+            approvedRun: snowflakeLanes,
+            retainUnderBudget: true,
+          }
         : {}),
     });
   }

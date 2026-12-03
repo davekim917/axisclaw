@@ -568,6 +568,76 @@ class DataStatements(Tiered):
         self.assertNotIn("collapsed", f)
 
 
+class Procedures(Tiered):
+    HEAD = "USE SCHEMA ACME_DEV.APP;\n"
+
+    def proc(self, header, body="return 1;", after=";"):
+        return f"{self.HEAD}{header} AS\n$$\n{body}\n$$\n{after}\n"
+
+    def one(self, sql):
+        facts = [f for f in run(sql) if f["kind"] != "context"]
+        self.assertEqual(len(facts), 1)
+        return facts[0]
+
+    def test_reads_the_header_and_leaves_the_body_whole(self):
+        body = "var s = `SELECT 1 FROM ${T} WHERE A = 'x;y'`; -- not a comment to SQL\nreturn s;"
+        sql = self.proc("-- why\nCREATE OR REPLACE PROCEDURE P_HOLD(A VARCHAR, N NUMBER(38, 0))\nRETURNS VARIANT"
+                        "\nLANGUAGE JAVASCRIPT\nEXECUTE AS OWNER", body)
+        f = self.one(sql)
+        self.assertFalse(f.get("deny"))
+        self.assertEqual((f["kind"], f["object"], f["replaces"], f["execute_as"]),
+                         ("create_procedure", "ACME_DEV.APP.P_HOLD", True, "OWNER"))
+        self.assertIn(body, f["text"])
+
+    def test_takes_each_listed_clause(self):
+        for header, runs_as in [
+            ("CREATE PROCEDURE IF NOT EXISTS ACME_DEV.APP.P() RETURNS VARCHAR LANGUAGE SQL EXECUTE AS CALLER", "CALLER"),
+            ("CREATE PROCEDURE P(A TIMESTAMP_TZ) RETURNS NUMBER(38, 0) NOT NULL EXECUTE AS RESTRICTED CALLER "
+             "LANGUAGE JAVASCRIPT COMMENT = 'holds'", "RESTRICTED CALLER"),
+        ]:
+            with self.subTest(header=header):
+                f = self.one(self.proc(header))
+                self.assertFalse(f.get("deny"))
+                self.assertEqual((f["replaces"], f["execute_as"]), (False, runs_as))
+
+    def test_reports_whether_a_table_is_created_only_if_missing(self):
+        for sql, want in [
+            ("CREATE TABLE IF NOT EXISTS ACME_DEV.APP.T (A INT);\n", True),
+            ("CREATE TABLE ACME_DEV.APP.T (A INT);\n", False),
+        ]:
+            with self.subTest(sql=sql):
+                f = self.one(sql)
+                self.assertEqual((f["kind"], f["if_not_exists"]), ("create_table", want))
+
+    def test_refuses_what_the_header_does_not_list(self):
+        js = "RETURNS VARIANT LANGUAGE JAVASCRIPT EXECUTE AS OWNER"
+        for sql, why in [
+            (self.proc("CREATE PROCEDURE P() RETURNS VARIANT LANGUAGE JAVASCRIPT"), "must state its LANGUAGE and EXECUTE AS"),
+            (self.proc("CREATE PROCEDURE P() RETURNS VARIANT EXECUTE AS CALLER"), "must state its LANGUAGE and EXECUTE AS"),
+            (self.proc("CREATE PROCEDURE P() RETURNS VARIANT LANGUAGE PYTHON RUNTIME_VERSION = '3.11' "
+                       "PACKAGES = ('snowflake-snowpark-python') HANDLER = 'run' EXECUTE AS OWNER"), "is a PYTHON procedure"),
+            (self.proc(f"CREATE PROCEDURE P() {js} EXTERNAL_ACCESS_INTEGRATIONS = (I)"), "'EXTERNAL_ACCESS_INTEGRATIONS'"),
+            (self.proc(f"CREATE PROCEDURE P() {js} EXECUTE AS CALLER"), "sets EXECUTE AS twice"),
+            (self.proc("CREATE PROCEDURE P() RETURNS TABLE (A VARCHAR) LANGUAGE SQL EXECUTE AS OWNER"), "returns a table"),
+            (self.proc(f"CREATE PROCEDURE P(A VARCHAR DEFAULT 'x') {js}"), "a name and a type, nothing else"),
+            (self.proc(f"CREATE PROCEDURE P() {js}", after="COMMENT = 'late';"), "more after a procedure's $$ body"),
+            (f"{self.HEAD}CREATE PROCEDURE P() {js} AS 'return 1';\n", "without one $$ body"),
+            (f"CREATE PROCEDURE P() {js} AS $$ return 1; $$;\n", "without its database and schema"),
+        ]:
+            with self.subTest(why=why):
+                self.assertIn(why, self.one(sql).get("deny") or "")
+
+    def test_a_body_gets_the_whole_file_scans(self):
+        js = "CREATE PROCEDURE P() RETURNS VARIANT LANGUAGE JAVASCRIPT EXECUTE AS OWNER"
+        for body, why in [
+            ("snowflake.execute({sqlText: 'GRANT ROLE ACCOUNTADMIN TO USER X'});", "names ACCOUNTADMIN or ORGADMIN"),
+            ("snowflake.execute({sqlText: 'ALTER USER APPROVED_RUN_ACME SET DISABLED = FALSE'});", "lane's own objects"),
+            ("return 'caf\xe9';", "non-ASCII or control character"),
+        ]:
+            with self.subTest(why=why):
+                self.assertIn(why, self.one(self.proc(js, body)).get("deny") or "")
+
+
 class Roles(Tiered):
     def test_every_step_names_its_role(self):
         facts = run("SHOW ROLES;\nUSE ROLE SECURITYADMIN;\nUSE SCHEMA ACME_DEV.S;\nUSE WAREHOUSE WH;\nCREATE ROLE R;\n")

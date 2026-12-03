@@ -3,7 +3,8 @@
 
 Deny by default. A statement reaches a named approver's card only when it fully
 parses as one of a small set of shapes (USE, SHOW, a few CREATEs with listed
-properties, and grants/revokes of listed privileges on listed object types),
+properties, grants/revokes of listed privileges on listed object types, and a
+procedure's header, whose $$ body the host shows only by a verified source link),
 with every name extracted by the parser. Anything else is refused. System roles
 are untouchable, as grantee and as granted role, except rolling a role this
 file created up to SYSADMIN when nothing else in the file grants into it.
@@ -600,6 +601,11 @@ BODY_TOKEN = re.compile(r"""
   | (?P<num>[0-9]+(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?)
   | (?P<sym>[.,()=;*:+\-<>!|%/])
 """, re.X)
+# A procedure is accepted only as header clauses this lane reads and one $$ body it never parses. LANGUAGE is listed
+# because the others take IMPORTS, PACKAGES, HANDLER, EXTERNAL_ACCESS_INTEGRATIONS or SECRETS, which can reach outside
+# the account; EXECUTE AS must be written, since an omitted one means OWNER.
+PROC_START = re.compile(r"^\s*(?:--[^\n]*\n\s*)*CREATE\s+(?:OR\s+REPLACE\s+)?PROCEDURE\b", re.I)
+PROC_LANGUAGES = {"JAVASCRIPT", "SQL"}
 DATA_START = re.compile(
     r"^\s*(?:--[^\n]*\n\s*)*(?:CREATE\s+(?:OR\s+REPLACE\s+)?(?:TABLE|VIEW|DYNAMIC\s+TABLE)|MERGE|SELECT|WITH)\b", re.I)
 # Statements, session changes and data movement a body may not hold, whatever else it does.
@@ -1019,13 +1025,13 @@ def data_shape(stmt: str, ctx: Ctx) -> dict:
         if p.eat("TABLE"):
             if replaces:
                 raise Refuse("is CREATE OR REPLACE TABLE, which drops the table and its data")
-            p.eat("IF", "NOT", "EXISTS")
+            if_not_exists = p.eat("IF", "NOT", "EXISTS")
             obj = qualify(p.name(3), ctx, 3)
             if p.peek() != ("sym", "("):
                 raise Refuse("creates a table some way other than from a column list (CLONE, LIKE, AS SELECT, USING TEMPLATE)")
             if any(t[:2] == ("id", "SELECT") for t in toks[p.i:]):
                 raise Refuse("creates a table that reads data while it is made")
-            rec = {"kind": "create_table", "object": obj}
+            rec = {"kind": "create_table", "object": obj, "if_not_exists": if_not_exists}
             writes = False
         else:
             kind = "create_dynamic_table" if p.eat("DYNAMIC", "TABLE") else "create_view" if p.eat("VIEW") else None
@@ -1067,7 +1073,80 @@ def data_shape(stmt: str, ctx: Ctx) -> dict:
     return rec
 
 
+def procedure_shape(stmt: str, ctx: Ctx) -> dict:
+    """CREATE [OR REPLACE] PROCEDURE [IF NOT EXISTS] db.schema.name(arg TYPE, …) RETURNS TYPE [[NOT] NULL]
+    LANGUAGE JAVASCRIPT|SQL EXECUTE AS OWNER|CALLER|RESTRICTED CALLER [COMMENT = '…'] AS $$ body $$;
+    The body is opaque here: the approver reads it at the verified source the host requires for this kind."""
+    refuse_unplain(stmt)
+    start = stmt.find("$$")
+    end = stmt.find("$$", start + 2) if start >= 0 else -1
+    if start < 0 or end < 0:
+        raise Refuse("creates a procedure without one $$ body")
+    p = P(tokenize(stmt[:start] + ";"))
+    p.need("CREATE")
+    replaces = p.eat("OR", "REPLACE")
+    p.need("PROCEDURE")
+    p.eat("IF", "NOT", "EXISTS")
+    obj = qualify(p.name(3), ctx, 3)
+    if "?" in obj:
+        raise Refuse("names a procedure without its database and schema, and no USE sets them")
+    if not p.sym("("):
+        raise Refuse("a procedure needs its argument list")
+    while not p.sym(")"):
+        p.word()
+        argument_type(p)
+        if not p.sym(",") and p.peek() != ("sym", ")"):
+            raise Refuse("a procedure argument is a name and a type, nothing else")
+    p.need("RETURNS")
+    if p.at("TABLE"):
+        raise Refuse("returns a table, which this lane doesn't accept for a procedure")
+    argument_type(p)
+    if not p.eat("NOT", "NULL"):
+        p.eat("NULL")
+    clauses: dict[str, str] = {}
+    while not p.at("AS"):
+        if p.eat("LANGUAGE"):
+            clause, value = "LANGUAGE", p.word()
+            if value not in PROC_LANGUAGES:
+                raise Refuse(f"is a {value} procedure; this lane accepts only {' and '.join(sorted(PROC_LANGUAGES))}")
+        elif p.eat("EXECUTE", "AS"):
+            clause = "EXECUTE AS"
+            value = "RESTRICTED CALLER" if p.eat("RESTRICTED", "CALLER") else p.word()
+            if value not in ("OWNER", "CALLER", "RESTRICTED CALLER"):
+                raise Refuse("EXECUTE AS must be OWNER, CALLER or RESTRICTED CALLER")
+        elif p.eat("COMMENT"):
+            clause, value = "COMMENT", ""
+            if not p.sym("=") or p.peek()[0] != "str":
+                raise Refuse("a procedure COMMENT takes = '…'")
+            p.i += 1
+        else:
+            raise Refuse(f"has {p.peek()[1]!r} in a procedure's header, which this lane doesn't accept")
+        if clause in clauses:
+            raise Refuse(f"sets {clause} twice")
+        clauses[clause] = value
+    p.need("AS")
+    p.done()
+    if "LANGUAGE" not in clauses or "EXECUTE AS" not in clauses:
+        raise Refuse("a procedure must state its LANGUAGE and EXECUTE AS (left out, EXECUTE AS means OWNER)")
+    if tokenize(stmt[end + 2:]):
+        raise Refuse("has more after a procedure's $$ body")
+    return {"kind": "create_procedure", "object": obj, "replaces": replaces, "execute_as": clauses["EXECUTE AS"]}
+
+
+def argument_type(p: P) -> None:
+    """One plain type name, optionally sized: VARCHAR, NUMBER(38, 0), TIMESTAMP_TZ."""
+    p.word()
+    if p.sym("("):
+        while not p.sym(")"):
+            if p.peek()[0] == "num":
+                p.i += 1
+            elif not p.sym(","):
+                raise Refuse("a type has an unexpected size")
+
+
 def shape(stmt: str, ctx: Ctx) -> dict:
+    if PROC_START.match(stmt):
+        return procedure_shape(stmt, ctx)
     if DATA_START.match(stmt):
         return data_shape(stmt, ctx)
     p = P(tokenize(stmt))

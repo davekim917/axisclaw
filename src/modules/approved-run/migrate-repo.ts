@@ -1,13 +1,13 @@
 /**
  * A host-private, blobless mirror of a migration target's repository under `data/approved-run/repos/`. Agents can't
  * write to it, so its refs and config can't be planted, and git runs there with hooks off. Every read names a full
- * commit, and a commit counts only once it is an ancestor of develop or main as just fetched.
+ * commit, and a commit counts only once it is an ancestor of one of the reader's branches as just fetched.
  */
 import { execFile } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 
-import { APPROVED_RUN_DIR } from './targets.js';
+import { APPROVED_RUN_DIR, type SourceBranch } from './targets.js';
 
 const GIT_TIMEOUT_MS = 120_000;
 const MAX_BLOB_BYTES = 8 * 1024 * 1024;
@@ -15,10 +15,10 @@ const NO_ATTRIBUTES = '* -export-subst -export-ignore -ident -text -eol -filter 
 const fetches = new Map<string, Promise<unknown>>();
 
 export interface RepoReader {
-  /** Fetches develop and main from the remote. */
+  /** Fetches the reader's branches (develop and main unless it was given others) from the remote. */
   refresh(): Promise<void>;
-  /** The first of develop and main the commit is on, as last fetched; null when it is on neither. */
-  branchOf(commit: string): Promise<'develop' | 'main' | null>;
+  /** The first of the reader's branches the commit is on, as last fetched; null when it is on none. */
+  branchOf(commit: string): Promise<SourceBranch | null>;
   /** The file's bytes at that commit, or null when the commit has no such file. */
   blob(commit: string, file: string): Promise<Buffer | null>;
   /** The git blob id of the file at that commit, or null when there is none. */
@@ -62,6 +62,7 @@ export function repoReader(
   repo: string,
   url = `https://github.com/${repo}.git`,
   root = path.join(APPROVED_RUN_DIR, 'repos'),
+  branches: readonly SourceBranch[] = ['develop', 'main'],
 ): RepoReader {
   const dir = path.join(root, `${repo.replace('/', '--')}.git`);
   const ready = async (): Promise<void> => {
@@ -84,8 +85,7 @@ export function repoReader(
       '--prune',
       '--filter=blob:none',
       'origin',
-      '+refs/heads/develop:refs/heads/develop',
-      '+refs/heads/main:refs/heads/main',
+      ...branches.map((b) => `+refs/heads/${b}:refs/heads/${b}`),
     ]);
   };
   return {
@@ -102,7 +102,7 @@ export function repoReader(
       await next;
     },
     async branchOf(commit) {
-      for (const branch of ['develop', 'main'] as const) {
+      for (const branch of branches) {
         try {
           await git(dir, ['merge-base', '--is-ancestor', commit, `refs/heads/${branch}`]);
           return branch;

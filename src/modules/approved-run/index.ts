@@ -184,7 +184,28 @@ async function precheck(content: Record<string, unknown>, session: Session): Pro
     report(content, session, 'the stored file no longer matches the sha256 the card showed');
     return false;
   }
-  const classification = await classify(target, sql);
+  let source = (content.sourceLink as SourceLink | null | undefined) ?? null;
+  if (hostReplays.has(content) && target.verifiedSources.length > 0) {
+    let link: Awaited<ReturnType<typeof verifySource>>;
+    try {
+      link = await verifySource(target, content.source, sql);
+      // eslint-disable-next-line no-catch-all/no-catch-all -- an unreachable repository refuses the run, reported to the thread
+    } catch (err) {
+      report(
+        content,
+        session,
+        `the host couldn't check the file's source again (${err instanceof Error ? err.message.slice(0, 200) : 'error'}). Propose it again.`,
+      );
+      return false;
+    }
+    if (link && 'error' in link) {
+      report(content, session, `the file's source no longer checks out: ${link.error}`);
+      return false;
+    }
+    source = link;
+    content.sourceLink = link;
+  }
+  const classification = await classify(target, sql, source);
   if ('error' in classification) {
     report(content, session, classification.error);
     return false;
@@ -348,7 +369,7 @@ async function requestHold(content: Record<string, unknown>, session: Session): 
         ? { request: content.request }
         : target.kind === 'repo-migrate'
           ? { migration: content.migration }
-          : { sql: content.sql }),
+          : { sql: content.sql, source: content.source ?? null }),
       sha256: fileSha,
       targetSha: content.targetSha,
       reason: content.reason,

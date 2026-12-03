@@ -40,7 +40,23 @@ interface TargetBase extends Common {
   schemas: string[];
   /** `owner/name` on GitHub where proposed files are merged; a file whose card links its source needs it. */
   repo: string | null;
+  /** Further repositories a file may be verified against, each widening only what a file verified there may do. */
+  verifiedSources: VerifiedSource[];
 }
+
+/**
+ * A repository whose merged files may create tables and procedures in `schemas` as one of `roles`, which no other file
+ * may do there. A file counts as from it only when the host finds its exact bytes at a commit on one of `branches`.
+ */
+export interface VerifiedSource {
+  repo: string;
+  branches: SourceBranch[];
+  roles: string[];
+  schemas: string[];
+}
+
+export type SourceBranch = 'develop' | 'main';
+const SOURCE_BRANCHES: readonly SourceBranch[] = ['develop', 'main'];
 
 export interface ExecuteConfig {
   /** Account identifier in the URL: `https://<account>.snowflakecomputing.com`. */
@@ -135,6 +151,15 @@ const POSTGRES_ID_RE = /^dpg-[a-z0-9]{16,32}(-a)?$/;
 const DATABASE_RE = /^[a-z][a-z0-9-]{0,31}$/;
 const SCHEMA_RE = /^[A-Z_][A-Z0-9_$]{0,254}\.[A-Z_][A-Z0-9_$]{0,254}$/;
 const REPO_RE = /^[A-Za-z0-9][A-Za-z0-9-]{0,38}\/[A-Za-z0-9._-]{1,100}$/;
+/** Owner's-rights code created as one of these would run with account-wide power for anyone granted USAGE. */
+const SYSTEM_ROLES: ReadonlySet<string> = new Set([
+  'ACCOUNTADMIN',
+  'ORGADMIN',
+  'SECURITYADMIN',
+  'USERADMIN',
+  'SYSADMIN',
+  'PUBLIC',
+]);
 export const ENV_KEY_RE = /^[A-Za-z_][A-Za-z0-9_]{0,127}$/;
 
 function parseExecute(raw: unknown): ExecuteConfig | null {
@@ -305,6 +330,11 @@ function parseTarget(raw: unknown): ApprovedRunTarget | { error: string } {
   const schemas = t.schemas === undefined ? [] : stringList(t.schemas, SCHEMA_RE);
   if (!schemas) return at('schemas');
   if (t.repo !== undefined && (typeof t.repo !== 'string' || !REPO_RE.test(t.repo))) return at('repo');
+  const verifiedSources =
+    t.verifiedSources === undefined
+      ? []
+      : parseVerifiedSources(t.verifiedSources, t.repo, [...allowedRoles, t.defaultRole]);
+  if (!verifiedSources) return at('verifiedSources');
   const base: TargetBase = {
     ...common,
     kind: 'snowflake',
@@ -313,10 +343,34 @@ function parseTarget(raw: unknown): ApprovedRunTarget | { error: string } {
     classifier: { path: c.path, sha256: c.sha256, snowRoot: c.snowRoot },
     schemas,
     repo: typeof t.repo === 'string' ? t.repo : null,
+    verifiedSources,
   };
   if (t.mode !== 'execute') return at('mode');
   const execute = parseExecute(t.execute);
   return execute ? { ...base, mode: 'execute', execute } : at('execute');
+}
+
+/** GitHub resolves `owner/name` without regard to case, so two spellings can name one repository. */
+export function sameRepo(a: unknown, b: unknown): boolean {
+  return typeof a === 'string' && typeof b === 'string' && a.toLowerCase() === b.toLowerCase();
+}
+
+function parseVerifiedSources(raw: unknown, repo: unknown, runRoles: string[]): VerifiedSource[] | null {
+  if (!Array.isArray(raw) || raw.length === 0) return null;
+  const out: VerifiedSource[] = [];
+  for (const entry of raw) {
+    const v = entry as Record<string, unknown> | null;
+    if (!v || typeof v !== 'object' || Object.keys(v).sort().join(',') !== 'branches,repo,roles,schemas') return null;
+    if (typeof v.repo !== 'string' || !REPO_RE.test(v.repo) || sameRepo(v.repo, repo)) return null;
+    if (out.some((o) => sameRepo(o.repo, v.repo))) return null;
+    const branches = stringList(v.branches, /^(develop|main)$/) as SourceBranch[] | null;
+    const roles = stringList(v.roles, ROLE_RE);
+    const schemas = stringList(v.schemas, SCHEMA_RE);
+    if (!branches || !roles || !schemas) return null;
+    if (roles.some((r) => SYSTEM_ROLES.has(r) || !runRoles.includes(r))) return null;
+    out.push({ repo: v.repo, branches: SOURCE_BRANCHES.filter((b) => branches.includes(b)), roles, schemas });
+  }
+  return out;
 }
 
 function readEntries(targetsPath: string): unknown[] | { error: string } {

@@ -1098,7 +1098,7 @@ describe('buildSessionServicesSnapshot', () => {
         expect((await snowflake())?.summary).not.toContain('propose_run');
 
         fs.mkdirSync(`${dirs.DATA_DIR}/approved-run`, { recursive: true });
-        const write = (agentGroups: string[], allowedRoles: string[]) =>
+        const write = (agentGroups: string[], allowedRoles: string[], extra: Record<string, unknown> = {}) =>
           fs.writeFileSync(
             `${dirs.DATA_DIR}/approved-run/targets.json`,
             JSON.stringify({
@@ -1123,6 +1123,7 @@ describe('buildSessionServicesSnapshot', () => {
                     onecliAgent: 'approved-run-example',
                     warehouse: null,
                   },
+                  ...extra,
                 },
               ],
             }),
@@ -1147,6 +1148,16 @@ describe('buildSessionServicesSnapshot', () => {
         expect(listed?.useFor).toContain('Running as one of the listed roles is the normal case');
         expect(listed?.useFor).toContain('Never name ACCOUNTADMIN or ORGADMIN anywhere in the file');
         expect(listed?.useFor).toContain('SECURITYADMIN holds MANAGE GRANTS');
+        expect(listed?.useFor).not.toContain('procedures');
+
+        write([ag.id], ['SECURITYADMIN', 'ENG_R'], {
+          verifiedSources: [
+            { repo: 'initech/analytics', branches: ['main'], roles: ['ENG_R'], schemas: ['DEV_DB.CONFIG'] },
+          ],
+        });
+        expect((await snowflake())?.useFor).toContain(
+          'target `initech-snowflake` also creates procedures and tables in DEV_DB.CONFIG as ENG_R, only from a file merged on main of initech/analytics and proposed with source { repo: "initech/analytics", commit, path }.',
+        );
 
         const longRoles = Array.from({ length: 6 }, (_, i) => `EXAMPLE_RELEASE_OWNER_ROLE_${i}`);
         write([ag.id], longRoles);

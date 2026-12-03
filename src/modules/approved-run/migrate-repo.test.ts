@@ -79,6 +79,35 @@ describe('repoReader', () => {
     expect(fs.readFileSync(path.join(into, file))).toEqual(await reader.blob(withAttributes, file));
   });
 
+  it('fetches only the branches it is given, so a repository without develop is read from main', async () => {
+    const mainOnly = path.join(ROOT, 'main-only');
+    fs.mkdirSync(mainOnly);
+    const run = (...args: string[]) =>
+      execFileSync('git', ['-C', mainOnly, '-c', 'user.name=t', '-c', 'user.email=t@example.invalid', ...args], {
+        env: { PATH: process.env.PATH, HOME: ROOT, GIT_CONFIG_NOSYSTEM: '1' },
+        encoding: 'utf8',
+      }).trim();
+    run('init', '-q', '-b', 'main');
+    fs.writeFileSync(path.join(mainOnly, 'holds.sql'), 'SELECT 1;');
+    run('add', 'holds.sql');
+    run('commit', '-q', '-m', 'holds');
+    const head = run('rev-parse', 'HEAD');
+    const url = `file://${mainOnly}`;
+    await expect(repoReader('acme/main-only', url, path.join(ROOT, 'mirror')).refresh()).rejects.toThrow(
+      /git fetch failed/,
+    );
+    const mainReader = repoReader('acme/main-only', url, path.join(ROOT, 'mirror'), ['main']);
+    await mainReader.refresh();
+    expect(await mainReader.branchOf(head)).toBe('main');
+  });
+
+  it('never counts a branch it was not given, though another reader of the same mirror fetched it', async () => {
+    const mainOnly = repoReader('acme/widgets', `file://${REMOTE}`, path.join(ROOT, 'mirror'), ['main']);
+    await mainOnly.refresh();
+    expect(await mainOnly.branchOf(onMain)).toBe('main');
+    expect(await mainOnly.branchOf(onDevelop)).toBeNull();
+  });
+
   it('runs the next fetch after a failed one instead of waiting on it forever', async () => {
     const broken = repoReader('acme/missing', `file://${path.join(ROOT, 'no-such-remote')}`, path.join(ROOT, 'mirror'));
     const first = broken.refresh();
