@@ -11,6 +11,7 @@ import { closeDb, getRawDb, initMigratedTestDb } from '../db/index.js';
 import { createPendingApproval } from '../db/sessions.js';
 import type { ChannelSetup } from './adapter.js';
 import { createChatSdkBridge, handleForwardedEvent, RecoveryIngressGate } from './chat-sdk-bridge.js';
+import { hostRelayBlocks, isSlackHostRelay } from './slack-host-relay.js';
 
 function message(options: {
   id: string;
@@ -368,6 +369,46 @@ describe('Chat SDK bridge missed-message recovery', () => {
     });
 
     expect(inbound).toEqual([{ id: 'operator', isBot: false }]);
+  });
+
+  it("drops a recovered host post in a person's name, and keeps that person's own message", async () => {
+    const fetched = [
+      message({
+        id: 'host-copy',
+        timestamp: '2026-07-21T18:17:00Z',
+        text: '[relayed] go — Relay',
+        authorUserId: 'U-OPERATOR',
+        raw: { blocks: hostRelayBlocks('[relayed] go — Relay', 'n1') },
+      }),
+      message({ id: 'operator', timestamp: '2026-07-21T18:18:00Z', text: 'ship it', authorUserId: 'U-OPERATOR' }),
+    ];
+    const bridge = createChatSdkBridge({
+      adapter: {
+        name: 'stub',
+        initialize: async () => {},
+        channelIdFromThreadId: () => 'stub:C',
+        fetchMessages: vi.fn(async () => ({ messages: fetched })),
+      } as unknown as Adapter,
+      supportsThreads: true,
+      isHostPost: isSlackHostRelay,
+    });
+    const inbound: string[] = [];
+    await bridge.setup({
+      onInbound: async (_platformId, _threadId, msg) => {
+        inbound.push(msg.id);
+      },
+      onInboundEvent: async () => {},
+      onMetadata: () => {},
+      onAction: () => {},
+    } as ChannelSetup);
+
+    await bridge.recoverMissedMessages!({
+      since: '2026-07-21T18:16:00Z',
+      reason: 'event-loop-stall',
+      targets: [{ platformId: 'stub:C', threadId: 'stub:C:T', isDM: false }],
+    });
+
+    expect(inbound).toEqual(['operator']);
   });
 
   it('normalizes stale sibling sender names before recovered messages reach the router', async () => {

@@ -55,6 +55,69 @@ describe('slackUserApiFor', () => {
     expect(init.redirect).toBe('manual');
   });
 
+  it('sends blocks with the text and reads back the block ids Slack stored', async () => {
+    fetchMock.mockResolvedValue(
+      json({ ok: true, ts: '1790000000.000100', message: { blocks: [{ type: 'section', block_id: 'kept-0' }] } }),
+    );
+    const api = await slackUserApiFor('ag-example');
+    const blocks = [{ type: 'section', block_id: 'kept-0', text: { type: 'mrkdwn', text: TEXT } }];
+
+    expect(await api.postMessage('C0EXAMPLE9', TEXT, '1790000000.000001', blocks)).toEqual({
+      ok: true,
+      ts: '1790000000.000100',
+      blockIds: ['kept-0'],
+    });
+    expect(JSON.parse(call(0)[1].body as string)).toEqual({
+      channel: 'C0EXAMPLE9',
+      text: TEXT,
+      thread_ts: '1790000000.000001',
+      blocks,
+    });
+  });
+
+  it('deletes a message by channel and ts', async () => {
+    fetchMock.mockResolvedValue(json({ ok: true, ts: '1790000000.000100' }));
+    const api = await slackUserApiFor('ag-example');
+    expect(await api.deleteMessage('C0EXAMPLE9', '1790000000.000100')).toEqual({ ok: true, ts: '1790000000.000100' });
+    expect(call(0)[0]).toBe('https://slack.com/api/chat.delete');
+    expect(JSON.parse(call(0)[1].body as string)).toEqual({ channel: 'C0EXAMPLE9', ts: '1790000000.000100' });
+  });
+
+  it("reads one message's block ids by its ts, a thread reply's included, and says when Slack returned no such message", async () => {
+    fetchMock.mockResolvedValueOnce(
+      json({
+        ok: true,
+        messages: [
+          { ts: '1790000000.000001', blocks: [{ type: 'rich_text', block_id: 'root-0' }] },
+          { ts: '1790000000.000100', blocks: [{ type: 'section', block_id: 'reply-0' }, { type: 'divider' }] },
+        ],
+      }),
+    );
+    fetchMock.mockResolvedValueOnce(json({ ok: true, messages: [{ ts: '1790000000.000001' }] }));
+    fetchMock.mockResolvedValueOnce(json({ ok: false, error: 'missing_scope' }));
+    const api = await slackUserApiFor('ag-example');
+
+    expect(await api.messageBlockIds('C0EXAMPLE9', '1790000000.000100')).toEqual({
+      ok: true,
+      ts: '1790000000.000100',
+      blockIds: ['reply-0'],
+    });
+    expect(call(0)[0]).toBe('https://slack.com/api/conversations.replies');
+    expect(Object.fromEntries(new URLSearchParams(call(0)[1].body as string))).toEqual({
+      channel: 'C0EXAMPLE9',
+      ts: '1790000000.000100',
+      oldest: '1790000000.000100',
+      latest: '1790000000.000100',
+      inclusive: 'true',
+      limit: '10',
+    });
+    expect(await api.messageBlockIds('C0EXAMPLE9', '1790000000.000100')).toEqual({
+      ok: false,
+      error: 'message_not_found',
+    });
+    expect(await api.messageBlockIds('C0EXAMPLE9', '1790000000.000100')).toEqual({ ok: false, error: 'missing_scope' });
+  });
+
   it('reads a 429 as rate limited, with how long Slack asked to wait', async () => {
     fetchMock.mockResolvedValue(
       new Response(JSON.stringify({ ok: false, error: 'ratelimited' }), {

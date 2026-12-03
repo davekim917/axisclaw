@@ -16,8 +16,10 @@ import { upsertUser } from '../permissions/db/users.js';
 import { upsertUserDm } from '../permissions/db/user-dms.js';
 import { __resetArchiveConnectionForTest, archiveMessage } from '../../message-archive.js';
 import { convertEmojiPlaceholders } from 'chat';
-import type { SlackUserApi } from '../../slack-user-api.js';
-import { _setSlackOwnerApiForTest } from './index.js';
+import type { SlackResult, SlackUserApi } from '../../slack-user-api.js';
+import './index.js';
+import { _setSlackOwnerApiForTest } from './owner-api.js';
+import { recordHostOwnerRelay } from '../../db/host-owner-relays.js';
 
 const mocks = vi.hoisted(() => ({ deliver: vi.fn(), failRecordingOnce: null as string | null }));
 const { TEST_DIR } = vi.hoisted(() => ({ TEST_DIR: uniqueTmpRoot('test-post-as-owner') }));
@@ -74,9 +76,18 @@ interface Sent {
   args: unknown[];
 }
 let sent: Sent[] = [];
+/** Reads before an edit, apart from `sent`: they change nothing in Slack. */
+let reads: unknown[][] = [];
+/** Null: the message read is the owner's own, with no host-relay mark. */
+let readAnswer: SlackResult | null = null;
 const fakeSlack: SlackUserApi = {
   postMessage: async (...args) => (sent.push({ call: 'postMessage', args }), { ok: true, ts: '1790000000.000100' }),
   updateMessage: async (...args) => (sent.push({ call: 'updateMessage', args }), { ok: true, ts: String(args[1]) }),
+  deleteMessage: async (...args) => (sent.push({ call: 'deleteMessage', args }), { ok: false, error: 'unused' }),
+  messageBlockIds: async (...args) => (
+    reads.push(args),
+    readAnswer ?? { ok: true, ts: String(args[1]), blockIds: ['Ab1'] }
+  ),
   uploadFile: async (...args) => (sent.push({ call: 'uploadFile', args }), { ok: true, fileId: 'F0EXAMPLE' }),
   authTest: async () => (sent.push({ call: 'authTest', args: [] }), { ok: false, error: 'unused' }),
   conversationInfo: async (...args) => (sent.push({ call: 'conversationInfo', args }), { ok: false, error: 'unused' }),
@@ -178,6 +189,8 @@ beforeEach(async () => {
   await initMigratedTestDb();
   __resetArchiveConnectionForTest();
   sent = [];
+  reads = [];
+  readAnswer = null;
   fakeApiFor.mockClear();
   _setSlackOwnerApiForTest(fakeApiFor);
   mocks.deliver.mockReset();
@@ -389,6 +402,92 @@ describe('a post with no send', () => {
     );
     await click('req-edit', 'slack-example-labs:owner');
     expect(sent).toEqual([{ call: 'updateMessage', args: ['C0EXAMPLE9', '1790000000.000222', TEXT] }]);
+    expect(reads).toEqual([['C0EXAMPLE9', '1790000000.000222']]);
+  });
+
+  it('an edit with a token that cannot read the conversation goes through as before: no relay can be there', async () => {
+    readAnswer = { ok: false, error: 'missing_scope' };
+    await request('sess-1', {
+      requestId: 'req-edit-writeonly',
+      op: 'update',
+      channel: 'C0EXAMPLE9',
+      ts: '1790000000.000222',
+      text: TEXT,
+    });
+    await click('req-edit-writeonly', 'slack-example-labs:owner');
+
+    expect(reads).toEqual([['C0EXAMPLE9', '1790000000.000222']]);
+    expect(sent).toEqual([{ call: 'updateMessage', args: ['C0EXAMPLE9', '1790000000.000222', TEXT] }]);
+    expect(result('sess-1', 'req-edit-writeonly')).toMatchObject({ status: 'delivered' });
+  });
+
+  it('an edit of a recorded relay is refused before any read, as in a channel made private since it was posted', async () => {
+    await recordHostOwnerRelay('approved-run-slack-owner-example-labs', 'C0EXAMPLE9', '1790000000.000222');
+    readAnswer = { ok: false, error: 'missing_scope' };
+    await request('sess-1', {
+      requestId: 'req-edit-recorded',
+      op: 'update',
+      channel: 'C0EXAMPLE9',
+      ts: '1790000000.000222',
+      text: TEXT,
+    });
+    await click('req-edit-recorded', 'slack-example-labs:owner');
+
+    expect(reads).toEqual([]);
+    expect(sent).toEqual([]);
+    expect(result('sess-1', 'req-edit-recorded')).toMatchObject({
+      status: 'failed',
+      error: expect.stringMatching(
+        /a relay the host posted, which is never edited in the owner name; nothing was sent/,
+      ),
+    });
+  });
+
+  it('an edit is refused when the relay record cannot be read', async () => {
+    await getDb().run('DROP TABLE host_owner_relays');
+    await request('sess-1', {
+      requestId: 'req-edit-norecord',
+      op: 'update',
+      channel: 'C0EXAMPLE9',
+      ts: '1790000000.000222',
+      text: TEXT,
+    });
+    await click('req-edit-norecord', 'slack-example-labs:owner');
+
+    expect(reads).toEqual([]);
+    expect(sent).toEqual([]);
+    expect(result('sess-1', 'req-edit-norecord')).toMatchObject({
+      status: 'failed',
+      error: expect.stringMatching(/relay record could not be read .*; nothing was sent/),
+    });
+  });
+
+  it.each([
+    [
+      'is a relay the host posted',
+      { ok: true, ts: '1790000000.000222', blockIds: ['nanoclaw-host-relay-n1-0'] },
+      /a relay the host posted, which is never edited in the owner name; nothing was sent/,
+    ],
+    [
+      'cannot be read',
+      { ok: false, error: 'message_not_found' },
+      /could not be read to rule out a host relay \(message_not_found\); nothing was sent/,
+    ],
+  ])('an edit of a message that %s is refused, and nothing is sent', async (_why, answer, why) => {
+    readAnswer = answer;
+    const requestId = answer.ok ? 'req-edit-relay' : 'req-edit-unread';
+    await request('sess-1', {
+      requestId,
+      op: 'update',
+      channel: 'C0EXAMPLE9',
+      ts: '1790000000.000222',
+      text: TEXT,
+    });
+    await click(requestId, 'slack-example-labs:owner');
+
+    expect(reads).toEqual([['C0EXAMPLE9', '1790000000.000222']]);
+    expect(sent).toEqual([]);
+    expect(result('sess-1', requestId)).toMatchObject({ status: 'failed', error: expect.stringMatching(why) });
   });
 
   it('an edit that names a thread is refused, so no card shows a thread the edit never checks', async () => {

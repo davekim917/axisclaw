@@ -23,10 +23,11 @@ import { scrubSecrets } from './secret-scrubber.js';
 import { sessionStillActive, unwakeableReason } from './container-runner.js';
 import { getChannelAdapterExact } from './channels/channel-registry.js';
 import { gateCommand } from './command-gate.js';
+import { postAsOwnerFromHost } from './modules/post-as-owner/host-post.js';
 
 export const MAX_STEER_TEXT = 4000;
 
-type EchoStatus = 'echoed' | 'echo_failed' | 'adapter_unavailable' | 'skipped_headless';
+type EchoStatus = 'echoed' | 'echoed_as_owner' | 'echo_failed' | 'adapter_unavailable' | 'skipped_headless';
 type SteerStatus = 202 | 400 | 403 | 404 | 409;
 export type SteerResult = { status: SteerStatus; body: Record<string, unknown> };
 
@@ -79,11 +80,34 @@ async function _steerNoticeAddress(session: Session): Promise<FlagNoticeAddress>
     : { channelType: null, platformId: null, threadId: session.thread_id };
 }
 
-/** The session's chat thread, signed with the relay label. A session with no chat thread is headless. */
+/**
+ * The session's chat thread, signed with the relay label. A session with no chat thread is headless. In a Slack thread
+ * whose workgroup can post as the owner, the copy goes up in the owner's name; anywhere else, or when that post fails,
+ * as the thread's bot.
+ */
 async function _echo(session: Session, text: string, by: string): Promise<EchoStatus> {
   if (!session.messaging_group_id || !session.thread_id) return 'skipped_headless';
   const mg = await getMessagingGroup(session.messaging_group_id);
   if (!mg) return 'adapter_unavailable';
+  const echoText = scrubSecrets(`[relayed] ${text} — ${by}`);
+  const owner = await postAsOwnerFromHost({
+    agentGroupId: session.agent_group_id,
+    channelType: mg.channel_type,
+    platformId: mg.platform_id,
+    threadId: session.thread_id,
+    text: echoText,
+  });
+  if (owner.outcome === 'posted') return 'echoed_as_owner';
+  if (owner.outcome === 'failed') {
+    log.warn('steer: owner echo failed; posting the bot copy', { sessionId: session.id, reason: owner.reason });
+  }
+  if (owner.outcome === 'unknown') {
+    // The owner copy, if it landed, is recognized on its way back in; a visible second copy is the lesser cost.
+    log.warn('steer: owner echo unanswered, so it may have posted; posting the bot copy too', {
+      sessionId: session.id,
+      reason: owner.reason,
+    });
+  }
   // The thread's own bot: a sibling instance of the same platform would post under the wrong identity.
   const adapter = getChannelAdapterExact(mg.instance ?? mg.channel_type);
   if (!adapter || typeof adapter.deliver !== 'function') return 'adapter_unavailable';
@@ -91,7 +115,7 @@ async function _echo(session: Session, text: string, by: string): Promise<EchoSt
     await adapter.deliver(mg.platform_id, session.thread_id, {
       kind: 'chat',
       // A split post whose later part fails would otherwise count as echoed.
-      content: { text: scrubSecrets(`[relayed] ${text} — ${by}`), requireCompleteDelivery: true },
+      content: { text: echoText, requireCompleteDelivery: true },
     });
     return 'echoed';
     // eslint-disable-next-line no-catch-all/no-catch-all -- the steer has already landed; any platform failure is reported as echo_failed

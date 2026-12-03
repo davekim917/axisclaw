@@ -15,7 +15,6 @@ import { reenterGuardedDeliveryAction, registerDeliveryAction } from '../../deli
 import { DENY, HOLD, defineGuardedAction, type GuardInput } from '../../guard/index.js';
 import { log } from '../../log.js';
 import { scrubSecrets } from '../../secret-scrubber.js';
-import { isReservedAgent } from '../../reserved-secrets.js';
 import { readOutboxFiles, withExistingMailboxSession } from '../../session-manager.js';
 import type { PendingApproval, Session } from '../../types.js';
 import {
@@ -27,7 +26,8 @@ import {
 import { NOBODY_WATCHING, cardBodyBudget, chatlessCardBudget, chatlessSender, taskBrief } from '../bash-gate/index.js';
 import { resolveUserChannelType } from '../permissions/user-dm.js';
 import { sessionIsOwnerSafe } from '../permissions/task-slack-subject.js';
-import { NO_ANSWER, slackUserApiFor, type SlackResult, type SlackUserApi } from '../../slack-user-api.js';
+import { NO_ANSWER, type SlackResult, type SlackUserApi } from '../../slack-user-api.js';
+import { ownerApiFor, ownerPostAgent } from './owner-api.js';
 
 const REQUEST_ACTION = 'request_post_as_owner';
 const POST_AS_OWNER_APPROVAL = 'post-as-owner';
@@ -41,22 +41,6 @@ const OPS = ['post', 'update', 'upload'] as const;
 type Op = (typeof OPS)[number];
 /** Facts only the host sets; an agent's request never carries them in. */
 const HOST_FIELDS = ['fileSha256', 'fileSize', 'approvalId'] as const;
-
-/**
- * The OneCLI agent holding a workspace's posting token. Containers get a read-only token, so this reserved agent,
- * which no container may run as, is the only holder of one that can write. A workgroup id the reserved pattern can't
- * hold verbatim names no agent: 51 characters can't encode every valid id, so any shortened form could hand one
- * workgroup another's token.
- */
-function ownerPostAgent(workgroupId: string | null | undefined): string | null {
-  const agent = `approved-run-slack-owner-${workgroupId}`;
-  return workgroupId && isReservedAgent(agent) ? agent : null;
-}
-
-let apiFor: (onecliAgent: string) => Promise<SlackUserApi> = slackUserApiFor;
-export function _setSlackOwnerApiForTest(fn: ((onecliAgent: string) => Promise<SlackUserApi>) | null): void {
-  apiFor = fn ?? slackUserApiFor;
-}
 
 /** Payloads the approval handler built; only these may carry host fields into a replay. */
 const hostReplays = new WeakSet<object>();
@@ -374,7 +358,7 @@ async function execute(content: Record<string, unknown>, session: Session): Prom
   let result: SlackResult;
   try {
     result = agent
-      ? await send(await apiFor(agent), session, req, content.fileSha256)
+      ? await send(await ownerApiFor(agent), session, req, content.fileSha256)
       : { ok: false, error: 'this agent no longer belongs to a workgroup that can post as the owner', local: true };
     // eslint-disable-next-line no-catch-all/no-catch-all -- every failure is reported to the requester, never retried
   } catch (err) {

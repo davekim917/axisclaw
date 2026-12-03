@@ -29,6 +29,8 @@ export interface SlackResult {
   members?: string[];
   /** A 429: how long Slack asked the caller to wait before trying this method again. */
   retryAfterMs?: number;
+  /** What `postMessage` read back, or `messageBlockIds` read: the block ids of the message Slack stored. */
+  blockIds?: string[];
 }
 
 /** A file on this host's disk to share, by the name and type it goes up as. */
@@ -40,8 +42,19 @@ interface FileToShare {
 }
 
 export interface SlackUserApi {
-  postMessage(channel: string, text: string, threadTs?: string): Promise<SlackResult>;
+  postMessage(
+    channel: string,
+    text: string,
+    threadTs?: string,
+    blocks?: ReadonlyArray<Record<string, unknown>>,
+  ): Promise<SlackResult>;
   updateMessage(channel: string, ts: string, text: string): Promise<SlackResult>;
+  deleteMessage(channel: string, ts: string): Promise<SlackResult>;
+  /**
+   * The block ids of one message, by its ts, a thread's root or a reply in one (`conversations.replies`, which needs the
+   * conversation's `*:history` scope). A message Slack did not return is `message_not_found`.
+   */
+  messageBlockIds(channel: string, ts: string): Promise<SlackResult>;
   uploadFile(
     channel: string,
     file: { name: string; bytes: Buffer },
@@ -60,13 +73,24 @@ export interface SlackUserApi {
   shareFiles(channel: string, files: FileToShare[], opts: { threadTs: string; comment: string }): Promise<SlackResult>;
 }
 
+/** The ids of a Slack message's blocks, from its `blocks` as Slack returns them. */
+export function blockIdsOf(blocks: unknown): string[] {
+  if (!Array.isArray(blocks)) return [];
+  return blocks.flatMap((b) => {
+    const id = (b as { block_id?: unknown } | null)?.block_id;
+    return typeof id === 'string' ? [id] : [];
+  });
+}
+
 /** The outcome of a call Slack may or may not have acted on. */
 export const NO_ANSWER = 'no_answer';
+/** Slack's answer when the token lacks the scope a method needs for this conversation. */
+export const MISSING_SCOPE = 'missing_scope';
 /** The token cannot send files, by its scopes or because the gateway injects it on no files method; nothing was shared. */
 export const FILES_NOT_ALLOWED = 'files_not_allowed';
 const FILE_SCOPE = 'files:write';
 /** Slack's answers to a token the gateway did not inject, or one without the scope, on a files method. */
-const NO_FILE_ACCESS = new Set(['not_authed', 'missing_scope']);
+const NO_FILE_ACCESS = new Set(['not_authed', MISSING_SCOPE]);
 
 /**
  * The Slack calls a reply from the app may make, and no others: posting, asking whose token it is, and sharing a file,
@@ -119,6 +143,8 @@ export async function slackUserApiFor(onecliAgent: string): Promise<SlackUserApi
     return {
       postMessage: unsent,
       updateMessage: unsent,
+      deleteMessage: unsent,
+      messageBlockIds: unsent,
       uploadFile: unsent,
       authTest: unsent,
       conversationInfo: unsent,
@@ -178,11 +204,30 @@ export async function slackUserApiFor(onecliAgent: string): Promise<SlackUserApi
   });
 
   return {
-    async postMessage(channel, text, threadTs) {
+    async postMessage(channel, text, threadTs, blocks) {
       const r = await call('chat.postMessage', {
-        json: { channel, text, ...(threadTs ? { thread_ts: threadTs } : {}) },
+        json: { channel, text, ...(threadTs ? { thread_ts: threadTs } : {}), ...(blocks ? { blocks } : {}) },
       });
+      if (r.ok !== true) return failed(r);
+      return {
+        ok: true,
+        ts: String(r.ts),
+        ...(blocks ? { blockIds: blockIdsOf((r.message as { blocks?: unknown } | undefined)?.blocks) } : {}),
+      };
+    },
+    async deleteMessage(channel, ts) {
+      const r = await call('chat.delete', { json: { channel, ts } });
       return r.ok === true ? { ok: true, ts: String(r.ts) } : failed(r);
+    },
+    async messageBlockIds(channel, ts) {
+      const r = await call('conversations.replies', {
+        form: { channel, ts, oldest: ts, latest: ts, inclusive: 'true', limit: '10' },
+      });
+      if (r.ok !== true) return failed(r);
+      const found = (Array.isArray(r.messages) ? r.messages : []).find(
+        (m) => (m as { ts?: unknown } | null)?.ts === ts,
+      ) as { blocks?: unknown } | undefined;
+      return found ? { ok: true, ts, blockIds: blockIdsOf(found.blocks) } : { ok: false, error: 'message_not_found' };
     },
     async updateMessage(channel, ts, text) {
       const r = await call('chat.update', { json: { channel, ts, text } });

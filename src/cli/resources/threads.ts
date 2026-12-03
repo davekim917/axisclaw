@@ -140,7 +140,9 @@ registerResource({
       hostOnly: true,
       description:
         "Relay words into a thread an agent is already working: written as its session's next message under your " +
-        '--by label, the agent woken, and the words echoed into the thread signed with the same label. The message ' +
+        '--by label, the agent woken, and the words echoed into the thread signed with the same label: in the ' +
+        "owner's Slack name where the workgroup can post as the owner (no approval card; that copy never reaches an " +
+        "agent as the owner's message), else as the thread's bot. The message " +
         "carries no person's identity: the agent sees a relay, so anything privileged it leads to waits for an " +
         'approver, and admin commands are refused. Runs only for a live session, and never creates one. The same ' +
         `words, label and session in the same fixed ${STEER_DEDUPE_WINDOW_MS / 60_000}-minute window (aligned to the clock, ` +

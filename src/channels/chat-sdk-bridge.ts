@@ -196,6 +196,7 @@ export function reconstructInboundText(formatted: unknown): string | null {
 export async function resolveQuotedReply(
   message: ChatMessage,
   timeoutMs = 8000,
+  isHostPost?: (raw: unknown) => boolean,
 ): Promise<(ReplyContext & { id?: string }) | null> {
   try {
     const links = (message as unknown as { links?: Array<{ fetchMessage?: () => Promise<unknown> }> }).links;
@@ -204,10 +205,12 @@ export async function resolveQuotedReply(
     const resolved = (await withTimeout(resolver(), timeoutMs)) as {
       id?: string;
       text?: string;
+      raw?: unknown;
       author?: { userId?: string; fullName?: string; userName?: string };
     } | null;
     const text = resolved?.text;
     if (!resolved || typeof text !== 'string' || !text.trim()) return null;
+    if (isHostPost?.(resolved.raw)) return null;
     const sender = resolved.author?.fullName ?? resolved.author?.userName ?? 'unknown';
     return {
       id: resolved.id,
@@ -325,6 +328,11 @@ export interface ChatSdkBridgeConfig {
    * newest-first and were already judged live.
    */
   inboundFilter?: (message: ChatMessage, ctx: InboundFilterContext) => boolean;
+  /**
+   * True for a raw message the host itself posted in a person's name. It is dropped everywhere a message reaches an
+   * agent: live, recovered, in thread history, and as a quoted link, because the platform shows it as that person's.
+   */
+  isHostPost?: (raw: unknown) => boolean;
   /** REST-fetched history may omit isMention. */
   detectRecoveredMention?: (message: ChatMessage) => boolean;
   /**
@@ -1008,7 +1016,7 @@ export function createChatSdkBridge(config: ChatSdkBridgeConfig): ChannelAdapter
 
     // Adapters without an extractReplyContext hook (Slack): resolve a quoted message link into reply context.
     if (!serialized.replyTo) {
-      const quoted = await resolveQuotedReply(message);
+      const quoted = await resolveQuotedReply(message, undefined, config.isHostPost);
       if (quoted) serialized.replyTo = quoted;
     }
 
@@ -1168,6 +1176,7 @@ export function createChatSdkBridge(config: ChatSdkBridgeConfig): ChannelAdapter
       };
 
       const passesFilter = (message: ChatMessage): boolean => {
+        if (config.isHostPost?.(message.raw)) return false;
         correctHumanAuthor(message);
         return config.inboundFilter ? config.inboundFilter(message, { recovered: false }) : true;
       };
@@ -1723,6 +1732,7 @@ export function createChatSdkBridge(config: ChatSdkBridgeConfig): ChannelAdapter
         }>;
         for (const m of msgs) {
           if (m.id === opts?.excludeMessageId) continue;
+          if (config.isHostPost?.(m.raw)) continue;
           // Replayed context gets the same raw-text recovery as the live path, or a table-only message is skipped
           // outright.
           const projected: Record<string, unknown> = { text: m.text };
@@ -1890,6 +1900,7 @@ export function createChatSdkBridge(config: ChatSdkBridgeConfig): ChannelAdapter
                 oldestMs = Math.min(oldestMs, messageMs);
                 if (messageMs <= sinceMs) continue;
                 if (message.author.isMe) continue;
+                if (config.isHostPost?.(message.raw)) continue;
                 correctHumanAuthor(message);
                 if (message.author.isBot === true && !config.allowRecoveredBotMessage?.(message)) continue;
                 if (config.inboundFilter && !config.inboundFilter(message, { recovered: true })) continue;

@@ -102,6 +102,7 @@ import { migration101 } from './101-thread-title-sent-strict.js';
 import { migration102 } from './102-local-agent-channels.js';
 import { migration103 } from './103-local-agent-bindings.js';
 import { migration104 } from './104-container-config-owner-only.js';
+import { migration105 } from './105-host-owner-relays.js';
 import { migration014 as containerConfigs } from './014-container-configs.js';
 import { migration015 as cliScope } from './015-cli-scope.js';
 // Upstream's 016: an idempotent messaging_groups recreate that backfills instance = channel_type.
@@ -244,6 +245,7 @@ export const migrations: Migration[] = [
   migration102,
   migration103,
   migration104,
+  migration105,
   // Last on purpose: normalizes naive timestamps left by everything above (016's recreate copies created_at as-is).
   migration053,
 ];

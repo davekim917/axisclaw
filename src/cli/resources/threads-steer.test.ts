@@ -23,7 +23,9 @@ import { closeDb, createAgentGroup, getDb, initMigratedTestDb } from '../../db/i
 import { inboundDbPath } from '../../mailbox/sqlite/paths.js';
 import { initSessionFolder } from '../../session-manager.js';
 import { applySessionSteer as _steerRaw } from '../../thread-steer.js';
+import { getDeliveryAction } from '../../delivery.js';
 import { dispatch } from '../dispatch.js';
+import '../delivery-action.js';
 import { lookup } from '../registry.js';
 import './threads.js';
 
@@ -169,4 +171,45 @@ describe('ncl threads steer', () => {
     expect(!resp.ok && resp.error.message).toContain('operator-only');
     expect(mockSteer).not.toHaveBeenCalled();
   });
+
+  // The steer's echo posts in the owner's name with no approval card, so no container may start one at any scope.
+  it.each(['disabled', 'group', 'global'])(
+    "a container's ncl request at %s scope is refused on the agent transport, and nothing is steered",
+    async (scope) => {
+      await seedSession('sess-a', 'ag-1', 'T-1');
+      await seedSession('sess-x', 'ag-2', 'T-2');
+      initSessionFolder('ag-2', 'sess-x');
+      await getDb().run(
+        'INSERT INTO container_configs (agent_group_id, cli_scope, updated_at) VALUES (?, ?, ?)',
+        'ag-2',
+        scope,
+        AT,
+      );
+      const session = (await getDb().get("SELECT * FROM sessions WHERE id = 'sess-x'")) as Parameters<
+        NonNullable<ReturnType<typeof getDeliveryAction>>
+      >[1];
+      await getDeliveryAction('cli_request')!(
+        {
+          action: 'cli_request',
+          requestId: 'req-steer',
+          command: 'threads-steer',
+          args: { session: 'sess-a', by: BY, text: 'x' },
+        },
+        session,
+      );
+      const db = new Database(inboundDbPath('ag-2', 'sess-x'), { readonly: true });
+      try {
+        const row = db.prepare("SELECT content FROM messages_in WHERE id = 'cli-resp-req-steer'").get() as {
+          content: string;
+        };
+        expect(JSON.parse(row.content)).toMatchObject({
+          type: 'cli_response',
+          frame: { ok: false, error: { code: 'forbidden' } },
+        });
+      } finally {
+        db.close();
+      }
+      expect(mockSteer).not.toHaveBeenCalled();
+    },
+  );
 });

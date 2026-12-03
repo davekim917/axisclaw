@@ -17,6 +17,7 @@ import { conversationDisplayName } from './adapter.js';
 import type { ChannelConversation, ChannelDefaults, ChannelRecoveryRequest, ChannelRecoveryTarget } from './adapter.js';
 import { registerChannelAdapter } from './channel-registry.js';
 import { extractSlackRawText } from './slack-raw-text.js';
+import { isSlackHostRelay } from './slack-host-relay.js';
 import { slackApiUrl } from './slack-lib.js';
 import { installSlackSubtextBlocks } from './slack-subtext.js';
 import { linkSlackChannelNames, warmChannelDirectory } from './channel-links.js';
@@ -835,6 +836,7 @@ export function registerSlackWorkspace(ws: SlackWorkspace): void {
           // slack-raw-text.ts.
           return extractSlackRawText(raw)?.includes(mention) === true;
         },
+        isHostPost: isSlackHostRelay,
         isHumanAuthor: (userId) => isSlackWorkspaceHuman(identity, userId),
         // Sibling-bot messages are admissible in recovery, or a sibling's @-mention that arrived during a stall is
         // silently lost.

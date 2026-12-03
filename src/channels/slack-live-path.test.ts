@@ -154,6 +154,12 @@ function webApi(
       return { ok: true, channel: body.channel, ts: '1790000099.000100', message: { ts: '1790000099.000100' } };
     case 'bots.info':
       return { ok: true, bot: { id: 'B0BOT', user_id: BOT_USER, name: 'example-agent' } };
+    case 'conversations.replies':
+      return { ok: true, messages: threadRows.get(String(body.ts)) ?? [], response_metadata: { next_cursor: '' } };
+    case 'conversations.history': {
+      const row = channelRows.get(String(body.latest));
+      return { ok: true, messages: row ? [row] : [], has_more: false };
+    }
     default:
       unfaked.add(method);
       return { ok: false, error: 'not_faked' };
@@ -169,6 +175,9 @@ const apiCalls: Array<{ method: string; auth: string | undefined }> = [];
 const unfaked = new Set<string>();
 const sessionCalls: Array<Record<string, unknown>> = [];
 const posted: Array<Record<string, unknown>> = [];
+/** What the fake answers `conversations.replies` with, by thread root ts, and `conversations.history`, by `latest`. */
+const threadRows = new Map<string, Array<Record<string, unknown>>>();
+const channelRows = new Map<string, Record<string, unknown>>();
 const inbound: Array<{ platformId: string; threadId: string | null; message: InboundMessage }> = [];
 const waiters: Array<() => void> = [];
 let registry: typeof import('./channel-registry.js');
@@ -633,6 +642,139 @@ describe('Slack inbound through the real adapter and Socket Mode client', () => 
       threadId: `slack:${CHANNEL}:1790000001.000100`,
     });
     expect(inbound[0]!.message.content).toMatchObject({ text: 'a reply in the thread' });
+  });
+
+  it("drops the host's post in a person's name, and delivers that person's own reply after it", async () => {
+    inbound.length = 0;
+    const { hostRelayBlocks } = await import('./slack-host-relay.js');
+    await sendEnvelope(
+      'env-host-relay',
+      message({
+        type: 'message',
+        channel: CHANNEL,
+        channel_type: 'channel',
+        user: HUMAN,
+        text: '[relayed] check in — Relay',
+        ts: '1790000004.000200',
+        thread_ts: '1790000001.000100',
+        blocks: hostRelayBlocks('[relayed] check in — Relay', 'n1'),
+      }),
+    );
+    await sendEnvelope(
+      'env-after-relay',
+      message({
+        type: 'message',
+        channel: CHANNEL,
+        channel_type: 'channel',
+        user: HUMAN,
+        text: 'and ship it',
+        ts: '1790000004.000300',
+        thread_ts: '1790000001.000100',
+      }),
+    );
+    await nextInbound(1);
+    await new Promise((resolve) => setTimeout(resolve, 100));
+
+    expect(inbound.map((m) => (m.message.content as { text?: string }).text)).toEqual(['and ship it']);
+  });
+
+  /** A post the host made in a person's name, as Slack stores it: their user id, the posting app's bot id, the mark. */
+  async function hostRelayRow(ts: string, text: string, threadTs?: string): Promise<Record<string, unknown>> {
+    const { hostRelayBlocks } = await import('./slack-host-relay.js');
+    return {
+      type: 'message',
+      user: HUMAN,
+      bot_id: 'B0OWNERAPP',
+      app_id: 'A0OWNERAPP',
+      text,
+      ts,
+      ...(threadTs ? { thread_ts: threadTs } : {}),
+      blocks: hostRelayBlocks(text, ts),
+    };
+  }
+
+  it("leaves the host's post in a person's name out of thread history, and keeps that person's own", async () => {
+    const root = '1790000300.000100';
+    threadRows.set(root, [
+      { type: 'message', user: HUMAN, text: 'history root', ts: root, thread_ts: root, reply_count: 2 },
+      await hostRelayRow('1790000300.000200', '[relayed] hush — Relay', root),
+      { type: 'message', user: HUMAN, text: 'history reply', ts: '1790000300.000300', thread_ts: root },
+    ]);
+    const adapter = registry.getChannelAdapterExact('slack')!;
+
+    const history = await adapter.fetchThreadHistory!(`slack:${CHANNEL}:${root}`);
+
+    expect(history.map((m) => m.text)).toEqual(['history root', 'history reply']);
+  });
+
+  it("leaves the host's post in a person's name out of recovery, and recovers that person's own", async () => {
+    inbound.length = 0;
+    const base = Math.floor(Date.now() / 1000) - 600;
+    const root = `${base}.000100`;
+    threadRows.set(root, [
+      { type: 'message', user: HUMAN, text: 'recovery root', ts: root, thread_ts: root, reply_count: 2 },
+      await hostRelayRow(`${base + 60}.000200`, '[relayed] hold — Relay', root),
+      { type: 'message', user: HUMAN, text: 'recovery reply', ts: `${base + 120}.000300`, thread_ts: root },
+    ]);
+    const adapter = registry.getChannelAdapterExact('slack')!;
+
+    await adapter.recoverMissedMessages!({
+      since: new Date((base + 30) * 1000).toISOString(),
+      reason: 'host-startup',
+      targets: [{ platformId: `slack:${CHANNEL}`, threadId: `slack:${CHANNEL}:${root}` }],
+    });
+
+    const texts = inbound.map((m) => (m.message.content as { text?: string }).text);
+    expect(texts).toContain('recovery reply');
+    expect(texts.filter((t) => t?.includes('[relayed]'))).toEqual([]);
+  });
+
+  it("quotes no host post in a person's name from a message link, and still quotes that person's own", async () => {
+    inbound.length = 0;
+    channelRows.set('1790000500.000200', await hostRelayRow('1790000500.000200', '[relayed] quiet — Relay'));
+    channelRows.set('1790000500.000300', {
+      type: 'message',
+      user: HUMAN,
+      text: 'the plain words',
+      ts: '1790000500.000300',
+    });
+    const linking = (ts: string, url: string) =>
+      message({
+        type: 'message',
+        channel: CHANNEL,
+        channel_type: 'channel',
+        user: HUMAN,
+        text: `see <${url}>`,
+        ts,
+        blocks: [
+          {
+            type: 'rich_text',
+            block_id: `q${ts}`,
+            elements: [
+              {
+                type: 'rich_text_section',
+                elements: [
+                  { type: 'text', text: 'see ' },
+                  { type: 'link', url },
+                ],
+              },
+            ],
+          },
+        ],
+      });
+    await sendEnvelope(
+      'env-quote-relay',
+      linking('1790000500.000900', `https://example.slack.com/archives/${CHANNEL}/p1790000500000200`),
+    );
+    await sendEnvelope(
+      'env-quote-plain',
+      linking('1790000500.000901', `https://example.slack.com/archives/${CHANNEL}/p1790000500000300`),
+    );
+    await nextInbound(2);
+
+    const replyTo = (i: number) => (inbound[i]!.message.content as { replyTo?: { text?: string } }).replyTo;
+    expect(replyTo(0)).toBeUndefined();
+    expect(replyTo(1)).toMatchObject({ text: 'the plain words' });
   });
 
   it('delivers a direct message as a DM addressed to the bot', async () => {

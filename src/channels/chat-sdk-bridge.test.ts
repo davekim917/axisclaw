@@ -11,6 +11,7 @@ import {
   resolveQuotedReply,
   splitForLimit,
 } from './chat-sdk-bridge.js';
+import { hostRelayBlocks, isSlackHostRelay } from './slack-host-relay.js';
 import type { Message as ChatMessage } from 'chat';
 import { parseMessageFlags } from '../flag-parser.js';
 
@@ -299,6 +300,35 @@ describe('createChatSdkBridge — fetchThreadHistory anchor', () => {
     });
     const history = await bridge.fetchThreadHistory!('slack:C:T', { limit: 50 });
     expect(history.map((m) => m.sender)).toEqual(['Jordan', 'Operator']);
+  });
+
+  it("leaves a host post in a person's name out of thread history", async () => {
+    const bridge = createChatSdkBridge({
+      adapter: stubAdapter({
+        fetchMessages: async () => ({
+          messages: [
+            {
+              id: 'host-copy',
+              text: '[relayed] go — Relay',
+              raw: { blocks: hostRelayBlocks('[relayed] go — Relay', 'n1') },
+              author: { userId: 'U-HUMAN', fullName: 'Operator', userName: 'Operator', isMe: false },
+              metadata: { dateSent: new Date('2026-05-03T12:00:00Z') },
+            },
+            {
+              id: 'own',
+              text: 'ship it',
+              raw: { blocks: [{ type: 'rich_text', block_id: 'Xy1z', elements: [] }] },
+              author: { userId: 'U-HUMAN', fullName: 'Operator', userName: 'Operator', isMe: false },
+              metadata: { dateSent: new Date('2026-05-03T12:01:00Z') },
+            },
+          ],
+        }),
+      } as unknown as Partial<Adapter>),
+      supportsThreads: true,
+      isHostPost: isSlackHostRelay,
+    });
+    const history = await bridge.fetchThreadHistory!('slack:C:T', { limit: 50 });
+    expect(history.map((m) => `${m.sender}: ${m.text}`)).toEqual(['Operator: ship it']);
   });
 
   it('applies transformInboundText to anchor messages too', async () => {
@@ -1636,6 +1666,20 @@ describe('resolveQuotedReply', () => {
   it('returns null when the resolved message has no usable text', async () => {
     const m = msg([{ fetchMessage: async () => ({ text: '   ', author: { fullName: 'Operator' } }) }]);
     expect(await resolveQuotedReply(m)).toBeNull();
+  });
+
+  it("attaches nothing for a link to a host post in a person's name", async () => {
+    const m = msg([
+      {
+        fetchMessage: async () => ({
+          id: 'host-copy',
+          text: '[relayed] go — Relay',
+          raw: { blocks: hostRelayBlocks('[relayed] go — Relay', 'n1') },
+          author: { userId: 'U-OPERATOR', fullName: 'Operator' },
+        }),
+      },
+    ]);
+    expect(await resolveQuotedReply(m, undefined, isSlackHostRelay)).toBeNull();
   });
 
   it('returns null on timeout — never stalls the inbound path', async () => {

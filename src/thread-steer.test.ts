@@ -11,6 +11,10 @@ import {
 } from './session-manager.js';
 import { getChannelAdapterExact as _gcaRaw } from './channels/channel-registry.js';
 import { getMessagingGroup as _gmgRaw } from './db/messaging-groups.js';
+import { log } from './log.js';
+import { _setOwnerSecretsHeldForTest, _setSlackOwnerApiForTest } from './modules/post-as-owner/owner-api.js';
+import { _resetHostOwnerPostsForTest, postAsOwnerFromHost } from './modules/post-as-owner/host-post.js';
+import { blockIdsOf, type SlackResult, type SlackUserApi } from './slack-user-api.js';
 
 const mockWrite = vi.mocked(_wsmRaw);
 const mockWithExistingMailboxSession = vi.mocked(_wemsRaw);
@@ -297,6 +301,312 @@ describe('applySessionSteer', () => {
     } finally {
       vi.useRealTimers();
     }
+  });
+});
+
+describe('applySessionSteer — the echo in the owner name', () => {
+  const PLATFORM = 'slack:C0DEMO1';
+  const THREAD = 'slack:C0DEMO1:1790000000.000100';
+  let posts: unknown[][];
+  let deletes: unknown[][];
+  /** Null: Slack stores the post as sent, its block ids included. */
+  let answer: SlackResult | null;
+  let heldLookups: string[];
+  let held: Array<{ name: string }>;
+  let ownerApi: SlackUserApi;
+  let reads: unknown[][];
+  /** Null: the owner token reads the thread. */
+  let readAnswer: SlackResult | null;
+
+  beforeEach(async () => {
+    resetMocks();
+    posts = [];
+    deletes = [];
+    heldLookups = [];
+    answer = null;
+    reads = [];
+    readAnswer = null;
+    held = [{ name: 'approved-run-slack-owner-acme token' }];
+    _setOwnerSecretsHeldForTest(async (agent) => (heldLookups.push(agent), held));
+    ownerApi = {
+      postMessage: async (...args: unknown[]) => (
+        posts.push(args),
+        answer ?? { ok: true, ts: '1790000000.000900', blockIds: blockIdsOf(args[3]) }
+      ),
+      deleteMessage: async (...args: unknown[]) => (deletes.push(args), { ok: true, ts: String(args[1]) }),
+      messageBlockIds: async (...args: unknown[]) => (
+        reads.push(args),
+        readAnswer ?? { ok: true, ts: String(args[1]), blockIds: [] }
+      ),
+    } as unknown as SlackUserApi;
+    _setSlackOwnerApiForTest(async () => ownerApi);
+    await initMigratedTestDb();
+    await getDb().run("INSERT INTO workgroups (id, display_name, created_at) VALUES ('acme', 'Acme', ?)", now());
+    await createAgentGroup({ id: 'ag-w', name: 'ag-w', folder: 'ag-w', agent_provider: null, created_at: now() });
+    await getDb().run("UPDATE agent_groups SET workgroup_id = 'acme' WHERE id = 'ag-w'");
+    await getDb().run(
+      `INSERT INTO messaging_groups (id, channel_type, platform_id, instance, name, is_group, unknown_sender_policy, created_at)
+         VALUES ('mg-w', 'slack-acme', ?, 'slack-acme', 'room', 1, 'public', ?)`,
+      PLATFORM,
+      now(),
+    );
+    await getDb().run(
+      `INSERT INTO sessions (id, agent_group_id, messaging_group_id, thread_id, status, created_at)
+         VALUES ('sess-w', 'ag-w', 'mg-w', ?, 'active', ?)`,
+      THREAD,
+      now(),
+    );
+  });
+
+  afterEach(async () => {
+    _setOwnerSecretsHeldForTest(null);
+    _setSlackOwnerApiForTest(null);
+    _resetHostOwnerPostsForTest();
+    await closeDb();
+    vi.restoreAllMocks();
+    vi.clearAllMocks();
+  });
+
+  function room(channelType: string, platformId = PLATFORM): void {
+    mockGetMessagingGroup.mockResolvedValue({
+      id: 'mg-w',
+      channel_type: channelType,
+      platform_id: platformId,
+      instance: channelType,
+      name: 'room',
+      is_group: 1,
+      unknown_sender_policy: 'public',
+      created_at: now(),
+    } as Awaited<ReturnType<typeof _gmgRaw>>);
+  }
+
+  function botDeliver(): Mock<(...args: unknown[]) => Promise<void>> {
+    const deliver = vi.fn<(...args: unknown[]) => Promise<void>>().mockResolvedValue(undefined);
+    mockGetChannelAdapter.mockReturnValue({ deliver } as unknown as ReturnType<typeof _gcaRaw>);
+    return deliver;
+  }
+
+  it('posts the copy as the owner into the Slack thread, marked as the host relay, and no bot copy', async () => {
+    room('slack-acme');
+    const deliver = botDeliver();
+    const r = await applySessionSteer('sess-w', { text: 'check in', by: BY }, NOW);
+    expect(posts.map((p) => p.slice(0, 3))).toEqual([
+      ['C0DEMO1', '[relayed] check in — Relay for Alice', '1790000000.000100'],
+    ]);
+    expect(posts[0]![3]).toEqual([
+      {
+        type: 'section',
+        block_id: expect.stringMatching(/^nanoclaw-host-relay-/),
+        text: { type: 'mrkdwn', text: '[relayed] check in — Relay for Alice' },
+      },
+    ]);
+    expect(heldLookups).toEqual(['approved-run-slack-owner-acme']);
+    expect(reads).toEqual([['C0DEMO1', '1790000000.000100']]);
+    expect(await getDb().all('SELECT owner_agent, channel, ts FROM host_owner_relays')).toEqual([
+      { owner_agent: 'approved-run-slack-owner-acme', channel: 'C0DEMO1', ts: '1790000000.000900' },
+    ]);
+    expect(deliver).not.toHaveBeenCalled();
+    expect(r.body['echo_status']).toBe('echoed_as_owner');
+  });
+
+  it('an owner post whose record cannot be written still counts as posted, with an error log', async () => {
+    await getDb().run('DROP TABLE host_owner_relays');
+    room('slack-acme');
+    const deliver = botDeliver();
+    const error = vi.spyOn(log, 'error');
+    const r = await applySessionSteer('sess-w', { text: 'check in', by: BY }, NOW);
+    expect(posts).toHaveLength(1);
+    expect(deliver).not.toHaveBeenCalled();
+    expect(error).toHaveBeenCalledWith(
+      'Owner relay not recorded: an edit through a token that cannot read its channel would not be refused',
+      expect.objectContaining({ ts: '1790000000.000900' }),
+    );
+    expect(r.body['echo_status']).toBe('echoed_as_owner');
+  });
+
+  it('an owner post Slack stored without the mark is deleted, the bot copy goes out, and owner posts stop', async () => {
+    answer = { ok: true, ts: '1790000000.000900', blockIds: ['Xy1z'] };
+    room('slack-acme');
+    const deliver = botDeliver();
+    const error = vi.spyOn(log, 'error');
+    const r = await applySessionSteer('sess-w', { text: 'check in', by: BY }, NOW);
+    expect(deletes).toEqual([['C0DEMO1', '1790000000.000900']]);
+    expect(error).toHaveBeenCalledWith(
+      'Owner post stored without its host-relay mark: deleted it and stopped owner posts',
+      expect.objectContaining({ ts: '1790000000.000900', deleted: true }),
+    );
+    expect(deliver).toHaveBeenCalledTimes(1);
+    expect(r.body['echo_status']).toBe('echoed');
+
+    answer = null;
+    await applySessionSteer('sess-w', { text: 'and again', by: BY }, NOW);
+    expect(posts).toHaveLength(1);
+    expect(deliver).toHaveBeenCalledTimes(2);
+  });
+
+  it('sets the stop in the same turn Slack answers unmarked, so a post starting right after is refused at once', async () => {
+    room('slack-acme');
+    botDeliver();
+    let answerNow = (_answer: SlackResult): void => {};
+    const answered = new Promise<SlackResult>((resolve) => (answerNow = resolve));
+    ownerApi.postMessage = ((...args: unknown[]) => (posts.push(args), answered)) as SlackUserApi['postMessage'];
+    const steer = applySessionSteer('sess-w', { text: 'check in', by: BY }, NOW);
+    while (posts.length === 0) await new Promise((resolve) => setTimeout(resolve, 1));
+    // Runs right after the steer's own continuation on Slack's answer, before anything that continuation awaits.
+    let sameTurn: ReturnType<typeof postAsOwnerFromHost> | undefined;
+    void answered.then(() => {
+      sameTurn = postAsOwnerFromHost({
+        agentGroupId: 'ag-w',
+        channelType: 'slack-acme',
+        platformId: PLATFORM,
+        threadId: THREAD,
+        text: 'second',
+      });
+    });
+    answerNow({ ok: true, ts: '1790000000.000900', blockIds: ['Xy1z'] });
+    await steer;
+
+    expect(await sameTurn).toEqual({
+      outcome: 'failed',
+      reason: expect.stringMatching(/owner posts are off until restart/),
+    });
+    expect(heldLookups).toHaveLength(1);
+    expect(posts).toHaveLength(1);
+    expect(deletes).toEqual([['C0DEMO1', '1790000000.000900']]);
+    expect(await getDb().all('SELECT * FROM host_owner_relays')).toEqual([]);
+  });
+
+  it('a steer still waiting for its client when another trips the stop posts nothing as the owner', async () => {
+    answer = { ok: true, ts: '1790000000.000900', blockIds: ['Xy1z'] };
+    room('slack-acme');
+    const deliver = botDeliver();
+    const warn = vi.spyOn(log, 'warn');
+    let release = (): void => {};
+    const gate = new Promise<void>((resolve) => (release = resolve));
+    let waiting = (): void => {};
+    const parked = new Promise<void>((resolve) => (waiting = resolve));
+    let clients = 0;
+    _setSlackOwnerApiForTest(async () => {
+      clients += 1;
+      if (clients === 1) {
+        waiting();
+        await gate;
+      }
+      return ownerApi;
+    });
+
+    const first = applySessionSteer('sess-w', { text: 'first', by: BY }, NOW);
+    await parked;
+    const second = await applySessionSteer('sess-w', { text: 'second', by: BY }, NOW);
+    release();
+    const late = await first;
+
+    expect(posts.map((p) => p[1])).toEqual(['[relayed] second — Relay for Alice']);
+    expect(deletes).toHaveLength(1);
+    expect(deliver).toHaveBeenCalledTimes(2);
+    expect(second.body['echo_status']).toBe('echoed');
+    expect(late.body['echo_status']).toBe('echoed');
+    expect(warn).toHaveBeenCalledWith('steer: owner echo failed; posting the bot copy', {
+      sessionId: 'sess-w',
+      reason: expect.stringMatching(/owner posts are off until restart/),
+    });
+  });
+
+  it('an owner token that cannot read the conversation gets the bot copy, without a warning', async () => {
+    readAnswer = { ok: false, error: 'missing_scope' };
+    room('slack-acme');
+    const deliver = botDeliver();
+    const warn = vi.spyOn(log, 'warn');
+    const r = await applySessionSteer('sess-w', { text: 'check in', by: BY }, NOW);
+    expect(reads).toEqual([['C0DEMO1', '1790000000.000100']]);
+    expect(posts).toEqual([]);
+    expect(deliver).toHaveBeenCalledTimes(1);
+    expect(warn).not.toHaveBeenCalled();
+    expect(r.body['echo_status']).toBe('echoed');
+  });
+
+  it('a thread the owner token fails to read for another reason gets the bot copy, with a warning', async () => {
+    readAnswer = { ok: false, error: 'ratelimited' };
+    room('slack-acme');
+    const deliver = botDeliver();
+    const warn = vi.spyOn(log, 'warn');
+    await applySessionSteer('sess-w', { text: 'check in', by: BY }, NOW);
+    expect(posts).toEqual([]);
+    expect(deliver).toHaveBeenCalledTimes(1);
+    expect(warn).toHaveBeenCalledWith('steer: owner echo failed; posting the bot copy', {
+      sessionId: 'sess-w',
+      reason: 'the thread could not be read first (ratelimited)',
+    });
+  });
+
+  it('a workgroup with no vaulted owner token gets the bot copy, without a warning', async () => {
+    held = [];
+    room('slack-acme');
+    const deliver = botDeliver();
+    const warn = vi.spyOn(log, 'warn');
+    const r = await applySessionSteer('sess-w', { text: 'check in', by: BY }, NOW);
+    expect(posts).toEqual([]);
+    expect(deliver).toHaveBeenCalledTimes(1);
+    expect(warn).not.toHaveBeenCalled();
+    expect(r.body['echo_status']).toBe('echoed');
+  });
+
+  it('a Discord thread gets the bot copy even where the workgroup could post as the owner', async () => {
+    room('discord-acme', 'discord:1234:5678');
+    await getDb().run("UPDATE sessions SET thread_id = 'discord:1234:9999' WHERE id = 'sess-w'");
+    const deliver = botDeliver();
+    const r = await applySessionSteer('sess-w', { text: 'check in', by: BY }, NOW);
+    expect(heldLookups).toEqual([]);
+    expect(posts).toEqual([]);
+    expect(deliver).toHaveBeenCalledWith('discord:1234:5678', 'discord:1234:9999', {
+      kind: 'chat',
+      content: { text: '[relayed] check in — Relay for Alice', requireCompleteDelivery: true },
+    });
+    expect(r.body['echo_status']).toBe('echoed');
+  });
+
+  it('an owner post Slack refuses falls back to the bot copy, with a warning naming the reason', async () => {
+    answer = { ok: false, error: 'channel_not_found' };
+    room('slack-acme');
+    const deliver = botDeliver();
+    const warn = vi.spyOn(log, 'warn');
+    const r = await applySessionSteer('sess-w', { text: 'check in', by: BY }, NOW);
+    expect(posts).toHaveLength(1);
+    expect(deliver).toHaveBeenCalledTimes(1);
+    expect(warn).toHaveBeenCalledWith('steer: owner echo failed; posting the bot copy', {
+      sessionId: 'sess-w',
+      reason: 'Slack refused it (channel_not_found)',
+    });
+    expect(r.body['echo_status']).toBe('echoed');
+  });
+
+  it('a vault that cannot be read falls back to the bot copy, with a warning', async () => {
+    _setOwnerSecretsHeldForTest(async () => {
+      throw new Error('onecli down');
+    });
+    room('slack-acme');
+    const deliver = botDeliver();
+    const warn = vi.spyOn(log, 'warn');
+    await applySessionSteer('sess-w', { text: 'check in', by: BY }, NOW);
+    expect(deliver).toHaveBeenCalledTimes(1);
+    expect(warn).toHaveBeenCalledWith('steer: owner echo failed; posting the bot copy', {
+      sessionId: 'sess-w',
+      reason: 'the vault could not be read (onecli down)',
+    });
+  });
+
+  it('an owner post Slack never answered also gets the bot copy, with a warning that both may show', async () => {
+    answer = { ok: false, error: 'no_answer' };
+    room('slack-acme');
+    const deliver = botDeliver();
+    const warn = vi.spyOn(log, 'warn');
+    const r = await applySessionSteer('sess-w', { text: 'check in', by: BY }, NOW);
+    expect(deliver).toHaveBeenCalledTimes(1);
+    expect(warn).toHaveBeenCalledWith('steer: owner echo unanswered, so it may have posted; posting the bot copy too', {
+      sessionId: 'sess-w',
+      reason: 'Slack did not answer',
+    });
+    expect(r.body['echo_status']).toBe('echoed');
   });
 });
 

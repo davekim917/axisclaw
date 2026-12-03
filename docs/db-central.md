@@ -628,6 +628,22 @@ CREATE INDEX idx_discord_relay_posts_created ON discord_relay_posts(created_at);
 
 ---
 
+### 1.24b `host_owner_relays`
+
+Relays the host posted in the owner's Slack name (the `ncl threads steer` echo), one row per post Slack answered for, written by `src/modules/post-as-owner/host-post.ts` after the send. Read only by the owner client's edit guard (`src/modules/post-as-owner/owner-api.ts`), which refuses to edit a recorded message: a channel keeps its id when it goes private, so a token that could read a relay's mark when it went out may later get `missing_scope`. The inbound paths recognize relays by their block-id mark, never by this table. Added by migration 105. No retention: a relay can be edited for as long as it exists.
+
+```sql
+CREATE TABLE host_owner_relays (
+  owner_agent TEXT NOT NULL,   -- the owner-posting OneCLI agent whose token posted it
+  channel     TEXT NOT NULL,   -- Slack channel id
+  ts          TEXT NOT NULL,   -- Slack message ts
+  posted_at   TEXT NOT NULL,
+  PRIMARY KEY (owner_agent, channel, ts)
+) WITHOUT ROWID;
+```
+
+---
+
 ### 1.25 `thread_titles`
 
 One row per thread whose name the host owns or tracks. The app shows `title` wherever a row has one; a thread with no row shows its freshest session title, and the sweep never touches it. Written by `src/db/thread-titles.ts`, driven by the title sweep (`src/modules/sweep-central/session-title-sweep.ts`, `src/thread-title.ts`). Added by migration 062; `title_source` and `platform_name` by 094.
@@ -716,6 +732,7 @@ Several early migrations were later renamed/retired and replaced by "module" fil
 | 96   | `mobile-send-keys`                | `096-mobile-send-keys.ts`               | `mobile_devices.send_key_hash` and `idx_mobile_devices_send_key` (see §1.24)                                                                                                                                                                         |
 | 97   | `discord-relay-posts`             | `097-discord-relay-posts.ts`            | `discord_relay_posts` (see §1.24a)                                                                                                                                                                                                                   |
 | 100  | `dispatch-context-sessions`       | `100-dispatch-context-sessions.ts`      | `dispatch_context_sessions` (see §1.26)                                                                                                                                                                                                             |
+| 105  | `host-owner-relays`               | `105-host-owner-relays.ts`              | `host_owner_relays` (see §1.24b)                                                                                                                                                                                                                    |
 
 Numbers 5 and 6 are intentionally absent — migrations were renumbered during early development.
 
