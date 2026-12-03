@@ -49,14 +49,14 @@ paid social where exact typography, metallic foil, cap texture, and liquid/glass
     --ref refs/product_cutout.png [--ref refs/scene_ref.jpg] \
     --aspect-ratio 4:5 --size 4K
   ```
-- **Default model:** **`gemini-nano-banana-2.1`** requesting native **`4K`** (`--size 4K`) via OneCLI
-  (`--model` accepts the supported Gemini image models in `MODEL_COST_MICRO_USD`; check printed `DIMS` on
-  stdout to verify returned dimensions). Native 4K generation owns 3D scene physics that 2D compositing cannot
-  easily fake — curved glass refraction, gravity-true liquid menisci, caustic shadows, ice/condensation, and
+- **Default image generation:** Uses the supported default image model configured in `scripts/generate_still.py`
+  (`MODEL_COST_MICRO_USD`), requesting native **`4K`** (`--size 4K`) via OneCLI (check printed `DIMS` on stdout
+  to verify returned dimensions). Native 4K generation owns 3D scene physics that 2D compositing cannot easily
+  fake — curved glass refraction, gravity-true liquid menisci, caustic shadows, ice/condensation, and
   shallow-DOF bokeh.
 - **Do not rely on generative pixels alone** for legal micro-typography, exact foil hues, or brand wordmarks:
-  even `gemini-nano-banana-2.1` hallucinated micro-copy on raw 4K stills in cold-start testing. Always run
-  deterministic optical lock next.
+  native 4K generative stills still hallucinate fine micro-copy in cold-start testing. Always run deterministic
+  optical lock next.
 - Support editorial still aspect ratios directly (`4:5`, `2:3`, `3:2`, `1:1`, `9:16`, `16:9` in `ASPECT_RATIOS`
   in `scripts/studio_lib.py`, plus `3:4`, `4:3`, `5:4` in `generate_still.py`).
 
@@ -131,7 +131,7 @@ How the canonical lock works (generalized across cylindrical, triangular, fluted
    | Shot / Packaging Geometry | Route | Why |
    |---|---|---|
    | Front-facing / `<= 15 deg` turn, flat or cylindrical paper/foil labels | `generate_still.py` + `optical_lock.py` | SIFT+TPS locks cleanly with linear-RGB relighting |
-   | `> 15 deg` turn on faceted, triangular, or multi-face bottles (e.g. side-panel reveals) | **Blender Cycles 3D twin** (`blender-modal-pipeline.md`) | Single front-on ref has zero visible side-panel pixels; 2D TPS hits geometry wall |
+   | `> 15 deg` turn on faceted, triangular, or multi-face bottles (e.g. side-panel reveals) | **Blender Cycles 3D twin** (`scripts/render_3d_modal.py`, `blender-modal-pipeline.md`) | Single front-on ref has zero visible side-panel pixels; 2D TPS hits geometry wall |
    | Rim-lit dark/colored embossed glass emblems or sculpted bottle-shoulder crests | **Blender Cycles 3D twin** | Specular glass relief cannot be 2D-relit from a flat studio photo |
    | Structured transparent refraction through curved/fluted glass behind the bottle | **Blender Cycles 3D twin** | True ray-traced IOR refraction beats diffusion guesses |
 

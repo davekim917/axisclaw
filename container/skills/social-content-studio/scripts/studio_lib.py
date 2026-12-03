@@ -647,6 +647,8 @@ def _lstat_leaf_fd(parent_fd, leaf, rel_path, what):
         st = os.lstat(leaf, dir_fd=parent_fd)
     except FileNotFoundError:
         return None
+    except OSError as e:
+        raise StudioError(f"cannot inspect {what} {rel_path!r}: {e.strerror}")
     if stat.S_ISLNK(st.st_mode):
         raise StudioError(f"{what} {rel_path!r} is a symlink; refusing to write through it")
     if not stat.S_ISREG(st.st_mode):
@@ -655,7 +657,8 @@ def _lstat_leaf_fd(parent_fd, leaf, rel_path, what):
 
 
 def _write_fd_atomic(parent_fd, leaf, rel_path, what, write_fn, *,
-                     project_dir, parent_parts, mode=None, no_clobber=False, fsync=False, root_fd=None):
+                     project_dir, parent_parts, mode=None, no_clobber=False, fsync=False, root_fd=None,
+                     on_renamed=None, on_renamed_parent_fd=None):
     tmp_name = f".tmp-{secrets.token_hex(8)}"
     open_mode = 0o666 if mode is None else mode
     fd = None
@@ -692,6 +695,10 @@ def _write_fd_atomic(parent_fd, leaf, rel_path, what, write_fn, *,
                 _renameat2(parent_fd, tmp_name, parent_fd, leaf, _RENAMEAT2_NOREPLACE)
             else:
                 os.replace(tmp_name, leaf, src_dir_fd=parent_fd, dst_dir_fd=parent_fd)
+            if on_renamed is not None:
+                on_renamed()
+            if on_renamed_parent_fd is not None:
+                on_renamed_parent_fd(os.dup(parent_fd))
             if fsync:
                 os.fsync(parent_fd)
         except BaseException:
@@ -748,7 +755,7 @@ def write_target(project_dir, rel_path, what):
     return parent, os.path.join(parent, parts[-1])
 
 
-def safe_write_bytes(project_dir, rel_path, data, what="file", *, mode=None, no_clobber=False, fsync=False, reservation_id=None):
+def safe_write_bytes(project_dir, rel_path, data, what="file", *, mode=None, no_clobber=False, fsync=False, reservation_id=None, on_renamed=None, on_renamed_parent_fd=None):
     parts = check_rel(rel_path, what)
     with project_lock(project_dir) as lock_fd:
         _check_project_output_unreserved_locked(
@@ -765,7 +772,8 @@ def safe_write_bytes(project_dir, rel_path, data, what="file", *, mode=None, no_
             try:
                 _write_fd_atomic(parent_fd, parts[-1], rel_path, what, _write,
                                  project_dir=project_dir, parent_parts=parts[:-1],
-                                 mode=mode, no_clobber=no_clobber, fsync=fsync, root_fd=lock_fd)
+                                 mode=mode, no_clobber=no_clobber, fsync=fsync, root_fd=lock_fd,
+                                 on_renamed=on_renamed, on_renamed_parent_fd=on_renamed_parent_fd)
             except OSError as e:
                 if no_clobber and e.errno == errno.EEXIST:
                     raise StudioError(f"{what} {rel_path!r} already exists; refusing to overwrite existing files")
@@ -821,6 +829,7 @@ class atomic_output:
         self.fsync = fsync
         self.reservation_id = reservation_id
         self.sha256 = None
+        self.renamed = False
         self._parent_fd = None
         self._stage_dir = None
         self._stage_fd = None
@@ -913,6 +922,10 @@ class atomic_output:
                         raise StudioError(f"{self.what} {self.rel_path!r}: staged output is empty; refusing to publish zero-byte file")
                     digest_box[0] = h.hexdigest()
 
+                def _mark_renamed():
+                    self.renamed = True
+                    self.sha256 = digest_box[0]
+
                 with project_lock(self.project_dir) as lock_fd:
                     _check_project_output_unreserved_locked(
                         self.project_dir, self.rel_path, what=self.what, exclude_reservation_id=self.reservation_id, root_fd=lock_fd
@@ -921,7 +934,8 @@ class atomic_output:
                         _write_fd_atomic(self._parent_fd, self.parts[-1], self.rel_path, self.what,
                                          _copy_staged, project_dir=self.project_dir,
                                          parent_parts=self.parts[:-1], mode=self.mode,
-                                         no_clobber=self.no_clobber, fsync=self.fsync, root_fd=lock_fd)
+                                         no_clobber=self.no_clobber, fsync=self.fsync, root_fd=lock_fd,
+                                         on_renamed=_mark_renamed)
                     except OSError as e:
                         if self.no_clobber and e.errno == errno.EEXIST:
                             raise StudioError(f"{self.what} {self.rel_path!r} already exists; refusing to overwrite existing files")
@@ -1262,9 +1276,10 @@ class atomic_bundle:
         return False
 
 
-def safe_write_text(project_dir, rel_path, text, what="file", *, no_clobber=False, fsync=False):
+def safe_write_text(project_dir, rel_path, text, what="file", *, no_clobber=False, fsync=False, reservation_id=None, on_renamed=None, on_renamed_parent_fd=None):
     return safe_write_bytes(project_dir, rel_path, text.encode("utf-8"), what=what,
-                            no_clobber=no_clobber, fsync=fsync)
+                            no_clobber=no_clobber, fsync=fsync, reservation_id=reservation_id,
+                            on_renamed=on_renamed, on_renamed_parent_fd=on_renamed_parent_fd)
 
 
 def safe_save_json(project_dir, rel_path, data, *, no_clobber=False, fsync=False):
@@ -2972,6 +2987,12 @@ def build_http_opener(allow_loopback_http, *, allow_redirects=True):
             return new
 
         def http_error_302(self, req, fp, code, msg, headers):
+            if not allow_redirects:
+                try:
+                    fp.close()
+                except Exception:
+                    pass
+                raise HttpStatusError(code, f"unexpected HTTP {code} redirect from {redact_url(req.full_url)}")
             dl = getattr(req, "_studio_deadline", None)
             if dl is not None:
                 rem = dl - time.monotonic()
@@ -3222,13 +3243,20 @@ def _assert_no_active_still_reservation_locked(
             continue
         if exclude_reservation_id is not None and e.get("reservation_id") == exclude_reservation_id:
             continue
+        reserved_paths = []
         res_path = e.get("out_path")
-        if isinstance(res_path, str) and not rel_path_error(res_path):
-            res_parts = check_rel(res_path, "reserved out_path")
-            if _paths_overlap(out_parts, res_parts):
-                raise StudioError(
-                    f"{what} {out_rel!r} conflicts with in-flight reserved generation path {res_path!r}; wait or use a new path"
-                )
+        if isinstance(res_path, str):
+            reserved_paths.append(res_path)
+        extra_paths = e.get("extra_out_paths")
+        if isinstance(extra_paths, list):
+            reserved_paths.extend(p for p in extra_paths if isinstance(p, str))
+        for rp in reserved_paths:
+            if not rel_path_error(rp):
+                res_parts = check_rel(rp, "reserved out_path")
+                if _paths_overlap(out_parts, res_parts):
+                    raise StudioError(
+                        f"{what} {out_rel!r} conflicts with in-flight reserved generation path {rp!r}; wait or use a new path"
+                    )
 
 
 def _check_project_output_unreserved_locked(
@@ -3461,6 +3489,118 @@ def read_spend_total(project_dir):
     return micro_to_usd(read_spend_total_micro(project_dir))
 
 
+def check_still_output_slot_readonly_locked(project_dir, rel_path, *, overwrite, what="--out", root_fd=None):
+    parts = check_rel(rel_path, what)
+    try:
+        parent_fd = _walk_dir_fd(project_dir, parts[:-1], create=False, rel_display=rel_path, what=what, root_fd=root_fd)
+    except StudioError as e:
+        if "not found:" in str(e):
+            return
+        raise
+    try:
+        _assert_fd_in_project(parent_fd, project_dir, parts[:-1], what, root_fd=root_fd)
+        st = _lstat_leaf_fd(parent_fd, parts[-1], rel_path, what)
+        if not overwrite and st is not None:
+            raise StudioError(f"{what} {rel_path!r} already exists; pass --overwrite or use a new filename")
+    finally:
+        os.close(parent_fd)
+
+
+def preflight_still_spend_locked(
+    project_dir,
+    *,
+    cost_micro_usd,
+    out_rel,
+    allow_overwrite=False,
+    ref_digests=(),
+    prompt_file_digest=None,
+    extra_out_paths=(),
+    request_digest=None,
+    root_fd,
+):
+    if not isinstance(cost_micro_usd, int) or isinstance(cost_micro_usd, bool) or cost_micro_usd <= 0:
+        raise StudioError(f"cost_micro_usd must be a positive integer (got {cost_micro_usd!r})")
+    manifest = _load_manifest_from_fd(root_fd)
+    if manifest is None:
+        raise StudioError(f"{MANIFEST_REL} not found in {project_dir}")
+    cap_micro = approved_stills_cap_micro(manifest)
+    verify_approved_still_inputs(manifest, ref_digests=ref_digests, prompt_file_digest=prompt_file_digest)
+    assert_not_nested_project(project_dir, what="project")
+    entries = _read_spend_entries_locked(project_dir, manifest, root_fd=root_fd)
+    if request_digest is not None:
+        is_v2 = isinstance(request_digest, str) and request_digest.startswith("v2:")
+        for e in entries:
+            st = e.get("status")
+            if st not in ("reserved", "ambiguous"):
+                continue
+            existing_dig = e.get("request_digest")
+            if existing_dig == request_digest:
+                rid = e.get("reservation_id") or "<unknown>"
+                raise StudioError(
+                    f"duplicate render blocked: identical request matches unresolved {st} reservation {rid!r} "
+                    f"in {SPEND_LOG_REL}; reconcile whether the prior call billed or produced output before resubmitting"
+                )
+            is_legacy_str = isinstance(existing_dig, str) and not existing_dig.startswith("v2:")
+            is_legacy_modal = (
+                not isinstance(existing_dig, str)
+                and isinstance(e.get("model"), str)
+                and e["model"].startswith("modal-blender-")
+            )
+            if is_v2 and (is_legacy_str or is_legacy_modal):
+                rid = e.get("reservation_id") or "<unknown>"
+                raise StudioError(
+                    f"unresolved legacy {st} reservation {rid!r} in {SPEND_LOG_REL} uses a pre-canonical request digest "
+                    "and cannot be proven distinct; reconcile that reservation before dispatching another render"
+                )
+    slot_specs = [(out_rel, "--out")]
+    for idx, extra_rel in enumerate(extra_out_paths):
+        slot_specs.append((extra_rel, "--meta-out" if idx == 0 else f"extra_out[{idx}]"))
+    checked_parts = []
+    for rel, what in slot_specs:
+        parts = check_rel(rel, what)
+        for prev_parts, prev_what in checked_parts:
+            if _paths_overlap(parts, prev_parts):
+                raise StudioError(f"{what} {rel!r} must not overlap {prev_what}")
+        checked_parts.append((parts, what))
+        assert_still_output_unreserved_locked(project_dir, manifest, rel, what=what, root_fd=root_fd)
+        check_still_output_slot_readonly_locked(project_dir, rel, overwrite=allow_overwrite, what=what, root_fd=root_fd)
+    current_micro = sum(_spend_entry_micro(e) for e in entries)
+    if current_micro + cost_micro_usd > cap_micro:
+        raise StudioError(
+            f"paid still blocked by spend cap: existing ${micro_to_usd(current_micro):.4f} + call cost "
+            f"${micro_to_usd(cost_micro_usd):.4f} = ${micro_to_usd(current_micro + cost_micro_usd):.4f} "
+            f"exceeds approved cap ${micro_to_usd(cap_micro):.2f}. Get fresh human spend approval before continuing."
+        )
+    return manifest, entries, current_micro, cap_micro
+
+
+def preflight_still_spend(
+    project_dir,
+    *,
+    cost_micro_usd,
+    out_rel,
+    allow_overwrite=False,
+    ref_digests=(),
+    prompt_file_digest=None,
+    extra_out_paths=(),
+    request_digest=None,
+):
+    """Read-only preflight sharing the exact lock, cap, digest, and output-slot checks of reserve_still_spend."""
+    with project_lock(project_dir) as lock_fd:
+        _manifest, _entries, current_micro, cap_micro = preflight_still_spend_locked(
+            project_dir,
+            cost_micro_usd=cost_micro_usd,
+            out_rel=out_rel,
+            allow_overwrite=allow_overwrite,
+            ref_digests=ref_digests,
+            prompt_file_digest=prompt_file_digest,
+            extra_out_paths=extra_out_paths,
+            request_digest=request_digest,
+            root_fd=lock_fd,
+        )
+        return current_micro, cap_micro
+
+
 def reserve_still_spend(
     project_dir,
     *,
@@ -3472,28 +3612,30 @@ def reserve_still_spend(
     allow_overwrite=False,
     ref_digests=(),
     prompt_file_digest=None,
+    extra_out_paths=(),
+    request_digest=None,
+    extra=None,
 ):
     """Atomically verify live manifest approval, approved inputs, cap, and output slot under project_lock."""
-    if not isinstance(cost_micro_usd, int) or isinstance(cost_micro_usd, bool) or cost_micro_usd <= 0:
-        raise StudioError(f"cost_micro_usd must be a positive integer (got {cost_micro_usd!r})")
     with project_lock(project_dir) as lock_fd:
-        manifest = _load_manifest_from_fd(lock_fd)
-        if manifest is None:
-            raise StudioError(f"{MANIFEST_REL} not found in {project_dir}")
-        cap_micro = approved_stills_cap_micro(manifest)
-        verify_approved_still_inputs(manifest, ref_digests=ref_digests, prompt_file_digest=prompt_file_digest)
-        assert_still_output_unreserved_locked(project_dir, manifest, out_rel, what="--out", root_fd=lock_fd)
-        entries = _read_spend_entries_locked(project_dir, manifest, root_fd=lock_fd)
-        _, out_abs = write_target(project_dir, out_rel, what="--out")
-        if not allow_overwrite and os.path.lexists(out_abs):
-            raise StudioError(f"--out {out_rel!r} already exists; pass --overwrite or use a new filename")
-        current_micro = sum(_spend_entry_micro(e) for e in entries)
-        if current_micro + cost_micro_usd > cap_micro:
-            raise StudioError(
-                f"paid still blocked by spend cap: existing ${micro_to_usd(current_micro):.4f} + call cost "
-                f"${micro_to_usd(cost_micro_usd):.4f} = ${micro_to_usd(current_micro + cost_micro_usd):.4f} "
-                f"exceeds approved cap ${micro_to_usd(cap_micro):.2f}. Get fresh human spend approval before continuing."
-            )
+        manifest, entries, current_micro, cap_micro = preflight_still_spend_locked(
+            project_dir,
+            cost_micro_usd=cost_micro_usd,
+            out_rel=out_rel,
+            allow_overwrite=allow_overwrite,
+            ref_digests=ref_digests,
+            prompt_file_digest=prompt_file_digest,
+            extra_out_paths=extra_out_paths,
+            request_digest=request_digest,
+            root_fd=lock_fd,
+        )
+        slot_specs = [(out_rel, "--out")]
+        for idx, extra_rel in enumerate(extra_out_paths):
+            slot_specs.append((extra_rel, "--meta-out" if idx == 0 else f"extra_out[{idx}]"))
+        for rel, what in slot_specs:
+            _, target_abs = write_target(project_dir, rel, what=what)
+            if not allow_overwrite and os.path.lexists(target_abs):
+                raise StudioError(f"{what} {rel!r} already exists; pass --overwrite or use a new filename")
         rid = "res-" + secrets.token_hex(8)
         entry = {
             "reservation_id": rid,
@@ -3508,14 +3650,61 @@ def reserve_still_spend(
             "estimated_usd": micro_to_usd(cost_micro_usd),
             "cap_usd": micro_to_usd(cap_micro),
         }
+        if extra:
+            for k, v in extra.items():
+                if k not in entry:
+                    entry[k] = v
+        if extra_out_paths:
+            entry["extra_out_paths"] = list(extra_out_paths)
+        if request_digest is not None:
+            entry["request_digest"] = request_digest
+        prev_entries = list(entries)
+        prev_manifest = json.loads(json.dumps(manifest))
         entries.append(entry)
-        payload = "".join(json.dumps(e, ensure_ascii=False) + "\n" for e in entries)
-        safe_write_text(project_dir, SPEND_LOG_REL, payload, what="spend log", fsync=True)
         manifest["stills_spend_count"] = len(entries)
         errs = validate_manifest(manifest)
         if errs:
             raise StudioError("refusing to write invalid manifest:\n  - " + "\n  - ".join(errs))
-        safe_save_json(project_dir, MANIFEST_REL, manifest, fsync=True)
+        prev_payload = "".join(json.dumps(e, ensure_ascii=False) + "\n" for e in prev_entries)
+        payload = "".join(json.dumps(e, ensure_ascii=False) + "\n" for e in entries)
+        try:
+            safe_write_text(project_dir, SPEND_LOG_REL, payload, what="spend log", fsync=True)
+        except BaseException as log_exc:
+            try:
+                safe_write_text(project_dir, SPEND_LOG_REL, prev_payload, what="spend log", fsync=True)
+            except BaseException as rb_exc:
+                raise StudioError(
+                    f"failed writing {SPEND_LOG_REL} for pre-dispatch reservation {rid} ({log_exc}); "
+                    f"rollback also failed ({rb_exc}). Reconcile {rid} before retrying."
+                ) from log_exc
+            raise StudioError(
+                f"failed writing {SPEND_LOG_REL} for pre-dispatch reservation {rid} ({log_exc}); "
+                f"rolled back cleanly (no request sent)."
+            ) from log_exc
+        try:
+            safe_save_json(project_dir, MANIFEST_REL, manifest, fsync=True)
+        except BaseException as save_exc:
+            # Restore manifest before removing the new ledger row so a post-rename fsync failure cannot leave manifest_count > len(entries).
+            try:
+                safe_save_json(project_dir, MANIFEST_REL, prev_manifest, fsync=True)
+            except BaseException as mrb_exc:
+                raise StudioError(
+                    f"failed updating {MANIFEST_REL} after reserving {rid} ({save_exc}); "
+                    f"could not restore {MANIFEST_REL} ({mrb_exc}), so conservative row {rid} was kept in "
+                    f"{SPEND_LOG_REL} to preserve ledger readability. Reconcile {rid} before retrying."
+                ) from save_exc
+            try:
+                safe_write_text(project_dir, SPEND_LOG_REL, prev_payload, what="spend log", fsync=True)
+            except BaseException as rb_exc:
+                raise StudioError(
+                    f"failed updating {MANIFEST_REL} after reserving {rid} ({save_exc}); "
+                    f"restored {MANIFEST_REL} but rollback of {SPEND_LOG_REL} failed ({rb_exc}). "
+                    f"Reconcile {rid} before retrying."
+                ) from save_exc
+            raise StudioError(
+                f"failed updating {MANIFEST_REL} for pre-dispatch reservation {rid} ({save_exc}); "
+                f"rolled back {MANIFEST_REL} and {SPEND_LOG_REL} cleanly (no request sent)."
+            ) from save_exc
         return rid, current_micro, cap_micro
 
 
@@ -3539,6 +3728,10 @@ def finalize_still_spend(project_dir, reservation_id, *, status, actual_micro_us
                 break
         if target_entry is None:
             raise StudioError(f"spend reservation {reservation_id!r} not found in {SPEND_LOG_REL}")
+        if target_entry.get("status") == "committed" and status != "committed":
+            raise StudioError(
+                f"refusing to downgrade committed spend reservation {reservation_id!r} to {status!r}"
+            )
         target_entry["status"] = status
         target_entry["actual_micro_usd"] = actual_micro_usd
         target_entry["actual_usd"] = micro_to_usd(actual_micro_usd)

@@ -386,7 +386,7 @@ does that with the delivered file.
 - **[references/reference-library.md](references/reference-library.md)**: the reference teardown schema, how to use brand context, and the "Never Do This" gallery.
 - **[references/critic-rubric.md](references/critic-rubric.md)**: the binary SHIP/KILL rubric, 8 Auto-KILL triggers, the native playback checklist, and the review output schema.
 - **`scripts/studio_lib.py`**: every rule constant, the state machine, shared HTTP/proof/spend-ledger primitives, and the validators.
-- **`scripts/init_project.py`** · **`scripts/gate.py`** · **`scripts/generate_still.py`** · **`scripts/optical_lock.py`** · **`scripts/build_still_proof.py`** · **`scripts/build_animatic.py`** · **`scripts/preflight_cut.py`** · **`scripts/critic_packet.py`** · **`scripts/extract_spot_frames.py`** · **`scripts/fetch_polyhaven.py`**: the gates, spend-guarded 4K stills generator, SIFT+TPS optical lock, 100% macro proof builder, and CC0 asset fetcher above.
+- **`scripts/init_project.py`** · **`scripts/gate.py`** · **`scripts/generate_still.py`** · **`scripts/optical_lock.py`** · **`scripts/render_3d_modal.py`** · **`scripts/build_still_proof.py`** · **`scripts/build_animatic.py`** · **`scripts/preflight_cut.py`** · **`scripts/critic_packet.py`** · **`scripts/extract_spot_frames.py`** · **`scripts/fetch_polyhaven.py`**: the gates, spend-guarded 4K stills generator, SIFT+TPS optical lock, authenticated Modal 3D twin renderer, 100% macro proof builder, and CC0 asset fetcher above.
 - **`scripts/test_studio.py`**: `python3 -m unittest discover -s <skill-dir>/scripts -p 'test_*.py' -v` (needs `ffmpeg`).
 
 Media never lives in git; projects live under `/workspace/workgroup/artifacts/content-studio/` on a verified

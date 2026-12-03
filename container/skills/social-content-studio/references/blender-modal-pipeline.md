@@ -33,8 +33,27 @@ Gate 4.
     on a single GPU SKU.
   - **Call Modal via stateless `@modal.fastapi_endpoint` HTTPS REST, never raw gRPC from inside containers:**
     the Python `modal` SDK's raw gRPC client stalls (`HTTP 415` / timeout) behind OneCLI's HTTPS proxy.
-    Expose a thin authenticated HTTPS endpoint on Modal so containerized agents and web apps can submit
-    Blender Cycles render jobs cleanly through OneCLI.
+    Expose a thin authenticated HTTPS endpoint on Modal (`requires_proxy_auth=True`) and submit renders from
+    any container via the zero-dependency project CLI:
+    ```bash
+    python3 <skill-dir>/scripts/render_3d_modal.py <project> \
+      --endpoint https://<workspace>--<label>.modal.run \
+      --mesh refs/product.obj.gz \
+      --spec-file refs/render_spec.json \
+      --out stills/twin_01.png \
+      [--sleeve-tex 0:albedo=refs/label_albedo.png ...] \
+      [--meta-out stills/twin_01.meta.json]
+    ```
+    It requires trusted runtime config `MODAL_BLENDER_ALLOWED_HOST` matching the exact deployed
+    `<workspace>--<label>.modal.run` host before any upload, sends placeholder `Modal-Key` / `Modal-Secret`
+    headers that OneCLI replaces at the HTTPS proxy boundary (pinned to that exact host, never wildcard
+    `*.modal.run`), enforces the recorded stills spend approval and conservative `$0.15` upper-bound micro-USD
+    exposure (blocking silent resubmits of unresolved ambiguous renders), validates the worker v1 spec contract
+    (`meshFormat`: `obj`, `obj.gz`, or `glb` — never `.blend` or `.gltf`; `width`/`height` in `256..4096` and
+    `<= 16,777,216` px; `samples` in `8..256`; `camera`, `lightingPreset`, `meshScale`, `transparentBackground`,
+    `sleeves`, `materialOverrides`, PNG-only output), validates mesh and texture contents before reserving,
+    verifies strict PNG chunk CRCs / terminal `IEND` / full `IDAT` + `ffmpeg` decode and pinned runtime
+    telemetry, and reserves `--out` and `--meta-out` atomically under `project_lock`.
   - **Local/private print-flat rendering only:** render manufacturer PDF/SVG artwork and CAD/OBJ geometry
     strictly on local or private serverless Blender workers — never pass raw print flats to external AI APIs.
   - Record per-chunk `nvidia-smi` telemetry alongside frames-per-minute rate receipts so actual compute cost
