@@ -6,7 +6,7 @@ import path from 'node:path';
 
 import { afterEach, describe, expect, it } from 'vitest';
 
-import { CODEX_FAMILY_DEFAULTS } from '../src/flag-parser.js';
+import { CODEX_FAMILY_DEFAULTS } from '../src/codex-model-families.js';
 import { allowSubprocess, enforceHermeticity } from '../src/test-hermeticity.js';
 
 allowSubprocess(['bash']);
@@ -890,25 +890,43 @@ process.stdout.write('verdict\\n');
         },
       });
       const exited = new Promise<number | null>((resolve) => child.on('close', (code) => resolve(code)));
+      let spawnError: Error | undefined;
+      child.on('error', (err) => (spawnError = err));
       let stdout = '';
       let stderr = '';
       // A listener, then a pause: a child stream with no listener is discarded at exit.
       child.stdout!.on('data', (c: Buffer) => (stdout += c.toString())).pause();
       child.stderr!.on('data', (c: Buffer) => (stderr += c.toString())).pause();
       const deadline = Date.now() + 10_000;
-      const killAll = setTimeout(() => process.kill(-child.pid!, 'SIGKILL'), deadline - Date.now());
-      while (!fs.existsSync(done) || !fs.readFileSync(done, 'utf8')) {
-        if (Date.now() > deadline) {
-          process.kill(-child.pid!, 'SIGKILL');
-          throw new Error('fake codex never finished writing');
+      // The group outlives its leader while tail or tee still hold the wrapper's stderr.
+      const killGroup = () => {
+        if (child.pid === undefined) return;
+        try {
+          process.kill(-child.pid, 'SIGKILL');
+        } catch (err) {
+          if ((err as NodeJS.ErrnoException).code !== 'ESRCH') throw err;
         }
-        await new Promise((r) => setTimeout(r, 25));
+      };
+      const killAll = setTimeout(killGroup, deadline - Date.now());
+      try {
+        while (!fs.existsSync(done) || !fs.readFileSync(done, 'utf8')) {
+          if (spawnError) throw spawnError;
+          if (child.exitCode !== null)
+            throw new Error(`the wrapper exited ${child.exitCode} before codex finished writing`);
+          if (Date.now() > deadline) {
+            killGroup();
+            throw new Error('fake codex never finished writing');
+          }
+          await new Promise((r) => setTimeout(r, 25));
+        }
+        child.stdout!.resume();
+        child.stderr!.resume();
+        const status = await exited;
+        return { ctx, status, codexWrite: fs.readFileSync(done, 'utf8'), stdout, stderr };
+      } finally {
+        clearTimeout(killAll);
+        killGroup();
       }
-      child.stdout!.resume();
-      child.stderr!.resume();
-      const status = await exited;
-      clearTimeout(killAll);
-      return { ctx, status, codexWrite: fs.readFileSync(done, 'utf8'), stdout, stderr };
     }
 
     function expectWhole(r: Awaited<ReturnType<typeof runUnread>>) {

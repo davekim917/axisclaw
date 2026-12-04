@@ -308,7 +308,7 @@ export function materializeRawImageGeneration(
 /**
  * The only Codex fleet defaults, shared by the schema default and the constructor so an unpinned native group and a
  * Claude → Codex fallback resolve identically. Keep equal to the `sol` family target (`CODEX_FAMILY_DEFAULTS`,
- * src/flag-parser.ts); setup/lib/codex-model-min-cli.test.ts fails when they differ.
+ * src/codex-model-families.ts); setup/lib/codex-model-min-cli.test.ts fails when they differ.
  */
 export const DEFAULT_CODEX_MODEL = 'gpt-6.2-sol';
 export const DEFAULT_CODEX_EFFORT = 'high' as const;

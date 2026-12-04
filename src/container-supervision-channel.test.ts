@@ -112,7 +112,7 @@ vi.mock('./container-runtime.js', async (importOriginal) => {
     killContainerHard: (name: string) => {
       fakes.calls.push(`docker-kill:${name}`);
     },
-    runtimeShowsRunning: (name: string) => {
+    runtimeShowsRunning: async (name: string) => {
       if (fakes.listingFails) throw new Error('Cannot connect to the Docker daemon');
       return fakes.running.has(name);
     },
@@ -497,11 +497,10 @@ describe('supervision channel', () => {
 
     fakes.exit('nanoclaw-v2-sess-unreadable', 1);
 
-    expect(
-      warnings(
-        'Adopted container waiter exited but the runtime could not be asked — treating it as running and re-arming',
-      ),
-    ).toHaveLength(1);
+    const unreadable =
+      'Adopted container waiter exited but the runtime could not be asked — treating it as running and re-arming';
+    await until(() => warnings(unreadable).length > 0, 'the failed truth read never warned');
+    expect(warnings(unreadable)).toHaveLength(1);
     expect(isContainerRunning('sess-unreadable')).toBe(true);
     expect(await containerStatusOf('sess-unreadable')).toBe('running');
     await until(() => fakes.waitersFor('nanoclaw-v2-sess-unreadable').length === 2, 'a second waiter was never armed');

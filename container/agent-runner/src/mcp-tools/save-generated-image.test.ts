@@ -14,8 +14,8 @@ import {
 } from './save-generated-image.js';
 import type { McpToolDefinition } from './types.js';
 
-const libc = dlopen(process.platform === 'darwin' ? 'libc.dylib' : 'libc.so.6', {
-  mkfifo: { args: ['ptr', process.platform === 'darwin' ? 'u16' : 'u32'], returns: 'i32' },
+const libc = dlopen('libc.so.6', {
+  mkfifo: { args: ['ptr', 'u32'], returns: 'i32' },
 });
 
 function createFifo(fifoPath: string): void {
@@ -44,20 +44,7 @@ function sha256Hex(buf: Buffer): string {
 }
 
 function expectNoLeakedStaging(dir: string, expectedEntries: readonly string[]): void {
-  const entries = fs.readdirSync(dir);
-  if (process.platform === 'linux') {
-    expect([...entries].sort()).toEqual([...expectedEntries].sort());
-    return;
-  }
-  const expectedSet = new Set(expectedEntries);
-  for (const name of expectedEntries) {
-    expect(entries).toContain(name);
-  }
-  for (const entry of entries) {
-    if (expectedSet.has(entry)) continue;
-    expect(entry).toMatch(/^\.save-generated-image-.*\.tmp$/);
-    expect(fs.statSync(path.join(dir, entry)).size).toBe(0);
-  }
+  expect(fs.readdirSync(dir).sort()).toEqual([...expectedEntries].sort());
 }
 
 describe('save_generated_image provider-scoped registration', () => {
@@ -814,19 +801,17 @@ describe('save_generated_image', () => {
       expect(okRes.isError).toBeUndefined();
       expect(fs.readFileSync(path.join(rawDir, '01.jpg')).equals(JPEG_BYTES)).toBe(true);
 
-      if (process.platform === 'linux') {
-        const fdsBefore = fs.readdirSync('/proc/self/fd').length;
-        for (let i = 0; i < 32; i++) {
-          const miss = saveGeneratedImageFile(
-            { source, destination: path.join(rawDir, `no-such-parent-${i}`, '01.jpg') },
-            opts,
-          );
-          expect(miss.isError).toBe(true);
-          expect(resultText(miss)).toContain('does not exist');
-        }
-        const fdsAfter = fs.readdirSync('/proc/self/fd').length;
-        expect(fdsAfter).toBeLessThanOrEqual(fdsBefore + 2);
+      const fdsBefore = fs.readdirSync('/proc/self/fd').length;
+      for (let i = 0; i < 32; i++) {
+        const miss = saveGeneratedImageFile(
+          { source, destination: path.join(rawDir, `no-such-parent-${i}`, '01.jpg') },
+          opts,
+        );
+        expect(miss.isError).toBe(true);
+        expect(resultText(miss)).toContain('does not exist');
       }
+      const fdsAfter = fs.readdirSync('/proc/self/fd').length;
+      expect(fdsAfter).toBeLessThanOrEqual(fdsBefore + 2);
     });
 
     it('enforces mutual exclusion via flock, re-verifies pinned parent confinement, and refuses concurrent reservations', async () => {
@@ -995,6 +980,298 @@ describe('save_generated_image', () => {
       expect(exclRace.isError).toBe(true);
       expect(resultText(exclRace)).toContain('in-flight reserved generation');
       expect(fs.existsSync(targetExcl)).toBe(false);
+    });
+  });
+
+  describe('fail-closed refusals', () => {
+    const runsAsRoot = process.getuid?.() === 0;
+    let projectDir: string;
+    let rawDir: string;
+    let manifestPath: string;
+    let spendLog: string;
+    let source: string;
+
+    beforeEach(() => {
+      projectDir = path.dirname(stillsDir);
+      rawDir = path.join(stillsDir, 'raw');
+      manifestPath = path.join(projectDir, 'manifest.json');
+      spendLog = path.join(stillsDir, 'spend_log.jsonl');
+      fs.mkdirSync(rawDir, { recursive: true });
+      fs.writeFileSync(manifestPath, JSON.stringify({ slug: 'solara-launch' }));
+      source = writeSource('shot_7.jpg', JPEG_BYTES);
+    });
+
+    function expectRefused(res: ReturnType<typeof saveGeneratedImageFile>, fragment: string, ...unwritten: string[]): void {
+      expect(res.isError).toBe(true);
+      expect(resultText(res)).toContain(fragment);
+      for (const p of unwritten) expect(fs.existsSync(p)).toBe(false);
+    }
+
+    it.each([
+      ['an array', '[]', 'is not a JSON object'],
+      ['null', 'null', 'is not a JSON object'],
+      ['truncated JSON', '{"slug": "solara', 'cannot be parsed'],
+      ['a negative stills_spend_count', JSON.stringify({ stills_spend_count: -1 }), 'invalid stills_spend_count'],
+      ['a fractional stills_spend_count', JSON.stringify({ stills_spend_count: 1.5 }), 'invalid stills_spend_count'],
+      ['a string stills_spend_count', JSON.stringify({ stills_spend_count: '2' }), 'invalid stills_spend_count'],
+    ])('refuses to write into a project whose manifest.json is %s', (_label, manifest, fragment) => {
+      fs.writeFileSync(manifestPath, manifest);
+      const target = path.join(rawDir, '01.jpg');
+      expectRefused(saveGeneratedImageFile({ source, destination: target }, opts), fragment, target);
+    });
+
+    it.each([
+      ['a bare number', '42', 'non-object entry'],
+      ['an array', '[1]', 'non-object entry'],
+      ['an absolute reserved out_path', JSON.stringify({ status: 'reserved', out_path: '/etc/01.jpg' }), 'unreadable reserved out_path'],
+      ['a traversing reserved out_path', JSON.stringify({ status: 'reserved', out_path: 'stills/../01.jpg' }), 'unreadable reserved out_path'],
+      ['a reserved entry with no out_path', JSON.stringify({ status: 'reserved' }), 'unreadable reserved out_path'],
+    ])('refuses while the spend ledger holds %s, whatever path it names', (_label, line, fragment) => {
+      fs.writeFileSync(spendLog, `${line}\n`);
+      const target = path.join(rawDir, '02.jpg');
+      expectRefused(saveGeneratedImageFile({ source, destination: target }, opts), fragment, target);
+    });
+
+    it('refuses while the spend ledger is missing but manifest.json records spend entries', () => {
+      fs.writeFileSync(manifestPath, JSON.stringify({ slug: 'solara-launch', stills_spend_count: 2 }));
+      const target = path.join(rawDir, '03.jpg');
+      expectRefused(
+        saveGeneratedImageFile({ source, destination: target }, opts),
+        'is missing despite 2 recorded spend entries',
+        target,
+      );
+    });
+
+    it('refuses a spend ledger that is a symlink, even to a clean ledger', () => {
+      const clean = path.join(projectDir, 'clean-ledger.jsonl');
+      fs.writeFileSync(clean, `${JSON.stringify({ status: 'committed', out_path: 'stills/raw/00.jpg' })}\n`);
+      fs.symlinkSync(clean, spendLog);
+      const target = path.join(rawDir, '04.jpg');
+      expectRefused(
+        saveGeneratedImageFile({ source, destination: target }, opts),
+        `${spendLog} is not a regular file`,
+        target,
+      );
+    });
+
+    it.skipIf(runsAsRoot)('refuses while the spend ledger cannot be read', () => {
+      fs.writeFileSync(spendLog, `${JSON.stringify({ status: 'committed', out_path: 'stills/raw/00.jpg' })}\n`);
+      const mode = fs.statSync(spendLog).mode & 0o7777;
+      const target = path.join(rawDir, '05.jpg');
+      fs.chmodSync(spendLog, 0o000);
+      try {
+        expectRefused(
+          saveGeneratedImageFile({ source, destination: target }, opts),
+          `Could not read ${spendLog} to verify active still reservations (errno ${os.constants.errno.EACCES})`,
+          target,
+        );
+      } finally {
+        fs.chmodSync(spendLog, mode);
+      }
+    });
+
+    it('refuses to write into a project whose stills directory is a symlink', () => {
+      const project = path.join(wgArtifacts, 'content-studio', 'aurora-teaser');
+      fs.mkdirSync(path.join(project, 'shots'), { recursive: true });
+      fs.mkdirSync(path.join(project, 'real-stills'));
+      fs.writeFileSync(path.join(project, 'manifest.json'), JSON.stringify({ slug: 'aurora-teaser' }));
+      fs.symlinkSync('real-stills', path.join(project, 'stills'));
+      const target = path.join(project, 'shots', 'a.jpg');
+      expectRefused(
+        saveGeneratedImageFile({ source, destination: target }, opts),
+        `studio project marker ${path.join(project, 'stills')}`,
+        target,
+      );
+    });
+
+    it('enforces a reservation in the ledger of a studio project at the allowed root itself', () => {
+      fs.writeFileSync(path.join(wgArtifacts, 'manifest.json'), JSON.stringify({ slug: 'root-project' }));
+      fs.mkdirSync(path.join(wgArtifacts, 'stills'));
+      fs.writeFileSync(
+        path.join(wgArtifacts, 'stills', 'spend_log.jsonl'),
+        `${JSON.stringify({ status: 'reserved', out_path: 'stills/06.jpg' })}\n`,
+      );
+      const target = path.join(wgArtifacts, 'stills', '06.jpg');
+      expectRefused(
+        saveGeneratedImageFile({ source, destination: target }, opts),
+        'in-flight reserved generation path "stills/06.jpg"',
+        target,
+      );
+    });
+
+    it.skipIf(runsAsRoot)('refuses to write into a project whose stills directory cannot be inspected', () => {
+      const shots = path.join(projectDir, 'shots');
+      fs.mkdirSync(shots);
+      const mode = fs.statSync(stillsDir).mode & 0o7777;
+      fs.chmodSync(stillsDir, 0o000);
+      try {
+        expectRefused(
+          saveGeneratedImageFile({ source, destination: path.join(shots, 'a.jpg') }, opts),
+          `studio project marker ${stillsDir} cannot be inspected (errno ${os.constants.errno.EACCES})`,
+          path.join(shots, 'a.jpg'),
+        );
+      } finally {
+        fs.chmodSync(stillsDir, mode);
+      }
+    });
+
+    it('leaves the existing file and no staged copy when an overwrite fails after staging', () => {
+      const target = path.join(rawDir, '14.jpg');
+      const existing = Buffer.from([0xff, 0xd8, 0xff, 0xdb, 0x14]);
+      fs.writeFileSync(target, existing);
+      const res = saveGeneratedImageFile(
+        { source, destination: target, overwrite: true },
+        {
+          ...opts,
+          beforeRename: () => {
+            throw new Error('disk went away');
+          },
+        },
+      );
+      expectRefused(res, 'Failed to overwrite destination file: disk went away');
+      expect(fs.readFileSync(target).equals(existing)).toBe(true);
+      expectNoLeakedStaging(rawDir, ['14.jpg']);
+    });
+
+    it('refuses a destination whose parent path runs through a regular file', () => {
+      const notes = path.join(projectDir, 'notes');
+      fs.writeFileSync(notes, 'not a directory');
+      expectRefused(
+        saveGeneratedImageFile({ source, destination: path.join(notes, 'a.jpg') }, opts),
+        `Destination parent path is not a directory: ${notes}`,
+      );
+      expect(fs.readFileSync(notes, 'utf8')).toBe('not a directory');
+    });
+
+    it.skipIf(runsAsRoot)('refuses a destination below a directory it cannot open', () => {
+      const sealed = path.join(stillsDir, 'sealed');
+      fs.mkdirSync(sealed);
+      const mode = fs.statSync(sealed).mode & 0o7777;
+      fs.chmodSync(sealed, 0o000);
+      try {
+        expectRefused(
+          saveGeneratedImageFile({ source, destination: path.join(sealed, 'a.jpg') }, opts),
+          `Destination parent directory cannot be opened: ${sealed} (errno ${os.constants.errno.EACCES})`,
+        );
+      } finally {
+        fs.chmodSync(sealed, mode);
+      }
+      expect(fs.readdirSync(sealed)).toEqual([]);
+    });
+
+    it('refuses when the project directory is replaced while it waits for the project lock', () => {
+      const moved = `${projectDir}.old`;
+      const target = path.join(rawDir, '07.jpg');
+      const res = saveGeneratedImageFile(
+        { source, destination: target },
+        {
+          ...opts,
+          beforeProjectLock: () => {
+            fs.renameSync(projectDir, moved);
+            fs.mkdirSync(rawDir, { recursive: true });
+          },
+        },
+      );
+      expectRefused(
+        res,
+        `Studio project directory was replaced while waiting for project lock: ${projectDir}`,
+        target,
+        path.join(moved, 'stills', 'raw', '07.jpg'),
+      );
+    });
+
+    it.skipIf(runsAsRoot)('refuses when manifest.json becomes unreadable while it waits for the project lock', () => {
+      const target = path.join(rawDir, '08.jpg');
+      const mode = fs.statSync(manifestPath).mode & 0o7777;
+      try {
+        const res = saveGeneratedImageFile(
+          { source, destination: target },
+          { ...opts, beforeProjectLock: () => fs.chmodSync(manifestPath, 0o000) },
+        );
+        expectRefused(res, `Refusing to write while ${manifestPath} cannot be read.`, target);
+      } finally {
+        fs.chmodSync(manifestPath, mode);
+      }
+    });
+
+    it('refuses when the stills directory disappears while it waits for the project lock', () => {
+      const shots = path.join(projectDir, 'shots');
+      fs.mkdirSync(shots);
+      const target = path.join(shots, '09.jpg');
+      const res = saveGeneratedImageFile(
+        { source, destination: target },
+        { ...opts, beforeProjectLock: () => fs.renameSync(stillsDir, `${stillsDir}.gone`) },
+      );
+      expectRefused(
+        res,
+        `Refusing to write while ${stillsDir} cannot be opened (errno ${os.constants.errno.ENOENT}).`,
+        target,
+      );
+    });
+
+    it('refuses an overwrite when a directory on the way to the target becomes a studio project mid-write', () => {
+      const shots = path.join(projectDir, 'shots');
+      fs.mkdirSync(path.join(shots, 'day1'), { recursive: true });
+      const target = path.join(shots, 'day1', '10.jpg');
+      const existing = Buffer.from([0xff, 0xd8, 0xff, 0xdb, 0x10]);
+      fs.writeFileSync(target, existing);
+      const res = saveGeneratedImageFile(
+        { source, destination: target, overwrite: true },
+        {
+          ...opts,
+          beforeRename: () => {
+            fs.writeFileSync(path.join(shots, 'manifest.json'), JSON.stringify({ slug: 'shots' }));
+            fs.mkdirSync(path.join(shots, 'stills'));
+          },
+        },
+      );
+      expectRefused(res, 'Studio project hierarchy or inode changed concurrently');
+      expect(fs.readFileSync(target).equals(existing)).toBe(true);
+      expectNoLeakedStaging(path.join(shots, 'day1'), ['10.jpg']);
+    });
+
+    it('refuses an overwrite when the destination directory is replaced mid-write', () => {
+      const shots = path.join(projectDir, 'shots');
+      fs.mkdirSync(shots);
+      const target = path.join(shots, '11.jpg');
+      const existing = Buffer.from([0xff, 0xd8, 0xff, 0xdb, 0x11]);
+      fs.writeFileSync(target, existing);
+      const res = saveGeneratedImageFile(
+        { source, destination: target, overwrite: true },
+        {
+          ...opts,
+          beforeRename: () => {
+            fs.renameSync(shots, `${shots}.old`);
+            fs.mkdirSync(shots);
+          },
+        },
+      );
+      expectRefused(res, `Destination parent directory was replaced concurrently: ${shots}`, target);
+      expect(fs.readFileSync(path.join(`${shots}.old`, '11.jpg')).equals(existing)).toBe(true);
+      expectNoLeakedStaging(`${shots}.old`, ['11.jpg']);
+    });
+
+    it.each([
+      ['the string "true"', 'true'],
+      ['the number 1', 1],
+    ])('refuses overwrite given as %s without writing anything', (_label, overwrite) => {
+      const target = path.join(rawDir, '12.jpg');
+      expectRefused(
+        saveGeneratedImageFile({ source, destination: target, overwrite }, opts),
+        'overwrite must be a boolean.',
+        target,
+      );
+    });
+
+    it('refuses to create over an existing directory when overwrite is false', () => {
+      const target = path.join(rawDir, '13.jpg');
+      fs.mkdirSync(target);
+      expectRefused(
+        saveGeneratedImageFile({ source, destination: target }, opts),
+        `Destination exists and is not a regular file: ${target}`,
+      );
+      expect(fs.statSync(target).isDirectory()).toBe(true);
+      expect(fs.readdirSync(target)).toEqual([]);
     });
   });
 });

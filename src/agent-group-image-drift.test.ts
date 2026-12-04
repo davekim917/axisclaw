@@ -28,7 +28,7 @@ const ABSENT_CONTAINER_RUNTIME_BIN = vi.hoisted(() => 'nanoclaw-absent-container
 vi.mock('./container-runtime.js', async (importOriginal) => ({
   ...(await importOriginal<typeof import('./container-runtime.js')>()),
   CONTAINER_RUNTIME_BIN: ABSENT_CONTAINER_RUNTIME_BIN,
-  runtimeShowsRunning: () => false,
+  runtimeShowsRunning: async () => false,
 }));
 
 const hooks = vi.hoisted(() => ({

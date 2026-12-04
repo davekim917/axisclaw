@@ -17,6 +17,7 @@
  * Inline prefix (`-m haiku <prompt>`) strips the flags; a flags-only message (`-m haiku`) has no prompt.
  */
 
+import { CODEX_FAMILY_DEFAULTS } from './codex-model-families.js';
 import { openCodeModelAliases } from './opencode-model-aliases.js';
 
 type EffortLevel = 'low' | 'medium' | 'high' | 'xhigh' | 'max';
@@ -83,16 +84,7 @@ export const FAMILY_DEFAULTS: Record<string, string> = {
   fable: DEFAULT_FABLE_MODEL,
 };
 
-/**
- * Codex family aliases → newest model of that family, resolved at use like the Claude families. Codex has no
- * alias mechanism, so the runner receives this map as NANOCLAW_CODEX_MODEL_ALIASES.
- */
-export const CODEX_FAMILY_DEFAULTS: Readonly<Record<string, string>> = Object.freeze({
-  sol: 'gpt-6.2-sol',
-  luna: 'gpt-6-luna',
-  astra: 'gpt-6.2-astra',
-  terra: 'gpt-5.6-terra',
-});
+export { CODEX_FAMILY_DEFAULTS };
 
 /**
  * Family alias of any provider → its current model (an OpenCode registry alias → its slug), pinned alias → its id,

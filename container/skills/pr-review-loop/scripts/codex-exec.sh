@@ -88,8 +88,8 @@
 # Model: codex has no family aliases and rejects one, so a family word given to
 # -m (`-m sol`, `-msol`, `-m=sol`, `--model sol`, `--model=sol`) becomes the
 # fleet's current id of that family: NANOCLAW_CODEX_MODEL_ALIASES in a container,
-# else CODEX_FAMILY_DEFAULTS read from this checkout's src/flag-parser.ts. A run
-# with no -m/--model gets `-m <sol id>`, so a fallback account with no
+# else CODEX_FAMILY_DEFAULTS read from this checkout's src/codex-model-families.ts.
+# A run with no -m/--model gets `-m <sol id>`, so a fallback account with no
 # `model =` line runs the same model as the first. -m outranks a model set
 # through -c, --profile or a config file, so name a different model with -m.
 # When the map cannot be read, a family word refuses the run (exit 2); a word the
@@ -486,7 +486,7 @@ model_id() {
   err=$(mktemp) || return 1
   for rt in node node-strip bun; do
     command -v "${rt%-strip}" >/dev/null || continue
-    if out=$(CODEX_EXEC_FAMILY="$1" CODEX_EXEC_FAMILY_REQUIRED="${2:-}" CODEX_EXEC_FAMILY_SOURCE="$script_root/src/flag-parser.ts" \
+    if out=$(CODEX_EXEC_FAMILY="$1" CODEX_EXEC_FAMILY_REQUIRED="${2:-}" CODEX_EXEC_FAMILY_SOURCE="$script_root/src/codex-model-families.ts" \
       NODE_NO_WARNINGS=1 run_family_js "$rt" 2>"$err") &&
       id=$(printf '%s\n' "$out" | sed -n 's/^model-id://p' | tail -1) && [ -n "$id" ]; then
       ok=1

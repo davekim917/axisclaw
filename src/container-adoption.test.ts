@@ -128,7 +128,7 @@ vi.mock('./container-runtime.js', async (importOriginal) => ({
     if (fakes.stopGate) return fakes.stopGate.then(land);
     land();
   },
-  runtimeShowsRunning: (name: string) => {
+  runtimeShowsRunning: async (name: string) => {
     if (fakes.listingFails) throw new Error('Cannot connect to the Docker daemon');
     return fakes.running.has(name);
   },

@@ -121,8 +121,8 @@ function pathPartsOverlap(a: readonly string[], b: readonly string[]): boolean {
 
 const LOCK_EX = 2;
 const LOCK_UN = 8;
-const O_CLOEXEC = process.platform === 'darwin' ? 0x1000000 : 0o2000000;
-const O_TMPFILE = process.platform === 'linux' ? 0o20000000 | fs.constants.O_DIRECTORY : 0;
+const O_CLOEXEC = 0o2000000;
+const O_TMPFILE = 0o20000000 | fs.constants.O_DIRECTORY;
 const AT_FDCWD = -100;
 const AT_SYMLINK_FOLLOW = 0x400;
 
@@ -138,12 +138,14 @@ let posixOps: PosixDirOps | null | undefined;
 
 function getPosixOps(): PosixDirOps | null {
   if (posixOps !== undefined) return posixOps;
+  if (process.platform !== 'linux') {
+    posixOps = null;
+    return posixOps;
+  }
   try {
-    const isDarwin = process.platform === 'darwin';
-    const libName = isDarwin ? 'libc.dylib' : 'libc.so.6';
-    const errnoSym = isDarwin ? '__error' : '__errno_location';
-    // Darwin arm64 passes variadic openat(..., mode) on the stack, so create opens bind fixed-signature __openat there.
-    const createOpenSym = isDarwin ? '__openat' : 'openat';
+    const libName = 'libc.so.6';
+    const errnoSym = '__errno_location';
+    const createOpenSym = 'openat';
     const baseLib = dlopen(libName, {
       flock: { args: [FFIType.i32, FFIType.i32], returns: FFIType.i32 },
       openat: { args: [FFIType.i32, FFIType.ptr, FFIType.i32], returns: FFIType.i32 },
@@ -263,8 +265,7 @@ function probeStudioProjectAtFd(
   return { found: true };
 }
 
-function openAnonymousTempFile(ops: PosixDirOps, dirFd: number): { fd: number } | { error: string } | null {
-  if (process.platform !== 'linux') return null;
+function openAnonymousTempFile(ops: PosixDirOps, dirFd: number): { fd: number } | { error: string } {
   const opened = ops.openatCreate(dirFd, '.', fs.constants.O_WRONLY | O_TMPFILE | O_CLOEXEC, 0o666);
   if (opened.fd >= 0) return { fd: opened.fd };
   return { error: `Failed to open anonymous temporary file in destination directory (errno ${opened.errno})` };
@@ -339,11 +340,9 @@ function openVerifiedParentDirFd(
     if (!pathStat || !pathStat.isDirectory() || fdStat.dev !== pathStat.dev || fdStat.ino !== pathStat.ino) {
       return { error: `Destination parent directory changed concurrently: ${parent}` };
     }
-    if (process.platform === 'linux') {
-      const livePath = fs.readlinkSync(`/proc/self/fd/${curFd}`);
-      if (livePath.endsWith(' (deleted)') || livePath !== realParent) {
-        return { error: `Destination parent directory moved concurrently: ${parent}` };
-      }
+    const livePath = fs.readlinkSync(`/proc/self/fd/${curFd}`);
+    if (livePath.endsWith(' (deleted)') || livePath !== realParent) {
+      return { error: `Destination parent directory moved concurrently: ${parent}` };
     }
     handedOff = true;
     return { pinned: { fd: curFd, realParent, dev: fdStat.dev, ino: fdStat.ino }, walkedProjects };
@@ -429,27 +428,25 @@ function assertPinnedParentStillConfined(
   } finally {
     closeBestEffort(probeResult.pinned.fd);
   }
-  if (process.platform === 'linux') {
-    for (const proj of lockedProjects) {
-      let liveProjPath: string;
-      try {
-        liveProjPath = fs.readlinkSync(`/proc/self/fd/${proj.fd}`);
-      } catch {
-        return `Studio project lock handle could not be verified: ${proj.dir}`;
-      }
-      if (liveProjPath.endsWith(' (deleted)') || liveProjPath !== proj.dir) {
-        return `Studio project directory moved concurrently: ${proj.dir}`;
-      }
-    }
-    let livePath: string;
+  for (const proj of lockedProjects) {
+    let liveProjPath: string;
     try {
-      livePath = fs.readlinkSync(`/proc/self/fd/${pinned.fd}`);
+      liveProjPath = fs.readlinkSync(`/proc/self/fd/${proj.fd}`);
     } catch {
-      return `Destination parent directory handle could not be verified: ${parentDir}`;
+      return `Studio project lock handle could not be verified: ${proj.dir}`;
     }
-    if (livePath.endsWith(' (deleted)') || livePath !== pinned.realParent) {
-      return `Destination parent directory moved concurrently: ${parentDir}`;
+    if (liveProjPath.endsWith(' (deleted)') || liveProjPath !== proj.dir) {
+      return `Studio project directory moved concurrently: ${proj.dir}`;
     }
+  }
+  let livePath: string;
+  try {
+    livePath = fs.readlinkSync(`/proc/self/fd/${pinned.fd}`);
+  } catch {
+    return `Destination parent directory handle could not be verified: ${parentDir}`;
+  }
+  if (livePath.endsWith(' (deleted)') || livePath !== pinned.realParent) {
+    return `Destination parent directory moved concurrently: ${parentDir}`;
   }
   return null;
 }
@@ -489,11 +486,9 @@ function withProjectLocks<T>(
         if (!pathStat || !pathStat.isDirectory() || pathStat.dev !== fdStat.dev || pathStat.ino !== fdStat.ino) {
           return { ok: false, error: `Studio project directory was replaced while waiting for project lock: ${dir}` };
         }
-        if (process.platform === 'linux') {
-          const liveDir = fs.readlinkSync(`/proc/self/fd/${fd}`);
-          if (liveDir.endsWith(' (deleted)') || liveDir !== dir) {
-            return { ok: false, error: `Studio project directory moved while waiting for project lock: ${dir}` };
-          }
+        const liveDir = fs.readlinkSync(`/proc/self/fd/${fd}`);
+        if (liveDir.endsWith(' (deleted)') || liveDir !== dir) {
+          return { ok: false, error: `Studio project directory moved while waiting for project lock: ${dir}` };
         }
         lockedProjects.push({ dir, fd, dev: fdStat.dev, ino: fdStat.ino });
         pushed = true;
@@ -536,7 +531,7 @@ function activeStillReservationConflict(
     const manifestPath = path.join(projectRoot, 'manifest.json');
     const manifestRead = readRegularFileAt(ops, proj.fd, 'manifest.json');
     if (manifestRead.status !== 'ok') {
-      return `Refusing to write while ${manifestPath} cannot be parsed.`;
+      return `Refusing to write while ${manifestPath} cannot be read.`;
     }
     let expectedCount = 0;
     try {
@@ -806,8 +801,6 @@ export function saveGeneratedImageFile(
     if (aliasRefusal) return err(aliasRefusal);
 
     const projectRoots = pinnedResult.walkedProjects.map((p) => p.dir);
-    const createFlags =
-      fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_EXCL | fs.constants.O_NOFOLLOW | O_CLOEXEC;
     const checkPinned = (lockedProjects: readonly LockedProjectRoot[]): string | null =>
       assertPinnedParentStillConfined(
         parentDir,
@@ -854,39 +847,21 @@ export function saveGeneratedImageFile(
           if (preCheck) return preCheck;
 
           const anon = openAnonymousTempFile(ops, pinned.fd);
-          if (anon !== null) {
-            if ('error' in anon) return anon.error;
-            const anonFd = anon.fd;
-            try {
-              writeAllSync(anonFd, content);
-              const publishCheck =
-                activeStillReservationConflict(ops, target, lockedProjects) ?? checkPinned(lockedProjects);
-              if (publishCheck) return publishCheck;
-              const linked = ops.linkat(AT_FDCWD, `/proc/self/fd/${anonFd}`, pinned.fd, basename, AT_SYMLINK_FOLLOW);
-              if (linked.rc !== 0) return classifyCreateExistsError(linked.errno);
-              return null;
-            } catch (e) {
-              return `Failed to write destination file: ${e instanceof Error ? e.message : String(e)}`;
-            } finally {
-              closeBestEffort(anonFd);
-            }
-          }
-
-          const opened = ops.openatCreate(pinned.fd, basename, createFlags, 0o666);
-          if (opened.fd < 0) return classifyCreateExistsError(opened.errno);
-
-          const state = { closed: false };
+          if ('error' in anon) return anon.error;
+          const anonFd = anon.fd;
           try {
-            writeAllSync(opened.fd, content);
-            fs.closeSync(opened.fd);
-            state.closed = true;
+            writeAllSync(anonFd, content);
+            const publishCheck =
+              activeStillReservationConflict(ops, target, lockedProjects) ?? checkPinned(lockedProjects);
+            if (publishCheck) return publishCheck;
+            const linked = ops.linkat(AT_FDCWD, `/proc/self/fd/${anonFd}`, pinned.fd, basename, AT_SYMLINK_FOLLOW);
+            if (linked.rc !== 0) return classifyCreateExistsError(linked.errno);
+            return null;
           } catch (e) {
-            wipeOpenedFd(opened.fd, state);
             return `Failed to write destination file: ${e instanceof Error ? e.message : String(e)}`;
           } finally {
-            if (!state.closed) closeBestEffort(opened.fd);
+            closeBestEffort(anonFd);
           }
-          return null;
         },
         opts.beforeProjectLock,
       );
@@ -904,68 +879,34 @@ export function saveGeneratedImageFile(
 
           const tmpName = `.save-generated-image-${process.pid}-${crypto.randomBytes(12).toString('hex')}.tmp`;
           const anon = openAnonymousTempFile(ops, pinned.fd);
-          if (anon !== null) {
-            if ('error' in anon) return anon.error;
-            const anonFd = anon.fd;
-            const state = { closed: false };
-            try {
-              writeAllSync(anonFd, content);
-              opts.beforeRename?.();
-              const postCheck =
-                checkOverwriteTarget(target) ??
-                activeStillReservationConflict(ops, target, lockedProjects) ??
-                checkPinned(lockedProjects);
-              if (postCheck) return postCheck;
-              const linked = ops.linkat(AT_FDCWD, `/proc/self/fd/${anonFd}`, pinned.fd, tmpName, AT_SYMLINK_FOLLOW);
-              if (linked.rc !== 0) {
-                return `Failed to stage destination file (errno ${linked.errno})`;
-              }
-              const renamed = ops.renameat(pinned.fd, tmpName, pinned.fd, basename);
-              if (renamed.rc !== 0) {
-                wipeOpenedFd(anonFd, state);
-                return `Failed to overwrite destination file (errno ${renamed.errno})`;
-              }
-              fs.closeSync(anonFd);
-              state.closed = true;
-              return null;
-            } catch (e) {
-              wipeOpenedFd(anonFd, state);
-              return `Failed to overwrite destination file: ${e instanceof Error ? e.message : String(e)}`;
-            } finally {
-              if (!state.closed) closeBestEffort(anonFd);
-            }
-          }
-
-          const opened = ops.openatCreate(pinned.fd, tmpName, createFlags, 0o666);
-          if (opened.fd < 0) {
-            return `Failed to create temporary destination file (errno ${opened.errno})`;
-          }
-
+          if ('error' in anon) return anon.error;
+          const anonFd = anon.fd;
           const state = { closed: false };
           try {
-            writeAllSync(opened.fd, content);
+            writeAllSync(anonFd, content);
             opts.beforeRename?.();
             const postCheck =
               checkOverwriteTarget(target) ??
               activeStillReservationConflict(ops, target, lockedProjects) ??
               checkPinned(lockedProjects);
-            if (postCheck) {
-              wipeOpenedFd(opened.fd, state);
-              return postCheck;
+            if (postCheck) return postCheck;
+            const linked = ops.linkat(AT_FDCWD, `/proc/self/fd/${anonFd}`, pinned.fd, tmpName, AT_SYMLINK_FOLLOW);
+            if (linked.rc !== 0) {
+              return `Failed to stage destination file (errno ${linked.errno})`;
             }
             const renamed = ops.renameat(pinned.fd, tmpName, pinned.fd, basename);
             if (renamed.rc !== 0) {
-              wipeOpenedFd(opened.fd, state);
+              wipeOpenedFd(anonFd, state);
               return `Failed to overwrite destination file (errno ${renamed.errno})`;
             }
-            fs.closeSync(opened.fd);
+            fs.closeSync(anonFd);
             state.closed = true;
             return null;
           } catch (e) {
-            wipeOpenedFd(opened.fd, state);
+            wipeOpenedFd(anonFd, state);
             return `Failed to overwrite destination file: ${e instanceof Error ? e.message : String(e)}`;
           } finally {
-            if (!state.closed) closeBestEffort(opened.fd);
+            if (!state.closed) closeBestEffort(anonFd);
           }
         },
         opts.beforeProjectLock,
@@ -987,8 +928,7 @@ export function saveGeneratedImageFile(
 export const saveGeneratedImage: McpToolDefinition = {
   tool: {
     name: 'save_generated_image',
-    description:
-      `Copy an image created by the built-in image generator from its conversation artifacts directory into a content studio project (for example, its stills/ directory), preserving the verified image format and extension. The destination must be under ${DEFAULT_ALLOWED_ROOTS.join(', ')}; /workspace/agent/artifacts only when it is a real directory, so a workgroup member passes the canonical /workspace/workgroup/artifacts/... path. The parent directory must already exist as a real directory. Refuses every other path, symlinks, agy customization directories and the directories their aliases point to, and overwriting an existing file unless overwrite is true.`,
+    description: `Copy an image created by the built-in image generator from its conversation artifacts directory into a content studio project (for example, its stills/ directory), preserving the verified image format and extension. The destination must be under ${DEFAULT_ALLOWED_ROOTS.join(', ')}; /workspace/agent/artifacts only when it is a real directory, so a workgroup member passes the canonical /workspace/workgroup/artifacts/... path. The parent directory must already exist as a real directory. Refuses every other path, symlinks, agy customization directories and the directories their aliases point to, and overwriting an existing file unless overwrite is true.`,
     inputSchema: {
       type: 'object' as const,
       properties: {
@@ -999,8 +939,7 @@ export const saveGeneratedImage: McpToolDefinition = {
         },
         destination: {
           type: 'string',
-          description:
-            `Target file path (absolute, or relative to /workspace/agent/) under ${DEFAULT_ALLOWED_ROOTS.join(', ')}, e.g., /workspace/workgroup/artifacts/content-studio/<slug>/stills/s01.jpg. Extension must match the source image format.`,
+          description: `Target file path (absolute, or relative to /workspace/agent/) under ${DEFAULT_ALLOWED_ROOTS.join(', ')}, e.g., /workspace/workgroup/artifacts/content-studio/<slug>/stills/s01.jpg. Extension must match the source image format.`,
         },
         overwrite: {
           type: 'boolean',

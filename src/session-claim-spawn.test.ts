@@ -63,7 +63,7 @@ vi.mock('./container-runtime.js', async (importOriginal) => ({
   // The P2 probe (`docker ps`), answered from the test's own fake runtime so
   // no listing ever leaves the process. Every call is counted: the steady-state
   // proof is that a claim with no `container_ref` makes none.
-  runtimeShowsRunning: (name: string) => {
+  runtimeShowsRunning: async (name: string) => {
     hooks.runtimeCalls += 1;
     if (hooks.runtimeListingFails) throw new Error('Cannot connect to the Docker daemon');
     return hooks.runtimeRunning.has(name);
