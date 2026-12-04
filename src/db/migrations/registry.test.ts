@@ -157,6 +157,7 @@ describe('central migration registry', () => {
       'local-agent-bindings',
       'container-config-owner-only',
       'host-owner-relays',
+      'desk-triage',
     ]);
     const liveSchema = schemaObjects(live);
     // Canary: two empty snapshots compare equal, so assert the query actually

@@ -7,6 +7,15 @@ import { refuseIfCallCannotOpen, startOrJoinDmCallAs, startOrJoinGroupCallAs } f
 import { BodyTooLarge, json, readBody, send } from '../voice-call/http.js';
 import { VoiceCallRefused } from '../voice-call/service.js';
 import { CONNECT_PAGE_CSP, connectPageHtml } from './connect-page.js';
+import {
+  listDesk,
+  listDeskThreadArtifacts,
+  readDeskArtifact,
+  setDeskTriage,
+  type DeskFilters,
+  type DeskTriageState,
+} from './desk.js';
+import { DESK_PAGE } from './desk-page.js';
 import { deleteDevice, findDeviceByKey, findDeviceBySendKey, type MobileDevice } from './devices.js';
 import { discordReplyTarget, shownDiscordReplyTarget } from './discord-send.js';
 import { PAIR_PAGE, REPLIES_PAGE } from './pair-page.js';
@@ -52,6 +61,15 @@ const MAX_LABEL_CHARS = 64;
 const CALL_PATH_RE = /^\/v1\/threads\/([^/]+)\/call$/;
 const DM_CALL_PATH_RE = /^\/v1\/threads\/([^/]+)\/dm-call$/;
 const MESSAGES_PATH_RE = /^\/v1\/threads\/([^/]+)\/messages$/;
+const DESK_MESSAGES_PATH_RE = /^\/v1\/desk\/threads\/([^/]+)\/messages$/;
+const DESK_TRIAGE_PATH_RE = /^\/v1\/desk\/threads\/([^/]+)\/triage$/;
+const DESK_ARTIFACT_PATH_RE = /^\/v1\/desk\/threads\/([^/]+)\/artifacts\/([^/]+)$/;
+const DESK_PAIRING_PATH_RE = /^\/v1\/desk\/pairings\/([^/]+)$/;
+const DESK_READ_COOKIE = '__Host-nc_desk_r';
+const DESK_SEND_COOKIE = '__Host-nc_desk_s';
+const DESK_COOKIE_MAX_AGE_SECS = 30 * 24 * 60 * 60;
+const DESK_MAX_PAIRINGS = 8;
+const DESK_TRIAGE_FIELDS = new Set(['state', 'untilAt', 'hours']);
 const UNPRINTABLE_RE = /[\p{Cc}\p{Cf}]/gu;
 
 /** Each request makes live platform checks and can hold one of the host's few call slots. */
@@ -95,10 +113,138 @@ export const isMobileHost = (host: string | undefined) => host?.toLowerCase() ==
  * Read fresh on every request: revoking a device or removing its user takes effect on the next one. A send takes the
  * send key and everything else the read key, each found only in its own column.
  */
-async function authenticate(req: IncomingMessage, purpose: 'read' | 'send' = 'read'): Promise<MobileDevice | null> {
-  const key = /^Bearer (\S+)$/i.exec(req.headers.authorization ?? '')?.[1];
+async function authenticate(
+  req: IncomingMessage,
+  purpose: 'read' | 'send' = 'read',
+  keyOverride?: string,
+): Promise<MobileDevice | null> {
+  const key = keyOverride ?? /^Bearer (\S+)$/i.exec(req.headers.authorization ?? '')?.[1];
   const device = key ? await (purpose === 'send' ? findDeviceBySendKey : findDeviceByKey)(key) : undefined;
   return device && (await getUser(device.user_id)) ? device : null;
+}
+
+interface DeskReadCookieEntry {
+  id: string;
+  k: string;
+}
+
+interface DeskSendCookieEntry {
+  id: string;
+  s: string;
+}
+
+function readCookieValue(req: IncomingMessage, name: string): string | null {
+  const header = req.headers.cookie;
+  if (!header) return null;
+  for (const part of header.split(';')) {
+    const eq = part.indexOf('=');
+    if (eq === -1) continue;
+    if (part.slice(0, eq).trim() === name) return part.slice(eq + 1).trim();
+  }
+  return null;
+}
+
+function parseDeskReadCookie(req: IncomingMessage): DeskReadCookieEntry[] {
+  const raw = readCookieValue(req, DESK_READ_COOKIE);
+  if (!raw) return [];
+  try {
+    const parsed: unknown = JSON.parse(decodeURIComponent(raw));
+    if (!Array.isArray(parsed)) return [];
+    return parsed
+      .filter(
+        (e): e is DeskReadCookieEntry =>
+          Boolean(e) &&
+          typeof e === 'object' &&
+          typeof (e as DeskReadCookieEntry).id === 'string' &&
+          typeof (e as DeskReadCookieEntry).k === 'string',
+      )
+      .slice(0, DESK_MAX_PAIRINGS);
+  } catch {
+    return [];
+  }
+}
+
+function parseDeskSendCookie(req: IncomingMessage): DeskSendCookieEntry[] {
+  const raw = readCookieValue(req, DESK_SEND_COOKIE);
+  if (!raw) return [];
+  try {
+    const parsed: unknown = JSON.parse(decodeURIComponent(raw));
+    if (!Array.isArray(parsed)) return [];
+    return parsed
+      .filter(
+        (e): e is DeskSendCookieEntry =>
+          Boolean(e) &&
+          typeof e === 'object' &&
+          typeof (e as DeskSendCookieEntry).id === 'string' &&
+          typeof (e as DeskSendCookieEntry).s === 'string',
+      )
+      .slice(0, DESK_MAX_PAIRINGS);
+  } catch {
+    return [];
+  }
+}
+
+function formatDeskCookie(name: string, entries: unknown[]): string {
+  const maxAge = entries.length > 0 ? DESK_COOKIE_MAX_AGE_SECS : 0;
+  return `${name}=${entries.length > 0 ? encodeURIComponent(JSON.stringify(entries)) : ''}; Path=/; HttpOnly; Secure; SameSite=Strict; Max-Age=${maxAge}`;
+}
+
+function appendSetCookie(res: ServerResponse, cookie: string): void {
+  const existing = res.getHeader('set-cookie');
+  if (!existing) res.setHeader('set-cookie', [cookie]);
+  else if (Array.isArray(existing)) res.setHeader('set-cookie', [...existing.map(String), cookie]);
+  else res.setHeader('set-cookie', [String(existing), cookie]);
+}
+
+const hasDeskCsrfHeader = (req: IncomingMessage) => req.headers['x-desk-request'] === '1';
+
+function isDeskOriginAllowed(req: IncomingMessage): boolean {
+  const expected = `https://${appHost().toLowerCase()}`;
+  const origin = typeof req.headers.origin === 'string' ? req.headers.origin.trim().toLowerCase() : '';
+  if (origin) return origin === expected;
+  const fetchSite =
+    typeof req.headers['sec-fetch-site'] === 'string' ? req.headers['sec-fetch-site'].trim().toLowerCase() : '';
+  if (fetchSite) return fetchSite === 'same-origin';
+  const referer = typeof req.headers.referer === 'string' ? req.headers.referer.trim() : '';
+  if (referer) {
+    try {
+      return new URL(referer).origin.toLowerCase() === expected;
+    } catch {
+      return false;
+    }
+  }
+  return false;
+}
+
+async function authenticateDesk(
+  req: IncomingMessage,
+  purpose: 'read' | 'send',
+  url: URL,
+  deviceIdOverride?: string,
+): Promise<MobileDevice | 'csrf' | null> {
+  if (/^Bearer \S+$/i.test(req.headers.authorization ?? '')) {
+    return authenticate(req, purpose);
+  }
+  if (!hasDeskCsrfHeader(req)) return 'csrf';
+
+  const method = req.method ?? 'GET';
+  const headerDevice = typeof req.headers['x-desk-device'] === 'string' ? req.headers['x-desk-device'].trim() : '';
+  const queryDevice = method === 'GET' ? (url.searchParams.get('device') ?? '').trim() : '';
+  const wantedId = deviceIdOverride || headerDevice || queryDevice;
+
+  if (purpose === 'send') {
+    const entries = parseDeskSendCookie(req);
+    const chosen = wantedId ? entries.find((e) => e.id === wantedId) : entries.length === 1 ? entries[0] : undefined;
+    if (!chosen) return null;
+    const device = await authenticate(req, 'send', chosen.s);
+    return device && device.id === chosen.id ? device : null;
+  }
+
+  const entries = parseDeskReadCookie(req);
+  const chosen = wantedId ? entries.find((e) => e.id === wantedId) : entries.length === 1 ? entries[0] : undefined;
+  if (!chosen) return null;
+  const device = await authenticate(req, 'read', chosen.k);
+  return device && device.id === chosen.id ? device : null;
 }
 
 /** Answers and returns null for a body it cannot use. The parse error stays here: its message quotes the input. */
@@ -144,6 +290,7 @@ const THREAD_NOT_AVAILABLE = 'That thread is not available.';
 const LINK_PAGES = new Map([
   ['/pair', PAIR_PAGE],
   ['/replies', REPLIES_PAGE],
+  ['/desk', DESK_PAGE],
 ]);
 
 /** `admit` answers null for a thread this person cannot call from, which reads the same as one that does not exist. */
@@ -171,18 +318,30 @@ async function answerCall<T>(
   }
 }
 
-async function messages(res: ServerResponse, threadKey: string, device: MobileDevice): Promise<void> {
+async function messages(
+  res: ServerResponse,
+  threadKey: string,
+  device: MobileDevice,
+  includeNonVoice = false,
+): Promise<void> {
   if (overLimit(recentReads, device.id, READ_LIMITS)) {
     json(res, 429, { error: 'That is a lot of reading at once. Wait a minute and try again.' });
     return;
   }
-  const thread = await threadToRead(threadKey, device.user_id);
+  const thread = await threadToRead(threadKey, device.user_id, new Map(), {
+    includeNonVoice,
+    freshVisibility: includeNonVoice,
+  });
   if (!thread) {
     json(res, 404, { error: THREAD_NOT_AVAILABLE });
     return;
   }
-  const reply = await replyState(await replyTarget(thread, device, true), device);
-  json(res, 200, { ...(await readThreadMessages(thread)), ...reply });
+  const reply = await replyState(
+    await replyTarget(thread, device, true, undefined, new Map(), includeNonVoice),
+    device,
+  );
+  const artifacts = includeNonVoice ? { artifacts: await listDeskThreadArtifacts(thread) } : {};
+  json(res, 200, { ...(await readThreadMessages(thread)), ...reply, ...artifacts });
 }
 
 /**
@@ -195,10 +354,13 @@ async function replyTarget(
   shown = false,
   recipient: Recipient = undefined,
   reads: DiscordReads = new Map(),
+  deskScope = false,
 ): Promise<ReplyTarget | null> {
   return (
     (await slackReplyTarget(thread, device, shown, recipient)) ??
-    (await (shown ? shownDiscordReplyTarget(thread, device) : discordReplyTarget(thread, device, recipient, reads)))
+    (await (shown
+      ? shownDiscordReplyTarget(thread, device, deskScope ? 'desk' : undefined)
+      : discordReplyTarget(thread, device, recipient, reads)))
   );
 }
 
@@ -226,7 +388,13 @@ const isFileIds = (value: unknown): value is string[] =>
 /** Where a reply posts is the host's to decide from the thread, so a body that names anything more is refused. */
 const REPLY_FIELDS = new Set(['text', 'sendId', 'agentId', 'files']);
 
-async function reply(req: IncomingMessage, res: ServerResponse, threadKey: string, device: MobileDevice) {
+async function reply(
+  req: IncomingMessage,
+  res: ServerResponse,
+  threadKey: string,
+  device: MobileDevice,
+  includeNonVoice = false,
+) {
   const body = await readJson(req, res, MAX_REPLY_BODY_BYTES);
   if (!body) return;
   const { text, sendId, agentId, files: fileIds = [] } = body;
@@ -260,7 +428,7 @@ async function reply(req: IncomingMessage, res: ServerResponse, threadKey: strin
       device,
       sendId,
       text,
-      () => threadToRead(threadKey, device.user_id, reads),
+      () => threadToRead(threadKey, device.user_id, reads, { includeNonVoice, freshVisibility: includeNonVoice }),
       (thread, sender, recipient) => replyTarget(thread, sender, false, recipient, reads),
       () => !overLimit(recentSends, device.id, SEND_LIMITS),
       agentId,
@@ -277,6 +445,251 @@ async function reply(req: IncomingMessage, res: ServerResponse, threadKey: strin
   else if (answer === 'limited')
     json(res, 429, { error: 'That is a lot of replies at once. Wait a minute and try again.' });
   else json(res, 200, answer);
+}
+
+async function deskTriage(
+  req: IncomingMessage,
+  res: ServerResponse,
+  threadKey: string,
+  device: MobileDevice,
+): Promise<void> {
+  const body = await readJson(req, res);
+  if (!body) return;
+  const { state, untilAt, hours } = body;
+  const named = Object.keys(body).every((field) => DESK_TRIAGE_FIELDS.has(field));
+  if (
+    !named ||
+    typeof state !== 'string' ||
+    (untilAt !== undefined && untilAt !== null && typeof untilAt !== 'string') ||
+    (hours !== undefined && hours !== null && typeof hours !== 'number')
+  ) {
+    json(res, 400, { error: 'That request could not be read.' });
+    return;
+  }
+  const result = await setDeskTriage(threadKey, device.user_id, {
+    state: state as DeskTriageState,
+    untilAt: untilAt ?? null,
+    hours: hours ?? null,
+  });
+  if (result === 'invalid') json(res, 400, { error: 'Invalid triage state or snooze time.' });
+  else if (result === 'not-found') json(res, 404, { error: THREAD_NOT_AVAILABLE });
+  else json(res, 200, result);
+}
+
+async function deskSession(req: IncomingMessage, res: ServerResponse): Promise<void> {
+  if (!hasDeskCsrfHeader(req)) {
+    json(res, 403, { error: 'Missing required Desk request header.' });
+    return;
+  }
+  const readEntries = parseDeskReadCookie(req);
+  const sendEntries = parseDeskSendCookie(req);
+  const sendById = new Map(sendEntries.map((e) => [e.id, e.s]));
+  const validRead: DeskReadCookieEntry[] = [];
+  const validSend: DeskSendCookieEntry[] = [];
+  const pairings: Array<{
+    id: string;
+    label: string | null;
+    userName: string;
+    platform: 'slack' | 'discord';
+    canSend: boolean;
+  }> = [];
+
+  for (const entry of readEntries) {
+    const device = await authenticate(req, 'read', entry.k);
+    const user = device && device.id === entry.id ? await getUser(device.user_id) : undefined;
+    const platform = user ? userPlatform(user.id) : null;
+    if (!device || !user || !platform) continue;
+    validRead.push(entry);
+    const rawSend = sendById.get(device.id);
+    let canSend = false;
+    if (rawSend) {
+      const sendDev = await authenticate(req, 'send', rawSend);
+      if (sendDev && sendDev.id === device.id) {
+        canSend = true;
+        validSend.push({ id: device.id, s: rawSend });
+      }
+    }
+    pairings.push({
+      id: device.id,
+      label: device.label,
+      userName: user.display_name || 'Someone',
+      platform,
+      canSend,
+    });
+  }
+  if (validRead.length !== readEntries.length) {
+    appendSetCookie(res, formatDeskCookie(DESK_READ_COOKIE, validRead));
+  }
+  if (validSend.length !== sendEntries.length) {
+    appendSetCookie(res, formatDeskCookie(DESK_SEND_COOKIE, validSend));
+  }
+  json(res, 200, { pairings });
+}
+
+async function deskPair(req: IncomingMessage, res: ServerResponse): Promise<void> {
+  if (!hasDeskCsrfHeader(req)) {
+    json(res, 403, { error: 'Missing required Desk request header.' });
+    return;
+  }
+  const body = await readJson(req, res);
+  if (!body) return;
+  const { code, label } = body;
+  if (typeof code !== 'string' || (label !== undefined && typeof label !== 'string')) {
+    json(res, 400, { error: 'That request could not be read.' });
+    return;
+  }
+  const cleanLabel = label?.replace(UNPRINTABLE_RE, ' ').trim().slice(0, MAX_LABEL_CHARS) || null;
+  const existing = parseDeskReadCookie(req);
+  if (existing.length >= DESK_MAX_PAIRINGS) {
+    json(res, 400, { error: `You can pair up to ${DESK_MAX_PAIRINGS} workspaces per browser.` });
+    return;
+  }
+  const paired = await redeemCode(code, cleanLabel);
+  if (!paired) {
+    json(res, 410, { error: 'This pairing link no longer works. Ask your agent for a new one.' });
+    return;
+  }
+  const next = [...existing.filter((e) => e.id !== paired.deviceId), { id: paired.deviceId, k: paired.key }];
+  appendSetCookie(res, formatDeskCookie(DESK_READ_COOKIE, next));
+  json(res, 200, {
+    id: paired.deviceId,
+    label: cleanLabel,
+    userName: paired.userName,
+    platform: paired.platform,
+    canSend: false,
+  });
+}
+
+async function deskEnableReplies(req: IncomingMessage, res: ServerResponse, url: URL): Promise<void> {
+  if (!hasDeskCsrfHeader(req)) {
+    json(res, 403, { error: 'Missing required Desk request header.' });
+    return;
+  }
+  const body = await readJson(req, res);
+  if (!body) return;
+  const deviceId = typeof body.deviceId === 'string' ? body.deviceId : '';
+  const device = await authenticateDesk(req, 'read', url, deviceId);
+  if (device === 'csrf') {
+    json(res, 403, { error: 'Missing required Desk request header.' });
+    return;
+  }
+  if (!device) {
+    json(res, 401, { error: 'This device is not paired.' });
+    return;
+  }
+  if (userPlatform(device.user_id) !== 'discord' && !(await enablesByLink(device))) {
+    if (overLimit(recentConnects, device.id, CONNECT_LIMITS)) {
+      json(res, 429, { error: 'Wait a minute before connecting Slack again.' });
+      return;
+    }
+    const started = await startConnect(device);
+    if (started) json(res, 200, { mode: 'oauth', url: started.url });
+    else json(res, 409, { error: NOT_AVAILABLE });
+    return;
+  }
+  if (overLimit(recentConnects, device.id, CONNECT_LIMITS)) {
+    json(res, 429, { error: 'Wait a minute before asking for another link.' });
+    return;
+  }
+  if ((await startEnable(device)) === 'sent') json(res, 200, { mode: 'dm' });
+  else json(res, 503, { error: 'The link could not be sent to your DMs. Try again in a minute.' });
+}
+
+async function redeemClaimAndLog(device: MobileDevice, rawClaim: string) {
+  const started = Date.now();
+  const redeemed = await redeemClaim(device, rawClaim);
+  const outcome =
+    typeof redeemed === 'string'
+      ? redeemed
+      : 'failed' in redeemed
+        ? 'failed'
+        : redeemed.replayed
+          ? 'replayed'
+          : 'redeemed';
+  log.info('Mobile: send key claim', { deviceId: device.id, outcome, waitedMs: Date.now() - started });
+  return redeemed;
+}
+
+async function deskClaim(req: IncomingMessage, res: ServerResponse, url: URL): Promise<void> {
+  if (!hasDeskCsrfHeader(req)) {
+    json(res, 403, { error: 'Missing required Desk request header.' });
+    return;
+  }
+  const body = await readJson(req, res);
+  if (!body) return;
+  const deviceId = typeof body.deviceId === 'string' ? body.deviceId : '';
+  if (typeof body.claim !== 'string') {
+    json(res, 400, { error: 'That request could not be read.' });
+    return;
+  }
+  const device = await authenticateDesk(req, 'read', url, deviceId);
+  if (device === 'csrf') {
+    json(res, 403, { error: 'Missing required Desk request header.' });
+    return;
+  }
+  if (!device) {
+    json(res, 401, { error: 'This device is not paired.' });
+    return;
+  }
+  const redeemed = await redeemClaimAndLog(device, body.claim);
+  if (redeemed === 'unsettled') json(res, 503, { error: 'Still finishing. Try again in a moment.' });
+  else if (typeof redeemed !== 'string' && 'sendKey' in redeemed) {
+    if (redeemed.replayed) {
+      json(res, 410, { error: 'That link has already been used. Enable replies again for a new one.' });
+      return;
+    }
+    const existing = parseDeskSendCookie(req);
+    const next = [...existing.filter((e) => e.id !== device.id), { id: device.id, s: redeemed.sendKey }];
+    appendSetCookie(res, formatDeskCookie(DESK_SEND_COOKIE, next));
+    json(res, 200, { id: device.id, canSend: true });
+  } else if (typeof redeemed !== 'string') json(res, 503, { error: redeemed.failed, final: true });
+  else json(res, 410, { error: 'That link has expired or belongs to another device. Start again from Desk.' });
+}
+
+async function deskRemovePairing(req: IncomingMessage, res: ServerResponse, deviceId: string, url: URL): Promise<void> {
+  if (!hasDeskCsrfHeader(req)) {
+    json(res, 403, { error: 'Missing required Desk request header.' });
+    return;
+  }
+  const device = await authenticateDesk(req, 'read', url, deviceId);
+  if (device === 'csrf') {
+    json(res, 403, { error: 'Missing required Desk request header.' });
+    return;
+  }
+  if (device) await deleteDevice(device.id);
+  const nextRead = parseDeskReadCookie(req).filter((e) => e.id !== deviceId);
+  const nextSend = parseDeskSendCookie(req).filter((e) => e.id !== deviceId);
+  appendSetCookie(res, formatDeskCookie(DESK_READ_COOKIE, nextRead));
+  appendSetCookie(res, formatDeskCookie(DESK_SEND_COOKIE, nextSend));
+  json(res, 200, { ok: true });
+}
+
+async function deskArtifact(
+  res: ServerResponse,
+  threadKey: string,
+  artifactId: string,
+  device: MobileDevice,
+): Promise<void> {
+  if (overLimit(recentReads, device.id, READ_LIMITS)) {
+    json(res, 429, { error: 'That is a lot of reading at once. Wait a minute and try again.' });
+    return;
+  }
+  const file = await readDeskArtifact(threadKey, artifactId, device.user_id);
+  if (!file) {
+    json(res, 404, { error: 'That artifact is not available.' });
+    return;
+  }
+  const safeName = file.name.replace(/["\\\r\n]/g, '_');
+  res.writeHead(200, {
+    'content-type': file.contentType,
+    'content-length': String(file.body.length),
+    'cache-control': 'no-store',
+    'x-content-type-options': 'nosniff',
+    'x-robots-tag': 'noindex',
+    'content-security-policy': "default-src 'none'; sandbox",
+    'content-disposition': `inline; filename="${safeName}"`,
+  });
+  res.end(file.body);
 }
 
 async function connect(res: ServerResponse, device: MobileDevice): Promise<void> {
@@ -296,17 +709,7 @@ async function claim(req: IncomingMessage, res: ServerResponse, device: MobileDe
     json(res, 400, { error: 'That request could not be read.' });
     return;
   }
-  const started = Date.now();
-  const redeemed = await redeemClaim(device, body.claim);
-  const outcome =
-    typeof redeemed === 'string'
-      ? redeemed
-      : 'failed' in redeemed
-        ? 'failed'
-        : redeemed.replayed
-          ? 'replayed'
-          : 'redeemed';
-  log.info('Mobile: send key claim', { deviceId: device.id, outcome, waitedMs: Date.now() - started });
+  const redeemed = await redeemClaimAndLog(device, body.claim);
   if (redeemed === 'unsettled') json(res, 503, { error: 'Still finishing. Tap Open Anderton again in a moment.' });
   else if (typeof redeemed !== 'string' && 'sendKey' in redeemed) json(res, 200, { sendKey: redeemed.sendKey });
   // 503 because a build that predates `final` ranks only 502 and 503 as the claim's own answer; `final` stops a newer
@@ -383,8 +786,32 @@ async function route(req: IncomingMessage, res: ServerResponse, url: URL): Promi
   }
   if (method === 'POST' && path === '/v1/pair') return pair(req, res);
   if (method === 'GET' && path === CALLBACK_PATH) return connected(res, url);
+  if ((path === '/v1/desk' || path.startsWith('/v1/desk/')) && !isDeskOriginAllowed(req)) {
+    json(res, 403, { error: 'Cross-origin Desk request refused.' });
+    return;
+  }
+  if (method === 'GET' && path === '/v1/desk/session') return deskSession(req, res);
+  if (method === 'POST' && path === '/v1/desk/pair') return deskPair(req, res);
+  if (method === 'POST' && path === '/v1/desk/replies/enable') return deskEnableReplies(req, res, url);
+  if (method === 'POST' && path === '/v1/desk/claim') return deskClaim(req, res, url);
+  const deskPairingPath = method === 'DELETE' ? DESK_PAIRING_PATH_RE.exec(path) : null;
+  if (deskPairingPath) return deskRemovePairing(req, res, deskPairingPath[1], url);
 
   const replyPath = method === 'POST' ? MESSAGES_PATH_RE.exec(path) : null;
+  const deskReplyPath = method === 'POST' ? DESK_MESSAGES_PATH_RE.exec(path) : null;
+  const deskUpload = method === 'POST' && path === '/v1/desk/uploads';
+  if (deskReplyPath || deskUpload) {
+    const sender = await authenticateDesk(req, 'send', url);
+    if (sender === 'csrf') {
+      if (deskUpload) res.setHeader('connection', 'close');
+      json(res, 403, { error: 'Missing required Desk request header.' });
+    } else if (!sender) {
+      if (deskUpload) res.setHeader('connection', 'close');
+      json(res, 401, { error: 'This browser can no longer send. Enable replies again.' });
+    } else if (deskReplyPath) await reply(req, res, deskReplyPath[1], sender, true);
+    else await upload(req, res, sender);
+    return;
+  }
   if (replyPath || (method === 'POST' && path === '/v1/uploads')) {
     const sender = await authenticate(req, 'send');
     if (!sender) {
@@ -397,6 +824,40 @@ async function route(req: IncomingMessage, res: ServerResponse, url: URL): Promi
   const callPath = method === 'POST' ? CALL_PATH_RE.exec(path) : null;
   const dmCallPath = method === 'POST' ? DM_CALL_PATH_RE.exec(path) : null;
   const messagesPath = method === 'GET' ? MESSAGES_PATH_RE.exec(path) : null;
+  const deskMessagesPath = method === 'GET' ? DESK_MESSAGES_PATH_RE.exec(path) : null;
+  const deskTriagePath = method === 'POST' ? DESK_TRIAGE_PATH_RE.exec(path) : null;
+  const deskArtifactPath = method === 'GET' ? DESK_ARTIFACT_PATH_RE.exec(path) : null;
+  if ((method === 'GET' && path === '/v1/desk') || deskMessagesPath || deskTriagePath || deskArtifactPath) {
+    const device = await authenticateDesk(req, 'read', url);
+    if (device === 'csrf') {
+      json(res, 403, { error: 'Missing required Desk request header.' });
+      return;
+    }
+    if (!device) {
+      json(res, 401, { error: 'This device is not paired.' });
+      return;
+    }
+    if (deskMessagesPath) return messages(res, deskMessagesPath[1], device, true);
+    if (deskTriagePath) return deskTriage(req, res, deskTriagePath[1], device);
+    if (deskArtifactPath) return deskArtifact(res, deskArtifactPath[1], deskArtifactPath[2], device);
+    const { searchParams } = url;
+    const rawInclude = searchParams.get('include');
+    const include: DeskFilters['include'] = rawInclude === 'snoozed' || rawInclude === 'done' ? rawInclude : 'active';
+    const filters: DeskFilters = {
+      workgroup: searchParams.get('workgroup') || null,
+      channel: searchParams.get('channel') || null,
+      agent: searchParams.get('agent') || null,
+      q: searchParams.get('q'),
+      include,
+      hideCron: searchParams.get('hideCron') !== 'false',
+    };
+    json(
+      res,
+      200,
+      await listDesk(device.user_id, filters, () => !overLimit(recentTextWalks, device.id, TEXT_WALK_LIMITS)),
+    );
+    return;
+  }
   const known =
     (method === 'DELETE' && path === '/v1/device') ||
     (method === 'GET' && (path === '/v1/threads' || path === '/v1/places')) ||

@@ -26,15 +26,21 @@ export interface WalkRequest {
   scopes: WalkScope[];
   /** Per tenant, so one tenant's matches never crowd out another's. */
   maxThreads: number;
+  /** When true, hits also carry `agentGroupId` and `channelType` so callers can verify the surviving source wiring. */
+  includeAgents?: boolean;
 }
 
 export interface ThreadHit {
   workgroupId: string;
   threadRef: string;
+  agentGroupId?: string;
+  channelType?: string;
 }
 
 interface HitRow {
   at: bigint;
+  agent_group_id: string | null;
+  channel_type: string | null;
   platform_id: string | null;
   thread_id: string | null;
   role: string;
@@ -55,7 +61,7 @@ const ROWS_PER_READ = 1000;
 const BUSY_WAIT_MS = 200;
 
 const readHits = (table: string) => `
-  SELECT hit.rowid AS at, a.platform_id, a.thread_id, a.role, a.sent_at
+  SELECT hit.rowid AS at, a.agent_group_id, a.channel_type, a.platform_id, a.thread_id, a.role, a.sent_at
     FROM (SELECT rowid FROM ${table}
            WHERE ${table} MATCH ? AND rowid < ?
            ORDER BY rowid DESC LIMIT ?) hit
@@ -103,18 +109,34 @@ export function walkArchiveText(request: WalkRequest, found: (hits: ThreadHit[])
       // would start over from the newest row.
       const read = db.prepare(readHits(archiveSearchTable(walk.partitionId))).safeIntegers();
       const match = matchFor(request.match, walk.scopeTokens);
-      const seen = new Set<string>();
+      const seenThreads = new Set<string>();
+      const seenKeys = new Set<string>();
       let before = BigInt(Number.MAX_SAFE_INTEGER);
-      while (seen.size < maxThreads) {
+      while (seenThreads.size < maxThreads) {
         const rows = read.all(match, before, ROWS_PER_READ) as HitRow[];
         const fresh: ThreadHit[] = [];
         for (const row of rows) {
           if (!row.platform_id || row.role === 'system') continue;
           if (Date.parse(row.sent_at) < windowStart) continue;
           const threadRef = row.thread_id || row.platform_id;
-          if (seen.has(threadRef) || seen.size >= maxThreads) continue;
-          seen.add(threadRef);
-          fresh.push({ workgroupId: walk.workgroupId, threadRef });
+          if (!seenThreads.has(threadRef) && seenThreads.size >= maxThreads) continue;
+          if (request.includeAgents) {
+            if (!row.agent_group_id || !row.channel_type) continue;
+            const key = `${threadRef}\0${row.agent_group_id}\0${row.channel_type}`;
+            if (seenKeys.has(key)) continue;
+            seenThreads.add(threadRef);
+            seenKeys.add(key);
+            fresh.push({
+              workgroupId: walk.workgroupId,
+              threadRef,
+              agentGroupId: row.agent_group_id,
+              channelType: row.channel_type,
+            });
+          } else {
+            if (seenThreads.has(threadRef)) continue;
+            seenThreads.add(threadRef);
+            fresh.push({ workgroupId: walk.workgroupId, threadRef });
+          }
         }
         if (fresh.length > 0) found(fresh);
         if (rows.length < ROWS_PER_READ) break;

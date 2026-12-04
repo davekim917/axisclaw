@@ -31,6 +31,7 @@ import { isHumanChatSdkContent } from '../../task-list-host.js';
 import { parseUtcTimestampMs } from '../../thread-context.js';
 import type { MessagingGroup, Session } from '../../types.js';
 import { getUser } from '../permissions/db/users.js';
+import { ownerOnlyAdmission } from '../permissions/owner-only.js';
 import {
   type CallPlace,
   discordThreadKind,
@@ -178,6 +179,8 @@ interface Wiring extends AgentInChannel, ChannelFacts, ThreadPolicyFacts {
 interface ThreadRow extends AgentInChannel, SessionFacts, ChannelFacts {
   id: string;
   last_active: string | null;
+  container_status: string | null;
+  last_outbound_at: string | null;
   title: string | null;
   title_generated_at: string | null;
   channel_name: string | null;
@@ -189,6 +192,56 @@ interface ThreadRow extends AgentInChannel, SessionFacts, ChannelFacts {
   /** On a task session's row, the post its thread grew from, which places the row in that thread of the channel. */
   anchor: string | null;
   starter_id: string | null;
+}
+
+export interface DeskPendingApproval {
+  approval_id: string;
+  session_id: string | null;
+  agent_group_id: string | null;
+  channel_type: string | null;
+  platform_id: string | null;
+  thread_id: string | null;
+  approver_user_id: string | null;
+  action: string;
+  title: string;
+  created_at: string;
+}
+
+export interface DeskPoolAgent {
+  sessionId: string;
+  rawSessionId: string;
+  agentGroupId: string;
+  channelType: string;
+  name: string;
+  avatarUrl: string | null;
+  containerStatus: string | null;
+  lastActive: string | null;
+  lastOutboundAt: string | null;
+}
+
+export interface DeskPoolThread {
+  threadKey: string;
+  workgroupId: string;
+  workgroupName: string;
+  platform: CallPlace['platform'];
+  platformId: string;
+  threadId: string | null;
+  threadRef: string;
+  channelKey: string;
+  channelName: string | null;
+  title: string;
+  lastActiveAt: string;
+  dmWith: string | null;
+  isTask: boolean;
+  starterId: string | null;
+  agents: DeskPoolAgent[];
+}
+
+export interface DeskPoolResult {
+  threads: DeskPoolThread[];
+  workgroups: ThreadList['workgroups'];
+  channels: Channel[];
+  textCutShort?: true;
 }
 
 /** Who is in a one-to-one DM never changes, so the person's own DM takes no platform check. */
@@ -425,11 +478,48 @@ const seenChannelKey = (userId: string, platformId: string) => JSON.stringify([u
 const hasSeenChannel = (userId: string, platformId: string) =>
   Date.now() < (seenChannels.get(seenChannelKey(userId, platformId)) ?? 0);
 
+interface BoundedRank<T extends { sessions: Checkable<ChannelFacts>[] }, K> {
+  upperBound: (item: T) => K;
+  visibleKey: (item: T, surviving: T['sessions']) => K | null;
+  compare: (a: K, b: K) => number;
+}
+
+class TopKPage<T, K> {
+  private readonly entries: Array<{ item: T; key: K }> = [];
+  constructor(
+    private readonly limit: number,
+    private readonly compare: (a: K, b: K) => number,
+  ) {}
+
+  remainingNeeded(): number {
+    return Math.max(0, this.limit - this.entries.length);
+  }
+
+  canBeat(bound: K): boolean {
+    if (this.entries.length < this.limit) return true;
+    return this.compare(bound, this.entries[this.limit - 1].key) < 0;
+  }
+
+  add(item: T, key: K): void {
+    if (this.limit <= 0) return;
+    if (!this.canBeat(key)) return;
+    let idx = this.entries.length;
+    while (idx > 0 && this.compare(key, this.entries[idx - 1].key) < 0) idx -= 1;
+    this.entries.splice(idx, 0, { item, key });
+    if (this.entries.length > this.limit) this.entries.length = this.limit;
+  }
+
+  items(): T[] {
+    return this.entries.map((entry) => entry.item);
+  }
+}
+
 /** Newest first and stopping at the limit, so a person's list never pages the platform for threads it won't show. */
-async function checkInOrder<T extends { sessions: Checkable<ChannelFacts>[] }>(
+async function checkInOrder<T extends { sessions: Checkable<ChannelFacts>[] }, K = never>(
   all: T[],
   userId: string,
   limit: number,
+  rank?: BoundedRank<T, K>,
 ): Promise<void> {
   const checks: ListChecks = { reads: new Map(), newChecksLeft: NEW_CHECKS_PER_LIST, retryFailed: false };
   let timer: NodeJS.Timeout | undefined;
@@ -442,10 +532,27 @@ async function checkInOrder<T extends { sessions: Checkable<ChannelFacts>[] }>(
   try {
     for (const retryFailed of [false, true]) {
       checks.retryFailed = retryFailed;
+      const page = rank ? new TopKPage<T, K>(limit, rank.compare) : null;
       let kept = 0;
-      for (let at = 0; at < all.length && kept < limit && checks.newChecksLeft > 0; at += VISIBILITY_BATCH) {
-        const batch = await Promise.all(
-          all.slice(at, at + VISIBILITY_BATCH).map(async (thread) => {
+      let at = 0;
+      while (at < all.length && checks.newChecksLeft > 0) {
+        if (page) {
+          if (!page.canBeat(rank!.upperBound(all[at]))) break;
+        } else if (kept >= limit) {
+          break;
+        }
+        const maxBatch = page
+          ? Math.min(VISIBILITY_BATCH, page.remainingNeeded() || VISIBILITY_BATCH)
+          : VISIBILITY_BATCH;
+        const batch: T[] = [];
+        while (at < all.length && batch.length < maxBatch) {
+          if (page && !page.canBeat(rank!.upperBound(all[at]))) break;
+          batch.push(all[at]);
+          at += 1;
+        }
+        if (batch.length === 0) break;
+        const results = await Promise.all(
+          batch.map(async (thread) => {
             const seen = await Promise.all(
               thread.sessions.map(({ row, place }) =>
                 'dm' in place
@@ -453,10 +560,18 @@ async function checkInOrder<T extends { sessions: Checkable<ChannelFacts>[] }>(
                   : Promise.race([seenThroughCache(place, row.channel_type, userId, checks), expired]),
               ),
             );
-            return seen.some(Boolean);
+            return { thread, seen };
           }),
         );
-        kept += batch.filter(Boolean).length;
+        for (const { thread, seen } of results) {
+          if (page && rank) {
+            const surviving = thread.sessions.filter((_, idx) => seen[idx] === true) as T['sessions'];
+            const key = surviving.length > 0 ? rank.visibleKey(thread, surviving) : null;
+            if (key !== null) page.add({ ...thread, sessions: surviving }, key);
+          } else if (seen.some(Boolean)) {
+            kept += 1;
+          }
+        }
       }
     }
   } finally {
@@ -468,17 +583,18 @@ async function checkInOrder<T extends { sessions: Checkable<ChannelFacts>[] }>(
  * Answers with the rows whose checks have passed by the time the checks finish or the wait runs out, whichever comes
  * first. A check still out keeps its row hidden and goes on in the background, so a later poll lists it.
  */
-async function keepVisible<T extends { sessions: Checkable<ChannelFacts>[] }>(
+async function keepVisible<T extends { sessions: Checkable<ChannelFacts>[] }, K = never>(
   all: T[],
   userId: string,
   limit: number,
+  rank?: BoundedRank<T, K>,
 ): Promise<{ kept: T[]; pending: number }> {
   let timer: NodeJS.Timeout | undefined;
   const waited = new Promise<void>((resolve) => {
     timer = setTimeout(resolve, LIST_WAIT_MS);
   });
   try {
-    await Promise.race([checkInOrder(all, userId, limit), waited]);
+    await Promise.race([checkInOrder(all, userId, limit, rank), waited]);
   } finally {
     clearTimeout(timer);
   }
@@ -487,6 +603,20 @@ async function keepVisible<T extends { sessions: Checkable<ChannelFacts>[] }>(
     if (entry?.failed) return false;
     return entry && Date.now() < entry.until ? entry.answer : undefined;
   };
+  if (rank) {
+    const page = new TopKPage<T, K>(limit, rank.compare);
+    for (const thread of all) {
+      if (!page.canBeat(rank.upperBound(thread))) break;
+      const answers = thread.sessions.map(({ row, place }) => ('dm' in place ? true : answer(place, row.channel_type)));
+      const sessions = thread.sessions.filter((_, index) => answers[index] === true) as T['sessions'];
+      const key = sessions.length > 0 ? rank.visibleKey(thread, sessions) : null;
+      if (key !== null) page.add({ ...thread, sessions }, key);
+    }
+    const kept = page.items();
+    for (const { row } of kept.flatMap((thread) => thread.sessions))
+      seenChannels.set(seenChannelKey(userId, row.platform_id), Date.now() + SEEN_CHANNEL_TTL_MS);
+    return { kept, pending: 0 };
+  }
   const kept: T[] = [];
   let pending = 0;
   for (const thread of all) {
@@ -820,55 +950,105 @@ export const opaqueId = (value: string) =>
 
 const opaqueKey = (workgroupId: string, ref: string) => opaqueId(JSON.stringify([workgroupId, ref]));
 
-async function summarize(
+async function summarizeBase(
   { rows, sessions }: PooledThread,
   nameOf: AgentNames,
   channelNameOf: ChannelNamer,
-): Promise<Thread> {
-  const [{ workgroup_id, workgroup_name, platform_id, thread_ref, thread_title, thread_active }] = rows;
+  visibleOnly = false,
+): Promise<{ base: DeskPoolThread; place: ListedPlace }> {
+  const titleRows = visibleOnly ? sessions.map(({ row }) => row) : rows;
+  const [{ workgroup_id, workgroup_name, platform_id, thread_id, thread_ref, thread_title, thread_active }] = titleRows;
   const [{ place }] = sessions;
   const newestPerAgent = new Map<string, ThreadRow>();
-  for (const { row } of sessions)
-    if (!newestPerAgent.has(row.agent_group_id)) newestPerAgent.set(row.agent_group_id, row);
-  const agents = await Promise.all(
+  for (const { row } of sessions) {
+    const key = visibleOnly ? sourceWiringKey(row.agent_group_id, row.channel_type) : row.agent_group_id;
+    if (!newestPerAgent.has(key)) newestPerAgent.set(key, row);
+  }
+  const visibleLastActiveAt = visibleOnly
+    ? (titleRows.reduce<string | null>((best, row) => {
+        const ms = parseUtcTimestampMs(row.last_active);
+        if (ms === null) return best;
+        const bestMs = best ? (parseUtcTimestampMs(best) ?? -Infinity) : -Infinity;
+        return ms > bestMs ? row.last_active : best;
+      }, null) ??
+      titleRows[0].last_active ??
+      '')
+    : thread_active;
+  const agents: DeskPoolAgent[] = await Promise.all(
     [...newestPerAgent.values()].map(async (row) => ({
       sessionId: row.anchor ? taskCallId(row.id, row.thread_ref) : row.id,
+      rawSessionId: row.id,
       agentGroupId: row.agent_group_id,
+      channelType: row.channel_type,
       name: await nameOf(row),
       avatarUrl: await botAvatar(row.channel_type),
+      containerStatus: row.container_status,
+      lastActive: row.last_active,
+      lastOutboundAt: row.last_outbound_at,
     })),
   );
   agents.sort((a, b) => a.name.localeCompare(b.name));
   // A DM's messaging group is named for the person in it, which is no channel.
   const dmWith = 'dm' in place ? dmWithOf(agents.map((agent) => agent.name)) : null;
-  const named = rows.find((row) => row.channel_name);
+  const named = titleRows.find((row) => row.channel_name);
   const channelName = dmWith === null && named ? channelNameOf(named) : null;
   const started = sessions.find(({ row }) => row.anchor !== null)?.row;
   const title =
     (started && (thread_title?.trim() || starterLine(started))) ||
-    shownThreadTitle(thread_title, rows, (row) => parseUtcTimestampMs(row.last_active) ?? 0) ||
+    shownThreadTitle(thread_title, titleRows, (row) => parseUtcTimestampMs(row.last_active) ?? 0) ||
     (await firstHumanWords(sessions.filter(({ row }) => row.anchor === null))) ||
     channelName ||
     (dmWith === null ? 'Thread' : `DM with ${dmWith}`);
-  const inRoom = sessions.flatMap(({ row }) => {
+  const isTask = started !== undefined || sessions.every(({ row }) => isTaskThread(row.thread_id));
+  return {
+    place,
+    base: {
+      threadKey: opaqueKey(workgroup_id, thread_ref),
+      workgroupId: workgroup_id,
+      workgroupName: workgroup_name || workgroup_id,
+      platform: place.platform,
+      platformId: platform_id,
+      threadId: thread_id,
+      threadRef: thread_ref,
+      channelKey: opaqueKey(workgroup_id, platform_id),
+      channelName,
+      title: capped(title, TITLE_MAX_CHARS),
+      lastActiveAt: visibleLastActiveAt,
+      dmWith,
+      isTask,
+      starterId: started?.starter_id ?? null,
+      agents,
+    },
+  };
+}
+
+async function summarize(thread: PooledThread, nameOf: AgentNames, channelNameOf: ChannelNamer): Promise<Thread> {
+  const { base, place } = await summarizeBase(thread, nameOf, channelNameOf);
+  const agents: ThreadAgent[] = base.agents.map(({ sessionId, agentGroupId, name, avatarUrl }) => ({
+    sessionId,
+    agentGroupId,
+    name,
+    avatarUrl,
+  }));
+  const inRoom = thread.sessions.flatMap(({ row }) => {
     const people = groupCallPeople(row.id);
     return people?.length ? [{ row, people }] : [];
   })[0];
   const dmCalls = 'dm' in place ? await callableInDm(agents, place.userId) : [];
   return {
-    threadKey: opaqueKey(workgroup_id, thread_ref),
-    workgroupId: workgroup_id,
-    workgroupName: workgroup_name || workgroup_id,
-    platform: place.platform,
-    channelKey: opaqueKey(workgroup_id, platform_id),
-    channelName,
-    title: capped(title, TITLE_MAX_CHARS),
-    lastActiveAt: thread_active,
-    agents: dmWith === null ? agents : [],
-    ...(dmWith === null ? {} : { dmWith, dmCalls }),
+    threadKey: base.threadKey,
+    workgroupId: base.workgroupId,
+    workgroupName: base.workgroupName,
+    platform: base.platform,
+    channelKey: base.channelKey,
+    channelName: base.channelName,
+    title: base.title,
+    lastActiveAt: base.lastActiveAt,
+    agents: base.dmWith === null ? agents : [],
+    ...(base.dmWith === null ? {} : { dmWith: base.dmWith, dmCalls }),
     // An app build without `dmCalls` would offer Join on the group route, which refuses a DM.
     call:
-      inRoom && dmWith === null
+      inRoom && base.dmWith === null
         ? {
             sessionId: inRoom.row.id,
             agentName: await nameOf(inRoom.row),
@@ -885,19 +1065,41 @@ async function callableInDm<A extends { agentGroupId: string }>(agents: A[], use
   return withCentralSync(() => enabled.filter((agent) => mayCall(userId, agent.agentGroupId)), 'mobile DM calls');
 }
 
-/** The wirings this person could call through right now, as far as anything short of the platform can tell. */
-async function callableWirings(userId: string): Promise<Wiring[]> {
-  if (!groupCallsConfigured()) return [];
-  const wirings = (await getDb().all<Wiring>(WIRINGS_SQL)).filter(
-    (wiring) => voiceCallsEnabledFor(wiring.agent_group_id) && ownPlace(wiring, null, userId),
+async function filterOwnerOnlyWirings(wirings: Wiring[], identities: string[]): Promise<Wiring[]> {
+  if (wirings.length === 0) return [];
+  const checks = await Promise.all(
+    wirings.map(async (wiring) => {
+      const verdicts = await Promise.all(
+        identities.map((id) => ownerOnlyAdmission(id, wiring.agent_group_id, wiring.channel_type)),
+      );
+      if (verdicts.every((v) => v === null)) return true;
+      return verdicts.includes('admit');
+    }),
   );
+  return wirings.filter((_, idx) => checks[idx]);
+}
+
+async function accessibleWirings(userId: string, enforceOwnerOnly: boolean): Promise<Wiring[]> {
+  const wirings = (await getDb().all<Wiring>(WIRINGS_SQL)).filter((wiring) => ownPlace(wiring, null, userId));
   const groups = [...new Set(wirings.map((wiring) => wiring.agent_group_id))];
   const identities = await identitiesOf(userId);
   const allowed = await withCentralSync(
     () => new Set(groups.filter((group) => identities.some((id) => mayCall(id, group)))),
     'mobile thread list access',
   );
-  return wirings.filter((wiring) => allowed.has(wiring.agent_group_id));
+  const candidates = wirings.filter((wiring) => allowed.has(wiring.agent_group_id));
+  return enforceOwnerOnly ? filterOwnerOnlyWirings(candidates, identities) : candidates;
+}
+
+/** The wirings this person may access in Desk, enforcing owner-only Slack policies regardless of voice-call settings. */
+function deskVisibleWirings(userId: string): Promise<Wiring[]> {
+  return accessibleWirings(userId, true);
+}
+
+/** The wirings this person could call through right now, as far as anything short of the platform can tell. */
+async function callableWirings(userId: string): Promise<Wiring[]> {
+  if (!groupCallsConfigured()) return [];
+  return (await accessibleWirings(userId, false)).filter((wiring) => voiceCallsEnabledFor(wiring.agent_group_id));
 }
 
 function workgroupsOf(wirings: Wiring[]): ThreadList['workgroups'] {
@@ -949,6 +1151,128 @@ async function agentsNamed(wirings: Wiring[], text: string, nameOf: AgentNames):
  * order reaches each thread's rows through `idx_sessions_lookup`, one messaging group per sibling bot. Opening a call
  * writes nothing to `last_active`, so a room with people in it counts as recent by itself.
  */
+export const sourceWiringKey = (agentGroupId: string, channelType: string) =>
+  JSON.stringify([agentGroupId, channelType]);
+
+export function isApprovalVisibleOnThread(
+  ap: Pick<
+    DeskPendingApproval,
+    'session_id' | 'agent_group_id' | 'channel_type' | 'platform_id' | 'thread_id' | 'approver_user_id'
+  >,
+  thread: {
+    platformId: string;
+    threadId: string | null;
+    sessionIds: ReadonlySet<string>;
+    wirings: ReadonlySet<string>;
+  },
+  userIdentitySet: ReadonlySet<string>,
+): boolean {
+  if (ap.agent_group_id === null || ap.channel_type === null) return false;
+  const wiringMatches = thread.wirings.has(sourceWiringKey(ap.agent_group_id, ap.channel_type));
+  if (!wiringMatches) return false;
+  const routeMatches = ap.platform_id === thread.platformId && (ap.thread_id ?? null) === (thread.threadId ?? null);
+  if (routeMatches) return true;
+  return (
+    ap.session_id !== null &&
+    thread.sessionIds.has(ap.session_id) &&
+    ap.thread_id === null &&
+    ap.platform_id !== thread.platformId &&
+    ap.approver_user_id !== null &&
+    userIdentitySet.has(ap.approver_user_id)
+  );
+}
+
+export async function loadPendingApprovals(): Promise<DeskPendingApproval[]> {
+  return getDb().all<DeskPendingApproval>(
+    `SELECT approval_id, session_id, agent_group_id, channel_type, platform_id, thread_id, approver_user_id, action, title, created_at
+       FROM pending_approvals
+      WHERE status = 'pending'
+      ORDER BY created_at ASC`,
+  );
+}
+
+function anchorApprovalMatcher(
+  wirings: Wiring[],
+  pendingRows: readonly DeskPendingApproval[],
+  userIdentitySet: ReadonlySet<string>,
+): (anchor: TaskAnchor) => boolean {
+  if (pendingRows.length === 0) return () => false;
+  const wiredKeys = new Set(wirings.map((w) => JSON.stringify([w.agent_group_id, w.channel_type, w.platform_id])));
+  return (anchor: TaskAnchor) => {
+    if (!wiredKeys.has(JSON.stringify([anchor.agentGroupId, anchor.channelType, anchor.platformId]))) return false;
+    const thread = {
+      platformId: anchor.platformId,
+      threadId: anchorThreadId(anchor),
+      sessionIds: new Set([anchor.sessionId]),
+      wirings: new Set([sourceWiringKey(anchor.agentGroupId, anchor.channelType)]),
+    };
+    return pendingRows.some((ap) => isApprovalVisibleOnThread(ap, thread, userIdentitySet));
+  };
+}
+
+async function approvalPinnedSessions(
+  wirings: Wiring[],
+  pendingRows: readonly DeskPendingApproval[],
+  userIdentitySet: ReadonlySet<string>,
+): Promise<Set<string>> {
+  const pinned = new Set<string>();
+  if (pendingRows.length === 0 || wirings.length === 0) return pinned;
+  const mgIds = [...new Set(wirings.map((w) => w.messaging_group_id))];
+  const sessionIds = [...new Set(pendingRows.map((p) => p.session_id).filter((id): id is string => id !== null))];
+  const threadIds = [...new Set(pendingRows.map((p) => p.thread_id).filter((id): id is string => id !== null))];
+  const rootPlatforms = [
+    ...new Set(
+      pendingRows.filter((p) => p.thread_id === null && p.platform_id !== null).map((p) => p.platform_id as string),
+    ),
+  ];
+  const clauses: string[] = [];
+  const args: string[] = [];
+  if (sessionIds.length > 0) {
+    clauses.push(`s.id IN (${sessionIds.map(() => '?').join(', ')})`);
+    args.push(...sessionIds);
+  }
+  if (threadIds.length > 0) {
+    clauses.push(`s.thread_id IN (${threadIds.map(() => '?').join(', ')})`);
+    args.push(...threadIds);
+  }
+  if (rootPlatforms.length > 0) {
+    clauses.push(`(s.thread_id IS NULL AND mg.platform_id IN (${rootPlatforms.map(() => '?').join(', ')}))`);
+    args.push(...rootPlatforms);
+  }
+  if (clauses.length === 0) return pinned;
+  const wiredSet = new Set(wirings.map(agentKey));
+  const candidates = await getDb().all<{
+    id: string;
+    agent_group_id: string;
+    messaging_group_id: string;
+    channel_type: string;
+    platform_id: string;
+    thread_id: string | null;
+  }>(
+    `SELECT s.id, s.agent_group_id, s.messaging_group_id, mg.channel_type, mg.platform_id, s.thread_id
+       FROM sessions s
+       JOIN messaging_groups mg ON mg.id = s.messaging_group_id
+      WHERE s.status = 'active' AND s.archived_at IS NULL
+        AND s.messaging_group_id IN (${mgIds.map(() => '?').join(', ')})
+        AND (${clauses.join(' OR ')})`,
+    ...mgIds,
+    ...args,
+  );
+  for (const row of candidates) {
+    if (!wiredSet.has(agentKey(row))) continue;
+    const thread = {
+      platformId: row.platform_id,
+      threadId: row.thread_id,
+      sessionIds: new Set([row.id]),
+      wirings: new Set([sourceWiringKey(row.agent_group_id, row.channel_type)]),
+    };
+    if (pendingRows.some((ap) => isApprovalVisibleOnThread(ap, thread, userIdentitySet))) {
+      pinned.add(row.id);
+    }
+  }
+  return pinned;
+}
+
 function threadRows(
   wirings: Wiring[],
   since: string,
@@ -956,6 +1280,7 @@ function threadRows(
   onCall: Set<string>,
   dms: OwnDms,
   anchors: TaskAnchor[],
+  deskMode = false,
 ): Promise<ThreadRow[]> {
   const anchored = anchorsTable(anchors);
   const platformIds = [...new Set(wirings.map((wiring) => wiring.platform_id))];
@@ -968,6 +1293,11 @@ function threadRows(
     : '';
   const ownDmGroupsOnlyArgs = dmPlatformIds.length ? [...dmIds, ...dmPlatformIds] : [];
   const occupied = onCall.size > 0 ? `OR s.id IN (${[...onCall].map(() => '?').join(', ')})` : '';
+  const deskWiringFilter = deskMode
+    ? `AND s.status = 'active' AND s.archived_at IS NULL
+          AND (s.agent_group_id, s.messaging_group_id) IN (VALUES ${wirings.map(() => '(?, ?)').join(', ')})`
+    : '';
+  const deskWiringArgs = deskMode ? wirings.flatMap((w) => [w.agent_group_id, w.messaging_group_id]) : [];
   const like = search && `%${search.text.replace(LIKE_SPECIAL_RE, '\\$&')}%`;
   const namedAgents = search?.agents.length
     ? `OR (status = 'active' AND archived_at IS NULL
@@ -994,24 +1324,27 @@ function threadRows(
          JOIN messaging_groups mg ON mg.id = s.messaging_group_id
          JOIN agent_groups ag ON ag.id = s.agent_group_id
         WHERE s.status = 'active' AND s.archived_at IS NULL
+          ${deskWiringFilter}
           AND (datetime(s.last_active) >= datetime(?) ${occupied})
           AND mg.platform_id IN (${platformIds.map(() => '?').join(', ')})
           ${ownDmGroupsOnly}
         GROUP BY 1, 2, 3
      ), pool AS (
        SELECT s.id, s.agent_group_id, s.messaging_group_id, s.thread_id, s.status, s.archived_at, s.last_active,
+              s.container_status, s.last_outbound_at,
               s.title, s.title_generated_at, mg.channel_type, mg.platform_id, mg.name AS channel_name,
               recent.workgroup_id, recent.thread_active,
               COALESCE(s.thread_id, mg.platform_id) AS thread_ref,
               t.title AS thread_title, ${SCOPE_NAME_SQL} AS scope_name, NULL AS anchor, NULL AS starter_id
          FROM recent
         CROSS JOIN messaging_groups mg ON mg.platform_id = recent.platform_id ${ownDmGroupsOnly}
-        CROSS JOIN sessions s ON s.messaging_group_id = mg.id AND s.thread_id IS recent.thread_id
+        CROSS JOIN sessions s ON s.messaging_group_id = mg.id AND s.thread_id IS recent.thread_id ${deskWiringFilter}
          JOIN agent_groups ag
            ON ag.id = s.agent_group_id AND ${SCOPE_ID_SQL} = recent.workgroup_id
          LEFT JOIN thread_titles t ON t.thread_id = s.thread_id
         UNION ALL
        SELECT s.id, s.agent_group_id, mg.id, ${ANCHOR_THREAD_SQL}, s.status, s.archived_at, a.created_at,
+              s.container_status, s.last_outbound_at,
               NULL, NULL, mg.channel_type, mg.platform_id, mg.name,
               ${SCOPE_ID_SQL}, a.created_at, ${ANCHOR_THREAD_SQL}, t.title, ${SCOPE_NAME_SQL}, a.thread_platform_id,
               a.starter_id
@@ -1024,11 +1357,13 @@ function threadRows(
        LEFT JOIN workgroups w ON w.id = pool.workgroup_id
       ORDER BY ${like ? 'named DESC,' : ''} thread_active DESC, pool.last_active DESC`,
     ...anchored.args,
+    ...deskWiringArgs,
     since,
     ...onCall,
     ...platformIds,
     ...ownDmGroupsOnlyArgs,
     ...ownDmGroupsOnlyArgs,
+    ...deskWiringArgs,
     ...(like ? [like, like, like] : []),
     ...(search?.agents ?? []).flatMap((agent) => [agent.agent_group_id, agent.messaging_group_id]),
     ...(search?.inMessages ?? []).flatMap((hit) => [hit.workgroupId, hit.threadRef]),
@@ -1098,6 +1433,7 @@ async function findInMessagesOf(
   text: string,
   since: string,
   mayWalk: () => boolean,
+  includeAgents = false,
 ): Promise<TextMatches> {
   if (!archiveSearchAvailable()) return { threads: [], cutShort: true };
   const match = archiveTextMatch(text);
@@ -1126,6 +1462,7 @@ async function findInMessagesOf(
     since,
     scopes,
     maxThreads: TEXT_MATCHED_THREADS,
+    ...(includeAgents ? { includeAgents: true } : {}),
   });
   return unchecked ? { ...found, cutShort: true } : found;
 }
@@ -1151,7 +1488,9 @@ function anchorPostsSaying(
       if (!wiring || !starterId) return [];
       const tenantKey = archiveTenantKey(wiring.tenant_workgroup_id, wiring.agent_group_id);
       const threadRef = anchorThreadId({ platformId, threadPlatformId });
-      return [{ starterId, tenantKey, hit: { workgroupId: wiring.workgroup_id, threadRef } }];
+      return [
+        { starterId, tenantKey, hit: { workgroupId: wiring.workgroup_id, threadRef, agentGroupId, channelType } },
+      ];
     })
     .slice(0, TEXT_MATCHED_THREADS);
   const byTenant = new Map<string, string[]>();
@@ -1166,53 +1505,202 @@ function anchorPostsSaying(
   });
 }
 
+async function summarizeDesk(
+  thread: PooledThread,
+  nameOf: AgentNames,
+  channelNameOf: ChannelNamer,
+): Promise<DeskPoolThread> {
+  return (await summarizeBase(thread, nameOf, channelNameOf, true)).base;
+}
+
+async function resolveVisiblePool(
+  userId: string,
+  filters: ThreadFilters,
+  mayWalk: () => boolean,
+  progress: ListProgress,
+  includeNonVoice: boolean,
+): Promise<{
+  visible: PooledThread[];
+  workgroups: ThreadList['workgroups'];
+  channels: Channel[];
+  nameOf: AgentNames;
+  channelNameOf: ChannelNamer;
+  cutShort: boolean;
+  pending: number;
+}> {
+  const baseWirings = includeNonVoice ? await deskVisibleWirings(userId) : await callableWirings(userId);
+  const dms = await ownDms(userId);
+  const userIdentities = includeNonVoice ? await identitiesOf(userId) : [];
+  const rawDmWirings = await dmWirings(dms);
+  const ownDmWirings = includeNonVoice ? await filterOwnerOnlyWirings(rawDmWirings, userIdentities) : rawDmWirings;
+  const allWirings = [...baseWirings, ...ownDmWirings];
+  const nameOf = agentNames();
+  const channels = () => channelsOf(baseWirings, ownDmWirings, userId, nameOf);
+  const workgroups = workgroupsOf(allWirings);
+  const channelNameOf = channelNamer(userId);
+  const wirings = allWirings.filter(
+    ({ workgroup_id, platform_id }) =>
+      (!filters.workgroup || workgroup_id === filters.workgroup) &&
+      (!filters.channel || opaqueKey(workgroup_id, platform_id) === filters.channel),
+  );
+  if (wirings.length === 0) {
+    return { visible: [], workgroups, channels: await channels(), nameOf, channelNameOf, cutShort: false, pending: 0 };
+  }
+
+  const text = capped(filters.q?.trim() ?? '', QUERY_MAX_CHARS);
+  const { windowMs, limit } = text ? SEARCH : BROWSE;
+  const sinceMs = Date.now() - windowMs;
+  const since = new Date(sinceMs).toISOString();
+  if (text) enterStage(progress, 'text');
+  const { threads: inArchive, cutShort } = text
+    ? await findInMessagesOf(userId, wirings, dms, text, since, mayWalk, includeNonVoice)
+    : NO_TEXT_MATCHES;
+  const userIdentitySet = new Set(userIdentities);
+  const pendingRows = includeNonVoice ? await loadPendingApprovals() : [];
+  const keepAnchor = includeNonVoice ? anchorApprovalMatcher(wirings, pendingRows, userIdentitySet) : undefined;
+  const anchors = await taskAnchorsIn([...new Set(wirings.map((wiring) => wiring.platform_id))], since, keepAnchor);
+  const inMessages = text
+    ? [...inArchive, ...anchorPostsSaying(wirings, text, anchors, searchGrant(userId))]
+    : inArchive;
+  const search = text ? { text, agents: await agentsNamed(wirings, text, nameOf), inMessages } : null;
+  const onCall = new Set(occupiedCallSessions());
+  const pinnedApprovals = includeNonVoice
+    ? await approvalPinnedSessions(wirings, pendingRows, userIdentitySet)
+    : new Set<string>();
+  const pinnedForQuery = includeNonVoice ? new Set([...onCall, ...pinnedApprovals]) : onCall;
+  enterStage(progress, 'rows');
+  const rows = await threadRows(wirings, since, search, pinnedForQuery, dms, anchors, includeNonVoice);
+  const pooledRaw = poolByThread(rows, wirings, userId, dms);
+  if (!includeNonVoice) {
+    const pooled = pooledRaw.sort(
+      (a, b) => Number(b.rows.some((r) => onCall.has(r.id))) - Number(a.rows.some((r) => onCall.has(r.id))),
+    );
+    enterStage(progress, 'visibility');
+    const { kept, pending } = await keepVisible(pooled, userId, limit);
+    enterStage(progress, 'summaries');
+    return { visible: kept, workgroups, channels: await channels(), nameOf, channelNameOf, cutShort, pending };
+  }
+
+  const textLower = text.toLowerCase();
+  const matchedAgentKeys = new Set((search?.agents ?? []).map(agentKey));
+  const matchedMessageWirings = new Set(
+    inMessages
+      .filter(
+        (hit): hit is ThreadHit & { agentGroupId: string; channelType: string } =>
+          typeof hit.agentGroupId === 'string' && typeof hit.channelType === 'string',
+      )
+      .map((hit) => JSON.stringify([hit.workgroupId, hit.threadRef, hit.agentGroupId, hit.channelType])),
+  );
+  interface DeskRankKey {
+    named: boolean;
+    urgent: boolean;
+    lastActiveMs: number;
+    threadKey: string;
+  }
+  const compareDeskRank = (a: DeskRankKey, b: DeskRankKey): number =>
+    Number(b.named) - Number(a.named) ||
+    Number(b.urgent) - Number(a.urgent) ||
+    b.lastActiveMs - a.lastActiveMs ||
+    (a.threadKey < b.threadKey ? -1 : a.threadKey > b.threadKey ? 1 : 0);
+  const evaluateDeskRows = (subset: ThreadRow[]): DeskRankKey | null => {
+    if (subset.length === 0) return null;
+    const threadMeta = {
+      platformId: subset[0].platform_id,
+      threadId: subset[0].thread_id,
+      sessionIds: new Set(subset.map((r) => r.id)),
+      wirings: new Set(subset.map((r) => sourceWiringKey(r.agent_group_id, r.channel_type))),
+    };
+    const hasVisibleApproval = pendingRows.some((ap) => isApprovalVisibleOnThread(ap, threadMeta, userIdentitySet));
+    const hasLiveCall = subset.some((row) => onCall.has(row.id));
+    const lastActiveMs = subset.reduce((best, row) => Math.max(best, parseUtcTimestampMs(row.last_active) ?? 0), 0);
+    if (!hasVisibleApproval && !hasLiveCall && lastActiveMs < sinceMs) return null;
+    let matchedByName = false;
+    if (text) {
+      matchedByName =
+        subset.some((row) => matchedAgentKeys.has(agentKey(row))) ||
+        subset.some((row) => {
+          const channel = row.channel_name ? `#${row.channel_name.replace(/^#+/, '')}` : '';
+          return (
+            (row.title ?? '').toLowerCase().includes(textLower) ||
+            (row.thread_title ?? '').toLowerCase().includes(textLower) ||
+            channel.toLowerCase().includes(textLower)
+          );
+        });
+      const matchedByArchive = subset.some((row) =>
+        matchedMessageWirings.has(
+          JSON.stringify([row.workgroup_id, row.thread_ref, row.agent_group_id, row.channel_type]),
+        ),
+      );
+      if (!matchedByName && !matchedByArchive) return null;
+    }
+    return {
+      named: matchedByName,
+      urgent: hasLiveCall || hasVisibleApproval,
+      lastActiveMs,
+      threadKey: opaqueKey(subset[0].workgroup_id, subset[0].thread_ref),
+    };
+  };
+
+  const upperBounds = new Map<PooledThread, DeskRankKey>();
+  const candidates: PooledThread[] = [];
+  for (const thread of pooledRaw) {
+    const bound = evaluateDeskRows(thread.sessions.map(({ row }) => row));
+    if (!bound) continue;
+    upperBounds.set(thread, bound);
+    candidates.push(thread);
+  }
+  candidates.sort((a, b) => compareDeskRank(upperBounds.get(a)!, upperBounds.get(b)!));
+
+  enterStage(progress, 'visibility');
+  const { kept, pending } = await keepVisible(candidates, userId, limit, {
+    upperBound: (thread) => upperBounds.get(thread)!,
+    visibleKey: (_thread, surviving) => evaluateDeskRows(surviving.map(({ row }) => row)),
+    compare: compareDeskRank,
+  });
+  enterStage(progress, 'summaries');
+  return { visible: kept, workgroups, channels: await channels(), nameOf, channelNameOf, cutShort, pending };
+}
+
 async function buildList(
   userId: string,
   filters: ThreadFilters,
   mayWalk: () => boolean,
   progress: ListProgress,
 ): Promise<ThreadList> {
-  const callable = await callableWirings(userId);
-  const dms = await ownDms(userId);
-  const ownDmWirings = await dmWirings(dms);
-  const allWirings = [...callable, ...ownDmWirings];
-  const nameOf = agentNames();
-  const channels = () => channelsOf(callable, ownDmWirings, userId, nameOf);
-  const workgroups = workgroupsOf(allWirings);
-  const wirings = allWirings.filter(
-    ({ workgroup_id, platform_id }) =>
-      (!filters.workgroup || workgroup_id === filters.workgroup) &&
-      (!filters.channel || opaqueKey(workgroup_id, platform_id) === filters.channel),
+  const { visible, workgroups, channels, nameOf, channelNameOf, cutShort, pending } = await resolveVisiblePool(
+    userId,
+    filters,
+    mayWalk,
+    progress,
+    false,
   );
-  if (wirings.length === 0) return { threads: [], workgroups, channels: await channels() };
-
-  const text = capped(filters.q?.trim() ?? '', QUERY_MAX_CHARS);
-  const { windowMs, limit } = text ? SEARCH : BROWSE;
-  const since = new Date(Date.now() - windowMs).toISOString();
-  if (text) enterStage(progress, 'text');
-  const { threads: inArchive, cutShort } = text
-    ? await findInMessagesOf(userId, wirings, dms, text, since, mayWalk)
-    : NO_TEXT_MATCHES;
-  const anchors = await taskAnchorsIn([...new Set(wirings.map((wiring) => wiring.platform_id))], since);
-  const inMessages = text
-    ? [...inArchive, ...anchorPostsSaying(wirings, text, anchors, searchGrant(userId))]
-    : inArchive;
-  const search = text ? { text, agents: await agentsNamed(wirings, text, nameOf), inMessages } : null;
-  const onCall = new Set(occupiedCallSessions());
-  enterStage(progress, 'rows');
-  const rows = await threadRows(wirings, since, search, onCall, dms, anchors);
-  const live = (thread: PooledThread) => thread.rows.some((row) => onCall.has(row.id));
-  const pooled = poolByThread(rows, wirings, userId, dms).sort((a, b) => Number(live(b)) - Number(live(a)));
-  enterStage(progress, 'visibility');
-  const { kept: visible, pending } = await keepVisible(pooled, userId, limit);
-  enterStage(progress, 'summaries');
-  const channelNameOf = channelNamer(userId);
   return {
     threads: await Promise.all(visible.map((thread) => summarize(thread, nameOf, channelNameOf))),
     workgroups,
-    channels: await channels(),
+    channels,
     ...(cutShort ? { textCutShort: true } : {}),
     ...(pending > 0 ? { pending } : {}),
+  };
+}
+
+export async function listDeskPool(
+  userId: string,
+  filters: ThreadFilters,
+  mayWalk: () => boolean,
+): Promise<DeskPoolResult> {
+  const progress: ListProgress = { stage: 'access', enteredAt: Date.now(), msByStage: {} };
+  const { visible, workgroups, channels, nameOf, channelNameOf, cutShort } = await resolveVisiblePool(
+    userId,
+    filters,
+    mayWalk,
+    progress,
+    true,
+  );
+  return {
+    threads: await Promise.all(visible.map((thread) => summarizeDesk(thread, nameOf, channelNameOf))),
+    workgroups,
+    channels,
+    ...(cutShort ? { textCutShort: true } : {}),
   };
 }
 
@@ -1266,6 +1754,7 @@ async function callerIn(
   place: CallPlace,
   pairedId: string,
   seen: Seen,
+  enforceOwnerOnly = false,
 ): Promise<string | null> {
   if (!(await getMessagingGroupAgentByPair(mg.id, agentGroupId))) return null;
   const identities = await identitiesOf(pairedId);
@@ -1275,6 +1764,7 @@ async function callerIn(
     'mobile thread access',
   );
   if (!userId) return null;
+  if (enforceOwnerOnly && (await ownerOnlyAdmission(userId, agentGroupId, mg.channel_type)) === 'refuse') return null;
   return (await seen(place, mg.channel_type, userId)) ? userId : null;
 }
 
@@ -1296,13 +1786,14 @@ export interface TaskThreadCall {
 async function boundTo(
   session: Session,
   threadId: string | null,
+  keepAnchor?: (anchor: TaskAnchor) => boolean,
 ): Promise<{ mg: MessagingGroup; facts: SessionFacts } | null> {
   if (session.messaging_group_id) {
     const mg = await getMessagingGroup(session.messaging_group_id);
     return mg ? { mg, facts: session } : null;
   }
   if (!threadId || !isTaskThread(session.thread_id)) return null;
-  const anchor = (await taskAnchorsOf(session.id)).find((a) => anchorThreadId(a) === threadId);
+  const anchor = (await taskAnchorsOf(session.id, keepAnchor)).find((a) => anchorThreadId(a) === threadId);
   const mg =
     anchor &&
     (await getDb().get<MessagingGroup>(
@@ -1321,13 +1812,15 @@ async function usableBound(
   pairedId: string,
   seen: Seen,
   threadId: string | null,
+  enforceOwnerOnly = false,
+  keepAnchor?: (anchor: TaskAnchor) => boolean,
 ): Promise<{ usable: UsableSession; mg: MessagingGroup } | null> {
   const session = await getSession(sessionId);
-  const bound = session ? await boundTo(session, threadId) : null;
+  const bound = session ? await boundTo(session, threadId, keepAnchor) : null;
   const place = bound ? usablePlace(bound.facts, bound.mg, pairedId) : null;
   if (!session || !bound || !place) return null;
   const agentGroupId = session.agent_group_id;
-  const userId = await callerIn(bound.mg, agentGroupId, place, pairedId, seen);
+  const userId = await callerIn(bound.mg, agentGroupId, place, pairedId, seen, enforceOwnerOnly);
   return userId ? { usable: { sessionId, agentGroupId, userId }, mg: bound.mg } : null;
 }
 
@@ -1365,8 +1858,13 @@ export async function threadForReply(
   pairedId: string,
   reads: DiscordReads,
   threadId: string | null = null,
+  opts: { enforceOwnerOnly?: boolean; freshVisibility?: boolean; keepAnchor?: (anchor: TaskAnchor) => boolean } = {},
 ): Promise<UsableSession | null> {
-  return (await usableBound(sessionId, pairedId, seenRecently(reads), threadId))?.usable ?? null;
+  const seen = opts.freshVisibility ? seenNow : seenRecently(reads);
+  return (
+    (await usableBound(sessionId, pairedId, seen, threadId, opts.enforceOwnerOnly ?? false, opts.keepAnchor))?.usable ??
+    null
+  );
 }
 
 export interface ThreadToRead {
@@ -1406,16 +1904,25 @@ export async function threadToRead(
   threadKey: string,
   pairedId: string,
   reads: DiscordReads = new Map(),
+  opts: { includeNonVoice?: boolean; freshVisibility?: boolean } = {},
 ): Promise<ThreadToRead | null> {
   const dms = await ownDms(pairedId);
-  const wirings = [...(await callableWirings(pairedId)), ...(await dmWirings(dms))];
+  const userIdentities = opts.includeNonVoice ? await identitiesOf(pairedId) : [];
+  const baseWirings = opts.includeNonVoice ? await deskVisibleWirings(pairedId) : await callableWirings(pairedId);
+  const rawDmWirings = await dmWirings(dms);
+  const ownDmWirings = opts.includeNonVoice ? await filterOwnerOnlyWirings(rawDmWirings, userIdentities) : rawDmWirings;
+  const wirings = [...baseWirings, ...ownDmWirings];
   if (wirings.length === 0) return null;
   const wired = new Set(wirings.map(agentKey));
   const channels = [...new Set(wirings.map((wiring) => wiring.messaging_group_id))];
   const inChannels = channels.map(() => '?').join(', ');
+  const keepAnchor = opts.includeNonVoice
+    ? anchorApprovalMatcher(wirings, await loadPendingApprovals(), new Set(userIdentities))
+    : undefined;
   const taskAnchors = await taskAnchorsIn(
     [...new Set(wirings.map((wiring) => wiring.platform_id))],
     new Date(Date.now() - SEARCH.windowMs).toISOString(),
+    keepAnchor,
   );
   const anchors = anchorsTable(taskAnchors);
   const sessions = await getDb().all<KeyedSession>(
@@ -1444,23 +1951,26 @@ export async function threadToRead(
     if (!wired.has(agentKey(row))) continue;
     if (opaqueKey(row.workgroup_id, row.thread_id ?? row.platform_id) !== threadKey) continue;
     anchored ??= row.anchor === null ? undefined : row;
-    if (freshest.has(row.agent_group_id)) continue;
+    const dedupeKey = opts.includeNonVoice ? agentKey(row) : row.agent_group_id;
+    if (freshest.has(dedupeKey)) continue;
     const place = listedPlace(row, pairedId, dms);
-    if (place) freshest.set(row.agent_group_id, { row, place });
+    if (place) freshest.set(dedupeKey, { row, place });
   }
-  const agents = [...freshest.values()].map(({ row }) => row);
-  for (const { row, place } of freshest.values()) {
-    if (!('dm' in place) && !(await threadForReply(row.id, pairedId, reads, row.thread_id))) continue;
+  const buildResult = async (primary: Checkable<KeyedSession>, agents: KeyedSession[]): Promise<ThreadToRead> => {
+    const survivingAnchors = agents.find((a) => a.anchor !== null);
+    const anchorRow = opts.includeNonVoice ? survivingAnchors : anchored;
     const nameOf = agentNames();
-    const starter = anchored?.starter_id ? threadMessageById(anchored.starter_id) : null;
+    const starter = anchorRow?.starter_id ? threadMessageById(anchorRow.starter_id) : null;
     return {
-      platformId: row.platform_id,
-      threadId: row.thread_id,
-      dm: 'dm' in place,
+      platformId: primary.row.platform_id,
+      threadId: primary.row.thread_id,
+      dm: 'dm' in primary.place,
       starter:
-        anchored && starter ? { id: starter.id, agentGroupId: anchored.agent_group_id, sentAt: starter.sentAt } : null,
+        anchorRow && starter
+          ? { id: starter.id, agentGroupId: anchorRow.agent_group_id, sentAt: starter.sentAt }
+          : null,
       taskThreadStarters: taskAnchors.flatMap(({ platformId, starterId }) =>
-        platformId === row.platform_id && starterId ? [starterId] : [],
+        platformId === primary.row.platform_id && starterId ? [starterId] : [],
       ),
       agents: await Promise.all(
         agents.map(async (agent) => ({
@@ -1471,6 +1981,35 @@ export async function threadToRead(
         })),
       ),
     };
+  };
+
+  if (opts.includeNonVoice) {
+    const surviving: Checkable<KeyedSession>[] = [];
+    for (const candidate of freshest.values()) {
+      const { row, place } = candidate;
+      if (
+        'dm' in place ||
+        (await threadForReply(row.id, pairedId, reads, row.thread_id, {
+          enforceOwnerOnly: true,
+          freshVisibility: Boolean(opts.freshVisibility),
+          keepAnchor,
+        }))
+      ) {
+        surviving.push(candidate);
+      }
+    }
+    if (surviving.length === 0) return null;
+    return buildResult(
+      surviving[0],
+      surviving.map(({ row }) => row),
+    );
+  }
+
+  const agents = [...freshest.values()].map(({ row }) => row);
+  for (const candidate of freshest.values()) {
+    const { row, place } = candidate;
+    if (!('dm' in place) && !(await threadForReply(row.id, pairedId, reads, row.thread_id))) continue;
+    return buildResult(candidate, agents);
   }
   return null;
 }

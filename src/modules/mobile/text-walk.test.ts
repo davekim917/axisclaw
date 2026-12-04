@@ -325,4 +325,20 @@ describe('walkArchiveText', () => {
     expect(() => walk({ archivePath: path.join(ROOT, 'missing.db') })).toThrow();
     expect(fs.existsSync(path.join(ROOT, 'missing.db'))).toBe(false);
   });
+
+  it('includes agentGroupId and channelType per source wiring when includeAgents is requested without changing default hits', () => {
+    central.set('ag-2', 'acme');
+    archive([
+      { id: 'm1', agent: 'ag-1', channelType: 'slack-a', thread: 'slack:C1:42.0', text: 'the zeppelin landed' },
+      { id: 'm2', agent: 'ag-1', channelType: 'slack-b', thread: 'slack:C1:42.0', text: 'the zeppelin on adapter b' },
+      { id: 'm3', agent: 'ag-2', channelType: 'slack-a', thread: 'slack:C1:42.0', text: 'the zeppelin again' },
+    ]);
+
+    expect(walk().hits).toEqual([{ workgroupId: 'acme', threadRef: 'slack:C1:42.0' }]);
+    expect(walk({ includeAgents: true }).hits).toEqual([
+      { workgroupId: 'acme', threadRef: 'slack:C1:42.0', agentGroupId: 'ag-2', channelType: 'slack-a' },
+      { workgroupId: 'acme', threadRef: 'slack:C1:42.0', agentGroupId: 'ag-1', channelType: 'slack-b' },
+      { workgroupId: 'acme', threadRef: 'slack:C1:42.0', agentGroupId: 'ag-1', channelType: 'slack-a' },
+    ]);
+  });
 });

@@ -86,7 +86,11 @@ function topLevelPosts(sessionId: string, agentGroupId: string, current: AnchorR
  * the platform answers that it does not exist. What lands under it is archived by whichever bots see it, even when
  * the task's own agent did not archive it, as for the rest of a long post the adapter split.
  */
-async function anchorsOf(rows: AnchorRow[], windowStart: number): Promise<TaskAnchor[]> {
+async function anchorsOf(
+  rows: AnchorRow[],
+  windowStart: number,
+  keepAnchor?: (anchor: TaskAnchor) => boolean,
+): Promise<TaskAnchor[]> {
   const found = new Map<string, TaskAnchor>();
   const add = (anchor: TaskAnchor) => {
     const key = JSON.stringify([anchor.sessionId, anchor.channelType, anchor.platformId, anchor.threadPlatformId]);
@@ -108,7 +112,9 @@ async function anchorsOf(rows: AnchorRow[], windowStart: number): Promise<TaskAn
       createdAt: row.created_at,
       starterId: null,
     });
-  const inWindow = [...found.values()].filter((anchor) => Date.parse(anchor.createdAt) >= windowStart);
+  const inWindow = [...found.values()].filter(
+    (anchor) => Date.parse(anchor.createdAt) >= windowStart || (keepAnchor?.(anchor) ?? false),
+  );
   const byPlatform = new Map<string, TaskAnchor[]>();
   for (const anchor of inWindow)
     byPlatform.set(anchor.platformId, [...(byPlatform.get(anchor.platformId) ?? []), anchor]);
@@ -133,18 +139,25 @@ const ANCHOR_ROWS_SQL = `
     JOIN sessions s ON s.id = a.session_id AND s.messaging_group_id IS NULL
    WHERE s.status = 'active' AND s.archived_at IS NULL`;
 
-export async function taskAnchorsIn(platformIds: string[], since: string): Promise<TaskAnchor[]> {
+export async function taskAnchorsIn(
+  platformIds: string[],
+  since: string,
+  keepAnchor?: (anchor: TaskAnchor) => boolean,
+): Promise<TaskAnchor[]> {
   if (platformIds.length === 0) return [];
   const rows = await getDb().all<AnchorRow>(
     `${ANCHOR_ROWS_SQL} AND a.platform_id IN (${platformIds.map(() => '?').join(', ')})`,
     ...platformIds,
   );
-  return anchorsOf(rows, Date.parse(since));
+  return anchorsOf(rows, Date.parse(since), keepAnchor);
 }
 
-export async function taskAnchorsOf(sessionId: string): Promise<TaskAnchor[]> {
+export async function taskAnchorsOf(
+  sessionId: string,
+  keepAnchor?: (anchor: TaskAnchor) => boolean,
+): Promise<TaskAnchor[]> {
   const rows = await getDb().all<AnchorRow>(`${ANCHOR_ROWS_SQL} AND a.session_id = ?`, sessionId);
-  return anchorsOf(rows, Date.now() - SEARCH_WINDOW_MS);
+  return anchorsOf(rows, Date.now() - SEARCH_WINDOW_MS, keepAnchor);
 }
 
 export const anchorThreadId = (anchor: Pick<TaskAnchor, 'platformId' | 'threadPlatformId'>) =>

@@ -44,6 +44,7 @@ import {
   getDueWakePriority,
   syncProcessingAcks,
 } from './ops/sweep.js';
+import { readTaskListSummary } from './ops/session-state.js';
 import { cancelTask } from '../../mailbox/sqlite/tasks.js';
 import { INBOUND_SCHEMA } from '../../db/schema.js';
 import { DATA_DIR } from '../../config.js';
@@ -1960,5 +1961,134 @@ describe('host opens never create a session database', () => {
     const outbound = openOutboundDbWritable(outboundPath);
     expect(outbound.prepare('SELECT COUNT(*) AS c FROM messages_out').get()).toEqual({ c: 0 });
     outbound.close();
+  });
+});
+
+describe('readTaskListSummary', () => {
+  function outboundWithTaskList(value: string | null, withTable = true): Database.Database {
+    const db = new Database(':memory:');
+    if (withTable) {
+      db.exec('CREATE TABLE session_state (key TEXT PRIMARY KEY, value TEXT)');
+      if (value !== null) {
+        db.prepare("INSERT INTO session_state (key, value) VALUES ('task_list', ?)").run(value);
+      }
+    }
+    return db;
+  }
+
+  it.each([
+    ['no session_state table', null, false],
+    ['no task_list row', null, true],
+    ['invalid JSON', '{"version": 1, "items": [', true],
+    ['non-object JSON', 'null', true],
+    [
+      'oversized blob (> 128 KiB)',
+      JSON.stringify({
+        version: 1,
+        touchedAt: '2026-12-03T10:00:00.000Z',
+        title: 'x'.repeat(128 * 1024 + 1),
+        items: [],
+      }),
+      true,
+    ],
+    [
+      'oversized items array (> 64 entries)',
+      JSON.stringify({
+        version: 1,
+        touchedAt: '2026-12-03T10:00:00.000Z',
+        items: Array.from({ length: 65 }, (_, i) => ({ text: `Step ${i}`, status: 'pending' })),
+      }),
+      true,
+    ],
+    ['unsupported version', JSON.stringify({ version: 2, touchedAt: '2026-12-03T10:00:00.000Z', items: [] }), true],
+    ['non-array items', JSON.stringify({ version: 1, touchedAt: '2026-12-03T10:00:00.000Z', items: {} }), true],
+    ['missing touchedAt and updatedAt', JSON.stringify({ version: 1, items: [] }), true],
+  ])('returns null for %s', (_label, value, withTable) => {
+    const db = outboundWithTaskList(value, withTable);
+    try {
+      expect(readTaskListSummary(db)).toBeNull();
+    } finally {
+      db.close();
+    }
+  });
+
+  it('classifies done, waiting, pending, in_progress, and unknown future statuses while dropping malformed entries', () => {
+    const db = outboundWithTaskList(
+      JSON.stringify({
+        version: 1,
+        updatedAt: '2026-12-03T11:30:00.000Z',
+        title: 'Release checklist',
+        platformId: 'slack:C_REL',
+        threadId: 'slack:C_REL:100.1',
+        finished: false,
+        stale: true,
+        items: [
+          null,
+          'not-an-object',
+          { text: '', status: 'pending' },
+          { text: 'bad\nmultiline', status: 'pending' },
+          { text: 'missing status', status: 42 },
+          { text: 'Build image', status: 'done', waitingOn: 'ignored' },
+          { text: 'Wait on QA signoff', status: 'waiting', waitingOn: 'Mina' },
+          { text: 'Wait with control char', status: 'waiting', waitingOn: 'bad\u0007control' },
+          { text: 'Run smoke tests', status: 'in_progress' },
+          { text: 'Draft release notes', status: 'pending' },
+          { text: 'Future runner state', status: 'verifying' },
+        ],
+      }),
+    );
+    try {
+      expect(readTaskListSummary(db)).toEqual({
+        at: '2026-12-03T11:30:00.000Z',
+        title: 'Release checklist',
+        platformId: 'slack:C_REL',
+        threadId: 'slack:C_REL:100.1',
+        finished: false,
+        stale: true,
+        done: 1,
+        total: 6,
+        items: [
+          { text: 'Build image', status: 'done', waitingOn: null },
+          { text: 'Wait on QA signoff', status: 'waiting', waitingOn: 'Mina' },
+          { text: 'Wait with control char', status: 'waiting', waitingOn: null },
+          { text: 'Run smoke tests', status: 'in_progress', waitingOn: null },
+          { text: 'Draft release notes', status: 'pending', waitingOn: null },
+          { text: 'Future runner state', status: 'open', waitingOn: null },
+        ],
+      });
+    } finally {
+      db.close();
+    }
+  });
+
+  it('prefers touchedAt over updatedAt and sanitizes invalid title or routing fields to null', () => {
+    const db = outboundWithTaskList(
+      JSON.stringify({
+        version: 1,
+        touchedAt: '2026-12-03T12:00:00.000Z',
+        updatedAt: '2026-12-03T11:00:00.000Z',
+        title: 'bad\u0000title',
+        platformId: 'bad\nplatform',
+        threadId: '',
+        finished: true,
+        stale: false,
+        items: [{ text: 'Ship build', status: 'done' }],
+      }),
+    );
+    try {
+      expect(readTaskListSummary(db)).toEqual({
+        at: '2026-12-03T12:00:00.000Z',
+        title: null,
+        platformId: null,
+        threadId: null,
+        finished: true,
+        stale: false,
+        done: 1,
+        total: 1,
+        items: [{ text: 'Ship build', status: 'done', waitingOn: null }],
+      });
+    } finally {
+      db.close();
+    }
   });
 });

@@ -160,6 +160,7 @@ import {
   clearWorkContinuation,
   readContinuationPresence,
   readTaskListInFlight,
+  readTaskListSummary,
   readWorktreeInFlight,
   readMaxOutboundSeq,
   readOutboundSeq,
@@ -167,6 +168,7 @@ import {
   type ContinuationPresence,
   type StateSeqKey,
   type TaskListInFlight,
+  type TaskListSummary,
   type WorktreeInFlight,
 } from './ops/session-state.js';
 import {
@@ -483,6 +485,7 @@ export interface NanoclawMailboxSession extends MailboxSession {
   clearWorkContinuation(): ContinuationPresence | null;
   readWorktreeInFlight(): WorktreeInFlight | null;
   readTaskListInFlight(): TaskListInFlight | null;
+  readTaskListSummary(): TaskListSummary | null;
   readStateSeq(key: StateSeqKey): number | null;
   readOutboundSeq(messageId: string): number | null;
   readMaxOutboundSeq(): number | null;
@@ -535,6 +538,7 @@ type NanoclawOutboundRead = Pick<
   | 'readRepositoryMountBarrierAck'
   | 'readWorktreeInFlight'
   | 'readTaskListInFlight'
+  | 'readTaskListSummary'
   | 'readContinuationPresence'
   | 'readStateSeq'
   | 'readOutboundSeq'
@@ -690,6 +694,7 @@ function composeOutboundOps(
     // never create.
     readWorktreeInFlight: () => readOutbound(null, readWorktreeInFlight),
     readTaskListInFlight: () => readOutbound(null, readTaskListInFlight),
+    readTaskListSummary: () => readOutbound(null, readTaskListSummary),
     readStateSeq: (key: StateSeqKey) => readOutbound(null, (outbound) => readStateSeq(outbound, key)),
     readOutboundSeq: (id: string) => readOutbound(null, (outbound) => readOutboundSeq(outbound, id)),
     readMaxOutboundSeq: () => readOutbound(null, readMaxOutboundSeq),

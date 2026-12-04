@@ -123,8 +123,21 @@ async function posting(
 const shown = new Map<string, { until: number; target: Promise<ReplyTarget | null> }>();
 
 /** The same answer as `discordReplyTarget`, reused for a minute, for a screen deciding what to show. */
-export function shownDiscordReplyTarget(thread: ThreadToRead, device: MobileDevice): Promise<ReplyTarget | null> {
-  const key = JSON.stringify([device.id, thread.platformId, thread.threadId]);
+export function shownDiscordReplyTarget(
+  thread: ThreadToRead,
+  device: MobileDevice,
+  scope?: 'desk',
+): Promise<ReplyTarget | null> {
+  const key =
+    scope === 'desk'
+      ? JSON.stringify([
+          'desk',
+          device.id,
+          thread.platformId,
+          thread.threadId,
+          thread.agents.map((a) => a.agentGroupId).sort(),
+        ])
+      : JSON.stringify([device.id, thread.platformId, thread.threadId]);
   const now = Date.now();
   for (const [old, entry] of shown) if (entry.until < now) shown.delete(old);
   const cached = shown.get(key);
