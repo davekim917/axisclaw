@@ -478,20 +478,38 @@ function main(): void {
   const stdinChunks: Buffer[] = [];
   if (scriptFromStdin && child.stdin) {
     const sink = child.stdin;
+    let sinkOpen = true;
     // psql exiting before its input ends (an error under ON_ERROR_STOP) closes the pipe; the rest is not needed.
-    sink.on('error', () => process.stdin.destroy());
-    process.stdin.on('data', (chunk: Buffer) => {
-      if (captured <= MAX_SQL_BYTES) {
-        stdinChunks.push(chunk);
-        captured += chunk.length;
-      }
-      if (!sink.write(chunk)) {
-        process.stdin.pause();
-        sink.once('drain', () => process.stdin.resume());
-      }
+    sink.on('error', () => {
+      sinkOpen = false;
     });
-    process.stdin.on('end', () => sink.end());
-    process.stdin.on('error', () => sink.end());
+    const drained = (): Promise<void> =>
+      new Promise((resolve) => {
+        const done = (): void => {
+          sink.off('drain', done);
+          sink.off('close', done);
+          resolve();
+        };
+        sink.on('drain', done);
+        sink.on('close', done);
+      });
+    // Pulled, not flowing: after a pause() and resume() Bun's process.stdin can drop its 'end', which left psql waiting
+    // for EOF forever.
+    void (async () => {
+      try {
+        for await (const chunk of process.stdin as AsyncIterable<Buffer>) {
+          if (!sinkOpen) break;
+          if (captured <= MAX_SQL_BYTES) {
+            stdinChunks.push(chunk);
+            captured += chunk.length;
+          }
+          if (!sink.write(chunk)) await drained();
+        }
+      } catch {
+        // An unreadable stdin ends psql's input where it stopped, as a closed pipe would.
+      }
+      sink.end();
+    })();
   }
 
   let spawnError: Error | null = null;

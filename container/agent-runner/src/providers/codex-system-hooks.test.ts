@@ -56,7 +56,10 @@ describe('the shipped Codex guard chain', () => {
 
 // The hook process starts under the env and cwd of whoever ran codex, which runs it as `/bin/bash -c <command>`.
 // Each door is shown open on a bare `bun` first, so a closed result cannot come from a door that never opened.
-(fs.existsSync(IMAGE_BUN) ? describe : describe.skip)('the guard hook command against a hostile caller', () => {
+// CI sets IMAGE_BUN_REQUIRED, so a runner without the image's Bun fails these cases instead of skipping them.
+const describeWithImageBun =
+  fs.existsSync(IMAGE_BUN) || process.env.IMAGE_BUN_REQUIRED === '1' ? describe : describe.skip;
+describeWithImageBun('the guard hook command against a hostile caller', () => {
   allowSubprocess(['bash']);
   let root: string;
   let probe: string;

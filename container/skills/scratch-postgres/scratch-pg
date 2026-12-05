@@ -154,6 +154,30 @@ is_postgres() {
   [[ "$(basename "${exe% (deleted)}")" == postgres ]]
 }
 
+proc_state() {
+  local stat rest
+  stat="$(cat "$1/stat" 2>/dev/null)" || { echo "exited"; return; }
+  # comm may hold spaces and ')', so the state is the first field after its last ')'.
+  rest="${stat##*) }"
+  echo "state ${rest%% *}, $(cat "$1/comm" 2>/dev/null)"
+}
+
+# The kernel makes a process's fd directory root-owned once its leader releases its memory at exit, so an unreaped
+# child of any process, or one between that point and its zombie state (PF_EXITING, 0x4, is set), is unreadable while
+# /proc still lists it. A leader can exit while its other threads run on with the same descriptors, so a process is
+# passed over only when every one of its threads is exiting.
+exiting() {
+  local tasks again t stat state flags
+  tasks="$(ls "$1/task" 2>/dev/null)" && [[ -n "$tasks" ]] || return 1
+  for t in $tasks; do
+    stat="$(cat "$1/task/$t/stat" 2>/dev/null)" || return 1
+    read -r state _ _ _ _ _ flags _ <<<"${stat##*) }"
+    [[ "$state" == [ZX] ]] || { [[ "$flags" =~ ^[0-9]+$ ]] && ((flags & 4)); } || return 1
+  done
+  # A thread started while the list was read holds the same descriptors, so only an unchanged list is proven.
+  again="$(ls "$1/task" 2>/dev/null)" && [[ "$again" == "$tasks" ]]
+}
+
 # Succeeds only when every listener 127.0.0.1:<port> reaches is held by postgres running from $DATA, the cluster this
 # script started; prints why not otherwise.
 prove_scratch() {
@@ -172,7 +196,8 @@ prove_scratch() {
     holders=0
     for p in /proc/[0-9]*; do
       if ! fd="$(ls "$p/fd" 2>/dev/null)"; then
-        [[ -e "$p" ]] && { echo "cannot read the descriptors of ${p#/proc/}"; return 1; }
+        exiting "$p" && continue
+        [[ -e "$p" ]] && { echo "cannot read the descriptors of ${p#/proc/} ($(proc_state "$p"))"; return 1; }
         continue
       fi
       for f in $fd; do

@@ -2067,12 +2067,26 @@ describe('moving a thread to the next account', () => {
     expect(r.calls).toEqual([{ home: '.codex-host-secondary', argv: `resume ${THREAD}`, stdin: '' }]);
   });
 
-  /** A PATH holding every tool the host has except jq. */
+  /** A PATH holding every tool the host has except jq, as PATH lookup finds it (node is not always in /usr/bin). */
   const pathWithoutJq = (ctx: ReturnType<typeof setup>) => {
     const dir = path.join(ctx.root, 'no-jq');
     fs.mkdirSync(dir);
-    for (const name of fs.readdirSync('/usr/bin')) {
-      if (name !== 'jq') fs.symlinkSync(path.join('/usr/bin', name), path.join(dir, name));
+    const linked = new Set(['jq']);
+    for (const from of (process.env.PATH ?? '').split(':')) {
+      if (!from || !fs.statSync(from, { throwIfNoEntry: false })?.isDirectory()) continue;
+      for (const name of fs.readdirSync(from)) {
+        const target = path.join(from, name);
+        if (linked.has(name)) continue;
+        try {
+          if (!fs.statSync(target).isFile()) continue;
+          fs.accessSync(target, fs.constants.X_OK);
+        } catch (err) {
+          if (!['EACCES', 'ELOOP', 'ENOENT', 'ENOTDIR'].includes((err as NodeJS.ErrnoException).code ?? '')) throw err;
+          continue;
+        }
+        linked.add(name);
+        fs.symlinkSync(target, path.join(dir, name));
+      }
     }
     return [SHIM_DIR, ctx.bin, dir].join(':');
   };

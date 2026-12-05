@@ -74,25 +74,17 @@ Channel recovery is an adapter contract rather than a Discord special case. Befo
 
 ## CI shape
 
-`.github/workflows/ci-full.yml` (nightly and `workflow_dispatch`; a pull_request only gets `ci.yml`'s typecheck job) installs both Node (with pnpm cache) and Bun, then runs in order:
+`.github/workflows/ci-full.yml` (nightly and `workflow_dispatch`; a pull_request only gets `ci.yml`'s typecheck job) runs the full suite on Jog's hosted runners, split into jobs that run side by side: [ci-full-on-jog.md](ci-full-on-jog.md).
 
-1. `pnpm install --frozen-lockfile` (host)
-2. `bun install --frozen-lockfile` in `container/agent-runner/` (container)
-3. `pnpm run format:check`
-4. `pnpm exec tsc --noEmit` (host typecheck)
-5. `pnpm exec tsc -p container/agent-runner/tsconfig.json --noEmit` (container typecheck)
-6. `pnpm exec vitest run` (host tests)
-7. `bun run test` in `container/agent-runner/` (container tests; the package script adds the hermeticity tripwire preload, and the suite shares process-global session fixtures)
-
-A failure here does **not** fail a PR by itself: this workflow runs nightly on `main` and on demand. A red nightly opens or updates the issue "Nightly CI is red on main" (the `report` job, schedule runs only), to be fixed forward the same day; a night whose only unsuccessful step is the risk-path coverage ratchet, with bookkeeping green and no job cancelled or timed out, uses its own issue, "Nightly coverage ratchet is red on main", so a coverage row cannot hide a test regression. Each post names the steps that did not succeed, and the deploy preflight names every open issue of either title. `scripts/deploy.sh` prints that state at preflight, warn-only: `NIGHTLY RED on main since <date>: #<issue>`, or `nightly state unknown` when it cannot tell. A PR is blocked only by its own `CI` typecheck run and, if someone dispatched `CI full` on that PR head (`gh workflow run ci-full.yml --ref <branch>`), by that run — the merge gate reads a red or unfinished run on the head as blocking. Everything else is the author's local test run before pushing (CLAUDE.md, Development).
+A failure here does **not** fail a PR by itself: this workflow runs nightly on `main` and on demand. A red nightly opens or updates the issue "Nightly CI is red on main" (the `report` job, schedule runs only), to be fixed forward the same day; a night whose only unsuccessful step is the risk-path coverage ratchet, with every other job green, uses its own issue, "Nightly coverage ratchet is red on main", so a coverage row cannot hide a test regression. Each post names the steps that did not succeed, and the deploy preflight names every open issue of either title. `scripts/deploy.sh` prints that state at preflight, warn-only: `NIGHTLY RED on main since <date>: #<issue>`, or `nightly state unknown` when it cannot tell. A PR is blocked only by its own `CI` typecheck run and, if someone dispatched `CI full` on that PR head (`gh workflow run ci-full.yml --ref <branch>`), by that run — the merge gate reads a red or unfinished run on the head as blocking. Everything else is the author's local test run before pushing (CLAUDE.md, Development).
 
 ### Self-hosted CI runners
 
-Every workflow job runs on one of two runner lanes on the production host, so the repo's CI costs no GitHub-hosted minutes. A job's lane is its `runs-on` label:
+Every workflow job runs on one of two runner lanes on the production host, so the repo's CI costs no GitHub-hosted minutes, except `ci-full.yml`'s suite jobs: those run on Jog unless its fallback sends them here, and its `report` job stays on the trusted lane ([ci-full-on-jog.md](ci-full-on-jog.md)). A job's lane is its `runs-on` label:
 
 | Lane | Label | Runners | Linux user | Jobs |
 |---|---|---|---|---|
-| PR | `nanoclaw-pr` | `r2`, `r3` | `ghrunner-pr` (UID/GID 64002) | everything that runs branch code: `ci.yml`, and `ci-full.yml`'s `correctness` and `bookkeeping` |
+| PR | `nanoclaw-pr` | `r2`, `r3` | `ghrunner-pr` (UID/GID 64002) | everything that runs branch code: `ci.yml`, and `ci-full.yml`'s jobs on its self-hosted lane |
 | Trusted | `nanoclaw-trusted` | `r1` | `ghrunner` (UID/GID 64001) | everything that holds a secret or a write-capable token: labelling, shadow review, main provenance, review metrics, the nightly report |
 
 Each lane's runners live under their own `/opt/gh-runner/<rN>` (mode 750, owned by that lane's user), so a PR-lane job cannot read or plant anything in the trusted runner's files. GitHub's guidance is that a persistent self-hosted runner is not clean between jobs; the split confines that to PR-lane jobs, which carry no secrets.
@@ -103,7 +95,7 @@ Host configuration, outside the repo:
 
 - **Users:** `ghrunner` and `ghrunner-pr`, with no login shell, no sudo and no `docker` group. Pin the IDs explicitly: `useradd --system` hands out IDs just under 1000, and container images run their own users at those IDs (the OneCLI vault's postgres runs as UID 999), so a default system ID would let CI jobs signal or own the same host files as a container's database.
 - **Services:** `gh-runner@.service` (trusted: `gh-runner@r1`) and `gh-runner-pr@.service` (`gh-runner-pr@r2`, `gh-runner-pr@r3`). They are identical apart from `User`/`Group`. Each runs `run.sh` with its own `HOME` (`/opt/gh-runner/<rN>/home`), because setup actions such as `pnpm/action-setup` install into `$HOME` and two concurrent jobs sharing one home race and fail with `ENOTEMPTY`. Both use `ProtectHome=yes`, so a job cannot read the operator's home directory, plus `ProtectSystem=full`, `NoNewPrivileges`, `Nice=10`, idle IO, and `KillMode=mixed`, so stopping a runner also ends its job processes (`KillMode=process` left orphaned jobs running).
-- **Slice:** `gh-runner.slice` caps all runners together at 4 CPUs (`CPUQuota=400%`), `MemoryMax=16G` and `CPUWeight`/`IOWeight` 10, so a nightly suite cannot starve the agent fleet. Under that cap the host tests took 61–90 minutes on main's nightly runs of 2026-11-20 to 11-24, 23–30 of them in `container/skill-shell-tests.test.ts`, against the `correctness` job's 105-minute timeout; when the fleet is busy the slice's low `CPUWeight` stretches them further. So that file runs as its own `shell-suites` job (`VITEST_LANE=shell`, 75-minute timeout) beside `correctness`, and a nightly whose job times out ends `cancelled`, which the `report` job treats as red.
+- **Slice:** `gh-runner.slice` caps all runners together at 4 CPUs (`CPUQuota=400%`), `MemoryMax=16G` and `CPUWeight`/`IOWeight` 10, so a nightly suite cannot starve the agent fleet. Under that cap the host tests took 61–90 minutes on main's nightly runs of 2026-11-20 to 11-24, 23–30 of them in `container/skill-shell-tests.test.ts`, against the `correctness` job's 105-minute timeout; when the fleet is busy the slice's low `CPUWeight` stretches them further. That is why the full suite moved to Jog; on this lane ([when Jog is down](ci-full-on-jog.md#when-jog-is-down)) it runs one shard per job, with the old 105- and 75-minute timeouts, and a job that times out ends `cancelled`, which the `report` job treats as red.
 
 To re-register a runner (for example after the host is rebuilt), fetch a token with `gh api -X POST repos/<owner>/<repo>/actions/runners/registration-token -q .token`, then run as that lane's user:
 

@@ -73,9 +73,9 @@ const SHARDS_PER_SUITE = 4;
  * busy. In CI this file runs as the shell-suites job beside correctness, both
  * under gh-runner.slice's 4-CPU cap, and correctness's serial host tests hold
  * about one of those cores; more processes here would slow the job nearest its
- * timeout.
+ * timeout. A CI job on a runner of its own sets SHELL_SUITE_SLOTS to its core count.
  */
-const SUITE_PROCESS_SLOTS = 3;
+const SUITE_PROCESS_SLOTS = Number(process.env.SHELL_SUITE_SLOTS || 3);
 
 /**
  * Queue time counts toward vitest's clock, so a pooled case's vitest timeout is
@@ -190,6 +190,21 @@ const RUN_ORDER = [
 ];
 
 /**
+ * The suites CI job `job` of `total` runs (SHELL_SUITE_JOB="<job>/<total>"): every `total`-th suite of the run
+ * order, so the longest suites, first in that order, land in different jobs. Without the variable, every suite.
+ */
+function suitesForJob(order: ReadonlyArray<string>, spec: string | undefined): string[] {
+  if (!spec) return [...order];
+  const match = /^(\d+)\/(\d+)$/.exec(spec);
+  const job = Number(match?.[1]);
+  const total = Number(match?.[2]);
+  if (!match || job < 1 || job > total) throw new Error(`SHELL_SUITE_JOB must be <job>/<total>, got ${spec}`);
+  return order.filter((_, i) => i % total === job - 1);
+}
+
+const JOB_ORDER = suitesForJob(RUN_ORDER, process.env.SHELL_SUITE_JOB);
+
+/**
  * A shell suite inherits only INHERITED_ENV from this process: no credentials,
  * cloud profiles, tool-location variables (`GIT_DIR`) or git config overrides
  * reach it. `HOME`, `XDG_CONFIG_HOME` and `TMPDIR` point into a fresh directory
@@ -197,7 +212,7 @@ const RUN_ORDER = [
  * `$XDG_CONFIG_HOME/git/config` before `$HOME/.gitconfig`) stays out and a
  * suite's temp files, including those it forgets to clean, go with it.
  */
-const INHERITED_ENV = ['PATH', 'LANG', 'LC_ALL', 'LC_CTYPE', 'TZ'];
+const INHERITED_ENV = ['PATH', 'LANG', 'LC_ALL', 'LC_CTYPE', 'TZ', 'SCRATCH_PG_REQUIRED'];
 
 function buildSuiteEnv(freshHome: string): NodeJS.ProcessEnv {
   const env: NodeJS.ProcessEnv = {};
@@ -498,7 +513,16 @@ describe('every container skill shell test suite (*.test.sh)', () => {
     expect(formatShellSuiteFailure('container/example.test.sh', failure)).toContain('suite stderr');
   });
 
-  for (const relPath of RUN_ORDER) {
+  it('splits the suites across CI jobs so each runs in exactly one', () => {
+    const jobs = [1, 2, 3].map((job) => suitesForJob(RUN_ORDER, `${job}/3`));
+    expect(jobs.flat().sort()).toEqual([...RUN_ORDER].sort());
+    expect(jobs[0]![0]).toBe(RUN_ORDER[0]);
+    expect(jobs[1]![0]).toBe(RUN_ORDER[1]);
+    expect(suitesForJob(RUN_ORDER, undefined)).toEqual(RUN_ORDER);
+    expect(() => suitesForJob(RUN_ORDER, '4/3')).toThrow('SHELL_SUITE_JOB');
+  });
+
+  for (const relPath of JOB_ORDER) {
     const suitePath = path.join(REPO_ROOT, relPath);
     const budgetMs = suiteTimeoutMs(relPath);
     const shards = SHARDED_SUITES.includes(relPath)

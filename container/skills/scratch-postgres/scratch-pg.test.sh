@@ -2,7 +2,7 @@
 # scratch-pg against a real throwaway cluster: start is idempotent, clients connect only after the locality proof,
 # only the non-superuser login role gets in and the server refuses it anything that reaches another server, and a
 # non-postgres listener on the recorded port is refused. Needs Postgres server binaries (the agent image has
-# them). With GUARD_CORE set to the destructive-command guard's block-destructive-core.ts, the command line the
+# them): without them it skips, or fails when SCRATCH_PG_REQUIRED=1. With GUARD_CORE set to the destructive-command guard's block-destructive-core.ts, the command line the
 # script runs is also put through the guard's own scratch-Postgres exemption, against this machine's procfs.
 #
 # Run: bash container/skills/scratch-postgres/scratch-pg.test.sh
@@ -14,14 +14,20 @@ export SCRATCH_PG_ROOT
 SCRATCH_PG_ROOT="$(mktemp -d /tmp/scratch-pg-test.XXXXXX)"
 WORK="$(mktemp -d)"
 LISTENER=""
+ZOMBIE_PARENT=""
 cleanup() {
   [[ -n "$LISTENER" ]] && kill "$LISTENER" 2>/dev/null || true
+  [[ -n "$ZOMBIE_PARENT" ]] && kill "$ZOMBIE_PARENT" 2>/dev/null || true
   bash "$SPG" stop >/dev/null 2>&1 || true
   rm -rf "$SCRATCH_PG_ROOT" "$WORK"
 }
 trap cleanup EXIT
 
 if ! ls /usr/lib/postgresql/*/bin/initdb >/dev/null 2>&1 && [[ -z "${SCRATCH_PG_BIN:-}" ]]; then
+  if [[ "${SCRATCH_PG_REQUIRED:-}" == 1 ]]; then
+    echo "FAIL: no Postgres server binaries on this machine, and SCRATCH_PG_REQUIRED=1 says this run must test it" >&2
+    exit 1
+  fi
   echo "SKIP: no Postgres server binaries on this machine" >&2
   exit 0
 fi
@@ -77,6 +83,42 @@ bash "$SPG" createdb app_test
 bash "$SPG" dropdb app_test
 refuses 'does not exist' bash "$SPG" psql app_test -c 'select 1'
 [[ "$(bash "$SPG" url app_test)" == "postgresql://scratch@127.0.0.1:$PORT/app_test" ]] || fail "url"
+# An exited child its parent has not reaped is still listed in /proc, with descriptors this user cannot read; the
+# proof passes over it.
+python3 -c '
+import os, sys, time
+pid = os.fork()
+if pid == 0: os._exit(0)
+with open(sys.argv[1] + ".tmp", "w") as f: f.write(str(pid))
+os.rename(sys.argv[1] + ".tmp", sys.argv[1]); time.sleep(120)' "$WORK/zombie" &
+ZOMBIE_PARENT=$!
+for _ in $(seq 100); do [[ -e "$WORK/zombie" ]] && break; sleep 0.1; done
+zombie="$(cat "$WORK/zombie")" || fail "the zombie's parent did not start"
+for _ in $(seq 100); do [[ "$(awk '{ print $3 }' "/proc/$zombie/stat" 2>/dev/null)" == Z ]] && break; sleep 0.1; done
+[[ "$(awk '{ print $3 }' "/proc/$zombie/stat")" == Z ]] || fail "pid $zombie never became a zombie"
+! ls "/proc/$zombie/fd" >/dev/null 2>&1 || fail "pid $zombie's descriptors are readable, so the case below proves nothing"
+out="$(bash "$SPG" psql postgres -qtA -c 'select 1' 2>&1)" && [[ "$out" == 1 ]] || fail "psql beside an unreaped child: $out"
+kill "$ZOMBIE_PARENT"
+wait "$ZOMBIE_PARENT" 2>/dev/null || true
+# A process whose leader thread has exited, while another of its threads runs on with its descriptors, is refused.
+python3 -c '
+import ctypes, os, sys, threading, time
+def hold():
+    with open(sys.argv[1] + ".tmp", "w") as f: f.write(str(os.getpid()))
+    os.rename(sys.argv[1] + ".tmp", sys.argv[1]); time.sleep(120)
+threading.Thread(target=hold).start()
+time.sleep(0.2)
+ctypes.CDLL(None).pthread_exit(None)' "$WORK/leaderless" &
+ZOMBIE_PARENT=$!
+for _ in $(seq 100); do [[ -e "$WORK/leaderless" ]] && break; sleep 0.1; done
+leaderless="$(cat "$WORK/leaderless")" || fail "the leaderless process did not start"
+for _ in $(seq 100); do [[ "$(awk '{ print $3 }' "/proc/$leaderless/stat" 2>/dev/null)" == Z ]] && break; sleep 0.1; done
+! ls "/proc/$leaderless/fd" >/dev/null 2>&1 || fail "pid $leaderless's descriptors are readable, so the case below proves nothing"
+[[ "$(awk '{ print $3 }' "/proc/$leaderless/stat")" == Z ]] || fail "pid $leaderless's leader never exited"
+awk '$3 != "Z"' /proc/"$leaderless"/task/*/stat | grep -q . || fail "pid $leaderless has no running thread, so the case below proves nothing"
+refuses "cannot read the descriptors of $leaderless" bash "$SPG" psql postgres -c 'select 1'
+kill "$ZOMBIE_PARENT"
+wait "$ZOMBIE_PARENT" 2>/dev/null || true
 
 # 3. What it runs is the exact form the guard exempts, with the libpq redirects cleared.
 line="$(SCRATCH_PG_DRY_RUN=1 bash "$SPG" psql postgres -c 'drop table if exists t')"

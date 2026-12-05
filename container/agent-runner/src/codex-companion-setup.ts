@@ -725,7 +725,7 @@ function findCodexSubPlugins(
     const containerRel = container === pluginDir ? repoName : `${repoName}/plugins`;
     let subs: string[] = [];
     try {
-      subs = fs.readdirSync(container);
+      subs = fs.readdirSync(container).sort();
     } catch {
       continue;
     }
@@ -765,7 +765,7 @@ export function planCodexPluginRegistration(
 ): CodexPluginRegistrationPlan[] {
   let entries: string[] = [];
   try {
-    entries = fs.readdirSync(pluginsRoot);
+    entries = fs.readdirSync(pluginsRoot).sort();
   } catch {
     return [];
   }

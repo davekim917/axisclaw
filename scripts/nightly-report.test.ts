@@ -28,7 +28,12 @@ done
 case "$1 $2" in
   'api '*)
     [ -n "$JOBS_FAIL" ] && exit 1
-    if [ -n "$jq_filter" ]; then jq -r "$jq_filter" "$STUB_DIR/jobs.json"; else cat "$STUB_DIR/jobs.json"; fi ;;
+    page=$(printf '%s' "$2" | sed -nE 's/.*[?&]page=([0-9]+).*/\\1/p')
+    if [ -f "$STUB_DIR/jobs-page-\${page:-1}.json" ]; then src="$STUB_DIR/jobs-page-\${page:-1}.json"
+    elif [ "\${page:-1}" = 1 ]; then src="$STUB_DIR/jobs.json"
+    else printf '{"total_count":%s,"jobs":[]}' "$(jq .total_count "$STUB_DIR/jobs.json")"; exit 0
+    fi
+    if [ -n "$jq_filter" ]; then jq -r "$jq_filter" "$src"; else cat "$src"; fi ;;
   'issue list')
     jq -r "$jq_filter" "$STUB_DIR/issues.json" ;;
   *) printf '%s\\n' "$@" > "$STUB_DIR/action.log" ;;
@@ -36,37 +41,90 @@ esac
 `;
 
 type Step = { name: string; conclusion: string };
+type Job = { name: string; conclusion: string; steps: Step[] };
 
-interface Jobs {
-  correctness?: string;
-  bookkeeping?: string;
-  bookkeepingSteps?: Step[];
-  shellSuites?: string;
-  shellSuitesSteps?: Step[];
+const passed = (name: string): Step => ({ name, conclusion: 'success' });
+const failed = (name: string): Step => ({ name, conclusion: 'failure' });
+
+// A green run as the jobs API lists it: matrix jobs carry their matrix value in the name.
+const GREEN: Job[] = [
+  { name: 'static', conclusion: 'success', steps: [passed('Lint')] },
+  { name: 'host-tests (1)', conclusion: 'success', steps: [passed('Host tests')] },
+  { name: 'host-tests (2)', conclusion: 'success', steps: [passed('Host tests')] },
+  {
+    name: 'container-tests',
+    conclusion: 'success',
+    steps: [passed('Container tests'), passed('Container live-path tests')],
+  },
+  { name: 'shell-suites (1)', conclusion: 'success', steps: [passed('Shell suites')] },
+  { name: 'skill-python', conclusion: 'success', steps: [passed('Skill Python tests')] },
+  { name: 'bookkeeping', conclusion: 'success', steps: [passed('Drift tests')] },
+  {
+    name: 'coverage',
+    conclusion: 'success',
+    steps: [passed('Merge host coverage'), passed('Risk-path coverage ratchet')],
+  },
+];
+
+/** GREEN with the named jobs replaced. */
+function jobsWith(changes: Record<string, Partial<Job>>): Job[] {
+  for (const name of Object.keys(changes)) if (!GREEN.some((job) => job.name === name)) throw new Error(name);
+  return GREEN.map((job) => ({ ...job, ...changes[job.name] }));
 }
 
-function run(steps: Step[], opts: { jobsFail?: boolean; openIssue?: number; jobs?: Jobs } = {}) {
+const RATCHET_ONLY = {
+  conclusion: 'failure',
+  steps: [passed('Merge host coverage'), failed('Risk-path coverage ratchet')],
+};
+
+const REPORT_JOB = { name: 'report', steps: [{ name: 'Open or update the red-nightly issue', conclusion: null }] };
+
+const isMatrix = (name: string): boolean =>
+  Boolean((workflow.jobs[name] as { strategy?: { matrix?: unknown } } | undefined)?.strategy?.matrix);
+
+/** `toJSON(needs)` for a run whose matrix jobs are GREEN's: each matrix need reports its shard count. */
+function needsJson(outputs: Record<string, Record<string, string>> = {}): string {
+  return JSON.stringify(
+    Object.fromEntries(
+      workflow.jobs.report.needs.map((name) => [
+        name,
+        {
+          result: 'success',
+          outputs:
+            outputs[name] ??
+            (isMatrix(name) ? { shards: String(GREEN.filter((job) => job.name.startsWith(`${name} (`)).length) } : {}),
+        },
+      ]),
+    ),
+  );
+}
+
+function run(
+  jobs: Job[],
+  opts: {
+    jobsFail?: boolean;
+    openIssue?: number;
+    results?: string;
+    /** The total_count the API claims, when it differs from the jobs returned. */
+    totalCount?: number;
+    /** The pages the API returns instead, each with the total_count it claims (else the jobs listed). */
+    pages?: { jobs: Job[]; totalCount?: number }[];
+    withReport?: boolean;
+    /** Needs outputs that replace the matrix shard counts `needsJson` derives. */
+    needsOutputs?: Record<string, Record<string, string>>;
+  } = {},
+) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'nightly-report-'));
   roots.push(dir);
   fs.writeFileSync(path.join(dir, 'gh'), STUB, { mode: 0o755 });
-  fs.writeFileSync(
-    path.join(dir, 'jobs.json'),
-    JSON.stringify({
-      jobs: [
-        { name: 'correctness', conclusion: opts.jobs?.correctness ?? 'failure', steps },
-        {
-          name: 'bookkeeping',
-          conclusion: opts.jobs?.bookkeeping ?? 'success',
-          steps: opts.jobs?.bookkeepingSteps ?? [{ name: 'Drift tests', conclusion: 'success' }],
-        },
-        {
-          name: 'shell-suites',
-          conclusion: opts.jobs?.shellSuites ?? 'success',
-          steps: opts.jobs?.shellSuitesSteps ?? [{ name: 'Shell suites', conclusion: 'success' }],
-        },
-        { name: 'report', steps: [{ name: 'Open or update the red-nightly issue', conclusion: null }] },
-      ],
-    }),
+  const listed = opts.withReport === false ? jobs : [...jobs, REPORT_JOB];
+  const totalCount = opts.totalCount ?? listed.length;
+  fs.writeFileSync(path.join(dir, 'jobs.json'), JSON.stringify({ total_count: totalCount, jobs: listed }));
+  opts.pages?.forEach((page, i) =>
+    fs.writeFileSync(
+      path.join(dir, `jobs-page-${i + 1}.json`),
+      JSON.stringify({ total_count: page.totalCount ?? totalCount, jobs: page.jobs }),
+    ),
   );
   fs.writeFileSync(path.join(dir, 'issues.json'), JSON.stringify(opts.openIssue ? [{ number: opts.openIssue }] : []));
   const result = spawnSync('bash', ['-c', reportScript], {
@@ -78,19 +136,17 @@ function run(steps: Step[], opts: { jobsFail?: boolean; openIssue?: number; jobs
       GITHUB_RUN_ID: '1',
       GITHUB_RUN_ATTEMPT: '1',
       RUN_URL: 'https://example.invalid/run/1',
-      CORRECTNESS: 'failure',
-      SHELL_SUITES: opts.jobs?.shellSuites ?? 'success',
-      BOOKKEEPING: 'success',
+      RESULTS: opts.results ?? 'static=success, host-tests=success',
+      NEEDS_JSON: needsJson(opts.needsOutputs),
+      MATRIX_NEEDS: (workflow.jobs.report.steps[0] as { env?: Record<string, string> }).env?.MATRIX_NEEDS ?? '',
     },
     encoding: 'utf8',
   });
   expect(result.stderr).toBe('');
   expect(result.status).toBe(0);
-  return fs.readFileSync(path.join(dir, 'action.log'), 'utf8').trimEnd().split('\n');
+  const log = path.join(dir, 'action.log');
+  return fs.existsSync(log) ? fs.readFileSync(log, 'utf8').trimEnd().split('\n') : [];
 }
-
-const passed = (name: string): Step => ({ name, conclusion: 'success' });
-const failed = (name: string): Step => ({ name, conclusion: 'failure' });
 
 type Needs = Record<string, 'success' | 'failure' | 'cancelled' | 'skipped'>;
 
@@ -174,54 +230,175 @@ describe('when the nightly report job runs', () => {
   });
 
   it.each<[string, Needs, string, boolean]>([
-    ['every job passed on a schedule', green, 'schedule', false],
-    ['correctness failed on a dispatched branch run', { ...green, correctness: 'failure' }, 'workflow_dispatch', false],
+    ['every job passed on a schedule, since the job itself reads each job', green, 'schedule', true],
+    ['host-tests failed on a dispatched branch run', { ...green, 'host-tests': 'failure' }, 'workflow_dispatch', false],
   ])('%s', (_case, needs, eventName, runs) => {
     expect(reportRuns(needs, eventName)).toBe(runs);
   });
 });
 
 describe('the nightly report job', () => {
+  it('posts nothing when every need and every job succeeded', () => {
+    expect(run(GREEN)).toEqual([]);
+  });
+
+  it('reads every page of the jobs list before calling the night green', () => {
+    const listed = [...GREEN, REPORT_JOB] as Job[];
+    expect(run(GREEN, { pages: [{ jobs: listed.slice(0, 4) }, { jobs: listed.slice(4) }] })).toEqual([]);
+  });
+
+  it('names in MATRIX_NEEDS exactly the jobs the workflow gives a matrix', () => {
+    const env = (workflow.jobs.report.steps[0] as { env?: Record<string, string> }).env ?? {};
+
+    expect((env.MATRIX_NEEDS ?? '').split(' ').filter(Boolean).sort()).toEqual(
+      Object.keys(workflow.jobs).filter(isMatrix).sort(),
+    );
+  });
+
+  it("declares every matrix job's shard count, which the report checks", () => {
+    const matrixJobs = Object.keys(workflow.jobs).filter(isMatrix);
+
+    expect(matrixJobs.length).toBeGreaterThan(0);
+    for (const name of matrixJobs) {
+      expect((workflow.jobs[name] as { outputs?: Record<string, string> }).outputs?.shards).toBe(
+        '${{ strategy.job-total }}',
+      );
+    }
+  });
+
+  it.each<[string, Parameters<typeof run>[1] & { jobs: Job[] }]>([
+    [
+      'a matrix job was cancelled while its needs result read success',
+      { jobs: jobsWith({ 'shell-suites (1)': { conclusion: 'cancelled', steps: [] } }) },
+    ],
+    ['the jobs API cannot be read', { jobs: GREEN, jobsFail: true }],
+    ['the jobs API returned no jobs', { jobs: [], withReport: false }],
+    ['the jobs list is shorter than its total_count', { jobs: GREEN, totalCount: GREEN.length + 4 }],
+    [
+      'a job the report waits on is missing from the list',
+      { jobs: GREEN.filter((job) => job.name !== 'skill-python') },
+    ],
+    [
+      'an empty later page claims a total_count that fits the jobs already read',
+      {
+        jobs: GREEN,
+        pages: [
+          { jobs: [...GREEN, REPORT_JOB] as Job[], totalCount: GREEN.length + 2 },
+          { jobs: [], totalCount: GREEN.length + 1 },
+        ],
+      },
+    ],
+    [
+      "a later page's total_count disagrees with the first page's",
+      {
+        jobs: GREEN,
+        pages: [
+          { jobs: GREEN.slice(0, 4), totalCount: GREEN.length + 1 },
+          { jobs: [...GREEN.slice(4), REPORT_JOB] as Job[], totalCount: GREEN.length + 2 },
+        ],
+      },
+    ],
+    ['a matrix shard is missing from the list', { jobs: GREEN.filter((job) => job.name !== 'host-tests (2)') }],
+    ['a matrix need reports no shard count', { jobs: GREEN, needsOutputs: { 'host-tests': {} } }],
+    [
+      'a matrix need reports no shard count and the list holds one bare job of its name',
+      {
+        jobs: jobsWith({ 'shell-suites (1)': { name: 'shell-suites' } }),
+        needsOutputs: { 'shell-suites': {} },
+      },
+    ],
+    [
+      'a matrix need reports zero shards and the list holds none',
+      {
+        jobs: GREEN.filter((job) => !job.name.startsWith('shell-suites')),
+        needsOutputs: { 'shell-suites': { shards: '0' } },
+      },
+    ],
+    [
+      'a matrix need reports a shard count that is not a number',
+      { jobs: GREEN, needsOutputs: { 'shell-suites': { shards: '1x' } } },
+    ],
+    [
+      'a matrix need has a bare job beside its shards',
+      { jobs: [...GREEN, { name: 'shell-suites', conclusion: 'success', steps: [] }] },
+    ],
+    ['a plain need is listed as a shard', { jobs: jobsWith({ static: { name: 'static (1)' } }) }],
+  ])('opens the main issue when every need read success but %s', (_case, { jobs, ...opts }) => {
+    expect(run(jobs, opts)).toContain('Nightly CI is red on main');
+  });
+
   it('opens the coverage issue when the coverage ratchet is the only failed step', () => {
-    const action = run([passed('Host tests'), passed('Container tests'), failed('Risk-path coverage ratchet')]);
+    const action = run(jobsWith({ coverage: RATCHET_ONLY }));
 
     expect(action.slice(0, 2)).toEqual(['issue', 'create']);
     expect(action).toContain('Nightly coverage ratchet is red on main');
     expect(action.find((line) => line.includes('did not succeed:'))).toContain(
-      'steps that did not succeed: correctness: Risk-path coverage ratchet (failure).',
+      'steps that did not succeed: coverage: Risk-path coverage ratchet (failure).',
     );
   });
 
-  const ratchetOnly = [passed('Host tests'), passed('Container tests'), failed('Risk-path coverage ratchet')];
-  it.each<[string, { steps: Step[]; jobsFail?: boolean; jobs?: Jobs }]>([
-    ['a test step failed too', { steps: [failed('Host tests'), failed('Risk-path coverage ratchet NOT RUN')] }],
-    ['the jobs API cannot be read', { steps: ratchetOnly, jobsFail: true }],
+  it.each<[string, { jobs: Job[]; jobsFail?: boolean; results?: string }]>([
+    [
+      'a test step failed too',
+      {
+        jobs: jobsWith({
+          'host-tests (2)': { conclusion: 'failure', steps: [failed('Host tests')] },
+          coverage: { conclusion: 'failure', steps: [failed('Risk-path coverage ratchet NOT RUN')] },
+        }),
+      },
+    ],
+    ['the jobs API cannot be read', { jobs: jobsWith({ coverage: RATCHET_ONLY }), jobsFail: true }],
     [
       'the bookkeeping job was cancelled',
-      { steps: ratchetOnly, jobs: { bookkeeping: 'cancelled', bookkeepingSteps: [] } },
-    ],
-    ['the correctness job timed out', { steps: ratchetOnly, jobs: { correctness: 'timed_out' } }],
-    [
-      'the correctness job reached its timeout-minutes, which the jobs API reports as cancelled',
-      { steps: [{ name: 'Host tests', conclusion: 'cancelled' }], jobs: { correctness: 'cancelled' } },
+      { jobs: jobsWith({ coverage: RATCHET_ONLY, bookkeeping: { conclusion: 'cancelled', steps: [] } }) },
     ],
     [
-      'the shell-suites job failed with no recorded steps',
-      { steps: ratchetOnly, jobs: { shellSuites: 'failure', shellSuitesSteps: [] } },
+      'a host-tests shard timed out',
+      { jobs: jobsWith({ coverage: RATCHET_ONLY, 'host-tests (1)': { conclusion: 'timed_out' } }) },
+    ],
+    [
+      'a host-tests shard reached its timeout-minutes, which the jobs API reports as cancelled',
+      {
+        jobs: jobsWith({
+          coverage: RATCHET_ONLY,
+          'host-tests (1)': { conclusion: 'cancelled', steps: [{ name: 'Host tests', conclusion: 'cancelled' }] },
+        }),
+      },
+    ],
+    [
+      'a shell-suites job failed with no recorded steps',
+      { jobs: jobsWith({ coverage: RATCHET_ONLY, 'shell-suites (1)': { conclusion: 'failure', steps: [] } }) },
     ],
     [
       'another step was cancelled',
-      { steps: [...ratchetOnly, { name: 'Container live-path tests', conclusion: 'cancelled' }] },
+      {
+        jobs: jobsWith({
+          coverage: RATCHET_ONLY,
+          'container-tests': {
+            conclusion: 'success',
+            steps: [passed('Container tests'), { name: 'Container live-path tests', conclusion: 'cancelled' }],
+          },
+        }),
+      },
     ],
-  ])('opens the main issue when %s', (_case, { steps, jobsFail, jobs }) => {
-    const action = run(steps, { jobsFail, jobs });
+    [
+      "a shard that failed in an earlier attempt is missing from this attempt's jobs",
+      {
+        jobs: jobsWith({ coverage: RATCHET_ONLY }).filter((job) => !job.name.startsWith('host-tests')),
+        results: 'static=success, host-tests=failure, coverage=failure',
+      },
+    ],
+  ])('opens the main issue when %s', (_case, { jobs, jobsFail, results }) => {
+    const action = run(jobs, { jobsFail, results });
 
     expect(action).toContain('Nightly CI is red on main');
     expect(action).not.toContain('Nightly coverage ratchet is red on main');
   });
 
   it('comments on the open issue its title finds instead of opening another', () => {
-    const action = run([failed('Host tests')], { openIssue: 42 });
+    const action = run(jobsWith({ 'host-tests (1)': { conclusion: 'failure', steps: [failed('Host tests')] } }), {
+      openIssue: 42,
+    });
 
     expect(action.slice(0, 3)).toEqual(['issue', 'comment', '42']);
   });

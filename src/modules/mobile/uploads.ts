@@ -133,6 +133,18 @@ function uploadDir(): string {
   return dir;
 }
 
+/**
+ * Destroys `out` and resolves once it has let go of its file. A stream still opening its file creates it after any
+ * remove that runs first, so a refused upload would leave it behind.
+ */
+function closed(out: fs.WriteStream): Promise<void> {
+  return new Promise((resolve) => {
+    if (out.closed) return resolve();
+    out.once('close', () => resolve());
+    out.destroy();
+  });
+}
+
 function drop(file: ReplyFile): void {
   fs.rmSync(file.path, { force: true });
 }
@@ -261,11 +273,12 @@ export async function receiveFile(req: IncomingMessage): Promise<{ id: string; f
   try {
     if (ending === 'done' && family) found = await kindOf(filePath, size, family, given);
   } catch (err) {
+    await closed(out);
     fs.rmSync(filePath, { force: true });
     throw err;
   }
   if (!found || size === 0) {
-    out.destroy();
+    await closed(out);
     fs.rmSync(filePath, { force: true });
     if (ending === 'too-large') return { status: 413, error: TOO_LARGE, close: true };
     if (ending === 'unfinished') return { status: 400, error: 'That file did not arrive whole.', close: true };

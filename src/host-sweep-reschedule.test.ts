@@ -136,7 +136,13 @@ vi.mock('./modules/sweep-central/session-title-sweep.js', async (importOriginal)
   runSessionTitleSweep: async () => undefined,
 }));
 
-import { SWEEP_INTERVAL_MS, SWEEP_TICK_STALL_MS, startHostSweep, stopHostSweep } from './host-sweep.js';
+import {
+  _lastSweepTickStatsForTesting,
+  SWEEP_INTERVAL_MS,
+  SWEEP_TICK_STALL_MS,
+  startHostSweep,
+  stopHostSweep,
+} from './host-sweep.js';
 import { log } from './log.js';
 // T6 orchestrator-reconciler now lives in this family module, registering at
 // import — needed so the case below (which drives a whole real tick through
@@ -174,14 +180,19 @@ describe('host sweep reschedule', () => {
       throw new Error('boom');
     });
 
-    // waitFor, not a bare advance: the tick awaits real dynamic imports before
-    // it reaches the reconciler, and those do not resolve on the timer queue.
+    // waitFor, not a bare advance: a tick awaits real dynamic imports, before the reconciler and after it, and those
+    // do not resolve on the timer queue. The next tick is armed only when this one ends, so the clock moves after that.
+    const ticksBefore = _lastSweepTickStatsForTesting().ticks;
+    const tickEnded = (n: number) =>
+      vi.waitFor(() => expect(_lastSweepTickStatsForTesting().ticks).toBe(ticksBefore + n), { timeout: 30_000 });
     startHostSweep();
     await vi.waitFor(() => expect(mockRunReconcilerSweep).toHaveBeenCalledTimes(1));
+    await tickEnded(1);
 
     // The whole point: a second tick happens after a throwing first one.
     await vi.advanceTimersByTimeAsync(SWEEP_INTERVAL_MS);
     await vi.waitFor(() => expect(mockRunReconcilerSweep).toHaveBeenCalledTimes(2));
+    await tickEnded(2);
     await vi.advanceTimersByTimeAsync(SWEEP_INTERVAL_MS);
     await vi.waitFor(() => expect(mockRunReconcilerSweep).toHaveBeenCalledTimes(3));
   });
