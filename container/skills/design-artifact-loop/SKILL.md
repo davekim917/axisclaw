@@ -6,6 +6,8 @@ description: |
   single-screen UI to be delivered in chat (not built+deployed as a real web project —
   that is a different task). Commits a concrete design system BEFORE markup, then
   render-grounded-iterates against a deterministic linter + an independent visual critic.
+  When the juice MCP tools are available, a new design starts from one Juice generation
+  instead, and the loop verifies and fixes that page without restyling it.
   Triggers: "design a", "mock up a", "make me a UI", "design a dashboard/landing/page".
 ---
 
@@ -19,6 +21,53 @@ pixels* with an independent critic — not your own self-assessment.
 
 This skill is for **single-file, chat-delivered design artifacts**. For building and
 deploying a real web app, that is a separate workflow.
+
+## Juice first (when the `juice` MCP tools are available)
+
+For a **new** design, the first step is one Juice generation, and the page it returns
+**is** the design. Skip steps 1–2: you don't author a system or markup, you verify and
+fix. To revise a Juice page you already delivered, copy it into a new `<id>` and review
+it the same way; don't call Juice again.
+
+1. **Brief.** One `create_generation`, no `count`. The prompt is the person's request in
+   their own words plus only the facts they gave (names, prices, dates, any look they
+   asked for). Add no style, palette, sections or imagery of your own.
+2. **Fetch.** `wait_for_generation` until `status` is `completed` (call again while it
+   is pending), then `get_generation_download_url` and download the HTML to
+   `<loop-root>/<id>/artifact.html` by the fetch rule in step 3. Never retype it. A failed
+   download is a Juice failure (below), never an artifact.
+3. **Make it reviewable without changing how it looks.** Keep its scripts. By script,
+   inline what it loads from other hosts (Google Fonts excepted) as `data:` URIs: images,
+   and each `<script src>` as `data:text/javascript;base64,…` with its other attributes
+   kept, so `defer`, `async` and `type="module"` still run when they did. The render
+   can't reach other hosts, and delivery is one file. **Fetch rule:** `curl -q -fsS --proto
+   =https` (`-q` first, so no `.curlrc` can turn redirects back on) and no `-L`; on a 3xx, follow `%{redirect_url}` yourself only when it is
+   `https` on the same hostname as the URL you asked for, and refuse any other. Images
+   come only from `artifacts.assets` (`get_generation` with `include_artifacts: true`)
+   on `tryjuice.ai` or a subdomain; scripts only from the page's own `<script src>` URLs.
+   If something can't be inlined (a refused redirect, a module `import` from a URL, a
+   `script-url:` finding), tell the person plainly that the design needs it and that
+   part wasn't verified.
+4. **Review** with steps 3–6, passing `adopted: true` and `designSystem: "juice"` on
+   every `design_review` call. That skips the colour-token, font-denylist and no-JS checks
+   (the palette, type and scripts are Juice's); network, self-containment, blank and
+   overflow still run.
+   Give the critic both screenshots, the artifact HTML (for alt text, labels and copy
+   below the fold), the person's request and facts, and this rubric instead of the one
+   in step 4: broken or overlapping layout, overflow, unreadable contrast, missing alt
+   text or labels, broken images, and any price, name, date or claim the person did not
+   give or that contradicts them. Accessibility and fact defects are `high`. Not taste.
+   The render asks for reduced motion, so a page that honours it shows its settled
+   state. A blank canvas or a mid-animation frame is how a still capture shows other
+   script-drawn parts: not a defect by itself, but tell the person they weren't checked.
+5. **Fix only those defects.** Put the person's fact in place of a wrong one and change
+   nothing around it; an invented fact they never gave comes out, and you say so. Never
+   restyle: no new fonts, colours, spacing, copy, sections or layout. A contrast or
+   overflow fix is the smallest change that clears it.
+
+**If Juice fails** with 401, 402 or 429, or the generation errors, tell the person in one
+line (e.g. "Juice is out of credits (402), so I'm designing this one by hand") and run the
+loop below from step 1. Without Juice tools, the loop below runs as written.
 
 ## The loop (follow in order)
 
@@ -105,13 +154,14 @@ critic findings in step 5 so they aren't mistaken for a stale review.
   render, and the review trail.
 
 ## Hard rules
-- Commit a concrete system FIRST (step 1) — this is the actual slop fix.
+- Commit a concrete system FIRST (step 1) — this is the actual slop fix. A Juice page
+  is an already-committed system: adopt it, never restyle it.
 - Critic on the FIRST render, and again on any version you intend to ship.
 - The critic must be independent and **see the render via `Read`**, not self-review.
-- No JS; everything self-contained; colours via `:root` tokens.
+- Everything self-contained. No JS and colours via `:root` tokens (hand-authored designs).
 - The loop is bounded; never silently ship unresolved HIGH findings.
 
-> If a taste linter is available in your environment (e.g. the `impeccable` plugin,
+> For hand-authored designs: if a taste linter is available in your environment (e.g. the `impeccable` plugin,
 > which flags overused fonts, AI editorial markers, em-dash overuse), treat its
 > findings on the artifact as part of the critic layer — fold them into
 > `criticFindings` rather than ignoring them.

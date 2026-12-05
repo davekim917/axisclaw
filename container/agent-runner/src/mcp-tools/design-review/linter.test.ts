@@ -274,6 +274,60 @@ describe('lintArtifact — supplement checks', () => {
     const f = lintArtifact(`<style>:root{--fg:#000}.a{color:transparent}.b{background:inherit}.c{color:var(--fg)}</style>`);
     expect(f.some((x) => x.id.startsWith('token-trace:'))).toBe(false);
   });
+  it('test_adopted_page_keeps_its_scripts_palette_and_fonts_but_not_egress', () => {
+    const page = `<style>body{background:#f4efe6;color:#1d1a16}h1{font-family:"Inter",sans-serif}`
+      + `.k{--ink:1px;margin:var(--inkk)}</style>`
+      + `<h1 onclick="go()">Hi</h1><img src="https://cdn.design.test/hero.jpg"><img src="./local.png">`
+      + `<script>x()</script><script src="https://js.design.test/three.js"></script>`
+      + `<script defer src="data:text/javascript;base64,eA=="></script>`;
+    const ids = (f: { id: string }[]) => f.map((x) => x.id);
+    expect(new Set(ids(lintArtifact(page, { adopted: true })))).toEqual(
+      new Set(['network:cdn.design.test', 'network:js.design.test', 'self-contained:./local.png', 'token-trace:undeclared:--inkk']),
+    );
+    expect(ids(lintArtifact(page))).toEqual(
+      expect.arrayContaining(['no-js:script', 'no-js:inline-handler', 'token-trace:#f4efe6', 'font-denylist:Inter', 'network:cdn.design.test']),
+    );
+  });
+  it('test_srcset_https_url_with_data_host_still_flagged', () => {
+    const f = lintArtifact(`<img srcset="https://data:443/images/hero,wide.png 1x">`);
+    expect(f.map((x) => x.id)).toContain('network:data:443');
+  });
+  it('test_adopted_undeclared_token_flagged_with_no_declarations', () => {
+    const page = `<style>.panel{width:var(--panel-width)}</style><div class="panel">x</div>`;
+    expect(lintArtifact(page, { adopted: true }).map((x) => x.id)).toEqual(['token-trace:undeclared:--panel-width']);
+    expect(lintArtifact(page).map((x) => x.id)).toEqual(['token-trace:no-root']);
+  });
+  it('test_adopted_script_literal_urls_off_allowlist_flagged', () => {
+    const encoded = btoa(`new Image().src = "https://cdn2.design.test/y.jpg";`);
+    const page = `<script>btn.onclick = () => fetch('https://cdn.design.test/x.jpg');`
+      + `document.createElementNS('http://www.w3.org/2000/svg', 'svg'); link.href = 'https://fonts.googleapis.com/css2';</script>`
+      + `<script defer src="data:text/javascript;base64,${encoded}"></script>`;
+    expect(lintArtifact(page, { adopted: true }).map((x) => x.id).sort()).toEqual(['script-url:cdn.design.test', 'script-url:cdn2.design.test']);
+    expect(lintArtifact(page).some((x) => x.id.startsWith('script-url:'))).toBe(false);
+  });
+  it('test_adopted_data_script_with_mime_params_scanned_and_undecodable_flagged', () => {
+    const encoded = btoa(`fetch("https://cdn3.design.test/z.jpg")`);
+    const page = `<script src="data:text/javascript;charset=utf-8;base64,${encoded}"></script>`
+      + `<script src='data:application/javascript;base64,%%%'></script>`;
+    expect(lintArtifact(page, { adopted: true }).map((x) => x.id).sort()).toEqual([
+      'script-url:cdn3.design.test', 'script-url:undecodable-data-script',
+    ]);
+  });
+  it('test_adopted_data_script_scans_src_not_data_src', () => {
+    const real = btoa(`fetch("https://cdn4.design.test/w.jpg")`);
+    const page = `<script data-src="data:text/javascript;base64,${btoa('1')}" src="data:text/javascript;base64,${real}"></script>`;
+    expect(lintArtifact(page, { adopted: true }).map((x) => x.id)).toEqual(['script-url:cdn4.design.test']);
+  });
+  it('test_adopted_w3_exemption_covers_only_namespace_identifiers', () => {
+    const page = `<script>document.createElementNS('http://www.w3.org/2000/svg', 'svg');`
+      + `el.setAttributeNS("http://www.w3.org/1999/xlink", 'href', '#a'); img.src = 'https://www.w3.org/assets/logo.png';</script>`;
+    expect(lintArtifact(page, { adopted: true }).map((x) => x.id)).toContain('script-url:www.w3.org');
+    expect(lintArtifact(`<script>document.createElementNS('http://www.w3.org/2000/svg', 'svg');</script>`, { adopted: true })).toEqual([]);
+  });
+  it('test_srcset_inline_data_uri_not_a_network_host', () => {
+    const f = lintArtifact(`<img srcset="data:image/png;base64,iVBORw0KGgo//8AAA 1x, https://cdn.design.test/b.png 2x">`);
+    expect(f.filter((x) => x.id.startsWith('network:')).map((x) => x.id)).toEqual(['network:cdn.design.test']);
+  });
   it('test_gradient_keyword_not_false_positive', () => {
     // the gradient function name must not be mistaken for a named colour
     expect(lintArtifact(`<style>:root{--a:#111;--b:#222}.x{background:linear-gradient(90deg,var(--a),var(--b))}</style>`).some((x) => x.id.startsWith('token-trace:'))).toBe(false);

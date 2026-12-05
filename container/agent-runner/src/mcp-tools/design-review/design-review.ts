@@ -155,6 +155,10 @@ const designReviewTool: McpToolDefinition = {
         id: { type: 'string', description: `Stable run id (alphanumeric, \`_\`/\`-\`, NO dots); state/screenshots live under ${ALLOWED_ROOT}/<id>/.` },
         artifactPath: { type: 'string', description: 'Path to the single self-contained HTML artifact (must be under the run dir).' },
         designSystem: { type: 'string', description: 'Name of the committed design system (for the trace; informational).' },
+        adopted: {
+          type: 'boolean',
+          description: 'true when the artifact is a finished page you adopted from a design model (e.g. a Juice generation) instead of authoring it. Skips the design-system conformance checks (colour literals, :root block, font-denylist) and the no-JS policy, so the page keeps its scripts, and renders with prefers-reduced-motion so scripted reveals show their settled state; network, self-containment, undeclared-token and render checks still run. Fixed per id by its first call: a different value on a later call is rejected.',
+        },
         criticFindings: {
           type: 'array',
           description: 'Findings from the L1 taste critic you ran on the screenshot of THIS artifact version (the critic must READ the screenshot PNG for vision). Each: {id?, severity, locus, message}.',
@@ -172,6 +176,7 @@ const designReviewTool: McpToolDefinition = {
     const id = typeof args.id === 'string' ? args.id : '';
     const artifactPath = typeof args.artifactPath === 'string' ? args.artifactPath : '';
     const designSystem = typeof args.designSystem === 'string' ? args.designSystem : undefined;
+    const adopted = args.adopted === true;
     // E#1: no dots — reject '.', '..', and any dotted id that path.join would normalize past the root.
     if (!id || !/^[a-zA-Z0-9_-]+$/.test(id)) return err('A valid `id` (alphanumeric, `_` or `-`, no dots) is required.');
     if (!artifactPath) return err('`artifactPath` is required.');
@@ -260,7 +265,10 @@ const designReviewTool: McpToolDefinition = {
     // network construct, do NOT feed it to chromium — rendering it would execute the script
     // / issue the fetch (violating the no-JS/no-egress guarantee) precisely for the artifacts
     // the lockdown exists to catch. Render only once the artifact is script/egress-clean.
-    const lintFindings = lintArtifact(html);
+    if (prior.rounds.length > 0 && (prior.adopted === true) !== adopted) {
+      return err(`This design loop (id="${id}") started with adopted=${prior.adopted === true}; pass the same value on every call, or start a new id.`);
+    }
+    const lintFindings = lintArtifact(html, { adopted });
     const renderUnsafe = lintFindings.some(
       (f) => f.severity === 'high' && (f.id.startsWith('no-js:') || f.id.startsWith('network:')),
     );
@@ -277,7 +285,7 @@ const designReviewTool: McpToolDefinition = {
           return err('shots dir is a symlink — rejected (screenshots must stay inside the run dir).');
         }
       } catch { /* not created yet — renderViewports will mkdir it as a real dir */ }
-      const renders = renderViewports(realArtifact, shotsDir, reviewToken);
+      const renders = renderViewports(realArtifact, shotsDir, reviewToken, { adopted });
       renderFindings = renders.flatMap((r) => r.findings);
       // Only expose screenshots that actually exist — a failed/timed-out viewport leaves
       // no PNG (it was unlinked pre-render), so it must not appear as a dangling path the
@@ -298,7 +306,10 @@ const designReviewTool: McpToolDefinition = {
     const roundFindings: Finding[] = [...renderFindings, ...lintFindings, ...critic];
 
     // E#7: the whole read → merge → decide → write is one locked transaction.
-    const { state, status, mustFixOpen } = recordRound(id, roundFindings, DEFAULT_BASE_DIR, criticReviewed);
+    const { state, status, mustFixOpen, modeConflict } = recordRound(id, roundFindings, DEFAULT_BASE_DIR, criticReviewed, adopted);
+    if (modeConflict) {
+      return err(`This design loop (id="${id}") started with adopted=${state.adopted === true}; pass the same value on every call, or start a new id.`);
+    }
     const round = state.rounds[state.rounds.length - 1].round;
     const open = openFindings(state);
 
@@ -306,6 +317,7 @@ const designReviewTool: McpToolDefinition = {
       round,
       status,
       designSystem,
+      ...(adopted ? { adopted } : {}),
       reviewToken,
       findings: open,
       mustFixOpen,

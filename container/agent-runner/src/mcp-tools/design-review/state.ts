@@ -47,6 +47,8 @@ export interface TraceState {
   rounds: Round[];
   finalStatus: RunStatus | null;
   selectedCandidate: number | null;
+  /** Set on the first round of a run that reviews an adopted page; fixed for the run's life. */
+  adopted?: boolean;
 }
 
 function traceDir(id: string, baseDir = DEFAULT_BASE_DIR): string {
@@ -104,7 +106,8 @@ export function recordRound(
   roundFindings: Finding[],
   baseDir = DEFAULT_BASE_DIR,
   criticReviewed = false,
-): { state: TraceState; status: RunStatus; mustFixOpen: TrackedFinding[] } {
+  adopted = false,
+): { state: TraceState; status: RunStatus; mustFixOpen: TrackedFinding[]; modeConflict?: true } {
   const dir = traceDir(id, baseDir);
   fs.mkdirSync(dir, { recursive: true });
   const lock = path.join(dir, 'trace.lock');
@@ -122,7 +125,11 @@ export function recordRound(
         mustFixOpen: openFindings(prior).filter((f) => f.severity === 'high'),
       };
     }
+    if (prior.rounds.length > 0 && (prior.adopted === true) !== adopted) {
+      return { state: prior, status: 'continue', mustFixOpen: [], modeConflict: true };
+    }
     const next = mergeRound(prior, roundFindings, criticReviewed);
+    if (prior.rounds.length === 0 && adopted) next.adopted = true;
     const status = decideStatus(next);
     next.finalStatus = status === 'continue' ? null : status;
     if (next.finalStatus) next.selectedCandidate = next.rounds.length;

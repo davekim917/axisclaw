@@ -1,4 +1,6 @@
 import { describe, it, expect } from 'bun:test';
+import fs from 'fs';
+import path from 'path';
 import { DEFAULT_BASE_DIR } from './state.js';
 
 const { designReviewTools, normalizeSeverity, criticReviewedFor, nextDirective } = await import('./design-review.js');
@@ -36,6 +38,41 @@ describe('design_review — input validation (Codex E#1/E#2 security guards)', (
     const r = await call({ id: 'okrun', artifactPath: `${ROOT}/okrun/nope.html` });
     expect(r.isError).toBe(true);
     expect(textOf(r)).toContain('not found');
+  });
+});
+
+describe('design_review — adopted pages', () => {
+  it('test_adopted_drops_conformance_findings_keeps_network', async () => {
+    const id = `adopted-${process.pid}`;
+    const dir = path.join(ROOT, id);
+    fs.mkdirSync(dir, { recursive: true });
+    const artifactPath = path.join(dir, 'artifact.html');
+    fs.writeFileSync(artifactPath, '<style>body{color:#1d1a16}</style><img src="https://cdn.design.test/a.jpg">');
+    try {
+      const r = JSON.parse(textOf(await call({ id, artifactPath, adopted: true })));
+      const ids = r.findings.map((f: { id: string }) => f.id);
+      expect(r.adopted).toBe(true);
+      expect(ids).toContain('network:cdn.design.test');
+      expect(ids.some((x: string) => x.startsWith('token-trace:'))).toBe(false);
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('test_adopted_mode_is_fixed_by_the_first_round', async () => {
+    const id = `mode-${process.pid}`;
+    const dir = path.join(ROOT, id);
+    fs.mkdirSync(dir, { recursive: true });
+    const artifactPath = path.join(dir, 'artifact.html');
+    fs.writeFileSync(artifactPath, '<style>body{color:#1d1a16}</style><img src="https://cdn.design.test/a.jpg">');
+    try {
+      expect((await call({ id, artifactPath })).isError).toBeFalsy();
+      const switched = await call({ id, artifactPath, adopted: true });
+      expect(switched.isError).toBe(true);
+      expect(textOf(switched)).toContain('adopted=false');
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
   });
 });
 

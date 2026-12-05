@@ -183,3 +183,12 @@ describe('state machine — disk-atomic + carry-forward + R9', () => {
     expect(() => JSON.parse(fs.readFileSync(path.join(dir, 'trace.json'), 'utf-8'))).not.toThrow();
   });
 });
+
+describe('adopted mode is fixed inside the locked write', () => {
+  it('test_record_round_refuses_a_mode_change_after_round_one', () => {
+    recordRound('mode', [], base, false, false);
+    const r = recordRound('mode', [], base, false, true);
+    expect(r.modeConflict).toBe(true);
+    expect(readState('mode', base).rounds).toHaveLength(1);
+  });
+});

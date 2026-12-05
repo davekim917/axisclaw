@@ -38,6 +38,13 @@ export interface LintOpts {
    * Defaults to `font-justified`.
    */
   fontJustificationMarker?: string;
+  /**
+   * A page the loop adopted rather than authored: its palette, type and scripts are not the agent's to
+   * change, so the conformance checks (colour literals, :root block, font-denylist) and the no-JS policy
+   * are skipped. Network, self-containment and undeclared-token checks still run; the render's
+   * host-resolver block is what keeps an adopted page's scripts from reaching the network.
+   */
+  adopted?: boolean;
 }
 
 /** Convergent AI-tell typefaces (mirrors impeccable's overused-font set). */
@@ -45,12 +52,13 @@ const FONT_DENYLIST = ['Inter', 'Roboto', 'Space Grotesk', 'Geist', 'Plus Jakart
 
 export function lintArtifact(html: string, opts: LintOpts = {}): Finding[] {
   const findings: Finding[] = [];
+  const conform = opts.adopted !== true;
   const marker = opts.fontJustificationMarker ?? 'font-justified';
 
   // ── 1. No-JS policy (C8): no <script> AND no inline event handlers (also JS). ──
   // IDs are CONTENT-keyed (the construct kind), not positional, so they stay stable
   // across rounds for carry-forward: a finding persists while ANY instance remains.
-  if (/<script\b/i.test(html)) {
+  if (conform && /<script\b/i.test(html)) {
     findings.push({
       id: 'no-js:script',
       severity: 'high',
@@ -60,7 +68,7 @@ export function lintArtifact(html: string, opts: LintOpts = {}): Finding[] {
   }
   // quote-optional: catches unquoted handlers like <body onload=alert(1)> (Codex E#3 cycle-2)
   const handlers = [...new Set(Array.from(html.matchAll(/\son([a-z]+)\s*=/gi), (m) => m[1].toLowerCase()))];
-  if (handlers.length) {
+  if (conform && handlers.length) {
     findings.push({
       id: 'no-js:inline-handler',
       severity: 'high',
@@ -68,7 +76,7 @@ export function lintArtifact(html: string, opts: LintOpts = {}): Finding[] {
       message: `Inline event handler(s) (${handlers.map((h) => `on${h}`).join(', ')}) are executable JS — not allowed.`,
     });
   }
-  if (/\bjavascript:/i.test(html)) {
+  if (conform && /\bjavascript:/i.test(html)) {
     findings.push({
       id: 'no-js:javascript-url',
       severity: 'high',
@@ -85,14 +93,14 @@ export function lintArtifact(html: string, opts: LintOpts = {}): Finding[] {
   // (&lt; / hex &#x3c; / decimal &#60;), then look for a script/javascript: inside THAT value
   // only — scoping to the attribute avoids false-positives on displayed code samples.
   const SRCDOC = /\bsrcdoc\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))/gi;
-  for (const m of html.matchAll(SRCDOC)) {
+  for (const m of conform ? html.matchAll(SRCDOC) : []) {
     const decoded = (m[1] ?? m[2] ?? m[3] ?? '').replace(/&lt;|&#x0*3c;|&#0*60;/gi, '<');
     if (/<\s*script\b/i.test(decoded) || /\bjavascript:/i.test(decoded)) {
       findings.push({ id: 'no-js:srcdoc-script', severity: 'high', locus: 'srcdoc', message: 'Embedded/encoded <script> or javascript: inside an iframe srcdoc is executable JS — not allowed.' });
       break;
     }
   }
-  if (/\bdata:text\/html/i.test(html)) {
+  if (conform && /\bdata:text\/html/i.test(html)) {
     findings.push({ id: 'no-js:data-html', severity: 'high', locus: 'data:text/html', message: 'data:text/html embeds a separate document (may carry JS) — artifacts must be a single static HTML/CSS file.' });
   }
 
@@ -108,6 +116,14 @@ export function lintArtifact(html: string, opts: LintOpts = {}): Finding[] {
   // --host-resolver-rules allowlist (see render.ts) — so an entity-evaded URL cannot fetch
   // regardless of this scan. This check stays a fast advisory pass over plain URL forms.
   const FONT_CDN_HOSTS = new Set(['fonts.googleapis.com', 'fonts.gstatic.com']);
+  // XML namespace identifiers (createElementNS, setAttributeNS): names, never fetched.
+  const XML_NAMESPACE_URIS = new Set([
+    'http://www.w3.org/2000/svg',
+    'http://www.w3.org/1999/xlink',
+    'http://www.w3.org/1999/xhtml',
+    'http://www.w3.org/2000/xmlns/',
+    'http://www.w3.org/XML/1998/namespace',
+  ]);
   // Capture external resource URLs from src=, <link href>, css url(), @import, srcset.
   // quote-optional throughout (Codex E#4 cycle-2: <img src=https://evil/x> must be caught).
   // addHost takes the post-scheme remainder (host[/path][?query]) and keys by HOST only;
@@ -150,7 +166,7 @@ export function lintArtifact(html: string, opts: LintOpts = {}): Finding[] {
   // whole attribute value (quoted or bare), then pull each absolute/protocol-relative URL.
   const SRCSET_ATTR = /\bsrcset\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))/gi;
   for (const m of html.matchAll(SRCSET_ATTR)) {
-    const val = m[1] ?? m[2] ?? m[3] ?? '';
+    const val = (m[1] ?? m[2] ?? m[3] ?? '').replace(/(^|,)\s*data:[^,\s]*,[^\s,]*/gi, '$1');
     for (const um of val.matchAll(/(?:https?:\/\/|\/\/)([^\s,]+)/gi)) addHost(um[1]);
   }
   // Relative fetch-bearing subresources break self-containment (Codex P2): delivery sends only
@@ -182,6 +198,49 @@ export function lintArtifact(html: string, opts: LintOpts = {}): Finding[] {
   // The render's --host-resolver-rules allowlist blocks the actual egress regardless of construct
   // (render.ts), and the container sandbox bounds an adversarial agent — so these checks would be
   // advisory-only, and decoding entities document-wide reintroduces displayed-code false-positives.
+
+  // ── 2b. Adopted pages keep their scripts, which can fetch at runtime what no static
+  // attribute names. Flag string-literal URLs in script text (inline, or a data: src) whose
+  // host is off the allowlist; URLs a script builds at runtime are not visible here.
+  if (!conform) {
+    const scriptTexts: string[] = [];
+    for (const m of html.matchAll(/<script\b([^>]*)>([\s\S]*?)<\/script>/gi)) {
+      const src = m[1].match(/(?<![-\w])src\s*=\s*(?:"(data:[^"]*)"|'(data:[^']*)'|(data:[^\s>]+))/i);
+      if (!src) {
+        scriptTexts.push(m[2]);
+        continue;
+      }
+      const url = src[1] ?? src[2] ?? src[3];
+      const comma = url.indexOf(',');
+      const params = url.slice(5, comma < 0 ? 5 : comma).split(';').map((p) => p.trim().toLowerCase());
+      try {
+        if (comma < 0) throw new Error('no payload');
+        const payload = url.slice(comma + 1);
+        scriptTexts.push(params.includes('base64') ? atob(payload.replace(/\s+/g, '')) : decodeURIComponent(payload));
+      } catch {
+        findings.push({
+          id: 'script-url:undecodable-data-script',
+          severity: 'high',
+          locus: url.slice(0, 40),
+          message: 'A data: script could not be decoded, so the URLs it may fetch were not checked. Re-encode it as data:text/javascript;base64,…',
+        });
+      }
+    }
+    const seenScriptHosts = new Set<string>();
+    for (const text of scriptTexts) {
+      for (const um of text.matchAll(/["'`]((?:https?:)?\/\/([a-z0-9.-]+)[^"'`\s]*)/gi)) {
+        const host = um[2].toLowerCase();
+        if (XML_NAMESPACE_URIS.has(um[1]) || FONT_CDN_HOSTS.has(host) || seenScriptHosts.has(host)) continue;
+        seenScriptHosts.add(host);
+        findings.push({
+          id: `script-url:${host}`,
+          severity: 'high',
+          locus: host,
+          message: `A script names a URL on ${host}; the delivered page may fetch it at runtime. Inline it as a data: URI, or tell the person this part depends on ${host} and was not reviewed.`,
+        });
+      }
+    }
+  }
 
   // ── 3. :root token-trace (A8): EVERY colour literal outside :root must come from a
   // token via var(--…). Scan only CSS CONTEXTS — `<style>` block bodies + `style="…"`
@@ -224,12 +283,12 @@ export function lintArtifact(html: string, opts: LintOpts = {}): Finding[] {
   };
   // (a) hex + colour functions (rgb/rgba/hsl/hsla/hwb/lab/lch/oklab/oklch/color())
   const COLOR_LITERAL = /#[0-9a-fA-F]{3,8}(?![0-9a-fA-F])|\b(?:rgba?|hsla?|hwb|lab|lch|oklab|oklch|color)\([^)]*\)/gi;
-  for (const m of usage.matchAll(COLOR_LITERAL)) flagLiteral(m[0]);
+  if (conform) for (const m of usage.matchAll(COLOR_LITERAL)) flagLiteral(m[0]);
   // (b) bare named colours as a colour-property value (e.g. `color:rebeccapurple`).
   // Excludes CSS-wide keywords and function/var values (token-trace already covers var()).
   const COLOR_KEYWORDS = new Set(['transparent', 'currentcolor', 'inherit', 'initial', 'unset', 'revert', 'none', 'auto', 'var']);
   const COLOR_PROP = /(?:^|[;{]\s*)(?:color|background|background-color|border-color|outline-color|fill|stroke|caret-color|text-decoration-color|column-rule-color|accent-color)\s*:\s*([a-z]+)\b(?![-(\w])/gi;
-  for (const m of usage.matchAll(COLOR_PROP)) {
+  for (const m of conform ? usage.matchAll(COLOR_PROP) : []) {
     const name = m[1].toLowerCase();
     if (!COLOR_KEYWORDS.has(name)) flagLiteral(name);
   }
@@ -242,7 +301,7 @@ export function lintArtifact(html: string, opts: LintOpts = {}): Finding[] {
   const declaresInRoot = /:root\b[^{]*\{[^}]*--[\w-]+\s*:/.test(cssText);
   // every declared custom property, in ANY rule (tokens may be theme-scoped, not only :root)
   const declared = new Set(Array.from(cssText.matchAll(/(--[\w-]+)\s*:/g), (m) => m[1].toLowerCase()));
-  if (usesTokens && !declaresInRoot) {
+  if (conform && usesTokens && !declaresInRoot) {
     findings.push({
       id: 'token-trace:no-root',
       severity: 'high',
@@ -253,7 +312,7 @@ export function lintArtifact(html: string, opts: LintOpts = {}): Finding[] {
   // Every referenced token must be DECLARED somewhere — a typo'd/undeclared var() silently
   // falls back (or drops), so a non-conforming artifact would otherwise pass (Codex P2). Only
   // when ≥1 token is declared; otherwise the no-root finding already covers "no system at all".
-  if (declared.size > 0) {
+  if (declared.size > 0 || !conform) {
     const seenRef = new Set<string>();
     for (const m of cssText.matchAll(/var\(\s*(--[\w-]+)/g)) {
       const ref = m[1].toLowerCase();
@@ -269,7 +328,7 @@ export function lintArtifact(html: string, opts: LintOpts = {}): Finding[] {
   }
 
   // ── 4. Font denylist (medium) — impeccable also covers this; kept as a structured finding. ──
-  for (const font of FONT_DENYLIST) {
+  for (const font of conform ? FONT_DENYLIST : []) {
     const re = new RegExp(`font-family\\s*:[^;}]*${font.replace(/[.*+?^${}()|[\\]\\\\]/g, '\\$&')}`, 'i');
     const m = re.exec(html);
     if (m && !html.slice(Math.max(0, m.index - 80), m.index + 80).includes(marker)) {
