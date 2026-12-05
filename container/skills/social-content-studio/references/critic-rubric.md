@@ -38,7 +38,10 @@ Your verdict is **SHIP** (post it today, unchanged) or **KILL** (it does not go 
    edges top-to-bottom (zero bottom-left triangular wedge, zero top-left stepped overhang, zero 1–2px pale
    top-border hairline), character-by-character legal copy with zero source dust specks, true metallic foil
    hue (zero burnt-copper shift), crisp thin `™` with zero halos or ghost strokes, correct cap ridges/sheen,
-   and gravity-true horizontal liquid menisci on tilted bottles.
+   and gravity-true horizontal liquid menisci on tilted bottles. Then check beyond the bottle: the serve glass
+   and its ice (loose cubed or cracked ice in tall glasses; a single clear spear only when the original ask or
+   the reference images show one) and the surrounding props and scenery (matte, hand-placed, slightly
+   irregular, lit from one side).
 7. **Safe zones:** open the safe-zone sheet your packet names (`reviews/safezone-<sha8>-<policy8>.jpg`); check
    **both overlay text/captions/CTAs AND physical product brand labels** against the red UI exclusion bands
    (canonical `SAFE_ZONES` in `references/format-catalog.md` §1 and `scripts/studio_lib.py`) — nothing
@@ -60,7 +63,7 @@ Use these exact ids in `auto_kill[].trigger`.
 | `audio_sync_defect` | Lips out of sync, an audible dropout or click, music cut mid-phrase, an SFX high-frequency (>3.5kHz) transient off its visual impact frame, a voice that sounds synthetic or like a real person who did not consent. |
 | `safe_zone_collision` | A caption, face, CTA, or **physical product brand label** sits inside the platform UI exclusion union marked in red on the safe-zone sheet (canonical `SAFE_ZONES` in `references/format-catalog.md` §1 / `scripts/studio_lib.py`). |
 | `slideshow_static_motion` | Still images dressed up with Ken Burns pan/zoom, CSS slides, or frozen 3D dioramas/stalled camera endpoints (≥ 0.5s near-zero motion) pitched as live video motion. |
-| `craft_realism_floor` | Visually plastic/student-tier CGI or broken physics — chunky gel/black-TIR liquid instead of crisp translucent sheets/spray, low-poly/origami procedural organic props, floating or interpenetrating tabletop props, nearest-neighbor fluid cache stepping (6–15 FPS stutter under a 30 FPS camera), blown-out clipped labels, harsh internal light-card reflection bars inside glass, or substituted off-brand end-card typography. |
+| `craft_realism_floor` | Visually plastic/student-tier CGI or broken physics — chunky gel/black-TIR liquid instead of crisp translucent sheets/spray, low-poly/origami procedural organic props, floating or interpenetrating tabletop props, nearest-neighbor fluid cache stepping (6–15 FPS stutter under a 30 FPS camera), blown-out clipped labels, harsh internal light-card reflection bars inside glass, substituted off-brand end-card typography, a single vertical ice spear in a tall glass that neither the original ask nor the reference images show, waxy/plastic "fake plant" botanicals, uniform glossy "display cookie" prop food, or flat omnidirectional studio light on the scenery that reads as AI-staged. |
 
 ## 3. SHIP bar
 

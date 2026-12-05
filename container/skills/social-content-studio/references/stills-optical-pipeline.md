@@ -57,6 +57,11 @@ paid social where exact typography, metallic foil, cap texture, and liquid/glass
 - **Do not rely on generative pixels alone** for legal micro-typography, exact foil hues, or brand wordmarks:
   native 4K generative stills still hallucinate fine micro-copy in cold-start testing. Always run deterministic
   optical lock next.
+- **Serve and prop realism in the prompt:** tall glasses get loose cubed or cracked ice, a single
+  vertical ice spear only when the SKU's serve profile or the ask calls for one and a serve reference image
+  showing it is in `refs/` (the blind critic verifies against it; otherwise use cubed or cracked ice); props
+  are matte, hand-placed and slightly irregular under one-sided directional light, never waxy artificial botanicals or uniform display-prop food.
+  When a prompt or serve rule changes, regenerate; never carry forward a raw render made under the old rule.
 - Support editorial still aspect ratios directly (`4:5`, `2:3`, `3:2`, `1:1`, `9:16`, `16:9` in `ASPECT_RATIOS`
   in `scripts/studio_lib.py`, plus `3:4`, `4:3`, `5:4` in `generate_still.py`).
 
@@ -167,6 +172,10 @@ fresh-context blind macro inspection before reaching a client channel:
      character; accurate cap ridges, closures, embossing, and gravity-true liquid meniscus.
    - **Lighting & optics:** Clean highlight headroom (no blown white patches), realistic caustics, contact
      shadows, and authentic DOF bokeh.
+   - **Serve & scenery:** Tall glasses hold loose cubed or cracked ice, with a single vertical spear only when
+     the reference images show one; in prop or scenery setups, props are matte, hand-placed and slightly
+     irregular under one-sided directional light, with zero waxy/plastic botanicals, uniform glossy
+     display-prop food, or flat omnidirectional studio light on the scenery that reads as AI-staged.
 4. **Record the verdict, then stage and deliver ONLY the clean finished still:**
    - Record the blind critic's verdict bound to the exact image and proof receipt digests (and optional full
      `PASS` optical stats receipt):

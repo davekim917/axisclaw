@@ -71,6 +71,14 @@ shot, and the animatic MP4.
   dispatcher as a proposal.
 - Never make a paid still-image call without a recorded `approvals.stills_spend`. The initial budget
   ceiling in `manifest.json` is not an approval.
+- **Tall-glass serve:** in tall, highball, collins or spritz glasses, default to loose, irregular cubed or
+  cracked ice. Use a single clear vertical ice spear only when the SKU's serve profile or the ask calls for
+  one, and then put a serve reference image showing the spear in `refs/` so the blind critic can verify it;
+  without that image, use cubed or cracked ice. By default a spear reads as staged. Never add a stray garnish
+  or prop that contradicts the serve profile.
+- **Organic props and light:** surrounding props (botanicals, citrus, foliage, baked goods, tabletop decor)
+  must look real, matte, hand-placed and slightly irregular under one-sided directional light. Never a waxy or
+  plastic "fake plant" sheen, uniform flat-lit "display cookie" food, or symmetrical stock-photo clusters.
 - All paths you write into `shotlist.json` are project-relative (`stills/s01.jpg` or `stills/s01.png`, matching the file's real extension); never a symlink.
 
 ## Non-goals

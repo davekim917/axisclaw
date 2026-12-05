@@ -52,6 +52,10 @@ Watch one exact `.mp4` natively with sound and return a binary **SHIP** or **KIL
   passed via `--still-proof`, or supplied in a Gate 2 blind still review), inspect every `*-100.jpg` macro
   tile for cylinder-edge overhangs, corner wedges, top-border hairlines, micro-copy typos, foil hue shifts,
   cap ridges, and tilted liquid menisci.
+- Judge the whole frame, not just the bottle and label: check the serve glass, ice geometry and surrounding
+  props and scenery. A single-spear ice column in a tall glass that neither the original ask nor the reference
+  images show, waxy or plastic botanicals, uniform glossy display-prop food, or flat omnidirectional studio
+  light that reads as AI-staged is a `craft_realism_floor` KILL.
 - Open the safe-zone sheet and check **both overlay text/CTAs AND physical product brand labels** against the
   red UI exclusion zones (canonical `SAFE_ZONES` in `references/format-catalog.md` §1 and `scripts/studio_lib.py`).
 - Any Auto-KILL trigger means KILL. If you are unsure, KILL and name the doubt. "Good for AI" is a KILL.
