@@ -6,8 +6,9 @@ description: |
   single-screen UI to be delivered in chat (not built+deployed as a real web project —
   that is a different task). Commits a concrete design system BEFORE markup, then
   render-grounded-iterates against a deterministic linter + an independent visual critic.
-  When the juice MCP tools are available, a new design starts from one Juice generation
-  instead, and the loop verifies and fixes that page without restyling it.
+  When the person asks for Juice by name and the juice MCP tools are available, the design
+  starts from one Juice generation instead, and the loop verifies and fixes that page
+  without restyling it.
   Triggers: "design a", "mock up a", "make me a UI", "design a dashboard/landing/page".
 ---
 
@@ -22,10 +23,12 @@ pixels* with an independent critic — not your own self-assessment.
 This skill is for **single-file, chat-delivered design artifacts**. For building and
 deploying a real web app, that is a separate workflow.
 
-## Juice first (when the `juice` MCP tools are available)
+## Juice, only on request (when the `juice` MCP tools are available)
 
-For a **new** design, the first step is one Juice generation, and the page it returns
-**is** the design. Skip steps 1–2: you don't author a system or markup, you verify and
+Use Juice only when the person asks for it by name ("use Juice", "a Juice design").
+Otherwise skip this section and run the loop below from step 1. When they do ask, the
+first step for a **new** design is one Juice generation, and the page it returns **is**
+the design. Skip steps 1–2: you don't author a system or markup, you verify and
 fix. To revise a Juice page you already delivered, copy it into a new `<id>` and review
 it the same way; don't call Juice again.
 
@@ -67,7 +70,8 @@ it the same way; don't call Juice again.
 
 **If Juice fails** with 401, 402 or 429, or the generation errors, tell the person in one
 line (e.g. "Juice is out of credits (402), so I'm designing this one by hand") and run the
-loop below from step 1. Without Juice tools, the loop below runs as written.
+loop below from step 1. Without a request for Juice, or without its tools, the loop below
+runs as written.
 
 ## The loop (follow in order)
 
