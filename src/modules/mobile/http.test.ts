@@ -988,6 +988,91 @@ describe('pairing', () => {
     const res = await send('POST', '/v1/pair', { body: JSON.stringify({ code: await codeFor(id) }) });
     expect(parsed(res)).toMatchObject({ platform: 'discord', userName: 'Someone' });
   });
+
+  it('prunes revoked entries from a full legacy Desk cookie so fresh pairing is never blocked, while still capping 8 live accounts', async () => {
+    const revokedEntries = Array.from({ length: 8 }, (_, i) => ({
+      id: `revoked-dev-${i}`,
+      k: `nca_revoked_${i}`,
+    }));
+    const fullLegacyCookie = `__Host-nc_desk_r=${encodeURIComponent(JSON.stringify(revokedEntries))}`;
+    const staleSendCookie = `__Host-nc_desk_s=${encodeURIComponent(JSON.stringify([{ id: 'revoked-dev-0', s: 'ncs_revoked_0' }]))}`;
+    const deskHeaders = {
+      origin: 'https://app.calls.example',
+      'x-desk-request': '1',
+      cookie: `${fullLegacyCookie}; ${staleSendCookie}`,
+    };
+
+    // Session discovery shows zero live accounts and never rewrites a legacy cookie.
+    const sessRes = await send('GET', '/v1/desk/session', { headers: deskHeaders });
+    expect(sessRes.status).toBe(200);
+    expect(parsed(sessRes)).toEqual({ pairings: [] });
+    const sessReadSet = (
+      Array.isArray(sessRes.headers['set-cookie'])
+        ? sessRes.headers['set-cookie']
+        : sessRes.headers['set-cookie']
+          ? [String(sessRes.headers['set-cookie'])]
+          : []
+    ).find((c) => c.startsWith('__Host-nc_desk_r='));
+    expect(sessReadSet).toBeUndefined();
+
+    // Fresh pairing MUST NOT be blocked by the 8 revoked entries; it prunes them and issues a versioned cookie.
+    const freshCode = await codeFor(person);
+    const pairRes = await send('POST', '/v1/desk/pair', {
+      headers: { ...deskHeaders, 'content-type': 'application/json' },
+      body: JSON.stringify({ code: freshCode, label: 'Recovered Laptop' }),
+    });
+    expect(pairRes.status).toBe(200);
+    const pairedBody = parsed(pairRes) as { id: string; label: string; canSend: boolean };
+    expect(pairedBody).toMatchObject({ label: 'Recovered Laptop', canSend: false });
+    const setCookies = Array.isArray(pairRes.headers['set-cookie'])
+      ? pairRes.headers['set-cookie']
+      : pairRes.headers['set-cookie']
+        ? [String(pairRes.headers['set-cookie'])]
+        : [];
+    const readSet = setCookies.find((c) => c.startsWith('__Host-nc_desk_r='));
+    expect(readSet).toBeDefined();
+    const readPayload = JSON.parse(decodeURIComponent(readSet!.split(';')[0].slice('__Host-nc_desk_r='.length))) as {
+      b: string;
+      v: number;
+      r: number;
+      p: Array<{ id: string; k: string }>;
+    };
+    expect(typeof readPayload.b).toBe('string');
+    expect(readPayload.v).toBeGreaterThanOrEqual(1);
+    expect(readPayload.p).toHaveLength(1);
+    expect(readPayload.p[0]?.id).toBe(pairedBody.id);
+    const sendSet = setCookies.find((c) => c.startsWith('__Host-nc_desk_s='));
+    expect(sendSet).toContain('Max-Age=0');
+
+    // Negative control: 8 LIVE paired devices in the cookie STILL enforce the 8-account cap.
+    const liveDevices: Array<{ id: string; k: string }> = [];
+    for (let i = 0; i < 8; i++) {
+      const res = await send('POST', '/v1/pair', {
+        body: JSON.stringify({ code: await codeFor(person), label: `Live ${i}` }),
+      });
+      const dev = parsed<{ deviceId: string; key: string }>(res);
+      liveDevices.push({ id: dev.deviceId, k: dev.key });
+    }
+    const fullLiveCookie = `__Host-nc_desk_r=${encodeURIComponent(
+      JSON.stringify({
+        b: 'browser-full-live',
+        v: 1,
+        r: Math.floor(Date.now() / 1000),
+        p: liveDevices,
+      }),
+    )}`;
+    const cappedRes = await send('POST', '/v1/desk/pair', {
+      headers: {
+        origin: 'https://app.calls.example',
+        'x-desk-request': '1',
+        cookie: fullLiveCookie,
+        'content-type': 'application/json',
+      },
+      body: JSON.stringify({ code: await codeFor(person), label: 'Ninth' }),
+    });
+    expect(cappedRes.status).toBe(400);
+    expect((parsed(cappedRes) as { error: string }).error).toContain('up to 8');
+  });
 });
 
 describe('GET /v1/threads', () => {

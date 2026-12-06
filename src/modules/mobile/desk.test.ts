@@ -23,8 +23,10 @@ const H = vi.hoisted(() => {
     executing: new Map<string, number | null>(),
     occupiedCalls: new Set<string>(),
     ftsHits: null as import('./text-walk.js').ThreadHit[] | null,
+    findInMessagesCalls: 0,
     whoCanSeeCalls: 0,
     whoCanSeeDelayMs: new Map<string, number>(),
+    onWhoCanSee: null as (() => Promise<void> | void) | null,
   };
 });
 
@@ -54,14 +56,16 @@ vi.mock('../voice-call/group/place.js', async (orig) => {
   const actual = await orig<typeof import('../voice-call/group/place.js')>();
   return {
     ...actual,
-    whoCanSee: vi.fn(async (place: { channelId: string }, ct: string, userIds: string[]) => {
+    whoCanSee: vi.fn(async (place: { channelId: string; threadId?: string | null }, ct: string, userIds: string[]) => {
       H.whoCanSeeCalls += 1;
       const delay = H.whoCanSeeDelayMs.get(place.channelId);
       if (delay) await new Promise((resolve) => setTimeout(resolve, delay).unref());
+      if (H.onWhoCanSee) await H.onWhoCanSee();
       const allowed = new Set<string>();
       for (const uid of userIds) {
         const raw = actual.rawUserId(uid);
         if (
+          (place.threadId && H.visible.has(`${place.threadId}:${raw}`)) ||
           H.visible.has(`${place.channelId}:${ct}:${raw}`) ||
           H.visible.has(`${place.channelId}:${raw}`) ||
           H.visible.has(`*:${raw}`)
@@ -96,6 +100,7 @@ vi.mock('./text-search.js', async (orig) => {
   return {
     ...actual,
     findInMessages: vi.fn(async (req: import('./text-walk.js').WalkRequest) => {
+      H.findInMessagesCalls += 1;
       if (H.ftsHits) return { threads: H.ftsHits, cutShort: false };
       const threads: import('./text-walk.js').ThreadHit[] = [];
       const complete = walkArchiveText(req, (hits) => threads.push(...hits));
@@ -133,16 +138,19 @@ const { registerSlackBot, unregisterSlackBot } = await import('../../channels/sl
 const { createAgentGroup, createMessagingGroup, getDb, initMigratedTestDb } = await import('../../db/index.js');
 const { createMessagingGroupAgent } = await import('../../db/messaging-groups.js');
 const { createSession } = await import('../../db/sessions.js');
+const { linkUserIdentities, unlinkUserIdentity } = await import('../../db/user-identity-links.js');
 const { createUser } = await import('../permissions/db/users.js');
 const { addMember } = await import('../permissions/db/agent-group-members.js');
-const { createDevice, deleteDevice } = await import('./devices.js');
+const { createDevice, deleteDevice, issueSendKey } = await import('./devices.js');
+const { _resetReplyForTest, issueClaim } = await import('./reply.js');
+const { _resetSlackSendForTest, _setSlackSendDepsForTest } = await import('./slack-send.js');
 const { shownDiscordReplyTarget } = await import('./discord-send.js');
-const { issueClaim } = await import('./reply.js');
 const { listAsks, listAsksWithRoutes } = await import('../open-asks/store.js');
 const { workgroupSharedDir } = await import('../workgroup/shared-dirs.js');
 const { __resetArchiveConnectionForTest, archiveMessage, ensureArchiveSchema } =
   await import('../../message-archive.js');
 const { handleMobileRequest } = await import('./http.js');
+const { linkedAccountsOf } = await import('./identity.js');
 const { startChannelVisibilityRefresh } = await import('./threads.js');
 const { classifyDeskLane, isTriageActive } = await import('./desk.js');
 const { readTaskListSummary } = await import('../mailbox/ops/session-state.js');
@@ -367,8 +375,10 @@ describe('Finish-Line Desk HTTP API & /desk page', () => {
     H.executing.clear();
     H.occupiedCalls.clear();
     H.ftsHits = null;
+    H.findInMessagesCalls = 0;
     H.whoCanSeeCalls = 0;
     H.whoCanSeeDelayMs.clear();
+    H.onWhoCanSee = null;
 
     await initMigratedTestDb();
 
@@ -1796,7 +1806,7 @@ describe('Finish-Line Desk HTTP API & /desk page', () => {
     expect(parentDomainAttempt.status).toBe(200);
     expect(JSON.parse(parentDomainAttempt.body).pairings).toEqual([]);
 
-    // Claiming a fresh reply claim sets __Host-nc_desk_s (30d persistent, Path=/, HttpOnly, Secure, SameSite=Strict, no Domain) and omits sendKey from JSON.
+    // POST /v1/desk/claim requires X-Desk-Request: 1 and issues a __Host-nc_desk_s HttpOnly cookie.
     const { claim } = issueClaim(mina.deviceId);
     const csrfBlocked = await req('POST', '/v1/desk/claim', {
       headers: {
@@ -2014,7 +2024,13 @@ describe('Finish-Line Desk HTTP API & /desk page', () => {
     vm.runInContext(script, ctx);
     await new Promise((r) => setTimeout(r, 30));
 
-    const wsBtn = walk(appRoot, (n) => n.tag === 'button' && n.textContent.includes('Pair'));
+    const wsBtn = walk(
+      appRoot,
+      (n) =>
+        n.tag === 'button' &&
+        (n.textContent.includes('Pair') ||
+          n.children.some((c) => c.textContent === 'Account' || c.textContent === 'Pair')),
+    );
     expect(wsBtn).not.toBeNull();
     wsBtn!.listeners.click?.forEach((fn) => fn({}));
 
@@ -2034,6 +2050,196 @@ describe('Finish-Line Desk HTTP API & /desk page', () => {
     expect(claimInput!.value).toBe('');
     claimGate.resolve?.({ status: 200, ok: true, json: async () => ({ canSend: true }) });
     await new Promise((r) => setTimeout(r, 20));
+  });
+
+  it('preserves drawer scroll position across background poll re-renders on /desk', async () => {
+    const pageRes = await req('GET', '/desk');
+    const script = /<script>([\s\S]*)<\/script>/.exec(pageRes.body)?.[1] ?? '';
+
+    interface ScrollNode {
+      tag: string;
+      id: string;
+      className: string;
+      textContent: string;
+      value: string;
+      hidden: boolean;
+      scrollTop: number;
+      scrollLeft: number;
+      attrs: Record<string, string>;
+      children: ScrollNode[];
+      listeners: Record<string, Array<(ev: unknown) => void>>;
+      appendChild(c: ScrollNode): ScrollNode;
+      remove(): void;
+      addEventListener(type: string, fn: (ev: unknown) => void): void;
+      setAttribute(k: string, v: string): void;
+      getAttribute(k: string): string | null;
+      querySelectorAll(sel: string): ScrollNode[];
+    }
+    const makeNode = (tag: string): ScrollNode => {
+      let text = '';
+      const node: ScrollNode = {
+        tag,
+        id: '',
+        className: '',
+        get textContent() {
+          return text;
+        },
+        set textContent(v: string) {
+          text = String(v);
+          this.children = [];
+        },
+        value: '',
+        hidden: false,
+        scrollTop: 0,
+        scrollLeft: 0,
+        attrs: {},
+        children: [],
+        listeners: {},
+        appendChild(c) {
+          this.children.push(c);
+          return c;
+        },
+        remove() {},
+        addEventListener(type, fn) {
+          (this.listeners[type] ??= []).push(fn);
+        },
+        setAttribute(k, v) {
+          this.attrs[k] = String(v);
+        },
+        getAttribute(k) {
+          return Object.hasOwn(this.attrs, k) ? this.attrs[k] : null;
+        },
+        querySelectorAll() {
+          return [];
+        },
+      };
+      return node;
+    };
+    const walk = (root: ScrollNode, pred: (n: ScrollNode) => boolean): ScrollNode | null => {
+      if (pred(root)) return root;
+      for (const c of root.children) {
+        const hit = walk(c, pred);
+        if (hit) return hit;
+      }
+      return null;
+    };
+    const appRoot = makeNode('div');
+    appRoot.id = 'app';
+    let pollCb: (() => void) | null = null;
+    const doc = {
+      activeElement: null,
+      cookie: '',
+      hidden: false,
+      documentElement: makeNode('html'),
+      createElement: (tag: string) => makeNode(tag),
+      createElementNS: (_ns: string, tag: string) => makeNode(tag),
+      createTextNode: (t: string) => {
+        const n = makeNode('#text');
+        n.textContent = t;
+        return n;
+      },
+      getElementById: (id: string) => walk(appRoot, (n) => n.id === id),
+      addEventListener: () => {},
+      body: makeNode('body'),
+    };
+    const fakeThread = {
+      threadKey: 'tk-scroll',
+      workgroupId: 'northstar',
+      workgroupName: 'Northstar',
+      platform: 'slack',
+      channelKey: 'ck-1',
+      channelName: '#rev-ops',
+      title: 'Long Thread',
+      dmWith: null,
+      lane: 'waiting_on_you',
+      laneReason: 'Needs input',
+      waitingSince: NOW,
+      lastActiveAt: NOW,
+      lastHumanReplyAt: null,
+      lastAgentReplyAt: NOW,
+      permalink: null,
+      agents: [{ sessionId: 's1', agentGroupId: 'ag-quiet', name: 'Quill', avatarUrl: null, running: false }],
+      checklist: null,
+      approvals: [],
+      asks: [],
+      prs: [],
+      triage: { state: 'active', untilAt: null, atActivity: null, updatedAt: null },
+    };
+    const fakeFetch = async (url: string) => {
+      if (url === '/v1/desk/session') {
+        return {
+          status: 200,
+          ok: true,
+          json: async () => ({ pairings: [{ id: 'dev-1', label: 'Mina', userName: 'Mina', platform: 'slack' }] }),
+        };
+      }
+      if (url.includes('/messages')) {
+        return {
+          status: 200,
+          ok: true,
+          json: async () => ({
+            messages: [{ role: 'assistant', author: 'Quill', at: NOW, text: 'Long update' }],
+            artifacts: [],
+            reply: 'ready',
+          }),
+        };
+      }
+      return {
+        status: 200,
+        ok: true,
+        json: async () => ({
+          threads: [fakeThread],
+          workgroups: [{ id: 'northstar', name: 'Northstar' }],
+          channels: [],
+          agents: ['Quill'],
+          counts: { waiting_on_you: 1, ready_to_review: 0, half_baked: 0, in_flight: 0, snoozed: 0, done: 0 },
+          hiddenCronCount: 0,
+        }),
+      };
+    };
+    const ctx = vm.createContext({
+      document: doc,
+      window: {},
+      fetch: fakeFetch,
+      URLSearchParams,
+      URL,
+      Map,
+      Set,
+      Promise,
+      Date,
+      Math,
+      JSON,
+      Array,
+      Object,
+      String,
+      Number,
+      Boolean,
+      RegExp,
+      Uint8Array,
+      crypto: { getRandomValues: (b: Uint8Array) => b.fill(1) },
+      setTimeout,
+      clearTimeout,
+      setInterval: (fn: () => void) => {
+        pollCb = fn;
+        return 1;
+      },
+      clearInterval: () => {},
+      location: { host: 'app.desk.example', hash: '', pathname: '/desk', search: '' },
+      history: { replaceState: () => {} },
+    });
+    vm.runInContext(script, ctx);
+    await new Promise((r) => setTimeout(r, 40));
+
+    const drawerBefore = doc.getElementById('desk-drawer-body');
+    expect(drawerBefore).not.toBeNull();
+    drawerBefore!.scrollTop = 420;
+
+    // Trigger background 20s poll re-render -> drawer scrollTop must remain 420, never snap back to 0.
+    pollCb!();
+    await new Promise((r) => setTimeout(r, 40));
+    const drawerAfter = doc.getElementById('desk-drawer-body');
+    expect(drawerAfter).not.toBeNull();
+    expect(drawerAfter!.scrollTop).toBe(420);
   });
 
   it('routes all Desk and mobile device-key checks through the single authenticate validator', async () => {
@@ -3380,5 +3586,3248 @@ describe('Finish-Line Desk HTTP API & /desk page', () => {
     } finally {
       unregisterSlackBot('slack-north-r6', botDenied);
     }
+  });
+
+  it('omits multi-workspace copy from the /desk page and exposes themes, layouts, reply setup, and SVG icons', async () => {
+    const page = await req('GET', '/desk');
+    expect(page.status).toBe(200);
+    expect(page.body).not.toMatch(/multiple workspaces/i);
+    expect(page.body).not.toMatch(/personal discord/i);
+    expect(page.body).not.toMatch(/paired workspaces/i);
+    expect(page.body).not.toMatch(/connect your first workspace/i);
+    expect(page.body).not.toMatch(/pair a workspace/i);
+    expect(page.body).toContain('Enable replies');
+    expect(page.body).toContain('Claim send key');
+    expect(page.body).toContain('Tokyo Night');
+    expect(page.body).toContain('Vesper');
+    expect(page.body).toContain('Daylight');
+    expect(page.body).toContain('http://www.w3.org/2000/svg');
+  });
+
+  it('offers Finish-Line Desk one-click browser pairing on /pair without requiring the mobile app', async () => {
+    const token = 'A-_'.repeat(14) + 'A';
+    const evalLinkPage = (html: string, hash: string) => {
+      const script = /<script>([\s\S]*)<\/script>/.exec(html)![1];
+      const nodes: Record<string, { href: string; hidden: boolean; textContent: string }> = {
+        open: { href: '', hidden: false, textContent: '' },
+        desk: { href: '', hidden: false, textContent: '' },
+        note: { href: '', hidden: false, textContent: '' },
+      };
+      vm.runInNewContext(script, {
+        location: { hash, host: 'app.desk.example' },
+        document: { getElementById: (id: string) => nodes[id] ?? null },
+      });
+      return nodes;
+    };
+
+    const pairPage = await req('GET', '/pair');
+    expect(pairPage.status).toBe(200);
+    expect(pairPage.body).toContain('Open in Finish-Line Desk');
+    const pairValid = evalLinkPage(pairPage.body, `#${token}`);
+    expect(pairValid.desk.href).toBe(`/desk#pair=${token}`);
+    expect(pairValid.desk.hidden).toBe(false);
+    expect(pairValid.open.href).toBe(`anderton://pair?code=${token}&host=app.desk.example`);
+    const pairBad = evalLinkPage(pairPage.body, '#bad');
+    expect(pairBad.desk.hidden).toBe(true);
+    expect(pairBad.open.hidden).toBe(true);
+
+    const deskPage = await req('GET', '/desk');
+    expect(deskPage.body).toContain('consumeUrlHash');
+    expect(deskPage.body).toContain('/v1/desk/pair');
+  });
+
+  it('mirrors DB expires_at on approvals, surfaces actionable cron asks and human build sign-offs, and suppresses optional asks and automated CI waits', async () => {
+    const fresh = new Date().toISOString();
+    const fortyDaysAgo = new Date(Date.now() - 40 * 24 * 3_600_000).toISOString();
+
+    // 1. Pure classifier: waitingOn CI / Codex must NOT land in waiting_on_you.
+    const ciWait = classifyDeskLane({
+      running: false,
+      approvals: [],
+      asks: [],
+      checklist: {
+        done: 1,
+        total: 2,
+        finished: false,
+        items: [
+          { text: 'Push fix', status: 'done', waitingOn: null },
+          { text: 'Check workflow', status: 'waiting', waitingOn: 'CI' },
+        ],
+      },
+      prs: [],
+      artifacts: [],
+      lastActiveAt: fresh,
+      lastHumanReplyAt: null,
+      lastAgentReplyAt: fresh,
+      nowMs: Date.now(),
+    });
+    expect(ciWait.lane).toBe('half_baked');
+
+    // Human review waitingOn must STILL land in waiting_on_you.
+    const humanReviewWait = classifyDeskLane({
+      running: false,
+      approvals: [],
+      asks: [],
+      checklist: {
+        done: 1,
+        total: 2,
+        finished: false,
+        items: [
+          { text: 'Draft spec', status: 'done', waitingOn: null },
+          { text: 'Sign off', status: 'waiting', waitingOn: "Mina's review" },
+        ],
+      },
+      prs: [],
+      artifacts: [],
+      lastActiveAt: fresh,
+      lastHumanReplyAt: null,
+      lastAgentReplyAt: fresh,
+      nowMs: Date.now(),
+    });
+    expect(humanReviewWait.lane).toBe('waiting_on_you');
+
+    // 1b. Human sign-off mentioning "build" must NOT be suppressed by the automated-label filter.
+    const buildSignOffWait = classifyDeskLane({
+      running: false,
+      approvals: [],
+      asks: [],
+      checklist: {
+        done: 1,
+        total: 2,
+        finished: false,
+        items: [
+          { text: 'Prepare release', status: 'done', waitingOn: null },
+          { text: 'Ship release', status: 'waiting', waitingOn: 'Your sign-off on the build' },
+        ],
+      },
+      prs: [],
+      artifacts: [],
+      lastActiveAt: fresh,
+      lastHumanReplyAt: null,
+      lastAgentReplyAt: fresh,
+      nowMs: Date.now(),
+    });
+    expect(buildSignOffWait.lane).toBe('waiting_on_you');
+
+    // 2. Approvals mirror DB expires_at (past expires_at hidden; NULL expiry even at 40d and titles containing "withdrawn" stay visible).
+    const pastExpiry = new Date(Date.now() - 60_000).toISOString();
+    await createSession({
+      id: 'sess-stale-ap',
+      agent_group_id: 'ag-quiet',
+      messaging_group_id: 'mg-north',
+      thread_id: 'slack:C_NORTH:810.1',
+      agent_provider: null,
+      status: 'active',
+      container_status: 'stopped',
+      last_active: fresh,
+      created_at: fresh,
+    });
+    await getDb().run('UPDATE sessions SET title = ? WHERE id = ?', 'Approval Expiry Contract', 'sess-stale-ap');
+    await getDb().run(
+      `INSERT INTO pending_approvals
+         (approval_id, session_id, agent_group_id, channel_type, request_id, action, payload, created_at, expires_at, platform_id, thread_id, approver_user_id, status, title)
+       VALUES ('ap-expired', 'sess-stale-ap', 'ag-quiet', 'slack-north', 'req-exp', 'request_choice', '{}', ?, ?, 'slack:C_NORTH', 'slack:C_NORTH:810.1', NULL, 'pending', 'Expired choice'),
+              ('ap-old-40d', 'sess-stale-ap', 'ag-quiet', 'slack-north', 'req-40d', 'request_choice', '{}', ?, NULL, 'slack:C_NORTH', 'slack:C_NORTH:810.1', NULL, 'pending', 'Old choice without expiry'),
+              ('ap-withdrawn-word', 'sess-stale-ap', 'ag-quiet', 'slack-north', 'req-wd', 'request_choice', '{}', ?, NULL, 'slack:C_NORTH', 'slack:C_NORTH:810.1', NULL, 'pending', 'Restore withdrawn access')`,
+      fresh,
+      pastExpiry,
+      fortyDaysAgo,
+      fresh,
+    );
+
+    // 3. Optional outcome ask must not trigger Waiting on You.
+    await getDb().run(
+      `INSERT INTO work_outcome_receipts
+         (workgroup_id, work_item, message_id, session_id, state, platform_message_id, channel_type, platform_id, thread_id, content, created_at, updated_at, delivered_at)
+       VALUES ('northstar', 'wi-opt-1', 'msg-opt-1', 'sess-stale-ap', 'delivered', '810.2', 'slack-north', 'slack:C_NORTH', 'slack:C_NORTH:810.1', ?, ?, ?, ?)`,
+      JSON.stringify({ reporting: { outcome: { needsYou: 'Optional: tweak labels later if you want' } } }),
+      fresh,
+      fresh,
+      fresh,
+    );
+
+    // 4a. Cron task thread with a direct ask surfaces into Waiting on You even when hideCron=true.
+    await createSession({
+      id: 'sess-cron-ask',
+      agent_group_id: 'ag-quiet',
+      messaging_group_id: null,
+      thread_id: 'system:tasks:nightly-ask',
+      agent_provider: null,
+      status: 'active',
+      container_status: 'stopped',
+      last_active: fresh,
+      created_at: fresh,
+    });
+    await getDb().run(
+      `INSERT INTO task_thread_anchors (session_id, channel_type, platform_id, thread_platform_id, created_at)
+       VALUES ('sess-cron-ask', 'slack-north', 'slack:C_NORTH', '820.1', ?)`,
+      fresh,
+    );
+    archiveMessage(
+      {
+        id: 'cron-msg-1',
+        agentGroupId: 'ag-quiet',
+        messagingGroupId: 'mg-north',
+        channelType: 'slack-north',
+        channelName: '#rev-ops',
+        platformId: 'slack:C_NORTH',
+        threadId: 'slack:C_NORTH:820.1',
+        role: 'assistant',
+        senderId: 'B_NORTH',
+        senderName: 'Quill',
+        senderIsBot: true,
+        text: 'Nightly digest needs decision.',
+        sentAt: fresh,
+      },
+      undefined,
+    );
+    await getDb().run(
+      `INSERT INTO work_outcome_receipts
+         (workgroup_id, work_item, message_id, session_id, state, platform_message_id, channel_type, platform_id, thread_id, content, created_at, updated_at, delivered_at)
+       VALUES ('northstar', 'wi-cron-ask', 'msg-cron-ask', 'sess-cron-ask', 'delivered', '820.2', 'slack-north', 'slack:C_NORTH', 'slack:C_NORTH:820.1', ?, ?, ?, ?)`,
+      JSON.stringify({ reporting: { outcome: { needsYou: 'Review nightly digest numbers' } } }),
+      fresh,
+      fresh,
+      fresh,
+    );
+
+    // 4b. Routine cron task thread with no ask/approval IS hidden when hideCron=true and visible when hideCron=false.
+    await createSession({
+      id: 'sess-cron-routine',
+      agent_group_id: 'ag-quiet',
+      messaging_group_id: null,
+      thread_id: 'system:tasks:nightly-routine',
+      agent_provider: null,
+      status: 'active',
+      container_status: 'stopped',
+      last_active: fresh,
+      created_at: fresh,
+    });
+    await getDb().run(
+      `INSERT INTO task_thread_anchors (session_id, channel_type, platform_id, thread_platform_id, created_at)
+       VALUES ('sess-cron-routine', 'slack-north', 'slack:C_NORTH', '821.1', ?)`,
+      fresh,
+    );
+    archiveMessage(
+      {
+        id: 'cron-msg-2',
+        agentGroupId: 'ag-quiet',
+        messagingGroupId: 'mg-north',
+        channelType: 'slack-north',
+        channelName: '#rev-ops',
+        platformId: 'slack:C_NORTH',
+        threadId: 'slack:C_NORTH:821.1',
+        role: 'assistant',
+        senderId: 'B_NORTH',
+        senderName: 'Quill',
+        senderIsBot: true,
+        text: 'Nightly routine completed cleanly.',
+        sentAt: fresh,
+      },
+      undefined,
+    );
+
+    const mina = await createDevice('slack-north:U_MINA', 'Mina');
+    const hiddenRes = JSON.parse(
+      (await req('GET', '/v1/desk?hideCron=true', { headers: { authorization: `Bearer ${mina.key}` } })).body,
+    ) as {
+      threads: Array<{ title: string; lane: string; approvals: Array<{ approvalId: string }>; asks: unknown[] }>;
+      hiddenCronCount: number;
+    };
+    const apCard = hiddenRes.threads.find((t) => t.title === 'Approval Expiry Contract');
+    expect(apCard).toBeDefined();
+    expect(apCard!.lane).toBe('waiting_on_you');
+    expect(apCard!.approvals.map((a) => a.approvalId).sort()).toEqual(['ap-old-40d', 'ap-withdrawn-word']);
+    expect(apCard!.asks).toEqual([]);
+    expect(hiddenRes.hiddenCronCount).toBe(1);
+    expect(hiddenRes.threads).toHaveLength(2);
+    expect(hiddenRes.threads.some((t) => t.lane === 'waiting_on_you' && t.asks.length === 1)).toBe(true);
+
+    const shownRes = JSON.parse(
+      (await req('GET', '/v1/desk?hideCron=false', { headers: { authorization: `Bearer ${mina.key}` } })).body,
+    ) as { threads: Array<{ title: string }>; hiddenCronCount: number };
+    expect(shownRes.threads).toHaveLength(3);
+    expect(shownRes.hiddenCronCount).toBe(1);
+  });
+
+  it('unions explicitly linked accounts in Desk while isolating unlinked same-role owners and revoking access immediately on unlink', async () => {
+    const fresh = new Date().toISOString();
+    await createUser({
+      id: 'slack-south:U_OTHER_OWNER',
+      kind: 'human',
+      display_name: 'Other Owner',
+      created_at: fresh,
+    });
+    await createUser({
+      id: 'slack-south:U_MINA_S',
+      kind: 'human',
+      display_name: 'Mina South',
+      created_at: fresh,
+    });
+    await getDb().run(
+      `INSERT INTO user_roles (user_id, role, agent_group_id, granted_by, granted_at)
+       VALUES ('slack-north:U_MINA', 'owner', NULL, NULL, ?),
+              ('slack-south:U_OTHER_OWNER', 'owner', NULL, NULL, ?),
+              ('slack-south:U_PAT', 'admin', 'ag-south', NULL, ?)`,
+      fresh,
+      fresh,
+      fresh,
+    );
+    await addMember({ user_id: 'slack-south:U_MINA_S', agent_group_id: 'ag-south', added_by: null, added_at: NOW });
+    H.visible.add('C_SOUTH:U_MINA_S');
+    H.visible.add('C_SOUTH:U_OTHER_OWNER');
+
+    await createSession({
+      id: 'sess-owner-north',
+      agent_group_id: 'ag-voice',
+      messaging_group_id: 'mg-north',
+      thread_id: 'slack:C_NORTH:501.1',
+      agent_provider: null,
+      status: 'active',
+      container_status: 'stopped',
+      last_active: fresh,
+      created_at: fresh,
+    });
+    await getDb().run('UPDATE sessions SET title = ? WHERE id = ?', 'North Owner Thread', 'sess-owner-north');
+
+    await createSession({
+      id: 'sess-owner-south',
+      agent_group_id: 'ag-south',
+      messaging_group_id: 'mg-south',
+      thread_id: 'slack:C_SOUTH:502.1',
+      agent_provider: null,
+      status: 'active',
+      container_status: 'stopped',
+      last_active: fresh,
+      created_at: fresh,
+    });
+    await getDb().run('UPDATE sessions SET title = ? WHERE id = ?', 'South Linked Thread', 'sess-owner-south');
+
+    // Mina's own 1:1 DM in slack-north.
+    await createMessagingGroup({
+      id: 'mg-dm-owner-north',
+      channel_type: 'slack-north',
+      platform_id: 'slack:D_MINA_OWN',
+      name: 'DM with Mina',
+      is_group: 0,
+      unknown_sender_policy: 'strict',
+      created_at: fresh,
+    });
+    await getDb().run(
+      'INSERT INTO messaging_group_agents (messaging_group_id, agent_group_id, created_at) VALUES (?, ?, ?)',
+      'mg-dm-owner-north',
+      'ag-quiet',
+      fresh,
+    );
+    await getDb().run(
+      'INSERT INTO user_dms (user_id, channel_type, messaging_group_id, resolved_at) VALUES (?, ?, ?, ?)',
+      'slack-north:U_MINA',
+      'slack-north',
+      'mg-dm-owner-north',
+      fresh,
+    );
+    await createSession({
+      id: 'sess-dm-owner-north',
+      agent_group_id: 'ag-quiet',
+      messaging_group_id: 'mg-dm-owner-north',
+      thread_id: null,
+      agent_provider: null,
+      status: 'active',
+      container_status: 'stopped',
+      last_active: fresh,
+      created_at: fresh,
+    });
+    await getDb().run('UPDATE sessions SET title = ? WHERE id = ?', 'Mina Own DM', 'sess-dm-owner-north');
+
+    // Unlinked same-role owner's 1:1 DM in slack-south MUST NEVER be visible to Mina.
+    await createMessagingGroup({
+      id: 'mg-dm-other-south',
+      channel_type: 'slack-south',
+      platform_id: 'slack:D_OTHER_DM',
+      name: 'DM with Other Owner',
+      is_group: 0,
+      unknown_sender_policy: 'strict',
+      created_at: fresh,
+    });
+    await getDb().run(
+      'INSERT INTO messaging_group_agents (messaging_group_id, agent_group_id, created_at) VALUES (?, ?, ?)',
+      'mg-dm-other-south',
+      'ag-south',
+      fresh,
+    );
+    await getDb().run(
+      'INSERT INTO user_dms (user_id, channel_type, messaging_group_id, resolved_at) VALUES (?, ?, ?, ?)',
+      'slack-south:U_OTHER_OWNER',
+      'slack-south',
+      'mg-dm-other-south',
+      fresh,
+    );
+    await createSession({
+      id: 'sess-dm-other-south',
+      agent_group_id: 'ag-south',
+      messaging_group_id: 'mg-dm-other-south',
+      thread_id: null,
+      agent_provider: null,
+      status: 'active',
+      container_status: 'stopped',
+      last_active: fresh,
+      created_at: fresh,
+    });
+    await getDb().run('UPDATE sessions SET title = ? WHERE id = ?', 'Other Owner Private DM', 'sess-dm-other-south');
+
+    // A private channel in slack-south that only U_OTHER_OWNER can see (NOT U_MINA_S).
+    await createMessagingGroup({
+      id: 'mg-priv-south',
+      channel_type: 'slack-south',
+      platform_id: 'slack:C_SOUTH_PRIV',
+      name: '#south-exec',
+      is_group: 1,
+      unknown_sender_policy: 'strict',
+      created_at: fresh,
+    });
+    await getDb().run(
+      'INSERT INTO messaging_group_agents (messaging_group_id, agent_group_id, created_at) VALUES (?, ?, ?)',
+      'mg-priv-south',
+      'ag-south',
+      fresh,
+    );
+    await createSession({
+      id: 'sess-priv-south',
+      agent_group_id: 'ag-south',
+      messaging_group_id: 'mg-priv-south',
+      thread_id: 'slack:C_SOUTH_PRIV:505.1',
+      agent_provider: null,
+      status: 'active',
+      container_status: 'stopped',
+      last_active: fresh,
+      created_at: fresh,
+    });
+    await getDb().run('UPDATE sessions SET title = ? WHERE id = ?', 'Other Owner Private Channel', 'sess-priv-south');
+    H.visible.add('C_SOUTH_PRIV:U_OTHER_OWNER');
+
+    const mina = await createDevice('slack-north:U_MINA', 'Mina Single Pair');
+    const otherOwner = await createDevice('slack-south:U_OTHER_OWNER', 'Other Owner');
+    const pat = await createDevice('slack-south:U_PAT', 'Pat Scoped Admin');
+
+    // 1. Before linking: even though both U_MINA and U_OTHER_OWNER hold global owner roles, Mina sees ONLY
+    // Northstar — never Sunridge channels or Other Owner's DM.
+    const unlinkedDesk = JSON.parse(
+      (await req('GET', '/v1/desk', { headers: { authorization: `Bearer ${mina.key}` } })).body,
+    ) as {
+      threads: Array<{ threadKey: string; title: string; workgroupId: string }>;
+      workgroups: Array<{ id: string; name: string }>;
+    };
+    expect(unlinkedDesk.threads.map((t) => t.title).sort()).toEqual(['Mina Own DM', 'North Owner Thread']);
+    expect(unlinkedDesk.workgroups.map((w) => w.id)).toEqual(['northstar']);
+
+    const otherOwnerDesk = JSON.parse(
+      (await req('GET', '/v1/desk', { headers: { authorization: `Bearer ${otherOwner.key}` } })).body,
+    ) as { threads: Array<{ threadKey: string; title: string }> };
+    const otherDmKey = otherOwnerDesk.threads.find((t) => t.title === 'Other Owner Private DM')!.threadKey;
+    const otherPrivKey = otherOwnerDesk.threads.find((t) => t.title === 'Other Owner Private Channel')!.threadKey;
+    const southKey = otherOwnerDesk.threads.find((t) => t.title === 'South Linked Thread')!.threadKey;
+    expect(
+      (
+        await req('GET', `/v1/desk/threads/${otherDmKey}/messages`, {
+          headers: { authorization: `Bearer ${mina.key}` },
+        })
+      ).status,
+    ).toBe(404);
+    expect(
+      (
+        await req('GET', `/v1/desk/threads/${southKey}/messages`, {
+          headers: { authorization: `Bearer ${mina.key}` },
+        })
+      ).status,
+    ).toBe(404);
+
+    // 2. Link slack-north:U_MINA <-> slack-south:U_MINA_S: Mina now sees South Linked Thread (via U_MINA_S
+    // per-person membership) and can read, triage, and steer it, while Other Owner's DM and private channel stay 404.
+    await linkUserIdentities('slack-north:U_MINA', 'slack-south:U_MINA_S');
+
+    const linkedDesk = JSON.parse(
+      (await req('GET', '/v1/desk', { headers: { authorization: `Bearer ${mina.key}` } })).body,
+    ) as {
+      threads: Array<{ threadKey: string; title: string; workgroupId: string }>;
+      workgroups: Array<{ id: string; name: string }>;
+    };
+    expect(linkedDesk.threads.map((t) => t.title).sort()).toEqual([
+      'Mina Own DM',
+      'North Owner Thread',
+      'South Linked Thread',
+    ]);
+    expect(linkedDesk.workgroups.map((w) => w.id).sort()).toEqual(['northstar', 'sunridge']);
+
+    // Unlinked Other Owner's DM and private channel (which U_MINA_S cannot see) remain 404 even after linking.
+    for (const forbiddenKey of [otherDmKey, otherPrivKey]) {
+      expect(
+        (
+          await req('GET', `/v1/desk/threads/${forbiddenKey}/messages`, {
+            headers: { authorization: `Bearer ${mina.key}` },
+          })
+        ).status,
+      ).toBe(404);
+      expect(
+        (
+          await req('POST', `/v1/desk/threads/${forbiddenKey}/triage`, {
+            headers: { authorization: `Bearer ${mina.key}`, 'content-type': 'application/json' },
+            body: JSON.stringify({ state: 'done' }),
+          })
+        ).status,
+      ).toBe(404);
+    }
+
+    expect(
+      (
+        await req('GET', `/v1/desk/threads/${southKey}/messages`, {
+          headers: { authorization: `Bearer ${mina.key}` },
+        })
+      ).status,
+    ).toBe(200);
+    expect(
+      (
+        await req('POST', `/v1/desk/threads/${southKey}/triage`, {
+          headers: { authorization: `Bearer ${mina.key}`, 'content-type': 'application/json' },
+          body: JSON.stringify({ state: 'done' }),
+        })
+      ).status,
+    ).toBe(200);
+
+    // Legacy /v1/threads remains strictly single-workspace even when linked.
+    const legacy = JSON.parse(
+      (await req('GET', '/v1/threads', { headers: { authorization: `Bearer ${mina.key}` } })).body,
+    ) as { threads: Array<{ title: string }> };
+    expect(legacy.threads.map((t) => t.title).sort()).toEqual(['Mina Own DM', 'North Owner Thread']);
+
+    // Unlinked scoped admin Pat on Sunridge sees only Sunridge and cannot read Northstar threads.
+    const patDesk = JSON.parse(
+      (await req('GET', '/v1/desk', { headers: { authorization: `Bearer ${pat.key}` } })).body,
+    ) as { threads: Array<{ title: string }>; workgroups: Array<{ id: string }> };
+    expect(patDesk.threads.map((t) => t.title)).toEqual(['South Linked Thread']);
+    expect(patDesk.workgroups.map((w) => w.id)).toEqual(['sunridge']);
+    const northKey = linkedDesk.threads.find((t) => t.title === 'North Owner Thread')!.threadKey;
+    expect(
+      (
+        await req('GET', `/v1/desk/threads/${northKey}/messages`, {
+          headers: { authorization: `Bearer ${pat.key}` },
+        })
+      ).status,
+    ).toBe(404);
+
+    // 3. Unlinking removes linked access immediately on subsequent read, triage, and browse.
+    await unlinkUserIdentity('slack-south:U_MINA_S');
+
+    expect(
+      (
+        await req('GET', `/v1/desk/threads/${southKey}/messages`, {
+          headers: { authorization: `Bearer ${mina.key}` },
+        })
+      ).status,
+    ).toBe(404);
+    expect(
+      (
+        await req('POST', `/v1/desk/threads/${southKey}/triage`, {
+          headers: { authorization: `Bearer ${mina.key}`, 'content-type': 'application/json' },
+          body: JSON.stringify({ state: 'active' }),
+        })
+      ).status,
+    ).toBe(404);
+    const afterUnlinkDesk = JSON.parse(
+      (await req('GET', '/v1/desk', { headers: { authorization: `Bearer ${mina.key}` } })).body,
+    ) as { threads: Array<{ title: string }> };
+    expect(afterUnlinkDesk.threads.map((t) => t.title).sort()).toEqual(['Mina Own DM', 'North Owner Thread']);
+  });
+
+  it('bounds cross-workspace linked-account search to a single archive walk and one shared top-K cap across workgroups', async () => {
+    const baseMs = Date.now() - 60_000;
+    const baseIso = new Date(baseMs).toISOString();
+    await createUser({ id: 'slack-south:U_MINA_S', kind: 'human', display_name: 'Mina South', created_at: baseIso });
+    await addMember({ user_id: 'slack-south:U_MINA_S', agent_group_id: 'ag-south', added_by: null, added_at: NOW });
+    await linkUserIdentities('slack-north:U_MINA', 'slack-south:U_MINA_S');
+    H.visible.add('C_SOUTH:U_MINA_S');
+
+    // Seed 20 matching threads in northstar and 20 matching threads in sunridge (40 total > SEARCH.limit of 30).
+    for (let i = 0; i < 20; i++) {
+      const tsNorth = new Date(baseMs + i * 1_000).toISOString();
+      const tsSouth = new Date(baseMs + i * 1_000 + 500).toISOString();
+      await createSession({
+        id: `sess-topk-n-${i}`,
+        agent_group_id: 'ag-quiet',
+        messaging_group_id: 'mg-north',
+        thread_id: `slack:C_NORTH:700.${i}`,
+        agent_provider: null,
+        status: 'active',
+        container_status: 'stopped',
+        last_active: tsNorth,
+        created_at: tsNorth,
+      });
+      await getDb().run('UPDATE sessions SET title = ? WHERE id = ?', `SharedNeedle North ${i}`, `sess-topk-n-${i}`);
+      await createSession({
+        id: `sess-topk-s-${i}`,
+        agent_group_id: 'ag-south',
+        messaging_group_id: 'mg-south',
+        thread_id: `slack:C_SOUTH:701.${i}`,
+        agent_provider: null,
+        status: 'active',
+        container_status: 'stopped',
+        last_active: tsSouth,
+        created_at: tsSouth,
+      });
+      await getDb().run('UPDATE sessions SET title = ? WHERE id = ?', `SharedNeedle South ${i}`, `sess-topk-s-${i}`);
+    }
+
+    // Archive a unique body-only phrase (not in any title, channel, or agent name) inside voice-disabled ag-south.
+    archiveMessage(
+      {
+        id: 'arch-south-body-only',
+        agentGroupId: 'ag-south',
+        messagingGroupId: 'mg-south',
+        channelType: 'slack-south',
+        channelName: '#south-ops',
+        platformId: 'slack:C_SOUTH',
+        threadId: 'slack:C_SOUTH:701.0',
+        role: 'user',
+        senderId: 'slack-south:U_PAT',
+        senderName: 'Pat',
+        senderIsBot: false,
+        text: 'Status update with zephyr-body-only-token confirmed.',
+        sentAt: new Date(baseMs + 500).toISOString(),
+      },
+      { workgroupId: 'sunridge' },
+    );
+
+    const mina = await createDevice('slack-north:U_MINA', 'Mina Linked');
+    await startChannelVisibilityRefresh();
+    H.findInMessagesCalls = 0;
+    const res = JSON.parse(
+      (await req('GET', '/v1/desk?q=SharedNeedle', { headers: { authorization: `Bearer ${mina.key}` } })).body,
+    ) as { threads: Array<{ workgroupId: string; title: string }> };
+
+    // Exactly ONE archive walk across all linked workgroups and ONE shared top-K cap (30).
+    expect(H.findInMessagesCalls).toBe(1);
+    expect(res.threads).toHaveLength(30);
+    expect(new Set(res.threads.map((t) => t.workgroupId))).toEqual(new Set(['northstar', 'sunridge']));
+
+    // Body-only archive phrase inside voice-disabled linked agent ag-south MUST match (fails if refresh uses callableWirings).
+    H.findInMessagesCalls = 0;
+    const bodyOnly = JSON.parse(
+      (await req('GET', '/v1/desk?q=zephyr-body-only-token', { headers: { authorization: `Bearer ${mina.key}` } }))
+        .body,
+    ) as { threads: Array<{ workgroupId: string; title: string }> };
+    expect(H.findInMessagesCalls).toBe(1);
+    expect(bodyOnly.threads.map((t) => t.title)).toEqual(['SharedNeedle South 0']);
+  });
+
+  it('evaluates linked-account visibility per account without dropping a second account and closes sibling-bot alias chains', async () => {
+    const fresh = new Date().toISOString();
+
+    // 1. Two linked Discord accounts on the SAME agent where ONLY the second can see a private thread.
+    await createUser({ id: 'discord:U_DISC_A', kind: 'human', display_name: 'Mina Disc A', created_at: fresh });
+    await createUser({ id: 'discord:U_DISC_B', kind: 'human', display_name: 'Mina Disc B', created_at: fresh });
+    await createAgentGroup({
+      id: 'ag-disc',
+      name: 'Discord Ops',
+      folder: 'discord-ops',
+      workgroup_id: 'northstar',
+      agent_provider: null,
+      created_at: fresh,
+    });
+    await addMember({ user_id: 'discord:U_DISC_A', agent_group_id: 'ag-disc', added_by: null, added_at: fresh });
+    await addMember({ user_id: 'discord:U_DISC_B', agent_group_id: 'ag-disc', added_by: null, added_at: fresh });
+    await createMessagingGroup({
+      id: 'mg-disc-priv',
+      channel_type: 'discord',
+      platform_id: 'discord:G1:CH_PRIV',
+      name: '#disc-ops',
+      is_group: 1,
+      unknown_sender_policy: 'strict',
+      created_at: fresh,
+    });
+    await getDb().run(
+      'INSERT INTO messaging_group_agents (messaging_group_id, agent_group_id, created_at) VALUES (?, ?, ?)',
+      'mg-disc-priv',
+      'ag-disc',
+      fresh,
+    );
+    await createSession({
+      id: 'sess-disc-priv',
+      agent_group_id: 'ag-disc',
+      messaging_group_id: 'mg-disc-priv',
+      thread_id: 'discord:G1:CH_PRIV:TH_PRIV',
+      agent_provider: null,
+      status: 'active',
+      container_status: 'stopped',
+      last_active: fresh,
+      created_at: fresh,
+    });
+    await getDb().run('UPDATE sessions SET title = ? WHERE id = ?', 'Second Account Private Thread', 'sess-disc-priv');
+    await linkUserIdentities('discord:U_DISC_A', 'discord:U_DISC_B');
+    // ONLY U_DISC_B can see TH_PRIV (U_DISC_A cannot).
+    H.visible.add('TH_PRIV:U_DISC_B');
+
+    const discA = await createDevice('discord:U_DISC_A', 'Disc A');
+    const discDesk = JSON.parse(
+      (await req('GET', '/v1/desk', { headers: { authorization: `Bearer ${discA.key}` } })).body,
+    ) as { threads: Array<{ threadKey: string; title: string }> };
+    const privThread = discDesk.threads.find((t) => t.title === 'Second Account Private Thread');
+    expect(privThread).toBeDefined();
+    expect(
+      (
+        await req('GET', `/v1/desk/threads/${privThread!.threadKey}/messages`, {
+          headers: { authorization: `Bearer ${discA.key}` },
+        })
+      ).status,
+    ).toBe(200);
+    expect(
+      (
+        await req('POST', `/v1/desk/threads/${privThread!.threadKey}/triage`, {
+          headers: { authorization: `Bearer ${discA.key}`, 'content-type': 'application/json' },
+          body: JSON.stringify({ state: 'done' }),
+        })
+      ).status,
+    ).toBe(200);
+
+    // 2. Sibling-bot alias closure: pairing discord:U_DISC_A discovers slack-south:U_MINA_S through sibling slack-north-2.
+    const north2Bot = { userId: 'B_NORTH_2', teamId: 'T_NORTH', username: 'north2' };
+    registerSlackBot('slack-north-2', north2Bot);
+    try {
+      await createUser({ id: 'slack-north-2:U_MINA', kind: 'human', display_name: 'Mina N2', created_at: fresh });
+      await createUser({ id: 'slack-south:U_MINA_S', kind: 'human', display_name: 'Mina South', created_at: fresh });
+      await linkUserIdentities('discord:U_DISC_A', 'slack-north:U_MINA');
+      await linkUserIdentities('slack-north-2:U_MINA', 'slack-south:U_MINA_S');
+      const fromDisc = new Set(await linkedAccountsOf('discord:U_DISC_A'));
+      const fromSouth = new Set(await linkedAccountsOf('slack-south:U_MINA_S'));
+      expect(fromDisc.has('slack-south:U_MINA_S')).toBe(true);
+      expect(fromSouth.has('discord:U_DISC_A')).toBe(true);
+    } finally {
+      unregisterSlackBot('slack-north-2', north2Bot);
+    }
+  });
+
+  it('renews versioned __Host-nc_desk_r only on GET /desk page load at most daily, never renews legacy cookies, protects pairing mutations by version, and refuses revoked devices despite a fresh cookie', async () => {
+    const minaA = await createDevice('slack-north:U_MINA', 'Mina A');
+    const minaB = await createDevice('slack-north:U_MINA', 'Mina B');
+    const legacyCookie = `__Host-nc_desk_r=${encodeURIComponent(JSON.stringify([{ id: minaA.deviceId, k: minaA.key }]))}`;
+
+    // 1. Legacy cookies without browser id + version still authenticate API calls, but are NEVER renewed on GET /desk
+    // or GET /v1/desk (preventing a delayed legacy page load from overwriting a concurrent rollout pairing).
+    const pollRes = await req('GET', '/v1/desk', { headers: { cookie: legacyCookie, 'x-desk-request': '1' } });
+    expect(pollRes.status).toBe(200);
+    expect(pollRes.headers['set-cookie']).toBeUndefined();
+    const legacyLoad = await req('GET', '/desk', { headers: { cookie: legacyCookie } });
+    expect(legacyLoad.status).toBe(200);
+    expect(legacyLoad.headers['set-cookie']).toBeUndefined();
+
+    // 2. Versioned cookie due for renewal (>24h old) slides forward by 30 days on GET /desk with full security flags,
+    // and NEVER renews on API polls.
+    const browserId = 'browser-slide-001';
+    const duePayload = {
+      b: browserId,
+      v: 1,
+      r: Math.floor(Date.now() / 1000) - 25 * 60 * 60,
+      p: [
+        { id: minaA.deviceId, k: minaA.key },
+        { id: minaB.deviceId, k: minaB.key },
+      ],
+    };
+    const dueCookie = `__Host-nc_desk_r=${encodeURIComponent(JSON.stringify(duePayload))}`;
+    const duePoll = await req('GET', '/v1/desk', {
+      headers: { cookie: dueCookie, 'x-desk-request': '1', 'x-desk-device': minaA.deviceId },
+    });
+    expect(duePoll.status).toBe(200);
+    expect(duePoll.headers['set-cookie']).toBeUndefined();
+
+    const firstLoad = await req('GET', '/desk', { headers: { cookie: dueCookie } });
+    expect(firstLoad.status).toBe(200);
+    const firstSetCookie = firstLoad.headers['set-cookie']?.find((c) => c.startsWith('__Host-nc_desk_r='));
+    expect(firstSetCookie).toBeDefined();
+    expect(firstSetCookie).toContain('Path=/');
+    expect(firstSetCookie).toContain('HttpOnly');
+    expect(firstSetCookie).toContain('Secure');
+    expect(firstSetCookie).toContain('SameSite=Strict');
+    expect(firstSetCookie).toContain(`Max-Age=${30 * 24 * 60 * 60}`);
+
+    const freshCookiePair = firstSetCookie!.split(';')[0];
+    const parsedFresh = JSON.parse(decodeURIComponent(freshCookiePair.slice('__Host-nc_desk_r='.length))) as {
+      b: string;
+      v: number;
+      r: number;
+      p: Array<{ id: string; k: string }>;
+    };
+    expect(parsedFresh.b).toBe(browserId);
+    expect(parsedFresh.v).toBe(1);
+    expect(parsedFresh.r).toBeGreaterThan(duePayload.r);
+    expect(parsedFresh.p).toEqual([
+      { id: minaA.deviceId, k: minaA.key },
+      { id: minaB.deviceId, k: minaB.key },
+    ]);
+
+    // 3. Immediate second GET /desk with the renewed cookie does NOT re-issue Set-Cookie (at most daily).
+    const secondLoad = await req('GET', '/desk', { headers: { cookie: freshCookiePair } });
+    expect(secondLoad.status).toBe(200);
+    expect(secondLoad.headers['set-cookie']).toBeUndefined();
+
+    // 4. Pairing mutation bumps browser version: a delayed GET /desk carrying the older version MUST NOT overwrite it.
+    const removed = await req('DELETE', `/v1/desk/pairings/${minaB.deviceId}`, {
+      headers: { cookie: dueCookie, 'x-desk-request': '1' },
+    });
+    expect(removed.status).toBe(200);
+    const racingStaleLoad = await req('GET', '/desk', { headers: { cookie: dueCookie } });
+    expect(racingStaleLoad.status).toBe(200);
+    expect(racingStaleLoad.headers['set-cookie']).toBeUndefined();
+
+    // 5. Cross-origin GET /desk never emits a renewal cookie even for a due versioned cookie.
+    const crossSiteCookie = `__Host-nc_desk_r=${encodeURIComponent(
+      JSON.stringify({
+        b: 'browser-cross-origin',
+        v: 1,
+        r: Math.floor(Date.now() / 1000) - 25 * 60 * 60,
+        p: [{ id: minaA.deviceId, k: minaA.key }],
+      }),
+    )}`;
+    const crossSiteLoad = await req('GET', '/desk', {
+      headers: { cookie: crossSiteCookie, origin: 'https://evil.example' },
+    });
+    expect(crossSiteLoad.status).toBe(200);
+    expect(crossSiteLoad.headers['set-cookie']).toBeUndefined();
+
+    // 6. Revoking the device immediately rejects API requests even when presenting the freshly renewed cookie,
+    // and GET /desk will not renew a revoked versioned cookie.
+    await deleteDevice(minaA.deviceId);
+    const afterRevokeApi = await req('GET', '/v1/desk', {
+      headers: { cookie: freshCookiePair, 'x-desk-request': '1', 'x-desk-device': minaA.deviceId },
+    });
+    expect(afterRevokeApi.status).toBe(401);
+    expect(afterRevokeApi.headers['set-cookie']).toBeUndefined();
+    const afterRevokeLoad = await req('GET', '/desk', { headers: { cookie: crossSiteCookie } });
+    expect(afterRevokeLoad.status).toBe(200);
+    expect(afterRevokeLoad.headers['set-cookie']).toBeUndefined();
+  });
+
+  it('enforces group admission on Desk 1:1 DMs and fresh visibility on triage', async () => {
+    const fresh = new Date().toISOString();
+    // 1. DM branch enforces mayCall: once Mina is removed from ag-quiet, her 1:1 DM with Quill disappears and cannot be read.
+    await createMessagingGroup({
+      id: 'mg-dm-mina',
+      channel_type: 'slack-north',
+      platform_id: 'slack:D_MINA_DM',
+      name: 'DM with Mina',
+      is_group: 0,
+      unknown_sender_policy: 'strict',
+      created_at: fresh,
+    });
+    await getDb().run(
+      'INSERT INTO messaging_group_agents (messaging_group_id, agent_group_id, created_at) VALUES (?, ?, ?)',
+      'mg-dm-mina',
+      'ag-quiet',
+      fresh,
+    );
+    await getDb().run(
+      'INSERT INTO user_dms (user_id, channel_type, messaging_group_id, resolved_at) VALUES (?, ?, ?, ?)',
+      'slack-north:U_MINA',
+      'slack-north',
+      'mg-dm-mina',
+      fresh,
+    );
+    await createSession({
+      id: 'sess-dm-mina',
+      agent_group_id: 'ag-quiet',
+      messaging_group_id: 'mg-dm-mina',
+      thread_id: null,
+      agent_provider: null,
+      status: 'active',
+      container_status: 'stopped',
+      last_active: fresh,
+      created_at: fresh,
+    });
+    await getDb().run('UPDATE sessions SET title = ? WHERE id = ?', 'Mina Quill DM', 'sess-dm-mina');
+
+    const mina = await createDevice('slack-north:U_MINA', 'Mina');
+    const minaCookie = `__Host-nc_desk_r=${encodeURIComponent(JSON.stringify([{ id: mina.deviceId, k: mina.key }]))}`;
+    const beforeDm = JSON.parse(
+      (await req('GET', '/v1/desk', { headers: { cookie: minaCookie, 'x-desk-request': '1' } })).body,
+    ) as { threads: Array<{ title: string; threadKey: string }> };
+    const dmKey = beforeDm.threads.find((t) => t.title === 'Mina Quill DM')?.threadKey;
+    expect(dmKey).toBeDefined();
+
+    await getDb().run(
+      "DELETE FROM agent_group_members WHERE user_id = 'slack-north:U_MINA' AND agent_group_id = 'ag-quiet'",
+    );
+    const afterDm = JSON.parse(
+      (await req('GET', '/v1/desk', { headers: { cookie: minaCookie, 'x-desk-request': '1' } })).body,
+    ) as { threads: Array<{ title: string }> };
+    expect(afterDm.threads.find((t) => t.title === 'Mina Quill DM')).toBeUndefined();
+    const dmReadAfterRemove = await req('GET', `/v1/desk/threads/${dmKey}/messages`, {
+      headers: { cookie: minaCookie, 'x-desk-request': '1' },
+    });
+    expect(dmReadAfterRemove.status).toBe(404);
+
+    // 2. Triage uses fresh platform visibility: revoking channel access after a cached list read returns 404.
+    await createSession({
+      id: 'sess-race-channel',
+      agent_group_id: 'ag-voice',
+      messaging_group_id: 'mg-north',
+      thread_id: 'slack:C_NORTH:901.1',
+      agent_provider: null,
+      status: 'active',
+      container_status: 'stopped',
+      last_active: fresh,
+      created_at: fresh,
+    });
+    await getDb().run('UPDATE sessions SET title = ? WHERE id = ?', 'Race Channel', 'sess-race-channel');
+    const warmList = await req('GET', '/v1/desk', { headers: { cookie: minaCookie, 'x-desk-request': '1' } });
+    expect(warmList.status).toBe(200);
+    const raceKey = (
+      JSON.parse(warmList.body) as { threads: Array<{ title: string; threadKey: string }> }
+    ).threads.find((t) => t.title === 'Race Channel')!.threadKey;
+    H.visible.delete('C_NORTH:U_MINA');
+    H.visible.delete('*:U_MINA');
+    const staleTriage = await req('POST', `/v1/desk/threads/${raceKey}/triage`, {
+      headers: { cookie: minaCookie, 'x-desk-request': '1', 'content-type': 'application/json' },
+      body: JSON.stringify({ state: 'done' }),
+    });
+    expect(staleTriage.status).toBe(404);
+  });
+
+  it('bounds status-dot animations and preserves #pair= / #claim= extraction in /desk script', async () => {
+    const pageRes = await req('GET', '/desk');
+    expect(pageRes.status).toBe(200);
+    const style = /<style>([\s\S]*?)<\/style>/.exec(pageRes.body)?.[1] ?? '';
+    const script = /<script>([\s\S]*)<\/script>/.exec(pageRes.body)?.[1] ?? '';
+    expect(style).not.toMatch(/animation:[^;]*\binfinite\b/);
+    expect(script).toContain('/v1/desk/claim');
+    expect(script).toContain('/v1/desk/replies/enable');
+    expect(script).toContain('/v1/desk/uploads');
+  });
+
+  it('refuses Slack replies when only a linked account has agent access, even in the same workspace and channel', async () => {
+    const fresh = new Date().toISOString();
+    const teamBot = { userId: 'BEXAMPLE9', teamId: 'TEXAMPLE9', username: 'team1bot' };
+    const prevClientId = process.env.MOBILE_SLACK_SEND_CLIENT_ID;
+    const prevTeamId = process.env.MOBILE_SLACK_SEND_TEAM_ID;
+    const posts: Array<{ agent: string; channel: string; text: string; threadTs?: string }> = [];
+
+    registerSlackBot('slack-team1', teamBot);
+    process.env.MOBILE_SLACK_SEND_CLIENT_ID = 'client-test-1';
+    process.env.MOBILE_SLACK_SEND_TEAM_ID = 'TEXAMPLE9';
+    _setSlackSendDepsForTest({
+      apiFor: async (agent) => ({
+        postMessage: async (channel, text, threadTs) => {
+          posts.push({ agent, channel, text, threadTs });
+          return { ok: true, ts: '1712345699.000100' };
+        },
+        authTest: async () => ({ ok: true, userId: 'UPAIRED9', teamId: 'TEXAMPLE9', scopes: ['chat:write'] }),
+        shareFiles: async () => ({ ok: true }),
+      }),
+    });
+
+    try {
+      await createUser({ id: 'slack-team1:UPAIRED9', kind: 'human', display_name: 'Paired User', created_at: fresh });
+      await createUser({ id: 'slack-team1:ULINKED9', kind: 'human', display_name: 'Linked User', created_at: fresh });
+      await createAgentGroup({
+        id: 'ag-team1-secret',
+        name: 'Team1 Secret Agent',
+        folder: 'team1-secret',
+        workgroup_id: 'northstar',
+        agent_provider: null,
+        created_at: fresh,
+      });
+      // Only ULINKED9 has access to ag-team1-secret; UPAIRED9 does not.
+      await addMember({
+        user_id: 'slack-team1:ULINKED9',
+        agent_group_id: 'ag-team1-secret',
+        added_by: null,
+        added_at: fresh,
+      });
+      await createMessagingGroup({
+        id: 'mg-team1',
+        channel_type: 'slack-team1',
+        platform_id: 'slack:CEXAMPLE9',
+        name: '#team1-shared',
+        is_group: 1,
+        unknown_sender_policy: 'strict',
+        created_at: fresh,
+      });
+      await getDb().run(
+        'INSERT INTO messaging_group_agents (messaging_group_id, agent_group_id, created_at) VALUES (?, ?, ?)',
+        'mg-team1',
+        'ag-team1-secret',
+        fresh,
+      );
+      await createSession({
+        id: 'sess-team1-secret',
+        agent_group_id: 'ag-team1-secret',
+        messaging_group_id: 'mg-team1',
+        thread_id: 'slack:CEXAMPLE9:1712345678.000100',
+        agent_provider: null,
+        status: 'active',
+        container_status: 'stopped',
+        last_active: fresh,
+        created_at: fresh,
+      });
+      await getDb().run(
+        'UPDATE sessions SET title = ? WHERE id = ?',
+        'Same Workspace Linked Secret',
+        'sess-team1-secret',
+      );
+
+      await linkUserIdentities('slack-team1:UPAIRED9', 'slack-team1:ULINKED9');
+      H.visible.add('CEXAMPLE9:UPAIRED9');
+      H.visible.add('CEXAMPLE9:ULINKED9');
+
+      const paired = await createDevice('slack-team1:UPAIRED9', 'Paired');
+      const pairedSend = (await issueSendKey(paired.deviceId))!;
+      const linked = await createDevice('slack-team1:ULINKED9', 'Linked');
+      const linkedSend = (await issueSendKey(linked.deviceId))!;
+
+      const deskRes = JSON.parse(
+        (await req('GET', '/v1/desk', { headers: { authorization: `Bearer ${paired.key}` } })).body,
+      ) as { threads: Array<{ threadKey: string; title: string; ownAccount: boolean }> };
+      const target = deskRes.threads.find((t) => t.title === 'Same Workspace Linked Secret');
+      expect(target).toBeDefined();
+
+      // POST reply as UPAIRED9 is refused (404) and posts nothing to Slack.
+      const refused = await req('POST', `/v1/desk/threads/${target!.threadKey}/messages`, {
+        headers: { authorization: `Bearer ${pairedSend}`, 'content-type': 'application/json' },
+        body: JSON.stringify({ text: 'Unauthorized cross-account reply', sendId: 'send-paired-00000001' }),
+      });
+      expect(refused.status).toBe(404);
+      expect(posts).toEqual([]);
+
+      // Drawer read succeeds via linked account, marks ownAccount=false, and omits reply capability for UPAIRED9.
+      expect(target!.ownAccount).toBe(false);
+      const msgRes = await req('GET', `/v1/desk/threads/${target!.threadKey}/messages`, {
+        headers: { authorization: `Bearer ${paired.key}` },
+      });
+      expect(msgRes.status).toBe(200);
+      const msgBody = JSON.parse(msgRes.body) as { reply?: unknown };
+      expect(msgBody.reply).toBeUndefined();
+
+      // Control: ULINKED9 (who owns access to ag-team1-secret) CAN post through the same route.
+      const allowed = await req('POST', `/v1/desk/threads/${target!.threadKey}/messages`, {
+        headers: { authorization: `Bearer ${linkedSend}`, 'content-type': 'application/json' },
+        body: JSON.stringify({ text: 'Authorized reply from owner', sendId: 'send-linked-00000001' }),
+      });
+      expect(allowed.status).toBe(200);
+      expect(posts).toHaveLength(1);
+      expect(posts[0].channel).toBe('CEXAMPLE9');
+    } finally {
+      unregisterSlackBot('slack-team1', teamBot);
+      if (prevClientId === undefined) delete process.env.MOBILE_SLACK_SEND_CLIENT_ID;
+      else process.env.MOBILE_SLACK_SEND_CLIENT_ID = prevClientId;
+      if (prevTeamId === undefined) delete process.env.MOBILE_SLACK_SEND_TEAM_ID;
+      else process.env.MOBILE_SLACK_SEND_TEAM_ID = prevTeamId;
+      _setSlackSendDepsForTest(null);
+      _resetSlackSendForTest();
+      _resetReplyForTest();
+    }
+  });
+
+  it('keeps the pairing that can reply when deduplicating linked threads across workspaces in /desk', async () => {
+    const pageRes = await req('GET', '/desk');
+    const script = /<script>([\s\S]*)<\/script>/.exec(pageRes.body)?.[1] ?? '';
+
+    interface MockNode {
+      tag: string;
+      id: string;
+      className: string;
+      textContent: string;
+      value: string;
+      hidden: boolean;
+      innerHTML: string;
+      attrs: Record<string, string>;
+      children: MockNode[];
+      listeners: Record<string, Array<(ev: unknown) => void>>;
+      appendChild(c: MockNode): MockNode;
+      setAttribute(k: string, v: string): void;
+      addEventListener(type: string, fn: (ev: unknown) => void): void;
+      focus(): void;
+      click(): void;
+    }
+    const makeNode = (tag: string): MockNode => {
+      const node: MockNode = {
+        tag,
+        id: '',
+        className: '',
+        textContent: '',
+        value: '',
+        hidden: false,
+        get innerHTML() {
+          return '';
+        },
+        set innerHTML(_v: string) {
+          this.children = [];
+        },
+        attrs: {},
+        children: [],
+        listeners: {},
+        appendChild(c) {
+          this.children.push(c);
+          return c;
+        },
+        setAttribute(k, v) {
+          this.attrs[k] = v;
+        },
+        addEventListener(type, fn) {
+          (this.listeners[type] ??= []).push(fn);
+        },
+        focus() {},
+        click() {
+          this.listeners.click?.forEach((fn) => fn({ preventDefault() {}, stopPropagation() {} }));
+        },
+      };
+      return node;
+    };
+    const walk = (node: MockNode, pred: (n: MockNode) => boolean): MockNode | null => {
+      if (pred(node)) return node;
+      for (const c of node.children) {
+        const hit = walk(c, pred);
+        if (hit) return hit;
+      }
+      return null;
+    };
+
+    const appRoot = makeNode('div');
+    appRoot.id = 'app';
+    const bodyNode = makeNode('body');
+    bodyNode.appendChild(appRoot);
+    const doc = {
+      activeElement: null,
+      createElement: (tag: string) => makeNode(tag),
+      createElementNS: (_ns: string, tag: string) => makeNode(tag),
+      createTextNode: (t: string) => {
+        const n = makeNode('#text');
+        n.textContent = t;
+        return n;
+      },
+      getElementById: (id: string) => walk(appRoot, (n) => n.id === id),
+      addEventListener: () => {},
+      body: bodyNode,
+    };
+
+    const postedDevices: string[] = [];
+    const baseThread = {
+      threadKey: 'tk-ws-b-1',
+      workgroupId: 'sunridge',
+      workgroupName: 'Sunridge',
+      platform: 'slack',
+      channelKey: 'ck-south',
+      channelName: '#south-ops',
+      title: 'Workspace B Reply Thread',
+      dmWith: null,
+      lane: 'waiting_on_you',
+      laneReason: 'Needs decision',
+      waitingSince: new Date().toISOString(),
+      lastActiveAt: new Date().toISOString(),
+      lastHumanReplyAt: null,
+      lastAgentReplyAt: new Date().toISOString(),
+      permalink: null,
+      agents: [{ sessionId: 's1', agentGroupId: 'ag-south', name: 'SouthBot', avatarUrl: null, running: false }],
+      checklist: null,
+      approvals: [],
+      asks: [{ id: 'ask-1', text: 'Approve deploy?', askedAt: new Date().toISOString() }],
+      prs: [],
+      triage: { state: 'active', untilAt: null, atActivity: null, updatedAt: null },
+    };
+
+    const fakeFetch = async (url: string, init?: { method?: string; headers?: Record<string, string> }) => {
+      if (url === '/v1/desk/session') {
+        return {
+          status: 200,
+          ok: true,
+          json: async () => ({
+            pairings: [
+              // Workspace A paired FIRST, Workspace B paired SECOND.
+              { id: 'dev-ws-a', label: 'Workspace A', userName: 'Mina A', platform: 'slack', canSend: true },
+              { id: 'dev-ws-b', label: 'Workspace B', userName: 'Mina B', platform: 'slack', canSend: true },
+            ],
+          }),
+        };
+      }
+      if (url.startsWith('/v1/desk?')) {
+        const dev = init?.headers?.['X-Desk-Device'];
+        return {
+          status: 200,
+          ok: true,
+          json: async () => ({
+            threads: [{ ...baseThread, ownAccount: dev === 'dev-ws-b' }],
+            workgroups: [{ id: 'sunridge', name: 'Sunridge' }],
+            channels: [],
+            agents: ['SouthBot'],
+            counts: { waiting_on_you: 1, ready_to_review: 0, half_baked: 0, in_flight: 0, snoozed: 0, done: 0 },
+            hiddenCronCount: 0,
+          }),
+        };
+      }
+      if (url.startsWith('/v1/desk/threads/tk-ws-b-1/messages')) {
+        if (init?.method === 'POST') {
+          postedDevices.push(init.headers?.['X-Desk-Device'] ?? '');
+          return { status: 200, ok: true, json: async () => ({ outcome: 'sent' }) };
+        }
+        return { status: 200, ok: true, json: async () => ({ messages: [], artifacts: [] }) };
+      }
+      return { status: 200, ok: true, json: async () => ({}) };
+    };
+
+    const ctx = vm.createContext({
+      document: doc,
+      window: {},
+      fetch: fakeFetch,
+      URLSearchParams,
+      URL,
+      Map,
+      Set,
+      Promise,
+      Date,
+      Math,
+      JSON,
+      Array,
+      Object,
+      String,
+      Number,
+      Boolean,
+      RegExp,
+      Uint8Array,
+      crypto: { getRandomValues: (b: Uint8Array) => b.fill(2) },
+      setTimeout,
+      clearTimeout,
+      setInterval: () => 1,
+      clearInterval: () => {},
+      location: { host: 'app.desk.example', hash: '' },
+    });
+    vm.runInContext(script, ctx);
+    await new Promise((r) => setTimeout(r, 30));
+
+    // Open the deduplicated thread row, type a reply, and click Send.
+    const row =
+      walk(appRoot, (n) => n.className.includes('row') && n.textContent.includes('Workspace B Reply Thread')) ??
+      walk(
+        appRoot,
+        (n) => n.className.includes('row') && walk(n, (c) => c.textContent === 'Workspace B Reply Thread') !== null,
+      );
+    expect(row).not.toBeNull();
+    row!.click();
+    await new Promise((r) => setTimeout(r, 30));
+
+    const textarea = walk(appRoot, (n) => n.id === 'desk-steer-input');
+    expect(textarea).not.toBeNull();
+    textarea!.value = 'Go ahead and ship';
+    textarea!.listeners.input?.forEach((fn) => fn({}));
+
+    const sendBtn = walk(
+      appRoot,
+      (n) => n.tag === 'button' && n.children.some((c) => c.textContent.includes('Send to Slack')),
+    );
+    expect(sendBtn).not.toBeNull();
+    sendBtn!.click();
+    await new Promise((r) => setTimeout(r, 30));
+
+    // Must send under dev-ws-b (the pairing that owns the thread and can reply), NOT dev-ws-a.
+    expect(postedDevices).toEqual(['dev-ws-b']);
+  });
+
+  it('preserves remaining Max-Age without renewing to 30 days when GET /v1/desk/session prunes a revoked pairing', async () => {
+    const minaA = await createDevice('slack-north:U_MINA', 'Mina A');
+    const minaB = await createDevice('slack-north:U_MINA', 'Mina B');
+    const originalRenewedAt = Math.floor(Date.now() / 1000) - 29 * 24 * 60 * 60;
+    const oldCookie = `__Host-nc_desk_r=${encodeURIComponent(
+      JSON.stringify({
+        b: 'browser-day29-prune',
+        v: 1,
+        r: originalRenewedAt,
+        p: [
+          { id: minaA.deviceId, k: minaA.key },
+          { id: minaB.deviceId, k: minaB.key },
+        ],
+      }),
+    )}`;
+
+    await deleteDevice(minaB.deviceId);
+    const sessionRes = await req('GET', '/v1/desk/session', {
+      headers: { cookie: oldCookie, 'x-desk-request': '1' },
+    });
+    expect(sessionRes.status).toBe(200);
+    const parsedSession = JSON.parse(sessionRes.body) as { pairings: Array<{ id: string }> };
+    expect(parsedSession.pairings.map((p) => p.id)).toEqual([minaA.deviceId]);
+
+    const rewritten = sessionRes.headers['set-cookie']?.find((c) => c.startsWith('__Host-nc_desk_r='));
+    expect(rewritten).toBeDefined();
+    const maxAgeMatch = /Max-Age=(\d+)/.exec(rewritten!);
+    expect(maxAgeMatch).not.toBeNull();
+    const maxAge = Number(maxAgeMatch![1]);
+    // Approximately 1 day remaining (86,400s), strictly NOT renewed to 30 days (2,592,000s).
+    expect(maxAge).toBeGreaterThan(0);
+    expect(maxAge).toBeLessThanOrEqual(24 * 60 * 60 + 60);
+
+    const payload = JSON.parse(decodeURIComponent(rewritten!.split(';')[0].slice('__Host-nc_desk_r='.length))) as {
+      r: number;
+      p: Array<{ id: string }>;
+    };
+    expect(payload.r).toBe(originalRenewedAt);
+    expect(payload.p.map((e) => e.id)).toEqual([minaA.deviceId]);
+  });
+
+  it('keeps an 8-day-old unanswered cron decision ask visible under hideCron=true in both browse and title search', async () => {
+    const dayMs = 24 * 60 * 60_000;
+    const eightDaysAgo = new Date(Date.now() - 8 * dayMs).toISOString();
+    const oneDayAgo = new Date(Date.now() - dayMs).toISOString();
+
+    // Case A: 8-day-old cron thread with an 8-day-old unanswered ask (within 14d open-asks store, past old 7d cap).
+    await createSession({
+      id: 'sess-cron-day8-search',
+      agent_group_id: 'ag-quiet',
+      messaging_group_id: null,
+      thread_id: 'system:tasks:day8-search-ask',
+      agent_provider: null,
+      status: 'active',
+      container_status: 'stopped',
+      last_active: eightDaysAgo,
+      created_at: eightDaysAgo,
+    });
+    await getDb().run(
+      'UPDATE sessions SET title = ? WHERE id = ?',
+      'Day8 Cron Search Decision',
+      'sess-cron-day8-search',
+    );
+    await getDb().run(
+      `INSERT INTO task_thread_anchors (session_id, channel_type, platform_id, thread_platform_id, created_at)
+       VALUES ('sess-cron-day8-search', 'slack-north', 'slack:C_NORTH', '825.1', ?)`,
+      eightDaysAgo,
+    );
+    await getDb().run(
+      `INSERT INTO thread_titles (thread_id, channel_type, title, first_message, attempts, created_at, title_source)
+       VALUES ('slack:C_NORTH:825.1', 'slack-north', 'Day8 Cron Search Decision', 'Day8 Cron Search Decision', 0, ?, 'auto')`,
+      eightDaysAgo,
+    );
+    archiveMessage(
+      {
+        id: 'cron-day8-search-msg',
+        agentGroupId: 'ag-quiet',
+        messagingGroupId: 'mg-north',
+        channelType: 'slack-north',
+        channelName: '#rev-ops',
+        platformId: 'slack:C_NORTH',
+        threadId: 'slack:C_NORTH:825.1',
+        role: 'assistant',
+        senderId: 'B_NORTH',
+        senderName: 'Quill',
+        senderIsBot: true,
+        text: 'Nightly migration needs approval.',
+        sentAt: eightDaysAgo,
+      },
+      undefined,
+    );
+    await getDb().run(
+      `INSERT INTO work_outcome_receipts
+         (workgroup_id, work_item, message_id, session_id, state, platform_message_id, channel_type, platform_id, thread_id, content, created_at, updated_at, delivered_at)
+       VALUES ('northstar', 'wi-cron-day8-search', 'msg-cron-day8-search', 'sess-cron-day8-search', 'delivered', '825.2', 'slack-north', 'slack:C_NORTH', 'slack:C_NORTH:825.1', ?, ?, ?, ?)`,
+      JSON.stringify({ reporting: { outcome: { needsYou: 'Approve day-8 cron migration' } } }),
+      eightDaysAgo,
+      eightDaysAgo,
+      eightDaysAgo,
+    );
+
+    // Case B: cron thread active 1 day ago (in browse window) carrying an 8-day-old unanswered ask.
+    await createSession({
+      id: 'sess-cron-day8-browse',
+      agent_group_id: 'ag-quiet',
+      messaging_group_id: null,
+      thread_id: 'system:tasks:day8-browse-ask',
+      agent_provider: null,
+      status: 'active',
+      container_status: 'stopped',
+      last_active: oneDayAgo,
+      created_at: eightDaysAgo,
+    });
+    await getDb().run(
+      `INSERT INTO task_thread_anchors (session_id, channel_type, platform_id, thread_platform_id, created_at)
+       VALUES ('sess-cron-day8-browse', 'slack-north', 'slack:C_NORTH', '826.1', ?)`,
+      oneDayAgo,
+    );
+    await getDb().run(
+      `INSERT INTO thread_titles (thread_id, channel_type, title, first_message, attempts, created_at, title_source)
+       VALUES ('slack:C_NORTH:826.1', 'slack-north', 'Day8 Cron Browse Decision', 'Day8 Cron Browse Decision', 0, ?, 'auto')`,
+      oneDayAgo,
+    );
+    archiveMessage(
+      {
+        id: 'cron-day8-browse-msg',
+        agentGroupId: 'ag-quiet',
+        messagingGroupId: 'mg-north',
+        channelType: 'slack-north',
+        channelName: '#rev-ops',
+        platformId: 'slack:C_NORTH',
+        threadId: 'slack:C_NORTH:826.1',
+        role: 'assistant',
+        senderId: 'B_NORTH',
+        senderName: 'Quill',
+        senderIsBot: true,
+        text: 'Rollout status still awaiting decision.',
+        sentAt: oneDayAgo,
+      },
+      undefined,
+    );
+    await getDb().run(
+      `INSERT INTO work_outcome_receipts
+         (workgroup_id, work_item, message_id, session_id, state, platform_message_id, channel_type, platform_id, thread_id, content, created_at, updated_at, delivered_at)
+       VALUES ('northstar', 'wi-cron-day8-browse', 'msg-cron-day8-browse', 'sess-cron-day8-browse', 'delivered', '826.2', 'slack-north', 'slack:C_NORTH', 'slack:C_NORTH:826.1', ?, ?, ?, ?)`,
+      JSON.stringify({ reporting: { outcome: { needsYou: 'Confirm day-8 browse rollout' } } }),
+      eightDaysAgo,
+      eightDaysAgo,
+      eightDaysAgo,
+    );
+
+    const mina = await createDevice('slack-north:U_MINA', 'Mina');
+
+    const searchRes = JSON.parse(
+      (
+        await req('GET', '/v1/desk?hideCron=true&q=Day8%20Cron%20Search', {
+          headers: { authorization: `Bearer ${mina.key}` },
+        })
+      ).body,
+    ) as { threads: Array<{ title: string; lane: string; asks: Array<{ text: string }> }>; hiddenCronCount: number };
+    const searchThread = searchRes.threads.find((t) => t.title === 'Day8 Cron Search Decision');
+    expect(searchThread).toBeDefined();
+    expect(searchThread!.lane).toBe('waiting_on_you');
+    expect(searchThread!.asks.map((a) => a.text)).toEqual(['Approve day-8 cron migration']);
+
+    const browseRes = JSON.parse(
+      (await req('GET', '/v1/desk?hideCron=true', { headers: { authorization: `Bearer ${mina.key}` } })).body,
+    ) as { threads: Array<{ title: string; lane: string; asks: Array<{ text: string }> }> };
+    const browseThread = browseRes.threads.find((t) => t.title === 'Day8 Cron Browse Decision');
+    expect(browseThread).toBeDefined();
+    expect(browseThread!.lane).toBe('waiting_on_you');
+    expect(browseThread!.asks.map((a) => a.text)).toEqual(['Confirm day-8 browse rollout']);
+  });
+
+  it('renders human speaker names, human styling, and timestamps from the real messages endpoint in /desk drawer', async () => {
+    const nowMs = Date.now();
+    const agentAt = new Date(nowMs - 120_000).toISOString();
+    const humanAt = new Date(nowMs - 60_000).toISOString();
+
+    await createSession({
+      id: 'sess-drawer-msgs',
+      agent_group_id: 'ag-quiet',
+      messaging_group_id: 'mg-north',
+      thread_id: 'slack:C_NORTH:950.1',
+      agent_provider: null,
+      status: 'active',
+      container_status: 'stopped',
+      last_active: humanAt,
+      created_at: agentAt,
+    });
+    await getDb().run('UPDATE sessions SET title = ? WHERE id = ?', 'Drawer Speaker Attribution', 'sess-drawer-msgs');
+    archiveMessage(
+      {
+        id: 'drawer-msg-agent',
+        agentGroupId: 'ag-quiet',
+        messagingGroupId: 'mg-north',
+        channelType: 'slack-north',
+        channelName: '#rev-ops',
+        platformId: 'slack:C_NORTH',
+        threadId: 'slack:C_NORTH:950.1',
+        role: 'assistant',
+        senderId: 'B_NORTH',
+        senderName: 'Quill',
+        senderIsBot: true,
+        text: 'Draft ready for sign-off.',
+        sentAt: agentAt,
+      },
+      undefined,
+    );
+    archiveMessage(
+      {
+        id: 'drawer-msg-human',
+        agentGroupId: 'ag-quiet',
+        messagingGroupId: 'mg-north',
+        channelType: 'slack-north',
+        channelName: '#rev-ops',
+        platformId: 'slack:C_NORTH',
+        threadId: 'slack:C_NORTH:950.1',
+        role: 'user',
+        senderId: 'slack-north:U_MINA',
+        senderName: 'Mina',
+        senderIsBot: false,
+        text: 'Looks good, approved.',
+        sentAt: humanAt,
+      },
+      undefined,
+    );
+
+    const mina = await createDevice('slack-north:U_MINA', 'Mina');
+    const deskPayload = JSON.parse(
+      (await req('GET', '/v1/desk', { headers: { authorization: `Bearer ${mina.key}` } })).body,
+    ) as { threads: Array<{ threadKey: string; title: string }> };
+    const thread = deskPayload.threads.find((t) => t.title === 'Drawer Speaker Attribution');
+    expect(thread).toBeDefined();
+    const messagesPayload = JSON.parse(
+      (
+        await req('GET', `/v1/desk/threads/${thread!.threadKey}/messages`, {
+          headers: { authorization: `Bearer ${mina.key}` },
+        })
+      ).body,
+    ) as { messages: Array<{ speaker: string; fromAgent: boolean; sentAt: string; text: string }> };
+    expect(messagesPayload.messages).toHaveLength(2);
+
+    const pageRes = await req('GET', '/desk');
+    const script = /<script>([\s\S]*)<\/script>/.exec(pageRes.body)?.[1] ?? '';
+
+    interface DomNode {
+      tag: string;
+      id: string;
+      className: string;
+      textContent: string;
+      value: string;
+      hidden: boolean;
+      innerHTML: string;
+      attrs: Record<string, string>;
+      children: DomNode[];
+      listeners: Record<string, Array<(ev: unknown) => void>>;
+      appendChild(c: DomNode): DomNode;
+      setAttribute(k: string, v: string): void;
+      addEventListener(type: string, fn: (ev: unknown) => void): void;
+      focus(): void;
+      click(): void;
+    }
+    const makeNode = (tag: string): DomNode => {
+      let textVal = '';
+      return {
+        tag,
+        id: '',
+        className: '',
+        get textContent() {
+          return textVal;
+        },
+        set textContent(v: string) {
+          textVal = v;
+          if (v === '') this.children = [];
+        },
+        value: '',
+        hidden: false,
+        get innerHTML() {
+          return '';
+        },
+        set innerHTML(_v: string) {
+          this.children = [];
+        },
+        attrs: {},
+        children: [],
+        listeners: {},
+        appendChild(c) {
+          this.children.push(c);
+          return c;
+        },
+        setAttribute(k, v) {
+          this.attrs[k] = v;
+        },
+        addEventListener(type, fn) {
+          (this.listeners[type] ??= []).push(fn);
+        },
+        focus() {},
+        click() {
+          this.listeners.click?.forEach((fn) => fn({ preventDefault() {}, stopPropagation() {} }));
+        },
+      };
+    };
+    const collectAll = (node: DomNode, pred: (n: DomNode) => boolean, out: DomNode[] = []): DomNode[] => {
+      if (pred(node)) out.push(node);
+      for (const c of node.children) collectAll(c, pred, out);
+      return out;
+    };
+
+    const appRoot = makeNode('div');
+    appRoot.id = 'app';
+    const bodyNode = makeNode('body');
+    bodyNode.appendChild(appRoot);
+    const doc = {
+      activeElement: null,
+      createElement: (tag: string) => makeNode(tag),
+      createElementNS: (_ns: string, tag: string) => makeNode(tag),
+      createTextNode: (t: string) => {
+        const n = makeNode('#text');
+        n.textContent = t;
+        return n;
+      },
+      getElementById: (id: string) => collectAll(appRoot, (n) => n.id === id)[0] ?? null,
+      addEventListener: () => {},
+      body: bodyNode,
+    };
+
+    const fakeFetch = async (url: string) => {
+      if (url === '/v1/desk/session') {
+        return {
+          status: 200,
+          ok: true,
+          json: async () => ({
+            pairings: [{ id: mina.deviceId, label: 'Mina', userName: 'Mina', platform: 'slack', canSend: false }],
+          }),
+        };
+      }
+      if (url.startsWith('/v1/desk?')) {
+        return { status: 200, ok: true, json: async () => deskPayload };
+      }
+      if (url === `/v1/desk/threads/${thread!.threadKey}/messages`) {
+        return { status: 200, ok: true, json: async () => messagesPayload };
+      }
+      return { status: 200, ok: true, json: async () => ({}) };
+    };
+
+    const ctx = vm.createContext({
+      document: doc,
+      window: {},
+      fetch: fakeFetch,
+      URLSearchParams,
+      URL,
+      Map,
+      Set,
+      Promise,
+      Date,
+      Math,
+      JSON,
+      Array,
+      Object,
+      String,
+      Number,
+      Boolean,
+      RegExp,
+      Uint8Array,
+      crypto: { getRandomValues: (b: Uint8Array) => b.fill(3) },
+      setTimeout,
+      clearTimeout,
+      setInterval: () => 1,
+      clearInterval: () => {},
+      location: { host: 'app.desk.example', hash: '' },
+    });
+    vm.runInContext(script, ctx);
+    await new Promise((r) => setTimeout(r, 30));
+
+    const row = collectAll(
+      appRoot,
+      (n) =>
+        n.className.includes('row') && collectAll(n, (c) => c.textContent === 'Drawer Speaker Attribution').length > 0,
+    )[0];
+    expect(row).toBeDefined();
+    row.click();
+    await new Promise((r) => setTimeout(r, 30));
+
+    const msgCards = collectAll(appRoot, (n) => n.className === 'msg' || n.className === 'msg human');
+    expect(msgCards).toHaveLength(2);
+
+    const agentCard = msgCards.find(
+      (m) => collectAll(m, (c) => c.textContent === 'Draft ready for sign-off.').length > 0,
+    );
+    const humanCard = msgCards.find((m) => collectAll(m, (c) => c.textContent === 'Looks good, approved.').length > 0);
+    expect(agentCard).toBeDefined();
+    expect(humanCard).toBeDefined();
+
+    expect(agentCard!.className).toBe('msg');
+    expect(collectAll(agentCard!, (c) => c.className === 'msg-author')[0]?.textContent).toBe('Quill');
+    const agentHeadSpans = collectAll(agentCard!, (c) => c.className === 'msg-head')[0]?.children ?? [];
+    expect(agentHeadSpans[1]?.textContent.trim().length).toBeGreaterThan(0);
+
+    expect(humanCard!.className).toBe('msg human');
+    expect(collectAll(humanCard!, (c) => c.className === 'msg-author')[0]?.textContent).toBe('Mina');
+    const humanHeadSpans = collectAll(humanCard!, (c) => c.className === 'msg-head')[0]?.children ?? [];
+    expect(humanHeadSpans[1]?.textContent.trim().length).toBeGreaterThan(0);
+  });
+
+  it('never writes __Host-nc_desk_s from GET /v1/desk/session, filters expired/legacy entries in memory, and preserves surviving send expiry on remove', async () => {
+    const nowSec = Math.floor(Date.now() / 1000);
+    const minaA = await createDevice('slack-north:U_MINA', 'Mina A');
+    const minaB = await createDevice('slack-north:U_MINA', 'Mina B');
+    const sendKeyA = (await issueSendKey(minaA.deviceId))!;
+    const sendKeyB = (await issueSendKey(minaB.deviceId))!;
+
+    // Read cookie was JUST renewed on day 29 (~30 days left), while send entries expire in ~1 day.
+    const readCookie = `__Host-nc_desk_r=${encodeURIComponent(
+      JSON.stringify({
+        b: 'browser-send-expiry-01',
+        v: 2,
+        r: nowSec,
+        p: [
+          { id: minaA.deviceId, k: minaA.key },
+          { id: minaB.deviceId, k: minaB.key },
+        ],
+      }),
+    )}`;
+    const sendExpiresAt = nowSec + 24 * 60 * 60;
+    const mixedSendCookie = `__Host-nc_desk_s=${encodeURIComponent(
+      JSON.stringify([
+        { id: minaA.deviceId, s: sendKeyA, e: sendExpiresAt },
+        { id: minaB.deviceId, s: sendKeyB, e: nowSec - 60 },
+      ]),
+    )}`;
+
+    // 1. GET /v1/desk/session filters expired entries in memory only and NEVER emits Set-Cookie for __Host-nc_desk_s
+    // (so a stale poll response cannot overwrite a concurrent fresh claim).
+    const sessionRes = await req('GET', '/v1/desk/session', {
+      headers: { cookie: `${readCookie}; ${mixedSendCookie}`, 'x-desk-request': '1' },
+    });
+    expect(sessionRes.status).toBe(200);
+    expect(sessionRes.headers['set-cookie']?.find((c) => c.startsWith('__Host-nc_desk_s='))).toBeUndefined();
+    expect((JSON.parse(sessionRes.body) as { pairings: Array<{ id: string; canSend: boolean }> }).pairings).toEqual([
+      expect.objectContaining({ id: minaA.deviceId, canSend: true }),
+      expect.objectContaining({ id: minaB.deviceId, canSend: false }),
+    ]);
+
+    // 2. Legacy send entries (no `e`) are also refused in memory (`canSend: false`) without writing __Host-nc_desk_s.
+    const legacySendCookie = `__Host-nc_desk_s=${encodeURIComponent(
+      JSON.stringify([
+        { id: minaA.deviceId, s: sendKeyA },
+        { id: minaB.deviceId, s: sendKeyB },
+      ]),
+    )}`;
+    const legacyRes = await req('GET', '/v1/desk/session', {
+      headers: { cookie: `${readCookie}; ${legacySendCookie}`, 'x-desk-request': '1' },
+    });
+    expect(legacyRes.status).toBe(200);
+    expect(legacyRes.headers['set-cookie']?.find((c) => c.startsWith('__Host-nc_desk_s='))).toBeUndefined();
+    expect((JSON.parse(legacyRes.body) as { pairings: Array<{ id: string; canSend: boolean }> }).pairings).toEqual([
+      expect.objectContaining({ id: minaA.deviceId, canSend: false }),
+      expect.objectContaining({ id: minaB.deviceId, canSend: false }),
+    ]);
+
+    // 3. DELETE /v1/desk/pairings/:id DOES rewrite __Host-nc_desk_s and preserves the surviving entry's ~1 day expiry
+    // (never extending to the renewed 30-day read cookie).
+    const datedSendCookie = `__Host-nc_desk_s=${encodeURIComponent(
+      JSON.stringify([
+        { id: minaA.deviceId, s: sendKeyA, e: sendExpiresAt },
+        { id: minaB.deviceId, s: sendKeyB, e: sendExpiresAt },
+      ]),
+    )}`;
+    const removeRes = await req('DELETE', `/v1/desk/pairings/${minaB.deviceId}`, {
+      headers: { cookie: `${readCookie}; ${datedSendCookie}`, 'x-desk-request': '1' },
+    });
+    expect(removeRes.status).toBe(200);
+    const prunedSendSet = removeRes.headers['set-cookie']?.find((c) => c.startsWith('__Host-nc_desk_s='));
+    expect(prunedSendSet).toBeDefined();
+    const sendMaxAge = Number(/Max-Age=(\d+)/.exec(prunedSendSet!)?.[1] ?? NaN);
+    expect(sendMaxAge).toBeGreaterThan(0);
+    expect(sendMaxAge).toBeLessThanOrEqual(24 * 60 * 60 + 60);
+    const rewrittenSendEntries = JSON.parse(
+      decodeURIComponent(prunedSendSet!.split(';')[0].slice('__Host-nc_desk_s='.length)),
+    ) as Array<{ id: string; e?: number }>;
+    expect(rewrittenSendEntries).toEqual([expect.objectContaining({ id: minaA.deviceId, e: sendExpiresAt })]);
+  });
+
+  it('preserves unresolved asks across linked accounts and when browser deduplication picks a reply-capable pairing', async () => {
+    const fresh = new Date().toISOString();
+    await createUser({ id: 'slack-north:U_SORA', kind: 'human', display_name: 'Sora Kim', created_at: fresh });
+    await addMember({ user_id: 'slack-north:U_SORA', agent_group_id: 'ag-quiet', added_by: null, added_at: fresh });
+    await linkUserIdentities('slack-north:U_MINA', 'slack-north:U_SORA');
+    H.visible.add('C_NORTH:U_SORA');
+
+    await createSession({
+      id: 'sess-linked-named-ask',
+      agent_group_id: 'ag-quiet',
+      messaging_group_id: 'mg-north',
+      thread_id: 'slack:C_NORTH:960.1',
+      agent_provider: null,
+      status: 'active',
+      container_status: 'stopped',
+      last_active: fresh,
+      created_at: fresh,
+    });
+    await getDb().run('UPDATE sessions SET title = ? WHERE id = ?', 'Q4 Cutover Approval', 'sess-linked-named-ask');
+    await getDb().run(
+      `INSERT INTO work_outcome_receipts
+         (workgroup_id, work_item, message_id, session_id, state, platform_message_id, channel_type, platform_id, thread_id, content, created_at, updated_at, delivered_at)
+       VALUES ('northstar', 'wi-linked-ask', 'msg-linked-ask', 'sess-linked-named-ask', 'delivered', '960.2', 'slack-north', 'slack:C_NORTH', 'slack:C_NORTH:960.1', ?, ?, ?, ?)`,
+      JSON.stringify({ reporting: { outcome: { needsYou: 'Mina: approve the Q4 cutover' } } }),
+      fresh,
+      fresh,
+      fresh,
+    );
+
+    // 1. Server-side: Sora's /v1/desk keeps the ask addressed to her linked account Mina.
+    const sora = await createDevice('slack-north:U_SORA', 'Sora');
+    const soraDesk = JSON.parse(
+      (await req('GET', '/v1/desk', { headers: { authorization: `Bearer ${sora.key}` } })).body,
+    ) as { threads: Array<{ title: string; lane: string; asks: Array<{ text: string }> }> };
+    const soraCard = soraDesk.threads.find((t) => t.title === 'Q4 Cutover Approval');
+    expect(soraCard).toBeDefined();
+    expect(soraCard!.lane).toBe('waiting_on_you');
+    expect(soraCard!.asks.map((a) => a.text)).toEqual(['Mina: approve the Q4 cutover']);
+
+    // 2. Browser-side: even when copy A has the open ask (canSend: false) and copy B omits it (canSend: true),
+    // deduplication keeps the open ask in Waiting on You while still sending under copy B.
+    const pageRes = await req('GET', '/desk');
+    const script = /<script>([\s\S]*)<\/script>/.exec(pageRes.body)?.[1] ?? '';
+
+    interface MergeNode {
+      tag: string;
+      id: string;
+      className: string;
+      textContent: string;
+      value: string;
+      hidden: boolean;
+      attrs: Record<string, string>;
+      children: MergeNode[];
+      listeners: Record<string, Array<(ev: unknown) => void>>;
+      appendChild(c: MergeNode): MergeNode;
+      setAttribute(k: string, v: string): void;
+      addEventListener(type: string, fn: (ev: unknown) => void): void;
+      focus(): void;
+      click(): void;
+    }
+    const makeNode = (tag: string): MergeNode => {
+      let textVal = '';
+      return {
+        tag,
+        id: '',
+        className: '',
+        get textContent() {
+          return textVal;
+        },
+        set textContent(v: string) {
+          textVal = v;
+          if (v === '') this.children = [];
+        },
+        value: '',
+        hidden: false,
+        attrs: {},
+        children: [],
+        listeners: {},
+        appendChild(c) {
+          this.children.push(c);
+          return c;
+        },
+        setAttribute(k, v) {
+          this.attrs[k] = v;
+        },
+        addEventListener(type, fn) {
+          (this.listeners[type] ??= []).push(fn);
+        },
+        focus() {},
+        click() {
+          this.listeners.click?.forEach((fn) => fn({ preventDefault() {}, stopPropagation() {} }));
+        },
+      };
+    };
+    const collectAll = (node: MergeNode, pred: (n: MergeNode) => boolean, out: MergeNode[] = []): MergeNode[] => {
+      if (pred(node)) out.push(node);
+      for (const c of node.children) collectAll(c, pred, out);
+      return out;
+    };
+
+    const appRoot = makeNode('div');
+    appRoot.id = 'app';
+    const bodyNode = makeNode('body');
+    bodyNode.appendChild(appRoot);
+    const doc = {
+      activeElement: null,
+      createElement: (tag: string) => makeNode(tag),
+      createElementNS: (_ns: string, tag: string) => makeNode(tag),
+      createTextNode: (t: string) => {
+        const n = makeNode('#text');
+        n.textContent = t;
+        return n;
+      },
+      getElementById: (id: string) => collectAll(appRoot, (n) => n.id === id)[0] ?? null,
+      addEventListener: () => {},
+      body: bodyNode,
+    };
+
+    const postedDevices: string[] = [];
+    const baseCard = {
+      threadKey: 'tk-dual-ask-1',
+      workgroupId: 'northstar',
+      workgroupName: 'Northstar',
+      platform: 'slack',
+      channelKey: 'ck-north',
+      channelName: '#rev-ops',
+      title: 'Dual Account Ask Merge',
+      dmWith: null,
+      ownAccount: true,
+      waitingSince: fresh,
+      lastActiveAt: fresh,
+      lastHumanReplyAt: null,
+      lastAgentReplyAt: fresh,
+      permalink: null,
+      agents: [{ sessionId: 's1', agentGroupId: 'ag-quiet', name: 'Quill', avatarUrl: null, running: false }],
+      checklist: null,
+      approvals: [],
+      prs: [],
+      triage: { state: 'active', untilAt: null, atActivity: null, updatedAt: null },
+    };
+
+    const fakeFetch = async (url: string, init?: { method?: string; headers?: Record<string, string> }) => {
+      if (url === '/v1/desk/session') {
+        return {
+          status: 200,
+          ok: true,
+          json: async () => ({
+            pairings: [
+              { id: 'dev-mina', label: 'Mina', userName: 'Mina', platform: 'slack', canSend: false },
+              { id: 'dev-sora', label: 'Sora', userName: 'Sora', platform: 'slack', canSend: true },
+            ],
+          }),
+        };
+      }
+      if (url.startsWith('/v1/desk?')) {
+        const dev = init?.headers?.['X-Desk-Device'];
+        if (dev === 'dev-mina') {
+          return {
+            status: 200,
+            ok: true,
+            json: async () => ({
+              threads: [
+                {
+                  ...baseCard,
+                  lane: 'waiting_on_you',
+                  laneReason: 'Mina: approve the Q4 cutover',
+                  asks: [{ id: 'ask-mina-1', text: 'Mina: approve the Q4 cutover', askedAt: fresh }],
+                },
+              ],
+              workgroups: [{ id: 'northstar', name: 'Northstar' }],
+              channels: [],
+              agents: ['Quill'],
+              counts: { waiting_on_you: 1, ready_to_review: 0, half_baked: 0, in_flight: 0, snoozed: 0, done: 0 },
+              hiddenCronCount: 0,
+            }),
+          };
+        }
+        return {
+          status: 200,
+          ok: true,
+          json: async () => ({
+            threads: [
+              {
+                ...baseCard,
+                lane: 'ready_to_review',
+                laneReason: 'Ready to review',
+                asks: [],
+              },
+            ],
+            workgroups: [{ id: 'northstar', name: 'Northstar' }],
+            channels: [],
+            agents: ['Quill'],
+            counts: { waiting_on_you: 0, ready_to_review: 1, half_baked: 0, in_flight: 0, snoozed: 0, done: 0 },
+            hiddenCronCount: 0,
+          }),
+        };
+      }
+      if (url.startsWith('/v1/desk/threads/tk-dual-ask-1/messages')) {
+        if (init?.method === 'POST') {
+          postedDevices.push(init.headers?.['X-Desk-Device'] ?? '');
+          return { status: 200, ok: true, json: async () => ({ outcome: 'sent' }) };
+        }
+        return { status: 200, ok: true, json: async () => ({ messages: [], artifacts: [] }) };
+      }
+      return { status: 200, ok: true, json: async () => ({}) };
+    };
+
+    const ctx = vm.createContext({
+      document: doc,
+      window: {},
+      fetch: fakeFetch,
+      URLSearchParams,
+      URL,
+      Map,
+      Set,
+      Promise,
+      Date,
+      Math,
+      JSON,
+      Array,
+      Object,
+      String,
+      Number,
+      Boolean,
+      RegExp,
+      Uint8Array,
+      crypto: { getRandomValues: (b: Uint8Array) => b.fill(4) },
+      setTimeout,
+      clearTimeout,
+      setInterval: () => 1,
+      clearInterval: () => {},
+      location: { host: 'app.desk.example', hash: '' },
+    });
+    vm.runInContext(script, ctx);
+    await new Promise((r) => setTimeout(r, 30));
+
+    // Card stays in Waiting on You with Mina's ask intact.
+    const row = collectAll(
+      appRoot,
+      (n) => n.className.includes('row') && collectAll(n, (c) => c.textContent === 'Dual Account Ask Merge').length > 0,
+    )[0];
+    expect(row).toBeDefined();
+    expect(collectAll(appRoot, (n) => n.textContent.includes('Mina: approve the Q4 cutover')).length).toBeGreaterThan(
+      0,
+    );
+
+    // Clicking the row opens the drawer showing the ask AND sends replies via dev-sora.
+    row.click();
+    await new Promise((r) => setTimeout(r, 30));
+    const drawer = collectAll(appRoot, (n) => n.id === 'selected-drawer')[0];
+    expect(drawer).toBeDefined();
+    expect(collectAll(drawer, (n) => n.textContent.includes('Mina: approve the Q4 cutover')).length).toBeGreaterThan(0);
+
+    const textarea = collectAll(appRoot, (n) => n.id === 'desk-steer-input')[0];
+    expect(textarea).toBeDefined();
+    textarea.value = 'Approved for cutover';
+    textarea.listeners.input?.forEach((fn) => fn({}));
+    const sendBtn = collectAll(
+      appRoot,
+      (n) => n.tag === 'button' && n.children.some((c) => c.textContent.includes('Send to Slack')),
+    )[0];
+    expect(sendBtn).toBeDefined();
+    sendBtn.click();
+    await new Promise((r) => setTimeout(r, 30));
+    expect(postedDevices).toEqual(['dev-sora']);
+  });
+
+  it('drops legacy send entries without expiry on claim so a replacement pairing after 8 legacy entries succeeds and never carries legacy entries forward', async () => {
+    const nowSec = Math.floor(Date.now() / 1000);
+    const legacyDevices: Array<{ deviceId: string; key: string; sendKey: string }> = [];
+    for (let i = 0; i < 8; i++) {
+      const dev = await createDevice('slack-north:U_MINA', `Legacy ${i}`);
+      const sendKey = (await issueSendKey(dev.deviceId))!;
+      legacyDevices.push({ ...dev, sendKey });
+    }
+    // Revoke the 8th device and pair a replacement.
+    await deleteDevice(legacyDevices[7].deviceId);
+    const replacement = await createDevice('slack-north:U_MINA', 'Replacement');
+    const { claim } = issueClaim(replacement.deviceId);
+
+    const legacySendCookie = `__Host-nc_desk_s=${encodeURIComponent(
+      JSON.stringify(legacyDevices.map((d) => ({ id: d.deviceId, s: d.sendKey }))),
+    )}`;
+    const readEntries = [
+      ...legacyDevices.slice(0, 7).map((d) => ({ id: d.deviceId, k: d.key })),
+      { id: replacement.deviceId, k: replacement.key },
+    ];
+    const readCookie = `__Host-nc_desk_r=${encodeURIComponent(
+      JSON.stringify({ b: 'browser-legacy-drop-01', v: 2, r: nowSec, p: readEntries }),
+    )}`;
+
+    const claimRes = await req('POST', '/v1/desk/claim', {
+      headers: {
+        cookie: `${readCookie}; ${legacySendCookie}`,
+        'x-desk-request': '1',
+        'content-type': 'application/json',
+      },
+      body: JSON.stringify({ deviceId: replacement.deviceId, claim }),
+    });
+    expect(claimRes.status).toBe(200);
+    const setSend = claimRes.headers['set-cookie']?.find((c) => c.startsWith('__Host-nc_desk_s='));
+    expect(setSend).toBeDefined();
+    const writtenEntries = JSON.parse(
+      decodeURIComponent(setSend!.split(';')[0].slice('__Host-nc_desk_s='.length)),
+    ) as Array<{ id: string; s: string; e?: number }>;
+    // Legacy entries with no `e` must NOT be carried forward; only the replacement entry with a valid `e` is written.
+    expect(writtenEntries).toHaveLength(1);
+    expect(writtenEntries[0].id).toBe(replacement.deviceId);
+    expect(writtenEntries[0].e).toBeGreaterThan(nowSec);
+
+    // Presenting the written cookie to /v1/desk/session confirms replacement has canSend=true (never truncated as a 9th entry).
+    const nextSendCookiePair = setSend!.split(';')[0];
+    const sessRes = await req('GET', '/v1/desk/session', {
+      headers: { cookie: `${readCookie}; ${nextSendCookiePair}`, 'x-desk-request': '1' },
+    });
+    expect(sessRes.status).toBe(200);
+    const pairings = (JSON.parse(sessRes.body) as { pairings: Array<{ id: string; canSend: boolean }> }).pairings;
+    expect(pairings.find((p) => p.id === replacement.deviceId)?.canSend).toBe(true);
+    for (const old of legacyDevices.slice(0, 7)) {
+      expect(pairings.find((p) => p.id === old.deviceId)?.canSend).toBe(false);
+    }
+  });
+
+  it('refreshes canSend on polls, disables Send and Attach in flight, never auto-retries on 401, and posts via alternate pairing only on the next user click', async () => {
+    const pageRes = await req('GET', '/desk');
+    const script = /<script>([\s\S]*)<\/script>/.exec(pageRes.body)?.[1] ?? '';
+
+    interface PollNode {
+      tag: string;
+      id: string;
+      className: string;
+      textContent: string;
+      value: string;
+      hidden: boolean;
+      files?: Array<{ name: string; type: string }>;
+      attrs: Record<string, string>;
+      children: PollNode[];
+      listeners: Record<string, Array<(ev: unknown) => void>>;
+      appendChild(c: PollNode): PollNode;
+      setAttribute(k: string, v: string): void;
+      addEventListener(type: string, fn: (ev: unknown) => void): void;
+      focus(): void;
+      click(): void;
+    }
+    const makeDom = () => {
+      const makeNode = (tag: string): PollNode => {
+        let textVal = '';
+        return {
+          tag,
+          id: '',
+          className: '',
+          get textContent() {
+            return textVal;
+          },
+          set textContent(v: string) {
+            textVal = v;
+            if (v === '') this.children = [];
+          },
+          value: '',
+          hidden: false,
+          attrs: {},
+          children: [],
+          listeners: {},
+          appendChild(c) {
+            this.children.push(c);
+            return c;
+          },
+          setAttribute(k, v) {
+            this.attrs[k] = v;
+          },
+          addEventListener(type, fn) {
+            (this.listeners[type] ??= []).push(fn);
+          },
+          focus() {},
+          click() {
+            this.listeners.click?.forEach((fn) => fn({ preventDefault() {}, stopPropagation() {} }));
+          },
+        };
+      };
+      const collectAll = (node: PollNode, pred: (n: PollNode) => boolean, out: PollNode[] = []): PollNode[] => {
+        if (pred(node)) out.push(node);
+        for (const c of node.children) collectAll(c, pred, out);
+        return out;
+      };
+      const appRoot = makeNode('div');
+      appRoot.id = 'app';
+      const bodyNode = makeNode('body');
+      bodyNode.appendChild(appRoot);
+      const doc = {
+        hidden: false,
+        activeElement: null,
+        createElement: (tag: string) => makeNode(tag),
+        createElementNS: (_ns: string, tag: string) => makeNode(tag),
+        createTextNode: (t: string) => {
+          const n = makeNode('#text');
+          n.textContent = t;
+          return n;
+        },
+        getElementById: (id: string) => collectAll(appRoot, (n) => n.id === id)[0] ?? null,
+        addEventListener: () => {},
+        body: bodyNode,
+      };
+      return { appRoot, doc, collectAll };
+    };
+
+    const fresh = new Date().toISOString();
+    const sharedThread = {
+      threadKey: 'tk-stagger-1',
+      workgroupId: 'northstar',
+      workgroupName: 'Northstar',
+      platform: 'slack',
+      channelKey: 'ck-north',
+      channelName: '#rev-ops',
+      title: 'Staggered Expiry Thread',
+      dmWith: null,
+      ownAccount: true,
+      lane: 'waiting_on_you',
+      laneReason: 'Needs sign-off',
+      waitingSince: fresh,
+      lastActiveAt: fresh,
+      lastHumanReplyAt: null,
+      lastAgentReplyAt: fresh,
+      permalink: null,
+      agents: [{ sessionId: 's1', agentGroupId: 'ag-quiet', name: 'Quill', avatarUrl: null, running: false }],
+      checklist: null,
+      approvals: [],
+      asks: [{ id: 'ask-stagger', text: 'Sign off?', askedAt: fresh }],
+      prs: [],
+      triage: { state: 'active', untilAt: null, atActivity: null, updatedAt: null },
+    };
+
+    // Phase A: background poll refreshes /v1/desk/session and re-ranks dev-b ahead of expired dev-a.
+    {
+      const { appRoot, doc, collectAll } = makeDom();
+      let canSendA = true;
+      let pollFn: (() => void) | null = null;
+      const posted: string[] = [];
+      const fakeFetch = async (url: string, init?: { method?: string; headers?: Record<string, string> }) => {
+        if (url === '/v1/desk/session') {
+          return {
+            status: 200,
+            ok: true,
+            json: async () => ({
+              pairings: [
+                { id: 'dev-a', label: 'A', userName: 'Mina A', platform: 'slack', canSend: canSendA },
+                { id: 'dev-b', label: 'B', userName: 'Mina B', platform: 'slack', canSend: true },
+              ],
+            }),
+          };
+        }
+        if (url.startsWith('/v1/desk?')) {
+          return {
+            status: 200,
+            ok: true,
+            json: async () => ({
+              threads: [sharedThread],
+              workgroups: [{ id: 'northstar', name: 'Northstar' }],
+              channels: [],
+              agents: ['Quill'],
+              counts: { waiting_on_you: 1, ready_to_review: 0, half_baked: 0, in_flight: 0, snoozed: 0, done: 0 },
+              hiddenCronCount: 0,
+            }),
+          };
+        }
+        if (url.startsWith('/v1/desk/threads/tk-stagger-1/messages')) {
+          if (init?.method === 'POST') {
+            const dev = init.headers?.['X-Desk-Device'] ?? '';
+            posted.push(dev);
+            return dev === 'dev-b'
+              ? { status: 200, ok: true, json: async () => ({ outcome: 'sent' }) }
+              : { status: 401, ok: false, json: async () => ({ error: 'Send key expired.' }) };
+          }
+          return { status: 200, ok: true, json: async () => ({ messages: [], artifacts: [] }) };
+        }
+        return { status: 200, ok: true, json: async () => ({}) };
+      };
+      const ctx = vm.createContext({
+        document: doc,
+        window: {},
+        fetch: fakeFetch,
+        URLSearchParams,
+        URL,
+        Map,
+        Set,
+        Promise,
+        Date,
+        Math,
+        JSON,
+        Array,
+        Object,
+        String,
+        Number,
+        Boolean,
+        RegExp,
+        Uint8Array,
+        crypto: { getRandomValues: (b: Uint8Array) => b.fill(5) },
+        setTimeout,
+        clearTimeout,
+        setInterval: (fn: () => void) => {
+          pollFn = fn;
+          return 1;
+        },
+        clearInterval: () => {},
+        location: { host: 'app.desk.example', hash: '' },
+      });
+      vm.runInContext(script, ctx);
+      await new Promise((r) => setTimeout(r, 30));
+
+      // dev-a expires before the next background poll; poll must refresh canSend and re-rank to dev-b.
+      canSendA = false;
+      expect(pollFn).not.toBeNull();
+      pollFn!();
+      await new Promise((r) => setTimeout(r, 40));
+
+      const textarea = collectAll(appRoot, (n) => n.id === 'desk-steer-input')[0];
+      expect(textarea).toBeDefined();
+      textarea.value = 'Reply after poll re-rank';
+      textarea.listeners.input?.forEach((fn) => fn({}));
+      const sendBtn = collectAll(
+        appRoot,
+        (n) => n.tag === 'button' && n.children.some((c) => c.textContent.includes('Send to Slack')),
+      )[0];
+      expect(sendBtn).toBeDefined();
+      sendBtn.click();
+      await new Promise((r) => setTimeout(r, 40));
+      expect(posted).toEqual(['dev-b']);
+    }
+
+    // Phase B & C: no automatic 401 retry; overlapping poll + Attach/Send clicks mid-send cannot double-post or
+    // swap the submitted file; user's explicit next Send click posts through Account B; when Account B also expires,
+    // composer switches to Enable replies.
+    {
+      const { appRoot, doc, collectAll } = makeDom();
+      let canSendA = true;
+      let canSendB = true;
+      let pollFn: (() => void) | null = null;
+      let releaseFirstUpload: (() => void) | null = null;
+      const uploads: Array<{ device: string; filename: string }> = [];
+      const posted: Array<{ device: string; files: string[] }> = [];
+      const fakeFetch = async (
+        url: string,
+        init?: { method?: string; headers?: Record<string, string>; body?: string },
+      ) => {
+        if (url === '/v1/desk/session') {
+          return {
+            status: 200,
+            ok: true,
+            json: async () => ({
+              pairings: [
+                { id: 'dev-a', label: 'Account A', userName: 'Mina A', platform: 'slack', canSend: canSendA },
+                { id: 'dev-b', label: 'Account B', userName: 'Mina B', platform: 'slack', canSend: canSendB },
+              ],
+            }),
+          };
+        }
+        if (url.startsWith('/v1/desk?')) {
+          return {
+            status: 200,
+            ok: true,
+            json: async () => ({
+              threads: [sharedThread],
+              workgroups: [{ id: 'northstar', name: 'Northstar' }],
+              channels: [],
+              agents: ['Quill'],
+              counts: { waiting_on_you: 1, ready_to_review: 0, half_baked: 0, in_flight: 0, snoozed: 0, done: 0 },
+              hiddenCronCount: 0,
+            }),
+          };
+        }
+        if (url === '/v1/desk/uploads') {
+          const dev = init?.headers?.['X-Desk-Device'] ?? '';
+          const filename = decodeURIComponent(init?.headers?.['X-Filename'] ?? '');
+          uploads.push({ device: dev, filename });
+          if (dev === 'dev-a' && uploads.length === 1) {
+            await new Promise<void>((resolve) => {
+              releaseFirstUpload = resolve;
+            });
+            return { status: 401, ok: false, json: async () => ({ error: 'Send key expired.' }) };
+          }
+          return { status: 200, ok: true, json: async () => ({ uploadId: `up-${uploads.length}` }) };
+        }
+        if (url.startsWith('/v1/desk/threads/tk-stagger-1/messages')) {
+          if (init?.method === 'POST') {
+            const dev = init.headers?.['X-Desk-Device'] ?? '';
+            const body = init.body ? (JSON.parse(init.body) as { files?: string[] }) : {};
+            posted.push({ device: dev, files: body.files ?? [] });
+            if ((dev === 'dev-a' && !canSendA) || (dev === 'dev-b' && !canSendB)) {
+              return { status: 401, ok: false, json: async () => ({ error: 'Send key expired.' }) };
+            }
+            return { status: 200, ok: true, json: async () => ({ outcome: 'sent' }) };
+          }
+          return { status: 200, ok: true, json: async () => ({ messages: [], artifacts: [] }) };
+        }
+        return { status: 200, ok: true, json: async () => ({}) };
+      };
+      const ctx = vm.createContext({
+        document: doc,
+        window: {},
+        fetch: fakeFetch,
+        URLSearchParams,
+        URL,
+        Map,
+        Set,
+        Promise,
+        Date,
+        Math,
+        JSON,
+        Array,
+        Object,
+        String,
+        Number,
+        Boolean,
+        RegExp,
+        Uint8Array,
+        crypto: { getRandomValues: (b: Uint8Array) => b.fill(6) },
+        setTimeout,
+        clearTimeout,
+        setInterval: (fn: () => void) => {
+          pollFn = fn;
+          return 1;
+        },
+        clearInterval: () => {},
+        location: { host: 'app.desk.example', hash: '' },
+      });
+      vm.runInContext(script, ctx);
+      await new Promise((r) => setTimeout(r, 30));
+
+      // Attach report.txt and type a draft, then click Send (dev-a upload is held in flight).
+      const fileInput1 = collectAll(appRoot, (n) => n.tag === 'input' && n.attrs.type === 'file')[0];
+      expect(fileInput1).toBeDefined();
+      fileInput1.files = [{ name: 'report.txt', type: 'text/plain' }];
+      fileInput1.listeners.change?.forEach((fn) => fn({}));
+
+      const textarea1 = collectAll(appRoot, (n) => n.id === 'desk-steer-input')[0];
+      expect(textarea1).toBeDefined();
+      textarea1.value = 'Hold my draft';
+      textarea1.listeners.input?.forEach((fn) => fn({}));
+
+      const sendBtn1 = collectAll(
+        appRoot,
+        (n) => n.tag === 'button' && n.children.some((c) => c.textContent.includes('Send to Slack')),
+      )[0];
+      sendBtn1.click();
+      await new Promise((r) => setTimeout(r, 20));
+
+      // While send is in flight: BOTH Send and Attach are disabled.
+      const inFlightAttach = collectAll(appRoot, (n) => n.tag === 'button' && n.textContent === 'Attach')[0];
+      const inFlightSend = collectAll(
+        appRoot,
+        (n) => n.tag === 'button' && n.children.some((c) => c.textContent.includes('Sending')),
+      )[0];
+      expect(inFlightAttach?.attrs.disabled).toBeDefined();
+      expect(inFlightSend?.attrs.disabled).toBeDefined();
+
+      // Overlap a background poll that switches winning pairing from dev-a to dev-b mid-send,
+      // and attempt both a second Send click and swapping the file while the first send is still pending.
+      canSendA = false;
+      pollFn!();
+      await new Promise((r) => setTimeout(r, 30));
+      const postPollSend = collectAll(
+        appRoot,
+        (n) =>
+          n.tag === 'button' &&
+          n.children.some((c) => c.textContent.includes('Sending') || c.textContent.includes('Send to Slack')),
+      )[0];
+      expect(postPollSend?.attrs.disabled).toBeDefined();
+      postPollSend?.click();
+
+      const postPollFile = collectAll(appRoot, (n) => n.tag === 'input' && n.attrs.type === 'file')[0];
+      if (postPollFile) {
+        postPollFile.files = [{ name: 'unsubmitted.txt', type: 'text/plain' }];
+        postPollFile.listeners.change?.forEach((fn) => fn({}));
+      }
+      await new Promise((r) => setTimeout(r, 20));
+      // Still only the single held upload to dev-a — no double send started during poll overlap.
+      expect(uploads).toEqual([{ device: 'dev-a', filename: 'report.txt' }]);
+      expect(posted).toEqual([]);
+
+      // Release the held dev-a upload with 401: Desk MUST NOT auto-retry; draft + original file stay intact;
+      // status explains Send will now go through Account B.
+      releaseFirstUpload!();
+      await new Promise((r) => setTimeout(r, 40));
+      expect(uploads).toEqual([{ device: 'dev-a', filename: 'report.txt' }]);
+      expect(posted).toEqual([]);
+      expect(
+        collectAll(appRoot, (n) => n.textContent.includes('Account A') && n.textContent.includes('Account B')).length,
+      ).toBeGreaterThan(0);
+      const after401Box = collectAll(appRoot, (n) => n.id === 'desk-steer-input')[0];
+      expect(after401Box?.value).toBe('Hold my draft');
+
+      // Only the user's explicit next Send click posts — through Account B with the original report.txt.
+      const retryBtn = collectAll(
+        appRoot,
+        (n) => n.tag === 'button' && n.children.some((c) => c.textContent.includes('Send to Slack')),
+      )[0];
+      expect(retryBtn).toBeDefined();
+      expect(retryBtn.attrs.disabled).toBeUndefined();
+      retryBtn.click();
+      await new Promise((r) => setTimeout(r, 40));
+      expect(uploads).toEqual([
+        { device: 'dev-a', filename: 'report.txt' },
+        { device: 'dev-b', filename: 'report.txt' },
+      ]);
+      expect(posted).toEqual([{ device: 'dev-b', files: ['up-2'] }]);
+
+      // Phase C: dev-b now expires too; Send gets 401, refreshes session (none canSend), shows Enable replies prompt.
+      canSendB = false;
+      const textarea2 = collectAll(appRoot, (n) => n.id === 'desk-steer-input')[0];
+      expect(textarea2).toBeDefined();
+      textarea2.value = 'All expired reply';
+      textarea2.listeners.input?.forEach((fn) => fn({}));
+      const sendBtn2 = collectAll(
+        appRoot,
+        (n) => n.tag === 'button' && n.children.some((c) => c.textContent.includes('Send to Slack')),
+      )[0];
+      sendBtn2.click();
+      await new Promise((r) => setTimeout(r, 40));
+      expect(posted).toEqual([
+        { device: 'dev-b', files: ['up-2'] },
+        { device: 'dev-b', files: [] },
+      ]);
+      expect(collectAll(appRoot, (n) => n.id === 'desk-steer-input')).toHaveLength(0);
+      expect(
+        collectAll(appRoot, (n) => n.tag === 'button' && n.textContent === 'Enable replies').length,
+      ).toBeGreaterThan(0);
+    }
+  });
+
+  const makeComposerDom = () => {
+    interface PinNode {
+      tag: string;
+      id: string;
+      className: string;
+      textContent: string;
+      value: string;
+      hidden: boolean;
+      files?: Array<{ name: string; type: string }>;
+      attrs: Record<string, string>;
+      children: PinNode[];
+      listeners: Record<string, Array<(ev: unknown) => void>>;
+      appendChild(c: PinNode): PinNode;
+      setAttribute(k: string, v: string): void;
+      addEventListener(type: string, fn: (ev: unknown) => void): void;
+      contains(other: unknown): boolean;
+      focus(): void;
+      click(): void;
+    }
+    const makeNode = (tag: string): PinNode => {
+      let textVal = '';
+      return {
+        tag,
+        id: '',
+        className: '',
+        get textContent() {
+          return textVal;
+        },
+        set textContent(v: string) {
+          textVal = v;
+          if (v === '') this.children = [];
+        },
+        value: '',
+        hidden: false,
+        attrs: {},
+        children: [],
+        listeners: {},
+        appendChild(c) {
+          this.children.push(c);
+          return c;
+        },
+        setAttribute(k, v) {
+          this.attrs[k] = v;
+        },
+        addEventListener(type, fn) {
+          (this.listeners[type] ??= []).push(fn);
+        },
+        contains(other) {
+          if (other === this) return true;
+          return this.children.some((c) => c.contains(other));
+        },
+        focus() {},
+        click() {
+          this.listeners.click?.forEach((fn) => fn({ preventDefault() {}, stopPropagation() {} }));
+        },
+      };
+    };
+    const collectAll = (node: PinNode, pred: (n: PinNode) => boolean, out: PinNode[] = []): PinNode[] => {
+      if (pred(node)) out.push(node);
+      for (const c of node.children) collectAll(c, pred, out);
+      return out;
+    };
+    const appRoot = makeNode('div');
+    appRoot.id = 'app';
+    const bodyNode = makeNode('body');
+    bodyNode.appendChild(appRoot);
+    const doc = {
+      hidden: false,
+      activeElement: null,
+      createElement: (tag: string) => makeNode(tag),
+      createElementNS: (_ns: string, tag: string) => makeNode(tag),
+      createTextNode: (t: string) => {
+        const n = makeNode('#text');
+        n.textContent = t;
+        return n;
+      },
+      getElementById: (id: string) => collectAll(appRoot, (n) => n.id === id)[0] ?? null,
+      addEventListener: () => {},
+      body: bodyNode,
+    };
+    const fresh = new Date().toISOString();
+    const threadFixture = {
+      threadKey: 'tk-pin-lock-1',
+      workgroupId: 'northstar',
+      workgroupName: 'Northstar',
+      platform: 'slack',
+      channelKey: 'ck-north',
+      channelName: '#rev-ops',
+      title: 'Sender Pin & Lock Reset',
+      dmWith: null,
+      ownAccount: true,
+      lane: 'waiting_on_you',
+      laneReason: 'Needs decision',
+      waitingSince: fresh,
+      lastActiveAt: fresh,
+      lastHumanReplyAt: null,
+      lastAgentReplyAt: fresh,
+      permalink: null,
+      agents: [{ sessionId: 's1', agentGroupId: 'ag-quiet', name: 'Quill', avatarUrl: null, running: false }],
+      checklist: null,
+      approvals: [],
+      asks: [{ id: 'ask-pin', text: 'Confirm?', askedAt: fresh }],
+      prs: [],
+      triage: { state: 'active', untilAt: null, atActivity: null, updatedAt: null },
+    };
+    return { appRoot, doc, collectAll, threadFixture };
+  };
+
+  it('never sends as an unrendered alternate account after a poll skips rendering while text is selected', async () => {
+    const pageRes = await req('GET', '/desk');
+    const script = /<script>([\s\S]*)<\/script>/.exec(pageRes.body)?.[1] ?? '';
+    const { appRoot, doc, collectAll, threadFixture } = makeComposerDom();
+    {
+      let canSendA = true;
+      let selecting = false;
+      let pollFn: (() => void) | null = null;
+      const posted: string[] = [];
+      const fakeFetch = async (url: string, init?: { method?: string; headers?: Record<string, string> }) => {
+        if (url === '/v1/desk/session') {
+          return {
+            status: 200,
+            ok: true,
+            json: async () => ({
+              pairings: [
+                { id: 'dev-a', label: 'Account A', userName: 'Mina A', platform: 'slack', canSend: canSendA },
+                { id: 'dev-b', label: 'Account B', userName: 'Mina B', platform: 'slack', canSend: true },
+              ],
+            }),
+          };
+        }
+        if (url.startsWith('/v1/desk?')) {
+          return {
+            status: 200,
+            ok: true,
+            json: async () => ({
+              threads: [threadFixture],
+              workgroups: [{ id: 'northstar', name: 'Northstar' }],
+              channels: [],
+              agents: ['Quill'],
+              counts: { waiting_on_you: 1, ready_to_review: 0, half_baked: 0, in_flight: 0, snoozed: 0, done: 0 },
+              hiddenCronCount: 0,
+            }),
+          };
+        }
+        if (url.startsWith('/v1/desk/threads/tk-pin-lock-1/messages')) {
+          if (init?.method === 'POST') {
+            posted.push(init.headers?.['X-Desk-Device'] ?? '');
+            return { status: 200, ok: true, json: async () => ({ outcome: 'sent' }) };
+          }
+          return { status: 200, ok: true, json: async () => ({ messages: [], artifacts: [] }) };
+        }
+        return { status: 200, ok: true, json: async () => ({}) };
+      };
+      const win = {
+        getSelection: () => {
+          if (!selecting) return { toString: () => '' };
+          const drawer = doc.getElementById('selected-drawer');
+          return { toString: () => 'highlighted text', anchorNode: drawer };
+        },
+      };
+      const ctx = vm.createContext({
+        document: doc,
+        window: win,
+        fetch: fakeFetch,
+        URLSearchParams,
+        URL,
+        Map,
+        Set,
+        Promise,
+        Date,
+        Math,
+        JSON,
+        Array,
+        Object,
+        String,
+        Number,
+        Boolean,
+        RegExp,
+        Uint8Array,
+        crypto: { getRandomValues: (b: Uint8Array) => b.fill(7) },
+        setTimeout,
+        clearTimeout,
+        setInterval: (fn: () => void) => {
+          pollFn = fn;
+          return 1;
+        },
+        clearInterval: () => {},
+        location: { host: 'app.desk.example', hash: '' },
+      });
+      vm.runInContext(script, ctx);
+      await new Promise((r) => setTimeout(r, 30));
+
+      const boxBefore = collectAll(appRoot, (n) => n.id === 'desk-steer-input')[0];
+      expect(boxBefore?.attrs.placeholder).toContain('Mina A');
+      boxBefore.value = 'Pinned to Account A';
+      boxBefore.listeners.input?.forEach((fn) => fn({}));
+
+      // Text is selected while a poll re-ranks the thread to Account B and skips render().
+      selecting = true;
+      canSendA = false;
+      pollFn!();
+      await new Promise((r) => setTimeout(r, 40));
+
+      // Composer still displays Mina A. Clicking Send must NOT silently post as dev-b!
+      const stillShownBtn = collectAll(
+        appRoot,
+        (n) => n.tag === 'button' && n.children.some((c) => c.textContent.includes('Send to Slack')),
+      )[0];
+      expect(stillShownBtn).toBeDefined();
+      stillShownBtn.click();
+      await new Promise((r) => setTimeout(r, 40));
+
+      expect(posted).toEqual([]);
+      const boxAfter = collectAll(appRoot, (n) => n.id === 'desk-steer-input')[0];
+      expect(boxAfter?.attrs.placeholder).toContain('Mina B');
+      expect(boxAfter?.value).toBe('Pinned to Account A');
+      expect(
+        collectAll(appRoot, (n) => n.textContent.includes('Account A') && n.textContent.includes('Account B')).length,
+      ).toBeGreaterThan(0);
+
+      // Only the explicit second click posts — now through Account B.
+      selecting = false;
+      const nextBtn = collectAll(
+        appRoot,
+        (n) => n.tag === 'button' && n.children.some((c) => c.textContent.includes('Send to Slack')),
+      )[0];
+      nextBtn.click();
+      await new Promise((r) => setTimeout(r, 40));
+      expect(posted).toEqual(['dev-b']);
+    }
+  });
+
+  it('always releases the Send and Attach lock in finally after upload, reply POST, or 401 session refresh network rejections', async () => {
+    const pageRes = await req('GET', '/desk');
+    const script = /<script>([\s\S]*)<\/script>/.exec(pageRes.body)?.[1] ?? '';
+    const { appRoot, doc, collectAll, threadFixture } = makeComposerDom();
+    {
+      let mode: 'reject-upload' | 'reject-post' | '401-then-reject-session' | 'ok' = 'reject-upload';
+      const posted: string[] = [];
+      const fakeFetch = async (url: string, init?: { method?: string; headers?: Record<string, string> }) => {
+        if (url === '/v1/desk/session') {
+          if (mode === '401-then-reject-session') throw new Error('session refresh network failure');
+          return {
+            status: 200,
+            ok: true,
+            json: async () => ({
+              pairings: [{ id: 'dev-a', label: 'Account A', userName: 'Mina A', platform: 'slack', canSend: true }],
+            }),
+          };
+        }
+        if (url.startsWith('/v1/desk?')) {
+          return {
+            status: 200,
+            ok: true,
+            json: async () => ({
+              threads: [threadFixture],
+              workgroups: [{ id: 'northstar', name: 'Northstar' }],
+              channels: [],
+              agents: ['Quill'],
+              counts: { waiting_on_you: 1, ready_to_review: 0, half_baked: 0, in_flight: 0, snoozed: 0, done: 0 },
+              hiddenCronCount: 0,
+            }),
+          };
+        }
+        if (url === '/v1/desk/uploads') {
+          if (mode === 'reject-upload') throw new Error('upload network failure');
+          return { status: 200, ok: true, json: async () => ({ uploadId: 'up-ok' }) };
+        }
+        if (url.startsWith('/v1/desk/threads/tk-pin-lock-1/messages')) {
+          if (init?.method === 'POST') {
+            if (mode === 'reject-post') throw new Error('post network failure');
+            if (mode === '401-then-reject-session') {
+              return { status: 401, ok: false, json: async () => ({ error: 'Send key expired.' }) };
+            }
+            posted.push(init.headers?.['X-Desk-Device'] ?? '');
+            return { status: 200, ok: true, json: async () => ({ outcome: 'sent' }) };
+          }
+          return { status: 200, ok: true, json: async () => ({ messages: [], artifacts: [] }) };
+        }
+        return { status: 200, ok: true, json: async () => ({}) };
+      };
+      const ctx = vm.createContext({
+        document: doc,
+        window: {},
+        fetch: fakeFetch,
+        URLSearchParams,
+        URL,
+        Map,
+        Set,
+        Promise,
+        Date,
+        Math,
+        JSON,
+        Array,
+        Object,
+        String,
+        Number,
+        Boolean,
+        RegExp,
+        Uint8Array,
+        crypto: { getRandomValues: (b: Uint8Array) => b.fill(8) },
+        setTimeout,
+        clearTimeout,
+        setInterval: () => 1,
+        clearInterval: () => {},
+        location: { host: 'app.desk.example', hash: '' },
+      });
+      vm.runInContext(script, ctx);
+      await new Promise((r) => setTimeout(r, 30));
+
+      const fileInput = collectAll(appRoot, (n) => n.tag === 'input' && n.attrs.type === 'file')[0];
+      fileInput.files = [{ name: 'notes.txt', type: 'text/plain' }];
+      fileInput.listeners.change?.forEach((fn) => fn({}));
+      const box = collectAll(appRoot, (n) => n.id === 'desk-steer-input')[0];
+      box.value = 'Retry after network blip';
+      box.listeners.input?.forEach((fn) => fn({}));
+
+      const clickSend = async () => {
+        const btn = collectAll(
+          appRoot,
+          (n) => n.tag === 'button' && n.children.some((c) => c.textContent.includes('Send to Slack')),
+        )[0];
+        expect(btn).toBeDefined();
+        expect(btn.attrs.disabled).toBeUndefined();
+        btn.click();
+        await new Promise((r) => setTimeout(r, 30));
+      };
+      const expectUnlocked = () => {
+        const attachBtn = collectAll(appRoot, (n) => n.tag === 'button' && n.textContent === 'Attach')[0];
+        const sendBtn = collectAll(
+          appRoot,
+          (n) => n.tag === 'button' && n.children.some((c) => c.textContent.includes('Send to Slack')),
+        )[0];
+        expect(attachBtn).toBeDefined();
+        expect(attachBtn.attrs.disabled).toBeUndefined();
+        expect(sendBtn).toBeDefined();
+        expect(sendBtn.attrs.disabled).toBeUndefined();
+      };
+
+      // 2a. Rejected upload releases lock.
+      await clickSend();
+      expectUnlocked();
+
+      // 2b. Rejected message POST releases lock.
+      mode = 'reject-post';
+      await clickSend();
+      expectUnlocked();
+
+      // 2c. 401 followed by rejected session refresh releases lock.
+      mode = '401-then-reject-session';
+      await clickSend();
+      expectUnlocked();
+
+      // 2d. Once network recovers, Send succeeds cleanly with the preserved draft.
+      mode = 'ok';
+      await clickSend();
+      expect(posted).toEqual(['dev-a']);
+    }
+  });
+
+  it('reuses the same sendId and pairing across retries of an unedited draft after a lost response, reports unknown delivery, and mints a new sendId on edit or after success', async () => {
+    const pageRes = await req('GET', '/desk');
+    const script = /<script>([\s\S]*)<\/script>/.exec(pageRes.body)?.[1] ?? '';
+    const { appRoot, doc, collectAll, threadFixture } = makeComposerDom();
+
+    let dropResponse = true;
+    let seed = 1;
+    const attempts: Array<{ device: string; sendId: string; text: string }> = [];
+    const fakeFetch = async (
+      url: string,
+      init?: { method?: string; headers?: Record<string, string>; body?: string },
+    ) => {
+      if (url === '/v1/desk/session') {
+        return {
+          status: 200,
+          ok: true,
+          json: async () => ({
+            pairings: [
+              { id: 'dev-a', label: 'Account A', userName: 'Mina A', platform: 'slack', canSend: true },
+              { id: 'dev-b', label: 'Account B', userName: 'Mina B', platform: 'slack', canSend: true },
+            ],
+          }),
+        };
+      }
+      if (url.startsWith('/v1/desk?')) {
+        return {
+          status: 200,
+          ok: true,
+          json: async () => ({
+            threads: [threadFixture],
+            workgroups: [{ id: 'northstar', name: 'Northstar' }],
+            channels: [],
+            agents: ['Quill'],
+            counts: { waiting_on_you: 1, ready_to_review: 0, half_baked: 0, in_flight: 0, snoozed: 0, done: 0 },
+            hiddenCronCount: 0,
+          }),
+        };
+      }
+      if (url === '/v1/desk/uploads') {
+        return { status: 200, ok: true, json: async () => ({ uploadId: 'up-idemp' }) };
+      }
+      if (url.startsWith('/v1/desk/threads/tk-pin-lock-1/messages')) {
+        if (init?.method === 'POST') {
+          const parsedBody = JSON.parse(init.body ?? '{}') as { sendId: string; text: string };
+          attempts.push({
+            device: init.headers?.['X-Desk-Device'] ?? '',
+            sendId: parsedBody.sendId,
+            text: parsedBody.text,
+          });
+          if (dropResponse) throw new Error('connection reset after platform accepted reply');
+          return { status: 200, ok: true, json: async () => ({ outcome: 'sent' }) };
+        }
+        return { status: 200, ok: true, json: async () => ({ messages: [], artifacts: [] }) };
+      }
+      return { status: 200, ok: true, json: async () => ({}) };
+    };
+
+    const ctx = vm.createContext({
+      document: doc,
+      window: {},
+      fetch: fakeFetch,
+      URLSearchParams,
+      URL,
+      Map,
+      Set,
+      Promise,
+      Date,
+      Math,
+      JSON,
+      Array,
+      Object,
+      String,
+      Number,
+      Boolean,
+      RegExp,
+      Uint8Array,
+      crypto: {
+        getRandomValues: (b: Uint8Array) => {
+          b.fill(seed++);
+          return b;
+        },
+      },
+      setTimeout,
+      clearTimeout,
+      setInterval: () => 1,
+      clearInterval: () => {},
+      location: { host: 'app.desk.example', hash: '' },
+    });
+    vm.runInContext(script, ctx);
+    await new Promise((r) => setTimeout(r, 30));
+
+    const fileInput = collectAll(appRoot, (n) => n.tag === 'input' && n.attrs.type === 'file')[0];
+    fileInput.files = [{ name: 'notes.txt', type: 'text/plain' }];
+    fileInput.listeners.change?.forEach((fn) => fn({}));
+    const box1 = collectAll(appRoot, (n) => n.id === 'desk-steer-input')[0];
+    box1.value = 'Ship release';
+    box1.listeners.input?.forEach((fn) => fn({}));
+
+    const clickSend = async () => {
+      const btn = collectAll(
+        appRoot,
+        (n) => n.tag === 'button' && n.children.some((c) => c.textContent.includes('Send to Slack')),
+      )[0];
+      expect(btn).toBeDefined();
+      btn.click();
+      await new Promise((r) => setTimeout(r, 30));
+    };
+
+    // 1. First Send loses the response after reaching the server; retrying the SAME unedited draft MUST reuse the
+    // exact same sendId and pairing, and report unknown delivery / no-duplicate retry.
+    await clickSend();
+    expect(attempts).toHaveLength(1);
+    expect(attempts[0].device).toBe('dev-a');
+
+    await clickSend();
+    expect(attempts).toHaveLength(2);
+    expect(attempts[1].device).toBe('dev-a');
+    expect(attempts[1].sendId).toBe(attempts[0].sendId);
+    expect(
+      collectAll(
+        appRoot,
+        (n) => n.textContent.toLowerCase().includes('unknown') && n.textContent.toLowerCase().includes('not duplicate'),
+      ).length,
+    ).toBeGreaterThan(0);
+
+    // 3. Editing the draft mints a fresh sendId, and succeeding clears pendingSends so a later send mints another new sendId.
+    const box2 = collectAll(appRoot, (n) => n.id === 'desk-steer-input')[0];
+    box2.value = 'Ship release v2';
+    box2.listeners.input?.forEach((fn) => fn({}));
+    dropResponse = false;
+    await clickSend();
+    expect(attempts).toHaveLength(3);
+    expect(attempts[2].device).toBe('dev-a');
+    expect(attempts[2].sendId).not.toBe(attempts[0].sendId);
+
+    const box3 = collectAll(appRoot, (n) => n.id === 'desk-steer-input')[0];
+    box3.value = 'Ship release v2';
+    box3.listeners.input?.forEach((fn) => fn({}));
+    await clickSend();
+    expect(attempts).toHaveLength(4);
+    expect(attempts[3].sendId).not.toBe(attempts[2].sendId);
+  });
+
+  it('refuses to post as pinned Account A while composer displays Account B after a skipped redraw, redraws A keeping its sendId, and posts only on the next click', async () => {
+    const pageRes = await req('GET', '/desk');
+    const script = /<script>([\s\S]*)<\/script>/.exec(pageRes.body)?.[1] ?? '';
+    const { appRoot, doc, collectAll, threadFixture } = makeComposerDom();
+
+    let canSendA = true;
+    let dropResponse = true;
+    let selecting = false;
+    let pollFn: (() => void) | null = null;
+    let seed = 10;
+    const attempts: Array<{ device: string; sendId: string; text: string }> = [];
+    const fakeFetch = async (
+      url: string,
+      init?: { method?: string; headers?: Record<string, string>; body?: string },
+    ) => {
+      if (url === '/v1/desk/session') {
+        return {
+          status: 200,
+          ok: true,
+          json: async () => ({
+            pairings: [
+              { id: 'dev-a', label: 'Account A', userName: 'Mina A', platform: 'slack', canSend: canSendA },
+              { id: 'dev-b', label: 'Account B', userName: 'Mina B', platform: 'slack', canSend: true },
+            ],
+          }),
+        };
+      }
+      if (url.startsWith('/v1/desk?')) {
+        return {
+          status: 200,
+          ok: true,
+          json: async () => ({
+            threads: [threadFixture],
+            workgroups: [{ id: 'northstar', name: 'Northstar' }],
+            channels: [],
+            agents: ['Quill'],
+            counts: { waiting_on_you: 1, ready_to_review: 0, half_baked: 0, in_flight: 0, snoozed: 0, done: 0 },
+            hiddenCronCount: 0,
+          }),
+        };
+      }
+      if (url.startsWith('/v1/desk/threads/tk-pin-lock-1/messages')) {
+        if (init?.method === 'POST') {
+          const parsedBody = JSON.parse(init.body ?? '{}') as { sendId: string; text: string };
+          attempts.push({
+            device: init.headers?.['X-Desk-Device'] ?? '',
+            sendId: parsedBody.sendId,
+            text: parsedBody.text,
+          });
+          if (dropResponse) throw new Error('lost response after send');
+          return { status: 200, ok: true, json: async () => ({ outcome: 'sent' }) };
+        }
+        return { status: 200, ok: true, json: async () => ({ messages: [], artifacts: [] }) };
+      }
+      return { status: 200, ok: true, json: async () => ({}) };
+    };
+    const win = {
+      getSelection: () => {
+        if (!selecting) return { toString: () => '' };
+        return { toString: () => 'selected drawer text', anchorNode: doc.getElementById('selected-drawer') };
+      },
+    };
+    const ctx = vm.createContext({
+      document: doc,
+      window: win,
+      fetch: fakeFetch,
+      URLSearchParams,
+      URL,
+      Map,
+      Set,
+      Promise,
+      Date,
+      Math,
+      JSON,
+      Array,
+      Object,
+      String,
+      Number,
+      Boolean,
+      RegExp,
+      Uint8Array,
+      crypto: {
+        getRandomValues: (b: Uint8Array) => {
+          b.fill(seed++);
+          return b;
+        },
+      },
+      setTimeout,
+      clearTimeout,
+      setInterval: (fn: () => void) => {
+        pollFn = fn;
+        return 1;
+      },
+      clearInterval: () => {},
+      location: { host: 'app.desk.example', hash: '' },
+    });
+    vm.runInContext(script, ctx);
+    await new Promise((r) => setTimeout(r, 30));
+
+    const clickSend = async () => {
+      const btn = collectAll(
+        appRoot,
+        (n) => n.tag === 'button' && n.children.some((c) => c.textContent.includes('Send to Slack')),
+      )[0];
+      expect(btn).toBeDefined();
+      btn.click();
+      await new Promise((r) => setTimeout(r, 30));
+    };
+
+    // 1. Send under Account A and lose the response (pins pendingSends to Account A + sendId S1).
+    const box1 = collectAll(appRoot, (n) => n.id === 'desk-steer-input')[0];
+    expect(box1?.attrs.placeholder).toContain('Mina A');
+    box1.value = 'Lost response draft';
+    box1.listeners.input?.forEach((fn) => fn({}));
+    await clickSend();
+    expect(attempts).toHaveLength(1);
+    expect(attempts[0].device).toBe('dev-a');
+    const originalSendId = attempts[0].sendId;
+
+    // 2. Account A expires; poll redraws composer falling back to Account B while A's pending send stays retained.
+    canSendA = false;
+    pollFn!();
+    await new Promise((r) => setTimeout(r, 40));
+    const boxB = collectAll(appRoot, (n) => n.id === 'desk-steer-input')[0];
+    expect(boxB?.attrs.placeholder).toContain('Mina B');
+
+    // 3. Account A is re-enabled in another tab; poll refreshes A's canSend=true while skipping redraw (text selected).
+    canSendA = true;
+    dropResponse = false;
+    selecting = true;
+    pollFn!();
+    await new Promise((r) => setTimeout(r, 40));
+    expect(collectAll(appRoot, (n) => n.id === 'desk-steer-input')[0]?.attrs.placeholder).toContain('Mina B');
+
+    // 4. Clicking Send while composer still shows Account B must post NOTHING, redraw showing Account A, and keep S1.
+    await clickSend();
+    expect(attempts).toHaveLength(1);
+    const boxRedrawnA = collectAll(appRoot, (n) => n.id === 'desk-steer-input')[0];
+    expect(boxRedrawnA?.attrs.placeholder).toContain('Mina A');
+    expect(boxRedrawnA?.value).toBe('Lost response draft');
+    expect(collectAll(appRoot, (n) => n.textContent.includes('Account A')).length).toBeGreaterThan(0);
+
+    // 5. Explicit next Send click (now with Account A displayed) posts as dev-a with the preserved original sendId.
+    selecting = false;
+    await clickSend();
+    expect(attempts).toHaveLength(2);
+    expect(attempts[1].device).toBe('dev-a');
+    expect(attempts[1].sendId).toBe(originalSendId);
+  });
+
+  it('warns that an earlier lost-response reply via expired Account A may already have posted and reloads drawer messages before sending via Account B', async () => {
+    const pageRes = await req('GET', '/desk');
+    const script = /<script>([\s\S]*)<\/script>/.exec(pageRes.body)?.[1] ?? '';
+    const { appRoot, doc, collectAll, threadFixture } = makeComposerDom();
+
+    let canSendA = true;
+    let pollFn: (() => void) | null = null;
+    let seed = 20;
+    const attempts: Array<{ device: string; sendId: string; text: string }> = [];
+    const messageFetches: string[] = [];
+    let archiveMessages: Array<{ speaker: string; fromAgent: boolean; sentAt: string; text: string }> = [];
+    const fakeFetch = async (
+      url: string,
+      init?: { method?: string; headers?: Record<string, string>; body?: string },
+    ) => {
+      if (url === '/v1/desk/session') {
+        return {
+          status: 200,
+          ok: true,
+          json: async () => ({
+            pairings: [
+              { id: 'dev-a', label: 'Account A', userName: 'Mina A', platform: 'slack', canSend: canSendA },
+              { id: 'dev-b', label: 'Account B', userName: 'Mina B', platform: 'slack', canSend: true },
+            ],
+          }),
+        };
+      }
+      if (url.startsWith('/v1/desk?')) {
+        return {
+          status: 200,
+          ok: true,
+          json: async () => ({
+            threads: [threadFixture],
+            workgroups: [{ id: 'northstar', name: 'Northstar' }],
+            channels: [],
+            agents: ['Quill'],
+            counts: { waiting_on_you: 1, ready_to_review: 0, half_baked: 0, in_flight: 0, snoozed: 0, done: 0 },
+            hiddenCronCount: 0,
+          }),
+        };
+      }
+      if (url.startsWith('/v1/desk/threads/tk-pin-lock-1/messages')) {
+        if (init?.method === 'POST') {
+          const parsedBody = JSON.parse(init.body ?? '{}') as { sendId: string; text: string };
+          attempts.push({
+            device: init.headers?.['X-Desk-Device'] ?? '',
+            sendId: parsedBody.sendId,
+            text: parsedBody.text,
+          });
+          // Platform accepted the post, then the response dropped on the wire.
+          archiveMessages = [
+            { speaker: 'Mina A', fromAgent: false, sentAt: new Date().toISOString(), text: parsedBody.text },
+          ];
+          throw new Error('connection reset after platform accepted reply');
+        }
+        messageFetches.push(init?.headers?.['X-Desk-Device'] ?? '');
+        return { status: 200, ok: true, json: async () => ({ messages: archiveMessages, artifacts: [] }) };
+      }
+      return { status: 200, ok: true, json: async () => ({}) };
+    };
+    const ctx = vm.createContext({
+      document: doc,
+      window: {},
+      fetch: fakeFetch,
+      URLSearchParams,
+      URL,
+      Map,
+      Set,
+      Promise,
+      Date,
+      Math,
+      JSON,
+      Array,
+      Object,
+      String,
+      Number,
+      Boolean,
+      RegExp,
+      Uint8Array,
+      crypto: {
+        getRandomValues: (b: Uint8Array) => {
+          b.fill(seed++);
+          return b;
+        },
+      },
+      setTimeout,
+      clearTimeout,
+      setInterval: (fn: () => void) => {
+        pollFn = fn;
+        return 1;
+      },
+      clearInterval: () => {},
+      location: { host: 'app.desk.example', hash: '' },
+    });
+    vm.runInContext(script, ctx);
+    await new Promise((r) => setTimeout(r, 30));
+
+    const clickSend = async () => {
+      const btn = collectAll(
+        appRoot,
+        (n) => n.tag === 'button' && n.children.some((c) => c.textContent.includes('Send to Slack')),
+      )[0];
+      expect(btn).toBeDefined();
+      btn.click();
+      await new Promise((r) => setTimeout(r, 40));
+    };
+
+    // 1. Send under Account A and lose the response (platform accepted it into archiveMessages).
+    const box1 = collectAll(appRoot, (n) => n.id === 'desk-steer-input')[0];
+    box1.value = 'Maybe already posted';
+    box1.listeners.input?.forEach((fn) => fn({}));
+    await clickSend();
+    expect(attempts).toHaveLength(1);
+
+    // 2. Account A expires; poll falls back composer to Account B while A remains expired.
+    canSendA = false;
+    pollFn!();
+    await new Promise((r) => setTimeout(r, 40));
+    const loadsBeforeRetry = messageFetches.length;
+
+    // 3. Clicking Send while A is still expired clears the un-dedupable pending send, posts NOTHING,
+    // warns that the earlier reply via Account A may already have posted, and reloads drawer messages.
+    await clickSend();
+    expect(attempts).toHaveLength(1);
+    expect(messageFetches.length).toBeGreaterThan(loadsBeforeRetry);
+    expect(
+      collectAll(
+        appRoot,
+        (n) =>
+          n.textContent.includes('Account A') &&
+          n.textContent.includes('may already have posted') &&
+          n.textContent.includes('Account B'),
+      ).length,
+    ).toBeGreaterThan(0);
+    // The reloaded drawer now shows the reply that had already landed on the platform.
+    expect(
+      collectAll(appRoot, (n) => n.className === 'msg-text' && n.textContent === 'Maybe already posted').length,
+    ).toBe(1);
   });
 });

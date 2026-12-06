@@ -6,6 +6,7 @@ import { extractSlackChannelId } from '../../channels/slack.js';
 import { PREVIEW_ORIGIN_SUFFIX } from '../../config.js';
 import { readContainerConfig } from '../../container-config.js';
 import { getAgentGroup } from '../../db/agent-groups.js';
+import { withCentralSync } from '../../db/central-lease.js';
 import { readEnvFile } from '../../env.js';
 import { log } from '../../log.js';
 import { agentProxyUrl } from '../../onecli-agent-proxy.js';
@@ -22,9 +23,10 @@ import {
   type SlackResult,
 } from '../../slack-user-api.js';
 import { getWorkgroupAccessForGroup } from '../../workgroup-access.js';
+import { ownerOnlyAdmission } from '../permissions/owner-only.js';
 import { ensureUserDm } from '../permissions/user-dm.js';
 import { rawUserId } from '../voice-call/group/place.js';
-import { deliverText, dmRoute } from '../voice-call/service.js';
+import { deliverText, dmRoute, mayCall } from '../voice-call/service.js';
 import { sha256, type MobileDevice } from './devices.js';
 import { identitiesOf } from './identity.js';
 import { appHost } from './pairing.js';
@@ -313,17 +315,48 @@ interface SlackThread {
 }
 
 /** A Slack thread, in the person's own workspace, served by an agent they can call. */
-async function slackThread(thread: ThreadToRead, pairedId: string): Promise<SlackThread | null> {
+async function slackThread(
+  thread: ThreadToRead,
+  pairedId: string,
+  enforceOwnerOnly = false,
+): Promise<SlackThread | null> {
   const sender = await senderOf(pairedId);
   if (!sender || !thread.threadId || !thread.platformId.startsWith('slack:')) return null;
   const bots = getKnownSlackBots();
-  const groups = [
-    ...new Set(
-      thread.agents
-        .filter(({ channelType }) => bots.get(channelType)?.teamId === sender.teamId)
-        .map(({ agentGroupId }) => agentGroupId),
-    ),
-  ];
+  const senderIdentities = await identitiesOf(pairedId);
+  const senderIdentitySet = new Set(senderIdentities);
+  const workspaceAgents = thread.agents.filter(
+    ({ channelType, viewerUserId }) =>
+      bots.get(channelType)?.teamId === sender.teamId &&
+      (viewerUserId === undefined || senderIdentitySet.has(viewerUserId)),
+  );
+  if (workspaceAgents.length === 0) return null;
+  let callableAgents = workspaceAgents;
+  if (!thread.dm || enforceOwnerOnly) {
+    const admitted = await withCentralSync(
+      () =>
+        new Set(
+          workspaceAgents
+            .map(({ agentGroupId }) => agentGroupId)
+            .filter((group) => senderIdentities.some((id) => mayCall(id, group))),
+        ),
+      'mobile slack reply access',
+    );
+    callableAgents = workspaceAgents.filter(({ agentGroupId }) => admitted.has(agentGroupId));
+  }
+  const allowedAgents = enforceOwnerOnly
+    ? (
+        await Promise.all(
+          callableAgents.map(async (agent) => {
+            const verdicts = await Promise.all(
+              senderIdentities.map((id) => ownerOnlyAdmission(id, agent.agentGroupId, agent.channelType)),
+            );
+            return verdicts.every((v) => v === null) || verdicts.includes('admit') ? agent : null;
+          }),
+        )
+      ).filter((agent): agent is (typeof callableAgents)[number] => agent !== null)
+    : callableAgents;
+  const groups = [...new Set(allowedAgents.map(({ agentGroupId }) => agentGroupId))];
   if (groups.length === 0) return null;
   const channel = extractSlackChannelId(thread.platformId);
   const [platform, threadChannel, threadTs] = thread.threadId.split(':');
@@ -406,11 +439,14 @@ export async function slackReplyTarget(
   device: MobileDevice,
   shown = false,
   recipient: Recipient = undefined,
+  enforceOwnerOnly = false,
 ): Promise<ReplyTarget | null> {
-  const found = await slackThread(thread, device.user_id);
+  const found = await slackThread(thread, device.user_id, enforceOwnerOnly);
   const poster = found && (await posterFor(found, !shown));
   if (!found || !poster) return null;
-  const agent = thread.agents.find(({ agentGroupId }) => agentGroupId === recipient);
+  const agent = thread.agents.find(
+    ({ agentGroupId }) => agentGroupId === recipient && found.groups.includes(agentGroupId),
+  );
   const bot = agent && getKnownSlackBots().get(agent.channelType);
   const mention = bot?.teamId === found.sender.teamId ? `<@${bot.userId}> ` : null;
   const { channel, threadTs } = found;

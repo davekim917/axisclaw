@@ -12,10 +12,11 @@ import { parseUtcTimestampMs } from '../../thread-context.js';
 import { threadPermalink } from '../../thread-links.js';
 import { withExistingNanoclawOutboundSync } from '../mailbox/index.js';
 import type { TaskListSummary, TaskListSummaryItem } from '../mailbox/ops/session-state.js';
+import { leadingAddressees } from '../open-asks/asks.js';
 import { getMarks, listAsksWithRoutes } from '../open-asks/store.js';
 import { isOwnBotSender } from '../permissions/index.js';
 import { SHARED_WORK_DIR_NAME, workgroupSharedDir } from '../workgroup/shared-dirs.js';
-import { identitiesOf } from './identity.js';
+import { allLinkedIdentitiesOf, identitiesOf } from './identity.js';
 import {
   isApprovalVisibleOnThread,
   listDeskPool,
@@ -89,6 +90,7 @@ interface DeskThread {
   channelName: string | null;
   title: string;
   dmWith: string | null;
+  ownAccount: boolean;
   lane: DeskLane;
   laneReason: string;
   waitingSince: string | null;
@@ -156,6 +158,9 @@ const ARCHIVE_SCAN_ROWS = 25;
 const MAX_ARTIFACT_BYTES = 2 * 1024 * 1024;
 const MAX_ARTIFACTS_PER_THREAD = 6;
 const MAX_PRS_PER_THREAD = 4;
+const NON_BLOCKING_ASK_RE = /^(?:optional|fyi|nothing|none|no action)\b/i;
+const NON_BLOCKING_WAITING_ON_RE =
+  /^(?:ci|cron|timer|nightly|codex|claude|bot|subagent|pipeline|ci checks?|automated tests?)$/i;
 const PR_URL_RE = /https:\/\/github\.com\/([A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+)\/pull\/(\d+)/g;
 const FILE_REF_RE =
   /(?:\/workspace\/workgroup\/artifacts\/|\/workspace\/group\/|groups\/[A-Za-z0-9_.-]+\/)(?:[A-Za-z0-9_.-]+\/)*[A-Za-z0-9_.-]+\.(?:png|jpe?g|webp|pdf|md|html|json|txt|csv)\b|(?:[A-Za-z0-9_.-]+\/)+[A-Za-z0-9_.-]+\.(?:png|jpe?g|webp|pdf|md|html|json|txt|csv)\b/gi;
@@ -273,7 +278,10 @@ export function classifyDeskLane(input: LaneClassificationInput): {
   laneReason: string;
   waitingSince: string | null;
 } {
-  const waitingItems = input.checklist?.items.filter((i) => i.status === 'waiting') ?? [];
+  const waitingItems =
+    input.checklist?.items.filter(
+      (i) => i.status === 'waiting' && !(i.waitingOn && NON_BLOCKING_WAITING_ON_RE.test(i.waitingOn)),
+    ) ?? [];
 
   if (input.approvals.length > 0 || input.asks.length > 0 || waitingItems.length > 0) {
     const timestamps = [
@@ -734,22 +742,40 @@ export async function listDesk(
   mayWalk: () => boolean,
   nowMs = Date.now(),
 ): Promise<DeskResponse> {
-  const pool = await listDeskPool(
-    userId,
-    { workgroup: filters.workgroup, channel: filters.channel, q: filters.q },
-    mayWalk,
-  );
-
-  const [approvalsRows, rawAsks, triageMap, userIdentities] = await Promise.all([
+  const [pool, userIdentities, approvalsRows, rawAsks, triageMap, userNames] = await Promise.all([
+    listDeskPool(userId, { workgroup: filters.workgroup, channel: filters.channel, q: filters.q }, mayWalk),
+    allLinkedIdentitiesOf(userId),
     loadPendingApprovals(),
     listAsksWithRoutes({ nowMs }).catch(() => []),
     loadUserTriage(userId),
-    identitiesOf(userId),
+    getDb().all<{ display_name: string | null }>('SELECT display_name FROM users WHERE display_name IS NOT NULL'),
   ]);
   const userIdentitySet = new Set(userIdentities);
+  const viewerRows =
+    userIdentities.length > 0
+      ? await getDb().all<{ display_name: string | null }>(
+          `SELECT display_name FROM users WHERE id IN (${userIdentities.map(() => '?').join(', ')}) AND display_name IS NOT NULL`,
+          ...userIdentities,
+        )
+      : [];
+  const viewerFirstNames = new Set(
+    viewerRows.map((r) => (r.display_name ?? '').trim().split(/\s+/)[0]?.toLowerCase() ?? '').filter(Boolean),
+  );
+  const knownPeople = new Set(
+    userNames.map((r) => (r.display_name ?? '').trim().split(/\s+/)[0] ?? '').filter(Boolean),
+  );
+  const { workgroups, channels } = pool;
+  const textCutShort = Boolean(pool.textCutShort);
 
   const askMarks = await getMarks(rawAsks.map((a) => a.id)).catch(() => new Map());
-  const unresolvedAsks = rawAsks.filter((a) => !askMarks.get(a.id)?.resolved_at);
+  const unresolvedAsks = rawAsks.filter((a) => {
+    if (askMarks.get(a.id)?.resolved_at) return false;
+    const text = a.text.trim();
+    if (!text || NON_BLOCKING_ASK_RE.test(text)) return false;
+    const named = leadingAddressees(text, knownPeople);
+    if (named.length > 0 && !a.forOperator && !named.some((n) => viewerFirstNames.has(n.toLowerCase()))) return false;
+    return true;
+  });
 
   const agentSet = new Set<string>();
   const enriched: Array<{ thread: DeskThread; isTask: boolean }> = [];
@@ -779,12 +805,25 @@ export async function listDesk(
         createdAt: ap.created_at,
       }));
 
+    const { allMessages } = collectAgentMessageBatches(row.agents, row.platformId, row.threadId);
+    const { lastHumanReplyAt, lastAgentReplyAt } = replyTimestamps(allMessages, row.agents);
+    const lastHumanMs = parseUtcTimestampMs(lastHumanReplyAt);
+    const prs = extractPrs(allMessages);
+
     const asks: DeskAsk[] = unresolvedAsks
       .filter((ask) => {
         if (!agentGroupSet.has(ask.agentGroupId)) return false;
         if (!ask.deliveryPlatformId || ask.deliveryPlatformId !== row.platformId) return false;
-        if (row.threadId !== null) return ask.deliveryThreadId === row.threadId;
-        return ask.deliveryThreadId === null && sessionSet.has(ask.sessionId);
+        const threadMatch =
+          row.threadId !== null
+            ? ask.deliveryThreadId === row.threadId
+            : ask.deliveryThreadId === null && sessionSet.has(ask.sessionId);
+        if (!threadMatch) return false;
+        if (ask.cause === 'outcome' && lastHumanMs !== null) {
+          const askedMs = parseUtcTimestampMs(ask.askedAt);
+          if (askedMs !== null && lastHumanMs > askedMs) return false;
+        }
+        return true;
       })
       .map((ask) => ({ id: ask.id, text: scrubSecrets(ask.text), askedAt: ask.askedAt }))
       .sort((a, b) => a.askedAt.localeCompare(b.askedAt));
@@ -799,10 +838,6 @@ export async function listDesk(
       agentRunning.set(a.rawSessionId, snap.executing ?? a.containerStatus === 'running');
     }
     const checklist = mergeChecklists(lists);
-
-    const { allMessages } = collectAgentMessageBatches(row.agents, row.platformId, row.threadId);
-    const { lastHumanReplyAt, lastAgentReplyAt } = replyTimestamps(allMessages, row.agents);
-    const prs = extractPrs(allMessages);
 
     const running = row.agents.some((a) => agentRunning.get(a.rawSessionId) === true);
     const activityWatermark = maxTimestamp(row.lastActiveAt, lastAgentReplyAt, lastHumanReplyAt) ?? row.lastActiveAt;
@@ -845,6 +880,7 @@ export async function listDesk(
         channelName: row.channelName,
         title: row.title,
         dmWith: row.dmWith,
+        ownAccount: row.ownAccount,
         lane,
         laneReason,
         waitingSince,
@@ -902,12 +938,12 @@ export async function listDesk(
 
   return {
     threads: visible,
-    workgroups: pool.workgroups,
-    channels: pool.channels,
+    workgroups,
+    channels,
     agents: [...agentSet].sort((a, b) => a.localeCompare(b)),
     counts,
     hiddenCronCount,
-    ...(pool.textCutShort ? { textCutShort: true } : {}),
+    ...(textCutShort ? { textCutShort: true } : {}),
   };
 }
 
@@ -955,7 +991,7 @@ export async function setDeskTriage(
       untilAt = new Date(parsed).toISOString();
     }
   }
-  const thread = await threadToRead(threadKey, userId, new Map(), { includeNonVoice: true });
+  const thread = await threadToRead(threadKey, userId, new Map(), { includeNonVoice: true, freshVisibility: true });
   if (!thread) return 'not-found';
 
   const ids = await identitiesOf(userId);

@@ -1,3 +1,4 @@
+import { randomUUID } from 'crypto';
 import type { IncomingMessage, ServerResponse } from 'http';
 
 import { log } from '../../log.js';
@@ -68,6 +69,7 @@ const DESK_PAIRING_PATH_RE = /^\/v1\/desk\/pairings\/([^/]+)$/;
 const DESK_READ_COOKIE = '__Host-nc_desk_r';
 const DESK_SEND_COOKIE = '__Host-nc_desk_s';
 const DESK_COOKIE_MAX_AGE_SECS = 30 * 24 * 60 * 60;
+const DESK_COOKIE_RENEW_INTERVAL_SECS = 24 * 60 * 60;
 const DESK_MAX_PAIRINGS = 8;
 const DESK_TRIAGE_FIELDS = new Set(['state', 'untilAt', 'hours']);
 const UNPRINTABLE_RE = /[\p{Cc}\p{Cf}]/gu;
@@ -131,6 +133,55 @@ interface DeskReadCookieEntry {
 interface DeskSendCookieEntry {
   id: string;
   s: string;
+  e: number;
+}
+
+interface ParsedDeskSendCookie {
+  entries: DeskSendCookieEntry[];
+  dropped: boolean;
+}
+
+interface ParsedDeskReadCookie {
+  browserId: string | null;
+  version: number;
+  renewedAt: number | undefined;
+  entries: DeskReadCookieEntry[];
+}
+
+const MAX_TRACKED_BROWSER_VERSIONS = 4096;
+const pairingListVersions = new Map<string, number>();
+let pairingMutationSeq = 0;
+
+function recordPairingVersion(browserId: string, version: number): void {
+  if (pairingListVersions.size >= MAX_TRACKED_BROWSER_VERSIONS && !pairingListVersions.has(browserId)) {
+    const oldest = pairingListVersions.keys().next().value;
+    if (oldest !== undefined) pairingListVersions.delete(oldest);
+  }
+  pairingListVersions.set(browserId, version);
+}
+
+function nowEpochSecs(): number {
+  return Math.floor(Date.now() / 1000);
+}
+
+function isCookieVersionCurrent(cookie: ParsedDeskReadCookie): boolean {
+  if (!cookie.browserId || cookie.version < 1) return false;
+  const live = pairingListVersions.get(cookie.browserId);
+  return live === undefined || cookie.version >= live;
+}
+
+function parseReadEntryList(raw: unknown): DeskReadCookieEntry[] {
+  if (!Array.isArray(raw)) return [];
+  return raw
+    .filter(
+      (e): e is DeskReadCookieEntry =>
+        Boolean(e) &&
+        typeof e === 'object' &&
+        typeof (e as DeskReadCookieEntry).id === 'string' &&
+        typeof (e as DeskReadCookieEntry).k === 'string',
+    )
+    .map((e) => ({ id: e.id, k: e.k }))
+    .slice(0, DESK_MAX_PAIRINGS);
 }
 
 function readCookieValue(req: IncomingMessage, name: string): string | null {
@@ -144,49 +195,128 @@ function readCookieValue(req: IncomingMessage, name: string): string | null {
   return null;
 }
 
-function parseDeskReadCookie(req: IncomingMessage): DeskReadCookieEntry[] {
+function parseDeskReadCookie(req: IncomingMessage): ParsedDeskReadCookie {
   const raw = readCookieValue(req, DESK_READ_COOKIE);
-  if (!raw) return [];
+  if (!raw) return { browserId: null, version: 0, renewedAt: undefined, entries: [] };
   try {
     const parsed: unknown = JSON.parse(decodeURIComponent(raw));
-    if (!Array.isArray(parsed)) return [];
-    return parsed
-      .filter(
-        (e): e is DeskReadCookieEntry =>
-          Boolean(e) &&
-          typeof e === 'object' &&
-          typeof (e as DeskReadCookieEntry).id === 'string' &&
-          typeof (e as DeskReadCookieEntry).k === 'string',
-      )
-      .slice(0, DESK_MAX_PAIRINGS);
+    if (Array.isArray(parsed)) {
+      const legacyRenewed = parsed
+        .map((e) => (e && typeof e === 'object' ? (e as { r?: unknown }).r : undefined))
+        .find((r): r is number => typeof r === 'number' && Number.isFinite(r) && r > 0);
+      return {
+        browserId: null,
+        version: 0,
+        renewedAt: legacyRenewed !== undefined ? Math.floor(legacyRenewed) : undefined,
+        entries: parseReadEntryList(parsed),
+      };
+    }
+    if (parsed && typeof parsed === 'object') {
+      const obj = parsed as { b?: unknown; v?: unknown; r?: unknown; p?: unknown };
+      return {
+        browserId: typeof obj.b === 'string' && obj.b.length > 0 ? obj.b : null,
+        version: typeof obj.v === 'number' && Number.isInteger(obj.v) && obj.v >= 0 ? obj.v : 0,
+        renewedAt: typeof obj.r === 'number' && Number.isFinite(obj.r) && obj.r > 0 ? Math.floor(obj.r) : undefined,
+        entries: parseReadEntryList(obj.p),
+      };
+    }
+    return { browserId: null, version: 0, renewedAt: undefined, entries: [] };
   } catch {
-    return [];
+    return { browserId: null, version: 0, renewedAt: undefined, entries: [] };
   }
 }
 
-function parseDeskSendCookie(req: IncomingMessage): DeskSendCookieEntry[] {
+function parseDeskSendCookieState(req: IncomingMessage, nowSec = nowEpochSecs()): ParsedDeskSendCookie {
   const raw = readCookieValue(req, DESK_SEND_COOKIE);
-  if (!raw) return [];
+  if (!raw) return { entries: [], dropped: false };
   try {
     const parsed: unknown = JSON.parse(decodeURIComponent(raw));
-    if (!Array.isArray(parsed)) return [];
-    return parsed
-      .filter(
-        (e): e is DeskSendCookieEntry =>
-          Boolean(e) &&
-          typeof e === 'object' &&
-          typeof (e as DeskSendCookieEntry).id === 'string' &&
-          typeof (e as DeskSendCookieEntry).s === 'string',
-      )
-      .slice(0, DESK_MAX_PAIRINGS);
+    if (!Array.isArray(parsed)) return { entries: [], dropped: true };
+    const valid = parsed
+      .filter((e): e is DeskSendCookieEntry => {
+        if (!e || typeof e !== 'object') return false;
+        const row = e as { id?: unknown; s?: unknown; e?: unknown };
+        if (typeof row.id !== 'string' || typeof row.s !== 'string') return false;
+        return typeof row.e === 'number' && Number.isFinite(row.e) && row.e > nowSec;
+      })
+      .map((row) => ({ id: row.id, s: row.s, e: Math.floor(row.e) }));
+    const entries = valid.slice(0, DESK_MAX_PAIRINGS);
+    return { entries, dropped: entries.length !== parsed.length };
   } catch {
-    return [];
+    return { entries: [], dropped: true };
   }
 }
 
-function formatDeskCookie(name: string, entries: unknown[]): string {
-  const maxAge = entries.length > 0 ? DESK_COOKIE_MAX_AGE_SECS : 0;
-  return `${name}=${entries.length > 0 ? encodeURIComponent(JSON.stringify(entries)) : ''}; Path=/; HttpOnly; Secure; SameSite=Strict; Max-Age=${maxAge}`;
+function parseDeskSendCookie(req: IncomingMessage, nowSec = nowEpochSecs()): DeskSendCookieEntry[] {
+  return parseDeskSendCookieState(req, nowSec).entries;
+}
+
+function remainingCookieMaxAgeSecs(renewedAt: number | undefined, nowSec = nowEpochSecs()): number {
+  if (renewedAt === undefined) return 0;
+  return Math.max(0, Math.min(DESK_COOKIE_MAX_AGE_SECS, renewedAt + DESK_COOKIE_MAX_AGE_SECS - nowSec));
+}
+
+function formatPrunedDeskSendCookie(entries: DeskSendCookieEntry[], nowSec = nowEpochSecs()): string {
+  if (entries.length === 0) return formatDeskCookie(DESK_SEND_COOKIE, []);
+  const remaining = Math.min(
+    DESK_COOKIE_MAX_AGE_SECS,
+    Math.max(...entries.map((entry) => Math.max(0, entry.e - nowSec))),
+  );
+  return remaining > 0
+    ? formatDeskCookie(DESK_SEND_COOKIE, entries, undefined, remaining)
+    : formatDeskCookie(DESK_SEND_COOKIE, []);
+}
+
+function formatDeskCookie(
+  name: string,
+  entries: unknown[],
+  meta?: { browserId: string; version: number; renewedAt: number },
+  maxAgeOverride?: number,
+): string {
+  const maxAge = entries.length > 0 ? Math.max(0, Math.floor(maxAgeOverride ?? DESK_COOKIE_MAX_AGE_SECS)) : 0;
+  const payload =
+    entries.length > 0 ? (meta ? { b: meta.browserId, v: meta.version, r: meta.renewedAt, p: entries } : entries) : '';
+  return `${name}=${payload ? encodeURIComponent(JSON.stringify(payload)) : ''}; Path=/; HttpOnly; Secure; SameSite=Strict; Max-Age=${maxAge}`;
+}
+
+/**
+ * Slides a versioned `__Host-nc_desk_r` cookie by 30 days at most once per 24h ONLY on `GET /desk` document page
+ * loads, never on API polls. Legacy cookies without a browser id and version are never renewed (only a fresh pairing
+ * issues a versioned cookie), and Set-Cookie is skipped whenever a pairing mutation superseded this cookie's version.
+ */
+async function maybeRenewDeskCookieOnPageLoad(req: IncomingMessage, res: ServerResponse): Promise<void> {
+  const expected = `https://${appHost().toLowerCase()}`;
+  const origin = typeof req.headers.origin === 'string' ? req.headers.origin.trim().toLowerCase() : '';
+  if (origin && origin !== expected) return;
+  const fetchSite =
+    typeof req.headers['sec-fetch-site'] === 'string' ? req.headers['sec-fetch-site'].trim().toLowerCase() : '';
+  if (fetchSite === 'cross-site') return;
+
+  const cookie = parseDeskReadCookie(req);
+  if (cookie.entries.length === 0 || !cookie.browserId || cookie.version < 1) return;
+  const nowSec = nowEpochSecs();
+  if (cookie.renewedAt !== undefined && nowSec - cookie.renewedAt < DESK_COOKIE_RENEW_INTERVAL_SECS) return;
+  if (!isCookieVersionCurrent(cookie)) return;
+
+  const mutationSeqAtStart = pairingMutationSeq;
+  const validEntries: DeskReadCookieEntry[] = [];
+  for (const entry of cookie.entries) {
+    const device = await authenticate(req, 'read', entry.k);
+    if (device && device.id === entry.id) validEntries.push(entry);
+  }
+  if (validEntries.length === 0) return;
+  if (pairingMutationSeq !== mutationSeqAtStart || !isCookieVersionCurrent(cookie)) return;
+
+  const browserId = cookie.browserId;
+  recordPairingVersion(browserId, cookie.version);
+  appendSetCookie(
+    res,
+    formatDeskCookie(DESK_READ_COOKIE, validEntries, {
+      browserId,
+      version: cookie.version,
+      renewedAt: nowSec,
+    }),
+  );
 }
 
 function appendSetCookie(res: ServerResponse, cookie: string): void {
@@ -240,7 +370,7 @@ async function authenticateDesk(
     return device && device.id === chosen.id ? device : null;
   }
 
-  const entries = parseDeskReadCookie(req);
+  const entries = parseDeskReadCookie(req).entries;
   const chosen = wantedId ? entries.find((e) => e.id === wantedId) : entries.length === 1 ? entries[0] : undefined;
   if (!chosen) return null;
   const device = await authenticate(req, 'read', chosen.k);
@@ -357,7 +487,7 @@ async function replyTarget(
   deskScope = false,
 ): Promise<ReplyTarget | null> {
   return (
-    (await slackReplyTarget(thread, device, shown, recipient)) ??
+    (await slackReplyTarget(thread, device, shown, recipient, deskScope)) ??
     (await (shown
       ? shownDiscordReplyTarget(thread, device, deskScope ? 'desk' : undefined)
       : discordReplyTarget(thread, device, recipient, reads)))
@@ -428,8 +558,13 @@ async function reply(
       device,
       sendId,
       text,
-      () => threadToRead(threadKey, device.user_id, reads, { includeNonVoice, freshVisibility: includeNonVoice }),
-      (thread, sender, recipient) => replyTarget(thread, sender, false, recipient, reads),
+      () =>
+        threadToRead(threadKey, device.user_id, reads, {
+          includeNonVoice,
+          freshVisibility: includeNonVoice,
+          includeLinked: false,
+        }),
+      (thread, sender, recipient) => replyTarget(thread, sender, false, recipient, reads, includeNonVoice),
       () => !overLimit(recentSends, device.id, SEND_LIMITS),
       agentId,
       files,
@@ -481,11 +616,12 @@ async function deskSession(req: IncomingMessage, res: ServerResponse): Promise<v
     json(res, 403, { error: 'Missing required Desk request header.' });
     return;
   }
-  const readEntries = parseDeskReadCookie(req);
+  const cookie = parseDeskReadCookie(req);
+  const readEntries = cookie.entries;
   const sendEntries = parseDeskSendCookie(req);
-  const sendById = new Map(sendEntries.map((e) => [e.id, e.s]));
+  const mutationSeqAtStart = pairingMutationSeq;
+  const sendById = new Map(sendEntries.map((e) => [e.id, e]));
   const validRead: DeskReadCookieEntry[] = [];
-  const validSend: DeskSendCookieEntry[] = [];
   const pairings: Array<{
     id: string;
     label: string | null;
@@ -500,13 +636,12 @@ async function deskSession(req: IncomingMessage, res: ServerResponse): Promise<v
     const platform = user ? userPlatform(user.id) : null;
     if (!device || !user || !platform) continue;
     validRead.push(entry);
-    const rawSend = sendById.get(device.id);
+    const sendEntry = sendById.get(device.id);
     let canSend = false;
-    if (rawSend) {
-      const sendDev = await authenticate(req, 'send', rawSend);
+    if (sendEntry) {
+      const sendDev = await authenticate(req, 'send', sendEntry.s);
       if (sendDev && sendDev.id === device.id) {
         canSend = true;
-        validSend.push({ id: device.id, s: rawSend });
       }
     }
     pairings.push({
@@ -517,11 +652,26 @@ async function deskSession(req: IncomingMessage, res: ServerResponse): Promise<v
       canSend,
     });
   }
-  if (validRead.length !== readEntries.length) {
-    appendSetCookie(res, formatDeskCookie(DESK_READ_COOKIE, validRead));
-  }
-  if (validSend.length !== sendEntries.length) {
-    appendSetCookie(res, formatDeskCookie(DESK_SEND_COOKIE, validSend));
+  const noConcurrentMutation = pairingMutationSeq === mutationSeqAtStart;
+  const remaining = remainingCookieMaxAgeSecs(cookie.renewedAt);
+  if (validRead.length !== readEntries.length && noConcurrentMutation && isCookieVersionCurrent(cookie)) {
+    const browserId = cookie.browserId!;
+    const nextVersion = Math.max(cookie.version, pairingListVersions.get(browserId) ?? 0) + 1;
+    pairingMutationSeq += 1;
+    recordPairingVersion(browserId, nextVersion);
+    if (validRead.length > 0 && remaining > 0) {
+      appendSetCookie(
+        res,
+        formatDeskCookie(
+          DESK_READ_COOKIE,
+          validRead,
+          { browserId, version: nextVersion, renewedAt: cookie.renewedAt! },
+          remaining,
+        ),
+      );
+    } else {
+      appendSetCookie(res, formatDeskCookie(DESK_READ_COOKIE, []));
+    }
   }
   json(res, 200, { pairings });
 }
@@ -539,9 +689,14 @@ async function deskPair(req: IncomingMessage, res: ServerResponse): Promise<void
     return;
   }
   const cleanLabel = label?.replace(UNPRINTABLE_RE, ' ').trim().slice(0, MAX_LABEL_CHARS) || null;
-  const existing = parseDeskReadCookie(req);
-  if (existing.length >= DESK_MAX_PAIRINGS) {
-    json(res, 400, { error: `You can pair up to ${DESK_MAX_PAIRINGS} workspaces per browser.` });
+  const cookie = parseDeskReadCookie(req);
+  const validExisting: DeskReadCookieEntry[] = [];
+  for (const entry of cookie.entries) {
+    const device = await authenticate(req, 'read', entry.k);
+    if (device && device.id === entry.id) validExisting.push(entry);
+  }
+  if (validExisting.length >= DESK_MAX_PAIRINGS) {
+    json(res, 400, { error: `You can pair up to ${DESK_MAX_PAIRINGS} accounts per browser.` });
     return;
   }
   const paired = await redeemCode(code, cleanLabel);
@@ -549,8 +704,22 @@ async function deskPair(req: IncomingMessage, res: ServerResponse): Promise<void
     json(res, 410, { error: 'This pairing link no longer works. Ask your agent for a new one.' });
     return;
   }
-  const next = [...existing.filter((e) => e.id !== paired.deviceId), { id: paired.deviceId, k: paired.key }];
-  appendSetCookie(res, formatDeskCookie(DESK_READ_COOKIE, next));
+  const nowSec = nowEpochSecs();
+  const browserId = cookie.browserId ?? randomUUID();
+  const nextVersion = Math.max(cookie.version, pairingListVersions.get(browserId) ?? 0) + 1;
+  pairingMutationSeq += 1;
+  recordPairingVersion(browserId, nextVersion);
+  const next = [...validExisting.filter((e) => e.id !== paired.deviceId), { id: paired.deviceId, k: paired.key }];
+  appendSetCookie(
+    res,
+    formatDeskCookie(DESK_READ_COOKIE, next, { browserId, version: nextVersion, renewedAt: nowSec }),
+  );
+  const { entries: sendEntries, dropped: sendDropped } = parseDeskSendCookieState(req, nowSec);
+  const liveIds = new Set(next.map((e) => e.id));
+  const prunedSend = sendEntries.filter((e) => liveIds.has(e.id));
+  if (prunedSend.length !== sendEntries.length || sendDropped) {
+    appendSetCookie(res, formatPrunedDeskSendCookie(prunedSend, nowSec));
+  }
   json(res, 200, {
     id: paired.deviceId,
     label: cleanLabel,
@@ -638,8 +807,19 @@ async function deskClaim(req: IncomingMessage, res: ServerResponse, url: URL): P
       json(res, 410, { error: 'That link has already been used. Enable replies again for a new one.' });
       return;
     }
-    const existing = parseDeskSendCookie(req);
-    const next = [...existing.filter((e) => e.id !== device.id), { id: device.id, s: redeemed.sendKey }];
+    const nowSec = nowEpochSecs();
+    const existing = parseDeskSendCookie(req, nowSec);
+    const liveExisting: DeskSendCookieEntry[] = [];
+    for (const entry of existing) {
+      if (entry.id === device.id) continue;
+      const sendDev = await authenticate(req, 'send', entry.s);
+      if (sendDev && sendDev.id === entry.id) liveExisting.push(entry);
+    }
+    const next = [
+      ...liveExisting.slice(-(DESK_MAX_PAIRINGS - 1)),
+      { id: device.id, s: redeemed.sendKey, e: nowSec + DESK_COOKIE_MAX_AGE_SECS },
+    ];
+    pairingMutationSeq += 1;
     appendSetCookie(res, formatDeskCookie(DESK_SEND_COOKIE, next));
     json(res, 200, { id: device.id, canSend: true });
   } else if (typeof redeemed !== 'string') json(res, 503, { error: redeemed.failed, final: true });
@@ -657,10 +837,37 @@ async function deskRemovePairing(req: IncomingMessage, res: ServerResponse, devi
     return;
   }
   if (device) await deleteDevice(device.id);
-  const nextRead = parseDeskReadCookie(req).filter((e) => e.id !== deviceId);
+  const cookie = parseDeskReadCookie(req);
+  const browserId = cookie.browserId ?? randomUUID();
+  const nextVersion = Math.max(cookie.version, pairingListVersions.get(browserId) ?? 0) + 1;
+  pairingMutationSeq += 1;
+  recordPairingVersion(browserId, nextVersion);
+  const nextRead = cookie.entries.filter((e) => e.id !== deviceId);
   const nextSend = parseDeskSendCookie(req).filter((e) => e.id !== deviceId);
-  appendSetCookie(res, formatDeskCookie(DESK_READ_COOKIE, nextRead));
-  appendSetCookie(res, formatDeskCookie(DESK_SEND_COOKIE, nextSend));
+  const remaining = cookie.renewedAt !== undefined ? remainingCookieMaxAgeSecs(cookie.renewedAt) : undefined;
+  if (nextRead.length > 0 && remaining !== undefined && remaining > 0) {
+    appendSetCookie(
+      res,
+      formatDeskCookie(
+        DESK_READ_COOKIE,
+        nextRead,
+        { browserId, version: nextVersion, renewedAt: cookie.renewedAt! },
+        remaining,
+      ),
+    );
+  } else if (nextRead.length > 0 && remaining === undefined) {
+    appendSetCookie(
+      res,
+      formatDeskCookie(DESK_READ_COOKIE, nextRead, {
+        browserId,
+        version: nextVersion,
+        renewedAt: nowEpochSecs(),
+      }),
+    );
+  } else {
+    appendSetCookie(res, formatDeskCookie(DESK_READ_COOKIE, []));
+  }
+  appendSetCookie(res, formatPrunedDeskSendCookie(nextSend));
   json(res, 200, { ok: true });
 }
 
@@ -780,6 +987,7 @@ async function route(req: IncomingMessage, res: ServerResponse, url: URL): Promi
   const path = url.pathname;
   const page = method === 'GET' ? LINK_PAGES.get(path) : undefined;
   if (page) {
+    if (path === '/desk') await maybeRenewDeskCookieOnPageLoad(req, res);
     res.setHeader('content-security-policy', page.csp);
     send(res, 200, page.html, 'text/html');
     return;

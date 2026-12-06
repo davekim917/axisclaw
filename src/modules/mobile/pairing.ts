@@ -96,7 +96,7 @@ export async function pairFromThread(input: { sessionId: string; agentGroupId: s
   const until = new Date(expiresAt).toISOString();
   const sent = await deliverText(
     dmRoute(dm),
-    `📱 Open this on your phone to pair the Anderton app: https://${appHost()}/pair#${code}\nIt works once and expires at ${formatLocalTime(until, TIMEZONE)}. Anyone with this link signs in as you, so don't forward it.`,
+    `Open this link to sign in to Finish-Line Desk or pair the Anderton app: https://${appHost()}/pair#${code}\nIt works once and expires at ${formatLocalTime(until, TIMEZONE)}. Anyone with this link signs in as you, so don't forward it.`,
   ).then(
     () => true,
     () => false,
@@ -121,7 +121,7 @@ export async function sendReplyLink(userId: string, claim: string, expiresAt: nu
   const until = new Date(expiresAt).toISOString();
   const sent = await deliverText(
     dmRoute(dm),
-    `📱 Open this on the phone that asked, to let the Anderton app send replies as you: https://${appHost()}/replies#${claim}\nIt works once, only on that phone, and expires at ${formatLocalTime(until, TIMEZONE)}. If you didn't ask for it, ignore it.`,
+    `Open this link on the device that asked to enable replies: https://${appHost()}/replies#${claim}\nIt works once, only on that device, and expires at ${formatLocalTime(until, TIMEZONE)}. If you didn't ask for it, ignore it.`,
   ).then(
     () => true,
     () => false,
@@ -139,7 +139,7 @@ export async function redeemCode(code: string, label: string | null) {
   log.info('Mobile: device paired', { deviceId });
   void deliverText(
     dmRoute(spent.dm),
-    `📱 A phone${label ? ` (${label})` : ''} just paired with the Anderton app as you. If that wasn't you, tell any agent to revoke it.`,
+    `A device${label ? ` (${label})` : ''} just paired as you. If that wasn't you, tell any agent to revoke it.`,
   ).catch(() => log.warn('Mobile: pairing notice could not be sent', { deviceId }));
   return { key, deviceId, userName: user.display_name || 'Someone', platform };
 }
