@@ -1,4 +1,7 @@
 import { describe, expect, it, afterEach } from 'bun:test';
+import { Database } from 'bun:sqlite';
+
+import { _setCentralDbForTest } from './central-db.js';
 
 import { parseRawConfig } from './config.js';
 import { AgyProvider } from './providers/agy.js';
@@ -331,5 +334,30 @@ describe('parseRawConfig speed tier', () => {
     const config = parseRawConfig({ provider: 'claude', speed: 'fast', providerFallback: { provider: 'codex' } });
     expect(config.provider).toBe('codex');
     expect(config.speed).toBeUndefined();
+  });
+});
+
+describe('parseRawConfig and the operator deny list', () => {
+  afterEach(() => {
+    _setCentralDbForTest(null);
+    clearEnv();
+  });
+
+  it('drops a denied stored model so the next layer runs', () => {
+    clearEnv();
+    const central = new Database(':memory:');
+    central.exec('CREATE TABLE denied_models (provider TEXT, slug TEXT, reason TEXT);');
+    central.prepare('INSERT INTO denied_models VALUES (?, ?, ?)').run('codex', 'gpt-5.6-sol', null);
+    central.prepare('INSERT INTO denied_models VALUES (?, ?, ?)').run('claude', 'claude-opus-4-7', null);
+    _setCentralDbForTest(central);
+
+    const codex = parseRawConfig({ provider: 'codex', model: 'gpt-5.6-sol', defaultModel: 'gpt-5.5' });
+    expect(codex.providerConfig.model).toBe('gpt-5.5');
+    expect(codex.model).toBe('gpt-5.5');
+
+    central.prepare('INSERT INTO denied_models VALUES (?, ?, ?)').run('claude', 'claude-fable-5-1[1m]', null);
+    for (const model of ['claude-opus-4-7[1m]', 'claude-fable-5-1']) {
+      expect(parseRawConfig({ provider: 'claude', providerConfig: { model } }).providerConfig.model).toBeUndefined();
+    }
   });
 });

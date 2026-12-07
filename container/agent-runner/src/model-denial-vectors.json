@@ -1,0 +1,389 @@
+{
+  "//": "Shared by the host (src/db/denied-models.test.ts, src/cli/resources/denied-models.test.ts) and the runner (container/agent-runner/src/denied-models.test.ts). denied: stored rows; valid says whether the row names one concrete model, so the host projects it to the runner (invalid rows match nothing). aliases: the per-provider table the host hands the runner. cases: candidate -> canonical id and denial against all rows. migrate: what the boot migration rewrites each stored row to (null = cannot be pinned). remove: ncl denied-models remove against stored rows.",
+  "denied": [
+    {
+      "provider": "claude",
+      "slug": "claude-opus-4-7",
+      "valid": true
+    },
+    {
+      "provider": "claude",
+      "slug": "claude-haiku-4-5-20251001",
+      "valid": true
+    },
+    {
+      "provider": "claude",
+      "slug": "claude-sonnet-4-5",
+      "valid": true
+    },
+    {
+      "provider": "opencode",
+      "slug": "anthropic/claude-opus-4-7",
+      "valid": true
+    },
+    {
+      "provider": "codex",
+      "slug": "gpt-5.6-sol",
+      "valid": true
+    },
+    {
+      "provider": "codex",
+      "slug": "astra",
+      "valid": false
+    },
+    {
+      "provider": "opencode",
+      "slug": "constructor",
+      "valid": false
+    },
+    {
+      "provider": "opencode",
+      "slug": "savant",
+      "valid": false
+    },
+    {
+      "provider": "claude",
+      "slug": "opus46",
+      "valid": false
+    }
+  ],
+  "aliases": {
+    "claude": {
+      "opus47": "claude-opus-4-7",
+      "opus4-7": "claude-opus-4-7",
+      "opus46": "claude-opus-4-6",
+      "opus": "claude-opus-5-5"
+    },
+    "codex": {
+      "gpt5.6-sol": "gpt-5.6-sol",
+      "sol": "gpt-6.2-sol",
+      "astra": "gpt-6.2-astra"
+    },
+    "opencode": {
+      "savant": "subq/subq-savant-latest"
+    }
+  },
+  "cases": [
+    {
+      "provider": "claude",
+      "input": "opus47[1m]",
+      "canonical": "claude-opus-4-7",
+      "denied": true
+    },
+    {
+      "provider": "claude",
+      "input": "opus47",
+      "canonical": "claude-opus-4-7",
+      "denied": true
+    },
+    {
+      "provider": "claude",
+      "input": " OPUS4-7 ",
+      "canonical": "claude-opus-4-7",
+      "denied": true
+    },
+    {
+      "provider": "claude",
+      "input": "claude-opus-4-7",
+      "canonical": "claude-opus-4-7",
+      "denied": true
+    },
+    {
+      "provider": "claude",
+      "input": "Claude-Opus-4-7[1M]",
+      "canonical": "claude-opus-4-7",
+      "denied": true
+    },
+    {
+      "provider": "claude",
+      "input": "opus46",
+      "canonical": "claude-opus-4-6",
+      "denied": false
+    },
+    {
+      "provider": "claude",
+      "input": "opus46[1m]",
+      "canonical": "claude-opus-4-6",
+      "denied": false
+    },
+    {
+      "provider": "claude",
+      "input": "opus",
+      "canonical": "claude-opus-5-5",
+      "denied": false
+    },
+    {
+      "provider": "claude",
+      "input": "Opus[1m]",
+      "canonical": "claude-opus-5-5",
+      "denied": false
+    },
+    {
+      "provider": "claude",
+      "input": "claude-haiku-4-5",
+      "canonical": "claude-haiku-4-5",
+      "denied": true
+    },
+    {
+      "provider": "claude",
+      "input": "claude-haiku-4-5-20251001",
+      "canonical": "claude-haiku-4-5",
+      "denied": true
+    },
+    {
+      "provider": "claude",
+      "input": "claude-sonnet-4-5-20250929",
+      "canonical": "claude-sonnet-4-5",
+      "denied": true
+    },
+    {
+      "provider": "claude",
+      "input": "claude-opus-4-5-20251101",
+      "canonical": "claude-opus-4-5",
+      "denied": false
+    },
+    {
+      "provider": "claude",
+      "input": "constructor",
+      "canonical": "constructor",
+      "denied": false
+    },
+    {
+      "provider": "claude",
+      "input": "toString[1m]",
+      "canonical": "tostring",
+      "denied": false
+    },
+    {
+      "provider": "opencode",
+      "input": "anthropic/claude-opus-4-7",
+      "canonical": "anthropic/claude-opus-4-7",
+      "denied": true
+    },
+    {
+      "provider": "opencode",
+      "input": "Anthropic/Claude-Opus-4-7[1m]",
+      "canonical": "anthropic/claude-opus-4-7",
+      "denied": true
+    },
+    {
+      "provider": "opencode",
+      "input": "claude-opus-4-7",
+      "canonical": "claude-opus-4-7",
+      "denied": false
+    },
+    {
+      "provider": "opencode",
+      "input": "SAVANT",
+      "canonical": "subq/subq-savant-latest",
+      "denied": false
+    },
+    {
+      "provider": "opencode",
+      "input": "savant",
+      "canonical": "subq/subq-savant-latest",
+      "denied": false
+    },
+    {
+      "provider": "opencode",
+      "input": "opus",
+      "canonical": "opus",
+      "denied": false
+    },
+    {
+      "provider": "opencode",
+      "input": "opencode-go/kimi-k3",
+      "canonical": "opencode-go/kimi-k3",
+      "denied": false
+    },
+    {
+      "provider": "opencode",
+      "input": "constructor",
+      "canonical": "constructor",
+      "denied": false
+    },
+    {
+      "provider": "codex",
+      "input": "gpt5.6-sol",
+      "canonical": "gpt-5.6-sol",
+      "denied": true
+    },
+    {
+      "provider": "codex",
+      "input": "GPT-5.6-SOL",
+      "canonical": "gpt-5.6-sol",
+      "denied": true
+    },
+    {
+      "provider": "codex",
+      "input": "sol",
+      "canonical": "gpt-6.2-sol",
+      "denied": false
+    },
+    {
+      "provider": "codex",
+      "input": "astra",
+      "canonical": "gpt-6.2-astra",
+      "denied": false
+    },
+    {
+      "provider": "codex",
+      "input": "gpt-6.2-astra",
+      "canonical": "gpt-6.2-astra",
+      "denied": false
+    }
+  ],
+  "migrate": [
+    {
+      "provider": "claude",
+      "slug": "opus46",
+      "to": {
+        "provider": "claude",
+        "slug": "claude-opus-4-6"
+      }
+    },
+    {
+      "provider": "codex",
+      "slug": "astra",
+      "to": {
+        "provider": "codex",
+        "slug": "gpt-6.2-astra"
+      }
+    },
+    {
+      "provider": "opencode",
+      "slug": "savant",
+      "to": {
+        "provider": "opencode",
+        "slug": "subq/subq-savant-latest"
+      }
+    },
+    {
+      "provider": "CODEX",
+      "slug": "gpt5.5",
+      "to": {
+        "provider": "codex",
+        "slug": "gpt-5.5"
+      }
+    },
+    {
+      "provider": "claude",
+      "slug": "claude-opus-4-5-20251101",
+      "to": {
+        "provider": "claude",
+        "slug": "claude-opus-4-5"
+      }
+    },
+    {
+      "provider": "opencode",
+      "slug": "anthropic/claude-opus-4-7",
+      "to": {
+        "provider": "opencode",
+        "slug": "anthropic/claude-opus-4-7"
+      }
+    },
+    {
+      "provider": "opencode",
+      "slug": "constructor",
+      "to": null
+    },
+    {
+      "provider": "claude",
+      "slug": "default",
+      "to": null
+    },
+    {
+      "provider": "gemini",
+      "slug": "gemini-4-neon",
+      "to": null
+    }
+  ],
+  "remove": [
+    {
+      "stored": [
+        {
+          "provider": "claude",
+          "slug": "opus46"
+        },
+        {
+          "provider": "claude",
+          "slug": "claude-opus-4-6"
+        }
+      ],
+      "args": {
+        "provider": "CLAUDE",
+        "slug": "opus46"
+      },
+      "removed": {
+        "provider": "claude",
+        "slug": "opus46"
+      },
+      "remaining": [
+        {
+          "provider": "claude",
+          "slug": "claude-opus-4-6"
+        }
+      ]
+    },
+    {
+      "stored": [
+        {
+          "provider": "claude",
+          "slug": "claude-opus-4-5"
+        }
+      ],
+      "args": {
+        "provider": "claude",
+        "slug": "claude-opus-4-5-20251101"
+      },
+      "removed": {
+        "provider": "claude",
+        "slug": "claude-opus-4-5"
+      },
+      "remaining": []
+    },
+    {
+      "stored": [
+        {
+          "provider": "opencode",
+          "slug": "constructor"
+        }
+      ],
+      "args": {
+        "provider": "opencode",
+        "slug": "constructor"
+      },
+      "removed": {
+        "provider": "opencode",
+        "slug": "constructor"
+      },
+      "remaining": []
+    },
+    {
+      "stored": [
+        {
+          "provider": "CLAUDE",
+          "slug": "constructor"
+        },
+        {
+          "provider": "claude",
+          "slug": "constructor"
+        }
+      ],
+      "args": {
+        "provider": "CLAUDE",
+        "slug": "constructor"
+      },
+      "removed": {
+        "provider": "CLAUDE",
+        "slug": "constructor"
+      },
+      "remaining": [
+        {
+          "provider": "claude",
+          "slug": "constructor"
+        }
+      ]
+    }
+  ]
+}

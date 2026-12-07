@@ -46,7 +46,7 @@ export async function auditTaskPins(agentGroupId: string, targetProvider: string
       )) ?? [];
     for (const row of rows) {
       if (!row.pin.model && !row.pin.effort) continue;
-      const { error } = validateTaskPin(row.pin, targetProvider);
+      const { error } = await validateTaskPin(row.pin, targetProvider);
       if (!error) continue;
       stranded.push({
         sessionId: session.id,

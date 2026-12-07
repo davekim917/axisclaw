@@ -22,7 +22,9 @@
  * default) apply, exactly as it does for interactive chat.
  */
 import { describe, it, expect, beforeEach, afterEach } from 'bun:test';
+import { Database } from 'bun:sqlite';
 
+import { _setCentralDbForTest } from './central-db.js';
 import { getInboundDb } from './mailbox/sqlite/connection.js';
 import { closeSessionDb, initTestSessionDb } from './modules/mailbox/testing.js';
 import { getUndeliveredMessages } from './db/messages-out.js';
@@ -216,6 +218,27 @@ describe('scheduled-task model/effort resolution (claude)', () => {
 
     expect(provider.inputs[0].model).toBeUndefined();
     expect(provider.inputs[0].effort).toBeUndefined();
+  });
+});
+
+describe('a task pin on the operator deny list', () => {
+  afterEach(() => _setCentralDbForTest(null));
+
+  it('fires on the group default and posts why, when the pin was denied after it was stored', async () => {
+    const central = new Database(':memory:');
+    central.exec('CREATE TABLE denied_models (provider TEXT, slug TEXT, reason TEXT);');
+    central.prepare('INSERT INTO denied_models VALUES (?, ?, ?)').run('claude', 'claude-fable-5-1', 'retired');
+    _setCentralDbForTest(central);
+    insertTask('t-denied', { prompt: 'weekly build', flagIntent: { turnModel: 'claude-fable-5-1[1m]' } });
+    const provider = new RecordingProvider({}, () => '<message to="discord-test">done</message>');
+
+    await runUntilQueryCount(provider, 1);
+
+    expect(provider.inputs[0].model).toBeUndefined();
+    const texts = deliverableOut().map((m) => (JSON.parse(m.content) as { text?: string }).text ?? '');
+    expect(
+      texts.some((t) => t.includes('claude-fable-5-1[1m] is on the operator deny list for claude (retired)')),
+    ).toBe(true);
   });
 });
 

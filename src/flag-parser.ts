@@ -167,6 +167,21 @@ const CODEX_MODEL_ALIAS_MAP: Record<string, string> = {
 };
 
 /** Every word a `-m` value can be for some provider: family words and pinned aliases. Each provider's parser still decides. */
+/**
+ * Per provider, each alias or family word and the id that provider runs for it: Claude families and pinned aliases,
+ * Codex families and dot-free spellings, OpenCode registry aliases. Maps, so a prototype key such as `constructor` is
+ * never a word.
+ */
+const PROVIDER_MODEL_ALIASES: Readonly<Record<string, () => ReadonlyMap<string, string>>> = {
+  claude: () => new Map([...Object.entries(MODEL_ALIAS_MAP), ...Object.entries(FAMILY_DEFAULTS)]),
+  codex: () => new Map([...Object.entries(CODEX_MODEL_ALIAS_MAP), ...Object.entries(CODEX_FAMILY_DEFAULTS)]),
+  opencode: () => new Map(Object.entries(openCodeModelAliases())),
+};
+
+export function providerModelAliases(provider: string): ReadonlyMap<string, string> {
+  return Object.hasOwn(PROVIDER_MODEL_ALIASES, provider) ? PROVIDER_MODEL_ALIASES[provider]() : new Map();
+}
+
 export const MODEL_FLAG_WORDS: readonly string[] = Object.freeze([
   ...Object.keys(FAMILY_DEFAULTS),
   ...Object.keys(MODEL_ALIAS_MAP),
@@ -312,7 +327,20 @@ export interface FlagParseResult {
 const MENTION_PREFIX_RE = /^\s*(?:<@!?[^>]+>|@[\w.-]+)\s*/;
 const FLAG_TOKEN_RE = /^\s*(-(?:[mef]|uf)1?)\s+("([^"]*)"|'([^']*)'|(\S*))\s*/;
 
-export function parseMessageFlags(rawText: string, provider: string = 'claude'): FlagParseResult {
+export interface FlagParseOptions {
+  /** The operator deny list, checked before effort is validated against the model so a refused model takes nothing with it. */
+  denial?: (model: string) => { reason: string | null } | undefined;
+}
+
+function deniedModelError(rawValue: string, provider: string, reason: string | null): string {
+  return `model ${rawValue} is on the operator deny list for ${provider}${reason ? ` (${reason})` : ''}`;
+}
+
+export function parseMessageFlags(
+  rawText: string,
+  provider: string = 'claude',
+  options: FlagParseOptions = {},
+): FlagParseResult {
   const vocab = vocabFor(provider);
   let cursor = rawText.replace(MENTION_PREFIX_RE, '');
 
@@ -334,7 +362,9 @@ export function parseMessageFlags(rawText: string, provider: string = 'claude'):
           intent.clearStickyModel = true;
         } else {
           const resolved = vocab.resolveModel(rawValue);
-          if (vocab.isValidModel(resolved)) intent.stickyModel = resolved;
+          const denied = vocab.isValidModel(resolved) ? options.denial?.(resolved) : undefined;
+          if (denied) errors.push(deniedModelError(rawValue, provider, denied.reason));
+          else if (vocab.isValidModel(resolved)) intent.stickyModel = resolved;
           else errors.push(`unknown model: ${rawValue}${vocab.modelHint}`);
         }
         break;
@@ -344,7 +374,9 @@ export function parseMessageFlags(rawText: string, provider: string = 'claude'):
           errors.push(`-m1 requires a value (use -m '' to clear sticky)`);
         } else {
           const resolved = vocab.resolveModel(rawValue);
-          if (vocab.isValidModel(resolved)) intent.turnModel = resolved;
+          const denied = vocab.isValidModel(resolved) ? options.denial?.(resolved) : undefined;
+          if (denied) errors.push(deniedModelError(rawValue, provider, denied.reason));
+          else if (vocab.isValidModel(resolved)) intent.turnModel = resolved;
           else errors.push(`unknown model: ${rawValue}${vocab.modelHint}`);
         }
         break;

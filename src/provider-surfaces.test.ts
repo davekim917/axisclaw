@@ -169,6 +169,7 @@ async function providerContribution(
       hostEnv: { HOME: path.join(TEST_ROOT, 'home') },
       workgroupId: 'wg-test',
       workgroupExcludePlugins: [],
+      deniedModels: [],
     })) ?? {}
   );
 }
@@ -1477,6 +1478,7 @@ describe('buildMounts agent surfaces', async () => {
         hostEnv: { HOME: fakeHome, OPENAI_API_KEY: 'invented-api-key' } as NodeJS.ProcessEnv,
         workgroupId: ag.folder,
         workgroupExcludePlugins: [],
+        deniedModels: [],
       });
       expect(contribution.env).toMatchObject({ OPENAI_API_KEY: 'invented-api-key' });
       const mounts = await buildMounts(ag, sess, containerConfig(), 'codex', contribution, ag.folder);

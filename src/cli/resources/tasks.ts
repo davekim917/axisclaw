@@ -1306,7 +1306,7 @@ async function repinTasks(args: Record<string, unknown>, ctx: CallerContext) {
       model: candidate.next.model ?? candidate.current.model,
       effort: candidate.next.effort ?? candidate.current.effort,
     };
-    const { flagIntent, error } = validateTaskPin(merged, provider);
+    const { flagIntent, error } = await validateTaskPin(merged, provider);
     if (error) {
       rejected.push({ session_id: candidate.session.id, series_id: candidate.seriesId, reason: error });
       continue;

@@ -17,6 +17,7 @@
  */
 
 import type { McpServerConfig } from '../container-config.js';
+import type { DeniedModel } from '../db/denied-models.js';
 
 export interface VolumeMount {
   hostPath: string;
@@ -55,6 +56,8 @@ export interface ProviderContainerContext {
   selectedSkills: string[];
   /** `process.env` at spawn time — pull passthrough values from here. */
   hostEnv: NodeJS.ProcessEnv;
+  /** The spawn's one deny-list snapshot; a contribution that picks a model screens it against these rows. */
+  deniedModels: readonly DeniedModel[];
   /** The spawn's workgroup key, the one the plugin mount checks plugin scopes against. */
   workgroupId: string;
   /** The group's workgroup plugin opt-outs; a consumer of `excludePlugins` unions them with the group's own. */

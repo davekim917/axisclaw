@@ -1,9 +1,11 @@
 import { describe, it, expect, beforeEach, afterEach, spyOn, test } from 'bun:test';
+import { Database } from 'bun:sqlite';
 import * as fs from 'fs';
 import os from 'os';
 import path from 'path';
 
 import { evaluateAdmission, registerAdmissionGate } from './admission-gate.js';
+import { _setCentralDbForTest } from './central-db.js';
 import { _resetConfig, _setConfigForTest, loadConfig } from './config.js';
 import { clearStaleProcessingAcks, setContainerToolInFlight } from './db/container-state.js';
 import { setContinuation } from './db/session-state.js';
@@ -7058,4 +7060,22 @@ describe('a human message pushed into a running turn detaches long foreground to
     expect(minAges).toEqual([15_000]);
     expect(pushed.find((m) => m.includes('quick side question'))).not.toContain('detached so this message');
   }, 15_000);
+});
+
+describe('a stored sticky on the operator deny list', () => {
+  afterEach(() => _setCentralDbForTest(null));
+
+  it('is ignored for the turn and reported as a denial, across the context-window suffix', () => {
+    const central = new Database(':memory:');
+    central.exec('CREATE TABLE denied_models (provider TEXT, slug TEXT, reason TEXT);');
+    central.prepare('INSERT INTO denied_models VALUES (?, ?, ?)').run('claude', 'claude-opus-5', 'retired');
+    _setCentralDbForTest(central);
+    setStickyModel('claude-opus-5[1m]');
+
+    const batch = applyFlagBatch([], extractRouting([]), 'claude');
+
+    expect(batch.model).toBeUndefined();
+    expect(batch.ignoredModel).toBe('claude-opus-5[1m]');
+    expect(batch.ignoredModelDenial).toEqual({ slug: 'claude-opus-5', reason: 'retired' });
+  });
 });

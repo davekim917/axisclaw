@@ -10,6 +10,9 @@ import path from 'path';
 
 import { readContainerConfig } from '../container-config.js';
 import { getContainerConfig } from '../db/container-configs.js';
+import { findDenial, type DeniedModel } from '../db/denied-models.js';
+import { DEFAULT_OPENCODE_MODEL } from './default-models.js';
+import { logSpawnModelDenial } from '../spawn-model-denials.js';
 import { isOpenCodeModelSlug, vocabFor } from '../flag-parser.js';
 import {
   assertRealDirectory,
@@ -41,7 +44,6 @@ import { registerProviderContainerConfig, type VolumeMount } from './provider-co
 // The ONLY place the fleet default lives; no DB row shadows it. DeepSeek models on Go are China-hosted: the OpenCode
 // workspace must have opted in, or every request errors while `opencode models` still lists the slug. The provider
 // is derived from the model prefix at runtime; the constant only guards a malformed override.
-const DEFAULT_OPENCODE_MODEL = 'opencode-go/deepseek-v4.1-flash';
 const DEFAULT_OPENCODE_PROVIDER = 'opencode-go';
 const DEFAULT_OPENCODE_EFFORT = 'high';
 
@@ -307,6 +309,24 @@ const OPENCODE_GATEWAY_API_KEY = 'placeholder';
  */
 const OPENCODE_STAGED_GITIGNORE_CONTENT = 'node_modules\npackage.json\nbun.lock\n.gitignore\n';
 
+/**
+ * This function, not container-runner's spawn screen, owns the group model OpenCode boots: it reads the DB row rather
+ * than container.json. A denied model falls back to the default, which the spawn screen checks in turn.
+ */
+function withoutDeniedOpenCodeModel(model: string, agentGroupId: string, deniedModels: readonly DeniedModel[]): string {
+  if (model === DEFAULT_OPENCODE_MODEL) return model;
+  const denied = findDenial(deniedModels, 'opencode', model);
+  if (!denied) return model;
+  logSpawnModelDenial(
+    { agentGroupId, provider: 'opencode' },
+    'container_configs model',
+    model,
+    denied,
+    `dropped; ${DEFAULT_OPENCODE_MODEL} runs`,
+  );
+  return DEFAULT_OPENCODE_MODEL;
+}
+
 function stagedOpenCodeConfig(): string {
   return (
     JSON.stringify(
@@ -465,7 +485,11 @@ registerProviderContainerConfig('opencode', async (ctx) => {
   const storedModel = dbProvider === null || isOpenCodeDbRow ? dbConfig?.model?.trim() : undefined;
   const rawModel = storedModel ? resolveOpenCodeModelAlias(storedModel) : undefined;
   const hasValidOpenCodeModel = Boolean(rawModel && isOpenCodeModelSlug(rawModel));
-  const model = hasValidOpenCodeModel ? rawModel! : DEFAULT_OPENCODE_MODEL;
+  const model = withoutDeniedOpenCodeModel(
+    hasValidOpenCodeModel ? rawModel! : DEFAULT_OPENCODE_MODEL,
+    ctx.agentGroupId,
+    ctx.deniedModels,
+  );
   const slash = model.indexOf('/');
   const modelProvider = slash > 0 ? model.slice(0, slash) : DEFAULT_OPENCODE_PROVIDER;
 

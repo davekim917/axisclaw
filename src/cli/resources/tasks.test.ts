@@ -48,6 +48,7 @@ import { resolveGroupProvider } from '../../container-config.js';
 import { CODEX_FAMILY_DEFAULTS, DEFAULT_SONNET_MODEL } from '../../flag-parser.js';
 import { auditTaskPins, formatStrandedPins, formatLateStrandedPins } from '../../modules/scheduling/pin-audit.js';
 import { validateTaskPin } from '../../modules/scheduling/task-flags.js';
+import { addDeniedModel } from '../../db/denied-models.js';
 import { createSession, findSessionByAgentGroup, getSessionsByAgentGroup, taskThreadId } from '../../db/sessions.js';
 import { countDueMessages } from '../../modules/mailbox/ops/sweep.js';
 import { initSessionFolder } from '../../session-manager.js';
@@ -2685,25 +2686,25 @@ describe('provider vocabularies do not nest', () => {
     ['opencode', 'ultra', false],
     ['opencode', 'high', true],
   ];
-  it.each(cases)('effort %s on %s valid=%s', (provider, effort, valid) => {
-    expect(validateTaskPin({ effort }, provider).error === undefined).toBe(valid);
+  it.each(cases)('effort %s on %s valid=%s', async (provider, effort, valid) => {
+    expect((await validateTaskPin({ effort }, provider)).error === undefined).toBe(valid);
   });
 
-  it('pin validity is NARROWER than chat validity: ultracode is claude chat, never a pin', () => {
+  it('pin validity is NARROWER than chat validity: ultracode is claude chat, never a pin', async () => {
     // `-e ultracode` is accepted in chat on a claude group. As a PIN it is
     // refused on every provider, because the parser splits it into
     // `turnEffort: 'xhigh'` plus a separate flag and only the effort is stored
     // — so accepting it would persist something other than what was asked for.
     for (const provider of ['claude', 'codex', 'opencode']) {
-      expect(validateTaskPin({ effort: 'ultracode' }, provider).error).toBeDefined();
+      expect((await validateTaskPin({ effort: 'ultracode' }, provider)).error).toBeDefined();
     }
-    expect(validateTaskPin({ effort: 'xhigh' }, 'claude').error).toBeUndefined();
+    expect((await validateTaskPin({ effort: 'xhigh' }, 'claude')).error).toBeUndefined();
   });
 
-  it('a codex model id is not a claude model id, and vice versa', () => {
-    expect(validateTaskPin({ model: 'gpt-6-astra' }, 'claude').error).toContain('unknown model');
-    expect(validateTaskPin({ model: 'claude-sonnet-5' }, 'codex').error).toContain('unknown model');
-    expect(validateTaskPin({ model: 'claude-sonnet-5' }, 'opencode').error).toContain('unknown model');
+  it('a codex model id is not a claude model id, and vice versa', async () => {
+    expect((await validateTaskPin({ model: 'gpt-6-astra' }, 'claude')).error).toContain('unknown model');
+    expect((await validateTaskPin({ model: 'claude-sonnet-5' }, 'codex')).error).toContain('unknown model');
+    expect((await validateTaskPin({ model: 'claude-sonnet-5' }, 'opencode')).error).toContain('unknown model');
   });
 });
 
@@ -2986,7 +2987,7 @@ describe('groups config update --provider refuses on stranded task pins', () => 
     expect((await configUpdate({ id: 'ag-same', provider: 'codex' })).ok).toBe(true);
   });
 
-  it('KNOWN GAP, deliberate: a retired model id passes the vocabulary check', () => {
+  it('KNOWN GAP, deliberate: a retired model id passes the vocabulary check', async () => {
     // `VALID_MODEL_RE` is a SHAPE check, so any well-formed claude-opus-<n>-<n>
     // validates. A pin written today to a retired id is legal at creation and
     // unrunnable at fire time — the same class as a wrong-provider pin, reached
@@ -2997,8 +2998,15 @@ describe('groups config update --provider refuses on stranded task pins', () => 
     // Scheduled-task failure escalation covers the fire-time symptom; `ncl
     // tasks repin` is the remediation when a model actually retires. This test
     // exists so the gap stays a recorded decision, not a rediscovery.
-    expect(validateTaskPin({ model: 'claude-opus-4-7' }, 'claude').error).toBeUndefined();
-    expect(validateTaskPin({ model: 'claude-opus-9-3' }, 'claude').error).toBeUndefined();
+    expect((await validateTaskPin({ model: 'claude-opus-4-7' }, 'claude')).error).toBeUndefined();
+    expect((await validateTaskPin({ model: 'claude-opus-9-3' }, 'claude')).error).toBeUndefined();
+  });
+
+  it('refuses a pin on the operator deny list, by id or by an alias that resolves to it', async () => {
+    await addDeniedModel('claude', 'claude-opus-4-7', 'retired');
+    for (const model of ['claude-opus-4-7', 'opus47']) {
+      expect((await validateTaskPin({ model }, 'claude')).error).toContain('is on the operator deny list for claude');
+    }
   });
 });
 
@@ -3507,10 +3515,10 @@ describe('ncl tasks repin', () => {
     // effort" on screen. A pin has no such reader — it fires unattended for
     // weeks — so "accepted, minus a piece you asked for" is indistinguishable
     // from "accepted" at every later read.
-    expect(validateTaskPin({ model: 'claude-haiku-4-5', effort: 'xhigh' }, 'claude').error).toContain(
+    expect((await validateTaskPin({ model: 'claude-haiku-4-5', effort: 'xhigh' }, 'claude')).error).toContain(
       'dropped by validation',
     );
-    expect(validateTaskPin({ model: 'sonnet', effort: 'xhigh' }, 'claude').error).toBeUndefined();
+    expect((await validateTaskPin({ model: 'sonnet', effort: 'xhigh' }, 'claude')).error).toBeUndefined();
 
     // And repin must not store the raw request when validation returned
     // something else — that is the round-1 defect reappearing in the fallback.
@@ -3553,8 +3561,8 @@ describe('ncl tasks repin', () => {
     // The parser represents `ultracode` as turnEffort:'xhigh' PLUS a separate
     // turnUltracode flag; the stored pin carries only the effort. Accepting it
     // would report success and persist `xhigh`, losing what was asked for.
-    expect(validateTaskPin({ effort: 'ultracode' }, 'claude').error).toContain('cannot be a task pin');
-    expect(validateTaskPin({ effort: 'xhigh' }, 'claude').error).toBeUndefined();
+    expect((await validateTaskPin({ effort: 'ultracode' }, 'claude')).error).toContain('cannot be a task pin');
+    expect((await validateTaskPin({ effort: 'xhigh' }, 'claude')).error).toBeUndefined();
 
     const t = await makePinnedTask('ag-1', 'uc', { effort: 'high' });
     const r = await repin({ group: 'ag-1', from_effort: 'high', to_effort: 'ultracode' });

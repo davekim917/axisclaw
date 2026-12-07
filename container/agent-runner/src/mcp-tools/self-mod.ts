@@ -14,6 +14,7 @@
  * approval card and reports a rejection to the agent as a message.
  */
 import { getCentralDb } from '../central-db.js';
+import { deniedModelFor } from '../denied-models.js';
 import { writeMessageOut } from '../db/messages-out.js';
 import { getStickyEffort, getStickyModel, setStickyModel, setStickyEffort } from '../modules/mailbox/index.js';
 import { getConfig } from '../config.js';
@@ -23,7 +24,6 @@ import {
   agentChangeModelEffortsForProvider,
   isOpenCodeModelAlias,
   modelBelongsToProvider,
-  resolveFamilyModel,
   resolveOpenCodeModelAlias,
   sessionPinVocabulary,
   supportedEffortsForModel,
@@ -316,24 +316,11 @@ export const changeModel: McpToolDefinition = {
       );
     }
 
-    // Deny-list match on the slug as typed, lowercased, and resolved: a family word runs its concrete id.
-    const central = getCentralDb();
-    if (central) {
-      try {
-        const lookup = central.prepare('SELECT reason FROM denied_models WHERE provider = ? AND slug = ?');
-        let denied: { reason?: string } | undefined;
-        for (const candidate of new Set([slug, slug.toLowerCase(), resolveFamilyModel(slug)])) {
-          denied = lookup.get(provider, candidate) as { reason?: string } | undefined;
-          if (denied) break;
-        }
-        if (denied) {
-          return err(
-            `"${slug}" is on the operator deny list${denied.reason ? ` (${denied.reason})` : ''} — cannot switch to it.`,
-          );
-        }
-      } catch {
-        // denied_models absent on an older session projection — skip the check.
-      }
+    const denied = deniedModelFor(provider, slug);
+    if (denied) {
+      return err(
+        `"${slug}" is on the operator deny list${denied.reason ? ` (${denied.reason})` : ''} — cannot switch to it.`,
+      );
     }
 
     // Same as the user's `-m`/`-e`: a session-sticky model applied from the NEXT turn, no restart.

@@ -8,6 +8,8 @@ import {
 import { hasDeclaredChannelDefaults } from '../../channels/channel-registry.js';
 import { getAgentGroup, getAgentGroupByFolder } from '../../db/agent-groups.js';
 import { centralTransaction } from '../../db/central-lease.js';
+import { resolveGroupProvider } from '../../container-config.js';
+import { assertModelNotDenied } from '../../db/denied-models.js';
 import { getDb } from '../../db/connection.js';
 import {
   assertWiringAllowed,
@@ -189,7 +191,7 @@ registerResource({
       name: 'default_model',
       type: 'string',
       description:
-        'Default model for this channel\'s sessions (ignored under session_mode=agent-shared: that one session has no messaging_group_id, and the spawn path reads channel defaults only `if (session.messaging_group_id)`). Stored verbatim and NOT validated here: a family alias (`opus`/`sonnet`/`haiku`/`fable`, or Codex `sol`/`luna`/`astra`/`terra`) is resolved when it is used and follows the install default across bumps; a full id stays on that version. An in-chat `-m` does NOT write this column: it sets a sticky on that one session only. Set at `ncl wirings create`; after that only this command and the agent\'s admin-only set_channel_model tool change it. NULL inherits the group/install default; `--default-model ""` clears it.',
+        "Default model for this channel's sessions (ignored under session_mode=agent-shared: that one session has no messaging_group_id, and the spawn path reads channel defaults only `if (session.messaging_group_id)`). Stored verbatim, checked only against the operator deny list (`ncl denied-models`) for the group's provider: a family alias (`opus`/`sonnet`/`haiku`/`fable`, or Codex `sol`/`luna`/`astra`/`terra`) is resolved when it is used and follows the install default across bumps; a full id stays on that version. An in-chat `-m` does NOT write this column: it sets a sticky on that one session only. Set at `ncl wirings create`; after that only this command and the agent's admin-only set_channel_model tool change it. NULL inherits the group/install default; `--default-model \"\"` clears it.",
       updatable: true,
       nullable: true,
     },
@@ -224,6 +226,9 @@ registerResource({
     if (updates.threads !== undefined) updates.threads = normalizeThreads(updates.threads);
     // genericUpdate has already turned `""` into null.
     validateInstructionsProfile(updates.instructions_profile);
+    if (typeof updates.default_model === 'string') {
+      await assertModelNotDenied(await resolveGroupProvider(String(current.agent_group_id)), updates.default_model);
+    }
     if (updates.engage_senders !== undefined) updates.engage_senders = normalizeEngageSenders(updates.engage_senders);
 
     const merged: EngageValues = { ...current, ...updates };
@@ -307,6 +312,9 @@ registerResource({
           if (args[name] !== undefined && args[name] !== '') values[name] = args[name];
         }
         validateInstructionsProfile(values.instructions_profile);
+        if (typeof values.default_model === 'string') {
+          await assertModelNotDenied(await resolveGroupProvider(agId), values.default_model);
+        }
 
         // Pass-2 parity: context-aware defaults + cross-column validation.
         const mg = await requireMessagingGroup(values.messaging_group_id);

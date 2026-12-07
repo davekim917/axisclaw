@@ -7,6 +7,7 @@
  */
 import fs from 'fs';
 
+import { deniedModelFor } from './denied-models.js';
 import { providerContract } from './providers/contract.js';
 import { modelBelongsToProvider, sessionEffortsForProvider } from './providers/model-vocabulary.js';
 import type { McpServerConfig } from './providers/types.js';
@@ -78,10 +79,19 @@ export function parseRawConfig(raw: Record<string, unknown>): RunnerConfig {
   // The provider-difference check covers hosts deployed before the explicit marker.
   const onFallback = envFallbackApplied || provider !== fileProvider;
   const activeFallback = onFallback && declaredFallback?.provider === provider ? declaredFallback : undefined;
+  // A model stored before its deny entry was added is dropped so the next layer runs; the host logs the same drop.
+  const permitted = (model: unknown): string | undefined => {
+    if (typeof model !== 'string' || !model) return undefined;
+    const denied = deniedModelFor(provider, model);
+    if (!denied) return model;
+    console.error(`[config] model ${model} is on the operator deny list for ${provider} (${denied.slug}) — ignored`);
+    return undefined;
+  };
   const configuredProviderConfig = (raw.providerConfig as Record<string, unknown>) ?? {};
   const providerConfig = onFallback ? {} : { ...configuredProviderConfig };
-  const rawModel = typeof raw.model === 'string' && raw.model ? raw.model : undefined;
-  const rawDefaultModel = typeof raw.defaultModel === 'string' && raw.defaultModel ? raw.defaultModel : undefined;
+  if (typeof providerConfig.model === 'string' && !permitted(providerConfig.model)) delete providerConfig.model;
+  const rawModel = permitted(raw.model);
+  const rawDefaultModel = permitted(raw.defaultModel);
   const rawEffort = typeof raw.effort === 'string' && raw.effort ? raw.effort : undefined;
   const rawDefaultEffort = typeof raw.defaultEffort === 'string' && raw.defaultEffort ? raw.defaultEffort : undefined;
   const configuredModel = rawModel ?? rawDefaultModel;
@@ -91,7 +101,7 @@ export function parseRawConfig(raw: Record<string, unknown>): RunnerConfig {
   const configuredProviderModel = typeof providerConfig.model === 'string' ? providerConfig.model : undefined;
   const configuredProviderEffort =
     typeof providerConfig[effortKey] === 'string' ? (providerConfig[effortKey] as string) : undefined;
-  const activeChannelModel = channelDefaults ? env?.[channelDefaults.modelEnv] : undefined;
+  const activeChannelModel = channelDefaults ? permitted(env?.[channelDefaults.modelEnv]) : undefined;
   const activeChannelEffort = channelDefaults ? env?.[channelDefaults.effortEnv] : undefined;
   let resolvedChannelModel: string | undefined;
   let resolvedChannelEffort: string | undefined;
@@ -128,8 +138,8 @@ export function parseRawConfig(raw: Record<string, unknown>): RunnerConfig {
     providerConfig,
     model:
       (channelDefaults ? resolvedChannelModel : undefined) ||
-      envModel ||
-      activeFallback?.model ||
+      permitted(envModel) ||
+      permitted(activeFallback?.model) ||
       (onFallback || channelDefaults ? undefined : configuredProviderModel || configuredModel) ||
       undefined,
     effort:

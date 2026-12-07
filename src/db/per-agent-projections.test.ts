@@ -16,6 +16,7 @@ import {
 } from './per-agent-projections.js';
 import { ARCHIVE_MUTATION_MARKS_SQL } from '../message-archive.js';
 import { migration025 } from './migrations/025-agent-group-capabilities.js';
+import { migration039 } from './migrations/039-denied-models.js';
 import { migration026 } from './migrations/026-tasks-and-dispatch-routing.js';
 
 const tmpFiles: string[] = [];
@@ -540,6 +541,38 @@ describe('buildArchiveProjection — the file is replaced whole', () => {
     } finally {
       fs.rmSync(dir, { recursive: true, force: true });
     }
+  });
+});
+
+describe('buildCentralProjection — the spawn deny-list snapshot', () => {
+  it('projects the rows the spawn decided models from, not a denial added after the snapshot', () => {
+    const src = makeSrcFileWithWorkgroups('deny-snapshot-src');
+    const row = (slug: string) => ({ provider: 'claude', slug, reason: null, created_at: '2026-01-01T00:00:00.000Z' });
+    withDb(src, (db) => {
+      migration039.up(db);
+      const insert = db.prepare('INSERT INTO denied_models (provider, slug, reason, created_at) VALUES (?, ?, ?, ?)');
+      for (const r of [row('claude-in-snapshot'), row('claude-added-mid-spawn')]) {
+        insert.run(r.provider, r.slug, r.reason, r.created_at);
+      }
+    });
+    const projected = (dst: string) => {
+      const db = new Database(dst, { readonly: true });
+      try {
+        return (db.prepare('SELECT slug FROM denied_models ORDER BY slug').all() as Array<{ slug: string }>).map(
+          (r) => r.slug,
+        );
+      } finally {
+        db.close();
+      }
+    };
+
+    const withSnapshot = tmpPath('deny-snapshot-dst');
+    buildCentralProjection(src, withSnapshot, 'ag-a', { deniedModels: [row('claude-in-snapshot')] });
+    const live = tmpPath('deny-live-dst');
+    buildCentralProjection(src, live, 'ag-a');
+
+    expect(projected(withSnapshot)).toEqual(['claude-in-snapshot']);
+    expect(projected(live)).toEqual(['claude-added-mid-spawn', 'claude-in-snapshot']);
   });
 });
 

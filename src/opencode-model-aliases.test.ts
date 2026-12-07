@@ -1,5 +1,6 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, onTestFinished } from 'vitest';
 
+import { closeDb, initMigratedTestDb } from './db/index.js';
 import { MODEL_FLAG_WORDS, parseMessageFlags, resolveEffectiveModel } from './flag-parser.js';
 import { validateTaskPin } from './modules/scheduling/task-flags.js';
 import { aliasesFromRegistry, openCodeModelAliases } from './opencode-model-aliases.js';
@@ -55,8 +56,10 @@ describe('OpenCode registry model aliases on the host', () => {
     }
   });
 
-  it('takes an alias as a task --model pin for an OpenCode group only', () => {
-    expect(validateTaskPin({ model: 'savant' }, 'opencode')).toEqual({ flagIntent: { turnModel: 'savant' } });
-    expect(validateTaskPin({ model: 'savant' }, 'claude').error).toContain('unknown model: savant');
+  it('takes an alias as a task --model pin for an OpenCode group only', async () => {
+    await initMigratedTestDb();
+    onTestFinished(() => closeDb());
+    expect(await validateTaskPin({ model: 'savant' }, 'opencode')).toEqual({ flagIntent: { turnModel: 'savant' } });
+    expect((await validateTaskPin({ model: 'savant' }, 'claude')).error).toContain('unknown model: savant');
   });
 });

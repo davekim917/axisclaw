@@ -80,6 +80,7 @@ import {
   type TurnTrigger,
 } from './modules/mailbox/index.js';
 import { clearBatchAnchors, getBatchAnchor, setCurrentBatchAnchors } from './current-batch.js';
+import { deniedModelFor, type ModelDenial } from './denied-models.js';
 import { modelBelongsToProvider } from './providers/model-vocabulary.js';
 import { formatLocalTime, TIMEZONE } from './timezone.js';
 import { formatCredentialRotationNotice } from './credential-rotation-notice.js';
@@ -893,6 +894,7 @@ export async function runPollLoop(config: PollLoopConfig): Promise<void> {
         config.providerFallbackActive === true,
         routing,
         flagBatch.ignoredModelWasExplicit === true,
+        flagBatch.ignoredModelDenial,
       );
     const effectiveModel = flagBatch.model;
     const effectiveEffort = flagBatch.effort;
@@ -2028,6 +2030,7 @@ export async function processQuery(
             options.providerFallbackActive === true,
             extractRouting(keep),
             fb.ignoredModelWasExplicit === true,
+            fb.ignoredModelDenial,
           );
           // The stream can end during this await; rows claimed against a dead
           // query sit until stale detection.
@@ -3450,6 +3453,8 @@ export function applyFlagBatch(
    * primary back; a leftover sticky would ask on every turn.
    */
   ignoredModelWasExplicit?: boolean;
+  /** Set when the pin was ignored for the operator deny list rather than for naming another provider's model. */
+  ignoredModelDenial?: ModelDenial;
 } {
   const intents: Array<{ intent: FlagIntent; typed: boolean }> = [];
   for (const m of messages) {
@@ -3485,8 +3490,11 @@ export function applyFlagBatch(
   // Pins are validated against the PRIMARY provider and stickies persist, so
   // under a fallback a pin can name the other provider's model. Ignore it for
   // this provider only; the sticky stays, and `ignoredModel` says so once.
-  const model =
-    requestedModel !== undefined && !modelBelongsToProvider(requestedModel, providerName) ? undefined : requestedModel;
+  const foreignModel = requestedModel !== undefined && !modelBelongsToProvider(requestedModel, providerName);
+  // A sticky or pin stored before its deny entry was added: write paths refuse new ones.
+  const denial =
+    requestedModel !== undefined && !foreignModel ? deniedModelFor(providerName, requestedModel) : undefined;
+  const model = foreignModel || denial ? undefined : requestedModel;
   const ignoredModel = model === requestedModel ? undefined : requestedModel;
   // Explicit only when this batch carried a `-m`; the stored sticky is not a fresh request.
   const ignoredModelWasExplicit =
@@ -3508,6 +3516,7 @@ export function applyFlagBatch(
     speedTier,
     ...(oneTurnSpeed ? { oneTurnSpeed } : {}),
     ...(ignoredModel !== undefined ? { ignoredModel, ignoredModelWasExplicit } : {}),
+    ...(denial ? { ignoredModelDenial: denial } : {}),
   };
 }
 
@@ -3584,7 +3593,17 @@ export async function noteIgnoredModel(
   fallbackActive: boolean,
   routing: RoutingContext,
   explicit = false,
+  denial?: ModelDenial,
 ): Promise<void> {
+  if (denial) {
+    await postIgnoredModelNotice(
+      `⚙️ model pin ${model} is on the operator deny list for ${providerName}` +
+        `${denial.reason ? ` (${denial.reason})` : ''} — ignored; this turn runs the group's default model. ` +
+        `Set another model with -m <model>, or clear the pin with -m ''.`,
+      routing,
+    );
+    return;
+  }
   // A `-m` typed NOW while on a fallback asks for the primary back (the router
   // validated it against the primary). Gated on `explicit`: a sticky stored
   // before the outage would ask every turn and hold the group in a re-probe loop.
@@ -3596,6 +3615,10 @@ export async function noteIgnoredModel(
       : fallbackActive
         ? `it applies again when the primary provider is back.`
         : `set a ${providerName} model with -m <model>, or clear the pin with -m.`);
+  await postIgnoredModelNotice(text, routing);
+}
+
+async function postIgnoredModelNotice(text: string, routing: RoutingContext): Promise<void> {
   log(text);
   if (!shouldPostInfraWarning(text)) return;
   await writeMessageOut({
@@ -3658,12 +3681,15 @@ function effectiveTurnSettings(
   oneTurnSpeed?: boolean;
   ignoredModel?: string;
   ignoredModelWasExplicit?: boolean;
+  ignoredModelDenial?: ModelDenial;
 } {
   const flagBatch = applyFlagBatch(messages, routing, providerName, { ignoreTaskFlagIntents });
   const task = taskWakeIntent(messages, ignoreTaskFlagIntents);
   if (!task.isPureTaskWake) return flagBatch;
+  const denial = task.turnModel !== undefined ? deniedModelFor(providerName, task.turnModel) : undefined;
   return {
-    model: task.turnModel,
+    model: denial ? undefined : task.turnModel,
+    ...(denial ? { ignoredModel: task.turnModel, ignoredModelDenial: denial } : {}),
     effort: task.turnEffort,
     // Task pins cannot express ultracode (`validateTaskPin` refuses it), so a
     // sticky one is pure inheritance.

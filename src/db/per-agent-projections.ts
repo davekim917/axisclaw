@@ -15,6 +15,7 @@ import Database from 'better-sqlite3';
 import { DATA_DIR } from '../config.js';
 import { removeUntrustedPathEntry } from '../fs-safety.js';
 import { log } from '../log.js';
+import type { DeniedModel } from './denied-models.js';
 
 /**
  * Archive projection schema. Rows for workgroup siblings are deduplicated on (messaging_group_id, thread_id, role,
@@ -744,7 +745,12 @@ function projectionBytes(filePath: string): number {
  * (separately); backlog_items, ship_log, tasks (via parent_agent_group_id) and agent_group_capabilities are
  * agent-scoped.
  */
-export function buildCentralProjection(srcPath: string, dstPath: string, agentGroupId: string): void {
+export function buildCentralProjection(
+  srcPath: string,
+  dstPath: string,
+  agentGroupId: string,
+  options: { deniedModels?: readonly DeniedModel[] } = {},
+): void {
   if (!fs.existsSync(srcPath)) {
     writeEmptyCentral(dstPath);
     return;
@@ -802,10 +808,14 @@ export function buildCentralProjection(srcPath: string, dstPath: string, agentGr
           if (cols.length === 0) continue;
           const colList = cols.map((c) => c.name).join(', ');
           const placeholders = cols.map(() => '?').join(', ');
+          // A spawn's deny-list snapshot replaces the live rows: the host already decided models from it.
+          const snapshot = table === 'denied_models' ? options.deniedModels : undefined;
           const rows = (
-            filterCol === '*'
-              ? src.prepare(`SELECT ${colList} FROM ${table}`).all()
-              : src.prepare(`SELECT ${colList} FROM ${table} WHERE ${filterCol} = ?`).all(agentGroupId)
+            snapshot
+              ? snapshot.map((row) => ({ ...row }))
+              : filterCol === '*'
+                ? src.prepare(`SELECT ${colList} FROM ${table}`).all()
+                : src.prepare(`SELECT ${colList} FROM ${table} WHERE ${filterCol} = ?`).all(agentGroupId)
           ) as Array<Record<string, unknown>>;
           const insertStmt = dst.prepare(`INSERT INTO ${table} (${colList}) VALUES (${placeholders})`);
           for (const row of rows) {

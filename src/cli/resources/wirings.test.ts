@@ -40,6 +40,7 @@ import { registerChannelAdapter } from '../../channels/channel-registry.js';
 import { validateEngageAgainstChannel } from '../../channels/channel-defaults.js';
 import { closeDb, createAgentGroup, createMessagingGroup, initMigratedTestDb } from '../../db/index.js';
 import { getRawDb } from '../../db/connection.js';
+import { addDeniedModel } from '../../db/denied-models.js';
 import {
   createMessagingGroupAgent,
   ensureAgentDestinationForWiring,
@@ -360,6 +361,17 @@ describe('wirings — per-channel tone/model/effort overrides', () => {
   // identical to one that never had it. Assertions read the persisted row,
   // since create() returns the assembled values, not a DB read.
   const stored = async (id: unknown) => (await getMessagingGroupAgent(id as string))!;
+
+  it('refuses a default_model on the operator deny list, on create and on update', async () => {
+    await addDeniedModel('claude', 'claude-opus-4-7', 'retired');
+    await expect(
+      create({ messaging_group_id: 'mg-group', agent_group_id: 'ag-1', default_model: 'opus47' }),
+    ).rejects.toThrow('is denied for provider "claude"');
+
+    const row = await create({ messaging_group_id: 'mg-group', agent_group_id: 'ag-1' });
+    await expect(update({ id: row.id, default_model: 'claude-opus-4-7' })).rejects.toThrow('is denied');
+    expect((await stored(row.id)).default_model).toBeNull();
+  });
 
   it('omitted overrides stay NULL so the group default is inherited', async () => {
     const row = await create({ messaging_group_id: 'mg-group', agent_group_id: 'ag-1' });

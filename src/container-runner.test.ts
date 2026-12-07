@@ -192,6 +192,8 @@ import { allowSubprocess } from './test-hermeticity.js';
 import type { MemoryAdmissionResult } from './memory-admission.js';
 import type { Session } from './types.js';
 import { openCodeModelAliases } from './opencode-model-aliases.js';
+import { denyAliasTable } from './db/denied-models.js';
+import { knownModelProviders } from './providers/default-models.js';
 
 // The public export seeds no fleet MCP servers; src/fleet-mcp-default-servers.test.ts keeps the seed non-empty here.
 const itSeeded = it.skipIf(Object.keys(DEFAULT_FLEET_MCP_SERVERS).length === 0);
@@ -2619,7 +2621,7 @@ describe('canonicalGitControlMounts commondir sentinel (#669)', () => {
 describe('model alias maps at spawn', () => {
   it('carries the Codex family map and the OpenCode registry aliases verbatim', () => {
     const args = modelAliasEnv();
-    expect(args.filter((_, i) => i % 2 === 0)).toEqual(['-e', '-e']);
+    expect(args.filter((_, i) => i % 2 === 0)).toEqual(['-e', '-e', '-e']);
     const pairs = Object.fromEntries(
       args
         .filter((_, i) => i % 2 === 1)
@@ -2628,6 +2630,7 @@ describe('model alias maps at spawn', () => {
     expect(JSON.parse(pairs.NANOCLAW_CODEX_MODEL_ALIASES)).toEqual(CODEX_FAMILY_DEFAULTS);
     expect(JSON.parse(pairs.NANOCLAW_OPENCODE_MODEL_ALIASES)).toEqual(openCodeModelAliases());
     expect(Object.keys(JSON.parse(pairs.NANOCLAW_OPENCODE_MODEL_ALIASES)).sort()).toEqual(['ergo', 'savant']);
+    expect(JSON.parse(pairs.NANOCLAW_MODEL_DENY_ALIASES)).toEqual(denyAliasTable(knownModelProviders()));
   });
 
   it('is emitted by both spawn branches', () => {

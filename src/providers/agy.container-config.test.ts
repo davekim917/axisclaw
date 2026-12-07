@@ -48,6 +48,7 @@ function ctx(
     hostEnv: { HOME: TEST_ROOT } as NodeJS.ProcessEnv,
     workgroupId,
     workgroupExcludePlugins,
+    deniedModels: [],
   };
 }
 

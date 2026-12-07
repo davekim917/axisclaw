@@ -14,11 +14,20 @@
  * Schema comes from migration 039 itself rather than a restated CREATE TABLE,
  * so the fixture cannot drift from the live one.
  */
+import fs from 'fs';
+import path from 'path';
+
+import BetterSqlite3 from 'better-sqlite3';
 import type Database from 'better-sqlite3';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 
 import {
   addDeniedModel,
+  canonicalDenialFor,
+  canonicalModelId,
+  denyAliasTable,
+  findDenial,
+  isValidDenial,
   getDenialFor,
   getDeniedModel,
   isDeniedModel,
@@ -28,6 +37,8 @@ import {
 import { CODEX_FAMILY_DEFAULTS, DEFAULT_FABLE_MODEL } from '../flag-parser.js';
 import { closeDb, getDb, initTestDb } from './index.js';
 import { migration039 } from './migrations/039-denied-models.js';
+import { migration108 } from './migrations/108-canonicalize-denied-models.js';
+import { knownModelProviders } from '../providers/default-models.js';
 
 /** Migration 039's `up` only ever calls `exec`, so a recorder captures its exact DDL. */
 function migration039Ddl(): string {
@@ -51,6 +62,22 @@ describe('the denied-models blocklist on the async driver', () => {
     expect(row!.created_at).toMatch(/^\d{4}-\d{2}-\d{2}T.*Z$/);
   });
 
+  it('matches across the context-window suffix, so an alias resolving to the [1m] id hits a bare entry', async () => {
+    await addDeniedModel('claude', 'claude-opus-4-7', null);
+
+    expect((await getDenialFor('claude', 'opus47'))?.slug).toBe('claude-opus-4-7');
+    expect((await getDenialFor('claude', 'claude-opus-4-7[1m]'))?.slug).toBe('claude-opus-4-7');
+    expect(await getDenialFor('claude', 'claude-opus-4-6[1m]')).toBeUndefined();
+  });
+
+  it('matches a spelling the provider vocabulary normalizes onto a denied id, padded or not', async () => {
+    await addDeniedModel('codex', 'gpt-5.6-sol', null);
+    await addDeniedModel('opencode', 'subq/subq-savant-latest', null);
+
+    expect((await getDenialFor('codex', 'gpt5.6-sol'))?.slug).toBe('gpt-5.6-sol');
+    expect((await getDenialFor('opencode', ' savant '))?.slug).toBe('subq/subq-savant-latest');
+  });
+
   it('accepts a null reason and still denies', async () => {
     await addDeniedModel('claude', 'some-model', null);
 
@@ -66,10 +93,11 @@ describe('the denied-models blocklist on the async driver', () => {
     expect(await getDenialFor('claude', 'fable')).toMatchObject({ reason: 'no fable' });
     expect(await getDenialFor('codex', CODEX_FAMILY_DEFAULTS.sol)).toMatchObject({ reason: 'no sol' });
     expect(await getDenialFor('codex', 'luna')).toBeUndefined();
-    // A literal denial of the family word itself still holds.
+    // A stored family word names no concrete model: it matches nothing, even typed as stored (the boot migration
+    // pins such a row to its concrete id).
     await addDeniedModel('codex', 'astra', 'no astra word');
-    expect(await getDenialFor('codex', 'astra')).toMatchObject({ reason: 'no astra word' });
-    expect(await getDenialFor('codex', 'ASTRA')).toMatchObject({ reason: 'no astra word' });
+    expect(await getDenialFor('codex', 'astra')).toBeUndefined();
+    expect(await getDenialFor('codex', 'ASTRA')).toBeUndefined();
     expect(await getDenialFor('codex', 'SOL')).toMatchObject({ reason: 'no sol' });
   });
 
@@ -115,5 +143,67 @@ describe('the denied-models blocklist on the async driver', () => {
     expect((await listDeniedModels('opencode')).map((r) => r.slug)).toEqual(['b-model']);
     // Idempotent: removing an absent pair is a no-op, not a throw.
     await expect(removeDeniedModel('opencode', 'a-model')).resolves.toBeUndefined();
+  });
+});
+
+interface DenialVectors {
+  denied: Array<{ provider: string; slug: string; valid: boolean }>;
+  aliases: Record<string, Record<string, string>>;
+  cases: Array<{ provider: string; input: string; canonical: string; denied: boolean }>;
+  migrate: Array<{ provider: string; slug: string; to: { provider: string; slug: string } | null }>;
+}
+
+const vectors = JSON.parse(
+  fs.readFileSync(
+    path.resolve(import.meta.dirname, '../../container/agent-runner/src/model-denial-vectors.json'),
+    'utf8',
+  ),
+) as DenialVectors;
+const vectorRows = vectors.denied.map(({ provider, slug }) => ({
+  provider,
+  slug,
+  reason: null,
+  created_at: '2026-01-01T00:00:00.000Z',
+}));
+
+describe('model-denial vectors shared with the runner', () => {
+  it.each(vectors.cases)('$provider $input is denied: $denied', ({ provider, input, denied }) => {
+    expect(findDenial(vectorRows, provider, input) !== undefined).toBe(denied);
+  });
+
+  it.each(vectors.cases)('$provider $input canonicalizes to $canonical', ({ provider, input, canonical }) => {
+    expect(canonicalModelId(provider, input)).toBe(canonical);
+  });
+
+  it.each(vectors.denied)('stored $provider $slug names one concrete model: $valid', ({ provider, slug, valid }) => {
+    expect(isValidDenial({ provider, slug })).toBe(valid);
+  });
+
+  it('the boot migration pins each stored row to its concrete id, and leaves the rest matching nothing', () => {
+    const db = new BetterSqlite3(':memory:');
+    db.exec(migration039Ddl());
+    const insert = db.prepare('INSERT INTO denied_models (provider, slug, reason, created_at) VALUES (?, ?, ?, ?)');
+    for (const row of vectors.migrate) insert.run(row.provider, row.slug, null, '2026-01-01T00:00:00.000Z');
+
+    migration108.up(db);
+
+    const stored = (
+      db.prepare('SELECT provider, slug FROM denied_models').all() as Array<{ provider: string; slug: string }>
+    )
+      .map((row) => `${row.provider}/${row.slug}`)
+      .sort();
+    const expected = vectors.migrate.map((row) =>
+      row.to ? `${row.to.provider}/${row.to.slug}` : `${row.provider}/${row.slug}`,
+    );
+    expect(stored).toEqual([...new Set(expected)].sort());
+    for (const row of vectors.migrate) expect(canonicalDenialFor(row)).toEqual(row.to);
+    db.close();
+  });
+
+  it('hands the runner the alias entries the vectors assume', () => {
+    const table = denyAliasTable(knownModelProviders());
+    for (const [provider, words] of Object.entries(vectors.aliases)) {
+      for (const [word, canonical] of Object.entries(words)) expect(table[provider]?.[word]).toBe(canonical);
+    }
   });
 });

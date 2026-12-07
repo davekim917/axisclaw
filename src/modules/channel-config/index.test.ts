@@ -11,6 +11,7 @@ const fixture = vi.hoisted(() => ({
     | { kind: 'one'; userId: string }
     | { kind: 'unclear'; reason: 'nobody' | 'several' },
   approvals: [] as string[],
+  denied: new Map<string, { provider: string; slug: string; reason: string | null; created_at: string }>(),
   approvalHandlers: new Map<
     string,
     (ctx: { payload: Record<string, unknown>; session: Session; userId: string }) => Promise<void>
@@ -34,6 +35,14 @@ vi.mock('../../db/agent-groups.js', () => ({
 vi.mock('../../db/container-configs.js', async (importOriginal) => ({
   ...(await importOriginal<typeof import('../../db/container-configs.js')>()),
   getContainerConfig: async () => ({ provider: fixture.provider }),
+}));
+vi.mock('../../container-config.js', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('../../container-config.js')>()),
+  resolveGroupProvider: async () => fixture.provider,
+}));
+vi.mock('../../db/denied-models.js', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('../../db/denied-models.js')>()),
+  getDenialFor: async (provider: string, model: string) => fixture.denied.get(`${provider}:${model}`),
 }));
 vi.mock('../../db/messaging-groups.js', () => ({
   getMessagingGroupAgentByPair: async () => ({ id: 'wiring-1' }),
@@ -76,6 +85,7 @@ function run(action: string, content: Record<string, unknown>): Promise<void> {
 beforeEach(() => {
   fixture.provider = 'claude';
   fixture.updates.length = 0;
+  fixture.denied.clear();
   fixture.notices.length = 0;
   fixture.requester = { kind: 'one', userId: 'slack:U0OWNER' };
   fixture.approvals.length = 0;
@@ -102,6 +112,57 @@ describe('set_channel_model / set_channel_effort', () => {
     fixture.provider = provider;
     await run('set_channel_model', { model });
     expect(fixture.updates).toEqual([{ id: 'wiring-1', patch: { default_model: model } }]);
+  });
+
+  it('refuses a model on the operator deny list before asking anyone to approve it', async () => {
+    fixture.provider = 'opencode';
+    fixture.denied.set('opencode:opencode-go/blocked-model', {
+      provider: 'opencode',
+      slug: 'opencode-go/blocked-model',
+      reason: 'wrong subscription',
+      created_at: '2026-01-01T00:00:00.000Z',
+    });
+    fixture.requester = { kind: 'unclear', reason: 'several' };
+    const approvalsBefore = fixture.approvals.length;
+
+    await run('set_channel_model', { model: 'opencode-go/blocked-model' });
+
+    expect(fixture.updates).toEqual([]);
+    expect(fixture.approvals.length).toBe(approvalsBefore);
+    expect(fixture.notices.join('\n')).toContain('is denied for provider "opencode"');
+  });
+
+  it('declines the approval when the model was denied while the card was pending', async () => {
+    fixture.provider = 'opencode';
+    const content = { model: 'opencode-go/blocked-model' };
+    fixture.denied.set('opencode:opencode-go/blocked-model', {
+      provider: 'opencode',
+      slug: 'opencode-go/blocked-model',
+      reason: null,
+      created_at: '2026-01-01T00:00:00.000Z',
+    });
+
+    const result = await fixture.approvalHandlers.get('set_channel_model')!({
+      payload: content,
+      session,
+      userId: 'slack:U0OWNER',
+    });
+
+    expect(result).toMatchObject({ declined: expect.stringContaining('is denied for provider "opencode"') });
+    expect(fixture.updates).toEqual([]);
+  });
+
+  it('declines a pending effort approval that the group provider now refuses', async () => {
+    fixture.provider = 'claude';
+
+    const result = await fixture.approvalHandlers.get('set_channel_effort')!({
+      payload: { effort: 'ultra' },
+      session,
+      userId: 'slack:U0OWNER',
+    });
+
+    expect(result).toMatchObject({ declined: expect.stringContaining('set_channel_effort failed') });
+    expect(fixture.updates).toEqual([]);
   });
 
   it.each([

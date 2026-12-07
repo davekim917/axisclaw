@@ -58,7 +58,7 @@ import {
   resolveProviderName,
 } from '../../db/container-configs.js';
 import { PROVIDER_SPEED_TIERS } from '../../container-config.js';
-import { getDenialFor } from '../../db/denied-models.js';
+import { assertModelNotDenied } from '../../db/denied-models.js';
 import { auditTaskPins, formatStrandedPins, formatLateStrandedPins } from '../../modules/scheduling/pin-audit.js';
 import { assertValidGroupFolder, groupFolderExistsOnDisk } from '../../group-folder.js';
 import { log } from '../../log.js';
@@ -750,15 +750,7 @@ registerResource({
           if (!vocab.isValidModel(vocab.resolveModel(updates.model))) {
             throw new Error(`unknown model: ${updates.model}${vocab.modelHint}`);
           }
-          const denied = await getDenialFor(effectiveProvider, updates.model);
-          if (denied) {
-            throw new Error(
-              `Model "${updates.model}" is denied for provider "${effectiveProvider}"` +
-                (denied.slug !== updates.model ? ` (matches denied "${denied.slug}").` : '.') +
-                (denied.reason ? ` Reason: ${denied.reason}` : '') +
-                `\n\nOperator can remove via: ncl denied-models remove --provider ${effectiveProvider} --slug ${denied.slug}`,
-            );
-          }
+          await assertModelNotDenied(effectiveProvider, updates.model);
         }
 
         // Provider-switch pin audit. Pins are validated at create time and never at fire time, so a bare `--provider`

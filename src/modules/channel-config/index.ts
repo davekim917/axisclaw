@@ -10,7 +10,8 @@ import { withCentralSync } from '../../db/central-lease.js';
 import { registerDeliveryAction } from '../../delivery.js';
 import { unguarded } from '../../guard/index.js';
 import { getAgentGroup } from '../../db/agent-groups.js';
-import { getContainerConfig, resolveProviderName } from '../../db/container-configs.js';
+import { resolveGroupProvider } from '../../container-config.js';
+import { formatDenial, getDenialFor } from '../../db/denied-models.js';
 import {
   getMessagingGroupAgentByPair,
   getMessagingGroupByPlatform,
@@ -20,7 +21,7 @@ import { parseMessageFlags } from '../../flag-parser.js';
 import { log } from '../../log.js';
 import { withExistingMailboxSession } from '../../session-manager.js';
 import type { Session } from '../../types.js';
-import { notifyAgent, registerApprovalHandler } from '../approvals/primitive.js';
+import { notifyAgent, registerApprovalHandler, type ApprovalDeclined } from '../approvals/primitive.js';
 import { requesterOrApproval } from '../permissions/unclear-requester.js';
 import { isAdminOfAgentGroup, isGlobalAdmin, isOwner } from '../permissions/db/user-roles.js';
 
@@ -88,13 +89,31 @@ async function handleSetChannelModel(
   content: Record<string, unknown>,
   session: Session,
   approvedBy?: string,
-): Promise<void> {
+): Promise<void | ApprovalDeclined> {
   const args = content as ChannelConfigArgs;
   const channelName = typeof args.channel === 'string' ? args.channel : undefined;
   const model = args.model === null ? null : typeof args.model === 'string' ? args.model : undefined;
   if (model === undefined) {
     await notifyAgent(session, 'set_channel_model failed: `model` must be a string (to pin) or null (to clear).');
     return;
+  }
+
+  // Validated before the approval card, so no admin is asked to approve a value that would be refused.
+  const provider = await resolveGroupProvider(session.agent_group_id);
+  const parsedModel: ParsedChannelValue = model === null ? { value: null } : parseChannelModel(model.trim(), provider);
+  if (parsedModel.error || (model !== null && !parsedModel.value)) {
+    const text = `set_channel_model failed: ${parsedModel.error ?? 'invalid model'}.`;
+    await notifyAgent(session, text);
+    return { declined: text };
+  }
+  const normalizedModel = parsedModel.value ?? null;
+  if (normalizedModel !== null) {
+    const denied = await getDenialFor(provider, normalizedModel);
+    if (denied) {
+      const text = `set_channel_model failed: ${formatDenial(provider, normalizedModel, denied)}`;
+      await notifyAgent(session, text);
+      return { declined: text };
+    }
   }
 
   const callerId =
@@ -129,17 +148,6 @@ async function handleSetChannelModel(
     return;
   }
 
-  const provider = resolveProviderName(
-    session.agent_provider,
-    (await getContainerConfig(agent.id))?.provider ?? agent.agent_provider,
-  );
-  const parsedModel: ParsedChannelValue = model === null ? { value: null } : parseChannelModel(model.trim(), provider);
-  if (parsedModel.error || (model !== null && !parsedModel.value)) {
-    await notifyAgent(session, `set_channel_model failed: ${parsedModel.error ?? 'invalid model'}.`);
-    return;
-  }
-  const normalizedModel = parsedModel.value ?? null;
-
   await updateMessagingGroupAgent(wiring.id, { default_model: normalizedModel });
   log.info('Channel default_model updated', {
     wiringId: wiring.id,
@@ -168,7 +176,7 @@ async function handleSetChannelEffort(
   content: Record<string, unknown>,
   session: Session,
   approvedBy?: string,
-): Promise<void> {
+): Promise<void | ApprovalDeclined> {
   const args = content as ChannelConfigArgs;
   const channelName = typeof args.channel === 'string' ? args.channel : undefined;
   const effort = args.effort === null ? null : typeof args.effort === 'string' ? args.effort : undefined;
@@ -176,6 +184,16 @@ async function handleSetChannelEffort(
     await notifyAgent(session, 'set_channel_effort failed: `effort` must be a provider-supported level or null.');
     return;
   }
+
+  // Validated before the approval card, like set_channel_model; a replay that now refuses declines the approval.
+  const provider = await resolveGroupProvider(session.agent_group_id);
+  const parsedEffort: ParsedChannelValue = effort === null ? { value: null } : parseChannelEffort(effort, provider);
+  if (parsedEffort.error || (effort !== null && !parsedEffort.value)) {
+    const text = `set_channel_effort failed: ${parsedEffort.error ?? 'invalid effort'}.`;
+    await notifyAgent(session, text);
+    return { declined: text };
+  }
+  const normalizedEffort = parsedEffort.value ?? null;
 
   const callerId =
     approvedBy ??
@@ -209,17 +227,6 @@ async function handleSetChannelEffort(
     return;
   }
 
-  const provider = resolveProviderName(
-    session.agent_provider,
-    (await getContainerConfig(agent.id))?.provider ?? agent.agent_provider,
-  );
-  const parsedEffort: ParsedChannelValue = effort === null ? { value: null } : parseChannelEffort(effort, provider);
-  if (parsedEffort.error || (effort !== null && !parsedEffort.value)) {
-    await notifyAgent(session, `set_channel_effort failed: ${parsedEffort.error ?? 'invalid effort'}.`);
-    return;
-  }
-  const normalizedEffort = parsedEffort.value ?? null;
-
   await updateMessagingGroupAgent(wiring.id, { default_effort: normalizedEffort });
   log.info('Channel default_effort updated', {
     wiringId: wiring.id,
@@ -243,12 +250,16 @@ const CHANNEL_CONFIG_ACTION = unguarded(
 );
 registerDeliveryAction(
   'set_channel_model',
-  (content, session) => handleSetChannelModel(content, session),
+  async (content, session) => {
+    await handleSetChannelModel(content, session);
+  },
   CHANNEL_CONFIG_ACTION,
 );
 registerDeliveryAction(
   'set_channel_effort',
-  (content, session) => handleSetChannelEffort(content, session),
+  async (content, session) => {
+    await handleSetChannelEffort(content, session);
+  },
   CHANNEL_CONFIG_ACTION,
 );
 registerApprovalHandler('set_channel_model', ({ payload, session, userId }) =>

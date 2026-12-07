@@ -1,10 +1,16 @@
-import { resolveEffectiveModel } from '../flag-parser.js';
+import { parseMessageFlags, providerModelAliases, vocabFor, type FlagParseResult } from '../flag-parser.js';
+import { knownModelProviders } from '../providers/default-models.js';
 import { getDb } from './connection.js';
+
+const CONTEXT_WINDOW_SUFFIX = /\[\d+m\]$/i;
+const stripContextWindow = (model: string): string => model.replace(CONTEXT_WINDOW_SUFFIX, '');
+const CLAUDE_SNAPSHOT_DATE = /-20\d{6}$/;
 
 /**
  * Operator blocklist of (provider, slug) pairs, filtering the live model set the container reports: a denied model is
- * never offered, and `change_model` / `ncl groups config update --model` reject it with the recorded reason. Single
- * statements only, so none needs `centralTransaction`.
+ * never offered, every write path that stores or applies a model (`change_model`, `ncl groups config update --model`,
+ * chat `-m`/`-m1`, task pins, channel defaults) rejects it with the recorded reason, and spawn drops a stored one.
+ * Single statements only, so none needs `centralTransaction`.
  */
 export interface DeniedModel {
   provider: string;
@@ -25,16 +31,101 @@ export function getDeniedModel(provider: string, slug: string): Promise<DeniedMo
 }
 
 /**
- * Matches the model as typed, lowercased (family names resolve case-insensitively), and as resolved, so a family name
- * is refused when its current target is denied. Checked at write only: a later bump that moves a family onto a denied
- * id is not caught.
+ * A model id spelled one way: trimmed, without a context-window suffix, lowercased, and without the date of a dated
+ * Claude snapshot (`claude-opus-4-5-20251101` is the snapshot `claude-opus-4-5` names). Stored rows are compared in this
+ * form and never alias-resolved.
  */
+function spelledId(model: string): string {
+  const id = stripContextWindow(model.trim()).toLowerCase();
+  return id.includes('claude-') ? id.replace(CLAUDE_SNAPSHOT_DATE, '') : id;
+}
+
+/**
+ * How a candidate model is compared, in one order shared with the runner's twin (vectors:
+ * `container/agent-runner/src/model-denial-vectors.json`): spell it (`spelledId`), resolve an alias or family word
+ * through the provider's own table, spell the result.
+ */
+export function canonicalModelId(provider: string, raw: string): string {
+  const bare = spelledId(raw);
+  return spelledId(providerModelAliases(provider).get(bare) ?? bare);
+}
+
+/** A concrete id the provider accepts: not a family word or bare name, which would move with a default bump. */
+export function isConcreteModelId(provider: string, canonical: string): boolean {
+  return vocabFor(provider).isValidModel(canonical) && !/^[a-z]+$/.test(canonical);
+}
+
+/** A stored row that names one concrete model for a known provider; any other row matches nothing. */
+export function isValidDenial(row: Pick<DeniedModel, 'provider' | 'slug'>): boolean {
+  const id = spelledId(row.slug);
+  return (
+    knownModelProviders().includes(row.provider) &&
+    isConcreteModelId(row.provider, id) &&
+    canonicalModelId(row.provider, id) === id
+  );
+}
+
+/**
+ * The boot migration's plan for one stored row: its concrete canonical form under a lowercased known provider, or null
+ * when it cannot be pinned to one concrete id.
+ */
+export function canonicalDenialFor(
+  row: Pick<DeniedModel, 'provider' | 'slug'>,
+): { provider: string; slug: string } | null {
+  const provider = row.provider.trim().toLowerCase();
+  if (!knownModelProviders().includes(provider)) return null;
+  const slug = canonicalModelId(provider, row.slug);
+  return isConcreteModelId(provider, slug) ? { provider, slug } : null;
+}
+
+/** Each provider's word-to-canonical table, handed to the runner at spawn (`NANOCLAW_MODEL_DENY_ALIASES`). */
+export function denyAliasTable(providers: readonly string[]): Record<string, Record<string, string>> {
+  return Object.fromEntries(
+    providers.map((provider) => [
+      provider,
+      Object.fromEntries(
+        [...providerModelAliases(provider)].map(([word, id]) => [word.toLowerCase(), canonicalModelId(provider, id)]),
+      ),
+    ]),
+  );
+}
+
+export function findDenial(rows: readonly DeniedModel[], provider: string, model: string): DeniedModel | undefined {
+  const canonical = canonicalModelId(provider, model);
+  return rows.find((row) => row.provider === provider && isValidDenial(row) && spelledId(row.slug) === canonical);
+}
+
 export async function getDenialFor(provider: string, model: string): Promise<DeniedModel | undefined> {
-  for (const candidate of new Set([model, model.toLowerCase(), resolveEffectiveModel(model)])) {
-    const row = await getDeniedModel(provider, candidate);
-    if (row) return row;
-  }
-  return undefined;
+  return findDenial(await listDeniedModels(provider), provider, model);
+}
+
+/** parseMessageFlags with the deny list applied; the list is read only when the text names a model. */
+export async function parseFlagsAgainstDenyList(rawText: string, provider: string): Promise<FlagParseResult> {
+  const parsed = parseMessageFlags(rawText, provider);
+  if (!parsed.intent?.stickyModel && !parsed.intent?.turnModel) return parsed;
+  const denied = await listDeniedModels(provider);
+  return parseMessageFlags(rawText, provider, { denial: (model) => findDenial(denied, provider, model) });
+}
+
+/** Whether a stored entry `slug` would refuse `model`, by the same comparison as findDenial. */
+export function denialWouldMatch(provider: string, model: string, slug: string): boolean {
+  return canonicalModelId(provider, model) === spelledId(slug);
+}
+
+/** The one wording every refusal uses: what was asked, which entry it hit, why, and the operator's undo. */
+export function formatDenial(provider: string, model: string, denied: DeniedModel): string {
+  return (
+    `Model "${model}" is denied for provider "${provider}"` +
+    (denied.slug !== model ? ` (matches denied "${denied.slug}").` : '.') +
+    (denied.reason ? ` Reason: ${denied.reason}` : '') +
+    `\n\nOperator can remove via: ncl denied-models remove --provider ${provider} --slug ${denied.slug}`
+  );
+}
+
+/** Throws the `formatDenial` message when `model` is denied for `provider`. */
+export async function assertModelNotDenied(provider: string, model: string): Promise<void> {
+  const denied = await getDenialFor(provider, model);
+  if (denied) throw new Error(formatDenial(provider, model, denied));
 }
 
 export async function isDeniedModel(provider: string, slug: string): Promise<boolean> {

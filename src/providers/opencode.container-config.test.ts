@@ -9,7 +9,7 @@ import fs from 'fs';
 import os from 'os';
 import path from 'path';
 
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { closeDb } from '../db/connection.js';
 import { createAgentGroup } from '../db/agent-groups.js';
@@ -19,6 +19,7 @@ import { getProviderContainerConfig, type ProviderContainerContext } from './pro
 import { OPENCODE_CONFIG_CONTAINER_PATH, OPENCODE_XDG_CONTAINER_PATH, stageOpenCodeXdg } from './opencode.js';
 import { sessionHostStateDirFor } from '../session-manager.js';
 import { initMigratedTestDb } from '../db/index.js';
+import { log } from '../log.js';
 
 function makeCtx(root: string, overrides: Partial<ProviderContainerContext> = {}): ProviderContainerContext {
   return {
@@ -30,6 +31,7 @@ function makeCtx(root: string, overrides: Partial<ProviderContainerContext> = {}
     hostEnv: { HOME: path.join(root, 'home') } as NodeJS.ProcessEnv,
     workgroupId: 'wg-test',
     workgroupExcludePlugins: [],
+    deniedModels: [],
     ...overrides,
   };
 }
@@ -533,6 +535,46 @@ describe('opencode provider container-config reconciliation', () => {
         expect(contribution.env?.OPENCODE_EFFORT).toBe('high');
       }
     } finally {
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it('boots the default instead of a denied DB model', async () => {
+    const fn = getProviderContainerConfig('opencode')!;
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'nc-opencode-denied-'));
+    const home = path.join(root, 'home');
+    writeGlobalSources(home);
+    await createAgentGroup({
+      id: 'group-oc',
+      name: 'OpenCode Denied',
+      folder: 'opencode-denied',
+      agent_provider: null,
+      created_at: new Date().toISOString(),
+    });
+    await ensureContainerConfig('group-oc', 'opencode');
+    await updateContainerConfigScalars('group-oc', { model: 'opencode-go/blocked-model' });
+    const ctx = makeCtx(root, {
+      agentGroupId: 'group-oc',
+      hostEnv: { HOME: home } as NodeJS.ProcessEnv,
+      deniedModels: [
+        {
+          provider: 'opencode',
+          slug: 'opencode-go/blocked-model',
+          reason: 'wrong subscription',
+          created_at: '2026-01-01T00:00:00.000Z',
+        },
+      ],
+    });
+
+    const errors = vi.spyOn(log, 'error').mockImplementation(() => {});
+    try {
+      expect((await fn(ctx)).env?.OPENCODE_MODEL).toBe('opencode-go/deepseek-v4.1-flash');
+      expect(errors).toHaveBeenCalledWith(
+        'Denied model configured for a spawning session',
+        expect.objectContaining({ layer: 'container_configs model', model: 'opencode-go/blocked-model' }),
+      );
+    } finally {
+      errors.mockRestore();
       fs.rmSync(root, { recursive: true, force: true });
     }
   });

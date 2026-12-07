@@ -4,7 +4,8 @@
  * to the given address, and fold the structured intent into the row's content so the container never re-parses text.
  */
 import { getContainerConfig, resolveProviderName } from './db/container-configs.js';
-import { formatFlagConfirmation, parseMessageFlags, type FlagIntent } from './flag-parser.js';
+import { parseFlagsAgainstDenyList } from './db/denied-models.js';
+import { formatFlagConfirmation, type FlagIntent } from './flag-parser.js';
 import { withExistingNanoclawOutbound } from './modules/mailbox/index.js';
 import type { Session } from './types.js';
 
@@ -40,7 +41,7 @@ export async function parseSessionMessageFlags(
     session.agent_provider,
     (await getContainerConfig(session.agent_group_id))?.provider ?? agentGroupProvider,
   );
-  const parsed = parseMessageFlags(rawText, provider);
+  const parsed = await parseFlagsAgainstDenyList(rawText, provider);
   if (!parsed.intent && parsed.errors.length === 0 && parsed.warnings.length === 0) {
     return { flags: { cleanedText: null }, notice: '' };
   }

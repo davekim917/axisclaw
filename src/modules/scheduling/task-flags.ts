@@ -1,6 +1,7 @@
 /** Per-fire model/effort resolver shared by the MCP scheduling actions and the `ncl tasks` CLI. */
 import { resolveGroupProvider } from '../../container-config.js';
-import { parseMessageFlags, type FlagIntent } from '../../flag-parser.js';
+import { parseFlagsAgainstDenyList } from '../../db/denied-models.js';
+import type { FlagIntent } from '../../flag-parser.js';
 
 /** Per-fire model/effort a scheduled task carries; mirrors the chat FlagIntent. */
 export type TaskFlagIntent = Pick<FlagIntent, 'turnModel' | 'turnEffort'>;
@@ -10,18 +11,18 @@ export type TaskFlagIntent = Pick<FlagIntent, 'turnModel' | 'turnEffort'>;
  * returning the intent or the parser's error. The provider is a parameter so
  * the migration audit can ask "valid AFTER the switch" through the same
  * predicate — a second copy of the model table could send a codex id to the
- * Anthropic API. Uses the chat parser's per-turn `-m1`/`-e1` forms.
+ * Anthropic API. Uses the chat parser's per-turn `-m1`/`-e1` forms. A model on the operator deny list is rejected.
  */
-export function validateTaskPin(
+export async function validateTaskPin(
   pin: { model?: string | null; effort?: string | null },
   provider: string,
-): { flagIntent?: TaskFlagIntent; error?: string } {
+): Promise<{ flagIntent?: TaskFlagIntent; error?: string }> {
   const model = typeof pin.model === 'string' ? pin.model.trim() : '';
   const effort = typeof pin.effort === 'string' ? pin.effort.trim() : '';
   if (!model && !effort) return {};
 
   const flagStr = [model ? `-m1 ${model}` : '', effort ? `-e1 ${effort}` : ''].filter(Boolean).join(' ');
-  const parsed = parseMessageFlags(flagStr, provider);
+  const parsed = await parseFlagsAgainstDenyList(flagStr, provider);
   if (parsed.errors.length > 0) return { error: parsed.errors.join('; ') };
 
   const flagIntent: TaskFlagIntent = {};

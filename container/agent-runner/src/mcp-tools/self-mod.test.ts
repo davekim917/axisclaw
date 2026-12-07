@@ -217,6 +217,7 @@ describe('change_model sets the session-sticky model like the -m flag', () => {
 
   it('on opencode, takes a registry alias exactly as it takes the slug it names, deny list included', async () => {
     process.env.NANOCLAW_OPENCODE_MODEL_ALIASES = JSON.stringify({ savant: 'subq/subq-savant-latest' });
+    process.env.NANOCLAW_MODEL_DENY_ALIASES = JSON.stringify({ opencode: { savant: 'subq/subq-savant-latest' } });
     const db = new Database(':memory:');
     db.exec('CREATE TABLE denied_models (provider TEXT, slug TEXT, reason TEXT);');
     _setCentralDbForTest(db);
@@ -235,6 +236,7 @@ describe('change_model sets the session-sticky model like the -m flag', () => {
       expect(getStickyModel()).toBe('Savant');
     } finally {
       delete process.env.NANOCLAW_OPENCODE_MODEL_ALIASES;
+      delete process.env.NANOCLAW_MODEL_DENY_ALIASES;
       db.close();
     }
   });

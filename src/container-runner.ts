@@ -65,6 +65,14 @@ import {
   type ContainerResources,
 } from './container-resources.js';
 import { applyProviderFallbackRuntime, providerFallbackRuntimeEnv, resolveSpawnProvider } from './provider-fallback.js';
+import {
+  dropDeniedChannelModel,
+  dropDeniedConfigModels,
+  spawnDenySnapshot,
+  withoutDeniedHostModelEnv,
+} from './spawn-model-denials.js';
+import { denyAliasTable, listDeniedModels, type DeniedModel } from './db/denied-models.js';
+import { knownModelProviders } from './providers/default-models.js';
 import { getContainerConfig, resolveProviderName } from './db/container-configs.js';
 import {
   CONTAINER_RUNTIME_BIN,
@@ -345,6 +353,8 @@ export function modelAliasEnv(): string[] {
     `NANOCLAW_CODEX_MODEL_ALIASES=${JSON.stringify(CODEX_FAMILY_DEFAULTS)}`,
     '-e',
     `NANOCLAW_OPENCODE_MODEL_ALIASES=${JSON.stringify(openCodeModelAliases())}`,
+    '-e',
+    `NANOCLAW_MODEL_DENY_ALIASES=${JSON.stringify(denyAliasTable(knownModelProviders()))}`,
   ];
 }
 
@@ -1467,6 +1477,11 @@ async function spawnContainer(
   logSpawnStage('provider-decision', providerDecisionStartedAt);
 
   const providerName = resolveProviderName(spawnSession.agent_provider, containerConfig.provider);
+  const spawnLogContext = { sessionId: session.id, agentGroup: agentGroup.name };
+  // One deny-list snapshot per spawn: every host model decision below and the container's projected copy use it, so
+  // a denial added mid-spawn cannot leave the host and the runner disagreeing about which model runs.
+  const deniedModels = spawnDenySnapshot(await listDeniedModels(), spawnLogContext);
+  dropDeniedConfigModels(providerName, containerConfig, deniedModels, spawnLogContext);
   const groupFilesystemStartedAt = Date.now();
   initGroupFilesystem({ ...agentGroup, workgroup_id: resolvedWgId }, { provider: providerName });
   logSpawnStage('group-filesystem-init', groupFilesystemStartedAt);
@@ -1478,6 +1493,7 @@ async function spawnContainer(
     containerConfig,
     workgroupAccess.excludePlugins,
     resolvedWgId ?? agentGroup.workgroup_id ?? agentGroup.folder,
+    deniedModels,
     providerDecision.fallbackApplied,
   );
 
@@ -1496,6 +1512,7 @@ async function spawnContainer(
       workgroupAccess,
       { imageRef: spawnImageRef, codexVersion: depsCheck.codexVersion ?? null },
       codexLeases,
+      deniedModels,
     );
     logSpawnStage('build-mounts', buildMountsStartedAt);
     const containerName = `${CONTAINER_NAME_PREFIX}${agentGroup.folder}-${Date.now()}`;
@@ -1515,6 +1532,7 @@ async function spawnContainer(
         channelInstructionsProfile = wiring.instructions_profile;
       }
     }
+    channelDefaultModel = dropDeniedChannelModel(provider, channelDefaultModel, deniedModels, spawnLogContext);
 
     // For a task session (no messaging group) this is the series' delivery destination, so the Slack gate judges
     // where the task posts instead of failing closed on null.
@@ -3565,6 +3583,7 @@ async function resolveProviderContribution(
   containerConfig: import('./container-config.js').ContainerConfig,
   workgroupExcludePlugins: readonly string[],
   workgroupId: string,
+  deniedModels: readonly DeniedModel[],
   providerFallbackApplied = false,
 ): Promise<{ provider: string; contribution: ProviderContainerContribution }> {
   const provider = resolveProviderName(session.agent_provider, containerConfig.provider);
@@ -3577,7 +3596,8 @@ async function resolveProviderContribution(
         agentGroupFolder: agentGroup.folder,
         groupDir: path.resolve(GROUPS_DIR, agentGroup.folder),
         selectedSkills: selectedSkillNames(containerConfig),
-        hostEnv: process.env,
+        hostEnv: withoutDeniedHostModelEnv(provider, process.env, deniedModels, { sessionId: session.id }),
+        deniedModels,
         workgroupId,
         workgroupExcludePlugins,
         providerFallbackApplied,
@@ -3760,6 +3780,8 @@ export async function buildMounts(
   codexPluginSnapshots?: { imageRef: string; codexVersion: string | null },
   // The spawn's sink for Codex login leases it must hold through `docker run`; without it none outlives this call.
   codexLeases?: FileLockHandle[],
+  // The spawn's deny-list snapshot, projected as-is; without it (direct callers) the live table is copied.
+  deniedModels?: readonly DeniedModel[],
 ): Promise<VolumeMount[]> {
   const projectRoot = process.cwd();
   const wgKey = resolvedWgId ?? agentGroup.workgroup_id ?? agentGroup.folder;
@@ -4170,7 +4192,7 @@ export async function buildMounts(
   const centralDst = path.join(sessionDir(agentGroup.id, session.id), 'central.db');
   // Synchronous on the main thread, deliberately: the central DB is small and this was measured as cheap.
   const centralProjectionStartedAt = Date.now();
-  buildCentralProjection(centralSrc, centralDst, agentGroup.id);
+  buildCentralProjection(centralSrc, centralDst, agentGroup.id, { deniedModels });
   logSpawnStage('central-projection', centralProjectionStartedAt);
   mounts.push({ hostPath: centralDst, containerPath: '/workspace/central.db', readonly: true });
 

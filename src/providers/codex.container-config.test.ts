@@ -32,6 +32,7 @@ function makeCtx(overrides: Partial<ProviderContainerContext> = {}): ProviderCon
     hostEnv: { HOME: TEST_HOME } as NodeJS.ProcessEnv,
     workgroupId: 'wg-test',
     workgroupExcludePlugins: [],
+    deniedModels: [],
     ...overrides,
   };
 }

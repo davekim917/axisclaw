@@ -193,6 +193,7 @@
     "src/db/migrations/105-host-owner-relays.ts": 100,
     "src/db/migrations/106-desk-triage.ts": 100,
     "src/db/migrations/107-user-identity-links.ts": 100,
+    "src/db/migrations/108-canonicalize-denied-models.ts": 100,
     "src/db/migrations/index.ts": 100,
     "src/db/migrations/module-agent-to-agent-destinations.ts": 38.89,
     "src/db/migrations/module-approvals-pending-approvals.ts": 100,
