@@ -1,4 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it } from 'bun:test';
+import net from 'node:net';
+import os from 'node:os';
+import path from 'node:path';
 
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
@@ -6,6 +9,7 @@ import { Server } from '@modelcontextprotocol/sdk/server/index.js';
 import { CallToolRequestSchema } from '@modelcontextprotocol/sdk/types.js';
 
 import { callRemoteTool, requestHeaders } from './remote-mcp-bridge.js';
+import { allowSubprocess } from './test-hermeticity.js';
 
 describe('callRemoteTool', () => {
   async function clientOfASlowTool(delayMs: number): Promise<Client> {
@@ -89,4 +93,37 @@ describe('requestHeaders', () => {
     process.env.REMOTE_MCP_HEADERS = '"just a string"';
     expect(() => requestHeaders()).toThrow(/must be a JSON object/);
   });
+});
+
+describe('the bridge behind a gateway that refuses the tunnel', () => {
+  it('exits at startup with a fatal error instead of serving the agent an empty server', async () => {
+    const gateway = net.createServer((socket) => {
+      socket.once('data', () =>
+        socket.end(
+          'HTTP/1.1 407 Proxy Authentication Required\r\nProxy-Authenticate: Basic realm="gateway"\r\nContent-Length: 0\r\n\r\n',
+        ),
+      );
+    });
+    await new Promise<void>((resolve) => gateway.listen(0, '127.0.0.1', resolve));
+    const { port } = gateway.address() as net.AddressInfo;
+    try {
+      allowSubprocess([process.execPath]);
+      const bridge = Bun.spawn(
+        [process.execPath, path.join(import.meta.dir, 'remote-mcp-bridge.ts'), 'https://mcp.example.test/mcp'],
+        {
+          cwd: os.tmpdir(),
+          env: { PATH: process.env.PATH ?? '', HTTPS_PROXY: `http://127.0.0.1:${port}`, REMOTE_MCP_NAME: 'refused' },
+          stdin: 'pipe',
+          stdout: 'pipe',
+          stderr: 'pipe',
+        },
+      );
+      const [code, stderr] = await Promise.all([bridge.exited, new Response(bridge.stderr).text()]);
+      expect(code).toBe(1);
+      expect(stderr).toContain('fatal:');
+      expect(stderr).not.toContain('bridge ready');
+    } finally {
+      gateway.close();
+    }
+  }, 20_000);
 });
