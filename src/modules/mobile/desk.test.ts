@@ -6146,6 +6146,45 @@ describe('Finish-Line Desk HTTP API & /desk page', () => {
     return { appRoot, doc, collectAll, threadFixture };
   };
 
+  const makePhoneNav = (opts: { url?: string; state?: unknown } = {}) => {
+    // Index 0 is the page before Desk; traversal commits asynchronously, as browsers queue it.
+    const entries: Array<{ state: unknown; url: string }> = [
+      { state: 'page-before-desk', url: '/elsewhere' },
+      { state: opts.state ?? null, url: opts.url ?? '/desk' },
+    ];
+    let at = 1;
+    const popListeners: Array<(ev: unknown) => void> = [];
+    const history = {
+      get state() {
+        return entries[at].state;
+      },
+      get length() {
+        return entries.length;
+      },
+      pushState(s: unknown, _title: string, url?: string) {
+        entries.splice(at + 1);
+        entries.push({ state: s, url: url ?? entries[at].url });
+        at += 1;
+      },
+      replaceState(s: unknown, _title: string, url?: string) {
+        entries[at] = { state: s, url: url ?? entries[at].url };
+      },
+      back() {
+        setTimeout(() => {
+          at -= 1;
+          popListeners.forEach((fn) => fn({ state: entries[at].state }));
+        }, 5);
+      },
+    };
+    const window = {
+      matchMedia: (q: string) => ({ matches: q === '(max-width: 720px)' }),
+      addEventListener: (type: string, fn: (ev: unknown) => void) => {
+        if (type === 'popstate') popListeners.push(fn);
+      },
+    };
+    return { history, window, at: () => at, urls: () => entries.map((e) => e.url) };
+  };
+
   it('never sends as an unrendered alternate account after a poll skips rendering while text is selected', async () => {
     const pageRes = await req('GET', '/desk');
     const script = /<script>([\s\S]*)<\/script>/.exec(pageRes.body)?.[1] ?? '';
@@ -6829,5 +6868,448 @@ describe('Finish-Line Desk HTTP API & /desk page', () => {
     expect(
       collectAll(appRoot, (n) => n.className === 'msg-text' && n.textContent === 'Maybe already posted').length,
     ).toBe(1);
+  });
+
+  it('opens the phone thread view only on a tap, through one history entry that every close path shares', async () => {
+    const pageRes = await req('GET', '/desk');
+    const script = /<script>([\s\S]*)<\/script>/.exec(pageRes.body)?.[1] ?? '';
+    const { appRoot, doc, collectAll, threadFixture } = makeComposerDom();
+    const keyListeners: Array<(ev: unknown) => void> = [];
+    doc.addEventListener = ((type: string, fn: (ev: unknown) => void) => {
+      if (type === 'keydown') keyListeners.push(fn);
+    }) as typeof doc.addEventListener;
+
+    let pollFn: (() => void) | null = null;
+    let threadsNow: unknown[] = [threadFixture];
+    const nav = makePhoneNav();
+    const fakeFetch = async (url: string) => {
+      if (url === '/v1/desk/session') {
+        return {
+          status: 200,
+          ok: true,
+          json: async () => ({
+            pairings: [{ id: 'dev-a', label: 'Account A', userName: 'Mina A', platform: 'slack', canSend: true }],
+          }),
+        };
+      }
+      if (url.startsWith('/v1/desk?')) {
+        return {
+          status: 200,
+          ok: true,
+          json: async () => ({
+            threads: threadsNow,
+            workgroups: [{ id: 'northstar', name: 'Northstar' }],
+            channels: [],
+            agents: ['Quill'],
+            counts: {
+              waiting_on_you: threadsNow.length,
+              ready_to_review: 0,
+              half_baked: 0,
+              in_flight: 0,
+              snoozed: 0,
+              done: 0,
+            },
+            hiddenCronCount: 0,
+          }),
+        };
+      }
+      return { status: 200, ok: true, json: async () => ({ messages: [], artifacts: [] }) };
+    };
+    const ctx = vm.createContext({
+      document: doc,
+      window: nav.window,
+      history: nav.history,
+      fetch: fakeFetch,
+      URLSearchParams,
+      URL,
+      Map,
+      Set,
+      Promise,
+      Date,
+      Math,
+      JSON,
+      Array,
+      Object,
+      String,
+      Number,
+      Boolean,
+      RegExp,
+      Uint8Array,
+      crypto: { getRandomValues: (b: Uint8Array) => b.fill(1) },
+      setTimeout,
+      clearTimeout,
+      setInterval: (fn: () => void) => {
+        pollFn = fn;
+        return 1;
+      },
+      clearInterval: () => {},
+      location: { host: 'app.desk.example', hash: '' },
+    });
+    vm.runInContext(script, ctx);
+    await new Promise((r) => setTimeout(r, 30));
+
+    const shellClass = () => appRoot.children[0]?.className ?? '';
+    const settle = () => new Promise((r) => setTimeout(r, 40));
+    const tapThread = async () => {
+      collectAll(appRoot, (n) => n.tag === 'article')[0].click();
+      await settle();
+    };
+    const poll = async () => {
+      pollFn!();
+      await settle();
+    };
+
+    // Load auto-selects the first thread for the desktop drawer, but the phone stays on the list,
+    // and a poll that redraws the list does not open it either.
+    expect(collectAll(appRoot, (n) => n.tag === 'article' && n.className.includes('selected'))).toHaveLength(1);
+    expect(shellClass()).not.toContain('thread-open');
+    threadsNow = [{ ...threadFixture, laneReason: 'Redrawn by the poll' }];
+    await poll();
+    expect(collectAll(appRoot, (n) => n.textContent === 'Redrawn by the poll').length).toBeGreaterThan(0);
+    expect(shellClass()).not.toContain('thread-open');
+
+    await tapThread();
+    expect(shellClass()).toContain('thread-open');
+    expect(nav.history.length).toBe(3);
+
+    // On-screen Back returns through the same entry to Desk, not past it.
+    collectAll(appRoot, (n) => n.tag === 'button' && n.className === 'drawer-back')[0].click();
+    await settle();
+    expect(shellClass()).not.toContain('thread-open');
+    expect(nav.at()).toBe(1);
+    await poll();
+    expect(shellClass()).not.toContain('thread-open');
+
+    // Reopening reuses the slot instead of stacking entries.
+    await tapThread();
+    expect(nav.history.length).toBe(3);
+
+    // Back tapped while a refresh removes the thread: two close paths, one traversal, still on Desk.
+    collectAll(appRoot, (n) => n.tag === 'button' && n.className === 'drawer-back')[0].click();
+    threadsNow = [];
+    pollFn!();
+    await settle();
+    expect(nav.at()).toBe(1);
+    expect(shellClass()).not.toContain('thread-open');
+    threadsNow = [threadFixture];
+    await poll();
+    expect(shellClass()).not.toContain('thread-open');
+
+    // The phone's own back closes the view.
+    await tapThread();
+    nav.history.back();
+    await settle();
+    expect(shellClass()).not.toContain('thread-open');
+    expect(nav.at()).toBe(1);
+
+    // Escape closes it the same way.
+    await tapThread();
+    keyListeners.forEach((fn) => fn({ key: 'Escape', preventDefault() {} }));
+    await settle();
+    expect(shellClass()).not.toContain('thread-open');
+    expect(nav.at()).toBe(1);
+  });
+
+  it('keeps the may-already-have-posted warning on its thread when the phone view is closed and reopened mid-retry', async () => {
+    const pageRes = await req('GET', '/desk');
+    const script = /<script>([\s\S]*)<\/script>/.exec(pageRes.body)?.[1] ?? '';
+    const { appRoot, doc, collectAll, threadFixture } = makeComposerDom();
+    const nav = makePhoneNav();
+
+    let canSendA = true;
+    let pollFn: (() => void) | null = null;
+    let seed = 40;
+    const attempts: Array<{ device: string; sendId: string }> = [];
+    const fakeFetch = async (
+      url: string,
+      init?: { method?: string; headers?: Record<string, string>; body?: string },
+    ) => {
+      if (url === '/v1/desk/session') {
+        return {
+          status: 200,
+          ok: true,
+          json: async () => ({
+            pairings: [
+              { id: 'dev-a', label: 'Account A', userName: 'Mina A', platform: 'slack', canSend: canSendA },
+              { id: 'dev-b', label: 'Account B', userName: 'Mina B', platform: 'slack', canSend: true },
+            ],
+          }),
+        };
+      }
+      if (url.startsWith('/v1/desk?')) {
+        return {
+          status: 200,
+          ok: true,
+          json: async () => ({
+            threads: [threadFixture],
+            workgroups: [{ id: 'northstar', name: 'Northstar' }],
+            channels: [],
+            agents: ['Quill'],
+            counts: { waiting_on_you: 1, ready_to_review: 0, half_baked: 0, in_flight: 0, snoozed: 0, done: 0 },
+            hiddenCronCount: 0,
+          }),
+        };
+      }
+      if (url.startsWith('/v1/desk/threads/tk-pin-lock-1/messages')) {
+        if (init?.method === 'POST') {
+          const parsedBody = JSON.parse(init.body ?? '{}') as { sendId: string };
+          attempts.push({ device: init.headers?.['X-Desk-Device'] ?? '', sendId: parsedBody.sendId });
+          throw new Error('connection reset after platform accepted reply');
+        }
+        return { status: 200, ok: true, json: async () => ({ messages: [], artifacts: [] }) };
+      }
+      return { status: 200, ok: true, json: async () => ({}) };
+    };
+    const ctx = vm.createContext({
+      document: doc,
+      window: nav.window,
+      history: nav.history,
+      fetch: fakeFetch,
+      URLSearchParams,
+      URL,
+      Map,
+      Set,
+      Promise,
+      Date,
+      Math,
+      JSON,
+      Array,
+      Object,
+      String,
+      Number,
+      Boolean,
+      RegExp,
+      Uint8Array,
+      crypto: {
+        getRandomValues: (b: Uint8Array) => {
+          b.fill(seed++);
+          return b;
+        },
+      },
+      setTimeout,
+      clearTimeout,
+      setInterval: (fn: () => void) => {
+        pollFn = fn;
+        return 1;
+      },
+      clearInterval: () => {},
+      location: { host: 'app.desk.example', hash: '' },
+    });
+    vm.runInContext(script, ctx);
+    await new Promise((r) => setTimeout(r, 30));
+
+    const settle = () => new Promise((r) => setTimeout(r, 40));
+    const tapThread = async () => {
+      collectAll(appRoot, (n) => n.tag === 'article')[0].click();
+      await settle();
+    };
+    const sendButton = () =>
+      collectAll(
+        appRoot,
+        (n) => n.tag === 'button' && n.children.some((c) => c.textContent.includes('Send to Slack')),
+      )[0];
+    const warningShown = () =>
+      collectAll(
+        appRoot,
+        (n) => n.textContent.includes('may already have posted') && n.textContent.includes('Account B'),
+      ).length > 0;
+
+    await tapThread();
+    const box = collectAll(appRoot, (n) => n.id === 'desk-steer-input')[0];
+    box.value = 'Maybe already posted';
+    box.listeners.input?.forEach((fn) => fn({}));
+    sendButton().click();
+    await settle();
+    expect(attempts).toHaveLength(1);
+
+    // Account A expires; the retry learns that only after the user has already left the thread view.
+    canSendA = false;
+    pollFn!();
+    await settle();
+    sendButton().click();
+    collectAll(appRoot, (n) => n.tag === 'button' && n.className === 'drawer-back')[0].click();
+    await settle();
+    expect(attempts).toHaveLength(1);
+
+    await tapThread();
+    expect(warningShown()).toBe(true);
+    expect(attempts).toHaveLength(1);
+  });
+
+  it('keeps search text out of browser history and restores no saved filters without a live pairing', async () => {
+    const pageRes = await req('GET', '/desk');
+    const script = /<script>([\s\S]*)<\/script>/.exec(pageRes.body)?.[1] ?? '';
+    const listPayload = (threads: unknown[]) => ({
+      threads,
+      workgroups: [{ id: 'northstar', name: 'Northstar' }],
+      channels: [],
+      agents: ['Quill'],
+      counts: { waiting_on_you: threads.length, ready_to_review: 0, half_baked: 0, in_flight: 0, snoozed: 0, done: 0 },
+      hiddenCronCount: 0,
+    });
+
+    // A history entry left from an earlier session, after every pairing was revoked.
+    {
+      const { appRoot, doc, collectAll } = makeComposerDom();
+      const nav = makePhoneNav({
+        state: { deskThread: 'tk-gone', filters: { q: 'renewal terms for the harbor account', include: 'snoozed' } },
+      });
+      const fakeFetch = async (url: string) => {
+        if (url === '/v1/desk/session') return { status: 200, ok: true, json: async () => ({ pairings: [] }) };
+        return { status: 200, ok: true, json: async () => listPayload([]) };
+      };
+      vm.runInContext(
+        script,
+        vm.createContext({
+          document: doc,
+          window: nav.window,
+          history: nav.history,
+          fetch: fakeFetch,
+          URLSearchParams,
+          URL,
+          Map,
+          Set,
+          Promise,
+          Date,
+          Math,
+          JSON,
+          Array,
+          Object,
+          String,
+          Number,
+          Boolean,
+          RegExp,
+          Uint8Array,
+          crypto: { getRandomValues: (b: Uint8Array) => b.fill(1) },
+          setTimeout,
+          clearTimeout,
+          setInterval: () => 1,
+          clearInterval: () => {},
+          location: { host: 'app.desk.example', hash: '', pathname: '/desk', search: '' },
+        }),
+      );
+      await new Promise((r) => setTimeout(r, 40));
+      expect(collectAll(appRoot, (n) => n.id === 'desk-search')[0]?.value).toBe('');
+      expect(
+        collectAll(
+          appRoot,
+          (n) => n.tag === 'button' && n.className.includes('include-btn') && n.className.includes('active'),
+        ),
+      ).toHaveLength(0);
+    }
+
+    // A live session: searching, then opening a thread, writes no search text into history.
+    {
+      const { appRoot, doc, collectAll, threadFixture } = makeComposerDom();
+      const nav = makePhoneNav();
+      const fakeFetch = async (url: string) => {
+        if (url === '/v1/desk/session') {
+          return {
+            status: 200,
+            ok: true,
+            json: async () => ({
+              pairings: [{ id: 'dev-a', label: 'Account A', userName: 'Mina A', platform: 'slack', canSend: true }],
+            }),
+          };
+        }
+        if (url.startsWith('/v1/desk?'))
+          return { status: 200, ok: true, json: async () => listPayload([threadFixture]) };
+        return { status: 200, ok: true, json: async () => ({ messages: [], artifacts: [] }) };
+      };
+      vm.runInContext(
+        script,
+        vm.createContext({
+          document: doc,
+          window: nav.window,
+          history: nav.history,
+          fetch: fakeFetch,
+          URLSearchParams,
+          URL,
+          Map,
+          Set,
+          Promise,
+          Date,
+          Math,
+          JSON,
+          Array,
+          Object,
+          String,
+          Number,
+          Boolean,
+          RegExp,
+          Uint8Array,
+          crypto: { getRandomValues: (b: Uint8Array) => b.fill(1) },
+          setTimeout,
+          clearTimeout,
+          setInterval: () => 1,
+          clearInterval: () => {},
+          location: { host: 'app.desk.example', hash: '', pathname: '/desk', search: '' },
+        }),
+      );
+      await new Promise((r) => setTimeout(r, 40));
+      const search = collectAll(appRoot, (n) => n.id === 'desk-search')[0];
+      search.value = 'renewal terms for the harbor account';
+      search.listeners.input?.forEach((fn) => fn({}));
+      await new Promise((r) => setTimeout(r, 380));
+      collectAll(appRoot, (n) => n.tag === 'article')[0].click();
+      await new Promise((r) => setTimeout(r, 40));
+      expect(nav.history.state).toMatchObject({ deskThread: threadFixture.threadKey });
+      expect(JSON.stringify(nav.history.state)).not.toContain('renewal terms');
+    }
+  });
+
+  it('clears the #pair= code from the Desk entry before a modal opened during session load can push one', async () => {
+    const pageRes = await req('GET', '/desk');
+    const script = /<script>([\s\S]*)<\/script>/.exec(pageRes.body)?.[1] ?? '';
+    const { appRoot, doc, collectAll } = makeComposerDom();
+    const code = 'c'.repeat(43);
+    const nav = makePhoneNav({ url: '/desk#pair=' + code });
+    const sessionGate: { release?: () => void } = {};
+    const fakeFetch = async (url: string) => {
+      if (url === '/v1/desk/session') {
+        await new Promise<void>((r) => {
+          sessionGate.release = r;
+        });
+        return { status: 200, ok: true, json: async () => ({ pairings: [] }) };
+      }
+      if (url === '/v1/desk/pair') return { status: 400, ok: false, json: async () => ({ error: 'expired' }) };
+      return { status: 200, ok: true, json: async () => ({}) };
+    };
+    vm.runInContext(
+      script,
+      vm.createContext({
+        document: doc,
+        window: nav.window,
+        history: nav.history,
+        fetch: fakeFetch,
+        URLSearchParams,
+        URL,
+        Map,
+        Set,
+        Promise,
+        Date,
+        Math,
+        JSON,
+        Array,
+        Object,
+        String,
+        Number,
+        Boolean,
+        RegExp,
+        Uint8Array,
+        crypto: { getRandomValues: (b: Uint8Array) => b.fill(1) },
+        setTimeout,
+        clearTimeout,
+        setInterval: () => 1,
+        clearInterval: () => {},
+        location: { host: 'app.desk.example', hash: '#pair=' + code, pathname: '/desk', search: '' },
+      }),
+    );
+    await new Promise((r) => setTimeout(r, 20));
+
+    collectAll(appRoot, (n) => n.tag === 'button' && n.className.includes('account-btn'))[0].click();
+    sessionGate.release?.();
+    await new Promise((r) => setTimeout(r, 40));
+    expect(nav.urls().filter((u) => u.includes('#pair='))).toEqual([]);
   });
 });

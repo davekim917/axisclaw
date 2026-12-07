@@ -1,5 +1,7 @@
 import { inlineHash } from './pair-page.js';
 
+const PHONE_MAX_WIDTH_PX = 720;
+
 const DESK_STYLE = `
   :root, [data-theme="obsidian"] {
     --bg: #0b0d12;
@@ -540,6 +542,7 @@ const DESK_STYLE = `
     display: flex; flex-direction: column; gap: 8px;
   }
   .drawer-crumb-row { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+  .drawer-back { display: none; }
   .drawer-title { font-size: 15px; font-weight: 620; line-height: 1.3; letter-spacing: -0.015em; color: var(--fg); }
   .drawer-actions { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
   .btn-primary {
@@ -605,6 +608,7 @@ const DESK_STYLE = `
   }
   .pr-row:hover { border-color: var(--border-hi); background: var(--surface-hover); }
   .pr-id { font-family: var(--font-mono); font-size: 11px; color: var(--accent); flex-shrink: 0; }
+  .pr-title { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 
   .artifact-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 7px; }
   .artifact-card {
@@ -738,14 +742,126 @@ const DESK_STYLE = `
     .drawer { border-left: none; border-top: 1px solid var(--border); min-height: 460px; }
     .board { grid-template-columns: repeat(2, minmax(220px, 1fr)); overflow: visible; }
   }
-  @media (max-width: 720px) {
-    .topbar { height: auto; padding: 8px 12px; flex-wrap: wrap; }
-    .topbar-left, .topbar-right { width: 100%; flex-wrap: wrap; }
-    .search-input, .search-input:focus { width: 100%; }
-    .pulse-bar { padding: 8px 12px; }
-    .board { grid-template-columns: 1fr; padding: 10px 12px; }
-    .artifact-grid { grid-template-columns: 1fr; }
-    .statusbar { padding: 6px 12px; flex-wrap: wrap; }
+  @media (max-width: ${PHONE_MAX_WIDTH_PX}px) {
+    html { -webkit-text-size-adjust: 100%; text-size-adjust: 100%; }
+    .shell { grid-template-columns: minmax(0, 1fr); grid-template-rows: auto auto minmax(0, 1fr) auto; min-height: 100vh; min-height: 100dvh; }
+
+    .btn-primary, .btn-subtle, .btn-danger, .btn-ghost, .theme-select, .client-tab, .seg-btn,
+    .search-input, .pulse-pill, .filter-select, .filter-toggle, .shelf-head, .field-input,
+    .artifact-card, .pr-row { min-height: 44px; }
+    .btn-primary, .btn-subtle, .btn-danger, .btn-ghost { padding: 0 14px; font-size: 13.5px; justify-content: center; }
+    .search-input, .theme-select, .filter-select, .field-input, .steer-input { font-size: 16px; }
+
+    .topbar {
+      flex-wrap: wrap; gap: 8px;
+      padding: max(8px, env(safe-area-inset-top)) max(12px, env(safe-area-inset-right)) 10px max(12px, env(safe-area-inset-left));
+    }
+    .topbar-left, .topbar-right { display: contents; }
+    .brand { order: 0; flex: 1 1 auto; min-width: 0; }
+    .account-btn { order: 1; }
+    .client-tabs {
+      order: 2; flex: 1 1 100%; min-width: 0; gap: 6px;
+      overflow-x: auto; scrollbar-width: none; overscroll-behavior-x: contain;
+    }
+    .client-tabs::-webkit-scrollbar { display: none; }
+    .client-tab { flex-shrink: 0; padding: 0 14px; font-size: 13.5px; }
+    .search-wrap { order: 3; flex: 1 1 180px; min-width: 0; }
+    .search-input, .search-input:focus { width: 100%; padding-left: 32px; }
+    .theme-select { order: 4; flex: 0 1 auto; min-width: 0; max-width: 40%; }
+    .seg-group { order: 5; flex: 1 1 120px; padding: 0; gap: 0; }
+    .seg-btn { flex: 1 1 0; justify-content: center; font-size: 13.5px; border-radius: 6px; }
+    .include-btn { order: 6; gap: 5px; padding: 0 10px; }
+    .seg-btn .ico, .include-btn .ico { display: none; }
+
+    .pulse-bar {
+      flex-direction: column; align-items: stretch; gap: 8px;
+      padding: 10px max(12px, env(safe-area-inset-right)) 10px max(12px, env(safe-area-inset-left));
+    }
+    .pulse-metrics { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 6px; }
+    .pulse-pill { border-radius: var(--radius-md); padding: 4px 10px; font-size: 12.5px; min-width: 0; }
+    .pulse-filters { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 6px; }
+    .filter-select { width: 100%; min-width: 0; }
+    .filter-toggle { grid-column: 1 / -1; justify-content: center; border-radius: var(--radius-sm); font-size: 13px; }
+
+    .workspace { display: block; }
+    .queue-pane, .triage-list { padding: 12px max(12px, env(safe-area-inset-right)) 24px max(12px, env(safe-area-inset-left)); overflow: visible; }
+    .shelf-head { text-align: left; gap: 8px; }
+    .shelf-head-left { flex-wrap: wrap; row-gap: 0; min-width: 0; }
+    .shelf-hint { flex-basis: 100%; padding-left: 36px; }
+    .qrow { grid-template-columns: minmax(0, 1fr); gap: 8px; padding: 12px; }
+    .qrow-top { align-items: flex-start; }
+    .qrow-top .dot-wrap { margin-top: 6px; }
+    .qrow-title, .qrow-reason { white-space: normal; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; }
+    .qrow-right { justify-content: space-between; padding-top: 8px; border-top: 1px solid var(--border-soft); }
+    .quick-actions { opacity: 1; gap: 8px; }
+    .icon-btn { width: 44px; height: 44px; }
+    .scope-row { flex: 1 1 auto; }
+    .chan-label { min-width: 0; }
+    .qrow:hover, .card:hover { transform: none; }
+
+    .board { grid-template-columns: minmax(0, 1fr); gap: 12px; padding: 12px max(12px, env(safe-area-inset-right)) 24px max(12px, env(safe-area-inset-left)); }
+    .lane { max-height: none; overflow: visible; }
+
+    .drawer { display: none; }
+    .shell.thread-open .drawer {
+      display: grid; grid-template-columns: minmax(0, 1fr); position: fixed; inset: 0 0 auto 0; z-index: 30;
+      top: var(--desk-vv-top, 0px); height: 100vh; height: var(--desk-vv-height, 100dvh); min-height: 0; border: none;
+      overflow-y: auto; overscroll-behavior: contain;
+    }
+    body:has(.shell.thread-open) { overflow: hidden; }
+    .drawer-back {
+      display: inline-flex; align-items: center; gap: 2px; flex-shrink: 0;
+      min-height: 44px; min-width: 44px; padding: 0 10px 0 2px; margin-left: -6px;
+      border-radius: var(--radius-sm); color: var(--accent); font-size: 15px; font-weight: 600;
+    }
+    .drawer-back .ico { width: 20px; height: 20px; }
+    .drawer-head {
+      gap: 8px;
+      padding: max(4px, env(safe-area-inset-top)) max(14px, env(safe-area-inset-right)) 12px max(14px, env(safe-area-inset-left));
+    }
+    .drawer-title { font-size: 17px; }
+    .drawer-head .drawer-actions { gap: 8px; flex-wrap: wrap; }
+    .drawer-head .drawer-actions > * { flex: 1 1 auto; padding: 0 12px; }
+    .drawer-head .drawer-actions .ico { display: none; }
+    .drawer-title { display: -webkit-box; -webkit-line-clamp: 3; -webkit-box-orient: vertical; overflow: hidden; }
+    .drawer:has(.steer-input:focus) .drawer-head .drawer-actions { display: none; }
+    .drawer:has(.steer-input:focus) .drawer-title { -webkit-line-clamp: 1; font-size: 15px; }
+    .drawer-body { padding: 12px max(14px, env(safe-area-inset-right)) 20px max(14px, env(safe-area-inset-left)); overscroll-behavior: contain; }
+    .msg-text, .qrow-title, .qrow-reason, .card-title, .card-reason, .drawer-title, .gate-sub, .check-item, .pair-name, .pair-sub { overflow-wrap: anywhere; }
+    .artifact-grid { grid-template-columns: minmax(0, 1fr); }
+    .steer-box { padding: 10px max(12px, env(safe-area-inset-right)) max(12px, env(safe-area-inset-bottom)) max(12px, env(safe-area-inset-left)); }
+    .steer-input { min-height: 76px; max-height: 30dvh; resize: none; }
+    .steer-foot { flex-wrap: wrap; row-gap: 8px; }
+    .steer-foot > .drawer-actions { display: contents; }
+    .steer-foot > .drawer-actions > .steer-status { order: -1; flex: 1 1 100%; }
+    .steer-foot > .steer-status { flex: 1 1 0; }
+    .steer-status { min-width: 0; overflow-wrap: anywhere; }
+    .steer-foot > .btn-primary { flex-shrink: 0; margin-left: auto; }
+
+    .modal-backdrop { padding: 0; place-items: stretch; inset: 0 0 auto 0; top: var(--desk-vv-top, 0px); height: 100vh; height: var(--desk-vv-height, 100dvh); }
+    .modal {
+      max-width: none; height: 100%; max-height: none;
+      border: none; border-radius: 0;
+      padding: 0 max(16px, env(safe-area-inset-right)) max(16px, env(safe-area-inset-bottom)) max(16px, env(safe-area-inset-left));
+    }
+    .modal-head {
+      position: sticky; top: 0; z-index: 1; background: var(--panel);
+      margin: 0 -16px; padding: max(8px, env(safe-area-inset-top)) 16px 8px;
+      border-bottom: 1px solid var(--border-soft);
+    }
+    .modal-title { min-width: 0; overflow-wrap: anywhere; }
+    .pair-row { flex-wrap: wrap; }
+    .pair-row .drawer-actions { flex: 1 1 100%; }
+    .pair-row .drawer-actions > * { flex: 1 1 0; justify-content: center; }
+    .field-row .btn-primary, .field-row .btn-subtle { justify-content: center; }
+    .preview-pre, .preview-img { max-height: none; }
+
+    .onboard-wrap { padding: 16px; }
+    .status-group > span { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+    .statusbar {
+      flex-direction: column; align-items: stretch; gap: 2px;
+      padding: 8px max(12px, env(safe-area-inset-right)) max(8px, env(safe-area-inset-bottom)) max(12px, env(safe-area-inset-left));
+    }
   }
 `;
 
@@ -789,6 +905,7 @@ const DESK_SCRIPT = `
     include: 'active',
     hideCron: true,
     selectedUid: null,
+    threadOpen: false,
     drawerLoadedAt: null,
     drawerMessages: null,
     drawerArtifacts: [],
@@ -796,7 +913,7 @@ const DESK_SCRIPT = `
     drafts: {},
     pendingFiles: {},
     pendingSends: {},
-    steerNote: null,
+    steerNotes: {},
     sendingUid: null,
     exitingUids: {},
     lastSyncedAt: null,
@@ -830,7 +947,8 @@ const DESK_SCRIPT = `
     bot: ['M12 8V4H8', 'M4 8h16v10a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V8z', 'M9 13h.01', 'M15 13h.01'],
     user: ['M20 21v-2a4 4 0 0 0-4-4H8a4 4 0 0 0-4 4v2', 'M12 11a4 4 0 1 0 0-8 4 4 0 0 0 0 8z'],
     chevron: ['M6 9l6 6 6-6'],
-    slack: ['M4 9h16', 'M4 15h16', 'M10 3L8 21', 'M16 3l-2 18'],
+    back: ['M15 18l-6-6 6-6'],
+    slack: ['M12 12v-6a2 2 0 0 1 4 0v6m0 -2a2 2 0 1 1 2 2h-6', 'M12 12h6a2 2 0 0 1 0 4h-6m2 0a2 2 0 1 1 -2 2v-6', 'M12 12v6a2 2 0 0 1 -4 0v-6m0 2a2 2 0 1 1 -2 -2h6', 'M12 12h-6a2 2 0 0 1 0 -4h6m-2 0a2 2 0 1 1 2 -2v6'],
     discord: ['M9 12a1 1 0 1 0 0-2 1 1 0 0 0 0 2z', 'M15 12a1 1 0 1 0 0-2 1 1 0 0 0 0 2z', 'M7.5 7.5c3.5-1 5.5-1 9 0', 'M7 16.5c3.5 1 6.5 1 10 0', 'M15.5 17c0 1 1.5 3 2 3 1.5 0 2.833-1.667 3.5-3 .667-1.667.5-5.833-1.5-11.5-1.457-1.015-3-1.34-4.5-1.5l-1 2.5', 'M8.5 17c0 1-1.356 3-1.832 3-1.429 0-2.698-1.667-3.333-3-.635-1.667-.476-5.833 1.428-11.5C6.151 4.485 7.545 4.16 9 4l1 2.5'],
     inbox: ['M22 12h-6l-2 3h-4l-2-3H2', 'M5.45 5.11L2 12v6a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2v-6l-3.45-6.89A2 2 0 0 0 16.76 4H7.24a2 2 0 0 0-1.79 1.11z']
   };
@@ -980,6 +1098,7 @@ const DESK_SCRIPT = `
       state.agents = [];
       state.counts = { waiting_on_you: 0, ready_to_review: 0, half_baked: 0, in_flight: 0, snoozed: 0, done: 0 };
       state.hiddenCronCount = 0;
+      clearSelection();
       render();
       return;
     }
@@ -1110,12 +1229,7 @@ const DESK_SCRIPT = `
     state.statusNote = statusErrors.join(' · ');
     state.loading = false;
 
-    if (state.selectedUid && !selectedThread()) {
-      state.selectedUid = null;
-      state.drawerLoadedAt = null;
-      state.drawerMessages = null;
-      state.drawerArtifacts = [];
-    }
+    if (state.selectedUid && !selectedThread()) clearSelection();
     if (!state.selectedUid && threads.length > 0) {
       selectThread(threads[0]);
       return;
@@ -1128,14 +1242,120 @@ const DESK_SCRIPT = `
     }
   }
 
+  var PHONE_QUERY = '(max-width: ${PHONE_MAX_WIDTH_PX}px)';
+  function isPhoneLayout() {
+    return typeof window.matchMedia === 'function' && window.matchMedia(PHONE_QUERY).matches;
+  }
+  function threadHistoryEntryIsCurrent() {
+    return typeof history !== 'undefined' && Boolean(history.state && history.state.deskThread);
+  }
+
+  var traversalPending = false;
+  var openAfterTraversal = null;
+  var drawerEpoch = 0;
+
+  function openThread(thread) {
+    if (!isPhoneLayout()) {
+      selectThread(thread);
+      return;
+    }
+    if (traversalPending) {
+      openAfterTraversal = thread;
+      return;
+    }
+    if (typeof history !== 'undefined') {
+      var entry = {
+        deskThread: thread.threadKey,
+        filters: { workgroup: state.workgroup, channel: state.channel, agent: state.agent, include: state.include, hideCron: state.hideCron }
+      };
+      try {
+        if (threadHistoryEntryIsCurrent()) history.replaceState(entry, '');
+        else history.pushState(entry, '');
+      } catch (e) {}
+    }
+    state.threadOpen = true;
+    selectThread(thread);
+  }
+
+  function leaveThreadView() {
+    if (!state.threadOpen) return false;
+    state.threadOpen = false;
+    drawerEpoch += 1;
+    if (threadHistoryEntryIsCurrent()) {
+      traversalPending = true;
+      history.back();
+    }
+    return true;
+  }
+
+  function closeThread() {
+    if (leaveThreadView()) render();
+  }
+
+  function clearSelection() {
+    drawerEpoch += 1;
+    state.selectedUid = null;
+    state.drawerLoadedAt = null;
+    state.drawerMessages = null;
+    state.drawerArtifacts = [];
+    leaveThreadView();
+  }
+
+  function restoreFilters(f) {
+    if (!f || typeof f !== 'object') return;
+    ['workgroup', 'channel', 'agent'].forEach(function (k) {
+      if (typeof f[k] === 'string') state[k] = f[k];
+    });
+    if (['active', 'snoozed', 'done'].indexOf(f.include) !== -1) state.include = f.include;
+    if (typeof f.hideCron === 'boolean') state.hideCron = f.hideCron;
+  }
+
+  function topModal() {
+    if (typeof document.querySelectorAll !== 'function') return null;
+    var open = document.querySelectorAll('.modal-backdrop');
+    return open.length > 0 ? open[open.length - 1] : null;
+  }
+
+  function mountModal(backdrop, dismiss) {
+    backdrop.deskDismiss = dismiss;
+    document.body.appendChild(backdrop);
+    if (!isPhoneLayout() || typeof history === 'undefined' || typeof history.pushState !== 'function') return;
+    var under = history.state && history.state.deskThread ? history.state.deskThread : null;
+    try {
+      history.pushState({ deskModal: true, deskThread: under }, '');
+      backdrop.deskHistory = true;
+    } catch (e) {}
+  }
+
+  function closeModal(backdrop) {
+    if (backdrop.deskHistory && typeof history !== 'undefined' && history.state && history.state.deskModal) {
+      backdrop.deskHistory = false;
+      traversalPending = true;
+      history.back();
+      return;
+    }
+    if (typeof backdrop.deskDismiss === 'function') backdrop.deskDismiss();
+    else backdrop.remove();
+  }
+
+  function dismissTopModal() {
+    var top = topModal();
+    if (!top) return false;
+    if (typeof top.deskDismiss === 'function') top.deskDismiss();
+    else top.remove();
+    return true;
+  }
+
   function selectThread(thread) {
+    drawerEpoch += 1;
     captureLiveDraft();
     state.selectedUid = thread._uid;
     state.drawerLoadedAt = null;
     state.drawerMessages = null;
     state.drawerArtifacts = [];
     state.drawerReply = null;
-    state.steerNote = null;
+    var priorNote = state.steerNotes[thread.threadKey];
+    if (priorNote && priorNote.ok) delete state.steerNotes[thread.threadKey];
     render();
     void loadDrawerMessages(thread, false);
   }
@@ -1270,31 +1490,39 @@ const DESK_SCRIPT = `
   }
 
   async function openArtifactPreview(thread, art) {
+    var epoch = drawerEpoch;
     var url = '/v1/desk/threads/' + encodeURIComponent(thread.threadKey) + '/artifacts/' + encodeURIComponent(art.id);
     var res = await fetch(url, {
       credentials: 'same-origin',
       headers: { 'X-Desk-Request': '1', 'X-Desk-Device': thread._pairingId }
     });
-    if (!res.ok) return;
+    if (!res.ok || epoch !== drawerEpoch) return;
     var backdrop = el('div', { className: 'modal-backdrop' });
-    var close = function () { backdrop.remove(); };
+    var revokeOnDismiss = [];
+    var dismiss = function () {
+      backdrop.remove();
+      revokeOnDismiss.forEach(function (u) { URL.revokeObjectURL(u); });
+      revokeOnDismiss = [];
+    };
+    var close = function () { closeModal(backdrop); };
     backdrop.addEventListener('click', function (ev) { if (ev.target === backdrop) close(); });
 
     var contentNode;
     if (art.kind === 'image') {
       var blob = await res.blob();
+      if (epoch !== drawerEpoch) return;
       var objUrl = URL.createObjectURL(blob);
-      var origClose = close;
-      close = function () { URL.revokeObjectURL(objUrl); origClose(); };
+      revokeOnDismiss.push(objUrl);
       contentNode = el('img', { className: 'preview-img', src: objUrl, alt: art.name });
     } else if (art.kind === 'pdf') {
       var pdfBlob = await res.blob();
+      if (epoch !== drawerEpoch) return;
       var pdfUrl = URL.createObjectURL(pdfBlob);
-      var origClosePdf = close;
-      close = function () { URL.revokeObjectURL(pdfUrl); origClosePdf(); };
+      revokeOnDismiss.push(pdfUrl);
       contentNode = el('a', { className: 'btn-primary', href: pdfUrl, download: art.name, textContent: 'Download ' + art.name });
     } else {
       var text = await res.text();
+      if (epoch !== drawerEpoch) return;
       contentNode = el('pre', { className: 'preview-pre', textContent: text });
     }
 
@@ -1306,12 +1534,12 @@ const DESK_SCRIPT = `
       contentNode
     ]);
     backdrop.appendChild(modal);
-    document.body.appendChild(backdrop);
+    mountModal(backdrop, dismiss);
   }
 
   function openPairModal(prefillCode, initialError) {
     var backdrop = el('div', { className: 'modal-backdrop' });
-    var close = function () { backdrop.remove(); };
+    var close = function () { closeModal(backdrop); };
     backdrop.addEventListener('click', function (ev) { if (ev.target === backdrop) close(); });
 
     var codeInput = el('input', {
@@ -1473,7 +1701,7 @@ const DESK_SCRIPT = `
     ]);
 
     backdrop.appendChild(modal);
-    document.body.appendChild(backdrop);
+    mountModal(backdrop, function () { backdrop.remove(); });
   }
 
   function buildThreadBadges(t) {
@@ -1518,7 +1746,7 @@ const DESK_SCRIPT = `
 
     return el('article', {
       className: 'qrow lane-' + t.lane + (isSelected ? ' selected' : '') + (isExiting ? ' exiting' : ''),
-      onclick: function () { selectThread(t); }
+      onclick: function () { openThread(t); }
     }, [
       el('div', { className: 'qrow-main' }, [
         el('div', { className: 'qrow-top' }, [
@@ -1551,7 +1779,7 @@ const DESK_SCRIPT = `
     var isExiting = Boolean(state.exitingUids[t._uid]);
     return el('article', {
       className: 'card lane-' + t.lane + (isSelected ? ' selected' : '') + (isExiting ? ' exiting' : ''),
-      onclick: function () { selectThread(t); }
+      onclick: function () { openThread(t); }
     }, [
       el('div', { className: 'card-top' }, [
         el('div', { className: 'scope-row' }, [
@@ -1676,7 +1904,7 @@ const DESK_SCRIPT = `
         el('div', { className: 'pr-list' }, t.prs.map(function (pr) {
           return el('a', { className: 'pr-row', href: pr.url, target: '_blank', rel: 'noopener noreferrer' }, [
             el('span', { className: 'pr-id', textContent: '#' + pr.number }),
-            el('span', { style: 'flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;', textContent: pr.title }),
+            el('span', { className: 'pr-title', textContent: pr.title }),
             el('span', { className: 'chip' + (pr.status === 'merged' ? ' chip-emerald' : ''), textContent: pr.status })
           ]);
         }))
@@ -1732,6 +1960,7 @@ const DESK_SCRIPT = `
     var pinnedPairing = pendingSendForDrawer ? findPairing(pendingSendForDrawer.pairingId) : null;
     var pairing = (pinnedPairing && pinnedPairing.canSend ? pinnedPairing : null) || findPairing(t._pairingId);
     var platName = t.platform === 'discord' ? 'Discord' : 'Slack';
+    var threadNote = state.steerNotes[t.threadKey];
     var steerNodes;
     if (t.ownAccount === false) {
       steerNodes = [
@@ -1795,7 +2024,7 @@ const DESK_SCRIPT = `
                 file: pendingFile
               });
         state.sendingUid = threadKey;
-        state.steerNote = { ok: true, text: 'Sending to ' + platName + '…' };
+        state.steerNotes[threadKey] = { ok: true, text: 'Sending to ' + platName + '…' };
         render();
         var r;
         try {
@@ -1813,14 +2042,14 @@ const DESK_SCRIPT = `
           delete state.pendingSends[threadKey];
           state.drafts[threadKey] = '';
           delete state.pendingFiles[threadKey];
-          state.steerNote = { ok: true, text: 'Sent to ' + platName };
+          state.steerNotes[threadKey] = { ok: true, text: 'Sent to ' + platName };
           render();
           try {
             await loadDrawerMessages(liveThread, true);
           } catch (e) {}
           void fetchDesk(true);
         } else {
-          state.steerNote = { ok: false, text: r.error || 'Could not send reply.' };
+          state.steerNotes[threadKey] = { ok: false, text: r.error || 'Could not send reply.' };
           render();
           if (r.reloadMessages) {
             try {
@@ -1829,8 +2058,9 @@ const DESK_SCRIPT = `
           }
         }
       }
-      var statusNode = state.steerNote
-        ? el('span', { className: 'steer-status ' + (state.steerNote.ok ? 'ok' : 'err'), textContent: state.steerNote.text })
+      var note = state.steerNotes[threadKey];
+      var statusNode = note
+        ? el('span', { className: 'steer-status ' + (note.ok ? 'ok' : 'err'), textContent: note.text })
         : attachLabel;
       steerNodes = [
         textarea,
@@ -1858,8 +2088,8 @@ const DESK_SCRIPT = `
       steerNodes = [
         el('div', { className: 'steer-foot' }, [
           el('span', {
-            className: 'steer-status' + (state.steerNote && !state.steerNote.ok ? ' err' : ''),
-            textContent: (state.steerNote && !state.steerNote.ok && state.steerNote.text) || 'Enable replies to post in this thread from Desk.'
+            className: 'steer-status' + (threadNote && !threadNote.ok ? ' err' : ''),
+            textContent: (threadNote && !threadNote.ok && threadNote.text) || 'Enable replies to post in this thread from Desk.'
           }),
           el('button', { type: 'button', className: 'btn-primary', textContent: 'Enable replies', onclick: function () { openPairModal(''); } })
         ])
@@ -1869,6 +2099,10 @@ const DESK_SCRIPT = `
     return el('aside', { className: 'drawer', id: 'selected-drawer' }, [
       el('div', { className: 'drawer-head' }, [
         el('div', { className: 'drawer-crumb-row' }, [
+          el('button', {
+            type: 'button', className: 'drawer-back', 'aria-label': 'Back to threads',
+            onclick: closeThread
+          }, [icon('back'), 'Back']),
           el('div', { className: 'scope-row' }, [
             el('span', { className: 'client-tag', textContent: t.workgroupName }),
             el('span', { className: 'chan-label' }, [
@@ -1979,16 +2213,16 @@ const DESK_SCRIPT = `
         themeSelect,
         el('button', {
           type: 'button',
-          className: 'btn-ghost' + (state.include === 'snoozed' ? ' active' : ''),
+          className: 'btn-ghost include-btn' + (state.include === 'snoozed' ? ' active' : ''),
           onclick: function () { state.include = state.include === 'snoozed' ? 'active' : 'snoozed'; void fetchDesk(false); }
         }, [icon('moon', 'ico-sm'), 'Snoozed', el('span', { className: 'tab-count', textContent: String(state.counts.snoozed) })]),
         el('button', {
           type: 'button',
-          className: 'btn-ghost' + (state.include === 'done' ? ' active' : ''),
+          className: 'btn-ghost include-btn' + (state.include === 'done' ? ' active' : ''),
           onclick: function () { state.include = state.include === 'done' ? 'active' : 'done'; void fetchDesk(false); }
         }, [icon('check', 'ico-sm'), 'Done', el('span', { className: 'tab-count', textContent: String(state.counts.done) })]),
         el('button', {
-          type: 'button', className: 'btn-ghost',
+          type: 'button', className: 'btn-ghost account-btn',
           onclick: function () { openPairModal(''); }
         }, [icon('user', 'ico-sm'), state.pairings.length > 0 ? 'Account' : 'Pair'])
       ])
@@ -2157,7 +2391,8 @@ const DESK_SCRIPT = `
       ])
     ]);
 
-    root.appendChild(el('div', { className: 'shell' }, [topbar, pulseBar, mainContent, footer]));
+    var shellClass = 'shell' + (state.threadOpen && selectedThread() ? ' thread-open' : '');
+    root.appendChild(el('div', { className: shellClass }, [topbar, pulseBar, mainContent, footer]));
 
     if (prevDrawerScroll !== null) {
       var nextDrawer = document.getElementById('desk-drawer-body');
@@ -2188,6 +2423,11 @@ const DESK_SCRIPT = `
   }
 
   document.addEventListener('keydown', function (ev) {
+    if (ev.key === 'Escape') {
+      var openModal = topModal();
+      if (openModal) { closeModal(openModal); return; }
+      if (state.threadOpen && isPhoneLayout()) { closeThread(); return; }
+    }
     if (ev.key === '/' && document.activeElement && !/INPUT|TEXTAREA|SELECT/.test(document.activeElement.tagName)) {
       ev.preventDefault();
       var box = document.getElementById('desk-search');
@@ -2195,16 +2435,77 @@ const DESK_SCRIPT = `
     }
   });
 
-  async function consumeUrlHash() {
+  if (typeof window.addEventListener === 'function') {
+    window.addEventListener('popstate', function (ev) {
+      traversalPending = false;
+      var entryState = ev && ev.state ? ev.state : null;
+      if (entryState && entryState.deskModal) {
+        if (!topModal()) {
+          traversalPending = true;
+          history.back();
+        }
+        return;
+      }
+      dismissTopModal();
+      var key = entryState ? entryState.deskThread : null;
+      var target = key && isPhoneLayout()
+        ? state.threads.find(function (x) { return x.threadKey === key; }) || null
+        : null;
+      if (openAfterTraversal) {
+        var next = openAfterTraversal;
+        openAfterTraversal = null;
+        openThread(next);
+        return;
+      }
+      if (target) {
+        state.threadOpen = true;
+        if (state.selectedUid !== target._uid) selectThread(target);
+        else render();
+        return;
+      }
+      if (!state.threadOpen) return;
+      state.threadOpen = false;
+      drawerEpoch += 1;
+      render();
+    });
+  }
+  if (typeof window.matchMedia === 'function') {
+    var phoneMedia = window.matchMedia(PHONE_QUERY);
+    if (phoneMedia && typeof phoneMedia.addEventListener === 'function') {
+      phoneMedia.addEventListener('change', function () {
+        if (!phoneMedia.matches && leaveThreadView()) render();
+      });
+    }
+  }
+  function syncVisualViewport() {
+    var vv = window.visualViewport;
+    var rootEl = document.documentElement;
+    if (!vv || !rootEl || !rootEl.style || typeof rootEl.style.setProperty !== 'function') return;
+    rootEl.style.setProperty('--desk-vv-height', vv.height + 'px');
+    rootEl.style.setProperty('--desk-vv-top', vv.offsetTop + 'px');
+  }
+  if (window.visualViewport && typeof window.visualViewport.addEventListener === 'function') {
+    window.visualViewport.addEventListener('resize', syncVisualViewport);
+    window.visualViewport.addEventListener('scroll', syncVisualViewport);
+    syncVisualViewport();
+  }
+
+  var pendingPairCode = (function takePairFragment() {
     var rawHash = (location.hash || '').replace(/^#/, '');
-    if (!rawHash) return;
     var pairMatch = /^pair=([A-Za-z0-9_-]{43})$/.exec(rawHash);
-    if (!pairMatch) return;
-    try { history.replaceState(null, '', location.pathname + location.search); } catch (e) {}
+    if (!pairMatch) return null;
+    try { history.replaceState(history.state || null, '', location.pathname + location.search); } catch (e) {}
+    return pairMatch[1];
+  })();
+
+  async function consumeUrlHash() {
+    if (!pendingPairCode) return;
+    var code = pendingPairCode;
+    pendingPairCode = null;
     var res = await api('/v1/desk/pair', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ code: pairMatch[1], label: 'Finish-Line Desk' })
+      body: JSON.stringify({ code: code, label: 'Finish-Line Desk' })
     });
     if (res.ok && res.data && res.data.id) {
       state.pairings.push({
@@ -2222,8 +2523,26 @@ const DESK_SCRIPT = `
   render();
   void (async function () {
     await loadSession();
+    var bootEntry = isPhoneLayout() && typeof history !== 'undefined' && history.state && (history.state.deskThread || history.state.deskModal) ? history.state : null;
+    var bootFilters = bootEntry && state.pairings.length > 0 ? bootEntry.filters : null;
+    if (bootEntry && bootEntry.deskModal) {
+      traversalPending = true;
+      history.back();
+      bootEntry = null;
+    }
+    if (bootEntry) restoreFilters(bootFilters);
     await consumeUrlHash();
     await fetchDesk(false);
+    if (bootEntry) {
+      var reopen = state.threads.find(function (x) { return x.threadKey === bootEntry.deskThread; });
+      if (reopen) {
+        state.threadOpen = true;
+        selectThread(reopen);
+      } else {
+        traversalPending = true;
+        history.back();
+      }
+    }
   })();
   setInterval(function () {
     if (!document.hidden && state.pairings.length > 0) void fetchDesk(true);
@@ -2237,7 +2556,7 @@ export const DESK_PAGE = {
 <html lang="en" data-theme="obsidian">
 <head>
 <meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, interactive-widget=resizes-content">
 <meta name="robots" content="noindex">
 <title>Finish-Line Desk — Anderton</title>
 <style>${DESK_STYLE}</style>
