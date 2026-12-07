@@ -10,7 +10,8 @@ registerResource({
   name: 'mobile',
   plural: 'mobile',
   table: 'mobile_devices',
-  description: 'Pair the Anderton phone app to the person you are talking to, and manage their paired devices.',
+  description:
+    'Pair Finish-Line Desk (in a browser) or the Anderton phone app to the person you are talking to, and manage their paired devices.',
   idColumn: 'id',
   columns: [],
   operations: {},
@@ -18,7 +19,7 @@ registerResource({
     pair: {
       access: 'open',
       description:
-        "Run this when the person asks to install, set up or sign in to the Anderton app on their phone. The host sends a one-time link to their DM (never post or ask for it here); it expires 10 minutes after it is sent. One pairing covers all of a person's agents in that Slack workspace or on Discord.",
+        "Run this when the person asks to sign in to or pair Finish-Line Desk, or to install, set up or sign in to the Anderton app on their phone. The host sends a one-time link to their DM (never post or ask for it here) that opens either one; it expires 10 minutes after it is sent. One pairing covers all of a person's agents in that Slack workspace or on Discord.",
       args: [],
       examples: ['ncl mobile pair'],
       handler: async (_args, ctx) => {
@@ -27,7 +28,7 @@ registerResource({
       },
       formatHuman: (data) => {
         const { sentTo, expiresAt } = data as { sentTo: string; expiresAt: string };
-        return `Pairing link sent to ${sentTo}'s DM; it expires at ${formatLocalTime(expiresAt, TIMEZONE)}. Tell them to open it on their phone.`;
+        return `Pairing link sent to ${sentTo}'s DM; it expires at ${formatLocalTime(expiresAt, TIMEZONE)}. Tell them to open it in a browser for Finish-Line Desk, or on their phone for the Anderton app.`;
       },
     },
     devices: {

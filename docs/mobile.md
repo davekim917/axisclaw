@@ -12,13 +12,15 @@ the pairing link, never from a built-in value.
 
 ## Pairing
 
-1. Someone asks the agent to set up the app. The agent runs `ncl mobile pair`.
+1. Someone asks the agent to set up the app or sign in to Finish-Line Desk. The agent runs `ncl mobile pair`.
 2. The host picks the person from the session's latest human message, never from the agent, and refuses if there is
    none or if they cannot access this agent group.
 3. It DMs them a one-time link, `https://app.<suffix>/pair#<code>`. The code never comes back to the agent, and thread
    history replays the link with its code removed.
-4. The page turns the fragment into `anderton://pair?code=<code>&host=app.<suffix>`, and also tells the person they
-   can paste the link into the app.
+4. The page offers two ways in. **Open in Finish-Line Desk** goes to `/desk#pair=<code>`, where the browser posts the
+   code to `POST /v1/desk/pair` and gets back the Desk sign-in cookie (`__Host-nc_desk_r`). **Open in Anderton app**
+   turns the fragment into `anderton://pair?code=<code>&host=app.<suffix>`, and the page also tells the person they can
+   paste the link into the app.
 5. The app posts the code to `POST /v1/pair` and gets back a device key.
 
 A code is 256 random bits, works once, and expires after 10 minutes. A person has one pending code at a time, so a
