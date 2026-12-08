@@ -644,10 +644,12 @@ describe('runPreToolUseChain — one approval card per tool call (#833)', () => 
     for (const k of ['NANOCLAW_TEST_GATE_ARG_SINK']) saved[k] = process.env[k];
     setGuardCorePathsForTest({ destructive: FIXTURE });
     process.env.NANOCLAW_TEST_GATE_ARG_SINK = SINK;
-    try {
-      require('fs').unlinkSync(SINK);
-    } catch {
-      /* fresh */
+    for (const f of [SINK, `${SINK}.evaluate`, `${SINK}.requests`]) {
+      try {
+        require('fs').unlinkSync(f);
+      } catch {
+        /* fresh */
+      }
     }
   });
   afterEach(() => {
@@ -656,15 +658,22 @@ describe('runPreToolUseChain — one approval card per tool call (#833)', () => 
       if (v === undefined) delete process.env[k];
       else process.env[k] = v;
     }
-    try {
-      require('fs').unlinkSync(SINK);
-    } catch {
-      /* already gone */
+    for (const f of [SINK, `${SINK}.evaluate`, `${SINK}.requests`]) {
+      try {
+        require('fs').unlinkSync(f);
+      } catch {
+        /* already gone */
+      }
     }
   });
 
-  const recorded = (): { toolUseId: string | null } =>
-    JSON.parse(require('fs').readFileSync(SINK, 'utf-8')) as { toolUseId: string | null };
+  const recorded = (): { toolUseId: string | null; cwd: string | null } =>
+    JSON.parse(require('fs').readFileSync(SINK, 'utf-8')) as { toolUseId: string | null; cwd: string | null };
+  const evaluatedIn = (): Array<string | null> =>
+    (require('fs').readFileSync(`${SINK}.evaluate`, 'utf-8') as string)
+      .trim()
+      .split('\n')
+      .map((line) => (JSON.parse(line) as { cwd: string | null }).cwd);
 
   it('forwards codex’s tool_use_id into the session-DB gate', async () => {
     await runPreToolUseChain({
@@ -698,6 +707,115 @@ describe('runPreToolUseChain — one approval card per tool call (#833)', () => 
       tool_use_id: 'exec-raw-id',
     });
     expect(recorded().toolUseId).toBe('exec-raw-id');
+  });
+
+  // The plugin's codex-guard judges and describes the command where it runs: the hook cwd joined with the call's
+  // workdir. The card names that directory, so a chain judging anywhere else files a request the plugin's cannot
+  // match, and the human gets two cards for one tool call.
+  it.each([
+    ['a relative workdir', { workdir: 'api' }, '/workspace/worktrees/acme-app/api'],
+    ['an absolute workdir', { workdir: '/workspace/other' }, '/workspace/other'],
+    ['no workdir', {}, '/workspace/worktrees/acme-app'],
+  ])('judges and gates the command in the directory it runs in, given %s', async (_label, extra, expected) => {
+    await runPreToolUseChain({
+      tool_name: 'exec_command',
+      tool_input: { command: 'echo gated', ...extra },
+      cwd: '/workspace/worktrees/acme-app',
+      tool_use_id: 'exec-cwd',
+    });
+    // The second handler of the same tool call: the plugin stages its request with the directory it resolves. The core
+    // joins a peer's card only for an identical request, so the distinct requests filed are the cards a human sees.
+    const core = (await import(FIXTURE)) as { runNanoclawGate: (...a: unknown[]) => string };
+    core.runNanoclawGate('echo gated', 'stub gated command', undefined, 'exec-cwd', expected);
+    const requests = require('fs').readFileSync(`${SINK}.requests`, 'utf-8').trim().split('\n');
+    expect(new Set(requests).size).toBe(1);
+    expect(recorded().cwd).toBe(expected);
+    // The verdict before the gate and the re-check after its approval.
+    expect(evaluatedIn()).toEqual([expected, expected]);
+  });
+});
+
+describe('runPreToolUseChain — the verdict is the one for the directory the command runs in', () => {
+  // The plugin's codex-guard judges the hook cwd joined with the call's workdir, lexically. A check that depends on the
+  // directory must give this chain the same verdict, so a refusal in the workdir refuses under both handlers.
+  const FIXTURE = new URL('./__test-fixtures__/gate-cwd-verdict/block-destructive-core.ts', import.meta.url).pathname;
+  const fs = require('fs') as typeof import('fs');
+  const os = require('os') as typeof import('os');
+  const nodePath = require('path') as typeof import('path');
+  let root = '';
+  let sink = '';
+  const saved = process.env.NANOCLAW_TEST_GATE_ARG_SINK;
+
+  beforeEach(() => {
+    root = fs.mkdtempSync(nodePath.join(os.tmpdir(), 'codex-cwd-verdict-'));
+    // A clean checkout the hook runs from, a checkout with a conflict in progress, and a link to the conflicted one.
+    fs.mkdirSync(nodePath.join(root, 'hook', '.git'), { recursive: true });
+    fs.mkdirSync(nodePath.join(root, 'conflicted', '.git'), { recursive: true });
+    fs.writeFileSync(nodePath.join(root, 'conflicted', '.git', 'MERGE_HEAD'), 'abc\n');
+    fs.symlinkSync(nodePath.join(root, 'conflicted'), nodePath.join(root, 'hook', 'linked'));
+    sink = nodePath.join(root, 'sink');
+    process.env.NANOCLAW_TEST_GATE_ARG_SINK = sink;
+    setGuardCorePathsForTest({ destructive: FIXTURE });
+  });
+  afterEach(() => {
+    resetGuardCorePathsForTest();
+    if (saved === undefined) delete process.env.NANOCLAW_TEST_GATE_ARG_SINK;
+    else process.env.NANOCLAW_TEST_GATE_ARG_SINK = saved;
+    fs.rmSync(root, { recursive: true, force: true });
+  });
+
+  const lines = (file: string): Array<{ cwd: string | null }> =>
+    fs.existsSync(file)
+      ? fs.readFileSync(file, 'utf-8').trim().split('\n').map((l) => JSON.parse(l) as { cwd: string | null })
+      : [];
+  const decision = (out: unknown): string | undefined =>
+    (out as { hookSpecificOutput?: { permissionDecision?: string } }).hookSpecificOutput?.permissionDecision;
+  const pluginVerdict = async (command: string, cwd: string): Promise<string> =>
+    ((await import(FIXTURE)) as { evaluateBashCommand: (c: string, o: { cwd: string }) => { action: string } })
+      .evaluateBashCommand(command, { cwd }).action;
+
+  it.each([
+    ['a conflicted workdir under a clean hook cwd', 'conflicted', 'conflicted'],
+    ['a workdir that links to the conflicted checkout, kept as written', 'linked', 'hook/linked'],
+  ])('refuses %s under both handlers, and stages no card', async (_label, workdir, judged) => {
+    const hookCwd = nodePath.join(root, 'hook');
+    const expected = nodePath.join(root, judged);
+    const out = await runPreToolUseChain({
+      tool_name: 'exec_command',
+      tool_input: { command: 'git add -A', workdir: workdir === 'conflicted' ? '../conflicted' : workdir },
+      cwd: hookCwd,
+      tool_use_id: 'exec-verdict',
+    });
+    expect(decision(out)).toBe('deny');
+    expect(lines(`${sink}.evaluate`).map((l) => l.cwd)).toEqual([expected]);
+    expect(lines(`${sink}.requests`)).toEqual([]);
+    expect(await pluginVerdict('git add -A', expected)).toBe('block');
+  });
+
+  it('gates, rather than refuses, the same command in the clean hook checkout', async () => {
+    const hookCwd = nodePath.join(root, 'hook');
+    const out = await runPreToolUseChain({
+      tool_name: 'exec_command',
+      tool_input: { command: 'git add -A' },
+      cwd: hookCwd,
+      tool_use_id: 'exec-clean',
+    });
+    expect(decision(out)).not.toBe('deny');
+    expect(lines(`${sink}.requests`)).toEqual([{ toolUseId: 'exec-clean', cwd: hookCwd }]);
+  });
+
+  it.each([
+    ['no workdir', {}, () => ''],
+    ['a relative workdir', { workdir: 'api' }, () => nodePath.resolve(process.cwd(), 'api')],
+  ])('an empty hook cwd with %s is judged where the plugin judges it', async (_label, extra, expected) => {
+    await runPreToolUseChain({
+      tool_name: 'exec_command',
+      tool_input: { command: 'echo gated', ...extra },
+      cwd: '',
+      tool_use_id: 'exec-empty',
+    });
+    expect(lines(`${sink}.requests`)).toEqual([{ toolUseId: 'exec-empty', cwd: expected() }]);
+    expect(lines(`${sink}.evaluate`).map((l) => l.cwd)).toEqual([expected(), expected()]);
   });
 });
 

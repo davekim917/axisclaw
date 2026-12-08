@@ -1,8 +1,9 @@
 /**
- * Records the 4th positional argument `runNanoclawGate` was called with, so a
- * test can prove the in-tree Codex chain forwards codex's `tool_use_id` into the
- * session-DB gate. Without it the two concurrently-dispatched PreToolUse guards
- * stage two approval cards for one command (#833).
+ * Records the tool call id and working directory `runNanoclawGate` was called
+ * with, and the directory `evaluateBashCommand` judged the command in, so a test
+ * can prove the in-tree Codex chain gives the session-DB gate what the plugin's
+ * codex-guard gives it. Either one differing stages two approval cards for one
+ * command: the shared card is joined only when both requests match field for field.
  *
  * The recording goes to a FILE, not a module-level variable: the runner imports
  * the core dynamically and bun memoizes the module, so a test that read an
@@ -16,8 +17,10 @@ export const IS_NANOCLAW = true;
 
 export function evaluateBashCommand(
   _command: string,
-  opts?: { skipGate?: boolean },
+  opts?: { skipGate?: boolean; cwd?: string },
 ): { action: 'allow' | 'block' | 'gate'; reason?: string } {
+  const sink = process.env.NANOCLAW_TEST_GATE_ARG_SINK;
+  if (sink) fs.appendFileSync(`${sink}.evaluate`, JSON.stringify({ cwd: opts?.cwd ?? null }) + '\n');
   return opts?.skipGate ? { action: 'allow' } : { action: 'gate', reason: 'stub gated command' };
 }
 
@@ -30,8 +33,13 @@ export function runNanoclawGate(
   _reason: string,
   _onStageError?: (e: unknown) => void,
   toolUseId?: string,
+  cwd?: string,
 ): 'approved' | 'denied' | 'timeout' {
   const sink = process.env.NANOCLAW_TEST_GATE_ARG_SINK;
-  if (sink) fs.writeFileSync(sink, JSON.stringify({ toolUseId: toolUseId ?? null }));
+  if (sink) {
+    const request = JSON.stringify({ toolUseId: toolUseId ?? null, cwd: cwd ?? null });
+    fs.writeFileSync(sink, request);
+    fs.appendFileSync(`${sink}.requests`, request + '\n');
+  }
   return 'approved';
 }

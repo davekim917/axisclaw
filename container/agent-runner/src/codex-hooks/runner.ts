@@ -10,6 +10,8 @@ import {
   createBlockGitCloneHook,
   createEmailGateHook,
 } from '../providers/claude.js';
+import path from 'path';
+
 import { approvedRunHint } from '../approved-run-hint.js';
 import { guardCorePaths } from '../guard-core-paths.js';
 import { shellQuote } from '../shell-quote.js';
@@ -83,7 +85,7 @@ export type HookEvent = 'PreToolUse' | 'PostToolUse' | 'PostToolUseFailure';
 type GuardCore = {
   evaluateBashCommand: (
     cmd: string,
-    opts?: { skipGate?: boolean },
+    opts?: { skipGate?: boolean; cwd?: string },
   ) => { action: 'allow' | 'block' | 'gate'; reason?: string };
   consumeGateApproval: (cmd: string) => boolean;
   runNanoclawGate: (
@@ -92,6 +94,8 @@ type GuardCore = {
     onStageError?: (e: unknown) => void,
     /** Optional: a core from an older image ignores it (two cards), so it must never be required. */
     toolUseId?: string,
+    /** Optional, as toolUseId: the directory the card names, which the plugin's request must match. */
+    cwd?: string,
   ) => 'approved' | 'denied' | 'timeout';
   IS_NANOCLAW: boolean;
   /** Optional: a core that predates it leaves argv quoted, not unwrapped. */
@@ -156,9 +160,20 @@ function denyDecision(reason: string): {
   };
 }
 
+/**
+ * Where the shell command runs: the call's `workdir` against the hook cwd, else the hook cwd. The plugin's codex-guard
+ * resolves it the same way; the card names this directory, so the two must agree for the shared card to be joined.
+ */
+function shellCwd(input: CodexHookInput): string {
+  const hookCwd = typeof input.cwd === 'string' ? input.cwd : process.cwd();
+  const workdir = (input.tool_input as { workdir?: unknown } | undefined)?.workdir;
+  return typeof workdir === 'string' && workdir ? path.resolve(hookCwd, workdir) : hookCwd;
+}
+
 async function runDestructiveGuard(
   command: string,
   toolUseId?: string,
+  cwd?: string,
 ): Promise<ReturnType<typeof denyDecision> | null> {
   if (!command) return null;
   const loaded = await loadGuardCore();
@@ -173,7 +188,7 @@ async function runDestructiveGuard(
   // A throwing guard must never fall through to allow.
   let verdict: ReturnType<GuardCore['evaluateBashCommand']>;
   try {
-    verdict = core.evaluateBashCommand(command);
+    verdict = core.evaluateBashCommand(command, { cwd });
   } catch (err) {
     return denyDecision(
       `Destructive-command guard errored (${err instanceof Error ? err.message : String(err)}). Denying for safety.`,
@@ -191,7 +206,7 @@ async function runDestructiveGuard(
   try {
     // Only an exact `true` counts: a malformed core may return a truthy non-boolean.
     if (core.consumeGateApproval(command) === true) {
-      const post = core.evaluateBashCommand(command, { skipGate: true });
+      const post = core.evaluateBashCommand(command, { skipGate: true, cwd });
       if (!wellFormedVerdict(post))
         return denyDecision(`${reason} — malformed post-approval verdict, denying for safety.`);
       // A repeated `gate` (a stale core ignoring skipGate) must deny, not allow.
@@ -206,10 +221,11 @@ async function runDestructiveGuard(
           staged = false;
         },
         toolUseId,
+        cwd,
       );
       if (!staged) return denyDecision(`${reason} — could not stage approval request (session DBs unavailable).`);
       if (decision === 'approved') {
-        const post = core.evaluateBashCommand(command, { skipGate: true });
+        const post = core.evaluateBashCommand(command, { skipGate: true, cwd });
         if (!wellFormedVerdict(post))
           return denyDecision(`${reason} — malformed post-approval verdict, denying for safety.`);
         return post.action === 'allow' ? null : denyDecision(post.reason ?? reason);
@@ -409,7 +425,7 @@ export async function runPreToolUseChain(input: CodexHookInput): Promise<unknown
   const guardCommand = (currentInput.tool_input as { command?: string } | undefined)?.command ?? '';
   // Keyed on the raw string tool_use_id exactly as codex-guard.ts keys it: any divergence means two cards.
   const toolUseId = typeof normalized.tool_use_id === 'string' ? normalized.tool_use_id : undefined;
-  const guardDeny = await runDestructiveGuard(guardCommand, toolUseId);
+  const guardDeny = await runDestructiveGuard(guardCommand, toolUseId, shellCwd(normalized));
   if (guardDeny) return guardDeny;
 
   const rewritten = (await rewrite(
