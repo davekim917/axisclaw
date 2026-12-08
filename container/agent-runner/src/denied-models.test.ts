@@ -28,3 +28,12 @@ describe('model-denial vectors shared with the host', () => {
     });
   }
 });
+
+describe('chained aliases resolve one hop, as on the host', () => {
+  for (const { input, canonical } of vectors.chained.cases) {
+    it(`${vectors.chained.provider} ${input} canonicalizes to ${canonical}`, () => {
+      const env = { NANOCLAW_MODEL_DENY_ALIASES: JSON.stringify({ [vectors.chained.provider]: vectors.chained.aliases }) };
+      expect(canonicalModelId(vectors.chained.provider, input, env)).toBe(canonical);
+    });
+  }
+});

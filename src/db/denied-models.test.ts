@@ -17,13 +17,13 @@
 import fs from 'fs';
 import path from 'path';
 
-import BetterSqlite3 from 'better-sqlite3';
 import type Database from 'better-sqlite3';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 
 import {
   addDeniedModel,
   canonicalDenialFor,
+  canonicalizeDeniedModels,
   canonicalModelId,
   denyAliasTable,
   findDenial,
@@ -37,7 +37,6 @@ import {
 import { CODEX_FAMILY_DEFAULTS, DEFAULT_FABLE_MODEL } from '../flag-parser.js';
 import { closeDb, getDb, initTestDb } from './index.js';
 import { migration039 } from './migrations/039-denied-models.js';
-import { migration108 } from './migrations/108-canonicalize-denied-models.js';
 import { knownModelProviders } from '../providers/default-models.js';
 
 /** Migration 039's `up` only ever calls `exec`, so a recorder captures its exact DDL. */
@@ -93,8 +92,8 @@ describe('the denied-models blocklist on the async driver', () => {
     expect(await getDenialFor('claude', 'fable')).toMatchObject({ reason: 'no fable' });
     expect(await getDenialFor('codex', CODEX_FAMILY_DEFAULTS.sol)).toMatchObject({ reason: 'no sol' });
     expect(await getDenialFor('codex', 'luna')).toBeUndefined();
-    // A stored family word names no concrete model: it matches nothing, even typed as stored (the boot migration
-    // pins such a row to its concrete id).
+    // A stored family word names no concrete model: it matches nothing, even typed as stored (the boot
+    // canonicalization pins such a row to its concrete id).
     await addDeniedModel('codex', 'astra', 'no astra word');
     expect(await getDenialFor('codex', 'astra')).toBeUndefined();
     expect(await getDenialFor('codex', 'ASTRA')).toBeUndefined();
@@ -179,25 +178,41 @@ describe('model-denial vectors shared with the runner', () => {
     expect(isValidDenial({ provider, slug })).toBe(valid);
   });
 
-  it('the boot migration pins each stored row to its concrete id, and leaves the rest matching nothing', () => {
-    const db = new BetterSqlite3(':memory:');
-    db.exec(migration039Ddl());
-    const insert = db.prepare('INSERT INTO denied_models (provider, slug, reason, created_at) VALUES (?, ?, ?, ?)');
-    for (const row of vectors.migrate) insert.run(row.provider, row.slug, null, '2026-01-01T00:00:00.000Z');
+  it('the boot canonicalization pins each stored row to its concrete id, leaves the rest matching nothing, and is a no-op on the next boot', async () => {
+    await initTestDb();
+    await getDb().exec(migration039Ddl());
+    try {
+      for (const row of vectors.migrate) {
+        await getDb().run(
+          'INSERT INTO denied_models (provider, slug, reason, created_at) VALUES (?, ?, ?, ?)',
+          row.provider,
+          row.slug,
+          `reason ${row.provider}/${row.slug}`,
+          '2026-01-01T00:00:00.000Z',
+        );
+      }
 
-    migration108.up(db);
+      await canonicalizeDeniedModels();
 
-    const stored = (
-      db.prepare('SELECT provider, slug FROM denied_models').all() as Array<{ provider: string; slug: string }>
-    )
-      .map((row) => `${row.provider}/${row.slug}`)
-      .sort();
-    const expected = vectors.migrate.map((row) =>
-      row.to ? `${row.to.provider}/${row.to.slug}` : `${row.provider}/${row.slug}`,
-    );
-    expect(stored).toEqual([...new Set(expected)].sort());
-    for (const row of vectors.migrate) expect(canonicalDenialFor(row)).toEqual(row.to);
-    db.close();
+      const stored = (await listDeniedModels()).map((row) => `${row.provider}/${row.slug}`).sort();
+      const expected = vectors.migrate.map((row) =>
+        row.to ? `${row.to.provider}/${row.to.slug}` : `${row.provider}/${row.slug}`,
+      );
+      expect(stored).toEqual([...new Set(expected)].sort());
+      for (const row of vectors.migrate) expect(canonicalDenialFor(row)).toEqual(row.to);
+      for (const row of vectors.migrate) if (row.to) expect(isValidDenial(row.to)).toBe(true);
+      const astra = vectors.migrate.find((row) => row.slug === 'astra')!;
+      expect(await getDeniedModel(astra.to!.provider, astra.to!.slug)).toMatchObject({
+        reason: 'reason codex/astra',
+        created_at: '2026-01-01T00:00:00.000Z',
+      });
+
+      const afterFirstBoot = await listDeniedModels();
+      await canonicalizeDeniedModels();
+      expect(await listDeniedModels()).toEqual(afterFirstBoot);
+    } finally {
+      await closeDb();
+    }
   });
 
   it('hands the runner the alias entries the vectors assume', () => {

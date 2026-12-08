@@ -227,12 +227,14 @@ describe('reconcileWorkgroupFsState', () => {
     // 2. The import must come from the workgroup fs-reconcile module
     expect(content).toMatch(/from\s+['"].*workgroup\/fs-reconcile\.js['"]/);
 
-    // 3. reconcileWorkgroupFsState must appear AFTER runMigrations in the file
-    const migrationsIdx = content.indexOf('runMigrations(db)');
+    // 3. reconcileWorkgroupFsState must appear AFTER the central-DB migrations in the file
+    const migrationsIdx = content.indexOf('await migrateCentralDb()');
     const reconcilerIdx = content.indexOf('reconcileWorkgroupFsState(db)');
-    expect(migrationsIdx, 'runMigrations(db) must exist in src/main.ts').toBeGreaterThan(-1);
+    expect(migrationsIdx, 'await migrateCentralDb() must exist in src/main.ts').toBeGreaterThan(-1);
     expect(reconcilerIdx, 'reconcileWorkgroupFsState(db) must exist in src/main.ts').toBeGreaterThan(-1);
-    expect(reconcilerIdx, 'reconcileWorkgroupFsState must appear after runMigrations').toBeGreaterThan(migrationsIdx);
+    expect(reconcilerIdx, 'reconcileWorkgroupFsState must appear after migrateCentralDb').toBeGreaterThan(
+      migrationsIdx,
+    );
 
     // 4. process.exit(1) must follow the reconcileWorkgroupFsState call
     //    (the try/catch wrapping it must contain process.exit(1))

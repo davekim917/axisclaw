@@ -30,6 +30,7 @@ import { warnUnlistedCodexHomes } from './codex-accounts.js';
 import { shadowWrite } from './db/coordination.js';
 import { getDb, getRawDb, initDb } from './db/connection.js';
 import { runMigrations } from './db/migrations/index.js';
+import { canonicalizeDeniedModels } from './db/denied-models.js';
 import { registerSecretsFromEnv } from './secret-scrubber.js';
 import {
   channelNameProvenance,
@@ -590,9 +591,8 @@ export async function main(): Promise<void> {
 
   const dbPath = path.join(DATA_DIR, 'v2.db');
   await initDb(dbPath);
-  // The migration runner stays synchronous on the raw handle: nothing else touches the central DB at boot.
+  await migrateCentralDb();
   const db = getRawDb();
-  runMigrations(db);
 
   // Ahead of everything that can spawn. Through `shadowWrite`: a failed INSERT must log and let boot continue,
   // never make this shadow state a startup dependency.
@@ -886,6 +886,17 @@ export async function main(): Promise<void> {
   markDeployBootHealthy();
 
   log.info('NanoClaw running');
+}
+
+export async function migrateCentralDb(): Promise<void> {
+  runMigrations(getRawDb());
+  try {
+    await canonicalizeDeniedModels();
+  } catch (err) {
+    log.error('Deny-list canonicalization could not read the deny list; no entry was converted', {
+      err: err instanceof Error ? err.message : String(err),
+    });
+  }
 }
 
 async function shutdown(signal: string): Promise<void> {

@@ -16,7 +16,7 @@ describe('host ownership startup order', () => {
 
     expect(ownership).toBeLessThan(at('await enforceStartupBackoff()'));
     expect(ownership).toBeLessThan(at('await initDb(dbPath)'));
-    expect(ownership).toBeLessThan(at('runMigrations(db)'));
+    expect(ownership).toBeLessThan(at('await migrateCentralDb()'));
   });
 
   it('keeps ownership through shutdown teardown until process exit', () => {

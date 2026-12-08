@@ -34,7 +34,7 @@ describe('central-DB boot order in src/main.ts', () => {
   };
 
   it('runs migrations only after the driver exists', () => {
-    expect(at('await initDb(')).toBeLessThan(at('runMigrations('));
+    expect(at('await initDb(')).toBeLessThan(at('await migrateCentralDb()'));
     expect(at('await initDb(')).toBeLessThan(at('getRawDb()'));
   });
 

@@ -1,5 +1,7 @@
 import { parseMessageFlags, providerModelAliases, vocabFor, type FlagParseResult } from '../flag-parser.js';
+import { log } from '../log.js';
 import { knownModelProviders } from '../providers/default-models.js';
+import { centralTransaction } from './central-lease.js';
 import { getDb } from './connection.js';
 
 const CONTEXT_WINDOW_SUFFIX = /\[\d+m\]$/i;
@@ -10,7 +12,6 @@ const CLAUDE_SNAPSHOT_DATE = /-20\d{6}$/;
  * Operator blocklist of (provider, slug) pairs, filtering the live model set the container reports: a denied model is
  * never offered, every write path that stores or applies a model (`change_model`, `ncl groups config update --model`,
  * chat `-m`/`-m1`, task pins, channel defaults) rejects it with the recorded reason, and spawn drops a stored one.
- * Single statements only, so none needs `centralTransaction`.
  */
 export interface DeniedModel {
   provider: string;
@@ -52,11 +53,12 @@ export function canonicalModelId(provider: string, raw: string): string {
 
 /** A concrete id the provider accepts: not a family word or bare name, which would move with a default bump. */
 export function isConcreteModelId(provider: string, canonical: string): boolean {
-  return vocabFor(provider).isValidModel(canonical) && !/^[a-z]+$/.test(canonical);
+  return vocabFor(provider).isConcreteModel(canonical) && !/^[a-z]+$/.test(canonical);
 }
 
 /** A stored row that names one concrete model for a known provider; any other row matches nothing. */
 export function isValidDenial(row: Pick<DeniedModel, 'provider' | 'slug'>): boolean {
+  if (!isTextRow(row)) return false;
   const id = spelledId(row.slug);
   return (
     knownModelProviders().includes(row.provider) &&
@@ -65,27 +67,103 @@ export function isValidDenial(row: Pick<DeniedModel, 'provider' | 'slug'>): bool
   );
 }
 
-/**
- * The boot migration's plan for one stored row: its concrete canonical form under a lowercased known provider, or null
- * when it cannot be pinned to one concrete id.
- */
+/** TEXT columns without STRICT also hold BLOBs and numbers. */
+function isTextRow(row: Pick<DeniedModel, 'provider' | 'slug'>): boolean {
+  return typeof row.provider === 'string' && typeof row.slug === 'string';
+}
+
+/** What the boot pass rewrites a stored row to, or null when no rewrite would leave an enforceable denial. */
 export function canonicalDenialFor(
   row: Pick<DeniedModel, 'provider' | 'slug'>,
 ): { provider: string; slug: string } | null {
+  if (!isTextRow(row)) return null;
   const provider = row.provider.trim().toLowerCase();
   if (!knownModelProviders().includes(provider)) return null;
-  const slug = canonicalModelId(provider, row.slug);
-  return isConcreteModelId(provider, slug) ? { provider, slug } : null;
+  const canonical = { provider, slug: canonicalModelId(provider, row.slug) };
+  return isValidDenial(canonical) ? canonical : null;
 }
 
-/** Each provider's word-to-canonical table, handed to the runner at spawn (`NANOCLAW_MODEL_DENY_ALIASES`). */
+/** Judged without the alias tables, so a later table change never rewrites a row that passed once. */
+function isStoredConcrete(row: Pick<DeniedModel, 'provider' | 'slug'>): boolean {
+  return (
+    isTextRow(row) &&
+    knownModelProviders().includes(row.provider) &&
+    row.slug === spelledId(row.slug) &&
+    isConcreteModelId(row.provider, row.slug)
+  );
+}
+
+function logUnenforced(row: DeniedModel): void {
+  log.error('Deny-list entry names no single concrete model id; it stays as stored and matches nothing', {
+    provider: row.provider,
+    slug: row.slug,
+    remedy: 'ncl denied-models remove, then add the concrete id',
+  });
+}
+
+async function pinDeniedModel(row: DeniedModel, canonical: { provider: string; slug: string }): Promise<void> {
+  const kept = await centralTransaction(async () => {
+    const existing = await getDeniedModel(canonical.provider, canonical.slug);
+    await getDb().run('DELETE FROM denied_models WHERE provider = ? AND slug = ?', row.provider, row.slug);
+    if (existing) {
+      await getDb().run(
+        "UPDATE denied_models SET reason = COALESCE(NULLIF(reason, ''), ?) WHERE provider = ? AND slug = ?",
+        row.reason,
+        canonical.provider,
+        canonical.slug,
+      );
+    } else {
+      await getDb().run(
+        'INSERT INTO denied_models (provider, slug, reason, created_at) VALUES (?, ?, ?, ?)',
+        canonical.provider,
+        canonical.slug,
+        row.reason,
+        row.created_at,
+      );
+    }
+    return existing;
+  }, 'canonicalize denied model');
+  log.warn(
+    kept
+      ? 'Deny-list entry merged into the existing entry for its concrete id'
+      : 'Deny-list entry pinned to its concrete id',
+    {
+      from: { provider: row.provider, slug: row.slug, reason: row.reason },
+      to: kept ? { ...canonical, reason: kept.reason || row.reason } : canonical,
+    },
+  );
+}
+
+/**
+ * Runs at boot rather than as a migration: converting a row needs this build's alias tables, and a migration's logic
+ * is frozen.
+ */
+export async function canonicalizeDeniedModels(): Promise<void> {
+  for (const row of await listDeniedModels()) {
+    try {
+      if (isStoredConcrete(row)) {
+        if (!isValidDenial(row)) logUnenforced(row);
+        continue;
+      }
+      const canonical = canonicalDenialFor(row);
+      if (canonical) await pinDeniedModel(row, canonical);
+      else logUnenforced(row);
+    } catch (err) {
+      log.error('Deny-list entry could not be pinned; it stays as stored', {
+        provider: row.provider,
+        slug: row.slug,
+        err: err instanceof Error ? err.message : String(err),
+      });
+    }
+  }
+}
+
+/** Each provider's word-to-id table, one hop as `canonicalModelId` resolves it, handed to the runner at spawn. */
 export function denyAliasTable(providers: readonly string[]): Record<string, Record<string, string>> {
   return Object.fromEntries(
     providers.map((provider) => [
       provider,
-      Object.fromEntries(
-        [...providerModelAliases(provider)].map(([word, id]) => [word.toLowerCase(), canonicalModelId(provider, id)]),
-      ),
+      Object.fromEntries([...providerModelAliases(provider)].map(([word, id]) => [word.toLowerCase(), spelledId(id)])),
     ]),
   );
 }

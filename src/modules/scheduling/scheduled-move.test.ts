@@ -58,6 +58,7 @@ import { initTestDb, closeDb, getRawDb } from '../../db/connection.js';
 import { openInboundDb, openOutboundDbWritable } from '../mailbox/openers.js';
 import { ensureSchema } from '../mailbox/schema.js';
 import { taskThreadId } from '../../db/sessions.js';
+import { migration039 } from '../../db/migrations/039-denied-models.js';
 import { migration043 } from '../../db/migrations/043-scheduled-audit.js';
 import { encodeKey, SWEEP_INTERVAL_MS } from './scheduled-shared.js';
 import { executeMove, moveTaskAsHost, _setMoveTestOptions } from './scheduled-move.js';
@@ -115,6 +116,7 @@ async function setupCentralDb(): Promise<void> {
       WHERE thread_id IS NULL AND status = 'active';
     CREATE TABLE container_configs (agent_group_id TEXT PRIMARY KEY, provider TEXT, updated_at TEXT);
   `);
+  migration039.up(db);
   migration043.up(db);
 }
 

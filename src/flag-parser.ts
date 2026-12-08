@@ -196,6 +196,8 @@ const CODEX_VALID_MODEL_RE = /^gpt-[a-z0-9][a-z0-9.-]*$/;
 export interface ProviderFlagVocab {
   resolveModel(raw: string): string;
   isValidModel(resolved: string): boolean;
+  /** An id of the provider's own shape, judged without its alias or registry tables; a bare family word may pass. */
+  isConcreteModel(id: string): boolean;
   modelHint: string;
   validEfforts: ReadonlySet<string>;
   effortHint: string;
@@ -210,6 +212,7 @@ const CLAUDE_VOCAB: ProviderFlagVocab = {
     return Object.hasOwn(FAMILY_DEFAULTS, key) ? key : resolveModelAlias(raw);
   },
   isValidModel: (resolved) => VALID_MODEL_RE.test(resolved),
+  isConcreteModel: (id) => VALID_MODEL_RE.test(id),
   modelHint: '',
   validEfforts: VALID_EFFORT,
   effortHint: 'low|medium|high|xhigh|max|ultracode',
@@ -221,6 +224,7 @@ const CLAUDE_VOCAB: ProviderFlagVocab = {
 const CODEX_VOCAB: ProviderFlagVocab = {
   resolveModel: (raw) => CODEX_MODEL_ALIAS_MAP[raw.toLowerCase()] ?? raw.toLowerCase(),
   isValidModel: (resolved) => CODEX_VALID_MODEL_RE.test(resolved) || Object.hasOwn(CODEX_FAMILY_DEFAULTS, resolved),
+  isConcreteModel: (id) => CODEX_VALID_MODEL_RE.test(id),
   modelHint: ' (codex models look like gpt-6.1-sol, gpt-5.5; family aliases that follow bumps: luna|terra|sol|astra)',
   validEfforts: CODEX_VALID_EFFORT,
   effortHint: 'low|medium|high|xhigh|max|ultra',
@@ -251,6 +255,7 @@ const OPENCODE_VOCAB: ProviderFlagVocab = {
   resolveModel: (raw) => raw.trim(),
   isValidModel: (resolved) =>
     isOpenCodeModelSlug(resolved) || Object.hasOwn(openCodeModelAliases(), resolved.toLowerCase()),
+  isConcreteModel: isOpenCodeModelSlug,
   get modelHint() {
     const aliases = Object.entries(openCodeModelAliases()).map(([word, slug]) => `${word} (${slug})`);
     return (
@@ -275,6 +280,7 @@ const AGY_VALID_MODEL_RE = /^gemini-[a-z0-9][a-z0-9.-]*$/;
 const AGY_VOCAB: ProviderFlagVocab = {
   resolveModel: (raw) => raw.trim().toLowerCase(),
   isValidModel: (resolved) => AGY_VALID_MODEL_RE.test(resolved),
+  isConcreteModel: (id) => AGY_VALID_MODEL_RE.test(id),
   modelHint: ' (agy models look like gemini-4-neon, gemini-4-hydrogen)',
   validEfforts: AGY_VALID_EFFORT,
   effortHint: 'low|medium|high|xhigh',

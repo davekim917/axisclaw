@@ -107,7 +107,7 @@ registerResource({
         if (!rawProvider) throw new Error('--provider is required');
         const provider = rawProvider.toLowerCase();
         // Delete only the first match: the stored key exactly as typed, then the lowercased provider with the literal
-        // slug, then the canonical id, so a row the boot migration could not pin can still be removed by its own key.
+        // slug, then the canonical id, so a row the boot canonicalization could not pin can still be removed by its own key.
         for (const key of [
           { provider: rawProvider, slug: typed },
           { provider, slug: typed },

@@ -1,5 +1,5 @@
 {
-  "//": "Shared by the host (src/db/denied-models.test.ts, src/cli/resources/denied-models.test.ts) and the runner (container/agent-runner/src/denied-models.test.ts). denied: stored rows; valid says whether the row names one concrete model, so the host projects it to the runner (invalid rows match nothing). aliases: the per-provider table the host hands the runner. cases: candidate -> canonical id and denial against all rows. migrate: what the boot migration rewrites each stored row to (null = cannot be pinned). remove: ncl denied-models remove against stored rows.",
+  "//": "Shared by the host (src/db/denied-models.test.ts, src/cli/resources/denied-models.test.ts) and the runner (container/agent-runner/src/denied-models.test.ts). denied: stored rows; valid says whether the row names one concrete model, so the host projects it to the runner (invalid rows match nothing). aliases: the per-provider table the host hands the runner. cases: candidate -> canonical id and denial against all rows. migrate: what the boot canonicalization rewrites each stored row to (null = cannot be pinned). remove: ncl denied-models remove against stored rows. chained: a provider table where an alias target is itself an alias key; host and runner resolve one hop.",
   "denied": [
     {
       "provider": "claude",
@@ -385,5 +385,26 @@
         }
       ]
     }
-  ]
+  ],
+  "chained": {
+    "provider": "codex",
+    "aliases": {
+      "nova": "gpt-7.0-nova",
+      "gpt-7.0-nova": "gpt-7.1-nova"
+    },
+    "cases": [
+      {
+        "input": "nova",
+        "canonical": "gpt-7.0-nova"
+      },
+      {
+        "input": "NOVA",
+        "canonical": "gpt-7.0-nova"
+      },
+      {
+        "input": "gpt-7.0-nova",
+        "canonical": "gpt-7.1-nova"
+      }
+    ]
+  }
 }
