@@ -139,6 +139,7 @@
     "docker:dbt-core": { "kind": "runtime" },
     "docker:dbt-snowflake": { "kind": "runtime" },
     "docker:uv": { "kind": "runtime" },
+    "docker:yt-dlp": { "kind": "runtime" },
     "docker:aws-cli": { "kind": "runtime" },
     "docker:mcp-atlassian": { "kind": "runtime" },
     "docker:render": { "kind": "runtime" },

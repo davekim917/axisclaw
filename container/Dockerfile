@@ -52,6 +52,7 @@ ARG DBT_CORE_VERSION=1.12.5
 ARG DBT_SNOWFLAKE_VERSION=1.12.1
 ARG UV_VERSION=0.12.23
 ARG AWS_CLI_VERSION=2.37.9
+ARG YT_DLP_VERSION=2026.12.6
 
 # ---- System dependencies -----------------------------------------------------
 # tini: correct PID 1 / signal forwarding so outbound.db writes finalize on
@@ -162,6 +163,14 @@ RUN python3 -m venv /opt/atlassian-venv \
     && /opt/atlassian-venv/bin/pip install --no-cache-dir --upgrade "pip==${PIP_VERSION}" "setuptools==${SETUPTOOLS_VERSION}" "wheel==${WHEEL_VERSION}" \
     && /opt/atlassian-venv/bin/pip install --no-cache-dir "mcp-atlassian==${MCP_ATLASSIAN_VERSION}" \
     && ln -sf /opt/atlassian-venv/bin/mcp-atlassian /usr/local/bin/mcp-atlassian
+
+# yt-dlp, for the social-read skill's YouTube reads. Agents never run it directly: the skill's yt_read.py builds every
+# argument and the environment itself, so nothing is put on PATH. Wheels only, and the pin extra holds its
+# dependencies at the release's exact versions.
+RUN python3 -m venv /opt/ytdlp-venv \
+    && /opt/ytdlp-venv/bin/pip install --no-cache-dir --only-binary :all: "pip==${PIP_VERSION}" \
+    && /opt/ytdlp-venv/bin/pip install --no-cache-dir --only-binary :all: "yt-dlp[default,pin]==${YT_DLP_VERSION}" \
+    && /opt/ytdlp-venv/bin/python3 -I -m yt_dlp --version
 
 # dbt-labs/dbt-mcp — stdio MCP server for dbt Cloud (Discovery + Semantic Layer
 # + Admin API + dbt CLI/LSP). Requires Python >=3.12; node:22-slim (bookworm)

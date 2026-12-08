@@ -25,6 +25,7 @@
     { "id": "dbt-core", "name": "dbt Core", "arg": "DBT_CORE_VERSION", "source": { "kind": "pypi", "package": "dbt-core" } },
     { "id": "dbt-snowflake", "name": "dbt Snowflake", "arg": "DBT_SNOWFLAKE_VERSION", "source": { "kind": "pypi", "package": "dbt-snowflake" } },
     { "id": "uv", "name": "uv", "arg": "UV_VERSION", "source": { "kind": "pypi", "package": "uv" } },
+    { "id": "yt-dlp", "name": "yt-dlp", "arg": "YT_DLP_VERSION", "source": { "kind": "pypi", "package": "yt-dlp" } },
     { "id": "aws-cli", "name": "AWS CLI v2", "arg": "AWS_CLI_VERSION", "source": { "kind": "github-tags", "repo": "aws/aws-cli" } },
     { "id": "mcp-atlassian", "name": "MCP Atlassian", "arg": "MCP_ATLASSIAN_VERSION", "source": { "kind": "pypi", "package": "mcp-atlassian" } },
     { "id": "render", "name": "Render CLI", "arg": "RENDER_VERSION", "source": { "kind": "github", "repo": "render-oss/cli" } },
