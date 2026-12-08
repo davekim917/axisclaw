@@ -36,6 +36,7 @@
  * See docs/specs/upstream-async-central-db-seam/plan.md §4.4 and §8.4.
  */
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import ts from 'typescript';
 import { describe, expect, it } from 'vitest';
@@ -127,25 +128,85 @@ function toRel(absolute: string): string {
   return path.relative(REPO_ROOT, absolute).split(path.sep).join('/');
 }
 
-/** Every src/ file whose text contains a `.transaction(` call, tests included. */
-function transactionCallFiles(): string[] {
-  const out: string[] = [];
+let srcSources: { file: string; text: string }[] | undefined;
+
+/** Every .ts file under src/ with its text, read once for all the scans below. */
+function srcTsFiles(): { file: string; text: string }[] {
+  if (srcSources) return srcSources;
+  const out: { file: string; text: string }[] = [];
   const walk = (dir: string): void => {
     for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
       if (entry.name === 'node_modules' || entry.name === 'dist' || entry.name.startsWith('.')) continue;
       const full = path.join(dir, entry.name);
       if (entry.isDirectory()) walk(full);
-      else if (
-        entry.isFile() &&
-        entry.name.endsWith('.ts') &&
-        /\.transaction\s*\(/.test(fs.readFileSync(full, 'utf8'))
-      ) {
-        out.push(full);
-      }
+      else if (entry.isFile() && entry.name.endsWith('.ts'))
+        out.push({ file: full, text: fs.readFileSync(full, 'utf8') });
     }
   };
   walk(SRC_ROOT);
-  return out.sort();
+  srcSources = out.sort((a, b) => (a.file < b.file ? -1 : a.file > b.file ? 1 : 0));
+  return srcSources;
+}
+
+/** Every src/ file outside the fixtures whose text contains a `.transaction(` call, tests included. */
+function transactionCallFiles(): string[] {
+  return srcTsFiles()
+    .filter((source) => !isFixtureFile(source.file) && /\.transaction\s*\(/.test(source.text))
+    .map((source) => source.file);
+}
+
+/** The shared program for `rootFiles`; throws rather than analyze nothing when a root is not in it. */
+function programContaining(rootFiles: string[]): ts.Program {
+  const program = analysisProgram(rootFiles.every(isFixtureFile) ? 'fixtures' : 'production');
+  const missing = rootFiles.filter((file) => !program.getSourceFile(file));
+  if (missing.length > 0) throw new Error(`not in the shared program: ${missing.map(toRel).join(', ')}`);
+  return program;
+}
+
+function isFixtureFile(file: string): boolean {
+  return toRel(file).startsWith('src/db/transaction-fixtures/');
+}
+
+/** Fixture files a program loaded, as a root or through any import, type-only included. */
+function fixtureFilesIn(program: ts.Program): string[] {
+  return program
+    .getSourceFiles()
+    .map((sourceFile) => sourceFile.fileName)
+    .filter(isFixtureFile)
+    .map(toRel);
+}
+
+function assertLoadsNoFixture(program: ts.Program): void {
+  const loaded = fixtureFilesIn(program);
+  if (loaded.length > 0)
+    throw new Error(
+      `the production program loaded fixture file(s) ${loaded.join(', ')}: a production file imports a fixture, ` +
+        'whose declarations would then decide how production types resolve',
+    );
+}
+
+const programs = new Map<'production' | 'fixtures', ts.Program>();
+
+/**
+ * Type-checked programs shared by every check here: building one over most of src/ costs seconds. Fixtures get their
+ * own, so a declaration in a fixture can never change how a production file's types resolve.
+ */
+function analysisProgram(scope: 'production' | 'fixtures'): ts.Program {
+  let program = programs.get(scope);
+  if (!program) {
+    const fixtureDir = path.join(SRC_ROOT, 'db', 'transaction-fixtures');
+    const roots =
+      scope === 'fixtures'
+        ? fs
+            .readdirSync(fixtureDir)
+            .filter((name) => name.endsWith('.ts'))
+            .map((name) => path.join(fixtureDir, name))
+        : [...new Set([...transactionCallFiles(), ...centralTransactionFiles()])];
+    program = ts.createProgram(roots, compilerOptions());
+    if (scope === 'production') assertLoadsNoFixture(program);
+    programs.set(scope, program);
+  }
+  return program;
 }
 
 function compilerOptions(): ts.CompilerOptions {
@@ -167,7 +228,7 @@ function compilerOptions(): ts.CompilerOptions {
  * `Database` because of how the package declares it.
  */
 function analyzeTransactionReceivers(rootFiles: string[]): TransactionCall[] {
-  const program = ts.createProgram(rootFiles, compilerOptions());
+  const program = programContaining(rootFiles);
   const checker = program.getTypeChecker();
   const results: TransactionCall[] = [];
   const rootSet = new Set(rootFiles.map((f) => path.resolve(f)));
@@ -263,6 +324,31 @@ describe('every .transaction( receiver in src/', () => {
   });
 });
 
+describe('the production program and the fixtures stay apart', () => {
+  it('loads no fixture file into the production program', () => {
+    expect(fixtureFilesIn(analysisProgram('production'))).toEqual([]);
+  });
+
+  it('refuses a program in which a file reaches a fixture through a type-only import', () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'tripwire-fixture-import-'));
+    try {
+      const importer = path.join(dir, 'importer.ts');
+      const fixture = path.join(SRC_ROOT, 'db', 'transaction-fixtures', 'raw-receiver.js');
+      fs.writeFileSync(
+        importer,
+        `import type * as fixture from ${JSON.stringify(fixture)};\nexport type F = typeof fixture;\n`,
+      );
+      const program = ts.createProgram([importer], compilerOptions());
+      expect(fixtureFilesIn(program)).toEqual(['src/db/transaction-fixtures/raw-receiver.ts']);
+      expect(() => assertLoadsNoFixture(program)).toThrow(
+        /loaded fixture file\(s\) src\/db\/transaction-fixtures\/raw-receiver\.ts/,
+      );
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
+
 describe('the receiver resolver sees both shapes', () => {
   const fixtures = ['raw-receiver.ts', 'driver-receiver.ts'].map((f) =>
     path.join(SRC_ROOT, 'db', 'transaction-fixtures', f),
@@ -320,7 +406,7 @@ interface AwaitClassification {
 }
 
 function awaitedCalleesInCentralTransactions(rootFiles: string[]): AwaitClassification[] {
-  const program = ts.createProgram(rootFiles, compilerOptions());
+  const program = programContaining(rootFiles);
   const checker = program.getTypeChecker();
   const rootSet = new Set(rootFiles.map((f) => path.resolve(f)));
   const results: AwaitClassification[] = [];
@@ -411,16 +497,6 @@ describe('centralTransaction closures await only DB work', () => {
     expect(dbOnlyAwaits.every((a) => !a.forbidden)).toBe(true);
   });
 
-  // This builds a full ts.Program over transactionCallFiles() (dozens of files, full
-  // type checking) inside the test body, not at collection time like the `every
-  // .transaction( receiver` describe block above. Comfortably fast normally, but
-  // `--coverage`'s V8 instrumentation overhead applies to every statement executed
-  // process-wide — including this one, even though transaction-closures-tripwire.test.ts
-  // itself matches no risk:high glob — and pushed it past the 5000ms default in CI
-  // (PR #662). No explicit per-test timeout here: vitest.config.ts's
-  // COVERAGE_TIMEOUT_MULTIPLIER scales the GLOBAL default under --coverage instead
-  // (a fixed per-test override would ignore that scaling and need updating by hand
-  // every time the multiplier does).
   it('no production centralTransaction closure awaits a forbidden subsystem', () => {
     const offenders = awaitedCalleesInCentralTransactions(transactionCallFiles())
       // `src/db/drivers/**` and `src/db/testing/**` ARE the driver and its
@@ -485,25 +561,11 @@ interface NestingCall {
   declaredIn: string;
 }
 
-/** Every src/ file that calls `centralTransaction`, tests included. */
+/** Every src/ file outside the fixtures that calls `centralTransaction`, tests included. */
 function centralTransactionFiles(): string[] {
-  const out: string[] = [];
-  const walk = (dir: string): void => {
-    for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
-      if (entry.name === 'node_modules' || entry.name === 'dist' || entry.name.startsWith('.')) continue;
-      const full = path.join(dir, entry.name);
-      if (entry.isDirectory()) walk(full);
-      else if (
-        entry.isFile() &&
-        entry.name.endsWith('.ts') &&
-        /centralTransaction\s*\(/.test(fs.readFileSync(full, 'utf8'))
-      ) {
-        out.push(full);
-      }
-    }
-  };
-  walk(SRC_ROOT);
-  return out.sort();
+  return srcTsFiles()
+    .filter((source) => !isFixtureFile(source.file) && /centralTransaction\s*\(/.test(source.text))
+    .map((source) => source.file);
 }
 
 /** Does this declaration's body call `centralTransaction`? */
@@ -528,7 +590,7 @@ function bodyOpensCentralTransaction(declaration: ts.Declaration): boolean {
 }
 
 function nestingCallsInCentralTransactions(rootFiles: string[]): NestingCall[] {
-  const program = ts.createProgram(rootFiles, compilerOptions());
+  const program = programContaining(rootFiles);
   const checker = program.getTypeChecker();
   const rootSet = new Set(rootFiles.map((f) => path.resolve(f)));
   const results: NestingCall[] = [];
@@ -590,12 +652,6 @@ describe('nothing called from inside a centralTransaction opens another one', ()
     expect(found.map((c) => c.callee)).toEqual(['opensItsOwnTransaction']);
   });
 
-  // Same reason as the sibling test above (`no production centralTransaction closure
-  // awaits a forbidden subsystem`): a full ts.Program over centralTransactionFiles()
-  // built inside the test body, slow enough under `--coverage`'s V8 instrumentation
-  // overhead to miss the default timeout in CI (PR #662). No explicit per-test
-  // timeout — vitest.config.ts's COVERAGE_TIMEOUT_MULTIPLIER scales the global
-  // default instead; see that sibling test's comment for why.
   it('no production centralTransaction closure calls a callee that opens its own', () => {
     const offenders = nestingCallsInCentralTransactions(centralTransactionFiles())
       .filter((c) => !isExcluded(c.file))
