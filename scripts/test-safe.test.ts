@@ -6,15 +6,17 @@ import path from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 
 import { allowSubprocess, enforceHermeticity } from '../src/test-hermeticity.js';
+import { fakeHost } from '../src/heavy-line/test-host.js';
 import { scaledTimeout } from '../src/test-timeout-scale.js';
 
-allowSubprocess(['bash', 'git', 'env']);
+allowSubprocess(['bash', 'git', 'env', 'node']);
 enforceHermeticity();
 
 /**
  * scripts/test-safe.sh, the one way to run vitest on a host that also runs production. vitest
  * and pnpm are faked: each fake records its argv, its niceness and IO class, and when it ran,
- * so the tests see exactly what the wrapper started and under which priority and lock.
+ * so the tests see exactly what the wrapper started and under which priority, against a fake
+ * host of 8 idle CPUs and 16 GiB (room for two runs at once, by the worker CPU cap and by memory).
  */
 
 const SCRIPT = path.resolve('scripts/test-safe.sh');
@@ -100,6 +102,15 @@ function sandbox(): string {
   for (const fake of ['node_modules/.bin/vitest', 'bin/pnpm']) {
     fs.writeFileSync(path.join(root, fake), FAKE, { mode: 0o755 });
   }
+  fs.mkdirSync(path.join(root, 'ci-fs/proc/self'), { recursive: true });
+  fs.writeFileSync(path.join(root, 'ci-fs/proc/self/cgroup'), '0::/system.slice/ci-runner.service\n');
+  fs.writeFileSync(path.join(root, 'ci-fs/proc/self/oom_score_adj'), '0');
+  fs.mkdirSync(path.join(root, 'ci-fs/sys/fs/cgroup/system.slice/ci-runner.service'), { recursive: true });
+  fs.writeFileSync(
+    path.join(root, 'ci-fs/sys/fs/cgroup/system.slice/ci-runner.service/memory.max'),
+    `${8 * 1024 ** 3}\n`,
+  );
+  releases.push(fakeHost(path.join(root, 'host'), 16 * 1024));
   return root;
 }
 
@@ -108,7 +119,8 @@ function env(root: string, extra: Record<string, string> = {}): NodeJS.ProcessEn
     PATH: `${path.join(root, 'bin')}:${process.env.PATH ?? ''}`,
     HOME: root,
     RECORD_DIR: path.join(root, 'records'),
-    TEST_SAFE_LOCK: path.join(root, 'vitest.lock'),
+    HEAVY_LINE_PROC_ROOT: path.join(root, 'host'),
+    MEMORY_SCOPE_ROOT: path.join(root, 'ci-fs'),
     ...extra,
   };
 }
@@ -158,16 +170,22 @@ interface Started {
   stderr: () => string;
 }
 
-function start(root: string, args: string[], extra: Record<string, string> = {}, shell = 'bash'): Started {
-  const child = spawn(shell, [SCRIPT, ...args], { cwd: root, env: env(root, extra), detached: true });
+function start(
+  root: string,
+  args: string[],
+  extra: Record<string, string> = {},
+  shell = 'bash',
+  script = SCRIPT,
+): Started {
+  const child = spawn(shell, [script, ...args], { cwd: root, env: env(root, extra), detached: true });
   let stderr = '';
   child.stderr.on('data', (d: Buffer) => (stderr += d.toString()));
   const done = track(child).then((status) => ({ status, stderr }));
   return { done, stderr: () => stderr };
 }
 
-async function until(check: () => boolean, what: string): Promise<void> {
-  const deadline = Date.now() + 5_000;
+async function until(check: () => boolean, what: string, ms = 5_000): Promise<void> {
+  const deadline = Date.now() + ms;
   while (!check()) {
     if (Date.now() > deadline) throw new Error(`timed out waiting for ${what}`);
     await new Promise((r) => setTimeout(r, 20));
@@ -416,61 +434,13 @@ describe('test-safe.sh', () => {
     expect(records(root, 'pnpm')).toEqual([]);
   });
 
-  // The documented pause: one flock per slot path around a command, as an operator runs it.
-  function holdBoth(root: string, body: string): Promise<number | null> {
-    const script = path.join(root, 'held.sh');
-    fs.writeFileSync(script, `#!/usr/bin/env bash\n${body}\n`, { mode: 0o755 });
-    const lock = path.join(root, 'vitest.lock');
-    return track(
-      spawn('bash', ['-c', 'exec flock "$1" flock "$2" "$3"', 'pause', lock, `${lock}.2`, script], { detached: true }),
-    );
-  }
-
-  function holdFirstPath(root: string, ready: string): Promise<number | null> {
-    const release = path.join(root, 'older-release');
-    releases.push(() => fs.writeFileSync(release, ''));
-    return track(
-      spawn(
-        'bash',
-        [
-          '-c',
-          'exec 9>>"$1"; flock 9 || exit 1; touch "$2"; while [ ! -e "$3" ] && kill -0 "$4" 2>/dev/null; do sleep 0.05; done',
-          'older-run',
-          path.join(root, 'vitest.lock'),
-          ready,
-          release,
-          String(process.pid),
-        ],
-        { detached: true },
-      ),
-    );
-  }
-
   // Each holder's children are tracked, so afterEach waits for them to exit.
   it.each<{ name: string; hold: (root: string) => Promise<void> }>([
-    {
-      name: 'both slot paths held by hand',
-      hold: async (root) => {
-        const ready = path.join(root, 'holder-ready');
-        void holdBoth(root, `touch "${ready}"; sleep 3`);
-        await until(() => fs.existsSync(ready), 'the holder');
-      },
-    },
     {
       name: 'two runs in flight',
       hold: async (root) => {
         for (let i = 0; i < 2; i++) start(root, ['src/a.test.ts'], { FAKE_SLEEP: '3' });
         await until(started(root, 2), 'both runs');
-      },
-    },
-    {
-      name: "an older checkout's run on the first slot path and one run in flight",
-      hold: async (root) => {
-        const ready = path.join(root, 'holder-ready');
-        void holdFirstPath(root, ready);
-        await until(() => fs.existsSync(ready), 'the older run');
-        start(root, ['src/a.test.ts'], { FAKE_SLEEP: '3' });
-        await until(started(root, 1), 'the run in flight');
       },
     },
   ])(
@@ -489,34 +459,21 @@ describe('test-safe.sh', () => {
     scaledTimeout(20_000),
   );
 
-  it(
-    "an older checkout's run on the first slot path leaves the second slot free",
-    async () => {
+  it.each(['70', '75'])(
+    'with TEST_SAFE_NO_WAIT=1, reports a check that exits %s as a failure, not as an answer of the line',
+    async (exit) => {
       const root = sandbox();
-      const ready = path.join(root, 'holder-ready');
-      let olderExited = false;
-      void holdFirstPath(root, ready).then(() => (olderExited = true));
-      await until(() => fs.existsSync(ready), 'the older run');
-      const r = await run(root, ['src/a.test.ts'], { TEST_SAFE_NO_WAIT: '1' });
-      expect(r.status, r.stderr).toBe(0);
-      expect(vitestStarts(root)).toBe(1);
-      expect(olderExited).toBe(false);
+      const r = await run(root, ['src/a.test.ts'], { TEST_SAFE_NO_WAIT: '1', FAKE_RUN_EXIT: exit });
+      expect(r.status).toBe(1);
+      expect(records(root, 'vitest')).toHaveLength(1);
     },
-    scaledTimeout(15_000),
   );
-
-  it('with TEST_SAFE_NO_WAIT=1, reports a check that exits 75 as a failure, not as a busy lock', async () => {
-    const root = sandbox();
-    const r = await run(root, ['src/a.test.ts'], { TEST_SAFE_NO_WAIT: '1', FAKE_RUN_EXIT: '75' });
-    expect(r.status).toBe(1);
-    expect(records(root, 'vitest')).toHaveLength(1);
-  });
 
   it('refuses, and never answers 75, when the lock cannot be taken for another reason', async () => {
     const root = sandbox();
     const minimal = path.join(root, 'minimal-bin');
     fs.mkdirSync(minimal);
-    for (const command of ['git']) {
+    for (const command of ['git', 'node']) {
       const found = spawnBounded(
         'env',
         ['-i', `PATH=${process.env.PATH ?? ''}`, 'bash', '-c', `command -v ${command}`],
@@ -547,12 +504,6 @@ describe('test-safe.sh', () => {
       for (const r of results) expect(r.status, r.stderr).toBe(0);
       const [a, b] = records(root, 'vitest').sort((x, y) => (x.start < y.start ? -1 : 1));
       expect(b.start < a.end).toBe(true);
-      expect(
-        fs
-          .readdirSync(root)
-          .filter((f) => f.startsWith('vitest.lock'))
-          .sort(),
-      ).toEqual(['vitest.lock', 'vitest.lock.2']);
     },
     scaledTimeout(15_000),
   );
@@ -567,44 +518,76 @@ describe('test-safe.sh', () => {
       const [a, b, c] = records(root, 'vitest').sort((x, y) => (x.start < y.start ? -1 : 1));
       expect(b.start < a.end).toBe(true);
       expect(c.start >= (a.end < b.end ? a.end : b.end)).toBe(true);
-      expect(results.some((r) => r.stderr.includes('waiting for a free slot'))).toBe(true);
+      expect(results.some((r) => /test-safe waiting .*worker cap/.test(r.stderr))).toBe(true);
     },
     scaledTimeout(15_000),
   );
 
+  it('declares a TEST_SAFE_MEMORY_MAX given in bytes as the same size', async () => {
+    const root = sandbox();
+    const r = await run(root, ['src/a.test.ts'], { TEST_SAFE_MEMORY_MAX: String(3 * 1024 ** 3) });
+    expect(r.status, r.stderr).toBe(0);
+    const journal = fs.readFileSync(path.join(root, '.local/state/nanoclaw/heavy-line/journal.log'), 'utf8');
+    expect(journal).toMatch(/"event":"joined".*"label":"test-safe".*"memMiB":3072/);
+  });
+
+  it.each([
+    ['infinity', 'infinity'],
+    ['a size with no number', 'G'],
+  ])(
+    'refuses a TEST_SAFE_MEMORY_MAX of %s, since the line scopes every run at its declaration',
+    async (_name, value) => {
+      const root = sandbox();
+      const r = await run(root, ['src/a.test.ts'], { TEST_SAFE_MEMORY_MAX: value });
+      expect(r.status).toBe(2);
+      expect(r.stderr).toContain(`--mem takes a size in bytes, K, M, G or T, such as 6G, not '${value}'`);
+      expect(phaseStarts(root)).toBe(0);
+      expect(fs.existsSync(path.join(root, '.local/state/nanoclaw/heavy-line/journal.log'))).toBe(false);
+    },
+  );
+
   it(
-    'holding both slot paths waits for the runs in flight, and a run started meanwhile waits until the command exits',
+    'a copy whose re-entry marker is mangled to TEST_SAFE_ADMITTED=$ is refused once, naming its admitted run, instead of entering the line again',
     async () => {
       const root = sandbox();
-      const mark = path.join(root, 'pause-mark');
-      const release = path.join(root, 'pause-release');
-      releases.push(() => fs.writeFileSync(release, ''));
-      const inFlight = [0, 1].map(() => start(root, ['src/a.test.ts'], { FAKE_SLEEP: '1' }));
-      await until(started(root, 2), 'both runs in flight');
-      const paused = holdBoth(
-        root,
-        `echo "start $(date +%s%N)" >"${mark}"; for _ in $(seq 200); do [ -e "${release}" ] && break; sleep 0.05; done; echo "end $(date +%s%N)" >>"${mark}"`,
+      const source = fs.readFileSync(SCRIPT, 'utf8');
+      expect(source).toContain('TEST_SAFE_ADMITTED=$$ ');
+      const copy = path.join(root, 'scripts/test-safe.sh');
+      fs.mkdirSync(path.dirname(copy));
+      fs.writeFileSync(
+        copy,
+        source.replace('TEST_SAFE_ADMITTED=$$ ', () => 'TEST_SAFE_ADMITTED=$ '),
+        { mode: 0o755 },
       );
-      await until(() => fs.existsSync(mark), 'the command to hold both slots');
-      const phasesBefore = phaseStarts(root);
-      const later = start(root, ['src/a.test.ts']);
-      await until(() => later.stderr().includes('waiting for a free slot'), 'the later run to wait');
-      expect(phaseStarts(root)).toBe(phasesBefore);
-      fs.writeFileSync(release, '');
-      const pauseStatus = await paused;
-      const results = await Promise.all([...inFlight, later].map((r) => r.done));
-      for (const r of results) expect(r.status, r.stderr).toBe(0);
-      expect(pauseStatus).toBe(0);
-      const [pStart, pEnd] = fs
-        .readFileSync(mark, 'utf8')
-        .trim()
-        .split('\n')
-        .map((l) => BigInt(l.split(' ')[1]));
-      const [a, b, c] = records(root, 'vitest').sort((x, y) => (x.start < y.start ? -1 : 1));
-      expect(pStart >= a.end && pStart >= b.end).toBe(true);
-      expect(c.start >= pEnd).toBe(true);
+      for (const rel of [
+        'scripts/heavy-run',
+        'src/heavy-line/line.ts',
+        'container/skills/pr-review-loop/scripts/memory-scope.sh',
+      ]) {
+        fs.mkdirSync(path.dirname(path.join(root, rel)), { recursive: true });
+        fs.copyFileSync(path.resolve(rel), path.join(root, rel));
+      }
+      // Counts entries into the line and stops a sixth, so the old recursion fails this test instead of the host.
+      const entries = path.join(root, 'line-entries');
+      fs.writeFileSync(
+        path.join(root, 'bin/node'),
+        `#!/usr/bin/env bash
+case " $* " in *" run "*) echo run >>"${entries}" ;; esac
+[ "$(cat "${entries}" 2>/dev/null | wc -l)" -le 5 ] || exit 99
+exec ${process.execPath} "$@"
+`,
+        { mode: 0o755 },
+      );
+      const r = await start(root, ['src/a.test.ts'], {}, 'bash', copy).done;
+      expect(r.status, r.stderr).toBe(2);
+      expect(fs.readFileSync(entries, 'utf8')).toBe('run\nrun\n');
+      expect(r.stderr.match(/refused: this command runs inside the admitted run/g)).toHaveLength(1);
+      expect(r.stderr).toMatch(/inside the admitted run p\d+-[a-z0-9]+ \(test-safe\)/);
+      const journal = fs.readFileSync(path.join(root, '.local/state/nanoclaw/heavy-line/journal.log'), 'utf8');
+      expect(journal.match(/"event":"joined"/g)).toHaveLength(1);
+      expect(phaseStarts(root)).toBe(0);
     },
-    scaledTimeout(30_000),
+    scaledTimeout(20_000),
   );
 });
 
@@ -642,9 +625,10 @@ describe('test-safe.sh memory scope', () => {
       expect(r.status, r.stderr).toBe(0);
       const calls = fs.readFileSync(scopeLog, 'utf8').trimEnd().split('\n');
       expect(calls).toHaveLength(1);
-      const unit = calls[0].match(/ (test-safe-\d+-\d+\.scope) fail /)?.[1];
+      const m = / ((heavy-run-p\d+-[a-z0-9]+-test-safe)-(\d+)-\d+\.scope) fail /.exec(calls[0]);
+      const unit = m?.[1];
       expect(calls[0]).toBe(
-        `--user call org.freedesktop.systemd1 /org/freedesktop/systemd1 org.freedesktop.systemd1.Manager StartTransientUnit ssa(sv)a(sa(sv)) ${unit} fail 5 PIDs au 1 ${unit?.split('-')[2]} MemoryMax t ${gib * 1024 ** 3} OOMPolicy s stop Description s test-safe CollectMode s inactive-or-failed 0`,
+        `--user call org.freedesktop.systemd1 /org/freedesktop/systemd1 org.freedesktop.systemd1.Manager StartTransientUnit ssa(sv)a(sa(sv)) ${unit} fail 7 PIDs au 1 ${m?.[3]} MemoryMax t ${gib * 1024 ** 3} CPUWeight t 10 TasksMax t 2048 OOMPolicy s stop Description s ${m?.[2]} CollectMode s inactive-or-failed 0`,
       );
       expect(fs.readFileSync(path.join(fsRoot, 'proc', 'self', 'oom_score_adj'), 'utf8')).toBe('1000');
       const scoped = `cgroup 0::/user.slice/user-${uid}.slice/user@${uid}.service/app.slice/${unit}`;
@@ -658,14 +642,17 @@ describe('test-safe.sh memory scope', () => {
     },
   );
 
-  it('still runs the lint once, unscoped, when the scope fails and its stderr is closed', async () => {
+  it.each([
+    ['open', 'exec bash "$@"'],
+    ['closed', 'exec 2>&-; exec bash "$@"'],
+  ])('refuses the lint, and never runs it, when the scope cannot be had and stderr is %s', async (_how, wrapper) => {
     const { root, scopeEnv } = scopeSandbox();
-    const child = spawn('bash', ['-c', 'exec 2>&-; exec bash "$@"', 'bash', SCRIPT, 'lint'], {
+    const child = spawn('bash', ['-c', wrapper, 'bash', SCRIPT, 'lint'], {
       cwd: root,
       env: env(root, { ...scopeEnv, SCOPE_START: 'quiet', MEMORY_SCOPE_TIMEOUT: '1' }),
       detached: true,
     });
-    expect(await track(child)).toBe(0);
-    expect(records(root, 'pnpm')).toHaveLength(1);
+    expect(await track(child)).toBe(70);
+    expect(records(root, 'pnpm')).toEqual([]);
   });
 });

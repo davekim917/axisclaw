@@ -82,10 +82,10 @@ A failure here does **not** fail a PR by itself: this workflow runs nightly on `
 
 Every workflow job runs on one of two runner lanes on the production host, so the repo's CI costs no GitHub-hosted minutes, except `ci-full.yml`'s suite jobs: those run on Jog unless its fallback sends them here, and its `report` job stays on the trusted lane ([ci-full-on-jog.md](ci-full-on-jog.md)). A job's lane is its `runs-on` label:
 
-| Lane | Label | Runners | Linux user | Jobs |
-|---|---|---|---|---|
-| PR | `nanoclaw-pr` | `r2`, `r3` | `ghrunner-pr` (UID/GID 64002) | everything that runs branch code: `ci.yml`, and `ci-full.yml`'s jobs on its self-hosted lane |
-| Trusted | `nanoclaw-trusted` | `r1` | `ghrunner` (UID/GID 64001) | everything that holds a secret or a write-capable token: labelling, shadow review, main provenance, review metrics, the nightly report |
+| Lane    | Label              | Runners    | Linux user                    | Jobs                                                                                                                                   |
+| ------- | ------------------ | ---------- | ----------------------------- | -------------------------------------------------------------------------------------------------------------------------------------- |
+| PR      | `nanoclaw-pr`      | `r2`, `r3` | `ghrunner-pr` (UID/GID 64002) | everything that runs branch code: `ci.yml`, and `ci-full.yml`'s jobs on its self-hosted lane                                           |
+| Trusted | `nanoclaw-trusted` | `r1`       | `ghrunner` (UID/GID 64001)    | everything that holds a secret or a write-capable token: labelling, shadow review, main provenance, review metrics, the nightly report |
 
 Each lane's runners live under their own `/opt/gh-runner/<rN>` (mode 750, owned by that lane's user), so a PR-lane job cannot read or plant anything in the trusted runner's files. GitHub's guidance is that a persistent self-hosted runner is not clean between jobs; the split confines that to PR-lane jobs, which carry no secrets.
 
@@ -105,25 +105,52 @@ To re-register a runner (for example after the host is rebuilt), fetch a token w
 
 Then start it with `sudo systemctl enable --now gh-runner@<rN>` (trusted) or `gh-runner-pr@<rN>` (PR). A job needing a tool the host lacks fails on the runner; install it host-wide rather than widening a runner's privileges.
 
+### Heavy runs on this host
+
+One admission line, `src/heavy-line/line.ts`, holds the heavy commands host shells run: tests, typechecks, installs, browser runs. A caller declares the whole run's CPUs and memory before it starts, waits until the host has room, and then runs contained, low in the CPU order.
+
+- Run one: `scripts/heavy-run run --cpu <n> --mem <size> [--label <text>] [--no-wait] -- <command>`. `--mem` is a size in bytes, K, M, G or T, read as `memory-scope.sh` reads one. `--no-wait` exits 75 instead of waiting.
+- Watch it: `scripts/heavy-run status` lists what runs, what waits, for how long and why, and the reading it was judged against. A run whose launcher died but whose command or scope still holds processes shows as `launcher gone, still running`. `~/.local/state/nanoclaw/heavy-line/journal.log` records every join, admission, refusal and release with its wait or run time.
+
+Each waiter judges the whole line about once a second under the line's lock:
+
+- **Order.** By class, then arrival; every host shell run is a `worker` (the policy ranks `production` before it). The first run that does not fit holds every run behind it, so a large run is never passed indefinitely. A waiting run that a lowered `limits.json` can never fit is refused at the next pass instead.
+- **Caps.** The declared CPUs of everything running stay within 3/4 of the host's CPUs, and worker runs within 1/2.
+- **CPU pressure.** `/proc/pressure/cpu` some avg10 must be below 30% to start a worker run (60% for production). Load average is never read.
+- **Memory.** MemAvailable, less a floor (the larger of 4 GiB and 10% of RAM), less every running run's declaration, must cover the new declaration. A host shell's run must also fit under the user slice's limit (`memory.max` of `user-<uid>.slice`, the limit that killed every session on 12-07): that limit less what the slice holds that the kernel cannot reclaim (`memory.current` less inactive page cache and reclaimable slab), less the same floor and every running worker declaration. And the slice's own memory pressure (`memory.pressure` some avg10) must be below 10%: reclaim that deep is what stalled the host on 12-07 (memhist recorded 59–77% for five minutes; outside that night its one-minute samples since 12-03 reached 10% twice).
+- **CPU room.** Once anything runs, measured idle CPUs × 0.8, less the full declaration of every run admitted in the last minute, must cover the new declaration. The first run on an empty line skips only this check.
+- A declaration the host can never fit (more CPUs than its cap, more memory than RAM or the user slice's limit less the floor) is refused at once; a missing or stale reading admits nothing.
+
+**Containment.** Every admitted run starts contained, or not at all (`memory-scope.sh` in strict mode):
+
+- From a host login it gets its own transient user scope, `heavy-run-<run id>-<label>-<pid>-<random>.scope`, before its command starts: `MemoryMax` of its declaration, `TasksMax` 2048, `CPUWeight=10`, `OOMPolicy=stop` and `oom_score_adj` 1000. A run that outgrows its declaration is killed alone, and a fork loop stops at the task cap.
+- A run never gets more room than the tightest limit its caller runs under: the smallest `memory.max` on the caller's cgroup or any cgroup above it. A declaration above that limit is refused before anything else, whether or not a scope of its own would share the limit (a 4G run from a 6G caller under a 2G slice is refused, naming the slice).
+- A caller outside the user slice (a container, a service) keeps the run under the limits it runs under, at `oom_score_adj` 1000.
+- A run with no memory limit at all, one whose declaration does not fit, one systemd cannot scope, and one whose `oom_score_adj` cannot be raised are refused with exit 70 and never start, with the reason on stderr. The line keeps 70 and 75 for its own answers, and reports a command's own 70 or 75 as 1.
+
+**Lifetime.** A run's first process enters its scope and reports it, and the command starts only once the line has recorded both, so a launcher that dies first leaves nothing running. The run's place lasts while its launcher or its command lives. When the command exits, the launcher kills what is left in the scope and frees the place once the scope is empty. Once both are gone, any pass of the line kills what is still in the scope and frees the place, so a detached process never holds one; only a process that survives the kill keeps it.
+
+**No nesting.** Nothing started inside an admitted run enters the line again, whether that run is live or gone. `heavy-run` and `test-safe.sh` refuse a command that carries `HEAVY_LINE_HOLD`, runs in a run's scope (the scope's name carries the run's id, and a process cannot leave its cgroup by cleaning its environment), or descends from a live run's launcher or command (a run kept under its caller's limit has no scope), naming the outer run: run the command directly. A script that runs itself again once admitted, as `test-safe.sh` does, first uses the run's single admission (`heavy-run enter`); a second use, a forged one, none, or one from outside the run is refused, so one ticket admits exactly one run. `status --json` never prints an admission. A host restart does not touch the line.
+
+On cgroup v2, `nice` only orders processes inside one cgroup. The scope's `CPUWeight=10` yields to the interactive sessions beside it in `user.slice`, but not to `system.slice`, where the host service and every agent container live; the line's caps and pressure gates are what protect production. `limits.json` in the line's directory may set `totalCpuCap`, `workerCpuCap`, `workerPressure`, `productionPressure`, `memFloorMiB`, `memoryPressure`, `tasksMax` and `cpuWeight`.
+
 ### Local test runs on this host
 
-`scripts/test-safe.sh` is the one way to run vitest or the typed lint on the production host. At most two runs go at a time host-wide, each holding one of two slot locks: `/tmp/nanoclaw-vitest.lock` and `/tmp/nanoclaw-vitest.lock.2`. A run from a checkout older than the second slot takes the first slot's path, so it counts against the same cap. Each run uses two vitest workers at most (`TEST_SAFE_MAX_WORKERS=1` lowers that to one), at idle IO priority and `nice 10`. A run that finds both slots busy waits for one; `TEST_SAFE_NO_WAIT=1` exits 75 instead (the pre-push hook). `scripts/test-safe.sh lint` runs the PR lane's typed lint (`scripts/lint-changed.ts`, which takes the whole tree when the eslint config, a root `tsconfig*.json` or `pnpm-lock.yaml` changed) over the files changed since origin/main, committed or not; the PR lane itself reads the commits only. `lint --all` lints the whole tree. The script refuses the installed host checkout and the full suite.
-
-To pause every test run, for a deploy check say, hold both slots while a command runs: `flock /tmp/nanoclaw-vitest.lock flock /tmp/nanoclaw-vitest.lock.2 <command>`. It waits for the runs holding each slot to finish, and runs start again when the command exits. The command must not itself run `test-safe.sh`, which would wait on the slots its own caller holds. Keep its work in the foreground: a process it leaves running in the background inherits both slot locks and keeps runs paused until that process exits, unless it closes the inherited descriptors.
+`scripts/test-safe.sh` is the one way to run vitest or the typed lint on the production host. Each run waits in the heavy-run line, declaring one CPU per vitest worker and its memory limit (`TEST_SAFE_MEMORY_MAX`, 6G by default), and uses two workers at most (`TEST_SAFE_MAX_WORKERS=1` lowers that to one), at idle IO priority and `nice 10`. `TEST_SAFE_NO_WAIT=1` exits 75 instead of waiting (the pre-push hook, which also skips a run the line could not contain, exit 70). `scripts/test-safe.sh lint` runs the PR lane's typed lint (`scripts/lint-changed.ts`, which takes the whole tree when the eslint config, a root `tsconfig*.json` or `pnpm-lock.yaml` changed) over the files changed since origin/main, committed or not; the PR lane itself reads the commits only. `lint --all` lints the whole tree. The script refuses the installed host checkout and the full suite.
 
 ### Memory limits on this host
 
 The host has no swap, so a process that outgrows memory is killed rather than paged out. Three limits stop one runaway from taking the host down:
 
-- **Per run.** Run from a host login (under `/user.slice/user-<uid>.slice`), `scripts/test-safe.sh` and each `codex exec` run through `codex-exec.sh` move into a transient systemd user scope of their own before starting any work: `test-safe-<pid>-<random>.scope` once a test run holds a slot, before `vitest list`; `codex-exec-<pid>-<random>.scope` for every attempt, and for a resume or fork.
-  - The limit is 6G for a test run (`TEST_SAFE_MEMORY_MAX`) and 8G for a Codex run (`CODEX_EXEC_MEMORY_MAX`). Each limit is an absolute size (e.g. 8G); a run outside the user's own slice, or already under a limit set below that slice, is not scoped. Exact validation rules are in `container/skills/pr-review-loop/scripts/memory-scope.sh` and its tests.
+- **Per run.** Run from a host login (under `/user.slice/user-<uid>.slice`), every run the heavy-run line admits (`scripts/test-safe.sh` included) and each `codex exec` run through `codex-exec.sh` move into a transient systemd user scope of their own before starting any work: `heavy-run-<run id>-<label>-<pid>-<random>.scope` once the line admits a run (`…-test-safe-…` for a test run, before `vitest list`), at `CPUWeight=10` and `TasksMax` 2048; `codex-exec-<pid>-<random>.scope` for every attempt, and for a resume or fork.
+  - The limit is the run's declaration for a line run (6G for a test run, `TEST_SAFE_MEMORY_MAX`) and 8G for a Codex run (`CODEX_EXEC_MEMORY_MAX`). Each limit is an absolute size (e.g. 8G). A Codex run outside the user's own slice, or already under a limit set below that slice, is not scoped; a line run follows the containment rules in [Heavy runs on this host](#heavy-runs-on-this-host). Exact validation rules are in `container/skills/pr-review-loop/scripts/memory-scope.sh` and its tests.
   - `OOMPolicy=stop` ends the whole run, its test workers and builds included, when the kernel kills any process in it.
   - Once in the scope, the run raises its `oom_score_adj` to 1000, so when a limit above it fires first, the kernel kills from the run before an interactive session.
-  - A run that already sits under a memory limit below the user slice, such as a test run a Codex run starts, stays where it is, under that limit.
+  - A Codex run that already sits under a memory limit below the user slice stays where it is, under that limit.
   - The scope's description and start message carry a fixed label. The D-Bus calls carry no part of the command line.
   - `memory-scope.sh` does this with a `busctl` call, bounded at 10 s, that moves the shell itself. If the shell has not moved by then, it cancels the start job systemd may still hold, so the shell cannot move once the work has begun.
-  - CI runners, system services and containers are outside the user slice and run unscoped, as before.
-  - When the scope cannot be had, the work still runs exactly once, unscoped and at its own `oom_score_adj`, and prints one line to stderr saying why. A closed stderr does not stop it.
+  - CI runners, system services and containers are outside the user slice: a Codex run there runs unscoped, as before; a line run stays under the limits above it at `oom_score_adj` 1000 when its declaration fits under the tightest of them, and is refused otherwise.
+  - When the scope cannot be had, a Codex run still runs exactly once, unscoped and at its own `oom_score_adj`, and prints one line to stderr saying why; a line run is refused instead (exit 70), and its command never starts. A closed stderr changes neither.
 - **Interactive sessions.** `user-1001.slice` holds every host login session and herdr under `MemoryMax=40G` (host config, set with `systemctl set-property`).
   - It has no `MemoryHigh`: without swap, a cgroup over `MemoryHigh` stalls rather than being killed.
 - **herdr.** pairfob starts the herdr server as the transient unit `pairfob-herdr-<hex>.service`. Its default `OOMPolicy=stop` ends every session when the kernel kills a single process in it.

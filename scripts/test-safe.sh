@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
-# The one supported way to run vitest (or the typed lint) on a host that also runs production:
-# at most two runs at a time host-wide, each holding one of two slot locks, at idle IO priority and nice 10,
-# on two workers at most. Idle priority stalls any test during a host IO burst, so vitest's limits are
+# The one supported way to run vitest (or the typed lint) on a host that also runs production: each run waits its
+# turn in the host's heavy-run line (src/heavy-line/line.ts) declaring one CPU per worker and its memory limit, then
+# runs at idle IO priority and nice 10, on two workers at most. Idle priority stalls any test during a host IO burst, so vitest's limits are
 # three times their defaults.
 #
 #   scripts/test-safe.sh <test files or filters...> [vitest flags]
@@ -12,20 +12,16 @@
 # the tests that import a file this branch changed since origin/main, committed or not. TEST_SAFE_MAX_WORKERS
 # lowers the worker count to 1. `lint` runs the typed lint over the files changed since origin/main, committed or
 # not (scripts/lint-changed.ts, which lints the whole tree when the eslint config, a root tsconfig or the lockfile
-# changed); `lint --all` lints the whole tree. A run waits for a free slot; TEST_SAFE_NO_WAIT=1 exits 75 instead, for a
-# caller that must not block (the pre-push hook).
+# changed); `lint --all` lints the whole tree. A run waits until the line admits it; TEST_SAFE_NO_WAIT=1 exits 75
+# instead, for a caller that must not block (the pre-push hook).
 #
-# The slots are /tmp/nanoclaw-vitest.lock, which a run from an older checkout also takes, and
-# /tmp/nanoclaw-vitest.lock.2. To pause every run, hold both while a foreground command runs (it must not run
-# this script): flock /tmp/nanoclaw-vitest.lock flock /tmp/nanoclaw-vitest.lock.2 <command>. TEST_SAFE_LOCK moves
-# both slots, for tests of this script only.
-#
-# Run from a host login (under /user.slice/user-<uid>.slice), a run moves into its own transient scope,
-# test-safe-<pid>-<random>.scope, once it holds a slot and before it asks vitest for anything. The scope's MemoryMax is
-# TEST_SAFE_MEMORY_MAX (default 6G; infinity runs it unscoped), at oom_score_adj 1000. A run that passes the limit is
-# killed with every worker it started, instead of growing into the memory the interactive sessions share. A run
-# started inside a Codex run's scope stays in it, under that run's limit.
+# The run declares TEST_SAFE_MEMORY_MAX (default 6G) and is contained at that size (scripts/heavy-run). The line
+# starts this script a second time as the admitted command, inside the run, before it asks vitest for anything; that
+# copy uses the run's single admission first, and one that cannot is refused. Inside any admitted run, this script is
+# refused: the line takes no entry from inside.
 set -euo pipefail
+
+orig_args=("$@")
 
 die() {
   echo "test-safe: $*" >&2
@@ -50,11 +46,10 @@ case "$workers" in
   *) die "TEST_SAFE_MAX_WORKERS must be 1 or 2, got '$workers'" ;;
 esac
 
-lock="${TEST_SAFE_LOCK:-/tmp/nanoclaw-vitest.lock}"
 here=${BASH_SOURCE[0]%/*}
 [ "$here" != "${BASH_SOURCE[0]}" ] || here=.
-# shellcheck source=../container/skills/pr-review-loop/scripts/memory-scope.sh
-. "$here/../container/skills/pr-review-loop/scripts/memory-scope.sh"
+here=$(cd "$here" && pwd)
+heavy_run="$here/heavy-run"
 throttle=(ionice -c3 nice -n 10)
 
 mode=files
@@ -105,40 +100,16 @@ else
 fi
 
 cd "$root"
-# lock_or_busy <flock args...>: 0 when taken, 75 when another holder has it. Any other flock failure
-# (missing binary, bad descriptor) is a refusal, never a busy lock that a no-wait caller reads as "skip".
-lock_or_busy() {
-  local status=0
-  flock -E 75 "$@" || status=$?
-  [ "$status" -eq 0 ] || [ "$status" -eq 75 ] || die "could not take $lock or $lock.2 (flock exited $status)"
-  return "$status"
-}
-
-exec 9>>"$lock" 8>>"$lock.2"
-admitted() {
-  if lock_or_busy -n 9; then
-    exec 8>&-
-    return 0
-  fi
-  if lock_or_busy -n 8; then
-    exec 9>&-
-    return 0
-  fi
-  return 1
-}
-announced=0
-until admitted; do
-  if [ "${TEST_SAFE_NO_WAIT:-0}" = 1 ]; then
-    echo "test-safe: both run slots ($lock, $lock.2) are busy; not waiting (TEST_SAFE_NO_WAIT=1)" >&2
-    exit 75
-  fi
-  if [ "$announced" = 0 ]; then
-    echo "test-safe: both run slots ($lock, $lock.2) are busy; waiting for a free slot" >&2
-    announced=1
-  fi
-  sleep 1
-done
-memory_scope_enter test-safe TEST_SAFE_MEMORY_MAX 6G
+command -v node >/dev/null 2>&1 || die "node is not on PATH, and the heavy-run line runs on it"
+# The marker names the line's process, which this shell becomes; the copy the line starts is its child.
+if [ "${TEST_SAFE_ADMITTED:-}" != "$PPID" ]; then
+  no_wait=()
+  [ "${TEST_SAFE_NO_WAIT:-0}" = 0 ] || no_wait=(--no-wait)
+  TEST_SAFE_ADMITTED=$$ exec "$BASH" "$heavy_run" run --cpu "$workers" \
+    --mem "${TEST_SAFE_MEMORY_MAX:-6G}" --label test-safe "${no_wait[@]}" -- bash "$here/test-safe.sh" "${orig_args[@]}"
+fi
+"$BASH" "$heavy_run" enter || exit 2
+unset TEST_SAFE_ADMITTED HEAVY_LINE_ADMISSION
 
 list() {
   "${throttle[@]}" "$vitest" list --filesOnly "$@"
@@ -169,12 +140,4 @@ elif [ "$mode" = changed ]; then
   cmd=("${run[@]}" "${files[@]}" "$@")
 fi
 
-# In no-wait mode 75 means "lock busy" to the caller, so a check that itself
-# exits 75 must not reach it unchanged.
-if [ "${TEST_SAFE_NO_WAIT:-0}" = 1 ]; then
-  run_status=0
-  "${throttle[@]}" "${cmd[@]}" || run_status=$?
-  [ "$run_status" -ne 75 ] || run_status=1
-  exit "$run_status"
-fi
 exec "${throttle[@]}" "${cmd[@]}"
