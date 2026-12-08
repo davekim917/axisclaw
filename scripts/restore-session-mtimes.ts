@@ -15,6 +15,7 @@
  * mtime still match the manifest, writes a preimage manifest before touching
  * anything, and is a no-op on rerun.
  */
+import { randomBytes } from 'crypto';
 import fs from 'fs';
 import path from 'path';
 import { pathToFileURL } from 'url';
@@ -290,6 +291,23 @@ export interface ExecuteResult {
  * Every entry is pinned by inode AND mtime, so anything that moved since the dry-run is reported,
  * not acted on. The utimes runs inside the storage manager's exclusive cleanup claim.
  */
+/** Linux's NAME_MAX: the longest basename a file may have. */
+const MAX_BASENAME_BYTES = 255;
+
+/**
+ * Beside the manifest, never derived from its name alone (a rerun would truncate the real preimage), unique per run even
+ * within one millisecond, and short enough to create: a long manifest name gives up the end of its stem.
+ */
+function defaultPreimagePath(manifestPath: string): string {
+  const suffix = `.preimage.${Date.now()}-${randomBytes(8).toString('hex')}.json`;
+  const base = path.basename(manifestPath);
+  const stem = Buffer.from(base.replace(/\.json$/, ''));
+  const kept = new TextDecoder()
+    .decode(stem.subarray(0, MAX_BASENAME_BYTES - Buffer.byteLength(suffix)))
+    .replace(/\u{FFFD}+$/u, '');
+  return manifestPath.slice(0, manifestPath.length - base.length) + kept + suffix;
+}
+
 export function executeRestore(manifestPath: string, preimagePath?: string): ExecuteResult {
   const manifest = readManifest(manifestPath);
   const actionable: Array<{ entry: RestoreEntry; path: string }> = [];
@@ -300,8 +318,7 @@ export function executeRestore(manifestPath: string, preimagePath?: string): Exe
     missing: 0,
     claimBusy: 0,
     unsafePath: 0,
-    // Never derived from the manifest name: a rerun would truncate the real preimage.
-    preimagePath: preimagePath ?? `${manifestPath.replace(/\.json$/, '')}.preimage.${Date.now()}.json`,
+    preimagePath: preimagePath ?? defaultPreimagePath(manifestPath),
   };
 
   for (const entry of manifest.entries) {

@@ -8,7 +8,7 @@ import { afterEach, describe, expect, it } from 'vitest';
 import { allowSubprocess, enforceHermeticity } from '../src/test-hermeticity.js';
 import { scaledTimeout } from '../src/test-timeout-scale.js';
 
-import { checkLineCitation, citationRuns, gitRead } from './lib/doc-citations.js';
+import { checkLineCitation, citationRuns, GitObjects, gitRead } from './lib/doc-citations.js';
 
 allowSubprocess(['git']);
 enforceHermeticity();
@@ -53,6 +53,7 @@ function resolveCitedPath(cited: string, doc: string, tracked: ReadonlySet<strin
 }
 
 function docCitationProblems(root: string, docs?: readonly string[]): string[] {
+  const git = new GitObjects(root);
   const all = trackedFiles(root);
   const deletedNames = new Set(
     (gitRead(root, ['log', '--format=', '--name-only', '--no-renames', '--diff-filter=D']) ?? '')
@@ -92,7 +93,7 @@ function docCitationProblems(root: string, docs?: readonly string[]): string[] {
             problems.push(`${where}: cites \`${cited}\`, but no tracked file has that path`);
             continue;
           }
-          const check = checkLineCitation(root, { ...link, file: resolved.file }, `\`${cited}\``);
+          const check = checkLineCitation(git, { ...link, file: resolved.file }, `\`${cited}\``);
           if (check.ok === 'skipped') console.warn(`doc-citations: skipping ${check.reason}; not checked`);
           else if (!check.ok) problems.push(`${where}: ${check.problem}`);
         }

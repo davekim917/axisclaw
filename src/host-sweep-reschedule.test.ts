@@ -186,15 +186,16 @@ describe('host sweep reschedule', () => {
     const tickEnded = (n: number) =>
       vi.waitFor(() => expect(_lastSweepTickStatsForTesting().ticks).toBe(ticksBefore + n), { timeout: 30_000 });
     startHostSweep();
-    await vi.waitFor(() => expect(mockRunReconcilerSweep).toHaveBeenCalledTimes(1));
     await tickEnded(1);
+    expect(mockRunReconcilerSweep).toHaveBeenCalledTimes(1);
 
     // The whole point: a second tick happens after a throwing first one.
     await vi.advanceTimersByTimeAsync(SWEEP_INTERVAL_MS);
-    await vi.waitFor(() => expect(mockRunReconcilerSweep).toHaveBeenCalledTimes(2));
     await tickEnded(2);
+    expect(mockRunReconcilerSweep).toHaveBeenCalledTimes(2);
     await vi.advanceTimersByTimeAsync(SWEEP_INTERVAL_MS);
-    await vi.waitFor(() => expect(mockRunReconcilerSweep).toHaveBeenCalledTimes(3));
+    await tickEnded(3);
+    expect(mockRunReconcilerSweep).toHaveBeenCalledTimes(3);
   });
 
   // A tick that never SETTLES, where the case above throws. Live 2026-09-11: a

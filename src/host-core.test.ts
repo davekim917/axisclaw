@@ -631,12 +631,12 @@ describe('router', () => {
       message: { id: 'msg-fan', kind: 'chat', content: JSON.stringify({ text: 'hello all' }), timestamp: now() },
     });
 
-    // Both agents should now have their own session and be woken.
+    // Both agents should now have their own session and be woken, with the first spawn still held open.
     try {
-      await vi.waitFor(() => expect(wakeContainer).toHaveBeenCalledTimes(2));
+      await routed;
+      expect(wakeContainer).toHaveBeenCalledTimes(2);
     } finally {
       firstSpawned(true);
-      await routed;
     }
 
     const { getSessionsByAgentGroup } = await import('./db/sessions.js');

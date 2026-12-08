@@ -21,6 +21,12 @@ function git(cwd: string, ...args: string[]): string {
       'init.defaultBranch=main',
       '-c',
       'protocol.file.allow=always',
+      // A commit otherwise starts auto-maintenance, which newer git detaches: it can still be writing under .git when
+      // a test fingerprints the tree.
+      '-c',
+      'maintenance.auto=false',
+      '-c',
+      'gc.auto=0',
       ...args,
     ],
     { cwd, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] },

@@ -1031,7 +1031,7 @@
 "src/guard/guard.ts":{"diff":19,"mode":"100644","sha256":"3ccdf7f0f24ed1476b900c216ca390605aa7b330d3424dbca159764572cbc823"},
 "src/guard/index.ts":{"diff":0,"mode":"100644","sha256":"92aad589ba970996d9b8efd16a2088bf101c5eb0b909347ab5f668b45fc20b4d"},
 "src/guard/types.ts":{"diff":0,"mode":"100644","sha256":"95afc1ae8f828dabd97aa67000ce17ae933edcc5d6e4c4a2649bceb17db81339"},
-"src/host-core.test.ts":{"diff":604,"mode":"100644","sha256":"58efe96b8a632fd3774c85617823a17ea8f8384ae0f6622fcac65e1476a5546b"},
+"src/host-core.test.ts":{"diff":606,"mode":"100644","sha256":"b9f70742a19b058390dc45ee3262291d33f9d491d14f6fb96b140adb23268041"},
 "src/host-instance.test.ts":{"diff":171,"mode":"100644","sha256":"35850b3e8a7f3f2103b834090447636f55da8137a1d7675b17e08ff5f1cfa2ba"},
 "src/host-instance.ts":{"diff":0,"mode":"100644","sha256":"bcb5a1646ae357aaa0aeedd0312b4e7fc65a1f04a725fb16c2ca19966fa9873c"},
 "src/host-lifecycle.test.ts":{"diff":81,"mode":"100644","sha256":"600333f7416eb04e4d540f7c9314e965e1eef102df7532222263483a816c5a8c"},

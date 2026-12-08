@@ -7,7 +7,7 @@ import os from 'os';
 import path from 'path';
 
 import Database from 'better-sqlite3';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import {
   chooseRestoreTarget,
@@ -231,6 +231,47 @@ describe('restore-session-mtimes', () => {
       mtimeMs: BURST_CENTER,
     });
     expect(fs.statSync(path.join(dir, 'inbound.db')).mtimeMs).toBe(JUNE);
+  });
+
+  it('keeps two executions in the same millisecond on separate preimages', () => {
+    makeSession('sess-burst', { inboundMtimeMs: BURST_CENTER, outboundMtimeMs: JUNE });
+    const manifestPath = path.join(tmpRoot, 'manifest.json');
+    fs.writeFileSync(manifestPath, JSON.stringify(plan(), null, 2));
+    vi.spyOn(Date, 'now').mockReturnValue(1_796_000_000_000);
+    try {
+      const first = executeRestore(manifestPath);
+      const second = executeRestore(manifestPath);
+      expect(second.preimagePath).not.toBe(first.preimagePath);
+      expect(JSON.parse(fs.readFileSync(first.preimagePath, 'utf-8')).entries).toHaveLength(1);
+    } finally {
+      vi.restoreAllMocks();
+    }
+  });
+
+  it('keeps the preimage name creatable for a manifest whose stem is 220 bytes', () => {
+    makeSession('sess-burst', { inboundMtimeMs: BURST_CENTER, outboundMtimeMs: JUNE });
+    const stem = 'm'.repeat(220);
+    const manifestPath = path.join(tmpRoot, `${stem}.json`);
+    fs.writeFileSync(manifestPath, JSON.stringify(plan(), null, 2));
+
+    const result = executeRestore(manifestPath);
+
+    const name = path.basename(result.preimagePath);
+    expect(Buffer.byteLength(name)).toBeLessThanOrEqual(255);
+    expect(name.startsWith('m'.repeat(200))).toBe(true);
+    expect(JSON.parse(fs.readFileSync(result.preimagePath, 'utf-8')).entries).toHaveLength(1);
+  });
+
+  it('writes the default preimage beside the manifest the filesystem reaches, even through a symlink and ..', () => {
+    makeSession('sess-burst', { inboundMtimeMs: BURST_CENTER, outboundMtimeMs: JUNE });
+    const real = path.join(tmpRoot, 'real', 'nested');
+    fs.mkdirSync(real, { recursive: true });
+    fs.writeFileSync(path.join(tmpRoot, 'real', 'manifest.json'), JSON.stringify(plan(), null, 2));
+    fs.symlinkSync(real, path.join(tmpRoot, 'via'));
+
+    const result = executeRestore(`${tmpRoot}/via/../manifest.json`);
+
+    expect(fs.existsSync(path.join(tmpRoot, 'real', path.basename(result.preimagePath)))).toBe(true);
   });
 
   it('refuses an explicit preimage path that already exists', () => {
