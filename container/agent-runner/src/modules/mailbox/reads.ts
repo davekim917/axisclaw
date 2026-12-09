@@ -75,12 +75,19 @@ export function readDeliveredRow(messageOutId: string): DeliveredRow | undefined
     | undefined;
 }
 
+/** One outbound row's kind and stored content, or undefined when there is none. */
+export function readOutboundRow(id: string): { kind: string; content: string } | undefined {
+  return (
+    (getOutboundDb().prepare('SELECT kind, content FROM messages_out WHERE id = ?').get(id) as {
+      kind: string;
+      content: string;
+    } | null) ?? undefined
+  );
+}
+
 /** The stored content of one outbound row, or undefined when there is none. */
 export function readOutboundContent(id: string): string | undefined {
-  const row = getOutboundDb().prepare('SELECT content FROM messages_out WHERE id = ?').get(id) as
-    | { content: string }
-    | undefined;
-  return row?.content;
+  return readOutboundRow(id)?.content;
 }
 
 /** Highest outbound seq written so far, 0 when none — a watermark for `hasChatOutboundAfter`. */

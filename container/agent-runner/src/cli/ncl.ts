@@ -15,6 +15,7 @@ import '../modules/index.js';
 import { getAgentMailbox, readMailboxContext } from '../mailbox/index.js';
 import type { AgentMailbox } from '../mailbox/types.js';
 
+import { checkRequest, EXIT_STATUS_UNKNOWN, timeoutMessage, unresolvedMessage } from './request-status.js';
 import { readStdinJsonArgs, StdinJsonInputError, type StdinJsonStream } from './stdin-json.js';
 
 // ---------------------------------------------------------------------------
@@ -27,7 +28,7 @@ type RequestFrame = {
   args: Record<string, unknown>;
 };
 
-type ResponseFrame =
+export type ResponseFrame =
   // `human` mirrors src/cli/frame.ts: an optional server-rendered string we
   // print verbatim instead of running our own (drift-prone) formatter.
   | { id: string; ok: true; data: unknown; human?: string }
@@ -36,6 +37,8 @@ type ResponseFrame =
 // ---------------------------------------------------------------------------
 // Mailbox transport
 // ---------------------------------------------------------------------------
+
+const RESPONSE_DEADLINE_MS = 30_000;
 
 function generateId(): string {
   return `cli-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
@@ -150,10 +153,11 @@ function printUsage(): void {
   process.stdout.write(
     [
       'Usage: ncl <command> [--key value ...] [--stdin-json] [--json]',
+      '       ncl check-request <request-id> [--json]',
       '',
       '  --stdin-json  Read one bounded JSON object from stdin and merge it with argv flags.',
       '',
-      'Run `ncl help` to list available commands.',
+      'Run `ncl help` to list available commands. check-request reads the outcome of a request that timed out.',
       '',
     ].join('\n'),
   );
@@ -238,9 +242,15 @@ function formatHuman(resp: ResponseFrame): string {
 export async function main(
   argv = process.argv.slice(2),
   stdin: StdinJsonStream & { isTTY?: boolean } = process.stdin,
+  responseDeadlineMs = RESPONSE_DEADLINE_MS,
 ): Promise<void> {
   if (argv.length === 0 || argv[0] === '--help' || argv[0] === '-h') {
     printUsage();
+    return;
+  }
+
+  if (argv[0] === 'check-request') {
+    await checkRequestCommand(argv.slice(1));
     return;
   }
 
@@ -261,30 +271,59 @@ export async function main(
   try {
     const requestId = generateId();
     await writeRequest(mailbox, { id: requestId, command, args: requestArgs });
-    const resp = await pollResponse(mailbox, requestId, 30_000);
+    const resp = await pollResponse(mailbox, requestId, responseDeadlineMs);
 
     if (!resp) {
-      process.stderr.write('ncl: command timed out after 30s\n');
-      process.exitCode = 2;
+      process.stderr.write(timeoutMessage(requestId, responseDeadlineMs));
+      process.exitCode = EXIT_STATUS_UNKNOWN;
       return;
     }
-
-    if (json) {
-      process.stdout.write(JSON.stringify(resp, null, 2) + '\n');
-    } else if (resp.ok && resp.human !== undefined) {
-      // Server-rendered view — print verbatim.
-      process.stdout.write(resp.human + '\n');
-    } else {
-      const output = formatHuman(resp);
-      if (!resp.ok) {
-        process.stderr.write(output);
-        process.exitCode = 1;
-        return;
-      }
-      process.stdout.write(output);
-    }
+    printResponse(resp, json);
   } finally {
     await mailbox.stop();
+  }
+}
+
+async function checkRequestCommand(argv: string[]): Promise<void> {
+  const json = argv.includes('--json');
+  const ids = argv.filter((a) => a !== '--json');
+  if (ids.length !== 1 || ids[0]!.startsWith('--')) {
+    process.stderr.write('ncl: usage: ncl check-request <request-id> [--json]\n');
+    process.exitCode = 2;
+    return;
+  }
+  const requestId = ids[0]!;
+
+  const context = await readMailboxContext();
+  const mailbox = getAgentMailbox();
+  await mailbox.start(context);
+  try {
+    const status = await checkRequest(mailbox, requestId);
+    if (status.state === 'answered') {
+      printResponse(status.frame, json);
+      return;
+    }
+    process.stderr.write(unresolvedMessage(requestId, status));
+    process.exitCode = status.state === 'unknown-request' ? 2 : EXIT_STATUS_UNKNOWN;
+  } finally {
+    await mailbox.stop();
+  }
+}
+
+function printResponse(resp: ResponseFrame, json: boolean): void {
+  if (json) {
+    process.stdout.write(JSON.stringify(resp, null, 2) + '\n');
+  } else if (resp.ok && resp.human !== undefined) {
+    // Server-rendered view — print verbatim.
+    process.stdout.write(resp.human + '\n');
+  } else {
+    const output = formatHuman(resp);
+    if (!resp.ok) {
+      process.stderr.write(output);
+      process.exitCode = 1;
+      return;
+    }
+    process.stdout.write(output);
   }
 }
 

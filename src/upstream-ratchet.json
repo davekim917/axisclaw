@@ -377,7 +377,7 @@
 "container/agent-runner/scripts/sdk-capture/extract-fixtures.ts":{"diff":96,"mode":"100644","sha256":null,"deleted":true},
 "container/agent-runner/scripts/sdk-capture/run-battery.ts":{"diff":287,"mode":"100644","sha256":null,"deleted":true},
 "container/agent-runner/scripts/sdk-signal-probe.ts":{"diff":0,"mode":"100644","sha256":"9b24e9573bcb69f7739551bf0ab70252bf38afbc004d38935d53fe03bf29460d"},
-"container/agent-runner/src/cli/ncl.ts":{"diff":101,"mode":"100644","sha256":"407a25c3de1c4e9b41842750957c3344f2438845569d4ee0c27e9c362d3d033d"},
+"container/agent-runner/src/cli/ncl.ts":{"diff":174,"mode":"100644","sha256":"6ac987a966d4805d2c75fca13b4a9353ef133561a19da8d2e82d606f81f783c0"},
 "container/agent-runner/src/cli/stdin-json.test.ts":{"diff":13,"mode":"100644","sha256":"5da053da26627a49f6f758f57564567b278716f6b6f87d969bc1d9c01599bfd2"},
 "container/agent-runner/src/cli/stdin-json.ts":{"diff":14,"mode":"100644","sha256":"f50f409099f23edad257806f077921a633502955d67eb5554cc81214f09e20b7"},
 "container/agent-runner/src/compact-instructions.test.ts":{"diff":52,"mode":"100644","sha256":"fb7ab7c516742ddf00ebb37fa263129c5b10943d1bb47c7e64b07b7b273c13b7"},
