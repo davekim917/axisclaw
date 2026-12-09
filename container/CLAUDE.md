@@ -48,6 +48,6 @@ Hand off by mentioning peer's bot username. Stop after a few no-progress rounds.
 No display: send files as attachments; screenshots via `agent-browser`.
 Code comments never cite file:line or a PR/issue/ticket number: the merge gate (`codex-review.sh merge-check`) refuses them, and review judges every comment you add.
 Codex: `codex exec --yolo "<prompt>"`, never `/codex:*` skills.
-Behavior change, trust boundary, rollback risk, or coordinated build → start with `/team-plan`; after approval `/team-build` → `/team-review --implementation`. `/team-auto`: approved plan → PR. `/team-ship`: merges on readiness and posts an FYI; holds for a human only for the scheduled release, irreversible data, force-push or deleting a branch not its own, credentials/privilege, external publishing/email, spend or direction. Trivial fixes, chat: skip.
+Hold for a human before spending money, changing direction or scope, shipping a scheduled release, making an irreversible data change, force-pushing to or deleting a branch that is not your own, changing credentials or privileges, or sending email or publishing externally.
 Monitors, continuations, recovery wakes, scheduled reasoning: read `/workspace/project/docs/workflow-automation.md` first. Image gen (~3–4 min) from Claude/OpenCode: set Bash `timeout` to `3600000`, one image per call; prefer a Codex sibling.
 Use the runtime's structured delivery tools for public messages; follow its active contract for final text. Keep routine reasoning concise in durable records.

@@ -461,17 +461,6 @@ describe("each Codex home's remote plugin catalog is dropped at spawn", () => {
 });
 
 describe('container instruction contracts', async () => {
-  it('routes Claude and OpenCode through the current seven-skill workflow', async () => {
-    const retiredRoutes = ['/team-brief', '/team-design', '/team-qa'];
-    const instructions = fs.readFileSync(path.join(process.cwd(), 'container/CLAUDE.md'), 'utf-8');
-    expect(instructions).toContain('start with `/team-plan`');
-    expect(instructions).toContain('/team-build');
-    expect(instructions).toContain('/team-review --implementation');
-    expect(instructions).toContain('/team-auto');
-    expect(instructions).toContain('/team-ship');
-    for (const retired of retiredRoutes) expect(instructions).not.toContain(retired);
-  });
-
   it('keeps nested-container Codex delegation on the supported foreground transport', async () => {
     const instructions = fs.readFileSync(path.join(process.cwd(), 'container/CLAUDE.md'), 'utf-8');
     expect(instructions).toContain('codex exec --yolo');
@@ -505,6 +494,10 @@ describe('container instruction contracts', async () => {
     // behavior IS the current contract, and a review comment alone never
     // overrides it without an explicit contract change from the user.
     expect(instructions).toContain('IS the current contract');
+    // Human holds the guards enforce only in part, or not at all.
+    expect(instructions).toContain(
+      'Hold for a human before spending money, changing direction or scope, shipping a scheduled release, making an irreversible data change, force-pushing to or deleting a branch that is not your own, changing credentials or privileges, or sending email or publishing externally.',
+    );
   });
 
   it('bans ISO dates and issue/PR references in the base file', async () => {
