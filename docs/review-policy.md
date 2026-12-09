@@ -465,6 +465,13 @@ changes an existing test states the contract change it makes; one that only
 weakens a test to pass is rejected. The check reads repository code (the
 existing system usually lives outside the diff), never production data.
 
+It is P1 only for a clear second system (logger, counter, retry, config reader, tracker) or a near-copy of a file or component beside an existing one, and the finding names that existing one; every other shape stays below P1. A one-job warehouse or runner where an existing one fits is P1 the same way on any PR, fix or feature ([the shape](#workarounds-where-the-design-should-change)).
+
+## Hygiene checks
+
+Dead code, copy-paste clones, `file:line` citations and PR-number history in comments, model or effort names in agent instructions (`container/CLAUDE.md`, `spawn-template.md`, `*.instructions.md`, container `SKILL.md`s), `@`-imports in tracked `CLAUDE.md`/`AGENTS.md` files (Codex reads them as literal text: link the doc in prose), and `/home/` or `/tmp/claude-` paths in test imports are flagged in CI by `scripts/hygiene/run.ts`.
+A tracked `CLAUDE.md`, `AGENTS.md` or `CLAUDE.local.md` over 24,000 bytes is flagged too: agy loads each rule file only up to that size and cuts the rest.
+
 ## Reporting shape
 
 For reviewers whose prompt we compose (the bot's is OpenAI's — see above):

@@ -365,6 +365,24 @@ export function atImportFindings(root: string, exempt: Exempt): Finding[] {
     );
 }
 
+const AGY_RULE_FILE_LIMIT_BYTES = 24_000;
+
+/** agy loads each rule file only up to this size and drops the rest without telling the agent. */
+export function instructionSizeFindings(root: string): Finding[] {
+  return trackedInstructionFiles(root).flatMap((file) => {
+    const bytes = fs.statSync(path.join(root, file)).size;
+    if (bytes <= AGY_RULE_FILE_LIMIT_BYTES) return [];
+    return [
+      {
+        check: 'instructions' as const,
+        kind: 'over-agy-limit',
+        location: file,
+        message: `${bytes} bytes; agy cuts a rule file at ${AGY_RULE_FILE_LIMIT_BYTES} bytes, so agy sessions never see the rest: move reference detail into docs/`,
+      },
+    ];
+  });
+}
+
 const TEST_ROOTS = ['src', 'setup', 'scripts', 'container', 'dashboard', 'tests', '.claude/skills'];
 const TEST_FILE = /\.test\.[cm]?[jt]sx?$/;
 const MODULE_LOADERS = new Set([
@@ -498,6 +516,7 @@ export function hygieneFindings(root: string, exempt: Exempt): Finding[] {
     ),
     ...modelNameFindings(root, exempt),
     ...atImportFindings(root, exempt),
+    ...instructionSizeFindings(root),
     ...testImportFindings(root),
   ];
 }

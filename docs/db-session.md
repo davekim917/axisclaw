@@ -15,7 +15,7 @@ data/v2-sessions/<agent_group_id>/<session_id>/
     inbound.db-journal    ← SQLite's rollback journal, when a write is in flight
   inbound.db              ← hard link to .host/inbound.db (same inode)
   outbound.db             ← container writes, host reads (read-only open)
-  .heartbeat              ← mtime touched by container (not a DB write)
+  .heartbeat              ← mtime touched by container (not a DB write); /workspace/.heartbeat inside it
   inbox/<message_id>/     ← user attachments, decoded from inbound message content
   outbox/<message_id>/    ← attachments the agent produced
 ```

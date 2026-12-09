@@ -15,6 +15,7 @@ import {
   exemptFiles,
   growthBase,
   hygieneFindings,
+  instructionSizeFindings,
   jscpdFindings,
   knipFindings,
   modelNameFindings,
@@ -476,6 +477,41 @@ describe('at-import', () => {
     } finally {
       vi.unstubAllEnvs();
     }
+  });
+});
+
+describe("instruction files over agy's 24,000-byte rule-file limit", () => {
+  function tracked(files: Record<string, string>): string {
+    const root = project('instruction-size', files);
+    git(root, 'init', '-q');
+    git(root, 'add', '-A');
+    return root;
+  }
+
+  it('fails a file one byte past the limit that agy would truncate, and passes one exactly at it', () => {
+    const root = tracked({ 'CLAUDE.md': 'x'.repeat(24_001), 'container/CLAUDE.md': 'x'.repeat(24_000) });
+    expect(summary(instructionSizeFindings(root))).toEqual([
+      'over-agy-limit CLAUDE.md 24001 bytes; agy cuts a rule file at 24000 bytes, so agy sessions never see the rest: move reference detail into docs/',
+    ]);
+  });
+
+  it('measures bytes, not characters, as agy does', () => {
+    const root = tracked({ 'CLAUDE.md': '⚠'.repeat(8_001) });
+    expect(summary(instructionSizeFindings(root))).toEqual([
+      'over-agy-limit CLAUDE.md 24003 bytes; agy cuts a rule file at 24000 bytes, so agy sessions never see the rest: move reference detail into docs/',
+    ]);
+  });
+
+  it('reports AGENTS.md linked to CLAUDE.md once and every other tracked instruction file, and skips untracked ones', () => {
+    const root = tracked({ 'CLAUDE.md': 'x'.repeat(30_000), 'docs/CLAUDE.local.md': 'x'.repeat(30_000) });
+    fs.symlinkSync('CLAUDE.md', path.join(root, 'AGENTS.md'));
+    git(root, 'add', 'AGENTS.md');
+    fs.mkdirSync(path.join(root, 'groups', 'main'), { recursive: true });
+    fs.writeFileSync(path.join(root, 'groups', 'main', 'CLAUDE.md'), 'x'.repeat(30_000));
+    expect(instructionSizeFindings(root).map((finding) => finding.location)).toEqual([
+      'CLAUDE.md',
+      'docs/CLAUDE.local.md',
+    ]);
   });
 });
 

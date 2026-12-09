@@ -14,6 +14,10 @@ ncl integrations refresh
 ncl integrations remove --name <n> [--delete-secret]
 ```
 
+## In brief
+
+**Remote MCP servers use OAuth, not a pasted key**: `ncl integrations login|complete|list|remove` runs MCP authorization (discovery → dynamic client registration → PKCE authorization-code), writes the access token into the group's bearer secret, and a sweep duty keeps it fresh. `ncl integrations add-client` does the same for an API that issues tokens for a client id and secret (Looker), read once from named host env vars; `ncl secrets intake --client-credentials <name>` takes a rotated pair through the form, into the host store. The refresh token is host-side (`data/mcp-oauth/`, 0600) because OneCLI secret values are **write-only** — `PATCH /v1/secrets/{id}` exists, no read route does.
+
 ## What it fixes
 
 A remote MCP server authenticates with a short-lived OAuth access token. Before this, the operator

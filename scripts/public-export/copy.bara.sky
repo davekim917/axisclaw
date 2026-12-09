@@ -92,6 +92,8 @@ PRODUCT_FILES = glob(
         # reports the feature unavailable, and the feature's doc stays private with it.
         "src/modules/voice-call/live.ts",
         "docs/voice-call.md",
+        # This install's host operations: CI runners, logs, the operator's process.
+        "docs/host-operations.md",
         # This install's fleet MCP defaults; public-overlay/ ships an empty set in their place.
         "src/fleet-mcp-default-servers.ts",
         "src/fleet-mcp-default-servers.test.ts",

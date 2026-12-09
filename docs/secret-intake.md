@@ -13,6 +13,10 @@ ncl secrets intake-status --id <si-…>
 ncl secrets grant --name <n> [--groups <ids>] [--workgroups <ids>]
 ```
 
+## In brief
+
+**API keys arrive through a form, never chat**: `ncl secrets intake` posts a card whose Slack or Discord modal writes the value straight to the vault; where the card goes (the requesting thread or a DM) is decided in `src/modules/secret-intake/service.ts` and described under [Who may enter a secret](#who-may-enter-a-secret); an owner, global admin, or admin of the requesting agent's group may enter a new secret, and a lane token's `--entered-by` user that one intake, new or rotation, while still a qualifying scoped admin; rotation is otherwise owner/global admin only, and the requester never sees the value. `ncl secrets grant` adds an existing name to groups/workgroups. Pending intakes are in memory — a host restart expires them.
+
 ## Flow
 
 1. `intake` validates the name, the injection rule and the grant targets, checks the vault (a new name must

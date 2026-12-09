@@ -20,7 +20,7 @@ The two handles share one connection, so transactions stay raw until PR 6. A dri
 
 ### 1.1 `agent_groups`
 
-Agent workspaces. Each maps 1:1 to a `groups/<folder>/` directory containing `CLAUDE.md` and skills. Container config lives in `container_configs` (see §1.x below); a `container.json` file is materialized at spawn time for the container runner to read.
+Agent workspaces. Each maps 1:1 to a `groups/<folder>/` directory containing `CLAUDE.md` and skills. Container config lives in `groups/<folder>/container.json`, which spawn reads; `container_configs` (§1.15) mirrors part of it and also holds `cli_scope`.
 
 ```sql
 CREATE TABLE agent_groups (
@@ -324,7 +324,7 @@ CREATE TABLE schema_version (
 
 ### 1.15 `container_configs`
 
-Per-agent-group container runtime config. Source of truth for provider, model, packages, MCP servers, mounts, CLI scope, timezone, etc. Materialized to `groups/<folder>/container.json` at spawn time.
+Per-agent-group container runtime config: provider, model, packages, MCP servers, mounts, CLI scope, timezone, etc. Spawn reads `groups/<folder>/container.json` (`readContainerConfigForSpawn`). `ncl groups config update` writes `provider`, `model`, `effort`, `image_tag`, `assistant_name`, `timezone` and `speed` to both this row and that file (`writeContainerConfigScalars`); `max_messages_per_prompt` and `cli_scope` are written to this row only, and the CLI guard reads `cli_scope` from it.
 
 ```sql
 CREATE TABLE container_configs (
@@ -351,6 +351,14 @@ CREATE TABLE container_configs (
 `timezone` overrides the install-global timezone for one agent group. Host-side scheduling (cron interpretation, `--process-after`, run-log stamps) resolves it live via `resolveGroupTimezone` (`src/container-config.ts`), which reads this row. Resolution is per call, never cached, so a change takes effect at the next point a wall-clock value is computed — task creation, a task edit, or a series' next re-arm. Occurrences already armed keep the absolute UTC instant they were armed at, so one more fire can land at the old local time; changing the override does not rewrite live `process_after` values. The container gets it as its `TZ` env on next respawn, read from `groups/<folder>/container.json` — the `ncl` write paths dual-write the DB row and the file, exactly like `provider`/`model`/`effort`. Set via `ncl groups config update --timezone <IANA>` (`""` clears back to NULL) or `ncl groups create --timezone`. The value must name a region (`Region/City`, or `UTC`), be one Intl accepts, and have an entry in the zone database on disk (`/usr/share/zoneinfo`). It is stored verbatim. A stored value failing that same check is ignored in favour of the install timezone. The check fails closed: a host with no zone database at all confirms nothing, so no override is honoured there and every group keeps the install timezone. ICU is not a second authority — it accepts `asia/tokyo`, and this Node build's own `Intl.supportedValuesOf('timeZone')` omits `UTC` and `Asia/Kolkata` while listing the legacy `Asia/Calcutta`. All of this is because the container receives the string as POSIX `TZ` and opens it as a case-sensitive file path: `europe/lisbon` is not a path, `+01:00` means UTC-1, `CST` is a zero-offset abbreviation, and a retired alias like `Asia/Calcutta` silently yields +0000 on tzdata that no longer ships its backward link. Notably this means ICU's canonical spelling is NOT what gets stored — `Asia/Kolkata` and `Europe/Kyiv` are kept as typed.
 
 The check reads the HOST's zone database, not the agent image's. A host with newer tzdata than an older image can therefore accept a recently renamed zone the container cannot resolve, where the container falls back to UTC while host scheduling uses the requested zone. The same exposure already applies to the install-wide `TIMEZONE`, which reaches every container as `TZ` with no validation at all; validating per-group overrides narrows it. Asking the image directly is tracked in the fork's issues. Operator-facing host display (`ncl` human output) stays in the install timezone. `scripts/list-scheduled-tasks.ts` is the exception: it names the grid a series is actually interpreted on, and every time it prints carries its zone label, so it reads a group's own zone through the same resolver.
+
+**`cli_scope`** controls what the agent can do with `ncl` in-container:
+
+| Value | Behavior |
+|-------|----------|
+| `disabled` | Agent never learns about ncl (excluded from CLAUDE.md); host rejects any `cli_request`. |
+| `group` (default) | Scoped to own agent group (`groups`, `sessions`, `destinations`, `members`, `tasks`, `secrets`, `browser`, `preview`), plus `threads rename`, whose thread comes from the calling session; `--id` auto-filled; cross-group access rejected; `cli_scope` changes blocked. |
+| `global` | Every command an agent may run, still subject to host-only commands and approval checks. Set only by the host or an approved global-scope request (`src/cli/guard.ts`) — not implied by ownership; zero `global` groups is valid and tighter-than-default, never a drift to "fix" by widening. |
 
 - **Readers:** `src/container-config.ts`, `src/container-runner.ts`, `src/cli/dispatch.ts` (scope enforcement), `src/claude-md-compose.ts`
 - **Writers:** `src/db/container-configs.ts`, `src/modules/self-mod/apply.ts`, `src/backfill-container-configs.ts`
