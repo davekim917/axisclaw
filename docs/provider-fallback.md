@@ -133,6 +133,72 @@ saved directory. `codex resume` with no id, `--last` and `--all` stay on the
 current account: codex picks among that account's own conversations for them.
 `~/.codex` is in the ring too, so a moved session can move back.
 
+### Codex: choosing the host account
+
+`codex-use primary|secondary|status`, in the rotation shim's directory, is the
+host's account switch, as `/login` is Claude's: `primary` is `~/.codex`,
+`secondary` is `~/.codex-host-secondary`. The choice is one file,
+`~/.local/state/codex-exec/account`. Choosing marks no account limited and signs
+none in or out. With no file, everything above holds unchanged.
+
+Until it is switched back:
+
+- `codex exec` through the shim, root `-c`, `--enable`, `--disable` and
+  `--strict-config` before `exec` included, starts on the chosen account when `CODEX_HOME` is unset or names
+  one of the host's accounts (`~/.codex`, `~/.codex-host-secondary`,
+  `~/.codex-secondary`). A run from inside a running Codex session (a Codex
+  Anderton's or worker's tool shell) inherits that session's home, so it follows
+  the switch too. A usage limit still reruns it once on the other account and
+  marks the chosen one; the next run starts on the choice again.
+- `exec resume` (by id or `--last`) and `exec fork` open on the chosen account
+  too. They run once, as before: a usage limit is not rerun. A resume by id that
+  succeeds records the account as the thread's home; one that fails drops a
+  record naming another home, which no longer holds. A fork records nothing: its
+  parent thread did not open there.
+- A new interactive session, a bare `app-server` and `codex resume <id>` through
+  the shim start on it. So does `--start-home` from any of those homes, so a new
+  Codex Anderton or worker (agent-anderton passes its origin home as
+  `CODEX_HOME`) starts on the chosen account's daemon. `--start-home` judges
+  hooks in its working directory, so a caller runs it where the session will
+  open. A usage-limit mark made
+  before the choice never overrides it; one the chosen account took since moves
+  a new session to the other account while that one is unmarked, as without a
+  choice, so a parked worker still fails over. `--move-thread` and `codex-move`
+  judge the chosen account's marks the same way.
+- Any other `CODEX_HOME` (a probe's scratch home, a container's) still wins.
+  Through the shim, an interactive session, an `app-server` and a resume given
+  an explicit `CODEX_HOME` start there, so a daemon launched for one home stays
+  on it.
+
+A session already running keeps its account: a TUI's or a daemon's own turns
+stay on the account it started on for its whole life, with the threads it has
+open. A TUI moves to the chosen account at its next `codex resume <id>`. A thread
+loaded in a daemon stays there until that daemon unloads it; `codex-move <id>`
+still moves one live thread now, and marks the account it leaves.
+
+`codex "<prompt>"` and `codex resume` with no id (`--last`, `--all`, the
+picker) stay on `~/.codex`, as they do for marks. A root option `exec` does not
+take (`-a`, `--search`, `-m` before `exec`) sends the run straight to codex,
+saying so: no rerun and no choice.
+
+All of this needs the rotation shim first on `PATH` in the shell that runs
+`codex`. A login profile that prepends the native binary's directory after the
+shim's runs every `codex` unwrapped; check with `type -a codex`.
+
+A chosen home is used only as a fallback would be. It must hold an `auth.json`,
+pass the shared-store check above, and dispatch every hook `~/.codex` does, in
+the run's directory (`-C`/`--cd`'s when given) and under its options. Options
+the check cannot reproduce (`-p`/`--profile`, `--add-dir`, an unknown flag)
+keep the run off the choice, as they keep it off a fallback. Otherwise the run stays on its origin
+and prints `CHOSEN ACCOUNT NOT USED` with the reason. `codex-use` makes the same
+checks before it records a choice and changes nothing when one fails. Inside a
+container a choice is neither read nor written.
+
+`codex-exec.sh --move-thread` without `CODEX_HOME` asks for it for an
+unrecorded thread while the choice is `secondary`, or when the choice changed
+after the thread began. `codex-use status` prints the choice and each account's
+mark: homes and times, never a token.
+
 ### Codex: a Claude or OpenCode agent's own `codex exec`
 
 A peer agent's shells (the Claude SDK's env and the OpenCode server's env, not

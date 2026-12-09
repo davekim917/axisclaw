@@ -1,0 +1,14 @@
+#!/usr/bin/env bash
+# The host's Codex account, chosen by the operator as /login chooses Claude's
+# (codex-exec.sh --use says what follows the choice):
+#
+#   codex-use primary | secondary | status
+set -uo pipefail
+
+case "${1:-}" in
+  primary | secondary | status) ;;
+  *)
+    echo "usage: codex-use primary | secondary | status" >&2
+    exit 2 ;;
+esac
+exec bash "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/../codex-exec.sh" --use "$1"

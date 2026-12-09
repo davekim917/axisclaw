@@ -13,6 +13,7 @@
 #   codex-exec.sh --is-limited
 #   codex-exec.sh --real-bin
 #   codex-exec.sh --ensure-home
+#   codex-exec.sh --use primary|secondary|status
 #
 # stdout is the final attempt's only (with --json too: a failed attempt's events
 # are dropped); stderr ends with `codex-exec: account=<CODEX_HOME> exit=<n>`.
@@ -24,7 +25,8 @@
 # holds no thread and is wrapped like a prompt.
 #
 # --start-home prints the CODEX_HOME a long-lived codex (app-server) should start
-# on: the current account, unless a codex-exec run found it at its usage limit
+# on, judging hooks in its working directory (run it where the session will
+# open): the account --use chose, else the current account, unless a codex-exec run found it at its usage limit
 # and that mark has not expired, and a fallback passes the hook check below. Nothing runs
 # codex exec in that mode. When another account shares the current one's
 # sessions/, only such an account is named, so the session can move back; with
@@ -47,7 +49,8 @@
 #
 # --move-thread marks the account the thread last ran on limited ($CODEX_HOME,
 # else the home it last opened on through this script or the shim, else ~/.codex
-# while it is unmarked; exit 2 when it is marked) and prints the next account whose
+# while it is unmarked and no --use choice but primary, made before the thread
+# began, is recorded; exit 2 otherwise) and prints the next account whose
 # sessions/ is the same directory, for `codex resume <thread-id>` under it. On
 # the host that pair is ~/.codex and ~/.codex-host-secondary, whose sessions/,
 # archived_sessions/ and thread-writer-locks/ link to ~/.codex's and whose
@@ -63,6 +66,21 @@
 # --wait-released only checks the writer lock. CODEX_MOVE_WAIT_SECONDS sets
 # the timeout in seconds (default 180); exit 5 if the lock is still held.
 #
+# --use records the host account the operator chose (codex-bin/codex-use):
+# primary is ~/.codex, secondary ~/.codex-host-secondary. Once one is recorded, a
+# codex exec run, a resume or fork among them, starts on it when CODEX_HOME is
+# unset or names one of the host's accounts (~/.codex, ~/.codex-host-secondary,
+# ~/.codex-secondary), as a run inside a running Codex session inherits it; any
+# other CODEX_HOME wins. --start-home names it from those same homes (there
+# CODEX_HOME is where the session comes from), whatever usage-limit marks made
+# before the choice say; a mark the chosen account took since moves a new
+# session on as above. A chosen home is used only as a fallback would be (an
+# auth.json, a store shared as below, the hook check); otherwise the run stays
+# where it was, saying why. A usage limit still reruns an exec run, never a
+# resume or fork, once on the other account. --use status
+# prints the choice and each account's mark. Writing a choice checks the same
+# things and refuses in a container.
+#
 # --is-limited exits 0 while $CODEX_HOME (else ~/.codex) holds an unexpired
 # usage-limit mark, else 1.
 #
@@ -70,7 +88,7 @@
 # the homes sharing the current one's sessions/. Exit 4 when no rollout of the
 # thread exists, 7 when no such daemon has it open.
 #
-# Accounts: the current one is $CODEX_HOME, else ~/.codex. The rerun uses the
+# Accounts: the current one is the --use choice (see above), else $CODEX_HOME, else ~/.codex. The rerun uses the
 # first of ~/.codex-fallback-<n> (a container's staged fallbacks, in order),
 # ~/.codex-host-secondary or ~/.codex-secondary (and from either, ~/.codex), on
 # an account other than the current one, that holds an auth.json and under which
@@ -89,9 +107,10 @@
 # -m (`-m sol`, `-msol`, `-m=sol`, `--model sol`, `--model=sol`) becomes the
 # fleet's current id of that family: NANOCLAW_CODEX_MODEL_ALIASES in a container,
 # else CODEX_FAMILY_DEFAULTS read from this checkout's src/codex-model-families.ts.
-# A run with no -m/--model gets `-m <sol id>`, so a fallback account with no
-# `model =` line runs the same model as the first. -m outranks a model set
-# through -c, --profile or a config file, so name a different model with -m.
+# A run that names no model (-m/--model, or a top-level -c model=…) gets
+# `-m <sol id>`, so a fallback account with no `model =` line runs the same model
+# as the first. -m outranks a model set through --profile or a config file, so
+# name a different model there with -m or -c model=….
 # When the map cannot be read, a family word refuses the run (exit 2); a word the
 # map does not name goes to codex unchanged, for the provider to accept or reject.
 # --help, --version and --oss (a local provider's own model names) skip all of
@@ -138,6 +157,7 @@ for_thread=""
 record_thread=""
 same_store=0
 limit_message=""
+use_account=""
 while [ $# -gt 0 ]; do
   case "$1" in
     --prompt-file)
@@ -145,7 +165,7 @@ while [ $# -gt 0 ]; do
       prompt_file="$2"; shift 2 ;;
     --start-home) start_home_only=1; shift ;;
     --check-fallback) check_fallback_only=1; shift ;;
-    --mark-limited | --move-thread | --wait-released | --locate-thread | --for-thread | --record-thread | --message)
+    --mark-limited | --move-thread | --wait-released | --locate-thread | --for-thread | --record-thread | --message | --use)
       [ $# -ge 2 ] && [ -n "$2" ] || { echo "codex-exec: $1 needs a value" >&2; exit 2; }
       case "$1" in
         --mark-limited) mark_home="$2" ;;
@@ -155,6 +175,7 @@ while [ $# -gt 0 ]; do
         --for-thread) for_thread="$2" ;;
         --record-thread) record_thread="$2" ;;
         --message) limit_message="$2" ;;
+        --use) use_account="$2" ;;
       esac
       shift 2 ;;
     --is-limited) is_limited_only=1; shift ;;
@@ -165,6 +186,13 @@ while [ $# -gt 0 ]; do
     *) break ;;
   esac
 done
+host_runtime() {
+  [ -z "${NANOCLAW_CODEX_REGISTER:-}" ] && [ ! -d "$HOME/.codex-fallback-1" ] && [ ! -e /.dockerenv ]
+}
+if [ -n "$use_account" ] && ! host_runtime; then
+  echo "codex-use: refused in a container: its Codex logins are the host's to manage" >&2
+  exit 2
+fi
 if [ -n "$prompt_file" ] && [ "$prompt_file" != - ] && [ ! -r "$prompt_file" ]; then
   echo "codex-exec: cannot read --prompt-file $prompt_file" >&2
   exit 2
@@ -337,7 +365,7 @@ mark_exhausted() {
   until=$(limit_reset_epoch 2>/dev/null) || until=$(($(date +%s) + 3600))
   # A mark only grows: a later limit with no reset time keeps the known one.
   was=$(cat "$file" 2>/dev/null) || was=0
-  [[ "$was" =~ ^[0-9]+$ ]] && [ "$was" -gt "$until" ] && return 0
+  [[ "$was" =~ ^[0-9]+$ ]] && [ "$was" -gt "$until" ] && { touch "$file" 2>/dev/null; return 0; }
   mkdir -p "$mark_dir" 2>/dev/null && echo "$until" >"$file.$$" 2>/dev/null && mv -f "$file.$$" "$file"
   return 0
 }
@@ -393,9 +421,23 @@ attempt() {
   return "$rc"
 }
 
+# A relative -C names a directory under the one codex is run from, whichever
+# directory a mode later checks hooks in.
+invoked_dir=$PWD
+invoked_path() {
+  case $1 in
+    /*) printf '%s\n' "$1" ;;
+    *) printf '%s/%s\n' "$invoked_dir" "$1" ;;
+  esac
+}
 probe_args=()
 probe_reproducible=1
+probe_blocker=""
+probe_cwd=""
 passthrough=0
+asks_help=0
+resumes=0
+resume_cmd=""
 json=0
 ephemeral=0
 scan_args() {
@@ -403,7 +445,7 @@ scan_args() {
   while [ $# -gt 0 ]; do
     case "$1" in
       --) return 0 ;;
-      -h|--help|-V|--version) passthrough=1; return 0 ;;
+      -h|--help|-V|--version) passthrough=1; asks_help=1; return 0 ;;
       -c|--config|--enable|--disable)
         [ $# -ge 2 ] || { probe_reproducible=0; return 0; }
         probe_args+=("$1" "$2"); shift 2 ;;
@@ -425,15 +467,35 @@ scan_args() {
       # codex 0.163 runs no user or plugin hook under it (their trust lives in the
       # ignored config.toml), so the probe's full-config sets are a stricter check.
       --ignore-user-config) shift ;;
-      -p|--profile|-C|--cd|--add-dir|--local-provider|--thread-source|--cyber-access-program)
+      # codex reads a project's hooks from its working root, so the probe runs there.
+      -C|--cd|--cd=*)
+        if [ "$1" = "${1#--cd=}" ]; then
+          [ $# -ge 2 ] || { probe_reproducible=0; probe_blocker=$1; return 0; }
+          dir=$2
+          shift 2
+        else
+          dir=${1#--cd=}
+          shift
+        fi
+        case $dir in
+          *$'\n'*) probe_reproducible=0; probe_blocker="a -C directory with a newline in its name" ;;
+          *) probe_cwd=$(invoked_path "$dir") ;;
+        esac ;;
+      # Which thread a resume opens, not which hooks run.
+      --last|--all) shift ;;
+      -p|--profile|--add-dir|--local-provider|--thread-source|--cyber-access-program)
         probe_reproducible=0
+        probe_blocker=$1
         [ $# -ge 2 ] || return 0
         shift 2 ;;
       -) positional=1; shift ;;
-      -*) probe_reproducible=0; shift ;;
+      -*) probe_reproducible=0; probe_blocker=$1; shift ;;
       *)
         if [ "$positional" -eq 0 ]; then
-          case "$1" in resume|fork|help) passthrough=1; return 0 ;; esac
+          case "$1" in
+            resume|fork) passthrough=1; resumes=1; resume_cmd=$1 ;;
+            help) passthrough=1; return 0 ;;
+          esac
         fi
         positional=1; shift ;;
     esac
@@ -546,10 +608,27 @@ resolve_models() {
         else
           run_args+=("$arg")
         fi ;;
+      -c | --config)
+        run_args+=("$arg")
+        shift
+        [ $# -gt 0 ] || return 0
+        config_model "$1"
+        run_args+=("$1") ;;
+      --config=* | -c?*)
+        id="${arg#--config=}"
+        [ "$id" = "$arg" ] && id="${arg#-c}"
+        config_model "$id"
+        run_args+=("$arg") ;;
       *) run_args+=("$arg") ;;
     esac
     shift
   done
+}
+# A top-level `model` set with -c is the caller's model, as -m is.
+config_model() {
+  [[ "$1" =~ ^[[:space:]]*model[[:space:]]*=[[:space:]]*(.*)$ ]] || return 0
+  model_set=1
+  model_used=${BASH_REMATCH[1]//[\"\']/}
 }
 pin_model() {
   local arg handle=1
@@ -559,7 +638,7 @@ pin_model() {
       -h | --help | -V | --version | --oss) handle=0; break ;;
     esac
   done
-  [ "$start_home_only" -eq 0 ] && [ "$check_fallback_only" -eq 0 ] && [ "$is_limited_only" -eq 0 ] && [ -z "$mark_home$move_thread$wait_thread$locate_thread$record_thread" ] || handle=0
+  [ "$start_home_only" -eq 0 ] && [ "$check_fallback_only" -eq 0 ] && [ "$is_limited_only" -eq 0 ] && [ -z "$mark_home$move_thread$wait_thread$locate_thread$record_thread$use_account" ] || handle=0
   if [ "$handle" -eq 0 ]; then
     run_args=("$@")
     scan_args "$@"
@@ -577,12 +656,147 @@ pin_model() {
 pin_model "$@" || exit 2
 set -- "${run_args[@]}"
 
-if [ "$passthrough" -eq 1 ] && [ "$start_home_only" -eq 0 ] && [ "$check_fallback_only" -eq 0 ] && [ "$is_limited_only" -eq 0 ] && [ -z "$mark_home$move_thread$wait_thread$locate_thread$record_thread" ]; then
-  memory_scope_enter codex-exec CODEX_EXEC_MEMORY_MAX 8G
-  if [ -n "$prompt_file" ] && [ "$prompt_file" != - ]; then
-    exec "$codex_bin" exec "$@" <"$prompt_file"
+hook_set() {
+  local js
+  [ "$probe_reproducible" -eq 1 ] || return 1
+  js=$(command -v node || command -v bun) || return 1
+  (cd -- "${probe_cwd:-.}" && "$js" "$script_dir/codex-hook-set.mjs" "$@" "${probe_args[@]}")
+}
+
+missing_hooks() {
+  LC_ALL=C comm -23 <(printf '%s\n' "$1" | sed '/^$/d' | LC_ALL=C sort) <(printf '%s\n' "$2" | sed '/^$/d' | LC_ALL=C sort)
+}
+
+same_guard_chain() {
+  local current_hooks candidate_hooks home="" missing synced
+  if [ "$probe_reproducible" -ne 1 ]; then
+    echo "codex-exec: these codex arguments (${probe_blocker:-an incomplete option}) change which hooks run in a way the hook check cannot reproduce, so no fallback account is used" >&2
+    return 1
   fi
-  exec "$codex_bin" exec "$@"
+  current_hooks=$(hook_set "$1") || home="$1"
+  [ -z "${home:-}" ] && { candidate_hooks=$(hook_set "$2") || home="$2"; }
+  if [ -n "${home:-}" ]; then
+    echo "codex-exec: could not list the hooks codex runs under $home, so $2 is not used as a fallback" >&2
+    return 1
+  fi
+  missing=$(missing_hooks "$current_hooks" "$candidate_hooks")
+  [ -z "$missing" ] && return 0
+  if synced=$(hook_set --sync "$1" "$2") && [ -n "$synced" ]; then
+    {
+      echo "codex-exec: HOOK TRUST SYNCED: trusted these hooks under $2, as $1 already does with the same handler:"
+      printf '%s\n' "$synced" | sed 's/^/codex-exec:   /'
+    } >&2
+    candidate_hooks=$(hook_set "$2") || candidate_hooks=""
+    missing=$(missing_hooks "$current_hooks" "$candidate_hooks")
+    [ -z "$missing" ] && return 0
+  fi
+  {
+    echo "codex-exec: HOOK TRUST DRIFT: $2 would not run these hooks that $1 runs, so it is not used as a fallback:"
+    printf '%s\n' "$missing" | cut -f1,2 | sed 's/^/codex-exec:   /'
+    echo "codex-exec: re-trust them under $2 (its config.toml hooks.state, keyed on its own hooks.json path) to restore rotation"
+  } >&2
+  return 1
+}
+
+current="${CODEX_HOME:-$HOME/.codex}"
+choice_file="${XDG_STATE_HOME:-$HOME/.local/state}/codex-exec/account"
+choice_home() {
+  case "${1-$(cat "$choice_file" 2>/dev/null)}" in
+    primary) printf '%s\n' "$HOME/.codex" ;;
+    secondary) printf '%s\n' "$HOME/.codex-host-secondary" ;;
+    *) return 1 ;;
+  esac
+}
+# A run follows the choice unless its CODEX_HOME names a home outside the host's
+# accounts (a probe's scratch home, a container's).
+host_account() {
+  [ "$1" -ef "$HOME/.codex" ] || [ "$1" -ef "$HOME/.codex-host-secondary" ] || [ "$1" -ef "$HOME/.codex-secondary" ]
+}
+follows_choice() {
+  host_runtime && [ -e "$choice_file" ] || return 1
+  [ -z "${CODEX_HOME:-}" ] || host_account "$CODEX_HOME"
+}
+# A live usage-limit mark, except one on the chosen account made before the
+# choice: the operator chose that account knowing of it.
+counts_limited() {
+  local home
+  is_exhausted "$1" || return 1
+  follows_choice && home=$(choice_home) && [ -f "$home/auth.json" ] &&
+    [ "$(account_of "$home")" = "$(account_of "$1")" ] && [ ! "$(mark_file "$1")" -nt "$choice_file" ] && return 1
+  return 0
+}
+# The home codex-use chose, for a run from home $1 (on $1's sessions/ unless $2
+# is 0): printed when it can take the run, else $1, with the reason. Returns 1,
+# printing nothing, with no choice.
+chosen_start() {
+  local from=$1 need_store=${2:-1} home why gap
+  [ -e "$choice_file" ] || return 1
+  if ! home=$(choice_home); then
+    why="$choice_file names neither primary nor secondary"
+  elif [ "$home" -ef "$from" ] || { [ -f "$home/auth.json" ] && [ "$(account_of "$home")" = "$(account_of "$from")" ]; }; then
+    printf '%s\n' "$from"
+    return 0
+  elif [ ! -f "$home/auth.json" ]; then
+    why="$home has no auth.json"
+  elif [ "$need_store" -eq 1 ] && [ "$(store_of "$home")" != "$(store_of "$from")" ]; then
+    why="$home does not share $from's sessions/"
+  elif [ "$(store_of "$home")" = "$(store_of "$from")" ] && gap=$(shared_home_gap "$from" "$home"); then
+    why="$home shares $from's sessions/ but not its $gap"
+  elif [ "$probe_reproducible" -ne 1 ]; then
+    why="the hook check cannot reproduce ${probe_blocker:-an incomplete option}"
+  elif ! same_guard_chain "$from" "$home"; then
+    why="codex is not confirmed to run every hook under $home that it runs under $from"
+  else
+    printf '%s\n' "$home"
+    return 0
+  fi
+  echo "codex-exec: CHOSEN ACCOUNT NOT USED: $why; this run stays on $from (codex-use status)" >&2
+  printf '%s\n' "$from"
+}
+
+
+if [ "$passthrough" -eq 1 ] && [ "$start_home_only" -eq 0 ] && [ "$check_fallback_only" -eq 0 ] && [ "$is_limited_only" -eq 0 ] && [ -z "$mark_home$move_thread$wait_thread$locate_thread$record_thread$use_account" ]; then
+  reopened=""
+  if [ "$resumes" -eq 1 ] && follows_choice; then
+    chosen=$(chosen_start "$current") && [ ! "$chosen" -ef "${CODEX_HOME:-$current}" ] && export CODEX_HOME="$chosen"
+    if [ "$resume_cmd" = resume ] && [ "$asks_help" -eq 0 ]; then
+      for arg in "$@"; do
+        if [[ "$arg" =~ ^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$ ]]; then
+          reopened=$arg
+          break
+        fi
+      done
+    fi
+  fi
+  memory_scope_enter codex-exec CODEX_EXEC_MEMORY_MAX 8G
+  if [ -z "$reopened" ]; then
+    if [ -n "$prompt_file" ] && [ "$prompt_file" != - ]; then
+      exec "$codex_bin" exec "$@" <"$prompt_file"
+    fi
+    exec "$codex_bin" exec "$@"
+  fi
+  # The thread's home is recorded only once codex has run on it. A failed resume
+  # may not have opened it, so a record naming another home is no longer known
+  # to hold and goes.
+  if [ -n "$prompt_file" ] && [ "$prompt_file" != - ]; then
+    "$codex_bin" exec "$@" <"$prompt_file" &
+  else
+    "$codex_bin" exec "$@" <&0 &
+  fi
+  child=$!
+  wait "$child"
+  rc=$?
+  child=""
+  opened_on=${CODEX_HOME:-$current}
+  if [ "$rc" -eq 0 ]; then
+    CODEX_HOME=$opened_on bash "${BASH_SOURCE[0]}" --record-thread "$reopened" </dev/null || true
+  else
+    record="${XDG_STATE_HOME:-$HOME/.local/state}/codex-exec/threads/$reopened"
+    if was=$(cat "$record" 2>/dev/null) && [ ! "$was" -ef "$opened_on" ]; then
+      rm -f "$record"
+    fi
+  fi
+  exit "$rc"
 fi
 
 work=$(mktemp -d) || exit 1
@@ -639,48 +853,6 @@ if [ "$prompt_file" = - ]; then
   prompt_file="$work/prompt"
 fi
 
-hook_set() {
-  local js
-  [ "$probe_reproducible" -eq 1 ] || return 1
-  js=$(command -v node || command -v bun) || return 1
-  "$js" "$script_dir/codex-hook-set.mjs" "$@" "${probe_args[@]}"
-}
-
-missing_hooks() {
-  LC_ALL=C comm -23 <(printf '%s\n' "$1" | sed '/^$/d' | LC_ALL=C sort) <(printf '%s\n' "$2" | sed '/^$/d' | LC_ALL=C sort)
-}
-
-same_guard_chain() {
-  local current_hooks candidate_hooks home="" missing synced
-  if [ "$probe_reproducible" -ne 1 ]; then
-    echo "codex-exec: these codex arguments change which hooks run in a way the hook check cannot reproduce, so no fallback account is used" >&2
-    return 1
-  fi
-  current_hooks=$(hook_set "$1") || home="$1"
-  [ -z "${home:-}" ] && { candidate_hooks=$(hook_set "$2") || home="$2"; }
-  if [ -n "${home:-}" ]; then
-    echo "codex-exec: could not list the hooks codex runs under $home, so $2 is not used as a fallback" >&2
-    return 1
-  fi
-  missing=$(missing_hooks "$current_hooks" "$candidate_hooks")
-  [ -z "$missing" ] && return 0
-  if synced=$(hook_set --sync "$1" "$2") && [ -n "$synced" ]; then
-    {
-      echo "codex-exec: HOOK TRUST SYNCED: trusted these hooks under $2, as $1 already does with the same handler:"
-      printf '%s\n' "$synced" | sed 's/^/codex-exec:   /'
-    } >&2
-    candidate_hooks=$(hook_set "$2") || candidate_hooks=""
-    missing=$(missing_hooks "$current_hooks" "$candidate_hooks")
-    [ -z "$missing" ] && return 0
-  fi
-  {
-    echo "codex-exec: HOOK TRUST DRIFT: $2 would not run these hooks that $1 runs, so it is not used as a fallback:"
-    printf '%s\n' "$missing" | cut -f1,2 | sed 's/^/codex-exec:   /'
-    echo "codex-exec: re-trust them under $2 (its config.toml hooks.state, keyed on its own hooks.json path) to restore rotation"
-  } >&2
-  return 1
-}
-
 fallback_home() {
   local current="$1" skip_exhausted="${2:-0}" need_store="${3:-0}" candidate n=1 unguarded=0 gap
   local candidates=()
@@ -716,7 +888,7 @@ fallback_home() {
       unguarded=1
       continue
     fi
-    [ "$skip_exhausted" -eq 1 ] && is_exhausted "$candidate" && continue
+    [ "$skip_exhausted" -eq 1 ] && counts_limited "$candidate" && continue
     if ! same_guard_chain "$current" "$candidate"; then
       unguarded=1
       continue
@@ -733,8 +905,6 @@ finish() {
   echo "codex-exec: account=$1 exit=$2" >&2
   exit "$2"
 }
-
-current="${CODEX_HOME:-$HOME/.codex}"
 
 # The homes that hold the current home's conversations: every account this script
 # can name whose sessions/ is the current one's.
@@ -868,6 +1038,70 @@ mark_with_message() {
   mark_exhausted "$1"
 }
 
+account_status() {
+  local name home until chosen
+  if [ ! -e "$choice_file" ]; then
+    echo "chosen: none; codex runs on ~/.codex, and a new session starts off it while it is marked limited"
+  elif chosen=$(cat "$choice_file" 2>/dev/null) && home=$(choice_home "$chosen"); then
+    echo "chosen: $chosen ($home), since $(date -d "@$(stat -c %Y "$choice_file")" '+%F %R %Z')"
+  else
+    echo "chosen: $choice_file names neither primary nor secondary, so codex runs on ~/.codex"
+  fi
+  for name in primary secondary; do
+    home=$HOME/.codex
+    [ "$name" = primary ] || home=$HOME/.codex-host-secondary
+    if [ ! -f "$home/auth.json" ]; then
+      printf '%-9s %s: no auth.json\n' "$name" "$home"
+    elif is_exhausted "$home"; then
+      until=$(cat "$(mark_file "$home")")
+      printf '%-9s %s: usage-limit mark until %s\n' "$name" "$home" "$(date -d "@$until" '+%F %R %Z')"
+    else
+      printf '%-9s %s: no usage-limit mark\n' "$name" "$home"
+    fi
+  done
+  if [ -n "${CODEX_HOME:-}" ] && ! host_account "$CODEX_HOME"; then
+    echo "CODEX_HOME=$CODEX_HOME is set in this shell and is not one of the host's accounts, so a codex exec run from it starts there"
+  fi
+}
+use_account() {
+  local home gap
+  case $1 in
+    status) account_status; return 0 ;;
+    primary) home=$HOME/.codex ;;
+    secondary) home=$HOME/.codex-host-secondary ;;
+    *) echo "usage: codex-use primary | secondary | status" >&2; return 2 ;;
+  esac
+  if [ ! -f "$home/auth.json" ]; then
+    echo "codex-use: $home has no auth.json; nothing was changed" >&2
+    return 1
+  fi
+  if [ "$1" = secondary ]; then
+    if [ "$(store_of "$home")" != "$(store_of "$HOME/.codex")" ]; then
+      echo "codex-use: $home does not share ~/.codex's sessions/, so a session could not move between them; nothing was changed" >&2
+      return 1
+    fi
+    if gap=$(shared_home_gap "$HOME/.codex" "$home"); then
+      echo "codex-use: $home shares ~/.codex's sessions/ but not its $gap, so two codex processes could write one conversation; nothing was changed" >&2
+      return 1
+    fi
+    if ! same_guard_chain "$HOME/.codex" "$home"; then
+      echo "codex-use: codex is not confirmed to run every hook under $home that it runs under ~/.codex; nothing was changed" >&2
+      return 3
+    fi
+  fi
+  mkdir -p "${choice_file%/*}" && printf '%s\n' "$1" >"$choice_file.$$" && mv -fT "$choice_file.$$" "$choice_file" || {
+    echo "codex-use: could not write $choice_file" >&2
+    return 1
+  }
+  echo "codex-use: codex exec runs and new Codex sessions start on $1 ($home). A running session keeps its account; it reopens on $1 at its next codex resume."
+  account_status
+}
+
+if [ -n "$use_account" ]; then
+  use_account "$use_account"
+  exit $?
+fi
+
 if [ -n "$mark_home" ]; then
   mark_with_message "$mark_home"
   exit 0
@@ -909,7 +1143,8 @@ if [ -n "$move_thread$wait_thread$locate_thread" ]; then
     if [ -n "$recorded" ] && [ -d "$recorded" ] && [ "$(store_of "$recorded")" = "$(store_of "$current")" ]; then
       current=$recorded
     elif is_exhausted "$current" || ! born=$(thread_js born "$thread") ||
-      { away=$(stat -c %Y "$(thread_record x)" 2>/dev/null) && [ "$away" -ge "$born" ]; }; then
+      { away=$(stat -c %Y "$(thread_record x)" 2>/dev/null) && [ "$away" -ge "$born" ]; } ||
+      { host_runtime && [ -e "$choice_file" ] && { [ "$(cat "$choice_file" 2>/dev/null)" != primary ] || [ "$(stat -c %Y "$choice_file")" -ge "$born" ]; }; }; then
       echo "codex-exec: no record says where thread $thread last opened, and a new session may have started on another account since it began; set CODEX_HOME to the home it hit its limit on" >&2
       exit 2
     fi
@@ -950,12 +1185,21 @@ if [ "$start_home_only" -eq 1 ]; then
       cd "$thread_cwd" || exit 1
     else
       # Its hooks cannot be judged where it will run, so it stays.
+      if follows_choice && home=$(choice_home) && [ ! "$home" -ef "$current" ]; then
+        echo "codex-exec: CHOSEN ACCOUNT NOT USED: the saved directory of thread $for_thread cannot be read to check its hooks; it stays on $current" >&2
+      fi
       record_thread_home "$for_thread" "$(cd "$current" 2>/dev/null && pwd -P || echo "$current")"
       printf '%s\n' "$current"
       exit 0
     fi
   fi
-  if is_exhausted "$current" && next=$(fallback_home "$current" 1 $((same_store == 1 ? 1 : 2))); then
+  if follows_choice && chosen=$(chosen_start "$current"); then
+    start=$chosen
+    if counts_limited "$chosen" &&
+      next=$(fallback_home "$chosen" 1 $((same_store == 1 ? 1 : 2))); then
+      start=$next
+    fi
+  elif is_exhausted "$current" && next=$(fallback_home "$current" 1 $((same_store == 1 ? 1 : 2))); then
     start=$next
   else
     start=$current
@@ -972,6 +1216,9 @@ if [ "$start_home_only" -eq 1 ]; then
 fi
 
 : >"$work/start"
+if follows_choice && chosen=$(chosen_start "$current" 0); then
+  current=$chosen
+fi
 attempt "$current" "$@"
 rc=$?
 if [ "$rc" -eq 0 ] || ! usage_limited; then

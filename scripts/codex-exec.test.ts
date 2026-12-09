@@ -389,7 +389,7 @@ describe('codex-exec.sh', () => {
       expect(loggedArgv(ctx)).toEqual([]);
     });
 
-    it('leaves a full id and --oss as given, and outranks a model set any other way', () => {
+    it('leaves a full id, --oss and a -c model as given, and outranks a model set any other way', () => {
       const ctx = setup(['.codex']);
       const sol = CODEX_FAMILY_DEFAULTS.sol;
       run(ctx, ['-m', 'gpt-6.1-sol', 'a']);
@@ -405,7 +405,7 @@ describe('codex-exec.sh', () => {
         'exec -m=-example g',
         'exec --oss b',
         'exec --oss -m mistral e',
-        `exec -m ${sol} -c model="gpt-6.1-sol" c`,
+        'exec -c model="gpt-6.1-sol" c',
         `exec -m ${sol} --profile review d`,
       ]);
     });
@@ -603,7 +603,7 @@ describe('codex-exec.sh', () => {
     expect(r.calls.map((c) => c.home)).toEqual(['.codex']);
   });
 
-  it.each([['-p', 'work'], ['--cd', '/tmp'], ['--dangerously-bypass-hook-trust'], ['-cfeatures.hooks=true']])(
+  it.each([['-p', 'work'], ['--add-dir', '/tmp'], ['--dangerously-bypass-hook-trust'], ['-cfeatures.hooks=true']])(
     'does not rotate an invocation whose hooks the check cannot reproduce (%s)',
     (...flags) => {
       const ctx = setup(['.codex', '.codex-secondary']);
@@ -2158,6 +2158,366 @@ describe('moving a thread to the next account', () => {
       expect(r.calls.map((c) => c.home)).toEqual([home]);
     },
   );
+
+  describe('codex-use, the operator\'s host account', () => {
+    const use = (ctx: ReturnType<typeof setup>, word: string) => run(ctx, [word], { entry: 'codex-use', viaShim: true });
+    const choiceFile = (ctx: ReturnType<typeof setup>) => path.join(ctx.home, '.local', 'state', 'codex-exec', 'account');
+    const homes = (ctx: ReturnType<typeof setup>, args: string[], env: Parameters<typeof run>[2] = {}) => {
+      fs.rmSync(ctx.log, { force: true });
+      return run(ctx, args, env).calls.map((c) => c.home);
+    };
+    const marks = (ctx: ReturnType<typeof setup>) => files(path.join(ctx.home, '.local', 'state', 'codex-exec', 'exhausted'));
+    const guardOnPrimary = (ctx: ReturnType<typeof setup>) =>
+      fs.writeFileSync(
+        path.join(ctx.home, '.codex', 'hooks-list.json'),
+        JSON.stringify([
+          {
+            source: 'user',
+            key: `${path.join(ctx.home, '.codex', 'hooks.json')}:pre_tool_use:0:0`,
+            enabled: true,
+            trustStatus: 'trusted',
+            currentHash: 'sha256:g',
+          },
+        ]),
+      );
+
+    it('starts codex exec on the chosen account, marking nothing, and still reruns a limit there once on the other', () => {
+      const ctx = host();
+      expect(use(ctx, 'secondary').status).toBe(0);
+      expect(marks(ctx)).toEqual([]);
+      expect(homes(ctx, ['review this'])).toEqual(['.codex-host-secondary']);
+      expect(homes(ctx, ['review this'], { limited: ['.codex-host-secondary'] })).toEqual([
+        '.codex-host-secondary',
+        '.codex',
+      ]);
+      expect(use(ctx, 'primary').status).toBe(0);
+      expect(homes(ctx, ['review this'])).toEqual(['.codex']);
+    });
+
+    it.each([
+      ['secondary', '.codex', '.codex-host-secondary'],
+      ['primary', '.codex-secondary', '.codex'],
+      ['secondary', '.codex-secondary', '.codex-secondary'],
+      ['secondary', '.codex-probe', '.codex-probe'],
+    ])('with %s chosen, runs codex exec from a shell whose CODEX_HOME is %s on %s', (word, from, expected) => {
+      const ctx = host();
+      fs.mkdirSync(path.join(ctx.home, '.codex-probe'));
+      fs.writeFileSync(path.join(ctx.home, '.codex-probe', 'auth.json'), '{}');
+      expect(use(ctx, word).status).toBe(0);
+      expect(homes(ctx, ['review this'], { codexHome: from })).toEqual([expected]);
+    });
+
+    it('starts every new session on the chosen account whatever marks made before the choice say, from an origin CODEX_HOME too', () => {
+      const ctx = host();
+      run(ctx, ['--mark-limited', path.join(ctx.home, '.codex')]);
+      use(ctx, 'primary');
+      expect(run(ctx, ['--start-home', '--same-store']).stdout).toBe(`${path.join(ctx.home, '.codex')}\n`);
+      expect(homes(ctx, [], { viaShim: true })).toEqual(['']);
+      run(ctx, ['--mark-limited', path.join(ctx.home, '.codex-host-secondary')]);
+      use(ctx, 'secondary');
+      expect(run(ctx, ['--start-home', '--same-store'], { codexHome: '.codex' }).stdout).toBe(
+        `${path.join(ctx.home, '.codex-host-secondary')}\n`,
+      );
+      expect(homes(ctx, [], { viaShim: true })).toEqual(['.codex-host-secondary']);
+      fs.mkdirSync(path.join(ctx.home, '.codex-probe'));
+      fs.writeFileSync(path.join(ctx.home, '.codex-probe', 'auth.json'), '{}');
+      expect(run(ctx, ['--start-home'], { codexHome: '.codex-probe' }).stdout).toBe(
+        `${path.join(ctx.home, '.codex-probe')}\n`,
+      );
+    });
+
+    it('moves a new session off the chosen account once it is marked limited after the choice, while the other is free', () => {
+      const ctx = host();
+      run(ctx, ['--mark-limited', path.join(ctx.home, '.codex')]);
+      expect(use(ctx, 'secondary').status).toBe(0);
+      run(ctx, ['--mark-limited', path.join(ctx.home, '.codex-host-secondary')]);
+      expect(run(ctx, ['--start-home'], { codexHome: '.codex-host-secondary' }).stdout).toBe(
+        `${path.join(ctx.home, '.codex-host-secondary')}\n`,
+      );
+      const marks = path.join(ctx.home, '.local', 'state', 'codex-exec', 'exhausted');
+      const primaryMark = fs.readdirSync(marks).find((name) => name.endsWith('%.codex%auth.json'))!;
+      fs.writeFileSync(path.join(marks, primaryMark), `${now() - 1}\n`);
+      expect(run(ctx, ['--start-home'], { codexHome: '.codex-host-secondary' }).stdout).toBe(
+        `${path.join(ctx.home, '.codex')}\n`,
+      );
+    });
+
+    it('reopens a thread on the chosen account, through the shim and through codex exec resume', () => {
+      const ctx = host();
+      rollout(ctx, `${JSON.stringify({ type: 'session_meta', payload: { id: THREAD, cwd: ctx.root } })}\n`);
+      use(ctx, 'secondary');
+      expect(homes(ctx, ['resume', THREAD], { viaShim: true })).toEqual(['.codex-host-secondary']);
+      fs.rmSync(ctx.log);
+      const exec = run(ctx, ['resume', THREAD]);
+      expect(exec.calls.map((c) => [c.home, c.argv])).toEqual([['.codex-host-secondary', `exec resume ${THREAD}`]]);
+    });
+
+    it('moves a thread onto the chosen account despite a mark made before the choice, as --start-home names it', () => {
+      const ctx = host();
+      rollout(ctx);
+      run(ctx, ['--mark-limited', path.join(ctx.home, '.codex-host-secondary')]);
+      expect(use(ctx, 'secondary').status).toBe(0);
+      const moved = run(ctx, ['--move-thread', THREAD], { codexHome: '.codex' });
+      expect(moved.status).toBe(0);
+      expect(moved.stdout).toBe(`${path.join(ctx.home, '.codex-host-secondary')}\n`);
+      expect(run(ctx, ['--start-home'], { codexHome: '.codex' }).stdout).toBe(moved.stdout);
+    });
+
+    it('keeps a run whose options the hook check cannot reproduce on ~/.codex, naming the option', () => {
+      const ctx = host();
+      use(ctx, 'secondary');
+      const r = run(ctx, ['-p', 'fast', 'review this']);
+      expect(r.calls.map((c) => c.home)).toEqual(['.codex']);
+      expect(r.stderr).toContain('CHOSEN ACCOUNT NOT USED: the hook check cannot reproduce -p');
+    });
+
+    it('judges the hooks of a run given --cd in that directory', () => {
+      const ctx = host();
+      const project = path.join(ctx.root, 'project');
+      fs.mkdirSync(path.join(project, 'project-hooks'), { recursive: true });
+      fs.writeFileSync(
+        path.join(project, 'project-hooks', '.codex.json'),
+        JSON.stringify([
+          {
+            source: 'project',
+            key: `${path.join(project, '.codex', 'hooks.json')}:pre_tool_use:0:0`,
+            enabled: true,
+            trustStatus: 'trusted',
+            currentHash: 'sha256:p',
+          },
+        ]),
+      );
+      use(ctx, 'secondary');
+      expect(homes(ctx, ['--cd', ctx.root, 'review this'])).toEqual(['.codex-host-secondary']);
+      fs.rmSync(ctx.log, { force: true });
+      const guarded = run(ctx, ['--cd', project, 'review this']);
+      expect(guarded.calls.map((c) => c.home)).toEqual(['.codex']);
+      expect(guarded.stderr).toContain('HOOK TRUST DRIFT');
+    });
+
+    it('routes codex exec through the wrapper past root -c options, and says so for a root option exec does not take', () => {
+      const ctx = host();
+      use(ctx, 'secondary');
+      fs.rmSync(ctx.log, { force: true });
+      const wrapped = run(ctx, ['-c', 'k=v', 'exec', 'review this'], { viaShim: true });
+      expect(wrapped.calls.map((c) => c.home)).toEqual(['.codex-host-secondary']);
+      expect(wrapped.calls[0].argv).toContain('-c k=v review this');
+      fs.rmSync(ctx.log, { force: true });
+      const direct = run(ctx, ['-a', 'never', 'exec', 'review this'], { viaShim: true });
+      expect(direct.calls.map((c) => [c.home, c.argv])).toEqual([['', '-a never exec review this']]);
+      expect(direct.stderr).toContain('-a before exec is not an exec option');
+    });
+
+    it('records a thread codex exec resume reopened on the chosen account, so a move without CODEX_HOME leaves that account', () => {
+      const ctx = host();
+      rollout(ctx, `${JSON.stringify({ type: 'session_meta', payload: { id: THREAD, cwd: ctx.root } })}\n`);
+      run(ctx, ['--record-thread', THREAD], { codexHome: '.codex' });
+      use(ctx, 'secondary');
+      run(ctx, ['resume', THREAD]);
+      const moved = run(ctx, ['--move-thread', THREAD]);
+      expect(moved.status).toBe(0);
+      expect(moved.stdout).toBe(`${path.join(ctx.home, '.codex')}\n`);
+      expect(limited(ctx, '.codex-host-secondary')).toBe(true);
+      expect(limited(ctx, '.codex')).toBe(false);
+    });
+
+    it('keeps a model named with -c, at the root or on exec, and adds no default -m', () => {
+      const ctx = host();
+      run(ctx, ['-c', 'model="gpt-6.2-astra"', 'review this']);
+      run(ctx, ['-c', 'model="gpt-6.2-astra"', 'exec', 'review this'], { viaShim: true });
+      expect(loggedArgv(ctx)).toEqual(['exec -c model="gpt-6.2-astra" review this', 'exec -c model="gpt-6.2-astra" review this']);
+    });
+
+    it('records no home for a thread when the resume only asks for help', () => {
+      const ctx = host();
+      rollout(ctx, `${JSON.stringify({ type: 'session_meta', payload: { id: THREAD, cwd: ctx.root } })}\n`);
+      use(ctx, 'secondary');
+      expect(run(ctx, ['resume', THREAD, '--help']).status).toBe(0);
+      expect(files(path.join(ctx.home, '.local', 'state', 'codex-exec', 'threads'))).toEqual([]);
+    });
+
+    it('checks and resumes a moved thread in a relative -C resolved against the invoking directory', () => {
+      const ctx = host();
+      const saved = path.join(ctx.root, 'saved');
+      fs.mkdirSync(path.join(saved, 'sub'), { recursive: true });
+      fs.mkdirSync(path.join(ctx.root, 'sub', 'project-hooks'), { recursive: true });
+      rollout(ctx, `${JSON.stringify({ type: 'session_meta', payload: { id: THREAD, cwd: saved } })}\n`);
+      const guard = path.join(ctx.root, 'sub', 'project-hooks', '.codex.json');
+      fs.writeFileSync(
+        guard,
+        JSON.stringify([
+          {
+            source: 'project',
+            key: `${path.join(ctx.root, 'sub', '.codex', 'hooks.json')}:pre_tool_use:0:0`,
+            enabled: true,
+            trustStatus: 'trusted',
+            currentHash: 'sha256:p',
+          },
+        ]),
+      );
+      const refused = run(ctx, ['--move-thread', THREAD, '--', '--cd', 'sub'], { codexHome: '.codex' });
+      expect(refused.status).toBe(3);
+      expect(refused.stderr).toContain('HOOK TRUST DRIFT');
+      fs.rmSync(guard);
+      const moved = run(ctx, [THREAD, '--cd', 'sub'], { entry: 'codex-move', viaShim: true, codexHome: '.codex' });
+      expect(moved.calls).toEqual([
+        { home: '.codex-host-secondary', argv: `resume ${THREAD} --cd ${path.join(ctx.root, 'sub')}`, stdin: '' },
+      ]);
+    });
+
+    it('refuses a -C directory with a newline in its name: the run stays off the choice and a move moves nothing', () => {
+      const ctx = host();
+      rollout(ctx, `${JSON.stringify({ type: 'session_meta', payload: { id: THREAD, cwd: ctx.root } })}\n`);
+      fs.mkdirSync(path.join(ctx.root, 'sub\n'));
+      use(ctx, 'secondary');
+      fs.rmSync(ctx.log, { force: true });
+      const r = run(ctx, ['--cd', 'sub\n', 'review this']);
+      expect(r.calls[0].home).toBe('.codex');
+      expect(r.stderr).toContain('CHOSEN ACCOUNT NOT USED: the hook check cannot reproduce a -C directory with a newline');
+      fs.rmSync(ctx.log, { force: true });
+      const moved = run(ctx, [THREAD, '--cd', 'sub\n'], { entry: 'codex-move', viaShim: true, codexHome: '.codex' });
+      expect(moved.status).toBe(2);
+      expect(moved.stderr).toContain('nothing was moved');
+      expect(moved.calls).toEqual([]);
+      expect(limited(ctx, '.codex')).toBe(false);
+    });
+
+    it('reopens codex exec resume --last on the chosen account', () => {
+      const ctx = host();
+      use(ctx, 'secondary');
+      expect(homes(ctx, ['resume', '--last'])).toEqual(['.codex-host-secondary']);
+    });
+
+    it("records no home for a fork's parent thread", () => {
+      const ctx = host();
+      rollout(ctx, `${JSON.stringify({ type: 'session_meta', payload: { id: THREAD, cwd: ctx.root } })}\n`);
+      use(ctx, 'secondary');
+      expect(homes(ctx, ['fork', THREAD, 'go on'])).toEqual(['.codex-host-secondary']);
+      expect(files(path.join(ctx.home, '.local', 'state', 'codex-exec', 'threads'))).toEqual([]);
+    });
+
+    it("drops a thread's record of another home when a resume on the chosen account fails, and records nothing new", () => {
+      const ctx = host();
+      rollout(ctx, `${JSON.stringify({ type: 'session_meta', payload: { id: THREAD, cwd: ctx.root } })}\n`);
+      run(ctx, ['--record-thread', THREAD], { codexHome: '.codex' });
+      const record = path.join(ctx.home, '.local', 'state', 'codex-exec', 'threads', THREAD);
+      expect(fs.existsSync(record)).toBe(true);
+      use(ctx, 'secondary');
+      const r = run(ctx, ['resume', THREAD], { broken: ['.codex-host-secondary'] });
+      expect(r.status).toBe(1);
+      expect(fs.existsSync(record)).toBe(false);
+    });
+
+    it('passes a resume its stdin when it records the thread afterwards', () => {
+      const ctx = host();
+      rollout(ctx, `${JSON.stringify({ type: 'session_meta', payload: { id: THREAD, cwd: ctx.root } })}\n`);
+      use(ctx, 'secondary');
+      const r = run(ctx, ['resume', THREAD, '-'], { stdin: 'carry on' });
+      expect(r.calls.map((c) => [c.home, c.stdin])).toEqual([['.codex-host-secondary', 'carry on']]);
+    });
+
+    it('leaves a container move, and a scratch home\'s marks, outside the choice', () => {
+      const ctx = host();
+      rollout(ctx);
+      fs.mkdirSync(path.join(ctx.home, '.local', 'state', 'codex-exec'), { recursive: true });
+      fs.writeFileSync(choiceFile(ctx), 'secondary\n');
+      fs.mkdirSync(path.join(ctx.home, '.codex-fallback-1'));
+      const moved = run(ctx, ['--move-thread', THREAD]);
+      expect(moved.status).toBe(0);
+      expect(moved.stdout).toBe(`${path.join(ctx.home, '.codex-host-secondary')}\n`);
+
+      const host2 = host();
+      fs.mkdirSync(path.join(host2.home, '.codex-probe'));
+      fs.writeFileSync(path.join(host2.home, '.codex-probe', 'auth.json'), '{"probe": true}');
+      run(host2, ['--mark-limited', path.join(host2.home, '.codex-probe')]);
+      run(host2, ['--mark-limited', path.join(host2.home, '.codex-host-secondary')]);
+      expect(use(host2, 'secondary').status).toBe(0);
+      expect(run(host2, ['--start-home'], { codexHome: '.codex-probe' }).stdout).toBe(
+        `${path.join(host2.home, '.codex-probe')}\n`,
+      );
+    });
+
+    it('checks the hooks of options given after resume before it reopens a thread on the chosen account', () => {
+      const ctx = host();
+      rollout(ctx, `${JSON.stringify({ type: 'session_meta', payload: { id: THREAD, cwd: ctx.root } })}\n`);
+      use(ctx, 'secondary');
+      fs.writeFileSync(
+        path.join(ctx.home, '.codex', 'hooks-list.enabled.json'),
+        JSON.stringify([
+          {
+            source: 'user',
+            key: `${path.join(ctx.home, '.codex', 'hooks.json')}:pre_tool_use:0:0`,
+            enabled: true,
+            trustStatus: 'trusted',
+            currentHash: 'sha256:g',
+          },
+        ]),
+      );
+      const r = run(ctx, ['resume', THREAD, '-c', 'features.hooks=true']);
+      expect(r.calls.map((c) => c.home)).toEqual(['']);
+      expect(r.stderr).toContain('CHOSEN ACCOUNT NOT USED');
+    });
+
+    it('prints the choice and each account\'s mark, never what an auth.json holds', () => {
+      const ctx = host();
+      fs.writeFileSync(path.join(ctx.home, '.codex', 'auth.json'), '{"tokens":"primary-token-sentinel"}');
+      fs.writeFileSync(path.join(ctx.home, '.codex-secondary', 'auth.json'), '{"tokens":"secondary-token-sentinel"}');
+      run(ctx, ['--mark-limited', path.join(ctx.home, '.codex')]);
+      const set = use(ctx, 'secondary');
+      const status = use(ctx, 'status');
+      expect(status.status).toBe(0);
+      expect(status.stdout).toMatch(/^chosen: secondary \(.*\.codex-host-secondary\)/);
+      expect(status.stdout).toMatch(/^primary +\S+\.codex: usage-limit mark until /m);
+      expect(status.stdout).toMatch(/^secondary +\S+\.codex-host-secondary: no usage-limit mark$/m);
+      expect(`${set.stdout}${set.stderr}${status.stdout}${status.stderr}`).not.toMatch(/token-sentinel/);
+      expect(run(ctx, ['status'], { entry: 'codex-use', viaShim: true, codexHome: '.codex' }).stdout).not.toContain('CODEX_HOME');
+      expect(run(ctx, ['status'], { entry: 'codex-use', viaShim: true, codexHome: '.codex-secondary/..' }).stdout).toContain(
+        'is not one of the host',
+      );
+    });
+
+    it.each([
+      ['in a container', 'primary', 2, (ctx: ReturnType<typeof setup>) => fs.mkdirSync(path.join(ctx.home, '.codex-fallback-1'))],
+      ['for a word that names no account', 'tertiary', 2, () => {}],
+      ['for an account with no auth.json', 'secondary', 1, (ctx: ReturnType<typeof setup>) => fs.rmSync(path.join(ctx.home, '.codex-host-secondary', 'auth.json'))],
+      ['for an account codex would run with fewer hooks', 'secondary', 3, guardOnPrimary],
+    ])('refuses, recording nothing, %s', (_label, word, status, arrange) => {
+      const ctx = host();
+      arrange(ctx);
+      expect(use(ctx, word).status).toBe(status);
+      expect(fs.existsSync(choiceFile(ctx))).toBe(false);
+    });
+
+    it.each([
+      ['now runs fewer hooks', guardOnPrimary, 'HOOK TRUST DRIFT'],
+      ['is unreadable', (ctx: ReturnType<typeof setup>) => fs.writeFileSync(choiceFile(ctx), 'tertiary\n'), 'names neither primary nor secondary'],
+    ])('keeps codex exec on ~/.codex, saying why, when the choice %s', (_label, spoil, why) => {
+      const ctx = host();
+      use(ctx, 'secondary');
+      spoil(ctx);
+      fs.rmSync(ctx.log, { force: true });
+      const r = run(ctx, ['review this']);
+      expect(r.calls.map((c) => c.home)).toEqual(['.codex']);
+      expect(r.stderr).toContain('CHOSEN ACCOUNT NOT USED');
+      expect(r.stderr).toContain(why);
+    });
+
+    it('asks where an unrecorded thread ran once a choice may have started it away from ~/.codex', () => {
+      const ctx = host();
+      rollout(ctx);
+      use(ctx, 'secondary');
+      const asked = run(ctx, ['--move-thread', THREAD]);
+      expect(asked.status).toBe(2);
+      expect(asked.stderr).toContain('set CODEX_HOME');
+      expect(limited(ctx, '.codex')).toBe(false);
+      use(ctx, 'primary');
+      const hourAgo = new Date(Date.now() - 3_600_000);
+      fs.utimesSync(choiceFile(ctx), hourAgo, hourAgo);
+      const moved = run(ctx, ['--move-thread', THREAD]);
+      expect(moved.status).toBe(0);
+      expect(moved.stdout).toBe(`${path.join(ctx.home, '.codex-host-secondary')}\n`);
+    });
+  });
 });
 
 describe('codex-exec.sh memory scope', () => {

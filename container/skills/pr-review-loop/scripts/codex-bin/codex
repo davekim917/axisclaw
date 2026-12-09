@@ -15,22 +15,50 @@ ensure_home() {
   [ -n "$home" ] && export CODEX_HOME="$home"
 }
 
-case "${1:-}" in
+# The subcommand is the first word past codex's root options; lead holds those
+# options, rest what follows the subcommand.
+sub="" lead=() rest=()
+i=1
+while [ "$i" -le $# ]; do
+  case "${!i}" in
+    -c | --config | --enable | --disable | --remote | --remote-auth-token-env | --env | -i | --image | -m | --model | --local-provider | -p | --profile | -s | --sandbox | -C | --cd | --add-dir | -a | --ask-for-approval)
+      i=$((i + 2)) ;;
+    --) break ;;
+    -*) i=$((i + 1)) ;;
+    *)
+      sub=${!i}
+      lead=("${@:1:i-1}")
+      rest=("${@:i+1}")
+      break ;;
+  esac
+done
+
+case "$sub" in
   exec | e)
-    shift
+    # codex applies root -c, --enable, --disable and --strict-config to exec as
+    # its own; any other root option before exec is the TUI's.
+    for ((i = 0; i < ${#lead[@]}; i++)); do
+      case "${lead[$i]}" in
+        -c | --config | --enable | --disable) i=$((i + 1)) ;;
+        --config=* | --enable=* | --disable=* | --strict-config) ;;
+        *)
+          echo "codex: ${lead[$i]} before exec is not an exec option, so this run goes to codex directly: no usage-limit rerun and no codex-use account" >&2
+          exec "$real" "$@" ;;
+      esac
+    done
     if [ -t 0 ] || [ ! -e /dev/stdin ]; then
-      exec bash "$codex_exec" -- "$@"
+      exec bash "$codex_exec" -- "${lead[@]}" "${rest[@]}"
     fi
-    exec bash "$codex_exec" --prompt-file - -- "$@"
+    exec bash "$codex_exec" --prompt-file - -- "${lead[@]}" "${rest[@]}"
     ;;
   login | logout)
     # A container Codex home links the one login every container on it shares,
     # and login/logout revoke the old grant first: run here, they would sign
     # every other container out. The host signs a container login in again.
-    if [ "${1:-}" = login ] && [ "${2:-}" = status ]; then exec "$real" "$@"; fi
+    if [ "$sub" = login ] && [ "${rest[0]:-}" = status ]; then exec "$real" "$@"; fi
     case "$(readlink "${CODEX_HOME:-$HOME/.codex}/auth.json" 2>/dev/null)" in
       /home/node/.codex-logins/*)
-        echo "codex $1: refused. This Codex home shares a container login with every other container on it; the host operator signs it in again (scripts/codex-container-login.ts)." >&2
+        echo "codex $sub: refused. This Codex home shares a container login with every other container on it; the host operator signs it in again (scripts/codex-container-login.ts)." >&2
         exit 1
         ;;
     esac
@@ -39,7 +67,7 @@ case "${1:-}" in
   app-server)
     ensure_home
     bare=1
-    args=("${@:2}")
+    args=("${rest[@]}")
     i=0
     while [ "$i" -lt "${#args[@]}" ]; do
       case "${args[$i]}" in
@@ -54,7 +82,7 @@ case "${1:-}" in
     store=()
     [ -d "$HOME/.codex-fallback-1" ] || store=(--same-store)
     if [ -z "${CODEX_HOME:-}" ] && [ "$bare" -eq 1 ]; then
-      start=$(bash "$codex_exec" --start-home "${store[@]}" -- "${@:2}")
+      start=$(bash "$codex_exec" --start-home "${store[@]}" -- "${lead[@]}" "${rest[@]}")
       [ -n "$start" ] && [ ! "$start" -ef "$HOME/.codex" ] && export CODEX_HOME="$start"
     fi
     exec "$real" "$@"
@@ -67,14 +95,14 @@ case "${1:-}" in
     # the picker) codex picks among the current account's own conversations, so
     # the command stays on it.
     thread=""
-    for arg in "${@:2}"; do
+    for arg in "${rest[@]}"; do
       case "$arg" in
         --last | --all) thread=""; break ;;
       esac
       if [ -z "$thread" ] && [[ "$arg" =~ ^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$ ]]; then thread=$arg; fi
     done
     if [ -n "$thread" ] && [ -z "${CODEX_HOME:-}" ]; then
-      start=$(bash "$codex_exec" --start-home --same-store --for-thread "$thread" -- "${@:2}")
+      start=$(bash "$codex_exec" --start-home --same-store --for-thread "$thread" -- "${lead[@]}" "${rest[@]}")
       [ -n "$start" ] && [ ! "$start" -ef "$HOME/.codex" ] && export CODEX_HOME="$start"
     elif [ -n "$thread" ]; then
       bash "$codex_exec" --record-thread "$thread" </dev/null || true

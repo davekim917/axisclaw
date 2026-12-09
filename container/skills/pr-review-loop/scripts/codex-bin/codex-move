@@ -25,6 +25,34 @@ for arg; do
     --last | --all) echo "codex-move: $arg would open a conversation other than $thread" >&2; exit 2 ;;
   esac
 done
+# A relative -C names a directory under this one; the hook check and the resume
+# run elsewhere, so both get it absolute.
+args=()
+while [ $# -gt 0 ]; do
+  case $1 in
+    -C | --cd | --cd=*)
+      case "${1#--cd=}${2:-}" in
+        *$'\n'*)
+          echo "codex-move: a -C directory with a newline in its name cannot be checked for hooks; nothing was moved" >&2
+          exit 2 ;;
+      esac ;;
+  esac
+  case $1 in
+    -C | --cd)
+      if [ $# -ge 2 ]; then
+        case $2 in /*) args+=("$1" "$2") ;; *) args+=("$1" "$PWD/$2") ;; esac
+        shift 2
+        continue
+      fi ;;
+    --cd=*)
+      case ${1#--cd=} in /*) args+=("$1") ;; *) args+=("--cd=$PWD/${1#--cd=}") ;; esac
+      shift
+      continue ;;
+  esac
+  args+=("$1")
+  shift
+done
+set -- "${args[@]}"
 codex_exec="$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/../codex-exec.sh"
 # A caller whose CODEX_HOME shares no sessions/ with the thread's store finds no
 # rollout here (exit 4): nothing was waited for, and the move below resolves the
