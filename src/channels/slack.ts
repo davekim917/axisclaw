@@ -17,6 +17,7 @@ import { conversationDisplayName } from './adapter.js';
 import type { ChannelConversation, ChannelDefaults, ChannelRecoveryRequest, ChannelRecoveryTarget } from './adapter.js';
 import { registerChannelAdapter } from './channel-registry.js';
 import { extractSlackRawText } from './slack-raw-text.js';
+import { screenSlackShares } from './slack-shares.js';
 import { isSlackHostRelay } from './slack-host-relay.js';
 import { slackApiUrl } from './slack-lib.js';
 import { installSlackSubtextBlocks } from './slack-subtext.js';
@@ -773,6 +774,7 @@ export function registerSlackWorkspace(ws: SlackWorkspace): void {
         adapter: slackAdapter,
         // A pasted table arrives as attachments[].blocks[], in neither the text nor the file list.
         extractRawText: extractSlackRawText,
+        screenInboundLinks: screenSlackShares,
         concurrency: 'concurrent',
         postCard: (threadId, card) => slackPostCard(slackAdapter, client, threadId, card),
         editCard: (threadId, messageId, card) => slackEditCard(slackAdapter, client, threadId, messageId, card),

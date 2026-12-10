@@ -319,6 +319,7 @@ function formatSingleChat(msg: MessageInRow): string {
   const idAttr = msg.seq != null ? ` id="${msg.seq}"` : '';
   const replyAttr = content.replyTo?.id ? ` reply_to="${escapeXml(String(content.replyTo.id))}"` : '';
   const replyPrefix = formatReplyContext(content.replyTo);
+  const forwardedSuffix = formatForwardedShares(content.links);
   const attachmentsSuffix = formatAttachments(content.attachments);
 
   // A host note has no destination behind it: render no `from` (it could collide with a destination name).
@@ -348,7 +349,7 @@ function formatSingleChat(msg: MessageInRow): string {
       : null;
   const platformMsgIdAttr = platformMsgId ? ` platform_msg_id="${escapeXml(platformMsgId)}"` : '';
 
-  return `<message${idAttr}${fromAttr}${hostAttr}${eventAttr}${platformMsgIdAttr} sender="${escapeXml(sender)}"${senderIdAttr}${senderIsBotAttr} time="${escapeXml(time)}"${replyAttr}>${replyPrefix}${escapeXml(text)}${attachmentsSuffix}</message>`;
+  return `<message${idAttr}${fromAttr}${hostAttr}${eventAttr}${platformMsgIdAttr} sender="${escapeXml(sender)}"${senderIdAttr}${senderIsBotAttr} time="${escapeXml(time)}"${replyAttr}>${replyPrefix}${escapeXml(text)}${forwardedSuffix}${attachmentsSuffix}</message>`;
 }
 
 /**
@@ -605,6 +606,41 @@ function formatReplyContext(replyTo: any): string {
   const text = replyTo.text;
   if (!sender || !text) return '';
   return `\n  <quoted_message from="${escapeXml(sender)}">${escapeXml(text)}</quoted_message>\n`;
+}
+
+const FORWARDED_SHARE_MAX_CHARS = 4000;
+
+/**
+ * Shared messages the host cleared (links it marked `forwarded`) render as `quoted_message`, the marker hooks that
+ * read a person's own words out of the prompt already strip. Every other link stays unrendered.
+ */
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
+function formatForwardedShares(links: any): string {
+  if (!Array.isArray(links)) return '';
+  const str = (value: unknown): string | null => (typeof value === 'string' && value ? value : null);
+  const parts: string[] = [];
+  for (const link of links) {
+    const share = link?.forwarded;
+    const url = str(link?.url);
+    const text = str(link?.description);
+    if (typeof share !== 'object' || share === null || !url || !text) continue;
+    let attrs = '';
+    if (str(share.author)) attrs += ` from="${escapeXml(share.author)}"`;
+    if (str(share.authorId)) attrs += ` from_id="${escapeXml(share.authorId)}"`;
+    attrs += ` url="${escapeXml(url)}"`;
+    if (str(share.postedAt) && !Number.isNaN(Date.parse(share.postedAt))) {
+      attrs += ` time="${escapeXml(formatLocalTime(share.postedAt, TIMEZONE))}"`;
+    }
+    let body = text;
+    if (text.length > FORWARDED_SHARE_MAX_CHARS) {
+      let cut = text.slice(0, FORWARDED_SHARE_MAX_CHARS);
+      const last = cut.charCodeAt(cut.length - 1);
+      if (last >= 0xd800 && last <= 0xdbff) cut = cut.slice(0, -1);
+      body = `${cut}\n[truncated: ${cut.length} of ${text.length} characters shown]`;
+    }
+    parts.push(`<quoted_message${attrs}>${escapeXml(body)}</quoted_message>`);
+  }
+  return parts.length === 0 ? '' : '\n' + parts.join('\n');
 }
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any

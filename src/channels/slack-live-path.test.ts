@@ -777,6 +777,357 @@ describe('Slack inbound through the real adapter and Socket Mode client', () => 
     expect(replyTo(1)).toMatchObject({ text: 'the plain words' });
   });
 
+  describe('forwarded messages', () => {
+    const permalink = (ts: string) =>
+      `https://example.slack.com/archives/${DM}/p${ts.replace('.', '')}?thread_ts=${ts}&cid=${DM}`;
+    const ownBlocks = (text: string) => [
+      {
+        type: 'rich_text',
+        block_id: 'Ab1Cd',
+        elements: [{ type: 'rich_text_section', elements: [{ type: 'text', text }] }],
+      },
+    ];
+    /** The key shape Slack sends for a forwarded DM: the original's blocks ride in `blocks`, with no `message_blocks`. */
+    const forwardedDm = (ts: string, text: string, extra: Record<string, unknown> = {}) => ({
+      fallback: `[earlier] No Photo: ${text}`,
+      blocks: ownBlocks(text),
+      author_id: 'U0NOPHOTOUSER',
+      author_subname: 'No Photo',
+      ts,
+      channel_id: DM,
+      channel_team: TEAM,
+      text,
+      author_name: 'No Photo',
+      author_link: 'https://example.slack.com/team/U0NOPHOTOUSER',
+      author_icon: 'https://avatars.example/default-72.png',
+      mrkdwn_in: ['text'],
+      private_channel_prompt: true,
+      color: 'D0D0D0',
+      from_url: permalink(ts),
+      is_share: true,
+      is_msg_unfurl: true,
+      id: 1,
+      footer: 'Direct message',
+      ...extra,
+    });
+    const forwarding = (ts: string, attachments: Array<Record<string, unknown>>, text = `<@${BOT_USER}>`) =>
+      message({ type: 'app_mention', channel: CHANNEL, user: HUMAN, text, ts, attachments });
+    const content = (i: number) =>
+      inbound[i]!.message.content as { replyTo?: unknown; links?: Array<Record<string, unknown>> };
+
+    it('keeps a forwarded DM as an attributed share, and never fetches it', async () => {
+      inbound.length = 0;
+      const ts = '1790000600.000100';
+      channelRows.set(ts, { type: 'message', user: HUMAN, text: 'is the report final?', ts });
+      await sendEnvelope('env-forward-dm', forwarding('1790000600.000900', [forwardedDm(ts, 'is the report final?')]));
+      await nextInbound(1);
+      expect(content(0).replyTo).toBeUndefined();
+      expect(content(0).links).toEqual([
+        {
+          url: permalink(ts),
+          description: 'is the report final?',
+          forwarded: {
+            author: 'No Photo',
+            authorId: 'U0NOPHOTOUSER',
+            postedAt: new Date(Number(ts) * 1000).toISOString(),
+          },
+        },
+      ]);
+    });
+
+    it("removes a forwarded host post in a person's name, whether its mark rides in blocks or message_blocks", async () => {
+      inbound.length = 0;
+      const { hostRelayBlocks } = await import('./slack-host-relay.js');
+      const relayText = '[relayed] ship it — Relay';
+      const marked = hostRelayBlocks(relayText, 'n1');
+      await sendEnvelope(
+        'env-forward-relay-blocks',
+        forwarding('1790000600.000901', [forwardedDm('1790000600.000200', relayText, { blocks: marked })]),
+      );
+      await sendEnvelope(
+        'env-forward-relay-wrapped',
+        forwarding('1790000600.000902', [
+          forwardedDm('1790000600.000300', relayText, {
+            blocks: undefined,
+            message_blocks: [{ team: TEAM, channel: DM, ts: '1790000600.000300', message: { blocks: marked } }],
+          }),
+        ]),
+      );
+      await nextInbound(2);
+      for (const i of [0, 1]) {
+        expect(content(i).links).toBeUndefined();
+        expect(JSON.stringify(content(i))).not.toContain('[relayed]');
+      }
+    });
+
+    it('removes a share that carries no blocks, or only an empty wrapper', async () => {
+      inbound.length = 0;
+      await sendEnvelope(
+        'env-forward-no-blocks',
+        forwarding('1790000600.000903', [forwardedDm('1790000600.000400', 'origin unknown', { blocks: undefined })]),
+      );
+      await sendEnvelope(
+        'env-forward-empty-wrapper',
+        forwarding('1790000600.000904', [
+          forwardedDm('1790000600.000500', 'origin unknown', {
+            blocks: [],
+            message_blocks: [{ team: TEAM, channel: DM, ts: '1790000600.000500', message: { blocks: [] } }],
+          }),
+        ]),
+      );
+      await nextInbound(2);
+      for (const i of [0, 1]) {
+        expect(content(i).links).toBeUndefined();
+        expect(JSON.stringify(content(i))).not.toContain('origin unknown');
+      }
+    });
+
+    it('keeps a share whose unmarked original blocks ride only in message_blocks', async () => {
+      inbound.length = 0;
+      const ts = '1790000600.000600';
+      await sendEnvelope(
+        'env-forward-wrapped-clear',
+        forwarding('1790000600.000906', [
+          forwardedDm(ts, 'wrapped words', {
+            blocks: undefined,
+            message_blocks: [{ team: TEAM, channel: DM, ts, message: { blocks: ownBlocks('wrapped words') } }],
+          }),
+        ]),
+      );
+      await nextInbound(1);
+      expect(content(0).links).toMatchObject([{ url: permalink(ts), description: 'wrapped words', forwarded: {} }]);
+    });
+
+    it("puts no table from a removed share into the sender's text", async () => {
+      inbound.length = 0;
+      const { hostRelayBlocks } = await import('./slack-host-relay.js');
+      const ts = '1790000600.000700';
+      const table = {
+        type: 'table',
+        rows: [
+          [
+            {
+              type: 'rich_text',
+              elements: [{ type: 'rich_text_section', elements: [{ type: 'text', text: 'relay cell' }] }],
+            },
+          ],
+        ],
+      };
+      await sendEnvelope(
+        'env-forward-relay-table',
+        forwarding('1790000600.000907', [
+          forwardedDm(ts, '[relayed] numbers — Relay', {
+            blocks: [table],
+            message_blocks: [
+              { team: TEAM, channel: DM, ts, message: { blocks: hostRelayBlocks('[relayed] numbers — Relay', 'n3') } },
+            ],
+          }),
+        ]),
+      );
+      await nextInbound(1);
+      expect(JSON.stringify(content(0))).not.toContain('relay cell');
+      expect(content(0).links).toBeUndefined();
+    });
+
+    it('keeps no preview a later unfurl gave a message permalink, since nothing in it can be judged', async () => {
+      inbound.length = 0;
+      const sourceTs = '1790000600.000800';
+      const ts = '1790000600.000908';
+      const web = 'https://example.com/plain-page';
+      const shared = permalink(sourceTs);
+      await sendEnvelope(
+        'env-late-unfurl',
+        message({
+          type: 'message',
+          subtype: 'message_changed',
+          channel: CHANNEL,
+          hidden: true,
+          message: {
+            type: 'message',
+            user: HUMAN,
+            ts,
+            text: `<@${BOT_USER}> <${shared}> <${web}>`,
+            attachments: [{ from_url: shared, text: '[relayed] late words — Relay', is_msg_unfurl: true }],
+          },
+          previous_message: { type: 'message', user: HUMAN, ts, text: `<@${BOT_USER}> <${shared}> <${web}>` },
+        }),
+      );
+      await sendEnvelope('env-late-unfurl-message', forwarding(ts, [], `<@${BOT_USER}> <${shared}> <${web}>`));
+      await nextInbound(1);
+      const last = inbound[inbound.length - 1]!.message.content as { links?: Array<Record<string, unknown>> };
+      expect(JSON.stringify(last)).not.toContain('late words');
+      expect(last.links?.find((l) => l.url === shared)).toEqual({ url: shared });
+    });
+
+    it('matches only real Slack permalinks, and keeps one link per shared message', async () => {
+      inbound.length = 0;
+      const ts = '1790000600.000900';
+      const removedTs = '1790000600.001000';
+      const lookalike = `https://example.org?next=example.slack.com/archives/${DM}/p${removedTs.replace('.', '')}`;
+      const withSlash = `https://example.slack.com/archives/${DM}/p${ts.replace('.', '')}/`;
+      channelRows.set(removedTs, { type: 'message', user: HUMAN, text: 'readable original', ts: removedTs });
+      await sendEnvelope(
+        'env-forward-matching',
+        forwarding(
+          '1790000600.000909',
+          [
+            forwardedDm(ts, 'once only'),
+            forwardedDm(removedTs, 'origin unknown', { blocks: undefined }),
+            { from_url: lookalike, original_url: lookalike, title: 'Lookalike page', text: 'not a share' },
+          ],
+          `<@${BOT_USER}> <${withSlash}> <${lookalike}>`,
+        ),
+      );
+      await nextInbound(1);
+      const links = content(0).links ?? [];
+      expect(links.filter((l) => l.forwarded)).toEqual([expect.objectContaining({ description: 'once only' })]);
+      expect(content(0).replyTo).toBeUndefined();
+      expect(links.find((l) => l.url === lookalike)).toMatchObject({
+        title: 'Lookalike page',
+        description: 'not a share',
+      });
+      expect(JSON.stringify(content(0))).not.toContain('origin unknown');
+    });
+
+    it("takes a share's text from its own attachment, not from a cached later unfurl", async () => {
+      inbound.length = 0;
+      const sourceTs = '1790000601.000100';
+      const ts = '1790000601.000900';
+      const web = 'https://example.com/awaiting-metadata';
+      const text = `<@${BOT_USER}> <${web}>`;
+      await sendEnvelope(
+        'env-cached-unfurl',
+        message({
+          type: 'message',
+          subtype: 'message_changed',
+          channel: CHANNEL,
+          hidden: true,
+          message: {
+            type: 'message',
+            user: HUMAN,
+            ts,
+            text,
+            attachments: [{ from_url: permalink(sourceTs), text: 'cached other words' }],
+          },
+          previous_message: { type: 'message', user: HUMAN, ts, text },
+        }),
+      );
+      await sendEnvelope('env-cached-unfurl-message', forwarding(ts, [forwardedDm(sourceTs, 'own words')], text));
+      await nextInbound(1);
+      const last = inbound[inbound.length - 1]!.message.content as { links?: Array<Record<string, unknown>> };
+      expect(JSON.stringify(last)).not.toContain('cached other words');
+      expect(last.links?.find((l) => l.forwarded)).toMatchObject({ description: 'own words' });
+    });
+
+    it('takes text and attribution from the one copy whose time is the permalink message, or none', async () => {
+      inbound.length = 0;
+      const ts = '1790000601.000200';
+      const strayCopy = forwardedDm(ts, 'wrong copy', {
+        ts: '1790000601.009999',
+        author_name: 'Other Person',
+        author_id: 'U0OTHERPERSON',
+      });
+      await sendEnvelope('env-two-copies', forwarding('1790000601.000901', [strayCopy, forwardedDm(ts, 'right copy')]));
+      await sendEnvelope('env-stray-only', forwarding('1790000601.000902', [strayCopy]));
+      await nextInbound(2);
+      expect(content(0).links).toEqual([
+        {
+          url: permalink(ts),
+          description: 'right copy',
+          forwarded: {
+            author: 'No Photo',
+            authorId: 'U0NOPHOTOUSER',
+            postedAt: new Date(Number(ts) * 1000).toISOString(),
+          },
+        },
+      ]);
+      expect(content(1).links).toBeUndefined();
+      expect(JSON.stringify(content(1))).not.toContain('wrong copy');
+    });
+
+    it("takes a share from the first matching copy that has text, with that copy's attribution, or none", async () => {
+      inbound.length = 0;
+      const ts = '1790000601.000500';
+      const emptyCopy = forwardedDm(ts, 'unused', {
+        text: undefined,
+        fallback: undefined,
+        author_name: 'Empty Copy',
+        author_id: AGENT_BOT_USER,
+      });
+      await sendEnvelope(
+        'env-empty-then-described',
+        forwarding('1790000601.000905', [emptyCopy, forwardedDm(ts, 'described copy')]),
+      );
+      await sendEnvelope(
+        'env-empty-only',
+        forwarding('1790000601.000906', [emptyCopy], `<@${BOT_USER}> <${permalink(ts)}>`),
+      );
+      await nextInbound(2);
+      expect(content(0).links).toEqual([
+        {
+          url: permalink(ts),
+          description: 'described copy',
+          forwarded: {
+            author: 'No Photo',
+            authorId: 'U0NOPHOTOUSER',
+            postedAt: new Date(Number(ts) * 1000).toISOString(),
+          },
+        },
+      ]);
+      expect(content(1).links).toBeUndefined();
+    });
+
+    it('screens a share that names its message only in original_url, and never fetches it', async () => {
+      inbound.length = 0;
+      const ts = '1790000601.000300';
+      channelRows.set(ts, { type: 'message', user: HUMAN, text: 'readable original', ts });
+      await sendEnvelope(
+        'env-original-url-share',
+        forwarding('1790000601.000903', [
+          forwardedDm(ts, 'shared by original_url', { from_url: undefined, original_url: permalink(ts) }),
+        ]),
+      );
+      await nextInbound(1);
+      expect(content(0).replyTo).toBeUndefined();
+      expect(content(0).links).toMatchObject([{ description: 'shared by original_url', forwarded: {} }]);
+    });
+
+    it('still quotes a plain http Slack permalink the sender pasted', async () => {
+      inbound.length = 0;
+      const ts = '1790000601.000400';
+      channelRows.set(ts, { type: 'message', user: HUMAN, text: 'quoted over http', ts });
+      const url = `http://example.slack.com/archives/${CHANNEL}/p${ts.replace('.', '')}`;
+      await sendEnvelope('env-http-permalink', forwarding('1790000601.000904', [], `<@${BOT_USER}> see <${url}>`));
+      await nextInbound(1);
+      expect(content(0).replyTo).toMatchObject({ text: 'quoted over http' });
+    });
+
+    it('leaves an ordinary link preview as it was', async () => {
+      inbound.length = 0;
+      const url = 'https://example.com/report?month=feb';
+      await sendEnvelope(
+        'env-web-unfurl',
+        forwarding(
+          '1790000600.000905',
+          [
+            {
+              from_url: url,
+              original_url: url,
+              title: 'February report',
+              text: 'Totals by region',
+              service_name: 'Example',
+            },
+          ],
+          `<@${BOT_USER}> see <${url}>`,
+        ),
+      );
+      await nextInbound(1);
+      expect(content(0).links).toEqual([
+        { url, title: 'February report', description: 'Totals by region', siteName: 'Example' },
+      ]);
+    });
+  });
+
   it('delivers a direct message as a DM addressed to the bot', async () => {
     inbound.length = 0;
     await sendEnvelope(

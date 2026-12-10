@@ -143,7 +143,8 @@ export function extractSlackRawText(raw: Record<string, unknown>): string | null
   const lines: string[] = [];
 
   for (const attachment of attachments) {
-    if (!isRecord(attachment)) continue;
+    // A shared message's tables are its author's words, not the sender's: slack-shares.ts decides what of it shows.
+    if (!isRecord(attachment) || attachment.is_share === true || attachment.is_msg_unfurl === true) continue;
     const blocks = Array.isArray(attachment.blocks) ? attachment.blocks : [];
     for (const block of blocks) {
       if (!isRecord(block) || block.type !== 'table' || !Array.isArray(block.rows)) continue;

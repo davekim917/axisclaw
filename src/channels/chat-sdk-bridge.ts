@@ -21,6 +21,7 @@ import {
   type Adapter,
   type ConcurrencyStrategy,
   type Message as ChatMessage,
+  type LinkPreview,
   toPlainText,
   getNodeChildren,
   isListNode,
@@ -99,6 +100,23 @@ type ReplyContextExtractor = (raw: Record<string, any>) => ReplyContext | null;
  * Return null when there is nothing to recover.
  */
 export type RawTextExtractor = (raw: Record<string, unknown>) => string | null;
+
+/** A shared message cleared to reach the agent as quoted content, attributed from the share itself. */
+export interface ForwardedShare {
+  author?: string;
+  authorId?: string;
+  /** ISO-8601 UTC. */
+  postedAt?: string;
+}
+
+/**
+ * Rewrites the adapter's link previews from `message.raw`, before the quoted-reply fetch, the persisted content or the
+ * thread titler reads them. A link it marks `forwarded` is a shared message cleared to reach the agent.
+ */
+export type InboundLinkScreen = (
+  links: LinkPreview[],
+  raw: Record<string, unknown>,
+) => Array<LinkPreview & { forwarded?: ForwardedShare }>;
 
 function withTimeout<T>(p: Promise<T>, ms: number): Promise<T> {
   return Promise.race([
@@ -312,6 +330,7 @@ export interface ChatSdkBridgeConfig {
    * inside messageToInbound.
    */
   extractRawText?: RawTextExtractor;
+  screenInboundLinks?: InboundLinkScreen;
   /**
    * Live name override for known bot authors, since SDK adapters can keep a stale install-time name after a rename.
    * Null/undefined keeps the SDK name.
@@ -937,8 +956,15 @@ export function createChatSdkBridge(config: ChatSdkBridgeConfig): ChannelAdapter
     isDM?: boolean,
     recovered = false,
   ): Promise<InboundMessage> {
+    const screened =
+      config.screenInboundLinks && message.raw
+        ? config.screenInboundLinks(message.links, message.raw as Record<string, unknown>)
+        : undefined;
+    if (screened) message.links = screened;
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
     const serialized = message.toJSON() as Record<string, any>;
+    // toJSON keeps only the SDK's own preview fields; JSON drops the fetch callbacks.
+    if (screened) serialized.links = screened.length > 0 ? JSON.parse(JSON.stringify(screened)) : undefined;
 
     // Download attachment data before serialization loses fetchData()
     if (message.attachments && message.attachments.length > 0) {
