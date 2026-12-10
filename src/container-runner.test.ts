@@ -703,7 +703,6 @@ describe('serializeMcpServersEnv', () => {
       url: 'https://mcp.exa.ai/mcp?tools=web_search_exa,web_fetch_exa,web_search_advanced_exa,agent_run',
     });
     expect(servers.pocket).toEqual({ type: 'http', url: 'https://public.heypocketai.com/mcp' });
-    expect(servers.littlebird).toEqual({ type: 'http', url: 'https://mcp.littlebird.ai/mcp' });
   });
 
   itSeeded('leaves out servers with a plugin root, which the runner resolves from container.json', () => {

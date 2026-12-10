@@ -5,9 +5,9 @@ needed a host restart:
 
 ```bash
 ncl groups config add-mcp-server --fleet \
-  --name littlebird --url https://mcp.littlebird.ai/mcp \
-  --display-name Littlebird \
-  --description 'Littlebird workspace: meetings, transcripts, routines, conversations, search. Auth injected by the OneCLI gateway (vault secret Littlebird).'
+  --name example-notes --url https://mcp.example.com/mcp \
+  --display-name 'Example Notes' \
+  --description 'Example Notes workspace: notes, meetings, search. Auth injected by the OneCLI gateway (vault secret Example-Notes).'
 ```
 
 That writes `data/fleet-mcp-servers.json` (`{ "version": 1, "mcpServers": { … } }`), which every
@@ -59,10 +59,10 @@ every other credential here. For a server behind OAuth, mint the bearer with
 group's workgroup) and grant the secret to every other workgroup that needs it:
 
 ```bash
-ncl integrations login --name littlebird --url https://mcp.littlebird.ai/mcp \
-  --group <agent-group-id> --secret Littlebird \
-  --scopes 'littlebird:mcp openid email offline_access'
-ncl secrets grant --name Littlebird --workgroups <workgroup-id>
+ncl integrations login --name example-notes --url https://mcp.example.com/mcp \
+  --group <agent-group-id> --secret Example-Notes \
+  --scopes 'notes:read openid email offline_access'
+ncl secrets grant --name Example-Notes --workgroups <workgroup-id>
 ```
 
 `data/fleet-mcp-servers.json` lives under `DATA_DIR`, which is never bind-mounted into a container.
@@ -91,7 +91,7 @@ used, and if the two are identical nothing changes. To tidy up afterwards:
 
 ```bash
 for id in $(ncl groups list --json | jq -r '.[].id'); do
-  ncl groups config remove-mcp-server --id "$id" --name littlebird 2>/dev/null
+  ncl groups config remove-mcp-server --id "$id" --name example-notes 2>/dev/null
 done
 ```
 

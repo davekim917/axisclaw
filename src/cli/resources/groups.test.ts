@@ -1443,7 +1443,7 @@ describe('groups config — the container.json + container_configs dual write ho
     });
     // The shipped defaults survive the write — a --fleet add is additive, not
     // a replacement of the file.
-    expect(readFleetMcpServers().littlebird).toBeDefined();
+    expect(readFleetMcpServers().deepwiki).toBeDefined();
 
     const shown = await dispatch(
       { id: 'req-fleet-get', command: 'groups-config-get', args: { fleet: true } },

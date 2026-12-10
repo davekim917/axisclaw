@@ -660,9 +660,9 @@ describe('buildSessionServicesSnapshot', () => {
     const services = (await buildSessionServicesSnapshot(ag.id)).services;
 
     // Fleet default, inherited by every group with no per-group wiring at all.
-    const littlebird = services.find((s) => s.name === 'Littlebird');
-    expect(littlebird?.mcpNamespace).toBe('mcp__littlebird__*');
-    expect(littlebird?.useFor).toContain('Littlebird workspace');
+    const deepwiki = services.find((s) => s.name === 'DeepWiki');
+    expect(deepwiki?.mcpNamespace).toBe('mcp__deepwiki__*');
+    expect(deepwiki?.useFor).toContain('AI-powered documentation');
 
     // The group's own entry, described by its own `description`.
     const acme = services.find((s) => s.name === 'Acme');
@@ -700,7 +700,7 @@ describe('buildSessionServicesSnapshot', () => {
     expect(names.some((n) => /slack-user-token/i.test(n))).toBe(false);
     expect(names).not.toContain('Broken');
     // The rest of the snapshot still builds.
-    expect(names).toContain('Littlebird');
+    expect(names).toContain('DeepWiki');
   });
 
   itSeeded('survives the capability budget on a widest-wired group, universals intact', async () => {
@@ -733,7 +733,7 @@ describe('buildSessionServicesSnapshot', () => {
           args: ['/app/src/remote-mcp-bridge.ts', 'https://mcp.amplitude.com/mcp'],
           env: { REMOTE_MCP_NAME: 'amplitude', REMOTE_MCP_AUTHORIZATION: 'Bearer onecli-managed' },
         },
-        littlebird: { type: 'http', url: 'https://mcp.littlebird.ai/mcp' },
+        exa: { type: 'http', url: 'https://mcp.exa.ai/mcp' },
       },
       packages: { apt: [], npm: [] },
       additionalMounts: [],
@@ -759,7 +759,7 @@ describe('buildSessionServicesSnapshot', () => {
     } as Parameters<typeof writeContainerConfig>[1]);
 
     const snapshot = await buildSessionServicesSnapshot(ag.id, OWNER_SAFE_MG);
-    const universals = ['Pocket', 'Exa', 'Context7', 'DeepWiki', 'Granola', 'Littlebird'];
+    const universals = ['Pocket', 'Exa', 'Context7', 'DeepWiki', 'Granola'];
 
     // Structure first: the fleet universals are marked retained, a
     // group-specific server is not, and the derived block sits BEFORE the
@@ -1364,7 +1364,7 @@ describe('buildSessionServicesSnapshot', () => {
       const byName = (name: string) => snapshot.services.find((s) => s.name === name);
 
       // Nothing threw, and every fleet universal is still here.
-      for (const universal of ['Pocket', 'Exa', 'Context7', 'DeepWiki', 'Granola', 'Littlebird']) {
+      for (const universal of ['Pocket', 'Exa', 'Context7', 'DeepWiki', 'Granola']) {
         expect(byName(universal), universal).toBeDefined();
       }
       // A bad `description` falls back to the generic line, as an absent one does.
@@ -1586,8 +1586,8 @@ describe('OneCLI gateway roster line', () => {
     { id: '00000000-0000-0000-0000-000000000001', name: 'TypeSafe', hostPattern: 'api.typesafe.ai', pathPattern: null },
     {
       id: '00000000-0000-0000-0000-000000000002',
-      name: 'Littlebird',
-      hostPattern: 'mcp.littlebird.ai',
+      name: 'Example-Notes',
+      hostPattern: 'mcp.example.com',
       pathPattern: '/mcp',
     },
     { id: '00000000-0000-0000-0000-000000000003', name: 'Linear', hostPattern: 'api.example.com', pathPattern: '/mcp' },
@@ -1627,7 +1627,7 @@ describe('OneCLI gateway roster line', () => {
   });
 
   it('never lists MCP-scoped, Slack or model-provider secrets', async () => {
-    expect(await rosterLine(['Littlebird', 'Linear', 'Slack-Reader-Tenant', 'Anthropic'])).toBeUndefined();
+    expect(await rosterLine(['Example-Notes', 'Linear', 'Slack-Reader-Tenant', 'Anthropic'])).toBeUndefined();
   });
 
   it('skips malformed vault rows instead of throwing on the turn path', async () => {

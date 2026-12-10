@@ -118,18 +118,18 @@ servers require before they will issue a refresh token — add it with
 If `complete` reports **"the server issued no refresh token"**, fix it now rather than later: that
 bearer will expire and nothing can renew it.
 
-**Littlebird** (`https://mcp.littlebird.ai/mcp`) is a fleet default — every group inherits it from
+**A fleet-wide server** — say `example-notes` at `https://mcp.example.com/mcp` — is inherited by every group from
 `data/fleet-mcp-servers.json` ([docs/fleet-mcp-servers.md](fleet-mcp-servers.md)), so the bearer has
-to be granted to every workgroup, not just the one that logged in. Its authorization server publishes
-`offline_access` while its protected resource does not, so ask for it explicitly or no refresh token
-is issued and the bearer dies at its first expiry:
+to be granted to every workgroup whose groups use it, not just the one that logged in. If its
+authorization server publishes `offline_access` while its protected resource does not, ask for it
+explicitly or no refresh token is issued and the bearer dies at its first expiry:
 
 ```bash
-ncl integrations login --name littlebird --url https://mcp.littlebird.ai/mcp \
-  --group <agent-group-id> --secret Littlebird \
-  --scopes 'littlebird:mcp openid email offline_access'
+ncl integrations login --name example-notes --url https://mcp.example.com/mcp \
+  --group <agent-group-id> --secret Example-Notes \
+  --scopes 'notes:read openid email offline_access'
 # then, per workgroup — extend-only union, keep the existing names:
-pnpm exec tsx scripts/set-workgroup-secrets.ts <workgroup-id> --secrets <existing...>,Littlebird
+pnpm exec tsx scripts/set-workgroup-secrets.ts <workgroup-id> --secrets <existing...>,Example-Notes
 ```
 
 ## Which secret it writes
@@ -181,7 +181,7 @@ new value on the next request.
 - **A protected-resource document describing something else.** RFC 9728 §3.3: its `resource` must
   cover `--url`, matched by origin plus path prefix. Checked per candidate, like the two above, so a
   generic document on a shared origin is skipped rather than ending the probe. Prefix rather than equality because the live
-  servers differ — Dropbox and Littlebird name `…/mcp` exactly, Amplitude names its origin while
+  servers differ — Dropbox names `…/mcp` exactly, Amplitude names its origin while
   serving MCP under `/mcp`.
 - **A second integration for the same group and URL.** Refused _before_ dynamic client registration:
   the row would hit `UNIQUE(agent_group_id, mcp_url)` anyway, and discovering that after registering
@@ -300,15 +300,16 @@ takes their **union** — `workgroups.onecli_secrets` merged with the group's ow
 workgroup still declares aborts **every spawn of every group in that workgroup**; deleting one
 another group's `container.json` still names breaks that group. Two integrations
 in one group can also share a `--secret`, and deleting it takes the credential the survivor needs.
-So the command lists everything it found and what to do about it, and stops:
+So the command lists everything it found and what to do about it, and stops. For a fleet-wide integration
+`example-notes` whose secret `Example-Notes` other workgroups declare:
 
 ```
-Refusing to delete "Littlebird": 7 other place(s) this command cannot edit still depend on it, and
+Refusing to delete "Example-Notes": 7 other place(s) this command cannot edit still depend on it, and
 deleting it would break them. Nothing was deleted.
-  - workgroup main (workgroups.onecli_secrets) declares "Littlebird" — pnpm exec tsx scripts/set-workgroup-secrets.ts main --secrets <the list without "Littlebird">
+  - workgroup main (workgroups.onecli_secrets) declares "Example-Notes" — pnpm exec tsx scripts/set-workgroup-secrets.ts main --secrets <the list without "Example-Notes">
   …
 Clear those first, then run this again. To end the integration without touching the secret, use
-`ncl integrations remove --name littlebird` on its own.
+`ncl integrations remove --name example-notes` on its own.
 ```
 
 Both spellings a declaration can take are matched — the secret's name and its vault UUID, either of

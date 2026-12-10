@@ -271,21 +271,21 @@ describe('discoverAuthorization', () => {
 // ─────────────────────────────────────────────────────────────────────────────
 
 /**
- * The three integrations live on this host, captured VERBATIM from their
- * well-known documents on 2026-09-17 with read-only GETs:
+ * Dropbox and Amplitude are captured VERBATIM from their well-known documents
+ * on 2026-09-17 with read-only GETs:
  *
  *   curl -s https://mcp.dropbox.com/.well-known/oauth-protected-resource/mcp
  *   curl -s https://www.dropbox.com/.well-known/oauth-authorization-server
  *   curl -s https://mcp.amplitude.com/.well-known/oauth-protected-resource
  *   curl -s https://mcp.amplitude.com/.well-known/oauth-authorization-server
- *   curl -s https://mcp.littlebird.ai/.well-known/oauth-protected-resource/mcp
- *   curl -s https://mcp.littlebird.ai/.well-known/oauth-authorization-server
  *
- * They are the regression oracle for every check below: each one is a real
- * refresh/re-login that must keep working, and between them they cover all
- * three shapes the new rules have to tolerate — an equal resource (Dropbox,
- * Littlebird), a resource that is only a PREFIX of the MCP URL (Amplitude), and
- * an issuer published WITH a trailing slash (Littlebird).
+ * example-notes is an invented server with the shape a real provider
+ * published: an issuer WITH a trailing slash.
+ *
+ * They are the regression oracle for every check below, and between them they
+ * cover all three shapes the rules have to tolerate — an equal resource
+ * (Dropbox, example-notes), a resource that is only a PREFIX of the MCP URL
+ * (Amplitude), and an issuer published WITH a trailing slash (example-notes).
  */
 const LIVE_SHAPES = {
   dropbox: {
@@ -325,26 +325,26 @@ const LIVE_SHAPES = {
     },
     expectedIssuer: 'https://mcp.amplitude.com',
   },
-  littlebird: {
-    mcpUrl: 'https://mcp.littlebird.ai/mcp',
-    resourceDocUrl: 'https://mcp.littlebird.ai/.well-known/oauth-protected-resource/mcp',
+  'example-notes': {
+    mcpUrl: 'https://mcp.example.com/mcp',
+    resourceDocUrl: 'https://mcp.example.com/.well-known/oauth-protected-resource/mcp',
     resourceDoc: {
-      resource: 'https://mcp.littlebird.ai/mcp',
+      resource: 'https://mcp.example.com/mcp',
       // WITH a trailing slash, which is what makes the issuer comparison need
       // normalizing at all.
-      authorization_servers: ['https://mcp.littlebird.ai/'],
-      scopes_supported: ['littlebird:mcp', 'openid', 'email'],
+      authorization_servers: ['https://mcp.example.com/'],
+      scopes_supported: ['notes:read', 'openid', 'email'],
       bearer_methods_supported: ['header'],
     },
-    asDocUrl: 'https://mcp.littlebird.ai/.well-known/oauth-authorization-server',
+    asDocUrl: 'https://mcp.example.com/.well-known/oauth-authorization-server',
     asDoc: {
-      issuer: 'https://mcp.littlebird.ai/',
-      authorization_endpoint: 'https://mcp.littlebird.ai/authorize',
-      token_endpoint: 'https://mcp.littlebird.ai/token',
-      registration_endpoint: 'https://mcp.littlebird.ai/register',
+      issuer: 'https://mcp.example.com/',
+      authorization_endpoint: 'https://mcp.example.com/authorize',
+      token_endpoint: 'https://mcp.example.com/token',
+      registration_endpoint: 'https://mcp.example.com/register',
       code_challenge_methods_supported: ['S256'],
     },
-    expectedIssuer: 'https://mcp.littlebird.ai/',
+    expectedIssuer: 'https://mcp.example.com/',
   },
 } as const;
 
@@ -363,7 +363,7 @@ function liveRoutes(
   };
 }
 
-describe('the three live integrations still pass discovery', () => {
+describe('the three integration shapes still pass discovery', () => {
   it.each(Object.entries(LIVE_SHAPES))('%s', async (_name, shape) => {
     const result = await discoverAuthorization(routed(liveRoutes(shape)), shape.mcpUrl);
     expect(result.issuer).toBe(shape.expectedIssuer);
@@ -392,13 +392,13 @@ describe('RFC 8414 §3.3 — the AS metadata issuer must be the issuer it was fe
   });
 
   it('normalizes the trailing slash and NOTHING else', () => {
-    // Littlebird's own shape, both ways round.
-    expect(() => assertIssuerMatches('https://mcp.littlebird.ai/', 'https://mcp.littlebird.ai', 'doc')).not.toThrow();
-    expect(() => assertIssuerMatches('https://mcp.littlebird.ai', 'https://mcp.littlebird.ai/', 'doc')).not.toThrow();
+    // The trailing-slash shape, both ways round.
+    expect(() => assertIssuerMatches('https://mcp.example.com/', 'https://mcp.example.com', 'doc')).not.toThrow();
+    expect(() => assertIssuerMatches('https://mcp.example.com', 'https://mcp.example.com/', 'doc')).not.toThrow();
     // A different path, host or port is a different issuer.
-    expect(() => assertIssuerMatches('https://mcp.littlebird.ai/t2', 'https://mcp.littlebird.ai', 'doc')).toThrow();
-    expect(() => assertIssuerMatches('https://other.littlebird.ai', 'https://mcp.littlebird.ai', 'doc')).toThrow();
-    expect(() => assertIssuerMatches('https://mcp.littlebird.ai:8443', 'https://mcp.littlebird.ai', 'doc')).toThrow();
+    expect(() => assertIssuerMatches('https://mcp.example.com/t2', 'https://mcp.example.com', 'doc')).toThrow();
+    expect(() => assertIssuerMatches('https://other.example.com', 'https://mcp.example.com', 'doc')).toThrow();
+    expect(() => assertIssuerMatches('https://mcp.example.com:8443', 'https://mcp.example.com', 'doc')).toThrow();
   });
 });
 

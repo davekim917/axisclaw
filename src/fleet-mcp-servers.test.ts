@@ -49,14 +49,6 @@ describe('the shipped fleet defaults', () => {
     }
   });
 
-  itSeeded('carry Littlebird as a fleet-wide remote', () => {
-    expect(DEFAULT_FLEET_MCP_SERVERS.littlebird).toMatchObject({
-      type: 'http',
-      url: 'https://mcp.littlebird.ai/mcp',
-      displayName: 'Littlebird',
-    });
-  });
-
   it('apply when no file has been written yet', () => {
     expect(fs.existsSync(FLEET_MCP_SERVERS_PATH)).toBe(false);
     expect(readFleetMcpServers()).toEqual(DEFAULT_FLEET_MCP_SERVERS);
@@ -193,14 +185,14 @@ describe('effectiveMcpServers', () => {
   });
 
   it('lets the group’s own entry win over the fleet entry of the same name', () => {
-    const own = { type: 'http' as const, url: 'https://mcp.littlebird.ai/mcp', description: 'mine' };
-    expect(effectiveMcpServers({ mcpServers: { littlebird: own } }).littlebird).toBe(own);
+    const own = { type: 'http' as const, url: 'https://mcp.deepwiki.com/mcp', description: 'mine' };
+    expect(effectiveMcpServers({ mcpServers: { deepwiki: own } }).deepwiki).toBe(own);
   });
 
   itSeeded('drops a fleet entry the group excludes, and keeps one it declares itself', () => {
-    const excludedOnly = effectiveMcpServers({ mcpServers: {}, excludeMcpServers: ['pocket', 'littlebird'] });
+    const excludedOnly = effectiveMcpServers({ mcpServers: {}, excludeMcpServers: ['pocket', 'deepwiki'] });
     expect(excludedOnly.pocket).toBeUndefined();
-    expect(excludedOnly.littlebird).toBeUndefined();
+    expect(excludedOnly.deepwiki).toBeUndefined();
     expect(excludedOnly.exa).toBeDefined();
 
     // Excluding a name the group ALSO declares itself is not a way to lose it:
@@ -234,7 +226,7 @@ describe('effectiveMcpServers', () => {
       const member = effectiveMcpServers({ mcpServers: { pocket: own } }, workgroup);
       expect(member.exa).toBeUndefined();
       expect(member.pocket).toBe(own);
-      expect(member.littlebird).toBeDefined();
+      expect(member.deepwiki).toBeDefined();
     },
   );
 
