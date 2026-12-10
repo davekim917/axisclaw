@@ -602,6 +602,76 @@ describe('package successors', () => {
   });
 });
 
+describe('pin holds', () => {
+  const HOLD = {
+    below: '1.5.0',
+    reason: '1.5.0 opens a stray tab.',
+    releaseWhen: 'a release passes the stray-tab repro.',
+  };
+
+  async function heldRepo(): Promise<string> {
+    const root = await mkdtemp(path.join(tmpdir(), 'container-updates-'));
+    for (const dir of ['container/agent-runner', 'container/remotion']) {
+      await mkdir(path.join(root, dir), { recursive: true });
+      await writeFile(path.join(root, dir, 'package.json'), '{}\n');
+    }
+    await writeFile(path.join(root, 'package.json'), '{}\n');
+    await writeFile(path.join(root, 'container', 'Dockerfile'), 'ARG TOOL_VERSION=1.4.0\n');
+    await writeFile(
+      path.join(root, 'container', 'update-sources.json'),
+      JSON.stringify({
+        schemaVersion: 1,
+        dockerfile: [
+          { id: 'tool', name: 'Tool', arg: 'TOOL_VERSION', source: { kind: 'npm', package: 'tool' }, hold: HOLD },
+        ],
+      }),
+    );
+    return root;
+  }
+
+  it('carries the hold into the scheduled advisory and refuses to apply past it', async () => {
+    const root = await heldRepo();
+    const items = await auditRepository(root, async () => ({ 'dist-tags': { latest: '1.6.0' } }));
+    const held = items.find((item) => item.id === 'docker:tool');
+    expect(held).toMatchObject({ current: '1.4.0', latest: '1.6.0', status: 'held', hold: HOLD });
+    expect(buildScheduledAuditGate(items)).toMatchObject({
+      wakeAgent: true,
+      data: { summary: { held: 1, outdated: 0 }, items: [{ id: 'docker:tool', status: 'held', hold: HOLD }] },
+    });
+    const md = renderAuditMarkdown([{ ...held!, upstreamPin: '1.6.0' }]);
+    expect(md).toContain(
+      '- docker:tool: stays below `1.5.0` (latest `1.6.0`). 1.5.0 opens a stray tab. Move up only when a release passes the stray-tab repro.',
+    );
+    expect(md).not.toContain('Upstream pins differ');
+    await expect(applySelectedUpdates({ repoRoot: root, items, selectedIds: ['docker:tool'] })).rejects.toThrow(
+      'docker:tool is held below 1.5.0',
+    );
+    expect(await readFile(path.join(root, 'container', 'Dockerfile'), 'utf8')).toBe('ARG TOOL_VERSION=1.4.0\n');
+  });
+
+  it('refuses a source that has both a hold and a successor', async () => {
+    const root = await heldRepo();
+    const sourcesPath = path.join(root, 'container', 'update-sources.json');
+    const sources = JSON.parse(await readFile(sourcesPath, 'utf8'));
+    await writeFile(
+      sourcesPath,
+      JSON.stringify({ ...sources, successors: [{ id: 'docker:tool', package: '@next/tool', note: 'Migrate.' }] }),
+    );
+    await expect(auditRepository(root, async () => ({ 'dist-tags': { latest: '1.6.0' } }))).rejects.toThrow(
+      'docker:tool has both a hold and a successor',
+    );
+  });
+
+  it('stays out of the way while the latest release is still below the hold', async () => {
+    const root = await heldRepo();
+    const items = await auditRepository(root, async () => ({ 'dist-tags': { latest: '1.4.5' } }));
+    expect(items.find((item) => item.id === 'docker:tool')).toMatchObject({ status: 'outdated', hold: HOLD });
+    expect(renderAuditMarkdown(items)).not.toContain('HELD below');
+    await applySelectedUpdates({ repoRoot: root, items, selectedIds: ['docker:tool'] });
+    expect(await readFile(path.join(root, 'container', 'Dockerfile'), 'utf8')).toBe('ARG TOOL_VERSION=1.4.5\n');
+  });
+});
+
 describe('tracked repository update surfaces', () => {
   it('maps every Docker package VERSION argument and keeps pnpm host parity', async () => {
     const root = path.resolve(import.meta.dirname, '..');

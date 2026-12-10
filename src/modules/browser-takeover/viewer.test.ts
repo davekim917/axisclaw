@@ -254,7 +254,7 @@ describe('agent-browser stream contract', () => {
   it('is pinned to the version whose frame, status, input_mouse and input_keyboard messages the viewer was verified against', () => {
     // A bump must rerun the phone takeover end to end (docs/browser-takeover.md) before moving this pin.
     const dockerfile = fs.readFileSync(path.join(process.cwd(), 'container/Dockerfile'), 'utf8');
-    expect(dockerfile).toMatch(/^ARG AGENT_BROWSER_VERSION=0\.38\.2$/m);
+    expect(dockerfile).toMatch(/^ARG AGENT_BROWSER_VERSION=0\.41\.2$/m);
   });
 
   it('leaves the idle timeout out of the image, which the sidecar shares: an owner slow to open the link must still find its browser', () => {

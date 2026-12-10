@@ -11,6 +11,12 @@ describe('/update-container deterministic workflow', () => {
     expect(UPDATE_CONTAINER_PROMPT).toContain('Never merge, deploy, restart services');
   });
 
+  it('tells the agent to report a hold with its release condition, and never to offer a held item', () => {
+    expect(UPDATE_CONTAINER_PROMPT).toMatch(
+      /item is held[^\n]*`hold\.reason`[^\n]*`hold\.releaseWhen`[^\n]*Never offer a held item for approval/,
+    );
+  });
+
   it('tells the agent to report a package that moved, and never to apply a superseded item', () => {
     expect(UPDATE_CONTAINER_PROMPT).toMatch(/superseded[^\n]*`successor`[^\n]*never apply it/);
     expect(UPDATE_CONTAINER_PROMPT).toMatch(/outdated item[^\n]*`successor`/);

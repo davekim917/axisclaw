@@ -35,7 +35,13 @@ ARG INSTALL_CJK_FONTS=false
 # mean every rebuild silently picks up the latest and can break in lockstep
 # across all users.
 ARG CLAUDE_CODE_VERSION=2.1.322
-ARG AGENT_BROWSER_VERSION=0.38.2
+# agent-browser stays below latest: from 0.42.0 through 0.45.0, a fresh launch
+# behind a credentialed proxy (the OneCLI gateway) sometimes leaves a second
+# blank tab active after a successful open, so the agent reads
+# chrome-error://chromewebdata/ or New Tab (0.42.0: 4 of 30 reads; 0.43.0-0.45.0:
+# 2 of 12 each; 0.41.2: 0 of 30). Move up only to a release that passes that
+# stray-tab repro and the cross-origin-iframe controls race at 0 of 30.
+ARG AGENT_BROWSER_VERSION=0.41.2
 ARG VERCEL_VERSION=62.4.0
 ARG BUN_VERSION=1.4.5
 ARG MMDC_VERSION=12.0.0
@@ -310,6 +316,9 @@ RUN ARCH=$(dpkg --print-architecture) \
 
 # Chromium path for agent-browser / Playwright / mmdc consumers
 ENV AGENT_BROWSER_EXECUTABLE_PATH=/usr/bin/chromium
+# agent-browser's Chrome CVE check fetches Chrome's release feed and tells the
+# agent to run `agent-browser install`, which cannot update this image's Chromium.
+ENV AGENT_BROWSER_NO_VERSION_CHECK=1
 ENV PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH=/usr/bin/chromium
 # Belt-and-braces: prevent Playwright's postinstall from downloading its own
 # ~300MB Chromium. We've already installed the system one above.

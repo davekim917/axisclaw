@@ -20,7 +20,8 @@ type UpdateKind =
   | 'package-successor';
 type UpdateSurface = 'host' | 'container' | 'bootstrap' | 'plugins';
 /** `superseded`: a newer major ships under another package, so reaching it is a migration, never an apply. */
-type AuditStatus = 'current' | 'outdated' | 'unknown' | 'blocked' | 'superseded';
+/** `held`: the latest release is at or past the item's `hold.below`, so nothing newer may be applied until the hold lifts. */
+type AuditStatus = 'current' | 'outdated' | 'unknown' | 'blocked' | 'superseded' | 'held';
 
 export interface AuditItem {
   id: string;
@@ -43,6 +44,14 @@ export interface AuditItem {
   untestedLivePaths?: string[];
   /** A newer major line under another package; status is `superseded` unless the item's own line is also outdated. */
   successor?: { package: string; latest: string; note: string };
+  /** A release line known to regress here: the pin stays below `below` until `releaseWhen` is met. */
+  hold?: PinHold;
+}
+
+interface PinHold {
+  below: string;
+  reason: string;
+  releaseWhen: string;
 }
 
 /** Client halves of client/server pairs with a local component; build and tests can't catch a wire break. */
@@ -252,6 +261,7 @@ interface DockerUpdateSource {
    */
   checksums?: Array<{ arg: string; url: string; filename?: string; githubReleaseAsset?: string }>;
   mirrors?: Array<{ file: string; jsonPath: string[]; format: string }>;
+  hold?: PinHold;
 }
 
 interface PluginUpdateSource {
@@ -734,6 +744,14 @@ export async function auditRepository(
   ]);
   const manifest = JSON.parse(sourceText) as UpdateSourcesManifest;
   if (manifest.schemaVersion !== 1) throw new Error('unsupported container/update-sources.json schema');
+  const succeeded = new Set((manifest.successors ?? []).map((entry) => entry.id));
+  for (const entry of manifest.dockerfile) {
+    if (entry.hold && succeeded.has(`docker:${entry.id}`)) {
+      throw new Error(
+        `container/update-sources.json: docker:${entry.id} has both a hold and a successor; a held pin is never checked against its successor, so keep one of them`,
+      );
+    }
+  }
 
   const docker = await Promise.all(
     manifest.dockerfile.map(async (entry): Promise<AuditItem> => {
@@ -745,12 +763,15 @@ export async function auditRepository(
         surface: 'container',
         current: current ?? 'missing',
         source: entry.source.kind,
+        ...(entry.hold ? { hold: entry.hold } : {}),
       };
       if (!current) return { ...base, latest: null, status: 'blocked', detail: `missing Docker ARG ${entry.arg}` };
       const result = await audited(entry.name, () => resolveSource(entry.source, fetchJson));
-      return result instanceof Error
-        ? { ...base, latest: null, status: 'unknown', detail: result.message }
-        : itemFromResolution(base, result);
+      if (result instanceof Error) return { ...base, latest: null, status: 'unknown', detail: result.message };
+      const item = itemFromResolution(base, result);
+      return item.status === 'outdated' && entry.hold && compareVersions(item.latest!, entry.hold.below) >= 0
+        ? { ...item, status: 'held' }
+        : item;
     }),
   );
 
@@ -790,7 +811,8 @@ export function renderAuditMarkdown(items: AuditItem[]): string {
   ];
   const actionable = items.filter((item) => item.status === 'outdated');
   const blocked = items.filter((item) => item.status === 'blocked' || item.status === 'unknown');
-  lines.push('', `${actionable.length} outdated; ${blocked.length} blocked or unknown.`);
+  const heldCount = items.filter((item) => item.status === 'held').length;
+  lines.push('', `${actionable.length} outdated; ${heldCount} held; ${blocked.length} blocked or unknown.`);
   for (const item of blocked) lines.push(`- ${item.id}: ${item.detail ?? item.status}`);
 
   // Surfaced next to the versions so an approval can't be given without seeing them.
@@ -802,6 +824,17 @@ export function renderAuditMarkdown(items: AuditItem[]): string {
         `- ${item.id}: merge kept ours (\`${item.current}\`)${
           item.upstreamPin ? ` over upstream \`${item.upstreamPin}\`` : ''
         }. That is a standing decision; ask before superseding it.`,
+      );
+    }
+  }
+
+  const onHold = items.filter((item) => item.status === 'held');
+  if (onHold.length > 0) {
+    lines.push('', '**HELD below a release that regresses here — no bump until its condition is met:**');
+    for (const item of onHold) {
+      const { below, reason, releaseWhen } = item.hold!;
+      lines.push(
+        `- ${item.id}: stays below \`${below}\` (latest \`${item.latest}\`). ${reason} Move up only when ${releaseWhen}`,
       );
     }
   }
@@ -844,17 +877,19 @@ export function buildScheduledAuditGate(
   const outdated = items.filter((item) => item.status === 'outdated');
   const unresolved = items.filter((item) => item.status === 'blocked' || item.status === 'unknown');
   const superseded = items.filter((item) => item.status === 'superseded');
+  const held = items.filter((item) => item.status === 'held');
   return {
-    wakeAgent: outdated.length > 0 || unresolved.length > 0 || superseded.length > 0,
+    wakeAgent: outdated.length > 0 || unresolved.length > 0 || superseded.length > 0 || held.length > 0,
     data: {
       schemaVersion: 1,
       summary: {
         outdated: outdated.length,
         unresolved: unresolved.length,
         superseded: superseded.length,
+        held: held.length,
         current: items.filter((item) => item.status === 'current').length,
       },
-      items: [...outdated, ...unresolved, ...superseded],
+      items: [...outdated, ...unresolved, ...superseded, ...held],
       ...(upstreamPolicy ? { upstreamPolicy } : {}),
     },
   };
@@ -933,6 +968,11 @@ export async function applySelectedUpdates(options: {
   const selected = selectedIds.map((id) => {
     const item = indexed.get(id);
     if (!item) throw new Error(`unknown update item: ${id}`);
+    if (item.status === 'held') {
+      throw new Error(
+        `${id} is held below ${item.hold!.below}: ${item.hold!.reason} Lift the hold in container/update-sources.json only when ${item.hold!.releaseWhen}`,
+      );
+    }
     if (item.status !== 'outdated' || !item.latest) throw new Error(`update item is not actionable: ${id}`);
     return item;
   });

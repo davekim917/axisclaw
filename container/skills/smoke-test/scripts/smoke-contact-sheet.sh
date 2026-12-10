@@ -261,14 +261,35 @@ cleanup() {
 }
 trap cleanup EXIT
 
+# load_state SESSION AUTH -> 0/1; sets LOAD_ERR on failure and LOAD_SKIPPED to
+# the origins whose storage agent-browser could not restore. stdout alone is the
+# JSON response; stderr carries warnings. LOAD_ERR can land in the shared
+# manifest, so it never quotes the response or the auth path.
+load_state() {
+  local out rc=0 msg
+  LOAD_ERR=""
+  LOAD_SKIPPED=""
+  out="$(agent-browser --session "$1" --json state load "$2" 2>/dev/null)" || rc=$?
+  if [ "$rc" -ne 0 ]; then
+    msg="$(printf '%s' "$out" | jq -r '.error // empty' 2>/dev/null || true)"
+    msg="${msg//"$2"/<auth state>}"
+    LOAD_ERR="state load failed: ${msg:-exit $rc}"
+    return 1
+  fi
+  if ! LOAD_SKIPPED="$(printf '%s' "$out" | jq -r '(.data.skippedOrigins // []) | join(", ")' 2>/dev/null)"; then
+    LOAD_ERR="state load returned no JSON"
+    return 1
+  fi
+}
+
 # A dedicated probe session, closed right after: verifies the auth state file
 # itself is loadable before attempting any screen, so a fundamentally broken
 # file refuses up front (exit 2, nothing written) rather than failing all N
 # screens individually and exiting 1 as if it had merely captured zero.
 PREFLIGHT_SESSION="${SESSION_BASE}-preflight"
 printf '%s\n' "$PREFLIGHT_SESSION" >>"$SESSIONS_FILE"
-if ! LOAD_OUT="$(agent-browser --session "$PREFLIGHT_SESSION" state load "$AUTH_STATE" 2>&1)"; then
-  die "agent-browser could not load auth state: $LOAD_OUT"
+if ! load_state "$PREFLIGHT_SESSION" "$AUTH_STATE"; then
+  die "agent-browser could not load auth state: $LOAD_ERR"
 fi
 agent-browser --session "$PREFLIGHT_SESSION" close >/dev/null 2>&1 || true
 
@@ -327,8 +348,14 @@ open_screen() {
   NAV_ERR=""
   # Registered for cleanup before use so a mid-screen crash still closes it.
   printf '%s\n' "$SESSION" >>"$SESSIONS_FILE"
-  if ! out="$(agent-browser --session "$SESSION" state load "$auth" 2>&1)"; then
-    NAV_ERR="state load: $out"
+  if ! load_state "$SESSION" "$auth"; then
+    NAV_ERR="$LOAD_ERR"
+    return 1
+  fi
+  # agent-browser exits 0 when it could not restore an origin's storage, and the
+  # screen would then be captured without that origin's sign-in.
+  if [ -n "$LOAD_SKIPPED" ]; then
+    NAV_ERR="state load skipped storage for $LOAD_SKIPPED"
     return 1
   fi
   if ! out="$(agent-browser --session "$SESSION" open "$url" 2>&1)"; then
@@ -451,8 +478,8 @@ diff_view() {
 BASELINE_DISABLED=""
 if [ -n "$BASELINE_URL" ] && [ "$BASELINE_AUTH" != "$AUTH_STATE" ]; then
   printf '%s\n' "${SESSION_BASE}-basepreflight" >>"$SESSIONS_FILE"
-  if ! LOAD_OUT="$(agent-browser --session "${SESSION_BASE}-basepreflight" state load "$BASELINE_AUTH" 2>&1)"; then
-    BASELINE_DISABLED="could not load baseline auth state: $LOAD_OUT"
+  if ! load_state "${SESSION_BASE}-basepreflight" "$BASELINE_AUTH"; then
+    BASELINE_DISABLED="could not load baseline auth state: $LOAD_ERR"
   fi
   agent-browser --session "${SESSION_BASE}-basepreflight" close >/dev/null 2>&1 || true
 fi
