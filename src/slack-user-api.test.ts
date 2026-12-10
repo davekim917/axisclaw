@@ -55,6 +55,19 @@ describe('slackUserApiFor', () => {
     expect(init.redirect).toBe('manual');
   });
 
+  it('sends reply_broadcast for a thread reply that also goes to the channel', async () => {
+    fetchMock.mockResolvedValue(json({ ok: true, ts: '1790000000.000100' }));
+    const api = await slackUserApiFor('ag-example');
+
+    await api.postMessage('C0EXAMPLE9', TEXT, '1790000000.000001', undefined, { replyBroadcast: true });
+    expect(JSON.parse(call(0)[1].body as string)).toEqual({
+      channel: 'C0EXAMPLE9',
+      text: TEXT,
+      thread_ts: '1790000000.000001',
+      reply_broadcast: true,
+    });
+  });
+
   it('sends blocks with the text and reads back the block ids Slack stored', async () => {
     fetchMock.mockResolvedValue(
       json({ ok: true, ts: '1790000000.000100', message: { blocks: [{ type: 'section', block_id: 'kept-0' }] } }),

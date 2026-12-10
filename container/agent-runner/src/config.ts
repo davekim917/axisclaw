@@ -43,6 +43,9 @@ export interface RunnerConfig {
 
   /** Channels whose outcomes belong to an existing terminal reporter; the host refuses a typed outcome to them. */
   outcomeReportingExternalChannels: string[];
+
+  /** Only an explicit `true` offers the owner-posting tools. */
+  postAsOwner: boolean;
 }
 
 const DEFAULT_MAX_MESSAGES = 10;
@@ -156,6 +159,7 @@ export function parseRawConfig(raw: Record<string, unknown>): RunnerConfig {
     outcomeReportingExternalChannels: Array.isArray(raw.outcomeReportingExternalChannels)
       ? raw.outcomeReportingExternalChannels.filter((value): value is string => typeof value === 'string')
       : [],
+    postAsOwner: raw.post_as_owner === true,
   };
 }
 

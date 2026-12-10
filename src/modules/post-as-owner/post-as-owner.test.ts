@@ -11,6 +11,8 @@ import { inboundDbPath, outboundDbPath } from '../../mailbox/sqlite/paths.js';
 import { openOutboundDbWritable } from '../../modules/mailbox/openers.js';
 import { deliverSessionMessages, setDeliveryAdapter } from '../../delivery.js';
 import { handleApprovalsResponse } from '../approvals/response-handler.js';
+import { guard, listGuardedActions } from '../../guard/index.js';
+import { withCentralSync } from '../../db/central-lease.js';
 import { grantRole } from '../permissions/db/user-roles.js';
 import { upsertUser } from '../permissions/db/users.js';
 import { upsertUserDm } from '../permissions/db/user-dms.js';
@@ -361,6 +363,97 @@ describe('a post with no send', () => {
     expect(result('sess-1', 'req-card')).toMatchObject({
       status: 'delivered',
       platform_message_id: '1790000000.000100',
+    });
+  });
+
+  it('a thread reply also sent to the channel says so on the card, and the approval sends it so', async () => {
+    await request('sess-1', {
+      requestId: 'req-broadcast',
+      op: 'post',
+      channel: 'C0EXAMPLE9',
+      threadTs: '1790000000.000001',
+      replyBroadcast: true,
+      text: TEXT,
+    });
+
+    expect(cardsPosted()[0].question).toContain(
+      'Post to <#C0EXAMPLE9>, in the thread of 1790000000.000001, and also send it to <#C0EXAMPLE9> (this may notify its members), exactly:',
+    );
+    await click('req-broadcast', 'slack-example-labs:owner');
+    expect(sent).toEqual([
+      {
+        call: 'postMessage',
+        args: ['C0EXAMPLE9', TEXT, '1790000000.000001', undefined, { replyBroadcast: true }],
+      },
+    ]);
+  });
+
+  it.each([
+    ['adds the flag to an ordinary reply', false, true],
+    ['drops the flag from a broadcast reply', true, false],
+  ])('an approval does not cover a replay that %s', async (_label, approved, replayed) => {
+    await request('sess-1', {
+      requestId: 'req-swap-flag',
+      op: 'post',
+      channel: 'C0EXAMPLE9',
+      threadTs: '1790000000.000001',
+      text: TEXT,
+      ...(approved ? { replyBroadcast: true } : {}),
+    });
+    const grant = (await getPendingApprovalByRequestId('req-swap-flag'))!;
+    const held = JSON.parse(grant.payload) as Record<string, unknown>;
+    const action = listGuardedActions().find((a) => a.action === 'post_as_owner.execute')!;
+    const actor = { kind: 'agent', agentGroupId: 'ag-1', sessionId: 'sess-1' } as const;
+    const { replyBroadcast: _flag, ...without } = held;
+    const swapped = replayed ? { ...without, replyBroadcast: true } : without;
+
+    const decide = (payload: Record<string, unknown>) =>
+      withCentralSync(() => guard(action, { actor, payload, grant }).effect, 'post-as-owner replay test');
+    expect(await decide(held)).toBe('allow');
+    expect(await decide(swapped)).toBe('deny');
+  });
+
+  it('an ordinary thread reply holds no broadcast flag, so a card held before the flag existed still covers it', async () => {
+    await request('sess-1', {
+      requestId: 'req-plain-reply',
+      op: 'post',
+      channel: 'C0EXAMPLE9',
+      threadTs: '1790000000.000001',
+      text: TEXT,
+    });
+
+    const held = JSON.parse((await getPendingApprovalByRequestId('req-plain-reply'))!.payload) as Record<
+      string,
+      unknown
+    >;
+    expect(held).not.toHaveProperty('replyBroadcast');
+    await click('req-plain-reply', 'slack-example-labs:owner');
+    expect(sent).toEqual([{ call: 'postMessage', args: ['C0EXAMPLE9', TEXT, '1790000000.000001'] }]);
+  });
+
+  it.each([
+    ['without a thread', { op: 'post' }, /reply_broadcast needs thread_ts/],
+    ['on an edit', { op: 'update', ts: '1790000000.000222' }, /only for a new thread reply/],
+    ['on an upload', { op: 'upload', file: 'notes.txt', threadTs: '1790000000.000001' }, /only for a new thread reply/],
+    [
+      'as anything but true or false',
+      { op: 'post', threadTs: '1790000000.000001', replyBroadcast: 'yes' },
+      /reply_broadcast must be true or false/,
+    ],
+  ])('also sending to the channel is refused %s, before a card', async (_label, extra, why) => {
+    await request('sess-1', {
+      requestId: 'req-broadcast-refused',
+      channel: 'C0EXAMPLE9',
+      replyBroadcast: true,
+      text: TEXT,
+      ...extra,
+    });
+
+    expect(mocks.deliver).not.toHaveBeenCalled();
+    expect(sent).toEqual([]);
+    expect(result('sess-1', 'req-broadcast-refused')).toMatchObject({
+      status: 'failed',
+      error: expect.stringMatching(why),
     });
   });
 
@@ -773,5 +866,23 @@ describe('who may ask', () => {
     const row = result(sessionId, 'req-refused') as { status: string; error: string };
     expect(row.status).toBe('failed');
     expect(row.error).toMatch(why);
+  });
+});
+
+describe('an agent without post_as_owner', () => {
+  it('names no API to post with, even where the owner token reaches this conversation', async () => {
+    config({
+      sends_as_user_id: 'slack-example-labs:owner',
+      onecliSecrets: ['slack-user-token'],
+      slack_user_token: { also_allowed_in: ['mg-1'] },
+    });
+    await request('sess-1', { requestId: 'req-off', op: 'post', channel: 'C0EXAMPLE9', text: TEXT });
+
+    expect(mocks.deliver).not.toHaveBeenCalled();
+    expect(result('sess-1', 'req-off')).toMatchObject({
+      status: 'failed',
+      error:
+        "posting as the owner is not turned on for this agent: post through your workgroup's own posting route, as its Slack skill or posting notes describe; if that route fails, report its exact error",
+    });
   });
 });

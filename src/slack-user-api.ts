@@ -47,6 +47,7 @@ export interface SlackUserApi {
     text: string,
     threadTs?: string,
     blocks?: ReadonlyArray<Record<string, unknown>>,
+    opts?: { replyBroadcast?: boolean },
   ): Promise<SlackResult>;
   updateMessage(channel: string, ts: string, text: string): Promise<SlackResult>;
   deleteMessage(channel: string, ts: string): Promise<SlackResult>;
@@ -204,9 +205,15 @@ export async function slackUserApiFor(onecliAgent: string): Promise<SlackUserApi
   });
 
   return {
-    async postMessage(channel, text, threadTs, blocks) {
+    async postMessage(channel, text, threadTs, blocks, opts) {
       const r = await call('chat.postMessage', {
-        json: { channel, text, ...(threadTs ? { thread_ts: threadTs } : {}), ...(blocks ? { blocks } : {}) },
+        json: {
+          channel,
+          text,
+          ...(threadTs ? { thread_ts: threadTs } : {}),
+          ...(blocks ? { blocks } : {}),
+          ...(opts?.replyBroadcast ? { reply_broadcast: true } : {}),
+        },
       });
       if (r.ok !== true) return failed(r);
       return {

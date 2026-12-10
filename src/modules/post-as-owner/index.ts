@@ -37,6 +37,9 @@ const CHANNEL_RE = /^[CDG][A-Z0-9]{6,}$/;
 const TS_RE = /^\d{9,11}\.\d{6}$/;
 const MAX_TEXT_CHARS = 4000;
 const MAX_FILE_BYTES = 50 * 1024 * 1024;
+/** Names no API: a stale container or crafted call reaches it, and whether a direct write would work here is unknown. */
+const NOT_TURNED_ON =
+  "posting as the owner is not turned on for this agent: post through your workgroup's own posting route, as its Slack skill or posting notes describe; if that route fails, report its exact error";
 const OPS = ['post', 'update', 'upload'] as const;
 type Op = (typeof OPS)[number];
 /** Facts only the host sets; an agent's request never carries them in. */
@@ -55,6 +58,8 @@ interface Request {
   channel: string;
   threadTs?: string;
   ts?: string;
+  /** A thread reply that Slack also shows in the channel. Absent rather than false, so a held grant compares equal. */
+  replyBroadcast?: true;
   text: string;
   file?: string;
   /** The name the card shows and Slack receives; `file` stays the outbox name the bytes are read from. */
@@ -80,6 +85,13 @@ function parse(content: Record<string, unknown>): Request | string {
   const ts = str(content.ts);
   if (op === 'update' && (!ts || !TS_RE.test(ts))) return 'editing a message needs its ts';
   if (op === 'update' && threadTs !== undefined) return 'an edit takes no thread_ts: the message stays where it is';
+  const replyBroadcast = content.replyBroadcast;
+  if (replyBroadcast !== undefined && typeof replyBroadcast !== 'boolean')
+    return 'reply_broadcast must be true or false';
+  if (replyBroadcast && op !== 'post')
+    return 'reply_broadcast is only for a new thread reply, not an edit or an upload';
+  if (replyBroadcast && threadTs === undefined)
+    return 'reply_broadcast needs thread_ts: only a thread reply can also go to the channel';
   // The card shows, and the approval sends, the same scrubbed text: an approver never okays one text and sends another.
   const text = typeof content.text === 'string' ? scrubSecrets(content.text) : '';
   if (op !== 'upload' && !text.trim()) return 'text is required';
@@ -92,6 +104,7 @@ function parse(content: Record<string, unknown>): Request | string {
     channel,
     threadTs,
     ts: op === 'update' ? ts : undefined,
+    replyBroadcast: replyBroadcast === true ? true : undefined,
     text,
     file,
     uploadName: file === undefined ? undefined : scrubSecrets(file),
@@ -165,7 +178,7 @@ async function precheck(content: Record<string, unknown>, session: Session): Pro
   const group = await getAgentGroup(session.agent_group_id);
   const cfg = group ? readContainerConfig(group.folder) : undefined;
   if (!cfg?.post_as_owner) {
-    await refuse(content, session, 'posting as the owner is not turned on for this agent');
+    await refuse(content, session, NOT_TURNED_ON);
     return false;
   }
   if (!group?.workgroup_id) {
@@ -258,7 +271,12 @@ function cardBody(req: Request, size: number | undefined, sha: string | undefine
       `Upload \`${req.uploadName}\` (${size} bytes, sha256 ${sha?.slice(0, 12)}) to ${where}${req.title ? `, titled "${req.title}"` : ''}.`,
     );
     if (req.text) parts.push('With this comment, exactly:', fence(req.text));
-  } else parts.push(`Post to ${where}, exactly:`, fence(req.text));
+  } else {
+    const alsoChannel = req.replyBroadcast
+      ? `, and also send it to <#${req.channel}> (this may notify its members)`
+      : '';
+    parts.push(`Post to ${where}${alsoChannel}, exactly:`, fence(req.text));
+  }
   parts.push(`_${who} Reject, or no answer within ${CARD_TTL_MS / 60_000} min, sends nothing._`);
   return parts.join('\n\n');
 }
@@ -319,6 +337,9 @@ async function requestHold(content: Record<string, unknown>, session: Session): 
 
 async function send(api: SlackUserApi, session: Session, req: Request, sha: unknown): Promise<SlackResult> {
   if (req.op === 'update') return api.updateMessage(req.channel, req.ts!, req.text);
+  if (req.op === 'post' && req.replyBroadcast) {
+    return api.postMessage(req.channel, req.text, req.threadTs, undefined, { replyBroadcast: true });
+  }
   if (req.op === 'post') return api.postMessage(req.channel, req.text, req.threadTs);
   // The bytes sent are the bytes hashed here, so a file rewritten after the guard read it is not what uploads.
   const data = outboxFile(session, req);

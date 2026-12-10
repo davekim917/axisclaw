@@ -1,6 +1,7 @@
 import fs from 'fs';
 import path from 'path';
 
+import { getConfig } from '../config.js';
 import { writeMessageOut } from '../db/messages-out.js';
 import { readDeliveredRow } from '../modules/mailbox/index.js';
 import { isAllowedFilePath } from './core.js';
@@ -45,7 +46,7 @@ export const postAsOwner: McpToolDefinition = {
   tool: {
     name: 'post_as_owner',
     description:
-      'Post, or edit, a Slack message in the owner\'s own name. This is the only way to write to Slack as the owner here; raw chat.* and files.* calls are refused. The host sends exactly `text`, once. A card shows the exact text and destination to approve (in this thread, or in the owner\'s DM from a background task), and the result arrives as a message. Deleting messages and reactions are not available: ask the owner.',
+      "Post, or edit, a Slack message in the owner's own name. The host sends exactly `text`, once; `reply_broadcast` with `thread_ts` also sends a thread reply to the channel. A card shows the exact text and destination to approve (in this thread, or in the owner's DM from a background task), and the result arrives as a message. Deleting messages and reactions are not available: ask the owner.",
     inputSchema: {
       type: 'object' as const,
       properties: {
@@ -53,6 +54,10 @@ export const postAsOwner: McpToolDefinition = {
         text: { type: 'string', description: 'The message, exactly as it should appear (Slack mrkdwn).' },
         thread_ts: threadProp,
         edit_ts: { type: 'string', description: "To edit instead of post: the ts of the owner's message to replace." },
+        reply_broadcast: {
+          type: 'boolean',
+          description: 'With thread_ts: also send the reply to the channel ("Also send to channel"). Not for edits.',
+        },
       },
       required: ['channel', 'text'],
     },
@@ -74,6 +79,7 @@ export const postAsOwner: McpToolDefinition = {
         text,
         ...(edit ? { ts: edit } : {}),
         ...(typeof args.thread_ts === 'string' && args.thread_ts ? { threadTs: args.thread_ts } : {}),
+        ...(args.reply_broadcast !== undefined ? { replyBroadcast: args.reply_broadcast } : {}),
       }),
     });
     log(`post_as_owner: ${requestId} → ${channel}${edit ? ` (edit ${edit})` : ''}`);
@@ -131,6 +137,7 @@ export const uploadAsOwner: McpToolDefinition = {
         text: typeof args.comment === 'string' ? args.comment : '',
         ...(typeof args.title === 'string' && args.title ? { title: args.title } : {}),
         ...(typeof args.thread_ts === 'string' && args.thread_ts ? { threadTs: args.thread_ts } : {}),
+        ...(args.reply_broadcast !== undefined ? { replyBroadcast: args.reply_broadcast } : {}),
       }),
     });
     log(`upload_as_owner: ${requestId} → ${channel} (${name}, ${size} bytes)`);
@@ -138,4 +145,10 @@ export const uploadAsOwner: McpToolDefinition = {
   },
 };
 
-registerTools([postAsOwner, uploadAsOwner]);
+/** Offered only where the group posts as the owner through the host, so no agent sees a second, refused way to post. */
+export function registerPostAsOwnerTools(
+  enabled: boolean = getConfig().postAsOwner,
+  register: (tools: McpToolDefinition[]) => void = registerTools,
+): void {
+  if (enabled) register([postAsOwner, uploadAsOwner]);
+}

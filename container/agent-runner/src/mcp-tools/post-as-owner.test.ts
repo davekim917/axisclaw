@@ -3,10 +3,12 @@ import fs from 'fs';
 import os from 'os';
 import path from 'path';
 
+import { _resetConfig, _setConfigForTest } from '../config.js';
 import { getOutboundDb } from '../mailbox/sqlite/connection.js';
 import { closeSessionDb, initTestSessionDb } from '../modules/mailbox/testing.js';
 
-const { postAsOwner, uploadAsOwner } = await import('./post-as-owner.js');
+const { postAsOwner, registerPostAsOwnerTools, uploadAsOwner } = await import('./post-as-owner.js');
+import type { McpToolDefinition } from './types.js';
 
 let inbound: ReturnType<typeof initTestSessionDb>['inbound'];
 beforeEach(() => {
@@ -52,6 +54,18 @@ describe('post_as_owner', () => {
     });
     expect(result.isError).toBeFalsy();
     expect(JSON.stringify(result.content)).toContain('1790000000.000100');
+  });
+
+  it('hands the host reply_broadcast for a thread reply that also goes to the channel', async () => {
+    hostAnswers('delivered', '1790000000.000100', null);
+    await postAsOwner.handler({
+      channel: 'C0EXAMPLE9',
+      text: TEXT,
+      thread_ts: '1790000000.000001',
+      reply_broadcast: true,
+    });
+
+    expect(request()!.content).toMatchObject({ op: 'post', threadTs: '1790000000.000001', replyBroadcast: true });
   });
 
   it('asks for an edit when given the ts to replace', async () => {
@@ -126,6 +140,31 @@ describe('upload_as_owner', () => {
     }
   });
 
+  it('hands the host reply_broadcast, which it refuses for an upload, rather than dropping it', async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'upload-as-owner-'));
+    const file = path.join(dir, 'report.csv');
+    fs.writeFileSync(file, 'a,b\n1,2\n');
+    const mkdir = spyOn(fs, 'mkdirSync').mockImplementation(((target: fs.PathLike, opts?: fs.MakeDirectoryOptions) =>
+      String(target).startsWith('/workspace/outbox') ? undefined : fs.mkdirSync.call(fs, target, opts)) as never);
+    const copy = spyOn(fs, 'copyFileSync').mockImplementation((() => undefined) as never);
+    try {
+      hostAnswers('failed', null, 'reply_broadcast is only for a new thread reply, not an edit or an upload');
+      const result = await uploadAsOwner.handler({
+        channel: 'C0EXAMPLE9',
+        file,
+        thread_ts: '1790000000.000001',
+        reply_broadcast: true,
+      });
+
+      expect(request()!.content).toMatchObject({ op: 'upload', replyBroadcast: true });
+      expect(result.isError).toBe(true);
+    } finally {
+      mkdir.mockRestore();
+      copy.mockRestore();
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
   it('reports a missing file and asks the host nothing', async () => {
     const result = await uploadAsOwner.handler({ channel: 'C0EXAMPLE9', file: 'no-such-report.csv' });
 
@@ -139,5 +178,23 @@ describe('upload_as_owner', () => {
 
     expect(result.isError).toBe(true);
     expect(request()).toBeFalsy();
+  });
+});
+
+describe('which groups are offered the owner-posting tools', () => {
+  afterEach(() => _resetConfig());
+
+  it.each([
+    ['post_as_owner is true', { post_as_owner: true }, ['post_as_owner', 'upload_as_owner']],
+    ['post_as_owner is unset', {}, []],
+    ['post_as_owner is false', { post_as_owner: false }, []],
+    ['post_as_owner is not the boolean true', { post_as_owner: 'true' }, []],
+  ])('when %s', (_label, raw, offered) => {
+    const registered: string[] = [];
+    _setConfigForTest(raw);
+    registerPostAsOwnerTools(undefined, (tools: McpToolDefinition[]) =>
+      registered.push(...tools.map((t) => t.tool.name)),
+    );
+    expect(registered).toEqual(offered);
   });
 });
