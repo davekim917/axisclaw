@@ -3,6 +3,7 @@ import { createHash, randomBytes } from 'crypto';
 import fs from 'fs';
 import path from 'path';
 
+import indexContract from '../memory/index-contract.json' with { type: 'json' };
 import { registerTools } from './server.js';
 import type { McpToolDefinition } from './types.js';
 
@@ -318,6 +319,19 @@ function assertExpectedState(target: string, expected: string | null): void {
   if (actual !== expected) throw new MemoryConflictError('expected_sha256 does not match the current file');
 }
 
+/** The root index.md is injected at context start under this cap; a root past it reaches agents cut. */
+function assertRootIndexWithinCap(resolved: ResolvedMemoryPath, content: string): void {
+  if (resolved.target !== path.join(resolved.root, 'index.md')) return;
+  const bytes = Buffer.byteLength(content, 'utf8');
+  if (bytes > indexContract.rootIndexMaxBytes) {
+    throw new Error(
+      `index.md would be ${bytes} bytes, over the ${indexContract.rootIndexMaxBytes}-byte cap it is injected under at context start: ` +
+        'keep the root a map and move detail into linked files. If the root is already past it, ask the operator to back up ' +
+        'the tree and run `node container/skills/memory-lint/memory-repair.mjs data/workgroups/<workgroup>/memory --apply --split-root`',
+    );
+  }
+}
+
 export async function writeMemoryFile(
   input: MemoryWriteInput,
   options: MemoryWriteOptions = {},
@@ -333,6 +347,7 @@ export async function writeMemoryFile(
       throw new Error('expected_sha256 must be null or a lowercase SHA-256 hex digest');
     }
     resolved = resolveMemoryPath(relativePath, options.rootDir ?? DEFAULT_MEMORY_ROOT);
+    assertRootIndexWithinCap(resolved, input.content);
   } catch (err) {
     return {
       status: 'error',
@@ -412,7 +427,7 @@ export const writeMemoryFileTool: McpToolDefinition = {
   tool: {
     name: 'write_memory_file',
     description:
-      'Atomically create or update one Markdown file beneath /workspace/workgroup/memory. Pass null expected_sha256 for create-only; pass the current lowercase SHA-256 digest for an update.',
+      `Atomically create or update one Markdown file beneath /workspace/workgroup/memory. Pass null expected_sha256 for create-only; pass the current lowercase SHA-256 digest for an update. The root index.md must stay within ${indexContract.rootIndexMaxBytes} bytes, the part injected at context start; a write past that is refused.`,
     inputSchema: {
       type: 'object',
       properties: {

@@ -22,7 +22,8 @@ usual fix:
 - **Root `index.md` over 2,500 bytes.** Past that size at least one way of
   injecting it into a fresh context cuts it: the host keeps 2,500 characters
   and the runner's fallback 2,500 bytes. Links past the cut are invisible until
-  the file is read. Move detail into linked files and keep the map short.
+  the file is read, and `write_memory_file` refuses any write that leaves the
+  root past the cap. Move detail into linked files and keep the map short.
 - **Index link to a missing path.** An `index.md` link `](…)` to a `.md` path
   or a folder that does not exist. Point it at the right file, or remove it.
 - **Unreachable file.** No chain of references from the root `index.md`
@@ -49,7 +50,12 @@ usual fix:
   not seen in the conversation archive is a judgment for whoever asked for the
   lint.
 
-Make every fix with `write_memory_file`. The lint changes nothing itself. Fix
+Make every fix with `write_memory_file`. The lint changes nothing itself.
+The operator can link every unreachable file at once on the host
+(`container/skills/memory-lint/memory-repair.mjs`, by hand after a backup,
+with `--apply --split-root` for an over-cap root); nothing runs it
+automatically. Link a few yourself, and for many, or an over-cap root, say so
+to whoever asked for the lint. Fix
 what you are sure of. A fix that needs a judgment about content, such as
 deleting a file or merging facts, goes to whoever asked for the lint.
 

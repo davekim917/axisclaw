@@ -3,7 +3,7 @@ import fs from 'fs';
 import path from 'path';
 
 import Database from 'better-sqlite3';
-import { afterEach, beforeEach, describe, it, expect } from 'vitest';
+import { afterEach, beforeEach, describe, it, expect, vi } from 'vitest';
 
 import {
   median,
@@ -25,6 +25,7 @@ import {
   instructionStackBreachKind,
   checkHostGlobalInstructions,
   checkHostSnow,
+  checkWorkgroupMemory,
   collectScheduledTaskHealth,
 } from './fleet-drift.js';
 
@@ -1051,5 +1052,128 @@ describe('collectScheduledTaskHealth', () => {
     fs.mkdirSync(path.join(dataDir, 'v2-sessions', 'ag-example', 'sess-2'));
     fs.writeFileSync(path.join(dataDir, 'v2-sessions', 'ag-example', 'sess-2', 'inbound.db'), '');
     expect(() => collectScheduledTaskHealth(dataDir)).toThrow('no such table');
+  });
+});
+
+describe('checkWorkgroupMemory', () => {
+  const TMP = uniqueTmpRoot('fleet-drift-memory-test');
+  const KEYS = `${TMP}-keys.json`;
+  const put = (relative: string, content: string) => {
+    fs.mkdirSync(path.dirname(path.join(TMP, relative)), { recursive: true });
+    fs.writeFileSync(path.join(TMP, relative), content);
+  };
+  const keyed = (workgroup: string) =>
+    `memoryLint:${(JSON.parse(fs.readFileSync(KEYS, 'utf-8')) as Record<string, string>)[workgroup]}`;
+
+  beforeEach(() => {
+    fs.rmSync(TMP, { recursive: true, force: true });
+    fs.rmSync(KEYS, { force: true });
+    fs.mkdirSync(TMP, { recursive: true });
+  });
+  afterEach(() => {
+    vi.restoreAllMocks();
+    fs.rmSync(TMP, { recursive: true, force: true });
+    fs.rmSync(KEYS, { force: true });
+  });
+
+  it('lints each tree without writing to it and files a counts-only breach under an opaque key for each tree with findings', () => {
+    put('acme-ops/memory/index.md', '# Map\n- [Vendors](vendors/index.md)\n');
+    put('acme-ops/memory/vendors/index.md', '# Vendors\n');
+    put('beta-lab/memory/index.md', '# Map\n');
+    put('beta-lab/memory/vendors/globex-terms.md', 'Unlinked.\n');
+    put('beta-lab/memory/preferences/riley-example.md', 'No ids line.\n');
+    fs.mkdirSync(path.join(TMP, 'gamma-studio'));
+    const trees = fs.readdirSync(TMP, { recursive: true }).sort();
+
+    const { findings, breaches } = checkWorkgroupMemory(TMP, KEYS);
+
+    expect(findings).toEqual({ 'acme-ops': 0, 'beta-lab': 2 });
+    expect(fs.readdirSync(TMP, { recursive: true }).sort()).toEqual(trees);
+    expect(breaches.map((b) => [b.metric, b.todayValue])).toEqual([[keyed('beta-lab'), 2]]);
+    expect(breaches[0].metric).toMatch(/^memoryLint:wg-[0-9a-f]{8}$/);
+    expect(breaches[0].ruleDescription).toContain('findings=2 > 0 (fixed rule): 1 preference findings, 1 unreachable');
+    expect(JSON.stringify(breaches)).not.toMatch(/acme|beta|globex|riley/);
+  });
+
+  it('keeps a workgroup under the same key from one run to the next', () => {
+    put('acme-ops/memory/preferences/riley-example.md', 'No ids line.\n');
+    const first = checkWorkgroupMemory(TMP, KEYS).breaches[0].metric;
+    expect(checkWorkgroupMemory(TMP, KEYS).breaches[0].metric).toBe(first);
+  });
+
+  it('reports nothing for an install with no workgroups folder', () => {
+    expect(checkWorkgroupMemory(path.join(TMP, 'absent'), KEYS)).toEqual({ findings: {}, breaches: [] });
+  });
+
+  it('files a discovery breach when the key map cannot be read, without naming anything', () => {
+    put('acme-ops/memory/index.md', '# Map\n');
+    fs.writeFileSync(KEYS, '{ not json');
+    expect(checkWorkgroupMemory(TMP, KEYS).breaches).toEqual([
+      expect.objectContaining({ metric: 'memoryLint:discovery' }),
+    ]);
+  });
+
+  it.each([
+    ['is not an object', '[]'],
+    ['holds a value that is not a key', '{ "acme-ops": { "name": "acme" } }'],
+    ['holds a name where a key should be', '{ "acme-ops": "acme-ops" }'],
+    ['gives two workgroups one key', '{ "acme-ops": "wg-0a1b2c3d", "beta-lab": "wg-0a1b2c3d" }'],
+  ])('files a discovery breach, naming nothing, when the key map %s', (_label, content) => {
+    put('acme-ops/memory/preferences/riley-example.md', 'No ids line.\n');
+    fs.writeFileSync(KEYS, content);
+    const { breaches } = checkWorkgroupMemory(TMP, KEYS);
+    expect(breaches).toEqual([expect.objectContaining({ metric: 'memoryLint:discovery' })]);
+    expect(fs.readFileSync(KEYS, 'utf-8')).toBe(content);
+  });
+
+  it('can read the real key map without writing it (the dry run) and leaves it untouched, and files a discovery breach when it cannot read it', () => {
+    put('acme-ops/memory/preferences/riley-example.md', 'No ids line.\n');
+    put('beta-lab/memory/preferences/riley-example.md', 'No ids line.\n');
+    const real = `${TMP}-real-keys.json`;
+    fs.writeFileSync(real, '{ "acme-ops": "wg-0a1b2c3d" }\n');
+    try {
+      const { breaches } = checkWorkgroupMemory(TMP, KEYS, undefined, real);
+      expect(breaches.map((b) => b.metric)).toEqual(['memoryLint:wg-0a1b2c3d', keyed('beta-lab')]);
+      expect(fs.readFileSync(real, 'utf-8')).toBe('{ "acme-ops": "wg-0a1b2c3d" }\n');
+    } finally {
+      fs.rmSync(real, { force: true });
+    }
+    expect(checkWorkgroupMemory(TMP, KEYS, undefined, TMP).breaches.map((b) => b.metric)).toEqual([
+      'memoryLint:discovery',
+    ]);
+  });
+
+  it('files a discovery breach when the workgroups folder cannot be listed', () => {
+    put('not-a-folder', 'a file where the workgroups folder should be');
+    expect(checkWorkgroupMemory(path.join(TMP, 'not-a-folder'), KEYS).breaches.map((b) => b.metric)).toEqual([
+      'memoryLint:discovery',
+    ]);
+  });
+
+  it('files a tree the lint cannot read as its own breach, and still checks the others', () => {
+    put('acme-ops/memory', 'a file where the tree should be');
+    put('beta-lab/memory/preferences/riley-example.md', 'No ids line.\n');
+
+    const { breaches } = checkWorkgroupMemory(TMP, KEYS);
+
+    expect(breaches.map((b) => b.metric)).toEqual([`${keyed('acme-ops')}:unreadable`, keyed('beta-lab')]);
+  });
+
+  it.each([
+    ['cannot be inspected', 'EACCES'],
+    ['stopped resolving', 'ELOOP'],
+    ['sits under a file', 'ENOTDIR'],
+  ])('files a tree whose path %s as unreadable rather than skipping it', (_label, code) => {
+    put('acme-ops/memory/index.md', '# Map\n');
+    const tree = path.join(TMP, 'acme-ops', 'memory');
+    const lstat = fs.lstatSync;
+    vi.spyOn(fs, 'lstatSync').mockImplementation(((target: fs.PathLike, options?: never) => {
+      if (String(target) === tree) throw Object.assign(new Error(`${code}: ${tree}`), { code });
+      return lstat(target, options);
+    }) as typeof fs.lstatSync);
+
+    const { breaches } = checkWorkgroupMemory(TMP, KEYS);
+
+    expect(breaches.map((b) => b.metric)).toEqual([`${keyed('acme-ops')}:unreadable`]);
   });
 });

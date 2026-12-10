@@ -1,0 +1,10 @@
+{
+  "rootIndexMaxBytes": 2500,
+  "unindexedFolders": [
+    "imports",
+    "imported",
+    "generated",
+    "node_modules"
+  ],
+  "preferencesFolder": "preferences"
+}

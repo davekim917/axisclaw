@@ -364,3 +364,42 @@ describe('write_memory_file', () => {
     expect(payload).toMatchObject({ status: 'error' });
   });
 });
+describe('write_memory_file root index cap', () => {
+  const ROOT_MAP = '# Memory Index\n\n## Map\n\n- [Notes](notes/index.md)\n';
+
+  it('publishes a root index at the cap and refuses one byte past it, naming both sizes and the repair', async () => {
+    fs.writeFileSync(path.join(root, 'index.md'), ROOT_MAP);
+    const atCap = await writeMemoryFile(
+      { relative_path: 'index.md', content: 'x'.repeat(2_500), expected_sha256: sha256Text(ROOT_MAP) },
+      { rootDir: root },
+    );
+    expect(atCap.status).toBe('success');
+
+    // 'é' is two UTF-8 bytes, so this is within the cap in characters and one byte past it.
+    const result = await writeMemoryFile(
+      { relative_path: 'index.md', content: 'é'.repeat(1_250) + 'x', expected_sha256: sha256Text('x'.repeat(2_500)) },
+      { rootDir: root },
+    );
+    expect(result.status).toBe('error');
+    expect(result.status === 'error' && result.error).toStartWith('index.md would be 2501 bytes, over the 2500-byte cap');
+    expect(result.status === 'error' && result.error).toContain('memory-repair.mjs');
+    expect(result.status === 'error' && result.error).toContain('--apply --split-root');
+    expect(fs.readFileSync(path.join(root, 'index.md'), 'utf8')).toBe('x'.repeat(2_500));
+  });
+
+  it('applies the cap to the root however its path is spelled, and to no other index', async () => {
+    fs.writeFileSync(path.join(root, 'index.md'), ROOT_MAP);
+    const spelled = await writeMemoryFile(
+      { relative_path: './index.md', content: 'x'.repeat(2_501), expected_sha256: sha256Text(ROOT_MAP) },
+      { rootDir: root },
+    );
+    expect(spelled.status === 'error' && spelled.error).toContain('-byte cap');
+    expect(fs.readFileSync(path.join(root, 'index.md'), 'utf8')).toBe(ROOT_MAP);
+
+    const subIndex = await writeMemoryFile(
+      { relative_path: 'notes/index.md', content: 'x'.repeat(10_000), expected_sha256: null },
+      { rootDir: root },
+    );
+    expect(subIndex.status).toBe('success');
+  });
+});

@@ -1,6 +1,7 @@
 import fs from 'fs';
 
 import { formatRecallContext } from '../formatter.js';
+import indexContract from './index-contract.json' with { type: 'json' };
 
 const CAPABILITIES_PATH = '/workspace/capabilities.json';
 const INDEX_PATH = '/workspace/workgroup/memory/index.md';
@@ -21,7 +22,6 @@ const FALLBACK_HOW_TO_USE =
   'EVERY service listed here is wired into THIS session right now — never tell the user you lack one of them, and never ask for its credentials. ' +
   'These are one-line reminders, not instructions: before you first use a service in a session, call `get_capabilities` with `{"service":"<name>"}` for its full usage notes (auth, exact tool names, known failure shapes). ' +
   'Credentials are injected for you at spawn, so NEVER run an interactive login or auth command in this container (`gh auth login`, `wix login`, `hex auth login`, `aws configure`, `aws sso login`, `snow login`, …) and NEVER set your own `Authorization` header on a gateway-injected service — the gateway overwrites it, so a 401 there is not evidence the credential is missing. If a credential genuinely fails, report it to the operator instead of re-authenticating.';
-const MAX_INDEX_BYTES = 2_500;
 const NORMAL_RECALL_CHARS = 12_000;
 const EXACT_LINK_RECALL_CHARS = 16_000;
 const TRUNCATED = '[truncated:fresh-context-bootstrap]';
@@ -119,7 +119,7 @@ function readIndexFrom(filePath: string): { text?: string; degraded?: string } {
     fd = fs.openSync(filePath, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW);
     const stat = fs.fstatSync(fd);
     if (!stat.isFile()) throw new Error('index.md is not a regular file');
-    const length = Math.min(stat.size, MAX_INDEX_BYTES);
+    const length = Math.min(stat.size, indexContract.rootIndexMaxBytes);
     const buffer = Buffer.alloc(length);
     const read = length > 0 ? fs.readSync(fd, buffer, 0, length, 0) : 0;
     return {

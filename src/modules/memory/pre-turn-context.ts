@@ -26,13 +26,19 @@ import { latestMessageText } from '../../thread-context.js';
 import { USER_BY_ID_SQL } from '../permissions/db/users.js';
 import { workgroupMemoryDir } from '../workgroup/shared-dirs.js';
 
+// The runner owns the root-index cap (its write tool refuses a root past it); the host cannot import across that
+// boundary, so it reads the same file.
+const MEMORY_INDEX_CONTRACT = JSON.parse(
+  fs.readFileSync(new URL('../../../container/agent-runner/src/memory/index-contract.json', import.meta.url), 'utf8'),
+) as { rootIndexMaxBytes: number };
+
 export const PRE_TURN_BOUNDS = Object.freeze({
   // Per-file read cap. Only index.md and id-matched preferences/<name>.md are read
   // per turn; nothing walks the tree.
   markdownFileBytes: 65_536,
   // index.md, injected whole on a bootstrap turn: the map the agent navigates
   // manual memory by. Keep index.md under this or the map is truncated.
-  markdownCoreChars: 2_500,
+  markdownCoreChars: MEMORY_INDEX_CONTRACT.rootIndexMaxBytes,
   markdownHeadings: 24,
   markdownHeadingChars: 240,
   // Per-person preference files matching the conversation's senders, injected

@@ -58,6 +58,27 @@ expected SHA, and atomically renames the completed file. On conflict, reread
 and reconcile rather than overwriting. Raw shell writes bypass these safeguards
 and are reserved for an explicit operator-directed escape hatch.
 
+The tool refuses one thing beyond that: a write that would leave the root
+`index.md` past the 2,500 bytes it is injected under at context start. The
+refusal gives both sizes and names the repair below. Sub-indexes have no cap.
+Keeping every file reachable from the map is not the tool's job: the daily
+fleet check reports unreachable files, and the operator links them by hand with
+the repair below.
+
+**Threat model.** A container sees only its own workgroup's tree, so the
+write tool's guards (symlink refusal, directory-descriptor anchoring, the
+expected-hash recheck) and the repair's (no-follow descriptor walks, the
+expected-bytes recheck) are against agent writes and raw shell writes inside
+that tree. Host-side writers, the operator and the operator's sessions, are
+trusted: nothing here defends against a host process moving a memory folder
+between workgroups or swapping a workgroup folder mid-run.
+
+The cap and the exempt folders live in one file,
+`container/agent-runner/src/memory/index-contract.json`, read by the write
+tool, the runner's fallback bootstrap, the host's pre-turn recall, the lint and
+the repair. The host, the lint and the repair read it as data because none of
+them can import across the runner boundary.
+
 If a new folder is necessary, create an ordinary directory under the canon
 first, then use `write_memory_file` for its Markdown files and `index.md`. The
 tool rejects a missing or symlinked parent.
@@ -136,12 +157,11 @@ hand-corrected freely. `consolidated_facts` — and the older
 the curator's ownership marker; with no curator it is inert provenance. Edit or
 delete either without consequence.
 
-Index maintenance was the curator's too, and went with it: `index.md` at the
-memory root and in each topic folder is now purely hand-maintained. Write map
-links as ordinary `- [Title](target.md)` bullets under an unindented ATX
-`## Map` heading, and keep `index.md` inside the 2,500-byte bound it is
-injected under — it is the map the agent navigates by, so a truncated one costs
-reachability, and detail belongs in the linked files.
+Index maintenance was the curator's too. The repair (below) now does the part
+that keeps files reachable; what an index says beyond its entries is
+hand-maintained. Write map links as ordinary `- [Title](target.md)` bullets
+under an unindented ATX `## Map` heading. The root `index.md` is the map the
+agent navigates by, so detail belongs in the linked files.
 
 ## Checking the tree
 
@@ -183,6 +203,29 @@ findings with `write_memory_file`.
   note that is not one person's preferences out of `preferences/`.
 - **Byte-identical Markdown files.**
 
+The operator sees what is left without asking: `scripts/fleet-drift.ts`, the
+daily fleet-health check, runs the lint, read-only, on every
+`data/workgroups/<id>/memory` (each in its own process), then files one
+`fleet-drift: memoryLint:<key>` issue per workgroup with findings. It never
+writes to a tree: unreachable files and a root past the cap are fixed by hand
+with the repair below. The key is an opaque `wg-<hex>`
+assigned on first sight; the name-to-key map stays on the host in
+`data/fleet-drift/workgroup-keys.json`, so no issue names a workgroup. The
+issue carries counts, never paths; the open issue is the cooldown, and closing
+it re-arms. Only a missing path counts as absent: a tree it cannot read files
+`memoryLint:<key>:unreadable`, and a workgroups folder it cannot list, or a
+key map it cannot read or write, files `memoryLint:discovery` (the reasons go to the journal), and the other checks
+still run. `FLEET_DRIFT_DRY_RUN=1` reads the real key map and writes new keys only to a temp copy.
+
+The lint finds the contract file beside the runner source: in a checkout under
+`container/agent-runner/src/memory/`, in a container under `/app/src/memory/`.
+Skills are mounted from the live checkout, the runner source from a snapshot
+taken at host start. So from the pull that ships this file until the host
+restart, and in any container adopted across that restart until it next
+spawns, the lint runs against a runner snapshot without it and exits 2 naming
+the missing file. The host-side lint and repair read the checkout and are not
+affected.
+
 Files under a folder named `imports`, `imported`, `generated` or
 `node_modules`, at any depth, are exempt from all three per-file findings: they
 hold the migration's preserved copies, build output and packages, which stay
@@ -194,6 +237,89 @@ The lint reads memory as an agent does, as raw text, not as rendered Markdown,
 so a path inside a code block or a quote counts. Symlinks are not followed or
 checked. It runs where its caller runs, never in the host process, so an
 agent-written tree can cost only the agent's own container.
+
+## Repairing a tree
+
+One dependency-free script repairs any workgroup's tree. It runs under plain
+`node` from the checkout, with nothing installed, beside the lint whose tree
+walk and reference resolver it shares:
+
+```bash
+node container/skills/memory-lint/memory-repair.mjs data/workgroups/<workgroup-id>/memory                         # dry run
+node container/skills/memory-lint/memory-repair.mjs data/workgroups/<workgroup-id>/memory --apply                 # [--json]
+node container/skills/memory-lint/memory-repair.mjs data/workgroups/<workgroup-id>/memory --apply --split-root    # by hand, after a backup
+```
+
+The dry run is the default and writes nothing, not even the lock file. It
+prints the lint's counts before and after, and the paths it would create or
+change, never content. The repair plans on an in-memory copy of the tree and
+checks itself with the lint: each round lists every file the lint finds
+unreachable, until none is left or a round changes nothing.
+
+- **Where an entry goes.** Each entry goes into the `index.md` of the file's
+  folder (the parent folder's, for a folder index). The entry is built only
+  from the file's own frontmatter `description` or first heading, or is its
+  bare name. A missing index is created (a missing root from the runner's
+  shipped template), unless a reference elsewhere already reaches through that
+  path to another file by the root fallback; then the entry goes into the
+  nearest existing ancestor index instead. A preference file is never used as
+  an index.
+- **What it leaves alone.** It never adds an entry the lint's own resolver
+  cannot follow back to the file. It never rewrites an index that is not valid
+  UTF-8. It counts both, and the lint shows the residue.
+- **The root.** An ordinary run never rewrites the root beyond appending an
+  entry that keeps it within the cap; entries that do not fit are counted as
+  waiting for room. `--split-root` is the one-time operator step, run after a
+  backup. It moves whole lines, verbatim, from the end of a root past the cap
+  to the front of `index-continued.md` beside it, and links that file from
+  the root's last line. It refuses when that path holds anything but a regular
+  Markdown file, and when the root's first line alone is past the cap, since
+  no line is ever split. The lint checks the continuation file's links like an
+  index's.
+- **What it writes.** It writes only index files and the continuation file:
+  it never moves, renames, deletes or splits a content file or a line. It
+  splices whole lines into a file's own bytes and never decodes and
+  re-encodes one, so a byte-order mark or any other byte already there stays
+  as it was; an index that is not valid UTF-8 is left alone and counted.
+
+`--apply` resolves the root path once (a trailing `/` or `/.` cannot make it
+follow a link), refuses a root that is itself a symlink, then takes the same
+workgroup writer lock as `write_memory_file`. It opens each destination
+folder from the root without following links, checks that the folder still
+sits at its path and that the file still holds what was planned from, and
+publishes by atomic rename. A file that changed meanwhile is skipped and
+counted, and the next run plans from what is there: a crash, or a race with a
+`write_memory_file` call, leaves at worst a missing map line that the next run
+adds. A split writes the
+continuation first and shortens the root only once the continuation holds
+exactly the planned bytes. A crash between those two writes leaves the moved
+lines in both files, and the next split moves them again, so they appear
+twice. That is duplication, never loss, and it is the accepted crash outcome.
+A second run over a repaired tree writes nothing.
+
+The repair runs only by hand. Take a backup first. Raw writes to memory
+(anything but `write_memory_file`, such as a shell edit) do not take the writer
+lock; they are unsupported, and one that lands during a manual `--apply` run
+can be lost. During a split, a raw edit to `index-continued.md` between its
+write and the root's can lose the root's overflow from both files, so stop
+raw writes to that tree for the duration of the run; the backup is the
+recovery.
+
+Deploying it:
+
+1. back up `data/workgroups/*/memory`, before pulling
+2. pull
+3. run the repair by hand with `--apply` once per workgroup, and
+   `--apply --split-root` on any tree whose root is past the cap
+4. run the lint on each tree
+5. restart whenever
+6. run the lint on the host (`node container/skills/memory-lint/memory-lint.mjs data/workgroups/<workgroup-id>/memory`) for each tree once the last
+   container on the old runner has exited, and again after any split. Do not
+   rely on the daily fleet-drift issue for this: while one is open it
+   suppresses new filings and keeps its old counts. An old runner has no cap
+   rule and can grow a root past it, and the new write tool then refuses any
+   root edit that leaves it over the cap, so split it again after a fresh
+   backup
 
 ## Memory writes
 

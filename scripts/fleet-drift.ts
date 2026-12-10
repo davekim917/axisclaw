@@ -4,11 +4,13 @@
  * copies). Fail-closed: any unreadable source throws, never a silent zero. Banded metrics breach at
  * median + 3×MAD of the prior days (warm-up below 7 days, except the instruction-stack tripwire). A
  * breach files one `fleet-drift` issue per metric; an open issue with that title prefix IS the
- * cooldown, and closing it re-arms.
+ * cooldown, and closing it re-arms. Each workgroup's memory tree is linted, read-only, as a static check of the same
+ * kind.
  *
  * FLEET_DRIFT_DRY_RUN=1 writes to a temp path and never files, but still reads the REAL history.
  */
-import { execFileSync } from 'node:child_process';
+import { execFileSync, spawnSync } from 'node:child_process';
+import { randomBytes } from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -714,6 +716,143 @@ function realPathOrNull(p: string): string | null {
   }
 }
 
+const MEMORY_LINT_SCRIPT = path.join(REPO_ROOT, 'container', 'skills', 'memory-lint', 'memory-lint.mjs');
+
+interface MemoryLintReport {
+  findings: number;
+  indexBytes: number | null;
+  indexLimit: number;
+  unreachable: unknown[];
+  danglingLinks: unknown[];
+  duplicates: unknown[];
+  inertPreferences: unknown[];
+}
+
+/**
+ * The key a workgroup is filed under on GitHub: random, assigned on first sight and kept in a host-only file, so no
+ * issue names a workgroup and no key can be recomputed from a guessed name. A dry run reads the real map through
+ * `readFrom` and writes new keys only to its own `mappingPath`.
+ */
+function workgroupKeys(mappingPath: string, readFrom: string): (workgroup: string) => string {
+  let parsed: unknown = {};
+  try {
+    parsed = JSON.parse(fs.readFileSync(readFrom, 'utf-8'));
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code !== 'ENOENT') throw err;
+  }
+  const values = typeof parsed === 'object' && parsed !== null && !Array.isArray(parsed) ? Object.values(parsed) : null;
+  if (
+    values === null ||
+    !values.every((value) => typeof value === 'string' && /^wg-[0-9a-f]{8}$/.test(value)) ||
+    new Set(values).size !== values.length
+  ) {
+    throw new Error('the workgroup key map is not an object of distinct wg-<8 hex> keys');
+  }
+  const keys = parsed as Record<string, string>;
+  return (workgroup) => {
+    if (!Object.hasOwn(keys, workgroup)) {
+      keys[workgroup] = `wg-${randomBytes(4).toString('hex')}`;
+      fs.mkdirSync(path.dirname(mappingPath), { recursive: true });
+      const tmp = `${mappingPath}.${process.pid}.tmp`;
+      fs.writeFileSync(tmp, `${JSON.stringify(keys, null, 2)}\n`, { mode: 0o600 });
+      fs.renameSync(tmp, mappingPath);
+    }
+    return keys[workgroup];
+  };
+}
+
+type MemoryCheck = { findings: Record<string, number>; breaches: Breach[] };
+
+/**
+ * Lints every workgroup's memory tree, each in its own process, and files one breach per workgroup with findings,
+ * under the workgroup's opaque key and with counts only: a memory path can name a client. It reads and never writes a
+ * tree; the repair runs only by hand. Only a missing path counts as absent; any other error reading the workgroups or
+ * a tree is a breach of its own, so it never counts as clean and never stops the other checks.
+ */
+export function checkWorkgroupMemory(
+  workgroupsDir: string,
+  keysPath: string,
+  lintScript = MEMORY_LINT_SCRIPT,
+  readKeysFrom = keysPath,
+): MemoryCheck {
+  const out: MemoryCheck = { findings: {}, breaches: [] };
+  try {
+    return checkEachWorkgroup(workgroupsDir, workgroupKeys(keysPath, readKeysFrom), lintScript, out);
+  } catch (err) {
+    console.error(`fleet-drift: memory check stopped: ${String(err)}`);
+    out.breaches.push({
+      metric: 'memoryLint:discovery',
+      ruleDescription: 'the memory check could not finish, so some trees were not checked; the reason is in the fleet-drift journal',
+    });
+    return out;
+  }
+}
+
+function checkEachWorkgroup(
+  workgroupsDir: string,
+  keyOf: (workgroup: string) => string,
+  lintScript: string,
+  out: MemoryCheck,
+): MemoryCheck {
+  const { findings, breaches } = out;
+  let workgroups: string[];
+  try {
+    workgroups = fs
+      .readdirSync(workgroupsDir, { withFileTypes: true })
+      .filter((entry) => entry.isDirectory())
+      .map((entry) => entry.name)
+      .sort();
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code === 'ENOENT') return out;
+    console.error(`fleet-drift: could not list workgroups: ${String(err)}`);
+    breaches.push({
+      metric: 'memoryLint:discovery',
+      ruleDescription: 'the workgroups folder could not be listed, so no memory tree was checked; the reason is in the fleet-drift journal',
+    });
+    return out;
+  }
+  for (const workgroup of workgroups) {
+    const tree = path.join(workgroupsDir, workgroup, 'memory');
+    const unreadable = (reason: string): void => {
+      console.error(`fleet-drift: memory lint could not check workgroup ${workgroup}: ${reason}`);
+      breaches.push({
+        metric: `memoryLint:${keyOf(workgroup)}:unreadable`,
+        ruleDescription: "the memory lint could not check this workgroup's tree; the reason is in the fleet-drift journal",
+      });
+    };
+    try {
+      fs.lstatSync(tree);
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code !== 'ENOENT') unreadable(String(err));
+      continue;
+    }
+    const result = spawnSync(process.execPath, [lintScript, tree, '--json'], {
+      encoding: 'utf-8',
+      maxBuffer: 64 * 1024 * 1024,
+      timeout: 300_000,
+    });
+    if (result.status !== 0 && result.status !== 1) {
+      unreadable(`exit ${result.status}: ${result.stderr}`);
+      continue;
+    }
+    const report = JSON.parse(result.stdout) as MemoryLintReport;
+    findings[workgroup] = report.findings;
+    if (report.findings === 0) continue;
+    const root = report.indexBytes === null ? 'missing' : `${report.indexBytes}/${report.indexLimit} bytes`;
+    breaches.push({
+      metric: `memoryLint:${keyOf(workgroup)}`,
+      todayValue: report.findings,
+      ruleDescription:
+        `memory-lint findings=${report.findings} > 0 (fixed rule): ${report.inertPreferences.length} preference findings, ` +
+        `${report.unreachable.length} unreachable, root index ${root}, ${report.danglingLinks.length} dangling links, ` +
+        `${report.duplicates.length} duplicate groups. Run the memory lint on the tree for the paths. The operator links ` +
+        'unreachable files and splits a full root by hand: a backup, then memory-repair.mjs --apply (with --split-root for ' +
+        'the root); fix preference files and links with write_memory_file',
+    });
+  }
+  return out;
+}
+
 /**
  * Host Claude reads `~/.claude/CLAUDE.md`; host Codex reads its home's `AGENTS.md`, a link to that same file. A home
  * whose `AGENTS.md` resolves anywhere else, or an `@`-import (expanded by Claude, literal to Codex), means the two
@@ -872,10 +1011,13 @@ function main(): number {
 
     let ndjsonWritePath = realNdjsonPath;
     let stateWritePath = realStatePath;
+    const realKeysPath = path.join(fleetDriftDir, 'workgroup-keys.json');
+    let keysPath = realKeysPath;
     if (dryRun) {
       const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'fleet-drift-dry-'));
       ndjsonWritePath = path.join(tmpDir, 'metrics.ndjson');
       stateWritePath = path.join(tmpDir, 'state.json');
+      keysPath = path.join(tmpDir, 'workgroup-keys.json');
     } else {
       fs.mkdirSync(fleetDriftDir, { recursive: true });
     }
@@ -887,8 +1029,12 @@ function main(): number {
       );
     }
 
+    const memory = checkWorkgroupMemory(path.join(DATA_DIR, 'workgroups'), keysPath, MEMORY_LINT_SCRIPT, realKeysPath);
+    console.log(`fleet-drift: memory lint findings=${JSON.stringify(memory.findings)}`);
+
     // Static checks with no history: run (and can file) even during warm-up.
     const staticBreaches = [
+      ...memory.breaches,
       ...detectInstructionStackBreaches(
         path.join(REPO_ROOT, 'container', 'CLAUDE.md'),
         path.join(REPO_ROOT, 'groups'),

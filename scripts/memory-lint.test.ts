@@ -8,7 +8,7 @@ import { afterEach, describe, expect, it } from 'vitest';
 import { parsePreferenceFrontmatter, PRE_TURN_BOUNDS } from '../src/modules/memory/pre-turn-context.js';
 import { allowSubprocess, enforceHermeticity } from '../src/test-hermeticity.js';
 
-allowSubprocess(['node']);
+allowSubprocess(['node', 'mkfifo']);
 enforceHermeticity();
 
 const SCRIPT = path.resolve('container/skills/memory-lint/memory-lint.mjs');
@@ -110,6 +110,26 @@ describe('memory-lint.mjs', () => {
       { index: 'vendors/index.md', target: 'vendors/old-vendor.md' },
     ]);
     expect(report.findings).toBe(4);
+  });
+
+  it("checks the links in the root map's continuation file like an index's", () => {
+    const report = lint(
+      tree({
+        'index.md': '# Map\n- [More of this map](index-continued.md)\n',
+        'index-continued.md': '- [Vendors](vendors/index.md)\n- [Gone](retired.md)\n',
+        'vendors/index.md': '# Vendors\n',
+      }),
+    );
+    expect(report.danglingLinks).toEqual([{ index: 'index-continued.md', target: 'retired.md' }]);
+  });
+
+  it.each([
+    ['a directory', (at: string) => fs.mkdirSync(at)],
+    ['a FIFO', (at: string) => expect(spawnSync('mkfifo', [at]).status).toBe(0)],
+  ])('counts a link to a Markdown name held by %s as dangling', (_label, make) => {
+    const dir = tree({ 'index.md': '# Map\n- [More of this map](index-continued.md)\n' });
+    make(path.join(dir, 'index-continued.md'));
+    expect(lint(dir).danglingLinks).toEqual([{ index: 'index.md', target: 'index-continued.md' }]);
   });
 
   it('reaches a file named anywhere in the raw text, and ignores a .md token that names nothing', () => {
