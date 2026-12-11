@@ -186,6 +186,26 @@ describe('device grant', () => {
     expect((err as OAuthTokenError).code).toBe('access_denied');
   });
 
+  it('keeps a device code or secret the server echoes out of the error', async () => {
+    const err = await pollDeviceToken(
+      async (_url, init) => response({ error: 'invalid_client', error_description: String(init?.body) }, 401),
+      {
+        tokenEndpoint: 'https://t.test/token',
+        clientId: 'c',
+        clientSecret: 'secret-VALUE',
+        deviceCode: 'device-code-VALUE',
+        intervalSeconds: 1,
+        expiresInSeconds: 900,
+      },
+      { sleep: async () => undefined },
+    ).catch((e: unknown) => e);
+
+    expect(err).toMatchObject({ code: 'invalid_client', status: 401 });
+    const visible = JSON.stringify({ ...(err as object), message: (err as Error).message });
+    expect(visible).not.toContain('secret-VALUE');
+    expect(visible).not.toContain('device-code-VALUE');
+  });
+
   it('gives up when the device code expires', async () => {
     let now = 0;
     const err = await pollDeviceToken(
@@ -206,6 +226,7 @@ describe('device grant', () => {
     ).catch((e: unknown) => e);
 
     expect((err as OAuthTokenError).code).toBe('expired_token');
+    expect((err as Error).message).not.toMatch(/HTTP/);
   });
 });
 

@@ -30,6 +30,8 @@ export interface McpOAuthBundle {
     startedAt: string;
   };
   refreshToken?: string;
+  /** A public client the operator created at the provider (`--client-id`), not one registered dynamically. */
+  preRegistered?: boolean;
   /** Set when the AS rejected this registration; the next `login` must register a new client. */
   clientRejectedAt?: string;
   scopes?: string;

@@ -1,8 +1,9 @@
 /**
  * The operations behind `ncl integrations`:
  *
- *   login     discovery → dynamic client registration → PKCE + authorize URL.
- *             Writes a `pending` row and a bundle holding the code verifier.
+ *   login     discovery → dynamic client registration (or a pre-registered
+ *             `--client-id`) → PKCE + authorize URL. Writes a `pending` row
+ *             and a bundle holding the code verifier.
  *   complete  code → tokens. Refresh token to the host bundle store, access
  *             token to the OneCLI secret the container's bridge reads, secret
  *             name into the group's `container.json` so the spawn grants it.
@@ -30,6 +31,7 @@ import { ensureGroupSecretDeclared, type SecretDeclaration } from '../../onecli-
 import { log } from '../../log.js';
 import { assertHttpsEndpoint, discoverAuthorization, type FetchLike } from './discovery.js';
 import {
+  assertAuthorizeExtraParams,
   buildAuthorizeUrl,
   clientCredentialsToken,
   exchangeAuthorizationCode,
@@ -109,6 +111,12 @@ export interface LoginInput {
   redirectUri?: string;
   secretName?: string;
   clientName?: string;
+  /**
+   * A public client the operator registered at the provider by hand, for a
+   * server with no dynamic registration. Used instead of registering, and never
+   * paired with a secret: PKCE is its proof.
+   */
+  clientId?: string;
   /** Extra authorize-endpoint parameters, e.g. `token_access_type=offline`. */
   extraAuthorizeParams?: Record<string, string>;
   /** Suppress the RFC 8707 `resource` parameter for a server that rejects it. */
@@ -132,7 +140,7 @@ export interface LoginResult {
   scopes: string;
   bearerSecretName: string;
   tokenEndpoint: string;
-  registered: 'dynamic' | 'reused';
+  registered: 'dynamic' | 'reused' | 'pre-registered';
   mode: 'paste' | 'listen' | 'device';
   /** Present when `--listen` bound a port. */
   loopback?: { port: number; sshTunnelCommand: string; timeoutSeconds: number };
@@ -169,12 +177,25 @@ export function startLogin(input: LoginInput, fetchImpl: FetchLike = fetch): Pro
 async function startLoginLocked(input: LoginInput, fetchImpl: FetchLike): Promise<LoginResult> {
   const group = await getAgentGroup(input.agentGroupId);
   if (!group) throw new Error(`Agent group not found: ${input.agentGroupId}`);
+  assertAuthorizeExtraParams(input.extraAuthorizeParams);
 
   const held = await getMcpOAuthIntegration(input.name);
   if (held?.grant_type === 'client_credentials') {
     throw new Error(
       `"${input.name}" holds client credentials; replace them with \`ncl integrations add-client --replace\`.`,
     );
+  }
+  // An existing integration may hold a refresh token, which is bound to the client it was issued to.
+  if (input.clientId !== undefined) {
+    const existing = held ?? (await getMcpOAuthIntegrationByTarget(input.agentGroupId, input.mcpUrl));
+    if (existing || readMcpOAuthBundle(input.name)) {
+      const name = existing?.name ?? input.name;
+      throw new Error(
+        `--client-id signs in a new integration only, and "${name}" already exists` +
+          (existing ? ` for ${existing.mcp_url} (status ${existing.status})` : '') +
+          `. Remove it first (ncl integrations remove --name ${name}).`,
+      );
+    }
   }
 
   const mcp = new URL(input.mcpUrl);
@@ -228,6 +249,8 @@ async function startLoginLocked(input: LoginInput, fetchImpl: FetchLike): Promis
   // AS has not since rejected it (`invalid_client`/`unauthorized_client`,
   // recorded by the refresher) — replaying a rejected client id would look like
   // it worked and fail at the exchange.
+  const preRegisteredId = input.clientId?.trim();
+  if (input.clientId !== undefined && !preRegisteredId) throw new Error('--client-id must not be empty.');
   const previous = readMcpOAuthBundle(input.name);
   const reusable =
     previous?.clientId &&
@@ -236,12 +259,21 @@ async function startLoginLocked(input: LoginInput, fetchImpl: FetchLike): Promis
     (!existingRow?.redirect_uri || existingRow.redirect_uri === redirectUri);
   let clientId = reusable ? previous?.clientId : undefined;
   let clientSecret = reusable ? previous?.clientSecret : undefined;
-  let registered: 'dynamic' | 'reused' = 'reused';
-  if (!clientId) {
+  let registered: LoginResult['registered'] = 'reused';
+  if (!clientId && preRegisteredId) {
+    clientId = preRegisteredId;
+    clientSecret = undefined;
+    registered = 'pre-registered';
+  } else if (!clientId) {
     if (!discovered.registrationEndpoint) {
       throw new Error(
         `${discovered.issuer} advertises no registration_endpoint, so NanoClaw cannot register a client for you. ` +
-          'Create an OAuth app there by hand and re-run with --client-id (not yet supported), or keep using a static secret.',
+          'Create a public (PKCE, no secret) OAuth client there by hand, with this redirect URI, ' +
+          (existingRow || previous
+            ? `remove this integration (ncl integrations remove --name ${input.name}; --client-id signs in a new ` +
+              'integration only), and '
+            : 'and ') +
+          `re-run with --client-id <its client id>: ${redirectUri}`,
       );
     }
     const client = await registerClient(fetchImpl, discovered.registrationEndpoint, {
@@ -254,6 +286,10 @@ async function startLoginLocked(input: LoginInput, fetchImpl: FetchLike): Promis
     registered = 'dynamic';
   }
 
+  // --client-id refuses an existing integration, so a flagged attempt that failed after writing would block its own retry.
+  const earlyDevice =
+    preRegisteredId && input.device ? await requestDevice(fetchImpl, input, discovered, clientId, scopes) : undefined;
+
   const pkce = createPkcePair();
   const state = createState();
 
@@ -263,6 +299,7 @@ async function startLoginLocked(input: LoginInput, fetchImpl: FetchLike): Promis
     name: input.name,
     clientId,
     clientSecret,
+    preRegistered: Boolean(preRegisteredId) || (registered === 'reused' && previous?.preRegistered) || undefined,
     clientRejectedAt: undefined,
     // Keep the old refresh token until the new code is exchanged: an abandoned
     // login must not take a working integration down.
@@ -327,28 +364,7 @@ async function startLoginLocked(input: LoginInput, fetchImpl: FetchLike): Promis
   };
 
   if (input.device) {
-    // `--device-endpoint` bypasses discovery's HTTPS check: over cleartext an
-    // attacker owns the verification URL the operator is told to visit.
-    const deviceEndpoint = input.deviceEndpoint
-      ? assertHttpsEndpoint('--device-endpoint', input.deviceEndpoint)
-      : discovered.deviceAuthorizationEndpoint;
-    if (!deviceEndpoint) {
-      const advertises = discovered.grantTypesSupported.includes('device_code');
-      throw new Error(
-        `${discovered.issuer} publishes no device_authorization_endpoint, so --device has nothing to call.` +
-          (advertises
-            ? ' Its metadata does list the `device_code` grant (Dropbox does exactly this), but RFC 8628 §4 puts the' +
-              ' endpoint in metadata and this one does not — pass --device-endpoint if you know it.'
-            : ' Its metadata does not list the `device_code` grant at all.') +
-          ' Drop --device to use the default paste flow.',
-      );
-    }
-    const authorization = await requestDeviceAuthorization(fetchImpl, {
-      deviceAuthorizationEndpoint: deviceEndpoint,
-      clientId,
-      scopes: scopes || undefined,
-      resource: input.noResourceIndicator ? undefined : discovered.resource,
-    });
+    const authorization = earlyDevice ?? (await requestDevice(fetchImpl, input, discovered, clientId, scopes));
     // In the background: the operator needs the user code printed NOW.
     void pollDeviceToken(fetchImpl, {
       tokenEndpoint: discovered.tokenEndpoint,
@@ -369,7 +385,7 @@ async function startLoginLocked(input: LoginInput, fetchImpl: FetchLike): Promis
           if (current?.pending?.state !== state) return;
           await markMcpOAuthIntegration(input.name, {
             status: 'pending',
-            status_detail: `device login failed: ${err instanceof Error ? err.message : String(err)}`,
+            status_detail: `device login failed: ${publicClientRefusal(bundle, err) ?? (err instanceof Error ? err.message : String(err))}`,
           });
         }).catch(() => undefined);
       });
@@ -407,15 +423,17 @@ async function startLoginLocked(input: LoginInput, fetchImpl: FetchLike): Promis
           const bundle = readMcpOAuthBundle(input.name);
           if (!row || !bundle?.pending) return;
           const code = assertAuthorizationCode(capture, bundle.pending.state);
-          const token = await exchangeAuthorizationCode(fetchImpl, {
-            tokenEndpoint: row.token_endpoint,
-            clientId: bundle.clientId,
-            clientSecret: bundle.clientSecret,
-            code,
-            codeVerifier: bundle.pending.codeVerifier,
-            redirectUri: loginRedirectUri(row),
-            resource: row.resource ?? undefined,
-          });
+          let token: TokenResponse;
+          try {
+            token = await exchangeCode(fetchImpl, row, bundle, code);
+          } catch (err) {
+            // Nobody is at a terminal to see this throw; the row is where the operator looks.
+            await markMcpOAuthIntegration(input.name, {
+              status: row.status,
+              status_detail: `login failed: ${err instanceof Error ? err.message : String(err)}`,
+            });
+            throw err;
+          }
           await finalizeToken(row, bundle, token, { newGrant: true });
         }),
       )
@@ -606,18 +624,71 @@ async function completeLoginLocked(
   }
 
   const code = assertAuthorizationCode(parseRedirectResponse(input.redirectResponse), bundle.pending.state);
-
-  const token = await exchangeAuthorizationCode(fetchImpl, {
-    tokenEndpoint: row.token_endpoint,
-    clientId: bundle.clientId,
-    clientSecret: bundle.clientSecret,
-    code,
-    codeVerifier: bundle.pending.codeVerifier,
-    redirectUri: loginRedirectUri(row),
-    resource: row.resource ?? undefined,
-  });
-
+  const token = await exchangeCode(fetchImpl, row, bundle, code);
   return finalizeToken(row, bundle, token, { newGrant: true });
+}
+
+async function exchangeCode(
+  fetchImpl: FetchLike,
+  row: McpOAuthIntegration,
+  bundle: McpOAuthBundle,
+  code: string,
+): Promise<TokenResponse> {
+  try {
+    return await exchangeAuthorizationCode(fetchImpl, {
+      tokenEndpoint: row.token_endpoint,
+      clientId: bundle.clientId,
+      clientSecret: bundle.clientSecret,
+      code,
+      codeVerifier: bundle.pending!.codeVerifier,
+      redirectUri: loginRedirectUri(row),
+      resource: row.resource ?? undefined,
+    });
+  } catch (err) {
+    const refused = publicClientRefusal(bundle, err);
+    throw refused ? new Error(refused, { cause: err }) : err;
+  }
+}
+
+async function requestDevice(
+  fetchImpl: FetchLike,
+  input: LoginInput,
+  discovered: Awaited<ReturnType<typeof discoverAuthorization>>,
+  clientId: string,
+  scopes: string,
+): Promise<Awaited<ReturnType<typeof requestDeviceAuthorization>>> {
+  // `--device-endpoint` bypasses discovery's HTTPS check: over cleartext an
+  // attacker owns the verification URL the operator is told to visit.
+  const deviceEndpoint = input.deviceEndpoint
+    ? assertHttpsEndpoint('--device-endpoint', input.deviceEndpoint)
+    : discovered.deviceAuthorizationEndpoint;
+  if (!deviceEndpoint) {
+    const advertises = discovered.grantTypesSupported.includes('device_code');
+    throw new Error(
+      `${discovered.issuer} publishes no device_authorization_endpoint, so --device has nothing to call.` +
+        (advertises
+          ? ' Its metadata does list the `device_code` grant (Dropbox does exactly this), but RFC 8628 §4 puts the' +
+            ' endpoint in metadata and this one does not — pass --device-endpoint if you know it.'
+          : ' Its metadata does not list the `device_code` grant at all.') +
+        ' Drop --device to use the default paste flow.',
+    );
+  }
+  return requestDeviceAuthorization(fetchImpl, {
+    deviceAuthorizationEndpoint: deviceEndpoint,
+    clientId,
+    scopes: scopes || undefined,
+    resource: input.noResourceIndicator ? undefined : discovered.resource,
+  });
+}
+
+function publicClientRefusal(bundle: McpOAuthBundle, err: unknown): string | undefined {
+  if (!bundle.preRegistered || !(err instanceof OAuthTokenError)) return undefined;
+  if (err.code !== 'invalid_client' && err.code !== 'unauthorized_client') return undefined;
+  return (
+    `the token endpoint refused the pre-registered public client ${bundle.clientId} (${err.message}). ` +
+    'The server may require a confidential client (client id + secret), which --client-id does not support. ' +
+    'Check the id is the PUBLIC client id and its redirect URL matches; otherwise this server needs a confidential-client path.'
+  );
 }
 
 /**
@@ -964,7 +1035,9 @@ async function refreshOne(name: string, outcome: RefreshOutcome, fetchImpl: Fetc
       }
       await markMcpOAuthIntegration(row.name, {
         status: 'needs_login',
-        status_detail: `token endpoint rejected the grant: ${err instanceof Error ? err.message : String(err)}`,
+        status_detail:
+          publicClientRefusal(bundle, err) ??
+          `token endpoint rejected the grant: ${err instanceof Error ? err.message : String(err)}`,
       });
       outcome.needsLogin.push(row.name);
       if (!warnedNeedsLogin.has(row.name)) {

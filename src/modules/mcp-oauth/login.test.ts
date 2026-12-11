@@ -12,6 +12,7 @@
  * every HTTP call an injected stub.
  */
 import fs from 'fs';
+import http from 'http';
 import os from 'os';
 import path from 'path';
 
@@ -29,17 +30,16 @@ vi.mock('../../config.js', async (importOriginal) => {
   };
 });
 
-vi.mock('../../log.js', () => ({
-  log: {
-    info: () => undefined,
-    warn: () => undefined,
-    error: () => undefined,
-    debug: () => undefined,
-    fatal: () => undefined,
-  },
-  setLogScrubber: () => undefined,
-  isSurvivableIoError: () => false,
-}));
+/** Every log call's arguments, so a test can check what reached the log. */
+const logged = vi.hoisted(() => [] as unknown[][]);
+vi.mock('../../log.js', () => {
+  const record = (...args: unknown[]) => void logged.push(args);
+  return {
+    log: { info: record, warn: record, error: record, debug: record, fatal: record },
+    setLogScrubber: () => undefined,
+    isSurvivableIoError: () => false,
+  };
+});
 
 // `declareGroupSecret` writes `groups/<folder>/container.json`, which is a
 // real repo path the hermeticity guard denylists — and it is not what these
@@ -115,7 +115,22 @@ function json(body: unknown, status = 200, headers: Record<string, string> = {})
 }
 
 /** Discovery + registration + token endpoint, with registrations recorded. */
-function server(options: { registrations: string[]; tokenBody?: unknown; issuer?: string }): FetchLike {
+function server(options: {
+  registrations: string[];
+  tokenBody?: unknown;
+  issuer?: string;
+  /** false: the AS publishes no registration_endpoint, as Zoom's does not. */
+  registration?: boolean;
+  /** Every token-endpoint form body, in order. */
+  tokenRequests?: URLSearchParams[];
+  tokenAuthHeaders?: boolean[];
+  tokenStatus?: number;
+  tokenAuthMethods?: readonly string[];
+  /** The token endpoint refuses with this code and echoes the request body back as its description. */
+  echoTokenError?: string;
+  /** Publish a device endpoint, recording each device-authorization form body. */
+  deviceRequests?: URLSearchParams[];
+}): FetchLike {
   const issuer = options.issuer ?? 'https://as.example.test';
   return async (url, init) => {
     if (url === MCP_URL) return json({}, 401);
@@ -127,8 +142,20 @@ function server(options: { registrations: string[]; tokenBody?: unknown; issuer?
         issuer,
         authorization_endpoint: `${issuer}/authorize`,
         token_endpoint: `${issuer}/token`,
-        registration_endpoint: `${issuer}/register`,
+        ...(options.registration === false ? {} : { registration_endpoint: `${issuer}/register` }),
         code_challenge_methods_supported: ['S256'],
+        ...(options.tokenAuthMethods ? { token_endpoint_auth_methods_supported: options.tokenAuthMethods } : {}),
+        ...(options.deviceRequests ? { device_authorization_endpoint: `${issuer}/device` } : {}),
+      });
+    }
+    if (url === `${issuer}/device` && options.deviceRequests) {
+      options.deviceRequests.push(new URLSearchParams(String(init?.body)));
+      return json({
+        device_code: 'dc-1',
+        user_code: 'UC-1',
+        verification_uri: `${issuer}/verify`,
+        interval: 0,
+        expires_in: 60,
       });
     }
     if (url === `${issuer}/register`) {
@@ -139,8 +166,14 @@ function server(options: { registrations: string[]; tokenBody?: unknown; issuer?
       return json({ client_id: id, redirect_uris: ['x'] }, 201);
     }
     if (url === `${issuer}/token`) {
+      options.tokenRequests?.push(new URLSearchParams(String(init?.body)));
+      options.tokenAuthHeaders?.push(new Headers(init?.headers).has('authorization'));
+      if (options.echoTokenError) {
+        return json({ error: options.echoTokenError, error_description: `rejected ${String(init?.body)}` }, 400);
+      }
       return json(
         options.tokenBody ?? { access_token: 'at-1', refresh_token: 'rt-1', expires_in: 3600, token_type: 'Bearer' },
+        options.tokenStatus,
       );
     }
     return json({ error: 'not found' }, 404);
@@ -160,6 +193,7 @@ async function login(over: Partial<Parameters<typeof startLogin>[0]> = {}, fetch
 
 beforeEach(async () => {
   await initMigratedTestDb();
+  logged.length = 0;
   declared.length = 0;
   for (const folder of Object.keys(otherGroupsDeclared)) delete otherGroupsDeclared[folder];
   containerConfig.fail = false;
@@ -239,6 +273,388 @@ describe('startLogin — when a registration may be reused (round-1 F3)', () => 
     // And the new registration starts clean.
     expect(readMcpOAuthBundle('example-int')!.clientRejectedAt).toBeUndefined();
   });
+});
+
+describe('startLogin — a pre-registered public client (--client-id)', () => {
+  const READ_SCOPES = 'meeting:read:search cloud_recording:read:content';
+  /** Zoom's shape: no registration, and metadata that names only client_secret_basic. */
+  const zoomLike = { registration: false, tokenAuthMethods: ['client_secret_basic'] } as const;
+
+  it('uses the given client without registering, where the server offers no registration', async () => {
+    const registrations: string[] = [];
+    const result = await startLogin(
+      { name: 'example-int', mcpUrl: MCP_URL, agentGroupId: 'ag-1', clientId: 'pub-123', scopes: READ_SCOPES },
+      server({ registrations, registration: false }),
+    );
+
+    expect(result.registered).toBe('pre-registered');
+    expect(registrations).toEqual([]);
+    const bundle = readMcpOAuthBundle('example-int')!;
+    expect(bundle.clientId).toBe('pub-123');
+    expect(bundle.clientSecret).toBeUndefined();
+
+    const authorize = new URL(result.authorizationUrl!);
+    expect(authorize.origin + authorize.pathname).toBe('https://as.example.test/authorize');
+    expect(authorize.searchParams.get('client_id')).toBe('pub-123');
+    expect(authorize.searchParams.get('code_challenge_method')).toBe('S256');
+    expect(authorize.searchParams.get('code_challenge')).toMatch(/^[A-Za-z0-9_-]{43}$/);
+    expect(authorize.searchParams.get('scope')).toBe(READ_SCOPES);
+    expect(authorize.searchParams.get('redirect_uri')).toBe('http://127.0.0.1:8765/callback');
+  });
+
+  it('wins over dynamic registration where the server does offer it', async () => {
+    const registrations: string[] = [];
+    const result = await startLogin(
+      { name: 'example-int', mcpUrl: MCP_URL, agentGroupId: 'ag-1', clientId: 'pub-123' },
+      server({ registrations }),
+    );
+    expect(result.registered).toBe('pre-registered');
+    expect(registrations).toEqual([]);
+  });
+
+  it('without --client-id, refuses a server with no registration and names the flag and redirect URI', async () => {
+    await expect(
+      startLogin(
+        { name: 'example-int', mcpUrl: MCP_URL, agentGroupId: 'ag-1' },
+        server({ registrations: [], registration: false }),
+      ),
+    ).rejects.toThrow(/--client-id <its client id>: http:\/\/127\.0\.0\.1:8765\/callback/);
+  });
+
+  it('exchanges and refreshes as a public client: client_id in the body, no secret, rotated token kept', async () => {
+    const tokenRequests: URLSearchParams[] = [];
+    const tokenAuthHeaders: boolean[] = [];
+    const fetchImpl = server({ registrations: [], ...zoomLike, tokenRequests, tokenAuthHeaders });
+    const result = await startLogin(
+      { name: 'example-int', mcpUrl: MCP_URL, agentGroupId: 'ag-1', clientId: 'pub-123', scopes: READ_SCOPES },
+      fetchImpl,
+    );
+    const verifier = readMcpOAuthBundle('example-int')!.pending!.codeVerifier;
+    await completeLogin({ name: 'example-int', redirectResponse: `?code=c&state=${result.state}` }, fetchImpl);
+
+    const exchange = tokenRequests[0];
+    expect(exchange.get('grant_type')).toBe('authorization_code');
+    expect(exchange.get('client_id')).toBe('pub-123');
+    expect(exchange.get('code_verifier')).toBe(verifier);
+    expect(exchange.has('client_secret')).toBe(false);
+
+    await markMcpOAuthIntegration('example-int', { status: 'error' });
+    const outcome = await refreshExpiringMcpOAuthIntegrations(
+      server({
+        registrations: [],
+        ...zoomLike,
+        tokenRequests,
+        tokenAuthHeaders,
+        tokenBody: { access_token: 'at-2', refresh_token: 'rt-2', expires_in: 3600, token_type: 'Bearer' },
+      }),
+    );
+
+    expect(outcome.refreshed).toEqual(['example-int']);
+    const refresh = tokenRequests[1];
+    expect(refresh.get('grant_type')).toBe('refresh_token');
+    expect(refresh.get('refresh_token')).toBe('rt-1');
+    expect(refresh.get('client_id')).toBe('pub-123');
+    expect(refresh.has('client_secret')).toBe(false);
+    expect(tokenAuthHeaders).toEqual([false, false]);
+    expect(readMcpOAuthBundle('example-int')!.refreshToken).toBe('rt-2');
+    expect(vault.writes.at(-1)?.value).toBe('at-2');
+  });
+
+  async function connectedPublic() {
+    const fetchImpl = server({ registrations: [], registration: false });
+    const first = await startLogin(
+      { name: 'example-int', mcpUrl: MCP_URL, agentGroupId: 'ag-1', clientId: 'pub-123' },
+      fetchImpl,
+    );
+    await completeLogin({ name: 'example-int', redirectResponse: `?code=c&state=${first.state}` }, fetchImpl);
+    return fetchImpl;
+  }
+
+  it('a re-login without --client-id reuses the stored client and keeps its grant', async () => {
+    const fetchImpl = await connectedPublic();
+    const again = await startLogin({ name: 'example-int', mcpUrl: MCP_URL, agentGroupId: 'ag-1' }, fetchImpl);
+    expect(again.registered).toBe('reused');
+    expect(readMcpOAuthBundle('example-int')!).toMatchObject({
+      clientId: 'pub-123',
+      refreshToken: 'rt-1',
+      preRegistered: true,
+    });
+  });
+
+  it('a --client-id --device login the server cannot serve writes nothing, so a retry without --device works', async () => {
+    const fetchImpl = server({ registrations: [], registration: false });
+    await expect(
+      startLogin(
+        { name: 'example-int', mcpUrl: MCP_URL, agentGroupId: 'ag-1', clientId: 'pub-123', device: true },
+        fetchImpl,
+      ),
+    ).rejects.toThrow(/publishes no device_authorization_endpoint/);
+    expect(readMcpOAuthBundle('example-int')).toBeUndefined();
+    expect(await getMcpOAuthIntegration('example-int')).toBeFalsy();
+
+    const retry = await startLogin(
+      { name: 'example-int', mcpUrl: MCP_URL, agentGroupId: 'ag-1', clientId: 'pub-123' },
+      fetchImpl,
+    );
+    expect(retry.registered).toBe('pre-registered');
+  });
+
+  it('a re-login that cannot reuse its client on a server without registration names remove as the first step', async () => {
+    const fetchImpl = await connectedPublic();
+    await expect(
+      startLogin(
+        { name: 'example-int', mcpUrl: MCP_URL, agentGroupId: 'ag-1', redirectUri: 'http://127.0.0.1:9999/callback' },
+        fetchImpl,
+      ),
+    ).rejects.toThrow(
+      /remove this integration \(ncl integrations remove --name example-int; --client-id signs in a new integration only\), and re-run with --client-id <its client id>: http:\/\/127\.0\.0\.1:9999\/callback$/,
+    );
+  });
+
+  it.each(['pending', 'needs_login', 'active', 'error'] as const)(
+    'refuses --client-id for a name that already exists (%s), and changes nothing',
+    async (status) => {
+      const fetchImpl = await connectedPublic();
+      await markMcpOAuthIntegration('example-int', { status });
+      const bundleBefore = readMcpOAuthBundle('example-int');
+      const rowBefore = await getMcpOAuthIntegration('example-int');
+
+      await expect(
+        startLogin({ name: 'example-int', mcpUrl: MCP_URL, agentGroupId: 'ag-1', clientId: 'pub-456' }, fetchImpl),
+      ).rejects.toThrow(
+        /^--client-id signs in a new integration only, and "example-int" already exists .*\. Remove it first \(ncl integrations remove --name example-int\)\.$/,
+      );
+      expect(readMcpOAuthBundle('example-int')).toEqual(bundleBefore);
+      expect(await getMcpOAuthIntegration('example-int')).toEqual(rowBefore);
+    },
+  );
+
+  it('refuses --client-id under a new name for a group and URL that already have an integration', async () => {
+    const fetchImpl = await connectedPublic();
+    const bundleBefore = readMcpOAuthBundle('example-int');
+    const rowBefore = await getMcpOAuthIntegration('example-int');
+
+    await expect(
+      startLogin({ name: 'other-int', mcpUrl: MCP_URL, agentGroupId: 'ag-1', clientId: 'pub-456' }, fetchImpl),
+    ).rejects.toThrow(
+      /^--client-id signs in a new integration only, and "example-int" already exists .*\. Remove it first \(ncl integrations remove --name example-int\)\.$/,
+    );
+    expect(readMcpOAuthBundle('example-int')).toEqual(bundleBefore);
+    expect(await getMcpOAuthIntegration('example-int')).toEqual(rowBefore);
+    expect(readMcpOAuthBundle('other-int')).toBeUndefined();
+    expect(await getMcpOAuthIntegration('other-int')).toBeFalsy();
+  });
+});
+
+describe('a pre-registered public client the server refuses', () => {
+  const refusing = { registrations: [], registration: false, tokenStatus: 401, tokenBody: { error: 'invalid_client' } };
+
+  it('complete names the confidential-client possibility instead of a generic grant error', async () => {
+    const result = await startLogin(
+      { name: 'example-int', mcpUrl: MCP_URL, agentGroupId: 'ag-1', clientId: 'pub-123' },
+      server({ registrations: [], registration: false }),
+    );
+    const refused = completeLogin(
+      { name: 'example-int', redirectResponse: `?code=c&state=${result.state}` },
+      server(refusing),
+    );
+    await expect(refused).rejects.toThrow(
+      /refused the pre-registered public client pub-123 \(invalid_client \(HTTP 401\).*may require a confidential client/,
+    );
+    await expect(refused).rejects.toMatchObject({ cause: { code: 'invalid_client', status: 401 } });
+  });
+
+  it('a --listen login refused the same way puts the explanation on the row, where the operator looks', async () => {
+    const result = await startLogin(
+      {
+        name: 'example-int',
+        mcpUrl: MCP_URL,
+        agentGroupId: 'ag-1',
+        clientId: 'pub-123',
+        listen: true,
+        port: await freePort(),
+      },
+      server(refusing),
+    );
+    await visit(`${result.redirectUri}?code=c&state=${result.state}`);
+
+    await vi.waitFor(async () => {
+      expect((await getMcpOAuthIntegration('example-int'))!.status_detail).toMatch(
+        /^login failed: .*may require a confidential client/,
+      );
+    });
+  });
+
+  it('a refresh refused the same way parks the row in needs_login with that explanation', async () => {
+    const fetchImpl = server({ registrations: [], registration: false });
+    const result = await startLogin(
+      { name: 'example-int', mcpUrl: MCP_URL, agentGroupId: 'ag-1', clientId: 'pub-123' },
+      fetchImpl,
+    );
+    await completeLogin({ name: 'example-int', redirectResponse: `?code=c&state=${result.state}` }, fetchImpl);
+    await markMcpOAuthIntegration('example-int', { status: 'error' });
+
+    const outcome = await refreshExpiringMcpOAuthIntegrations(server(refusing));
+
+    expect(outcome.needsLogin).toEqual(['example-int']);
+    const row = (await getMcpOAuthIntegration('example-int'))!;
+    expect(row.status).toBe('needs_login');
+    expect(row.status_detail).toMatch(/may require a confidential client/);
+  });
+});
+
+/** Everything an error carries where the logger, the CLI or a row could show it. */
+function visible(value: unknown, seen = new Set<unknown>()): string {
+  if (value === null || typeof value !== 'object' || seen.has(value)) return String(value);
+  seen.add(value);
+  const parts: string[] = [];
+  if (value instanceof Error) parts.push(value.message, String(value.stack), visible(value.cause, seen));
+  for (const [k, v] of Object.entries(value)) parts.push(k, visible(v, seen));
+  return parts.join(' ');
+}
+
+/** Binds and releases an ephemeral loopback port, so a redirect URI can name a real one. */
+async function freePort(): Promise<number> {
+  const probe = http.createServer();
+  await new Promise<void>((resolve) => probe.listen(0, '127.0.0.1', resolve));
+  const { port } = probe.address() as { port: number };
+  await new Promise<void>((resolve) => probe.close(() => resolve()));
+  return port;
+}
+
+function visit(url: string): Promise<void> {
+  return new Promise((resolve, reject) => {
+    http.get(url, { agent: false }, (res) => res.resume().on('end', resolve)).on('error', reject);
+  });
+}
+
+describe('a token endpoint that echoes what it was sent', () => {
+  it('keeps the code, verifier, client secret and refresh token out of rows, CLI output and logs', async () => {
+    const shown: string[] = [];
+    const sent: URLSearchParams[] = [];
+    const secrets = ['code-SECRET-VALUE', 'cs-SECRET-VALUE', 'rt-SECRET-VALUE'];
+
+    // A dynamically registered client that holds a secret, as some servers issue.
+    const first = await startLogin(
+      { name: 'example-int', mcpUrl: MCP_URL, agentGroupId: 'ag-1' },
+      server({ registrations: [] }),
+    );
+    const withSecret = { ...readMcpOAuthBundle('example-int')!, clientSecret: 'cs-SECRET-VALUE' };
+    writeMcpOAuthBundle(withSecret);
+    secrets.push(withSecret.pending!.codeVerifier);
+
+    // Paste: the thrown message is what the CLI prints.
+    const pasted = await completeLogin(
+      { name: 'example-int', redirectResponse: `?code=code-SECRET-VALUE&state=${first.state}` },
+      server({ registrations: [], echoTokenError: 'invalid_grant', tokenRequests: sent }),
+    ).catch((e: unknown) => e);
+    expect(pasted).toBeInstanceOf(Error);
+    shown.push(visible(pasted));
+
+    // --listen: nobody sees the throw; the row and the log do.
+    const port = await freePort();
+    const listening = await startLogin(
+      { name: 'example-int', mcpUrl: MCP_URL, agentGroupId: 'ag-1', listen: true, port },
+      server({ registrations: [], echoTokenError: 'invalid_request', tokenRequests: sent }),
+    );
+    writeMcpOAuthBundle({ ...readMcpOAuthBundle('example-int')!, clientSecret: 'cs-SECRET-VALUE' });
+    secrets.push(readMcpOAuthBundle('example-int')!.pending!.codeVerifier);
+    await visit(`${listening.redirectUri}?code=code-SECRET-VALUE&state=${listening.state}`);
+    await vi.waitFor(async () => {
+      expect((await getMcpOAuthIntegration('example-int'))!.status_detail).toMatch(/^login failed: invalid_request/);
+    });
+    shown.push(String((await getMcpOAuthIntegration('example-int'))!.status_detail));
+
+    // Refresh: a transient refusal (row `error`) and a dead grant (`needs_login`).
+    await completeLogin(
+      { name: 'example-int', redirectResponse: `?code=c&state=${readMcpOAuthBundle('example-int')!.pending!.state}` },
+      server({ registrations: [] }),
+    );
+    writeMcpOAuthBundle({ ...readMcpOAuthBundle('example-int')!, refreshToken: 'rt-SECRET-VALUE' });
+    for (const code of ['invalid_request', 'invalid_grant']) {
+      await markMcpOAuthIntegration('example-int', { status: 'error' });
+      await refreshExpiringMcpOAuthIntegrations(
+        server({ registrations: [], echoTokenError: code, tokenRequests: sent }),
+      );
+      shown.push(String((await getMcpOAuthIntegration('example-int'))!.status_detail));
+    }
+    expect((await getMcpOAuthIntegration('example-int'))!.status).toBe('needs_login');
+
+    shown.push(visible(logged));
+    for (const secret of secrets) {
+      for (const text of shown) expect(text).not.toContain(secret);
+    }
+    // The guard is not vacuous: every secret went out on a request the server echoed.
+    const wire = sent.map((form) => form.toString()).join('&');
+    for (const secret of secrets) expect(wire).toContain(encodeURIComponent(secret));
+    expect(sent.map((form) => form.get('grant_type'))).toEqual([
+      'authorization_code',
+      'authorization_code',
+      'refresh_token',
+      'refresh_token',
+    ]);
+    expect(sent.every((form) => form.get('client_secret') === 'cs-SECRET-VALUE')).toBe(true);
+  });
+});
+
+describe('redirect URI and resource indicator stay consistent end to end', () => {
+  it('the advertised --listen callback reaches the listener and the exchange sends that same URI', async () => {
+    const tokenRequests: URLSearchParams[] = [];
+    const port = await freePort();
+    const result = await startLogin(
+      { name: 'example-int', mcpUrl: MCP_URL, agentGroupId: 'ag-1', listen: true, port },
+      server({ registrations: [], tokenRequests }),
+    );
+
+    expect(result.redirectUri).toBe(`http://127.0.0.1:${port}/callback`);
+    expect(new URL(result.authorizationUrl!).searchParams.get('redirect_uri')).toBe(result.redirectUri);
+    await visit(`${result.redirectUri}?code=c&state=${result.state}`);
+    await vi.waitFor(async () => expect((await getMcpOAuthIntegration('example-int'))!.status).toBe('active'));
+    expect(tokenRequests[0].get('redirect_uri')).toBe(result.redirectUri);
+  });
+
+  it.each([
+    [false, MCP_URL],
+    [true, null],
+  ])(
+    'with noResourceIndicator=%s, resource is %s on authorize, exchange and refresh',
+    async (noResourceIndicator, expected) => {
+      const tokenRequests: URLSearchParams[] = [];
+      const fetchImpl = server({ registrations: [], tokenRequests });
+      const result = await startLogin(
+        { name: 'example-int', mcpUrl: MCP_URL, agentGroupId: 'ag-1', noResourceIndicator },
+        fetchImpl,
+      );
+      await completeLogin({ name: 'example-int', redirectResponse: `?code=c&state=${result.state}` }, fetchImpl);
+      await markMcpOAuthIntegration('example-int', { status: 'error' });
+      await refreshExpiringMcpOAuthIntegrations(fetchImpl);
+
+      expect(new URL(result.authorizationUrl!).searchParams.get('resource')).toBe(expected);
+      expect(tokenRequests.map((form) => form.get('grant_type'))).toEqual(['authorization_code', 'refresh_token']);
+      expect(tokenRequests.map((form) => form.get('resource'))).toEqual([expected, expected]);
+    },
+  );
+
+  it.each([
+    [false, MCP_URL],
+    [true, null],
+  ])(
+    'with noResourceIndicator=%s, a device login sends resource %s on both device calls',
+    async (noResourceIndicator, expected) => {
+      const tokenRequests: URLSearchParams[] = [];
+      const deviceRequests: URLSearchParams[] = [];
+      await startLogin(
+        { name: 'example-int', mcpUrl: MCP_URL, agentGroupId: 'ag-1', noResourceIndicator, device: true },
+        server({ registrations: [], tokenRequests, deviceRequests }),
+      );
+      await vi.waitFor(async () => expect((await getMcpOAuthIntegration('example-int'))!.status).toBe('active'));
+
+      expect(deviceRequests.map((form) => form.get('resource'))).toEqual([expected]);
+      expect(tokenRequests.map((form) => [form.get('grant_type'), form.get('resource')])).toEqual([
+        ['urn:ietf:params:oauth:grant-type:device_code', expected],
+      ]);
+    },
+  );
 });
 
 describe('startLogin — overrides go through the same HTTPS gate (round-2 F4)', () => {

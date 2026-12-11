@@ -86,6 +86,21 @@ describe('buildAuthorizeUrl', () => {
     // Dropbox issues no refresh token without this.
     expect(url.searchParams.get('token_access_type')).toBe('offline');
   });
+
+  it.each([
+    'response_type',
+    'client_id',
+    'redirect_uri',
+    'state',
+    'code_challenge',
+    'code_challenge_method',
+    'scope',
+    'resource',
+  ])('refuses an extra parameter that would override %s', (key) => {
+    expect(() => buildAuthorizeUrl({ ...base, extraParams: { [key]: 'other' } })).toThrow(
+      new RegExp(`--authorize-param ${key} would override`),
+    );
+  });
 });
 
 describe('parseRedirectResponse', () => {
@@ -209,6 +224,32 @@ describe('token grants', () => {
     });
 
     expect(seen).toEqual(['error']);
+  });
+
+  it('keeps an echoed credential out of the error: only a recognized code, the status and fixed guidance', async () => {
+    const echo = async (_url: string, init?: RequestInit) =>
+      response({ error: 'invalid_grant', error_description: `rejected: ${String(init?.body)}` }, 400);
+    const unknownCode = async (_url: string, init?: RequestInit) =>
+      response({ error: `bad ${String(init?.body)}` }, 400);
+    const input = {
+      tokenEndpoint: 'https://t.test/token',
+      clientId: 'c',
+      clientSecret: 'secret-VALUE',
+      code: 'code-VALUE',
+      codeVerifier: 'verifier-VALUE',
+      redirectUri: 'http://127.0.0.1:8765/callback',
+    };
+
+    for (const fetchImpl of [echo, unknownCode]) {
+      const err = await exchangeAuthorizationCode(fetchImpl as never, input).catch((e: unknown) => e);
+      const visible = JSON.stringify({
+        ...(err as object),
+        message: (err as Error).message,
+        stack: (err as Error).stack,
+      });
+      for (const value of ['secret-VALUE', 'code-VALUE', 'verifier-VALUE']) expect(visible).not.toContain(value);
+      expect(err).toBeInstanceOf(OAuthTokenError);
+    }
   });
 
   it('treats a 5xx as retryable, not as a dead grant', async () => {

@@ -40,12 +40,18 @@ function parseExtraParams(raw: unknown): Record<string, string> | undefined {
   return out;
 }
 
+const CLIENT_SOURCE: Record<Awaited<ReturnType<typeof startLogin>>['registered'], string> = {
+  dynamic: 'registered dynamically',
+  reused: 'reused from a previous login',
+  'pre-registered': 'pre-registered (--client-id)',
+};
+
 registerResource({
   name: 'integration',
   plural: 'integrations',
   table: 'mcp_oauth_integrations',
   description:
-    'Remote MCP servers connected over standard MCP authorization (OAuth 2.0 authorization-code + PKCE + dynamic client registration). The host holds the refresh token and keeps the OneCLI bearer secret the container reads fresh; no API key is ever pasted. Rows carry endpoints, scopes, secret NAMES and status — never token material.',
+    'Remote MCP servers connected over standard MCP authorization (OAuth 2.0 authorization-code + PKCE, with a dynamically registered or a pre-registered public client). The host holds the refresh token and keeps the OneCLI bearer secret the container reads fresh; no API key is ever pasted. Rows carry endpoints, scopes, secret NAMES and status — never token material.',
   idColumn: 'name',
   columns: [
     { name: 'name', type: 'string', description: 'Operator-chosen handle; unique across the install.' },
@@ -89,7 +95,7 @@ registerResource({
       access: 'open',
       hostOnly: true,
       description:
-        'Start an OAuth login for a remote MCP server. Discovers the authorization server from the MCP URL, registers a client dynamically, and prints a URL to open in a browser. Nothing is granted until `ncl integrations complete`.\n\n' +
+        'Start an OAuth login for a remote MCP server. Discovers the authorization server from the MCP URL, registers a client dynamically (or uses the one --client-id names), and prints a URL to open in a browser. Nothing is granted until `ncl integrations complete`.\n\n' +
         'The host is headless, so open the printed URL on your own machine. The redirect lands on a loopback address nothing is listening on — your browser will show a connection error, and the address bar holds the code. Copy that whole URL into `ncl integrations complete --redirect-url`.',
       args: [
         {
@@ -132,6 +138,12 @@ registerResource({
           name: 'client_name',
           type: 'string',
           description: 'Client name sent to dynamic registration (default NanoClaw).',
+        },
+        {
+          name: 'client_id',
+          type: 'string',
+          description:
+            "A public OAuth client (PKCE, no secret) you created at the provider, for a server with no dynamic registration. Its redirect URL must be the login's redirect URI (default http://127.0.0.1:8765/callback).",
         },
         {
           name: 'authorize_param',
@@ -178,6 +190,7 @@ registerResource({
       examples: [
         'ncl integrations login --name dropbox-files --url https://mcp.dropbox.com/mcp --group ag-123 --authorize-param token_access_type=offline',
         'ncl integrations login --name amplitude-analytics --url https://mcp.amplitude.com/mcp --group ag-123 --secret Amplitude-MCP-Analytics',
+        "ncl integrations login --name zoom-meetings --url https://mcp.zoom.us/mcp/meeting/streamable --group ag-123 --client-id <public client id> --scopes 'meeting:read:search meeting:read:assets cloud_recording:read:list_user_recordings cloud_recording:read:content'",
       ],
       handler: async (args) => {
         const group = await getAgentGroup(String(args.group));
@@ -191,6 +204,7 @@ registerResource({
           secretName: args.secret === undefined ? undefined : String(args.secret),
           redirectUri: args.redirect_uri === undefined ? undefined : String(args.redirect_uri),
           clientName: args.client_name === undefined ? undefined : String(args.client_name),
+          clientId: args.client_id === undefined ? undefined : String(args.client_id),
           extraAuthorizeParams: parseExtraParams(args.authorize_param),
           noResourceIndicator: flag(args.no_resource),
           listen: flag(args.listen),
@@ -207,7 +221,7 @@ registerResource({
       formatHuman: (data) => {
         const d = data as Awaited<ReturnType<typeof startLogin>> & { next: string };
         const head = [
-          `Integration "${d.name}" — client ${d.registered === 'dynamic' ? 'registered dynamically' : 'reused from a previous login'}.`,
+          `Integration "${d.name}" — client ${CLIENT_SOURCE[d.registered]}.`,
           `Bearer secret: ${d.bearerSecretName}`,
           `Scopes:        ${d.scopes || '(none requested)'}`,
           '',

@@ -1,7 +1,7 @@
 # Remote MCP integrations (OAuth)
 
 Connecting a remote MCP server — Dropbox, Amplitude, anything that answers `401` with
-`WWW-Authenticate: Bearer resource_metadata="…"` — without creating a developer app or pasting an
+`WWW-Authenticate: Bearer resource_metadata="…"` — usually without creating a developer app, never pasting an
 API key. The host does what a first-party MCP client does: discovers the authorization server,
 registers itself dynamically, runs an authorization-code flow with PKCE, and then keeps the access
 token fresh on its own.
@@ -16,7 +16,7 @@ ncl integrations remove --name <n> [--delete-secret]
 
 ## In brief
 
-**Remote MCP servers use OAuth, not a pasted key**: `ncl integrations login|complete|list|remove` runs MCP authorization (discovery → dynamic client registration → PKCE authorization-code), writes the access token into the group's bearer secret, and a sweep duty keeps it fresh. `ncl integrations add-client` does the same for an API that issues tokens for a client id and secret (Looker), read once from named host env vars; `ncl secrets intake --client-credentials <name>` takes a rotated pair through the form, into the host store. The refresh token is host-side (`data/mcp-oauth/`, 0600) because OneCLI secret values are **write-only** — `PATCH /v1/secrets/{id}` exists, no read route does.
+**Remote MCP servers use OAuth, not a pasted key**: `ncl integrations login|complete|list|remove` runs MCP authorization (discovery → dynamic client registration, or a public client you created there named by `--client-id` where the server has no registration → PKCE authorization-code), writes the access token into the group's bearer secret, and a sweep duty keeps it fresh. `ncl integrations add-client` does the same for an API that issues tokens for a client id and secret (Looker), read once from named host env vars; `ncl secrets intake --client-credentials <name>` takes a rotated pair through the form, into the host store. The refresh token is host-side (`data/mcp-oauth/`, 0600) because OneCLI secret values are **write-only** — `PATCH /v1/secrets/{id}` exists, no read route does.
 
 ## What it fixes
 
@@ -114,6 +114,56 @@ discovered and stored separately, never derived from each other.
 resource advertises `mcp:read` and `mcp:write`; the AS also supports `offline_access`, which some
 servers require before they will issue a refresh token — add it with
 `--scopes 'mcp:read mcp:write offline_access'` if `complete` warns that none was issued.
+
+**A server with no dynamic registration** (no `registration_endpoint` in its metadata) needs a client you create
+in its developer console. `login --client-id <id>` uses it instead of registering, as a **public** client: PKCE,
+no secret, sent as `client_id` in the token-request body on the exchange and every refresh.
+
+- **Re-login.** Without the flag, a re-login reuses the stored client while the issuer and redirect URI are unchanged
+  and no refresh has recorded the server refusing it. Otherwise it falls back to dynamic registration where the
+  server offers it. Where it does not, it stops and says to remove the integration (`ncl integrations remove --name <n>`)
+  and log in again with `--client-id`, since `--client-id` signs in a new integration only.
+- **`--client-id` starts a new integration only.** If the name, or the same group and MCP URL, already has an
+  integration in any status, `login --client-id` refuses: remove it first (`ncl integrations remove --name <n>`).
+  A refresh token belongs to the client it was issued to, so a new client cannot take one over. A `--client-id --device`
+  login writes nothing until the server issues a device code, so a failed first attempt can be retried.
+
+- **Refusal.** A provider that only issues confidential clients is not supported. When the token endpoint answers
+  `invalid_client` or `unauthorized_client` to a pre-registered client, `complete`, a `--listen` or `--device`
+  login, and the refresher (in the row's `status_detail`) say the server may require a confidential client.
+
+Token-endpoint errors are shown as a recognized OAuth error code, the HTTP status and fixed guidance, never the
+provider's own `error_description`: a server can echo back the code, verifier or secret it was sent, and that text
+would otherwise land in `ncl integrations list` and the logs. `--authorize-param` refuses a key the login sets itself
+(`client_id`, `redirect_uri`, `state`, `scope`, `resource`, `response_type`, `code_challenge*`).
+
+**Zoom** (`https://mcp.zoom.us/mcp/meeting/streamable`; use this host, not `zoom.us`, whose URL fails the
+resource check) has no dynamic registration.
+
+> **Unverified:** Zoom documents secret-free PKCE clients for its OAuth in general
+> ([PKCE](https://developers.zoom.us/docs/integrations/PKCE/)), but its MCP setup page shows only confidential clients
+> ([MCP](https://developers.zoom.us/docs/mcp/servers/connect-to-zoom-mcp-servers/)). Nobody has yet signed in to the
+> Meetings MCP resource with a public client; the first login is the test. If `complete` reports that the server may
+> require a confidential client, that path is not built yet: stop and report it rather than reworking the Zoom app.
+> How Zoom treats the `resource` parameter is likewise untested; `--no-resource` is the fallback.
+
+One-time setup in the Zoom App Marketplace:
+
+1. **Develop → Build app → General app → Create.**
+2. **Basic Information → App Credentials:** toggle **Use Public Client OAuth** on and copy the **public client
+   ID**, not the regular client ID. Set the public client's redirect URL to `http://127.0.0.1:8765/callback`,
+   not the confidential client's OAuth Redirect URL. Zoom rejects `localhost` here.
+3. **Scopes:** add exactly the four read scopes below.
+
+```bash
+ncl integrations login --name zoom-meetings --url https://mcp.zoom.us/mcp/meeting/streamable \
+  --group <agent-group-id> --client-id <public client id> \
+  --scopes 'meeting:read:search meeting:read:assets cloud_recording:read:list_user_recordings cloud_recording:read:content'
+```
+
+`--scopes` is required in practice: without it the login asks for everything the resource advertises, which
+includes meeting write and delete. Zoom rotates the refresh token on every refresh and expires an unused one after
+90 days, at which point the row goes to `needs_login`.
 
 If `complete` reports **"the server issued no refresh token"**, fix it now rather than later: that
 bearer will expire and nothing can renew it.

@@ -69,6 +69,16 @@ export async function requestDeviceAuthorization(
   };
 }
 
+/** The local polling deadline passed: no request was refused, so there is no HTTP status to report. */
+class DeviceCodeExpiredError extends Error {
+  readonly code = 'expired_token';
+
+  constructor() {
+    super('expired_token: the device code expired before it was approved');
+    this.name = 'DeviceCodeExpiredError';
+  }
+}
+
 /** Injected so tests do not sleep for real. */
 export type Sleep = (ms: number) => Promise<void>;
 
@@ -100,7 +110,7 @@ export async function pollDeviceToken(
 
   for (;;) {
     if (now() >= deadline) {
-      throw new OAuthTokenError('expired_token', 400, 'the device code expired before it was approved');
+      throw new DeviceCodeExpiredError();
     }
     await sleep(intervalMs);
 
@@ -145,10 +155,6 @@ export async function pollDeviceToken(
       intervalMs += 5_000;
       continue;
     }
-    throw new OAuthTokenError(
-      code,
-      res.status,
-      typeof parsed.error_description === 'string' ? parsed.error_description : undefined,
-    );
+    throw new OAuthTokenError(typeof parsed.error === 'string' ? parsed.error : undefined, res.status);
   }
 }

@@ -27,17 +27,36 @@ export interface TokenResponse {
   tokenType: string;
 }
 
+/** RFC 6749 §5.2, RFC 8628 §3.5 and RFC 8707 §2 error codes, each with the guidance shown in its place. */
+const TOKEN_ERROR_GUIDANCE = new Map<string, string>([
+  ['invalid_request', 'the server rejected the request as malformed'],
+  ['invalid_client', 'the server did not accept the client'],
+  ['invalid_grant', 'the grant is invalid, expired or revoked; run `ncl integrations login` again'],
+  ['unauthorized_client', 'the client is not allowed to use this grant'],
+  ['unsupported_grant_type', 'the server does not support this grant'],
+  ['invalid_scope', 'the server refused the requested scopes'],
+  ['invalid_target', 'the server refused the resource indicator; re-run login with --no-resource'],
+  ['access_denied', 'the authorization was denied'],
+  ['expired_token', 'the device code expired before it was approved'],
+  ['authorization_pending', 'the authorization is still pending'],
+  ['slow_down', 'the server asked to poll more slowly'],
+]);
+
 /**
- * A token-endpoint error (RFC 6749 §5.2) with its `error` code preserved: the
- * refresher keys on `invalid_grant` to tell a dead refresh token from a transient failure.
+ * A token-endpoint error, reduced to a recognized code, the HTTP status and fixed guidance. The provider's own
+ * `error_description`, and any `error` outside the known set, is never kept: a server can echo the code, verifier or
+ * secret it was sent, and this message reaches the integration row, CLI output and logs.
  */
 export class OAuthTokenError extends Error {
+  readonly code: string;
+
   constructor(
-    readonly code: string,
+    providerCode: string | undefined,
     readonly status: number,
-    description?: string,
   ) {
-    super(description ? `${code}: ${description}` : code);
+    const code = providerCode !== undefined && TOKEN_ERROR_GUIDANCE.has(providerCode) ? providerCode : `http_${status}`;
+    super(`${code} (HTTP ${status}): ${TOKEN_ERROR_GUIDANCE.get(code) ?? 'the token endpoint returned an error'}`);
+    this.code = code;
     this.name = 'OAuthTokenError';
   }
 }
@@ -110,6 +129,28 @@ export interface AuthorizeUrlInput {
   extraParams?: Record<string, string>;
 }
 
+/** Set by the flow itself; an extra parameter of the same name would desynchronise the authorize request from the exchange. */
+const RESERVED_AUTHORIZE_PARAMS = new Set([
+  'response_type',
+  'client_id',
+  'redirect_uri',
+  'state',
+  'code_challenge',
+  'code_challenge_method',
+  'scope',
+  'resource',
+]);
+
+export function assertAuthorizeExtraParams(extraParams: Record<string, string> | undefined): void {
+  for (const key of Object.keys(extraParams ?? {})) {
+    if (RESERVED_AUTHORIZE_PARAMS.has(key)) {
+      throw new Error(
+        `--authorize-param ${key} would override a parameter this login sets itself (use --client-id, --scopes, --redirect-uri or --no-resource instead).`,
+      );
+    }
+  }
+}
+
 export function buildAuthorizeUrl(input: AuthorizeUrlInput): string {
   const url = new URL(input.authorizationEndpoint);
   const params = url.searchParams;
@@ -121,6 +162,7 @@ export function buildAuthorizeUrl(input: AuthorizeUrlInput): string {
   params.set('code_challenge_method', 'S256');
   if (input.scopes) params.set('scope', input.scopes);
   if (input.resource) params.set('resource', input.resource);
+  assertAuthorizeExtraParams(input.extraParams);
   for (const [k, v] of Object.entries(input.extraParams ?? {})) params.set(k, v);
   return url.toString();
 }
@@ -173,9 +215,7 @@ async function postToken(fetchImpl: FetchLike, tokenEndpoint: string, form: URLS
     // echoed: a token endpoint's error body can contain the credential sent to it.
   }
   if (!res.ok) {
-    const code = typeof parsed.error === 'string' ? parsed.error : `http_${res.status}`;
-    const description = typeof parsed.error_description === 'string' ? parsed.error_description : undefined;
-    throw new OAuthTokenError(code, res.status, description);
+    throw new OAuthTokenError(typeof parsed.error === 'string' ? parsed.error : undefined, res.status);
   }
   if (typeof parsed.access_token !== 'string' || !parsed.access_token) {
     throw new Error(`Token endpoint ${tokenEndpoint} returned no access_token`);

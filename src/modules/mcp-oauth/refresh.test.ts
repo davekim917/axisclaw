@@ -416,10 +416,23 @@ describe('refreshExpiringMcpOAuthIntegrations', () => {
 });
 
 describe('OAuthTokenError', () => {
-  it('renders code and description together', () => {
-    expect(new OAuthTokenError('invalid_grant', 400, 'expired').message).toBe('invalid_grant: expired');
-    expect(new OAuthTokenError('invalid_grant', 400).message).toBe('invalid_grant');
-  });
+  it.each([
+    [
+      'invalid_grant',
+      400,
+      'invalid_grant',
+      'invalid_grant (HTTP 400): the grant is invalid, expired or revoked; run `ncl integrations login` again',
+    ],
+    ['code=abc&verifier=xyz', 400, 'http_400', 'http_400 (HTTP 400): the token endpoint returned an error'],
+    [undefined, 503, 'http_503', 'http_503 (HTTP 503): the token endpoint returned an error'],
+  ])(
+    'reduces provider error %s to a recognized code, the status and fixed guidance',
+    (provider, status, code, message) => {
+      const err = new OAuthTokenError(provider, status);
+      expect(err.code).toBe(code);
+      expect(err.message).toBe(message);
+    },
+  );
 });
 
 // ─────────────────────────────────────────────────────────────────────────────
