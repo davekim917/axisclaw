@@ -48,7 +48,6 @@ import {
   readManifest,
   REGENERATE_HINT,
   sealManifest,
-  shellQuote,
   totalDiffLines,
   validateManifestShape,
   writeManifest,
@@ -57,6 +56,7 @@ import {
   type TreeReader,
   type UpstreamRatchetManifest,
 } from '../src/upstream-ratchet.js';
+import { shellQuote } from '../src/shell-quote.js';
 import { walkArgs } from './lib/cli-args.js';
 
 const SCRIPT_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');

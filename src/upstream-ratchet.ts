@@ -18,6 +18,8 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
+import { shellQuote } from './shell-quote.js';
+
 /** Defined here, not in core: core imports this module, never the reverse (an ESM cycle is a runtime trap). */
 export type GitMode = '100644' | '100755' | '120000';
 
@@ -234,15 +236,6 @@ function lstat(abs: string): fs.Stats | null {
     void error; // ENOENT is the answer, not an error.
     return null;
   }
-}
-
-/**
- * One argument, single-quoted for a POSIX shell: hints are pasted verbatim and a path may hold spaces, quotes,
- * newlines or a leading dash.
- */
-export function shellQuote(value: string): string {
-  if (value !== '' && /^[A-Za-z0-9_./@:+-]+$/.test(value) && !value.startsWith('-')) return value;
-  return `'${value.split("'").join(`'\\''`)}'`;
 }
 
 export function acceptFlag(relPath: string): string {

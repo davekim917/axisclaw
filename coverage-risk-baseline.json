@@ -259,6 +259,7 @@
     "src/modules/approved-run/token-guard.ts": 100,
     "src/modules/bash-gate/index.ts": 55.45,
     "src/modules/browser-takeover/bridge.ts": 18.75,
+    "src/modules/browser-takeover/indexed-db.ts": 98.36,
     "src/modules/browser-takeover/proxy.ts": 91.93,
     "src/modules/browser-takeover/service.ts": 97.74,
     "src/modules/browser-takeover/sso-hosts.ts": 100,

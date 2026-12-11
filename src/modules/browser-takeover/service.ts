@@ -11,8 +11,11 @@ import { CONTAINER_RUNTIME_BIN } from '../../container-runtime.js';
 import { getAgentGroup } from '../../db/agent-groups.js';
 import { plainNote } from '../../channels/neutralize-mentions.js';
 import { replaceUntrustedFile } from '../../fs-safety.js';
+import { log } from '../../log.js';
 import { notifyOperators } from '../../operator-alert.js';
 import { DASHBOARD_CONTAINER_PORT } from './bridge.js';
+import { firebaseExportScript, parseFirebaseExport, withFirebaseAuth } from './indexed-db.js';
+import type { FirebaseAuthExport, OriginEntry } from './indexed-db.js';
 import { browserSsoHosts, refuseListedProvider } from './sso-hosts.js';
 import { browserStateMount, PRIVATE_BROWSER_STATE_CONTAINER_PATH, privateBrowserStateMount } from './state-dir.js';
 
@@ -23,6 +26,11 @@ export const BINDING_TTL_MS = 2 * 60 * 60_000;
 const SIDECAR_LIFETIME_S = Math.ceil((LINK_TTL_MS + BINDING_TTL_MS) / 1000);
 const DOCKER_TIMEOUT_MS = 60_000;
 const STATE_EXPORT_MAX_BYTES = 32 * 1024 * 1024;
+const IDB_EXPORT_TIMEOUT_MS = 10_000;
+// Caps the optional IndexedDB read against the 30s the in-container `ncl` client waits. Saving cookies is not capped,
+// so a slow finish can still reply after that; `ncl check-request` then reads the reply.
+const FINISH_BUDGET_MS = 25_000;
+const MIN_EXPORT_MS = 1_000;
 const MAX_REASON_CHARS = 200;
 const SITE_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
 // `new URL` keeps backticks, asterisks and quotes in a hostname, and this one is printed to the owner as their check.
@@ -62,12 +70,14 @@ async function removeSidecar(sessionId: string, containerName: string): Promise<
     for (const [key, l] of links) if (l.sessionId === sessionId) links.delete(key);
   }
   for (const [key, b] of bindings) if (b.containerName === containerName) bindings.delete(key);
-  await docker('rm', '-f', containerName).catch(() => {});
+  await docker('rm', '-f', containerName).catch(() => {
+    log.warn('browser takeover: removing a sidecar failed; it exits when its lifetime ends', { containerName });
+  });
 }
 
 interface StorageState {
   cookies?: Array<{ domain?: string }>;
-  origins?: Array<{ origin?: string }>;
+  origins?: OriginEntry[];
 }
 
 /**
@@ -75,8 +85,19 @@ interface StorageState {
  * approved in `extraHosts`. Everything else the sign-in left behind, above all an identity provider's session nobody
  * approved, would hand the agent every app behind that SSO.
  */
-function stateForTarget(raw: string, target: URL, extraHosts: readonly string[]): StorageState {
-  const state = JSON.parse(raw) as StorageState;
+function sameOrigin(origin: string | undefined, expected: string): boolean {
+  try {
+    return new URL(origin ?? '').origin === expected;
+  } catch {
+    return false;
+  }
+}
+
+function withoutIndexedDb({ indexedDB: _dropped, ...entry }: OriginEntry): OriginEntry {
+  return entry;
+}
+
+function stateForTarget(state: StorageState, target: URL, extraHosts: readonly string[]): StorageState {
   const hosts = [target.hostname, ...extraHosts];
   const origins = new Set([target.origin, ...extraHosts.map((host) => `https://${host}`)]);
   // A server-set Domain cookie exports with a leading dot. A bare domain is matched as host-only, which can only drop a
@@ -94,7 +115,9 @@ function stateForTarget(raw: string, target: URL, extraHosts: readonly string[])
   };
   return {
     cookies: (state.cookies ?? []).filter((c) => sentTo(c.domain)),
-    origins: (state.origins ?? []).filter((o) => keptOrigin(o.origin)),
+    origins: (state.origins ?? [])
+      .filter((o) => keptOrigin(o.origin))
+      .map((o) => (sameOrigin(o.origin, target.origin) ? o : withoutIndexedDb(o))),
   };
 }
 
@@ -261,18 +284,66 @@ export async function startBrowserTakeover(input: TakeoverRequest): Promise<{ ex
   return { expiresAt: new Date(now + LINK_TTL_MS).toISOString() };
 }
 
-export async function finishBrowserTakeover(sessionId: string): Promise<{ path: string; privateToAgent?: true }> {
+type FirebaseAuthOutcome = { carried: true } | { skipped: string };
+
+async function exportFirebaseAuth(containerName: string, target: URL, deadline: number): Promise<FirebaseAuthExport> {
+  const budget = Math.min(IDB_EXPORT_TIMEOUT_MS, deadline - Date.now());
+  if (budget < MIN_EXPORT_MS)
+    return { skipped: 'saving the cookies left no time to read it before the request deadline' };
+  try {
+    const { stdout } = await execFileAsync(
+      CONTAINER_RUNTIME_BIN,
+      ['exec', containerName, 'agent-browser', '--json', 'eval', firebaseExportScript(target)],
+      { timeout: budget, maxBuffer: STATE_EXPORT_MAX_BYTES },
+    );
+    return parseFirebaseExport(stdout, target);
+  } catch {
+    // The error text can quote what the page returned, which is a live login.
+    return { skipped: 'reading it in the sign-in browser failed or timed out' };
+  }
+}
+
+async function collectSidecarState(
+  containerName: string,
+  target: URL,
+  extraHosts: readonly string[],
+  deadline: number,
+): Promise<{ state: StorageState; firebaseAuth?: FirebaseAuthOutcome }> {
+  await docker('exec', containerName, 'agent-browser', 'state', 'save', SIDECAR_STATE_PATH);
+  const { stdout } = await docker('exec', containerName, 'cat', SIDECAR_STATE_PATH);
+  const saved = JSON.parse(stdout) as StorageState;
+  const idb = await exportFirebaseAuth(containerName, target, deadline);
+  if ('absent' in idb) return { state: stateForTarget(saved, target, extraHosts) };
+  if ('skipped' in idb) return { state: stateForTarget(saved, target, extraHosts), firebaseAuth: idb };
+  const origins = withFirebaseAuth(saved.origins ?? [], target, idb.database);
+  return { state: stateForTarget({ ...saved, origins }, target, extraHosts), firebaseAuth: { carried: true } };
+}
+
+export interface FinishedTakeover {
+  path: string;
+  url: string;
+  privateToAgent?: true;
+  firebaseAuth?: FirebaseAuthOutcome;
+}
+
+export async function finishBrowserTakeover(sessionId: string): Promise<FinishedTakeover> {
   prune(Date.now());
   const sidecar = sidecars.get(sessionId);
   if (!sidecar)
     throw new Error('No takeover is open for this session (none started, it expired, or the host restarted).');
+  const deadline = Date.now() + FINISH_BUDGET_MS;
   try {
-    await docker('exec', sidecar.containerName, 'agent-browser', 'state', 'save', SIDECAR_STATE_PATH);
-    const { stdout } = await docker('exec', sidecar.containerName, 'cat', SIDECAR_STATE_PATH);
-    const state = stateForTarget(stdout, sidecar.target, sidecar.extraHosts);
+    const { state, firebaseAuth } = await collectSidecarState(
+      sidecar.containerName,
+      sidecar.target,
+      sidecar.extraHosts,
+      deadline,
+    );
     if (state.cookies?.length === 0 && state.origins?.length === 0) {
+      const firebase =
+        firebaseAuth && 'skipped' in firebaseAuth ? ` Its Firebase sign-in was not read: ${firebaseAuth.skipped}.` : '';
       throw new Error(
-        `The sign-in left no session for ${sidecar.target.host}; start a new takeover with the app's own URL.`,
+        `The sign-in left no session for ${sidecar.target.host}; start a new takeover with the app's own URL.${firebase}`,
       );
     }
     const widened = sidecar.extraHosts.length > 0;
@@ -285,10 +356,15 @@ export async function finishBrowserTakeover(sessionId: string): Promise<{ path: 
       );
     }
     replaceUntrustedFile(mount.hostPath, `${sidecar.site}.json`, JSON.stringify(state), 0o600);
-    const path = `${mount.containerPath}/${sidecar.site}.json`;
-    return widened ? { path, privateToAgent: true } : { path };
+    return {
+      path: `${mount.containerPath}/${sidecar.site}.json`,
+      url: sidecar.target.href,
+      ...(widened ? { privateToAgent: true as const } : {}),
+      ...(firebaseAuth ? { firebaseAuth } : {}),
+    };
   } finally {
-    await removeSidecar(sessionId, sidecar.containerName);
+    // Not awaited: the reply has to reach the agent before its client's deadline, and removal reports nothing.
+    void removeSidecar(sessionId, sidecar.containerName);
   }
 }
 

@@ -19,10 +19,45 @@ password never enters the agent's container, chat, or the host.
 4. The owner replies in the agent's conversation. The agent runs `ncl browser finish`: the host saves the sidecar's
    session (`agent-browser state save`), keeping only cookies the browser would send to the `--url` host and that
    origin's storage, to `data/browser-state/<workgroup>/<site>.json`
-   (0600) and removes the sidecar. The agent `state load`s `/workspace/browser-state/<site>.json`.
+   (0600) and removes the sidecar. It also carries the app's Firebase sign-in (below). The agent runs the restore
+   command finish prints, `node /app/skills/agent-browser/scripts/state-restore.mjs <file> '<url>'`, rather than a bare
+   `state load`.
 
 A new takeover from the same session replaces the open one. Links, bindings and sidecars are tracked in host memory: a
 host restart ends them (the sidecar still exits on its own).
+
+## Firebase sign-in (IndexedDB)
+
+Firebase Auth keeps its signed-in user in IndexedDB (database `firebaseLocalStorageDb`), which `agent-browser state
+save/load` does not carry (through 0.45.0), so without this such an app comes back signed out.
+
+- **What is carried:** that one database, and only for the `--url` origin. At finish the host reads it from the sidecar
+  page with `agent-browser eval`. The page script checks `location.origin` before it touches IndexedDB, and the host
+  checks it again, with the URL the daemon reports. No other database is read: one can hold app data that would reach
+  workgroup siblings. The host accepts only Firebase Auth's own layout (store `firebaseLocalStorage`, key `fbase_key`)
+  with a signed-in user record (`firebase:authUser:…`). An approved identity-provider host's IndexedDB is not carried.
+- **Where it goes:** into that origin's entry in the state file, in Playwright's storageState shape
+  (`origins[].indexedDB`), creating the entry when the app left no Web Storage. The origin filter keeps or drops it with
+  the rest of that origin's storage, so the file now also holds that record: the Firebase refresh token is a credential
+  like the cookies beside it.
+- **Never blocks the rest.** If the page is elsewhere, a value is not plain JSON, the database is over 64 KiB, a user record holds no user id, or the read
+  fails or runs past its time, finish saves cookies and Web Storage as before and says what was skipped and why. The
+  read gets at most 10 seconds, less whatever the cookie save already used of a 25-second budget. The cookie save
+  itself is not capped that way, so a slow finish can answer after the agent's `ncl` stops waiting (30 seconds);
+  `ncl check-request` then reads the answer. A Firebase database with no user record is left out silently, as is
+  an app without one. Error text is never shown, since it can quote the record. Only the target's own origin entry
+  carries IndexedDB in the saved file; an approved identity provider's never does.
+- **Restore** (`container/skills/agent-browser/scripts/state-restore.mjs`): `state load`, open the URL, wait until the
+  page has opened its own Firebase database, then write the records into it at the same version and key path. It never
+  creates, upgrades or deletes a database; a write that throws part-way is aborted, and one that times out is read back
+  rather than assumed, and counts only if it serialises to the same JSON as the saved record, keys sorted. Firebase can overwrite a record written while it starts up with its signed-out state, so the
+  script reads it back after a pause, writes once more if it is gone, then reopens the URL from a blank page, so the app loads afresh even when only a fragment
+  would differ (not a reload: a signed-out app has usually redirected to its sign-in page). Exit 0 only if the app lands on exactly the URL opened (origin, path
+  and hash; the query aside) with the same user's record (same uid and tenant). Exit 3, unverified, naming the landing
+  origin and path (never its query or fragment, which can hold a code or token), if the record held but the app landed
+  anywhere else, which may be its sign-in route. Exit 1 with a fixed reason otherwise, never browser text. It never prints a query string,
+  loads from a private copy of the file so a takeover finished meanwhile cannot mix in, and says when `state load`
+  skipped an origin's Web Storage.
 
 ## An app whose session lives on an identity provider
 

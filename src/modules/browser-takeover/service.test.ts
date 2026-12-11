@@ -27,6 +27,11 @@ const h = vi.hoisted(() => ({
     ],
   }),
   agentMounts: '',
+  evalStdout: '',
+  evalError: null as Error | null,
+  saveTakesMs: 0,
+  evalTakesMs: 0,
+  rmOutcome: null as Promise<void> | null,
   holdDm: null as Promise<void> | null,
   reached: true,
   dms: [] as string[],
@@ -50,7 +55,12 @@ vi.mock('../../config.js', async (orig) => ({
 }));
 vi.mock('child_process', async (orig) => ({
   ...(await orig<typeof import('child_process')>()),
-  execFile: (_bin: string, args: string[], _opts: unknown, cb: (e: null, r: { stdout: string }) => void) => {
+  execFile: (
+    _bin: string,
+    args: string[],
+    opts: { timeout?: number },
+    cb: (e: Error | null, r?: { stdout: string }) => void,
+  ) => {
     h.docker.push(args);
     const has = (...words: string[]) => words.every((w) => args.includes(w));
     let stdout = '';
@@ -58,6 +68,19 @@ vi.mock('child_process', async (orig) => ({
     else if (has('chromium', '--version')) stdout = h.chromiumVersion;
     else if (has('dashboard', 'start')) stdout = h.dashboardStdout;
     else if (args[0] === 'exec' && args.includes('cat')) stdout = h.stateJson;
+    else if (has('state', 'save') && h.saveTakesMs) vi.setSystemTime(Date.now() + h.saveTakesMs);
+    else if (args[0] === 'exec' && args.includes('eval')) {
+      if (h.evalError) return cb(h.evalError);
+      if (h.evalTakesMs > (opts.timeout ?? Number.POSITIVE_INFINITY)) return cb(new Error('Command timed out'));
+      stdout = h.evalStdout;
+    } else if (args[0] === 'rm' && h.rmOutcome) {
+      const outcome = h.rmOutcome;
+      void outcome.then(
+        () => cb(null, { stdout: '' }),
+        (err: Error) => cb(err),
+      );
+      return;
+    }
     cb(null, { stdout });
   },
 }));
@@ -85,6 +108,7 @@ import {
   resolveTakeoverBinding,
   startBrowserTakeover,
 } from './service.js';
+import { log } from '../../log.js';
 import { scrubSecrets } from '../../secret-scrubber.js';
 
 const REQUEST = {
@@ -93,6 +117,11 @@ const REQUEST = {
   url: 'https://app.example.com/login',
   site: 'example',
 };
+
+/** What `agent-browser --json eval` prints: the daemon's page URL beside the page's own answer. */
+function pageReply(result: unknown, pageUrl = 'https://app.example.com/dashboard'): string {
+  return JSON.stringify({ success: true, data: { origin: pageUrl, result }, error: null });
+}
 
 function linkFromLastDm(): string {
   const match = /https:\/\/browser\.example\.test\/t\/([A-Za-z0-9_-]+)/.exec(h.dms.at(-1) ?? '');
@@ -111,6 +140,11 @@ beforeEach(() => {
   h.dashboardStdout = 'https://browser.example.test/#dashboard-access-token=dash-token-1\n';
   h.chromiumVersion = 'Chromium 155.0.8059.79 built on Debian GNU/Linux 12 (bookworm)\n';
   h.agentMounts = '';
+  h.evalStdout = pageReply({ origin: 'https://app.example.com', status: 'absent' });
+  h.evalError = null;
+  h.saveTakesMs = 0;
+  h.evalTakesMs = 0;
+  h.rmOutcome = null;
   h.reached = true;
   h.holdDm = null;
   h.dms = [];
@@ -246,6 +280,7 @@ describe('finishBrowserTakeover', () => {
 
     await expect(finishBrowserTakeover(REQUEST.sessionId)).resolves.toEqual({
       path: '/workspace/browser-state/example.json',
+      url: 'https://app.example.com/login',
     });
     const file = path.join(h.dataDir, 'browser-state', 'example-wg', 'example.json');
     expect(JSON.parse(fs.readFileSync(file, 'utf8'))).toEqual({
@@ -259,6 +294,39 @@ describe('finishBrowserTakeover', () => {
     expect(removed()).toEqual([name]);
     expect(resolveTakeoverBinding(spent!.bindingId)).toBeNull();
     await expect(finishBrowserTakeover(REQUEST.sessionId)).rejects.toThrow(/No takeover is open/);
+  });
+
+  it('answers before the sidecar removal finishes, and the takeover is already closed', async () => {
+    let finishRemoval!: () => void;
+    h.rmOutcome = new Promise<void>((resolve) => {
+      finishRemoval = resolve;
+    });
+    await startBrowserTakeover(REQUEST);
+    const spent = consumeTakeoverLink(linkFromLastDm());
+
+    await expect(finishBrowserTakeover(REQUEST.sessionId)).resolves.toMatchObject({
+      path: '/workspace/browser-state/example.json',
+    });
+    expect(resolveTakeoverBinding(spent!.bindingId)).toBeNull();
+    await expect(finishBrowserTakeover(REQUEST.sessionId)).rejects.toThrow(/No takeover is open/);
+    finishRemoval();
+  });
+
+  it('logs a sidecar removal that fails, naming only the container, and still answers', async () => {
+    const warn = vi.spyOn(log, 'warn').mockImplementation(() => {});
+    h.rmOutcome = Promise.reject(new Error('docker: daemon gone, token=secret'));
+    h.rmOutcome.catch(() => {});
+    await startBrowserTakeover(REQUEST);
+    const name = sidecarName(sidecarRuns()[0]);
+
+    await expect(finishBrowserTakeover(REQUEST.sessionId)).resolves.toMatchObject({
+      path: '/workspace/browser-state/example.json',
+    });
+    await vi.waitFor(() => expect(warn).toHaveBeenCalled());
+    expect(warn.mock.calls).toEqual([
+      ['browser takeover: removing a sidecar failed; it exits when its lifetime ends', { containerName: name }],
+    ]);
+    warn.mockRestore();
   });
 
   it('refuses to file a sign-in that left nothing for the target host', async () => {
@@ -328,6 +396,7 @@ describe('a site an owner widened with browserSso', () => {
 
     await expect(finishBrowserTakeover(REQUEST.sessionId)).resolves.toEqual({
       path: '/workspace/browser-state-private/example.json',
+      url: 'https://app.example.com/login',
       privateToAgent: true,
     });
 
@@ -344,6 +413,22 @@ describe('a site an owner widened with browserSso', () => {
     });
     expect(fs.statSync(privateFile()).mode & 0o777).toBe(0o600);
     expect(fs.existsSync(sharedFile())).toBe(false);
+  });
+
+  it("hands over no IndexedDB from a listed provider's origin, only the app's own", async () => {
+    h.stateJson = JSON.stringify({
+      cookies: [{ name: 'idp', value: 'i', domain: 'login.idp.example' }],
+      origins: [
+        { origin: 'https://login.idp.example', localStorage: [], indexedDB: [{ name: 'firebaseLocalStorageDb' }] },
+      ],
+    });
+    configure({ example: ['login.idp.example'] });
+    await startBrowserTakeover(REQUEST);
+
+    await finishBrowserTakeover(REQUEST.sessionId);
+    expect(JSON.parse(fs.readFileSync(privateFile(), 'utf8')).origins).toEqual([
+      { origin: 'https://login.idp.example', localStorage: [] },
+    ]);
   });
 
   it('files the provider session even when the app itself left nothing, as a token held only in memory does', async () => {
@@ -369,6 +454,7 @@ describe('a site an owner widened with browserSso', () => {
     );
     await expect(finishBrowserTakeover(REQUEST.sessionId)).resolves.toEqual({
       path: '/workspace/browser-state/example.json',
+      url: 'https://app.example.com/login',
     });
     expect(fs.readFileSync(sharedFile(), 'utf8')).toBe(
       '{"cookies":[{"name":"app","value":"a","domain":"app.example.com"},' +
@@ -593,6 +679,262 @@ describe('a site an owner widened with browserSso', () => {
 
     expect(sidecarStarted()).toBe(false);
     expect(h.dms).toEqual([]);
+  });
+});
+
+describe('carrying the Firebase sign-in (IndexedDB)', () => {
+  const FIREBASE_DB = {
+    name: 'firebaseLocalStorageDb',
+    version: 1,
+    stores: [
+      {
+        name: 'firebaseLocalStorage',
+        autoIncrement: false,
+        keyPath: 'fbase_key',
+        records: [{ value: { fbase_key: 'firebase:authUser:k:[DEFAULT]', value: { uid: 'u1', refreshToken: 'r1' } } }],
+        indexes: [],
+      },
+    ],
+  };
+  const COOKIES_AND_STORAGE = {
+    cookies: [
+      { name: 'app', value: 'a', domain: 'app.example.com' },
+      { name: 'parent', value: 'p', domain: '.example.com' },
+    ],
+    origins: [{ origin: 'https://app.example.com', localStorage: [{ name: 'token', value: 't' }] }],
+  };
+  const savedFile = () => path.join(h.dataDir, 'browser-state', 'example-wg', 'example.json');
+  const saved = () => JSON.parse(fs.readFileSync(savedFile(), 'utf8'));
+  const ok = (database: unknown = FIREBASE_DB) =>
+    pageReply({ origin: 'https://app.example.com', status: 'ok', database });
+  let original: string;
+  beforeEach(() => {
+    original = h.stateJson;
+  });
+  afterEach(() => {
+    h.stateJson = original;
+  });
+
+  it("files the database inside the target origin's entry, beside its Web Storage", async () => {
+    h.evalStdout = ok();
+    await startBrowserTakeover(REQUEST);
+
+    await expect(finishBrowserTakeover(REQUEST.sessionId)).resolves.toMatchObject({ firebaseAuth: { carried: true } });
+    expect(saved()).toEqual({
+      cookies: COOKIES_AND_STORAGE.cookies,
+      origins: [
+        { origin: 'https://app.example.com', localStorage: [{ name: 'token', value: 't' }], indexedDB: [FIREBASE_DB] },
+      ],
+    });
+  });
+
+  it('creates the target origin entry for a sign-in held only in IndexedDB, rather than refusing it as empty', async () => {
+    h.stateJson = JSON.stringify({ cookies: [], origins: [] });
+    h.evalStdout = ok();
+    await startBrowserTakeover(REQUEST);
+
+    await finishBrowserTakeover(REQUEST.sessionId);
+    expect(saved()).toEqual({
+      cookies: [],
+      origins: [{ origin: 'https://app.example.com', localStorage: [], indexedDB: [FIREBASE_DB] }],
+    });
+  });
+
+  it("drops another origin's IndexedDB with the rest of that origin's storage", async () => {
+    h.stateJson = JSON.stringify({
+      cookies: [],
+      origins: [
+        { origin: 'https://login.idp.example', localStorage: [], indexedDB: [{ ...FIREBASE_DB, version: 7 }] },
+        { origin: 'https://app.example.com:8443', localStorage: [], indexedDB: [{ ...FIREBASE_DB, version: 8 }] },
+      ],
+    });
+    h.evalStdout = ok();
+    await startBrowserTakeover(REQUEST);
+
+    await finishBrowserTakeover(REQUEST.sessionId);
+    expect(saved().origins).toEqual([
+      { origin: 'https://app.example.com', localStorage: [], indexedDB: [FIREBASE_DB] },
+    ]);
+  });
+
+  it('carries nothing when the page itself refused to read, being elsewhere', async () => {
+    h.evalStdout = pageReply(
+      { origin: 'https://login.idp.example', status: 'elsewhere' },
+      'https://login.idp.example/',
+    );
+    await startBrowserTakeover(REQUEST);
+
+    await expect(finishBrowserTakeover(REQUEST.sessionId)).resolves.toMatchObject({
+      firebaseAuth: { skipped: 'the sign-in browser was not on https://app.example.com at finish' },
+    });
+    expect(saved()).toEqual(COOKIES_AND_STORAGE);
+  });
+
+  it.each([
+    ['the daemon reports the page on the identity provider', 'https://login.idp.example/', 'https://app.example.com'],
+    ['the page reports another origin', 'https://app.example.com/', 'https://login.idp.example'],
+    ['the page is on another port', 'https://app.example.com:8443/', 'https://app.example.com:8443'],
+    ['the page is on plain http', 'http://app.example.com/', 'http://app.example.com'],
+  ])('carries nothing when %s, and still saves cookies and Web Storage', async (_label, pageUrl, pageOrigin) => {
+    h.evalStdout = pageReply({ origin: pageOrigin, status: 'ok', database: FIREBASE_DB }, pageUrl);
+    await startBrowserTakeover(REQUEST);
+
+    await expect(finishBrowserTakeover(REQUEST.sessionId)).resolves.toMatchObject({
+      firebaseAuth: { skipped: 'the sign-in browser was not on https://app.example.com at finish' },
+    });
+    expect(saved()).toEqual(COOKIES_AND_STORAGE);
+  });
+
+  it.each<[string, () => string, string]>([
+    [
+      'a value JSON cannot carry',
+      () => pageReply({ origin: 'https://app.example.com', status: 'notJson' }),
+      'a record holds a value JSON cannot carry',
+    ],
+    [
+      'a database the page found too large',
+      () => pageReply({ origin: 'https://app.example.com', status: 'tooLarge' }),
+      'it is larger than 64 KiB',
+    ],
+    [
+      'a database the page under-reported',
+      () =>
+        ok({
+          ...FIREBASE_DB,
+          stores: [
+            {
+              ...FIREBASE_DB.stores[0],
+              records: [{ value: { fbase_key: 'firebase:authUser:k', value: 'x'.repeat(64 * 1024) } }],
+            },
+          ],
+        }),
+      'it is larger than 64 KiB',
+    ],
+    [
+      'a read the page timed out',
+      () => pageReply({ origin: 'https://app.example.com', status: 'timeout' }),
+      'reading it took longer than 5 seconds',
+    ],
+    [
+      'a database not laid out like Firebase Auth',
+      () => pageReply({ origin: 'https://app.example.com', status: 'schema' }),
+      "its layout is not Firebase Auth's",
+    ],
+    [
+      'a user record holding no user id',
+      () =>
+        ok({
+          ...FIREBASE_DB,
+          stores: [
+            {
+              ...FIREBASE_DB.stores[0],
+              records: [{ value: { fbase_key: 'firebase:authUser:k:[DEFAULT]', value: null } }],
+            },
+          ],
+        }),
+      'its signed-in user record holds no user id',
+    ],
+    [
+      'another store',
+      () => ok({ ...FIREBASE_DB, stores: [{ ...FIREBASE_DB.stores[0], name: 'appData' }] }),
+      'the sign-in browser answered in an unexpected form',
+    ],
+    [
+      'a record without its key',
+      () => ok({ ...FIREBASE_DB, stores: [{ ...FIREBASE_DB.stores[0], records: [{ value: { uid: 'u1' } }] }] }),
+      'the sign-in browser answered in an unexpected form',
+    ],
+    [
+      'another database',
+      () => ok({ ...FIREBASE_DB, name: 'appData' }),
+      'the sign-in browser answered in an unexpected form',
+    ],
+    [
+      'a store missing its key path',
+      () => ok({ ...FIREBASE_DB, stores: [{ ...FIREBASE_DB.stores[0], keyPath: undefined }] }),
+      'the sign-in browser answered in an unexpected form',
+    ],
+    [
+      'an unknown status',
+      () => pageReply({ origin: 'https://app.example.com', status: 'surprise' }),
+      'the sign-in browser answered in an unexpected form',
+    ],
+    ['output that is not JSON', () => 'Evaluation error', 'the sign-in browser answered in an unexpected form'],
+    [
+      'a failed eval',
+      () => JSON.stringify({ success: false, data: null, error: 'boom' }),
+      'the sign-in browser answered in an unexpected form',
+    ],
+  ])('skips %s with its reason and still saves cookies and Web Storage', async (_label, reply, reason) => {
+    h.evalStdout = reply();
+    await startBrowserTakeover(REQUEST);
+    const name = sidecarName(sidecarRuns()[0]);
+
+    await expect(finishBrowserTakeover(REQUEST.sessionId)).resolves.toMatchObject({
+      firebaseAuth: { skipped: reason },
+    });
+    expect(saved()).toEqual(COOKIES_AND_STORAGE);
+    expect(removed()).toEqual([name]);
+  });
+
+  it.each([['no user record', [{ value: { fbase_key: '__sak', value: '1' } }]]])(
+    'carries nothing, and says nothing, for a Firebase database with %s',
+    async (_label, records) => {
+      h.evalStdout = ok({ ...FIREBASE_DB, stores: [{ ...FIREBASE_DB.stores[0], records }] });
+      await startBrowserTakeover(REQUEST);
+
+      const result = await finishBrowserTakeover(REQUEST.sessionId);
+      expect(result.firebaseAuth).toBeUndefined();
+      expect(saved()).toEqual(COOKIES_AND_STORAGE);
+    },
+  );
+
+  it('names why the Firebase sign-in was not read when nothing else was left to save', async () => {
+    h.stateJson = JSON.stringify({ cookies: [], origins: [] });
+    h.evalStdout = pageReply({ origin: 'https://app.example.com', status: 'notJson' });
+    await startBrowserTakeover(REQUEST);
+
+    await expect(finishBrowserTakeover(REQUEST.sessionId)).rejects.toThrow(
+      "The sign-in left no session for app.example.com; start a new takeover with the app's own URL. " +
+        'Its Firebase sign-in was not read: a record holds a value JSON cannot carry.',
+    );
+    expect(fs.existsSync(savedFile())).toBe(false);
+  });
+
+  it('skips the read, and still answers with the saved path, when the cookie save used up the request time', async () => {
+    vi.useFakeTimers({ toFake: ['Date'] });
+    h.evalStdout = ok();
+    await startBrowserTakeover(REQUEST);
+    h.saveTakesMs = 24_500;
+
+    await expect(finishBrowserTakeover(REQUEST.sessionId)).resolves.toMatchObject({
+      path: '/workspace/browser-state/example.json',
+      firebaseAuth: { skipped: 'saving the cookies left no time to read it before the request deadline' },
+    });
+    expect(h.docker.some((a) => a.includes('eval'))).toBe(false);
+    expect(saved()).toEqual(COOKIES_AND_STORAGE);
+  });
+
+  it('gives the read only the request time the cookie save left', async () => {
+    vi.useFakeTimers({ toFake: ['Date'] });
+    h.evalStdout = ok();
+    await startBrowserTakeover(REQUEST);
+    h.saveTakesMs = 20_000;
+    h.evalTakesMs = 7_000;
+
+    await expect(finishBrowserTakeover(REQUEST.sessionId)).resolves.toMatchObject({
+      firebaseAuth: { skipped: 'reading it in the sign-in browser failed or timed out' },
+    });
+    expect(saved()).toEqual(COOKIES_AND_STORAGE);
+  });
+
+  it('a read that fails outright never blocks the save, and its error text never reaches the agent', async () => {
+    h.evalError = new Error('Evaluation error: {"refreshToken":"secret-refresh-token"}');
+    await startBrowserTakeover(REQUEST);
+
+    const result = await finishBrowserTakeover(REQUEST.sessionId);
+    expect(result.firebaseAuth).toEqual({ skipped: 'reading it in the sign-in browser failed or timed out' });
+    expect(saved()).toEqual(COOKIES_AND_STORAGE);
   });
 });
 
