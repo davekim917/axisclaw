@@ -10,10 +10,12 @@ an agent runs them.
 Run: python3 -m unittest discover -s container/skills/social-content-studio/scripts -p 'test_*.py' -v
 """
 import base64
+import contextlib
 import errno
 import hashlib
 import http.client
 import http.server
+import io
 import json
 import math
 import os
@@ -2864,6 +2866,8 @@ class StudioTests(unittest.TestCase):
 
         recorded = []
         mode_box = {"mode": "ok"}
+        pause_entered = threading.Event()
+        pause_release = threading.Event()
 
         class _MockGemini(http.server.BaseHTTPRequestHandler):
             def log_message(self, *_args):
@@ -2939,20 +2943,115 @@ class StudioTests(unittest.TestCase):
                     self.end_headers()
                     self.wfile.write(b"{no")
                     return
-                payload = json.dumps({
+                body_doc = {
+                    "responseId": "mock-gemini\u2028-resp-1" if m_now == "under_hold" else "mock-gemini-resp-1",
                     "candidates": [{
                         "content": {
                             "parts": [{
                                 "inlineData": {"mimeType": "image/png", "data": gen_png_b64}
                             }]
                         }
-                    }]
-                }).encode("utf-8")
-                self.send_response(200)
-                self.send_header("Content-Type", "application/json")
-                self.send_header("Content-Length", str(len(payload)))
-                self.end_headers()
-                self.wfile.write(payload)
+                    }],
+                    "usageMetadata": {
+                        "promptTokenCount": 500,
+                        "thoughtsTokenCount": 500,
+                        "candidatesTokenCount": 3_780,
+                        "totalTokenCount": 4_780,
+                    },
+                }
+                if m_now == "no_usage":
+                    body_doc.pop("usageMetadata", None)
+                elif m_now == "partial_unreadable_thoughts":
+                    body_doc["usageMetadata"] = {
+                        "promptTokenCount": 500,
+                        "thoughtsTokenCount": None,
+                        "candidatesTokenCount": 3_780,
+                        "totalTokenCount": 4_280,
+                    }
+                elif m_now == "image_omitted_cand":
+                    body_doc["usageMetadata"] = {
+                        "promptTokenCount": 500,
+                        "thoughtsTokenCount": 350_000,
+                        "totalTokenCount": 350_500,
+                    }
+                elif m_now == "absent_cand_covered":
+                    body_doc["usageMetadata"] = {
+                        "promptTokenCount": 500,
+                        "thoughtsTokenCount": 500,
+                        "totalTokenCount": 4_780,
+                    }
+                elif m_now == "absent_cand_over_hold":
+                    body_doc["usageMetadata"] = {
+                        "promptTokenCount": 100_000,
+                        "thoughtsTokenCount": 50_000,
+                        "totalTokenCount": 250_000,
+                    }
+                elif m_now == "image_zero_img_tok":
+                    body_doc["usageMetadata"] = {
+                        "promptTokenCount": 500,
+                        "thoughtsTokenCount": 350_000,
+                        "candidatesTokenCount": 50,
+                        "candidatesTokensDetails": [{"modality": "TEXT", "tokenCount": 50}],
+                        "totalTokenCount": 350_550,
+                    }
+                elif m_now == "image_zero_img_tok_over":
+                    body_doc["usageMetadata"] = {
+                        "promptTokenCount": 500,
+                        "thoughtsTokenCount": 360_000,
+                        "candidatesTokenCount": 50,
+                        "candidatesTokensDetails": [{"modality": "TEXT", "tokenCount": 50}],
+                        "totalTokenCount": 360_550,
+                    }
+                elif m_now in ("over_hold", "pause_over_hold"):
+                    if m_now == "pause_over_hold":
+                        pause_entered.set()
+                        pause_release.wait(timeout=15)
+                    body_doc["usageMetadata"] = {
+                        "promptTokenCount": 100_000,
+                        "thoughtsTokenCount": 50_000,
+                        "candidatesTokenCount": 100_000,
+                        "totalTokenCount": 250_000,
+                    }
+                elif m_now == "under_hold":
+                    body_doc["usageMetadata"] = {
+                        "promptTokenCount": 500,
+                        "thoughtsTokenCount": 500,
+                        "candidatesTokenCount": 3_780,
+                        "totalTokenCount": 4_780,
+                    }
+                elif m_now == "malformed_and_over":
+                    body_doc["usageMetadata"] = {
+                        "promptTokenCount": "not-an-int",
+                        "thoughtsTokenCount": 400_000,
+                        "candidatesTokenCount": 10_000,
+                        "totalTokenCount": 410_000,
+                    }
+                elif m_now == "overflow_usage":
+                    body_doc["usageMetadata"] = {
+                        "promptTokenCount": "__HUGE_INT__",
+                        "thoughtsTokenCount": 400_000,
+                    }
+                elif m_now == "over_hold_no_image":
+                    body_doc = {
+                        "candidates": [{"content": {"parts": [{"text": "refused"}]}}],
+                        "usageMetadata": {
+                            "promptTokenCount": 100_000,
+                            "candidatesTokenCount": 100_000,
+                            "totalTokenCount": 200_000,
+                        },
+                    }
+                payload_str = json.dumps(body_doc)
+                if m_now == "overflow_usage":
+                    payload_str = payload_str.replace('"__HUGE_INT__"', "9" * 5000)
+                payload = payload_str.encode("utf-8")
+                try:
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(payload)))
+                    self.end_headers()
+                    self.wfile.write(payload)
+                except OSError:
+                    return
 
         srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _MockGemini)
         port = srv.server_address[1]
@@ -3055,14 +3154,14 @@ class StudioTests(unittest.TestCase):
             self.assertIn("approve-stills-spend", r_no_ap.stderr)
             self.assertEqual(len(recorded), 0)
 
-            sub_ceil_str = "0.15" + "9" * 28
-            self.assertEqual(sl.usd_to_micro(sub_ceil_str, rounding="floor"), 159_999)
-            self.assertEqual(sl.usd_to_micro("0.16" + "0" * 28 + "1", rounding="ceil"), 160_001)
+            sub_ceil_str = "2.65" + "9" * 28
+            self.assertEqual(sl.usd_to_micro(sub_ceil_str, rounding="floor"), 2_659_999)
+            self.assertEqual(sl.usd_to_micro("2.66" + "0" * 28 + "1", rounding="ceil"), 2_660_001)
             with self.assertRaises(sl.StudioError):
-                sl.usd_to_micro("  " + "0.15" + "9" * 60 + "  ", rounding="floor")
+                sl.usd_to_micro("  " + "2.65" + "9" * 60 + "  ", rounding="floor")
             self.studio.ok("gate.py", "approve-stills-spend", p, "--estimated-spend-usd", sub_ceil_str,
                            "--by", "Test Producer", *ORIGIN_ARGS)
-            self.assertEqual(read_json(os.path.join(p, "manifest.json"))["approvals"]["stills_spend"]["estimated_usd"], 0.159999)
+            self.assertEqual(read_json(os.path.join(p, "manifest.json"))["approvals"]["stills_spend"]["estimated_usd"], 2.659999)
             ref_sha = sl.sha256_file(os.path.join(p, ref_rel))
             r_no_sha = self.studio.run("gate.py", "approve-still-inputs", p, "--by", "Test Producer", "--ref", ref_rel)
             self.assertEqual(r_no_sha.returncode, 1)
@@ -3076,8 +3175,13 @@ class StudioTests(unittest.TestCase):
                                            "--prompt", "Studio shot", "--ref", ref_rel, "--dry-run")
             self.assertEqual(r_ceil_block.returncode, 1)
             self.assertIn("blocked by spend cap", r_ceil_block.stderr)
+            with self.assertRaises(sl.StudioError) as cm_live_ceil:
+                gs.generate_still(p, "stills/raw/01.jpg", prompt="Studio shot", refs=[ref_rel],
+                                  api_base=api_base, allow_loopback=True)
+            self.assertIn("blocked by spend cap", str(cm_live_ceil.exception))
+            self.assertEqual(len(recorded), 0)
 
-            self.studio.ok("gate.py", "approve-stills-spend", p, "--estimated-spend-usd", "0.50",
+            self.studio.ok("gate.py", "approve-stills-spend", p, "--estimated-spend-usd", "8.10",
                            "--by", "Test Producer", *ORIGIN_ARGS)
 
             ref2_rel = "refs/pack_side.png"
@@ -3111,6 +3215,10 @@ class StudioTests(unittest.TestCase):
             for extra, msg in (
                 (["--out", "refs/escape.jpg", "--prompt", "x", "--ref", ref_rel], "must live under stills/"),
                 (["--out", "stills/../escape.jpg", "--prompt", "x", "--ref", ref_rel], "'..' component"),
+                (["--out", "stills/raw/a\u2028b.jpg", "--prompt", "x", "--ref", ref_rel], "line separator"),
+                (["--out", "stills/raw/a\u2029b.jpg", "--prompt", "x", "--ref", ref_rel], "line separator"),
+                (["--out", "stills/raw/a\x85b.jpg", "--prompt", "x", "--ref", ref_rel], "line separator"),
+                (["--out", "stills/raw/a\nb.jpg", "--prompt", "x", "--ref", ref_rel], "line separator"),
                 (["--out", "stills/delivery-abcdef0123456789.png", "--overwrite", "--prompt", "x", "--ref", ref_rel], "reserved delivery"),
                 (["--out", "stills/x.jpg", "--prompt-file", "stills/bad.svg", "--ref", ref_rel], "raw print/vector"),
                 (["--out", "stills/x.jpg", "--prompt-file", "refs/note.txt", "--ref", ref_rel], "must be a .txt or .md"),
@@ -3261,7 +3369,21 @@ class StudioTests(unittest.TestCase):
                                    "--prompt-file", "stills/prompt.txt", "--ref", ref_rel, "--dry-run")
             dry_doc = json.loads(r_dry.stdout)
             self.assertTrue(dry_doc["dry_run"])
-            self.assertEqual((dry_doc["estimated_usd"], dry_doc["cap_usd"]), (0.16, 0.5))
+            self.assertEqual((dry_doc["model"], dry_doc["image_size"], dry_doc["estimated_usd"], dry_doc["cap_usd"]),
+                             ("gemini-nano-banana-3", "4K", 2.66, 8.1))
+            for size_arg in ("1K", "2K", "4K"):
+                r_sz = self.studio.ok("generate_still.py", p, "--out", "stills/raw/01.jpg",
+                                      "--prompt-file", "stills/prompt.txt", "--ref", ref_rel,
+                                      "--size", size_arg, "--dry-run")
+                sz_doc = json.loads(r_sz.stdout)
+                self.assertEqual((sz_doc["model"], sz_doc["image_size"], sz_doc["estimated_usd"]),
+                                 ("gemini-nano-banana-3", size_arg, 2.66))
+            r_leg_dry = self.studio.ok("generate_still.py", p, "--out", "stills/raw/01.jpg",
+                                       "--prompt-file", "stills/prompt.txt", "--ref", ref_rel,
+                                       "--model", "gemini-nano-banana-2.1", "--dry-run")
+            leg_doc = json.loads(r_leg_dry.stdout)
+            self.assertEqual((leg_doc["model"], leg_doc["image_size"], leg_doc["estimated_usd"]),
+                             ("gemini-nano-banana-2.1", "4K", 0.16))
             self.assertFalse(os.path.exists(os.path.join(p, "stills/raw/01.jpg")))
             self.assertEqual(len(recorded), 0)
 
@@ -3283,11 +3405,16 @@ class StudioTests(unittest.TestCase):
                 prompt_file_digest=("stills/prompt.txt", pf_sha), aspect_ratio="4:5", image_size="4K",
                 api_base=api_base, allow_loopback=True,
             )
-            self.assertEqual((r1["out_path"], r1["width"], r1["height"], r1["model"]), ("stills/raw/01.jpg", 320, 400, "gemini-nano-banana-2.1"))
-            self.assertEqual(r1["cumulative_usd"], 0.16)
+            self.assertEqual((r1["out_path"], r1["width"], r1["height"], r1["model"]), ("stills/raw/01.jpg", 320, 400, "gemini-nano-banana-3"))
+            self.assertEqual(r1["cumulative_usd"], 2.66)
             self.assertEqual(len(recorded), 1)
+            self.assertEqual(recorded[0]["path"], "/v1beta/models/gemini-nano-banana-3:generateContent")
             self.assertEqual(recorded[0]["api_key"], "onecli-placeholder")
-            self.assertEqual(recorded[0]["body"]["generationConfig"]["imageConfig"], {"aspectRatio": "4:5", "imageSize": "4K"})
+            gc0 = recorded[0]["body"]["generationConfig"]
+            self.assertEqual(gc0["imageConfig"], {"aspectRatio": "4:5", "imageSize": "4K"})
+            self.assertEqual(gc0["candidateCount"], 1)
+            self.assertEqual(gc0["thinkingConfig"], {"thinkingLevel": "MEDIUM"})
+            self.assertNotIn("maxOutputTokens", gc0)
 
             with self.assertRaises(sl.StudioError) as cm_dup:
                 gs.generate_still(p, "stills/raw/01.jpg", prompt="Again", refs=[ref_rel], api_base=api_base, allow_loopback=True)
@@ -3307,7 +3434,12 @@ class StudioTests(unittest.TestCase):
                     gs.generate_still(p, "stills/raw/02.jpg", prompt="Shot 2", refs=[ref_rel],
                                       api_base=api_base, allow_loopback=True)
                 self.assertIn(f"HTTP {code}", str(cm_4xx.exception))
-                self.assertEqual(sl.read_spend_total_micro(p), 160_000)
+                self.assertEqual(sl.read_spend_total_micro(p), 2_660_000)
+
+            mode_box["mode"] = "ok"
+            r2 = gs.generate_still(p, "stills/raw/02_ok.jpg", prompt="Shot 2 ok", refs=[ref_rel],
+                                   api_base=api_base, allow_loopback=True)
+            self.assertEqual(r2["cumulative_usd"], 5.32)
 
             mode_box["mode"] = "500"
             with self.assertRaises(sl.StudioError) as cm_500:
@@ -3315,14 +3447,7 @@ class StudioTests(unittest.TestCase):
                                   api_base=api_base, allow_loopback=True)
             self.assertIn("HTTP 500", str(cm_500.exception))
             self.assertFalse(os.path.exists(os.path.join(p, "stills/raw/02.jpg")))
-            self.assertEqual(sl.read_spend_total_micro(p), 320_000)
-
-            mode_box["mode"] = "302"
-            with self.assertRaises(sl.StudioError) as cm_302:
-                gs.generate_still(p, "stills/raw/02.jpg", prompt="Shot 2", refs=[ref_rel],
-                                  api_base=api_base, allow_loopback=True)
-            self.assertIn("redirect", str(cm_302.exception).lower())
-            self.assertEqual(sl.read_spend_total_micro(p), 480_000)
+            self.assertEqual(sl.read_spend_total_micro(p), 7_980_000)
 
             r_lower_cap = self.studio.run("gate.py", "approve-stills-spend", p, "--estimated-spend-usd", "0.20",
                                           "--by", "Test Producer")
@@ -3343,6 +3468,866 @@ class StudioTests(unittest.TestCase):
                                   api_base=api_base, allow_loopback=True)
             self.assertIn("refusing to reset spend", str(cm_miss.exception))
             self.assertEqual(len(recorded), calls_before_cap)
+
+            for lost_mode, expect_err in (
+                ("500", "HTTP 500"),
+                ("302", "redirect"),
+                ("bad_json", "invalid JSON"),
+                ("no_usage", None),
+                ("partial_unreadable_thoughts", None),
+                ("image_omitted_cand", None),
+                ("image_zero_img_tok", None),
+            ):
+                sp_lost = self.script_approved_project(f"solara-nb3-lost-{lost_mode.replace('_', '-')}")
+                edit_json(os.path.join(sp_lost, "manifest.json"), lambda m: m.update(budget_usd_cap=10))
+                ffmpeg("-f", "lavfi", "-i", "color=c=0x7733aa:s=160x200", "-frames:v", "1", os.path.join(sp_lost, ref_rel))
+                lost_sha = sl.sha256_file(os.path.join(sp_lost, ref_rel))
+                self.studio.ok("gate.py", "approve-stills-spend", sp_lost, "--estimated-spend-usd", "6.00",
+                               "--by", "Test Producer")
+                self.studio.ok("gate.py", "approve-still-inputs", sp_lost, "--by", "Test Producer",
+                               "--ref", f"{ref_rel}={lost_sha}")
+                mode_box["mode"] = lost_mode
+                if expect_err is not None:
+                    with self.assertRaises(sl.StudioError) as cm_lost:
+                        gs.generate_still(sp_lost, "stills/raw/u1.jpg", prompt="Lost usage", refs=[ref_rel],
+                                          api_base=api_base, allow_loopback=True)
+                    self.assertIn(expect_err.lower(), str(cm_lost.exception).lower())
+                else:
+                    gs.generate_still(sp_lost, "stills/raw/u1.jpg", prompt="Missing usage", refs=[ref_rel],
+                                      api_base=api_base, allow_loopback=True)
+                self.assertEqual(sl.read_spend_total_micro(sp_lost), 2_660_000)
+                calls_after_lost = len(recorded)
+                mode_box["mode"] = "ok"
+                for next_out, next_model in (("stills/raw/u2_nb3.jpg", gs.DEFAULT_MODEL),
+                                             ("stills/raw/u2_leg.jpg", "gemini-nano-banana-2.1")):
+                    with self.assertRaises(sl.StudioError) as cm_lost_block:
+                        gs.generate_still(sp_lost, next_out, prompt="Blocked after unknown usage", refs=[ref_rel],
+                                          model=next_model, api_base=api_base, allow_loopback=True)
+                    self.assertIn("unverified measured spend", str(cm_lost_block.exception))
+                self.assertEqual(len(recorded), calls_after_lost)
+
+            sp_over = self.script_approved_project("solara-nb3-over-hold")
+            edit_json(os.path.join(sp_over, "manifest.json"), lambda m: m.update(budget_usd_cap=10))
+            ffmpeg("-f", "lavfi", "-i", "color=c=0x1188cc:s=160x200", "-frames:v", "1", os.path.join(sp_over, ref_rel))
+            over_sha = sl.sha256_file(os.path.join(sp_over, ref_rel))
+            self.studio.ok("gate.py", "approve-stills-spend", sp_over, "--estimated-spend-usd", "6.00",
+                           "--by", "Test Producer")
+            self.studio.ok("gate.py", "approve-still-inputs", sp_over, "--by", "Test Producer",
+                           "--ref", f"{ref_rel}={over_sha}")
+            mode_box["mode"] = "over_hold"
+            calls_before_over = len(recorded)
+            real_extract = gs.extract_generated_image
+            mid_blocked = []
+
+            def _extract_with_concurrent(payload_doc):
+                with self.assertRaises(sl.StudioError) as cm_mid:
+                    gs.generate_still(sp_over, "stills/raw/over_mid.jpg", prompt="Concurrent", refs=[ref_rel],
+                                      api_base=api_base, allow_loopback=True)
+                mid_blocked.append(str(cm_mid.exception))
+                return real_extract(payload_doc)
+
+            with mock.patch.object(gs, "extract_generated_image", side_effect=_extract_with_concurrent):
+                r_over = gs.generate_still(sp_over, "stills/raw/over1.jpg", prompt="Over hold", refs=[ref_rel],
+                                           api_base=api_base, allow_loopback=True)
+            self.assertEqual(len(mid_blocked), 1)
+            self.assertIn("blocked by spend cap", mid_blocked[0])
+            self.assertEqual(len(recorded), calls_before_over + 1)
+            self.assertEqual(r_over["spend_usd"], 3.525)
+            self.assertEqual(sl.read_spend_total_micro(sp_over), 3_525_000)
+            calls_after_over = len(recorded)
+            with self.assertRaises(sl.StudioError) as cm_over_block:
+                gs.generate_still(sp_over, "stills/raw/over2.jpg", prompt="Blocked next", refs=[ref_rel],
+                                  api_base=api_base, allow_loopback=True)
+            self.assertIn("blocked by spend cap", str(cm_over_block.exception))
+            self.assertEqual(len(recorded), calls_after_over)
+
+            sp_fail = self.script_approved_project("solara-nb3-write-fail")
+            edit_json(os.path.join(sp_fail, "manifest.json"), lambda m: m.update(budget_usd_cap=10))
+            ffmpeg("-f", "lavfi", "-i", "color=c=0x44aa66:s=160x200", "-frames:v", "1", os.path.join(sp_fail, ref_rel))
+            fail_sha = sl.sha256_file(os.path.join(sp_fail, ref_rel))
+            self.studio.ok("gate.py", "approve-stills-spend", sp_fail, "--estimated-spend-usd", "5.00",
+                           "--by", "Test Producer")
+            self.studio.ok("gate.py", "approve-still-inputs", sp_fail, "--by", "Test Producer",
+                           "--ref", f"{ref_rel}={fail_sha}")
+            mode_box["mode"] = "over_hold_no_image"
+            with mock.patch.object(sl, "finalize_still_spend", side_effect=sl.StudioError("disk full")):
+                with self.assertRaises(sl.StudioError):
+                    gs.generate_still(sp_fail, "stills/raw/f1.jpg", prompt="Fail fin", refs=[ref_rel],
+                                      api_base=api_base, allow_loopback=True)
+            self.assertEqual(sl.read_spend_total_micro(sp_fail), 3_150_000)
+            calls_after_fail = len(recorded)
+            with self.assertRaises(sl.StudioError) as cm_fail_block:
+                gs.generate_still(sp_fail, "stills/raw/f2.jpg", prompt="Blocked after fail", refs=[ref_rel],
+                                  api_base=api_base, allow_loopback=True)
+            self.assertIn("blocked by spend cap", str(cm_fail_block.exception))
+            self.assertEqual(len(recorded), calls_after_fail)
+
+            sp_partial = self.script_approved_project("solara-nb3-absent-cand-ok")
+            edit_json(os.path.join(sp_partial, "manifest.json"), lambda m: m.update(budget_usd_cap=10))
+            ffmpeg("-f", "lavfi", "-i", "color=c=0x227799:s=160x200", "-frames:v", "1", os.path.join(sp_partial, ref_rel))
+            partial_sha = sl.sha256_file(os.path.join(sp_partial, ref_rel))
+            self.studio.ok("gate.py", "approve-stills-spend", sp_partial, "--estimated-spend-usd", "6.00",
+                           "--by", "Test Producer")
+            self.studio.ok("gate.py", "approve-still-inputs", sp_partial, "--by", "Test Producer",
+                           "--ref", f"{ref_rel}={partial_sha}")
+            mode_box["mode"] = "absent_cand_covered"
+            r_p1 = gs.generate_still(sp_partial, "stills/raw/p1.jpg", prompt="Absent cand covered", refs=[ref_rel],
+                                     api_base=api_base, allow_loopback=True)
+            self.assertEqual(r_p1["spend_usd"], 2.66)
+            r_p_dry = self.studio.ok("generate_still.py", sp_partial, "--out", "stills/raw/p2.jpg",
+                                     "--prompt", "Next dry run after partial metadata", "--ref", ref_rel, "--dry-run")
+            self.assertTrue(json.loads(r_p_dry.stdout)["dry_run"])
+            mode_box["mode"] = "ok"
+            r_p2 = gs.generate_still(sp_partial, "stills/raw/p2.jpg", prompt="Next paid after partial metadata",
+                                     refs=[ref_rel], api_base=api_base, allow_loopback=True)
+            self.assertEqual(r_p2["cumulative_usd"], 5.32)
+
+            sp_po = self.script_approved_project("solara-nb3-absent-cand-over")
+            edit_json(os.path.join(sp_po, "manifest.json"), lambda m: m.update(budget_usd_cap=10))
+            ffmpeg("-f", "lavfi", "-i", "color=c=0x229977:s=160x200", "-frames:v", "1", os.path.join(sp_po, ref_rel))
+            po_sha = sl.sha256_file(os.path.join(sp_po, ref_rel))
+            self.studio.ok("gate.py", "approve-stills-spend", sp_po, "--estimated-spend-usd", "6.00",
+                           "--by", "Test Producer")
+            self.studio.ok("gate.py", "approve-still-inputs", sp_po, "--by", "Test Producer",
+                           "--ref", f"{ref_rel}={po_sha}")
+            mode_box["mode"] = "absent_cand_over_hold"
+            r_po1 = gs.generate_still(sp_po, "stills/raw/po1.jpg", prompt="Absent cand over hold", refs=[ref_rel],
+                                      api_base=api_base, allow_loopback=True)
+            self.assertEqual(r_po1["spend_usd"], 3.525)
+            mode_box["mode"] = "ok"
+            r_po_leg = gs.generate_still(sp_po, "stills/raw/po2_leg.jpg", prompt="Legacy fits under cap", refs=[ref_rel],
+                                         model="gemini-nano-banana-2.1", api_base=api_base, allow_loopback=True)
+            self.assertEqual(r_po_leg["cumulative_usd"], 3.685)
+            with self.assertRaises(sl.StudioError) as cm_po_cap:
+                gs.generate_still(sp_po, "stills/raw/po3_nb3.jpg", prompt="NB3 blocked by cap not unresolved",
+                                  refs=[ref_rel], api_base=api_base, allow_loopback=True)
+            self.assertIn("blocked by spend cap", str(cm_po_cap.exception))
+
+            def _make_double_write_project(slug, stills_est, budget_cap):
+                sp_dw = self.script_approved_project(slug)
+                edit_json(os.path.join(sp_dw, "manifest.json"), lambda m: m.update(budget_usd_cap=budget_cap))
+                ffmpeg("-f", "lavfi", "-i", "color=c=0x558844:s=160x200", "-frames:v", "1", os.path.join(sp_dw, ref_rel))
+                dw_sha = sl.sha256_file(os.path.join(sp_dw, ref_rel))
+                self.studio.ok("gate.py", "approve-stills-spend", sp_dw, "--estimated-spend-usd", stills_est,
+                               "--by", "Test Producer")
+                self.studio.ok("gate.py", "approve-still-inputs", sp_dw, "--by", "Test Producer",
+                               "--ref", f"{ref_rel}={dw_sha}")
+                return sp_dw
+
+            def _assert_fail_closed_and_reconcile(sp_dw, tag):
+                calls_before = len(recorded)
+                for next_out, next_model in ((f"stills/raw/{tag}_next_nb3.jpg", gs.DEFAULT_MODEL),
+                                             (f"stills/raw/{tag}_next_leg.jpg", "gemini-nano-banana-2.1")):
+                    r_dry_blk = self.studio.run("generate_still.py", sp_dw, "--out", next_out,
+                                                "--prompt", "Dry run blocked after lost overage", "--ref", ref_rel,
+                                                "--model", next_model, "--dry-run")
+                    self.assertEqual(r_dry_blk.returncode, 1)
+                    self.assertIn("unverified measured spend", r_dry_blk.stderr)
+                    with self.assertRaises(sl.StudioError) as cm_fc:
+                        gs.generate_still(sp_dw, next_out, prompt="Blocked after lost overage", refs=[ref_rel],
+                                          model=next_model, api_base=api_base, allow_loopback=True)
+                    self.assertIn("unverified measured spend", str(cm_fc.exception))
+                self.assertEqual(len(recorded), calls_before)
+                with open(os.path.join(sp_dw, sl.SPEND_LOG_REL), encoding="utf-8") as sf:
+                    open_rids = [json.loads(line)["reservation_id"] for line in sf if line.strip() and json.loads(line).get("status") == "reserved"]
+                self.assertEqual(len(open_rids), 1)
+                rid_dw = open_rids[0]
+                r_no_ev = self.studio.run("gate.py", "reconcile-still-spend", sp_dw, "--reservation", rid_dw,
+                                          "--actual-spend-usd", "3.525", "--by", "Test Producer")
+                self.assertEqual(r_no_ev.returncode, 1)
+                self.assertIn("billing evidence", r_no_ev.stderr)
+                r_neg = self.studio.run("gate.py", "reconcile-still-spend", sp_dw, "--reservation", rid_dw,
+                                        "--actual-spend-usd", "-1", "--by", "Test Producer",
+                                        "--note", "Negative bill invalid")
+                self.assertEqual(r_neg.returncode, 1)
+                for bad_args in (
+                    ["--by", "Test Producer", "--note", "Provider billing\u2028export"],
+                    ["--by", "Test Producer", "--note", "Provider billing\u2029export"],
+                    ["--by", "Test Producer", "--note", "Line1\nLine2"],
+                    ["--by", "Test Producer", "--note", "Caf\u00e9 invoice"],
+                    ["--by", "Test Producer", "--ref", "https://billing.example/inv\u20281"],
+                    ["--by", "Test\u2029Producer", "--note", "Valid ASCII note"],
+                ):
+                    r_bad_ascii = self.studio.run(
+                        "gate.py", "reconcile-still-spend", sp_dw, "--reservation", rid_dw,
+                        "--actual-spend-usd", "3.525", *bad_args,
+                    )
+                    self.assertEqual(r_bad_ascii.returncode, 1, bad_args)
+                    self.assertIn("printable ASCII", r_bad_ascii.stderr)
+                self.studio.ok("gate.py", "reconcile-still-spend", sp_dw, "--reservation", rid_dw,
+                               "--actual-spend-usd", "3.525", "--by", "Test Producer",
+                               "--note", "Provider billing export confirms $3.525",
+                               "--ref", "https://billing.example/invoices/dw-1")
+                with open(os.path.join(sp_dw, sl.SPEND_LOG_REL), encoding="utf-8") as sf:
+                    rec_lines = sf.read().splitlines()
+                self.assertEqual(len(rec_lines), 1)
+                self.assertEqual(sl.read_spend_total_micro(sp_dw), 3_525_000)
+                with self.assertRaises(sl.StudioError) as cm_re_down:
+                    sl.finalize_still_spend(sp_dw, rid_dw, status="released", actual_micro_usd=0)
+                self.assertIn("downgrade committed", str(cm_re_down.exception))
+                sl.finalize_still_spend(
+                    sp_dw, rid_dw, status="committed", actual_micro_usd=2_660_000,
+                    extra={"reconciled": {"tampered": True}},
+                )
+                self.assertEqual(sl.read_spend_total_micro(sp_dw), 3_525_000)
+                with open(os.path.join(sp_dw, sl.SPEND_LOG_REL), encoding="utf-8") as sf:
+                    re_checked = json.loads(sf.read().splitlines()[0])
+                self.assertEqual(re_checked["actual_micro_usd"], 3_525_000)
+                self.assertEqual(re_checked["reconciled"]["note"], "Provider billing export confirms $3.525")
+                self.assertEqual(re_checked["reconciled"]["verified_billed_usd"], 3.525)
+                r_re_dup = self.studio.run("gate.py", "reconcile-still-spend", sp_dw, "--reservation", rid_dw,
+                                           "--actual-spend-usd", "3.525", "--by", "Test Producer",
+                                           "--note", "Duplicate attempt")
+                self.assertEqual(r_re_dup.returncode, 1)
+                self.assertIn("not an unresolved", r_re_dup.stderr)
+                r_dry_cap = self.studio.run("generate_still.py", sp_dw, "--out", f"stills/raw/{tag}_after_nb3.jpg",
+                                            "--prompt", "NB3 exceeds cap after $3.525 reconcile", "--ref", ref_rel, "--dry-run")
+                self.assertEqual(r_dry_cap.returncode, 1)
+                self.assertIn("blocked by spend cap", r_dry_cap.stderr)
+                r_dry_leg = self.studio.ok("generate_still.py", sp_dw, "--out", f"stills/raw/{tag}_after_leg.jpg",
+                                           "--prompt", "Legacy fits after $3.525 reconcile", "--ref", ref_rel,
+                                           "--model", "gemini-nano-banana-2.1", "--dry-run")
+                self.assertEqual(json.loads(r_dry_leg.stdout)["cumulative_usd"], 3.525)
+                mode_box["mode"] = "ok"
+                r_after_leg = gs.generate_still(sp_dw, f"stills/raw/{tag}_after_leg.jpg",
+                                                prompt="Legacy live after reconcile", refs=[ref_rel],
+                                                model="gemini-nano-banana-2.1", api_base=api_base, allow_loopback=True)
+                self.assertEqual(r_after_leg["cumulative_usd"], 3.685)
+                with open(os.path.join(sp_dw, sl.SPEND_LOG_REL), encoding="utf-8") as sf:
+                    rewritten_rows = [json.loads(line) for line in sf.read().splitlines() if line.strip()]
+                self.assertEqual(len(rewritten_rows), 2)
+                self.assertEqual(sum(sl._spend_entry_micro(r) for r in rewritten_rows), 3_685_000)
+                self.assertEqual(rewritten_rows[0]["reconciled"]["note"], "Provider billing export confirms $3.525")
+                self.assertEqual(rewritten_rows[0]["reconciled"]["ref"], "https://billing.example/invoices/dw-1")
+                mode_box["mode"] = "over_hold"
+
+            mode_box["mode"] = "over_hold"
+            sp_loud1 = _make_double_write_project("solara-nb3-write-loud-1", "6.00", 10)
+            st_exc = sl.StudioError("disk full")
+            with mock.patch.object(sl, "raise_still_reservation", side_effect=st_exc), \
+                 mock.patch.object(sl, "finalize_still_spend", side_effect=sl.StudioError("disk full")):
+                with self.assertRaises(sl.StudioError) as cm_loud:
+                    gs.generate_still(sp_loud1, "stills/raw/l1.jpg", prompt="Loud fail", refs=[ref_rel],
+                                      api_base=api_base, allow_loopback=True)
+            self.assertIn("failed to record measured spend overage", str(cm_loud.exception))
+            self.assertIs(cm_loud.exception.__cause__, st_exc)
+            _assert_fail_closed_and_reconcile(sp_loud1, "l1")
+
+            sp_loud2 = _make_double_write_project("solara-nb3-write-loud-2", "6.00", 10)
+            rt_fin = RuntimeError("boom")
+            with mock.patch.object(sl, "raise_still_reservation", side_effect=sl.StudioError("disk full")), \
+                 mock.patch.object(sl, "finalize_still_spend", side_effect=rt_fin):
+                with self.assertRaises(RuntimeError) as cm_rt:
+                    gs.generate_still(sp_loud2, "stills/raw/l2.jpg", prompt="Runtime fail", refs=[ref_rel],
+                                      api_base=api_base, allow_loopback=True)
+            self.assertIs(cm_rt.exception, rt_fin)
+            self.assertTrue(any("failed to record measured spend overage" in n for n in getattr(cm_rt.exception, "__notes__", ())))
+            _assert_fail_closed_and_reconcile(sp_loud2, "l2")
+
+            sp_loud3 = _make_double_write_project("solara-nb3-write-loud-3", "6.00", 10)
+            rt_exc = RuntimeError("boom")
+            with mock.patch.object(sl, "raise_still_reservation", side_effect=rt_exc), \
+                 mock.patch.object(sl, "finalize_still_spend", side_effect=sl.StudioError("disk full")):
+                with self.assertRaises(RuntimeError) as cm_rt2:
+                    gs.generate_still(sp_loud3, "stills/raw/l3.jpg", prompt="Reverse runtime fail", refs=[ref_rel],
+                                      api_base=api_base, allow_loopback=True)
+            self.assertIs(cm_rt2.exception, rt_exc)
+            self.assertTrue(any("failed to record measured spend overage" in n for n in getattr(cm_rt2.exception, "__notes__", ())))
+            _assert_fail_closed_and_reconcile(sp_loud3, "l3")
+
+            sp_g3 = _make_double_write_project("solara-nb3-gate3-unresolved", "2.66", 6)
+            with mock.patch.object(sl, "raise_still_reservation", side_effect=sl.StudioError("disk full")), \
+                 mock.patch.object(sl, "finalize_still_spend", side_effect=sl.StudioError("disk full")):
+                with self.assertRaises(sl.StudioError):
+                    gs.generate_still(sp_g3, "stills/raw/g3.jpg", prompt="Gate 3 lost overage", refs=[ref_rel],
+                                      api_base=api_base, allow_loopback=True)
+            self.assertEqual(self.preflight(sp_g3, ANIMATIC, "--animatic-mode")[0].returncode, 0)
+            self.show_animatic(sp_g3)
+            self.studio.ok("gate.py", "approve-animatic", sp_g3, "--animatic", ANIMATIC,
+                           "--sha256", sl.sha256_file(os.path.join(sp_g3, ANIMATIC)), "--by", "Test Lead")
+            r_g3_blk = self.studio.run("gate.py", "start-production", sp_g3, "--estimated-spend-usd", "3.34",
+                                       "--by", "Test Producer")
+            self.assertEqual(r_g3_blk.returncode, 1)
+            self.assertIn("unverified measured spend", r_g3_blk.stderr)
+            self.assertEqual(read_json(os.path.join(sp_g3, "manifest.json"))["state"], "animatic_approved")
+            with open(os.path.join(sp_g3, sl.SPEND_LOG_REL), encoding="utf-8") as sf:
+                g3_rid = json.loads(sf.readline())["reservation_id"]
+            self.studio.ok("gate.py", "reconcile-still-spend", sp_g3, "--reservation", g3_rid,
+                           "--actual-spend-usd", "3.525", "--by", "Test Producer",
+                           "--note", "Provider billing export confirms $3.525")
+            r_g3_over = self.studio.run("gate.py", "start-production", sp_g3, "--estimated-spend-usd", "3.34",
+                                        "--by", "Test Producer")
+            self.assertEqual(r_g3_over.returncode, 1)
+            self.assertIn("exceeds", r_g3_over.stderr)
+            self.studio.ok("gate.py", "start-production", sp_g3, "--estimated-spend-usd", "2.47",
+                           "--by", "Test Producer")
+            self.assertEqual(read_json(os.path.join(sp_g3, "manifest.json"))["state"], "production")
+
+            sp_re = _make_double_write_project("solara-nb3-reopen-prod", "6.00", 15)
+            self.assertEqual(self.preflight(sp_re, ANIMATIC, "--animatic-mode")[0].returncode, 0)
+            self.show_animatic(sp_re)
+            self.studio.ok("gate.py", "approve-animatic", sp_re, "--animatic", ANIMATIC,
+                           "--sha256", sl.sha256_file(os.path.join(sp_re, ANIMATIC)), "--by", "Test Lead")
+            self.studio.ok("gate.py", "start-production", sp_re, "--estimated-spend-usd", "8.00",
+                           "--by", "Test Producer")
+            mode_box["mode"] = "over_hold"
+            with mock.patch.object(sl, "raise_still_reservation", side_effect=sl.StudioError("disk full")), \
+                 mock.patch.object(sl, "finalize_still_spend", side_effect=sl.StudioError("disk full")):
+                with self.assertRaises(sl.StudioError):
+                    gs.generate_still(sp_re, "stills/raw/re1.jpg", prompt="Post-Gate-3 unresolved", refs=[ref_rel],
+                                      api_base=api_base, allow_loopback=True)
+            os.makedirs(os.path.join(sp_re, "out"), exist_ok=True)
+            shutil.copy2(self.candidate(self.base), os.path.join(sp_re, CAND))
+            self.assertEqual(self.preflight(sp_re, CAND)[0].returncode, 0)
+            re_sha = sl.sha256_file(os.path.join(sp_re, CAND))
+            write_json(os.path.join(sp_re, "reviews", "review-r1.json"), review_doc(1, "KILL", CAND, re_sha, [
+                {"trigger": "script_hook_failure", "at_s": 0.5, "evidence": "hook missed"}], project=sp_re))
+            with open(os.path.join(sp_re, "reviews", "review-r1.md"), "w", encoding="utf-8") as f:
+                f.write("KILL\n")
+            self.studio.ok("gate.py", "record-critic", sp_re, "--verdict", "kill", "--video", CAND,
+                           "--review", "reviews/review-r1.json", "--by", "agy-critic")
+            r_re_blk = self.studio.run("gate.py", "reopen", sp_re, "--to", "production", "--by", "Test Lead")
+            self.assertEqual(r_re_blk.returncode, 1)
+            self.assertIn("unverified measured spend", r_re_blk.stderr)
+            self.assertEqual(read_json(os.path.join(sp_re, "manifest.json"))["state"], "critic_kill")
+            with open(os.path.join(sp_re, sl.SPEND_LOG_REL), encoding="utf-8") as sf:
+                re_rid = json.loads(sf.readline())["reservation_id"]
+            self.studio.ok("gate.py", "reconcile-still-spend", sp_re, "--reservation", re_rid,
+                           "--actual-spend-usd", "7.50", "--by", "Test Producer",
+                           "--note", "Provider billing confirms $7.50 overage")
+            r_re_cap = self.studio.run("gate.py", "reopen", sp_re, "--to", "production", "--by", "Test Lead")
+            self.assertEqual(r_re_cap.returncode, 1)
+            self.assertIn("exceeds", r_re_cap.stderr)
+            self.assertEqual(read_json(os.path.join(sp_re, "manifest.json"))["state"], "critic_kill")
+            self.studio.ok("gate.py", "reopen", sp_re, "--to", "animatic_approved", "--by", "Test Lead")
+            self.studio.ok("gate.py", "start-production", sp_re, "--estimated-spend-usd", "7.50",
+                           "--by", "Test Producer")
+            self.assertEqual(read_json(os.path.join(sp_re, "manifest.json"))["state"], "production")
+
+            def _spawn_nb3_worker(proj_dir, out_rel, prompt_text, *, env=None, media_timeout=None):
+                code = (
+                    "import sys; sys.path.insert(0, sys.argv[1]); import generate_still as gs, studio_lib as sl\n"
+                    "if sys.argv[7]:\n"
+                    "    gs.MEDIA_TIMEOUT_S = float(sys.argv[7])\n"
+                    "try:\n"
+                    "    gs.generate_still(sys.argv[2], sys.argv[3], prompt=sys.argv[4], refs=[sys.argv[5]], "
+                    "api_base=sys.argv[6], allow_loopback=True)\n"
+                    "except sl.StudioError as e:\n"
+                    "    print(f'ERROR: {e}', file=sys.stderr); sys.exit(1)\n"
+                )
+                return subprocess.Popen(
+                    [sys.executable, "-c", code, HERE, proj_dir, out_rel, prompt_text, ref_rel, api_base,
+                     "" if media_timeout is None else str(media_timeout)],
+                    env=(self.studio.env if env is None else env),
+                    stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                )
+
+            def _wait_flock_blocked(proc, proj_ino):
+                if os.path.exists("/proc/locks"):
+                    deadline = time.monotonic() + 5.0
+                    while time.monotonic() < deadline:
+                        if proc.poll() is not None:
+                            out, err = proc.communicate()
+                            self.fail(f"process exited early ({proc.returncode}) before flock wait: {out}\n{err}")
+                        with open("/proc/locks") as lf:
+                            for line in lf:
+                                if "-> FLOCK" in line and f" {proc.pid} " in line and f":{proj_ino} " in line:
+                                    return
+                        time.sleep(0.01)
+                    self.fail(f"process {proc.pid} did not enter kernel flock wait on inode {proj_ino}")
+                time.sleep(0.15)
+                self.assertIsNone(proc.poll())
+
+            sp_lock = _make_double_write_project("solara-nb3-project-lock-live", "6.00", 10)
+            lock_ino = os.lstat(sp_lock).st_ino
+            pause_entered.clear()
+            pause_release.clear()
+            mode_box["mode"] = "pause_over_hold"
+            calls_before_lock = len(recorded)
+            w1 = _spawn_nb3_worker(sp_lock, "stills/raw/live1.jpg", "Live worker holding project_lock")
+            w_rec = None
+            w2 = None
+            try:
+                self.assertTrue(pause_entered.wait(timeout=10), "NB3 worker did not reach paused HTTP POST")
+                with open(os.path.join(sp_lock, sl.SPEND_LOG_REL), encoding="utf-8") as sf:
+                    live_rows = [json.loads(line) for line in sf.read().splitlines() if line.strip()]
+                self.assertEqual(len(live_rows), 1)
+                self.assertEqual(live_rows[0]["status"], "reserved")
+                live_rid = live_rows[0]["reservation_id"]
+                w_rec = subprocess.Popen(
+                    [sys.executable, os.path.join(HERE, "gate.py"), "reconcile-still-spend", sp_lock,
+                     "--reservation", live_rid, "--actual-spend-usd", "0.12",
+                     "--by", "Test Producer", "--note", "Premature cross-process reconcile"],
+                    env=self.studio.env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                )
+                w2 = _spawn_nb3_worker(sp_lock, "stills/raw/live2.jpg", "Second process paid call")
+                _wait_flock_blocked(w_rec, lock_ino)
+                _wait_flock_blocked(w2, lock_ino)
+                self.assertEqual(len(recorded), calls_before_lock + 1)
+                with open(os.path.join(sp_lock, sl.SPEND_LOG_REL), encoding="utf-8") as sf:
+                    still_live = [json.loads(line) for line in sf.read().splitlines() if line.strip()]
+                self.assertEqual(len(still_live), 1)
+                self.assertEqual(still_live[0]["status"], "reserved")
+                pause_release.set()
+                w1_out, w1_err = w1.communicate(timeout=15)
+                self.assertEqual(w1.returncode, 0, f"{w1_out}\n{w1_err}")
+                rec_out, rec_err = w_rec.communicate(timeout=15)
+                self.assertEqual(w_rec.returncode, 1, f"{rec_out}\n{rec_err}")
+                self.assertIn("not an unresolved", rec_err)
+                w2_out, w2_err = w2.communicate(timeout=15)
+                self.assertEqual(w2.returncode, 1, f"{w2_out}\n{w2_err}")
+                self.assertIn("blocked by spend cap", w2_err)
+                self.assertEqual(len(recorded), calls_before_lock + 1)
+                self.assertEqual(sl.read_spend_total_micro(sp_lock), 3_525_000)
+            finally:
+                pause_release.set()
+                for proc in (w1, w_rec, w2):
+                    if proc is not None and proc.poll() is None:
+                        proc.kill()
+                        proc.wait(timeout=5)
+
+            sp_kill = _make_double_write_project("solara-nb3-project-lock-kill", "6.00", 10)
+            pause_entered.clear()
+            pause_release.clear()
+            mode_box["mode"] = "pause_over_hold"
+            calls_before_kill = len(recorded)
+            wk = _spawn_nb3_worker(sp_kill, "stills/raw/kill1.jpg", "Killed mid-HTTP worker")
+            try:
+                self.assertTrue(pause_entered.wait(timeout=10), "Killed worker did not reach paused HTTP POST")
+                wk.kill()
+                wk.wait(timeout=5)
+            finally:
+                pause_release.set()
+                if wk.poll() is None:
+                    wk.kill()
+                    wk.wait(timeout=5)
+            self.assertEqual(len(recorded), calls_before_kill + 1)
+            with open(os.path.join(sp_kill, sl.SPEND_LOG_REL), encoding="utf-8") as sf:
+                kill_rows = [json.loads(line) for line in sf.read().splitlines() if line.strip()]
+            self.assertEqual(len(kill_rows), 1)
+            self.assertEqual(kill_rows[0]["status"], "reserved")
+            kill_rid = kill_rows[0]["reservation_id"]
+            mode_box["mode"] = "ok"
+            with self.assertRaises(sl.StudioError) as cm_kill_blk:
+                gs.generate_still(sp_kill, "stills/raw/kill2.jpg", prompt="Blocked after SIGKILL",
+                                  refs=[ref_rel], api_base=api_base, allow_loopback=True)
+            self.assertIn("unverified measured spend", str(cm_kill_blk.exception))
+            self.assertEqual(len(recorded), calls_before_kill + 1)
+            self.studio.ok("gate.py", "reconcile-still-spend", sp_kill, "--reservation", kill_rid,
+                           "--actual-spend-usd", "3.525", "--by", "Test Producer",
+                           "--note", "Verified $3.525 after SIGKILL")
+            self.assertEqual(sl.read_spend_total_micro(sp_kill), 3_525_000)
+            with self.assertRaises(sl.StudioError) as cm_kill_cap:
+                gs.generate_still(sp_kill, "stills/raw/kill3_nb3.jpg", prompt="Exceeds remaining cap",
+                                  refs=[ref_rel], api_base=api_base, allow_loopback=True)
+            self.assertIn("blocked by spend cap", str(cm_kill_cap.exception))
+            self.assertEqual(len(recorded), calls_before_kill + 1)
+            r_kill_leg = gs.generate_still(sp_kill, "stills/raw/kill4_leg.jpg", prompt="Within remaining cap",
+                                           refs=[ref_rel], model="gemini-nano-banana-2.1",
+                                           api_base=api_base, allow_loopback=True)
+            self.assertEqual(r_kill_leg["cumulative_usd"], 3.685)
+
+            sp_sep = _make_double_write_project("solara-nb3-line-sep-path", "6.00", 10)
+            u2028_prompt_rel = "stills/p\u20281.txt"
+            with open(os.path.join(sp_sep, u2028_prompt_rel), "w", encoding="utf-8") as pf:
+                pf.write("Existing base-approved prompt with U+2028 in filename")
+            u2028_prompt_sha = sl.sha256_file(os.path.join(sp_sep, u2028_prompt_rel))
+            u2028_ref_rel = "refs/ref\u2028front.png"
+            ffmpeg("-f", "lavfi", "-i", "color=c=0x558844:s=160x200", "-frames:v", "1", os.path.join(sp_sep, u2028_ref_rel))
+            u2028_ref_sha = sl.sha256_file(os.path.join(sp_sep, u2028_ref_rel))
+            sep_ref_sha = sl.sha256_file(os.path.join(sp_sep, ref_rel))
+            self.studio.ok("gate.py", "approve-still-inputs", sp_sep, "--by", "Test Producer",
+                           "--ref", f"{ref_rel}={sep_ref_sha}",
+                           "--ref", f"{u2028_ref_rel}={u2028_ref_sha}",
+                           "--prompt-file", f"{u2028_prompt_rel}={u2028_prompt_sha}")
+            self.studio.ok("gate.py", "status", sp_sep)
+            calls_before_sep = len(recorded)
+            with self.assertRaises(sl.StudioError) as cm_sep:
+                gs.generate_still(sp_sep, "stills/raw/bad\u2028name.jpg", prompt="Embedded U+2028 out path",
+                                  refs=[ref_rel], api_base=api_base, allow_loopback=True)
+            self.assertIn("line separator", str(cm_sep.exception))
+            with self.assertRaises(sl.StudioError) as cm_sep_ref:
+                gs.generate_still(sp_sep, "stills/raw/safe.jpg", prompt="Embedded U+2028 ref path",
+                                  refs=[u2028_ref_rel], api_base=api_base, allow_loopback=True)
+            self.assertIn("line separator", str(cm_sep_ref.exception))
+            with self.assertRaises(sl.StudioError) as cm_sep_res:
+                sl.reserve_still_spend(
+                    sp_sep, cost_micro_usd=2_660_000, model=gs.DEFAULT_MODEL, out_rel="stills/raw/bad\u2028name.jpg",
+                    aspect_ratio="4:5", image_size="4K", ref_digests=[(ref_rel, sep_ref_sha)],
+                )
+            self.assertIn("line separator", str(cm_sep_res.exception))
+            self.assertEqual(len(recorded), calls_before_sep)
+
+            sp_stall = _make_double_write_project("solara-nb3-media-timeout", "10.00", 15)
+            stall_ino = os.lstat(sp_stall).st_ino
+            real_ffprobe = shutil.which("ffprobe")
+            self.assertIsNotNone(real_ffprobe)
+            stub_dir = tempfile.mkdtemp(prefix="studio-ffprobe-stall-", dir=self.tmp)
+            stall_pid_file = os.path.join(stub_dir, "stall.pid")
+            stub_ffprobe = os.path.join(stub_dir, "ffprobe")
+            with open(stub_ffprobe, "w", encoding="utf-8") as sf:
+                sf.write(
+                    "#!/bin/sh\n"
+                    'case "$*" in\n'
+                    f'  *generated.*) echo $$ > {shlex.quote(stall_pid_file + ".tmp")} && '
+                    f'mv {shlex.quote(stall_pid_file + ".tmp")} {shlex.quote(stall_pid_file)} && exec sleep 30 ;;\n'
+                    "esac\n"
+                    f'exec {shlex.quote(real_ffprobe)} "$@"\n'
+                )
+            os.chmod(stub_ffprobe, 0o755)
+            stall_env = dict(self.studio.env)
+            stall_env["PATH"] = f"{stub_dir}:{stall_env['PATH']}"
+            pause_entered.clear()
+            pause_release.clear()
+            mode_box["mode"] = "pause_over_hold"
+            calls_before_stall = len(recorded)
+            ws1 = _spawn_nb3_worker(
+                sp_stall, "stills/raw/stall1.jpg", "Stalled post-response ffprobe",
+                env=stall_env, media_timeout=0.35,
+            )
+            ws2 = None
+            stall_pid = None
+            try:
+                self.assertTrue(pause_entered.wait(timeout=10), "media-stall worker did not reach paused HTTP POST")
+                ws2 = _spawn_nb3_worker(sp_stall, "stills/raw/stall2.jpg", "Waiting worker after media stall")
+                _wait_flock_blocked(ws2, stall_ino)
+                t_stall0 = time.monotonic()
+                pause_release.set()
+                ws1_out, ws1_err = ws1.communicate(timeout=5)
+                self.assertLess(time.monotonic() - t_stall0, 3.0)
+                self.assertEqual(ws1.returncode, 1, f"{ws1_out}\n{ws1_err}")
+                self.assertIn("timed out", ws1_err)
+                self.assertTrue(os.path.exists(stall_pid_file), "ffprobe stall stub did not start")
+                with open(stall_pid_file, encoding="utf-8") as pf:
+                    stall_pid = int(pf.read().strip())
+                with self.assertRaises(ProcessLookupError):
+                    os.kill(stall_pid, 0)
+                with open(os.path.join(sp_stall, sl.SPEND_LOG_REL), encoding="utf-8") as sf:
+                    stall_rows = [json.loads(line) for line in sf.read().splitlines() if line.strip()]
+                self.assertEqual(len(stall_rows), 1)
+                self.assertEqual(stall_rows[0]["status"], "ambiguous")
+                self.assertEqual(stall_rows[0]["actual_micro_usd"], 3_525_000)
+                self.assertEqual(sl.read_spend_total_micro(sp_stall), 3_525_000)
+                ws2_out, ws2_err = ws2.communicate(timeout=5)
+                self.assertEqual(ws2.returncode, 1, f"{ws2_out}\n{ws2_err}")
+                self.assertIn("unverified measured spend", ws2_err)
+                self.assertEqual(len(recorded), calls_before_stall + 1)
+            finally:
+                pause_release.set()
+                for proc in (ws1, ws2):
+                    if proc is not None and proc.poll() is None:
+                        proc.kill()
+                        proc.wait(timeout=5)
+                if stall_pid is not None:
+                    try:
+                        os.kill(stall_pid, 9)
+                    except ProcessLookupError:
+                        pass
+                shutil.rmtree(stub_dir, ignore_errors=True)
+
+            sp_dns = _make_double_write_project("solara-nb3-dns-timeout", "10.00", 15)
+            dns_ino = os.lstat(sp_dns).st_ino
+            dns_dir = tempfile.mkdtemp(prefix="studio-dns-stall-", dir=self.tmp)
+            dns_locked_file = os.path.join(dns_dir, "in_lock")
+            dns_go_file = os.path.join(dns_dir, "go")
+            dns_code = (
+                "import os, socket, sys, threading, time; sys.path.insert(0, sys.argv[1])\n"
+                "import generate_still as gs, studio_lib as sl\n"
+                "gs.REQUEST_TIMEOUT_S = 0.35\n"
+                "real_http = sl.http_request_bytes\n"
+                "def _gated_http(*a, **kw):\n"
+                "    open(sys.argv[7], 'w').close()\n"
+                "    dl = time.monotonic() + 10.0\n"
+                "    while not os.path.exists(sys.argv[8]) and time.monotonic() < dl:\n"
+                "        time.sleep(0.01)\n"
+                "    return real_http(*a, **kw)\n"
+                "sl.http_request_bytes = _gated_http\n"
+                "socket.getaddrinfo = lambda *a, **kw: threading.Event().wait(30)\n"
+                "try:\n"
+                "    gs.generate_still(sys.argv[2], sys.argv[3], prompt=sys.argv[4], refs=[sys.argv[5]], "
+                "api_base=sys.argv[6], allow_loopback=True)\n"
+                "except sl.StudioError as e:\n"
+                "    print(f'ERROR: {e}', file=sys.stderr); sys.exit(1)\n"
+            )
+            calls_before_dns = len(recorded)
+            wd1 = subprocess.Popen(
+                [sys.executable, "-c", dns_code, HERE, sp_dns, "stills/raw/dns1.jpg", "Stalled getaddrinfo",
+                 ref_rel, api_base, dns_locked_file, dns_go_file],
+                env=self.studio.env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+            )
+            wd2 = None
+            try:
+                wait_dl = time.monotonic() + 5.0
+                while time.monotonic() < wait_dl and not os.path.exists(dns_locked_file):
+                    if wd1.poll() is not None:
+                        out, err = wd1.communicate()
+                        self.fail(f"dns-stall worker exited early ({wd1.returncode}): {out}\n{err}")
+                    time.sleep(0.01)
+                self.assertTrue(os.path.exists(dns_locked_file), "dns-stall worker did not enter locked HTTP stage")
+                wd2 = _spawn_nb3_worker(sp_dns, "stills/raw/dns2.jpg", "Waiting worker after stalled DNS")
+                _wait_flock_blocked(wd2, dns_ino)
+                t_dns0 = time.monotonic()
+                open(dns_go_file, "w").close()
+                wd1_out, wd1_err = wd1.communicate(timeout=5)
+                self.assertLess(time.monotonic() - t_dns0, 2.5)
+                self.assertEqual(wd1.returncode, 1, f"{wd1_out}\n{wd1_err}")
+                self.assertIn("TimeoutError", wd1_err)
+                with open(os.path.join(sp_dns, sl.SPEND_LOG_REL), encoding="utf-8") as sf:
+                    dns_rows = [json.loads(line) for line in sf.read().splitlines() if line.strip()]
+                self.assertEqual(len(dns_rows), 1)
+                self.assertEqual(dns_rows[0]["status"], "ambiguous")
+                self.assertEqual(dns_rows[0]["actual_micro_usd"], 2_660_000)
+                self.assertEqual(sl.read_spend_total_micro(sp_dns), 2_660_000)
+                wd2_out, wd2_err = wd2.communicate(timeout=5)
+                self.assertEqual(wd2.returncode, 1, f"{wd2_out}\n{wd2_err}")
+                self.assertIn("unverified measured spend", wd2_err)
+                self.assertEqual(len(recorded), calls_before_dns)
+            finally:
+                for proc in (wd1, wd2):
+                    if proc is not None and proc.poll() is None:
+                        proc.kill()
+                        proc.wait(timeout=5)
+                shutil.rmtree(dns_dir, ignore_errors=True)
+
+            sp_edge = self.script_approved_project("solara-nb3-usage-edges")
+            edit_json(os.path.join(sp_edge, "manifest.json"), lambda m: m.update(budget_usd_cap=20))
+            ffmpeg("-f", "lavfi", "-i", "color=c=0x2266aa:s=160x200", "-frames:v", "1", os.path.join(sp_edge, ref_rel))
+            edge_sha = sl.sha256_file(os.path.join(sp_edge, ref_rel))
+            self.studio.ok("gate.py", "approve-stills-spend", sp_edge, "--estimated-spend-usd", "15.00",
+                           "--by", "Test Producer")
+            self.studio.ok("gate.py", "approve-still-inputs", sp_edge, "--by", "Test Producer",
+                           "--ref", f"{ref_rel}={edge_sha}")
+            mode_box["mode"] = "under_hold"
+            r_under = gs.generate_still(sp_edge, "stills/raw/e1.jpg", prompt="Under hold", refs=[ref_rel],
+                                        api_base=api_base, allow_loopback=True)
+            self.assertEqual(r_under["spend_usd"], 2.66)
+            mode_box["mode"] = "under_hold"
+            with mock.patch.object(gs, "_transcode_image", side_effect=sl.StudioError("transcode fail")):
+                with self.assertRaises(sl.StudioError):
+                    gs.generate_still(sp_edge, "stills/raw/e1_fail.jpg", prompt="Transcode fail preserves evidence",
+                                      refs=[ref_rel], api_base=api_base, allow_loopback=True)
+            with open(os.path.join(sp_edge, sl.SPEND_LOG_REL), encoding="utf-8") as sf:
+                ev_rows = [json.loads(line) for line in sf if line.strip()]
+            self.assertEqual(ev_rows[-1]["status"], "ambiguous")
+            self.assertEqual(ev_rows[-1]["response_id"], "mock-gemini-resp-1")
+            self.assertEqual(ev_rows[-1]["measured_micro_usd"], 117_900)
+            self.studio.ok("gate.py", "reconcile-still-spend", sp_edge, "--reservation", ev_rows[-1]["reservation_id"],
+                           "--actual-spend-usd", "0.1179", "--by", "Test Producer",
+                           "--note", "Matched mock-gemini-resp-1 $0.1179")
+            with open(os.path.join(sp_edge, sl.SPEND_LOG_REL), encoding="utf-8") as sf:
+                ev_after = [json.loads(line) for line in sf.read().splitlines() if line.strip()]
+            self.assertEqual(ev_after[-1]["status"], "committed")
+            self.assertEqual(ev_after[-1]["reconciled"]["verified_billed_usd"], 0.1179)
+            self.assertEqual(ev_after[-1]["actual_micro_usd"], 2_660_000)
+            mode_box["mode"] = "overflow_usage"
+            r_ovf = gs.generate_still(sp_edge, "stills/raw/e4.jpg", prompt="Overflow count", refs=[ref_rel],
+                                      api_base=api_base, allow_loopback=True)
+            self.assertEqual(r_ovf["spend_usd"], 3.0)
+            self.assertFalse(r_ovf["usage_measured"])
+            self.assertTrue(r_ovf["reservation_id"].startswith("res-"))
+            calls_after_ovf = len(recorded)
+            with self.assertRaises(sl.StudioError) as cm_ovf_block:
+                gs.generate_still(sp_edge, "stills/raw/e5.jpg", prompt="Blocked after overflow", refs=[ref_rel],
+                                  api_base=api_base, allow_loopback=True)
+            self.assertIn("unverified measured spend", str(cm_ovf_block.exception))
+            self.assertEqual(len(recorded), calls_after_ovf)
+            self.studio.ok("gate.py", "reconcile-still-spend", sp_edge, "--reservation", r_ovf["reservation_id"],
+                           "--actual-spend-usd", "3.00", "--by", "Test Producer",
+                           "--note", "Verified $3.00 after 5000-digit parser sentinel")
+            self.assertEqual(sl.read_spend_total_micro(sp_edge), 8_320_000)
+            out_buf = io.StringIO()
+            err_buf = io.StringIO()
+            with mock.patch.object(sys, "argv", ["generate_still.py", sp_edge, "--out", "stills/raw/e5_cli.jpg",
+                                                 "--prompt", "CLI unresolved warning", "--ref", ref_rel]), \
+                 mock.patch.object(gs, "generate_still", return_value=r_ovf), \
+                 contextlib.redirect_stdout(out_buf), contextlib.redirect_stderr(err_buf):
+                gs.main()
+            self.assertIn(f"RESERVATION_ID {r_ovf['reservation_id']}", out_buf.getvalue())
+            self.assertIn("USAGE_STATUS unresolved", out_buf.getvalue())
+            self.assertIn(f"WARNING: unresolved billing for reservation {r_ovf['reservation_id']}", err_buf.getvalue())
+
+            sp_no_img = self.script_approved_project("solara-nb3-over-no-img")
+            edit_json(os.path.join(sp_no_img, "manifest.json"), lambda m: m.update(budget_usd_cap=10))
+            ffmpeg("-f", "lavfi", "-i", "color=c=0x2266aa:s=160x200", "-frames:v", "1", os.path.join(sp_no_img, ref_rel))
+            no_img_sha = sl.sha256_file(os.path.join(sp_no_img, ref_rel))
+            self.studio.ok("gate.py", "approve-stills-spend", sp_no_img, "--estimated-spend-usd", "9.00",
+                           "--by", "Test Producer")
+            self.studio.ok("gate.py", "approve-still-inputs", sp_no_img, "--by", "Test Producer",
+                           "--ref", f"{ref_rel}={no_img_sha}")
+            mode_box["mode"] = "over_hold_no_image"
+            with self.assertRaises(sl.StudioError):
+                gs.generate_still(sp_no_img, "stills/raw/e3.jpg", prompt="No image", refs=[ref_rel],
+                                  api_base=api_base, allow_loopback=True)
+            self.assertEqual(sl.read_spend_total_micro(sp_no_img), 3_150_000)
+            calls_after_no_img = len(recorded)
+            mode_box["mode"] = "ok"
+            with self.assertRaises(sl.StudioError) as cm_no_img_block:
+                gs.generate_still(sp_no_img, "stills/raw/e3_next.jpg", prompt="Blocked after ambiguous", refs=[ref_rel],
+                                  api_base=api_base, allow_loopback=True)
+            self.assertIn("unverified measured spend", str(cm_no_img_block.exception))
+            self.assertEqual(len(recorded), calls_after_no_img)
+
+            sp_mal = self.script_approved_project("solara-nb3-malformed-over")
+            edit_json(os.path.join(sp_mal, "manifest.json"), lambda m: m.update(budget_usd_cap=10))
+            ffmpeg("-f", "lavfi", "-i", "color=c=0x226688:s=160x200", "-frames:v", "1", os.path.join(sp_mal, ref_rel))
+            mal_sha = sl.sha256_file(os.path.join(sp_mal, ref_rel))
+            self.studio.ok("gate.py", "approve-stills-spend", sp_mal, "--estimated-spend-usd", "9.00",
+                           "--by", "Test Producer")
+            self.studio.ok("gate.py", "approve-still-inputs", sp_mal, "--by", "Test Producer",
+                           "--ref", f"{ref_rel}={mal_sha}")
+            mode_box["mode"] = "malformed_and_over"
+            r_mal = gs.generate_still(sp_mal, "stills/raw/m1.jpg", prompt="Malformed prompt count", refs=[ref_rel],
+                                      api_base=api_base, allow_loopback=True)
+            self.assertEqual(r_mal["spend_usd"], 3.3)
+            calls_after_mal = len(recorded)
+            mode_box["mode"] = "ok"
+            with self.assertRaises(sl.StudioError) as cm_mal_block:
+                gs.generate_still(sp_mal, "stills/raw/m2.jpg", prompt="Blocked after malformed usage", refs=[ref_rel],
+                                  api_base=api_base, allow_loopback=True)
+            self.assertIn("unverified measured spend", str(cm_mal_block.exception))
+            self.assertEqual(len(recorded), calls_after_mal)
+            with open(os.path.join(sp_mal, sl.SPEND_LOG_REL), encoding="utf-8") as sf:
+                mal_rid = json.loads(sf.readline())["reservation_id"]
+            self.studio.ok("gate.py", "reconcile-still-spend", sp_mal, "--reservation", mal_rid,
+                           "--actual-spend-usd", "2.66", "--by", "Test Producer",
+                           "--note", "Invoice verified $2.66 below $3.30 recorded",
+                           "--ref", "https://billing.example/invoices/mal-1")
+            with open(os.path.join(sp_mal, sl.SPEND_LOG_REL), encoding="utf-8") as sf:
+                mal_row = json.loads(sf.readline())
+            self.assertEqual(mal_row["reconciled"]["verified_billed_usd"], 2.66)
+            self.assertEqual(mal_row["actual_micro_usd"], 3_300_000)
+            self.assertEqual(sl.read_spend_total_micro(sp_mal), 3_300_000)
+            r_mal_next = gs.generate_still(sp_mal, "stills/raw/m2.jpg", prompt="Allowed after reconcile", refs=[ref_rel],
+                                           api_base=api_base, allow_loopback=True)
+            self.assertEqual(r_mal_next["cumulative_usd"], 5.96)
+            sp_img_fail = self.script_approved_project("solara-nb3-img-zero-over")
+            edit_json(os.path.join(sp_img_fail, "manifest.json"), lambda m: m.update(budget_usd_cap=10))
+            ffmpeg("-f", "lavfi", "-i", "color=c=0x884422:s=160x200", "-frames:v", "1", os.path.join(sp_img_fail, ref_rel))
+            img_fail_sha = sl.sha256_file(os.path.join(sp_img_fail, ref_rel))
+            self.studio.ok("gate.py", "approve-stills-spend", sp_img_fail, "--estimated-spend-usd", "6.00",
+                           "--by", "Test Producer")
+            self.studio.ok("gate.py", "approve-still-inputs", sp_img_fail, "--by", "Test Producer",
+                           "--ref", f"{ref_rel}={img_fail_sha}")
+            mode_box["mode"] = "image_zero_img_tok_over"
+            with mock.patch.object(sl, "raise_still_reservation", side_effect=sl.StudioError("transient write fail")):
+                with self.assertRaises(sl.StudioError):
+                    gs.generate_still(sp_img_fail, "stills/raw/z1.jpg", prompt="Zero image tokens overage fail",
+                                      refs=[ref_rel], api_base=api_base, allow_loopback=True)
+            calls_after_img_fail = len(recorded)
+            mode_box["mode"] = "ok"
+            with self.assertRaises(sl.StudioError) as cm_img_fail_block:
+                gs.generate_still(sp_img_fail, "stills/raw/z2.jpg", prompt="Blocked after zero image token ambiguous",
+                                  refs=[ref_rel], api_base=api_base, allow_loopback=True)
+            self.assertIn("unverified measured spend", str(cm_img_fail_block.exception))
+            self.assertEqual(len(recorded), calls_after_img_fail)
+            self.assertEqual(
+                gs.nb3_measure_usage({"usageMetadata": {"candidatesTokensDetails": [{"modality": "IMAGE", "tokenCount": 10**400}]}}),
+                (0, False),
+            )
+            self.assertEqual(
+                gs.nb3_measure_usage({
+                    "usageMetadata": {
+                        "promptTokenCount": 100,
+                        "candidatesTokenCount": 100,
+                        "candidatesTokensDetails": [{"modality": "AUDIO", "tokenCount": 100}],
+                        "totalTokenCount": 200,
+                    }
+                })[1],
+                False,
+            )
+            self.assertEqual(
+                gs.nb3_measure_usage({
+                    "usageMetadata": {
+                        "promptTokenCount": 100,
+                        "candidatesTokenCount": 50,
+                        "candidatesTokensDetails": [{"modality": "IMAGE", "tokenCount": 100}],
+                        "totalTokenCount": 200,
+                    }
+                })[1],
+                False,
+            )
+            self.assertEqual(
+                gs.nb3_measure_usage({
+                    "usageMetadata": {
+                        "promptTokenCount": 500,
+                        "thoughtsTokenCount": 500,
+                        "candidatesTokensDetails": [{"modality": "IMAGE", "tokenCount": 3_780}],
+                        "totalTokenCount": 4_780,
+                    }
+                }),
+                (117_900, True),
+            )
+            self.assertEqual(
+                gs.nb3_measure_usage({
+                    "usageMetadata": {
+                        "promptTokenCount": 500,
+                        "thoughtsTokenCount": 500,
+                        "candidatesTokensDetails": [{"modality": "TEXT", "tokenCount": 50}],
+                        "totalTokenCount": 1_050,
+                    }
+                })[1],
+                False,
+            )
+            self.assertEqual(
+                gs.nb3_measure_usage({
+                    "usageMetadata": {
+                        "promptTokenCount": 500,
+                        "candidatesTokenCount": 50,
+                        "candidatesTokensDetails": [{"modality": "TEXT", "tokenCount": 50}],
+                        "totalTokenCount": 4_830,
+                    }
+                })[1],
+                False,
+            )
+            self.assertEqual(
+                gs.nb3_measure_usage({
+                    "usageMetadata": {
+                        "promptTokenCount": 500,
+                        "thoughtsTokenCount": 500,
+                        "totalTokenCount": 1_001,
+                    }
+                })[1],
+                False,
+            )
+            self.assertEqual(
+                gs.nb3_measure_usage({
+                    "usageMetadata": {
+                        "promptTokenCount": 500,
+                        "thoughtsTokenCount": 500,
+                        "candidatesTokensDetails": [{"modality": "IMAGE", "tokenCount": 0}],
+                        "totalTokenCount": 10_000,
+                    }
+                })[1],
+                False,
+            )
+            self.assertEqual(
+                gs.nb3_measure_usage({
+                    "usageMetadata": {
+                        "promptTokenCount": 500,
+                        "totalTokenCount": 1_620,
+                    }
+                }, image_size="1K")[1],
+                True,
+            )
+            self.assertEqual(
+                gs.nb3_measure_usage({
+                    "usageMetadata": {
+                        "promptTokenCount": 500,
+                        "totalTokenCount": 1_619,
+                    }
+                }, image_size="1K")[1],
+                False,
+            )
+            self.assertEqual(
+                gs.nb3_measure_usage({
+                    "usageMetadata": {
+                        "promptTokenCount": 500,
+                        "totalTokenCount": 2_180,
+                    }
+                }, image_size="2K")[1],
+                True,
+            )
+            mode_box["mode"] = "ok"
 
             vp = self.script_approved_project("solara-prod-ledger-exposure")
             edit_json(os.path.join(vp, "manifest.json"), lambda m: m.update(budget_usd_cap=10))
@@ -3400,7 +4385,7 @@ class StudioTests(unittest.TestCase):
             f_slug = "solara-decimal-cap-floor"
             self.studio.ok("init_project.py", "--slug", f_slug, "--brand", BRAND, "--format", "product-stunt",
                            "--workflow", "stills", "--budget-usd-cap", sub_ceil_str, "--root", self.root)
-            self.assertEqual(read_json(os.path.join(self.root, f_slug, "manifest.json"))["budget_usd_cap"], 0.159999)
+            self.assertEqual(read_json(os.path.join(self.root, f_slug, "manifest.json"))["budget_usd_cap"], 2.659999)
         finally:
             srv.shutdown()
             srv.server_close()

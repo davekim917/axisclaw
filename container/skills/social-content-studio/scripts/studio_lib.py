@@ -2500,20 +2500,25 @@ def assert_input_whitelists(cmd):
         raise StudioError("internal: ffprobe must name exactly one -i input")
 
 
-def run(cmd, check=True):
+def run(cmd, check=True, timeout=None):
     assert_input_whitelists(cmd)
-    p = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, stdin=subprocess.DEVNULL, text=True)
+    try:
+        p = subprocess.run(
+            cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, stdin=subprocess.DEVNULL, text=True, timeout=timeout
+        )
+    except subprocess.TimeoutExpired:
+        raise StudioError(f"command timed out after {timeout}s: {' '.join(cmd[:6])} ...")
     if check and p.returncode != 0:
         tail = "\n".join(p.stderr.strip().splitlines()[-15:])
         raise StudioError(f"command failed ({p.returncode}): {' '.join(cmd[:6])} ...\n{tail}")
     return p
 
 
-def ffprobe(path, kind="video"):
+def ffprobe(path, kind="video", *, timeout=None):
     """Probe one media file through the whitelists; a video must also demux as MP4/MOV."""
     require_tools("ffprobe")
     p = run(["ffprobe", "-v", "error", "-print_format", "json", "-show_format", "-show_streams",
-             *media_input(kind, path)], check=False)
+             *media_input(kind, path)], check=False, timeout=timeout)
     if p.returncode != 0:
         tail = "\n".join(p.stderr.strip().splitlines()[-3:])
         raise StudioError(
@@ -2557,9 +2562,9 @@ def filter_path(p):
     return p
 
 
-def _display_rotation_deg(snap_path, stream):
+def _display_rotation_deg(snap_path, stream, *, timeout=None):
     p = run(["ffprobe", "-v", "error", "-print_format", "json", "-show_frames",
-             "-read_intervals", "%+#1", *media_input("image", snap_path)], check=False)
+             "-read_intervals", "%+#1", *media_input("image", snap_path)], check=False, timeout=timeout)
     frame_sd = []
     if p.returncode == 0 and p.stdout.strip():
         frames = json.loads(p.stdout).get("frames", [])
@@ -2574,14 +2579,14 @@ def _display_rotation_deg(snap_path, stream):
     return 0.0
 
 
-def probe_image_size(snap_path, *, min_dim=MIN_IMAGE_DIM_PX):
+def probe_image_size(snap_path, *, min_dim=MIN_IMAGE_DIM_PX, timeout=None):
     """Return display-oriented (width, height) for a snapshotted image via allowlisted ffprobe."""
-    info = ffprobe(snap_path, kind="image")
+    info = ffprobe(snap_path, kind="image", timeout=timeout)
     stream = next((s for s in info.get("streams", []) if s.get("codec_type") == "video"), None)
     if not stream:
         raise StudioError(f"{os.path.basename(snap_path)} contains no decodable image stream")
     w, h = int(stream.get("width") or 0), int(stream.get("height") or 0)
-    if abs(int(round(_display_rotation_deg(snap_path, stream)))) % 180 == 90:
+    if abs(int(round(_display_rotation_deg(snap_path, stream, timeout=timeout)))) % 180 == 90:
         w, h = h, w
     if w < min_dim or h < min_dim:
         raise StudioError(f"image dimensions {w}x{h} are smaller than {min_dim}x{min_dim}")
@@ -2844,12 +2849,36 @@ def _make_deadline_response_class(deadline):
     return _DeadlineHTTPResponse
 
 
+def _deadline_getaddrinfo(host, port, deadline):
+    rem = deadline - time.monotonic()
+    if rem <= 0:
+        raise TimeoutError("HTTP transfer deadline exceeded")
+    done = threading.Event()
+    box = {}
+
+    def _resolve():
+        try:
+            box["res"] = socket.getaddrinfo(host, port, 0, socket.SOCK_STREAM)
+        except BaseException as exc:
+            box["exc"] = exc
+        finally:
+            done.set()
+
+    threading.Thread(target=_resolve, daemon=True).start()
+    rem = deadline - time.monotonic()
+    if rem <= 0 or not done.wait(rem):
+        raise TimeoutError("HTTP transfer deadline exceeded")
+    if "exc" in box:
+        raise box["exc"]
+    return box["res"]
+
+
 def _deadline_create_connection(address, timeout=None, source_address=None, *, deadline=None):
     if deadline is None:
         return socket.create_connection(address, timeout, source_address)
     host, port = address
     last_exc = None
-    for af, socktype, proto, _canonname, sa in socket.getaddrinfo(host, port, 0, socket.SOCK_STREAM):
+    for af, socktype, proto, _canonname, sa in _deadline_getaddrinfo(host, port, deadline):
         rem = deadline - time.monotonic()
         if rem <= 0:
             raise TimeoutError("HTTP transfer deadline exceeded")
@@ -3475,6 +3504,29 @@ def _spend_entry_micro(rec):
     return val
 
 
+def is_unresolved_still_spend_entry(rec):
+    """True when a spend-log row's measured cost is unresolved and must block further spend."""
+    if rec.get("model") != "gemini-nano-banana-3":
+        return False
+    st = rec.get("status")
+    if st in ("reserved", "ambiguous"):
+        return True
+    return st == "committed" and rec.get("usage_measured") is not True and not isinstance(rec.get("reconciled"), dict)
+
+
+def assert_no_unresolved_still_spend(entries, *, action="paid still"):
+    """Fail closed if any spend-log entry has unverified measured spend."""
+    for e in entries:
+        if is_unresolved_still_spend_entry(e):
+            st = e.get("status")
+            rid = e.get("reservation_id") or "<unknown>"
+            raise StudioError(
+                f"{action} blocked: unresolved {st} gemini-nano-banana-3 reservation {rid!r} "
+                f"in {SPEND_LOG_REL} has unverified measured spend; reconcile with "
+                "`gate.py reconcile-still-spend` using provider billing evidence before continuing"
+            )
+
+
 def read_spend_total_micro(project_dir):
     """Return conservative micro-USD sum (committed + ambiguous + active reservations) under project_lock."""
     with project_lock(project_dir) as lock_fd:
@@ -3482,6 +3534,17 @@ def read_spend_total_micro(project_dir):
         if manifest is None:
             raise StudioError(f"{MANIFEST_REL} not found in {project_dir}")
         entries = _read_spend_entries_locked(project_dir, manifest, root_fd=lock_fd)
+        return sum(_spend_entry_micro(e) for e in entries)
+
+
+def read_resolved_spend_total_micro(project_dir, *, action="production start"):
+    """Return micro-USD spend total after failing closed on any unresolved still-spend entry."""
+    with project_lock(project_dir) as lock_fd:
+        manifest = _load_manifest_from_fd(lock_fd)
+        if manifest is None:
+            raise StudioError(f"{MANIFEST_REL} not found in {project_dir}")
+        entries = _read_spend_entries_locked(project_dir, manifest, root_fd=lock_fd)
+        assert_no_unresolved_still_spend(entries, action=action)
         return sum(_spend_entry_micro(e) for e in entries)
 
 
@@ -3556,7 +3619,12 @@ def preflight_still_spend_locked(
     for idx, extra_rel in enumerate(extra_out_paths):
         slot_specs.append((extra_rel, "--meta-out" if idx == 0 else f"extra_out[{idx}]"))
     checked_parts = []
+    for ref_rel, _ref_sha in ref_digests:
+        if isinstance(ref_rel, str) and ref_rel.splitlines() != [ref_rel]:
+            raise StudioError(f"--ref: {ref_rel!r} contains a line separator")
     for rel, what in slot_specs:
+        if isinstance(rel, str) and rel.splitlines() != [rel]:
+            raise StudioError(f"{what}: {rel!r} contains a line separator")
         parts = check_rel(rel, what)
         for prev_parts, prev_what in checked_parts:
             if _paths_overlap(parts, prev_parts):
@@ -3571,6 +3639,7 @@ def preflight_still_spend_locked(
             f"${micro_to_usd(cost_micro_usd):.4f} = ${micro_to_usd(current_micro + cost_micro_usd):.4f} "
             f"exceeds approved cap ${micro_to_usd(cap_micro):.2f}. Get fresh human spend approval before continuing."
         )
+    assert_no_unresolved_still_spend(entries, action="paid still")
     return manifest, entries, current_micro, cap_micro
 
 
@@ -3599,6 +3668,14 @@ def preflight_still_spend(
             root_fd=lock_fd,
         )
         return current_micro, cap_micro
+
+
+def _check_printable_ascii(val, what):
+    if not isinstance(val, str):
+        raise StudioError(f"{what} must be a string")
+    if any(ord(ch) < 0x20 or ord(ch) > 0x7E for ch in val):
+        raise StudioError(f"{what} must contain only printable ASCII characters")
+    return val.strip()
 
 
 def reserve_still_spend(
@@ -3708,6 +3785,38 @@ def reserve_still_spend(
         return rid, current_micro, cap_micro
 
 
+def raise_still_reservation(project_dir, reservation_id, *, cost_micro_usd, extra=None):
+    """Raise a reserved spend entry's cost monotonically with fsync."""
+    if not isinstance(cost_micro_usd, int) or isinstance(cost_micro_usd, bool) or cost_micro_usd <= 0:
+        raise StudioError(f"cost_micro_usd must be a positive integer (got {cost_micro_usd!r})")
+    with project_lock(project_dir) as lock_fd:
+        manifest = _load_manifest_from_fd(lock_fd)
+        if manifest is None:
+            raise StudioError(f"{MANIFEST_REL} not found in {project_dir}")
+        entries = _read_spend_entries_locked(project_dir, manifest, root_fd=lock_fd)
+        target_entry = None
+        for e in entries:
+            if e.get("reservation_id") == reservation_id:
+                target_entry = e
+                break
+        if target_entry is None:
+            raise StudioError(f"spend reservation {reservation_id!r} not found in {SPEND_LOG_REL}")
+        if target_entry.get("status") != "reserved":
+            raise StudioError(f"refusing to raise non-reserved spend entry {reservation_id!r}")
+        existing = _spend_entry_micro(target_entry)
+        if cost_micro_usd <= existing:
+            return sum(_spend_entry_micro(e) for e in entries)
+        if isinstance(extra, dict):
+            for k in ("response_id", "measured_micro_usd", "measured_usd"):
+                if k in extra:
+                    target_entry[k] = extra[k]
+        target_entry["estimated_micro_usd"] = cost_micro_usd
+        target_entry["estimated_usd"] = micro_to_usd(cost_micro_usd)
+        payload = "".join(json.dumps(e, ensure_ascii=False) + "\n" for e in entries)
+        safe_write_text(project_dir, SPEND_LOG_REL, payload, what="spend log", fsync=True)
+        return sum(_spend_entry_micro(e) for e in entries)
+
+
 def finalize_still_spend(project_dir, reservation_id, *, status, actual_micro_usd, extra=None):
     """Update a reserved spend entry to 'committed', 'released', or 'ambiguous' atomically with fsync."""
     if status not in ("committed", "released", "ambiguous"):
@@ -3732,15 +3841,86 @@ def finalize_still_spend(project_dir, reservation_id, *, status, actual_micro_us
             raise StudioError(
                 f"refusing to downgrade committed spend reservation {reservation_id!r} to {status!r}"
             )
+        reconciled_rec = target_entry.get("reconciled")
+        if isinstance(reconciled_rec, dict):
+            actual_micro_usd = max(_spend_entry_micro(target_entry), actual_micro_usd)
         target_entry["status"] = status
         target_entry["actual_micro_usd"] = actual_micro_usd
         target_entry["actual_usd"] = micro_to_usd(actual_micro_usd)
         target_entry["finished_at"] = utc_now()
         if extra:
-            target_entry.update(extra)
+            for k, v in extra.items():
+                if isinstance(reconciled_rec, dict) and k in ("reconciled", "status", "actual_micro_usd", "actual_usd"):
+                    continue
+                target_entry[k] = v
         total_micro = sum(_spend_entry_micro(e) for e in entries)
         target_entry["cumulative_micro_usd"] = total_micro
         target_entry["cumulative_usd"] = micro_to_usd(total_micro)
         payload = "".join(json.dumps(e, ensure_ascii=False) + "\n" for e in entries)
         safe_write_text(project_dir, SPEND_LOG_REL, payload, what="spend log", fsync=True)
         return total_micro
+
+
+def reconcile_still_spend(project_dir, reservation_id, *, actual_micro_usd, by, note="", ref=""):
+    """Reconcile an unresolved still-spend entry from provider billing evidence without lowering spend."""
+    if not _nonempty_str(reservation_id):
+        raise StudioError("--reservation must name a reservation_id from stills/spend_log.jsonl")
+    clean_by = _check_printable_ascii(by, "--by")
+    if not clean_by:
+        raise StudioError("--by must name the human who approved this spend reconciliation")
+    clean_note = _check_printable_ascii(note, "--note")
+    clean_ref = _check_printable_ascii(ref, "--ref")
+    if not clean_note and not clean_ref:
+        raise StudioError("pass --note or --ref documenting the provider billing evidence")
+    if not isinstance(actual_micro_usd, int) or isinstance(actual_micro_usd, bool) or actual_micro_usd < 0:
+        raise StudioError(f"actual_micro_usd must be a non-negative integer (got {actual_micro_usd!r})")
+    with project_lock(project_dir) as lock_fd:
+        manifest = _load_manifest_from_fd(lock_fd)
+        if manifest is None:
+            raise StudioError(f"{MANIFEST_REL} not found in {project_dir}")
+        entries = _read_spend_entries_locked(project_dir, manifest, root_fd=lock_fd)
+        target_entry = None
+        for e in entries:
+            if e.get("reservation_id") == reservation_id:
+                target_entry = e
+                break
+        if target_entry is None:
+            raise StudioError(f"spend reservation {reservation_id!r} not found in {SPEND_LOG_REL}")
+        if not is_unresolved_still_spend_entry(target_entry):
+            raise StudioError(
+                f"spend reservation {reservation_id!r} is not an unresolved spend entry "
+                f"(status={target_entry.get('status')!r}, model={target_entry.get('model')!r})"
+            )
+        prior_status = target_entry.get("status")
+        prior_micro = _spend_entry_micro(target_entry)
+        est_micro = target_entry.get("estimated_micro_usd")
+        floor_micro = prior_micro
+        if isinstance(est_micro, int) and not isinstance(est_micro, bool) and est_micro > floor_micro:
+            floor_micro = est_micro
+        retained_micro = max(floor_micro, actual_micro_usd)
+        now = utc_now()
+        target_entry["status"] = "committed"
+        target_entry["actual_micro_usd"] = retained_micro
+        target_entry["actual_usd"] = micro_to_usd(retained_micro)
+        if not target_entry.get("finished_at"):
+            target_entry["finished_at"] = now
+        rec_meta = {
+            "by": clean_by,
+            "at": now,
+            "prior_status": prior_status,
+            "prior_micro_usd": prior_micro,
+            "verified_billed_micro_usd": actual_micro_usd,
+            "verified_billed_usd": micro_to_usd(actual_micro_usd),
+            "retained_micro_usd": retained_micro,
+            "retained_usd": micro_to_usd(retained_micro),
+            "note": clean_note,
+        }
+        if clean_ref:
+            rec_meta["ref"] = clean_ref
+        target_entry["reconciled"] = rec_meta
+        total_micro = sum(_spend_entry_micro(e) for e in entries)
+        target_entry["cumulative_micro_usd"] = total_micro
+        target_entry["cumulative_usd"] = micro_to_usd(total_micro)
+        payload = "".join(json.dumps(e, ensure_ascii=False) + "\n" for e in entries)
+        safe_write_text(project_dir, SPEND_LOG_REL, payload, what="spend log", fsync=True)
+        return dict(target_entry), total_micro

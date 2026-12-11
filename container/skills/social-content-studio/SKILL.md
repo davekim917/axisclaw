@@ -256,7 +256,14 @@ clears every approval downstream of the stage it reopens to:
    records: `gate.py approve-stills-spend <project> --estimated-spend-usd <n> --by "<approver>" [--ref <link>]
    [--budget-usd-cap <new cap>] [--destination <dest> --thread <thread>]`. `manifest.json` records that human
    approval (never self-authored without a real human message); `scripts/generate_still.py` refuses to run
-   without it or if cumulative micro-USD spend would exceed the recorded cap. Mark every video shot whose still
+   without it or if cumulative micro-USD spend would exceed the recorded cap. If a default-model paid still
+   leaves an unresolved spend row (`reserved`, `ambiguous`, or unmeasured `committed`) in
+   `stills/spend_log.jsonl`, further paid stills, `--dry-run`, Gate 3 `start-production`, and
+   `reopen --to production` stay blocked until the in-flight command has exited and a human verifies the
+   provider billing evidence and records the billed amount via `gate.py reconcile-still-spend <project>
+   --reservation <id> --actual-spend-usd <n> --by "<approver>" --note "<billing evidence>" [--ref <link>]`
+   (the ledger records the verified bill and retains `max(hold, recorded exposure, verified bill)` so spend is
+   never lowered). Mark every video shot whose still
    came from a paid API `"paid_still": true`; `approve-animatic` and `preflight_cut.py` refuse those shots
    without the approval.
 4. Set each shot's `still_path` (and a scratch `audio_path` or `music_bed`), then build and check the animatic:
@@ -294,8 +301,9 @@ clears every approval downstream of the stage it reopens to:
 
 1. Estimate spend from the providers' current prices, get the human spend approval, then run
    `gate.py start-production <project> --estimated-spend-usd <n> --by "<approver>"`. It refuses when the approved
-   stills spend plus this estimate exceeds the cap. Raising `--budget-usd-cap` needs a human spend approval,
-   named in `--by`.
+   stills spend plus this estimate exceeds the cap, or while any unresolved default-model still-spend entry
+   remains in `stills/spend_log.jsonl` (reconcile first with `gate.py reconcile-still-spend`; `reopen --to
+   production` enforces the same check). Raising `--budget-usd-cap` needs a human spend approval, named in `--by`.
 2. Generate motion per `engine-routing.md`: prefer the **3D CGI + HyperFrames route**
    (`references/blender-modal-pipeline.md`: Blender Cycles + Mantaflow FLIP CPU-bake/GPU-render split,
    pure-vector CAD/print-flat packaging, CC0 Poly Haven assets via `scripts/fetch_polyhaven.py`,

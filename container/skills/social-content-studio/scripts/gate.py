@@ -7,6 +7,7 @@ Record an explicit, append-only gate transition in <project>/manifest.json.
   approve-still-inputs  record SHA-256 of verified non-print-flat --ref / --prompt-file inputs before paid generation
   prepare-send          stage the exact bytes for send_file and print its explicit route (animatic | ship | still)
   approve-stills-spend  in script_approved (or pitch when workflow=stills), no transition (human approval BEFORE any paid still call)
+  reconcile-still-spend record verified provider billing for an unresolved default-model still reservation (retains >= hold)
   record-still-critic   records a blind 100% macro still critic verdict (SHIP | KILL) bound to image + proof receipt SHA-256
   approve-animatic      script_approved -> animatic_approved  (only the bytes prepare-send showed, re-hashed now)
   start-production      animatic_approved -> production       (records the production spend approval)
@@ -421,6 +422,18 @@ def cmd_approve_stills_spend(project, m, args):
     m["estimated_spend_usd"] = est
 
 
+def cmd_reconcile_still_spend(project, _m, args):
+    actual_micro = sl.usd_to_micro(args.actual_spend_usd, rounding="ceil")
+    return sl.reconcile_still_spend(
+        project,
+        args.reservation,
+        actual_micro_usd=actual_micro,
+        by=args.by,
+        note=args.note,
+        ref=args.ref,
+    )
+
+
 def cmd_approve_animatic(project, m, args):
     sl.media_path(project, args.animatic, "video", what="--animatic")
     require_from(m, "script_approved", "animatic_approved")
@@ -465,7 +478,7 @@ def cmd_start_production(project, m, args):
     cap_raw = m["budget_usd_cap"] if args.budget_usd_cap is None else args.budget_usd_cap
     cap_micro = sl.usd_to_micro(cap_raw, rounding="floor")
     stills_est_micro = sl.usd_to_micro(stills_estimate(m), rounding="ceil")
-    ledger_micro = sl.read_spend_total_micro(project)
+    ledger_micro = sl.read_resolved_spend_total_micro(project, action="start-production")
     stills_micro = max(stills_est_micro, ledger_micro)
     stills = sl.micro_to_usd(stills_micro)
     est = sl.micro_to_usd(prod_micro)
@@ -521,6 +534,17 @@ def cmd_record_critic(project, m, args):
 
 def cmd_reopen(project, m, args):
     sl.transition(m, args.to, args.by, args.note, reopen=True)
+    if args.to == "production":
+        ledger_micro = sl.read_resolved_spend_total_micro(project, action="reopen --to production")
+        stills_micro = max(sl.usd_to_micro(stills_estimate(m), rounding="ceil"), ledger_micro)
+        prod_micro = sl.usd_to_micro(m["approvals"].get("spend", {}).get("estimated_usd", 0), rounding="ceil")
+        cap_micro = sl.usd_to_micro(m["budget_usd_cap"], rounding="floor")
+        if stills_micro + prod_micro > cap_micro:
+            raise sl.StudioError(
+                f"stills spend {_fmt_usd(stills_micro)} + production estimate {_fmt_usd(prod_micro)} = "
+                f"{_fmt_usd(stills_micro + prod_micro)} exceeds the {_fmt_usd(cap_micro)} cap; "
+                "reopen --to animatic_approved and run start-production with a fresh human spend approval."
+            )
     m["frozen"]["candidate_sha256"] = None
     m["frozen"]["candidate_path"] = None
     m["frozen"].pop("safe_zone_policy_id", None)
@@ -534,10 +558,13 @@ def cmd_reopen(project, m, args):
         m["shown"]["animatic"] = None
     if args.to == "pitch":
         m["approvals"].pop("script", None)
-    m["estimated_spend_usd"] = sl.micro_to_usd(
-        sl.usd_to_micro(stills_estimate(m), rounding="ceil")
-        + sl.usd_to_micro(m["approvals"].get("spend", {}).get("estimated_usd", 0), rounding="ceil")
-    )
+    if args.to == "production":
+        m["estimated_spend_usd"] = sl.micro_to_usd(stills_micro + prod_micro)
+    else:
+        m["estimated_spend_usd"] = sl.micro_to_usd(
+            sl.usd_to_micro(stills_estimate(m), rounding="ceil")
+            + sl.usd_to_micro(m["approvals"].get("spend", {}).get("estimated_usd", 0), rounding="ceil")
+        )
 
 
 COMMANDS = {
@@ -603,6 +630,10 @@ def main():
     sp.add_argument("--destination", default="", help="stills workflow: originating chat destination name for send_file")
     sp.add_argument("--thread", default="", help="stills workflow: originating thread id or https permalink")
     sp.add_argument("--thread-key", default="", help="stills workflow: send_file thread_key (default studio-<slug>)")
+    sp = add("reconcile-still-spend", "Record verified provider billing for an unresolved default-model still reservation (retains >= hold)")
+    sp.add_argument("--reservation", required=True, help="Unresolved reservation_id from stills/spend_log.jsonl")
+    sp.add_argument("--actual-spend-usd", required=True, help="Verified billed amount in decimal USD (ledger retains max(hold, exposure, verified))")
+    sp.add_argument("--ref", default="", help="Approval or provider billing evidence permalink")
     sp = add("approve-animatic", "Gate 2: animatic approved")
     sp.add_argument("--animatic", required=True, help="Project-relative path of the approved animatic MP4")
     sp.add_argument("--sha256", required=True, help="SHA-256 of the animatic shown to the human (from prepare-send)")
@@ -668,6 +699,15 @@ def main():
                 print(f"SHA256 {sha}")
                 for s in sends:
                     print("SEND_FILE " + json.dumps(s, ensure_ascii=False))
+                return
+            if args.cmd == "reconcile-still-spend":
+                entry, total_micro = cmd_reconcile_still_spend(project, m, args)
+                rec = entry["reconciled"]
+                print(
+                    f"OK reconciled {entry['reservation_id']} ({rec['prior_status']} -> committed) "
+                    f"verified {_fmt_usd(rec['verified_billed_micro_usd'])}, retained {_fmt_usd(entry['actual_micro_usd'])} "
+                    f"(cumulative {_fmt_usd(total_micro)}) by {rec['by']} at {rec['at']}"
+                )
                 return
             cmd_result = COMMANDS[args.cmd](project, m, args)
             errs = sl.validate_manifest(m)
