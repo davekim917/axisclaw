@@ -1,4 +1,6 @@
-import { describe, it, expect, beforeEach, afterEach } from 'bun:test';
+import { describe, it, expect, beforeEach, afterEach, jest } from 'bun:test';
+
+import { pathToFileURL } from 'node:url';
 
 import {
   EMPTY_RESUME_ERROR,
@@ -21,7 +23,7 @@ afterEach(() => {
   closeSessionDb();
 });
 
-type Ev = { type: string; properties: Record<string, unknown> };
+type Ev = { delayMs?: number; type: string; properties: Record<string, unknown> };
 
 /**
  * Drives `query()` without spawning `opencode serve`: a scripted SSE stream, a
@@ -40,7 +42,10 @@ function makeRuntime(script: Ev[][], sessionIds: string[]) {
     while (turnIndex < script.length) {
       const events = script[turnIndex]!;
       turnIndex += 1;
-      for (const ev of events) yield ev;
+      for (const { delayMs, ...ev } of events) {
+        if (delayMs) jest.advanceTimersByTime(delayMs);
+        yield ev;
+      }
     }
     // Nothing left to replay; park so the generator never reports `done` (which
     // the provider treats as a stream failure).
@@ -131,7 +136,7 @@ function newProvider(deps: OpenCodeRuntimeDeps): OpenCodeProvider {
   return provider;
 }
 
-async function drainUntilResult(events: AsyncGenerator<ProviderEvent>): Promise<ProviderEvent[]> {
+async function drainUntilResult(events: AsyncIterable<ProviderEvent>): Promise<ProviderEvent[]> {
   const seen: ProviderEvent[] = [];
   for await (const ev of events) {
     if (ev.type === 'activity') continue;
@@ -142,7 +147,7 @@ async function drainUntilResult(events: AsyncGenerator<ProviderEvent>): Promise<
 }
 
 /** Drains until the generator throws, returning the error. Fails if it does not. */
-async function drainExpectingThrow(events: AsyncGenerator<ProviderEvent>): Promise<Error> {
+async function drainExpectingThrow(events: AsyncIterable<ProviderEvent>): Promise<Error> {
   try {
     for await (const ev of events) {
       if (ev.type === 'result') break;
@@ -207,6 +212,7 @@ describe('OpenCodeProvider — empty-resume recovery', () => {
       const query = newProvider(deps).query({ prompt: 'hello', cwd: '/workspace/agent', model: 'Savant' });
       await drainUntilResult(query.events);
 
+      expect(query.resolvedModel).toBe('subq/subq-savant-latest');
       expect(turns.at(0)?.model).toBe('subq/subq-savant-latest');
       expect(prompts.at(0)?.model).toEqual({ providerID: 'subq', modelID: 'subq-savant-latest' });
       query.abort();
@@ -631,5 +637,110 @@ describe('OpenCodeProvider — plugin-backed system instruction layer without us
     expect(prompts[1]?.bodyKeys).not.toContain('system');
     expect(turns[1]?.systemInstructions).toContain('UNIQUE_AGENT_INSTRUCTIONS');
     retryQuery.abort();
+  });
+});
+
+describe('OpenCode stream boundaries', () => {
+  const sessionID = 'sess-parent';
+  const input = { prompt: 'hello', cwd: '/workspace', continuation: sessionID };
+  const reply = [assistantEnvelope(sessionID, 'a'), textPart(sessionID, 'a', 'part', 'done'), idle(sessionID)];
+
+  function resume(events: Ev[]) {
+    return newProvider(makeRuntime([events], []).deps).query(input);
+  }
+
+  it.each(['session.compacted', 'permission.asked', 'permission.updated', 'question.asked'])(
+    'counts %s alone as work only on the resumed session',
+    async (type) => {
+      const event = (owner: string) => ({ type, properties: { id: 'request', sessionID: owner } });
+      const active = resume([event(sessionID), idle(sessionID)]);
+      expect((await drainUntilResult(active.events)).at(-1)?.type).toBe('result');
+      const quiet = resume([event('child'), idle(sessionID)]);
+      expect((await drainExpectingThrow(quiet.events)).message).toContain(EMPTY_RESUME_ERROR);
+    },
+  );
+
+  function retry(attempt: number, owner = sessionID): Ev {
+    return {
+      type: 'session.status',
+      properties: { sessionID: owner, status: { type: 'retry', attempt, message: 'busy' } },
+    };
+  }
+
+  it('allows two retries and ignores another session reaching its limit', async () => {
+    const q = resume([retry(2), retry(3, 'child'), ...reply]);
+    expect((await drainUntilResult(q.events)).at(-1)).toMatchObject({ type: 'result', text: 'done' });
+  });
+
+  it.each([3, 4])('surfaces the retry error at attempt %i', async (attempt) => {
+    const q = resume([retry(attempt), ...reply]);
+    expect((await drainExpectingThrow(q.events)).message).toBe(`OpenCode retry limit (${attempt}): busy`);
+  });
+
+  it.each([sessionID, undefined])('surfaces session.error for %p but skips another session', async (owner) => {
+    const error = (id: string | undefined, message: string) => ({
+      type: 'session.error',
+      properties: { sessionID: id, error: { data: { message } } },
+    });
+    const q = resume([error('child', 'foreign'), error(owner, 'fatal'), ...reply]);
+    expect((await drainExpectingThrow(q.events)).message).toBe('fatal');
+  });
+
+  it('keeps a quiet turn alive on heartbeats without reporting them as work or activity', async () => {
+    jest.useFakeTimers();
+    try {
+      const beat = { type: 'server.heartbeat', properties: {}, delayMs: 60_000 };
+      const q = resume([beat, beat, ...reply]);
+      q.end();
+      const events = [];
+      for await (const event of q.events) events.push(event);
+      expect(events.filter((e) => e.type === 'activity')).toHaveLength(reply.length);
+      expect(events.at(-1)).toMatchObject({ type: 'result', text: 'done' });
+      expect((await drainExpectingThrow(resume([beat, idle(sessionID)]).events)).message).toContain(EMPTY_RESUME_ERROR);
+    } finally {
+      jest.useRealTimers();
+    }
+  });
+
+  it('times out after 90s of silence even if the next stream read returns a heartbeat', async () => {
+    jest.useFakeTimers();
+    try {
+      const q = resume([{ type: 'server.heartbeat', properties: {}, delayMs: 95_000 }, ...reply]);
+      expect((await drainExpectingThrow(q.events)).message).toBe('OpenCode event timeout (90000ms)');
+    } finally {
+      jest.useRealTimers();
+    }
+  });
+
+  it('holds pushed media until the next prompt on the same session', async () => {
+    const { deps, prompts } = makeRuntime([reply, reply], [sessionID]);
+    const query = newProvider(deps).query({
+      prompt: 'first',
+      cwd: '/workspace',
+      model: 'opencode-go/fixture',
+      effort: 'xhigh',
+    });
+    expect(query.resolvedModel).toBe('opencode-go/fixture');
+    expect(query.resolvedEffort).toBe('high');
+    const iter = query.events[Symbol.asyncIterator]();
+    expect((await iter.next()).value).toEqual({ type: 'init', continuation: sessionID });
+    query.push('next', [{ path: import.meta.path, filename: 'sketch.png', mime: 'image/png' }]);
+    query.end();
+    let results = 0;
+    for await (const event of query.events) {
+      if (event.type !== 'result') continue;
+      results++;
+      expect(prompts).toHaveLength(results);
+      expect(query.hasQueuedWork?.()).toBe(results === 1);
+    }
+    expect(results).toBe(2);
+    expect(prompts[0].parts).toEqual([{ type: 'text', text: 'first' }]);
+    expect(prompts[1]).toMatchObject({
+      sessionId: sessionID,
+      parts: [
+        { type: 'text', text: 'next' },
+        { type: 'file', filename: 'sketch.png', mime: 'image/png', url: pathToFileURL(import.meta.path).href },
+      ],
+    });
   });
 });

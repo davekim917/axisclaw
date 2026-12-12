@@ -42,7 +42,11 @@ function stubGuardPresent(present: boolean): void {
   spies.push(s);
 }
 
-const savedNoProxy = { NO_PROXY: process.env.NO_PROXY, no_proxy: process.env.no_proxy };
+const savedEnv = {
+  NO_PROXY: process.env.NO_PROXY,
+  no_proxy: process.env.no_proxy,
+  OPENCODE_SMALL_MODEL: process.env.OPENCODE_SMALL_MODEL,
+};
 
 beforeEach(() => {
   delete process.env.NO_PROXY;
@@ -57,7 +61,7 @@ beforeEach(() => {
 afterEach(() => {
   for (const s of spies.splice(0)) s.mockRestore();
   delete process.env.OPENCODE_ALLOW_UNGUARDED;
-  for (const [key, value] of Object.entries(savedNoProxy)) {
+  for (const [key, value] of Object.entries(savedEnv)) {
     if (value === undefined) delete process.env[key];
     else process.env[key] = value;
   }
@@ -532,5 +536,55 @@ describe('a required OpenCode plugin must leave its load receipt', () => {
       else process.env.NANOCLAW_OPENCODE_PLUGIN_RECEIPTS = saved;
       fs.rmSync(dir, { recursive: true, force: true });
     }
+  });
+});
+
+describe('OpenCode server configuration', () => {
+  it('sets model defaults, disables updates and snapshots and loads both custom-provider plugins', () => {
+    stubGuardPresent(true);
+    process.env.OPENCODE_SMALL_MODEL = 'subq/fixture-small';
+    const cfg = buildOpenCodeConfig({}, { model: 'subq/fixture' });
+    expect(cfg).toMatchObject({
+      model: 'subq/fixture',
+      small_model: 'subq/fixture-small',
+      autoupdate: false,
+      snapshot: false,
+      enabled_providers: ['subq'],
+    });
+    expect(cfg.plugin).toEqual([
+      MANAGED_GIT_GUARD_PLUGIN,
+      GUARD_PLUGIN,
+      APPROVED_RUN_HINT_PLUGIN,
+      GEMINI_REQUEST_SCHEMA_PLUGIN,
+      SYSTEM_INSTRUCTIONS_PLUGIN,
+      path.join(RUNNER_SRC, 'providers', 'opencode-subprocess-proxy-env-plugin.ts'),
+      path.join(RUNNER_SRC, 'providers', 'opencode-registry-params-plugin.ts'),
+    ]);
+  });
+
+  it('denies todowrite only while the shared task list is enabled', () => {
+    stubGuardPresent(true);
+    const saved = process.env.NANOCLAW_TASK_LIST;
+    try {
+      process.env.NANOCLAW_TASK_LIST = '1';
+      expect(buildOpenCodeConfig({}).permission).toEqual({ ...OPENCODE_PERMISSIONS, todowrite: 'deny' });
+      process.env.NANOCLAW_TASK_LIST = '0';
+      expect(buildOpenCodeConfig({}).permission).toMatchObject({ todowrite: 'allow' });
+    } finally {
+      if (saved === undefined) delete process.env.NANOCLAW_TASK_LIST;
+      else process.env.NANOCLAW_TASK_LIST = saved;
+    }
+  });
+
+  it('keys reuse on MCP configuration, cwd, effort and small model independently', () => {
+    const key = (arg = 'blue', cwd = '/work', effort = 'medium') =>
+      runtimeConfigKey({ mcpServers: { echo: { command: 'fixture', args: [arg] } } }, cwd, { effort });
+    const base = key();
+    expect(key()).toBe(base);
+    expect(key('green')).not.toBe(base);
+    expect(key('blue', '/elsewhere')).not.toBe(base);
+    expect(key('blue', '/work', 'high')).not.toBe(base);
+    process.env.OPENCODE_SMALL_MODEL = 'nvidia/fixture-small';
+    expect(key()).not.toBe(base);
   });
 });
