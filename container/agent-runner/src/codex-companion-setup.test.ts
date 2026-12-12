@@ -145,10 +145,10 @@ describe('buildRuntimeConfig', () => {
     // Generated container base, load-bearing settings present.
     expect(config).toContain('sandbox_mode = "workspace-write"');
     expect(config).toContain('approval_policy = "on-request"');
-    expect(config).toContain('model_context_window = 600000');
-    expect(config).toContain('model_auto_compact_token_limit = 540000');
-    expect(config.indexOf('model_context_window = 600000')).toBeLessThan(config.indexOf('[features]'));
-    expect(config.indexOf('model_auto_compact_token_limit = 540000')).toBeLessThan(config.indexOf('[features]'));
+    expect(config).toContain('model_context_window = 800000');
+    expect(config).toContain('model_auto_compact_token_limit = 720000');
+    expect(config.indexOf('model_context_window = 800000')).toBeLessThan(config.indexOf('[features]'));
+    expect(config.indexOf('model_auto_compact_token_limit = 720000')).toBeLessThan(config.indexOf('[features]'));
     expect(config).toContain('[features]');
     expect(config).toContain('hooks = true');
     expect(config).toContain('context_management = true');

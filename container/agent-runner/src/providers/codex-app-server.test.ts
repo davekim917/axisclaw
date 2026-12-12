@@ -245,8 +245,8 @@ describe('createCodexConfigOverrides', () => {
 
   it('keeps context limits on CLI overrides through fallback-home rotation', () => {
     const overrides = createCodexConfigOverrides();
-    expect(overrides).toContain('model_context_window=600000');
-    expect(overrides).toContain('model_auto_compact_token_limit=540000');
+    expect(overrides).toContain('model_context_window=800000');
+    expect(overrides).toContain('model_auto_compact_token_limit=720000');
   });
 
   it('uses the configured native subagent concurrency default', () => {

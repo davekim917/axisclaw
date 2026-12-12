@@ -139,10 +139,10 @@ describe('codex provider container-config: agents/ mount', () => {
       // Load-bearing container settings are present.
       expect(written).toContain('sandbox_mode = "workspace-write"');
       expect(written).toContain('approval_policy = "on-request"');
-      expect(written).toContain('model_context_window = 600000');
-      expect(written).toContain('model_auto_compact_token_limit = 540000');
-      expect(written.indexOf('model_context_window = 600000')).toBeLessThan(written.indexOf('[features]'));
-      expect(written.indexOf('model_auto_compact_token_limit = 540000')).toBeLessThan(written.indexOf('[features]'));
+      expect(written).toContain('model_context_window = 800000');
+      expect(written).toContain('model_auto_compact_token_limit = 720000');
+      expect(written.indexOf('model_context_window = 800000')).toBeLessThan(written.indexOf('[features]'));
+      expect(written.indexOf('model_auto_compact_token_limit = 720000')).toBeLessThan(written.indexOf('[features]'));
       expect(written).toContain('model_reasoning_effort = "high"');
       expect(written.indexOf('model_reasoning_effort = "high"')).toBeLessThan(written.indexOf('[features]'));
       expect(written).toContain('[features]');
