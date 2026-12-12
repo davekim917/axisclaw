@@ -1,6 +1,68 @@
 # Migration: the Codex default model
 
-## Current: GPT-6.2 Sol and Astra (2026-11-18)
+## Current: GPT-6.3 Astra (2026-12-11)
+
+**What moves.** The `astra` family moves from `gpt-6.2-astra` to `gpt-6.3-astra`. That covers every `-m astra` and every task, wiring, group `model`, legacy `defaultModel`, `providerConfig.model`, `providerFallback.model` or session sticky stored as the word `astra`, because family words resolve at use. The unpinned Codex default and the `sol`, `luna` and `terra` families do not move. Default Codex effort stays `high` (`DEFAULT_CODEX_EFFORT`); no path gives Astra its own default effort. Explicit ids and version aliases keep their model: `gpt-6.2-astra` and `gpt6.2-astra` stay on GPT-6.2 Astra. To follow the family use `astra`; to pin GPT-6.3 Astra use the full id `gpt-6.3-astra` (there is no short alias for it).
+
+**Requires codex-cli 0.177.1 in the agent image: the validated floor.** The image pin moves 0.172.0 → 0.177.1 (`container/Dockerfile` `CODEX_VERSION`, `versions.json` `codex-cli`), equal to the host CLI. `setup/lib/codex-model-min-cli.test.ts` records 0.177.1 as the minimum for `gpt-6.3-astra`.
+
+**Detect.** Before deploying, find what follows the word and what is frozen:
+
+```bash
+grep -HE '"(model|defaultModel)":' groups/*/container.json        # includes providerConfig / providerFallback lines
+pnpm exec tsx scripts/q.ts data/v2.db "select id, agent_group_id, default_model from messaging_group_agents where lower(default_model) in ('astra','gpt-6.2-astra','gpt6.2-astra')"
+ncl tasks list --all --json                                         # model_pin = astra follows; gpt-6.2-astra stays
+grep -lE '"imageTag"' groups/*/container.json                       # see "imageTag groups" below
+tr '\0' '\n' < /proc/$(systemctl show -p MainPID --value nanoclaw-v2)/environ | grep -E '^CODEX_MODEL='
+grep -E '^\s*CODEX_MODEL=' .env                                     # CODEX_MODEL=astra follows the family too
+docker ps --format '{{.Names}} {{.Image}} {{.Label "nanoclaw-session"}}'
+```
+
+Session stickies: use the `outbound.db` sweep in History: 2026-09-22 below with `like '%astra%'`. Report them; don't clear them as part of the bump. A pure task fire ignores stickies.
+
+**Why and compatibility.** The operator adopted GPT-6.3 Astra. The Codex server gates new models by client version, so the floor is measured: on 2026-12-11, `codex exec -m gpt-6.3-astra -c model_reasoning_effort=high` answered on codex-cli 0.177.1 under all four fleet accounts (host primary and secondary, containers primary and secondary). codex-cli 0.172.0 rejects `gpt-6.3-astra` on a ChatGPT account (host probe, 2026-12-11 23:10Z); 0.173 to 0.176 are untested; 0.177.1 is the validated floor. CLI behaviour changes from 0.173.0 to 0.177.1 are mapped in [the ledger](dependency-changes/2026-12-11-container-codex.md).
+
+**Two deploy facts.**
+- **Host `-m astra` moves at pull, not at restart.** `codex-exec.sh` (and the `codex` shim) reads `src/codex-model-families.ts` from the live checkout on every call, so host reviewers and verifiers that pass `-m astra` run `gpt-6.3-astra` on the host CLI as soon as the merge is pulled. The host CLI is already 0.177.1.
+- **`imageTag` groups.** A package image (tag `<image base>:<group-id>`, built by `install_packages`) must be built on the current base: after the base rebuild, the new host refuses its spawns and rebuilds it on its own, both in the boot pre-warm (`prewarmAgentGroupImages`) and on a refused spawn (`checkAgentRunnerDepsDrift` with `derivedFromBase`, `src/container-runner.ts`); no manual recycle is needed. Any other tag is an operator-supplied custom image: the host checks only its deps hash, which a Codex-only bump leaves unchanged, so it is staged by hand (Deploy below).
+
+**Fix: keep GPT-6.2 Astra on a path.** Pin the explicit id before deploying:
+
+```bash
+ncl groups config update --id <group-id> --model gpt-6.2-astra
+ncl wirings update <wiring-id> --default-model gpt-6.2-astra
+ncl tasks update --id <series-id> --group <group-id> --model gpt-6.2-astra
+```
+
+For `providerConfig.model`, `providerFallback.model` or legacy `defaultModel`, edit that field in `groups/<g>/container.json` (no `ncl` verb writes them). A host `CODEX_MODEL=astra` resolves through the family map too: set it to `gpt-6.2-astra` at its source (service environment, else `.env`). A session sticky outranks the group and wiring: send `-m gpt-6.2-astra` in that thread to keep it.
+
+**Which model a container runs.** A container keeps the Codex CLI and the alias map it was spawned with until it exits, and `astra` resolves through that container's own map. A host restart adopts running containers (`adoptRunningSessions`, `src/container-runner.ts`) without changing either. So check a container's pairing, not the clock:
+
+| Container CLI | `astra` resolves to | Result | Evidence |
+|---|---|---|---|
+| 0.177.1 | `gpt-6.3-astra` | works | candidate-image probe, 2026-12-11 |
+| 0.177.1 | `gpt-6.2-astra` | works | host probe, 2026-12-11 23:10Z, containers-primary account |
+| 0.172.0 | `gpt-6.2-astra` | works | current production |
+| 0.172.0 | `gpt-6.3-astra` | fails at once: "The 'gpt-6.3-astra' model is not supported when using Codex with a ChatGPT account." | host probe, 2026-12-11 23:10Z |
+
+An explicit `gpt-6.3-astra` pin (chat `-m`, task, wiring or group) behaves like the last two rows: it fails loudly in a 0.172.0 container. No pairing runs silently on an unvalidated model.
+
+**Recovery after a rollback.**
+
+1. Before deploying the revert, find every `gpt-6.3-astra` pin with the model-bump skill's step-1 inventory (`.claude/skills/model-bump/SKILL.md`), including its host `CODEX_MODEL` check, plus the session-sticky sweep that this doc's Detect block points to. Repin each NanoClaw pin (task pins, wirings, group config, session stickies, host `CODEX_MODEL`) to `astra` or a 6.2 id, and each native Codex `config.toml` `model =` line to the full id `gpt-6.2-astra`, since native Codex does not resolve family words. The inventory has known gaps ([#2426](https://github.com/davekim917/nanoclaw/issues/2426)). A host `CODEX_MODEL` change takes effect only at the host restart in step 2.
+2. Build and verify any custom `imageTag` image for the revert under a candidate tag (from a checkout of the revert, with the live build flags; its `codex --version` must match that checkout's `versions.json`). Deploy the revert through `scripts/deploy.sh` and confirm the host runs it. Only then move the group's live tag to the candidate. Until then, the existing 0.177.1 image works with the reverted 6.2 map. `scripts/deploy.sh` rebuilds the base image before it restarts the host (and may wait for a drain in between), so a fresh `astra` session started in that window gets 0.172.0 with the 6.3 map and fails loudly. The restarted host can adopt it with that pairing. Handle it with steps 3 and 4.
+3. Confirm the failing session's container has exited: `docker ps --filter label=nanoclaw-session=<session-id>` shows nothing (`ncl groups restart` only requests the stop).
+4. Re-send the message without any flag naming `gpt-6.3-astra` (`-m` or `-m1`).
+
+**Deploy.** `scripts/deploy.sh` builds the host (`pnpm run build`; the service runs `dist/`, so an image rebuild alone leaves the host sending the old alias map), rebuilds the base image and restarts the host, with operator approval for the restart. Package images rebuild themselves after the restart. For a custom `imageTag` image (not `<image base>:<group-id>`): in a separate checkout of the target release (never the live pre-deploy checkout), build the base under a candidate tag with the live install's build flags (`build.sh` reads `INSTALL_CJK_FONTS` from its own checkout's `.env`, so pass the live value: `INSTALL_CJK_FONTS=<live value> CONTAINER_IMAGE_REF=<candidate tag> ./container/build.sh`), build the custom image from it, check that `docker run --rm --entrypoint codex <custom image> --version` matches `codex-cli` in that checkout's `versions.json`, then move the group's tag to it. At this install both `imageTag` groups are package images; re-check with the Detect grep.
+
+**Verify.** `docker exec <container> codex --version` on a fresh base and each `imageTag` container shows 0.177.1, matching `versions.json` and the host's `codex --version`. A fresh Codex container's `NANOCLAW_CODEX_MODEL_ALIASES` has `"astra":"gpt-6.3-astra"`. `turn_usage` shows `gpt-6.3-astra` for an `astra`-pinned turn after activation; an image or env check alone doesn't prove adoption. List live containers again right before reporting.
+
+**Rollback.** To roll back, follow Recovery after a rollback above, which starts before the revert is deployed.
+
+## History: 2026-11-18 — GPT-6.2 Sol and Astra
+
+This section records the previous migration.
 
 **What moves.** The unpinned Codex default and the `sol` family move from `gpt-6.1-sol` to `gpt-6.2-sol`. The `astra` family moves from `gpt-6-astra` to `gpt-6.2-astra`. This includes Codex fallbacks with no model and any task, wiring, group or sticky stored as the family word. Explicit model ids and version aliases keep their selected model. New version aliases `gpt6.2-sol` and `gpt6.2-astra` select the new ids explicitly. Default effort stays `high`; Luna and Terra stay on their existing targets.
 

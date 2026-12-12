@@ -476,7 +476,7 @@ describe('provider-aware vocabulary (codex)', () => {
 
   it.each([
     ['sol', 'gpt-6.2-sol'],
-    ['astra', 'gpt-6.2-astra'],
+    ['astra', 'gpt-6.3-astra'],
   ])('resolves family %s to the current release', (family, model) => {
     expect(resolveEffectiveModel(family)).toBe(model);
   });
@@ -489,6 +489,7 @@ describe('provider-aware vocabulary (codex)', () => {
     ['gpt-6.2-sol', 'gpt-6.2-sol'],
     ['gpt6.2-astra', 'gpt-6.2-astra'],
     ['gpt-6.2-astra', 'gpt-6.2-astra'],
+    ['gpt-6.3-astra', 'gpt-6.3-astra'],
     ['gpt6-luna', 'gpt-6-luna'],
     ['gpt5.6-sol', 'gpt-5.6-sol'],
     ['gpt6-astra', 'gpt-6-astra'],

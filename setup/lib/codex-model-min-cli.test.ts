@@ -27,6 +27,7 @@ const MIN_CODEX_CLI: Record<string, string> = {
   'gpt-6.1-sol': '0.159.0',
   'gpt-6.2-sol': '0.170.0',
   'gpt-6.2-astra': '0.170.0',
+  'gpt-6.3-astra': '0.177.1',
   'gpt-6-luna': '0.155.1',
   'gpt-6-astra': '0.154.0',
   'gpt-5.6-terra': '0.154.0',
@@ -87,5 +88,7 @@ describe('the pinned codex-cli serves every Codex model the fleet defaults to', 
       expect(atLeast('0.169.1', MIN_CODEX_CLI[id])).toBe(false);
       expect(atLeast('0.170.0', MIN_CODEX_CLI[id])).toBe(true);
     }
+    expect(atLeast('0.177.0', MIN_CODEX_CLI['gpt-6.3-astra'])).toBe(false);
+    expect(atLeast('0.177.1', MIN_CODEX_CLI['gpt-6.3-astra'])).toBe(true);
   });
 });

@@ -8,6 +8,6 @@
 export const CODEX_FAMILY_DEFAULTS: Readonly<Record<string, string>> = Object.freeze({
   sol: 'gpt-6.2-sol',
   luna: 'gpt-6-luna',
-  astra: 'gpt-6.2-astra',
+  astra: 'gpt-6.3-astra',
   terra: 'gpt-5.6-terra',
 });

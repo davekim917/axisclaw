@@ -57,7 +57,7 @@
     "codex": {
       "gpt5.6-sol": "gpt-5.6-sol",
       "sol": "gpt-6.2-sol",
-      "astra": "gpt-6.2-astra"
+      "astra": "gpt-6.3-astra"
     },
     "opencode": {
       "savant": "subq/subq-savant-latest"
@@ -223,7 +223,7 @@
     {
       "provider": "codex",
       "input": "astra",
-      "canonical": "gpt-6.2-astra",
+      "canonical": "gpt-6.3-astra",
       "denied": false
     },
     {
@@ -247,7 +247,7 @@
       "slug": "astra",
       "to": {
         "provider": "codex",
-        "slug": "gpt-6.2-astra"
+        "slug": "gpt-6.3-astra"
       }
     },
     {
