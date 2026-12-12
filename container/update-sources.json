@@ -13,7 +13,7 @@
       { "arg": "GWS_SHA256_amd64", "url": "https://github.com/googleworkspace/cli/releases/download/v{version}/google-workspace-cli-x86_64-unknown-linux-musl.tar.gz.sha256" },
       { "arg": "GWS_SHA256_arm64", "url": "https://github.com/googleworkspace/cli/releases/download/v{version}/google-workspace-cli-aarch64-unknown-linux-musl.tar.gz.sha256" }
     ] },
-    { "id": "codex", "name": "Codex CLI", "arg": "CODEX_VERSION", "source": { "kind": "npm", "package": "@openai/codex" } },
+    { "id": "codex", "name": "Codex CLI", "arg": "CODEX_VERSION", "source": { "kind": "npm", "package": "@openai/codex" }, "fastLane": "patch", "mirrors": [{ "file": "versions.json", "jsonPath": ["codex-cli"], "format": "{version}" }] },
     { "id": "opencode", "name": "OpenCode", "arg": "OPENCODE_VERSION", "source": { "kind": "npm", "package": "opencode-ai" } },
     { "id": "wix-cli", "name": "Wix CLI", "arg": "WIX_CLI_VERSION", "source": { "kind": "npm", "package": "@wix/cli" } },
     { "id": "cf", "name": "Cloudflare CLI", "arg": "CF_CLI_VERSION", "source": { "kind": "npm", "package": "cf", "allowPrerelease": true } },

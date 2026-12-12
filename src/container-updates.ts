@@ -2,7 +2,7 @@ import { execFile } from 'node:child_process';
 import { access, readFile, writeFile } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import path from 'node:path';
-import { promisify } from 'node:util';
+import { parseArgs, promisify } from 'node:util';
 
 import { readDependencyPathRegistry, untestedLivePaths } from './dependency-paths.js';
 
@@ -46,6 +46,15 @@ export interface AuditItem {
   successor?: { package: string; latest: string; note: string };
   /** A release line known to regress here: the pin stays below `below` until `releaseWhen` is met. */
   hold?: PinHold;
+  /** Set only on an outdated pin whose source opts into the patch fast lane: whether this bump may take it, and why. */
+  fastLane?: FastLaneVerdict;
+}
+
+interface FastLaneVerdict {
+  eligible: boolean;
+  reason: string;
+  /** The one branch a fast-lane PR for this exact bump uses, so a second run finds the first one's PR. */
+  branch?: string;
 }
 
 interface PinHold {
@@ -262,6 +271,8 @@ interface DockerUpdateSource {
   checksums?: Array<{ arg: string; url: string; filename?: string; githubReleaseAsset?: string }>;
   mirrors?: Array<{ file: string; jsonPath: string[]; format: string }>;
   hold?: PinHold;
+  /** `patch`: a bump within the pinned major.minor is prepared without waiting for a human to select it. */
+  fastLane?: 'patch';
 }
 
 interface PluginUpdateSource {
@@ -746,6 +757,22 @@ export async function auditRepository(
   if (manifest.schemaVersion !== 1) throw new Error('unsupported container/update-sources.json schema');
   const succeeded = new Set((manifest.successors ?? []).map((entry) => entry.id));
   for (const entry of manifest.dockerfile) {
+    if (entry.fastLane !== undefined && entry.fastLane !== 'patch') {
+      throw new Error(
+        `container/update-sources.json: docker:${entry.id} has an unknown fastLane ${JSON.stringify(entry.fastLane)}`,
+      );
+    }
+    // GitHub tag normalisation can read `v1.2.4-experimental.1` as a plain 1.2.4, so only npm's latest tag is trusted.
+    if (entry.fastLane && succeeded.has(`docker:${entry.id}`)) {
+      throw new Error(
+        `container/update-sources.json: docker:${entry.id} has both a fastLane and a successor; a failed successor lookup must never let a patch through, so keep one of them`,
+      );
+    }
+    if (entry.fastLane && (entry.source.kind !== 'npm' || entry.source.allowPrerelease)) {
+      throw new Error(
+        `container/update-sources.json: docker:${entry.id} opts into the fast lane, which takes only an npm source that admits no prereleases`,
+      );
+    }
     if (entry.hold && succeeded.has(`docker:${entry.id}`)) {
       throw new Error(
         `container/update-sources.json: docker:${entry.id} has both a hold and a successor; a held pin is never checked against its successor, so keep one of them`,
@@ -785,15 +812,48 @@ export async function auditRepository(
     fetchJson,
   );
   const registry = readDependencyPathRegistry(repoRoot);
+  const fastLaneIds = new Set(
+    manifest.dockerfile.filter((entry) => entry.fastLane).map((entry) => `docker:${entry.id}`),
+  );
   return [...pinned, ...codex, ...plugins, ...orphans]
     .map((item) => {
       if (item.kind === 'package-successor') return item;
       const untested = registry
         ? untestedLivePaths(registry, item.kind === 'dockerfile-pin' ? item.id : item.name)
         : [];
-      return untested.length > 0 ? { ...item, untestedLivePaths: untested } : item;
+      const annotated = untested.length > 0 ? { ...item, untestedLivePaths: untested } : item;
+      if (!fastLaneIds.has(item.id)) return annotated;
+      if (annotated.status === 'outdated') return { ...annotated, fastLane: classifyFastLane(annotated) };
+      if (annotated.status === 'unknown' || annotated.status === 'blocked') {
+        return {
+          ...annotated,
+          fastLane: { eligible: false, reason: `unresolved: ${annotated.detail ?? annotated.status}` },
+        };
+      }
+      return annotated;
     })
     .sort((a, b) => a.id.localeCompare(b.id));
+}
+
+const PLAIN_VERSION = /^(\d+)\.(\d+)\.(\d+)$/;
+
+function classifyFastLane(item: AuditItem): FastLaneVerdict {
+  const refuse = (reason: string): FastLaneVerdict => ({ eligible: false, reason });
+  const from = PLAIN_VERSION.exec(item.current);
+  const to = item.latest ? PLAIN_VERSION.exec(item.latest) : null;
+  if (!from || !to) return refuse(`${item.current} → ${item.latest} is not a plain major.minor.patch move`);
+  const line = `${from[1]}.${from[2]}`;
+  if (`${to[1]}.${to[2]}` !== line) {
+    return refuse(`${item.latest} leaves the pinned ${line} line; minor and major bumps take the full process`);
+  }
+  if (item.hold) return refuse(`the pin is held below ${item.hold.below}`);
+  if (item.untestedLivePaths)
+    return refuse(`live paths with no real-library test: ${item.untestedLivePaths.join(', ')}`);
+  return {
+    eligible: true,
+    reason: `patch release on the pinned ${line} line`,
+    branch: `deps/fast-lane/${item.id.replace(/^docker:/, '')}-${item.latest}`,
+  };
 }
 
 function statusLabel(status: AuditStatus): string {
@@ -873,7 +933,23 @@ export function renderAuditMarkdown(items: AuditItem[]): string {
 export function buildScheduledAuditGate(
   items: AuditItem[],
   upstreamPolicy?: { source: 'git' | 'snapshot' | 'unavailable'; generatedAt: string | null },
+  options: { lane?: 'fast' } = {},
 ): { wakeAgent: boolean; data: unknown } {
+  if (options.lane === 'fast') {
+    const ready = items.filter((item) => item.status === 'outdated' && item.fastLane?.eligible);
+    const unresolved = items.filter(
+      (item) => item.fastLane && (item.status === 'unknown' || item.status === 'blocked'),
+    );
+    return {
+      wakeAgent: ready.length > 0 || unresolved.length > 0,
+      data: {
+        schemaVersion: 1,
+        lane: 'fast',
+        summary: { ready: ready.length, unresolved: unresolved.length },
+        items: [...ready, ...unresolved],
+      },
+    };
+  }
   const outdated = items.filter((item) => item.status === 'outdated');
   const unresolved = items.filter((item) => item.status === 'blocked' || item.status === 'unknown');
   const superseded = items.filter((item) => item.status === 'superseded');
@@ -955,10 +1031,65 @@ function setJsonPath(target: Record<string, unknown>, parts: string[], value: st
   cursor[parts.at(-1)!] = value;
 }
 
+export interface CliArgs {
+  command: string | undefined;
+  repo?: string;
+  format?: string;
+  items?: string;
+  lane?: 'fast';
+}
+
+/**
+ * Strict: an unknown or misspelt option, a missing value, or a second `--lane` throws before any audit, so a typo can
+ * never fall back to an unrestricted apply.
+ */
+export function parseCliArgs(argv: string[]): CliArgs {
+  const { values, positionals } = parseArgs({
+    args: argv,
+    allowPositionals: true,
+    strict: true,
+    options: {
+      repo: { type: 'string' },
+      format: { type: 'string' },
+      items: { type: 'string' },
+      lane: { type: 'string', multiple: true },
+    },
+  });
+  if (positionals.length > 1) throw new Error(`unexpected argument: ${positionals[1]}`);
+  const lanes = values.lane ?? [];
+  if (lanes.length > 1 || (lanes.length === 1 && lanes[0] !== 'fast')) {
+    throw new Error(`--lane takes exactly "fast" once, got ${JSON.stringify(lanes)}`);
+  }
+  return {
+    command: positionals[0],
+    repo: values.repo,
+    format: values.format,
+    items: values.items,
+    lane: lanes.length === 1 ? 'fast' : undefined,
+  };
+}
+
+/** `id@version` pins the audited target; an id that itself contains `@` (`bun:@scope/pkg`) is split only before a version. */
+export function parseItemSelections(raw: string): { selectedIds: string[]; expectedVersions: Record<string, string> } {
+  const selections = raw
+    .split(',')
+    .map((item) => item.trim())
+    .filter(Boolean);
+  const pinned = selections.map((selection) => /^(.+)@(\d[^@]*)$/.exec(selection));
+  return {
+    selectedIds: selections.map((selection, index) => pinned[index]?.[1] ?? selection),
+    expectedVersions: Object.fromEntries(pinned.flatMap((match) => (match ? [[match[1], match[2]]] : []))),
+  };
+}
+
 export async function applySelectedUpdates(options: {
   repoRoot: string;
   items: AuditItem[];
   selectedIds: string[];
+  /** `fast`: refuse every item the audit did not classify as fast-lane eligible. */
+  lane?: 'fast';
+  /** Target version per item id, from the audit the caller acted on; a release that moved since is refused. */
+  expectedVersions?: Record<string, string>;
   run?: CommandRunner;
   fetchText?: TextFetcher;
 }): Promise<void> {
@@ -974,6 +1105,18 @@ export async function applySelectedUpdates(options: {
       );
     }
     if (item.status !== 'outdated' || !item.latest) throw new Error(`update item is not actionable: ${id}`);
+    if (options.lane === 'fast' && !item.fastLane?.eligible) {
+      throw new Error(
+        `${id} cannot take the fast lane: ${item.fastLane?.reason ?? 'its source does not opt in'}. Use /update-container.`,
+      );
+    }
+    const expected = options.expectedVersions?.[id];
+    if (options.lane === 'fast' && expected === undefined) {
+      throw new Error(`${id}: the fast lane needs the audited target version, as ${id}@${item.latest}`);
+    }
+    if (expected !== undefined && expected !== item.latest) {
+      throw new Error(`${id}: the latest release is now ${item.latest}, not the audited ${expected}; rerun the audit`);
+    }
     return item;
   });
   const run = options.run ?? defaultRun;

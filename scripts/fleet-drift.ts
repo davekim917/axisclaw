@@ -896,20 +896,50 @@ export function checkHostGlobalInstructions(home: string): Breach[] {
   return breaches;
 }
 
+interface HostToolPin {
+  bin: string;
+  arg: string;
+  metric: string;
+  upgrade: (pin: string) => string;
+  /** The host may lead the pin within its major.minor (journal only); a newer line is filed with this fix. */
+  newerLine?: string;
+}
+
 /**
- * No update flow covers host tools, so host `snow` is held to the image's pin, which the weekly audit moves. Snowflake
- * flags accounts whose clients are outdated. `~/.local/bin` comes first because interactive shells search it first and
- * this timer's PATH lacks it.
+ * Host tools are held to the image's pin. Snowflake flags accounts whose clients are outdated. The host Codex launcher
+ * updates itself ahead of the Dockerfile pin: a patch lead is routine and only journaled, and an issue is filed only
+ * when the host is behind or on a newer release line.
  */
-export function checkHostSnow(dockerfilePath: string, home: string, searchPath: string): Breach[] {
+export const HOST_TOOL_PINS: Readonly<Record<'snow' | 'codex', HostToolPin>> = {
+  snow: {
+    bin: 'snow',
+    arg: 'SNOWFLAKE_CLI_VERSION',
+    metric: 'hostSnowVersion',
+    upgrade: (pin) => `Upgrade that install (with pipx: pipx install --force snowflake-cli==${pin})`,
+  },
+  codex: {
+    bin: 'codex',
+    arg: 'CODEX_VERSION',
+    metric: 'hostCodexVersion',
+    upgrade: () => 'Update the host Codex with the update-codex skill',
+    newerLine: 'Bump the image through /update-container: the patch fast lane never crosses a minor or major',
+  },
+};
+
+function releaseLine(version: string): string {
+  return version.split('.').slice(0, 2).join('.');
+}
+
+/** `~/.local/bin` comes first because interactive shells search it first and this timer's PATH lacks it. */
+export function checkHostTool(tool: HostToolPin, dockerfilePath: string, home: string, searchPath: string): Breach[] {
   const bin = [path.join(home, '.local', 'bin'), ...searchPath.split(path.delimiter).filter(Boolean)]
-    .map((dir) => path.join(dir, 'snow'))
+    .map((dir) => path.join(dir, tool.bin))
     .find((candidate) => fs.existsSync(candidate));
   if (!bin) return [];
 
-  const breach = (ruleDescription: string): Breach[] => [{ metric: 'hostSnowVersion', ruleDescription }];
-  const pin = readArg(fs.readFileSync(dockerfilePath, 'utf-8'), 'SNOWFLAKE_CLI_VERSION');
-  if (!pin) return breach(`no SNOWFLAKE_CLI_VERSION in ${dockerfilePath} to compare ${bin} with`);
+  const breach = (ruleDescription: string): Breach[] => [{ metric: tool.metric, ruleDescription }];
+  const pin = readArg(fs.readFileSync(dockerfilePath, 'utf-8'), tool.arg);
+  if (!pin) return breach(`no ${tool.arg} in ${dockerfilePath} to compare ${bin} with`);
   let output: string;
   try {
     output = execFileSync(bin, ['--version'], { encoding: 'utf-8', timeout: 60_000 });
@@ -918,11 +948,22 @@ export function checkHostSnow(dockerfilePath: string, home: string, searchPath: 
   }
   const version = /\d+\.\S+/.exec(output)?.[0];
   if (!version) return breach(`no version in ${bin} --version: ${JSON.stringify(output)}`);
-  if (compareVersions(version, pin) >= 0) return [];
-  return breach(
-    `${bin} is ${version}, older than the image's ${pin}. ` +
-      `Upgrade that install (with pipx: pipx install --force snowflake-cli==${pin})`,
-  );
+  if (tool.newerLine) {
+    console.log(`fleet-drift: host launcher vs Dockerfile pin: ${bin} ${version}, ${tool.arg} ${pin}`);
+  }
+  if (compareVersions(version, pin) < 0) {
+    return breach(`${bin} is ${version}, older than the image's ${pin}. ${tool.upgrade(pin)}`);
+  }
+  if (tool.newerLine && releaseLine(version) !== releaseLine(pin)) {
+    // One open issue per metric is the cooldown, so this fix gets its own metric and never hides a host-behind issue.
+    return [
+      {
+        metric: `${tool.metric}:newerLine`,
+        ruleDescription: `host launcher ${bin} is ${version}, a newer release line than the Dockerfile pin ${pin}. ${tool.newerLine}`,
+      },
+    ];
+  }
+  return [];
 }
 
 function fetchOpenFleetDriftTitles(): string[] {
@@ -1041,7 +1082,9 @@ function main(): number {
         path.join(REPO_ROOT, 'CLAUDE.md'),
       ),
       ...checkHostGlobalInstructions(os.homedir()),
-      ...checkHostSnow(path.join(REPO_ROOT, 'container', 'Dockerfile'), os.homedir(), process.env.PATH ?? ''),
+      ...Object.values(HOST_TOOL_PINS).flatMap((tool) =>
+        checkHostTool(tool, path.join(REPO_ROOT, 'container', 'Dockerfile'), os.homedir(), process.env.PATH ?? ''),
+      ),
     ];
 
     if (isWarmingUp(priorMetrics.length)) {

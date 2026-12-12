@@ -292,7 +292,7 @@ containers yield to host processes under load.
 
 NanoClaw intentionally tracks the latest stable dependency releases without a release-age delay. The shared release adapter rejects prerelease/beta/RC/dev/nightly, draft, yanked, and target-incompatible candidates. A registry error is reported as unknown and cannot be treated as current.
 
-`bun scripts/container-updates.ts audit --format json` is the canonical audit for host pnpm dependencies, agent-runner Bun dependencies, Dockerfile pins, and Codex-synchronized files. `apply` requires explicit item IDs and a writable clone. The Monday task is advisory only; `/update-container` asks for human selection and prepares reviewed PRs. Neither path merges or deploys.
+`bun scripts/container-updates.ts audit --format json` is the canonical audit for host pnpm dependencies, agent-runner Bun dependencies, Dockerfile pins, and Codex-synchronized files. `apply` requires explicit item IDs and a writable clone. The Monday task is advisory only; `/update-container` asks for human selection and prepares reviewed PRs. The one exception to human selection is a patch release of a pin that opts into the [patch fast lane](dependency-updates.md#patch-fast-lane): `apply --lane fast` refuses anything else, and the PR still needs its ledger, the dependency gate and the merge gate's review. No path merges or deploys.
 
 Release freshness is not the safety boundary. These controls are:
 

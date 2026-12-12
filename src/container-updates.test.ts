@@ -19,6 +19,9 @@ import {
   renderAuditMarkdown,
   deriveUpstreamPolicy,
   LOCAL_SERVICE_PAIRS,
+  parseCliArgs,
+  parseItemSelections,
+  readArg,
   type AuditItem,
 } from './container-updates.js';
 
@@ -669,6 +672,251 @@ describe('pin holds', () => {
     expect(renderAuditMarkdown(items)).not.toContain('HELD below');
     await applySelectedUpdates({ repoRoot: root, items, selectedIds: ['docker:tool'] });
     expect(await readFile(path.join(root, 'container', 'Dockerfile'), 'utf8')).toBe('ARG TOOL_VERSION=1.4.5\n');
+  });
+});
+
+describe('patch fast lane', () => {
+  async function laneRepo(extra: Record<string, unknown> = {}): Promise<string> {
+    const root = await mkdtemp(path.join(tmpdir(), 'container-updates-'));
+    for (const dir of ['container/agent-runner', 'container/remotion']) {
+      await mkdir(path.join(root, dir), { recursive: true });
+      await writeFile(path.join(root, dir, 'package.json'), '{}\n');
+    }
+    await writeFile(path.join(root, 'package.json'), '{}\n');
+    await writeFile(path.join(root, 'versions.json'), '{\n  "tool-cli": "0.177.1"\n}\n');
+    await writeFile(path.join(root, 'container', 'Dockerfile'), 'ARG TOOL_VERSION=0.177.1\nARG PLAIN_VERSION=2.0.1\n');
+    await writeFile(
+      path.join(root, 'container', 'update-sources.json'),
+      JSON.stringify({
+        schemaVersion: 1,
+        dockerfile: [
+          {
+            id: 'tool',
+            name: 'Tool',
+            arg: 'TOOL_VERSION',
+            source: { kind: 'npm', package: 'tool' },
+            fastLane: 'patch',
+            mirrors: [{ file: 'versions.json', jsonPath: ['tool-cli'], format: '{version}' }],
+            ...extra,
+          },
+          { id: 'plain', name: 'Plain', arg: 'PLAIN_VERSION', source: { kind: 'npm', package: 'plain' } },
+        ],
+      }),
+    );
+    return root;
+  }
+
+  const registry = (latest: Record<string, string>) => async (url: string) => ({
+    'dist-tags': { latest: latest[decodeURIComponent(url.split('/').at(-1)!)] },
+  });
+
+  it('sends a patch bump down the fast lane: classified, woken for, and applied with its mirror', async () => {
+    const root = await laneRepo();
+    const items = await auditRepository(root, registry({ tool: '0.177.3', plain: '2.0.1' }));
+    expect(items.find((item) => item.id === 'docker:tool')).toMatchObject({
+      status: 'outdated',
+      fastLane: { eligible: true, branch: 'deps/fast-lane/tool-0.177.3' },
+    });
+    expect(buildScheduledAuditGate(items, undefined, { lane: 'fast' })).toMatchObject({
+      wakeAgent: true,
+      data: { lane: 'fast', summary: { ready: 1 }, items: [{ id: 'docker:tool', latest: '0.177.3' }] },
+    });
+    await expect(
+      applySelectedUpdates({ repoRoot: root, items, selectedIds: ['docker:tool'], lane: 'fast' }),
+    ).rejects.toThrow('docker:tool: the fast lane needs the audited target version, as docker:tool@0.177.3');
+    await expect(
+      applySelectedUpdates({
+        repoRoot: root,
+        items,
+        selectedIds: ['docker:tool'],
+        lane: 'fast',
+        expectedVersions: { 'docker:tool': '0.177.2' },
+      }),
+    ).rejects.toThrow('docker:tool: the latest release is now 0.177.3, not the audited 0.177.2; rerun the audit');
+    expect(await readFile(path.join(root, 'container', 'Dockerfile'), 'utf8')).toContain('ARG TOOL_VERSION=0.177.1\n');
+    await applySelectedUpdates({
+      repoRoot: root,
+      items,
+      selectedIds: ['docker:tool'],
+      lane: 'fast',
+      expectedVersions: { 'docker:tool': '0.177.3' },
+    });
+    expect(await readFile(path.join(root, 'container', 'Dockerfile'), 'utf8')).toBe(
+      'ARG TOOL_VERSION=0.177.3\nARG PLAIN_VERSION=2.0.1\n',
+    );
+    expect(JSON.parse(await readFile(path.join(root, 'versions.json'), 'utf8'))).toEqual({ 'tool-cli': '0.177.3' });
+  });
+
+  it.each([
+    ['a minor bump', '0.178.0', {}, 'leaves the pinned 0.177 line; minor and major bumps take the full process'],
+    ['a major bump', '1.0.0', {}, 'leaves the pinned 0.177 line'],
+    [
+      'a patch on a held pin',
+      '0.177.3',
+      { hold: { below: '0.177.9', reason: 'r.', releaseWhen: 'w.' } },
+      'held below 0.177.9',
+    ],
+  ])('keeps %s out of the fast lane but in the full process', async (_name, latest, extra, reason) => {
+    const root = await laneRepo(extra);
+    const items = await auditRepository(root, registry({ tool: latest, plain: '2.0.1' }));
+    const tool = items.find((item) => item.id === 'docker:tool')!;
+    expect(tool.status).toBe('outdated');
+    expect(tool.fastLane).toEqual({ eligible: false, reason: expect.stringContaining(reason) });
+    expect(buildScheduledAuditGate(items, undefined, { lane: 'fast' }).wakeAgent).toBe(false);
+    expect(buildScheduledAuditGate(items).wakeAgent).toBe(true);
+    await expect(
+      applySelectedUpdates({ repoRoot: root, items, selectedIds: ['docker:tool'], lane: 'fast' }),
+    ).rejects.toThrow(`docker:tool cannot take the fast lane: ${tool.fastLane!.reason}`);
+    expect(await readFile(path.join(root, 'container', 'Dockerfile'), 'utf8')).toContain('ARG TOOL_VERSION=0.177.1\n');
+  });
+
+  it('refuses a patch bump of a source that does not opt in', async () => {
+    const root = await laneRepo();
+    const items = await auditRepository(root, registry({ tool: '0.177.1', plain: '2.0.2' }));
+    const plain = items.find((item) => item.id === 'docker:plain')!;
+    expect(plain.status).toBe('outdated');
+    expect(plain.fastLane).toBeUndefined();
+    expect(buildScheduledAuditGate(items, undefined, { lane: 'fast' }).wakeAgent).toBe(false);
+    await expect(
+      applySelectedUpdates({ repoRoot: root, items, selectedIds: ['docker:plain'], lane: 'fast' }),
+    ).rejects.toThrow('docker:plain cannot take the fast lane: its source does not opt in');
+  });
+
+  it('wakes the fast lane with the diagnostic when an opted-in pin cannot be resolved', async () => {
+    const root = await laneRepo();
+    const items = await auditRepository(root, async (url) => {
+      if (url.endsWith('/tool')) throw new Error('503 Service Unavailable');
+      return { 'dist-tags': { latest: '2.0.1' } };
+    });
+    expect(buildScheduledAuditGate(items, undefined, { lane: 'fast' })).toMatchObject({
+      wakeAgent: true,
+      data: {
+        summary: { ready: 0, unresolved: 1 },
+        items: [
+          {
+            id: 'docker:tool',
+            status: 'unknown',
+            fastLane: { eligible: false, reason: 'unresolved: Tool: 503 Service Unavailable' },
+          },
+        ],
+      },
+    });
+  });
+
+  it.each([
+    [['apply', '--lane']],
+    [['apply', '--lane', '--items', 'docker:codex']],
+    [['apply', '--lane', 'slow']],
+    [['apply', '--lane=']],
+    [['apply', '--lane=slow']],
+    [['apply', '--lane=fast', '--lane', 'fast']],
+    [['apply', '--lnae=fast']],
+    [['apply', '--items', 'docker:codex', 'extra']],
+  ])('refuses %j before any audit', (argv) => {
+    expect(() => parseCliArgs(argv)).toThrow();
+  });
+
+  it('reads a lane flag in either form, only when present', () => {
+    expect(parseCliArgs(['apply', '--items', 'docker:codex', '--lane', 'fast'])).toMatchObject({
+      command: 'apply',
+      lane: 'fast',
+    });
+    expect(parseCliArgs(['apply', '--items=docker:codex', '--lane=fast'])).toMatchObject({
+      items: 'docker:codex',
+      lane: 'fast',
+    });
+    expect(parseCliArgs(['apply', '--items', 'docker:codex']).lane).toBeUndefined();
+  });
+
+  describe('the apply CLI, against a local fake of the npm registry', () => {
+    async function cli(root: string, latest: string, flags: string[]) {
+      const stub = path.join(root, 'fake-registry.mjs');
+      await writeFile(
+        stub,
+        `globalThis.fetch = async (url) => new Response(JSON.stringify({ 'dist-tags': { latest: ${JSON.stringify(latest)} } }));\n`,
+      );
+      const script = path.resolve('scripts/container-updates.ts');
+      try {
+        const stdout = execFileSync(
+          process.execPath,
+          ['--import', 'tsx', '--import', stub, script, 'apply', '--repo', root, ...flags],
+          { encoding: 'utf8', stdio: 'pipe', env: { PATH: process.env.PATH ?? '', HOME: root } },
+        );
+        return { code: 0, output: stdout };
+      } catch (error) {
+        const failed = error as { status: number; stderr: string };
+        return { code: failed.status, output: failed.stderr };
+      }
+    }
+    const pin = (root: string) =>
+      readFile(path.join(root, 'container', 'Dockerfile'), 'utf8').then((text) => readArg(text, 'TOOL_VERSION'));
+
+    it('applies an eligible patch through --lane=fast', async () => {
+      const root = await laneRepo();
+      expect(await cli(root, '0.177.3', ['--items', 'docker:tool@0.177.3', '--lane=fast'])).toMatchObject({ code: 0 });
+      expect(await pin(root)).toBe('0.177.3');
+    });
+
+    it.each([
+      [
+        '--lane=fast on an otherwise applicable minor',
+        ['--items', 'docker:tool@0.178.0', '--lane=fast'],
+        'cannot take the fast lane',
+      ],
+      ['a misspelt option', ['--items', 'docker:tool', '--lnae=fast'], "Unknown option '--lnae'"],
+      [
+        'two valid lane flags',
+        ['--items', 'docker:tool@0.178.0', '--lane', 'fast', '--lane=fast'],
+        '--lane takes exactly "fast" once',
+      ],
+      ['a bare --lane', ['--items', 'docker:tool', '--lane'], '--lane'],
+    ])('refuses %s and leaves the pin alone', async (_name, flags, message) => {
+      const root = await laneRepo();
+      const result = await cli(root, '0.178.0', flags);
+      expect(result.code).toBe(1);
+      expect(result.output).toContain(message);
+      expect(await pin(root)).toBe('0.177.1');
+    });
+  });
+
+  it('splits an audited version off an item id without breaking scoped package ids', () => {
+    expect(
+      parseItemSelections('docker:codex@0.177.3, bun:@anthropic-ai/claude-agent-sdk,bun:@scope/pkg@1.2.0'),
+    ).toEqual({
+      selectedIds: ['docker:codex', 'bun:@anthropic-ai/claude-agent-sdk', 'bun:@scope/pkg'],
+      expectedVersions: { 'docker:codex': '0.177.3', 'bun:@scope/pkg': '1.2.0' },
+    });
+  });
+
+  it('refuses a fast-lane opt-in that also has a successor, so a failed successor lookup cannot admit a patch', async () => {
+    const root = await laneRepo();
+    const sourcesPath = path.join(root, 'container', 'update-sources.json');
+    const sources = JSON.parse(await readFile(sourcesPath, 'utf8'));
+    await writeFile(
+      sourcesPath,
+      JSON.stringify({ ...sources, successors: [{ id: 'docker:tool', package: '@next/tool', note: 'Migrate.' }] }),
+    );
+    await expect(auditRepository(root, registry({ tool: '0.177.3', plain: '2.0.1' }))).rejects.toThrow(
+      'docker:tool has both a fastLane and a successor',
+    );
+  });
+
+  it.each([
+    ['a GitHub release source', { source: { kind: 'github', repo: 'example/tool' } }],
+    ['a GitHub tag source', { source: { kind: 'github-tags', repo: 'example/tool' } }],
+    ['an npm source that admits prereleases', { source: { kind: 'npm', package: 'tool', allowPrerelease: true } }],
+  ])('refuses a fast-lane opt-in on %s', async (_name, extra) => {
+    const root = await laneRepo(extra);
+    await expect(auditRepository(root, registry({ tool: '0.177.3', plain: '2.0.1' }))).rejects.toThrow(
+      'docker:tool opts into the fast lane, which takes only an npm source that admits no prereleases',
+    );
+  });
+
+  it('refuses an unknown fastLane value instead of ignoring it', async () => {
+    const root = await laneRepo({ fastLane: 'minor' });
+    await expect(auditRepository(root, registry({ tool: '0.177.3', plain: '2.0.1' }))).rejects.toThrow(
+      'docker:tool has an unknown fastLane "minor"',
+    );
   });
 });
 

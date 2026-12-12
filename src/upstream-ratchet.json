@@ -517,7 +517,7 @@
 "docs/README.md":{"diff":0,"mode":"100644","sha256":"cedf1a603ae40ca58ca5dadbe0db8e34f44fae8c41f1e19844d61772b2efaee0"},
 "docs/REQUIREMENTS.md":{"diff":9,"mode":"100644","sha256":"c05b9983b514d90ed262911113d5873c2521fd750ffd5f0846b8007af8540507"},
 "docs/SDK_DEEP_DIVE.md":{"diff":10,"mode":"100644","sha256":"133f621f9d25ac170b344d1f4d0702a91878fd42a3c2ed6b7022105151107687"},
-"docs/SECURITY.md":{"diff":288,"mode":"100644","sha256":"6f7e879e0e661a9e1178c8ff768a77934ada310d83aa6308284d85987a9ecb52"},
+"docs/SECURITY.md":{"diff":288,"mode":"100644","sha256":"fbee656cc6175cd5006303f64aec2b27dc4088e35ad4e3fefad7500cc5025199"},
 "docs/SPEC.md":{"diff":0,"mode":"100644","sha256":"6175a3b674366266408b702dabe9876aac8a31b30eed48d45de9526b13c1df54"},
 "docs/agent-mailbox-seam-migration.md":{"diff":0,"mode":"100644","sha256":"5320304b4277812e874bb0f02813d0c55d6e57f640e8515e3ba67ad72dc54ee4"},
 "docs/agent-runner-details.md":{"diff":443,"mode":"100644","sha256":"39f9939b5d5463ad6e3440b15b384a086c2f97d83c59af27d907110ee259cb39"},

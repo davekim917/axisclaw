@@ -24,7 +24,8 @@ import {
   checkInstructionStack,
   instructionStackBreachKind,
   checkHostGlobalInstructions,
-  checkHostSnow,
+  checkHostTool,
+  HOST_TOOL_PINS,
   checkWorkgroupMemory,
   collectScheduledTaskHealth,
 } from './fleet-drift.js';
@@ -969,22 +970,26 @@ describe('checkHostGlobalInstructions', () => {
   });
 });
 
-describe('checkHostSnow', () => {
-  function fixture(installs: { local?: string; onPath?: string }, pin = 'ARG SNOWFLAKE_CLI_VERSION=3.28.0\n') {
-    const root = globalThis.uniqueTmpRoot('fleet-drift-host-snow');
+function hostToolFixture(tool: (typeof HOST_TOOL_PINS)[keyof typeof HOST_TOOL_PINS], pin: string) {
+  return (installs: { local?: string; onPath?: string }, dockerfileText = pin) => {
+    const root = globalThis.uniqueTmpRoot(`fleet-drift-host-${tool.bin}`);
     const home = path.join(root, 'home');
     const pathDir = path.join(root, 'usr-bin');
     fs.mkdirSync(root, { recursive: true });
     const install = (dir: string, output: string) => {
       fs.mkdirSync(dir, { recursive: true });
-      fs.writeFileSync(path.join(dir, 'snow'), `#!/bin/sh\necho '${output}'\n`, { mode: 0o755 });
+      fs.writeFileSync(path.join(dir, tool.bin), `#!/bin/sh\necho '${output}'\n`, { mode: 0o755 });
     };
     if (installs.local) install(path.join(home, '.local', 'bin'), installs.local);
     if (installs.onPath) install(pathDir, installs.onPath);
     const dockerfile = path.join(root, 'Dockerfile');
-    fs.writeFileSync(dockerfile, pin);
-    return { check: () => checkHostSnow(dockerfile, home, `${path.join(root, 'empty')}:${pathDir}`), home };
-  }
+    fs.writeFileSync(dockerfile, dockerfileText);
+    return { check: () => checkHostTool(tool, dockerfile, home, `${path.join(root, 'empty')}:${pathDir}`), home };
+  };
+}
+
+describe('checkHostTool: snow', () => {
+  const fixture = hostToolFixture(HOST_TOOL_PINS.snow, 'ARG SNOWFLAKE_CLI_VERSION=3.28.0\n');
 
   it.each(['3.15.0', '3.9.9', '3.27.99'])('reports %s as older than the pinned 3.28.0', (version) => {
     const breaches = fixture({ onPath: `Snowflake CLI version: ${version}` }).check();
@@ -1014,6 +1019,44 @@ describe('checkHostSnow', () => {
     expect(reason(fixture({ onPath: `'; exit 3; '` }))).toEqual([expect.stringContaining('--version failed')]);
     expect(reason(fixture({ onPath: 'Snowflake CLI version: 3.34.0' }, 'FROM scratch\n'))).toEqual([
       expect.stringContaining('no SNOWFLAKE_CLI_VERSION'),
+    ]);
+  });
+});
+
+describe('checkHostTool: codex', () => {
+  const fixture = hostToolFixture(HOST_TOOL_PINS.codex, 'ARG CODEX_VERSION=0.177.3\n');
+  const run = (version: string) => {
+    const journal = vi.spyOn(console, 'log').mockImplementation(() => {});
+    try {
+      const breaches = fixture({ onPath: `codex-cli ${version}` })
+        .check()
+        .map((b) => `${b.metric}: ${b.ruleDescription}`);
+      return { breaches, journal: journal.mock.calls.map((call) => String(call[0])) };
+    } finally {
+      journal.mockRestore();
+    }
+  };
+
+  it.each(['0.177.3', '0.177.5'])('journals host %s against the pin 0.177.3 and files nothing', (version) => {
+    expect(run(version)).toEqual({
+      breaches: [],
+      journal: [expect.stringMatching(new RegExp(`^fleet-drift: host launcher vs Dockerfile pin: .*codex ${version.replace(/\./g, '\\.')}, CODEX_VERSION 0\\.177\\.3$`))],
+    });
+  });
+
+  it('files a host behind the pin', () => {
+    expect(run('0.177.1').breaches).toEqual([
+      expect.stringMatching(/^hostCodexVersion: .* is 0\.177\.1, older than the image's 0\.177\.3\. Update the host Codex/),
+    ]);
+  });
+
+  it.each(['0.178.0', '1.0.0'])('files host %s, on a newer release line, under its own metric', (version) => {
+    expect(run(version).breaches).toEqual([
+      expect.stringMatching(
+        new RegExp(
+          `^hostCodexVersion:newerLine: host launcher .* is ${version.replace(/\./g, '\\.')}, a newer release line than the Dockerfile pin 0\\.177\\.3\\. Bump the image through /update-container`,
+        ),
+      ),
     ]);
   });
 });

@@ -5,32 +5,30 @@ import {
   applySelectedUpdates,
   auditRepository,
   buildScheduledAuditGate,
+  parseCliArgs,
+  parseItemSelections,
   describeUpstreamPolicy,
   renderAuditMarkdown,
 } from '../src/container-updates.js';
 
-function valueAfter(args: string[], flag: string): string | undefined {
-  const index = args.indexOf(flag);
-  return index >= 0 ? args[index + 1] : undefined;
-}
-
 function usage(): never {
   throw new Error(
-    'usage: bun scripts/container-updates.ts audit [--repo PATH] [--format json|markdown|task]\n'
-      + '   or: bun scripts/container-updates.ts apply --repo PATH --items id[,id...]',
+    'usage: bun scripts/container-updates.ts audit [--repo PATH] [--format json|markdown|task] [--lane fast]\n'
+      + '   or: bun scripts/container-updates.ts apply --repo PATH --items id[@version][,...] [--lane fast]',
   );
 }
 
 async function main(): Promise<void> {
-  const [command, ...args] = process.argv.slice(2);
-  const repoRoot = path.resolve(valueAfter(args, '--repo') ?? process.cwd());
+  const { command, repo, format: rawFormat, items: rawItems, lane } = parseCliArgs(process.argv.slice(2));
+  const repoRoot = path.resolve(repo ?? process.cwd());
   if (command === 'audit') {
-    const format = valueAfter(args, '--format') ?? 'markdown';
+    const format = rawFormat ?? 'markdown';
     if (!['json', 'markdown', 'task'].includes(format)) usage();
+    if (lane && format !== 'task') usage();
     const items = await auditRepository(repoRoot);
     const upstreamPolicy = await describeUpstreamPolicy(repoRoot);
     if (format === 'task') {
-      process.stdout.write(`${JSON.stringify(buildScheduledAuditGate(items, upstreamPolicy))}\n`);
+      process.stdout.write(`${JSON.stringify(buildScheduledAuditGate(items, upstreamPolicy, { lane }))}\n`);
     } else if (format === 'json') {
       process.stdout.write(
         `${JSON.stringify({ schemaVersion: 1, generatedAt: new Date().toISOString(), upstreamPolicy, items }, null, 2)}\n`,
@@ -45,11 +43,10 @@ async function main(): Promise<void> {
     return;
   }
   if (command === 'apply') {
-    const rawItems = valueAfter(args, '--items');
-    if (!valueAfter(args, '--repo') || !rawItems) usage();
-    const selectedIds = rawItems.split(',').map((item) => item.trim()).filter(Boolean);
+    if (!repo || !rawItems) usage();
+    const { selectedIds, expectedVersions } = parseItemSelections(rawItems);
     const items = await auditRepository(repoRoot);
-    await applySelectedUpdates({ repoRoot, items, selectedIds });
+    await applySelectedUpdates({ repoRoot, items, selectedIds, lane, expectedVersions });
     process.stdout.write(`Applied ${selectedIds.length} selected update(s). Review and test the diff before publishing.\n`);
     return;
   }

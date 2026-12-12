@@ -148,6 +148,7 @@ export const UPDATE_CONTAINER_PROMPT = [
   'If any item is unknown or blocked, report the exact diagnostic; never call it current and never apply it.',
   'If an item is superseded, report its `successor` (package, latest, note): its own line is current, the newer major ships under that package, and reaching it is a migration to plan, so never offer it for approval and never apply it.',
   'If an item is held, report its `hold`: it stays below `hold.below` because of `hold.reason`, and may move only when `hold.releaseWhen` is met. Never offer a held item for approval and never apply it; apply refuses it. An outdated item that carries a `hold` may be offered, with its ceiling named.',
+  "An outdated item whose `fastLane.eligible` is true is prepared by the patch fast lane on its `fastLane.branch` (docs/dependency-updates.md#patch-fast-lane): report that branch's PR if one exists rather than preparing a second.",
   "When an outdated item carries a `successor`, report that beside its in-line bump and say the bump stays on the old package line; when an outdated item's `detail` says the successor check failed, report that too.",
   '',
   'Present outdated items grouped by activation boundary:',
