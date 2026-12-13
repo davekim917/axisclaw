@@ -913,7 +913,7 @@
 "src/config.ts":{"diff":234,"mode":"100644","sha256":"89ad2eb242bd52e81922d8c3b7c227046ab3ec82ddc2c30b503283f238d246d3"},
 "src/container-config-model-defaults.test.ts":{"diff":162,"mode":"100644","sha256":null,"deleted":true},
 "src/container-config.test.ts":{"diff":1242,"mode":"100644","sha256":"b302562097f75e0cea4f5720b5b76b95d90423813a649f297d2599ac928901e6"},
-"src/container-config.ts":{"diff":1241,"mode":"100644","sha256":"c67079178e6915b20c55c90b68070044d39f165b48e8ef4bc67200ac7a6e6a12"},
+"src/container-config.ts":{"diff":1243,"mode":"100644","sha256":"12caaa42949596cdf4052e7c1b7c495bd2025ecd4e0d5e900567256736183a58"},
 "src/container-restart-shadow.test.ts":{"diff":87,"mode":"100644","sha256":null,"deleted":true},
 "src/container-restart.test.ts":{"diff":982,"mode":"100644","sha256":"e8f1d3e6421a67f68c5f79f8dd398d6ef640812c8aad5bd23a428375299fbde8"},
 "src/container-restart.ts":{"diff":761,"mode":"100644","sha256":"cb371903cdf4330c3c4444f521835890fb9b8dec58cd7d27ebef44421b7777af"},

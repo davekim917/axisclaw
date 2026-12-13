@@ -1,0 +1,131 @@
+import { createHash } from 'node:crypto';
+import fs from 'node:fs';
+import path from 'node:path';
+
+import { agentRunnerSourcePath } from '../agent-runner-source.js';
+import {
+  CONTAINER_PLUGINS_DIR,
+  parseMcpServerConfig,
+  validateMcpServerName,
+  type McpServerConfig,
+} from '../container-config.js';
+import { RETIRED_MCP_SERVER_NAMES } from '../fleet-mcp-servers.js';
+import { replaceUntrustedFile } from '../fs-safety.js';
+import { log } from '../log.js';
+import { resolvePluginServer } from '../plugin-mcp.js';
+import { ensureOpenCodeDirectory, openCodeDirectories } from './opencode-staging.js';
+import type { VolumeMount } from './provider-container-registry.js';
+
+type Admission = Record<string, { server: McpServerConfig; tools: readonly string[] }>;
+
+function nativeServer(server: McpServerConfig) {
+  const allowed =
+    server.type === 'http' ? ['url', 'headers'] : ['command', 'args', 'env', 'cwd', 'pluginRoot', 'timeout'];
+  const fields = new Set([...allowed, 'type', 'plugin', 'instructions', 'displayName', 'description']);
+  if (Object.keys(server).some((key) => !fields.has(key))) throw new Error('Unsupported OpenCode 2 MCP field');
+  const parsed = parseMcpServerConfig({ ...server });
+  if (parsed.type === 'http')
+    return { type: 'remote', url: parsed.url, headers: parsed.headers, oauth: false, codemode: false };
+  if (server.type === 'http' || server.type === 'sse') throw new Error('Expected a stdio MCP server');
+  const { timeout, pluginRoot } = server;
+  if (timeout !== undefined && (!Number.isSafeInteger(timeout) || timeout <= 0)) throw new Error('Invalid MCP timeout');
+  if ((parsed.cwd && !pluginRoot) || (pluginRoot !== undefined && !path.posix.isAbsolute(pluginRoot)))
+    throw new Error('Expected an absolute MCP plugin root');
+  const local = resolvePluginServer({ ...parsed, pluginRoot });
+  if (local.type === 'http' || local.type === 'sse') throw new Error('Expected a resolved stdio MCP server');
+  // resolvePluginServer joins ./ paths, which normalizes away parent segments.
+  if (
+    parsed.command.split('/').includes('..') ||
+    (parsed.command.startsWith('./') && pluginRoot?.split('/').includes('..')) ||
+    !path.posix.normalize(local.command).startsWith(CONTAINER_PLUGINS_DIR + '/') ||
+    local.command.endsWith('/')
+  )
+    return null;
+  return {
+    type: 'local',
+    command: [local.command, ...(local.args ?? [])],
+    cwd: local.cwd,
+    environment: local.env,
+    codemode: false,
+    timeout: timeout === undefined ? undefined : { startup: timeout, catalog: timeout, execution: timeout },
+  };
+}
+
+function allowOnly(action: 'mcp.use' | 'plugin.use', resources: string[]) {
+  return [
+    { action, resource: '*', effect: 'deny' },
+    ...resources.map((resource) => ({ action, resource, effect: 'allow' })),
+  ];
+}
+
+/** Input is the host's explicit admission list. A discovered server or tool does not grant itself access. */
+export function stageOpenCode2(sessionDir: string, admitted: Admission, commentRule: boolean) {
+  const layout = JSON.parse(
+    fs.readFileSync(path.join(agentRunnerSourcePath(), 'providers', 'opencode2-layout.json'), 'utf8'),
+  ) as Record<string, string>;
+  const plugins = [
+    path.posix.join(layout.providers, layout.runner),
+    ...(commentRule ? [path.posix.join(layout.bootstrap, layout.comment)] : []),
+    path.posix.join(layout.bootstrap, layout.guard),
+  ];
+  const tools: Record<string, readonly string[]> = {};
+  const servers: Record<string, NonNullable<ReturnType<typeof nativeServer>>> = {};
+  for (const name of Object.keys(admitted)) {
+    try {
+      const grant = admitted[name];
+      validateMcpServerName(name);
+      if (RETIRED_MCP_SERVER_NAMES.has(name)) throw new Error('Retired MCP server');
+      if (!Array.isArray(grant.tools)) throw new Error('Expected an MCP tool list');
+      const names = [...grant.tools];
+      if (
+        names.some((tool) => typeof tool !== 'string' || !/^[a-zA-Z0-9_.-]+$/.test(tool)) ||
+        new Set(names).size !== names.length
+      )
+        throw new Error('Expected distinct exact MCP tool names');
+      const server = nativeServer(grant.server);
+      if (!server) {
+        log.warn('Skipping OpenCode 2 MCP server', {
+          server: name,
+          reason: 'Expected an absolute executable under ' + CONTAINER_PLUGINS_DIR + ' without .. segments',
+        });
+        continue;
+      }
+      // OpenCode expands these tokens before parsing the managed document.
+      if (/\{(?:file|env):/.test(JSON.stringify(server)))
+        throw new Error('OpenCode config substitutions are forbidden in managed admission');
+      tools[name] = names;
+      servers[name] = server;
+    } catch {
+      log.warn('Skipping OpenCode 2 MCP server', { server: name, reason: 'Invalid server definition or tool grant' });
+    }
+  }
+  const policy =
+    JSON.stringify({
+      policies: [...allowOnly('mcp.use', Object.keys(servers)), ...allowOnly('plugin.use', plugins)],
+      plugins,
+      mcp: { servers },
+      automations: false,
+      share: 'disabled',
+      update: 'disable',
+    }) + '\n';
+  const { state, replaceConfig } = openCodeDirectories(sessionDir, 'opencode2');
+  for (const name of ['data', 'state', 'cache', 'tmp']) {
+    const dir = ensureOpenCodeDirectory(path.join(state, name));
+    ensureOpenCodeDirectory(path.join(dir, 'opencode'));
+  }
+  const config = replaceConfig();
+  fs.mkdirSync(path.join(config, 'xdg', 'opencode'), { recursive: true });
+  replaceUntrustedFile(config, 'opencode.json', policy);
+  const grants = JSON.stringify(tools);
+  const mounts: VolumeMount[] = [
+    { hostPath: state, containerPath: layout.state, readonly: false },
+    { hostPath: config, containerPath: layout.managed, readonly: true, hostProtectedReadonly: true },
+  ];
+  return {
+    mounts,
+    env: {
+      NANOCLAW_OPENCODE2_MCP_TOOLS: grants,
+      NANOCLAW_OPENCODE2_POLICY_SHA256: createHash('sha256').update(policy).update(grants).digest('hex'),
+    },
+  };
+}

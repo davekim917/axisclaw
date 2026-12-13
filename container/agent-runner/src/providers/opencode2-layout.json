@@ -1,0 +1,9 @@
+{
+  "state": "/opencode2-xdg",
+  "managed": "/etc/opencode",
+  "providers": "/app/src/providers",
+  "bootstrap": "/workspace/plugins/bootstrap",
+  "runner": "opencode2-runner",
+  "comment": "integrations/opencode2/comment-rule",
+  "guard": "plugins/workflow/hooks/guards/opencode2"
+}

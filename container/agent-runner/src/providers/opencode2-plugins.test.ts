@@ -1,9 +1,11 @@
 import { afterEach, beforeEach, describe, expect, it, spyOn } from 'bun:test';
+import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 
 import { setCapabilitiesPathForTest } from '../approved-run-hint.js';
+import { openCode2HostLaunch } from './opencode2-host.js';
 import { openCode2Plugins } from './opencode2-plugins.js';
 import plugin from './opencode2-runner/index.js';
 import { shapeHttpRequest } from './opencode2-runner/requests.js';
@@ -22,6 +24,21 @@ const inventory = (data: unknown[], directory = cwd) => ({ location: { directory
 const client = (rows: unknown[], directory = cwd) => ({ plugin: { list: async () => inventory(rows, directory) } });
 
 describe('OpenCode 2 activation', () => {
+  it('refuses a matching policy digest from a different plugin layout before launch', () => {
+    const policy = JSON.stringify({ plugins: ['/another/runner'] });
+    const read = spyOn(fs, 'readFileSync').mockReturnValueOnce(policy);
+    try {
+      expect(() =>
+        openCode2HostLaunch({
+          NANOCLAW_OPENCODE2_MCP_TOOLS: '{}',
+          NANOCLAW_OPENCODE2_POLICY_SHA256: createHash('sha256').update(policy).update('{}').digest('hex'),
+        }),
+      ).toThrow('plugin paths disagree');
+    } finally {
+      read.mockRestore();
+    }
+  });
+
   it('requires only the configured plugins and verifies order among external registrations', async () => {
     expect(plugin.id).toBe(runner.id);
     await plan.verify(client([builtin, ...active, builtin]), cwd);

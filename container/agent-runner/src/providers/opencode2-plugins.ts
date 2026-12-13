@@ -1,6 +1,6 @@
 import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
-import { fileURLToPath } from 'node:url';
+import layout from './opencode2-layout.json' with { type: 'json' };
 
 export const RUNNER_ID = 'nanoclaw-runner';
 
@@ -15,9 +15,9 @@ type Inventory = { location: { directory: string }; data: PluginRow[] };
 
 export function openCode2Plugins(bootstrapRoot: string, commentRule: boolean) {
   const expected = [
-    { id: RUNNER_ID, path: fileURLToPath(new URL('./opencode2-runner', import.meta.url)) },
-    ...(commentRule ? [{ id: 'comment-rule', path: join(bootstrapRoot, 'integrations/opencode2/comment-rule') }] : []),
-    { id: 'nanoclaw-guard', path: join(bootstrapRoot, 'plugins/workflow/hooks/guards/opencode2') },
+    { id: RUNNER_ID, path: join(import.meta.dir, layout.runner) },
+    ...(commentRule ? [{ id: 'comment-rule', path: join(bootstrapRoot, layout.comment) }] : []),
+    { id: 'nanoclaw-guard', path: join(bootstrapRoot, layout.guard) },
   ];
   return {
     plugins: expected.map(({ path }) => path),

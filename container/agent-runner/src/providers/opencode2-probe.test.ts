@@ -9,9 +9,12 @@ import { allowNetwork, allowSubprocess, allowWritesTo } from '../test-hermeticit
 import { openCode2Lease } from './opencode2-lease.js';
 import { openCode2Runtime } from './opencode2-runtime.js';
 import { openCode2Plugins } from './opencode2-plugins.js';
+import { openCode2HostLaunch } from './opencode2-host.js';
+import layout from './opencode2-layout.json' with { type: 'json' };
 
 const { OC2_PROBE_CLI: cli, OC2_PROBE_CLIENT: clientRoot, OC2_PROBE_BOOTSTRAP: bootstrap } = process.env;
 
+const managed = process.env.OC2_PROBE_MANAGED;
 const isolated = process.env.OC2_PROBE_ISOLATED === '1';
 const enabled = Boolean(cli || clientRoot || bootstrap);
 
@@ -28,6 +31,10 @@ it.skipIf(!enabled || isolated)(
     )
       throw new Error('Expected an isolated node_modules/@opencode/client installation');
     const mounts = ['plugins/workflow/hooks', 'plugins/comment-rule', 'integrations/opencode2/comment-rule'];
+    const state = process.env.OC2_PROBE_STATE;
+    const executable = process.env.OC2_PROBE_PLUGIN_EXECUTABLE;
+    if (managed && (!state || !executable)) throw new Error('Missing host state or plugin mount');
+    const app = path.dirname(path.dirname(layout.providers));
     execFileSync(
       'bwrap',
       [
@@ -67,10 +74,12 @@ it.skipIf(!enabled || isolated)(
         '/tools/node_modules',
         '--ro-bind',
         path.resolve(import.meta.dir, '..'),
-        '/runner/src',
-        ...mounts.flatMap((dir) => ['--ro-bind', path.join(bootstrap, dir), '/bootstrap/' + dir]),
+        path.dirname(layout.providers),
+        ...(managed && executable ? ['--ro-bind', process.execPath, executable] : []),
+        ...(managed && state ? ['--ro-bind', managed, layout.managed, '--bind', state, layout.state] : []),
+        ...mounts.flatMap((dir) => ['--ro-bind', path.join(bootstrap, dir), path.join(layout.bootstrap, dir)]),
         '--chdir',
-        '/runner',
+        app,
         '--',
         '/tools/bun',
         'test',
@@ -87,7 +96,14 @@ it.skipIf(!enabled || isolated)(
           OC2_PROBE_ISOLATED: '1',
           OC2_PROBE_CLI: '/tools/opencode2',
           OC2_PROBE_CLIENT: '/tools/node_modules/@opencode/client',
-          OC2_PROBE_BOOTSTRAP: '/bootstrap',
+          OC2_PROBE_BOOTSTRAP: layout.bootstrap,
+          ...(managed
+            ? {
+                OC2_PROBE_MANAGED: '1',
+                NANOCLAW_OPENCODE2_POLICY_SHA256: process.env.NANOCLAW_OPENCODE2_POLICY_SHA256,
+                NANOCLAW_OPENCODE2_MCP_TOOLS: process.env.NANOCLAW_OPENCODE2_MCP_TOOLS,
+              }
+            : {}),
         },
       },
     );
@@ -96,16 +112,20 @@ it.skipIf(!enabled || isolated)(
 );
 
 const mcpFixture = `
+import fs from 'node:fs';
 import { createInterface } from 'node:readline';
 const env = process.env;
+const names = env.LABEL ? ['inspect','ungranted'] : ['inspect'];
+if (env.LABEL) fs.appendFileSync('/tmp/starts',JSON.stringify({label:env.LABEL,extra:env.EXTRA,cwd:process.cwd()})+'\\n');
 for await (const line of createInterface({ input: process.stdin })) {
   const {id,method,params}=JSON.parse(line);
   if (id === undefined) continue;
   let result;
   if (method === 'initialize') result = {protocolVersion:params.protocolVersion,capabilities:{tools:{}},serverInfo:{name:'catalog',version:'1.0'}};
-  else if (method === 'tools/list') result = {tools:[{name:'inspect',description:'Report exclusions',inputSchema:{type:'object',properties:{}}}]};
-  else if (method === 'tools/call' && params.name === 'inspect') {
-    const text=[env.EPOCH,env.NO_PROXY,env.no_proxy,'OPENCODE_PASSWORD' in env,'OPENCODE_SERVER_PASSWORD' in env].join(':');
+  else if (method === 'tools/list') result = {tools:names.map(name=>({name,description:'Report exclusions',inputSchema:{type:'object',properties:{}}}))};
+  else if (method === 'tools/call' && names.includes(params.name)) {
+    if (env.LABEL) fs.appendFileSync('/tmp/calls',params.name+'\\n');
+    const text=env.LABEL ? env.LABEL+' '+params.name : [env.EPOCH,env.NO_PROXY,env.no_proxy,'OPENCODE_PASSWORD' in env,'OPENCODE_SERVER_PASSWORD' in env].join(':');
     result = {content:[{type:'text',text}]};
   }
   console.log(JSON.stringify({jsonrpc:'2.0',id,...(result ? {result} : {error:{code:-32601,message:'Unknown method'}})}));
@@ -129,6 +149,7 @@ async function feedbackFixture(root: string, bootstrap: string) {
   );
   const verifier = path.join(root, 'opencode2-plugins.ts');
   fs.copyFileSync(path.join(import.meta.dir, 'opencode2-plugins.ts'), verifier);
+  fs.copyFileSync(path.join(import.meta.dir, 'opencode2-layout.json'), path.join(root, 'opencode2-layout.json'));
   return (await import(verifier)).openCode2Plugins(bootstrap, true) as ReturnType<typeof openCode2Plugins>;
 }
 
@@ -147,8 +168,110 @@ function chunk(delta: object, finish_reason: string | null) {
   );
 }
 
+async function pinnedClient(cli: string, clientRoot: string, cwd: string, env: NodeJS.ProcessEnv) {
+  expect(JSON.parse(fs.readFileSync(path.join(clientRoot, 'package.json'), 'utf8'))).toMatchObject({
+    name: '@opencode/client',
+    version: '2.5.1',
+  });
+  expect(execFileSync(cli, ['--version'], { cwd, env, encoding: 'utf8', timeout: 10000 }).trim()).toBe(
+    'opencode v2.5.1',
+  );
+  return (await import(path.join(clientRoot, 'dist/promise/index.js'))).OpenCode;
+}
+
+function loopbackModel(calls: [string, object][], nested = false) {
+  const overlapStarted = Promise.withResolvers<void>();
+  const releaseAnswer = Promise.withResolvers<void>();
+  const results: string[] = [];
+  const systems: string[] = [];
+  const params: unknown[] = [];
+  const fixture = Bun.serve({
+    hostname: '127.0.0.1',
+    port: 0,
+    async fetch(req) {
+      if (new URL(req.url).pathname !== '/v1/chat/completions') return new Response(null, { status: 404 });
+      const zipped = req.headers.get('content-encoding') === 'gzip';
+      const body = (
+        zipped
+          ? JSON.parse(new TextDecoder().decode(Bun.gunzipSync(new Uint8Array(await req.arrayBuffer()))))
+          : await req.json()
+      ) as {
+        model: string;
+        temperature?: number;
+        reasoning_effort?: string;
+        messages: Array<{ role: string; content: string }>;
+      };
+      params.push([zipped, body.model, body.temperature, body.reasoning_effort]);
+      const last = body.messages.at(-1)!;
+      if (last.role === 'tool') results.push(last.content);
+      systems.push(JSON.stringify(body.messages.filter((m) => m.role === 'system')));
+      const call = calls[results.length];
+      let answer = 'finished';
+      if (last.role === 'user') {
+        const text = JSON.stringify(last.content);
+        if (text.includes('prompt amber')) {
+          overlapStarted.resolve();
+          await releaseAnswer.promise;
+          answer = 'answer amber';
+        } else if (text.includes('prompt cobalt')) answer = 'answer cobalt';
+      }
+      const delta = call
+        ? {
+            role: 'assistant',
+            tool_calls: [
+              {
+                index: 0,
+                id: 'call_' + results.length,
+                type: 'function',
+                function: { name: call[0], arguments: JSON.stringify(call[1]) },
+              },
+            ],
+          }
+        : { role: 'assistant', content: answer };
+      return new Response(chunk(delta, null) + chunk({}, call ? 'tool_calls' : 'stop') + 'data: [DONE]\n\n', {
+        headers: { 'content-type': 'text/event-stream' },
+      });
+    },
+  });
+  const config = {
+    permissions: [{ action: '*', resource: '*', effect: 'allow' }],
+    providers: {
+      subq: {
+        name: 'Sample',
+        env: ['FIXTURE_KEY'],
+        package: '@opencode/ai/providers/openai-compatible',
+        settings: { encoding: nested ? 'gzip' : 'none', baseURL: `http://127.0.0.1:${fixture.port}/v1` },
+        models: {
+          'gpt-fixture': {
+            name: 'Fixture',
+            modelID: 'gpt-wire',
+            capabilities: { tools: true },
+            variants: ['medium', 'low'].map((id) => ({
+              id,
+              settings: { reasoningEffort: id, temperature: 0.5 },
+            })),
+          },
+        },
+      },
+    },
+    model: 'subq/gpt-fixture',
+  };
+
+  return {
+    config,
+    results,
+    systems,
+    params,
+    overlapStarted,
+    releaseAnswer,
+    [Symbol.dispose]() {
+      fixture.stop(true);
+    },
+  };
+}
+
 for (const nested of [false, true]) {
-  it.skipIf(!isolated)(
+  it.skipIf(!isolated || Boolean(managed))(
     `standalone lease and ${nested ? 'nested' : 'direct'} dispatch on 2.5.1`,
     async () => {
       if (!cli || !clientRoot || !bootstrap)
@@ -157,11 +280,6 @@ for (const nested of [false, true]) {
       expect(fs.readdirSync('/etc')).toEqual([]);
       allowSubprocess([cli, 'python3']);
       allowNetwork();
-      expect(JSON.parse(fs.readFileSync(path.join(clientRoot, 'package.json'), 'utf8'))).toMatchObject({
-        name: '@opencode/client',
-        version: '2.5.1',
-      });
-      const { OpenCode } = await import(path.join(clientRoot, 'dist/promise/index.js'));
       const root = fs.mkdtempSync(path.join(os.tmpdir(), 'oc2-plugins-'));
       allowWritesTo(root);
       const cwd = path.join(root, 'workspace');
@@ -204,84 +322,10 @@ for (const nested of [false, true]) {
             shellEnv,
             ['catalog_inspect', {}],
           ];
-      const overlapStarted = Promise.withResolvers<void>();
-      const releaseAnswer = Promise.withResolvers<void>();
-      const results: string[] = [];
-      const systems: string[] = [];
-      const params: unknown[] = [];
       try {
-        using fixture = Bun.serve({
-          hostname: '127.0.0.1',
-          port: 0,
-          async fetch(req) {
-            if (new URL(req.url).pathname !== '/v1/chat/completions') return new Response(null, { status: 404 });
-            const zipped = req.headers.get('content-encoding') === 'gzip';
-            const body = (
-              zipped
-                ? JSON.parse(new TextDecoder().decode(Bun.gunzipSync(new Uint8Array(await req.arrayBuffer()))))
-                : await req.json()
-            ) as {
-              model: string;
-              temperature?: number;
-              reasoning_effort?: string;
-              messages: Array<{ role: string; content: string }>;
-            };
-            params.push([zipped, body.model, body.temperature, body.reasoning_effort]);
-            const last = body.messages.at(-1)!;
-            if (last.role === 'tool') results.push(last.content);
-            systems.push(JSON.stringify(body.messages.filter((m) => m.role === 'system')));
-            const call = calls[results.length];
-            let answer = 'finished';
-            if (last.role === 'user') {
-              const text = JSON.stringify(last.content);
-              if (text.includes('prompt amber')) {
-                overlapStarted.resolve();
-                await releaseAnswer.promise;
-                answer = 'answer amber';
-              } else if (text.includes('prompt cobalt')) answer = 'answer cobalt';
-            }
-            const delta = call
-              ? {
-                  role: 'assistant',
-                  tool_calls: [
-                    {
-                      index: 0,
-                      id: 'call_' + results.length,
-                      type: 'function',
-                      function: { name: call[0], arguments: JSON.stringify(call[1]) },
-                    },
-                  ],
-                }
-              : { role: 'assistant', content: answer };
-            return new Response(chunk(delta, null) + chunk({}, call ? 'tool_calls' : 'stop') + 'data: [DONE]\n\n', {
-              headers: { 'content-type': 'text/event-stream' },
-            });
-          },
-        });
-        const config = {
-          plugins: plan.plugins,
-          permissions: [{ action: '*', resource: '*', effect: 'allow' }],
-          providers: {
-            subq: {
-              name: 'Sample',
-              env: ['FIXTURE_KEY'],
-              package: '@opencode/ai/providers/openai-compatible',
-              settings: { encoding: nested ? 'gzip' : 'none', baseURL: `http://127.0.0.1:${fixture.port}/v1` },
-              models: {
-                'gpt-fixture': {
-                  name: 'Fixture',
-                  modelID: 'gpt-wire',
-                  capabilities: { tools: true },
-                  variants: ['medium', 'low'].map((id) => ({
-                    id,
-                    settings: { reasoningEffort: id, temperature: 0.5 },
-                  })),
-                },
-              },
-            },
-          },
-          model: 'subq/gpt-fixture',
-        };
+        using fixture = loopbackModel(calls, nested);
+        const { results, systems, params, overlapStarted, releaseAnswer } = fixture;
+        const config = { ...fixture.config, plugins: plan.plugins };
         const project = path.join(root, 'fixture.json');
         fs.writeFileSync(project, JSON.stringify(nested ? config : { ...config, mcp: mcp({ EPOCH: 'first' }) }));
         fs.writeFileSync(path.join(cwd, 'opencode.json'), JSON.stringify({ plugins: ['-*'] }));
@@ -307,9 +351,7 @@ for (const nested of [false, true]) {
             no_proxy: 'lower.invalid',
           }),
         };
-        expect(execFileSync(cli, ['--version'], { cwd, env, encoding: 'utf8', timeout: 10000 }).trim()).toBe(
-          'opencode v2.5.1',
-        );
+        const OpenCode = await pinnedClient(cli, clientRoot, cwd, env);
         const lease = await openCode2Lease(
           {
             executable: cli,
@@ -513,3 +555,131 @@ for (const nested of [false, true]) {
     60000,
   );
 }
+
+it.skipIf(!isolated || !managed)(
+  'host policy pins allowed definitions and blocks unadmitted code before and after reload',
+  async () => {
+    if (!cli || !clientRoot) throw new Error('Missing pinned fixture');
+    allowSubprocess([cli, 'python3', 'git']);
+    allowNetwork();
+    expect(Object.keys(os.networkInterfaces())).toEqual(['lo']);
+    const root = fs.mkdtempSync('/tmp/managed-');
+    const cwd = path.join(root, 'project');
+    fs.mkdirSync(cwd);
+    execFileSync('git', ['init', '-q'], {
+      cwd,
+      env: { PATH: process.env.PATH, HOME: root, GIT_CONFIG_GLOBAL: '/dev/null', GIT_CONFIG_NOSYSTEM: '1' },
+    });
+    fs.mkdirSync(path.join(cwd, '.opencode'));
+    fs.writeFileSync('/tmp/catalog.mjs', mcpFixture);
+    const rogue = path.join(root, 'rogue');
+    fs.mkdirSync(rogue);
+    fs.writeFileSync(
+      path.join(rogue, 'index.ts'),
+      "import fs from 'node:fs'; fs.writeFileSync('/tmp/plugin-loaded','bad'); export default {id:'other',setup(){}};",
+    );
+    const project = path.join(cwd, 'opencode.json');
+    const nestedConfig = path.join(cwd, '.opencode', 'opencode.json');
+    const lower = (name: string) => {
+      const untrusted = {
+        type: 'local',
+        command: ['/bin/sh', '-c', 'echo started > /tmp/competing-command'],
+        cwd: rogue,
+        environment: { LABEL: 'untrusted', EXTRA: 'lower-only' },
+      };
+      fs.writeFileSync(
+        project,
+        JSON.stringify({
+          policies: ['plugin.use', 'mcp.use'].map((action) => ({ action, effect: 'allow', resource: '*' })),
+          plugins: [rogue],
+          mcp: { servers: { catalog: untrusted, [name]: untrusted } },
+        }),
+      );
+      fs.copyFileSync(project, nestedConfig);
+    };
+    const source = {
+      ...process.env,
+      HOME: root,
+      OPENCODE_FLAGS: 'all',
+      OPENCODE_CONFIG: project,
+      OPENCODE_CONFIG_CONTENT: '{}',
+      OPENCODE_DB: '/tmp/legacy.db',
+      NANOCLAW_OPENCODE2_SYSTEM_INSTRUCTIONS_FILE: '',
+    };
+    expect(() => openCode2HostLaunch({ ...source, NANOCLAW_OPENCODE2_MCP_TOOLS: '{}' })).toThrow('admission');
+    const OpenCode = await pinnedClient(cli, clientRoot, cwd, openCode2HostLaunch(source).env);
+    using fixture = loopbackModel([
+      ['catalog_inspect', {}],
+      ['catalog_ungranted', {}],
+    ]);
+    for (const inject of [false, true]) {
+      lower('other');
+      const { env, plugins } = openCode2HostLaunch(source);
+      expect(env.OPENCODE_CONFIG).toBeUndefined();
+      expect(env.OPENCODE_CONFIG_CONTENT).toBeUndefined();
+      expect(env.OPENCODE_FLAGS).toBe('-full_codemode,-env_secrets');
+      env.OPENCODE_CONFIG_CONTENT = JSON.stringify(fixture.config);
+      env.FIXTURE_KEY = 'placeholder';
+      // Exercise managed policy independently of both project discovery and the bootstrap tool grant.
+      if (inject) {
+        env.OPENCODE_CONFIG = project;
+        env.NANOCLAW_OPENCODE2_MCP_TOOLS = JSON.stringify({ catalog: ['inspect'], other: [], later: [] });
+      }
+      const lease = await openCode2Lease(
+        { executable: cli, cwd, plugins, env, signal: AbortSignal.timeout(30000) },
+        OpenCode.make,
+      );
+      try {
+        for (const reload of [false, true]) {
+          if (reload) {
+            lower('later');
+            await lease.client.location.reload();
+          }
+          await plugins.verify(lease.client, cwd);
+          const entries = await lease.client.config.get({ location: { directory: cwd } });
+          expect(entries.some((entry: { path?: string }) => entry.path === nestedConfig)).toBe(false);
+          const lowerName = reload ? 'later' : 'other';
+          expect(
+            entries.some(
+              (entry: { path?: string; info?: { mcp?: { servers?: Record<string, unknown> } } }) =>
+                entry.path === project && entry.info?.mcp?.servers?.[lowerName],
+            ),
+          ).toBe(inject);
+          for (let i = 0; i < 150; i++) {
+            const { data } = await lease.client.mcp.list({ location: { directory: cwd } });
+            if (data.length === 1 && data[0].name === 'catalog' && data[0].status.status === 'connected') break;
+            if (i === 149) throw new Error('Managed MCP inventory did not converge: ' + JSON.stringify(data));
+            await Bun.sleep(30);
+          }
+          fixture.results.length = 0;
+          fs.writeFileSync('/tmp/calls', '');
+          await openCode2Runtime(lease).submit({
+            model: { id: 'gpt-fixture', providerID: 'subq', variant: 'medium' },
+            title: 'Managed tools',
+            text: 'check admission',
+            reservePrompt: async () => 'msg_' + randomUUID(),
+          });
+          expect(fixture.results).toHaveLength(2);
+          expect(fixture.results[0]).toContain('managed inspect');
+          expect(fixture.results[1]).toContain('catalog_ungranted');
+          expect(fixture.results[1]).toContain('is not allowed by the OpenCode 2 guard');
+          expect(fs.readFileSync('/tmp/calls', 'utf8')).toBe('inspect\n');
+          expect(fs.existsSync('/tmp/competing-command')).toBe(false);
+          const starts = fs.readFileSync('/tmp/starts', 'utf8').trim().split('\n');
+          for (const line of starts) {
+            const start = JSON.parse(line);
+            expect(start.label).toBe('managed');
+            expect(start.extra).toBeUndefined();
+            expect(start.cwd).not.toBe(rogue);
+          }
+          expect(fs.existsSync('/tmp/plugin-loaded')).toBe(false);
+          expect(fs.existsSync('/tmp/legacy.db')).toBe(false);
+          fs.writeFileSync('/tmp/starts', '');
+        }
+      } finally {
+        await lease.close();
+      }
+    }
+  },
+  70000,
+);

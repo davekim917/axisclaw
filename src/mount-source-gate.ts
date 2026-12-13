@@ -51,20 +51,20 @@ function hostPathCandidates(hostPath: string): string[] {
 
 /**
  * Whether `candidate` equals, contains, or lies inside ANY session's staged read-only OpenCode config directory
- * (`<sessionsRoot>/<group>/.context/<session>.state/opencode-config`). Checked unconditionally so an allowlisted
+ * (`opencode-config` or `opencode2-config` under `<sessionsRoot>/<group>/.context/<session>.state`). An allowlisted
  * writable mount cannot reach another session's staged config or a leftover config on a spawn that withheld its own.
  */
 function overlapsStagedOpenCodeConfigPath(candidate: string, sessionsRoot: string): boolean {
   if (candidate === sessionsRoot || isInside(sessionsRoot, candidate)) return true;
   if (!isInside(candidate, sessionsRoot)) return false;
   const segments = path.relative(sessionsRoot, candidate).split(path.sep);
-  // `<sessionsRoot>/<group>` is an ancestor of `<group>/.context/<session>.state/opencode-config`.
+  // A group root is an ancestor of both staging directories.
   if (segments.length === 1) return true;
   if (segments[1] !== '.context') return false;
   if (segments.length === 2) return true;
   if (!segments[2].endsWith('.state')) return false;
   if (segments.length === 3) return true;
-  return segments[3] === 'opencode-config';
+  return segments[3] === 'opencode-config' || segments[3] === 'opencode2-config';
 }
 
 export function pinMountSources(
@@ -77,12 +77,22 @@ export function pinMountSources(
   // Reject any writable mount overlapping a host-protected read-only mount, either host-only config staging root
   // (`data/locks` or `groups/.tmp-config-stage`), OR any session's staged OpenCode config layout under `sessionsRoot`,
   // BEFORE building `agentWritableTrees` so rejected mounts cannot widen the remaining checks either.
+  const protectedMounts = mounts.filter((m) => m.readonly && m.hostProtectedReadonly);
   const protectedSources = [
-    ...mounts.filter((m) => m.readonly && m.hostProtectedReadonly).flatMap((m) => hostPathCandidates(m.hostPath)),
+    ...protectedMounts.flatMap((m) => hostPathCandidates(m.hostPath)),
     ...reservedStagingRoots.flatMap((root) => hostPathCandidates(root)),
   ];
   const sessionRoots = hostPathCandidates(sessionsRoot);
   const candidateMounts = mounts.filter((mount) => {
+    const target = path.posix.resolve('/', mount.containerPath);
+    if (
+      protectedMounts.some((other) => {
+        const root = path.posix.resolve('/', other.containerPath);
+        return other !== mount && (target === root || isInside(target, root));
+      })
+    ) {
+      throw new Error(`Conflicting mount over host-protected configuration: ${target}`);
+    }
     if (mount.readonly) return true;
     const candidates = hostPathCandidates(mount.hostPath);
     const hitsProtected =

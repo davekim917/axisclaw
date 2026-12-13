@@ -364,11 +364,11 @@ export function parseMcpServerConfig(input: Record<string, unknown>): ParsedMcpS
   }
   if (input.headers !== undefined) throw new Error('headers are only valid with url');
 
-  const args = input.args ?? [];
+  const args = input.args === undefined ? [] : input.args;
   if (!Array.isArray(args) || !args.every((arg) => typeof arg === 'string')) {
     throw new Error('args must be a JSON array of strings');
   }
-  const rawEnv = input.env ?? {};
+  const rawEnv = input.env === undefined ? {} : input.env;
   if (typeof rawEnv !== 'object' || rawEnv === null || Array.isArray(rawEnv)) {
     throw new Error('env must be a JSON object with string values');
   }

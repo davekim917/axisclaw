@@ -14,12 +14,7 @@ import { findDenial, type DeniedModel } from '../db/denied-models.js';
 import { DEFAULT_OPENCODE_MODEL } from './default-models.js';
 import { logSpawnModelDenial } from '../spawn-model-denials.js';
 import { isOpenCodeModelSlug, vocabFor } from '../flag-parser.js';
-import {
-  assertRealDirectory,
-  removeUntrustedPathEntry,
-  replaceUntrustedDirectory,
-  replaceUntrustedFile,
-} from '../fs-safety.js';
+import { removeUntrustedPathEntry, replaceUntrustedDirectory, replaceUntrustedFile } from '../fs-safety.js';
 import { assertValidGroupFolder } from '../group-folder.js';
 import { log } from '../log.js';
 import { collectSiblingSupportDirs, openCodeMirrorSkills } from '../opencode-sync.js';
@@ -38,7 +33,7 @@ import {
   resolveRealPath,
 } from '../plugin-skill-discovery.js';
 import { resolveOpenCodeModelAlias } from '../opencode-model-aliases.js';
-import { sessionHostStateDirFor } from '../session-manager.js';
+import { ensureOpenCodeDirectory, openCodeDirectories } from './opencode-staging.js';
 import { registerProviderContainerConfig, type VolumeMount } from './provider-container-registry.js';
 
 // The ONLY place the fleet default lives; no DB row shadows it. DeepSeek models on Go are China-hosted: the OpenCode
@@ -363,52 +358,15 @@ function resolveOpenCodeDbEffort(raw: string | null | undefined): string {
  * symlinks.
  */
 export function stageOpenCodeXdg(sessionDir: string): StagedOpenCodeXdg {
-  const groupSessionsDir = path.dirname(sessionDir);
-  const sessionsRoot = path.dirname(groupSessionsDir);
-  if (fs.lstatSync(groupSessionsDir, { throwIfNoEntry: false }) === undefined) {
-    fs.mkdirSync(groupSessionsDir, { recursive: true });
-  }
-  assertRealDirectory(groupSessionsDir);
-  if (fs.lstatSync(sessionDir, { throwIfNoEntry: false }) === undefined) {
-    fs.mkdirSync(sessionDir);
-  }
-  assertRealDirectory(sessionDir);
-
-  const opencodeDir = path.join(sessionDir, 'opencode-xdg');
-  const opencodeSubdir = path.join(opencodeDir, 'opencode');
-  if (fs.lstatSync(opencodeDir, { throwIfNoEntry: false }) === undefined) {
-    fs.mkdirSync(opencodeDir);
-  }
-  assertRealDirectory(opencodeDir);
-  if (fs.lstatSync(opencodeSubdir, { throwIfNoEntry: false }) === undefined) fs.mkdirSync(opencodeSubdir);
-  assertRealDirectory(opencodeSubdir);
+  const { state: opencodeDir, replaceConfig } = openCodeDirectories(sessionDir, 'opencode');
+  const opencodeSubdir = ensureOpenCodeDirectory(path.join(opencodeDir, 'opencode'));
 
   removeUntrustedPathEntry(opencodeSubdir, 'auth.json');
   removeUntrustedPathEntry(opencodeSubdir, OPENCODE_STAGED_CONFIG_FILE);
   removeUntrustedPathEntry(opencodeSubdir, 'agent');
   removeUntrustedPathEntry(opencodeSubdir, 'skill');
 
-  // Validate every directory segment along `<sessionsRoot>/<group>/.context/<session>.state/opencode-config` so a
-  // symlinked `.context` or group parent cannot redirect staged config outside `sessionsRoot`, where
-  // `mount-source-gate.ts` would not match the session layout.
-  const hostStateDir = sessionHostStateDirFor(sessionDir);
-  const contextDir = path.dirname(hostStateDir);
-  if (fs.lstatSync(contextDir, { throwIfNoEntry: false }) === undefined) {
-    fs.mkdirSync(contextDir);
-  }
-  assertRealDirectory(contextDir);
-  if (fs.lstatSync(hostStateDir, { throwIfNoEntry: false }) === undefined) {
-    fs.mkdirSync(hostStateDir);
-  }
-  assertRealDirectory(hostStateDir);
-  const opencodeConfigDir = replaceUntrustedDirectory(hostStateDir, 'opencode-config');
-  assertRealDirectory(opencodeConfigDir);
-  const realSessionsRoot = fs.realpathSync(sessionsRoot);
-  const realConfigDir = fs.realpathSync(opencodeConfigDir);
-  const relFromSessionsRoot = path.relative(realSessionsRoot, realConfigDir);
-  if (!relFromSessionsRoot || relFromSessionsRoot.startsWith('..') || path.isAbsolute(relFromSessionsRoot)) {
-    throw new Error(`Unsafe runtime directory (staged opencode-config escapes sessions root): ${opencodeConfigDir}`);
-  }
+  const opencodeConfigDir = replaceConfig();
   replaceUntrustedFile(opencodeConfigDir, OPENCODE_STAGED_CONFIG_FILE, stagedOpenCodeConfig());
   replaceUntrustedFile(opencodeConfigDir, '.gitignore', OPENCODE_STAGED_GITIGNORE_CONTENT);
 
