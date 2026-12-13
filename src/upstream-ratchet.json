@@ -509,7 +509,7 @@
 "container/entrypoint.sh":{"diff":216,"mode":"100755","sha256":"bfcf90c3714a7c5be9e95c3f1085ce0c8628ee1fef6144f7ac9168353ee8447e"},
 "container/install-cli-tools.sh":{"diff":11,"mode":"100644","sha256":"7c56f3396ad675483c9ec2419284c3cfc731b8ef205aa7733b92aefb0d2f2143"},
 "container/pull.sh":{"diff":328,"mode":"100755","sha256":null,"deleted":true},
-"container/skills/agent-browser/SKILL.md":{"diff":138,"mode":"100644","sha256":"2eea5a89aa27a1ebe0ca9944298ed5b859a036f37fe30fff3e1515f1da7b9fe4"},
+"container/skills/agent-browser/SKILL.md":{"diff":140,"mode":"100644","sha256":"58831b6f8fd8faa09342e7766ce95c0b2f07c4527f4b34a957985c9c284bc74f"},
 "container/skills/frontend-engineer/SKILL.md":{"diff":157,"mode":"100644","sha256":null,"deleted":true},
 "container/skills/self-customize/SKILL.md":{"diff":87,"mode":"100644","sha256":null,"deleted":true},
 "container/skills/welcome/SKILL.md":{"diff":14,"mode":"100644","sha256":"7f6e97202f0fce5eacaf6c430d18faa27a23b98ac08469e98cb94b72ce681d34"},

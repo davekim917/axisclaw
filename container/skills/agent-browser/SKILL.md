@@ -220,6 +220,8 @@ Never ask anyone for a password or MFA code, and never type one you were given i
 
 If the site refuses the browser itself ("this browser may not be secure"), report that instead of retrying.
 
+A Cloudflare challenge ("Just a moment...", a "Verify you are human" checkbox) is for a person: never click it or try to get past it yourself. In the browser, OneCLI's `credential_not_found` JSON on a page that needs no key may mask the site's own challenge or refusal, the site-refusal case in the onecli-gateway skill: start no secret intake or allowlist request, and hand it to the owner as below. Either way, get your draft ready, run `ncl browser takeover --url <the page you need> --site <site>`, and ask the owner to complete any check the takeover shows. Where the task is a form, post the exact text it needs in the conversation and ask them to fill it in and submit it in that view; you cannot type into their browser. If takeover is refused, report that.
+
 ### Cookies & Storage
 
 ```bash
