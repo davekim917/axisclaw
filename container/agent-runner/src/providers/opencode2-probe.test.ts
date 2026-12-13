@@ -1,13 +1,13 @@
 import { expect, it } from 'bun:test';
-import { spawn, execFileSync } from 'node:child_process';
-import { randomBytes } from 'node:crypto';
-import { once } from 'node:events';
+import { execFileSync } from 'node:child_process';
+import { randomUUID } from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { createInterface } from 'node:readline';
 
 import { allowNetwork, allowSubprocess, allowWritesTo } from '../test-hermeticity.js';
+import { openCode2Lease } from './opencode2-lease.js';
+import { openCode2Runtime } from './opencode2-runtime.js';
 import { openCode2Plugins } from './opencode2-plugins.js';
 
 const { OC2_PROBE_CLI: cli, OC2_PROBE_CLIENT: clientRoot, OC2_PROBE_BOOTSTRAP: bootstrap } = process.env;
@@ -155,7 +155,7 @@ for (const nested of [false, true]) {
         throw new Error('Set OC2_PROBE_CLI, OC2_PROBE_CLIENT and OC2_PROBE_BOOTSTRAP together');
       expect(Object.keys(os.networkInterfaces())).toEqual(['lo']);
       expect(fs.readdirSync('/etc')).toEqual([]);
-      allowSubprocess([cli]);
+      allowSubprocess([cli, 'python3']);
       allowNetwork();
       expect(JSON.parse(fs.readFileSync(path.join(clientRoot, 'package.json'), 'utf8'))).toMatchObject({
         name: '@opencode/client',
@@ -204,6 +204,8 @@ for (const nested of [false, true]) {
             shellEnv,
             ['catalog_inspect', {}],
           ];
+      const overlapStarted = Promise.withResolvers<void>();
+      const releaseAnswer = Promise.withResolvers<void>();
       const results: string[] = [];
       const systems: string[] = [];
       const params: unknown[] = [];
@@ -229,6 +231,15 @@ for (const nested of [false, true]) {
             if (last.role === 'tool') results.push(last.content);
             systems.push(JSON.stringify(body.messages.filter((m) => m.role === 'system')));
             const call = calls[results.length];
+            let answer = 'finished';
+            if (last.role === 'user') {
+              const text = JSON.stringify(last.content);
+              if (text.includes('prompt amber')) {
+                overlapStarted.resolve();
+                await releaseAnswer.promise;
+                answer = 'answer amber';
+              } else if (text.includes('prompt cobalt')) answer = 'answer cobalt';
+            }
             const delta = call
               ? {
                   role: 'assistant',
@@ -241,7 +252,7 @@ for (const nested of [false, true]) {
                     },
                   ],
                 }
-              : { role: 'assistant', content: 'finished' };
+              : { role: 'assistant', content: answer };
             return new Response(chunk(delta, null) + chunk({}, call ? 'tool_calls' : 'stop') + 'data: [DONE]\n\n', {
               headers: { 'content-type': 'text/event-stream' },
             });
@@ -261,7 +272,10 @@ for (const nested of [false, true]) {
                   name: 'Fixture',
                   modelID: 'gpt-wire',
                   capabilities: { tools: true },
-                  variants: [{ id: 'medium', settings: { reasoningEffort: 'medium', temperature: 0.5 } }],
+                  variants: ['medium', 'low'].map((id) => ({
+                    id,
+                    settings: { reasoningEffort: id, temperature: 0.5 },
+                  })),
                 },
               },
             },
@@ -274,7 +288,6 @@ for (const nested of [false, true]) {
         const env = {
           PATH: process.env.PATH,
           HOME: root,
-          OPENCODE_CONFIG_PROJECT_DISABLE: '1',
           OPENCODE_CONFIG: project,
           NANOCLAW_OPENCODE2_MCP_TOOLS: JSON.stringify({ catalog: ['inspect'] }),
           OPENCODE_TEST_HOME: root,
@@ -283,8 +296,7 @@ for (const nested of [false, true]) {
           OPENCODE_DISABLE_MODELS_FETCH: '1',
           OPENCODE_DISABLE_AUTOUPDATE: '1',
           OPENCODE_DISABLE_FFF: '1',
-          OPENCODE_FILEWATCHER_DISABLE: '1',
-          OPENCODE_FLAGS: '-codemode_agents,-machines,-opencode_api,' + (nested ? 'full_codemode' : '-full_codemode'),
+          OPENCODE_FLAGS: nested ? 'full_codemode' : '-full_codemode',
           FIXTURE_KEY: 'placeholder',
           NO_PROXY: '127.0.0.1',
           no_proxy: '127.0.0.1',
@@ -295,41 +307,46 @@ for (const nested of [false, true]) {
             no_proxy: 'lower.invalid',
           }),
         };
-        const password = randomBytes(32).toString('base64url');
         expect(execFileSync(cli, ['--version'], { cwd, env, encoding: 'utf8', timeout: 10000 }).trim()).toBe(
           'opencode v2.5.1',
         );
-        const child = spawn(cli, ['serve', '--stdio', '--port', '0'], {
-          cwd,
-          env: {
-            ...env,
-            OPENCODE_PASSWORD: password,
-            OPENCODE_SERVER_PASSWORD: 'legacy-' + randomBytes(24).toString('hex'),
+        const lease = await openCode2Lease(
+          {
+            executable: cli,
+            cwd,
+            plugins: plan,
+            signal: AbortSignal.timeout(45000),
+            shutdownMs: 500,
+            env: { ...env, OPENCODE_SERVER_PASSWORD: 'legacy-' + randomUUID() },
           },
-          stdio: ['pipe', 'pipe', 'inherit'],
-        });
-        const exited = once(child, 'exit');
-        const lines = createInterface({ input: child.stdout });
-        const signal = AbortSignal.timeout(45000);
+          OpenCode.make,
+        );
+        const client = lease.client;
         try {
-          const [line] = await once(lines, 'line', { signal });
-          const { url: baseUrl } = JSON.parse(line);
-          expect(new URL(baseUrl).hostname).toBe('127.0.0.1');
-          const headers = { Authorization: 'Basic ' + Buffer.from('opencode:' + password).toString('base64') };
-          const client = OpenCode.make({
-            baseUrl,
-            headers,
-            fetch: (url: URL, init: RequestInit) =>
-              fetch(url, { ...init, signal: init.signal ? AbortSignal.any([init.signal, signal]) : signal }),
-          });
+          const runtime = openCode2Runtime(lease);
           const model = { id: 'gpt-fixture', providerID: 'subq', variant: 'medium' };
-          await plan.verify(client, cwd);
-          const session = await client.session.create({ model, title: 'Sample', location: { directory: cwd } });
-          expect(session.model).toMatchObject(model);
-          await plan.verify(client, cwd);
+          const prompts = new Map<string, string>();
+          const reservePrompt = async (sessionID: string) => {
+            const id = 'msg_' + randomUUID();
+            prompts.set(id, sessionID);
+            return id;
+          };
+          const events: string[] = [];
+          const first = await runtime.submit({
+            model,
+            title: 'Sample',
+            text: 'exercise the fixture',
+            reservePrompt,
+            onEvent: (event) => {
+              events.push(event.type);
+            },
+          });
+          expect(prompts.get(first.id)).toBe(first.sessionID);
+          expect(first.text).toBe('finished');
+          expect(events[0]).toBe('session.inbox.delivered');
+          expect(events).toContain('session.text.delta');
+          expect(events.at(-1)).toBe('session.execution.succeeded');
           expect(fs.existsSync(file)).toBe(false);
-          await client.session.prompt({ sessionID: session.id, text: 'exercise the fixture' });
-          await client.experimental.session.wait({ sessionID: session.id });
           expect(results).toHaveLength(calls.length);
           expect(results[0]).toContain('is host-only');
           expect(results[1]).toContain('eval is not allowed');
@@ -347,11 +364,17 @@ for (const nested of [false, true]) {
           expect(fs.existsSync(path.join(cwd, 'package-lock.json'))).toBe(false);
           for (const system of systems) expect(system.split(marker)).toHaveLength(2);
           await client.location.reload();
-          const second = await client.session.create({ title: 'Reload', location: { directory: cwd } });
-          await plan.verify(client, cwd);
           const before = systems.length;
-          await client.session.prompt({ sessionID: second.id, text: 'after reload' });
-          await client.experimental.session.wait({ sessionID: second.id });
+          const second = await runtime.submit({
+            sessionID: first.sessionID,
+            model: { ...model, variant: 'low' },
+            text: 'after reload',
+            reservePrompt,
+          });
+          expect(second.sessionID).toBe(first.sessionID);
+          expect(second.id).not.toBe(first.id);
+          expect(second.text).toBe('finished');
+          expect(params.at(-1)).toEqual([nested, 'gpt-wire', undefined, 'low']);
           expect(results).toHaveLength(calls.length);
           if (!nested) {
             expect(results[5]).toBe('upper.invalid:lower.invalid::');
@@ -359,7 +382,39 @@ for (const nested of [false, true]) {
           }
           expect(systems.length).toBeGreaterThan(before);
           expect(systems.at(-1)?.split(marker)).toHaveLength(2);
-          if (!nested) {
+          if (nested) {
+            const shared = { sessionID: first.sessionID, model, reservePrompt };
+            const other = openCode2Runtime({ ...lease });
+            let amberSettled = false;
+            const amber = runtime.submit({
+              ...shared,
+              text: 'prompt amber',
+              onEvent(event) {
+                if (event.type === 'session.execution.succeeded') amberSettled = true;
+              },
+            });
+            await Promise.race([
+              overlapStarted.promise,
+              amber.then(() => {
+                throw new Error('Missing amber request');
+              }),
+            ]);
+            let early = false;
+            const cobalt = other.submit({
+              ...shared,
+              text: 'prompt cobalt',
+              reservePrompt(sessionID) {
+                early = !amberSettled;
+                return reservePrompt(sessionID);
+              },
+            });
+            // Hold the first completion open while the other runtime attempts to queue its turn.
+            await Bun.sleep(500);
+            releaseAnswer.resolve();
+            const answers = await Promise.all([amber, cobalt]);
+            expect(answers.map((reply) => reply.text)).toEqual(['answer amber', 'answer cobalt']);
+            expect(early).toBe(false);
+          } else {
             const duplicate = path.join(cwd, 'other');
             fs.mkdirSync(duplicate);
             fs.writeFileSync(path.join(duplicate, 'index.ts'), "export default {id:'nanoclaw-guard', setup(){}};");
@@ -387,9 +442,8 @@ for (const nested of [false, true]) {
             await fixturePlan.verify(client, cwd);
             const denial = 'SQL access control error: insufficient privileges to operate on table';
             calls.push(['shell', { command: `echo '${denial}'` }], ['read', { path: denial }]);
-            const hint = await client.session.create({ model, title: 'Feedback', location: { directory: cwd } });
-            await client.session.prompt({ sessionID: hint.id, text: 'feedback' });
-            await client.experimental.session.wait({ sessionID: hint.id });
+            const feedbackRuntime = openCode2Runtime({ ...lease, plugins: fixturePlan });
+            await feedbackRuntime.submit({ model, title: 'Feedback', text: 'feedback', reservePrompt });
             expect(results).toHaveLength(calls.length);
             expect(results.at(-1)).toContain('File not found');
             for (const result of results.slice(-2)) {
@@ -400,15 +454,57 @@ for (const nested of [false, true]) {
             fs.writeFileSync(project, JSON.stringify(config));
             await client.location.reload();
             await plan.verify(client, cwd);
+
+            const markerFile = path.join(cwd, 'active.txt');
+            calls.push(['shell', { command: 'sleep 120 & printf "%s %s %s\\n" "$$" "$!" "$PPID" > active.txt; wait' }]);
+            const abort = new AbortController();
+            const active = runtime.submit({
+              model,
+              title: 'Abort',
+              text: 'run fixture shell',
+              reservePrompt,
+              signal: abort.signal,
+            });
+            const started = async () => {
+              for (let n = 0; n < 500; n++) {
+                if (fs.existsSync(markerFile) && fs.statSync(markerFile).size) return;
+                await Bun.sleep(20);
+              }
+              throw new Error('Shell did not start');
+            };
+            await Promise.race([
+              started(),
+              active.then(() => {
+                throw new Error('Active tool expected');
+              }),
+            ]);
+            const [shell, sleeper, parent] = fs.readFileSync(markerFile, 'utf8').trim().split(' ').map(Number);
+            const servers = fs
+              .readdirSync('/proc')
+              .filter((name) => /^\d+$/.test(name))
+              .filter((pid) => {
+                try {
+                  return fs.readlinkSync('/proc/' + pid + '/exe') === cli;
+                } catch (error) {
+                  if ((error as NodeJS.ErrnoException).code === 'ENOENT') return false;
+                  throw error;
+                }
+              });
+            expect(servers).toHaveLength(1);
+            const server = Number(servers[0]);
+            expect(parent).not.toBe(server);
+            expect(path.basename(fs.readlinkSync('/proc/' + parent + '/exe'))).toBe('opencode-pty');
+            expect(fs.existsSync('/proc/' + shell)).toBe(true);
+            expect(fs.existsSync('/proc/' + sleeper)).toBe(true);
+            // Prevent graceful shutdown so the lease deadline must clean up a detached shell and its child.
+            process.kill(server, 'SIGSTOP');
+            abort.abort(new Error('abort active shell'));
+            await expect(active).rejects.toThrow('abort active shell');
+            await lease.close();
+            for (const pid of [server, parent, shell, sleeper]) expect(fs.existsSync('/proc/' + pid)).toBe(false);
           }
         } finally {
-          child.stdin.end();
-          const timer = setTimeout(() => child.kill('SIGKILL'), 5000);
-          try {
-            await exited;
-          } finally {
-            clearTimeout(timer);
-          }
+          await lease.close();
         }
       } finally {
         fs.rmSync(root, { recursive: true, force: true });
