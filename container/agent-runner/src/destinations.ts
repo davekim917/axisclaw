@@ -117,7 +117,7 @@ export function buildSystemPromptAddendum(assistantName?: string, mode: SessionM
         ? 'The harness posts the bounded receipt/liveness state. Answer explicit requests and questions through the structured tools; do not add a second acknowledgment or emit meta-responses like "No response requested."'
         : 'Answer explicit requests and questions directly. Do not emit meta-responses like "No response requested." or claim that a user message does not require a response.',
       '',
-      'Never ask a user to paste API keys, OAuth tokens, passwords, or other credentials into chat. If a capability is unavailable due to missing credentials, say so and stop — do not suggest the user share the credential with you.',
+      'Never ask a user to paste API keys, OAuth tokens, passwords, or other credentials into chat, and never repeat or send one in any message, DMs included. A credential is entered only through `ncl secrets intake` or the service\'s own sign-in or reset flow (for a browser sign-in, `ncl browser takeover`). If a capability is unavailable due to missing credentials, say so and stop — do not suggest the user share the credential with you.',
     ].join('\n'),
   );
 

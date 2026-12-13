@@ -394,7 +394,7 @@
 "container/agent-runner/src/db/session-state.test.ts":{"diff":100,"mode":"100644","sha256":null,"deleted":true},
 "container/agent-runner/src/db/session-state.ts":{"diff":49,"mode":"100644","sha256":"cc2a1a809f9ceb980e41ee6d2d4f3bb3c0969c92f50bb2065d9606e414fb70f0"},
 "container/agent-runner/src/destinations.test.ts":{"diff":308,"mode":"100644","sha256":"35b48956f498059a0d2c1e002bffa136913b1893e25606eb64b9631a2e346d3f"},
-"container/agent-runner/src/destinations.ts":{"diff":207,"mode":"100644","sha256":"cbf002aed51b7378e7944dabcde5145e0b955922b209989906e1e8fada91ebac"},
+"container/agent-runner/src/destinations.ts":{"diff":207,"mode":"100644","sha256":"a1154fde7e0bcb098f5c0f075a929d73b43da59d7c7379220630483f3832c258"},
 "container/agent-runner/src/formatter.test.ts":{"diff":1269,"mode":"100644","sha256":"e6f556d5c39671ba4ed4bd68f1371f954113d67972d96f900bec066bf5129a83"},
 "container/agent-runner/src/formatter.ts":{"diff":714,"mode":"100644","sha256":"5fb409a7bcfbb9528b11a36064a8a437e6c40f5e2c94f08df6d63e9467d00f78"},
 "container/agent-runner/src/harness-tag-strip.ts":{"diff":20,"mode":"100644","sha256":null,"deleted":true},
