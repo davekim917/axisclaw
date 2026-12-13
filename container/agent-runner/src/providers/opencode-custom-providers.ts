@@ -14,6 +14,7 @@ interface CustomModel {
 
 /** What an upstream API accepts on every request, whichever model id or alias the request names. */
 interface RequestRules {
+  readonly chatCompletionFields: ReadonlySet<string>;
   /** No temperature is ever sent: the upstream fixes its own. */
   temperature: false;
   /** NanoClaw effort to the `reasoning_effort` the API takes; any other value is never sent. */
@@ -42,6 +43,16 @@ function bedrockRegion(env: NodeJS.ProcessEnv): string {
 }
 
 const SUBQ_RULES: RequestRules = {
+  chatCompletionFields: new Set([
+    'model',
+    'messages',
+    'tools',
+    'tool_choice',
+    'stream',
+    'stream_options',
+    'max_tokens',
+    'max_completion_tokens',
+  ]),
   // SubQ's chat completions take temperature 1 only and answer any other with a 400; OpenCode's title agent asks for 0.5.
   temperature: false,
   // Savant runs low, high and max; it cannot turn reasoning off, so `none` stays unsent.

@@ -45,6 +45,7 @@ import {
   openCodeRequestRules,
   registeredModelLimit,
 } from './opencode-custom-providers.js';
+import { NO_PROXY_KEYS } from './opencode-subprocess-proxy.js';
 import { resolveOpenCodeModelAlias } from './model-vocabulary.js';
 import { attachTurnEffort } from './turn-effort.js';
 import { MCP_HEADER_ONLY_SECRET_VARS } from './secret-env.js';
@@ -251,7 +252,6 @@ function bypassesProxy(env: NodeJS.ProcessEnv, host: string): boolean {
   );
 }
 
-const NO_PROXY_KEYS = ['NO_PROXY', 'no_proxy'] as const;
 const SUBPROCESS_PROXY_ENV = 'NANOCLAW_OPENCODE_SUBPROCESS_PROXY_ENV';
 
 /** Hosts of the providers whose endpoint the config names itself; each needs the gateway to replace its key. */

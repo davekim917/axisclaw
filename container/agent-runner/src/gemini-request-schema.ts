@@ -42,20 +42,19 @@ function moveIntoSplitBranch(node: Json, branches: unknown[]): void {
   delete node.required;
 }
 
-function geminiSafeSchema(schema: unknown): unknown {
+export function geminiSafeSchema(schema: unknown, nativeJson = false): unknown {
   if (!isRecord(schema)) return schema;
+  const visit = (value: unknown) => geminiSafeSchema(value, nativeJson);
   const out: Json = { ...schema };
   if (isRecord(out.properties)) {
-    out.properties = Object.fromEntries(
-      Object.entries(out.properties).map(([name, sub]) => [name, geminiSafeSchema(sub)]),
-    );
+    out.properties = Object.fromEntries(Object.entries(out.properties).map(([name, sub]) => [name, visit(sub)]));
   }
   if (out.items !== undefined) {
-    out.items = Array.isArray(out.items) ? out.items.map(geminiSafeSchema) : geminiSafeSchema(out.items);
+    out.items = Array.isArray(out.items) ? out.items.map(visit) : visit(out.items);
   }
   for (const key of SCHEMA_LIST_KEYS) {
     const list = out[key];
-    if (Array.isArray(list)) out[key] = list.map(geminiSafeSchema);
+    if (Array.isArray(list)) out[key] = list.map(visit);
   }
 
   if (Array.isArray(out.enum) && out.enum.length === 1 && typeof out.enum[0] !== 'string') {
@@ -73,6 +72,8 @@ function geminiSafeSchema(schema: unknown): unknown {
     if (kept.length > 0) out.enum = kept;
   }
 
+  // Native JSON Schema accepts nullable type arrays without splitting out the object branch.
+  if (nativeJson && Array.isArray(out.type)) return out;
   if ((out.properties !== undefined || out.required !== undefined) && !isObjectType(out.type)) {
     if (out.type !== undefined) {
       delete out.properties;
@@ -118,7 +119,7 @@ function geminiSafeRequestBody(body: string): string {
  * models.dev), AI Studio (the Google SDK's default base URL) and Vertex's global, regional and multi-region hosts (the
  * Vertex SDK's host choice).
  */
-function isGeminiRoute(url: URL): boolean {
+export function isGeminiRoute(url: URL): boolean {
   const host = url.hostname.toLowerCase();
   if (host === 'opencode.ai') return /^\/inference\/(go\/)?google\//.test(url.pathname);
   return (

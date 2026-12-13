@@ -1,0 +1,102 @@
+import { promisify } from 'node:util';
+import { gzip, gunzip } from 'node:zlib';
+
+import { geminiSafeSchema, isGeminiRoute } from '../../gemini-request-schema.js';
+import { clampOpenCodeEffort, constrainRegistryParams, openCodeRequestRules } from '../opencode-custom-providers.js';
+
+type Json = Record<string, unknown>;
+type Model = { providerID: string; id: string; variant?: string };
+export type RequestContext = {
+  model: Model;
+  system: Array<{ type: 'text'; text: string }>;
+  options: Json;
+};
+export type HttpRequest = { model: Model; request: Request };
+
+function effortOf(model: Model, fallback: unknown): string | undefined {
+  if (model.variant && model.variant !== 'default') return model.variant;
+  return typeof fallback === 'string' ? fallback : undefined;
+}
+
+export function shapeRequest({ model, system, options }: RequestContext, instructions: string): void {
+  if (instructions && !system.some((part) => part.text === instructions))
+    system.push({ type: 'text', text: instructions });
+  if (!openCodeRequestRules(`${model.providerID}/${model.id}`)) return;
+  const { maxTokens } = options;
+  options.reasoningEffort = effortOf(model, options.reasoningEffort);
+  constrainRegistryParams({ model }, { options });
+  if (maxTokens !== undefined) options.maxTokens = maxTokens;
+}
+
+function object(value: unknown): value is Json {
+  return !!value && typeof value === 'object' && !Array.isArray(value);
+}
+
+function fixGeminiTools(tools: unknown, interactions: boolean): void {
+  if (!Array.isArray(tools)) return;
+  for (const tool of tools) {
+    if (!object(tool)) continue;
+    if (interactions) {
+      if (tool.type === 'function' && tool.parameters !== undefined)
+        tool.parameters = geminiSafeSchema(tool.parameters, true);
+    } else if (Array.isArray(tool.functionDeclarations)) {
+      for (const declaration of tool.functionDeclarations) {
+        if (!object(declaration)) continue;
+        for (const key of ['parametersJsonSchema', 'parameters']) {
+          if (declaration[key] !== undefined)
+            declaration[key] = geminiSafeSchema(declaration[key], key === 'parametersJsonSchema');
+        }
+      }
+    }
+  }
+}
+
+// OpenCode applies transport compression before http.request, including gzip by default on Go.
+const codecs = {
+  gzip: { decode: promisify(gunzip), encode: promisify(gzip) },
+  zstd: { decode: (body: Uint8Array) => Bun.zstdDecompress(body), encode: (body: string) => Bun.zstdCompress(body) },
+};
+
+export async function shapeHttpRequest(event: HttpRequest): Promise<void> {
+  const { request, model } = event;
+  if (request.method !== 'POST') return;
+  const url = new URL(request.url);
+  const interactions = /\/interactions(?::createPerUserQuota)?$/.test(url.pathname);
+  const gemini = isGeminiRoute(url) && (interactions || /:(stream)?generateContent$/i.test(url.pathname));
+  const slug = `${model.providerID}/${model.id}`;
+  const rules = url.pathname.endsWith('/chat/completions') ? openCodeRequestRules(slug) : undefined;
+  if (!gemini && !rules) return;
+  const encoding = request.headers.get('content-encoding')?.toLowerCase() ?? 'identity';
+  if (encoding !== 'identity' && encoding !== 'gzip' && encoding !== 'zstd')
+    throw new Error('Unsupported OpenCode request encoding');
+  const codec = encoding === 'identity' ? undefined : codecs[encoding];
+  const copy = request.clone();
+  const body: unknown = codec
+    ? JSON.parse(new TextDecoder().decode(await codec.decode(new Uint8Array(await copy.arrayBuffer()))))
+    : await copy.json();
+  if (!object(body)) throw new Error('Expected an OpenCode model request object');
+  const before = JSON.stringify(body);
+  if (gemini) {
+    fixGeminiTools(body.tools, interactions);
+    if (interactions && Array.isArray(body.input)) {
+      for (const step of body.input) {
+        if (object(step) && step.type === 'system_input') fixGeminiTools(step.added_tools, true);
+      }
+    }
+  }
+  if (rules) {
+    // The model's native defaults and variant are merged after the session options hook.
+    if (!Array.isArray(body.messages)) throw new Error('Expected OpenCode chat messages');
+    const mapped = clampOpenCodeEffort(effortOf(model, body.reasoning_effort), slug);
+    for (const field of Object.keys(body)) if (!rules.chatCompletionFields.has(field)) delete body[field];
+    if (mapped) body.reasoning_effort = mapped;
+  }
+  const encoded = JSON.stringify(body);
+  if (encoded === before) return;
+  const headers = new Headers(request.headers);
+  headers.delete('content-length');
+  event.request = new Request(request, {
+    headers,
+    body: codec ? new Uint8Array(await codec.encode(encoded)) : encoded,
+  });
+}

@@ -145,6 +145,24 @@ describe('NO_PROXY and the bedrock-runtime host', () => {
     return { env, sent: JSON.parse(env.OPENCODE_CONFIG_CONTENT!) as { mcp: Record<string, unknown> } };
   }
 
+  it('keeps the legacy permissive proxy parser and per-spelling MCP override when nothing was stripped', async () => {
+    for (const raw of ['{', 'null', JSON.stringify({ PATH: 'ignored', NO_PROXY: 3 })]) {
+      process.env.NANOCLAW_OPENCODE_SUBPROCESS_PROXY_ENV = raw;
+      const hooks = await SubprocessProxyEnv();
+      const mcp = { catalog: { type: 'local', environment: { NO_PROXY: 'explicit' } } };
+      await hooks.config({ mcp });
+      expect(mcp.catalog.environment).toEqual({ NO_PROXY: 'explicit' });
+      const shell = { env: { KEEP: 'yes' } };
+      await hooks['shell.env'](undefined, shell);
+      expect(shell.env).toEqual({ KEEP: 'yes' });
+    }
+    process.env.NANOCLAW_OPENCODE_SUBPROCESS_PROXY_ENV = JSON.stringify({ PATH: 'ignored', no_proxy: 'restored' });
+    const hooks = await SubprocessProxyEnv();
+    const shell = { env: {} };
+    await hooks['shell.env'](undefined, shell);
+    expect(shell.env).toEqual({ no_proxy: 'restored' });
+  });
+
   it('takes the covering entries off the server only, and hands the container value back to shells and local MCP', async () => {
     const original = 'localhost,127.0.0.1,amazonaws.com,chatgpt.com';
     const mcp = {
