@@ -8,7 +8,9 @@ description: >-
   use browser extensions or OAuth CLI tools. Make HTTP requests directly;
   the gateway injects credentials automatically. On a 401, 403, or gateway
   error, the error code decides: a missing API key (credential_not_found,
-  carries a secret_url) ALWAYS goes to `ncl secrets intake`, which posts the
+  carries a secret_url, on an endpoint that needs one) goes to an admin for
+  a path-scope check when you know a vaulted key for the host; otherwise it
+  ALWAYS goes to `ncl secrets intake`, which posts the
   secure entry form; never show the user a secret_url or a link for a key.
   Only an OAuth app's app_not_connected gets its connect_url, shown as a bare
   URL on its own line so they can click to connect.
@@ -102,10 +104,21 @@ gateway does not mask them.
 If you get a 401, 403, or a gateway error, the error code says which case
 you are in:
 
-- **`credential_not_found`** (body has a `secret_url`): the vault has no key
-  for this host. Run `ncl secrets intake` (next section). Never show the
+- **`credential_not_found`** (body has a `secret_url`): first ask whether
+  the endpoint you requested needs an API key (one host can serve public
+  pages and a keyed API). If it does, no credential was injected for this
+  request, which can also mean a vaulted key is scoped to another path.
+  If you know of a vaulted key for this host, tell an admin its path
+  scope may need widening to cover this endpoint, instead of asking for a
+  new key. Otherwise run `ncl secrets intake` (next section). Never show the
   `secret_url`: it opens the OneCLI dashboard on the host, which the user
   usually cannot reach from chat, and it is not the secure form.
+  If it needs no key (a public page, a help centre, a page you are
+  browsing), the site itself refused the request; the gateway relabels a
+  site's own refusal this way when no key is vaulted for the host. This
+  error does not mean a gateway policy block, so don't ask for an allowlist
+  or start an intake; say the site refused the request and offer another
+  route (its API, email, or the user doing it).
 - **`access_restricted`** (body has a `manage_url`): the key exists but this
   agent is not granted it. Run `ncl secrets grant --name <vault name>` (the
   vault name from the error, else ask the user). It grants the key to your
