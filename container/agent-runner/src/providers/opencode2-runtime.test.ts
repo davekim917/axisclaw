@@ -1,5 +1,20 @@
-import { describe, expect, it, jest, mock } from 'bun:test';
+import fs from 'node:fs';
+import { createHash } from 'node:crypto';
+import { describe, expect, it, jest, mock, spyOn } from 'bun:test';
 
+import { _resetConfig, _setConfigForTest } from '../config.js';
+import { getInboundDb, getOutboundDb } from '../mailbox/sqlite/connection.js';
+import { initTestSessionDb, closeSessionDb } from '../modules/mailbox/testing.js';
+import { getPendingMessages } from '../db/messages-in.js';
+import { getContinuation, setContinuation } from '../db/session-state.js';
+import { clearStaleProcessingAcks } from '../db/container-state.js';
+import { processQuery, runPollLoop } from '../poll-loop.js';
+import { MEMORY_SESSION_HOOK } from '../memory/session-hook.js';
+import { createProvider } from './factory.js';
+import { openCode2Plugins } from './opencode2-plugins.js';
+import './opencode2.js';
+import { ProviderRequestRejectedError } from './types.js';
+import { rules, InvalidOpenCode2Session } from './opencode2-session.js';
 import { openCode2Runtime } from './opencode2-runtime.js';
 
 const model = { id: 'test', providerID: 'sample', variant: 'low' };
@@ -30,9 +45,18 @@ function fixture(...batches: ReturnType<typeof event>[][]) {
     order.push('prompt');
     return { id, sessionID };
   });
+  const permissions = rules(false);
   const session = {
-    create: mock(async () => ({ id: sessionID, model, location })),
-    get: mock(async () => ({ id: sessionID, model: selected, location })),
+    update: mock(async () => {}),
+    interrupt: mock(async () => {}),
+    inbox: { cancel: mock(async () => {}) },
+    form: {
+      list: mock(async () => [] as any[]),
+      reply: mock(async (_: unknown) => {}),
+      cancel: mock(async (_: unknown, _opts: unknown) => {}),
+    },
+    create: mock(async () => ({ id: sessionID, model, location, permissions })),
+    get: mock(async () => ({ id: sessionID, model: selected, location, permissions })),
     switchModel: mock(async (input: { model: typeof model }) => {
       selected = input.model;
     }),
@@ -54,7 +78,24 @@ function fixture(...batches: ReturnType<typeof event>[][]) {
     })();
   });
   const lease = {
-    client: { session, event: { subscribe }, plugin: { list: mock() } },
+    client: {
+      session,
+      shell: { remove: mock(async (_: unknown) => {}) },
+      event: { subscribe },
+      plugin: { list: mock() },
+      experimental: {
+        migration: { v1: { status: mock(async () => ({ status: 'completed' })) } },
+        session: { wait: mock(async () => {}) },
+        job: { list: mock(async () => [] as any[]), cancel: mock(async (_: unknown) => {}) },
+      },
+      message: { list: mock(async () => ({ data: [{ id: 'msg_old', type: 'assistant' }] as any[], cursor: {} })) },
+      form: { list: mock(async () => ({ location, data: [] as any[] })) },
+      permission: {
+        request: { list: mock(async () => ({ location, data: [] })) },
+        list: mock(async () => [] as any[]),
+        reply: mock(async (_: unknown) => {}),
+      },
+    },
     cwd: location.directory,
     plugins: { verify, plugins: [] },
     signal: lifetime.signal,
@@ -64,6 +105,8 @@ function fixture(...batches: ReturnType<typeof event>[][]) {
   const seen: string[] = [];
   const turn = { model, text: 'input', reservePrompt, onEvent: (item: { type: string }) => seen.push(item.type) };
   return {
+    lease,
+    client: lease.client,
     runtime: openCode2Runtime(lease),
     other: openCode2Runtime({ ...lease }),
     turn,
@@ -79,7 +122,611 @@ function fixture(...batches: ReturnType<typeof event>[][]) {
   };
 }
 
+function registered(f: ReturnType<typeof fixture>, mismatch = false, open = async () => f.lease) {
+  const policy = JSON.stringify({ plugins: openCode2Plugins('/workspace/plugins/bootstrap', false).plugins });
+  const read = spyOn(fs, 'readFileSync').mockReturnValueOnce(policy);
+  try {
+    const options = {
+      model: 'sample/test',
+      effort: 'low',
+      env: {
+        NANOCLAW_OPENCODE2_MCP_TOOLS: '{}',
+        NANOCLAW_OPENCODE2_POLICY_SHA256: createHash('sha256').update(policy).update('{}').digest('hex'),
+      },
+      openCode2: {
+        lifetime: new AbortController().signal,
+        lease: open,
+        reservePrompt: async (_session: string, _signal: AbortSignal, id: string) => (mismatch ? 'msg_other' : id),
+      },
+    };
+    const provider = createProvider('opencode2', options);
+    provider.registerMemorySessionHook(MEMORY_SESSION_HOOK);
+    return provider;
+  } finally {
+    read.mockRestore();
+  }
+}
+const input = { cwd: location.directory, prompt: 'start' };
+const consume = async (events: AsyncIterable<unknown>) => {
+  const rows = [];
+  for await (const value of events) rows.push(value);
+  return rows;
+};
+
+describe('OpenCode 2 mailbox follow-ups', () => {
+  const routing = {
+    platformId: 'sample',
+    channelType: 'discord',
+    threadId: null,
+    inReplyTo: 'initial',
+    quietStatus: false,
+    taskRun: false,
+    selfWake: false,
+  };
+  function pending(id: string) {
+    getInboundDb()
+      .prepare(
+        "INSERT INTO messages_in (id,kind,timestamp,status,trigger,content) VALUES (?, 'chat', ?, 'pending', 1, ?)",
+      )
+      .run(id, new Date().toISOString(), JSON.stringify({ sender: 'Operator', text: 'follow me' }));
+  }
+  function run(q: ReturnType<ReturnType<typeof registered>['query']>) {
+    return processQuery(q, routing, [], 'opencode2', undefined, 'start', undefined, { ultracode: false });
+  }
+  for (const [row, name, failure] of [
+    ['ambiguous', 'does not re-admit an ambiguous submitted follow-up', 'not resent'],
+    ['unsent', 'retains the reserved ID when releasing an unsent follow-up', 'did not connect'],
+    ['missing', 'releases a follow-up when its POST explicitly reports a missing session', 'continuation lost'],
+  ] as const) {
+    it(
+      name,
+      async () => {
+        initTestSessionDb();
+        _setConfigForTest({ provider: 'opencode2' });
+
+        const first = event(delivery.type),
+          second = event(delivery.type);
+        const f = fixture(
+          [connected, first, ended('<internal>ok</internal>'), done],
+          row === 'unsent' ? [done] : [connected, second, event('session.tool.called')],
+        );
+        if (row === 'missing')
+          f.session.prompt
+            .mockImplementationOnce(async ({ id, sessionID }) => ({ id, sessionID }))
+            .mockRejectedValueOnce({ _tag: 'SessionNotFoundError' });
+        const provider = registered(f);
+        const q = provider.query(input);
+        Object.assign(first.data, { inboxID: q.initialPromptId });
+        const push = q.push;
+        let follow: string | void;
+        q.push = (...args) => {
+          follow = push(...args);
+          Object.assign(second.data, { inboxID: follow });
+          return follow;
+        };
+        f.client.message.list
+          .mockResolvedValueOnce({ data: [{ id: 'earlier', type: 'assistant' }], cursor: {} })
+          .mockRejectedValueOnce(new Error('history unavailable'));
+        pending(row);
+        try {
+          await expect(run(q)).rejects.toThrow(failure);
+          expect(follow).toMatch(/^msg_/);
+          expect(f.session.prompt).toHaveBeenCalledTimes(row === 'unsent' ? 1 : 2);
+          const replay = getPendingMessages().map((m) => m.id);
+          if (row === 'ambiguous') {
+            expect(replay).toEqual([]);
+            expect(
+              getOutboundDb().prepare('SELECT status FROM processing_ack WHERE message_id=?').get(row),
+            ).toMatchObject({ status: 'completed' });
+          } else {
+            expect(replay).toEqual([row]);
+            expect(provider.query({ ...input, inboundMessageIds: replay }).initialPromptId).toBe(follow);
+          }
+        } finally {
+          q.abort();
+          closeSessionDb();
+          _resetConfig();
+        }
+      },
+      12000,
+    );
+  }
+  it('starts a fresh session when only the task-list policy changed', async () => {
+    initTestSessionDb();
+    _setConfigForTest({ provider: 'opencode2' });
+    const first = event(delivery.type);
+    const f = fixture([connected, first, ended('<internal>no reply</internal>'), done]);
+    const provider = registered(f);
+    const query = provider.query.bind(provider);
+    provider.query = (request) => {
+      const turn = query(request);
+      turn.end();
+      return turn;
+    };
+    const stop = new AbortController();
+    provider.onExchangeComplete = ({ status }) => {
+      if (status === 'completed') stop.abort();
+    };
+    const old = 'ses_prior';
+    setContinuation('opencode2', old);
+    f.session.get.mockResolvedValueOnce({ id: old, model, location, permissions: rules(true) });
+    f.session.prompt.mockImplementationOnce(async ({ id, sessionID }) => {
+      Object.assign(first.data, { inboxID: id });
+      return { id, sessionID };
+    });
+    pending('settings-change');
+    try {
+      await runPollLoop({
+        provider,
+        providerName: 'opencode2',
+        cwd: location.directory,
+        worktreeBaseline: null,
+        signal: AbortSignal.any([stop.signal, AbortSignal.timeout(2500)]),
+      });
+      expect(f.session.get).toHaveBeenCalledWith({ sessionID: old }, expect.anything());
+      expect(f.session.update).not.toHaveBeenCalled();
+      expect(f.session.create).toHaveBeenCalledTimes(1);
+      expect(f.session.prompt.mock.calls.map(([p]) => p.sessionID)).toEqual([sessionID]);
+      expect(getContinuation('opencode2')).toBe(sessionID);
+    } finally {
+      stop.abort();
+      closeSessionDb();
+      _resetConfig();
+    }
+  }, 8000);
+  it('keeps a throwing push claimed until stale-claim recovery', async () => {
+    initTestSessionDb();
+    _setConfigForTest({ provider: 'opencode2' });
+    const first = event(delivery.type);
+    const f = fixture([connected, first, event('silent')]);
+    const q = registered(f).query(input);
+    Object.assign(first.data, { inboxID: q.initialPromptId });
+    const release = Promise.withResolvers<void>();
+    const closing = Promise.withResolvers<void>();
+    f.close.mockImplementation(async () => {
+      closing.resolve();
+      await release.promise;
+    });
+    const push = q.push;
+    let attempted = false;
+    q.push = (...args) => {
+      attempted = true;
+      release.resolve();
+      return push(...args);
+    };
+    try {
+      const running = run(q);
+      await f.blocked;
+      q.abort();
+      await closing.promise;
+      pending('during-abort');
+      await running;
+      expect(attempted).toBe(true);
+      expect(getPendingMessages().map((m) => m.id)).not.toContain('during-abort');
+      clearStaleProcessingAcks();
+      expect(getPendingMessages().map((m) => m.id)).toContain('during-abort');
+    } finally {
+      release.resolve();
+      closeSessionDb();
+      _resetConfig();
+    }
+  }, 12000);
+});
+
+describe('registered OpenCode 2 query', () => {
+  it('queues lease reuse behind a failed follow-up’s abort lookup', async () => {
+    const first = event(delivery.type);
+    const replay = event(delivery.type);
+    const old = fixture(
+      [connected, first, ended('one'), done],
+      [connected],
+      [connected, replay, ended('wrong lease'), done],
+    );
+    const fresh = fixture([connected, replay, ended('recovered'), done]);
+    old.session.prompt
+      .mockImplementationOnce(async ({ id, sessionID }) => ({ id, sessionID }))
+      .mockRejectedValueOnce({ _tag: 'SessionNotFoundError' });
+    const lookup = Promise.withResolvers<void>();
+    const release = Promise.withResolvers<void>();
+    old.client.experimental.job.list.mockImplementationOnce(async () => {
+      lookup.resolve();
+      await release.promise;
+      throw new Error('session missing');
+    });
+    const open = mock(async () => fresh.lease).mockResolvedValueOnce(old.lease);
+    const provider = registered(old, false, open);
+    const previous = provider.query(input);
+    Object.assign(first.data, { inboxID: previous.initialPromptId });
+    previous.push('follow-up');
+    previous.end();
+    await expect(consume(previous.events)).rejects.toThrow('continuation lost');
+    previous.abort();
+    await lookup.promise;
+
+    const next = provider.query({ ...input, prompt: 'follow-up' });
+    Object.assign(replay.data, { inboxID: next.initialPromptId });
+    next.end();
+    const result = consume(next.events);
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    const creates = old.session.create.mock.calls.length + fresh.session.create.mock.calls.length;
+    release.resolve();
+    const events = await result;
+    expect(creates).toBe(1);
+    expect(old.close).toHaveBeenCalledTimes(1);
+    expect(fresh.close).not.toHaveBeenCalled();
+    expect(fresh.session.prompt).toHaveBeenCalledTimes(1);
+    expect(events.at(-1)).toMatchObject({ type: 'result', text: 'recovered' });
+  });
+  it('removes a child shell started after the parent result on idle abort', async () => {
+    const first = event(delivery.type);
+    const f = fixture([connected, first, event('session.tool.called'), ended('started'), done]);
+    const q = registered(f).query(input);
+    Object.assign(first.data, { inboxID: q.initialPromptId });
+    for await (const e of q.events) {
+      if (e.type !== 'result') continue;
+      f.client.experimental.job.list.mockResolvedValue([
+        { kind: 'shell', shellID: 'shell_earlier', id: 'job_earlier', time: { started: 1 } },
+        {
+          kind: 'shell',
+          shellID: 'shell_owned',
+          id: 'job_owned',
+          sessionID: 'ses_child',
+          status: 'running',
+          time: { started: Date.now() },
+        },
+      ]);
+      q.abort();
+    }
+    expect(f.client.experimental.job.list).toHaveBeenCalledWith(
+      { sessionID, descendants: true, status: 'running' },
+      expect.anything(),
+    );
+    expect(f.client.shell.remove.mock.calls.map(([x]) => x)).toEqual([{ id: 'shell_owned', location }]);
+  });
+  it('keeps pushed work queued across the first result, then drains after end', async () => {
+    const first = event(delivery.type);
+    const second = event(delivery.type);
+    const f = fixture(
+      [
+        connected,
+        first,
+        event('session.step.started'),
+        ended('before'),
+        event('session.tool.called'),
+        event('session.step.started'),
+        ended('one'),
+        done,
+      ],
+      [connected, second, ended('two'), done],
+    );
+    const q = registered(f).query(input);
+    Object.assign(first.data, { inboxID: q.initialPromptId });
+    const events = q.events[Symbol.asyncIterator]();
+    expect((await events.next()).value.type).toBe('init');
+    const pushed = q.push('second');
+    Object.assign(second.data, { inboxID: pushed });
+    q.end();
+    expect(() => q.push('unaccepted')).toThrow('ended');
+    const out = [];
+    for await (const item of q.events) {
+      out.push(item);
+      if (item.type === 'result') expect(q.hasQueuedWork?.()).toBe(item.text === 'one');
+    }
+    expect(out).toContainEqual({ type: 'interim_text', text: 'before' });
+    expect(out.filter((e) => e.type === 'result')).toMatchObject([
+      { text: 'one', steps: 2, answeredPrompts: [q.initialPromptId] },
+      { text: 'two', answeredPrompts: [pushed] },
+    ]);
+    expect(f.session.create).toHaveBeenCalledTimes(1);
+  });
+  it('refuses a reservation mismatch before dispatch', async () => {
+    const f = fixture();
+    await expect(consume(registered(f, true).query(input).events)).rejects.toThrow('reservation mismatch');
+    expect(f.session.prompt).not.toHaveBeenCalled();
+  });
+  it('ends an aborted iterator after teardown without starting queued work', async () => {
+    const first = event(delivery.type);
+    const f = fixture([connected, first, event('silent')]);
+    const q = registered(f).query(input);
+    Object.assign(first.data, { inboxID: q.initialPromptId });
+    q.push('pending');
+    const result = consume(q.events);
+    await f.blocked;
+    q.abort();
+    expect((await result).some((e: any) => e.type === 'result')).toBe(false);
+    expect(f.close).toHaveBeenCalledTimes(1);
+    expect(f.session.prompt).toHaveBeenCalledTimes(1);
+  });
+  it('allows recap only for a stale opening continuation', async () => {
+    const initial = fixture();
+    const provider = registered(initial);
+    initial.session.get.mockRejectedValueOnce({ _tag: 'SessionNotFoundError' });
+    const startup = await consume(provider.query({ ...input, continuation: sessionID }).events).catch((error) => error);
+    expect(provider.isSessionInvalid(startup)).toBe(true);
+    const first = event(delivery.type);
+    const f = fixture([connected, first, ended('one'), done]);
+    f.session.get.mockRejectedValueOnce({ _tag: 'SessionNotFoundError' });
+    const q = registered(f).query(input);
+    Object.assign(first.data, { inboxID: q.initialPromptId });
+    q.push('follow-up');
+    q.end();
+    await expect(consume(q.events)).rejects.toBeInstanceOf(ProviderRequestRejectedError);
+    expect(f.session.prompt).toHaveBeenCalledTimes(1);
+  });
+  it('never fabricates a successful response for an empty result', async () => {
+    const first = event(delivery.type);
+    const f = fixture([connected, first, done]);
+    const q = registered(f).query(input);
+    Object.assign(first.data, { inboxID: q.initialPromptId });
+    q.end();
+    await expect(consume(q.events)).rejects.toThrow('empty response');
+  });
+});
+
 describe('OpenCode 2 runtime', () => {
+  it('does not reconcile or close the server for an explicit rejected POST', async () => {
+    const f = fixture([connected]);
+    f.session.prompt.mockRejectedValueOnce({ _tag: 'InvalidRequestError', message: 'Invalid attachment' });
+    await expect(f.runtime.submit(f.turn)).rejects.toThrow('Invalid attachment');
+    expect(f.client.experimental.session.wait).not.toHaveBeenCalled();
+    expect(f.client.message.list).not.toHaveBeenCalled();
+    expect(f.close).not.toHaveBeenCalled();
+  });
+  it('waits beyond ten seconds for a tool still running when its stream disconnects', async () => {
+    jest.useFakeTimers();
+    try {
+      const f = fixture([connected, delivery, event('session.tool.called')]);
+      const waiting = Promise.withResolvers<void>();
+      const release = Promise.withResolvers<void>();
+      f.client.experimental.session.wait.mockImplementationOnce(async () => {
+        waiting.resolve();
+        await release.promise;
+      });
+      f.client.message.list.mockResolvedValueOnce({
+        cursor: {},
+        data: [
+          { type: 'idle', outcome: 'succeeded' },
+          { type: 'assistant', content: [{ type: 'text', text: 'complete' }] },
+          { type: 'user', id: 'msg_new' },
+        ],
+      });
+      const run = f.runtime.submit(f.turn);
+      await waiting.promise;
+      jest.advanceTimersByTime(45000);
+      expect(f.close).not.toHaveBeenCalled();
+      release.resolve();
+      expect((await run).text).toBe('complete');
+      expect(f.session.prompt).toHaveBeenCalledTimes(1);
+    } finally {
+      jest.useRealTimers();
+    }
+  });
+  it('bounds recovery even if a reconnected stream continues to send heartbeats', async () => {
+    jest.useFakeTimers();
+    try {
+      const f = fixture([connected, delivery, connected]);
+      const waiting = Promise.withResolvers<void>();
+      f.client.experimental.session.wait.mockImplementationOnce(async () => {
+        waiting.resolve();
+        await new Promise(() => {});
+      });
+      const run = f.runtime.submit(f.turn);
+      await waiting.promise;
+      jest.advanceTimersByTime(80000);
+      f.pulse();
+      jest.advanceTimersByTime(10000);
+      await expect(run).rejects.toThrow('recovery timed out');
+      expect(f.close).toHaveBeenCalledTimes(1);
+    } finally {
+      jest.useRealTimers();
+    }
+  });
+  it('answers matching permissions only once and rejects required, question and task-list requests', async () => {
+    const shell = { sessionID, id: 'shell', action: 'shell' };
+    const f = fixture([
+      connected,
+      delivery,
+      event('permission.asked', shell),
+      event('permission.asked', { ...shell, sessionID: 'other', id: 'foreign' }),
+      done,
+    ]);
+    f.session.create.mockResolvedValueOnce({ id: sessionID, model, location, permissions: rules(true) });
+    f.client.permission.list.mockResolvedValueOnce([
+      shell,
+      { ...shell, id: 'required', metadata: { required: true } },
+      { sessionID, id: 'question', action: 'question' },
+      { sessionID, id: 'todo', action: 'todowrite' },
+    ]);
+    await f.runtime.submit({ ...f.turn, taskList: true });
+    expect(f.client.permission.reply.mock.calls.map(([input]) => input)).toEqual([
+      { sessionID, requestID: 'shell', decision: 'once' },
+      { sessionID, requestID: 'required', decision: 'reject' },
+      { sessionID, requestID: 'question', decision: 'reject' },
+      { sessionID, requestID: 'todo', decision: 'reject' },
+    ]);
+  });
+
+  it('routes pending and live questions by session ancestry and exact global location', async () => {
+    const question = {
+      id: 'form_a',
+      sessionID,
+      title: 'ask',
+      metadata: { kind: 'question' },
+      fields: [
+        { key: 'q0', type: 'string', custom: true },
+        { key: 'q1', type: 'multiselect', custom: true },
+      ],
+    };
+    const global = { ...question, id: 'form_b', sessionID: 'global' };
+    const child = { ...question, id: 'form_c', sessionID: 'ses_child' };
+    const f = fixture([
+      connected,
+      { ...event('form.created', { form: global }), location: { directory: '/different' } },
+      delivery,
+      event('form.created', { form: question }),
+      event('form.created', { form: child }),
+      done,
+    ]);
+    f.session.get.mockResolvedValueOnce({
+      id: child.sessionID,
+      location,
+      parentID: sessionID,
+      model,
+      permissions: rules(false),
+    });
+    f.session.form.list.mockResolvedValueOnce([question]);
+    f.client.form.list.mockResolvedValueOnce({ location, data: [question, global] });
+    await f.runtime.submit(f.turn);
+    expect(f.session.form.reply.mock.calls.map(([target]) => target)).toEqual(
+      [question, global, child].map((form) => ({
+        sessionID: form.sessionID,
+        formID: form.id,
+        answer: {
+          q0: expect.stringContaining('ask_user_question'),
+          q1: [expect.stringContaining('ask_user_question')],
+        },
+      })),
+    );
+    expect(f.session.form.reply.mock.calls[1][1].headers).toEqual({ 'x-opencode-directory': '%2Fsample' });
+    expect(f.session.form.cancel).not.toHaveBeenCalled();
+  });
+
+  it('does not settle a foreign global form and cancels unsupported input for its own turn', async () => {
+    const form = { sessionID: 'global', id: 'form_foreign', fields: [] };
+    const f = fixture([
+      connected,
+      delivery,
+      { ...event('form.created', { form }), location: { directory: '/other' } },
+      event('form.created', { form: { ...form, id: 'own', sessionID } }),
+      done,
+    ]);
+    await expect(f.runtime.submit(f.turn)).rejects.toThrow('unsupported interactive');
+    expect(f.session.form.cancel).toHaveBeenCalledTimes(1);
+    expect(f.session.form.cancel.mock.calls[0][0]).toMatchObject({ sessionID, formID: 'own' });
+    expect(f.close).toHaveBeenCalledTimes(1);
+  });
+
+  it('refuses incomplete migration and distinguishes missing history from a transient lookup failure', async () => {
+    const f = fixture();
+    const resume = { ...f.turn, sessionID };
+    f.client.experimental.migration.v1.status.mockResolvedValueOnce({ status: 'running' });
+    await expect(f.runtime.submit(resume)).rejects.toThrow('migration');
+    f.session.get.mockRejectedValueOnce({ _tag: 'SessionNotFoundError' });
+    await expect(f.runtime.submit(resume)).rejects.toBeInstanceOf(InvalidOpenCode2Session);
+    f.client.message.list.mockResolvedValueOnce({ data: [], cursor: {} });
+    await expect(f.runtime.submit(resume)).rejects.toBeInstanceOf(InvalidOpenCode2Session);
+    const transient = new Error('upstream 404');
+    f.session.get.mockRejectedValueOnce(transient);
+    await expect(f.runtime.submit(resume)).rejects.toBe(transient);
+    expect(f.session.prompt).not.toHaveBeenCalled();
+  });
+
+  it('classifies an empty resume as stale only with a stored empty turn for that prompt', async () => {
+    const f = fixture([connected, delivery, done]);
+    f.client.message.list
+      .mockResolvedValueOnce({ data: [{ id: 'old', type: 'assistant' }], cursor: {} })
+      .mockResolvedValueOnce({
+        data: [
+          { type: 'idle', outcome: 'succeeded' },
+          { type: 'user', id: 'msg_new' },
+        ],
+        cursor: {},
+      });
+    await expect(f.runtime.submit({ ...f.turn, sessionID })).rejects.toBeInstanceOf(InvalidOpenCode2Session);
+    expect(f.session.prompt).toHaveBeenCalledTimes(1);
+  });
+
+  it('never replaces a stored shell deny with an auto-approved ask', async () => {
+    const f = fixture([connected, delivery, ended('not allowed'), done]);
+    const permissions = rules(false).map((rule) =>
+      rule.action === 'shell' ? { ...rule, effect: 'deny' as const } : rule,
+    );
+    f.session.get.mockResolvedValueOnce({ id: sessionID, model, location, permissions });
+    await expect(f.runtime.submit({ ...f.turn, sessionID })).rejects.toThrow('permissions');
+    expect(f.session.update).not.toHaveBeenCalled();
+    expect(f.session.prompt).not.toHaveBeenCalled();
+  });
+  it('answers a new permission request while a disconnected turn is waiting to settle', async () => {
+    const f = fixture([connected, delivery]);
+    const reply = Promise.withResolvers<void>();
+    f.client.permission.list.mockResolvedValueOnce([]).mockResolvedValue([{ id: 'late', action: 'shell', sessionID }]);
+    f.client.permission.reply.mockImplementation(async () => {
+      reply.resolve();
+    });
+    f.client.experimental.session.wait.mockImplementation(async () => reply.promise);
+    f.client.message.list.mockResolvedValueOnce({
+      cursor: {},
+      data: [
+        { type: 'idle', outcome: 'succeeded' },
+        { type: 'assistant', content: [{ type: 'text', text: 'recovered' }] },
+        { type: 'user', id: 'msg_new' },
+      ],
+    });
+    const answer = await openCode2Runtime(f.lease, { idleMs: 1700 }).submit(f.turn);
+    expect(answer.text).toBe('recovered');
+    expect(f.client.permission.reply.mock.calls.map(([r]) => r)).toEqual([
+      { sessionID, requestID: 'late', decision: 'once' },
+    ]);
+    expect(f.session.prompt).toHaveBeenCalledTimes(1);
+  });
+  it('refuses missing permissions without changing the stored policy', async () => {
+    const f = fixture();
+    const drifted = { id: sessionID, model, location, permissions: [] };
+    f.session.get.mockResolvedValue(drifted);
+    await expect(f.runtime.submit({ ...f.turn, sessionID })).rejects.toThrow('permissions');
+    expect(f.session.update).not.toHaveBeenCalled();
+    expect(f.session.prompt).not.toHaveBeenCalled();
+  });
+
+  for (const rejected of [false, true]) {
+    it('recovers only the first completed answer for the reserved ID across pages, lost POST=' + rejected, async () => {
+      const f = fixture([connected, delivery, ended('partial')]);
+      if (rejected) f.session.prompt.mockRejectedValueOnce(new Error('transport lost'));
+      const assistant = (text: string) => ({ type: 'assistant', content: [{ type: 'text', text }] });
+      const idle = { type: 'idle', outcome: 'succeeded' };
+      f.client.message.list
+        .mockResolvedValueOnce({
+          data: [idle, assistant('later'), { type: 'user', id: 'msg_other' }, idle],
+          cursor: { next: 'next' },
+        })
+        .mockResolvedValueOnce({ data: [assistant('stored'), { type: 'user', id: 'msg_new' }], cursor: {} });
+      expect(await f.runtime.submit(f.turn)).toEqual({ id: 'msg_new', sessionID, text: 'stored' });
+      expect(f.turn.reservePrompt).toHaveBeenCalledTimes(1);
+      expect(f.session.prompt).toHaveBeenCalledTimes(1);
+      expect(f.close).not.toHaveBeenCalled();
+    });
+  }
+  it('never replays an ambiguous prompt or inherits the next prompt’s answer', async () => {
+    const f = fixture([connected, delivery]);
+    f.client.message.list.mockResolvedValueOnce({
+      data: [
+        { type: 'idle', outcome: 'succeeded' },
+        { type: 'assistant', content: [{ type: 'text', text: 'wrong' }] },
+        { type: 'user', id: 'msg_next' },
+        { type: 'user', id: 'msg_new' },
+      ],
+      cursor: {},
+    });
+    await expect(f.runtime.submit(f.turn)).rejects.toThrow('not resent');
+    expect(f.session.prompt).toHaveBeenCalledTimes(1);
+    expect(f.close).toHaveBeenCalledTimes(1);
+  });
+  it('cancels descendant jobs and interrupts the session before closing on abort', async () => {
+    const f = fixture([connected, delivery, event('silent')]);
+    f.client.experimental.job.list.mockResolvedValueOnce([
+      { id: 'job', kind: 'codemode' },
+      { id: 'child', kind: 'subagent', childSessionID: 'ses_child' },
+    ]);
+    const controller = new AbortController();
+    const promise = f.runtime.submit({ ...f.turn, signal: controller.signal });
+    await f.blocked;
+    controller.abort(new Error('cancelled'));
+    await expect(promise).rejects.toThrow('cancelled');
+    expect(f.client.experimental.job.cancel.mock.calls[0][0]).toEqual({ id: 'job' });
+    expect(f.session.interrupt.mock.calls.map(([i]) => i.sessionID).sort()).toEqual(['ses_child', sessionID]);
+    expect(f.close).toHaveBeenCalledTimes(1);
+  });
+
   it('waits for this session and prompt before accepting text, retries or a terminal outcome', async () => {
     const f = fixture([
       connected,
@@ -124,7 +771,7 @@ describe('OpenCode 2 runtime', () => {
   it('serializes follow-ups through the prior terminal, switches the continuation and rechecks plugins', async () => {
     const f = fixture(
       [connected, delivery, ended('first'), done],
-      [connected, event(delivery.type, { inboxID: 'msg_two' }), done],
+      [connected, event(delivery.type, { inboxID: 'msg_two' }), ended('second'), done],
     );
     const gate = Promise.withResolvers<void>();
     const switched = { ...model, variant: 'high' };
@@ -133,8 +780,8 @@ describe('OpenCode 2 runtime', () => {
       gate.resolve();
     });
     f.session.get
-      .mockResolvedValueOnce({ id: sessionID, model, location })
-      .mockResolvedValueOnce({ id: sessionID, model: switched, location });
+      .mockResolvedValueOnce({ id: sessionID, model, location, permissions: rules(false) })
+      .mockResolvedValueOnce({ id: sessionID, model: switched, location, permissions: rules(false) });
     const first = f.runtime.submit(f.turn);
     const second = f.runtime.submit({ ...f.turn, model: switched, sessionID, reservePrompt: async () => 'msg_two' });
     expect((await first).text).toBe('first');
@@ -260,7 +907,10 @@ describe('OpenCode 2 runtime', () => {
   });
 
   it('cancels a queued turn immediately without overtaking the active turn', async () => {
-    const f = fixture([connected, delivery, done], [connected, event(delivery.type, { inboxID: 'msg_last' }), done]);
+    const f = fixture(
+      [connected, delivery, done],
+      [connected, event(delivery.type, { inboxID: 'msg_last' }), ended('last'), done],
+    );
     const hold = Promise.withResolvers<void>();
     const started = Promise.withResolvers<void>();
     const first = f.runtime.submit({

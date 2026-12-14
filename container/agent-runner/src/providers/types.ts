@@ -165,6 +165,8 @@ export interface PromptAttachment {
 }
 
 export interface QueryInput {
+  /** Mailbox identity survives a released follow-up becoming an opening prompt. */
+  inboundMessageIds?: readonly string[];
   /** Initial prompt (already formatted by agent-runner). */
   prompt: string;
 
@@ -246,7 +248,9 @@ export interface AgentQuery {
    * Returns the prompt id when the provider tracks prompt ids (see `answeredPrompts`). OpenCode receives most
    * traffic here rather than through `query()`, so attachments must travel on this path too.
    */
-  push(message: string, attachments?: PromptAttachment[]): string | void;
+  push(message: string, attachments?: PromptAttachment[], inboundMessageIds?: readonly string[]): string | void;
+  /** A POST may have executed even when no terminal response reached the runner. */
+  wasSubmitted?(promptId: string): boolean;
   /** Id of the `query()` prompt, when the provider tracks prompt ids. */
   readonly initialPromptId?: string;
 

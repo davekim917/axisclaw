@@ -946,6 +946,7 @@ export async function runPollLoop(config: PollLoopConfig): Promise<void> {
     const batchStartedAt = Date.now();
     const query = config.provider.query({
       prompt,
+      inboundMessageIds: keptIds,
       attachments: batchAttachments,
       continuation,
       cwd: config.cwd,
@@ -1756,10 +1757,10 @@ export async function processQuery(
 
   /**
    * Pushed follow-ups not yet terminally acked. `completed` is final (nothing
-   * re-delivers it), so a push completes only once a result CONSUMED its prompt
-   * id (`answeredPrompts`, or a later `settled`): the CLI can answer a turn while
-   * a push is still queued behind it. Providers without prompt ids fall back to
-   * any `result`. Pushes still unconsumed are released in the `finally`.
+   * re-delivers it). The CLI can answer a turn while a push is still queued
+   * behind it. A result consumes only its own prompt ids, or all pending pushes
+   * for providers without prompt ids. On failure, a submitted prompt may already
+   * have caused side effects even without a result.
    */
   type PendingFollowUp = { ids: string[]; promptId: string | undefined };
   let pendingFollowUps: PendingFollowUp[] = [];
@@ -1783,13 +1784,13 @@ export async function processQuery(
   let turnIdle = false;
   // Reset at the same push choke point as `turnIdle`.
   let turnStartedAtMs = Date.now();
-  const pushToQuery = (message: string, attachments?: PromptAttachment[]): string | undefined => {
+  const pushToQuery = (message: string, attachments?: PromptAttachment[], ids?: string[]): string | undefined => {
     turnIdle = false;
     // A pushed turn has no processing claim of its own, so this flag is all that
     // keeps the idle reaper off it.
     setProviderTurnExecuting(true);
     turnStartedAtMs = Date.now();
-    const id = query.push(message, attachments);
+    const id = ids && query.wasSubmitted ? query.push(message, attachments, ids) : query.push(message, attachments);
     return typeof id === 'string' ? id : undefined;
   };
 
@@ -2223,7 +2224,11 @@ export async function processQuery(
               'this message is read now: do not report or act on that call until its task notification ' +
               'arrives.</system>'
             : '';
-        const pushedId = pushToQuery(runtimeUpdateNote + prompt + midTurnNote + detachedNote, extractAttachments(keep));
+        const pushedId = pushToQuery(
+          runtimeUpdateNote + prompt + midTurnNote + detachedNote,
+          extractAttachments(keep),
+          keptIds,
+        );
         runtimeUpdateNote = '';
         if (admittedTurn && pushedId) admittedTurn.promptIds = [pushedId];
         archivePrompts.push({ prompt });
@@ -2712,6 +2717,7 @@ export async function processQuery(
         );
       }
     }
+    completeConsumedFollowUps((f) => f.promptId !== undefined && query.wasSubmitted?.(f.promptId) === true);
     if (pendingFollowUps.length > 0) {
       const unconsumed = pendingFollowUps.flatMap((f) => f.ids);
       pendingFollowUps = [];

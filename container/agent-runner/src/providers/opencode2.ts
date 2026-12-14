@@ -1,63 +1,217 @@
-import { OPENCODE_MODEL_SLUG_RE } from './model-vocabulary.js';
+import { createHash, randomUUID } from 'node:crypto';
+import fs from 'node:fs';
+import { memoryContextForSessionStart } from '../memory/session-hook.js';
+import { appendActiveRuntimeContext } from '../runtime-context.js';
+import { taskListEnabled } from '../task-list.js';
+import { OPENCODE_MODEL_SLUG_RE, resolveOpenCodeModelAlias } from './model-vocabulary.js';
+import { clampOpenCodeEffort } from './opencode-custom-providers.js';
 import { openCode2HostLaunch } from './opencode2-host.js';
 import { openCode2Runtime } from './opencode2-runtime.js';
+import { InvalidOpenCode2Session } from './opencode2-session.js';
+import { openCode2Pool, type OpenLease } from './opencode2-pool.js';
 import { registerProvider } from './provider-registry.js';
-import type { AgentProvider, ProviderEvent, ProviderOptions } from './types.js';
-
-type Turn = Parameters<ReturnType<typeof openCode2Runtime>['submit']>[0];
-type Lease = Parameters<typeof openCode2Runtime>[0];
+import { ProviderRequestRejectedError } from './types.js';
+import type { AgentProvider, ProviderEvent, ProviderOptions, PromptAttachment } from './types.js';
 
 export type OpenCode2Options = ProviderOptions & {
   openCode2?: {
-    lease(launch: ReturnType<typeof openCode2HostLaunch>, cwd: string, signal: AbortSignal): Promise<Lease>;
-    reservePrompt: Turn['reservePrompt'];
+    lease: OpenLease;
+    lifetime: AbortSignal;
+    reservePrompt(sessionID: string, signal: AbortSignal, id: string): Promise<string>;
   };
 };
 
 function provider(options: OpenCode2Options): AgentProvider {
   const bindings = options.openCode2;
-  if (typeof bindings?.lease !== 'function' || typeof bindings.reservePrompt !== 'function')
+  if (typeof bindings?.lease !== 'function' || typeof bindings.reservePrompt !== 'function' || !bindings.lifetime)
     throw new Error('OpenCode 2 requires a managed lease and prompt reservation');
-  const launch = openCode2HostLaunch(options.env ?? {});
+  const env = options.env ?? {};
+  const pool = openCode2Pool(openCode2HostLaunch(env), bindings.lease, bindings.lifetime);
+  let memory = false;
   return {
     supportsNativeSlashCommands: false,
-    isSessionInvalid: () => false,
+    isSessionInvalid: (error) => error instanceof InvalidOpenCode2Session,
     registerMemorySessionHook() {
-      throw new Error('OpenCode 2 memory integration is not active');
+      memory = true;
     },
     query(input) {
-      if (input.attachments?.length || input.systemContext?.instructions)
-        throw new Error('OpenCode 2 accepts only text in the isolated runner');
-      const model = input.model ?? options.model;
+      if (!memory) throw new Error('OpenCode 2 memory session hook was not registered');
+      const model = resolveOpenCodeModelAlias(input.model ?? options.model, env);
       if (!model || !OPENCODE_MODEL_SLUG_RE.test(model)) throw new Error('Expected an explicit OpenCode 2 model');
       const slash = model.indexOf('/');
-      const variant = input.effort ?? options.effort;
+      const requested = input.effort ?? options.effort;
+      // The session selects the variant; the HTTP hook maps its wire effort (e.g. SubQ medium sends high).
+      const variant = clampOpenCodeEffort(requested, undefined);
+      const effort = clampOpenCodeEffort(requested, model);
+      const selected = { providerID: model.slice(0, slash), id: model.slice(slash + 1), variant: variant ?? undefined };
+      const instructions = [
+        appendActiveRuntimeContext(input.systemContext?.instructions, { provider: 'opencode2', model, effort }),
+        memoryContextForSessionStart('startup'),
+      ]
+        .filter(Boolean)
+        .join('\n\n');
       const controller = new AbortController();
-      const { signal } = controller;
+      const signal = AbortSignal.any([controller.signal, bindings.lifetime]);
+      let sessionID = input.continuation;
+      let ended = false;
+      let since: number | undefined;
+      let stopShells: (() => Promise<void>) | undefined;
+      let cleanup: Promise<void> | undefined;
+      function abort() {
+        controller.abort();
+        cleanup ??= stopShells?.();
+        void cleanup?.catch((error) => console.error('OpenCode background shell cleanup failed', error));
+      }
+      let wake: (() => void) | undefined;
+      const submitted = new Set<string>();
+      const queue: { id: string; text: string; attachments?: PromptAttachment[] }[] = [];
+      function push(text: string, attachments?: PromptAttachment[], ids?: readonly string[]) {
+        signal.throwIfAborted();
+        if (ended) throw new Error('OpenCode 2 query ended');
+        // Formatting changes on replay, including the mid-turn reminder. Only the claimed rows identify the input.
+        const id =
+          'msg_' +
+          (ids?.length
+            ? createHash('sha256')
+                .update(JSON.stringify([...ids].sort()))
+                .digest('hex')
+            : randomUUID());
+        queue.push({ id, text, attachments });
+        wake?.();
+        return id;
+      }
+      const initialPromptId = push(input.prompt, input.attachments, input.inboundMessageIds);
       const events = async function* (): AsyncGenerator<ProviderEvent> {
-        signal.throwIfAborted();
-        const lease = await bindings.lease(launch, input.cwd, signal);
-        signal.throwIfAborted();
-        if (lease.cwd !== input.cwd) throw new Error('OpenCode 2 lease location mismatch');
-        const result = await openCode2Runtime(lease).submit({
-          model: { providerID: model.slice(0, slash), id: model.slice(slash + 1), variant },
-          text: input.prompt,
-          sessionID: input.continuation,
-          signal,
-          reservePrompt: bindings.reservePrompt,
-        });
-        yield { type: 'init', continuation: result.sessionID };
-        yield { type: 'result', text: result.text, answeredPrompts: [result.id] };
+        try {
+          while (!signal.aborted) {
+            const next = queue.shift();
+            if (!next) {
+              if (ended) return;
+              await new Promise<void>((resolve) => {
+                wake = resolve;
+                signal.addEventListener('abort', wake, { once: true });
+              });
+              if (wake) signal.removeEventListener('abort', wake);
+              wake = undefined;
+              continue;
+            }
+            const { buildAttachmentFileParts } = await import('./opencode.js');
+            const files = buildAttachmentFileParts(next.attachments, {
+              effectiveModel: model,
+              env: {
+                NANOCLAW_OPENCODE_MODEL_ALIASES: env.NANOCLAW_OPENCODE_MODEL_ALIASES,
+                OPENCODE_MODEL: env.NANOCLAW_OPENCODE2_MODEL ?? options.model,
+                OPENCODE_MODEL_INPUT_MODALITIES: env.NANOCLAW_OPENCODE2_MODEL_INPUT_MODALITIES,
+              },
+              exists: (file) => {
+                try {
+                  if (!fs.statSync(file).isFile()) return false;
+                  fs.accessSync(file, fs.constants.R_OK);
+                  return true;
+                } catch (error) {
+                  if (['ENOENT', 'EACCES', 'ENOTDIR', 'EPERM'].includes((error as NodeJS.ErrnoException).code ?? ''))
+                    return false;
+                  throw error;
+                }
+              },
+            }).map((file) => ({ uri: file.url, name: file.filename }));
+            let steps = 0;
+            const pending: ProviderEvent[] = [];
+            let notify = Promise.withResolvers<void>();
+            const emit = (event: ProviderEvent) => {
+              if (event.type !== 'activity' || pending.at(-1)?.type !== 'activity') pending.push(event);
+              notify.resolve();
+            };
+            let finished = false;
+            const execute = pool.run(input.cwd, instructions, signal, async (lease, discard) => {
+              const result = await openCode2Runtime(lease, { discard }).submit({
+                model: selected,
+                text: next.text,
+                files,
+                sessionID,
+                signal,
+                taskList: taskListEnabled(),
+                async reservePrompt(sessionID, signal) {
+                  const reserved = await bindings.reservePrompt(sessionID, signal, next.id);
+                  signal.throwIfAborted();
+                  if (reserved !== next.id) throw new Error('OpenCode 2 prompt reservation mismatch');
+                  emit({ type: 'init', continuation: sessionID });
+                  return reserved;
+                },
+                onSubmission: (sent) => {
+                  if (!sent) {
+                    submitted.delete(next.id);
+                    return;
+                  }
+                  since ??= Date.now();
+                  submitted.add(next.id);
+                },
+                onInterim: (text) => emit({ type: 'interim_text', text }),
+                onEvent(event) {
+                  if (event.type === 'session.step.started') steps++;
+                  if (event.type === 'session.compaction.ended')
+                    emit({ type: 'compacted', text: String((event.data as { text?: string }).text ?? '') });
+                  else emit({ type: 'activity' });
+                },
+              });
+              stopShells = () => pool.stopShells(lease, result.sessionID, since!);
+              // Cleanup queues behind this turn. Only the iterator can await it after the pool releases the turn.
+              if (signal.aborted) cleanup ??= stopShells();
+              return result;
+            });
+            const finish = () => {
+              finished = true;
+              notify.resolve();
+            };
+            execute.then(finish, finish);
+            while (!finished || pending.length) {
+              while (pending.length) yield pending.shift()!;
+              if (!finished) {
+                await notify.promise;
+                notify = Promise.withResolvers<void>();
+              }
+            }
+            const result = await execute.catch((error) => {
+              if (next.id !== initialPromptId && error instanceof InvalidOpenCode2Session)
+                throw new ProviderRequestRejectedError(
+                  'OpenCode continuation lost during a follow-up. The batch was not resent.',
+                  { cause: error },
+                );
+              throw error;
+            });
+            if (signal.aborted) return;
+            sessionID = result.sessionID;
+            if (!result.text.trim()) throw new ProviderRequestRejectedError('OpenCode returned an empty response.');
+            yield {
+              type: 'result',
+              text: result.text,
+              answeredPrompts: [result.id],
+              steps: steps || null,
+            };
+            submitted.delete(result.id);
+          }
+        } catch (error) {
+          if (!signal.aborted || error !== signal.reason) throw error;
+        } finally {
+          ended = true;
+          controller.abort();
+          await cleanup;
+        }
       };
       return {
         resolvedModel: model,
-        resolvedEffort: variant ?? null,
+        resolvedEffort: effort,
+        initialPromptId,
+        wasSubmitted: (id) => submitted.has(id),
         events: events(),
-        abort: () => controller.abort(),
-        end() {},
-        push() {
-          throw new Error('OpenCode 2 requires a separate query for follow-ups');
+        push,
+        hasQueuedWork: () => queue.length > 0,
+        abort,
+        end() {
+          ended = true;
+          wake?.();
         },
+        requiresRestartForRuntimeContext: true,
       };
     },
   };

@@ -1,5 +1,5 @@
 export interface ActiveRuntimeContext {
-  provider: 'claude' | 'codex' | 'opencode' | 'agy';
+  provider: 'claude' | 'codex' | 'opencode' | 'opencode2' | 'agy';
   model: string;
   effort: string | null;
 }

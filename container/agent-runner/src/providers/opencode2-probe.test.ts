@@ -6,6 +6,7 @@ import os from 'node:os';
 import path from 'node:path';
 
 import { allowNetwork, allowSubprocess, allowWritesTo } from '../test-hermeticity.js';
+import { MEMORY_SESSION_HOOK } from '../memory/session-hook.js';
 import { createProvider } from './factory.js';
 import './opencode2.js';
 import type { OpenCode2Options } from './opencode2.js';
@@ -80,8 +81,8 @@ it.skipIf(!enabled || isolated)(
         path.resolve(import.meta.dir, '..'),
         path.dirname(layout.providers),
         '--ro-bind',
-        fs.realpathSync(path.resolve(import.meta.dir, '../../node_modules/zod')),
-        path.join(app, 'node_modules/zod'),
+        fs.realpathSync(path.resolve(import.meta.dir, '../../node_modules')),
+        path.join(app, 'node_modules'),
         ...(managed && builtIn
           ? [
               '--ro-bind',
@@ -391,19 +392,27 @@ for (const nested of [false, true]) {
             return id;
           };
           const events: string[] = [];
+          const decisions: string[] = [];
           const first = await runtime.submit({
             model,
             title: 'Sample',
+            taskList: !nested,
             text: 'exercise the fixture',
             reservePrompt,
             onEvent: (event) => {
               events.push(event.type);
+              if (event.type === 'permission.replied') decisions.push((event.data as { reply: string }).reply);
             },
           });
           expect(prompts.get(first.id)).toBe(first.sessionID);
           expect(first.text).toBe('finished');
           expect(events[0]).toBe('session.inbox.delivered');
           expect(events).toContain('session.text.delta');
+          expect((await client.session.get({ sessionID: first.sessionID })).permissions).toContainEqual({
+            action: 'question',
+            resource: '*',
+            effect: 'deny',
+          });
           expect(events.at(-1)).toBe('session.execution.succeeded');
           expect(fs.existsSync(file)).toBe(false);
           expect(results).toHaveLength(calls.length);
@@ -411,6 +420,8 @@ for (const nested of [false, true]) {
           expect(results[1]).toContain('eval is not allowed');
           expect(results[2]).toMatch(/file-protection .*package-lock\.json/);
           if (!nested) {
+            expect(decisions).toContain('once');
+            expect(decisions).not.toContain('always');
             expect(results[3]).toBe('upper.invalid:lower.invalid::');
             expect(results[4]).toContain('first:upper.invalid:lower.invalid:false:false');
             fs.writeFileSync(
@@ -428,6 +439,7 @@ for (const nested of [false, true]) {
             sessionID: first.sessionID,
             model: { ...model, variant: 'low' },
             text: 'after reload',
+            taskList: !nested,
             reservePrompt,
           });
           expect(second.sessionID).toBe(first.sessionID);
@@ -438,6 +450,90 @@ for (const nested of [false, true]) {
           if (!nested) {
             expect(results[5]).toBe('upper.invalid:lower.invalid::');
             expect(results[6]).toContain('second:override.invalid:override.invalid:false:false');
+            const form = await client.session.form.create({
+              sessionID: first.sessionID,
+              title: 'Test input',
+              metadata: { kind: 'question' },
+              fields: [{ key: 'q0', type: 'string', custom: true }],
+            });
+            let dropAt = 'session.execution.succeeded';
+            const midTurn = Promise.withResolvers<void>();
+            let dropped = false;
+            const recoveryDecisions: string[] = [];
+            const losing = openCode2Runtime({
+              ...lease,
+              client: {
+                ...client,
+                permission: {
+                  ...client.permission,
+                  async reply(input, options) {
+                    await client.permission.reply(input, options);
+                    recoveryDecisions.push(input.decision);
+                  },
+                },
+                event: {
+                  async *subscribe(options) {
+                    for await (const e of client.event.subscribe(options)) {
+                      if (e.type === dropAt && e.data.sessionID === first.sessionID) {
+                        if (dropAt === 'session.inbox.delivered') {
+                          yield e;
+                          midTurn.resolve();
+                        }
+                        dropped = true;
+                        return;
+                      }
+                      yield e;
+                    }
+                  },
+                },
+              },
+            });
+            const recovered = await losing.submit({
+              sessionID: first.sessionID,
+              model,
+              text: 'lost terminal',
+              reservePrompt,
+              taskList: true,
+            });
+            expect(dropped).toBe(true);
+            const response = await client.session.form.get({ sessionID: first.sessionID, formID: form.id });
+            expect(response.state.answer.q0).toContain('ask_user_question');
+            expect(recovered.text).toBe('finished');
+            expect(
+              (await client.message.list({ sessionID: first.sessionID, type: 'user' })).data.filter(
+                (m: { id: string }) => m.id === recovered.id,
+              ),
+            ).toHaveLength(1);
+            dropAt = 'session.inbox.delivered';
+            calls.push(['shell', { command: 'printf permission-recovered' }]);
+            const running = losing.submit({
+              sessionID: first.sessionID,
+              model,
+              text: 'prompt amber',
+              reservePrompt,
+              taskList: true,
+            });
+            try {
+              await Promise.race([
+                Promise.all([midTurn.promise, overlapStarted.promise]).then(() => Bun.sleep(11000)),
+                Bun.sleep(18000).then(() => {
+                  throw new Error('Missing held model request or dropped stream');
+                }),
+                running.then(() => {
+                  throw new Error('Turn settled while the model response was held');
+                }),
+              ]);
+            } finally {
+              releaseAnswer.resolve();
+            }
+            expect((await running).text).toBe('finished');
+            expect(recoveryDecisions).toEqual(['once']);
+            expect(results.at(-1)).toContain('permission-recovered');
+            expect((await client.session.get({ sessionID: first.sessionID })).permissions).toContainEqual({
+              action: 'todowrite',
+              resource: '*',
+              effect: 'deny',
+            });
           }
           expect(systems.length).toBeGreaterThan(before);
           expect(systems.at(-1)?.split(marker)).toHaveLength(2);
@@ -625,12 +721,13 @@ it.skipIf(!isolated || !managed)(
     };
     expect(() => openCode2HostLaunch({ ...source, NANOCLAW_OPENCODE2_MCP_TOOLS: '{}' })).toThrow('admission');
     const OpenCode = await pinnedClient(cli, clientRoot, cwd, openCode2HostLaunch(source).env);
-    using fixture = loopbackModel([
+    const calls: [string, object][] = [
       ['catalog_inspect', {}],
       ['catalog_ungranted', {}],
       ['nanoclaw_inspect', {}],
       ['nanoclaw_ungranted', {}],
-    ]);
+    ];
+    using fixture = loopbackModel(calls);
     for (const inject of [false, true]) {
       lower('other');
       const { env, plugins } = openCode2HostLaunch(source);
@@ -649,61 +746,121 @@ it.skipIf(!isolated || !managed)(
           later: [],
         });
       }
-      const lease = await openCode2Lease(
-        { executable: cli, cwd, plugins, env, signal: AbortSignal.timeout(30000) },
-        OpenCode.make,
+      let lease: Awaited<ReturnType<typeof openCode2Lease<any>>> | undefined;
+      async function verifyReady(lease: Awaited<ReturnType<typeof openCode2Lease<any>>>, reload: boolean) {
+        await plugins.verify(lease.client, cwd);
+        const entries = await lease.client.config.get({ location: { directory: cwd } });
+        expect(entries.some((entry: { path?: string }) => entry.path === nestedConfig)).toBe(false);
+        const lowerName = reload ? 'later' : 'other';
+        expect(
+          entries.some(
+            (entry: { path?: string; info?: { mcp?: { servers?: Record<string, unknown> } } }) =>
+              entry.path === project && entry.info?.mcp?.servers?.[lowerName],
+          ),
+        ).toBe(inject);
+        for (let i = 0; i < 150; i++) {
+          const { data } = await lease.client.mcp.list({ location: { directory: cwd } });
+          if (
+            data.length === 2 &&
+            ['catalog', 'nanoclaw'].every((name) =>
+              data.some(
+                (row: { name: string; status: { status: string } }) =>
+                  row.name === name && row.status.status === 'connected',
+              ),
+            )
+          )
+            break;
+          if (i === 149) throw new Error('Managed MCP inventory did not converge: ' + JSON.stringify(data));
+          await Bun.sleep(30);
+        }
+      }
+      const lifetime = new AbortController();
+      const options: OpenCode2Options = {
+        env: source,
+        model: 'subq/gpt-fixture',
+        effort: 'medium',
+        openCode2: {
+          lifetime: lifetime.signal,
+          lease: async (launch, directory, signal) => {
+            expect(launch.plugins.plugins).toEqual(plugins.plugins);
+            expect(launch.env.OPENCODE_CONFIG).toBeUndefined();
+            expect(directory).toBe(cwd);
+            if (lease) expect(lease.signal.aborted).toBe(true);
+            const handoff = launch.env.NANOCLAW_OPENCODE2_SYSTEM_INSTRUCTIONS_FILE!;
+            expect(fs.readFileSync(handoff, 'utf8')).toContain('Use the orchid fixture');
+            lease = await openCode2Lease(
+              {
+                executable: cli,
+                cwd,
+                plugins,
+                env: { ...launch.env, ...env, NANOCLAW_OPENCODE2_SYSTEM_INSTRUCTIONS_FILE: handoff },
+                signal,
+              },
+              OpenCode.make,
+            );
+            await verifyReady(lease, false);
+            return lease;
+          },
+          reservePrompt: async (_session, _signal, id) => id,
+        },
+      };
+      const provider = createProvider('opencode2', options);
+      expect(() => provider.query({ cwd, prompt: 'missing memory' })).toThrow('memory session hook');
+      provider.registerMemorySessionHook(MEMORY_SESSION_HOOK);
+      const file = path.join(root, 'fixture.png');
+      fs.writeFileSync(
+        file,
+        Buffer.from(
+          'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=',
+          'base64',
+        ),
       );
+      const image = { path: file, filename: 'fixture.png' };
+      let continuation: string | undefined;
       try {
         for (const reload of [false, true]) {
           if (reload) {
             lower('later');
-            await lease.client.location.reload();
-          }
-          await plugins.verify(lease.client, cwd);
-          const entries = await lease.client.config.get({ location: { directory: cwd } });
-          expect(entries.some((entry: { path?: string }) => entry.path === nestedConfig)).toBe(false);
-          const lowerName = reload ? 'later' : 'other';
-          expect(
-            entries.some(
-              (entry: { path?: string; info?: { mcp?: { servers?: Record<string, unknown> } } }) =>
-                entry.path === project && entry.info?.mcp?.servers?.[lowerName],
-            ),
-          ).toBe(inject);
-          for (let i = 0; i < 150; i++) {
-            const { data } = await lease.client.mcp.list({ location: { directory: cwd } });
-            if (
-              data.length === 2 &&
-              ['catalog', 'nanoclaw'].every((name) =>
-                data.some(
-                  (row: { name: string; status: { status: string } }) =>
-                    row.name === name && row.status.status === 'connected',
-                ),
-              )
-            )
-              break;
-            if (i === 149) throw new Error('Managed MCP inventory did not converge: ' + JSON.stringify(data));
-            await Bun.sleep(30);
+            await lease!.client.location.reload();
+            await verifyReady(lease!, true);
           }
           fixture.results.length = 0;
           fs.writeFileSync('/tmp/calls', '');
-          const options: OpenCode2Options = {
-            env: source,
-            model: 'subq/gpt-fixture',
-            effort: 'medium',
-            openCode2: {
-              lease: async (launch, directory) => {
-                expect(launch.plugins.plugins).toEqual(plugins.plugins);
-                expect(launch.env.OPENCODE_CONFIG).toBeUndefined();
-                expect(directory).toBe(cwd);
-                return lease;
-              },
-              reservePrompt: async () => 'msg_' + randomUUID(),
-            },
-          };
-          const query = createProvider('opencode2', options).query({ cwd, prompt: 'check admission' });
-          const events = [];
+          const query = provider.query({
+            cwd,
+            continuation,
+            prompt: 'check admission',
+            attachments: [image],
+            systemContext: { instructions: 'Use the orchid fixture' },
+          });
+          const iterator = query.events[Symbol.asyncIterator]();
+          const initial = await iterator.next();
+          expect(initial.value).toMatchObject({ type: 'init' });
+          const pushed = query.push('follow-up', [image]);
+          expect(query.hasQueuedWork?.()).toBe(true);
+          query.end();
+          const events = [initial.value];
           for await (const event of query.events) events.push(event);
-          expect(events).toMatchObject([{ type: 'init' }, { type: 'result', text: 'finished' }]);
+          expect(query.hasQueuedWork?.()).toBe(false);
+          const inits = events.filter((e) => e.type === 'init');
+          expect(inits).toHaveLength(2);
+          continuation ??= inits[0].continuation;
+          expect(inits.map((e) => e.continuation)).toEqual([continuation, continuation]);
+          expect(events.some((e) => e.type === 'activity')).toBe(true);
+          expect(events.filter((e) => e.type === 'result')).toMatchObject([
+            { text: 'finished', answeredPrompts: [query.initialPromptId] },
+            { text: 'finished', answeredPrompts: [pushed] },
+          ]);
+          expect(fixture.systems.at(-1)).toContain('Use the orchid fixture');
+          expect(fixture.systems.at(-1)).toContain('## Workgroup Memory');
+          if (!lease) throw new Error('provider never opened a lease');
+          const history = await lease.client.message.list({ sessionID: continuation, type: 'user' });
+          for (const id of [query.initialPromptId, pushed]) {
+            const message = history.data.find((m: { id: string }) => m.id === id);
+            expect(message.files).toMatchObject([{ name: 'fixture.png', mime: 'image/png' }]);
+          }
+          expect(query.resolvedEffort).toBe('high');
+          expect(fixture.params.at(-1)).toEqual([false, 'gpt-wire', undefined, 'high']);
           expect(fixture.results).toHaveLength(4);
           expect(fixture.results[0]).toContain('managed inspect');
           expect(fixture.results[1]).toContain('catalog_ungranted');
@@ -724,8 +881,47 @@ it.skipIf(!isolated || !managed)(
           expect(fs.existsSync('/tmp/legacy.db')).toBe(false);
           fs.writeFileSync('/tmp/starts', '');
         }
+        if (!inject) {
+          const old = lease;
+          const query = provider.query({
+            cwd,
+            continuation,
+            prompt: 'after restart',
+            systemContext: { instructions: 'Use the orchid fixture after restart.' },
+          });
+          query.end();
+          const events = [];
+          for await (const event of query.events) events.push(event);
+          expect(old!.signal.aborted).toBe(true);
+          expect(lease).not.toBe(old);
+          expect(events[0]).toEqual({ type: 'init', continuation });
+          expect(events.at(-1)).toMatchObject({ type: 'result', text: 'finished' });
+          expect(fixture.systems.at(-1)).toContain('Use the orchid fixture after restart.');
+          calls.push(['shell', { command: 'echo $$ > idle.pid; exec sleep 120', background: true }]);
+          const idle = provider.query({
+            cwd,
+            continuation,
+            prompt: 'background shell',
+            systemContext: { instructions: 'Use the orchid fixture after restart.' },
+          });
+          let pid = 0;
+          for await (const event of idle.events) {
+            if (event.type !== 'result') continue;
+            const marker = path.join(cwd, 'idle.pid');
+            for (let i = 0; i < 100 && !fs.existsSync(marker); i++) await Bun.sleep(20);
+            pid = Number(fs.readFileSync(marker, 'utf8'));
+            expect(pid).toBeGreaterThan(1);
+            expect(fs.existsSync('/proc/' + pid)).toBe(true);
+            idle.abort();
+          }
+          expect(pid).toBeGreaterThan(1);
+          for (let i = 0; i < 100 && fs.existsSync('/proc/' + pid); i++) await Bun.sleep(20);
+          expect(fs.existsSync('/proc/' + pid)).toBe(false);
+          calls.pop();
+        }
       } finally {
-        await lease.close();
+        lifetime.abort();
+        await lease?.close();
       }
     }
   },
