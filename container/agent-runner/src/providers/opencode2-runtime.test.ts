@@ -30,6 +30,7 @@ function fixture(...batches: ReturnType<typeof event>[][]) {
   const order: string[] = [];
   const lifetime = new AbortController();
   const blocked = Promise.withResolvers<void>();
+  const resume = Promise.withResolvers<void>();
   let pulse: () => void;
   let selected = model;
   let subscribed: AbortSignal;
@@ -70,7 +71,7 @@ function fixture(...batches: ReturnType<typeof event>[][]) {
       for (const item of batch) {
         if (item.type === 'silent') {
           blocked.resolve();
-          await new Promise(() => {});
+          await resume.promise;
         }
         if (item.type === 'server.connected') order.push('connected');
         yield item;
@@ -117,6 +118,7 @@ function fixture(...batches: ReturnType<typeof event>[][]) {
     close,
     order,
     blocked: blocked.promise,
+    resume: resume.resolve,
     pulse: () => pulse(),
     released: () => subscribed.aborted,
   };
@@ -314,6 +316,128 @@ describe('OpenCode 2 mailbox follow-ups', () => {
 });
 
 describe('registered OpenCode 2 query', () => {
+  async function abortBehindBusyTurn(setup: (f: ReturnType<typeof fixture>) => void) {
+    const first = event(delivery.type);
+    const second = event(delivery.type);
+    const f = fixture([connected, first, ended('one'), done], [connected, second, event('silent'), ended('two'), done]);
+    const provider = registered(f);
+    const idle = provider.query(input);
+    const busy = provider.query(input);
+    Object.assign(first.data, { inboxID: idle.initialPromptId });
+    Object.assign(second.data, { inboxID: busy.initialPromptId });
+    const iterator = idle.events[Symbol.asyncIterator]();
+    let item = await iterator.next();
+    while (!item.done && item.value.type !== 'result') item = await iterator.next();
+    expect(item.done).toBe(false);
+    const stopped = iterator.next().catch((error) => error);
+    setup(f);
+    busy.end();
+    const active = consume(busy.events);
+    await f.blocked;
+    jest.useFakeTimers();
+    try {
+      idle.abort();
+      for (let i = 0; i < 3; i++) {
+        jest.advanceTimersByTime(5000);
+        f.pulse();
+      }
+    } finally {
+      jest.useRealTimers();
+    }
+    try {
+      const outcome = await Promise.race([stopped, new Promise((resolve) => setImmediate(resolve, 'still waiting'))]);
+      expect(outcome).toBeInstanceOf(ProviderRequestRejectedError);
+      expect(outcome).toMatchObject({ message: expect.stringContaining('shutdown') });
+      expect(f.close).not.toHaveBeenCalled();
+      expect(f.client.experimental.job.list).not.toHaveBeenCalled();
+    } finally {
+      f.resume();
+    }
+    expect((await active).at(-1)).toMatchObject({ type: 'result', text: 'two' });
+    return f;
+  }
+
+  it('bounds idle abort while another turn holds the lease and still runs the queued cleanup', async () => {
+    const lookup = Promise.withResolvers<void>();
+    const f = await abortBehindBusyTurn(({ client }) => {
+      client.experimental.job.list.mockImplementationOnce(async () => {
+        lookup.resolve();
+        return [];
+      });
+    });
+    await lookup.promise;
+    expect(f.client.experimental.job.list).toHaveBeenCalledTimes(1);
+  });
+
+  it('logs a rejected lease close after the iterator shutdown deadline', async () => {
+    const failure = new Error('supervisor could not confirm cleanup');
+    const closing = Promise.withResolvers<void>();
+    const log = spyOn(console, 'error').mockImplementation(() => {});
+    try {
+      await abortBehindBusyTurn(({ client, close }) => {
+        client.experimental.job.list.mockRejectedValueOnce(new Error('session missing'));
+        close.mockImplementationOnce(async () => {
+          closing.resolve();
+          throw failure;
+        });
+      });
+      await closing.promise;
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      expect(log).toHaveBeenCalledWith('OpenCode background shell cleanup failed', failure);
+    } finally {
+      log.mockRestore();
+    }
+  });
+
+  it('bounds the active iterator even if its lease close has not settled', async () => {
+    const first = event(delivery.type);
+    const f = fixture([connected, first, event('silent')]);
+    const q = registered(f).query(input);
+    Object.assign(first.data, { inboxID: q.initialPromptId });
+    const closing = Promise.withResolvers<void>();
+    const release = Promise.withResolvers<void>();
+    f.close.mockImplementation(async () => {
+      closing.resolve();
+      await release.promise;
+    });
+    const stopped = consume(q.events).catch((error) => error);
+    await f.blocked;
+    jest.useFakeTimers();
+    try {
+      q.abort();
+      await closing.promise;
+      jest.advanceTimersByTime(14999);
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      expect(await Promise.race([stopped, Promise.resolve('still waiting')])).toBe('still waiting');
+      jest.advanceTimersByTime(1);
+    } finally {
+      jest.useRealTimers();
+    }
+    const outcome = await Promise.race([stopped, new Promise((resolve) => setImmediate(resolve, 'still waiting'))]);
+    release.resolve();
+    expect(outcome).toBeInstanceOf(ProviderRequestRejectedError);
+    expect(outcome).toMatchObject({ message: expect.stringContaining('shutdown') });
+  });
+
+  it('keeps successful cleanup when the result consumer resumes past the deadline', async () => {
+    const first = event(delivery.type);
+    const f = fixture([connected, first, ended('done'), done]);
+    const q = registered(f).query(input);
+    Object.assign(first.data, { inboxID: q.initialPromptId });
+    for await (const e of q.events) {
+      if (e.type !== 'result') continue;
+      jest.useFakeTimers();
+      try {
+        q.abort();
+        await new Promise<void>((resolve) => setImmediate(resolve));
+        expect(f.client.experimental.job.list).toHaveBeenCalledTimes(1);
+        jest.advanceTimersByTime(16000);
+      } finally {
+        jest.useRealTimers();
+      }
+    }
+  });
+
   it('queues lease reuse behind a failed follow-up’s abort lookup', async () => {
     const first = event(delivery.type);
     const replay = event(delivery.type);

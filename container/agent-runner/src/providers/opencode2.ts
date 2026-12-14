@@ -6,12 +6,15 @@ import { taskListEnabled } from '../task-list.js';
 import { OPENCODE_MODEL_SLUG_RE, resolveOpenCodeModelAlias } from './model-vocabulary.js';
 import { clampOpenCodeEffort } from './opencode-custom-providers.js';
 import { openCode2HostLaunch } from './opencode2-host.js';
+import { untilAborted } from './opencode2-lease.js';
 import { openCode2Runtime } from './opencode2-runtime.js';
 import { InvalidOpenCode2Session } from './opencode2-session.js';
 import { openCode2Pool, type OpenLease } from './opencode2-pool.js';
 import { registerProvider } from './provider-registry.js';
 import { ProviderRequestRejectedError } from './types.js';
 import type { AgentProvider, ProviderEvent, ProviderOptions, PromptAttachment } from './types.js';
+
+const SHUTDOWN_MS = 15_000;
 
 export type OpenCode2Options = ProviderOptions & {
   openCode2?: {
@@ -57,10 +60,18 @@ function provider(options: OpenCode2Options): AgentProvider {
       let since: number | undefined;
       let stopShells: (() => Promise<void>) | undefined;
       let cleanup: Promise<void> | undefined;
+      const shutdown = new AbortController();
       function abort() {
         controller.abort();
-        cleanup ??= stopShells?.();
-        void cleanup?.catch((error) => console.error('OpenCode background shell cleanup failed', error));
+        if (!stopShells || cleanup) return;
+        // Start waiting here. The consumer can remain paused on a result past the deadline.
+        const work = stopShells();
+        void work.catch((error) => console.error('OpenCode background shell cleanup failed', error));
+        cleanup = untilAborted(work, shutdown.signal);
+        void cleanup.catch((error) => {
+          if (shutdown.signal.aborted && error === shutdown.signal.reason)
+            console.error('OpenCode background shell cleanup wait timed out', error);
+        });
       }
       let wake: (() => void) | undefined;
       const submitted = new Set<string>();
@@ -82,6 +93,22 @@ function provider(options: OpenCode2Options): AgentProvider {
       }
       const initialPromptId = push(input.prompt, input.attachments, input.inboundMessageIds);
       const events = async function* (): AsyncGenerator<ProviderEvent> {
+        let failure: unknown;
+        let timer: ReturnType<typeof setTimeout> | undefined;
+        function timeout() {
+          shutdown.abort(
+            new ProviderRequestRejectedError('OpenCode iterator shutdown timed out. Cleanup may still be pending.', {
+              cause: failure,
+            }),
+          );
+        }
+        signal.addEventListener(
+          'abort',
+          () => {
+            timer = setTimeout(timeout, SHUTDOWN_MS);
+          },
+          { once: true },
+        );
         try {
           while (!signal.aborted) {
             const next = queue.shift();
@@ -156,7 +183,7 @@ function provider(options: OpenCode2Options): AgentProvider {
               });
               stopShells = () => pool.stopShells(lease, result.sessionID, since!);
               // Cleanup queues behind this turn. Only the iterator can await it after the pool releases the turn.
-              if (signal.aborted) cleanup ??= stopShells();
+              if (signal.aborted) abort();
               return result;
             });
             const finish = () => {
@@ -167,7 +194,7 @@ function provider(options: OpenCode2Options): AgentProvider {
             while (!finished || pending.length) {
               while (pending.length) yield pending.shift()!;
               if (!finished) {
-                await notify.promise;
+                await untilAborted(notify.promise, shutdown.signal);
                 notify = Promise.withResolvers<void>();
               }
             }
@@ -191,11 +218,18 @@ function provider(options: OpenCode2Options): AgentProvider {
             submitted.delete(result.id);
           }
         } catch (error) {
-          if (!signal.aborted || error !== signal.reason) throw error;
+          if (!signal.aborted || error !== signal.reason) {
+            failure = error;
+            throw error;
+          }
         } finally {
           ended = true;
           controller.abort();
-          await cleanup;
+          try {
+            await cleanup;
+          } finally {
+            clearTimeout(timer);
+          }
         }
       };
       return {

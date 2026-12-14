@@ -54,8 +54,8 @@ export function openCode2Pool(launch: Launch, open: OpenLease, lifetime: AbortSi
   }
   async function discard(lease: Lease) {
     if (current?.lease !== lease) return;
-    await lease.close();
     current = undefined;
+    await lease.close();
   }
   return {
     run<T>(

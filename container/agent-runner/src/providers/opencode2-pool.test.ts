@@ -91,3 +91,20 @@ it('cleans failed handoffs and skips a cancelled queued replacement', async () =
   expect(f.files.every((file) => !fs.existsSync(path.dirname(file)))).toBe(true);
   f.lifetime.abort();
 });
+
+it('reports a rejected close once and lets the next turn open a fresh lease', async () => {
+  const f = fixture();
+  f.ready.resolve();
+  const stale = await f.run('first');
+  const error = new Error('cleanup incomplete');
+  let failed: Promise<void> | undefined;
+  const close = mock(() => (failed ??= Promise.reject(error)));
+  stale.close = close;
+  const replacement = f.run('second');
+  const retry = f.run('second');
+  await expect(replacement).rejects.toBe(error);
+  expect(await retry).not.toBe(stale);
+  expect(close).toHaveBeenCalledTimes(1);
+  expect(f.calls).toEqual(['start first', 'run first', 'start second', 'run second']);
+  f.lifetime.abort();
+});
