@@ -6,6 +6,9 @@ import os from 'node:os';
 import path from 'node:path';
 
 import { allowNetwork, allowSubprocess, allowWritesTo } from '../test-hermeticity.js';
+import { createProvider } from './factory.js';
+import './opencode2.js';
+import type { OpenCode2Options } from './opencode2.js';
 import { openCode2Lease } from './opencode2-lease.js';
 import { openCode2Runtime } from './opencode2-runtime.js';
 import { openCode2Plugins } from './opencode2-plugins.js';
@@ -33,7 +36,8 @@ it.skipIf(!enabled || isolated)(
     const mounts = ['plugins/workflow/hooks', 'plugins/comment-rule', 'integrations/opencode2/comment-rule'];
     const state = process.env.OC2_PROBE_STATE;
     const executable = process.env.OC2_PROBE_PLUGIN_EXECUTABLE;
-    if (managed && (!state || !executable)) throw new Error('Missing host state or plugin mount');
+    const builtIn = process.env.OC2_PROBE_BUILTIN;
+    if (managed && (!state || !executable || !builtIn)) throw new Error('Missing host state or plugin mount');
     const app = path.dirname(path.dirname(layout.providers));
     execFileSync(
       'bwrap',
@@ -75,6 +79,19 @@ it.skipIf(!enabled || isolated)(
         '--ro-bind',
         path.resolve(import.meta.dir, '..'),
         path.dirname(layout.providers),
+        '--ro-bind',
+        fs.realpathSync(path.resolve(import.meta.dir, '../../node_modules/zod')),
+        path.join(app, 'node_modules/zod'),
+        ...(managed && builtIn
+          ? [
+              '--ro-bind',
+              process.execPath,
+              '/usr/local/bin/bun',
+              '--ro-bind',
+              builtIn,
+              path.join(app, 'src/mcp-tools/index.ts'),
+            ]
+          : []),
         ...(managed && executable ? ['--ro-bind', process.execPath, executable] : []),
         ...(managed && state ? ['--ro-bind', managed, layout.managed, '--bind', state, layout.state] : []),
         ...mounts.flatMap((dir) => ['--ro-bind', path.join(bootstrap, dir), path.join(layout.bootstrap, dir)]),
@@ -611,6 +628,8 @@ it.skipIf(!isolated || !managed)(
     using fixture = loopbackModel([
       ['catalog_inspect', {}],
       ['catalog_ungranted', {}],
+      ['nanoclaw_inspect', {}],
+      ['nanoclaw_ungranted', {}],
     ]);
     for (const inject of [false, true]) {
       lower('other');
@@ -623,7 +642,12 @@ it.skipIf(!isolated || !managed)(
       // Exercise managed policy independently of both project discovery and the bootstrap tool grant.
       if (inject) {
         env.OPENCODE_CONFIG = project;
-        env.NANOCLAW_OPENCODE2_MCP_TOOLS = JSON.stringify({ catalog: ['inspect'], other: [], later: [] });
+        env.NANOCLAW_OPENCODE2_MCP_TOOLS = JSON.stringify({
+          catalog: ['inspect'],
+          nanoclaw: ['inspect'],
+          other: [],
+          later: [],
+        });
       }
       const lease = await openCode2Lease(
         { executable: cli, cwd, plugins, env, signal: AbortSignal.timeout(30000) },
@@ -647,28 +671,52 @@ it.skipIf(!isolated || !managed)(
           ).toBe(inject);
           for (let i = 0; i < 150; i++) {
             const { data } = await lease.client.mcp.list({ location: { directory: cwd } });
-            if (data.length === 1 && data[0].name === 'catalog' && data[0].status.status === 'connected') break;
+            if (
+              data.length === 2 &&
+              ['catalog', 'nanoclaw'].every((name) =>
+                data.some(
+                  (row: { name: string; status: { status: string } }) =>
+                    row.name === name && row.status.status === 'connected',
+                ),
+              )
+            )
+              break;
             if (i === 149) throw new Error('Managed MCP inventory did not converge: ' + JSON.stringify(data));
             await Bun.sleep(30);
           }
           fixture.results.length = 0;
           fs.writeFileSync('/tmp/calls', '');
-          await openCode2Runtime(lease).submit({
-            model: { id: 'gpt-fixture', providerID: 'subq', variant: 'medium' },
-            title: 'Managed tools',
-            text: 'check admission',
-            reservePrompt: async () => 'msg_' + randomUUID(),
-          });
-          expect(fixture.results).toHaveLength(2);
+          const options: OpenCode2Options = {
+            env: source,
+            model: 'subq/gpt-fixture',
+            effort: 'medium',
+            openCode2: {
+              lease: async (launch, directory) => {
+                expect(launch.plugins.plugins).toEqual(plugins.plugins);
+                expect(launch.env.OPENCODE_CONFIG).toBeUndefined();
+                expect(directory).toBe(cwd);
+                return lease;
+              },
+              reservePrompt: async () => 'msg_' + randomUUID(),
+            },
+          };
+          const query = createProvider('opencode2', options).query({ cwd, prompt: 'check admission' });
+          const events = [];
+          for await (const event of query.events) events.push(event);
+          expect(events).toMatchObject([{ type: 'init' }, { type: 'result', text: 'finished' }]);
+          expect(fixture.results).toHaveLength(4);
           expect(fixture.results[0]).toContain('managed inspect');
           expect(fixture.results[1]).toContain('catalog_ungranted');
           expect(fixture.results[1]).toContain('is not allowed by the OpenCode 2 guard');
-          expect(fs.readFileSync('/tmp/calls', 'utf8')).toBe('inspect\n');
+          expect(fixture.results[2]).toContain('builtin inspect');
+          expect(fixture.results[3]).toContain('nanoclaw_ungranted');
+          expect(fixture.results[3]).toContain('is not allowed by the OpenCode 2 guard');
+          expect(fs.readFileSync('/tmp/calls', 'utf8')).toBe('inspect\ninspect\n');
           expect(fs.existsSync('/tmp/competing-command')).toBe(false);
           const starts = fs.readFileSync('/tmp/starts', 'utf8').trim().split('\n');
           for (const line of starts) {
             const start = JSON.parse(line);
-            expect(start.label).toBe('managed');
+            expect(['managed', 'builtin']).toContain(start.label);
             expect(start.extra).toBeUndefined();
             expect(start.cwd).not.toBe(rogue);
           }

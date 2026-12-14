@@ -41,7 +41,8 @@ import { createSession } from '../../db/sessions.js';
 import { recordDeliveryAttempt } from '../../db/coordination.js';
 import { addDeniedModel } from '../../db/denied-models.js';
 import { dispatch } from '../dispatch.js';
-import { readContainerConfig } from '../../container-config.js';
+import { readContainerConfig, readContainerConfigForSpawn } from '../../container-config.js';
+import { resolveSpawnProvider } from '../../provider-fallback.js';
 import { readFleetMcpServers } from '../../fleet-mcp-servers.js';
 import { DEFAULT_FLEET_MCP_SERVERS } from '../../fleet-mcp-default-servers.js';
 import { CODEX_FAMILY_DEFAULTS } from '../../flag-parser.js';
@@ -1071,6 +1072,47 @@ describe('groups config update --provider (host-only)', () => {
   afterEach(async () => {
     await closeDb();
     if (fs.existsSync(TEST_DIR)) fs.rmSync(TEST_DIR, { recursive: true });
+  });
+
+  it('refuses an isolated provider read from the group file at spawn', async () => {
+    fs.writeFileSync(`${TEST_DIR}/groups/p/container.json`, JSON.stringify({ provider: 'opencode2' }));
+    await expect(
+      resolveSpawnProvider({
+        agentGroupId: 'ag-prov',
+        sessionProvider: null,
+        containerConfig: readContainerConfigForSpawn('p', false),
+      }),
+    ).rejects.toThrow(/opencode2.*isolated tests/);
+  });
+
+  it.each([
+    { 'provider-fallback': 'OpenCode2' },
+    { 'fallback-provider': 'opencode2' },
+    { providerFallback: { provider: 'OPENCODE2' } },
+  ])('refuses an isolated fallback before applying other CLI updates: %j', async (fallback) => {
+    const file = `${TEST_DIR}/groups/p/container.json`;
+    const before = fs.readFileSync(file, 'utf8');
+    const row = await getContainerConfig('ag-prov');
+    const result = await dispatch(
+      { id: 'r-fallback', command: 'groups-config-update', args: { id: 'ag-prov', provider: 'codex', ...fallback } },
+      { caller: 'host' },
+    );
+    expect(result).toMatchObject({ ok: false, error: { message: expect.stringMatching(/opencode2.*isolated tests/) } });
+    expect(fs.readFileSync(file, 'utf8')).toBe(before);
+    expect(await getContainerConfig('ag-prov')).toEqual(row);
+  });
+
+  it('refuses a host switch to opencode2 before writing either config store', async () => {
+    const file = `${TEST_DIR}/groups/p/container.json`;
+    const before = fs.readFileSync(file, 'utf8');
+    const row = await getContainerConfig('ag-prov');
+    const result = await dispatch(
+      { id: 'r-probe', command: 'groups-config-update', args: { id: 'ag-prov', provider: 'OpenCode2' } },
+      { caller: 'host' },
+    );
+    expect(result).toMatchObject({ ok: false, error: { message: expect.stringMatching(/opencode2.*isolated tests/) } });
+    expect(fs.readFileSync(file, 'utf8')).toBe(before);
+    expect(await getContainerConfig('ag-prov')).toEqual(row);
   });
 
   it('refuses a container caller outright, with no approval card, and lets the host switch', async () => {

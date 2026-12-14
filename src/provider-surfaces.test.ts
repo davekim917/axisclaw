@@ -166,7 +166,12 @@ async function providerContribution(
       agentGroupFolder: ag.folder,
       groupDir: path.join(GROUPS_DIR, ag.folder),
       selectedSkills: [],
-      hostEnv: { HOME: path.join(TEST_ROOT, 'home') },
+      hostEnv: {
+        HOME: path.join(TEST_ROOT, 'home'),
+        ...(provider === 'opencode2'
+          ? { NANOCLAW_OPENCODE2_MCP_GRANTS: JSON.stringify({ [ag.id]: { nanoclaw: [], servers: {} } }) }
+          : {}),
+      },
       workgroupId: 'wg-test',
       workgroupExcludePlugins: [],
       deniedModels: [],
@@ -1993,6 +1998,21 @@ describe('buildMounts agent surfaces', async () => {
     expect(mounts.filter((m) => m.containerPath === '/opencode-config')).toEqual([
       expect.objectContaining({ containerPath: '/opencode-config', readonly: true, hostProtectedReadonly: true }),
     ]);
+  });
+
+  it('accepts the real OpenCode 2 source mounts and stages the built-in alone for an empty external map', async () => {
+    const ag = group('ag-probe', 'sample-probe');
+    await createAgentGroup(ag);
+    withWorkgroup(ag);
+    await ensureContainerConfig(ag.id);
+    initGroupFilesystem({ ...ag, workgroup_id: ag.folder }, { provider: 'opencode2' });
+    fs.mkdirSync(path.join(os.homedir(), 'plugins', 'bootstrap'), { recursive: true });
+    const sess = session('s-probe', ag.id);
+    const contribution = await providerContribution('opencode2', ag, sess);
+    const mounts = await buildMounts(ag, sess, containerConfig(), 'opencode2', contribution, ag.folder);
+    const renderedEnv: Record<string, string> = {};
+    contribution.renderMcpServers!({}, {}, { mounts, excludePlugins: [], renderedEnv });
+    expect(JSON.parse(renderedEnv.NANOCLAW_OPENCODE2_MCP_TOOLS)).toEqual({ nanoclaw: [] });
   });
 
   it('rejects an allowlisted read-write mount of data/v2-sessions into /workspace/extra so opencode-config stays read-only', async () => {

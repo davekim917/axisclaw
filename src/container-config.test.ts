@@ -63,6 +63,28 @@ function writeGroupConfig(folder: string, content: object): void {
 }
 
 describe('workgroup and capability config', () => {
+  it('refuses an isolated fallback on creation or update without blocking repairs of an old file', async () => {
+    const folder = 'sample-fallback';
+    const providerFallback = { provider: 'OpenCode2' };
+    const config = readContainerConfig(folder);
+    expect(() => writeContainerConfig(folder, { ...config, providerFallback })).toThrow(/opencode2.*isolated tests/);
+    const file = path.join(GROUPS_DIR, folder, 'container.json');
+    expect(fs.existsSync(file)).toBe(false);
+    writeContainerConfig(folder, config);
+    const before = fs.readFileSync(file, 'utf8');
+    await expect(
+      updateContainerConfig(folder, (current) => {
+        current.providerFallback = providerFallback;
+      }),
+    ).rejects.toThrow(/opencode2.*isolated tests/);
+    expect(fs.readFileSync(file, 'utf8')).toBe(before);
+    writeGroupConfig(folder, { providerFallback });
+    await updateContainerConfig(folder, (current) => {
+      current.providerFallback = { provider: 'codex' };
+    });
+    expect(readContainerConfig(folder).providerFallback).toEqual({ provider: 'codex' });
+  });
+
   it('test_workgroup_id_round_trip', () => {
     // writeContainerConfig + readContainerConfig must preserve workgroup_id
     const folder = 'test-wg-roundtrip';

@@ -1354,6 +1354,14 @@ async function spawnContainer(
   admittedWorkgroupId: string,
   guard?: WakeGuard,
 ): Promise<void> {
+  const providerDecisionStartedAt = Date.now();
+  const providerDecision = await resolveSpawnProvider({
+    agentGroupId: agentGroup.id,
+    sessionProvider: session.agent_provider,
+    containerConfig,
+  });
+  logSpawnStage('provider-decision', providerDecisionStartedAt);
+
   const wikiActor = wikiEnrollment(agentGroup.id, containerConfig.wikiMaintenance === true);
   if (wikiActor) assertWikiActorConfig(containerConfig, wikiActor, admittedWorkgroupId);
   const routingWritesStartedAt = Date.now();
@@ -1446,17 +1454,8 @@ async function spawnContainer(
     );
   }
 
-  // Spawn-time provider fallback: a primary inside a recorded outage window runs the declared fallback instead.
-  // Applied after normal resolution because `session.agent_provider` outranks container.json, and mirrored onto
-  // the config and a synthetic session so every downstream consumer agrees on one provider.
   logSpawnStage('repository-fence', repositoryFenceStartedAt);
 
-  const providerDecisionStartedAt = Date.now();
-  const providerDecision = await resolveSpawnProvider({
-    agentGroupId: agentGroup.id,
-    sessionProvider: session.agent_provider,
-    containerConfig,
-  });
   if (providerDecision.fallbackApplied) {
     // Assign unconditionally: a fallback with no model wants its provider's default, never the primary's model/effort.
     applyProviderFallbackRuntime(containerConfig, providerDecision);
@@ -1473,8 +1472,6 @@ async function spawnContainer(
   const spawnSession = providerDecision.fallbackApplied
     ? { ...session, agent_provider: providerDecision.provider }
     : session;
-
-  logSpawnStage('provider-decision', providerDecisionStartedAt);
 
   const providerName = resolveProviderName(spawnSession.agent_provider, containerConfig.provider);
   const spawnLogContext = { sessionId: session.id, agentGroup: agentGroup.name };
@@ -5914,10 +5911,20 @@ export async function buildContainerArgs(
       const separator = assignment.indexOf('=');
       if (separator > 0) containerEnv[assignment.slice(0, separator)] = assignment.slice(separator + 1);
     }
+    const renderedEnv: Record<string, string> = {};
     providerContribution.renderMcpServers(
       validateMcpServers(mcpServers as Record<string, McpServerConfig>),
       containerEnv,
+      {
+        mounts,
+        excludePlugins: effectiveExcludePlugins(access.excludePlugins, containerConfig.excludePlugins),
+        renderedEnv,
+      },
     );
+    for (const [key, value] of Object.entries(renderedEnv)) {
+      if (Object.hasOwn(containerEnv, key)) throw new Error(`Duplicate provider MCP environment key: ${key}`);
+      args.push('-e', `${key}=${value}`);
+    }
   }
 
   // Skip tini's stdin-read wait (no stdin is piped) and run entrypoint.sh via bash so credential and provider

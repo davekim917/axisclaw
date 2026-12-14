@@ -1222,6 +1222,13 @@ describe('sweepProviderHeal — bounds, actions, and accountability', () => {
     });
   });
 
+  it('records no outage window for an isolated fallback', async () => {
+    mockReadContainerConfig.mockReturnValue({ provider: 'codex', providerFallback: { provider: 'opencode2' } });
+    const { outDb, mailbox } = makeSessionDbs();
+    await twoFailedTicks(mailbox, outDb);
+    expect(mockMarkProviderUnavailable).not.toHaveBeenCalled();
+  });
+
   it('respawns on the primary and records no health window without a declared fallback', async () => {
     const { outDb, mailbox } = makeSessionDbs();
     await twoFailedTicks(mailbox, outDb);

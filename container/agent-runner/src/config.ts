@@ -9,6 +9,7 @@ import fs from 'fs';
 
 import { deniedModelFor } from './denied-models.js';
 import { providerContract } from './providers/contract.js';
+import { eligibleFallback } from './providers/provider-selection.js';
 import { modelBelongsToProvider, sessionEffortsForProvider } from './providers/model-vocabulary.js';
 import type { McpServerConfig } from './providers/types.js';
 
@@ -78,7 +79,7 @@ export function parseRawConfig(raw: Record<string, unknown>): RunnerConfig {
   // The file's providerConfig/model/effort describe the PRIMARY provider. Under an override they are the wrong
   // provider's settings and strict schemas crash boot (codex `reasoning_effort` under claude), so use the
   // declared fallback's own model/effort and drop the primary's sticky config.
-  const declaredFallback = raw.providerFallback as RunnerConfig['providerFallback'];
+  const declaredFallback = eligibleFallback(raw.providerFallback as RunnerConfig['providerFallback']);
   // The provider-difference check covers hosts deployed before the explicit marker.
   const onFallback = envFallbackApplied || provider !== fileProvider;
   const activeFallback = onFallback && declaredFallback?.provider === provider ? declaredFallback : undefined;

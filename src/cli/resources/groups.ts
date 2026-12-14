@@ -58,6 +58,7 @@ import {
   resolveProviderName,
 } from '../../db/container-configs.js';
 import { PROVIDER_SPEED_TIERS } from '../../container-config.js';
+import { assertProductionProvider } from '../../providers/provider-selection.js';
 import { assertModelNotDenied } from '../../db/denied-models.js';
 import { auditTaskPins, formatStrandedPins, formatLateStrandedPins } from '../../modules/scheduling/pin-audit.js';
 import { assertValidGroupFolder, groupFolderExistsOnDisk } from '../../group-folder.js';
@@ -664,7 +665,17 @@ registerResource({
             | 'speed'
           >
         > = {};
-        if (args.provider !== undefined) updates.provider = args.provider as string;
+        if (args.provider !== undefined) {
+          assertProductionProvider(args.provider as string);
+          updates.provider = args.provider as string;
+        }
+        const fallback = args.provider_fallback ?? args.fallback_provider ?? args.providerFallback;
+        if (fallback !== undefined) {
+          assertProductionProvider(
+            typeof fallback === 'string' ? fallback : (fallback as { provider?: string }).provider,
+          );
+          throw new Error('groups config update does not set providerFallback. Configure it in container.json.');
+        }
         const timezone = parseTimezoneFlag(args.timezone);
         if (timezone !== undefined) updates.timezone = timezone;
         if (args.speed !== undefined) {

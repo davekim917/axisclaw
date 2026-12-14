@@ -12,6 +12,7 @@ import { resolveContainerResources } from '../../container-resources.js';
 import { withCentralSync } from '../../db/central-lease.js';
 import { markProviderUnavailable } from '../../db/provider-health.js';
 import { resolveSpawnProvider } from '../../provider-fallback.js';
+import { eligibleFallback } from '../../providers/provider-selection.js';
 import { OomKillObserver } from '../../resource-oom-observer.js';
 import { heartbeatPath } from '../../session-manager.js';
 import {
@@ -168,7 +169,7 @@ async function applyProviderHeal(
     primaryProvider = (await resolveSpawnProvider(resolveArgs)).primaryProvider;
     // No declared fallback means nowhere to route; respawn on the primary anyway
     // under the same cap rather than delaying the honest error.
-    if (containerConfig.providerFallback?.provider && failureReason) {
+    if (eligibleFallback(containerConfig.providerFallback)?.provider && failureReason) {
       await markProviderUnavailable(session.agent_group_id, primaryProvider, 'unavailable', {
         message: failureReason,
       });

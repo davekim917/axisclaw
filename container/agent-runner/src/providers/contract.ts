@@ -44,6 +44,13 @@ const PROVIDER_CONTRACTS: ReadonlyMap<string, ProviderRuntimeContract> = new Map
       skills: { nativePluginLoading: false, mirrorIsSoleDelivery: true },
       modelListing: { slugPattern: OPENCODE_MODEL_SLUG_RE },
     },
+    opencode2: {
+      channelDefaults: null,
+      turnSpeedTier: false,
+      codexHome: 'peer',
+      skills: { nativePluginLoading: false, mirrorIsSoleDelivery: true },
+      modelListing: null,
+    },
     agy: {
       channelDefaults: {
         modelEnv: 'NANOCLAW_AGY_MODEL_OVERRIDE',

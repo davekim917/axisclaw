@@ -86,7 +86,15 @@ export interface ProviderContainerContribution {
    * Called with the spawn's final MCP server map (the same one the runner receives) for a provider whose MCP config
    * the host writes, because a container-writable config would let a stdio entry run a command no tool guard sees.
    */
-  renderMcpServers?: (servers: Record<string, McpServerConfig>, containerEnv: Readonly<Record<string, string>>) => void;
+  renderMcpServers?: (
+    servers: Record<string, McpServerConfig>,
+    containerEnv: Readonly<Record<string, string>>,
+    spawn?: {
+      mounts: readonly VolumeMount[];
+      excludePlugins: readonly string[];
+      renderedEnv: Record<string, string>;
+    },
+  ) => void;
 }
 
 /**

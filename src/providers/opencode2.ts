@@ -1,6 +1,8 @@
 import { createHash } from 'node:crypto';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
+import { z } from 'zod';
 
 import { agentRunnerSourcePath } from '../agent-runner-source.js';
 import {
@@ -10,13 +12,13 @@ import {
   type McpServerConfig,
 } from '../container-config.js';
 import { RETIRED_MCP_SERVER_NAMES } from '../fleet-mcp-servers.js';
-import { replaceUntrustedFile } from '../fs-safety.js';
+import { assertRealDirectory, replaceUntrustedFile } from '../fs-safety.js';
 import { log } from '../log.js';
+import { builtInNanoclawMcpEnv } from '../nanoclaw-mcp-env.js';
+import { isExcludedPluginPath, splitExcludedPlugins } from '../plugin-exclusions.js';
 import { resolvePluginServer } from '../plugin-mcp.js';
 import { ensureOpenCodeDirectory, openCodeDirectories } from './opencode-staging.js';
-import type { VolumeMount } from './provider-container-registry.js';
-
-type Admission = Record<string, { server: McpServerConfig; tools: readonly string[] }>;
+import { registerProviderContainerConfig, type VolumeMount } from './provider-container-registry.js';
 
 function nativeServer(server: McpServerConfig) {
   const allowed =
@@ -58,11 +60,35 @@ function allowOnly(action: 'mcp.use' | 'plugin.use', resources: string[]) {
   ];
 }
 
-/** Input is the host's explicit admission list. A discovered server or tool does not grant itself access. */
-export function stageOpenCode2(sessionDir: string, admitted: Admission, commentRule: boolean) {
+function prepareOpenCode2(sessionDir: string) {
   const layout = JSON.parse(
     fs.readFileSync(path.join(agentRunnerSourcePath(), 'providers', 'opencode2-layout.json'), 'utf8'),
   ) as Record<string, string>;
+  const { state, replaceConfig } = openCodeDirectories(sessionDir, 'opencode2');
+  for (const name of ['data', 'state', 'cache', 'tmp']) {
+    const dir = ensureOpenCodeDirectory(path.join(state, name));
+    ensureOpenCodeDirectory(path.join(dir, 'opencode'));
+  }
+  const config = replaceConfig();
+  fs.mkdirSync(path.join(config, 'xdg', 'opencode'), { recursive: true });
+  const mounts: VolumeMount[] = [
+    { hostPath: state, containerPath: layout.state, readonly: false },
+    { hostPath: config, containerPath: layout.managed, readonly: true, hostProtectedReadonly: true },
+  ];
+  return { layout, config, mounts };
+}
+
+const exactTools = z
+  .array(z.string().regex(/^[a-zA-Z0-9_.-]+$/))
+  .refine((names) => new Set(names).size === names.length);
+
+function renderOpenCode2(
+  { layout, config }: ReturnType<typeof prepareOpenCode2>,
+  definitions: Record<string, McpServerConfig>,
+  commentRule: boolean,
+  policyGrants: z.infer<typeof groupPolicy>,
+  env: Readonly<Record<string, string>>,
+) {
   const plugins = [
     path.posix.join(layout.providers, layout.runner),
     ...(commentRule ? [path.posix.join(layout.bootstrap, layout.comment)] : []),
@@ -70,19 +96,33 @@ export function stageOpenCode2(sessionDir: string, admitted: Admission, commentR
   ];
   const tools: Record<string, readonly string[]> = {};
   const servers: Record<string, NonNullable<ReturnType<typeof nativeServer>>> = {};
-  for (const name of Object.keys(admitted)) {
+  const environment = builtInNanoclawMcpEnv(env);
+  delete environment.NANOCLAW_MCP_SERVERS;
+  delete environment.NANOCLAW_OPENCODE2_MCP_GRANTS;
+  if (/\{(?:file|env):/.test(JSON.stringify(environment))) throw new Error('Unsafe built-in MCP environment');
+  servers.nanoclaw = {
+    type: 'local',
+    command: ['/usr/local/bin/bun', '/app/src/mcp-tools/index.ts'],
+    cwd: '/app',
+    environment,
+    codemode: false,
+    timeout: { startup: 610000, catalog: 610000, execution: 610000 },
+  };
+  tools.nanoclaw = policyGrants.nanoclaw;
+  for (const [name, grant] of Object.entries(policyGrants.servers)) {
     try {
-      const grant = admitted[name];
       validateMcpServerName(name);
       if (RETIRED_MCP_SERVER_NAMES.has(name)) throw new Error('Retired MCP server');
-      if (!Array.isArray(grant.tools)) throw new Error('Expected an MCP tool list');
-      const names = [...grant.tools];
+      const entry = approval.safeParse(grant);
       if (
-        names.some((tool) => typeof tool !== 'string' || !/^[a-zA-Z0-9_.-]+$/.test(tool)) ||
-        new Set(names).size !== names.length
-      )
-        throw new Error('Expected distinct exact MCP tool names');
-      const server = nativeServer(grant.server);
+        !entry.success ||
+        !Object.hasOwn(definitions, name) ||
+        entry.data.sha256 !== openCode2ServerDigest(definitions[name])
+      ) {
+        log.warn('Skipping OpenCode 2 MCP server', { server: name, reason: 'Missing or mismatched server approval' });
+        continue;
+      }
+      const server = nativeServer(definitions[name]);
       if (!server) {
         log.warn('Skipping OpenCode 2 MCP server', {
           server: name,
@@ -93,7 +133,7 @@ export function stageOpenCode2(sessionDir: string, admitted: Admission, commentR
       // OpenCode expands these tokens before parsing the managed document.
       if (/\{(?:file|env):/.test(JSON.stringify(server)))
         throw new Error('OpenCode config substitutions are forbidden in managed admission');
-      tools[name] = names;
+      tools[name] = entry.data.tools;
       servers[name] = server;
     } catch {
       log.warn('Skipping OpenCode 2 MCP server', { server: name, reason: 'Invalid server definition or tool grant' });
@@ -108,24 +148,67 @@ export function stageOpenCode2(sessionDir: string, admitted: Admission, commentR
       share: 'disabled',
       update: 'disable',
     }) + '\n';
-  const { state, replaceConfig } = openCodeDirectories(sessionDir, 'opencode2');
-  for (const name of ['data', 'state', 'cache', 'tmp']) {
-    const dir = ensureOpenCodeDirectory(path.join(state, name));
-    ensureOpenCodeDirectory(path.join(dir, 'opencode'));
-  }
-  const config = replaceConfig();
-  fs.mkdirSync(path.join(config, 'xdg', 'opencode'), { recursive: true });
   replaceUntrustedFile(config, 'opencode.json', policy);
   const grants = JSON.stringify(tools);
-  const mounts: VolumeMount[] = [
-    { hostPath: state, containerPath: layout.state, readonly: false },
-    { hostPath: config, containerPath: layout.managed, readonly: true, hostProtectedReadonly: true },
-  ];
   return {
-    mounts,
-    env: {
-      NANOCLAW_OPENCODE2_MCP_TOOLS: grants,
-      NANOCLAW_OPENCODE2_POLICY_SHA256: createHash('sha256').update(policy).update(grants).digest('hex'),
-    },
+    NANOCLAW_OPENCODE2_MCP_TOOLS: grants,
+    NANOCLAW_OPENCODE2_POLICY_SHA256: createHash('sha256').update(policy).update(grants).digest('hex'),
   };
 }
+
+function openCode2ServerDigest(server: McpServerConfig) {
+  return createHash('sha256').update(JSON.stringify(server)).digest('hex');
+}
+
+const groupPolicy = z.strictObject({
+  nanoclaw: exactTools,
+  servers: z.record(z.string(), z.unknown()),
+});
+const approval = z.strictObject({ sha256: z.string().regex(/^[0-9a-f]{64}$/), tools: exactTools });
+
+function requireReadonly(mounts: readonly VolumeMount[], target: string, source: string) {
+  const matching = mounts.filter((mount) => {
+    const location = path.posix.resolve('/', mount.containerPath);
+    return location === target || location.startsWith(target + '/');
+  });
+  if (
+    matching.length !== 1 ||
+    !matching[0].readonly ||
+    matching[0].containerPath !== target ||
+    matching[0].hostPath !== source ||
+    fs.realpathSync(source) !== source
+  )
+    throw new Error('OpenCode 2 requires a trusted read-only mount at ' + target);
+  assertRealDirectory(source);
+}
+
+registerProviderContainerConfig('opencode2', (ctx) => {
+  const raw = ctx.hostEnv.NANOCLAW_OPENCODE2_MCP_GRANTS;
+  let groups: unknown;
+  try {
+    groups = raw ? JSON.parse(raw) : {};
+  } catch (error) {
+    throw new Error('Invalid OpenCode 2 MCP approval document', { cause: error });
+  }
+  if (!groups || typeof groups !== 'object' || Array.isArray(groups) || !Object.hasOwn(groups, ctx.agentGroupId))
+    throw new Error('Missing OpenCode 2 MCP approval for this group');
+  const policy = groupPolicy.safeParse((groups as Record<string, unknown>)[ctx.agentGroupId]);
+  if (!policy.success) throw new Error('Invalid OpenCode 2 MCP approval for this group');
+  const staged = prepareOpenCode2(ctx.sessionDir);
+  const { layout, mounts } = staged;
+  return {
+    mounts,
+    renderMcpServers(servers, env, spawn) {
+      if (!spawn) throw new Error('Missing OpenCode 2 spawn context');
+      const excluded = splitExcludedPlugins(spawn.excludePlugins);
+      if (isExcludedPluginPath('bootstrap/plugins/workflow', excluded))
+        throw new Error('OpenCode 2 requires the workflow guard');
+      requireReadonly(spawn.mounts, layout.managed, staged.config);
+      requireReadonly(spawn.mounts, '/app/src', agentRunnerSourcePath());
+      requireReadonly(spawn.mounts, layout.bootstrap, path.join(os.homedir(), 'plugins', 'bootstrap'));
+      requireReadonly(spawn.mounts, CONTAINER_PLUGINS_DIR, path.join(ctx.groupDir, 'plugins'));
+      const commentRule = !isExcludedPluginPath('bootstrap/plugins/comment-rule', excluded);
+      Object.assign(spawn.renderedEnv, renderOpenCode2(staged, servers, commentRule, policy.data, env));
+    },
+  };
+});

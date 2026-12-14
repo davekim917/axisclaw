@@ -116,6 +116,18 @@ async function runUntil(provider: AgentProvider, predicate: () => boolean): Prom
 }
 
 describe('a rate limit on every credential is the account quota wall', () => {
+  it('keeps the primary error in chat when an old config names an isolated fallback', async () => {
+    _setConfigForTest({ provider: 'claude', providerFallback: { provider: 'OpenCode2' } });
+    await runUntil(
+      new RingProvider(['rate_limit', 'rate_limit']),
+      () => outRows().some((row) => row.kind === 'chat') || unavailableReports().length > 0,
+    );
+    expect(unavailableReports()).toHaveLength(0);
+    const chat = outRows().filter((row) => row.kind === 'chat');
+    expect(chat).toHaveLength(1);
+    expect(JSON.parse(chat[0].content).text).toContain('Rate limit');
+  });
+
   it('reports quota with the earliest measured slot reset', async () => {
     await runUntil(new RingProvider(['rate_limit', 'rate_limit', 'rate_limit']), () => unavailableReports().length > 0);
 

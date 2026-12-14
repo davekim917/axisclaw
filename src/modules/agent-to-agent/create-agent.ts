@@ -23,9 +23,9 @@ import { requestApproval, type ApprovalHandler } from '../approvals/index.js';
 import { createDestination, getDestinationByName, normalizeName } from './db/agent-destinations.js';
 import { writeDestinations } from './write-destinations.js';
 import { isOwnerOnly } from '../../owner-only.js';
+import { TEST_ONLY_AGENT_PROVIDERS } from '../../providers/provider-selection.js';
 
-/** The runner's test-only providers; the container's MCP check is no trust boundary, so request and apply refuse them too. */
-export const TEST_ONLY_AGENT_PROVIDERS: ReadonlySet<string> = new Set(['mock']);
+export { TEST_ONLY_AGENT_PROVIDERS };
 
 /** Providers whose login sits in the container, which only the owner hands a new group, from the host. */
 const HOST_BOUND_AGENT_PROVIDERS: ReadonlySet<string> = new Set(['agy']);

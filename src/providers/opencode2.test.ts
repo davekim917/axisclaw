@@ -1,16 +1,16 @@
-import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
-import { CONTAINER_PLUGINS_DIR } from '../container-config.js';
+import { CONTAINER_PLUGINS_DIR, type McpServerConfig } from '../container-config.js';
 import { log } from '../log.js';
 import { pinMountSources } from '../mount-source-gate.js';
 import { sessionHostStateDirFor } from '../session-manager.js';
-import { allowSubprocess, enforceHermeticity } from '../test-hermeticity.js';
+import { enforceHermeticity } from '../test-hermeticity.js';
 import { stageOpenCodeXdg } from './opencode.js';
-import { stageOpenCode2 } from './opencode2.js';
+import './index.js';
+import { grant, testContribution, trustedMounts } from './__test-fixtures__/opencode2.js';
 
 enforceHermeticity();
 
@@ -19,8 +19,37 @@ let session: string;
 beforeEach(() => {
   root = fs.mkdtempSync(path.join(os.tmpdir(), 'stage-oc2-'));
   session = path.join(root, 'group', 'thread');
+  vi.spyOn(os, 'homedir').mockReturnValue(root);
+  fs.mkdirSync(path.join(root, 'plugins', 'bootstrap'), { recursive: true });
+  fs.mkdirSync(path.join(root, 'fixture', 'plugins'), { recursive: true });
 });
-afterEach(() => fs.rmSync(root, { recursive: true, force: true }));
+afterEach(() => {
+  vi.restoreAllMocks();
+  fs.rmSync(root, { recursive: true, force: true });
+});
+
+function stageOpenCode2(
+  sessionDir: string,
+  entries: Record<string, { server: McpServerConfig; tools: readonly string[] }>,
+  comment: boolean,
+) {
+  const groupDir = path.join(root, 'fixture');
+  const rows = Object.entries(entries);
+  const servers = Object.fromEntries(rows.map(([name, entry]) => [name, grant(entry.server, entry.tools)]));
+  const provider = testContribution(groupDir, sessionDir, { sample: { nanoclaw: [], servers } });
+  const mounts = provider.mounts!;
+  const env: Record<string, string> = {};
+  provider.renderMcpServers!(
+    Object.fromEntries(rows.map(([name, entry]) => [name, entry.server])),
+    {},
+    {
+      mounts: [...trustedMounts(groupDir), ...mounts],
+      excludePlugins: comment ? [] : ['bootstrap/plugins/comment-rule'],
+      renderedEnv: env,
+    },
+  );
+  return { mounts, env };
+}
 
 const pluginRoot = `${CONTAINER_PLUGINS_DIR}/sample`;
 const catalogCommand = `${CONTAINER_PLUGINS_DIR}/catalog/bun`;
@@ -75,7 +104,7 @@ describe('OpenCode 2 host admission', () => {
     ]);
     expect(config.policies).toEqual([
       { action: 'mcp.use', resource: '*', effect: 'deny' },
-      ...['catalog', 'local'].map((resource) => ({ action: 'mcp.use', resource, effect: 'allow' })),
+      ...['nanoclaw', 'catalog', 'local'].map((resource) => ({ action: 'mcp.use', resource, effect: 'allow' })),
       { action: 'plugin.use', resource: '*', effect: 'deny' },
       ...config.plugins.map((resource: string) => ({ action: 'plugin.use', resource, effect: 'allow' })),
     ]);
@@ -91,7 +120,11 @@ describe('OpenCode 2 host admission', () => {
       cwd: `${pluginRoot}/src`,
       command: [`${pluginRoot}/run`],
     });
-    expect(JSON.parse(env.NANOCLAW_OPENCODE2_MCP_TOOLS)).toEqual({ catalog: ['inspect'], local: ['read'] });
+    expect(JSON.parse(env.NANOCLAW_OPENCODE2_MCP_TOOLS)).toEqual({
+      nanoclaw: [],
+      catalog: ['inspect'],
+      local: ['read'],
+    });
     expect(Object.keys(env).every((k) => k.startsWith('NANOCLAW_OPENCODE2_'))).toBe(true);
   });
 
@@ -108,13 +141,15 @@ describe('OpenCode 2 host admission', () => {
     );
     const config = JSON.parse(fs.readFileSync(path.join(mounts[1].hostPath, 'opencode.json'), 'utf8'));
     expect(config.mcp.servers).toEqual({
+      nanoclaw: expect.objectContaining({ type: 'local' }),
       mail: { type: 'remote', url, headers, oauth: false, codemode: false },
     });
     expect(config.policies.filter((rule: { action: string }) => rule.action === 'mcp.use')).toEqual([
       { action: 'mcp.use', resource: '*', effect: 'deny' },
+      { action: 'mcp.use', resource: 'nanoclaw', effect: 'allow' },
       { action: 'mcp.use', resource: 'mail', effect: 'allow' },
     ]);
-    expect(JSON.parse(env.NANOCLAW_OPENCODE2_MCP_TOOLS)).toEqual({ mail: ['read'] });
+    expect(JSON.parse(env.NANOCLAW_OPENCODE2_MCP_TOOLS)).toEqual({ nanoclaw: [], mail: ['read'] });
   });
 
   it('skips unsupported servers individually and admits only commands under the plugin mount', () => {
@@ -150,15 +185,20 @@ describe('OpenCode 2 host admission', () => {
         true,
       );
       const config = JSON.parse(fs.readFileSync(path.join(mounts[1].hostPath, 'opencode.json'), 'utf8'));
-      expect(Object.keys(config.mcp.servers)).toEqual(['catalog', 'local']);
+      expect(Object.keys(config.mcp.servers)).toEqual(['nanoclaw', 'catalog', 'local']);
       expect(config.mcp.servers.catalog.command).toEqual([catalogCommand, '/tmp/catalog.mjs']);
       expect(config.mcp.servers.local.command).toEqual([pluginRoot + '/run']);
       expect(config.policies.filter((rule: { action: string }) => rule.action === 'mcp.use')).toEqual([
         { action: 'mcp.use', resource: '*', effect: 'deny' },
+        { action: 'mcp.use', resource: 'nanoclaw', effect: 'allow' },
         { action: 'mcp.use', resource: 'catalog', effect: 'allow' },
         { action: 'mcp.use', resource: 'local', effect: 'allow' },
       ]);
-      expect(JSON.parse(env.NANOCLAW_OPENCODE2_MCP_TOOLS)).toEqual({ catalog: ['inspect'], local: ['read'] });
+      expect(JSON.parse(env.NANOCLAW_OPENCODE2_MCP_TOOLS)).toEqual({
+        nanoclaw: [],
+        catalog: ['inspect'],
+        local: ['read'],
+      });
       for (const name of Object.keys(skipped)) {
         expect(warn).toHaveBeenCalledWith(expect.stringContaining('Skipping'), {
           server: name,
@@ -179,19 +219,19 @@ describe('OpenCode 2 host admission', () => {
     { command: '../run' },
     { command: 'run' },
     { command: './../other/run', pluginRoot },
-  ])('omits unsupported executable %j even when it is the only server', (server) => {
+  ])('omits unsupported executable %j even when it is the only external server', (server) => {
     const { mounts, env } = stageOpenCode2(session, { catalog: { server, tools: [] } }, true);
     const config = JSON.parse(fs.readFileSync(path.join(mounts[1].hostPath, 'opencode.json'), 'utf8'));
-    expect(config.mcp.servers).toEqual({});
-    expect(JSON.parse(env.NANOCLAW_OPENCODE2_MCP_TOOLS)).toEqual({});
+    expect(Object.keys(config.mcp.servers)).toEqual(['nanoclaw']);
+    expect(JSON.parse(env.NANOCLAW_OPENCODE2_MCP_TOOLS)).toEqual({ nanoclaw: [] });
   });
 
   it.each(['args', 'env'])('skips explicit null %s without dropping a valid sibling', (field) => {
     const server = { command: catalogCommand, [field]: null };
     const { mounts, env } = stageOpenCode2(session, { broken: { server, tools: [] }, ...admission }, true);
     const config = JSON.parse(fs.readFileSync(path.join(mounts[1].hostPath, 'opencode.json'), 'utf8'));
-    expect(Object.keys(config.mcp.servers)).toEqual(['catalog']);
-    expect(JSON.parse(env.NANOCLAW_OPENCODE2_MCP_TOOLS)).toEqual({ catalog: ['inspect'] });
+    expect(Object.keys(config.mcp.servers)).toEqual(['nanoclaw', 'catalog']);
+    expect(JSON.parse(env.NANOCLAW_OPENCODE2_MCP_TOOLS)).toEqual({ nanoclaw: [], catalog: ['inspect'] });
   });
 
   it('preserves the legacy policy if the writable OpenCode directory is a symlink', () => {
@@ -220,10 +260,11 @@ describe('OpenCode 2 host admission', () => {
     ];
     const { mounts, env } = stageOpenCode2(session, { ...Object.fromEntries(skipped), ...admission }, true);
     const config = JSON.parse(fs.readFileSync(path.join(mounts[1].hostPath, 'opencode.json'), 'utf8'));
-    expect(Object.keys(config.mcp.servers)).toEqual(['catalog']);
-    expect(JSON.parse(env.NANOCLAW_OPENCODE2_MCP_TOOLS)).toEqual({ catalog: ['inspect'] });
+    expect(Object.keys(config.mcp.servers)).toEqual(['nanoclaw', 'catalog']);
+    expect(JSON.parse(env.NANOCLAW_OPENCODE2_MCP_TOOLS)).toEqual({ nanoclaw: [], catalog: ['inspect'] });
     expect(config.policies.filter((rule: { action: string }) => rule.action === 'mcp.use')).toEqual([
       { action: 'mcp.use', resource: '*', effect: 'deny' },
+      { action: 'mcp.use', resource: 'nanoclaw', effect: 'allow' },
       { action: 'mcp.use', resource: 'catalog', effect: 'allow' },
     ]);
   });
@@ -272,28 +313,4 @@ describe('OpenCode 2 host admission', () => {
     ].map((hostPath) => ({ hostPath, containerPath: '/other', readonly: false }));
     expect(pinMountSources(attempts, [], 'peer', root)).toEqual([]);
   });
-
-  it.skipIf(!process.env.OC2_PROBE_CLI)(
-    'enforces the staged policy on the pinned binary at startup and reload',
-    () => {
-      const { mounts, env } = stage();
-      allowSubprocess(['bun']);
-      const run = spawnSync('bun', ['run', 'test', 'opencode2-probe'], {
-        cwd: 'container/agent-runner',
-        stdio: 'inherit',
-        timeout: 165000,
-        env: {
-          ...process.env,
-          ...env,
-          OC2_PROBE_PLUGIN_EXECUTABLE: catalogCommand,
-          OC2_PROBE_MANAGED: mounts[1].hostPath,
-          OC2_PROBE_STATE: mounts[0].hostPath,
-        },
-      });
-      if (run.error) throw run.error;
-      expect(run.status).toBe(0);
-      expect(fs.existsSync(path.join(mounts[0].hostPath, 'data', 'opencode', 'opencode.db'))).toBe(true);
-    },
-    175000,
-  );
 });

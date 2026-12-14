@@ -12,7 +12,7 @@ import { handleProviderRetryPrimary } from './retry-primary.js';
 import { handleProviderTurnCompleted } from './turn-completed.js';
 
 const PROVIDER_UNAVAILABLE_ACTION = unguarded(
-  'reports the calling session own provider outage; the handler only writes an availability window for that agent group and respawns that session',
+  'reports the calling session’s provider outage and respawns only that session, without a cooldown when replaying an adopted runner’s claim after an ineligible fallback',
 );
 registerDeliveryAction('provider_unavailable', handleProviderUnavailable, PROVIDER_UNAVAILABLE_ACTION);
 

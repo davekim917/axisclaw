@@ -4,6 +4,7 @@ import { describe, expect, it, beforeEach, afterEach, vi } from 'vitest';
 const killed: Array<{ sessionId: string; reason: string }> = [];
 vi.mock('../../container-runner.js', async (importOriginal) => ({
   ...(await importOriginal<typeof import('../../container-runner.js')>()),
+  isAdoptedContainer: vi.fn(() => false),
   killContainer: vi.fn((sessionId: string, reason: string) => {
     killed.push({ sessionId, reason });
   }),
@@ -29,6 +30,11 @@ vi.mock('../../config.js', async () => {
 const { TEST_DIR } = vi.hoisted(() => ({ TEST_DIR: uniqueTmpRoot('test-provider-fallback') }));
 
 import { closeDb, createAgentGroup, initMigratedTestDb } from '../../db/index.js';
+import { createSession } from '../../db/sessions.js';
+import { isAdoptedContainer, killContainer, wakeContainer } from '../../container-runner.js';
+import { outboundDbPath } from '../../mailbox/sqlite/paths.js';
+import { withMailboxSession } from '../../session-manager.js';
+import { openOutboundDbWritable } from '../mailbox/openers.js';
 import { getProviderHealth, isProviderUnavailable, markProviderUnavailable } from '../../db/provider-health.js';
 import type { Session } from '../../types.js';
 import { SYSTEM_ERROR_PARK_MAX_MS, handleProviderUnavailable, measuredResetAt } from './handler.js';
@@ -94,6 +100,62 @@ describe('provider_unavailable handler', () => {
     await handleProviderUnavailable({ provider: 'codex', message: QUOTA_MESSAGE }, session);
     expect(await isProviderUnavailable(GID, 'codex')).toBe(false);
     expect(killed).toHaveLength(0);
+  });
+
+  it('replays a stale ineligible fallback on the primary without a cooldown or a host post', async () => {
+    writeConfig({ provider: 'codex', providerFallback: { provider: 'OpenCode2' } });
+    const now = new Date().toISOString();
+    const active: Session = {
+      ...session,
+      messaging_group_id: null,
+      thread_id: null,
+      agent_provider: null,
+      status: 'active',
+      container_status: 'running',
+      last_active: now,
+      created_at: now,
+    };
+    await createSession(active);
+    await withMailboxSession(GID, active.id, (mailbox) =>
+      mailbox.insertMessage({
+        id: 'question',
+        kind: 'chat',
+        timestamp: now,
+        channelType: 'cli',
+        platformId: 'cli:sample',
+        threadId: 'term-sample',
+        content: '{"text":"hello"}',
+        processAfter: null,
+        recurrence: null,
+      }),
+    );
+    const out = openOutboundDbWritable(outboundDbPath(GID, active.id));
+    try {
+      out
+        .prepare("INSERT INTO processing_ack (message_id, status, status_changed) VALUES ('question', 'processing', ?)")
+        .run(now);
+    } finally {
+      out.close();
+    }
+    vi.mocked(isAdoptedContainer).mockReturnValueOnce(true);
+    await handleProviderUnavailable(
+      { provider: 'codex', fallbackProvider: 'opencode2', message: 'Quota exhausted' },
+      active,
+    );
+    expect(await getProviderHealth(GID, 'codex')).toBeUndefined();
+    expect(killed).toHaveLength(1);
+    const [id, , onExit, intent] = vi.mocked(killContainer).mock.calls.at(-1)!;
+    expect([id, intent]).toEqual([active.id, 'respawn_after_stop']);
+    await onExit!();
+    await withMailboxSession(GID, active.id, (mailbox) => {
+      expect(mailbox.listOutboundMessageIds()).toEqual([]);
+      expect(mailbox.getMessageForRetry('question', 'pending')).toBeDefined();
+    });
+    expect(wakeContainer).toHaveBeenCalledWith(
+      expect.objectContaining({ id: active.id }),
+      undefined,
+      expect.anything(),
+    );
   });
 
   it('does not respawn when the fallback is exhausted too — no bounce loop', async () => {

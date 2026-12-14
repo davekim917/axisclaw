@@ -8,12 +8,19 @@ import { readContainerConfig } from '../../container-config.js';
 import { getAgentGroup } from '../../db/agent-groups.js';
 import { isProviderUnavailable, markProviderUnavailable, parseProviderResetAt } from '../../db/provider-health.js';
 import { getSession } from '../../db/sessions.js';
-import { containerIdentityFor, containerStartedAtMs, killContainer } from '../../container-runner.js';
+import {
+  containerIdentityFor,
+  containerStartedAtMs,
+  isAdoptedContainer,
+  killContainer,
+} from '../../container-runner.js';
 import { requestWake } from '../../request-wake.js';
 import { log } from '../../log.js';
 import { resolveSpawnProvider } from '../../provider-fallback.js';
+import { eligibleFallback } from '../../providers/provider-selection.js';
 import { withExistingMailboxSession } from '../../session-manager.js';
 import type { Session } from '../../types.js';
+import { withExistingNanoclawOutbound } from '../mailbox/index.js';
 import { PROVIDER_UNAVAILABLE_KILL } from '../sweep-continuation/kill-state.js';
 import { followUpKill } from '../sweep-continuation/reap-respawn.js';
 
@@ -51,9 +58,20 @@ export async function handleProviderUnavailable(content: Record<string, unknown>
   // No declared fallback: nowhere to route, and a window would only delay the
   // honest error.
   const containerConfig = readContainerConfig(agentGroup.folder);
-  const fallbackProvider = containerConfig.providerFallback?.provider;
+  const fallbackProvider = eligibleFallback(containerConfig.providerFallback)?.provider;
   if (!fallbackProvider) {
-    log.warn('provider_unavailable: no providerFallback declared — leaving the outage visible', {
+    const target = str(content.fallbackProvider) ?? containerConfig.providerFallback?.provider;
+    if (target && !eligibleFallback({ provider: target })) {
+      // Older runners suppressed the error and left the batch claimed for a replacement runner.
+      const claimed = await withExistingNanoclawOutbound(
+        session.agent_group_id,
+        session.id,
+        (outbound) => outbound.getProcessingClaimRows().length > 0,
+      );
+      if (claimed && isAdoptedContainer(session.id)) replayClaimedTurn(session, 'primary');
+      return;
+    }
+    log.warn('provider_unavailable: no eligible fallback — leaving the outage visible', {
       sessionId: session.id,
       agentGroup: agentGroup.name,
       provider: reportedProvider,
@@ -101,16 +119,18 @@ export async function handleProviderUnavailable(content: Record<string, unknown>
     return;
   }
 
-  // Just this session: one exhausted account must not bounce every live
-  // container in the group. The requeued message is answered on the fallback.
+  replayClaimedTurn(session, 'fallback');
+}
+
+function replayClaimedTurn(session: Session, target: 'primary' | 'fallback'): void {
   const startedAtMs = containerStartedAtMs(containerIdentityFor(session.id)?.containerName ?? null);
   killContainer(
     session.id,
-    PROVIDER_UNAVAILABLE_KILL,
+    target === 'fallback' ? PROVIDER_UNAVAILABLE_KILL : 'ineligible fallback — replaying on primary',
     async () => {
       // Before the wake: once the replacement is spawning it owns the session
       // and the follow-up row would be refused.
-      await followUpStrandedTurn(session, startedAtMs);
+      if (target === 'fallback') await followUpStrandedTurn(session, startedAtMs);
       const fresh = await getSession(session.id);
       if (fresh) void requestWake(fresh, 'container-restart');
     },

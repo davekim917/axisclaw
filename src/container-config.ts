@@ -23,6 +23,7 @@ import {
 import { withFileLock } from './file-lock.js';
 import { log } from './log.js';
 import { validateExcludePlugins } from './plugin-exclusions.js';
+import { assertProductionProvider } from './providers/provider-selection.js';
 import { TOKEN_SHAPE_PATTERNS } from './secret-scrubber.js';
 import { isIanaTimezone } from './timezone.js';
 import type { AgentGroup, ContainerConfigRow } from './types.js';
@@ -937,6 +938,7 @@ export function effectiveOutcomeReporting(config: Pick<ContainerConfig, 'outcome
  * spawn until a person repairs it.
  */
 export function writeContainerConfig(folder: string, config: ContainerConfig): void {
+  assertProductionProvider(config.providerFallback?.provider);
   validateMcpServers(config.mcpServers ?? {});
   validateContainerResources(config.resources);
   validateGitIdentity(config.gitIdentity);
@@ -1008,6 +1010,7 @@ function stageAndRenameFreshConfig(stageDir: string, targetPath: string, payload
  * mount (`EXDEV` on both); existing live configs continue using `writeContainerConfig`'s in-place write invariant.
  */
 function writeFreshContainerConfigAtomic(folder: string, config: ContainerConfig): void {
+  assertProductionProvider(config.providerFallback?.provider);
   validateMcpServers(config.mcpServers ?? {});
   validateContainerResources(config.resources);
   validateGitIdentity(config.gitIdentity);
@@ -1043,6 +1046,7 @@ function changedKeys(before: Map<ConfigKey, string | undefined>, after: Containe
  * projection back would rewrite every operator choice it does not model.
  */
 function writeChangedKeys(folder: string, config: ContainerConfig, changed: ConfigKey[]): void {
+  if (changed.includes('providerFallback')) assertProductionProvider(config.providerFallback?.provider);
   const p = configPath(folder);
   validateMcpServers(config.mcpServers ?? {});
   validateContainerResources(config.resources);
