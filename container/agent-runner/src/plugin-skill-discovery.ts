@@ -15,6 +15,7 @@ import fs from 'fs';
 import path from 'path';
 
 import { isExcludedPluginPath, splitExcludedPlugins, type ExcludedPlugins } from './plugin-exclusions.js';
+import { parseYaml } from './skill-frontmatter-yaml.js';
 
 export interface DiscoveredSkill {
   /** Skill name (used as `~/.codex/skills/<name>/` link basename) */
@@ -198,7 +199,32 @@ function isUserInvocable(skillDir: string): boolean {
   return fm['user-invocable'] !== 'false';
 }
 
+function readSkillMeta(skillDir: string): Record<string, unknown> | null {
+  let content: string;
+  try {
+    content = fs.readFileSync(path.join(skillDir, 'SKILL.md'), 'utf-8');
+  } catch {
+    return null;
+  }
+  const block = /^---\r?\n([\s\S]*?)\r?\n---(?:\r?\n|$)/.exec(content)?.[1];
+  if (block === undefined) return null;
+  let data: unknown;
+  try {
+    data = parseYaml(block);
+  } catch {
+    return null;
+  }
+  if (data === null || typeof data !== 'object' || Array.isArray(data)) return null;
+  return data as Record<string, unknown>;
+}
+
+function isModelInvocationDisabled(skillDir: string): boolean {
+  return readSkillMeta(skillDir)?.['disable-model-invocation'] === true;
+}
+
 function readPluginName(skillDir: string): string | null {
+  const meta = readSkillMeta(skillDir);
+  if (meta !== null) return typeof meta.name === 'string' && meta.name !== '' ? meta.name : null;
   const fm = readFrontmatter(path.join(skillDir, 'SKILL.md'));
   return fm.name || null;
 }
@@ -229,6 +255,7 @@ function discoverInPlugin(
     if (excludedCandidate(skillDir)) return;
     // A sole-delivery mirror surfaces helper skills as commands too; visible skills reference them, so the cosmetic cost is accepted.
     if (!isUserInvocable(skillDir) && !delivery.mirrorIsSoleDelivery) return;
+    if (delivery.ignoresModelInvocationFlag && isModelInvocationDisabled(skillDir)) return;
     const fmName = readPluginName(skillDir);
     const name = fmName ?? path.basename(skillDir);
     if (skills.has(name)) return; // first match wins (preference order)
@@ -320,6 +347,8 @@ interface SkillDelivery {
   nativePluginLoading: boolean;
   /** The mirror is the runtime's only skill delivery, so it also carries `user-invocable:false` helper skills. */
   mirrorIsSoleDelivery: boolean;
+  /** The runtime starts a skill on its own even when it sets `disable-model-invocation: true`, so the mirror leaves those invoke-only skills out. */
+  ignoresModelInvocationFlag: boolean;
 }
 
 export interface DiscoverOptions {

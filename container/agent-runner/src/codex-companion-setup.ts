@@ -1081,7 +1081,7 @@ export function syncAgentSkillsMirror(runtime?: AgentRuntime): void {
           runtime,
           delivery:
             runtime === undefined
-              ? { nativePluginLoading: false, mirrorIsSoleDelivery: false }
+              ? { nativePluginLoading: false, mirrorIsSoleDelivery: false, ignoresModelInvocationFlag: false }
               : providerContract(runtime).skills,
           excludePlugins: loadExcludedPlugins(),
         });

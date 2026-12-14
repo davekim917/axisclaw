@@ -11,11 +11,11 @@ import path from 'path';
 
 import { discoverPortableSkills, syncSkillSymlinks } from './plugin-skill-discovery.js';
 
-const NO_DELIVERY = { nativePluginLoading: false, mirrorIsSoleDelivery: false };
-const CODEX_DELIVERY = { nativePluginLoading: true, mirrorIsSoleDelivery: false };
-const OPENCODE_DELIVERY = { nativePluginLoading: false, mirrorIsSoleDelivery: true };
+const NO_DELIVERY = { nativePluginLoading: false, mirrorIsSoleDelivery: false, ignoresModelInvocationFlag: false };
+const CODEX_DELIVERY = { nativePluginLoading: true, mirrorIsSoleDelivery: false, ignoresModelInvocationFlag: false };
+const OPENCODE_DELIVERY = { nativePluginLoading: false, mirrorIsSoleDelivery: true, ignoresModelInvocationFlag: true };
 const DELIVERY_BY_RUNTIME = {
-  claude: { nativePluginLoading: false, mirrorIsSoleDelivery: false },
+  claude: { nativePluginLoading: false, mirrorIsSoleDelivery: false, ignoresModelInvocationFlag: false },
   codex: CODEX_DELIVERY,
   opencode: OPENCODE_DELIVERY,
 };
@@ -178,6 +178,76 @@ describe('discoverPortableSkills', () => {
     expect(
       discoverPortableSkills(tmpDir, { runtime: 'codex', delivery: CODEX_DELIVERY }).map((s) => s.name),
     ).not.toContain('orchestrate');
+  });
+
+  it('opencode hides invoke-only skills in every layout; normal skills and helpers stay', () => {
+    writeSkill(path.join(tmpDir, 'bootstrap', 'plugins', 'reframe', 'skills', 'sharpen'), {
+      name: 'sharpen',
+      'disable-model-invocation': 'true',
+    });
+    writeSkill(path.join(tmpDir, 'bootstrap', 'plugins', 'reframe', 'skills', 'nested-normal'), {
+      name: 'nested-normal',
+    });
+    writeSkill(path.join(tmpDir, 'reframe', 'skills', 'reframe'), {
+      name: 'reframe',
+      'disable-model-invocation': 'true',
+    });
+    writeSkill(path.join(tmpDir, 'reframe', 'skills', 'top-normal'), { name: 'top-normal' });
+    writeSkill(path.join(tmpDir, 'reframe', 'skills', 'helper'), { name: 'helper', 'user-invocable': 'false' });
+    const names = (rt: 'claude' | 'opencode') =>
+      discoverPortableSkills(tmpDir, { runtime: rt, delivery: DELIVERY_BY_RUNTIME[rt] }).map((s) => s.name);
+    const opencode = names('opencode');
+    expect(opencode).not.toContain('sharpen');
+    expect(opencode).not.toContain('reframe');
+    expect(opencode).toEqual(expect.arrayContaining(['nested-normal', 'top-normal', 'helper']));
+    expect(names('claude')).toEqual(expect.arrayContaining(['sharpen', 'reframe', 'nested-normal', 'top-normal']));
+  });
+
+  it('opencode hides only a parsed boolean true: comments, continuation lines and malformed YAML', () => {
+    const dir = path.join(tmpDir, 'plug', 'skills');
+    const raw = (name: string, fm: string) => {
+      fs.mkdirSync(path.join(dir, name), { recursive: true });
+      fs.writeFileSync(path.join(dir, name, 'SKILL.md'), `---\nname: ${name}\n${fm}---\nbody\n`);
+    };
+    raw('commented', 'disable-model-invocation: true # manual only\n');
+    raw('continued', 'disable-model-invocation:\n  true\n');
+    raw('quoted', 'disable-model-invocation: "true"\n');
+    raw('true-later', 'disable-model-invocation: true\n  later\n');
+    raw('bad-flow', 'description: [\ndisable-model-invocation: true\n');
+    raw('dup-last-true', 'disable-model-invocation: false\ndisable-model-invocation: true\n');
+    raw('dup-last-false', 'disable-model-invocation: true\ndisable-model-invocation: false\n');
+    raw('merged', 'base: &b\n  disable-model-invocation: true\n<<: *b\n');
+    fs.mkdirSync(path.join(dir, 'no-fence'), { recursive: true });
+    fs.writeFileSync(
+      path.join(dir, 'no-fence', 'SKILL.md'),
+      '---\nname: no-fence\ndisable-model-invocation: true\nno closing fence\n',
+    );
+    let names: string[] = [];
+    expect(() => {
+      names = discoverPortableSkills(tmpDir, { runtime: 'opencode', delivery: OPENCODE_DELIVERY }).map((s) => s.name);
+    }).not.toThrow();
+    expect(names).not.toContain('commented');
+    expect(names).not.toContain('continued');
+    expect(names).not.toContain('dup-last-true');
+    expect(names).not.toContain('merged');
+    expect(names).toEqual(expect.arrayContaining(['quoted', 'true-later', 'bad-flow', 'no-fence', 'dup-last-false']));
+  });
+
+  it('takes a quoted name from the parsed frontmatter, and falls back to the line reader when YAML is malformed', () => {
+    const dir = path.join(tmpDir, 'tutor', 'skills');
+    fs.mkdirSync(path.join(dir, 'tutor-dir'), { recursive: true });
+    fs.writeFileSync(
+      path.join(dir, 'tutor-dir', 'SKILL.md'),
+      '---\nname: "socratic-tutor"\ndescription: "Teach by questions"\n---\nbody\n',
+    );
+    fs.mkdirSync(path.join(dir, 'broken-dir'), { recursive: true });
+    fs.writeFileSync(path.join(dir, 'broken-dir', 'SKILL.md'), '---\nname: broken-name\ndescription: [\n---\nbody\n');
+    const names = discoverPortableSkills(tmpDir, { runtime: 'claude', delivery: DELIVERY_BY_RUNTIME.claude }).map(
+      (s) => s.name,
+    );
+    expect(names).toContain('socratic-tutor');
+    expect(names).not.toContain('"socratic-tutor"');
+    expect(names).toContain('broken-name');
   });
 
   it('opencode provisions user-invocable:false helpers (no plugin loader); claude/codex exclude them', () => {

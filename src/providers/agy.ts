@@ -182,7 +182,7 @@ function renderAgySkills(
   );
   const discovered = discoverPortableSkills(pluginsRoot, {
     runtime: 'agy',
-    delivery: { nativePluginLoading: false, mirrorIsSoleDelivery: true },
+    delivery: { nativePluginLoading: false, mirrorIsSoleDelivery: true, ignoresModelInvocationFlag: false },
     denyPlugins: new Set([...DEFAULT_DENY_PLUGINS, ...outOfScope]),
     excludePlugins: splitExcludedPlugins(
       effectiveExcludePlugins(workgroupExcludePlugins, readContainerConfig(groupFolder).excludePlugins),

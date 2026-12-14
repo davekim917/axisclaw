@@ -277,6 +277,24 @@ describe('agy skills', () => {
   });
 });
 
+describe('agy skills: quoted frontmatter names', () => {
+  it('renders a skill whose frontmatter quotes its name under the decoded name', async () => {
+    const dir = path.join(PLUGINS_HOME, 'plugins', 'tutor', 'skills', 'socratic-tutor');
+    fs.mkdirSync(dir, { recursive: true });
+    fs.writeFileSync(
+      path.join(dir, 'SKILL.md'),
+      '---\nname: "socratic-tutor"\ndescription: "Teach by questions"\n---\nbody\n',
+    );
+    const sessionDir = newSession();
+    const skillsDir = path.join(sessionDir, '.host', 'agy-config', 'render', 'skills');
+
+    await getProviderContainerConfig('agy')!(ctx(sessionDir, [], []));
+
+    expect(fs.readdirSync(skillsDir)).toContain('socratic-tutor');
+    expect(fs.readdirSync(skillsDir)).not.toContain('"socratic-tutor"');
+  });
+});
+
 describe('agy mcp_config.json', () => {
   it('renders the built-in server with its explicit env, plus every configured server in the shapes agy reads', () => {
     const rendered = JSON.parse(

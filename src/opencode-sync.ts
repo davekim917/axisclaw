@@ -198,7 +198,7 @@ function openCodeMirrorDenyPlugins(): Set<string> {
 export function openCodeMirrorSkills(pluginsRoot: string): DiscoveredSkill[] {
   return discoverPortableSkills(pluginsRoot, {
     runtime: 'opencode',
-    delivery: { nativePluginLoading: false, mirrorIsSoleDelivery: true },
+    delivery: { nativePluginLoading: false, mirrorIsSoleDelivery: true, ignoresModelInvocationFlag: true },
     denyPlugins: openCodeMirrorDenyPlugins(),
   });
 }

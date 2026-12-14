@@ -6,7 +6,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { discoverPortableSkills, resolvePluginRoots, syncSkillSymlinks } from './plugin-skill-discovery.js';
 
-const OPENCODE_DELIVERY = { nativePluginLoading: false, mirrorIsSoleDelivery: true };
+const OPENCODE_DELIVERY = { nativePluginLoading: false, mirrorIsSoleDelivery: true, ignoresModelInvocationFlag: true };
 import { copyOpenCodeSkills, mirrorSourceRootsByName } from './providers/opencode.js';
 
 /**

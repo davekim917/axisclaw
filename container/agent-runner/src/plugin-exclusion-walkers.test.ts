@@ -25,7 +25,7 @@ import { planCodexPluginRegistration } from './codex-companion-setup.js';
 import { isExcludedPluginPath, splitExcludedPlugins } from './plugin-exclusions.js';
 import { discoverPortableSkills } from './plugin-skill-discovery.js';
 
-const OPENCODE_DELIVERY = { nativePluginLoading: false, mirrorIsSoleDelivery: true };
+const OPENCODE_DELIVERY = { nativePluginLoading: false, mirrorIsSoleDelivery: true, ignoresModelInvocationFlag: true };
 import { discoverPlugins } from './providers/claude.js';
 
 const EXCLUDED_PAIR = ['mono/plugins/alpha', 'mono/plugins/alpha-agents'];
