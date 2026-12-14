@@ -726,9 +726,8 @@ epoch_or_zero() {
 # each re-verified the same facts, posted the same message, and dispositioned
 # nothing. That is the bug; the token cost was the symptom.
 #
-# `acked` and `escalated` silence ONE trigger for ONE exact fingerprint (the
-# condition's own reason string, which is what the wake payload carries), and
-# only until ACK_MAX_SILENCE_SECONDS: a changed reason is a different condition
+# `acked` and `escalated` silence one trigger for the exact data.fingerprint
+# until ACK_MAX_SILENCE_SECONDS. A changed reason is a different condition
 # and alarms on the normal rules, and an acked incident can never go dark for
 # longer than the TTL. `resolved` never silences — it asserts the condition is
 # gone, so if the gate still sees it the claim was wrong and must alarm.
@@ -1496,8 +1495,7 @@ if [ "$COMMAND" = "progress" ]; then
 fi
 
 # Terminal disposition for an alarm wake. Exactly one of resolved / acked /
-# escalated, scoped to the fingerprint the wake carried (its `reason`, or the
-# most specific identifier in the payload when the trigger has no reason text).
+# escalated, scoped to the fingerprint the wake carried.
 if [ "$COMMAND" = "ack" ]; then
   TRIGGER="${2:-}"
   FINGERPRINT="${3:-}"
@@ -2644,22 +2642,13 @@ if [ -n "$PREFLIGHT_CMD" ]; then
     :
   else
     PREFLIGHT_RC=$?
-    # Last non-empty line, trimmed — the command's own summary of what is wrong.
-    PREFLIGHT_REASON="$(grep -v '^[[:space:]]*$' "$PREFLIGHT_OUT" 2>/dev/null | tail -1 | cut -c1-300)"
-    [ -n "$PREFLIGHT_REASON" ] || PREFLIGHT_REASON="preflight command exited $PREFLIGHT_RC with no output"
-    [ "$PREFLIGHT_RC" -eq 124 ] && PREFLIGHT_REASON="preflight timed out after ${PREFLIGHT_TIMEOUT}s: $PREFLIGHT_REASON"
-    # INVARIANT 2: latch on the fingerprint, not the reason. Identical to the
-    # reason for this trigger today (see the ACK_MAX_SILENCE_PREFLIGHT_SECONDS
-    # note on why it is not SHA-scoped), but the comparison follows the
-    # fingerprint if that ever changes rather than silently keying on text.
-    PREFLIGHT_FINGERPRINT="$PREFLIGHT_REASON"
+    . "$(dirname -- "${BASH_SOURCE[0]}")/smoke-preflight-failure.sh" || exit 3
+    preflight_failure "$PREFLIGHT_OUT" "$PREFLIGHT_RC" "$PREFLIGHT_TIMEOUT" || exit 3
     LAST_PREFLIGHT_FINGERPRINT="$(jq -r '.preflightFingerprint // empty' <<<"$STATE")"
     SINCE_WAKE="$(( NOW_EPOCH - $(epoch_or_zero "$(jq -r '.preflightWakeAt // empty' <<<"$STATE")") ))"
     # A live ack for this exact incident outranks the re-arm rules. Same silent
     # shape as the throttled branch below, including not persisting the reason:
     # the latch must keep comparing against the last one we ALARMED on.
-    # INVARIANT 2 — the fingerprint, not the reason, even where the two are
-    # currently equal, so this call follows if the fingerprint ever changes.
     if ack_silences preflight_failed "$PREFLIGHT_FINGERPRINT"; then
       emit_no_wake "preflight_failed"
       exit 0

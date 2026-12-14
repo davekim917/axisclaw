@@ -594,6 +594,43 @@ pf_poll 'echo "6 of 8 QA seats could not be verified"; exit 1' | jq -e '
   .wakeAgent == true and .data.reason == "6 of 8 QA seats could not be verified"
 ' >/dev/null
 
+prefix="$(printf '%0299d' 0)—"
+for seat in alpha beta; do
+  pf_age
+  reason="$prefix seat $seat"
+  digest="$(printf '%s' "$reason" | sha256sum)"
+  wake="$(pf_poll "echo '$reason'; echo ' '; exit 1")"
+  jq -e --arg display "$prefix" --arg fp "${digest%% *}" '
+    .wakeAgent == true and .data.reason == $display and .data.fingerprint == $fp
+  ' <<<"$wake" >/dev/null
+  pf_age
+  pf_poll "echo '$reason'; exit 1" | jq -e '.wakeAgent == false and .data.trigger == "preflight_failed"' >/dev/null
+  jq -e --arg display "$prefix" --arg fp "${digest%% *}" '
+    .preflightReason == $display and .preflightFingerprint == $fp
+  ' "$PF_STATE" >/dev/null
+done
+
+clock_reason="$prefix café 東京 12m old checked at 2026-03-01T09:12:13.481Z missing snapshot 2026-03-01T09:12:13Z"
+later_prefix="$prefix café 東京 13m old checked at 2026-03-01T09:13:13.000Z missing snapshot"
+clock_later="$later_prefix 2026-03-01T09:12:13Z"
+pf_age
+wake="$(pf_poll "echo '$clock_reason'; exit 1")"
+fp="$(jq -er --arg display "$prefix" 'select(.wakeAgent and .data.reason == $display) | .data.fingerprint' <<<"$wake")"
+pf_age
+pf_poll "echo '$clock_later'; exit 1" | jq -e '.wakeAgent == false and .data.trigger == "preflight_failed"' >/dev/null
+SMOKE_GATE_PREFLIGHT_ALERT_SECONDS=0 pf_poll "echo '$clock_later'; exit 1" |
+  jq -e --arg fp "$fp" '.wakeAgent and .data.fingerprint == $fp' >/dev/null
+bash "$GATE" ack preflight_failed "$fp" acked | jq -e --arg fp "$fp" '.ok and .fingerprint == $fp' >/dev/null
+for reason in "$clock_reason" "$clock_later"; do
+  SMOKE_GATE_PREFLIGHT_ALERT_SECONDS=0 pf_poll "echo '$reason'; exit 1" |
+    jq -e '.wakeAgent == false and .data.trigger == "preflight_failed"' >/dev/null
+  jq -e --arg fp "$fp" '.preflightFingerprint == $fp and .dispositions.preflight_failed.fingerprint == $fp' "$PF_STATE" >/dev/null
+done
+next_snapshot="$later_prefix 2026-03-01T10:12:13Z"
+SMOKE_GATE_PREFLIGHT_ALERT_SECONDS=0 pf_poll "echo '$next_snapshot'; exit 1" |
+  jq -e --arg fp "$fp" --arg display "$prefix" '.wakeAgent and .data.reason == $display and .data.fingerprint != $fp' >/dev/null
+jq -e '.dispositions.preflight_failed == null' "$PF_STATE" >/dev/null
+
 # Silent failure still yields a usable reason rather than an empty Slack line.
 pf_age
 pf_poll 'exit 3' | jq -e '
@@ -1653,10 +1690,9 @@ pf_poll 'echo "3 of 8 QA seats could not be verified"; exit 1' | jq -e '
   .wakeAgent == true and .data.trigger == "preflight_failed"
 ' >/dev/null
 # ...and again, un-acked, to prove the throttle is genuinely disarmed.
-pf_poll 'echo "3 of 8 QA seats could not be verified"; exit 1' | jq -e '
-  .wakeAgent == true
-' >/dev/null
-bash "$GATE" ack preflight_failed "3 of 8 QA seats could not be verified" acked "seat seeding is a human step" >/dev/null
+pf_wake="$(pf_poll 'echo "3 of 8 QA seats could not be verified"; exit 1')"
+jq -e '.wakeAgent == true' <<<"$pf_wake" >/dev/null
+bash "$GATE" ack preflight_failed "$(jq -er '.data.fingerprint' <<<"$pf_wake")" acked "seat seeding is a human step" >/dev/null
 pf_poll 'echo "3 of 8 QA seats could not be verified"; exit 1' | jq -e '
   .wakeAgent == false and .data.trigger == "preflight_failed"
 ' >/dev/null
@@ -1668,7 +1704,7 @@ pf_poll 'echo "8 of 8 QA seats could not be verified"; exit 1' | jq -e '
 jq -e '.dispositions.preflight_failed == null' "$PF_STATE" >/dev/null
 
 # --- 42. An ack expires. No incident goes dark forever. --------------------
-bash "$GATE" ack preflight_failed "8 of 8 QA seats could not be verified" acked >/dev/null
+bash "$GATE" ack preflight_failed "$(jq -er '.preflightFingerprint' "$PF_STATE")" acked >/dev/null
 pf_poll 'echo "8 of 8 QA seats could not be verified"; exit 1' | jq -e '.wakeAgent == false' >/dev/null
 # Age the ack to ~13h: past preflight's 12h window but INSIDE the general 24h
 # one, so this only passes if the shorter per-trigger TTL is really in force.
@@ -1682,14 +1718,14 @@ pf_poll 'echo "8 of 8 QA seats could not be verified"; exit 1' | jq -e '
 # --- 43. `resolved` asserts the condition is gone, so it never silences ----
 # If the gate can still see the condition, the claim was wrong and the alarm
 # has to fire. This is what keeps the three dispositions distinguishable.
-bash "$GATE" ack preflight_failed "8 of 8 QA seats could not be verified" resolved | jq -e '
+bash "$GATE" ack preflight_failed "$(jq -er '.preflightFingerprint' "$PF_STATE")" resolved | jq -e '
   .ok == true and .disposition == "resolved" and .silencedUntil == null
 ' >/dev/null
 pf_poll 'echo "8 of 8 QA seats could not be verified"; exit 1' | jq -e '.wakeAgent == true' >/dev/null
 
 # --- 44. `escalated` silences like an ack but stays distinguishable, and a
 #         condition that CLEARS drops the disposition with it.
-bash "$GATE" ack preflight_failed "8 of 8 QA seats could not be verified" escalated "paged the owner" >/dev/null
+bash "$GATE" ack preflight_failed "$(jq -er '.preflightFingerprint' "$PF_STATE")" escalated "paged the owner" >/dev/null
 jq -e '.dispositions.preflight_failed.disposition == "escalated"' "$PF_STATE" >/dev/null
 pf_poll 'echo "8 of 8 QA seats could not be verified"; exit 1' | jq -e '.wakeAgent == false' >/dev/null
 pf_poll 'echo "All 8 QA seats authenticated."; exit 0' | jq -e '
@@ -1880,21 +1916,6 @@ grep -q '\.preflightFingerprint=\$f' "$SCRIPT_DIR/smoke-pr-gate.sh" \
 # process in which both can be exercised together.
 grep -q 'PREFLIGHT_FINGERPRINT="pr|' "$SCRIPT_DIR/smoke-pr-gate.sh" \
   || { echo "pr gate preflight fingerprint is not gate-scoped" >&2; exit 1; }
-# ...and the payload's `fp` must be BOUND to the fingerprint variable, not
-# merely present. The awk check above passes on `--arg fp "$PREFLIGHT_REASON"`
-# because the emitted key is still `fingerprint:$fp`. For this trigger the
-# fingerprint and the reason are equal by assignment today (preflight is
-# deliberately NOT SHA-scoped — a per-SHA one-shot would re-alarm on every
-# merge), so no behavioural test can separate the two bindings: mutating one
-# into the other produces byte-identical output. The binding is the only
-# checkable form of INVARIANT 2 here, and it is the part that matters — it is
-# what makes the payload follow the fingerprint if it ever gains a
-# discriminator, which is the whole reason the variable exists.
-for producer in "$GATE" "$SCRIPT_DIR/smoke-pr-gate.sh"; do
-  grep -q -- '--arg fp "\$PREFLIGHT_FINGERPRINT"' "$producer" \
-    || { echo "$(basename "$producer") does not bind fp to PREFLIGHT_FINGERPRINT" >&2; exit 1; }
-done
-
 # --- 48b. The prune window is the LONGEST of the two TTLs ------------------
 # They are independently overridable. Taking the general one alone would delete
 # a preflight ack still inside its own window and void a silence the operator
@@ -1976,7 +1997,7 @@ export SMOKE_GATE_PREFLIGHT_ALERT_SECONDS=0
 PF_STATE="$SMOKE_GATE_STATE_DIR/develop-state.json"
 pf_sha 3
 pf_poll 'echo "3 of 8 QA seats could not be verified"; exit 1' >/dev/null
-bash "$GATE" ack preflight_failed "3 of 8 QA seats could not be verified" acked >/dev/null
+bash "$GATE" ack preflight_failed "$(jq -er '.preflightFingerprint' "$PF_STATE")" acked >/dev/null
 pf_poll 'echo "3 of 8 QA seats could not be verified"; exit 1' | jq -e '.wakeAgent == false' >/dev/null
 jq --arg t "$(date -u -d '@'$(( $(date -u +%s) + 3600 )) +'%Y-%m-%dT%H:%M:%SZ')" \
   '.dispositions.preflight_failed.at=$t' "$PF_STATE" > "$PF_STATE.tmp" && mv "$PF_STATE.tmp" "$PF_STATE"

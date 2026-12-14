@@ -5650,9 +5650,8 @@ if [ -s "$SETTLE_CANDIDATES" ]; then
       exec 8>&-
     else
       PREFLIGHT_RC=$?
-      PREFLIGHT_REASON="$(grep -v '^[[:space:]]*$' "$PREFLIGHT_OUT" 2>/dev/null | tail -1 | cut -c1-300)"
-      [ -n "$PREFLIGHT_REASON" ] || PREFLIGHT_REASON="preflight command exited $PREFLIGHT_RC with no output"
-      [ "$PREFLIGHT_RC" -eq 124 ] && PREFLIGHT_REASON="preflight timed out after ${PREFLIGHT_TIMEOUT}s: $PREFLIGHT_REASON"
+      . "$(dirname -- "${BASH_SOURCE[0]}")/smoke-preflight-failure.sh" || exit 3
+      preflight_failure "$PREFLIGHT_OUT" "$PREFLIGHT_RC" "$PREFLIGHT_TIMEOUT" || exit 3
       # `preflight_failed` is silenceable, and the ONLY `ack` verb in the fleet
       # is the develop gate's — so an ack filed from here lands in that gate's
       # namespace. Two of qa-seat-preflight's three terminal messages are byte
@@ -5661,7 +5660,7 @@ if [ -s "$SETTLE_CANDIDATES" ]; then
       # condition nobody acked for it. The `pr|` prefix plus the PR number makes
       # that impossible by construction and discriminates one PR from the next.
       # (See the two invariants at the top of smoke-develop-gate.sh.)
-      PREFLIGHT_FINGERPRINT="pr|$PREFLIGHT_REASON|$W_PR"
+      PREFLIGHT_FINGERPRINT="pr|$PREFLIGHT_FINGERPRINT|$W_PR"
       LAST_PREFLIGHT_FINGERPRINT="$(jq -r '.preflightFingerprint // empty' <<<"$CONTROL")"
       SINCE_WAKE="$(( NOW_EPOCH - $(epoch_or_zero "$(jq -r '.preflightWakeAt // empty' <<<"$CONTROL")") ))"
       if { [ "$PREFLIGHT_FINGERPRINT" != "$LAST_PREFLIGHT_FINGERPRINT" ] && [ "$SINCE_WAKE" -ge "$PREFLIGHT_REARM_FLOOR_SECONDS" ]; } ||

@@ -600,7 +600,7 @@ PF_WAKE="$(bash "$GATE" poll)"
 jq -e '
   .wakeAgent == true and .data.trigger == "pr_preflight_failed" and
   (.data.reason | test("could not be verified")) and
-  (.data.fingerprint | startswith("pr|")) and
+  (.data.fingerprint | test("^pr[|][a-f0-9]{64}[|]44$")) and
   (.data.fingerprint != .data.reason)
 ' <<<"$PF_WAKE" >/dev/null
 [ ! -e "$STATE_DIR/pr-44-state.json" ] || jq -e '.activeRunId == null' "$STATE_DIR/pr-44-state.json" >/dev/null

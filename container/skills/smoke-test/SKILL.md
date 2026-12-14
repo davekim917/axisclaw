@@ -2535,9 +2535,12 @@ Two further wrapper-optional artifacts and behaviours:
     full window, and still produces a verdict-shaped nothing — so refusing it
     silently would stack a silent refusal on the silent failure the check
     exists to catch. The wake is `preflight_failed`, throttled by
-    `SMOKE_GATE_PREFLIGHT_ALERT_SECONDS` (default 6h) and **re-armed the moment
-    the reason text changes** — three dead accounts becoming eight is news. A
-    pass clears the latch, so the next outage alarms immediately.
+    `SMOKE_GATE_PREFLIGHT_ALERT_SECONDS` (default 6h). A changed fingerprint
+    can wake sooner once `SMOKE_GATE_PREFLIGHT_REARM_FLOOR_SECONDS` (default
+    15 min) has elapsed. Before hashing the full reason, the gate normalizes
+    compact ages such as `12m old` and ISO timestamps labeled `checked at`.
+    Other timestamps can identify a specific snapshot and stay in the
+    fingerprint. A pass clears the latch for the next outage.
   - Like the wake window, it is checked after the debounce and before any state
     is marked: the settled candidate survives, and the campaign opens on the
     first poll after the precondition is repaired.
@@ -2711,16 +2714,15 @@ bash /workspace/agent/smoke-develop-gate.sh ack \
   <trigger> <fingerprint> <resolved|acked|escalated> ['<one-line note>']
 ```
 
-- `<trigger>` is `scriptOutput.trigger` verbatim.
-- `<fingerprint>` is `scriptOutput.data.fingerprint` **verbatim** — never one you
-  assemble yourself, and never the `reason`. Only the gate knows what separates
-  one incident from the next for a given trigger: the freeze helper emits the
-  same `reason` text for every branch collision on every SHA, and two of the
-  three preflight failure messages are fixed strings, so a reason-shaped
-  fingerprint silences unrelated later incidents. Every silenceable alarm — from
-  either gate — carries this field. Triggers with no `fingerprint` are not
-  silenceable; pass their most specific identifier (`holdRunId`, `runId`, the
-  missing variable name) for the record.
+The task runner puts the gate's `data` object directly in `scriptOutput`.
+Read the fields at the top level of the task's **Script output**.
+
+- Pass `scriptOutput.trigger` verbatim as `<trigger>`.
+- Pass `scriptOutput.fingerprint` **verbatim** as `<fingerprint>`. Never
+  reconstruct it from `scriptOutput.reason`, which may be truncated.
+  Distinct incidents can have the same display text. If the gate omits
+  `fingerprint`, the alarm cannot be silenced. Pass its most specific
+  identifier (`holdRunId`, `runId`, or the missing variable name) for the record.
 - **`resolved`** — the condition is gone because of something you did. It never
   silences: if the gate still sees the condition the claim was wrong, and the
   alarm fires again.
