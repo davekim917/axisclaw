@@ -83,6 +83,21 @@ describe('default settings.json for new groups', () => {
 });
 
 describe('quota env reconciliation (PR #810 F2)', () => {
+  it('retains the saved main TTL through group opt-in and rollback', async () => {
+    const ag = await makeGroup('ag-ttl');
+    initGroupFilesystem(ag);
+    const file = path.join(TEST_ROOT, 'data', 'v2-sessions', ag.id, '.claude-shared', 'settings.json');
+    const config = path.join(TEST_ROOT, 'groups', ag.folder, 'container.json');
+    const settings = JSON.parse(fs.readFileSync(file, 'utf-8'));
+    settings.env.CLAUDE_CODE_PROMPT_CACHE_TTL = '1h';
+    fs.writeFileSync(file, JSON.stringify(settings));
+    for (const promptCacheTtl of ['5m', 'auto', undefined]) {
+      fs.writeFileSync(config, JSON.stringify({ promptCacheTtl }));
+      initGroupFilesystem(ag, { provider: 'claude' });
+      expect(JSON.parse(fs.readFileSync(file, 'utf-8')).env).toEqual(settings.env);
+    }
+  });
+
   it('overwrites conflicting subagent caps and scrubs the compact-window pin', async () => {
     const ag = await makeGroup('ag-quota-env');
     initGroupFilesystem(ag, {});

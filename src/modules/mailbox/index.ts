@@ -177,6 +177,7 @@ import {
   expireStalePending,
   getContainerState,
   getDueWakePriority,
+  getIsolatedTaskContent,
   getNextFutureProcessAfter,
   getProcessingClaims,
   hasProcessingAck,
@@ -372,6 +373,7 @@ export interface NanoclawMailboxSession extends MailboxSession {
    */
   expireClosedSessionPending(): number;
   getDueWakePriority(): 'interactive' | 'scheduled';
+  getIsolatedTaskContent(): string | null;
   /**
    * Fused: reads outbound processing_ack and writes inbound statuses. Returns
    * the ids completed because the runner had already answered them.
@@ -903,6 +905,7 @@ function forkOps(
     expireStalePending: (maxAgeMs) => expireStalePending(inbound, maxAgeMs),
     expireClosedSessionPending: () => expireClosedSessionPending(inbound),
     getDueWakePriority: () => getDueWakePriority(inbound),
+    getIsolatedTaskContent: () => getIsolatedTaskContent(inbound),
     syncProcessingAcks: () => readOutbound([], (outbound) => syncProcessingAcks(inbound, outbound)),
     listOverdueRecurringRows: (cutoffIso) =>
       listOverdueRecurringRows(inbound, outboundPresent ? readableOutbound() : null, cutoffIso),

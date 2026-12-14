@@ -2238,6 +2238,15 @@ export class ClaudeProvider implements AgentProvider {
       ? readResumedModelUsage(findTranscriptPath(input.continuation), input.continuation)
       : null;
 
+    // User settings.env overrides the child process env. Invocation settings win without rewriting the shared file.
+    const ttl =
+      input.continuation && perQueryEnv.NANOCLAW_CLAUDE_FRESH_TASK_CACHE === '1'
+        ? '1h'
+        : perQueryEnv.CLAUDE_CODE_PROMPT_CACHE_TTL;
+    const settings = {
+      ...(this.fastMode ? { fastMode: true } : {}),
+      ...(ttl ? { env: { CLAUDE_CODE_PROMPT_CACHE_TTL: ttl, CLAUDE_CODE_SUBAGENT_PROMPT_CACHE_TTL: ttl } } : {}),
+    };
     const sdkResult = (sdkQueryOverride ?? sdkQuery)({
       prompt: stream,
       options: {
@@ -2247,7 +2256,7 @@ export class ClaudeProvider implements AgentProvider {
         model: model,
         abortController: queryAbortController,
         ...(effort ? { effort: effort as EffortLevel } : {}),
-        ...(this.fastMode ? { settings: { fastMode: true } } : {}),
+        ...(this.fastMode || ttl ? { settings } : {}),
         // `display: 'summarized'` makes thinking text visible; the default is empty text plus signature.
         thinking: { type: 'adaptive', display: 'summarized' },
         pathToClaudeCodeExecutable: claudeCodeExecutable,

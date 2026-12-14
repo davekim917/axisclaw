@@ -191,6 +191,41 @@ describe.skipIf(sdkMocked)('provider-claude live path', () => {
     expect(version.stdout.toString().trim().split(' ')[0]).toBe(pin!);
   });
 
+  it.each(['5m', '1h'])(
+    'applies the spawn cache TTL %s over a saved user pin',
+    async (ttl) => {
+      const provider = liveProvider({
+        ANTHROPIC_API_KEY: 'sk-ant-live-path-fake',
+        CLAUDE_CODE_PROMPT_CACHE_TTL: ttl,
+        CLAUDE_CODE_SUBAGENT_PROMPT_CACHE_TTL: ttl,
+      });
+      const dir = path.join(home, '.claude');
+      fs.mkdirSync(dir, { recursive: true });
+      const settings = path.join(dir, 'settings.json');
+      const pin = ttl === '5m' ? '1h' : '5m';
+      const saved = { CLAUDE_CODE_PROMPT_CACHE_TTL: pin, CLAUDE_CODE_SUBAGENT_PROMPT_CACHE_TTL: '1h' };
+      fs.writeFileSync(settings, JSON.stringify({ env: saved }));
+      script = [{ text: 'ok' }];
+      await runTurn({ prompt: 'ping', model: 'claude-sonnet-5-5' }, provider);
+      expect(turns).toHaveLength(1);
+      function expectTtl(request: MessagesRequest, expected: string) {
+        const controls: Array<{ ttl?: string }> = [];
+        JSON.stringify(request, (key, value) => {
+          if (key === 'cache_control') controls.push(value);
+          return value;
+        });
+        expect(controls.length).toBeGreaterThan(0);
+        expect([...new Set(controls.map((c) => c.ttl ?? '5m'))]).toEqual([expected]);
+      }
+      expectTtl(turns[0], ttl);
+      script = [{ text: 'ok' }];
+      await runTurn({ prompt: 'ping again', model: 'claude-sonnet-5-5' });
+      expectTtl(turns[1], pin);
+      expect(JSON.parse(fs.readFileSync(settings, 'utf8')).env).toEqual(saved);
+    },
+    60_000,
+  );
+
   it('sends the resolved model, effort and adaptive thinking, and returns the streamed reply as the turn', async () => {
     script = [{ text: 'pong from the fake' }];
     const result = await runTurn({
@@ -246,7 +281,9 @@ describe.skipIf(sdkMocked)('provider-claude live path', () => {
     expect(provider.rotateApiKey(failure)).toMatchObject({ rotated: true, slot: 'CLAUDE_CODE_OAUTH_TOKEN_2' });
     const result = await runTurn({ prompt: 'ping', model: 'claude-sonnet-5-5' }, provider);
     expect(result.text).toContain('served by the next slot');
-    expect(Object.keys(getCredentialRefusals('claude'))).toEqual([createHash('sha256').update(REVOKED_TOKEN).digest('hex')]);
+    expect(Object.keys(getCredentialRefusals('claude'))).toEqual([
+      createHash('sha256').update(REVOKED_TOKEN).digest('hex'),
+    ]);
   }, 60_000);
 
   it('spawns the CLI in a form the claude launcher leaves to the provider', async () => {

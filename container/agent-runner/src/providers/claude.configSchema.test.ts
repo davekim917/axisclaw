@@ -713,6 +713,23 @@ describe('container GitNexus retirement', () => {
   });
 });
 
+describe('ClaudeProvider cache TTL', () => {
+  it.each([
+    ['1', undefined, '5m'],
+    ['1', 'continue', '1h'],
+    [undefined, 'continue', '5m'],
+  ] as const)('respects fresh-only=%s with continuation=%s', (fresh, continuation, ttl) => {
+    makeClaudeProvider({
+      speed: 'fast',
+      env: { CLAUDE_CODE_PROMPT_CACHE_TTL: '5m', NANOCLAW_CLAUDE_FRESH_TASK_CACHE: fresh },
+    }).query({ prompt: 'hi', cwd: '/tmp', continuation });
+    expect(capturedSdkOptions?.settings).toEqual({
+      fastMode: true,
+      env: { CLAUDE_CODE_PROMPT_CACHE_TTL: ttl, CLAUDE_CODE_SUBAGENT_PROMPT_CACHE_TTL: ttl },
+    });
+  });
+});
+
 describe('ClaudeProvider speed tier', () => {
   it('speed "fast" turns on the SDK fast serving tier for every query', () => {
     capturedSdkOptions = null;

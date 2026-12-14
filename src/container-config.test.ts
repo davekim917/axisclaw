@@ -792,6 +792,18 @@ describe('opaqueUrlParts', () => {
   });
 });
 
+describe('promptCacheTtl', () => {
+  it.each(['auto', '1h', '5m', undefined])('reads %s without adding a default', (promptCacheTtl) => {
+    writeGroupConfig('ttl', { promptCacheTtl });
+    expect(readContainerConfig('ttl').promptCacheTtl).toBe(promptCacheTtl);
+  });
+
+  it.each([null, 5, '5', '5M', '', false])('rejects %s', (promptCacheTtl) => {
+    writeGroupConfig('ttl', { promptCacheTtl });
+    expect(() => readContainerConfig('ttl')).toThrow(/promptCacheTtl/);
+  });
+});
+
 describe('autoCompactWindow (quota-burn plan §0.5)', () => {
   it('reads a positive integer and leaves it undefined when absent', () => {
     writeGroupConfig('acw-set', { autoCompactWindow: 400000 });

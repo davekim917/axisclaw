@@ -27,6 +27,23 @@ export function getNextFutureProcessAfter(db: Database.Database): string | null 
   return row.next;
 }
 
+export function getIsolatedTaskContent(db: Database.Database): string | null {
+  migrateMessagesInTable(db);
+  const rows = db
+    .prepare(
+      `
+    SELECT CASE WHEN kind = 'task' AND tries = 0 AND trigger = 1 AND repo_fence_epoch IS NULL
+                 AND (process_after IS NULL OR datetime(process_after) <= datetime('now'))
+                THEN content END AS content
+      FROM messages_in
+     WHERE status IN ('pending', 'processing') AND (kind <> 'system' OR id LIKE 'schedule-wake-%')
+     LIMIT 2
+  `,
+    )
+    .all() as { content: string | null }[];
+  return rows.length === 1 ? rows[0].content : null;
+}
+
 export function countDueMessages(db: Database.Database): number {
   migrateMessagesInTable(db);
   return (

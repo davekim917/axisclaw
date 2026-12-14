@@ -7,10 +7,15 @@ import {
   vocabFor,
 } from './flag-parser.js';
 import type { ContainerConfig } from './container-config.js';
+import { taskFiresFresh } from './modules/scheduling/fresh-context.js';
+
+export interface ClaudeSpawnSession {
+  isolatedTaskContent: string | null;
+}
 
 export type ClaudeSpawnConfig = Pick<
   ContainerConfig,
-  'model' | 'effort' | 'defaultModel' | 'defaultEffort' | 'autoCompactWindow'
+  'model' | 'effort' | 'defaultModel' | 'defaultEffort' | 'autoCompactWindow' | 'promptCacheTtl'
 >;
 
 /**
@@ -106,9 +111,17 @@ export function claudeSpawnEnv(
   containerConfig: ClaudeSpawnConfig,
   channel: { model?: string | null; effort?: string | null } = {},
   onDrop?: (message: string) => void,
+  session?: ClaudeSpawnSession,
 ): string[] {
   const resolved = resolveClaudeSpawnDefaults(containerConfig, channel);
   if (onDrop) for (const d of resolved.drops) onDrop(d);
+  const setting = containerConfig.promptCacheTtl;
+  const ttl =
+    setting === 'auto'
+      ? session?.isolatedTaskContent && taskFiresFresh(session.isolatedTaskContent)
+        ? '5m'
+        : '1h'
+      : setting;
   const env = [
     '-e',
     `NANOCLAW_CLAUDE_MODEL=${resolved.model}`,
@@ -124,6 +137,8 @@ export function claudeSpawnEnv(
     `CLAUDE_CODE_SUBAGENT_MODEL=${DEFAULT_OPUS_MODEL}`,
   ];
   if (resolved.effort) env.push('-e', `NANOCLAW_EFFORT_OVERRIDE=${resolved.effort}`);
+  if (setting === 'auto' && ttl === '5m') env.push('-e', 'NANOCLAW_CLAUDE_FRESH_TASK_CACHE=1');
+  if (ttl) env.push('-e', `CLAUDE_CODE_PROMPT_CACHE_TTL=${ttl}`);
   env.push(
     '-e',
     `CLAUDE_CODE_AUTO_COMPACT_WINDOW=${containerConfig.autoCompactWindow ?? DEFAULT_CLAUDE_AUTO_COMPACT_WINDOW}`,
@@ -132,7 +147,7 @@ export function claudeSpawnEnv(
     '-e',
     `CLAUDE_CODE_MAX_CONCURRENT_SUBAGENTS=${CLAUDE_MAX_CONCURRENT_SUBAGENTS}`,
     '-e',
-    `CLAUDE_CODE_SUBAGENT_PROMPT_CACHE_TTL=${CLAUDE_SUBAGENT_PROMPT_CACHE_TTL}`,
+    `CLAUDE_CODE_SUBAGENT_PROMPT_CACHE_TTL=${ttl ?? CLAUDE_SUBAGENT_PROMPT_CACHE_TTL}`,
     // Claude Code enables fork subagents in SDK sessions by default, and a fork inherits the parent's whole context.
     '-e',
     CLAUDE_FORK_SUBAGENT_OPT_OUT,

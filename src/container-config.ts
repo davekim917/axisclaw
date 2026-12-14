@@ -496,6 +496,11 @@ function validateGitIdentity(value: unknown): GitIdentity | undefined {
   return { name, email };
 }
 
+function validatePromptCacheTtl(value: unknown): ContainerConfig['promptCacheTtl'] {
+  if (value === undefined || value === 'auto' || value === '1h' || value === '5m') return value;
+  throw new Error('promptCacheTtl must be auto, 1h or 5m');
+}
+
 /** Below ~100k, standing instructions plus a few tool results would compact every handful of calls. */
 export const MIN_AUTO_COMPACT_WINDOW = 100_000;
 
@@ -548,6 +553,7 @@ export interface ContainerConfig {
 
   /** `CLAUDE_CODE_AUTO_COMPACT_WINDOW` (tokens); absent = fleet default. Not mirrored to the DB. */
   autoCompactWindow?: number;
+  promptCacheTtl?: 'auto' | '1h' | '5m';
 
   /**
    * Opt-in route while `provider` is recorded unavailable; without it an outage fails loudly. A different vendor
@@ -889,6 +895,7 @@ function materializeContainerConfig(raw: Partial<ContainerConfig>): ContainerCon
     timezone: raw.timezone,
     speed: parseContainerSpeed(raw.speed),
     autoCompactWindow: validateAutoCompactWindow(raw.autoCompactWindow),
+    promptCacheTtl: validatePromptCacheTtl(raw.promptCacheTtl),
     providerFallback: raw.providerFallback,
     githubTokenEnv: raw.githubTokenEnv,
     excludePlugins: validateExcludePlugins(raw.excludePlugins),

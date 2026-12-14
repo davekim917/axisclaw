@@ -117,7 +117,12 @@ import {
   replaceUntrustedFile,
 } from './fs-safety.js';
 import { composeGroupClaudeMd } from './claude-md-compose.js';
-import { CLAUDE_FORK_SUBAGENT_OPT_OUT, claudeSpawnEnv } from './claude-spawn-defaults.js';
+import {
+  CLAUDE_FORK_SUBAGENT_OPT_OUT,
+  claudeSpawnEnv,
+  type ClaudeSpawnConfig,
+  type ClaudeSpawnSession,
+} from './claude-spawn-defaults.js';
 import { CODEX_FAMILY_DEFAULTS, vocabFor } from './flag-parser.js';
 import { readEnvFileMatching } from './env.js';
 import {
@@ -146,7 +151,7 @@ import {
 } from './db/coordination.js';
 import { getHostInstanceId, startHostInstanceLease } from './host-instance.js';
 import { getMessagingGroup } from './db/messaging-groups.js';
-import { getSession, SESSION_BY_ID_SQL, updateSession } from './db/sessions.js';
+import { getSession, taskSeriesId, SESSION_BY_ID_SQL, updateSession } from './db/sessions.js';
 import {
   archiveProjectionPath,
   buildCentralProjection,
@@ -235,7 +240,12 @@ import {
 } from './providers/opencode.js';
 import { getSessionClaudeMounts } from './session-claude-mounts.js';
 import { getAgentMailbox } from './mailbox/index.js';
-import { assertHostOwnedInboundDb, hostInboundMounts, migrateInboundDbToHostDir } from './modules/mailbox/index.js';
+import {
+  assertHostOwnedInboundDb,
+  hostInboundMounts,
+  isDispatchSeries,
+  migrateInboundDbToHostDir,
+} from './modules/mailbox/index.js';
 import {
   CLAUDE_CODE_PROJECTS_DIR,
   heartbeatPath,
@@ -5197,6 +5207,15 @@ export async function buildContainerArgs(
   /** Throws once this spawn is cancelled: its queued grants must not outlive it. */
   assertNotCancelled?: () => void,
 ): Promise<string[]> {
+  const isClaude = provider === 'claude';
+  const series = sessionMessagingGroupId === null ? taskSeriesId(sessionThreadId ?? null) : null;
+  const spawnSession: ClaudeSpawnSession = { isolatedTaskContent: null };
+  if (isClaude && containerConfig.promptCacheTtl === 'auto' && series && !isDispatchSeries(series)) {
+    spawnSession.isolatedTaskContent =
+      (await withExistingMailboxSession(agentGroup.id, sessionId, (mailbox) =>
+        mailbox.readContinuationPresence() ? null : mailbox.getIsolatedTaskContent(),
+      )) ?? null;
+  }
   const wikiActor = wikiEnrollment(agentGroup.id, containerConfig.wikiMaintenance === true);
   if (wikiActor) {
     assertWikiEgressAllowed(EGRESS_LOCKDOWN);
@@ -5210,7 +5229,7 @@ export async function buildContainerArgs(
     }
     const contribution = wikiProviderContribution(providerContribution, sessionDir(agentGroup.id, sessionId), provider);
     const auth: Record<string, string> = { ...contribution.env };
-    if (provider === 'claude') {
+    if (isClaude) {
       if (process.env.ANTHROPIC_BASE_URL) throw new Error('Wiki runtime requires direct model authentication');
       const resolved = resolveAnthropicAuth(
         agentGroup.folder,
@@ -5240,7 +5259,7 @@ export async function buildContainerArgs(
       `${process.getuid?.() || 1001}:${process.getgid?.() || 1001}`,
     ];
     for (const [key, value] of Object.entries(env)) args.push('-e', `${key}=${value}`);
-    if (provider === 'claude') args.push(...claudeSpawnEnv(containerConfig));
+    if (isClaude) args.push(...claudeSpawnEnv(containerConfig, {}, undefined, spawnSession));
     else args.push('-e', CLAUDE_FORK_SUBAGENT_OPT_OUT);
     args.push(...modelAliasEnv());
     args.push('-e', AGENT_BROWSER_IDLE_ENV);
@@ -5296,6 +5315,7 @@ export async function buildContainerArgs(
           agentGroup: agentGroup.name,
           detail: message,
         }),
+      spawnSession,
     ),
   );
 
@@ -6179,9 +6199,10 @@ async function buildAgentGroupImageNow(agentGroupId: string, adding: { apt: stri
 
 export function providerSpawnDefaultEnvArgs(
   provider: string,
-  containerConfig: Pick<ContainerConfig, 'model' | 'effort' | 'defaultModel' | 'defaultEffort' | 'autoCompactWindow'>,
+  containerConfig: ClaudeSpawnConfig,
   channelDefaults: { model?: string | null; effort?: string | null },
   onClaudeWarn?: (message: string) => void,
+  spawnSession?: ClaudeSpawnSession,
 ): string[] {
   const envNames = providerChannelDefaultEnv(provider);
   if (envNames) {
@@ -6204,7 +6225,7 @@ export function providerSpawnDefaultEnvArgs(
     // claudeSpawnEnv resolves family and short aliases and adds the Opus 1M suffix (a bare `claude-opus-*` would
     // collapse the auto-compact window to 200k). The chat ack uses the same function. NANOCLAW_EFFORT_OVERRIDE is
     // emitted only when configured; absent means the per-model-family default.
-    return claudeSpawnEnv(containerConfig, channelDefaults, onClaudeWarn);
+    return claudeSpawnEnv(containerConfig, channelDefaults, onClaudeWarn, spawnSession);
   }
   return ['-e', CLAUDE_FORK_SUBAGENT_OPT_OUT];
 }

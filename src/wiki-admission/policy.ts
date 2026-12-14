@@ -154,6 +154,7 @@ export function assertWikiActorConfig(config: ContainerConfig, enrollment: Enrol
     'provider',
     'model',
     'effort',
+    'promptCacheTtl',
     'groupName',
     'assistantName',
     'agentGroupId',

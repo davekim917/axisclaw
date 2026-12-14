@@ -163,6 +163,27 @@ describe('resolveClaudeSpawnDefaults — foreign vocabulary is dropped, never ex
 // from "resolved correctly" to "actually reached `docker run -e`" needs its
 // own executing test. These assert the LITERAL strings pushed into the argv.
 describe('claudeSpawnEnv', () => {
+  it.each([
+    ['auto', '{"prompt":"run"}', '5m'],
+    ['auto', '{"continuous":false}', '5m'],
+    ['auto', '{"continuous":true}', '1h'],
+    ['auto', '{"dispatch":{"contextKey":"again"}}', '1h'],
+    ['auto', 'invalid', '1h'],
+    ['auto', null, '1h'],
+    ['1h', '{}', '1h'],
+    ['5m', null, '5m'],
+  ] as const)('sets both TTLs for %s with isolated task content %s', (promptCacheTtl, isolatedTaskContent, ttl) => {
+    const env = pairs(claudeSpawnEnv({ promptCacheTtl }, {}, undefined, { isolatedTaskContent }));
+    expect(env.CLAUDE_CODE_PROMPT_CACHE_TTL).toBe(ttl);
+    expect(env.CLAUDE_CODE_SUBAGENT_PROMPT_CACHE_TTL).toBe(ttl);
+  });
+
+  it('keeps the identical unconfigured argv for task and chat spawns', () => {
+    expect(pairs(claudeSpawnEnv({ promptCacheTtl: 'auto' })).CLAUDE_CODE_PROMPT_CACHE_TTL).toBe('1h');
+    const task = { isolatedTaskContent: '{}' };
+    expect(claudeSpawnEnv({}, {}, undefined, task)).toEqual(claudeSpawnEnv({}));
+  });
+
   it('claude_spawn_env_emits_ncl_configured_model_and_effort', () => {
     // The exact container.json shape left by
     // `ncl groups config update --model claude-fable-5-1[1m] --effort medium`.
