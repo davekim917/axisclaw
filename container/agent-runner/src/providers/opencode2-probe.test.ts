@@ -15,6 +15,7 @@ import './opencode2.js';
 import type { OpenCode2Options } from './opencode2.js';
 import { openCode2Lease } from './opencode2-lease.js';
 import { openCode2Runtime } from './opencode2-runtime.js';
+import { installChargeSource, recoverCharges } from './opencode2-charge-source.js';
 import { openCode2Plugins } from './opencode2-plugins.js';
 import { openCode2HostLaunch } from './opencode2-host.js';
 import layout from './opencode2-layout.json' with { type: 'json' };
@@ -196,7 +197,7 @@ async function feedbackFixture(root: string, bootstrap: string) {
   return (await import(verifier)).openCode2Plugins(bootstrap, true) as ReturnType<typeof openCode2Plugins>;
 }
 
-function chunk(delta: object, finish_reason: string | null) {
+function chunk(delta: object, finish_reason: string | null, usage?: object) {
   const choices = [{ index: 0, delta, finish_reason }];
   return (
     'data: ' +
@@ -206,6 +207,7 @@ function chunk(delta: object, finish_reason: string | null) {
       created: 1,
       model: 'gpt-fixture',
       choices,
+      usage,
     }) +
     '\n\n'
   );
@@ -222,7 +224,7 @@ async function pinnedClient(cli: string, clientRoot: string, cwd: string, env: N
   return (await import(path.join(clientRoot, 'dist/promise/index.js'))).OpenCode;
 }
 
-function loopbackModel(calls: [string, object][], nested = false) {
+function loopbackModel(calls: [string, object][], nested = false, metered = false) {
   const overlapStarted = Promise.withResolvers<void>();
   const releaseAnswer = Promise.withResolvers<void>();
   const results: string[] = [];
@@ -240,6 +242,7 @@ function loopbackModel(calls: [string, object][], nested = false) {
           : await req.json()
       ) as {
         model: string;
+        stream?: boolean;
         temperature?: number;
         reasoning_effort?: string;
         messages: Array<{ role: string; content: string }>;
@@ -257,6 +260,8 @@ function loopbackModel(calls: [string, object][], nested = false) {
           await releaseAnswer.promise;
           answer = 'answer amber';
         } else if (text.includes('prompt cobalt')) answer = 'answer cobalt';
+        else if (metered && text.includes('previous response did not fill in the required summary template'))
+          answer = '## Objective\nFinish the sample.';
       }
       const delta = call
         ? {
@@ -271,7 +276,27 @@ function loopbackModel(calls: [string, object][], nested = false) {
             ],
           }
         : { role: 'assistant', content: answer };
-      return new Response(chunk(delta, null) + chunk({}, call ? 'tool_calls' : 'stop') + 'data: [DONE]\n\n', {
+      const usage = metered
+        ? {
+            prompt_tokens: 105 + 10 * (params.length - 1),
+            completion_tokens: 12,
+            total_tokens: 117 + 10 * (params.length - 1),
+            prompt_tokens_details: { cached_tokens: 3, cache_write_tokens: 2 },
+            completion_tokens_details: { reasoning_tokens: 2 },
+          }
+        : undefined;
+      if (metered && !body.stream)
+        return Response.json({
+          id: 'chatcmpl-sample',
+          object: 'chat.completion',
+          created: 1,
+          model: 'gpt-wire',
+          choices: [{ index: 0, message: delta, finish_reason: 'stop' }],
+          usage,
+        });
+      const filtered = metered && JSON.stringify(last.content).includes('filtered fixture');
+      const finish = filtered ? 'content_filter' : call ? 'tool_calls' : 'stop';
+      return new Response(chunk(delta, null) + chunk({}, finish, usage) + 'data: [DONE]\n\n', {
         headers: { 'content-type': 'text/event-stream' },
       });
     },
@@ -288,6 +313,7 @@ function loopbackModel(calls: [string, object][], nested = false) {
           'gpt-fixture': {
             name: 'Fixture',
             modelID: 'gpt-wire',
+            ...(metered ? { cost: { input: 2, output: 4, cache: { read: 1, write: 3 } } } : {}),
             capabilities: { tools: true },
             variants: ['medium', 'low'].map((id) => ({
               id,
@@ -312,6 +338,143 @@ function loopbackModel(calls: [string, object][], nested = false) {
     },
   };
 }
+
+it.skipIf(!isolated || Boolean(managed))(
+  'recovers committed step, title, generation and compaction usage across a stock 2.5.1 server restart',
+  async () => {
+    if (!cli || !clientRoot || !bootstrap) throw new Error('Missing pinned fixture');
+    allowSubprocess([cli, 'python3']);
+    allowNetwork();
+    expect(Object.keys(os.networkInterfaces())).toEqual(['lo']);
+    const root = fs.mkdtempSync('/tmp/charge-source-');
+    allowWritesTo(root);
+    const cwd = path.join(root, 'project');
+    fs.mkdirSync(cwd);
+    const database = path.join(root, 'opencode.db');
+    const plan = openCode2Plugins(bootstrap, false);
+    using fixture = loopbackModel([], false, true);
+    const env = {
+      HOME: root,
+      PATH: process.env.PATH,
+      OPENCODE_TEST_HOME: root,
+      OPENCODE_DB: database,
+      OPENCODE_CONFIG_CONTENT: JSON.stringify({ ...fixture.config, plugins: plan.plugins }),
+      OPENCODE_DISABLE_MODELS_FETCH: '1',
+      OPENCODE_DISABLE_AUTOUPDATE: '1',
+      OPENCODE_DISABLE_FFF: '1',
+      GIT_CONFIG_NOSYSTEM: '1',
+      GIT_CONFIG_GLOBAL: '/dev/null',
+      FIXTURE_KEY: 'placeholder',
+      NO_PROXY: '127.0.0.1',
+      no_proxy: '127.0.0.1',
+      NANOCLAW_OPENCODE2_SYSTEM_INSTRUCTIONS_FILE: '',
+      NANOCLAW_OPENCODE2_MCP_TOOLS: '{}',
+    };
+    const OpenCode = await pinnedClient(cli, clientRoot, cwd, env);
+    const start = () =>
+      openCode2Lease({ executable: cli, cwd, env, plugins: plan, signal: AbortSignal.timeout(40000) }, OpenCode.make);
+    const model = { providerID: 'subq', id: 'gpt-fixture', variant: 'medium' };
+    let sessionID: string;
+    let childID: string;
+    let failedID: string;
+    const first = await start();
+    try {
+      using setup = new Database(database, { create: false, readwrite: true });
+      installChargeSource(setup);
+      const initial = await openCode2Runtime(first).submit({
+        model,
+        title: 'Orchid',
+        text: 'hello',
+        reservePrompt: async () => 'msg_' + randomUUID(),
+      });
+      sessionID = initial.sessionID;
+      expect(initial.text).toBe('finished');
+      expect(fixture.params).toHaveLength(1);
+      // No subscription or reads of the journal for the remaining work.
+      await first.client.session.update({ sessionID, title: '' });
+      expect(fixture.params).toHaveLength(2);
+      await first.client.session.generate({ sessionID, prompt: 'generate a note' });
+      expect(fixture.params).toHaveLength(3);
+      await first.client.session.compact({ sessionID });
+      await first.client.experimental.session.wait({ sessionID });
+      // The first summary lacks a required heading. The corrective request incurs a second charge.
+      expect(fixture.params).toHaveLength(5);
+      const child = await first.client.session.create({ parentID: sessionID, model, title: 'Leaf' });
+      childID = child.id;
+      await first.client.session.generate({ sessionID: childID, prompt: 'child note' });
+      expect(fixture.params).toHaveLength(6);
+      await first.client.session.prompt({
+        sessionID: childID,
+        id: 'msg_' + randomUUID(),
+        text: 'finish the child task',
+        delivery: 'queue',
+      });
+      await first.client.experimental.session.wait({ sessionID: childID });
+      for (let n = 0; n < 200 && fixture.params.length < 8; n++) await Bun.sleep(25);
+      await first.client.experimental.session.wait({ sessionID });
+      expect(fixture.params).toHaveLength(8);
+      const failed = await first.client.session.create({ model, title: 'Incomplete', location: { directory: cwd } });
+      failedID = failed.id;
+      await first.client.session.prompt({
+        sessionID: failedID,
+        id: 'msg_' + randomUUID(),
+        text: 'filtered fixture',
+        delivery: 'queue',
+      });
+      await first.client.experimental.session.wait({ sessionID: failedID });
+      expect(fixture.params).toHaveLength(9);
+    } finally {
+      await first.close();
+    }
+    const second = await start();
+    try {
+      using reader = new Database(database, { readonly: true });
+      const snapshot = recoverCharges(reader, sessionID);
+      const child = recoverCharges(reader, childID);
+      expect(child.map((row) => row.parentID)).toEqual([sessionID, sessionID]);
+      expect(child.map((row) => row.usage?.input)).toEqual([150, 160]);
+      expect(snapshot.map((row) => row.usage?.input)).toEqual([100, 110, 120, 130, 140, 170]);
+      const failed = recoverCharges(reader, failedID);
+      expect(failed.map((row) => row.usage?.input)).toEqual([180]);
+      const failureHistory = await second.client.message.list({ sessionID: failedID, limit: 10 });
+      expect(failureHistory.data).toContainEqual(
+        expect.objectContaining({
+          type: 'assistant',
+          error: expect.anything(),
+          tokens: expect.objectContaining({ input: 180 }),
+        }),
+      );
+      const all = [...snapshot, ...child, ...failed];
+      expect(new Set(all.map((row) => row.id)).size).toBe(9);
+      for (const charge of all) {
+        expect(charge.usage).toMatchObject({ output: 10, reasoning: 2, cacheRead: 3, cacheWrite: 2 });
+        expect(charge.usage?.costUsd).toBeCloseTo((charge.usage!.input * 2 + 57) / 1_000_000, 12);
+      }
+      const { data } = await second.client.message.list({ sessionID, limit: 100 });
+      expect(data.filter((m: { type: string }) => m.type === 'compaction')).toContainEqual(
+        expect.objectContaining({ status: 'completed', tokens: expect.objectContaining({ input: 270 }) }),
+      );
+      expect(data).toContainEqual(
+        expect.objectContaining({
+          type: 'synthetic',
+          metadata: expect.objectContaining({ source: 'subagent', childID }),
+        }),
+      );
+      const total = await second.client.session.get({ sessionID });
+      expect(total.tokens).toEqual({ input: 770, output: 60, reasoning: 12, cache: { read: 18, write: 12 } });
+      expect(total.cost).toBeCloseTo(0.001882, 12);
+      expect(recoverCharges(reader, sessionID)).toEqual(snapshot);
+      await second.client.session.generate({ sessionID, prompt: 'late note' });
+      const next = recoverCharges(reader, sessionID);
+      expect(next).toHaveLength(7);
+      expect(next.slice(0, 6)).toEqual(snapshot);
+      expect(next[6].usage?.input).toBe(190);
+    } finally {
+      await second.close();
+    }
+  },
+  90000,
+);
 
 for (const nested of [false, true]) {
   it.skipIf(!isolated || Boolean(managed))(
