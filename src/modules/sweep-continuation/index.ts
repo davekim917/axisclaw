@@ -6,6 +6,7 @@
  * between them. S15/S10 run only in the session opened AFTER `killContainer`
  * returns, over the pre-kill `ctx.killSnapshot`.
  */
+import { isDeepStrictEqual } from 'node:util';
 import type Database from 'better-sqlite3';
 
 import { SELF_HEAL_ENABLED } from '../../config.js';
@@ -17,8 +18,17 @@ import {
   sessionStillActive,
   containerOwnsOutbound,
 } from '../../container-runner.js';
+import {
+  isTaskThread,
+  markContinuationAlerted,
+  pendingContinuationAlerts,
+  queueContinuationAlert,
+  recordContinuationAlertAttempt,
+} from '../../db/sessions.js';
+import { taskContinuationEndReason } from '../mailbox/ops/continuation-expiry.js';
 import { requestWake } from '../../request-wake.js';
 import { log } from '../../log.js';
+import { notifyOperators } from '../../operator-alert.js';
 import { withExistingMailboxSession } from '../../session-manager.js';
 import type { Session } from '../../types.js';
 import { type ForkContainerStateRow as ContainerState, type NanoclawMailboxSession } from '../mailbox/index.js';
@@ -47,6 +57,7 @@ export { decideCeilingFollowUp, type CeilingFollowUp } from './decide.js';
 // "starting now" can be the final output of a completed turn.
 
 export const CONTINUATION_WAKE_MIN_INTERVAL_MS = 10 * 60 * 1000;
+const MAX_CONTINUATION_ALERTS_PER_TICK = 3;
 
 export {
   canAttemptContinuationRecovery,
@@ -60,6 +71,8 @@ export {
 } from '../mailbox/ops/continuation.js';
 import {
   canAttemptContinuationRecovery,
+  hasUnclaimedRecoveryAuthorization,
+  continuationLaunch,
   readWorkContinuation,
   WORK_CONTINUATION_RESUME_MAX_ATTEMPTS,
   type HostWorkContinuation,
@@ -405,6 +418,30 @@ function registerContinuationSweepDuties(): void {
   const id = SWEEP_DUTY_INVENTORY;
 
   registerSweepDuty({
+    name: id.FORK19,
+    phase: 'tick:housekeeping',
+    order: 146,
+    run: async () => {
+      for (const alert of await pendingContinuationAlerts(MAX_CONTINUATION_ALERTS_PER_TICK)) {
+        const context = { sessionId: alert.session_id, continuationId: alert.continuation_id };
+        log.warn('Continuation launch limit reached', {
+          ...context,
+          reason: 'launches-exhausted',
+          launches: alert.launches,
+        });
+        await recordContinuationAlertAttempt(alert);
+        const delivered = await notifyOperators(
+          `Continuation ${alert.continuation_id} in group ${alert.agent_group_id}, session ${alert.session_id} ` +
+            `exhausted its budget after ${alert.launches} launches without a claim. Check runner startup and resume any unfinished work. Saved task: ${alert.task}`,
+          context,
+          { requireCompleteDelivery: true },
+        );
+        if (delivered) await markContinuationAlerted(alert);
+      }
+    },
+  });
+
+  registerSweepDuty({
     name: id.S7,
     phase: 'session:plan',
     order: 60,
@@ -421,17 +458,44 @@ function registerContinuationSweepDuties(): void {
     order: 70,
     run: (ctx) => {
       const { session, mailbox, plan } = asSessionContext(ctx);
-      if (plan.workContinuation && plan.workContinuation.resume_attempts >= WORK_CONTINUATION_RESUME_MAX_ATTEMPTS) {
-        const continuation = plan.workContinuation;
-        writeOutboundWhenStopped(session, mailbox!, () => {
-          const parked = mailbox!.parkDueRecoveryWakes(new Date().toISOString());
-          if (parked > 0) {
-            plan.dueCount = mailbox!.countDueMessages();
-            plan.wakePriority = plan.dueCount > 0 ? mailbox!.getDueWakePriority() : 'interactive';
+      const work = plan.workContinuation;
+      if (!work || detachedWakes.has(session.id)) return;
+      const exhausted = continuationLaunch(session.continuation_launch, work)?.exhausted;
+      const taskSession = isTaskThread(session.thread_id);
+      const capped = !canAttemptContinuationRecovery(work);
+      if (!exhausted && !taskSession && (!capped || hasUnclaimedRecoveryAuthorization(work))) return;
+      writeOutboundWhenStopped(session, mailbox!, (box) => {
+        const reason =
+          taskSession && !exhausted
+            ? taskContinuationEndReason(work, (id) => box.readMessageRouting(id) !== undefined)
+            : undefined;
+        if (taskSession && !reason && !exhausted) return;
+        if (reason) {
+          const current = box.readWorkContinuation();
+          if (!isDeepStrictEqual(current, work)) {
+            plan.workContinuation = current;
+            return;
           }
-          if (plan.dueCount === 0) notifyContinuationParked(mailbox!, session, continuation);
-        });
-      }
+        }
+        const parked = capped || exhausted ? box.parkDueRecoveryWakes(new Date().toISOString()) : 0;
+        if (parked > 0) {
+          plan.dueCount = box.countDueMessages();
+          plan.wakePriority = plan.dueCount > 0 ? box.getDueWakePriority() : 'interactive';
+        }
+        if (reason) {
+          box.clearWorkContinuation();
+          plan.workContinuation = null;
+          log.warn('Ended durable continuation', {
+            sessionId: session.id,
+            continuationId: work.id,
+            reason,
+            phase: work.phase,
+            attempts: work.resume_attempts,
+          });
+        } else if (!exhausted && plan.dueCount === 0 && !taskSession) {
+          notifyContinuationParked(box, session, work);
+        }
+      });
     },
   });
 
@@ -443,15 +507,20 @@ function registerContinuationSweepDuties(): void {
     // unrelated row is due, so a scheduled wake can't bypass the throttle or cap.
     run: (ctx) => {
       const { session, mailbox, plan } = asSessionContext(ctx);
+      const launch = continuationLaunch(session.continuation_launch, plan.workContinuation);
       plan.continuationWakeEligible =
-        // Gates S9b's attempt increment, which writes outbound.db.
         !containerOwnsOutbound(session.id) &&
         plan.workContinuation !== null &&
-        canAttemptContinuationRecovery(plan.workContinuation) &&
+        !launch?.exhausted &&
+        (canAttemptContinuationRecovery(plan.workContinuation) ||
+          hasUnclaimedRecoveryAuthorization(plan.workContinuation)) &&
         decideContinuationWake({
           now: Date.now(),
           spawnedAtMs: getContainerSpawnedAt(session.id),
-          lastRecoveryAttemptAtMs: mailbox!.readContinuationRecoveryAttemptAt(plan.workContinuation),
+          lastRecoveryAttemptAtMs: Math.max(
+            mailbox!.readContinuationRecoveryAttemptAt(plan.workContinuation),
+            launch ? Date.parse(launch.launchedAt) : 0,
+          ),
         });
     },
   });
@@ -472,20 +541,35 @@ function registerContinuationSweepDuties(): void {
         c.reportWoke(true);
         return;
       }
+      const work = plan.workContinuation;
+      const launch = continuationLaunch(session.continuation_launch, work);
+      if (work && launch?.exhausted && !containerOwnsOutbound(session.id)) {
+        await queueContinuationAlert(session, work, launch);
+      }
       // Archived sessions can never take a wake (nothing clears `archived_at`),
       // and the refusal looks like a transient failure, so without this early
       // return the row is retried and an attempt consumed every tick forever.
       // It must come BEFORE the attempt increment below.
       if (session.archived_at != null) return;
       // Both open their own mailbox, so both go through the window.
-      const wakeRun: SessionRunner = (action) => c.runIn('session:wake', action);
-      const resumedContinuation = plan.continuationWakeEligible
-        ? await incrementStoppedContinuationAttempt(wakeRun, session, plan.workContinuation!.id)
-        : null;
-      const continuationWake = resumedContinuation !== null;
-      // Snapshotted: the detached restore must not read `plan` after the tick moves on.
-      const continuationForRestore = plan.workContinuation;
-      if ((plan.dueCount > 0 || continuationWake) && !isContainerRunning(session.id)) {
+      const { runIn } = c;
+      const wakeRun: SessionRunner = (action) => runIn('session:wake', action);
+      const planned = plan.continuationWakeEligible ? plan.workContinuation : null;
+      const reuse = planned !== null && hasUnclaimedRecoveryAuthorization(planned);
+      let resumedContinuation: HostWorkContinuation | null | undefined;
+      if (reuse) {
+        resumedContinuation = await withStoppedContainerSession(wakeRun, session, (box) =>
+          box.prepareContinuationRedispatch(planned, CONTINUATION_WAKE_MIN_INTERVAL_MS),
+        );
+      } else if (planned) {
+        resumedContinuation = await incrementStoppedContinuationAttempt(wakeRun, session, planned.id);
+      }
+      // The mailbox open yielded. Joining another caller's wake also returns true.
+      if (reuse && (containerOwnsOutbound(session.id) || detachedWakes.has(session.id))) {
+        c.reportWoke(true);
+        return;
+      }
+      if ((plan.dueCount > 0 || resumedContinuation) && !isContainerRunning(session.id)) {
         log.info('Waking container for due messages', {
           sessionId: session.id,
           count: plan.dueCount,
@@ -516,13 +600,8 @@ function registerContinuationSweepDuties(): void {
         // consumed attempt is deliberately not chased.
         trackDetachedWake(
           wakeInFlight.then(async (woke) => {
-            if (woke || !resumedContinuation) return;
-            const outcome = await restoreStoppedContinuationAttempt(
-              wakeRun,
-              session,
-              resumedContinuation,
-              continuationForRestore!,
-            );
+            if (woke || reuse || !resumedContinuation || !planned) return;
+            const outcome = await restoreStoppedContinuationAttempt(wakeRun, session, resumedContinuation, planned);
             if (outcome === 'refused') {
               log.info('Deferred continuation-attempt restore skipped — the host may not write outbound.db', {
                 sessionId: session.id,

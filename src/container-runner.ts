@@ -151,7 +151,7 @@ import {
 } from './db/coordination.js';
 import { getHostInstanceId, startHostInstanceLease } from './host-instance.js';
 import { getMessagingGroup } from './db/messaging-groups.js';
-import { getSession, taskSeriesId, SESSION_BY_ID_SQL, updateSession } from './db/sessions.js';
+import { getSession, queueContinuationAlert, taskSeriesId, SESSION_BY_ID_SQL, updateSession } from './db/sessions.js';
 import {
   archiveProjectionPath,
   buildCentralProjection,
@@ -240,6 +240,11 @@ import {
 } from './providers/opencode.js';
 import { getSessionClaudeMounts } from './session-claude-mounts.js';
 import { getAgentMailbox } from './mailbox/index.js';
+import {
+  continuationLaunch,
+  hasUnclaimedRecoveryAuthorization,
+  nextContinuationLaunch,
+} from './modules/mailbox/ops/continuation.js';
 import {
   assertHostOwnedInboundDb,
   hostInboundMounts,
@@ -1441,11 +1446,21 @@ async function spawnContainer(
   // mid-quiescence. Read-only through the seam: a spawn must never provision a mailbox. The wrapper keeps "no
   // mailbox" (`undefined`) distinct from "no fence" (`{ fence: null }`): conflating them would admit a spawn whose
   // inbound.db was reclaimed, and the container could recreate the host-owned DB under its writable mount.
-  const repositoryFenceRead = await withExistingMailboxSession(session.agent_group_id, session.id, (mailbox) => ({
-    fence: mailbox.readRepoIngressFence(),
-  }));
+  const repositoryFenceRead = await withExistingMailboxSession(session.agent_group_id, session.id, (mailbox) => {
+    const work = mailbox.readWorkContinuation();
+    const priorLaunch = continuationLaunch(session.continuation_launch, work);
+    if (priorLaunch?.exhausted && !mailbox.countDueMessages()) throw new Error('Continuation launch limit reached');
+    return { fence: mailbox.readRepoIngressFence(), work, priorLaunch };
+  });
   if (!repositoryFenceRead) {
     throw new Error(`Session ${session.id} has no inbound mailbox to poll; spawn will retry`);
+  }
+  const { work, priorLaunch } = repositoryFenceRead;
+  // Unrelated messages may still wake this session, without reviving the exhausted authorization.
+  if (work && priorLaunch?.exhausted) {
+    // An unrelated wake can beat the next sweep and replace the saved work.
+    await queueContinuationAlert(session, work, priorLaunch);
+    mailboxEnvironment.NANOCLAW_EXHAUSTED_CONTINUATION = priorLaunch.authorization;
   }
   const repositoryFence = repositoryFenceRead.fence;
   if (repositoryFence?.state === 'active') {
@@ -1619,6 +1634,13 @@ async function spawnContainer(
         if (guardRefusal !== null) {
           throw new Error(`Container spawn refused by its guard: ${guardRefusal}`);
         }
+        if (
+          work &&
+          hasUnclaimedRecoveryAuthorization(work) &&
+          readSessionSync(session.id)?.continuation_launch !== session.continuation_launch
+        ) {
+          throw new Error('Continuation launch changed during spawn preparation');
+        }
         const dockerEnvironment = materializeDockerEnvironment(args, dockerEnvironmentDir, session.id);
         dockerEnvironmentFile = dockerEnvironment.file;
         const mountPinCheckStartedAt = Date.now();
@@ -1696,7 +1718,12 @@ async function spawnContainer(
     }
     // Only now may this function yield: the `running` write is awaited after the exit handlers exist, so a
     // container dying at boot cannot emit close/error before they do.
-    await markContainerRunning(session.id);
+    await markContainerRunning(
+      session.id,
+      work && hasUnclaimedRecoveryAuthorization(work) && !priorLaunch?.exhausted
+        ? nextContinuationLaunch(work, priorLaunch)
+        : undefined,
+    );
   } finally {
     if (!codexLeasesHeld) await releaseCodexLoginLeases(codexLeases);
   }

@@ -183,7 +183,9 @@ export async function getRunningSessions(): Promise<Session[]> {
 
 export async function updateSession(
   id: string,
-  updates: Partial<Pick<Session, 'status' | 'container_status' | 'last_active' | 'agent_provider'>>,
+  updates: Partial<
+    Pick<Session, 'status' | 'container_status' | 'last_active' | 'agent_provider' | 'continuation_launch'>
+  >,
 ): Promise<void> {
   const fields: string[] = [];
   const values: Record<string, unknown> = { id };
@@ -209,6 +211,61 @@ export async function updateSession(
   if (fields.length === 0) return;
 
   await getDb().run(`UPDATE sessions SET ${fields.join(', ')} WHERE id = @id`, values);
+}
+
+interface ContinuationAlert {
+  session_id: string;
+  authorization: string;
+  agent_group_id: string;
+  continuation_id: string;
+  launches: number;
+  task: string;
+}
+
+export async function queueContinuationAlert(
+  session: Session,
+  work: { id: string; task: string },
+  launch: { authorization: string; count: number },
+): Promise<void> {
+  await getDb().run(
+    `INSERT INTO continuation_alerts (session_id, authorization, agent_group_id, continuation_id, launches, task)
+     VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT(session_id, authorization) DO NOTHING`,
+    session.id,
+    launch.authorization,
+    session.agent_group_id,
+    work.id,
+    launch.count,
+    work.task,
+  );
+}
+
+export async function pendingContinuationAlerts(limit: number): Promise<ContinuationAlert[]> {
+  return getDb().all<ContinuationAlert>(
+    `SELECT * FROM continuation_alerts WHERE alerted_at IS NULL
+     ORDER BY last_attempt_at ASC NULLS FIRST, session_id, authorization LIMIT ?`,
+    limit,
+  );
+}
+
+export async function recordContinuationAlertAttempt(alert: ContinuationAlert): Promise<void> {
+  await getDb().run(
+    `UPDATE continuation_alerts SET last_attempt_at = ?
+     WHERE session_id = ? AND authorization = ? AND alerted_at IS NULL`,
+    new Date().toISOString(),
+    alert.session_id,
+    alert.authorization,
+  );
+}
+
+export async function markContinuationAlerted(alert: ContinuationAlert): Promise<void> {
+  // Keep the receipt while the same exhausted authorization can be observed again.
+  await getDb().run(
+    `UPDATE continuation_alerts SET alerted_at = ?, task = NULL
+     WHERE session_id = ? AND authorization = ? AND alerted_at IS NULL`,
+    new Date().toISOString(),
+    alert.session_id,
+    alert.authorization,
+  );
 }
 
 /** Thrown, never swallowed. */

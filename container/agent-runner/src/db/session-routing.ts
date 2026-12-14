@@ -36,7 +36,13 @@ export function inheritedThreadFor(platformId: string): string | null {
   return session.platform_id === platformId ? session.thread_id : null;
 }
 
-const TASK_THREAD_PREFIX = 'system:tasks:';
+const TASK_THREAD_ID = 'system:tasks';
+const TASK_THREAD_PREFIX = `${TASK_THREAD_ID}:`;
+
+export function isTaskSession(): boolean {
+  const threadId = getSessionRouting().thread_id;
+  return threadId === TASK_THREAD_ID || threadId?.startsWith(TASK_THREAD_PREFIX) === true;
+}
 
 /** The task id encoded in this isolated task session's canonical thread id. */
 export function getTaskSeriesId(): string | null {

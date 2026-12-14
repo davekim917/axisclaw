@@ -1608,8 +1608,12 @@ export function clearOutbox(agentGroupId: string, sessionId: string, messageId: 
 }
 
 /** Mark a container as running for a session. */
-export async function markContainerRunning(sessionId: string): Promise<void> {
-  await updateSession(sessionId, { container_status: 'running', last_active: new Date().toISOString() });
+export async function markContainerRunning(sessionId: string, continuationLaunch?: string): Promise<void> {
+  await updateSession(sessionId, {
+    container_status: 'running',
+    last_active: new Date().toISOString(),
+    continuation_launch: continuationLaunch,
+  });
 }
 
 /** Mark a container as idle for a session. */

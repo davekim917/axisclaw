@@ -5,7 +5,7 @@ import path from 'node:path';
 import { FAILED_CODEX_HOME } from '../codex-home-sentinel.js';
 import { resetGuardCorePathsForTest, setGuardCorePathsForTest } from '../guard-core-paths.js';
 import { getInboundDb, getOutboundDb } from '../mailbox/sqlite/connection.js';
-import { queueWorkContinuation } from '../modules/mailbox/index.js';
+import { getWorkContinuation, queueWorkContinuation } from '../modules/mailbox/index.js';
 import { closeSessionDb, initTestSessionDb } from '../modules/mailbox/testing.js';
 import { runPollLoop } from '../poll-loop.js';
 import type { ProviderEvent } from '../providers/types.js';
@@ -192,6 +192,23 @@ describe('early task gate', () => {
     expect(ackStatus('m-late')).toBeUndefined();
   });
 
+  it('keeps an authorized final attempt after eight days offline even when the script would stay quiet', async () => {
+    insertGatedTask('check', '{"wakeAgent": false}');
+    getInboundDb().exec(`
+      CREATE TABLE IF NOT EXISTS session_routing (id INTEGER PRIMARY KEY, channel_type TEXT, platform_id TEXT, thread_id TEXT);
+      INSERT OR REPLACE INTO session_routing (id, thread_id) VALUES (1, 'system:tasks:series-a');
+    `);
+    const queued = queueWorkContinuation('review the previous check');
+    if (!queued.accepted) throw new Error('expected continuation');
+    const authorized = { ...queued.continuation, resume_attempts: 2 };
+    getOutboundDb()
+      .prepare("UPDATE session_state SET value = ?, updated_at = ? WHERE key = 'work_continuation'")
+      .run(JSON.stringify(authorized), new Date(Date.now() - 8 * 86_400_000).toISOString());
+    expect(await runEarlyTaskGate(deps)).toEqual({ exit: false });
+    expect(getWorkContinuation()).toEqual(authorized);
+    expect(scriptRuns()).toBe(0);
+  });
+
   it('keeps the agent and runs no script while a work continuation is saved', async () => {
     insertGatedTask('t-promised', '{"wakeAgent": false}');
     queueWorkContinuation('finish the migration check');
@@ -308,6 +325,7 @@ describe('process entry', () => {
   const PROVIDER_MODULES_BEFORE_GATE = [
     'providers/contract.ts',
     'providers/model-vocabulary.ts',
+    'providers/provider-selection.ts',
     'providers/secret-env.ts',
   ];
 

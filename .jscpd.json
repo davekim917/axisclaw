@@ -4,6 +4,10 @@
   "format": ["typescript", "javascript"],
   "mirrors": [
     {
+      "files": ["src/modules/mailbox/ops/continuation-expiry.ts", "container/agent-runner/src/modules/mailbox/continuation-expiry.ts"],
+      "reason": "The stopped host and live runner must apply the same expiry rule from separate package trees. src/modules/sweep-continuation/continuation.test.ts enforces byte equality."
+    },
+    {
       "files": ["src/mailbox/model.ts", "container/agent-runner/src/mailbox/model.generated.ts"],
       "reason": "Generated copy for the runner tree: `pnpm run mailbox-model:generate` writes it and `mailbox-model:check` compares the two byte for byte."
     },

@@ -13,7 +13,7 @@ import { FAILED_CODEX_HOME } from '../codex-home-sentinel.js';
 import { clearStaleProcessingAcks } from '../db/container-state.js';
 import { getPendingMessages, type MessageInRow } from '../db/messages-in.js';
 import { activateGcpServiceAccount } from '../gcp-auth-setup.js';
-import { getWorkContinuation } from '../modules/mailbox/index.js';
+import { getLiveWorkContinuation } from '../modules/mailbox/index.js';
 import { isAdmissibleTrigger, isProviderFallbackReturnNotice, pollableRows } from '../pending-batch.js';
 import { snapshotWorktrees, type WorktreeBaseline } from '../worktree-in-flight.js';
 import { carryWokenTasks, gateBatchScripts } from './task-script.js';
@@ -61,7 +61,7 @@ async function withFailClosedCodexHome<T>(run: () => Promise<T>): Promise<T> {
 /** Not a first poll: the gate's read was this container's, so an `on_wake` row written since is the replacement's. */
 function needsAgent(): boolean {
   if (evaluateAdmission()) return true;
-  if (getWorkContinuation() !== undefined) return true;
+  if (getLiveWorkContinuation('boot') !== undefined) return true;
   return pollableRows(getPendingMessages(false)).some((m) => m.trigger === 1);
 }
 
@@ -75,7 +75,7 @@ export async function runEarlyTaskGate(deps: EarlyGateDeps): Promise<EarlyGateRe
   const { log } = deps;
   // The poll loop clears these too; a crashed predecessor's claim must reappear here, or its row is never seen.
   clearStaleProcessingAcks();
-  if (evaluateAdmission() || getWorkContinuation() !== undefined) return { exit: false };
+  if (getLiveWorkContinuation('boot') !== undefined || evaluateAdmission()) return { exit: false };
 
   const batch = pollableRows(getPendingMessages(true));
   if (!isGatedFireBatch(batch)) return { exit: false };

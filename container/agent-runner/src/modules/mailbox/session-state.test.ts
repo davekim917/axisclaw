@@ -13,6 +13,7 @@ import {
   advanceMemoryContextEpoch,
   getMemoryContextEpoch,
   getWorkContinuation,
+  getLiveWorkContinuation,
   isWorkContinuationRunnable,
   markWorkContinuationRunning,
   getStickySpeedTier,
@@ -222,16 +223,27 @@ describe('session-state — durable work continuation', () => {
       JSON.stringify({
         ...queued.continuation,
         resume_attempts: WORK_CONTINUATION_RESUME_MAX_ATTEMPTS,
+        redispatch_count: 2,
       }),
     );
 
     // No runner_id means the host-authorized final attempt has not started.
     const finalAttempt = markWorkContinuationRunning(queued.continuation.id, 'runner-a');
     expect(finalAttempt).toBeDefined();
+    expect(
+      db
+        .prepare(
+          "SELECT json_extract(value, '$.redispatch_count') AS count FROM session_state WHERE key = 'work_continuation'",
+        )
+        .get(),
+    ).toEqual({ count: null });
     expect(isWorkContinuationRunnable(finalAttempt!, 'runner-b')).toBe(false);
 
     expect(requeueWorkContinuationIfMatches(queued.continuation.id, 'runner-a')).toBe(true);
-    const parked = getWorkContinuation();
+    db.prepare("UPDATE session_state SET updated_at = ? WHERE key = 'work_continuation'").run(
+      new Date(Date.now() - 120 * 86_400_000).toISOString(),
+    );
+    const parked = getLiveWorkContinuation('boot');
     expect(parked).toMatchObject({ phase: 'queued', runner_id: 'runner-a' });
     expect(isWorkContinuationRunnable(parked!, 'runner-b')).toBe(false);
     expect(markWorkContinuationRunning(queued.continuation.id, 'runner-b')).toBeUndefined();

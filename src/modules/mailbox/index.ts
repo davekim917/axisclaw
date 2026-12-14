@@ -195,6 +195,7 @@ import {
   migrateLegacyWorkContinuationForRecovery,
   readContinuationRecoveryAttemptAt,
   readWorkContinuation,
+  prepareContinuationRedispatch,
   restoreWorkContinuationResumeAttempt,
   type HostWorkContinuation,
 } from './ops/continuation.js';
@@ -502,6 +503,7 @@ export interface NanoclawMailboxSession extends MailboxSession {
   readWorkContinuation(): HostWorkContinuation | null;
   readContinuationRecoveryAttemptAt(continuation: HostWorkContinuation): number;
   /** Writes outbound: opens the writable handle. Only valid with the container stopped. */
+  prepareContinuationRedispatch(expected: HostWorkContinuation, minIntervalMs: number): HostWorkContinuation | null;
   incrementWorkContinuationResumeAttempt(expectedId: string): HostWorkContinuation | null;
   migrateLegacyWorkContinuationForRecovery(): HostWorkContinuation | null;
   restoreWorkContinuationResumeAttempt(
@@ -974,6 +976,8 @@ function forkOps(
     readWorkContinuation: () => readOutbound(null, readWorkContinuation),
     readContinuationRecoveryAttemptAt: (continuation) =>
       readOutbound(0, (outbound) => readContinuationRecoveryAttemptAt(outbound, continuation)),
+    prepareContinuationRedispatch: (expected, minIntervalMs) =>
+      prepareContinuationRedispatch(writableOutbound(), expected, minIntervalMs),
     incrementWorkContinuationResumeAttempt: (expectedId) =>
       incrementWorkContinuationResumeAttempt(writableOutbound(), expectedId),
     migrateLegacyWorkContinuationForRecovery: () => migrateLegacyWorkContinuationForRecovery(writableOutbound()),

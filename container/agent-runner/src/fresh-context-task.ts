@@ -9,7 +9,7 @@
  */
 import type { MessageInRow } from './db/messages-in.js';
 import { hasFutureSelfWake } from './modules/mailbox/reads.js';
-import { getWorkContinuation } from './modules/mailbox/session-state.js';
+import { getLiveWorkContinuation } from './modules/mailbox/session-state.js';
 
 export function taskRowFiresFresh(m: MessageInRow): boolean {
   if (m.kind !== 'task') return false;
@@ -33,7 +33,7 @@ export function isFreshContextTaskBatch(messages: MessageInRow[]): boolean {
  * resumes, so that work later lands in the conversation that set it.
  */
 export function sessionHasOpenWork(): boolean {
-  return getWorkContinuation() !== undefined || hasFutureSelfWake();
+  return getLiveWorkContinuation('poll') !== undefined || hasFutureSelfWake();
 }
 
 export function startsFreshFire(messages: MessageInRow[]): boolean {

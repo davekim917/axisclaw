@@ -206,6 +206,7 @@ export interface Session {
   task_routing_platform_id?: string | null;
   /** The sweep may skip this session until then; NULL = sweep it. Cleared when `last_active` moves. */
   sweep_quiet_until?: string | null;
+  continuation_launch?: string | null;
   created_at: string;
 }
 

@@ -608,7 +608,7 @@ export async function runPollLoop(config: PollLoopConfig): Promise<void> {
         const runningWork = markWorkContinuationRunning(pending.id, runnerId);
         if (runningWork) {
           if (evaluateAdmission()) {
-            requeueWorkContinuationIfMatches(runningWork.id, runnerId);
+            requeueWorkContinuationIfMatches(runningWork.id, runnerId, 'unstarted');
             continue;
           }
           const sourceMessage = runningWork.source_message_id ? getMessageIn(runningWork.source_message_id) : undefined;
@@ -1848,7 +1848,7 @@ export async function processQuery(
     const running = markWorkContinuationRunning(queued.id, runnerId);
     if (!running) return;
     if (getActiveRepositoryMountBarrier() !== null) {
-      requeueWorkContinuationIfMatches(running.id, runnerId);
+      requeueWorkContinuationIfMatches(running.id, runnerId, 'unstarted');
       query.end();
       return;
     }

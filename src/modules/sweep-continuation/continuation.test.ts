@@ -16,7 +16,11 @@ import Database from 'better-sqlite3';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { closeDb, getRawDb, initMigratedTestDb } from '../../db/index.js';
+import { createSession, queueContinuationAlert } from '../../db/sessions.js';
+import { nextContinuationLaunch, continuationLaunch } from '../mailbox/ops/continuation.js';
+import { MemoryAdmissionController } from '../../memory-admission.js';
 import { getAgentMailbox } from '../../mailbox/index.js';
+import { ensureNanoclawInboundSchema } from '../mailbox/schema.js';
 import { composeNanoclawSession, type NanoclawMailboxSession } from '../mailbox/index.js';
 import { type ContainerState } from '../mailbox/ops/sweep.js';
 import {
@@ -123,6 +127,8 @@ function armSelfHeal(enabled: boolean): void {
 }
 
 const mockKillContainer = vi.fn();
+const mockNotifyOperators = vi.hoisted(() => vi.fn());
+vi.mock('../../operator-alert.js', () => ({ notifyOperators: mockNotifyOperators }));
 const mockWakeContainer = vi.fn();
 const mockIsContainerRunning = vi.fn();
 const mockIsContainerSpawning = vi.fn();
@@ -195,32 +201,7 @@ function makeSessionDbs(): {
   mailbox: NanoclawMailboxSession;
 } {
   const inDb = new Database(':memory:');
-  inDb.exec(`
-    CREATE TABLE messages_in (
-      id            TEXT PRIMARY KEY,
-      seq           INTEGER UNIQUE,
-      kind          TEXT NOT NULL,
-      timestamp     TEXT NOT NULL,
-      status        TEXT DEFAULT 'pending',
-      process_after TEXT,
-      recurrence    TEXT,
-      series_id     TEXT,
-      tries         INTEGER DEFAULT 0,
-      trigger       INTEGER NOT NULL DEFAULT 1,
-      platform_id   TEXT,
-      channel_type  TEXT,
-      thread_id     TEXT,
-      content       TEXT NOT NULL,
-      source_session_id TEXT,
-      on_wake       INTEGER NOT NULL DEFAULT 0
-    );
-    CREATE TABLE session_routing (
-      id            INTEGER PRIMARY KEY CHECK (id = 1),
-      channel_type  TEXT,
-      platform_id   TEXT,
-      thread_id     TEXT
-    );
-  `);
+  ensureNanoclawInboundSchema(inDb);
   const outDb = new Database(':memory:');
   outDb.exec(`
     CREATE TABLE processing_ack (
@@ -700,6 +681,8 @@ describe('durable continuation wake', () => {
     expect(first?.source_message_id).toBe('origin-1');
     expect(first).toMatchObject({ phase: 'queued' });
     expect(first?.runner_id).toBeUndefined();
+    expect(incrementWorkContinuationResumeAttempt(outDb, continuation.id)).toBeNull();
+    expect(readWorkContinuation(outDb)).toEqual(first);
     expect(readContinuationRecoveryAttemptAt(outDb, first!)).toBeGreaterThan(Date.now() - 1_000);
     expect(restoreWorkContinuationResumeAttempt(outDb, first!, previous)).toMatchObject({
       phase: 'running',
@@ -708,8 +691,13 @@ describe('durable continuation wake', () => {
     });
 
     const retriedFirst = incrementWorkContinuationResumeAttempt(outDb, continuation.id);
+    outDb
+      .prepare("UPDATE session_state SET value = ? WHERE key = 'work_continuation'")
+      .run(JSON.stringify({ ...retriedFirst, runner_id: 'first-runner' }));
     const second = incrementWorkContinuationResumeAttempt(outDb, continuation.id);
     expect(second?.resume_attempts).toBe(2);
+    const admitted = readWorkContinuation(outDb)!;
+    expect(admitted.runner_id).toBeUndefined();
     expect(canAttemptContinuationRecovery(second!)).toBe(false);
     expect(incrementWorkContinuationResumeAttempt(outDb, continuation.id)).toBeNull();
 
@@ -807,7 +795,9 @@ describe('durable continuation wake', () => {
 
   it('writes exactly one public parked accounting for repeated sweeps', () => {
     const { inDb, outDb, mailbox } = makeSessionDbs();
-    inDb.prepare('INSERT INTO session_routing VALUES (1, ?, ?, ?)').run('slack', 'C-1', 'T-1');
+    inDb
+      .prepare('INSERT INTO session_routing (id, channel_type, platform_id, thread_id) VALUES (1, ?, ?, ?)')
+      .run('slack', 'C-1', 'T-1');
     const capped = { ...continuation, resume_attempts: WORK_CONTINUATION_RESUME_MAX_ATTEMPTS };
     const write = (message: { id: string; kind: string; content: string }) => {
       outDb
@@ -1022,6 +1012,7 @@ beforeEach(() => {
   _resetDetachedWakesForTesting();
   armSelfHeal(false);
   mockKillContainer.mockReset();
+  mockNotifyOperators.mockReset().mockResolvedValue(true);
   mockWakeContainer.mockReset().mockResolvedValue(true);
   mockIsContainerRunning.mockReset().mockReturnValue(false);
   mockIsContainerSpawning.mockReset().mockReturnValue(false);
@@ -1053,7 +1044,14 @@ describe('S2-PR13 — continuation and ceiling accountability, through the regis
     // ineligible however old the last attempt is.
     {
       const { outDb, mailbox } = makeSessionDbs();
-      saveContinuation(outDb, { ...CONTINUATION, resume_attempts: WORK_CONTINUATION_RESUME_MAX_ATTEMPTS });
+      saveContinuation(outDb, {
+        ...CONTINUATION,
+        runner_id: 'previous',
+        resume_attempts: WORK_CONTINUATION_RESUME_MAX_ATTEMPTS,
+      });
+      outDb
+        .prepare("UPDATE session_state SET updated_at = ? WHERE key = 'work_continuation'")
+        .run(new Date(Date.now() - 2 * CONTINUATION_WAKE_MIN_INTERVAL_MS).toISOString());
       mockGetContainerSpawnedAt.mockReturnValue(0);
       const plan = emptyPlan({ workContinuation: readWorkContinuation(outDb) });
       await s9a.run(sessionCtx(mailbox, plan));
@@ -1465,7 +1463,7 @@ describe('S2-PR13 — continuation and ceiling accountability, through the regis
     expect([s8.phase, s8.order]).toEqual(['session:plan', 70]);
 
     const { outDb, mailbox } = makeNotifyTestDbs();
-    const capped = { ...CONTINUATION, resume_attempts: WORK_CONTINUATION_RESUME_MAX_ATTEMPTS };
+    const capped = { ...CONTINUATION, runner_id: 'previous', resume_attempts: WORK_CONTINUATION_RESUME_MAX_ATTEMPTS };
 
     const parkedCount = () =>
       (
@@ -1500,6 +1498,312 @@ describe('registered S7/S8/S9a/S9b/S15/S10 entries reach their bodies', () => {
     expect(plan.workContinuation).toMatchObject({ id: 'cont-1', task: CONTINUATION.task, resume_attempts: 0 });
   });
 
+  it('keeps the separately shipped host and runner lifecycle rules identical', () => {
+    expect(fs.readFileSync('src/modules/mailbox/ops/continuation-expiry.ts', 'utf8')).toBe(
+      fs.readFileSync('container/agent-runner/src/modules/mailbox/continuation-expiry.ts', 'utf8'),
+    );
+  });
+
+  it.each([
+    { reason: 'attempts-exhausted', days: 120, attempts: 2, source: 'completed' },
+    { reason: 'attempts-exhausted', days: 0, attempts: 2, source: 'completed' },
+    { reason: 'source-gone', days: 0, attempts: 0, source: 'missing' },
+  ])(
+    'S8 ends $reason task work ($days days, $attempts attempts, $source) before recovery',
+    async ({ reason, days, attempts, source }) => {
+      const { inDb, outDb, mailbox } = makeSessionDbs();
+      const stamp = new Date(Date.now() - days * 86_400_000).toISOString();
+      if (source !== 'missing') {
+        inDb
+          .prepare("INSERT INTO messages_in (id, kind, timestamp, status, content) VALUES (?, 'task', ?, ?, '{}')")
+          .run(CONTINUATION.source_message_id, stamp, source);
+      }
+      saveContinuation(outDb, { ...CONTINUATION, runner_id: 'previous', resume_attempts: attempts });
+      outDb.prepare("UPDATE session_state SET updated_at = ? WHERE key = 'work_continuation'").run(stamp);
+      const warn = vi.spyOn(log, 'warn').mockImplementation(() => undefined);
+      const plan = emptyPlan();
+      const ctx = sessionCtx(mailbox, plan, { session: { ...fakeSession(), thread_id: 'system:tasks:series-a' } });
+      try {
+        for (const key of ['S7', 'S8', 'S9a'] as const) await duty(SWEEP_DUTY_INVENTORY[key]).run(ctx);
+        expect(plan.workContinuation).toBeNull();
+        expect(plan.continuationWakeEligible).toBe(false);
+        expect(mailbox.readContinuationPresence()).toBeNull();
+        expect(warn).toHaveBeenCalledWith(
+          'Ended durable continuation',
+          expect.objectContaining({
+            reason,
+            attempts,
+            continuationId: CONTINUATION.id,
+            sessionId: 'sess-test',
+          }),
+        );
+      } finally {
+        warn.mockRestore();
+      }
+    },
+  );
+
+  it('dispatches the authorized final attempt after eight days offline without charging it again', async () => {
+    const { inDb, outDb, mailbox } = makeSessionDbs();
+    const stamp = new Date(Date.now() - 8 * 86_400_000).toISOString();
+    inDb
+      .prepare(
+        "INSERT INTO messages_in (id, kind, timestamp, status, content) VALUES (?, 'task', ?, 'completed', '{}')",
+      )
+      .run(CONTINUATION.source_message_id, stamp);
+    saveContinuation(outDb, { ...CONTINUATION, resume_attempts: 1, runner_id: 'previous' });
+    const authorized = incrementWorkContinuationResumeAttempt(outDb, CONTINUATION.id);
+    expect(authorized?.resume_attempts).toBe(2);
+    expect(authorized?.runner_id).toBeUndefined();
+    outDb.prepare("UPDATE session_state SET updated_at = ? WHERE key = 'work_continuation'").run(stamp);
+    const plan = emptyPlan();
+    const ctx = sessionCtx(mailbox, plan, { session: { ...fakeSession(), thread_id: 'system:tasks' } });
+    for (const key of ['S7', 'S8', 'S9a', 'S9b'] as const) await duty(SWEEP_DUTY_INVENTORY[key]).run(ctx);
+    await _settleDetachedWakesForTesting();
+    expect(plan.dueCount).toBe(0);
+    expect(mockWakeContainer).toHaveBeenCalledTimes(1);
+    expect(plan.continuationWakeEligible).toBe(true);
+    expect(mailbox.readWorkContinuation()).toEqual(authorized);
+    await duty(SWEEP_DUTY_INVENTORY.S9b).run(ctx);
+    expect(mockWakeContainer).toHaveBeenCalledTimes(1);
+    await duty(SWEEP_DUTY_INVENTORY.S9a).run(ctx);
+    expect(plan.continuationWakeEligible).toBe(false);
+    const claimed = { ...authorized, runner_id: 'runner', phase: 'running' };
+    saveContinuation(outDb, claimed);
+    await duty(SWEEP_DUTY_INVENTORY.S7).run(ctx);
+    expect(mailbox.readWorkContinuation()).toEqual(claimed);
+    const rearmed = { ...authorized, recovery_episode: 1 };
+    saveContinuation(outDb, rearmed);
+    expect(mailbox.readWorkContinuation()).toEqual(rearmed);
+  });
+
+  it('does not spend redispatches while one wake waits for memory across cooldowns', async () => {
+    const { outDb, mailbox } = makeSessionDbs();
+    const session = fakeSession();
+    const authorized = { ...CONTINUATION, resume_attempts: 2 };
+    saveContinuation(outDb, authorized);
+    const admission = new MemoryAdmissionController<string>(1);
+    admission.request('busy', 1, 'busy');
+    mockWakeContainer.mockImplementation(
+      async (target, priority) => admission.request(target.id, 1, target.id, priority).status === 'admitted',
+    );
+    vi.useFakeTimers({ toFake: ['Date'] });
+    try {
+      for (let i = 0; i < 7; i++) {
+        vi.setSystemTime(Date.now() + CONTINUATION_WAKE_MIN_INTERVAL_MS + 1);
+        const ctx = sessionCtx(mailbox, emptyPlan(), { session });
+        for (const key of ['S7', 'S8', 'S9a', 'S9b'] as const) await duty(SWEEP_DUTY_INVENTORY[key]).run(ctx);
+        await _settleDetachedWakesForTesting();
+      }
+      expect(admission.queuedCount).toBe(1);
+      expect(mailbox.readWorkContinuation()).toEqual(authorized);
+      expect(admission.release('busy')).toEqual([session.id]);
+      expect(admission.hasReservation(session.id)).toBe(true);
+      expect(mailbox.readWorkContinuation()).toEqual(authorized);
+      expect(mockNotifyOperators).not.toHaveBeenCalled();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it.each([1, 2])('a refused redispatch keeps authorization %i and throttles the next tick', async (attempts) => {
+    const { outDb, mailbox } = makeSessionDbs();
+    const authorized = { ...CONTINUATION, resume_attempts: attempts };
+    saveContinuation(outDb, authorized);
+    outDb
+      .prepare("UPDATE session_state SET updated_at = ? WHERE key = 'work_continuation'")
+      .run(new Date(Date.now() - 2 * CONTINUATION_WAKE_MIN_INTERVAL_MS).toISOString());
+    const plan = emptyPlan();
+    const ctx = sessionCtx(mailbox, plan);
+    mockWakeContainer.mockResolvedValue(false);
+    const restore = vi.spyOn(mailbox, 'restoreWorkContinuationResumeAttempt');
+    for (const key of ['S7', 'S8', 'S9a', 'S9b'] as const) await duty(SWEEP_DUTY_INVENTORY[key]).run(ctx);
+    await _settleDetachedWakesForTesting();
+    expect(mockWakeContainer).toHaveBeenCalledTimes(1);
+    expect(restore).not.toHaveBeenCalled();
+    await duty(SWEEP_DUTY_INVENTORY.S7).run(ctx);
+    expect(mailbox.readWorkContinuation()).toEqual(authorized);
+    await duty(SWEEP_DUTY_INVENTORY.S9a).run(ctx);
+    expect(plan.continuationWakeEligible).toBe(false);
+  });
+
+  it('does not charge a wake already in flight when the mailbox open yields', async () => {
+    const { outDb, mailbox } = makeSessionDbs();
+    const authorized = { ...CONTINUATION, resume_attempts: 2 };
+    saveContinuation(outDb, authorized);
+    outDb
+      .prepare("UPDATE session_state SET updated_at = ? WHERE key = 'work_continuation'")
+      .run(new Date(Date.now() - 2 * CONTINUATION_WAKE_MIN_INTERVAL_MS).toISOString());
+    const ctx = sessionCtx(mailbox, emptyPlan({ workContinuation: authorized, continuationWakeEligible: true }), {
+      runIn: async (_window, action) => {
+        const result = await action(mailbox);
+        mockIsContainerSpawning.mockReturnValue(true);
+        return result;
+      },
+    });
+    await duty(SWEEP_DUTY_INVENTORY.S9b).run(ctx);
+    await _settleDetachedWakesForTesting();
+    mockIsContainerSpawning.mockReturnValue(false);
+    await duty(SWEEP_DUTY_INVENTORY.S7).run(ctx);
+    expect(mockWakeContainer).not.toHaveBeenCalled();
+    expect(mailbox.readWorkContinuation()).toEqual(authorized);
+  });
+
+  it('limits each tick to three sends and rotates failed continuation alerts behind older attempts', async () => {
+    await initMigratedTestDb();
+    vi.useFakeTimers({ toFake: ['Date'] });
+    try {
+      for (const id of ['a', 'b', 'c', 'd', 'e', 'f', 'g']) {
+        await queueContinuationAlert(fakeSession(), { ...CONTINUATION, id }, { authorization: id, count: 5 });
+      }
+      mockNotifyOperators.mockResolvedValue(false);
+      for (const expected of [
+        ['a', 'b', 'c'],
+        ['d', 'e', 'f'],
+        ['g', 'a', 'b'],
+        ['c', 'd', 'e'],
+      ]) {
+        vi.setSystemTime(Date.now() + 60_000);
+        mockNotifyOperators.mockClear();
+        await duty(SWEEP_DUTY_INVENTORY.FORK19).run({
+          now: Date.now(),
+          sessions: [],
+          activeContainerSessionIds: new Set(),
+        });
+        expect(mockNotifyOperators.mock.calls.map(([, context]) => context.continuationId)).toEqual(expected);
+      }
+    } finally {
+      vi.useRealTimers();
+      await closeDb();
+    }
+  });
+
+  it.each([
+    { firstSend: true, replace: false },
+    { firstSend: false, replace: false },
+    { firstSend: false, replace: true },
+  ])(
+    'recovers the exhausted task across interruption and retries (delivery $firstSend, slot replaced $replace)',
+    async ({ firstSend, replace }) => {
+      await initMigratedTestDb();
+      const db = getRawDb();
+      db.prepare(
+        "INSERT INTO agent_groups (id, name, folder, created_at) VALUES ('ag-test', 'example', 'example-folder', ?)",
+      ).run(new Date().toISOString());
+      const { outDb, mailbox } = makeSessionDbs();
+      const work = { ...CONTINUATION, source_message_id: undefined, resume_attempts: 2 };
+      saveContinuation(outDb, work);
+      const session = { ...fakeSession(), thread_id: 'system:tasks' };
+      await createSession(session);
+      let raw: string | undefined;
+      for (let n = 0; n < 5; n++) raw = nextContinuationLaunch(work, continuationLaunch(raw, work));
+      db.prepare('UPDATE sessions SET continuation_launch = ? WHERE id = ?').run(raw, session.id);
+      const deliver = () =>
+        duty(SWEEP_DUTY_INVENTORY.FORK19).run({ now: Date.now(), sessions: [], activeContainerSessionIds: new Set() });
+      const tick = async () => {
+        _resetDetachedWakesForTesting();
+        const fresh = db.prepare('SELECT * FROM sessions WHERE id = ?').get(session.id) as Session;
+        const ctx = sessionCtx(mailbox, emptyPlan(), { session: fresh });
+        for (const key of ['S7', 'S8', 'S9a', 'S9b'] as const) await duty(SWEEP_DUTY_INVENTORY[key]).run(ctx);
+        await _settleDetachedWakesForTesting();
+        await deliver();
+        expect(ctx.plan.continuationWakeEligible).toBe(false);
+        expect(mockWakeContainer).not.toHaveBeenCalled();
+        expect(mailbox.readWorkContinuation()).toEqual({
+          ...CONTINUATION,
+          source_message_id: undefined,
+          resume_attempts: 2,
+        });
+      };
+      try {
+        mockNotifyOperators.mockResolvedValueOnce(firstSend).mockResolvedValue(true);
+        mockIsContainerRunning.mockReturnValue(true);
+        await tick();
+        expect(mockNotifyOperators).not.toHaveBeenCalled();
+        mockIsContainerRunning.mockReturnValue(false);
+        await tick();
+        expect(mockNotifyOperators).toHaveBeenCalledTimes(1);
+        expect(mockNotifyOperators).toHaveBeenCalledWith(
+          expect.stringContaining('5 launches without a claim'),
+          {
+            sessionId: session.id,
+            continuationId: work.id,
+          },
+          { requireCompleteDelivery: true },
+        );
+        if (replace) {
+          const replacement = { ...CONTINUATION, id: 'new-id', task: 'different work' };
+          saveContinuation(outDb, replacement);
+          db.prepare('UPDATE sessions SET continuation_launch = NULL WHERE id = ?').run(session.id);
+          _resetDetachedWakesForTesting();
+          await deliver();
+          expect(mockNotifyOperators).toHaveBeenLastCalledWith(
+            expect.stringContaining(work.task),
+            { sessionId: session.id, continuationId: work.id },
+            { requireCompleteDelivery: true },
+          );
+          expect(mailbox.readWorkContinuation()).toEqual(replacement);
+          await deliver();
+        } else {
+          await tick();
+          await tick();
+        }
+        expect(mockNotifyOperators).toHaveBeenCalledTimes(firstSend ? 1 : 2);
+        expect(
+          db.prepare('SELECT task, alerted_at FROM continuation_alerts WHERE session_id = ?').get(session.id),
+        ).toEqual({ task: null, alerted_at: expect.any(String) });
+        expect(continuationLaunch(raw, { ...work, recovery_episode: 1 })).toBeUndefined();
+      } finally {
+        await closeDb();
+      }
+    },
+  );
+
+  it('a runner claim between planning and redispatch invalidates the unclaimed authorization', async () => {
+    const { outDb, mailbox } = makeSessionDbs();
+    const authorized = { ...CONTINUATION, resume_attempts: 1 };
+    const ctx = sessionCtx(mailbox, emptyPlan({ workContinuation: authorized, continuationWakeEligible: true }));
+    const claimed = { ...authorized, runner_id: 'new-owner', phase: 'running' };
+    saveContinuation(outDb, claimed);
+    outDb
+      .prepare("UPDATE session_state SET updated_at = ? WHERE key = 'work_continuation'")
+      .run(new Date(Date.now() - 2 * CONTINUATION_WAKE_MIN_INTERVAL_MS).toISOString());
+    await duty(SWEEP_DUTY_INVENTORY.S9b).run(ctx);
+    await _settleDetachedWakesForTesting();
+    expect(mockWakeContainer).not.toHaveBeenCalled();
+    expect(mailbox.readWorkContinuation()).toEqual(claimed);
+  });
+
+  it('S8 does not clear a replacement queued since the plan read', async () => {
+    const { outDb, mailbox } = makeSessionDbs();
+    const session = { ...fakeSession(), thread_id: 'system:tasks:series-a' };
+    saveContinuation(outDb, { ...CONTINUATION, runner_id: 'old', resume_attempts: 2 });
+    const plan = emptyPlan({ workContinuation: mailbox.readWorkContinuation() });
+    saveContinuation(outDb, { ...CONTINUATION, id: 'replacement', source_message_id: undefined });
+    await duty(SWEEP_DUTY_INVENTORY.S8).run(sessionCtx(mailbox, plan, { session }));
+    expect(mailbox.readWorkContinuation()?.id).toBe('replacement');
+    expect(plan.workContinuation?.id).toBe('replacement');
+  });
+
+  it('S8 preserves a live final attempt, a runner-owned row, and a rearmable chat claim', async () => {
+    const { outDb, mailbox } = makeSessionDbs();
+    const task = { ...fakeSession(), thread_id: 'system:tasks:series-a' };
+    const final = { ...CONTINUATION, source_message_id: undefined, resume_attempts: 2 };
+    const held = { ...final, runner_id: 'owner' };
+    for (const [work, running, session] of [
+      [final, false, task],
+      [held, true, task],
+      [held, false, fakeSession()],
+    ] as const) {
+      mockIsContainerRunning.mockReturnValue(running);
+      saveContinuation(outDb, work);
+      const plan = emptyPlan({ workContinuation: mailbox.readWorkContinuation(), dueCount: 1 });
+      await duty(SWEEP_DUTY_INVENTORY.S8).run(sessionCtx(mailbox, plan, { session }));
+      expect(mailbox.readWorkContinuation()).toEqual(work);
+      expect(plan.workContinuation).toEqual(work);
+    }
+  });
+
   it('S8: the registered recovery parking parks due recovery rows and re-counts the plan', async () => {
     const s8 = duty(SWEEP_DUTY_INVENTORY.S8);
     const { inDb, mailbox } = makeSessionDbs();
@@ -1513,7 +1817,11 @@ describe('registered S7/S8/S9a/S9b/S15/S10 entries reach their bodies', () => {
 
     const plan = emptyPlan({
       dueCount: 2,
-      workContinuation: { ...CONTINUATION, resume_attempts: WORK_CONTINUATION_RESUME_MAX_ATTEMPTS },
+      workContinuation: {
+        ...CONTINUATION,
+        runner_id: 'previous',
+        resume_attempts: WORK_CONTINUATION_RESUME_MAX_ATTEMPTS,
+      },
     });
     await s8.run(sessionCtx(mailbox, plan));
 
@@ -1905,7 +2213,9 @@ describe('host outbound writes yield to a container that takes the session', () 
     const { inDb, outDb, mailbox } = makeSessionDbs();
     // notifyKillCeiling posts only when a user WAS waiting (pendingClaims > 0)
     // and only when it knows where to post, so both preconditions are set here.
-    inDb.prepare('INSERT INTO session_routing VALUES (1, ?, ?, ?)').run('slack', 'C-1', 'T-1');
+    inDb
+      .prepare('INSERT INTO session_routing (id, channel_type, platform_id, thread_id) VALUES (1, ?, ?, ?)')
+      .run('slack', 'C-1', 'T-1');
     outDb
       .prepare("INSERT INTO processing_ack (message_id, status, status_changed) VALUES ('m-live', 'processing', ?)")
       .run(new Date(Date.now() - 2 * 60 * 60_000).toISOString());

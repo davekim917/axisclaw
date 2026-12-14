@@ -1,6 +1,13 @@
 /** Fork-only session_state ops over upstream's state ops. Multi-key read-modify-write takes the outbound handle for a transaction (MailboxOperations has no transaction seam). */
 import { randomUUID } from 'node:crypto';
 
+import { isTaskSession } from '../../db/session-routing.js';
+import { getAgentMailbox } from '../../mailbox/index.js';
+import {
+  continuationAuthorization,
+  isAwaitingContinuationClaim,
+  taskContinuationEndReason,
+} from './continuation-expiry.js';
 import { getOutboundDb } from '../../mailbox/sqlite/connection.js';
 import { sqliteDeleteState, sqliteGetState, sqliteSetState } from '../../mailbox/sqlite/operations.js';
 import { isAdmissibleOutcomeRequestSource } from '../../outcome-reporting-schema.js';
@@ -148,7 +155,7 @@ const LEGACY_PENDING_NEXT_KEY = 'pending_next';
 
 export const WORK_CONTINUATION_CHAIN_MAX = 50;
 export const WORK_CONTINUATION_TASK_MAX_CHARS = 500;
-export const WORK_CONTINUATION_RESUME_MAX_ATTEMPTS = 2;
+export { WORK_CONTINUATION_RESUME_MAX_ATTEMPTS } from './continuation-expiry.js';
 
 export interface WorkContinuation {
   id: string;
@@ -244,6 +251,24 @@ export function getWorkContinuation(): WorkContinuation | undefined {
   return migrateLegacyPendingNext();
 }
 
+function launchExhausted(work: WorkContinuation): boolean {
+  return process.env.NANOCLAW_EXHAUSTED_CONTINUATION === continuationAuthorization(work);
+}
+
+/** Only boot can prove a running claim belongs to a dead predecessor. */
+export function getLiveWorkContinuation(stage: 'boot' | 'poll'): WorkContinuation | undefined {
+  const work = getWorkContinuation();
+  if (work && launchExhausted(work)) return undefined;
+  if (!work || (work.phase === 'running' && stage === 'poll') || !isTaskSession()) return work;
+  const reason = taskContinuationEndReason(work, (id) => getAgentMailbox().operations.getMessageIn(id) != null);
+  if (!reason) return work;
+  if (!clearWorkContinuationIfMatches(work.id)) return getWorkContinuation();
+  console.error(
+    `[agent-runner] Ended durable continuation ${work.id} reason=${reason} phase=${work.phase} attempts=${work.resume_attempts}`,
+  );
+  return undefined;
+}
+
 export function queueWorkContinuation(task: string, sourceMessageId?: string | null): QueueWorkContinuationResult {
   const normalized = task.trim();
   const normalizedSourceMessageId =
@@ -269,12 +294,12 @@ export function queueWorkContinuation(task: string, sourceMessageId?: string | n
 export function isWorkContinuationRunnable(continuation: WorkContinuation, _runnerId: string): boolean {
   // A runner's claim persists across pauses/crashes; a fresh runner may proceed only after the host counts a
   // recovery attempt (or real inbound re-arms the work), so scheduled wakes can't bypass the recovery cap.
-  return continuation.phase === 'queued' && continuation.runner_id === undefined;
+  return isAwaitingContinuationClaim(continuation) && !launchExhausted(continuation);
 }
 
 export function markWorkContinuationRunning(id: string, runnerId: string): WorkContinuation | undefined {
   return getOutboundDb().transaction(() => {
-    const current = getWorkContinuation();
+    const current = getLiveWorkContinuation('poll');
     if (!current || current.id !== id || !isWorkContinuationRunnable(current, runnerId)) return undefined;
     const running: WorkContinuation = { ...current, phase: 'running', runner_id: runnerId };
     setValue(WORK_CONTINUATION_KEY, JSON.stringify(running));
@@ -282,12 +307,17 @@ export function markWorkContinuationRunning(id: string, runnerId: string): WorkC
   })();
 }
 
-export function requeueWorkContinuationIfMatches(id: string, runnerId: string): boolean {
+export function requeueWorkContinuationIfMatches(
+  id: string,
+  runnerId: string,
+  attempt: 'started' | 'unstarted' = 'started',
+): boolean {
   return getOutboundDb().transaction(() => {
     const current = getWorkContinuation();
     if (!current || current.id !== id || current.phase !== 'running' || current.runner_id !== runnerId) return false;
     const queued: WorkContinuation = { ...current, phase: 'queued' };
-    // Keep runner_id even below the cap: only the host (after counting an attempt) or real inbound clears it.
+    // A fence between claiming and submitting the prompt must not spend the authorized attempt.
+    if (attempt === 'unstarted') delete queued.runner_id;
     setValue(WORK_CONTINUATION_KEY, JSON.stringify(queued));
     return true;
   })();

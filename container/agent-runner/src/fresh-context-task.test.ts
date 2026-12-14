@@ -5,18 +5,25 @@
  * Drives the real `runPollLoop` against a provider that records the
  * continuation each query was handed.
  */
-import { describe, it, expect, beforeEach, afterEach } from 'bun:test';
+import { describe, it, expect, beforeEach, afterEach, spyOn } from 'bun:test';
 import { readFileSync } from 'fs';
 
-import { getInboundDb } from './mailbox/sqlite/connection.js';
+import { getInboundDb, getOutboundDb } from './mailbox/sqlite/connection.js';
 import { closeSessionDb, initTestSessionDb } from './modules/mailbox/testing.js';
 import { getContinuation, setContinuation } from './db/session-state.js';
-import type { MessageInRow } from './db/messages-in.js';
+import { extractRouting } from './formatter.js';
+import { getMessageIn, type MessageInRow } from './db/messages-in.js';
 import { MockProvider } from './providers/mock.js';
 import type { AgentQuery, QueryInput } from './providers/types.js';
-import { runPollLoop, selectInTurnFollowUps } from './poll-loop.js';
+import { processQuery, runPollLoop, selectInTurnFollowUps } from './poll-loop.js';
 import { isFreshContextTaskBatch, taskRowFiresFresh } from './fresh-context-task.js';
-import { queueWorkContinuation } from './modules/mailbox/index.js';
+import {
+  getWorkContinuation,
+  getLiveWorkContinuation,
+  queueWorkContinuation,
+  markWorkContinuationRunning,
+  requeueWorkContinuationIfMatches,
+} from './modules/mailbox/index.js';
 
 class RecordingProvider extends MockProvider {
   readonly continuations: Array<string | undefined> = [];
@@ -39,6 +46,14 @@ beforeEach(() => {
 afterEach(() => {
   closeSessionDb();
 });
+
+function taskSession(threadId = 'system:tasks:series-a'): void {
+  const db = getInboundDb();
+  db.exec(
+    'CREATE TABLE IF NOT EXISTS session_routing (id INTEGER PRIMARY KEY, channel_type TEXT, platform_id TEXT, thread_id TEXT)',
+  );
+  db.prepare('INSERT OR REPLACE INTO session_routing (id, thread_id) VALUES (1, ?)').run(threadId);
+}
 
 function insertRow(id: string, kind: 'task' | 'chat', content: object, threadId: string | null = null): void {
   getInboundDb()
@@ -130,6 +145,159 @@ describe('scheduled task fires', () => {
     } finally {
       controller.abort();
       await loop.catch(() => {});
+    }
+  });
+
+  it.each(['system:tasks', 'system:tasks:series-a'])(
+    'ends and logs a spent claim before a fresh fire in %s',
+    async (threadId) => {
+      taskSession(threadId);
+      setContinuation('mock', 'prior-session');
+      const work = {
+        id: 'old',
+        task: 'finish the report',
+        phase: 'queued',
+        chain: 1,
+        resume_attempts: 2,
+        runner_id: 'previous',
+      };
+      getOutboundDb()
+        .prepare("INSERT INTO session_state (key, value, updated_at) VALUES ('work_continuation', ?, ?)")
+        .run(JSON.stringify(work), new Date(Date.now() - 120 * 86_400_000).toISOString());
+      insertRow('t1', 'task', { prompt: 'check the watch' });
+      const provider = new RecordingProvider();
+      const log = spyOn(console, 'error');
+      try {
+        await runOneBatch(provider);
+        expect(provider.continuations).toEqual([undefined]);
+        expect(getWorkContinuation()).toBeUndefined();
+        expect(log).toHaveBeenCalledWith(
+          expect.stringContaining('Ended durable continuation old reason=attempts-exhausted'),
+        );
+      } finally {
+        log.mockRestore();
+      }
+    },
+  );
+
+  it('an unrelated launch preserves exhausted work without claiming it or carrying the old transcript', async () => {
+    taskSession();
+    const work = {
+      id: 'saved',
+      phase: 'queued',
+      task: 'finish export',
+      chain: 1,
+      resume_attempts: 2,
+      recovery_episode: 3,
+    };
+    getOutboundDb()
+      .prepare("INSERT INTO session_state (key, value, updated_at) VALUES ('work_continuation', ?, ?)")
+      .run(JSON.stringify(work), new Date().toISOString());
+    setContinuation('mock', 'prior-session');
+    insertRow('new', 'task', { prompt: 'check the watch' });
+    const prior = process.env.NANOCLAW_EXHAUSTED_CONTINUATION;
+    process.env.NANOCLAW_EXHAUSTED_CONTINUATION = JSON.stringify(['saved', 3, 2]);
+    try {
+      expect(getLiveWorkContinuation('boot')).toBeUndefined();
+      expect(markWorkContinuationRunning('saved', 'new-runner')).toBeUndefined();
+      const provider = new RecordingProvider();
+      await runOneBatch(provider);
+      expect(provider.continuations).toEqual([undefined]);
+      expect(getWorkContinuation()).toEqual(work);
+    } finally {
+      if (prior === undefined) delete process.env.NANOCLAW_EXHAUSTED_CONTINUATION;
+      else process.env.NANOCLAW_EXHAUSTED_CONTINUATION = prior;
+    }
+  });
+
+  it('keeps an authorized final attempt and a running turn, but ends a spent claim or missing task source', () => {
+    taskSession();
+    insertRow('origin', 'task', { prompt: 'first fire' });
+    getInboundDb().exec("UPDATE messages_in SET status = 'completed' WHERE id = 'origin'");
+    const save = (phase: string, runner_id?: string) => {
+      const work = {
+        id: 'last',
+        source_message_id: 'origin',
+        task: 'finish the report',
+        phase,
+        chain: 1,
+        resume_attempts: 2,
+        runner_id,
+      };
+      getOutboundDb()
+        .prepare("INSERT OR REPLACE INTO session_state (key, value, updated_at) VALUES ('work_continuation', ?, ?)")
+        .run(JSON.stringify(work), new Date().toISOString());
+    };
+    save('queued');
+    getOutboundDb()
+      .prepare("UPDATE session_state SET updated_at = ? WHERE key = 'work_continuation'")
+      .run(new Date(Date.now() - 8 * 86_400_000).toISOString());
+    expect(getLiveWorkContinuation('boot')?.id).toBe('last');
+    expect(markWorkContinuationRunning('last', 'active')?.id).toBe('last');
+    expect(getLiveWorkContinuation('poll')?.id).toBe('last');
+    expect(requeueWorkContinuationIfMatches('last', 'active', 'unstarted')).toBe(true);
+    expect(getLiveWorkContinuation('poll')?.id).toBe('last');
+    expect(markWorkContinuationRunning('last', 'active')?.id).toBe('last');
+    expect(requeueWorkContinuationIfMatches('last', 'active')).toBe(true);
+    expect(getLiveWorkContinuation('poll')).toBeUndefined();
+    save('running', 'previous');
+    expect(getLiveWorkContinuation('boot')).toBeUndefined();
+    save('queued');
+    getInboundDb().exec("DELETE FROM messages_in WHERE id = 'origin'");
+    expect(getLiveWorkContinuation('poll')).toBeUndefined();
+    expect(getWorkContinuation()).toBeUndefined();
+  });
+
+  it('drops deleted task work at idle admission without querying the provider', async () => {
+    taskSession();
+    insertRow('origin', 'task', { prompt: 'first fire' });
+    expect(queueWorkContinuation('finish the report', 'origin').accepted).toBe(true);
+    expect(getLiveWorkContinuation('boot')).toBeDefined();
+    getInboundDb().exec("DELETE FROM messages_in WHERE id = 'origin'");
+    const provider = new RecordingProvider();
+    const log = spyOn(console, 'error');
+    const controller = new AbortController();
+    const loop = runPollLoop({ provider, providerName: 'mock', cwd: '/tmp', signal: controller.signal });
+    try {
+      const deadline = Date.now() + 3000;
+      while (getWorkContinuation() && provider.continuations.length === 0 && Date.now() < deadline) await Bun.sleep(10);
+      expect(provider.continuations).toHaveLength(0);
+      expect(getWorkContinuation()).toBeUndefined();
+      expect(log).toHaveBeenCalledWith(expect.stringContaining('reason=source-gone'));
+    } finally {
+      log.mockRestore();
+      controller.abort();
+      await loop;
+    }
+  });
+
+  it.each([true, false])('checks the source at in-query admission (deleted=%s)', async (deleted) => {
+    taskSession();
+    insertRow('origin', 'task', { prompt: 'first fire' });
+    getInboundDb().exec("UPDATE messages_in SET status = 'completed' WHERE id = 'origin'");
+    const routing = extractRouting([getMessageIn('origin')!]);
+    const pushes: string[] = [];
+    async function* events() {
+      yield { type: 'init' as const, continuation: 'prior-session' };
+      expect(queueWorkContinuation('finish the report', 'origin').accepted).toBe(true);
+      if (deleted) getInboundDb().exec("DELETE FROM messages_in WHERE id = 'origin'");
+      yield { type: 'result' as const, text: 'first fire complete' };
+    }
+    const query: AgentQuery = {
+      push: (message) => {
+        pushes.push(message);
+      },
+      end: () => {},
+      abort: () => {},
+      events: events(),
+    };
+    await processQuery(query, routing, ['origin'], 'mock', undefined, 'first fire', undefined, {}, 'runner');
+    if (deleted) {
+      expect(pushes).toEqual([]);
+      expect(getWorkContinuation()).toBeUndefined();
+    } else {
+      expect(pushes).toHaveLength(1);
+      expect(pushes[0]).toContain('finish the report');
     }
   });
 

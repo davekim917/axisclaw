@@ -96,6 +96,7 @@ vi.mock('./container-runtime.js', async (importOriginal) => ({
  */
 const hooks = vi.hoisted(() => ({
   events: [] as string[],
+  queueNext: false,
   /** `getSessionClaim` reports one incarnation behind — a lost CAS. */
   staleRead: false,
   /** `tryClaimSession` rejects — a claim that cannot be recorded. */
@@ -146,6 +147,7 @@ const hooks = vi.hoisted(() => ({
   reset(): void {
     this.waiters = [];
     this.events.length = 0;
+    this.queueNext = false;
     this.runtimeRunning.clear();
     this.runtimeListingFails = false;
     this.runtimeCalls = 0;
@@ -320,10 +322,11 @@ vi.mock('./storage-maintenance-worker.js', async (importOriginal) => {
   };
 });
 
-// Admission always succeeds: the real controller sizes its budget from a
+// The real controller sizes its budget from a
 // `docker info` probe at first use, which a unit test must not make.
 vi.mock('./memory-admission.js', () => {
-  class AlwaysAdmits<T> {
+  class TestAdmission<T> {
+    private queued: T[] = [];
     readonly budgetMb: number;
     constructor(budgetMb: number) {
       this.budgetMb = budgetMb;
@@ -340,11 +343,16 @@ vi.mock('./memory-admission.js', () => {
     hasReservation(): boolean {
       return false;
     }
-    request(_id: string, requestMb: number, _payload: T): MemoryAdmissionResult {
+    request(_id: string, requestMb: number, payload: T): MemoryAdmissionResult {
+      if (hooks.queueNext) {
+        hooks.queueNext = false;
+        this.queued.push(payload);
+        return { status: 'queued', budgetMb: this.budgetMb, requestMb, position: this.queued.length };
+      }
       return { status: 'admitted', budgetMb: this.budgetMb, requestMb };
     }
     release(): T[] {
-      return [];
+      return this.queued.splice(0);
     }
     cancel(): T[] {
       return [];
@@ -353,7 +361,7 @@ vi.mock('./memory-admission.js', () => {
   }
   return {
     MemoryAdmissionController:
-      AlwaysAdmits as unknown as typeof import('./memory-admission.js').MemoryAdmissionController,
+      TestAdmission as unknown as typeof import('./memory-admission.js').MemoryAdmissionController,
   };
 });
 
@@ -381,6 +389,7 @@ import type fs from 'fs';
 import {
   adoptRunningSessions,
   isContainerRunning,
+  isContainerSpawning,
   killContainer,
   stopAllContainers,
   wakeContainer,
@@ -575,6 +584,46 @@ describe('claim-first spawn', () => {
     hooks.reset();
     await closeDb();
   });
+
+  it('counts the actual dequeue launch in the running write, exhausts on five and refuses a sixth', async () => {
+    const id = 'sess-queued-recovery';
+    await seedSession(id);
+    await seedSession('sess-releaser');
+    const out = new BetterSqlite3(path.join(TEST_DATA_DIR, 'v2-sessions', AGENT_GROUP_ID, id, 'outbound.db'));
+    const work = {
+      id: 'saved',
+      phase: 'queued',
+      task: 'finish report',
+      chain: 1,
+      recovery_episode: 3,
+      resume_attempts: 2,
+    };
+    out
+      .prepare("INSERT INTO session_state (key, value, updated_at) VALUES ('work_continuation', ?, ?)")
+      .run(JSON.stringify(work), STAMP);
+    out.close();
+    const read = () => getDb().get<Session>('SELECT * FROM sessions WHERE id = ?', id);
+    await getDb().run(`CREATE TRIGGER require_launch_count BEFORE UPDATE OF container_status ON sessions
+      WHEN NEW.id = 'sess-queued-recovery' AND NEW.container_status = 'running'
+        AND COALESCE(json_extract(NEW.continuation_launch, '$.count'), 0) != COALESCE(json_extract(OLD.continuation_launch, '$.count'), 0) + 1
+      BEGIN SELECT RAISE(ABORT, 'launch missing from running write'); END`);
+    hooks.queueNext = true;
+    expect(await wakeContainer(callerSnapshot(id))).toBe(false);
+    expect((await read())?.continuation_launch).toBeNull();
+    expect(containerSpawned(id)).toBe(false);
+    await wakeContainer(callerSnapshot('sess-releaser'), 'interactive', { guard: () => false });
+    await until(() => containerSpawned(id) && !isContainerSpawning(id), 'dequeued wake never launched');
+    await waitForFinalize(id);
+    expect(JSON.parse((await read())!.continuation_launch!)).toMatchObject({ count: 1, exhausted: false });
+    for (let i = 2; i <= 5; i++) {
+      expect(await wakeContainer(callerSnapshot(id)), wakeFailures().join(', ')).toBe(true);
+      await waitForFinalize(id);
+      expect(JSON.parse((await read())!.continuation_launch!)).toMatchObject({ count: i, exhausted: i === 5 });
+    }
+    expect(await wakeContainer(callerSnapshot(id))).toBe(false);
+    expect(hooks.events.filter((event) => event === `spawn:${id}`)).toHaveLength(5);
+    expect(JSON.parse((await read())!.continuation_launch!)).toMatchObject({ count: 5, exhausted: true });
+  }, 60000);
 
   it('a spawn claims before it touches session runtime state', async () => {
     await seedSession('sess-order');

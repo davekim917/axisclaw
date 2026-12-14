@@ -122,6 +122,7 @@ vi.mock('./db/sessions.js', async (importOriginal) => {
   return {
     ...real,
     getActiveSessions: () => h.sessions,
+    pendingContinuationAlerts: async () => [],
     getSession: (id: string) => h.sessions.find((s) => s.id === id),
     updateSession: () => undefined,
     persistQuietSessionMarks: (
@@ -1411,6 +1412,7 @@ describe('sweep duty registry (S2-PR2)', () => {
     ['duty', 'email-signature-refresh', 'tick:housekeeping', 143],
     ['duty', 'codex-plugin-snapshots', 'tick:housekeeping', 144],
     ['duty', 'local-agents-poster', 'tick:housekeeping', 145],
+    ['duty', 'continuation-alerts', 'tick:housekeeping', 146],
     ['duty', 'wiki-admission-recovery', 'tick:housekeeping', 9500],
     ['sla-observation-hook', 'container-oom-notice', 'sla-observation-hook', 10],
     ['kill-follow-up', 'kill-ceiling-notice', 'kill-follow-up', 10],
@@ -1445,11 +1447,11 @@ describe('sweep duty registry (S2-PR2)', () => {
     // coordination-orphans (seam 4 series A', issue #430),
     // task-failure-escalation, mcp-oauth-refresh, promise-watch,
     // provider-fallback-return, orphan-containers, gate-expiry, open-asks-backstop, approved-run-token-guard, oauth-slot-health, mobile-channel-visibility, codex-login-cutover, email-signature-refresh, host-approval-expiry, local-agents-poster, codex-plugin-snapshots and mcp-oauth-pages.
-    expect(actual).toHaveLength(53);
+    expect(actual).toHaveLength(54);
     const names = new Set(actual.map((r) => r[1]));
-    expect(names.size).toBe(52);
+    expect(names.size).toBe(53);
     expect(names).toEqual(new Set(Object.values(SWEEP_DUTY_INVENTORY)));
-    expect(Object.keys(SWEEP_DUTY_INVENTORY)).toHaveLength(52);
+    expect(Object.keys(SWEEP_DUTY_INVENTORY)).toHaveLength(53);
     // The one duty registered twice is the orphan-claim reset: once in the tail
     // window, once as the post-kill follow-up (rev-3 grounding §2, S17).
     expect(actual.filter((r) => r[1] === SWEEP_DUTY_INVENTORY.S17)).toHaveLength(2);
@@ -1869,12 +1871,12 @@ describe('sweep duty registry (S2-PR2)', () => {
     // `provider-fallback-return` from `sweep-provider-return`. The numbers here
     // said 39/38/38 from before those landed; the tuple comparison above was
     // already right, which is why it never failed. FORK15 `host-approval-expiry` from `sweep-repo-fence` and FORK16 `local-agents-poster` from `local-agents` add two, and FORK17 `codex-plugin-snapshots` one more, and FORK18 `mcp-oauth-pages` from `mcp-oauth` another.
-    expect(actual).toHaveLength(53);
+    expect(actual).toHaveLength(54);
     const names = new Set(actual.map((r) => r[1]));
-    expect(names.size).toBe(52);
+    expect(names.size).toBe(53);
     // The inventory comes from the same fresh instance, not this file's binding.
     expect(names).toEqual(new Set(Object.values(hs.SWEEP_DUTY_INVENTORY)));
-    expect(Object.keys(hs.SWEEP_DUTY_INVENTORY)).toHaveLength(52);
+    expect(Object.keys(hs.SWEEP_DUTY_INVENTORY)).toHaveLength(53);
     expect(actual.filter((r) => r[1] === hs.SWEEP_DUTY_INVENTORY.S17)).toHaveLength(2);
     expect(h.spawns).toEqual([]);
   });

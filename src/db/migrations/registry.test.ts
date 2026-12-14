@@ -160,6 +160,7 @@ describe('central migration registry', () => {
       'desk-triage',
       'user-identity-links',
       'turn-usage-context',
+      'continuation-launch',
     ]);
     const liveSchema = schemaObjects(live);
     // Canary: two empty snapshots compare equal, so assert the query actually

@@ -5,12 +5,19 @@
  */
 import type Database from 'better-sqlite3';
 import { randomUUID } from 'crypto';
+import { isDeepStrictEqual } from 'node:util';
 
 import { parseSqliteUtc } from '../sqlite-utc.js';
+import {
+  continuationAuthorization,
+  isAwaitingContinuationClaim,
+  WORK_CONTINUATION_RESUME_MAX_ATTEMPTS,
+} from './continuation-expiry.js';
 
-export const WORK_CONTINUATION_RESUME_MAX_ATTEMPTS = 2;
+export { WORK_CONTINUATION_RESUME_MAX_ATTEMPTS };
 
 const WORK_CONTINUATION_TASK_MAX_CHARS = 500;
+const MAX_UNCLAIMED_LAUNCHES = 5;
 
 export interface HostWorkContinuation {
   id: string;
@@ -30,6 +37,36 @@ export interface HostWorkContinuation {
  */
 export function hasWorkContinuationRow(outDb: Database.Database): boolean {
   return outDb.prepare("SELECT 1 FROM session_state WHERE key = 'work_continuation'").get() !== undefined;
+}
+
+export function hasUnclaimedRecoveryAuthorization(work: HostWorkContinuation): boolean {
+  return work.resume_attempts > 0 && isAwaitingContinuationClaim(work);
+}
+
+export interface ContinuationLaunch {
+  authorization: string;
+  count: number;
+  launchedAt: string;
+  exhausted: boolean;
+}
+
+export function continuationLaunch(
+  raw: string | null | undefined,
+  work: HostWorkContinuation | null,
+): ContinuationLaunch | undefined {
+  if (!raw || !work || !hasUnclaimedRecoveryAuthorization(work)) return undefined;
+  const launch = JSON.parse(raw) as ContinuationLaunch;
+  return launch.authorization === continuationAuthorization(work) ? launch : undefined;
+}
+
+export function nextContinuationLaunch(work: HostWorkContinuation, prior?: ContinuationLaunch): string {
+  const count = (prior?.count ?? 0) + 1;
+  return JSON.stringify({
+    authorization: continuationAuthorization(work),
+    count,
+    launchedAt: new Date().toISOString(),
+    exhausted: count >= MAX_UNCLAIMED_LAUNCHES,
+  } satisfies ContinuationLaunch);
 }
 
 export function canAttemptContinuationRecovery(continuation: HostWorkContinuation): boolean {
@@ -137,6 +174,26 @@ export function readContinuationRecoveryAttemptAt(
   }
 }
 
+export function prepareContinuationRedispatch(
+  outDb: Database.Database,
+  expected: HostWorkContinuation,
+  minIntervalMs: number,
+): HostWorkContinuation | null {
+  return outDb.transaction(() => {
+    const current = readWorkContinuation(outDb);
+    const now = new Date();
+    if (
+      !current ||
+      !hasUnclaimedRecoveryAuthorization(current) ||
+      !isDeepStrictEqual(current, expected) ||
+      now.getTime() - readContinuationRecoveryAttemptAt(outDb, current) < minIntervalMs
+    )
+      return null;
+    outDb.prepare("UPDATE session_state SET updated_at = ? WHERE key = 'work_continuation'").run(now.toISOString());
+    return current;
+  })();
+}
+
 export function incrementWorkContinuationResumeAttempt(
   outDb: Database.Database,
   expectedId: string,
@@ -147,6 +204,7 @@ export function incrementWorkContinuationResumeAttempt(
       !current ||
       current.id !== expectedId ||
       current.id === 'legacy-pending-next' ||
+      hasUnclaimedRecoveryAuthorization(current) ||
       current.resume_attempts >= WORK_CONTINUATION_RESUME_MAX_ATTEMPTS
     ) {
       return null;

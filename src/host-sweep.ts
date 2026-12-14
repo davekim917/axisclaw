@@ -586,6 +586,7 @@ export const SWEEP_DUTY_INVENTORY: Readonly<Record<string, string>> = {
   FORK16: 'local-agents-poster',
   FORK17: 'codex-plugin-snapshots',
   FORK18: 'mcp-oauth-pages',
+  FORK19: 'continuation-alerts',
   S2: 'processing-ack-sync',
   S3: 'stale-pending-expiry',
   S4: 'pre-wake-orphan-claim-reset',
