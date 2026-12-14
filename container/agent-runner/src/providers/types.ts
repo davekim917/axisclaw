@@ -164,9 +164,16 @@ export interface PromptAttachment {
   url?: string;
 }
 
-export interface QueryInput {
+export interface PromptOrigin {
   /** Mailbox identity survives a released follow-up becoming an opening prompt. */
   inboundMessageIds?: readonly string[];
+  /** The same durable work can start in-stream and resume on a new query after a crash. */
+  workContinuationId?: string;
+  /** A fresh-session retry has a new provider prompt but retains the opening turn's accounting identity. */
+  retryOfPromptId?: string;
+}
+
+export interface QueryInput extends PromptOrigin {
   /** Initial prompt (already formatted by agent-runner). */
   prompt: string;
 
@@ -248,7 +255,7 @@ export interface AgentQuery {
    * Returns the prompt id when the provider tracks prompt ids (see `answeredPrompts`). OpenCode receives most
    * traffic here rather than through `query()`, so attachments must travel on this path too.
    */
-  push(message: string, attachments?: PromptAttachment[], inboundMessageIds?: readonly string[]): string | void;
+  push(message: string, attachments?: PromptAttachment[], origin?: PromptOrigin): string | void;
   /** A POST may have executed even when no terminal response reached the runner. */
   wasSubmitted?(promptId: string): boolean;
   /** Id of the `query()` prompt, when the provider tracks prompt ids. */
@@ -383,6 +390,8 @@ export type ProviderEvent =
        * `settled`. Undefined from a provider that does not track prompt ids.
        */
       answeredPrompts?: string[];
+      /** Set when the provider reserved this turn durably before dispatch. */
+      turnId?: string;
       usage?: TurnUsageInfo | TurnUsageInfo[];
       steps?: number | null;
       rateLimit?: { type: string | null; utilization: number | null; resetsAt: string | null } | null;

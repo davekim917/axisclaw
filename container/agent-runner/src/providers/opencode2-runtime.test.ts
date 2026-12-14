@@ -1,10 +1,12 @@
 import fs from 'node:fs';
 import { createHash } from 'node:crypto';
-import { describe, expect, it, jest, mock, spyOn } from 'bun:test';
+import { afterEach, beforeEach, describe, expect, it, jest, mock, spyOn } from 'bun:test';
 
 import { _resetConfig, _setConfigForTest } from '../config.js';
 import { getInboundDb, getOutboundDb } from '../mailbox/sqlite/connection.js';
+import { openCode2Reservations } from '../modules/mailbox/opencode2-reservations.js';
 import { initTestSessionDb, closeSessionDb } from '../modules/mailbox/testing.js';
+import { getWorkContinuation, queueWorkContinuation } from '../modules/mailbox/session-state.js';
 import { getPendingMessages } from '../db/messages-in.js';
 import { getContinuation, setContinuation } from '../db/session-state.js';
 import { clearStaleProcessingAcks } from '../db/container-state.js';
@@ -138,7 +140,7 @@ function registered(f: ReturnType<typeof fixture>, mismatch = false, open = asyn
       openCode2: {
         lifetime: new AbortController().signal,
         lease: open,
-        reservePrompt: async (_session: string, _signal: AbortSignal, id: string) => (mismatch ? 'msg_other' : id),
+        reservePrompt: mismatch ? () => ({ promptId: 'msg_other', turnId: 'other' }) : openCode2Reservations(),
       },
     };
     const provider = createProvider('opencode2', options);
@@ -233,31 +235,54 @@ describe('OpenCode 2 mailbox follow-ups', () => {
       12000,
     );
   }
-  it('starts a fresh session when only the task-list policy changed', async () => {
-    initTestSessionDb();
+  it('keeps the pushed continue_work owner when a crash after usage replays it as an opening turn', async () => {
+    const { outbound } = initTestSessionDb();
     _setConfigForTest({ provider: 'opencode2' });
-    const first = event(delivery.type);
-    const f = fixture([connected, first, ended('<internal>no reply</internal>'), done]);
-    const provider = registered(f);
-    const query = provider.query.bind(provider);
-    provider.query = (request) => {
-      const turn = query(request);
-      turn.end();
-      return turn;
-    };
     const stop = new AbortController();
-    provider.onExchangeComplete = ({ status }) => {
-      if (status === 'completed') stop.abort();
-    };
-    const old = 'ses_prior';
-    setContinuation('opencode2', old);
-    f.session.get.mockResolvedValueOnce({ id: old, model, location, permissions: rules(true) });
-    f.session.prompt.mockImplementationOnce(async ({ id, sessionID }) => {
-      Object.assign(first.data, { inboxID: id });
-      return { id, sessionID };
-    });
-    pending('settings-change');
     try {
+      const queued = queueWorkContinuation('finish the sample report');
+      if (!queued.accepted) throw new Error('expected a queued continuation');
+      const first = event(delivery.type);
+      const pushed = event(delivery.type);
+      const resumed = event(delivery.type);
+      const answer = ended('<internal>no reply</internal>');
+      const f = fixture([connected, first, answer, done], [connected, pushed, answer, done]);
+      const query = registered(f).query(input);
+      Object.assign(first.data, { inboxID: query.initialPromptId });
+      const push = query.push;
+      query.push = (...args) => {
+        const id = push(...args);
+        Object.assign(pushed.data, { inboxID: id });
+        query.end();
+        return id;
+      };
+      // Freeze the durable state at the crash boundary, after the continuation's usage write.
+      outbound.exec(`CREATE TEMP TRIGGER crash_before_clear BEFORE DELETE ON session_state
+        WHEN OLD.key = 'work_continuation' AND (SELECT count(*) FROM turn_usage) = 2
+        BEGIN SELECT RAISE(IGNORE); END`);
+      await run(query);
+      outbound.exec('DROP TRIGGER crash_before_clear');
+      expect(getWorkContinuation()).toMatchObject({ id: queued.continuation.id, phase: 'running' });
+      const usage = () =>
+        (outbound.prepare('SELECT turn_id FROM turn_usage ORDER BY id').all() as { turn_id: string }[]).map(
+          (row) => row.turn_id,
+        );
+      const [opening, owned] = usage();
+      expect(owned).toBeTruthy();
+      expect(owned).not.toBe(opening);
+
+      // The host counts the attempt and releases the previous runner's claim before respawn.
+      outbound.exec(`UPDATE session_state SET value = json_remove(json_set(value, '$.phase', 'queued', '$.resume_attempts', 1), '$.runner_id')
+        WHERE key = 'work_continuation'`);
+      const retry = fixture([connected, resumed, answer, done]);
+      const provider = registered(retry);
+      retry.session.prompt.mockImplementationOnce(async ({ id, sessionID }) => {
+        Object.assign(resumed.data, { inboxID: id });
+        return { id, sessionID };
+      });
+      provider.onExchangeComplete = ({ status }) => {
+        if (status === 'completed') stop.abort();
+      };
       await runPollLoop({
         provider,
         providerName: 'opencode2',
@@ -265,17 +290,88 @@ describe('OpenCode 2 mailbox follow-ups', () => {
         worktreeBaseline: null,
         signal: AbortSignal.any([stop.signal, AbortSignal.timeout(2500)]),
       });
-      expect(f.session.get).toHaveBeenCalledWith({ sessionID: old }, expect.anything());
-      expect(f.session.update).not.toHaveBeenCalled();
-      expect(f.session.create).toHaveBeenCalledTimes(1);
-      expect(f.session.prompt.mock.calls.map(([p]) => p.sessionID)).toEqual([sessionID]);
-      expect(getContinuation('opencode2')).toBe(sessionID);
+      expect(getWorkContinuation()).toBeUndefined();
+      expect(retry.session.prompt).toHaveBeenCalledTimes(1);
+      expect(resumed.data.inboxID).not.toBe(pushed.data.inboxID);
+      expect(usage()).toEqual([opening, owned, owned]);
+      expect(outbound.prepare('SELECT owner_key FROM opencode2_turns WHERE turn_id=?').get(owned)).toEqual({
+        owner_key: 'work:' + queued.continuation.id,
+      });
     } finally {
       stop.abort();
       closeSessionDb();
       _resetConfig();
     }
   }, 8000);
+
+  it.each(['task-list policy change', 'missing session at POST'])(
+    'starts a fresh session with the same turn owner on %s',
+    async (reason) => {
+      initTestSessionDb();
+      _setConfigForTest({ provider: 'opencode2' });
+      const first = event(delivery.type);
+      const missing = reason === 'missing session at POST';
+      const f = fixture(...(missing ? [[connected]] : []), [
+        connected,
+        first,
+        ended('<internal>no reply</internal>'),
+        done,
+      ]);
+      const provider = registered(f);
+      const query = provider.query.bind(provider);
+      const prompts: string[] = [];
+      provider.query = (request) => {
+        const turn = query(request);
+        prompts.push(turn.initialPromptId!);
+        turn.end();
+        return turn;
+      };
+      const stop = new AbortController();
+      provider.onExchangeComplete = ({ status }) => {
+        if (status === 'completed') stop.abort();
+      };
+      const old = 'ses_prior';
+      setContinuation('opencode2', old);
+      f.session.get.mockResolvedValueOnce({ id: old, model, location, permissions: rules(!missing) });
+      if (missing) f.session.prompt.mockRejectedValueOnce({ _tag: 'SessionNotFoundError' });
+      f.session.prompt.mockImplementationOnce(async ({ id, sessionID }) => {
+        Object.assign(first.data, { inboxID: id });
+        return { id, sessionID };
+      });
+      pending('settings-change');
+      try {
+        await runPollLoop({
+          provider,
+          providerName: 'opencode2',
+          cwd: location.directory,
+          worktreeBaseline: null,
+          signal: AbortSignal.any([stop.signal, AbortSignal.timeout(2500)]),
+        });
+        expect(f.session.get).toHaveBeenCalledWith({ sessionID: old }, expect.anything());
+        expect(f.session.update).not.toHaveBeenCalled();
+        expect(f.session.create).toHaveBeenCalledTimes(1);
+        expect(f.session.prompt.mock.calls.map(([p]) => p.sessionID)).toEqual(missing ? [old, sessionID] : [sessionID]);
+        expect(new Set(prompts).size).toBe(2);
+        const db = getOutboundDb();
+        const turns = db.prepare('SELECT owner_key, turn_id FROM opencode2_turns').all() as {
+          owner_key: string;
+          turn_id: string;
+        }[];
+        expect(turns).toEqual([{ owner_key: prompts[0], turn_id: expect.any(String) }]);
+        const { turn_id } = turns[0];
+        expect(db.prepare('SELECT prompt_id,turn_id FROM opencode2_prompt_reservations ORDER BY rowid').all()).toEqual(
+          (missing ? prompts : prompts.slice(1)).map((prompt_id) => ({ prompt_id, turn_id })),
+        );
+        expect(db.prepare("SELECT turn_id FROM turn_usage WHERE provider='opencode2'").all()).toEqual([{ turn_id }]);
+        expect(getContinuation('opencode2')).toBe(sessionID);
+      } finally {
+        stop.abort();
+        closeSessionDb();
+        _resetConfig();
+      }
+    },
+    8000,
+  );
   it('keeps a throwing push claimed until stale-claim recovery', async () => {
     initTestSessionDb();
     _setConfigForTest({ provider: 'opencode2' });
@@ -316,6 +412,21 @@ describe('OpenCode 2 mailbox follow-ups', () => {
 });
 
 describe('registered OpenCode 2 query', () => {
+  beforeEach(() => {
+    initTestSessionDb();
+  });
+  afterEach(() => closeSessionDb());
+  it('does not dispatch after the mailbox refuses a reservation', async () => {
+    const f = fixture([connected, delivery, done]);
+    const q = registered(f).query(input);
+    getOutboundDb().exec(
+      `CREATE TRIGGER offline BEFORE INSERT ON opencode2_prompt_reservations BEGIN SELECT RAISE(ABORT,'write refused'); END`,
+    );
+    await expect(consume(q.events)).rejects.toThrow('could not persist');
+    expect(f.session.prompt).not.toHaveBeenCalled();
+    expect(getOutboundDb().prepare('SELECT * FROM opencode2_turns').all()).toEqual([]);
+  });
+
   async function abortBehindBusyTurn(setup: (f: ReturnType<typeof fixture>) => void) {
     const first = event(delivery.type);
     const second = event(delivery.type);

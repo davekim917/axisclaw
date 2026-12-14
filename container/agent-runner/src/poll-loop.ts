@@ -107,6 +107,7 @@ import {
   type ProviderEvent,
   type ProviderExchange,
   type PromptAttachment,
+  type PromptOrigin,
 } from './providers/types.js';
 import { autoCommitDirtyWorktrees, type AutoSaveResult } from './worktree-autosave.js';
 import { recordWorktreeInFlight, snapshotWorktrees, type WorktreeBaseline } from './worktree-in-flight.js';
@@ -629,6 +630,7 @@ export async function runPollLoop(config: PollLoopConfig): Promise<void> {
           const runContinuationAttempt = async (attemptPrompt: string): Promise<void> => {
             query = config.provider.query({
               prompt: attemptPrompt,
+              workContinuationId: runningWork.id,
               continuation,
               cwd: config.cwd,
               model: settings.model,
@@ -1096,6 +1098,7 @@ export async function runPollLoop(config: PollLoopConfig): Promise<void> {
         try {
           retryQuery = config.provider.query({
             prompt: retryPrompt,
+            retryOfPromptId: query.initialPromptId,
             attachments: batchAttachments,
             continuation: from,
             cwd: config.cwd,
@@ -1784,13 +1787,18 @@ export async function processQuery(
   let turnIdle = false;
   // Reset at the same push choke point as `turnIdle`.
   let turnStartedAtMs = Date.now();
-  const pushToQuery = (message: string, attachments?: PromptAttachment[], ids?: string[]): string | undefined => {
+  const pushToQuery = (
+    message: string,
+    attachments?: PromptAttachment[],
+    origin?: PromptOrigin,
+  ): string | undefined => {
     turnIdle = false;
     // A pushed turn has no processing claim of its own, so this flag is all that
     // keeps the idle reaper off it.
     setProviderTurnExecuting(true);
     turnStartedAtMs = Date.now();
-    const id = ids && query.wasSubmitted ? query.push(message, attachments, ids) : query.push(message, attachments);
+    const id =
+      origin && query.wasSubmitted ? query.push(message, attachments, origin) : query.push(message, attachments);
     return typeof id === 'string' ? id : undefined;
   };
 
@@ -1846,7 +1854,7 @@ export async function processQuery(
     }
     const prompt = buildWorkContinuationPrompt(running.task);
     log(`Starting durable continuation: ${running.task.slice(0, 120)}`);
-    pushToQuery(prompt);
+    pushToQuery(prompt, undefined, { workContinuationId: running.id });
     archivePrompts.push({ prompt, continuationId: running.id });
   };
 
@@ -2227,7 +2235,7 @@ export async function processQuery(
         const pushedId = pushToQuery(
           runtimeUpdateNote + prompt + midTurnNote + detachedNote,
           extractAttachments(keep),
-          keptIds,
+          { inboundMessageIds: keptIds },
         );
         runtimeUpdateNote = '';
         if (admittedTurn && pushedId) admittedTurn.promptIds = [pushedId];
@@ -2399,7 +2407,7 @@ export async function processQuery(
         // are computed once, before any follow-up push resets turnStartedAtMs;
         // the shared turnId marks a multi-model turn's rows as one turn.
         const turnMeta = {
-          turnId: randomUUID(),
+          turnId: event.turnId ?? randomUUID(),
           steps: event.steps ?? null,
           durationMs: Date.now() - turnStartedAtMs,
           trigger,

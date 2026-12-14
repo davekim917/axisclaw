@@ -1,6 +1,7 @@
 import { createHash, randomUUID } from 'node:crypto';
 import fs from 'node:fs';
 import { memoryContextForSessionStart } from '../memory/session-hook.js';
+import type { openCode2Reservations } from '../modules/mailbox/opencode2-reservations.js';
 import { appendActiveRuntimeContext } from '../runtime-context.js';
 import { taskListEnabled } from '../task-list.js';
 import { OPENCODE_MODEL_SLUG_RE, resolveOpenCodeModelAlias } from './model-vocabulary.js';
@@ -12,7 +13,7 @@ import { InvalidOpenCode2Session } from './opencode2-session.js';
 import { openCode2Pool, type OpenLease } from './opencode2-pool.js';
 import { registerProvider } from './provider-registry.js';
 import { ProviderRequestRejectedError } from './types.js';
-import type { AgentProvider, ProviderEvent, ProviderOptions, PromptAttachment } from './types.js';
+import type { AgentProvider, ProviderEvent, ProviderOptions, PromptAttachment, PromptOrigin } from './types.js';
 
 const SHUTDOWN_MS = 15_000;
 
@@ -20,7 +21,7 @@ export type OpenCode2Options = ProviderOptions & {
   openCode2?: {
     lease: OpenLease;
     lifetime: AbortSignal;
-    reservePrompt(sessionID: string, signal: AbortSignal, id: string): Promise<string>;
+    reservePrompt: ReturnType<typeof openCode2Reservations>;
   };
 };
 
@@ -75,8 +76,9 @@ function provider(options: OpenCode2Options): AgentProvider {
       }
       let wake: (() => void) | undefined;
       const submitted = new Set<string>();
-      const queue: { id: string; text: string; attachments?: PromptAttachment[] }[] = [];
-      function push(text: string, attachments?: PromptAttachment[], ids?: readonly string[]) {
+      const queue: { id: string; ownerKey: string; text: string; attachments?: PromptAttachment[] }[] = [];
+      function push(text: string, attachments?: PromptAttachment[], origin: PromptOrigin = {}) {
+        const ids = origin.inboundMessageIds;
         signal.throwIfAborted();
         if (ended) throw new Error('OpenCode 2 query ended');
         // Formatting changes on replay, including the mid-turn reminder. Only the claimed rows identify the input.
@@ -87,11 +89,14 @@ function provider(options: OpenCode2Options): AgentProvider {
                 .update(JSON.stringify([...ids].sort()))
                 .digest('hex')
             : randomUUID());
-        queue.push({ id, text, attachments });
+        const ownerKey = origin.workContinuationId
+          ? 'work:' + origin.workContinuationId
+          : (origin.retryOfPromptId ?? id);
+        queue.push({ id, text, attachments, ownerKey });
         wake?.();
         return id;
       }
-      const initialPromptId = push(input.prompt, input.attachments, input.inboundMessageIds);
+      const initialPromptId = push(input.prompt, input.attachments, input);
       const events = async function* (): AsyncGenerator<ProviderEvent> {
         let failure: unknown;
         let timer: ReturnType<typeof setTimeout> | undefined;
@@ -142,6 +147,7 @@ function provider(options: OpenCode2Options): AgentProvider {
                 }
               },
             }).map((file) => ({ uri: file.url, name: file.filename }));
+            let turnId: string | undefined;
             let steps = 0;
             const pending: ProviderEvent[] = [];
             let notify = Promise.withResolvers<void>();
@@ -159,11 +165,21 @@ function provider(options: OpenCode2Options): AgentProvider {
                 signal,
                 taskList: taskListEnabled(),
                 async reservePrompt(sessionID, signal) {
-                  const reserved = await bindings.reservePrompt(sessionID, signal, next.id);
+                  try {
+                    const reserved = bindings.reservePrompt(sessionID, signal, next.id, next.ownerKey);
+                    if (reserved.promptId !== next.id || !reserved.turnId)
+                      throw new ProviderRequestRejectedError('OpenCode 2 prompt reservation mismatch');
+                    turnId = reserved.turnId;
+                  } catch (cause) {
+                    signal.throwIfAborted();
+                    if (cause instanceof ProviderRequestRejectedError) throw cause;
+                    throw new ProviderRequestRejectedError('OpenCode 2 could not persist the turn before submission', {
+                      cause,
+                    });
+                  }
                   signal.throwIfAborted();
-                  if (reserved !== next.id) throw new Error('OpenCode 2 prompt reservation mismatch');
                   emit({ type: 'init', continuation: sessionID });
-                  return reserved;
+                  return next.id;
                 },
                 onSubmission: (sent) => {
                   if (!sent) {
@@ -213,6 +229,7 @@ function provider(options: OpenCode2Options): AgentProvider {
               type: 'result',
               text: result.text,
               answeredPrompts: [result.id],
+              turnId,
               steps: steps || null,
             };
             submitted.delete(result.id);

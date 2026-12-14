@@ -1,4 +1,5 @@
 import { expect, it } from 'bun:test';
+import { Database } from 'bun:sqlite';
 import { execFileSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import fs from 'node:fs';
@@ -7,6 +8,8 @@ import path from 'node:path';
 
 import { allowNetwork, allowSubprocess, allowWritesTo } from '../test-hermeticity.js';
 import { MEMORY_SESSION_HOOK } from '../memory/session-hook.js';
+import { openCode2Reservations } from '../modules/mailbox/opencode2-reservations.js';
+import { applyOutboundPragmas } from '../mailbox/sqlite/connection.js';
 import { createProvider } from './factory.js';
 import './opencode2.js';
 import type { OpenCode2Options } from './opencode2.js';
@@ -775,6 +778,12 @@ it.skipIf(!isolated || !managed)(
     ];
     using fixture = loopbackModel(calls);
     for (const inject of [false, true]) {
+      const filePath = path.join(root, 'outbound.db');
+      using writer = new Database(filePath);
+      applyOutboundPragmas(writer);
+      const reservePrompt = openCode2Reservations(writer);
+      using observer = new Database(filePath, { readonly: true });
+      const owners = new Map<string, string>();
       lower('other');
       const { env, plugins } = openCode2HostLaunch(source);
       expect(env.PATH).toBe('/usr/local/bin:/usr/bin:/bin');
@@ -847,9 +856,25 @@ it.skipIf(!isolated || !managed)(
               OpenCode.make,
             );
             await verifyReady(lease, false);
-            return lease;
+            const original = lease.client.session;
+            return {
+              ...lease,
+              client: {
+                ...lease.client,
+                session: {
+                  ...original,
+                  prompt(args, options) {
+                    const row = observer
+                      .prepare('SELECT turn_id FROM opencode2_prompt_reservations WHERE session_id=? AND prompt_id=?')
+                      .get(args.sessionID, args.id) as { turn_id: string } | null;
+                    if (row) owners.set(args.id, row.turn_id);
+                    return original.prompt(args, options);
+                  },
+                },
+              },
+            };
           },
-          reservePrompt: async (_session, _signal, id) => id,
+          reservePrompt,
         },
       };
       const provider = createProvider('opencode2', options);
@@ -895,9 +920,12 @@ it.skipIf(!isolated || !managed)(
           continuation ??= inits[0].continuation;
           expect(inits.map((e) => e.continuation)).toEqual([continuation, continuation]);
           expect(events.some((e) => e.type === 'activity')).toBe(true);
+          expect(owners.get(query.initialPromptId!)).toBeTruthy();
+          expect(owners.get(pushed as string)).toBeTruthy();
+          expect(owners.get(query.initialPromptId!)).not.toBe(owners.get(pushed as string));
           expect(events.filter((e) => e.type === 'result')).toMatchObject([
-            { text: 'finished', answeredPrompts: [query.initialPromptId] },
-            { text: 'finished', answeredPrompts: [pushed] },
+            { text: 'finished', answeredPrompts: [query.initialPromptId], turnId: owners.get(query.initialPromptId!) },
+            { text: 'finished', answeredPrompts: [pushed], turnId: owners.get(pushed as string) },
           ]);
           expect(fixture.systems.at(-1)).toContain('Use the orchid fixture');
           expect(fixture.systems.at(-1)).toContain('## Workgroup Memory');
