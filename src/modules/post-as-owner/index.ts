@@ -23,6 +23,7 @@ import {
   registerApprovalResolvedHandler,
   requestApprovalOutcome,
 } from '../approvals/primitive.js';
+import { OWNER_APPROVAL_WINDOW_MS, formatApprovalWindow } from '../approvals/window.js';
 import { NOBODY_WATCHING, cardBodyBudget, chatlessCardBudget, chatlessSender, taskBrief } from '../bash-gate/index.js';
 import { resolveUserChannelType } from '../permissions/user-dm.js';
 import { sessionIsOwnerSafe } from '../permissions/task-slack-subject.js';
@@ -31,7 +32,6 @@ import { ownerApiFor, ownerPostAgent } from './owner-api.js';
 
 const REQUEST_ACTION = 'request_post_as_owner';
 const POST_AS_OWNER_APPROVAL = 'post-as-owner';
-const CARD_TTL_MS = 60 * 60 * 1000;
 const REQUEST_ID_RE = /^[A-Za-z0-9._-]{1,64}$/;
 const CHANNEL_RE = /^[CDG][A-Z0-9]{6,}$/;
 const TS_RE = /^\d{9,11}\.\d{6}$/;
@@ -219,6 +219,13 @@ function decide(input: GuardInput) {
   return HOLD('the owner or an admin approves this exact post');
 }
 
+/** A card posted before cards carried their own deadline promised an hour. */
+const UNDATED_CARD_WINDOW_MS = 60 * 60 * 1000;
+
+function cardDeadlineMs(card: PendingApproval): number {
+  return card.expires_at !== null ? Date.parse(card.expires_at) : Date.parse(card.created_at) + UNDATED_CARD_WINDOW_MS;
+}
+
 function grantCoversRequest(grant: PendingApproval, input: GuardInput): boolean {
   let was: Record<string, unknown>;
   try {
@@ -227,7 +234,7 @@ function grantCoversRequest(grant: PendingApproval, input: GuardInput): boolean 
   } catch {
     return false;
   }
-  if (Date.now() - Date.parse(grant.created_at) > CARD_TTL_MS) return false;
+  if (Date.now() >= cardDeadlineMs(grant)) return false;
   const req = parse(input.payload);
   if (typeof req === 'string') return false;
   const now = held(req, {
@@ -277,7 +284,7 @@ function cardBody(req: Request, size: number | undefined, sha: string | undefine
       : '';
     parts.push(`Post to ${where}${alsoChannel}, exactly:`, fence(req.text));
   }
-  parts.push(`_${who} Reject, or no answer within ${CARD_TTL_MS / 60_000} min, sends nothing._`);
+  parts.push(`_${who} Reject, or no answer within ${formatApprovalWindow(OWNER_APPROVAL_WINDOW_MS)}, sends nothing._`);
   return parts.join('\n\n');
 }
 
@@ -321,6 +328,7 @@ async function requestHold(content: Record<string, unknown>, session: Session): 
     title,
     question,
     ...delivery,
+    expiresAt: new Date(Date.now() + OWNER_APPROVAL_WINDOW_MS).toISOString(),
   });
   if (outcome === 'posted') {
     await withExistingMailboxSession(session.agent_group_id, session.id, (m) => m.markPending(req.requestId));

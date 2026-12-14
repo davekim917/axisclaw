@@ -641,11 +641,46 @@ describe('a post with no send', () => {
     });
   });
 
-  it('an approval older than an hour sends nothing', async () => {
-    await request('sess-1', { requestId: 'req-old', op: 'post', channel: 'C0EXAMPLE9', text: TEXT });
+  it('an approval three hours after the request still sends', async () => {
+    await request('sess-1', { requestId: 'req-late', op: 'post', channel: 'C0EXAMPLE9', text: TEXT });
     await getDb().run(
       'UPDATE pending_approvals SET created_at = ? WHERE request_id = ?',
-      new Date(Date.now() - 61 * 60 * 1000).toISOString(),
+      new Date(Date.now() - 3 * 60 * 60 * 1000).toISOString(),
+      'req-late',
+    );
+    await click('req-late', 'slack-example-labs:owner');
+
+    expect(sent.map((s) => s.call)).toEqual(['postMessage']);
+  });
+
+  it('a card records its own four-hour deadline when it is posted', async () => {
+    const before = Date.now();
+    await request('sess-1', { requestId: 'req-dated', op: 'post', channel: 'C0EXAMPLE9', text: TEXT });
+    const row = await getDb().get<{ expires_at: string | null }>(
+      'SELECT expires_at FROM pending_approvals WHERE request_id = ?',
+      'req-dated',
+    );
+    expect(Date.parse(row!.expires_at!) - before).toBeGreaterThanOrEqual(4 * 60 * 60 * 1000);
+    expect(Date.parse(row!.expires_at!) - Date.now()).toBeLessThanOrEqual(4 * 60 * 60 * 1000);
+  });
+
+  it('a card posted before cards carried a deadline keeps the hour it promised', async () => {
+    await request('sess-1', { requestId: 'req-undated', op: 'post', channel: 'C0EXAMPLE9', text: TEXT });
+    await getDb().run(
+      'UPDATE pending_approvals SET created_at = ?, expires_at = NULL WHERE request_id = ?',
+      new Date(Date.now() - 2 * 60 * 60 * 1000).toISOString(),
+      'req-undated',
+    );
+    await click('req-undated', 'slack-example-labs:owner');
+
+    expect(sent).toEqual([]);
+  });
+
+  it('an approval after the card’s stored deadline sends nothing, however recently the card was posted', async () => {
+    await request('sess-1', { requestId: 'req-old', op: 'post', channel: 'C0EXAMPLE9', text: TEXT });
+    await getDb().run(
+      'UPDATE pending_approvals SET expires_at = ? WHERE request_id = ?',
+      new Date(Date.now() - 60 * 1000).toISOString(),
       'req-old',
     );
     await click('req-old', 'slack-example-labs:owner');

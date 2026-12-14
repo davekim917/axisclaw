@@ -154,7 +154,13 @@ async function seedSession(): Promise<void> {
   initSessionFolder('ag-1', 'sess-1');
 }
 
-async function runDestructiveGate(label: string, requestId: string, command?: string, summary?: string): Promise<void> {
+async function runDestructiveGate(
+  label: string,
+  requestId: string,
+  command?: string,
+  summary?: string,
+  extra: Record<string, unknown> = {},
+): Promise<void> {
   const handler = getDeliveryAction('request_destructive_gate');
   const session = await getSession('sess-1');
   expect(handler).toBeDefined();
@@ -169,6 +175,7 @@ async function runDestructiveGate(label: string, requestId: string, command?: st
       command:
         command ??
         'CREATE OR REPLACE PROCEDURE HOOLI_PLATFORM.MASTER._LONG_TEST_SP() RETURNS STRING LANGUAGE SQL AS $$ SELECT 1; $$',
+      ...extra,
     },
     session!,
   );
@@ -1039,6 +1046,95 @@ describe('a gate whose container restarted', () => {
     }
   });
 
+  describe('the window the hook names', () => {
+    const HOUR = 60 * MINUTE;
+    const postedQuestion = (): string =>
+      (JSON.parse(mocks.deliver.mock.calls[0][4] as string) as { question: string }).question;
+
+    it('keeps the card open as long as the hook waits, up to four hours, and says so', async () => {
+      vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+      try {
+        mocks.deliver.mockResolvedValue('pm-1');
+        mocks.containerName = container(3);
+        const id = request(0, 'w4');
+        await runDestructiveGate('Drop database', id, undefined, undefined, { waitMs: 4 * HOUR });
+
+        expect(postedQuestion()).toContain('_Reject, or no answer within 4 hours, cancels the destructive command._');
+        expect(await openGateDeadlineMs('sess-1')).toBe(Number(id.split('-')[1]) + 4 * HOUR + 2 * MINUTE);
+        await vi.advanceTimersByTimeAsync(3 * HOUR);
+        expect(gateAck(id)).toEqual({ status: 'pending', error: null });
+        await vi.advanceTimersByTimeAsync(HOUR + 1000);
+        expect(gateAck(id)).toEqual({ status: 'failed', error: 'Destructive gate timed out after 4 hours.' });
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
+    it.each([
+      ['no wait', {}, 62],
+      ['a wait of zero', { waitMs: 0 }, 62],
+      ['a wait given as text', { waitMs: '14400000' }, 62],
+      ['a wait past four hours', { waitMs: 24 * HOUR }, 4 * 60 + 2],
+    ])('dates a request naming %s by the window the host allows it', async (_what, extra, minutes) => {
+      mocks.deliver.mockResolvedValue('pm-1');
+      mocks.containerName = container(3);
+      const id = request(0, 'wx');
+      await runDestructiveGate('Drop database', id, undefined, undefined, extra);
+      expect(await openGateDeadlineMs('sess-1')).toBe(Number(id.split('-')[1]) + minutes * MINUTE);
+    });
+
+    it('keeps an approved card holding its container awake until the answer is written', async () => {
+      mocks.deliver.mockResolvedValue('pm-1');
+      mocks.containerName = container(200);
+      const id = request(180, 'wa');
+      await runDestructiveGate('Drop database', id, undefined, undefined, { waitMs: 4 * HOUR });
+      const card = await getPendingApprovalByRequestId(id);
+      expect(await transitionPendingApprovalStatus(card!.approval_id, 'pending', 'approved')).toBe(true);
+
+      expect(await openGateDeadlineMs('sess-1')).toBe(Number(id.split('-')[1]) + 4 * HOUR + 2 * MINUTE);
+    });
+
+    it('refuses an approval that lands after the window, when a restart dropped its timer', async () => {
+      mocks.deliver.mockResolvedValue('pm-1');
+      mocks.containerName = container(3);
+      const id = request(0, 'wl');
+      await runDestructiveGate('Drop database', id, undefined, undefined, { waitMs: 4 * HOUR });
+      _dropGateTimersForTesting();
+      const card = await getPendingApprovalByRequestId(id);
+      vi.useFakeTimers({ toFake: ['Date'] });
+      try {
+        vi.setSystemTime(Date.now() + 4 * HOUR + MINUTE);
+        await resolveApprovalFromHost(card!.approval_id, 'approve', 'slack:admin-1');
+        expect(gateAck(id)).toEqual({ status: 'failed', error: 'Destructive gate timed out after 4 hours.' });
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
+    it('takes a fractional wait, as the plugin core derives it from Bun’s process clock, as the window it names', async () => {
+      mocks.deliver.mockResolvedValue('pm-1');
+      mocks.containerName = container(3);
+      const id = request(0, 'wf');
+      const waitMs = performance.timeOrigin + 4 * HOUR - Date.now();
+      expect(Number.isInteger(waitMs)).toBe(false);
+      await runDestructiveGate('Drop database', id, undefined, undefined, { waitMs });
+      expect(await openGateDeadlineMs('sess-1')).toBe(Number(id.split('-')[1]) + Math.floor(waitMs) + 2 * MINUTE);
+    });
+
+    it('expires a four-hour card after a host restart only when its four hours are up', async () => {
+      mocks.deliver.mockResolvedValue('pm-1');
+      mocks.containerName = container(3);
+      const id = request(0, 'wr');
+      await runDestructiveGate('Drop database', id, undefined, undefined, { waitMs: 4 * HOUR });
+      _dropGateTimersForTesting();
+
+      expect(await expireOverdueGates(Date.now() + 2 * HOUR)).toBe(0);
+      expect(gateAck(id)).toEqual({ status: 'pending', error: null });
+      expect(await expireOverdueGates(Date.now() + 4 * HOUR + MINUTE)).toBe(1);
+      expect(gateAck(id)).toEqual({ status: 'failed', error: 'Destructive gate timed out after 4 hours.' });
+    });
+  });
+
   it('never dates a gate’s deadline later than an hour past when the host posted it', async () => {
     mocks.deliver.mockResolvedValue('pm-1');
     mocks.containerName = container(3);
@@ -1406,6 +1502,19 @@ describe('who may answer a gate card posted in the work thread', () => {
     expect(gateAck('gate-prod')).toEqual({ status: 'delivered', error: null });
 
     expect(await getPendingApprovalsByAction('gate-withdraw')).toEqual([]);
+  });
+
+  it('writes the approval before closing a Withdraw offer, so a slow close cannot outlast the waiting hook', async () => {
+    await fileGate('request_prod_gate', 'gate-prod');
+    await offerGateWithdraw('sess-1', MEMBER);
+    expect(await getPendingApprovalsByAction('gate-withdraw')).toHaveLength(1);
+    let ackWhenOfferClosed: unknown = 'offer never closed';
+    mocks.deliver.mockImplementation(async (...args: unknown[]) => {
+      if (String(args[4]).includes('nothing to withdraw')) ackWhenOfferClosed = gateAck('gate-prod');
+      return 'pm-edit';
+    });
+    await clickApprove('gate-prod', 'admin');
+    expect(ackWhenOfferClosed).toEqual({ status: 'delivered', error: null });
   });
 
   it('offers someone who cannot answer the gate one Withdraw only they can press, which ends the gate like Reject', async () => {

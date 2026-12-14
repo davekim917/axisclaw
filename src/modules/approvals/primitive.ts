@@ -343,6 +343,8 @@ export interface RequestApprovalOptions {
    * be posted, the card goes with `withoutIt` as its question, or, without that, no card is and the agent is told why.
    */
   before?: ApprovalBefore;
+  /** When the card stops being answerable: a click after it is refused when the row is claimed. Default: never. */
+  expiresAt?: string;
 }
 
 /** A message with files that goes where a card goes, just before it. */
@@ -497,6 +499,7 @@ export async function requestApprovalOutcome(opts: RequestApprovalOptions): Prom
     thread_id: destination.threadId,
     instance: destination.instance ?? null,
     approver_user_id: answerer,
+    expires_at: opts.expiresAt ?? null,
   });
   // Honour the reservation BEFORE anything is posted: false here is the
   // action-scoped unique index refusing a second live row for this requestId.

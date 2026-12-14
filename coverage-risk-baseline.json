@@ -232,6 +232,7 @@
     "src/modules/approvals/reason-capture.ts": 78,
     "src/modules/approvals/release-ship-scope.ts": 100,
     "src/modules/approvals/response-handler.ts": 73.68,
+    "src/modules/approvals/window.ts": 100,
     "src/modules/approved-run/card.ts": 98.93,
     "src/modules/approved-run/classify.ts": 100,
     "src/modules/approved-run/execute.ts": 95.65,

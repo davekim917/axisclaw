@@ -70,8 +70,11 @@ function registeredPreToolUse(): HookEntry[] {
   return (captured?.hooks as Record<string, HookEntry[]> | undefined)?.PreToolUse ?? [];
 }
 
+/** Every Bash hook across its entries, with the rewrite (the main entry's last, the one emitter) chained last. */
 function registeredBashHooks(): HookCallback[] {
-  return registeredPreToolUse().find((e) => e.matcher === 'Bash')?.hooks ?? [];
+  const [main, ...others] = registeredPreToolUse().filter((e) => e.matcher === 'Bash');
+  if (!main) return [];
+  return [...main.hooks.slice(0, -1), ...others.flatMap((e) => e.hooks), ...main.hooks.slice(-1)];
 }
 
 /** Run the list threading `updatedInput` forward; record what each hook was given. */

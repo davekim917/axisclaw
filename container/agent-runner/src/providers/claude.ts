@@ -24,6 +24,7 @@ import { marketplaceSubPlugins } from '../plugin-marketplace.js';
 import { recordRateLimitSamples, type AccountIdentity, type RateLimitSample } from '../modules/mailbox/index.js';
 import { getCredentialRefusals, setCredentialRefusals } from '../modules/mailbox/session-state.js';
 import type { MemorySessionHookRegistration } from '../memory/session-hook.js';
+import { GATE_HOOK_KILL_MARGIN_S, MAX_GATE_WAIT_MS, UNNAMED_GATE_WAIT_MS } from '../gate-wait.js';
 import { appendActiveRuntimeContext } from '../runtime-context.js';
 import { recordContextTokens, recordServedModel, recordSubagent } from '../turn-status.js';
 
@@ -1040,7 +1041,7 @@ export function createBlockCodexCompanionHook(): HookCallback {
 // Email gate: agent-initiated Gmail sends via the gws CLI need admin approval before they run. The helper verbs
 // (+send/+reply/+reply-all/+forward) and the raw `users (messages|drafts) send` form send identically, so both are
 // gated; creating a draft is not. Direct REST, SDK and SMTP sends are out of reach at this layer (only the egress
-// proxy could catch them). The approval wait is up to 60 minutes and must match host-side BASH_GATE_TIMEOUT_MS.
+// proxy could catch them).
 export const GWS_EMAIL_SEND_RE =
   /\bgws\s+gmail\s+(?:\+(?:send|reply|reply-all|forward)|users\s+(?:messages|drafts)\s+send)\b/;
 /** Inline mirror of email-gate-core.ts (the fail-closed fallback cannot import it); keep in sync. */
@@ -1290,6 +1291,8 @@ function shellCwd(pre: PreToolUseHookInput): string | undefined {
  * the action, so any other value here gives one Codex email two cards.
  */
 const EMAIL_GATE_ACTION = 'request_bash_gate';
+/** An SDK callback hook is killed at its matcher's timeout, which the Bash matcher below sets from this wait. */
+const IN_PROCESS_GATE_WAIT_MS = MAX_GATE_WAIT_MS;
 const HOST_REFUSED_BEFORE_CARD = 'Email send refused before any card:';
 
 export function createEmailGateHook(opts?: {
@@ -1298,7 +1301,10 @@ export function createEmailGateHook(opts?: {
    * adapter gates the same tool call.
    */
   sharedApprovalClaim?: boolean;
+  /** How long to wait for the answer, filed so the host keeps the card open no longer. Unnamed waits are an hour. */
+  waitMs?: number;
 }): HookCallback {
+  const waitMs = opts?.waitMs;
   return async (input) => {
     const pre = input as PreToolUseHookInput;
     const command = (pre.tool_input as { command?: string })?.command;
@@ -1361,6 +1367,7 @@ export function createEmailGateHook(opts?: {
       // The host previews a bounded head+tail and keeps the full command in the approval record.
       command: evalCommand,
       ...(claimKey ? { toolUseId } : {}),
+      ...(waitMs !== undefined ? { waitMs } : {}),
     };
 
     const decide = (ack: Awaited<ReturnType<typeof awaitDeliveryAck>>, receipt: string) => {
@@ -1388,7 +1395,7 @@ export function createEmailGateHook(opts?: {
         if (peer && binding.peerRequestMatches(peer, claim.requestId, request)) {
           // A peer staged this card: wait on ITS decision so the human answers once.
           const receipt = binding.gateRequestReceipt(peer);
-          return decide(await awaitDeliveryAck(claim.requestId, 60 * 60 * 1000), receipt);
+          return decide(await awaitDeliveryAck(claim.requestId, waitMs ?? UNNAMED_GATE_WAIT_MS), receipt);
         }
       }
       // We own the claim, or nobody published in time: stage below. Two cards beats no gate.
@@ -1417,7 +1424,7 @@ export function createEmailGateHook(opts?: {
     }
     if (claimKey && claimApi) claimApi.publishGateClaim(claimKey, requestId);
 
-    return decide(await awaitDeliveryAck(requestId, 60 * 60 * 1000), receipt);
+    return decide(await awaitDeliveryAck(requestId, waitMs ?? UNNAMED_GATE_WAIT_MS), receipt);
   };
 }
 
@@ -2265,10 +2272,21 @@ export class ClaudeProvider implements AgentProvider {
                 createBlockSnowflakeConnectorHook(),
                 createBlockGitCloneHook(),
                 createBlockCodexCompanionHook(),
-                ...(pluginOwnsBashEmailGate ? [] : [createEmailGateHook()]),
                 createBashCommandRewriteHook({ closeStdin: true }),
               ],
             },
+            // A callback that throws (an ack it cannot read) proceeds unless its matcher blocks on failure, and this
+            // provider bypasses the permission prompt that would otherwise follow, so the send gate has its own entry.
+            ...(pluginOwnsBashEmailGate
+              ? []
+              : [
+                  {
+                    matcher: 'Bash',
+                    timeout: IN_PROCESS_GATE_WAIT_MS / 1000 + GATE_HOOK_KILL_MARGIN_S,
+                    onFailure: 'block' as const,
+                    hooks: [createEmailGateHook({ waitMs: IN_PROCESS_GATE_WAIT_MS })],
+                  },
+                ]),
             // NO MATCHER, deliberately: `preToolUseHook` records `container_state` for EVERY tool and enforces
             // SDK_DISALLOWED_TOOLS, which no Bash matcher would reach.
             // DO NOT DROP THIS ENTRY IN A MERGE RESOLUTION; claude.preToolUse-registration.test.ts asserts it is here.

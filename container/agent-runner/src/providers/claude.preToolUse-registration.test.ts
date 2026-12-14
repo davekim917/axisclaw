@@ -21,7 +21,7 @@
  * captured through the same `mock.module` idiom claude.spawnEndToEnd.test.ts
  * uses, so it fails on a dropped ENTRY as well as on a dropped import.
  */
-import { describe, it, expect, mock } from 'bun:test';
+import { describe, it, expect, mock, spyOn } from 'bun:test';
 import type { HookCallback } from '@anthropic-ai/claude-agent-sdk';
 
 let captured: Record<string, unknown> | null = null;
@@ -112,5 +112,78 @@ describe('the live task list is the main agent’s alone', () => {
   it('lets the main thread through, including an --agent session (agent_type without agent_id)', async () => {
     expect(await call({})).toEqual({ continue: true });
     expect(await call({ agent_type: 'main-role' })).toEqual({ continue: true });
+  });
+});
+
+describe('the in-process email send gate fails closed', () => {
+  type GateEntry = HookEntry & { timeout?: number; onFailure?: string };
+  const EMAIL_STUB_CORE = new URL('./__test-fixtures__/email-gate-core-stub.ts', import.meta.url).pathname;
+
+  it('sits in its own Bash entry that blocks on a callback failure, which an unreadable ack causes', async () => {
+    const gated = hookTable('PreToolUse').filter((e) => (e as GateEntry).onFailure === 'block') as GateEntry[];
+    expect(gated.map((e) => [e.matcher, e.timeout, e.hooks.length])).toEqual([['Bash', 4 * 60 * 60 + 60, 1]]);
+
+    const messagesOut = await import('../db/messages-out.js');
+    const sessionRouting = await import('../db/session-routing.js');
+    const deliveryAcks = await import('../db/delivery-acks.js');
+    const { resetGuardCorePathsForTest, setGuardCorePathsForTest } = await import('../guard-core-paths.js');
+    setGuardCorePathsForTest({ emailGate: EMAIL_STUB_CORE });
+    const spies = [
+      spyOn(messagesOut, 'writeMessageOut').mockImplementation(() => 1),
+      spyOn(sessionRouting, 'getSessionRouting').mockImplementation(() => null as never),
+      spyOn(deliveryAcks, 'awaitDeliveryAck').mockRejectedValue(new Error('SQLITE_IOERR: disk I/O error')),
+    ];
+    try {
+      const input = {
+        hook_event_name: 'PreToolUse',
+        tool_name: 'Bash',
+        tool_input: { command: 'gws gmail +send STUB_EMAIL_GATE --to person8@fixture1.example.com' },
+      };
+      await expect(
+        gated[0].hooks[0](input as never, undefined, { signal: new AbortController().signal }),
+      ).rejects.toThrow('SQLITE_IOERR');
+    } finally {
+      for (const s of spies) s.mockRestore();
+      resetGuardCorePathsForTest();
+    }
+  });
+});
+
+describe('the in-process email send gate the provider registers', () => {
+  it('files and waits the four-hour window', async () => {
+    const EMAIL_STUB_CORE = new URL('./__test-fixtures__/email-gate-core-stub.ts', import.meta.url).pathname;
+    const gated = hookTable('PreToolUse').filter((e) => (e as { onFailure?: string }).onFailure === 'block');
+    expect(gated).toHaveLength(1);
+
+    const messagesOut = await import('../db/messages-out.js');
+    const sessionRouting = await import('../db/session-routing.js');
+    const deliveryAcks = await import('../db/delivery-acks.js');
+    const { resetGuardCorePathsForTest, setGuardCorePathsForTest } = await import('../guard-core-paths.js');
+    setGuardCorePathsForTest({ emailGate: EMAIL_STUB_CORE });
+    const filed: Array<Record<string, unknown>> = [];
+    const waited: number[] = [];
+    const spies = [
+      spyOn(messagesOut, 'writeMessageOut').mockImplementation((row: { content: string }) => {
+        filed.push(JSON.parse(row.content) as Record<string, unknown>);
+        return 1;
+      }),
+      spyOn(sessionRouting, 'getSessionRouting').mockImplementation(() => null as never),
+      spyOn(deliveryAcks, 'awaitDeliveryAck').mockImplementation(async (_id: string, timeoutMs: number) => {
+        waited.push(timeoutMs);
+        return null;
+      }),
+    ];
+    try {
+      const input = {
+        hook_event_name: 'PreToolUse',
+        tool_name: 'Bash',
+        tool_input: { command: 'gws gmail +send STUB_EMAIL_GATE --to person8@fixture1.example.com' },
+      };
+      await gated[0].hooks[0](input as never, undefined, { signal: new AbortController().signal });
+      expect([filed.map((r) => r.waitMs), waited]).toEqual([[4 * 60 * 60 * 1000], [4 * 60 * 60 * 1000]]);
+    } finally {
+      for (const s of spies) s.mockRestore();
+      resetGuardCorePathsForTest();
+    }
   });
 });

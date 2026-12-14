@@ -202,12 +202,14 @@ describe('E3 createEmailGateHook', () => {
   let staged: Array<{ id: string } & Record<string, unknown>>;
   let ackToReturn: deliveryAcks.DeliveryAck | null;
   let ackedRequestId: string | null;
+  let ackedTimeoutMs: number | null;
   const spies: Array<{ mockRestore: () => void }> = [];
 
   beforeEach(() => {
     staged = [];
     ackToReturn = { status: 'delivered' };
     ackedRequestId = null;
+    ackedTimeoutMs = null;
     spies.length = 0;
     spies.push(
       spyOn(messagesOut, 'writeMessageOut').mockImplementation((row: { id: string; content: string }) => {
@@ -227,8 +229,9 @@ describe('E3 createEmailGateHook', () => {
       })),
     );
     spies.push(
-      spyOn(deliveryAcks, 'awaitDeliveryAck').mockImplementation(async (messageId: string) => {
+      spyOn(deliveryAcks, 'awaitDeliveryAck').mockImplementation(async (messageId: string, timeoutMs: number) => {
         ackedRequestId = messageId;
+        ackedTimeoutMs = timeoutMs;
         return approvedAsFiled(ackToReturn, staged, messageId);
       }),
     );
@@ -354,6 +357,20 @@ describe('E3 createEmailGateHook', () => {
       'gws gmail +send STUB_EMAIL_GATE --to person8@fixture1.example.com',
     );
     expect([r.permissionDecision, r.permissionDecisionReason]).toEqual(['deny', refusal]);
+  });
+
+  it.each([
+    ['four hours, filed', 4 * 60 * 60 * 1000, 4 * 60 * 60 * 1000, 4 * 60 * 60 * 1000],
+    ['none, so an unfiled hour', undefined, undefined, 60 * 60 * 1000],
+  ])('a hook given a wait of %s holds the send that long', async (_what, waitMs, filed, waited) => {
+    setGuardCorePathsForTest({ emailGate: EMAIL_STUB_CORE });
+    delete process.env.NANOCLAW_IS_SCHEDULED_TASK;
+    ackToReturn = { status: 'delivered' };
+    await runBashHook(
+      createEmailGateHook({ waitMs }),
+      'gws gmail +send STUB_EMAIL_GATE --to person8@fixture1.example.com',
+    );
+    expect([gateCard()?.waitMs, ackedTimeoutMs]).toEqual([filed, waited]);
   });
 
   it('approved ack → allow (round-trip both directions)', async () => {

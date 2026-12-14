@@ -46,9 +46,17 @@ import {
   type ApprovalDeclined,
   type ApprovalHandlerContext,
 } from '../approvals/primitive.js';
+import { OWNER_APPROVAL_WINDOW_MS, formatApprovalWindow } from '../approvals/window.js';
 
-// Approvers are often in a meeting when the card lands.
-const BASH_GATE_TIMEOUT_MS = 60 * 60 * 1000;
+// A request that names no window comes from a hook that predates it, and that hook waits one hour.
+const LEGACY_GATE_WAIT_MS = 60 * 60 * 1000;
+
+/** How long the hook that filed a request waits for its answer, which is as long as its card may stay open. */
+function gateWindowMs(waitMs: unknown): number {
+  return typeof waitMs === 'number' && Number.isFinite(waitMs) && waitMs >= 1
+    ? Math.min(Math.floor(waitMs), OWNER_APPROVAL_WINDOW_MS)
+    : LEGACY_GATE_WAIT_MS;
+}
 const GATE_CARD_TITLE_MAX_CHARS = 140;
 // The card body (summary, command preview, footer) is budgeted in UTF-16 units so
 // that both the posted card and its approve/reject edit (title, body and resolution
@@ -83,6 +91,8 @@ interface BashGatePayload {
   sessionId: string;
   /** The receipt of the request this card was rendered from; absent on cards posted before receipts existed. */
   receipt?: string;
+  /** The filing hook's wait; absent on cards posted before hooks named one. */
+  windowMs?: number;
 }
 
 /**
@@ -177,6 +187,7 @@ export function cardBodyBudget(platformId: string | undefined, title: string): n
 
 function buildCardBody(
   category: GateCategory,
+  windowMs: number,
   summary: string,
   command: string,
   budget: number,
@@ -184,9 +195,8 @@ function buildCardBody(
   /** Heads a card that does not stand alone: where the whole message is, when the summary cuts it. */
   lead: string | null = null,
 ): { body: string; standsAlone: boolean } {
-  const timeoutMinutes = BASH_GATE_TIMEOUT_MS / 60_000;
   const who = category.adminClickOnly ? ' Only an owner or admin of this agent can approve.' : '';
-  const footer = `_Reject, or no answer within ${timeoutMinutes} min, cancels the ${category.kindNoun.toLowerCase()}.${who}_`;
+  const footer = `_Reject, or no answer within ${formatApprovalWindow(windowMs)}, cancels the ${category.kindNoun.toLowerCase()}.${who}_`;
   const separator = '\n\n';
   for (const alone of [standalone.fullSummary, standalone.pureSend ? summary : null]) {
     if (alone === null) continue;
@@ -350,6 +360,7 @@ function postDescription(summary: string, postFields: unknown): string {
  */
 async function chatlessCard(
   category: GateCategory,
+  windowMs: number,
   session: Session,
   title: string,
   post: {
@@ -367,7 +378,7 @@ async function chatlessCard(
   // As on main: a background post is carded only when the hook read the exact text it sends.
   if (!hasText) return `${NOBODY_WATCHING} The post's text could not be read from the command to show on a card.`;
 
-  const footer = `_Reject, or no answer within ${BASH_GATE_TIMEOUT_MS / 60_000} min, cancels the ${category.kindNoun}._`;
+  const footer = `_Reject, or no answer within ${formatApprovalWindow(windowMs)}, cancels the ${category.kindNoun}._`;
   // No line of the task's prompt: it can be the very command the card must not show.
   const card = (body: string) => ['_Asked by a background task with no conversation_', body, footer].join('\n\n');
   const dmChannel = await resolveUserChannelType(approverUserId);
@@ -403,10 +414,8 @@ function createGateHandler(category: GateCategory) {
       log.info('Gate request from a replaced container refused', { sessionId: session.id, requestId });
       return { deferAck: true };
     }
-    const remainingMs = Math.min(
-      BASH_GATE_TIMEOUT_MS,
-      (requestedAtMs(requestId) ?? Date.now()) + BASH_GATE_TIMEOUT_MS - Date.now(),
-    );
+    const windowMs = gateWindowMs(content.waitMs);
+    const remainingMs = Math.min(windowMs, (requestedAtMs(requestId) ?? Date.now()) + windowMs - Date.now());
     if (remainingMs <= 0) {
       await writeGateAck(session, requestId, 'timeout', EXPIRED_BEFORE_POSTED_ERROR);
       log.info('Gate request expired before it was posted', { sessionId: session.id, requestId });
@@ -433,7 +442,7 @@ function createGateHandler(category: GateCategory) {
     const textInFile =
       category.summaryMayStandForCommand === true && content.textInFile === true && wholeEmail !== null;
     const cardCommand = category.withoutCommand ? '' : command;
-    let card = buildCardBody(category, summary, cardCommand, budget, standalone);
+    let card = buildCardBody(category, windowMs, summary, cardCommand, budget, standalone);
     // The whole request as its card would show it with no command; null when the hook gave no summary that stands alone.
     const shownWhole =
       typeof content.summary === 'string' && content.summary.trim()
@@ -443,7 +452,7 @@ function createGateHandler(category: GateCategory) {
         : null;
     let chatless: { approverUserId: string; question: string } | null = null;
     if (!session.messaging_group_id) {
-      const decided = await chatlessCard(category, session, title, {
+      const decided = await chatlessCard(category, windowMs, session, title, {
         shown: textInFile ? null : shownWhole,
         summary,
         sendParts: content.sendParts,
@@ -469,6 +478,7 @@ function createGateHandler(category: GateCategory) {
           ? shownWhole === null ||
             !buildCardBody(
               category,
+              windowMs,
               summary,
               '',
               budget,
@@ -493,7 +503,7 @@ function createGateHandler(category: GateCategory) {
     const timer = setTimeout(() => {
       void (async () => {
         pendingTimeouts.delete(requestId);
-        await expireGate(category, session.id, requestId, session);
+        await expireGate(category, session.id, requestId, session, windowMs);
       })().catch((err) => {
         log.error(`${category.logPrefix} gate timeout handler failed`, { requestId, err });
       });
@@ -508,6 +518,7 @@ function createGateHandler(category: GateCategory) {
       command,
       sessionId: session.id,
       receipt,
+      windowMs,
     };
 
     // A card that does not stand alone shows a cut summary, and a command preview drops the middle of a long command.
@@ -520,10 +531,17 @@ function createGateHandler(category: GateCategory) {
             // A post keeps its card when the file cannot be posted: the card then describes the post.
             ...(category.withoutCommand?.what === 'post'
               ? {
-                  withoutIt: buildCardBody(category, postDescription(summary, content.postFields), '', budget, {
-                    pureSend: true,
-                    fullSummary: null,
-                  }).body,
+                  withoutIt: buildCardBody(
+                    category,
+                    windowMs,
+                    postDescription(summary, content.postFields),
+                    '',
+                    budget,
+                    {
+                      pureSend: true,
+                      fullSummary: null,
+                    },
+                  ).body,
                 }
               : {}),
           }
@@ -531,6 +549,7 @@ function createGateHandler(category: GateCategory) {
     if (before)
       card = buildCardBody(
         category,
+        windowMs,
         summary,
         cardCommand,
         budget,
@@ -601,16 +620,34 @@ function createApprovalHandler(logPrefix: string) {
     }
     clearPending(p.requestId);
     sessionsWithActiveGates.delete(p.sessionId);
-    await closeWithdrawOffers(ctx.approval.approval_id);
-
     const session = await getSession(p.sessionId);
     if (!session) {
       log.warn(`${logPrefix} gate approval for unknown session`, { sessionId: p.sessionId, requestId: p.requestId });
       return;
     }
 
+    // Judged just before the answer is written, with nothing awaited between: a host restart drops the timer, and a
+    // click in the window's last moments must not record an approval the hook has already stopped waiting for.
+    const windowMs = cardWindowMs(ctx.approval);
+    if (Date.now() >= gateAskedAtMs(ctx.approval) + windowMs) {
+      try {
+        await writeGateAck(
+          session,
+          p.requestId,
+          'timeout',
+          `${logPrefix} gate timed out after ${formatApprovalWindow(windowMs, 'minutes')}.`,
+        );
+        await releaseActiveGate(p.sessionId, ctx.approval.approval_id);
+      } catch (err) {
+        log.warn('Failed to settle a gate answered after its window', { requestId: p.requestId, err });
+      }
+      log.info(`${logPrefix} gate approved after its window; nothing ran`, { requestId: p.requestId, userId });
+      return { declined: '🕒 This was answered after its approval window closed, so nothing ran.' };
+    }
+
     // Only invoked on Approve; Reject is handled in response-handler.ts.
     await writeGateAck(session, p.requestId, 'approved', undefined, typeof p.receipt === 'string' ? p.receipt : null);
+    await closeWithdrawOffers(ctx.approval.approval_id);
     log.info(`${logPrefix} gate approved`, { requestId: p.requestId, userId });
     // Best-effort, never awaited: an awaited rejection whose fallback notify
     // also fails leaves the approval row clickable, replaying the ack.
@@ -698,6 +735,7 @@ async function expireGate(
   sessionId: string,
   requestId: string,
   session: Session | undefined,
+  windowMs: number,
   rowRequired = false,
 ): Promise<boolean> {
   const pending = await getApprovalByRequestId(requestId, sessionId, category.approvalAction);
@@ -715,7 +753,7 @@ async function expireGate(
         session,
         requestId,
         'timeout',
-        `${category.logPrefix} gate timed out after ${BASH_GATE_TIMEOUT_MS / 60_000} minutes.`,
+        `${category.logPrefix} gate timed out after ${formatApprovalWindow(windowMs, 'minutes')}.`,
       );
     } catch (err) {
       if (!(err instanceof SessionDbMissingError || err instanceof SessionDbUnopenableError)) throw err;
@@ -724,7 +762,7 @@ async function expireGate(
   if (pending && !rejected) {
     await editApprovalCard(
       pending,
-      `🕒 *${pending.title}* — timed out\n\nNo approval received within ${BASH_GATE_TIMEOUT_MS / 60_000} minutes. The ${category.kindNoun} was not run.`,
+      `🕒 *${pending.title}* — timed out\n\nNo approval received within ${formatApprovalWindow(windowMs, 'minutes')}. The ${category.kindNoun} was not run.`,
     );
     await deletePendingApproval(pending.approval_id);
   }
@@ -733,7 +771,7 @@ async function expireGate(
 }
 
 /**
- * Expires gates whose hour has passed with no timer left to do it (a host restart drops every armed timer), and
+ * Expires gates whose window has passed with no timer left to do it (a host restart drops every armed timer), and
  * finishes any gate already claimed as expired whose cleanup failed part-way.
  */
 export async function expireOverdueGates(now: number = Date.now()): Promise<number> {
@@ -743,7 +781,7 @@ export async function expireOverdueGates(now: number = Date.now()): Promise<numb
       if (!p.session_id || pendingTimeouts.has(p.request_id)) continue;
       // A superseded gate is closed by its replacement; only one whose close never finished is left to tidy here.
       if (p.status === 'superseded') {
-        if (gateAskedAtMs(p) + BASH_GATE_TIMEOUT_MS + GATE_HOOK_MARGIN_MS > now) continue;
+        if (gateAskedAtMs(p) + cardWindowMs(p) + GATE_HOOK_MARGIN_MS > now) continue;
         try {
           await editApprovalCard(p, supersededCardText(p));
           await deletePendingApproval(p.approval_id);
@@ -755,7 +793,7 @@ export async function expireOverdueGates(now: number = Date.now()): Promise<numb
       }
       if (
         (p.status === 'approved' || p.status === 'rejected') &&
-        gateAskedAtMs(p) + BASH_GATE_TIMEOUT_MS + GATE_HOOK_MARGIN_MS <= now
+        gateAskedAtMs(p) + cardWindowMs(p) + GATE_HOOK_MARGIN_MS <= now
       ) {
         try {
           await closeAbandonedGate(category, p);
@@ -765,10 +803,13 @@ export async function expireOverdueGates(now: number = Date.now()): Promise<numb
         }
         continue;
       }
-      const overdue = p.status === 'pending' && gateAskedAtMs(p) + BASH_GATE_TIMEOUT_MS <= now;
+      const overdue = p.status === 'pending' && gateAskedAtMs(p) + cardWindowMs(p) <= now;
       if (!overdue && p.status !== 'expired') continue;
       try {
-        if (await expireGate(category, p.session_id, p.request_id, await getSession(p.session_id), true)) expired++;
+        if (
+          await expireGate(category, p.session_id, p.request_id, await getSession(p.session_id), cardWindowMs(p), true)
+        )
+          expired++;
       } catch (err) {
         log.warn('Failed to expire an overdue gate', { approvalId: p.approval_id, err });
       }
@@ -839,6 +880,16 @@ const EXPIRED_BEFORE_POSTED_ERROR = 'The approval window ran out before this req
 // The plugin's gate hook waits a minute past the host's timeout for the decision it writes.
 const GATE_HOOK_MARGIN_MS = 2 * 60 * 1000;
 
+/** The window the card was posted with. */
+function cardWindowMs(p: PendingApproval): number {
+  try {
+    return gateWindowMs((JSON.parse(p.payload) as Partial<BashGatePayload>).windowMs);
+    // eslint-disable-next-line no-catch-all/no-catch-all -- an unreadable payload names no window
+  } catch {
+    return LEGACY_GATE_WAIT_MS;
+  }
+}
+
 /** Never later than the host's post time, so a future-dated id cannot stretch a gate. */
 function gateAskedAtMs(p: PendingApproval): number {
   const postedAt = Date.parse(p.created_at);
@@ -852,10 +903,14 @@ function gateAskedAtMs(p: PendingApproval): number {
  */
 export async function openGateDeadlineMs(sessionId: string): Promise<number | null> {
   let deadline: number | null = null;
-  for (const p of await getPendingApprovalsBySession(sessionId)) {
-    if (!isGateAction(p.action) || filedByEarlierContainer(sessionId, p.request_id)) continue;
-    const at = gateAskedAtMs(p) + BASH_GATE_TIMEOUT_MS + GATE_HOOK_MARGIN_MS;
-    if (Number.isFinite(at)) deadline = Math.max(deadline ?? at, at);
+  for (const category of GATE_CATEGORIES) {
+    for (const p of await getPendingApprovalsByAction(category.approvalAction)) {
+      // An approved gate still counts until its row is gone: its hook has not read the answer until the ack is written.
+      if (p.session_id !== sessionId || (p.status !== 'pending' && p.status !== 'approved')) continue;
+      if (filedByEarlierContainer(sessionId, p.request_id)) continue;
+      const at = gateAskedAtMs(p) + cardWindowMs(p) + GATE_HOOK_MARGIN_MS;
+      if (Number.isFinite(at)) deadline = Math.max(deadline ?? at, at);
+    }
   }
   return deadline;
 }
