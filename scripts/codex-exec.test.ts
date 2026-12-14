@@ -477,6 +477,18 @@ describe('codex-exec.sh', () => {
       expect(fs.existsSync(path.join(ctx.home, '.codex-secondary', 'batch-writes.log'))).toBe(false);
     });
 
+    it('never transfers third-party plugin trust even with identical hashes', () => {
+      const ctx = setup(['.codex', '.codex-secondary']);
+      hooks(ctx, '.codex');
+      hooks(ctx, '.codex-secondary', (rows) =>
+        rows.map((h) => (h.source === 'plugin' ? { ...h, pluginId: 'guard@mkt', trustStatus: 'untrusted' } : h)),
+      );
+      const r = run(ctx, ['--check-fallback']);
+      expect(r.status).toBe(3);
+      expect(r.stderr).toContain('HOOK TRUST DRIFT');
+      expect(fs.existsSync(path.join(ctx.home, '.codex-secondary', 'batch-writes.log'))).toBe(false);
+    });
+
     it('never trusts under the fallback a hook the current home does not trust', () => {
       const ctx = setup(['.codex', '.codex-secondary']);
       hooks(ctx, '.codex', (rows) => rows.map((h) => (h.source === 'plugin' ? { ...h, trustStatus: 'untrusted' } : h)));

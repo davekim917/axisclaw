@@ -7,6 +7,7 @@ import { execFile } from 'child_process';
 import fs from 'fs';
 import os from 'os';
 import path from 'path';
+import { fileURLToPath } from 'url';
 import { promisify } from 'util';
 
 import { requestCodexPluginSnapshotRefresh } from './codex-plugin-snapshots.js';
@@ -14,6 +15,7 @@ import { syncCodexLocalMarketplacePluginCache, syncCodexSubagents } from './code
 import { refreshMaterializedCodexSkills } from './codex-skill-materialize.js';
 import { getDeliveryAdapter } from './delivery.js';
 import { vendorDesignArtifactLoop } from './design-artifact-loop-vendor.js';
+import { withFileLock } from './file-lock.js';
 import { onHostShutdown, onHostStart } from './host-lifecycle.js';
 import { isPathInside } from './inbox-safety.js';
 import { log } from './log.js';
@@ -25,6 +27,10 @@ const INTERVAL_MS = 60 * 60 * 1000;
 const STARTUP_DELAY_MS = 5 * 60 * 1000; // let the host settle after boot
 const GIT_PULL_TIMEOUT_MS = 30_000;
 const CODEX_MARKETPLACE_UPGRADE_TIMEOUT_MS = 60_000;
+const HOOK_SET = fileURLToPath(
+  new URL('../container/skills/pr-review-loop/scripts/codex-hook-set.mjs', import.meta.url),
+);
+const HOOK_TRUST = 'Codex hook trust';
 const CLAUDE_PLUGIN_TIMEOUT_MS = 60_000;
 const NPM_CI_TIMEOUT_MS = 5 * 60_000;
 const DEFAULT_NOTIFY_TIMEOUT_MS = 60_000;
@@ -60,7 +66,7 @@ export interface PluginUpdaterDeps {
 
 export interface UpdateResult {
   plugin: string;
-  changed: boolean;
+  changed: boolean | null;
   error?: string;
 }
 
@@ -226,8 +232,12 @@ export async function runPluginUpdates(): Promise<UpdateResult[]> {
 
   log.info('Plugin updater: scanning', { count: repos.length });
   const results = await Promise.all(repos.map((name) => updatePlugin(path.join(pluginsRoot, name), name)));
+  const bootstrap = results.find((r) => r.plugin === 'bootstrap');
   if (results.some((r) => r.changed)) {
     await refreshCodexPluginSurfaces();
+  }
+  const trust = bootstrap && !bootstrap.error ? await refreshCodexHookTrust() : [];
+  if (results.some((r) => r.changed)) {
     void requestCodexPluginSnapshotRefresh({
       reason: 'plugin-update',
       repos: results.filter((r) => r.changed).map((r) => r.plugin),
@@ -236,7 +246,165 @@ export async function runPluginUpdates(): Promise<UpdateResult[]> {
   if (results.some((r) => r.plugin === 'design-artifact-loop' && r.changed)) {
     vendorDesignArtifactLoopIfPresent();
   }
-  return [...results, ...(await updateHostPlugins(pluginsRoot))];
+  return [...results, ...trust, ...(await updateHostPlugins(pluginsRoot))];
+}
+
+const BOOTSTRAP_ORIGIN = 'https://github.com/davekim917/bootstrap.git';
+
+interface BootstrapPlugin {
+  id: string;
+  name: string;
+  directory: string;
+}
+
+async function bootstrapVerifier(repo: string, sha: string, plugins: BootstrapPlugin[]) {
+  const git = async (...args: string[]) =>
+    (
+      await execFileAsync('git', ['--no-replace-objects', ...args], {
+        cwd: repo,
+        timeout: GIT_PULL_TIMEOUT_MS,
+      })
+    ).stdout;
+  const manifest = '.agents/plugins/marketplace.json';
+  const dirs = new Set<string>();
+  for (const directory of new Set(plugins.map((p) => p.directory))) {
+    if (!/^plugins\/[\w.-]+$/.test(directory)) throw new Error('Unexpected Bootstrap plugin directory: ' + directory);
+    const config = JSON.parse(await git('show', sha + ':' + directory + '/.codex-plugin/plugin.json'));
+    if (
+      config.hooks != null ||
+      (await git('ls-tree', '--name-only', sha, '--', directory + '/hooks/hooks.json')).trim()
+    )
+      dirs.add(directory);
+  }
+  const tree = await git('ls-tree', '-rz', sha, '--', manifest, ...dirs);
+  const files = new Map<string, string>();
+  for (const row of tree.split('\0').filter(Boolean)) {
+    const match = /^100(?:644|755) blob ([a-f0-9]{40})\t(.+)$/s.exec(row);
+    if (!match) throw new Error('Unsupported Bootstrap tree entry: ' + row);
+    files.set(match[2], match[1]);
+  }
+  if (!files.has(manifest)) throw new Error('Missing canonical Bootstrap marketplace');
+  const ids = new Set(plugins.filter((p) => dirs.has(p.directory)).map((p) => p.id));
+  async function verify() {
+    if ((await gitHead(repo)) !== sha) throw new Error('Bootstrap HEAD differs from canonical main');
+    for (const directory of dirs) {
+      const root = path.join(repo, directory);
+      if (fs.realpathSync(root) !== root) throw new Error('Linked Bootstrap plugin: ' + directory);
+      for (const entry of fs.readdirSync(root, { recursive: true, withFileTypes: true })) {
+        if (entry.isDirectory()) continue;
+        const file = path.relative(repo, path.join(entry.parentPath, entry.name));
+        if (!entry.isFile() || !files.has(file)) throw new Error('Unexpected Bootstrap plugin file: ' + file);
+      }
+    }
+    const paths = [...files.keys()];
+    for (const file of paths) {
+      const full = path.join(repo, file);
+      if (!fs.lstatSync(full, { throwIfNoEntry: false })?.isFile() || fs.realpathSync(full) !== full)
+        throw new Error('Missing or linked Bootstrap file: ' + file);
+    }
+    const hashes = (await git('hash-object', '--no-filters', '--', ...paths)).trim().split('\n');
+    for (const [i, file] of paths.entries()) {
+      if (hashes[i] !== files.get(file)) throw new Error('Bootstrap bytes differ from canonical main: ' + file);
+    }
+  }
+  return { ids, verify };
+}
+
+async function hookSet(home: string, ...args: string[]): Promise<string> {
+  const { stdout } = await execFileAsync(process.execPath, [HOOK_SET, ...args], {
+    cwd: os.homedir(),
+    timeout: 150_000,
+    env: { ...process.env, CODEX_HOME: home },
+  });
+  return stdout;
+}
+
+export async function refreshCodexHookTrust(): Promise<UpdateResult[]> {
+  const root = os.homedir();
+  const primary = path.join(root, '.codex');
+  const repo = path.join(root, 'plugins/bootstrap');
+  if (!fs.existsSync(path.join(primary, 'config.toml'))) return [];
+  try {
+    if (!fs.lstatSync(primary).isDirectory()) throw new Error('unexpected primary home link');
+    return await withFileLock(path.join(primary, '.bootstrap-install.lock'), async () => {
+      const { stdout } = await execFileAsync(
+        'git',
+        ['ls-remote', '--exit-code', '--refs', BOOTSTRAP_ORIGIN, 'refs/heads/main'],
+        {
+          cwd: root,
+          env: pullEnv(),
+          timeout: GIT_PULL_TIMEOUT_MS,
+        },
+      );
+      const sha = /^([0-9a-f]{40})\trefs\/heads\/main$/.exec(stdout.trim())?.[1];
+      if (!sha) throw new Error('No canonical main SHA for Bootstrap');
+      if ((await gitHead(repo)) !== sha) throw new Error('Bootstrap HEAD differs from canonical main');
+
+      const backups = fs
+        .readdirSync(root)
+        .filter((name) => /^\.codex-(?:(?:host-)?secondary|[\w-]+-fallback|containers-[\w-]+)$/.test(name));
+      const homes = new Map<string, BootstrapPlugin[] | null>();
+      for (const name of [...backups, '.codex']) {
+        const home = path.join(root, name);
+        const config = fs.lstatSync(path.join(home, 'config.toml'), { throwIfNoEntry: false });
+        if (!config) continue;
+        if (!fs.lstatSync(home).isDirectory() || !config.isFile())
+          throw new Error('unexpected home or config link: ' + home);
+        const discovered = JSON.parse(await hookSet(home, '--discover', home, repo)) as BootstrapPlugin[];
+        const plugins = path.join(home, 'plugins');
+        if (fs.lstatSync(plugins, { throwIfNoEntry: false })?.isSymbolicLink()) {
+          if (home === primary || fs.realpathSync(plugins) !== path.join(primary, 'plugins'))
+            throw new Error('unexpected plugin link: ' + plugins);
+          homes.set(home, null);
+        } else homes.set(home, discovered);
+      }
+      const primaryPlugins = homes.get(primary);
+      if (!primaryPlugins) throw new Error('Primary Codex home unavailable after discovery');
+      const { ids: hooked, verify } = await bootstrapVerifier(
+        repo,
+        sha,
+        [...homes.values()].flatMap((p) => p ?? []),
+      );
+      await verify();
+      // Refresh the primary last so a broken independent backup leaves its working cache intact.
+      for (const [home, plugins] of homes) {
+        if (!plugins?.length) continue;
+        await hookSet(home, '--refresh', home, repo, JSON.stringify(plugins.map((p) => p.name)));
+        await verify();
+      }
+      const primaryIds = primaryPlugins.map((p) => p.id).filter((id) => hooked.has(id));
+      const results: UpdateResult[] = [];
+      for (const [home, available] of [...homes].reverse()) {
+        const ids = available ? available.map((p) => p.id).filter((id) => primaryIds.includes(id)) : primaryIds;
+        const plugin = HOOK_TRUST + ' ' + path.basename(home);
+        try {
+          const output = await hookSet(home, '--reviewed', primary, home, JSON.stringify(ids));
+          const { changed, issues, verified, active, persisted } = JSON.parse(output) as {
+            changed: boolean | null;
+            issues: string[];
+            verified: boolean;
+            active: string[];
+            persisted: string[] | null;
+          };
+          if (changed || active.length)
+            log.info('Codex hook trust reconciled', { home, sha, persisted, active, verified });
+          if (issues.length) log.warn('Codex hook trust issues', { home, issues });
+          results.push({ plugin, changed, error: issues.join('\n') || undefined });
+          if (!verified && home === primary) break;
+        } catch (err) {
+          const error = err instanceof Error ? err.message : String(err);
+          log.warn('Codex hook trust outcome unknown', { home, error });
+          results.push({ plugin, changed: null, error: 'Outcome unknown: ' + failureReason(error) });
+          if (home === primary) break;
+        }
+      }
+      return results;
+    });
+  } catch (err) {
+    const error = err instanceof Error ? err.message : String(err);
+    log.warn('Codex hook refresh failed', { error });
+    return [{ plugin: HOOK_TRUST + ' .codex', changed: false, error: failureReason(error) }];
+  }
 }
 
 /**
@@ -432,7 +600,7 @@ function failureNotice(
   const recovered: string[] = [];
   for (const r of results) {
     if (r.error) {
-      const reason = failureReason(r.error);
+      const reason = r.plugin.startsWith(HOOK_TRUST) ? r.error : failureReason(r.error);
       if (reported.get(r.plugin) !== reason) fresh.push(`- ${r.plugin}: ${reason}`);
       next.set(r.plugin, reason);
     } else if (next.delete(r.plugin)) {

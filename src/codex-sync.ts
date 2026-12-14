@@ -112,7 +112,8 @@ export function syncCodexLocalMarketplacePluginCache(): CodexLocalMarketplacePlu
 
   const marketplacePlugins: MarketplacePlugin[] = [];
   for (const block of blocks) {
-    if (block.table !== 'marketplaces') continue;
+    // A trust write wakes the watcher. Bootstrap belongs to Codex's native, versioned marketplace refresh.
+    if (block.table !== 'marketplaces' || block.name === 'davekim917-bootstrap') continue;
     const sourceType = tomlString(block.values.get('source_type'));
     if (sourceType !== 'local' && sourceType !== 'git') continue;
 

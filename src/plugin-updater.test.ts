@@ -1,4 +1,5 @@
 import { execFileSync } from 'child_process';
+import { createHash } from 'crypto';
 import fs from 'fs';
 import os from 'os';
 import path from 'path';
@@ -7,18 +8,6 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 vi.mock('./log.js', () => ({
   log: { info: vi.fn(), warn: vi.fn(), error: vi.fn(), debug: vi.fn() },
-}));
-vi.mock('./codex-sync.js', () => ({
-  syncCodexSubagents: vi.fn(() => ({ targets: [], discovered: 0, writes: 0, removedFiles: 0, skipped: [] })),
-  syncCodexLocalMarketplacePluginCache: vi.fn(() => ({
-    target: '',
-    marketplaces: 0,
-    installed: [],
-    updated: [],
-    removed: [],
-    skipped: [],
-    errors: [],
-  })),
 }));
 vi.mock('./opencode-sync.js', () => ({
   syncOpenCodeSubagents: vi.fn(() => ({ targets: [], discovered: 0, writes: 0, removedFiles: 0, skipped: [] })),
@@ -30,8 +19,9 @@ vi.mock('./host-lifecycle.js', () => ({ onHostStart: vi.fn(), onHostShutdown: vi
 vi.mock('./codex-plugin-snapshots.js', () => ({ requestCodexPluginSnapshotRefresh: vi.fn(async () => undefined) }));
 
 import { requestCodexPluginSnapshotRefresh } from './codex-plugin-snapshots.js';
+import { syncCodexLocalMarketplacePluginCache } from './codex-sync.js';
 import { log } from './log.js';
-import { runPluginUpdates, startPluginUpdater, stopPluginUpdater } from './plugin-updater.js';
+import { refreshCodexHookTrust, runPluginUpdates, startPluginUpdater, stopPluginUpdater } from './plugin-updater.js';
 
 const FAKE_NPM = `#!/bin/sh
 echo "$PWD $*" >> "$FAKE_NPM_LOG"
@@ -263,6 +253,387 @@ describe('with real git: installs only where the pulled range changed a lockfile
 
     expect(results).toEqual([{ plugin: 'bootstrap', changed: true }]);
     expect(npmCalls()).toEqual([]);
+  });
+});
+
+const HOOK_SERVER = `#!${process.execPath}
+const fs = require('node:fs');
+const home = process.env.CODEX_HOME;
+const file = home + '/rows.json';
+const rows = JSON.parse(fs.readFileSync(file));
+const repo = process.env.HOME + '/plugins/bootstrap';
+const source = repo + '/plugins/workflow-agents';
+const cache = home + '/plugins/cache/davekim917-bootstrap/compass/1.0.0';
+const plugin = { id: rows[0].pluginId, name: 'compass', enabled: true, source: { type: 'local', path: source } };
+const market = { name: 'davekim917-bootstrap', path: repo + '/.agents/plugins/marketplace.json', plugins:[plugin] };
+require('node:readline').createInterface({ input: process.stdin }).on('line', line => {
+  const { id, method, params } = JSON.parse(line);
+  const reply = { id, result: {} };
+  if (method === 'plugin/list') {
+    if (fs.existsSync(home + '/plain')) market.plugins.push({name:'plain',id:'plain@davekim917-bootstrap',source:{type:'local',path:repo+'/plugins/plain'},enabled:true});
+    if (fs.existsSync(home + '/market-error')) reply.result = {marketplaces:[], marketplaceLoadErrors:[{marketplacePath:market.path, message:'catalog unavailable'}]};
+    else reply.result = {marketplaces:[market]};
+  }
+  if (method === 'plugin/install') {
+    if (params.pluginName === 'plain') return console.log(JSON.stringify(reply));
+    if (params.marketplacePath !== market.path || params.pluginName !== plugin.name) process.exit(2);
+    if (fs.existsSync(home + '/fail-refresh')) process.exit(3);
+    fs.cpSync(source,cache,{recursive:true});
+    if (fs.existsSync(home + '/dirty')) fs.writeFileSync(source + '/hooks/handler.sh','changed');
+    if (fs.existsSync(home + '/advance')) require('node:child_process').execFileSync('git', ['-C', repo, '-c','user.name=Test','-c','user.email=test@example.org','commit','--allow-empty','-qm','next']);
+  }
+  if (method === 'hooks/list' || method === 'config/batchWrite') {
+    const content = require('node:crypto').createHash('sha256').update(fs.readFileSync(cache + '/hooks/handler.sh')).digest('hex');
+    rows[0].currentHash = 'sha256:' + '1'.repeat(64) + '/sha256:' + content;
+  }
+  if (method === 'hooks/list') {
+    if (fs.existsSync(home + '/requests')) fs.appendFileSync(home + '/reconciled','yes');
+    const warning = fs.existsSync(home + '/warning');
+    if (fs.existsSync(home + '/readback') && fs.existsSync(home + '/requests')) process.exit(1);
+    reply.result = { data: [{ hooks: warning ? [] : rows, warnings: warning ? ['compass fingerprint failed'] : [] }] };
+  }
+  if (method === 'config/read') {
+    if (fs.existsSync(home + '/requests') && fs.existsSync(home + '/layer-failure')) process.exit(1);
+    const state = fs.existsSync(home + '/state') ? JSON.parse(fs.readFileSync(home + '/state')) : {};
+    const config = {hooks:{state:fs.existsSync(home + '/other-layer') ? {} : state}};
+    reply.result = { config:{hooks:{state}}, layers: [{name:{type:'user',file:home + '/config.toml'}, version:'v1',config}] };
+  }
+  if (method === 'config/batchWrite') {
+    fs.appendFileSync(home + '/requests', JSON.stringify(params) + '\\n');
+    if (fs.existsSync(home + '/reject')) return console.log(JSON.stringify({ id, error: { message: 'version conflict' } }));
+    for (const row of rows) {
+      const value = params.edits[0].value[row.key];
+      if (value && [value.trusted_hash, value.trusted_content_hash].filter(Boolean).join('/') === row.currentHash)
+        row.trustStatus = 'trusted';
+    }
+    fs.writeFileSync(home + '/state', JSON.stringify(params.edits[0].value));
+    if (fs.existsSync(home + '/disable')) rows[0].enabled = false;
+    fs.writeFileSync(file, JSON.stringify(rows));
+    if (fs.existsSync(home + '/lost-ack')) process.exit(1);
+    reply.result = { status: fs.existsSync(home + '/override') ? 'okOverridden' : 'ok' };
+  }
+  console.log(JSON.stringify(reply));
+});
+`;
+
+describe('reviewed Codex hook trust', () => {
+  const marketplace = 'davekim917-bootstrap';
+  const id = 'compass@' + marketplace;
+  const handler = 'sha256:' + '1'.repeat(64);
+  const content = 'sha256:' + createHash('sha256').update('merged').digest('hex');
+  const key = id + ':hooks/run.json:session_start:0:0';
+  const git = (...args: string[]) =>
+    execFileSync('/usr/bin/git', ['-C', repo, '-c', 'user.name=Test', '-c', 'user.email=test@example.org', ...args], {
+      encoding: 'utf8',
+    }).trim();
+  let repo: string;
+  let primary: string;
+  let cache: string;
+
+  function setupHome(name: string, status: string) {
+    const dir = path.join(home, name);
+    const plugin = {
+      source: 'plugin',
+      pluginId: id,
+      key,
+      sourcePath: path.join(dir, 'plugins/cache', marketplace, 'compass/1.0.0/hooks/run.json'),
+      enabled: true,
+      trustStatus: status,
+    };
+    const file = path.join(dir, 'hooks.json');
+    write(file, '{}');
+    write(
+      path.join(dir, 'config.toml'),
+      `[marketplaces.${marketplace}]
+source_type = "local"
+source = "${repo}"
+[plugins."${id}"]
+enabled = true
+`,
+    );
+    write(
+      path.join(dir, 'rows.json'),
+      JSON.stringify([
+        plugin,
+        { ...plugin, key: key + 'disabled', enabled: false },
+        { ...plugin, key: key + 'trusted', trustStatus: 'trusted' },
+        { ...plugin, key: 'compass@elsewhere:hooks/run.json:session_start:0:0', pluginId: 'compass@elsewhere' },
+        { ...plugin, source: 'user', pluginId: null, sourcePath: file, key: file + ':stop:0:0', currentHash: handler },
+      ]),
+    );
+    if (name !== '.codex') fs.symlinkSync(path.join(primary, 'plugins'), path.join(dir, 'plugins'));
+    return dir;
+  }
+  beforeEach(() => {
+    repo = path.join(home, 'plugins/bootstrap');
+    write(
+      path.join(repo, '.agents/plugins/marketplace.json'),
+      JSON.stringify({
+        name: marketplace,
+        plugins: [{ name: 'compass', source: { source: 'local', path: './plugins/workflow-agents' } }],
+      }),
+    );
+    const plugin = path.join(repo, 'plugins/workflow-agents');
+    write(path.join(plugin, '.codex-plugin/plugin.json'), JSON.stringify({ hooks: './hooks/run.json' }));
+    write(path.join(repo, '.gitignore'), 'node_modules/\n');
+    write(path.join(repo, 'plugins/plain/.codex-plugin/plugin.json'), '{}');
+    write(path.join(plugin, 'hooks/run.json'), '{}');
+    write(path.join(plugin, 'hooks/handler.sh'), 'merged');
+    git('init', '-q', '-b', 'main');
+    git('add', '.');
+    git('commit', '-qm', 'merged');
+    write(path.join(home, 'main'), git('rev-parse', 'HEAD'));
+    primary = setupHome('.codex', 'modified');
+    cache = path.join(primary, 'plugins/cache', marketplace, 'compass/1.0.0');
+    write(path.join(cache, 'hooks/handler.sh'), 'old');
+
+    const binary = path.join(tmp, 'bin/hook-server.cjs');
+    writeExecutable(binary, HOOK_SERVER);
+    vi.stubEnv('CODEX_REAL_BIN', binary);
+    writeExecutable(
+      path.join(tmp, 'bin/git'),
+      `#!/bin/sh
+case "$1" in
+  ls-remote)
+    [ "$*" = 'ls-remote --exit-code --refs https://github.com/davekim917/bootstrap.git refs/heads/main' ] || exit 2
+    flock -n "$HOME/.codex/.bootstrap-install.lock" true && exit 3
+    printf '%s\\trefs/heads/main\\n' "$(cat "$HOME/main")" ;;
+  pull) exit 0 ;;
+  *) exec /usr/bin/git "$@" ;;
+esac`,
+    );
+  });
+  afterEach(() => {
+    vi.unstubAllEnvs();
+  });
+
+  it('trusts only natively refreshed Bootstrap hashes in shared and independent homes', async () => {
+    const dirs = [
+      primary,
+      ...['.codex-host-secondary', '.codex-secondary', '.codex-sample-fallback', '.codex-containers-primary'].map(
+        (name) => setupHome(name, 'untrusted'),
+      ),
+    ];
+    fs.unlinkSync(path.join(dirs[3], 'plugins'));
+    const result = await refreshCodexHookTrust();
+    expect(result).toHaveLength(dirs.length);
+    expect(
+      result.every((r) => r.changed && r.error?.includes('compass@elsewhere') && r.error.includes('hooks.json:stop')),
+    ).toBe(true);
+    expect((await refreshCodexHookTrust()).every((r) => !r.changed)).toBe(true);
+    for (const dir of dirs) {
+      expect(JSON.parse(fs.readFileSync(path.join(dir, 'requests'), 'utf8'))).toEqual({
+        expectedVersion: 'v1',
+        edits: [
+          {
+            keyPath: 'hooks.state',
+            mergeStrategy: 'upsert',
+            value: {
+              [key]: { trusted_hash: handler, trusted_content_hash: content },
+            },
+          },
+        ],
+      });
+    }
+  }, 30000);
+
+  it('leaves the installed tree alone when the watcher sees a dirty checkout', () => {
+    write(path.join(repo, 'plugins/workflow-agents/hooks/handler.sh'), 'dirty checkout');
+    expect(syncCodexLocalMarketplacePluginCache().updated).toEqual([]);
+    expect(fs.readFileSync(path.join(cache, 'hooks/handler.sh'), 'utf8')).toBe('old');
+  });
+
+  it.each(['spoofed tracking ref', 'dirty', 'untracked', 'ignored', 'fail-refresh', 'missing remote'])(
+    'stops before cache replacement on %s',
+    async (kind) => {
+      if (kind === 'spoofed tracking ref') {
+        git('commit', '--allow-empty', '-qm', 'topic');
+        git('update-ref', 'refs/remotes/origin/main', 'HEAD');
+      }
+      if (kind === 'dirty') write(path.join(repo, 'plugins/workflow-agents/hooks/handler.sh'), 'different');
+      if (kind === 'untracked') write(path.join(repo, 'plugins/workflow-agents/hooks/extra'), 'extra');
+      if (kind === 'ignored') write(path.join(repo, 'plugins/workflow-agents/hooks/node_modules/fixture'), 'ignored');
+      if (kind === 'fail-refresh') write(path.join(primary, kind), '');
+      if (kind === 'missing remote') write(path.join(home, 'main'), '');
+      const [result] = await refreshCodexHookTrust();
+      expect(result.error).toMatch(/canonical main|Unexpected Bootstrap plugin file|app-server exited/);
+      expect(fs.readFileSync(path.join(cache, 'hooks/handler.sh'), 'utf8')).toBe('old');
+      expect(fs.existsSync(path.join(primary, 'requests'))).toBe(false);
+    },
+  );
+
+  it.each(['assume-unchanged', 'filter', 'marketplace'])(
+    'rejects raw bytes hidden by %s despite clean git status',
+    async (mode) => {
+      const file =
+        mode === 'marketplace' ? '.agents/plugins/marketplace.json' : 'plugins/workflow-agents/hooks/handler.sh';
+      if (mode === 'filter') {
+        git('config', 'filter.normalize.clean', 'sed s/altered/merged/g');
+        write(path.join(repo, '.git/info/attributes'), file + ' filter=normalize\n');
+      } else git('update-index', '--assume-unchanged', file);
+      write(path.join(repo, file), 'altered');
+      if (mode === 'filter') {
+        git('add', '--renormalize', '--', file);
+        expect(git('rev-parse', ':' + file)).toBe(git('rev-parse', 'HEAD:' + file));
+      }
+      expect(git('hash-object', '--no-filters', file)).not.toBe(git('rev-parse', 'HEAD:' + file));
+      expect(git('status', '--porcelain')).toBe('');
+      const [result] = await refreshCodexHookTrust();
+      expect(result.error).toContain('bytes differ from canonical main: ' + file);
+      expect(fs.existsSync(path.join(primary, 'requests'))).toBe(false);
+    },
+  );
+
+  it('ignores unrelated local settings, Claude dependencies and non-hook plugin files', async () => {
+    write(path.join(repo, 'sample.local.json'), '{}');
+    write(path.join(repo, 'plugins/workflow/hooks/node_modules/example'), 'dependency');
+    write(path.join(primary, 'plain'), '');
+    write(path.join(repo, 'plugins/plain/extra'), 'scratch');
+    const [result] = await refreshCodexHookTrust();
+    expect(result.changed).toBe(true);
+  });
+
+  it.each(['missing', 'symlink'])('refuses a %s canonical plugin file', async (kind) => {
+    const file = path.join(repo, 'plugins/workflow-agents/hooks/handler.sh');
+    fs.unlinkSync(file);
+    if (kind === 'symlink') fs.symlinkSync(path.join(repo, '.gitignore'), file);
+    expect((await refreshCodexHookTrust())[0].error).toMatch(/Missing or linked|Unexpected Bootstrap/);
+    expect(fs.existsSync(path.join(primary, 'requests'))).toBe(false);
+  });
+
+  it.each(['dirty', 'advance', 'fail-refresh'])(
+    'preserves the primary cache when backup refresh fails validation (%s)',
+    async (mode) => {
+      const backup = setupHome('.codex-secondary', 'untrusted');
+      fs.unlinkSync(path.join(backup, 'plugins'));
+      write(path.join(backup, mode), '');
+      const [result] = await refreshCodexHookTrust();
+      expect(result.error).toMatch(/Dirty Bootstrap|canonical main|.codex-secondary: app-server exited/);
+      expect(fs.readFileSync(path.join(cache, 'hooks/handler.sh'), 'utf8')).toBe('old');
+      for (const dir of [primary, backup]) expect(fs.existsSync(path.join(dir, 'requests'))).toBe(false);
+    },
+  );
+
+  it.each([
+    ['active', true, true],
+    ['disable', true, false],
+    ['readback', true, false],
+    ['layer-failure', null, true],
+    ['other-layer', false, true],
+  ] as const)(
+    'separates user-layer persistence and dispatch after lost acknowledgement (%s)',
+    async (mode, changed, dispatching) => {
+      write(path.join(primary, 'lost-ack'), '');
+      write(path.join(primary, mode), '');
+      const [result] = await refreshCodexHookTrust();
+      expect(fs.existsSync(path.join(primary, 'reconciled'))).toBe(true);
+      expect(result.changed).toBe(changed);
+      expect(result.error).toContain(
+        changed === null ? 'Write outcome unknown' : 'User-layer trust after write error: ' + (changed ? key : 'none'),
+      );
+      expect(log.info).toHaveBeenCalledWith(
+        'Codex hook trust reconciled',
+        expect.objectContaining({
+          persisted: changed === null ? null : changed ? [key] : [],
+          active: dispatching ? [key] : [],
+          verified: !!changed && dispatching,
+        }),
+      );
+    },
+  );
+
+  it('does not grant first trust on the primary or transfer it from an untrusted primary', async () => {
+    setupHome('.codex', 'untrusted');
+    const backup = setupHome('.codex-secondary', 'untrusted');
+    const result = await refreshCodexHookTrust();
+    expect(result[0].error).toContain('no prior trust');
+    expect(result[1].error).toContain('no matching trusted primary hook');
+    for (const dir of [primary, backup]) expect(fs.existsSync(path.join(dir, 'requests'))).toBe(false);
+  });
+
+  it('reports persisted trust separately from failed dispatch readback and stops propagation', async () => {
+    const backup = setupHome('.codex-secondary', 'untrusted');
+    write(path.join(primary, 'readback'), '');
+    expect(await refreshCodexHookTrust()).toEqual([
+      {
+        plugin: 'Codex hook trust .codex',
+        changed: true,
+        error: expect.stringContaining('Trust persisted, dispatch unverified'),
+      },
+    ]);
+    expect(JSON.parse(fs.readFileSync(path.join(primary, 'rows.json'), 'utf8'))[0].trustStatus).toBe('trusted');
+    expect(fs.existsSync(path.join(backup, 'requests'))).toBe(false);
+  });
+
+  it('records an acknowledged override as persisted and still verifies dispatch', async () => {
+    write(path.join(primary, 'override'), '');
+    const [result] = await refreshCodexHookTrust();
+    expect(result.changed).toBe(true);
+    expect(result.error).toContain('okOverridden');
+    expect(log.info).toHaveBeenCalledWith('Codex hook trust reconciled', expect.objectContaining({ verified: true }));
+  });
+
+  it('reports a rejected batch without a partial write and retries on an identical install', async () => {
+    const backup = setupHome('.codex-secondary', 'untrusted');
+    write(path.join(primary, 'reject'), '');
+    const before = fs.readFileSync(path.join(primary, 'rows.json'));
+    expect(await refreshCodexHookTrust()).toEqual([
+      { plugin: 'Codex hook trust .codex', changed: false, error: expect.stringContaining('version conflict') },
+    ]);
+    expect(fs.readFileSync(path.join(primary, 'rows.json'))).toEqual(before);
+    expect(fs.existsSync(path.join(primary, 'reconciled'))).toBe(true);
+    expect(fs.existsSync(path.join(backup, 'requests'))).toBe(false);
+    fs.unlinkSync(path.join(primary, 'reject'));
+    expect((await refreshCodexHookTrust()).map((result) => result.changed)).toEqual([true, true]);
+  });
+
+  it('alerts on marketplaceLoadErrors before refreshing or writing any home', async () => {
+    const backup = setupHome('.codex-secondary', 'untrusted');
+    fs.unlinkSync(path.join(backup, 'plugins'));
+    write(path.join(primary, 'market-error'), '');
+    const notify = vi.fn(async () => {});
+    vi.stubEnv('PLUGIN_UPDATE_NOTIFY_JID', 'slack:C123');
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'setInterval', 'clearInterval'] });
+    try {
+      startPluginUpdater({ notify });
+      await vi.advanceTimersByTimeAsync(5 * 60 * 1000);
+      await vi.waitFor(
+        () =>
+          expect(notify).toHaveBeenCalledWith(
+            'slack:C123',
+            expect.stringContaining('marketplaceLoadErrors: catalog unavailable'),
+          ),
+        { timeout: 5000 },
+      );
+      expect(fs.existsSync(path.join(backup, 'plugins'))).toBe(false);
+      for (const dir of [primary, backup]) expect(fs.existsSync(path.join(dir, 'requests'))).toBe(false);
+    } finally {
+      stopPluginUpdater();
+      vi.useRealTimers();
+    }
+  });
+
+  it('alerts on discovery warnings even when Codex omits the entire hook', async () => {
+    write(path.join(primary, 'warning'), '');
+    const notify = vi.fn(async () => {});
+    process.env.PLUGIN_UPDATE_NOTIFY_JID = 'slack:C123';
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'setInterval', 'clearInterval'] });
+    try {
+      startPluginUpdater({ notify });
+      await vi.advanceTimersByTimeAsync(5 * 60 * 1000);
+      await vi.waitFor(
+        () =>
+          expect(notify).toHaveBeenCalledWith(
+            'slack:C123',
+            expect.stringMatching(/No write attempted: .*compass fingerprint failed/),
+          ),
+        { timeout: 5000 },
+      );
+      expect(fs.existsSync(path.join(primary, 'requests'))).toBe(false);
+    } finally {
+      stopPluginUpdater();
+      vi.useRealTimers();
+    }
   });
 });
 

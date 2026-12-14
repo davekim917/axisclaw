@@ -41,7 +41,7 @@ describe('syncCodexLocalMarketplacePluginCache', () => {
     const pluginRoot = path.join(marketplaceRoot, 'plugins', 'workflow-agents');
     writeCodexPlugin(pluginRoot, '0.1.0', 'first body');
     writeJson(path.join(marketplaceRoot, '.agents', 'plugins', 'marketplace.json'), {
-      name: 'davekim917-bootstrap',
+      name: 'example-marketplace',
       plugins: [
         {
           name: 'bootstrap-workflow-agents',
@@ -53,10 +53,10 @@ describe('syncCodexLocalMarketplacePluginCache', () => {
     fs.writeFileSync(
       path.join(tmpDir, '.codex', 'config.toml'),
       [
-        '[plugins."bootstrap-workflow-agents@davekim917-bootstrap"]',
+        '[plugins."bootstrap-workflow-agents@example-marketplace"]',
         'enabled = true',
         '',
-        '[marketplaces.davekim917-bootstrap]',
+        '[marketplaces.example-marketplace]',
         'source_type = "local"',
         `source = "${marketplaceRoot}"`,
         '',
@@ -66,13 +66,13 @@ describe('syncCodexLocalMarketplacePluginCache', () => {
     const result = syncCodexLocalMarketplacePluginCache();
 
     expect(result.errors).toEqual([]);
-    expect(result.installed).toEqual(['bootstrap-workflow-agents@davekim917-bootstrap']);
+    expect(result.installed).toEqual(['bootstrap-workflow-agents@example-marketplace']);
     const cachedSkill = path.join(
       tmpDir,
       '.codex',
       'plugins',
       'cache',
-      'davekim917-bootstrap',
+      'example-marketplace',
       'bootstrap-workflow-agents',
       'local',
       'skills',
@@ -83,7 +83,7 @@ describe('syncCodexLocalMarketplacePluginCache', () => {
 
     writeCodexPlugin(pluginRoot, '0.1.1', 'second body');
     const update = syncCodexLocalMarketplacePluginCache();
-    expect(update.updated).toEqual(['bootstrap-workflow-agents@davekim917-bootstrap']);
+    expect(update.updated).toEqual(['bootstrap-workflow-agents@example-marketplace']);
     expect(fs.readFileSync(cachedSkill, 'utf-8')).toContain('second body');
   });
 
@@ -92,7 +92,7 @@ describe('syncCodexLocalMarketplacePluginCache', () => {
     const pluginRoot = path.join(marketplaceRoot, 'plugins', 'workflow-agents');
     writeCodexPlugin(pluginRoot, '0.1.0', 'body');
     writeJson(path.join(marketplaceRoot, '.agents', 'plugins', 'marketplace.json'), {
-      name: 'davekim917-bootstrap',
+      name: 'example-marketplace',
       plugins: [
         {
           name: 'bootstrap-workflow-agents',
@@ -104,10 +104,10 @@ describe('syncCodexLocalMarketplacePluginCache', () => {
     fs.writeFileSync(
       path.join(tmpDir, '.codex', 'config.toml'),
       [
-        '[plugins."bootstrap-workflow-agents@davekim917-bootstrap"]',
+        '[plugins."bootstrap-workflow-agents@example-marketplace"]',
         'enabled = false',
         '',
-        '[marketplaces.davekim917-bootstrap]',
+        '[marketplaces.example-marketplace]',
         'source_type = "local"',
         `source = "${marketplaceRoot}"`,
         '',
@@ -117,20 +117,20 @@ describe('syncCodexLocalMarketplacePluginCache', () => {
     const result = syncCodexLocalMarketplacePluginCache();
 
     expect(result.installed).toEqual([]);
-    expect(result.skipped).toContain('bootstrap-workflow-agents@davekim917-bootstrap:disabled');
+    expect(result.skipped).toContain('bootstrap-workflow-agents@example-marketplace:disabled');
     expect(
       fs.existsSync(
-        path.join(tmpDir, '.codex', 'plugins', 'cache', 'davekim917-bootstrap', 'bootstrap-workflow-agents', 'local'),
+        path.join(tmpDir, '.codex', 'plugins', 'cache', 'example-marketplace', 'bootstrap-workflow-agents', 'local'),
       ),
     ).toBe(false);
   });
 
   it('copies enabled Git marketplace plugins from Codex marketplace checkouts using the plugin version', () => {
-    const marketplaceRoot = path.join(tmpDir, '.codex', '.tmp', 'marketplaces', 'davekim917-bootstrap');
+    const marketplaceRoot = path.join(tmpDir, '.codex', '.tmp', 'marketplaces', 'example-marketplace');
     const pluginRoot = path.join(marketplaceRoot, 'plugins', 'workflow-agents');
     writeCodexPlugin(pluginRoot, '0.1.0', 'git body');
     writeJson(path.join(marketplaceRoot, '.agents', 'plugins', 'marketplace.json'), {
-      name: 'davekim917-bootstrap',
+      name: 'example-marketplace',
       plugins: [
         {
           name: 'bootstrap-workflow-agents',
@@ -142,10 +142,10 @@ describe('syncCodexLocalMarketplacePluginCache', () => {
     fs.writeFileSync(
       path.join(tmpDir, '.codex', 'config.toml'),
       [
-        '[plugins."bootstrap-workflow-agents@davekim917-bootstrap"]',
+        '[plugins."bootstrap-workflow-agents@example-marketplace"]',
         'enabled = true',
         '',
-        '[marketplaces.davekim917-bootstrap]',
+        '[marketplaces.example-marketplace]',
         'source_type = "git"',
         'source = "https://github.com/davekim917/bootstrap.git"',
         'ref = "main"',
@@ -157,13 +157,13 @@ describe('syncCodexLocalMarketplacePluginCache', () => {
     const result = syncCodexLocalMarketplacePluginCache();
 
     expect(result.errors).toEqual([]);
-    expect(result.installed).toEqual(['bootstrap-workflow-agents@davekim917-bootstrap']);
+    expect(result.installed).toEqual(['bootstrap-workflow-agents@example-marketplace']);
     const cachedSkill = path.join(
       tmpDir,
       '.codex',
       'plugins',
       'cache',
-      'davekim917-bootstrap',
+      'example-marketplace',
       'bootstrap-workflow-agents',
       '0.1.0',
       'skills',
