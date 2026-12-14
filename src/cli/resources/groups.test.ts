@@ -41,6 +41,7 @@ import { createSession } from '../../db/sessions.js';
 import { recordDeliveryAttempt } from '../../db/coordination.js';
 import { addDeniedModel } from '../../db/denied-models.js';
 import { dispatch } from '../dispatch.js';
+import { applyExclusionPrune, planExclusionPrune } from '../../plugin-exclusion-prune.js';
 import { readContainerConfig, readContainerConfigForSpawn } from '../../container-config.js';
 import { resolveSpawnProvider } from '../../provider-fallback.js';
 import { readFleetMcpServers } from '../../fleet-mcp-servers.js';
@@ -1633,6 +1634,169 @@ describe('groups config — the container.json + container_configs dual write ho
       } finally {
         homedirSpy.mockRestore();
       }
+    });
+
+    describe('prune-exclusions', () => {
+      let home: string;
+      let homedirSpy: { mockRestore(): void };
+      const file = (folder: string) => `${TEST_DIR}/groups/${folder}/container.json`;
+      // As the host writes it, so a rewrite of the one array is the only byte that can move.
+      const canonical = (folder: string, config: Record<string, unknown>) =>
+        fs.writeFileSync(file(folder), JSON.stringify(config, null, 2) + '\n');
+      const main = { tools: ['exa'], excludePlugins: ['codex', 'retired-tool', 'retired-tool/plugins/x'] };
+      const bytes = () => ({
+        main: fs.readFileSync(file('team-main'), 'utf8'),
+        twin: fs.readFileSync(file('team-twin'), 'utf8'),
+      });
+      const prune = (args: Record<string, unknown>) => run('groups-config-prune-exclusions', args);
+
+      beforeEach(() => {
+        home = `${TEST_DIR}/prune-home`;
+        fs.mkdirSync(`${home}/plugins`, { recursive: true });
+        homedirSpy = vi.spyOn(os, 'homedir').mockReturnValue(home);
+        canonical('team-main', main);
+        canonical('team-twin', { excludePlugins: ['retired-tool-2', 'Retired-tool'] });
+        getRawDb()
+          .prepare(`UPDATE workgroups SET exclude_plugins = ? WHERE id = 'team'`)
+          .run(JSON.stringify(['retired-tool', 'other']));
+      });
+      afterEach(() => homedirSpy.mockRestore());
+
+      it('removes exactly the named entry, after a dry run that changes nothing', async () => {
+        fs.mkdirSync(`${home}/plugins/retired-tool`);
+        const before = bytes();
+        expect(await prune({ plugin: 'retired-tool' })).toMatchObject({
+          ok: false,
+          error: { message: expect.stringMatching(/still exists/) },
+        });
+
+        fs.rmSync(`${home}/plugins/retired-tool`, { recursive: true });
+        expect(await prune({ plugin: 'retired-tool' })).toMatchObject({
+          ok: true,
+          data: {
+            dry_run: true,
+            groups: [{ folder: 'team-main' }],
+            workgroups: [{ id: 'team', excludePlugins: ['retired-tool', 'other'] }],
+            descendants: [{ where: 'group team-main', entry: 'retired-tool/plugins/x' }],
+          },
+        });
+        expect(bytes()).toEqual(before);
+        expect(await run('groups-config-get', { workgroup: 'team' })).toMatchObject({
+          data: { exclude_plugins: ['retired-tool', 'other'] },
+        });
+        // Only a bare --apply writes.
+        expect(await prune({ plugin: 'retired-tool', apply: 'false' })).toMatchObject({
+          ok: false,
+          error: { message: expect.stringMatching(/--apply takes no value/) },
+        });
+        expect(bytes()).toEqual(before);
+
+        expect(await prune({ plugin: 'retired-tool', apply: true })).toMatchObject({
+          ok: true,
+          data: {
+            dry_run: false,
+            applied: {
+              committed: {
+                groups: [{ folder: 'team-main', previous: main.excludePlugins }],
+                workgroups: [{ id: 'team', previous: ['retired-tool', 'other'] }],
+              },
+              failed: [],
+            },
+          },
+        });
+        expect(bytes()).toEqual({
+          main: JSON.stringify({ ...main, excludePlugins: ['codex', 'retired-tool/plugins/x'] }, null, 2) + '\n',
+          twin: before.twin,
+        });
+        expect(await run('groups-config-get', { workgroup: 'team' })).toMatchObject({
+          data: { exclude_plugins: ['other'] },
+        });
+      });
+
+      it('refuses an agent caller, and a path whose absence the host cannot show', async () => {
+        const before = bytes();
+        const agent = await dispatch(
+          {
+            id: 'req-agent-prune',
+            command: 'groups-config-prune-exclusions',
+            args: { plugin: 'retired-tool', apply: true },
+          },
+          { caller: 'agent', sessionId: 'sess-x', agentGroupId: 'ag-main', messagingGroupId: 'mg-x' },
+        );
+        expect(agent).toMatchObject({ ok: false, error: { message: expect.stringMatching(/operator-only/) } });
+
+        fs.writeFileSync(`${home}/plugins/afile`, '');
+        expect(await prune({ plugin: 'afile/sub' })).toMatchObject({
+          ok: false,
+          error: { message: expect.stringMatching(/cannot tell whether/) },
+        });
+        fs.symlinkSync('/workspace/plugins/elsewhere', `${home}/plugins/linked`);
+        expect(await prune({ plugin: 'linked/sub' })).toMatchObject({
+          ok: false,
+          error: { message: expect.stringMatching(/is a symlink/) },
+        });
+        expect(bytes()).toEqual(before);
+      });
+
+      it('re-checks at apply time that the plugin is still gone', async () => {
+        // The plugin comes back between the plan and the write.
+        const plan = await planExclusionPrune('retired-tool');
+        fs.mkdirSync(`${home}/plugins/retired-tool`);
+        const before = bytes();
+        expect(await applyExclusionPrune(plan)).toMatchObject({
+          committed: { groups: [], workgroups: [] },
+          failed: [
+            { target: 'group team-main', error: expect.stringMatching(/still exists/) },
+            { target: 'workgroup team', error: expect.stringMatching(/still exists/) },
+          ],
+        });
+        expect(bytes()).toEqual(before);
+        fs.rmSync(`${home}/plugins/retired-tool`, { recursive: true });
+      });
+
+      it('reports a group whose write fails after the mutation in failed, not committed', async () => {
+        const before = bytes();
+        const target = file('team-main');
+        const realWrite = fs.writeFileSync;
+        const writeSpy = vi
+          .spyOn(fs, 'writeFileSync')
+          .mockImplementation((...args: Parameters<typeof fs.writeFileSync>) => {
+            if (args[0] === target) throw new Error('injected write failure');
+            return realWrite(...args);
+          });
+        let applied: unknown;
+        try {
+          applied = await prune({ plugin: 'retired-tool', apply: true });
+        } finally {
+          writeSpy.mockRestore();
+        }
+        expect(applied).toMatchObject({
+          ok: false,
+          error: { message: expect.stringMatching(/finished with failures/) },
+        });
+        const receipt = JSON.parse((applied as { error: { message: string } }).error.message.replace(/^[^{]*/, ''));
+        expect(receipt.committed.groups).toEqual([]);
+        expect(receipt.committed.workgroups).toEqual([{ id: 'team', previous: ['retired-tool', 'other'] }]);
+        expect(receipt.failed).toEqual([
+          { target: 'group team-main', error: expect.stringMatching(/injected write failure/) },
+        ]);
+        expect(bytes()).toEqual(before);
+      });
+
+      it('reports a registered group whose folder is a dangling symlink, and never follows it', async () => {
+        await createAgentGroup({
+          id: 'ag-ghost',
+          name: 'ghost',
+          folder: 'ghost',
+          agent_provider: null,
+          created_at: now(),
+        });
+        fs.symlinkSync('/nonexistent-ghost-target', `${TEST_DIR}/groups/ghost`);
+        expect(await prune({ plugin: 'retired-tool' })).toMatchObject({
+          ok: true,
+          data: { skipped: [{ file: `${TEST_DIR}/groups/ghost/container.json` }] },
+        });
+      });
     });
 
     it('refuses a tool for one group with --id, leaving its container.json untouched, and an invalid tool', async () => {

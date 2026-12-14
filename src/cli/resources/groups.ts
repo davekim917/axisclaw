@@ -63,6 +63,7 @@ import { assertModelNotDenied } from '../../db/denied-models.js';
 import { auditTaskPins, formatStrandedPins, formatLateStrandedPins } from '../../modules/scheduling/pin-audit.js';
 import { assertValidGroupFolder, groupFolderExistsOnDisk } from '../../group-folder.js';
 import { log } from '../../log.js';
+import { applyExclusionPrune, planExclusionPrune } from '../../plugin-exclusion-prune.js';
 import { canonicalizeIanaTimezone, timezoneRejectionReason } from '../../timezone.js';
 import { initGroupFilesystem } from '../../group-init.js';
 import { findSiblingParityDrifts } from '../../sibling-parity.js';
@@ -1049,6 +1050,29 @@ registerResource({
           throw new Error(`"${target.entry}" is not excluded on workgroup ${target.workgroup}`);
         }
         return { removed: target.entry, ...(await exclusionResult(target)) };
+      },
+    },
+    'config prune-exclusions': {
+      access: 'approval',
+      hostOnly: true,
+      description:
+        'After deleting a plugin folder from ~/plugins, remove the excludePlugins entries that name it exactly ' +
+        '(--plugin <dir>[/<sub-path>]) from every group container.json and every workgroup: a spawn refuses an ' +
+        'exclusion that matches nothing. OPERATOR-ONLY. Refuses while ~/plugins/<that path> exists. A dry run by ' +
+        'default, listing what would change; --apply rewrites only those lists, returns each list as it was (recovery is ' +
+        're-adding the one entry), and fails listing what it changed and what it could not. Entries beneath it ' +
+        '(<dir>/...) are listed, never pruned: prune each one that also names a deleted path. Requires `ncl groups restart` to take effect.',
+      handler: async (args) => {
+        const plugin = typeof args.plugin === 'string' ? args.plugin : '';
+        if (!plugin) throw new Error('--plugin <dir>[/<sub-path>] is required');
+        const plan = await planExclusionPrune(plugin);
+        if (args.apply !== undefined && args.apply !== true) throw new Error('--apply takes no value');
+        if (args.apply !== true) return { dry_run: true, ...plan };
+        const applied = await applyExclusionPrune(plan);
+        if (applied.failed.length > 0) {
+          throw new Error(`prune-exclusions finished with failures: ${JSON.stringify(applied)}`);
+        }
+        return { dry_run: false, ...plan, applied, note: ACCESS_RESTART_NOTE };
       },
     },
     'config set-approvals-channel': {

@@ -4,6 +4,7 @@
  * `src/workgroup-access.ts` parses what these read. The secret appender, `addWorkgroupOnecliSecret`, is in
  * `agent-groups.ts`.
  */
+import { centralTransaction } from './central-lease.js';
 import { getDb } from './connection.js';
 
 export interface WorkgroupAccessRow {
@@ -95,6 +96,23 @@ export async function removeWorkgroupExclusion(
   entry: string,
 ): Promise<boolean> {
   return removeFromWorkgroupList(workgroupId, column, entry);
+}
+
+/** Like `removeWorkgroupExclusion`, returning the list as it stood just before, read in the same transaction; null when absent. */
+export async function removeWorkgroupExclusionReturningPrevious(
+  workgroupId: string,
+  column: WorkgroupExclusionColumn,
+  entry: string,
+): Promise<string[] | null> {
+  return centralTransaction(async () => {
+    const row = await getDb().get<{ list: string | null }>(
+      `SELECT ${column} AS list FROM workgroups WHERE id = ?`,
+      workgroupId,
+    );
+    const previous = JSON.parse(row?.list ?? '[]') as string[];
+    if (!previous.includes(entry) || !(await removeFromWorkgroupList(workgroupId, column, entry))) return null;
+    return previous;
+  }, 'removeWorkgroupExclusionReturningPrevious');
 }
 
 export async function removeWorkgroupOnecliSecret(workgroupId: string, secretName: string): Promise<boolean> {
