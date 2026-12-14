@@ -26,19 +26,21 @@ function pluginDataDir(pluginRoot: string): string {
 
 const HOST_ONLY_FIELDS = ['plugin', 'displayName', 'description'] as const;
 
-export function resolvePluginServer(config: McpServerConfig): McpServerConfig {
+export function resolvePluginServer(config: McpServerConfig, codeRoot?: string): McpServerConfig {
   // Host-only fields (the ownership marker, dashboard labels) must never reach a provider's server map; stripped only
   // when present, so a plain server is returned by identity. `sse` is rejected host-side and only narrows the type.
   if (HOST_ONLY_FIELDS.some((field) => (config as unknown as Record<string, unknown>)[field] !== undefined)) {
     const stripped: Record<string, unknown> = { ...config };
     for (const field of HOST_ONLY_FIELDS) delete stripped[field];
-    return resolvePluginServer(stripped as unknown as McpServerConfig);
+    return resolvePluginServer(stripped as unknown as McpServerConfig, codeRoot);
   }
   if (config.type === 'http' || config.type === 'sse') return config;
-  const { pluginRoot, ...server } = config;
-  if (!pluginRoot) return config;
+  const { pluginRoot: stampedRoot, ...server } = config;
+  if (!stampedRoot) return config;
 
-  const pluginData = pluginDataDir(pluginRoot);
+  // A private code snapshot must still use the original group's writable data directory.
+  const pluginRoot = codeRoot ?? stampedRoot;
+  const pluginData = pluginDataDir(stampedRoot);
   // Both replacement values are fixed container paths with no placeholders in
   // them, so a single substitution pass is inherently non-recursive.
   const expand = (value: string): string =>

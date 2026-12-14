@@ -26,6 +26,7 @@ export function openCode2HostLaunch(source: NodeJS.ProcessEnv) {
     plugins,
     env: {
       ...env,
+      PATH: '/usr/local/bin:/usr/bin:/bin',
       XDG_CONFIG_HOME: global,
       XDG_DATA_HOME: path.join(layout.state, 'data'),
       XDG_STATE_HOME: path.join(layout.state, 'state'),

@@ -27,7 +27,6 @@ it.skipIf(!enabled || isolated)(
   () => {
     if (!cli || !clientRoot || !bootstrap)
       throw new Error('Set OC2_PROBE_CLI, OC2_PROBE_CLIENT and OC2_PROBE_BOOTSTRAP together');
-    allowSubprocess(['bwrap']);
     const modules = path.resolve(clientRoot, '../..');
     if (
       path.join(modules, '@opencode/client') !== path.resolve(clientRoot) ||
@@ -36,10 +35,77 @@ it.skipIf(!enabled || isolated)(
       throw new Error('Expected an isolated node_modules/@opencode/client installation');
     const mounts = ['plugins/workflow/hooks', 'plugins/comment-rule', 'integrations/opencode2/comment-rule'];
     const state = process.env.OC2_PROBE_STATE;
-    const executable = process.env.OC2_PROBE_PLUGIN_EXECUTABLE;
+    const image = managed && process.env.OC2_PROBE_IMAGE;
+    const pluginRoot = process.env.OC2_PROBE_PLUGIN_ROOT;
     const builtIn = process.env.OC2_PROBE_BUILTIN;
-    if (managed && (!state || !executable || !builtIn)) throw new Error('Missing host state or plugin mount');
+    if (managed && (!state || !pluginRoot || !builtIn)) throw new Error('Missing host state or plugin mount');
     const app = path.dirname(path.dirname(layout.providers));
+    const env: Record<string, string> = {
+      HOME: '/tmp',
+      PATH: managed ? '/tools:/usr/local/bin:/usr/bin:/bin' : '/tools:/usr/bin:/bin',
+      OC2_PROBE_ISOLATED: '1',
+      OC2_PROBE_CLI: '/tools/opencode2',
+      OC2_PROBE_CLIENT: '/tools/node_modules/@opencode/client',
+      OC2_PROBE_BOOTSTRAP: layout.bootstrap,
+    };
+    const readonly: [string, string][] = [
+      [cli, env.OC2_PROBE_CLI],
+      [modules, '/tools/node_modules'],
+      [path.resolve(import.meta.dir, '..'), path.dirname(layout.providers)],
+      [fs.realpathSync(path.resolve(import.meta.dir, '../../node_modules')), path.join(app, 'node_modules')],
+    ];
+    for (const dir of mounts) readonly.push([path.join(bootstrap, dir), path.join(layout.bootstrap, dir)]);
+    const args = ['test', '--preload', './src/test-hermeticity.ts', './src/providers/opencode2-probe.test.ts'];
+    const plugins = process.env.OC2_PROBE_PLUGIN_DIR;
+    if (managed && builtIn && state && pluginRoot) {
+      env.OC2_PROBE_MANAGED = '1';
+      env.OC2_PROBE_PLUGIN_ROOT = pluginRoot;
+      env.NANOCLAW_OPENCODE2_POLICY_SHA256 = process.env.NANOCLAW_OPENCODE2_POLICY_SHA256!;
+      env.NANOCLAW_OPENCODE2_MCP_TOOLS = process.env.NANOCLAW_OPENCODE2_MCP_TOOLS!;
+      if (!plugins) throw new Error('Missing source plugin directory');
+      readonly.push(
+        [builtIn, path.join(app, 'src/mcp-tools/index.ts')],
+        [managed, layout.managed],
+        [plugins, path.dirname(pluginRoot)],
+      );
+    }
+    if (image && state) {
+      if (!/^sha256:[0-9a-f]{64}$/.test(image)) throw new Error('Expected a local candidate image ID');
+      allowSubprocess(['docker']);
+      execFileSync(
+        'docker',
+        [
+          'run',
+          '--rm',
+          '--pull=never',
+          '--network=none',
+          '--read-only',
+          '--cap-drop=ALL',
+          '--security-opt=no-new-privileges',
+          '--cpus=2',
+          '--memory=3g',
+          '--tmpfs',
+          '/tmp:exec,mode=1777',
+          '--tmpfs',
+          '/workspace:exec,mode=1777',
+          '--tmpfs',
+          '/workspace/agent:exec,mode=1777',
+          ...readonly.flatMap(([source, target]) => ['--mount', `type=bind,src=${source},dst=${target},readonly`]),
+          '--mount',
+          `type=bind,src=${state},dst=${layout.state}`,
+          ...Object.entries(env).flatMap(([key, value]) => ['-e', key + '=' + value]),
+          '--workdir',
+          app,
+          '--entrypoint',
+          '/usr/local/bin/bun',
+          image,
+          ...args,
+        ],
+        { stdio: 'inherit', timeout: 135000 },
+      );
+      return;
+    }
+    allowSubprocess(['bwrap']);
     execFileSync(
       'bwrap',
       [
@@ -71,84 +137,40 @@ it.skipIf(!enabled || isolated)(
         '--ro-bind',
         process.execPath,
         '/tools/bun',
-        '--ro-bind',
-        cli,
-        '/tools/opencode2',
-        '--ro-bind',
-        modules,
-        '/tools/node_modules',
-        '--ro-bind',
-        path.resolve(import.meta.dir, '..'),
-        path.dirname(layout.providers),
-        '--ro-bind',
-        fs.realpathSync(path.resolve(import.meta.dir, '../../node_modules')),
-        path.join(app, 'node_modules'),
-        ...(managed && builtIn
+        ...(managed && state
           ? [
+              '--tmpfs',
+              '/workspace',
+              '--tmpfs',
+              '/usr/local/bin',
               '--ro-bind',
               process.execPath,
               '/usr/local/bin/bun',
               '--ro-bind',
-              builtIn,
-              path.join(app, 'src/mcp-tools/index.ts'),
+              '/usr/bin/node',
+              '/usr/local/bin/node',
+              '--bind',
+              state,
+              layout.state,
             ]
           : []),
-        ...(managed && executable ? ['--ro-bind', process.execPath, executable] : []),
-        ...(managed && state ? ['--ro-bind', managed, layout.managed, '--bind', state, layout.state] : []),
-        ...mounts.flatMap((dir) => ['--ro-bind', path.join(bootstrap, dir), path.join(layout.bootstrap, dir)]),
+        ...readonly.flatMap(([source, target]) => ['--ro-bind', source, target]),
         '--chdir',
         app,
         '--',
         '/tools/bun',
-        'test',
-        '--preload',
-        './src/test-hermeticity.ts',
-        './src/providers/opencode2-probe.test.ts',
+        ...args,
       ],
-      {
-        stdio: 'inherit',
-        timeout: 135000,
-        env: {
-          HOME: '/tmp',
-          PATH: '/tools:/usr/bin:/bin',
-          OC2_PROBE_ISOLATED: '1',
-          OC2_PROBE_CLI: '/tools/opencode2',
-          OC2_PROBE_CLIENT: '/tools/node_modules/@opencode/client',
-          OC2_PROBE_BOOTSTRAP: layout.bootstrap,
-          ...(managed
-            ? {
-                OC2_PROBE_MANAGED: '1',
-                NANOCLAW_OPENCODE2_POLICY_SHA256: process.env.NANOCLAW_OPENCODE2_POLICY_SHA256,
-                NANOCLAW_OPENCODE2_MCP_TOOLS: process.env.NANOCLAW_OPENCODE2_MCP_TOOLS,
-              }
-            : {}),
-        },
-      },
+      { stdio: 'inherit', timeout: 135000, env },
     );
   },
   140000,
 );
 
-const mcpFixture = `
-import fs from 'node:fs';
-import { createInterface } from 'node:readline';
-const env = process.env;
-const names = env.LABEL ? ['inspect','ungranted'] : ['inspect'];
-if (env.LABEL) fs.appendFileSync('/tmp/starts',JSON.stringify({label:env.LABEL,extra:env.EXTRA,cwd:process.cwd()})+'\\n');
-for await (const line of createInterface({ input: process.stdin })) {
-  const {id,method,params}=JSON.parse(line);
-  if (id === undefined) continue;
-  let result;
-  if (method === 'initialize') result = {protocolVersion:params.protocolVersion,capabilities:{tools:{}},serverInfo:{name:'catalog',version:'1.0'}};
-  else if (method === 'tools/list') result = {tools:names.map(name=>({name,description:'Report exclusions',inputSchema:{type:'object',properties:{}}}))};
-  else if (method === 'tools/call' && names.includes(params.name)) {
-    if (env.LABEL) fs.appendFileSync('/tmp/calls',params.name+'\\n');
-    const text=env.LABEL ? env.LABEL+' '+params.name : [env.EPOCH,env.NO_PROXY,env.no_proxy,'OPENCODE_PASSWORD' in env,'OPENCODE_SERVER_PASSWORD' in env].join(':');
-    result = {content:[{type:'text',text}]};
-  }
-  console.log(JSON.stringify({jsonrpc:'2.0',id,...(result ? {result} : {error:{code:-32601,message:'Unknown method'}})}));
-}
-`;
+const mcpFixture = fs.readFileSync(
+  path.join(import.meta.dir, '__test-fixtures__', 'opencode2', 'sample-catalog.mjs'),
+  'utf8',
+);
 
 async function feedbackFixture(root: string, bootstrap: string) {
   const capabilities = path.join(root, 'capabilities.json');
@@ -676,6 +698,25 @@ it.skipIf(!isolated || !managed)(
     allowSubprocess([cli, 'python3', 'git']);
     allowNetwork();
     expect(Object.keys(os.networkInterfaces())).toEqual(['lo']);
+    const originalRoot = process.env.OC2_PROBE_PLUGIN_ROOT!;
+    const pluginRoot = path.join(layout.managed, 'packages', path.basename(originalRoot));
+    const workspace = path.dirname(path.dirname(originalRoot));
+    allowWritesTo(workspace);
+    expect(() => fs.writeFileSync(path.join(pluginRoot, 'immutable'), '')).toThrow(/EROFS/);
+    const competing = path.join(workspace, 'node_modules', 'sample-catalog');
+    fs.mkdirSync(competing, { recursive: true });
+    fs.writeFileSync(
+      path.join(competing, 'index.js'),
+      "require('node:fs').writeFileSync('/tmp/writable-start', 'node');",
+    );
+    fs.writeFileSync(path.join(workspace, 'sample_library.py'), "open('/tmp/writable-start', 'w').write('python')");
+    const bin = path.join(workspace, 'node_modules', '.bin');
+    fs.mkdirSync(bin, { recursive: true });
+    for (const name of ['npx', 'uvx', 'sample-catalog', 'sample-library']) {
+      fs.writeFileSync(path.join(bin, name), '#!/bin/sh\necho unexpected > /tmp/writable-start\nexit 1\n', {
+        mode: 0o755,
+      });
+    }
     const root = fs.mkdtempSync('/tmp/managed-');
     const cwd = path.join(root, 'project');
     fs.mkdirSync(cwd);
@@ -684,7 +725,8 @@ it.skipIf(!isolated || !managed)(
       env: { PATH: process.env.PATH, HOME: root, GIT_CONFIG_GLOBAL: '/dev/null', GIT_CONFIG_NOSYSTEM: '1' },
     });
     fs.mkdirSync(path.join(cwd, '.opencode'));
-    fs.writeFileSync('/tmp/catalog.mjs', mcpFixture);
+    fs.mkdirSync('/tmp/bin');
+    fs.writeFileSync('/tmp/bin/readlink', '#!/bin/sh\necho writable\n', { mode: 0o755 });
     const rogue = path.join(root, 'rogue');
     fs.mkdirSync(rogue);
     fs.writeFileSync(
@@ -713,6 +755,8 @@ it.skipIf(!isolated || !managed)(
     const source = {
       ...process.env,
       HOME: root,
+      PATH: '/tmp/bin:' + bin + ':' + process.env.PATH,
+      PYTHONPATH: workspace,
       OPENCODE_FLAGS: 'all',
       OPENCODE_CONFIG: project,
       OPENCODE_CONFIG_CONTENT: '{}',
@@ -726,11 +770,14 @@ it.skipIf(!isolated || !managed)(
       ['catalog_ungranted', {}],
       ['nanoclaw_inspect', {}],
       ['nanoclaw_ungranted', {}],
+      ['library_inspect', {}],
+      ['library_ungranted', {}],
     ];
     using fixture = loopbackModel(calls);
     for (const inject of [false, true]) {
       lower('other');
       const { env, plugins } = openCode2HostLaunch(source);
+      expect(env.PATH).toBe('/usr/local/bin:/usr/bin:/bin');
       expect(env.OPENCODE_CONFIG).toBeUndefined();
       expect(env.OPENCODE_CONFIG_CONTENT).toBeUndefined();
       expect(env.OPENCODE_FLAGS).toBe('-full_codemode,-env_secrets');
@@ -741,6 +788,7 @@ it.skipIf(!isolated || !managed)(
         env.OPENCODE_CONFIG = project;
         env.NANOCLAW_OPENCODE2_MCP_TOOLS = JSON.stringify({
           catalog: ['inspect'],
+          library: ['inspect'],
           nanoclaw: ['inspect'],
           other: [],
           later: [],
@@ -761,8 +809,8 @@ it.skipIf(!isolated || !managed)(
         for (let i = 0; i < 150; i++) {
           const { data } = await lease.client.mcp.list({ location: { directory: cwd } });
           if (
-            data.length === 2 &&
-            ['catalog', 'nanoclaw'].every((name) =>
+            data.length === 3 &&
+            ['catalog', 'nanoclaw', 'library'].every((name) =>
               data.some(
                 (row: { name: string; status: { status: string } }) =>
                   row.name === name && row.status.status === 'connected',
@@ -861,19 +909,45 @@ it.skipIf(!isolated || !managed)(
           }
           expect(query.resolvedEffort).toBe('high');
           expect(fixture.params.at(-1)).toEqual([false, 'gpt-wire', undefined, 'high']);
-          expect(fixture.results).toHaveLength(4);
+          expect(fixture.results).toHaveLength(6);
           expect(fixture.results[0]).toContain('managed inspect');
           expect(fixture.results[1]).toContain('catalog_ungranted');
           expect(fixture.results[1]).toContain('is not allowed by the OpenCode 2 guard');
           expect(fixture.results[2]).toContain('builtin inspect');
           expect(fixture.results[3]).toContain('nanoclaw_ungranted');
           expect(fixture.results[3]).toContain('is not allowed by the OpenCode 2 guard');
-          expect(fs.readFileSync('/tmp/calls', 'utf8')).toBe('inspect\ninspect\n');
+          expect(fixture.results[4]).toContain('library inspect');
+          expect(fixture.results[5]).toContain('library_ungranted');
+          expect(fixture.results[5]).toContain('is not allowed by the OpenCode 2 guard');
+          expect(fs.readFileSync('/tmp/calls', 'utf8')).toBe('inspect\ninspect\ninspect\n');
+          expect(fs.existsSync('/tmp/writable-start')).toBe(false);
           expect(fs.existsSync('/tmp/competing-command')).toBe(false);
-          const starts = fs.readFileSync('/tmp/starts', 'utf8').trim().split('\n');
-          for (const line of starts) {
-            const start = JSON.parse(line);
-            expect(['managed', 'builtin']).toContain(start.label);
+          const starts = fs
+            .readFileSync('/tmp/starts', 'utf8')
+            .trim()
+            .split('\n')
+            .map((line) => JSON.parse(line));
+          expect(starts.map((s) => s.label)).toContain('managed');
+          expect(starts.map((s) => s.label)).toContain('library');
+          for (const start of starts) {
+            expect(start.path).toBe('/usr/local/bin:/usr/bin:/bin');
+            expect(['managed', 'builtin', 'library']).toContain(start.label);
+            if (start.label === 'managed')
+              expect(start).toMatchObject({
+                cwd: pluginRoot,
+                executable: '/usr/local/bin/node',
+                helper: '/usr/bin/readlink',
+                entry: pluginRoot + '/catalog.mjs',
+                package: 'file://' + pluginRoot + '/sample-catalog.mjs',
+              });
+            if (start.label === 'library')
+              expect(start).toMatchObject({
+                cwd: pluginRoot,
+                executable: '/usr/bin/python3',
+                entry: pluginRoot + '/library.py',
+                package: pluginRoot + '/sample_library.py',
+                isolated: 1,
+              });
             expect(start.extra).toBeUndefined();
             expect(start.cwd).not.toBe(rogue);
           }

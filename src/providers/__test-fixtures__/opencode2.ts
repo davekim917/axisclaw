@@ -6,8 +6,9 @@ import { agentRunnerSourcePath } from '../../agent-runner-source.js';
 import { CONTAINER_PLUGINS_DIR, type McpServerConfig } from '../../container-config.js';
 import { getProviderContainerConfig, type VolumeMount } from '../provider-container-registry.js';
 
-export const grant = (server: McpServerConfig, tools: readonly string[]) => ({
+export const grant = (server: McpServerConfig, tools: readonly string[], packageSha256?: string) => ({
   sha256: createHash('sha256').update(JSON.stringify(server)).digest('hex'),
+  packageSha256,
   tools,
 });
 

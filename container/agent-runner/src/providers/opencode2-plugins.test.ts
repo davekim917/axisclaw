@@ -24,6 +24,21 @@ const inventory = (data: unknown[], directory = cwd) => ({ location: { directory
 const client = (rows: unknown[], directory = cwd) => ({ plugin: { list: async () => inventory(rows, directory) } });
 
 describe('OpenCode 2 activation', () => {
+  it('replaces inherited helper search paths before launch', () => {
+    const policy = JSON.stringify({ plugins: openCode2Plugins('/workspace/plugins/bootstrap', false).plugins });
+    const read = spyOn(fs, 'readFileSync').mockReturnValueOnce(policy);
+    try {
+      const launch = openCode2HostLaunch({
+        PATH: '/tmp/bin:.:/workspace/agent/bin',
+        NANOCLAW_OPENCODE2_MCP_TOOLS: '{}',
+        NANOCLAW_OPENCODE2_POLICY_SHA256: createHash('sha256').update(policy).update('{}').digest('hex'),
+      });
+      expect(launch.env.PATH).toBe('/usr/local/bin:/usr/bin:/bin');
+    } finally {
+      read.mockRestore();
+    }
+  });
+
   it('refuses a matching policy digest from a different plugin layout before launch', () => {
     const policy = JSON.stringify({ plugins: ['/another/runner'] });
     const read = spyOn(fs, 'readFileSync').mockReturnValueOnce(policy);

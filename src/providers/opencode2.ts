@@ -17,10 +17,16 @@ import { log } from '../log.js';
 import { builtInNanoclawMcpEnv } from '../nanoclaw-mcp-env.js';
 import { isExcludedPluginPath, splitExcludedPlugins } from '../plugin-exclusions.js';
 import { resolvePluginServer } from '../plugin-mcp.js';
+import { PackageApprovalError, packageSnapshots } from './opencode2-artifact.js';
 import { ensureOpenCodeDirectory, openCodeDirectories } from './opencode-staging.js';
 import { registerProviderContainerConfig, type VolumeMount } from './provider-container-registry.js';
 
-function nativeServer(server: McpServerConfig) {
+function nativeServer(
+  server: McpServerConfig,
+  packageSha256: string | undefined,
+  snapshot: ReturnType<typeof packageSnapshots>,
+  managed: string,
+) {
   const allowed =
     server.type === 'http' ? ['url', 'headers'] : ['command', 'args', 'env', 'cwd', 'pluginRoot', 'timeout'];
   const fields = new Set([...allowed, 'type', 'plugin', 'instructions', 'displayName', 'description']);
@@ -33,20 +39,44 @@ function nativeServer(server: McpServerConfig) {
   if (timeout !== undefined && (!Number.isSafeInteger(timeout) || timeout <= 0)) throw new Error('Invalid MCP timeout');
   if ((parsed.cwd && !pluginRoot) || (pluginRoot !== undefined && !path.posix.isAbsolute(pluginRoot)))
     throw new Error('Expected an absolute MCP plugin root');
-  const local = resolvePluginServer({ ...parsed, pluginRoot });
-  if (local.type === 'http' || local.type === 'sse') throw new Error('Expected a resolved stdio MCP server');
-  // resolvePluginServer joins ./ paths, which normalizes away parent segments.
+  const absolute =
+    parsed.command.startsWith('./') && pluginRoot ? path.posix.join(pluginRoot, parsed.command) : parsed.command;
   if (
     parsed.command.split('/').includes('..') ||
     (parsed.command.startsWith('./') && pluginRoot?.split('/').includes('..')) ||
-    !path.posix.normalize(local.command).startsWith(CONTAINER_PLUGINS_DIR + '/') ||
-    local.command.endsWith('/')
+    !path.posix.normalize(absolute).startsWith(CONTAINER_PLUGINS_DIR + '/') ||
+    absolute.endsWith('/')
   )
     return null;
+  const [name, ...entry] = path.posix.relative(CONTAINER_PLUGINS_DIR, absolute).split('/');
+  const root = path.posix.join(CONTAINER_PLUGINS_DIR, name);
+  if (!packageSha256) throw new PackageApprovalError();
+  if (
+    !entry.length ||
+    (pluginRoot && pluginRoot !== root) ||
+    (server.plugin && server.plugin !== name) ||
+    Object.hasOwn(parsed.env ?? {}, 'PATH')
+  )
+    throw new Error('Expected an approved plugin package');
+  const codeRoot = path.posix.join(managed, 'packages', name);
+  const local = resolvePluginServer({ ...parsed, command: './' + entry.join('/'), pluginRoot: root }, codeRoot);
+  if (local.type === 'http' || local.type === 'sse') throw new Error('Expected a resolved stdio MCP server');
+  const dir = snapshot(name, packageSha256);
+  const executable = fs.statSync(path.join(dir, ...entry));
+  if (!executable.isFile() || !(executable.mode & 0o111)) throw new Error('Expected an executable package entry');
+  for (const arg of local.args ?? []) {
+    if (/^--[a-zA-Z0-9_-]+$/.test(arg)) continue;
+    if (
+      !arg.startsWith(codeRoot + '/') ||
+      arg.split('/').includes('..') ||
+      !fs.statSync(path.join(dir, arg.slice(codeRoot.length))).isFile()
+    )
+      throw new Error('Expected a switch or a packaged file');
+  }
   return {
     type: 'local',
     command: [local.command, ...(local.args ?? [])],
-    cwd: local.cwd,
+    cwd: local.cwd ?? codeRoot,
     environment: local.env,
     codemode: false,
     timeout: timeout === undefined ? undefined : { startup: timeout, catalog: timeout, execution: timeout },
@@ -85,10 +115,12 @@ const exactTools = z
 function renderOpenCode2(
   { layout, config }: ReturnType<typeof prepareOpenCode2>,
   definitions: Record<string, McpServerConfig>,
+  packageSource: string,
   commentRule: boolean,
   policyGrants: z.infer<typeof groupPolicy>,
   env: Readonly<Record<string, string>>,
 ) {
+  const snapshot = packageSnapshots(packageSource, config);
   const plugins = [
     path.posix.join(layout.providers, layout.runner),
     ...(commentRule ? [path.posix.join(layout.bootstrap, layout.comment)] : []),
@@ -122,7 +154,16 @@ function renderOpenCode2(
         log.warn('Skipping OpenCode 2 MCP server', { server: name, reason: 'Missing or mismatched server approval' });
         continue;
       }
-      const server = nativeServer(definitions[name]);
+      const definition = definitions[name];
+      const launcher = 'command' in definition && path.posix.basename(definition.command);
+      if (launcher === 'npx' || launcher === 'uvx') {
+        log.warn('Skipping OpenCode 2 MCP server', {
+          server: name,
+          reason: launcher + ' requires a packaged executable under ' + CONTAINER_PLUGINS_DIR,
+        });
+        continue;
+      }
+      const server = nativeServer(definition, entry.data.packageSha256, snapshot, layout.managed);
       if (!server) {
         log.warn('Skipping OpenCode 2 MCP server', {
           server: name,
@@ -135,8 +176,14 @@ function renderOpenCode2(
         throw new Error('OpenCode config substitutions are forbidden in managed admission');
       tools[name] = entry.data.tools;
       servers[name] = server;
-    } catch {
-      log.warn('Skipping OpenCode 2 MCP server', { server: name, reason: 'Invalid server definition or tool grant' });
+    } catch (error) {
+      log.warn('Skipping OpenCode 2 MCP server', {
+        server: name,
+        reason:
+          error instanceof PackageApprovalError
+            ? 'Missing or mismatched package approval'
+            : 'Invalid server definition or tool grant',
+      });
     }
   }
   const policy =
@@ -164,7 +211,8 @@ const groupPolicy = z.strictObject({
   nanoclaw: exactTools,
   servers: z.record(z.string(), z.unknown()),
 });
-const approval = z.strictObject({ sha256: z.string().regex(/^[0-9a-f]{64}$/), tools: exactTools });
+const digest = z.string().regex(/^[0-9a-f]{64}$/);
+const approval = z.strictObject({ sha256: digest, packageSha256: digest.optional(), tools: exactTools });
 
 function requireReadonly(mounts: readonly VolumeMount[], target: string, source: string) {
   const matching = mounts.filter((mount) => {
@@ -206,9 +254,10 @@ registerProviderContainerConfig('opencode2', (ctx) => {
       requireReadonly(spawn.mounts, layout.managed, staged.config);
       requireReadonly(spawn.mounts, '/app/src', agentRunnerSourcePath());
       requireReadonly(spawn.mounts, layout.bootstrap, path.join(os.homedir(), 'plugins', 'bootstrap'));
-      requireReadonly(spawn.mounts, CONTAINER_PLUGINS_DIR, path.join(ctx.groupDir, 'plugins'));
+      const packageSource = path.join(ctx.groupDir, 'plugins');
+      requireReadonly(spawn.mounts, CONTAINER_PLUGINS_DIR, packageSource);
       const commentRule = !isExcludedPluginPath('bootstrap/plugins/comment-rule', excluded);
-      Object.assign(spawn.renderedEnv, renderOpenCode2(staged, servers, commentRule, policy.data, env));
+      Object.assign(spawn.renderedEnv, renderOpenCode2(staged, servers, packageSource, commentRule, policy.data, env));
     },
   };
 });

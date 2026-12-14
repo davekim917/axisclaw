@@ -29,7 +29,9 @@ vi.mock('../env.js', () => ({ readEnvFile: () => ({}), readEnvFileMatching: () =
 import './index.js';
 import { allowSubprocess, enforceHermeticity } from '../test-hermeticity.js';
 import { testContribution, trustedMounts, grant } from './__test-fixtures__/opencode2.js';
+import { openCode2PackageDigest } from './opencode2-artifact.js';
 import { CONTAINER_PLUGINS_DIR } from '../container-config.js';
+import { markPluginServers, withPluginOwner } from '../templates/create-agent.js';
 import { buildContainerArgs } from '../container-runner.js';
 import { closeDb, initMigratedTestDb } from '../db/index.js';
 import { emptyWorkgroupAccess } from '../workgroup-access.js';
@@ -43,6 +45,7 @@ const sessionDir = path.join(root, 'v2-sessions', group.id, 'thread');
 const bootstrap = path.join(root, 'plugins', 'bootstrap');
 const pluginRoot = CONTAINER_PLUGINS_DIR + '/sample';
 const local = { command: './start', pluginRoot };
+const pluginDir = path.join(groupDir, 'plugins', 'sample');
 const remote = { type: 'http', url: 'https://catalog.example.invalid/mcp' } as const;
 const alternate = { ...remote, url: 'https://other.example.invalid/mcp' };
 const policy = {
@@ -62,7 +65,9 @@ const policy = {
 beforeEach(async () => {
   await initMigratedTestDb();
   fs.mkdirSync(bootstrap, { recursive: true });
-  fs.mkdirSync(path.join(groupDir, 'plugins'), { recursive: true });
+  fs.mkdirSync(pluginDir, { recursive: true });
+  fs.writeFileSync(path.join(pluginDir, 'start'), 'approved', { mode: 0o755 });
+  policy.servers.local = grant(local, ['lookup'], openCode2PackageDigest(pluginDir));
 });
 afterEach(async () => {
   vi.restoreAllMocks();
@@ -149,7 +154,7 @@ it('uses the final spawn map and exact group grants without exposing the host po
   });
   expect(servers.nanoclaw.environment.NANOCLAW_ASSISTANT_NAME).toEqual(value('NANOCLAW_ASSISTANT_NAME'));
   expect(servers.nanoclaw.environment.NANOCLAW_MCP_SERVERS).toBeUndefined();
-  expect(servers.local.command).toEqual([pluginRoot + '/start']);
+  expect(servers.local.command).toEqual(['/etc/opencode/packages/sample/start']);
   expect(servers.remote.url).toBe(remote.url);
   expect(config.policies.filter((p: { action: string }) => p.action === 'mcp.use')).toEqual([
     { action: 'mcp.use', resource: '*', effect: 'deny' },
@@ -179,23 +184,57 @@ it('refuses missing, writable, shadowed or redirected mounts and an excluded gua
   expect(() => render(mounts, ['bootstrap/plugins/workflow'])).toThrow('workflow guard');
 });
 
-it.skipIf(!process.env.OC2_PROBE_CLI)(
+it.skipIf(!process.env.OC2_PROBE_CLI && !process.env.OC2_PROBE_IMAGE)(
   'enforces the registered policy on the pinned binary at startup and reload',
   () => {
-    const command = pluginRoot + '/bun';
-    const catalog = { command, args: ['/tmp/catalog.mjs'], env: { LABEL: 'managed' }, timeout: 10000 };
-    const provider = contribution({
-      sample: { nanoclaw: ['inspect'], servers: { catalog: grant(catalog, ['inspect']) } },
+    if (!process.env.OC2_PROBE_CLI) throw new Error('Candidate probe requires OC2_PROBE_CLI');
+    const fixture = path.resolve('container/agent-runner/src/providers/__test-fixtures__/opencode2');
+    for (const name of ['sample-catalog.mjs', 'sample_library.py'])
+      fs.copyFileSync(path.join(fixture, name), path.join(pluginDir, name));
+    fs.writeFileSync(path.join(pluginDir, 'catalog.mjs'), '#!/usr/local/bin/node\nimport "./sample-catalog.mjs";\n', {
+      mode: 0o755,
     });
+    fs.writeFileSync(
+      path.join(pluginDir, 'library.py'),
+      '#!/usr/bin/python3 -I\nfrom pathlib import Path\nimport runpy\nrunpy.run_path(str(Path(__file__).with_name("sample_library.py")))\n',
+      { mode: 0o755 },
+    );
+    const packageSha256 = openCode2PackageDigest(pluginDir);
+    const definitions = withPluginOwner(
+      markPluginServers(
+        {
+          catalog: { command: './catalog.mjs', env: { LABEL: 'managed' }, timeout: 10000 },
+          library: { command: './library.py', timeout: 10000 },
+          node_launcher: { command: 'npx', args: ['-y', 'sample-catalog'] },
+          python_launcher: { command: 'uvx', args: ['sample-library'] },
+        },
+        'sample',
+      ),
+      'sample',
+    );
+    const servers = Object.fromEntries(
+      Object.entries(definitions).map(([name, server]) => [name, grant(server, ['inspect'], packageSha256)]),
+    );
+    const provider = contribution({ sample: { nanoclaw: ['inspect'], servers } });
     const mounts = provider.mounts!;
     const renderedEnv: Record<string, string> = {};
     provider.renderMcpServers!(
-      { catalog },
+      definitions,
       {},
       { mounts: [...trustedMounts(groupDir), ...mounts], excludePlugins: [], renderedEnv },
     );
+    expect(JSON.parse(renderedEnv.NANOCLAW_OPENCODE2_MCP_TOOLS)).toEqual({
+      nanoclaw: ['inspect'],
+      catalog: ['inspect'],
+      library: ['inspect'],
+    });
+    fs.writeFileSync(path.join(pluginDir, 'catalog.mjs'), 'throw new Error("source restamped");');
+    fs.writeFileSync(path.join(pluginDir, 'sample_library.py'), 'raise RuntimeError("source restamped")');
     const builtIn = path.join(root, 'builtin.ts');
-    fs.writeFileSync(builtIn, "process.env.LABEL='builtin'; await import('/tmp/catalog.mjs');");
+    fs.writeFileSync(
+      builtIn,
+      "process.env.LABEL='builtin'; await import('/app/src/providers/__test-fixtures__/opencode2/sample-catalog.mjs');",
+    );
     allowSubprocess(['bun']);
     const run = spawnSync('bun', ['run', 'test', 'opencode2-probe'], {
       cwd: 'container/agent-runner',
@@ -205,7 +244,8 @@ it.skipIf(!process.env.OC2_PROBE_CLI)(
         ...process.env,
         ...renderedEnv,
         OC2_PROBE_BUILTIN: builtIn,
-        OC2_PROBE_PLUGIN_EXECUTABLE: command,
+        OC2_PROBE_PLUGIN_ROOT: pluginRoot,
+        OC2_PROBE_PLUGIN_DIR: path.dirname(pluginDir),
         OC2_PROBE_MANAGED: mounts[1].hostPath,
         OC2_PROBE_STATE: mounts[0].hostPath,
       },

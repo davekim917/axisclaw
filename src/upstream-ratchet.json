@@ -443,7 +443,7 @@
 "container/agent-runner/src/memory/templates/system/index.md":{"diff":0,"mode":"100644","sha256":"bea20625a482dd5b865977c3c92d6695f5ff0c0dc96b5017ec968ebaee6c584f"},
 "container/agent-runner/src/modules/index.ts":{"diff":0,"mode":"100644","sha256":"1cbb0245332efe0f76bdf0778b451eee0386ab881f22ce0db0c8b41e2a0b3e4c"},
 "container/agent-runner/src/plugin-mcp.test.ts":{"diff":0,"mode":"100644","sha256":"448789166452e62eb8af3c06c8ebc142bdb92acfa7fa81bc2eeebcd8507cee59"},
-"container/agent-runner/src/plugin-mcp.ts":{"diff":11,"mode":"100644","sha256":"55150ac5bb3f20bf5bc31608144f1ee0ba55f36de337f509676586c95cfa7ae8"},
+"container/agent-runner/src/plugin-mcp.ts":{"diff":21,"mode":"100644","sha256":"005f6b483c7f63773fbe87c4618d05e82b4ba496fb7876978cf7ce8b04738170"},
 "container/agent-runner/src/poll-loop.harness-tag-strip.test.ts":{"diff":151,"mode":"100644","sha256":null,"deleted":true},
 "container/agent-runner/src/poll-loop.legacy-flags.test.ts":{"diff":91,"mode":"100644","sha256":null,"deleted":true},
 "container/agent-runner/src/poll-loop.midturn-assembly.test.ts":{"diff":280,"mode":"100644","sha256":null,"deleted":true},
