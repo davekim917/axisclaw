@@ -120,6 +120,7 @@ export function retainCompleteRecallUnits(rows: MessageInRow[]): MessageInRow[] 
 }
 
 export interface PendingSelectionOptions {
+  deferredWakeIds?: ReadonlySet<string>;
   /** Primary containers keep `provider_fallback_return` eligible across all polls; fallback containers keep `on_wake = 0`. */
   includeOnWakeProviderReturn?: boolean;
 }
@@ -151,7 +152,11 @@ export function selectPendingRows(
       diagnostics.inboundRowBudget = inboundRowBudget;
     }
 
-    const onWakeFilter = hasOnWakeColumn(inbound) && !isFirstPoll ? 'AND on_wake = 0' : '';
+    const filterWakes = hasOnWakeColumn(inbound) && !isFirstPoll;
+    const retry = filterWakes && options?.deferredWakeIds?.size ? [JSON.stringify([...options.deferredWakeIds])] : [];
+    const onWakeFilter = retry.length
+      ? 'AND (on_wake = 0 OR id IN (SELECT value FROM json_each(?)))'
+      : filterWakes ? 'AND on_wake = 0' : '';
     const baseDueFilter = `
          status = 'pending'
          AND (process_after IS NULL OR datetime(process_after) <= datetime('now'))`;
@@ -164,7 +169,7 @@ export function selectPendingRows(
          ORDER BY seq DESC
          LIMIT ?`,
       )
-      .all(recentLimit) as MessageInRow[];
+      .all(...retry, recentLimit) as MessageInRow[];
 
     // Separately bounded wake window: a long trigger=0 tail must not suppress an older due trigger. More than one
     // row because completed rows can stay pending until the host syncs processing_ack.
@@ -177,7 +182,7 @@ export function selectPendingRows(
          ORDER BY seq DESC
          LIMIT ?`,
       )
-      .all(wakeLimit) as MessageInRow[];
+      .all(...retry, wakeLimit) as MessageInRow[];
 
     const bootstrap = inbound
       .prepare(
@@ -190,7 +195,7 @@ export function selectPendingRows(
          ORDER BY seq DESC
          LIMIT 1`,
       )
-      .get() as MessageInRow | undefined;
+      .get(...retry) as MessageInRow | undefined;
 
     const providerReturnDueFilter = options?.includeOnWakeProviderReturn === true ? baseDueFilter : dueFilter;
     const providerReturn = inbound
@@ -203,7 +208,7 @@ export function selectPendingRows(
          ORDER BY seq DESC
          LIMIT 1`,
       )
-      .get() as MessageInRow | undefined;
+      .get(...(options?.includeOnWakeProviderReturn ? [] : retry)) as MessageInRow | undefined;
 
     if (diagnostics)
       diagnostics.inboundRowsRead += recent.length + wakes.length + (bootstrap ? 1 : 0) + (providerReturn ? 1 : 0);
@@ -235,7 +240,7 @@ export function selectPendingRows(
              AND id IN (${placeholders})
            ORDER BY seq DESC`,
         )
-        .all(...partnerIds) as MessageInRow[];
+        .all(...retry, ...partnerIds) as MessageInRow[];
       if (diagnostics) diagnostics.inboundRowsRead += partners.length;
       for (const row of partners) candidateById.set(row.id, row);
     }

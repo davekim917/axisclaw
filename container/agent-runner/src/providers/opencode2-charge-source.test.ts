@@ -50,6 +50,22 @@ function fixture() {
   };
 }
 
+it('enrolls only unused roots and refuses to replace lost history on resume', () => {
+  using f = fixture();
+  expect(() => f.source.enroll('child')).toThrow('unused OpenCode root');
+  expect(() => f.source.enroll('parent')).toThrow('unused OpenCode root');
+  f.provider.exec("UPDATE session_v2 SET cost=0, tokens_input=0 WHERE id='parent'");
+  f.source.enroll('parent');
+  expect(() => f.source.enroll('parent')).toThrow('already enrolled');
+  f.step('empty', 1, null);
+  using lost = new Database(':memory:');
+  const afterLoss = openCode2ChargeSource(f.file, lost);
+  expect(() => afterLoss.recover('parent')).toThrow('Missing OpenCode usage baseline');
+  expect(() => afterLoss.enroll('parent')).toThrow('unused OpenCode root');
+  expect(lost.prepare('SELECT * FROM opencode2_usage_checkpoint').all()).toEqual([]);
+  expect(f.source.recover('parent')).toMatchObject([{ id: 'empty', usage: null }]);
+});
+
 it('recovers a step rounded down by SQLite addition and advances the checkpoint', () => {
   using f = fixture();
   f.provider.exec("UPDATE session_v2 SET cost=0.3 WHERE id='parent'");
@@ -174,6 +190,39 @@ it('keeps provider commits across failed accounting writes and replays each nati
   ]);
   reopened.baseline('parent');
   expect(reopened.recover('parent')).toEqual(rows);
+});
+
+it('keeps the last checkpoint through a busy journal and recovers once after unlock', () => {
+  using f = fixture();
+  f.source.baseline('parent');
+  f.step('pending', 1, 4);
+  f.journal.exec('PRAGMA busy_timeout=0');
+  using blocker = new Database(f.journal.filename);
+  blocker.exec('BEGIN IMMEDIATE');
+  expect(() => f.source.advance('parent')).toThrow(/locked|busy/i);
+  blocker.exec('ROLLBACK');
+  expect(f.source.advance('parent').map((row) => row.id)).toEqual(['pending']);
+  expect(f.source.advance('parent')).toEqual([]);
+  expect(f.source.recover('parent').map((row) => row.id)).toEqual(['pending']);
+});
+
+it('advances from the indexed boundary without parsing earlier steps or replaying old receipts', () => {
+  using f = fixture();
+  f.provider.exec('CREATE INDEX step_cursor ON session_message(session_id,type,seq)');
+  f.source.baseline('parent');
+  f.provider.transaction(() => {
+    for (let n = 1; n <= 2000; n++) f.step('step-' + n, n, 1);
+  })();
+  expect(f.source.advance('parent')).toHaveLength(2000);
+  const reopened = openCode2ChargeSource(f.file, f.journal);
+  f.provider.exec("UPDATE session_message SET data='invalid' WHERE seq=1");
+  f.journal.exec("UPDATE opencode2_usage_journal SET receipt='invalid' WHERE seq=1");
+  f.step('next', 2001, 1);
+  expect(reopened.advance('parent').map((row) => row.id)).toEqual(['next']);
+  expect(reopened.advance('parent')).toEqual([]);
+  expect(() => reopened.recover('parent')).toThrow();
+  f.provider.exec("DELETE FROM session_message WHERE seq=2001");
+  expect(() => reopened.advance('parent')).toThrow('Discontinuous');
 });
 
 it('excludes an uncommitted provider step, preserves missing usage and separates unassigned balances', () => {

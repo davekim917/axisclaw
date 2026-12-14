@@ -1,27 +1,31 @@
 import { createHash, randomUUID } from 'node:crypto';
 import fs from 'node:fs';
 import { memoryContextForSessionStart } from '../memory/session-hook.js';
+import { sqliteLockCode } from '../modules/mailbox/admission.js';
 import type { openCode2Reservations } from '../modules/mailbox/opencode2-reservations.js';
 import { appendActiveRuntimeContext } from '../runtime-context.js';
 import { taskListEnabled } from '../task-list.js';
 import { OPENCODE_MODEL_SLUG_RE, resolveOpenCodeModelAlias } from './model-vocabulary.js';
 import { clampOpenCodeEffort } from './opencode-custom-providers.js';
 import { openCode2HostLaunch } from './opencode2-host.js';
+import type { openCode2ChargeSource } from './opencode2-charge-source.js';
 import { untilAborted } from './opencode2-lease.js';
 import { openCode2Runtime } from './opencode2-runtime.js';
 import { InvalidOpenCode2Session } from './opencode2-session.js';
 import { openCode2Pool, type OpenLease } from './opencode2-pool.js';
 import { registerProvider } from './provider-registry.js';
-import { ProviderRequestRejectedError } from './types.js';
+import { ProviderAdmissionDeferredError, ProviderRequestRejectedError } from './types.js';
 import type { AgentProvider, ProviderEvent, ProviderOptions, PromptAttachment, PromptOrigin } from './types.js';
 
 const SHUTDOWN_MS = 15_000;
+type Charges = Pick<ReturnType<typeof openCode2ChargeSource>, 'enroll' | 'advance'>;
 
 export type OpenCode2Options = ProviderOptions & {
   openCode2?: {
     lease: OpenLease;
     lifetime: AbortSignal;
     reservePrompt: ReturnType<typeof openCode2Reservations>;
+    charges(): Charges;
   };
 };
 
@@ -29,8 +33,10 @@ function provider(options: OpenCode2Options): AgentProvider {
   const bindings = options.openCode2;
   if (typeof bindings?.lease !== 'function' || typeof bindings.reservePrompt !== 'function' || !bindings.lifetime)
     throw new Error('OpenCode 2 requires a managed lease and prompt reservation');
+  if (typeof bindings.charges !== 'function') throw new Error('OpenCode 2 requires a charge source');
   const env = options.env ?? {};
   const pool = openCode2Pool(openCode2HostLaunch(env), bindings.lease, bindings.lifetime);
+  let charges: Charges | undefined;
   let memory = false;
   return {
     supportsNativeSlashCommands: false,
@@ -157,7 +163,9 @@ function provider(options: OpenCode2Options): AgentProvider {
             };
             let finished = false;
             const execute = pool.run(input.cwd, instructions, signal, async (lease, discard) => {
-              const result = await openCode2Runtime(lease, { discard }).submit({
+              const fresh = sessionID === undefined;
+              let observedID: string | undefined;
+              const submission = openCode2Runtime(lease, { discard }).submit({
                 model: selected,
                 text: next.text,
                 files,
@@ -166,6 +174,10 @@ function provider(options: OpenCode2Options): AgentProvider {
                 taskList: taskListEnabled(),
                 async reservePrompt(sessionID, signal) {
                   try {
+                    charges ??= bindings.charges();
+                    if (fresh) charges.enroll(sessionID);
+                    else charges.advance(sessionID);
+                    observedID = sessionID;
                     const reserved = bindings.reservePrompt(sessionID, signal, next.id, next.ownerKey);
                     if (reserved.promptId !== next.id || !reserved.turnId)
                       throw new ProviderRequestRejectedError('OpenCode 2 prompt reservation mismatch');
@@ -173,7 +185,11 @@ function provider(options: OpenCode2Options): AgentProvider {
                   } catch (cause) {
                     signal.throwIfAborted();
                     if (cause instanceof ProviderRequestRejectedError) throw cause;
-                    throw new ProviderRequestRejectedError('OpenCode 2 could not persist the turn before submission', {
+                    const stage = observedID ? 'turn reservation' : 'usage checkpoint';
+                    const code = sqliteLockCode(cause);
+                    if (next.id === initialPromptId && code)
+                      throw new ProviderAdmissionDeferredError(`OpenCode 2 ${stage} busy (${code})`, { cause });
+                    throw new ProviderRequestRejectedError(`OpenCode 2 could not persist the ${stage} before submission`, {
                       cause,
                     });
                   }
@@ -196,6 +212,15 @@ function provider(options: OpenCode2Options): AgentProvider {
                     emit({ type: 'compacted', text: String((event.data as { text?: string }).text ?? '') });
                   else emit({ type: 'activity' });
                 },
+              });
+              const result = await submission.finally(() => {
+                if (!observedID || !charges || !submitted.has(next.id)) return;
+                try {
+                  charges.advance(observedID);
+                } catch (error) {
+                  // Replaying a submitted prompt to retry accounting can repeat tool effects.
+                  console.error('OpenCode 2 usage recovery pending before next submission', observedID, error);
+                }
               });
               stopShells = () => pool.stopShells(lease, result.sessionID, since!);
               // Cleanup queues behind this turn. Only the iterator can await it after the pool releases the turn.

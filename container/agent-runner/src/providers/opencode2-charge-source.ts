@@ -6,7 +6,14 @@ const tokens = ['input', 'output', 'reasoning', 'cacheRead', 'cacheWrite'] as co
 type Usage = Record<(typeof tokens)[number], number> & { costUsd: string };
 type Balance = Usage & { parentID: string | null };
 type Step = Usage & { id: string; seq: number; providerID: string | null; modelID: string | null; completed: number };
-type Checkpoint = { balance: string; step_count: number; step_hash: string; charge_hash: string };
+type Checkpoint = {
+  balance: string;
+  step_count: number;
+  through_seq: number;
+  step_hash: string;
+  charge_hash: string;
+  tail_hash: string;
+};
 type Charge = {
   id: string;
   sessionID: string;
@@ -26,6 +33,11 @@ type Charge = {
 
 function digest(rows: unknown[]) {
   return createHash('sha256').update(JSON.stringify(rows)).digest('hex');
+}
+
+function extend(hash: string, rows: unknown[]) {
+  for (const row of rows) hash = digest([hash, row]);
+  return hash;
 }
 
 // SQLite's REAL-to-TEXT cast can lose digits. The session total uses its shortest round-trip decimal.
@@ -81,7 +93,7 @@ function usage(row: Usage): Usage {
   return { input, output, reasoning, cacheRead, cacheWrite, costUsd };
 }
 
-function readSnapshot(file: string, sessionID: string) {
+function readSnapshot(file: string, sessionID: string, fresh: boolean, from: number) {
   // Release the provider snapshot before attempting even the first accounting write.
   using source = new Database(file, { readonly: true });
   if (source.prepare<{ journal_mode: string }, []>('PRAGMA journal_mode').get()?.journal_mode !== 'wal')
@@ -97,6 +109,14 @@ function readSnapshot(file: string, sessionID: string) {
     if (!raw) throw new Error('Missing OpenCode session');
     const balance = { ...raw, costUsd: String(raw.costUsd) };
     usage(balance);
+    if (
+      fresh &&
+      (balance.parentID !== null ||
+        balance.costUsd !== '0' ||
+        tokens.some((key) => balance[key] !== 0) ||
+        source.prepare('SELECT 1 FROM session_message WHERE session_id=? LIMIT 1').get(sessionID))
+    )
+      throw new Error('Expected an unused OpenCode root session');
     const steps = source
       .prepare(
         `SELECT id, seq,
@@ -105,10 +125,10 @@ function readSnapshot(file: string, sessionID: string) {
         json_extract(data,'$.tokens.input') AS input, json_extract(data,'$.tokens.output') AS output,
         json_extract(data,'$.tokens.reasoning') AS reasoning, json_extract(data,'$.tokens.cache.read') AS cacheRead,
         json_extract(data,'$.tokens.cache.write') AS cacheWrite
-      FROM session_message WHERE session_id=? AND type='assistant'
+      FROM session_message WHERE session_id=? AND type='assistant' AND seq>=?
         AND json_extract(data,'$.time.completed') IS NOT NULL ORDER BY seq`,
       )
-      .all(sessionID) as Step[];
+      .all(sessionID, from) as Step[];
     return { balance, steps };
   })();
 }
@@ -145,7 +165,7 @@ export function openCode2ChargeSource(file: string, journal: Database) {
   journal.exec(`
     CREATE TABLE IF NOT EXISTS opencode2_usage_checkpoint (
       session_id TEXT PRIMARY KEY NOT NULL, balance TEXT NOT NULL, step_count INTEGER NOT NULL,
-      step_hash TEXT NOT NULL, charge_hash TEXT NOT NULL
+      step_hash TEXT NOT NULL, charge_hash TEXT NOT NULL, through_seq INTEGER NOT NULL, tail_hash TEXT NOT NULL
     );
     CREATE TABLE IF NOT EXISTS opencode2_usage_journal (
       seq INTEGER PRIMARY KEY AUTOINCREMENT, session_id TEXT NOT NULL,
@@ -155,32 +175,46 @@ export function openCode2ChargeSource(file: string, journal: Database) {
   `);
   const load = journal.prepare('SELECT * FROM opencode2_usage_checkpoint WHERE session_id=?');
   const read = journal.prepare('SELECT receipt FROM opencode2_usage_journal WHERE session_id=? ORDER BY seq');
+  const tail = journal.prepare('SELECT receipt FROM opencode2_usage_journal WHERE session_id=? ORDER BY seq DESC LIMIT 1');
   const write = journal.prepare('INSERT INTO opencode2_usage_journal(session_id,charge_id,receipt) VALUES (?,?,?)');
   const save =
-    journal.prepare(`INSERT INTO opencode2_usage_checkpoint(session_id,balance,step_count,step_hash,charge_hash)
-    VALUES (?,?,?,?,?) ON CONFLICT(session_id) DO UPDATE SET balance=excluded.balance,step_count=excluded.step_count,
-    step_hash=excluded.step_hash,charge_hash=excluded.charge_hash`);
+    journal.prepare(`INSERT INTO opencode2_usage_checkpoint
+    (session_id,balance,step_count,step_hash,charge_hash,through_seq,tail_hash)
+    VALUES (?,?,?,?,?,?,?) ON CONFLICT(session_id) DO UPDATE SET balance=excluded.balance,step_count=excluded.step_count,
+    step_hash=excluded.step_hash,charge_hash=excluded.charge_hash,through_seq=excluded.through_seq,tail_hash=excluded.tail_hash`);
 
-  function observe(sessionID: string, baseline: boolean) {
+  function observe(sessionID: string, mode: 'baseline' | 'enroll' | 'recover' | 'advance') {
     if (journal.inTransaction) throw new Error('OpenCode recovery requires its own transaction');
-    const { balance, steps } = readSnapshot(file, sessionID);
+    const incremental = mode === 'advance';
+    const cursor = load.get(sessionID) as Checkpoint | null;
+    if (!cursor && (incremental || mode === 'recover')) throw new Error('Missing OpenCode usage baseline');
+    const { balance, steps } = readSnapshot(file, sessionID, mode === 'enroll', incremental ? cursor!.through_seq : -1);
     return journal
       .transaction(() => {
         const last = load.get(sessionID) as Checkpoint | null;
-        const rows = read.all(sessionID) as { receipt: string }[];
-        if (!last && (!baseline || rows.length)) throw new Error('Missing OpenCode usage baseline');
+        if (last?.tail_hash !== cursor?.tail_hash) throw new Error('Concurrent OpenCode recovery');
+        const rows = (incremental ? tail : read).all(sessionID) as { receipt: string }[];
+        if (last && mode === 'enroll') throw new Error('OpenCode session already enrolled');
+        if (!last && rows.length) throw new Error('Missing OpenCode usage baseline');
+        const offset = incremental ? Number(last!.step_count > 0) : (last?.step_count ?? 0);
+        const anchor = steps[offset - 1];
+        const priorReceipt = rows.at(-1)?.receipt;
         if (
           last &&
-          (last.step_count > steps.length ||
-            digest(steps.slice(0, last.step_count)) !== last.step_hash ||
-            digest([last.balance, ...rows.map((r) => r.receipt)]) !== last.charge_hash)
+          (offset > steps.length ||
+            (anchor?.seq ?? -1) !== last.through_seq ||
+            digest([last.balance, last.step_count, last.step_hash, last.charge_hash, anchor, priorReceipt]) !== last.tail_hash ||
+            (!incremental && (extend('', steps.slice(0, offset)) !== last.step_hash ||
+              extend('', rows.map((r) => r.receipt)) !== last.charge_hash)))
         )
           throw new Error('Discontinuous OpenCode usage history');
-        const charges = rows.map((row) => JSON.parse(row.receipt) as Charge);
+        const charges = incremental ? [] : rows.map((row) => JSON.parse(row.receipt) as Charge);
+        const freshSteps = steps.slice(offset);
+        const receipts: string[] = [];
         if (last) {
           const previous = JSON.parse(last.balance) as Balance;
           const provider = { beforeUsd: previous.costUsd, afterUsd: balance.costUsd };
-          const added: Charge[] = steps.slice(last.step_count).map((step) => ({
+          const added: Charge[] = freshSteps.map((step) => ({
             id: step.id,
             provider,
             sessionID,
@@ -204,18 +238,26 @@ export function openCode2ChargeSource(file: string, journal: Database) {
             });
           if (!added.length) return charges;
           for (const charge of added) {
-            if (write.run(sessionID, charge.id, JSON.stringify(charge)).changes !== 1)
+            const receipt = JSON.stringify(charge);
+            if (write.run(sessionID, charge.id, receipt).changes !== 1)
               throw new Error('OpenCode usage journal insert was skipped');
+            receipts.push(receipt);
             charges.push(charge);
           }
         }
         const totals = JSON.stringify(balance);
+        const count = (last?.step_count ?? 0) + freshSteps.length;
+        const stepHash = extend(last?.step_hash ?? '', freshSteps);
+        const chargeHash = extend(last?.charge_hash ?? '', receipts);
+        const latest = steps.at(-1);
         const result = save.run(
           sessionID,
           totals,
-          steps.length,
-          digest(steps),
-          digest([totals, ...charges.map((row) => JSON.stringify(row))]),
+          count,
+          stepHash,
+          chargeHash,
+          latest?.seq ?? -1,
+          digest([totals, count, stepHash, chargeHash, latest, receipts.at(-1) ?? priorReceipt]),
         );
         if (result.changes !== 1) throw new Error('OpenCode usage checkpoint was skipped');
         return charges;
@@ -223,11 +265,17 @@ export function openCode2ChargeSource(file: string, journal: Database) {
       .immediate();
   }
   return {
+    enroll(sessionID: string) {
+      observe(sessionID, 'enroll');
+    },
     baseline(sessionID: string) {
-      observe(sessionID, true);
+      observe(sessionID, 'baseline');
+    },
+    advance(sessionID: string) {
+      return observe(sessionID, 'advance');
     },
     recover(sessionID: string) {
-      return observe(sessionID, false);
+      return observe(sessionID, 'recover');
     },
   };
 }

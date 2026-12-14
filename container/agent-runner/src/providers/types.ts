@@ -215,6 +215,9 @@ export interface QueryInput extends PromptOrigin {
 
 export class ProviderRequestRejectedError extends Error {}
 
+/** The opening batch has not reached the provider and can safely be claimed again. */
+export class ProviderAdmissionDeferredError extends ProviderRequestRejectedError {}
+
 export type CodexSpeedTier = 'standard' | 'fast' | 'ultrafast';
 
 export type McpServerConfig = StdioMcpServerConfig | HttpMcpServerConfig | SseMcpServerConfig;

@@ -1,11 +1,14 @@
 import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { Database } from 'bun:sqlite';
 import { createHash } from 'node:crypto';
 import { afterEach, beforeEach, describe, expect, it, jest, mock, spyOn } from 'bun:test';
 
 import { _resetConfig, _setConfigForTest } from '../config.js';
 import { getInboundDb, getOutboundDb } from '../mailbox/sqlite/connection.js';
 import { openCode2Reservations } from '../modules/mailbox/opencode2-reservations.js';
-import { initTestSessionDb, closeSessionDb } from '../modules/mailbox/testing.js';
+import { initTestSessionDb, initTestSessionDbAt, closeSessionDb } from '../modules/mailbox/testing.js';
 import { getWorkContinuation, queueWorkContinuation } from '../modules/mailbox/session-state.js';
 import { getPendingMessages } from '../db/messages-in.js';
 import { getContinuation, setContinuation } from '../db/session-state.js';
@@ -109,6 +112,7 @@ function fixture(...batches: ReturnType<typeof event>[][]) {
   const turn = { model, text: 'input', reservePrompt, onEvent: (item: { type: string }) => seen.push(item.type) };
   return {
     lease,
+    charges: { enroll: mock((_id: string) => {}), advance: mock((_id: string) => [] as never[]) },
     client: lease.client,
     runtime: openCode2Runtime(lease),
     other: openCode2Runtime({ ...lease }),
@@ -140,6 +144,7 @@ function registered(f: ReturnType<typeof fixture>, mismatch = false, open = asyn
       openCode2: {
         lifetime: new AbortController().signal,
         lease: open,
+        charges: () => f.charges,
         reservePrompt: mismatch ? () => ({ promptId: 'msg_other', turnId: 'other' }) : openCode2Reservations(),
       },
     };
@@ -151,7 +156,7 @@ function registered(f: ReturnType<typeof fixture>, mismatch = false, open = asyn
   }
 }
 const input = { cwd: location.directory, prompt: 'start' };
-const consume = async (events: AsyncIterable<unknown>) => {
+const consume = async <T>(events: AsyncIterable<T>) => {
   const rows = [];
   for await (const value of events) rows.push(value);
   return rows;
@@ -350,6 +355,8 @@ describe('OpenCode 2 mailbox follow-ups', () => {
         expect(f.session.get).toHaveBeenCalledWith({ sessionID: old }, expect.anything());
         expect(f.session.update).not.toHaveBeenCalled();
         expect(f.session.create).toHaveBeenCalledTimes(1);
+        expect(f.charges.enroll.mock.calls).toEqual([[sessionID]]);
+        expect(f.charges.advance.mock.calls).toEqual(missing ? [[old], [sessionID]] : [[sessionID]]);
         expect(f.session.prompt.mock.calls.map(([p]) => p.sessionID)).toEqual(missing ? [old, sessionID] : [sessionID]);
         expect(new Set(prompts).size).toBe(2);
         const db = getOutboundDb();
@@ -372,6 +379,66 @@ describe('OpenCode 2 mailbox follow-ups', () => {
     },
     8000,
   );
+  it.each([false, true])('reclaims a deferred batch after shared journal cleanup (on_wake=%s)', async (wake) => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'usage-lock-'));
+    const { outbound: writer } = initTestSessionDbAt(path.join(dir, 'outbound.db'));
+    _setConfigForTest({ provider: 'opencode2' });
+    const stop = new AbortController();
+    let unlock: ReturnType<typeof setTimeout> | undefined;
+    try {
+      using blocker = new Database(writer.filename);
+      writer.exec('PRAGMA busy_timeout=0');
+      const first = event(delivery.type);
+      const f = fixture([connected, first, ended('<internal>ok</internal>'), done]);
+      const lock = writer.transaction(() => []);
+      f.charges.advance.mockImplementationOnce(() => {
+        blocker.exec('BEGIN IMMEDIATE');
+        try {
+          return lock.immediate();
+        } finally {
+          if (wake) {
+            blocker.exec('ROLLBACK');
+            pending('replacement-only');
+            getInboundDb().exec("UPDATE messages_in SET on_wake=1 WHERE id='replacement-only'");
+          } else {
+            unlock = setTimeout(() => blocker.exec('ROLLBACK'), 150);
+          }
+        }
+      });
+      const provider = registered(f);
+      const query = provider.query.bind(provider);
+      const prompts: string[] = [];
+      provider.query = (request) => {
+        const q = query(request);
+        prompts.push(q.initialPromptId!);
+        Object.assign(first.data, { inboxID: q.initialPromptId });
+        q.end();
+        return q;
+      };
+      provider.onExchangeComplete = ({ status }) => {
+        if (status === 'completed') stop.abort();
+      };
+      setContinuation('opencode2', sessionID);
+      pending('retry-me');
+      if (wake) getInboundDb().exec("UPDATE messages_in SET on_wake=1 WHERE id='retry-me'");
+      await runPollLoop({
+        provider, providerName: 'opencode2', cwd: location.directory, worktreeBaseline: null,
+        signal: AbortSignal.any([stop.signal, AbortSignal.timeout(4500)]),
+      });
+      expect(prompts).toEqual([prompts[0], prompts[0]]);
+      expect(f.session.prompt).toHaveBeenCalledTimes(1);
+      expect(f.charges.advance).toHaveBeenCalledTimes(3);
+      expect(getPendingMessages()).toEqual([]);
+      expect(getPendingMessages(true).map((m) => m.id)).toEqual(wake ? ['replacement-only'] : []);
+    } finally {
+      clearTimeout(unlock);
+      stop.abort();
+      closeSessionDb();
+      _resetConfig();
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  }, 8000);
+
   it('keeps a throwing push claimed until stale-claim recovery', async () => {
     initTestSessionDb();
     _setConfigForTest({ provider: 'opencode2' });
@@ -416,6 +483,73 @@ describe('registered OpenCode 2 query', () => {
     initTestSessionDb();
   });
   afterEach(() => closeSessionDb());
+  it.each([false, true])('refuses dispatch on a failed usage checkpoint (resuming=%s)', async (resume) => {
+    const f = fixture([connected, delivery, done]);
+    const check = resume ? f.charges.advance : f.charges.enroll;
+    check.mockImplementationOnce(() => {
+      throw new Error('missing usage checkpoint');
+    });
+    const q = registered(f).query({ ...input, continuation: resume ? sessionID : undefined });
+    await expect(consume(q.events)).rejects.toThrow('usage checkpoint');
+    expect(check).toHaveBeenCalledWith(sessionID);
+    expect(f.session.prompt).not.toHaveBeenCalled();
+    expect(getOutboundDb().prepare('SELECT * FROM opencode2_turns').all()).toEqual([]);
+  });
+
+  it('keeps the submitted outcome on a journal failure and retries before a push', async () => {
+    const first = event(delivery.type);
+    const next = event(delivery.type);
+    const f = fixture([connected, first, ended('ok'), done], [connected, next, ended('again'), done]);
+    const q = registered(f).query(input);
+    Object.assign(first.data, { inboxID: q.initialPromptId });
+    Object.assign(next.data, { inboxID: q.push('follow up') });
+    q.end();
+    const error = new Error('journal unavailable');
+    using log = spyOn(console, 'error').mockImplementation(() => {});
+    f.charges.advance.mockImplementationOnce(() => {
+      throw error;
+    });
+    f.charges.advance.mockImplementationOnce(() => {
+      expect(f.session.prompt).toHaveBeenCalledTimes(1);
+      return [];
+    });
+    const events = await consume(q.events);
+    expect(events.filter((e) => e.type === 'result').map((e) => e.text)).toEqual(['ok', 'again']);
+    expect(f.charges.enroll).toHaveBeenCalledTimes(1);
+    expect(f.charges.advance).toHaveBeenCalledTimes(3);
+    expect(log).toHaveBeenCalledWith(expect.stringContaining('usage recovery pending'), sessionID, error);
+    expect(f.session.prompt).toHaveBeenCalledTimes(2);
+  });
+
+  it('blocks the queued push before reservation if post-submission recovery is still failing', async () => {
+    const first = event(delivery.type);
+    const f = fixture([connected, first, ended('ok'), done]);
+    const q = registered(f).query(input);
+    Object.assign(first.data, { inboxID: q.initialPromptId });
+    q.push('follow up');
+    q.end();
+    using log = spyOn(console, 'error').mockImplementation(() => {});
+    f.charges.advance.mockImplementation(() => {
+      throw new Error('journal unavailable');
+    });
+    await expect(consume(q.events)).rejects.toThrow('usage checkpoint');
+    expect(log).toHaveBeenCalledTimes(1);
+    expect(f.charges.advance).toHaveBeenCalledTimes(2);
+    expect(f.session.prompt).toHaveBeenCalledTimes(1);
+    expect(getOutboundDb().prepare('SELECT prompt_id FROM opencode2_prompt_reservations').all()).toEqual([
+      { prompt_id: q.initialPromptId },
+    ]);
+  });
+
+  it('observes failed executions without changing the provider error', async () => {
+    const first = event(delivery.type);
+    const f = fixture([connected, first, event('session.execution.failed', { error: { message: 'model failed' } })]);
+    const q = registered(f).query(input);
+    Object.assign(first.data, { inboxID: q.initialPromptId });
+    await expect(consume(q.events)).rejects.toThrow('model failed');
+    expect(f.charges.advance).toHaveBeenCalledWith(sessionID);
+  });
+
   it('does not dispatch after the mailbox refuses a reservation', async () => {
     const f = fixture([connected, delivery, done]);
     const q = registered(f).query(input);

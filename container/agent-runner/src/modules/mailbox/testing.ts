@@ -15,13 +15,17 @@ import { setMailboxTestMode } from './index.js';
 
 /** For tests — creates in-memory DBs with the session schemas. */
 export function initTestSessionDb(): { inbound: Database; outbound: Database } {
+  return initTestSessionDbAt(':memory:');
+}
+
+export function initTestSessionDbAt(outboundPath: string): { inbound: Database; outbound: Database } {
   setMailboxTestMode(true);
   // A fresh session DB starts a fresh poll tick — never inherit the previous
   // test's memoized fence token.
   clearTickRepositoryBarrier();
   // Zero the module-level busy scopes without a DB write, so no test inherits another's.
   resetProviderExecutingScopes();
-  const { inbound, outbound } = upstreamInitTestSessionDb();
+  const { inbound, outbound } = upstreamInitTestSessionDb(outboundPath);
   ensureNanoclawInboundTestSchema(inbound);
   ensureNanoclawOutboundSchema(outbound);
   // Schema applied synchronously, not via start(), whose await would break this function's synchronous contract.

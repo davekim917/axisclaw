@@ -79,6 +79,7 @@ import {
   shouldPostInfraWarning,
   type TurnTrigger,
 } from './modules/mailbox/index.js';
+import { retryDeferredCleanup } from './modules/mailbox/admission.js';
 import { clearBatchAnchors, getBatchAnchor, setCurrentBatchAnchors } from './current-batch.js';
 import { deniedModelFor, type ModelDenial } from './denied-models.js';
 import { modelBelongsToProvider } from './providers/model-vocabulary.js';
@@ -101,6 +102,7 @@ import { isUploadTraceCommand, uploadTrace } from './upload-trace.js';
 import { splitAtStop, stopWork } from './stop-work.js';
 import {
   ProviderRequestRejectedError,
+  ProviderAdmissionDeferredError,
   type AgentProvider,
   type AgentQuery,
   type CodexSpeedTier,
@@ -550,6 +552,7 @@ export async function runPollLoop(config: PollLoopConfig): Promise<void> {
 
   let pollCount = 0;
   let isFirstPoll = config.firstPollDone !== true;
+  const deferredWakeIds = new Set<string>();
   // Carry an idle provider-return notice observed on this fresh container's first poll (or handed off from the early
   // task gate) if no primary turn has confirmed it yet, without reopening on_wake on later polls.
   let carriedProviderReturnRows: MessageInRow[] =
@@ -569,7 +572,10 @@ export async function runPollLoop(config: PollLoopConfig): Promise<void> {
     // isFirstPoll: on_wake rows fire only on a fresh container's first poll, except an idle provider_fallback_return
     // notice stays eligible across all polls of a primary container (still gated on_wake=0 on fallback containers).
     const rawPending = pollableRows(
-      getPendingMessages(isFirstPoll, { includeOnWakeProviderReturn: config.providerFallbackActive !== true }),
+      getPendingMessages(isFirstPoll, {
+        includeOnWakeProviderReturn: config.providerFallbackActive !== true,
+        deferredWakeIds,
+      }),
     );
     if (isFirstPoll) {
       carriedProviderReturnRows =
@@ -964,6 +970,7 @@ export async function runPollLoop(config: PollLoopConfig): Promise<void> {
     // Fallback handoff: rows stay claimed-but-unfinished so the respawned container answers them.
     let deferredToFallback = false;
     let deferredForRepositoryBarrier = false;
+    let deferredAdmission = false;
     // Publish the batch's reply route so MCP tools stamp in_reply_to on outbound rows (a2a return-path routing)
     // and thread their sends into the conversation being answered.
     setCurrentReplyRoute(routing);
@@ -1388,7 +1395,11 @@ export async function runPollLoop(config: PollLoopConfig): Promise<void> {
       // error. The fire's failure is only recorded here: the `finally` decides
       // whether to write it, since `deferredToFallback` is set below.
       if (fireOutcomes.size === 0) fireErrorMessage = requestRejection?.message ?? errMsg;
-      if (deferredForRepositoryBarrier) releaseProcessingClaims(processingIds);
+      deferredAdmission = !recovered && requestRejection instanceof ProviderAdmissionDeferredError;
+      if (deferredAdmission) {
+        await retryDeferredCleanup(() => releaseProcessingClaims(processingIds));
+        for (const row of keep) if (row.on_wake) deferredWakeIds.add(row.id);
+      } else if (deferredForRepositoryBarrier) releaseProcessingClaims(processingIds);
       const quotaHandled =
         !recovered &&
         !deferredForRepositoryBarrier &&
@@ -1407,7 +1418,7 @@ export async function runPollLoop(config: PollLoopConfig): Promise<void> {
         ));
       deferredToFallback = quotaHandled;
 
-      if (!recovered && !quotaHandled && !deferredForRepositoryBarrier) {
+      if (!recovered && !quotaHandled && !deferredForRepositoryBarrier && !deferredAdmission) {
         // Deliberately un-deduped: an unclassified error can be a real bug.
         const providerEventErr = err instanceof ProviderEventError && err.retryable === false;
         const isInfraWarning = !requestRejection && (transient || codexIdle || providerEventErr);
@@ -1433,7 +1444,7 @@ export async function runPollLoop(config: PollLoopConfig): Promise<void> {
         const flush: Array<[string, FireOutcome | undefined]> =
           fireOutcomes.size > 0 ? [...fireOutcomes.entries()] : [[initialTurnKey, undefined]];
         for (const [key, reported] of flush) {
-          if (writtenFireKeys.has(key)) continue;
+          if (writtenFireKeys.has(key) || deferredAdmission) continue;
           const outcome = resolveFireOutcome({
             taskRun: routing.taskRun === true,
             deferredForRepositoryBarrier,
@@ -1448,7 +1459,8 @@ export async function runPollLoop(config: PollLoopConfig): Promise<void> {
       }
       if (abortActiveQuery) config.signal?.removeEventListener('abort', abortActiveQuery);
       // Clear per-batch routing so MCP tools cannot stamp it on the next turn.
-      clearCurrentReplyRoute();
+      if (deferredAdmission) await retryDeferredCleanup(clearCurrentReplyRoute);
+      else clearCurrentReplyRoute();
       clearBatchAnchors();
     }
 
@@ -1469,7 +1481,10 @@ export async function runPollLoop(config: PollLoopConfig): Promise<void> {
     // to the fallback provider: those rows keep their 'processing' claim,
     // which the next container's clearStaleProcessingAcks() releases, so the
     // fallback answers the message the primary could not.
-    if (deferredForRepositoryBarrier) {
+    if (deferredAdmission) {
+      log(`Released ${processingIds.length} unsent message(s) for provider admission retry`);
+      await sleep(POLL_INTERVAL_MS, config.signal);
+    } else if (deferredForRepositoryBarrier) {
       log(`Deferred ${processingIds.length} message(s) until the repository mount barrier is released`);
     } else if (deferredToFallback) {
       log(`Deferred ${processingIds.length} message(s) to the fallback provider — not marking completed`);
@@ -1482,6 +1497,7 @@ export async function runPollLoop(config: PollLoopConfig): Promise<void> {
           ? processingIds.filter((id) => !unconfirmedReturnIds.includes(id))
           : processingIds;
       if (completableIds.length > 0) markCompleted(completableIds);
+      for (const id of completableIds) deferredWakeIds.delete(id);
       if (unconfirmedReturnIds.length > 0) releaseProcessingClaims(unconfirmedReturnIds);
       log(`Completed ${completableIds.length} message(s) (commands=${commandIds.length}, skipped=${skipped.length})`);
     }
@@ -2321,6 +2337,7 @@ export async function processQuery(
     setProviderTurnExecuting(false);
   };
 
+  let admissionDeferred = false;
   setProviderTurnExecuting(true);
   // Until its first event the host treats a new query as possibly hung at the gate.
   resetProviderQueryEvent();
@@ -2688,6 +2705,7 @@ export async function processQuery(
     if (!sawResult && lastRetryableErr) throw lastRetryableErr;
     requeueLedgerHead(true);
   } catch (err) {
+    admissionDeferred = err instanceof ProviderAdmissionDeferredError;
     requeueLedgerHead(true);
     const errMsg = err instanceof Error ? err.message : String(err);
     notifyExchangeComplete(onExchangeComplete, {
@@ -2702,7 +2720,8 @@ export async function processQuery(
     clearInterval(pollHandle);
     // Floor for the abort/throw paths, which never reach a `result`.
     closeResultScope();
-    setProviderTurnExecuting(false);
+    if (admissionDeferred) await retryDeferredCleanup(() => setProviderTurnExecuting(false));
+    else setProviderTurnExecuting(false);
     // The host must not read this ended query's first event as a live one's.
     try {
       resetProviderQueryEvent();

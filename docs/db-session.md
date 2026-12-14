@@ -295,6 +295,12 @@ The OpenCode 2 reservation store creates its tables on first use in the session'
 
 The runner commits both records before submitting a prompt. An in-turn retry may need a new prompt or session, but it keeps the opening turn ID. A follow-up gets its own owner. The poll loop uses that owner for the result's `turn_usage` rows. A reservation can precede a failed or cancelled POST, so it is neither a charge nor proof of execution. Crash recovery is at least once. Replaying the same set of claimed rows reuses its owner, and repeated results can still append duplicate usage rows until the accounting deduplication gate lands. Changing the batch changes its prompt identity.
 
+### 4.6 OpenCode 2 usage journal
+
+The isolated OpenCode 2 runner creates two tables on the outbound connection. `opencode2_usage_checkpoint` stores each enrolled session's balance, completed step count and history and receipt hashes. `opencode2_usage_journal` stores the ordered step and reconciliation receipts, each with a unique charge ID. The receipts and checkpoint commit together. An interval receipt can span multiple requests. Only native steps carry their own model evidence.
+
+The provider checks the journal before each submission and observes the session again after submission settles. A missing checkpoint blocks a resumed session. A failed post-submission observation leaves the prior checkpoint for the next attempt. These receipts do not yet feed the host usage rollup. See [charge recovery](specs/opencode-2-migration/plan.md#charge-recovery).
+
 ## 5. Schema evolution
 
 Unlike the central DB, session DBs do **not** go through numbered migrations. Both `INBOUND_SCHEMA` and `OUTBOUND_SCHEMA` use `CREATE TABLE IF NOT EXISTS`, so a fresh session always gets the current shape. For session folders created under older builds, column-level gaps are patched lazily on open — e.g. `migrateDeliveredTable()` in `src/modules/mailbox/schema.ts` adds the receipt, status, error and nullable lifecycle-terminal fields to `delivered` if missing. Existing data is preserved, and old readers that name their columns ignore the additive field.

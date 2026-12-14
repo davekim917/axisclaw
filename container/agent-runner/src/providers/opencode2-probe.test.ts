@@ -1034,7 +1034,7 @@ it.skipIf(!isolated || !managed)(
       ['library_inspect', {}],
       ['library_ungranted', {}],
     ];
-    using fixture = loopbackModel(calls);
+    using fixture = loopbackModel(calls, false, true);
     for (const inject of [false, true]) {
       const filePath = path.join(root, 'outbound.db');
       using writer = new Database(filePath);
@@ -1042,6 +1042,21 @@ it.skipIf(!isolated || !managed)(
       const reservePrompt = openCode2Reservations(writer);
       using observer = new Database(filePath, { readonly: true });
       const owners = new Map<string, string>();
+      const beforePrompt = new Map<string, number>();
+      function recordedSteps(id: string) {
+        const row = observer
+          .prepare<{ step_count: number }, [string]>('SELECT step_count FROM opencode2_usage_checkpoint WHERE session_id=?')
+          .get(id);
+        if (!row) throw new Error('Prompt without a committed usage checkpoint');
+        const steps = observer
+          .prepare<{ receipt: string }, [string]>(
+            `SELECT receipt FROM opencode2_usage_journal WHERE session_id=? AND json_extract(receipt,'$.kind')='step'`,
+          )
+          .all(id);
+        expect(steps).toHaveLength(row.step_count);
+        for (const step of steps) expect(JSON.parse(step.receipt).usage.input).toBeGreaterThan(0);
+        return row.step_count;
+      }
       lower('other');
       const { env, plugins } = openCode2HostLaunch(source);
       expect(env.PATH).toBe('/usr/local/bin:/usr/bin:/bin');
@@ -1122,6 +1137,11 @@ it.skipIf(!isolated || !managed)(
                 session: {
                   ...original,
                   prompt(args, options) {
+                    beforePrompt.set(args.id, recordedSteps(args.sessionID));
+                    if (!inject && beforePrompt.size === 4) {
+                      writer.exec(`CREATE TRIGGER reject_receipt BEFORE INSERT ON opencode2_usage_journal
+                        BEGIN SELECT RAISE(ABORT, 'fixture accounting offline'); END`);
+                    }
                     const row = observer
                       .prepare('SELECT turn_id FROM opencode2_prompt_reservations WHERE session_id=? AND prompt_id=?')
                       .get(args.sessionID, args.id) as { turn_id: string } | null;
@@ -1133,6 +1153,7 @@ it.skipIf(!isolated || !managed)(
             };
           },
           reservePrompt,
+          charges: () => openCode2ChargeSource(path.join(env.XDG_DATA_HOME, 'opencode', 'opencode.db'), writer),
         },
       };
       const provider = createProvider('opencode2', options);
@@ -1148,6 +1169,7 @@ it.skipIf(!isolated || !managed)(
       );
       const image = { path: file, filename: 'fixture.png' };
       let continuation: string | undefined;
+      let completed = 0;
       try {
         for (const reload of [false, true]) {
           if (reload) {
@@ -1189,6 +1211,16 @@ it.skipIf(!isolated || !managed)(
           expect(fixture.systems.at(-1)).toContain('## Workgroup Memory');
           if (!lease) throw new Error('provider never opened a lease');
           const history = await lease.client.message.list({ sessionID: continuation, type: 'user' });
+          expect(beforePrompt.get(query.initialPromptId!)).toBe(completed);
+          const atPush = beforePrompt.get(pushed as string)!;
+          expect(atPush).toBeGreaterThan(completed);
+          const steps = await lease.client.message.list({ sessionID: continuation, type: 'assistant', limit: 100 });
+          completed = steps.data.length;
+          expect(completed).toBeGreaterThan(atPush);
+          if (!inject && reload) {
+            expect(recordedSteps(continuation!)).toBe(atPush);
+            writer.exec('DROP TRIGGER reject_receipt');
+          } else expect(recordedSteps(continuation!)).toBe(completed);
           for (const id of [query.initialPromptId, pushed]) {
             const message = history.data.find((m: { id: string }) => m.id === id);
             expect(message.files).toMatchObject([{ name: 'fixture.png', mime: 'image/png' }]);
@@ -1254,6 +1286,8 @@ it.skipIf(!isolated || !managed)(
           for await (const event of query.events) events.push(event);
           expect(old!.signal.aborted).toBe(true);
           expect(lease).not.toBe(old);
+          expect(beforePrompt.get(query.initialPromptId!)).toBe(completed);
+          expect(recordedSteps(continuation!)).toBeGreaterThan(completed);
           expect(events[0]).toEqual({ type: 'init', continuation });
           expect(events.at(-1)).toMatchObject({ type: 'result', text: 'finished' });
           expect(fixture.systems.at(-1)).toContain('Use the orchid fixture after restart.');

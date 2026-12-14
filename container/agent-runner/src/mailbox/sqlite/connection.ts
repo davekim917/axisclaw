@@ -185,7 +185,7 @@ export function sqliteClearStaleProcessingAcks(): void {
 }
 
 /** For tests — creates in-memory DBs with the session schemas. */
-export function initTestSessionDb(): { inbound: Database; outbound: Database } {
+export function initTestSessionDb(outboundPath = ':memory:'): { inbound: Database; outbound: Database } {
   _testMode = true;
   _inbound = new Database(':memory:');
   _inbound.exec('PRAGMA foreign_keys = ON');
@@ -223,7 +223,7 @@ export function initTestSessionDb(): { inbound: Database; outbound: Database } {
     );
   `);
 
-  _outbound = new Database(':memory:');
+  _outbound = new Database(outboundPath);
   _outbound.exec('PRAGMA foreign_keys = ON');
   _outbound.exec(`
     CREATE TABLE messages_out (
