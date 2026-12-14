@@ -693,6 +693,14 @@ CREATE INDEX idx_dispatch_context_sessions_thread
   ON dispatch_context_sessions (agent_group_id, messaging_group_id, thread_id);
 ```
 
+### 1.27 `turn_usage`
+
+The host mirrors completed provider results from each outbound mailbox. Each contributing model gets a row. When a precomputed compaction leaves every cumulative model unchanged, a single row with a null model preserves the boundary without attributing usage to an idle model. Sum token and cost columns across models, but collapse by `session_id, turn_id` before counting turns or reading repeated turn metadata. A null cost is unknown.
+
+For Claude, `context_start_tokens` measures the first main request's prompt (uncached input plus cache reads and writes). It excludes output and child requests. It is null when unavailable or when compaction precedes the first observation. `compactions_json` is an ordered array of SDK boundaries, each with `preTokens` and `postTokens`. Missing counts stay null. An empty array means no observed boundary. SQL NULL means no telemetry, including older containers.
+
+For compaction frequency, count distinct turns with `json_array_length(compactions_json) > 0` among turns with non-null telemetry. Expand the array only after collapsing model rows. An interrupted stream without a result has no turn sample. Transcript assistant timestamps and result completion timestamps can fall in different windows, and a resumed counter can include work from previous requests.
+
 ## 2. Migration system
 
 Migrations live in `src/db/migrations/`, one file per migration. Runner: `runMigrations()` in `src/db/migrations/index.ts`. It:

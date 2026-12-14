@@ -61,16 +61,52 @@ function assistant(usage: Record<string, number>, opts: { parentToolUseId?: stri
   };
 }
 
-async function runTurn(): Promise<void> {
+async function runTurn() {
   const provider = new ClaudeProvider({});
   provider.registerMemorySessionHook(MEMORY_SESSION_HOOK);
   const q = provider.query({ prompt: 'hi', cwd: tmp });
-  for await (const _e of q.events) {
-    // drain
-  }
+  const contexts = [];
+  for await (const e of q.events) if (e.type === 'result') contexts.push(e.context);
+  return contexts;
 }
 
 describe('claude context reading is wired into the message loop', () => {
+  it('captures the first main prompt and all main boundaries independently per result', async () => {
+    const result = { type: 'result', subtype: 'success', result: 'done' };
+    const boundary = { type: 'system', subtype: 'compact_boundary', compact_metadata: { pre_tokens: 200 } };
+    sdkMessages.length = 0;
+    sdkMessages.push(
+      assistant({ input_tokens: 90 }, { parentToolUseId: 'child' }),
+      { ...boundary, parent_tool_use_id: 'child' },
+      assistant({ input_tokens: 2 }, { model: '<synthetic>' }),
+      assistant({ input_tokens: 1, cache_read_input_tokens: 50, cache_creation_input_tokens: 9, output_tokens: 10 }),
+      assistant({ input_tokens: 170 }),
+      { ...boundary, compact_metadata: { pre_tokens: 180, post_tokens: 55 } },
+      boundary,
+      result,
+      assistant({ input_tokens: 7 }),
+      result,
+      boundary,
+      assistant({ input_tokens: 22 }),
+      result,
+      assistant({}),
+      assistant({ input_tokens: 99 }),
+      result,
+    );
+    expect(await runTurn()).toEqual([
+      {
+        startTokens: 60,
+        compactions: [
+          { preTokens: 180, postTokens: 55 },
+          { preTokens: 200, postTokens: null },
+        ],
+      },
+      { startTokens: 7, compactions: [] },
+      { startTokens: null, compactions: [{ preTokens: 200, postTokens: null }] },
+      { startTokens: null, compactions: [] },
+    ]);
+  });
+
   // Seen live 2026-09-23: the support-poller task is pinned `-m opus`, so the
   // requested model is the bare alias and the footer read `opus · low`. The
   // API reported claude-opus-5-5 on every frame; the footer now prints that.

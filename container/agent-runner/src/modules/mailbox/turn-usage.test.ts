@@ -67,6 +67,8 @@ describe('turn_usage — insert helper', () => {
     const rows = getTurnUsageRows();
     expect(rows).toHaveLength(1);
     expect(rows[0].provider).toBe('codex');
+    expect(rows[0].context_start_tokens).toBeNull();
+    expect(rows[0].compactions_json).toBeNull();
     expect(rows[0].model).toBeNull();
     expect(rows[0].input_tokens).toBeNull();
     expect(rows[0].output_tokens).toBeNull();
@@ -574,6 +576,10 @@ describe('turn_usage — table creation (real files, not the in-memory test mode
     );
     expect(colsAfter.has('effort')).toBe(true);
     expect(colsAfter.has('effort_requested')).toBe(true);
+    expect(reopened.prepare('SELECT context_start_tokens, compactions_json FROM turn_usage').get()).toEqual({
+      context_start_tokens: null,
+      compactions_json: null,
+    });
 
     // The pre-existing row stays NULL — no backfill is possible, and a NULL
     // must not be read as "this turn ran at no effort".

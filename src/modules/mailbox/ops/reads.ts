@@ -112,6 +112,8 @@ export interface SessionTurnUsageRow {
    */
   effort?: string | null;
   effort_requested?: string | null;
+  context_start_tokens?: number | null;
+  compactions_json?: string | null;
 }
 
 /** `[]` when the table is absent (the normal case for a container that never wrote usage). */

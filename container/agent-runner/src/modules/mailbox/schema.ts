@@ -155,6 +155,8 @@ export function ensureNanoclawOutboundSchema(outbound: Database): void {
     // NULL means not recorded (rows before 2026-09-07), never "ran at no effort"; no backfill is possible.
     ['effort', 'TEXT'],
     ['effort_requested', 'TEXT'],
+    ['context_start_tokens', 'INTEGER'],
+    ['compactions_json', 'TEXT'],
   ] as const) {
     if (!turnUsageCols.has(name)) outbound.exec(`ALTER TABLE turn_usage ADD COLUMN ${name} ${type}`);
   }

@@ -2408,6 +2408,7 @@ export async function processQuery(
         // the shared turnId marks a multi-model turn's rows as one turn.
         const turnMeta = {
           turnId: event.turnId ?? randomUUID(),
+          context: event.context,
           steps: event.steps ?? null,
           durationMs: Date.now() - turnStartedAtMs,
           trigger,
@@ -2418,9 +2419,7 @@ export async function processQuery(
         // The continuation scopes running-total usage (toTurnDelta); without it
         // a new series' first turn is subtracted against the previous total.
         const usageScope = queryContinuation ?? initialContinuation ?? '';
-        for (const usage of Array.isArray(event.usage) ? event.usage : [event.usage]) {
-          recordTurnUsage(providerName, usage, turnMeta, usageScope);
-        }
+        recordTurnUsage(providerName, event.usage, turnMeta, usageScope);
         // Do NOT set `done` here: the generator stays open for follow-up pushes
         // and polling gates on `done`, so it would starve every later trigger.
         // Complete the initial batch now so the sweep sees no stale claims

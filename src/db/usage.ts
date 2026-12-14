@@ -153,8 +153,8 @@ export async function rollupSessionUsage(
       // additive aggregate).
       await db.run(
         `INSERT INTO turn_usage
-           (ts, session_id, agent_group_id, provider, model, turn_id, steps, duration_ms, trigger, rate_limit_type, rate_limit_utilization, rate_limit_resets_at, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, cost_usd, effort, effort_requested)
-         VALUES (@ts, @session_id, @agent_group_id, @provider, @model, @turn_id, @steps, @duration_ms, @trigger, @rate_limit_type, @rate_limit_utilization, @rate_limit_resets_at, @input_tokens, @output_tokens, @cache_read_tokens, @cache_write_tokens, @cost_usd, @effort, @effort_requested)`,
+           (ts, session_id, agent_group_id, provider, model, turn_id, steps, duration_ms, trigger, rate_limit_type, rate_limit_utilization, rate_limit_resets_at, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, cost_usd, effort, effort_requested, context_start_tokens, compactions_json)
+         VALUES (@ts, @session_id, @agent_group_id, @provider, @model, @turn_id, @steps, @duration_ms, @trigger, @rate_limit_type, @rate_limit_utilization, @rate_limit_resets_at, @input_tokens, @output_tokens, @cache_read_tokens, @cache_write_tokens, @cost_usd, @effort, @effort_requested, @context_start_tokens, @compactions_json)`,
         {
           ts: row.ts,
           session_id: sessionId,
@@ -177,6 +177,8 @@ export async function rollupSessionUsage(
           // A value dropped at this hop would read as measured-but-empty, which is worse than no column.
           effort: row.effort ?? null,
           effort_requested: row.effort_requested ?? null,
+          context_start_tokens: row.context_start_tokens ?? null,
+          compactions_json: row.compactions_json ?? null,
         },
       );
     }

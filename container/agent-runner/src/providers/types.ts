@@ -365,6 +365,11 @@ export interface TurnUsageInfo {
   effortRequested?: string | null;
 }
 
+export interface TurnContext {
+  startTokens: number | null;
+  compactions: { preTokens: number | null; postTokens: number | null }[];
+}
+
 export type ProviderEvent =
   | { type: 'init'; continuation: string }
   /**
@@ -393,6 +398,7 @@ export type ProviderEvent =
       /** Set when the provider reserved this turn durably before dispatch. */
       turnId?: string;
       usage?: TurnUsageInfo | TurnUsageInfo[];
+      context?: TurnContext;
       steps?: number | null;
       rateLimit?: { type: string | null; utilization: number | null; resetsAt: string | null } | null;
     }

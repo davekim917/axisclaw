@@ -76,6 +76,7 @@ import type {
   ProviderEvent,
   ProviderOptions,
   QueryInput,
+  TurnContext,
   TurnUsageInfo,
 } from './types.js';
 import { autoCommitDirtyWorktrees } from '../worktree-autosave.js';
@@ -2368,6 +2369,8 @@ export class ClaudeProvider implements AgentProvider {
           costUsd: null,
         };
       }
+      let context: TurnContext = { startTokens: null, compactions: [] };
+      let sawMainRequest = false;
       let messageCount = 0;
       let lastToolProgressAt = 0;
       const TOOL_PROGRESS_MIN_INTERVAL_MS = 1500;
@@ -2465,7 +2468,11 @@ export class ClaudeProvider implements AgentProvider {
             // Cleared BEFORE the yield: poll-loop applies settings while the generator is suspended there, so a later
             // reset would wipe transitions belonging to the NEXT turn.
             effortTransitionsThisTurn = 0;
+            const completedContext = context;
+            context = { startTokens: null, compactions: [] };
+            sawMainRequest = false;
             yield {
+              context: completedContext,
               type: 'result',
               text,
               isError: m.is_error === true,
@@ -2514,8 +2521,11 @@ export class ClaudeProvider implements AgentProvider {
                 window: info?.rateLimitType ?? null,
               };
             }
-          } else if (message.type === 'system' && (message as { subtype?: string }).subtype === 'compact_boundary') {
-            const meta = (message as { compact_metadata?: { pre_tokens?: number } }).compact_metadata;
+          } else if (message.type === 'system' && message.subtype === 'compact_boundary') {
+            const meta = message.compact_metadata;
+            if (!('parent_tool_use_id' in message) || message.parent_tool_use_id == null) {
+              context.compactions.push({ preTokens: meta?.pre_tokens ?? null, postTokens: meta?.post_tokens ?? null });
+            }
             const detail = meta?.pre_tokens ? ` (${meta.pre_tokens.toLocaleString()} tokens compacted)` : '';
             // Not a `result`: a synthetic result without a <message> block triggers the re-send nudge and the agent
             // duplicates its previous message.
@@ -2611,7 +2621,12 @@ export class ClaudeProvider implements AgentProvider {
             const topLevel = (message as { parent_tool_use_id?: string | null }).parent_tool_use_id == null;
             // Top-level only: a subagent's usage measures ITS context window, not ours.
             if (topLevel) {
-              recordContextTokens(claudeContextOccupancy(message.message?.usage));
+              const occupancy = claudeContextOccupancy(message.message?.usage);
+              recordContextTokens(occupancy);
+              if (!sawMainRequest && context.compactions.length === 0 && message.message?.model !== '<synthetic>') {
+                sawMainRequest = true;
+                context.startTokens = occupancy > 0 ? occupancy : null;
+              }
               // What actually answered, not what was asked for: `opus` stays an alias until the API serves it.
               recordServedModel(message.message?.model);
             } else {

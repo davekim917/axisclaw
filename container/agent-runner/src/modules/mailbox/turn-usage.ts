@@ -4,7 +4,7 @@
  * names are a fixed contract with the host's usage_daily / turn_usage rollup: do not rename.
  */
 import { getOutboundDb } from '../../mailbox/sqlite/connection.js';
-import type { TurnUsageInfo } from '../../providers/types.js';
+import type { TurnContext, TurnUsageInfo } from '../../providers/types.js';
 
 export interface TurnUsageRow {
   id: number;
@@ -29,6 +29,8 @@ export interface TurnUsageRow {
    */
   effort: string | null;
   effort_requested: string | null;
+  context_start_tokens: number | null;
+  compactions_json: string | null;
 }
 
 /**
@@ -36,6 +38,7 @@ export interface TurnUsageRow {
  * so COUNT(DISTINCT turn_id) is the honest turn count (usage_daily's `turns` over-counts split turns).
  */
 export interface TurnMeta {
+  context?: TurnContext;
   turnId: string | null;
   steps: number | null;
   durationMs: number | null;
@@ -137,21 +140,46 @@ export function _resetCumulativeTrackingForTesting(): void {
  */
 export function recordTurnUsage(
   provider: string,
-  usage: TurnUsageInfo = {},
+  usage: TurnUsageInfo | TurnUsageInfo[] = {},
   meta: TurnMeta = NO_TURN_META,
   scope = '',
 ): void {
+  const entries = Array.isArray(usage) ? usage : [usage];
+  let idle = 0;
+  let costKnown = true;
+  for (const entry of entries) {
+    const skipped = recordModelUsage(provider, entry, meta, scope);
+    if (skipped) {
+      idle++;
+      if (skipped.costUsd == null) costKnown = false;
+    }
+  }
+  if (idle === entries.length && meta.context?.compactions.length) {
+    // A precomputed compact can finish without billing any model. Do not attribute it to a historical model.
+    const unbilled: TurnUsageInfo = idle
+      ? { inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0, costUsd: costKnown ? 0 : null }
+      : {};
+    recordModelUsage(provider, { ...unbilled, accounting: { kind: 'per-turn' } }, meta, scope);
+  }
+}
+
+function recordModelUsage(
+  provider: string,
+  usage: TurnUsageInfo,
+  meta: TurnMeta,
+  scope: string,
+): TurnUsageInfo | undefined {
   const counterKey =
     usage.accounting?.kind !== 'per-turn' && CUMULATIVE_PROVIDERS.has(provider) ? (usage.model ?? '') : null;
   const counterScope = usage.accounting?.kind === 'cumulative' ? usage.accounting.scope : scope;
   const effectiveUsage = counterKey === null ? usage : toTurnDelta(usage, counterScope, counterKey);
-  if (counterKey !== null && isUnusedModelEntry(effectiveUsage)) return;
+  if (counterKey !== null && isUnusedModelEntry(effectiveUsage)) return effectiveUsage;
   try {
     // bun:sqlite named params need the `$` prefix in the JS keys too.
     getOutboundDb()
       .prepare(
-        `INSERT INTO turn_usage (ts, provider, model, turn_id, steps, duration_ms, trigger, rate_limit_type, rate_limit_utilization, rate_limit_resets_at, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, cost_usd, effort, effort_requested)
-         VALUES ($ts, $provider, $model, $turn_id, $steps, $duration_ms, $trigger, $rate_limit_type, $rate_limit_utilization, $rate_limit_resets_at, $input_tokens, $output_tokens, $cache_read_tokens, $cache_write_tokens, $cost_usd, $effort, $effort_requested)`,
+        `INSERT INTO turn_usage (ts, provider, model, turn_id, steps, duration_ms, trigger, rate_limit_type, rate_limit_utilization, rate_limit_resets_at, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, cost_usd, effort, effort_requested, context_start_tokens, compactions_json)
+         VALUES ($ts, $provider, $model, $turn_id, $steps, $duration_ms, $trigger, $rate_limit_type, $rate_limit_utilization, $rate_limit_resets_at, $input_tokens, $output_tokens, $cache_read_tokens, $cache_write_tokens, $cost_usd, $effort, $effort_requested, $context_start_tokens, $compactions_json)`,
       )
       .run({
         $ts: new Date().toISOString(),
@@ -172,6 +200,8 @@ export function recordTurnUsage(
         // Per-ROW from the untouched `usage`: effort is not a counter, so the delta transform must not touch it.
         $effort: usage.effort ?? null,
         $effort_requested: usage.effortRequested ?? null,
+        $context_start_tokens: meta.context?.startTokens ?? null,
+        $compactions_json: meta.context ? JSON.stringify(meta.context.compactions) : null,
       });
   } catch (err) {
     console.error(`[turn-usage] Failed to record turn usage: ${err instanceof Error ? err.message : String(err)}`);

@@ -3747,6 +3747,46 @@ describe('provider-event ordering across the awaited outbound write', () => {
 });
 
 describe('turn_id — correlates split rows of one turn, distinguishes separate turns', () => {
+  it('keeps one precomputed compaction when every cumulative model is idle', async () => {
+    const usage = (model: string, n: number) => ({
+      model,
+      inputTokens: n,
+      outputTokens: n,
+      cacheReadTokens: n,
+      cacheWriteTokens: n,
+      costUsd: n,
+    });
+    const idle = [usage('alpha', 10), usage('beta', 5)];
+    const context = { startTokens: null, compactions: [{ preTokens: 160, postTokens: 50 }] };
+    async function* events(): AsyncGenerator<ProviderEvent> {
+      yield { type: 'init', continuation: 'precomputed' };
+      yield { type: 'result', text: 'first', usage: idle };
+      yield { type: 'result', text: 'compacted', usage: idle, context };
+      yield { type: 'result', text: 'idle', usage: idle };
+      yield { type: 'result', text: 'next', usage: [idle[0], usage('beta', 7)], context };
+    }
+    const query: AgentQuery = { push: () => {}, end: () => {}, abort: () => {}, events: events() };
+    await processQuery(query, ERR_ROUTING, [], 'claude', undefined, 'prompt', undefined, {});
+    const rows = getTurnUsageRows();
+    expect(rows).toHaveLength(4);
+    expect(rows[2]).toMatchObject({
+      model: null,
+      input_tokens: 0,
+      output_tokens: 0,
+      cache_read_tokens: 0,
+      cache_write_tokens: 0,
+      cost_usd: 0,
+      compactions_json: JSON.stringify(context.compactions),
+    });
+    expect(rows[3]).toMatchObject({
+      model: 'beta',
+      input_tokens: 2,
+      cost_usd: 2,
+      compactions_json: JSON.stringify(context.compactions),
+    });
+    expect(new Set(rows.map((row) => row.turn_id)).size).toBe(3);
+  });
+
   it('a multi-model result event writes N turn_usage rows sharing one turn_id; a later result event gets a different one', async () => {
     // The whole value of this field: usage_daily counts turns by ROW, so a
     // turn split across models (Opus parent + Sonnet subagent) over-counts
@@ -3757,6 +3797,7 @@ describe('turn_id — correlates split rows of one turn, distinguishes separate 
       yield {
         type: 'result',
         text: 'first turn, two models',
+        context: { startTokens: 125, compactions: [{ preTokens: 160, postTokens: null }] },
         usage: [
           { model: 'claude-opus-5', inputTokens: 100 },
           { model: 'claude-sonnet-5', inputTokens: 50 },
@@ -3765,6 +3806,7 @@ describe('turn_id — correlates split rows of one turn, distinguishes separate 
       yield {
         type: 'result',
         text: 'second turn, one model',
+        context: { startTokens: null, compactions: [] },
         usage: { model: 'claude-opus-5', inputTokens: 10 },
       };
     }
@@ -3774,6 +3816,12 @@ describe('turn_id — correlates split rows of one turn, distinguishes separate 
 
     const rows = getTurnUsageRows();
     expect(rows).toHaveLength(3);
+
+    expect(rows.map((r) => [r.context_start_tokens, r.compactions_json])).toEqual([
+      [125, '[{"preTokens":160,"postTokens":null}]'],
+      [125, '[{"preTokens":160,"postTokens":null}]'],
+      [null, '[]'],
+    ]);
 
     // First result's two model-rows share one turn_id.
     expect(rows[0].turn_id).not.toBeNull();

@@ -16,6 +16,7 @@ import {
   UNTRUSTED_USAGE_NOTE,
   untrustedTurnUsageSql,
 } from './usage-trust.js';
+import { migration108 } from './migrations/108-turn-usage-context.js';
 import { listTurnUsageSince } from '../modules/mailbox/ops/reads.js';
 
 /**
@@ -227,6 +228,19 @@ function makeOutboundDbWithEffort(): Database.Database {
   return db;
 }
 
+it('preserves historical usage and leaves context unknown on upgrade and re-entry', () => {
+  const db = makeOutboundDbWithEffort();
+  insertTurn(db, { ts: '2026-08-10T01:00:00.000Z', input_tokens: 123 });
+  migration108.up(db);
+  migration108.up(db);
+  expect(db.prepare('SELECT input_tokens, context_start_tokens, compactions_json FROM turn_usage').get()).toEqual({
+    input_tokens: 123,
+    context_start_tokens: null,
+    compactions_json: null,
+  });
+  db.close();
+});
+
 describe('rollupSessionUsage — central turn_usage mirror', () => {
   beforeEach(async () => {
     await initMigratedTestDb();
@@ -324,6 +338,33 @@ describe('rollupSessionUsage — central turn_usage mirror', () => {
     expect(centralRows[0].turn_id).toBeNull();
     expect(centralRows[0].effort).toBeNull();
     expect(centralRows[0].effort_requested).toBeNull();
+    expect(centralRows[0].context_start_tokens).toBeNull();
+    expect(centralRows[0].compactions_json).toBeNull();
+  });
+
+  it('mirrors context on split rows without adding turns or losing empty arrays', async () => {
+    const db = makeOutboundDbWithEffort();
+    db.exec(`
+      ALTER TABLE turn_usage ADD COLUMN context_start_tokens INTEGER;
+      ALTER TABLE turn_usage ADD COLUMN compactions_json TEXT;
+      INSERT INTO turn_usage (ts, provider, model, turn_id, context_start_tokens, compactions_json) VALUES
+        ('2026-08-10T01:00:00.000Z','claude','alpha','shared',110,'[{"preTokens":170,"postTokens":50}]'),
+        ('2026-08-10T01:00:00.000Z','claude','beta','shared',110,'[{"preTokens":170,"postTokens":50}]'),
+        ('2026-08-10T01:01:00.000Z','claude','alpha','next',NULL,'[]');
+    `);
+    expect(await rollup(db)).toBe(3);
+    expect(await rollup(db)).toBe(0);
+    expect(
+      getRawDb()
+        .prepare(
+          `SELECT turn_id, context_start_tokens, compactions_json, count(*) AS n
+      FROM turn_usage GROUP BY 1, 2, 3 ORDER BY turn_id`,
+        )
+        .all(),
+    ).toEqual([
+      { turn_id: 'next', context_start_tokens: null, compactions_json: '[]', n: 1 },
+      { turn_id: 'shared', context_start_tokens: 110, compactions_json: '[{"preTokens":170,"postTokens":50}]', n: 2 },
+    ]);
   });
 
   it('carries effort/effort_requested across the mirror instead of dropping them at the hop', async () => {
