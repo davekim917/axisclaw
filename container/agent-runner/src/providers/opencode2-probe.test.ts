@@ -15,7 +15,7 @@ import './opencode2.js';
 import type { OpenCode2Options } from './opencode2.js';
 import { openCode2Lease } from './opencode2-lease.js';
 import { openCode2Runtime } from './opencode2-runtime.js';
-import { installChargeSource, recoverCharges } from './opencode2-charge-source.js';
+import { openCode2ChargeSource } from './opencode2-charge-source.js';
 import { openCode2Plugins } from './opencode2-plugins.js';
 import { openCode2HostLaunch } from './opencode2-host.js';
 import layout from './opencode2-layout.json' with { type: 'json' };
@@ -227,6 +227,8 @@ async function pinnedClient(cli: string, clientRoot: string, cwd: string, env: N
 function loopbackModel(calls: [string, object][], nested = false, metered = false) {
   const overlapStarted = Promise.withResolvers<void>();
   const releaseAnswer = Promise.withResolvers<void>();
+  const retrySummary = Promise.withResolvers<void>();
+  const releaseSummary = Promise.withResolvers<void>();
   const results: string[] = [];
   const systems: string[] = [];
   const params: unknown[] = [];
@@ -260,8 +262,11 @@ function loopbackModel(calls: [string, object][], nested = false, metered = fals
           await releaseAnswer.promise;
           answer = 'answer amber';
         } else if (text.includes('prompt cobalt')) answer = 'answer cobalt';
-        else if (metered && text.includes('previous response did not fill in the required summary template'))
+        else if (metered && text.includes('previous response did not fill in the required summary template')) {
+          retrySummary.resolve();
+          await releaseSummary.promise;
           answer = '## Objective\nFinish the sample.';
+        }
       }
       const delta = call
         ? {
@@ -333,6 +338,8 @@ function loopbackModel(calls: [string, object][], nested = false, metered = fals
     params,
     overlapStarted,
     releaseAnswer,
+    retrySummary,
+    releaseSummary,
     [Symbol.dispose]() {
       fixture.stop(true);
     },
@@ -377,32 +384,72 @@ it.skipIf(!isolated || Boolean(managed))(
     let sessionID: string;
     let childID: string;
     let failedID: string;
+    const outbound = path.join(root, 'outbound.db');
+    const disconnected = path.join(root, 'disconnected.db');
+    const refuse = `CREATE TRIGGER refuse_charge BEFORE INSERT ON opencode2_usage_journal
+      BEGIN SELECT RAISE(ABORT, 'charge write failed'); END`;
+    let recorded: string[];
     const first = await start();
     try {
-      using setup = new Database(database, { create: false, readwrite: true });
-      installChargeSource(setup);
+      using ledger = new Database(outbound);
+      applyOutboundPragmas(ledger);
+      const source = openCode2ChargeSource(database, ledger);
+      using offlineLedger = new Database(disconnected);
+      applyOutboundPragmas(offlineLedger);
+      const offline = openCode2ChargeSource(database, offlineLedger);
+      ledger.exec(refuse);
       const initial = await openCode2Runtime(first).submit({
         model,
         title: 'Orchid',
         text: 'hello',
-        reservePrompt: async () => 'msg_' + randomUUID(),
+        reservePrompt: async (id) => {
+          source.baseline(id);
+          offline.baseline(id);
+          return 'msg_' + randomUUID();
+        },
       });
       sessionID = initial.sessionID;
       expect(initial.text).toBe('finished');
       expect(fixture.params).toHaveLength(1);
-      // No subscription or reads of the journal for the remaining work.
+      expect(() => source.recover(sessionID)).toThrow('charge write failed');
+      expect((await first.client.session.get({ sessionID })).tokens.input).toBe(100);
+      expect((await first.client.message.list({ sessionID, limit: 10 })).data).toContainEqual(
+        expect.objectContaining({ type: 'assistant', tokens: expect.objectContaining({ input: 100 }) }),
+      );
+      expect(ledger.prepare('SELECT * FROM opencode2_usage_journal').all()).toEqual([]);
+      ledger.exec('DROP TRIGGER refuse_charge');
       await first.client.session.update({ sessionID, title: '' });
       expect(fixture.params).toHaveLength(2);
+      expect(source.recover(sessionID)).toMatchObject([
+        { kind: 'step', model: 'subq/gpt-fixture', usage: { input: 100 } },
+        { kind: 'unattributed', model: null, usage: { input: 110 } },
+      ]);
       await first.client.session.generate({ sessionID, prompt: 'generate a note' });
       expect(fixture.params).toHaveLength(3);
+      source.recover(sessionID);
       await first.client.session.compact({ sessionID });
+      try {
+        await Promise.race([
+          fixture.retrySummary.promise,
+          Bun.sleep(5000).then(() => {
+            throw new Error('Missing compaction retry');
+          }),
+        ]);
+        source.recover(sessionID);
+      } finally {
+        fixture.releaseSummary.resolve();
+      }
       await first.client.experimental.session.wait({ sessionID });
       // The first summary lacks a required heading. The corrective request incurs a second charge.
       expect(fixture.params).toHaveLength(5);
+      recorded = source.recover(sessionID).map((row) => row.id);
       const child = await first.client.session.create({ parentID: sessionID, model, title: 'Leaf' });
       childID = child.id;
+      source.baseline(childID);
       await first.client.session.generate({ sessionID: childID, prompt: 'child note' });
       expect(fixture.params).toHaveLength(6);
+      source.recover(childID);
+      ledger.exec(refuse);
       await first.client.session.prompt({
         sessionID: childID,
         id: 'msg_' + randomUUID(),
@@ -415,6 +462,7 @@ it.skipIf(!isolated || Boolean(managed))(
       expect(fixture.params).toHaveLength(8);
       const failed = await first.client.session.create({ model, title: 'Incomplete', location: { directory: cwd } });
       failedID = failed.id;
+      source.baseline(failedID);
       await first.client.session.prompt({
         sessionID: failedID,
         id: 'msg_' + randomUUID(),
@@ -423,18 +471,53 @@ it.skipIf(!isolated || Boolean(managed))(
       });
       await first.client.experimental.session.wait({ sessionID: failedID });
       expect(fixture.params).toHaveLength(9);
+      for (const id of [sessionID, childID, failedID]) expect(() => source.recover(id)).toThrow('charge write failed');
     } finally {
       await first.close();
     }
     const second = await start();
     try {
-      using reader = new Database(database, { readonly: true });
-      const snapshot = recoverCharges(reader, sessionID);
-      const child = recoverCharges(reader, childID);
-      expect(child.map((row) => row.parentID)).toEqual([sessionID, sessionID]);
-      expect(child.map((row) => row.usage?.input)).toEqual([150, 160]);
+      using ledger = new Database(outbound, { create: false, readwrite: true });
+      applyOutboundPragmas(ledger);
+      ledger.exec('DROP TRIGGER refuse_charge');
+      const source = openCode2ChargeSource(database, ledger);
+      const snapshot = source.recover(sessionID);
+      // A reader absent for the entire session can recover the steps, but cannot split the auxiliary balance.
+      using offlineLedger = new Database(disconnected, { create: false, readwrite: true });
+      applyOutboundPragmas(offlineLedger);
+      const offline = openCode2ChargeSource(database, offlineLedger);
+      const missed = offline.recover(sessionID);
+      const sampledSteps = snapshot.filter((row) => row.kind === 'step');
+      expect(sampledSteps.map((row) => row.provider)).toEqual([
+        { beforeUsd: '0', afterUsd: '0.000534' },
+        { beforeUsd: '0.001485', afterUsd: '0.001882' },
+      ]);
+      expect(missed.filter((row) => row.kind === 'step')).toEqual(
+        sampledSteps.map((row) => ({ ...row, provider: { beforeUsd: '0', afterUsd: '0.001882' } })),
+      );
+      const gap = missed.filter((row) => row.kind === 'unattributed');
+      expect(gap).toMatchObject([
+        { model: null, usage: { input: 500, output: 40, reasoning: 8, cacheRead: 12, cacheWrite: 8 } },
+      ]);
+      expect(gap[0].usage?.costUsd).toBe('0.001228');
+      expect(offline.recover(sessionID)).toEqual(missed);
+      expect(snapshot.slice(0, 5).map((row) => row.id)).toEqual(recorded);
+      const child = source.recover(childID);
+      expect(child.map((row) => row.parentID)).toEqual([sessionID, sessionID, sessionID]);
+      expect(child.map((row) => row.usage?.input)).toEqual([150, 160, 0]);
+      // The provider has already summed these two amounts in a SQLite REAL before we read them.
+      const usd19 = (units: bigint) => '0.' + units.toString().padStart(19, '0');
+      expect(String((await second.client.session.get({ sessionID: childID })).cost)).toBe(usd19(7_340_000_000_000_001n));
+      expect(child[2]).toMatchObject({
+        kind: 'rounding',
+        model: null,
+        provider: { beforeUsd: '0.000357', afterUsd: usd19(7_340_000_000_000_001n) },
+        remainderUsd: usd19(1n),
+        usage: { input: 0, output: 0, reasoning: 0, cacheRead: 0, cacheWrite: 0, costUsd: '0' },
+      });
+      expect(source.recover(childID)).toEqual(child);
       expect(snapshot.map((row) => row.usage?.input)).toEqual([100, 110, 120, 130, 140, 170]);
-      const failed = recoverCharges(reader, failedID);
+      const failed = source.recover(failedID);
       expect(failed.map((row) => row.usage?.input)).toEqual([180]);
       const failureHistory = await second.client.message.list({ sessionID: failedID, limit: 10 });
       expect(failureHistory.data).toContainEqual(
@@ -445,10 +528,21 @@ it.skipIf(!isolated || Boolean(managed))(
         }),
       );
       const all = [...snapshot, ...child, ...failed];
-      expect(new Set(all.map((row) => row.id)).size).toBe(9);
-      for (const charge of all) {
+      expect(new Set(all.map((row) => row.id)).size).toBe(10);
+      expect(all.map((row) => row.usage?.costUsd)).toEqual([
+        '0.000257',
+        '0.000277',
+        usd19(2_969_999_999_999_999n),
+        usd19(3_170_000_000_000_001n),
+        '0.000337',
+        '0.000397',
+        '0.000357',
+        '0.000377',
+        '0',
+        '0.000417',
+      ]);
+      for (const charge of all.filter((row) => row.usage?.input)) {
         expect(charge.usage).toMatchObject({ output: 10, reasoning: 2, cacheRead: 3, cacheWrite: 2 });
-        expect(charge.usage?.costUsd).toBeCloseTo((charge.usage!.input * 2 + 57) / 1_000_000, 12);
       }
       const { data } = await second.client.message.list({ sessionID, limit: 100 });
       expect(data.filter((m: { type: string }) => m.type === 'compaction')).toContainEqual(
@@ -462,13 +556,14 @@ it.skipIf(!isolated || Boolean(managed))(
       );
       const total = await second.client.session.get({ sessionID });
       expect(total.tokens).toEqual({ input: 770, output: 60, reasoning: 12, cache: { read: 18, write: 12 } });
-      expect(total.cost).toBeCloseTo(0.001882, 12);
-      expect(recoverCharges(reader, sessionID)).toEqual(snapshot);
+      expect(String(total.cost)).toBe('0.001882');
+      expect(source.recover(sessionID)).toEqual(snapshot);
       await second.client.session.generate({ sessionID, prompt: 'late note' });
-      const next = recoverCharges(reader, sessionID);
+      const next = source.recover(sessionID);
       expect(next).toHaveLength(7);
       expect(next.slice(0, 6)).toEqual(snapshot);
       expect(next[6].usage?.input).toBe(190);
+      expect(next[6].usage?.costUsd).toBe('0.000437');
     } finally {
       await second.close();
     }
