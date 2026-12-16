@@ -15,6 +15,7 @@ import {
   setStickyModel,
   setStickyEffort,
   setStickySpeedTier,
+  setStickyUltracode,
 } from './modules/mailbox/session-state.js';
 import { getInboundDb, getOutboundDb } from './mailbox/sqlite/connection.js';
 import { getAgentMailbox } from './mailbox/index.js';
@@ -1165,6 +1166,56 @@ describe('every flag row in a batch applies, in order', () => {
     });
     expect(run()).toMatchObject({ model: 'sonnet', effort: 'medium' });
     expect(applyFlagBatch([], extractRouting([]), 'claude')).toMatchObject({ effort: 'max' });
+  });
+});
+
+describe('a sticky model switch with no effort drops the sticky effort', () => {
+  const flag = (id: string, flagIntent: object) =>
+    insertMessage(id, 'chat', { sender: 'Jane', text: '', flagIntent, flagAck: '⚙️ settings' });
+  const run = () => {
+    const messages = getPendingMessages();
+    const { model, effort, ultracode } = applyFlagBatch(messages, extractRouting(messages), 'claude');
+    return { model, effort, ultracode };
+  };
+
+  it.each([
+    ['-m to another model (the incident)', [{ stickyModel: 'fable' }], { model: 'fable', effort: undefined }],
+    ['-m with its own -e', [{ stickyModel: 'fable', stickyEffort: 'high' }], { model: 'fable', effort: 'high' }],
+    [
+      '-m naming the stored sticky model',
+      [{ stickyModel: 'claude-opus-5-5[1m]' }],
+      { model: 'claude-opus-5-5[1m]', effort: undefined },
+    ],
+    ["-m ''", [{ clearStickyModel: true }], { model: undefined, effort: undefined }],
+    ["-m with -e ''", [{ stickyModel: 'fable', clearStickyEffort: true }], { model: 'fable', effort: undefined }],
+    [
+      '-e then -m as two rows of one batch',
+      [{ stickyEffort: 'low' }, { stickyModel: 'fable' }],
+      { model: 'fable', effort: undefined },
+    ],
+    [
+      '-m then -e as two rows of one batch',
+      [{ stickyModel: 'fable' }, { stickyEffort: 'low' }],
+      { model: 'fable', effort: 'low' },
+    ],
+  ] as const)('%s', (_label, rows, expected) => {
+    setStickyModel('claude-opus-5-5[1m]');
+    setStickyEffort('xhigh');
+    rows.forEach((row, i) => flag(`f${i}`, row));
+
+    expect(run()).toMatchObject(expected);
+    // A restart applies the same pending rows again, in order, and must land in the same state.
+    expect(run()).toMatchObject(expected);
+  });
+
+  it('leaves ultracode on across -m', () => {
+    setStickyModel('claude-opus-5-5[1m]');
+    setStickyEffort('xhigh');
+    setStickyUltracode(true);
+    flag('f1', { stickyModel: 'fable' });
+
+    expect(run()).toEqual({ model: 'fable', effort: undefined, ultracode: true });
+    expect(run()).toEqual({ model: 'fable', effort: undefined, ultracode: true });
   });
 });
 

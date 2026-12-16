@@ -277,12 +277,17 @@ describe('change_model sets the session-sticky model like the -m flag', () => {
     expect(getStickyEffort()).toBe('max');
   });
 
-  it('leaves the effort alone when none is given, and does not apply the OpenCode slug rule elsewhere', async () => {
+  it('drops the effort on any switch that names none, and does not apply the OpenCode slug rule elsewhere', async () => {
     _setConfigForTest({ provider: 'claude' });
-    await changeModel.handler({ slug: 'opus', effort: 'high' });
-    await changeModel.handler({ slug: 'sonnet' });
-    expect(getStickyModel()).toBe('sonnet');
-    expect(getStickyEffort()).toBe('high');
+    for (let pass = 0; pass < 2; pass++) {
+      await changeModel.handler({ slug: 'opus', effort: 'high' });
+      expect(getStickyEffort()).toBe('high');
+      await changeModel.handler({ slug: 'opus' });
+      expect(getStickyEffort()).toBeUndefined();
+      await changeModel.handler({ slug: 'sonnet' });
+      expect(getStickyModel()).toBe('sonnet');
+      expect(getStickyEffort()).toBeUndefined();
+    }
   });
 });
 

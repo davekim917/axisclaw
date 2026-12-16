@@ -55,7 +55,7 @@ import { checkCardContent, isAgentCardContent } from './channels/card-spec.js';
 import { clearOutbox, readOutboxFiles, withExistingMailboxSession } from './session-manager.js';
 import { isDispatchSeries, sessionOutboundStorageStat, type NanoclawMailboxSession } from './modules/mailbox/index.js';
 import type { RoutedTaskRow } from './modules/mailbox/ops/lookups.js';
-import type { OutboundMessage } from './modules/mailbox/ops/delivery.js';
+import type { OutboundMessage, PendingDeliveryRefusalNotice } from './modules/mailbox/ops/delivery.js';
 import { pauseTypingRefreshAfterDelivery, setTypingAdapter } from './modules/typing/index.js';
 import { TASK_LIST_ENABLED } from './config.js';
 import {
@@ -74,6 +74,7 @@ import type { OutboundFile, ThreadHide } from './channels/adapter.js';
 import { parseTaskContent } from './modules/scheduling/task-content.js';
 import { isChannelVariant, type PendingApproval, type Session } from './types.js';
 import { attachSourcesFooter, sourcesFooterContext } from './sources-footer.js';
+import { htmlArtifactRefusal } from './html-artifact.js';
 
 /** Cached per process and never invalidated: a session's spawn-child status never changes. */
 const spawnChildSessionCache = new Map<string, boolean>();
@@ -91,6 +92,10 @@ const MAX_DELIVERY_ATTEMPTS = 3;
 
 /** A deterministic policy refusal: retrying cannot change the verdict, so it is recorded on the first attempt. */
 class DeliveryRefusal extends Error {}
+class HtmlArtifactRefusal extends DeliveryRefusal {}
+
+/** A retryable advisory side effect that can finish after the user's answer. */
+export class NonBlockingDeliveryRetry extends Error {}
 
 /**
  * Attempt counts live in the `delivery_attempts` table, so they survive a
@@ -773,13 +778,73 @@ export async function deliverSessionMessages(session: Session): Promise<DrainOut
   }
 }
 
+async function retryDeliveryRefusalNotices(
+  session: Session,
+  notices: PendingDeliveryRefusalNotice[],
+): Promise<boolean> {
+  if (notices.length === 0) return true;
+  try {
+    const written = await withExistingMailboxSession(session.agent_group_id, session.id, async (mailbox) => {
+      await flushDeliveryRefusalNotices(mailbox, session, notices);
+      return true;
+    });
+    return written === true;
+  } catch (err) {
+    log.error('Could not queue an HTML delivery refusal notice. The next drain will retry.', {
+      sessionId: session.id,
+      err,
+    });
+    return false;
+  }
+}
+
+export async function flushDeliveryRefusalNotices(
+  mailbox: NanoclawMailboxSession,
+  session: Session,
+  notices = mailbox.pendingDeliveryRefusalNotices(),
+): Promise<void> {
+  if (notices.length === 0) return;
+  const { writeSystemWake } = await import('./host-sweep.js');
+  for (const notice of notices) {
+    writeSystemWake(
+      mailbox,
+      session,
+      `html-delivery-refused-${notice.message_out_id}`,
+      `[system] ${notice.error}`,
+      { kind: 'html_artifact_delivery_refused', request_seq: notice.refusal_notice_seq || undefined },
+      0,
+    );
+    mailbox.clearDeliveryRefusalNotice(notice.message_out_id);
+  }
+}
+
+export async function recordHtmlArtifactRefusal(
+  session: Session,
+  messageId: string,
+  error: string,
+  requestSeq = 0,
+): Promise<void> {
+  await ackDelivery(session.agent_group_id, session.id, (mailbox) => {
+    mailbox.markDeliveryFailed(messageId, error, requestSeq);
+  });
+  quietDeliveryCache.delete(session.id);
+  await retryDeliveryRefusalNotices(session, [{ message_out_id: messageId, error, refusal_notice_seq: requestSeq }]);
+}
+
 async function drainSession(session: Session): Promise<DrainOutcome> {
   const agentGroup = await getAgentGroup(session.agent_group_id);
   if (!agentGroup) return 'pending';
 
   // The queue snapshot in ONE mailbox session, closed before anything else runs: a delivery action handler may open
   // its own session on this key (nesting guard), and adapter calls must not hold SQLite handles.
-  let snapshot: { delivered: ReadonlySet<string>; outstanding: string[]; due: OutboundMessage[] } | undefined;
+  let snapshot:
+    | {
+        delivered: ReadonlySet<string>;
+        outstanding: string[];
+        due: OutboundMessage[];
+        notices: PendingDeliveryRefusalNotice[];
+      }
+    | undefined;
   try {
     snapshot = await withExistingMailboxSession(agentGroup.id, session.id, (mailbox) => {
       const delivered = mailbox.getDeliveredIds();
@@ -788,6 +853,7 @@ async function drainSession(session: Session): Promise<DrainOutcome> {
         // Everything outstanding, not just due: a row scheduled for later must block arming.
         outstanding: mailbox.listOutboundMessageIds().filter((id) => !delivered.has(id)),
         due: mailbox.getDueOutboundMessages(),
+        notices: mailbox.pendingDeliveryRefusalNotices(),
       };
     });
   } catch {
@@ -797,8 +863,9 @@ async function drainSession(session: Session): Promise<DrainOutcome> {
   // Vanished or never provisioned (a read never provisions one): nothing to deliver.
   if (snapshot === undefined) return 'pending';
   const { delivered, outstanding } = snapshot;
+  const noticesComplete = await retryDeliveryRefusalNotices(session, snapshot.notices);
 
-  if (outstanding.length === 0) return 'clean';
+  if (outstanding.length === 0) return noticesComplete ? 'clean' : 'error';
 
   const due = snapshot.due.filter((m) => !delivered.has(m.id));
   if (due.length === 0) return 'pending';
@@ -810,6 +877,7 @@ async function drainSession(session: Session): Promise<DrainOutcome> {
       for (const id of supersededEdits) mailbox.markDelivered(id, null);
     });
     if (undelivered.length === 0) {
+      if (!noticesComplete) return 'error';
       return outstanding.every((id) => delivered.has(id) || supersededEdits.has(id)) ? 'clean' : 'pending';
     }
   }
@@ -831,7 +899,7 @@ async function drainSession(session: Session): Promise<DrainOutcome> {
     }
   }
 
-  let sawError = false;
+  let sawError = !noticesComplete;
   const deliveredNow = new Set<string>(supersededEdits);
 
   /** `decidedFrom` tells a fresh exhaustion from one inherited from a previous host's stored count. */
@@ -853,7 +921,13 @@ async function drainSession(session: Session): Promise<DrainOutcome> {
         err: err ?? errMsg,
       },
     );
-    await ackDelivery(agentGroup.id, session.id, (mailbox) => mailbox.markDeliveryFailed(msg.id, errMsg));
+    if (err instanceof HtmlArtifactRefusal) {
+      await recordHtmlArtifactRefusal(session, msg.id, errMsg, msg.seq ?? 0);
+    } else {
+      await ackDelivery(agentGroup.id, session.id, (mailbox) => {
+        mailbox.markDeliveryFailed(msg.id, errMsg);
+      });
+    }
     await clearAttemptRow(msg.id);
     // Giving up is the last moment the host knows a transition has ended: release any repo-ingress fence no live
     // publication owns, or sessions behind a failed publication stay fenced forever. Lazy import: session-manager
@@ -980,6 +1054,7 @@ async function drainSession(session: Session): Promise<DrainOutcome> {
           noteHeldTaskListPost(heldListPosts, msg);
           continue;
         }
+        if (msg.kind === 'system' && err instanceof NonBlockingDeliveryRetry) continue;
         break;
       }
     }
@@ -1177,8 +1252,7 @@ async function deliverMessage(
   assertChannelRoutingConsistency({ channelType: msg.channel_type, platformId: msg.platform_id });
 
   if (!deliveryAdapter) {
-    log.warn('No delivery adapter configured, dropping message', { id: msg.id });
-    return {};
+    throw new Error('No delivery adapter is configured. The outbound request has not been processed.');
   }
 
   const content = JSON.parse(msg.content);
@@ -1379,17 +1453,19 @@ async function deliverMessage(
   if (msg.kind === 'task_list' && content.operation === 'delete')
     return retireSupersededTaskList(deliveryAdapter, session, msg, deliverInstance);
 
-  // Status: the first in a turn posts, later ones edit in place; a real chat message clears the tracking.
+  if (!msg.channel_type || !msg.platform_id) {
+    log.warn('Message missing routing fields', { id: msg.id });
+    return {};
+  }
+
+  const typedProgress = content.reporting?.version === 1 && content.reporting?.purpose === 'progress';
+  const statusLiveness =
+    msg.kind === 'status' && content.reporting?.version === 1 && content.reporting?.purpose === 'liveness';
   if (msg.kind === 'status') {
     // The task list and platform status line replace the 💭 stream (row kept for the dashboard, never posted). An
     // agent-shared session has no conversation for a list, so it keeps its 💭 progress.
     const agentShared = session.messaging_group_id === null && !isTaskThread(session.thread_id);
     if (TASK_LIST_ENABLED && !agentShared) return { recordOnly: true };
-    const typedProgress = content.reporting?.version === 1 && content.reporting?.purpose === 'progress';
-    if (!msg.channel_type || !msg.platform_id) {
-      log.warn('Status message missing routing fields, dropping', { id: msg.id });
-      return {};
-    }
     const appendMode = await isSpawnChildSession(session.id);
     if (appendMode) {
       // Spawn-child status is suppressed in chat (the dashboard shows thinking); the row is still marked delivered.
@@ -1420,6 +1496,20 @@ async function deliverMessage(
         return { recordOnly: true };
       }
     }
+  }
+
+  // Check the same buffers the adapter will upload, before any public post or edit.
+  const files =
+    msg.kind !== 'status' && Array.isArray(content.files) && content.files.length > 0
+      ? readOutboxFiles(session.agent_group_id, session.id, msg.id, content.files as string[])
+      : undefined;
+  if (!statusLiveness) {
+    const refusedArtifact = await htmlArtifactRefusal(content, files, wikiGroup?.workgroup_id ?? null);
+    if (refusedArtifact) throw new HtmlArtifactRefusal(scrubSecrets(refusedArtifact));
+  }
+
+  // Status: the first in a turn posts, later ones edit in place; a real chat message clears the tracking.
+  if (msg.kind === 'status') {
     // Turn-boundary reset: a tracked status from a DIFFERENT turn is an orphan above the user's newer message.
     // Delete it via the stored route so this turn posts a fresh line below instead of editing the stale one.
     const stale = statusTracking.get(session.id);
@@ -1446,7 +1536,7 @@ async function deliverMessage(
 
     // The liveness row stays unposted (the typing indicator already shows work); tracked so the first typed
     // progress can post the activity line.
-    if (content.reporting?.version === 1 && content.reporting?.purpose === 'liveness') {
+    if (statusLiveness) {
       statusTracking.set(session.id, {
         outboundId: msg.id,
         channelType: msg.channel_type,
@@ -1604,20 +1694,6 @@ async function deliverMessage(
       }
     }
   }
-
-  // Channel delivery
-  if (!msg.channel_type || !msg.platform_id) {
-    log.warn('Message missing routing fields', { id: msg.id });
-    return {};
-  }
-
-  // Read file attachments from outbox if the content declares files.
-  // File I/O lives in session-manager.ts (symmetric with inbound
-  // extractAttachmentFiles) — delivery just hands buffers to the adapter.
-  const files =
-    Array.isArray(content.files) && content.files.length > 0
-      ? readOutboxFiles(session.agent_group_id, session.id, msg.id, content.files as string[])
-      : undefined;
 
   // Defense in depth: scrub registered secret values from every agent-authored post; verdict tokens are humanized
   // here too (the one door all chat posts pass through).

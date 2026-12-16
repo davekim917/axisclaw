@@ -695,7 +695,7 @@ function parseContent(json: string): any {
 }
 
 // Coerces non-strings at the boundary, so one bad field cannot fail the whole batch.
-function escapeXml(value: unknown): string {
+export function escapeXml(value: unknown): string {
   return String(value).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
 }
 

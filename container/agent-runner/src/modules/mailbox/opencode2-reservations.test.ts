@@ -5,6 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { applyOutboundPragmas } from '../../mailbox/sqlite/connection.js';
 import { openCode2Reservations } from './opencode2-reservations.js';
+import { ensureNanoclawOutboundSchema } from './schema.js';
 
 it('keeps the owner across a database reopen, retries and independent follow-ups', () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'oc2-ownership-'));
@@ -13,10 +14,12 @@ it('keeps the owner across a database reopen, retries and independent follow-ups
   try {
     const db = new Database(file);
     applyOutboundPragmas(db);
+    ensureNanoclawOutboundSchema(db);
     const original = openCode2Reservations(db)('ses_blue', signal, 'msg_first');
     db.close();
     using reopened = new Database(file);
     applyOutboundPragmas(reopened);
+    ensureNanoclawOutboundSchema(reopened);
     const reserve = openCode2Reservations(reopened);
     expect(reserve('ses_blue', signal, 'msg_first')).toEqual(original);
     expect(reserve('ses_green', signal, 'msg_retry', 'msg_first')).toEqual({ ...original, promptId: 'msg_retry' });
@@ -31,6 +34,7 @@ it('keeps the owner across a database reopen, retries and independent follow-ups
 
 it('refuses reservations inside an uncommitted transaction and after cancellation', () => {
   using db = new Database(':memory:');
+  ensureNanoclawOutboundSchema(db);
   const reserve = openCode2Reservations(db);
   const controller = new AbortController();
   expect(() => db.transaction(() => reserve('ses_blue', controller.signal, 'msg_open'))()).toThrow('own transaction');

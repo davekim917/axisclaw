@@ -3,11 +3,12 @@
  * Enable a `~/plugins/<name>` plugin across the three container agent providers (the
  * deterministic half of /enable-agent-plugins). Claude loads it only with a Claude manifest, so a
  * minimal one is generated; Codex is registered by the container at spawn from the generated
- * manifests. Never touches host CLI plugin state.
+ * manifests. Host CLI plugin state is touched only for the CLIs `--host` names; without it, none.
  *
  * Usage:
  *   pnpm exec tsx scripts/enable-agent-plugin.ts <name|path> [--exclude g1,g2] [--dry-run]
  *   pnpm exec tsx scripts/enable-agent-plugin.ts <name|path> [--deny csv] [--allow csv]
+ *   pnpm exec tsx scripts/enable-agent-plugin.ts <name|path> --host claude,codex,agy
  *   pnpm exec tsx scripts/enable-agent-plugin.ts ponytail --report-json
  */
 import fs from 'fs';
@@ -18,7 +19,17 @@ import { readPluginDenySiblings, type AgentRuntime } from '../src/plugin-skill-d
 import { findCodexSkillsRoot, materializeSymlinkedSkills } from '../src/codex-skill-materialize.js';
 import { openCodeMirrorSkills, syncOpenCodePluginSkills } from '../src/opencode-sync.js';
 import { readContainerConfig, updateContainerConfig } from '../src/container-config.js';
-import { ensureCodexPluginHooks } from './plugin-hook-delivery.js';
+import {
+  applyHost,
+  describeHost,
+  HOST_CLIS,
+  planHost,
+  type HostCli,
+  type HostPlan,
+  type HostPlugin,
+  type HostStep,
+} from './enable-agent-plugin-host.js';
+import { codexRegistrations, ensureCodexPluginHooks } from './plugin-hook-delivery.js';
 import { GROUPS_DIR } from '../src/config.js';
 
 const PLUGINS_ROOT = path.join(os.homedir(), 'plugins');
@@ -54,8 +65,24 @@ interface ParsedArgs {
   exclude: string[];
   deny: AgentRuntime[];
   allow: AgentRuntime[];
+  host: HostCli[];
   dryRun: boolean;
   reportJson: boolean;
+}
+
+function parseHostList(csv: string): HostCli[] {
+  const values = csv
+    .split(',')
+    .map((s) => s.trim())
+    .filter(Boolean);
+  if (values.length === 0) die(`--host needs a list (expected ${HOST_CLIS.join('|')}, or all)`);
+  if (values.includes('all')) return [...HOST_CLIS];
+  for (const v of values) {
+    if (!(HOST_CLIS as readonly string[]).includes(v)) {
+      die(`invalid value for --host: ${v} (expected ${HOST_CLIS.join('|')}, or all)`);
+    }
+  }
+  return [...new Set(values)] as HostCli[];
 }
 
 function parseRuntimeList(csv: string, flag: string): AgentRuntime[] {
@@ -75,6 +102,7 @@ function parseArgs(): ParsedArgs {
   let exclude: string[] = [];
   let deny: AgentRuntime[] = [];
   let allow: AgentRuntime[] = [];
+  let host: HostCli[] = [];
   let dryRun = false;
   let reportJson = false;
   for (let i = 0; i < argv.length; i++) {
@@ -88,13 +116,16 @@ function parseArgs(): ParsedArgs {
         .filter(Boolean);
     else if (a === '--deny') deny = parseRuntimeList(argv[++i] ?? '', '--deny');
     else if (a === '--allow') allow = parseRuntimeList(argv[++i] ?? '', '--allow');
+    else if (a === '--host') host = parseHostList(argv[++i] ?? '');
     else if (!a.startsWith('--') && !target) target = a;
     else die(`unexpected argument: ${a}`);
   }
   if (!target) {
-    die('usage: enable-agent-plugin.ts <name|path> [--exclude g1,g2] [--deny csv] [--allow csv] [--dry-run]');
+    die(
+      'usage: enable-agent-plugin.ts <name|path> [--exclude g1,g2] [--deny csv] [--allow csv] [--host csv] [--dry-run]',
+    );
   }
-  return { target, exclude, deny, allow, dryRun, reportJson };
+  return { target, exclude, deny, allow, host, dryRun, reportJson };
 }
 
 function resolvePluginDir(target: string): { name: string; dir: string } {
@@ -269,6 +300,9 @@ interface CodexRegistration {
   marketplaceGenerated: boolean;
   registerable: boolean;
   reason: string | null;
+  /** What `codex plugin add <entry>@<marketplace>` takes; null and empty when not registerable. */
+  marketplaceName: string | null;
+  entryNames: string[];
 }
 
 function readAnyMarketplaceName(repoDir: string): string | null {
@@ -354,13 +388,18 @@ function resolveCodexRegistration(dir: string, name: string, dryRun: boolean): C
     if (subs.length > 0) {
       const self = parseCodexMarketplaceSelfEntry(path.join(dir, '.agents', 'plugins', 'marketplace.json'));
       const mkt = self?.marketplaceName ?? readAnyMarketplaceName(dir);
-      const entries = subs.map((s) => readDeclaredCodexName(s.dir)).filter((n): n is string => Boolean(n));
+      // A dry run has not written the manifest it would generate, whose name is the sub-plugin's folder.
+      const entries = subs
+        .map((s) => readDeclaredCodexName(s.dir) ?? (s.generated ? path.basename(s.dir) : null))
+        .filter((n): n is string => Boolean(n));
       return {
         skillsRoot: `${subs.length} sub-plugin(s)`,
         manifestGenerated: subs.some((s) => s.generated),
         marketplaceGenerated: false,
         registerable: Boolean(mkt) && entries.length > 0,
         reason: mkt ? null : 'monorepo has no marketplace.json name',
+        marketplaceName: mkt ?? null,
+        entryNames: entries,
       };
     }
     return {
@@ -369,6 +408,8 @@ function resolveCodexRegistration(dir: string, name: string, dryRun: boolean): C
       marketplaceGenerated: false,
       registerable: false,
       reason: 'no skills root found under .agents/skills, skills, or plugin/skills',
+      marketplaceName: null,
+      entryNames: [],
     };
   }
 
@@ -406,7 +447,15 @@ function resolveCodexRegistration(dir: string, name: string, dryRun: boolean): C
     if (!self) reason = 'existing marketplace.json has no self-referencing entry';
   }
 
-  return { skillsRoot, manifestGenerated, marketplaceGenerated, registerable: self !== null, reason };
+  return {
+    skillsRoot,
+    manifestGenerated,
+    marketplaceGenerated,
+    registerable: self !== null,
+    reason,
+    marketplaceName: self?.marketplaceName ?? null,
+    entryNames: self ? [self.pluginEntryName] : [],
+  };
 }
 
 /** Cross-process `updateContainerConfig`: a plain read-modify-write races the host's spawn-time write. */
@@ -436,27 +485,87 @@ async function applyOptOut(exclude: string[], pluginName: string, dryRun: boolea
   return applied;
 }
 
-async function main(): Promise<void> {
-  const { target, exclude, deny: denyFlags, allow: allowFlags, dryRun, reportJson } = parseArgs();
-  const { name, dir } = resolvePluginDir(target);
+interface RuntimeSetup {
+  deny: Set<AgentRuntime>;
+  generatedManifest: boolean;
+  codexReg: CodexRegistration;
+}
 
+/** The deny marker and the Claude and Codex manifests: written, or with `dryRun` only worked out. */
+function setUpRuntimes(
+  dir: string,
+  name: string,
+  denyFlags: AgentRuntime[],
+  allowFlags: AgentRuntime[],
+  dryRun: boolean,
+): RuntimeSetup {
   const deny = resolveDenySiblings(dir, denyFlags, allowFlags, dryRun);
-
   const generatedManifest = deny.has('claude') ? false : generateClaudeManifest(dir, name, dryRun);
-  const hasClaudeManifest =
-    generatedManifest ||
-    fs.existsSync(path.join(dir, '.claude-plugin', 'plugin.json')) ||
-    fs.existsSync(path.join(dir, '.claude-plugin', 'marketplace.json'));
-
   const codexReg: CodexRegistration = deny.has('codex')
     ? {
         skillsRoot: null,
         manifestGenerated: false,
         marketplaceGenerated: false,
         registerable: false,
-        reason: null,
+        reason: 'denied for Codex',
+        marketplaceName: null,
+        entryNames: [],
       }
     : resolveCodexRegistration(dir, name, dryRun);
+  return { deny, generatedManifest, codexReg };
+}
+
+const NOT_PLANNED = 'the container planner registers nothing for it';
+
+/** What a Codex container registers for this repo, by the container's own planner; nothing unless host Codex is asked for. */
+function containerCodexEntries(name: string, host: HostCli[], deny: Set<AgentRuntime>): HostPlugin['codex'] {
+  return host.includes('codex') && !deny.has('codex') ? codexRegistrations(PLUGINS_ROOT, name) : [];
+}
+
+/** What the host step is planned from, before this run's manifests exist: the names it would generate stand in. */
+function hostPlugin(name: string, dir: string, host: HostCli[], preview: RuntimeSetup): HostPlugin {
+  const { deny, generatedManifest, codexReg } = preview;
+  const planned = containerCodexEntries(name, host, deny);
+  const wouldGenerate =
+    codexReg.registerable && codexReg.marketplaceName !== null
+      ? codexReg.entryNames.map((entry) => ({ entry, marketplace: codexReg.marketplaceName as string }))
+      : [];
+  return {
+    name,
+    dir,
+    pluginsRoot: PLUGINS_ROOT,
+    claudeManifestGenerated: generatedManifest,
+    codex: planned.length > 0 ? planned : wouldGenerate,
+    codexReason: codexReg.reason ?? NOT_PLANNED,
+    denied: deny,
+  };
+}
+
+const reasonOf = (err: unknown): string => (err instanceof Error ? err.message : String(err));
+
+async function main(): Promise<void> {
+  const { target, exclude, deny: denyFlags, allow: allowFlags, host, dryRun, reportJson } = parseArgs();
+  const { name, dir } = resolvePluginDir(target);
+
+  // The host step is planned here, from what this run would write, before it writes anything. Every check and read
+  // it needs happens now, and this plan is the one applied at the end.
+  const preview = setUpRuntimes(dir, name, denyFlags, allowFlags, true);
+  let hostPlan: HostPlan;
+  try {
+    hostPlan = planHost(hostPlugin(name, dir, host, preview), host);
+  } catch (err) {
+    if (dryRun) throw err;
+    throw new Error(`host step refused before this run wrote anything, so nothing was changed:\n  ${reasonOf(err)}`, {
+      cause: err,
+    });
+  }
+
+  const setup = dryRun ? preview : setUpRuntimes(dir, name, denyFlags, allowFlags, false);
+  const { deny, generatedManifest, codexReg } = setup;
+  const hasClaudeManifest =
+    generatedManifest ||
+    fs.existsSync(path.join(dir, '.claude-plugin', 'plugin.json')) ||
+    fs.existsSync(path.join(dir, '.claude-plugin', 'marketplace.json'));
 
   const codexHooks = deny.has('codex')
     ? { events: [], generated: false, reason: 'denied for Codex' }
@@ -510,8 +619,24 @@ async function main(): Promise<void> {
 
   const optedOut = await applyOptOut(exclude, name, dryRun);
 
+  let hostSteps: HostStep[];
+  if (dryRun) {
+    hostSteps = describeHost(hostPlan, true);
+  } else {
+    try {
+      const entries = containerCodexEntries(name, host, deny);
+      hostSteps = applyHost(hostPlan, { entries, reason: codexReg.reason ?? NOT_PLANNED });
+    } catch (err) {
+      throw new Error(
+        `${reasonOf(err)}\n  the container side of this run stays applied (plugin manifests, OpenCode skill mirror, group opt-outs); ` +
+          'only the host step failed',
+        { cause: err },
+      );
+    }
+  }
+
   if (reportJson) {
-    console.log(JSON.stringify({ ...classification, optedOut, opencodeCreated, dryRun }, null, 2));
+    console.log(JSON.stringify({ ...classification, optedOut, opencodeCreated, host: hostSteps, dryRun }, null, 2));
     return;
   }
 
@@ -550,6 +675,14 @@ async function main(): Promise<void> {
     `  ruleset file:      ${hasAlwaysOnFile ? (alwaysOnIsStub ? 'present but EMPTY' : 'present') : 'absent'}`,
   );
   if (optedOut.length) console.log(`  opted out:         ${optedOut.join(', ')}`);
+  if (hostSteps.length === 0) {
+    console.log(`  host CLIs:         none registered (pass --host claude,codex,agy to add your own)`);
+  }
+  for (const step of hostSteps) {
+    console.log(`  host ${step.cli}:`);
+    for (const line of step.done) console.log(`    ${line}`);
+    for (const line of step.skipped) console.log(`    SKIPPED ${line}`);
+  }
   console.log('\n  next steps:');
   if (needsRuleset) {
     console.log(`    1. Author ${path.join(dir, '.nanoclaw-always-on.md')} with the plugin's clean always-on`);

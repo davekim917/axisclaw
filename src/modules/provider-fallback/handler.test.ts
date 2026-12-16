@@ -10,6 +10,7 @@ vi.mock('../../container-runner.js', async (importOriginal) => ({
   }),
   wakeContainer: vi.fn().mockResolvedValue(undefined),
 }));
+vi.mock('../../notify-owner.js', () => ({ notifyOwner: vi.fn(async () => ({ code: 0 })) }));
 
 // The Claude handler reads the install's .env, whose values win over process.env; a checkout with one must not
 // change what these tests see.
@@ -37,11 +38,17 @@ import { withMailboxSession } from '../../session-manager.js';
 import { openOutboundDbWritable } from '../mailbox/openers.js';
 import { getProviderHealth, isProviderUnavailable, markProviderUnavailable } from '../../db/provider-health.js';
 import type { Session } from '../../types.js';
+import { notifyOwner } from '../../notify-owner.js';
 import { SYSTEM_ERROR_PARK_MAX_MS, handleProviderUnavailable, measuredResetAt } from './handler.js';
 import { handleProviderRetryPrimary } from './retry-primary.js';
 import { handleProviderTurnCompleted } from './turn-completed.js';
-import { handleCodexAccountExhausted } from './codex-account.js';
-import { isCodexAccountExhausted, issueCodexLoginIds } from '../../codex-accounts.js';
+import { handleCodexAccountExhausted, handleCodexLoginRefused } from './codex-account.js';
+import {
+  codexAccountRing,
+  isCodexAccountExhausted,
+  issueCodexLoginIds,
+  workgroupCodexAccount,
+} from '../../codex-accounts.js';
 import { handleClaudeAccountExhausted } from './claude-account.js';
 import { claudeTokenFingerprint, isClaudeAccountSpent } from '../../claude-accounts.js';
 
@@ -408,10 +415,6 @@ describe('codex_account_exhausted handler', () => {
   beforeEach(async () => {
     if (fs.existsSync(TEST_DIR)) fs.rmSync(TEST_DIR, { recursive: true });
     process.env.HOME = HOME;
-    ids = issueCodexLoginIds(session.id, [
-      { hostPath: `${HOME}/.codex-containers-primary/credential` },
-      { hostPath: `${HOME}/.codex-containers-secondary/credential` },
-    ]);
     await initMigratedTestDb();
     await createAgentGroup({
       id: GID,
@@ -420,6 +423,21 @@ describe('codex_account_exhausted handler', () => {
       agent_provider: null,
       created_at: new Date().toISOString(),
     });
+    const now = new Date().toISOString();
+    for (const id of [session.id, 'sess-other']) {
+      await createSession({
+        id,
+        agent_group_id: GID,
+        messaging_group_id: null,
+        thread_id: id,
+        agent_provider: 'codex',
+        status: 'active',
+        container_status: 'running',
+        last_active: now,
+        created_at: now,
+      });
+    }
+    ids = await issueCodexLoginIds(session.id, codexAccountRing(HOME));
     writeConfig({ provider: 'codex' });
   });
   afterEach(async () => {
@@ -435,6 +453,31 @@ describe('codex_account_exhausted handler', () => {
     );
     expect(isCodexAccountExhausted(`${HOME}/.codex-containers-secondary`)).toBe(true);
     expect(isCodexAccountExhausted(`${HOME}/.codex-containers-primary`)).toBe(false);
+  });
+
+  it('alerts once for a refused sign-in and rejects ids from another session or generation', async () => {
+    const account = workgroupCodexAccount('example-retail', HOME)!;
+    fs.mkdirSync(account.hostHome, { recursive: true });
+    vi.mocked(notifyOwner).mockClear();
+    const id = (await issueCodexLoginIds(session.id, [account]))['/home/node/.codex'];
+    const content = { loginId: id, home: '/invented/untrusted-path', message: 'invented-untrusted-message' };
+    await handleCodexLoginRefused(content, { ...session, id: 'another-session' });
+    expect(notifyOwner).not.toHaveBeenCalled();
+    await Promise.all([handleCodexLoginRefused(content, session), handleCodexLoginRefused(content, session)]);
+    expect(notifyOwner).toHaveBeenCalledTimes(1);
+    expect(notifyOwner).toHaveBeenCalledWith({
+      title: `Codex container login refused: ${account.hostHome}`,
+      body: expect.stringContaining('workgroup:example-retail'),
+    });
+    expect(JSON.stringify(vi.mocked(notifyOwner).mock.calls)).not.toContain('invented-untrusted');
+    fs.writeFileSync(`${account.hostHome}/.login-generation`, 'current-sign-in');
+    await handleCodexLoginRefused(content, session);
+    expect(notifyOwner).toHaveBeenCalledTimes(1);
+    const current = (await issueCodexLoginIds(session.id, [account]))['/home/node/.codex'];
+    vi.mocked(notifyOwner).mockResolvedValueOnce({ code: 1, message: 'invented transport failure' });
+    await expect(handleCodexLoginRefused({ loginId: current }, session)).rejects.toThrow('Could not notify the owner');
+    await handleCodexLoginRefused({ loginId: current }, session);
+    expect(notifyOwner).toHaveBeenCalledTimes(3);
   });
 
   it('holds the mark until the reset the container reported', async () => {
@@ -454,7 +497,7 @@ describe('codex_account_exhausted handler', () => {
   it('ignores a report with no login id, one issued to another session, or one made up', async () => {
     // A container from before login ids reports its old fallback slot: that is not the new login.
     await handleCodexAccountExhausted({ home: '/home/node/.codex-fallback-1' }, session);
-    const other = issueCodexLoginIds('sess-other', [{ hostPath: `${HOME}/.codex-containers-secondary/credential` }]);
+    const other = await issueCodexLoginIds('sess-other', codexAccountRing(HOME).slice(1));
     await handleCodexAccountExhausted(
       { home: '/home/node/.codex-fallback-1', loginId: other['/home/node/.codex-fallback-1'] },
       session,

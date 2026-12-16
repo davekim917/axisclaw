@@ -87,6 +87,7 @@ const files = (overrides: Partial<DependencyFiles> = {}): DependencyFiles => ({
   remotionLock: null,
   mobilePackageJson: null,
   mobileLock: null,
+  routerDockerfile: null,
   dockerfile: 'FROM node:22-slim\nARG CLAUDE_CODE_VERSION="2.1.290" # pinned\nARG BUN_VERSION=1.4.2\n',
   updateSources: JSON.stringify({
     dockerfile: [
@@ -1105,5 +1106,38 @@ describe('moves the locked version set does not show', () => {
       new Map(),
     );
     expect(moves.get('runner')?.get('zod')).toEqual(new Set(['@anthropic-ai/claude-agent-sdk']));
+  });
+});
+
+describe('workgroup router dependencies', () => {
+  const image = 'alpine:3.25.0@sha256:' + 'a'.repeat(64);
+  const dockerfile =
+    'FROM ' +
+    image +
+    '\nRUN apk add --no-cache nftables=1.1.7-r1 ' +
+    String.fromCharCode(92) +
+    '\n   wireguard-tools-wg=1.0.1-r1';
+  const locked = (routerDockerfile: string) => lockedVersions(files({ routerDockerfile }));
+  it.each([
+    ['nftables', '1.1.7-r1', '1.1.8-r0'],
+    ['wireguard-tools-wg', '1.0.1-r1', '1.0.1-r2'],
+    ['base', image, image.replace('3.25.0', '3.25.1')],
+  ])('requires a behaviour ledger for %s', (pkg, before, after) => {
+    const name = 'docker:router-' + pkg;
+    expect(directDependencies(files({ routerDockerfile: dockerfile }))).toContain(name);
+    const changes = packageChanges(locked(dockerfile), locked(dockerfile.replace(before, after)));
+    expect(changes).toEqual([bump(name, before, after, 'docker')]);
+    const runtime: Registry = { ...registry, packages: { ...registry.packages, [name]: { kind: 'runtime' } } };
+    expect(gate(changes, '', runtime).problems).toEqual([expect.stringContaining('changes runtime behaviour')]);
+  });
+  it.each(['nftables', 'nftables=latest', 'nftables=$VERSION', 'nftables=3.4.1-r0 nftables=3.4.2-r0'])(
+    'rejects unmeasured install %s',
+    (install) => {
+      expect(() => locked(dockerfile.replace('nftables=1.1.7-r1', install))).toThrow(/router apk pin/);
+    },
+  );
+  it('rejects a floating base or an extra install', () => {
+    expect(() => locked(dockerfile.replace(image, 'alpine:latest'))).toThrow(/digest-pinned/);
+    expect(() => locked(dockerfile + '\nRUN apk add curl')).toThrow(/literal apk/);
   });
 });

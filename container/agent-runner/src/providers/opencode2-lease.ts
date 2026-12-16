@@ -40,6 +40,12 @@ function endpoint(line: string): string {
   return new URL(url).origin;
 }
 
+export class OpenCode2StartupFailure extends Error {
+  constructor(cause: unknown, readonly isReaped: () => boolean) {
+    super(cause instanceof Error ? cause.message : String(cause), { cause });
+  }
+}
+
 export async function openCode2Lease<C extends InventoryClient>(
   launch: Launch,
   make: (options: { baseUrl: string; headers: Record<string, string>; fetch: typeof fetch }) => C,
@@ -87,6 +93,8 @@ export async function openCode2Lease<C extends InventoryClient>(
     },
   );
   const lifetime = new AbortController();
+  // Cancellation fires before teardown. Only a clean supervisor exit confirms a spawned tree is gone.
+  const isReaped = () => !child.pid || child.exitCode === 0;
   const fail = (error: Error) => lifetime.abort(error);
   child.stdin.on('error', fail);
   child.stdout.on('error', fail);
@@ -157,11 +165,15 @@ export async function openCode2Lease<C extends InventoryClient>(
     };
     const client = make({ baseUrl, headers, fetch: Object.assign(localFetch, { preconnect: fetch.preconnect }) });
     await untilAborted(plugins.verify(client, cwd, starting), starting);
-    return { client, cwd, plugins, close, signal: lifetime.signal, submissions: { tail: Promise.resolve() } };
+    return { client, cwd, plugins, close, isReaped, signal: lifetime.signal, submissions: { tail: Promise.resolve() } };
   } catch (error) {
     const timedOut = deadline.aborted;
-    await close();
-    if (timedOut) throw new Error('OpenCode startup timed out', { cause: error });
-    throw error;
+    try {
+      await close();
+    } catch (cleanup) {
+      throw new OpenCode2StartupFailure(cleanup, isReaped);
+    }
+    const cause = timedOut ? new Error('OpenCode startup timed out', { cause: error }) : error;
+    throw new OpenCode2StartupFailure(cause, isReaped);
   }
 }

@@ -1,6 +1,5 @@
 #!/usr/bin/env bash
-# `codex exec`, rerun once on the next Codex account when the first is at its
-# usage limit.
+# `codex exec` with guarded usage-limit rotation through eligible accounts.
 #
 #   codex-exec.sh [--prompt-file <file>|-] [--] <codex exec arguments…>
 #   codex-exec.sh --start-home [--same-store] [--for-thread <thread-id>] [--] [codex arguments…]
@@ -189,6 +188,32 @@ done
 host_runtime() {
   [ -z "${NANOCLAW_CODEX_REGISTER:-}" ] && [ ! -d "$HOME/.codex-fallback-1" ] && [ ! -e /.dockerenv ]
 }
+script_dir=$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")" && pwd) || exit 2
+reserved_workgroup_home() {
+  local home="$1" status
+  case "$home" in /*) ;; *) home="$PWD/$home" ;; esac
+  if command -v node >/dev/null; then
+    (cd / && env -u NODE_OPTIONS node "$script_dir/codex-home-guard.mjs" "$home")
+    status=$?
+    [ "$status" -eq 0 ] && return 1
+    [ "$status" -eq 2 ] && return 0
+  fi
+  if command -v bun >/dev/null; then
+    (cd / && bun --no-env-file --config=/dev/null "$script_dir/codex-home-guard.mjs" "$home")
+    status=$?
+    [ "$status" -eq 0 ] && return 1
+    [ "$status" -eq 2 ] && return 0
+  fi
+  echo "codex-exec: could not verify the Codex credential path" >&2
+  return 0
+}
+assert_managed_home() {
+  if reserved_workgroup_home "${CODEX_HOME:-$HOME/.codex}"; then
+    echo "codex-exec: refused: this workgroup Codex login is reserved for its containers" >&2
+    exit 2
+  fi
+}
+assert_managed_home
 if [ -n "$use_account" ] && ! host_runtime; then
   echo "codex-use: refused in a container: its Codex logins are the host's to manage" >&2
   exit 2
@@ -234,6 +259,7 @@ if [ -n "${NANOCLAW_CODEX_REGISTER:-}" ]; then
     exit 1
   fi
   [ -d "${CODEX_HOME:-/nonexistent}" ] || export CODEX_HOME="$registered_home"
+  assert_managed_home
 fi
 if [ "$ensure_home_only" -eq 1 ]; then
   printf '%s\n' "${CODEX_HOME:-}"
@@ -501,7 +527,6 @@ scan_args() {
     esac
   done
 }
-script_dir=$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")" && pwd)
 # shellcheck source=memory-scope.sh
 . "$script_dir/memory-scope.sh"
 script_root=$(cd "$script_dir/../../../.." && pwd)
@@ -701,11 +726,14 @@ same_guard_chain() {
 current="${CODEX_HOME:-$HOME/.codex}"
 choice_file="${XDG_STATE_HOME:-$HOME/.local/state}/codex-exec/account"
 choice_home() {
+  local home
   case "${1-$(cat "$choice_file" 2>/dev/null)}" in
-    primary) printf '%s\n' "$HOME/.codex" ;;
-    secondary) printf '%s\n' "$HOME/.codex-host-secondary" ;;
+    primary) home="$HOME/.codex" ;;
+    secondary) home="$HOME/.codex-host-secondary" ;;
     *) return 1 ;;
   esac
+  reserved_workgroup_home "$home" && return 1
+  printf '%s\n' "$home"
 }
 # A run follows the choice unless its CODEX_HOME names a home outside the host's
 # accounts (a probe's scratch home, a container's).
@@ -855,7 +883,7 @@ fi
 
 fallback_home() {
   local current="$1" skip_exhausted="${2:-0}" need_store="${3:-0}" candidate n=1 unguarded=0 gap
-  local candidates=()
+  local candidates=() tried=("${@:4}") prior account
   while [ -d "$HOME/.codex-fallback-$n" ]; do
     candidates+=("$HOME/.codex-fallback-$n")
     n=$((n + 1))
@@ -872,6 +900,7 @@ fallback_home() {
     need_store=0
     for candidate in "${candidates[@]}"; do
       if [ ! "$candidate" -ef "$current" ] && [ -f "$candidate/auth.json" ] &&
+        ! reserved_workgroup_home "$candidate" &&
         [ "$(account_of "$candidate")" != "$(account_of "$current")" ] &&
         [ "$(store_of "$candidate")" = "$(store_of "$current")" ]; then
         need_store=1
@@ -881,7 +910,12 @@ fallback_home() {
   fi
   for candidate in "${candidates[@]}"; do
     [ ! "$candidate" -ef "$current" ] && [ -f "$candidate/auth.json" ] || continue
-    [ "$(account_of "$candidate")" != "$(account_of "$current")" ] || continue
+    reserved_workgroup_home "$candidate" && continue
+    account=$(account_of "$candidate")
+    [ "$account" != "$(account_of "$current")" ] || continue
+    for prior in "${tried[@]}"; do
+      [ "$prior" != "$account" ] || continue 2
+    done
     [ "$need_store" -eq 0 ] || [ "$(store_of "$candidate")" = "$(store_of "$current")" ] || continue
     if [ "$(store_of "$candidate")" = "$(store_of "$current")" ] && gap=$(shared_home_gap "$current" "$candidate"); then
       echo "codex-exec: $candidate shares $current's sessions/ but not its $gap, so it is not used: two codex processes could write one conversation" >&2
@@ -917,7 +951,9 @@ store_homes() {
   done
   homes+=("$HOME/.codex-secondary")
   for home in "${homes[@]}"; do
-    [ -d "$home" ] && [ "$(store_of "$home")" = "$store" ] || continue
+    [ -d "$home" ] || continue
+    reserved_workgroup_home "$home" && continue
+    [ "$(store_of "$home")" = "$store" ] || continue
     case $'\n'"$seen" in *$'\n'"$(readlink -f "$home")"$'\n'*) continue ;; esac
     seen+="$(readlink -f "$home")"$'\n'
     printf '%s\n' "$home"
@@ -1215,42 +1251,46 @@ if [ "$start_home_only" -eq 1 ]; then
   exit 0
 fi
 
-: >"$work/start"
 if follows_choice && chosen=$(chosen_start "$current" 0); then
   current=$chosen
+elif ! host_runtime && counts_limited "$current" && next=$(fallback_home "$current" 1); then
+  current=$next
 fi
-attempt "$current" "$@"
-rc=$?
-if [ "$rc" -eq 0 ] || ! usage_limited; then
-  finish "$current" "$rc"
-fi
-mark_exhausted "$current"
-actions=$(attempt_actions "$current")
-if [ "$actions" != 0 ]; then
-  if [ "$actions" = unknown ]; then
-    actions="an unknown number of actions (no rollout of this session could be read; an --ephemeral run leaves none)"
-  else
-    actions="$actions action(s)"
+tried=()
+while :; do
+  : >"$work/start" || exit 1
+  tried+=("$(account_of "$current")")
+  attempt "$current" "$@"
+  rc=$?
+  if [ "$rc" -eq 0 ] || ! usage_limited; then
+    finish "$current" "$rc"
   fi
-  echo "codex-exec: $current hit its Codex usage limit mid-run after $actions; nothing was rerun, so no command, edit or tool call repeats on another account. Resume or redo the task by hand" >&2
-  finish "$current" 13
-fi
-next=$(fallback_home "$current")
-case $? in
-  0) ;;
-  3)
-    echo "codex-exec: $current hit its Codex usage limit; no fallback account here is confirmed to dispatch every hook $current does, so none is used; use a non-Codex frontier reviewer" >&2
-    finish "$current" 13 ;;
-  *)
-    echo "codex-exec: $current hit its Codex usage limit and no fallback account has an auth.json (~/.codex-fallback-<n>, ~/.codex-secondary); use a non-Codex frontier reviewer" >&2
-    finish "$current" 13 ;;
-esac
-echo "codex-exec: $current hit its Codex usage limit; rerunning once with CODEX_HOME=$next" >&2
-attempt "$next" "$@"
-rc=$?
-if [ "$rc" -ne 0 ] && usage_limited; then
-  mark_exhausted "$next"
-  echo "codex-exec: $current and $next are both at their Codex usage limit; use a non-Codex frontier reviewer" >&2
-  finish "$next" 13
-fi
-finish "$next" "$rc"
+  mark_exhausted "$current"
+  actions=$(attempt_actions "$current")
+  if [ "$actions" != 0 ]; then
+    if [ "$actions" = unknown ]; then
+      actions="an unknown number of actions (no rollout of this session could be read; an --ephemeral run leaves none)"
+    else
+      actions="$actions action(s)"
+    fi
+    if [ "${#tried[@]}" -eq 1 ]; then
+      replay_status="nothing was rerun"
+    else
+      replay_status="no further attempt was made"
+    fi
+    echo "codex-exec: $current hit its Codex usage limit mid-run after $actions; $replay_status, so no command, edit or tool call repeats on another account. Resume or redo the task by hand" >&2
+    finish "$current" 13
+  fi
+  next=$(fallback_home "$current" 1 0 "${tried[@]}")
+  case $? in
+    0) ;;
+    3)
+      echo "codex-exec: $current hit its Codex usage limit; no fallback account here is confirmed to dispatch every hook $current does, so none is used; use a non-Codex frontier reviewer" >&2
+      finish "$current" 13 ;;
+    *)
+      echo "codex-exec: $current hit its Codex usage limit and no eligible fallback account is available; use a non-Codex frontier reviewer" >&2
+      finish "$current" 13 ;;
+  esac
+  echo "codex-exec: $current hit its Codex usage limit; rerunning with CODEX_HOME=$next" >&2
+  current=$next
+done

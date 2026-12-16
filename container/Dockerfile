@@ -46,8 +46,9 @@ ARG VERCEL_VERSION=62.4.0
 ARG BUN_VERSION=1.4.5
 ARG MMDC_VERSION=12.0.0
 ARG GWS_VERSION=0.22.5
-ARG CODEX_VERSION=0.177.3
+ARG CODEX_VERSION=0.177.4
 ARG OPENCODE_VERSION=1.18.34
+ARG OPENCODE2_VERSION=2.5.1
 ARG WIX_CLI_VERSION=1.1.256
 ARG DBT_MCP_VERSION=2.10.0
 ARG PIP_VERSION=26.2.1
@@ -433,6 +434,14 @@ RUN --mount=type=cache,target=/root/.cache/pnpm \
         "@openai/codex@${CODEX_VERSION}" \
         "opencode-ai@${OPENCODE_VERSION}"
 
+# The wrapper claims both CLI names. Only copy the native v2 executable.
+RUN --mount=type=cache,target=/root/.npm \
+    npm install -g --prefix /tmp/oc2 --no-bin-links --no-audit --no-fund --ignore-scripts --no-save "@opencode/cli@${OPENCODE2_VERSION}" && \
+    install -m 0755 "/tmp/oc2/lib/node_modules/@opencode/cli/node_modules/@opencode/cli-linux-$(node -p process.arch)/bin/opencode" /usr/local/bin/opencode2 && \
+    rm -rf /tmp/oc2 && \
+    test "$(opencode2 --version)" = "opencode v${OPENCODE2_VERSION}" && \
+    test "$(opencode --version)" = "${OPENCODE_VERSION}"
+
 # gws ships one prebuilt release binary per target triple, and its postinstall
 # picks *-unknown-linux-gnu on any glibc host. Upstream links that artifact
 # against glibc 2.39, but this image is node:22-slim (Debian 12, glibc 2.36),
@@ -566,11 +575,22 @@ RUN printf '#!/bin/sh\nexec bun /app/src/cli/ncl.ts "$@"\n' > /usr/local/bin/ncl
 # ---- Entrypoint --------------------------------------------------------------
 COPY --chmod=0755 entrypoint.sh /app/entrypoint.sh
 
-# Codex's system layer: the destructive-action guard chain and the pin that keeps hooks on. Root-owned so no codex
-# home, flag or config the agent controls can remove or disable it.
+# Codex's system layer: the destructive-action guard chain and the pins that keep hooks on and the codex_apps
+# connector server and the remote plugin catalog off.
+# Root-owned so no codex home, flag or config the agent controls can change them.
 COPY --chown=root:root --chmod=0644 codex-system/hooks.json codex-system/requirements.toml codex-system/hook-bunfig.toml /etc/codex/
 # --chmod also lands on the directory COPY creates, which would leave node unable to traverse it.
 RUN chmod 0755 /etc/codex
+# A Codex release that renames or ignores either pinned key would silently undo its pin.
+RUN home="$(mktemp -d /root/codex-pin-check.XXXXXX)" \
+    && printf '[features]\napps = true\nremote_plugin = true\n' > "$home/config.toml" \
+    && listed="$(CODEX_HOME="$home" codex --enable apps --enable remote_plugin -c features.apps=true -c features.remote_plugin=true features list)" \
+    && rm -rf "$home" \
+    && for feature in apps remote_plugin; do \
+        rows="$(printf '%s\n' "$listed" | awk -v f="$feature" '$1 == f')"; \
+        { [ "$rows" = "$(printf '%s\n' "$rows" | awk 'NF == 3 && $2 == "stable" && $3 == "false"')" ] && [ "$(printf '%s\n' "$rows" | grep -c .)" = 1 ]; } \
+            || { echo "codex features list has no single '$feature stable false' row despite /etc/codex/requirements.toml (rows: $rows)" >&2; exit 1; }; \
+    done
 
 # Keeps a mod the agent writes from loading (its hooks would run above the runner's guards). Only this file can set
 # it: the SDK's managedSettings option drops pluginConfigs.

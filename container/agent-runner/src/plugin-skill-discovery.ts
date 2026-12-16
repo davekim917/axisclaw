@@ -33,7 +33,7 @@ export interface DiscoveredSkill {
 }
 
 /** `fs.realpathSync`, or null when the path does not resolve. Null means refuse. */
-function resolveRealPath(target: string): string | null {
+export function resolveRealPath(target: string): string | null {
   try {
     return fs.realpathSync(target);
   } catch {
@@ -45,7 +45,7 @@ function resolveRealPath(target: string): string | null {
  * Is an already-resolved path inside an already-resolved root? Separator
  * boundary, so a sibling named `<root>-evil` cannot prefix-match.
  */
-function isWithinResolvedRoot(resolved: string, resolvedRoot: string): boolean {
+export function isWithinResolvedRoot(resolved: string, resolvedRoot: string): boolean {
   return resolved === resolvedRoot || resolved.startsWith(resolvedRoot + path.sep);
 }
 
@@ -168,6 +168,32 @@ function hasSkillMd(dir: string): boolean {
   }
 }
 
+function isDanglingLink(p: string): boolean {
+  try {
+    if (!fs.lstatSync(p).isSymbolicLink()) return false;
+  } catch {
+    return false;
+  }
+  try {
+    fs.statSync(p);
+    return false;
+  } catch {
+    return true;
+  }
+}
+
+/** The first of `base`, the components between it and `target`, and `target` that is a link whose target is gone. */
+function danglingOnPath(base: string, target: string): string | null {
+  if (isDanglingLink(base)) return base;
+  let current = base;
+  for (const part of path.relative(base, target).split(path.sep).filter(Boolean)) {
+    current = path.join(current, part);
+    if (isDanglingLink(current)) return current;
+    if (!fs.existsSync(current)) return null;
+  }
+  return null;
+}
+
 function isDirectory(p: string): boolean {
   try {
     return fs.statSync(p).isDirectory();
@@ -218,7 +244,7 @@ function readSkillMeta(skillDir: string): Record<string, unknown> | null {
   return data as Record<string, unknown>;
 }
 
-function isModelInvocationDisabled(skillDir: string): boolean {
+export function isModelInvocationDisabled(skillDir: string): boolean {
   return readSkillMeta(skillDir)?.['disable-model-invocation'] === true;
 }
 
@@ -236,6 +262,7 @@ function discoverInPlugin(
   denySubPluginSkillDirs: Set<string>,
   delivery: SkillDelivery,
   excluded: ExcludedPlugins,
+  onRefused: ((name: string) => void) | undefined,
 ): DiscoveredSkill[] {
   const skills = new Map<string, DiscoveredSkill>();
 
@@ -250,9 +277,60 @@ function discoverInPlugin(
     return isExcludedPluginPath(rel ? `${pluginName}/${rel.split(path.sep).join('/')}` : pluginName, excluded);
   };
 
+  // Where a candidate really lives decides containment and exclusion before any byte of it is read, so a link out of
+  // the repository or into an excluded sub-plugin can neither be read nor claim a name.
+  const resolvedPluginDir = resolveRealPath(pluginDir);
+  // An excluded or denied sub-path is compared by where it really lives too, so a link to it, or one it is itself, can't slip past.
+  const refusedRealRoots: string[] = [];
+  for (const refused of [...excluded.subPaths, ...denySubPluginSkillDirs]) {
+    if (!refused.startsWith(`${pluginName}/`)) continue;
+    const real = resolveRealPath(path.join(pluginDir, ...refused.split('/').slice(1)));
+    // One that resolves to the repository itself, or above it, would refuse the whole plugin; its lexical check still applies.
+    const coversRepo = real !== null && resolvedPluginDir !== null && isWithinResolvedRoot(resolvedPluginDir, real);
+    if (real !== null && !coversRepo) refusedRealRoots.push(real);
+  }
+  const admissionByRealPath = (skillDir: string): 'admitted' | 'outside' | 'excluded' => {
+    if (resolvedPluginDir === null) return 'outside';
+    for (const target of [skillDir, path.join(skillDir, 'SKILL.md')]) {
+      const real = resolveRealPath(target);
+      if (real === null || !isWithinResolvedRoot(real, resolvedPluginDir)) return 'outside';
+      if (refusedRealRoots.some((root) => isWithinResolvedRoot(real, root))) return 'excluded';
+    }
+    return 'admitted';
+  };
+
+  const reportRefused = (skillDir: string) => {
+    if (!skillDir.includes('/deprecated/')) onRefused?.(path.basename(skillDir));
+  };
+
+  // Each broken link is reported once, under the first label that reaches it.
+  const reportedLinks = new Set<string>();
+  const reportBrokenLink = (link: string, label: string) => {
+    if (reportedLinks.has(link) || link.includes('/deprecated/')) return;
+    reportedLinks.add(link);
+    onRefused?.(label);
+  };
+  const linkLabel = (link: string) =>
+    [pluginName, ...path.relative(pluginDir, link).split(path.sep).filter(Boolean)].join('/');
+
+  const walkedDir = (dir: string): boolean => {
+    if (isDirectory(dir)) return true;
+    const link = excludedCandidate(dir) ? null : danglingOnPath(pluginDir, dir);
+    if (link !== null) reportBrokenLink(link, linkLabel(link));
+    return false;
+  };
+
   const recordCandidate = (skillDir: string) => {
-    if (!hasSkillMd(skillDir)) return;
+    if (!hasSkillMd(skillDir)) {
+      // A link whose target is gone cannot be checked for containment, unlike a directory that simply holds no skill.
+      const link = danglingOnPath(pluginDir, path.join(skillDir, 'SKILL.md'));
+      if (link !== null && !excludedCandidate(skillDir)) reportBrokenLink(link, path.basename(skillDir));
+      return;
+    }
     if (excludedCandidate(skillDir)) return;
+    const admission = admissionByRealPath(skillDir);
+    if (admission === 'outside') reportRefused(skillDir);
+    if (admission !== 'admitted') return;
     // A sole-delivery mirror surfaces helper skills as commands too; visible skills reference them, so the cosmetic cost is accepted.
     if (!isUserInvocable(skillDir) && !delivery.mirrorIsSoleDelivery) return;
     if (delivery.ignoresModelInvocationFlag && isModelInvocationDisabled(skillDir)) return;
@@ -264,7 +342,7 @@ function discoverInPlugin(
 
   // 1. .agents/skills/<name>/
   const agentsSkillsDir = path.join(pluginDir, '.agents', 'skills');
-  if (doTopLevel && isDirectory(agentsSkillsDir)) {
+  if (doTopLevel && walkedDir(agentsSkillsDir)) {
     for (const sub of fs.readdirSync(agentsSkillsDir)) {
       recordCandidate(path.join(agentsSkillsDir, sub));
     }
@@ -272,7 +350,7 @@ function discoverInPlugin(
 
   // 2. skills/<name>/
   const topSkillsDir = path.join(pluginDir, 'skills');
-  if (doTopLevel && isDirectory(topSkillsDir)) {
+  if (doTopLevel && walkedDir(topSkillsDir)) {
     for (const sub of fs.readdirSync(topSkillsDir)) {
       recordCandidate(path.join(topSkillsDir, sub));
     }
@@ -283,7 +361,7 @@ function discoverInPlugin(
 
   // 4. plugin/skills/<name>/ (impeccable's `plugin/` subdir)
   const pluginSubDir = path.join(pluginDir, 'plugin', 'skills');
-  if (doTopLevel && isDirectory(pluginSubDir)) {
+  if (doTopLevel && walkedDir(pluginSubDir)) {
     for (const sub of fs.readdirSync(pluginSubDir)) {
       recordCandidate(path.join(pluginSubDir, sub));
     }
@@ -291,7 +369,7 @@ function discoverInPlugin(
 
   // 5. <plugin>-cursor-integration/skills/<name>/
   const cursorDir = path.join(pluginDir, `${pluginName}-cursor-integration`, 'skills');
-  if (doTopLevel && isDirectory(cursorDir)) {
+  if (doTopLevel && walkedDir(cursorDir)) {
     for (const sub of fs.readdirSync(cursorDir)) {
       recordCandidate(path.join(cursorDir, sub));
     }
@@ -299,7 +377,7 @@ function discoverInPlugin(
 
   // 6. <plugin>-claude-plugin/skills/<name>/ (last resort)
   const claudePluginDir = path.join(pluginDir, `${pluginName}-claude-plugin`, 'skills');
-  if (doTopLevel && isDirectory(claudePluginDir)) {
+  if (doTopLevel && walkedDir(claudePluginDir)) {
     for (const sub of fs.readdirSync(claudePluginDir)) {
       recordCandidate(path.join(claudePluginDir, sub));
     }
@@ -308,14 +386,15 @@ function discoverInPlugin(
   // 7. multi-plugin repos: <plugin>/plugins/<sub>/skills/<name>/
   //    Common in davekim917/bootstrap. Respect manifest routing + curated denylist.
   const multiPluginDir = path.join(pluginDir, 'plugins');
-  if (isDirectory(multiPluginDir)) {
+  if (walkedDir(multiPluginDir)) {
     for (const sub of fs.readdirSync(multiPluginDir)) {
       const subDir = path.join(multiPluginDir, sub);
+      if (!walkedDir(subDir)) continue;
       if (skipCodexNative(subDir)) continue;
       const subKey = `${pluginName}/plugins/${sub}/skills`;
       if (denySubPluginSkillDirs.has(subKey)) continue;
       const subSkillsDir = path.join(subDir, 'skills');
-      if (!isDirectory(subSkillsDir)) continue;
+      if (!walkedDir(subSkillsDir)) continue;
       for (const skillName of fs.readdirSync(subSkillsDir)) {
         recordCandidate(path.join(subSkillsDir, skillName));
       }
@@ -327,12 +406,17 @@ function discoverInPlugin(
   for (const sub of fs.readdirSync(pluginDir)) {
     if (RUNTIME_SPECIFIC_DIRS.has(sub)) continue;
     const subDir = path.join(pluginDir, sub);
-    if (!isDirectory(subDir)) continue;
-    if (!fs.existsSync(path.join(subDir, '.claude-plugin', 'plugin.json'))) continue;
+    if (!walkedDir(subDir)) continue;
+    const marker = path.join(subDir, '.claude-plugin', 'plugin.json');
+    if (!fs.existsSync(marker)) {
+      const link = excludedCandidate(subDir) ? null : danglingOnPath(subDir, marker);
+      if (link !== null) reportBrokenLink(link, linkLabel(link));
+      continue;
+    }
     if (skipCodexNative(subDir)) continue;
     if (denySubPluginSkillDirs.has(`${pluginName}/${sub}/skills`)) continue;
     const subSkillsDir = path.join(subDir, 'skills');
-    if (!isDirectory(subSkillsDir)) continue;
+    if (!walkedDir(subSkillsDir)) continue;
     for (const skillName of fs.readdirSync(subSkillsDir)) {
       recordCandidate(path.join(subSkillsDir, skillName));
     }
@@ -363,17 +447,29 @@ export interface DiscoverOptions {
   delivery: SkillDelivery;
   /** A group's split `excludePlugins`, honoured for both shapes. Host callers build unscoped mirrors and pass none. */
   excludePlugins?: ExcludedPlugins;
+  /**
+   * Told what was dropped because it does not resolve inside its own plugin repository: a skill candidate's directory
+   * name when its directory or SKILL.md leads outside, cannot be resolved, or is a link whose target is gone (its
+   * SKILL.md is never read); otherwise `<plugin>` or `<plugin>/<path>` naming the broken link itself, when the plugin
+   * root or a directory the walk would enter is, or sits under, a link whose target is gone; and the plugins root's own
+   * name when it is one. Each broken link is reported once. A directory that simply holds no skill is not reported.
+   */
+  onRefused?: (name: string) => void;
 }
 
 /** Every portable skill to expose to the target runtime. No filesystem writes. */
 export function discoverPortableSkills(pluginsRoot: string, options: DiscoverOptions): DiscoveredSkill[] {
-  if (!isDirectory(pluginsRoot)) return [];
+  if (!isDirectory(pluginsRoot)) {
+    if (isDanglingLink(pluginsRoot)) options.onRefused?.(path.basename(pluginsRoot));
+    return [];
+  }
 
   const denyPlugins = options.denyPlugins ?? DEFAULT_DENY_PLUGINS;
   const denySkills = options.denySkills ?? new Set<string>();
   const runtime = options.runtime ?? DEFAULT_RUNTIME;
   const denySubPluginSkillDirs = DENY_SUB_PLUGIN_SKILL_DIRS_BY_RUNTIME[runtime];
   const delivery = options.delivery;
+  const onRefused = options.onRefused;
 
   const excluded = options.excludePlugins ?? splitExcludedPlugins(undefined);
 
@@ -383,9 +479,19 @@ export function discoverPortableSkills(pluginsRoot: string, options: DiscoverOpt
     if (isExcludedPluginPath(pluginName, excluded)) continue;
     if (RUNTIME_SPECIFIC_DIRS.has(pluginName)) continue;
     const pluginDir = path.join(pluginsRoot, pluginName);
-    if (!isDirectory(pluginDir)) continue;
+    if (!isDirectory(pluginDir)) {
+      if (isDanglingLink(pluginDir)) onRefused?.(pluginName);
+      continue;
+    }
     if (readPluginDenySiblings(pluginDir).has(runtime)) continue;
-    for (const skill of discoverInPlugin(pluginDir, pluginName, denySubPluginSkillDirs, delivery, excluded)) {
+    for (const skill of discoverInPlugin(
+      pluginDir,
+      pluginName,
+      denySubPluginSkillDirs,
+      delivery,
+      excluded,
+      onRefused,
+    )) {
       if (denySkills.has(skill.name)) continue;
       if (skill.skillDir.includes('/deprecated/')) continue;
       // First plugin wins by name (alphabetical).

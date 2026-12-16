@@ -81,6 +81,7 @@ const CONTAINER_CODEX_CONFIG_BASE = [
   'memories = true',
   'goals = true',
   'multi_agent = true',
+  'apps = false',
   '',
   '[agents]',
   // No `default_subagent_reasoning_effort`, matching src/providers/codex.ts. A plain literal on purpose:
@@ -1074,6 +1075,7 @@ export function syncAgentSkillsMirror(runtime?: AgentRuntime): void {
 
   // A native plugin loader lists skills namespaced and with their MCP servers; mirroring them too would double-list
   // them unprefixed and MCP-less.
+  const discoveryRefused: string[] = [];
   const pluginSkills =
     runtime !== undefined && providerContract(runtime).skills.nativePluginLoading
       ? []
@@ -1084,6 +1086,7 @@ export function syncAgentSkillsMirror(runtime?: AgentRuntime): void {
               ? { nativePluginLoading: false, mirrorIsSoleDelivery: false, ignoresModelInvocationFlag: false }
               : providerContract(runtime).skills,
           excludePlugins: loadExcludedPlugins(),
+          onRefused: (name) => discoveryRefused.push(name),
         });
 
   // First occurrence wins by name, so plugin skills take precedence over bundled ones.
@@ -1099,9 +1102,8 @@ export function syncAgentSkillsMirror(runtime?: AgentRuntime): void {
       `removed=${result.removed.length} skipped=${result.skipped.length}`,
   );
   // Never silent: an operator seeing a skill go missing needs the reason in the log.
-  if (result.refused.length > 0) {
-    log(
-      `~/.agents/skills/: refused ${result.refused.length} path(s) outside their plugin: ${result.refused.join(', ')}`,
-    );
+  const refused = [...new Set([...discoveryRefused, ...result.refused])];
+  if (refused.length > 0) {
+    log(`~/.agents/skills/: refused ${refused.length} path(s) outside their plugin: ${refused.join(', ')}`);
   }
 }

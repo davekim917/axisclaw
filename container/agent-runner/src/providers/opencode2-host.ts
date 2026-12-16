@@ -5,6 +5,9 @@ import path from 'node:path';
 import layout from './opencode2-layout.json' with { type: 'json' };
 import { openCode2Plugins } from './opencode2-plugins.js';
 
+const dataHome = path.join(layout.state, 'data');
+export const openCode2Database = path.join(dataHome, 'opencode', 'opencode.db');
+
 export function openCode2HostLaunch(source: NodeJS.ProcessEnv) {
   const grants = source.NANOCLAW_OPENCODE2_MCP_TOOLS;
   const policy = fs.readFileSync(path.join(layout.managed, 'opencode.json'), 'utf8');
@@ -28,7 +31,7 @@ export function openCode2HostLaunch(source: NodeJS.ProcessEnv) {
       ...env,
       PATH: '/usr/local/bin:/usr/bin:/bin',
       XDG_CONFIG_HOME: global,
-      XDG_DATA_HOME: path.join(layout.state, 'data'),
+      XDG_DATA_HOME: dataHome,
       XDG_STATE_HOME: path.join(layout.state, 'state'),
       XDG_CACHE_HOME: path.join(layout.state, 'cache'),
       TMPDIR: path.join(layout.state, 'tmp'),

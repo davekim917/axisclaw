@@ -1,6 +1,6 @@
 import ts from 'typescript';
 
-type CommentRule = 'inline-suppression' | 'file-line-citation' | 'pr-history';
+type CommentRule = 'inline-suppression' | 'file-line-citation' | 'pr-history' | 'catch-all-override';
 
 interface CommentFinding {
   rule: CommentRule;
@@ -27,6 +27,39 @@ function citesFileLine(line: string): boolean {
     const pathQualified = name.includes('/') && /[A-Za-z]/.test(base);
     return pathQualified || SOURCE_EXTENSION.test(base) || EXTENSIONLESS_FILE.test(base);
   });
+}
+
+const DIRECTIVE_JUSTIFICATION = /\s-{2,}\s/;
+
+/** A directive's rule list as eslint reads it: comma-separated, trimmed, unquoted, empties dropped. */
+function directiveRules(value: string): string[] {
+  return value
+    .split(',')
+    .map((name) => name.trim().replace(/^(['"]?)(.*)\1$/s, '$2'))
+    .filter((name) => name !== '');
+}
+
+/**
+ * An eslint directive that lets a swallowed error through with nothing a reader can check, and that eslint itself
+ * cannot report: an inline rule config touching no-catch-all, which no disable description covers; a disable of
+ * no-catch-all/disable-description, which silences the report about itself; a disable of every rule with no
+ * description; and a disable of every rule on its own line or onward, described or not, since it also hides
+ * eslint's report on that description. Parsed as eslint parses directives: a block comment, or a line comment for
+ * the -line and -next-line forms.
+ */
+function overridesCatchAllCheck(comment: string, block: boolean): boolean {
+  const text = block ? comment.slice(2, -2) : comment.slice(2);
+  const split = DIRECTIVE_JUSTIFICATION.exec(text);
+  const directive = (split ? text.slice(0, split.index) : text).trim();
+  const justification = split ? text.slice(split.index + split[0].length).trim() : '';
+  const label = /^\S*/.exec(directive)![0];
+  const value = directive.slice(label.length);
+  if (label === 'eslint') return block && value.includes('no-catch-all/');
+  const disable = block ? /^eslint-disable(?:-next-line|-line)?$/ : /^eslint-disable(?:-next-line|-line)$/;
+  if (!disable.test(label)) return false;
+  const rules = directiveRules(value);
+  if (rules.includes('no-catch-all/disable-description')) return true;
+  return rules.length === 0 && (justification === '' || label !== 'eslint-disable-next-line');
 }
 
 function isJSDocNode(node: ts.Node): boolean {
@@ -77,6 +110,13 @@ export function scanComments(fileName: string, text: string): CommentScan {
   for (const range of ranges) {
     const comment = text.slice(range.pos, range.end);
     const firstLine = sourceFile.getLineAndCharacterOfPosition(range.pos).line + 1;
+    if (overridesCatchAllCheck(comment, range.kind === ts.SyntaxKind.MultiLineCommentTrivia)) {
+      findings.push({
+        rule: 'catch-all-override',
+        line: firstLine,
+        excerpt: comment.split(LINE_BREAK)[0]!.trim().slice(0, 160),
+      });
+    }
     comment.split(LINE_BREAK).forEach((lineText, offset) => {
       commentLines.add(firstLine - 1 + offset);
       const report = (rule: CommentRule) =>

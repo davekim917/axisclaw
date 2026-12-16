@@ -38,6 +38,7 @@ import { resolvePluginServer } from './plugin-mcp.js';
 import './providers/index.js';
 import { createProvider, type ProviderName } from './providers/factory.js';
 import type { McpServerConfig } from './providers/types.js';
+import type { OpenLease } from './providers/opencode2-pool.js';
 import { runPollLoop } from './poll-loop.js';
 import type { AfterGateScripts } from './scheduling/early-gate.js';
 import { readToneProfile } from './tone-profiles.js';
@@ -48,7 +49,7 @@ import {
   setupCodexRuntime,
   syncAgentSkillsMirror,
 } from './codex-companion-setup.js';
-import { isAgentRuntime, type AgentRuntime } from './plugin-skill-discovery.js';
+import type { AgentRuntime } from './plugin-skill-discovery.js';
 import { providerContract } from './providers/contract.js';
 import { activateGcpServiceAccount } from './gcp-auth-setup.js';
 import { ensureClaudeUserConfig } from './claude-user-config.js';
@@ -57,6 +58,7 @@ import { CLAUDE_REVIEW_SOCKET_ENV } from './cli/claude-review-contract.js';
 import { startClaudeReviewService } from './cli/claude-review-service.js';
 import { dropRetiredMcpServers } from './retired-mcp-servers.js';
 import { setSourceRecording } from './source-ledger.js';
+import { skillRuntimeFor } from './invoked-skills.js';
 
 function log(msg: string): void {
   console.error(`[agent-runner] ${msg}`);
@@ -74,6 +76,7 @@ const CWD = '/workspace/agent';
 
 export interface AgentBootHandoff {
   afterScripts?: AfterGateScripts;
+  openCode2Lease?: OpenLease;
 }
 
 /** Expects index.ts to have started the mailbox, and stops it after this returns. */
@@ -97,9 +100,11 @@ export async function runAgent(handoff: AgentBootHandoff = {}): Promise<void> {
     await reviewService?.stop();
   };
   let handlingSignal = false;
+  const leaseLifetime = handoff.openCode2Lease ? new AbortController() : undefined;
   const stopForSignal = (signal: NodeJS.Signals) => {
     if (handlingSignal) return;
     handlingSignal = true;
+    leaseLifetime?.abort();
     void stopReviewService().finally(() => process.exit(signal === 'SIGINT' ? 130 : 143));
   };
   process.once('SIGINT', stopForSignal);
@@ -231,7 +236,7 @@ export async function runAgent(handoff: AgentBootHandoff = {}): Promise<void> {
   const instructions = baseInstructions;
 
   // Unconditional so codex-primary and codex-as-peer see the same plugin skills; the runtime picks the denylist.
-  const skillRuntime: AgentRuntime = isAgentRuntime(providerName) ? providerName : 'claude';
+  const skillRuntime: AgentRuntime = skillRuntimeFor(providerName);
   syncAgentSkillsMirror(skillRuntime);
 
   if (providerContract(providerName).codexHome === 'primary') {
@@ -250,6 +255,14 @@ export async function runAgent(handoff: AgentBootHandoff = {}): Promise<void> {
     assistantName: config.assistantName || undefined,
     mcpServers,
     env: { ...process.env },
+    ...(providerName === 'opencode2' && handoff.openCode2Lease && leaseLifetime
+      ? {
+          openCode2: (await import('./modules/mailbox/opencode2.js')).openCode2RunnerBindings(
+            handoff.openCode2Lease,
+            leaseLifetime.signal,
+          ),
+        }
+      : {}),
     additionalDirectories: additionalDirectories.length > 0 ? additionalDirectories : undefined,
     providerConfig: config.providerConfig,
     model: config.model,
@@ -273,6 +286,7 @@ export async function runAgent(handoff: AgentBootHandoff = {}): Promise<void> {
       carriedProviderReturnRows: handoff.afterScripts?.carriedProviderReturnRows,
     });
   } finally {
+    leaseLifetime?.abort();
     process.off('SIGINT', stopForSignal);
     process.off('SIGTERM', stopForSignal);
     await stopReviewService();

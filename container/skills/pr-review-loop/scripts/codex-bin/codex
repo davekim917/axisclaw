@@ -5,7 +5,7 @@
 set -uo pipefail
 
 codex_exec="$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/../codex-exec.sh"
-real=$(bash "$codex_exec" --real-bin) || exit 127
+real=$(bash "$codex_exec" --real-bin) || exit $?
 export CODEX_REAL_BIN="$real"
 # exec goes through codex-exec.sh, which completes a deferred plugin registration itself.
 ensure_home() {
@@ -85,6 +85,7 @@ case "$sub" in
       start=$(bash "$codex_exec" --start-home "${store[@]}" -- "${lead[@]}" "${rest[@]}")
       [ -n "$start" ] && [ ! "$start" -ef "$HOME/.codex" ] && export CODEX_HOME="$start"
     fi
+    bash "$codex_exec" --real-bin >/dev/null || exit $?
     exec "$real" "$@"
     ;;
   resume | fork)

@@ -1,7 +1,7 @@
 import { createHash, randomUUID } from 'node:crypto';
 import fs from 'node:fs';
 import { memoryContextForSessionStart } from '../memory/session-hook.js';
-import { sqliteLockCode } from '../modules/mailbox/admission.js';
+import { sqliteLockCode } from '../modules/mailbox/sqlite-lock.js';
 import type { openCode2Reservations } from '../modules/mailbox/opencode2-reservations.js';
 import { appendActiveRuntimeContext } from '../runtime-context.js';
 import { taskListEnabled } from '../task-list.js';
@@ -18,7 +18,7 @@ import { ProviderAdmissionDeferredError, ProviderRequestRejectedError } from './
 import type { AgentProvider, ProviderEvent, ProviderOptions, PromptAttachment, PromptOrigin } from './types.js';
 
 const SHUTDOWN_MS = 15_000;
-type Charges = Pick<ReturnType<typeof openCode2ChargeSource>, 'enroll' | 'advance'>;
+type Charges = Pick<ReturnType<typeof openCode2ChargeSource>, 'enroll' | 'advance' | 'drainIdle'>;
 
 export type OpenCode2Options = ProviderOptions & {
   openCode2?: {
@@ -37,6 +37,19 @@ function provider(options: OpenCode2Options): AgentProvider {
   const env = options.env ?? {};
   const pool = openCode2Pool(openCode2HostLaunch(env), bindings.lease, bindings.lifetime);
   let charges: Charges | undefined;
+  if (!bindings.lifetime.aborted) {
+    const timer = setInterval(() => {
+      if (pool.busy || bindings.lifetime.aborted) return;
+      try {
+        charges ??= bindings.charges();
+        charges.drainIdle(pool.offline ? 'offline' : 'live');
+      } catch (error) {
+        console.error('OpenCode 2 idle usage recovery failed, will retry', error);
+      }
+    }, 2000);
+    timer.unref();
+    bindings.lifetime.addEventListener('abort', () => clearInterval(timer), { once: true });
+  }
   let memory = false;
   return {
     supportsNativeSlashCommands: false,
@@ -178,7 +191,7 @@ function provider(options: OpenCode2Options): AgentProvider {
                     if (fresh) charges.enroll(sessionID);
                     else charges.advance(sessionID);
                     observedID = sessionID;
-                    const reserved = bindings.reservePrompt(sessionID, signal, next.id, next.ownerKey);
+                    const reserved = bindings.reservePrompt(sessionID, signal, next.id, next.ownerKey, effort ?? undefined, requested ?? undefined);
                     if (reserved.promptId !== next.id || !reserved.turnId)
                       throw new ProviderRequestRejectedError('OpenCode 2 prompt reservation mismatch');
                     turnId = reserved.turnId;
@@ -255,6 +268,7 @@ function provider(options: OpenCode2Options): AgentProvider {
               text: result.text,
               answeredPrompts: [result.id],
               turnId,
+              usage: { model, effort: effort ?? null, effortRequested: requested ?? null },
               steps: steps || null,
             };
             submitted.delete(result.id);

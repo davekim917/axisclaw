@@ -10,14 +10,21 @@ import { allowNetwork, allowSubprocess, allowWritesTo } from '../test-hermeticit
 import { MEMORY_SESSION_HOOK } from '../memory/session-hook.js';
 import { openCode2Reservations } from '../modules/mailbox/opencode2-reservations.js';
 import { applyOutboundPragmas } from '../mailbox/sqlite/connection.js';
+import { initTestSessionDbAt, closeSessionDb } from '../modules/mailbox/testing.js';
+import { _setConfigForTest, _resetConfig } from '../config.js';
+import { runPollLoop } from '../poll-loop.js';
+import { getContinuation } from '../db/session-state.js';
 import { createProvider } from './factory.js';
+import { openCode2RunnerBindings } from '../modules/mailbox/opencode2.js';
 import './opencode2.js';
 import type { OpenCode2Options } from './opencode2.js';
 import { openCode2Lease } from './opencode2-lease.js';
 import { openCode2Runtime } from './opencode2-runtime.js';
+import { auxiliaryPrefix } from './opencode2-auxiliary.js';
 import { openCode2ChargeSource } from './opencode2-charge-source.js';
 import { openCode2Plugins } from './opencode2-plugins.js';
 import { openCode2HostLaunch } from './opencode2-host.js';
+import { loopbackModel, pinnedClient, runIsolated } from './__test-fixtures__/opencode2/transport.js';
 import layout from './opencode2-layout.json' with { type: 'json' };
 
 const { OC2_PROBE_CLI: cli, OC2_PROBE_CLIENT: clientRoot, OC2_PROBE_BOOTSTRAP: bootstrap } = process.env;
@@ -63,6 +70,7 @@ it.skipIf(!enabled || isolated)(
     const plugins = process.env.OC2_PROBE_PLUGIN_DIR;
     if (managed && builtIn && state && pluginRoot) {
       env.OC2_PROBE_MANAGED = '1';
+      env.OC2_PROBE_SAME_MODEL = process.env.OC2_PROBE_SAME_MODEL ?? '0';
       env.OC2_PROBE_PLUGIN_ROOT = pluginRoot;
       env.NANOCLAW_OPENCODE2_POLICY_SHA256 = process.env.NANOCLAW_OPENCODE2_POLICY_SHA256!;
       env.NANOCLAW_OPENCODE2_MCP_TOOLS = process.env.NANOCLAW_OPENCODE2_MCP_TOOLS!;
@@ -109,64 +117,7 @@ it.skipIf(!enabled || isolated)(
       );
       return;
     }
-    allowSubprocess(['bwrap']);
-    execFileSync(
-      'bwrap',
-      [
-        '--unshare-user',
-        '--unshare-net',
-        '--unshare-pid',
-        '--die-with-parent',
-        '--new-session',
-        '--ro-bind',
-        '/usr',
-        '/usr',
-        '--symlink',
-        'usr/bin',
-        '/bin',
-        '--symlink',
-        'usr/lib',
-        '/lib',
-        '--symlink',
-        'usr/lib64',
-        '/lib64',
-        '--dev',
-        '/dev',
-        '--proc',
-        '/proc',
-        '--tmpfs',
-        '/tmp',
-        '--dir',
-        '/etc',
-        '--ro-bind',
-        process.execPath,
-        '/tools/bun',
-        ...(managed && state
-          ? [
-              '--tmpfs',
-              '/workspace',
-              '--tmpfs',
-              '/usr/local/bin',
-              '--ro-bind',
-              process.execPath,
-              '/usr/local/bin/bun',
-              '--ro-bind',
-              '/usr/bin/node',
-              '/usr/local/bin/node',
-              '--bind',
-              state,
-              layout.state,
-            ]
-          : []),
-        ...readonly.flatMap(([source, target]) => ['--ro-bind', source, target]),
-        '--chdir',
-        app,
-        '--',
-        '/tools/bun',
-        ...args,
-      ],
-      { stdio: 'inherit', timeout: 135000, env },
-    );
+    runIsolated(app, env, readonly, args, managed ? state : undefined);
   },
   140000,
 );
@@ -197,155 +148,6 @@ async function feedbackFixture(root: string, bootstrap: string) {
   return (await import(verifier)).openCode2Plugins(bootstrap, true) as ReturnType<typeof openCode2Plugins>;
 }
 
-function chunk(delta: object, finish_reason: string | null, usage?: object) {
-  const choices = [{ index: 0, delta, finish_reason }];
-  return (
-    'data: ' +
-    JSON.stringify({
-      id: 'chatcmpl-sample',
-      object: 'chat.completion.chunk',
-      created: 1,
-      model: 'gpt-fixture',
-      choices,
-      usage,
-    }) +
-    '\n\n'
-  );
-}
-
-async function pinnedClient(cli: string, clientRoot: string, cwd: string, env: NodeJS.ProcessEnv) {
-  expect(JSON.parse(fs.readFileSync(path.join(clientRoot, 'package.json'), 'utf8'))).toMatchObject({
-    name: '@opencode/client',
-    version: '2.5.1',
-  });
-  expect(execFileSync(cli, ['--version'], { cwd, env, encoding: 'utf8', timeout: 10000 }).trim()).toBe(
-    'opencode v2.5.1',
-  );
-  return (await import(path.join(clientRoot, 'dist/promise/index.js'))).OpenCode;
-}
-
-function loopbackModel(calls: [string, object][], nested = false, metered = false) {
-  const overlapStarted = Promise.withResolvers<void>();
-  const releaseAnswer = Promise.withResolvers<void>();
-  const retrySummary = Promise.withResolvers<void>();
-  const releaseSummary = Promise.withResolvers<void>();
-  const results: string[] = [];
-  const systems: string[] = [];
-  const params: unknown[] = [];
-  const fixture = Bun.serve({
-    hostname: '127.0.0.1',
-    port: 0,
-    async fetch(req) {
-      if (new URL(req.url).pathname !== '/v1/chat/completions') return new Response(null, { status: 404 });
-      const zipped = req.headers.get('content-encoding') === 'gzip';
-      const body = (
-        zipped
-          ? JSON.parse(new TextDecoder().decode(Bun.gunzipSync(new Uint8Array(await req.arrayBuffer()))))
-          : await req.json()
-      ) as {
-        model: string;
-        stream?: boolean;
-        temperature?: number;
-        reasoning_effort?: string;
-        messages: Array<{ role: string; content: string }>;
-      };
-      params.push([zipped, body.model, body.temperature, body.reasoning_effort]);
-      const last = body.messages.at(-1)!;
-      if (last.role === 'tool') results.push(last.content);
-      systems.push(JSON.stringify(body.messages.filter((m) => m.role === 'system')));
-      const call = calls[results.length];
-      let answer = 'finished';
-      if (last.role === 'user') {
-        const text = JSON.stringify(last.content);
-        if (text.includes('prompt amber')) {
-          overlapStarted.resolve();
-          await releaseAnswer.promise;
-          answer = 'answer amber';
-        } else if (text.includes('prompt cobalt')) answer = 'answer cobalt';
-        else if (metered && text.includes('previous response did not fill in the required summary template')) {
-          retrySummary.resolve();
-          await releaseSummary.promise;
-          answer = '## Objective\nFinish the sample.';
-        }
-      }
-      const delta = call
-        ? {
-            role: 'assistant',
-            tool_calls: [
-              {
-                index: 0,
-                id: 'call_' + results.length,
-                type: 'function',
-                function: { name: call[0], arguments: JSON.stringify(call[1]) },
-              },
-            ],
-          }
-        : { role: 'assistant', content: answer };
-      const usage = metered
-        ? {
-            prompt_tokens: 105 + 10 * (params.length - 1),
-            completion_tokens: 12,
-            total_tokens: 117 + 10 * (params.length - 1),
-            prompt_tokens_details: { cached_tokens: 3, cache_write_tokens: 2 },
-            completion_tokens_details: { reasoning_tokens: 2 },
-          }
-        : undefined;
-      if (metered && !body.stream)
-        return Response.json({
-          id: 'chatcmpl-sample',
-          object: 'chat.completion',
-          created: 1,
-          model: 'gpt-wire',
-          choices: [{ index: 0, message: delta, finish_reason: 'stop' }],
-          usage,
-        });
-      const filtered = metered && JSON.stringify(last.content).includes('filtered fixture');
-      const finish = filtered ? 'content_filter' : call ? 'tool_calls' : 'stop';
-      return new Response(chunk(delta, null) + chunk({}, finish, usage) + 'data: [DONE]\n\n', {
-        headers: { 'content-type': 'text/event-stream' },
-      });
-    },
-  });
-  const config = {
-    permissions: [{ action: '*', resource: '*', effect: 'allow' }],
-    providers: {
-      subq: {
-        name: 'Sample',
-        env: ['FIXTURE_KEY'],
-        package: '@opencode/ai/providers/openai-compatible',
-        settings: { encoding: nested ? 'gzip' : 'none', baseURL: `http://127.0.0.1:${fixture.port}/v1` },
-        models: {
-          'gpt-fixture': {
-            name: 'Fixture',
-            modelID: 'gpt-wire',
-            ...(metered ? { cost: { input: 2, output: 4, cache: { read: 1, write: 3 } } } : {}),
-            capabilities: { tools: true },
-            variants: ['medium', 'low'].map((id) => ({
-              id,
-              settings: { reasoningEffort: id, temperature: 0.5 },
-            })),
-          },
-        },
-      },
-    },
-    model: 'subq/gpt-fixture',
-  };
-
-  return {
-    config,
-    results,
-    systems,
-    params,
-    overlapStarted,
-    releaseAnswer,
-    retrySummary,
-    releaseSummary,
-    [Symbol.dispose]() {
-      fixture.stop(true);
-    },
-  };
-}
-
 it.skipIf(!isolated || Boolean(managed))(
   'recovers committed step, title, generation and compaction usage across a stock 2.5.1 server restart',
   async () => {
@@ -359,7 +161,8 @@ it.skipIf(!isolated || Boolean(managed))(
     fs.mkdirSync(cwd);
     const database = path.join(root, 'opencode.db');
     const plan = openCode2Plugins(bootstrap, false);
-    using fixture = loopbackModel([], false, true);
+    const calls: [string, object][] = [];
+    await using fixture = loopbackModel(calls, false, true);
     const env = {
       HOME: root,
       PATH: process.env.PATH,
@@ -482,10 +285,24 @@ it.skipIf(!isolated || Boolean(managed))(
       ledger.exec('DROP TRIGGER refuse_charge');
       const source = openCode2ChargeSource(database, ledger);
       const snapshot = source.recover(sessionID);
-      // A reader absent for the entire session can recover the steps, but cannot split the auxiliary balance.
+      // The second reader has seen no requests since enrollment, including the two compaction calls.
       using offlineLedger = new Database(disconnected, { create: false, readwrite: true });
       applyOutboundPragmas(offlineLedger);
       const offline = openCode2ChargeSource(database, offlineLedger);
+      {
+        using provider = new Database(database, { readonly: true });
+        const prefix = auxiliaryPrefix(sessionID);
+        const boundaries = provider.prepare<{value:string},[string,string]>(
+          'SELECT value FROM kv WHERE key>=? AND key<? ORDER BY key',
+        ).all(prefix,prefix+';').map(({value}) => JSON.parse(value));
+        expect(boundaries.map((b) => [b.kind,b.model,b.balance.input])).toEqual([
+          ['title','subq/gpt-fixture',100],
+          ['generate','subq/gpt-fixture',210],
+          ['compaction','subq/gpt-fixture',330],
+          ['compaction','subq/gpt-fixture',460],
+        ]);
+        expect(new Set(boundaries.map((b) => b.id)).size).toBe(4);
+      }
       const missed = offline.recover(sessionID);
       const sampledSteps = snapshot.filter((row) => row.kind === 'step');
       expect(sampledSteps.map((row) => row.provider)).toEqual([
@@ -496,10 +313,13 @@ it.skipIf(!isolated || Boolean(managed))(
         sampledSteps.map((row) => ({ ...row, provider: { beforeUsd: '0', afterUsd: '0.001882' } })),
       );
       const gap = missed.filter((row) => row.kind === 'unattributed');
-      expect(gap).toMatchObject([
-        { model: null, usage: { input: 500, output: 40, reasoning: 8, cacheRead: 12, cacheWrite: 8 } },
+      expect(gap.map((row) => [row.boundary?.kind, row.usage?.input])).toEqual([
+        ['title', 110], ['generate', 120], ['compaction', 130], ['compaction', 140],
       ]);
-      expect(gap[0].usage?.costUsd).toBe('0.001228');
+      expect(gap.map((row) => row.usage)).toEqual(snapshot.slice(1, 5).map((row) => row.usage));
+      expect(gap.map((row) => row.id)).toEqual(snapshot.slice(1, 5).map((row) => row.id));
+      expect(gap.every((row) => row.model === null && row.boundary?.model === 'subq/gpt-fixture')).toBe(true);
+      expect(gap.reduce((sum, row) => sum + Number(row.usage!.costUsd), 0)).toBeCloseTo(0.001228, 12);
       expect(offline.recover(sessionID)).toEqual(missed);
       expect(snapshot.slice(0, 5).map((row) => row.id)).toEqual(recorded);
       const child = source.recover(childID);
@@ -564,6 +384,138 @@ it.skipIf(!isolated || Boolean(managed))(
       expect(next.slice(0, 6)).toEqual(snapshot);
       expect(next[6].usage?.input).toBe(190);
       expect(next[6].usage?.costUsd).toBe('0.000437');
+      const overlapping = await second.client.session.create({ model, title: 'Flowers', location: { directory: cwd } });
+      source.enroll(overlapping.id);
+      const generate = (prompt: string) => second.client.session.generate({ sessionID: overlapping.id, prompt });
+      const slow = generate('delayed magnolia');
+      let fast;
+      let firstRequest: string;
+      try {
+        await Promise.race([fixture.generationStarted.promise, Bun.sleep(5000).then(() => {
+          throw new Error('Missing first generation');
+        })]);
+        using db = new Database(database, { readonly: true });
+        const key = auxiliaryPrefix(overlapping.id);
+        const starts = db.query("SELECT json_extract(value,'$.id') AS id FROM kv WHERE key>=? AND key<?").all(key,key+';') as { id: string }[];
+        expect(starts).toHaveLength(1);
+        firstRequest = starts[0].id;
+        fast = await generate('immediate jasmine');
+      } finally {
+        fixture.releaseGeneration.resolve();
+      }
+      const delayed = await slow;
+      expect(fast).toMatchObject({ text: 'jasmine', tokens: { input: 210 }, cost: 0.25 });
+      expect(delayed).toMatchObject({ text: 'magnolia', tokens: { input: 200 }, cost: 0.125 });
+      const parallel = source.advance(overlapping.id);
+      expect(parallel.map((row) => [row.kind, row.model, row.usage?.input, row.usage?.costUsd])
+        .sort((a,b) => Number(a[2])-Number(b[2]))).toEqual([
+        ['auxiliary','subq/gpt-fixture',200,'0.125'],
+        ['auxiliary','subq/gpt-fixture',210,'0.25'],
+      ]);
+      expect(parallel.find((r) => r.kind === 'auxiliary' && r.requestId === firstRequest))
+        .toMatchObject({ usage: { input: 200, costUsd: '0.125' } });
+      expect(openCode2ChargeSource(database, ledger).recover(overlapping.id)).toEqual(parallel);
+      expect(ledger.query(`SELECT sum(turn_credit) AS turns, sum(input_tokens) AS tokens, sum(cost_usd) AS cost
+        FROM turn_usage WHERE usage_key LIKE 'charge:auxiliary:%'`).get()).toEqual({ turns:0, tokens:410, cost:0.375 });
+      const reserve = openCode2Reservations(ledger);
+      const runtime = openCode2Runtime(second);
+      let titled: string | undefined;
+      const turns: string[] = [];
+      async function turn(text: string) {
+        const result = await runtime.submit({
+          model, text, sessionID: titled,
+          async reservePrompt(id, signal) {
+            if (!titled) source.enroll(id);
+            const saved = reserve(id, signal, 'msg_' + randomUUID());
+            turns.push(saved.turnId);
+            return saved.promptId;
+          },
+        });
+        titled = result.sessionID;
+        source.advance(titled);
+      }
+      try {
+        await turn('copper marigold');
+        await Promise.race([fixture.titleStarted.promise, Bun.sleep(5000).then(() => {throw new Error('Title did not start');})]);
+        await turn('next turn');
+      } finally {
+        fixture.releaseTitle.resolve();
+      }
+      for (let n=0;n<100;n++) {
+        if ((await second.client.session.get({sessionID:titled})).title === 'Marigold') break;
+        await Bun.sleep(30);
+      }
+      const lateTitle = source.advance(titled!).filter((row) => row.kind !== 'rounding');
+      expect(lateTitle).toMatchObject([{kind:'auxiliary', operation:'title', turnId:turns[0], usage:{costUsd:'0.0625'}}]);
+      expect(ledger.query('SELECT turn_id, turn_credit, supplemental FROM turn_usage WHERE usage_key=?')
+        .get('charge:' + lateTitle[0].id)).toEqual({turn_id:turns[0],turn_credit:0,supplemental:1});
+      expect(source.advance(titled!)).toEqual([]);
+      let rootID: string | undefined;
+      let worker: string | undefined;
+      async function dispatch(description: string, prompt: string) {
+        calls.push(['subagent', { agent: 'general', description, prompt, sessionID: worker }]);
+        let owner = '';
+        const result = await runtime.submit({
+          sessionID: rootID, model, title: 'Launch', text: description,
+          async reservePrompt(id, signal) {
+            if (!rootID) source.enroll(id);
+            else source.advance(id);
+            const saved = reserve(id, signal, 'msg_' + randomUUID());
+            owner = saved.turnId;
+            return saved.promptId;
+          },
+        });
+        rootID = result.sessionID;
+        source.advance(rootID);
+        return owner;
+      }
+      const initiating = await dispatch('First inspection', 'prompt amber');
+      await Promise.race([fixture.overlapStarted.promise, Bun.sleep(5000).then(() => { throw new Error('Child did not start'); })]);
+      const launch = ledger.prepare('SELECT child FROM opencode2_launches WHERE parent=?').get(rootID!) as { child: string };
+      worker = launch.child;
+      const joined = await dispatch('Steer inspection', 'check the petals');
+      expect(joined).not.toBe(initiating);
+      fixture.releaseAnswer.resolve();
+      async function waitForWake(count: number) {
+        for (let i = 0; i < 150; i++) {
+          const messages = await second.client.message.list({ sessionID: rootID, limit: 100 });
+          if (messages.data.filter((m: any) => m.metadata?.childID === worker).length === count) {
+            await second.client.experimental.session.wait({ sessionID: rootID });
+            return;
+          }
+          await Bun.sleep(40);
+        }
+        throw new Error('Missing child completion wake');
+      }
+      await waitForWake(1);
+      const recovered = openCode2ChargeSource(database, ledger);
+      const late = recovered.advance(rootID!);
+      expect(late.filter((c) => c.kind === 'step' && c.sessionID === rootID)).toMatchObject([{ turnId: initiating }]);
+      const prior = recovered.recover(worker).filter((c) => c.kind === 'step');
+      expect(prior.length).toBeGreaterThanOrEqual(2);
+      expect(new Set(prior.map((c) => c.turnId))).toEqual(new Set([initiating]));
+      expect(prior[0].periodId).toBeTruthy();
+      expect(new Set(prior.map((c) => c.periodId)).size).toBe(1);
+      const reused = await dispatch('New inspection', 'check the leaves');
+      await waitForWake(2);
+      recovered.advance(rootID!);
+      const history = recovered.recover(worker).filter((c) => c.kind === 'step');
+      expect(history.slice(0, prior.length)).toEqual(prior);
+      expect(history.slice(prior.length)).toMatchObject([{ turnId: reused }]);
+      for (const charge of history) {
+        expect(ledger.prepare('SELECT turn_id, turn_credit, input_tokens FROM turn_usage WHERE usage_key=?')
+          .all('charge:' + charge.id)).toEqual([
+          { turn_id: charge.turnId, turn_credit: 0, input_tokens: charge.usage!.input },
+        ]);
+      }
+      const childTotal = await second.client.session.get({ sessionID: worker });
+      expect(history.reduce((sum, charge) => sum + charge.usage!.input, 0)).toBe(childTotal.tokens.input);
+      expect(history.reduce((sum, charge) => sum + Number(charge.usage!.costUsd), 0)).toBeCloseTo(childTotal.cost, 12);
+      expect(history.at(-1)!.periodId).not.toBe(prior[0].periodId);
+      expect(recovered.advance(rootID!)).toEqual([]);
+      const rootSteps = recovered.recover(rootID!).filter((c) => c.kind === 'step');
+      expect(new Set(rootSteps.map((c) => c.turnId))).toEqual(new Set([initiating, joined, reused]));
+      expect(rootSteps.at(-1)).toMatchObject({ turnId: reused });
     } finally {
       await second.close();
     }
@@ -624,7 +576,7 @@ for (const nested of [false, true]) {
             ['catalog_inspect', {}],
           ];
       try {
-        using fixture = loopbackModel(calls, nested);
+        await using fixture = loopbackModel(calls, nested);
         const { results, systems, params, overlapStarted, releaseAnswer } = fixture;
         const config = { ...fixture.config, plugins: plan.plugins };
         const project = path.join(root, 'fixture.json');
@@ -1034,12 +986,21 @@ it.skipIf(!isolated || !managed)(
       ['library_inspect', {}],
       ['library_ungranted', {}],
     ];
-    using fixture = loopbackModel(calls, false, true);
+    await using fixture = loopbackModel(calls, false, true);
+    const models = fixture.config.providers.subq.models;
+    Object.assign(models, { 'gpt-child': { ...models['gpt-fixture'], name: 'Child', modelID: 'child-wire' } });
+    allowWritesTo(layout.state);
+    const filePath = path.join(layout.state, 'probe-outbound.db');
+    const { inbound, outbound: writer } = initTestSessionDbAt(filePath);
+    applyOutboundPragmas(writer);
+    _setConfigForTest({ provider: 'opencode2', model: 'subq/gpt-fixture', effort: 'medium' });
+    using _cleanup = {
+      [Symbol.dispose]() {
+        closeSessionDb();
+        _resetConfig();
+      },
+    };
     for (const inject of [false, true]) {
-      const filePath = path.join(root, 'outbound.db');
-      using writer = new Database(filePath);
-      applyOutboundPragmas(writer);
-      const reservePrompt = openCode2Reservations(writer);
       using observer = new Database(filePath, { readonly: true });
       const owners = new Map<string, string>();
       const beforePrompt = new Map<string, number>();
@@ -1109,9 +1070,8 @@ it.skipIf(!isolated || !managed)(
         env: source,
         model: 'subq/gpt-fixture',
         effort: 'medium',
-        openCode2: {
-          lifetime: lifetime.signal,
-          lease: async (launch, directory, signal) => {
+        openCode2: openCode2RunnerBindings(
+          async (launch, directory, signal) => {
             expect(launch.plugins.plugins).toEqual(plugins.plugins);
             expect(launch.env.OPENCODE_CONFIG).toBeUndefined();
             expect(directory).toBe(cwd);
@@ -1152,9 +1112,8 @@ it.skipIf(!isolated || !managed)(
               },
             };
           },
-          reservePrompt,
-          charges: () => openCode2ChargeSource(path.join(env.XDG_DATA_HOME, 'opencode', 'opencode.db'), writer),
-        },
+          lifetime.signal,
+        ),
       };
       const provider = createProvider('opencode2', options);
       expect(() => provider.query({ cwd, prompt: 'missing memory' })).toThrow('memory session hook');
@@ -1291,6 +1250,27 @@ it.skipIf(!isolated || !managed)(
           expect(events[0]).toEqual({ type: 'init', continuation });
           expect(events.at(-1)).toMatchObject({ type: 'result', text: 'finished' });
           expect(fixture.systems.at(-1)).toContain('Use the orchid fixture after restart.');
+          const billed = () => observer.prepare<{ tokens: number; turns: number }, []>(
+            'SELECT sum(input_tokens) AS tokens, sum(turn_credit) AS turns FROM turn_usage',
+          ).get()!;
+          const beforeLate = billed();
+          const promptCount = beforePrompt.size;
+          const activeLease = lease;
+          const enrolled = observer.prepare<{ count: number }, []>('SELECT count(*) AS count FROM opencode2_usage_checkpoint').get()!;
+          const sessionBefore = await lease!.client.session.get({ sessionID: continuation });
+          await lease!.client.session.generate({ sessionID: continuation, prompt: 'late note' });
+          const sessionAfter = await lease!.client.session.get({ sessionID: continuation });
+          const extra = sessionAfter.tokens.input - sessionBefore.tokens.input;
+          expect(extra).toBeGreaterThan(0);
+          const deadline = Date.now() + 2000 * (enrolled.count + 2);
+          while (Date.now() < deadline && billed().tokens === beforeLate.tokens) await Bun.sleep(50);
+          expect(billed()).toEqual({ tokens: beforeLate.tokens + extra, turns: beforeLate.turns });
+          expect(observer.prepare(`SELECT t.input_tokens,t.turn_credit,t.turn_id,t.model
+            FROM opencode2_usage_journal j JOIN turn_usage t ON t.usage_key='charge:' || j.charge_id
+            WHERE j.session_id=? AND json_extract(j.receipt,'$.boundary.kind')='generate'`).all(continuation!))
+            .toEqual([{ input_tokens: extra, turn_credit: 0, turn_id: null, model: null }]);
+          expect(beforePrompt.size).toBe(promptCount);
+          expect(lease).toBe(activeLease);
           calls.push(['shell', { command: 'echo $$ > idle.pid; exec sleep 120', background: true }]);
           const idle = provider.query({
             cwd,
@@ -1312,6 +1292,80 @@ it.skipIf(!isolated || !managed)(
           for (let i = 0; i < 100 && fs.existsSync('/proc/' + pid); i++) await Bun.sleep(20);
           expect(fs.existsSync('/proc/' + pid)).toBe(false);
           calls.pop();
+          const stop = new AbortController();
+          const messages: string[] = [];
+          provider.onExchangeComplete = (exchange) => {
+            messages.push(exchange.result);
+            stop.abort();
+          };
+          inbound.exec(`INSERT INTO destinations (name,display_name,type,channel_type,platform_id,agent_group_id)
+            VALUES ('orchid-room','Orchid','channel','slack','room-orchid',NULL)`);
+          inbound.prepare(`INSERT INTO messages_in (id,kind,timestamp,status,trigger,channel_type,platform_id,content)
+            VALUES ('orchid-inbound','chat',?,'pending',1,'slack','room-orchid',?)`).run(
+            new Date().toISOString(),
+            JSON.stringify({ sender: 'Fixture', text: 'check the orchid mailbox' }),
+          );
+          const priorPrompts = beforePrompt.size;
+          await runPollLoop({
+            provider,
+            providerName: 'opencode2',
+            cwd,
+            worktreeBaseline: null,
+            systemContext: { instructions: 'Use the orchid fixture from the poll loop.' },
+            signal: AbortSignal.any([stop.signal, AbortSignal.timeout(12000)]),
+          });
+          expect(messages).toEqual(['<message to="here">orchid received</message>']);
+          expect(observer.prepare(`SELECT platform_id, json_extract(content,'$.text') AS text FROM messages_out
+            WHERE kind='chat' AND in_reply_to='orchid-inbound'`).all()).toEqual([
+            { platform_id: 'room-orchid', text: 'orchid received' },
+          ]);
+          expect(beforePrompt.size).toBe(priorPrompts + 1);
+          const prompt = [...beforePrompt.keys()].at(-1)!;
+          const owner = owners.get(prompt);
+          expect(owner).toBeTruthy();
+          expect(observer.prepare("SELECT status FROM processing_ack WHERE message_id='orchid-inbound'").get())
+            .toEqual({ status: 'completed' });
+          expect(getContinuation('opencode2')).toBeTruthy();
+          expect(observer.prepare('SELECT session_id FROM opencode2_prompt_reservations WHERE prompt_id=?').get(prompt))
+            .toEqual({ session_id: getContinuation('opencode2') });
+          expect(observer.prepare(`SELECT sum(turn_credit) AS turns, count(*) AS rows,
+            sum(input_tokens) AS tokens FROM turn_usage WHERE turn_id=?`).get(owner!))
+            .toEqual({ turns: 1, rows: 2, tokens: expect.any(Number) });
+          expect(fixture.systems.at(-1)).toContain('Use the orchid fixture from the poll loop.');
+          expect(fixture.systems.at(-1)).toContain('## Workgroup Memory');
+          expect(fixture.params.at(-1)).toEqual([false, 'gpt-wire', undefined, 'high']);
+          const sameModel = process.env.OC2_PROBE_SAME_MODEL === '1';
+          calls.unshift(['subagent', {
+            agent: 'general', description: 'Delegate an inspection', prompt: 'prompt amber', model: sameModel ? 'subq/gpt-fixture#low' : 'subq/gpt-child#low',
+          }]);
+          const parent = provider.query({
+            cwd,
+            prompt: 'Delegate an inspection',
+            systemContext: { instructions: 'Use the orchid fixture from the poll loop.' },
+          });
+          parent.end();
+          const parentEvents = [];
+          for await (const event of parent.events) parentEvents.push(event);
+          const initiating = owners.get(parent.initialPromptId!);
+          expect(initiating).toBeTruthy();
+          expect(parentEvents.at(-1)).toMatchObject({ type: 'result', turnId: initiating });
+          const launches = observer.prepare<{ child: string }, [string]>(
+            'SELECT child FROM opencode2_launches WHERE turn_id=?',
+          ).all(initiating!);
+          expect(launches).toHaveLength(1);
+          const child = launches[0].child;
+          expect(recordedSteps(child)).toBe(0);
+          fixture.releaseAnswer.resolve();
+          const wake = observer.prepare<{ turn_id: string }, []>(`
+            SELECT p.turn_id FROM opencode2_notifications n JOIN opencode2_launches l USING(step,ordinal)
+            JOIN opencode2_periods p ON p.session=l.parent AND p.opening=n.notification`);
+          const until = Date.now() + 20000;
+          while (Date.now() < until && (!recordedSteps(child) || !wake.get())) await Bun.sleep(50);
+          expect(wake.all()).toEqual([{turn_id: initiating}]);
+          expect(recordedSteps(child)).toBe(1);
+          expect(fixture.params).toContainEqual([false, sameModel ? 'gpt-wire' : 'child-wire', undefined, 'low']);
+          expect(observer.prepare('SELECT turn_id FROM opencode2_periods WHERE session=?').all(child))
+            .toEqual([{ turn_id: initiating }]);
         }
       } finally {
         lifetime.abort();

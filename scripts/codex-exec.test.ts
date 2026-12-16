@@ -251,6 +251,44 @@ function loggedArgv(ctx: ReturnType<typeof setup>) {
 }
 
 describe('codex-exec.sh', () => {
+  it('keeps a dedicated workgroup login out of host account selection and rotation', () => {
+    const scoped = '.codex-containers-workgroup-example-retail';
+    const ctx = setup(['.codex', scoped]);
+    fs.writeFileSync(path.join(ctx.home, scoped, 'ring.json'), '{}');
+    const r = run(ctx, ['review this'], { limited: ['.codex'] });
+    expect(r.calls.map((call) => call.home)).toEqual(['.codex']);
+    expect(r.stderr).not.toContain(scoped);
+  });
+
+  it.each([false, true])('refuses explicit workgroup homes and aliases through managed entry points (shim %s)', (viaShim) => {
+    const scoped = '.codex-containers-workgroup-example-retail';
+    const ctx = setup(['.codex', '.codex-auth-alias', '.codex-future-auth-alias', scoped]);
+    fs.symlinkSync(scoped, path.join(ctx.home, '.codex-alias'));
+    const aliasAuth = path.join(ctx.home, '.codex-auth-alias', 'auth.json');
+    fs.unlinkSync(aliasAuth);
+    fs.symlinkSync(path.join(ctx.home, scoped, 'auth.json'), aliasAuth);
+    const futureAuth = path.join(ctx.home, '.codex-future-auth-alias', 'auth.json');
+    fs.unlinkSync(futureAuth);
+    fs.symlinkSync(path.join(ctx.home, scoped, 'credential', 'auth.json'), futureAuth);
+    for (const codexHome of [scoped, '.codex-alias', '.codex-auth-alias', '.codex-future-auth-alias']) {
+      const r = run(ctx, viaShim ? ['app-server'] : ['review this'], { viaShim, codexHome });
+      expect(r.status).toBe(2);
+      expect(r.calls).toEqual([]);
+      expect(r.appServers).toEqual([]);
+      expect(r.stderr).toContain('reserved for its containers');
+    }
+  });
+
+  it('refuses managed host commands under a reserved workgroup login home', () => {
+    const scoped = '.codex-containers-workgroup-example-retail';
+    const ctx = setup(['.codex', scoped]);
+    const scratch = `${scoped}/.relogin-test`;
+    fs.mkdirSync(path.join(ctx.home, scratch));
+    const r = run(ctx, ['exec', 'review this'], { viaShim: true, codexHome: scratch });
+    expect(r.status).toBe(2);
+    expect(r.calls).toEqual([]);
+  });
+
   it('runs once on the current account when it is not limited', () => {
     const ctx = setup(['.codex', '.codex-secondary']);
     const r = run(ctx, ['-m', 'some-model', 'review this']);
@@ -267,17 +305,35 @@ describe('codex-exec.sh', () => {
     expect(r.calls.map((c) => c.home)).toEqual(['.codex', '.codex-secondary']);
     expect(r.calls[1].argv).toBe('exec -m some-model review this');
     expect(r.stdout).toBe(`verdict from ${path.join(ctx.home, '.codex-secondary')}\n`);
-    expect(r.stderr).toContain(`rerunning once with CODEX_HOME=${path.join(ctx.home, '.codex-secondary')}`);
+    expect(r.stderr).toContain(`rerunning with CODEX_HOME=${path.join(ctx.home, '.codex-secondary')}`);
     expect(r.stderr).toContain(`codex-exec: account=${path.join(ctx.home, '.codex-secondary')} exit=0`);
   });
 
-  it('exits 13 after the second account is limited too, without a third attempt', () => {
+  it('exits 13 after every distinct candidate is limited', () => {
     const ctx = setup(['.codex', '.codex-fallback-1', '.codex-secondary']);
     const r = run(ctx, ['review this'], { limited: ['.codex', '.codex-fallback-1', '.codex-secondary'] });
     expect(r.status).toBe(13);
-    expect(r.calls.map((c) => c.home)).toEqual(['.codex', '.codex-fallback-1']);
+    expect(r.calls.map((c) => c.home)).toEqual(['.codex', '.codex-fallback-1', '.codex-secondary']);
     expect(r.stdout).toBe('');
-    expect(r.stderr).toContain('are both at their Codex usage limit');
+    expect(r.stderr).toContain('no eligible fallback account is available');
+  });
+
+  it('tries the third slot and skips the spent slots on the next peer call', () => {
+    const ctx = setup(['.codex', '.codex-fallback-1', '.codex-fallback-2']);
+    const r = run(ctx, ['review this'], { limited: ['.codex', '.codex-fallback-1'] });
+    expect(r.status).toBe(0);
+    expect(r.calls.map((call) => call.home)).toEqual(['.codex', '.codex-fallback-1', '.codex-fallback-2']);
+    fs.rmSync(ctx.log);
+    const next = run(ctx, ['review this'], { limited: ['.codex', '.codex-fallback-1'] });
+    expect(next.calls.map((call) => call.home)).toEqual(['.codex-fallback-2']);
+  });
+
+  it('does not replay on a third slot when the second attempt took an action', () => {
+    const ctx = setup(['.codex', '.codex-fallback-1', '.codex-fallback-2']);
+    const r = run(ctx, ['review this'], { limited: ['.codex', '.codex-fallback-1'], acted: ['.codex-fallback-1'] });
+    expect(r.status).toBe(13);
+    expect(r.calls.map((call) => call.home)).toEqual(['.codex', '.codex-fallback-1']);
+    expect(r.stderr).toContain('mid-run after 1 action(s)');
   });
 
   it("takes a container's staged fallbacks in order before ~/.codex-secondary, and skips the current home", () => {
@@ -299,7 +355,7 @@ describe('codex-exec.sh', () => {
     const r = run(ctx, ['review this'], { limited: ['.codex'] });
     expect(r.status).toBe(13);
     expect(r.calls.map((c) => c.home)).toEqual(['.codex']);
-    expect(r.stderr).toContain('no fallback account has an auth.json');
+    expect(r.stderr).toContain('no eligible fallback account is available');
   });
 
   describe('model', () => {

@@ -730,5 +730,56 @@ LEFTOVER=$(ls -A "$ALERT_TMPDIR" 2>/dev/null | wc -l)
   || bad "the both-faults run leaked $LEFTOVER file(s) into TMPDIR" "$(ls -la "$ALERT_TMPDIR")"
 rm -rf "$NOJQ_DIR" "$ALERT_TMPDIR"
 
+# ── heavy-line stall vital ─────────────────────────────────────────────────
+# The stub stands in for `heavy-run stalls`: one tab-separated line per stalled
+# run, with a warning on stderr that must stay out of the alert.
+cat >"$ROOT/scripts/heavy-run" <<'EOS'
+#!/bin/bash
+[ "$1" = stalls ] || exit 2
+echo "ExperimentalWarning: stderr noise" >&2
+[ -z "${STUB_HEAVY_FAIL:-}" ] || { echo "line lock stayed busy" >&2; exit 1; }
+printf '%s\n' "${STUB_HEAVY_STALLS:-}"
+EOS
+chmod +x "$ROOT/scripts/heavy-run"
+HEAVY_STALL=$'p123-abc-mj1\theavy-run line: head has waited 12m 0s at the head for 6144 MiB'
+heavy_alert() { ls -t "$OUTBOX"/*health-sentinel*.md 2>/dev/null | head -1; }
+rm -f "$ROOT/data/health-sentinel-state.json"
+rm -f "$OUTBOX"/*health-sentinel*.md 2>/dev/null || true
+run_sentinel STUB_HEAVY_STALLS="$HEAVY_STALL"
+ALERT=$(heavy_alert)
+if [ -n "$ALERT" ] && grep -q "heavy-run line: head has waited 12m 0s" "$ALERT" && ! grep -q ExperimentalWarning "$ALERT"; then
+  ok "a stalled heavy-run line reached the outbox, without the line's stderr"
+else
+  bad "the heavy-line stall did not reach the outbox cleanly" "out=$OUT alert=${ALERT:-<none>}"
+fi
+[ -n "$(last_alert heavy-line-stall-p123-abc-mj1)" ] && ok "the stall's alert is stamped under its run's id" \
+  || bad "the stall's alert was not stamped under heavy-line-stall-p123-abc-mj1" "$OUT"
+rm -f "$OUTBOX"/*health-sentinel*.md 2>/dev/null || true
+run_sentinel STUB_HEAVY_STALLS="$HEAVY_STALL"
+case "$OUT" in
+  *"within alert cooldown"*) ok "the same stall does not alert twice" ;;
+  *) bad "the same stall alerted again" "$OUT" ;;
+esac
+python3 - "$ROOT/data/health-sentinel-state.json" <<'EOF'
+import json, sys
+with open(sys.argv[1]) as f: s = json.load(f)
+s["last_alert"]["heavy-line-stall-p123-abc-mj1"] = 1
+with open(sys.argv[1], "w") as f: json.dump(s, f)
+EOF
+run_sentinel STUB_HEAVY_STALLS="$HEAVY_STALL"
+case "$OUT" in
+  *"within alert cooldown"*) ok "a stall episode does not alert again once the cooldown has passed" ;;
+  *) bad "a stall episode alerted again after the cooldown" "$OUT" ;;
+esac
+rm -f "$ROOT/data/health-sentinel-state.json"
+run_sentinel STUB_HEAVY_FAIL=1
+ALERT=$(heavy_alert)
+if [ -n "$ALERT" ] && grep -q "heavy-run stalls exited 1 .*line lock stayed busy" "$ALERT"; then
+  ok "a line the sentinel cannot read is reported, not read as no stall"
+else
+  bad "an unreadable heavy-run line went unreported" "out=$OUT alert=${ALERT:-<none>}"
+fi
+rm -f "$ROOT/scripts/heavy-run"
+
 [ "$FAILED" -eq 0 ] && echo "health-sentinel-selfcheck: all checks passed" || echo "health-sentinel-selfcheck: FAILURES"
 exit "$FAILED"

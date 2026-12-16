@@ -24,7 +24,7 @@ import { describe, it, expect, beforeEach, afterEach } from 'bun:test';
 import { getInboundDb } from './mailbox/sqlite/connection.js';
 import { closeSessionDb, initTestSessionDb } from './modules/mailbox/testing.js';
 import { getUndeliveredMessages } from './db/messages-out.js';
-import { getStickyModel } from './modules/mailbox/session-state.js';
+import { getStickyEffort, getStickyModel } from './modules/mailbox/session-state.js';
 import type { AgentProvider, AgentQuery, QueryInput } from './providers/types.js';
 import { runPollLoop } from './poll-loop.js';
 
@@ -84,13 +84,13 @@ class PinnedTierExhaustedProvider implements AgentProvider {
   }
 }
 
-function insertPinnedMessage(): void {
+function insertPinnedMessage(extraIntent: object = {}): void {
   getInboundDb()
     .prepare(
       `INSERT INTO messages_in (id, kind, timestamp, status, platform_id, channel_type, thread_id, content)
        VALUES ('m1', 'chat', datetime('now'), 'pending', 'chan-1', 'discord', 'thread-1', ?)`,
     )
-    .run(JSON.stringify({ sender: 'Operator', text: 'go', flagIntent: { stickyModel: PIN } }));
+    .run(JSON.stringify({ sender: 'Operator', text: 'go', flagIntent: { stickyModel: PIN, ...extraIntent } }));
 }
 
 function outRows(): Array<{ kind: string; content: string }> {
@@ -171,5 +171,19 @@ describe('a spent model tier does not spend the provider', () => {
     // nothing else in the transcript would say so.
     expect(quotaNotices()[0]).toContain(`${PIN} is out of quota`);
     expect(quotaNotices()[0]).toContain('re-pin with');
+  });
+
+  it('clears the effort that came with the retired pin, so the default model does not inherit it', async () => {
+    insertPinnedMessage({ stickyEffort: 'xhigh' });
+    const provider = new PinnedTierExhaustedProvider();
+    const controller = new AbortController();
+    const loop = startLoop(provider, controller.signal);
+
+    await waitFor(() => quotaNotices().length > 0, 8000);
+    controller.abort();
+    await loop.catch(() => {});
+
+    expect(getStickyModel()).toBeUndefined();
+    expect(getStickyEffort()).toBeUndefined();
   });
 });

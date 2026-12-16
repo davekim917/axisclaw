@@ -199,13 +199,22 @@ async function runSync(trigger: string): Promise<void> {
         `removedFiles=${ocSubagentsResult.removedFiles} skipped=${ocSubagentsResult.skipped.length} ` +
         `targets=${ocSubagentsResult.targets.join(',')}`,
     );
-    const localPluginCacheResult = syncCodexLocalMarketplacePluginCache();
+    const localPluginCacheResult = await syncCodexLocalMarketplacePluginCache();
     log(
       `local-plugin-cache: ${localPluginCacheResult.target} — marketplaces=${localPluginCacheResult.marketplaces} ` +
         `installed=${localPluginCacheResult.installed.length} updated=${localPluginCacheResult.updated.length} ` +
-        `removed=${localPluginCacheResult.removed.length} skipped=${localPluginCacheResult.skipped.length} ` +
+        `unchanged=${localPluginCacheResult.unchanged.length} removed=${localPluginCacheResult.removed.length} ` +
+        `linked=${localPluginCacheResult.linked.length} restored=${localPluginCacheResult.restored.length} ` +
+        `leftovers=${localPluginCacheResult.leftovers.length} inFlight=${localPluginCacheResult.inFlight.length} ` +
+        `skipped=${localPluginCacheResult.skipped.length} ` +
         `errors=${localPluginCacheResult.errors.length}`,
     );
+    if (localPluginCacheResult.leftovers.length > 0) {
+      log(`local-plugin-cache: removed abandoned install staging: ${localPluginCacheResult.leftovers.join(',')}`);
+    }
+    if (localPluginCacheResult.errors.length > 0) {
+      logError(`local-plugin-cache: ${localPluginCacheResult.errors.join(',')}`);
+    }
     fs.writeFileSync(HEARTBEAT_FILE, `${new Date().toISOString()} ${trigger}\n`);
     success = true;
   } catch (err) {

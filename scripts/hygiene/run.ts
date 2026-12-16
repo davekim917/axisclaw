@@ -9,6 +9,7 @@ import ts from 'typescript';
 
 import { vendoredEngineFiles } from '../../src/design-artifact-loop-vendor.js';
 import { CODEX_FAMILY_DEFAULTS, FAMILY_DEFAULTS } from '../../src/flag-parser.js';
+import { LINT_ROOTS } from '../check-build-clean.js';
 import { findAtImports, MISSING_PATH_CODES } from '../instruction-surface.js';
 import { scanComments } from './comments.js';
 
@@ -502,6 +503,30 @@ function printGrowth(growth: CommentGrowth): void {
 }
 
 /** Every finding the tree owns: exempt files are still analysed, so knip and jscpd see their references. */
+/** Test files under every root eslint lints, as sorted root-relative POSIX paths. */
+function lintedTestFiles(root: string): string[] {
+  const files: string[] = [];
+  for (const dir of LINT_ROOTS.map((lintRoot) => lintRoot.replace(/\/$/, ''))) {
+    if (!fs.existsSync(path.join(root, dir))) continue;
+    for (const entry of fs.readdirSync(path.join(root, dir), { recursive: true, encoding: 'utf8' })) {
+      const file = path.posix.join(dir, entry.split(path.sep).join('/'));
+      if (TEST_FILE.test(file) && !/(?:^|\/)node_modules\//.test(file)) files.push(file);
+    }
+  }
+  return files.sort();
+}
+
+/**
+ * The catch-all override check over linted test files, which the other comment checks leave alone: eslint holds tests
+ * to the catch rules too, and a directive there can silence both of them.
+ */
+function testOverrideFindings(root: string, exempt: Exempt): Finding[] {
+  return commentFindings(
+    root,
+    lintedTestFiles(root).filter((file) => !isExempt(exempt, file)),
+  ).filter((finding) => finding.kind === 'catch-all-override');
+}
+
 export function hygieneFindings(root: string, exempt: Exempt): Finding[] {
   const files = sourceFiles(root);
   const knip = KNIP_WORKSPACES.flatMap((workspace) => knipFindings(root, workspace)).filter(
@@ -514,6 +539,7 @@ export function hygieneFindings(root: string, exempt: Exempt): Finding[] {
       root,
       files.filter((file) => !isExempt(exempt, file)),
     ),
+    ...testOverrideFindings(root, exempt),
     ...modelNameFindings(root, exempt),
     ...atImportFindings(root, exempt),
     ...instructionSizeFindings(root),

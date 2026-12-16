@@ -39,6 +39,19 @@ export type Ticket = {
   entered?: number;
   /** Set on a pass's copy, never stored: the launcher is gone and the run lives on. */
   launcherGone?: boolean;
+  /** How many runs the line admitted past this one while it waited. */
+  passedBy?: number;
+  /** Since when this run, at the head of the line, has waited on memory that no admitted run holds. */
+  stalledSince?: number;
+  /** Recorded once, when that wait passed the line's stall bound. */
+  stall?: Stall;
+};
+
+export type Stall = {
+  at: number;
+  where: 'host' | 'user slice';
+  roomMiB: number;
+  holders: { pid: number; name: string; rssMiB: number; cwd: string }[];
 };
 
 export type Reading = {
@@ -63,6 +76,10 @@ type Limits = {
   readingMaxAgeMs: number;
   tasksMax: number;
   cpuWeight: number;
+  /** How many runs may be admitted past a waiting run before the line holds for it while anything runs. */
+  backfillPasses: number;
+  /** How long the head may wait on memory no admitted run holds before the line records a stall for the operator. */
+  stallNoticeMs: number;
 };
 
 const CLASS_RANK: Record<HeavyClass, number> = { production: 0, worker: 1 };
@@ -75,9 +92,10 @@ const SCOPE_DRAIN_MS = 5_000;
 const REAP_WAIT_MS = 1_000;
 
 export function limitsFor(nproc: number, memTotalMiB: number): Limits {
+  const workerCpuCap = Math.max(1, Math.floor(nproc * 0.5));
   return {
     totalCpuCap: Math.max(1, Math.floor(nproc * 0.75)),
-    workerCpuCap: Math.max(1, Math.floor(nproc * 0.5)),
+    workerCpuCap,
     pressureLimit: { production: 60, worker: 30 },
     memFloorMiB: Math.max(4096, Math.round(memTotalMiB * 0.1)),
     memoryPressure: 10,
@@ -86,6 +104,9 @@ export function limitsFor(nproc: number, memTotalMiB: number): Limits {
     readingMaxAgeMs: 15_000,
     tasksMax: 2048,
     cpuWeight: 10,
+    // Every run declares at least one CPU, so this is one full line of worker runs.
+    backfillPasses: workerCpuCap,
+    stallNoticeMs: 10 * 60_000,
   };
 }
 
@@ -104,7 +125,7 @@ export function refusal(cls: HeavyClass, cpu: number, memMiB: number, reading: R
   return null;
 }
 
-type Decision = { admit: string[]; reasons: Map<string, string> };
+type Decision = { admit: string[]; reasons: Map<string, string>; passed: Map<string, number> };
 
 function orderWaiting(tickets: Ticket[]): Ticket[] {
   return tickets
@@ -113,34 +134,46 @@ function orderWaiting(tickets: Ticket[]): Ticket[] {
 }
 
 /**
- * Admits waiting runs strictly in order (production before worker, then arrival); the first that does not fit
- * holds everyone behind it, so a large run is never passed indefinitely.
+ * Admits waiting runs in order (production before worker, then arrival). A run that does not fit lets later runs that
+ * do fit go past it, until backfillPasses runs have; from then on it holds everyone behind it while anything runs, so
+ * the room that running runs free comes to it first. On an empty line holding would free nothing, so one run that fits
+ * may still go past it at a time.
  */
 export function decide(tickets: Ticket[], reading: Reading | null, now: number, limits: Limits): Decision {
   const running = tickets.filter((t) => t.admittedAt !== null);
   const waiting = orderWaiting(tickets);
   const reasons = new Map<string, string>();
   const admit: string[] = [];
+  const passed = new Map<string, number>();
   if (!reading || now - reading.at > limits.readingMaxAgeMs) {
     for (const t of waiting) reasons.set(t.id, 'no fresh host reading');
-    return { admit, reasons };
+    return { admit, reasons, passed };
   }
-  let blockedBy: Ticket | null = null;
+  const passedBy = (t: Ticket) => (t.passedBy ?? 0) + (passed.get(t.id) ?? 0);
+  const skipped: Ticket[] = [];
+  let heldFor: Ticket | null = null;
   for (const t of waiting) {
-    if (blockedBy) {
-      reasons.set(t.id, `behind ${blockedBy.label} (${blockedBy.cls})`);
-      continue;
+    if (!heldFor) {
+      const why = misfit(t, running, reading, now, limits);
+      if (why !== null) {
+        reasons.set(t.id, why);
+        skipped.push(t);
+        continue;
+      }
+      if (running.length > 0) heldFor = skipped.find((s) => passedBy(s) >= limits.backfillPasses) ?? null;
+      if (!heldFor) {
+        admit.push(t.id);
+        running.push({ ...t, admittedAt: now });
+        for (const s of skipped) passed.set(s.id, (passed.get(s.id) ?? 0) + 1);
+        continue;
+      }
     }
-    const why = misfit(t, running, reading, now, limits);
-    if (why === null) {
-      admit.push(t.id);
-      running.push({ ...t, admittedAt: now });
-    } else {
-      reasons.set(t.id, why);
-      blockedBy = t;
-    }
+    reasons.set(
+      t.id,
+      `behind ${heldFor.label} (${heldFor.cls}), which ${passedBy(heldFor)} runs have passed, so the line holds for it`,
+    );
   }
-  return { admit, reasons };
+  return { admit, reasons, passed };
 }
 
 function sum(ts: Ticket[], f: (t: Ticket) => number): number {
@@ -294,6 +327,37 @@ function runFlock(fd: number, args: string[]): Promise<number> {
   });
 }
 
+function readTickets(lineDir: string): Ticket[] {
+  const dir = path.join(lineDir, 'tickets');
+  const out: Ticket[] = [];
+  for (const f of fs.readdirSync(dir)) {
+    if (!f.endsWith('.json')) continue;
+    try {
+      const t = JSON.parse(fs.readFileSync(path.join(dir, f), 'utf8')) as Ticket;
+      if (t.v === 1) out.push(t);
+    } catch {
+      // A file another writer is renaming into place is read again on the next pass.
+    }
+  }
+  return out;
+}
+
+/**
+ * Where a waiting run's stall episode goes next: 'start' its clock, 'record' it once it has lasted the bound, 'clear'
+ * it once the run no longer waits on memory outside the line, so a later shortfall is a new episode.
+ */
+export function stallStep(
+  t: Pick<Ticket, 'stalledSince' | 'stall'>,
+  short: boolean,
+  now: number,
+  noticeMs: number,
+): 'none' | 'start' | 'record' | 'clear' {
+  if (!short) return t.stalledSince === undefined && t.stall === undefined ? 'none' : 'clear';
+  if (t.stalledSince === undefined) return 'start';
+  if (t.stall || now - t.stalledSince < noticeMs) return 'none';
+  return 'record';
+}
+
 class LineStore {
   readonly dir: string;
 
@@ -322,18 +386,7 @@ class LineStore {
   }
 
   tickets(): Ticket[] {
-    const dir = path.join(this.dir, 'tickets');
-    const out: Ticket[] = [];
-    for (const f of fs.readdirSync(dir)) {
-      if (!f.endsWith('.json')) continue;
-      try {
-        const t = JSON.parse(fs.readFileSync(path.join(dir, f), 'utf8')) as Ticket;
-        if (t.v === 1) out.push(t);
-      } catch {
-        // A file another writer is renaming into place is read again on the next pass.
-      }
-    }
-    return out;
+    return readTickets(this.dir);
   }
 
   ticket(id: string): Ticket | null {
@@ -502,13 +555,17 @@ class LineStore {
       'memoryPressure',
       'tasksMax',
       'cpuWeight',
+      'backfillPasses',
+      'stallNoticeMinutes',
     ];
     const unknown = Object.keys(raw).filter((k) => !known.includes(k));
     if (unknown.length > 0) throw new Error(`${file}: unknown key ${unknown.join(', ')}`);
+    const workerCpuCap = num('workerCpuCap', 1, reading.nproc) ?? base.workerCpuCap;
+    const stallNoticeMinutes = num('stallNoticeMinutes', 0, 1440);
     return {
       ...base,
       totalCpuCap: num('totalCpuCap', 1, reading.nproc) ?? base.totalCpuCap,
-      workerCpuCap: num('workerCpuCap', 1, reading.nproc) ?? base.workerCpuCap,
+      workerCpuCap,
       pressureLimit: {
         worker: num('workerPressure', 1, 100) ?? base.pressureLimit.worker,
         production: num('productionPressure', 1, 100) ?? base.pressureLimit.production,
@@ -517,6 +574,8 @@ class LineStore {
       memoryPressure: num('memoryPressure', 1, 100) ?? base.memoryPressure,
       tasksMax: num('tasksMax', 64, 9_999_999, true) ?? base.tasksMax,
       cpuWeight: num('cpuWeight', 1, 10_000, true) ?? base.cpuWeight,
+      backfillPasses: num('backfillPasses', 0, 1000, true) ?? workerCpuCap,
+      stallNoticeMs: stallNoticeMinutes === undefined ? base.stallNoticeMs : stallNoticeMinutes * 60_000,
     };
   }
 
@@ -537,22 +596,64 @@ class LineStore {
       }
     }
     const decision = decide(own, reading, now, limits);
+    const head = orderWaiting(own).find((t) => !decision.admit.includes(t.id));
+    const runningBefore = own.filter((t) => t.admittedAt !== null);
     for (const t of own) {
-      if (decision.admit.includes(t.id)) {
-        t.admittedAt = now;
-        delete t.reason;
-        this.write(t);
-        this.journal('admitted', t, { waitedMs: now - t.joinedAt });
-      } else {
-        const reason = decision.reasons.get(t.id);
-        if (reason !== undefined && reason !== t.reason) {
-          t.reason = reason;
-          this.write(t);
-        }
+      if (decision.admit.includes(t.id)) continue;
+      let changed = false;
+      const reason = decision.reasons.get(t.id);
+      if (reason !== undefined && reason !== t.reason) {
+        t.reason = reason;
+        changed = true;
       }
+      const passed = decision.passed.get(t.id);
+      if (passed) {
+        t.passedBy = (t.passedBy ?? 0) + passed;
+        changed = true;
+      }
+      if (t.admittedAt === null && !t.refused)
+        changed = this.trackStall(t, t === head, runningBefore, reading, now, limits) || changed;
+      if (changed) this.write(t);
+    }
+    // Admissions are written after the passes they charge, so a pass cut short never admits a run uncharged.
+    for (const t of own) {
+      if (!decision.admit.includes(t.id)) continue;
+      t.admittedAt = now;
+      delete t.reason;
+      delete t.stalledSince;
+      this.write(t);
+      this.journal('admitted', t, { waitedMs: now - t.joinedAt });
     }
     for (const t of own) if (t.holder.kind === 'process' && !alive(t.holder)) t.launcherGone = true;
     return { tickets: own, reading, decision };
+  }
+
+  /**
+   * Keeps a waiting run's stall clock: running while it is the head and would not fit even if every admitted run gave
+   * back what it holds. Once that has lasted the stall bound, records the stall once per episode, naming what holds
+   * the memory. True when the ticket changed.
+   */
+  private trackStall(
+    t: Ticket,
+    isHead: boolean,
+    running: Ticket[],
+    reading: Reading | null,
+    now: number,
+    limits: Limits,
+  ): boolean {
+    if (!reading) return false;
+    const short = isHead ? outsideShortfall(t, running, reading, limits, heldByRun) : null;
+    const step = stallStep(t, short !== null, now, limits.stallNoticeMs);
+    if (step === 'none') return false;
+    if (step !== 'record' || !short) {
+      delete t.stall;
+      if (step === 'start') t.stalledSince = now;
+      else delete t.stalledSince;
+      return true;
+    }
+    t.stall = { at: now, ...short, holders: memoryHolders(short.where) };
+    this.journal('stalled', t, { waitedMs: now - t.joinedAt, stalledMs: now - (t.stalledSince ?? now), ...t.stall });
+    return true;
   }
 
   async evaluate(
@@ -664,6 +765,95 @@ function sliceMemory(root: string): { maxMiB: number; headroomMiB: number; memSo
   };
 }
 
+/**
+ * What a running run would give back to `where` on exit, as far as it can be measured: its scope's memory.current less
+ * inactive page cache and reclaimable slab (counted as the slice's headroom counts them), and only when the scope lies
+ * in that domain. Zero when the run has no recorded scope, its scope lies elsewhere, or the scope cannot be read, so a
+ * stall is never cleared on room that may not appear.
+ */
+export function heldByRun(t: Ticket, where: Stall['where']): number {
+  if (!t.scope) return 0;
+  if (where === 'user slice' && !t.scope.cgroup.startsWith(`/user.slice/user-${process.getuid?.() ?? 0}.slice/`))
+    return 0;
+  try {
+    const current = Number(fs.readFileSync(path.join(t.scope.dir, 'memory.current'), 'utf8'));
+    const stat = fs.readFileSync(path.join(t.scope.dir, 'memory.stat'), 'utf8');
+    const field = (k: string) => Number(new RegExp(`^${k} (\\d+)$`, 'm').exec(stat)?.[1]);
+    const unreclaimable = current - field('inactive_file') - field('slab_reclaimable');
+    if (!Number.isFinite(unreclaimable)) return 0;
+    return Math.min(t.memMiB, Math.max(0, Math.floor(unreclaimable / 2 ** 20)));
+  } catch {
+    return 0;
+  }
+}
+
+/**
+ * Where the memory a waiting run needs is held outside the line: the room it would have if every run admitted before
+ * this reading gave back what it holds still falls short.
+ */
+export function outsideShortfall(
+  t: Ticket,
+  running: Ticket[],
+  r: Reading,
+  l: Limits,
+  held: (run: Ticket, where: Stall['where']) => number,
+): { where: Stall['where']; roomMiB: number } | null {
+  const hostRoom = r.memAvailableMiB - l.memFloorMiB;
+  if (hostRoom + sum(running, (x) => held(x, 'host')) < t.memMiB)
+    return { where: 'host', roomMiB: Math.max(0, hostRoom) };
+  if (t.cls === 'worker' && r.slice) {
+    const sliceRoom = r.slice.headroomMiB - l.memFloorMiB;
+    if (sliceRoom + sum(running, (x) => held(x, 'user slice')) < t.memMiB) {
+      return { where: 'user slice', roomMiB: Math.max(0, sliceRoom) };
+    }
+  }
+  return null;
+}
+
+/** A process's name for the operator: its comm alone, since any part of its command line can carry a credential. */
+function processName(dir: string): string {
+  return cleanLabel(fs.readFileSync(path.join(dir, 'comm'), 'utf8').trim());
+}
+
+/** The processes holding the most resident memory where a stalled run needs room, outside every run's scope. */
+function memoryHolders(where: Stall['where']): Stall['holders'] {
+  const proc = `${procRoot()}/proc`;
+  const slice = `/user.slice/user-${process.getuid?.() ?? 0}.slice/`;
+  const out: Stall['holders'] = [];
+  for (const entry of fs.readdirSync(proc)) {
+    if (!/^\d+$/.test(entry)) continue;
+    const dir = path.join(proc, entry);
+    try {
+      const cgroup = fs.readFileSync(path.join(dir, 'cgroup'), 'utf8').trim().replace(/^0::/, '');
+      if (IN_RUN_SCOPE.test(cgroup) || (where === 'user slice' && !cgroup.startsWith(slice))) continue;
+      const rssKb = Number(/^VmRSS:\s+(\d+)/m.exec(fs.readFileSync(path.join(dir, 'status'), 'utf8'))?.[1]);
+      if (!(rssKb > 0)) continue;
+      let cwd = '?';
+      try {
+        cwd = cleanLabel(fs.readlinkSync(path.join(dir, 'cwd')));
+      } catch {
+        // Another user's process: its working directory is not ours to read.
+      }
+      out.push({ pid: Number(entry), name: processName(dir), rssMiB: Math.round(rssKb / 1024), cwd });
+    } catch {
+      // The process exited while the walk read it.
+    }
+  }
+  return out.sort((a, b) => b.rssMiB - a.rssMiB).slice(0, 8);
+}
+
+/** One line naming a recorded stall and what holds the memory, for status and the host's health sentinel. */
+function stallSummary(t: Ticket, now: number): string {
+  const s = t.stall;
+  if (!s) return '';
+  const held = s.holders.map((h) => `${h.name} (pid ${h.pid}, ${h.rssMiB} MiB, ${h.cwd})`).join('; ');
+  return (
+    `heavy-run line: ${t.label} has waited ${formatDuration(now - t.joinedAt)} at the head for ${t.memMiB} MiB, ` +
+    `with ${s.roomMiB} MiB free in the ${s.where} after the floor, held by processes no heavy run owns. ` +
+    `Largest: ${held || 'none readable'}. It starts once that memory is freed (scripts/heavy-run status).`
+  );
+}
+
 function runOrWait(t: Ticket, now: number): Record<string, number> {
   return t.admittedAt === null ? { waitedMs: now - t.joinedAt } : { ranMs: now - t.admittedAt };
 }
@@ -687,6 +877,11 @@ function formatDuration(ms: number): string {
   const m = Math.floor(s / 60);
   if (m < 60) return `${m}m ${s % 60}s`;
   return `${Math.floor(m / 60)}h ${m % 60}m`;
+}
+
+/** A recorded stall that still holds: its run waits, still at the head on memory outside the line. */
+function stalled(t: Ticket): boolean {
+  return t.admittedAt === null && t.stall !== undefined && t.stalledSince !== undefined;
 }
 
 function formatStatus(tickets: Ticket[], reading: Reading | null, now: number): string {
@@ -717,12 +912,14 @@ function formatStatus(tickets: Ticket[], reading: Reading | null, now: number): 
     lines.push(
       `  ${i + 1}. ${t.label} [${t.cls}] ${t.cpu} CPU ${t.memMiB} MiB, ${who(t)}, waited ${formatDuration(now - t.joinedAt)}: ${t.reason ?? 'not judged yet'}`,
     );
+    if (stalled(t)) lines.push(`     ${stallSummary(t, now)}`);
   });
   return lines.join('\n');
 }
 
 const USAGE = `usage: heavy-run run --cpu <n> --mem <size> [--label <text>] [--no-wait] -- <command> [args...]
        heavy-run status [--json]
+       heavy-run stalls   (read-only: one line per stall that still holds: <run id>-<episode>, a tab, its summary)
        heavy-run enter    (inside an admitted run: use its single admission, once)`;
 
 function fail(message: string, code = 2): never {
@@ -1031,6 +1228,15 @@ async function main(argv: string[]): Promise<number> {
       const tickets = pass.tickets.map((t) => ({ ...t, admission: undefined }));
       process.stdout.write(JSON.stringify({ reading: pass.reading, tickets }, null, 2) + '\n');
     } else process.stdout.write(formatStatus(pass.tickets, pass.reading, now) + '\n');
+    return 0;
+  }
+  if (verb === 'stalls') {
+    const now = Date.now();
+    const dir = defaultLineDir();
+    for (const t of fs.existsSync(path.join(dir, 'tickets')) ? readTickets(dir) : []) {
+      if (!stalled(t) || !alive(t.holder)) continue;
+      process.stdout.write(`${t.id}-${t.stall?.at.toString(36)}\t${stallSummary(t, now)}\n`);
+    }
     return 0;
   }
   fail(USAGE);

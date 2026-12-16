@@ -21,6 +21,7 @@ describe('container-image pins in versions.json match what the build installs', 
   it.each([
     ['claude-code', 'CLAUDE_CODE_VERSION', '"@anthropic-ai/claude-code@${CLAUDE_CODE_VERSION}"'],
     ['codex-cli', 'CODEX_VERSION', '"@openai/codex@${CODEX_VERSION}"'],
+    ['opencode2-cli', 'OPENCODE2_VERSION', '"@opencode/cli@${OPENCODE2_VERSION}"'],
   ])('%s equals the Dockerfile %s the install RUN sees', (component, arg, consumer) => {
     expect(effectiveDockerArgBeforeFinalRun(dockerfile, arg, consumer)).toBe(readVersionPin(component));
   });

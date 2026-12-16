@@ -12,7 +12,7 @@ import {
 import { evaluateManagedGitCommand } from '../managed-git-guard.js';
 import { retainCompleteRecallPairs } from '../pending-batch.js';
 import { withCodexShimPath } from '../codex-shim-path.js';
-import { guardCorePaths } from '../guard-core-paths.js';
+import { importGuardCore } from '../guard-core-paths.js';
 import { MCP_HEADER_ONLY_SECRET_VARS } from '../providers/secret-env.js';
 import { writeGateRow } from './gate-row.js';
 
@@ -39,55 +39,67 @@ function log(msg: string): void {
 }
 
 // Pre-task scripts run unattended with no approval round-trip, so they go through the SAME evaluator as the
-// interactive Bash hook, and anything it would block OR gate is refused.
-type BashEvaluator = (
-  command: string,
-  opts?: { skipGate?: boolean },
-) => { action: 'allow' | 'block' | 'gate'; reason?: string };
-let _evalBash: BashEvaluator | null | undefined;
-async function loadBashEvaluator(): Promise<BashEvaluator | null> {
-  if (_evalBash !== undefined) return _evalBash;
-  const corePath = guardCorePaths().destructive;
+// interactive Bash hook, and only its explicit allow, in a verdict that is well formed throughout, runs a script.
+type BashEvaluator = (command: string, opts?: { skipGate?: boolean }) => unknown;
+type EvaluatorLoad = { evaluate: BashEvaluator } | { error: string };
+
+/** Loaded per script: importGuardCore keeps the module until its file changes, so a repaired core is picked up. */
+async function loadBashEvaluator(): Promise<EvaluatorLoad> {
   try {
-    const core = (await import(corePath)) as Record<string, unknown>;
+    const { module: core, path } = await importGuardCore('destructive');
     const fn = core.evaluateBashCommand;
-    _evalBash = typeof fn === 'function' ? (fn as BashEvaluator) : null;
-  } catch {
-    _evalBash = null;
+    if (typeof fn !== 'function') return { error: `evaluateBashCommand missing from guard core ${path}` };
+    return { evaluate: fn as BashEvaluator };
+    // eslint-disable-next-line no-catch-all/no-catch-all -- refuses the script unrun: returns the load error to classifyScript, which refuses it
+  } catch (err) {
+    return { error: `guard core unavailable (${err instanceof Error ? err.message : String(err)})` };
   }
-  return _evalBash;
 }
 
-// Intentionally narrow backstop for a missing or unimportable core: a script matching nothing here passes.
-const FALLBACK_BLOCK: RegExp[] = [
-  /\brm\s+(?:-\w*[rf]\w*\s+)+/i,
-  /\b(?:unlink|shred|truncate)\b/i,
-  /\beval\b/i,
-  /\b(?:bash|sh|zsh|dash|ksh)\s+-c\b/i,
-  /\bdd\s+[\s\S]*\bif=/i,
-  /\b(?:DROP|TRUNCATE)\s+(?:TABLE|SCHEMA|DATABASE|VIEW|INDEX)\b/i,
-  /\bDELETE\s+FROM\b/i,
-  /\bgit\s+push\s+(?:\S+\s+)*(?:--force|-f)\b/i,
-];
+type Verdict = { action: 'allow' | 'block' | 'gate'; reason?: string };
 
-/** Refuse a pre-task script the interactive Bash gate would block or gate. */
-async function classifyScript(script: string): Promise<{ safe: boolean; reason?: string }> {
+/**
+ * The verdict's own data properties, each read once from its descriptor, or null unless it is a plain object whose
+ * `action` is a known string and whose `reason`, if present, is a string. Nothing else on the object is consulted,
+ * so neither a getter nor a toJSON can change what is decided.
+ */
+function wellFormedVerdict(value: unknown): Verdict | null {
+  if (typeof value !== 'object' || value === null || Object.getPrototypeOf(value) !== Object.prototype) return null;
+  const actionField = Object.getOwnPropertyDescriptor(value, 'action');
+  const reasonField = Object.getOwnPropertyDescriptor(value, 'reason');
+  if (!actionField || !('value' in actionField)) return null;
+  if (reasonField && !('value' in reasonField)) return null;
+  const action: unknown = actionField.value;
+  const reason: unknown = reasonField?.value;
+  if (action !== 'allow' && action !== 'block' && action !== 'gate') return null;
+  if (reason !== undefined && typeof reason !== 'string') return null;
+  return reason === undefined ? { action } : { action, reason };
+}
+
+export type ScriptVerdict = { safe: boolean; reason?: string; guardUnavailable?: boolean };
+
+/** Refuse a pre-task script unless the interactive Bash gate's evaluator explicitly allows it. */
+async function classifyScript(script: string): Promise<ScriptVerdict> {
   // Managed canonical metadata is host-only; enforce that before the Bootstrap evaluator.
   const managedGit = evaluateManagedGitCommand(script);
   if (managedGit.action === 'deny') return { safe: false, reason: managedGit.reason };
 
-  const evaluate = await loadBashEvaluator();
-  if (evaluate) {
-    try {
-      const v = evaluate(script);
-      if (v?.action === 'block' || v?.action === 'gate') return { safe: false, reason: v.reason ?? v.action };
-      return { safe: true };
-    } catch {
-      /* core threw — fall through to the fail-closed fallback */
-    }
+  const load = await loadBashEvaluator();
+  if ('error' in load) return { safe: false, guardUnavailable: true, reason: load.error };
+  let verdict: Verdict | null;
+  try {
+    verdict = wellFormedVerdict(load.evaluate(script));
+    // eslint-disable-next-line no-catch-all/no-catch-all -- refuses the script unrun when the evaluator throws
+  } catch (err) {
+    return {
+      safe: false,
+      guardUnavailable: true,
+      reason: `guard core errored (${err instanceof Error ? err.message : String(err)})`,
+    };
   }
-  const hit = FALLBACK_BLOCK.find((rx) => rx.test(script));
-  return hit ? { safe: false, reason: 'destructive command (fallback classifier)' } : { safe: true };
+  if (!verdict) return { safe: false, guardUnavailable: true, reason: 'guard core returned a malformed verdict' };
+  if (verdict.action === 'allow') return { safe: true };
+  return { safe: false, reason: verdict.reason || verdict.action };
 }
 
 /**
@@ -284,7 +296,7 @@ export async function applyPreTaskScripts(
   messages: MessageInRow[],
   options?: {
     shouldStop?: () => boolean;
-    classify?: (script: string) => Promise<{ safe: boolean; reason?: string }>;
+    classify?: (script: string) => Promise<ScriptVerdict>;
   },
 ): Promise<TaskScriptOutcome> {
   const keep: MessageInRow[] = [];
@@ -335,6 +347,15 @@ export async function applyPreTaskScripts(
 
     const verdict = await (options?.classify ?? classifyScript)(script);
     if (options?.shouldStop?.()) break;
+    if (!verdict.safe && verdict.guardUnavailable) {
+      // Not a verdict on the script: the next fire may find the guard back, so this backs off like a failed
+      // script instead of pausing the series as a refusal does.
+      log(`task ${msg.id} NOT RUN: the destructive-command guard could not judge it — ${verdict.reason}`);
+      if (!(await writeGateRow(msg.id, null, `not run: the destructive-command guard is unavailable: ${verdict.reason}`)))
+        continue;
+      skipped.push({ id: msg.id, reason: 'error' });
+      continue;
+    }
     if (!verdict.safe) {
       log(`task ${msg.id} BLOCKED: destructive pre-task script refused — ${verdict.reason}`);
       if (

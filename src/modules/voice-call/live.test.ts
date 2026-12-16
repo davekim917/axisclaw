@@ -1,3 +1,6 @@
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 const net = vi.hoisted(() => ({ sockets: [] as Array<{ sent: string[]; open(): void }> }));
@@ -31,7 +34,25 @@ vi.mock('undici', () => {
   };
 });
 
-const { openLiveCall } = await import('./live.js');
+const { openLiveCall, readCodexLogin } = await import('./live.js');
+
+it('refuses a reserved auth file alias before starting the voice login probe', async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'voice-codex-guard-'));
+  const home = path.join(root, '.codex');
+  const credential = path.join(root, '.codex-containers-workgroup-example-retail', 'credential');
+  try {
+    fs.mkdirSync(home);
+    fs.mkdirSync(credential, { recursive: true });
+    const auth = path.join(credential, 'auth.json');
+    fs.writeFileSync(auth, '{}');
+    fs.symlinkSync(auth, path.join(home, 'auth.json'));
+    vi.stubEnv('CODEX_HOME', home);
+    await expect(readCodexLogin(path.join(root, 'missing-codex'))).rejects.toThrow('reserved for its containers');
+  } finally {
+    vi.unstubAllEnvs();
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
 
 async function connect() {
   const call = await openLiveCall({

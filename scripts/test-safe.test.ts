@@ -415,7 +415,7 @@ describe('test-safe.sh', () => {
     [['lint'], ['exec', 'tsx', 'scripts/lint-changed.ts', '--worktree']],
     [
       ['lint', '--all'],
-      ['run', 'lint'],
+      ['exec', 'tsx', 'scripts/lint-changed.ts', '--worktree', '--all'],
     ],
   ])('%j runs the typed lint %j under the same priority', async (args, expected) => {
     const root = sandbox();

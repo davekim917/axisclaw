@@ -105,7 +105,8 @@ describe('send_message MCP tool — in_reply_to plumbing', () => {
   it('stamps the batch in_reply_to (published via the DB) on outbound rows', async () => {
     publishInReplyTo('inbound-msg-1');
 
-    await sendMessage.handler({ to: 'peer', text: 'hello' });
+    const result = await sendMessage.handler({ to: 'peer', text: 'hello' });
+    expect(result.content[0].text).toContain('Delivery is unconfirmed.');
 
     const out = getUndeliveredMessages();
     expect(out).toHaveLength(1);

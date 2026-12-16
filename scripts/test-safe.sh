@@ -12,8 +12,9 @@
 # the tests that import a file this branch changed since origin/main, committed or not. TEST_SAFE_MAX_WORKERS
 # lowers the worker count to 1. `lint` runs the typed lint over the files changed since origin/main, committed or
 # not (scripts/lint-changed.ts, which lints the whole tree when the eslint config, a root tsconfig or the lockfile
-# changed); `lint --all` lints the whole tree. A run waits until the line admits it; TEST_SAFE_NO_WAIT=1 exits 75
-# instead, for a caller that must not block (the pre-push hook).
+# changed); `lint --all` lints the whole tree. Both refuse a suppression baseline that grew since origin/main. A run
+# waits until the line admits it; TEST_SAFE_NO_WAIT=1 exits 75 instead, for a caller that must not block (the
+# pre-push hook).
 #
 # The run declares TEST_SAFE_MEMORY_MAX (default 6G) and is contained at that size (scripts/heavy-run). The line
 # starts this script a second time as the admitted command, inside the run, before it asks vitest for anything; that
@@ -57,7 +58,7 @@ case "${1:-}" in
   lint)
     case "$#:${2:-}" in
       1:) lint_cmd=(pnpm exec tsx scripts/lint-changed.ts --worktree) ;;
-      2:--all) lint_cmd=(pnpm run lint) ;;
+      2:--all) lint_cmd=(pnpm exec tsx scripts/lint-changed.ts --worktree --all) ;;
       *) die "'lint' takes only --all" ;;
     esac
     mode=lint

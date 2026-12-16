@@ -27,6 +27,7 @@ import { assertProductionProvider } from './providers/provider-selection.js';
 import { TOKEN_SHAPE_PATTERNS } from './secret-scrubber.js';
 import { isIanaTimezone } from './timezone.js';
 import type { AgentGroup, ContainerConfigRow } from './types.js';
+import { validateNetwork } from './workgroup-egress.js';
 
 /**
  * Container-side path where a group's stamped plugins are mounted read-only.
@@ -540,6 +541,7 @@ export interface ContainerConfig {
   resources?: ContainerResources;
 
   security?: SecurityConfig;
+  network?: string;
 
   /** What the container_configs row materializes for `ncl` (distinct from the default* intent fields below). */
   model?: string;
@@ -862,6 +864,7 @@ function ownerOnlyKeys(raw: Partial<ContainerConfig>): OwnerOnlyKeys {
 
 function materializeContainerConfig(raw: Partial<ContainerConfig>): ContainerConfig {
   const ownerOnly = ownerOnlyKeys(raw);
+  validateNetwork(raw.network);
   validateContainerResources(raw.resources);
   if (raw.outcomeReporting !== undefined && typeof raw.outcomeReporting !== 'boolean')
     throw new Error('outcomeReporting must be a boolean when present');
@@ -890,6 +893,7 @@ function materializeContainerConfig(raw: Partial<ContainerConfig>): ContainerCon
     maxMessagesPerPrompt: raw.maxMessagesPerPrompt,
     resources: raw.resources,
     security: raw.security,
+    network: raw.network,
     model: raw.model,
     effort: raw.effort,
     timezone: raw.timezone,
@@ -947,6 +951,7 @@ export function effectiveOutcomeReporting(config: Pick<ContainerConfig, 'outcome
 export function writeContainerConfig(folder: string, config: ContainerConfig): void {
   assertProductionProvider(config.providerFallback?.provider);
   validateMcpServers(config.mcpServers ?? {});
+  validateNetwork(config.network);
   validateContainerResources(config.resources);
   validateGitIdentity(config.gitIdentity);
   validateExcludePlugins(config.excludePlugins);
@@ -1019,6 +1024,7 @@ function stageAndRenameFreshConfig(stageDir: string, targetPath: string, payload
 function writeFreshContainerConfigAtomic(folder: string, config: ContainerConfig): void {
   assertProductionProvider(config.providerFallback?.provider);
   validateMcpServers(config.mcpServers ?? {});
+  validateNetwork(config.network);
   validateContainerResources(config.resources);
   validateGitIdentity(config.gitIdentity);
   validateExcludePlugins(config.excludePlugins);
@@ -1056,6 +1062,7 @@ function writeChangedKeys(folder: string, config: ContainerConfig, changed: Conf
   if (changed.includes('providerFallback')) assertProductionProvider(config.providerFallback?.provider);
   const p = configPath(folder);
   validateMcpServers(config.mcpServers ?? {});
+  validateNetwork(config.network);
   validateContainerResources(config.resources);
   validateGitIdentity(config.gitIdentity);
   validateExcludePlugins(config.excludePlugins);

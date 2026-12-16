@@ -22,6 +22,7 @@ import type { SlackResult, SlackUserApi } from '../../slack-user-api.js';
 import './index.js';
 import { _setSlackOwnerApiForTest } from './owner-api.js';
 import { recordHostOwnerRelay } from '../../db/host-owner-relays.js';
+import { allowSubprocess } from '../../test-hermeticity.js';
 
 const mocks = vi.hoisted(() => ({ deliver: vi.fn(), failRecordingOnce: null as string | null }));
 const { TEST_DIR } = vi.hoisted(() => ({ TEST_DIR: uniqueTmpRoot('test-post-as-owner') }));
@@ -719,11 +720,45 @@ describe('a send Slack does not complete', () => {
 });
 
 describe('an upload', () => {
-  function handOver(requestId: string, bytes: string): void {
+  function handOver(requestId: string, bytes: string, name = 'report.csv'): void {
     const dir = `${TEST_DIR}/v2-sessions/ag-1/sess-1/outbox/${requestId}`;
     fs.mkdirSync(dir, { recursive: true });
-    fs.writeFileSync(`${dir}/report.csv`, bytes);
+    fs.writeFileSync(`${dir}/${name}`, bytes);
   }
+
+  it('refuses an approved HTML upload before calling Slack and retries the author notice', async () => {
+    allowSubprocess(['python3']);
+    fs.writeFileSync(`${TEST_DIR}/html-artifact-designs.json`, '{}');
+    handOver('req-up-html', '<title>Plain report</title><p>Ready.</p>', 'report.html');
+    await request('sess-1', {
+      requestId: 'req-up-html',
+      op: 'upload',
+      channel: 'C0EXAMPLE9',
+      file: 'report.html',
+      text: TEXT,
+    });
+    const inbound = openInboundDb(inboundDbPath('ag-1', 'sess-1'));
+    try {
+      inbound.exec(`
+        CREATE TRIGGER fail_artifact_notice BEFORE INSERT ON messages_in
+        WHEN NEW.content LIKE '%Inline the approved%'
+        BEGIN SELECT RAISE(ABORT, 'notice write failed'); END
+      `);
+      await click('req-up-html', 'slack-example-labs:owner');
+      expect(result('sess-1', 'req-up-html')).toMatchObject({
+        status: 'failed',
+        error: expect.stringContaining('Inline the approved'),
+      });
+      expect(toldAgent('sess-1')).toEqual([]);
+
+      inbound.exec('DROP TRIGGER fail_artifact_notice');
+      await deliverSessionMessages((await getSession('sess-1'))!);
+      expect(toldAgent('sess-1')).toEqual([expect.stringContaining('/app/html-artifact-foundation.css')]);
+      expect(sent).toEqual([]);
+    } finally {
+      inbound.close();
+    }
+  });
 
   it('shows the file and comment on a card and uploads those bytes on approval', async () => {
     handOver('req-up', 'a,b\n1,2\n');

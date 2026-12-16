@@ -112,6 +112,20 @@ export function clearStickyModel(): void {
   deleteValue(STICKY_MODEL_KEY);
 }
 
+/**
+ * Sets the sticky model, or clears it with `undefined`, together with the action's effort: an effort the action
+ * carries is set, and an action without one clears the sticky effort, which was chosen for the model before. One
+ * transaction, and decided by the action alone, so applying the same action again lands in the same state.
+ */
+export function switchStickyModel(model: string | undefined, effort: string | undefined): void {
+  getOutboundDb().transaction(() => {
+    if (model === undefined) clearStickyModel();
+    else setStickyModel(model);
+    if (effort === undefined) clearStickyEffort();
+    else setStickyEffort(effort);
+  })();
+}
+
 export function getStickyEffort(): string | undefined {
   return getValue(STICKY_EFFORT_KEY);
 }

@@ -18,6 +18,7 @@ vi.mock('./log.js', () => ({
   isSurvivableIoError: vi.fn(() => false),
 }));
 
+import { log } from './log.js';
 import { syncOpenCodePluginSkills, syncOpenCodeSubagents } from './opencode-sync.js';
 import { resolvePluginRoots } from './plugin-skill-discovery.js';
 import { splitExcludedPlugins } from './plugin-exclusions.js';
@@ -141,6 +142,74 @@ describe('syncOpenCodePluginSkills with workgroup-scoped plugins (src/plugin-sco
 });
 
 describe('syncOpenCodePluginSkills containment (#829)', () => {
+  it('reports a mirrored skill link whose target is gone as refused, but not a directory with no skill', () => {
+    const target = path.join(HOME, 'plugins', 'alias-plugin', 'lib', 'aliased');
+    fs.mkdirSync(target, { recursive: true });
+    fs.writeFileSync(path.join(target, 'SKILL.md'), '---\nname: aliased\ndescription: In-repo link.\n---\n\nBody.\n');
+    fs.mkdirSync(path.join(HOME, 'plugins', 'alias-plugin', 'skills', 'notes'), { recursive: true });
+    fs.symlinkSync(target, path.join(HOME, 'plugins', 'alias-plugin', 'skills', 'alias-link'));
+
+    const first = syncOpenCodePluginSkills();
+    expect(first.refused).not.toContain('alias-link');
+    expect(fs.existsSync(path.join(GLOBAL_SKILLS, 'aliased', 'SKILL.md'))).toBe(true);
+
+    fs.rmSync(target, { recursive: true, force: true });
+    vi.mocked(log.warn).mockClear();
+    const second = syncOpenCodePluginSkills();
+
+    expect(second.refused).toContain('alias-link');
+    expect(second.refused).not.toContain('notes');
+    expect(vi.mocked(log.warn)).toHaveBeenCalledWith(
+      expect.stringContaining('refused'),
+      expect.objectContaining({ refused: expect.arrayContaining(['alias-link']) }),
+    );
+    expect(fs.existsSync(path.join(GLOBAL_SKILLS, 'aliased'))).toBe(false);
+  });
+
+  it('reports a single-skill plugin linked in as refused once its target is gone, and prunes its mirror', () => {
+    const checkout = path.join(TEST_ROOT, 'single-skill-checkout');
+    fs.mkdirSync(checkout, { recursive: true });
+    fs.writeFileSync(
+      path.join(checkout, 'SKILL.md'),
+      '---\nname: solo\ndescription: Single-skill plugin.\n---\n\nBody.\n',
+    );
+    fs.mkdirSync(path.join(HOME, 'plugins'), { recursive: true });
+    fs.symlinkSync(checkout, path.join(HOME, 'plugins', 'solo-link'));
+
+    const first = syncOpenCodePluginSkills();
+    expect(first.refused).not.toContain('solo-link');
+    expect(fs.existsSync(path.join(GLOBAL_SKILLS, 'solo', 'SKILL.md'))).toBe(true);
+
+    fs.rmSync(checkout, { recursive: true, force: true });
+    vi.mocked(log.warn).mockClear();
+    const second = syncOpenCodePluginSkills();
+
+    expect(second.refused).toContain('solo-link');
+    expect(vi.mocked(log.warn)).toHaveBeenCalledWith(
+      expect.stringContaining('refused'),
+      expect.objectContaining({ refused: expect.arrayContaining(['solo-link']) }),
+    );
+    expect(fs.existsSync(path.join(GLOBAL_SKILLS, 'solo'))).toBe(false);
+  });
+
+  it('reports a skill directory linked out of its plugin as refused, and mirrors nothing of it', () => {
+    const outside = path.join(TEST_ROOT, 'outside-skill');
+    fs.mkdirSync(outside, { recursive: true });
+    fs.writeFileSync(path.join(outside, 'SKILL.md'), '---\nname: ghost\ndescription: Linked out.\n---\n\nBody.\n');
+    fs.mkdirSync(path.join(HOME, 'plugins', 'evil-plugin', 'skills'), { recursive: true });
+    fs.symlinkSync(outside, path.join(HOME, 'plugins', 'evil-plugin', 'skills', 'ghost-link'));
+
+    const result = syncOpenCodePluginSkills();
+
+    expect(result.refused).toContain('ghost-link');
+    expect(vi.mocked(log.warn)).toHaveBeenCalledWith(
+      expect.stringContaining('refused'),
+      expect.objectContaining({ refused: expect.arrayContaining(['ghost-link']) }),
+    );
+    expect(fs.existsSync(path.join(GLOBAL_SKILLS, 'ghost'))).toBe(false);
+    expect(fs.existsSync(path.join(GLOBAL_SKILLS, 'ghost-link'))).toBe(false);
+  });
+
   it('mirrors an in-repo support dir but refuses a child linked out of the plugin', () => {
     // A support dir is a non-skill sibling of a skills root (e.g.
     // workflow-agents/skills/shared/), mirrored as per-child symlinks the

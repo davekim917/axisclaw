@@ -7,7 +7,13 @@ import path from 'node:path';
 import { MEMORY_SESSION_HOOK } from '../memory/session-hook.js';
 import { closeSessionDb, initTestSessionDb } from '../modules/mailbox/testing.js';
 import { allowNetwork, allowSubprocess, allowWritesTo } from '../test-hermeticity.js';
-import { destroySharedRuntime, ensureSharedRuntime, OpenCodeProvider, QUESTION_STEERING_TEXT } from './opencode.js';
+import {
+  destroySharedRuntime,
+  ensureSharedRuntime,
+  OPENCODE_EVENT_IDLE_TIMEOUT_MS,
+  OpenCodeProvider,
+  QUESTION_STEERING_TEXT,
+} from './opencode.js';
 import type { AgentQuery, McpServerConfig, ProviderEvent } from './types.js';
 
 const REPO_ROOT = path.resolve(import.meta.dir, '../../../..');
@@ -87,6 +93,26 @@ process.stdin.on('data', (chunk) => {
 });
 `;
 
+const HELD_COMMAND = 'echo held-past-idle';
+const HELD_MS = OPENCODE_EVENT_IDLE_TIMEOUT_MS + 10_000;
+
+/**
+ * Holds one command the way the NanoClaw guard holds a gated one while its card waits: awaiting, not blocking. Writes
+ * when the hold started and ended to `log`.
+ */
+const holdingPlugin = (log: string) => `
+import fs from 'node:fs';
+export const HoldingPlugin = async () => ({
+  'tool.execute.before': async (input, output) => {
+    if (input.tool === 'bash' && output.args?.command === ${JSON.stringify(HELD_COMMAND)}) {
+      const started = Date.now();
+      await new Promise((resolve) => setTimeout(resolve, ${HELD_MS}));
+      fs.writeFileSync(${JSON.stringify(log)}, JSON.stringify({ started, ended: Date.now() }));
+    }
+  },
+});
+`;
+
 type ChatMessage = { role: string; content?: unknown; tool_calls?: unknown };
 type ChatRequest = { messages: ChatMessage[]; tools?: Array<{ function: { name: string } }> };
 type ToolCall = { name: string; args: Record<string, unknown> };
@@ -133,6 +159,7 @@ function textOf(content: unknown): string {
 const SCENARIO_TOOL: Record<string, ToolCall> = {
   '[lp:mcp]': { name: 'livepath_echo', args: { text: 'ping', mode: 1 } },
   '[lp:guard]': { name: 'bash', args: { command: 'git worktree prune', description: 'Prune worktrees' } },
+  '[lp:held]': { name: 'bash', args: { command: HELD_COMMAND, description: 'Echo' } },
   '[lp:ask]': { name: 'bash', args: { command: 'echo approved-by-reply', description: 'Echo' } },
   '[lp:question]': {
     name: 'question',
@@ -149,6 +176,7 @@ const provider = (): OpenCodeProvider => {
 };
 
 let scratch = '';
+let holdLog = '';
 let workspace = '';
 let mcpFixture = '';
 let chat: ReturnType<typeof Bun.serve> | undefined;
@@ -284,6 +312,9 @@ beforeAll(async () => {
   });
 
   fs.mkdirSync(path.join(xdgConfig, 'opencode'), { recursive: true });
+  const holdingPluginPath = path.join(scratch, 'holding-plugin.mjs');
+  holdLog = path.join(scratch, 'hold.json');
+  fs.writeFileSync(holdingPluginPath, holdingPlugin(holdLog));
   // The test environment's global config: where the fixture providers live, and two prompts our production config
   // never raises (an ask permission and an allowed question), so the provider's reply paths run for real.
   fs.writeFileSync(
@@ -302,6 +333,7 @@ beforeAll(async () => {
         },
       },
       agent: { build: { permission: { question: 'allow', bash: { 'echo approved-by-reply': 'ask' } } } },
+      plugin: [`file://${holdingPluginPath}`],
     }),
   );
 
@@ -389,6 +421,13 @@ describe('provider-opencode live path', () => {
     }
     expect(asks).toHaveLength(2);
   }, 60_000);
+
+  it('runs a tool whose plugin hook waits past the idle timeout, the server heartbeating meanwhile', async () => {
+    const { result } = await oneTurn(provider(), 'run the held command [lp:held]');
+    const hold = JSON.parse(fs.readFileSync(holdLog, 'utf8')) as { started: number; ended: number };
+    expect(hold.ended - hold.started).toBeGreaterThan(OPENCODE_EVENT_IDLE_TIMEOUT_MS);
+    expect(result.text).toBe('after tool: held-past-idle\n');
+  }, HELD_MS + 60_000);
 
   it('answers a question so the turn completes', async () => {
     const { result } = await oneTurn(provider(), 'ask me [lp:question]');

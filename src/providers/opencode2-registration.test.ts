@@ -1,4 +1,5 @@
 import { spawnSync } from 'node:child_process';
+import Database from 'better-sqlite3';
 import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -29,11 +30,13 @@ vi.mock('../env.js', () => ({ readEnvFile: () => ({}), readEnvFileMatching: () =
 import './index.js';
 import { allowSubprocess, enforceHermeticity } from '../test-hermeticity.js';
 import { testContribution, trustedMounts, grant } from './__test-fixtures__/opencode2.js';
-import { openCode2PackageDigest } from './opencode2-artifact.js';
+import { openCode2PackageDigest } from '../templates/plugin-package-snapshot.js';
 import { CONTAINER_PLUGINS_DIR } from '../container-config.js';
 import { markPluginServers, withPluginOwner } from '../templates/create-agent.js';
 import { buildContainerArgs } from '../container-runner.js';
-import { closeDb, initMigratedTestDb } from '../db/index.js';
+import { closeDb, getDb, initMigratedTestDb } from '../db/index.js';
+import { listUsageDaily, rollupSessionUsage, summarizeTurnUsage } from '../db/usage.js';
+import { listTurnUsageSince } from '../modules/mailbox/ops/reads.js';
 import { emptyWorkgroupAccess } from '../workgroup-access.js';
 import type { VolumeMount } from './provider-container-registry.js';
 
@@ -184,9 +187,9 @@ it('refuses missing, writable, shadowed or redirected mounts and an excluded gua
   expect(() => render(mounts, ['bootstrap/plugins/workflow'])).toThrow('workflow guard');
 });
 
-it.skipIf(!process.env.OC2_PROBE_CLI && !process.env.OC2_PROBE_IMAGE)(
-  'enforces the registered policy on the pinned binary at startup and reload',
-  () => {
+it.skipIf(!process.env.OC2_PROBE_CLI && !process.env.OC2_PROBE_IMAGE).each([false, true])(
+  'enforces managed policy and keeps child effort separate (same model=%s)',
+  async (sameModel) => {
     if (!process.env.OC2_PROBE_CLI) throw new Error('Candidate probe requires OC2_PROBE_CLI');
     const fixture = path.resolve('container/agent-runner/src/providers/__test-fixtures__/opencode2');
     for (const name of ['sample-catalog.mjs', 'sample_library.py'])
@@ -243,6 +246,7 @@ it.skipIf(!process.env.OC2_PROBE_CLI && !process.env.OC2_PROBE_IMAGE)(
       env: {
         ...process.env,
         ...renderedEnv,
+        OC2_PROBE_SAME_MODEL: sameModel ? '1' : '0',
         OC2_PROBE_BUILTIN: builtIn,
         OC2_PROBE_PLUGIN_ROOT: pluginRoot,
         OC2_PROBE_PLUGIN_DIR: path.dirname(pluginDir),
@@ -253,6 +257,125 @@ it.skipIf(!process.env.OC2_PROBE_CLI && !process.env.OC2_PROBE_IMAGE)(
     if (run.error) throw run.error;
     expect(run.status).toBe(0);
     expect(fs.existsSync(path.join(mounts[0].hostPath, 'data', 'opencode', 'opencode.db'))).toBe(true);
+    const out = new Database(path.join(mounts[0].hostPath, 'probe-outbound.db'), { readonly: true });
+    try {
+      const rows = listTurnUsageSince(out, 0);
+      const totals = out
+        .prepare(
+          `SELECT sum(json_extract(receipt,'$.usage.input')) AS input,
+        sum(json_extract(receipt,'$.usage.output') + json_extract(receipt,'$.usage.reasoning')) AS output,
+        sum(json_extract(receipt,'$.usage.costUsd')) AS cost FROM opencode2_usage_journal`,
+        )
+        .get() as {
+        input: number;
+        output: number;
+        cost: number;
+      };
+      expect(totals.input).toBeGreaterThan(0);
+      const turns = out.prepare('SELECT count(*) AS n FROM opencode2_turns').get() as { n: number };
+      expect(turns.n).toBeGreaterThan(1);
+      const key = group.id + '/thread';
+      const child = out
+        .prepare(
+          `SELECT l.turn_id, j.charge_id FROM opencode2_launches l
+        JOIN opencode2_usage_journal j ON j.session_id=l.child
+        WHERE json_extract(j.receipt,'$.kind')='step'`,
+        )
+        .get() as { turn_id: string; charge_id: string };
+      const at = rows.findIndex((row) => row.usage_key === 'charge:' + child.charge_id);
+      expect(at).toBeGreaterThan(0);
+      expect(rows[at]).toMatchObject({
+        turn_id: child.turn_id,
+        model: sameModel ? 'subq/gpt-fixture' : 'subq/gpt-child',
+        supplemental: 1,
+        turn_credit: 0,
+        effort: null,
+        effort_requested: null,
+      });
+      const wake = out
+        .prepare(
+          `SELECT j.charge_id FROM opencode2_notifications n
+        JOIN opencode2_usage_journal j ON json_extract(j.receipt,'$.periodId')=n.notification`,
+        )
+        .get() as { charge_id: string };
+      const report = rows.findIndex((row) => row.usage_key === 'charge:' + wake.charge_id);
+      expect(report).toBeGreaterThan(0);
+      expect(rows[report]).toMatchObject({ turn_id: child.turn_id, turn_credit: 0, effort: null, supplemental: 1 });
+      const split = Math.min(at, report);
+      const ownerTotals = () =>
+        getDb().all(
+          'SELECT sum(input_tokens) AS input, sum(turn_credit) AS turns FROM turn_usage WHERE turn_id=?',
+          child.turn_id,
+        );
+      const early = rows.slice(0, split);
+      const tokens = early
+        .filter((row) => row.turn_id === child.turn_id)
+        .reduce((sum, row) => sum + (row.input_tokens ?? 0), 0);
+      expect(tokens).toBeGreaterThan(0);
+      expect(await rollupSessionUsage(early, group.id, key)).toBe(early.length);
+      expect(await ownerTotals()).toEqual([{ input: tokens, turns: 1 }]);
+      const earlyHigh = (await summarizeTurnUsage({ dimensions: ['effort'] })).find(
+        (bucket) => bucket.effort === 'high',
+      );
+      expect(earlyHigh?.input_tokens).toBe(
+        early.filter((row) => row.effort === 'high').reduce((sum, row) => sum + (row.input_tokens ?? 0), 0),
+      );
+      expect(await rollupSessionUsage(rows.slice(split), group.id, key)).toBe(rows.length - split);
+      expect(await rollupSessionUsage(rows, group.id, key)).toBe(0);
+      expect(await ownerTotals()).toEqual([
+        { input: tokens + rows[at].input_tokens! + rows[report].input_tokens!, turns: 1 },
+      ]);
+      const supplemental = await getDb().all(
+        `SELECT model,effort,effort_requested,sum(input_tokens) AS input_tokens,sum(turn_credit) AS turn_credit
+        FROM turn_usage WHERE turn_id=? AND effort IS NULL GROUP BY model,effort,effort_requested ORDER BY model`,
+        child.turn_id,
+      );
+      const unmeasured = { effort: null, effort_requested: null, turn_credit: 0 };
+      expect(supplemental).toEqual(
+        sameModel
+          ? [
+              {
+                ...unmeasured,
+                model: 'subq/gpt-fixture',
+                input_tokens: rows[at].input_tokens! + rows[report].input_tokens!,
+              },
+            ]
+          : [
+              { ...unmeasured, model: 'subq/gpt-child', input_tokens: rows[at].input_tokens },
+              { ...unmeasured, model: 'subq/gpt-fixture', input_tokens: rows[report].input_tokens },
+            ],
+      );
+      const results = rows.filter((row) => row.usage_key?.startsWith('result:'));
+      expect(results).toHaveLength(1);
+      const polled = results[0].turn_id;
+      expect(polled).toBeTruthy();
+      const charges = rows.filter((row) => row.turn_id === polled && row.usage_key?.startsWith('charge:'));
+      expect(charges).toHaveLength(1);
+      expect(charges[0].input_tokens).toBeGreaterThan(0);
+      expect(
+        await getDb().all('SELECT model, effort, input_tokens, turn_credit FROM turn_usage WHERE turn_id=?', polled),
+      ).toEqual([{ model: 'subq/gpt-fixture', effort: 'high', input_tokens: charges[0].input_tokens, turn_credit: 1 }]);
+      const roots = rows.filter(
+        (row) => row !== rows[at] && row !== rows[report] && row.turn_id && row.usage_key?.startsWith('charge:'),
+      );
+      expect(roots.length).toBeGreaterThan(turns.n);
+      expect(new Set(roots.map((row) => row.effort))).toEqual(new Set(['high']));
+      const high = (await summarizeTurnUsage({ dimensions: ['effort'] })).find((bucket) => bucket.effort === 'high');
+      expect(high?.turns).toBe(turns.n);
+      const rootTokens = roots.reduce((sum, row) => sum + (row.input_tokens ?? 0), 0);
+      expect(high?.input_tokens).toBe(rootTokens);
+      expect(high?.cost_usd).toBeCloseTo(
+        roots.reduce((sum, row) => sum + (row.cost_usd ?? 0), 0),
+        4,
+      );
+      const daily = await listUsageDaily({ agentGroupId: group.id });
+      expect(daily.reduce((sum, row) => sum + row.turns, 0)).toBe(turns.n);
+      expect(daily.reduce((sum, row) => sum + row.input_tokens!, 0)).toBe(totals.input);
+      expect(daily.reduce((sum, row) => sum + row.output_tokens!, 0)).toBe(totals.output);
+      expect(daily.reduce((sum, row) => sum + row.cost_usd!, 0)).toBeCloseTo(totals.cost, 12);
+    } finally {
+      out.close();
+    }
   },
   175000,
 );

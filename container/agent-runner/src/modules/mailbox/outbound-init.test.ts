@@ -26,6 +26,28 @@ afterEach(() => {
 });
 
 describe('outbound DB initialization', () => {
+  it.each([false, true])('installs OpenCode 2 accounting before provider setup (existing=%s)', (existing) => {
+    const file = tempDbPath();
+    const db = new Database(file);
+    applyOutboundPragmas(db);
+    if (existing) {
+      db.exec(`CREATE TABLE turn_usage(id INTEGER PRIMARY KEY, provider TEXT, model TEXT, ts TEXT);
+        INSERT INTO turn_usage VALUES(1,'opencode','sample','2026-01-01T00:00:00.000Z')`);
+    }
+    ensureNanoclawOutboundSchema(db);
+    expect(db.prepare("SELECT name FROM sqlite_schema WHERE type='table' AND name GLOB 'opencode2_*' ORDER BY name").all())
+      .toEqual(['idle_scan','launches','notifications','periods','prompt_reservations','turns','usage_checkpoint','usage_journal']
+        .map((suffix) => ({ name: 'opencode2_' + suffix })));
+    db.exec("INSERT INTO opencode2_turns(owner_key,turn_id) VALUES ('msg_orchid','turn_orchid')");
+    db.close();
+    using reopened = new Database(file);
+    applyOutboundPragmas(reopened);
+    ensureNanoclawOutboundSchema(reopened);
+    expect(reopened.prepare('SELECT turn_id FROM opencode2_turns').get()).toEqual({turn_id:'turn_orchid'});
+    expect(reopened.prepare('SELECT provider,supplemental FROM turn_usage').all())
+      .toEqual(existing ? [{provider:'opencode',supplemental:0}] : []);
+  });
+
   it('waits out a sibling process holding the outbound lock instead of failing at journal_mode', async () => {
     const dbPath = tempDbPath();
     const seed = new Database(dbPath);

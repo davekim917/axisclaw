@@ -19,7 +19,14 @@
  * The runtime is a fake listing plus fake waiter processes; the coordination
  * accessors, the mailbox and the central DB are real (src/test-fixtures/claim-harness.ts).
  */
+import { execFileSync } from 'node:child_process';
+import fs from 'node:fs';
+import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+
+import { network, policy, settings } from './test-fixtures/workgroup-egress.js';
+
+const vpn = vi.hoisted(() => ({ id: '', inspect: vi.fn() }));
 
 const { TEST_DATA_DIR, TEST_GROUPS_DIR } = vi.hoisted(() => {
   const root = uniqueTmpRoot('container-adoption');
@@ -30,6 +37,13 @@ vi.mock('./config.js', async (importOriginal) => ({
   ...(await importOriginal<typeof import('./config.js')>()),
   DATA_DIR: TEST_DATA_DIR,
   GROUPS_DIR: TEST_GROUPS_DIR,
+  get WORKGROUP_EGRESS_ID() {
+    return vpn.id || undefined;
+  },
+  get WORKGROUP_EGRESS() {
+    return vpn.id ? JSON.stringify(policy) : undefined;
+  },
+  EGRESS_LOCKDOWN: false,
   // Small enough for the concurrency-cap case, large enough that no other
   // case here ever holds three containers at once.
   MAX_CONCURRENT_CONTAINERS: 3,
@@ -42,6 +56,10 @@ vi.mock('./log.js', () => ({
   setLogScrubber: vi.fn(),
   isSurvivableIoError: vi.fn(() => false),
   log: { debug: vi.fn(), info: vi.fn(), warn: vi.fn(), error: vi.fn(), fatal: vi.fn() },
+}));
+
+vi.mock('./notify-owner.js', () => ({
+  notifyOwner: vi.fn(async () => ({ code: 0, message: 'notified' })),
 }));
 
 /**
@@ -117,6 +135,7 @@ vi.mock('./container-runtime.js', async (importOriginal) => ({
   // The fall-through spawn case creates a real ChildProcess that ENOENTs into
   // the real close/error finalization; nothing leaves the process.
   CONTAINER_RUNTIME_BIN: ABSENT_CONTAINER_RUNTIME_BIN,
+  runRuntime: vpn.inspect,
   listInstallContainersWithScope: () => fakes.list(),
   stopContainer: (name: string) => {
     if (fakes.stopFails) throw new Error('docker stop failed');
@@ -274,10 +293,14 @@ import {
 import { resolveContainerResources } from './container-resources.js';
 import { killContainerHard } from './container-runtime.js';
 import { closeDb, getDb } from './db/connection.js';
+import { deliverSessionMessages, setDeliveryAdapter } from './delivery.js';
 import { getSessionClaim } from './db/coordination.js';
 import { getHostInstanceId, stopHostInstanceLease } from './host-instance.js';
 import { log } from './log.js';
+import { outboundDbPath } from './mailbox/sqlite/paths.js';
+import { openOutboundDbWritable } from './modules/mailbox/openers.js';
 import { openPreview, previewStatus } from './modules/preview/service.js';
+import { notifyOwner } from './notify-owner.js';
 import { withExistingMailboxSession } from './session-manager.js';
 import {
   CLAIM_HARNESS_AGENT_GROUP_ID,
@@ -354,6 +377,8 @@ async function drainAdopted(): Promise<void> {
 describe('adoptRunningSessions', () => {
   beforeEach(async () => {
     fakes.reset();
+    vpn.id = '';
+    vpn.inspect.mockReset();
     memoryStub.reset();
     vi.mocked(killContainerHard).mockClear();
     hooks.claimWriteFails = false;
@@ -404,6 +429,65 @@ describe('adoptRunningSessions', () => {
     ]);
   });
 
+  it.each(['current', 'default', 'stale label', 'extra route', 'unreadable', 'unrelated'])(
+    'checks the claimed survivor network at enrollment (%s)',
+    async (kind) => {
+      vpn.id = kind === 'unrelated' ? 'another-group' : WORKGROUP_ID;
+      const id = 'sess-network';
+      await seedSession(TEST_DATA_DIR, id);
+      const entry = survivor(id);
+      if (kind === 'stale label') entry.workgroupId = 'previous';
+      fakes.listing = [entry];
+      fakes.running.add(entry.name);
+      const actual: unknown[] = [...settings];
+      if (kind === 'default' || kind === 'stale label') actual[0] = { bridge: { NetworkID: 'd'.repeat(64) } };
+      if (kind === 'extra route') actual[0] = { 'wg-blue': { NetworkID: network.Id }, bridge: {} };
+      vpn.inspect.mockResolvedValueOnce(JSON.stringify(network));
+      if (kind === 'unreadable') vpn.inspect.mockRejectedValueOnce(new Error('no inspection'));
+      else vpn.inspect.mockResolvedValueOnce(JSON.stringify(actual));
+      const result = await adoptRunningSessions({ list: fakes.list });
+      if (kind === 'unrelated') expect(vpn.inspect).not.toHaveBeenCalled();
+      else
+        expect(vpn.inspect).toHaveBeenLastCalledWith(
+          ['container', 'inspect', entry.name, '--format', expect.any(String)],
+          expect.any(Number),
+        );
+      if (kind === 'current' || kind === 'unrelated') {
+        expect(result.adopted).toBe(1);
+        expect(fakes.stopped).toEqual([]);
+        return;
+      }
+      expect(result).toMatchObject({ adopted: 0, stopped: 1, pendingClaim: 0 });
+      expect(fakes.stopped).toEqual([entry.name]);
+      expect(warnings('Adoption refused — stopping a survivor with unverified VPN egress')).toHaveLength(1);
+      expect((await getSessionClaim(id))?.claimed_by).toBeNull();
+      expect(memoryStub.reservedMb()).toBe(0);
+      expect(isContainerRunning(id)).toBe(false);
+    },
+  );
+
+  it('checks VPN on claim retry and retains ownership if a stale survivor will not stop', async () => {
+    vpn.id = WORKGROUP_ID;
+    const id = 'sess-vpn-pending';
+    await seedSession(TEST_DATA_DIR, id);
+    const entry = survivor(id);
+    fakes.listing = [entry];
+    fakes.running.add(entry.name);
+    hooks.claimWriteFails = true;
+    await adoptRunningSessions({ list: fakes.list });
+    expect(vpn.inspect).not.toHaveBeenCalled();
+    expect(fakes.stopped).toEqual([]);
+    hooks.claimWriteFails = false;
+    vpn.inspect.mockRejectedValue(new Error('bridge absent'));
+    fakes.stopFails = true;
+    await wakeContainer(callerSnapshot(id));
+    expect(vpn.inspect).toHaveBeenCalled();
+    expect(hasPendingAdoption(id)).toBe(true);
+    expect(isContainerRunning(id)).toBe(false);
+    expect((await getSessionClaim(id))?.claimed_by).toBe(getHostInstanceId());
+    expect(infos('Spawning container')).toEqual([]);
+  });
+
   it('a container whose session is archived is stopped, not adopted', async () => {
     await seedSession(TEST_DATA_DIR, 'sess-archived', { archivedAt: '2026-09-04T00:00:00.000Z' });
     fakes.listing = [survivor('sess-archived')];
@@ -415,6 +499,67 @@ describe('adoptRunningSessions', () => {
     expect(isContainerRunning('sess-archived')).toBe(false);
     expect(fakes.waiters).toEqual([]);
     expect(await getSessionClaim('sess-archived')).toBeUndefined();
+  });
+
+  it('delivers a login refusal from an adopted container with an id issued by the previous host', async () => {
+    const sessionId = 'sess-adopt-codex';
+    await seedSession(TEST_DATA_DIR, sessionId);
+    const db = await getDb().get<{ file: string }>("SELECT file FROM pragma_database_list WHERE name = 'main'");
+    const home = path.join(TEST_DATA_DIR, '.codex-containers-workgroup-wg-session-claim');
+    fs.mkdirSync(home, { recursive: true });
+    fs.writeFileSync(path.join(home, '.login-generation'), 'invented-previous-sign-in');
+    allowSubprocess([process.execPath]);
+    const ids = JSON.parse(
+      execFileSync(
+        process.execPath,
+        [
+          '--import',
+          'tsx',
+          '--input-type=module',
+          '--eval',
+          `import { initDb, closeDb } from './src/db/connection.ts';
+         import { codexAccountAt, issueCodexLoginIds } from './src/codex-accounts.ts';
+         const [file, sessionId, home] = process.argv.slice(1);
+         await initDb(file, { role: 'test' });
+         console.log(JSON.stringify(await issueCodexLoginIds(sessionId, [codexAccountAt(home, 0)])));
+         await closeDb();`,
+          db!.file,
+          sessionId,
+          home,
+        ],
+        { encoding: 'utf8', timeout: 15_000 },
+      ),
+    ) as Record<string, string>;
+    const loginId = ids['/home/node/.codex'];
+    expect(loginId).toBeTruthy();
+
+    fakes.listing = [survivor(sessionId)];
+    expect(await adoptRunningSessions({ list: fakes.list })).toMatchObject({ adopted: 1 });
+    expect(isAdoptedContainer(sessionId)).toBe(true);
+
+    const writer = openOutboundDbWritable(outboundDbPath(CLAIM_HARNESS_AGENT_GROUP_ID, sessionId));
+    try {
+      writer
+        .prepare('INSERT INTO messages_out (id, timestamp, kind, content) VALUES (?, ?, ?, ?)')
+        .run(
+          'out-refusal',
+          new Date().toISOString(),
+          'system',
+          JSON.stringify({ action: 'codex_login_refused', loginId }),
+        );
+    } finally {
+      writer.close();
+    }
+    await import('./modules/provider-fallback/index.js');
+    const deliver = vi.fn(async () => undefined);
+    setDeliveryAdapter({ deliver });
+    vi.mocked(notifyOwner).mockClear();
+    expect(await deliverSessionMessages(callerSnapshot(sessionId))).toBe('clean');
+    expect(notifyOwner).toHaveBeenCalledExactlyOnceWith({
+      title: `Codex container login refused: ${home}`,
+      body: expect.stringContaining('workgroup:wg-session-claim'),
+    });
+    expect(deliver).not.toHaveBeenCalled();
   });
 
   it('a listed container outside the survivable partition is stopped, not adopted', async () => {

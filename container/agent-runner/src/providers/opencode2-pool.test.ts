@@ -28,7 +28,7 @@ function fixture() {
       stopped.abort();
     };
     signal.addEventListener('abort', () => void close(), { once: true });
-    return { cwd, signal: stopped.signal, close } as Awaited<ReturnType<OpenLease>>;
+    return { cwd, signal: stopped.signal, close, isReaped: () => stopped.signal.aborted } as Awaited<ReturnType<OpenLease>>;
   });
   const pool = openCode2Pool(
     {
@@ -89,6 +89,33 @@ it('cleans failed handoffs and skips a cancelled queued replacement', async () =
   await next;
   expect(f.calls).toEqual(['start fail', 'start next', 'run next']);
   expect(f.files.every((file) => !fs.existsSync(path.dirname(file)))).toBe(true);
+  f.lifetime.abort();
+});
+
+it('stays guarded when an opener fails without cleanup evidence', async () => {
+  const f = fixture();
+  f.ready.resolve();
+  await expect(f.run('fail')).rejects.toThrow('startup error');
+  await Promise.resolve();
+  expect(f.pool.busy).toBe(false);
+  expect(f.pool.offline).toBe(false);
+  f.lifetime.abort();
+});
+
+it('waits for a timed-out close to confirm cleanup before allowing offline recovery', async () => {
+  const f = fixture();
+  f.ready.resolve();
+  const stale = await f.run('first');
+  let reaped = false;
+  stale.isReaped = () => reaped;
+  stale.close = mock(async () => {
+    throw new Error('cleanup incomplete');
+  });
+  await expect(f.run('replacement')).rejects.toThrow('cleanup incomplete');
+  await Promise.resolve();
+  expect(f.pool.offline).toBe(false);
+  reaped = true;
+  expect(f.pool.offline).toBe(true);
   f.lifetime.abort();
 });
 

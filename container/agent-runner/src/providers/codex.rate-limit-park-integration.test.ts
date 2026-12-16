@@ -34,6 +34,8 @@ const ORIGINAL_ENV = {
   FAKE_CODEX_PUSH_WEEKLY_BY_INSTANCE: process.env.FAKE_CODEX_PUSH_WEEKLY_BY_INSTANCE,
   FAKE_CODEX_SILENT_INIT_INSTANCES: process.env.FAKE_CODEX_SILENT_INIT_INSTANCES,
   CODEX_START_HOME: process.env.CODEX_START_HOME,
+  NANOCLAW_CODEX_LOGIN_IDS: process.env.NANOCLAW_CODEX_LOGIN_IDS,
+  FAKE_CODEX_REFUSE_FIRST_LOGIN: process.env.FAKE_CODEX_REFUSE_FIRST_LOGIN,
   CODEX_INIT_TIMEOUT_MS: process.env.CODEX_INIT_TIMEOUT_MS,
   NANOCLAW_HEARTBEAT_PATH: process.env.NANOCLAW_HEARTBEAT_PATH,
 };
@@ -159,6 +161,21 @@ lines.on('line', (line) => {
   if (request.method === 'turn/start') {
     const turnId = 'turn-' + instance;
     send({ id: request.id, result: { turn: { id: turnId } } });
+    if (instance === 1 && process.env.FAKE_CODEX_REFUSE_FIRST_LOGIN) {
+      send({ method: 'thread/status/changed', params: { threadId: 'thread-1', status: { type: 'systemError' } } });
+      if (process.env.FAKE_CODEX_REFUSE_FIRST_LOGIN === 'unauthorized') {
+        // The fixture releases this write only after the provider yields activity for the status above.
+        const waitForStatusRead = setInterval(() => {
+          if (!fs.existsSync(process.env.FAKE_CODEX_STATE + '.status-read')) return;
+          clearInterval(waitForStatusRead);
+          send({ method: 'error', params: {
+            threadId: 'thread-1', turnId, willRetry: false,
+            error: { message: 'Token has been invalidated', codexErrorInfo: 'unauthorized' },
+          } });
+        }, 5);
+      }
+      return;
+    }
     send({ method: 'turn/started', params: { threadId: 'thread-1', turn: { id: turnId, status: 'inProgress', items: [] } } });
     setTimeout(() => {
       // A sparse rolling push mid-turn: only the weekly window, one point up.
@@ -210,6 +227,7 @@ async function run(opts: {
   startHome?: string;
   /** Instances that never answer `initialize` (comma list); the init timeout drops to 200ms when set. */
   silentInitInstances?: string;
+  refuseFirstLogin?: 'unauthorized' | 'status-only';
 }): Promise<Run> {
   const binDir = path.join(tmpDir, 'bin');
   const codexHome = path.join(tmpDir, 'codex-home');
@@ -222,6 +240,10 @@ async function run(opts: {
   process.env.PATH = `${binDir}:${process.env.PATH ?? ''}`;
   process.env.FAKE_CODEX_SYSTEM_HOOKS = SYSTEM_HOOKS;
   process.env.CODEX_HOME = codexHome;
+  if (opts.refuseFirstLogin) {
+    process.env.FAKE_CODEX_REFUSE_FIRST_LOGIN = opts.refuseFirstLogin;
+    process.env.NANOCLAW_CODEX_LOGIN_IDS = JSON.stringify({ [codexHome]: 'invented-primary-login-id' });
+  }
   if (opts.fallbackHomes) process.env.CODEX_FALLBACK_HOMES = opts.fallbackHomes.join(':');
   else delete process.env.CODEX_FALLBACK_HOMES;
   process.env.FAKE_CODEX_STATE = statePath;
@@ -260,6 +282,13 @@ async function run(opts: {
     try {
       for await (const event of query.events) {
         events.push(event as Run['events'][number]);
+        if (
+          opts.refuseFirstLogin === 'unauthorized' &&
+          event.type === 'activity' &&
+          !fs.existsSync(statePath + '.status-read')
+        ) {
+          fs.writeFileSync(statePath + '.status-read', '');
+        }
         if (event.type === 'result' && turnsLeft > 0) {
           turnsLeft--;
           query.push('and the next task');
@@ -379,6 +408,37 @@ describe('Codex rate-limit read → park through gen()', () => {
       ['acct-1', 'codex:codex-home', 0.95],
       ['acct-2', 'codex:codex-fallback-1', 0.3],
     ]);
+  }, 5_000);
+
+  it('reports the primary sign-in refusal even when a shared fallback finishes the turn', async () => {
+    const fallbackHome = path.join(tmpDir, 'codex-fallback-1');
+    fs.mkdirSync(fallbackHome, { recursive: true });
+    const { events, spawned } = await run({
+      weeklyByInstance: '30,30',
+      fallbackHomes: [fallbackHome],
+      refuseFirstLogin: 'unauthorized',
+    });
+    expect(spawned).toBe(2);
+    const refusal = events.findIndex((e) => e.type === 'codex_login_refused');
+    expect(events[refusal]).toEqual({ type: 'codex_login_refused', loginId: 'invented-primary-login-id' });
+    expect(events.findIndex((e) => e.type === 'result')).toBeGreaterThan(refusal);
+    expect(events.some((e) => e.type === 'codex_account_exhausted')).toBe(false);
+  }, 5_000);
+
+  it('still recovers from a systemError status with no terminal detail', async () => {
+    const fallbackHome = path.join(tmpDir, 'codex-fallback-1');
+    fs.mkdirSync(fallbackHome, { recursive: true });
+    const { events, spawned } = await run({
+      weeklyByInstance: '30,30',
+      fallbackHomes: [fallbackHome],
+      refuseFirstLogin: 'status-only',
+    });
+    expect(spawned).toBe(2);
+    expect(events.some((e) => e.type === 'progress' && String(e.message).includes('rotating (system_error)'))).toBe(
+      true,
+    );
+    expect(events.some((e) => e.type === 'codex_login_refused')).toBe(false);
+    expect(events.some((e) => e.type === 'result')).toBe(true);
   }, 5_000);
 
   it('a host start hint puts the first app-server on the fallback: one spawn, no rotation, the primary never read', async () => {

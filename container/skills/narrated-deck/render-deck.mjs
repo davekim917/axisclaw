@@ -7,8 +7,7 @@
  *                        [--no-mp4] [--no-html]
  *
  * Pipeline: each slide's visual becomes a 1920x1080 image (HTML fragment via
- * headless Chromium, a json-render spec via the json-render plugin, or an
- * existing image); each slide's narration becomes speech via ElevenLabs
+ * headless Chromium, or an existing image); each slide's narration becomes speech via ElevenLabs
  * through the OneCLI gateway (curl — the gateway injects the key). The voice
  * leaves only ~0.25s between sentences, which sounds rushed, so each clip's
  * sentence and paragraph breaks are lengthened to `pauses` using ElevenLabs'
@@ -41,7 +40,6 @@ const TAIL_S = 0.6;
 const SILENT_WPM = 160;
 // Discord's default bot upload cap is 10 MB; stay under it with headroom.
 export const CHAT_UPLOAD_LIMIT_BYTES = Math.floor(9.5 * 1024 * 1024);
-const JSON_RENDER_CLI = process.env.NARRATED_DECK_JSON_RENDER || '/workspace/plugins/json-render/bin/render-spec.mjs';
 const CHROMIUM = process.env.NARRATED_DECK_CHROMIUM || 'chromium';
 const TTS_URL = 'https://api.elevenlabs.io/v1/text-to-speech';
 
@@ -120,15 +118,17 @@ export function validateDeck(deck) {
       totalWords += n;
       if (n > 150) warnings.push(`${at}: narration is ${n} words (~${Math.round((n / SILENT_WPM) * 60)}s) — split it`);
     }
-    const kinds = ['html', 'image', 'jsonRender'].filter((k) => slide[k] !== undefined);
+    const retired = slide.jsonRender !== undefined;
+    if (retired) {
+      errors.push(`${at}.jsonRender: json-render slides are retired; render the card as an html or image slide`);
+    }
+    const kinds = ['html', 'image'].filter((k) => slide[k] !== undefined);
     if (kinds.length !== 1) {
-      errors.push(`${at}: needs exactly one of html | image | jsonRender (got ${kinds.join(', ') || 'none'})`);
+      if (!retired || kinds.length > 0) errors.push(`${at}: needs exactly one of html | image (got ${kinds.join(', ') || 'none'})`);
     } else if (kinds[0] === 'html' && (typeof slide.html !== 'string' || !slide.html.trim())) {
       errors.push(`${at}.html: must be a non-empty HTML fragment`);
     } else if (kinds[0] === 'image' && (typeof slide.image !== 'string' || !slide.image.trim())) {
       errors.push(`${at}.image: must be a file path`);
-    } else if (kinds[0] === 'jsonRender' && (typeof slide.jsonRender !== 'object' || slide.jsonRender === null)) {
-      errors.push(`${at}.jsonRender: must be a json-render spec object`);
     }
     if (slide.label !== undefined && typeof slide.label !== 'string') errors.push(`${at}.label: must be a string`);
   });
@@ -398,19 +398,9 @@ async function renderVisual(slide, i, ctx) {
     );
     const overflow = await screenshotHtml(htmlFile, png, path.join(ctx.tmpDir, `chrome-${n}`));
     if (overflow) ctx.warnings.push(`slides[${i}]: content overflows the slide and is clipped — cut it down`);
-  } else if (slide.image !== undefined) {
+  } else {
     const src = path.isAbsolute(slide.image) ? slide.image : path.resolve(ctx.deckDir, slide.image);
     await fitImage(src, png, background);
-  } else {
-    if (!fs.existsSync(JSON_RENDER_CLI)) {
-      throw new Error(`slides[${i}].jsonRender: json-render plugin not found at ${JSON_RENDER_CLI}`);
-    }
-    const spec = path.join(ctx.slidesDir, `${n}.spec.json`);
-    const raw = path.join(ctx.tmpDir, `${n}-json-render.png`);
-    fs.writeFileSync(spec, JSON.stringify(slide.jsonRender, null, 2));
-    await run('node', [JSON_RENDER_CLI, 'validate', spec]);
-    await run('node', [JSON_RENDER_CLI, 'render', spec, '-o', raw]);
-    await fitImage(raw, png, background);
   }
   return png;
 }

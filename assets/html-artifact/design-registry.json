@@ -1,0 +1,7 @@
+{
+  "default": {
+    "marker": "html-artifact design system v1",
+    "stylesheet": "system.css",
+    "fallback": "/workspace/plugins/html-artifact/skills/html-artifact/assets/system.css"
+  }
+}

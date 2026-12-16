@@ -1,0 +1,29 @@
+table ip tunnel {
+  chain prerouting {
+    type nat hook prerouting priority dstnat; policy accept;
+    iifname $lan ip saddr $subnet ip daddr $router tcp dport 10255 dnat to $hostgw
+  }
+  chain forward {
+    type filter hook forward priority filter; policy drop;
+    iifname $lan oifname $uplink ct status dnat ip daddr $hostgw tcp dport 10255 accept
+    iifname $uplink oifname $lan ct status dnat ct state established accept
+    iifname $lan oifname "wg0" ip saddr $subnet accept
+    iifname "wg0" oifname $lan ct state established,related accept
+  }
+  chain output {
+    type filter hook output priority filter; policy drop;
+    oifname { "lo", "wg0" } accept
+    oifname $uplink meta mark 51820 ip daddr $peer udp dport $port accept
+    oifname $lan ip protocol icmp accept
+  }
+  chain input {
+    type filter hook input priority filter; policy drop;
+    iifname "lo" accept
+    ct state established,related accept
+  }
+  chain postrouting {
+    type nat hook postrouting priority srcnat; policy accept;
+    ip saddr $subnet oifname $uplink ct status dnat ip daddr $hostgw tcp dport 10255 masquerade
+    ip saddr $subnet oifname "wg0" masquerade
+  }
+}

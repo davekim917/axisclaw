@@ -3,12 +3,17 @@
  * result seam. A row with NULL token columns still counts the turn, keeping coverage gaps visible. Column
  * names are a fixed contract with the host's usage_daily / turn_usage rollup: do not rename.
  */
+import type { Database } from 'bun:sqlite';
+import type { Charge } from '../../providers/opencode2-charge-source.js';
 import { getOutboundDb } from '../../mailbox/sqlite/connection.js';
 import type { TurnContext, TurnUsageInfo } from '../../providers/types.js';
 
 export interface TurnUsageRow {
   id: number;
   ts: string;
+  usage_key: string | null;
+  turn_credit: number;
+  supplemental: number;
   provider: string;
   model: string | null;
   turn_id: string | null;
@@ -175,34 +180,12 @@ function recordModelUsage(
   const effectiveUsage = counterKey === null ? usage : toTurnDelta(usage, counterScope, counterKey);
   if (counterKey !== null && isUnusedModelEntry(effectiveUsage)) return effectiveUsage;
   try {
-    // bun:sqlite named params need the `$` prefix in the JS keys too.
-    getOutboundDb()
-      .prepare(
-        `INSERT INTO turn_usage (ts, provider, model, turn_id, steps, duration_ms, trigger, rate_limit_type, rate_limit_utilization, rate_limit_resets_at, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, cost_usd, effort, effort_requested, context_start_tokens, compactions_json)
-         VALUES ($ts, $provider, $model, $turn_id, $steps, $duration_ms, $trigger, $rate_limit_type, $rate_limit_utilization, $rate_limit_resets_at, $input_tokens, $output_tokens, $cache_read_tokens, $cache_write_tokens, $cost_usd, $effort, $effort_requested, $context_start_tokens, $compactions_json)`,
-      )
-      .run({
-        $ts: new Date().toISOString(),
-        $provider: provider,
-        $model: effectiveUsage.model ?? null,
-        $turn_id: meta.turnId ?? null,
-        $steps: meta.steps ?? null,
-        $duration_ms: meta.durationMs ?? null,
-        $trigger: meta.trigger ?? null,
-        $rate_limit_type: meta.rateLimitType ?? null,
-        $rate_limit_utilization: meta.rateLimitUtilization ?? null,
-        $rate_limit_resets_at: meta.rateLimitResetsAt ?? null,
-        $input_tokens: effectiveUsage.inputTokens ?? null,
-        $output_tokens: effectiveUsage.outputTokens ?? null,
-        $cache_read_tokens: effectiveUsage.cacheReadTokens ?? null,
-        $cache_write_tokens: effectiveUsage.cacheWriteTokens ?? null,
-        $cost_usd: effectiveUsage.costUsd ?? null,
-        // Per-ROW from the untouched `usage`: effort is not a counter, so the delta transform must not touch it.
-        $effort: usage.effort ?? null,
-        $effort_requested: usage.effortRequested ?? null,
-        $context_start_tokens: meta.context?.startTokens ?? null,
-        $compactions_json: meta.context ? JSON.stringify(meta.context.compactions) : null,
-      });
+    if (provider === 'opencode2') {
+      if (!meta.turnId) throw new Error('Missing OpenCode 2 result identity');
+      // Receipts alone carry measured usage, even if the result is replayed after a crash.
+      const { model, effort, effortRequested } = usage;
+      insertUsage(getOutboundDb(), provider, { model, effort, effortRequested }, meta, 'result:' + meta.turnId);
+    } else insertUsage(getOutboundDb(), provider, effectiveUsage, meta);
   } catch (err) {
     console.error(`[turn-usage] Failed to record turn usage: ${err instanceof Error ? err.message : String(err)}`);
     return; // baseline stays put — the next successful turn absorbs this one's tokens
@@ -213,4 +196,83 @@ function recordModelUsage(
 /** For tests/diagnostics — reads back all rows in insertion order. */
 export function getTurnUsageRows(): TurnUsageRow[] {
   return getOutboundDb().prepare('SELECT * FROM turn_usage ORDER BY id ASC').all() as TurnUsageRow[];
+}
+
+export function recordOpenCode2Charge(db: Database, charge: Charge): void {
+  if (!db.inTransaction) throw new Error('OpenCode 2 usage must commit with its receipt');
+  const usage = charge.usage;
+  const cost = usage ? Number(usage.costUsd) : null;
+  if (cost !== null && (!Number.isFinite(cost) || (cost === 0 && /[1-9]/.test(usage!.costUsd.split(/[eE]/)[0]))))
+    throw new Error('OpenCode 2 cost outside SQLite REAL range');
+  const turnId = charge.kind === 'step' || charge.kind === 'auxiliary' ? charge.turnId : null;
+  const supplemental = !!turnId && (charge.kind === 'auxiliary' || (charge.kind === 'step' && (charge.parentID !== null || !!charge.synthetic)));
+  const output = usage ? usage.output + usage.reasoning : null;
+  if (output !== null && !Number.isSafeInteger(output)) throw new Error('Invalid OpenCode 2 output token total');
+  const written = insertUsage(
+    db,
+    'opencode2',
+    {
+      model: charge.model,
+      effort: charge.kind === 'step' ? charge.effort : null,
+      effortRequested: charge.kind === 'step' ? charge.effortRequested : null,
+      inputTokens: usage?.input,
+      outputTokens: output,
+      cacheReadTokens: usage?.cacheRead,
+      cacheWriteTokens: usage?.cacheWrite,
+      costUsd: cost,
+    },
+    { ...NO_TURN_META, turnId },
+    'charge:' + charge.id,
+    charge.ts,
+    !!turnId && !supplemental,
+    supplemental,
+  );
+  if (written !== 1) throw new Error('OpenCode 2 charge insert was skipped');
+}
+
+function insertUsage(
+  db: Database,
+  provider: string,
+  usage: TurnUsageInfo,
+  meta: TurnMeta,
+  key: string | null = null,
+  timestamp = new Date().toISOString(),
+  eligible = true,
+  supplemental = false,
+): number {
+  // bun:sqlite named params need the `$` prefix in the JS keys too.
+  return db
+    .prepare(
+      `INSERT INTO turn_usage (ts, provider, model, turn_id, steps, duration_ms, trigger, rate_limit_type, rate_limit_utilization, rate_limit_resets_at, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, cost_usd, effort, effort_requested, context_start_tokens, compactions_json, usage_key, supplemental, turn_credit)
+         VALUES ($ts, $provider, $model, $turn_id, $steps, $duration_ms, $trigger, $rate_limit_type, $rate_limit_utilization, $rate_limit_resets_at, $input_tokens, $output_tokens, $cache_read_tokens, $cache_write_tokens, $cost_usd, $effort, $effort_requested, $context_start_tokens, $compactions_json, $usage_key, $supplemental,
+           CASE WHEN $eligible=0 THEN 0 WHEN $provider!='opencode2' THEN 1 ELSE NOT EXISTS (
+             SELECT 1 FROM turn_usage WHERE provider='opencode2' AND turn_id=$turn_id AND turn_credit=1 AND usage_key IS NOT NULL
+           ) END)
+         ON CONFLICT(usage_key) WHERE provider='opencode2' DO NOTHING`,
+    )
+    .run({
+      $ts: timestamp,
+      $usage_key: key,
+      $eligible: eligible ? 1 : 0,
+      $supplemental: supplemental ? 1 : 0,
+      $provider: provider,
+      $model: usage.model ?? null,
+      $turn_id: meta.turnId ?? null,
+      $steps: meta.steps ?? null,
+      $duration_ms: meta.durationMs ?? null,
+      $trigger: meta.trigger ?? null,
+      $rate_limit_type: meta.rateLimitType ?? null,
+      $rate_limit_utilization: meta.rateLimitUtilization ?? null,
+      $rate_limit_resets_at: meta.rateLimitResetsAt ?? null,
+      $input_tokens: usage.inputTokens ?? null,
+      $output_tokens: usage.outputTokens ?? null,
+      $cache_read_tokens: usage.cacheReadTokens ?? null,
+      $cache_write_tokens: usage.cacheWriteTokens ?? null,
+      $cost_usd: usage.costUsd ?? null,
+      // Per-ROW from the untouched `usage`: effort is not a counter, so the delta transform must not touch it.
+      $effort: usage.effort ?? null,
+      $effort_requested: usage.effortRequested ?? null,
+      $context_start_tokens: meta.context?.startTokens ?? null,
+      $compactions_json: meta.context ? JSON.stringify(meta.context.compactions) : null,
+    }).changes;
 }

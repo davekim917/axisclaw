@@ -5,6 +5,9 @@ import path from 'path';
 import { DATA_DIR, GROUPS_DIR } from '../../config.js';
 import { openContainedFile, readOpenFile } from '../../contained-fs.js';
 import { getDb } from '../../db/connection.js';
+import { getSession } from '../../db/sessions.js';
+import { recordHtmlArtifactRefusal } from '../../delivery.js';
+import { htmlAttachmentRefusal } from '../../html-artifact.js';
 import { log } from '../../log.js';
 import { recentThreadMessages, type ThreadMessage } from '../../message-archive.js';
 import { scrubSecrets } from '../../secret-scrubber.js';
@@ -493,7 +496,14 @@ function verifyExactCanonicalDir(expected: string): string | null {
 
 interface AgentMessageBatch {
   agentGroupId: string;
+  channelType: string;
   messages: ThreadMessage[];
+}
+
+interface ArtifactSource {
+  agentGroupId: string;
+  channelType: string;
+  messageId: string;
 }
 
 function rootsForAgent(
@@ -537,25 +547,30 @@ function visitThreadArtifacts(
   batches: AgentMessageBatch[],
   folders: ReadonlyMap<string, string>,
   workgroupByAgent: ReadonlyMap<string, string | null>,
-  onArtifact: (entry: { id: string; fd: number; stat: fs.Stats; realPath: string; spec: ExtensionSpec }) => boolean,
+  onArtifact: (entry: {
+    id: string;
+    fd: number;
+    stat: fs.Stats;
+    realPath: string;
+    spec: ExtensionSpec;
+    workgroupId: string | null;
+    source: ArtifactSource;
+  }) => boolean,
 ): void {
   const seenIds = new Set<string>();
   const assistantEntries = batches
-    .flatMap(({ agentGroupId, messages }) =>
-      messages.filter((msg) => msg.role === 'assistant').map((msg) => ({ agentGroupId, msg })),
+    .flatMap(({ agentGroupId, channelType, messages }) =>
+      messages.filter((msg) => msg.role === 'assistant').map((msg) => ({ agentGroupId, channelType, msg })),
     )
     .sort((a, b) => b.msg.sentAt.localeCompare(a.msg.sentAt));
 
-  for (const { agentGroupId, msg } of assistantEntries) {
+  for (const { agentGroupId, channelType, msg } of assistantEntries) {
     FILE_REF_RE.lastIndex = 0;
     for (const match of msg.text.matchAll(FILE_REF_RE)) {
       const candidate = safeRelativeCandidate(match[0]);
       if (!candidate) continue;
-      const roots = rootsForAgent(
-        folders.get(agentGroupId),
-        workgroupByAgent.get(agentGroupId) ?? null,
-        candidate.preferWorkgroupArtifacts,
-      );
+      const workgroupId = workgroupByAgent.get(agentGroupId) ?? null;
+      const roots = rootsForAgent(folders.get(agentGroupId), workgroupId, candidate.preferWorkgroupArtifacts);
       if (roots.length === 0) continue;
 
       for (const realRoot of roots) {
@@ -574,7 +589,15 @@ function visitThreadArtifacts(
               const id = createHash('sha256').update(opened.realPath).digest('base64url').slice(0, 16);
               if (!seenIds.has(id)) {
                 seenIds.add(id);
-                stop = onArtifact({ id, fd: opened.fd, stat: opened.stat, realPath: opened.realPath, spec });
+                stop = onArtifact({
+                  id,
+                  fd: opened.fd,
+                  stat: opened.stat,
+                  realPath: opened.realPath,
+                  spec,
+                  workgroupId,
+                  source: { agentGroupId, channelType, messageId: msg.id },
+                });
               }
             }
           }
@@ -644,7 +667,7 @@ function collectAgentMessageBatches(
     } catch {
       rows = [];
     }
-    batches.push({ agentGroupId: agent.agentGroupId, messages: rows });
+    batches.push({ agentGroupId: agent.agentGroupId, channelType: agent.channelType, messages: rows });
     for (const row of rows) {
       if (seen.has(row.id)) continue;
       seen.add(row.id);
@@ -1042,20 +1065,55 @@ export async function readDeskArtifact(
   threadKey: string,
   artifactId: string,
   userId: string,
-): Promise<{ body: Buffer; contentType: string; name: string } | null> {
+): Promise<{ body: Buffer; contentType: string; name: string } | { refused: string } | null> {
   if (!/^[A-Za-z0-9_-]{8,32}$/.test(artifactId)) return null;
   const thread = await threadToRead(threadKey, userId, new Map(), { includeNonVoice: true, freshVisibility: true });
   if (!thread) return null;
 
   const groupDirs = await agentGroupDirs(thread.agents.map((a) => a.agentGroupId));
   const { batches } = collectAgentMessageBatches(thread.agents, thread.platformId, thread.threadId);
-  let result: { body: Buffer; contentType: string; name: string } | null = null;
-  visitThreadArtifacts(batches, groupDirs.folders, groupDirs.workgroups, ({ id, fd, stat, realPath, spec }) => {
-    if (id !== artifactId) return false;
-    const raw = stat.size > 0 ? readOpenFile(fd, stat.size) : Buffer.alloc(0);
-    const body = spec.text ? Buffer.from(scrubArtifactText(raw.toString('utf8')), 'utf8') : raw;
-    result = { body, contentType: spec.contentType, name: path.basename(realPath) };
-    return true;
-  });
-  return result;
+  const result: {
+    artifact?: {
+      file: { body: Buffer; contentType: string; name: string };
+      workgroupId: string | null;
+      source: ArtifactSource;
+    };
+  } = {};
+  visitThreadArtifacts(
+    batches,
+    groupDirs.folders,
+    groupDirs.workgroups,
+    ({ id, fd, stat, realPath, spec, workgroupId, source }) => {
+      if (id !== artifactId) return false;
+      const raw = stat.size > 0 ? readOpenFile(fd, stat.size) : Buffer.alloc(0);
+      const body = spec.text ? Buffer.from(scrubArtifactText(raw.toString('utf8')), 'utf8') : raw;
+      result.artifact = {
+        file: { body, contentType: spec.contentType, name: path.basename(realPath) },
+        workgroupId,
+        source,
+      };
+      return true;
+    },
+  );
+  if (!result.artifact) return null;
+  const { file, workgroupId, source } = result.artifact;
+  const issue = await htmlAttachmentRefusal([{ filename: file.name, data: file.body }], workgroupId);
+  if (!issue) return file;
+
+  const refused = scrubSecrets(issue);
+  const author = thread.agents.find(
+    (agent) => agent.agentGroupId === source.agentGroupId && agent.channelType === source.channelType,
+  );
+  if (author) {
+    await getSession(author.sessionId)
+      .then((session) =>
+        session
+          ? recordHtmlArtifactRefusal(session, `desk-artifact-${artifactId}-${source.messageId}`, refused)
+          : undefined,
+      )
+      .catch((err: unknown) =>
+        log.error('Desk artifact refusal could not be recorded', { sessionId: author.sessionId, err }),
+      );
+  }
+  return { refused };
 }

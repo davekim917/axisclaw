@@ -1,15 +1,13 @@
 import { execFileSync } from 'node:child_process';
-import { existsSync } from 'node:fs';
 import { mkdtemp, readFile, writeFile, mkdir } from 'node:fs/promises';
-import { homedir, tmpdir } from 'node:os';
+import { tmpdir } from 'node:os';
 import path from 'node:path';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 
 import {
   applySelectedUpdates,
   auditRepository,
   buildScheduledAuditGate,
-  CONTAINER_PLUGINS_ROOT,
   describeUpstreamPolicy,
   latestStableGitHubRelease,
   latestStableGitHubTag,
@@ -481,6 +479,144 @@ describe('audit rendering', () => {
       data: { summary: { unresolved: 1 } },
     });
   });
+});
+
+it('refuses either half of the OpenCode pair or different releases before any write', async () => {
+  const root = await mkdtemp(path.join(tmpdir(), 'paired-'));
+  const cli: AuditItem = {
+    id: 'docker:opencode2',
+    name: 'OpenCode 2',
+    kind: 'dockerfile-pin',
+    source: 'npm',
+    surface: 'container',
+    current: '2.0.0',
+    latest: '2.0.1',
+    status: 'outdated',
+  };
+  const client: AuditItem = {
+    ...cli,
+    id: 'bun:@opencode/client',
+    name: '@opencode/client',
+    kind: 'bun-dependency',
+    latest: '2.0.2',
+  };
+  for (const selectedIds of [[cli.id], [client.id], [cli.id, client.id]]) {
+    await expect(applySelectedUpdates({ repoRoot: root, items: [cli, client], selectedIds })).rejects.toThrow(
+      'together at the same version',
+    );
+  }
+});
+
+async function enrollmentFixture() {
+  const root = await mkdtemp(path.join(tmpdir(), 'enroll-'));
+  const runner = path.join(root, 'container/agent-runner');
+  await mkdir(runner, { recursive: true });
+  await mkdir(path.join(root, 'container/remotion'));
+  await writeFile(path.join(root, 'package.json'), '{}');
+  await writeFile(path.join(root, 'container/remotion/package.json'), '{}');
+  const manifest = path.join(runner, 'package.json');
+  await writeFile(manifest, JSON.stringify({ dependencies: { old: '1.0.0' } }));
+  const docker = path.join(root, 'container/Dockerfile');
+  const initial = 'ARG OLD=1.0.0\nARG NEW\n';
+  await writeFile(docker, initial);
+  await writeFile(
+    path.join(root, 'container/update-sources.json'),
+    JSON.stringify({
+      schemaVersion: 1,
+      dockerfile: [{ id: 'new', name: 'New', arg: 'NEW', source: { kind: 'npm', package: '@fixture/cli' } }],
+    }),
+  );
+  const selectedIds = ['docker:new', 'bun:@fixture/client'];
+  const audit = (latest: string) => auditRepository(root, async () => ({ 'dist-tags': { latest } }), selectedIds);
+  return { root, runner, manifest, docker, initial, selectedIds, audit };
+}
+
+it('restores a failed Bun enrollment and retries the same audited pair', async () => {
+  const { root, runner, manifest, docker, initial, selectedIds, audit } = await enrollmentFixture();
+  const lock = path.join(runner, 'bun.lock');
+  const original = await readFile(manifest, 'utf8');
+  await writeFile(lock, 'original lock');
+  const apply = async (fail: boolean) =>
+    applySelectedUpdates({
+      repoRoot: root,
+      items: await audit('2.0.0'),
+      selectedIds,
+      expectedVersions: Object.fromEntries(selectedIds.map((id) => [id, '2.0.0'])),
+      async run(command, cwd) {
+        expect(command).toEqual(['bun', 'install', '--lockfile-only']);
+        expect(JSON.parse(await readFile(path.join(cwd, 'package.json'), 'utf8')).dependencies['@fixture/client']).toBe(
+          '2.0.0',
+        );
+        await writeFile(path.join(cwd, 'bun.lock'), fail ? 'partial lock' : 'updated lock');
+        if (fail) throw new Error('Bun lock regeneration failed');
+      },
+    });
+  await expect(apply(true)).rejects.toThrow('Bun lock regeneration failed');
+  expect(await readFile(manifest, 'utf8')).toBe(original);
+  expect(await readFile(lock, 'utf8')).toBe('original lock');
+  expect(await readFile(docker, 'utf8')).toBe(initial);
+  await apply(false);
+  expect(await readFile(lock, 'utf8')).toBe('updated lock');
+  expect(await readFile(docker, 'utf8')).toBe(initial.replace('ARG NEW', 'ARG NEW=2.0.0'));
+  expect(JSON.parse(await readFile(manifest, 'utf8')).dependencies['@fixture/client']).toBe('2.0.0');
+});
+
+it('restores earlier mirrors and removes a new lock if a later mirror fails', async () => {
+  const { root, runner, manifest, docker, initial, selectedIds, audit } = await enrollmentFixture();
+  const sources = path.join(root, 'container/update-sources.json');
+  const config = JSON.parse(await readFile(sources, 'utf8'));
+  config.dockerfile[0].mirrors = ['versions.json', 'missing.json'].map((file) => ({
+    file,
+    jsonPath: ['cli'],
+    format: '{version}',
+  }));
+  await writeFile(sources, JSON.stringify(config));
+  const mirror = path.join(root, 'versions.json');
+  await writeFile(mirror, '{}');
+  const original = await readFile(manifest, 'utf8');
+  const lock = path.join(runner, 'bun.lock');
+  await expect(
+    applySelectedUpdates({
+      repoRoot: root,
+      items: await audit('2.0.0'),
+      selectedIds,
+      expectedVersions: Object.fromEntries(selectedIds.map((id) => [id, '2.0.0'])),
+      run: () => writeFile(lock, 'new lock'),
+    }),
+  ).rejects.toThrow('missing.json');
+  expect(await readFile(mirror, 'utf8')).toBe('{}');
+  expect(await readFile(manifest, 'utf8')).toBe(original);
+  expect(await readFile(docker, 'utf8')).toBe(initial);
+  await expect(readFile(lock)).rejects.toMatchObject({ code: 'ENOENT' });
+});
+
+it('enrolls only new stable pins at the audited version, preserving the previous CLI and SDK', async () => {
+  const { root, runner, manifest, docker, initial, selectedIds, audit } = await enrollmentFixture();
+  const blocked = await audit('2.0.0-rc.1');
+  expect(blocked.filter((item) => selectedIds.includes(item.id)).map((item) => item.status)).toEqual([
+    'blocked',
+    'blocked',
+  ]);
+  const items = await audit('2.0.0');
+  const run = vi.fn(async () => {});
+  const options = { repoRoot: root, selectedIds, items, run };
+  await expect(applySelectedUpdates(options)).rejects.toThrow('explicit stable');
+  await expect(
+    applySelectedUpdates({ ...options, expectedVersions: { 'docker:new': '2.0.0', 'bun:@fixture/client': '2.0.1' } }),
+  ).rejects.toThrow('rerun the audit');
+  expect(await readFile(docker, 'utf8')).toBe(initial);
+  expect(run).not.toHaveBeenCalled();
+  await applySelectedUpdates({
+    ...options,
+    expectedVersions: Object.fromEntries(selectedIds.map((id) => [id, '2.0.0'])),
+  });
+  expect(await readFile(docker, 'utf8')).toBe(initial.replace('ARG NEW', 'ARG NEW=2.0.0'));
+  expect(JSON.parse(await readFile(manifest, 'utf8')).dependencies).toEqual({
+    old: '1.0.0',
+    '@fixture/client': '2.0.0',
+  });
+  expect(run).toHaveBeenCalledWith(['bun', 'install', '--lockfile-only'], runner);
+  await expect(audit('2.0.1')).rejects.toThrow('new npm package');
 });
 
 describe('package successors', () => {
@@ -993,46 +1129,62 @@ describe('tracked repository update surfaces', () => {
 });
 
 describe('plugin version surface', () => {
-  it('reports a manifest-version bump as outdated and refuses to auto-apply it', async (ctx) => {
-    const root = path.resolve(import.meta.dirname, '..');
-    const sources = JSON.parse(await readFile(path.join(root, 'container', 'update-sources.json'), 'utf8')) as {
-      plugins?: Array<{ id: string; dir: string; repo: string; manifestPath: string; manifestDir?: string }>;
+  it('reports a manifest-version bump as outdated and refuses to auto-apply it', async () => {
+    const realRoot = path.resolve(import.meta.dirname, '..');
+    const root = await mkdtemp(path.join(tmpdir(), 'plugin-version-surface-'));
+    for (const rel of [
+      'package.json',
+      'container/agent-runner/package.json',
+      'container/remotion/package.json',
+      'container/Dockerfile',
+      'container/dependency-paths.json',
+    ]) {
+      await mkdir(path.dirname(path.join(root, rel)), { recursive: true });
+      await writeFile(path.join(root, rel), await readFile(path.join(realRoot, rel)));
+    }
+    const entry = {
+      id: 'fixture-plugin',
+      name: 'fixture (example-org/fixture-plugins)',
+      dir: 'fixture-plugins-version-surface/fixture',
+      repo: 'example-org/fixture-plugins',
+      manifestPath: 'fixture/.claude-plugin/plugin.json',
     };
-    const entry = sources.plugins?.[0];
-    expect(entry).toBeDefined();
+    const { codex: _codex, ...sources } = JSON.parse(
+      await readFile(path.join(realRoot, 'container', 'update-sources.json'), 'utf8'),
+    ) as Record<string, unknown>;
+    await writeFile(
+      path.join(root, 'container', 'update-sources.json'),
+      JSON.stringify({ ...sources, plugins: [entry] }),
+    );
+    const home = path.join(root, 'home');
+    const manifestDir = path.join(home, 'plugins', entry.dir, '.claude-plugin');
+    await mkdir(manifestDir, { recursive: true });
+    await writeFile(path.join(manifestDir, 'plugin.json'), JSON.stringify({ version: '1.2.3' }));
 
-    // Resolve the clone exactly as auditRepository does: container mount first, then
-    // the host clone, honouring `manifestDir` (Codex-native plugins use .codex-plugin).
-    // Checking only ~/plugins made this fail on every CI run, where neither exists.
-    const localManifest = [CONTAINER_PLUGINS_ROOT, path.join(homedir(), 'plugins')]
-      .map((pluginsRoot) => path.join(pluginsRoot, entry!.dir, entry!.manifestDir ?? '.claude-plugin', 'plugin.json'))
-      .find((candidate) => existsSync(candidate));
-
-    // No clone anywhere means a CI runner, where this check cannot say anything. Skip
-    // rather than fail; where a clone IS present every assertion below still hard-fails.
-    if (!localManifest) ctx.skip();
-
-    const local = JSON.parse(await readFile(localManifest!, 'utf8')) as { version: string };
-    expect(typeof local.version).toBe('string');
-
-    const items = await auditRepository(root, async (url: string) => {
-      if (url.includes('raw.githubusercontent.com')) {
-        expect(url).toContain(`${entry!.repo}/main/${entry!.manifestPath}`);
-        return { version: '99.0.0' };
-      }
-      throw new Error('network blocked in test');
-    });
-    const item = items.find((candidate) => candidate.id === `plugin:${entry!.id}`);
+    vi.stubEnv('HOME', home);
+    let items: AuditItem[];
+    try {
+      items = await auditRepository(root, async (url: string) => {
+        if (url.includes('raw.githubusercontent.com')) {
+          expect(url).toContain(`${entry.repo}/main/${entry.manifestPath}`);
+          return { version: '99.0.0' };
+        }
+        throw new Error('network blocked in test');
+      });
+    } finally {
+      vi.unstubAllEnvs();
+    }
+    const item = items.find((candidate) => candidate.id === `plugin:${entry.id}`);
     expect(item).toMatchObject({
       kind: 'plugin-version',
       surface: 'plugins',
-      current: local.version,
+      current: '1.2.3',
       latest: '99.0.0',
       status: 'outdated',
     });
 
     // Plugin clones update via `git pull`, never by rewriting a manifest in this repo.
-    await expect(applySelectedUpdates({ repoRoot: root, items, selectedIds: [`plugin:${entry!.id}`] })).rejects.toThrow(
+    await expect(applySelectedUpdates({ repoRoot: root, items, selectedIds: [`plugin:${entry.id}`] })).rejects.toThrow(
       /git pull/,
     );
   });

@@ -722,6 +722,8 @@ export async function autoAnswerQuestion(
 
 /** A hung list()/reply() must block neither runtime startup nor the turn's event loop. */
 const QUESTION_TIMEOUT_MS = 10_000;
+/** How long a turn goes without a server event, heartbeats included, before the runner tears the server down. */
+export const OPENCODE_EVENT_IDLE_TIMEOUT_MS = 90_000;
 
 /**
  * Always answer, whichever session asked: one OpenCode server is shared by every session, so a pending question
@@ -1076,7 +1078,6 @@ export class OpenCodeProvider implements AgentProvider {
 
     const self = this;
     const queryCwd = input.cwd;
-    const IDLE_TIMEOUT_MS = 90_000;
 
     async function* gen(): AsyncGenerator<ProviderEvent> {
       let initYielded = false;
@@ -1156,8 +1157,8 @@ export class OpenCodeProvider implements AgentProvider {
           let lastEventAt = Date.now();
           let eventTimedOut = false;
           const timeoutCheck = setInterval(() => {
-            if (Date.now() - lastEventAt > IDLE_TIMEOUT_MS) {
-              log(`OpenCode event timeout (${IDLE_TIMEOUT_MS}ms) — clearing session ${turnSessionId}`);
+            if (Date.now() - lastEventAt > OPENCODE_EVENT_IDLE_TIMEOUT_MS) {
+              log(`OpenCode event timeout (${OPENCODE_EVENT_IDLE_TIMEOUT_MS}ms) — clearing session ${turnSessionId}`);
               eventTimedOut = true;
               self.activeSessionId = undefined;
               destroySharedRuntime();
@@ -1169,7 +1170,7 @@ export class OpenCodeProvider implements AgentProvider {
             turn: while (true) {
               if (aborted) return { resultText: '', sawAssistantWork, stepCount: 0, usage: undefined };
               if (eventTimedOut) {
-                throw new Error(`OpenCode event timeout (${IDLE_TIMEOUT_MS}ms)`);
+                throw new Error(`OpenCode event timeout (${OPENCODE_EVENT_IDLE_TIMEOUT_MS}ms)`);
               }
 
               const { value: ev, done } = await stream.next();

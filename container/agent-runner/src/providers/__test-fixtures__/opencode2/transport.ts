@@ -1,0 +1,256 @@
+import { expect } from 'bun:test';
+import { execFileSync } from 'node:child_process';
+import fs from 'node:fs';
+import path from 'node:path';
+import { allowSubprocess } from '../../../test-hermeticity.js';
+import layout from '../../opencode2-layout.json' with { type: 'json' };
+
+export function runIsolated(
+  app: string,
+  env: Record<string, string>,
+  readonly: [string, string][],
+  args: string[],
+  state?: string,
+  timeout = 135000,
+) {
+  allowSubprocess(['bwrap']);
+  execFileSync(
+    'bwrap',
+    [
+      '--unshare-user',
+      '--unshare-net',
+      '--unshare-pid',
+      '--die-with-parent',
+      '--new-session',
+      '--ro-bind',
+      '/usr',
+      '/usr',
+      '--symlink',
+      'usr/bin',
+      '/bin',
+      '--symlink',
+      'usr/lib',
+      '/lib',
+      '--symlink',
+      'usr/lib64',
+      '/lib64',
+      '--dev',
+      '/dev',
+      '--proc',
+      '/proc',
+      '--tmpfs',
+      '/tmp',
+      '--dir',
+      '/etc',
+      '--ro-bind',
+      process.execPath,
+      '/tools/bun',
+      ...(state
+        ? [
+            '--tmpfs',
+            '/workspace',
+            '--tmpfs',
+            '/usr/local/bin',
+            '--ro-bind',
+            process.execPath,
+            '/usr/local/bin/bun',
+            '--ro-bind',
+            '/usr/bin/node',
+            '/usr/local/bin/node',
+            '--bind',
+            state,
+            layout.state,
+          ]
+        : []),
+      ...readonly.flatMap(([source, target]) => ['--ro-bind', source, target]),
+      '--chdir',
+      app,
+      '--',
+      '/tools/bun',
+      ...args,
+    ],
+    { stdio: 'inherit', timeout, env },
+  );
+}
+
+function chunk(delta: object, finish_reason: string | null, usage?: object) {
+  const choices = [{ index: 0, delta, finish_reason }];
+  return (
+    'data: ' +
+    JSON.stringify({
+      id: 'chatcmpl-sample',
+      object: 'chat.completion.chunk',
+      created: 1,
+      model: 'gpt-fixture',
+      choices,
+      usage,
+    }) +
+    '\n\n'
+  );
+}
+
+export async function pinnedClient(cli: string, clientRoot: string, cwd: string, env: NodeJS.ProcessEnv) {
+  expect(JSON.parse(fs.readFileSync(path.join(clientRoot, 'package.json'), 'utf8'))).toMatchObject({
+    name: '@opencode/client',
+    version: '2.5.1',
+  });
+  expect(execFileSync(cli, ['--version'], { cwd, env, encoding: 'utf8', timeout: 10000 }).trim()).toBe(
+    'opencode v2.5.1',
+  );
+  return (await import(path.join(clientRoot, 'dist/promise/index.js'))).OpenCode;
+}
+
+export function loopbackModel(calls: [string, object][], nested = false, metered = false) {
+  const titleStarted = Promise.withResolvers<void>();
+  const releaseTitle = Promise.withResolvers<void>();
+  const generationStarted = Promise.withResolvers<void>();
+  const releaseGeneration = Promise.withResolvers<void>();
+  const overlapStarted = Promise.withResolvers<void>();
+  const releaseAnswer = Promise.withResolvers<void>();
+  const retrySummary = Promise.withResolvers<void>();
+  const releaseSummary = Promise.withResolvers<void>();
+  const results: string[] = [];
+  const systems: string[] = [];
+  const history: string[] = [];
+  const params: unknown[] = [];
+  const fixture = Bun.serve({
+    hostname: '127.0.0.1',
+    port: 0,
+    async fetch(req) {
+      if (new URL(req.url).pathname !== '/v1/chat/completions') return new Response(null, { status: 404 });
+      const zipped = req.headers.get('content-encoding') === 'gzip';
+      const body = (
+        zipped
+          ? JSON.parse(new TextDecoder().decode(Bun.gunzipSync(new Uint8Array(await req.arrayBuffer()))))
+          : await req.json()
+      ) as {
+        model: string;
+        stream?: boolean;
+        tools?: { function: { name: string } }[];
+        temperature?: number;
+        reasoning_effort?: string;
+        messages: Array<{ role: string; content: string }>;
+      };
+      const position = params.length;
+      params.push([zipped, body.model, body.temperature, body.reasoning_effort]);
+      const last = body.messages.at(-1)!;
+      if (last.role === 'tool') results.push(last.content);
+      systems.push(JSON.stringify(body.messages.filter((m) => m.role === 'system')));
+      history.push(JSON.stringify(body.messages.filter((m) => m.role !== 'system')));
+      // Title requests can stream the same user input but cannot call tools.
+      const canLaunch = last.role === 'user' && body.tools?.some((t) => t.function?.name === 'subagent');
+      const call = calls[0]?.[0] === 'subagent' ? (canLaunch ? calls.shift() : undefined) : calls[results.length];
+      let answer = 'finished';
+      let cost: number | undefined;
+      if (last.role === 'user') {
+        const text = JSON.stringify(last.content);
+        if (metered && text.includes('copper marigold') && !body.tools?.length) {
+          titleStarted.resolve();
+          await releaseTitle.promise;
+          answer = 'Marigold';
+          cost = 0.0625;
+        } else if (metered && text.includes('copper marigold')) {
+          await Promise.race([titleStarted.promise, Bun.sleep(5000)]);
+        } else if (metered && text.includes('delayed magnolia')) {
+          generationStarted.resolve();
+          await releaseGeneration.promise;
+          answer = 'magnolia';
+          cost = 0.125;
+        } else if (metered && text.includes('immediate jasmine')) {
+          answer = 'jasmine';
+          cost = 0.25;
+        } else if (text.includes('prompt amber')) {
+          overlapStarted.resolve();
+          await releaseAnswer.promise;
+          answer = 'answer amber';
+        } else if (text.includes('prompt cobalt')) answer = 'answer cobalt';
+        else if (text.includes('check the orchid mailbox')) answer = '<message to="here">orchid received</message>';
+        else if (metered && text.includes('previous response did not fill in the required summary template')) {
+          retrySummary.resolve();
+          await releaseSummary.promise;
+          answer = '## Objective\nFinish the sample.';
+        }
+      }
+      const delta = call
+        ? {
+            role: 'assistant',
+            tool_calls: [
+              {
+                index: 0,
+                id: 'call_' + results.length,
+                type: 'function',
+                function: { name: call[0], arguments: JSON.stringify(call[1]) },
+              },
+            ],
+          }
+        : { role: 'assistant', content: answer };
+      const usage = metered
+        ? {
+            cost,
+            prompt_tokens: 105 + 10 * position,
+            completion_tokens: 12,
+            total_tokens: 117 + 10 * position,
+            prompt_tokens_details: { cached_tokens: 3, cache_write_tokens: 2 },
+            completion_tokens_details: { reasoning_tokens: 2 },
+          }
+        : undefined;
+      if (metered && !body.stream)
+        return Response.json({
+          id: 'chatcmpl-sample',
+          object: 'chat.completion',
+          created: 1,
+          model: 'gpt-wire',
+          choices: [{ index: 0, message: delta, finish_reason: 'stop' }],
+          usage,
+        });
+      const filtered = metered && JSON.stringify(last.content).includes('filtered fixture');
+      const finish = filtered ? 'content_filter' : call ? 'tool_calls' : 'stop';
+      return new Response(chunk(delta, null) + chunk({}, finish, usage) + 'data: [DONE]\n\n', {
+        headers: { 'content-type': 'text/event-stream' },
+      });
+    },
+  });
+  const config = {
+    permissions: [{ action: '*', resource: '*', effect: 'allow' }],
+    providers: {
+      subq: {
+        name: 'Sample',
+        env: ['FIXTURE_KEY'],
+        package: '@opencode/ai/providers/openai-compatible',
+        settings: { encoding: nested ? 'gzip' : 'none', baseURL: `http://127.0.0.1:${fixture.port}/v1` },
+        models: {
+          'gpt-fixture': {
+            name: 'Fixture',
+            modelID: 'gpt-wire',
+            ...(metered ? { cost: { input: 2, output: 4, cache: { read: 1, write: 3 } } } : {}),
+            capabilities: { tools: true },
+            variants: ['medium', 'low'].map((id) => ({
+              id,
+              settings: { reasoningEffort: id, temperature: 0.5 },
+            })),
+          },
+        },
+      },
+    },
+    model: 'subq/gpt-fixture',
+  };
+
+  return {
+    config,
+    results,
+    systems,
+    history,
+    params,
+    titleStarted,
+    releaseTitle,
+    generationStarted,
+    releaseGeneration,
+    overlapStarted,
+    releaseAnswer,
+    retrySummary,
+    releaseSummary,
+    async [Symbol.asyncDispose]() {
+      await fixture.stop(true);
+    },
+  };
+}

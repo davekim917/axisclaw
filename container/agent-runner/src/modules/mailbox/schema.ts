@@ -125,6 +125,58 @@ export function ensureNanoclawOutboundSchema(outbound: Database): void {
   for (const [name, type] of forwardColumns) {
     if (!containerCols.has(name)) outbound.exec(`ALTER TABLE container_state ADD COLUMN ${name} ${type}`);
   }
+  ensureTurnUsageSchema(outbound);
+  ensureOpenCode2Schema(outbound);
+  outbound.exec(RATE_LIMIT_SAMPLES_DDL);
+}
+
+export function ensureOpenCode2Schema(outbound: Database): void {
+  outbound.exec(`
+    CREATE TABLE IF NOT EXISTS opencode2_turns (
+      owner_key TEXT NOT NULL PRIMARY KEY,
+      turn_id TEXT NOT NULL UNIQUE,
+      effort TEXT,
+      effort_requested TEXT
+    );
+    CREATE TABLE IF NOT EXISTS opencode2_prompt_reservations (
+      session_id TEXT NOT NULL,
+      prompt_id TEXT NOT NULL,
+      turn_id TEXT NOT NULL REFERENCES opencode2_turns(turn_id),
+      reserved_at TEXT NOT NULL,
+      PRIMARY KEY (session_id, prompt_id)
+    );
+    CREATE TABLE IF NOT EXISTS opencode2_launches (
+      parent TEXT NOT NULL, child TEXT NOT NULL, step TEXT NOT NULL, ordinal INTEGER NOT NULL,
+      turn_id TEXT, created INTEGER NOT NULL,
+      PRIMARY KEY(step, ordinal)
+    );
+    CREATE UNIQUE INDEX IF NOT EXISTS opencode2_launch_creation ON opencode2_launches(parent,child) WHERE created=1;
+    CREATE TABLE IF NOT EXISTS opencode2_notifications (
+      notification TEXT NOT NULL, step TEXT NOT NULL, ordinal INTEGER NOT NULL,
+      PRIMARY KEY(notification,step,ordinal),
+      FOREIGN KEY(step,ordinal) REFERENCES opencode2_launches(step,ordinal)
+    );
+    CREATE TABLE IF NOT EXISTS opencode2_periods (
+      session TEXT NOT NULL, opening TEXT NOT NULL, turn_id TEXT,
+      PRIMARY KEY(session,opening)
+    );
+    CREATE TABLE IF NOT EXISTS opencode2_idle_scan (
+      scope TEXT PRIMARY KEY NOT NULL, position TEXT NOT NULL
+    );
+    CREATE TABLE IF NOT EXISTS opencode2_usage_checkpoint (
+      rollup_version INTEGER NOT NULL DEFAULT 1,
+      session_id TEXT PRIMARY KEY NOT NULL, balance TEXT NOT NULL, step_count INTEGER NOT NULL,
+      step_hash TEXT NOT NULL, charge_hash TEXT NOT NULL, through_seq INTEGER NOT NULL, tail_hash TEXT NOT NULL
+    );
+    CREATE TABLE IF NOT EXISTS opencode2_usage_journal (
+      seq INTEGER PRIMARY KEY AUTOINCREMENT, session_id TEXT NOT NULL,
+      charge_id TEXT NOT NULL UNIQUE, receipt TEXT NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS opencode2_usage_session ON opencode2_usage_journal(session_id,seq);
+  `);
+}
+
+export function ensureTurnUsageSchema(outbound: Database): void {
   // Column names/types are a fixed contract with the host's usage_daily rollup: do not rename.
   outbound.exec(`
       CREATE TABLE IF NOT EXISTS turn_usage (
@@ -157,10 +209,17 @@ export function ensureNanoclawOutboundSchema(outbound: Database): void {
     ['effort_requested', 'TEXT'],
     ['context_start_tokens', 'INTEGER'],
     ['compactions_json', 'TEXT'],
+    ['usage_key', 'TEXT'],
+    ['turn_credit', 'INTEGER NOT NULL DEFAULT 1'],
+    ['supplemental', 'INTEGER NOT NULL DEFAULT 0'],
   ] as const) {
     if (!turnUsageCols.has(name)) outbound.exec(`ALTER TABLE turn_usage ADD COLUMN ${name} ${type}`);
   }
-  outbound.exec(RATE_LIMIT_SAMPLES_DDL);
+  outbound.exec(`
+    CREATE UNIQUE INDEX IF NOT EXISTS turn_usage_oc2_key ON turn_usage(usage_key) WHERE provider='opencode2';
+    CREATE UNIQUE INDEX IF NOT EXISTS turn_usage_oc2_credit ON turn_usage(turn_id)
+      WHERE provider='opencode2' AND turn_credit=1 AND usage_key IS NOT NULL;
+  `);
 }
 
 /** Fork inbound columns for in-memory test DBs only: production inbound.db is host-owned and read-only here. */

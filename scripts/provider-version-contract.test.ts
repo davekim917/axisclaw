@@ -3,6 +3,7 @@ import path from 'node:path';
 
 import { describe, expect, it } from 'vitest';
 
+import { dockerfileProblems, trackedTools } from './dependency-gate.js';
 import { effectiveDockerArgBeforeFinalRun } from '../setup/lib/dockerfile-version.js';
 
 const root = process.cwd();
@@ -29,6 +30,30 @@ describe('provider version contracts', () => {
 
     const skill = fs.readFileSync(path.join(root, '.claude/skills/add-codex/SKILL.md'), 'utf8');
     expect(skill).toContain('verifyCodexInstall');
+  });
+
+  it('keeps both OpenCode installs separately tracked and rejects unpinned or crossed install tokens', () => {
+    const tools = trackedTools(fs.readFileSync(path.join(root, 'container/update-sources.json'), 'utf8'));
+    for (const [id, pkg, arg, sdk] of [
+      ['opencode', 'opencode-ai', 'OPENCODE_VERSION', '@opencode-ai/sdk'],
+      ['opencode2', '@opencode/cli', 'OPENCODE2_VERSION', '@opencode/client'],
+    ]) {
+      const token = '"' + pkg + '@${' + arg + '}"';
+      const version = effectiveDockerArgBeforeFinalRun(dockerfile, arg, token);
+      expect(version).toMatch(/^\d+\.\d+\.\d+$/);
+      expect(agentRunnerPackage.dependencies[sdk]).toBe(version);
+      expect(tools.find((t) => t.id === id)).toMatchObject({ arg, source: { kind: 'npm', package: pkg } });
+      expect(dockerfileProblems(dockerfile, dockerfile, tools)).toEqual([]);
+      for (const wrong of [
+        pkg,
+        pkg + '@latest',
+        pkg + '@${' + (id === 'opencode' ? 'OPENCODE2_VERSION' : 'OPENCODE_VERSION') + '}',
+      ]) {
+        expect(dockerfileProblems(dockerfile, dockerfile.replace(token, wrong), tools)).toContainEqual(
+          expect.stringContaining('installs ' + pkg + ' as'),
+        );
+      }
+    }
   });
 
   it('test_opencode_all_operational_pins_match', () => {

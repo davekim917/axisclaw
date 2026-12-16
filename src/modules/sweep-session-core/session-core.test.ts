@@ -17,6 +17,7 @@ import Database from 'better-sqlite3';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { composeNanoclawSession, type NanoclawMailboxSession } from '../mailbox/index.js';
+import { ensureNanoclawInboundSchema } from '../mailbox/schema.js';
 import { ANSWERED_LOOKUP_CHUNK, deleteOrphanProcessingClaims, getProcessingClaims } from '../mailbox/ops/sweep.js';
 import {
   SWEEP_DUTY_INVENTORY,
@@ -130,32 +131,7 @@ function makeSessionDbs(): {
   mailbox: NanoclawMailboxSession;
 } {
   const inDb = new Database(':memory:');
-  inDb.exec(`
-    CREATE TABLE messages_in (
-      id            TEXT PRIMARY KEY,
-      seq           INTEGER UNIQUE,
-      kind          TEXT NOT NULL,
-      timestamp     TEXT NOT NULL,
-      status        TEXT DEFAULT 'pending',
-      process_after TEXT,
-      recurrence    TEXT,
-      series_id     TEXT,
-      tries         INTEGER DEFAULT 0,
-      trigger       INTEGER NOT NULL DEFAULT 1,
-      platform_id   TEXT,
-      channel_type  TEXT,
-      thread_id     TEXT,
-      content       TEXT NOT NULL,
-      source_session_id TEXT,
-      on_wake       INTEGER NOT NULL DEFAULT 0
-    );
-    CREATE TABLE session_routing (
-      id            INTEGER PRIMARY KEY CHECK (id = 1),
-      channel_type  TEXT,
-      platform_id   TEXT,
-      thread_id     TEXT
-    );
-  `);
+  ensureNanoclawInboundSchema(inDb);
   const outDb = new Database(':memory:');
   outDb.exec(`
     CREATE TABLE processing_ack (

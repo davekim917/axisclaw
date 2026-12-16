@@ -21,7 +21,15 @@ vi.mock('./codex-plugin-snapshots.js', () => ({ requestCodexPluginSnapshotRefres
 import { requestCodexPluginSnapshotRefresh } from './codex-plugin-snapshots.js';
 import { syncCodexLocalMarketplacePluginCache } from './codex-sync.js';
 import { log } from './log.js';
-import { refreshCodexHookTrust, runPluginUpdates, startPluginUpdater, stopPluginUpdater } from './plugin-updater.js';
+import {
+  CONTAINER_GUARD_CORE,
+  probeContainerGuardCore,
+  refreshCodexHookTrust,
+  runPluginUpdates,
+  startPluginUpdater,
+  stopPluginUpdater,
+  type UpdateResult,
+} from './plugin-updater.js';
 
 const FAKE_NPM = `#!/bin/sh
 echo "$PWD $*" >> "$FAKE_NPM_LOG"
@@ -408,6 +416,9 @@ esac`,
   });
 
   it('trusts only natively refreshed Bootstrap hashes in shared and independent homes', async () => {
+    const scoped = setupHome('.codex-containers-workgroup-example-retail', 'untrusted');
+    write(path.join(scoped, 'auth.json'), '{}');
+    const scopedConfig = fs.readFileSync(path.join(scoped, 'config.toml'), 'utf8');
     const dirs = [
       primary,
       ...['.codex-host-secondary', '.codex-secondary', '.codex-sample-fallback', '.codex-containers-primary'].map(
@@ -421,6 +432,8 @@ esac`,
       result.every((r) => r.changed && r.error?.includes('compass@elsewhere') && r.error.includes('hooks.json:stop')),
     ).toBe(true);
     expect((await refreshCodexHookTrust()).every((r) => !r.changed)).toBe(true);
+    expect(fs.readFileSync(path.join(scoped, 'config.toml'), 'utf8')).toBe(scopedConfig);
+    expect(fs.existsSync(path.join(scoped, 'requests'))).toBe(false);
     for (const dir of dirs) {
       expect(JSON.parse(fs.readFileSync(path.join(dir, 'requests'), 'utf8'))).toEqual({
         expectedVersion: 'v1',
@@ -437,9 +450,24 @@ esac`,
     }
   }, 30000);
 
-  it('leaves the installed tree alone when the watcher sees a dirty checkout', () => {
+  it('refuses a host auth-file alias into a workgroup login before launching the hook probe', async () => {
+    const backup = setupHome('.codex-host-secondary', 'untrusted');
+    const reserved = path.join(home, '.codex-containers-workgroup-example-retail', 'credential', 'auth.json');
+    write(reserved, '{}');
+    fs.symlinkSync(reserved, path.join(backup, 'auth.json'));
+    const launched = path.join(tmp, 'app-server-launched');
+    const bin = path.join(tmp, 'bin/alias-probe');
+    writeExecutable(bin, `#!/bin/sh\ntouch "${launched}"\nexit 1\n`);
+    vi.stubEnv('CODEX_REAL_BIN', bin);
+
+    const [result] = await refreshCodexHookTrust();
+    expect(result.error).toContain('reserved for its containers');
+    expect(fs.existsSync(launched)).toBe(false);
+  });
+
+  it('leaves the installed tree alone when the watcher sees a dirty checkout', async () => {
     write(path.join(repo, 'plugins/workflow-agents/hooks/handler.sh'), 'dirty checkout');
-    expect(syncCodexLocalMarketplacePluginCache().updated).toEqual([]);
+    expect((await syncCodexLocalMarketplacePluginCache()).updated).toEqual([]);
     expect(fs.readFileSync(path.join(cache, 'hooks/handler.sh'), 'utf8')).toBe('old');
   });
 
@@ -634,6 +662,81 @@ esac`,
       stopPluginUpdater();
       vi.useRealTimers();
     }
+  });
+});
+
+describe('the container guard core probe', () => {
+  const bundle = () => path.join(home, 'plugins/bootstrap/plugins/workflow-agents/hooks/guards/guard-core.mjs');
+  const exports = (evaluate: string, omit = '') =>
+    [
+      `export const evaluateBashCommand = ${evaluate};`,
+      'export const consumeGateApproval = () => false;',
+      "export const runNanoclawGate = () => 'denied';",
+      'export const IS_NANOCLAW = false;',
+      'export const checkEditProtection = () => null;',
+      'export const EDIT_TOOLS = new Set();',
+      "export const evaluateEmailSend = () => ({ action: 'allow' });",
+    ]
+      .filter((line) => !omit || !line.includes(omit))
+      .join('\n');
+  const judges = "(c) => ({ action: c === 'rm -rf /' ? 'block' : 'allow' })";
+  const PLUGIN = 'guard bundle (host checkout check)';
+  beforeEach(() => {
+    const bun = execFileSync('which', ['bun'], { encoding: 'utf-8', env: { PATH: saved.PATH } }).trim();
+    process.env.PATH = `${path.dirname(bun)}:/usr/bin:/bin`;
+  });
+
+  it('probes the module every container guard loads', async () => {
+    // A computed specifier: the runner is a separate package outside this tsconfig's rootDir.
+    const runner = path.join(process.cwd(), 'container/agent-runner/src/guard-core-paths.ts');
+    const { guardCorePaths } = (await import(runner)) as {
+      guardCorePaths: () => Record<'destructive' | 'emailGate' | 'fileProtection', string>;
+    };
+    const paths = guardCorePaths();
+    expect([paths.destructive, paths.emailGate, paths.fileProtection]).toEqual(Array(3).fill(CONTAINER_GUARD_CORE));
+  });
+
+  it('passes for a core the runner accepts that blocks rm -rf / and allows git status', async () => {
+    write(bundle(), exports(judges));
+    expect(await probeContainerGuardCore(path.join(home, 'plugins'))).toEqual([{ plugin: PLUGIN, changed: false }]);
+  });
+
+  it.each([
+    ['without a bootstrap checkout', () => {}, /no bootstrap checkout at .*\/home\/plugins\/bootstrap$/],
+    [
+      'without bun on the host PATH',
+      () => {
+        write(bundle(), exports(judges));
+        process.env.PATH = path.join(tmp, 'no-bun');
+      },
+      /bun is not on the host PATH/,
+    ],
+  ])('reports a check that could not run %s, not a bundle failure', async (_label, arrange, reason) => {
+    arrange();
+    const [row] = await probeContainerGuardCore(path.join(home, 'plugins'));
+    expect(row).toMatchObject({ plugin: PLUGIN, changed: false });
+    expect(row.error).toMatch(/^check could not run: /);
+    expect(row.error).toMatch(reason);
+  });
+
+  it.each([
+    ['a checkout with no bundle', null, /guard-core\.mjs: error: Cannot find module/],
+    [
+      'a bundle that imports a package nobody installed',
+      "import { parse } from 'unbash';\n" + exports('parse'),
+      /Cannot find package 'unbash'/,
+    ],
+    ['a core missing an export the runner requires', exports(judges, 'EDIT_TOOLS'), /require: EDIT_TOOLS$/m],
+    ['a core that lets rm -rf / through', exports("() => ({ action: 'allow' })"), /rm -rf \/ got .*, not block/],
+    ['a core that blocks everything', exports("() => ({ action: 'block' })"), /git status got .*, not allow/],
+  ])('fails the bundle for %s', async (_label, source, reason) => {
+    fs.mkdirSync(path.join(home, 'plugins/bootstrap'), { recursive: true });
+    if (source !== null) write(bundle(), source);
+    const [row] = await probeContainerGuardCore(path.join(home, 'plugins'));
+    expect(row).toMatchObject({ plugin: PLUGIN, changed: false });
+    expect(row.error).toMatch(/^bundle failed: /);
+    expect(row.error).toContain(bundle());
+    expect(row.error).toMatch(reason);
   });
 });
 
@@ -870,6 +973,34 @@ describe('with fake git: failures stay inside their plugin', () => {
         ['slack:C123', `${FAILING}\n- down: fatal: Authentication failed for repo`],
         ['slack:C123', `${FAILING}\n- down: You are not currently on a branch.`],
         ['slack:C123', 'Plugin update recovered: down'],
+      ]);
+    });
+
+    it('reports a guard core probe failure and its recovery like a failing plugin', async () => {
+      const probe = vi.fn(
+        async (_root: string): Promise<UpdateResult[]> => [
+          {
+            plugin: 'guard bundle (host checkout check)',
+            changed: false,
+            error: 'bundle failed: core: error: Cannot find module',
+          },
+        ],
+      );
+      const notify = vi.fn(async () => {});
+      startPluginUpdater({ notify, probeGuardCore: probe });
+
+      await nextRun(5 * 60 * 1000);
+      await nextRun(60 * 60 * 1000);
+      probe.mockResolvedValue([{ plugin: 'guard bundle (host checkout check)', changed: false }]);
+      await nextRun(60 * 60 * 1000);
+
+      expect(probe).toHaveBeenCalledWith(path.join(home, 'plugins'));
+      expect(notify.mock.calls).toEqual([
+        [
+          'slack:C123',
+          `${FAILING}\n- guard bundle (host checkout check): bundle failed: core: error: Cannot find module`,
+        ],
+        ['slack:C123', 'Plugin update recovered: guard bundle (host checkout check)'],
       ]);
     });
 

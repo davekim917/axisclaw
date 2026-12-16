@@ -21,6 +21,9 @@
 #                    the checkout lacks (24h, DEPLOY_LAG_PULL_MAX_S), or a
 #                    build it never restarted onto. DEPLOY_LAG_MAX_S=0 turns
 #                    it off.
+#  11. heavy-line  — the heavy-run line's head has waited on memory that no heavy
+#                    run holds past the line's stall bound (`heavy-run stalls`);
+#                    one alert per stall episode, naming the largest holders
 #
 # Log windows are measured by BYTE OFFSET deltas stored in the state file —
 # never by log timestamps (the log has multiple writers stamping different
@@ -192,6 +195,24 @@ if [ -n "$QA_SEAT_HEALTH_FILE" ]; then
       BREACHES+=("qaseats|QA seat health is stale — no definite answer for at least one seat in $((QA_AGE / 60))m (bound $((QA_SEAT_HEALTH_MAX_AGE_S / 60))m); the smoke gates are opening campaigns unverified. Check qa-seat-health.timer")
     fi
   fi
+fi
+
+# The heavy-run line (src/heavy-line/line.ts) records a stall itself; it has no
+# way to tell anyone, so this carries it. The dedup key is the run's id and the
+# stall's episode, and each episode alerts once however long it lasts.
+# `stalls` only reads the line. Skipped where the checkout has no line.
+if [ -x scripts/heavy-run ]; then
+  HEAVY_ERR=$(mktemp)
+  HEAVY_RC=0
+  HEAVY_STALLS=$(timeout 60 scripts/heavy-run stalls 2>"$HEAVY_ERR") || HEAVY_RC=$?
+  if [ "$HEAVY_RC" -eq 0 ]; then
+    while IFS=$'\t' read -r id summary; do
+      if [[ "$id" =~ ^p[0-9]+-[a-z0-9]+-[a-z0-9]+$ ]]; then BREACHES+=("heavy-line-stall-$id|$summary"); fi
+    done <<<"$HEAVY_STALLS"
+  else
+    BREACHES+=("heavy-line|scripts/heavy-run stalls exited $HEAVY_RC (124 is a timeout), so a stalled heavy-run line would go unreported: $(tr '\n' ' ' <"$HEAVY_ERR" | head -c 400)")
+  fi
+  rm -f "$HEAVY_ERR"
 fi
 
 # Watched sibling timers. A detector that STOPPED FIRING is invisible to
@@ -526,6 +547,9 @@ last = state.get("last_alert", {})
 lines, keys = [], []
 for key, msg in breaches:
     wait = paused_cooldown if key.startswith("paused-") and key != "paused-series" else cooldown
+    # A heavy-line stall's key names its episode, which alerts once however long it lasts.
+    if key.startswith("heavy-line-stall-") and key in last:
+        continue
     if now - int(last.get(key, 0)) >= wait and key not in keys:
         lines.append(f"- {msg}")
         keys.append(key)

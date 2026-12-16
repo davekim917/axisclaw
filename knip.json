@@ -43,6 +43,7 @@
         "scripts/fleet-drift.ts",
         "scripts/check-remote-boundary.ts",
         "scripts/notify-owner.ts",
+        "scripts/check-guard-bundle.ts",
         "scripts/print-storage-admission-policy.ts",
         "scripts/q.ts",
         "scripts/quarantine-planted-host-dirs.ts",

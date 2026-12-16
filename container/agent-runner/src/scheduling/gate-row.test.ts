@@ -14,8 +14,8 @@ import { getInboundDb, getOutboundDb } from '../mailbox/sqlite/connection.js';
 import { closeSessionDb, initTestSessionDb } from '../modules/mailbox/testing.js';
 import { applyPreTaskScripts } from './task-script.js';
 
-/** The pre-task classifier reads the real shared destructive core, as task-script.test.ts does. */
-const CLASSIFIER_CORE = '/home/ubuntu/plugins/bootstrap/plugins/workflow-agents/hooks/guards/block-destructive-core.ts';
+/** Refuses STUB_BLOCK and STUB_GATE and allows the rest, so these rows run without the bootstrap checkout. */
+const CLASSIFIER_CORE = new URL('../codex-hooks/__test-fixtures__/guard-core-stub.ts', import.meta.url).pathname;
 const CLASSIFIER_ENV: Record<string, string> = {
   NANOCLAW_HOST_DATA_DIR: '/srv/nanoclaw/data',
   NANOCLAW_HOST_TOPIC_WORKTREES_DIR: '/srv/nanoclaw/data/topic-worktrees',
@@ -128,18 +128,27 @@ describe('gate rows', () => {
   });
 
   it('records a classifier refusal as a failure with its reason', async () => {
-    queueTask('t-refused', { script: `rm -rf /workspace/workgroup\n${printed({ wakeAgent: false })}` });
+    queueTask('t-refused', { script: `echo STUB_BLOCK\n${printed({ wakeAgent: false })}` });
     await applyPreTaskScripts(getPendingMessages());
-    expect(String(gateRows()[0]!.gate.error)).toMatch(/^refused by the destructive-command classifier: /);
+    expect(String(gateRows()[0]!.gate.error)).toMatch(/^refused by the destructive-command classifier: .*stub hard-block/);
   });
 
   it('marks a classifier refusal guardRefused, and an ordinary failure not', async () => {
-    queueTask('t-refused', { script: `rm -rf /workspace/workgroup\n${printed({ wakeAgent: false })}` });
+    queueTask('t-refused', { script: `echo STUB_BLOCK\n${printed({ wakeAgent: false })}` });
     queueTask('t-exit', { script: 'exit 3' });
     await applyPreTaskScripts(getPendingMessages());
     const byId = new Map(gateRows().map((row) => [row.gate.occurrenceId, row.gate]));
     expect(byId.get('t-refused')!.guardRefused).toBe(true);
     expect(byId.get('t-exit')!).not.toHaveProperty('guardRefused');
+  });
+
+  it('records a script the guard could not judge as a failure, not a refusal', async () => {
+    setGuardCorePathsForTest({ destructive: path.join(scratch, 'missing-core.mjs') });
+    queueTask('t-unjudged', { script: printed({ wakeAgent: true }) });
+    await applyPreTaskScripts(getPendingMessages());
+    const [row] = gateRows();
+    expect(String(row!.gate.error)).toMatch(/^not run: the destructive-command guard is unavailable: .*missing-core\.mjs/);
+    expect(row!.gate).not.toHaveProperty('guardRefused');
   });
 
   it('writes nothing for a row whose result the host already recorded', async () => {

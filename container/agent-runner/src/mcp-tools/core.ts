@@ -407,7 +407,7 @@ export const sendMessage: McpToolDefinition = {
       );
     }
     log(`send_message: #${seq} → ${routing.resolvedName}`);
-    return ok(`Message sent to ${routing.resolvedName} (id: ${seq})`);
+    return ok(`Message queued for ${routing.resolvedName} (id: ${seq}). Delivery is unconfirmed.`);
   },
 };
 
@@ -545,10 +545,10 @@ export const sendFile: McpToolDefinition = {
     // Wait for the host's delivery ack, or uploads that silently failed (scope, size) would report success.
     const ack = await awaitDeliveryAck(id, SEND_FILE_ACK_TIMEOUT_MS);
     if (!ack) {
-      // Timeout means sent but unconfirmed; record the hash so a retry is still deduped.
+      // The upload may already have reached the platform, so dedupe a retry.
       sentFileHashes.set(contentHash, filename);
       return ok(
-        `File "${filename}" sent to ${routing.resolvedName} (id: ${id}) — delivery unconfirmed (host did not respond within ${SEND_FILE_ACK_TIMEOUT_MS / 1000}s).`,
+        `File "${filename}" queued for ${routing.resolvedName} (id: ${id}) — delivery unconfirmed (host did not respond within ${SEND_FILE_ACK_TIMEOUT_MS / 1000}s).`,
       );
     }
     if (ack.status === 'delivered') {

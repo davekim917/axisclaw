@@ -37,13 +37,18 @@ describe('plugin skill mirror containment', () => {
   const runPipeline = (): { mirror: string; xdg: string; refused: string[] } => {
     const mirror = path.join(tmp, 'mirror');
     const xdg = path.join(tmp, 'xdg');
-    const discovered = discoverPortableSkills(plugins, { runtime: 'opencode', delivery: OPENCODE_DELIVERY });
+    const refused: string[] = [];
+    const discovered = discoverPortableSkills(plugins, {
+      runtime: 'opencode',
+      delivery: OPENCODE_DELIVERY,
+      onRefused: (name) => refused.push(name),
+    });
     const result = syncSkillSymlinks(mirror, discovered);
     copyOpenCodeSkills(mirror, xdg, {
       allowedRoots: resolvePluginRoots(plugins),
       sourceRootsByName: mirrorSourceRootsByName(plugins),
     });
-    return { mirror, xdg, refused: result.refused };
+    return { mirror, xdg, refused: [...refused, ...result.refused] };
   };
 
   beforeEach(() => {
@@ -451,11 +456,16 @@ describe('plugin skill mirror containment', () => {
     writeSkill(outside, 'leak');
     fs.symlinkSync(outside, skillDir);
 
+    const refused: string[] = [];
     const result = syncSkillSymlinks(
       mirror,
-      discoverPortableSkills(plugins, { runtime: 'opencode', delivery: OPENCODE_DELIVERY }),
+      discoverPortableSkills(plugins, {
+        runtime: 'opencode',
+        delivery: OPENCODE_DELIVERY,
+        onRefused: (name) => refused.push(name),
+      }),
     );
-    expect(result.refused).toContain('leak');
+    expect([...refused, ...result.refused]).toContain('leak');
     expect(fs.existsSync(path.join(mirror, 'leak'))).toBe(false);
   });
 });

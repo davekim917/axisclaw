@@ -8,7 +8,7 @@ import { log } from '../log.js';
 import { pinMountSources } from '../mount-source-gate.js';
 import { sessionHostStateDirFor } from '../session-manager.js';
 import { enforceHermeticity } from '../test-hermeticity.js';
-import { openCode2PackageDigest } from './opencode2-artifact.js';
+import { openCode2PackageDigest } from '../templates/plugin-package-snapshot.js';
 import { stageOpenCodeXdg } from './opencode.js';
 import './index.js';
 import { grant, testContribution, trustedMounts } from './__test-fixtures__/opencode2.js';

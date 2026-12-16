@@ -886,6 +886,10 @@ async function deskArtifact(
     json(res, 404, { error: 'That artifact is not available.' });
     return;
   }
+  if ('refused' in file) {
+    json(res, 422, { error: file.refused });
+    return;
+  }
   const safeName = file.name.replace(/["\\\r\n]/g, '_');
   res.writeHead(200, {
     'content-type': file.contentType,

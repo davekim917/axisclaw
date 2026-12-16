@@ -143,6 +143,10 @@ async function precheck(content: Record<string, unknown>, session: Session): Pro
     report(content, session, `this agent may not propose runs for ${target.label}`);
     return false;
   }
+  if (target.kind === 'snowflake' && target.paused) {
+    report(content, session, 'host Snowflake runs are paused for this target');
+    return false;
+  }
   if (typeof content.approvalId === 'string' && content.targetSha !== target.entrySha) {
     report(
       content,

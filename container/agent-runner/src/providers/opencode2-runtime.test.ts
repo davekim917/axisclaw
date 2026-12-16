@@ -6,7 +6,7 @@ import { createHash } from 'node:crypto';
 import { afterEach, beforeEach, describe, expect, it, jest, mock, spyOn } from 'bun:test';
 
 import { _resetConfig, _setConfigForTest } from '../config.js';
-import { getInboundDb, getOutboundDb } from '../mailbox/sqlite/connection.js';
+import { applyOutboundPragmas, getInboundDb, getOutboundDb } from '../mailbox/sqlite/connection.js';
 import { openCode2Reservations } from '../modules/mailbox/opencode2-reservations.js';
 import { initTestSessionDb, initTestSessionDbAt, closeSessionDb } from '../modules/mailbox/testing.js';
 import { getWorkContinuation, queueWorkContinuation } from '../modules/mailbox/session-state.js';
@@ -106,13 +106,19 @@ function fixture(...batches: ReturnType<typeof event>[][]) {
     plugins: { verify, plugins: [] },
     signal: lifetime.signal,
     submissions: { tail: Promise.resolve() },
+    isReaped: mock(() => false),
     close,
   };
   const seen: string[] = [];
   const turn = { model, text: 'input', reservePrompt, onEvent: (item: { type: string }) => seen.push(item.type) };
   return {
     lease,
-    charges: { enroll: mock((_id: string) => {}), advance: mock((_id: string) => [] as never[]) },
+    providerLifetime: new AbortController(),
+    charges: {
+      enroll: mock((_id: string) => {}),
+      advance: mock((_id: string) => [] as never[]),
+      drainIdle: mock(() => {}),
+    },
     client: lease.client,
     runtime: openCode2Runtime(lease),
     other: openCode2Runtime({ ...lease }),
@@ -130,7 +136,14 @@ function fixture(...batches: ReturnType<typeof event>[][]) {
   };
 }
 
-function registered(f: ReturnType<typeof fixture>, mismatch = false, open = async () => f.lease) {
+const providerLifetimes = new Set<AbortController>();
+afterEach(() => {
+  for (const lifetime of providerLifetimes) lifetime.abort();
+  providerLifetimes.clear();
+});
+
+function registered(f: ReturnType<typeof fixture>, mismatch = false, open = async () => f.lease, charges = () => f.charges) {
+  providerLifetimes.add(f.providerLifetime);
   const policy = JSON.stringify({ plugins: openCode2Plugins('/workspace/plugins/bootstrap', false).plugins });
   const read = spyOn(fs, 'readFileSync').mockReturnValueOnce(policy);
   try {
@@ -142,9 +155,9 @@ function registered(f: ReturnType<typeof fixture>, mismatch = false, open = asyn
         NANOCLAW_OPENCODE2_POLICY_SHA256: createHash('sha256').update(policy).update('{}').digest('hex'),
       },
       openCode2: {
-        lifetime: new AbortController().signal,
+        lifetime: f.providerLifetime.signal,
         lease: open,
-        charges: () => f.charges,
+        charges,
         reservePrompt: mismatch ? () => ({ promptId: 'msg_other', turnId: 'other' }) : openCode2Reservations(),
       },
     };
@@ -298,7 +311,10 @@ describe('OpenCode 2 mailbox follow-ups', () => {
       expect(getWorkContinuation()).toBeUndefined();
       expect(retry.session.prompt).toHaveBeenCalledTimes(1);
       expect(resumed.data.inboxID).not.toBe(pushed.data.inboxID);
-      expect(usage()).toEqual([opening, owned, owned]);
+      expect(usage()).toEqual([opening, owned]);
+      expect(outbound.prepare('SELECT turn_id FROM opencode2_prompt_reservations WHERE prompt_id=?').get(resumed.data.inboxID)).toEqual({
+        turn_id: owned,
+      });
       expect(outbound.prepare('SELECT owner_key FROM opencode2_turns WHERE turn_id=?').get(owned)).toEqual({
         owner_key: 'work:' + queued.continuation.id,
       });
@@ -379,7 +395,8 @@ describe('OpenCode 2 mailbox follow-ups', () => {
     },
     8000,
   );
-  it.each([false, true])('reclaims a deferred batch after shared journal cleanup (on_wake=%s)', async (wake) => {
+  it.each(['reader', 'writer', 'wake'])('reclaims a deferred batch after shared journal cleanup (%s)', async (kind) => {
+    const wake = kind === 'wake';
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'usage-lock-'));
     const { outbound: writer } = initTestSessionDbAt(path.join(dir, 'outbound.db'));
     _setConfigForTest({ provider: 'opencode2' });
@@ -387,23 +404,34 @@ describe('OpenCode 2 mailbox follow-ups', () => {
     let unlock: ReturnType<typeof setTimeout> | undefined;
     try {
       using blocker = new Database(writer.filename);
-      writer.exec('PRAGMA busy_timeout=0');
+      if (wake) writer.exec('PRAGMA busy_timeout=0');
+      else applyOutboundPragmas(writer);
       const first = event(delivery.type);
       const f = fixture([connected, first, ended('<internal>ok</internal>'), done]);
+      let delayed = 0;
+      let dispatchedWhileLocked = false;
       const lock = writer.transaction(() => []);
       f.charges.advance.mockImplementationOnce(() => {
-        blocker.exec('BEGIN IMMEDIATE');
-        try {
-          return lock.immediate();
-        } finally {
-          if (wake) {
+        if (kind === 'reader') {
+          blocker.exec('BEGIN');
+          blocker.prepare('SELECT * FROM opencode2_turns').all();
+        } else blocker.exec('BEGIN IMMEDIATE');
+        if (wake) {
+          try {
+            return lock.immediate();
+          } finally {
             blocker.exec('ROLLBACK');
             pending('replacement-only');
             getInboundDb().exec("UPDATE messages_in SET on_wake=1 WHERE id='replacement-only'");
-          } else {
-            unlock = setTimeout(() => blocker.exec('ROLLBACK'), 150);
           }
         }
+        const start = performance.now();
+        unlock = setTimeout(() => {
+          delayed = performance.now() - start;
+          dispatchedWhileLocked = f.session.prompt.mock.calls.length > 0;
+          blocker.exec('ROLLBACK');
+        }, 150);
+        return [];
       });
       const provider = registered(f);
       const query = provider.query.bind(provider);
@@ -426,6 +454,13 @@ describe('OpenCode 2 mailbox follow-ups', () => {
         signal: AbortSignal.any([stop.signal, AbortSignal.timeout(4500)]),
       });
       expect(prompts).toEqual([prompts[0], prompts[0]]);
+      if (!wake) {
+        expect(dispatchedWhileLocked).toBe(false);
+        expect(delayed).toBeGreaterThan(0);
+        expect(delayed).toBeLessThan(1500);
+        expect(writer.prepare('PRAGMA busy_timeout').get()).toEqual({ timeout: 5000 });
+        expect(writer.inTransaction).toBe(false);
+      }
       expect(f.session.prompt).toHaveBeenCalledTimes(1);
       expect(f.charges.advance).toHaveBeenCalledTimes(3);
       expect(getPendingMessages()).toEqual([]);
@@ -483,6 +518,61 @@ describe('registered OpenCode 2 query', () => {
     initTestSessionDb();
   });
   afterEach(() => closeSessionDb());
+  it('retries idle usage without a prompt or lease and stops on provider shutdown', () => {
+    const f = fixture();
+    const open = mock(async () => f.lease);
+    const source = mock(() => f.charges).mockImplementationOnce(() => {
+      throw new Error('initialization failed');
+    });
+    using log = spyOn(console, 'error').mockImplementation(() => {});
+    f.charges.drainIdle.mockImplementationOnce(() => {
+      throw new Error('offline');
+    });
+    jest.useFakeTimers();
+    try {
+      registered(f, false, open, source);
+      jest.advanceTimersByTime(6000);
+      expect(source).toHaveBeenCalledTimes(2);
+      expect(log).toHaveBeenCalledTimes(2);
+      expect(log).toHaveBeenCalledWith(expect.stringContaining('idle usage recovery failed'), expect.any(Error));
+      expect(f.charges.drainIdle).toHaveBeenCalledTimes(2);
+      expect(f.charges.drainIdle).toHaveBeenCalledWith('offline');
+      expect(open).not.toHaveBeenCalled();
+      f.providerLifetime.abort();
+      jest.advanceTimersByTime(4000);
+      expect(f.charges.drainIdle).toHaveBeenCalledTimes(2);
+    } finally {
+      jest.useRealTimers();
+    }
+  });
+
+  it('does not poll the journal while a lease is executing', async () => {
+    const first = event(delivery.type);
+    const f = fixture([connected, first, event('silent'), ended('ok'), done]);
+    jest.useFakeTimers();
+    try {
+      const q = registered(f).query(input);
+      Object.assign(first.data, { inboxID: q.initialPromptId });
+      q.end();
+      const doneReading = consume(q.events);
+      await f.blocked;
+      jest.advanceTimersByTime(4000);
+      expect(f.charges.drainIdle).not.toHaveBeenCalled();
+      f.resume();
+      await doneReading;
+      jest.advanceTimersByTime(2000);
+      expect(f.charges.drainIdle).toHaveBeenCalledTimes(1);
+      expect(f.charges.drainIdle).toHaveBeenLastCalledWith('live');
+      f.lease.isReaped.mockReturnValue(true);
+      jest.advanceTimersByTime(2000);
+      expect(f.charges.drainIdle).toHaveBeenLastCalledWith('offline');
+      expect(f.session.prompt).toHaveBeenCalledTimes(1);
+    } finally {
+      f.resume();
+      jest.useRealTimers();
+    }
+  });
+
   it.each([false, true])('refuses dispatch on a failed usage checkpoint (resuming=%s)', async (resume) => {
     const f = fixture([connected, delivery, done]);
     const check = resume ? f.charges.advance : f.charges.enroll;

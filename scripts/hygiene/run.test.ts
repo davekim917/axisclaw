@@ -126,6 +126,7 @@ describe('knip', () => {
       });
       expect(knipFindings(root, '.')).toEqual([]);
       expect(summary(commentFindings(root, ['src/lib.ts']))).toEqual([
+        'catch-all-override src/lib.ts:2 /* eslint-disable -- @public */',
         'inline-suppression src/lib.ts:2 /* eslint-disable -- @public */',
       ]);
     },
@@ -296,6 +297,40 @@ describe('exempt files', () => {
           'comments container/agent-runner/src/lib.ts:2',
         ]),
       );
+    },
+    TOOL_TIMEOUT * 2,
+  );
+});
+
+describe('the catch-all override check over test files', () => {
+  it(
+    'reports, through the whole hygiene run, a test file under any linted root that silences both catch rules',
+    () => {
+      const silencesBoth =
+        'try {\n  f();\n  // eslint-disable-next-line no-catch-all/no-catch-all, no-catch-all/disable-description\n} catch {}\n';
+      const workspace = (dir: string) => ({
+        [`${dir}package.json`]: JSON.stringify({ name: 'fixture', private: true, type: 'module', dependencies: {} }),
+        [`${dir}knip.json`]: JSON.stringify({ entry: ['src/index.ts'], project: ['src/**/*.ts'] }),
+        [`${dir}src/index.ts`]: 'export {};\n',
+      });
+      const root = project('test-overrides', {
+        '.jscpd.json': JSON.stringify({ minLines: 10, minTokens: 80 }),
+        ...workspace(''),
+        ...workspace('container/agent-runner/'),
+        'container/agent-runner/src/a.test.ts': `// fixed in #12\n${silencesBoth}`,
+        'scripts/b.test.ts': silencesBoth,
+        'src/c.test.ts': '// see b.ts:1\n',
+        'docs/e.test.ts': silencesBoth,
+      });
+      git(root, 'init', '-q');
+      const none = { upstream: new Set<string>(), vendored: new Set<string>() };
+      const tests = hygieneFindings(root, none)
+        .filter((finding) => /\.test\.ts:/.test(finding.location))
+        .map((finding) => `${finding.check} ${finding.kind} ${finding.location}`);
+      expect(tests).toEqual([
+        'comments catch-all-override container/agent-runner/src/a.test.ts:4',
+        'comments catch-all-override scripts/b.test.ts:3',
+      ]);
     },
     TOOL_TIMEOUT * 2,
   );

@@ -1,0 +1,43 @@
+#!/bin/sh
+set -eu
+: "${WG_ADDRESS:?}" "${WG_DNS:?}" "${WG_ENDPOINT:?}" "${WG_PEER:?}" "${ROUTER_IP:?}" "${ONECLI_PROXY_IP:?}"
+peer=${WG_ENDPOINT%:*}
+port=${WG_ENDPOINT##*:}
+for ip in "$ROUTER_IP" "$WG_ADDRESS" "$WG_DNS" "$peer" "$ONECLI_PROXY_IP"; do
+  printf '%s\n' "$ip" | grep -Eq '^([0-9]{1,3}\.){3}[0-9]{1,3}$' || exit 1
+done
+case "$port" in ''|*[!0-9]*) exit 1 ;; esac
+case "$ROUTER_IP" in *.2) ;; *) exit 1 ;; esac
+prefix=${ROUTER_IP%2}
+case "$ONECLI_PROXY_IP" in 0.*|127.*|"$prefix"*|"$peer"|"$WG_DNS"|"$WG_ADDRESS") exit 1 ;; esac
+lan=$(ip -o -4 addr show | awk -v addr="$ROUTER_IP/24" '$4==addr {split($2,a,"@"); print a[1]}')
+route=$(ip -4 route show default)
+read -r kind next via link uplink _ <<ROUTE
+$route
+ROUTE
+test "$kind" = default && test "$next" = via && test "$link" = dev || exit 1
+test -n "$lan"
+test "$uplink" != "$lan"
+test "$(cat /proc/sys/net/ipv4/ip_forward)" = 1
+test "$(cat /proc/sys/net/ipv6/conf/all/disable_ipv6)" = 1
+test "$(stat -c '%u:%a:%F' /secret/key)" = "0:600:regular file"
+
+# Publish the bridge gateway address only after the default-deny forward chain is active.
+nft -D "lan=\"$lan\"" -D "uplink=\"$uplink\"" -D "subnet=${prefix}0/24" \
+  -D "peer=$peer" -D "port=$port" -D "router=$ROUTER_IP" -D "hostgw=$ONECLI_PROXY_IP" -f /tunnel.nft
+ip link add wg0 type wireguard
+set -- wg set wg0 private-key /secret/key fwmark 51820 peer "$WG_PEER" endpoint "$WG_ENDPOINT" allowed-ips 0.0.0.0/0 persistent-keepalive 25
+if [ -e /secret/psk ]; then
+  test "$(stat -c '%u:%a:%F' /secret/psk)" = "0:600:regular file"
+  set -- "$@" preshared-key /secret/psk
+fi
+"$@" 2>/dev/null || { echo 'WireGuard configuration failed' >&2; exit 1; }
+ip addr add "$WG_ADDRESS/32" dev wg0
+ip link set wg0 mtu 1380 up
+ip route add "$peer/32" via "$via" dev "$uplink"
+ip route add "$ONECLI_PROXY_IP/32" via "$via" dev "$uplink"
+ip route replace default dev wg0
+ip route add unreachable default metric 32000
+ip route get "$WG_DNS" | grep -q 'dev wg0 '
+ip addr add "${prefix}1/32" dev "$lan"
+exec tail -f /dev/null

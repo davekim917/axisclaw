@@ -30,6 +30,7 @@ interface Common {
 
 interface TargetBase extends Common {
   kind: 'snowflake';
+  paused?: boolean;
   /** Roles a file may switch to with USE ROLE; the classifier denies any other. */
   allowedRoles: string[];
   /** The role every step runs as until the file's own USE ROLE; no step falls back to the connection's role. */
@@ -303,6 +304,7 @@ function parseTarget(raw: unknown): ApprovedRunTarget | { error: string } {
   if (t.kind === 'render') return parseRender(common, t);
   if (t.kind === 'repo-migrate') return parseMigrate(common, t);
   if (t.kind !== 'snowflake') return at('kind');
+  if (t.paused !== undefined && typeof t.paused !== 'boolean') return at('paused');
   const allowedRoles =
     Array.isArray(t.allowedRoles) && t.allowedRoles.length === 0 ? [] : stringList(t.allowedRoles, ROLE_RE);
   if (!allowedRoles) return at('allowedRoles');
@@ -338,6 +340,7 @@ function parseTarget(raw: unknown): ApprovedRunTarget | { error: string } {
   const base: TargetBase = {
     ...common,
     kind: 'snowflake',
+    paused: t.paused === true,
     allowedRoles,
     defaultRole: t.defaultRole,
     classifier: { path: c.path, sha256: c.sha256, snowRoot: c.snowRoot },

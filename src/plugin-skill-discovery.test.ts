@@ -346,6 +346,87 @@ describe('discoverPortableSkills', () => {
   });
 });
 
+describe('discoverPortableSkills broken-link refusals', () => {
+  // Every guard that can drop a path before containment is checked: a link whose target is gone is reported once,
+  // under the label the mirror's warning will show, and the same spot holding a plain non-skill entry stays silent.
+  const rows: Array<{ spot: string; link: string; label: string[] }> = [
+    { spot: 'plugins root', link: '', label: ['plugins'] },
+    { spot: 'plugin root', link: 'p', label: ['p'] },
+    { spot: 'plugin root SKILL.md', link: 'p/SKILL.md', label: ['p'] },
+    { spot: '.agents/skills', link: 'p/.agents', label: ['p/.agents'] },
+    { spot: 'skills/', link: 'p/skills', label: ['p/skills'] },
+    { spot: 'skill directory', link: 'p/skills/s', label: ['s'] },
+    { spot: 'skill SKILL.md', link: 'p/skills/s/SKILL.md', label: ['s'] },
+    { spot: 'plugin/skills', link: 'p/plugin', label: ['p/plugin'] },
+    {
+      spot: '<plugin>-cursor-integration/skills',
+      link: 'p/p-cursor-integration/skills',
+      label: ['p/p-cursor-integration/skills'],
+    },
+    { spot: '<plugin>-claude-plugin/skills', link: 'p/p-claude-plugin/skills', label: ['p/p-claude-plugin/skills'] },
+    { spot: 'plugins/', link: 'p/plugins', label: ['p/plugins'] },
+    { spot: 'plugins/<sub>', link: 'p/plugins/sub', label: ['p/plugins/sub'] },
+    { spot: 'plugins/<sub>/skills', link: 'p/plugins/sub/skills', label: ['p/plugins/sub/skills'] },
+    { spot: 'marketplace <sub>', link: 'p/market', label: ['p/market'] },
+    {
+      spot: 'marketplace manifest',
+      link: 'p/market/.claude-plugin/plugin.json',
+      label: ['p/market/.claude-plugin/plugin.json'],
+    },
+    { spot: 'marketplace <sub>/skills', link: 'p/market/skills', label: ['p/market/skills'] },
+    { spot: 'deprecated skill directory', link: 'p/skills/deprecated/s', label: [] },
+  ];
+
+  const discoverWithRefusals = (root: string): string[] => {
+    const refused: string[] = [];
+    discoverPortableSkills(root, {
+      runtime: 'opencode',
+      delivery: OPENCODE_DELIVERY,
+      onRefused: (name) => refused.push(name),
+    });
+    return refused;
+  };
+
+  /** A marketplace sub-plugin needs its manifest to be walked, so the rows past it build one. */
+  const scaffold = (root: string, link: string): void => {
+    if (link !== 'p') fs.mkdirSync(path.join(root, 'p'), { recursive: true });
+    if (link.startsWith('p/market/') && link !== 'p/market/.claude-plugin/plugin.json') {
+      fs.mkdirSync(path.join(root, 'p', 'market', '.claude-plugin'), { recursive: true });
+      fs.writeFileSync(path.join(root, 'p', 'market', '.claude-plugin', 'plugin.json'), '{"name":"market"}');
+    }
+  };
+
+  it.each(rows)('reports a link whose target is gone at the $spot', ({ link, label }) => {
+    const root = path.join(tmpDir, 'plugins');
+    const gone = path.join(tmpDir, 'gone');
+    if (link === '') {
+      fs.symlinkSync(gone, root);
+    } else {
+      scaffold(root, link);
+      fs.mkdirSync(path.dirname(path.join(root, link)), { recursive: true });
+      fs.symlinkSync(gone, path.join(root, link));
+    }
+
+    expect(discoverWithRefusals(root)).toEqual(label);
+  });
+
+  it.each(rows.filter((row) => row.link !== ''))(
+    'stays silent for a plain directory with no skill at the $spot',
+    ({ link }) => {
+      const root = path.join(tmpDir, 'plugins');
+      scaffold(root, link);
+      const target = path.join(root, link);
+      if (link.endsWith('.md') || link.endsWith('.json')) {
+        fs.mkdirSync(path.dirname(target), { recursive: true });
+      } else {
+        fs.mkdirSync(target, { recursive: true });
+      }
+
+      expect(discoverWithRefusals(root)).toEqual([]);
+    },
+  );
+});
+
 describe('syncSkillSymlinks (mirror-dir mode)', () => {
   function makeSourceSkill(dir: string, children: Record<string, 'file' | 'dir'> = { 'SKILL.md': 'file' }): string {
     fs.mkdirSync(dir, { recursive: true });

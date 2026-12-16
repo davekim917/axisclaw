@@ -55,6 +55,33 @@ describe('comment scan flags', () => {
       '// jscpd:ignore-start\nexport const a = 1;\n// jscpd:ignore-end\n',
       'inline-suppression',
     ],
+    [
+      'a next-line disable of every rule with no description',
+      'try {\n  f();\n  // eslint-disable-next-line\n} catch {}\n',
+      'catch-all-override',
+    ],
+    ['a same-line disable of every rule with no description', 'f(); // eslint-disable-line\n', 'catch-all-override'],
+    ['a block disable of every rule with no description', '/* eslint-disable */\nf();\n', 'catch-all-override'],
+    [
+      'an inline config that turns the catch rule off',
+      '/* eslint no-catch-all/no-catch-all: "off" */\nf();\n',
+      'catch-all-override',
+    ],
+    [
+      "a same-line disable of every rule, which hides eslint's report on its description",
+      'f(); // eslint-disable-line -- not needed here\n',
+      'catch-all-override',
+    ],
+    [
+      "a block disable of every rule, which hides eslint's report on its description",
+      '/* eslint-disable -- not needed here */\nf();\n',
+      'catch-all-override',
+    ],
+    [
+      'an inline config that turns the description rule off',
+      '/* eslint no-catch-all/disable-description: 0 */\nf();\n',
+      'catch-all-override',
+    ],
   ])('%s', (_name, source, rule) => {
     expect(rules(source).map(([, found]) => found)).toContain(rule);
   });
@@ -110,6 +137,10 @@ describe('comment scan passes', () => {
     ['a platform id', '// routes telegram:12345 to the agent\nexport const a = 1;\n'],
     ['a ratio after a slash', '// a DM/1:1 conversation\nexport const a = 1;\n'],
     ['an email address', '// ask ops@example.com\nexport const a = 1;\n'],
+    ['a described disable of every rule', '// eslint-disable-next-line -- generated parser\nf();\n'],
+    ['a disable that names its rules', '// eslint-disable-next-line no-catch-all/no-catch-all\nf();\n'],
+    ['an inline config for another rule', '/* eslint no-console: "off" */\nf();\n'],
+    ['a line comment eslint does not read as a file-wide disable', '// eslint-disable\nf();\n'],
   ])('%s', (_name, source) => {
     expect(rules(source)).toEqual([]);
   });

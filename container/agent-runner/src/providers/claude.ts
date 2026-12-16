@@ -81,7 +81,7 @@ import type {
 } from './types.js';
 import { autoCommitDirtyWorktrees } from '../worktree-autosave.js';
 import { withCodexShimPath } from '../codex-shim-path.js';
-import { guardCorePaths } from '../guard-core-paths.js';
+import { guardCorePaths, importGuardCore } from '../guard-core-paths.js';
 import { shellQuote } from '../shell-quote.js';
 import { createManagedGitMaintenanceHook } from '../managed-git-guard.js';
 import { readResumedModelUsage } from './claude-cost-state.js';
@@ -948,17 +948,19 @@ const _coreEvaluators: Record<string, CommandEvaluator | null | undefined> = {};
 
 /**
  * Returns null (memoized) when the core can't be imported or the export isn't a function; callers MUST then fall
- * back to their inline fail-closed policy.
+ * back to their inline policy.
  */
 async function loadCoreEvaluator(exportName: string): Promise<CommandEvaluator | null> {
   const corePath = guardCorePath();
   const key = `${corePath}::${exportName}`;
   if (_coreEvaluators[key] !== undefined) return _coreEvaluators[key]!;
   try {
-    const core = (await import(corePath)) as Record<string, unknown>;
+    const { module: core, path } = await importGuardCore('destructive');
     const fn = core[exportName];
     _coreEvaluators[key] = typeof fn === 'function' ? (fn as CommandEvaluator) : null;
-  } catch {
+    if (!_coreEvaluators[key]) console.error(`[guard] ${exportName} missing from guard core ${path}; using inline fallback`);
+  } catch (err) {
+    console.error(`[guard] guard core unavailable (${err instanceof Error ? err.message : String(err)}); using inline fallback`);
     _coreEvaluators[key] = null;
   }
   return _coreEvaluators[key]!;
@@ -1177,7 +1179,7 @@ async function loadEmailGateCore(): Promise<EmailGateCore | null> {
   const corePath = emailGateCorePath();
   if (_emailGateCores[corePath] !== undefined) return _emailGateCores[corePath]!;
   try {
-    const core = (await import(corePath)) as { evaluateEmailSend?: unknown; draftChangedSince?: unknown };
+    const { module: core, path } = await importGuardCore('emailGate');
     _emailGateCores[corePath] =
       typeof core.evaluateEmailSend === 'function'
         ? {
@@ -1186,7 +1188,9 @@ async function loadEmailGateCore(): Promise<EmailGateCore | null> {
               typeof core.draftChangedSince === 'function' ? (core.draftChangedSince as DraftChangeCheck) : null,
           }
         : null;
-  } catch {
+    if (!_emailGateCores[corePath]) console.error(`[guard] evaluateEmailSend missing from email-gate core ${path}; using inline fallback`);
+  } catch (err) {
+    console.error(`[guard] email-gate core unavailable (${err instanceof Error ? err.message : String(err)}); using inline fallback`);
     _emailGateCores[corePath] = null;
   }
   return _emailGateCores[corePath]!;

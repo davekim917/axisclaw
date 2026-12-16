@@ -68,16 +68,39 @@ export function markDelivered(
   ).run(messageOutId, platformMessageId ?? null, new Date().toISOString(), taskListRoute ?? null);
 }
 
-export function markDeliveryFailed(db: Database.Database, messageOutId: string, errorMessage?: string): void {
+export interface PendingDeliveryRefusalNotice {
+  message_out_id: string;
+  error: string;
+  refusal_notice_seq: number;
+}
+
+export function pendingDeliveryRefusalNotices(db: Database.Database): PendingDeliveryRefusalNotice[] {
+  return db
+    .prepare('SELECT message_out_id, error, refusal_notice_seq FROM delivered WHERE refusal_notice_seq IS NOT NULL')
+    .all() as PendingDeliveryRefusalNotice[];
+}
+
+export function clearDeliveryRefusalNotice(db: Database.Database, messageOutId: string): void {
+  db.prepare('UPDATE delivered SET refusal_notice_seq = NULL WHERE message_out_id = ?').run(messageOutId);
+}
+
+export function markDeliveryFailed(
+  db: Database.Database,
+  messageOutId: string,
+  errorMessage?: string,
+  refusalNoticeSeq?: number,
+): void {
   db.prepare(
-    `INSERT INTO delivered (message_out_id, platform_message_id, status, error, delivered_at)
-     VALUES (?, NULL, 'failed', ?, ?)
+    `INSERT INTO delivered (message_out_id, platform_message_id, status, error, delivered_at, refusal_notice_seq)
+     VALUES (?, NULL, 'failed', ?, ?, ?)
      ON CONFLICT(message_out_id) DO UPDATE SET
        status = 'failed',
+       platform_message_id = NULL,
        error = excluded.error,
        gate_receipt = NULL,
+       refusal_notice_seq = COALESCE(excluded.refusal_notice_seq, delivered.refusal_notice_seq),
        delivered_at = excluded.delivered_at`,
-  ).run(messageOutId, errorMessage ?? null, new Date().toISOString());
+  ).run(messageOutId, errorMessage ?? null, new Date().toISOString(), refusalNoticeSeq ?? null);
 }
 
 /**

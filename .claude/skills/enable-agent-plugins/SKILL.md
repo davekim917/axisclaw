@@ -1,6 +1,6 @@
 ---
 name: enable-agent-plugins
-description: Enable a ~/plugins/<name> plugin across all three container agent providers (Claude, Codex, OpenCode) with parity. Use after cloning a plugin repo into ~/plugins/ when you want its skills/commands — and, for "mode" plugins that inject a standing ruleset, its always-on file — available to every agent group. Default is all groups, with per-group opt-out.
+description: Enable a ~/plugins/<name> plugin across all three container agent providers (Claude, Codex, OpenCode) with parity. Use after cloning a plugin repo into ~/plugins/ when you want its skills/commands — and, for "mode" plugins that inject a standing ruleset, its always-on file — available to every agent group. Default is all groups, with per-group opt-out. Also adds the plugin to the operator's own host CLIs (Claude Code, Codex, agy), but only the ones they ask for.
 ---
 
 # Enable Agent Plugins
@@ -26,18 +26,72 @@ The one OpenCode exception is a module the runner itself lists in the OpenCode c
 `plugin` array: the destructive guard and bootstrap's comment-rule feedback
 (`commentRulePlugins` in `container/agent-runner/src/providers/opencode.ts`).
 
-## Scope: container agent groups only — never a host CLI
+## Scope: containers by default; a host CLI only when the operator names it
 
-This skill delivers plugins to the **fleet**, not to the operator's own CLIs. Do NOT
-run `codex plugin marketplace add` / `codex plugin add`, do NOT register a Claude
-marketplace on the host, and do NOT touch `~/.codex/config.toml` or `~/.claude/`.
+A plain run delivers the plugin to the **fleet** and registers it with no host CLI: no
+`codex plugin add`, no Claude marketplace, nothing under `~/.codex`, `~/.claude` or
+`~/.gemini`. Host registration buys the fleet nothing. Containers strip every inherited
+`[plugins.*]` / `[marketplaces.*]` table out of the host Codex config and register
+fresh from `/workspace/plugins` at spawn
+(`container/agent-runner/src/codex-companion-setup.ts`).
 
-That isn't just tidiness — host registration buys the fleet nothing. Containers
-strip every inherited `[plugins.*]` / `[marketplaces.*]` table out of the host Codex
-config and register fresh from `/workspace/plugins` at spawn
-(`container/agent-runner/src/codex-companion-setup.ts`). Installing into a host CLI
-only changes the operator's own terminal sessions, and that is their call to make by
-hand, not a side effect of this skill.
+The operator's own CLIs are a separate, opt-in choice, made per plugin and per CLI. Ask
+which host CLIs they want unless they already said, then pass exactly those:
+
+```bash
+pnpm exec tsx scripts/enable-agent-plugin.ts <name> --host claude,codex,agy   # or: --host all
+```
+
+Never add `--host` on your own: it changes the operator's terminal sessions. Each CLI's
+own config is the record of what is registered, so there is no state file and a re-run
+is safe. No host step writes under `~/plugins`, the tree every container mounts.
+
+The host step is all-or-nothing. It is planned once, before the run writes anything,
+the container side included, and that plan is the one applied: a CLI that will not run,
+a host config it cannot read or a folder it refuses stops the run with "nothing was
+changed". If a step fails later, what the host
+step added is undone in reverse, the container side stays applied and the message says
+so, and the command exits non-zero. The undo is confirmed by reading the CLIs back; a
+registration still listed is reported as `UNDO INCOMPLETE` with its name. A registration
+that was already there before the run is never removed, and a Codex re-copy of a plugin
+that was already installed cannot be undone. Run one `--host` command at a time: a run
+that fails undoes what was absent when it started, so it can remove a registration a
+second run added meanwhile.
+
+| Host CLI | What `--host` does | After `git pull` in the clone |
+|---|---|---|
+| **Claude Code** | `claude plugin marketplace add` then `claude plugin install <plugin>@<marketplace>` for each listed plugin that is on disk. A repo that ships no marketplace gets one under `~/.local/share/nanoclaw/host-marketplaces/claude/<name>/`, which lists the clone through a link | Nothing: a directory marketplace is read in place, live at the next session or `/reload-plugins` |
+| **Codex** | `codex plugin marketplace add <clone>` and `codex plugin add <entry>@<marketplace>`, for exactly the entries the container's own Codex planner registers | Codex keeps a copy in `~/.codex/plugins/cache`. **If the repo has `.agents/plugins/marketplace.json`**, usually nothing: the `nanoclaw-codex-sync` service re-copies an enabled plugin listed there when a file under it changes. **If its only catalog is `.claude-plugin/marketplace.json`**, the service skips it: re-run `--host codex` after every pull. The service also reads `~/.codex/config.toml` only and ignores `dist/` and `build/`, so re-run whenever host Codex still shows the old version |
+| **agy** | Links each skill into `~/.gemini/config/skills/<skill>/`, invoke-only ones included (agy honors `disable-model-invocation`) | Nothing for changed files; re-run when a skill gains or loses a file |
+
+Limits to tell the operator, not discover later:
+
+- **Host OpenCode is not selectable yet.** The container mirror is written into
+  `~/.config/opencode/skill`, which host OpenCode also reads, so every plain run already
+  changes what host OpenCode sees and there is no `--host opencode`. Invoke-only skills
+  are left out of that mirror, so they do not reach host OpenCode at all.
+- **Host Claude Code is the user scope.** A project or local install of the same plugin
+  is left alone and does not count as already installed.
+- **A plugin denied for a runtime is skipped on that runtime's host CLI too.** The
+  denial is the `denySiblings` list in the clone's `.nanoclaw-plugin.json`; `--deny` sets
+  it for `claude`, `codex` and `opencode`, so an `agy` denial is written into that file by hand.
+- **Host Codex registers what a Codex container would.** A repo the container planner
+  skips (no marketplace or no Codex manifest, such as one whose only skill is a
+  `SKILL.md` at its root) is reported as `SKIPPED` on the host too.
+- **A host folder that is a link is refused.** If the agy skills folder, the Claude
+  marketplace folder, the Codex home or Claude Code's config folder resolves into
+  `~/plugins` or into any folder an entry there links to (dot-prefixed entries
+  included), or a folder below one the script writes is a link, the run stops before
+  changing anything.
+- **agy gets skills only.** A plugin's hooks and always-on ruleset do not reach host agy
+  this way; host agy loads those from plugins that ship an `.antigravity-plugin`
+  manifest, through `~/.gemini/config/plugins.json`.
+- **An agy session cannot run `--host agy`**: its guard refuses writes under
+  `~/.gemini`. Run it from a Claude Code or Codex host session.
+- **Nothing here removes a registration.** To undo: `claude plugin uninstall`,
+  `codex plugin remove`, or delete the linked folders under `~/.gemini/config/skills`.
+- Anything the script did not create is left alone and reported as `SKIPPED`: a skill
+  folder of the same name, or a file you added inside a linked skill folder.
 
 ## The model (why this skill exists)
 
@@ -410,9 +464,8 @@ treats it as a fault will undo the opt-out trying to repair it.
 - Generated manifests (`.claude-plugin/plugin.json`, `.codex-plugin/plugin.json`,
   `.agents/plugins/marketplace.json`) are written into the plugin's own repo (it's your
   clone). Commit them there if you want them to survive a re-clone.
-- If the user explicitly asks for the plugin in their **own** `codex`/`claude` CLI, that's
-  a separate request outside this skill — do it deliberately and say what host state it
-  changes, don't fold it into the fleet enablement.
+- If the user asks for the plugin in their **own** host CLI, that is the `--host` flag
+  (see Scope). Use it only for the CLIs they name, and say what host state it changes.
 - `~/plugins/<name>/.nanoclaw-always-on.md` is the **operator override** for a plugin we
   do not control: it injects that ruleset on Codex and OpenCode. Delete it (then rebuild)
   to make such a plugin skills-only again. Do NOT write one into a plugin repo we

@@ -195,11 +195,12 @@ function openCodeMirrorDenyPlugins(): Set<string> {
 }
 
 /** The one population every reader of the mirror must use (see openCodeMirrorDenyPlugins). */
-export function openCodeMirrorSkills(pluginsRoot: string): DiscoveredSkill[] {
+export function openCodeMirrorSkills(pluginsRoot: string, onRefused?: (name: string) => void): DiscoveredSkill[] {
   return discoverPortableSkills(pluginsRoot, {
     runtime: 'opencode',
     delivery: { nativePluginLoading: false, mirrorIsSoleDelivery: true, ignoresModelInvocationFlag: true },
     denyPlugins: openCodeMirrorDenyPlugins(),
+    onRefused,
   });
 }
 
@@ -210,7 +211,8 @@ export function openCodeMirrorSkills(pluginsRoot: string): DiscoveredSkill[] {
 export function syncOpenCodePluginSkills(): OpenCodeSkillSyncResult {
   const pluginsRoot = path.join(os.homedir(), 'plugins');
   const pluginRoots = resolvePluginRoots(pluginsRoot);
-  const discovered = openCodeMirrorSkills(pluginsRoot);
+  const refusedSet = new Set<string>();
+  const discovered = openCodeMirrorSkills(pluginsRoot, (name) => refusedSet.add(name));
   const targets = discoverOpenCodeXdgTargets('skill');
 
   // Non-skill children of skills/ roots, referenced by peer SKILL.md files via `../<sibling>/...`.
@@ -220,7 +222,6 @@ export function syncOpenCodePluginSkills(): OpenCodeSkillSyncResult {
   let unchanged = 0;
   let removed = 0;
   const skippedSet = new Set<string>();
-  const refusedSet = new Set<string>();
 
   for (const target of targets) {
     const result = syncSkillSymlinks(target, discovered);
@@ -239,7 +240,7 @@ export function syncOpenCodePluginSkills(): OpenCodeSkillSyncResult {
 
   if (refusedSet.size > 0) {
     // Never silent: a skill quietly missing from an agent is worse than a refusal.
-    log.warn('OpenCode skill mirror refused paths resolving outside their plugin repository', {
+    log.warn('OpenCode skill mirror refused paths that do not resolve inside their plugin repository', {
       refused: [...refusedSet],
     });
   }

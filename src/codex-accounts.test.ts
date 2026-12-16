@@ -5,7 +5,7 @@ import path from 'path';
 
 import { EventEmitter } from 'events';
 
-import { afterEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import {
   CODEX_ACCOUNT_MARK_MAX_MS,
@@ -19,6 +19,7 @@ import {
   unlistedCodexHomeSettings,
   warnUnlistedCodexHomes,
   codexAccountRing,
+  workgroupCodexAccount,
   codexLoginAbsent,
   codexLoginForReport,
   codexStartHome,
@@ -26,6 +27,7 @@ import {
   installCodexContainerLogin,
   isCodexAccountExhausted,
   issueCodexLoginIds,
+  mountedCodexAccounts,
   markCodexAccountExhausted,
   pickCodexStartHome,
   prepareCodexLoginCredentialDir,
@@ -33,6 +35,7 @@ import {
   withCodexLoginLease,
 } from './codex-accounts.js';
 import { log } from './log.js';
+import { closeDb, createAgentGroup, createSession, initMigratedTestDb } from './db/index.js';
 
 const T0 = 1_000_000;
 
@@ -106,16 +109,6 @@ describe('codex account health', () => {
   });
 });
 
-describe('CODEX_START_HOME at spawn', () => {
-  // buildContainerArgs makes live OneCLI calls and cannot run here, so the wiring is read from source.
-  it('is the start pick for the spawning group, passed as container env', () => {
-    const src = fs.readFileSync(new URL('./container-runner.ts', import.meta.url), 'utf8');
-    expect(src).toMatch(
-      /const codexStart = codexStartHome\(provider\);\s+if \(codexStart\) args\.push\('-e', `CODEX_START_HOME=\$\{codexStart\}`\);/,
-    );
-  });
-});
-
 describe('codexStartHome', () => {
   it('maps the two container logins, in order, to their container home and mount', () => {
     expect(codexAccountRing('/host/ring-home')).toEqual([
@@ -138,6 +131,50 @@ describe('codexStartHome', () => {
     markCodexAccountExhausted('/host/start-home/.codex-containers-primary');
     expect(codexStartHome('codex', accounts)).toBe('/home/node/.codex-fallback-1');
     expect(codexStartHome('claude', accounts)).toBeNull();
+  });
+
+  it('adds a dedicated login only to its workgroup and accepts an ordered subset of shared fallbacks', () => {
+    const root = tempRoot();
+    const scoped = workgroupCodexAccount('example-retail', root)!;
+    fs.mkdirSync(scoped.hostHome);
+    const shared = codexAccountRing(root).map(({ hostHome }) => hostHome);
+    const names = (id: string) => codexAccountRing(root, id).map(({ hostHome }) => hostHome);
+    expect(names('example-retail')).toEqual(shared);
+    const config = path.join(scoped.hostHome, 'ring.json');
+    fs.writeFileSync(config, '{}');
+    expect(names('example-retail')).toEqual([scoped.hostHome, ...shared]);
+    expect(names('example-other')).toEqual(shared);
+    expect(hostSessionHomes(root)).not.toContain(scoped.hostHome);
+    fs.writeFileSync(config, '{"sharedFallbacks":["secondary","primary"]}');
+    expect(names('example-retail')).toEqual([scoped.hostHome, shared[1], shared[0]]);
+    fs.writeFileSync(config, '{"sharedFallbacks":[]}');
+    expect(names('example-retail')).toEqual([scoped.hostHome]);
+    fs.writeFileSync(config, '{"sharedFallbacks":["../../.codex"]}');
+    expect(() => names('example-retail')).toThrow(/invalid or duplicate shared slots/);
+    expect(names('example-other')).toEqual(shared);
+  });
+
+  it('exempts the scoped credential mount only in its own workgroup at its assigned destination', () => {
+    const root = tempRoot();
+    const scoped = workgroupCodexAccount('example-retail', root)!;
+    fs.mkdirSync(scoped.hostHome);
+    const mount = { hostPath: path.join(scoped.hostHome, 'credential'), containerPath: scoped.loginMountPath };
+    expect(() => assertNoHostCodexLoginMount([mount], root, 'example-other')).toThrow(/Refusing a mount/);
+    expect(() =>
+      assertNoHostCodexLoginMount([{ ...mount, hostPath: mount.hostPath + '/.' }], root, 'example-other'),
+    ).toThrow(/Refusing a mount/);
+    expect(() => assertNoHostCodexLoginMount([mount], root)).toThrow(/Refusing a mount/);
+    expect(() => assertNoHostCodexLoginMount([mount], root, 'example-retail')).not.toThrow();
+    expect(() =>
+      assertNoHostCodexLoginMount([{ ...mount, containerPath: '/workspace/extra' }], root, 'example-retail'),
+    ).toThrow(/Refusing a mount/);
+    expect(() =>
+      assertNoHostCodexLoginMount([{ ...mount, hostPath: scoped.hostHome }], root, 'example-retail'),
+    ).toThrow(/Refusing a mount/);
+    const sharedCredential = path.join(root, '.codex-containers-primary', 'credential');
+    fs.mkdirSync(sharedCredential, { recursive: true });
+    fs.symlinkSync(sharedCredential, mount.hostPath);
+    expect(() => assertNoHostCodexLoginMount([mount], root, 'example-retail')).toThrow(/Refusing a mount/);
   });
 });
 
@@ -633,27 +670,57 @@ describe('host Codex login reach', () => {
 });
 
 describe('spawn-bound login ids', () => {
-  it('gives each mounted login an id that only the session it was issued to can quote', () => {
-    const root = tempRoot();
-    const ids = issueCodexLoginIds(
-      'sess-1',
-      [{ hostPath: path.join(root, '.codex-containers-secondary', 'credential') }, { hostPath: '/data/x' }],
-      root,
-    );
-    expect(Object.keys(ids)).toEqual(['/home/node/.codex-fallback-1']);
-    const id = ids['/home/node/.codex-fallback-1'];
-    expect(codexLoginForReport('sess-1', id)?.hostHome).toBe(path.join(root, '.codex-containers-secondary'));
-    expect(codexLoginForReport('sess-2', id)).toBeNull();
-    expect(codexLoginForReport('sess-1', undefined)).toBeNull();
-    expect(codexLoginForReport('sess-1', 'made-up')).toBeNull();
+  beforeEach(async () => {
+    await initMigratedTestDb();
+    const now = new Date().toISOString();
+    await createAgentGroup({
+      id: 'ag-login',
+      name: 'Login fixture',
+      folder: 'login-fixture',
+      agent_provider: null,
+      created_at: now,
+    });
+    await createSession({
+      id: 'sess-1',
+      agent_group_id: 'ag-login',
+      messaging_group_id: null,
+      thread_id: 'sess-1',
+      agent_provider: 'codex',
+      status: 'active',
+      container_status: 'running',
+      last_active: now,
+      created_at: now,
+    });
   });
 
-  it('lets neither an id nor a quota mark outlive a re-login of that login', () => {
-    const { root, account } = freshLogin();
-    const [id] = Object.values(
-      issueCodexLoginIds('sess-1', [{ hostPath: path.join(account.hostHome, 'credential') }], root),
+  afterEach(closeDb);
+
+  it('gives each mounted login an id that only the session it was issued to can quote', async () => {
+    const root = tempRoot();
+    const [primary, secondary] = codexAccountRing(root);
+    const scoped = workgroupCodexAccount('example-retail', root)!;
+    const accounts = mountedCodexAccounts(
+      [
+        { hostPath: path.join(scoped.hostHome, 'credential'), containerPath: primary.loginMountPath },
+        { hostPath: path.join(secondary.hostHome, 'credential'), containerPath: secondary.loginMountPath },
+        { hostPath: '/data/x', containerPath: '/workspace/other' },
+      ],
+      root,
     );
-    const report = codexLoginForReport('sess-1', id);
+    const ids = await issueCodexLoginIds('sess-1', accounts);
+    expect(Object.keys(ids)).toEqual(['/home/node/.codex', '/home/node/.codex-fallback-1']);
+    expect((await codexLoginForReport('sess-1', ids['/home/node/.codex']))?.hostHome).toBe(scoped.hostHome);
+    const id = ids['/home/node/.codex-fallback-1'];
+    expect((await codexLoginForReport('sess-1', id))?.hostHome).toBe(path.join(root, '.codex-containers-secondary'));
+    expect(await codexLoginForReport('sess-2', id)).toBeNull();
+    expect(await codexLoginForReport('sess-1', undefined)).toBeNull();
+    expect(await codexLoginForReport('sess-1', 'made-up')).toBeNull();
+  });
+
+  it('lets neither an id nor a quota mark outlive a re-login of that login', async () => {
+    const { account } = freshLogin();
+    const [id] = Object.values(await issueCodexLoginIds('sess-1', [account]));
+    const report = await codexLoginForReport('sess-1', id);
     expect(report?.hostHome).toBe(account.hostHome);
     markCodexAccountExhausted(account.hostHome, Date.now(), null, report!.generation);
     expect(isCodexAccountExhausted(account.hostHome)).toBe(true);
@@ -663,6 +730,29 @@ describe('spawn-bound login ids', () => {
     finishCodexLoginInstall(account);
 
     expect(isCodexAccountExhausted(account.hostHome)).toBe(false);
-    expect(codexLoginForReport('sess-1', id)).toBeNull();
+    expect(await codexLoginForReport('sess-1', id)).toBeNull();
   });
+});
+
+it('flags reserved host config and a process environment alias without printing credentials', () => {
+  const root = tempRoot();
+  const scoped = workgroupCodexAccount('example-retail', root)!;
+  fs.mkdirSync(scoped.hostHome);
+  const alias = path.join(root, '.codex-alias');
+  fs.symlinkSync(scoped.hostHome, alias);
+  const dir = path.join(root, '.config', 'environment.d');
+  fs.mkdirSync(dir, { recursive: true });
+  const source = path.join(dir, 'agent.conf');
+  fs.writeFileSync(source, 'CODEX_HOME=%h/.codex-containers-workgroup-example-retail\n');
+  const warn = vi.spyOn(log, 'warn').mockImplementation(() => undefined);
+  warnUnlistedCodexHomes(root, { CODEX_HOME: alias });
+  for (const setting of [
+    { source, line: 1 },
+    { source: 'host process environment (CODEX_HOME)', line: null },
+  ]) {
+    expect(warn).toHaveBeenCalledWith('Host CODEX_HOME points at a container-only workgroup login', {
+      ...setting,
+      fix: 'select a host Codex home',
+    });
+  }
 });

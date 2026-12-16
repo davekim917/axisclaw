@@ -1,0 +1,8 @@
+#!/bin/sh
+set -eu
+test "${1:?expected DNS address}" = "$WG_DNS"
+ip -o -4 addr show | grep -Fq "inet ${ROUTER_IP%2}1/32 "
+ip route get "$WG_DNS" | grep -q 'dev wg0 '
+ip route get 192.0.2.254 | grep -q 'dev wg0 '
+nft list chain ip tunnel forward | grep -q 'policy drop'
+exec curl -q --noproxy '*' --interface wg0 -4fsS --max-time 10 https://checkip.amazonaws.com/

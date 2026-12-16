@@ -71,6 +71,12 @@ export function migrateDeliveredTable(db: Database.Database): void {
   if (!cols.has('gate_receipt')) {
     db.prepare('ALTER TABLE delivered ADD COLUMN gate_receipt TEXT').run();
   }
+  if (!cols.has('refusal_notice_seq')) {
+    db.prepare('ALTER TABLE delivered ADD COLUMN refusal_notice_seq INTEGER').run();
+  }
+  db.prepare(
+    'CREATE INDEX IF NOT EXISTS delivered_pending_refusal_notice ON delivered(refusal_notice_seq) WHERE refusal_notice_seq IS NOT NULL',
+  ).run();
 }
 
 /** Here, not ops/fence.ts, because placing it there makes a static import cycle. */

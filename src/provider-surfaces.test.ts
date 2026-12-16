@@ -19,6 +19,16 @@ vi.mock('./config.js', async (importOriginal) => ({
   WORKGROUP_SHARED_FS: false,
 }));
 
+vi.mock('./onecli-apply.js', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('./onecli-apply.js')>()),
+  applyOnecliContainerConfig: vi.fn(async () => ({
+    applied: true,
+    attempts: 1,
+    durationsMs: [],
+    attemptDiagnoses: [],
+  })),
+}));
+
 const { centralLeaseFaults } = vi.hoisted(() => ({ centralLeaseFaults: new Set<string>() }));
 vi.mock('./db/central-lease.js', async (importOriginal) => {
   const actual = await importOriginal<typeof import('./db/central-lease.js')>();
@@ -65,8 +75,9 @@ import {
   requestCodexPluginSnapshotRefresh,
   type SnapshotBuildReport,
 } from './codex-plugin-snapshots.js';
-import { buildMounts, providerSpawnDefaultEnvArgs } from './container-runner.js';
+import { buildContainerArgs, buildMounts, providerSpawnDefaultEnvArgs } from './container-runner.js';
 import { assertMountSourcesPinned } from './mount-source-gate.js';
+import { HTML_ARTIFACT_FOUNDATION_PATH } from './html-artifact.js';
 import { workgroupSharedDir } from './modules/workgroup/shared-dirs.js';
 import { log } from './log.js';
 import { notifyOwner } from './notify-owner.js';
@@ -74,6 +85,8 @@ import {
   _setCodexLoginMountersForTesting,
   CodexLoginBusyError,
   codexAccountRing,
+  codexLoginForReport,
+  markCodexAccountExhausted,
   withCodexLoginLease,
 } from './codex-accounts.js';
 import { getAgentMailbox } from './mailbox/index.js';
@@ -82,7 +95,7 @@ import { inboundDbPath } from './mailbox/sqlite/paths.js';
 import { agyLoginFile, agyLoginFileFor } from './providers/agy-login.js';
 import { buildContainerCodexConfig } from './providers/codex.js';
 import { OPENCODE_STAGED_CONFIG_FILE, OPENCODE_XDG_ENV } from './providers/opencode.js';
-import { closeDb, createAgentGroup, getRawDb, initMigratedTestDb } from './db/index.js';
+import { closeDb, createAgentGroup, createSession, getRawDb, initMigratedTestDb } from './db/index.js';
 import { ensureContainerConfig, updateContainerConfigScalars } from './db/container-configs.js';
 import { initGroupFilesystem } from './group-init.js';
 import { archiveProjectionPath, archiveProjectionStampPath } from './db/per-agent-projections.js';
@@ -115,6 +128,21 @@ function group(id: string, folder: string): AgentGroup {
 function session(id: string, agentGroupId: string): Session {
   getAgentMailbox().prepare({ agentGroupId, sessionId: id });
   return { id, agent_group_id: agentGroupId } as Session;
+}
+
+async function persistCodexSession(id: string, agentGroupId: string): Promise<void> {
+  const now = new Date().toISOString();
+  await createSession({
+    id,
+    agent_group_id: agentGroupId,
+    messaging_group_id: null,
+    thread_id: id,
+    agent_provider: 'codex',
+    status: 'active',
+    container_status: 'stopped',
+    last_active: now,
+    created_at: now,
+  });
 }
 
 // Production sets workgroup_id via reconcileWorkgroupAtSpawn before buildMounts
@@ -320,6 +348,7 @@ describe('host-enrolled wiki maintenance mounts', () => {
   it('gives a Codex wiki actor its primary container login and nothing of a host login', async () => {
     const ag = await enrolledWikiWriter();
     const sess = session('wiki-codex-session', ag.id);
+    writeSessionContext(ag.id, sess.id, null);
     const home = path.join(TEST_ROOT, 'home');
     const login = path.join(home, '.codex-containers-primary');
     fs.mkdirSync(login, { recursive: true });
@@ -342,6 +371,22 @@ describe('host-enrolled wiki maintenance mounts', () => {
     expect(fs.readlinkSync(path.join(sessionDir(ag.id, sess.id), 'codex', 'auth.json'))).toBe(
       '/home/node/.codex-logins/1/auth.json',
     );
+    await persistCodexSession(sess.id, ag.id);
+    const args = await buildContainerArgs(
+      mounts,
+      'wiki-codex',
+      sess.id,
+      ag,
+      cfg,
+      'codex',
+      contribution,
+      undefined,
+      undefined,
+      undefined,
+      'example',
+    );
+    const ids = JSON.parse(args.find((arg) => arg.startsWith('NANOCLAW_CODEX_LOGIN_IDS='))!.split('=')[1]);
+    expect((await codexLoginForReport(sess.id, ids['/home/node/.codex']))?.hostHome).toBe(login);
   });
 
   it("drops a source planted in a wiki actor's session folder", async () => {
@@ -905,6 +950,47 @@ describe('buildMounts agent surfaces', async () => {
   });
 
   it.each([
+    ['harbor', 'harbor-v2.css', 'harbor report foundation v2'],
+    ['other', 'system.css', 'html-artifact design system v1'],
+  ])('mounts only the selected foundation read-only for %s', async (workgroup, filename, marker) => {
+    const ag = group(`ag-foundation-${workgroup}`, `foundation-${workgroup}`);
+    await createAgentGroup(ag);
+    assignWorkgroup(ag, workgroup);
+    await ensureContainerConfig(ag.id);
+    initGroupFilesystem(ag, {});
+
+    const registry = path.join(DATA_DIR, 'html-artifact-designs.json');
+    const approvedDir = path.join(DATA_DIR, 'html-artifact-designs');
+    fs.mkdirSync(approvedDir, { recursive: true });
+    fs.writeFileSync(
+      registry,
+      JSON.stringify({
+        workgroups: { harbor: { marker: 'harbor report foundation v2', stylesheet: 'harbor-v2.css' } },
+      }),
+    );
+    fs.writeFileSync(path.join(approvedDir, 'harbor-v2.css'), '/* harbor report foundation v2 */\nbody{color:black}');
+    const mounts = await buildMounts(
+      ag,
+      session(`s-foundation-${workgroup}`, ag.id),
+      containerConfig(),
+      'claude',
+      {},
+      workgroup,
+    );
+
+    const selected = mounts.filter((mount) => mount.containerPath === HTML_ARTIFACT_FOUNDATION_PATH);
+    expect(selected).toEqual([
+      expect.objectContaining({
+        hostPath: expect.stringMatching(filename),
+        readonly: true,
+        hostProtectedReadonly: true,
+      }),
+    ]);
+    expect(fs.readFileSync(selected[0].hostPath, 'utf8')).toContain(marker);
+    expect(mounts.some((mount) => mount.hostPath === registry || mount.hostPath === approvedDir)).toBe(false);
+  });
+
+  it.each([
     ['mounts the host merge-authority file read-only', true],
     ['mounts no merge-authority file when the host has none', false],
   ])('%s', async (_case, present) => {
@@ -1448,6 +1534,104 @@ describe('buildMounts agent surfaces', async () => {
     expect(fs.readlinkSync(path.join(sessDir, 'codex-fallbacks', '1', 'auth.json'))).toBe(
       '/home/node/.codex-logins/2/auth.json',
     );
+  });
+
+  it('uses the workgroup ring for a native Codex sibling, a Codex fallback, and a peer', async () => {
+    const fakeHome = os.homedir();
+    fs.mkdirSync(path.join(fakeHome, 'plugins', 'codex'), { recursive: true });
+    const scoped = writeContainerLogin(fakeHome, '.codex-containers-workgroup-example-retail', 'invented-scoped');
+    fs.writeFileSync(path.join(scoped, 'ring.json'), '{}');
+    fs.writeFileSync(path.join(scoped, 'hooks.json'), 'invented-operator-hooks');
+    const shared = writeContainerLogin(fakeHome, '.codex-containers-primary', 'invented-shared');
+    const secondary = writeContainerLogin(fakeHome, '.codex-containers-secondary', 'invented-secondary');
+    const owner = group('ag-ring-owner', 'ring-owner');
+    const sibling = group('ag-ring-sibling', 'ring-sibling');
+    const outsider = group('ag-ring-outsider', 'ring-outsider');
+    for (const ag of [owner, sibling, outsider]) {
+      await createAgentGroup(ag);
+      ag.workgroup_id = ag === outsider ? ag.folder : 'example-retail';
+      assignWorkgroup(ag, ag.workgroup_id);
+      await ensureContainerConfig(ag.id);
+      initGroupFilesystem(ag, { provider: 'claude' });
+    }
+    const codexMounts = async (
+      ag: AgentGroup,
+      id: string,
+      runProvider: 'codex' | 'claude',
+      config = containerConfig(),
+    ) => {
+      const sess = session(id, ag.id);
+      const contribution = await providerContribution(runProvider, ag, sess);
+      const mounts = await buildMounts(ag, sess, config, runProvider, contribution, ag.workgroup_id ?? ag.folder);
+      return { mounts, contribution };
+    };
+    const credentials = (mounts: Awaited<ReturnType<typeof buildMounts>>) =>
+      mounts
+        .filter((mount) => mount.containerPath.startsWith('/home/node/.codex-logins/'))
+        .map((mount) => mount.hostPath);
+    const expected = [scoped, shared, secondary].map((home) => path.join(home, 'credential'));
+    const native = await codexMounts(owner, 's-ring-native', 'codex', { ...containerConfig(), provider: 'codex' });
+    const fallbackConfig: ContainerConfig = {
+      ...containerConfig(),
+      provider: 'claude',
+      providerFallback: { provider: 'codex' },
+    };
+    const fallback = await codexMounts(sibling, 's-ring-fallback', 'codex', fallbackConfig);
+    const peer = await codexMounts(sibling, 's-ring-peer', 'claude');
+    for (const { mounts } of [native, fallback, peer]) {
+      expect(credentials(mounts)).toEqual(expected);
+      expect(mounts.filter((mount) => mount.hostPath.startsWith(scoped))).toHaveLength(1);
+      const runtimeHome = mounts.find((mount) => mount.containerPath === '/home/node/.codex')!.hostPath;
+      expect(fs.readlinkSync(path.join(runtimeHome, 'auth.json'))).toBe('/home/node/.codex-logins/1/auth.json');
+      expect(fs.existsSync(path.join(runtimeHome, 'hooks.json'))).toBe(false);
+      expect(fs.readFileSync(path.join(runtimeHome, 'config.toml'), 'utf8')).toContain('sandbox_mode');
+    }
+    expect(credentials((await codexMounts(outsider, 's-ring-other', 'claude')).mounts)).toEqual(expected.slice(1));
+
+    markCodexAccountExhausted(scoped);
+    await persistCodexSession('s-ring-fallback', sibling.id);
+    const args = await buildContainerArgs(
+      fallback.mounts,
+      'test-ring',
+      's-ring-fallback',
+      sibling,
+      fallbackConfig,
+      'codex',
+      fallback.contribution,
+    );
+    expect(args).toContain('CODEX_START_HOME=/home/node/.codex-fallback-1');
+    expect(args).toContain('CODEX_FALLBACK_HOMES=/home/node/.codex-fallback-1:/home/node/.codex-fallback-2');
+    const ids = JSON.parse(args.find((arg) => arg.startsWith('NANOCLAW_CODEX_LOGIN_IDS='))!.split('=')[1]);
+    expect((await codexLoginForReport('s-ring-fallback', ids['/home/node/.codex']))?.hostHome).toBe(scoped);
+    expect((await codexLoginForReport('s-ring-fallback', ids['/home/node/.codex-fallback-2']))?.hostHome).toBe(
+      secondary,
+    );
+
+    fs.rmSync(path.join(shared, 'credential', 'auth.json'));
+    const { mounts: skipped } = await codexMounts(sibling, 's-ring-skipped', 'claude');
+    expect(credentials(skipped)).toEqual([expected[0], expected[2]]);
+    expect(skipped).toContainEqual({
+      hostPath: expected[2],
+      containerPath: '/home/node/.codex-logins/2',
+      readonly: false,
+    });
+    fs.writeFileSync(path.join(scoped, 'ring.json'), '{"sharedFallbacks":[]}');
+    expect(credentials((await codexMounts(sibling, 's-ring-only', 'claude')).mounts)).toEqual(expected.slice(0, 1));
+    fs.rmSync(path.join(scoped, 'credential', 'auth.json'));
+    await expect(codexMounts(owner, 's-ring-refused', 'codex')).rejects.toThrow(/workgroup:example-retail/);
+    await vi.waitFor(() =>
+      expect(notifyOwner).toHaveBeenCalledWith({
+        title: `Codex container login refused: ${scoped}`,
+        body: expect.stringContaining('workgroup:example-retail'),
+      }),
+    );
+    fs.rmSync(path.join(scoped, 'auth.json'));
+    const missing = session('s-ring-missing', owner.id);
+    const contribution = await providerContribution('codex', owner, missing);
+    contribution.env = { ...contribution.env, OPENAI_API_KEY: 'invented-api-key' };
+    await expect(
+      buildMounts(owner, missing, containerConfig(), 'codex', contribution, owner.workgroup_id!),
+    ).rejects.toThrow(/the workgroup login is not signed in.*workgroup:example-retail/);
   });
 
   // Staging reads host state, so a login in the wrong shape throws. For a Claude or OpenCode group Codex is a PEER

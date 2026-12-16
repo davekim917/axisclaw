@@ -106,6 +106,9 @@ export interface SessionTurnUsageRow {
   rate_limit_utilization?: number | null;
   rate_limit_resets_at?: string | null;
   turn_id?: string | null;
+  usage_key?: string | null;
+  turn_credit?: number;
+  supplemental?: number;
   /**
    * Effective (post-clamp) effort. Absent or NULL means "not recorded", never
    * "ran at no effort".

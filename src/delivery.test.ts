@@ -9,6 +9,7 @@
  * the channel API has already fired twice → user sees the message twice.
  */
 import Database from 'better-sqlite3';
+import { execFileSync } from 'node:child_process';
 import fs from 'fs';
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 
@@ -53,7 +54,13 @@ import { closeDb, createAgentGroup, createMessagingGroup, initMigratedTestDb } f
 import { getDeliveredIds } from './modules/mailbox/ops/delivery.js';
 import { dispatchSeriesId } from './modules/mailbox/ops/task-dispatch.js';
 import { completeAnsweredPendingRows } from './modules/mailbox/ops/sweep.js';
-import { resolveSession, resolveTaskSession, withMailboxSession, writeSessionMessage } from './session-manager.js';
+import {
+  resolveSession,
+  resolveTaskSession,
+  sessionDir,
+  withMailboxSession,
+  writeSessionMessage,
+} from './session-manager.js';
 import { openInboundDb as openInboundDbAt } from './modules/mailbox/openers.js';
 import { inboundDbPath, outboundDbPath } from './mailbox/sqlite/paths.js';
 import { getTaskThreadAnchor, setTaskThreadAnchor } from './db/task-thread-anchors.js';
@@ -75,6 +82,13 @@ import { isSessionContainerLive } from './container-runner.js';
 import { renderWorkOutcome } from './outcome-reporting-schema.js';
 import { onOutboundDelivered, type DeliveredOutbound } from './delivery-events.js';
 import { _clearSecretsForTest, registerSecrets } from './secret-scrubber.js';
+import { allowSubprocess } from './test-hermeticity.js';
+import { notifyOperators } from './operator-alert.js';
+
+vi.mock('./operator-alert.js', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('./operator-alert.js')>()),
+  notifyOperators: vi.fn().mockResolvedValue(true),
+}));
 
 function now(): string {
   return new Date().toISOString();
@@ -156,6 +170,322 @@ beforeEach(async () => {
 afterEach(async () => {
   await closeDb();
   if (fs.existsSync(TEST_DIR)) fs.rmSync(TEST_DIR, { recursive: true });
+});
+
+describe('HTML artifacts at the public delivery boundary', () => {
+  const registryFile = `${TEST_DIR}/html-artifact-designs.json`;
+  beforeEach(() => {
+    allowSubprocess(['python3']);
+    fs.writeFileSync(registryFile, '{}');
+  });
+  const css = fs.readFileSync(new URL('../assets/html-artifact/system.css', import.meta.url), 'utf8');
+  const page = (stylesheet: string, body = '<table><tr><td class="chip">Ready</td></tr></table>') =>
+    `<!doctype html><html lang="en"><head><title>Harbor readiness</title><style>\n${stylesheet}\n</style></head><body><main class="page"><h1>The harbor is ready</h1>${body}</main></body></html>`;
+
+  function queueFile(
+    session: Awaited<ReturnType<typeof resolveSession>>['session'],
+    filename: string,
+    payload?: string | Buffer,
+  ) {
+    if (payload !== undefined) {
+      const outbox = `${sessionDir(session.agent_group_id, session.id)}/outbox/file-post`;
+      fs.mkdirSync(outbox, { recursive: true });
+      fs.writeFileSync(`${outbox}/${filename}`, payload);
+    }
+    insertOutboundKind(session.agent_group_id, session.id, 'file-post', 'chat', 'telegram', 'telegram:123', {
+      files: [filename],
+      text: 'The harbor brief is attached.',
+    });
+  }
+
+  function receipt(groupId: string, sessionId: string, id: string): unknown {
+    const db = openInboundDbAt(inboundDbPath(groupId, sessionId));
+    try {
+      return db.prepare('SELECT status, error FROM delivered WHERE message_out_id = ?').get(id);
+    } finally {
+      db.close();
+    }
+  }
+
+  function notices(groupId: string, sessionId: string, id: string): unknown[] {
+    const db = openInboundDbAt(inboundDbPath(groupId, sessionId));
+    try {
+      return db.prepare('SELECT content FROM messages_in WHERE id = ?').all(`html-delivery-refused-${id}`);
+    } finally {
+      db.close();
+    }
+  }
+
+  it.each([
+    ['plain styling', page('body{font-family:system-ui;background:white}'), 'Inline the approved'],
+    ['missing file', undefined, 'staged file is missing'],
+    [
+      'approved stylesheet pasted into a comment',
+      page(`</style><!--<style>${css}</style>--><style>`),
+      'Inline the approved',
+    ],
+    ['altered foundation', page(css.replace('--accent:#eb6c36', '--accent:#334455')), 'Inline the approved'],
+    [
+      'stylesheet in a title',
+      page(css).replace('<title>Harbor readiness</title>', '<title>').replace('</style>', '</style></title>'),
+      'Inline the approved',
+    ],
+  ])('refuses %s and records actionable feedback without calling the adapter', async (_case, payload, error) => {
+    await seedAgentAndChannel();
+    const { session } = await resolveSession('ag-1', 'mg-1', null, 'shared');
+    const deliver = vi.fn().mockResolvedValue('platform-post');
+    setDeliveryAdapter({ deliver });
+    queueFile(session, 'brief.HTM', payload);
+
+    expect(await deliverSessionMessages(session)).toBe('error');
+    expect(deliver).not.toHaveBeenCalled();
+    expect(receipt('ag-1', session.id, 'file-post')).toEqual({
+      status: 'failed',
+      error: expect.stringContaining(error),
+    });
+    expect(receipt('ag-1', session.id, 'file-post')).toEqual(
+      expect.objectContaining({ error: expect.stringContaining('/app/html-artifact-foundation.css') }),
+    );
+    expect(notices('ag-1', session.id, 'file-post')).toEqual([{ content: expect.stringContaining(error) }]);
+  });
+
+  it.each([
+    [
+      'rethemed.html',
+      page(`${css}\n:root{--accent:#336644}main{background:ivory;color:#123;display:grid;font-family:serif}`).replace(
+        '<main class="page">',
+        '<main>',
+      ),
+    ],
+    [
+      'chart.html',
+      page(css, '<svg><text fill="purple" font-family="serif" style="background:snow">Ready</text></svg>'),
+    ],
+    ['brief.txt', 'Ready.'],
+    ['columns.csv', '<html>,description\n<div>,Open the details'],
+    ['notes.md', '<div>\n\nA note about the release.\n\n</div>'],
+    ['catalog.xml', '<?xml version="1.0"?><table><row/></table>'],
+  ])('supplies the original %s bytes to the adapter', async (filename, payload) => {
+    await seedAgentAndChannel();
+    const { session } = await resolveSession('ag-1', 'mg-1', null, 'shared');
+    const deliver = vi.fn().mockResolvedValue('platform-post');
+    setDeliveryAdapter({ deliver });
+    queueFile(session, filename, payload);
+
+    expect(await deliverSessionMessages(session)).toBe('clean');
+    expect(deliver).toHaveBeenCalledOnce();
+    expect(deliver.mock.calls[0]?.[5]).toEqual([{ filename, data: Buffer.from(payload) }]);
+  });
+
+  it('uses the tracked fleet design when there is no local registry override', async () => {
+    fs.unlinkSync(registryFile);
+    await seedAgentAndChannel();
+    const { session } = await resolveSession('ag-1', 'mg-1', null, 'shared');
+    const deliver = vi.fn().mockResolvedValue('platform-post');
+    setDeliveryAdapter({ deliver });
+    queueFile(session, 'brief.html', page(css));
+
+    expect(await deliverSessionMessages(session)).toBe('clean');
+    expect(deliver).toHaveBeenCalledOnce();
+    expect(notifyOperators).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ['a generic HTML member', 'nested/brief.HTML', '<title>Brief</title><p>Ready.</p>', false],
+    ['a CSV member with tag-like data', 'nested/columns.csv', '<html>,description', true],
+    ['an approved HTML member', 'nested/brief.htm', page(css), true],
+    ['a text member', 'notes.txt', 'Ready.', true],
+  ])('checks a ZIP with %s before delivery', async (_case, member, payload, approved) => {
+    await seedAgentAndChannel();
+    const { session } = await resolveSession('ag-1', 'mg-1', null, 'shared');
+    const deliver = vi.fn().mockResolvedValue('platform-post');
+    setDeliveryAdapter({ deliver });
+    const zip = execFileSync(
+      'python3',
+      [
+        '-IB',
+        '-c',
+        'import io,sys,zipfile\nb=io.BytesIO()\nwith zipfile.ZipFile(b,"w") as z:z.writestr(sys.argv[1],sys.stdin.buffer.read())\nsys.stdout.buffer.write(b.getvalue())',
+        member,
+      ],
+      { input: payload },
+    );
+    if (member === 'notes.txt') fs.unlinkSync(registryFile);
+    queueFile(session, 'brief.zip', zip);
+
+    expect(await deliverSessionMessages(session)).toBe(approved ? 'clean' : 'error');
+    if (approved) {
+      expect(deliver.mock.calls[0]?.[5]).toEqual([{ filename: 'brief.zip', data: zip }]);
+    } else {
+      expect(deliver).not.toHaveBeenCalled();
+      expect(receipt('ag-1', session.id, 'file-post')).toMatchObject({
+        status: 'failed',
+        error: expect.stringContaining(`ZIP member "${member}"`),
+      });
+    }
+  });
+
+  it.each(['malformed', 'non-regular'])('fails closed for a %s registry override', async (mode) => {
+    if (mode === 'malformed') fs.writeFileSync(registryFile, '{');
+    else {
+      fs.unlinkSync(registryFile);
+      fs.mkdirSync(registryFile);
+    }
+    await seedAgentAndChannel();
+    const { session } = await resolveSession('ag-1', 'mg-1', null, 'shared');
+    const deliver = vi.fn().mockResolvedValue('platform-post');
+    setDeliveryAdapter({ deliver });
+    queueFile(session, 'brief.html', page(css));
+
+    expect(await deliverSessionMessages(session)).toBe('error');
+    expect(deliver).not.toHaveBeenCalled();
+    expect(receipt('ag-1', session.id, 'file-post')).toMatchObject({
+      status: 'failed',
+      error: expect.stringContaining('repair the registry'),
+    });
+    if (mode === 'malformed') {
+      await vi.waitFor(() =>
+        expect(notifyOperators).toHaveBeenCalledWith(expect.stringContaining('HTML artifact delivery is blocked'), {
+          source: 'html-artifact',
+        }),
+      );
+    }
+  });
+
+  it.each([
+    ['registered design in its own workgroup', true, true, 'clean'],
+    ['fleet design in a registered workgroup', true, false, 'error'],
+    ['registered design outside its workgroup', false, true, 'error'],
+    ['fleet design outside a registered workgroup', false, false, 'clean'],
+  ])('enforces the %s', async (_label, inWorkgroup, customDesign, expected) => {
+    const stylesheet = '/* harbor design system v2 */\n:root{--harbor-ink:#192437;--harbor-font:serif}';
+    const fallback = '/workspace/workgroup/skills/harbor-report/assets/template.html';
+    fs.mkdirSync(`${TEST_DIR}/html-artifact-designs`);
+    fs.writeFileSync(`${TEST_DIR}/html-artifact-designs/harbor.css`, stylesheet);
+    fs.writeFileSync(
+      `${TEST_DIR}/html-artifact-designs.json`,
+      JSON.stringify({
+        workgroups: { 'wg-harbor': { marker: 'harbor design system v2', stylesheet: 'harbor.css', fallback } },
+      }),
+    );
+    await seedAgentAndChannel();
+    getRawDb().prepare('INSERT INTO workgroups (id, created_at) VALUES (?, ?)').run('wg-harbor', now());
+    await createAgentGroup({
+      id: 'ag-harbor',
+      name: 'Harbor Agent',
+      folder: 'harbor-agent',
+      agent_provider: null,
+      workgroup_id: 'wg-harbor',
+      created_at: now(),
+    });
+    const { session } = await resolveSession(inWorkgroup ? 'ag-harbor' : 'ag-1', 'mg-1', null, 'shared');
+    const deliver = vi.fn().mockResolvedValue('platform-post');
+    setDeliveryAdapter({ deliver });
+
+    const report = customDesign
+      ? page(stylesheet, '<svg><text fill="var(--harbor-ink)" font-family="var(--harbor-font)">Ready</text></svg>')
+      : page(css);
+    queueFile(session, 'brief.html', report);
+    expect(await deliverSessionMessages(session)).toBe(expected);
+    if (expected === 'clean') {
+      expect(deliver.mock.calls[0]?.[5]).toEqual([{ filename: 'brief.html', data: Buffer.from(report) }]);
+    } else {
+      expect(deliver).not.toHaveBeenCalled();
+      expect(receipt(session.agent_group_id, session.id, 'file-post')).toMatchObject({
+        status: 'failed',
+        error: expect.stringContaining(inWorkgroup ? 'harbor design system v2' : 'html-artifact design system v1'),
+      });
+      expect(receipt(session.agent_group_id, session.id, 'file-post')).toMatchObject({
+        error: expect.stringContaining("it will appear at the session's next start"),
+      });
+      expect(receipt(session.agent_group_id, session.id, 'file-post')).toMatchObject({
+        error: expect.stringContaining(
+          inWorkgroup ? fallback : '/workspace/plugins/html-artifact/skills/html-artifact/assets/system.css',
+        ),
+      });
+    }
+  });
+
+  it.each([
+    { text: '[Read the brief](artifacts/brief.html)' },
+    { text: '[Read the brief](<artifacts/Harbor brief.html>)' },
+    { text: '[Read the brief][brief]\n\n[brief]: <Harbor brief.htm>' },
+    { text: 'Read /workspace/workgroup/artifacts/brief.htm#status' },
+    { text: '**https://files.example.test/brief.html**' },
+    { text: '_artifacts/brief.html_' },
+    { text: 'Read artifacts\\brief.html' },
+    { operation: 'edit', messageId: 'edit-me', text: '[Read](<https://files.example.test/brief%2eHTML?view=full>)' },
+    { type: 'card', spec: { url: 'https://files.example.test/brief.html#status' }, fallbackText: 'Read the brief' },
+  ])('refuses a direct HTML link and queues an author notice (%j)', async (content) => {
+    await seedAgentAndChannel();
+    const { session } = await resolveSession('ag-1', 'mg-1', null, 'shared');
+    const deliver = vi.fn().mockResolvedValue('platform-post');
+    setDeliveryAdapter({ deliver });
+    insertOutboundKind('ag-1', session.id, 'link-post', 'chat', 'telegram', 'telegram:123', content);
+
+    expect(await deliverSessionMessages(session)).toBe('error');
+    expect(await deliverSessionMessages(session)).toBe('clean');
+    expect(deliver).not.toHaveBeenCalled();
+    expect(notices('ag-1', session.id, 'link-post')).toEqual([
+      { content: expect.stringContaining('attach it with send_file') },
+    ]);
+  });
+
+  it('preserves repository path mentions and record-only progress', async () => {
+    await seedAgentAndChannel();
+    const { session } = await resolveSession('ag-1', 'mg-1', null, 'shared');
+    const deliver = vi.fn().mockResolvedValue('platform-post');
+    setDeliveryAdapter({ deliver });
+    insertOutboundKind('ag-1', session.id, 'source-mention', 'chat', 'telegram', 'telegram:123', {
+      text: 'Updated `src/index.html`.',
+    });
+    insertOutboundKind('ag-1', session.id, 'progress', 'status', 'telegram', 'telegram:123', {
+      text: 'Working on [brief](artifacts/brief.html)',
+      reporting: { version: 1, purpose: 'progress' },
+    });
+
+    expect(await deliverSessionMessages(session)).toBe('clean');
+    expect(deliver).toHaveBeenCalledOnce();
+    expect(notices('ag-1', session.id, 'progress')).toEqual([]);
+  });
+
+  it('records the refusal and retries the owed notice without reconsidering delivery', async () => {
+    const sweep = await import('./host-sweep.js');
+    const failNotice = () => {
+      throw new Error('mailbox notice could not be written');
+    };
+    const writeSystemWake = vi
+      .spyOn(sweep, 'writeSystemWake')
+      .mockImplementationOnce(failNotice)
+      .mockImplementationOnce(failNotice);
+    try {
+      await seedAgentAndChannel();
+      const { session } = await resolveSession('ag-1', 'mg-1', null, 'shared');
+      const deliver = vi.fn().mockResolvedValue('platform-post');
+      setDeliveryAdapter({ deliver });
+      insertOutboundKind('ag-1', session.id, 'link-post', 'chat', 'telegram', 'telegram:123', {
+        text: '[Open brief](artifacts/brief.html)',
+      });
+      expect(await deliverSessionMessages(session)).toBe('error');
+      expect(writeSystemWake).toHaveBeenCalledOnce();
+      expect(receipt('ag-1', session.id, 'link-post')).toEqual({
+        status: 'failed',
+        error: expect.stringContaining('attach it with send_file'),
+      });
+      expect(notices('ag-1', session.id, 'link-post')).toEqual([]);
+      expect(await deliverSessionMessages(session)).toBe('error');
+      expect(notices('ag-1', session.id, 'link-post')).toEqual([]);
+      expect(await deliverSessionMessages(session)).toBe('clean');
+      expect(await deliverSessionMessages(session)).toBe('clean');
+      expect(writeSystemWake).toHaveBeenCalledTimes(3);
+      expect(notices('ag-1', session.id, 'link-post')).toEqual([
+        { content: expect.stringContaining('attach it with send_file') },
+      ]);
+      expect(deliver).not.toHaveBeenCalled();
+    } finally {
+      writeSystemWake.mockRestore();
+    }
+  });
 });
 
 describe('deliverSessionMessages — concurrent invocations', () => {

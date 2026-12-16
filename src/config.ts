@@ -32,6 +32,8 @@ const envConfig = readEnvFile([
   'MAX_MESSAGES_PER_PROMPT',
   'IDLE_TIMEOUT',
   'MAX_CONCURRENT_CONTAINERS',
+  'NANOCLAW_WORKGROUP_EGRESS_ID',
+  'NANOCLAW_WORKGROUP_EGRESS',
   'NANOCLAW_EGRESS_LOCKDOWN',
   'NANOCLAW_EGRESS_NETWORK',
   'NANOCLAW_TASK_SCRIPT_TIMEOUT_MS',
@@ -216,6 +218,10 @@ export const CONTAINER_CPU_SHARES = process.env.CONTAINER_CPU_SHARES || envConfi
 
 // Egress lockdown — force all agent traffic through the OneCLI gateway on a
 // no-internet Docker network. Off by default; consumed by src/egress-lockdown.ts.
+export const WORKGROUP_EGRESS_ID = (
+  process.env.NANOCLAW_WORKGROUP_EGRESS_ID ?? envConfig.NANOCLAW_WORKGROUP_EGRESS_ID
+)?.trim();
+export const WORKGROUP_EGRESS = process.env.NANOCLAW_WORKGROUP_EGRESS ?? envConfig.NANOCLAW_WORKGROUP_EGRESS;
 export const EGRESS_LOCKDOWN = (process.env.NANOCLAW_EGRESS_LOCKDOWN || envConfig.NANOCLAW_EGRESS_LOCKDOWN) === 'true';
 export const EGRESS_NETWORK =
   process.env.NANOCLAW_EGRESS_NETWORK || envConfig.NANOCLAW_EGRESS_NETWORK || 'nanoclaw-egress';

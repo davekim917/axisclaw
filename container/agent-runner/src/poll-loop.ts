@@ -48,7 +48,6 @@ import {
   claimPrimaryRetryRequest,
   clearPrimaryRetryRequest,
   clearStickyEffort,
-  clearStickyModel,
   clearStickyUltracode,
   clearWorkContinuationIfMatches,
   getActiveRepositoryMountBarrier,
@@ -74,7 +73,7 @@ import {
   resetProviderQueryEvent,
   setStickyEffort,
   setStickySpeedTier,
-  setStickyModel,
+  switchStickyModel,
   setStickyUltracode,
   shouldPostInfraWarning,
   type TurnTrigger,
@@ -126,6 +125,14 @@ import { isFreshContextTaskBatch, sessionHasOpenWork, startsFreshFire } from './
 import { rowsForNewQuery, rowsForQuery, waitsForOtherQuery } from './query-mode.js';
 import { loadTaskListState, markTaskListStale, taskListEnabled, taskListReminder } from './task-list.js';
 import { providerContract } from './providers/contract.js';
+import {
+  formatInvokedSkill,
+  invokedSkillResolverFor,
+  isHumanIngress,
+  type InvokedSkill,
+  type InvokedSkillOptions,
+  type InvokedSkillResolver,
+} from './invoked-skills.js';
 
 const POLL_INTERVAL_MS = 1000;
 const ACTIVE_POLL_INTERVAL_MS = 500;
@@ -926,7 +933,7 @@ export async function runPollLoop(config: PollLoopConfig): Promise<void> {
       resetProviderContext(config.providerName);
       freshContextBootstrapRequired = true;
     }
-    const formattedPrompt = formatMessagesWithCommands(keep, config.provider.supportsNativeSlashCommands);
+    const formattedPrompt = formatTurnPrompt(keep, config.provider, config.providerName);
     // A reset that is not /clear keeps the work going, so it restores the task list.
     const listReminder =
       freshContextBootstrapRequired && taskListEnabled()
@@ -1375,7 +1382,7 @@ export async function runPollLoop(config: PollLoopConfig): Promise<void> {
           // Clear the pin only when sticky: a one-off `-m` stored nothing, and
           // clearing then would retire a pin the user never set.
           const stickyWasPinned = getStickyModel() === effectiveModel;
-          if (stickyWasPinned) clearStickyModel();
+          if (stickyWasPinned) switchStickyModel(undefined, undefined);
           await noteModelQuotaFallback(effectiveModel, stickyWasPinned, err, routing);
         } catch (retryErr) {
           log(
@@ -1590,24 +1597,52 @@ export function selectInTurnFollowUps(allPending: MessageInRow[]): MessageInRow[
  * passthrough commands are sent raw (no XML wrapping) so the SDK can
  * dispatch them. Otherwise they fall through to standard XML formatting.
  */
-export function formatMessagesWithCommands(messages: MessageInRow[], nativeSlashCommands: boolean): string {
+/** The turn's prompt: native slash commands first, then the formatted messages, then any skill named in chat. */
+export function formatTurnPrompt(
+  messages: MessageInRow[],
+  provider: { readonly supportsNativeSlashCommands: boolean },
+  providerName: string,
+  skillOpts?: InvokedSkillOptions,
+): string {
+  return formatMessagesWithCommands(
+    messages,
+    provider.supportsNativeSlashCommands,
+    invokedSkillResolverFor(provider, providerName, skillOpts),
+  );
+}
+
+export function formatMessagesWithCommands(
+  messages: MessageInRow[],
+  nativeSlashCommands: boolean,
+  resolveInvokedSkill?: InvokedSkillResolver,
+): string {
   const commands: string[] = [];
   const normalBatch: MessageInRow[] = [];
+  const invoked: { skill: InvokedSkill; seq: number | null }[] = [];
 
   for (const msg of messages) {
-    if (nativeSlashCommands && (msg.kind === 'chat' || msg.kind === 'chat-sdk') && msg.trigger === 1) {
+    const resolves = nativeSlashCommands || resolveInvokedSkill !== undefined;
+    if (resolves && (msg.kind === 'chat' || msg.kind === 'chat-sdk') && msg.trigger === 1) {
       const cmdInfo = categorizeMessage(msg);
       if (cmdInfo.category === 'passthrough') {
-        // Native slash dispatch fires only when the command starts the prompt,
-        // so never flush the preceding recall/context rows before it.
-        commands.push(nativeSlashCommandPrompt(msg, cmdInfo.text));
-        continue;
+        if (nativeSlashCommands) {
+          // Native slash dispatch fires only when the command starts the prompt,
+          // so never flush the preceding recall/context rows before it.
+          commands.push(nativeSlashCommandPrompt(msg, cmdInfo.text));
+          continue;
+        }
+        const skill = isHumanIngress(msg) ? resolveInvokedSkill?.(cmdInfo.command) : null;
+        if (skill) invoked.push({ skill, seq: msg.seq ?? null });
       }
     }
     normalBatch.push(msg);
   }
 
-  return [...commands, ...(normalBatch.length > 0 ? [formatMessages(normalBatch)] : [])].join('\n\n');
+  return [
+    ...commands,
+    ...(normalBatch.length > 0 ? [formatMessages(normalBatch)] : []),
+    ...invoked.map(({ skill, seq }) => formatInvokedSkill(skill, seq)),
+  ].join('\n\n');
 }
 
 /** What one ATTEMPT produced. An attempt can carry SEVERAL admitted task turns. */
@@ -2820,14 +2855,14 @@ export async function handleEvent(event: ProviderEvent, routing: RoutingContext)
         }
       }
       break;
+    case 'codex_login_refused':
     case 'codex_account_exhausted':
       await writeMessageOut({
         id: generateId(),
         kind: 'system',
         content: JSON.stringify({
-          action: 'codex_account_exhausted',
-          home: event.home,
-          resetAt: event.resetAt ?? null,
+          action: event.type,
+          ...(event.type === 'codex_account_exhausted' ? { home: event.home, resetAt: event.resetAt ?? null } : {}),
           loginId: event.loginId ?? null,
         }),
       });
@@ -3445,12 +3480,9 @@ function requestedSpeedTier(speed?: CodexSpeedTier, fast?: boolean): CodexSpeedT
 }
 
 function applyStickyIntent(intent: FlagIntent, providerName: string): void {
-  if (intent.clearStickyModel) {
-    clearStickyModel();
-  } else if (intent.stickyModel) {
-    setStickyModel(intent.stickyModel);
-  }
-  if (intent.clearStickyEffort) {
+  if (intent.clearStickyModel || intent.stickyModel) {
+    switchStickyModel(intent.clearStickyModel ? undefined : intent.stickyModel, intent.stickyEffort);
+  } else if (intent.clearStickyEffort) {
     clearStickyEffort();
   } else if (intent.stickyEffort) {
     setStickyEffort(intent.stickyEffort);

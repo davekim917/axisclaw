@@ -727,31 +727,7 @@ describe('codex turn-failure classification (systemError + turn/completed:failed
   //   2. turn/completed had no branch for status='failed' or an `error`
   //      payload — every turn/completed was treated as success.
   //
-  // Both are source-anchored so the invariants stay frozen even if the
-  // surrounding handler grows new cases.
-
-  it('thread/status/changed: systemError ends the turn (not just a progress label)', () => {
-    const src = fs.readFileSync(new URL('./codex.ts', import.meta.url), 'utf8');
-    const codeOnly = src
-      .replace(/\/\*[\s\S]*?\*\//g, '')
-      .split('\n')
-      .map((l) => {
-        const i = l.indexOf('//');
-        return i >= 0 ? l.slice(0, i) : l;
-      })
-      .join('\n');
-
-    // The handler must detect `label === 'systemError'` and set turnDone.
-    // We anchor on the literal so an unrelated `systemError` mention in
-    // comments doesn't satisfy the assertion (comments are stripped).
-    const m = codeOnly.match(/label\s*===\s*['"]systemError['"][\s\S]{0,500}/);
-    expect(m).not.toBeNull();
-    const window = m![0];
-    // Within the systemError branch, both turnState.error and turnDone
-    // must be set. Ordering doesn't matter; presence does.
-    expect(window).toMatch(/turnState\.error\s*=\s*new\s+Error/);
-    expect(window).toMatch(/turnDone\s*=\s*true/);
-  });
+  // The status-only and delayed auth failures are exercised by the app-server integration fixture.
 
   it('completed-turn handler handles status=failed + carries codexErrorInfo.type into turnState.errorKind', () => {
     const src = fs.readFileSync(new URL('./codex.ts', import.meta.url), 'utf8');
@@ -776,7 +752,7 @@ describe('codex turn-failure classification (systemError + turn/completed:failed
     // status==='failed' OR error-presence path
     expect(window).toMatch(/p\.status\s*===\s*['"]failed['"]|status\s*===\s*['"]failed['"]/);
     // structured error type captured into turnState.errorKind
-    expect(window).toMatch(/codexErrorInfo[\s\S]{0,200}type/);
+    expect(window).toMatch(/reportedCodexErrorKind\([^)]*codexErrorInfo\)/);
     expect(window).toMatch(/turnState\.errorKind\s*=/);
   });
 
@@ -799,7 +775,7 @@ describe('codex turn-failure classification (systemError + turn/completed:failed
     const caseIdx = codeOnly.indexOf("case 'turn/failed'");
     expect(caseIdx).toBeGreaterThan(-1);
     const window = codeOnly.slice(caseIdx, caseIdx + 500);
-    expect(window).toMatch(/codexErrorInfo[\s\S]{0,200}type/);
+    expect(window).toMatch(/reportedCodexErrorKind\([^)]*codexErrorInfo\)/);
     expect(window).toMatch(/turnState\.errorKind\s*=/);
   });
 });

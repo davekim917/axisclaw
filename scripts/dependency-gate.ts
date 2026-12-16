@@ -33,6 +33,7 @@ export interface DependencyFiles {
   mobilePackageJson: string | null;
   mobileLock: string | null;
   dockerfile: string | null;
+  routerDockerfile: string | null;
   updateSources: string | null;
 }
 
@@ -46,6 +47,7 @@ export const DEPENDENCY_FILE_PATHS: Record<keyof DependencyFiles, string> = {
   mobilePackageJson: 'mobile/package.json',
   mobileLock: 'mobile/package-lock.json',
   dockerfile: 'container/Dockerfile',
+  routerDockerfile: 'scripts/workgroup-egress/Dockerfile',
   updateSources: 'container/update-sources.json',
 };
 
@@ -159,6 +161,32 @@ function baseImages(dockerfile: string): string[] {
   return [...dockerfile.matchAll(/^FROM\s+(?:--\S+\s+)*(\S+)/gim)]
     .map((m) => m[1]!)
     .filter((image) => !image.includes('$'));
+}
+
+/** The router has one literal Alpine base and one exact apk transaction. Refuse unmeasured install shapes. */
+function routerPins(file: string | null): Map<string, string> {
+  const pins = new Map<string, string>();
+  if (file === null) return pins;
+  const instructions = dockerInstructions(file);
+  const images = baseImages(instructions.join('\n'));
+  const runs = instructions.filter((line) => /^RUN\s/i.test(line));
+  if (
+    images.length !== 1 ||
+    !/^alpine:\d+\.\d+\.\d+@sha256:[a-f0-9]{64}$/.test(images[0]) ||
+    instructions.filter((line) => /^FROM\s/i.test(line)).length !== 1 ||
+    runs.length !== 1 ||
+    !/^RUN\s+apk\s+add\s+--no-cache\s+/i.test(runs[0])
+  ) {
+    throw new Error('Router Dockerfile requires one digest-pinned Alpine base and one literal apk add --no-cache');
+  }
+  pins.set('docker:router-base', images[0]);
+  for (const token of runs[0].split(/\s+/).slice(4)) {
+    const match = /^([a-z0-9+.-]+)=([0-9][a-zA-Z0-9._+-]*-r\d+)$/.exec(token);
+    if (!match || pins.has('docker:router-' + match[1]))
+      throw new Error('Invalid or duplicate router apk pin: ' + token);
+    pins.set('docker:router-' + match[1], match[2]);
+  }
+  return pins;
 }
 
 /** Where a version is locked. Each lockfile is its own dependency tree; pooling names across trees conflates them. */
@@ -295,6 +323,7 @@ export function lockedVersions(
     for (const { id, version } of dockerPins(files.dockerfile, tools)) add(docker, `docker:${id}`, version);
     for (const image of baseImages(files.dockerfile)) add(docker, BASE_IMAGE, image);
   }
+  for (const [name, version] of routerPins(files.routerDockerfile)) add(tree(locked.versions, 'docker'), name, version);
   return locked;
 }
 
@@ -314,6 +343,7 @@ export function directDependencies(files: DependencyFiles): Set<string> {
   }
   for (const { id } of trackedTools(files.updateSources)) names.add(`docker:${id}`);
   if (files.dockerfile && baseImages(files.dockerfile).length > 0) names.add(BASE_IMAGE);
+  for (const name of routerPins(files.routerDockerfile).keys()) names.add(name);
   return names;
 }
 

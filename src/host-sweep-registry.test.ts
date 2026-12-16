@@ -452,6 +452,7 @@ function fakeSession(id: string, overrides: Partial<Session> = {}): Session {
 function fakeMailbox(overrides: Record<string, unknown> = {}): NanoclawMailboxSession {
   const base: Record<string, unknown> = {
     syncProcessingAcks: () => [],
+    pendingDeliveryRefusalNotices: () => [],
     expireStalePending: () => 0,
     getProcessingClaimRows: () => [],
     hasOutbound: () => true,

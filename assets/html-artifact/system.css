@@ -1,0 +1,86 @@
+/* html-artifact design system v1. Inline this file verbatim as the first block of the
+   page's <style>; put page-specific rules after it. Values are diagram-design's default
+   skin, so diagrams and charts drawn with that plugin match the page. */
+*,*::before,*::after{box-sizing:border-box;margin:0;padding:0}
+:root{
+ --paper:#f5f5f5;--paper-2:#ececec;--card:#ffffff;--ink:#2d3142;--muted:#4f5d75;--soft:#7a8399;
+ --rule:rgba(45,49,66,.12);--rule-strong:rgba(45,49,66,.30);--accent:#eb6c36;--accent-tint:rgba(235,108,54,.08);--link:#2e5aa8;
+ --good:#4b6b3c;--good-strong:#2f4f27;--bad:#a63d22;--bad-tint:#f6ddd6;--warn:#7a5c2e;--warn-tint:#efe6d6;--info-tint:#e4ebf6;
+ --sans:'Geist',system-ui,-apple-system,'Segoe UI',sans-serif;
+ --serif:'Instrument Serif','Times New Roman',serif;
+ --mono:'Geist Mono',ui-monospace,Menlo,monospace;
+ --measure:44em}
+body{background:var(--paper);color:var(--ink);font-family:var(--sans);line-height:1.5;-webkit-font-smoothing:antialiased}
+a{color:var(--link)}
+.page{max-width:1200px;margin:0 auto;padding:48px 24px 96px}
+
+/* Type roles */
+.eyebrow{font-family:var(--mono);font-size:11px;font-weight:500;letter-spacing:.18em;text-transform:uppercase;color:var(--muted)}
+h1{font-family:var(--serif);font-weight:400;font-size:clamp(30px,3.4vw + 12px,46px);line-height:1.08;letter-spacing:-.02em;margin:10px 0 12px;max-width:22em}
+h2{font-family:var(--serif);font-weight:400;font-size:clamp(24px,2vw + 12px,32px);line-height:1.12;letter-spacing:-.015em;margin:8px 0 8px}
+h3{font-family:var(--sans);font-weight:600;font-size:15px;line-height:1.3;margin:0 0 4px}
+.dek{color:var(--muted);font-size:16px;max-width:var(--measure)}
+.note{font-family:var(--serif);font-style:italic;font-size:17px;line-height:1.4;color:var(--muted);max-width:var(--measure);margin-top:14px}
+.mono{font-family:var(--mono);font-size:12px}
+
+/* Masthead and navigation */
+.key{display:flex;flex-wrap:wrap;gap:8px 10px;align-items:center;margin:20px 0 6px}
+.key .eyebrow{margin-right:6px}
+nav{display:flex;flex-wrap:wrap;gap:6px 20px;margin-top:18px}
+nav a{font-family:var(--mono);font-size:11px;letter-spacing:.14em;text-transform:uppercase;color:var(--muted);text-decoration:none;border-bottom:1px solid var(--rule)}
+section{margin-top:72px}
+
+/* Status chips: word + colour, never colour alone */
+.chip{display:inline-block;font-family:var(--mono);font-size:10px;font-weight:500;letter-spacing:.1em;text-transform:uppercase;padding:2px 8px;border-radius:2px;border:1px solid transparent;white-space:nowrap;vertical-align:1px}
+.chip-planned{border:1px dashed var(--soft);color:var(--muted)}
+.chip-in-progress{background:var(--info-tint);border-color:var(--link);color:var(--link)}
+.chip-deployed{background:#e3e5e8;border-color:#b9bec8;color:var(--ink)}
+.chip-live{background:var(--good);color:#fff}
+.chip-verified{background:var(--good-strong);color:#fff}
+.chip-blocked{background:var(--bad-tint);border-color:#d99a85;color:var(--bad)}
+.chip-deferred{background:var(--warn-tint);border-color:#cdb998;color:var(--warn)}
+.chip-tag{border:1px solid var(--rule-strong);color:var(--ink)}
+.chip-accent{border:1px solid var(--accent);color:var(--accent)}
+
+/* Figures: each in its own scroller; the page never scrolls sideways */
+.figure{margin-top:28px;width:100%;overflow-x:auto}
+.figure svg[role=img]{display:block;width:100%}
+.split{display:grid;grid-template-columns:minmax(0,1.7fr) minmax(220px,1fr);gap:32px 48px;align-items:start;margin-top:28px}
+.split > .figure{margin-top:0}
+@media (max-width:860px){.split{grid-template-columns:1fr}}
+
+/* Numbered callouts keyed to markers on a figure: bold title + one sentence */
+.callouts{list-style:none;display:grid;grid-template-columns:repeat(auto-fit,minmax(260px,1fr));gap:16px 40px;margin-top:20px;max-width:900px}
+.callouts li{position:relative;padding-inline-start:32px;font-size:14px;color:var(--muted)}
+.callouts b{display:block;color:var(--ink);font-weight:600;margin-bottom:2px}
+.n{width:18px;height:18px;border-radius:50%;background:var(--accent);color:#fff;font-family:var(--mono);font-size:10px;display:grid;place-items:center;margin-top:2px}
+.callouts .n{position:absolute;inset-inline-start:0;top:0}
+
+/* KPI strip: label, value, change. Widths vary on purpose; never three identical cards */
+.kpis{display:grid;grid-template-columns:repeat(auto-fit,minmax(170px,1fr));gap:0;margin-top:28px;border-top:1px solid var(--rule);border-bottom:1px solid var(--rule)}
+.kpi{padding:16px 20px 18px 0}
+.kpi + .kpi{padding-left:20px;border-left:1px solid var(--rule)}
+.kpi .value{font-family:var(--serif);font-size:44px;line-height:1;letter-spacing:-.02em;margin:8px 0 6px}
+.kpi .delta{font-family:var(--mono);font-size:12px;color:var(--muted)}
+.delta.up-good,.delta.down-good{color:var(--good)}
+.delta.up-bad,.delta.down-bad{color:var(--bad)}
+
+/* Tiles: decisions, options, findings */
+.tiles{display:grid;grid-template-columns:repeat(auto-fill,minmax(220px,1fr));gap:12px;margin-top:28px}
+.tile{background:var(--card);border:1px solid var(--rule);border-radius:6px;padding:16px 16px 12px;display:flex;flex-direction:column;gap:8px}
+.tile .num{font-family:var(--serif);font-size:40px;line-height:.9;color:var(--ink)}
+.tile p{font-size:14px;color:var(--muted)}
+.tile .foot{margin-top:auto;padding-top:10px;border-top:1px solid var(--rule);display:flex;justify-content:space-between;align-items:center}
+.tile.focal{border-color:var(--accent);background:var(--accent-tint)}
+
+/* Tables */
+table{border-collapse:collapse;width:100%;max-width:900px;margin-top:24px;font-size:14px}
+th{font-family:var(--mono);font-size:10px;letter-spacing:.16em;text-transform:uppercase;color:var(--soft);font-weight:500;text-align:left;padding:0 12px 8px 0;border-bottom:1px solid var(--rule)}
+td{padding:12px 12px 12px 0;border-bottom:1px solid var(--rule);vertical-align:top;color:var(--muted)}
+td.num,th.num{text-align:right;font-family:var(--mono);font-size:13px;color:var(--ink)}
+td.sys{color:var(--ink);font-weight:600;white-space:nowrap}
+td.sys svg{vertical-align:-3px;margin-right:8px}
+.table-wrap{overflow-x:auto}
+
+footer{margin-top:72px;font-family:var(--mono);font-size:11px;color:var(--soft)}
+@media print{.figure{overflow-x:visible}.figure svg[role=img]{min-width:0!important}}

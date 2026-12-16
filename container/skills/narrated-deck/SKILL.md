@@ -60,15 +60,13 @@ there, not as failures.
   "pauses": { "sentence": 0.6, "paragraph": 0.9 },
   "slides": [
     { "label": "The headline", "narration": "…", "html": "<div class=\"kicker\">…</div>…" },
-    { "label": "Trend", "narration": "…", "image": "chart.png" },
-    { "label": "Status card", "narration": "…", "jsonRender": { "root": "frame", "elements": { } } }
+    { "label": "Trend", "narration": "…", "image": "chart.png" }
   ]
 }
 ```
 
 - Each slide needs `narration` and **exactly one** visual: `html` (a fragment
-  using the classes below), `image` (a PNG/JPG path, relative to the spec),
-  or `jsonRender` (a json-render spec — see below).
+  using the classes below) or `image` (a PNG/JPG path, relative to the spec).
 - `label` is the slide's name in the player's chapter list. Keep it to 2–5 words.
 - `theme`: `dark` (default) or `light`.
 - `pauses` (optional): seconds of silence after each sentence and after each
@@ -181,15 +179,6 @@ the look kept, save it to memory and reuse it on their next deck. For a line or 
 chart, write inline `<svg>` in the fragment (size it to the slide), or render a
 PNG with any tool you have and use an `image` slide.
 
-## json-render slides
-
-If the json-render plugin is mounted (`/workspace/plugins/json-render`) and you
-already produce a card with it — a recurring status or scoreboard card — you
-can drop that spec in as a slide with `"jsonRender": { …spec… }`. Set the
-root Frame to `width: 1920, height: 1080`; other sizes are letterboxed. The
-renderer validates the spec with the plugin before rendering. For anything
-else, `html` slides are more capable: json-render has no tables or charts.
-
 ## Voice and cost
 
 - Default voice: **Will** (`bIHbv24MWmeRgasZH58o`, relaxed, American male).
@@ -223,4 +212,3 @@ else, `html` slides are more capable: json-render has no tables or charts.
   is the product (demos, marketing). A narrated deck is a briefing; this skill
   is faster and cheaper for that.
 - **design-artifact-loop** — one-off UI/page design judged on taste.
-- **json-render** — a single static card image; can feed a slide here.

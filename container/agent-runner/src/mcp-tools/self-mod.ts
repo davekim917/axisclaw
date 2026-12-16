@@ -16,7 +16,7 @@
 import { getCentralDb } from '../central-db.js';
 import { deniedModelFor } from '../denied-models.js';
 import { writeMessageOut } from '../db/messages-out.js';
-import { getStickyEffort, getStickyModel, setStickyModel, setStickyEffort } from '../modules/mailbox/index.js';
+import { getStickyEffort, getStickyModel, switchStickyModel } from '../modules/mailbox/index.js';
 import { getConfig } from '../config.js';
 import { providerContract } from '../providers/contract.js';
 import {
@@ -276,7 +276,7 @@ export const changeModel: McpToolDefinition = {
         effort: {
           type: 'string',
           enum: [...AGENT_CHANGE_MODEL_EFFORTS],
-          description: `Optional effort level supported by the active provider and model (${PROVIDER_EFFORT_HELP}). Omit to keep current.`,
+          description: `Optional effort level supported by the active provider and model (${PROVIDER_EFFORT_HELP}). Omit to run the model at its default effort.`,
         },
       },
       required: ['slug'],
@@ -324,8 +324,7 @@ export const changeModel: McpToolDefinition = {
     }
 
     // Same as the user's `-m`/`-e`: a session-sticky model applied from the NEXT turn, no restart.
-    setStickyModel(slug);
-    if (effort) setStickyEffort(effort);
+    switchStickyModel(slug, effort);
     log(`change_model: session sticky → ${slug}${effort ? ` (effort=${effort})` : ''}`);
     return ok(
       `Switched to \`${slug}\`${effort ? ` (effort \`${effort}\`)` : ''} for this session — takes effect on your next turn ` +

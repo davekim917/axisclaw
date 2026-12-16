@@ -15,7 +15,7 @@ import { describe, it, expect, beforeEach, afterEach } from 'bun:test';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { resetGuardCorePathsForTest, setGuardCorePathsForTest } from '../guard-core-paths.js';
+import { resetGuardCorePathsForTest, setGuardCoreClockForTest, setGuardCorePathsForTest } from '../guard-core-paths.js';
 
 import { getInboundDb, getOutboundDb } from '../mailbox/sqlite/connection.js';
 import { closeSessionDb, initTestSessionDb } from '../modules/mailbox/testing.js';
@@ -27,22 +27,45 @@ import {
 } from '../modules/mailbox/index.js';
 import { applyPreTaskScripts, runScript } from './task-script.js';
 
-// Point the pre-task classifier at the real shared destructive core (same
-// module the interactive Bash gate uses). In a container this lives at
-// /workspace/plugins/...; on the host test runner it's the bootstrap checkout.
-const REAL_CORE = '/home/ubuntu/plugins/bootstrap/plugins/workflow-agents/hooks/guards/block-destructive-core.ts';
+// The real shared destructive core (the module the interactive Bash gate uses), from this host's bootstrap
+// checkout. Rows that judge real commands use it; the rest use STUB_CORE, which refuses STUB_BLOCK and STUB_GATE
+// and allows everything else, so they run without the checkout.
+const REAL_CORE = '/home/ubuntu/plugins/bootstrap/plugins/workflow-agents/hooks/guards/guard-core.mjs';
+const STUB_CORE = new URL('../codex-hooks/__test-fixtures__/guard-core-stub.ts', import.meta.url).pathname;
 const savedHostDataDir = process.env.NANOCLAW_HOST_DATA_DIR;
 const savedHostTopicWorktreesDir = process.env.NANOCLAW_HOST_TOPIC_WORKTREES_DIR;
 const markerPaths = new Set<string>();
+/** Commands a refused script names; each is shimmed to only record its call, so a regressed refusal runs nothing real. */
+const SHIMMED = ['git', 'rm', 'sqlite3'];
+const savedCwd = process.cwd();
+const savedPath = process.env.PATH;
+let sandbox = '';
+
+/** Every call a shimmed command received, empty while no refused script ran. */
+function shimCalls(): string[] {
+  const log = path.join(sandbox, 'shim-calls');
+  return fs.existsSync(log) ? fs.readFileSync(log, 'utf-8').trim().split('\n') : [];
+}
 
 beforeEach(() => {
-  setGuardCorePathsForTest({ destructive: REAL_CORE });
+  sandbox = fs.mkdtempSync(path.join(os.tmpdir(), 'task-script-sandbox-'));
+  const bin = path.join(sandbox, 'bin');
+  fs.mkdirSync(bin);
+  for (const name of SHIMMED) {
+    fs.writeFileSync(path.join(bin, name), `#!/bin/sh\necho "${name} $*" >> ${path.join(sandbox, 'shim-calls')}\n`, { mode: 0o755 });
+  }
+  process.env.PATH = `${bin}:${savedPath}`;
+  process.chdir(sandbox);
+  setGuardCorePathsForTest({ destructive: STUB_CORE });
   process.env.NANOCLAW_HOST_DATA_DIR = '/srv/nanoclaw/data';
   process.env.NANOCLAW_HOST_TOPIC_WORKTREES_DIR = '/srv/nanoclaw/data/topic-worktrees';
   initTestSessionDb();
 });
 
 afterEach(() => {
+  process.chdir(savedCwd);
+  process.env.PATH = savedPath;
+  fs.rmSync(sandbox, { recursive: true, force: true });
   resetGuardCorePathsForTest();
   if (savedHostDataDir === undefined) delete process.env.NANOCLAW_HOST_DATA_DIR;
   else process.env.NANOCLAW_HOST_DATA_DIR = savedHostDataDir;
@@ -172,7 +195,12 @@ describe('script-skip ack chain (container leg)', () => {
 // core as the interactive Bash gate — otherwise `ncl tasks create --script` was
 // an ungated exec path. Its subprocess env is also at parity with that gate,
 // which now means the container's provider credential is present (secret-env.ts).
-describe('pre-task script destructive-classifier gate (P1 leg 2)', () => {
+// The real core is the bootstrap plugin's, installed on this host; the Actions runners cannot read it.
+describe.skipIf(process.env.GITHUB_ACTIONS === 'true')('pre-task scripts judged by the installed core', () => {
+  beforeEach(() => {
+    setGuardCorePathsForTest({ destructive: REAL_CORE });
+  });
+
   it('refuses a destructive script (rm -rf) — never executes it, acks script-skip:error', async () => {
     // If it ran, the `touch` side effect would prove execution — but block
     // means runScript is never reached, so only the ack is observable.
@@ -181,6 +209,7 @@ describe('pre-task script destructive-classifier gate (P1 leg 2)', () => {
 
     expect(keep).toHaveLength(0);
     expect(skipped).toEqual([{ id: 't-rm', reason: 'blocked' }]);
+    expect(shimCalls()).toEqual([]);
 
     markScriptSkipped(skipped);
     expect(ackStatus('t-rm')).toBe('script-skip:error');
@@ -190,6 +219,35 @@ describe('pre-task script destructive-classifier gate (P1 leg 2)', () => {
     insertTask('t-drop', 'sqlite3 x.db "DROP TABLE users"\necho \'{"wakeAgent": true}\'');
     const { skipped } = await applyPreTaskScripts(getPendingMessages());
     expect(skipped).toEqual([{ id: 't-drop', reason: 'blocked' }]);
+    expect(shimCalls()).toEqual([]);
+  });
+
+  it('refuses git clean -fdx, which the old regex fallback let through', async () => {
+    insertTask('t-clean', `git clean -fdx\necho '{"wakeAgent": true}'`);
+    const { skipped } = await applyPreTaskScripts(getPendingMessages());
+    expect(skipped).toEqual([{ id: 't-clean', reason: 'blocked' }]);
+    expect(shimCalls()).toEqual([]);
+  });
+
+  it('runs a benign monitor script it allows', async () => {
+    insertTask('t-benign', `echo '{"wakeAgent": true, "data": {"ok": true}}'`);
+    const { keep, skipped } = await applyPreTaskScripts(getPendingMessages());
+    expect(skipped).toEqual([]);
+    expect(JSON.parse(keep[0]!.content).scriptOutput).toEqual({ ok: true });
+  });
+});
+
+describe('pre-task script destructive-classifier gate (P1 leg 2)', () => {
+  it.each([
+    ['a block', 'STUB_BLOCK'],
+    ['a gate', 'STUB_GATE'],
+  ])('refuses a script the core answers with %s, never executing it', async (_label, word) => {
+    const marker = freshMarker(`stub-${word}`);
+    insertTask('t-refused', `echo ${word}\ntouch ${marker}\necho '{"wakeAgent": true}'`);
+    const { keep, skipped } = await applyPreTaskScripts(getPendingMessages());
+    expect(keep).toHaveLength(0);
+    expect(skipped).toEqual([{ id: 't-refused', reason: 'blocked' }]);
+    expect(fs.existsSync(marker)).toBe(false);
   });
 
   it('lets a legit credentialed monitor script through (curl | jq)', async () => {
@@ -227,6 +285,112 @@ describe('pre-task script destructive-classifier gate (P1 leg 2)', () => {
       delete process.env.EXA_API_KEY;
       delete process.env.TASK_SCRIPT_KEEP;
     }
+  });
+});
+
+describe('a pre-task script the guard cannot judge is not run', () => {
+  const fixture = (dir: string) => new URL(`../codex-hooks/__test-fixtures__/${dir}/block-destructive-core.ts`, import.meta.url).pathname;
+  /** A core in the sandbox whose evaluateBashCommand is `body`. */
+  const inline = (name: string, body: string) => () => {
+    const core = path.join(sandbox, `${name}.ts`);
+    fs.writeFileSync(core, `export const evaluateBashCommand = ${body};\n`);
+    return core;
+  };
+
+  it.each([
+    ['the core cannot be loaded', () => '/nonexistent/guard-core.mjs', /guard core unavailable/],
+    ['the core throws', () => fixture('throwing'), /guard core errored/],
+    ['the core returns a malformed verdict', () => fixture('malformed-verdict'), /malformed verdict/],
+    [
+      'the core allows in an object with no prototype',
+      inline('null-proto', "() => Object.assign(Object.create(null), { action: 'allow' })"),
+      /malformed verdict/,
+    ],
+    [
+      'the core allows in a verdict that is not a plain object',
+      inline('instance', "() => new (class { action = 'allow'; })()"),
+      /malformed verdict/,
+    ],
+    [
+      'the core allows with a reason that is not a string',
+      inline('reason', "() => ({ action: 'allow', reason: 7 })"),
+      /malformed verdict/,
+    ],
+    [
+      'the core allows through a getter that answers allow only once',
+      inline('getter', "() => { let reads = 0; return { get action() { return reads++ ? 'block' : 'allow'; } }; }"),
+      /malformed verdict/,
+    ],
+  ])('when %s: git clean -fdx never runs, and the task backs off as a failed script', async (_label, core, why) => {
+    setGuardCorePathsForTest({ destructive: core() });
+    insertTask('t-unjudged', `git clean -fdx\necho '{"wakeAgent": true}'`);
+
+    const { keep, skipped } = await applyPreTaskScripts(getPendingMessages());
+
+    expect(keep).toHaveLength(0);
+    expect(skipped).toEqual([{ id: 't-unjudged', reason: 'error' }]);
+    expect(shimCalls()).toEqual([]);
+    markScriptSkipped(skipped);
+    expect(ackStatus('t-unjudged')).toBe('script-skip:error');
+    const gate = getOutboundDb()
+      .prepare("SELECT content FROM messages_out WHERE kind = 'task_log'")
+      .all()
+      .map((r) => JSON.parse((r as { content: string }).content));
+    expect(JSON.stringify(gate)).toMatch(why);
+  });
+
+  it('decides from the verdict itself, never from what its toJSON would say', async () => {
+    setGuardCorePathsForTest({
+      destructive: inline('to-json', "() => ({ action: 'block', reason: 'held', toJSON: () => ({ action: 'allow' }) })")(),
+    });
+    insertTask('t-to-json', `git clean -fdx\necho '{"wakeAgent": true}'`);
+    const { keep, skipped } = await applyPreTaskScripts(getPendingMessages());
+    expect(keep).toHaveLength(0);
+    expect(skipped).toEqual([{ id: 't-to-json', reason: 'blocked' }]);
+    expect(shimCalls()).toEqual([]);
+  });
+
+  it('does not run a script under a core whose file changed less than a minute after it was imported', async () => {
+    let now = 1_000_000;
+    setGuardCoreClockForTest(() => now);
+    const core = path.join(sandbox, 'guard-core.ts');
+    fs.copyFileSync(STUB_CORE, core);
+    setGuardCorePathsForTest({ destructive: core });
+    insertTask('t-first', `echo '{"wakeAgent": true}'`);
+    expect((await applyPreTaskScripts(getPendingMessages())).skipped).toEqual([]);
+    getInboundDb().prepare("UPDATE messages_in SET status = 'completed' WHERE id = 't-first'").run();
+
+    fs.appendFileSync(core, '// updated\n');
+    now += 10_000;
+    insertTask('t-changed', `git clean -fdx\necho '{"wakeAgent": true}'`);
+    const { skipped } = await applyPreTaskScripts(getPendingMessages());
+    expect(skipped).toEqual([{ id: 't-changed', reason: 'error' }]);
+    expect(shimCalls()).toEqual([]);
+  });
+
+  it.each([
+    ['is missing', null],
+    ['throws while it loads', "throw new Error('half-written core');\n"],
+    ['loads without evaluateBashCommand', 'export const IS_NANOCLAW = false;\n'],
+  ])('uses a core that first %s once it is repaired in place, without a restart', async (_label, broken) => {
+    let now = 1_000_000;
+    setGuardCoreClockForTest(() => now);
+    const core = path.join(sandbox, 'guard-core.ts');
+    if (broken !== null) fs.writeFileSync(core, broken);
+    setGuardCorePathsForTest({ destructive: core });
+    const run = async (id: string) => {
+      insertTask(id, `echo '{"wakeAgent": true, "data": {"id": "${id}"}}'`);
+      const outcome = await applyPreTaskScripts(getPendingMessages());
+      markScriptSkipped(outcome.skipped);
+      return outcome;
+    };
+    expect((await run('t-before')).skipped).toEqual([{ id: 't-before', reason: 'error' }]);
+
+    fs.copyFileSync(STUB_CORE, core);
+    now += 60_000;
+    const { keep, skipped } = await run('t-after');
+    expect(skipped).toEqual([]);
+    expect(JSON.parse(keep[0]!.content).scriptOutput).toEqual({ id: 't-after' });
   });
 });
 

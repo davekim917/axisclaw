@@ -17,7 +17,7 @@ import { log } from '../log.js';
 import { builtInNanoclawMcpEnv } from '../nanoclaw-mcp-env.js';
 import { isExcludedPluginPath, splitExcludedPlugins } from '../plugin-exclusions.js';
 import { resolvePluginServer } from '../plugin-mcp.js';
-import { PackageApprovalError, packageSnapshots } from './opencode2-artifact.js';
+import { PackageApprovalError, packageSnapshots } from '../templates/plugin-package-snapshot.js';
 import { ensureOpenCodeDirectory, openCodeDirectories } from './opencode-staging.js';
 import { registerProviderContainerConfig, type VolumeMount } from './provider-container-registry.js';
 

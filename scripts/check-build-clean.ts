@@ -137,14 +137,26 @@ interface EslintFileResult {
   messages: EslintMessage[];
 }
 
-/** eslint exits 1 on any lint error; its JSON report is on stdout either way. */
-function execCaptureStdout(cmd: string, args: string[], options: { cwd: string }): string {
+interface EslintRun {
+  status: number;
+  stdout: string;
+  stderr: string;
+}
+
+/** eslint exits 1 on any lint error and 2 on a stale suppression or a crash; its JSON report is on stdout either way. */
+function execCapture(cmd: string, args: string[], options: { cwd: string }): EslintRun {
   try {
-    return execFileSync(cmd, args, { encoding: 'utf8', cwd: options.cwd });
+    const stdout = execFileSync(cmd, args, {
+      encoding: 'utf8',
+      cwd: options.cwd,
+      stdio: ['ignore', 'pipe', 'pipe'],
+      maxBuffer: 256 * 1024 * 1024,
+    });
+    return { status: 0, stdout, stderr: '' };
   } catch (err) {
-    const stdout = (err as NodeJS.ErrnoException & { stdout?: string }).stdout;
-    if (typeof stdout === 'string') return stdout;
-    throw err;
+    const e = err as NodeJS.ErrnoException & { stdout?: string; stderr?: string; status?: number | null };
+    if (typeof e.stdout !== 'string' || typeof e.status !== 'number') throw err;
+    return { status: e.status, stdout: e.stdout, stderr: e.stderr ?? '' };
   }
 }
 
@@ -175,7 +187,9 @@ function failure(message: string): GuardStepResult {
   return { ok: false, message };
 }
 
-export const LINT_ROOTS = ['src/', 'scripts/', 'setup/'];
+export const CONTAINER_LINT_ROOT = 'container/agent-runner/src/';
+export const HOST_LINT_ROOTS = ['src/', 'scripts/', 'setup/'];
+export const LINT_ROOTS = [...HOST_LINT_ROOTS, CONTAINER_LINT_ROOT];
 
 export interface LintError {
   filePath: string;
@@ -187,39 +201,79 @@ export interface LintError {
 /** eslint's niceness. A caller already at or past it (scripts/test-safe.sh, a runner's Nice=) adds nothing. */
 const LINT_NICENESS = 10;
 
+/** ESLint's own wording when eslint-suppressions.json holds a count above the violations left. */
+const UNPRUNED_SUPPRESSIONS = 'There are suppressions left that do not occur anymore';
+
+export interface LintOptions {
+  /** Accept a suppression count above what remains, as the deploy gate does; the PR lane and ci-full refuse it. */
+  passOnUnprunedSuppressions?: boolean;
+}
+
+/** One eslint process over the host roots and the runner's tree together runs out of Node's default heap. */
+export function lintGroups(targets: string[]): string[][] {
+  const container = targets.filter((target) => target.startsWith(CONTAINER_LINT_ROOT));
+  const host = targets.filter((target) => !target.startsWith(CONTAINER_LINT_ROOT));
+  return [host, container].filter((group) => group.length > 0);
+}
+
+export interface LintFindings {
+  errors: LintError[];
+  /** Set when eslint could not run, its report was unreadable, or a suppression count is stale. */
+  failure?: string;
+}
+
 /**
- * eslint's errors in `targets`, at idle IO priority and niceness LINT_NICENESS; `failure` when eslint could not run
- * or its report was unreadable.
+ * eslint's errors in `targets`, one process per lintGroups group in turn, at idle IO priority and niceness
+ * LINT_NICENESS. Every group runs and reports its errors even when another failed.
  */
-export function findLintErrors(
-  targets: string[],
-  cwd: string = REPO_ROOT,
-): { errors: LintError[] } | { failure: string } {
+export function findLintErrors(targets: string[], cwd: string = REPO_ROOT, options: LintOptions = {}): LintFindings {
+  const errors: LintError[] = [];
+  const failures: string[] = [];
+  for (const group of lintGroups(targets)) {
+    const found = runEslint(group, cwd, options);
+    errors.push(...found.errors);
+    if (found.failure !== undefined) failures.push(found.failure);
+  }
+  return failures.length > 0 ? { errors, failure: failures.join('\n') } : { errors };
+}
+
+function runEslint(targets: string[], cwd: string, options: LintOptions): LintFindings {
   const eslintBin = path.join(cwd, 'node_modules', '.bin', 'eslint');
-  const eslintArgs = ['--quiet', '-f', 'json', ...targets];
-  let stdout: string;
+  const eslintArgs = [
+    '--quiet',
+    '-f',
+    'json',
+    ...(options.passOnUnprunedSuppressions ? ['--pass-on-unpruned-suppressions'] : []),
+    ...targets,
+  ];
+  const describe = (err: unknown) => `could not run.\n${err instanceof Error ? err.message : String(err)}`;
+  let run: EslintRun;
   try {
     const bump = String(Math.max(0, LINT_NICENESS - os.getPriority()));
-    stdout = execCaptureStdout('ionice', ['-c3', 'nice', '-n', bump, eslintBin, ...eslintArgs], { cwd });
+    run = execCapture('ionice', ['-c3', 'nice', '-n', bump, eslintBin, ...eslintArgs], { cwd });
+    // eslint-disable-next-line no-catch-all/no-catch-all -- refuses: any error but a missing ionice is reported as a lint failure
   } catch (err) {
-    if ((err as NodeJS.ErrnoException).code !== 'ENOENT') {
-      return { failure: `could not run.\n${err instanceof Error ? err.message : String(err)}` };
-    }
+    if ((err as NodeJS.ErrnoException).code !== 'ENOENT') return { errors: [], failure: describe(err) };
     // ionice missing: throttling is a courtesy, not a correctness requirement.
     try {
-      stdout = execCaptureStdout(eslintBin, eslintArgs, { cwd });
+      run = execCapture(eslintBin, eslintArgs, { cwd });
+      // eslint-disable-next-line no-catch-all/no-catch-all -- refuses: reported as a lint failure
     } catch (fallbackError) {
-      return {
-        failure: `could not run.\n${fallbackError instanceof Error ? fallbackError.message : String(fallbackError)}`,
-      };
+      return { errors: [], failure: describe(fallbackError) };
     }
+  }
+
+  // eslint prints its whole report, real errors included, before it exits 2 on a stale count.
+  const stale = run.status === 2 && run.stderr.includes(UNPRUNED_SUPPRESSIONS);
+  if (run.status !== 0 && run.status !== 1 && !stale) {
+    return { errors: [], failure: `exited ${run.status}.\n${run.stderr.trim()}` };
   }
 
   let results: EslintFileResult[];
   try {
-    results = JSON.parse(stdout) as EslintFileResult[];
+    results = JSON.parse(run.stdout) as EslintFileResult[];
   } catch (err) {
-    return { failure: `produced invalid JSON.\n${err instanceof Error ? err.message : String(err)}` };
+    return { errors: [], failure: `produced invalid JSON.\n${err instanceof Error ? err.message : String(err)}` };
   }
   const errors: LintError[] = [];
   for (const result of results) {
@@ -228,7 +282,14 @@ export function findLintErrors(
         errors.push({ filePath: result.filePath, line: m.line, ruleId: m.ruleId, message: m.message });
     }
   }
-  return { errors };
+  if (!stale) return { errors };
+  return {
+    errors,
+    failure: [
+      'found eslint-suppressions.json counts above the violations left: the baseline only shrinks, so prune it to',
+      `match and commit the file: pnpm exec eslint --prune-suppressions ${targets.join(' ')}`,
+    ].join('\n'),
+  };
 }
 
 export function formatLintErrors(errors: LintError[]): string[] {
@@ -239,19 +300,27 @@ export function formatLintErrors(errors: LintError[]): string[] {
   return lines;
 }
 
+/**
+ * The host roots only: a deploy never installs the runner's deps, so typed lint of its tree here would judge it
+ * against whatever types the checkout happens to hold. The PR lane and ci-full lint that tree from the lockfile. A
+ * count above what remains is theirs to refuse too: a change can lower a typed count in a file the PR lane never
+ * linted, and that is no reason to refuse a deploy.
+ */
 function runLintGate(): GuardStepResult {
-  const found = findLintErrors(LINT_ROOTS);
-  if ('failure' in found) return failure(`BUILD REFUSED: lint gate ${found.failure}`);
-  if (found.errors.length === 0) return { ok: true };
-  return failure(
-    [
+  const found = findLintErrors(HOST_LINT_ROOTS, REPO_ROOT, { passOnUnprunedSuppressions: true });
+  if (found.failure === undefined && found.errors.length === 0) return { ok: true };
+  const report: string[] = [];
+  if (found.failure !== undefined) report.push(`BUILD REFUSED: lint gate ${found.failure}`);
+  if (found.errors.length > 0) {
+    report.push(
       `BUILD REFUSED: \`pnpm run lint\` found ${found.errors.length} error(s).`,
       '',
       ...formatLintErrors(found.errors),
       '',
       'Run `pnpm run lint` to see the full list, fix, then rebuild.',
-    ].join('\n'),
-  );
+    );
+  }
+  return failure(report.join('\n'));
 }
 
 function runTypecheckGate(): GuardStepResult {

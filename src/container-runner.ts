@@ -18,6 +18,7 @@ import { codexPluginSnapshotMounts } from './codex-plugin-snapshots.js';
 import { assertWikiActorConfig, wikiEnrollment } from './wiki-admission/policy.js';
 import { privateWikiRuntime, wikiProviderContribution, wikiRuntimeEnvironment } from './wiki-admission/runtime.js';
 import { getHostCapabilities } from './capabilities.js';
+import { htmlArtifactFoundationMount } from './html-artifact.js';
 import {
   CONTAINER_GROUP_LABEL_KEY,
   CONTAINER_IMAGE,
@@ -30,6 +31,7 @@ import {
   CONTAINER_WORKGROUP_LABEL_KEY,
   DATA_DIR,
   EGRESS_LOCKDOWN,
+  WORKGROUP_EGRESS_ID,
   GROUPS_DIR,
   HOST_LEASE_TTL_MS,
   INSTALL_SLUG,
@@ -95,21 +97,29 @@ import {
 import { claudeOauthSlots, spentClaudeSlots } from './claude-accounts.js';
 import {
   admitCodexLogin,
+  alertCodexLoginAdmissionRefused,
+  clearCodexLoginAdmissionRefusal,
   holdCodexLoginLeasesUntilListed,
   releaseCodexLoginLeases,
   assertNoHostCodexLoginMount,
   CodexLoginBusyError,
+  codexAccountAt,
   codexAccountRing,
   codexStartHome,
+  isWorkgroupCodexLogin,
   linkCodexLogin,
   issueCodexLoginIds,
+  mountedCodexAccounts,
+  reloginCommand,
   scrubSessionCodexCredentials,
   unlinkCodexLogin,
+  workgroupCodexAccount,
   type CodexAccount,
 } from './codex-accounts.js';
 import type { FileLockHandle } from './file-lock.js';
 import { MIN_RETRY_INTERVAL_MS, requestContainerRebuild } from './container-rebuild-watcher.js';
 import { EGRESS_NETWORK, egressNetworkArgs, ensureEgressNetwork } from './egress-lockdown.js';
+import { applyWorkgroupNetwork, assertSurvivorNetwork, assertWorkgroupNetwork } from './workgroup-egress.js';
 import {
   assertRealDirectory,
   removeUntrustedPathEntry,
@@ -1127,10 +1137,16 @@ async function spawnReservedContainer(caller: Session, guard?: WakeGuard): Promi
     // Read once at the spawn boundary; this snapshot supplies the workgroup and every spawn option.
     spawnContainerConfig = readContainerConfigForSpawn(
       spawnAgentGroup.folder,
-      process.env.NANOCLAW_CONTAINER_SPAWN_WORKGROUP_ALLOWLIST !== undefined ||
+      WORKGROUP_EGRESS_ID === (spawnAgentGroup.workgroup_id ?? spawnAgentGroup.folder) ||
+        process.env.NANOCLAW_CONTAINER_SPAWN_WORKGROUP_ALLOWLIST !== undefined ||
         (await spawnReadsConfigStrictly(session.agent_group_id)),
     );
     spawnWorkgroupId = await resolveWorkgroupIdAtSpawn(spawnAgentGroup, spawnContainerConfig);
+    assertWorkgroupNetwork(
+      spawnWorkgroupId,
+      spawnContainerConfig.network,
+      spawnAgentGroup.workgroup_id ?? spawnAgentGroup.folder,
+    );
     await recordOwnerOnlyFlag(session.agent_group_id, spawnContainerConfig.owner_only);
   } catch (err) {
     log.warn('Container wake rejected — unable to resolve authoritative spawn configuration', {
@@ -2560,28 +2576,43 @@ async function adoptRunningSession(
     });
     return pending();
   }
-  // Claim and hold go back only once the container is PROVEN gone: a failed stop must stay claimed and pending,
-  // or a later wake spawns a second writer beside it.
+  let refusal: string | undefined;
   if (!hold.fits) {
+    refusal = 'does not fit the memory admission budget';
     log.warn('Adoption refused — the container does not fit the memory admission budget; stopping it', {
       sessionId: session.id,
       containerName,
     });
-    const stopped = await stopUnadoptable(containerName, 'does not fit the memory admission budget', session.id);
+  } else if (WORKGROUP_EGRESS_ID) {
+    try {
+      const group = await getAgentGroup(session.agent_group_id);
+      const stored = group?.workgroup_id ?? group?.folder;
+      if (workgroupId === WORKGROUP_EGRESS_ID || stored === WORKGROUP_EGRESS_ID) {
+        await assertSurvivorNetwork(containerName);
+      }
+    } catch (err) {
+      refusal = 'VPN network could not be verified';
+      log.warn('Adoption refused — stopping a survivor with unverified VPN egress', {
+        sessionId: session.id,
+        containerName,
+        err,
+      });
+    }
+  }
+  if (refusal) {
+    const stopped = await stopUnadoptable(containerName, refusal, session.id);
     if (!stopped || !(await containerProvenGone(containerName))) {
       log.warn(
-        'Adoption refused for memory but the container is not proven gone — keeping its claim and retrying on wake',
-        {
-          sessionId: session.id,
-          containerName,
-          stopIssued: stopped,
-        },
+        hold.fits
+          ? 'VPN survivor is not proven gone — keeping its claim and retrying on wake'
+          : 'Adoption refused for memory but the container is not proven gone — keeping its claim and retrying on wake',
+        { sessionId: session.id, containerName, stopIssued: stopped },
       );
       return pending();
     }
     await releaseClaimQuietly(session.id, claimIncarnation);
     await releasePendingHold(session.id);
-    return { outcome: 'stopped', reason: 'does not fit the memory admission budget' };
+    return { outcome: 'stopped', reason: refusal };
   }
   try {
     await registerAdoptedContainer(session, containerName, claimIncarnation, hold.lease);
@@ -2841,7 +2872,6 @@ async function retryPendingAdoption(session: Session): Promise<boolean> {
     throw new Error(`session ${session.id} has a running container this host could not claim — not spawning`);
   }
   if (result.outcome === 'stopped') {
-    // Stopped for the memory budget and proven gone: ordinary admission decides a spawn.
     return false;
   }
   log.info('Adopted a pending survivor on wake', { sessionId: session.id, containerName: survivor.name });
@@ -3270,33 +3300,6 @@ export function stageCodexHome(runtimeHostPath: string, account: CodexAccount): 
   return [{ hostPath: runtimeHostPath, containerPath: account.containerPath, readonly: false }];
 }
 
-/** The refusal the owner was last told about, per login home; cleared when that login prepares again. */
-const codexLoginRefusalAlerts = new Map<string, string>();
-
-/** The spawn path only logs a failure and retries, so a refused shared login is told to the owner, once per refusal. */
-function alertCodexLoginRefused(account: CodexAccount, message: string): void {
-  if (codexLoginRefusalAlerts.get(account.hostHome) === message) return;
-  codexLoginRefusalAlerts.set(account.hostHome, message);
-  const forget = (detail: unknown): void => {
-    codexLoginRefusalAlerts.delete(account.hostHome);
-    log.warn('Codex login refusal: could not alert the owner', { hostHome: account.hostHome, detail });
-  };
-  // Dynamic: notify-owner imports the Slack adapter module, which registers the adapter as it loads.
-  void import('./notify-owner.js')
-    .then(({ notifyOwner }) =>
-      notifyOwner({
-        title: `Codex container login refused: ${account.hostHome}`,
-        body:
-          `${message}\n\nNo container uses this login until it is fixed: a Codex agent whose first login it is ` +
-          'cannot start, and every other container runs without it. The next spawn after the fix picks it up.',
-      }),
-    )
-    .then((result) => {
-      if (result.code !== 0) forget(result);
-    })
-    .catch(forget);
-}
-
 /**
  * The container logins' mounts: each login's credential directory, and a session-owned home per login linked into it
  * (the primary's is the provider's own `/home/node/.codex` for a provider=codex container). Admission never waits:
@@ -3311,33 +3314,51 @@ export async function codexLoginMounts(opts: {
   providerOwnsPrimary: boolean;
   sessionRoot: string;
   agentGroupId: string;
+  workgroupId?: string;
+  primaryOnly?: boolean;
   apiKeyAuth?: boolean;
-  ring?: readonly CodexAccount[];
   /** The provider's own Codex home on the host, linked to the primary login (provider=codex only). */
   primaryHome?: string;
   leases?: FileLockHandle[];
 }): Promise<VolumeMount[]> {
-  const ring = opts.ring ?? codexAccountRing();
+  let ring: CodexAccount[];
+  try {
+    ring = codexAccountRing(os.homedir(), opts.workgroupId);
+  } catch (err) {
+    const scoped = workgroupCodexAccount(opts.workgroupId ?? '');
+    if (!scoped || !isHostStateFailure(err)) throw err;
+    alertCodexLoginAdmissionRefused(scoped.hostHome, err.message);
+    if (opts.providerOwnsPrimary) throw err;
+    log.warn('Codex login withheld from peer container', { agentGroupId: opts.agentGroupId, error: err.message });
+    return [];
+  }
+  if (opts.primaryOnly) ring = ring.slice(0, 1);
   const mounts: VolumeMount[] = [];
   const held: FileLockHandle[] = [];
   try {
-    for (const [index, account] of ring.entries()) {
+    let index = 0;
+    for (const { hostHome } of ring) {
+      const account = codexAccountAt(hostHome, index);
       const ownsThis = index === 0 && opts.providerOwnsPrimary;
       try {
         let admitted: { credentialDir: string; lease: FileLockHandle } | null;
         try {
           admitted = await admitCodexLogin(account);
-          if (admitted !== null) codexLoginRefusalAlerts.delete(account.hostHome);
+          if (admitted !== null) clearCodexLoginAdmissionRefusal(account.hostHome);
         } catch (err) {
           if (err instanceof Error && err.message.startsWith('Unsafe codex login ')) {
-            alertCodexLoginRefused(account, err.message);
+            alertCodexLoginAdmissionRefused(account.hostHome, err.message);
           }
           throw err;
         }
         if (admitted === null) {
-          if (ownsThis && !opts.apiKeyAuth) {
-            const message = `Unsafe codex login ${account.hostHome}: not signed in, and the group has no OPENAI_API_KEY. Fix: log in with: pnpm exec tsx scripts/codex-container-login.ts primary (see docs/provider-fallback.md)`;
-            alertCodexLoginRefused(account, message);
+          const scoped = isWorkgroupCodexLogin(account.hostHome);
+          if (scoped || (ownsThis && !opts.apiKeyAuth)) {
+            const reason = scoped
+              ? 'the workgroup login is not signed in'
+              : 'not signed in, and the group has no OPENAI_API_KEY';
+            const message = `Unsafe codex login ${account.hostHome}: ${reason}. Fix: ${reloginCommand(account.hostHome)} (see docs/provider-fallback.md)`;
+            alertCodexLoginAdmissionRefused(account.hostHome, message);
             throw new Error(message);
           }
           log.info('Codex container login not signed in — not mounted', {
@@ -3361,6 +3382,7 @@ export async function codexLoginMounts(opts: {
           { hostPath: admitted.credentialDir, containerPath: account.loginMountPath, readonly: false },
           ...staged,
         );
+        index++;
       } catch (err) {
         if (err instanceof CodexLoginBusyError) {
           if (ownsThis) throw err;
@@ -3818,7 +3840,8 @@ export async function buildMounts(
   deniedModels?: readonly DeniedModel[],
 ): Promise<VolumeMount[]> {
   const projectRoot = process.cwd();
-  const wgKey = resolvedWgId ?? agentGroup.workgroup_id ?? agentGroup.folder;
+  const workgroupId = resolvedWgId ?? agentGroup.workgroup_id ?? undefined;
+  const wgKey = workgroupId ?? agentGroup.folder;
   const wikiActor = wikiEnrollment(agentGroup.id, containerConfig.wikiMaintenance === true);
   scrubSessionCodexCredentials(sessionDir(agentGroup.id, session.id));
   if (wikiActor) {
@@ -3863,12 +3886,13 @@ export async function buildMounts(
       sessionRoot: sessDir,
       agentGroupId: agentGroup.id,
       apiKeyAuth: Boolean(contribution.env.OPENAI_API_KEY),
-      ring: codexAccountRing().slice(0, 1),
+      workgroupId,
+      primaryOnly: true,
       primaryHome: pinned.find((m) => m.containerPath === '/home/node/.codex')?.hostPath,
       leases: codexLeases,
     });
     const withLogin = pinMountSources([...mounts, ...loginMounts], [], agentGroup.id);
-    assertNoHostCodexLoginMount(withLogin);
+    assertNoHostCodexLoginMount(withLogin, os.homedir(), workgroupId);
     return withLogin;
   }
   const access = workgroupAccess ?? (await getWorkgroupAccessById(wgKey));
@@ -4239,6 +4263,8 @@ export async function buildMounts(
   if (fs.existsSync(skillsSrc)) {
     mounts.push({ hostPath: skillsSrc, containerPath: '/app/skills', readonly: true });
   }
+  const htmlFoundation = await htmlArtifactFoundationMount(workgroupId ?? null);
+  if (htmlFoundation) mounts.push(htmlFoundation);
 
   // codex-review.sh merge refuses, in a container, a repo this host file names: no repository Anderton runs there.
   if (fs.existsSync(MERGE_AUTHORITY_PATH)) {
@@ -4354,6 +4380,7 @@ export async function buildMounts(
         providerOwnsPrimary: providerHasCodexMount,
         sessionRoot: sessionDir(agentGroup.id, session.id),
         agentGroupId: agentGroup.id,
+        workgroupId,
         apiKeyAuth: Boolean(providerContribution.env?.OPENAI_API_KEY),
         primaryHome: providerCodexHome,
         leases: codexLeases,
@@ -4373,6 +4400,7 @@ export async function buildMounts(
         providerOwnsPrimary: true,
         sessionRoot: sessionDir(agentGroup.id, session.id),
         agentGroupId: agentGroup.id,
+        workgroupId,
         apiKeyAuth: Boolean(providerContribution.env?.OPENAI_API_KEY),
         primaryHome: providerCodexHome,
         leases: codexLeases,
@@ -4831,7 +4859,7 @@ export async function buildMounts(
     ...readonlyPaths,
     protectedPaths: [...readonlyPaths.protectedPaths, ...memberConfigs, ...exposedReadonlyOverlays(pinned)],
   });
-  assertNoHostCodexLoginMount(admitted);
+  assertNoHostCodexLoginMount(admitted, os.homedir(), workgroupId);
   return admitted;
 }
 
@@ -5234,6 +5262,12 @@ export async function buildContainerArgs(
   /** Throws once this spawn is cancelled: its queued grants must not outlive it. */
   assertNotCancelled?: () => void,
 ): Promise<string[]> {
+  const codexAccounts = mountedCodexAccounts(mounts);
+  const codexLoginEnv = async (): Promise<string[]> => {
+    if (!codexAccounts.length) return [];
+    const ids = await issueCodexLoginIds(sessionId, codexAccounts);
+    return ['-e', `NANOCLAW_CODEX_LOGIN_IDS=${JSON.stringify(ids)}`];
+  };
   const isClaude = provider === 'claude';
   const series = sessionMessagingGroupId === null ? taskSeriesId(sessionThreadId ?? null) : null;
   const spawnSession: ClaudeSpawnSession = { isolatedTaskContent: null };
@@ -5245,7 +5279,7 @@ export async function buildContainerArgs(
   }
   const wikiActor = wikiEnrollment(agentGroup.id, containerConfig.wikiMaintenance === true);
   if (wikiActor) {
-    assertWikiEgressAllowed(EGRESS_LOCKDOWN);
+    assertWikiEgressAllowed(EGRESS_LOCKDOWN || !!containerConfig.network);
     assertWikiActorConfig(containerConfig, wikiActor, resolvedWgId ?? '');
     if (
       providerFallbackApplied ||
@@ -5289,6 +5323,7 @@ export async function buildContainerArgs(
     if (isClaude) args.push(...claudeSpawnEnv(containerConfig, {}, undefined, spawnSession));
     else args.push('-e', CLAUDE_FORK_SUBAGENT_OPT_OUT);
     args.push(...modelAliasEnv());
+    args.push(...(await codexLoginEnv()));
     args.push('-e', AGENT_BROWSER_IDLE_ENV);
     for (const mount of mounts) {
       if (fs.realpathSync(mount.hostPath) !== mount.hostPath) throw new Error('Wiki runtime mount changed');
@@ -5481,13 +5516,18 @@ export async function buildContainerArgs(
     args.push('-e', `CODEX_FALLBACK_HOMES=${codexFallbackPaths.join(':')}`);
   }
 
-  const codexLoginIds = issueCodexLoginIds(sessionId, mounts);
-  if (Object.keys(codexLoginIds).length > 0) {
-    args.push('-e', `NANOCLAW_CODEX_LOGIN_IDS=${JSON.stringify(codexLoginIds)}`);
-  }
+  args.push(...(await codexLoginEnv()));
 
-  const codexStart = codexStartHome(provider);
+  const codexStart = codexStartHome(provider, codexAccounts);
   if (codexStart) args.push('-e', `CODEX_START_HOME=${codexStart}`);
+  if (codexAccounts.some(({ hostHome }) => isWorkgroupCodexLogin(hostHome))) {
+    log.info('Workgroup Codex login staged', {
+      sessionId,
+      agentGroupId: agentGroup.id,
+      accounts: codexAccounts.map(({ hostHome, containerPath }) => ({ home: path.basename(hostHome), containerPath })),
+      startHome: codexStart ?? codexAccounts[0].containerPath,
+    });
+  }
 
   // `credentialFolder` lets siblings inherit the source group's scoped credentials (env vars, OAuth, Codex dir).
   //
@@ -5797,9 +5837,13 @@ export async function buildContainerArgs(
     }
   }
 
-  // Egress lockdown when enabled — throws if it can't be established, aborting
-  // the spawn rather than running with open egress. Otherwise the host gateway.
-  if (ensureEgressNetwork()) {
+  if (containerConfig.network) {
+    const security = resolveContainerSecurity(containerConfig.security);
+    if (!security.noNewPrivileges || !security.capDrop.includes('ALL') || security.capAdd.length) {
+      throw new Error('Workgroup network conflicts with security overrides');
+    }
+    await applyWorkgroupNetwork(containerConfig.network, args);
+  } else if (ensureEgressNetwork()) {
     args.push(...egressNetworkArgs());
     log.info('Egress lockdown active', { containerName, network: EGRESS_NETWORK });
   } else {

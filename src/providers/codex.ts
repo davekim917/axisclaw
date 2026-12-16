@@ -31,7 +31,7 @@ const CONTAINER_TRUSTED_PROJECTS = ['/workspace/agent', '/workspace/workgroup', 
 /**
  * Container-owned base config.toml: every setting is declared here, nothing is inherited from the host CLI.
  * [features] is load-bearing (hooks = the destructive-action guard chain, multi_agent = native subagents,
- * memories/goals = their MCP surfaces).
+ * memories/goals = their MCP surfaces, apps = off, as the image's requirements layer also pins it).
  */
 export function buildContainerCodexConfig(): string {
   return [
@@ -51,6 +51,7 @@ export function buildContainerCodexConfig(): string {
     'memories = true',
     'goals = true',
     'multi_agent = true',
+    'apps = false',
     '',
     '[agents]',
     // No `default_subagent_reasoning_effort`, on purpose: a subagent inherits its spawner's effort unless the spawn or

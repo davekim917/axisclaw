@@ -1,7 +1,7 @@
 import fs from 'node:fs';
 import { NO_PROXY_KEYS } from './opencode-subprocess-proxy.js';
 import { stripMcpHeaderOnlySecrets } from './secret-env.js';
-import { untilAborted } from './opencode2-lease.js';
+import { OpenCode2StartupFailure, untilAborted } from './opencode2-lease.js';
 import { runningShells } from './opencode2-session.js';
 import type { openCode2Runtime } from './opencode2-runtime.js';
 import type { openCode2HostLaunch } from './opencode2-host.js';
@@ -14,6 +14,9 @@ export type OpenLease = (launch: Launch, cwd: string, lifetime: AbortSignal) => 
 export function openCode2Pool(launch: Launch, open: OpenLease, lifetime: AbortSignal) {
   let current: { cwd: string; instructions: string; lease: Lease } | undefined;
   let tail = Promise.resolve();
+  let pending = 0;
+  const unconfirmed = new Set<() => boolean>();
+  const unknown = () => false;
   async function start(cwd: string, instructions: string, signal: AbortSignal) {
     const { writeOpenCodeSystemInstructionsFile } = await import('./opencode.js');
     signal.throwIfAborted();
@@ -26,10 +29,11 @@ export function openCode2Pool(launch: Launch, open: OpenLease, lifetime: AbortSi
     env.NANOCLAW_OPENCODE2_SUBPROCESS_PROXY_ENV = JSON.stringify(
       Object.fromEntries(NO_PROXY_KEYS.map((key) => [key, env[key]])),
     );
+    let lease: Lease | undefined;
     try {
-      const lease = await open({ ...launch, env: env as Launch['env'] }, cwd, AbortSignal.any([stop.signal, lifetime]));
+      lease = await open({ ...launch, env: env as Launch['env'] }, cwd, AbortSignal.any([stop.signal, lifetime]));
       if (signal.aborted || lease.signal.aborted || lease.cwd !== cwd) {
-        await lease.close();
+        await close(lease);
         signal.throwIfAborted();
         throw new Error('OpenCode 2 lease unavailable or location mismatch');
       }
@@ -37,6 +41,13 @@ export function openCode2Pool(launch: Launch, open: OpenLease, lifetime: AbortSi
       return lease;
     } catch (error) {
       stop.abort(error);
+      if (!lease) {
+        if (error instanceof OpenCode2StartupFailure) {
+          unconfirmed.add(error.isReaped);
+          throw error.cause;
+        }
+        unconfirmed.add(unknown);
+      }
       throw error;
     } finally {
       signal.removeEventListener('abort', cancel);
@@ -44,20 +55,38 @@ export function openCode2Pool(launch: Launch, open: OpenLease, lifetime: AbortSi
     }
   }
   function enqueue<T>(signal: AbortSignal, work: () => Promise<T>) {
+    pending++;
     const previous = tail;
     const run = untilAborted(previous, signal).then(() => {
       signal.throwIfAborted();
       return work();
     });
-    tail = Promise.allSettled([previous, run]).then(() => undefined);
+    tail = Promise.allSettled([previous, run]).then(() => {
+      pending--;
+    });
     return run;
+  }
+  async function close(lease: Lease) {
+    try {
+      await lease.close();
+    } catch (error) {
+      unconfirmed.add(lease.isReaped);
+      throw error;
+    }
   }
   async function discard(lease: Lease) {
     if (current?.lease !== lease) return;
     current = undefined;
-    await lease.close();
+    await close(lease);
   }
   return {
+    get busy() {
+      return pending > 0;
+    },
+    get offline() {
+      for (const reaped of unconfirmed) if (reaped()) unconfirmed.delete(reaped);
+      return !pending && !unconfirmed.size && (!current || current.lease.isReaped());
+    },
     run<T>(
       cwd: string,
       instructions: string,

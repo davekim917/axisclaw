@@ -7,6 +7,7 @@ import path from 'node:path';
 
 import { allowSubprocess, allowWritesTo } from '../test-hermeticity.js';
 import { openCode2Lease } from './opencode2-lease.js';
+import { openCode2Pool, type OpenLease } from './opencode2-pool.js';
 
 let cwd: string;
 beforeEach(() => {
@@ -80,10 +81,24 @@ it('owns the stdio pipe, drains stdout, overrides inherited credentials and veri
       await Promise.all([lease.close(), lease.close()]);
     }
     expect(fs.existsSync(path.join(cwd, 'eof'))).toBe(true);
+    expect(lease.isReaped()).toBe(true);
     fs.unlinkSync(path.join(cwd, 'eof'));
     fs.unlinkSync(path.join(cwd, 'drained'));
   }
   expect(hashes.size).toBe(2);
+});
+
+it('reports a reaped server after an unexpected exit without another launch', async () => {
+  const lease = await openCode2Lease(server(), () => client);
+  try {
+    expect(lease.isReaped()).toBe(false);
+    process.kill(started().pid, 'SIGKILL');
+    for (let i = 0; i < 200 && !lease.signal.aborted; i++) await Bun.sleep(10);
+    expect(lease.signal.aborted).toBe(true);
+    expect(lease.isReaped()).toBe(true);
+  } finally {
+    await lease.close();
+  }
 });
 
 for (const mode of ['bad', 'wrong', 'oversize', 'exit']) {
@@ -93,6 +108,27 @@ for (const mode of ['bad', 'wrong', 'oversize', 'exit']) {
     expect(make).not.toHaveBeenCalled();
   });
 }
+
+it('allows offline recovery after failed startup has reaped the server', async () => {
+  const options = server('ready');
+  const error = new Error('fixture plugin rejected');
+  const verify = mock(async () => {
+    throw error;
+  });
+  const open: OpenLease = async (_, directory, signal) =>
+    openCode2Lease({ ...options, cwd: directory, signal, plugins: { plugins: [], verify } }, () => client) as ReturnType<OpenLease>;
+  const pool = openCode2Pool(
+    { env: {}, plugins: options.plugins } as Parameters<typeof openCode2Pool>[0],
+    open,
+    new AbortController().signal,
+  );
+  const work = mock(async () => {});
+  await expect(pool.run(cwd, '', new AbortController().signal, work)).rejects.toBe(error);
+  await Promise.resolve();
+  expect(work).not.toHaveBeenCalled();
+  expect(() => process.kill(started().pid, 0)).toThrow();
+  expect(pool.offline).toBe(true);
+});
 
 it('reaps a child when plugin verification stalls during startup', async () => {
   const options = server('stuck');
@@ -123,6 +159,7 @@ it('bounds the wait for cleanup without reopening the lease or stopping the reap
   try {
     const closing = lease.close();
     expect(lease.signal.aborted).toBe(true);
+    expect(lease.isReaped()).toBe(false);
     jest.advanceTimersByTime(3500);
     await expect(closing).rejects.toThrow('cleanup incomplete');
     expect(lease.close()).toBe(closing);

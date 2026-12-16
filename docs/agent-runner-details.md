@@ -952,6 +952,18 @@ The provider name comes from the `provider` key in `/workspace/agent/container.j
 
 `ProviderConfig` contains provider-specific settings (API keys, model overrides, etc.) passed via environment variables — not via the interface. Each provider reads what it needs from `env`.
 
+## A Model Switch Drops the Sticky Effort
+
+An action that sets or clears the session's sticky model (chat or voice `-m`, `-m ''`, `change_model`, and the runner
+retiring a pin whose model is out of quota) also sets the
+sticky effort: to the effort the same action carries, or, when it carries none, to nothing, so the next turn runs the
+group or channel default, else the model's default (`switchStickyModel`,
+`container/agent-runner/src/modules/mailbox/session-state.ts`, one transaction). Nothing else decides it: not the
+stored model, the batch, or ultracode, so applying the same rows again after a restart lands in the same state. By
+design, repeating `-m` on a thread already pinned to that model resets the effort unless the message also carries
+`-e`. Rows apply in order, so `-e low` then `-m fable` ends at fable's default. `-m` never touches the ultracode
+flag. Task pins and pure task wakes are untouched. The reply's status line shows the model and effort in force.
+
 ## Status Subtext
 
 A long-lived thread drifts: `-m`/`-e` were set twenty turns ago and nobody remembers what took

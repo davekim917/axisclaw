@@ -74,7 +74,10 @@ import {
   markGateApproved,
   markLifecycleTerminal,
   markPending,
+  pendingDeliveryRefusalNotices,
+  clearDeliveryRefusalNotice,
   type OutboundMessage as ForkOutboundMessage,
+  type PendingDeliveryRefusalNotice,
 } from './ops/delivery.js';
 import {
   getChannelDestination,
@@ -300,7 +303,9 @@ export interface NanoclawMailboxSession extends MailboxSession {
   /** UPSERT over an earlier 'pending'/'failed' row; clears `error`. */
   markDelivered(messageOutId: string, platformMessageId: string | null, taskListRoute?: string): void;
   /** UPSERT that records the adapter's error message. */
-  markDeliveryFailed(messageOutId: string, errorMessage?: string): void;
+  markDeliveryFailed(messageOutId: string, errorMessage?: string, refusalNoticeSeq?: number): void;
+  pendingDeliveryRefusalNotices(): PendingDeliveryRefusalNotice[];
+  clearDeliveryRefusalNotice(messageOutId: string): void;
   /** Approves a gate, recording the receipt of the request its card was rendered from. */
   markGateApproved(messageOutId: string, receipt: string | null): void;
   /** Preserve the delivery receipt while marking its activity line terminal. */
@@ -835,7 +840,10 @@ function forkOps(
     countDueMessages: () => countDueMessages(inbound),
     markDelivered: (messageOutId, platformMessageId, taskListRoute) =>
       markDelivered(inbound, messageOutId, platformMessageId, taskListRoute),
-    markDeliveryFailed: (messageOutId, errorMessage) => markDeliveryFailed(inbound, messageOutId, errorMessage),
+    markDeliveryFailed: (messageOutId, errorMessage, refusalNoticeSeq) =>
+      markDeliveryFailed(inbound, messageOutId, errorMessage, refusalNoticeSeq),
+    pendingDeliveryRefusalNotices: () => pendingDeliveryRefusalNotices(inbound),
+    clearDeliveryRefusalNotice: (messageOutId) => clearDeliveryRefusalNotice(inbound, messageOutId),
     markGateApproved: (messageOutId, receipt) => markGateApproved(inbound, messageOutId, receipt),
     markLifecycleTerminal: (messageOutId) => markLifecycleTerminal(inbound, messageOutId),
     insertMessage: async (message) => {

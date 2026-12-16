@@ -204,9 +204,9 @@ mark: homes and times, never a token.
 A peer agent's shells (the Claude SDK's env and the OpenCode server's env, not
 the runner's own `process.env`) put the rotation shim from the skills mount
 first on PATH (`container/agent-runner/src/codex-shim-path.ts`), so its
-`codex exec` goes through `codex-exec.sh` like a host run: one rerun on the next
-`~/.codex-fallback-N` at a usage limit, only when the refused attempt took no
-action and the fallback dispatches every hook `~/.codex-runtime` does. The host
+`codex exec` goes through `codex-exec.sh`. At a usage limit it tries the next
+unexhausted `~/.codex-fallback-N` after proving the preceding attempt took no
+action and the fallback dispatches the same guard chain. The host
 stages a peer's fallback as a bare credential, so the runner gives each one the
 runtime home's config, generated guard chain and plugins under its own path
 (`setupCodexFallbackRuntimes`); one it cannot build is left for the wrapper to
@@ -214,16 +214,16 @@ refuse. With no skills mount, PATH is left as it was and plain codex runs.
 
 ### Codex: container logins
 
-Containers run Codex only on two dedicated logins, `~/.codex-containers-primary`
-and then `~/.codex-containers-secondary` (`src/codex-accounts.ts`; not
-configurable), never on a host session's login. A refresh rotates the refresh
+The default container ring uses `~/.codex-containers-primary` followed by
+`~/.codex-containers-secondary`. An enrolled workgroup can put its own
+container-only login first. A refresh rotates the refresh
 token, so a login copied into a container, or shared with a host session, signs
 every other holder out the first time one of them refreshes it.
 
 The host session logins are one explicit list, from a plain directory listing (a path that cannot be inspected stays protected and never fails a spawn):
 
 - `~/.codex`, `~/.codex-secondary` and `~/.codex-host-secondary`;
-- every other `~/.codex*` directory.
+- every other `~/.codex*` directory outside the reserved container login homes.
 
 Nothing else is enforced. A `CODEX_HOME=` in a systemd unit or drop-in (`/etc/systemd/system`, `/run/systemd/system`, `/etc/systemd/user`, `~/.config/systemd/user`), in `~/.config/environment.d`, or in the host process's environment that does not begin with a listed home is logged at boot, after `.env` is loaded (`A CODEX_HOME outside the host Codex home list`, with the file and line number only, never the line itself, which may carry other secrets). That home has no mount or duplicate-login protection: keep host logins under a `~/.codex*` name.
 
@@ -269,7 +269,8 @@ refused.
 **Admission.** No mount may reach a host Codex path. The final mount set of every
 spawn is checked, and `src/modules/mount-security/` refuses an additional mount
 unconditionally when it is, sits inside, contains (`/` included) or aliases a
-protected path. The one exception is a container login's `credential/`.
+protected path. The managed ring can mount a login's `credential/`. For a
+workgroup login, that mount is allowed only in its own workgroup's primary slot.
 
 **The maintenance lease.** `<home>/.maintenance.lock` is an `flock`. A spawn
 takes it **shared** while it checks that login and keeps it until `docker ps` lists
@@ -313,7 +314,7 @@ login never fails their spawn). Each refusal is also sent to the owner once
 logs and retries.
 
 **Signing a container login in again.** Use
-`pnpm exec tsx scripts/codex-container-login.ts <primary|secondary> [--device-auth]`.
+`pnpm exec tsx scripts/codex-container-login.ts <primary|secondary|workgroup:ID> [--device-auth]`.
 It takes the lease exclusive, waits for every running container that mounts the
 login to exit, and finishes any install a crash left staged. Then it runs `codex
 login` (file store) in a scratch home inside the login home. It validates the new
@@ -335,6 +336,57 @@ removes any `.relogin-*` scratch home a killed run left behind.
 Inside a container, the `codex` shim refuses `codex login` and `codex logout` on a
 home linked to a shared container login (`codex login status` still works), since
 either would revoke the grant every other container on that login uses.
+
+#### Give a workgroup its own primary
+
+From the host NanoClaw checkout with this feature deployed, sign in with the
+workgroup's ChatGPT account. Substitute the exact lowercase workgroup slug for
+`example-retail`. It must start with a letter and use only lowercase letters,
+digits and hyphens.
+
+```bash
+pnpm exec tsx scripts/codex-container-login.ts workgroup:example-retail --device-auth
+```
+
+The login tool sets the device flow's `CODEX_HOME` to a scratch directory
+inside the selected home and installs the sign-in under the maintenance lease.
+The helper writes `ring.json` atomically and reports enrollment after it is in place.
+The default ring uses the workgroup login first, then the shared primary and
+secondary. Add `--workgroup-only` to enroll without shared fallbacks. A re-login keeps
+an existing ring policy. Use `--replace-ring` to write the policy selected by
+the command, with `--workgroup-only` for a workgroup-only ring or without it for the
+default. The policy also supports an explicitly ordered list of shared slots.
+Changes take effect at the next spawn. The ring also applies to provider
+fallbacks to Codex and to peers that are already eligible for Codex. Wiki
+sessions keep their single-login policy and use the workgroup primary when
+enrolled. Legacy `container.json.codexAuthFallbacks` is ignored. An enabled
+workgroup whose sign-in is missing or refused gets the existing primary-login
+refusal behavior and owner alert. Codex spawns wait for a busy workgroup primary
+to become available. A peer that spawns during the lease starts without Codex.
+The shared logins are available for rotation after the primary is admitted.
+The host hook updater skips the dedicated workgroup home. Each container builds
+and verifies its own Codex config and hook trust through the usual staging path.
+Managed host Codex commands refuse a workgroup login selected via `CODEX_HOME`.
+The host configuration scan flags such a setting. When native container Codex
+reports a refused sign-in, the owner receives an alert tied to that login even
+if a shared fallback completes the turn.
+
+For verification, send a Codex turn in a fresh non-wiki session. In the NanoClaw host log,
+`Workgroup Codex login staged` records the session ID, which account home each
+container slot uses, and the initial slot. Check actual account use in
+`data/v2-sessions/<agent-group-id>/<session-id>/outbound.db` after the turn.
+
+```bash
+pnpm exec tsx scripts/q.ts "data/v2-sessions/$group_id/$session_id/outbound.db" \
+  "SELECT DISTINCT account, credential_set, subscription_type FROM rate_limit_samples
+   WHERE credential_set LIKE 'codex:%' AND account IS NOT NULL;"
+```
+
+Match the account ID to the workgroup login. The initial slot is
+`codex:.codex` unless an earlier account is already marked exhausted, and
+additional slots indicate rotation. An empty query means account use is
+unverified. To restore the shared ring on future spawns, move `ring.json`
+aside. Keep this home out of host Codex configuration.
 
 **Cutover.** A container started before this layout keeps its old mounts (a host
 login file-bound in, or a session copy) until its own next spawn. Nothing stops it
@@ -360,9 +412,10 @@ so a host restart does not reset it. Every one is logged at WARN with its cause.
 sign-in generation (`<home>/.login-generation`, rewritten by every install), and
 the container quotes it on `codex_account_exhausted`. Only an id issued to that
 session for the current sign-in marks a login, and a mark lapses when the login is
-signed in again. So a report from an older container, from before a re-login, or
-with no id marks nothing. The ids live in host memory, so after a host restart an
-adopted container's reports mark nothing until it respawns.
+signed in again. Owner alerts and quota reports resolve the same binding. The
+host retains the most recent 10,000 bindings in its central DB, so a container
+adopted after a host restart can keep reporting with the IDs it received at spawn.
+IDs issued before this migration have no persisted binding.
 
 ### Claude: skipping a slot whose account is spent
 

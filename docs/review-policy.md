@@ -469,7 +469,7 @@ It is P1 only for a clear second system (logger, counter, retry, config reader, 
 
 ## Hygiene checks
 
-Dead code, copy-paste clones, `file:line` citations and PR-number history in comments, model or effort names in agent instructions (`container/CLAUDE.md`, `spawn-template.md`, `*.instructions.md`, container `SKILL.md`s), `@`-imports in tracked `CLAUDE.md`/`AGENTS.md` files (Codex reads them as literal text: link the doc in prose), and `/home/` or `/tmp/claude-` paths in test imports are flagged in CI by `scripts/hygiene/run.ts`.
+Dead code, copy-paste clones, `file:line` citations and PR-number history in comments, an eslint directive that turns `no-catch-all` off inline or disables every rule with no `-- description` (eslint cannot report either), model or effort names in agent instructions (`container/CLAUDE.md`, `spawn-template.md`, `*.instructions.md`, container `SKILL.md`s), `@`-imports in tracked `CLAUDE.md`/`AGENTS.md` files (Codex reads them as literal text: link the doc in prose), and `/home/` or `/tmp/claude-` paths in test imports are flagged in CI by `scripts/hygiene/run.ts`.
 A tracked `CLAUDE.md`, `AGENTS.md` or `CLAUDE.local.md` over 24,000 bytes is flagged too: agy loads each rule file only up to that size and cuts the rest.
 
 ## Reporting shape

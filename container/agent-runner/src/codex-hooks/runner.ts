@@ -13,7 +13,7 @@ import {
 import path from 'path';
 
 import { approvedRunHint } from '../approved-run-hint.js';
-import { guardCorePaths } from '../guard-core-paths.js';
+import { importGuardCore } from '../guard-core-paths.js';
 import { shellQuote } from '../shell-quote.js';
 import { createManagedGitMaintenanceHook } from '../managed-git-guard.js';
 import { hookFailureDenyReason } from './hook-failure.js';
@@ -115,12 +115,12 @@ function validateGuardCore(mod: Record<string, unknown>): string | null {
 }
 
 async function loadGuardCore(): Promise<GuardCoreLoad> {
-  const corePath = guardCorePaths().destructive;
   let mod: Record<string, unknown>;
+  let corePath: string;
   try {
-    mod = (await import(corePath)) as Record<string, unknown>;
+    ({ module: mod, path: corePath } = await importGuardCore('destructive'));
   } catch (err) {
-    const reason = `destructive-guard core unavailable at ${corePath}: ${err instanceof Error ? err.message : String(err)}`;
+    const reason = `destructive-guard core unavailable (${err instanceof Error ? err.message : String(err)})`;
     console.error(`[codex-hook] ${reason} — denying (fail-closed)`);
     return { ok: false, reason };
   }
@@ -273,12 +273,12 @@ function validateFileProtectionCore(mod: Record<string, unknown>): string | null
 }
 
 async function loadFileProtectionCore(): Promise<FileProtectionLoad> {
-  const fpPath = guardCorePaths().destructive.replace(/[^/]+$/, 'file-protection-core.ts');
   let mod: Record<string, unknown>;
+  let fpPath: string;
   try {
-    mod = (await import(fpPath)) as Record<string, unknown>;
+    ({ module: mod, path: fpPath } = await importGuardCore('fileProtection'));
   } catch (err) {
-    const reason = `file-protection core unavailable at ${fpPath}: ${err instanceof Error ? err.message : String(err)}`;
+    const reason = `file-protection core unavailable (${err instanceof Error ? err.message : String(err)})`;
     console.error(`[codex-hook] ${reason} — denying protected edits (fail-closed)`);
     return { ok: false, reason };
   }

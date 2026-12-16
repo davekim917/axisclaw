@@ -21,8 +21,8 @@ credentials there ([agent-runner-details.md](agent-runner-details.md)); the toke
 is still in the container, which is why this is no boundary either. The credentials:
 
 - the **Claude** ring, as env;
-- the **Codex** container logins (`~/.codex-containers-primary`, then
-  `~/.codex-containers-secondary`), never a host session's login;
+- the **Codex** container logins, shared by default, with an optional primary
+  restricted to its own workgroup ([setup](provider-fallback.md#give-a-workgroup-its-own-primary));
 - **OpenCode**: no credential at all. OpenCode sends a placeholder key and the
   OneCLI gateway injects the vault secret on `opencode.ai`, so no `auth.json`
   is staged and each spawn removes one left in the session tree. The agent can

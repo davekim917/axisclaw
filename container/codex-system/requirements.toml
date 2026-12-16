@@ -1,4 +1,6 @@
-# Installed root-owned at /etc/codex/requirements.toml. Codex enforces this layer over every user, project and
-# command-line setting, so `--disable hooks` or `-c features.hooks=false` cannot switch off /etc/codex/hooks.json.
+# Installed root-owned at /etc/codex/requirements.toml: where it is the effective requirement, these pins hold over
+# every user, project and command-line setting.
 [features]
 hooks = true
+apps = false
+remote_plugin = false

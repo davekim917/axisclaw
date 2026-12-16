@@ -7,7 +7,17 @@ import { afterEach, describe, expect, it } from 'vitest';
 
 import { allowSubprocess, enforceHermeticity } from '../test-hermeticity.js';
 import { scaledTimeout } from '../test-timeout-scale.js';
-import { decide, limitsFor, refusal, type HeavyClass, type Reading, type Ticket } from './line.js';
+import {
+  decide,
+  heldByRun,
+  limitsFor,
+  outsideShortfall,
+  refusal,
+  stallStep,
+  type HeavyClass,
+  type Reading,
+  type Ticket,
+} from './line.js';
 import { fakeHost } from './test-host.js';
 
 allowSubprocess(['heavy-run', 'flock', 'mkfifo', 'systemd-run']);
@@ -48,7 +58,14 @@ const running = (t: Ticket, ago = 120_000): Ticket => ({ ...t, admittedAt: NOW -
 const slice = (headroomMiB: number, memSome10 = 0) => ({ maxMiB: 40_960, headroomMiB, memSome10 });
 
 describe('decide', () => {
-  it.each<{ name: string; tickets: Ticket[]; r?: Partial<Reading>; admit: string[]; reason?: [string, RegExp] }>([
+  it.each<{
+    name: string;
+    tickets: Ticket[];
+    r?: Partial<Reading>;
+    admit: string[];
+    reason?: [string, RegExp];
+    passed?: Record<string, number>;
+  }>([
     {
       name: 'a production run goes ahead of a worker that joined earlier',
       tickets: [ticket('w', 'worker', 4, 1000, { joinedAt: NOW - 9_000 }), ticket('p', 'production', 4, 1000)],
@@ -57,11 +74,53 @@ describe('decide', () => {
       reason: ['w', /idle CPUs .* < 4 declared/],
     },
     {
-      name: 'the first run that does not fit holds the smaller run behind it',
-      tickets: [ticket('big', 'worker', 2, 30_000, { joinedAt: NOW - 2_000 }), ticket('small', 'worker', 1, 100)],
+      name: 'a run that fits goes past a head that waits on memory outside the line, and the run behind it is judged on its own',
+      tickets: [
+        ticket('head', 'worker', 2, 6_144, { joinedAt: NOW - 9_000 }),
+        ticket('a', 'worker', 1, 2_048, { joinedAt: NOW - 5_000 }),
+        ticket('b', 'worker', 1, 3_072, { joinedAt: NOW - 4_000 }),
+      ],
+      r: { slice: slice(10_200) },
+      admit: ['a'],
+      reason: ['b', /user slice memory: 1752 MiB under its limit .* < 3072 MiB/],
+      passed: { head: 1 },
+    },
+    {
+      name: 'once backfillPasses runs have passed a run that does not fit, it holds the smaller run behind it while anything runs',
+      tickets: [
+        running(ticket('r', 'worker', 1, 100)),
+        ticket('big', 'worker', 2, 30_000, { joinedAt: NOW - 2_000, passedBy: limits.backfillPasses }),
+        ticket('small', 'worker', 1, 100),
+      ],
       r: { memAvailableMiB: 20_000 },
       admit: [],
-      reason: ['small', /behind big/],
+      reason: ['small', /behind big \(worker\), which 8 runs have passed, so the line holds for it/],
+      passed: {},
+    },
+    {
+      name: 'a run one pass short of the bound lets one more run past it in a pass, then holds the next',
+      tickets: [
+        running(ticket('r', 'worker', 1, 100)),
+        ticket('big', 'worker', 2, 30_000, { joinedAt: NOW - 3_000, passedBy: limits.backfillPasses - 1 }),
+        ticket('s1', 'worker', 1, 100, { joinedAt: NOW - 2_000 }),
+        ticket('s2', 'worker', 1, 100),
+      ],
+      r: { memAvailableMiB: 20_000 },
+      admit: ['s1'],
+      reason: ['s2', /behind big .*which 8 runs have passed/],
+      passed: { big: 1 },
+    },
+    {
+      name: 'on an empty line a run past its bound lets one run that fits go at a time, since holding frees nothing',
+      tickets: [
+        ticket('big', 'worker', 2, 30_000, { joinedAt: NOW - 3_000, passedBy: limits.backfillPasses }),
+        ticket('s1', 'worker', 1, 100, { joinedAt: NOW - 2_000 }),
+        ticket('s2', 'worker', 1, 100),
+      ],
+      r: { memAvailableMiB: 20_000 },
+      admit: ['s1'],
+      reason: ['s2', /behind big/],
+      passed: { big: 1 },
     },
     {
       name: 'a waiting run the line refused holds nobody behind it',
@@ -152,10 +211,11 @@ describe('decide', () => {
       admit: [],
       reason: ['a', /no fresh host reading/],
     },
-  ])('$name', ({ tickets, r, admit, reason }) => {
+  ])('$name', ({ tickets, r, admit, reason, passed }) => {
     const d = decide(tickets, reading(r), NOW, limits);
     expect(d.admit).toEqual(admit);
     if (reason) expect(d.reasons.get(reason[0])).toMatch(reason[1]);
+    if (passed) expect(Object.fromEntries(d.passed)).toEqual(passed);
   });
 });
 
@@ -566,6 +626,201 @@ describe('heavy-run CLI', () => {
       expect(r.code).toBe(2);
       expect(r.stderr).toMatch(/tasksMax must be an integer from 64 to 9999999/);
       expect(fs.existsSync(rec)).toBe(false);
+    },
+    scaledTimeout(20_000),
+  );
+});
+
+describe('stallStep', () => {
+  const since = NOW - 60_000;
+  const stall = { at: NOW - 1_000, where: 'user slice' as const, roomMiB: 0, holders: [] };
+  it.each<[string, { stalledSince?: number; stall?: typeof stall }, boolean, number, string]>([
+    ['starts the clock at the first shortfall', {}, true, NOW, 'start'],
+    ['waits until the shortfall has lasted the bound', { stalledSince: since }, true, NOW, 'none'],
+    ['records the stall once it has lasted the bound', { stalledSince: since - 600_000 }, true, NOW, 'record'],
+    ['records an episode only once', { stalledSince: since - 600_000, stall }, true, NOW, 'none'],
+    [
+      'clears the episode, its record included, once the shortfall ends',
+      { stalledSince: since, stall },
+      false,
+      NOW,
+      'clear',
+    ],
+    ['starts a new episode when the shortfall returns', {}, true, NOW + 1, 'start'],
+    ['does nothing for a run that never stalled', {}, false, NOW, 'none'],
+  ])('%s', (_name, t, short, now, expected) => {
+    expect(stallStep(t, short, now, 600_000)).toBe(expected);
+  });
+});
+
+describe('outsideShortfall', () => {
+  // The slice has 5000 MiB after the floor; the head needs 6144 MiB; a backfilled run declared 2048 MiB.
+  const r = reading({ slice: slice(11_400) });
+  const head = ticket('head', 'worker', 2, 6_144);
+  const follower = running(ticket('f', 'worker', 1, 2_048));
+  it.each<[string, number, ReturnType<typeof outsideShortfall>]>([
+    [
+      'finds the memory held outside the line when the run behind the head holds little of its declaration',
+      100,
+      { where: 'user slice', roomMiB: 5_000 },
+    ],
+    ['credits a run with the memory it holds, which could make room for the head', 2_000, null],
+  ])('%s', (_name, held, expected) => {
+    expect(outsideShortfall(head, [follower], r, limits, () => held)).toEqual(expected);
+  });
+});
+
+describe('heldByRun', () => {
+  const me = process.getuid?.() ?? 0;
+  const inSlice = `/user.slice/user-${me}.slice/user@${me}.service/app.slice/heavy-run-p1-a-job-1-1.scope`;
+  const outside = '/system.slice/ci-runner.service/heavy-run-p2-b-job-2-2.scope';
+  const MiB = 2 ** 20;
+  /** A running 2048 MiB worker whose scope, when given, has these memory files. */
+  function worker(cgroup: string | null, mem?: { current: number; inactive: number; slab: number }): Ticket {
+    if (cgroup === null) return running(ticket('w', 'worker', 1, 2_048));
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'heavy-scope-'));
+    roots.push(dir);
+    if (mem) {
+      fs.writeFileSync(path.join(dir, 'memory.current'), `${mem.current}\n`);
+      fs.writeFileSync(
+        path.join(dir, 'memory.stat'),
+        `anon 1\ninactive_file ${mem.inactive}\nslab_reclaimable ${mem.slab}\n`,
+      );
+    }
+    return running(ticket('w', 'worker', 1, 2_048, { scope: { cgroup, dir } }));
+  }
+  it.each<
+    [
+      string,
+      string | null,
+      { current: number; inactive: number; slab: number } | undefined,
+      'host' | 'user slice',
+      number,
+    ]
+  >([
+    ['a run with no recorded scope gives back nothing it can be shown to hold', null, undefined, 'user slice', 0],
+    [
+      'a scope outside the user slice gives nothing back to the slice',
+      outside,
+      { current: 1_500 * MiB, inactive: 400 * MiB, slab: 100 * MiB },
+      'user slice',
+      0,
+    ],
+    [
+      'the same scope gives the host what it holds less reclaimable cache and slab',
+      outside,
+      { current: 1_500 * MiB, inactive: 400 * MiB, slab: 100 * MiB },
+      'host',
+      1_000,
+    ],
+    [
+      'a scope in the slice is credited whole MiB, rounded down',
+      inSlice,
+      { current: 1_000 * MiB + MiB - 1, inactive: 0, slab: 0 },
+      'user slice',
+      1_000,
+    ],
+    ['a scope that cannot be read is credited nothing', inSlice, undefined, 'user slice', 0],
+    [
+      'a scope is never credited more than its declaration',
+      inSlice,
+      { current: 3_000 * MiB, inactive: 0, slab: 0 },
+      'user slice',
+      2_048,
+    ],
+  ])('%s', (_name, cgroup, mem, where, expected) => {
+    expect(heldByRun(worker(cgroup, mem), where)).toBe(expected);
+  });
+
+  it('a backfilled worker outside the slice, or one whose scope is not recorded yet, does not clear a stall', () => {
+    const r = reading({ slice: slice(11_400) });
+    const head = ticket('head', 'worker', 2, 6_144);
+    const followers = [worker(null), worker(outside, { current: 2_000 * MiB, inactive: 0, slab: 0 })];
+    expect(outsideShortfall(head, followers, r, limits, heldByRun)).toEqual({ where: 'user slice', roomMiB: 5_000 });
+  });
+});
+
+describe('heavy-run stalls', () => {
+  /** A process under the fake /proc: its cgroup, resident memory, name, command line and working directory. */
+  function fakeProcess(root: string, pid: number, cgroup: string, rssMiB: number, cmdline: string[]): void {
+    const dir = path.join(root, 'proc', String(pid));
+    fs.mkdirSync(dir, { recursive: true });
+    fs.writeFileSync(path.join(dir, 'cgroup'), `0::${cgroup}\n`);
+    fs.writeFileSync(path.join(dir, 'status'), `Name:\tx\nVmRSS:\t ${rssMiB * 1024} kB\n`);
+    fs.writeFileSync(path.join(dir, 'comm'), `${path.basename(cmdline[0])}\n`);
+    fs.writeFileSync(path.join(dir, 'cmdline'), cmdline.join('\0') + '\0');
+    fs.symlinkSync(path.join(root, `wt-${pid}`), path.join(dir, 'cwd'));
+  }
+
+  it(
+    "admits a later run that fits past a head that cannot, and records the head's stall once, naming what holds the memory",
+    async () => {
+      // A 40 GiB slice holding 36000 MiB leaves 4960 MiB, 864 MiB after the 4 GiB floor: 512 MiB fits, 3 GiB never does.
+      const root = host(20 * 1024, 0, { maxMiB: 40 * 1024, currentMiB: 36_000 });
+      fs.mkdirSync(lineDir(root), { recursive: true });
+      fs.writeFileSync(path.join(lineDir(root), 'limits.json'), '{"stallNoticeMinutes": 0}');
+      fakeProcess(root, 4242, `${APP}/idle-editor.scope`, 3_000, [
+        '/usr/bin/node',
+        '/opt/app/acme-secret.js',
+        '--useNodeIpc',
+      ]);
+      fakeProcess(root, 4343, `${APP}/heavy-run-p1-abc-test-safe-9-1.scope`, 5_000, ['/usr/bin/node', 'vitest.mjs']);
+      fakeProcess(root, 4444, '/system.slice/docker-1.scope', 9_000, ['/usr/bin/python3', '/opt/job.py']);
+      fakeProcess(root, 4545, `${APP}/shell.scope`, 100, ['/usr/bin/python3', '-W', 'ignore', '-c', 'secret-token']);
+      const rec = path.join(root, 'rec');
+      const head = lineRun(root, [
+        'run',
+        '--cpu',
+        '1',
+        '--mem',
+        '3G',
+        '--label',
+        'head',
+        '--',
+        path.join(root, 'payload.sh'),
+        rec,
+        '0',
+      ]);
+      await waitFor(() => tickets(root).length === 1);
+      const small = await lineRun(root, [
+        'run',
+        '--cpu',
+        '1',
+        '--mem',
+        '512M',
+        '--label',
+        'small',
+        '--',
+        path.join(root, 'payload.sh'),
+        rec,
+        '0',
+      ]).done;
+      expect(small.code, small.stderr).toBe(0);
+      expect(readTicket(root)?.passedBy).toBe(1);
+      await waitFor(() => readTicket(root)?.stall !== undefined);
+      await status(root);
+      await status(root);
+      const events = journalEvents(root);
+      expect(events.filter((e) => e === 'stalled')).toHaveLength(1);
+      const out = await lineRun(root, ['stalls']).done;
+      expect(out.code, out.stderr).toBe(0);
+      const lines = out.stdout.trim().split('\n');
+      expect(lines).toHaveLength(1);
+      expect(lines[0]).toMatch(
+        /^p\d+-[a-z0-9]+-[a-z0-9]+\theavy-run line: head has waited .* for 3072 MiB, with 864 MiB free in the user slice after the floor.*Largest: node \(pid 4242, 3000 MiB, \S+wt-4242\); python3 \(pid 4545, 100 MiB/,
+      );
+      expect(lines[0]).not.toMatch(/4343|4444|secret-token|ignore/);
+      for (const text of [
+        lines[0],
+        await status(root),
+        fs.readFileSync(path.join(lineDir(root), 'journal.log'), 'utf8'),
+      ]) {
+        expect(text).toMatch(/pid 4242|"pid":4242/);
+        expect(text).not.toMatch(/acme-secret|secret-token/);
+      }
+      expect(spans(rec)).toHaveLength(1);
+      head.child.kill('SIGTERM');
+      await head.done;
     },
     scaledTimeout(20_000),
   );

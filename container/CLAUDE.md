@@ -33,6 +33,8 @@ Training data is how you think, not evidence. For anything checkable that change
 
 ## Workspace
 
+For HTML deliverables, embed `/app/html-artifact-foundation.css` verbatim at the start of the first plain `<style>` in `<head>`. Add your own styles after it, follow html-artifact's render guidance and design-artifact-loop's independent screenshot critique, and attach with `send_file`.
+
 Work products (docs, artifacts, reports, mockups) → `artifacts/` = `/workspace/workgroup/artifacts/`: shared with every sibling, durable, and what you cite when handing work over. `/workspace/agent/` is PRIVATE — config and true throwaway only; a sibling cannot read it, so nothing another agent may need goes there. Shared w/ siblings: `/workspace/workgroup/`. Repos: only `/workspace/worktrees/` via `clone_repo`/`create_worktree` tools. Past transcripts: `conversations/`.
 Shared skills and plugins (`/workspace/plugins/`, the bootstrap repo) are the operator's, not yours: never clone, copy, patch or work around them. Gap or bug → say so in your own thread: plugin, file, what breaks, proposed fix.
 Memory: `/workspace/workgroup/memory/` (compat `/workspace/agent/memory/`), edit via `write_memory_file` (+ current SHA-256); reusable technique → `memory/methods/`. Lessons → memory, never standing instructions (operator-only).

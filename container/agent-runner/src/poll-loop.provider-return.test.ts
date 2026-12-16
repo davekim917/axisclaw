@@ -21,6 +21,7 @@ import { runPollLoop, STALE_SESSION_NOTICE } from './poll-loop.js';
 import { applyPreTaskScripts } from './scheduling/task-script.js';
 import { getContinuation, setContinuation } from './db/session-state.js';
 import { confirmProviderTurn, markProviderTurnUnconfirmed } from './provider-turn-completed.js';
+import { resetGuardCorePathsForTest, setGuardCorePathsForTest } from './guard-core-paths.js';
 
 const RETURN_WAKE = {
   text: '[system] This session ran on claude while codex was unavailable.',
@@ -30,6 +31,8 @@ const RETURN_WAKE = {
 };
 
 beforeEach(() => {
+  // Pre-task scripts here are benign; this stub allows them without the bootstrap checkout.
+  setGuardCorePathsForTest({ destructive: new URL('./codex-hooks/__test-fixtures__/guard-core-stub.ts', import.meta.url).pathname });
   initTestSessionDb();
   markProviderTurnUnconfirmed();
   _setConfigForTest({ provider: 'codex', providerFallback: { provider: 'claude' } });
@@ -46,6 +49,7 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+  resetGuardCorePathsForTest();
   _resetConfig();
   closeSessionDb();
 });

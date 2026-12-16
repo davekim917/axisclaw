@@ -12,6 +12,9 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 const mockExecFileSync = vi.fn();
 vi.mock('child_process', () => ({
   execFileSync: (...args: unknown[]) => mockExecFileSync(...args),
+  execFile: () => {
+    throw new Error('execFile is not stubbed in this test');
+  },
 }));
 
 // A complete stub, not a spread: log.ts installs process-wide handlers at

@@ -188,6 +188,7 @@ describe('maintenance authority', () => {
     }
     expect(allowedWikiOutbound('system', 'wiki_admission')).toBe(true);
     expect(allowedWikiOutbound('system', 'turn_end')).toBe(true);
+    expect(allowedWikiOutbound('system', 'codex_login_refused')).toBe(true);
     expect(allowedWikiOutbound('task_log', null)).toBe(true);
   });
   it.each([

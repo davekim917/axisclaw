@@ -63,6 +63,23 @@ function containerView(pluginsRoot: string, repo: string): ContainerView {
   return JSON.parse(out.trim().split('\n').pop() ?? '{}') as ContainerView;
 }
 
+/** What a container registers with Codex for `repo`, from the agent-runner's own planner, so the host cannot diverge. */
+export function codexRegistrations(pluginsRoot: string, repo: string): { entry: string; marketplace: string }[] {
+  const out = execFileSync(
+    'bun',
+    [
+      '-e',
+      "import { planCodexPluginRegistration } from './src/codex-companion-setup.ts';" +
+        'const { ROOT, REPO } = process.env;' +
+        'console.log(JSON.stringify(planCodexPluginRegistration(ROOT)' +
+        ".filter((p) => p.repoName === REPO && p.action === 'register' && p.entryName && p.marketplaceName)" +
+        '.map((p) => ({ entry: p.entryName, marketplace: p.marketplaceName }))));',
+    ],
+    { cwd: AGENT_RUNNER_DIR, encoding: 'utf-8', env: { ...process.env, ROOT: pluginsRoot, REPO: repo } },
+  );
+  return JSON.parse(out.trim().split('\n').pop() ?? '[]') as { entry: string; marketplace: string }[];
+}
+
 const eventsOf = (plugins: { events: string[] }[]): string[] => [...new Set(plugins.flatMap((p) => p.events))];
 
 function readJson(file: string): unknown {
@@ -158,7 +175,12 @@ export function ensureCodexPluginHooks(dir: string, dryRun: boolean): CodexHookD
   };
 
   if (dryRun) {
-    if (own) return { events: eventsOf(before), generated: true, reason: 'dry run: current generation; a real run re-decides it' };
+    if (own)
+      return {
+        events: eventsOf(before),
+        generated: true,
+        reason: 'dry run: current generation; a real run re-decides it',
+      };
     if (eventsOf(before).length) return { events: eventsOf(before), generated: false, reason: null };
     if (Object.keys(generated).length === 0) return { events: [], generated: false, reason: noMatch };
     const blocked = untouchable();
@@ -181,7 +203,10 @@ export function ensureCodexPluginHooks(dir: string, dryRun: boolean): CodexHookD
     const blocked = untouchable();
     if (blocked) return { events: [], generated: false, reason: blocked };
     fs.writeFileSync(generatedPath, JSON.stringify({ hooks: generated }, null, 2) + '\n');
-    fs.writeFileSync(manifestPath, JSON.stringify({ ...withoutHooks, hooks: `./${GENERATED_CODEX_HOOKS}` }, null, 2) + '\n');
+    fs.writeFileSync(
+      manifestPath,
+      JSON.stringify({ ...withoutHooks, hooks: `./${GENERATED_CODEX_HOOKS}` }, null, 2) + '\n',
+    );
     const after = eventsOf(trusted());
     if (after.length) return { events: after, generated: true, reason: null };
     retire();

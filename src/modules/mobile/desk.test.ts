@@ -7,6 +7,7 @@ import vm from 'vm';
 
 import Database from 'better-sqlite3';
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
+import { allowSubprocess } from '../../test-hermeticity.js';
 
 const H = vi.hoisted(() => {
   process.env.PREVIEW_ORIGIN_SUFFIX = 'desk.example';
@@ -137,7 +138,12 @@ vi.mock('../mailbox/index.js', async (orig) => {
 const { registerSlackBot, unregisterSlackBot } = await import('../../channels/slack-mentions.js');
 const { createAgentGroup, createMessagingGroup, getDb, initMigratedTestDb } = await import('../../db/index.js');
 const { createMessagingGroupAgent } = await import('../../db/messaging-groups.js');
-const { createSession } = await import('../../db/sessions.js');
+const { createSession, getSessionsActiveSince } = await import('../../db/sessions.js');
+const { _sweepOnceForTesting } = await import('../../host-sweep.js');
+await import('../sweep-session-core/index.js');
+const { inboundDbPath } = await import('../../mailbox/sqlite/paths.js');
+const { initSessionFolder } = await import('../../session-manager.js');
+const { openInboundDb } = await import('../mailbox/openers.js');
 const { linkUserIdentities, unlinkUserIdentity } = await import('../../db/user-identity-links.js');
 const { createUser } = await import('../permissions/db/users.js');
 const { addMember } = await import('../permissions/db/agent-group-members.js');
@@ -618,10 +624,18 @@ describe('Finish-Line Desk HTTP API & /desk page', () => {
   });
 
   it('extracts PRs, serves allowlisted secret-scrubbed artifacts, and blocks traversal/symlinks/sensitive files', async () => {
+    allowSubprocess(['python3']);
     const fresh = new Date().toISOString();
     const groupDir = path.join(H.groupsDir, 'northstar-quill');
     const reportsDir = path.join(groupDir, 'reports');
     fs.mkdirSync(reportsDir, { recursive: true });
+    fs.writeFileSync(path.join(H.dataDir, 'html-artifact-designs.json'), '{}');
+    fs.writeFileSync(path.join(reportsDir, 'generic.html'), '<title>Plain report</title><p>Ready.</p>');
+    const css = fs.readFileSync(new URL('../../../assets/html-artifact/system.css', import.meta.url), 'utf8');
+    fs.writeFileSync(
+      path.join(reportsDir, 'approved.html'),
+      `<!doctype html><html lang="en"><head><title>Ready</title><style>${css}</style></head><body><table><tr><td class="chip">Ready</td></tr></table></body></html>`,
+    );
     fs.writeFileSync(
       path.join(reportsDir, 'summary.md'),
       '# Attribution Summary\nVariance: 0.14%\nLeaked key: sk-ant-api03-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\n',
@@ -645,6 +659,7 @@ describe('Finish-Line Desk HTTP API & /desk page', () => {
       last_active: fresh,
       created_at: fresh,
     });
+    initSessionFolder('ag-quiet', 'sess-art');
     // Warm idle container (provider_executing = 0) must not hold finished deliverables in In Flight.
     H.executing.set('sess-art', 0);
     // Private admin DM approval on the same session must not leak onto Mina's card.
@@ -706,6 +721,7 @@ describe('Finish-Line Desk HTTP API & /desk page', () => {
         text: [
           'Opened https://github.com/acme/analytics/pull/418 — fix attribution join.',
           'Saved /workspace/group/reports/summary.md',
+          'Also saved reports/generic.html and reports/approved.html',
           'Ignored: /workspace/group/.env /workspace/group/reports/alias.md /workspace/group/reports/changes.diff /workspace/group/reports/escape.md /workspace/group/../../etc/passwd',
         ].join('\n'),
         sentAt: fresh,
@@ -737,10 +753,10 @@ describe('Finish-Line Desk HTTP API & /desk page', () => {
         })
       ).body,
     );
-    expect(msgs.artifacts).toHaveLength(1);
-    expect(msgs.artifacts[0].name).toBe('summary.md');
+    expect(msgs.artifacts).toHaveLength(3);
+    const artifact = (name: string) => msgs.artifacts.find((item: { name: string }) => item.name === name)?.id;
 
-    const artRes = await req('GET', `/v1/desk/threads/${thread.threadKey}/artifacts/${msgs.artifacts[0].id}`, {
+    const artRes = await req('GET', `/v1/desk/threads/${thread.threadKey}/artifacts/${artifact('summary.md')}`, {
       headers: { authorization: `Bearer ${mina.key}` },
     });
     expect(artRes.status).toBe(200);
@@ -749,8 +765,56 @@ describe('Finish-Line Desk HTTP API & /desk page', () => {
     expect(artRes.body).toContain('Variance: 0.14%');
     expect(artRes.body).not.toContain('sk-ant-api03');
 
+    const inbound = openInboundDb(inboundDbPath('ag-quiet', 'sess-art'));
+    try {
+      inbound.exec(`
+        CREATE TRIGGER fail_artifact_notice BEFORE INSERT ON messages_in
+        WHEN NEW.content LIKE '%Inline the approved%'
+        BEGIN SELECT RAISE(ABORT, 'notice write failed'); END
+      `);
+      const openGeneric = () =>
+        req('GET', `/v1/desk/threads/${thread.threadKey}/artifacts/${artifact('generic.html')}`, {
+          headers: { authorization: `Bearer ${mina.key}` },
+        });
+      const oldActivity = new Date(Date.now() - 8 * 24 * 60 * 60 * 1000).toISOString();
+      await getDb().run(
+        "UPDATE sessions SET last_active = ?, container_status = 'stopped' WHERE id = ?",
+        oldActivity,
+        'sess-art',
+      );
+      expect(await getSessionsActiveSince(new Date(Date.now() - 7 * 24 * 60 * 60 * 1000).toISOString())).toEqual(
+        expect.not.arrayContaining([expect.objectContaining({ id: 'sess-art' })]),
+      );
+      const generic = await openGeneric();
+      expect(generic.status).toBe(422);
+      expect(JSON.parse(generic.body).error).toContain('Inline the approved');
+      expect(inbound.prepare('SELECT status, error FROM delivered WHERE refusal_notice_seq IS NOT NULL').all()).toEqual(
+        [{ status: 'failed', error: expect.stringContaining('Inline the approved') }],
+      );
+
+      inbound.exec('DROP TRIGGER fail_artifact_notice');
+      await _sweepOnceForTesting();
+      expect(inbound.prepare("SELECT content FROM messages_in WHERE kind = 'chat'").all()).toEqual([
+        { content: expect.stringContaining('/app/html-artifact-foundation.css') },
+      ]);
+      expect(
+        inbound.prepare('SELECT message_out_id FROM delivered WHERE refusal_notice_seq IS NOT NULL').all(),
+      ).toEqual([]);
+      expect((await openGeneric()).status).toBe(422);
+      expect(inbound.prepare("SELECT count(*) AS count FROM messages_in WHERE kind = 'chat'").get()).toEqual({
+        count: 1,
+      });
+    } finally {
+      inbound.close();
+    }
+    const approved = await req('GET', `/v1/desk/threads/${thread.threadKey}/artifacts/${artifact('approved.html')}`, {
+      headers: { authorization: `Bearer ${mina.key}` },
+    });
+    expect(approved.status).toBe(200);
+    expect(approved.body).toContain('html-artifact design system v1');
+
     // Cross-workspace user gets 404 on the same artifact.
-    const crossArt = await req('GET', `/v1/desk/threads/${thread.threadKey}/artifacts/${msgs.artifacts[0].id}`, {
+    const crossArt = await req('GET', `/v1/desk/threads/${thread.threadKey}/artifacts/${artifact('summary.md')}`, {
       headers: { authorization: `Bearer ${pat.key}` },
     });
     expect(crossArt.status).toBe(404);

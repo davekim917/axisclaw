@@ -2,7 +2,7 @@ import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 
-import { copyPluginDir, walkPluginDir } from '../templates/plugin-dir.js';
+import { copyPluginDir, walkPluginDir } from './plugin-dir.js';
 
 export class PackageApprovalError extends Error {}
 

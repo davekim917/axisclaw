@@ -156,12 +156,17 @@ async function seedSession(): Promise<Session> {
 }
 
 /** The message's own id doubles as its text, so the adapter can refuse by id. */
-function insertOutbound(sessionId: string, msgId: string): void {
+function insertOutbound(
+  sessionId: string,
+  msgId: string,
+  kind = 'chat',
+  content: Record<string, unknown> = { text: msgId },
+): void {
   const db = new Database(outboundDbPath('ag-1', sessionId));
   db.prepare(
     `INSERT INTO messages_out (id, timestamp, kind, platform_id, channel_type, content)
-     VALUES (?, ?, 'chat', 'telegram:123', 'telegram', ?)`,
-  ).run(msgId, now(), JSON.stringify({ text: msgId }));
+     VALUES (?, ?, ?, 'telegram:123', 'telegram', ?)`,
+  ).run(msgId, now(), kind, JSON.stringify(content));
   db.close();
 }
 
@@ -302,6 +307,28 @@ describe('delivery_attempts is the retry authority', () => {
 
     expect(attemptRow('out-flaky')).toBeUndefined();
     expect(deliveredRow(session.id, 'out-flaky')?.status).toBe('delivered');
+  });
+
+  it('retries an advisory system action without holding back the answer behind it', async () => {
+    const { delivery } = await bootHost();
+    const { unguarded } = await import('./guard/index.js');
+    const session = await seedSession();
+    const handler = vi.fn<import('./delivery.js').DeliveryActionHandler>();
+    handler.mockRejectedValueOnce(new delivery.NonBlockingDeliveryRetry('owner notification unavailable'));
+    handler.mockResolvedValue(undefined);
+    delivery.registerDeliveryAction('test_advisory', handler, unguarded('test advisory retry'));
+    insertOutbound(session.id, 'out-alert', 'system', { action: 'test_advisory' });
+    insertOutbound(session.id, 'out-answer');
+
+    expect(await delivery.deliverSessionMessages(session)).toBe('error');
+    expect(attemptRow('out-alert')?.attempts).toBe(1);
+    expect(deliveredRow(session.id, 'out-answer')?.status).toBe('delivered');
+
+    expect(await delivery.deliverSessionMessages(session)).toBe('clean');
+    expect(deliveredRow(session.id, 'out-alert')?.status).toBe('delivered');
+    expect(attemptRow('out-alert')).toBeUndefined();
+    expect(attempted).toEqual(['out-answer']);
+    expect(handler).toHaveBeenCalledTimes(2);
   });
 
   it('a failed record skips the give-up decision for that tick', async () => {

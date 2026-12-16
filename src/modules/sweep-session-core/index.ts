@@ -12,6 +12,7 @@ import {
   registerSweepKillFollowUp,
 } from '../../host-sweep.js';
 import { containerOwnsOutbound } from '../../container-runner.js';
+import { flushDeliveryRefusalNotices } from '../../delivery.js';
 import { log } from '../../log.js';
 import { deferMessageForFreshContextRetry } from '../../session-manager.js';
 import type { Session } from '../../types.js';
@@ -90,8 +91,8 @@ function registerSessionCoreSweepDuties(): void {
     name: id.S2,
     phase: 'session:plan',
     order: 10,
-    run: (ctx) => {
-      const { session, mailbox } = asSessionContext(ctx);
+    run: async (ctx) => {
+      const { session, mailbox, plan } = asSessionContext(ctx);
       const answered = mailbox!.syncProcessingAcks();
       // Not a successful run: whatever the interrupted turn had left to do is
       // NOT resumed.
@@ -99,6 +100,15 @@ function registerSessionCoreSweepDuties(): void {
         log.warn('Closed answered-but-unfinished rows the runner will not resume (no ack left)', {
           sessionId: session.id,
           messageIds: answered,
+        });
+      }
+      try {
+        await flushDeliveryRefusalNotices(mailbox!, session);
+      } catch (err) {
+        plan.retryNextTick = true;
+        log.warn('Could not queue an HTML delivery refusal notice. The next sweep will retry.', {
+          sessionId: session.id,
+          err,
         });
       }
     },

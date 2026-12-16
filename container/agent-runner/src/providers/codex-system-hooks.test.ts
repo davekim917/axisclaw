@@ -40,6 +40,12 @@ describe('the shipped Codex guard chain', () => {
     );
   });
 
+  it.each(['apps', 'remote_plugin'])('pins the ChatGPT-account route %s off in the requirements layer', (feature: string) => {
+    expect(fs.readFileSync(path.join(CODEX_SYSTEM, 'requirements.toml'), 'utf8')).toMatch(
+      new RegExp(`^\\[features\\]\\n(?:[a-z_]+ = (?:true|false)\\n)*${feature} = false$`, 'm'),
+    );
+  });
+
   it('reads as no chain when the file is absent or malformed', () => {
     const root = fs.mkdtempSync(path.join(os.tmpdir(), 'codex-system-hooks-'));
     try {

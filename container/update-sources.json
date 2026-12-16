@@ -15,6 +15,7 @@
     ] },
     { "id": "codex", "name": "Codex CLI", "arg": "CODEX_VERSION", "source": { "kind": "npm", "package": "@openai/codex" }, "fastLane": "patch", "mirrors": [{ "file": "versions.json", "jsonPath": ["codex-cli"], "format": "{version}" }] },
     { "id": "opencode", "name": "OpenCode", "arg": "OPENCODE_VERSION", "source": { "kind": "npm", "package": "opencode-ai" } },
+    { "id": "opencode2", "name": "OpenCode 2", "arg": "OPENCODE2_VERSION", "source": { "kind": "npm", "package": "@opencode/cli" }, "mirrors": [{ "file": "versions.json", "jsonPath": ["opencode2-cli"], "format": "{version}" }] },
     { "id": "wix-cli", "name": "Wix CLI", "arg": "WIX_CLI_VERSION", "source": { "kind": "npm", "package": "@wix/cli" } },
     { "id": "cf", "name": "Cloudflare CLI", "arg": "CF_CLI_VERSION", "source": { "kind": "npm", "package": "cf", "allowPrerelease": true } },
     { "id": "dbt-mcp", "name": "dbt MCP", "arg": "DBT_MCP_VERSION", "source": { "kind": "pypi", "package": "dbt-mcp" } },
@@ -48,16 +49,8 @@
       { "arg": "AGY_SHA256_arm64", "url": "https://api.github.com/repos/google-antigravity/antigravity-cli/releases/tags/{version}", "githubReleaseAsset": "agy_cli_linux_arm64.tar.gz" }
     ] }
   ],
-  "successors": [
-    { "id": "docker:opencode", "package": "@opencode/cli", "note": "`opencode-ai` carries only OpenCode 1.x; 2.x replaces the plugin API, the server API and its clients, so moving to it is a provider migration." },
-    { "id": "bun:@opencode-ai/sdk", "package": "@opencode/client", "note": "The OpenCode 2.x server API client; it moves together with the `@opencode/cli` binary, never alone." }
-  ],
   "codex": {
     "repo": "openai/codex-plugin-cc",
     "sourcesFile": "/workspace/plugins/bootstrap/plugins/workflow/skills/shared/references/CODEX-SOURCES.md"
-  },
-  "plugins": [
-    { "id": "knowledge-work-data", "name": "data (anthropics/knowledge-work-plugins)", "dir": "knowledge-work-plugins/data", "repo": "anthropics/knowledge-work-plugins", "manifestPath": "data/.claude-plugin/plugin.json" },
-    { "id": "role-specific-data-analytics", "name": "data-analytics (openai/role-specific-plugins)", "dir": "role-specific-plugins/plugins/data-analytics", "repo": "openai/role-specific-plugins", "manifestPath": "plugins/data-analytics/.codex-plugin/plugin.json", "manifestDir": ".codex-plugin" }
-  ]
+  }
 }

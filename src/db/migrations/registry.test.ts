@@ -161,6 +161,9 @@ describe('central migration registry', () => {
       'user-identity-links',
       'turn-usage-context',
       'continuation-launch',
+      'codex-login-bindings',
+      'usage-credit',
+      'opencode2-supplemental-usage',
     ]);
     const liveSchema = schemaObjects(live);
     // Canary: two empty snapshots compare equal, so assert the query actually

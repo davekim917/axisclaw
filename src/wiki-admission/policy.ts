@@ -186,5 +186,8 @@ export function assertWikiActorConfig(config: ContainerConfig, enrollment: Enrol
 }
 
 export function allowedWikiOutbound(kind: string, action: unknown): boolean {
-  return kind === 'task_log' || (kind === 'system' && ['wiki_admission', 'turn_end'].includes(String(action)));
+  return (
+    kind === 'task_log' ||
+    (kind === 'system' && ['wiki_admission', 'turn_end', 'codex_login_refused'].includes(String(action)))
+  );
 }

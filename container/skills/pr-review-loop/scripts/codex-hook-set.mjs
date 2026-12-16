@@ -14,6 +14,7 @@ import { spawn } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import readline from 'node:readline';
+import { assertHostCodexCredential } from './codex-home-guard.mjs';
 
 const marketplace = 'davekim917-bootstrap';
 const discovering = process.argv[2] === '--discover';
@@ -29,6 +30,7 @@ if (!from || (sync && !to)) {
 }
 
 function appServer(home, requests) {
+  assertHostCodexCredential(home);
   return new Promise((resolve, reject) => {
     const server = spawn(process.env.CODEX_REAL_BIN || 'codex', ['app-server', '--listen', 'stdio://', ...flags], {
       env: { ...process.env, CODEX_HOME: home },

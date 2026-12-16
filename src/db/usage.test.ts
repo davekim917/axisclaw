@@ -17,6 +17,7 @@ import {
   untrustedTurnUsageSql,
 } from './usage-trust.js';
 import { migration108 } from './migrations/108-turn-usage-context.js';
+import { migration111 } from './migrations/111-usage-credit.js';
 import { listTurnUsageSince } from '../modules/mailbox/ops/reads.js';
 
 /**
@@ -141,6 +142,218 @@ describe('rollupSessionUsage', () => {
     expect(day2.cost_applicable).toBe(false);
   });
 
+  it('keeps older unkeyed OpenCode 2 rows readable above the watermark', async () => {
+    const out = makeOutboundDbWithTurnMeta();
+    insertTurn(out, { provider: 'opencode2' });
+    insertTurn(out, { provider: 'opencode2' });
+    out.exec("UPDATE turn_usage SET turn_id='old'");
+    expect(await rollup(out)).toBe(2);
+    expect(await rollup(out)).toBe(0);
+    expect(await getUsageWatermark(SESSION_DIR)).toBe(2);
+    out.close();
+  });
+
+  it('folds distinct OpenCode 2 charges once across retries, models and UTC days', async () => {
+    const out = makeOutboundDbWithTurnMeta();
+    out.exec('ALTER TABLE turn_usage ADD COLUMN usage_key TEXT; ALTER TABLE turn_usage ADD COLUMN turn_credit INTEGER');
+    const append = out.prepare(`INSERT INTO turn_usage
+      (ts,provider,turn_id,model,usage_key,turn_credit,input_tokens,cost_usd) VALUES (?,'opencode2',?,?,?,?,?,?)`);
+    const early = '2026-10-10T23:59:59.000Z';
+    const late = '2026-10-11T00:00:01.000Z';
+    append.run(early, 'owner', 'first', 'charge:start', 1, 10, 0.25);
+    append.run(early, 'owner', 'first', 'result:owner', 0, null, null);
+    expect(await rollup(out)).toBe(2);
+    append.run(early, 'owner', 'first', 'charge:more', 0, 3, 0.125);
+    append.run(late, 'owner', 'second', 'charge:late', 0, 8, 0.5);
+    append.run(late, null, null, 'charge:unassigned', 0, 2, 0.125);
+    append.run(early, 'owner', 'first', 'charge:start', 1, 10, 0.25);
+    append.run(early, 'owner', 'first', 'result:owner', 0, null, null);
+    const pending = listTurnUsageSince(out, 2);
+    const db = getRawDb();
+    db.exec(`CREATE TRIGGER stop_mirror BEFORE INSERT ON turn_usage WHEN NEW.usage_key='charge:late'
+      BEGIN SELECT RAISE(ABORT,'offline'); END`);
+    await expect(rollup(out)).rejects.toThrow('offline');
+    expect(await getUsageWatermark(SESSION_DIR)).toBe(2);
+    db.exec('DROP TRIGGER stop_mirror');
+    expect(await rollup(out)).toBe(3);
+    expect(await rollupSessionUsage(pending, GID, SESSION_DIR)).toBe(0);
+    expect(await getUsageWatermark(SESSION_DIR)).toBe(7);
+    expect(db.prepare('SELECT count(*) AS rows FROM turn_usage').get()).toEqual({ rows: 3 });
+    expect(await listUsageDaily({ agentGroupId: GID })).toMatchObject([
+      { date: '2026-10-11', model: '', turns: 0, input_tokens: 2, cost_usd: 0.125 },
+      { date: '2026-10-11', model: 'second', turns: 0, input_tokens: 8, cost_usd: 0.5 },
+      { date: '2026-10-10', model: 'first', turns: 1, input_tokens: 13, cost_usd: 0.375 },
+    ]);
+    expect((await summarizeTurnUsage()).at(-1)).toMatchObject({ turns: 1, input_tokens: 23, cost_usd: 1 });
+    expect((await summarizeTurnUsage({ sinceDate: '2026-10-11' })).at(-1)).toMatchObject({
+      turns: 0,
+      trusted_turns: 0,
+      input_tokens: 10,
+      cost_usd: 0.625,
+    });
+    out.close();
+  });
+
+  it.each([false, true])(
+    'keeps same-day same-model child spend out of parent effort (child first=%s)',
+    async (childFirst) => {
+      const out = makeOutboundDbWithEffort();
+      out.exec(`ALTER TABLE turn_usage ADD COLUMN usage_key TEXT;
+      ALTER TABLE turn_usage ADD COLUMN turn_credit INTEGER;
+      ALTER TABLE turn_usage ADD COLUMN supplemental INTEGER DEFAULT 0`);
+      const append = out.prepare(`INSERT INTO turn_usage
+      (ts,provider,turn_id,model,usage_key,turn_credit,supplemental,input_tokens,cost_usd,effort,effort_requested)
+      VALUES ('2026-10-10T12:00:00.000Z','opencode2','sample','blue',?,?,?,?,?,?,?)`);
+      const root = () => append.run('charge:root', 1, 0, 10, 0.25, 'high', 'medium');
+      const child = () => append.run('charge:child', 0, 1, 7, 0.125, null, null);
+      if (childFirst) child();
+      else root();
+      expect(await rollup(out)).toBe(1);
+      if (childFirst) root();
+      else child();
+      append.run('charge:wake', 0, 1, 3, 0.125, null, null);
+      append.run('result:sample', 0, 0, null, null, 'high', 'medium');
+      const db = getRawDb();
+      db.exec(`CREATE TRIGGER reject_wake BEFORE INSERT ON opencode2_usage_keys
+      WHEN NEW.usage_key='charge:wake' BEGIN SELECT RAISE(ABORT,'retry'); END`);
+      await expect(rollup(out)).rejects.toThrow('retry');
+      expect(await getUsageWatermark(SESSION_DIR)).toBe(1);
+      db.exec('DROP TRIGGER reject_wake');
+      expect(await rollup(out)).toBe(3);
+      child();
+      expect(await rollup(out)).toBe(0);
+      expect(await rollupSessionUsage(listTurnUsageSince(out, 0), GID, SESSION_DIR)).toBe(0);
+      expect(
+        db
+          .prepare(
+            `SELECT turn_id,model,turn_credit,input_tokens,cost_usd,effort,effort_requested
+      FROM turn_usage ORDER BY turn_credit DESC`,
+          )
+          .all(),
+      ).toEqual([
+        {
+          turn_id: 'sample',
+          model: 'blue',
+          turn_credit: 1,
+          input_tokens: 10,
+          cost_usd: 0.25,
+          effort: 'high',
+          effort_requested: 'medium',
+        },
+        {
+          turn_id: 'sample',
+          model: 'blue',
+          turn_credit: 0,
+          input_tokens: 10,
+          cost_usd: 0.25,
+          effort: null,
+          effort_requested: null,
+        },
+      ]);
+      expect(await summarizeTurnUsage({ dimensions: ['effort'] })).toEqual(
+        expect.arrayContaining([
+          expect.objectContaining({ effort: 'high', turns: 1, input_tokens: 10, cost_usd: 0.25 }),
+          expect.objectContaining({ effort: '', turns: 0, input_tokens: 10, cost_usd: 0.25 }),
+          expect.objectContaining({ effort: 'TOTAL', turns: 1, input_tokens: 20, cost_usd: 0.5 }),
+        ]),
+      );
+      expect(await listUsageDaily({ agentGroupId: GID })).toMatchObject([
+        { turns: 1, input_tokens: 20, cost_usd: 0.5 },
+      ]);
+      out.close();
+    },
+  );
+
+  it.each([
+    { turn_credit: 1 },
+    { effort: 'high' },
+    { effort_requested: 'low' },
+    { turn_id: null },
+    { usage_key: null },
+    { supplemental: 2 },
+  ])('refuses invalid supplemental evidence %j without moving the watermark', async (invalid) => {
+    const out = makeOutboundDbWithEffort();
+    insertTurn(out, { provider: 'opencode2' });
+    const [row] = listTurnUsageSince(out, 0);
+    out.close();
+    const charge = {
+      ...row,
+      turn_id: 'sample',
+      usage_key: 'charge:child',
+      turn_credit: 0,
+      supplemental: 1,
+      ...invalid,
+    };
+    await expect(rollupSessionUsage([charge], GID, SESSION_DIR)).rejects.toThrow(
+      'Invalid OpenCode 2 supplemental charge',
+    );
+    expect(await getUsageWatermark(SESSION_DIR)).toBe(0);
+    expect(await listUsageDaily({ agentGroupId: GID })).toEqual([]);
+  });
+
+  it('keeps same-model spend after midnight UTC without a second turn credit', async () => {
+    const out = makeOutboundDbWithEffort();
+    out.exec('ALTER TABLE turn_usage ADD COLUMN usage_key TEXT; ALTER TABLE turn_usage ADD COLUMN turn_credit INTEGER');
+    const append = out.prepare(`INSERT INTO turn_usage
+      (ts,provider,turn_id,model,effort,usage_key,turn_credit,cost_usd)
+      VALUES (?,'opencode2','orchid','blue','high',?,?,?)`);
+    append.run('2026-10-10T23:59:59.999Z', 'charge:early', 1, 0.25);
+    expect(await rollup(out)).toBe(1);
+    append.run('2026-10-11T00:00:00.000Z', 'charge:late', 0, 0.5);
+    expect(await rollup(out)).toBe(1);
+    expect(await rollup(out)).toBe(0);
+    expect(await summarizeTurnUsage({ dimensions: ['effort'], sinceDate: '2026-10-11' })).toMatchObject([
+      { effort: 'high', turns: 0, cost_usd: 0.5 },
+      { effort: 'TOTAL', turns: 0, cost_usd: 0.5 },
+    ]);
+    expect(await listUsageDaily({ agentGroupId: GID })).toMatchObject([
+      { date: '2026-10-11', model: 'blue', turns: 0, cost_usd: 0.5 },
+      { date: '2026-10-10', model: 'blue', turns: 1, cost_usd: 0.25 },
+    ]);
+    expect((await summarizeTurnUsage()).at(-1)).toMatchObject({ turns: 1, cost_usd: 0.75 });
+    out.close();
+  });
+
+  it.each([false, true])(
+    'combines same-model calls with result effort across sweeps (result first=%s)',
+    async (first) => {
+      const out = makeOutboundDbWithEffort();
+      out.exec(
+        'ALTER TABLE turn_usage ADD COLUMN usage_key TEXT; ALTER TABLE turn_usage ADD COLUMN turn_credit INTEGER',
+      );
+      const append = out.prepare(`INSERT INTO turn_usage
+      (ts,provider,turn_id,model,usage_key,turn_credit,input_tokens,cost_usd,effort,effort_requested,steps)
+      VALUES ('2026-10-10T01:00:00.000Z','opencode2','orchid','blue',?,?,?,?,?,?,?)`);
+      const result = () => append.run('result:orchid', Number(first), null, null, 'high', 'medium', 2);
+      if (first) result();
+      append.run('charge:a', Number(!first), 10, 0.25, null, null, null);
+      await rollup(out);
+      append.run('charge:b', 0, 12, 0.5, null, null, null);
+      if (!first) result();
+      await rollup(out);
+      append.run('charge:b', 0, 12, 0.5, null, null, null);
+      result();
+      expect(await rollup(out)).toBe(0);
+      expect(getRawDb().prepare('SELECT * FROM turn_usage').all()).toMatchObject([
+        {
+          turn_id: 'orchid',
+          model: 'blue',
+          effort: 'high',
+          effort_requested: 'medium',
+          steps: 2,
+          turn_credit: 1,
+          input_tokens: 22,
+          cost_usd: 0.75,
+        },
+      ]);
+      expect(await summarizeTurnUsage({ dimensions: ['effort'] })).toMatchObject([
+        { effort: 'high', turns: 1, input_tokens: 22, cost_usd: 0.75 },
+        { effort: 'TOTAL', turns: 1, input_tokens: 22, cost_usd: 0.75 },
+      ]);
+      out.close();
+    },
+  );
+
   it('watermark prevents double-counting on a second sweep of the same session', async () => {
     const outDb = makeOutboundDb();
     insertTurn(outDb, { ts: '2026-08-10T01:00:00.000Z' });
@@ -227,6 +440,25 @@ function makeOutboundDbWithEffort(): Database.Database {
   db.exec('ALTER TABLE turn_usage ADD COLUMN effort_requested TEXT');
   return db;
 }
+
+it('preserves legacy row credits on repeated migration', () => {
+  const db = makeOutboundDbWithTurnMeta();
+  db.exec('ALTER TABLE turn_usage ADD COLUMN agent_group_id TEXT; ALTER TABLE turn_usage ADD COLUMN session_id TEXT');
+  insertTurn(db, { provider: 'claude' });
+  insertTurn(db, { provider: 'opencode2' });
+  insertTurn(db, { provider: 'opencode2' });
+  db.exec("UPDATE turn_usage SET session_id='thread', agent_group_id='sample', turn_id='old'");
+  migration111.up(db);
+  migration111.up(db);
+  expect(db.prepare('SELECT count(*) AS n FROM turn_usage WHERE usage_key IS NULL AND turn_credit=1').get()).toEqual({
+    n: 3,
+  });
+  expect(db.prepare('SELECT usage_key, turn_credit FROM turn_usage').get()).toEqual({
+    usage_key: null,
+    turn_credit: 1,
+  });
+  db.close();
+});
 
 it('preserves historical usage and leaves context unknown on upgrade and re-entry', () => {
   const db = makeOutboundDbWithEffort();

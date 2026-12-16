@@ -1424,14 +1424,14 @@ cite() { # <file> <line> <literal substring the cited line must contain>
     || fail "controller-owner-router.md cites $1:$2 for \"$3\", but that line is: ${got:-<absent>}"
 }
 ROUTER="$SCRIPT_DIR/../references/controller-owner-router.md"
-for c in 'smoke-pr-gate.sh:5738' 'smoke-campaign-controller.py:1805-1807' \
+for c in 'smoke-pr-gate.sh:5737' 'smoke-campaign-controller.py:1805-1807' \
          'smoke-run-scaffold.sh:270-272' 'smoke-campaign-controller.py:1794-1804'; do
   grep -Fq "$c" "$ROUTER" || fail "router doc no longer cites $c"
 done
-cite smoke-pr-gate.sh 5738 'OWNER_TOKEN="$(new_owner_token'
-cite smoke-pr-gate.sh 5767 'lease_acquire "$RUN_ID" "$OWNER_TOKEN"'
-cite smoke-pr-gate.sh 5772 'bind_pr_authority "$W_PR" "$RUN_ID" "$OWNER_TOKEN"'
-cite smoke-pr-gate.sh 5820 '.activeLeaseOwner=$owner'
+cite smoke-pr-gate.sh 5737 'OWNER_TOKEN="$(new_owner_token'
+cite smoke-pr-gate.sh 5766 'lease_acquire "$RUN_ID" "$OWNER_TOKEN"'
+cite smoke-pr-gate.sh 5771 'bind_pr_authority "$W_PR" "$RUN_ID" "$OWNER_TOKEN"'
+cite smoke-pr-gate.sh 5819 '.activeLeaseOwner=$owner'
 cite smoke-run-scaffold.sh 271 '[ "$owner" = "$DEFAULT_OWNER" ]'
 cite smoke-run-scaffold.sh 710 'adds NO new authority check of its own'
 cite smoke-campaign-controller.py 1750 'def _owner_wake'

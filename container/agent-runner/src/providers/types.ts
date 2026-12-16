@@ -213,10 +213,7 @@ export interface QueryInput extends PromptOrigin {
   speedTier?: CodexSpeedTier;
 }
 
-export class ProviderRequestRejectedError extends Error {}
-
-/** The opening batch has not reached the provider and can safely be claimed again. */
-export class ProviderAdmissionDeferredError extends ProviderRequestRejectedError {}
+export { ProviderAdmissionDeferredError, ProviderRequestRejectedError } from '../provider-request-errors.js';
 
 export type CodexSpeedTier = 'standard' | 'fast' | 'ultrafast';
 
@@ -435,6 +432,7 @@ export type ProviderEvent =
    * the next one. Reported to the host so new containers start past it.
    */
   | { type: 'codex_account_exhausted'; home: string; resetAt?: string | null; loginId?: string | null }
+  | { type: 'codex_login_refused'; loginId: string }
   /**
    * The Claude OAuth slot named `slot` (its container env name) hit an account-wide limit until `resetAt`.
    * `fingerprint` (sha256 hex of the token) is what the host marks: the slot name can name a different token by

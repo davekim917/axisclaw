@@ -1,5 +1,5 @@
 import { execFile } from 'node:child_process';
-import { access, readFile, writeFile } from 'node:fs/promises';
+import { access, readFile, rm, writeFile } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import path from 'node:path';
 import { parseArgs, promisify } from 'node:util';
@@ -8,7 +8,7 @@ import { readDependencyPathRegistry, untestedLivePaths } from './dependency-path
 
 const execFileAsync = promisify(execFile);
 
-export const CONTAINER_PLUGINS_ROOT = '/workspace/plugins';
+const CONTAINER_PLUGINS_ROOT = '/workspace/plugins';
 
 type UpdateKind =
   | 'host-dependency'
@@ -68,6 +68,8 @@ export const LOCAL_SERVICE_PAIRS: Readonly<Record<string, string>> = {
   '@onecli-sh/sdk':
     'the OneCLI gateway container — 0.5.x calls /api/*, 2.x calls /v1/*. Upgrade the gateway in the same change and verify with a real call (e.g. getGatewaySkill()), not a build.',
 };
+
+const OPENCODE_PAIR = ['docker:opencode2', 'bun:@opencode/client'] as const;
 
 export interface UpstreamPolicy {
   upstreamPin?: string;
@@ -481,7 +483,8 @@ function itemFromResolution(
   return {
     ...base,
     latest: resolution.version,
-    status: compareVersions(base.current, resolution.version) < 0 ? 'outdated' : 'current',
+    status:
+      base.current === 'uninstalled' || compareVersions(base.current, resolution.version) < 0 ? 'outdated' : 'current',
     tag: resolution.tag,
   };
 }
@@ -529,12 +532,18 @@ async function auditDependencies(
   kind: 'host-dependency' | 'bun-dependency' | 'remotion-dependency',
   surface: UpdateSurface,
   fetchJson: JsonFetcher,
+  additions: string[] = [],
 ): Promise<AuditItem[]> {
   const packageJson = JSON.parse(await readFile(path.join(repoRoot, relativePackageJson), 'utf8')) as {
     dependencies?: Record<string, string>;
     devDependencies?: Record<string, string>;
   };
   const dependencies = { ...packageJson.dependencies, ...packageJson.devDependencies };
+  for (const name of additions) {
+    if (!/^(@[a-z0-9][a-z0-9._-]*\/)?[a-z0-9][a-z0-9._-]*$/.test(name) || Object.hasOwn(dependencies, name))
+      throw new Error(`Expected a new npm package name: ${name}`);
+    dependencies[name] = 'uninstalled';
+  }
   const policy = await readUpstreamPolicy(repoRoot, relativePackageJson);
   return Promise.all(
     Object.entries(dependencies).map(async ([name, specifier]) => {
@@ -551,7 +560,8 @@ async function auditDependencies(
         ...(entry?.keptOurs ? { heldByMerge: true } : {}),
         ...(LOCAL_SERVICE_PAIRS[name] ? { pairedWith: LOCAL_SERVICE_PAIRS[name] } : {}),
       };
-      if (!current) return { ...base, latest: null, status: 'blocked', detail: `unsupported specifier: ${specifier}` };
+      if (!current && !additions.includes(name))
+        return { ...base, latest: null, status: 'blocked', detail: `unsupported specifier: ${specifier}` };
       const result = await audited(name, () => resolveSource({ kind: 'npm', package: name }, fetchJson));
       return result instanceof Error
         ? { ...base, latest: null, status: 'unknown', detail: result.message }
@@ -744,10 +754,19 @@ async function applySuccessors(
 export async function auditRepository(
   repoRoot: string,
   fetchJson: JsonFetcher = defaultFetchJson,
+  enroll: string[] = [],
 ): Promise<AuditItem[]> {
+  if (enroll.some((id) => !/^(bun|docker):.+/.test(id))) throw new Error('Expected bun: or docker: enrollment');
   const [host, bun, remotion, sourceText, dockerfile] = await Promise.all([
     auditDependencies(repoRoot, 'package.json', 'host-dependency', 'host', fetchJson),
-    auditDependencies(repoRoot, 'container/agent-runner/package.json', 'bun-dependency', 'container', fetchJson),
+    auditDependencies(
+      repoRoot,
+      'container/agent-runner/package.json',
+      'bun-dependency',
+      'container',
+      fetchJson,
+      enroll.filter((id) => id.startsWith('bun:')).map((id) => id.slice(4)),
+    ),
     // Remotion runtime at /opt/remotion: an unaudited manifest rots silently.
     auditDependencies(repoRoot, 'container/remotion/package.json', 'remotion-dependency', 'container', fetchJson),
     readFile(path.join(repoRoot, 'container/update-sources.json'), 'utf8'),
@@ -755,6 +774,10 @@ export async function auditRepository(
   ]);
   const manifest = JSON.parse(sourceText) as UpdateSourcesManifest;
   if (manifest.schemaVersion !== 1) throw new Error('unsupported container/update-sources.json schema');
+  for (const id of enroll) {
+    if (id.startsWith('docker:') && !manifest.dockerfile.some((tool) => id === 'docker:' + tool.id))
+      throw new Error(`Unknown Docker enrollment: ${id}`);
+  }
   const succeeded = new Set((manifest.successors ?? []).map((entry) => entry.id));
   for (const entry of manifest.dockerfile) {
     if (entry.fastLane !== undefined && entry.fastLane !== 'patch') {
@@ -782,7 +805,18 @@ export async function auditRepository(
 
   const docker = await Promise.all(
     manifest.dockerfile.map(async (entry): Promise<AuditItem> => {
-      const current = readArg(dockerfile, entry.arg);
+      const adding = enroll.includes(`docker:${entry.id}`);
+      if (
+        adding &&
+        (entry.source.kind !== 'npm' ||
+          entry.source.allowPrerelease ||
+          entry.hold ||
+          entry.fastLane ||
+          !dockerfile.split('\n').includes(`ARG ${entry.arg}`) ||
+          readArg(dockerfile, entry.arg))
+      )
+        throw new Error(`Expected a new stable npm pin with bare ARG ${entry.arg}`);
+      const current = adding ? 'uninstalled' : readArg(dockerfile, entry.arg);
       const base: Omit<AuditItem, 'latest' | 'status' | 'detail' | 'tag'> = {
         id: `docker:${entry.id}`,
         name: entry.name,
@@ -822,6 +856,14 @@ export async function auditRepository(
         ? untestedLivePaths(registry, item.kind === 'dockerfile-pin' ? item.id : item.name)
         : [];
       const annotated = untested.length > 0 ? { ...item, untestedLivePaths: untested } : item;
+      const member = OPENCODE_PAIR.findIndex((id) => id === item.id);
+      if (member !== -1) {
+        const peer = OPENCODE_PAIR[1 - member];
+        return {
+          ...annotated,
+          pairedWith: `${peer} at the same version. Refresh both CLI digests in the opencode2 artifacts.ts fixture`,
+        };
+      }
       if (!fastLaneIds.has(item.id)) return annotated;
       if (annotated.status === 'outdated') return { ...annotated, fastLane: classifyFastLane(annotated) };
       if (annotated.status === 'unknown' || annotated.status === 'blocked') {
@@ -989,6 +1031,15 @@ async function updatePackageJson(packagePath: string, selected: AuditItem[]): Pr
   };
   for (const item of selected) {
     if (!item.latest) throw new Error(`update item has no resolved version: ${item.id}`);
+    if (item.current === 'uninstalled' && item.kind === 'bun-dependency') {
+      if (
+        Object.hasOwn(packageJson.dependencies ?? {}, item.name) ||
+        Object.hasOwn(packageJson.devDependencies ?? {}, item.name)
+      )
+        throw new Error(`Already installed: ${item.name}`);
+      (packageJson.dependencies ??= {})[item.name] = item.latest;
+      continue;
+    }
     const section = Object.hasOwn(packageJson.dependencies ?? {}, item.name)
       ? packageJson.dependencies
       : packageJson.devDependencies;
@@ -1036,6 +1087,7 @@ export interface CliArgs {
   repo?: string;
   format?: string;
   items?: string;
+  enroll?: string;
   lane?: 'fast';
 }
 
@@ -1052,6 +1104,7 @@ export function parseCliArgs(argv: string[]): CliArgs {
       repo: { type: 'string' },
       format: { type: 'string' },
       items: { type: 'string' },
+      enroll: { type: 'string' },
       lane: { type: 'string', multiple: true },
     },
   });
@@ -1065,6 +1118,7 @@ export function parseCliArgs(argv: string[]): CliArgs {
     repo: values.repo,
     format: values.format,
     items: values.items,
+    enroll: values.enroll,
     lane: lanes.length === 1 ? 'fast' : undefined,
   };
 }
@@ -1111,6 +1165,9 @@ export async function applySelectedUpdates(options: {
       );
     }
     const expected = options.expectedVersions?.[id];
+    if (item.current === 'uninstalled' && (!expected || !PLAIN_VERSION.test(item.latest))) {
+      throw new Error(`${id}: enrollment needs an explicit stable audited target`);
+    }
     if (options.lane === 'fast' && expected === undefined) {
       throw new Error(`${id}: the fast lane needs the audited target version, as ${id}@${item.latest}`);
     }
@@ -1119,6 +1176,10 @@ export async function applySelectedUpdates(options: {
     }
     return item;
   });
+  const [cli, client] = OPENCODE_PAIR.map((id) => selected.find((item) => item.id === id));
+  if (cli?.latest !== client?.latest) {
+    throw new Error(`Select ${OPENCODE_PAIR.join(' and ')} together at the same version`);
+  }
   const run = options.run ?? defaultRun;
   const fetchText = options.fetchText ?? defaultFetchText;
   if (selected.some((item) => item.kind === 'codex-sync')) {
@@ -1127,23 +1188,59 @@ export async function applySelectedUpdates(options: {
   if (selected.some((item) => item.kind === 'plugin-version')) {
     throw new Error('Plugin updates are applied with `git pull` in the plugin clone under ~/plugins');
   }
+  const originals = new Map<string, Buffer | undefined>();
+  async function remember(file: string) {
+    if (originals.has(file)) return;
+    try {
+      originals.set(file, await readFile(file));
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+      originals.set(file, undefined);
+    }
+  }
+  try {
+    await writeUpdates(repoRoot, selected, run, fetchText, remember);
+  } catch (error) {
+    const restored = await Promise.allSettled(
+      [...originals].map(([file, bytes]) => (bytes === undefined ? rm(file, { force: true }) : writeFile(file, bytes))),
+    );
+    const failures = restored.flatMap((result) => (result.status === 'rejected' ? [result.reason] : []));
+    if (failures.length)
+      throw new AggregateError(failures, 'Update failed and rollback was incomplete', { cause: error });
+    throw error;
+  }
+}
+
+async function writeUpdates(
+  repoRoot: string,
+  selected: AuditItem[],
+  run: CommandRunner,
+  fetchText: TextFetcher,
+  remember: (file: string) => Promise<void>,
+) {
+  async function updateManifest(root: string, items: AuditItem[], lock: string) {
+    const manifest = path.join(root, 'package.json');
+    await remember(manifest);
+    await remember(path.join(root, lock));
+    await updatePackageJson(manifest, items);
+  }
   const host = selected.filter((item) => item.kind === 'host-dependency');
   const bun = selected.filter((item) => item.kind === 'bun-dependency');
   const remotion = selected.filter((item) => item.kind === 'remotion-dependency');
   const docker = selected.filter((item) => item.kind === 'dockerfile-pin');
 
   if (host.length > 0) {
-    await updatePackageJson(path.join(repoRoot, 'package.json'), host);
+    await updateManifest(repoRoot, host, 'pnpm-lock.yaml');
     await run(['pnpm', 'install', '--lockfile-only'], repoRoot);
   }
   if (bun.length > 0) {
     const runnerRoot = path.join(repoRoot, 'container/agent-runner');
-    await updatePackageJson(path.join(runnerRoot, 'package.json'), bun);
+    await updateManifest(runnerRoot, bun, 'bun.lock');
     await run(['bun', 'install', '--lockfile-only'], runnerRoot);
   }
   if (remotion.length > 0) {
     const remotionRoot = path.join(repoRoot, 'container/remotion');
-    await updatePackageJson(path.join(remotionRoot, 'package.json'), remotion);
+    await updateManifest(remotionRoot, remotion, 'pnpm-lock.yaml');
     // --ignore-workspace is required: otherwise pnpm won't write the nested lockfile and the frozen install fails.
     await run(['pnpm', 'install', '--lockfile-only', '--ignore-workspace'], remotionRoot);
   }
@@ -1162,6 +1259,13 @@ export async function applySelectedUpdates(options: {
     for (const item of docker) {
       const entry = byId.get(item.id);
       if (!entry) throw new Error(`Docker update source not found: ${item.id}`);
+      if (item.current === 'uninstalled') {
+        const lines = dockerfile.split('\n');
+        const index = lines.indexOf(`ARG ${entry.arg}`);
+        if (index < 0 || readArg(dockerfile, entry.arg)) throw new Error(`Expected bare ARG ${entry.arg}`);
+        lines[index] += `=${item.latest}`;
+        dockerfile = lines.join('\n');
+      }
       const pattern = new RegExp(`^(ARG\\s+${entry.arg}=)[^\\s#]+`, 'm');
       if (!pattern.test(dockerfile)) throw new Error(`Docker ARG not found: ${entry.arg}`);
       const checksums = await Promise.all(
@@ -1194,9 +1298,11 @@ export async function applySelectedUpdates(options: {
         const mirrorPath = path.join(repoRoot, mirror.file);
         const payload = JSON.parse(await readFile(mirrorPath, 'utf8')) as Record<string, unknown>;
         setJsonPath(payload, mirror.jsonPath, substitute(mirror.format, item.latest!));
+        await remember(mirrorPath);
         await writeFile(mirrorPath, `${JSON.stringify(payload, null, 2)}\n`);
       }
     }
+    await remember(dockerfilePath);
     await writeFile(dockerfilePath, dockerfile);
   }
 }

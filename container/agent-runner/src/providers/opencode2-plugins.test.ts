@@ -1,3 +1,4 @@
+import { Database } from 'bun:sqlite';
 import { afterEach, beforeEach, describe, expect, it, spyOn } from 'bun:test';
 import { createHash } from 'node:crypto';
 import fs from 'node:fs';
@@ -119,7 +120,7 @@ async function setup() {
     hooks.set(name, fn);
   };
   const mcp = { transform: (fn: Handler) => hook('servers', fn) };
-  await plugin.setup({ session: { hook }, shell: { hook }, tool: { hook }, mcp } as Parameters<typeof plugin.setup>[0]);
+  await plugin.setup({ session: { hook }, shell: { hook }, tool: { hook, transform: (fn: Handler) => hook('tools', fn) }, mcp } as Parameters<typeof plugin.setup>[0]);
   return async <T>(name: string, event: T) => {
     const fn = hooks.get(name);
     if (!fn) throw new Error('Unregistered hook: ' + name);
@@ -132,7 +133,7 @@ const fileEnv = 'NANOCLAW_OPENCODE2_SYSTEM_INSTRUCTIONS_FILE';
 const proxyEnv = 'NANOCLAW_OPENCODE2_SUBPROCESS_PROXY_ENV';
 const managed = 'NANOCLAW_HOST_DATA_DIR';
 let root: string;
-const saved = new Map([fileEnv, proxyEnv, managed].map((key) => [key, process.env[key]] as const));
+const saved = new Map([fileEnv, proxyEnv, managed, 'OPENCODE_DB'].map((key) => [key, process.env[key]] as const));
 
 describe('OpenCode 2 runner hooks', () => {
   beforeEach(() => {
@@ -148,6 +149,106 @@ describe('OpenCode 2 runner hooks', () => {
     }
     setCapabilitiesPathForTest(null);
     fs.rmSync(root, { force: true, recursive: true });
+  });
+
+  it('captures a fast child notification before the native tool returns and forgets it on reuse', async () => {
+    const file = path.join(root, 'fast.db');
+    process.env.OPENCODE_DB = file;
+    using db = new Database(file);
+    db.exec(`CREATE TABLE job(notification_id TEXT,id TEXT,session_id TEXT,child_session_id TEXT,kind TEXT,status TEXT);
+      CREATE TABLE session_message(id TEXT,session_id TEXT,type TEXT,seq INTEGER);
+      CREATE TABLE session_inbox(id TEXT,session_id TEXT,type TEXT,enqueued_seq INTEGER)`);
+    const fire = await setup();
+    const tool = {
+      async execute(id: string, _context: { sessionID: string; messageID: string }) {
+        await fire('prompt', { sessionID: 'leaf', messageID: id });
+        db.prepare("INSERT INTO session_message VALUES(?,'leaf','user',1)").run(id);
+        db.prepare("INSERT INTO job VALUES(?,'leaf','parent','leaf','subagent','running')").run('notice-' + id);
+        await fire('experimental.model.resolve', { sessionID: 'leaf', kind: 'primary' });
+        db.exec("UPDATE job SET status='completed'; DELETE FROM job; DELETE FROM session_message");
+        return { metadata: { sessionID: 'leaf' } };
+      },
+    };
+    await fire('tools', { update(_name: string, apply: (definition: typeof tool) => void) { apply(tool); } });
+    for (const id of ['one','two']) {
+      const result = await tool.execute(id, { sessionID: 'parent', messageID: 'step-' + id });
+      expect(result.metadata).toMatchObject({ nanoclawPrompt: id, nanoclawWake: 'notice-' + id });
+    }
+  });
+
+  it('captures only the opening prompt of one running subagent job without waiting on SQLite', async () => {
+    const file = path.join(root, 'provider.db');
+    process.env.OPENCODE_DB = file;
+    using db = new Database(file);
+    db.exec(`CREATE TABLE job(notification_id TEXT,id TEXT,session_id TEXT,child_session_id TEXT,kind TEXT,status TEXT);
+      CREATE TABLE session_message(id TEXT,session_id TEXT,type TEXT,seq INTEGER);
+      CREATE TABLE session_inbox(id TEXT,session_id TEXT,type TEXT,enqueued_seq INTEGER);
+      INSERT INTO job VALUES('notice','leaf','parent','leaf','subagent','running');
+      INSERT INTO session_inbox VALUES('first','leaf','user',1)`);
+    const fire = await setup();
+    const tool = {
+      async execute(id: string, _context: { sessionID: string; messageID: string }) {
+        await fire('prompt', { sessionID: 'leaf', messageID: id });
+        return { metadata: { sessionID: 'leaf' } };
+      },
+    };
+    await fire('tools', { update(_name: string, apply: (definition: typeof tool) => void) { apply(tool); } });
+    const call = async (id: string) => (await tool.execute(id, { sessionID: 'parent', messageID: 'step' })).metadata;
+    expect(await call('first')).toMatchObject({ nanoclawWake: 'notice' });
+    db.exec(`INSERT INTO session_message SELECT * FROM session_inbox;
+      DELETE FROM session_inbox; INSERT INTO session_inbox VALUES('steer','leaf','user',2)`);
+    expect(await call('first')).toMatchObject({ nanoclawWake: 'notice' });
+    expect(await call('steer')).not.toHaveProperty('nanoclawWake');
+    db.exec("INSERT INTO job VALUES('another','leaf','parent','leaf','subagent','running')");
+    expect(await call('first')).not.toHaveProperty('nanoclawWake');
+    db.exec("UPDATE job SET status='completed'");
+    expect(await call('first')).not.toHaveProperty('nanoclawWake');
+    using warn = spyOn(console, 'warn').mockImplementation(() => {});
+    db.exec('BEGIN EXCLUSIVE');
+    try {
+      expect(await call('first')).toEqual({ sessionID: 'leaf', nanoclawPrompt: 'first' });
+      expect(warn).toHaveBeenCalledWith(expect.stringContaining('notification'), expect.any(Error));
+    } finally {
+      db.exec('ROLLBACK');
+    }
+  });
+
+  it('keeps concurrent subagent calls separate and omits ambiguous prompt links', async () => {
+    const fire = await setup();
+    const gate = Promise.withResolvers<void>();
+    const prompt = (id: string) => ({ sessionID: 'leaf', messageID: id, metadata: { keep: true } });
+    const tool = {
+      async execute(input: string, _context: { messageID: string; codemode?: boolean }) {
+        if (input === 'first') await gate.promise;
+        const request = await fire('prompt', prompt(input));
+        if (input === 'second') gate.resolve();
+        if (input === 'multiple') await fire('prompt', prompt('more'));
+        if (input === 'outer') {
+          await tool.execute('nested', { messageID: 'nested', codemode: true });
+          await fire('prompt', { sessionID: 'other', messageID: 'another' });
+        }
+        return { request, metadata: { sessionID: input === 'different' ? 'other' : 'leaf' } };
+      },
+    };
+    await fire('tools', { update(name: string, apply: (definition: typeof tool) => void) {
+      expect(name).toBe('subagent');
+      apply(tool);
+    } });
+    const results = await Promise.all(['first','second'].map((id) => tool.execute(id, { messageID: 'step-' + id })));
+    for (const [index,id] of ['first','second'].entries()) {
+      expect(results[index]).toMatchObject({
+        request: { metadata: { keep: true, nanoclawLaunch: 'step-' + id } },
+        metadata: { sessionID: 'leaf', nanoclawPrompt: id },
+      });
+    }
+    for (const id of ['different', 'multiple', 'nested']) {
+      const result = await tool.execute(id, { messageID: 'other', codemode: id === 'nested' });
+      expect(result.metadata).not.toHaveProperty('nanoclawPrompt');
+    }
+    expect(await tool.execute('outer', { messageID: 'parent' })).toMatchObject({
+      metadata: { nanoclawPrompt: 'outer' },
+    });
+    expect(await fire('prompt', prompt('ordinary'))).toEqual(prompt('ordinary'));
   });
 
   it('checks direct and nested shell commands before execution', async () => {

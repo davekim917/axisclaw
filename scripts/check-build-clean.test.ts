@@ -13,6 +13,7 @@ import {
   strayBuildArtifactDirs,
   pathsForLines,
   runCheckBuildClean,
+  findLintErrors,
 } from './check-build-clean.js';
 import { checkBuildDidNotMove } from './write-build-info.js';
 
@@ -662,12 +663,31 @@ describe('scripts/check-build-clean.ts and scripts/write-build-info.ts', () => {
 
   // This is the only real tsc + eslint smoke; under host contention it can
   // exceed Vitest's five-second default even though the fixture is minimal.
-  it('runs the actual guard once in a self-contained fixture', () => {
+  it('runs the actual guard once in a self-contained fixture, leaving the runner tree to the PR lane', () => {
     fs.mkdirSync(path.join(dir, 'scripts'), { recursive: true });
     fs.mkdirSync(path.join(dir, 'setup'), { recursive: true });
     fs.writeFileSync(path.join(dir, 'setup', 'smoke.ts'), 'export const setup = true;\n');
     fs.copyFileSync(checkScript, path.join(dir, 'scripts', 'check-build-clean.ts'));
     fs.copyFileSync(path.join(repoRoot, 'eslint.config.js'), path.join(dir, 'eslint.config.js'));
+    fs.mkdirSync(path.join(dir, 'scripts', 'eslint'), { recursive: true });
+    fs.copyFileSync(
+      path.join(repoRoot, 'scripts', 'eslint', 'no-catch-all.js'),
+      path.join(dir, 'scripts', 'eslint', 'no-catch-all.js'),
+    );
+    const baseline = JSON.parse(fs.readFileSync(path.join(repoRoot, 'eslint-suppressions.json'), 'utf8')) as Record<
+      string,
+      unknown
+    >;
+    fs.writeFileSync(
+      path.join(dir, 'eslint-suppressions.json'),
+      JSON.stringify({ 'scripts/check-build-clean.ts': baseline['scripts/check-build-clean.ts'] }),
+    );
+    // A deploy never installs the runner's deps, so the guard must not judge this tree, broken as it is here.
+    fs.mkdirSync(path.join(dir, 'container', 'agent-runner', 'src'), { recursive: true });
+    fs.writeFileSync(
+      path.join(dir, 'container', 'agent-runner', 'src', 'smoke.ts'),
+      'try {\n  f();\n} catch {\n  g();\n}\n',
+    );
     fs.writeFileSync(
       path.join(dir, 'package.json'),
       JSON.stringify({ type: 'module', scripts: { typecheck: 'tsc --noEmit' } }),
@@ -797,5 +817,100 @@ describe('findLintErrors', () => {
     } finally {
       fs.rmSync(root, { recursive: true, force: true });
     }
+  });
+
+  it('lints the host roots and the runner tree in separate eslint processes, one after the other', () => {
+    const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'find-lint-errors-')));
+    try {
+      const calls = path.join(root, 'calls');
+      fs.mkdirSync(path.join(root, 'node_modules', '.bin'), { recursive: true });
+      fs.writeFileSync(
+        path.join(root, 'node_modules', '.bin', 'eslint'),
+        `#!/usr/bin/env node\nrequire('fs').appendFileSync(${JSON.stringify(calls)}, JSON.stringify(process.argv.slice(2)) + '\\n');\nconsole.log('[]');\n`,
+        { mode: 0o755 },
+      );
+      expect(findLintErrors(['src/', 'scripts/', 'setup/', 'container/agent-runner/src/'], root)).toEqual({
+        errors: [],
+      });
+      expect(
+        fs
+          .readFileSync(calls, 'utf8')
+          .trim()
+          .split('\n')
+          .map((line) => JSON.parse(line) as string[]),
+      ).toEqual([
+        ['--quiet', '-f', 'json', 'src/', 'scripts/', 'setup/'],
+        ['--quiet', '-f', 'json', 'container/agent-runner/src/'],
+      ]);
+    } finally {
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it("keeps one group's errors when the other group's eslint fails", () => {
+    const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'find-lint-errors-')));
+    try {
+      fs.mkdirSync(path.join(root, 'node_modules', '.bin'), { recursive: true });
+      const hostReport = JSON.stringify([
+        { filePath: 'src/a.ts', messages: [{ ruleId: 'no-debugger', line: 1, message: 'm', severity: 2 }] },
+      ]);
+      fs.writeFileSync(
+        path.join(root, 'node_modules', '.bin', 'eslint'),
+        `#!/usr/bin/env node\nif (process.argv.includes('container/agent-runner/src/')) { console.error('crashed'); process.exit(2); }\nconsole.log(${JSON.stringify(hostReport)});\nprocess.exit(1);\n`,
+        { mode: 0o755 },
+      );
+      expect(findLintErrors(['src/', 'container/agent-runner/src/'], root)).toEqual({
+        errors: [{ filePath: 'src/a.ts', line: 1, ruleId: 'no-debugger', message: 'm' }],
+        failure: 'exited 2.\ncrashed',
+      });
+    } finally {
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  describe('against eslint-suppressions.json, with the real eslint', () => {
+    let root: string;
+    beforeEach(() => {
+      root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'find-lint-errors-')));
+      fs.symlinkSync(path.resolve(__dirname, '..', 'node_modules'), path.join(root, 'node_modules'));
+      fs.writeFileSync(
+        path.join(root, 'eslint.config.mjs'),
+        "export default [{ rules: { 'no-debugger': 'error' } }];\n",
+      );
+      fs.writeFileSync(path.join(root, 'a.js'), 'debugger;\n');
+    });
+    afterEach(() => {
+      fs.rmSync(root, { recursive: true, force: true });
+    });
+    const suppress = (count: number | null) =>
+      fs.writeFileSync(
+        path.join(root, 'eslint-suppressions.json'),
+        JSON.stringify(count === null ? {} : { 'a.js': { 'no-debugger': { count } } }),
+      );
+
+    it('passes a count that matches what remains, and reports an error above it', () => {
+      suppress(1);
+      expect(findLintErrors(['a.js'], root)).toEqual({ errors: [] });
+      suppress(null);
+      expect(findLintErrors(['a.js'], root)).toMatchObject({ errors: [{ line: 1, ruleId: 'no-debugger' }] });
+    });
+
+    it('refuses a count above what remains, naming the prune command, unless told to pass it as the deploy gate is', () => {
+      suppress(2);
+      const found = findLintErrors(['a.js'], root);
+      expect(found).toEqual({
+        errors: [],
+        failure: expect.stringContaining('pnpm exec eslint --prune-suppressions a.js'),
+      });
+      expect(findLintErrors(['a.js'], root, { passOnUnprunedSuppressions: true })).toEqual({ errors: [] });
+    });
+
+    it('reports real errors alongside a stale count in the same run', () => {
+      suppress(2);
+      fs.writeFileSync(path.join(root, 'b.js'), 'debugger;\n');
+      const found = findLintErrors(['a.js', 'b.js'], root);
+      expect(found.errors.map((e) => `${path.basename(e.filePath)} ${e.ruleId}`)).toEqual(['b.js no-debugger']);
+      expect(found.failure).toContain('pnpm exec eslint --prune-suppressions a.js b.js');
+    });
   });
 });

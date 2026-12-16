@@ -154,6 +154,7 @@ describe('buildRuntimeConfig', () => {
     expect(config).toContain('context_management = true');
     expect(config).toContain('fast_mode = false');
     expect(config).toContain('multi_agent = true');
+    expect(config).toContain('apps = false');
     expect(config).toContain('[agents]');
     // Operator, 2026-09-17: no global subagent effort — Codex's native default
     // unless the spawn or the role names one (matches the host config).
@@ -923,6 +924,7 @@ const CAN_RUN_FS = (() => {
 
       const config = fs.readFileSync(path.join(fallback, 'config.toml'), 'utf-8');
       expect(config).toContain('[mcp_servers.nanoclaw]');
+      expect(config).toContain('apps = false');
       expect(config).not.toContain('host-staged');
       expect(fs.existsSync(path.join(fallback, 'hooks.json'))).toBe(false);
       expect(fs.readFileSync(path.join(fallback, 'auth.json'), 'utf-8')).toBe('{"account":"fallback"}');

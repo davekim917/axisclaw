@@ -2,6 +2,7 @@
 # Host shells' entry to the heavy-run line (src/heavy-line/line.ts):
 #   scripts/heavy-run run --cpu <n> --mem <size> [--label <text>] [--no-wait] -- <command> [args...]
 #   scripts/heavy-run status [--json]
+#   scripts/heavy-run stalls  (the stalls the line recorded that still hold, for the health sentinel)
 #   scripts/heavy-run enter   (inside an admitted run: use its single admission, once)
 set -euo pipefail
 here=${BASH_SOURCE[0]%/*}

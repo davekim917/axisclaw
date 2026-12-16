@@ -1,10 +1,13 @@
 import { describe, it, expect, beforeEach, afterEach } from 'bun:test';
+import fs from 'fs';
+import os from 'os';
+import path from 'path';
 
-import { resetGuardCorePathsForTest, setGuardCorePathsForTest } from '../guard-core-paths.js';
+import { resetGuardCorePathsForTest, setGuardCoreDirForTest, setGuardCorePathsForTest } from '../guard-core-paths.js';
 import { normalizeCodexHookInput, runPreToolUseChain, type ArgvReader } from './runner.js';
 
 // The plugin's codex-guard reads a Codex argv with this core's `commandLineOf`; both sides must read one text.
-const REAL_CORE = '/home/ubuntu/plugins/bootstrap/plugins/workflow-agents/hooks/guards/block-destructive-core.ts';
+const REAL_CORE = '/home/ubuntu/plugins/bootstrap/plugins/workflow-agents/hooks/guards/guard-core.mjs';
 const realReader = async (): Promise<ArgvReader> =>
   ((await import(REAL_CORE)) as { commandLineOf: ArgvReader }).commandLineOf;
 const SEND = 'gws gmail +send --to person8@fixture1.example.com --body hi';
@@ -392,6 +395,65 @@ function decisionOf(out: unknown): { decision?: string; reason?: string; denied:
   const denied = o?.decision === 'block' || hso?.permissionDecision === 'deny';
   return { decision: hso?.permissionDecision, reason: hso?.permissionDecisionReason, denied };
 }
+
+// The bundle is the bootstrap plugin's, installed on this host; the Actions runners cannot read it.
+describe.skipIf(process.env.GITHUB_ACTIONS === 'true')('the installed guard bundle alone, with no node_modules', () => {
+  let root: string;
+  beforeEach(() => {
+    root = fs.mkdtempSync(path.join(os.tmpdir(), 'guard-bundle-'));
+    for (let dir = root; dir !== path.dirname(dir); dir = path.dirname(dir))
+      expect(fs.existsSync(path.join(dir, 'node_modules'))).toBe(false);
+    const core = path.join(root, 'guard-core.mjs');
+    fs.copyFileSync(REAL_CORE, core);
+    setGuardCorePathsForTest({ destructive: core, emailGate: core, fileProtection: core });
+  });
+  afterEach(() => {
+    resetGuardCorePathsForTest();
+    fs.rmSync(root, { recursive: true, force: true });
+  });
+
+  it.each([
+    ['rm -rf /', true],
+    ['git status', false],
+  ])('%s', async (command, denied) => {
+    const d = decisionOf(await runPreToolUseChain({ tool_name: 'exec_command', tool_input: { command }, cwd: root }));
+    expect(d.reason ?? '').not.toContain('unavailable');
+    expect(d.denied).toBe(denied);
+  });
+
+  it('protects a .env file from an edit', async () => {
+    const d = decisionOf(
+      await runPreToolUseChain({ tool_name: 'Write', tool_input: { file_path: path.join(root, '.env') }, cwd: root }),
+    );
+    expect(d.reason ?? '').not.toContain('unavailable');
+    expect(d.denied).toBe(true);
+  });
+});
+
+describe('a plugin checkout pulled before the guard bundle shipped', () => {
+  let dir: string;
+  beforeEach(() => {
+    dir = fs.mkdtempSync(path.join(os.tmpdir(), 'guard-sources-only-'));
+    fs.copyFileSync(STUB_GUARD_CORE, path.join(dir, 'block-destructive-core.ts'));
+    fs.copyFileSync(
+      new URL('./__test-fixtures__/file-protection-core.ts', import.meta.url).pathname,
+      path.join(dir, 'file-protection-core.ts'),
+    );
+    setGuardCoreDirForTest(dir);
+  });
+  afterEach(() => {
+    resetGuardCorePathsForTest();
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+
+  it.each([
+    ['echo STUB_BLOCK', 'stub hard-block'],
+    ['echo benign', undefined],
+  ])('judges %s with the source cores', async (command, reason) => {
+    const d = decisionOf(await runPreToolUseChain({ tool_name: 'exec_command', tool_input: { command } }));
+    expect(d.reason).toBe(reason === undefined ? undefined : `BLOCKED: ${reason}`);
+  });
+});
 
 describe('guard core location', () => {
   let saved: string | undefined;

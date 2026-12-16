@@ -48,9 +48,17 @@ describe('validateDeck', () => {
 
   it('requires exactly one visual per slide', () => {
     const none = validateDeck({ title: 't', slides: [{ narration: 'x' }] });
-    expect(none.errors[0]).toMatch(/exactly one of html \| image \| jsonRender \(got none\)/);
+    expect(none.errors[0]).toMatch(/exactly one of html \| image \(got none\)/);
     const two = validateDeck({ title: 't', slides: [slide({ image: 'a.png' })] });
     expect(two.errors[0]).toMatch(/got html, image/);
+  });
+
+  it('rejects a retired jsonRender visual, alone or beside a supported one', () => {
+    const retired = 'slides[0].jsonRender: json-render slides are retired; render the card as an html or image slide';
+    expect(validateDeck({ title: 't', slides: [{ narration: 'x', jsonRender: { root: 'frame' } }] }).errors).toEqual([
+      retired,
+    ]);
+    expect(validateDeck({ title: 't', slides: [slide({ jsonRender: { root: 'frame' } })] }).errors).toEqual([retired]);
   });
 
   it('validates pause targets', () => {

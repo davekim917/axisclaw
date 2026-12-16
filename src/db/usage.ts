@@ -1,14 +1,12 @@
 /**
  * Central usage rollup: turn_usage rows that containers write to each session's outbound.db are folded into
- * `usage_daily` (additive UPSERT keyed on date, agent_group_id, provider, model) and mirrored 1:1 into the central
+ * `usage_daily` (additive UPSERT keyed on date, agent_group_id, provider, model) and folded into the central
  * `turn_usage` ledger, in one transaction. The watermark in usage_rollup_state (one row per
  * `<agent-group>/<session>`) makes each row fold exactly once however often the sweep revisits a session.
  * Claude rows before ./usage-trust.ts's cutoff are untrusted (inflated token/cost totals); readers return the
  * untrusted note instead of a figure, and stored values are never rewritten.
- * `usage_daily.turns` counts rows, and a multi-model turn writes one row per model, so a SUM across buckets
- * over-counts turns. The honest count is `COUNT(DISTINCT turn_id)` over the central table (`summarizeTurnUsage`). The
- * writer is deliberately unchanged: per bucket the count is true, and de-duplicating would need cross-sweep state and
- * redefine an existing column.
+ * OpenCode 2 records a single turn credit across receipts and result metadata. Legacy providers retain
+ * one daily turn per model row, so totals across buckets can over-count split turns.
  */
 import { centralTransaction } from './central-lease.js';
 import { getDb } from './connection.js';
@@ -123,21 +121,48 @@ export async function rollupSessionUsage(
     const fresh = rows.filter((row) => row.id > watermark);
     if (fresh.length === 0) return 0;
     let maxId = watermark;
+    let folded = 0;
     for (const row of fresh) {
       maxId = Math.max(maxId, row.id);
+      const keyed = row.provider === 'opencode2' && row.usage_key != null;
+      const key = keyed ? row.usage_key : null;
+      const credit = keyed ? row.turn_credit : 1;
+      const supplemental = row.provider === 'opencode2' && (row.supplemental ?? 0) !== 0;
+      if (
+        supplemental &&
+        (row.supplemental !== 1 ||
+          !keyed ||
+          credit !== 0 ||
+          !row.turn_id ||
+          row.effort != null ||
+          row.effort_requested != null)
+      )
+        throw new Error('Invalid OpenCode 2 supplemental charge');
+      if (keyed) {
+        if (!key || (credit !== 0 && credit !== 1) || (credit && !row.turn_id))
+          throw new Error('Invalid OpenCode 2 usage identity or turn credit');
+        const prior = await db.get(
+          'SELECT 1 FROM opencode2_usage_keys WHERE agent_group_id=? AND session_id=? AND usage_key=?',
+          agentGroupId,
+          sessionId,
+          key,
+        );
+        if (prior) continue;
+      }
       // NULL numerics aggregate as 0 and NULL model as '', matching the usage_daily defaults.
-      await db.run(
+      const daily = await db.run(
         `INSERT INTO usage_daily
            (date, agent_group_id, provider, model, turns, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, cost_usd)
-         VALUES (@date, @agent_group_id, @provider, @model, 1, @input_tokens, @output_tokens, @cache_read_tokens, @cache_write_tokens, @cost_usd)
+         VALUES (@date, @agent_group_id, @provider, @model, @turn_credit, @input_tokens, @output_tokens, @cache_read_tokens, @cache_write_tokens, @cost_usd)
          ON CONFLICT(date, agent_group_id, provider, model) DO UPDATE SET
-           turns = turns + 1,
+           turns = turns + excluded.turns,
            input_tokens = input_tokens + excluded.input_tokens,
            output_tokens = output_tokens + excluded.output_tokens,
            cache_read_tokens = cache_read_tokens + excluded.cache_read_tokens,
            cache_write_tokens = cache_write_tokens + excluded.cache_write_tokens,
            cost_usd = cost_usd + excluded.cost_usd`,
         {
+          turn_credit: credit,
           date: row.ts.slice(0, 10), // ts is ISO-8601 UTC, so its date prefix is the UTC day.
           agent_group_id: agentGroupId,
           provider: row.provider,
@@ -149,13 +174,31 @@ export async function rollupSessionUsage(
           cost_usd: row.cost_usd ?? 0,
         },
       );
-      // A faithful per-turn mirror beside the usage_daily upsert; NULLs stay NULL here (a detail ledger, not an
-      // additive aggregate).
-      await db.run(
+      // The representative key belongs to the root bucket. The key ledger records every receipt in both buckets.
+      const bucket = supplemental ? 'usage_key IS NULL AND turn_credit=0' : 'usage_key IS NOT NULL';
+      const mirrored = await db.get<{ id: number }>(
         `INSERT INTO turn_usage
-           (ts, session_id, agent_group_id, provider, model, turn_id, steps, duration_ms, trigger, rate_limit_type, rate_limit_utilization, rate_limit_resets_at, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, cost_usd, effort, effort_requested, context_start_tokens, compactions_json)
-         VALUES (@ts, @session_id, @agent_group_id, @provider, @model, @turn_id, @steps, @duration_ms, @trigger, @rate_limit_type, @rate_limit_utilization, @rate_limit_resets_at, @input_tokens, @output_tokens, @cache_read_tokens, @cache_write_tokens, @cost_usd, @effort, @effort_requested, @context_start_tokens, @compactions_json)`,
+           (ts, session_id, agent_group_id, provider, model, turn_id, steps, duration_ms, trigger, rate_limit_type, rate_limit_utilization, rate_limit_resets_at, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, cost_usd, effort, effort_requested, context_start_tokens, compactions_json, usage_key, turn_credit)
+         VALUES (@ts, @session_id, @agent_group_id, @provider, @model, @turn_id, @steps, @duration_ms, @trigger, @rate_limit_type, @rate_limit_utilization, @rate_limit_resets_at, @input_tokens, @output_tokens, @cache_read_tokens, @cache_write_tokens, @cost_usd, @effort, @effort_requested, @context_start_tokens, @compactions_json, @usage_key, @turn_credit)
+         ON CONFLICT(agent_group_id,session_id,turn_id,coalesce(model,''),substr(ts,1,10)) WHERE provider='opencode2' AND ${bucket}
+         DO UPDATE SET
+           turn_credit = turn_credit + excluded.turn_credit,
+           steps = coalesce(excluded.steps, steps),
+           duration_ms = coalesce(excluded.duration_ms, duration_ms),
+           trigger = coalesce(excluded.trigger, trigger),
+           effort = coalesce(effort, excluded.effort),
+           effort_requested = coalesce(effort_requested, excluded.effort_requested),
+           context_start_tokens = coalesce(excluded.context_start_tokens, context_start_tokens),
+           compactions_json = coalesce(excluded.compactions_json, compactions_json),
+           input_tokens = coalesce(input_tokens + excluded.input_tokens, input_tokens, excluded.input_tokens),
+           output_tokens = coalesce(output_tokens + excluded.output_tokens, output_tokens, excluded.output_tokens),
+           cache_read_tokens = coalesce(cache_read_tokens + excluded.cache_read_tokens, cache_read_tokens, excluded.cache_read_tokens),
+           cache_write_tokens = coalesce(cache_write_tokens + excluded.cache_write_tokens, cache_write_tokens, excluded.cache_write_tokens),
+           cost_usd = coalesce(cost_usd + excluded.cost_usd, cost_usd, excluded.cost_usd)
+         RETURNING id`,
         {
+          usage_key: supplemental ? null : key,
+          turn_credit: credit,
           ts: row.ts,
           session_id: sessionId,
           agent_group_id: agentGroupId,
@@ -181,6 +224,18 @@ export async function rollupSessionUsage(
           compactions_json: row.compactions_json ?? null,
         },
       );
+      if (keyed) {
+        if (daily.changes !== 1 || !mirrored) throw new Error('Skipped OpenCode 2 usage write');
+        const recorded = await db.run(
+          'INSERT INTO opencode2_usage_keys (agent_group_id,session_id,usage_key,ledger_id) VALUES (?,?,?,?)',
+          agentGroupId,
+          sessionId,
+          key,
+          mirrored.id,
+        );
+        if (recorded.changes !== 1) throw new Error('Skipped OpenCode 2 usage key');
+      }
+      folded++;
     }
     await db.run(
       `INSERT INTO usage_rollup_state (session_dir, last_turn_usage_id) VALUES (?, ?)
@@ -188,7 +243,7 @@ export async function rollupSessionUsage(
       sessionDirKey,
       maxId,
     );
-    return fresh.length;
+    return folded;
   }, 'rollupSessionUsage');
 }
 
@@ -272,9 +327,10 @@ export async function summarizeTurnUsage(
   const trusted = `NOT ${untrusted}`;
   const trustedSum = (col: string): string => `COALESCE(SUM(CASE WHEN ${trusted} THEN ${col} END), 0) AS ${col}`;
   const metrics = `
-    COUNT(DISTINCT turn_id) + COALESCE(SUM(turn_id IS NULL), 0) AS turns,
-    COUNT(DISTINCT CASE WHEN ${trusted} THEN turn_id END)
-      + COALESCE(SUM(turn_id IS NULL AND ${trusted}), 0) AS trusted_turns,
+    COUNT(DISTINCT CASE WHEN turn_credit=1 THEN turn_id END) + COALESCE(SUM(turn_id IS NULL AND turn_credit=1), 0) AS turns,
+    COUNT(DISTINCT CASE WHEN turn_credit=1 AND ${trusted} THEN turn_id END)
+      + COALESCE(SUM(turn_id IS NULL AND turn_credit=1 AND ${trusted}), 0) AS trusted_turns,
+    COUNT(*) AS ledger_rows,
     COALESCE(SUM(${untrusted}), 0) AS untrusted_rows,
     ${trustedSum('input_tokens')},
     ${trustedSum('cache_read_tokens')},
@@ -316,7 +372,8 @@ export async function summarizeTurnUsage(
       untrusted: untrustedRows > 0 ? `${untrustedRows} row(s) not summed — ${UNTRUSTED_USAGE_NOTE}` : null,
     };
     // An untrusted-only bucket's zero sums would read as "spent nothing", so they become NULL beside the note.
-    if (untrustedRows > 0 && trustedTurns === 0) {
+    delete decorated.ledger_rows;
+    if (untrustedRows > 0 && Number(row?.ledger_rows) === untrustedRows) {
       for (const key of [
         'input_tokens',
         'cache_read_tokens',

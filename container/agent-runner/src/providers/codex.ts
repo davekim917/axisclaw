@@ -184,9 +184,12 @@ export function isCodexNotificationForActiveTurn(
       : null;
   const notificationTurnId = typeof params.turnId === 'string' ? params.turnId : nestedTurnId;
 
-  // A turn id must be PRESENT only on turn/, item/ and rawResponseItem/ notifications.
+  // Errors and turn/item lifecycle notifications must name their turn.
   const requiresTurnId =
-    method.startsWith('turn/') || method.startsWith('item/') || method.startsWith('rawResponseItem/');
+    method === 'error' ||
+    method.startsWith('turn/') ||
+    method.startsWith('item/') ||
+    method.startsWith('rawResponseItem/');
   if (requiresTurnId && !notificationTurnId) return false;
 
   // MATCHING applies to any notification naming a turn: thread/tokenUsage/updated carries turnId too, and a stale one
@@ -409,28 +412,24 @@ export function augmentWithProxyEnv(baseEnv: Record<string, string>): Record<str
 // A rollout file is self-contained (no account binding), so OAuth fallback preserves context by copying it into the
 // new CODEX_HOME before respawning.
 
-/** Account-scoped kinds only: other terminal kinds must not consume a fallback account. */
-const ROTATABLE_CODEX_ERROR_KINDS: ReadonlySet<string> = new Set([
-  'UsageLimitExceeded',
-  'ServerOverloaded',
-  'Unauthorized',
-]);
-
 /** Anchored on stable phrases: the full message embeds a per-account reset date and billing URL. */
 const CODEX_USAGE_LIMIT_RE = /hit your usage limit|usage limit reached|purchase more credits/i;
 
 export function classifyCodexError(message: string, errorKind: string | null): string | undefined {
-  if (errorKind && ROTATABLE_CODEX_ERROR_KINDS.has(errorKind)) {
-    if (errorKind === 'UsageLimitExceeded') return 'quota';
-    if (errorKind === 'ServerOverloaded') return 'overloaded';
-    if (errorKind === 'Unauthorized') return 'auth_invalidated';
-    return undefined;
-  }
+  if (errorKind === 'UsageLimitExceeded') return 'quota';
+  if (errorKind === 'ServerOverloaded') return 'overloaded';
+  if (errorKind === 'Unauthorized') return 'auth_invalidated';
   if (message.startsWith('codex_system_error')) return 'system_error';
   if (message.startsWith('codex_control_plane_unresponsive')) return 'control_plane_unresponsive';
   if (message.startsWith('codex_protocol_desync')) return 'protocol_desync';
   if (message.includes('idle for')) return 'idle_timeout';
   return undefined;
+}
+
+function reportedCodexErrorKind(info: string | { type?: string } | undefined): string | undefined {
+  // The pinned app-server reports unauthorized as a lower-case enum string.
+  if (typeof info === 'string') return info.toLowerCase() === 'unauthorized' ? 'Unauthorized' : undefined;
+  return info?.type;
 }
 
 /** Central on purpose: a new classification must not fall through to the host's cross-provider fallback. */
@@ -1053,6 +1052,10 @@ export class CodexProvider implements AgentProvider {
                   rotateAndRetry = true;
                   break;
                 }
+                const loginId = self.codexLoginIds[currentCodexHome];
+                if (ev.classification === 'auth_invalidated' && loginId) {
+                  yield { type: 'codex_login_refused', loginId };
+                }
                 const eligible = isCodexOAuthRotationEligible(ev.classification);
                 if (eligible) slotResets.push(ev.resetAt ?? null);
                 const nextHome = eligible ? self.rotateCodexHome(currentCodexHome, triedHomes) : null;
@@ -1239,7 +1242,7 @@ export async function* runOneTurn(
   recoveryAttempts = 0,
   turnAccum: CodexTurnAccumulator = createCodexTurnAccumulator(),
 ): AsyncGenerator<ProviderEvent> {
-  // `errorKind` is Codex's structured `codexErrorInfo.type`, which decides rotation eligibility.
+  // The app-server emits unit error kinds as strings, and older adapters wrapped them in a type field.
   const turnState: { error: Error | null; errorKind: string | null; interrupted: boolean } = {
     error: null,
     errorKind: null,
@@ -1406,6 +1409,7 @@ export async function* runOneTurn(
     return status === undefined && (type === 'agentMessage' || type === 'reasoning');
   };
   let healthTimer: ReturnType<typeof setInterval> | null = null;
+  let systemErrorTimer: ReturnType<typeof setTimeout> | null = null;
   let healthProbeInFlight = false;
   let lastProbeAt: string | null = null;
   let providerRecoveryRequested = false;
@@ -1448,7 +1452,7 @@ export async function* runOneTurn(
   };
 
   const runHealthProbe = async (): Promise<void> => {
-    if (turnDone || healthProbeInFlight) return;
+    if (turnDone || healthProbeInFlight || systemErrorTimer !== null) return;
     const before = liveness.snapshot();
     if (Date.now() - before.lastNotificationAtMs < healthConfig.quietMs) return;
 
@@ -1456,7 +1460,7 @@ export async function* runOneTurn(
     const probeStartedAtMs = Date.now();
     try {
       const raw = await probeCodexThreadHealth(server, threadId, healthConfig.timeoutMs);
-      if (turnDone) return;
+      if (turnDone || systemErrorTimer !== null) return;
       lastProbeAt = new Date().toISOString();
       const decision = liveness.noteProbeSuccess({
         rootStatus: normalizeCodexThreadStatus(raw.rootStatus),
@@ -1487,7 +1491,7 @@ export async function* runOneTurn(
         }
       }
     } catch (err) {
-      if (turnDone) return;
+      if (turnDone || systemErrorTimer !== null) return;
       // A notification during the probe proves liveness; do not count a raced request timeout.
       if (liveness.snapshot().lastNotificationAtMs > probeStartedAtMs) {
         liveness.noteProbeSuccess({ rootStatus: 'unknown', descendantStatuses: [] });
@@ -1510,13 +1514,13 @@ export async function* runOneTurn(
   const completeTurn = async (rawParams: Record<string, unknown>): Promise<void> => {
     const p = rawParams as {
       status?: string;
-      error?: { message?: string; codexErrorInfo?: { type?: string } };
+      error?: { message?: string; codexErrorInfo?: string | { type?: string } };
       turn?: {
         id?: string;
         status?: string;
         items?: unknown[];
         itemsView?: string;
-        error?: { message?: string; codexErrorInfo?: { type?: string } } | null;
+        error?: { message?: string; codexErrorInfo?: string | { type?: string } } | null;
       };
     };
     let completedTurn = p.turn;
@@ -1556,6 +1560,7 @@ export async function* runOneTurn(
       }
     }
 
+    if (turnDone) return;
     const snapshotItemsAreAuthoritative = completedTurn?.itemsView === undefined || completedTurn.itemsView === 'full';
     if (snapshotItemsAreAuthoritative && Array.isArray(completedTurn?.items)) {
       for (const item of completedTurn.items) {
@@ -1569,7 +1574,7 @@ export async function* runOneTurn(
     const error = completedTurn?.error ?? p.error;
     const turnEndDecision = liveness.noteTurnEnded(completedTurn);
     if (status === 'failed' || error) {
-      const kind = error?.codexErrorInfo?.type;
+      const kind = reportedCodexErrorKind(error?.codexErrorInfo);
       turnState.error = new Error(error?.message || 'Turn failed');
       if (typeof kind === 'string') turnState.errorKind = kind;
     } else if (status === 'interrupted') {
@@ -1589,6 +1594,7 @@ export async function* runOneTurn(
   };
 
   const handler = (n: JsonRpcNotification): void => {
+    if (turnDone) return;
     const method = n.method;
     const params = n.params;
     lastMethod = method;
@@ -1704,10 +1710,12 @@ export async function* runOneTurn(
         flushReasoning();
         break;
       }
+      case 'error':
       case 'turn/failed': {
-        const e = params.error as { message?: string; codexErrorInfo?: { type?: string } } | undefined;
+        const e = params.error as { message?: string; codexErrorInfo?: string | { type?: string } } | undefined;
+        const kind = reportedCodexErrorKind(e?.codexErrorInfo);
+        if (method === 'error' && (params.willRetry !== false || kind !== 'Unauthorized')) break;
         turnState.error = new Error(e?.message || 'Turn failed');
-        const kind = e?.codexErrorInfo?.type;
         if (typeof kind === 'string') turnState.errorKind = kind;
         if (turnTracker) turnTracker.currentTurnId = null;
         turnDone = true;
@@ -1725,12 +1733,15 @@ export async function* runOneTurn(
           const candidate = obj.label ?? obj.state ?? obj.status ?? obj.kind ?? obj.type ?? obj.message ?? obj.text;
           label = typeof candidate === 'string' ? candidate : JSON.stringify(raw);
         }
-        // systemError is thread-fatal and the follow-up turn/completed is unreliable, so end the turn here rather
-        // than wait for the host ceiling. It carries no structured detail, so errorKind stays null.
         if (label === 'systemError') {
-          turnState.error = new Error('codex_system_error: thread entered systemError state');
-          if (turnTracker) turnTracker.currentTurnId = null;
-          turnDone = true;
+          // Codex publishes systemError before its typed error. Older servers can stop at the status alone.
+          systemErrorTimer ??= setTimeout(() => {
+            if (turnDone || turnCompletionInFlight) return;
+            turnState.error = new Error('codex_system_error: thread entered systemError state');
+            if (turnTracker) turnTracker.currentTurnId = null;
+            turnDone = true;
+            kick();
+          }, healthConfig.timeoutMs);
           break;
         }
         if (label && label !== 'active' && label !== 'idle') {
@@ -1834,6 +1845,7 @@ export async function* runOneTurn(
       console.error('[codex-provider] Failed to clear host in-flight state:', err);
     }
     if (healthTimer !== null) clearInterval(healthTimer);
+    if (systemErrorTimer !== null) clearTimeout(systemErrorTimer);
     if (!providerRecoveryRequested) {
       // An interrupt was asked for (a person's stop, or recovery's own); the provider did not fail, so nothing heals it.
       const failed = turnState.error !== null && !turnState.interrupted;

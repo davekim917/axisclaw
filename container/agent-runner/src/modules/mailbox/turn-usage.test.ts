@@ -8,7 +8,12 @@ import { getOutboundDb } from '../../mailbox/sqlite/connection.js';
 import { applyOutboundPragmas } from '../../mailbox/sqlite/connection.js';
 import { ensureNanoclawOutboundSchema } from './index.js';
 import { initTestSessionDb } from './testing.js';
-import { getTurnUsageRows, recordTurnUsage, _resetCumulativeTrackingForTesting } from './turn-usage.js';
+import {
+  getTurnUsageRows,
+  recordOpenCode2Charge,
+  recordTurnUsage,
+  _resetCumulativeTrackingForTesting,
+} from './turn-usage.js';
 
 const tempDirs: string[] = [];
 
@@ -34,6 +39,56 @@ describe('turn_usage — insert helper', () => {
     // without this, a model name reused in a later test would see a
     // leftover "last" value from an earlier test and compute a bogus delta.
     _resetCumulativeTrackingForTesting();
+  });
+
+  it.each([false, true])('credits a replayed OpenCode 2 turn once (result first=%s)', (resultFirst) => {
+    const db = getOutboundDb();
+    const meta = {
+      turnId: 'owner',
+      steps: 2,
+      durationMs: 100,
+      trigger: 'human',
+      rateLimitType: null,
+      rateLimitUtilization: null,
+      rateLimitResetsAt: null,
+    };
+    const result = () => recordTurnUsage('opencode2', { model: 'orchid', inputTokens: 999 }, meta);
+    const charge = db.transaction((id: string, parentID: string | null, turnId: string | null) => {
+      recordOpenCode2Charge(db, {
+        id,
+        sessionID: parentID ? 'child' : 'parent',
+        parentID,
+        ts: '2026-10-10T01:00:00.000Z',
+        kind: 'step',
+        periodId: 'sample',
+        turnId,
+        model: 'orchid',
+        provider: { beforeUsd: '0', afterUsd: '0.25' },
+        usage: { input: 10, output: 6, reasoning: 2, cacheRead: 4, cacheWrite: 3, costUsd: '0.25' },
+      });
+    });
+    if (resultFirst) result();
+    charge('opening', null, 'owner');
+    result();
+    result();
+    charge('late', 'parent', 'owner');
+    charge('unknown', 'parent', null);
+    const rows = getTurnUsageRows();
+    expect(rows).toHaveLength(4);
+    expect(rows.map((r) => r.turn_credit)).toEqual([1, 0, 0, 0]);
+    expect(rows.map((r) => r.supplemental)).toEqual([0, 0, 1, 0]);
+    expect(rows.find((r) => r.usage_key === 'result:owner')).toMatchObject({ input_tokens: null, steps: 2 });
+    expect(rows.at(-2)).toMatchObject({ turn_id: 'owner', input_tokens: 10, output_tokens: 8, cost_usd: 0.25 });
+    expect(rows.at(-1)).toMatchObject({ turn_id: null, turn_credit: 0 });
+  });
+
+  it('upgrades duplicate OpenCode 2 results written before usage keys', () => {
+    using db = new Database(':memory:');
+    db.exec(`CREATE TABLE turn_usage (id INTEGER PRIMARY KEY, provider TEXT, turn_id TEXT);
+      INSERT INTO turn_usage(provider,turn_id) VALUES ('opencode2','old'), ('opencode2','old')`);
+    ensureNanoclawOutboundSchema(db);
+    ensureNanoclawOutboundSchema(db);
+    expect(db.prepare('SELECT count(*) AS n FROM turn_usage WHERE usage_key IS NULL AND turn_credit=1').get()).toEqual({ n: 2 });
   });
 
   it('writes a row readable back with the given fields', () => {

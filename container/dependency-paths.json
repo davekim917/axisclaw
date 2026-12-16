@@ -36,6 +36,10 @@
       "description": "Agent turns through OpenCode in the container",
       "tests": ["container/agent-runner/src/providers/opencode-live-path.test.ts"]
     },
+    "provider-opencode2": {
+      "description": "OpenCode 2 CLI and promise client over authenticated loopback HTTP and SSE",
+      "tests": ["container/agent-runner/src/providers/opencode2-live-path.test.ts"]
+    },
     "mcp-tools": {
       "description": "The agent-runner's MCP servers and clients",
       "tests": []
@@ -107,6 +111,7 @@
     "@anthropic-ai/sdk": { "kind": "live", "paths": ["provider-claude"] },
     "@modelcontextprotocol/sdk": { "kind": "live", "paths": ["mcp-tools"] },
     "@opencode-ai/sdk": { "kind": "live", "paths": ["provider-opencode"] },
+    "@opencode/client": { "kind": "live", "paths": ["provider-opencode2"] },
     "zod": { "kind": "runtime" },
 
     "@remotion/cli": { "kind": "runtime" },
@@ -120,6 +125,13 @@
     "docker:claude-code": { "kind": "live", "paths": ["provider-claude"] },
     "docker:codex": { "kind": "live", "paths": ["provider-codex"] },
     "docker:opencode": { "kind": "live", "paths": ["provider-opencode"] },
+    "docker:opencode2": { "kind": "live", "paths": ["provider-opencode2"] },
+    "docker:router-base": { "kind": "runtime" },
+    "docker:router-ca-certificates": { "kind": "runtime" },
+    "docker:router-curl": { "kind": "runtime" },
+    "docker:router-nftables": { "kind": "runtime" },
+    "docker:router-iproute2": { "kind": "runtime" },
+    "docker:router-wireguard-tools-wg": { "kind": "runtime" },
     "docker:base-image": { "kind": "runtime" },
     "docker:bun": { "kind": "runtime" },
     "docker:pnpm": { "kind": "runtime" },

@@ -624,6 +624,44 @@ describe('answering the card', () => {
     expect(posts().at(-1)).toContain('Nothing ran: run ag-1--req-dup already ran');
   });
 
+  it('pauses the protected Snowflake target for new proposals and old cards independently of its proposers', async () => {
+    await propose('grant');
+    const card = await onlyCard();
+    writeTargets({ paused: true });
+    await resolveChoice(card, 'run', ALICE);
+    expect(posts().at(-1)).toContain('paused for this target');
+    await propose('grant');
+    expect(notes().at(-1)).toContain('paused for this target');
+    expect(sqlApiFor).not.toHaveBeenCalled();
+    expect(sent).toEqual([]);
+    writeTargets({ paused: 'false' });
+    await propose('grant');
+    expect(notes().at(-1)).toContain('paused is invalid');
+    writeTargets({ paused: false });
+    await propose('grant');
+    await resolveChoice(await onlyCard(), 'run', ALICE);
+    await runsSettled();
+    expect(sent).toEqual(['grant']);
+  });
+
+  it('keeps a different Snowflake target available to the same proposer', async () => {
+    const file = path.join(RUN_DIR, 'targets.json');
+    const [target] = (JSON.parse(fs.readFileSync(file, 'utf8')) as { targets: Array<Record<string, unknown>> }).targets;
+    fs.writeFileSync(
+      file,
+      JSON.stringify({
+        targets: [
+          { ...target, paused: true },
+          { ...target, id: 'other-snowflake', execute: { ...EXECUTE, account: 'other-org' } },
+        ],
+      }),
+    );
+    await propose('grant', { target: 'other-snowflake' });
+    await resolveChoice(await onlyCard(), 'run', ALICE);
+    await runsSettled();
+    expect(sent).toEqual(['grant']);
+  });
+
   it('runs nothing when the stored file changed after the card was posted', async () => {
     await propose('grant');
     const card = await onlyCard();

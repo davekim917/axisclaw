@@ -11,8 +11,9 @@ import { getAgentGroup } from '../../db/agent-groups.js';
 import { getApprovalByRequestId } from '../../db/sessions.js';
 import { getMessagingGroup } from '../../db/messaging-groups.js';
 import { readContainerConfig } from '../../container-config.js';
-import { reenterGuardedDeliveryAction, registerDeliveryAction } from '../../delivery.js';
+import { recordHtmlArtifactRefusal, reenterGuardedDeliveryAction, registerDeliveryAction } from '../../delivery.js';
 import { DENY, HOLD, defineGuardedAction, type GuardInput } from '../../guard/index.js';
+import { htmlArtifactRefusal } from '../../html-artifact.js';
 import { log } from '../../log.js';
 import { scrubSecrets } from '../../secret-scrubber.js';
 import { readOutboxFiles, withExistingMailboxSession } from '../../session-manager.js';
@@ -343,7 +344,17 @@ async function requestHold(content: Record<string, unknown>, session: Session): 
   );
 }
 
-async function send(api: SlackUserApi, session: Session, req: Request, sha: unknown): Promise<SlackResult> {
+type OwnerSendResult = SlackResult & { refusedHtml?: true };
+
+async function send(
+  api: SlackUserApi,
+  session: Session,
+  req: Request,
+  sha: unknown,
+  workgroupId: string | null,
+): Promise<OwnerSendResult> {
+  const linkRefusal = await htmlArtifactRefusal({ text: req.text }, undefined, workgroupId);
+  if (linkRefusal) return { ok: false, error: scrubSecrets(linkRefusal), local: true, refusedHtml: true };
   if (req.op === 'update') return api.updateMessage(req.channel, req.ts!, req.text);
   if (req.op === 'post' && req.replyBroadcast) {
     return api.postMessage(req.channel, req.text, req.threadTs, undefined, { replyBroadcast: true });
@@ -355,6 +366,9 @@ async function send(api: SlackUserApi, session: Session, req: Request, sha: unkn
   if (crypto.createHash('sha256').update(data).digest('hex') !== sha) {
     return { ok: false, error: 'the file changed after it was approved', local: true };
   }
+  const file = { filename: req.uploadName!, data };
+  const refusal = await htmlArtifactRefusal({}, [file], workgroupId);
+  if (refusal) return { ok: false, error: scrubSecrets(refusal), local: true, refusedHtml: true };
   return api.uploadFile(
     req.channel,
     { name: req.uploadName!, bytes: data },
@@ -383,11 +397,12 @@ async function settleOrSurface(
 async function execute(content: Record<string, unknown>, session: Session): Promise<{ deferAck: true }> {
   const req = parse(content) as Request;
   const replay = typeof content.approvalId === 'string';
-  const agent = ownerPostAgent((await getAgentGroup(session.agent_group_id))?.workgroup_id);
-  let result: SlackResult;
+  const workgroupId = (await getAgentGroup(session.agent_group_id))?.workgroup_id ?? null;
+  const agent = ownerPostAgent(workgroupId);
+  let result: OwnerSendResult;
   try {
     result = agent
-      ? await send(await ownerApiFor(agent), session, req, content.fileSha256)
+      ? await send(await ownerApiFor(agent), session, req, content.fileSha256, workgroupId)
       : { ok: false, error: 'this agent no longer belongs to a workgroup that can post as the owner', local: true };
     // eslint-disable-next-line no-catch-all/no-catch-all -- every failure is reported to the requester, never retried
   } catch (err) {
@@ -403,6 +418,10 @@ async function execute(content: Record<string, unknown>, session: Session): Prom
           : `Slack refused it (${result.error}); nothing was sent`;
     finished.set(req.requestId, { error: why });
     if (replay) refusals.set(content.approvalId as string, why);
+    if (result.refusedHtml) {
+      await recordHtmlArtifactRefusal(session, req.requestId, why);
+      return { deferAck: true };
+    }
     // Before recording, which can throw: the waiting tool call may have stopped listening before Slack answered.
     await notifyAgent(session, `Post as the owner failed: ${why}. Request ${req.requestId}.`);
     await settleOrSurface(session, req.requestId, { error: why }, replay);

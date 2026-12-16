@@ -14,7 +14,8 @@ import { getPendingMessages, markProcessing } from '../db/messages-in.js';
 import { runEarlyTaskGate } from './early-gate.js';
 import { gateBatchScripts } from './task-script.js';
 
-const REAL_CORE = '/home/ubuntu/plugins/bootstrap/plugins/workflow-agents/hooks/guards/block-destructive-core.ts';
+/** Allows every script here; the classifier's own verdicts are task-script.test.ts's. */
+const STUB_CORE = new URL('../codex-hooks/__test-fixtures__/guard-core-stub.ts', import.meta.url).pathname;
 const savedCodexHome = process.env.CODEX_HOME;
 const savedWorkgroup = process.env.NANOCLAW_WORKGROUP_ID;
 const runMarker = `/tmp/nanoclaw-early-gate-${process.pid}-runs`;
@@ -25,7 +26,7 @@ const deps = { log: (m: string) => logs.push(m), snapshot: async () => null };
 allowSubprocess(['bash']);
 
 beforeEach(() => {
-  setGuardCorePathsForTest({ destructive: REAL_CORE });
+  setGuardCorePathsForTest({ destructive: STUB_CORE });
   delete process.env.CODEX_HOME;
   fs.rmSync(runMarker, { force: true });
   logs.length = 0;
@@ -144,7 +145,7 @@ describe('early task gate', () => {
 
   it.each([
     ['an erroring script', 'echo boom >&2; exit 1'],
-    ['a script the destructive classifier refuses', 'rm -rf /workspace/workgroup\necho \'{"wakeAgent": false}\''],
+    ['a script the destructive classifier refuses', 'echo STUB_BLOCK\necho \'{"wakeAgent": false}\''],
   ])('%s still acks as a failed run, so the series backs off', async (_label, script) => {
     insertRow('t-bad', 'task', { prompt: 'check', script });
 

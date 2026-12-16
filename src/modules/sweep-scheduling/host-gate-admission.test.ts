@@ -19,12 +19,13 @@ vi.mock('../../config.js', async () => {
 
 import { closeDb, createAgentGroup, getDb, initMigratedTestDb } from '../../db/index.js';
 import { createSession, getSession } from '../../db/sessions.js';
-import { SWEEP_DUTY_INVENTORY, _listSweepRegistrationsForTesting } from '../../host-sweep.js';
+import { SWEEP_DUTY_INVENTORY, _listSweepRegistrationsForTesting, _sweepOnceForTesting } from '../../host-sweep.js';
 import { inboundDbPath, outboundDbPath } from '../../mailbox/sqlite/paths.js';
 import { admitDueTaskContexts, initSessionFolder, withExistingMailboxSession } from '../../session-manager.js';
 import { allowSubprocess } from '../../test-hermeticity.js';
 import { insertTaskRow } from '../scheduling/db.js';
 import { _prepareDueWakeForTesting } from './index.js';
+import '../sweep-session-core/index.js';
 
 const AG = 'ag-gate';
 const SESS = 'sess-gate';
@@ -124,6 +125,68 @@ describe('S5 withholds a host-gated occurrence it could not record', () => {
     expect(await admit(new Set())).toBe(1);
     expect(trigger('occ-unrecorded')).toBe(1);
     inbound.close();
+  });
+
+  it('runs a due host-gated task while refusal notice writes keep failing', async () => {
+    const inbound = new Database(inboundDbPath(AG, SESS));
+    try {
+      inbound.exec(`
+        CREATE TRIGGER fail_notice BEFORE INSERT ON messages_in
+        WHEN NEW.id = 'html-delivery-refused-desk-test'
+        BEGIN SELECT RAISE(ABORT, 'notice write failed'); END
+      `);
+      await withExistingMailboxSession(AG, SESS, (mailbox) =>
+        mailbox.markDeliveryFailed('desk-test', 'The HTML artifact was refused.', 0),
+      );
+      insertTaskRow(inbound, {
+        id: 'occ-independent',
+        seriesId: 'watch',
+        processAfter: new Date().toISOString(),
+        recurrence: null,
+        content: JSON.stringify({
+          prompt: 'Check the scheduled intake.',
+          script: `echo '{"wakeAgent":true,"data":{"checked":true}}'`,
+          scriptHost: true,
+        }),
+      });
+      const notice = inbound.prepare("SELECT refusal_notice_seq FROM delivered WHERE message_out_id = 'desk-test'");
+      const noticeCount = inbound.prepare(
+        "SELECT count(*) AS count FROM messages_in WHERE id = 'html-delivery-refused-desk-test'",
+      );
+
+      await _sweepOnceForTesting();
+      const task = inbound.prepare("SELECT trigger, content FROM messages_in WHERE id = 'occ-independent'").get() as {
+        trigger: number;
+        content: string;
+      };
+      expect(task.trigger).toBe(1);
+      expect(JSON.parse(task.content).scriptOutput).toEqual({ checked: true });
+      expect(notice.get()).toEqual({ refusal_notice_seq: 0 });
+      expect(noticeCount.get()).toEqual({ count: 0 });
+
+      inbound
+        .prepare(
+          "UPDATE messages_in SET status = 'completed' WHERE id IN ('occ-independent', 'recall-occ-independent')",
+        )
+        .run();
+      insertTaskRow(inbound, {
+        id: 'occ-future',
+        seriesId: 'watch',
+        processAfter: new Date(Date.now() + 60 * 60 * 1000).toISOString(),
+        recurrence: null,
+        content: JSON.stringify({ prompt: 'Check later.' }),
+      });
+      await _sweepOnceForTesting();
+      expect(notice.get()).toEqual({ refusal_notice_seq: 0 });
+      expect(noticeCount.get()).toEqual({ count: 0 });
+
+      inbound.exec('DROP TRIGGER fail_notice');
+      await _sweepOnceForTesting();
+      expect(notice.get()).toEqual({ refusal_notice_seq: null });
+      expect(noticeCount.get()).toEqual({ count: 1 });
+    } finally {
+      inbound.close();
+    }
   });
 });
 

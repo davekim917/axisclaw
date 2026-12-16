@@ -181,6 +181,7 @@ export interface WakePlan {
   continuationWakeEligible: boolean;
   /** False for a never-woken session that has only ever had an inbound.db. */
   hasOutbound: boolean;
+  retryNextTick?: true;
 }
 
 /** The driver's W3 read, consulted by the `session:health` predicates. */
@@ -1112,7 +1113,14 @@ async function sweepSession(session: Session, tick: SweepTickContext): Promise<n
         await runSessionPhase(ctx, 'session:tail');
         // Quiet hint: no container, nothing due or admitted, no continuation. Skip until the next scheduled row
         // (never past it) or the cap.
-        if (plan.dueCount === 0 && plan.admittedTasks === 0 && !justWoke && plan.workContinuation === null && !alive) {
+        if (
+          !plan.retryNextTick &&
+          plan.dueCount === 0 &&
+          plan.admittedTasks === 0 &&
+          !justWoke &&
+          plan.workContinuation === null &&
+          !alive
+        ) {
           const nextDue = m.getNextFutureProcessAfter();
           const cap = Date.now() + quietSessionBackoffMs(session.id);
           const nextDueMs = nextDue ? Date.parse(nextDue) : Number.POSITIVE_INFINITY;
