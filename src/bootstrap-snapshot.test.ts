@@ -260,6 +260,27 @@ describe('publishing the bootstrap guard snapshot', () => {
     });
   });
 
+  it.each([
+    ['killed at its time limit', { FAKE_DOCKER_KILLED: '1' }],
+    ['killed for memory', { FAKE_DOCKER_OOM_KILLS: '1' }],
+    ['whose runtime client is killed', { FAKE_DOCKER_SIGKILLED: '1' }],
+  ])(
+    'validates again at the next refresh after a validation %s, as it would not after a failing check',
+    async (_, env) => {
+      createBootstrapCheckout(checkout);
+      writeBootstrapFiles(checkout, { 'plugins/workflow/hooks/guards/block-destructive.ts': 'process.exit(0);' });
+      commitAll(checkout, 'broken hook');
+      for (const [name, value] of Object.entries(env)) vi.stubEnv(name, value);
+
+      expect(await refreshBootstrapSnapshot('test')).toMatchObject({ state: 'failed' });
+      for (const name of Object.keys(env)) vi.stubEnv(name, '');
+      expect(await refreshBootstrapSnapshot('test')).toMatchObject({ state: 'failed', reason: NOT_BLOCKED });
+      expect(runs()).toHaveLength(2);
+      expect(await refreshBootstrapSnapshot('test')).toMatchObject({ state: 'failed', reason: NOT_BLOCKED });
+      expect(runs()).toHaveLength(2);
+    },
+  );
+
   it('validates again on a new agent image, and a spawn refuses a snapshot validated on another one', async () => {
     createBootstrapCheckout(checkout);
     await refreshBootstrapSnapshot('test');
@@ -324,6 +345,64 @@ describe('publishing the bootstrap guard snapshot', () => {
       expect.stringMatching(/:\/opt\/nanoclaw\/bootstrap-live:ro$/),
       expect.stringMatching(/:\/app\/src:ro$/),
     ]);
+  });
+
+  it('mounts again on an earlier image the snapshot kept on a newer one was first published for', async () => {
+    createBootstrapCheckout(checkout);
+    await refreshBootstrapSnapshot('test');
+    const good = published();
+    const kept = path.join(tmp, 'kept-checkout');
+    fs.renameSync(checkout, kept);
+    imageId = 'sha256:image-two';
+    await refreshBootstrapSnapshot('test');
+    expect(pointer()).toMatchObject({ imageId: 'sha256:image-two' });
+    fs.renameSync(kept, checkout);
+    imageId = 'sha256:image-one';
+
+    await refreshBootstrapSnapshot('test');
+    expect(await bootstrapSnapshotMounts()).toContainEqual(
+      expect.objectContaining({ hostPath: good, validatedImage: 'sha256:image-one' }),
+    );
+    expect(await bootstrapSnapshotGate()).toEqual({ ok: true, message: expect.any(String) });
+  });
+
+  it('does not keep a snapshot on a new image once its tree no longer matches its digest', async () => {
+    createBootstrapCheckout(checkout);
+    await refreshBootstrapSnapshot('test');
+    fs.writeFileSync(path.join(published(), 'planted.txt'), 'not published');
+    fs.renameSync(checkout, path.join(tmp, 'kept-checkout'));
+    imageId = 'sha256:image-two';
+
+    await refreshBootstrapSnapshot('test');
+    expect(pointer()).toMatchObject({ imageId: 'sha256:image-one' });
+    await expect(bootstrapSnapshotMounts()).rejects.toThrow(/validated on agent image sha256:image-one/);
+    await refreshBootstrapSnapshot('test');
+    expect(vi.mocked(log.error)).toHaveBeenCalledWith(
+      expect.any(String),
+      expect.objectContaining({ reason: expect.stringMatching(/no longer matches the digest/) }),
+    );
+  });
+
+  it('keeps the last good snapshot on a new image when staging the checkout throws, and logs why', async () => {
+    createBootstrapCheckout(checkout);
+    await refreshBootstrapSnapshot('test');
+    const good = published();
+    const tar = path.join(tmp, 'runtime-bin', 'tar');
+    fs.writeFileSync(tar, '#!/bin/sh\necho "tar: simulated extract failure" >&2\nexit 2\n');
+    fs.chmodSync(tar, 0o755);
+    imageId = 'sha256:image-two';
+
+    expect(await refreshBootstrapSnapshot('test')).toMatchObject({
+      state: 'failed',
+      reason: expect.stringMatching(/simulated extract failure/),
+    });
+    expect(vi.mocked(log.error)).toHaveBeenCalledWith(
+      expect.any(String),
+      expect.objectContaining({ err: expect.stringMatching(/simulated extract failure/) }),
+    );
+    expect(await bootstrapSnapshotMounts()).toContainEqual(
+      expect.objectContaining({ hostPath: good, validatedImage: 'sha256:image-two' }),
+    );
   });
 
   it('publishes from a checkout that is a symlink, and mounts it as the live config source', async () => {

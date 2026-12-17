@@ -4,7 +4,7 @@ import path from 'node:path';
 import { z } from 'zod';
 
 import { agentRunnerSourcePath } from '../agent-runner-source.js';
-import { isPublishedBootstrapSnapshot } from '../bootstrap-snapshot.js';
+import { isPublishedBootstrapSnapshot, withholdsWorkflowGuard } from '../bootstrap-snapshot.js';
 import { TASK_LIST_ENABLED } from '../config.js';
 import {
   CONTAINER_PLUGINS_DIR,
@@ -509,8 +509,7 @@ registerProviderContainerConfig(
       renderMcpServers(servers, env, spawn) {
         if (!spawn) throw new Error('Missing OpenCode 2 spawn context');
         const excluded = splitExcludedPlugins(spawn.excludePlugins);
-        if (isExcludedPluginPath('bootstrap/plugins/workflow', excluded))
-          throw new Error('OpenCode 2 requires the workflow guard');
+        if (withholdsWorkflowGuard(excluded)) throw new Error('OpenCode 2 requires the workflow guard');
         requireReadonly(spawn.mounts, layout.managed, staged.config);
         requireReadonly(spawn.mounts, '/app/src', agentRunnerSourcePath());
         const bootstrap = spawn.mounts.find((mount) => mount.containerPath === layout.bootstrap)?.hostPath;

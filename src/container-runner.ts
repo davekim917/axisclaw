@@ -14,7 +14,7 @@ import { promisify } from 'util';
 import { OneCLI } from '@onecli-sh/sdk';
 
 import { agentRunnerSourcePath } from './agent-runner-source.js';
-import { bootstrapInstalled, bootstrapSnapshotMounts } from './bootstrap-snapshot.js';
+import { bootstrapInstalled, bootstrapSnapshotMounts, withholdsWorkflowGuard } from './bootstrap-snapshot.js';
 import { codexPluginSnapshotMounts } from './codex-plugin-snapshots.js';
 import { assertWikiActorConfig, wikiActorEnrollment } from './wiki-admission/policy.js';
 import { privateWikiRuntime, wikiProviderContribution, wikiRuntimeEnvironment } from './wiki-admission/runtime.js';
@@ -4564,8 +4564,8 @@ export async function buildMounts(
   const pluginScopes = loadPluginScopes(); // client plugins mount only in their workgroups
   const mountedPlugins: string[] = [];
   if (bootstrapInstalled()) {
-    const withheldBy = declared.topLevel.has('bootstrap')
-      ? (containerConfig.excludePlugins ?? []).includes('bootstrap')
+    const withheldBy = withholdsWorkflowGuard(declared)
+      ? withholdsWorkflowGuard(splitExcludedPlugins(containerConfig.excludePlugins))
         ? `excludePlugins in groups/${agentGroup.folder}/container.json`
         : `the excludePlugins of workgroup ${wgKey}`
       : pluginAllowedForWorkgroup('bootstrap', wgKey, pluginScopes)

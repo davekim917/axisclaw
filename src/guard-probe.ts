@@ -31,6 +31,8 @@ const BUNDLE_PASSED = 'NANOCLAW_GUARD_BUNDLE_PASSED';
 const CLAUDE_PASSED = 'NANOCLAW_GUARD_CLAUDE_PASSED';
 /** `docker run`'s own failure, before the container starts: no daemon, no access, no image. */
 const RUNTIME_COULD_NOT_START = 125;
+/** A SIGKILL's exit status: the time limit's kill, or the validation's own exit when the kernel killed a check for memory. */
+const KILLED = 137;
 
 /**
  * Each check runs candidate code, so it reports only its own fixed failure text, on its last stdout line: what the
@@ -136,7 +138,12 @@ ok('${CLAUDE_PASSED}');`;
 const VALIDATION = `set -u
 R=${BOOTSTRAP_CONTAINER_PATH}
 H=$R/${GUARD_HOOKS}
-fail() { echo "error: $*" >&2; exit 1; }
+oom_killed() { awk '$1 == "oom_kill" && $2 > 0 { found = 1 } END { exit !found }' /sys/fs/cgroup/memory.events 2>/dev/null; }
+fail() {
+  oom_killed && { echo 'error: the validation ran out of memory' >&2; exit ${KILLED}; }
+  echo "error: $*" >&2
+  exit 1
+}
 stage() {
   local out last
   out=$(GUARD_HOOKS=$H bun --no-install --no-env-file --config=/dev/null -e "$2" 2>/dev/null)
@@ -159,7 +166,7 @@ echo ${PROBE_PASSED}`;
 /** Changes whenever what a snapshot is validated against changes, so a snapshot is validated again. */
 export const VALIDATION_ID = `${VALIDATION}\0${BUNDLE_CHECK}\0${CLAUDE_CHECK}`;
 
-/** `unavailable`: the validation could not run, which says nothing about the snapshot. */
+/** `unavailable`: the validation could not run or finish (no runtime, killed for time or memory), which says nothing about the snapshot. */
 export type ValidationResult = { ok: true } | { ok: false; unavailable: boolean; reason: string };
 
 function failureReason(error: string): string {
@@ -257,6 +264,12 @@ export async function validateBootstrapSnapshot(mounts: ValidationMounts, image:
   }
   if (err) {
     await killContainerHard(name).catch(() => undefined);
+    if (err.killed || err.signal === 'SIGKILL' || err.code === KILLED) {
+      const reason = result.stderr.trim()
+        ? failureReason(result.stderr)
+        : `the validation was killed before it finished (it has ${PROBE_TIMEOUT_SECONDS}s)`;
+      return { ok: false, unavailable: true, reason };
+    }
     return { ok: false, unavailable: false, reason: failureReason(result.stderr || result.stdout || err.message) };
   }
   if (result.stdout.trim().split('\n').at(-1) !== PROBE_PASSED) {

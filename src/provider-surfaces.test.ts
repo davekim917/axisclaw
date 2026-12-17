@@ -4171,6 +4171,17 @@ describe('bootstrap mounts from its guard snapshot', () => {
     );
   });
 
+  it.each([['bootstrap/plugins'], ['bootstrap/plugins/workflow']])(
+    'refuses a group whose exclusion %s removes the workflow guard, on every provider',
+    async (exclusion) => {
+      await publishBootstrapSnapshot();
+      const folder = `withheld-${exclusion.split('/').length}`;
+      await expect(spawnFor(folder, [exclusion])).rejects.toThrow(
+        `withholds bootstrap through excludePlugins in groups/${folder}/container.json`,
+      );
+    },
+  );
+
   const pluginsRoot = (mounts: Array<{ hostPath: string; containerPath: string }>) => {
     const roots = mounts.filter((m) => m.containerPath === '/workspace/plugins');
     expect(roots).toEqual([expect.objectContaining({ readonly: true, mustExist: true })]);

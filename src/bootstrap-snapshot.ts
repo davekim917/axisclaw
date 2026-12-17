@@ -30,6 +30,7 @@ import {
   type ValidationResult,
 } from './guard-probe.js';
 import { log } from './log.js';
+import { isExcludedPluginPath, type ExcludedPlugins } from './plugin-exclusions.js';
 import type { VolumeMount } from './providers/provider-container-registry.js';
 import { isDirectory, publishSnapshotDir, writePointerFile } from './snapshot-store.js';
 
@@ -224,6 +225,11 @@ export function isPublishedBootstrapSnapshot(hostPath: string): boolean {
  */
 export function bootstrapInstalled(): boolean {
   return checkoutPresent() || pointerFilePresent();
+}
+
+/** Whether `excluded` removes the workflow plugin, whose hook is the Claude Bash guard, from a container. */
+export function withholdsWorkflowGuard(excluded: ExcludedPlugins): boolean {
+  return isExcludedPluginPath(path.posix.join('bootstrap', WORKFLOW_PLUGIN), excluded);
 }
 
 async function git(...args: string[]): Promise<string> {
@@ -432,16 +438,17 @@ async function refreshOnce(): Promise<RefreshOutcome> {
     const key = bootstrapSnapshotKey(contents.digest, commit, imageId, runner.digest);
     const pointer = readPointer();
     const target = path.join(deps.root, key);
+    const current = pointer?.key === key && pointer.imageId === imageId ? pointer : null;
     const damaged = !isDirectory(target)
       ? null
-      : pointer?.key === key
-        ? spawnProblem(pointer)
+      : current
+        ? spawnProblem(current)
         : await treeProblem(target, contents.digest);
     if (damaged) {
       const reason = `the published snapshot ${damaged}: remove that directory so a refresh can publish it again`;
       return fail({ key, commit, imageId, reason, unavailable: true });
     }
-    if (pointer?.key === key && isDirectory(target)) return { state: 'current', key };
+    if (current && isDirectory(target)) return { state: 'current', key };
     const failed = readJson<Failure>(path.join(deps.root, FAILURE_FILE));
     if (
       failed?.key === key &&
@@ -504,6 +511,15 @@ async function keepCurrentOnNewImage(): Promise<void> {
   if (!pointer || !imageId || pointer.imageId === imageId) return;
   const dir = path.join(deps.root, pointer.key);
   if (!isDirectory(dir)) return;
+  const damaged = await treeProblem(dir, pointer.digest);
+  if (damaged) {
+    log.error('Bootstrap guard snapshot cannot be kept on the new agent image: spawns stay refused until one passes', {
+      key: pointer.key,
+      imageId,
+      reason: damaged,
+    });
+    return;
+  }
   const result = await deps.validate(validationMounts(dir), imageId);
   if (!result.ok) {
     log.error('Bootstrap guard snapshot fails on the new agent image: spawns stay refused until one passes', {
@@ -521,6 +537,15 @@ async function keepCurrentOnNewImage(): Promise<void> {
   log.warn('Bootstrap guard snapshot kept on the new agent image after passing on it', { key: pointer.key, imageId });
 }
 
+function refused(reason: string, err: unknown): RefreshOutcome {
+  const reasonText = err instanceof Error ? err.message : String(err);
+  log.error('Bootstrap guard snapshot refresh failed: containers keep the previous snapshot', {
+    reason,
+    err: reasonText,
+  });
+  return { state: 'failed', key: null, reason: reasonText };
+}
+
 async function refreshLocked(reason: string): Promise<RefreshOutcome> {
   try {
     if (!checkoutPresent()) {
@@ -531,7 +556,13 @@ async function refreshLocked(reason: string): Promise<RefreshOutcome> {
     const outcome = await withFileLock(
       path.join(deps.root, 'refresh.lock'),
       async () => {
-        const published = await refreshOnce();
+        let published: RefreshOutcome;
+        try {
+          published = await refreshOnce();
+          // eslint-disable-next-line no-catch-all/no-catch-all -- refuses: the pointer does not move, the error is logged, and the caller reports the failure
+        } catch (err) {
+          published = refused(reason, err);
+        }
         if (published.state === 'failed') await keepCurrentOnNewImage();
         return published;
       },
@@ -540,12 +571,7 @@ async function refreshLocked(reason: string): Promise<RefreshOutcome> {
     return outcome;
     // eslint-disable-next-line no-catch-all/no-catch-all -- refuses: the pointer does not move, the error is logged, and the caller reports the failure
   } catch (err) {
-    const reasonText = err instanceof Error ? err.message : String(err);
-    log.error('Bootstrap guard snapshot refresh failed: containers keep the previous snapshot', {
-      reason,
-      err: reasonText,
-    });
-    return { state: 'failed', key: null, reason: reasonText };
+    return refused(reason, err);
   }
 }
 
