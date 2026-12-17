@@ -36,18 +36,23 @@ function toAck(row: DeliveredRow): DeliveryAck {
 }
 
 /** null on timeout: the host may still deliver, so callers report "sent; delivery unconfirmed", not failure. */
-export async function awaitDeliveryAck(
-  messageId: string,
-  timeoutMs: number,
-): Promise<DeliveryAck | null> {
-  const deadline = Date.now() + timeoutMs;
-  const first = readRow(messageId);
-  if (first) return toAck(first);
+export async function awaitDeliveryAck(messageId: string, timeoutMs: number): Promise<DeliveryAck | null> {
+  return pollAck(messageId, Date.now() + timeoutMs, false);
+}
 
-  while (Date.now() < deadline) {
-    await new Promise((resolve) => setTimeout(resolve, POLL_INTERVAL_MS));
+/**
+ * An approval gate's answer, or null once `deadlineAtMs` passes. An answer whose read finishes at or after the
+ * deadline is null too: the host closes the card at that instant, and its write can commit after its own clock check.
+ */
+export async function awaitGateAnswer(messageId: string, deadlineAtMs: number): Promise<DeliveryAck | null> {
+  return pollAck(messageId, deadlineAtMs, true);
+}
+
+async function pollAck(messageId: string, deadline: number, strict: boolean): Promise<DeliveryAck | null> {
+  for (let first = true; first || Date.now() < deadline; first = false) {
+    if (!first) await new Promise((resolve) => setTimeout(resolve, POLL_INTERVAL_MS));
     const row = readRow(messageId);
-    if (row) return toAck(row);
+    if (row) return strict && Date.now() >= deadline ? null : toAck(row);
   }
   return null;
 }

@@ -1048,7 +1048,12 @@ describe('buildSessionServicesSnapshot', () => {
         expect(await renderActivation()).not.toContain('propose_render_change');
 
         fs.mkdirSync(`${dirs.DATA_DIR}/approved-run`, { recursive: true });
-        const target = (agentGroups: string[], mode = 'execute', oneOffJobs?: false) => ({
+        const backend = { label: 'Initech backend', plaintextEnv: [] };
+        const target = (
+          agentGroups: string[],
+          mode = 'execute',
+          resources: Record<string, unknown> = { 'srv-aaaaaaaaaaaaaaaaaaaa': backend },
+        ) => ({
           id: 'initech-render',
           label: 'Initech Render',
           kind: 'render',
@@ -1056,12 +1061,12 @@ describe('buildSessionServicesSnapshot', () => {
           agentGroups,
           approvers: ['slack:U0EXAMPLE1'],
           execute: { onecliAgent: 'approved-run-initech-render', adminUserId: 'usr-aaaaaaaaaaaaaaaaaaaa' },
-          resources: { 'srv-aaaaaaaaaaaaaaaaaaaa': { label: 'Initech backend', plaintextEnv: [], oneOffJobs } },
+          resources,
         });
-        const write = (agentGroups: string[], mode?: string, oneOffJobs?: false) =>
+        const write = (agentGroups: string[], mode?: string, resources?: Record<string, unknown>) =>
           fs.writeFileSync(
             `${dirs.DATA_DIR}/approved-run/targets.json`,
-            JSON.stringify({ targets: [target(agentGroups, mode, oneOffJobs)] }),
+            JSON.stringify({ targets: [target(agentGroups, mode, resources)] }),
           );
 
         write(['ag-someone-else']);
@@ -1075,8 +1080,26 @@ describe('buildSessionServicesSnapshot', () => {
         expect(text).toContain('never the owner connection string from Render');
         expect(text).toContain('dashboard steps for a human');
         expect(text).not.toContain('blocked at the gateway');
+        expect(text).toContain('Production (Initech backend): your key deploys Initech backend and reads status');
+        expect(text).not.toContain('a restart of');
 
-        write([ag.id], 'execute', false);
+        write([ag.id], 'execute', {
+          'srv-aaaaaaaaaaaaaaaaaaaa': { ...backend, restarts: true, deploys: true },
+          'srv-bbbbbbbbbbbbbbbbbbbb': { label: 'Initech worker', plaintextEnv: [] },
+          'crn-cccccccccccccccccccc': { label: 'Initech nightly', plaintextEnv: [], restarts: true, deploys: true },
+          'dpg-dddddddddddddddddddd': { label: 'Initech db', plaintextEnv: [] },
+        });
+        const optedIn = await renderActivation();
+        expect(optedIn).toContain(
+          'Production (Initech backend, Initech worker, Initech nightly, Initech db): your key deploys Initech worker and reads status, events and logs. An env-var write or delete, a one-off job, a restart of Initech backend, a deploy of Initech backend, Initech nightly, an auto-deploy toggle, a custom domain or routes go through `propose_render_change`',
+        );
+
+        write([ag.id], 'execute', { 'srv-aaaaaaaaaaaaaaaaaaaa': { ...backend, deploys: true } });
+        expect(await renderActivation()).toContain(
+          'Production (Initech backend): your key reads status, events and logs.',
+        );
+
+        write([ag.id], 'execute', { 'srv-aaaaaaaaaaaaaaaaaaaa': { ...backend, oneOffJobs: false } });
         expect(await renderActivation()).toContain(
           "One-off jobs on Initech backend are blocked at the gateway: don't propose them or try the render CLI; tell the operator.",
         );

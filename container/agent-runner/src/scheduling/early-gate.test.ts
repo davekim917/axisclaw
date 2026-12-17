@@ -2,7 +2,7 @@ import { afterEach, beforeEach, describe, expect, it } from 'bun:test';
 import fs from 'node:fs';
 import path from 'node:path';
 
-import { FAILED_CODEX_HOME } from '../codex-home-sentinel.js';
+import { codexVerdictEnv, FAILED_CODEX_HOME } from '../codex-home-sentinel.js';
 import { resetGuardCorePathsForTest, setGuardCorePathsForTest } from '../guard-core-paths.js';
 import { getInboundDb, getOutboundDb } from '../mailbox/sqlite/connection.js';
 import { getWorkContinuation, queueWorkContinuation } from '../modules/mailbox/index.js';
@@ -17,6 +17,7 @@ import { gateBatchScripts } from './task-script.js';
 /** Allows every script here; the classifier's own verdicts are task-script.test.ts's. */
 const STUB_CORE = new URL('../codex-hooks/__test-fixtures__/guard-core-stub.ts', import.meta.url).pathname;
 const savedCodexHome = process.env.CODEX_HOME;
+const savedVerdict = process.env.NANOCLAW_CODEX_VERDICT;
 const savedWorkgroup = process.env.NANOCLAW_WORKGROUP_ID;
 const runMarker = `/tmp/nanoclaw-early-gate-${process.pid}-runs`;
 const logs: string[] = [];
@@ -291,6 +292,19 @@ describe('early task gate', () => {
     expect(await runEarlyTaskGate(deps)).toEqual({ exit: true });
     expect(gateRows()).toEqual([{ occurrenceId: 't-codex', wakeAgent: false, observation: FAILED_CODEX_HOME }]);
     expect(process.env.CODEX_HOME).toBeUndefined();
+  });
+
+  it('a script that reaches for codex before the full boot is named the launch gate, so the shim refuses it, then the env is restored', async () => {
+    insertRow('t-codex-gate', 'task', {
+      prompt: 'check',
+      script: 'printf \'{"wakeAgent": false, "observation": "%s"}\\n\' "$NANOCLAW_CODEX_VERDICT"',
+    });
+
+    expect(await runEarlyTaskGate(deps)).toEqual({ exit: true });
+    expect(gateRows()).toEqual([
+      { occurrenceId: 't-codex-gate', wakeAgent: false, observation: codexVerdictEnv().NANOCLAW_CODEX_VERDICT },
+    ]);
+    expect(process.env.NANOCLAW_CODEX_VERDICT).toBe(savedVerdict);
   });
 
   it('hands off an idle on_wake=1 provider_fallback_return notice through afterScripts when a scripted fire wakes the agent', async () => {

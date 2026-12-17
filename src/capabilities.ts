@@ -17,7 +17,8 @@ import type { AgentGroup } from './types.js';
 import { gatewayRestHosts, mergeWorkgroupAndGroupSecrets, slackUserTokenSecrets } from './onecli-secrets.js';
 import { GITHUB_APP_SENTINEL, peekGitHubAppTokenExpiry } from './github-app-token.js';
 import { GH_TOKEN_CONTAINER_PATH, githubTokenDeliveredAsEnv } from './github-token-file.js';
-import { snowflakeRunRoles, targetsFor } from './modules/approved-run/targets.js';
+import { appliesTo } from './modules/approved-run/render-request.js';
+import { snowflakeRunRoles, targetsFor, type RenderResource } from './modules/approved-run/targets.js';
 import { isOwnerSafeSlackSession } from './modules/permissions/slack-user-token-gate.js';
 import { getAllMessagingGroups } from './db/messaging-groups.js';
 import { loadPluginScopes, pluginAllowedForWorkgroup } from './plugin-scopes.js';
@@ -355,13 +356,26 @@ function renderProdRouting(agentGroupId: string): string {
       if (t.mode === 'read') {
         return ` ${names}: env reads go through \`render_env_read\` with target \`${t.id}\` (secret values masked); changes to these are not proposed through approved runs.`;
       }
-      const noJobs = Object.values(t.resources)
-        .filter((r) => r.oneOffJobs === false)
-        .map((r) => r.label);
-      const jobsBlocked = noJobs.length
-        ? ` One-off jobs on ${noJobs.join(', ')} are blocked at the gateway: don't propose them or try the render CLI; tell the operator.`
+      const labels = (pick: (r: RenderResource, id: string) => boolean) =>
+        Object.entries(t.resources)
+          .filter(([id, r]) => pick(r, id))
+          .map(([, r]) => r.label)
+          .join(', ');
+      const noJobs = labels((r) => r.oneOffJobs === false);
+      const jobsBlocked = noJobs
+        ? ` One-off jobs on ${noJobs} are blocked at the gateway: don't propose them or try the render CLI; tell the operator.`
         : '';
-      return ` Production (${names}): your key deploys and reads status, events and logs. An env-var write or delete, a one-off job, an auto-deploy toggle, a custom domain or routes go through \`propose_render_change\` with target \`${t.id}\` (a named approver approves a card; batch the calls of one decision, such as several jobs, into one request).${jobsBlocked} Env reads go through \`render_env_read\` (secret values masked); for the database use the scoped login in your \`RENDER_PG_URL_*\` variables, never the owner connection string from Render. Deleting, suspending or creating services or databases, and any other setting, are dashboard steps for a human.`;
+      const ownDeploys = labels((r, id) => r.deploys !== true && appliesTo('deploy', id));
+      const restarts = labels((r, id) => r.restarts === true && appliesTo('restart', id));
+      const deploys = labels((r, id) => r.deploys === true && appliesTo('deploy', id));
+      const writes = [
+        'An env-var write or delete',
+        'a one-off job',
+        ...(restarts ? [`a restart of ${restarts}`] : []),
+        ...(deploys ? [`a deploy of ${deploys}`] : []),
+        'an auto-deploy toggle',
+      ].join(', ');
+      return ` Production (${names}): your key ${ownDeploys ? `deploys ${ownDeploys} and ` : ''}reads status, events and logs. ${writes}, a custom domain or routes go through \`propose_render_change\` with target \`${t.id}\` (a named approver approves a card; batch the calls of one decision, such as several jobs, into one request).${jobsBlocked} Env reads go through \`render_env_read\` (secret values masked); for the database use the scoped login in your \`RENDER_PG_URL_*\` variables, never the owner connection string from Render. Deleting, suspending or creating services or databases, and any other setting, are dashboard steps for a human.`;
     })
     .join('');
 }

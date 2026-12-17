@@ -691,14 +691,18 @@ describe('storage-manager session archive-then-reclaim', () => {
     { status: 'closed', journaled: true, locked: 'stub', mode: 0o555, label: '0555' },
     { status: 'active', journaled: false, locked: 'stub', mode: 0o300, label: '0300' },
     { status: 'active', journaled: false, locked: 'group', mode: 0o555, label: '0555' },
+    { status: 'active', journaled: false, locked: 'host-state', mode: 0o555, label: '0555' },
   ] as const)(
     'refuses a $status session when the $locked dir is mode $label and holds entries',
     ({ status, journaled, locked, mode }) => {
       const dir = makeIdleSession('sess-stub', 31 * DAY);
-      const stub = path.join(dir, 'wg-alpha');
-      fs.mkdirSync(stub);
+      const stub =
+        locked === 'host-state'
+          ? path.join(sessionHostStateDirFor(dir), 'creds', 'snowflake')
+          : path.join(dir, 'wg-alpha');
+      fs.mkdirSync(stub, { recursive: true });
       fs.writeFileSync(path.join(stub, 'CLAUDE.local.md'), 'mount stub');
-      const lockedDir = locked === 'stub' ? stub : path.dirname(dir);
+      const lockedDir = locked === 'group' ? path.dirname(dir) : stub;
       const db = installCentralDb([{ id: 'sess-stub', status, last_active: iso(31 * DAY) }]);
       const rescuesDir = path.join(tmpRoot, 'session-rescues');
       const journalPath = path.join(rescuesDir, SESSION_RECLAIM_JOURNAL_FILENAME);
@@ -1112,6 +1116,25 @@ describe('storage-manager session archival lifecycle', () => {
     expect(fs.existsSync(contextFile)).toBe(false);
     expect(fs.existsSync(sessionHostStateDirFor(dir))).toBe(false);
     expect(fs.existsSync(neighbourState)).toBe(true);
+  });
+
+  it('refuses to archive or remove anything through a linked .context', () => {
+    const dir = seedOne();
+    const outside = path.join(tmpRoot, 'outside-context');
+    fs.mkdirSync(path.join(outside, 'sess-old.state', 'creds', 'aws'), { recursive: true });
+    fs.writeFileSync(path.join(outside, 'sess-old.state', 'creds', 'aws', 'credentials'), 'other tenant');
+    fs.writeFileSync(path.join(outside, 'sess-old.json'), '{}');
+    fs.symlinkSync(outside, path.join(path.dirname(dir), '.context'));
+
+    const report = runApply();
+
+    expect(report.actions.find((a) => a.kind === 'archive-session')?.status).toBe('failed');
+    expect(fs.readFileSync(path.join(outside, 'sess-old.state', 'creds', 'aws', 'credentials'), 'utf8')).toBe(
+      'other tenant',
+    );
+    expect(fs.readFileSync(path.join(outside, 'sess-old.json'), 'utf8')).toBe('{}');
+    expect(fs.existsSync(dir)).toBe(true);
+    expect(sessionStatus(centralDbMock.current!.db, 'sess-old')).toBe('active');
   });
 
   it('never claims the row and keeps the session dir when the state-dir lookup throws', () => {
@@ -3258,6 +3281,12 @@ describe('storage-manager rescue archive round-trip', () => {
     }
     fs.mkdirSync(path.join(dir, 'worktrees', 'repo', 'src'), { recursive: true });
     fs.writeFileSync(path.join(dir, 'worktrees', 'repo', 'src', 'keep.ts'), 'keep me\n');
+    // Spawns stage credentials in the host-owned state dir, which rides in the same archive.
+    const hostState = sessionHostStateDirFor(dir);
+    fs.mkdirSync(path.join(hostState, 'creds', 'aws'), { recursive: true });
+    fs.writeFileSync(path.join(hostState, 'creds', 'aws', 'credentials'), 'secret-material');
+    fs.mkdirSync(path.join(hostState, 'agy-config'), { recursive: true });
+    fs.writeFileSync(path.join(hostState, 'agy-config', 'keep.json'), '{}');
 
     expect(runApply().actions.find((a) => a.kind === 'archive-session')?.status).toBe('applied');
 
@@ -3266,6 +3295,8 @@ describe('storage-manager rescue archive round-trip', () => {
 
     // What the action's safety string promises is excluded:
     expect(fs.existsSync(path.join(restored, 'creds'))).toBe(false);
+    expect(fs.existsSync(path.join(sessionHostStateDirFor(restored), 'creds'))).toBe(false);
+    expect(fs.readFileSync(path.join(sessionHostStateDirFor(restored), 'agy-config', 'keep.json'), 'utf8')).toBe('{}');
     for (const name of excluded) {
       expect(fs.existsSync(path.join(restored, 'worktrees', 'repo', name)), name).toBe(false);
     }

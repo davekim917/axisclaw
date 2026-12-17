@@ -379,7 +379,8 @@ export async function runPreToolUseChain(input: CodexHookInput): Promise<unknown
     createSelfApprovalBlockHook(),
     createBlockSnowflakeConnectorHook(),
     createBlockGitCloneHook(),
-    // The only caller that arms the shared approval claim: the plugin adapter gates the same tool call.
+    // The only caller that arms the shared approval claim: the plugin adapter gates the same tool call. Neither names a
+    // wait, so the two file the same request and share one card.
     createEmailGateHook({ sharedApprovalClaim: true }),
   ];
   const rewrite = createBashCommandRewriteHook();

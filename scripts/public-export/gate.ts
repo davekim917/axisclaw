@@ -473,14 +473,19 @@ export function realScanners(install: InstallPaths): Pick<GateDeps, 'scanTree' |
   };
 }
 
-export function knownPrivateNames(install: InstallPaths, publicNames: string[] = []): string[] {
+/** `lookupPublic: false` asks GitHub nothing and writes no cache: every cloned repository's names count as private. */
+export function knownPrivateNames(
+  install: InstallPaths,
+  publicNames: string[] = [],
+  { lookupPublic = true }: { lookupPublic?: boolean } = {},
+): string[] {
   const problems: string[] = [];
   const registry = loadRegistryIdentifiers(install.dbPath);
   const local = loadLocalIdentifiers(install.identifiersPath);
   const names = new Set([
     ...registry,
     ...loadInstallIdentifiers(install.dbPath, publicRemotes([install.installRoot]), problems, {
-      publicRepositories: githubPublicRepositories(install.installRoot),
+      publicRepositories: lookupPublic ? githubPublicRepositories(install.installRoot) : undefined,
       otherIdentifiers: [...registry, ...local],
     }),
     ...local,

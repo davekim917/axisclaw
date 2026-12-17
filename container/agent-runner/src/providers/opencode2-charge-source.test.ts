@@ -16,7 +16,7 @@ function fixture() {
   provider.exec('PRAGMA journal_mode=WAL');
   const journal = new Database(path.join(dir, 'outbound.db'));
   provider.exec(`CREATE TABLE session_v2 (
-    id TEXT PRIMARY KEY, parent_id TEXT, time_suspended INTEGER, cost REAL NOT NULL DEFAULT 0,
+    id TEXT PRIMARY KEY, title TEXT, parent_id TEXT, time_suspended INTEGER, cost REAL NOT NULL DEFAULT 0,
     tokens_input INTEGER NOT NULL DEFAULT 0, tokens_output INTEGER NOT NULL DEFAULT 0,
     tokens_reasoning INTEGER NOT NULL DEFAULT 0, tokens_cache_read INTEGER NOT NULL DEFAULT 0,
     tokens_cache_write INTEGER NOT NULL DEFAULT 0
@@ -77,7 +77,7 @@ function auxiliary() {
     f.provider.exec("UPDATE event_sequence SET seq=seq+1 WHERE aggregate_id='parent'");
   }
   async function reply(pending: PendingRequest, input: number, stream = false, cost?: number) {
-    const payload = JSON.stringify({ choices: [{text:'sample output'}], usage: {
+    const payload = JSON.stringify({ choices: [{[stream ? 'delta' : 'message']:{content:'sample output'}}], usage: {
       prompt_tokens:input, completion_tokens:0, total_tokens:input, cost,
     }});
     const content = stream ? 'data: ' + payload + '\r\n\r\ndata: [DONE]\r\n\r\n' : payload;
@@ -97,6 +97,41 @@ function auxiliary() {
   }
   return { ...f, capture, spend, request, reply };
 }
+
+it.each(['late', 'failed'])('never credits a title on a %s generation dispatch save across a native checkpoint', async (timing) => {
+  using f = auxiliary();
+  using warn = spyOn(console,'warn').mockImplementation(() => {});
+  openCode2Reservations(f.journal)('parent', new AbortController().signal, 'msg_root');
+  f.provider.exec("INSERT INTO session_message VALUES('msg_root','parent',1,'user','{}')");
+  const title = (await f.capture('title'))!;
+  await f.reply(title, 7, true, 0.125);
+  const gate = Promise.withResolvers<void>();
+  const saving = captureAuxiliary(f.file, {
+    async set(key, value) {
+      await gate.promise;
+      if (timing === 'failed') throw new Error('storage failed');
+      f.provider.prepare('INSERT INTO kv VALUES(?,?)').run(auxiliaryNamespace + key, JSON.stringify(value));
+    },
+  }, f.request('generate'));
+  f.step('native', 2, 4);
+  f.provider.exec("UPDATE event_sequence SET seq=seq+1 WHERE aggregate_id='parent'");
+  expect(f.source.advance('parent')).toMatchObject([{kind:'step'}]);
+  gate.resolve();
+  expect(Boolean(await saving)).toBe(timing === 'late');
+  f.spend(7);
+  const reader = openCode2ChargeSource(f.file, f.journal);
+  expect(reader.advance('parent')).toMatchObject([{kind:'unattributed', model:null}]);
+  expect(warn).toHaveBeenCalledWith(expect.any(String), 'parent', expect.objectContaining({
+    message: 'Missing unique committed OpenCode title match',
+  }));
+  f.spend(7);
+  f.provider.exec("UPDATE session_v2 SET title='sample output' WHERE id='parent'");
+  reader.advance('parent');
+  expect(reader.advance('parent')).toEqual([]);
+  expect(f.journal.query(`SELECT sum(input_tokens) AS tokens, sum(cost_usd) AS cost,
+    sum(turn_credit) AS credit, count(turn_id) AS owned FROM turn_usage WHERE input_tokens=7`).get())
+    .toEqual({ tokens: 14, cost: 0.25, credit: 0, owned: 0 });
+});
 
 it.each(['same window', 'before reply', 'after reply', 'earlier charge', 'near match'])(
   'does not assign indistinguishable generation spend to a title (%s)', async (timing) => {
@@ -155,11 +190,12 @@ it.each([false, true])('requires matching request identities for equal replies (
   if (split) f.source.advance('parent');
   await f.reply(title, 7, true, 0.125);
   f.spend(7);
+  if (!split) f.provider.exec("UPDATE session_v2 SET title='sample output' WHERE id='parent'");
   const fresh = openCode2ChargeSource(f.file, f.journal);
   const rows = fresh.recover('parent');
   expect(rows).toHaveLength(2);
   if (split) {
-    expect(rows.every((row) => row.kind === 'unattributed' && row.model === null)).toBe(true);
+    expect(rows).toMatchObject([{kind:'auxiliary', turnId:null}, {kind:'unattributed', model:null}]);
     expect(warn).toHaveBeenCalled();
   } else {
     expect(rows).toEqual(expect.arrayContaining([
@@ -181,10 +217,13 @@ it('matches charged JSON and fragmented SSE by request ID across a checkpoint an
   await f.reply(fast, 11, false, 0.125);
   f.spend(11);
   const early = f.source.advance('parent');
-  // At this checkpoint the title is still a competing candidate without a captured price.
-  expect(early).toMatchObject([{kind:'unattributed',model:null,usage:{input:11}}]);
+  expect(early).toMatchObject([{kind:'auxiliary',requestId:fast.id,turnId:null,usage:{input:11}}]);
   f.provider.exec("INSERT INTO session_message VALUES('next','parent',2,'user','{}')");
   await f.reply(delayed, 13, true, 0.125);
+  f.step('native', 3, 4);
+  f.provider.exec("UPDATE event_sequence SET seq=seq+1 WHERE aggregate_id='parent'");
+  f.source.advance('parent');
+  f.provider.exec("UPDATE session_v2 SET title='sample output' WHERE id='parent'");
   f.spend(13);
   f.journal.exec("CREATE TRIGGER offline BEFORE INSERT ON turn_usage BEGIN SELECT RAISE(ABORT,'offline'); END");
   expect(() => f.source.advance('parent')).toThrow('offline');
@@ -193,9 +232,9 @@ it('matches charged JSON and fragmented SSE by request ID across a checkpoint an
   expect(fresh.advance('parent')).toMatchObject([{
     kind:'auxiliary', requestId:delayed.id,turnId:owner.turnId, model:'sample/blue',usage:{input:13},
   }]);
-  expect(fresh.recover('parent')).toHaveLength(2);
+  expect(fresh.recover('parent')).toHaveLength(3);
   expect(fresh.advance('parent')).toEqual([]);
-  expect(f.journal.query("SELECT turn_id,turn_credit,supplemental,input_tokens FROM turn_usage ORDER BY id").all()).toEqual([
+  expect(f.journal.query("SELECT turn_id,turn_credit,supplemental,input_tokens FROM turn_usage WHERE input_tokens!=4 ORDER BY id").all()).toEqual([
     {turn_id:null,turn_credit:0,supplemental:0,input_tokens:11},
     {turn_id:owner.turnId,turn_credit:0,supplemental:1,input_tokens:13},
   ]);

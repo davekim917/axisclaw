@@ -35,6 +35,7 @@ function registerSweepRepoFenceDuties(): void {
       try {
         const { sweepAwaitingReasonRejects } = await import('../approvals/index.js');
         await sweepAwaitingReasonRejects();
+        // eslint-disable-next-line no-catch-all/no-catch-all -- refuse to let one sweep duty's failure stop the rest: logged, and the next tick runs it again.
       } catch (err) {
         log.error('Reject-with-reason sweep failed', { err });
       }
@@ -49,6 +50,7 @@ function registerSweepRepoFenceDuties(): void {
       try {
         const { sweepHostApprovals } = await import('../approvals/primitive.js');
         await sweepHostApprovals();
+        // eslint-disable-next-line no-catch-all/no-catch-all -- refuse to let one sweep duty's failure stop the rest: logged, and the next tick runs it again.
       } catch (err) {
         log.error('Host approval expiry sweep failed', { err });
       }
@@ -63,8 +65,16 @@ function registerSweepRepoFenceDuties(): void {
       try {
         const { expireOverdueGates } = await import('../bash-gate/index.js');
         await expireOverdueGates();
+        // eslint-disable-next-line no-catch-all/no-catch-all -- refuse to let one sweep duty's failure stop the rest: logged, and the next tick runs it again.
       } catch (err) {
         log.error('Gate expiry sweep failed', { err });
+      }
+      try {
+        const { expireOverduePostCards } = await import('../post-as-owner/index.js');
+        await expireOverduePostCards();
+        // eslint-disable-next-line no-catch-all/no-catch-all -- refuse to let one sweep duty's failure stop the rest: logged, and the next tick runs it again.
+      } catch (err) {
+        log.error('Post card expiry sweep failed', { err });
       }
     },
   });

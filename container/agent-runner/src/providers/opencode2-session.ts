@@ -1,5 +1,6 @@
 import { setTimeout as delay } from 'node:timers/promises';
 import { untilAborted } from './opencode2-lease.js';
+import permissions from './opencode2-permissions.json' with { type: 'json' };
 import { ProviderRequestRejectedError } from './types.js';
 
 type Model = { providerID: string; id: string; variant?: string };
@@ -36,6 +37,7 @@ export type RuntimeClient = {
       options: Options,
     ): Promise<Owner & { id: string }>;
     interrupt(input: Owner, options: Options): Promise<unknown>;
+    active(options: Options): Promise<Record<string, unknown>>;
     inbox: { cancel(input: Owner & { inboxID: string }, options: Options): Promise<void> };
     form: {
       list(input: Owner, options: Options): Promise<Form[]>;
@@ -64,7 +66,7 @@ export type RuntimeClient = {
     session: { wait(input: Owner, options: Options): Promise<void> };
     job: {
       list(
-        input: Owner & { descendants: true; status: 'running' },
+        input: (Owner & { descendants: true; status: 'running' }) | { status: 'running' },
         options: Options,
       ): Promise<{ id: string; kind: string; childSessionID?: string; shellID?: string; time: { started: number } }[]>;
       cancel(input: { id: string }, options: Options): Promise<void>;
@@ -79,8 +81,8 @@ export function rules(taskList: boolean): Rule[] {
   return [
     { action: 'external_directory', resource: '*', effect: 'allow' },
     { action: 'shell', resource: '*', effect: 'ask' },
-    { action: 'question', resource: '*', effect: 'deny' },
-    { action: 'todowrite', resource: '*', effect: taskList ? 'deny' : 'allow' },
+    ...permissions.deny.map((action): Rule => ({ action, resource: '*', effect: 'deny' })),
+    ...permissions.taskList.map((action): Rule => ({ action, resource: '*', effect: taskList ? 'deny' : 'allow' })),
   ];
 }
 
@@ -150,19 +152,7 @@ export function interactions(
     seen.add(key);
     const allow =
       !request.metadata?.required &&
-      [
-        'shell',
-        'external_directory',
-        'edit',
-        'read',
-        'glob',
-        'grep',
-        'skill',
-        'websearch',
-        'webfetch',
-        'subagent',
-        ...(taskList ? [] : ['todowrite']),
-      ].includes(request.action);
+      [...permissions.allow, ...(taskList ? [] : permissions.taskList)].includes(request.action);
     await client.permission.reply(
       { sessionID: request.sessionID, requestID: request.id, decision: allow ? 'once' : 'reject' },
       options,
@@ -200,17 +190,18 @@ export function interactions(
     const deadline = AbortSignal.any([signal, AbortSignal.timeout(10000)]);
     await untilAborted(fn({ signal: deadline }), deadline);
   }
-  function drain(recovering = false) {
+  // Includes the location's pending permissions: a background child can ask after its parent's turn has ended.
+  function drain() {
     return bounded(async (options) => {
       const [asks, local, global, locationRequests] = await Promise.all([
         client.permission.list({ sessionID }, options),
         client.session.form.list({ sessionID }, options),
         client.form.list({ location: { directory } }, options),
-        recovering ? client.permission.request.list({ location: { directory } }, options) : undefined,
+        client.permission.request.list({ location: { directory } }, options),
       ]);
       options.signal.throwIfAborted();
       for (const request of asks) await permission(request, options);
-      if (locationRequests?.location.directory === directory) {
+      if (locationRequests.location.directory === directory) {
         for (const request of locationRequests.data) await permission(request, options);
       }
       for (const item of local) await form(item, undefined, options);
@@ -222,7 +213,7 @@ export function interactions(
     async waitForIdle() {
       // A permission or form can open after the last SSE event. The session cannot go idle until we reply.
       const idle = client.experimental.session.wait({ sessionID }, { signal }).then(() => true);
-      while (!(await Promise.race([idle, delay(200, false, { signal })]))) await drain(true);
+      while (!(await Promise.race([idle, delay(200, false, { signal })]))) await drain();
     },
     async handle(event: StreamEvent) {
       if (event.type === 'permission.asked') await bounded((options) => permission(event.data as Request, options));

@@ -117,6 +117,17 @@ export function copyPlace(copy: ApprovalCardCopy): CardPlace {
  * only open cards; one that cannot be deleted is closed in place like any other. `outcome`, the part of `newBody`
  * after the card's own text, is what a card that keeps its layout when closed (Discord's) shows in place of its buttons.
  */
+/** Slack's `message_not_found` and Discord's Unknown Message (10008): the card is no longer there to close. */
+export function cardMessageGone(err: unknown): boolean {
+  const e = err as { code?: unknown; data?: { error?: unknown }; message?: unknown } | null;
+  return (
+    e?.data?.error === 'message_not_found' ||
+    e?.code === 10008 ||
+    e?.code === 'message_not_found' ||
+    (typeof e?.message === 'string' && /\bmessage_not_found\b|Unknown Message/.test(e.message))
+  );
+}
+
 export async function closeCardPlace(
   adapter: ChannelDeliveryAdapter,
   approvalId: string,

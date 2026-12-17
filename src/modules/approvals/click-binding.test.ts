@@ -957,7 +957,7 @@ describe('a copy of the card in a DM', () => {
     const held = (await getPendingApproval('appr-copy'))!;
     await closeDb();
 
-    await expect(editApprovalCard(held, 'answered')).resolves.toBeUndefined();
+    await expect(editApprovalCard(held, 'answered')).resolves.toBe(true);
 
     expect(edited()).toEqual(['real-card', 'copy-card']);
   });

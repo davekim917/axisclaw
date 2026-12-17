@@ -108,7 +108,7 @@ export function setStickyModel(model: string): void {
   setValue(STICKY_MODEL_KEY, model);
 }
 
-export function clearStickyModel(): void {
+function clearStickyModel(): void {
   deleteValue(STICKY_MODEL_KEY);
 }
 
@@ -628,4 +628,43 @@ export function dropCarriedScriptWakes(occurrenceIds: string[]): void {
   const before = Object.keys(wakes).length;
   for (const id of occurrenceIds) delete wakes[id];
   if (Object.keys(wakes).length !== before) writeCarriedScriptWakes(wakes);
+}
+
+function readJsonArray<T>(key: string): T[] {
+  const raw = getValue(key);
+  if (raw === undefined) return [];
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    return Array.isArray(parsed) ? (parsed as T[]) : [];
+    // eslint-disable-next-line no-catch-all/no-catch-all -- deny: a corrupt value reads as empty and is logged; a paused fire's row is still pending, so it re-runs without its note
+  } catch (err) {
+    console.error(
+      `[agent-runner] Ignoring unreadable session state ${key}: ${err instanceof Error ? err.message : String(err)}`,
+    );
+    return [];
+  }
+}
+
+export interface TaskPreemption {
+  at: string;
+  sessionId: string | null;
+  taskIds: string[];
+  personMessageIds: string[];
+  waitMs: number;
+  cut: string[];
+}
+
+const PREEMPTIONS_KEY = 'task_preemptions';
+const PREEMPTIONS_KEPT = 200;
+
+/** Durable record of each preemption (the container log is lost on exit), newest last, for later measurement. */
+export function recordTaskPreemption(entry: TaskPreemption): void {
+  setValue(
+    PREEMPTIONS_KEY,
+    JSON.stringify([...readJsonArray<TaskPreemption>(PREEMPTIONS_KEY), entry].slice(-PREEMPTIONS_KEPT)),
+  );
+}
+
+export function getTaskPreemptions(): TaskPreemption[] {
+  return readJsonArray<TaskPreemption>(PREEMPTIONS_KEY);
 }

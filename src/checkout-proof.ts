@@ -180,7 +180,7 @@ export function isRegenerableNodeModules(
   return false;
 }
 
-export function git(
+function git(
   cwd: string,
   args: string[],
   env: NodeJS.ProcessEnv = {},

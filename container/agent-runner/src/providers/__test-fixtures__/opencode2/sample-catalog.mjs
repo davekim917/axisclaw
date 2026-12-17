@@ -2,7 +2,7 @@ import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import { createInterface } from 'node:readline';
 const env = process.env;
-const names = env.LABEL ? ['inspect', 'ungranted'] : ['inspect'];
+const names = env.TOOLS ? env.TOOLS.split(',') : env.LABEL ? ['inspect', 'ungranted'] : ['inspect'];
 if (env.LABEL)
   fs.appendFileSync(
     '/tmp/starts',

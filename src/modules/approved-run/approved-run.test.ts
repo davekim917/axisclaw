@@ -1908,11 +1908,42 @@ describe('Render targets', () => {
     expect(await getPendingApprovalsByAction(APPROVED_RUN_ACTION)).toHaveLength(1);
   });
 
-  it('refuses a target whose oneOffJobs is not a boolean', async () => {
-    writeRenderTarget(['ag-1'], 'execute', { label: 'Acme backend', plaintextEnv: [], oneOffJobs: 'no' });
+  it.each([
+    ['oneOffJobs', 'no'],
+    ['restarts', 'yes'],
+    ['deploys', 1],
+  ])('refuses a target whose %s is not a boolean', async (flag, value) => {
+    writeRenderTarget(['ag-1'], 'execute', { label: 'Acme backend', plaintextEnv: [], [flag]: value });
     await proposeRender(SET_SECRET);
     expect(await getPendingApprovalsByAction(APPROVED_RUN_ACTION)).toEqual([]);
     expect(notes().at(-1)).toContain('resources is invalid');
+  });
+
+  it('sends a deploy and a restart a resource opted into exactly as the card showed, and refuses them on one that has not', async () => {
+    const calls = [
+      { method: 'POST', path: `/v1/services/${SRV}/deploys`, body: { clearCache: 'clear' } },
+      { method: 'POST', path: `/v1/services/${SRV}/restart` },
+    ];
+    await proposeRender({ calls });
+    expect(await getPendingApprovalsByAction(APPROVED_RUN_ACTION)).toEqual([]);
+    expect(notes().at(-1)).toContain(`call 1: deploys of Acme backend (${SRV}) are not enabled on this target`);
+
+    writeRenderTarget(['ag-1'], 'execute', { label: 'Acme backend', plaintextEnv: [], restarts: false, deploys: true });
+    await proposeRender({ calls });
+    expect(await getPendingApprovalsByAction(APPROVED_RUN_ACTION)).toEqual([]);
+    expect(notes().at(-1)).toContain(`call 2: restarts of Acme backend (${SRV}) are not enabled on this target`);
+
+    writeRenderTarget(['ag-1'], 'execute', { label: 'Acme backend', plaintextEnv: [], restarts: true, deploys: true });
+    await proposeRender({ calls });
+    const card = await onlyCard();
+    expect(card.question).toContain('clearing the build cache first');
+    expect(card.question).toContain(`POST /v1/services/${SRV}/restart`);
+    await resolveChoice(card, 'run', ALICE);
+    await runsSettled();
+    expect(sent).toEqual([
+      { method: 'POST', path: calls[0].path, body: { clearCache: 'clear' } },
+      { method: 'POST', path: calls[1].path, body: null },
+    ]);
   });
 
   it('refuses a batch holding one call outside the operation list, without a card', async () => {

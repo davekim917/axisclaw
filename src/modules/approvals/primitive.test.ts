@@ -17,7 +17,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { closeDb, initMigratedTestDb } from '../../db/index.js';
 import { createAgentGroup } from '../../db/agent-groups.js';
 import { createMessagingGroup } from '../../db/messaging-groups.js';
-import { createSession, getPendingApprovalsByAction } from '../../db/sessions.js';
+import { createSession, deletePendingApproval, getPendingApprovalsByAction } from '../../db/sessions.js';
 import {
   setDeliveryAdapter,
   settleSessionStatusAfterPublicDelivery,
@@ -171,6 +171,60 @@ describe('requestApproval delivery failure', () => {
       conversation: { channelType: DM_CHANNEL, platformId: DM_PLATFORM, threadId: null },
       waitWhenElsewhere: true,
     });
+  });
+});
+
+describe('a card whose deadline passes while what goes before it posts', () => {
+  it('is not posted, and the agent is told why', async () => {
+    const delivered: string[] = [];
+    setDeliveryAdapter({
+      async deliver(_channel, _platform, _thread, _kind, content) {
+        delivered.push((JSON.parse(content as string) as { type?: string }).type ?? 'before');
+        await new Promise((resolve) => setTimeout(resolve, 80));
+        return 'pm-before';
+      },
+    });
+
+    const outcome = await requestApprovalOutcome({
+      session,
+      agentName: 'Agent',
+      action: 'test_action',
+      payload: { key: 'value' },
+      title: 'Test Approval',
+      question: 'Approve the thing?',
+      before: { text: 'The attachment', files: [{ filename: 'report.csv', data: Buffer.from('a,b') }] },
+      expiresAt: new Date(Date.now() + 40).toISOString(),
+    });
+
+    expect(outcome).toBe('failed');
+    expect(delivered).toEqual(['before']);
+    expect(await getPendingApprovalsByAction('test_action')).toHaveLength(0);
+    expect(lastNotifyText()).toMatch(/approval window ran out before the card could be posted/);
+  });
+});
+
+describe('a card whose row goes while it is being posted', () => {
+  it('is taken down once posted, leaving no button nothing can honour', async () => {
+    const deleted: string[] = [];
+    setDeliveryAdapter({
+      async deliver() {
+        for (const row of await getPendingApprovalsByAction('test_action'))
+          await deletePendingApproval(row.approval_id);
+        return 'pm-late';
+      },
+      async deleteMessage(_channel, _platform, _thread, messageId) {
+        deleted.push(messageId);
+      },
+    });
+    await requestApprovalOutcome({
+      session,
+      agentName: 'Agent',
+      action: 'test_action',
+      payload: { key: 'value' },
+      title: 'Test Approval',
+      question: 'Approve the thing?',
+    });
+    expect(deleted).toEqual(['pm-late']);
   });
 });
 

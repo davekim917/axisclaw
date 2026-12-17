@@ -7,6 +7,7 @@
  * writable.
  */
 import { describe, it, expect, beforeEach, afterEach } from 'bun:test';
+import { spawnSync } from 'child_process';
 import fs from 'fs';
 import os from 'os';
 import path from 'path';
@@ -15,6 +16,7 @@ import {
   buildRuntimeConfigForTest,
   codexRuntimeEnv,
   completeDeferredCodexRegistration,
+  installCodexPluginPlans,
   planCodexPluginRegistration,
   projectCodexPluginConfigForTest,
   readCodexConfigToml,
@@ -27,7 +29,14 @@ import {
   verifyCodexHookTrust,
 } from './codex-companion-setup.js';
 import { type AppServer, parseTomlTableHeader } from './providers/codex-app-server.js';
-import { FAILED_CODEX_HOME, PENDING_CODEX_HOME } from './codex-home-sentinel.js';
+import {
+  codexVerdictEnv,
+  FAILED_CODEX_HOME,
+  PENDING_CODEX_HOME,
+  requireRegisteredCodexHome,
+  writeCodexRegistrationVerdict,
+} from './codex-home-sentinel.js';
+import { registeredCodexHome } from './codex-plugin-registration.js';
 import { allowSubprocess } from './test-hermeticity.js';
 
 describe('parseTomlTableHeader', () => {
@@ -1054,7 +1063,7 @@ describe('verifyCodexHookTrust', () => {
 const FAKE_PLUGIN_CODEX = `#!/usr/bin/env bash
 printf '%s\\t%s\\n' "$CODEX_HOME" "$*" >>"$FAKE_CODEX_LOG"
 if [ "$2" = add ]; then
-  [ "$3" = "\${FAKE_PLUGIN_ADD_FAILS:-}" ] && { echo "plugin add exploded" >&2; exit 1; }
+  case ",\${FAKE_PLUGIN_ADD_FAILS:-}," in *",$3,"*) echo "plugin add exploded" >&2; exit 1 ;; esac
   mkdir -p "$CODEX_HOME/plugins/cache/$3"
   awk '/^\\[/{ skip = ($0 ~ /^\\[hooks\\.state/) } !skip' "$CODEX_HOME/config.toml" >"$CODEX_HOME/config.toml.new"
   mv "$CODEX_HOME/config.toml.new" "$CODEX_HOME/config.toml"
@@ -1064,7 +1073,7 @@ fi
 exit 0
 `;
 
-allowSubprocess(['codex']);
+allowSubprocess(['codex', process.execPath]);
 
 describe('deferred Codex plugin registration', () => {
   let root: string;
@@ -1073,6 +1082,7 @@ describe('deferred Codex plugin registration', () => {
   let log: string;
   const savedPath = process.env.PATH;
   const savedFails = process.env.FAKE_PLUGIN_ADD_FAILS;
+  const savedVerdict = process.env.NANOCLAW_CODEX_VERDICT;
   const pluginHookKey = (entry: string, marketplace: string) =>
     `${entry}@${marketplace}:hooks/hooks.json:pre_tool_use:0:0`;
   /** Trust keys present in a home's config.toml. */
@@ -1123,6 +1133,8 @@ describe('deferred Codex plugin registration', () => {
   afterEach(() => {
     process.env.PATH = savedPath;
     delete process.env.FAKE_CODEX_LOG;
+    if (savedVerdict === undefined) delete process.env.NANOCLAW_CODEX_VERDICT;
+    else process.env.NANOCLAW_CODEX_VERDICT = savedVerdict;
     if (savedFails === undefined) delete process.env.FAKE_PLUGIN_ADD_FAILS;
     else process.env.FAKE_PLUGIN_ADD_FAILS = savedFails;
     fs.rmSync(root, { recursive: true, force: true });
@@ -1134,6 +1146,8 @@ describe('deferred Codex plugin registration', () => {
     expect(fs.existsSync(PENDING_CODEX_HOME)).toBe(false);
     expect(path.basename(env.NANOCLAW_CODEX_REGISTER)).toBe('codex-plugin-registration.ts');
     expect(fs.existsSync(env.NANOCLAW_CODEX_REGISTER)).toBe(true);
+    expect(env.NANOCLAW_CODEX_VERDICT).toBe(env.NANOCLAW_CODEX_REGISTER);
+    expect(codexVerdictEnv()).toEqual({ NANOCLAW_CODEX_VERDICT: env.NANOCLAW_CODEX_REGISTER });
     expect(codexRuntimeEnv(FAILED_CODEX_HOME)).toEqual({ CODEX_HOME: FAILED_CODEX_HOME });
   });
 
@@ -1169,16 +1183,14 @@ describe('deferred Codex plugin registration', () => {
     ]);
   });
 
-  it('refuses when a plugin with hooks fails to add: throws, leaves the home unready, and the next call retries', () => {
+  it('refuses when a plugin fails to add: throws, records a failed verdict, and the next call retries', () => {
     addPlugin('humanizer', 'humanizer', 'humanizer');
     process.env.FAKE_PLUGIN_ADD_FAILS = 'humanizer@humanizer';
 
     expect(() =>
       completeDeferredCodexRegistration({ home, pluginsRoot, fallbackHomes: [], systemHooksPath: SYSTEM_HOOKS }),
-    ).toThrow(
-      /plugin registration failed for humanizer, whose hooks would not run: humanizer: plugin add failed — plugin add exploded/,
-    );
-    expect(fs.existsSync(path.join(home, '.nanoclaw-plugins-registered'))).toBe(false);
+    ).toThrow(/^plugin registration failed: humanizer: plugin add failed — plugin add exploded$/);
+    expect(() => requireRegisteredCodexHome(home)).toThrow(/plugin add exploded/);
 
     delete process.env.FAKE_PLUGIN_ADD_FAILS;
     expect(
@@ -1187,26 +1199,66 @@ describe('deferred Codex plugin registration', () => {
     expect(codexCalls().filter((line) => line.endsWith('plugin add humanizer@humanizer'))).toHaveLength(2);
   });
 
-  it('completes when only a plugin without hooks fails to add: the home loses its skills, not a guard', () => {
-    addPlugin('humanizer', 'humanizer', 'humanizer');
-    addPlugin('skills-only', 'skills-only', 'skills-only', undefined, false);
-    process.env.FAKE_PLUGIN_ADD_FAILS = 'skills-only@skills-only';
+  /** A plugin whose `.codex-plugin/plugin.json` names `./hooks/hooks.json`, written verbatim. */
+  function addPluginWithHooksFile(name: string, hooksFile: string): void {
+    const dir = path.join(pluginsRoot, name);
+    fs.mkdirSync(path.join(dir, '.agents', 'plugins'), { recursive: true });
+    fs.writeFileSync(path.join(dir, '.agents', 'plugins', 'marketplace.json'), JSON.stringify({ name }));
+    fs.mkdirSync(path.join(dir, '.codex-plugin'), { recursive: true });
+    fs.writeFileSync(
+      path.join(dir, '.codex-plugin', 'plugin.json'),
+      JSON.stringify({ name, hooks: './hooks/hooks.json' }),
+    );
+    fs.mkdirSync(path.join(dir, 'hooks'), { recursive: true });
+    fs.writeFileSync(path.join(dir, 'hooks', 'hooks.json'), hooksFile);
+  }
+  const hooksOn = (event: string) =>
+    JSON.stringify({ hooks: { [event]: [{ hooks: [{ type: 'command', command: 'cat always-on.md' }] }] } });
 
-    expect(
+  it.each([
+    ['a PreToolUse hook', (name: string) => addPluginWithHooksFile(name, hooksOn('PreToolUse'))],
+    ['only a SessionStart hook', (name: string) => addPluginWithHooksFile(name, hooksOn('SessionStart'))],
+    ['no hooks at all', (name: string) => addPlugin(name, name, name, undefined, false)],
+  ])('refuses when a plugin with %s fails to add', (_label, add) => {
+    add('broken');
+    process.env.FAKE_PLUGIN_ADD_FAILS = 'broken@broken';
+
+    expect(() =>
       completeDeferredCodexRegistration({ home, pluginsRoot, fallbackHomes: [], systemHooksPath: SYSTEM_HOOKS }),
-    ).toBe(home);
-    expect(fs.existsSync(path.join(home, '.nanoclaw-plugins-registered'))).toBe(true);
-    expect(trustedKeys(home)).toContain(pluginHookKey('humanizer', 'humanizer'));
+    ).toThrow(/^plugin registration failed: broken: plugin add failed — plugin add exploded$/);
+    expect(() => requireRegisteredCodexHome(home)).toThrow(/plugin add exploded/);
   });
 
-  it('refuses when the trust re-sync after registration fails, and marks nothing registered', () => {
+  it('refuses naming every plugin that failed, with its own error', () => {
+    addPlugin('skills-only', 'skills-only', 'skills-only', undefined, false);
+    addPluginWithHooksFile('guarded', hooksOn('Stop'));
+    process.env.FAKE_PLUGIN_ADD_FAILS = 'skills-only@skills-only,guarded@guarded';
+
+    expect(() =>
+      completeDeferredCodexRegistration({ home, pluginsRoot, fallbackHomes: [], systemHooksPath: SYSTEM_HOOKS }),
+    ).toThrow(
+      'plugin registration failed: guarded: plugin add failed — plugin add exploded; ' +
+        'skills-only: plugin add failed — plugin add exploded',
+    );
+  });
+
+  it('the registration CLI confirms a home this container registered without running codex', async () => {
+    addPlugin('humanizer', 'humanizer', 'humanizer');
+    completeDeferredCodexRegistration({ home, pluginsRoot, fallbackHomes: [], systemHooksPath: SYSTEM_HOOKS });
+    const calls = codexCalls().length;
+
+    expect(await registeredCodexHome(home)).toBe(home);
+    expect(codexCalls()).toHaveLength(calls);
+  });
+
+  it('refuses when the trust re-sync after registration fails, and records the failure', () => {
     addPlugin('humanizer', 'humanizer', 'humanizer');
     process.env.FAKE_BLOCK_TRUST_WRITE = '1';
     try {
       expect(() =>
         completeDeferredCodexRegistration({ home, pluginsRoot, fallbackHomes: [], systemHooksPath: SYSTEM_HOOKS }),
       ).toThrow(/could not write Codex hook trust entries/);
-      expect(fs.existsSync(path.join(home, '.nanoclaw-plugins-registered'))).toBe(false);
+      expect(() => requireRegisteredCodexHome(home)).toThrow(/hook trust sync failed/);
     } finally {
       delete process.env.FAKE_BLOCK_TRUST_WRITE;
     }
@@ -1342,7 +1394,7 @@ describe('deferred Codex plugin registration', () => {
     expect(fs.existsSync(pin)).toBe(true);
   });
 
-  it.skipIf(process.getuid?.() === 0)('reports pins it cannot remove and still readies every home', () => {
+  it.skipIf(process.getuid?.() === 0)('reports pins it cannot remove, and records failed verdicts for every home it could not clear', () => {
     addPlugin('humanizer', 'humanizer', 'humanizer');
     const fallback = stageFallback('fallback-1');
     const pinDirs = [home, fallback].map((dir) => path.dirname(pinBaseline(dir)));
@@ -1351,10 +1403,12 @@ describe('deferred Codex plugin registration', () => {
     try {
       const result = setupCodexPrimaryRuntime([fallback], { home, pluginsRoot });
 
-      expect(result.errors.map((error) => error.split(':')[0])).toEqual(pinDirs);
+      expect(result.errors.map((error) => error.split(':')[0])).toEqual([pinDirs[0], fallback]);
       expect(result.registered).toEqual(['humanizer']);
-      expect(result.projectedFallbacks).toEqual([fallback]);
+      expect(result.projectedFallbacks).toEqual([]);
       expect(trustedKeys(home)).toEqual([pluginHookKey('humanizer', 'humanizer')]);
+      expect(() => requireRegisteredCodexHome(home)).toThrow(/\.hook-trust: not cleared/);
+      expect(() => requireRegisteredCodexHome(fallback)).toThrow(/\.hook-trust: not cleared/);
     } finally {
       for (const dir of pinDirs) fs.chmodSync(dir, 0o700);
     }
@@ -1381,6 +1435,35 @@ describe('deferred Codex plugin registration', () => {
       `plugin marketplace add ${path.join(pluginsRoot, 'humanizer')}`,
       'plugin add humanizer@humanizer',
     ]);
+  });
+
+  it('a Codex-primary boot names the launch gate and records a failed verdict naming the plugin and its error, without throwing', () => {
+    addPlugin('bootstrap', 'bootstrap-workflow-agents', 'example-bootstrap', 'workflow-agents');
+    process.env.FAKE_PLUGIN_ADD_FAILS = 'bootstrap-workflow-agents@example-bootstrap';
+
+    expect(() => setupCodexPrimaryRuntime([], { home, pluginsRoot })).not.toThrow();
+    expect(process.env.NANOCLAW_CODEX_VERDICT).toBe(codexVerdictEnv().NANOCLAW_CODEX_VERDICT);
+    expect(() => requireRegisteredCodexHome(home)).toThrow(
+      `Codex refused under ${home}: plugin registration failed: bootstrap/bootstrap-workflow-agents: plugin add failed — plugin add exploded`,
+    );
+  });
+
+  it('a Codex-primary fallback home that misses the plugin tables fails its own verdict and the home it falls back from', () => {
+    addPlugin('skills-only', 'skills-only', 'skills-only', undefined, false);
+    const ready = path.join(root, 'fallback-ready');
+    const broken = path.join(root, 'fallback-broken');
+    fs.mkdirSync(ready);
+    fs.mkdirSync(broken);
+    blockConfigWrites(broken);
+
+    const result = setupCodexPrimaryRuntime([ready, broken], { home, pluginsRoot, snapshotRoot: null });
+
+    expect(result.projectedFallbacks).toEqual([ready]);
+    expect(() => requireRegisteredCodexHome(ready)).not.toThrow();
+    expect(() => requireRegisteredCodexHome(broken)).toThrow(/the plugin tables were not projected here: /);
+    expect(() => requireRegisteredCodexHome(home)).toThrow(
+      new RegExp(`plugin registration failed: fallback ${broken} missed the plugin tables: `),
+    );
   });
 
   /** The host's snapshot of one repo: `<repo>/<marketplace>/<entry>/<version>/`, as `codex plugin add` lays it out. */
@@ -1515,5 +1598,155 @@ describe('deferred Codex plugin registration', () => {
     walk(installed);
     expect(gitEntries).toEqual([]);
     expect(fs.existsSync(path.join(pluginsRoot, 'humanizer', '.git', 'HEAD'))).toBe(true);
+  });
+
+  /** Leaves a read-only config.toml.tmp behind, so the next config.toml write in `home` fails. */
+  function blockConfigWrites(codexHome: string): void {
+    fs.writeFileSync(path.join(codexHome, 'config.toml.tmp'), 'leftover');
+    fs.chmodSync(path.join(codexHome, 'config.toml.tmp'), 0o400);
+  }
+
+  it('gives every plugin of a failed snapshot batch its own record, with the original error', () => {
+    addPlugin('humanizer', 'humanizer', 'humanizer');
+    addPlugin('other', 'other', 'other');
+    const snapshotRoot = path.join(root, 'snapshots');
+    addSnapshot(snapshotRoot, 'humanizer', 'humanizer', 'humanizer', 'bun guard.ts');
+    addSnapshot(snapshotRoot, 'other', 'other', 'other', 'bun guard.ts');
+    blockConfigWrites(home);
+
+    const { failures } = installCodexPluginPlans(home, pluginsRoot, planCodexPluginRegistration(pluginsRoot), {
+      snapshotRoot,
+    });
+
+    expect(failures.map((failure) => failure.name)).toEqual(['humanizer', 'other']);
+    expect(new Set(failures.map((failure) => failure.error)).size).toBe(1);
+    expect(failures[0].error).toMatch(/^snapshot link not enabled in config\.toml — /);
+  });
+
+  it.each([
+    ['a plugin', '{ not json', 'broken', (dir: string) => dir],
+    ['a monorepo sub-plugin', '{ not json', 'bootstrap/broken', (dir: string) => path.join(dir, 'plugins', 'broken')],
+    ['a plugin', '{}', 'broken', (dir: string) => dir],
+    ['a monorepo sub-plugin', '{"name":7}', 'bootstrap/broken', (dir: string) => path.join(dir, 'plugins', 'broken')],
+  ])('refuses when %s carries the Codex manifest %s', (_label, manifest, name, pluginDirOf) => {
+    const repo = path.join(pluginsRoot, name.split('/')[0]);
+    fs.mkdirSync(path.join(repo, '.agents', 'plugins'), { recursive: true });
+    fs.writeFileSync(path.join(repo, '.agents', 'plugins', 'marketplace.json'), JSON.stringify({ name: 'm' }));
+    const pluginDir = pluginDirOf(repo);
+    fs.mkdirSync(path.join(pluginDir, '.codex-plugin'), { recursive: true });
+    fs.writeFileSync(path.join(pluginDir, '.codex-plugin', 'plugin.json'), manifest);
+
+    expect(() =>
+      completeDeferredCodexRegistration({ home, pluginsRoot, fallbackHomes: [], systemHooksPath: SYSTEM_HOOKS }),
+    ).toThrow(
+      new RegExp(
+        `plugin registration failed: ${name}: unreadable Codex manifest`,
+      ),
+    );
+  });
+
+  it.each([
+    ['the link itself', () => fs.writeFileSync(path.join(home, 'plugins'), 'a file where the plugin cache goes'), 'snapshot link failed'],
+    ['enabling the link in config.toml', () => blockConfigWrites(home), 'snapshot link not enabled'],
+  ])('refuses when a snapshotted plugin fails at %s', (_label, block, error) => {
+    addPlugin('humanizer', 'humanizer', 'humanizer', undefined, false);
+    const snapshotRoot = path.join(root, 'snapshots');
+    addSnapshot(snapshotRoot, 'humanizer', 'humanizer', 'humanizer', 'bun guard.ts --built');
+    block();
+
+    expect(() =>
+      completeDeferredCodexRegistration({ home, pluginsRoot, fallbackHomes: [], systemHooksPath: SYSTEM_HOOKS, snapshotRoot }),
+    ).toThrow(new RegExp(`^plugin registration failed: humanizer: ${error}`));
+  });
+
+  it.each([
+    ['the registering home', (real: string) => ({ registering: real, fallbacks: [] as string[] })],
+    ['a fallback home', (real: string) => ({ registering: home, fallbacks: [real] })],
+  ])('refuses when the plugin hook baselines of %s cannot be cleared', (label, homes) => {
+    addPlugin('humanizer', 'humanizer', 'humanizer');
+    const real = path.join(root, 'real-home');
+    fs.mkdirSync(real);
+    fs.writeFileSync(path.join(real, 'config.toml'), fs.readFileSync(path.join(home, 'config.toml')));
+    fs.writeFileSync(path.join(real, 'auth.json'), '{"account":"fallback"}');
+    const linked = path.join(root, 'linked-home');
+    fs.symlinkSync(real, linked);
+    const { registering, fallbacks } = homes(linked);
+
+    expect(() =>
+      completeDeferredCodexRegistration({ home: registering, pluginsRoot, fallbackHomes: fallbacks, systemHooksPath: SYSTEM_HOOKS }),
+    ).toThrow(/\.hook-trust: not cleared/);
+    expect(() => requireRegisteredCodexHome(registering)).toThrow(label === 'a fallback home' ? /missed the plugin tables/ : /not cleared/);
+  });
+
+  it('a peer fallback that misses the plugin tables refuses the registration and gets its own failed verdict', () => {
+    addPlugin('humanizer', 'humanizer', 'humanizer');
+    const broken = path.join(root, 'fallback-broken');
+    fs.mkdirSync(broken);
+    fs.writeFileSync(path.join(broken, 'auth.json'), '{"account":"fallback"}');
+    blockConfigWrites(broken);
+
+    expect(() =>
+      completeDeferredCodexRegistration({ home, pluginsRoot, fallbackHomes: [broken], systemHooksPath: SYSTEM_HOOKS }),
+    ).toThrow(new RegExp(`plugin registration failed: fallback ${broken} missed the plugin tables: `));
+    expect(() => requireRegisteredCodexHome(broken)).toThrow(/the plugin tables were not projected here: /);
+  });
+
+  it.each([
+    [
+      'cannot be parsed in a repository with no marketplace',
+      (manifest: string) => fs.writeFileSync(manifest, '{ not json'),
+      false,
+    ],
+    ['links to a missing file', (manifest: string) => fs.symlinkSync(path.join(root, 'gone.json'), manifest), true],
+  ])('refuses when a Codex manifest %s', (_label, writeManifest, marketplace) => {
+    const repo = path.join(pluginsRoot, 'broken');
+    if (marketplace) {
+      fs.mkdirSync(path.join(repo, '.agents', 'plugins'), { recursive: true });
+      fs.writeFileSync(path.join(repo, '.agents', 'plugins', 'marketplace.json'), JSON.stringify({ name: 'm' }));
+    }
+    fs.mkdirSync(path.join(repo, '.codex-plugin'), { recursive: true });
+    writeManifest(path.join(repo, '.codex-plugin', 'plugin.json'));
+
+    expect(() =>
+      completeDeferredCodexRegistration({ home, pluginsRoot, fallbackHomes: [], systemHooksPath: SYSTEM_HOOKS }),
+    ).toThrow(/^plugin registration failed: broken: unreadable Codex manifest/);
+  });
+
+  it('refuses when a sub-plugin manifest cannot be parsed in a repository with no marketplace', () => {
+    const sub = path.join(pluginsRoot, 'bootstrap', 'plugins', 'broken', '.codex-plugin');
+    fs.mkdirSync(sub, { recursive: true });
+    fs.writeFileSync(path.join(sub, 'plugin.json'), '{ not json');
+
+    expect(() =>
+      completeDeferredCodexRegistration({ home, pluginsRoot, fallbackHomes: [], systemHooksPath: SYSTEM_HOOKS }),
+    ).toThrow(/^plugin registration failed: bootstrap\/broken: unreadable Codex manifest/);
+  });
+
+  it('the launch gate CLI exits 0 under a home this container registered, and 1 under a failed one', () => {
+    const cli = new URL('./codex-plugin-registration.ts', import.meta.url).pathname;
+    const failed = path.join(root, 'failed-home');
+    fs.mkdirSync(failed);
+    writeCodexRegistrationVerdict(home, { ok: true });
+    writeCodexRegistrationVerdict(failed, { ok: false, reason: 'plugin registration failed: broken: disk full' });
+
+    const ok = spawnSync(process.execPath, [cli, '--check', home], { encoding: 'utf8' });
+    const refused = spawnSync(process.execPath, [cli, '--check', failed], { encoding: 'utf8' });
+
+    expect(ok.status).toBe(0);
+    expect(refused.status).toBe(1);
+    expect(refused.stderr).toContain(`Codex refused under ${failed}: plugin registration failed: broken: disk full`);
+  });
+
+  it('registers the healthy sub-plugins of a repository whose root Codex manifest is invalid', () => {
+    addPlugin('bootstrap', 'healthy', 'example-bootstrap', 'healthy');
+    fs.mkdirSync(path.join(pluginsRoot, 'bootstrap', '.codex-plugin'), { recursive: true });
+    fs.writeFileSync(path.join(pluginsRoot, 'bootstrap', '.codex-plugin', 'plugin.json'), '{}');
+
+    const result = installCodexPluginPlans(home, pluginsRoot, planCodexPluginRegistration(pluginsRoot), {
+      snapshotRoot: null,
+    });
+
+    expect(result.registered).toEqual(['bootstrap/healthy']);
+    expect(result.failures.map((failure) => failure.name)).toEqual(['bootstrap']);
   });
 });

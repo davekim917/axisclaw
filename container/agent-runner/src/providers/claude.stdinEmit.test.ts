@@ -272,4 +272,22 @@ describe('runPreToolUseChain — no stdin prefix here, and no guard ever sees on
     expect(writeSpy).toHaveBeenCalled();
     expect(out.hookSpecificOutput?.permissionDecision).toBe('deny');
   });
+
+  it("(iv) the chain's email card names no wait, as the plugin's Codex hook names none, so the two share one card", async () => {
+    setGuardCorePathsForTest({ emailGate: REAL_EMAIL_CORE });
+    const routingSpy = spyOn(sessionRouting, 'getSessionRouting').mockImplementation(() => null as never);
+    const staged: unknown[] = [];
+    writeSpy?.mockImplementation((message: unknown) => {
+      staged.push(message);
+      throw new Error('an approval request was staged');
+    });
+    await runPreToolUseChain({
+      tool_name: 'exec_command',
+      tool_input: { command: 'gws gmail +send --to person8@fixture1.example.com --subject CI --body "hello"' },
+      tool_use_id: 'exec-wait',
+    });
+    routingSpy.mockRestore();
+    const content = JSON.parse((staged[0] as { content: string }).content) as Record<string, unknown>;
+    expect('waitMs' in content).toBe(false);
+  });
 });

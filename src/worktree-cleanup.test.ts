@@ -242,6 +242,22 @@ afterEach(() => {
 });
 
 describe('per-topic linked worktree cleanup', () => {
+  it('preserves an idle clean linked worktree and its branch, warning with its path', async () => {
+    const fixture = repositoryFixture();
+    const [target] = await _discoverWorktreesForTesting(state.dataDir);
+
+    await _cleanupOneForTesting(target, state.dataDir);
+
+    expect(fs.existsSync(fixture.worktree)).toBe(true);
+    expect(git(fixture.canonical, ['for-each-ref', '--format=%(refname)', `refs/heads/${fixture.branch}`])).toBe(
+      `refs/heads/${fixture.branch}`,
+    );
+    expect(log.warn).toHaveBeenCalledWith(
+      'Worktree cleanup: preserving linked worktree; host Git does not run in linked worktrees',
+      expect.objectContaining({ worktreePath: fixture.worktree }),
+    );
+  });
+
   it('maps same-topic sibling sessions to exactly one cleanup target', async () => {
     const fixture = repositoryFixture();
     state.rows.push(row('s2'));
@@ -253,42 +269,6 @@ describe('per-topic linked worktree cleanup', () => {
       canonicalRepoPath: fixture.canonical,
     });
     expect(targets[0].participants.map((participant) => participant.sessionId)).toEqual(['s1', 's2']);
-  });
-
-  it('removes only an inactive clean remote-contained linked checkout', async () => {
-    const fixture = repositoryFixture();
-    const [target] = await _discoverWorktreesForTesting(state.dataDir);
-    await _cleanupOneForTesting(target, state.dataDir);
-    expect(fs.existsSync(fixture.worktree)).toBe(false);
-    expect(git(fixture.canonical, ['for-each-ref', '--format=%(refname)', `refs/heads/${fixture.branch}`])).toBe('');
-  });
-
-  it('does not prune another topic whose physical checkout is temporarily absent', async () => {
-    const fixture = repositoryFixture();
-    const otherUnit = unit('thread-2', 's2');
-    const otherWorktree = path.join(topicWorktreesDir(otherUnit, state.dataDir), fixture.repo);
-    const otherBranch = defaultTopicBranch(otherUnit, fixture.repo);
-    fs.mkdirSync(path.dirname(otherWorktree), { recursive: true });
-    git(fixture.canonical, ['worktree', 'add', '-q', '-b', otherBranch, otherWorktree, 'origin/HEAD']);
-    fs.writeFileSync(path.join(otherWorktree, 'other-topic.txt'), 'staged only in the other topic\n');
-    git(otherWorktree, ['add', 'other-topic.txt']);
-
-    const otherAdminDir = git(otherWorktree, ['rev-parse', '--absolute-git-dir']);
-    const otherIndex = path.join(otherAdminDir, 'index');
-    const indexBefore = fs.readFileSync(otherIndex);
-    const indexHashBefore = createHash('sha256').update(indexBefore).digest('hex');
-    const branchBefore = git(fixture.canonical, ['rev-parse', `refs/heads/${otherBranch}^{commit}`]);
-    fs.rmSync(otherWorktree, { recursive: true, force: true });
-
-    const [target] = await _discoverWorktreesForTesting(state.dataDir);
-    await _cleanupOneForTesting(target, state.dataDir);
-
-    const indexAfter = fs.readFileSync(otherIndex);
-    expect(fs.existsSync(fixture.worktree)).toBe(false);
-    expect(fs.existsSync(otherAdminDir)).toBe(true);
-    expect(indexAfter).toEqual(indexBefore);
-    expect(createHash('sha256').update(indexAfter).digest('hex')).toBe(indexHashBefore);
-    expect(git(fixture.canonical, ['rev-parse', `refs/heads/${otherBranch}^{commit}`])).toBe(branchBefore);
   });
 
   it('preserves a standalone checkout that owns sibling worktree metadata', async () => {
@@ -316,31 +296,7 @@ describe('per-topic linked worktree cleanup', () => {
     expect(fs.readFileSync(path.join(sibling, '.git'), 'utf8')).toBe(siblingPointer);
   });
 
-  it("refuses to remove a linked checkout when the canonical's own Git common dir resolves elsewhere (#669)", async () => {
-    const fixture = repositoryFixture();
-    const other = canonicalFixture('repo-other');
-    // The checkout itself is eligible, and its own common dir IS the canonical
-    // (Git reads one level of commondir). Only the canonical's own file,
-    // followed by the removal that runs with the canonical as cwd, is wrong.
-    const planted = path.join(fixture.canonical, '.git', 'commondir');
-    fs.writeFileSync(planted, `${path.join(other.canonical, '.git')}\n`);
-    const target = (await _discoverWorktreesForTesting(state.dataDir)).find((entry) => entry.repo === fixture.repo);
-    expect(target).toBeDefined();
-
-    await expect(_cleanupOneForTesting(target!, state.dataDir)).resolves.toBeUndefined();
-
-    expect(log.error).toHaveBeenCalledWith(
-      expect.stringContaining('#669'),
-      expect.objectContaining({ repo: fixture.repo, gitDir: path.join(fixture.canonical, '.git') }),
-    );
-    fs.rmSync(planted);
-    expect(fs.existsSync(fixture.worktree)).toBe(true);
-    expect(git(fixture.canonical, ['for-each-ref', '--format=%(refname)', `refs/heads/${fixture.branch}`])).toBe(
-      `refs/heads/${fixture.branch}`,
-    );
-  });
-
-  it('a pending deregistration refuses an admin dir whose Git common dir resolves elsewhere, and keeps it journaled (#669)', async () => {
+  it('a pending deregistration runs no Git in the admin dir and stays journaled, even one whose common dir is redirected', async () => {
     const fixture = repositoryFixture();
     const adminDir = git(fixture.worktree, ['rev-parse', '--absolute-git-dir']);
     // Another repository holding the same branch at the same commit, so every
@@ -363,152 +319,13 @@ describe('per-topic linked worktree cleanup', () => {
 
       expect(fs.existsSync(adminDir)).toBe(true);
       expect(JSON.parse(fs.readFileSync(journal, 'utf8'))).toEqual([entry]);
-      expect(log.error).toHaveBeenCalledWith(
-        expect.stringContaining('#669'),
-        expect.objectContaining({ repo: fixture.repo, gitDir: adminDir }),
+      expect(log.warn).toHaveBeenCalledWith(
+        'Storage GC: preserving worktree registration; host Git does not run in linked worktree admin dirs',
+        expect.objectContaining({ repo: fixture.repo, worktreePath: fixture.worktree }),
       );
     } finally {
       fs.rmSync(foreignRoot, { recursive: true, force: true });
     }
-  });
-
-  it.each([
-    ['running', () => state.running.add('s1')],
-    ['spawning', () => state.spawning.add('s1')],
-    ['processing', () => state.processing.add('s1')],
-    ['active tool', () => state.tools.add('s1')],
-    ['continuation', () => state.continuations.add('s1')],
-  ])('preserves the worktree when any sibling is %s', async (_name, arrange) => {
-    const fixture = repositoryFixture();
-    state.rows.push(row('s2'));
-    arrange();
-    const [target] = await _discoverWorktreesForTesting(state.dataDir);
-    await _cleanupOneForTesting(target, state.dataDir);
-    expect(fs.existsSync(fixture.worktree)).toBe(true);
-  });
-
-  it.each([
-    ['continuation', () => state.continuations.add('s1')],
-    ['processing claim', () => state.processing.add('s1')],
-    ['current tool', () => state.tools.add('s1')],
-  ])('preserves the worktree when an inactive participant retains a persisted %s', async (_name, arrange) => {
-    state.rows = [row('s1', 'thread-1', 'inactive')];
-    const fixture = repositoryFixture();
-    arrange();
-
-    const [target] = await _discoverWorktreesForTesting(state.dataDir);
-    await _cleanupOneForTesting(target, state.dataDir);
-
-    expect(fs.existsSync(fixture.worktree)).toBe(true);
-  });
-
-  it('preserves the worktree when an inactive participant persisted state is unknown and NOT reclaimed', async () => {
-    // The fail-closed counter-case: unreadable but never recorded in the
-    // reclaim journal must never be read as "reclaimed".
-    state.rows = [row('s1', 'thread-1', 'inactive')];
-    const fixture = repositoryFixture();
-    state.unreadable.add('s1');
-
-    const [target] = await _discoverWorktreesForTesting(state.dataDir);
-    await _cleanupOneForTesting(target, state.dataDir);
-
-    expect(fs.existsSync(fixture.worktree)).toBe(true);
-  });
-
-  it('does not treat a session recorded in the reclaim journal AND actually gone as busy', async () => {
-    state.rows = [row('s1', 'thread-1', 'inactive')];
-    const fixture = repositoryFixture();
-    // Real evidence a reclaim happened — not bare directory absence, which an
-    // operator's out-of-band rm -rf on a still-ACTIVE session can also produce.
-    markReclaimed('s1');
-    state.unreadable.add('s1'); // the dir/DB is in fact gone too, but that's not what's being asserted
-
-    const [target] = await _discoverWorktreesForTesting(state.dataDir);
-    await _cleanupOneForTesting(target, state.dataDir);
-
-    expect(fs.existsSync(fixture.worktree)).toBe(false);
-  });
-
-  it('still treats a JOURNALED session as busy if inbound.db is still present (CAS lost)', async () => {
-    // storage-manager.ts appends the journal line BEFORE the archiving->closed
-    // CAS, and on CAS loss the directory (inbound.db included) is deliberately
-    // kept — journaled alone does not mean gone.
-    state.rows = [row('s1', 'thread-1', 'inactive')];
-    const fixture = repositoryFixture();
-    markReclaimed('s1');
-    fs.mkdirSync(path.join(state.dataDir, 'v2-sessions', 'ag-s1', 's1'), { recursive: true });
-    fs.writeFileSync(path.join(state.dataDir, 'v2-sessions', 'ag-s1', 's1', 'inbound.db'), '');
-    state.unreadable.add('s1'); // falls through to the DB check, which fails closed
-
-    const [target] = await _discoverWorktreesForTesting(state.dataDir);
-    await _cleanupOneForTesting(target, state.dataDir);
-
-    expect(fs.existsSync(fixture.worktree)).toBe(true);
-  });
-
-  it('does not treat a JOURNALED session as busy when its root was recreated but inbound.db never was', async () => {
-    // A late inbound write can lose the reclaim race: it acquires the storage
-    // lease first (which mkdirs the session ROOT), then writeSessionMessageLocked
-    // itself rejects the write because journal-exists + inbound.db-absent. The
-    // root exists but is otherwise empty — inbound.db absence is still the
-    // correct "gone" signal here, not the directory.
-    state.rows = [row('s1', 'thread-1', 'inactive')];
-    const fixture = repositoryFixture();
-    markReclaimed('s1');
-    fs.mkdirSync(path.join(state.dataDir, 'v2-sessions', 'ag-s1', 's1'), { recursive: true });
-    state.unreadable.add('s1'); // irrelevant here — sessionWasReclaimed short-circuits first
-
-    const [target] = await _discoverWorktreesForTesting(state.dataDir);
-    await _cleanupOneForTesting(target, state.dataDir);
-
-    expect(fs.existsSync(fixture.worktree)).toBe(false);
-  });
-
-  it('preserves dirty, unpushed, recent, and malformed linked checkouts', async () => {
-    const scenarios: Array<(fixture: ReturnType<typeof repositoryFixture>) => void> = [
-      (fixture) => fs.writeFileSync(path.join(fixture.worktree, 'README.md'), 'dirty\n'),
-      (fixture) => {
-        fs.writeFileSync(path.join(fixture.worktree, 'local.txt'), 'local\n');
-        git(fixture.worktree, ['add', '-A']);
-        git(fixture.worktree, ['commit', '-q', '-m', 'local']);
-      },
-      (fixture) => fs.utimesSync(fixture.worktree, new Date(), new Date()),
-      (fixture) => fs.writeFileSync(path.join(fixture.worktree, '.git'), 'not a worktree pointer\n'),
-    ];
-
-    for (const [index, arrange] of scenarios.entries()) {
-      fs.rmSync(state.dataDir, { recursive: true, force: true });
-      fs.mkdirSync(state.dataDir, { recursive: true });
-      const fixture = repositoryFixture('thread-1', `repo-${index}`);
-      arrange(fixture);
-      const [target] = await _discoverWorktreesForTesting(state.dataDir);
-      await _cleanupOneForTesting(target, state.dataDir);
-      expect(fs.existsSync(fixture.worktree), `scenario ${index}`).toBe(true);
-    }
-  });
-
-  it('consults transfer tombstones and preserves both referenced paths', async () => {
-    const fixture = repositoryFixture();
-    const destination = unit('thread-2', 's2');
-    writeTransferTombstone(
-      fixture.workUnit,
-      fixture.repo,
-      {
-        version: 1,
-        phase: 'moved',
-        workgroupId: 'wg-a',
-        repo: fixture.repo,
-        sourceWorkUnitKey: fixture.workUnit.key,
-        destinationWorkUnitKey: destination.key,
-        sourcePath: fixture.worktree,
-        destinationPath: path.join(topicWorktreesDir(destination, state.dataDir), fixture.repo),
-        createdAt: new Date().toISOString(),
-      },
-      state.dataDir,
-    );
-    const [target] = await _discoverWorktreesForTesting(state.dataDir);
-    await _cleanupOneForTesting(target, state.dataDir);
-    expect(fs.existsSync(fixture.worktree)).toBe(true);
   });
 
   it('does not discover unknown topic directories', async () => {
@@ -534,30 +351,6 @@ describe('per-topic linked worktree cleanup', () => {
       expect(fs.existsSync(infra)).toBe(true);
     },
   );
-
-  it('keeps collecting after a target fails, and reports the skip', async () => {
-    const failing = repositoryFixture('thread-1', 'repo-a');
-    const healthy = repositoryFixture('thread-1', 'repo-b');
-
-    // A symlinked coordination lock makes withHostRepositoryLock throw for
-    // repo-a only — a per-target fault, exactly what used to abort the pass.
-    const lock = repositoryLockPath('wg-a', failing.repo, state.dataDir);
-    fs.mkdirSync(path.dirname(lock), { recursive: true });
-    fs.symlinkSync('/dev/null', lock);
-
-    await runWorktreeCleanupOnce(state.dataDir);
-
-    expect(fs.existsSync(failing.worktree)).toBe(true);
-    expect(fs.existsSync(healthy.worktree)).toBe(false);
-    expect(log.warn).toHaveBeenCalledWith(
-      'Worktree cleanup: target failed; continuing pass',
-      expect.objectContaining({ repo: failing.repo, err: expect.any(Error) }),
-    );
-    expect(log.info).toHaveBeenCalledWith(
-      'Worktree cleanup: pass complete',
-      expect.objectContaining({ examined: 2, skipped: 1 }),
-    );
-  });
 
   // A failure that reports nothing is why the discovery throw survived months
   // of six-hourly passes. Every reason a pass collects less than the disk holds
@@ -699,6 +492,103 @@ describe('branch clone checkouts', () => {
   function find(report: GcReport, target: string): GcCandidate | undefined {
     return report.candidates.find((candidate) => candidate.path === target);
   }
+
+  /** The refusal an aged clone in topic `threadId` gets, with its one participant at `status` and `arrange` applied. */
+  async function topicRefusal(
+    threadId: string,
+    status: string,
+    arrange: (sessionId: string) => void,
+  ): Promise<string | undefined> {
+    const canon = canonicalFixture('repo-a');
+    const sessionId = `s-${threadId}`;
+    state.rows = [{ ...row(sessionId, threadId, status), folder: 'folder-a', idle_since: OLD.toISOString() }];
+    const { checkout } = cloneCheckout(canon, threadId, 'repo-a', 'feat');
+    arrange(sessionId);
+    const target = (await _discoverWorktreesForTesting(state.dataDir)).find((t) => t.worktreePath === checkout);
+    return (await _cleanupOneForTesting(target!, state.dataDir))?.reason;
+  }
+
+  /** Reached past every busy-independent early refusal, so "not busy" cannot pass on an unrelated reason. */
+  const PAST_BUSY = (reason: string | undefined) =>
+    expect(['recent', 'transfer-referenced', 'topic-busy']).not.toContain(reason);
+
+  it.each([
+    ['running', (id: string) => state.running.add(id)],
+    ['spawning', (id: string) => state.spawning.add(id)],
+    ['processing', (id: string) => state.processing.add(id)],
+    ['active tool', (id: string) => state.tools.add(id)],
+    ['continuation', (id: string) => state.continuations.add(id)],
+  ])('treats the topic as busy when a participant is %s', async (_name, arrange) => {
+    expect(await topicRefusal('busy-live', 'active', arrange)).toBe('topic-busy');
+  });
+
+  it.each([
+    ['continuation', (id: string) => state.continuations.add(id)],
+    ['processing claim', (id: string) => state.processing.add(id)],
+    ['current tool', (id: string) => state.tools.add(id)],
+  ])('treats the topic as busy when an inactive participant retains a persisted %s', async (_name, arrange) => {
+    expect(await topicRefusal('busy-persisted', 'inactive', arrange)).toBe('topic-busy');
+  });
+
+  it('treats the topic as busy when an inactive participant persisted state is unknown and NOT reclaimed', async () => {
+    // The fail-closed counter-case: unreadable but never recorded in the reclaim journal is never "reclaimed".
+    expect(await topicRefusal('busy-unknown', 'inactive', (id) => state.unreadable.add(id))).toBe('topic-busy');
+  });
+
+  it('does not treat a session recorded in the reclaim journal AND actually gone as busy', async () => {
+    // Real evidence a reclaim happened, not bare directory absence, which an operator's out-of-band rm -rf on a
+    // still-ACTIVE session can also produce.
+    const reason = await topicRefusal('reclaimed-gone', 'inactive', (id) => {
+      markReclaimed(id);
+      state.unreadable.add(id);
+    });
+    PAST_BUSY(reason);
+  });
+
+  it('still treats a JOURNALED session as busy if inbound.db is still present (CAS lost)', async () => {
+    // The journal line is appended BEFORE the archiving->closed CAS; on CAS loss the directory (inbound.db
+    // included) is deliberately kept, so journaled alone does not mean gone.
+    const reason = await topicRefusal('reclaimed-cas-lost', 'inactive', (id) => {
+      markReclaimed(id);
+      fs.mkdirSync(path.join(state.dataDir, 'v2-sessions', `ag-${id}`, id), { recursive: true });
+      fs.writeFileSync(path.join(state.dataDir, 'v2-sessions', `ag-${id}`, id, 'inbound.db'), '');
+      state.unreadable.add(id);
+    });
+    expect(reason).toBe('topic-busy');
+  });
+
+  it('does not treat a JOURNALED session as busy when its root was recreated but inbound.db never was', async () => {
+    // A late inbound write can lose the reclaim race: its storage lease mkdirs the session root, then the write
+    // itself is rejected, so inbound.db absence is still the "gone" signal, not the directory.
+    const reason = await topicRefusal('reclaimed-root-only', 'inactive', (id) => {
+      markReclaimed(id);
+      fs.mkdirSync(path.join(state.dataDir, 'v2-sessions', `ag-${id}`, id), { recursive: true });
+      state.unreadable.add(id);
+    });
+    PAST_BUSY(reason);
+  });
+
+  it('keeps collecting after a target fails, and reports the skip', async () => {
+    const failing = cloneCheckout(canonicalFixture('repo-a'), 'fails', 'repo-a', 'feat');
+    cloneCheckout(canonicalFixture('repo-b'), 'healthy', 'repo-b', 'feat');
+    state.rows = [closedRow('fails'), closedRow('healthy')];
+    // A symlinked coordination lock makes withHostRepositoryLock throw for repo-a only: a per-target fault.
+    const lock = repositoryLockPath('wg-a', 'repo-a', state.dataDir);
+    fs.mkdirSync(path.dirname(lock), { recursive: true });
+    fs.symlinkSync('/dev/null', lock);
+
+    await runWorktreeCleanupOnce(state.dataDir);
+
+    expect(fs.existsSync(failing.checkout)).toBe(true);
+    expect(log.warn).toHaveBeenCalledWith(
+      'Worktree cleanup: target failed; continuing pass',
+      expect.objectContaining({ repo: 'repo-a', err: expect.any(Error) }),
+    );
+    expect(log.info).toHaveBeenCalledWith(
+      'Worktree cleanup: pass complete',
+      expect.objectContaining({ examined: 2, skipped: 1 }),
+    );
+  });
 
   it(
     'clone disposability refuses dirty, unpushed, stashed, non-HEAD unpushed branches, and copied legacy branches',
@@ -2162,48 +2052,6 @@ describe('branch clone checkouts', () => {
     expect(state.trashed).toEqual([]);
   });
 
-  it('a rollback that leaves a locked superseded copy behind keeps the recovery marker', async () => {
-    const canonA = canonicalFixture('repo-a');
-    const canonB = canonicalFixture('repo-b');
-    const primary = cloneCheckout(canonA, 'rollback-locked', 'repo-a', 'nc-topic');
-    // Two linked worktrees of repo-b: `repo-b` will be superseded and locked,
-    // `repo-b@side` superseded and trashable.
-    const lockedLinked = path.join(primary.root, 'repo-b');
-    const sideLinked = path.join(primary.root, 'repo-b@side');
-    git(canonB.canonical, ['worktree', 'add', '-q', '-b', 'topic-b', lockedLinked, 'origin/HEAD']);
-    git(canonB.canonical, ['worktree', 'add', '-q', '-b', 'side-b', sideLinked, 'origin/HEAD']);
-    const lockedAdmin = git(lockedLinked, ['rev-parse', '--absolute-git-dir']);
-    age(lockedLinked);
-    age(sideLinked);
-    const before = treeDigest(primary.checkout);
-    state.rows = [idleRow('rollback-locked')];
-
-    const { report, quarantinePath } = await runWithLateActivity(primary.root, () => {
-      // A spawn recreated both repo-b slots before the rollback ran, and the
-      // copy of `repo-b` now in quarantine is locked (`git worktree lock`
-      // writes exactly this file into the worktree's admin directory).
-      fs.mkdirSync(lockedLinked, { recursive: true });
-      fs.writeFileSync(path.join(lockedLinked, 'live.txt'), 'live\n');
-      fs.mkdirSync(sideLinked, { recursive: true });
-      fs.writeFileSync(path.join(lockedAdmin, 'locked'), 'held\n');
-    });
-
-    expect(find(report, primary.topicDir)).toMatchObject({ collect: false, reason: 'aborted-late-activity' });
-    expect(treeDigest(primary.checkout)).toEqual(before);
-    // The live copy is kept; the locked quarantined copy is neither restored nor trashed...
-    expect(fs.readFileSync(path.join(lockedLinked, 'live.txt'), 'utf8')).toBe('live\n');
-    expect(fs.existsSync(path.join(quarantinePath, 'worktrees', 'repo-b', '.git'))).toBe(true);
-    // ...so the marker stays, and recoverOrphanedQuarantine can still find its way home.
-    const marker = path.join(quarantinePath, '.gc-quarantine-meta.json');
-    expect(JSON.parse(fs.readFileSync(marker, 'utf8'))).toEqual({ originalPath: primary.topicDir });
-    expect(fs.existsSync(path.join(primary.topicDir, '.gc-quarantine-meta.json'))).toBe(false);
-    // The unlocked superseded linked copy is trashed and its registration
-    // removed from the canonical of the repo its name parses to.
-    expect(state.trashed).toEqual([path.join(quarantinePath, 'worktrees', 'repo-b@side')]);
-    expect(git(canonB.canonical, ['worktree', 'list', '--porcelain'])).not.toContain('branch refs/heads/side-b\n');
-    expect(git(canonB.canonical, ['worktree', 'list', '--porcelain'])).toContain('branch refs/heads/topic-b\n');
-  });
-
   it('a retry after a partial rollback restores what is left instead of trashing the topic', async () => {
     const canon = canonicalFixture('repo-a');
     const primary = cloneCheckout(canon, 'rollback-retry', 'repo-a', 'nc-topic');
@@ -2403,10 +2251,12 @@ describe('branch clone checkouts', () => {
     const canonA = canonicalFixture('repo-a');
     const canonB = canonicalFixture('repo-b');
 
-    // A topic with a clean clone, a clean linked worktree, and host staging
-    // holding a half-built clone with bytes nobody committed.
+    // A topic with a clean clone and host staging holding a half-built clone with bytes nobody committed.
     const mixed = cloneCheckout(canonA, 'p213-mixed', 'repo-a', 'feat');
-    const linked = path.join(mixed.root, 'repo-b');
+    // A topic holding only a clean linked worktree: preserved, and no Git runs in it.
+    const linkedRoot = topicWorktreesDir(threadUnit('p213-linked'), state.dataDir);
+    fs.mkdirSync(linkedRoot, { recursive: true });
+    const linked = path.join(linkedRoot, 'repo-b');
     git(canonB.canonical, ['worktree', 'add', '-q', '-b', 'topic-p213', linked, 'origin/HEAD']);
     const staged = path.join(checkoutStagingRoot(mixed.root), 'req-1', 'repo-a@wip');
     fs.mkdirSync(path.join(staged, '.git'), { recursive: true });
@@ -2452,6 +2302,10 @@ describe('branch clone checkouts', () => {
     }
 
     expect(find(report, mixed.topicDir)).toMatchObject({ collect: true, reason: 'orphaned-and-clean' });
+    expect(find(report, topicStateDir(threadUnit('p213-linked'), state.dataDir))).toMatchObject({
+      collect: false,
+      reason: 'linked-worktree-preserved',
+    });
     expect(find(report, unknown.topicDir)).toMatchObject({ collect: false, reason: 'unknown-shape' });
     expect(find(report, odd.topicDir)).toMatchObject({ collect: false, reason: 'unknown-shape' });
     expect(find(report, unreadable.topicDir)).toMatchObject({ collect: false, reason: 'worktrees-unreadable' });
@@ -2462,7 +2316,7 @@ describe('branch clone checkouts', () => {
         .mocked(listTopicCheckouts)
         .mock.calls.map(([root]) => root)
         .sort(),
-    ).toEqual([mixed.root, unknown.root, odd.root, unreadable.root].sort());
+    ).toEqual([mixed.root, linkedRoot, unknown.root, odd.root, unreadable.root].sort());
 
     // Every entry was proved through proveCheckoutDisposable, with the shape
     // the lister gave it; a non-parsing entry is probed as `unknown`.
@@ -2477,12 +2331,11 @@ describe('branch clone checkouts', () => {
         [oddEntry, 'unknown'],
       ].sort(byPath),
     );
-    // ...and nothing reached the underlying git proof any other way: clones
-    // with scope `all`, the linked worktree with `head`, `unknown` never.
+    // ...and nothing reached the underlying git proof any other way: clones with scope `all`, the linked
+    // worktree and `unknown` never.
     expect(provenCalls.map(([dir, scope]) => [dir, scope]).sort(byPath)).toEqual(
       [
         [mixed.checkout, 'all'],
-        [linked, 'head'],
         [unknown.checkout, 'all'],
         [odd.checkout, 'all'],
       ].sort(byPath),

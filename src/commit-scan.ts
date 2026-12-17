@@ -1,6 +1,7 @@
 /**
  * Host-side commit-digest scanner: records new commits on each workspace repo's default branch as ship_log entries
- * (`commit-digest,<repo>`), so commits made outside an agent are recorded too. Coexists with the container
+ * (`commit-digest,<repo>`), read from the local `origin/<default>` ref: the repository and its config are the agent's, so
+ * the host never fetches there and sees a commit only once something has fetched it. Coexists with the container
  * `scan_commits` tool: both gate on commit_digest_state.last_commit_sha.
  */
 import { execFile } from 'node:child_process';
@@ -9,6 +10,7 @@ import path from 'path';
 import { promisify } from 'node:util';
 
 import { GROUPS_DIR } from './config.js';
+import { safeGitArgs, safeGitEnv } from './safe-git.js';
 import { addShipLogEntry, getCommitDigestState, upsertCommitDigestState } from './db/backlog.js';
 import { getAllAgentGroups } from './db/agent-groups.js';
 import { onHostShutdown, onHostStart } from './host-lifecycle.js';
@@ -118,10 +120,10 @@ function errorMessage(error: unknown): string {
 
 async function readGit(repoDir: string, args: string[], operation: string, timeout = 5000): Promise<string | null> {
   try {
-    // execFile has no `stdio` option: end stdin so a fetch credential prompt fails on timeout instead of blocking.
-    const pending = execFileAsync('git', args, {
+    const pending = execFileAsync('git', safeGitArgs(args), {
       cwd: repoDir,
       encoding: 'utf-8',
+      env: safeGitEnv(),
       timeout,
     });
     pending.child.stdin?.end();
@@ -170,29 +172,24 @@ async function getDefaultBranch(repoDir: string): Promise<string | null> {
   return null;
 }
 
-async function fetchOrigin(repoDir: string): Promise<void> {
-  if ((await readGit(repoDir, ['fetch', '--quiet', '--no-tags', 'origin'], 'fetch origin', 30_000)) === null) {
-    // No network, auth or origin: scan the local refs rather than suppress data on a transient blip.
-  }
-}
-
 async function getLatestCommitSha(repoDir: string, branch: string): Promise<string | null> {
   const stdout = await readGit(repoDir, ['rev-parse', branch], `read latest commit ${branch}`);
   return stdout?.trim() || null;
 }
 
-async function getDirectCommitsSince(repoDir: string, branch: string, sinceSha: string): Promise<CommitInfo[]> {
+async function getDirectCommitsSince(repoDir: string, branch: string, sinceSha: string): Promise<CommitInfo[] | null> {
   const stdout = await readGit(
     repoDir,
     ['log', '--no-merges', '--first-parent', '--format=%H%x00%h%x00%s%x00%an%x00%aI', `${sinceSha}..${branch}`],
     'read direct commits',
     10_000,
   );
-  if (!stdout?.trim()) return [];
+  if (stdout === null) return null;
+  if (!stdout.trim()) return [];
   return stdout.trim().split('\n').map(parseCommitLine).reverse();
 }
 
-async function getRecentCommits(repoDir: string, branch: string, limit: number): Promise<CommitInfo[]> {
+async function getRecentCommits(repoDir: string, branch: string, limit: number): Promise<CommitInfo[] | null> {
   const stdout = await readGit(
     repoDir,
     [
@@ -208,16 +205,14 @@ async function getRecentCommits(repoDir: string, branch: string, limit: number):
     'read recent commits',
     10_000,
   );
-  if (!stdout?.trim()) return [];
+  if (stdout === null) return null;
+  if (!stdout.trim()) return [];
   return stdout.trim().split('\n').map(parseCommitLine).reverse();
 }
 
 async function scanRepo(repoDir: string, agentGroupId: string): Promise<number> {
   const defaultBranch = await getDefaultBranch(repoDir);
   if (!defaultBranch) return 0;
-
-  // Refs only, never the working tree, so safe with WIP in a worktree.
-  await fetchOrigin(repoDir);
 
   // origin/<branch>, not local: the local ref drifts when nobody pulls main.
   const remoteRef = `origin/${defaultBranch}`;
@@ -228,9 +223,15 @@ async function scanRepo(repoDir: string, agentGroupId: string): Promise<number> 
   const lastSha = state?.last_commit_sha ?? null;
   if (lastSha === latestSha) return 0;
 
-  const commits = lastSha
+  // A baseline that is gone for good (a replaced checkout, a pruned force-push) falls back to the bounded first-scan
+  // window; any other failed walk keeps the checkpoint so the next scan retries it.
+  const baselinePresent =
+    lastSha !== null &&
+    (await readGit(repoDir, ['cat-file', '-e', `${lastSha}^{commit}`], 'check saved commit')) !== null;
+  const commits = baselinePresent
     ? await getDirectCommitsSince(repoDir, remoteRef, lastSha)
     : await getRecentCommits(repoDir, remoteRef, FIRST_SCAN_COMMIT_CAP);
+  if (commits === null) return 0;
 
   await upsertCommitDigestState({
     repo_path: repoDir,

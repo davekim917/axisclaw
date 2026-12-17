@@ -19,12 +19,16 @@ import { upsertUserDm } from '../permissions/db/user-dms.js';
 import { __resetArchiveConnectionForTest, archiveMessage } from '../../message-archive.js';
 import { convertEmojiPlaceholders } from 'chat';
 import type { SlackResult, SlackUserApi } from '../../slack-user-api.js';
-import './index.js';
+import { expireOverduePostCards } from './index.js';
 import { _setSlackOwnerApiForTest } from './owner-api.js';
 import { recordHostOwnerRelay } from '../../db/host-owner-relays.js';
 import { allowSubprocess } from '../../test-hermeticity.js';
 
-const mocks = vi.hoisted(() => ({ deliver: vi.fn(), failRecordingOnce: null as string | null }));
+const mocks = vi.hoisted(() => ({
+  deliver: vi.fn(),
+  failRecordingOnce: null as string | null,
+  failRecordingAlways: null as string | null,
+}));
 const { TEST_DIR } = vi.hoisted(() => ({ TEST_DIR: uniqueTmpRoot('test-post-as-owner') }));
 
 vi.mock('../../config.js', async () => ({
@@ -41,12 +45,17 @@ vi.mock('../../session-manager.js', async (importOriginal) => {
         action(
           new Proxy(mailbox, {
             get(target, prop, receiver) {
-              if (prop !== 'markDelivered' && prop !== 'markPending' && prop !== 'markDeliveryFailed') {
+              if (
+                prop !== 'markDelivered' &&
+                prop !== 'markPending' &&
+                prop !== 'markDeliveryFailed' &&
+                prop !== 'markDeliveryFailedIfUnsettled'
+              ) {
                 return Reflect.get(target, prop, receiver);
               }
               return (id: string, ...rest: unknown[]) => {
-                if (id === mocks.failRecordingOnce) {
-                  mocks.failRecordingOnce = null;
+                if (id === mocks.failRecordingOnce || id === mocks.failRecordingAlways) {
+                  if (id === mocks.failRecordingOnce) mocks.failRecordingOnce = null;
                   throw new Error('SQLITE_BUSY: database is locked');
                 }
                 return (target[prop] as (...a: unknown[]) => unknown)(id, ...rest);
@@ -107,6 +116,19 @@ function config(cfg: Record<string, unknown>): void {
   fs.writeFileSync(`${TEST_DIR}/groups/agent/container.json`, JSON.stringify(cfg));
 }
 
+function deliveredAt(sessionId: string, requestId: string): string | undefined {
+  const db = openInboundDb(inboundDbPath('ag-1', sessionId));
+  try {
+    return (
+      db.prepare('SELECT delivered_at FROM delivered WHERE message_out_id = ?').get(requestId) as
+        | { delivered_at?: string }
+        | undefined
+    )?.delivered_at;
+  } finally {
+    db.close();
+  }
+}
+
 function result(sessionId: string, requestId: string): unknown {
   const db = openInboundDb(inboundDbPath('ag-1', sessionId));
   try {
@@ -147,7 +169,11 @@ async function request(sessionId: string, content: Record<string, unknown>): Pro
   await deliverSessionMessages((await getSession(sessionId))!);
 }
 
-async function click(requestId: string, userId: string, value: 'approve' | 'reject' = 'approve'): Promise<void> {
+async function click(
+  requestId: string,
+  userId: string,
+  value: 'approve' | 'reject' | 'reject_with_reason' = 'approve',
+): Promise<void> {
   const card = await getPendingApprovalByRequestId(requestId);
   expect(card).toBeDefined();
   await handleApprovalsResponse({
@@ -654,15 +680,15 @@ describe('a post with no send', () => {
     expect(sent.map((s) => s.call)).toEqual(['postMessage']);
   });
 
-  it('a card records its own four-hour deadline when it is posted', async () => {
+  it('a card records its own one-hour deadline when it is posted', async () => {
     const before = Date.now();
     await request('sess-1', { requestId: 'req-dated', op: 'post', channel: 'C0EXAMPLE9', text: TEXT });
     const row = await getDb().get<{ expires_at: string | null }>(
       'SELECT expires_at FROM pending_approvals WHERE request_id = ?',
       'req-dated',
     );
-    expect(Date.parse(row!.expires_at!) - before).toBeGreaterThanOrEqual(4 * 60 * 60 * 1000);
-    expect(Date.parse(row!.expires_at!) - Date.now()).toBeLessThanOrEqual(4 * 60 * 60 * 1000);
+    expect(Date.parse(row!.expires_at!) - before).toBeGreaterThanOrEqual(60 * 60 * 1000);
+    expect(Date.parse(row!.expires_at!) - Date.now()).toBeLessThanOrEqual(60 * 60 * 1000);
   });
 
   it('a card posted before cards carried a deadline keeps the hour it promised', async () => {
@@ -689,6 +715,339 @@ describe('a post with no send', () => {
     expect(sent).toEqual([]);
     expect(result('sess-1', 'req-old')).toMatchObject({ status: 'failed' });
   });
+
+  it('the sweep closes an expired card once: the agent hears the timeout, the card says so, and a late click claims nothing', async () => {
+    await request('sess-1', { requestId: 'req-lapsed', op: 'post', channel: 'C0EXAMPLE9', text: TEXT });
+    await getDb().run(
+      'UPDATE pending_approvals SET expires_at = ? WHERE request_id = ?',
+      new Date(Date.now() - 60 * 1000).toISOString(),
+      'req-lapsed',
+    );
+    const card = await getPendingApprovalByRequestId('req-lapsed');
+    mocks.deliver.mockClear();
+
+    expect(await expireOverduePostCards()).toBe(1);
+    expect(await expireOverduePostCards()).toBe(0);
+
+    expect(result('sess-1', 'req-lapsed')).toMatchObject({
+      status: 'failed',
+      error: expect.stringMatching(/^No answer within/),
+    });
+    expect(toldAgent('sess-1').filter((t) => t.includes('got no answer'))).toHaveLength(1);
+    const edits = mocks.deliver.mock.calls
+      .map((c) => JSON.parse(c[4] as string) as { operation?: string; text?: string })
+      .filter((c) => c.operation === 'edit');
+    expect(edits.some((e) => e.text?.includes('No answer within'))).toBe(true);
+    await handleApprovalsResponse({
+      questionId: card!.approval_id,
+      value: 'reject',
+      userId: 'slack-example-labs:owner',
+      channelType: 'slack-example-labs',
+      platformId: 'slack:C123',
+      threadId: THREAD,
+      messageId: 'pm-1',
+    });
+    expect(toldAgent('sess-1').filter((t) => t.includes('was declined'))).toEqual([]);
+  });
+
+  it('a card edit that fails keeps the expired card, and the next sweep closes it without telling the agent twice', async () => {
+    await request('sess-1', { requestId: 'req-edit-fails', op: 'post', channel: 'C0EXAMPLE9', text: TEXT });
+    await getDb().run(
+      'UPDATE pending_approvals SET expires_at = ? WHERE request_id = ?',
+      new Date(Date.now() - 60 * 1000).toISOString(),
+      'req-edit-fails',
+    );
+    const fallback = mocks.deliver.getMockImplementation();
+    mocks.deliver.mockImplementation(async (...args: unknown[]) => {
+      if ((JSON.parse(args[4] as string) as { operation?: string }).operation === 'edit')
+        throw new Error('rate limited');
+      return fallback ? fallback(...(args as Parameters<typeof fallback>)) : 'pm-1';
+    });
+    expect(await expireOverduePostCards()).toBe(0);
+    expect(
+      (
+        await getDb().get<{ status: string }>(
+          'SELECT status FROM pending_approvals WHERE request_id = ?',
+          'req-edit-fails',
+        )
+      )?.status,
+    ).toBe('expired');
+
+    mocks.deliver.mockImplementation(fallback ?? (async () => 'pm-1'));
+    expect(await expireOverduePostCards()).toBe(1);
+    expect(
+      await getDb().get('SELECT status FROM pending_approvals WHERE request_id = ?', 'req-edit-fails'),
+    ).toBeUndefined();
+    expect(toldAgent('sess-1').filter((t) => t.includes('got no answer'))).toHaveLength(1);
+  });
+
+  it('keeps the row when the agent could not be told, though the card closed, and tells it on the next sweep', async () => {
+    await request('sess-1', { requestId: 'req-untold', op: 'post', channel: 'C0EXAMPLE9', text: TEXT });
+    await getDb().run(
+      'UPDATE pending_approvals SET expires_at = ? WHERE request_id = ?',
+      new Date(Date.now() - 60 * 1000).toISOString(),
+      'req-untold',
+    );
+    const primitive = await import('../approvals/primitive.js');
+    const spy = vi.spyOn(primitive, 'notifyAgent').mockRejectedValueOnce(new Error('mailbox busy'));
+    try {
+      expect(await expireOverduePostCards()).toBe(0);
+      expect(
+        (
+          await getDb().get<{ status: string }>(
+            'SELECT status FROM pending_approvals WHERE request_id = ?',
+            'req-untold',
+          )
+        )?.status,
+      ).toBe('expired');
+    } finally {
+      spy.mockRestore();
+    }
+    expect(await expireOverduePostCards()).toBe(1);
+    expect(toldAgent('sess-1').filter((t) => t.includes('got no answer') && t.includes('req-untold'))).toHaveLength(1);
+  });
+
+  it('does not settle again when only the card edit is retried', async () => {
+    await request('sess-1', { requestId: 'req-settled-once', op: 'post', channel: 'C0EXAMPLE9', text: TEXT });
+    await getDb().run(
+      'UPDATE pending_approvals SET expires_at = ? WHERE request_id = ?',
+      new Date(Date.now() - 60 * 1000).toISOString(),
+      'req-settled-once',
+    );
+    const fallback = mocks.deliver.getMockImplementation();
+    mocks.deliver.mockImplementation(async (...args: unknown[]) => {
+      if ((JSON.parse(args[4] as string) as { operation?: string }).operation === 'edit')
+        throw new Error('rate limited');
+      return fallback ? fallback(...(args as Parameters<typeof fallback>)) : 'pm-1';
+    });
+    expect(await expireOverduePostCards()).toBe(0);
+    const first = deliveredAt('sess-1', 'req-settled-once');
+    mocks.deliver.mockImplementation(fallback ?? (async () => 'pm-1'));
+    await new Promise((resolve) => setTimeout(resolve, 5));
+    expect(await expireOverduePostCards()).toBe(1);
+    expect(deliveredAt('sess-1', 'req-settled-once')).toBe(first);
+  });
+
+  it('closes the card though the request could not be settled, and settles and tells on the next sweep', async () => {
+    await request('sess-1', { requestId: 'req-unsettled', op: 'post', channel: 'C0EXAMPLE9', text: TEXT });
+    await getDb().run(
+      'UPDATE pending_approvals SET expires_at = ? WHERE request_id = ?',
+      new Date(Date.now() - 60 * 1000).toISOString(),
+      'req-unsettled',
+    );
+    mocks.deliver.mockClear();
+    mocks.failRecordingOnce = 'req-unsettled';
+    expect(await expireOverduePostCards()).toBe(0);
+    const edits = mocks.deliver.mock.calls
+      .map((c) => JSON.parse(c[4] as string) as { operation?: string; text?: string })
+      .filter((c) => c.operation === 'edit');
+    expect(edits.some((e) => e.text?.includes('No answer within'))).toBe(true);
+    expect(toldAgent('sess-1').filter((t) => t.includes('req-unsettled'))).toEqual([]);
+
+    expect(await expireOverduePostCards()).toBe(1);
+    expect(result('sess-1', 'req-unsettled')).toMatchObject({ status: 'failed' });
+    expect(toldAgent('sess-1').filter((t) => t.includes('req-unsettled'))).toHaveLength(1);
+  });
+
+  it('gives up a request it can never settle an hour past the deadline, its card closed', async () => {
+    await request('sess-1', { requestId: 'req-never-settles', op: 'post', channel: 'C0EXAMPLE9', text: TEXT });
+    await getDb().run(
+      'UPDATE pending_approvals SET expires_at = ? WHERE request_id = ?',
+      new Date(Date.now() - 2 * 60 * 60 * 1000).toISOString(),
+      'req-never-settles',
+    );
+    mocks.failRecordingAlways = 'req-never-settles';
+    try {
+      expect(await expireOverduePostCards()).toBe(1);
+    } finally {
+      mocks.failRecordingAlways = null;
+    }
+    expect(
+      await getDb().get('SELECT status FROM pending_approvals WHERE request_id = ?', 'req-never-settles'),
+    ).toBeUndefined();
+  });
+
+  it('does not tell the agent twice when a stopped host had already told it', async () => {
+    await request('sess-1', { requestId: 'req-told-before', op: 'post', channel: 'C0EXAMPLE9', text: TEXT });
+    await getDb().run(
+      'UPDATE pending_approvals SET expires_at = ? WHERE request_id = ?',
+      new Date(Date.now() - 60 * 1000).toISOString(),
+      'req-told-before',
+    );
+    const card = await getPendingApprovalByRequestId('req-told-before');
+    const primitive = await import('../approvals/primitive.js');
+    await primitive.notifyAgent((await getSession('sess-1'))!, 'req-told-before: told before the stop', {
+      id: `post-timeout-${card!.approval_id}`,
+    });
+    expect(await expireOverduePostCards()).toBe(1);
+    expect(toldAgent('sess-1').filter((t) => t.includes('req-told-before'))).toHaveLength(1);
+  });
+
+  it('closes a card whose message id was saved after the sweep last read the row', async () => {
+    await request('sess-1', { requestId: 'req-late-id', op: 'post', channel: 'C0EXAMPLE9', text: TEXT });
+    await getDb().run(
+      'UPDATE pending_approvals SET expires_at = ? WHERE request_id = ?',
+      new Date(Date.now() - 60 * 1000).toISOString(),
+      'req-late-id',
+    );
+    const card = await getPendingApprovalByRequestId('req-late-id');
+    await getDb().run(
+      'UPDATE pending_approvals SET platform_message_id = NULL WHERE approval_id = ?',
+      card!.approval_id,
+    );
+    const primitive = await import('../approvals/primitive.js');
+    const sessions = await import('../../db/sessions.js');
+    const real = primitive.editApprovalCard;
+    const spy = vi.spyOn(primitive, 'editApprovalCard').mockImplementationOnce(async (...args) => {
+      const edited = await real(...args);
+      // The poster saves the id it got back while the sweep is between its read and its delete.
+      expect(await sessions.updatePendingApprovalMessageId(card!.approval_id, 'pm-late')).toBe(true);
+      return edited;
+    });
+    mocks.deliver.mockClear();
+    try {
+      expect(await expireOverduePostCards()).toBe(0);
+    } finally {
+      spy.mockRestore();
+    }
+    expect(await expireOverduePostCards()).toBe(1);
+    const edited = mocks.deliver.mock.calls
+      .map((c) => JSON.parse(c[4] as string) as { operation?: string; messageId?: string })
+      .filter((c) => c.operation === 'edit')
+      .map((c) => c.messageId);
+    expect(edited).toContain('pm-late');
+  });
+
+  it('a card the platform no longer has counts as closed, so the sweep finishes it at once', async () => {
+    await request('sess-1', { requestId: 'req-gone', op: 'post', channel: 'C0EXAMPLE9', text: TEXT });
+    await getDb().run(
+      'UPDATE pending_approvals SET expires_at = ? WHERE request_id = ?',
+      new Date(Date.now() - 60 * 1000).toISOString(),
+      'req-gone',
+    );
+    const fallback = mocks.deliver.getMockImplementation();
+    mocks.deliver.mockImplementation(async (...args: unknown[]) => {
+      if ((JSON.parse(args[4] as string) as { operation?: string }).operation === 'edit')
+        throw Object.assign(new Error('An API error occurred: message_not_found'), {
+          data: { error: 'message_not_found' },
+        });
+      return fallback ? fallback(...(args as Parameters<typeof fallback>)) : 'pm-1';
+    });
+    try {
+      expect(await expireOverduePostCards()).toBe(1);
+    } finally {
+      mocks.deliver.mockImplementation(fallback ?? (async () => 'pm-1'));
+    }
+  });
+
+  it('a retry edits only the places that failed, not the ones already closed', async () => {
+    await request('sess-1', { requestId: 'req-two-places', op: 'post', channel: 'C0EXAMPLE9', text: TEXT });
+    await getDb().run(
+      'UPDATE pending_approvals SET expires_at = ? WHERE request_id = ?',
+      new Date(Date.now() - 60 * 1000).toISOString(),
+      'req-two-places',
+    );
+    const card = await getPendingApprovalByRequestId('req-two-places');
+    await getDb().run(
+      'UPDATE pending_approvals SET card_copies = ? WHERE approval_id = ?',
+      JSON.stringify([
+        {
+          channel_type: 'slack-example-labs',
+          platform_id: 'slack:D0COPY',
+          instance: null,
+          platform_message_id: 'pm-copy',
+        },
+      ]),
+      card!.approval_id,
+    );
+    const fallback = mocks.deliver.getMockImplementation();
+    const editsOf = () =>
+      mocks.deliver.mock.calls
+        .map((c) => JSON.parse(c[4] as string) as { operation?: string; messageId?: string })
+        .filter((c) => c.operation === 'edit')
+        .map((c) => c.messageId);
+    mocks.deliver.mockImplementation(async (...args: unknown[]) => {
+      const body = JSON.parse(args[4] as string) as { operation?: string; messageId?: string };
+      if (body.operation === 'edit' && body.messageId === 'pm-copy') throw new Error('rate limited');
+      return fallback ? fallback(...(args as Parameters<typeof fallback>)) : 'pm-1';
+    });
+    mocks.deliver.mockClear();
+    try {
+      expect(await expireOverduePostCards()).toBe(0);
+    } finally {
+      mocks.deliver.mockImplementation(fallback ?? (async () => 'pm-1'));
+    }
+    const first = editsOf();
+    expect(first).toEqual(expect.arrayContaining(['pm-copy']));
+    mocks.deliver.mockClear();
+    expect(await expireOverduePostCards()).toBe(1);
+    expect(editsOf()).toEqual(['pm-copy']);
+  });
+
+  it('a request already answered as timed out keeps its time when the agent is told on a later sweep', async () => {
+    await request('sess-1', { requestId: 'req-ack-kept', op: 'post', channel: 'C0EXAMPLE9', text: TEXT });
+    await getDb().run(
+      'UPDATE pending_approvals SET expires_at = ? WHERE request_id = ?',
+      new Date(Date.now() - 60 * 1000).toISOString(),
+      'req-ack-kept',
+    );
+    const primitive = await import('../approvals/primitive.js');
+    const spy = vi.spyOn(primitive, 'notifyAgent').mockRejectedValueOnce(new Error('mailbox busy'));
+    try {
+      expect(await expireOverduePostCards()).toBe(0);
+    } finally {
+      spy.mockRestore();
+    }
+    const first = deliveredAt('sess-1', 'req-ack-kept');
+    await new Promise((resolve) => setTimeout(resolve, 5));
+    expect(await expireOverduePostCards()).toBe(1);
+    expect(deliveredAt('sess-1', 'req-ack-kept')).toBe(first);
+  });
+
+  it('gives up a card edit the platform keeps refusing an hour past the deadline, and drops the row', async () => {
+    await request('sess-1', { requestId: 'req-edit-never', op: 'post', channel: 'C0EXAMPLE9', text: TEXT });
+    await getDb().run(
+      'UPDATE pending_approvals SET expires_at = ? WHERE request_id = ?',
+      new Date(Date.now() - 2 * 60 * 60 * 1000).toISOString(),
+      'req-edit-never',
+    );
+    const fallback = mocks.deliver.getMockImplementation();
+    mocks.deliver.mockImplementation(async (...args: unknown[]) => {
+      if ((JSON.parse(args[4] as string) as { operation?: string }).operation === 'edit')
+        throw new Error('cant_update_message');
+      return fallback ? fallback(...(args as Parameters<typeof fallback>)) : 'pm-1';
+    });
+    try {
+      expect(await expireOverduePostCards()).toBe(1);
+      expect(
+        await getDb().get('SELECT status FROM pending_approvals WHERE request_id = ?', 'req-edit-never'),
+      ).toBeUndefined();
+    } finally {
+      mocks.deliver.mockImplementation(fallback ?? (async () => 'pm-1'));
+    }
+  });
+
+  it.each([
+    ['before', 60 * 1000, 'awaiting_reason'],
+    ['after', -1000, 'pending'],
+  ])(
+    'a Reject with reason %s the stored deadline: only a live card is held for a reason',
+    async (_when, offsetMs, status) => {
+      const requestId = `req-reason-${offsetMs}`;
+      await request('sess-1', { requestId, op: 'post', channel: 'C0EXAMPLE9', text: TEXT });
+      await getDb().run(
+        'UPDATE pending_approvals SET expires_at = ? WHERE request_id = ?',
+        new Date(Date.now() + offsetMs).toISOString(),
+        requestId,
+      );
+      await click(requestId, 'slack-example-labs:owner', 'reject_with_reason');
+      const row = await getDb().get<{ status: string }>(
+        'SELECT status FROM pending_approvals WHERE request_id = ?',
+        requestId,
+      );
+      expect(row?.status).toBe(status);
+    },
+  );
 });
 
 describe('a send Slack does not complete', () => {

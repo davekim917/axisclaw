@@ -149,7 +149,7 @@ const GENERIC_REPOSITORY_WORDS = new Set([
 ]);
 
 // Short acronyms and words common in code and prose: a name matching one keeps the contextual match, not bare-word.
-const COMMON_ACRONYMS = new Set([
+export const COMMON_ACRONYMS = new Set([
   'ai',
   'am',
   'cd',
@@ -407,7 +407,7 @@ function addIdentifier(target: Set<string>, value: unknown): void {
 }
 
 // SELECT * rather than naming columns: a column an older or newer schema lacks costs only that column.
-const REGISTRY_COLUMNS: Record<string, string[]> = {
+export const REGISTRY_COLUMNS: Record<string, string[]> = {
   workgroups: ['id', 'display_name'],
   agent_groups: ['id', 'name', 'folder', 'workgroup_id'],
   messaging_groups: ['id', 'platform_id', 'instance', 'name'],

@@ -12,6 +12,7 @@ export function runIsolated(
   args: string[],
   state?: string,
   timeout = 135000,
+  setenv: Record<string, string> = {},
 ) {
   allowSubprocess(['bwrap']);
   execFileSync(
@@ -63,6 +64,7 @@ export function runIsolated(
           ]
         : []),
       ...readonly.flatMap(([source, target]) => ['--ro-bind', source, target]),
+      ...Object.entries(setenv).flatMap(([key, value]) => ['--setenv', key, value]),
       '--chdir',
       app,
       '--',
@@ -107,12 +109,14 @@ export function loopbackModel(calls: [string, object][], nested = false, metered
   const releaseGeneration = Promise.withResolvers<void>();
   const overlapStarted = Promise.withResolvers<void>();
   const releaseAnswer = Promise.withResolvers<void>();
+  const releaseSaffron = Promise.withResolvers<void>();
   const retrySummary = Promise.withResolvers<void>();
   const releaseSummary = Promise.withResolvers<void>();
   const results: string[] = [];
   const systems: string[] = [];
   const history: string[] = [];
   const params: unknown[] = [];
+  const bills: { position: number; model: string; at: string; usage: Record<string, unknown> }[] = [];
   const fixture = Bun.serve({
     hostname: '127.0.0.1',
     port: 0,
@@ -139,8 +143,23 @@ export function loopbackModel(calls: [string, object][], nested = false, metered
       history.push(JSON.stringify(body.messages.filter((m) => m.role !== 'system')));
       // Title requests can stream the same user input but cannot call tools.
       const canLaunch = last.role === 'user' && body.tools?.some((t) => t.function?.name === 'subagent');
-      const call = calls[0]?.[0] === 'subagent' ? (canLaunch ? calls.shift() : undefined) : calls[results.length];
+      // The saffron child waits for release, starts a background shell, then answers once the shell reports back.
+      const saffron = body.messages.some((m) => m.role === 'user' && JSON.stringify(m.content).includes('prompt saffron'));
+      let saffronCall: [string, object] | undefined;
       let answer = 'finished';
+      if (saffron && body.tools?.length) {
+        if (last.role === 'user' && JSON.stringify(last.content).includes('prompt saffron')) {
+          await releaseSaffron.promise;
+          saffronCall = ['shell', { command: 'sleep 2; echo saffron-done', description: 'Saffron build', background: true }];
+        } else answer = JSON.stringify(last.content).includes('saffron-done') ? 'answer saffron' : 'waiting for saffron';
+      }
+      const call = saffron
+        ? saffronCall
+        : calls[0]?.[0] === 'subagent'
+          ? canLaunch
+            ? calls.shift()
+            : undefined
+          : calls[results.length];
       let cost: number | undefined;
       if (last.role === 'user') {
         const text = JSON.stringify(last.content);
@@ -194,6 +213,13 @@ export function loopbackModel(calls: [string, object][], nested = false, metered
             completion_tokens_details: { reasoning_tokens: 2 },
           }
         : undefined;
+      if (usage && !req.signal.aborted)
+        bills.push({
+          position,
+          model: body.model,
+          at: new Date().toISOString(),
+          usage,
+        });
       if (metered && !body.stream)
         return Response.json({
           id: 'chatcmpl-sample',
@@ -241,12 +267,14 @@ export function loopbackModel(calls: [string, object][], nested = false, metered
     systems,
     history,
     params,
+    bills,
     titleStarted,
     releaseTitle,
     generationStarted,
     releaseGeneration,
     overlapStarted,
     releaseAnswer,
+    releaseSaffron,
     retrySummary,
     releaseSummary,
     async [Symbol.asyncDispose]() {

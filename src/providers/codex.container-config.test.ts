@@ -53,6 +53,19 @@ afterAll(() => {
   if (fs.existsSync(TEST_HOME)) fs.rmSync(TEST_HOME, { recursive: true, force: true });
 });
 
+describe('codex provider container-config: a held call keeps the model waiting', () => {
+  it("yields a code-mode cell at the guard chain's own timeout", () => {
+    const chain = JSON.parse(
+      fs.readFileSync(path.join(import.meta.dirname, '../../container/codex-system/hooks.json'), 'utf8'),
+    ) as { hooks: { PreToolUse: Array<{ hooks: Array<{ timeout: number }> }> } };
+    const timeoutMs = Math.max(...chain.hooks.PreToolUse.flatMap((m) => m.hooks.map((h) => h.timeout))) * 1000;
+    const yieldMs = Number(
+      /\[features\.code_mode\]\ndefault_exec_yield_time_ms = (\d+)/.exec(buildContainerCodexConfig())?.[1],
+    );
+    expect(yieldMs).toBe(timeoutMs);
+  });
+});
+
 describe('codex provider container-config: agents/ mount', () => {
   it('test_mounts_group_owned_agents_dir_readonly_never_host', async () => {
     const fn = getProviderContainerConfig('codex');

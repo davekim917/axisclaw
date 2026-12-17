@@ -54,6 +54,18 @@ export function openCode2Pool(launch: Launch, open: OpenLease, lifetime: AbortSi
       if (handoff) fs.rmSync(handoff.dir, { recursive: true, force: true });
     }
   }
+  // The only place a turn obtains a server: the live one, or a new one once the previous server has ended.
+  async function liveLease(cwd: string, instructions: string, signal: AbortSignal) {
+    if (current?.lease.signal.aborted) {
+      await discard(current.lease);
+      signal.throwIfAborted();
+    }
+    if (current && current.cwd !== cwd)
+      throw new Error(`OpenCode 2 lease serves ${current.cwd} and cannot serve a turn in ${cwd}`);
+    const lease = current?.lease ?? (await start(cwd, instructions, signal));
+    signal.throwIfAborted();
+    return lease;
+  }
   function enqueue<T>(signal: AbortSignal, work: () => Promise<T>) {
     pending++;
     const previous = tail;
@@ -87,21 +99,21 @@ export function openCode2Pool(launch: Launch, open: OpenLease, lifetime: AbortSi
       for (const reaped of unconfirmed) if (reaped()) unconfirmed.delete(reaped);
       return !pending && !unconfirmed.size && (!current || current.lease.isReaped());
     },
+    /**
+     * `stale` is true when the turn runs on a server started with other instructions. A live server is never replaced
+     * for that: replacing it can strand a background child, its shell or a pending request, which 2.5.1 in stdio mode
+     * never resumes. A new server, with the current instructions, starts only after the old one has ended.
+     */
     run<T>(
       cwd: string,
       instructions: string,
       cancel: AbortSignal,
-      work: (lease: Lease, discard: () => Promise<void>) => Promise<T>,
+      work: (lease: Lease, discard: () => Promise<void>, stale: boolean) => Promise<T>,
     ) {
       const signal = AbortSignal.any([lifetime, cancel]);
       return enqueue(signal, async () => {
-        if (current && (current.lease.signal.aborted || current.cwd !== cwd || current.instructions !== instructions)) {
-          await discard(current.lease);
-          signal.throwIfAborted();
-        }
-        const lease = current?.lease ?? (await start(cwd, instructions, signal));
-        signal.throwIfAborted();
-        return work(lease, () => discard(lease));
+        const lease = await liveLease(cwd, instructions, signal);
+        return work(lease, () => discard(lease), current?.instructions !== instructions);
       });
     },
     stopShells(lease: Lease, sessionID: string, since: number) {

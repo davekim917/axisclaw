@@ -365,6 +365,12 @@ vi.mock('./memory-admission.js', () => {
   };
 });
 
+vi.mock('./legacy-session-creds.js', () => ({
+  retireLegacySessionCreds: async (sessionPath: string) => {
+    hooks.events.push(`retire-legacy-creds:${sessionPath.split('/').pop()}`);
+  },
+}));
+
 // Real fs, except that the heartbeat clear announces itself: case 1 asserts the
 // claim resolved before this file's first write to the session's runtime state.
 vi.mock('fs', async (importOriginal) => {
@@ -624,6 +630,40 @@ describe('claim-first spawn', () => {
     expect(hooks.events.filter((event) => event === `spawn:${id}`)).toHaveLength(5);
     expect(JSON.parse((await read())!.continuation_launch!)).toMatchObject({ count: 5, exhausted: true });
   }, 60000);
+
+  it('refuses a spawn whose host-owned state path is a link before any host write through it', async () => {
+    const id = 'sess-linked-context';
+    await seedSession(id);
+    const outside = path.join(path.dirname(TEST_DATA_DIR), 'outside-context');
+    fsNode.mkdirSync(outside, { recursive: true });
+    fsNode.chmodSync(outside, 0o700);
+    const context = path.join(TEST_DATA_DIR, 'v2-sessions', AGENT_GROUP_ID, '.context');
+    fsNode.rmSync(context, { recursive: true, force: true });
+    fsNode.symlinkSync(outside, context);
+    try {
+      await expect(wakeContainer(callerSnapshot(id))).resolves.toBe(false);
+
+      expect(wakeFailures()).toEqual([expect.stringContaining(`/.context is a symlink to ${outside}`)]);
+      expect(fsNode.readdirSync(outside)).toEqual([]);
+      expect(fsNode.statSync(outside).mode & 0o777).toBe(0o700);
+      expect(containerSpawned(id)).toBe(false);
+    } finally {
+      fsNode.unlinkSync(context);
+    }
+  });
+
+  it('retires legacy creds for the session once its container has been started', async () => {
+    await seedSession('sess-legacy');
+
+    expect(await wakeContainer(callerSnapshot('sess-legacy')), wakeFailures().join(', ')).toBe(true);
+    await waitForFinalize('sess-legacy');
+
+    const retired = hooks.events.indexOf('retire-legacy-creds:sess-legacy');
+    const spawned = hooks.events.indexOf('spawn:sess-legacy');
+    expect(retired, 'legacy creds retirement never started').toBeGreaterThan(-1);
+    expect(spawned, 'the container never started').toBeGreaterThan(-1);
+    expect(retired).toBeGreaterThan(spawned);
+  });
 
   it('a spawn claims before it touches session runtime state', async () => {
     await seedSession('sess-order');

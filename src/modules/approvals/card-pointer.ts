@@ -307,6 +307,8 @@ async function postCopy(
     }
     if (!beforeId) return false;
   }
+  // What goes before it can take long enough to post that the card's deadline passes: a copy then is not posted.
+  if (approval.expires_at !== null && Date.parse(approval.expires_at) <= Date.now()) return false;
   let messageId: string | undefined;
   try {
     messageId = await send({

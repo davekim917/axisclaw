@@ -103,6 +103,20 @@ export function markDeliveryFailed(
   ).run(messageOutId, errorMessage ?? null, new Date().toISOString(), refusalNoticeSeq ?? null);
 }
 
+/** Records a failure only over no row or a 'pending' one: a request already answered keeps its answer and its time. */
+export function markDeliveryFailedIfUnsettled(db: Database.Database, messageOutId: string, errorMessage: string): void {
+  db.prepare(
+    `INSERT INTO delivered (message_out_id, platform_message_id, status, error, delivered_at)
+     VALUES (?, NULL, 'failed', ?, ?)
+     ON CONFLICT(message_out_id) DO UPDATE SET
+       status = 'failed',
+       error = excluded.error,
+       gate_receipt = NULL,
+       delivered_at = excluded.delivered_at
+     WHERE delivered.status = 'pending'`,
+  ).run(messageOutId, errorMessage, new Date().toISOString());
+}
+
 /**
  * Approves a gate. `receipt` names the exact request the card was rendered from; the waiting hook releases only when
  * it matches the request it filed, so null (a card posted before receipts existed) releases nothing on a current hook.

@@ -1,5 +1,7 @@
 import type { MessageInRow } from './db/messages-in.js';
 import { getSessionRouting } from './db/session-routing.js';
+import { isRunnerCommand, isStopCommand, parseContent } from './formatter.js';
+import { isAdmissibleOutcomeRequestSource } from './outcome-reporting-schema.js';
 
 type QueryMode = 'task' | 'conversation';
 
@@ -52,9 +54,25 @@ export function rowsForQuery(rows: MessageInRow[], taskRun: boolean): { rows: Me
  */
 export function rowsForNewQuery(rows: MessageInRow[]): MessageInRow[] {
   if (!inRoom()) return rows;
+  // A waiting person goes before task work in their room; a task run would only be preempted for them.
+  if (rows.some(preemptsTaskRun)) return rowsForQuery(rows, false).rows;
   const oldest = rows.find((row) => row.trigger === 1 && modeOf(row) !== null);
   if (!oldest) return rows;
   const notes = rows.filter((row) => row.kind !== 'task' && row.kind !== 'system');
   if (oldest.kind !== 'task' || notes.some((row) => row.on_wake === 1)) return rowsForQuery(rows, false).rows;
   return withoutRows(rows, notes);
+}
+
+/**
+ * A person's addressed message in the room, or their /kill (a bot's message is not a person's): it preempts a busy task query rather than waiting for it
+ * to finish. Other slash commands wait, since the outer loop runs them only between queries.
+ */
+export function preemptsTaskRun(row: MessageInRow): boolean {
+  return (
+    inRoom() &&
+    modeOf(row) === 'conversation' &&
+    row.trigger === 1 &&
+    isAdmissibleOutcomeRequestSource(row.kind, parseContent(row.content)) &&
+    (isStopCommand(row) || !isRunnerCommand(row))
+  );
 }

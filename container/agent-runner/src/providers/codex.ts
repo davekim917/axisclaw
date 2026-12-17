@@ -41,6 +41,7 @@ import {
 } from './codex-app-server.js';
 // Hooks AND their trust entries: Codex >=0.154 never runs an untrusted hook.
 import { syncCodexHookTrust, verifyCodexHookTrust } from '../codex-companion-setup.js';
+import { requireRegisteredCodexHome } from '../codex-home-sentinel.js';
 import { CodexTurnLiveness, isCodexTerminalTurnItem, normalizeCodexThreadStatus } from './codex-liveness.js';
 import { CodexRateLimitTracker } from './codex-rate-limit-tracker.js';
 import type { CodexRateLimitPark } from './codex-rate-limits.js';
@@ -88,6 +89,23 @@ export function codexTurnHealthConfigFromEnv(): CodexTurnHealthConfig {
     inactiveSnapshotLimit: positiveEnvMs('CODEX_INACTIVE_SNAPSHOT_LIMIT', CODEX_INACTIVE_SNAPSHOT_LIMIT),
     stillWorkingNoticeMs: positiveEnvMs('CODEX_HEALTH_STILL_WORKING_NOTICE_MS', CODEX_HEALTH_STILL_WORKING_NOTICE_MS),
   };
+}
+
+/** The provider's side of the launch gate: the refusal is also its `failed` health, the host's only view of it. */
+function refuseUnregisteredCodexHome(home: string): void {
+  try {
+    requireRegisteredCodexHome(home);
+  } catch (err) {
+    persistCodexProviderHealth({
+      status: 'failed',
+      lastEventAt: new Date().toISOString(),
+      lastProbeAt: null,
+      probeFailures: 0,
+      recoveryAttempts: 0,
+      failureReason: (err as Error).message,
+    });
+    throw err;
+  }
 }
 
 function persistCodexProviderHealth(state: ProviderHealthState): void {
@@ -840,6 +858,8 @@ export class CodexProvider implements AgentProvider {
     };
 
     async function* gen(): AsyncGenerator<ProviderEvent> {
+      // Before any config write or app-server start, so a later startup failure cannot hide the recorded reason.
+      refuseUnregisteredCodexHome(self.pendingStartHome ?? resolveCodexConfigDir());
       if (self.pendingStartHome) {
         console.error(
           `[codex-provider] Starting on ${self.pendingStartHome}: the host marked earlier accounts at quota`,
@@ -943,6 +963,7 @@ export class CodexProvider implements AgentProvider {
             turnTracker.threadId = null;
             turnTracker.currentTurnId = null;
             killCodexAppServer(server);
+            refuseUnregisteredCodexHome(nextHome ?? currentCodexHome);
             if (nextHome) {
               process.env.CODEX_HOME = nextHome;
               currentCodexHome = nextHome;

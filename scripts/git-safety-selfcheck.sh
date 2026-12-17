@@ -1907,7 +1907,7 @@ esac
 
 # ═══ GIT_SAFETY_TOPIC_CHECKOUTS: handed to scripts/topic-snapshot.ts ══════
 # Its behaviour is covered by src/topic-snapshot.test.ts; this checks the
-# wiring: output lands in the snapshot, and its failures fail the run.
+# wiring: its lines land in the manifest, and its failures fail the run.
 new_fixture
 echo data/ >> "$NCDIR/.git/info/exclude"
 TOPIC_REMOTE="$FIX/topic-remote.git"
@@ -1920,19 +1920,11 @@ TOPIC="$NCDIR/data/v2-topics/wg/topic-a/worktrees/app"
 mkdir -p "$(dirname "$TOPIC")" && git clone -q "$TOPIC_REMOTE" "$TOPIC"
 echo edit >> "$TOPIC/app.txt"
 run_safety GIT_SAFETY_TOPIC_CHECKOUTS="$NCDIR/data/v2-topics/*/*/worktrees/*" GIT_SAFETY_GROUPS_COMMIT=dry
-if [ "$RC" -eq 0 ] && ls "$(latest_snapshot)"topics/topic-*/*.patch.gz >/dev/null 2>&1 &&
-   [[ "$OUT" == *"topics: 1 checkout(s) captured"* ]] && grep -qF "$TOPIC  HEAD=" "$(latest_snapshot)MANIFEST.txt"; then
-  ok "topic checkouts are snapshotted by topic-snapshot.ts into the run's snapshot and manifest"
+if [ "$RC" -eq 0 ] && [[ "$OUT" == *"topics: 0 checkout(s) captured"* ]] &&
+   grep -qF "$TOPIC: WARN not snapshotted" "$(latest_snapshot)MANIFEST.txt"; then
+  ok "topic checkouts are listed by topic-snapshot.ts in the run's manifest, and none is snapshotted"
 else
-  bad "topic checkouts were not snapshotted through topic-snapshot.ts" "$OUT"
-fi
-git -C "$TOPIC" -c user.email=t@e -c user.name=t stash push -q &&
-  echo 'not a reflog line' >>"$(git -C "$TOPIC" rev-parse --path-format=absolute --git-common-dir)/logs/refs/stash"
-run_safety GIT_SAFETY_TOPIC_CHECKOUTS="$NCDIR/data/v2-topics/*/*/worktrees/*" GIT_SAFETY_GROUPS_COMMIT=dry
-if [ "$RC" -ne 0 ] && [[ "$(tail -1 <<<"$OUT")" == "- topics: "*"unparseable stash reflog"* ]]; then
-  ok "a topic-snapshot.ts failure fails the run and is its reported reason"
-else
-  bad "a topic-snapshot.ts failure did not fail the run" "$OUT"
+  bad "topic checkouts were not listed through topic-snapshot.ts" "$OUT"
 fi
 rm -rf "$NCDIR/data"
 run_safety GIT_SAFETY_TOPIC_CHECKOUTS="$NCDIR/data/v2-topics/*/*/worktrees/*" GIT_SAFETY_GROUPS_COMMIT=dry

@@ -6,6 +6,7 @@ import path from 'path';
 import { getOutboundDb } from '../mailbox/sqlite/connection.js';
 import { closeSessionDb, initTestSessionDb } from '../modules/mailbox/testing.js';
 import { MEMORY_SESSION_HOOK } from '../memory/session-hook.js';
+import { writeCodexRegistrationVerdict } from '../codex-home-sentinel.js';
 import { CodexProvider } from './codex.js';
 
 const SYSTEM_HOOKS = new URL('../../../codex-system/hooks.json', import.meta.url).pathname;
@@ -102,6 +103,7 @@ function setup(mode: string): { methods: () => string[] } {
   process.env.PATH = `${binDir}:${process.env.PATH ?? ''}`;
   process.env.FAKE_CODEX_SYSTEM_HOOKS = SYSTEM_HOOKS;
   process.env.CODEX_HOME = path.join(tmpDir, 'codex-home');
+  writeCodexRegistrationVerdict(path.join(tmpDir, 'codex-home'), { ok: true });
   process.env.FAKE_CODEX_LOG = logPath;
   process.env.FAKE_CODEX_MODE = mode;
   process.env.CODEX_HEALTH_PROBE_QUIET_MS = '600000';

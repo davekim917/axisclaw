@@ -1,4 +1,3 @@
-import { OpenCode } from '@opencode/client';
 import { expect, it } from 'bun:test';
 import { execFileSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
@@ -8,7 +7,7 @@ import path from 'node:path';
 import { allowNetwork, allowSubprocess, allowWritesTo } from '../test-hermeticity.js';
 import { cliArtifact } from './__test-fixtures__/opencode2/artifacts.js';
 import { loopbackModel, runIsolated } from './__test-fixtures__/opencode2/transport.js';
-import { openCode2Lease } from './opencode2-lease.js';
+import { openCode2Opener } from './opencode2-opener.js';
 import { RUNNER_ID } from './opencode2-plugins.js';
 import { openCode2Runtime } from './opencode2-runtime.js';
 import layout from './opencode2-layout.json' with { type: 'json' };
@@ -28,7 +27,7 @@ async function exercise() {
   expect(Object.keys(os.networkInterfaces())).toEqual(['lo']);
   expect(fs.readdirSync('/etc')).toEqual([]);
   allowNetwork();
-  const executable = '/tools/opencode2';
+  const { executable } = layout;
   allowSubprocess([executable, 'python3']);
   const root = fs.mkdtempSync('/tmp/live-');
   allowWritesTo(root);
@@ -55,12 +54,9 @@ async function exercise() {
     `opencode v${version}`,
   );
   const start = () =>
-    openCode2Lease(
+    openCode2Opener()(
       {
-        executable,
-        cwd,
         env,
-        signal: AbortSignal.timeout(30000),
         plugins: {
           plugins,
           async verify(client, directory, signal) {
@@ -80,7 +76,8 @@ async function exercise() {
           },
         },
       },
-      OpenCode.make,
+      cwd,
+      AbortSignal.timeout(30000),
     );
   let sessionID: string | undefined;
   for (const text of ['first request', 'prompt cobalt']) {
@@ -107,6 +104,11 @@ async function exercise() {
       expect(events).toContain('session.text.ended');
       expect(events.at(-1)).toBe('session.execution.succeeded');
       sessionID = turn.sessionID;
+      const reload = await lease.client.location.reload().then(
+        () => 'reloaded',
+        (error: unknown) => error,
+      );
+      expect(String(reload)).toContain('POST /api/location/reload: configuration changes need a new lease');
     } finally {
       await lease.close();
     }
@@ -127,12 +129,17 @@ it('drives the OpenCode 2 client and stdio lease through delivery, SSE and resta
   try {
     const finishBy = Date.now() + 150000;
     extract(root);
+    // The production opener launches the image's install path; only the CLI is visible there.
+    const bin = path.join(root, 'local-bin');
+    fs.mkdirSync(bin);
+    fs.copyFileSync(path.join(root, 'bin/opencode'), path.join(bin, path.basename(layout.executable)));
+    fs.chmodSync(path.join(bin, path.basename(layout.executable)), 0o755);
     const app = path.dirname(path.dirname(layout.providers));
     runIsolated(
       app,
       { OC2_LIVE_ISOLATED: '1', PATH: '/tools:/usr/bin:/bin', HOME: '/tmp' },
       [
-        [path.join(root, 'bin/opencode'), '/tools/opencode2'],
+        [bin, path.dirname(layout.executable)],
         [path.resolve(import.meta.dir, '..'), path.dirname(layout.providers)],
         [fs.realpathSync(path.resolve(import.meta.dir, '../../node_modules')), path.join(app, 'node_modules')],
       ],

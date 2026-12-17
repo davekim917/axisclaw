@@ -9,7 +9,7 @@
  */
 import { evaluateAdmission } from '../admission-gate.js';
 import { trustGatewayCaForChromium } from '../browser-trust.js';
-import { FAILED_CODEX_HOME } from '../codex-home-sentinel.js';
+import { codexVerdictEnv, FAILED_CODEX_HOME } from '../codex-home-sentinel.js';
 import { clearStaleProcessingAcks } from '../db/container-state.js';
 import { getPendingMessages, type MessageInRow } from '../db/messages-in.js';
 import { activateGcpServiceAccount } from '../gcp-auth-setup.js';
@@ -46,15 +46,21 @@ function isGatedFireBatch(messages: MessageInRow[]): boolean {
 
 /**
  * Before the full boot nothing has set CODEX_HOME, and an unset one runs `codex` against the staged home, without the
- * runtime's config or plugin hooks.
+ * runtime's config or plugin hooks. Naming the launch gate puts the codex shim on a script's PATH, and no home has a
+ * verdict this container wrote yet, so any codex a script starts, on any home, is refused.
  */
 async function withFailClosedCodexHome<T>(run: () => Promise<T>): Promise<T> {
-  if (process.env.CODEX_HOME !== undefined) return run();
-  process.env.CODEX_HOME = FAILED_CODEX_HOME;
+  const gate = codexVerdictEnv();
+  const saved = { CODEX_HOME: process.env.CODEX_HOME, NANOCLAW_CODEX_VERDICT: process.env.NANOCLAW_CODEX_VERDICT };
+  process.env.CODEX_HOME ??= FAILED_CODEX_HOME;
+  process.env.NANOCLAW_CODEX_VERDICT ??= gate.NANOCLAW_CODEX_VERDICT;
   try {
     return await run();
   } finally {
-    delete process.env.CODEX_HOME;
+    for (const [key, value] of Object.entries(saved)) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
   }
 }
 

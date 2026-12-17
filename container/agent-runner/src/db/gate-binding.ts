@@ -51,6 +51,8 @@ export function peerRequestMatches(
   if (typeof own.toolUseId !== 'string' || !own.toolUseId) return false;
   const keys = new Set([...Object.keys(own), ...Object.keys(peer)]);
   keys.delete('requestId');
+  // Each hook files the instant its own wait ends; the joiner waits to the earlier of the two.
+  keys.delete('deadlineAt');
   for (const key of keys) {
     if (JSON.stringify(peer[key]) !== JSON.stringify(own[key])) return false;
   }

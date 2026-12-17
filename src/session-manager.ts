@@ -20,6 +20,7 @@ import { isSafeAttachmentName } from './attachment-safety.js';
 import type { OutboundFile } from './channels/adapter.js';
 import { DATA_DIR } from './config.js';
 import { assertChannelRoutingConsistency } from './delivery.js';
+import { unsafeChainEntry } from './fs-safety.js';
 import { ensureContainedInboxDir, isPathInside } from './inbox-safety.js';
 import {
   stripPlatformMessageId,
@@ -90,8 +91,30 @@ export function sessionHostStateDirFor(sessionPath: string): string {
   return path.join(path.dirname(sessionPath), '.context', `${path.basename(sessionPath)}.state`);
 }
 
+/**
+ * The link (or non-directory) anywhere from the sessions root down to the session's host state, or a link at its
+ * runner context file, that every host write and removal there would follow; null when there is none.
+ */
+export function sessionHostStatePathProblem(sessionPath: string): string | null {
+  const groupDir = path.dirname(sessionPath);
+  const anchor = fs.realpathSync(path.dirname(groupDir));
+  const state = sessionHostStateDirFor(sessionPath);
+  const chain = unsafeChainEntry(anchor, path.basename(groupDir), '.context', path.basename(state));
+  if (chain !== null) return chain;
+  const context = sessionContextPathFor(sessionPath);
+  return fs.lstatSync(context, { throwIfNoEntry: false })?.isSymbolicLink()
+    ? `${context} is a symlink to ${fs.readlinkSync(context)}`
+    : null;
+}
+
+export function assertSessionHostStatePaths(sessionPath: string): void {
+  const problem = sessionHostStatePathProblem(sessionPath);
+  if (problem !== null) throw new Error(`Unsafe directory chain: ${problem}`);
+}
+
 /** What a session keeps outside its own directory; removing the directory leaks it. */
 export function removeSessionHostState(sessionPath: string): void {
+  assertSessionHostStatePaths(sessionPath);
   fs.rmSync(sessionContextPathFor(sessionPath), { force: true });
   fs.rmSync(sessionHostStateDirFor(sessionPath), { recursive: true, force: true });
 }
@@ -1587,17 +1610,20 @@ export function clearOutbox(agentGroupId: string, sessionId: string, messageId: 
     return;
   }
 
-  const outboxDir = path.join(sessionDir(agentGroupId, sessionId), 'outbox', messageId);
-  if (!fs.existsSync(outboxDir)) return;
   try {
-    const stat = fs.lstatSync(outboxDir);
-    if (!stat.isDirectory() || stat.isSymbolicLink()) {
-      log.warn('Rejecting unsafe outbox cleanup directory', { messageId, outboxDir });
+    const sessPath = sessionDir(agentGroupId, sessionId);
+    const outboxDir = path.join(sessPath, 'outbox', messageId);
+    // The container writes this tree: every component is lstat'd from the session root and a link anywhere refuses,
+    // so a planted `outbox` link cannot carry the recursive delete onto a host directory.
+    const problem = unsafeChainEntry(sessPath, 'outbox', messageId);
+    if (problem !== null) {
+      log.warn('Rejecting unsafe outbox cleanup path', { messageId, problem });
       return;
     }
-    const realOutboxBase = fs.realpathSync(path.join(sessionDir(agentGroupId, sessionId), 'outbox'));
+    if (!fs.lstatSync(outboxDir, { throwIfNoEntry: false })) return;
+    const realOutboxBase = path.join(fs.realpathSync(sessPath), 'outbox');
     const realOutboxDir = fs.realpathSync(outboxDir);
-    if (!isPathInside(realOutboxBase, realOutboxDir)) {
+    if (path.dirname(realOutboxDir) !== realOutboxBase) {
       log.warn('Rejecting outbox cleanup outside session outbox', { messageId, outboxDir });
       return;
     }

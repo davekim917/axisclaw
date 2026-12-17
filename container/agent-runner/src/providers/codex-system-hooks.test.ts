@@ -12,7 +12,7 @@ const CODEX_SYSTEM = new URL('../../../codex-system/', import.meta.url).pathname
 const SHIPPED_HOOKS = path.join(CODEX_SYSTEM, 'hooks.json');
 const IMAGE_BUN = '/usr/local/bin/bun';
 
-type Handler = { type: string; command: string; timeout: number };
+type Handler = { type: string; command: string; timeout: number; onFailure?: string };
 
 function shippedHandler(event: 'PreToolUse' | 'PostToolUse'): Handler {
   const hooks = readSystemCodexHooks(SHIPPED_HOOKS) as Record<string, Array<{ hooks: Handler[] }>> | null;
@@ -22,10 +22,10 @@ function shippedHandler(event: 'PreToolUse' | 'PostToolUse'): Handler {
 }
 
 describe('the shipped Codex guard chain', () => {
-  it('runs the hook CLI for PreToolUse (1h, for the email-gate approval wait) and PostToolUse (30s)', () => {
+  it('runs the hook CLI for PreToolUse (blocking, past the hour-long approval wait) and PostToolUse (30s)', () => {
     const pre = shippedHandler('PreToolUse');
     const post = shippedHandler('PostToolUse');
-    expect([pre.type, pre.timeout]).toEqual(['command', 3600]);
+    expect([pre.type, pre.timeout, pre.onFailure]).toEqual(['command', 3660, 'block']);
     expect([post.type, post.timeout]).toEqual(['command', 30]);
     expect(pre.command).toEndWith(' /app/src/codex-hooks/cli.ts PreToolUse');
     expect(post.command).toEndWith(' /app/src/codex-hooks/cli.ts PostToolUse');

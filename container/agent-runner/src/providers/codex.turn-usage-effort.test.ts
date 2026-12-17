@@ -21,6 +21,7 @@ import {
   recordTurnUsage,
   _resetCumulativeTrackingForTesting,
 } from '../modules/mailbox/turn-usage.js';
+import { writeCodexRegistrationVerdict } from '../codex-home-sentinel.js';
 import { CodexProvider, codexConfigSchema } from './codex.js';
 import type { TurnUsageInfo } from './types.js';
 
@@ -173,6 +174,7 @@ async function runTurnAndRecord(
   process.env.PATH = `${binDir}:${process.env.PATH ?? ''}`;
   process.env.FAKE_CODEX_SYSTEM_HOOKS = SYSTEM_HOOKS;
   process.env.CODEX_HOME = codexHome;
+  writeCodexRegistrationVerdict(codexHome, { ok: true });
   process.env.CODEX_HEALTH_STILL_WORKING_NOTICE_MS = '10000';
   process.env.FAKE_CODEX_THREAD_PARAMS_FILE = threadParamsFile;
 

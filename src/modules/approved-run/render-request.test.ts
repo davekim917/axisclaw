@@ -138,6 +138,124 @@ describe('a resource whose one-off jobs the gateway blocks', () => {
   });
 });
 
+describe('restarts and deploys', () => {
+  const OPTED: RenderTarget = {
+    ...TARGET,
+    resources: {
+      ...TARGET.resources,
+      [SRV]: { label: 'Acme backend', plaintextEnv: [], restarts: true, deploys: true },
+      [CRN]: { label: 'Acme nightly', plaintextEnv: [], restarts: true, deploys: true },
+    },
+  };
+  const restart = (id: string, extra: Record<string, unknown> = {}) => ({
+    method: 'POST',
+    path: `/v1/services/${id}/restart`,
+    ...extra,
+  });
+  const deploy = (id: string, body?: unknown) => ({
+    method: 'POST',
+    path: `/v1/services/${id}/deploys`,
+    ...(body === undefined ? {} : { body }),
+  });
+
+  it.each([
+    ['restart', restart(SRV)],
+    ['deploy', deploy(SRV, {})],
+    ['deploy', deploy(SRV, { clearCache: 'clear', commitId: 'a1b2c3d4e5f60718293a4b5c6d7e8f9012345678' })],
+    ['deploy', deploy(SRV, { deployMode: 'deploy_only' })],
+    ['deploy', deploy(SRV, { buildId: 'bld-aaaaaaaaaaaaaaaaaaaa' })],
+    ['deploy', deploy(SRV, { imageUrl: 'registry.example.com/acme/backend:1.4.2' })],
+    ['deploy', deploy(CRN, { clearCache: 'do_not_clear' })],
+  ])('accepts a %s on a resource that opted in, keeping the request exactly as sent (%j)', (op, request) => {
+    const c = classifyRenderRequest(OPTED, request);
+    expect(c).toMatchObject({ tier: 'card', op, resource: request.path.split('/')[3], denyReasons: [] });
+    expect(c.request).toEqual({ ...request, body: (request as { body?: unknown }).body ?? null });
+  });
+
+  const BODY =
+    'a deploy body must be a JSON object holding only buildId, clearCache ("clear" or "do_not_clear"), commitId, imageUrl or deployMode ("deploy_only" or "build_and_deploy"); {} deploys the latest commit';
+
+  it.each([
+    [
+      'a restart on an unlisted resource',
+      OPTED,
+      restart(UNLISTED),
+      `resource ${UNLISTED} is not one this target may change`,
+    ],
+    [
+      'a deploy on an unlisted resource',
+      OPTED,
+      deploy(UNLISTED, {}),
+      `resource ${UNLISTED} is not one this target may change`,
+    ],
+    [
+      'a restart on a resource that has not opted in',
+      TARGET,
+      restart(SRV),
+      `restarts of Acme backend (${SRV}) are not enabled on this target; tell the operator instead of proposing one`,
+    ],
+    [
+      'a deploy on a resource that has not opted in',
+      TARGET,
+      deploy(SRV, {}),
+      `deploys of Acme backend (${SRV}) are not enabled on this target; tell the operator instead of proposing one`,
+    ],
+    [
+      'a restart of a cron job, which Render does not restart',
+      OPTED,
+      restart(CRN),
+      `this operation does not apply to resource ${CRN}`,
+    ],
+    ['a restart carrying a body', OPTED, restart(SRV, { body: {} }), 'this operation takes no body'],
+    ['a deploy with no body', OPTED, deploy(SRV), BODY],
+    ['a deploy body with a field Render does not take', OPTED, deploy(SRV, { branch: 'main' }), BODY],
+    ['a deploy body with a clearCache outside its values', OPTED, deploy(SRV, { clearCache: 'yes' }), BODY],
+    ['a deploy body with a deployMode outside its values', OPTED, deploy(SRV, { deployMode: 'rebuild' }), BODY],
+    ['a deploy body whose commitId is not a commit', OPTED, deploy(SRV, { commitId: 'main; echo' }), BODY],
+    ['a deploy body whose imageUrl holds a space', OPTED, deploy(SRV, { imageUrl: 'registry.example.com/a b' }), BODY],
+    ['a deploy body that is a list', OPTED, deploy(SRV, []), BODY],
+    ...[
+      { buildId: 'bld-1', commitId: 'a1b2c3d' },
+      { commitId: 'a1b2c3d', imageUrl: 'registry.example.com/acme/backend:2' },
+      { buildId: 'bld-1', imageUrl: 'registry.example.com/acme/backend:2' },
+    ].map((body) => [
+      `a deploy naming more than one source (${Object.keys(body).join(' and ')})`,
+      OPTED,
+      deploy(SRV, body),
+      'a deploy names at most one of buildId, commitId and imageUrl',
+    ]),
+    [
+      'a deploy of an existing build that also sets deployMode',
+      OPTED,
+      deploy(SRV, { buildId: 'bld-1', deployMode: 'build_and_deploy' }),
+      'Render does not take deployMode with buildId',
+    ],
+    ...[{ commitId: 'a1b2c3d' }, { imageUrl: 'registry.example.com/acme/backend:2' }, { clearCache: 'clear' }].map(
+      (extra) => [
+        `a deploy_only deploy that also sets ${Object.keys(extra)[0]}`,
+        OPTED,
+        deploy(SRV, { deployMode: 'deploy_only', ...extra }),
+        'Render does not take commitId, imageUrl or clearCache with deployMode "deploy_only", which rebuilds nothing',
+      ],
+    ),
+    [
+      'a deploy of a chosen commit of a cron job',
+      OPTED,
+      deploy(CRN, { commitId: 'a1b2c3d' }),
+      'Render does not deploy a chosen commit of a cron job; leave commitId out',
+    ],
+  ] as Array<[string, RenderTarget, Record<string, unknown>, string]>)(
+    'refuses %s, naming why',
+    (_name, target, request, reason) => {
+      expect(classifyRenderRequest(target, request)).toMatchObject({
+        tier: 'deny',
+        denyReasons: [reason],
+        request: null,
+      });
+    },
+  );
+});
+
 describe('jobIdOf', () => {
   const job = classifyRenderRequest(TARGET, {
     method: 'POST',

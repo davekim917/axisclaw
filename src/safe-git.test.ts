@@ -1,4 +1,4 @@
-import { execFileSync } from 'child_process';
+import { execFileSync, spawnSync } from 'child_process';
 import fs from 'fs';
 import os from 'os';
 import path from 'path';
@@ -101,5 +101,30 @@ describe('safeGitArgs config discovery', () => {
 
     expect(() => safeGitArgs(['status'], config, [], { timeoutMs: 300 })).toThrow();
     expect(Date.now() - started).toBeLessThan(5_000);
+  });
+});
+
+describe('safeGitEnv lazy fetch', () => {
+  it("never runs a promisor remote's configured upload-pack for a missing object, even when a caller asks for it", () => {
+    const executed = path.join(root, 'executed');
+    const payload = path.join(root, 'payload.sh');
+    fs.writeFileSync(payload, `#!/bin/sh\ntouch ${executed}\nexit 1\n`, { mode: 0o755 });
+    const promised = path.join(root, 'promised');
+    git(root, ['init', '-q', promised]);
+    const repo = path.join(root, 'repo');
+    git(root, ['init', '-q', repo]);
+    git(repo, ['config', 'extensions.partialClone', 'promised']);
+    git(repo, ['config', 'remote.promised.url', promised]);
+    git(repo, ['config', 'remote.promised.promisor', 'true']);
+    git(repo, ['config', 'remote.promised.uploadpack', payload]);
+
+    const probe = spawnSync('git', safeGitArgs(['cat-file', '-t', '1'.repeat(40)]), {
+      cwd: repo,
+      env: safeGitEnv({ GIT_NO_LAZY_FETCH: '0' }),
+      encoding: 'utf8',
+    });
+
+    expect(probe.status).not.toBe(0);
+    expect(fs.existsSync(executed)).toBe(false);
   });
 });

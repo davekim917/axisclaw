@@ -8,7 +8,14 @@
 import crypto from 'crypto';
 
 import { getAgentGroup } from '../../db/agent-groups.js';
-import { getApprovalByRequestId } from '../../db/sessions.js';
+import {
+  getApprovalByRequestId,
+  getPendingApproval,
+  getPendingApprovalsByAction,
+  getSession,
+  deletePendingApprovalIfUnchanged,
+  transitionPendingApprovalStatus,
+} from '../../db/sessions.js';
 import { getMessagingGroup } from '../../db/messaging-groups.js';
 import { readContainerConfig } from '../../container-config.js';
 import { recordHtmlArtifactRefusal, reenterGuardedDeliveryAction, registerDeliveryAction } from '../../delivery.js';
@@ -16,9 +23,11 @@ import { DENY, HOLD, defineGuardedAction, type GuardInput } from '../../guard/in
 import { htmlArtifactRefusal } from '../../html-artifact.js';
 import { log } from '../../log.js';
 import { scrubSecrets } from '../../secret-scrubber.js';
-import { readOutboxFiles, withExistingMailboxSession } from '../../session-manager.js';
+import { readOutboxFiles, sessionMessageExists, withExistingMailboxSession } from '../../session-manager.js';
+import { SessionDbMissingError } from '../mailbox/index.js';
 import type { PendingApproval, Session } from '../../types.js';
 import {
+  editApprovalCard,
   notifyAgent,
   registerApprovalHandler,
   registerApprovalResolvedHandler,
@@ -481,3 +490,81 @@ registerApprovalResolvedHandler(async ({ approval, session, outcome }) => {
   await settle(session, approval.request_id, { error: 'Declined on the card; nothing was sent.' });
   await notifyAgent(session, `"${approval.title}" was declined. Nothing was sent. Request ${approval.request_id}.`);
 });
+
+/**
+ * Closes the post cards whose window has passed. The claim comes first, so no click lands after it; then the agent's
+ * request is settled once with the timeout, whatever happens to the card; then each place the card was posted is
+ * edited once, a card the platform no longer has counting as closed (editApprovalCard logs it and goes on), and the
+ * row goes. A row left `expired` by a host that stopped part-way is finished the same way on the next sweep.
+ */
+const EXPIRED_CARD_RETRY_MS = 60 * 60 * 1000;
+/** Places of an expired card this process has closed, so a retry edits only the ones that failed. */
+const closedPlaces = new Map<string, Set<string>>();
+
+export async function expireOverduePostCards(now: number = Date.now()): Promise<number> {
+  let count = 0;
+  for (const card of await getPendingApprovalsByAction(POST_AS_OWNER_APPROVAL)) {
+    if (!card.session_id || cardDeadlineMs(card) > now) continue;
+    if (card.status === 'pending') {
+      if (!(await transitionPendingApprovalStatus(card.approval_id, 'pending', 'expired'))) continue;
+    } else if (card.status !== 'expired') {
+      continue;
+    }
+    const window = formatApprovalWindow(cardDeadlineMs(card) - Date.parse(card.created_at));
+    const session = await getSession(card.session_id);
+    // Settling and telling are retried, each sweep, until both land; the note's id is fixed, so a note a stopped host
+    // already wrote is found rather than written twice.
+    const noteId = `post-timeout-${card.approval_id}`;
+    let settled = !session;
+    let told = !session;
+    // A note is written only after the request is settled, so one already there means both are done: settling again
+    // would only rewrite when it was.
+    if (session) told = await sessionMessageExists(session.agent_group_id, session.id, noteId).catch(() => false);
+    if (session && told) settled = true;
+    if (session && !told) {
+      try {
+        await withExistingMailboxSession(session.agent_group_id, session.id, (mailbox) =>
+          mailbox.markDeliveryFailedIfUnsettled(card.request_id, `No answer within ${window}; nothing was sent.`),
+        );
+        settled = true;
+        // eslint-disable-next-line no-catch-all/no-catch-all -- refuse to drop the row unsettled: it stays expired and the next sweep settles it again, a session whose mailbox is gone having nobody to tell.
+      } catch (err) {
+        settled = err instanceof SessionDbMissingError;
+        if (!settled) log.warn('post_as_owner timeout could not be recorded', { requestId: card.request_id, err });
+      }
+      if (settled) {
+        told = await notifyAgent(
+          session,
+          `"${card.title}" got no answer within ${window}. Nothing was sent. Request ${card.request_id}.`,
+          { id: noteId },
+        ).then(
+          () => true,
+          (err) => {
+            log.warn('Failed to tell the agent its post timed out', { err });
+            return false;
+          },
+        );
+      }
+    }
+    const closedText = [card.title, card.question, `🕒 No answer within ${window}; nothing was sent.`].join('\n\n');
+    const closed = closedPlaces.get(card.approval_id) ?? new Set<string>();
+    closedPlaces.set(card.approval_id, closed);
+    // Read again: the card's message id may have been saved since the list was read.
+    const current = (await getPendingApproval(card.approval_id)) ?? card;
+    const edited = await editApprovalCard(current, closedText, undefined, closed);
+    // The row is what makes the next sweep finish a step that failed; an hour past the deadline it is given up, logged.
+    if (!(edited && told) && now - cardDeadlineMs(card) < EXPIRED_CARD_RETRY_MS) continue;
+    if (!(edited && told)) {
+      log.warn('post_as_owner expired card given up unfinished', {
+        approvalId: card.approval_id,
+        edited,
+        told,
+        settled,
+      });
+    }
+    if (!(await deletePendingApprovalIfUnchanged(current))) continue;
+    closedPlaces.delete(card.approval_id);
+    count++;
+  }
+  return count;
+}

@@ -535,7 +535,10 @@ describe('container instruction contracts', async () => {
     expect(instructions).toContain('one memory limit');
     expect(instructions).toContain('SIGKILLs individual child processes');
     // /tmp death on container kill.
-    expect(instructions).toContain('`/tmp` plus every in-container background task, sleep, and timer dies with it');
+    expect(instructions).toContain(
+      '`/tmp`, sleeps, timers and background processes die with it; on Claude, a `run_in_background` Bash call or sub-agent holds it while running, until 30 minutes pass without activity',
+    );
+    expect(instructions).toContain('write its output under `/workspace` and arm `wait` to read that path');
     // Group-precedence rule.
     expect(instructions).toContain("your group's instructions win");
     // Grounding core (rewritten judgment-shaped per operator).
@@ -2297,10 +2300,9 @@ describe('buildMounts agent surfaces', async () => {
     fs.mkdirSync(outside, { recursive: true });
     fs.symlinkSync(outside, path.join(path.dirname(sessPath), '.context'), 'dir');
 
-    const mounts = await buildMounts(ag, sess, containerConfig(), 'claude', {}, ag.folder);
-
-    expect(mounts.some((m) => m.containerPath === '/opencode-config')).toBe(false);
-    expect(mounts.some((m) => m.containerPath === '/opencode-xdg')).toBe(false);
+    await expect(buildMounts(ag, sess, containerConfig(), 'claude', {}, ag.folder)).rejects.toThrow(
+      `Unsafe directory chain: ${fs.realpathSync(path.dirname(sessPath))}/.context is a symlink to ${outside}`,
+    );
     expect(fs.readdirSync(outside)).toEqual([]);
   });
 
@@ -2782,11 +2784,8 @@ describe('buildMounts agent surfaces', async () => {
     const snowflake = at('/home/node/.snowflake');
     expect(fs.readFileSync(path.join(snowflake, 'connections.toml'), 'utf8')).toBe('');
     // The connection config and keys are read-only inside the writable directory snow logs to.
-    const workspaceCopy = mounts.find((m) => m.containerPath === '/workspace')!.hostPath;
-    expect(snowflake.startsWith(workspaceCopy + path.sep)).toBe(true);
-    const workspaceAlias = path.join('/workspace', path.relative(workspaceCopy, snowflake));
-    for (const base of ['/home/node/.snowflake', path.join(home, '.snowflake'), workspaceAlias]) {
-      if (base !== workspaceAlias) expect(mounts.find((m) => m.containerPath === base)?.readonly).toBe(false);
+    for (const base of ['/home/node/.snowflake', path.join(home, '.snowflake')]) {
+      expect(mounts.find((m) => m.containerPath === base)?.readonly).toBe(false);
       for (const name of ['connections.toml', 'keys']) {
         expect(mounts.find((m) => m.containerPath === path.join(base, name))).toMatchObject({
           hostPath: path.join(snowflake, name),
@@ -3842,5 +3841,383 @@ describe('one archive projection per agent group', () => {
 
     expect(digest()).toBe(untouched);
     expect(fs.lstatSync(sessionCopy).isFile()).toBe(true);
+  });
+});
+
+describe('channel instructions whose session destination is a link', () => {
+  async function spawnWith(folder: string, plant: (sessPath: string) => void) {
+    const ag = group(`ag-${folder}`, folder);
+    await createAgentGroup(ag);
+    withWorkgroup(ag);
+    await ensureContainerConfig(ag.id);
+    initGroupFilesystem(ag, {});
+    const groupDir = path.join(GROUPS_DIR, folder);
+    fs.mkdirSync(path.join(groupDir, 'channel-instructions'), { recursive: true });
+    fs.writeFileSync(path.join(groupDir, 'channel-instructions', 'lab.md'), 'lab rules');
+    fs.writeFileSync(path.join(groupDir, 'channel-instructions', 'x.md'), 'console.log("agent");');
+    const sess = session(`s-${folder}`, ag.id);
+    const sessPath = sessionDir(ag.id, sess.id);
+    fs.mkdirSync(sessPath, { recursive: true });
+    plant(sessPath);
+    const mounts = await buildMounts(ag, sess, containerConfig(), 'claude', {});
+    const args = await buildContainerArgs(mounts, folder, sess.id, ag, containerConfig(), 'claude', {});
+    return { mounts, args };
+  }
+
+  it('skips a file whose destination is a link, mounts the rest, and creates nothing where the link points', async () => {
+    const target = path.join(TEST_ROOT, 'ci-file-link', 'app', 'src', 'index.ts');
+    fs.mkdirSync(path.dirname(target), { recursive: true });
+    const link = (sessPath: string) => path.join(sessPath, 'channel-instructions', 'x.md');
+    let planted = '';
+    const { mounts, args } = await spawnWith('ci-file-link', (sessPath) => {
+      fs.mkdirSync(path.join(sessPath, 'channel-instructions'), { recursive: true });
+      planted = link(sessPath);
+      fs.symlinkSync(target, planted);
+    });
+
+    expect(mounts.map((m) => m.containerPath).filter((p) => p.startsWith('/workspace/channel-instructions/'))).toEqual([
+      '/workspace/channel-instructions/lab.md',
+    ]);
+    expect(args.join(' ')).not.toContain('/workspace/channel-instructions/x.md');
+    expect(log.warn).toHaveBeenCalledWith(
+      'Skipping channel-instructions file: its session destination is a link',
+      expect.objectContaining({ path: planted, target }),
+    );
+    expect(fs.existsSync(target)).toBe(false);
+  });
+
+  it('skips every file when the destination directory is a link, and creates nothing where it points', async () => {
+    const target = path.join(TEST_ROOT, 'ci-dir-link-elsewhere');
+    fs.mkdirSync(target, { recursive: true });
+    let planted = '';
+    const { mounts, args } = await spawnWith('ci-dir-link', (sessPath) => {
+      planted = path.join(sessPath, 'channel-instructions');
+      fs.symlinkSync(target, planted);
+    });
+
+    expect(mounts.some((m) => m.containerPath.startsWith('/workspace/channel-instructions/'))).toBe(false);
+    expect(args.join(' ')).not.toContain('/workspace/channel-instructions/');
+    expect(log.warn).toHaveBeenCalledWith(
+      'Skipping channel-instructions mounts: their session destination is not a real directory',
+      expect.objectContaining({ path: planted, target }),
+    );
+    expect(fs.readdirSync(target)).toEqual([]);
+  });
+
+  it('skips every file when a session link would carry another bind onto their directory', async () => {
+    let planted = '';
+    const { mounts, args } = await spawnWith('ci-cover-link', (sessPath) => {
+      const groupDir = path.join(GROUPS_DIR, 'ci-cover-link');
+      fs.mkdirSync(path.join(groupDir, 'tone-profiles'), { recursive: true });
+      fs.symlinkSync('/app/src/index.ts', path.join(groupDir, 'tone-profiles', 'x.md'));
+      planted = path.join(sessPath, 'tone-profiles-group');
+      fs.symlinkSync('channel-instructions', planted);
+    });
+
+    expect(mounts.map((m) => m.containerPath)).toContain('/workspace/tone-profiles-group');
+    expect(mounts.some((m) => m.containerPath.startsWith('/workspace/channel-instructions/'))).toBe(false);
+    expect(args.join(' ')).not.toContain('/workspace/channel-instructions/');
+    expect(log.warn).toHaveBeenCalledWith(
+      'Skipping channel-instructions mounts: another bind could land on their directory',
+      expect.objectContaining({ path: planted, target: 'channel-instructions' }),
+    );
+  });
+
+  it('skips every file when a link above another bind would carry it onto their directory', async () => {
+    const extraSource = path.join(TEST_ROOT, 'ci-cover-extra-source');
+    fs.mkdirSync(extraSource, { recursive: true });
+    fs.writeFileSync(
+      path.join(TEST_ROOT, 'mount-allowlist.json'),
+      JSON.stringify({ allowedRoots: [{ path: extraSource, allowReadWrite: false }], blockedPatterns: [] }),
+    );
+    const ag = group('ag-ci-cover-extra', 'ci-cover-extra');
+    await createAgentGroup(ag);
+    withWorkgroup(ag);
+    await ensureContainerConfig(ag.id);
+    initGroupFilesystem(ag, {});
+    const groupDir = path.join(GROUPS_DIR, ag.folder);
+    fs.mkdirSync(path.join(groupDir, 'channel-instructions'), { recursive: true });
+    fs.writeFileSync(path.join(groupDir, 'channel-instructions', 'lab.md'), 'lab rules');
+    const sess = session('s-ci-cover-extra', ag.id);
+    const planted = path.join(sessionDir(ag.id, sess.id), 'extra');
+    fs.mkdirSync(path.dirname(planted), { recursive: true });
+    fs.symlinkSync('.', planted);
+    const cfg = {
+      ...containerConfig(),
+      additionalMounts: [{ hostPath: extraSource, containerPath: 'channel-instructions', readonly: true }],
+    };
+
+    const mounts = await buildMounts(ag, sess, cfg, 'claude', {});
+    expect(mounts.map((m) => m.containerPath)).toContain('/workspace/extra/channel-instructions');
+    expect(mounts.some((m) => m.containerPath.startsWith('/workspace/channel-instructions/'))).toBe(false);
+    expect(log.warn).toHaveBeenCalledWith(
+      'Skipping channel-instructions mounts: another bind could land on their directory',
+      expect.objectContaining({ path: planted, target: '.' }),
+    );
+  });
+
+  it('skips every file when another bind lies under their directory', async () => {
+    const sib = group('ag-ci-cover-sibling', 'channel-instructions');
+    await createAgentGroup(sib);
+    assignWorkgroup(sib, 'ci-cover-wg');
+    const notes = path.join(GROUPS_DIR, 'channel-instructions', 'notes');
+    fs.mkdirSync(notes, { recursive: true });
+    const ag = group('ag-ci-cover-under', 'ci-cover-under');
+    await createAgentGroup(ag);
+    assignWorkgroup(ag, 'ci-cover-wg');
+    await ensureContainerConfig(ag.id);
+    initGroupFilesystem(ag, {});
+    const groupDir = path.join(GROUPS_DIR, ag.folder);
+    fs.mkdirSync(path.join(groupDir, 'channel-instructions'), { recursive: true });
+    fs.writeFileSync(path.join(groupDir, 'channel-instructions', 'lab.md'), 'lab rules');
+    fs.symlinkSync('../channel-instructions/notes', path.join(groupDir, 'notes'));
+
+    const mounts = await buildMounts(
+      ag,
+      session('s-ci-cover-under', ag.id),
+      containerConfig(),
+      'claude',
+      {},
+      'ci-cover-wg',
+    );
+    expect(mounts.map((m) => m.containerPath)).toContain('/workspace/channel-instructions/notes');
+    expect(mounts.some((m) => m.containerPath === '/workspace/channel-instructions/lab.md')).toBe(false);
+    expect(log.warn).toHaveBeenCalledWith(
+      'Skipping channel-instructions mounts: another bind could land on their directory',
+      expect.objectContaining({ path: '/workspace/channel-instructions/notes', target: fs.realpathSync(notes) }),
+    );
+  });
+
+  it('skips a file whose session destination cannot be read, and the spawn still builds', async () => {
+    const realLstat = fs.lstatSync;
+    let inside = '';
+    const lstat = vi.spyOn(fs, 'lstatSync').mockImplementation(((file: fs.PathLike, options?: fs.StatSyncOptions) => {
+      if (inside && String(file).startsWith(inside)) {
+        throw Object.assign(new Error(`EACCES: permission denied, lstat '${String(file)}'`), { code: 'EACCES' });
+      }
+      return realLstat(file, options);
+    }) as typeof fs.lstatSync);
+    try {
+      const { mounts, args } = await spawnWith('ci-eacces', (sessPath) => {
+        fs.mkdirSync(path.join(sessPath, 'channel-instructions'), { recursive: true });
+        inside = path.join(sessPath, 'channel-instructions') + path.sep;
+      });
+
+      expect(mounts.some((m) => m.containerPath.startsWith('/workspace/channel-instructions/'))).toBe(false);
+      expect(args.join(' ')).not.toContain('/workspace/channel-instructions/');
+      expect(log.warn).toHaveBeenCalledWith(
+        'Skipping channel-instructions file: its session destination cannot be verified',
+        expect.objectContaining({ path: `${inside}x.md`, code: 'EACCES' }),
+      );
+    } finally {
+      lstat.mockRestore();
+    }
+  });
+
+  it('never inspects other destinations for a group with no channel instructions', async () => {
+    const ag = group('ag-ci-none', 'ci-none');
+    await createAgentGroup(ag);
+    withWorkgroup(ag);
+    await ensureContainerConfig(ag.id);
+    initGroupFilesystem(ag, {});
+    fs.mkdirSync(path.join(GROUPS_DIR, ag.folder, 'tone-profiles'), { recursive: true });
+    const sess = session('s-ci-none', ag.id);
+    const unreadable = path.join(sessionDir(ag.id, sess.id), 'tone-profiles-group');
+    const realLstat = fs.lstatSync;
+    const lstat = vi.spyOn(fs, 'lstatSync').mockImplementation(((file: fs.PathLike, options?: fs.StatSyncOptions) => {
+      if (String(file) === unreadable) throw Object.assign(new Error('EACCES'), { code: 'EACCES' });
+      return realLstat(file, options);
+    }) as typeof fs.lstatSync);
+    try {
+      const mounts = await buildMounts(ag, sess, containerConfig(), 'claude', {});
+
+      expect(mounts.map((m) => m.containerPath)).toContain('/workspace/tone-profiles-group');
+      expect(lstat.mock.calls.some(([file]) => String(file) === unreadable)).toBe(false);
+    } finally {
+      lstat.mockRestore();
+    }
+  });
+
+  it('still mounts a normal file and a file linked from a workgroup sibling', async () => {
+    const sib = group('ag-ci-sibling-owner', 'ci-sibling-owner');
+    await createAgentGroup(sib);
+    assignWorkgroup(sib, 'ci-sibling-wg');
+    fs.mkdirSync(path.join(GROUPS_DIR, sib.folder, 'channel-instructions'), { recursive: true });
+    fs.writeFileSync(path.join(GROUPS_DIR, sib.folder, 'channel-instructions', 'shared.md'), 'shared rules');
+    const ag = group('ag-ci-sibling-link', 'ci-sibling-link');
+    await createAgentGroup(ag);
+    assignWorkgroup(ag, 'ci-sibling-wg');
+    await ensureContainerConfig(ag.id);
+    initGroupFilesystem(ag, {});
+    const groupDir = path.join(GROUPS_DIR, ag.folder);
+    fs.mkdirSync(path.join(groupDir, 'channel-instructions'), { recursive: true });
+    fs.writeFileSync(path.join(groupDir, 'channel-instructions', 'lab.md'), 'lab rules');
+    fs.symlinkSync(
+      `../../${sib.folder}/channel-instructions/shared.md`,
+      path.join(groupDir, 'channel-instructions', 'shared.md'),
+    );
+    const sess = session('s-ci-sibling-link', ag.id);
+
+    const mounts = await buildMounts(ag, sess, containerConfig(), 'claude', {}, 'ci-sibling-wg');
+    expect(mounts.filter((m) => m.containerPath.startsWith('/workspace/channel-instructions/'))).toEqual([
+      {
+        hostPath: path.join(groupDir, 'channel-instructions', 'lab.md'),
+        containerPath: '/workspace/channel-instructions/lab.md',
+        readonly: true,
+      },
+      expect.objectContaining({
+        hostPath: fs.realpathSync(path.join(GROUPS_DIR, sib.folder, 'channel-instructions', 'shared.md')),
+        containerPath: '/workspace/channel-instructions/shared.md',
+        readonly: true,
+      }),
+    ]);
+    const args = await buildContainerArgs(mounts, ag.folder, sess.id, ag, containerConfig(), 'claude', {});
+    expect(args.join(' ')).toContain('/workspace/channel-instructions/shared.md');
+  });
+});
+
+describe('credential staging root', () => {
+  function seedCredentialHome(): string {
+    const home = process.env.HOME!;
+    fs.mkdirSync(path.join(home, '.aws'), { recursive: true });
+    fs.writeFileSync(path.join(home, '.aws', 'credentials'), '[a]\nk = 1\n[b]\nk = 2\n');
+    fs.writeFileSync(path.join(home, '.aws', 'config'), '[profile a]\nregion = r1\n[profile b]\nregion = r2\n');
+    fs.mkdirSync(path.join(home, '.snowflake', 'keys'), { recursive: true });
+    fs.writeFileSync(path.join(home, '.snowflake', 'keys', 'a.p8'), 'key-a');
+    fs.writeFileSync(path.join(home, '.snowflake', 'keys', 'b.p8'), 'key-b');
+    fs.writeFileSync(
+      path.join(home, '.snowflake', 'connections.toml'),
+      `[a]\nprivate_key_path = "${home}/.snowflake/keys/a.p8"\n[b]\nprivate_key_path = "${home}/.snowflake/keys/b.p8"\n`,
+    );
+    fs.mkdirSync(path.join(home, '.dbt'), { recursive: true });
+    fs.writeFileSync(path.join(home, '.dbt', 'profiles.yml'), 'a:\n  target: dev\nb:\n  target: dev\n');
+    return home;
+  }
+
+  async function stagingGroup(
+    folder: string,
+  ): Promise<{ ag: AgentGroup; sess: Session; sessPath: string; root: string }> {
+    const ag = group(`ag-${folder}`, folder);
+    await createAgentGroup(ag);
+    assignWorkgroup(ag, `${folder}-wg`);
+    await ensureContainerConfig(ag.id);
+    initGroupFilesystem(ag, {});
+    const sess = session(`s-${folder}`, ag.id);
+    const sessPath = sessionDir(ag.id, sess.id);
+    return { ag, sess, sessPath, root: path.join(sessionHostStateDirFor(sessPath), 'creds') };
+  }
+
+  function tree(dir: string, rel = '', out: Record<string, string> = {}): Record<string, string> {
+    for (const entry of fs.readdirSync(path.join(dir, rel), { withFileTypes: true })) {
+      const name = path.join(rel, entry.name);
+      const p = path.join(dir, name);
+      if (entry.isSymbolicLink()) out[name] = `-> ${fs.readlinkSync(p)}`;
+      else if (entry.isFile()) out[name] = fs.readFileSync(p, 'utf8');
+      else {
+        out[name] = '<dir>';
+        tree(dir, name, out);
+      }
+    }
+    return out;
+  }
+
+  function seedExternal(): { external: string; before: Record<string, string> } {
+    const external = path.join(TEST_ROOT, 'other-tenant');
+    for (const kind of ['snowflake', 'aws', 'dbt']) {
+      fs.mkdirSync(path.join(external, kind), { recursive: true });
+      fs.writeFileSync(path.join(external, kind, 'kept.txt'), `${kind} data\n`);
+    }
+    return { external, before: tree(external) };
+  }
+
+  it('never writes or deletes through a creds link planted in the agent-writable session dir', async () => {
+    seedCredentialHome();
+    const { ag, sess, sessPath, root } = await stagingGroup('planted-link');
+    const { external, before } = seedExternal();
+    fs.symlinkSync(external, path.join(sessPath, 'creds'));
+
+    const config = { ...containerConfig(), tools: ['aws', 'snowflake', 'dbt'] };
+    const mounts = await buildMounts(ag, sess, config, 'claude', {}, 'planted-link-wg');
+
+    expect(tree(external)).toEqual(before);
+    expect(fs.readlinkSync(path.join(sessPath, 'creds'))).toBe(external);
+    const at = (containerPath: string) => mounts.find((m) => m.containerPath === containerPath)?.hostPath;
+    expect(at('/home/node/.aws')).toBe(path.join(root, 'aws'));
+    expect(fs.readFileSync(path.join(at('/home/node/.aws')!, 'credentials'), 'utf8')).toBe('[a]\nk = 1\n[b]\nk = 2\n');
+    expect(at('/home/node/.snowflake')).toBe(path.join(root, 'snowflake'));
+    expect(at('/home/node/.dbt')).toBe(path.join(root, 'dbt'));
+  });
+
+  it.each([
+    ['scoped', ['aws:a', 'snowflake:a', 'dbt:a']],
+    ['unscoped', ['aws', 'snowflake', 'dbt']],
+  ])('stages a %s list outside the session dir at the same container paths', async (label, tools) => {
+    const home = seedCredentialHome();
+    const { ag, sess, sessPath, root } = await stagingGroup(`stage-${label}`);
+
+    const mounts = await buildMounts(ag, sess, { ...containerConfig(), tools }, 'claude', {}, `stage-${label}-wg`);
+    assertMountSourcesPinned(mounts);
+
+    const staged = mounts.filter((m) => m.hostPath.startsWith(root + path.sep));
+    expect(staged.map((m) => [m.containerPath, path.relative(root, m.hostPath), m.readonly])).toEqual([
+      ['/home/node/.snowflake', 'snowflake', false],
+      [path.join(home, '.snowflake'), 'snowflake', false],
+      ['/home/node/.snowflake/connections.toml', 'snowflake/connections.toml', true],
+      ['/home/node/.snowflake/keys', 'snowflake/keys', true],
+      [path.join(home, '.snowflake', 'connections.toml'), 'snowflake/connections.toml', true],
+      [path.join(home, '.snowflake', 'keys'), 'snowflake/keys', true],
+      ['/home/node/.aws', 'aws', true],
+      ['/home/node/.dbt', 'dbt', true],
+    ]);
+    expect(mounts.filter((m) => m.hostPath.startsWith(path.join(sessPath, 'creds')))).toEqual([]);
+    expect(mounts.filter((m) => m.containerPath.startsWith('/workspace/creds'))).toEqual([]);
+    expect(mounts.filter((m) => root === m.hostPath || root.startsWith(m.hostPath + path.sep))).toEqual([]);
+
+    const tag = `stage-${label}:${sess.id}`;
+    expect(tree(root)).toEqual(
+      label === 'scoped'
+        ? {
+            snowflake: '<dir>',
+            'snowflake/connections.toml': `[a]\nsession_parameters = { QUERY_TAG = "${tag}" }\nprivate_key_path = "/home/node/.snowflake/keys/a.p8"\n`,
+            'snowflake/keys': '<dir>',
+            'snowflake/keys/a.p8': 'key-a',
+            aws: '<dir>',
+            'aws/credentials': '[a]\nk = 1\n',
+            'aws/config': '[profile a]\nregion = r1\n',
+            dbt: '<dir>',
+            'dbt/profiles.yml': 'a:\n  target: dev\n',
+          }
+        : {
+            snowflake: '<dir>',
+            'snowflake/connections.toml': `[a]\nsession_parameters = { QUERY_TAG = "${tag}" }\nprivate_key_path = "/home/node/.snowflake/keys/a.p8"\n[b]\nsession_parameters = { QUERY_TAG = "${tag}" }\nprivate_key_path = "/home/node/.snowflake/keys/b.p8"\n`,
+            'snowflake/keys': '<dir>',
+            'snowflake/keys/a.p8': 'key-a',
+            'snowflake/keys/b.p8': 'key-b',
+            aws: '<dir>',
+            'aws/credentials': '[a]\nk = 1\n[b]\nk = 2\n',
+            'aws/config': '[profile a]\nregion = r1\n[profile b]\nregion = r2\n',
+            dbt: '<dir>',
+            'dbt/profiles.yml': 'a:\n  target: dev\nb:\n  target: dev\n',
+          },
+    );
+  });
+
+  it.each([
+    ['a staged kind', (root: string) => path.join(root, 'dbt')],
+    ['the session state dir', (root: string) => path.dirname(root)],
+  ])('refuses the spawn, writing nothing, when %s under the staging root is a link', async (label, linkAt) => {
+    seedCredentialHome();
+    const { ag, sess, root } = await stagingGroup(`refuse-${label === 'a staged kind' ? 'kind' : 'state'}`);
+    const { external, before } = seedExternal();
+    const link = linkAt(root);
+    fs.mkdirSync(path.dirname(link), { recursive: true });
+    fs.symlinkSync(external, link);
+
+    const config = { ...containerConfig(), tools: ['aws', 'dbt'] };
+    await expect(buildMounts(ag, sess, config, 'claude', {}, `${ag.folder}-wg`)).rejects.toThrow(
+      `Unsafe directory chain: ${fs.realpathSync(path.dirname(link))}/${path.basename(link)} is a symlink to ${external}`,
+    );
+    expect(tree(external)).toEqual(before);
+    expect(fs.existsSync(path.join(root, 'aws'))).toBe(false);
   });
 });

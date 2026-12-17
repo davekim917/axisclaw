@@ -1,4 +1,5 @@
 {
+  "executable": "/usr/local/bin/opencode2",
   "state": "/opencode2-xdg",
   "managed": "/etc/opencode",
   "providers": "/app/src/providers",

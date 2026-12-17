@@ -20,6 +20,8 @@ vi.mock('../permissions/user-dm.js', async (importOriginal) => ({
   resolveUserChannelType: dm.channelType,
 }));
 
+const copyRuns = vi.hoisted(() => [] as Promise<unknown>[]);
+
 vi.mock('../../container-runner.js', async (importOriginal) => ({
   ...(await importOriginal<typeof import('../../container-runner.js')>()),
   wakeContainer: vi.fn().mockResolvedValue(undefined),
@@ -60,6 +62,18 @@ interface Boot {
 
 async function boot(seed = false): Promise<Boot> {
   vi.resetModules();
+  // A restart reloads every module; the copy runs are recorded from the card pointer this boot loads.
+  vi.doMock('./card-pointer.js', async (importOriginal) => {
+    const actual = await importOriginal<typeof import('./card-pointer.js')>();
+    return {
+      ...actual,
+      copyToOtherAnswerers: (...args: Parameters<typeof actual.copyToOtherAnswerers>) => {
+        const run = actual.copyToOtherAnswerers(...args);
+        copyRuns.push(run);
+        return run;
+      },
+    };
+  });
   const dbIndex = await import('../../db/index.js');
   if (seed) {
     await dbIndex.initMigratedTestDb();
@@ -108,6 +122,7 @@ async function boot(seed = false): Promise<Boot> {
 
 async function card(b: Boot, expiresAt: string | null, approvalId = 'ha-1') {
   const before = b.adapter.deliver.mock.calls.length;
+  const runsBefore = copyRuns.length;
   const result = await b.primitive.postHostApprovalCard(
     {
       approvalId,
@@ -126,9 +141,12 @@ async function card(b: Boot, expiresAt: string | null, approvalId = 'ha-1') {
     },
     () => b.adapter,
   );
-  // The copy to the other owner is not awaited by the primitive; wait for it so nothing floats across a restart.
+  // The copy to the other owner is not awaited by the primitive; await its run so nothing floats across a restart.
   if (result.posted) {
-    await vi.waitFor(() => expect(b.adapter.deliver.mock.calls.length).toBe(before + 2), { timeout: 3000 });
+    await vi.waitFor(() => expect(copyRuns.length).toBe(runsBefore + 1));
+    await copyRuns[runsBefore];
+    const overdue = expiresAt !== null && Date.parse(expiresAt) <= Date.now();
+    expect(b.adapter.deliver.mock.calls.length).toBe(before + (overdue ? 1 : 2));
   }
   return result;
 }
@@ -173,6 +191,13 @@ describe('postHostApprovalCard', () => {
     expect(JSON.parse(row.payload)).toEqual({ claimId: 'claim-1', approver: OWNER });
     const places = b.adapter.deliver.mock.calls.map((c) => c[1]);
     expect(places).toEqual(['slack:D0EXAMPLEA', 'slack:D0EXAMPLEB']);
+  });
+
+  it('posts no copy of a card already past its deadline', async () => {
+    const b = await boot(true);
+    expect(await card(b, new Date(Date.now() - 1_000).toISOString())).toEqual({ posted: true, approverUserId: OWNER });
+    await settle();
+    expect(b.adapter.deliver.mock.calls.map((c) => c[1])).toEqual(['slack:D0EXAMPLEA']);
   });
 
   it('records nothing when no approver has a DM, or the card cannot be delivered', async () => {
@@ -265,7 +290,13 @@ describe('expiry and interrupted claims', () => {
 
   it('the expiry sweep edits the card and its copy to say it timed out', async () => {
     const b = await boot(true);
-    await card(b, new Date(Date.now() - 1_000).toISOString());
+    await card(b, inFuture());
+    await (await import('../../db/index.js'))
+      .getDb()
+      .run(
+        "UPDATE pending_approvals SET expires_at = ? WHERE approval_id = 'ha-1'",
+        new Date(Date.now() - 1_000).toISOString(),
+      );
     b.adapter.deliver.mockClear();
     await b.primitive.sweepHostApprovals();
     const edits = b.adapter.deliver.mock.calls

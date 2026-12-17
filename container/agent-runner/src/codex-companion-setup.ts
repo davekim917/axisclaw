@@ -7,7 +7,6 @@
 import { spawnSync, type SpawnSyncReturns } from 'node:child_process';
 import fs from 'fs';
 import path from 'path';
-import { fileURLToPath } from 'url';
 
 import { loadExcludedPlugins } from './excluded-plugins.js';
 import { isExcludedPluginPath, type ExcludedPlugins } from './plugin-exclusions.js';
@@ -43,10 +42,15 @@ import {
 import { CODEX_MODEL_AUTO_COMPACT_TOKEN_LIMIT, CODEX_MODEL_CONTEXT_WINDOW } from './providers/codex-context-window.js';
 import { providerContract } from './providers/contract.js';
 import {
+  codexHomeRegistered,
+  codexVerdictEnv,
+  DEFERRED_REGISTRATION_CLI,
+  type CodexRegistrationVerdict,
   FAILED_CODEX_HOME,
   PENDING_CODEX_HOME,
   PLUGINS_REGISTERED_MARKER,
   RUNTIME_CODEX_DIR,
+  writeCodexRegistrationVerdict,
 } from './codex-home-sentinel.js';
 import type { McpServerConfig } from './providers/types.js';
 
@@ -58,10 +62,6 @@ const CONTAINER_PLUGINS_DIR = '/workspace/plugins';
 const CONTAINER_AGENTS_SKILLS_DIR = '/home/node/.agents/skills';
 /** The host's CODEX_PLUGIN_SNAPSHOT_CONTAINER_ROOT; src/provider-surfaces.test.ts holds the two equal. */
 export const CODEX_PLUGIN_SNAPSHOT_ROOT = '/opt/nanoclaw/codex-plugin-snapshots';
-const DEFERRED_REGISTRATION_CLI = path.join(
-  path.dirname(fileURLToPath(import.meta.url)),
-  'codex-plugin-registration.ts',
-);
 
 /** Parallel implementation of `buildContainerCodexConfig()` in src/providers/codex.ts: keep the two in sync. */
 const CONTAINER_CODEX_CONFIG_BASE = [
@@ -82,6 +82,10 @@ const CONTAINER_CODEX_CONFIG_BASE = [
   'goals = true',
   'multi_agent = true',
   'apps = false',
+  '',
+  // Kept with src/providers/codex.ts: a code-mode cell holding a call for an owner's approval keeps the model waiting.
+  '[features.code_mode]',
+  'default_exec_yield_time_ms = 3660000',
   '',
   '[agents]',
   // No `default_subagent_reasoning_effort`, matching src/providers/codex.ts. A plain literal on purpose:
@@ -490,14 +494,45 @@ function replaceWithDirectorySymlink(linkPath: string, targetPath: string): void
  */
 export function codexRuntimeEnv(home: string): Record<string, string> {
   if (home === FAILED_CODEX_HOME) return { CODEX_HOME: FAILED_CODEX_HOME };
-  return { CODEX_HOME: PENDING_CODEX_HOME, NANOCLAW_CODEX_REGISTER: DEFERRED_REGISTRATION_CLI };
+  return { CODEX_HOME: PENDING_CODEX_HOME, NANOCLAW_CODEX_REGISTER: DEFERRED_REGISTRATION_CLI, ...codexVerdictEnv() };
+}
+
+
+/**
+ * Writes this registration's verdict for the home and each fallback, and returns the refusal, or null. Any failure
+ * refuses: a plugin that did not register, hook trust that did not sync, or a fallback that missed the plugin tables or
+ * its own verdict.
+ */
+function recordCodexRegistrationVerdicts(
+  home: string,
+  failures: string[],
+  projection: { projected: string[]; failed: Record<string, string> },
+): string | null {
+  const own = failures.length > 0 ? `plugin registration failed: ${failures.join('; ')}` : null;
+  const reasons = [...failures];
+  const verdicts = new Map<string, CodexRegistrationVerdict>();
+  for (const fallback of projection.projected) verdicts.set(fallback, own ? { ok: false, reason: own } : { ok: true });
+  for (const [fallback, cause] of Object.entries(projection.failed)) {
+    reasons.push(`fallback ${fallback} missed the plugin tables: ${cause}`);
+    verdicts.set(fallback, { ok: false, reason: `the plugin tables were not projected here: ${cause}` });
+  }
+  for (const [fallback, verdict] of verdicts) {
+    try {
+      writeCodexRegistrationVerdict(fallback, verdict);
+      // eslint-disable-next-line no-catch-all/no-catch-all -- refuses: a fallback with no verdict fails the registration
+    } catch (err) {
+      reasons.push(`fallback ${fallback} has no registration verdict: ${errorText(err)}`);
+    }
+  }
+  const refusal = reasons.length > 0 ? `plugin registration failed: ${reasons.join('; ')}` : null;
+  writeCodexRegistrationVerdict(home, refusal ? { ok: false, reason: refusal } : { ok: true });
+  return refusal;
 }
 
 /**
- * Finishes what `setupCodexRuntime` deferred, once per home: registers the plugins, re-syncs hook trust (`codex
- * plugin add` rewrites config.toml), and projects the plugin tables into the fallback homes so codex-exec.sh's
- * hook-parity check can still rotate to them. Throws on any registration or trust failure and writes the marker
- * only after both succeed, so a failed or partial registration never becomes a home codex runs in.
+ * Finishes what `setupCodexRuntime` deferred: registers the plugins, re-syncs hook trust (`codex plugin add` rewrites
+ * config.toml), and projects the plugin tables into the fallback homes. Records the verdict for every home it touched,
+ * then throws on any failure.
  */
 export function completeDeferredCodexRegistration(
   opts: {
@@ -509,36 +544,28 @@ export function completeDeferredCodexRegistration(
   } = {},
 ): string {
   const home = opts.home ?? RUNTIME_CODEX_DIR;
-  const marker = path.join(home, PLUGINS_REGISTERED_MARKER);
-  if (fs.existsSync(marker)) return home;
+  if (codexHomeRegistered(home)) return home;
   if (!fs.existsSync(path.join(home, 'config.toml'))) {
     throw new Error(`${home} was never prepared at boot (no config.toml), so there is no runtime to run codex in`);
   }
   systemGuardHookKeys(opts.systemHooksPath);
 
   const registration = registerContainerCodexPlugins(home, opts.pluginsRoot, { snapshotRoot: opts.snapshotRoot });
-  // A plugin without hooks that fails to register costs its skills, not a guard, so only a hooked one refuses.
-  const hooked = new Set(
-    planCodexPluginRegistration(opts.pluginsRoot ?? CONTAINER_PLUGINS_DIR)
-      .filter((plan) => pluginHookTrustEntries(plan).length > 0)
-      .map((plan) => plan.name),
-  );
-  const guardGaps = registration.failed.filter((name) => hooked.has(name));
-  if (guardGaps.length > 0) {
-    throw new Error(
-      `plugin registration failed for ${guardGaps.join(', ')}, whose hooks would not run: ${registration.errors.join('; ')}`,
-    );
+  const failures = registration.failures.map((failure) => `${failure.name}: ${failure.error}`);
+  try {
+    syncCodexHookTrust(home, { pluginsRoot: opts.pluginsRoot, snapshotRoot: opts.snapshotRoot });
+    // eslint-disable-next-line no-catch-all/no-catch-all -- refuses: hook trust that did not sync fails the registration
+  } catch (err) {
+    failures.push(`hook trust sync failed — ${errorText(err)}`);
   }
-  syncCodexHookTrust(home, { pluginsRoot: opts.pluginsRoot, snapshotRoot: opts.snapshotRoot });
-
   const fallbackHomes = (opts.fallbackHomes ?? configuredFallbackHomes()).filter((fallback) =>
     fs.existsSync(path.join(fallback, 'auth.json')),
   );
   const projection = projectPluginsIntoFallbacks(home, fallbackHomes, opts.pluginsRoot, opts.snapshotRoot);
   for (const error of projection.errors) log(`Codex fallback projection: ${error}`);
 
-  fs.writeFileSync(`${marker}.tmp`, `${new Date().toISOString()} ${registration.registered.join(',')}\n`);
-  fs.renameSync(`${marker}.tmp`, marker);
+  const refusal = recordCodexRegistrationVerdicts(home, failures, projection);
+  if (refusal) throw new Error(refusal);
   log(
     `Codex plugins registered on first use in ${home}: ${registration.registered.length} registered, ` +
       `${projection.projected.length} of ${fallbackHomes.length} fallback(s) projected`,
@@ -562,21 +589,24 @@ function projectPluginsIntoFallbacks(
   fallbackHomes: string[],
   pluginsRoot?: string,
   snapshotRoot?: string | null,
-): { projected: string[]; errors: string[] } {
+): { projected: string[]; errors: string[]; failed: Record<string, string> } {
   const projected: string[] = [];
   const errors: string[] = [];
-  if (fallbackHomes.length === 0) return { projected, errors };
+  const failed: Record<string, string> = {};
+  if (fallbackHomes.length === 0) return { projected, errors, failed };
   const primaryConfigPath = path.join(primaryHome, 'config.toml');
   let primaryConfig: string;
   try {
     primaryConfig = readCodexConfigToml(primaryConfigPath);
   } catch (err) {
     // Overwriting a fallback's config with nothing is unrecoverable, so an unreadable primary skips the projection.
+    const cause = `${primaryConfigPath} is unreadable: ${err instanceof Error ? err.message : String(err)}`;
     errors.push(
       `${primaryConfigPath}: unreadable — skipped projecting it into ${fallbackHomes.length} fallback home(s) ` +
         `rather than writing an empty config over them: ${err instanceof Error ? err.message : String(err)}`,
     );
-    return { projected, errors };
+    for (const fallbackHome of fallbackHomes) failed[fallbackHome] = cause;
+    return { projected, errors, failed };
   }
   for (const fallbackHome of fallbackHomes) {
     try {
@@ -590,13 +620,15 @@ function projectPluginsIntoFallbacks(
         projectCodexPluginConfig(primaryConfig, fallbackConfig),
       );
       syncCodexHookTrust(fallbackHome, { pluginsRoot, snapshotRoot });
-      errors.push(...forgetPluginHookBaselines(fallbackHome));
+      const baselineErrors = forgetPluginHookBaselines(fallbackHome);
+      if (baselineErrors.length > 0) throw new Error(baselineErrors.join('; '));
       projected.push(fallbackHome);
     } catch (err) {
-      errors.push(`${fallbackHome}: fallback projection failed — ${err instanceof Error ? err.message : String(err)}`);
+      failed[fallbackHome] = err instanceof Error ? err.message : String(err);
+      errors.push(`${fallbackHome}: fallback projection failed — ${failed[fallbackHome]}`);
     }
   }
-  return { projected, errors };
+  return { projected, errors, failed };
 }
 
 /**
@@ -658,17 +690,26 @@ export function setupCodexPrimaryRuntime(
   roots: { home?: string; pluginsRoot?: string; snapshotRoot?: string | null } = {},
 ): { registered: string[]; linked: string[]; skipped: string[]; errors: string[]; projectedFallbacks: string[] } {
   const home = roots.home ?? HOST_CODEX_DIR;
+  Object.assign(process.env, codexVerdictEnv());
   const registration = registerContainerCodexPlugins(home, roots.pluginsRoot, { snapshotRoot: roots.snapshotRoot });
-  // Recorded, not thrown: the spawn re-derives trust and refuses on failure, so a startup error must not
-  // crash-loop the container.
+  const failures = registration.failures.map((failure) => `${failure.name}: ${failure.error}`);
   try {
     syncCodexHookTrust(home, { pluginsRoot: roots.pluginsRoot, snapshotRoot: roots.snapshotRoot });
+    // eslint-disable-next-line no-catch-all/no-catch-all -- refuses: hook trust that did not sync fails the registration
   } catch (err) {
-    registration.errors.push(`${home}: hook trust sync failed — ${err instanceof Error ? err.message : String(err)}`);
+    failures.push(`hook trust sync failed — ${errorText(err)}`);
   }
+  registration.errors.push(...failures.slice(registration.failures.length));
   const projection = projectPluginsIntoFallbacks(home, fallbackHomes, roots.pluginsRoot, roots.snapshotRoot);
   registration.errors.push(...projection.errors);
   const projectedFallbacks = projection.projected;
+  // Recorded, not thrown: a startup error must not crash-loop the container.
+  try {
+    recordCodexRegistrationVerdicts(home, failures, projection);
+    // eslint-disable-next-line no-catch-all/no-catch-all -- refuses: a home left with no verdict fails the launch gate
+  } catch (err) {
+    registration.errors.push(`${home}: registration verdict not written — ${errorText(err)}`);
+  }
 
   log(
     `Codex-primary plugin runtime: ${registration.registered.length} registered, ` +
@@ -685,14 +726,27 @@ function isDirectorySafe(p: string): boolean {
   }
 }
 
-/** From the manifest's `name`, never the folder name: `codex plugin add` hard-errors when they differ. */
-function readCodexPluginEntryName(pluginDir: string): string | null {
+/**
+ * From the manifest's `name`, never the folder name: `codex plugin add` hard-errors when they differ. `null` when
+ * there is no manifest; `{ error }` when one is there but cannot be read, parsed or named.
+ */
+function readCodexPluginEntryName(pluginDir: string): { entryName: string } | { error: string } | null {
+  const manifest = path.join(pluginDir, '.codex-plugin', 'plugin.json');
+  let raw: string;
   try {
-    const raw = fs.readFileSync(path.join(pluginDir, '.codex-plugin', 'plugin.json'), 'utf-8');
+    raw = fs.readFileSync(manifest, 'utf-8');
+    // eslint-disable-next-line no-catch-all/no-catch-all -- refuses: anything but a missing file is an unreadable manifest, which fails registration closed
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code === 'ENOENT' && !fs.lstatSync(manifest, { throwIfNoEntry: false })) return null;
+    return { error: errorText(err) };
+  }
+  try {
     const parsed = JSON.parse(raw) as { name?: unknown };
-    return typeof parsed.name === 'string' && parsed.name.trim() ? parsed.name : null;
-  } catch {
-    return null;
+    if (typeof parsed.name === 'string' && parsed.name.trim()) return { entryName: parsed.name };
+    return { error: `${manifest} names no plugin` };
+    // eslint-disable-next-line no-catch-all/no-catch-all -- refuses: a manifest that does not parse fails registration closed
+  } catch (err) {
+    return { error: `${manifest} is not valid JSON: ${errorText(err)}` };
   }
 }
 
@@ -717,8 +771,8 @@ function findCodexSubPlugins(
   pluginDir: string,
   repoName: string,
   excluded: ExcludedPlugins,
-): Array<{ dir: string; entryName: string }> {
-  const found: Array<{ dir: string; entryName: string }> = [];
+): Array<{ dir: string; entryName: string } | { dir: string; label: string; error: string }> {
+  const found: Array<{ dir: string; entryName: string } | { dir: string; label: string; error: string }> = [];
   const seen = new Set<string>();
   for (const container of [path.join(pluginDir, 'plugins'), pluginDir]) {
     if (!isDirectorySafe(container)) continue;
@@ -735,10 +789,10 @@ function findCodexSubPlugins(
       const dir = path.join(container, sub);
       if (isExcludedPluginPath(`${containerRel}/${sub}`, excluded)) continue;
       if (seen.has(dir) || !isDirectorySafe(dir)) continue;
-      const entryName = readCodexPluginEntryName(dir);
-      if (!entryName) continue;
+      const manifest = readCodexPluginEntryName(dir);
+      if (!manifest) continue;
       seen.add(dir);
-      found.push({ dir, entryName });
+      found.push('entryName' in manifest ? { dir, entryName: manifest.entryName } : { dir, label: sub, ...manifest });
     }
   }
   return found;
@@ -746,7 +800,8 @@ function findCodexSubPlugins(
 
 export interface CodexPluginRegistrationPlan {
   name: string;
-  action: 'register' | 'skip';
+  /** `invalid`: a Codex manifest is there but cannot be read, parsed or named; `reason` says why. */
+  action: 'register' | 'skip' | 'invalid';
   reason?: string;
   entryName?: string;
   marketplaceName?: string;
@@ -786,23 +841,46 @@ export function planCodexPluginRegistration(
       plans.push({ name, action: 'skip', reason: 'denied-for-codex' });
       continue;
     }
+    const manifest = readCodexPluginEntryName(dir);
+    const invalid = manifest !== null && 'error' in manifest;
+    if (invalid) plans.push({ name, action: 'invalid', reason: manifest.error, pluginDir: dir });
     const marketplaceName = readCodexMarketplaceName(dir);
     if (!marketplaceName) {
-      plans.push({ name, action: 'skip', reason: 'no-marketplace-manifest' });
+      const invalidSubs = findCodexSubPlugins(dir, name, excluded).flatMap((sub) => ('error' in sub ? [sub] : []));
+      for (const sub of invalidSubs) {
+        plans.push({ name: `${name}/${sub.label}`, action: 'invalid', reason: sub.error, repoName: name, pluginDir: sub.dir });
+      }
+      if (!invalid && invalidSubs.length === 0) plans.push({ name, action: 'skip', reason: 'no-marketplace-manifest' });
       continue;
     }
-    const entryName = readCodexPluginEntryName(dir);
-    if (entryName) {
-      plans.push({ name, action: 'register', entryName, marketplaceName, repoName: name, pluginDir: dir });
+    if (manifest && 'entryName' in manifest) {
+      plans.push({
+        name,
+        action: 'register',
+        entryName: manifest.entryName,
+        marketplaceName,
+        repoName: name,
+        pluginDir: dir,
+      });
       continue;
     }
     // Monorepo: each checked-out sub-plugin registers against the repo's marketplace (re-adding it is idempotent).
     const subs = findCodexSubPlugins(dir, name, excluded);
     if (subs.length === 0) {
-      plans.push({ name, action: 'skip', reason: 'no-codex-plugin-manifest' });
+      if (!manifest) plans.push({ name, action: 'skip', reason: 'no-codex-plugin-manifest' });
       continue;
     }
     for (const sub of subs) {
+      if ('error' in sub) {
+        plans.push({
+          name: `${name}/${sub.label}`,
+          action: 'invalid',
+          reason: sub.error,
+          repoName: name,
+          pluginDir: sub.dir,
+        });
+        continue;
+      }
       plans.push({
         name: `${name}/${sub.entryName}`,
         action: 'register',
@@ -920,6 +998,11 @@ function enableCodexPlugins(toml: string, pluginIds: readonly string[]): string 
   return added.length === 0 ? toml : [toml.trimEnd(), ...added].filter(Boolean).join('\n\n');
 }
 
+export interface CodexPluginRegistrationFailure {
+  name: string;
+  error: string;
+}
+
 export interface CodexPluginRegistrationResult {
   registered: string[];
   /** Registered by linking the host's read-only snapshot, so nothing was copied. */
@@ -927,6 +1010,7 @@ export interface CodexPluginRegistrationResult {
   skipped: string[];
   failed: string[];
   errors: string[];
+  failures: CodexPluginRegistrationFailure[];
 }
 
 export interface CodexPluginInstallOptions {
@@ -946,8 +1030,20 @@ export function installCodexPluginPlans(
   plans: readonly CodexPluginRegistrationPlan[],
   opts: CodexPluginInstallOptions = {},
 ): CodexPluginRegistrationResult {
-  const result: CodexPluginRegistrationResult = { registered: [], linked: [], skipped: [], failed: [], errors: [] };
+  const result: CodexPluginRegistrationResult = {
+    registered: [],
+    linked: [],
+    skipped: [],
+    failed: [],
+    errors: [],
+    failures: [],
+  };
   const snapshotRoot = opts.snapshotRoot === undefined ? CODEX_PLUGIN_SNAPSHOT_ROOT : opts.snapshotRoot;
+  const fail = (plan: CodexPluginRegistrationPlan, error: string): void => {
+    result.failed.push(plan.name);
+    result.errors.push(`${plan.name}: ${error}`);
+    result.failures.push({ name: plan.name, error });
+  };
   const env = { ...process.env, CODEX_HOME: runtimeHome };
   const addedMarketplaces = new Set<string>();
   const links: Array<{ plan: CodexPluginRegistrationPlan; snapshotDir: string }> = [];
@@ -955,6 +1051,10 @@ export function installCodexPluginPlans(
   for (const plan of plans) {
     if (plan.action === 'skip') {
       result.skipped.push(plan.name);
+      continue;
+    }
+    if (plan.action === 'invalid') {
+      fail(plan, `unreadable Codex manifest — ${plan.reason}`);
       continue;
     }
     const snapshotDir = snapshotRoot ? snapshotPluginDir(snapshotRoot, plan) : null;
@@ -972,8 +1072,7 @@ export function installCodexPluginPlans(
         encoding: 'utf-8',
       });
       if (addMarketplace.status !== 0) {
-        result.failed.push(plan.name);
-        result.errors.push(`${plan.name}: marketplace add failed — ${describeSpawnFailure(addMarketplace)}`);
+        fail(plan, `marketplace add failed — ${describeSpawnFailure(addMarketplace)}`);
         continue;
       }
       addedMarketplaces.add(dir);
@@ -985,8 +1084,7 @@ export function installCodexPluginPlans(
       encoding: 'utf-8',
     });
     if (addPlugin.status !== 0) {
-      result.failed.push(plan.name);
-      result.errors.push(`${plan.name}: plugin add failed — ${describeSpawnFailure(addPlugin)}`);
+      fail(plan, `plugin add failed — ${describeSpawnFailure(addPlugin)}`);
       continue;
     }
     try {
@@ -998,6 +1096,7 @@ export function installCodexPluginPlans(
   }
 
   const linkedIds: string[] = [];
+  const linkedPlans: CodexPluginRegistrationPlan[] = [];
   for (const { plan, snapshotDir } of links) {
     try {
       const linkPath = pluginCacheDir(runtimeHome, plan);
@@ -1005,10 +1104,10 @@ export function installCodexPluginPlans(
       fs.mkdirSync(path.dirname(linkPath), { recursive: true });
       fs.symlinkSync(snapshotDir, linkPath, 'dir');
       linkedIds.push(`${plan.entryName}@${plan.marketplaceName}`);
+      linkedPlans.push(plan);
       result.linked.push(plan.name);
     } catch (err) {
-      result.failed.push(plan.name);
-      result.errors.push(`${plan.name}: snapshot link failed — ${errorText(err)}`);
+      fail(plan, `snapshot link failed — ${errorText(err)}`);
     }
   }
   if (linkedIds.length > 0) {
@@ -1018,8 +1117,7 @@ export function installCodexPluginPlans(
       );
       result.registered.push(...result.linked);
     } catch (err) {
-      result.failed.push(...result.linked);
-      result.errors.push(`${result.linked.join(', ')}: snapshot links not enabled in config.toml — ${errorText(err)}`);
+      for (const plan of linkedPlans) fail(plan, `snapshot link not enabled in config.toml — ${errorText(err)}`);
       result.linked = [];
     }
   }
@@ -1042,9 +1140,14 @@ export function registerContainerCodexPlugins(
   pluginsRoot: string = CONTAINER_PLUGINS_DIR,
   opts: CodexPluginInstallOptions = {},
 ): CodexPluginRegistrationResult {
-  if (!fs.existsSync(pluginsRoot)) return { registered: [], linked: [], skipped: [], failed: [], errors: [] };
+  if (!fs.existsSync(pluginsRoot)) {
+    return { registered: [], linked: [], skipped: [], failed: [], errors: [], failures: [] };
+  }
   const result = installCodexPluginPlans(runtimeHome, pluginsRoot, planCodexPluginRegistration(pluginsRoot), opts);
-  result.errors.push(...forgetPluginHookBaselines(runtimeHome));
+  for (const error of forgetPluginHookBaselines(runtimeHome)) {
+    result.errors.push(error);
+    result.failures.push({ name: 'plugin hook baselines', error });
+  }
   return result;
 }
 

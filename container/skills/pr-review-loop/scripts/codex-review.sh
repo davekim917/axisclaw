@@ -14,7 +14,7 @@
 #   codex-review.sh wait <sha> <since_iso> [minutes]
 #                                             # foreground GraphQL poll, default $CODEX_REVIEW_WAIT_MINUTES or 15
 #                                             # open/status print a STOP banner at rounds>=4 — diagnose, do not push
-#   codex-review.sh ci-wait --head <sha> [--timeout <sec>]
+#   codex-review.sh ci-wait --head <sha> [--timeout <sec>] [--since <epoch>]
 #                                             # wait for CI on exactly that head: 0 green, 29 red, 30 no run registered,
 #                                             # 31 the PR conflicts with its base, 11 timeout, 12 head moved
 #   codex-review.sh scope                     # risk-scoped repos: JSON {repo,pr,head,mode,verdict,labels,reason[,reviewClaims]} for the current head
@@ -82,6 +82,8 @@
 #       longer can't help, so this is never a timeout
 #   31  ci-wait: the PR conflicts with its base — GitHub runs no `pull_request` workflow
 #       on a conflicting PR, so it fails fast rather than waiting out the window
+#   33  ci-wait --since: a quick-tier head (`ci_quick`); a probe never re-runs CI, so run
+#       ci-wait without --since on that head to request and wait for the full suite
 #   32  merge: the host's merge-authority file limits this repo to its
 #       repository Anderton (or, where merge-any-anderton.json also names it,
 #       to any Anderton claim on its checkout) and this session holds no such
@@ -2862,7 +2864,7 @@ ci_wait_run_moved() {
 }
 
 ci_wait_main() {
-  local head="" timeout="${CODEX_REVIEW_CI_WAIT_SECONDS:-1800}"
+  local head="" since="" timeout="${CODEX_REVIEW_CI_WAIT_SECONDS:-1800}"
   local poll="${CODEX_REVIEW_CI_POLL_SECONDS:-30}" register="${CODEX_REVIEW_CI_REGISTER_SECONDS:-180}"
   while [ $# -gt 0 ]; do
     case "$1" in
@@ -2870,6 +2872,7 @@ ci_wait_main() {
         [ $# -ge 2 ] || { echo "ci-wait: --head needs a sha" >&2; exit 2; }
         head="$2"; shift 2 ;;
       --timeout) timeout="${2:?--timeout needs seconds}"; shift 2 ;;
+      --since) since="${2:?--since needs epoch seconds}"; shift 2 ;;
       *) echo "ci-wait: unknown argument $1" >&2; exit 2 ;;
     esac
   done
@@ -2879,6 +2882,7 @@ ci_wait_main() {
   [[ "$timeout" =~ ^[1-9][0-9]{0,5}$ ]] || { echo "ci-wait: --timeout must be a positive whole number of seconds, up to 999999" >&2; exit 2; }
   [[ "$poll" =~ ^[1-9][0-9]*$ ]] || { echo "ci-wait: CODEX_REVIEW_CI_POLL_SECONDS must be a positive whole number" >&2; exit 2; }
   [[ "$register" =~ ^[1-9][0-9]*$ ]] || { echo "ci-wait: CODEX_REVIEW_CI_REGISTER_SECONDS must be a positive whole number" >&2; exit 2; }
+  [ -z "$since" ] || [[ "$since" =~ ^(0|[1-9][0-9]{0,11})$ ]] || { echo "ci-wait: --since must be the epoch seconds the wait began" >&2; exit 2; }
 
   local start deadline now elapsed tick=0 state verdict last_verdict=""
   local pr_fails=0 ci_fails=0 unk_reads=0
@@ -2887,6 +2891,8 @@ ci_wait_main() {
   # started; and when it last asked.
   local requested="" awaiting="" still request_at=0 pairs pair id moved
   start=$(date +%s) || exit 1
+  local origin="${since:-$start}"
+  if [ "$origin" -gt "$start" ]; then echo "ci-wait: --since $since is in the future" >&2; exit 2; fi
   # The deadline covers the whole command, including the mergeability phase
   # below.
   deadline=$((start + timeout))
@@ -2981,8 +2987,8 @@ ci_wait_main() {
             exit 29
             ;;
           ci_missing:*)
-            if [ "$elapsed" -ge "$register" ]; then
-              echo "ci=none head=$head after ${elapsed}s: $verdict; mergeable=$state" >&2
+            if [ $((now - origin)) -ge "$register" ]; then
+              echo "ci=none head=$head after $((now - origin))s: $verdict; mergeable=$state" >&2
               exit 30
             fi
             echo "ci-wait tick=$tick elapsed=${elapsed}s/${timeout}s mergeable=$state $verdict (not registered yet; no-run after ${register}s)"
@@ -2991,6 +2997,10 @@ ci_wait_main() {
             echo "ci-wait tick=$tick elapsed=${elapsed}s/${timeout}s mergeable=$state $verdict"
             ;;
           ci_quick:*)
+            if [ -n "$since" ]; then
+              echo "ci=quick head=$head: $verdict; a --since probe never re-runs CI, so run ci-wait without --since on this head" >&2
+              exit 33
+            fi
             # The repo ran only its quick per-push checks on this head, and its
             # full suite runs when that run is re-run (never-started.jq
             # quick_only). Being asked to wait on CI is the request: re-run it,

@@ -93,7 +93,16 @@ interface BashGatePayload {
   receipt?: string;
   /** The filing hook's wait; absent on cards posted before hooks named one. */
   windowMs?: number;
+  /** Set when the hook filed the instant its wait ends, so it rechecks its clock after it reads an answer. */
+  deadlineFiled?: true;
 }
+
+/**
+ * A hook that files no deadline checks its clock only before it reads, so it can take an approval that committed after
+ * the card closed. Its card is never approved; the agent files a fresh one by running the action again.
+ */
+const LEGACY_WAITER_REFUSAL =
+  'not approved: the request came from a gate hook older than this release, which cannot be approved safely. Nothing ran. Run the action again; it files a fresh card.';
 
 /**
  * Names the exact request a card is rendered from. The container's gate hook computes the same value over the request
@@ -109,20 +118,28 @@ export function gateReceipt(content: Record<string, unknown>): string {
  * Runs long after the dispatching drain, in its own short session. Existing-only:
  * a session whose mailbox is gone has no container polling for the decision.
  */
+/**
+ * Writes a gate's answer. An approval with `deadline` is judged against it again once the mailbox is open, since
+ * opening it can wait: past it, the hook has stopped waiting, so the gate times out instead. False when it did.
+ */
 async function writeGateAck(
   session: Session,
   requestId: string,
   outcome: 'approved' | 'rejected' | 'timeout',
   errorText?: string,
   receipt: string | null = null,
-): Promise<void> {
+  deadline?: { atMs: number; timeoutText: string },
+): Promise<boolean> {
+  let approved = outcome === 'approved';
   await withExistingMailboxSession(session.agent_group_id, session.id, (mailbox) => {
-    if (outcome === 'approved') {
+    if (approved && deadline && Date.now() >= deadline.atMs) approved = false;
+    if (approved) {
       mailbox.markGateApproved(requestId, receipt);
     } else {
-      mailbox.markDeliveryFailed(requestId, errorText ?? outcome);
+      mailbox.markDeliveryFailed(requestId, outcome === 'approved' ? deadline!.timeoutText : (errorText ?? outcome));
     }
   });
+  return approved || outcome !== 'approved';
 }
 
 function clearPending(requestId: string): void {
@@ -415,7 +432,15 @@ function createGateHandler(category: GateCategory) {
       return { deferAck: true };
     }
     const windowMs = gateWindowMs(content.waitMs);
-    const remainingMs = Math.min(windowMs, (requestedAtMs(requestId) ?? Date.now()) + windowMs - Date.now());
+    // The hook's own deadline, when it filed one, can only shorten the window: it was fixed before the request was.
+    const filedDeadlineMs =
+      typeof content.deadlineAt === 'number' && Number.isFinite(content.deadlineAt) ? content.deadlineAt : Infinity;
+    // One instant the timer, the card's stored deadline and the click check all use, fixed before anything is awaited.
+    const now = Date.now();
+    const deadlineMs = Math.min(now + windowMs, (requestedAtMs(requestId) ?? now) + windowMs, filedDeadlineMs);
+    const remainingMs = deadlineMs - now;
+    // The card states the time it has left, which is less than its window when the request reached the host late.
+    const shownMs = remainingMs;
     if (remainingMs <= 0) {
       await writeGateAck(session, requestId, 'timeout', EXPIRED_BEFORE_POSTED_ERROR);
       log.info('Gate request expired before it was posted', { sessionId: session.id, requestId });
@@ -442,7 +467,7 @@ function createGateHandler(category: GateCategory) {
     const textInFile =
       category.summaryMayStandForCommand === true && content.textInFile === true && wholeEmail !== null;
     const cardCommand = category.withoutCommand ? '' : command;
-    let card = buildCardBody(category, windowMs, summary, cardCommand, budget, standalone);
+    let card = buildCardBody(category, shownMs, summary, cardCommand, budget, standalone);
     // The whole request as its card would show it with no command; null when the hook gave no summary that stands alone.
     const shownWhole =
       typeof content.summary === 'string' && content.summary.trim()
@@ -452,7 +477,7 @@ function createGateHandler(category: GateCategory) {
         : null;
     let chatless: { approverUserId: string; question: string } | null = null;
     if (!session.messaging_group_id) {
-      const decided = await chatlessCard(category, windowMs, session, title, {
+      const decided = await chatlessCard(category, shownMs, session, title, {
         shown: textInFile ? null : shownWhole,
         summary,
         sendParts: content.sendParts,
@@ -478,7 +503,7 @@ function createGateHandler(category: GateCategory) {
           ? shownWhole === null ||
             !buildCardBody(
               category,
-              windowMs,
+              shownMs,
               summary,
               '',
               budget,
@@ -500,14 +525,17 @@ function createGateHandler(category: GateCategory) {
 
     // Schedule the timeout before dispatching, so a throw below still
     // auto-resolves the container side.
-    const timer = setTimeout(() => {
-      void (async () => {
-        pendingTimeouts.delete(requestId);
-        await expireGate(category, session.id, requestId, session, windowMs);
-      })().catch((err) => {
-        log.error(`${category.logPrefix} gate timeout handler failed`, { requestId, err });
-      });
-    }, remainingMs);
+    const timer = setTimeout(
+      () => {
+        void (async () => {
+          pendingTimeouts.delete(requestId);
+          await expireGate(category, session.id, requestId, session, windowMs);
+        })().catch((err) => {
+          log.error(`${category.logPrefix} gate timeout handler failed`, { requestId, err });
+        });
+      },
+      Math.max(0, deadlineMs - Date.now()),
+    );
     timer.unref(); // don't block process shutdown on a pending gate
     pendingTimeouts.set(requestId, timer);
 
@@ -519,6 +547,7 @@ function createGateHandler(category: GateCategory) {
       sessionId: session.id,
       receipt,
       windowMs,
+      ...(Number.isFinite(filedDeadlineMs) ? { deadlineFiled: true as const } : {}),
     };
 
     // A card that does not stand alone shows a cut summary, and a command preview drops the middle of a long command.
@@ -533,7 +562,7 @@ function createGateHandler(category: GateCategory) {
               ? {
                   withoutIt: buildCardBody(
                     category,
-                    windowMs,
+                    shownMs,
                     postDescription(summary, content.postFields),
                     '',
                     budget,
@@ -549,7 +578,7 @@ function createGateHandler(category: GateCategory) {
     if (before)
       card = buildCardBody(
         category,
-        windowMs,
+        shownMs,
         summary,
         cardCommand,
         budget,
@@ -562,6 +591,8 @@ function createGateHandler(category: GateCategory) {
       agentName: session.agent_group_id,
       action: category.approvalAction,
       requestId,
+      // The card's own deadline, so a click after it, a host restart having dropped the timer, claims nothing.
+      expiresAt: new Date(deadlineMs).toISOString(),
       payload: payload as unknown as Record<string, unknown>,
       title,
       question: chatless?.question ?? card.body,
@@ -629,14 +660,11 @@ function createApprovalHandler(logPrefix: string) {
     // Judged just before the answer is written, with nothing awaited between: a host restart drops the timer, and a
     // click in the window's last moments must not record an approval the hook has already stopped waiting for.
     const windowMs = cardWindowMs(ctx.approval);
-    if (Date.now() >= gateAskedAtMs(ctx.approval) + windowMs) {
+    const deadlineMs = gateDeadlineMs(ctx.approval);
+    const timeoutText = `${logPrefix} gate timed out after ${formatApprovalWindow(windowMs, 'minutes')}.`;
+    if (Date.now() >= deadlineMs) {
       try {
-        await writeGateAck(
-          session,
-          p.requestId,
-          'timeout',
-          `${logPrefix} gate timed out after ${formatApprovalWindow(windowMs, 'minutes')}.`,
-        );
+        await writeGateAck(session, p.requestId, 'timeout', timeoutText);
         await releaseActiveGate(p.sessionId, ctx.approval.approval_id);
       } catch (err) {
         log.warn('Failed to settle a gate answered after its window', { requestId: p.requestId, err });
@@ -645,8 +673,34 @@ function createApprovalHandler(logPrefix: string) {
       return { declined: '🕒 This was answered after its approval window closed, so nothing ran.' };
     }
 
+    if (p.deadlineFiled !== true) {
+      const refusal = `${logPrefix} gate ${LEGACY_WAITER_REFUSAL}`;
+      try {
+        await writeGateAck(session, p.requestId, 'timeout', refusal);
+        await releaseActiveGate(p.sessionId, ctx.approval.approval_id);
+        // eslint-disable-next-line no-catch-all/no-catch-all -- deny: nothing was approved, and the expiry sweep times out a card this could not settle
+      } catch (err) {
+        log.warn('Failed to settle a gate from an older hook', { requestId: p.requestId, err });
+      }
+      void Promise.resolve(notifyAgent(session, `${refusal} (${p.label})`)).catch((err) =>
+        log.warn(`${logPrefix} legacy gate notification failed`, { requestId: p.requestId, err }),
+      );
+      log.info(`${logPrefix} gate from an older hook approved; refused`, { requestId: p.requestId, userId });
+      return {
+        declined:
+          '⏭️ This request came from a gate hook older than this release, so it cannot be approved. Nothing ran; the agent will run it again for a fresh card.',
+      };
+    }
+
     // Only invoked on Approve; Reject is handled in response-handler.ts.
-    await writeGateAck(session, p.requestId, 'approved', undefined, typeof p.receipt === 'string' ? p.receipt : null);
+    const receipt = typeof p.receipt === 'string' ? p.receipt : null;
+    if (
+      !(await writeGateAck(session, p.requestId, 'approved', undefined, receipt, { atMs: deadlineMs, timeoutText }))
+    ) {
+      await releaseActiveGate(p.sessionId, ctx.approval.approval_id);
+      log.info(`${logPrefix} gate approved as its window closed; nothing ran`, { requestId: p.requestId, userId });
+      return { declined: '🕒 This was answered after its approval window closed, so nothing ran.' };
+    }
     await closeWithdrawOffers(ctx.approval.approval_id);
     log.info(`${logPrefix} gate approved`, { requestId: p.requestId, userId });
     // Best-effort, never awaited: an awaited rejection whose fallback notify
@@ -781,7 +835,7 @@ export async function expireOverdueGates(now: number = Date.now()): Promise<numb
       if (!p.session_id || pendingTimeouts.has(p.request_id)) continue;
       // A superseded gate is closed by its replacement; only one whose close never finished is left to tidy here.
       if (p.status === 'superseded') {
-        if (gateAskedAtMs(p) + cardWindowMs(p) + GATE_HOOK_MARGIN_MS > now) continue;
+        if (gateDeadlineMs(p) + GATE_HOOK_MARGIN_MS > now) continue;
         try {
           await editApprovalCard(p, supersededCardText(p));
           await deletePendingApproval(p.approval_id);
@@ -791,10 +845,7 @@ export async function expireOverdueGates(now: number = Date.now()): Promise<numb
         }
         continue;
       }
-      if (
-        (p.status === 'approved' || p.status === 'rejected') &&
-        gateAskedAtMs(p) + cardWindowMs(p) + GATE_HOOK_MARGIN_MS <= now
-      ) {
+      if ((p.status === 'approved' || p.status === 'rejected') && gateDeadlineMs(p) + GATE_HOOK_MARGIN_MS <= now) {
         try {
           await closeAbandonedGate(category, p);
           expired++;
@@ -803,7 +854,7 @@ export async function expireOverdueGates(now: number = Date.now()): Promise<numb
         }
         continue;
       }
-      const overdue = p.status === 'pending' && gateAskedAtMs(p) + cardWindowMs(p) <= now;
+      const overdue = p.status === 'pending' && gateDeadlineMs(p) <= now;
       if (!overdue && p.status !== 'expired') continue;
       try {
         if (
@@ -890,6 +941,12 @@ function cardWindowMs(p: PendingApproval): number {
   }
 }
 
+/** When a gate's card closes: its window from the ask, or the card's stored deadline when that is sooner. */
+function gateDeadlineMs(p: PendingApproval): number {
+  const stored = p.expires_at === null ? Infinity : Date.parse(p.expires_at);
+  return Math.min(gateAskedAtMs(p) + cardWindowMs(p), Number.isNaN(stored) ? Infinity : stored);
+}
+
 /** Never later than the host's post time, so a future-dated id cannot stretch a gate. */
 function gateAskedAtMs(p: PendingApproval): number {
   const postedAt = Date.parse(p.created_at);
@@ -908,7 +965,7 @@ export async function openGateDeadlineMs(sessionId: string): Promise<number | nu
       // An approved gate still counts until its row is gone: its hook has not read the answer until the ack is written.
       if (p.session_id !== sessionId || (p.status !== 'pending' && p.status !== 'approved')) continue;
       if (filedByEarlierContainer(sessionId, p.request_id)) continue;
-      const at = gateAskedAtMs(p) + cardWindowMs(p) + GATE_HOOK_MARGIN_MS;
+      const at = gateDeadlineMs(p) + GATE_HOOK_MARGIN_MS;
       if (Number.isFinite(at)) deadline = Math.max(deadline ?? at, at);
     }
   }

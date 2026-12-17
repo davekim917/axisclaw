@@ -13,7 +13,9 @@ import path from 'path';
 import { getRateLimitSampleRows } from '../modules/mailbox/index.js';
 import { closeSessionDb, initTestSessionDb } from '../modules/mailbox/testing.js';
 import { MEMORY_SESSION_HOOK } from '../memory/session-hook.js';
+import { writeCodexRegistrationVerdict } from '../codex-home-sentinel.js';
 import { CodexProvider } from './codex.js';
+import { getOutboundDb } from '../mailbox/sqlite/connection.js';
 
 /** The image's guard chain, read from its source in the repo. */
 const SYSTEM_HOOKS = new URL('../../../codex-system/hooks.json', import.meta.url).pathname;
@@ -228,6 +230,8 @@ async function run(opts: {
   /** Instances that never answer `initialize` (comma list); the init timeout drops to 200ms when set. */
   silentInitInstances?: string;
   refuseFirstLogin?: 'unauthorized' | 'status-only';
+  /** Homes whose registration verdict says failed; every other home's says ok. */
+  failedVerdicts?: string[];
 }): Promise<Run> {
   const binDir = path.join(tmpDir, 'bin');
   const codexHome = path.join(tmpDir, 'codex-home');
@@ -246,6 +250,10 @@ async function run(opts: {
   }
   if (opts.fallbackHomes) process.env.CODEX_FALLBACK_HOMES = opts.fallbackHomes.join(':');
   else delete process.env.CODEX_FALLBACK_HOMES;
+  for (const home of [codexHome, ...(opts.fallbackHomes ?? [])]) {
+    const failed = opts.failedVerdicts?.includes(home);
+    writeCodexRegistrationVerdict(home, failed ? { ok: false, reason: 'plugin registration failed: held: disk full' } : { ok: true });
+  }
   process.env.FAKE_CODEX_STATE = statePath;
   process.env.FAKE_CODEX_LOG = logPath;
   process.env.FAKE_CODEX_WEEKLY_BY_INSTANCE = opts.weeklyByInstance;
@@ -577,6 +585,22 @@ describe('Codex rate-limit read → park through gen()', () => {
       expect.stringContaining('→ account 2/2'),
       expect.stringContaining('→ account 1/2'),
     ]);
+  }, 5_000);
+
+  it('a rotation onto a fallback whose registration failed refuses there: no app-server starts on it, and the provider records failed', async () => {
+    const fallbackHome = path.join(tmpDir, 'codex-fallback-1');
+    fs.mkdirSync(fallbackHome, { recursive: true });
+    const { spawned, thrown } = await run({
+      weeklyByInstance: '97,20',
+      fallbackHomes: [fallbackHome],
+      failedVerdicts: [fallbackHome],
+      tolerateThrow: true,
+    });
+    expect(spawned).toBe(1);
+    expect(thrown).toBe(`Codex refused under ${fallbackHome}: plugin registration failed: held: disk full`);
+    expect(
+      getOutboundDb().prepare('SELECT provider_status, provider_failure_reason FROM container_state WHERE id = 1').get(),
+    ).toEqual({ provider_status: 'failed', provider_failure_reason: thrown });
   }, 5_000);
 
   it('every account spent: one quota error carrying the EARLIEST reset in the ring, not the last account tried', async () => {

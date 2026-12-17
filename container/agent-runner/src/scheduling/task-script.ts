@@ -11,7 +11,7 @@ import {
 } from '../modules/mailbox/index.js';
 import { evaluateManagedGitCommand } from '../managed-git-guard.js';
 import { retainCompleteRecallPairs } from '../pending-batch.js';
-import { withCodexShimPath } from '../codex-shim-path.js';
+import { CODEX_SHIM_DIR, withCodexShimPath } from '../codex-shim-path.js';
 import { importGuardCore } from '../guard-core-paths.js';
 import { MCP_HEADER_ONLY_SECRET_VARS } from '../providers/secret-env.js';
 import { writeGateRow } from './gate-row.js';
@@ -103,14 +103,14 @@ async function classifyScript(script: string): Promise<ScriptVerdict> {
 }
 
 /**
- * Parity with the interactive Bash env (secret-env.ts): strip only the header-only secrets. Where plugin registration
- * is deferred, the agent's shells reach codex through the shim, and so does a script, or it meets the pending home.
+ * Parity with the interactive Bash env (secret-env.ts): strip only the header-only secrets. Where Codex homes carry a
+ * registration verdict, a script reaches codex through the shim, which checks it, as the agent's shells do.
  */
-function scriptEnv(): NodeJS.ProcessEnv {
+export function scriptEnv(shimDir: string = CODEX_SHIM_DIR): NodeJS.ProcessEnv {
   const strip = new Set<string>(MCP_HEADER_ONLY_SECRET_VARS);
   const env: NodeJS.ProcessEnv = {};
   for (const [k, v] of Object.entries(process.env)) if (!strip.has(k)) env[k] = v;
-  if (env.NANOCLAW_CODEX_REGISTER) env.PATH = withCodexShimPath(env.PATH);
+  if (env.NANOCLAW_CODEX_VERDICT) env.PATH = withCodexShimPath(env.PATH, shimDir);
   return env;
 }
 

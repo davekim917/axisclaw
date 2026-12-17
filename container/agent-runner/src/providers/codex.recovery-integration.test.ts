@@ -5,6 +5,8 @@ import path from 'path';
 
 import { closeSessionDb, initTestSessionDb } from '../modules/mailbox/testing.js';
 import { MEMORY_SESSION_HOOK } from '../memory/session-hook.js';
+import { PLUGINS_REGISTERED_MARKER, writeCodexRegistrationVerdict } from '../codex-home-sentinel.js';
+import { getOutboundDb } from '../mailbox/sqlite/connection.js';
 import { CodexProvider } from './codex.js';
 
 /** The image's guard chain, read from its source in the repo. */
@@ -23,6 +25,7 @@ const ORIGINAL_ENV = {
   FAKE_CODEX_STATE: process.env.FAKE_CODEX_STATE,
   FAKE_CODEX_LOG: process.env.FAKE_CODEX_LOG,
   FAKE_CODEX_FAILURE_MODE: process.env.FAKE_CODEX_FAILURE_MODE,
+  FAKE_CODEX_DROP_VERDICT: process.env.FAKE_CODEX_DROP_VERDICT,
   CODEX_FALLBACK_HOMES: process.env.CODEX_FALLBACK_HOMES,
 };
 
@@ -57,6 +60,12 @@ describe('CodexProvider app-server-only recovery', () => {
       failureMode: 'unfinished-command',
       title:
         'replaces an app-server that completes with an unfinished command and resumes without duplicating the prompt',
+    },
+    {
+      failureMode: 'unresponsive',
+      dropVerdict: true,
+      title:
+        "refuses to replace an unresponsive app-server once its home's registration verdict is gone: no second app-server starts",
     },
   ] as const) {
     it(
@@ -145,6 +154,7 @@ lines.on('line', (line) => {
     return;
   }
   if (request.method === 'turn/start') {
+    if (instance === 1 && process.env.FAKE_CODEX_DROP_VERDICT) fs.rmSync(process.env.FAKE_CODEX_DROP_VERDICT, { force: true });
     send({ id: request.id, result: { turn: { id: 'turn-' + instance } } });
     send({
       method: 'turn/started',
@@ -216,9 +226,15 @@ lines.on('line', (line) => {
         process.env.PATH = `${binDir}:${process.env.PATH ?? ''}`;
         process.env.FAKE_CODEX_SYSTEM_HOOKS = SYSTEM_HOOKS;
         process.env.CODEX_HOME = codexHome;
+        writeCodexRegistrationVerdict(codexHome, { ok: true });
         process.env.FAKE_CODEX_STATE = statePath;
         process.env.FAKE_CODEX_LOG = logPath;
         process.env.FAKE_CODEX_FAILURE_MODE = scenario.failureMode;
+        if ('dropVerdict' in scenario) {
+          process.env.FAKE_CODEX_DROP_VERDICT = path.join(codexHome, PLUGINS_REGISTERED_MARKER);
+        } else {
+          delete process.env.FAKE_CODEX_DROP_VERDICT;
+        }
         process.env.CODEX_HEALTH_PROBE_QUIET_MS = '5';
         process.env.CODEX_HEALTH_PROBE_INTERVAL_MS = '5';
         process.env.CODEX_HEALTH_PROBE_TIMEOUT_MS = '5';
@@ -233,11 +249,29 @@ lines.on('line', (line) => {
         provider.registerMemorySessionHook(MEMORY_SESSION_HOOK);
         const query = provider.query({ prompt: 'perform the original task once', cwd: tmpDir });
         const events: Array<{ type: string; text?: string | null; message?: string }> = [];
-        for await (const event of query.events) {
-          events.push(event);
-          if (event.type === 'result') query.end();
-        }
+        const drain = async (): Promise<void> => {
+          for await (const event of query.events) {
+            events.push(event);
+            if (event.type === 'result') query.end();
+          }
+        };
+        let failure: unknown = null;
+        await drain().then(
+          () => undefined,
+          (err: unknown) => {
+            failure = err;
+          },
+        );
 
+        if ('dropVerdict' in scenario) {
+          expect(String(failure)).toContain(`Codex refused under ${codexHome}: no plugin registration verdict`);
+          expect(fs.readFileSync(statePath, 'utf8')).toBe('1');
+          expect(
+            getOutboundDb().prepare('SELECT provider_status FROM container_state WHERE id = 1').get(),
+          ).toEqual({ provider_status: 'failed' });
+          return;
+        }
+        expect(failure).toBeNull();
         expect(fs.readFileSync(statePath, 'utf8')).toBe('2');
         expect(
           events.some((event) => event.type === 'progress' && event.message?.includes('restarting app-server')),
@@ -402,6 +436,7 @@ lines.on('line', (line) => {
   process.env.PATH = `${binDir}:${process.env.PATH ?? ''}`;
   process.env.FAKE_CODEX_SYSTEM_HOOKS = SYSTEM_HOOKS;
   process.env.CODEX_HOME = codexHome;
+  writeCodexRegistrationVerdict(codexHome, { ok: true });
   delete process.env.CODEX_FALLBACK_HOMES;
   process.env.FAKE_CODEX_STATE = statePath;
   process.env.FAKE_CODEX_LOG = logPath;
@@ -691,6 +726,7 @@ lines.on('line', (line) => {
         process.env.PATH = `${binDir}:${process.env.PATH ?? ''}`;
         process.env.FAKE_CODEX_SYSTEM_HOOKS = SYSTEM_HOOKS;
         process.env.CODEX_HOME = codexHome;
+        writeCodexRegistrationVerdict(codexHome, { ok: true });
         process.env.FAKE_CODEX_STATE = statePath;
         process.env.FAKE_CODEX_LOG = logPath;
         process.env.FAKE_CODEX_RESUME_STALE = scenario.resumeStale ? '1' : '0';
@@ -903,7 +939,10 @@ lines.on('line', (line) => {
     process.env.PATH = `${binDir}:${process.env.PATH ?? ''}`;
     process.env.FAKE_CODEX_SYSTEM_HOOKS = SYSTEM_HOOKS;
     process.env.CODEX_HOME = codexHome;
+    writeCodexRegistrationVerdict(codexHome, { ok: true });
     process.env.CODEX_FALLBACK_HOMES = fallbackHome;
+    fs.mkdirSync(fallbackHome, { recursive: true });
+    writeCodexRegistrationVerdict(fallbackHome, { ok: true });
     process.env.FAKE_CODEX_STATE = statePath;
     process.env.FAKE_CODEX_LOG = logPath;
     process.env.CODEX_HEALTH_PROBE_QUIET_MS = '60000';

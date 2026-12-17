@@ -28,6 +28,7 @@ import {
   sqliteTimestamp,
   sqliteWriteMessageOut,
 } from './operations.js';
+import { sqliteEndTaskEvents } from './task-events.js';
 import type { MessageInRow } from '../../db/messages-in.js';
 import type { MessageOutRow } from '../../db/messages-out.js';
 import {
@@ -148,6 +149,10 @@ export class SqliteAgentMailbox implements AgentMailbox {
 
   async writeMessageOut(message: Parameters<MailboxOperations['writeMessageOut']>[0]): Promise<number> {
     return sqliteWriteMessageOut(message);
+  }
+
+  endTaskEvents(outcomes: Parameters<MailboxOperations['endTaskEvents']>[0], completeIds: string[]): void {
+    sqliteEndTaskEvents(outcomes, completeIds);
   }
 
   getMessageIdBySeq(sequence: number): string | null {

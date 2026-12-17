@@ -1,27 +1,31 @@
 import fs from 'fs';
 import path from 'path';
 
-/** Fails closed on any existing symlink or non-directory component below `parent`; missing descendants are fine. */
-function isNonSymlinkDirectoryChain(parent: string, ...components: string[]): boolean {
-  let parentStat: fs.Stats;
-  try {
-    parentStat = fs.lstatSync(parent);
-  } catch {
-    return false;
-  }
-  if (parentStat.isSymbolicLink() || !parentStat.isDirectory()) return false;
-
+/** The first entry of `parent`/`components` that is missing (the parent only), a symlink or not a directory. */
+export function unsafeChainEntry(parent: string, ...components: string[]): string | null {
   let current = parent;
-  for (const component of components) {
+  for (const component of ['', ...components]) {
     current = path.join(current, component);
+    let stat: fs.Stats;
     try {
-      const stat = fs.lstatSync(current);
-      if (stat.isSymbolicLink() || !stat.isDirectory()) return false;
+      stat = fs.lstatSync(current);
     } catch {
-      return true;
+      return component === '' ? `${current} is unreadable or missing` : null;
     }
+    if (stat.isSymbolicLink()) return `${current} is a symlink to ${fs.readlinkSync(current)}`;
+    if (!stat.isDirectory()) return `${current} is not a directory`;
   }
-  return true;
+  return null;
+}
+
+function isNonSymlinkDirectoryChain(parent: string, ...components: string[]): boolean {
+  return unsafeChainEntry(parent, ...components) === null;
+}
+
+/** Throws, naming the entry and a link's target, unless every existing entry of the chain is a real directory. */
+export function assertNoLinkInDirectoryChain(parent: string, ...components: string[]): void {
+  const unsafe = unsafeChainEntry(parent, ...components);
+  if (unsafe !== null) throw new Error(`Unsafe directory chain: ${unsafe}`);
 }
 
 function assertSinglePathEntry(entry: string): void {

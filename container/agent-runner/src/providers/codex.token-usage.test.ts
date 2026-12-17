@@ -5,6 +5,7 @@ import path from 'path';
 
 import { closeSessionDb, initTestSessionDb } from '../modules/mailbox/testing.js';
 import { MEMORY_SESSION_HOOK } from '../memory/session-hook.js';
+import { writeCodexRegistrationVerdict } from '../codex-home-sentinel.js';
 import { CodexProvider } from './codex.js';
 import { formatStatusSubtext, resetTurnStatus, setTurnSettings } from '../turn-status.js';
 
@@ -181,6 +182,7 @@ async function runTurnUsage(steps: UsageStep[]): Promise<unknown> {
   process.env.PATH = `${binDir}:${process.env.PATH ?? ''}`;
   process.env.FAKE_CODEX_SYSTEM_HOOKS = SYSTEM_HOOKS;
   process.env.CODEX_HOME = codexHome;
+  writeCodexRegistrationVerdict(codexHome, { ok: true });
   process.env.CODEX_HEALTH_STILL_WORKING_NOTICE_MS = '10000';
 
   const provider = new CodexProvider({ providerConfig: {} }, { systemHooksPath: SYSTEM_HOOKS });

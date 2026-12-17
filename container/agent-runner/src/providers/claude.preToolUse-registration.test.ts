@@ -121,7 +121,7 @@ describe('the in-process email send gate fails closed', () => {
 
   it('sits in its own Bash entry that blocks on a callback failure, which an unreadable ack causes', async () => {
     const gated = hookTable('PreToolUse').filter((e) => (e as GateEntry).onFailure === 'block') as GateEntry[];
-    expect(gated.map((e) => [e.matcher, e.timeout, e.hooks.length])).toEqual([['Bash', 4 * 60 * 60 + 60, 1]]);
+    expect(gated.map((e) => [e.matcher, e.timeout, e.hooks.length])).toEqual([['Bash', 60 * 60 + 60, 1]]);
 
     const messagesOut = await import('../db/messages-out.js');
     const sessionRouting = await import('../db/session-routing.js');
@@ -131,7 +131,7 @@ describe('the in-process email send gate fails closed', () => {
     const spies = [
       spyOn(messagesOut, 'writeMessageOut').mockImplementation(() => 1),
       spyOn(sessionRouting, 'getSessionRouting').mockImplementation(() => null as never),
-      spyOn(deliveryAcks, 'awaitDeliveryAck').mockRejectedValue(new Error('SQLITE_IOERR: disk I/O error')),
+      spyOn(deliveryAcks, 'awaitGateAnswer').mockRejectedValue(new Error('SQLITE_IOERR: disk I/O error')),
     ];
     try {
       const input = {
@@ -150,7 +150,7 @@ describe('the in-process email send gate fails closed', () => {
 });
 
 describe('the in-process email send gate the provider registers', () => {
-  it('files and waits the four-hour window', async () => {
+  it('files and waits the hour-long window', async () => {
     const EMAIL_STUB_CORE = new URL('./__test-fixtures__/email-gate-core-stub.ts', import.meta.url).pathname;
     const gated = hookTable('PreToolUse').filter((e) => (e as { onFailure?: string }).onFailure === 'block');
     expect(gated).toHaveLength(1);
@@ -168,8 +168,8 @@ describe('the in-process email send gate the provider registers', () => {
         return 1;
       }),
       spyOn(sessionRouting, 'getSessionRouting').mockImplementation(() => null as never),
-      spyOn(deliveryAcks, 'awaitDeliveryAck').mockImplementation(async (_id: string, timeoutMs: number) => {
-        waited.push(timeoutMs);
+      spyOn(deliveryAcks, 'awaitGateAnswer').mockImplementation(async (_id: string, deadlineAtMs: number) => {
+        waited.push(deadlineAtMs);
         return null;
       }),
     ];
@@ -179,8 +179,11 @@ describe('the in-process email send gate the provider registers', () => {
         tool_name: 'Bash',
         tool_input: { command: 'gws gmail +send STUB_EMAIL_GATE --to person8@fixture1.example.com' },
       };
+      const before = Date.now();
       await gated[0].hooks[0](input as never, undefined, { signal: new AbortController().signal });
-      expect([filed.map((r) => r.waitMs), waited]).toEqual([[4 * 60 * 60 * 1000], [4 * 60 * 60 * 1000]]);
+      expect([filed.map((r) => r.waitMs), waited]).toEqual([[60 * 60 * 1000], [filed[0].deadlineAt]]);
+      expect((filed[0].deadlineAt as number) - before).toBeGreaterThanOrEqual(60 * 60 * 1000);
+      expect((filed[0].deadlineAt as number) - before).toBeLessThan(60 * 60 * 1000 + 5_000);
     } finally {
       for (const s of spies) s.mockRestore();
       resetGuardCorePathsForTest();

@@ -14,23 +14,37 @@ import { initTestSessionDbAt, closeSessionDb } from '../modules/mailbox/testing.
 import { _setConfigForTest, _resetConfig } from '../config.js';
 import { runPollLoop } from '../poll-loop.js';
 import { getContinuation } from '../db/session-state.js';
+import { recordTurnUsage } from '../modules/mailbox/turn-usage.js';
 import { createProvider } from './factory.js';
 import { openCode2RunnerBindings } from '../modules/mailbox/opencode2.js';
 import './opencode2.js';
-import type { OpenCode2Options } from './opencode2.js';
+import { OPENCODE2_EDIT_CHECKS, type OpenCode2Options } from './opencode2.js';
 import { openCode2Lease } from './opencode2-lease.js';
 import { openCode2Runtime } from './opencode2-runtime.js';
-import { auxiliaryPrefix } from './opencode2-auxiliary.js';
+import { auxiliaryPrefix, balanceFields } from './opencode2-auxiliary.js';
 import { openCode2ChargeSource } from './opencode2-charge-source.js';
 import { openCode2Plugins } from './opencode2-plugins.js';
-import { openCode2HostLaunch } from './opencode2-host.js';
+import { openCode2Pool, type OpenLease } from './opencode2-pool.js';
+import { openCode2Database, openCode2HostLaunch } from './opencode2-host.js';
+import type { PromptOrigin, ProviderEvent } from './types.js';
 import { loopbackModel, pinnedClient, runIsolated } from './__test-fixtures__/opencode2/transport.js';
 import layout from './opencode2-layout.json' with { type: 'json' };
+
+// The lease refuses reconfiguration. The probe still reloads and drives auxiliary work through a second client on the same server, to show admission and accounting hold if a reload ever happens.
+async function controlled(launch: Parameters<typeof openCode2Lease>[0], OpenCode: any) {
+  let control: any;
+  const lease = await openCode2Lease(launch, (options) => {
+    control = OpenCode.make({ ...options, fetch });
+    return OpenCode.make(options);
+  });
+  return Object.assign(lease, { control });
+}
 
 const { OC2_PROBE_CLI: cli, OC2_PROBE_CLIENT: clientRoot, OC2_PROBE_BOOTSTRAP: bootstrap } = process.env;
 
 const managed = process.env.OC2_PROBE_MANAGED;
 const isolated = process.env.OC2_PROBE_ISOLATED === '1';
+const conservation = process.env.OC2_PROBE_CASE === 'conservation';
 const enabled = Boolean(cli || clientRoot || bootstrap);
 
 it.skipIf(!enabled || isolated)(
@@ -81,6 +95,20 @@ it.skipIf(!enabled || isolated)(
         [plugins, path.dirname(pluginRoot)],
       );
     }
+    const setenv: Record<string, string> = {};
+    if (conservation) {
+      if (!state || !env.OC2_PROBE_MANAGED) throw new Error('The conservation case needs the managed state mount');
+      allowWritesTo(state);
+      allowSubprocess(['gcc']);
+      const library = path.join(state, 'clock.so');
+      const shim = path.join(import.meta.dir, '__test-fixtures__/opencode2/clock.c');
+      execFileSync('gcc', ['-shared', '-fPIC', '-o', library, shim]);
+      fs.writeFileSync(path.join(state, 'clock-offset'), new Uint8Array(8));
+      readonly.push([library, '/tools/clock.so']);
+      env.OC2_PROBE_CASE = 'conservation';
+      setenv.LD_PRELOAD = '/tools/clock.so';
+      setenv.CLOCK_SHIM_FILE = path.join(layout.state, 'clock-offset');
+    }
     if (image && state) {
       if (!/^sha256:[0-9a-f]{64}$/.test(image)) throw new Error('Expected a local candidate image ID');
       allowSubprocess(['docker']);
@@ -105,7 +133,7 @@ it.skipIf(!enabled || isolated)(
           ...readonly.flatMap(([source, target]) => ['--mount', `type=bind,src=${source},dst=${target},readonly`]),
           '--mount',
           `type=bind,src=${state},dst=${layout.state}`,
-          ...Object.entries(env).flatMap(([key, value]) => ['-e', key + '=' + value]),
+          ...Object.entries({ ...env, ...setenv }).flatMap(([key, value]) => ['-e', key + '=' + value]),
           '--workdir',
           app,
           '--entrypoint',
@@ -117,7 +145,7 @@ it.skipIf(!enabled || isolated)(
       );
       return;
     }
-    runIsolated(app, env, readonly, args, managed ? state : undefined);
+    runIsolated(app, env, readonly, args, managed ? state : undefined, 135000, setenv);
   },
   140000,
 );
@@ -182,7 +210,7 @@ it.skipIf(!isolated || Boolean(managed))(
     };
     const OpenCode = await pinnedClient(cli, clientRoot, cwd, env);
     const start = () =>
-      openCode2Lease({ executable: cli, cwd, env, plugins: plan, signal: AbortSignal.timeout(40000) }, OpenCode.make);
+      controlled({ executable: cli, cwd, env, plugins: plan, signal: AbortSignal.timeout(40000) }, OpenCode);
     const model = { providerID: 'subq', id: 'gpt-fixture', variant: 'medium' };
     let sessionID: string;
     let childID: string;
@@ -221,16 +249,16 @@ it.skipIf(!isolated || Boolean(managed))(
       );
       expect(ledger.prepare('SELECT * FROM opencode2_usage_journal').all()).toEqual([]);
       ledger.exec('DROP TRIGGER refuse_charge');
-      await first.client.session.update({ sessionID, title: '' });
+      await first.control.session.update({ sessionID, title: '' });
       expect(fixture.params).toHaveLength(2);
       expect(source.recover(sessionID)).toMatchObject([
         { kind: 'step', model: 'subq/gpt-fixture', usage: { input: 100 } },
         { kind: 'unattributed', model: null, usage: { input: 110 } },
       ]);
-      await first.client.session.generate({ sessionID, prompt: 'generate a note' });
+      await first.control.session.generate({ sessionID, prompt: 'generate a note' });
       expect(fixture.params).toHaveLength(3);
       source.recover(sessionID);
-      await first.client.session.compact({ sessionID });
+      await first.control.session.compact({ sessionID });
       try {
         await Promise.race([
           fixture.retrySummary.promise,
@@ -249,7 +277,7 @@ it.skipIf(!isolated || Boolean(managed))(
       const child = await first.client.session.create({ parentID: sessionID, model, title: 'Leaf' });
       childID = child.id;
       source.baseline(childID);
-      await first.client.session.generate({ sessionID: childID, prompt: 'child note' });
+      await first.control.session.generate({ sessionID: childID, prompt: 'child note' });
       expect(fixture.params).toHaveLength(6);
       source.recover(childID);
       ledger.exec(refuse);
@@ -378,7 +406,7 @@ it.skipIf(!isolated || Boolean(managed))(
       expect(total.tokens).toEqual({ input: 770, output: 60, reasoning: 12, cache: { read: 18, write: 12 } });
       expect(String(total.cost)).toBe('0.001882');
       expect(source.recover(sessionID)).toEqual(snapshot);
-      await second.client.session.generate({ sessionID, prompt: 'late note' });
+      await second.control.session.generate({ sessionID, prompt: 'late note' });
       const next = source.recover(sessionID);
       expect(next).toHaveLength(7);
       expect(next.slice(0, 6)).toEqual(snapshot);
@@ -386,7 +414,7 @@ it.skipIf(!isolated || Boolean(managed))(
       expect(next[6].usage?.costUsd).toBe('0.000437');
       const overlapping = await second.client.session.create({ model, title: 'Flowers', location: { directory: cwd } });
       source.enroll(overlapping.id);
-      const generate = (prompt: string) => second.client.session.generate({ sessionID: overlapping.id, prompt });
+      const generate = (prompt: string) => second.control.session.generate({ sessionID: overlapping.id, prompt });
       const slow = generate('delayed magnolia');
       let fast;
       let firstRequest: string;
@@ -605,7 +633,7 @@ for (const nested of [false, true]) {
           }),
         };
         const OpenCode = await pinnedClient(cli, clientRoot, cwd, env);
-        const lease = await openCode2Lease(
+        const lease = await controlled(
           {
             executable: cli,
             cwd,
@@ -614,7 +642,7 @@ for (const nested of [false, true]) {
             shutdownMs: 500,
             env: { ...env, OPENCODE_SERVER_PASSWORD: 'legacy-' + randomUUID() },
           },
-          OpenCode.make,
+          OpenCode,
         );
         const client = lease.client;
         try {
@@ -668,7 +696,7 @@ for (const nested of [false, true]) {
           for (const pair of params) expect(pair).toEqual([nested, 'gpt-wire', undefined, 'high']);
           expect(fs.existsSync(path.join(cwd, 'package-lock.json'))).toBe(false);
           for (const system of systems) expect(system.split(marker)).toHaveLength(2);
-          await client.location.reload();
+          await lease.control.location.reload();
           const before = systems.length;
           const second = await runtime.submit({
             sessionID: first.sessionID,
@@ -685,7 +713,7 @@ for (const nested of [false, true]) {
           if (!nested) {
             expect(results[5]).toBe('upper.invalid:lower.invalid::');
             expect(results[6]).toContain('second:override.invalid:override.invalid:false:false');
-            const form = await client.session.form.create({
+            const form = await lease.control.session.form.create({
               sessionID: first.sessionID,
               title: 'Test input',
               metadata: { kind: 'question' },
@@ -823,12 +851,12 @@ for (const nested of [false, true]) {
               [duplicate, ...plan.plugins],
             ]) {
               fs.writeFileSync(project, JSON.stringify({ ...config, plugins }));
-              await client.location.reload();
+              await lease.control.location.reload();
               await expect(plan.verify(client, cwd)).rejects.toThrow(/requires active|unexpected or duplicate/);
             }
             const fixturePlan = await feedbackFixture(root, bootstrap);
             fs.writeFileSync(project, JSON.stringify({ ...config, plugins: fixturePlan.plugins }));
-            await client.location.reload();
+            await lease.control.location.reload();
             await fixturePlan.verify(client, cwd);
             const denial = 'SQL access control error: insufficient privileges to operate on table';
             calls.push(['shell', { command: `echo '${denial}'` }], ['read', { path: denial }]);
@@ -842,7 +870,7 @@ for (const nested of [false, true]) {
               expect(result).toContain('TEST_ROLE');
             }
             fs.writeFileSync(project, JSON.stringify(config));
-            await client.location.reload();
+            await lease.control.location.reload();
             await plan.verify(client, cwd);
 
             const markerFile = path.join(cwd, 'active.txt');
@@ -904,7 +932,7 @@ for (const nested of [false, true]) {
   );
 }
 
-it.skipIf(!isolated || !managed)(
+it.skipIf(!isolated || !managed || conservation)(
   'host policy pins allowed definitions and blocks unadmitted code before and after reload',
   async () => {
     if (!cli || !clientRoot) throw new Error('Missing pinned fixture');
@@ -1037,8 +1065,8 @@ it.skipIf(!isolated || !managed)(
           later: [],
         });
       }
-      let lease: Awaited<ReturnType<typeof openCode2Lease<any>>> | undefined;
-      async function verifyReady(lease: Awaited<ReturnType<typeof openCode2Lease<any>>>, reload: boolean) {
+      let lease: Awaited<ReturnType<typeof controlled>> | undefined;
+      async function verifyReady(lease: Awaited<ReturnType<typeof controlled>>, reload: boolean) {
         await plugins.verify(lease.client, cwd);
         const entries = await lease.client.config.get({ location: { directory: cwd } });
         expect(entries.some((entry: { path?: string }) => entry.path === nestedConfig)).toBe(false);
@@ -1078,7 +1106,7 @@ it.skipIf(!isolated || !managed)(
             if (lease) expect(lease.signal.aborted).toBe(true);
             const handoff = launch.env.NANOCLAW_OPENCODE2_SYSTEM_INSTRUCTIONS_FILE!;
             expect(fs.readFileSync(handoff, 'utf8')).toContain('Use the orchid fixture');
-            lease = await openCode2Lease(
+            lease = await controlled(
               {
                 executable: cli,
                 cwd,
@@ -1086,7 +1114,7 @@ it.skipIf(!isolated || !managed)(
                 env: { ...launch.env, ...env, NANOCLAW_OPENCODE2_SYSTEM_INSTRUCTIONS_FILE: handoff },
                 signal,
               },
-              OpenCode.make,
+              OpenCode,
             );
             await verifyReady(lease, false);
             const original = lease.client.session;
@@ -1133,7 +1161,7 @@ it.skipIf(!isolated || !managed)(
         for (const reload of [false, true]) {
           if (reload) {
             lower('later');
-            await lease!.client.location.reload();
+            await lease!.control.location.reload();
             await verifyReady(lease!, true);
           }
           fixture.results.length = 0;
@@ -1167,6 +1195,7 @@ it.skipIf(!isolated || !managed)(
             { text: 'finished', answeredPrompts: [pushed], turnId: owners.get(pushed as string) },
           ]);
           expect(fixture.systems.at(-1)).toContain('Use the orchid fixture');
+          expect(fixture.systems.at(-1)).toContain(JSON.stringify(OPENCODE2_EDIT_CHECKS).slice(1, -1));
           expect(fixture.systems.at(-1)).toContain('## Workgroup Memory');
           if (!lease) throw new Error('provider never opened a lease');
           const history = await lease.client.message.list({ sessionID: continuation, type: 'user' });
@@ -1234,6 +1263,8 @@ it.skipIf(!isolated || !managed)(
         }
         if (!inject) {
           const old = lease;
+          // A server ends only when reaped; the next turn then starts one with its current instructions.
+          await old!.close();
           const query = provider.query({
             cwd,
             continuation,
@@ -1258,7 +1289,7 @@ it.skipIf(!isolated || !managed)(
           const activeLease = lease;
           const enrolled = observer.prepare<{ count: number }, []>('SELECT count(*) AS count FROM opencode2_usage_checkpoint').get()!;
           const sessionBefore = await lease!.client.session.get({ sessionID: continuation });
-          await lease!.client.session.generate({ sessionID: continuation, prompt: 'late note' });
+          await lease!.control.session.generate({ sessionID: continuation, prompt: 'late note' });
           const sessionAfter = await lease!.client.session.get({ sessionID: continuation });
           const extra = sessionAfter.tokens.input - sessionBefore.tokens.input;
           expect(extra).toBeGreaterThan(0);
@@ -1306,6 +1337,8 @@ it.skipIf(!isolated || !managed)(
             JSON.stringify({ sender: 'Fixture', text: 'check the orchid mailbox' }),
           );
           const priorPrompts = beforePrompt.size;
+          // The poll loop's instructions reach a server started after the current one is reaped.
+          await lease!.close();
           await runPollLoop({
             provider,
             providerName: 'opencode2',
@@ -1374,4 +1407,540 @@ it.skipIf(!isolated || !managed)(
     }
   },
   70000,
+);
+
+it.skipIf(!isolated || Boolean(managed))(
+  'keeps a server with stale instructions serving while a child waits on a permission and then its shell',
+  async () => {
+    if (!cli || !clientRoot || !bootstrap) throw new Error('Missing pinned fixture');
+    allowSubprocess([cli, 'python3']);
+    allowNetwork();
+    const root = fs.mkdtempSync('/tmp/stale-lease-');
+    allowWritesTo(root);
+    const cwd = path.join(root, 'project');
+    fs.mkdirSync(cwd);
+    const plan = openCode2Plugins(bootstrap, false);
+    const calls: [string, object][] = [];
+    await using fixture = loopbackModel(calls);
+    const env = {
+      HOME: root,
+      PATH: process.env.PATH,
+      OPENCODE_TEST_HOME: root,
+      OPENCODE_DB: path.join(root, 'opencode.db'),
+      OPENCODE_CONFIG_CONTENT: JSON.stringify({ ...fixture.config, plugins: plan.plugins }),
+      OPENCODE_DISABLE_MODELS_FETCH: '1',
+      OPENCODE_DISABLE_AUTOUPDATE: '1',
+      OPENCODE_DISABLE_FFF: '1',
+      GIT_CONFIG_NOSYSTEM: '1',
+      GIT_CONFIG_GLOBAL: '/dev/null',
+      FIXTURE_KEY: 'placeholder',
+      NO_PROXY: '127.0.0.1',
+      no_proxy: '127.0.0.1',
+      NANOCLAW_OPENCODE2_MCP_TOOLS: '{}',
+    };
+    const OpenCode = await pinnedClient(cli, clientRoot, cwd, env);
+    const leases: Awaited<ReturnType<typeof controlled>>[] = [];
+    const lifetime = new AbortController();
+    const pool = openCode2Pool(
+      { plugins: plan, env } as unknown as Parameters<typeof openCode2Pool>[0],
+      async (launch, directory, signal) => {
+        const lease = await controlled({ executable: cli, cwd: directory, env: launch.env, plugins: plan, signal }, OpenCode);
+        leases.push(lease);
+        return lease as never;
+      },
+      lifetime.signal,
+    );
+    const model = { providerID: 'subq', id: 'gpt-fixture', variant: 'medium' };
+    let sessionID: string | undefined;
+    const turn = (text: string, instructions: string) =>
+      pool.run(cwd, instructions, lifetime.signal, async (lease, discard, stale) => {
+        const result = await openCode2Runtime(lease, { discard }).submit({
+          model,
+          text,
+          sessionID,
+          reservePrompt: async () => 'msg_' + randomUUID(),
+        });
+        sessionID = result.sessionID;
+        return { stale, lease };
+      });
+    const location = { location: { directory: cwd } };
+    const waitFor = async (what: string, ready: () => Promise<boolean> | boolean) => {
+      const deadline = Date.now() + 20000;
+      while (!(await ready())) {
+        if (Date.now() > deadline) throw new Error('Timed out waiting for ' + what);
+        await Bun.sleep(100);
+      }
+    };
+    try {
+      calls.push(['subagent', { agent: 'general', description: 'Delegate a build', prompt: 'prompt saffron' }]);
+      expect((await turn('Delegate a build', 'Use the saffron fixture.')).stale).toBe(false);
+      const [old] = leases;
+      // The child asks for its shell after the delegating turn has ended, so nothing answers until the next turn.
+      fixture.releaseSaffron.resolve();
+      await waitFor('the pending shell permission', async () =>
+        (await old.control.permission.request.list(location)).data.length === 1);
+      const checked = await turn('Check on the build', 'Use the saffron fixture after the build.');
+      expect(checked).toMatchObject({ stale: true, lease: old });
+      expect((await old.control.permission.request.list(location)).data).toEqual([]);
+      await waitFor('the background shell result', () => fixture.history.some((h) => h.includes('saffron-done')));
+      await waitFor('the saffron answer', () => fixture.history.some((h) => h.includes('answer saffron')));
+      // Changed instructions never replace a live server; the old one keeps serving.
+      const after = await turn('After the build', 'Use the saffron fixture after the build.');
+      expect(after).toMatchObject({ stale: true, lease: old });
+      expect(old.signal.aborted).toBe(false);
+      expect(leases).toHaveLength(1);
+    } finally {
+      lifetime.abort();
+      for (const lease of leases) await lease.close().catch(() => {});
+    }
+  },
+  70000,
+);
+
+it.skipIf(!isolated || !managed || !conservation)(
+  'conserves fixture charges in the outbound mailbox across late work, a runner restart and a UTC day',
+  async () => {
+    if (!cli || !clientRoot) throw new Error('Missing pinned fixture');
+    allowSubprocess([cli, 'python3']);
+    allowNetwork();
+    expect(Object.keys(os.networkInterfaces())).toEqual(['lo']);
+    allowWritesTo(layout.state);
+    const root = fs.mkdtempSync('/tmp/conservation-');
+    allowWritesTo(root);
+    const cwd = path.join(root, 'project');
+    fs.mkdirSync(cwd);
+    const source = { ...process.env, HOME: root, NANOCLAW_OPENCODE2_SYSTEM_INSTRUCTIONS_FILE: '' };
+    const { env, plugins } = openCode2HostLaunch(source);
+    const OpenCode = await pinnedClient(cli, clientRoot, cwd, env);
+    const calls: [string, object][] = [];
+    await using fixture = loopbackModel(calls, false, true);
+    const models = fixture.config.providers.subq.models;
+    Object.assign(models, { 'gpt-child': { ...models['gpt-fixture'], name: 'Child', modelID: 'child-wire' } });
+    env.OPENCODE_CONFIG_CONTENT = JSON.stringify(fixture.config);
+    env.FIXTURE_KEY = 'placeholder';
+    const { outbound } = initTestSessionDbAt(path.join(layout.state, 'conservation-outbound.db'));
+    applyOutboundPragmas(outbound);
+    _setConfigForTest({ provider: 'opencode2', model: 'subq/gpt-fixture', effort: 'medium' });
+    using _cleanup = {
+      [Symbol.dispose]() {
+        closeSessionDb();
+        _resetConfig();
+      },
+    };
+    let lease: Awaited<ReturnType<typeof openCode2Lease<any>>> | undefined;
+    let control: any;
+    const open: OpenLease = async (launch, directory, signal) => {
+      expect(directory).toBe(cwd);
+      lease = await openCode2Lease(
+        {
+          executable: cli,
+          cwd,
+          plugins,
+          env: {
+            ...launch.env,
+            ...env,
+            NANOCLAW_OPENCODE2_SYSTEM_INSTRUCTIONS_FILE: launch.env.NANOCLAW_OPENCODE2_SYSTEM_INSTRUCTIONS_FILE,
+          },
+          signal,
+        },
+        // The lease client may refuse writes a turn never makes, so a second client on the same server sends them.
+        (options) => {
+          control = OpenCode.make({ ...options, fetch });
+          return OpenCode.make(options);
+        },
+      );
+      return lease;
+    };
+    function runner() {
+      const lifetime = new AbortController();
+      const options: OpenCode2Options = {
+        env: source,
+        model: 'subq/gpt-fixture',
+        effort: 'medium',
+        openCode2: openCode2RunnerBindings(open, lifetime.signal),
+      };
+      const provider = createProvider('opencode2', options);
+      provider.registerMemorySessionHook(MEMORY_SESSION_HOOK);
+      return { provider, lifetime };
+    }
+    async function settle<T>(promise: Promise<T>, failure: string) {
+      return Promise.race([promise, Bun.sleep(8000).then(() => Promise.reject(new Error(failure)))]);
+    }
+    const phases: { from: number; label: string }[] = [];
+    const label = (name: string) => phases.push({ from: fixture.params.length, label: name });
+    const results: Extract<ProviderEvent, { type: 'result' }>[] = [];
+    let session: string | undefined;
+    // Mirrors the poll loop's result write, including a replay of the same turn.
+    const book = (event: (typeof results)[number]) =>
+      recordTurnUsage(
+        'opencode2',
+        event.usage,
+        {
+          turnId: event.turnId ?? null,
+          steps: event.steps ?? null,
+          durationMs: null,
+          trigger: null,
+          rateLimitType: null,
+          rateLimitUtilization: null,
+          rateLimitResetsAt: null,
+        },
+        session,
+      );
+    async function turn(
+      current: ReturnType<typeof runner>,
+      name: string,
+      prompt: string,
+      follow?: [string, string, PromptOrigin?],
+      origin: PromptOrigin = {},
+    ) {
+      label(name);
+      const query = current.provider.query({
+        ...origin,
+        cwd,
+        continuation: session,
+        prompt,
+        systemContext: { instructions: 'Use the orchid fixture' },
+      });
+      if (!follow) query.end();
+      for await (const event of query.events) {
+        if (event.type === 'init') session ??= event.continuation;
+        if (event.type !== 'result') continue;
+        results.push(event);
+        book(event);
+        if (follow) {
+          label(follow[0]);
+          query.push(follow[1], undefined, follow[2]);
+          query.end();
+          follow = undefined;
+        }
+      }
+    }
+    const cut = () =>
+      outbound.prepare<{ id: number }, []>('SELECT coalesce(max(id),0) AS id FROM turn_usage').get()!.id;
+    const ledger = () => ({
+      usage: outbound.prepare('SELECT * FROM turn_usage ORDER BY id').all(),
+      journal: outbound.prepare('SELECT * FROM opencode2_usage_journal ORDER BY seq').all(),
+      checkpoints: outbound.prepare('SELECT * FROM opencode2_usage_checkpoint ORDER BY session_id').all(),
+    });
+    type Totals = {
+      input: number;
+      output: number;
+      reasoning: number;
+      cacheRead: number;
+      cacheWrite: number;
+      cost: number;
+    };
+    const components = ['input', 'output', 'reasoning', 'cacheRead', 'cacheWrite'] as const;
+    function providerTotals() {
+      using db = new Database(openCode2Database, { readonly: true });
+      const rows = db.prepare(`SELECT id, ${balanceFields} FROM session_v2 ORDER BY id`).all() as (Omit<
+        Totals,
+        'cost'
+      > & {
+        id: string;
+        costUsd: number;
+      })[];
+      return new Map(
+        rows.map(({ id, costUsd, input, output, reasoning, cacheRead, cacheWrite }) => [
+          id,
+          { input, output, reasoning, cacheRead, cacheWrite, cost: costUsd },
+        ]),
+      );
+    }
+    function bookedTotals() {
+      const sums = new Map<string, Totals>();
+      const rows = outbound
+        .prepare<
+          { session: string; receipt: string },
+          []
+        >('SELECT session_id AS session, receipt FROM opencode2_usage_journal')
+        .all();
+      for (const { session: id, receipt } of rows) {
+        const { usage } = JSON.parse(receipt) as { usage: (Omit<Totals, 'cost'> & { costUsd: string }) | null };
+        const sum = sums.get(id) ?? { input: 0, output: 0, reasoning: 0, cacheRead: 0, cacheWrite: 0, cost: 0 };
+        if (usage) {
+          for (const key of components) sum[key] += usage[key];
+          sum.cost += Number(usage.costUsd);
+        }
+        sums.set(id, sum);
+      }
+      return sums;
+    }
+    const round = (totals: Totals) => ({ ...totals, cost: Number(totals.cost.toFixed(12)) });
+    function reconciled() {
+      const booked = bookedTotals();
+      return [...providerTotals()].every(([id, total]) => {
+        const sum = booked.get(id) ?? { input: 0, output: 0, reasoning: 0, cacheRead: 0, cacheWrite: 0, cost: 0 };
+        return JSON.stringify(round(sum)) === JSON.stringify(round(total));
+      });
+    }
+    async function drained() {
+      for (let i = 0; i < 300; i++) {
+        if (reconciled()) return;
+        await Bun.sleep(50);
+      }
+      throw new Error('Usage never reconciled: ' + JSON.stringify([[...providerTotals()], [...bookedTotals()]]));
+    }
+    let child = '';
+    async function woken(count: number) {
+      for (let i = 0; i < 300; i++) {
+        const { data } = await control.message.list({ sessionID: session, limit: 100 });
+        if (data.filter((m: { metadata?: { childID?: string } }) => m.metadata?.childID === child).length === count) {
+          await control.experimental.session.wait({ sessionID: session });
+          return;
+        }
+        await Bun.sleep(50);
+      }
+      throw new Error('Missing child completion wake');
+    }
+    function jump(seconds: number) {
+      const offset = Buffer.alloc(8);
+      offset.writeBigInt64LE(BigInt(seconds));
+      const fd = fs.openSync(process.env.CLOCK_SHIM_FILE!, 'r+');
+      try {
+        fs.writeSync(fd, offset, 0, 8, 0);
+      } finally {
+        fs.closeSync(fd);
+      }
+    }
+    let current = runner();
+    try {
+      const day = new Date().toISOString().slice(0, 10);
+      await turn(current, 'T1', 'copper marigold', ['T2', 'second bloom']);
+      await settle(fixture.titleStarted.promise, 'Title did not start');
+      await drained();
+      const cuts = [cut()];
+      calls.unshift([
+        'subagent',
+        { agent: 'general', description: 'First inspection', prompt: 'prompt amber', model: 'subq/gpt-child#low' },
+      ]);
+      await turn(current, 'T3', 'First inspection');
+      await settle(fixture.overlapStarted.promise, 'Child did not start');
+      child = outbound
+        .prepare<{ child: string }, [string]>('SELECT child FROM opencode2_launches WHERE turn_id=?')
+        .get(results[2].turnId!)!.child;
+      calls.unshift([
+        'subagent',
+        { agent: 'general', description: 'Steer inspection', prompt: 'check the petals', sessionID: child },
+      ]);
+      await turn(current, 'T4', 'Steer inspection');
+      await drained();
+      cuts.push(cut());
+      jump(86400);
+      const next = new Date().toISOString().slice(0, 10);
+      expect(next > day).toBe(true);
+      label('wake3');
+      fixture.releaseAnswer.resolve();
+      await woken(1);
+      await drained();
+      outbound.exec(`CREATE TRIGGER refuse_receipt BEFORE INSERT ON opencode2_usage_journal
+        BEGIN SELECT RAISE(ABORT, 'fixture accounting offline'); END`);
+      fixture.releaseTitle.resolve();
+      for (let i = 0; i < 100 && (await control.session.get({ sessionID: session })).title !== 'Marigold'; i++)
+        await Bun.sleep(30);
+      expect((await control.session.get({ sessionID: session })).title).toBe('Marigold');
+      const unbooked = ledger();
+      expect(() => openCode2ChargeSource(openCode2Database, outbound).advance(session!)).toThrow(
+        'fixture accounting offline',
+      );
+      expect(ledger()).toEqual(unbooked);
+      current.lifetime.abort();
+      await lease!.close();
+      outbound.exec('DROP TRIGGER refuse_receipt');
+      current = runner();
+      await drained();
+      cuts.push(cut());
+      const title = outbound
+        .prepare(
+          `SELECT t.usage_key, t.turn_id, t.model, t.supplemental, t.turn_credit, substr(t.ts,1,10) AS day
+          FROM opencode2_usage_journal j JOIN turn_usage t ON t.usage_key='charge:' || j.charge_id
+          WHERE json_extract(j.receipt,'$.operation')='title'`,
+        )
+        .all() as { usage_key: string }[];
+      expect(title).toEqual([
+        {
+          usage_key: expect.stringMatching(/^charge:auxiliary:/),
+          turn_id: results[0].turnId,
+          model: 'subq/gpt-fixture',
+          supplemental: 1,
+          turn_credit: 0,
+          day: next,
+        },
+      ]);
+      calls.unshift([
+        'subagent',
+        { agent: 'general', description: 'New inspection', prompt: 'check the leaves', sessionID: child },
+      ]);
+      await turn(current, 'T5', 'New inspection');
+      label('wake5');
+      await woken(2);
+      label('late');
+      await control.session.generate({ sessionID: session, prompt: 'late note' });
+      await control.session.compact({ sessionID: session });
+      await settle(fixture.retrySummary.promise, 'Missing compaction retry');
+      fixture.releaseSummary.resolve();
+      await control.experimental.session.wait({ sessionID: session });
+      await drained();
+      // The runner stops after booking pushed durable work, so the work resumes as an opening query.
+      const work = { workContinuationId: 'orchid-work' };
+      await turn(current, 'T6', 'tend the orchid', ['T7', 'continue the orchid work', work]);
+      current.lifetime.abort();
+      await lease!.close();
+      current = runner();
+      await turn(current, 'T7', 'continue the orchid work', undefined, work);
+      expect(results.map((r) => r.turnId).slice(5)).toEqual([results[5].turnId, results[6].turnId, results[6].turnId]);
+      await drained();
+      const interrupted = turn(current, 'T8', 'delayed magnolia');
+      await settle(fixture.generationStarted.promise, 'Missing in-flight request');
+      current.lifetime.abort();
+      await lease!.close();
+      await interrupted;
+      fixture.releaseGeneration.resolve();
+      current = runner();
+      await turn(current, 'interrupted', 'after the interruption');
+      await drained();
+      current.lifetime.abort();
+      await lease!.close();
+      const settled = ledger();
+      book(results[0]);
+      expect(openCode2ChargeSource(openCode2Database, outbound).advance(session!)).toEqual([]);
+      expect(ledger()).toEqual(settled);
+      cuts.push(cut());
+
+      expect(results).toHaveLength(9);
+      const initiating = [...new Set(results.map((r) => r.turnId!))];
+      expect(initiating).toHaveLength(8);
+      // Late generation and compaction have no prompt binding. One execution answers both the interrupted prompt
+      // and the next one, so its steps keep their model but have no owner.
+      const owners: Record<string, string | null> = { late: null, interrupted: null };
+      for (const [index, name] of ['T1', 'T2', 'T3', 'T4', 'T5', 'T6', 'T7'].entries())
+        owners[name] = initiating[index];
+      owners.wake3 = owners.T3;
+      owners.wake5 = owners.T5;
+      const reserved = outbound.prepare<{ turn_id: string }, []>('SELECT turn_id FROM opencode2_turns').all();
+      const stopped = reserved.map((r) => r.turn_id).filter((turn) => !initiating.includes(turn));
+      expect(stopped).toHaveLength(1);
+      // OpenCode closes the stopped step without usage. It keeps the stopped turn's credit and bills nothing.
+      const credits = 'SELECT usage_key, turn_credit, input_tokens, cost_usd FROM turn_usage WHERE turn_id=?';
+      expect(outbound.prepare(credits).all(stopped[0])).toEqual([
+        { usage_key: expect.stringMatching(/^charge:msg_/), turn_credit: 1, input_tokens: null, cost_usd: null },
+      ]);
+      expect(outbound.prepare(credits).all(initiating[7])).toEqual([
+        { usage_key: 'result:' + initiating[7], turn_credit: 1, input_tokens: null, cost_usd: null },
+      ]);
+      const credited = [...initiating, ...stopped];
+      const wire: Record<string, string> = { 'gpt-wire': 'subq/gpt-fixture', 'child-wire': 'subq/gpt-child' };
+      const price = models['gpt-fixture'].cost!;
+      const charges = fixture.bills.map((bill) => {
+        const usage = bill.usage as {
+          cost?: number;
+          prompt_tokens: number;
+          completion_tokens: number;
+          prompt_tokens_details: { cached_tokens: number; cache_write_tokens: number };
+        };
+        const cacheRead = usage.prompt_tokens_details.cached_tokens;
+        const cacheWrite = usage.prompt_tokens_details.cache_write_tokens;
+        const input = usage.prompt_tokens - cacheRead - cacheWrite;
+        // Visible output and reasoning share the output column and the output price.
+        const output = usage.completion_tokens;
+        const phase = phases.findLast((p) => p.from <= bill.position)!.label;
+        return {
+          turn: owners[phase],
+          model: phase === 'late' ? null : wire[bill.model],
+          day: bill.at.slice(0, 10),
+          input,
+          output,
+          cacheRead,
+          cacheWrite,
+          cost:
+            usage.cost ??
+            (input * price.input +
+              output * price.output +
+              cacheRead * price.cache.read +
+              cacheWrite * price.cache.write) /
+              1e6,
+        };
+      });
+      fs.writeFileSync(
+        path.join(layout.state, 'conservation.json'),
+        JSON.stringify({
+          turns: credited,
+          days: [day, next],
+          cuts,
+          title: title[0].usage_key,
+          charges,
+        }),
+      );
+
+      const sessions = providerTotals();
+      expect([...sessions.keys()].sort()).toEqual([session, child].sort());
+      expect(reconciled()).toBe(true);
+      const sum = (rows: Omit<Totals, 'reasoning'>[]) =>
+        round({
+          reasoning: 0,
+          ...rows.reduce((a, b) => ({
+            input: a.input + b.input,
+            output: a.output + b.output,
+            cacheRead: a.cacheRead + b.cacheRead,
+            cacheWrite: a.cacheWrite + b.cacheWrite,
+            cost: a.cost + b.cost,
+          })),
+        });
+      expect(sum(charges)).toEqual(sum([...sessions.values()].map((s) => ({ ...s, output: s.output + s.reasoning }))));
+      const group = (
+        rows: {
+          turn: string | null;
+          model: string | null;
+          input: number;
+          output: number;
+          cacheRead: number;
+          cacheWrite: number;
+          cost: number;
+        }[],
+      ) => {
+        const sums = new Map<string, (typeof rows)[number]>();
+        for (const row of rows) {
+          if (!row.input && !row.output && !row.cacheRead && !row.cacheWrite && !row.cost) continue;
+          const key = JSON.stringify([row.turn, row.model]);
+          const sum = sums.get(key) ?? {
+            turn: row.turn,
+            model: row.model,
+            input: 0,
+            output: 0,
+            cacheRead: 0,
+            cacheWrite: 0,
+            cost: 0,
+          };
+          for (const field of ['input', 'output', 'cacheRead', 'cacheWrite', 'cost'] as const) sum[field] += row[field];
+          sums.set(key, sum);
+        }
+        return [...sums.entries()].sort().map(([, sum]) => ({ ...sum, cost: Number(sum.cost.toFixed(12)) }));
+      };
+      const mailbox = outbound
+        .prepare(
+          `SELECT turn_id AS turn, model, input_tokens AS input, output_tokens AS output, cache_read_tokens AS cacheRead,
+          cache_write_tokens AS cacheWrite, cost_usd AS cost FROM turn_usage WHERE usage_key LIKE 'charge:%'`,
+        )
+        .all() as Parameters<typeof group>[0];
+      expect(group(mailbox)).toEqual(group(charges));
+      expect(
+        outbound
+          .prepare(
+            'SELECT turn_id, sum(turn_credit) AS credit FROM turn_usage GROUP BY turn_id HAVING credit > 0 ORDER BY turn_id',
+          )
+          .all(),
+      ).toEqual([...credited].sort().map((turn_id) => ({ turn_id, credit: 1 })));
+      expect(
+        outbound
+          .prepare(
+            `SELECT count(*) AS n FROM opencode2_usage_journal WHERE json_extract(receipt,'$.kind')='unresolved'`,
+          )
+          .get(),
+      ).toEqual({ n: 0 });
+    } finally {
+      current.lifetime.abort();
+      await lease?.close();
+    }
+  },
+  120000,
 );

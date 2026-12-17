@@ -491,6 +491,13 @@ export function backgroundableToolsInFlight(): { id: string; tool: string; start
   return calls;
 }
 
+export function mainThreadToolsInFlight(now = Date.now()): { tool: string; ageMs: number }[] {
+  const calls: { tool: string; ageMs: number }[] = [];
+  for (const entry of toolsInFlight.values())
+    if (entry.mainThread) calls.push({ tool: entry.tool, ageMs: now - entry.startedAt });
+  return calls;
+}
+
 export function resetToolInFlightTracking(): void {
   if (toolsInFlight.size === 0) return;
   toolsInFlight.clear();
@@ -958,9 +965,12 @@ async function loadCoreEvaluator(exportName: string): Promise<CommandEvaluator |
     const { module: core, path } = await importGuardCore('destructive');
     const fn = core[exportName];
     _coreEvaluators[key] = typeof fn === 'function' ? (fn as CommandEvaluator) : null;
-    if (!_coreEvaluators[key]) console.error(`[guard] ${exportName} missing from guard core ${path}; using inline fallback`);
+    if (!_coreEvaluators[key])
+      console.error(`[guard] ${exportName} missing from guard core ${path}; using inline fallback`);
   } catch (err) {
-    console.error(`[guard] guard core unavailable (${err instanceof Error ? err.message : String(err)}); using inline fallback`);
+    console.error(
+      `[guard] guard core unavailable (${err instanceof Error ? err.message : String(err)}); using inline fallback`,
+    );
     _coreEvaluators[key] = null;
   }
   return _coreEvaluators[key]!;
@@ -1188,9 +1198,12 @@ async function loadEmailGateCore(): Promise<EmailGateCore | null> {
               typeof core.draftChangedSince === 'function' ? (core.draftChangedSince as DraftChangeCheck) : null,
           }
         : null;
-    if (!_emailGateCores[corePath]) console.error(`[guard] evaluateEmailSend missing from email-gate core ${path}; using inline fallback`);
+    if (!_emailGateCores[corePath])
+      console.error(`[guard] evaluateEmailSend missing from email-gate core ${path}; using inline fallback`);
   } catch (err) {
-    console.error(`[guard] email-gate core unavailable (${err instanceof Error ? err.message : String(err)}); using inline fallback`);
+    console.error(
+      `[guard] email-gate core unavailable (${err instanceof Error ? err.message : String(err)}); using inline fallback`,
+    );
     _emailGateCores[corePath] = null;
   }
   return _emailGateCores[corePath]!;
@@ -1343,7 +1356,7 @@ export function createEmailGateHook(opts?: {
     // Dynamic imports avoid a circular import with the DB module graph during provider init.
     const { writeMessageOut } = await import('../db/messages-out.js');
     const { getSessionRouting } = await import('../db/session-routing.js');
-    const { awaitDeliveryAck } = await import('../db/delivery-acks.js');
+    const { awaitGateAnswer } = await import('../db/delivery-acks.js');
     const binding = await import('../db/gate-binding.js');
 
     // Share ONE card with the peer guard gating this same tool call. Opt-in (see `GateClaimApi`): never armed on the
@@ -1357,6 +1370,7 @@ export function createEmailGateHook(opts?: {
         ? claimApi.gateClaimKey(toolUseId, EMAIL_GATE_ACTION)
         : null;
 
+    const deadlineAt = Date.now() + (waitMs ?? UNNAMED_GATE_WAIT_MS);
     // Everything but the id this hook would file. A shared claim adds the tool call: a peer's card stands for this
     // hook's command only when it was filed for the same call.
     const request: Record<string, unknown> = {
@@ -1373,9 +1387,10 @@ export function createEmailGateHook(opts?: {
       command: evalCommand,
       ...(claimKey ? { toolUseId } : {}),
       ...(waitMs !== undefined ? { waitMs } : {}),
+      deadlineAt,
     };
 
-    const decide = (ack: Awaited<ReturnType<typeof awaitDeliveryAck>>, receipt: string) => {
+    const decide = (ack: Awaited<ReturnType<typeof awaitGateAnswer>>, receipt: string) => {
       if (!ack) {
         return denyBash(`Email ${action} blocked: timed out waiting for approval. Do not retry — ask the user.`);
       }
@@ -1400,7 +1415,8 @@ export function createEmailGateHook(opts?: {
         if (peer && binding.peerRequestMatches(peer, claim.requestId, request)) {
           // A peer staged this card: wait on ITS decision so the human answers once.
           const receipt = binding.gateRequestReceipt(peer);
-          return decide(await awaitDeliveryAck(claim.requestId, waitMs ?? UNNAMED_GATE_WAIT_MS), receipt);
+          const peerDeadline = typeof peer.deadlineAt === 'number' ? Math.min(peer.deadlineAt, deadlineAt) : deadlineAt;
+          return decide(await awaitGateAnswer(claim.requestId, peerDeadline), receipt);
         }
       }
       // We own the claim, or nobody published in time: stage below. Two cards beats no gate.
@@ -1429,7 +1445,7 @@ export function createEmailGateHook(opts?: {
     }
     if (claimKey && claimApi) claimApi.publishGateClaim(claimKey, requestId);
 
-    return decide(await awaitDeliveryAck(requestId, waitMs ?? UNNAMED_GATE_WAIT_MS), receipt);
+    return decide(await awaitGateAnswer(requestId, deadlineAt), receipt);
   };
 }
 
@@ -2760,6 +2776,7 @@ export class ClaudeProvider implements AgentProvider {
         }
         return calls.length;
       },
+      foregroundToolsInFlight: () => mainThreadToolsInFlight(),
       end: () => stream.end(),
       events: translateEvents(),
       // The SDK installs systemPrompt at query creation and has no control request to replace it.

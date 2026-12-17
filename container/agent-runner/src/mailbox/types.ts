@@ -31,6 +31,8 @@ export interface MailboxOperations {
   findQuestionResponse(questionId: string): InboundMessage | undefined;
   findCliResponse(requestId: string): InboundMessage | undefined;
   writeMessageOut(message: OutboundMessageDraft): Promise<number>;
+  /** A stopped fire's outcomes and the completion of its rows, in one transaction. */
+  endTaskEvents(outcomes: OutboundMessageDraft[], completeIds: string[]): void;
   getMessageIdBySeq(sequence: number): string | null;
   getRoutingBySeq(sequence: number): SessionRouting | null;
   getLatestInboundRoute(channelType: string, platformId: string): { threadId: string | null; inReplyTo: string } | null;

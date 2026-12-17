@@ -121,6 +121,7 @@ import { MIN_RETRY_INTERVAL_MS, requestContainerRebuild } from './container-rebu
 import { EGRESS_NETWORK, egressNetworkArgs, ensureEgressNetwork } from './egress-lockdown.js';
 import { applyWorkgroupNetwork, assertSurvivorNetwork, assertWorkgroupNetwork } from './workgroup-egress.js';
 import {
+  assertNoLinkInDirectoryChain,
   assertRealDirectory,
   removeUntrustedPathEntry,
   replaceUntrustedDirectory,
@@ -262,12 +263,15 @@ import {
   migrateInboundDbToHostDir,
 } from './modules/mailbox/index.js';
 import {
+  assertSessionHostStatePaths,
   CLAUDE_CODE_PROJECTS_DIR,
   heartbeatPath,
   markContainerRunning,
   markContainerStopped,
   sessionContextPath,
   sessionDir,
+  sessionHostStateDirFor,
+  sessionsBaseDir,
   withExistingMailboxSession,
   writeSessionContext,
   writeSessionRouting,
@@ -301,6 +305,7 @@ import { handleStoragePressureAlert } from './storage-pressure-alert.js';
 import { MemoryAdmissionController, type MemoryAdmissionPriority } from './memory-admission.js';
 import { effectiveMcpServers, excludedFleetMcpServers } from './fleet-mcp-servers.js';
 import { emailSignaturesDirFor, stageEmailSignatures } from './modules/email-signatures/refresh.js';
+import { retireLegacySessionCreds } from './legacy-session-creds.js';
 import { folderDbEnvNames } from './folder-db-env.js';
 import { neutralReviewerReposEnvArgs } from './neutral-reviewer-repos.js';
 import { effectiveExcludePlugins, WORKGROUP_EXCLUDE_PLUGINS_ENV } from './plugin-exclusions.js';
@@ -1385,6 +1390,7 @@ async function spawnContainer(
   admittedWorkgroupId: string,
   guard?: WakeGuard,
 ): Promise<void> {
+  assertSessionHostStatePaths(sessionDir(agentGroup.id, session.id));
   const providerDecisionStartedAt = Date.now();
   const providerDecision = await resolveSpawnProvider({
     agentGroupId: agentGroup.id,
@@ -1732,6 +1738,9 @@ async function spawnContainer(
       await releaseClaimQuietly(session.id, claimIncarnation);
       throw err;
     }
+    void retireLegacySessionCreds(sessionDir(agentGroup.id, session.id), spawnImageRef).catch((err: unknown) =>
+      log.warn('Legacy session creds not retired; the next wake retries', { sessionId: session.id, err }),
+    );
     // Only now may this function yield: the `running` write is awaited after the exit handlers exist, so a
     // container dying at boot cannot emit close/error before they do.
     await markContainerRunning(
@@ -3716,11 +3725,59 @@ export function pluginExclusionsMissingOnDisk(pluginsHostDir: string, entries: r
  * inside a directory bind (different depth), so the host resolves each file and binds the real one.
  * SECURITY: the group dir is agent-writable, so a planted `x.md -> /etc/shadow` would enter the agent's prompt;
  * `isAllowedTarget` must be the overlay allowlist, and anything outside is skipped loudly.
+ * The DESTINATION lies in the session dir (`workspaceDir`, the container's /workspace), which the agent also writes:
+ * runc follows a link there, so a planted `channel-instructions/x.md -> /app/src/index.ts` would carry the bind over
+ * the runner. runc also resolves each destination through the binds already applied, and Docker applies shallower
+ * ones first, so another bind that lands on the directory replaces what was checked here.
  */
+type DestinationEntry =
+  | { kind: 'missing' | 'directory' | 'other' }
+  | { kind: 'link'; target: string }
+  | { kind: 'unverifiable'; code: string };
+
+/** Never throws: an entry the host cannot read is reported as unverifiable, so an agent cannot fail its own wake. */
+function inspectDestinationEntry(file: string): DestinationEntry {
+  try {
+    const stat = fs.lstatSync(file, { throwIfNoEntry: false });
+    if (!stat) return { kind: 'missing' };
+    if (stat.isSymbolicLink()) return { kind: 'link', target: fs.readlinkSync(file) };
+    return { kind: stat.isDirectory() ? 'directory' : 'other' };
+    // eslint-disable-next-line no-catch-all/no-catch-all -- deny: reported as unverifiable, and every caller skips the mount
+  } catch (err) {
+    return { kind: 'unverifiable', code: (err as NodeJS.ErrnoException).code ?? String(err) };
+  }
+}
+
+/** A bind at or below /workspace/channel-instructions, or one whose session-dir destination passes through a link. */
+function channelInstructionsCover(
+  otherMounts: readonly VolumeMount[],
+  workspaceDir: string,
+): { path: string; target: string } | { path: string; code: string } | undefined {
+  const root = '/workspace/channel-instructions';
+  for (const mount of otherMounts) {
+    const normalized = path.posix.normalize(mount.containerPath);
+    const destination = normalized.length > 1 ? normalized.replace(/\/+$/, '') : normalized;
+    if (destination === root || destination.startsWith(`${root}/`))
+      return { path: destination, target: mount.hostPath };
+    if (!destination.startsWith('/workspace/')) continue;
+    let host = workspaceDir;
+    for (const part of destination.slice('/workspace/'.length).split('/')) {
+      host = path.join(host, part);
+      const found = inspectDestinationEntry(host);
+      if (found.kind === 'link') return { path: host, target: found.target };
+      if (found.kind === 'unverifiable') return { path: host, code: found.code };
+      if (found.kind !== 'directory') break;
+    }
+  }
+  return undefined;
+}
+
 export function channelInstructionsMounts(
   groupDir: string,
   isAllowedTarget: (target: string) => boolean,
   agentGroupId: string,
+  workspaceDir: string,
+  otherMounts: readonly VolumeMount[],
 ): VolumeMount[] {
   const dir = path.join(groupDir, 'channel-instructions');
   let resolvedDir: string;
@@ -3738,13 +3795,13 @@ export function channelInstructionsMounts(
     return [];
   }
 
-  const mounts: VolumeMount[] = [];
   let entries: string[];
   try {
     entries = fs.readdirSync(resolvedDir);
   } catch {
     return [];
   }
+  const candidates: VolumeMount[] = [];
   for (const entry of entries.sort()) {
     if (!entry.endsWith('.md')) continue;
     const linkPath = path.join(resolvedDir, entry);
@@ -3764,11 +3821,69 @@ export function channelInstructionsMounts(
       });
       continue;
     }
-    mounts.push({
-      hostPath: realFile,
-      containerPath: `/workspace/channel-instructions/${entry}`,
-      readonly: true,
+    // Docker reads the destination normalised; only a name that stays one direct child is checked and bound.
+    const containerPath = path.posix.join('/workspace/channel-instructions', entry);
+    if (
+      path.posix.dirname(containerPath) !== '/workspace/channel-instructions' ||
+      path.posix.basename(containerPath) !== entry
+    ) {
+      log.warn('Skipping channel-instructions file: its name is not a single path entry', { agentGroupId, entry });
+      continue;
+    }
+    candidates.push({ hostPath: realFile, containerPath, readonly: true });
+  }
+  if (candidates.length === 0) return [];
+
+  const cover = channelInstructionsCover(otherMounts, workspaceDir);
+  if (cover) {
+    log.warn(
+      'code' in cover
+        ? 'Skipping channel-instructions mounts: another bind destination cannot be verified'
+        : 'Skipping channel-instructions mounts: another bind could land on their directory',
+      { agentGroupId, ...cover },
+    );
+    return [];
+  }
+  const destinationDir = path.join(workspaceDir, 'channel-instructions');
+  const destinationDirEntry = inspectDestinationEntry(destinationDir);
+  if (destinationDirEntry.kind === 'unverifiable') {
+    log.warn('Skipping channel-instructions mounts: their session destination cannot be verified', {
+      agentGroupId,
+      path: destinationDir,
+      code: destinationDirEntry.code,
     });
+    return [];
+  }
+  if (destinationDirEntry.kind === 'link' || destinationDirEntry.kind === 'other') {
+    log.warn('Skipping channel-instructions mounts: their session destination is not a real directory', {
+      agentGroupId,
+      path: destinationDir,
+      target: destinationDirEntry.kind === 'link' ? destinationDirEntry.target : null,
+    });
+    return [];
+  }
+
+  const mounts: VolumeMount[] = [];
+  for (const candidate of candidates) {
+    const destination = path.join(destinationDir, path.posix.basename(candidate.containerPath));
+    const found = inspectDestinationEntry(destination);
+    if (found.kind === 'link') {
+      log.warn('Skipping channel-instructions file: its session destination is a link', {
+        agentGroupId,
+        path: destination,
+        target: found.target,
+      });
+      continue;
+    }
+    if (found.kind === 'unverifiable') {
+      log.warn('Skipping channel-instructions file: its session destination cannot be verified', {
+        agentGroupId,
+        path: destination,
+        code: found.code,
+      });
+      continue;
+    }
+    mounts.push(candidate);
   }
   return mounts;
 }
@@ -4491,24 +4606,36 @@ export async function buildMounts(
     });
   }
 
-  mounts.push(...channelInstructionsMounts(groupDir, isAllowedOverlayTarget, agentGroup.id));
-
   // Filesystem credentials (private keys, INI/TOML with raw passwords, service-account JSON) are NOT
   // OneCLI-mediated, so they are gated by the `tools` allowlist (workgroup ∪ group): undefined mounts every surface (legacy);
   // a list stages only the named scopes (e.g. `snowflake:archive-one` stages one connections.toml section + keys),
   // and once data/credential-ownership.json exists only scopes the workgroup owns (src/credential-ownership.ts).
   const home = os.homedir();
   const tools = effectiveTools(access.tools, containerConfig.tools);
-  const stagingRoot = path.join(sessDir, 'creds');
+  // Never under the session dir: the agent can plant a link there, and these host writes and deletes would follow it.
+  const stagingRoot = path.join(sessionHostStateDirFor(sessDir), 'creds');
+  const stagingChain = path.relative(sessionsBaseDir(), stagingRoot).split(path.sep);
+  const stagingAnchor = fs.realpathSync(sessionsBaseDir());
+  assertNoLinkInDirectoryChain(stagingAnchor, ...stagingChain);
+  if (fs.existsSync(stagingRoot)) {
+    for (const entry of fs.readdirSync(stagingRoot))
+      assertNoLinkInDirectoryChain(stagingAnchor, ...stagingChain, entry);
+  }
   const ownership = loadCredentialOwnership();
   const staged = (kind: CredentialKind): StagedScopes | null =>
     stagedCredentialScopes(kind, tools, wgKey, ownership, () => hostCredentialScopes(kind, home));
 
   // rm+mkdir so stale files cannot leak between spawns of the same session (e.g. after a re-scope).
   const stageDir = (name: string): string => {
+    assertNoLinkInDirectoryChain(stagingAnchor, ...stagingChain, name);
+    let current = sessionsBaseDir();
+    for (const component of stagingChain) {
+      current = path.join(current, component);
+      if (!fs.existsSync(current)) fs.mkdirSync(current);
+    }
     const p = path.join(stagingRoot, name);
-    if (fs.existsSync(p)) fs.rmSync(p, { recursive: true });
-    fs.mkdirSync(p, { recursive: true });
+    fs.rmSync(p, { recursive: true, force: true });
+    fs.mkdirSync(p);
     return p;
   };
 
@@ -4730,14 +4857,12 @@ export async function buildMounts(
       // The directory is RW because snow writes its logs and version cache there; the connection
       // config and keys are nested RO so an agent cannot repoint a connection the destructive guard trusts.
       // Also at the host absolute path: some snowflake libs retry reads at the originally resolved path.
-      // The staging copy also sits under the session dir, which is mounted RW at /workspace, so it is
-      // protected there too.
       const readOnly = ['connections.toml', 'config.toml', 'keys'].filter((name) =>
         fs.existsSync(path.join(dest, name)),
       );
       const bases = new Set(['/home/node/.snowflake', snowflakeDir]);
       for (const base of bases) mounts.push({ hostPath: dest, containerPath: base, readonly: false });
-      for (const base of [...bases, path.join('/workspace', path.relative(sessDir, dest))]) {
+      for (const base of bases) {
         for (const name of readOnly) {
           mounts.push({ hostPath: path.join(dest, name), containerPath: path.join(base, name), readonly: true });
         }
@@ -4848,6 +4973,16 @@ export async function buildMounts(
   if (providerContribution.mounts) {
     mounts.push(...providerContribution.mounts);
   }
+
+  mounts.push(
+    ...channelInstructionsMounts(
+      groupDir,
+      isAllowedOverlayTarget,
+      agentGroup.id,
+      sessionDir(agentGroup.id, session.id),
+      mounts,
+    ),
+  );
 
   const pinned = pinMountSources(mounts, allowedOverlayRoots, agentGroup.id);
   const readonlyPaths = readWorkgroupReadonlyPaths();

@@ -43,6 +43,9 @@ export function safeGitEnv(extra: NodeJS.ProcessEnv = {}): NodeJS.ProcessEnv {
     GIT_OPTIONAL_LOCKS: '0',
     ...extra,
     ...FILTER_OVERRIDE_ENV,
+    // A promisor remote's lazy fetch runs that remote's configured upload-pack, and a multi-valued key loses to the
+    // repository's own value, so only this switch stops a missing object from running a repository-chosen command.
+    GIT_NO_LAZY_FETCH: '1',
   };
 }
 
@@ -97,16 +100,16 @@ function localFilterNames(configPath: string, timeoutMs?: number): string[] {
 const FILTER_VARIABLES = ['clean', 'smudge', 'process', 'required'];
 
 /** Appended to a `git config` invocation; run it with `FILTER_DISCOVERY_ENV` and read the output with `parseFilterKeys`. */
-export const FILTER_DISCOVERY_ARGS = [
+const FILTER_DISCOVERY_ARGS = [
   '--null',
   '--name-only',
   '--get-regexp',
   `^filter\\..*\\.(${FILTER_VARIABLES.join('|')})$`,
 ];
 // In a UTF-8 locale git's regex `.` skips an invalid byte, so such a name would go undiscovered.
-export const FILTER_DISCOVERY_ENV = { LANG: 'C', LC_ALL: 'C' };
+const FILTER_DISCOVERY_ENV = { LANG: 'C', LC_ALL: 'C' };
 
-export function parseFilterKeys(output: Buffer): string[] {
+function parseFilterKeys(output: Buffer): string[] {
   const utf8 = new TextDecoder('utf-8', { fatal: true });
   const keys = utf8.decode(output).split('\0');
   if (keys.pop() !== '') throw new Error('unterminated git config key');

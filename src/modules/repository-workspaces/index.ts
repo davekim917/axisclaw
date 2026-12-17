@@ -11,7 +11,7 @@ import {
   type RepositoryMountQuiescence,
 } from '../../container-restart.js';
 import { effectiveCheckoutMode } from '../../checkout-mode.js';
-import { DATA_DIR, REPOSITORY_MOUNT_QUIESCENCE_TIMEOUT_MS } from '../../config.js';
+import { CONTAINER_IMAGE, DATA_DIR, REPOSITORY_MOUNT_QUIESCENCE_TIMEOUT_MS } from '../../config.js';
 import { MANAGED_GIT_HOOKS_SCAN_DIR, isScanPolicyRepositoryName } from '../../managed-git-hooks.js';
 import { getAgentGroup } from '../../db/agent-groups.js';
 import { getDb } from '../../db/connection.js';
@@ -24,6 +24,7 @@ import { unguarded } from '../../guard/index.js';
 import { log } from '../../log.js';
 import { resolveStoragePolicy } from '../../storage-manager.js';
 import { reportCanonicalSharing } from './canonical-sharing.js';
+import { refreshInSandbox } from './refresh-sandbox.js';
 import { linkFarmsOffThread } from './farm-link-worker.js';
 import { REPOSITORY_REQUEST_ID_PATTERN, runRepositoryActionDetached } from './job-runner.js';
 import {
@@ -183,18 +184,21 @@ function normalizedRepositoryIdentity(origin: string, requested: string): string
   return derived;
 }
 
-function assertNormalClone(repoPath: string, label: string): void {
+/** The file-level half of `assertNormalClone`: no Git, so it is safe to run on a repository a container can write. */
+function assertCanonicalLayout(repoPath: string, label: string): void {
   const rootStat = fs.lstatSync(repoPath);
   if (rootStat.isSymbolicLink() || !rootStat.isDirectory()) throw new Error(`${label} must not be a symlink`);
-  const gitDir = path.join(repoPath, '.git');
-  const gitStat = fs.lstatSync(gitDir);
+  const gitStat = fs.lstatSync(path.join(repoPath, '.git'));
   if (gitStat.isSymbolicLink() || !gitStat.isDirectory()) throw new Error(`${label} must be a normal clone`);
-  // Git follows a `commondir` to another repository; only none or the
-  // canonical's self-referential sentinel is allowed, refused before any git
-  // command here would follow it.
-  if (readCanonicalCommondir(gitDir) === 'foreign') {
+  if (readCanonicalCommondir(path.join(repoPath, '.git')) === 'foreign') {
     throw new Error(`${label} must be a normal clone, and its .git holds a commondir file that is not the sentinel`);
   }
+}
+
+function assertNormalClone(repoPath: string, label: string): void {
+  // Git follows a `commondir` to another repository; the layout check refuses it before any git command here would.
+  assertCanonicalLayout(repoPath, label);
+  const gitDir = path.join(repoPath, '.git');
   // Then Git's own answer: the canonical .git is mounted read-write into
   // containers, so the file check alone is check-then-use.
   if (!gitCommonDirIs(gitDir, gitDir)) {
@@ -320,6 +324,20 @@ function sanitizeCanonicalConfig(repoPath: string, expectedOrigin: string): void
   }
 }
 
+/**
+ * A submodule carries its own Git config, which no host override reaches, and status enters it; publication refuses
+ * one outright and leaves staging in place.
+ */
+function assertNoSubmodules(repoPath: string, what: string): void {
+  if (fs.lstatSync(path.join(repoPath, '.gitmodules'), { throwIfNoEntry: false })) {
+    throw new Error(`${what} has submodules (.gitmodules); publication refused and staging retained`);
+  }
+  const entries = git(repoPath, ['ls-files', '--stage', '-z'], 10_000);
+  if (entries.split('\0').some((entry) => entry.startsWith('160000 '))) {
+    throw new Error(`${what} has a submodule gitlink; publication refused and staging retained`);
+  }
+}
+
 function assertPinMatchesRequest(
   pin: OriginPin | null,
   input: { workgroupId: string; repo: string },
@@ -395,6 +413,7 @@ export async function publishStagedCanonical(
           assertNormalClone(input.stagingPath, 'idempotent repository staging path');
           validateCloneOrigin(input.stagingPath, input.origin);
           sanitizeCanonicalConfig(input.stagingPath, input.origin);
+          assertNoSubmodules(input.stagingPath, 'idempotent repository staging clone');
           if (git(input.stagingPath, ['status', '--porcelain=v1', '--untracked-files=all'], 10_000) !== '') {
             throw new Error('idempotent repository staging clone is dirty and was retained');
           }
@@ -418,12 +437,13 @@ export async function publishStagedCanonical(
         throw new Error('repository staging clone is shallow; a workgroup canonical must hold full history');
       }
       sanitizeCanonicalConfig(input.stagingPath, input.origin);
+      assertNoSubmodules(input.stagingPath, 'repository staging clone');
       if (git(input.stagingPath, ['status', '--porcelain=v1', '--untracked-files=all'], 10_000) !== '') {
         throw new Error('repository staging clone has local modifications and was left untouched');
       }
       const head = git(input.stagingPath, ['rev-parse', '--verify', 'HEAD^{commit}'], 10_000);
       // The host canonical must not own a user branch.
-      git(input.stagingPath, ['checkout', '-q', '--detach', head], 30_000);
+      git(input.stagingPath, ['checkout', '-q', '--no-recurse-submodules', '--detach', head], 30_000);
       // Published already carrying its commondir sentinel, so it never exists without one.
       if (ensureCanonicalCommondirSentinel(path.join(input.stagingPath, '.git')) !== 'sentinel') {
         throw new Error('repository staging clone .git holds a commondir file that is not the sentinel');
@@ -454,20 +474,10 @@ export async function refreshCanonicalFromLocalRefs(input: {
   return withHostRepositoryLock(
     input.workgroupId,
     input.repo,
-    () => {
+    async () => {
       reportCanonicalSharingSafely(input.workgroupId, input.repo, input.dataDir);
-      assertNormalClone(canonical, 'canonical repository');
-      const status = git(canonical, ['status', '--porcelain=v1', '--untracked-files=all'], 10_000);
-      if (status !== '') throw new Error('canonical repository has local modifications; refresh refused');
-      const remoteHead = git(canonical, ['symbolic-ref', '--quiet', 'refs/remotes/origin/HEAD'], 10_000);
-      if (!remoteHead.startsWith('refs/remotes/origin/')) throw new Error('origin/HEAD is not resolved');
-      const oid = git(canonical, ['rev-parse', '--verify', `${remoteHead}^{commit}`], 10_000);
-      // Keep the canonical detached so it never reserves a branch a topic worktree needs.
-      git(canonical, ['checkout', '-q', '--detach', remoteHead], 30_000);
-      git(canonical, ['config', 'gc.auto', '0'], 10_000);
-      git(canonical, ['config', 'gc.worktreePruneExpire', 'never'], 10_000);
-
-      return { oid, ref: remoteHead };
+      assertCanonicalLayout(canonical, 'canonical repository');
+      return refreshInSandbox(canonical, CONTAINER_IMAGE);
     },
     input.dataDir,
   );

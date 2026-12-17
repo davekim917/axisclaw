@@ -23,10 +23,7 @@ import { log } from './log.js';
 import {
   canonicalRepoDir,
   checkoutInheritedTagsPath,
-  defaultTopicBranch,
-  ensureRepositoryLock,
   listTopicCheckouts,
-  parseCheckoutDirName,
   readCheckoutInheritedTags,
   resolveRepositoryWorkUnit,
   topicStateDir,
@@ -39,10 +36,8 @@ import {
   type TopicCheckout,
 } from './repository-workspaces.js';
 
-import { gitCommonDirIs } from './canonical-git-commondir.js';
-import { git, isWorktreeLocked, provenDisposable, safeDirectories } from './checkout-proof.js';
+import { isWorktreeLocked, provenDisposable, safeDirectories } from './checkout-proof.js';
 import { openCheckoutProofs, type CheckoutProofs } from './checkout-proof-worker.js';
-import { safeGitArgs, safeGitEnv } from './safe-git.js';
 import { dirSizeBytes, sessionWasReclaimed } from './storage-manager.js';
 
 const CLEANUP_INTERVAL_MS = 6 * 60 * 60 * 1000;
@@ -350,51 +345,6 @@ function idleDays(directory: string): number {
   }
 }
 
-function isLinkedToCanonical(target: TopicWorktreeTarget): boolean {
-  try {
-    const pointer = fs.lstatSync(path.join(target.worktreePath, '.git'));
-    if (!pointer.isFile() || pointer.isSymbolicLink()) return false;
-    const common = git(target.worktreePath, ['rev-parse', '--path-format=absolute', '--git-common-dir']);
-    return Boolean(common) && fs.realpathSync(common!) === fs.realpathSync(path.join(target.canonicalRepoPath, '.git'));
-  } catch {
-    return false;
-  }
-}
-
-/**
- * Does Git resolve `gitDir`'s common dir to `canonical`'s own `.git`? Asked before host Git runs against a
- * canonical or its admin dirs, since Git follows a `commondir` file. Those admin dirs are container-writable, so
- * this narrows the window rather than closing it. A mismatch or unreadable common dir refuses and logs.
- */
-function commonDirIsCanonical(gitDir: string, canonical: string, context: Record<string, unknown>): boolean {
-  if (gitCommonDirIs(gitDir, path.join(canonical, '.git'))) return true;
-  log.error('Worktree cleanup: refusing a Git dir whose common dir is not its canonical .git (#669: re-raise)', {
-    ...context,
-    gitDir,
-  });
-  return false;
-}
-
-function branchMayBeRemoved(target: TopicWorktreeTarget): { eligible: boolean; reason: string } {
-  const status = git(target.worktreePath, ['status', '--porcelain=v1', '-z', '--untracked-files=all']);
-  if (status === null || status !== '') return { eligible: false, reason: status === null ? 'status-failed' : 'dirty' };
-  const unpushed = git(target.worktreePath, ['log', 'HEAD', '--not', '--remotes', '--oneline']);
-  if (unpushed === null || unpushed !== '') {
-    return { eligible: false, reason: unpushed === null ? 'log-failed' : 'unpushed' };
-  }
-  const age = idleDays(target.worktreePath);
-  if (age < MINIMUM_IDLE_DAYS) return { eligible: false, reason: 'recent' };
-
-  const branch = git(target.worktreePath, ['symbolic-ref', '--quiet', '--short', 'HEAD']);
-  if (!branch) return { eligible: age >= STALE_WARNING_DAYS, reason: 'detached-remote-contained' };
-  const remoteHead = git(target.worktreePath, ['symbolic-ref', '--quiet', 'refs/remotes/origin/HEAD']);
-  const merged =
-    Boolean(remoteHead) && git(target.worktreePath, ['merge-base', '--is-ancestor', 'HEAD', remoteHead!]) === '';
-  const remoteBranch = git(target.worktreePath, ['show-ref', '--verify', '--quiet', `refs/remotes/origin/${branch}`]);
-  const gone = remoteBranch === null;
-  return { eligible: merged || gone, reason: merged ? 'merged' : gone ? 'remote-branch-gone' : 'unmerged' };
-}
-
 export interface CloneCleanupDecision {
   collected: boolean;
   reason: string;
@@ -418,7 +368,7 @@ async function cleanupOne(
   proofs?: CheckoutProofs,
 ): Promise<CloneCleanupDecision | undefined> {
   if (target.shape === 'clone') return cleanupCloneCheckout(target, dataDir, liveness, proofs);
-  await cleanupLinkedCheckout(target, dataDir);
+  cleanupLinkedCheckout(target);
   return undefined;
 }
 
@@ -609,54 +559,17 @@ async function cleanupCloneCheckout(
   );
 }
 
-async function cleanupLinkedCheckout(target: TopicWorktreeTarget, dataDir: string): Promise<void> {
-  const context = { workgroupId: target.workUnit.workgroupId, workUnit: target.workUnit.key, repo: target.repo };
-  if (topicIsBusy(target.participants, dataDir)) return;
-  if (transferReferencesPath(target, dataDir)) return;
-
-  await withRepositoryLifecycleClaims([target.workUnit], () =>
-    withHostRepositoryLock(
-      target.workUnit.workgroupId,
-      target.repo,
-      () => {
-        if (topicIsBusy(target.participants, dataDir) || transferReferencesPath(target, dataDir)) return;
-        if (!isLinkedToCanonical(target)) {
-          log.warn('Worktree cleanup: refusing non-linked or mismatched checkout', context);
-          return;
-        }
-        const decision = branchMayBeRemoved(target);
-        if (!decision.eligible) {
-          if (idleDays(target.worktreePath) >= STALE_WARNING_DAYS) {
-            log.warn('Worktree cleanup: preserving stale topic worktree', { ...context, reason: decision.reason });
-          }
-          return;
-        }
-        const branch = git(target.worktreePath, ['symbolic-ref', '--quiet', '--short', 'HEAD']);
-        const head = branch ? git(target.worktreePath, ['rev-parse', '--verify', 'HEAD^{commit}']) : null;
-        // The calls below run with the canonical as cwd, where Git reads its own `.git/commondir`: prove that too.
-        if (!commonDirIsCanonical(path.join(target.canonicalRepoPath, '.git'), target.canonicalRepoPath, context))
-          return;
-        execFileSync('git', safeGitArgs(['worktree', 'remove', target.worktreePath]), {
-          cwd: target.canonicalRepoPath,
-          env: safeGitEnv(),
-          stdio: 'pipe',
-          timeout: 120_000,
-        });
-        if (branch === defaultTopicBranch(target.workUnit, target.repo)) {
-          if (!head) throw new Error('generated topic branch had no verifiable HEAD during cleanup');
-          // Expected-old-value makes deletion fail closed if the ref moved since the eligibility proof.
-          execFileSync('git', safeGitArgs(['update-ref', '-d', `refs/heads/${branch}`, head]), {
-            cwd: target.canonicalRepoPath,
-            env: safeGitEnv(),
-            stdio: 'pipe',
-            timeout: 30_000,
-          });
-        }
-        log.info('Worktree cleanup: removed inactive clean linked checkout', { ...context, reason: decision.reason });
-      },
-      dataDir,
-    ),
-  );
+/**
+ * Never runs host Git in a linked worktree: its admin dir is shared with live sibling topics, so a check in one Git
+ * process cannot vouch for the next. The worktree is preserved until that Git runs sandboxed.
+ */
+function cleanupLinkedCheckout(target: TopicWorktreeTarget): void {
+  log.warn('Worktree cleanup: preserving linked worktree; host Git does not run in linked worktrees', {
+    workgroupId: target.workUnit.workgroupId,
+    workUnit: target.workUnit.key,
+    repo: target.repo,
+    worktreePath: target.worktreePath,
+  });
 }
 
 export async function runWorktreeCleanupOnce(
@@ -772,7 +685,12 @@ export function proveCheckoutDisposable(
       : null;
     return disposability.provenDisposable(checkout.path, 'all', inherited, checkout.liveTopic);
   }
-  if (checkout.shape === 'linked') return disposability.provenDisposable(checkout.path, 'head');
+  if (checkout.shape === 'linked') {
+    log.warn('Storage GC: preserving linked worktree; host Git does not run in linked worktrees', {
+      worktreePath: checkout.path,
+    });
+    return { ok: false, reason: 'linked-worktree-preserved' };
+  }
   return { ok: false, reason: 'unknown-shape' };
 }
 
@@ -1326,7 +1244,7 @@ function reconcileQuarantine(candidate: GcCandidate, quarantinePath: string, dat
   }
 
   for (const pending of pendingRemovals) {
-    if (!removeMissingWorktreeRegistration(pending, dataDir)) {
+    if (!removeMissingWorktreeRegistration(pending)) {
       const prior = readPendingPrunes(dataDir);
       if (!writePendingPrunes(dataDir, [...prior, pending])) {
         log.error('Storage GC: could not journal an exact rollback deregistration retry', { ...pending });
@@ -1386,283 +1304,26 @@ function writePendingPrunes(dataDir: string, entries: PendingWorktreeRemoval[]):
   }
 }
 
-interface MissingWorktreeAdminRecord {
-  adminDir: string;
-  owner: string;
-  gitdir: string;
-}
-
-/** Read Git's private linked-worktree records without letting `prune` make a repository-wide decision. */
-function linkedWorktreeAdminRecords(canonical: string): MissingWorktreeAdminRecord[] | null {
-  try {
-    const gitDir = fs.lstatSync(path.join(canonical, '.git'));
-    if (!gitDir.isDirectory() || gitDir.isSymbolicLink()) return null;
-  } catch {
-    return null;
-  }
-  const root = path.join(canonical, '.git', 'worktrees');
-  let entries: fs.Dirent[];
-  try {
-    const stat = fs.lstatSync(root);
-    if (!stat.isDirectory() || stat.isSymbolicLink()) return null;
-    entries = fs.readdirSync(root, { withFileTypes: true });
-  } catch (error) {
-    return (error as NodeJS.ErrnoException).code === 'ENOENT' ? [] : null;
-  }
-  const records: MissingWorktreeAdminRecord[] = [];
-  try {
-    for (const entry of entries) {
-      if (!entry.isDirectory() || entry.isSymbolicLink()) return null;
-      const adminDir = path.join(root, entry.name);
-      const pointer = path.join(adminDir, 'gitdir');
-      const stat = fs.lstatSync(pointer);
-      if (!stat.isFile() || stat.isSymbolicLink()) return null;
-      const gitdir = fs.readFileSync(pointer, 'utf8').trim();
-      if (!path.isAbsolute(gitdir) || path.basename(gitdir) !== '.git') return null;
-      records.push({ adminDir, owner: path.dirname(path.resolve(gitdir)), gitdir });
-    }
-    return records;
-  } catch {
-    return null;
-  }
-}
-
-function linkedIndexMatchesHead(canonical: string, adminDir: string): boolean | null {
-  try {
-    execFileSync('git', safeGitArgs([`--git-dir=${adminDir}`, 'diff-index', '--cached', '--quiet', 'HEAD', '--']), {
-      cwd: canonical,
-      env: safeGitEnv(),
-      stdio: 'pipe',
-      timeout: 30_000,
-    });
-    return true;
-  } catch (error) {
-    if ((error as { status?: number }).status === 1) return false;
-    return null;
-  }
-}
-
-function linkedHeadIsAncestorOf(canonical: string, adminDir: string, integrationRef: string): boolean | null {
-  try {
-    execFileSync('git', safeGitArgs([`--git-dir=${adminDir}`, 'merge-base', '--is-ancestor', 'HEAD', integrationRef]), {
-      cwd: canonical,
-      env: safeGitEnv(),
-      stdio: 'pipe',
-      timeout: 30_000,
-    });
-    return true;
-  } catch (error) {
-    if ((error as { status?: number }).status === 1) return false;
-    return null;
-  }
-}
-
-function pathIsMissing(target: string): boolean | null {
-  try {
-    fs.lstatSync(target);
-    return false;
-  } catch (error) {
-    const code = (error as NodeJS.ErrnoException).code;
-    if (code === 'ENOENT' || code === 'ENOTDIR') return true;
-    return null;
-  }
-}
-
-function linkedAdminIsLocked(adminDir: string): boolean | null {
-  try {
-    fs.lstatSync(path.join(adminDir, 'locked'));
-    return true;
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return false;
-    return null;
-  }
-}
-
 /**
- * Remove one exact missing registration after re-proving its private index has no staged state and no lock. The
- * branch ref and every commit remain intact.
+ * Deregistration runs Git in a linked worktree's admin dir, which live sibling topics can rewrite, so it is refused and
+ * stays journaled until that Git runs sandboxed.
  */
-function removeMissingWorktreeRegistration(
-  entry: PendingWorktreeRemoval,
-  dataDir: string,
-  requiredAncestor?: string,
-): boolean {
-  if (
-    typeof entry.workgroupId !== 'string' ||
-    typeof entry.repo !== 'string' ||
-    typeof entry.worktreePath !== 'string' ||
-    !path.isAbsolute(entry.worktreePath) ||
-    parseCheckoutDirName(path.basename(entry.worktreePath))?.repo !== entry.repo ||
-    path.basename(path.dirname(entry.worktreePath)) !== 'worktrees'
-  ) {
-    return false;
-  }
-  let restoreEmptyDirectory = false;
-  const missing = pathIsMissing(entry.worktreePath);
-  if (missing === null) return false;
-  if (!missing) {
-    try {
-      const stat = fs.lstatSync(entry.worktreePath);
-      if (!stat.isDirectory() || stat.isSymbolicLink() || fs.readdirSync(entry.worktreePath).length !== 0) return false;
-      // A spawn can recreate an empty slot before rollback completes; rmdir atomically proves it holds no data.
-      fs.rmdirSync(entry.worktreePath);
-      restoreEmptyDirectory = true;
-    } catch {
-      return false;
-    }
-  }
-  const restorePlaceholder = (): boolean => {
-    if (!restoreEmptyDirectory) return true;
-    try {
-      fs.mkdirSync(entry.worktreePath!, { recursive: true });
-      return true;
-    } catch (error) {
-      log.warn('Storage GC: could not restore an empty topic placeholder after deregistration', {
-        worktreePath: entry.worktreePath,
-        error,
-      });
-      return false;
-    }
-  };
-  let canonical: string;
-  try {
-    canonical = canonicalRepoDir(entry.workgroupId, entry.repo, dataDir);
-  } catch {
-    restorePlaceholder();
-    return false;
-  }
-  const records = linkedWorktreeAdminRecords(canonical);
-  if (records === null) {
-    restorePlaceholder();
-    return false;
-  }
-  const target = records.find((record) => path.resolve(record.owner) === path.resolve(entry.worktreePath!));
-  if (!target) {
-    return restorePlaceholder();
-  }
-  // Git follows a `commondir` in the admin dir and in the canonical: prove both below.
-  const proveContext = { workgroupId: entry.workgroupId, repo: entry.repo, worktreePath: entry.worktreePath };
-  if (
-    !commonDirIsCanonical(path.join(canonical, '.git'), canonical, proveContext) ||
-    !commonDirIsCanonical(target.adminDir, canonical, proveContext)
-  ) {
-    restorePlaceholder();
-    return false;
-  }
-  if (linkedAdminIsLocked(target.adminDir) !== false || linkedIndexMatchesHead(canonical, target.adminDir) !== true) {
-    restorePlaceholder();
-    return false;
-  }
-  let lockFd: number | null = null;
-  let adminFd: number | null = null;
-  try {
-    const lockPath = ensureRepositoryLock(entry.workgroupId, entry.repo, dataDir);
-    lockFd = fs.openSync(lockPath, fs.constants.O_RDWR | fs.constants.O_NOFOLLOW);
-    adminFd = fs.openSync(target.adminDir, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW);
-    const lockStat = fs.fstatSync(lockFd);
-    const adminStat = fs.fstatSync(adminFd);
-    if (!lockStat.isFile() || !adminStat.isDirectory()) throw new Error('repository cleanup lock state is invalid');
-
-    // `flock` on the same inode container create_worktree uses; fds 3 and 4 pin the lock/admin identities, so a
-    // cooperating writer cannot swap in a recreated worktree between this re-proof and the removal (an uncooperative
-    // process is not excluded).
-    const script = [
-      'set -eu',
-      'lock_path=$1',
-      'admin=$2',
-      'owner=$3',
-      'expected_gitdir=$4',
-      'canonical=$5',
-      'required_ancestor=$6',
-      'shift 6',
-      '[ "$lock_path" -ef /dev/fd/3 ] || exit 73',
-      '[ "$admin" -ef /dev/fd/4 ] || exit 74',
-      '[ ! -e "$owner" ] && [ ! -L "$owner" ] || exit 75',
-      '[ ! -e "$admin/locked" ] && [ ! -L "$admin/locked" ] || exit 76',
-      'IFS= read -r actual_gitdir < "$admin/gitdir" || exit 77',
-      '[ "$actual_gitdir" = "$expected_gitdir" ] || exit 78',
-      'git "$@" --git-dir="$admin" diff-index --cached --quiet HEAD -- || exit 79',
-      'if [ -n "$required_ancestor" ]; then git "$@" --git-dir="$admin" merge-base --is-ancestor HEAD "$required_ancestor" || exit 80; fi',
-      'exec git "$@" -C "$canonical" worktree remove --force "$owner"',
-    ].join('\n');
-    execFileSync(
-      'flock',
-      [
-        '-x',
-        '-w',
-        '120',
-        lockPath,
-        'sh',
-        '-c',
-        script,
-        'sh',
-        lockPath,
-        target.adminDir,
-        target.owner,
-        target.gitdir,
-        canonical,
-        requiredAncestor ?? '',
-        ...safeGitArgs([]),
-      ],
-      {
-        cwd: canonical,
-        env: safeGitEnv(),
-        stdio: ['ignore', 'pipe', 'pipe', lockFd, adminFd],
-        timeout: 125_000,
-      },
-    );
-  } catch {
-    restorePlaceholder();
-    return false;
-  } finally {
-    if (adminFd !== null) fs.closeSync(adminFd);
-    if (lockFd !== null) fs.closeSync(lockFd);
-  }
-  const after = linkedWorktreeAdminRecords(canonical);
-  const removed = after !== null && !after.some((record) => path.resolve(record.owner) === path.resolve(target.owner));
-  return restorePlaceholder() && removed;
+function removeMissingWorktreeRegistration(entry: PendingWorktreeRemoval): boolean {
+  log.warn('Storage GC: preserving worktree registration; host Git does not run in linked worktree admin dirs', {
+    workgroupId: entry.workgroupId,
+    repo: entry.repo,
+    worktreePath: entry.worktreePath,
+  });
+  return false;
 }
 
-/**
- * Legacy journals name only a repository: recover without global prune by removing each missing registration
- * that independently proves unlocked and index-clean; locked or staged ones are preserved.
- */
-function completeLegacyPendingRemoval(entry: PendingWorktreeRemoval, dataDir: string): boolean {
-  if (typeof entry.workgroupId !== 'string' || typeof entry.repo !== 'string') return false;
-  let canonical: string;
-  try {
-    canonical = canonicalRepoDir(entry.workgroupId, entry.repo, dataDir);
-  } catch {
-    return false;
-  }
-  const proveContext = { workgroupId: entry.workgroupId, repo: entry.repo };
-  // The symbolic-ref read runs with the canonical as cwd, so prove its own `.git/commondir` first.
-  if (!commonDirIsCanonical(path.join(canonical, '.git'), canonical, proveContext)) return false;
-  const integrationRef = git(canonical, ['symbolic-ref', '--quiet', 'refs/remotes/origin/HEAD']);
-  if (!integrationRef) return false;
-  const records = linkedWorktreeAdminRecords(canonical);
-  if (records === null) return false;
-  for (const record of records) {
-    const missing = pathIsMissing(record.owner);
-    const locked = linkedAdminIsLocked(record.adminDir);
-    if (missing === null || locked === null) return false;
-    if (!missing || locked) continue;
-    // The two proofs below run Git with `--git-dir=<admin dir>`.
-    if (!commonDirIsCanonical(record.adminDir, canonical, { ...proveContext, worktreePath: record.owner }))
-      return false;
-    const clean = linkedIndexMatchesHead(canonical, record.adminDir);
-    if (clean === null) return false;
-    if (!clean) continue;
-    const contained = linkedHeadIsAncestorOf(canonical, record.adminDir, integrationRef);
-    if (contained === null) return false;
-    // A legacy journal cannot identify the moved checkout: keep any sibling whose HEAD is not in the integration
-    // branch, since it may be the last reference to user commits.
-    if (!contained) continue;
-    if (!removeMissingWorktreeRegistration({ ...entry, worktreePath: record.owner }, dataDir, integrationRef)) {
-      return false;
-    }
-  }
-  return true;
+/** A legacy journal entry names only a repository; it stays journaled for the same reason as an exact one. */
+function completeLegacyPendingRemoval(entry: PendingWorktreeRemoval): boolean {
+  log.warn('Storage GC: preserving worktree registrations; host Git does not run in linked worktree admin dirs', {
+    workgroupId: entry.workgroupId,
+    repo: entry.repo,
+  });
+  return false;
 }
 
 /** Finish deregistrations a crash left journaled; runs at the start of every apply pass and retries on failure. */
@@ -1671,8 +1332,8 @@ function runPendingPrunes(dataDir: string): void {
   if (pending.length === 0) return;
   const remaining = pending.filter((entry) => {
     const completed = entry.worktreePath
-      ? removeMissingWorktreeRegistration(entry, dataDir)
-      : completeLegacyPendingRemoval(entry, dataDir);
+      ? removeMissingWorktreeRegistration(entry)
+      : completeLegacyPendingRemoval(entry);
     if (!completed) {
       log.warn('Storage GC: pending targeted deregistration still failing; retrying next pass', { ...entry });
       return true;
@@ -1899,7 +1560,7 @@ async function finalizeIdleCollection(
   // Deregister each exact linked worktree, so a resumed thread's create_worktree does not hit "already checked
   // out at <missing-path>". Never repository-wide prune: unrelated missing owners may retain staged work.
   for (const pending of deregistrations) {
-    if (!removeMissingWorktreeRegistration(pending, dataDir)) {
+    if (!removeMissingWorktreeRegistration(pending)) {
       log.warn('Storage GC: targeted worktree deregistration failed after idle collection; retry is journaled', {
         ...pending,
       });

@@ -202,14 +202,14 @@ describe('E3 createEmailGateHook', () => {
   let staged: Array<{ id: string } & Record<string, unknown>>;
   let ackToReturn: deliveryAcks.DeliveryAck | null;
   let ackedRequestId: string | null;
-  let ackedTimeoutMs: number | null;
+  let ackedDeadlineMs: number | null;
   const spies: Array<{ mockRestore: () => void }> = [];
 
   beforeEach(() => {
     staged = [];
     ackToReturn = { status: 'delivered' };
     ackedRequestId = null;
-    ackedTimeoutMs = null;
+    ackedDeadlineMs = null;
     spies.length = 0;
     spies.push(
       spyOn(messagesOut, 'writeMessageOut').mockImplementation((row: { id: string; content: string }) => {
@@ -229,9 +229,9 @@ describe('E3 createEmailGateHook', () => {
       })),
     );
     spies.push(
-      spyOn(deliveryAcks, 'awaitDeliveryAck').mockImplementation(async (messageId: string, timeoutMs: number) => {
+      spyOn(deliveryAcks, 'awaitGateAnswer').mockImplementation(async (messageId: string, deadlineAtMs: number) => {
         ackedRequestId = messageId;
-        ackedTimeoutMs = timeoutMs;
+        ackedDeadlineMs = deadlineAtMs;
         return approvedAsFiled(ackToReturn, staged, messageId);
       }),
     );
@@ -366,11 +366,15 @@ describe('E3 createEmailGateHook', () => {
     setGuardCorePathsForTest({ emailGate: EMAIL_STUB_CORE });
     delete process.env.NANOCLAW_IS_SCHEDULED_TASK;
     ackToReturn = { status: 'delivered' };
+    const before = Date.now();
     await runBashHook(
       createEmailGateHook({ waitMs }),
       'gws gmail +send STUB_EMAIL_GATE --to person8@fixture1.example.com',
     );
-    expect([gateCard()?.waitMs, ackedTimeoutMs]).toEqual([filed, waited]);
+    const deadlineAt = gateCard()?.deadlineAt as number;
+    expect([gateCard()?.waitMs, ackedDeadlineMs]).toEqual([filed, deadlineAt]);
+    expect(deadlineAt - before).toBeGreaterThanOrEqual(waited);
+    expect(deadlineAt - before).toBeLessThan(waited + 5_000);
   });
 
   it('approved ack → allow (round-trip both directions)', async () => {
@@ -1106,7 +1110,7 @@ describe('createEmailGateHook — one approval card per tool call', () => {
       })),
     );
     spies.push(
-      spyOn(deliveryAcks, 'awaitDeliveryAck').mockImplementation(async (messageId: string) => {
+      spyOn(deliveryAcks, 'awaitGateAnswer').mockImplementation(async (messageId: string) => {
         ackedRequestIds.push(messageId);
         const filed = peers.get(messageId) ?? stagedRequest(staged, messageId);
         return {
@@ -1185,7 +1189,7 @@ describe('createEmailGateHook — one approval card per tool call', () => {
     await peerFiles('gate-peer-1', 'exec-abc');
     rec().peerRequestId = 'gate-peer-1';
     spies[2].mockRestore();
-    spies[2] = spyOn(deliveryAcks, 'awaitDeliveryAck').mockImplementation(
+    spies[2] = spyOn(deliveryAcks, 'awaitGateAnswer').mockImplementation(
       async () => ({ status: 'failed', error: 'admin declined' }) as deliveryAcks.DeliveryAck,
     );
     const r = await runWithToolUseId('exec-abc');
@@ -1211,6 +1215,29 @@ describe('createEmailGateHook — one approval card per tool call', () => {
     await createEmailGateHook()(input as Parameters<HookCallback>[0], EMPTY_CTX, EMPTY_OPTS);
     expect(rec().claims).toEqual([]);
     expect(staged).toHaveLength(1);
+  });
+
+  it.each([
+    ['the peer filed the earlier deadline', -60_000],
+    ['its own deadline is the earlier', 60 * 60 * 1000],
+  ])('a LOSER waits until the earlier of its own deadline and its peer’s: %s', async (_what, peerOffsetMs) => {
+    const peer = await peerFiles('gate-peer-1', 'exec-abc');
+    rec().peerRequestId = 'gate-peer-1';
+    const waitedTo: number[] = [];
+    spies[2].mockRestore();
+    spies[2] = spyOn(deliveryAcks, 'awaitGateAnswer').mockImplementation(async (_id: string, at: number) => {
+      waitedTo.push(at);
+      return null;
+    });
+    const before = Date.now();
+    peer.deadlineAt = before + 60 * 60 * 1000 + peerOffsetMs;
+    await runWithToolUseId('exec-abc');
+    expect(staged).toEqual([]);
+    if (peerOffsetMs < 0) expect(waitedTo).toEqual([peer.deadlineAt]);
+    else {
+      expect(waitedTo[0]).toBeLessThan(peer.deadlineAt as number);
+      expect(waitedTo[0] - before).toBeGreaterThanOrEqual(60 * 60 * 1000);
+    }
   });
 
   it('WAITS on a peer whose card is still PENDING — the live case', async () => {
@@ -1283,7 +1310,7 @@ describe('createEmailGateHook — one approval card per tool call', () => {
     await peerFiles('gate-peer-1', 'exec-abc');
     rec().peerRequestId = 'gate-peer-1';
     spies[2].mockRestore();
-    spies[2] = spyOn(deliveryAcks, 'awaitDeliveryAck').mockImplementation(
+    spies[2] = spyOn(deliveryAcks, 'awaitGateAnswer').mockImplementation(
       async () => ({ status: 'delivered', gateReceipt: 'gate-v1:other' }) as deliveryAcks.DeliveryAck,
     );
     const r = await runWithToolUseId('exec-abc');

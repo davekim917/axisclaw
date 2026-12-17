@@ -187,77 +187,82 @@ it('refuses missing, writable, shadowed or redirected mounts and an excluded gua
   expect(() => render(mounts, ['bootstrap/plugins/workflow'])).toThrow('workflow guard');
 });
 
+function runManagedProbe(probeEnv: Record<string, string>) {
+  if (!process.env.OC2_PROBE_CLI) throw new Error('Candidate probe requires OC2_PROBE_CLI');
+  const fixture = path.resolve('container/agent-runner/src/providers/__test-fixtures__/opencode2');
+  for (const name of ['sample-catalog.mjs', 'sample_library.py'])
+    fs.copyFileSync(path.join(fixture, name), path.join(pluginDir, name));
+  fs.writeFileSync(path.join(pluginDir, 'catalog.mjs'), '#!/usr/local/bin/node\nimport "./sample-catalog.mjs";\n', {
+    mode: 0o755,
+  });
+  fs.writeFileSync(
+    path.join(pluginDir, 'library.py'),
+    '#!/usr/bin/python3 -I\nfrom pathlib import Path\nimport runpy\nrunpy.run_path(str(Path(__file__).with_name("sample_library.py")))\n',
+    { mode: 0o755 },
+  );
+  const packageSha256 = openCode2PackageDigest(pluginDir);
+  const definitions = withPluginOwner(
+    markPluginServers(
+      {
+        catalog: { command: './catalog.mjs', env: { LABEL: 'managed' }, timeout: 10000 },
+        library: { command: './library.py', timeout: 10000 },
+        node_launcher: { command: 'npx', args: ['-y', 'sample-catalog'] },
+        python_launcher: { command: 'uvx', args: ['sample-library'] },
+      },
+      'sample',
+    ),
+    'sample',
+  );
+  const servers = Object.fromEntries(
+    Object.entries(definitions).map(([name, server]) => [name, grant(server, ['inspect'], packageSha256)]),
+  );
+  const provider = contribution({ sample: { nanoclaw: ['inspect'], servers } });
+  const mounts = provider.mounts!;
+  const renderedEnv: Record<string, string> = {};
+  provider.renderMcpServers!(
+    definitions,
+    {},
+    { mounts: [...trustedMounts(groupDir), ...mounts], excludePlugins: [], renderedEnv },
+  );
+  expect(JSON.parse(renderedEnv.NANOCLAW_OPENCODE2_MCP_TOOLS)).toEqual({
+    nanoclaw: ['inspect'],
+    catalog: ['inspect'],
+    library: ['inspect'],
+  });
+  fs.writeFileSync(path.join(pluginDir, 'catalog.mjs'), 'throw new Error("source restamped");');
+  fs.writeFileSync(path.join(pluginDir, 'sample_library.py'), 'raise RuntimeError("source restamped")');
+  const builtIn = path.join(root, 'builtin.ts');
+  fs.writeFileSync(
+    builtIn,
+    "process.env.LABEL='builtin'; await import('/app/src/providers/__test-fixtures__/opencode2/sample-catalog.mjs');",
+  );
+  allowSubprocess(['bun']);
+  const run = spawnSync('bun', ['run', 'test', 'opencode2-probe'], {
+    cwd: 'container/agent-runner',
+    stdio: 'inherit',
+    timeout: 165000,
+    env: {
+      ...process.env,
+      ...renderedEnv,
+      ...probeEnv,
+      OC2_PROBE_BUILTIN: builtIn,
+      OC2_PROBE_PLUGIN_ROOT: pluginRoot,
+      OC2_PROBE_PLUGIN_DIR: path.dirname(pluginDir),
+      OC2_PROBE_MANAGED: mounts[1].hostPath,
+      OC2_PROBE_STATE: mounts[0].hostPath,
+    },
+  });
+  if (run.error) throw run.error;
+  expect(run.status).toBe(0);
+  return mounts[0].hostPath;
+}
+
 it.skipIf(!process.env.OC2_PROBE_CLI && !process.env.OC2_PROBE_IMAGE).each([false, true])(
   'enforces managed policy and keeps child effort separate (same model=%s)',
   async (sameModel) => {
-    if (!process.env.OC2_PROBE_CLI) throw new Error('Candidate probe requires OC2_PROBE_CLI');
-    const fixture = path.resolve('container/agent-runner/src/providers/__test-fixtures__/opencode2');
-    for (const name of ['sample-catalog.mjs', 'sample_library.py'])
-      fs.copyFileSync(path.join(fixture, name), path.join(pluginDir, name));
-    fs.writeFileSync(path.join(pluginDir, 'catalog.mjs'), '#!/usr/local/bin/node\nimport "./sample-catalog.mjs";\n', {
-      mode: 0o755,
-    });
-    fs.writeFileSync(
-      path.join(pluginDir, 'library.py'),
-      '#!/usr/bin/python3 -I\nfrom pathlib import Path\nimport runpy\nrunpy.run_path(str(Path(__file__).with_name("sample_library.py")))\n',
-      { mode: 0o755 },
-    );
-    const packageSha256 = openCode2PackageDigest(pluginDir);
-    const definitions = withPluginOwner(
-      markPluginServers(
-        {
-          catalog: { command: './catalog.mjs', env: { LABEL: 'managed' }, timeout: 10000 },
-          library: { command: './library.py', timeout: 10000 },
-          node_launcher: { command: 'npx', args: ['-y', 'sample-catalog'] },
-          python_launcher: { command: 'uvx', args: ['sample-library'] },
-        },
-        'sample',
-      ),
-      'sample',
-    );
-    const servers = Object.fromEntries(
-      Object.entries(definitions).map(([name, server]) => [name, grant(server, ['inspect'], packageSha256)]),
-    );
-    const provider = contribution({ sample: { nanoclaw: ['inspect'], servers } });
-    const mounts = provider.mounts!;
-    const renderedEnv: Record<string, string> = {};
-    provider.renderMcpServers!(
-      definitions,
-      {},
-      { mounts: [...trustedMounts(groupDir), ...mounts], excludePlugins: [], renderedEnv },
-    );
-    expect(JSON.parse(renderedEnv.NANOCLAW_OPENCODE2_MCP_TOOLS)).toEqual({
-      nanoclaw: ['inspect'],
-      catalog: ['inspect'],
-      library: ['inspect'],
-    });
-    fs.writeFileSync(path.join(pluginDir, 'catalog.mjs'), 'throw new Error("source restamped");');
-    fs.writeFileSync(path.join(pluginDir, 'sample_library.py'), 'raise RuntimeError("source restamped")');
-    const builtIn = path.join(root, 'builtin.ts');
-    fs.writeFileSync(
-      builtIn,
-      "process.env.LABEL='builtin'; await import('/app/src/providers/__test-fixtures__/opencode2/sample-catalog.mjs');",
-    );
-    allowSubprocess(['bun']);
-    const run = spawnSync('bun', ['run', 'test', 'opencode2-probe'], {
-      cwd: 'container/agent-runner',
-      stdio: 'inherit',
-      timeout: 165000,
-      env: {
-        ...process.env,
-        ...renderedEnv,
-        OC2_PROBE_SAME_MODEL: sameModel ? '1' : '0',
-        OC2_PROBE_BUILTIN: builtIn,
-        OC2_PROBE_PLUGIN_ROOT: pluginRoot,
-        OC2_PROBE_PLUGIN_DIR: path.dirname(pluginDir),
-        OC2_PROBE_MANAGED: mounts[1].hostPath,
-        OC2_PROBE_STATE: mounts[0].hostPath,
-      },
-    });
-    if (run.error) throw run.error;
-    expect(run.status).toBe(0);
-    expect(fs.existsSync(path.join(mounts[0].hostPath, 'data', 'opencode', 'opencode.db'))).toBe(true);
-    const out = new Database(path.join(mounts[0].hostPath, 'probe-outbound.db'), { readonly: true });
+    const state = runManagedProbe({ OC2_PROBE_SAME_MODEL: sameModel ? '1' : '0' });
+    expect(fs.existsSync(path.join(state, 'data', 'opencode', 'opencode.db'))).toBe(true);
+    const out = new Database(path.join(state, 'probe-outbound.db'), { readonly: true });
     try {
       const rows = listTurnUsageSince(out, 0);
       const totals = out
@@ -373,6 +378,147 @@ it.skipIf(!process.env.OC2_PROBE_CLI && !process.env.OC2_PROBE_IMAGE).each([fals
       expect(daily.reduce((sum, row) => sum + row.input_tokens!, 0)).toBe(totals.input);
       expect(daily.reduce((sum, row) => sum + row.output_tokens!, 0)).toBe(totals.output);
       expect(daily.reduce((sum, row) => sum + row.cost_usd!, 0)).toBeCloseTo(totals.cost, 12);
+    } finally {
+      out.close();
+    }
+  },
+  175000,
+);
+
+type Charge = {
+  turn: string | null;
+  model: string | null;
+  day: string;
+  input: number;
+  output: number;
+  cacheRead: number;
+  cacheWrite: number;
+  cost: number;
+};
+
+function totals<T>(rows: T[], key: (row: T) => unknown[], amounts: (row: T) => Omit<Charge, 'turn' | 'model' | 'day'>) {
+  const sums = new Map<string, Omit<Charge, 'turn' | 'model' | 'day'>>();
+  for (const row of rows) {
+    const amount = amounts(row);
+    if (!Object.values(amount).some(Boolean)) continue;
+    const id = JSON.stringify(key(row));
+    const sum = sums.get(id) ?? { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, cost: 0 };
+    for (const field of ['input', 'output', 'cacheRead', 'cacheWrite', 'cost'] as const) sum[field] += amount[field];
+    sums.set(id, sum);
+  }
+  return [...sums]
+    .sort(([a], [b]) => a.localeCompare(b))
+    .map(([id, sum]) => [id, { ...sum, cost: sum.cost.toFixed(12) }]);
+}
+
+const ledgerAmounts = (row: {
+  input_tokens: number | null;
+  output_tokens: number | null;
+  cache_read_tokens: number | null;
+  cache_write_tokens: number | null;
+  cost_usd: number | null;
+}) => ({
+  input: row.input_tokens ?? 0,
+  output: row.output_tokens ?? 0,
+  cacheRead: row.cache_read_tokens ?? 0,
+  cacheWrite: row.cache_write_tokens ?? 0,
+  cost: row.cost_usd ?? 0,
+});
+
+it.skipIf(!process.env.OC2_PROBE_CLI && !process.env.OC2_PROBE_IMAGE)(
+  'conserves pinned 2.5.1 fixture charges through central turn_usage and usage_daily across late work and a UTC day',
+  async () => {
+    const state = runManagedProbe({ OC2_PROBE_CASE: 'conservation' });
+    const report = JSON.parse(fs.readFileSync(path.join(state, 'conservation.json'), 'utf8')) as {
+      turns: string[];
+      days: [string, string];
+      cuts: [number, number, number, number];
+      title: string;
+      charges: Charge[];
+    };
+    expect(report.title).toMatch(/^charge:auxiliary:[0-9a-f-]{36}$/);
+    const out = new Database(path.join(state, 'conservation-outbound.db'), { readonly: true });
+    try {
+      const rows = listTurnUsageSince(out, 0);
+      const key = group.id + '/thread';
+      const db = getDb();
+      const [first, second, third, end] = report.cuts;
+      const [today, tomorrow] = report.days;
+      expect(rows.at(-1)?.id).toBe(end);
+      const between = (from: number, to: number) => rows.filter((row) => row.id > from && row.id <= to);
+      const fold = (from: number, to: number) => rollupSessionUsage(between(from, to), group.id, key);
+      const turns = () => db.all('SELECT date, sum(turns) AS turns FROM usage_daily GROUP BY date ORDER BY date');
+      const central = async () => ({
+        usage: await db.all('SELECT * FROM turn_usage ORDER BY id'),
+        daily: await db.all('SELECT * FROM usage_daily ORDER BY date, model'),
+        keys: await db.all('SELECT * FROM opencode2_usage_keys ORDER BY usage_key'),
+        watermark: await db.all('SELECT * FROM usage_rollup_state'),
+      });
+      expect(await fold(0, first)).toBe(between(0, first).length);
+      expect(await turns()).toEqual([{ date: today, turns: 2 }]);
+      expect(await fold(first, second)).toBe(between(first, second).length);
+      expect(await turns()).toEqual([{ date: today, turns: 4 }]);
+      const committed = await central();
+      await db.exec(`CREATE TRIGGER refuse_late BEFORE INSERT ON opencode2_usage_keys WHEN NEW.usage_key='${report.title}'
+        BEGIN SELECT RAISE(ABORT, 'central ledger offline'); END`);
+      await expect(fold(second, third)).rejects.toThrow('central ledger offline');
+      expect(await central()).toEqual(committed);
+      await db.exec('DROP TRIGGER refuse_late');
+      expect(await fold(second, third)).toBe(between(second, third).length);
+      expect(await turns()).toEqual([
+        { date: today, turns: 4 },
+        { date: tomorrow, turns: 0 },
+      ]);
+      expect(
+        await db.get(
+          `SELECT turn_id, turn_credit, usage_key, substr(ts,1,10) AS date FROM turn_usage
+          WHERE id=(SELECT ledger_id FROM opencode2_usage_keys WHERE usage_key=?)`,
+          report.title,
+        ),
+      ).toEqual({ turn_id: report.turns[0], turn_credit: 0, usage_key: null, date: tomorrow });
+      expect(await fold(third, end)).toBe(between(third, end).length);
+      expect(await turns()).toEqual([
+        { date: today, turns: 4 },
+        { date: tomorrow, turns: 5 },
+      ]);
+      const folded = await central();
+      expect(await rollupSessionUsage(rows, group.id, key)).toBe(0);
+      expect(await fold(second, third)).toBe(0);
+      expect(await central()).toEqual(folded);
+
+      const fixtureAmounts = ({ input, output, cacheRead, cacheWrite, cost }: Charge) => ({
+        input,
+        output,
+        cacheRead,
+        cacheWrite,
+        cost,
+      });
+      const byOwner = totals(report.charges, (c) => [c.turn, c.model], fixtureAmounts);
+      const charged = rows.filter((row) => row.usage_key?.startsWith('charge:'));
+      expect(totals(charged, (row) => [row.turn_id, row.model], ledgerAmounts)).toEqual(byOwner);
+      const ledger = await db.all<
+        Parameters<typeof ledgerAmounts>[0] & { turn_id: string | null; model: string | null }
+      >('SELECT * FROM turn_usage');
+      expect(totals(ledger, (row) => [row.turn_id, row.model], ledgerAmounts)).toEqual(byOwner);
+      const daily = await listUsageDaily({ agentGroupId: group.id });
+      expect(
+        totals(
+          daily,
+          (row) => [row.date, row.model],
+          (row) => ({
+            input: row.input_tokens!,
+            output: row.output_tokens!,
+            cacheRead: row.cache_read_tokens!,
+            cacheWrite: row.cache_write_tokens!,
+            cost: row.cost_usd!,
+          }),
+        ),
+      ).toEqual(totals(report.charges, (c) => [c.day, c.model ?? ''], fixtureAmounts));
+      expect(
+        await db.all(
+          'SELECT turn_id, sum(turn_credit) AS credit FROM turn_usage GROUP BY turn_id HAVING credit > 0 ORDER BY turn_id',
+        ),
+      ).toEqual([...report.turns].sort().map((turn_id) => ({ turn_id, credit: 1 })));
     } finally {
       out.close();
     }

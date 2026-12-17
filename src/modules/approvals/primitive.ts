@@ -46,7 +46,7 @@ import { getAdminsOfAgentGroup, getGlobalAdmins, getOwners, isOwnerAsync } from 
 import { displayNameAcrossBots } from '../../slack-user-identity.js';
 import { ensureUserDm, resolveUserChannelType } from '../permissions/user-dm.js';
 import { isOwnerOnly, ownerOnlyCardMayShowIn } from '../../owner-only.js';
-import { cardCopies, closeCardPlace, copyPlace, type CardPlace } from './card-copies.js';
+import { cardCopies, cardMessageGone, closeCardPlace, copyPlace, type CardPlace } from './card-copies.js';
 
 /**
  * Card value for the "Reject with reason…" button. Selecting it doesn't
@@ -562,6 +562,18 @@ export async function requestApprovalOutcome(opts: RequestApprovalOptions): Prom
     }
   }
 
+  // What goes before the card can take long enough to post that the card's own deadline has passed; a card posted
+  // then would offer an Approve nothing can honour.
+  if (opts.expiresAt && Date.parse(opts.expiresAt) <= Date.now()) {
+    await deletePendingApproval(approvalId);
+    log.warn('Approval card not posted: its deadline passed before it could be', { action, approvalId });
+    await notifyAgent(
+      session,
+      `${action} failed: the approval window ran out before the card could be posted to ${destination.label}.`,
+    );
+    return 'failed';
+  }
+
   try {
     const platformMsgId = await adapter.deliver(
       destination.channelType,
@@ -578,8 +590,21 @@ export async function requestApprovalOutcome(opts: RequestApprovalOptions): Prom
       undefined,
       destination.instance ?? undefined,
     );
-    if (platformMsgId) {
-      await updatePendingApprovalMessageId(approvalId, platformMsgId);
+    // A card whose row went while it posted (its deadline passed, its sweep found no message to close) is taken down,
+    // so no button is left that nothing can honour.
+    if (platformMsgId && !(await updatePendingApprovalMessageId(approvalId, platformMsgId))) {
+      await adapter
+        .deleteMessage?.(
+          destination.channelType,
+          destination.platformId,
+          destination.threadId,
+          platformMsgId,
+          destination.instance ?? undefined,
+        )
+        .catch((err: unknown) =>
+          log.warn('A card posted after its row was gone could not be taken down', { approvalId, err }),
+        );
+      return 'posted';
     }
   } catch (err) {
     await deletePendingApproval(approvalId);
@@ -846,22 +871,42 @@ export async function sweepHostApprovals(now = Date.now()): Promise<void> {
   }
 }
 
+/** True when every copy of the card was edited; a caller that must not lose the edit keeps its record and retries. */
+/**
+ * Closes every place the card is shown; false when one could not be. A place the platform no longer has counts as
+ * closed. `closed` names places already closed, which are skipped, and gains each one closed here.
+ */
 export async function editApprovalCard(
   approval: PendingApproval,
   newBody: string,
   adapter = getDeliveryAdapter(),
-): Promise<void> {
-  if (!adapter) return;
+  closed?: Set<string>,
+): Promise<boolean> {
+  if (!adapter) return false;
   // What follows the card's own title and question is the outcome; a body that rewrites them is the outcome whole.
   const head = [approval.title, approval.question].filter(Boolean).join('\n\n');
   const outcome = head && newBody.startsWith(`${head}\n\n`) ? newBody.slice(head.length + 2) : newBody;
+  let edited = true;
   for (const place of await cardLocations(approval)) {
+    const key = `${place.channelType} ${place.platformId} ${place.messageId}`;
+    if (closed?.has(key)) continue;
     try {
       await closeCardPlace(adapter, approval.approval_id, place, newBody, outcome);
+      closed?.add(key);
     } catch (err) {
+      if (cardMessageGone(err)) {
+        closed?.add(key);
+        log.info('Approval card already gone from its platform', {
+          approvalId: approval.approval_id,
+          messageId: place.messageId,
+        });
+        continue;
+      }
+      edited = false;
       log.warn('Failed to edit approval card', { approvalId: approval.approval_id, messageId: place.messageId, err });
     }
   }
+  return edited;
 }
 
 /** The longest resolution line a card edit appends; a card that budgets its own body reserves exactly this. */

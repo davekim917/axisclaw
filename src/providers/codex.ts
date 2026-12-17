@@ -53,6 +53,11 @@ export function buildContainerCodexConfig(): string {
     'multi_agent = true',
     'apps = false',
     '',
+    // A code-mode cell answers the model only when its tools finish, so a call held for an owner's approval keeps the
+    // model waiting for the answer, up to the guard hooks' timeout, rather than moving on and cancelling it.
+    '[features.code_mode]',
+    'default_exec_yield_time_ms = 3660000',
+    '',
     '[agents]',
     // No `default_subagent_reasoning_effort`, on purpose: a subagent inherits its spawner's effort unless the spawn or
     // its ROLE sets one, and each `/orchestrate` shim's role pins its own level.

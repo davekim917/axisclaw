@@ -6,7 +6,7 @@
  */
 import { createHash } from 'node:crypto';
 
-import { ENV_KEY_RE, type RenderTarget } from './targets.js';
+import { ENV_KEY_RE, type RenderResource, type RenderTarget } from './targets.js';
 
 type RenderMethod = 'POST' | 'PUT' | 'PATCH' | 'DELETE';
 
@@ -16,7 +16,16 @@ export interface RenderRequest {
   body: unknown;
 }
 
-type OpKind = 'env-set' | 'env-delete' | 'job' | 'auto-deploy' | 'domain-add' | 'domain-verify' | 'routes';
+export type OpKind =
+  | 'env-set'
+  | 'env-delete'
+  | 'job'
+  | 'restart'
+  | 'deploy'
+  | 'auto-deploy'
+  | 'domain-add'
+  | 'domain-verify'
+  | 'routes';
 
 export interface RenderClassification {
   tier: 'card' | 'deny';
@@ -47,7 +56,9 @@ interface OpSpec {
   /** `{id}` is a listed resource, `{key}` an env key, `{domain}` a domain name; other segments are literal. */
   template: string[];
   resourcePrefixes: string[];
-  body: (body: unknown) => string | null;
+  /** Why the listed resource refuses this operation, or null when it allows it. */
+  refusedOn?: (resource: RenderResource, id: string) => string | null;
+  body: (body: unknown, id: string) => string | null;
 }
 
 function isPlainObject(v: unknown): v is Record<string, unknown> {
@@ -60,7 +71,42 @@ function exactKeys(v: unknown, required: string[], optional: string[] = []): v i
   return required.every((k) => k in v) && keys.every((k) => required.includes(k) || optional.includes(k));
 }
 
+/** Whether Render runs this operation on this kind of resource at all, whatever the resource enables. */
+export function appliesTo(kind: OpKind, id: string): boolean {
+  return OPS.some((op) => op.kind === kind && op.resourcePrefixes.some((p) => id.startsWith(`${p}-`)));
+}
+
 const noBody = (b: unknown) => (b === undefined || b === null ? null : 'this operation takes no body');
+
+const notEnabled = (what: string, resource: RenderResource, id: string) =>
+  `${what} of ${resource.label} (${id}) are not enabled on this target; tell the operator instead of proposing one`;
+
+/** Render's create-deploy fields; an id or URL is held to characters a card shows as written. */
+const DEPLOY_FIELDS: Record<string, (v: unknown) => boolean> = {
+  buildId: (v) => typeof v === 'string' && /^[A-Za-z0-9_-]{1,64}$/.test(v),
+  clearCache: (v) => v === 'clear' || v === 'do_not_clear',
+  commitId: (v) => typeof v === 'string' && /^[0-9a-fA-F]{7,64}$/.test(v),
+  imageUrl: (v) => typeof v === 'string' && /^[A-Za-z0-9._/:@-]{1,512}$/.test(v),
+  deployMode: (v) => v === 'deploy_only' || v === 'build_and_deploy',
+};
+
+/** Render refuses these after approval, which would stop a batch after the calls before it ran. */
+function deployBodyProblem(b: unknown, id: string): string | null {
+  if (!exactKeys(b, [], Object.keys(DEPLOY_FIELDS)) || !Object.entries(b).every(([k, v]) => DEPLOY_FIELDS[k](v))) {
+    return 'a deploy body must be a JSON object holding only buildId, clearCache ("clear" or "do_not_clear"), commitId, imageUrl or deployMode ("deploy_only" or "build_and_deploy"); {} deploys the latest commit';
+  }
+  if (['buildId', 'commitId', 'imageUrl'].filter((k) => k in b).length > 1) {
+    return 'a deploy names at most one of buildId, commitId and imageUrl';
+  }
+  if ('buildId' in b && 'deployMode' in b) return 'Render does not take deployMode with buildId';
+  if (b.deployMode === 'deploy_only' && ['commitId', 'imageUrl', 'clearCache'].some((k) => k in b)) {
+    return 'Render does not take commitId, imageUrl or clearCache with deployMode "deploy_only", which rebuilds nothing';
+  }
+  if ('commitId' in b && id.startsWith('crn-')) {
+    return 'Render does not deploy a chosen commit of a cron job; leave commitId out';
+  }
+  return null;
+}
 
 const OPS: OpSpec[] = [
   {
@@ -83,6 +129,10 @@ const OPS: OpSpec[] = [
     method: 'POST',
     template: ['v1', 'services', '{id}', 'jobs'],
     resourcePrefixes: ['srv', 'crn'],
+    refusedOn: (r, id) =>
+      r.oneOffJobs === false
+        ? `one-off jobs on ${r.label} (${id}) are blocked at the gateway, so an approved card could not run them; tell the operator instead of proposing one`
+        : null,
     body: (b) =>
       exactKeys(b, ['startCommand'], ['planId']) &&
       typeof b.startCommand === 'string' &&
@@ -92,6 +142,22 @@ const OPS: OpSpec[] = [
           ? null
           : `a job body may be at most ${MAX_JOB_BODY_BYTES / 1024} KB`
         : 'the body must be {"startCommand": "<command>"} with an optional "planId"',
+  },
+  {
+    kind: 'restart',
+    method: 'POST',
+    template: ['v1', 'services', '{id}', 'restart'],
+    resourcePrefixes: ['srv'],
+    refusedOn: (r, id) => (r.restarts === true ? null : notEnabled('restarts', r, id)),
+    body: noBody,
+  },
+  {
+    kind: 'deploy',
+    method: 'POST',
+    template: ['v1', 'services', '{id}', 'deploys'],
+    resourcePrefixes: ['srv', 'crn'],
+    refusedOn: (r, id) => (r.deploys === true ? null : notEnabled('deploys', r, id)),
+    body: deployBodyProblem,
   },
   {
     kind: 'auto-deploy',
@@ -193,13 +259,9 @@ function classifyCall(target: RenderTarget, raw: unknown): RenderClassification 
     if (!op.resourcePrefixes.some((p) => m.id.startsWith(`${p}-`))) {
       return deny(`this operation does not apply to resource ${m.id}`);
     }
-    const resource = target.resources[m.id];
-    if (op.kind === 'job' && resource.oneOffJobs === false) {
-      return deny(
-        `one-off jobs on ${resource.label} (${m.id}) are blocked at the gateway, so an approved card could not run them; tell the operator instead of proposing one`,
-      );
-    }
-    const bodyProblem = op.body(body);
+    const refused = op.refusedOn?.(target.resources[m.id], m.id);
+    if (refused) return deny(refused);
+    const bodyProblem = op.body(body, m.id);
     if (bodyProblem) return deny(bodyProblem);
     return {
       tier: 'card',

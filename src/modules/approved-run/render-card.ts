@@ -23,6 +23,22 @@ function plainSentence(target: RenderTarget, c: RenderClassification, key: Buffe
       return `Deletes env var \`${c.key}\` from ${where(target, r)}. Its value is gone once this runs.`;
     case 'job':
       return `Runs a one-off job on ${where(target, r)}, with that service's full environment, secrets included. Its output lands in job logs the agents' own key can read, so a command that prints the environment hands them every secret.`;
+    case 'restart':
+      return `Restarts ${where(target, r)} with the commit and env var values its running instance has: env vars changed since its last deploy stay unapplied, which takes a deploy. Work in flight on its instances can be cut off.`;
+    case 'deploy': {
+      const what =
+        typeof body?.buildId === 'string'
+          ? `the existing build \`${body.buildId}\``
+          : body?.deployMode === 'deploy_only'
+            ? 'its last successful build again, without rebuilding,'
+            : typeof body?.commitId === 'string'
+              ? `commit \`${body.commitId}\``
+              : typeof body?.imageUrl === 'string'
+                ? `image \`${body.imageUrl}\``
+                : 'the latest commit on its connected branch (or its configured image)';
+      const cache = body?.clearCache === 'clear' ? ', clearing the build cache first' : '';
+      return `Deploys ${what} to ${where(target, r)}${cache}, replacing what runs now; undoing it means deploying the earlier version again.`;
+    }
     case 'auto-deploy':
       return `Turns auto-deploy ${body?.autoDeploy === 'yes' ? 'on' : 'off'} for ${where(target, r)}.`;
     case 'domain-add':
@@ -69,7 +85,7 @@ export function renderCardQuestion(
     const calls = c.calls;
     const sentences = [...new Set(calls.map((call) => plainSentence(target, call, maskKey)))];
     const blocks = calls.map((call, i) => `${i + 1}. ${shownBlock(target, call, maskKey)}`);
-    const meta = `${ref} · ${calls.length} calls · on approval: the host sends them once each, in this order, as the target's Admin key, without waiting for a job one starts to finish; it stops at the first call Render refuses or does not answer, which is reported as unknown and never resent`;
+    const meta = `${ref} · ${calls.length} calls · on approval: the host sends them once each, in this order, as the target's Admin key, without waiting for a job or deploy one starts to finish; it stops at the first call Render refuses or does not answer, which is reported as unknown and never resent`;
     parts = [...sentences, meta, '```\n' + blocks.join('\n\n') + '\n```', foot];
   } else {
     const meta = `${ref} · on approval: the host sends this one request once, as the target's Admin key; a lost answer is reported as unknown and never resent`;
@@ -93,7 +109,7 @@ function callLine(c: RenderClassification, n: number, r: RenderCallResult | unde
   if (!r) return `· ${call}: not sent`;
   if (r.kind === 'ok') {
     const jobId = jobIdOf(c, r.body);
-    return `✓ ${call}: done (HTTP ${r.status}${jobId ? `, job \`${jobId}\`` : ''})`;
+    return `✓ ${call}: ${c.op === 'deploy' ? 'deploy started' : 'done'} (HTTP ${r.status}${jobId ? `, job \`${jobId}\`` : ''})`;
   }
   if (r.kind === 'failed') return `✗ ${call}: Render refused it (HTTP ${r.status}); nothing changed`;
   return `? ${call}: outcome unknown (${r.detail})`;
@@ -139,7 +155,9 @@ export function renderRunReport(
     case 'refused':
       return `${head}: nothing was sent. ${result.detail}`;
     case 'ok':
-      return `${head}: done (HTTP ${result.status}).`;
+      return c.op === 'deploy'
+        ? `${head}: deploy started (HTTP ${result.status}); it builds and goes live, or fails, in Render.`
+        : `${head}: done (HTTP ${result.status}).`;
     case 'failed':
       return `${head}: Render refused it (HTTP ${result.status}); nothing changed. A retry is a new proposal.`;
     case 'unknown':

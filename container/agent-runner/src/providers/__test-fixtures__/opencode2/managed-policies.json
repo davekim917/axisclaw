@@ -1,0 +1,97 @@
+[
+  {
+    "action": "tool.use",
+    "resource": "*",
+    "effect": "deny"
+  },
+  {
+    "action": "tool.use",
+    "resource": "edit:*",
+    "effect": "allow"
+  },
+  {
+    "action": "tool.use",
+    "resource": "external_directory:*",
+    "effect": "allow"
+  },
+  {
+    "action": "tool.use",
+    "resource": "glob:*",
+    "effect": "allow"
+  },
+  {
+    "action": "tool.use",
+    "resource": "grep:*",
+    "effect": "allow"
+  },
+  {
+    "action": "tool.use",
+    "resource": "read:*",
+    "effect": "allow"
+  },
+  {
+    "action": "tool.use",
+    "resource": "shell:*",
+    "effect": "allow"
+  },
+  {
+    "action": "tool.use",
+    "resource": "skill:*",
+    "effect": "allow"
+  },
+  {
+    "action": "tool.use",
+    "resource": "subagent:*",
+    "effect": "allow"
+  },
+  {
+    "action": "tool.use",
+    "resource": "webfetch:*",
+    "effect": "allow"
+  },
+  {
+    "action": "tool.use",
+    "resource": "websearch:*",
+    "effect": "allow"
+  },
+  {
+    "action": "tool.use",
+    "resource": "catalog_inspect:*",
+    "effect": "allow"
+  },
+  {
+    "action": "tool.use",
+    "resource": "catalog_report_v2:*",
+    "effect": "allow"
+  },
+  {
+    "action": "tool.use",
+    "resource": "catalog_list-items:*",
+    "effect": "allow"
+  },
+  {
+    "action": "tool.use",
+    "resource": "question:*",
+    "effect": "deny"
+  },
+  {
+    "action": "tool.use",
+    "resource": "todowrite:*",
+    "effect": "deny"
+  },
+  {
+    "action": "experimental.permission.save",
+    "resource": "*",
+    "effect": "deny"
+  },
+  {
+    "action": "websearch.use",
+    "resource": "*",
+    "effect": "deny"
+  },
+  {
+    "action": "websearch.use",
+    "resource": "exa",
+    "effect": "allow"
+  }
+]

@@ -1,30 +1,35 @@
 /**
- * Run by the codex shim and codex-exec.sh, under their lock, before each codex call in a container that deferred
- * plugin registration: the first run registers, later ones only confirm. Prints the home codex may run in; a non-zero
- * exit refuses the call.
+ * The shell side of the Codex launch gate, run by the codex shim and codex-exec.sh in a container.
+ *   (no arguments)   under their lock, before a peer codex call: registers the runtime home's plugins unless this
+ *                    container already did, then prints the home codex may run in.
+ *   --check <home>   before any launch: `requireRegisteredCodexHome`, never registering.
+ * A non-zero exit refuses the call.
  */
-import fs from 'fs';
 import path from 'path';
 
-import { PLUGINS_REGISTERED_MARKER, RUNTIME_CODEX_DIR } from './codex-home-sentinel.js';
+import { codexHomeRegistered, requireRegisteredCodexHome, RUNTIME_CODEX_DIR } from './codex-home-sentinel.js';
+
+/** The runtime home once its plugins are registered: registers them unless this container already did; throws to refuse. */
+export async function registeredCodexHome(home: string = RUNTIME_CODEX_DIR): Promise<string> {
+  if (codexHomeRegistered(home)) return home;
+  const { completeDeferredCodexRegistration } = await import('./codex-companion-setup.js');
+  // The caller's PATH leads with the codex shim; registration spawns the real binary codex-exec.sh resolved.
+  const realCodex = process.env.CODEX_REAL_BIN;
+  if (realCodex) process.env.PATH = `${path.dirname(realCodex)}:${process.env.PATH ?? ''}`;
+  return completeDeferredCodexRegistration({ home });
+}
 
 if (import.meta.main) {
-  if (fs.existsSync(path.join(RUNTIME_CODEX_DIR, PLUGINS_REGISTERED_MARKER))) {
-    process.stdout.write(`${RUNTIME_CODEX_DIR}\n`);
-    process.exit(0);
-  }
   try {
-    const { completeDeferredCodexRegistration } = await import('./codex-companion-setup.js');
-    // The caller's PATH leads with the codex shim; registration spawns the real binary codex-exec.sh resolved.
-    const realCodex = process.env.CODEX_REAL_BIN;
-    if (realCodex) process.env.PATH = `${path.dirname(realCodex)}:${process.env.PATH ?? ''}`;
-    const home = completeDeferredCodexRegistration();
-    process.stdout.write(`${home}\n`);
+    if (process.argv[2] === '--check') {
+      const home = process.argv[3];
+      if (!home) throw new Error('--check needs a Codex home');
+      requireRegisteredCodexHome(home);
+    } else {
+      process.stdout.write(`${await registeredCodexHome()}\n`);
+    }
   } catch (err) {
-    console.error(
-      `codex: refused — Codex plugin registration did not complete in this container, so codex will not run on a ` +
-        `home without its plugins and hooks: ${err instanceof Error ? err.message : String(err)}`,
-    );
+    console.error(`codex: refused — ${err instanceof Error ? err.message : String(err)}`);
     process.exit(1);
   }
 }

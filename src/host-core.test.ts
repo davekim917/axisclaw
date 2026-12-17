@@ -239,6 +239,73 @@ describe('session manager', () => {
     expect(fs.existsSync(path.join(victimDir, 'keep.txt'))).toBe(true);
   });
 
+  it.each([['the outbox dir', (outboxRoot: string, outside: string) => fs.symlinkSync(outside, outboxRoot)]])(
+    'refuses to delete through a link planted at %s, touching nothing outside',
+    (_label, plant) => {
+      initSessionFolder('ag-1', 'sess-test');
+      const outboxRoot = path.join(sessionDir('ag-1', 'sess-test'), 'outbox');
+      fs.rmSync(outboxRoot, { recursive: true, force: true });
+      const outside = path.join(TEST_DIR, 'host-home');
+      fs.mkdirSync(path.join(outside, 'nanoclaw-v2'), { recursive: true });
+      fs.writeFileSync(path.join(outside, 'nanoclaw-v2', 'keep.txt'), 'live install');
+      plant(outboxRoot, outside);
+
+      clearOutbox('ag-1', 'sess-test', 'nanoclaw-v2');
+
+      expect(fs.readFileSync(path.join(outside, 'nanoclaw-v2', 'keep.txt'), 'utf8')).toBe('live install');
+    },
+  );
+
+  it('refuses a message-dir link even when it points at another message inside the outbox', () => {
+    initSessionFolder('ag-1', 'sess-test');
+    const outboxRoot = path.join(sessionDir('ag-1', 'sess-test'), 'outbox');
+    fs.mkdirSync(path.join(outboxRoot, 'msg-other'), { recursive: true });
+    fs.writeFileSync(path.join(outboxRoot, 'msg-other', 'keep.txt'), 'another message');
+    fs.symlinkSync(path.join(outboxRoot, 'msg-other'), path.join(outboxRoot, 'msg-link'));
+
+    clearOutbox('ag-1', 'sess-test', 'msg-link');
+
+    expect(fs.readFileSync(path.join(outboxRoot, 'msg-other', 'keep.txt'), 'utf8')).toBe('another message');
+  });
+
+  it('clears a controller send staged under its key#attempt id', () => {
+    initSessionFolder('ag-1', 'sess-test');
+    const dir = path.join(sessionDir('ag-1', 'sess-test'), 'outbox', 'run-1:fire-2#1');
+    fs.mkdirSync(dir, { recursive: true });
+    fs.writeFileSync(path.join(dir, 'report.pdf'), 'pdf');
+
+    clearOutbox('ag-1', 'sess-test', 'run-1:fire-2#1');
+
+    expect(fs.existsSync(dir)).toBe(false);
+  });
+
+  it('never throws for a malformed id read from the mailbox', () => {
+    initSessionFolder('ag-1', 'sess-test');
+    expect(() => clearOutbox('ag-1', 'sess-test', null as unknown as string)).not.toThrow();
+  });
+
+  it('clears a send the CLI staged under a leading-dot id', () => {
+    initSessionFolder('ag-1', 'sess-test');
+    const dir = path.join(sessionDir('ag-1', 'sess-test'), 'outbox', '.report#1');
+    fs.mkdirSync(dir, { recursive: true });
+    fs.writeFileSync(path.join(dir, 'report.pdf'), 'pdf');
+
+    clearOutbox('ag-1', 'sess-test', '.report#1');
+
+    expect(fs.existsSync(dir)).toBe(false);
+  });
+
+  it.each(['.', '..', 'a/b'])('refuses message id %s, leaving the outbox and session in place', (id) => {
+    initSessionFolder('ag-1', 'sess-test');
+    const outboxRoot = path.join(sessionDir('ag-1', 'sess-test'), 'outbox');
+    fs.mkdirSync(path.join(outboxRoot, 'a', 'b'), { recursive: true });
+    fs.writeFileSync(path.join(outboxRoot, 'a', 'b', 'keep.txt'), 'keep');
+
+    clearOutbox('ag-1', 'sess-test', id);
+
+    expect(fs.readFileSync(path.join(outboxRoot, 'a', 'b', 'keep.txt'), 'utf8')).toBe('keep');
+  });
+
   it('should still read and clear normal basename outbox files', async () => {
     initSessionFolder('ag-1', 'sess-test');
     const dir = sessionDir('ag-1', 'sess-test');

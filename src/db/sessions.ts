@@ -611,15 +611,17 @@ export async function markPendingApprovalDelivered(
   return result.changes > 0;
 }
 
+/** False when the row is gone: the card was answered or expired while it was being posted. */
 export async function updatePendingApprovalMessageId(
   approvalId: string,
   platformMessageId: string | null,
-): Promise<void> {
-  await getDb().run(
+): Promise<boolean> {
+  const result = await getDb().run(
     'UPDATE pending_approvals SET platform_message_id = ? WHERE approval_id = ?',
     platformMessageId,
     approvalId,
   );
+  return result.changes > 0;
 }
 
 export async function updatePendingApprovalQuestion(approvalId: string, question: string): Promise<void> {
@@ -680,8 +682,9 @@ export async function transitionPendingApprovalStatus(
  * row was no longer pending (another response won).
  */
 export async function markApprovalAwaitingReason(approvalId: string, expiresAt: string): Promise<boolean> {
+  // A card past its own deadline is claimed by nothing, a reject with reason included.
   const result = await getDb().run(
-    "UPDATE pending_approvals SET status = 'awaiting_reason', expires_at = ? WHERE approval_id = ? AND status = 'pending'",
+    "UPDATE pending_approvals SET status = 'awaiting_reason', expires_at = ? WHERE approval_id = ? AND status = 'pending' AND (expires_at IS NULL OR julianday(expires_at) > julianday('now'))",
     expiresAt,
     approvalId,
   );
@@ -718,6 +721,20 @@ export async function getExpiredAwaitingReasonApprovals(nowIso: string): Promise
 
 export async function deletePendingApproval(approvalId: string): Promise<void> {
   await getDb().run('DELETE FROM pending_approvals WHERE approval_id = ?', approvalId);
+}
+
+/**
+ * Deletes the row only while it still names the card and copies the caller closed: a message id saved since keeps it
+ * for the caller's next pass, and a save after the delete finds no row and its poster takes the card down.
+ */
+export async function deletePendingApprovalIfUnchanged(approval: PendingApproval): Promise<boolean> {
+  const result = await getDb().run(
+    'DELETE FROM pending_approvals WHERE approval_id = ? AND platform_message_id IS ? AND card_copies IS ?',
+    approval.approval_id,
+    approval.platform_message_id,
+    approval.card_copies,
+  );
+  return result.changes > 0;
 }
 
 export async function getPendingApprovalsByAction(action: string): Promise<PendingApproval[]> {

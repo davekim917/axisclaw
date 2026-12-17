@@ -12,7 +12,9 @@ import path from 'node:path';
 import { z } from 'zod';
 
 import { memoryContextForSessionStart, type MemorySessionHookRegistration } from '../memory/session-hook.js';
+import { CODEX_SHIM_DIR, withCodexShimPath } from '../codex-shim-path.js';
 import { appendActiveRuntimeContext } from '../runtime-context.js';
+import { GATE_HOOK_KILL_MARGIN_S, MAX_GATE_WAIT_MS } from '../gate-wait.js';
 import { AGY_WORKSPACE_CUSTOMIZATION_DIRS } from './agy-workspace-dirs.js';
 import { AGY_EFFORTS, AGY_MODEL_RE } from './model-vocabulary.js';
 import { recordContextTokens } from '../turn-status.js';
@@ -38,7 +40,8 @@ const AGY_HOOKS_PATH = '/home/node/.gemini/config/hooks.json';
 export const AGY_GUARD_COMMAND =
   '/usr/bin/env -u BUN_OPTIONS -u BUN_INSPECT -u BUN_INSPECT_CONNECT_TO -u BUN_INSPECT_NOTIFY -u BUN_INSPECT_PRELOAD -u BUN_RUNTIME_TRANSPILER_CACHE_PATH -u NODE_OPTIONS -u NODE_PATH -u LD_PRELOAD -u LD_AUDIT -u LD_LIBRARY_PATH /bin/bash /workspace/plugins/bootstrap/plugins/workflow-agents/hooks/agy-guard.sh PreToolUse';
 const ABORT_KILL_GRACE_MS = 10_000;
-const AGY_GUARD_TIMEOUT_S = 3660;
+/** Above the bootstrap supervisor's watchdog and the approval wait it names, both derived from this value. */
+const AGY_GUARD_TIMEOUT_S = MAX_GATE_WAIT_MS / 1000 + GATE_HOOK_KILL_MARGIN_S;
 const GUARD_PROBE_TIMEOUT_MS = 60_000;
 /** A call every guard policy refuses; the probe proves the registered command runs and denies. */
 const GUARD_PROBE_CALL = { name: 'run_command', args: { CommandLine: 'rm -rf /workspace/agent' } };
@@ -181,11 +184,12 @@ export class AgyProvider implements AgentProvider {
   private readonly binary: string;
   private readonly hooksPath: string;
   private readonly guardCommand: string;
+  private readonly codexShimDir: string;
   private memorySessionHook?: MemorySessionHookRegistration;
 
   constructor(
     options: ProviderOptions = {},
-    internals: { binary?: string; hooksPath?: string; guardCommand?: string } = {},
+    internals: { binary?: string; hooksPath?: string; guardCommand?: string; codexShimDir?: string } = {},
   ) {
     const raw: Record<string, unknown> = { ...(options.providerConfig ?? {}) };
     if (raw.model === undefined && options.model && AGY_MODEL_RE.test(options.model)) raw.model = options.model;
@@ -198,6 +202,7 @@ export class AgyProvider implements AgentProvider {
     this.binary = internals.binary ?? AGY_BINARY;
     this.hooksPath = internals.hooksPath ?? AGY_HOOKS_PATH;
     this.guardCommand = internals.guardCommand ?? AGY_GUARD_COMMAND;
+    this.codexShimDir = internals.codexShimDir ?? CODEX_SHIM_DIR;
   }
 
   registerMemorySessionHook(hook: MemorySessionHookRegistration): void {
@@ -254,6 +259,7 @@ export class AgyProvider implements AgentProvider {
     const binary = this.binary;
     const hooksPath = this.hooksPath;
     const guardCommand = this.guardCommand;
+    const codexShimDir = this.codexShimDir;
     const mapper = createAgyStreamMapper(model);
 
     const writeNext = () => {
@@ -272,7 +278,11 @@ export class AgyProvider implements AgentProvider {
       if (refusal) throw new Error(`agy refused to start: ${refusal}`);
       const proc = spawn(binary, args, {
         cwd: input.cwd,
-        env: { ...stripMcpHeaderOnlySecrets(process.env), AGY_CLI_DISABLE_AUTO_UPDATE: 'true' },
+        env: {
+          ...stripMcpHeaderOnlySecrets(process.env),
+          PATH: withCodexShimPath(process.env.PATH, codexShimDir),
+          AGY_CLI_DISABLE_AUTO_UPDATE: 'true',
+        },
         stdio: ['pipe', 'pipe', 'pipe'],
       });
       child = proc;

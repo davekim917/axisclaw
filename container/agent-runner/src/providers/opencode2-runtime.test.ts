@@ -912,6 +912,22 @@ describe('registered OpenCode 2 query', () => {
     await expect(consume(q.events)).rejects.toBeInstanceOf(ProviderRequestRejectedError);
     expect(f.session.prompt).toHaveBeenCalledTimes(1);
   });
+  it('sends the Active Runtime update whenever it differs from what the session was last told', async () => {
+    const efforts = [undefined, 'high', undefined, undefined];
+    const deliveries = efforts.map(() => event(delivery.type));
+    const f = fixture(...deliveries.map((first) => [connected, first, ended('ok'), done]));
+    const provider = registered(f);
+    for (const [turn, effort] of efforts.entries()) {
+      const q = provider.query({ ...input, continuation: turn ? sessionID : undefined, effort });
+      Object.assign(deliveries[turn].data, { inboxID: q.initialPromptId });
+      q.end();
+      await consume(q.events);
+    }
+    const updates = f.session.prompt.mock.calls.map(([sent]) =>
+      String((sent as { text?: string }).text).includes('Active Runtime update'),
+    );
+    expect(updates).toEqual([false, true, true, false]);
+  });
   it('never fabricates a successful response for an empty result', async () => {
     const first = event(delivery.type);
     const f = fixture([connected, first, done]);

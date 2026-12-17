@@ -516,6 +516,27 @@ describe('sendCardPointer', () => {
       ]);
     });
 
+    it('posts no copy once what goes before it has used up the time left on the card', async () => {
+      humanSays('U0REQ');
+      const approvalId = await card();
+      await getDb().run(
+        'UPDATE pending_approvals SET expires_at = ? WHERE approval_id = ?',
+        new Date(Date.now() + 40).toISOString(),
+        approvalId,
+      );
+      sent = [];
+      setDeliveryAdapter({
+        async deliver(_channelType, platformId, _threadId, _kind, content, files) {
+          sent.push({ platformId, content: JSON.parse(content) as Record<string, unknown> });
+          if (files) await new Promise((resolve) => setTimeout(resolve, 80));
+          return 'pm-dm';
+        },
+        async deleteMessage() {},
+      });
+      await sendCardPointer(approvalId, session, BEFORE);
+      expect(sent.filter((d) => d.content.type === 'ask_question')).toEqual([]);
+    });
+
     it('posts no copy when it cannot post it, only the link to the card where it is', async () => {
       humanSays('U0REQ');
       const approvalId = await card();

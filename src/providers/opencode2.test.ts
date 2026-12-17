@@ -7,9 +7,12 @@ import { CONTAINER_PLUGINS_DIR, type McpServerConfig } from '../container-config
 import { log } from '../log.js';
 import { pinMountSources } from '../mount-source-gate.js';
 import { sessionHostStateDirFor } from '../session-manager.js';
+import { agentRunnerSourcePath } from '../agent-runner-source.js';
+import { TASK_LIST_ENABLED } from '../config.js';
 import { enforceHermeticity } from '../test-hermeticity.js';
 import { openCode2PackageDigest } from '../templates/plugin-package-snapshot.js';
 import { stageOpenCodeXdg } from './opencode.js';
+import { openCode2McpAction, openCode2ToolPolicies } from './opencode2.js';
 import './index.js';
 import { grant, testContribution, trustedMounts } from './__test-fixtures__/opencode2.js';
 
@@ -161,7 +164,29 @@ describe('OpenCode 2 host admission', () => {
       ...['nanoclaw', 'catalog', 'local'].map((resource) => ({ action: 'mcp.use', resource, effect: 'allow' })),
       { action: 'plugin.use', resource: '*', effect: 'deny' },
       ...config.plugins.map((resource: string) => ({ action: 'plugin.use', resource, effect: 'allow' })),
+      { action: 'tool.use', resource: '*', effect: 'deny' },
+      ...[
+        'edit',
+        'external_directory',
+        'glob',
+        'grep',
+        'read',
+        'shell',
+        'skill',
+        'subagent',
+        'webfetch',
+        'websearch',
+        ...(TASK_LIST_ENABLED ? [] : ['todowrite']),
+        'catalog_inspect',
+        'local_read',
+      ].map((action) => ({ action: 'tool.use', resource: action + ':*', effect: 'allow' })),
+      { action: 'tool.use', resource: 'question:*', effect: 'deny' },
+      ...(TASK_LIST_ENABLED ? [{ action: 'tool.use', resource: 'todowrite:*', effect: 'deny' }] : []),
+      { action: 'experimental.permission.save', resource: '*', effect: 'deny' },
+      { action: 'websearch.use', resource: '*', effect: 'deny' },
+      { action: 'websearch.use', resource: 'exa', effect: 'allow' },
     ]);
+    expect(config.websearch).toEqual({ provider: 'exa' });
     expect(config.mcp.servers.catalog).toEqual({
       type: 'local',
       command: [sealed + '/catalog/run', '--stdio'],
@@ -405,5 +430,26 @@ describe('OpenCode 2 host admission', () => {
       alias,
     ].map((hostPath) => ({ hostPath, containerPath: '/other', readonly: false }));
     expect(pinMountSources(attempts, [], 'peer', root)).toEqual([]);
+  });
+});
+
+describe('OpenCode 2 managed tool policy', () => {
+  it('names MCP actions as OpenCode does and moves task-list tools between allow and deny', () => {
+    expect(openCode2McpAction('mail.box', 'send.v2')).toBe('mail_box_send_v2');
+    const off = openCode2ToolPolicies(false, []);
+    expect(off).toContainEqual({ action: 'tool.use', resource: 'todowrite:*', effect: 'allow' });
+    expect(off).not.toContainEqual({ action: 'tool.use', resource: 'todowrite:*', effect: 'deny' });
+  });
+
+  it('renders exactly the policy the live-path test mounts on the real CLI', () => {
+    const fixture = path.join(
+      agentRunnerSourcePath(),
+      'providers',
+      '__test-fixtures__',
+      'opencode2',
+      'managed-policies.json',
+    );
+    const granted = ['inspect', 'report.v2', 'list-items'].map((tool) => openCode2McpAction('catalog', tool));
+    expect(openCode2ToolPolicies(true, granted)).toEqual(JSON.parse(fs.readFileSync(fixture, 'utf8')));
   });
 });

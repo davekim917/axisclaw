@@ -762,8 +762,10 @@ describe('storage-manager.ts / storage-activity.ts contain no literal seam call'
       'src/modules/mailbox/index.ts': ['resolveInboundDbPath', 'sessionMailboxDir', 'sessionMailboxPath'],
       'src/repository-workspaces.ts': ['listTopicCheckouts', 'resolveRepositoryWorkUnit'],
       'src/session-manager.ts': [
+        'assertSessionHostStatePaths',
         'removeSessionHostState',
         'sessionHostStateDirFor',
+        'sessionHostStatePathProblem',
         'sessionsBaseDir',
         'threadsBaseDir',
         'threadWorktreeDir',
@@ -817,11 +819,8 @@ describe('worktree-cleanup.ts contains no literal seam call, and the only contai
   // rather than walked or classified against a curated module set.
   it('worktree-cleanup.ts imports exactly this complete relative-import manifest', () => {
     expect(collectRelativeImportManifest('src/worktree-cleanup.ts')).toEqual({
-      // #669: cleanup asks Git where a canonical's and its admin dirs' common
-      // dir resolves before acting on them. That module imports only safe-git.
-      'src/canonical-git-commondir.ts': ['gitCommonDirIs'],
       'src/checkout-proof-worker.ts': ['openCheckoutProofs'],
-      'src/checkout-proof.ts': ['git', 'isWorktreeLocked', 'provenDisposable', 'safeDirectories'],
+      'src/checkout-proof.ts': ['isWorktreeLocked', 'provenDisposable', 'safeDirectories'],
       'src/config.ts': ['DATA_DIR', 'GROUPS_DIR'],
       'src/container-mounts.ts': ['mountRelation', 'relationToMounts', 'runningContainerMounts'],
       'src/container-runner.ts': ['isContainerRunning', 'isContainerSpawning'],
@@ -840,10 +839,7 @@ describe('worktree-cleanup.ts contains no literal seam call, and the only contai
       'src/repository-workspaces.ts': [
         'canonicalRepoDir',
         'checkoutInheritedTagsPath',
-        'defaultTopicBranch',
-        'ensureRepositoryLock',
         'listTopicCheckouts',
-        'parseCheckoutDirName',
         'readCheckoutInheritedTags',
         'resolveRepositoryWorkUnit',
         'topicStateDir',
@@ -852,7 +848,6 @@ describe('worktree-cleanup.ts contains no literal seam call, and the only contai
         'withHostRepositoryLock',
         'withRepositoryLifecycleClaims',
       ],
-      'src/safe-git.ts': ['safeGitArgs', 'safeGitEnv'],
       'src/storage-manager.ts': ['dirSizeBytes', 'sessionWasReclaimed'],
     });
   });

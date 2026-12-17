@@ -290,6 +290,12 @@ export interface AgentQuery {
    */
   backgroundForegroundTools?(minAgeMs: number): number;
 
+  /**
+   * Main-thread tool calls still running, so a preemption can wait for a tool boundary. Providers that cannot see their
+   * own tool calls omit it, and a preemption then stops them at once.
+   */
+  foregroundToolsInFlight?(): { tool: string; ageMs: number }[];
+
   /** Signal that no more input will be sent. */
   end(): void;
 

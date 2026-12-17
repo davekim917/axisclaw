@@ -992,8 +992,8 @@ commit_groups() {
 [ -d "$GROUPS_DIR/.git" ] && commit_groups
 say "groups: $GROUPS_RESULT"
 
-# Topic checkouts are container-writable, so this script never runs git in
-# them: the TS module does, read-only and on the hardened host-git path. It
+# Topic checkouts are container-writable, so no host git runs in them: the TS
+# module only lists them in the manifest until that git runs sandboxed. It
 # runs after groups/ so that a slow or stalled topic cannot cost that commit.
 TOPICS_RESULT=""
 if [ -n "${GIT_SAFETY_TOPIC_CHECKOUTS:-}" ]; then

@@ -610,6 +610,22 @@ describe('matcher normalization — the three events that DROP it', () => {
   });
 });
 
+describe('a command handler with onFailure', () => {
+  const handler = { type: 'command' as const, command: 'bash /x/guard.sh PreToolUse', timeout: 14460 };
+  // Measured with codex 0.177.3 hooks/list over a hooks.json holding exactly this handler, once per row.
+  it.each([
+    ['none', undefined, 'sha256:e6de66671cfad6e8bf4c44a043e43abec9ce425f93b85385f3862c0374244bd9'],
+    ['block', 'block', 'sha256:d4ee4680b852b7bea254e24cb724462f54a81ce85c7cd9b2faef84c8a13576c4'],
+    ['continue', 'continue', 'sha256:b5858e9cefee906e8e6f452db29e352a34e636cfbfee5d0042ea6435f99c861e'],
+  ])('matches the measured hash with onFailure %s', (_what, onFailure, expected) => {
+    expect(codexHookTrustHash('PreToolUse', onFailure ? { ...handler, onFailure } : handler)).toBe(expected);
+  });
+
+  it('gets no trust entry for a policy codex would refuse to read', () => {
+    expect(codexHookTrustHash('PreToolUse', { ...handler, onFailure: 'deny' })).toBeNull();
+  });
+});
+
 describe('mcp_tool handlers', () => {
   it('matches the measured hash for a bare mcp_tool handler', () => {
     expect(

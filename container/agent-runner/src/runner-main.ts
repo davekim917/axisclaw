@@ -82,6 +82,11 @@ export interface AgentBootHandoff {
 /** Expects index.ts to have started the mailbox, and stops it after this returns. */
 export async function runAgent(handoff: AgentBootHandoff = {}): Promise<void> {
   const config = loadConfig();
+  const openCode2Lease =
+    handoff.openCode2Lease ??
+    (config.provider.toLowerCase() === 'opencode2'
+      ? (await import('./providers/opencode2-opener.js')).openCode2Opener()
+      : undefined);
   setSourceRecording(config.sourcesFooter);
   // Start before any provider snapshots process.env; the service reads the current runner env per request.
   let reviewService: Awaited<ReturnType<typeof startClaudeReviewService>> | undefined;
@@ -100,7 +105,7 @@ export async function runAgent(handoff: AgentBootHandoff = {}): Promise<void> {
     await reviewService?.stop();
   };
   let handlingSignal = false;
-  const leaseLifetime = handoff.openCode2Lease ? new AbortController() : undefined;
+  const leaseLifetime = openCode2Lease ? new AbortController() : undefined;
   const stopForSignal = (signal: NodeJS.Signals) => {
     if (handlingSignal) return;
     handlingSignal = true;
@@ -255,10 +260,10 @@ export async function runAgent(handoff: AgentBootHandoff = {}): Promise<void> {
     assistantName: config.assistantName || undefined,
     mcpServers,
     env: { ...process.env },
-    ...(providerName === 'opencode2' && handoff.openCode2Lease && leaseLifetime
+    ...(providerName === 'opencode2' && openCode2Lease && leaseLifetime
       ? {
           openCode2: (await import('./modules/mailbox/opencode2.js')).openCode2RunnerBindings(
-            handoff.openCode2Lease,
+            openCode2Lease,
             leaseLifetime.signal,
           ),
         }

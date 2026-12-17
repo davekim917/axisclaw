@@ -18,6 +18,13 @@ import { ProviderAdmissionDeferredError, ProviderRequestRejectedError } from './
 import type { AgentProvider, ProviderEvent, ProviderOptions, PromptAttachment, PromptOrigin } from './types.js';
 
 const SHUTDOWN_MS = 15_000;
+
+// OpenCode 2's edit, write and patch tools return no language-server diagnostics, unlike the 1.x tools.
+export const OPENCODE2_EDIT_CHECKS = [
+  '## Checking your edits',
+  "Your edit, write and patch tools do not report type or lint errors. After changing code, run the project's own typecheck and lint before you hand off or open a pull request, fix what they report, and rerun both until they pass.",
+  'In your handoff, name each check you ran and its result. Say plainly when a check was unavailable or is still failing; never imply a check passed that you did not run.',
+].join('\n');
 type Charges = Pick<ReturnType<typeof openCode2ChargeSource>, 'enroll' | 'advance' | 'drainIdle'>;
 
 export type OpenCode2Options = ProviderOptions & {
@@ -51,6 +58,8 @@ function provider(options: OpenCode2Options): AgentProvider {
     bindings.lifetime.addEventListener('abort', () => clearInterval(timer), { once: true });
   }
   let memory = false;
+  // The Active Runtime each session was last told, by its server's instructions or an in-prompt update.
+  const told = new Map<string, string>();
   return {
     supportsNativeSlashCommands: false,
     isSessionInvalid: (error) => error instanceof InvalidOpenCode2Session,
@@ -66,9 +75,13 @@ function provider(options: OpenCode2Options): AgentProvider {
       // The session selects the variant; the HTTP hook maps its wire effort (e.g. SubQ medium sends high).
       const variant = clampOpenCodeEffort(requested, undefined);
       const effort = clampOpenCodeEffort(requested, model);
+      const runtime = appendActiveRuntimeContext(undefined, { provider: 'opencode2', model, effort });
       const selected = { providerID: model.slice(0, slash), id: model.slice(slash + 1), variant: variant ?? undefined };
       const instructions = [
-        appendActiveRuntimeContext(input.systemContext?.instructions, { provider: 'opencode2', model, effort }),
+        appendActiveRuntimeContext(
+          [input.systemContext?.instructions, OPENCODE2_EDIT_CHECKS].filter(Boolean).join('\n\n'),
+          { provider: 'opencode2', model, effort },
+        ),
         memoryContextForSessionStart('startup'),
       ]
         .filter(Boolean)
@@ -175,12 +188,15 @@ function provider(options: OpenCode2Options): AgentProvider {
               notify.resolve();
             };
             let finished = false;
-            const execute = pool.run(input.cwd, instructions, signal, async (lease, discard) => {
+            const execute = pool.run(input.cwd, instructions, signal, async (lease, discard, stale) => {
               const fresh = sessionID === undefined;
               let observedID: string | undefined;
               const submission = openCode2Runtime(lease, { discard }).submit({
                 model: selected,
-                text: next.text,
+                // A new session believes its server's instructions; a resumed one, what it was last told, unknown after a restart.
+                text: (sessionID === undefined ? stale : told.get(sessionID) !== runtime)
+                  ? `<system>Active Runtime update, replacing the Active Runtime block of your instructions:\n${runtime}</system>\n\n${next.text}`
+                  : next.text,
                 files,
                 sessionID,
                 signal,
@@ -262,6 +278,7 @@ function provider(options: OpenCode2Options): AgentProvider {
             });
             if (signal.aborted) return;
             sessionID = result.sessionID;
+            told.set(result.sessionID, runtime);
             if (!result.text.trim()) throw new ProviderRequestRejectedError('OpenCode returned an empty response.');
             yield {
               type: 'result',

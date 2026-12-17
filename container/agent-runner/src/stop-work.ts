@@ -1,7 +1,8 @@
 import type { MessageInRow } from './db/messages-in.js';
-import { markCompleted } from './db/messages-in.js';
-import { senderName } from './formatter.js';
+import { getMessageIn, markCompleted } from './db/messages-in.js';
+import { isStopCommand, senderName } from './formatter.js';
 import { getAgentMailbox } from './mailbox/index.js';
+import type { MailboxOperations } from './mailbox/types.js';
 import {
   cancelWorkContinuation,
   clearFailedProviderHealth,
@@ -10,17 +11,25 @@ import {
   setStoppedThroughSeq,
   unfinishedWakeIdsBefore,
 } from './modules/mailbox/index.js';
+import { generateId } from './mcp-tools/tool-helpers.js';
 import { isProviderFallbackReturnNotice } from './pending-batch.js';
 import { markTaskListStale, taskListEnabled } from './task-list.js';
 
 /**
- * A person stopped the work in this session. The running turn is already aborted; this removes everything that turn
- * left that would start it again without a new message from someone: a queued `continue_work`, every `wait` and
- * recovery wake written before the stop and not yet run, the in-flight worktree and task-list records the host
- * reads as reasons to respawn after a reap, and a `failed` provider status the host's self-heal would act on. It also records the outbound watermark the stop covers, so the host drops a `wait` request from the
- * stopped work that it has not yet turned into a wake.
+ * A person stopped the work in this session: with /kill, or by writing in its room while a task ran there. The running
+ * turn is already aborted; this removes everything that turn left that would start it again without a new message
+ * from someone: a queued `continue_work`, every `wait` and recovery wake written before the stop and not yet run, the
+ * in-flight worktree and task-list records the host reads as reasons to respawn after a reap, and a `failed` provider
+ * status the host's self-heal would act on. It also records the outbound watermark the stop covers, so the host drops a
+ * `wait` request from the stopped work that it has not yet turned into a wake.
+ *
+ * `ended` names the task fires the abort cut short, by the keys they were admitted under. Each of their task events
+ * completes, with one non-error run summary of its own unless the fire's outcome was already written.
  */
-export function stopWork(stop: MessageInRow): { note: string } {
+export async function stopWork(
+  stop: MessageInRow,
+  ended?: { fires: string[]; written: Set<string> },
+): Promise<{ note: string }> {
   setStoppedThroughSeq(maxOutboundSeq());
   clearFailedProviderHealth();
   cancelWorkContinuation();
@@ -34,7 +43,33 @@ export function stopWork(stop: MessageInRow): { note: string } {
   } catch {
     by = null;
   }
-  return { note: by ? `Stopped by ${by}.` : 'Stopped.' };
+  const note = by ? `Stopped by ${by}.` : 'Stopped.';
+  const outcomes: Parameters<MailboxOperations['endTaskEvents']>[0] = [];
+  const completed: string[] = [];
+  for (const key of ended?.fires ?? []) {
+    const events = key.split(',').filter((id) => getMessageIn(id)?.kind === 'task');
+    if (!ended!.written.has(key)) {
+      for (const id of events) {
+        outcomes.push({
+          id: generateId(),
+          kind: 'task_log',
+          inReplyTo: id,
+          content: JSON.stringify({
+            text: isStopCommand(stop)
+              ? `${note} Not resumed.`
+              : `Interrupted by ${by ?? 'a person'}'s message in its thread; not resumed.`,
+            auto: true,
+            taskMessageIds: [id],
+          }),
+        });
+      }
+    }
+    completed.push(...events);
+  }
+  // One transaction: a crash leaves every ended event either completed with its outcome, or untouched.
+  if (completed.length > 0) getAgentMailbox().operations.endTaskEvents(outcomes, completed);
+  for (const key of ended?.fires ?? []) ended!.written.add(key);
+  return { note };
 }
 
 /**

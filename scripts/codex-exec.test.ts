@@ -1354,6 +1354,7 @@ describe('codex plugin registration deferred to the first codex call', () => {
     ['codex exec through the shim', ['exec', 'review this'], true],
     ['an app-server through the shim', ['app-server'], true],
     ['any other codex command through the shim', ['--version'], true],
+    ['a root option before exec, which the shim sends straight to codex', ['-m', 'example-model', 'exec', 'review this'], true],
     ['codex-exec.sh run by path', ['review this'], false],
   ])('a failed registration refuses %s: exit 1 and codex never runs', (_label, args, viaShim) => {
     const { ctx, extraEnv } = lazySetup();
@@ -1392,6 +1393,129 @@ describe('codex plugin registration deferred to the first codex call', () => {
 
     expect(r.status).toBe(1);
     expect(r.calls).toEqual([]);
+  });
+});
+
+// The launch gate's CLI, faked at its boundary: logs each home it checks and refuses those FAKE_VERDICT_FAILS names
+// (home basenames, or * for every home).
+const FAKE_VERDICT = `#!/usr/bin/env bash
+[ "$1" = --check ] || exit 2
+echo "$2" >>"$FAKE_VERDICT_LOG"
+case ":\${FAKE_VERDICT_FAILS:-}:" in
+  *":*:"* | *":$(basename "$2"):"*) echo "codex: refused — Codex refused under $2: plugin registration failed: broken: plugin add exploded" >&2; exit 1 ;;
+esac
+exit 0
+`;
+
+describe('the Codex launch gate in a container', () => {
+  function gateSetup(homes: string[], deferred: boolean) {
+    const ctx = setup(homes);
+    fs.writeFileSync(path.join(ctx.bin, 'bun'), '#!/usr/bin/env bash\nexec bash "$@"\n', { mode: 0o755 });
+    fs.writeFileSync(path.join(ctx.root, 'verdict.sh'), FAKE_VERDICT, { mode: 0o755 });
+    fs.writeFileSync(path.join(ctx.root, 'register.sh'), FAKE_REGISTER, { mode: 0o755 });
+    const verdictLog = path.join(ctx.root, 'verdict.log');
+    const extraEnv: Record<string, string> = {
+      NANOCLAW_CODEX_VERDICT: path.join(ctx.root, 'verdict.sh'),
+      FAKE_VERDICT_LOG: verdictLog,
+      ...(deferred
+        ? {
+            NANOCLAW_CODEX_REGISTER: path.join(ctx.root, 'register.sh'),
+            CODEX_HOME: '/nonexistent/codex-plugins-register-on-first-codex-call',
+            FAKE_REGISTER_LOG: path.join(ctx.root, 'register.log'),
+            FAKE_REGISTERED_HOME: path.join(ctx.home, '.codex-runtime'),
+          }
+        : {}),
+    };
+    const checked = () =>
+      fs.existsSync(verdictLog)
+        ? fs.readFileSync(verdictLog, 'utf8').trim().split('\n').filter(Boolean).map((home) => path.basename(home))
+        : [];
+    return { ctx, extraEnv, checked };
+  }
+
+  const LAUNCHES: Array<[string, string[], boolean]> = [
+    ['codex exec through the shim', ['exec', 'review this'], true],
+    ['a root option before exec, which the shim sends straight to codex', ['-m', 'example-model', 'exec', 'review this'], true],
+    ['an app-server through the shim', ['app-server'], true],
+    ['a thread resume through the shim', ['resume', '01a20b41-65c9-7451-ab0f-eca57ecdb0b9'], true],
+    ['codex login status through the shim', ['login', 'status'], true],
+    ['any other codex command through the shim', ['--version'], true],
+    ['codex-exec.sh run by path', ['review this'], false],
+  ];
+
+  it.each(LAUNCHES)('a peer container whose registration verdict failed refuses %s: exit 1 and codex never runs', (_label, args, viaShim) => {
+    const { ctx, extraEnv, checked } = gateSetup([], true);
+
+    const r = run(ctx, args, { viaShim, extraEnv: { ...extraEnv, FAKE_VERDICT_FAILS: '*' } });
+
+    expect(r.status).toBe(1);
+    expect(r.calls).toEqual([]);
+    expect(r.appServers).toEqual([]);
+    expect(r.stderr).toContain('plugin add exploded');
+    expect(checked()).toContain('.codex-runtime');
+  });
+
+  it.each(LAUNCHES)('a Codex-primary container whose registration verdict failed refuses %s: exit 1 and codex never runs', (_label, args, viaShim) => {
+    const { ctx, extraEnv, checked } = gateSetup(['.codex'], false);
+
+    const r = run(ctx, args, { viaShim, extraEnv: { ...extraEnv, FAKE_VERDICT_FAILS: '*' } });
+
+    expect(r.status).toBe(1);
+    expect(r.calls).toEqual([]);
+    expect(r.appServers).toEqual([]);
+    expect(checked()).toContain('.codex');
+  });
+
+  it.each([
+    ['logout', ['logout']],
+    ['login', ['login', '--device-auth']],
+  ])('refuses %s in a peer container whose runtime home links, through the staged login, to the shared one', (_label, args) => {
+    const { ctx, extraEnv } = gateSetup(['.codex'], true);
+    fs.rmSync(path.join(ctx.home, '.codex', 'auth.json'));
+    fs.symlinkSync('/home/node/.codex-logins/1/auth.json', path.join(ctx.home, '.codex', 'auth.json'));
+    fs.mkdirSync(path.join(ctx.home, '.codex-runtime'));
+    fs.symlinkSync(path.join(ctx.home, '.codex', 'auth.json'), path.join(ctx.home, '.codex-runtime', 'auth.json'));
+
+    const r = run(ctx, args, { viaShim: true, extraEnv });
+
+    expect(r.status).toBe(1);
+    expect(r.stderr).toContain('shares a container login');
+    expect(r.calls).toEqual([]);
+  });
+
+  it('runs codex once the home it starts in passed the gate', () => {
+    const { ctx, extraEnv, checked } = gateSetup(['.codex'], false);
+
+    const r = run(ctx, ['exec', 'review this'], { viaShim: true, extraEnv });
+
+    expect(r.status).toBe(0);
+    expect(r.calls.map((c) => c.home)).toEqual(['.codex']);
+    expect(checked()).toEqual(['.codex']);
+  });
+
+  it('refuses a caller-selected fallback whose registration verdict failed, though the runtime home passed', () => {
+    const { ctx, extraEnv, checked } = gateSetup(['.codex-fallback-1'], true);
+
+    const r = run(ctx, ['exec', 'review this'], {
+      viaShim: true,
+      extraEnv: { ...extraEnv, CODEX_HOME: path.join(ctx.home, '.codex-fallback-1'), FAKE_VERDICT_FAILS: '.codex-fallback-1' },
+    });
+
+    expect(r.status).toBe(1);
+    expect(r.calls).toEqual([]);
+    expect(checked()).toContain('.codex-fallback-1');
+  });
+
+  it('refuses the rotation onto a fallback whose registration verdict failed: codex runs on the first home only', () => {
+    const { ctx, extraEnv } = gateSetup(['.codex', '.codex-secondary'], false);
+
+    const r = run(ctx, ['review this'], {
+      limited: ['.codex'],
+      extraEnv: { ...extraEnv, FAKE_VERDICT_FAILS: '.codex-secondary' },
+    });
+
+    expect(r.status).toBe(1);
+    expect(r.calls.map((c) => c.home)).toEqual(['.codex']);
   });
 });
 

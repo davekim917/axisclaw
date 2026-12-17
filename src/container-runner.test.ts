@@ -2214,9 +2214,12 @@ describe('channelInstructionsMounts', () => {
   let siblingDir: string;
   let outsideDir: string;
   let allowed: (target: string) => boolean;
+  let workspace: string;
 
   beforeEach(() => {
     root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'nc-chan-instr-')));
+    workspace = path.join(root, 'session');
+    fs.mkdirSync(workspace, { recursive: true });
     groupDir = path.join(root, 'groups', 'beta-codex');
     siblingDir = path.join(root, 'groups', 'alpha');
     outsideDir = path.join(root, 'elsewhere');
@@ -2231,7 +2234,7 @@ describe('channelInstructionsMounts', () => {
   });
 
   it('returns nothing when the group has no channel-instructions directory', () => {
-    expect(channelInstructionsMounts(groupDir, allowed, 'ag-1')).toEqual([]);
+    expect(channelInstructionsMounts(groupDir, allowed, 'ag-1', workspace, [])).toEqual([]);
   });
 
   it('binds each profile read-only at its own container path', () => {
@@ -2240,7 +2243,7 @@ describe('channelInstructionsMounts', () => {
     fs.writeFileSync(path.join(dir, 'lab.md'), 'lab rules');
     fs.writeFileSync(path.join(dir, 'support.md'), 'support rules');
 
-    const mounts = channelInstructionsMounts(groupDir, allowed, 'ag-1');
+    const mounts = channelInstructionsMounts(groupDir, allowed, 'ag-1', workspace, []);
     expect(mounts).toEqual([
       { hostPath: path.join(dir, 'lab.md'), containerPath: '/workspace/channel-instructions/lab.md', readonly: true },
       {
@@ -2258,7 +2261,7 @@ describe('channelInstructionsMounts', () => {
     fs.writeFileSync(path.join(dir, 'notes.txt'), 'not a profile');
     fs.mkdirSync(path.join(dir, 'archive.md'));
 
-    const mounts = channelInstructionsMounts(groupDir, allowed, 'ag-1');
+    const mounts = channelInstructionsMounts(groupDir, allowed, 'ag-1', workspace, []);
     expect(mounts.map((m) => m.containerPath)).toEqual(['/workspace/channel-instructions/lab.md']);
   });
 
@@ -2275,7 +2278,7 @@ describe('channelInstructionsMounts', () => {
     fs.mkdirSync(dir);
     fs.symlinkSync('../../alpha/channel-instructions/lab.md', path.join(dir, 'lab.md'));
 
-    const mounts = channelInstructionsMounts(groupDir, allowed, 'ag-1');
+    const mounts = channelInstructionsMounts(groupDir, allowed, 'ag-1', workspace, []);
     expect(mounts).toEqual([
       {
         hostPath: path.join(sibDir, 'lab.md'),
@@ -2291,7 +2294,7 @@ describe('channelInstructionsMounts', () => {
     fs.writeFileSync(path.join(sibDir, 'lab.md'), 'lab rules');
     fs.symlinkSync('../alpha/channel-instructions', path.join(groupDir, 'channel-instructions'));
 
-    const mounts = channelInstructionsMounts(groupDir, allowed, 'ag-1');
+    const mounts = channelInstructionsMounts(groupDir, allowed, 'ag-1', workspace, []);
     expect(mounts).toEqual([
       {
         hostPath: path.join(sibDir, 'lab.md'),
@@ -2310,7 +2313,7 @@ describe('channelInstructionsMounts', () => {
     fs.mkdirSync(dir);
     fs.symlinkSync(path.join(outsideDir, 'secrets.md'), path.join(dir, 'lab.md'));
 
-    expect(channelInstructionsMounts(groupDir, allowed, 'ag-1')).toEqual([]);
+    expect(channelInstructionsMounts(groupDir, allowed, 'ag-1', workspace, [])).toEqual([]);
     expect(log.warn).toHaveBeenCalledWith(
       'Refusing channel-instructions file outside workgroup boundary',
       expect.objectContaining({ agentGroupId: 'ag-1' }),
@@ -2322,10 +2325,40 @@ describe('channelInstructionsMounts', () => {
     fs.writeFileSync(path.join(outsideDir, 'channel-instructions', 'lab.md'), 'other tenant');
     fs.symlinkSync(path.join(outsideDir, 'channel-instructions'), path.join(groupDir, 'channel-instructions'));
 
-    expect(channelInstructionsMounts(groupDir, allowed, 'ag-1')).toEqual([]);
+    expect(channelInstructionsMounts(groupDir, allowed, 'ag-1', workspace, [])).toEqual([]);
     expect(log.warn).toHaveBeenCalledWith(
       'Refusing channel-instructions mount outside workgroup boundary',
       expect.objectContaining({ agentGroupId: 'ag-1' }),
+    );
+  });
+
+  it('skips a file whose session destination is a link, and names the link and its target', () => {
+    const dir = path.join(groupDir, 'channel-instructions');
+    fs.mkdirSync(dir);
+    fs.writeFileSync(path.join(dir, 'lab.md'), 'lab rules');
+    fs.writeFileSync(path.join(dir, 'x.md'), 'console.log("agent");');
+    fs.mkdirSync(path.join(workspace, 'channel-instructions'));
+    fs.symlinkSync('/app/src/index.ts', path.join(workspace, 'channel-instructions', 'x.md'));
+
+    const mounts = channelInstructionsMounts(groupDir, allowed, 'ag-1', workspace, []);
+    expect(mounts.map((m) => m.containerPath)).toEqual(['/workspace/channel-instructions/lab.md']);
+    expect(log.warn).toHaveBeenCalledWith('Skipping channel-instructions file: its session destination is a link', {
+      agentGroupId: 'ag-1',
+      path: path.join(workspace, 'channel-instructions', 'x.md'),
+      target: '/app/src/index.ts',
+    });
+  });
+
+  it('skips every file when the session destination directory is a link', () => {
+    const dir = path.join(groupDir, 'channel-instructions');
+    fs.mkdirSync(dir);
+    fs.writeFileSync(path.join(dir, 'lab.md'), 'lab rules');
+    fs.symlinkSync('/app/src', path.join(workspace, 'channel-instructions'));
+
+    expect(channelInstructionsMounts(groupDir, allowed, 'ag-1', workspace, [])).toEqual([]);
+    expect(log.warn).toHaveBeenCalledWith(
+      'Skipping channel-instructions mounts: their session destination is not a real directory',
+      { agentGroupId: 'ag-1', path: path.join(workspace, 'channel-instructions'), target: '/app/src' },
     );
   });
 
@@ -2335,7 +2368,7 @@ describe('channelInstructionsMounts', () => {
     fs.writeFileSync(path.join(dir, 'lab.md'), 'lab rules');
     fs.symlinkSync('../../alpha/channel-instructions/gone.md', path.join(dir, 'gone.md'));
 
-    const mounts = channelInstructionsMounts(groupDir, allowed, 'ag-1');
+    const mounts = channelInstructionsMounts(groupDir, allowed, 'ag-1', workspace, []);
     expect(mounts.map((m) => m.containerPath)).toEqual(['/workspace/channel-instructions/lab.md']);
   });
 });

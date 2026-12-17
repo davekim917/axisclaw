@@ -25,7 +25,7 @@ let guardCommand: string;
 /** Echoes argv and synthetic test env vars to files, then answers each stdin line with cumulative usage, as agy does. */
 const FAKE_AGY = `#!/bin/bash
 printf '%s\\n' "$@" > "$(dirname "$0")/argv"
-for k in GRANOLA_ACCESS_TOKEN EXA_API_KEY BRAINTRUST_API_KEY AGY_TEST_KEEP_VAR AGY_CLI_DISABLE_AUTO_UPDATE; do
+for k in GRANOLA_ACCESS_TOKEN EXA_API_KEY BRAINTRUST_API_KEY AGY_TEST_KEEP_VAR AGY_CLI_DISABLE_AUTO_UPDATE PATH; do
   if [ -n "\${!k+x}" ]; then printf '%s=%s\\n' "$k" "\${!k}"; fi
 done > "$(dirname "$0")/env"
 echo '{"event":"init","conversation_id":"conv-1","init":{"model":"gemini-4-neon"}}'
@@ -397,6 +397,19 @@ describe('AgyProvider.query', () => {
         else process.env[key] = value;
       }
     }
+  });
+
+  it('gives agy the codex shim first on PATH, so a codex it runs passes the launch gate', async () => {
+    if (runsAsRoot) return;
+    const shimDir = path.join(dir, 'codex-shim');
+    fs.mkdirSync(shimDir);
+    fs.writeFileSync(path.join(shimDir, 'codex'), '#!/bin/sh\n', { mode: 0o755 });
+    const provider = registeredAgy({}, { binary, hooksPath, guardCommand, codexShimDir: shimDir });
+    const query = provider.query({ prompt: 'hi', cwd: dir });
+    for await (const event of query.events) {
+      if (event.type === 'result') query.end();
+    }
+    expect(fs.readFileSync(path.join(dir, 'env'), 'utf-8')).toContain(`PATH=${shimDir}:`);
   });
 
   it('refuses to start agy without the guard registration', async () => {

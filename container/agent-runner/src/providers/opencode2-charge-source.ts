@@ -4,21 +4,14 @@ import { statSync } from 'node:fs';
 import { withoutLockWait } from '../modules/mailbox/sqlite-lock.js';
 import { ensureOpenCode2Schema, ensureTurnUsageSchema } from '../modules/mailbox/schema.js';
 import { recordOpenCode2Charge } from '../modules/mailbox/turn-usage.js';
-import { balanceFields, decodeBoundaries, readBoundaries, readReply, type Boundary, type Reply } from './opencode2-auxiliary.js';
+import { balanceFields, decodeBoundaries, titleDigest, readBoundaries, readReply, type Boundary, type Reply } from './opencode2-auxiliary.js';
 import { executionEvidence, openCode2Ownership } from './opencode2-ownership.js';
 
 const tokens = ['input', 'output', 'reasoning', 'cacheRead', 'cacheWrite'] as const;
 const MAX_IDLE_STEPS = 128;
 const OFFLINE_PARENT_GRACE_MS = 90_000;
 type Usage = Record<(typeof tokens)[number], number> & { costUsd: string };
-type Candidate = Pick<Boundary, 'id' | 'kind' | 'model'>;
-type Balance = Usage & {
-  parentID: string | null;
-  pending?: Usage;
-  eventSeq?: number;
-  attempts?: Candidate[] | null;
-  contested?: Usage;
-};
+type Balance = Usage & { parentID: string | null; pending?: Usage; eventSeq?: number };
 type Step = Usage & { id: string; seq: number; providerID: string | null; modelID: string | null; completed: number };
 type Checkpoint = {
   balance: string;
@@ -204,6 +197,7 @@ function readSnapshot(
     const origins = steps.map((step) => evidence(step.id, step.seq, step.completed + OFFLINE_PARENT_GRACE_MS));
     let boundaries: ReturnType<typeof readBoundaries> = [];
     let replies: ReturnType<typeof readBoundaries> = [];
+    let titleHash: string | undefined;
     if (through === undefined) {
       try {
         const current = source.prepare<{seq:number}, [string]>(
@@ -215,15 +209,19 @@ function readSnapshot(
           if (since !== undefined) {
             boundaries = readBoundaries(source, sessionID, since, current.seq, MAX_IDLE_STEPS);
             replies = readBoundaries(source, sessionID, since, current.seq, MAX_IDLE_STEPS, true);
+            if (replies.length) {
+              const row = source.prepare<{title:string | null}, [string]>('SELECT title FROM session_v2 WHERE id=?').get(sessionID);
+              if (row?.title) titleHash = titleDigest(row.title);
+            }
           }
         }
         // eslint-disable-next-line no-catch-all/no-catch-all -- refuses optional evidence and reports the error without blocking native charges
       } catch (error) {
-        balance.attempts = null;
+        replies = [];
         console.warn('OpenCode 2 auxiliary snapshot unavailable', sessionID, error);
       }
     }
-    return { balance, steps, boundaries, replies, partial: through !== undefined, origins };
+    return { balance, steps, boundaries, replies, titleHash, partial: through !== undefined, origins };
   });
 }
 
@@ -273,39 +271,23 @@ function remaining(previous: Balance, current: Balance, additions: Charge[], par
   };
 }
 
-// A checkpoint can advance on a native step while an earlier auxiliary request is still outstanding.
-function carryAttempts(previous: Balance, balance: Balance, session: string, rows: ReturnType<typeof readBoundaries>) {
-  if (previous.attempts === null || balance.attempts === null || previous.eventSeq == null || balance.eventSeq == null) {
-    balance.attempts = null;
-    return;
-  }
-  try {
-    const starts = decodeBoundaries(session, rows, true).map(({id, kind, model}) => ({id, kind, model}));
-    const attempts = [...(previous.attempts ?? []), ...starts];
-    if (attempts.length > MAX_IDLE_STEPS || new Set(attempts.map((item) => item.id)).size !== attempts.length)
-      throw new Error('Incomplete OpenCode request history');
-    if (attempts.length) balance.attempts = attempts;
-    if (previous.contested) balance.contested = previous.contested;
-    // eslint-disable-next-line no-catch-all/no-catch-all -- refuses request attribution when the candidate set cannot be recovered
-  } catch {
-    balance.attempts = null;
-    console.warn('OpenCode 2 request history incomplete, retaining unowned usage', session);
-  }
-}
-
 function reconcileReplies(
+  titleHash: string | undefined,
   rows: ReturnType<typeof readBoundaries>, total: Charge, previous: Balance, balance: Balance, steps: Charge[],
   reserved: ReturnType<typeof openCode2Ownership>['reserved'],
 ): Charge[] | undefined {
   if (!rows.length || previous.pending || total.kind !== 'unattributed' || !total.usage) return;
-  if (!balance.attempts?.length) throw new Error('Missing OpenCode auxiliary dispatch evidence');
-  const outstanding = new Map(balance.attempts.map((item) => [item.id, item]));
+  const ids = new Set<string>();
+  let matchedTitle = false;
   const replies = rows.map((row): Charge => {
     const reply = readReply(total.sessionID, row);
-    const start = outstanding.get(reply.id);
-    if (!start || start.kind !== reply.kind || start.model !== reply.model)
-      throw new Error('Unmatched OpenCode auxiliary reply');
-    outstanding.delete(reply.id);
+    if (ids.has(reply.id)) throw new Error('Duplicate OpenCode auxiliary reply');
+    ids.add(reply.id);
+    if (reply.promptId) {
+      if (matchedTitle || !titleHash || reply.titleHash !== titleHash)
+        throw new Error('Missing unique committed OpenCode title match');
+      matchedTitle = true;
+    }
     return {
       turnId: reply.promptId && !total.parentID ? reserved(total.sessionID, reply.promptId) : null,
       id: 'auxiliary:' + reply.id, requestId: reply.id, operation: reply.kind, kind: 'auxiliary',
@@ -319,19 +301,6 @@ function reconcileReplies(
         tokens.some((key) => check.usage![key] !== 0)) throw new Error('OpenCode auxiliary replies do not reconcile');
     replies.push({ ...total, ...check });
   }
-  // A captured reply is not a commit. An unanswered peer may have supplied this exact increment.
-  if (outstanding.size) {
-    if (balance.attempts.length === 2 && outstanding.size === 1 && !balance.contested) {
-      balance.contested = total.usage;
-      balance.attempts = [...outstanding.values()];
-    } else balance.attempts = null;
-    throw new Error('Incomplete OpenCode auxiliary replies');
-  }
-  const contested = balance.contested;
-  delete balance.attempts;
-  delete balance.contested;
-  if (contested && (rows.length !== 1 || tokens.every((key) => contested[key] === total.usage![key])))
-    throw new Error('Indistinguishable OpenCode auxiliary charges across checkpoints');
   return replies;
 }
 
@@ -577,8 +546,11 @@ function initialize(file: string, journal: Database) {
           }));
           const batch = remaining(previous, balance, added, partial);
           checkpoint = batch.checkpoint;
-          if (!partial) carryAttempts(previous, balance, sessionID, snapshot.boundaries);
           const { residual } = batch;
+          // Native steps can commit between saving a reply and the provider recording its usage.
+          if (!partial && snapshot.replies.length && (!residual?.usage ||
+              (residual.usage.costUsd === '0' && tokens.every((key) => residual.usage![key] === 0))))
+            balance.eventSeq = previous.eventSeq;
           if (residual) {
             const interval: Charge = {
               id: randomUUID(),
@@ -590,7 +562,7 @@ function initialize(file: string, journal: Database) {
               ...residual,
             };
             try {
-              const replies = reconcileReplies(snapshot.replies, interval, previous, balance, added, ownership.reserved);
+              const replies = reconcileReplies(snapshot.titleHash, snapshot.replies, interval, previous, balance, added, ownership.reserved);
               added.push(...(replies ?? splitIntervals(previous, balance, last.through_seq, freshSteps, added, snapshot.boundaries, interval)));
               // eslint-disable-next-line no-catch-all/no-catch-all -- refuses the breakdown and keeps the independently reconciled provider balance
             } catch (error) {

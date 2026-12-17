@@ -23,7 +23,7 @@ const TARGET: RenderTarget = {
     onecliAgent: 'approved-run-acme-render',
     adminUserId: 'usr-aaaaaaaaaaaaaaaaaaaa',
   },
-  resources: { [SRV]: { label: 'Acme backend', plaintextEnv: ['NODE_ENV'] } },
+  resources: { [SRV]: { label: 'Acme backend', plaintextEnv: ['NODE_ENV'], restarts: true, deploys: true } },
 };
 
 function question(request: Record<string, unknown>): string {
@@ -55,10 +55,54 @@ describe('renderCardQuestion', () => {
       'Asks Render to verify custom domain `app.example.com`',
     ],
     [{ method: 'PUT', path: `/v1/services/${SRV}/routes`, body: [] }, 'Replaces the redirect and rewrite routes'],
+    [
+      { method: 'POST', path: `/v1/services/${SRV}/restart` },
+      'Restarts **Acme backend** (`' +
+        SRV +
+        '`) with the commit and env var values its running instance has: env vars changed since its last deploy stay unapplied, which takes a deploy. Work in flight on its instances can be cut off.',
+    ],
+    [
+      { method: 'POST', path: `/v1/services/${SRV}/deploys`, body: {} },
+      'Deploys the latest commit on its connected branch (or its configured image) to **Acme backend** (`' +
+        SRV +
+        '`), replacing what runs now; undoing it means deploying the earlier version again.',
+    ],
+    [
+      { method: 'POST', path: `/v1/services/${SRV}/deploys`, body: { commitId: 'a1b2c3d', clearCache: 'clear' } },
+      'Deploys commit `a1b2c3d` to **Acme backend** (`' +
+        SRV +
+        '`), clearing the build cache first, replacing what runs now; undoing it means deploying the earlier version again.',
+    ],
+    [
+      { method: 'POST', path: `/v1/services/${SRV}/deploys`, body: { deployMode: 'deploy_only' } },
+      'Deploys its last successful build again, without rebuilding, to **Acme backend**',
+    ],
+    [
+      { method: 'POST', path: `/v1/services/${SRV}/deploys`, body: { buildId: 'bld-1' } },
+      'Deploys the existing build `bld-1` to **Acme backend**',
+    ],
+    [
+      {
+        method: 'POST',
+        path: `/v1/services/${SRV}/deploys`,
+        body: { imageUrl: 'registry.example.com/acme/backend:1.4.2' },
+      },
+      'Deploys image `registry.example.com/acme/backend:1.4.2` to **Acme backend**',
+    ],
   ])('opens with what the request changes, and shows it verbatim (%j)', (request, sentence) => {
     const q = question(request);
     expect(q.startsWith(sentence)).toBe(true);
     expect(q).toContain(`${request.method as string} ${request.path as string}`);
+  });
+
+  it("shows a deploy's body in full, since it names what goes live", () => {
+    const q = question({
+      method: 'POST',
+      path: `/v1/services/${SRV}/deploys`,
+      body: { commitId: 'a1b2c3d', clearCache: 'clear' },
+    });
+    expect(q).toContain('"commitId": "a1b2c3d"');
+    expect(q).toContain('"clearCache": "clear"');
   });
 
   it("shows a job's command in full, since the approver is approving exactly that command", () => {
@@ -108,6 +152,19 @@ describe('renderRunReport', () => {
     ],
   ])('says what happened (%j)', (result, text) => {
     expect(renderRunReport(TARGET, 'r-1', SHA, 'Alice', c, result, KEY)).toBe(text);
+  });
+
+  it('says a deploy Render accepted has started, not that it is done, alone or in a batch', () => {
+    const deploy = { method: 'POST', path: `/v1/services/${SRV}/deploys`, body: {} };
+    const one = classifyRenderRequest(TARGET, deploy);
+    expect(renderRunReport(TARGET, 'r-1', SHA, 'Alice', one, { kind: 'ok', status: 202, body: null }, KEY)).toBe(
+      `Approved by Alice. Acme Render run \`r-1\` (request \`${requestRef(SHA, KEY)}\`), \`POST /v1/services/${SRV}/deploys\`: deploy started (HTTP 202); it builds and goes live, or fails, in Render.`,
+    );
+    const batch = classifyRenderRequest(TARGET, { calls: [deploy] });
+    const result = { kind: 'batch' as const, results: [{ kind: 'ok' as const, status: 201, body: {} }], total: 1 };
+    expect(renderRunReport(TARGET, 'r-1', SHA, 'Alice', batch, result, KEY)).toContain(
+      `✓ 1. \`POST /v1/services/${SRV}/deploys\`: deploy started (HTTP 201)`,
+    );
   });
 });
 
@@ -163,7 +220,7 @@ describe('a batch card', () => {
     }
     expect(q.split('Runs a one-off job on **Acme backend**')).toHaveLength(2);
     expect(q).toContain('4 calls · on approval: the host sends them once each, in this order');
-    expect(q).toContain('without waiting for a job one starts to finish');
+    expect(q).toContain('without waiting for a job or deploy one starts to finish');
     expect(q).toContain('it stops at the first call Render refuses or does not answer');
   });
 

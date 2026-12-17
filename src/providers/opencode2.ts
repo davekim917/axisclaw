@@ -5,6 +5,7 @@ import path from 'node:path';
 import { z } from 'zod';
 
 import { agentRunnerSourcePath } from '../agent-runner-source.js';
+import { TASK_LIST_ENABLED } from '../config.js';
 import {
   CONTAINER_PLUGINS_DIR,
   parseMcpServerConfig,
@@ -83,11 +84,51 @@ function nativeServer(
   };
 }
 
-function allowOnly(action: 'mcp.use' | 'plugin.use', resources: string[]) {
+function allowOnly(action: 'mcp.use' | 'plugin.use' | 'tool.use' | 'websearch.use', resources: string[]) {
   return [
     { action, resource: '*', effect: 'deny' },
     ...resources.map((resource) => ({ action, resource, effect: 'allow' })),
   ];
+}
+
+const actionName = z.string().regex(/^[a-z_]+$/);
+const permissionTable = z.strictObject({
+  allow: z.array(actionName),
+  deny: z.array(actionName),
+  taskList: z.array(actionName),
+  websearch: z.string().regex(/^[a-z]+$/),
+});
+
+/** The tool action OpenCode asserts for an MCP tool: both names normalized, joined by an underscore. */
+export function openCode2McpAction(server: string, tool: string) {
+  const normalize = (name: string) => name.replace(/[^a-zA-Z0-9_-]/g, '_');
+  return normalize(server) + '_' + normalize(tool);
+}
+
+/**
+ * Managed tool policy: deny every action, then allow the shared table's actions and the granted MCP tools, then deny
+ * the protected actions. OpenCode applies a managed deny before session rules and saved approvals can allow anything,
+ * so state the container can write cannot weaken these.
+ */
+export function openCode2ToolPolicies(taskList: boolean, mcpActions: readonly string[]) {
+  const table = openCode2PermissionTable();
+  const allowed = [...table.allow, ...(taskList ? [] : table.taskList), ...mcpActions];
+  const denied = [...table.deny, ...(taskList ? table.taskList : [])];
+  return [
+    ...allowOnly(
+      'tool.use',
+      allowed.map((action) => action + ':*'),
+    ),
+    ...denied.map((action) => ({ action: 'tool.use', resource: action + ':*', effect: 'deny' })),
+    { action: 'experimental.permission.save', resource: '*', effect: 'deny' },
+    ...allowOnly('websearch.use', [table.websearch]),
+  ];
+}
+
+function openCode2PermissionTable() {
+  return permissionTable.parse(
+    JSON.parse(fs.readFileSync(path.join(agentRunnerSourcePath(), 'providers', 'opencode2-permissions.json'), 'utf8')),
+  );
 }
 
 function prepareOpenCode2(sessionDir: string) {
@@ -188,9 +229,18 @@ function renderOpenCode2(
   }
   const policy =
     JSON.stringify({
-      policies: [...allowOnly('mcp.use', Object.keys(servers)), ...allowOnly('plugin.use', plugins)],
+      policies: [
+        ...allowOnly('mcp.use', Object.keys(servers)),
+        ...allowOnly('plugin.use', plugins),
+        ...openCode2ToolPolicies(
+          TASK_LIST_ENABLED,
+          Object.entries(tools).flatMap(([server, names]) => names.map((tool) => openCode2McpAction(server, tool))),
+        ),
+      ],
       plugins,
       mcp: { servers },
+      // Without a selected provider, websearch asks the user which one to use, and the runner fails the turn on that form.
+      websearch: { provider: openCode2PermissionTable().websearch },
       automations: false,
       share: 'disabled',
       update: 'disable',

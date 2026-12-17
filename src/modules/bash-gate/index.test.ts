@@ -12,7 +12,7 @@ import type Database from 'better-sqlite3';
 
 import { openInboundDb as openInboundDbAt } from '../../modules/mailbox/openers.js';
 import { inboundDbPath } from '../../mailbox/sqlite/paths.js';
-import { getDeliveryAction } from '../../delivery.js';
+import { getDeliveryAction, type DeliveryActionHandler } from '../../delivery.js';
 import { recordCardCopy } from '../approvals/card-copies.js';
 import { editApprovalCardResolution } from '../approvals/primitive.js';
 import {
@@ -50,6 +50,7 @@ const mocks = vi.hoisted(() => ({
   deliver: vi.fn(),
   wakeContainer: vi.fn(),
   failedMailboxWrites: 0,
+  beforeMailboxWrite: null as (() => void) | null,
   containerName: null as string | null,
   pendingAdoption: false,
   duringAdminCheck: null as (() => void) | null,
@@ -71,6 +72,7 @@ vi.mock('../../session-manager.js', async (importOriginal) => {
   return {
     ...actual,
     withExistingMailboxSession: ((...args: Parameters<typeof actual.withExistingMailboxSession>) => {
+      mocks.beforeMailboxWrite?.();
       if (mocks.failedMailboxWrites > 0) {
         mocks.failedMailboxWrites--;
         throw new Error('SQLITE_BUSY: database is locked');
@@ -154,6 +156,16 @@ async function seedSession(): Promise<void> {
   initSessionFolder('ag-1', 'sess-1');
 }
 
+/** A delivery action fed what a current hook files: the instant its wait ends, unless the case names its own. */
+function currentHookAction(action: string): DeliveryActionHandler | undefined {
+  const handler = getDeliveryAction(action);
+  return (
+    handler &&
+    ((content, session) =>
+      handler('deadlineAt' in content ? content : { ...content, deadlineAt: Number.MAX_SAFE_INTEGER }, session))
+  );
+}
+
 async function runDestructiveGate(
   label: string,
   requestId: string,
@@ -174,7 +186,9 @@ async function runDestructiveGate(
       summary: summary ?? 'The agent wants to run a destructive command.',
       command:
         command ??
-        'CREATE OR REPLACE PROCEDURE HOOLI_PLATFORM.MASTER._LONG_TEST_SP() RETURNS STRING LANGUAGE SQL AS $$ SELECT 1; $$',
+        'CREATE OR REPLACE PROCEDURE HOOLI_PLATFORM.MASTER._LONG_TEST_SP() RETURNS STRING LANGUAGE SQL AS $ SELECT 1; $',
+      // A current hook files the instant its wait ends; this one ends no sooner than any window the host allows.
+      deadlineAt: Number.MAX_SAFE_INTEGER,
       ...extra,
     },
     session!,
@@ -422,7 +436,7 @@ describe('an email card for a send that runs alone', () => {
   async function postEmailCard(action: string, requestId: string, extra: Record<string, unknown>): Promise<string> {
     mocks.deliver.mockReset();
     mocks.deliver.mockResolvedValue(`msg-${requestId}`);
-    await getDeliveryAction(action)!(
+    await currentHookAction(action)!(
       { requestId, label: 'Email reply', summary: SUMMARY, command: COMMAND, ...extra },
       (await getSession('sess-1'))!,
     );
@@ -464,7 +478,7 @@ describe('an email card for a send that runs alone', () => {
   ): Promise<[number, number, string]> {
     mocks.deliver.mockReset();
     mocks.deliver.mockResolvedValue(`msg-${requestId}`);
-    await getDeliveryAction(action)!(
+    await currentHookAction(action)!(
       { requestId, label: 'Email reply', summary: SUMMARY, command: COMMAND, ...extra },
       (await getSession('sess-1'))!,
     );
@@ -512,7 +526,7 @@ describe('an email card for a send that runs alone', () => {
   async function postCard(requestId: string, extra: Record<string, unknown>): Promise<string | undefined> {
     mocks.deliver.mockReset();
     mocks.deliver.mockResolvedValue(`msg-${requestId}`);
-    await getDeliveryAction('request_send_gate')!(
+    await currentHookAction('request_send_gate')!(
       { requestId, label: 'Slack post', summary: SUMMARY, command: COMMAND, ...extra },
       (await getSession('sess-1'))!,
     );
@@ -614,7 +628,7 @@ describe('an email card for a send that runs alone', () => {
   const LONG_COMMAND = `${COMMAND}\n${'# a long send whose preview drops its middle\n'.repeat(80)}`;
 
   async function fileGate(action: string, requestId: string, extra: Record<string, unknown>): Promise<void> {
-    await getDeliveryAction(action)!(
+    await currentHookAction(action)!(
       {
         requestId,
         label: 'Email reply',
@@ -656,7 +670,7 @@ describe('an email card for a send that runs alone', () => {
     mocks.deliver.mockReset();
     mocks.deliver.mockResolvedValue('msg-in-file');
     const text = 'Destination: the channel `C1`.\n\nRun:\n```\nmake\n```';
-    await getDeliveryAction('request_send_gate')!(
+    await currentHookAction('request_send_gate')!(
       {
         requestId: 'gate-post-in-file',
         label: 'Slack post',
@@ -690,7 +704,7 @@ describe('an email card for a send that runs alone', () => {
       mocks.deliver.mockReset();
       mocks.deliver.mockResolvedValue('msg');
       const id = `gate-in-file-bad-${i}`;
-      await getDeliveryAction('request_send_gate')!(
+      await currentHookAction('request_send_gate')!(
         { requestId: id, label: 'Slack post', summary: 's', command: 'curl …', ...extra },
         (await getSession('sess-1'))!,
       );
@@ -781,7 +795,7 @@ describe('an email card for a send that runs alone', () => {
       mocks.deliver.mockReset();
       mocks.deliver.mockResolvedValue('msg-card');
       mocks.deliver.mockRejectedValueOnce(new Error('files.uploadV2 failed'));
-      await getDeliveryAction('request_send_gate')!(
+      await currentHookAction('request_send_gate')!(
         {
           requestId,
           label: 'Slack post',
@@ -1051,30 +1065,39 @@ describe('a gate whose container restarted', () => {
     const postedQuestion = (): string =>
       (JSON.parse(mocks.deliver.mock.calls[0][4] as string) as { question: string }).question;
 
-    it('keeps the card open as long as the hook waits, up to four hours, and says so', async () => {
+    it('keeps the card open as long as the hook waits, up to an hour, and says so', async () => {
       vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
       try {
         mocks.deliver.mockResolvedValue('pm-1');
         mocks.containerName = container(3);
         const id = request(0, 'w4');
-        await runDestructiveGate('Drop database', id, undefined, undefined, { waitMs: 4 * HOUR });
+        await runDestructiveGate('Drop database', id, undefined, undefined, { waitMs: HOUR });
 
-        expect(postedQuestion()).toContain('_Reject, or no answer within 4 hours, cancels the destructive command._');
-        expect(await openGateDeadlineMs('sess-1')).toBe(Number(id.split('-')[1]) + 4 * HOUR + 2 * MINUTE);
-        await vi.advanceTimersByTimeAsync(3 * HOUR);
+        expect(postedQuestion()).toContain('_Reject, or no answer within 60 min, cancels the destructive command._');
+        expect(await openGateDeadlineMs('sess-1')).toBe(Number(id.split('-')[1]) + HOUR + 2 * MINUTE);
+        await vi.advanceTimersByTimeAsync(45 * MINUTE);
         expect(gateAck(id)).toEqual({ status: 'pending', error: null });
-        await vi.advanceTimersByTimeAsync(HOUR + 1000);
-        expect(gateAck(id)).toEqual({ status: 'failed', error: 'Destructive gate timed out after 4 hours.' });
+        await vi.advanceTimersByTimeAsync(15 * MINUTE + 1000);
+        expect(gateAck(id)).toEqual({ status: 'failed', error: 'Destructive gate timed out after 60 minutes.' });
       } finally {
         vi.useRealTimers();
       }
     });
 
+    it('states the time a request has left when it reaches the host late, not its whole window', async () => {
+      mocks.deliver.mockResolvedValue('pm-1');
+      mocks.containerName = container(30);
+      const id = request(20, 'wd');
+      await runDestructiveGate('Drop database', id, undefined, undefined, { waitMs: HOUR });
+      expect(postedQuestion()).toMatch(/no answer within (39|40) min, cancels/);
+    });
+
     it.each([
       ['no wait', {}, 62],
       ['a wait of zero', { waitMs: 0 }, 62],
-      ['a wait given as text', { waitMs: '14400000' }, 62],
-      ['a wait past four hours', { waitMs: 24 * HOUR }, 4 * 60 + 2],
+      ['a wait given as text', { waitMs: '1800000' }, 62],
+      ['a wait shorter than the hour', { waitMs: 30 * MINUTE }, 32],
+      ['a wait past the hour', { waitMs: 24 * HOUR }, 62],
     ])('dates a request naming %s by the window the host allows it', async (_what, extra, minutes) => {
       mocks.deliver.mockResolvedValue('pm-1');
       mocks.containerName = container(3);
@@ -1083,29 +1106,45 @@ describe('a gate whose container restarted', () => {
       expect(await openGateDeadlineMs('sess-1')).toBe(Number(id.split('-')[1]) + minutes * MINUTE);
     });
 
+    it.each([
+      ['an earlier deadline closes the card then', -30 * MINUTE, -30 * MINUTE],
+      ['a later one cannot lengthen the window', 30 * MINUTE, 0],
+    ])('the deadline a hook files with its request: %s', async (_what, offsetMs, expectedOffsetMs) => {
+      mocks.deliver.mockResolvedValue('pm-1');
+      mocks.containerName = container(3);
+      const id = request(0, 'wf');
+      const asked = Number(id.split('-')[1]);
+      await runDestructiveGate('Drop database', id, undefined, undefined, {
+        waitMs: HOUR,
+        deadlineAt: asked + HOUR + offsetMs,
+      });
+      const card = await getPendingApprovalByRequestId(id);
+      expect(Date.parse(card!.expires_at!) - asked).toBe(HOUR + expectedOffsetMs);
+    });
+
     it('keeps an approved card holding its container awake until the answer is written', async () => {
       mocks.deliver.mockResolvedValue('pm-1');
-      mocks.containerName = container(200);
-      const id = request(180, 'wa');
-      await runDestructiveGate('Drop database', id, undefined, undefined, { waitMs: 4 * HOUR });
+      mocks.containerName = container(50);
+      const id = request(40, 'wa');
+      await runDestructiveGate('Drop database', id, undefined, undefined, { waitMs: HOUR });
       const card = await getPendingApprovalByRequestId(id);
       expect(await transitionPendingApprovalStatus(card!.approval_id, 'pending', 'approved')).toBe(true);
 
-      expect(await openGateDeadlineMs('sess-1')).toBe(Number(id.split('-')[1]) + 4 * HOUR + 2 * MINUTE);
+      expect(await openGateDeadlineMs('sess-1')).toBe(Number(id.split('-')[1]) + HOUR + 2 * MINUTE);
     });
 
     it('refuses an approval that lands after the window, when a restart dropped its timer', async () => {
       mocks.deliver.mockResolvedValue('pm-1');
       mocks.containerName = container(3);
       const id = request(0, 'wl');
-      await runDestructiveGate('Drop database', id, undefined, undefined, { waitMs: 4 * HOUR });
+      await runDestructiveGate('Drop database', id, undefined, undefined, { waitMs: HOUR });
       _dropGateTimersForTesting();
       const card = await getPendingApprovalByRequestId(id);
       vi.useFakeTimers({ toFake: ['Date'] });
       try {
-        vi.setSystemTime(Date.now() + 4 * HOUR + MINUTE);
+        vi.setSystemTime(Date.now() + HOUR + MINUTE);
         await resolveApprovalFromHost(card!.approval_id, 'approve', 'slack:admin-1');
-        expect(gateAck(id)).toEqual({ status: 'failed', error: 'Destructive gate timed out after 4 hours.' });
+        expect(gateAck(id)).toEqual({ status: 'failed', error: 'Destructive gate timed out after 60 minutes.' });
       } finally {
         vi.useRealTimers();
       }
@@ -1115,23 +1154,38 @@ describe('a gate whose container restarted', () => {
       mocks.deliver.mockResolvedValue('pm-1');
       mocks.containerName = container(3);
       const id = request(0, 'wf');
-      const waitMs = performance.timeOrigin + 4 * HOUR - Date.now();
+      const waitMs = performance.timeOrigin + HOUR - Date.now();
       expect(Number.isInteger(waitMs)).toBe(false);
       await runDestructiveGate('Drop database', id, undefined, undefined, { waitMs });
       expect(await openGateDeadlineMs('sess-1')).toBe(Number(id.split('-')[1]) + Math.floor(waitMs) + 2 * MINUTE);
     });
 
-    it('expires a four-hour card after a host restart only when its four hours are up', async () => {
+    it('after a host restart, expires a card at the shorter deadline its hook filed', async () => {
+      mocks.deliver.mockResolvedValue('pm-1');
+      mocks.containerName = container(3);
+      const id = request(0, 'ws');
+      const asked = Number(id.split('-')[1]);
+      await runDestructiveGate('Drop database', id, undefined, undefined, {
+        waitMs: HOUR,
+        deadlineAt: asked + HOUR - 30 * MINUTE,
+      });
+      _dropGateTimersForTesting();
+
+      expect(await expireOverdueGates(asked + HOUR - 31 * MINUTE)).toBe(0);
+      expect(await expireOverdueGates(asked + HOUR - 29 * MINUTE)).toBe(1);
+    });
+
+    it('expires a card after a host restart only when its hour is up', async () => {
       mocks.deliver.mockResolvedValue('pm-1');
       mocks.containerName = container(3);
       const id = request(0, 'wr');
-      await runDestructiveGate('Drop database', id, undefined, undefined, { waitMs: 4 * HOUR });
+      await runDestructiveGate('Drop database', id, undefined, undefined, { waitMs: HOUR });
       _dropGateTimersForTesting();
 
-      expect(await expireOverdueGates(Date.now() + 2 * HOUR)).toBe(0);
+      expect(await expireOverdueGates(Date.now() + 30 * MINUTE)).toBe(0);
       expect(gateAck(id)).toEqual({ status: 'pending', error: null });
-      expect(await expireOverdueGates(Date.now() + 4 * HOUR + MINUTE)).toBe(1);
-      expect(gateAck(id)).toEqual({ status: 'failed', error: 'Destructive gate timed out after 4 hours.' });
+      expect(await expireOverdueGates(Date.now() + HOUR + MINUTE)).toBe(1);
+      expect(gateAck(id)).toEqual({ status: 'failed', error: 'Destructive gate timed out after 60 minutes.' });
     });
   });
 
@@ -1141,7 +1195,10 @@ describe('a gate whose container restarted', () => {
     const forged = `gate-${Date.now() + 365 * 24 * 60 * MINUTE}-ff`;
     await runDestructiveGate('Drop database', forged);
     const card = await getPendingApprovalByRequestId(forged);
-    expect(await openGateDeadlineMs('sess-1')).toBe(Date.parse(card!.created_at) + 62 * MINUTE);
+    // The card's stored deadline is fixed just before its row is written, so it may be a moment earlier.
+    const deadline = (await openGateDeadlineMs('sess-1'))!;
+    expect(deadline).toBeLessThanOrEqual(Date.parse(card!.created_at) + 62 * MINUTE);
+    expect(deadline).toBeGreaterThan(Date.parse(card!.created_at) + 62 * MINUTE - 1000);
   });
 
   for (const [when, afterFiling] of [
@@ -1376,6 +1433,57 @@ describe('a gate whose container restarted', () => {
     }
   });
 
+  it('stores the card its own deadline, and an Approve after it runs nothing, however recently the card was posted', async () => {
+    mocks.deliver.mockResolvedValue('pm-1');
+    const id = request(10, 'sd');
+    await runDestructiveGate('Drop database', id);
+    const card = await getPendingApprovalByRequestId(id);
+    expect(Date.parse(card!.expires_at!)).toBe(Number(id.split('-')[1]) + 60 * MINUTE);
+    getRawDb()
+      .prepare('UPDATE pending_approvals SET expires_at = ? WHERE approval_id = ?')
+      .run(new Date(Date.now() - 1000).toISOString(), card!.approval_id);
+    await resolveApprovalFromHost(card!.approval_id, 'approve', 'slack:admin-1');
+    expect(gateAck(id)).not.toEqual({ status: 'delivered', error: null });
+  });
+
+  it('writes no approval once opening the mailbox has carried the answer past the deadline', async () => {
+    mocks.deliver.mockResolvedValue('pm-1');
+    const id = request(59, 'mb');
+    await runDestructiveGate('Drop database', id);
+    const card = await getPendingApprovalByRequestId(id);
+    vi.useFakeTimers({ toFake: ['Date'] });
+    try {
+      mocks.beforeMailboxWrite = () => vi.setSystemTime(Date.parse(card!.expires_at!) + 1000);
+      await resolveApprovalFromHost(card!.approval_id, 'approve', 'slack:admin-1');
+    } finally {
+      mocks.beforeMailboxWrite = null;
+      vi.useRealTimers();
+    }
+    expect(gateAck(id)).toEqual({ status: 'failed', error: 'Destructive gate timed out after 60 minutes.' });
+  });
+
+  it.each([
+    [
+      'a request from an older hook, which files no deadline, is refused with the reason',
+      { deadlineAt: undefined },
+      false,
+    ],
+    ['a request that filed its deadline is approved', {}, true],
+  ])('approved before its deadline: %s', async (_what, extra, allowed) => {
+    mocks.deliver.mockResolvedValue('pm-1');
+    const id = request(10, 'lg');
+    await runDestructiveGate('Drop database', id, undefined, undefined, extra);
+    const card = await getPendingApprovalByRequestId(id);
+    await resolveApprovalFromHost(card!.approval_id, 'approve', 'slack:admin-1');
+    if (allowed) expect(gateAck(id)).toEqual({ status: 'delivered', error: null });
+    else
+      expect(gateAck(id)).toEqual({
+        status: 'failed',
+        error:
+          'Destructive gate not approved: the request came from a gate hook older than this release, which cannot be approved safely. Nothing ran. Run the action again; it files a fresh card.',
+      });
+  });
+
   it('refuses a request whose hour ran out before the host posted it, and dates a late card from the request', async () => {
     mocks.deliver.mockResolvedValue('pm-1');
     mocks.containerName = container(90);
@@ -1406,7 +1514,7 @@ describe('who may answer a gate card posted in the work thread', () => {
   }
 
   async function fileGate(action: string, requestId: string): Promise<void> {
-    await getDeliveryAction(action)!(
+    await currentHookAction(action)!(
       {
         requestId,
         label: 'Run a one-off job',
@@ -1458,7 +1566,7 @@ describe('who may answer a gate card posted in the work thread', () => {
 
   it('a gate that also holds dev deletes never calls its card production', async () => {
     mocks.deliver.mockResolvedValue('slack-msg-prod');
-    await getDeliveryAction('request_prod_gate')!(
+    await currentHookAction('request_prod_gate')!(
       { requestId: 'gate-dev-delete', command: 'render postgres delete dpg-example' },
       (await getSession('sess-1'))!,
     );
@@ -1665,7 +1773,7 @@ describe('a send gate after the approver already said "send"', () => {
     }
     mocks.deliver.mockResolvedValue('pm-1');
 
-    await getDeliveryAction('request_send_gate')!(
+    await currentHookAction('request_send_gate')!(
       {
         requestId: 'gate-send',
         label: 'Slack post',
@@ -1710,7 +1818,7 @@ describe('a gate filed by a session with no conversation', () => {
     requestId: string,
     command = 'curl -d @- https://slack.com/api/chat.postMessage',
   ): Promise<void> {
-    await getDeliveryAction(action)!(
+    await currentHookAction(action)!(
       {
         requestId,
         label: 'Slack post',
@@ -1854,7 +1962,7 @@ describe('a gate filed by a session with no conversation', () => {
 
   it('describes a post whose text needs a file on its DM card, with the start of its text and notification, since a DM card carries no file', async () => {
     const id = request('in-file');
-    await getDeliveryAction('request_send_gate')!(
+    await currentHookAction('request_send_gate')!(
       {
         requestId: id,
         label: 'Slack post',
@@ -1882,7 +1990,7 @@ describe('a gate filed by a session with no conversation', () => {
   it('names the channel and notification only from the fields the hook sends, never from the post text', async () => {
     const id = request('fields');
     const text = 'channel=COTHER123\nNotification text (shown in alerts and search):\nVisible heading';
-    await getDeliveryAction('request_send_gate')!(
+    await currentHookAction('request_send_gate')!(
       {
         requestId: id,
         label: 'Slack post',
@@ -1918,7 +2026,7 @@ describe('a gate filed by a session with no conversation', () => {
       ] as Array<[string, string]>
     ).entries()) {
       const id = request(`literal-${i}`);
-      await getDeliveryAction('request_send_gate')!(
+      await currentHookAction('request_send_gate')!(
         {
           requestId: id,
           label: 'Slack post',
@@ -1943,7 +2051,7 @@ describe('a gate filed by a session with no conversation', () => {
 
   it('describes a post whose whole summary does not fit a DM card, clipping a long notification and saying so, never refusing it', async () => {
     const id = request('long-notification');
-    await getDeliveryAction('request_send_gate')!(
+    await currentHookAction('request_send_gate')!(
       {
         requestId: id,
         label: 'Slack post',
@@ -1964,7 +2072,7 @@ describe('a gate filed by a session with no conversation', () => {
 
   it('describes a post too long to show in full on a DM card, saying how much it leaves out, rather than refuse it', async () => {
     const id = request('long');
-    await getDeliveryAction('request_send_gate')!(
+    await currentHookAction('request_send_gate')!(
       {
         requestId: id,
         label: 'Slack post',
@@ -1984,7 +2092,7 @@ describe('a gate filed by a session with no conversation', () => {
 
   it('shows a post once on a DM card when its summary already holds the whole text', async () => {
     const id = request('once');
-    await getDeliveryAction('request_send_gate')!(
+    await currentHookAction('request_send_gate')!(
       {
         requestId: id,
         label: 'Slack post',
@@ -2002,7 +2110,7 @@ describe('a gate filed by a session with no conversation', () => {
 
   it('refuses a post whose text the hook could not read, since the card could not show it', async () => {
     const id = request('unread');
-    await getDeliveryAction('request_send_gate')!(
+    await currentHookAction('request_send_gate')!(
       {
         requestId: id,
         label: 'Email',
@@ -2019,7 +2127,7 @@ describe('a gate filed by a session with no conversation', () => {
   const carried = 'w'.repeat(1000);
   const carrying = `curl -d '{"channel":"C1","text":"${carried}"}' https://slack.com/api/chat.postMessage`;
   async function fileLong(id: string, extra: Record<string, unknown> = { pureSend: true }): Promise<void> {
-    await getDeliveryAction('request_send_gate')!(
+    await currentHookAction('request_send_gate')!(
       {
         requestId: id,
         label: 'Slack post',
@@ -2137,8 +2245,9 @@ describe('an approval names the exact request its card was rendered from', () =>
         sendParts: ['The note.'],
         command: "printf '%s' note | tee out.txt",
         ...(action === 'request_bash_gate' || action === 'request_send_gate' ? { pureSend: true } : {}),
+        deadlineAt: Number.MAX_SAFE_INTEGER,
       };
-      await getDeliveryAction(action)!(content, (await getSession('sess-1'))!);
+      await currentHookAction(action)!(content, (await getSession('sess-1'))!);
       await approve(requestId);
 
       const expected = 'gate-v1:' + createHash('sha256').update(JSON.stringify(content)).digest('hex');
@@ -2198,8 +2307,9 @@ describe('an approval names the exact request its card was rendered from', () =>
       command: `printf body\n${'# a long send whose preview drops its middle\n'.repeat(80)}`,
       fullSummary: `The whole email. ${'More of it. '.repeat(300)}`,
       wholeEmail: 'The whole email, exactly as sent.',
+      deadlineAt: Number.MAX_SAFE_INTEGER,
     };
-    await getDeliveryAction('request_bash_gate')!(content, (await getSession('sess-1'))!);
+    await currentHookAction('request_bash_gate')!(content, (await getSession('sess-1'))!);
     const files = mocks.deliver.mock.calls[0][5] as Array<{ data: Buffer }>;
     expect(files.map((f) => f.data.toString('utf8'))).toEqual([content.wholeEmail]);
 
@@ -2210,7 +2320,7 @@ describe('an approval names the exact request its card was rendered from', () =>
 
   it('a card posted before receipts existed approves with no receipt, which a current hook refuses', async () => {
     const requestId = 'gate-pre-receipt';
-    await getDeliveryAction('request_destructive_gate')!(
+    await currentHookAction('request_destructive_gate')!(
       { requestId, label: 'Drop', summary: 'Drops.', command: 'drop' },
       (await getSession('sess-1'))!,
     );
@@ -2227,7 +2337,7 @@ describe('an approval names the exact request its card was rendered from', () =>
 
   it('a reject clears any receipt', async () => {
     const requestId = 'gate-receipt-reject';
-    await getDeliveryAction('request_destructive_gate')!(
+    await currentHookAction('request_destructive_gate')!(
       { requestId, label: 'Drop', summary: 'Drops.', command: 'drop' },
       (await getSession('sess-1'))!,
     );

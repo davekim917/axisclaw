@@ -81,14 +81,17 @@ export const proposeRenderChange: McpToolDefinition = {
   tool: {
     name: 'propose_render_change',
     description:
-      'Propose a Render API write on a production resource your own Render key may not make (set or delete an env var, run a one-off job, turn auto-deploy on or off, add or verify a custom domain, replace routes): one call as method, path and body, or an ordered list of up to 20 as calls. Batch the calls of one decision into one request, and propose a production one-off job here first rather than trying the render CLI, unless the Render capability says one-off jobs on that resource are blocked at the gateway: then tell the operator instead. The host accepts only those operations, on resources the target lists, with exactly the body each allows; it shows every call on one card only the named approvers or the install owner can answer and, on approval, sends each once, in order, as an Admin key, stopping at the first that fails. Env values are masked on the card unless the key is listed as non-secret. Deleting, suspending or creating services and databases, and any other service setting, are dashboard steps for a human. Results arrive as messages; nothing runs in your container.',
+      'Propose a Render API write on a production resource your own Render key may not make (set or delete an env var, run a one-off job, restart a service, deploy a service or cron job, turn auto-deploy on or off, add or verify a custom domain, replace routes): one call as method, path and body, or an ordered list of up to 20 as calls. A restart is POST /v1/services/<id>/restart with no body; a deploy is POST /v1/services/<id>/deploys with a body exactly as Render takes it, {} for the latest commit or any of clearCache, commitId, imageUrl, deployMode, buildId; each is accepted only on a resource the target enables it for, as the Render capability names. Batch the calls of one decision into one request, and propose a production one-off job here first rather than trying the render CLI, unless the Render capability says one-off jobs on that resource are blocked at the gateway: then tell the operator instead. The host accepts only those operations, on resources the target lists, with exactly the body each allows; it shows every call on one card only the named approvers or the install owner can answer and, on approval, sends each once, in order, as an Admin key, stopping at the first that fails. Env values are masked on the card unless the key is listed as non-secret. Deleting, suspending or creating services and databases, and any other service setting, are dashboard steps for a human. Results arrive as messages; nothing runs in your container.',
     inputSchema: {
       type: 'object' as const,
       properties: {
         target: { type: 'string', description: 'Render target id configured on the host.' },
         method: { type: 'string', enum: ['POST', 'PUT', 'PATCH', 'DELETE'] },
         path: { type: 'string', description: 'Render API path, e.g. /v1/services/srv-…/env-vars/FEATURE_FLAG' },
-        body: { description: 'JSON body exactly as Render takes it; omit for DELETE and verify.' },
+        body: {
+          description:
+            'JSON body exactly as Render takes it; omit for DELETE, verify and restart; {} for a plain deploy.',
+        },
         calls: {
           type: 'array',
           description: 'Instead of method, path and body: up to 20 calls, in the order they are sent.',
@@ -97,7 +100,10 @@ export const proposeRenderChange: McpToolDefinition = {
             properties: {
               method: { type: 'string', enum: ['POST', 'PUT', 'PATCH', 'DELETE'] },
               path: { type: 'string' },
-              body: { description: 'JSON body exactly as Render takes it; omit for DELETE and verify.' },
+              body: {
+                description:
+                  'JSON body exactly as Render takes it; omit for DELETE, verify and restart; {} for a plain deploy.',
+              },
             },
             required: ['method', 'path'],
           },

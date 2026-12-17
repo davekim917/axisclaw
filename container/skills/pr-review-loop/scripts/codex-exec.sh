@@ -123,8 +123,11 @@
 # once per container; later runs only confirm, and a concurrent first call waits),
 # whatever CODEX_HOME names, since every home there only has its plugin hooks once
 # it completes. A missing CODEX_HOME becomes the home it prints; a failed
-# registration exits 1 without running codex. --ensure-home does only that and
-# prints the home, for the codex shim.
+# registration exits 1 without running codex. Wherever the runner sets
+# NANOCLAW_CODEX_VERDICT (Codex-primary containers too), every codex this script
+# starts, on whichever home, first passes that home's registration verdict
+# (require_registered_home). --ensure-home does the registration and that check
+# and prints the home, for the codex shim.
 #
 # Memory: run from a host login (under /user.slice/user-<uid>.slice), each attempt,
 # and a resume or fork run once, goes in its own transient scope,
@@ -252,6 +255,16 @@ if [ "$real_bin_only" -eq 1 ]; then
   exit 0
 fi
 
+# The launch gate (codex-plugin-registration.ts --check), where the runner names it: codex starts only under a home
+# this container's plugin registration recorded as ok.
+require_registered_home() {
+  [ -n "${NANOCLAW_CODEX_VERDICT:-}" ] || return 0
+  bun "$NANOCLAW_CODEX_VERDICT" --check "$1" || {
+    echo "codex-exec: codex refused under $1: its plugin registration did not succeed (see the error above)" >&2
+    exit 1
+  }
+}
+
 if [ -n "${NANOCLAW_CODEX_REGISTER:-}" ]; then
   if ! registered_home=$(flock -w 900 /tmp/nanoclaw-codex-plugin-registration.lock bun "$NANOCLAW_CODEX_REGISTER") ||
     [ ! -d "$registered_home" ]; then
@@ -262,6 +275,7 @@ if [ -n "${NANOCLAW_CODEX_REGISTER:-}" ]; then
   assert_managed_home
 fi
 if [ "$ensure_home_only" -eq 1 ]; then
+  require_registered_home "${CODEX_HOME:-$HOME/.codex}"
   printf '%s\n' "${CODEX_HOME:-}"
   exit 0
 fi
@@ -427,6 +441,7 @@ attempt() {
   shift
   [ -n "$prompt_file" ] && stdin_src="$prompt_file"
   rm -f "$work/err" "$work/out" && : >"$work/err" || return 1
+  require_registered_home "$home"
   (
     memory_scope_enter codex-exec CODEX_EXEC_MEMORY_MAX 8G
     CODEX_HOME="$home" exec "$codex_bin" exec "$@"
@@ -796,6 +811,7 @@ if [ "$passthrough" -eq 1 ] && [ "$start_home_only" -eq 0 ] && [ "$check_fallbac
       done
     fi
   fi
+  require_registered_home "${CODEX_HOME:-$current}"
   memory_scope_enter codex-exec CODEX_EXEC_MEMORY_MAX 8G
   if [ -z "$reopened" ]; then
     if [ -n "$prompt_file" ] && [ "$prompt_file" != - ]; then

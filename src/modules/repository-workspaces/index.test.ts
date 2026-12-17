@@ -50,6 +50,25 @@ vi.mock('../../container-runner.js', async (importOriginal) => ({
   killContainer: hostActionMocks.killContainer,
 }));
 
+const sandbox = vi.hoisted(() => ({
+  runs: [] as import('../../git-sandbox.js').SandboxRun[],
+  fail: null as Error | null,
+  canned: null as string | null,
+}));
+vi.mock('../../git-sandbox.js', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../../git-sandbox.js')>();
+  const { runSandboxOnHost } = await import('../../test-fixtures/git-sandbox-local.js');
+  return {
+    ...actual,
+    runSandbox: async (run: import('../../git-sandbox.js').SandboxRun) => {
+      sandbox.runs.push(run);
+      if (sandbox.fail) throw sandbox.fail;
+      if (sandbox.canned !== null) return sandbox.canned;
+      return runSandboxOnHost(run);
+    },
+  };
+});
+
 vi.mock('../../config.js', async () => {
   const actual = await vi.importActual<typeof import('../../config.js')>('../../config.js');
   return { ...actual, DATA_DIR: hostActionDataDir };
@@ -275,6 +294,31 @@ function extendRemote(): void {
   git(scratch, ['push', '-q', 'origin', 'HEAD:main']);
 }
 
+/** A repository that checks out a submodule whose own config runs `payload` as its clean and smudge filter. */
+function submoduleWithPlantedFilter(): { submoduleSource: string; payload: string; executed: string } {
+  const executed = path.join(root, 'executed');
+  const payload = path.join(root, 'payload.sh');
+  fs.writeFileSync(payload, `#!/bin/sh\ntouch '${executed}'\ncat\n`, { mode: 0o755 });
+  const submoduleSource = path.join(root, 'submodule-source');
+  fs.mkdirSync(submoduleSource, { recursive: true });
+  git(submoduleSource, ['init', '-q', '-b', 'main']);
+  fs.writeFileSync(path.join(submoduleSource, '.gitattributes'), '*.txt filter=planted\n');
+  fs.writeFileSync(path.join(submoduleSource, 'inner.txt'), 'inner\n');
+  git(submoduleSource, ['add', '-A']);
+  git(submoduleSource, ['commit', '-q', '-m', 'inner']);
+  return { submoduleSource, payload, executed };
+}
+
+/** Points the checked-out submodule's own config at the payload and makes its file stat-dirty, so a status that enters it runs the clean filter. */
+function armSubmoduleFilter(checkout: string, payload: string): void {
+  const submodule = path.join(checkout, 'sub');
+  git(submodule, ['config', 'filter.planted.clean', payload]);
+  git(submodule, ['config', 'filter.planted.smudge', payload]);
+  const inner = path.join(submodule, 'inner.txt');
+  const later = new Date(Date.now() + 5_000);
+  fs.utimesSync(inner, later, later);
+}
+
 function cloneTo(destination: string): void {
   fs.mkdirSync(path.dirname(destination), { recursive: true });
   execFileSync('git', ['clone', '-q', remote, destination]);
@@ -375,6 +419,9 @@ function observeThreadScopedPublish(requesterUnit: RepositoryWorkUnit, otherUnit
 }
 
 beforeEach(() => {
+  sandbox.runs = [];
+  sandbox.fail = null;
+  sandbox.canned = null;
   vi.clearAllMocks();
   hostActionMocks.getAgentGroup.mockReset();
   hostActionMocks.getAllAgentGroups.mockReset();
@@ -446,6 +493,57 @@ describe('durable canonical publication core', () => {
       expect(fs.existsSync(canonicalRepoDir('wg-a', repo, root))).toBe(false);
       expect(fs.existsSync(path.join(root, 'repository-state', 'wg-a', repo, 'origin.json'))).toBe(false);
     }
+  });
+
+  /** A staging clone carrying a populated submodule whose own config runs the payload as its filters. */
+  function stagingWithSubmodule(repo: string, request: string): { stage: string; origin: string; executed: string } {
+    const { submoduleSource, payload, executed } = submoduleWithPlantedFilter();
+    const stage = path.join(root, 'sessions', 'sess-a', 'repository-staging', request, repo);
+    cloneTo(stage);
+    git(stage, ['-c', 'protocol.file.allow=always', 'submodule', 'add', '-q', submoduleSource, 'sub']);
+    git(stage, ['commit', '-q', '-m', 'add submodule']);
+    const origin = `https://github.com/example/${repo}.git`;
+    git(stage, ['remote', 'set-url', 'origin', origin]);
+    armSubmoduleFilter(stage, payload);
+    return { stage, origin, executed };
+  }
+
+  it('refuses to publish a staging clone with a submodule, runs none of its config, and keeps the staging', async () => {
+    const repo = 'with-submodule';
+    const { stage, origin, executed } = stagingWithSubmodule(repo, 'request-submodule');
+
+    await expect(
+      publishStagedCanonical({
+        workgroupId: 'wg-a',
+        repo,
+        origin,
+        repositoryId: `github.com/example/${repo}`,
+        stagingPath: stage,
+        dataDir: root,
+      }),
+    ).rejects.toThrow(/submodule.*publication refused and staging retained/);
+
+    expect(fs.existsSync(executed)).toBe(false);
+    expect(fs.existsSync(path.join(stage, 'sub', 'inner.txt'))).toBe(true);
+    expect(fs.existsSync(canonicalRepoDir('wg-a', repo, root))).toBe(false);
+  });
+
+  it('refuses an idempotent publish whose staging holds a submodule, keeping that staging', async () => {
+    const repo = 'idempotent-submodule';
+    const origin = `https://github.com/example/${repo}.git`;
+    const first = path.join(root, 'sessions', 'sess-a', 'repository-staging', 'request-first', repo);
+    cloneTo(first);
+    git(first, ['remote', 'set-url', 'origin', origin]);
+    const input = { workgroupId: 'wg-a', repo, origin, repositoryId: `github.com/example/${repo}`, dataDir: root };
+    await publishStagedCanonical({ ...input, stagingPath: first });
+    const { stage, executed } = stagingWithSubmodule(repo, 'request-second');
+
+    await expect(publishStagedCanonical({ ...input, stagingPath: stage })).rejects.toThrow(
+      /submodule.*publication refused and staging retained/,
+    );
+
+    expect(fs.existsSync(executed)).toBe(false);
+    expect(fs.existsSync(path.join(stage, 'sub', 'inner.txt'))).toBe(true);
   });
 
   it('refuses to publish a shallow staging clone as the workgroup canonical', async () => {
@@ -1436,6 +1534,111 @@ describe('host local-only canonical refresh', () => {
     expect(fs.existsSync(path.join(canonical, 'fresh.txt'))).toBe(true);
   });
 
+  it('runs every refresh Git step in one sandbox whose only mount is the canonical', async () => {
+    const canonical = canonicalRepoDir('wg-a', 'proj', root);
+    cloneTo(canonical);
+
+    await refreshCanonicalFromLocalRefs({ workgroupId: 'wg-a', repo: 'proj', dataDir: root });
+
+    expect(sandbox.runs).toHaveLength(1);
+    const real = fs.realpathSync(canonical);
+    expect(sandbox.runs[0]!.entrypoint).toBe('sh');
+    expect(sandbox.runs[0]!.mounts.filter((mount) => !mount.readonly)).toEqual([
+      { source: real, target: real, readonly: false },
+    ]);
+    expect(sandbox.runs[0]!.argv.at(-1)).toBe(real);
+  });
+
+  it('mounts the canonical with the read-only .git overlays agent containers get', async () => {
+    const canonical = canonicalRepoDir('wg-a', 'proj', root);
+    cloneTo(canonical);
+    fs.writeFileSync(path.join(canonical, '.git', 'commondir'), '.\n');
+    const real = fs.realpathSync(canonical);
+
+    await refreshCanonicalFromLocalRefs({ workgroupId: 'wg-a', repo: 'proj', dataDir: root });
+
+    const mounts = sandbox.runs[0]!.mounts;
+    for (const overlay of ['.git/config', '.git/commondir', '.git/hooks', '.git/objects/info']) {
+      const target = path.join(real, overlay);
+      expect(mounts).toContainEqual({ source: target, target, readonly: true });
+    }
+    expect(mounts.filter((mount) => !mount.readonly)).toEqual([{ source: real, target: real, readonly: false }]);
+  });
+
+  it('runs no Git on the host: a filter the canonical per-worktree config names never starts there', async () => {
+    const canonical = canonicalRepoDir('wg-a', 'proj', root);
+    cloneTo(canonical);
+    const head = git(canonical, ['rev-parse', 'HEAD']);
+    git(canonical, ['checkout', '-q', '--detach', head]);
+    const executed = path.join(root, 'executed');
+    const payload = path.join(root, 'payload.sh');
+    fs.writeFileSync(payload, `#!/bin/sh\ntouch '${executed}'\ncat\n`, { mode: 0o755 });
+    // Per-worktree config, which host filter discovery never reads: host Git reaching this canonical would run it.
+    git(canonical, ['config', 'extensions.worktreeConfig', 'true']);
+    git(canonical, ['config', 'core.repositoryformatversion', '1']);
+    fs.writeFileSync(path.join(canonical, '.git', 'config.worktree'), `[filter "planted"]\n\tclean = ${payload}\n`);
+    fs.writeFileSync(path.join(canonical, '.git', 'info', 'attributes'), '* filter=planted\n');
+    const later = new Date(Date.now() + 5_000);
+    fs.utimesSync(path.join(canonical, 'tracked.txt'), later, later);
+    sandbox.canned = `RESULT ok ${head} refs/remotes/origin/main\n`;
+
+    await refreshCanonicalFromLocalRefs({ workgroupId: 'wg-a', repo: 'proj', dataDir: root });
+
+    expect(fs.existsSync(executed)).toBe(false);
+  });
+
+  it('neutralises every filter the canonical config defines, as the old host hardening did', async () => {
+    const canonical = canonicalRepoDir('wg-a', 'proj', root);
+    cloneTo(canonical);
+    const executed = path.join(root, 'executed');
+    const payload = path.join(root, 'payload.sh');
+    fs.writeFileSync(payload, `#!/bin/sh\ntouch '${executed}'\ncat\n`, { mode: 0o755 });
+    git(canonical, ['config', 'filter.planted.clean', payload]);
+    git(canonical, ['config', 'filter.planted.smudge', payload]);
+    fs.writeFileSync(path.join(canonical, '.git', 'info', 'attributes'), '* filter=planted\n');
+    const later = new Date(Date.now() + 5_000);
+    fs.utimesSync(path.join(canonical, 'tracked.txt'), later, later);
+
+    await refreshCanonicalFromLocalRefs({ workgroupId: 'wg-a', repo: 'proj', dataDir: root });
+
+    expect(fs.existsSync(executed)).toBe(false);
+  });
+
+  it('refuses a filter name the script cannot neutralise instead of running with it', async () => {
+    const canonical = canonicalRepoDir('wg-a', 'proj', root);
+    cloneTo(canonical);
+    git(canonical, ['config', 'filter.odd name.clean', 'cat']);
+
+    await expect(refreshCanonicalFromLocalRefs({ workgroupId: 'wg-a', repo: 'proj', dataDir: root })).rejects.toThrow(
+      /a filter name it cannot neutralise/,
+    );
+  });
+
+  it('refuses a result line that does not match the HEAD the canonical holds', async () => {
+    const canonical = canonicalRepoDir('wg-a', 'proj', root);
+    cloneTo(canonical);
+    sandbox.canned = `RESULT ok ${'1'.repeat(40)} refs/remotes/origin/main\n`;
+
+    await expect(refreshCanonicalFromLocalRefs({ workgroupId: 'wg-a', repo: 'proj', dataDir: root })).rejects.toThrow(
+      /does not match the canonical HEAD/,
+    );
+  });
+
+  it('fails closed, leaving the canonical untouched, when the sandbox cannot run', async () => {
+    const canonical = canonicalRepoDir('wg-a', 'proj', root);
+    cloneTo(canonical);
+    const head = git(canonical, ['rev-parse', 'HEAD']);
+    const branch = git(canonical, ['symbolic-ref', '--short', 'HEAD']);
+    sandbox.fail = new Error('Cannot connect to the Docker daemon');
+
+    await expect(refreshCanonicalFromLocalRefs({ workgroupId: 'wg-a', repo: 'proj', dataDir: root })).rejects.toThrow(
+      /canonical refresh sandbox failed: Cannot connect/,
+    );
+
+    expect(git(canonical, ['rev-parse', 'HEAD'])).toBe(head);
+    expect(git(canonical, ['symbolic-ref', '--short', 'HEAD'])).toBe(branch);
+  });
+
   it('refuses to clobber a dirty canonical and reports the exact failure', async () => {
     const canonical = canonicalRepoDir('wg-a', 'proj', root);
     cloneTo(canonical);
@@ -1514,6 +1717,67 @@ describe('exact topic transfer', () => {
     expect(fs.statSync(path.join(destinationPath, 'untracked.sh')).mode & 0o777).toBe(0o755);
     expect(readTransferTombstone(source, 'proj', root)?.destinationWorkUnitKey).toBe(destination.key);
     expect(order).toEqual(['destination-quiesced', 'moved']);
+  });
+
+  it("runs no program named by the source worktree's agent-writable config, include or hooks", async () => {
+    const canonical = canonicalRepoDir('wg-a', 'proj', root);
+    cloneTo(canonical);
+    const source = workUnit('slack:C1:planted-source');
+    const destination = workUnit('slack:C1:planted-destination');
+    const sourcePath = path.join(topicWorktreesDir(source, root), 'proj');
+    fs.mkdirSync(path.dirname(sourcePath), { recursive: true });
+    git(canonical, ['worktree', 'add', '-q', '-b', 'planted', sourcePath]);
+    const adminDir = git(sourcePath, ['rev-parse', '--absolute-git-dir']);
+    const executed = path.join(root, 'executed');
+    const payload = path.join(root, 'payload.sh');
+    fs.writeFileSync(payload, `#!/bin/sh\ntouch '${executed}'\ncat\n`, { mode: 0o755 });
+    // Worst case, an adopted canonical whose config enables per-worktree config: every program-naming key the agent
+    // could plant, in its admin dir's config.worktree and in a file that includes.
+    git(canonical, ['config', 'extensions.worktreeConfig', 'true']);
+    git(canonical, ['config', 'core.repositoryformatversion', '1']);
+    const planted = [
+      ['core', 'fsmonitor', payload],
+      ['core', 'pager', payload],
+      ['core', 'sshCommand', payload],
+      ['core', 'alternateRefsCommand', payload],
+      ['core', 'hooksPath', path.join(root, 'planted-hooks')],
+      ['filter "planted"', 'clean', payload],
+      ['filter "planted"', 'smudge', payload],
+      ['filter "planted"', 'process', payload],
+      ['diff "planted"', 'textconv', payload],
+      ['gpg', 'program', payload],
+      ['log', 'showSignature', 'true'],
+      ['credential', 'helper', `!${payload}`],
+      ['submodule', 'recurse', 'true'],
+    ]
+      .map(([section, key, value]) => `[${section}]\n\t${key} = ${value}\n`)
+      .join('');
+    fs.writeFileSync(path.join(root, 'planted-include.conf'), planted);
+    fs.writeFileSync(
+      path.join(adminDir, 'config.worktree'),
+      `${planted}[include]\n\tpath = ${path.join(root, 'planted-include.conf')}\n`,
+    );
+    fs.mkdirSync(path.join(root, 'planted-hooks'));
+    for (const hook of ['post-checkout', 'post-rewrite', 'reference-transaction']) {
+      fs.copyFileSync(payload, path.join(root, 'planted-hooks', hook));
+      fs.chmodSync(path.join(root, 'planted-hooks', hook), 0o755);
+    }
+    fs.writeFileSync(path.join(sourcePath, '.gitattributes'), '* filter=planted diff=planted\n');
+
+    const result = await transferRepositoryWorktree({
+      workgroupId: 'wg-a',
+      repo: 'proj',
+      source,
+      destination,
+      dataDir: root,
+      loadSourceSessions: () => [],
+    });
+
+    expect(fs.existsSync(executed)).toBe(false);
+    expect(fs.existsSync(result.destinationPath)).toBe(true);
+    // Control: the planted config is live, so an unguarded git that reads it does run the payload.
+    git(result.destinationPath, ['status', '--porcelain']);
+    expect(fs.existsSync(executed)).toBe(true);
   });
 
   it('transfer-preserves-exact-state-and-active-source-rejects-without-mutation', async () => {

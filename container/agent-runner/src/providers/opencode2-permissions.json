@@ -1,0 +1,17 @@
+{
+  "allow": [
+    "edit",
+    "external_directory",
+    "glob",
+    "grep",
+    "read",
+    "shell",
+    "skill",
+    "subagent",
+    "webfetch",
+    "websearch"
+  ],
+  "deny": ["question"],
+  "taskList": ["todowrite"],
+  "websearch": "exa"
+}

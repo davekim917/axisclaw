@@ -172,9 +172,10 @@ codex-review.sh resolve <thread_id>       # mark it resolved
 codex-review.sh status <sha> <since_iso>  # one GraphQL observation, including connector availability
 codex-review.sh wait <sha> <since_iso> [minutes]
                                          # foreground 60s GraphQL poll; default $CODEX_REVIEW_WAIT_MINUTES or 15
-codex-review.sh ci-wait --head <sha> [--timeout <sec>]
+codex-review.sh ci-wait --head <sha> [--timeout <sec>] [--since <epoch>]
                                          # the only way to wait on CI: exactly that head; 0 green, 29 red,
                                          # 30 no run registered, 31 the PR conflicts with its base, 11 timeout, 12 head moved
+                                         # with --since (a probe): 33 quick-tier head, re-run CI without --since
 codex-review.sh scope                     # risk-scoped repos: review|skip for the current head (legacy: auto)
 codex-review.sh request                   # risk-scoped repos: the only way to ask for a round
 codex-review.sh claim --head <sha> --owner <session-label> [--ttl-minutes 1-120]
@@ -211,6 +212,20 @@ A receipt may retire its own explicit claim only when called with both
 same-head receipts must not hide another review still in progress.
 
 **Wait on CI only with `codex-review.sh ci-wait --head "$SHA"`**, in any repo — never `gh pr checks --watch`, `gh run watch`, or a sleep loop around either. It waits on exactly the head you pushed, not whatever the PR points at later, and it answers rather than timing out when waiting can't help. 31: the PR conflicts with its base, and GitHub runs no `pull_request` workflow on a conflicting PR, so merge the base in (`git merge origin/<base>`, never rebase), push, and wait again. 30: no CI run registered on the head (or none of a required workflow) — look at the workflow's triggers rather than waiting longer. 29: CI finished red — read the failure and fix it. 11 is a timeout with CI still running; 12, a head that moved — capture the new one. Its green is the same predicate merge-check applies, so `ci-wait` exiting 0 and then `codex-review.sh merge` is the normal order. **A quick-tier head is a request, not a result:** a repo whose CI runs only quick checks on each PR push (its `CI Quick` gate fails on purpose, and the full suite runs when that run is re-run) reads `ci_quick`, and `ci-wait` re-runs the run for you (at most twice per run), then waits up to `--timeout` from that request for the full suite. So call it once, when review is clean — not after every push to see CI. It exits 1 if the re-run is refused (re-run all jobs by hand, never `--failed`), and 30 if the re-run never starts. Never pipe it; the exit code is the answer. A repo whose required workflow isn't named `CI` sets `CODEX_REVIEW_REQUIRED_WORKFLOWS`.
+
+**Don't hold the turn open while CI runs.** When you start waiting, note the time as `T0=$(date +%s)`. Then probe with a short call:
+`REPO=<owner/repo> PR=<n> codex-review.sh ci-wait --head "$SHA" --since "$T0" --timeout 240`, with the Bash tool's `timeout: 600000`.
+- **What `--since` does:** the no-run answer (30) counts from your first probe, not from each probe.
+- **A probe never re-runs CI.** On a quick-tier head it exits 33. Then run `REPO=<owner/repo> PR=<n> codex-review.sh ci-wait --head "$SHA" --timeout 240` without `--since`, once, with Bash `timeout: 1200000`. It requests the full suite. Each re-run it requests (at most two) restarts its 240 s, so it ends within about 15 minutes. On 11, the full suite is running: go back to probing.
+
+**Exit 11 means CI is still running.**
+1. If someone is waiting on you, say so in one line.
+2. Arm the `wait` tool with `minutes: 10`, or the minutes left until the stop time if that is fewer. Leave out `dedupe_key`, so each check can arm the next.
+3. End the turn.
+
+The `wait` prompt has to carry everything a cold wake needs, since a respawned session may not have the conversation. For example: "CI wait for owner/repo#123 head <sha>, T0 <epoch>, stop at <ISO time T0 + 1 h>. Run `REPO=owner/repo PR=123 codex-review.sh ci-wait --head <sha> --since <epoch> --timeout 240` with Bash timeout 600000. On 0, continue at pr-review-loop's merge step for this repo. On 11, re-arm if the stop time hasn't passed. On 33, run ci-wait --timeout 240 without --since, with Bash timeout 1200000. On any other exit, follow pr-review-loop for that code."
+
+A wake at the stop time runs one last probe on purpose, so the status you report is current. Then it stops re-arming and reports, with the run's link. Say CI is still running only if a probe saw it pending; an 11 after failed reads is unknown status. On 33 at the stop time, report it rather than start the blocking call.
 
 ### Before you spend a round: the OpenCode pre-check
 
@@ -454,7 +469,7 @@ being merged. Then, in a legacy repo
 (nanoclaw-groups, for one):
 
 ```bash
-codex-review.sh ci-wait --head "$SHA"      # 0, or stop
+codex-review.sh ci-wait --head "$SHA" --since "$T0" --timeout 240  # 0; 11 = arm wait, end the turn; 33 = blocking ci-wait; else stop
 codex-review.sh merge-check --head "$SHA"  # 26, or stop
 gh pr merge "$PR" --repo "$REPO" --squash --delete-branch --match-head-commit "$SHA"
 ```
@@ -472,8 +487,8 @@ A repo is **risk-scoped** when `.github/labeler.yml` on the PR's base branch nam
 **Request rounds only through `codex-review.sh request`.** The `@codex review` prohibition still holds for anything typed by hand. With nothing else able to trigger a review, `request` is the trigger, and it posts only when the rules below allow — a hand-typed comment skips every one of them.
 
 1. After opening the PR, run `codex-review.sh scope`. It prints a `verdict` for the current head, computed from the files that exact commit changes rather than read off the PR's labels. It resolves the base branch to one commit, then reads `.github/labeler.yml` and a comparison pinned to both SHAs at that commit: `review` when a changed path, or the old path of a renamed file, matches a `risk:high` glob there, matched as the labeler matches them (minimatch with `dot: true`). A `risk:high` or `review:requested` label adds review, but a missing one never skips it; the `Risk label` workflow's labels are there for people to read. To ask for review on a head the globs don't select, add `review:requested`. `scope` fails closed to `review` when it cannot judge the files: the listing fails, reaches GitHub's 300-file cap for a comparison, or disagrees with the PR's file count, the head moves while it is read, or `risk:high` is not in the one shape it reads (a top-level `risk:high:` key holding one rule with one `any-glob-to-any-file` list of quoted globs that use only `*` and `**`). Where `.github/pr-review-loop.json` at that base commit sets `"requireReview": true`, every other head is `review` too, and the `reason` names the setting; a file or value that cannot be read as a boolean is also `review`, and gives `audit` no verdict.
-2. **`skip`** — no review, which a repo with `"requireReview": true` never answers. Wait for CI with `codex-review.sh ci-wait --head "$SHA"`, then merge with `codex-review.sh merge` (4).
-3. **`review`** — capture `SHA` and `SINCE` (Step 3), run `codex-review.sh request`, then `codex-review.sh wait "$SHA" "$SINCE"`. Work the findings as one batch (Steps 1–4, pushing through `codex-review.sh push`), then capture and `request` again. Repeat until `wait` is clean or `request` hits the cap, which is a checkpoint (see *Round 3 is a checkpoint* below). **A clean `wait` is not a written review.** Codex passes a head with a 👍 and a "Didn't find any major issues" comment, neither of which shows what it read, and that pair passed a real permission bug on 2026-11-01. So when the line reads `written=0`, meaning no Codex review of this head carries a finding, run a fresh-context substitute review of the exact head, as `wait` exiting 13 would, and post it with `codex-review.sh receipt`; `merge-check` refuses with `review_not_written` (24) until it is there. This costs one reviewer run, not a human. Then `codex-review.sh ci-wait --head "$SHA"` before you merge.
+2. **`skip`** — no review, which a repo with `"requireReview": true` never answers. Wait for CI with the `ci-wait` probe (*Don't hold the turn open while CI runs*), then merge with `codex-review.sh merge` (4).
+3. **`review`** — capture `SHA` and `SINCE` (Step 3), run `codex-review.sh request`, then `codex-review.sh wait "$SHA" "$SINCE"`. Work the findings as one batch (Steps 1–4, pushing through `codex-review.sh push`), then capture and `request` again. Repeat until `wait` is clean or `request` hits the cap, which is a checkpoint (see *Round 3 is a checkpoint* below). **A clean `wait` is not a written review.** Codex passes a head with a 👍 and a "Didn't find any major issues" comment, neither of which shows what it read, and that pair passed a real permission bug on 2026-11-01. So when the line reads `written=0`, meaning no Codex review of this head carries a finding, run a fresh-context substitute review of the exact head, as `wait` exiting 13 would, and post it with `codex-review.sh receipt`; `merge-check` refuses with `review_not_written` (24) until it is there. This costs one reviewer run, not a human. Then wait for CI with the `ci-wait` probe before you merge.
 4. Merge only with `codex-review.sh merge`, on Step 6's readiness rule. It is the only merge path in a risk-scoped repo:
 
    ```bash

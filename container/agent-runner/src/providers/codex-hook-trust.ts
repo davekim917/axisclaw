@@ -124,6 +124,7 @@ interface CodexCommandHookHandler {
   timeout?: number | BoxedNumber | null;
   async?: boolean;
   statusMessage?: string | null;
+  onFailure?: string | null;
   additionalContextLimit?: number | BoxedNumber | null;
 }
 
@@ -171,8 +172,9 @@ function normalizeTimeout(event: CodexHookEvent, timeout: number | BoxedNumber |
 
 /**
  * PRESENCE is everything: `command` is raw (before `${PLUGIN_ROOT}` expansion), `command_windows` never appears,
- * `timeout` and `async` always do, and `statusMessage`/`additionalContextLimit` only when set (the limit only on
- * ADDITIONAL_CONTEXT_EVENTS and when it differs from the default).
+ * `timeout` and `async` always do, and `statusMessage`/`onFailure`/`additionalContextLimit` only when set (the
+ * limit only on ADDITIONAL_CONTEXT_EVENTS and when it differs from the default). codex reads `onFailure` as
+ * `continue` or `block` and refuses the whole file for any other value.
  */
 function normalizeCommandHandler(
   event: CodexHookEvent,
@@ -187,6 +189,10 @@ function normalizeCommandHandler(
   };
   if (handler.statusMessage !== undefined && handler.statusMessage !== null) {
     normalized.statusMessage = handler.statusMessage;
+  }
+  if (handler.onFailure !== undefined && handler.onFailure !== null) {
+    if (handler.onFailure !== 'continue' && handler.onFailure !== 'block') return null;
+    normalized.onFailure = handler.onFailure;
   }
   const limit = handler.additionalContextLimit;
   if (limit !== undefined && limit !== null && ADDITIONAL_CONTEXT_EVENTS.has(event)) {

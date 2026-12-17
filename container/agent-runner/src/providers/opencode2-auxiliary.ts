@@ -1,5 +1,5 @@
 import { Database } from 'bun:sqlite';
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 
 import { RUNNER_ID } from './opencode2-plugins.js';
 
@@ -30,9 +30,9 @@ function sample(file: string, session: string, title = false) {
   using db = new Database(file, { readonly: true });
   db.exec('PRAGMA busy_timeout=0');
   const row = db
-    .prepare<Sample, [string]>(
+    .prepare<Sample & { title: string | null }, [string]>(
       `
-    SELECT ${balanceFields}, e.seq,
+    SELECT ${balanceFields}, s.title, e.seq,
       coalesce((SELECT seq FROM session_message WHERE session_id=s.id AND type='assistant'
         AND json_extract(data,'$.time.completed') IS NOT NULL ORDER BY seq DESC LIMIT 1),-1) AS through
     FROM session_v2 s JOIN event_sequence e ON e.aggregate_id=s.id WHERE s.id=?`,
@@ -49,7 +49,8 @@ function sample(file: string, session: string, title = false) {
           .all(session)
       : [];
   const promptId = inputs.length === 1 && inputs[0].type === 'user' ? inputs[0].id : undefined;
-  return { ...row, promptId, costUsd: String(row.costUsd) };
+  const { title: currentTitle, seq, through, ...balance } = row;
+  return { seq, through, promptId, currentTitle, balance: { ...balance, costUsd: String(row.costUsd) } };
 }
 
 const prefix = (session: string) => 'usage-v1:' + encodeURIComponent(session) + ':';
@@ -65,10 +66,14 @@ export function auxiliaryPrefix(session: string) {
   return auxiliaryNamespace + prefix(session);
 }
 
+export function titleDigest(title: string) {
+  return createHash('sha256').update(title).digest('hex');
+}
+
 export async function captureAuxiliary(file: string, storage: Storage, { sessionID, kind, model }: AuxiliaryRequest) {
   if (kind !== 'title' && kind !== 'generate' && kind !== 'compaction') return;
   try {
-    const { seq, through, promptId, ...balance } = sample(file, sessionID, kind === 'title');
+    const { seq, through, promptId, balance } = sample(file, sessionID, kind === 'title');
     const id = randomUUID();
     const key = prefix(sessionID) + suffix(seq) + id;
     await storage.set(key, {
@@ -123,7 +128,7 @@ export function readBoundaries(
   return rows;
 }
 
-export function decodeBoundaries(session: string, rows: { key: string; value: string }[], allowConcurrent = false) {
+export function decodeBoundaries(session: string, rows: { key: string; value: string }[]) {
   let last = -1;
   const ids = new Set<string>();
   return rows.map((row) => {
@@ -140,7 +145,7 @@ export function decodeBoundaries(session: string, rows: { key: string; value: st
       new Date(item.ts).toISOString() !== item.ts
     )
       throw new Error('Invalid OpenCode auxiliary boundary');
-    if ((!allowConcurrent && item.seq <= last) || ids.has(item.id)) throw new Error('Ambiguous OpenCode auxiliary boundaries');
+    if (item.seq <= last || ids.has(item.id)) throw new Error('Ambiguous OpenCode auxiliary boundaries');
     last = item.seq;
     ids.add(item.id);
     return item;
@@ -178,6 +183,7 @@ export type PendingRequest = NonNullable<Awaited<ReturnType<typeof captureAuxili
 
 export type Reply = {
   promptId?: string;
+  titleHash?: string;
   id: string;
   seq: number;
   kind: Kind;
@@ -228,9 +234,20 @@ export function captureReply(
       if (records.length !== 1) return refuse('missing or multiple usage records');
       const usage = reported(records[0]);
       if (!usage) return refuse('missing price or invalid usage');
-      const { seq } = sample(file, sessionID);
+      const { seq, currentTitle } = sample(file, sessionID);
       const key = responsePrefix(sessionID) + suffix(seq) + id;
-      await storage.set(key, { id, seq, kind, promptId, model: pending.model, ts: new Date().toISOString(), usage });
+      let titleHash: string | undefined;
+      if (kind === 'title' && promptId) {
+        const title = decoded.map((frame) => {
+          const choice = frame.choices?.[0];
+          const part = choice?.delta?.content ?? choice?.message?.content ?? '';
+          if (typeof part !== 'string') throw new Error('Invalid title fragment');
+          return part;
+        }).join('').trim();
+        if (!title || title.length > 100 || currentTitle === title) return refuse('no distinct title');
+        titleHash = titleDigest(title);
+      }
+      await storage.set(key, { id, seq, kind, promptId, titleHash, model: pending.model, ts: new Date().toISOString(), usage });
       finished = true;
       // eslint-disable-next-line no-catch-all/no-catch-all -- refuses the optional breakdown without logging raw provider content or retrying the call
     } catch {

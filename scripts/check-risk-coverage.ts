@@ -506,8 +506,13 @@ function main(): void {
         '--allow-missing-container-report for a deliberate host-only local run.',
     );
   }
+  // bun's lcov also lists a host file that a runner test imports; that file's number comes from the host report.
   const containerCoverage = containerReportExists
-    ? parseLcov(fs.readFileSync(containerLcovPath, 'utf8'), containerSfToRepoPath)
+    ? new Map(
+        [...parseLcov(fs.readFileSync(containerLcovPath, 'utf8'), containerSfToRepoPath)].filter(([file]) =>
+          file.startsWith('container/agent-runner/'),
+        ),
+      )
     : new Map<string, CoverageStat>();
   // Not checked for missing entries like the host report: see "The container gap".
 

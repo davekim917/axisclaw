@@ -40,6 +40,24 @@ function endpoint(line: string): string {
   return new URL(url).origin;
 }
 
+// Reconfiguring a running server races tool calls already in flight, so a lease never reloads in place. Reads are
+// open; writes are limited to what a turn needs. A configuration change takes a new lease.
+const TURN_WRITES: [string, RegExp][] = [
+  ['POST', /^\/api\/session$/],
+  ['POST', /^\/api\/session\/[^/]+\/(model|prompt|interrupt)$/],
+  ['POST', /^\/api\/session\/[^/]+\/(permission|form)\/[^/]+\/reply$/],
+  ['DELETE', /^\/api\/session\/[^/]+\/(form|inbox)\/[^/]+$/],
+  ['POST', /^\/api\/experimental\/session\/[^/]+\/wait$/],
+  ['POST', /^\/api\/experimental\/job\/[^/]+\/cancel$/],
+  ['DELETE', /^\/api\/shell\/[^/]+$/],
+];
+
+export class OpenCode2ReconfigurationRefused extends Error {
+  constructor(method: string, pathname: string) {
+    super(`OpenCode 2 lease refuses ${method} ${pathname}: configuration changes need a new lease`);
+  }
+}
+
 export class OpenCode2StartupFailure extends Error {
   constructor(cause: unknown, readonly isReaped: () => boolean) {
     super(cause instanceof Error ? cause.message : String(cause), { cause });
@@ -156,6 +174,9 @@ export async function openCode2Lease<C extends InventoryClient>(
     const localFetch = async (input: RequestInfo | URL, init?: RequestInit) => {
       const url = new URL(input instanceof Request ? input.url : input);
       if (url.origin !== baseUrl) throw new Error('OpenCode client changed origin');
+      const method = (init?.method ?? (input instanceof Request ? input.method : 'GET')).toUpperCase();
+      if (method !== 'GET' && !TURN_WRITES.some(([allowed, route]) => allowed === method && route.test(url.pathname)))
+        throw new OpenCode2ReconfigurationRefused(method, url.pathname);
       const requestSignal = init?.signal ?? (input instanceof Request ? input.signal : undefined);
       return fetch(input, {
         ...init,

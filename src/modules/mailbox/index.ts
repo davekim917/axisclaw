@@ -71,6 +71,7 @@ import {
   outboundStorageStat,
   markDelivered,
   markDeliveryFailed,
+  markDeliveryFailedIfUnsettled,
   markGateApproved,
   markLifecycleTerminal,
   markPending,
@@ -304,6 +305,8 @@ export interface NanoclawMailboxSession extends MailboxSession {
   markDelivered(messageOutId: string, platformMessageId: string | null, taskListRoute?: string): void;
   /** UPSERT that records the adapter's error message. */
   markDeliveryFailed(messageOutId: string, errorMessage?: string, refusalNoticeSeq?: number): void;
+  /** As markDeliveryFailed, but a request already answered keeps its answer. */
+  markDeliveryFailedIfUnsettled(messageOutId: string, errorMessage: string): void;
   pendingDeliveryRefusalNotices(): PendingDeliveryRefusalNotice[];
   clearDeliveryRefusalNotice(messageOutId: string): void;
   /** Approves a gate, recording the receipt of the request its card was rendered from. */
@@ -842,6 +845,8 @@ function forkOps(
       markDelivered(inbound, messageOutId, platformMessageId, taskListRoute),
     markDeliveryFailed: (messageOutId, errorMessage, refusalNoticeSeq) =>
       markDeliveryFailed(inbound, messageOutId, errorMessage, refusalNoticeSeq),
+    markDeliveryFailedIfUnsettled: (messageOutId, errorMessage) =>
+      markDeliveryFailedIfUnsettled(inbound, messageOutId, errorMessage),
     pendingDeliveryRefusalNotices: () => pendingDeliveryRefusalNotices(inbound),
     clearDeliveryRefusalNotice: (messageOutId) => clearDeliveryRefusalNotice(inbound, messageOutId),
     markGateApproved: (messageOutId, receipt) => markGateApproved(inbound, messageOutId, receipt),

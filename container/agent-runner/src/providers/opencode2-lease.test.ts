@@ -6,7 +6,7 @@ import os from 'node:os';
 import path from 'node:path';
 
 import { allowSubprocess, allowWritesTo } from '../test-hermeticity.js';
-import { openCode2Lease } from './opencode2-lease.js';
+import { OpenCode2ReconfigurationRefused, openCode2Lease } from './opencode2-lease.js';
 import { openCode2Pool, type OpenLease } from './opencode2-pool.js';
 
 let cwd: string;
@@ -86,6 +86,50 @@ it('owns the stdio pipe, drains stdout, overrides inherited credentials and veri
     fs.unlinkSync(path.join(cwd, 'drained'));
   }
   expect(hashes.size).toBe(2);
+});
+
+it('refuses every write that reconfigures the server and passes the writes a turn makes', async () => {
+  let local: typeof fetch | undefined;
+  const lease = await openCode2Lease(server(), (options) => {
+    local = options.fetch;
+    return client;
+  });
+  const network = globalThis.fetch;
+  globalThis.fetch = Object.assign(async () => new Response('sent'), { preconnect: network.preconnect });
+  try {
+    const call = (method: string, route: string) =>
+      local!('http://127.0.0.1:1234' + route, { method }).then(
+        (response) => response.text(),
+        (error) => (error instanceof OpenCode2ReconfigurationRefused ? 'refused' : error),
+      );
+    for (const [method, route] of [
+      ['POST', '/api/location/reload'],
+      ['PATCH', '/api/experimental/config'],
+      ['POST', '/api/plugin/update'],
+      ['PUT', '/api/experimental/mcp/catalog'],
+      ['POST', '/api/experimental/mcp/catalog/connect'],
+      ['POST', '/api/integration/sample/connect/key'],
+      ['POST', '/api/credential/sample/activate'],
+      ['PUT', '/api/experimental/secret'],
+      ['POST', '/api/vcs/init'],
+      ['PATCH', '/api/permission/saved/sample'],
+      ['POST', '/api/session/ses_1/prompt/extra'],
+    ])
+      expect([method, route, await call(method, route)]).toEqual([method, route, 'refused']);
+    for (const [method, route] of [
+      ['GET', '/api/event'],
+      ['POST', '/api/session'],
+      ['POST', '/api/session/ses_1/prompt'],
+      ['POST', '/api/session/ses_1/permission/per_1/reply'],
+      ['DELETE', '/api/session/ses_1/inbox/msg_1'],
+      ['POST', '/api/experimental/job/job_1/cancel'],
+      ['DELETE', '/api/shell/sh_1'],
+    ])
+      expect([method, route, await call(method, route)]).toEqual([method, route, 'sent']);
+  } finally {
+    globalThis.fetch = network;
+    await lease.close();
+  }
 });
 
 it('reports a reaped server after an unexpected exit without another launch', async () => {

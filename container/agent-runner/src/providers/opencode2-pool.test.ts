@@ -28,7 +28,9 @@ function fixture() {
       stopped.abort();
     };
     signal.addEventListener('abort', () => void close(), { once: true });
-    return { cwd, signal: stopped.signal, close, isReaped: () => stopped.signal.aborted } as Awaited<ReturnType<OpenLease>>;
+    return { cwd, signal: stopped.signal, close, isReaped: () => stopped.signal.aborted } as unknown as Awaited<
+      ReturnType<OpenLease>
+    >;
   });
   const pool = openCode2Pool(
     {
@@ -39,40 +41,33 @@ function fixture() {
     lifetime.signal,
   );
   const run = (text: string, signal = lifetime.signal, directory = '/a') =>
-    pool.run(directory, text, signal, async (lease) => {
+    pool.run(directory, text, signal, async (lease, _discard, stale) => {
       expect(lease.signal.aborted).toBe(false);
-      calls.push('run ' + text);
+      calls.push('run ' + text + (stale ? ' on stale' : ''));
       return lease;
     });
   return { pool, run, start, ready, lifetime, calls, files };
 }
 
-it('shares a cold start and replaces incompatible keys only after the previous turn settles', async () => {
+it('shares a cold start, keeps the live server for changed instructions and refuses another location', async () => {
   const f = fixture();
   const first = f.run('first');
   await f.start.promise;
   const other = f.run('first');
-  const held = Promise.withResolvers<void>();
-  const active = f.pool.run('/a', 'first', f.lifetime.signal, async () => held.promise);
   const changed = f.run('second');
   f.ready.resolve();
   expect(await other).toBe(await first);
-  expect(f.calls).toEqual(['start first', 'run first', 'run first']);
-  held.resolve();
-  await active;
-  await changed;
-  await f.run('second', f.lifetime.signal, '/b');
-  expect(f.calls.slice(3)).toEqual([
-    'close first',
-    'start second',
-    'run second',
-    'close second',
-    'start second',
-    'run second',
-  ]);
-  expect(f.files.every((file) => !fs.existsSync(path.dirname(file)))).toBe(true);
+  expect(await changed).toBe(await first);
+  expect(await f.run('second', f.lifetime.signal, '/b').then(String, (error: Error) => error.message)).toBe(
+    'OpenCode 2 lease serves /a and cannot serve a turn in /b',
+  );
+  expect(f.calls).toEqual(['start first', 'run first', 'run first', 'run second on stale']);
+  (await first).signal = AbortSignal.abort();
+  await f.run('third');
+  expect(f.calls.slice(4)).toEqual(['close first', 'start third', 'run third']);
   f.lifetime.abort();
-  expect(f.calls.at(-1)).toBe('close second');
+  expect(f.calls.at(-1)).toBe('close third');
+  expect(f.files.every((file) => !fs.existsSync(path.dirname(file)))).toBe(true);
 });
 
 it('cleans failed handoffs and skips a cancelled queued replacement', async () => {
@@ -111,6 +106,7 @@ it('waits for a timed-out close to confirm cleanup before allowing offline recov
   stale.close = mock(async () => {
     throw new Error('cleanup incomplete');
   });
+  stale.signal = AbortSignal.abort();
   await expect(f.run('replacement')).rejects.toThrow('cleanup incomplete');
   await Promise.resolve();
   expect(f.pool.offline).toBe(false);
@@ -127,6 +123,7 @@ it('reports a rejected close once and lets the next turn open a fresh lease', as
   let failed: Promise<void> | undefined;
   const close = mock(() => (failed ??= Promise.reject(error)));
   stale.close = close;
+  stale.signal = AbortSignal.abort();
   const replacement = f.run('second');
   const retry = f.run('second');
   await expect(replacement).rejects.toBe(error);

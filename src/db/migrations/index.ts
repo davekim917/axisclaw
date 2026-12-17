@@ -110,6 +110,7 @@ import { migration109 } from './109-continuation-launch.js';
 import { migration110 } from './110-codex-login-bindings.js';
 import { migration111 } from './111-usage-credit.js';
 import { migration112 } from './112-opencode2-supplemental-usage.js';
+import { migration113 } from './113-date-undated-approval-cards.js';
 import { migration014 as containerConfigs } from './014-container-configs.js';
 import { migration015 as cliScope } from './015-cli-scope.js';
 // Upstream's 016: an idempotent messaging_groups recreate that backfills instance = channel_type.
@@ -260,6 +261,7 @@ export const migrations: Migration[] = [
   migration110,
   migration111,
   migration112,
+  migration113,
   // Last on purpose: normalizes naive timestamps left by everything above (016's recreate copies created_at as-is).
   migration053,
 ];

@@ -80,6 +80,10 @@ export interface RenderResource {
   plaintextEnv: string[];
   /** false: the gateway refuses one-off jobs on this resource, so the lane refuses them before any card. */
   oneOffJobs?: false;
+  /** true: the lane may propose restarts of this resource; absent or false refuses them before any card. */
+  restarts?: true;
+  /** true: the lane may propose deploys of this resource; absent or false refuses them before any card. */
+  deploys?: true;
 }
 
 export interface RenderExecuteConfig {
@@ -202,8 +206,16 @@ function parseRender(common: Common, t: Record<string, unknown>): RenderTarget |
     const plaintextEnv =
       Array.isArray(r.plaintextEnv) && r.plaintextEnv.length === 0 ? [] : stringList(r.plaintextEnv, ENV_KEY_RE);
     if (!plaintextEnv) return at('resources');
-    if (r.oneOffJobs !== undefined && typeof r.oneOffJobs !== 'boolean') return at('resources');
-    resources[id] = { label: r.label.trim(), plaintextEnv, ...(r.oneOffJobs === false ? { oneOffJobs: false } : {}) };
+    if ([r.oneOffJobs, r.restarts, r.deploys].some((f) => f !== undefined && typeof f !== 'boolean')) {
+      return at('resources');
+    }
+    resources[id] = {
+      label: r.label.trim(),
+      plaintextEnv,
+      ...(r.oneOffJobs === false ? { oneOffJobs: false } : {}),
+      ...(r.restarts === true ? { restarts: true } : {}),
+      ...(r.deploys === true ? { deploys: true } : {}),
+    };
   }
   return {
     ...common,

@@ -52,8 +52,10 @@ import { STORAGE_INTERNAL_ENTRY_NAMES, tryRunWithStorageCleanupClaim } from './s
 // provision, and answer `null` ("could not tell", fail closed). Nothing else on the host opens a session DB.
 import { resolveInboundDbPath, sessionMailboxDir, sessionMailboxPath } from './modules/mailbox/index.js';
 import {
+  assertSessionHostStatePaths,
   removeSessionHostState,
   sessionHostStateDirFor,
+  sessionHostStatePathProblem,
   sessionsBaseDir,
   threadsBaseDir,
   threadWorktreeDir,
@@ -1389,6 +1391,7 @@ function archiveSessionDir(
     // The host-owned state dir is removed with the session, so it rides in the same archive, at its own relative
     // path: extracting into the group's sessions dir restores both. Looked up before the row is claimed, so a
     // failure here leaves the row untouched.
+    assertSessionHostStatePaths(args.sessPath);
     const hostState = sessionHostStateDirFor(args.sessPath);
     const members = [path.basename(args.sessPath)];
     if (fs.lstatSync(hostState, { throwIfNoEntry: false })?.isDirectory()) {
@@ -1520,6 +1523,15 @@ export async function finishInterruptedSessionArchivals(sessionsRoot: string = s
           const entry = journal.get(row.id);
           // Only this module writes 'archiving', so the line names this attempt; the archive is re-listed, not trusted.
           if (entry && isPublishedArchive(entry.rescue_path)) {
+            const unsafe = sessionHostStatePathProblem(sessPath);
+            if (unsafe !== null) {
+              log.error('storage-manager: interrupted archival left unfinished: unsafe host-state path', {
+                sessionId: row.id,
+                problem: unsafe,
+              });
+              result.failed += 1;
+              continue;
+            }
             const closed = db
               .prepare("UPDATE sessions SET status = 'closed' WHERE id = ? AND status = 'archiving'")
               .run(row.id).changes;
@@ -1743,6 +1755,7 @@ function collectSessionCacheActions(args: {
   }
   for (const candidate of selected) {
     const footprint = sessionTreeFootprint(candidate.sessPath);
+    const hostStateFootprint = sessionTreeFootprint(sessionHostStateDirFor(candidate.sessPath));
     actions.push(
       createArchiveSessionAction({
         id: `session-reclaim:${candidate.groupName}:${candidate.sessionId}`,
@@ -1755,7 +1768,7 @@ function collectSessionCacheActions(args: {
         estimatedBytes: footprint.bytes,
         reason: `session ${candidate.sessionStatus === 'active' ? 'idle' : candidate.sessionStatus} for at least ${Math.round(args.policy.sessionReclaimMs / 86400000)}d — archived to ${SESSION_RESCUES_DIRNAME}/ then reclaimed`,
         collectedActivityMs: candidate.collectedActivityMs,
-        unremovableDir: footprint.unremovableDir,
+        unremovableDir: footprint.unremovableDir ?? hostStateFootprint.unremovableDir,
         isContainerRunning: args.isContainerRunning,
       }),
     );

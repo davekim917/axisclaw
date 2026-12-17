@@ -64,6 +64,7 @@ import {
   releaseProcessingClaims,
   reclaimWorkContinuation,
   requeueWorkContinuationIfMatches,
+  recordTaskPreemption,
   resetWorkContinuationForRealInbound,
   retainCompleteRecallUnits,
   setChatLimit,
@@ -94,6 +95,7 @@ import {
   isClearCommand,
   isRunnerCommand,
   isStopCommand,
+  parseContent,
   stripInternalTags,
   type RoutingContext,
 } from './formatter.js';
@@ -122,7 +124,7 @@ import { buildSessionRecap, wrapRecap } from './session-recap.js';
 import { confirmProviderTurn, markProviderTurnUnconfirmed } from './provider-turn-completed.js';
 import { ensureFreshContextBootstrap } from './memory/bootstrap.js';
 import { isFreshContextTaskBatch, sessionHasOpenWork, startsFreshFire } from './fresh-context-task.js';
-import { rowsForNewQuery, rowsForQuery, waitsForOtherQuery } from './query-mode.js';
+import { preemptsTaskRun, rowsForNewQuery, rowsForQuery, waitsForOtherQuery } from './query-mode.js';
 import { loadTaskListState, markTaskListStale, taskListEnabled, taskListReminder } from './task-list.js';
 import { providerContract } from './providers/contract.js';
 import {
@@ -152,6 +154,8 @@ const TRANSIENT_OVERLOAD_MAX_TRIES = 30;
 const FOLLOW_UP_MAX_RELEASES = 1;
 /** How long a foreground tool call may hold a waiting human message before it is moved to the background. */
 const MID_TURN_DETACH_MIN_AGE_MS = 15_000;
+/** How long a person's preempting message waits for a running tool call to return before the task query is stopped. */
+const taskPreemptToolWaitMs = (): number => Number(process.env.NANOCLAW_TASK_PREEMPT_WAIT_MS) || 30_000;
 const followUpReleaseCounts = new Map<string, number>();
 const TRANSIENT_OVERLOAD_BASE_MS = 1500;
 const TRANSIENT_OVERLOAD_CAP_MS = 30_000;
@@ -515,6 +519,31 @@ export async function runPollLoop(config: PollLoopConfig): Promise<void> {
   };
   const autosaveWorktrees = config.autosaveWorktrees ?? autoCommitDirtyWorktrees;
   const idleSuppressedContinuationIds = new Set<string>();
+  // The task fires the last preemption ended, named once to the person's own turn. In memory only: nothing resumes.
+  let lastInterruption: { fires: string[]; at: string } | undefined;
+  const interruptedTaskNote = (keep: MessageInRow[], routing: RoutingContext): string => {
+    // Never ahead of a slash command, which dispatches only when it starts the prompt: the note waits for a plain message.
+    if (!lastInterruption || routing.taskRun || !keep.some(preemptsTaskRun) || keep.some(isRunnerCommand)) return '';
+    return interruptionNote(lastInterruption.fires, lastInterruption.at);
+  };
+  // One prompt at a time carries the note: it is reserved when given, spent when a result consumes that prompt, and
+  // released for the next message when the prompt's query ends unanswered.
+  let interruptionNoteReserved = false;
+  const interruptionNoteOption = {
+    take: (keep: MessageInRow[], routing: RoutingContext): string => {
+      if (interruptionNoteReserved) return '';
+      const note = interruptedTaskNote(keep, routing);
+      interruptionNoteReserved = note !== '';
+      return note;
+    },
+    spend: () => {
+      lastInterruption = undefined;
+      interruptionNoteReserved = false;
+    },
+    release: () => {
+      interruptionNoteReserved = false;
+    },
+  };
   const suppressContinuationUntilRealInbound = (id: string): void => {
     idleSuppressedContinuationIds.add(id);
   };
@@ -556,6 +585,26 @@ export async function runPollLoop(config: PollLoopConfig): Promise<void> {
       ? config.worktreeBaseline
       : await snapshotWorktrees(undefined, { log });
   const recordInFlight = config.recordWorktreeInFlight ?? (() => recordWorktreeInFlight(worktreeBaseline, { log }));
+  // /kill and a preemption stop work the same way: stopWork, then a fresh worktree baseline, so turn-end checkpointing
+  // does not restore the recovery state stopWork cleared.
+  const stopSession = async (stop: MessageInRow, ended?: Parameters<typeof stopWork>[1]) => {
+    const stopped = await stopWork(stop, ended);
+    if (worktreeBaseline !== null) worktreeBaseline = await snapshotWorktrees(worktreeBaseline.root, { log });
+    return stopped;
+  };
+  /** Ends what a preemption interrupted, wherever the preempted query ran, and leaves the note for the person's turn. */
+  const endPreemption = async (preempted: NonNullable<QueryResult['preempted']>, written: Set<string>) => {
+    await stopSession(preemptingStop(preempted.personIds), { fires: preempted.fires, written });
+    lastInterruption = { fires: preempted.fires, at: new Date().toISOString() };
+    recordTaskPreemption({
+      at: lastInterruption.at,
+      sessionId: process.env.NANOCLAW_SESSION_ID ?? null,
+      taskIds: preempted.fires.flatMap((key) => key.split(',')).filter((id) => getMessageIn(id)?.kind === 'task'),
+      personMessageIds: preempted.personIds,
+      waitMs: preempted.waitMs,
+      cut: preempted.cut,
+    });
+  };
 
   let pollCount = 0;
   let isFirstPoll = config.firstPollDone !== true;
@@ -654,6 +703,7 @@ export async function runPollLoop(config: PollLoopConfig): Promise<void> {
             });
             if (config.signal?.aborted) query.abort();
             else config.signal?.addEventListener('abort', abortDirectQuery, { once: true });
+            let preempted: QueryResult['preempted'];
             const result = await processQuery(
               query,
               routing,
@@ -668,8 +718,21 @@ export async function runPollLoop(config: PollLoopConfig): Promise<void> {
               suppressContinuationUntilRealInbound,
               'continuation',
               undefined,
-              processQueryFallbackOptions,
-            );
+              {
+                ...processQueryFallbackOptions,
+                interruptionNote: interruptionNoteOption,
+                onPreempt: (preemption) => {
+                  preempted = preemption;
+                },
+              },
+            )
+              .catch((err: unknown) => {
+                if (preempted) return { preempted, continuation: preempted.continuation } as QueryResult;
+                throw err;
+              })
+              .finally(interruptionNoteOption.release);
+            const ended = result.preempted ?? preempted;
+            if (ended) await endPreemption(ended, new Set());
             if (result.continuation && result.continuation !== continuation) {
               continuation = result.continuation;
               setContinuation(config.providerName, continuation);
@@ -795,10 +858,10 @@ export async function runPollLoop(config: PollLoopConfig): Promise<void> {
         continue;
       }
       if (isStopCommand(msg)) {
-        const stopped = stopWork(msg);
+        const stopped = await stopSession(msg);
+        lastInterruption = undefined;
         log('Work stopped');
         stops.push(msg);
-        if (worktreeBaseline !== null) worktreeBaseline = await snapshotWorktrees(worktreeBaseline.root, { log });
         await writeMessageOut({
           id: generateId(),
           kind: 'chat',
@@ -933,7 +996,8 @@ export async function runPollLoop(config: PollLoopConfig): Promise<void> {
       resetProviderContext(config.providerName);
       freshContextBootstrapRequired = true;
     }
-    const formattedPrompt = formatTurnPrompt(keep, config.provider, config.providerName);
+    const batchNote = interruptionNoteOption.take(keep, routing);
+    const formattedPrompt = batchNote + formatTurnPrompt(keep, config.provider, config.providerName);
     // A reset that is not /clear keeps the work going, so it restores the task list.
     const listReminder =
       freshContextBootstrapRequired && taskListEnabled()
@@ -978,6 +1042,14 @@ export async function runPollLoop(config: PollLoopConfig): Promise<void> {
     let deferredToFallback = false;
     let deferredForRepositoryBarrier = false;
     let deferredAdmission = false;
+    let preempted: QueryResult['preempted'];
+    const preemptOptions = {
+      ...processQueryFallbackOptions,
+      interruptionNote: { ...interruptionNoteOption, initial: batchNote !== '' },
+      onPreempt: (preemption: NonNullable<QueryResult['preempted']>) => {
+        preempted = preemption;
+      },
+    };
     // Publish the batch's reply route so MCP tools stamp in_reply_to on outbound rows (a2a return-path routing)
     // and thread their sends into the conversation being answered.
     setCurrentReplyRoute(routing);
@@ -1055,10 +1127,14 @@ export async function runPollLoop(config: PollLoopConfig): Promise<void> {
         suppressContinuationUntilRealInbound,
         trigger,
         reportTaskOutcome,
-        processQueryFallbackOptions,
-      );
+        preemptOptions,
+      ).catch((err: unknown) => {
+        if (preempted) return { preempted, continuation: preempted.continuation } as QueryResult;
+        throw err;
+      });
       mergeTaskTurns(result.taskTurns);
       recordConfirmedReturnNotices(result.completedReturnNoticeIds);
+      preempted = result.preempted ?? preempted;
       if (result.continuation && result.continuation !== continuation) {
         continuation = result.continuation;
         setContinuation(config.providerName, continuation);
@@ -1136,8 +1212,11 @@ export async function runPollLoop(config: PollLoopConfig): Promise<void> {
             suppressContinuationUntilRealInbound,
             trigger,
             reportTaskOutcome,
-            processQueryFallbackOptions,
-          );
+            preemptOptions,
+          ).catch((err: unknown) => {
+            if (preempted) return { preempted, continuation: preempted.continuation } as QueryResult;
+            throw err;
+          });
           mergeTaskTurns(retryResult.taskTurns);
           recordConfirmedReturnNotices(retryResult.completedReturnNoticeIds);
           if (retryResult.continuation && retryResult.continuation !== from) {
@@ -1443,6 +1522,8 @@ export async function runPollLoop(config: PollLoopConfig): Promise<void> {
         }
       }
     } finally {
+      interruptionNoteOption.release();
+      if (preempted) await endPreemption(preempted, writtenFireKeys);
       // Unwritten fire outcomes are written here, where the final result and deferral are both known. A
       // DEFERRED batch (barrier, fallback) writes
       // nothing: its re-run records its own, and two failures for one postponed
@@ -1496,6 +1577,7 @@ export async function runPollLoop(config: PollLoopConfig): Promise<void> {
     } else if (deferredToFallback) {
       log(`Deferred ${processingIds.length} message(s) to the fallback provider — not marking completed`);
     } else {
+      // The person's turn that carried the interruption note completed, so the note is spent.
       const unconfirmedReturnIds = keep
         .filter((m) => isProviderFallbackReturnNotice(m) && !confirmedReturnNoticeIds.has(m.id))
         .map((m) => m.id);
@@ -1655,6 +1737,8 @@ interface QueryResult {
   taskTurns?: TaskTurnRecord[];
   /** Idle provider-return notice ids marked completed after confirmProviderTurn ran. */
   completedReturnNoticeIds?: string[];
+  /** Set when a person's message stopped this task run; `fires` are the keys of the fires it left unanswered. */
+  preempted?: { waitMs: number; cut: string[]; personIds: string[]; fires: string[]; continuation?: string };
 }
 
 export interface TaskTurnRecord {
@@ -1689,7 +1773,19 @@ export async function processQuery(
   // Called as soon as an outcome is known: a task stream never ends, so this
   // call can outlive its container and a held outcome would be lost.
   onTaskOutcome?: (key: string, outcome: FireOutcome) => Promise<void>,
-  options: { ignoreTaskFlagIntents?: boolean; providerFallbackActive?: boolean } = {},
+  options: {
+    ignoreTaskFlagIntents?: boolean;
+    providerFallbackActive?: boolean;
+    /** Told before the abort, so a preemption survives an error the abort itself raises. */
+    onPreempt?: (preemption: NonNullable<QueryResult['preempted']>) => void;
+    /** The note a person's turn carries after a preemption; `initial` when the opening prompt already holds it. */
+    interruptionNote?: {
+      take: (keep: MessageInRow[], routing: RoutingContext) => string;
+      spend: () => void;
+      release: () => void;
+      initial?: boolean;
+    };
+  } = {},
 ): Promise<QueryResult> {
   let queryContinuation: string | undefined;
   let done = false;
@@ -1816,8 +1912,17 @@ export async function processQuery(
    * for providers without prompt ids. On failure, a submitted prompt may already
    * have caused side effects even without a result.
    */
-  type PendingFollowUp = { ids: string[]; promptId: string | undefined };
+  type PendingFollowUp = { ids: string[]; promptId: string | undefined; carriesNote?: true };
   let pendingFollowUps: PendingFollowUp[] = [];
+  let initialNoteSpent = false;
+  // Set between taking the note for a push and registering that push in `pendingFollowUps`.
+  let noteUnregistered = false;
+  /** Spends the note once a result consumes the prompt that carried it: the opening prompt, or a push. */
+  const spendNoteIfConsumed = (initialConsumed: boolean, consumed: (f: PendingFollowUp) => boolean): void => {
+    const byInitial = initialConsumed && options.interruptionNote?.initial === true && !initialNoteSpent;
+    if (byInitial) initialNoteSpent = true;
+    if (byInitial || pendingFollowUps.some((f) => f.carriesNote && consumed(f))) options.interruptionNote?.spend();
+  };
   const completeConsumedFollowUps = (consumed: (f: PendingFollowUp) => boolean): void => {
     const consumedNow = pendingFollowUps.filter(consumed);
     if (consumedNow.length === 0) return;
@@ -1843,6 +1948,8 @@ export async function processQuery(
     attachments?: PromptAttachment[],
     origin?: PromptOrigin,
   ): string | undefined => {
+    // A preempted fire is over: no nudge or retry prompt may start it again.
+    if (preemption) return undefined;
     turnIdle = false;
     // A pushed turn has no processing claim of its own, so this flag is all that
     // keeps the idle reaper off it.
@@ -1928,6 +2035,8 @@ export async function processQuery(
   let activeFollowUpPoll: Promise<void> | null = null;
   // Once ending for a command, stop polling so rows are not reclaimed mid-teardown.
   let endedForCommand = false;
+  let preemptRequestedAt: number | undefined;
+  let preemption: QueryResult['preempted'];
   // A deferred change can wait a whole long turn despite the host's ⚙️ ack; say
   // so once per pending change.
   let deferredSettingsNotice: string | null = null;
@@ -1957,6 +2066,45 @@ export async function processQuery(
         const allPending = pendingForFollowUp();
         // A command waiting for the other mode must not abort this query: a task run aborted here completes unrun.
         const forQuery = rowsForQuery(allPending, routing.taskRun === true);
+        // A person's message preempts a busy task run in its room: the run stops at the next tool boundary (or after
+        // NANOCLAW_TASK_PREEMPT_WAIT_MS), its rows are released for a re-run, and the person gets their own conversation.
+        // Claude only: it reports its tool calls (the boundary) and starts every fire with an `init`. agy and OpenCode
+        // can start a queued fire without one, so their busy turn is not observable here, and they keep the hold.
+        const preemptingRows =
+          routing.taskRun === true && !turnIdle && query.foregroundToolsInFlight !== undefined
+            ? allPending.filter(preemptsTaskRun)
+            : [];
+        // Only a fire still unanswered is re-run; one that already reported keeps the old wait.
+        if (preemptingRows.length > 0 && taskTurns.some((turn) => !turn.outcome)) {
+          preemptRequestedAt ??= Date.now();
+          const waitMs = Date.now() - preemptRequestedAt;
+          const inFlight = query.foregroundToolsInFlight?.();
+          if (inFlight!.length > 0 && waitMs < taskPreemptToolWaitMs()) return;
+          const cut = [
+            ...inFlight!.map((call) => `a ${call.tool} call that had run ${Math.round(call.ageMs / 1000)}s`),
+            ...(query.hasBackgroundWork?.() ? ['background shells or sub-agents that were still running'] : []),
+          ];
+          // The unanswered fires, opening or pushed, each end with an "interrupted" outcome, so their rows complete.
+          const fires = taskTurns.filter((turn) => !turn.outcome).map((turn) => turn.key);
+          const fireIds = fires.flatMap((key) => key.split(','));
+          pendingFollowUps = pendingFollowUps
+            .map((f) => ({ ...f, ids: f.ids.filter((id) => !fireIds.includes(id)) }))
+            .filter((f) => f.ids.length > 0);
+          preemption = {
+            waitMs,
+            cut,
+            personIds: preemptingRows.map((m) => m.id),
+            fires,
+            continuation: queryContinuation,
+          };
+          options.onPreempt?.(preemption);
+          // The abort ends the stream without a result; an earlier retry notice must not surface as its failure.
+          lastRetryableErr = undefined;
+          log(`Preempting the task run for a person's message after ${waitMs}ms; cut: ${cut.join('; ') || 'nothing'}`);
+          endedForCommand = true;
+          query.abort();
+          return;
+        }
 
         // Slash commands need a fresh query: /clear resets the SDK's
         // resume id (fixed at sdkQuery() time); admin/passthrough commands
@@ -2239,6 +2387,8 @@ export async function processQuery(
           log(`Pre-task script skipped ${skipped.length} follow-up task(s): ${skipped.map((s) => s.id).join(', ')}`);
         }
         const prompt = formatMessages(keep);
+        const pushedNote = options.interruptionNote?.take(keep, routing) ?? '';
+        noteUnregistered = pushedNote !== '';
         // Refresh the reply route to the follow-up batch, or a mid-turn reply routes to the outer turn's source
         // session and thread.
         const followUpRouting = extractRouting(keep);
@@ -2284,7 +2434,7 @@ export async function processQuery(
               'arrives.</system>'
             : '';
         const pushedId = pushToQuery(
-          runtimeUpdateNote + prompt + midTurnNote + detachedNote,
+          runtimeUpdateNote + pushedNote + prompt + midTurnNote + detachedNote,
           extractAttachments(keep),
           { inboundMessageIds: keptIds },
         );
@@ -2293,11 +2443,21 @@ export async function processQuery(
         archivePrompts.push({ prompt });
         admittedInbound = true;
         // NOT markCompleted here — see `pendingFollowUps`.
-        pendingFollowUps.push({ ids: keptIds, promptId: pushedId });
+        pendingFollowUps.push({
+          ids: keptIds,
+          promptId: pushedId,
+          ...(pushedNote ? { carriesNote: true as const } : {}),
+        });
+        noteUnregistered = false;
         // No touchHeartbeat() here: it would restart the idle ceiling on every
         // inbound. Long silent tools are forgiven host-side (`decideStuckAction`).
       } catch (err) {
         pollFailed = true;
+        // A note taken for a push that never registered goes back for the next message.
+        if (noteUnregistered) {
+          noteUnregistered = false;
+          options.interruptionNote?.release();
+        }
         // Without this catch the rejection escapes the void IIFE and Node
         // terminates the container on unhandled-rejection. The initial-batch
         // path is wrapped by processQuery's outer try/catch; the follow-up
@@ -2477,7 +2637,10 @@ export async function processQuery(
         // Complete the initial batch now so the sweep sees no stale claims
         // while the query stays open; idle provider-return notices complete only after the notice-bearing prompt is
         // actually consumed (not on a synthetic resume result with `answeredPrompts: []`).
-        if (returnNoticeIds.length === 0) {
+        // A preempted fire is settled only by stopWork's single transaction, never by a result that arrives late.
+        if (preemption) {
+          // Left to stopWork.
+        } else if (returnNoticeIds.length === 0) {
           markCompleted(initialBatchIds);
         } else {
           const nonReturnInitialIds = initialBatchIds.filter((id) => !returnNoticeIds.includes(id));
@@ -2495,9 +2658,10 @@ export async function processQuery(
         }
         // Only pushes this result CONSUMED; one still queued stays claimed.
         const answered = event.answeredPrompts;
-        completeConsumedFollowUps(
-          (f) => answered === undefined || f.promptId === undefined || answered.includes(f.promptId),
-        );
+        const consumedByResult = (f: PendingFollowUp): boolean =>
+          answered === undefined || f.promptId === undefined || answered.includes(f.promptId);
+        spendNoteIfConsumed(initialPromptConsumed, consumedByResult);
+        completeConsumedFollowUps(consumedByResult);
         if (event.text) {
           // AUP refusal: the agent falls silent, and a spawned child would wait
           // 30 min for the parent's no-progress watchdog; emit spawn_failed so
@@ -2538,7 +2702,11 @@ export async function processQuery(
                 !hasChatOutboundAfter(notificationWatermark, { channelType: null, platformId: null })));
           // With prompt ids a nudge's answer matches no fire, so only the id-less
           // path needs `taskBlockNudged` to keep it out of the next fire's slot.
-          if (routing.taskRun && (event.answeredPrompts !== undefined || (!taskBlockNudged && answersRunnerPrompt)))
+          if (
+            !preemption &&
+            routing.taskRun &&
+            (event.answeredPrompts !== undefined || (!taskBlockNudged && answersRunnerPrompt))
+          )
             await recordTaskTurn(
               { text: event.text, isError: event.isError === true, model: modelInForce },
               event.answeredPrompts,
@@ -2615,7 +2783,11 @@ export async function processQuery(
         } else {
           // A result with null text is still a fire; recording it lets a
           // recovery reset a stale failure streak.
-          if (routing.taskRun && (event.answeredPrompts !== undefined || (!taskBlockNudged && answersRunnerPrompt))) {
+          if (
+            !preemption &&
+            routing.taskRun &&
+            (event.answeredPrompts !== undefined || (!taskBlockNudged && answersRunnerPrompt))
+          ) {
             await recordTaskTurn(
               { text: '', isError: event.isError === true, model: modelInForce },
               event.answeredPrompts,
@@ -2683,7 +2855,13 @@ export async function processQuery(
         // The provider went idle holding prompts never seen answered, so their
         // echo was dropped; the last unmatched result consumed them.
         const settledIds = event.unansweredPrompts;
-        completeConsumedFollowUps((f) => f.promptId !== undefined && settledIds.includes(f.promptId));
+        const consumedBySettle = (f: PendingFollowUp): boolean =>
+          f.promptId !== undefined && settledIds.includes(f.promptId);
+        spendNoteIfConsumed(
+          query.initialPromptId !== undefined && settledIds.includes(query.initialPromptId),
+          consumedBySettle,
+        );
+        completeConsumedFollowUps(consumedBySettle);
         if (
           (!providerTurnConfirmed || !initialReturnNoticesSettled) &&
           query.initialPromptId !== undefined &&
@@ -2781,6 +2959,8 @@ export async function processQuery(
     completeConsumedFollowUps((f) => f.promptId !== undefined && query.wasSubmitted?.(f.promptId) === true);
     if (pendingFollowUps.length > 0) {
       const unconsumed = pendingFollowUps.flatMap((f) => f.ids);
+      // An unanswered push that carried the note is re-run without it, so the note goes back for the next carrier.
+      if (pendingFollowUps.some((f) => f.carriesNote)) options.interruptionNote?.release();
       pendingFollowUps = [];
       const exhausted = unconsumed.filter((id) => (followUpReleaseCounts.get(id) ?? 0) >= FOLLOW_UP_MAX_RELEASES);
       const release = unconsumed.filter((id) => !exhausted.includes(id));
@@ -2811,7 +2991,7 @@ export async function processQuery(
     }
   }
 
-  return { continuation: queryContinuation, taskTurns, completedReturnNoticeIds };
+  return { continuation: queryContinuation, taskTurns, completedReturnNoticeIds, preempted: preemption };
 }
 
 function notifyExchangeComplete(
@@ -3795,4 +3975,28 @@ function taskWakeIntent(
     }
   }
   return { isPureTaskWake: hasTask && !hasChat, turnModel: pin?.turnModel, turnEffort: pin?.turnEffort };
+}
+
+/** The person's row a preemption stops for: their /kill if they sent one, else their latest message. */
+function preemptingStop(personIds: string[]): MessageInRow {
+  const rows = personIds.map((id) => getMessageIn(id)).filter((row): row is MessageInRow => row !== undefined);
+  return rows.find(isStopCommand) ?? rows.reduce((a, b) => ((b.seq ?? 0) > (a.seq ?? 0) ? b : a));
+}
+
+function interruptionNote(fires: string[], at: string): string {
+  const tasks = fires
+    .flatMap((key) => key.split(','))
+    .map((id) => getMessageIn(id))
+    .map((row) => {
+      const prompt = row?.kind === 'task' ? (parseContent(row.content) as { prompt?: unknown }).prompt : undefined;
+      return typeof prompt === 'string' ? prompt.trim().split('\n')[0]!.slice(0, 200) : null;
+    })
+    .filter((line): line is string => !!line);
+  return (
+    `<system>This message interrupted dispatched work in this thread at ${at}` +
+    (tasks.length > 0 ? ` (${tasks.map((t) => `"${t}"`).join('; ')})` : '') +
+    '. That work ended and will not resume on its own; what it did so far is above. Queued follow-ups in this thread ' +
+    '(continue_work, wait) were cleared too: restart any that are still wanted. If the person wants the work finished, ' +
+    'finish it now; if they asked to stop, stop.</system>\n\n'
+  );
 }

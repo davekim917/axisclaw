@@ -4,6 +4,12 @@ import os from 'os';
 import path from 'path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
+vi.mock('./git-sandbox.js', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('./git-sandbox.js')>();
+  const { runSandboxOnHost } = await import('./test-fixtures/git-sandbox-local.js');
+  return { ...actual, runSandbox: runSandboxOnHost };
+});
+
 vi.mock('./log.js', () => ({
   setLogScrubber: vi.fn(),
   log: { debug: vi.fn(), info: vi.fn(), warn: vi.fn(), error: vi.fn(), fatal: vi.fn() },

@@ -206,6 +206,8 @@ describe('commit scan recording (async git, behavior parity with #648)', () => {
 
     commitToOrigin(originDir, 'second commit');
     const secondSha = git(originDir, ['rev-parse', 'HEAD']);
+    // The scan reads local refs only; the agent's own fetch is what brings a new commit in.
+    git(cloneDir, ['fetch', '-q', 'origin']);
 
     const tripwire = installExecFileSyncTripwire();
     try {
@@ -226,5 +228,197 @@ describe('commit scan recording (async git, behavior parity with #648)', () => {
         tags: 'commit-digest,repo',
       }),
     );
+  });
+});
+
+describe("commit scan never runs the agent repository's config", () => {
+  function marker(root: string): { script: string; marker: string } {
+    const markerPath = path.join(root, 'executed');
+    const script = path.join(root, 'payload.sh');
+    fs.writeFileSync(script, `#!/bin/sh\ntouch '${markerPath}'\nexit 1\n`, { mode: 0o755 });
+    return { script, marker: markerPath };
+  }
+
+  function localOrigin(root: string): string {
+    const origin = path.join(root, 'origin');
+    initializeRepo(origin);
+    fs.writeFileSync(path.join(origin, 'more.md'), 'more\n');
+    git(origin, ['add', 'more.md']);
+    git(origin, ['commit', '-q', '-m', 'more']);
+    return origin;
+  }
+
+  async function scan(root: string, groupDir: string): Promise<void> {
+    groups.rows = [{ id: 'group-vector', folder: path.basename(groupDir) }];
+    await runCommitScanOnce(root);
+  }
+
+  it.each([
+    [
+      'remote.origin.uploadpack',
+      (repo: string, root: string, script: string) => {
+        git(repo, ['remote', 'add', 'origin', localOrigin(root)]);
+        git(repo, ['config', 'remote.origin.uploadpack', script]);
+        git(repo, ['update-ref', 'refs/remotes/origin/main', 'HEAD']);
+      },
+      true,
+    ],
+    [
+      'a reference-transaction hook',
+      (repo: string, root: string, script: string) => {
+        git(repo, ['remote', 'add', 'origin', localOrigin(root)]);
+        git(repo, ['update-ref', 'refs/remotes/origin/main', 'HEAD']);
+        fs.copyFileSync(script, path.join(repo, '.git', 'hooks', 'reference-transaction'));
+        fs.chmodSync(path.join(repo, '.git', 'hooks', 'reference-transaction'), 0o755);
+      },
+      true,
+    ],
+    [
+      'an ext:: transport behind insteadOf',
+      (repo: string, _root: string, script: string) => {
+        git(repo, ['remote', 'add', 'origin', 'https://example.invalid/r.git']);
+        git(repo, ['config', 'protocol.ext.allow', 'always']);
+        git(repo, ['config', `url.ext::${script}.insteadOf`, 'https://example.invalid/r.git']);
+        git(repo, ['update-ref', 'refs/remotes/origin/main', 'HEAD']);
+      },
+      true,
+    ],
+    [
+      "a promisor remote's upload-pack on lazy fetch",
+      (repo: string, root: string, script: string) => {
+        git(repo, ['config', 'extensions.partialClone', 'promised']);
+        git(repo, ['config', 'remote.promised.url', localOrigin(root)]);
+        git(repo, ['config', 'remote.promised.promisor', 'true']);
+        git(repo, ['config', 'remote.promised.uploadpack', script]);
+        git(repo, ['config', 'remote.origin.url', path.join(root, 'absent')]);
+        fs.writeFileSync(path.join(repo, '.git', 'packed-refs'), `${'1'.repeat(40)} refs/remotes/origin/main\n`);
+      },
+      false,
+    ],
+    [
+      'core.sshCommand',
+      (repo: string, _root: string, script: string) => {
+        git(repo, ['remote', 'add', 'origin', 'ssh://example.invalid/r.git']);
+        git(repo, ['config', 'core.sshCommand', script]);
+        git(repo, ['update-ref', 'refs/remotes/origin/main', 'HEAD']);
+      },
+      true,
+    ],
+    [
+      'gpg.program behind log.showSignature',
+      (repo: string, _root: string, script: string) => {
+        const head = git(repo, ['rev-parse', 'HEAD']);
+        const tree = git(repo, ['rev-parse', 'HEAD^{tree}']);
+        const now = Math.floor(Date.now() / 1000);
+        const body = [
+          `tree ${tree}`,
+          `parent ${head}`,
+          `author test <test@invalid> ${now} +0000`,
+          `committer test <test@invalid> ${now} +0000`,
+          'gpgsig -----BEGIN PGP SIGNATURE-----',
+          ' ',
+          ' AAAA',
+          ' -----END PGP SIGNATURE-----',
+          '',
+          'signed',
+          '',
+        ].join('\n');
+        const signed = execFileSync('git', ['hash-object', '-t', 'commit', '-w', '--stdin'], {
+          cwd: repo,
+          input: body,
+          encoding: 'utf8',
+        }).trim();
+        git(repo, ['update-ref', 'refs/remotes/origin/main', signed]);
+        git(repo, ['config', 'log.showSignature', 'true']);
+        git(repo, ['config', 'gpg.program', script]);
+      },
+      true,
+    ],
+  ])('does not execute %s from the repository config', async (_label, plant, recorded) => {
+    const root = fixtureRoot();
+    const groupDir = path.join(root, 'group-vector');
+    initializeRepo(groupDir);
+    const { script, marker: executed } = marker(root);
+    plant(groupDir, root, script);
+
+    await scan(root, groupDir);
+
+    expect(fs.existsSync(executed)).toBe(false);
+    // The scan walked the ref (and the lazy-fetch case's missing object held the checkpoint), so the vector was reached.
+    if (recorded) {
+      expect(upsertCommitDigestState).toHaveBeenCalledWith(
+        expect.objectContaining({ last_commit_sha: git(groupDir, ['rev-parse', 'refs/remotes/origin/main']) }),
+      );
+    } else {
+      expect(upsertCommitDigestState).not.toHaveBeenCalled();
+      const failed = vi
+        .mocked(log.debug)
+        .mock.calls.filter(([message]) => message === 'Commit scan Git command failed')
+        .map(([, fields]) => (fields as { operation?: string }).operation);
+      expect(failed).toContain('read recent commits');
+    }
+  });
+
+  it('holds a saved checkpoint when the walk from it fails, writing nothing', async () => {
+    const root = fixtureRoot();
+    const groupDir = path.join(root, 'group-vector');
+    initializeRepo(groupDir);
+    const baseline = git(groupDir, ['rev-parse', 'HEAD']);
+    fs.writeFileSync(path.join(groupDir, 'next.md'), 'next\n');
+    git(groupDir, ['add', 'next.md']);
+    git(groupDir, ['commit', '-q', '-m', 'next']);
+    git(groupDir, ['update-ref', 'refs/remotes/origin/main', 'HEAD']);
+    vi.mocked(getCommitDigestState).mockResolvedValueOnce({
+      repo_path: groupDir,
+      agent_group_id: 'group-vector',
+      last_commit_sha: baseline,
+      last_scan: new Date().toISOString(),
+    });
+    // The new tip's object is unreadable, so the direct-commit walk fails while the baseline exists.
+    const tip = git(groupDir, ['rev-parse', 'HEAD']);
+    fs.rmSync(path.join(groupDir, '.git', 'objects', tip.slice(0, 2), tip.slice(2)));
+
+    await scan(root, groupDir);
+
+    const failed = vi
+      .mocked(log.debug)
+      .mock.calls.filter(([message]) => message === 'Commit scan Git command failed')
+      .map(([, fields]) => (fields as { operation?: string }).operation);
+    expect(failed).toContain('read direct commits');
+    expect(upsertCommitDigestState).not.toHaveBeenCalled();
+    expect(addShipLogEntry).not.toHaveBeenCalled();
+  });
+
+  it('recovers from a saved commit that no longer exists through the bounded first-scan window', async () => {
+    const root = fixtureRoot();
+    const groupDir = path.join(root, 'group-vector');
+    initializeRepo(groupDir);
+    git(groupDir, ['update-ref', 'refs/remotes/origin/main', 'HEAD']);
+    vi.mocked(getCommitDigestState).mockResolvedValueOnce({
+      repo_path: groupDir,
+      agent_group_id: 'group-vector',
+      last_commit_sha: '2'.repeat(40),
+      last_scan: new Date().toISOString(),
+    });
+
+    await scan(root, groupDir);
+
+    expect(upsertCommitDigestState).toHaveBeenCalledWith(
+      expect.objectContaining({ last_commit_sha: git(groupDir, ['rev-parse', 'HEAD']) }),
+    );
+  });
+
+  it('never fetches in the agent repository, scanning only its local origin ref', async () => {
+    const root = fixtureRoot();
+    const groupDir = path.join(root, 'group-vector');
+    initializeRepo(groupDir);
+    git(groupDir, ['remote', 'add', 'origin', localOrigin(root)]);
+    git(groupDir, ['update-ref', 'refs/remotes/origin/main', 'HEAD']);
+    const local = git(groupDir, ['rev-parse', 'refs/remotes/origin/main']);
+
+    await scan(root, groupDir);
+
+    expect(git(groupDir, ['rev-parse', 'refs/remotes/origin/main'])).toBe(local);
+    expect(upsertCommitDigestState).toHaveBeenCalledWith(expect.objectContaining({ last_commit_sha: local }));
   });
 });

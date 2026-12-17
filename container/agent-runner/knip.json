@@ -19,7 +19,7 @@
   ],
   "project": ["src/**/*.ts", "scripts/**/*.ts"],
   "ignoreFiles": ["src/codex-hooks/__test-fixtures__/**"],
-  "ignoreBinaries": ["bwrap", "codex", "gcloud", "opencode"],
+  "ignoreBinaries": ["bwrap", "codex", "gcc", "gcloud", "opencode"],
   "includeEntryExports": true,
   "ignoreIssues": {
     "src/db/messages-in.ts": ["exports"],
