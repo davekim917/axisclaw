@@ -347,6 +347,8 @@ export interface StepRecord {
   status: string;
   http?: number;
   jobId?: string;
+  /** Render accepted a deploy, which then builds and goes live, or fails, on its own. */
+  deployStarted?: true;
 }
 
 export interface InterruptedRun {
@@ -399,13 +401,20 @@ function interruptedRun(dir: string, name: string): InterruptedRun | null {
     } catch {
       break;
     }
-    const e = entry as { step?: unknown; status?: unknown; http?: unknown; jobId?: unknown } | null;
+    const e = entry as {
+      step?: unknown;
+      status?: unknown;
+      http?: unknown;
+      jobId?: unknown;
+      deployStarted?: unknown;
+    } | null;
     // Anything that is not a step entry ends what the log can prove, like a torn line.
     if (!e || typeof e !== 'object' || typeof e.step !== 'number' || typeof e.status !== 'string') break;
     records.set(e.step, {
       status: e.status,
       ...(typeof e.http === 'number' ? { http: e.http } : {}),
       ...(typeof e.jobId === 'string' ? { jobId: e.jobId } : {}),
+      ...(e.status === 'ok' && e.deployStarted === true ? { deployStarted: true } : {}),
     });
     if (e.status === 'ok') {
       ran = e.step;

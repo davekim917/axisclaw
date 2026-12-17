@@ -82,6 +82,7 @@ PRODUCT_FILES = glob(
         "scripts/workflow-label-descriptions.test.ts",
         "src/memory-migration-contract.test.ts",
         "src/upstream-ratchet.test.ts",
+        "src/modules/approved-run/render-write-hold-rule.test.ts",
         # This repository's boundary gate and push policy (see PUBLIC_HOOKS below), and the tests that run them.
         ".husky/pre-push",
         ".husky/commit-msg",

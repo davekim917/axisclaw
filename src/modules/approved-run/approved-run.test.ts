@@ -1977,6 +1977,13 @@ describe('Render targets', () => {
       ],
       ' after Render accepted its request; it is done.',
     ],
+    [
+      [
+        { step: 1, status: 'sending' },
+        { step: 1, status: 'ok', http: 202, deployStarted: true },
+      ],
+      ' after Render accepted its deploy; the deploy started, and it builds and goes live, or fails, in Render.',
+    ],
     [[], '; its request was not sent or Render refused it, so nothing changed, and a retry is a new proposal.'],
     [
       [
@@ -2024,6 +2031,28 @@ describe('Render targets', () => {
       ': call 1 of 3 was done (call 1 started job `job-abc1`); whether Render applied call 2 is unknown, so check it in the Render dashboard before proposing it again. Nothing after call 2 was sent.',
     ],
     [[1, 2, 3].map((step) => ({ step, status: 'ok', http: 201 })), ' after Render accepted all 3 calls; it is done.'],
+    [
+      [
+        { step: 1, status: 'ok', http: 202, deployStarted: true },
+        { step: 2, status: 'ok', http: 200 },
+        { step: 3, status: 'ok', http: 201, jobId: 'job-abc1' },
+      ],
+      ' after Render accepted all 3 calls (call 1 started a deploy, which goes live or fails in Render, call 3 started job `job-abc1`); it is done.',
+    ],
+    [
+      [
+        { step: 1, status: 'ok', http: 202, deployStarted: true },
+        { step: 2, status: 'sending' },
+      ],
+      ': call 1 of 3 was done (call 1 started a deploy, which goes live or fails in Render); whether Render applied call 2 is unknown, so check it in the Render dashboard before proposing it again. Nothing after call 2 was sent.',
+    ],
+    [
+      [
+        { step: 1, status: 'ok', http: 202, deployStarted: true },
+        { step: 2, status: 'failed', http: 422, deployStarted: true },
+      ],
+      ': call 1 of 3 was done (call 1 started a deploy, which goes live or fails in Render); Render refused call 2 (HTTP 422), so it changed nothing, and nothing after it was sent. A retry is a new proposal for calls 2–3.',
+    ],
   ])('tells the thread how a Render batch the host restarted during ended (%j)', async (log, ending) => {
     await restartedDuring(log, 3);
     expect(posts()[0]).toBe(`The host restarted during approved Render run \`ag-1--req-r\`${ending}`);

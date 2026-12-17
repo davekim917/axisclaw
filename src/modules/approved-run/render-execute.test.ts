@@ -340,5 +340,28 @@ describe('executeRenderRun', () => {
         ]),
       );
     });
+
+    it('records that a deploy Render accepted was only started, for the next boot to report', async () => {
+      const opted: RenderTarget = {
+        ...TARGET,
+        resources: { 'srv-aaaaaaaaaaaaaaaaaaaa': { label: 'Acme backend', plaintextEnv: [], deploys: true } },
+      };
+      const deploy = { method: 'POST', path: '/v1/services/srv-aaaaaaaaaaaaaaaaaaaa/deploys', body: {} };
+      await executeRenderRun(
+        opted,
+        classifyRenderRequest(opted, { calls: [deploy, REQUEST] }),
+        meta(),
+        deps(answers({ status: 202, body: null }, { status: 200, body: {} })),
+        root,
+      );
+      fs.rmSync(path.join(root, 'ag-1--req-1', 'finished.json'));
+      const [run] = interruptedRuns(root);
+      expect(run.records).toEqual(
+        new Map([
+          [1, { status: 'ok', http: 202, deployStarted: true }],
+          [2, { status: 'ok', http: 200 }],
+        ]),
+      );
+    });
   });
 });

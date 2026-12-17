@@ -42,11 +42,10 @@ export interface RenderClassification {
 
 export const MAX_CALLS = 20;
 
-const MAX_BODY_BYTES = 64 * 1024;
-/** OneCLI's held request carries at most 8 KiB of its body, and a job is approved by matching all of it. */
-const MAX_JOB_BODY_BYTES = 8 * 1024;
+/** OneCLI's held request carries at most 8 KiB of its body, and the gateway gate approves a call by matching all of it. */
+const MAX_BODY_BYTES = 8 * 1024;
 const DOMAIN_RE = /^(?=.{1,253}$)([a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$/;
-const METHODS = new Set<string>(['POST', 'PUT', 'PATCH', 'DELETE']);
+export const WRITE_METHODS: readonly string[] = ['POST', 'PUT', 'PATCH', 'DELETE'];
 /** Characters a path segment may hold; nothing that could re-route the request once a URL parser reads it. */
 const SEGMENT_RE = /^[A-Za-z0-9_.-]+$/;
 
@@ -138,9 +137,7 @@ const OPS: OpSpec[] = [
       typeof b.startCommand === 'string' &&
       b.startCommand.trim() !== '' &&
       (b.planId === undefined || typeof b.planId === 'string')
-        ? Buffer.byteLength(JSON.stringify(b), 'utf8') <= MAX_JOB_BODY_BYTES
-          ? null
-          : `a job body may be at most ${MAX_JOB_BODY_BYTES / 1024} KB`
+        ? null
         : 'the body must be {"startCommand": "<command>"} with an optional "planId"',
   },
   {
@@ -199,10 +196,13 @@ function deny(reason: string): RenderClassification {
   return { tier: 'deny', denyReasons: [reason], op: null, resource: null, key: null, request: null };
 }
 
-function matchTemplate(
-  template: string[],
-  segments: string[],
-): { id: string; key: string | null; domain: string | null } | null {
+interface TemplateMatch {
+  id: string;
+  key: string | null;
+  domain: string | null;
+}
+
+function matchTemplate(template: string[], segments: string[]): TemplateMatch | null {
   if (template.length !== segments.length) return null;
   let id: string | null = null;
   let key: string | null = null;
@@ -238,41 +238,76 @@ function classifyBatch(target: RenderTarget, raw: Record<string, unknown>): Rend
   return { tier: 'card', denyReasons: [], op: null, resource: null, key: null, request: null, calls };
 }
 
+/** Why a path is not one every URL parser reads as written, or null when it is: plain segments, nothing to resolve. */
+export function plainPathProblem(path: string): string | null {
+  if (!path.startsWith('/') || path.length > 512) return 'the path is invalid';
+  if (/[?#%\\]/.test(path)) return 'the path may not hold a query, fragment, escape or backslash';
+  if (
+    path
+      .slice(1)
+      .split('/')
+      .some((s) => !SEGMENT_RE.test(s) || s === '.' || s === '..')
+  ) {
+    return 'the path may hold only plain segments';
+  }
+  return null;
+}
+
+/** The first operation whose method and path template a call matches, with what the template names. */
+function firstOperation(method: unknown, segments: string[]): { op: OpSpec; m: TemplateMatch } | null {
+  for (const op of OPS) {
+    if (op.method !== method) continue;
+    const m = matchTemplate(op.template, segments);
+    if (m) return { op, m };
+  }
+  return null;
+}
+
+/**
+ * The operation a write is by its method and path alone, and the resource it names, whatever any target allows; null
+ * for a path that is not plain or matches no operation that applies to that kind of resource.
+ */
+export function operationOf(method: string, path: string): { kind: OpKind; id: string } | null {
+  if (plainPathProblem(path)) return null;
+  const found = firstOperation(method, path.slice(1).split('/'));
+  return found && appliesTo(found.op.kind, found.m.id) ? { kind: found.op.kind, id: found.m.id } : null;
+}
+
 function classifyCall(target: RenderTarget, raw: unknown): RenderClassification {
   if (!isPlainObject(raw)) return deny('the request must be an object with method, path and body');
   if (!exactKeys(raw, ['method', 'path'], ['body'])) return deny('the request may hold only method, path and body');
   const { method, path, body } = raw;
-  if (typeof method !== 'string' || !METHODS.has(method)) return deny('the method must be POST, PUT, PATCH or DELETE');
-  if (typeof path !== 'string' || !path.startsWith('/') || path.length > 512) return deny('the path is invalid');
-  if (/[?#%\\]/.test(path)) return deny('the path may not hold a query, fragment, escape or backslash');
+  if (typeof method !== 'string' || !WRITE_METHODS.includes(method)) {
+    return deny('the method must be POST, PUT, PATCH or DELETE');
+  }
+  if (typeof path !== 'string') return deny('the path is invalid');
+  const pathProblem = plainPathProblem(path);
+  if (pathProblem) return deny(pathProblem);
   const segments = path.slice(1).split('/');
-  if (segments.some((s) => !SEGMENT_RE.test(s) || s === '.' || s === '..')) {
-    return deny('the path may hold only plain segments');
-  }
   const bodyBytes = body === undefined ? 0 : Buffer.byteLength(JSON.stringify(body), 'utf8');
-  if (bodyBytes > MAX_BODY_BYTES) return deny(`the body is over ${MAX_BODY_BYTES / 1024} KB`);
-  for (const op of OPS) {
-    if (op.method !== method) continue;
-    const m = matchTemplate(op.template, segments);
-    if (!m) continue;
-    if (!target.resources[m.id]) return deny(`resource ${m.id} is not one this target may change`);
-    if (!op.resourcePrefixes.some((p) => m.id.startsWith(`${p}-`))) {
-      return deny(`this operation does not apply to resource ${m.id}`);
-    }
-    const refused = op.refusedOn?.(target.resources[m.id], m.id);
-    if (refused) return deny(refused);
-    const bodyProblem = op.body(body, m.id);
-    if (bodyProblem) return deny(bodyProblem);
-    return {
-      tier: 'card',
-      denyReasons: [],
-      op: op.kind,
-      resource: m.id,
-      key: m.key ?? m.domain,
-      request: { method: op.method, path, body: body ?? null },
-    };
+  if (bodyBytes > MAX_BODY_BYTES)
+    return deny(
+      `the body is over ${MAX_BODY_BYTES / 1024} KB, too large for the gateway to verify, so this call is a dashboard step: a human makes it in the Render dashboard`,
+    );
+  const found = firstOperation(method, segments);
+  if (!found) {
+    return deny(`${method} ${path} is not an operation this lane runs; it stays a human step in the Render dashboard`);
   }
-  return deny(`${method} ${path} is not an operation this lane runs; it stays a human step in the Render dashboard`);
+  const { op, m } = found;
+  if (!target.resources[m.id]) return deny(`resource ${m.id} is not one this target may change`);
+  if (!appliesTo(op.kind, m.id)) return deny(`this operation does not apply to resource ${m.id}`);
+  const refused = op.refusedOn?.(target.resources[m.id], m.id);
+  if (refused) return deny(refused);
+  const bodyProblem = op.body(body, m.id);
+  if (bodyProblem) return deny(bodyProblem);
+  return {
+    tier: 'card',
+    denyReasons: [],
+    op: op.kind,
+    resource: m.id,
+    key: m.key ?? m.domain,
+    request: { method: op.method, path, body: body ?? null },
+  };
 }
 
 /** The bytes the card binds: key order fixed, so the same request always hashes the same. */

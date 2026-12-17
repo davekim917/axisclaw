@@ -1,12 +1,16 @@
 /**
- * OneCLI holds a POST to a Render jobs route and asks the host; were it a card, one click could start a production job
- * with the service's secrets.
+ * OneCLI holds a write to Render's API and asks the host; were it a card, one click could change a production service
+ * or start a job with its secrets. The host approves only a call an approved run is sending, or a restart, deploy or
+ * one-off job on a resource on the operator's dev list, and denies everything else with no card.
  */
 import { createHash, randomBytes } from 'node:crypto';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 
 import { log } from '../../log.js';
+import { isReservedAgent } from '../../reserved-secrets.js';
+import { classifyRenderRequest, operationOf, WRITE_METHODS, type OpKind } from './render-request.js';
 import { APPROVED_RUN_DIR, loadTarget } from './targets.js';
 
 type Decision = 'approve' | 'deny';
@@ -63,18 +67,54 @@ export function armRenderCall(call: {
   return { nonce, disarm: () => armed.delete(nonce) };
 }
 
-const JOBS_PATH_RE = /^\/v1\/services\/[^/]+\/jobs(?:\/.*)?$/;
+export const RENDER_HOST = 'api.render.com';
 
-/** A POST to any Render service's jobs routes, with dot segments resolved as Render's URL parser would. */
-function isJobsRequest(request: GatewayRequest): boolean {
-  if (request.method.toUpperCase() !== 'POST') return false;
-  if (request.host.toLowerCase().replace(/:\d+$/, '') !== 'api.render.com') return false;
+function isRenderWrite(request: GatewayRequest): boolean {
+  return (
+    WRITE_METHODS.includes(request.method.toUpperCase()) &&
+    request.host.toLowerCase().replace(/:\d+$/, '') === RENDER_HOST
+  );
+}
+
+/** The bootstrap guard reads the same file under the same variable; empty means no file. */
+const DEV_SCOPE_FILE_ENV = 'BOOTSTRAP_DEV_SCOPE_FILE';
+/** The guard's own shape for a Render id, which every dev-list entry must have. */
+const RENDER_ID_RE = /^[a-z]{3}-[a-z0-9]{20}(?:-[a-z])?$/;
+const DEV_OPERATIONS: ReadonlySet<OpKind> = new Set(['restart', 'deploy', 'job']);
+
+/** The operator's dev Render resources, read fresh on each call; anything short of a valid list is an error. */
+function devRenderResources(): ReadonlySet<string> | { error: string } {
+  const explicit = process.env[DEV_SCOPE_FILE_ENV];
+  const file =
+    explicit !== undefined ? explicit : path.join(os.homedir(), 'plugins', 'bootstrap', 'dev-scope.local.json');
+  if (!file) return { error: 'no dev list is configured' };
+  let raw: unknown;
   try {
-    return JOBS_PATH_RE.test(new URL(`https://api.render.com${request.path}`).pathname);
-    // eslint-disable-next-line no-catch-all/no-catch-all -- a path no URL parser reads names no jobs route
-  } catch {
-    return false;
+    raw = JSON.parse(fs.readFileSync(file, 'utf8'));
+    // eslint-disable-next-line no-catch-all/no-catch-all -- denies every unarmed write: an unreadable or unparsable dev list holds no resource
+  } catch (err) {
+    return { error: `the dev list cannot be read: ${(err as NodeJS.ErrnoException).code ?? 'not JSON'}` };
   }
+  const ids = (raw as { render?: { resources?: unknown } } | null)?.render?.resources;
+  if (!Array.isArray(ids) || ids.length === 0 || !ids.every((id) => typeof id === 'string' && RENDER_ID_RE.test(id))) {
+    return { error: 'the dev list has no valid render.resources' };
+  }
+  return new Set(ids as string[]);
+}
+
+/**
+ * Why an unarmed write is not a dev write, or null when it is a restart, deploy or one-off job on a plain path naming a
+ * resource on the dev list. A run's reserved identity never writes on this rule: only the calls its runs arm.
+ */
+function whyNotDev(request: GatewayRequest): string | null {
+  if (isReservedAgent(request.agent.externalId ?? '')) return 'an approved-run identity sends only armed calls';
+  const op = operationOf(request.method.toUpperCase(), request.path);
+  if (!op || !DEV_OPERATIONS.has(op.kind)) {
+    return 'an unarmed write may only restart, deploy or start a one-off job, on a dev resource';
+  }
+  const dev = devRenderResources();
+  if ('error' in dev) return dev.error;
+  return dev.has(op.id) ? null : `${op.id} is not on the dev list`;
 }
 
 function bodyText(request: GatewayRequest): string | null {
@@ -85,7 +125,7 @@ function bodyText(request: GatewayRequest): string | null {
   return raw.text;
 }
 
-function whyNot(request: GatewayRequest): string | ArmedCall {
+function whyNotArmed(request: GatewayRequest): string | ArmedCall {
   const identity = request.agent.externalId;
   if (!identity) return 'no agent identity';
   const text = bodyText(request);
@@ -108,9 +148,15 @@ function whyNot(request: GatewayRequest): string | ArmedCall {
   }
   if (target.entrySha !== call.entrySha) return 'the target changed since the run started';
   if (target.execute.onecliAgent !== identity) return "the identity is not the target's";
-  const resource = /^\/v1\/services\/([^/]+)\/jobs$/.exec(request.path)?.[1];
-  const listed = resource ? target.resources[resource] : undefined;
-  if (!listed || listed.oneOffJobs === false) return 'the target does not allow jobs on this resource';
+  let body: unknown;
+  try {
+    body = text === '' ? undefined : JSON.parse(text);
+    // eslint-disable-next-line no-catch-all/no-catch-all -- denies: a body that is not JSON is no call the lane sends
+  } catch {
+    return 'the body is not JSON';
+  }
+  const allowed = classifyRenderRequest(target, { method: request.method, path: request.path, body });
+  if (allowed.tier !== 'card') return `the target does not allow this call: ${allowed.denyReasons[0]}`;
   return call;
 }
 
@@ -122,31 +168,28 @@ function remember(id: string, decision: Decision): Decision {
 }
 
 /**
- * The decision for a held POST to a Render service's jobs routes, or null when the request is not one. The claim does
- * not depend on the targets file, so a missing or broken entry denies rather than posting a card. Each held request
+ * The decision for a held write to Render's API, or null when the request is not one. The claim depends on neither
+ * the targets file nor the dev list, so a missing or broken one denies rather than posting a card. Each held request
  * keeps its first answer.
  */
-export function decideRenderJob(request: GatewayRequest): Decision | null {
-  if (!isJobsRequest(request)) return null;
+export function decideRenderWrite(request: GatewayRequest): Decision | null {
+  if (!isRenderWrite(request)) return null;
   const earlier = decided.get(request.id);
   if (earlier && Date.now() - earlier.at <= DECISION_MEMORY_MS) return earlier.decision;
-  const verdict = whyNot(request);
-  if (typeof verdict === 'string') {
-    log.warn('Render job request denied at the gateway', {
-      identity: request.agent.externalId,
-      agent: request.agent.name,
-      path: request.path,
-      reason: verdict,
-    });
-    return remember(request.id, 'deny');
+  const at = { identity: request.agent.externalId, method: request.method, path: request.path.split('?')[0] };
+  const armed = whyNotArmed(request);
+  if (typeof armed !== 'string') {
+    armed.used = true;
+    log.info('Render write approved for an approved run', { runId: armed.runId, ...at });
+    return remember(request.id, 'approve');
   }
-  verdict.used = true;
-  log.info('Render job request approved for an approved run', {
-    runId: verdict.runId,
-    identity: request.agent.externalId,
-    path: request.path,
-  });
-  return remember(request.id, 'approve');
+  const dev = whyNotDev(request);
+  if (dev === null) {
+    log.info('Render write approved for a dev resource', at);
+    return remember(request.id, 'approve');
+  }
+  log.warn('Render write denied at the gateway', { ...at, agent: request.agent.name, reason: `${armed}; ${dev}` });
+  return remember(request.id, 'deny');
 }
 
 export const GATE_MARKER = 'render-job-gate.json';

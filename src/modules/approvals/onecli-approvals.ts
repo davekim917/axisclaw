@@ -29,7 +29,7 @@ import {
 } from './primitive.js';
 import { ONECLI_API_KEY, ONECLI_GATEWAY_URL, ONECLI_URL } from '../../config.js';
 import { getAgentGroup } from '../../db/agent-groups.js';
-import { decideRenderJob, recordGateMarker } from '../approved-run/render-job-gate.js';
+import { decideRenderWrite, recordGateMarker } from '../approved-run/render-job-gate.js';
 import {
   deletePendingApproval,
   getPendingApproval,
@@ -529,8 +529,8 @@ async function resolveOriginGroup(externalId: string | null | undefined): Promis
 }
 
 async function handleRequest(request: ApprovalRequest): Promise<Decision> {
-  const jobDecision = decideRenderJob(request);
-  if (jobDecision) return jobDecision;
+  const renderDecision = decideRenderWrite(request);
+  if (renderDecision) return renderDecision;
   if (!adapterRef) return 'deny';
 
   // Redelivery dedupe: re-arm the card already posted, and share the waiting

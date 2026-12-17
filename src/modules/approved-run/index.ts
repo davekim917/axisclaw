@@ -639,10 +639,16 @@ function renderInterruptedText(
     if (logUnreadable) {
       return `${head}, and its call log cannot be read, so which of its ${count} Render applied is unknown; check the resources in the Render dashboard before proposing any again.`;
     }
-    const jobs = [...records.entries()]
-      .filter(([step, r]) => step <= ran && r.status === 'ok' && r.jobId)
-      .map(([step, r]) => `call ${step} started job \`${r.jobId}\``);
-    const started = jobs.length ? ` (${jobs.join(', ')})` : '';
+    const starts = [...records.entries()]
+      .filter(([step, r]) => step <= ran && r.status === 'ok')
+      .flatMap(([step, r]) =>
+        r.jobId
+          ? [`call ${step} started job \`${r.jobId}\``]
+          : r.deployStarted
+            ? [`call ${step} started a deploy, which goes live or fails in Render`]
+            : [],
+      );
+    const started = starts.length ? ` (${starts.join(', ')})` : '';
     const landed = ran
       ? `${range(1, ran)} of ${steps} ${ran === 1 ? 'was' : 'were'} done${started}`
       : `none of its ${count} was done`;
@@ -663,9 +669,12 @@ function renderInterruptedText(
   if (logUnreadable || open) {
     return `${head}, and whether Render applied its request is unknown; check the resource in the Render dashboard before proposing it again.`;
   }
-  return ran
-    ? `${head} after Render accepted its request; it is done.`
-    : `${head}; its request was not sent or Render refused it, so nothing changed, and a retry is a new proposal.`;
+  if (!ran) {
+    return `${head}; its request was not sent or Render refused it, so nothing changed, and a retry is a new proposal.`;
+  }
+  return records.get(1)?.status === 'ok' && records.get(1)?.deployStarted
+    ? `${head} after Render accepted its deploy; the deploy started, and it builds and goes live, or fails, in Render.`
+    : `${head} after Render accepted its request; it is done.`;
 }
 
 function closeInterrupted(lead: string, only?: string): void {

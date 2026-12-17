@@ -120,29 +120,27 @@ async function sendOnce(
 ): Promise<RenderCallResult> {
   const request = call.request as RenderRequest;
   append(dir, { step, status: 'sending' });
-  const armed =
-    call.op === 'job'
-      ? armRenderCall({ ...run, method: request.method, path: request.path, body: renderBody(request.body) })
-      : null;
+  const armed = armRenderCall({ ...run, method: request.method, path: request.path, body: renderBody(request.body) });
   let res;
   try {
-    res = await deps.api(
-      request.method,
-      request.path,
-      request.body,
-      armed ? { [NONCE_HEADER]: armed.nonce } : undefined,
-    );
+    res = await deps.api(request.method, request.path, request.body, { [NONCE_HEADER]: armed.nonce });
     // eslint-disable-next-line no-catch-all/no-catch-all -- once sent, a lost answer is an unknown outcome, never a resend
   } catch (err) {
     const detail = `no answer from Render: ${errorText(err)}`;
     append(dir, { step, status: 'unknown', detail });
     return { kind: 'unknown', detail };
   } finally {
-    armed?.disarm();
+    armed.disarm();
   }
   if (res.status >= 200 && res.status < 300) {
     const jobId = jobIdOf(call, res.body);
-    append(dir, { step, status: 'ok', http: res.status, ...(jobId ? { jobId } : {}) });
+    append(dir, {
+      step,
+      status: 'ok',
+      http: res.status,
+      ...(jobId ? { jobId } : {}),
+      ...(call.op === 'deploy' ? { deployStarted: true } : {}),
+    });
     return { kind: 'ok', status: res.status, body: res.body };
   }
   // A 5xx is Render's own error, and the change may have landed before it; only a 4xx is a clean refusal.

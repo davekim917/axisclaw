@@ -96,11 +96,20 @@ describe('classifyRenderRequest', () => {
       { method: 'POST', path: `/v1/services/${CRN}/custom-domains`, body: { name: 'a.example.com' } },
     ],
     ['GET', { method: 'GET', path: `/v1/services/${SRV}/env-vars` }],
+    ['a path that is not a string', { method: 'PUT', path: 42, body: { value: 'x' } }],
     [
       'extra request field',
       { method: 'POST', path: `/v1/services/${SRV}/jobs`, body: { startCommand: 'a' }, headers: {} },
     ],
     ['oversized body', { method: 'PUT', path: `/v1/services/${SRV}/routes`, body: ['x'.repeat(70 * 1024)] }],
+    [
+      'routes over what the gateway shows of a held request',
+      { method: 'PUT', path: `/v1/services/${SRV}/routes`, body: ['x'.repeat(8 * 1024)] },
+    ],
+    [
+      'an env value over what the gateway shows of a held request',
+      { method: 'PUT', path: `/v1/services/${SRV}/env-vars/BIG`, body: { value: 'x'.repeat(8 * 1024) } },
+    ],
     [
       'job body over what the gateway shows of a held request',
       { method: 'POST', path: `/v1/services/${SRV}/jobs`, body: { startCommand: 'x'.repeat(8 * 1024) } },
@@ -254,6 +263,20 @@ describe('restarts and deploys', () => {
       });
     },
   );
+});
+
+describe('the body limit', () => {
+  it('accepts a body of exactly what the gateway shows of a held request, and names the limit past it', () => {
+    const routes = (bytes: number) => ({
+      method: 'PUT',
+      path: `/v1/services/${SRV}/routes`,
+      body: ['x'.repeat(bytes - '[""]'.length)],
+    });
+    expect(classifyRenderRequest(TARGET, routes(8 * 1024)).tier).toBe('card');
+    expect(classifyRenderRequest(TARGET, routes(8 * 1024 + 1)).denyReasons).toEqual([
+      'the body is over 8 KB, too large for the gateway to verify, so this call is a dashboard step: a human makes it in the Render dashboard',
+    ]);
+  });
 });
 
 describe('jobIdOf', () => {
