@@ -133,7 +133,7 @@ registerResource({
       async (args: Record<string, unknown>, _ctx: CallerContext) => planRepositoryActivation(requiredWorkgroup(args)),
       ['ncl repositories plan --workgroup example-retail'],
       (data) => {
-        const plan = data as ReturnType<typeof planRepositoryActivation>;
+        const plan = data as Awaited<ReturnType<typeof planRepositoryActivation>>;
         const lines = [
           `workgroup: ${plan.workgroupId}`,
           `legacy:    ${plan.legacyRoot}`,
@@ -155,7 +155,7 @@ registerResource({
       async (args: Record<string, unknown>, _ctx: CallerContext) => {
         const workgroupId = requiredWorkgroup(args);
         const only = selectedRepos(args);
-        const plan = planRepositoryActivation(workgroupId);
+        const plan = await planRepositoryActivation(workgroupId);
         const targets = only ? plan.adopt.filter((checkout) => only.includes(checkout.repo)) : plan.adopt;
         if (only) {
           const missing = only.filter((repo) => !targets.some((checkout) => checkout.repo === repo));

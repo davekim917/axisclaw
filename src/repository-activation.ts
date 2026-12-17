@@ -3,13 +3,13 @@
  * than re-clones: local-only commits, unpushed branches and tags exist nowhere else. Dirty state is copied aside
  * first, never discarded.
  */
-import { execFileSync } from 'child_process';
 import fs from 'fs';
 import path from 'path';
 
 import { DATA_DIR } from './config.js';
 import { log } from './log.js';
-import { safeGitArgs, safeGitEnv } from './safe-git.js';
+import { notSelfContained, type LegacyCheckout } from './repository-activation-ops.js';
+import { activationOps } from './repository-activation-sandbox.js';
 import {
   assertRepositoryName,
   assertWorkgroupId,
@@ -20,19 +20,8 @@ import {
   writeOriginPin,
 } from './repository-workspaces.js';
 
-export interface LegacyCheckout {
-  repo: string;
-  path: string;
-  linked: boolean;
-  origin: string | null;
-  head: string;
-  detached: boolean;
-  localOnlyCommits: number;
-  unpushedBranches: number;
-  dirtyPaths: string[];
-  reusable: boolean;
-  reason?: string;
-}
+export type { LegacyCheckout } from './repository-activation-ops.js';
+export { normalizeGitHubOrigin } from './repository-activation-ops.js';
 
 export interface RepositoryActivationPlan {
   workgroupId: string;
@@ -54,145 +43,61 @@ export interface RepositoryActivationResult {
   residue: string[];
 }
 
-function git(cwd: string, args: string[], timeout = 120_000): string {
-  return execFileSync('git', safeGitArgs(['-C', cwd, ...args]), {
-    encoding: 'utf8',
-    env: safeGitEnv(),
-    stdio: ['ignore', 'pipe', 'pipe'],
-    timeout,
-  }).trim();
-}
-
-function tryGit(cwd: string, args: string[], timeout = 120_000): string | null {
-  try {
-    return git(cwd, args, timeout);
-  } catch {
-    return null;
-  }
-}
-
-/** `-z` plumbing, not porcelain: porcelain quotes odd names and trimming corrupts its first path. */
-function gitPaths(cwd: string, args: string[], timeout = 300_000): string[] {
-  let raw: string;
-  try {
-    raw = execFileSync('git', safeGitArgs(['-C', cwd, ...args]), {
-      encoding: 'utf8',
-      env: safeGitEnv(),
-      stdio: ['ignore', 'pipe', 'pipe'],
-      timeout,
-    });
-  } catch {
-    return [];
-  }
-  return raw.split('\0').filter(Boolean);
-}
-
-/** State in `.git` that `reset --hard` would silently discard and preservation doesn't cover; adoption refuses. */
-function inProgressOperation(cwd: string): string | null {
-  const gitDir = tryGit(cwd, ['rev-parse', '--absolute-git-dir'], 30_000);
-  if (!gitDir) return null;
-  const markers: Array<[string, string]> = [
-    ['MERGE_HEAD', 'a merge'],
-    ['rebase-merge', 'a rebase'],
-    ['rebase-apply', 'a rebase or am'],
-    ['CHERRY_PICK_HEAD', 'a cherry-pick'],
-    ['REVERT_HEAD', 'a revert'],
-    ['BISECT_LOG', 'a bisect'],
-  ];
-  for (const [marker, label] of markers) {
-    if (fs.existsSync(path.join(gitDir, marker))) return label;
-  }
-  // An unmerged index can outlive the marker files after a partial cleanup.
-  if (gitPaths(cwd, ['ls-files', '--unmerged', '-z'], 120_000).length > 0) return 'an unresolved merge conflict';
-  return null;
-}
-
-/**
- * Resolve `origin/HEAD` locally, never assuming `main`; topic worktrees and freshness require it. Only unambiguous
- * evidence is used (the branch's upstream, or a sole remote-tracking branch); anything else is left unset.
- */
-function resolveOriginHead(cwd: string): string | null {
-  const resolves = (ref: string): boolean =>
-    tryGit(cwd, ['rev-parse', '--verify', '--quiet', `${ref}^{commit}`], 30_000) !== null;
-
-  // An existing origin/HEAD can dangle, so verify before trusting it.
-  const existing = tryGit(cwd, ['symbolic-ref', '--quiet', 'refs/remotes/origin/HEAD'], 30_000);
-  if (existing?.startsWith('refs/remotes/origin/') && resolves(existing)) return existing;
-
-  const upstream = tryGit(cwd, ['rev-parse', '--symbolic-full-name', '@{upstream}'], 30_000);
-  let candidate = upstream?.startsWith('refs/remotes/origin/') && resolves(upstream) ? upstream : null;
-  if (!candidate) {
-    const remotes = (tryGit(cwd, ['for-each-ref', '--format=%(refname)', 'refs/remotes/origin'], 60_000) ?? '')
-      .split('\n')
-      .filter((ref) => ref && ref !== 'refs/remotes/origin/HEAD' && resolves(ref));
-    if (remotes.length === 1) candidate = remotes[0]!;
-  }
-  if (!candidate) return null;
-  if (tryGit(cwd, ['symbolic-ref', 'refs/remotes/origin/HEAD', candidate], 30_000) === null) return null;
-  return candidate;
-}
-
-/**
- * `--assume-unchanged`/`--skip-worktree` paths: `git diff` hides their edits but `reset --hard` overwrites them,
- * so they are always preserved.
- */
-function untrackedByStatPaths(cwd: string): string[] {
-  return gitPaths(cwd, ['ls-files', '-v', '-z'], 300_000)
-    .filter((entry) => entry.length > 2 && /[a-z]/.test(entry[0]!))
-    .map((entry) => entry.slice(2));
-}
-
-function dirtyWorktreePaths(cwd: string): string[] {
-  return [
-    ...new Set([
-      ...gitPaths(cwd, ['ls-files', '--others', '--exclude-standard', '-z']),
-      ...gitPaths(cwd, ['diff', '--name-only', '-z']),
-      ...gitPaths(cwd, ['diff', '--cached', '--name-only', '-z']),
-      ...untrackedByStatPaths(cwd),
-    ]),
-  ].sort();
-}
-
 export function workgroupLegacyRoot(workgroupId: string, dataDir: string = DATA_DIR): string {
   assertWorkgroupId(workgroupId);
   return path.join(path.resolve(dataDir), 'workgroups', workgroupId);
 }
 
-/** The exact shape `writeOriginPin` accepts: HTTPS github.com, no credentials, no `.git`, no trailing slash. */
-export function normalizeGitHubOrigin(origin: string): string | null {
-  let candidate = origin.trim();
-  if (!candidate) return null;
-  const scp = /^git@github\.com:(.+)$/.exec(candidate);
-  if (scp) candidate = `https://github.com/${scp[1]}`;
-  if (candidate.startsWith('ssh://git@github.com/')) {
-    candidate = `https://github.com/${candidate.slice('ssh://git@github.com/'.length)}`;
+/**
+ * Linked worktrees of this checkout that still exist on the host. The sandbox must see them too, or its
+ * `worktree prune` would drop records the host's prune keeps.
+ */
+function hostLinkedWorktrees(checkoutPath: string): string[] {
+  const records = path.join(checkoutPath, '.git', 'worktrees');
+  let names: string[];
+  try {
+    names = fs.readdirSync(records);
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code === 'ENOENT') return [];
+    throw err;
   }
-  if (!URL.canParse(candidate)) return null;
-  const parsed = new URL(candidate);
-  if (parsed.protocol !== 'https:' || parsed.hostname !== 'github.com') return null;
-  if (parsed.username || parsed.password || parsed.search || parsed.hash) return null;
-  parsed.pathname = parsed.pathname.replace(/\.git\/?$/i, '');
-  return parsed.toString().replace(/\/+$/, '');
+  const present: string[] = [];
+  for (const name of names) {
+    const record = path.join(records, name);
+    // A record that is not a directory with a regular gitdir file is one Git's prune drops too.
+    if (!fs.lstatSync(record).isDirectory()) continue;
+    let fd: number;
+    try {
+      // Non-blocking, so a FIFO planted in the agent-writable .git cannot hang the open.
+      fd = fs.openSync(
+        path.join(record, 'gitdir'),
+        fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK,
+      );
+    } catch (err) {
+      if (['ENOENT', 'ELOOP'].includes((err as NodeJS.ErrnoException).code ?? '')) continue;
+      throw err;
+    }
+    let pointer: string;
+    try {
+      if (!fs.fstatSync(fd).isFile()) continue;
+      const buffer = Buffer.alloc(4096);
+      pointer = buffer
+        .subarray(0, fs.readSync(fd, buffer, 0, buffer.length, 0))
+        .toString('utf8')
+        .trim();
+    } finally {
+      fs.closeSync(fd);
+    }
+    const owner = path.dirname(path.resolve(record, pointer));
+    if (fs.existsSync(owner)) present.push(owner);
+  }
+  return present;
 }
 
-/** Git reads a dangling or unreadable shallow entry as not shallow, so any entry counts, as does Git's own verdict. */
-function isShallowRepository(repoPath: string): boolean {
-  if (fs.lstatSync(path.join(repoPath, '.git', 'shallow'), { throwIfNoEntry: false })) return true;
-  return tryGit(repoPath, ['rev-parse', '--is-shallow-repository'], 30_000) !== 'false';
-}
-
-/** A symlinked root or `.git`, or a commondir, can point elsewhere, and a relative one resolves differently once moved. */
-function notSelfContained(repoPath: string): boolean {
-  const root = fs.lstatSync(repoPath, { throwIfNoEntry: false });
-  if (!root || root.isSymbolicLink() || !root.isDirectory()) return true;
-  const gitDir = fs.lstatSync(path.join(repoPath, '.git'), { throwIfNoEntry: false });
-  if (!gitDir || gitDir.isSymbolicLink() || !gitDir.isDirectory()) return true;
-  return fs.lstatSync(path.join(repoPath, '.git', 'commondir'), { throwIfNoEntry: false }) !== undefined;
-}
-
-function classify(repo: string, checkoutPath: string): LegacyCheckout {
+/** One checkout's classification: a sandbox that fails or a host-visible linked worktree skips it, never the plan. */
+async function classifyInSandbox(repo: string, checkoutPath: string, legacyRoot: string): Promise<LegacyCheckout> {
   const linked = fs.lstatSync(path.join(checkoutPath, '.git')).isFile();
-  const base: LegacyCheckout = {
+  const unread: LegacyCheckout = {
     repo,
     path: checkoutPath,
     linked,
@@ -202,53 +107,30 @@ function classify(repo: string, checkoutPath: string): LegacyCheckout {
     localOnlyCommits: 0,
     unpushedBranches: 0,
     dirtyPaths: [],
+    dirtyPathBytes: [],
     reusable: false,
   };
-
-  if (linked) return { ...base, reason: 'linked worktree of another checkout; recreated per topic on demand' };
-  if (tryGit(checkoutPath, ['rev-parse', '--git-dir'], 30_000) === null) {
-    return { ...base, reason: 'not readable as a git repository from the host' };
-  }
-
-  const rawOrigin = tryGit(checkoutPath, ['config', '--get', 'remote.origin.url'], 30_000);
-  const origin = rawOrigin ? normalizeGitHubOrigin(rawOrigin) : null;
-  const branch = tryGit(checkoutPath, ['symbolic-ref', '--quiet', '--short', 'HEAD'], 30_000);
-  const detached = branch === null;
-  const head = branch ?? tryGit(checkoutPath, ['rev-parse', 'HEAD'], 30_000) ?? '';
-  const localOnlyCommits = Number(
-    tryGit(checkoutPath, ['rev-list', '--count', '--all', '--not', '--remotes'], 300_000) ?? '0',
-  );
-
-  let unpushedBranches = 0;
-  for (const tip of (tryGit(checkoutPath, ['for-each-ref', '--format=%(objectname)', 'refs/heads'], 60_000) ?? '')
-    .split('\n')
-    .filter(Boolean)) {
-    if (!tryGit(checkoutPath, ['branch', '-r', '--contains', tip], 60_000)) unpushedBranches += 1;
-  }
-
-  const dirtyPaths = dirtyWorktreePaths(checkoutPath);
-
-  const detail = { ...base, origin, head, detached, localOnlyCommits, unpushedBranches, dirtyPaths };
-  if (!rawOrigin) return { ...detail, reason: 'no origin remote; publish it deliberately before adopting' };
-  if (!origin) return { ...detail, reason: `origin is not an HTTPS github.com URL: ${rawOrigin}` };
-  const inProgress = inProgressOperation(checkoutPath);
-  if (inProgress) {
-    return { ...detail, reason: `${inProgress} is in progress; finish or abort it before adopting this checkout` };
-  }
-  if (notSelfContained(checkoutPath)) {
+  let checkout: LegacyCheckout;
+  try {
+    const classified = await activationOps.run({ op: 'classify', repo, path: checkoutPath }, [legacyRoot]);
+    if (classified.op !== 'classify') throw new Error(`answered ${classified.op}`);
+    // The answer comes from code that ran beside the checkout's own programs: identity is the host's.
+    checkout = { ...classified.checkout, repo, path: checkoutPath, linked };
+    return checkout;
+    // eslint-disable-next-line no-catch-all/no-catch-all -- refuse: a checkout that cannot be classified is skipped, never adopted, and the reason is shown
+  } catch (err) {
     return {
-      ...detail,
-      reason: 'its .git is a symlink or names a commondir; a workgroup canonical must be a self-contained clone',
+      ...unread,
+      reason: `could not be classified in the git sandbox: ${err instanceof Error ? err.message : String(err)}`,
     };
   }
-  if (isShallowRepository(checkoutPath)) {
-    return { ...detail, reason: 'shallow history; a workgroup canonical must hold full history' };
-  }
-  return { ...detail, reusable: true };
 }
 
 /** One canonical per origin; duplicate clones are skipped and recreated as topic worktrees on demand. */
-export function planRepositoryActivation(workgroupId: string, dataDir: string = DATA_DIR): RepositoryActivationPlan {
+export async function planRepositoryActivation(
+  workgroupId: string,
+  dataDir: string = DATA_DIR,
+): Promise<RepositoryActivationPlan> {
   const legacyRoot = workgroupLegacyRoot(workgroupId, dataDir);
   const plan: RepositoryActivationPlan = {
     workgroupId,
@@ -271,7 +153,7 @@ export function planRepositoryActivation(workgroupId: string, dataDir: string = 
     } catch {
       continue;
     }
-    candidates.push(classify(entry.name, checkoutPath));
+    candidates.push(await classifyInSandbox(entry.name, checkoutPath, legacyRoot));
   }
 
   const byOrigin = new Map<string, LegacyCheckout[]>();
@@ -323,35 +205,85 @@ function fsyncDir(target: string): void {
   }
 }
 
-function preserveDirtyState(checkout: LegacyCheckout, destination: string): number {
+const SLASH = 0x2f;
+
+/**
+ * A listed name as checkout-relative bytes, refused unless it stays inside: it comes from the sandbox's answer, so
+ * it is checked here rather than trusted. Git's trailing slash on a nested repository is dropped.
+ */
+function relativeName(encoded: string): Buffer {
+  let name = Buffer.from(encoded, 'base64');
+  if (name.toString('base64') !== encoded)
+    throw new Error(`refusing a listed path that is not canonical base64: ${encoded}`);
+  if (name.length > 1 && name[name.length - 1] === SLASH) name = name.subarray(0, -1);
+  const segments: Buffer[] = [];
+  for (let start = 0, end = name.indexOf(SLASH); ; start = end + 1, end = name.indexOf(SLASH, start)) {
+    segments.push(name.subarray(start, end === -1 ? name.length : end));
+    if (end === -1) break;
+  }
+  if (name.includes(0) || segments.some((segment) => ['', '.', '..'].includes(segment.toString('latin1')))) {
+    throw new Error(`refusing to preserve a path escaping the checkout: ${name.toString('utf8')}`);
+  }
+  return name;
+}
+
+const under = (root: string, name: Buffer): Buffer => Buffer.concat([Buffer.from(`${root}${path.sep}`), name]);
+const parentOf = (target: Buffer): Buffer => target.subarray(0, target.lastIndexOf(SLASH));
+
+/**
+ * Copies every listed uncommitted path aside by its raw bytes. Only a confirmed ENOENT counts as a deletion: any other
+ * failure to read a path Git reported throws before anything is reset. A path reached through a symlinked or
+ * non-directory parent is refused, so the copy never leaves the checkout.
+ */
+function preserveDirtyState(checkout: LegacyCheckout, destination: string): { copied: number; deleted: string[] } {
   let copied = 0;
   // A deletion has no bytes to copy but `reset --hard` resurrects it, so the manifest records it.
-  const reverted: string[] = [];
-  for (const relative of checkout.dirtyPaths) {
-    const source = path.join(checkout.path, relative);
-    let stat: fs.Stats;
-    try {
-      stat = fs.lstatSync(source);
-    } catch {
-      reverted.push(relative);
+  const deleted: string[] = [];
+  const copiedNames: string[] = [];
+  for (const encoded of checkout.dirtyPathBytes) {
+    const name = relativeName(encoded);
+    for (let end = name.indexOf(SLASH); end !== -1; end = name.indexOf(SLASH, end + 1)) {
+      const parent = fs.lstatSync(under(checkout.path, name.subarray(0, end)), { throwIfNoEntry: false });
+      if (parent && (parent.isSymbolicLink() || !parent.isDirectory())) {
+        throw new Error(`refusing to preserve a path under a non-directory parent: ${name.toString('utf8')}`);
+      }
+    }
+    const source = under(checkout.path, name);
+    const stat = fs.lstatSync(source, { throwIfNoEntry: false });
+    if (!stat) {
+      deleted.push(encoded);
       continue;
     }
-    const target = path.join(destination, relative);
-    if (!path.resolve(target).startsWith(`${path.resolve(destination)}${path.sep}`)) {
-      throw new Error(`refusing to preserve a path escaping the snapshot root: ${relative}`);
-    }
-    fs.mkdirSync(path.dirname(target), { recursive: true, mode: 0o700 });
+    const target = under(destination, name);
+    fs.mkdirSync(parentOf(target), { recursive: true, mode: 0o700 });
     if (stat.isSymbolicLink()) {
-      fs.symlinkSync(fs.readlinkSync(source), target);
+      fs.symlinkSync(fs.readlinkSync(source, { encoding: 'buffer' }), target);
     } else if (stat.isDirectory()) {
-      fs.cpSync(source, target, { recursive: true, dereference: false });
+      const text = new TextDecoder('utf-8', { fatal: true });
+      // A nested repository: cpSync takes only string paths, so a name that is not UTF-8 is refused, not mangled.
+      let sourceText: string;
+      let targetText: string;
+      try {
+        sourceText = text.decode(source);
+        targetText = text.decode(target);
+      } catch (err) {
+        throw new Error(`refusing to preserve a directory whose name is not UTF-8: ${name.toString('utf8')}`, {
+          cause: err,
+        });
+      }
+      fs.cpSync(sourceText, targetText, { recursive: true, dereference: false });
+    } else if (!stat.isFile()) {
+      // A FIFO would block the copy (and the held lock) forever; sockets and devices are not work to preserve.
+      throw new Error(`refusing to preserve a path that is not a regular file: ${name.toString('utf8')}`);
     } else {
       fs.copyFileSync(source, target);
       fs.chmodSync(target, stat.mode & 0o777);
     }
+    copiedNames.push(encoded);
     copied += 1;
   }
 
+  const display = (names: string[]) => names.map((encoded) => Buffer.from(encoded, 'base64').toString('utf8'));
   fs.writeFileSync(
     path.join(destination, 'MANIFEST.json'),
     `${JSON.stringify(
@@ -361,15 +293,17 @@ function preserveDirtyState(checkout: LegacyCheckout, destination: string): numb
         sourcePath: checkout.path,
         head: checkout.head,
         detached: checkout.detached,
-        copied: checkout.dirtyPaths.filter((entry) => !reverted.includes(entry)),
-        revertedDeletions: reverted,
+        copied: display(copiedNames),
+        revertedDeletions: display(deleted),
+        copiedBytes: copiedNames,
+        revertedDeletionBytes: deleted,
       },
       null,
       2,
     )}\n`,
     { mode: 0o600 },
   );
-  return copied;
+  return { copied, deleted };
 }
 
 /** The caller owns quiescence: every workgroup container must be stopped and fenced (this moves a mounted dir). */
@@ -390,13 +324,8 @@ export async function activateCanonicalRepository(input: {
     workgroupId,
     checkout.repo,
     async () => {
-      if (fs.lstatSync(checkout.path, { throwIfNoEntry: false })) {
-        if (notSelfContained(checkout.path)) {
-          throw new Error(`checkout is not self-contained and cannot become the workgroup canonical: ${checkout.path}`);
-        }
-        if (isShallowRepository(checkout.path)) {
-          throw new Error(`checkout has shallow history and cannot become the workgroup canonical: ${checkout.path}`);
-        }
+      if (fs.lstatSync(checkout.path, { throwIfNoEntry: false }) && notSelfContained(checkout.path)) {
+        throw new Error(`checkout is not self-contained and cannot become the workgroup canonical: ${checkout.path}`);
       }
       const existingPin = readOriginPin(workgroupId, checkout.repo, dataDir);
       if (existingPin && (existingPin.kind === 'local-only' || existingPin.origin !== origin)) {
@@ -404,10 +333,11 @@ export async function activateCanonicalRepository(input: {
       }
       if (fs.existsSync(canonical)) {
         // A replay after a crash post-rename recognizes its own completed move, but only when provably so.
-        const sameOrigin = normalizeGitHubOrigin(
-          tryGit(canonical, ['config', '--get', 'remote.origin.url'], 30_000) ?? '',
-        );
-        if (existingPin && sameOrigin === origin && !fs.existsSync(checkout.path)) {
+        const inspected =
+          existingPin && !fs.existsSync(checkout.path)
+            ? await activationOps.run({ op: 'inspect-canonical', path: canonical }, [path.dirname(canonical)])
+            : null;
+        if (inspected?.op === 'inspect-canonical' && inspected.origin === origin) {
           return {
             repo: checkout.repo,
             canonicalPath: canonical,
@@ -415,16 +345,24 @@ export async function activateCanonicalRepository(input: {
             preservedStatePath: null,
             preservedFileCount: 0,
             prunedWorktrees: 0,
-            detachedAt: git(canonical, ['rev-parse', 'HEAD'], 30_000),
-            residue: dirtyWorktreePaths(canonical),
+            detachedAt: inspected.head,
+            residue: inspected.residue,
           };
         }
         throw new Error(`canonical already exists and was left untouched: ${canonical}`);
       }
 
+      const legacyRoot = workgroupLegacyRoot(workgroupId, dataDir);
+      const liveWorktrees = hostLinkedWorktrees(checkout.path);
+      const outside = liveWorktrees.filter((owner) => path.relative(legacyRoot, owner).startsWith('..'));
+      if (outside.length > 0) {
+        throw new Error(`linked worktree(s) of ${checkout.path} outside the legacy root: ${outside.join(', ')}`);
+      }
+
       let preservedStatePath: string | null = null;
       let preservedFileCount = 0;
-      if (checkout.dirtyPaths.length > 0) {
+      let deleted: string[] = [];
+      if (checkout.dirtyPathBytes.length > 0) {
         preservedStatePath = path.join(
           path.resolve(dataDir),
           'repository-rescues',
@@ -433,38 +371,34 @@ export async function activateCanonicalRepository(input: {
           `pre-canonical-${new Date().toISOString().replace(/[:.]/g, '-')}`,
         );
         fs.mkdirSync(preservedStatePath, { recursive: true, mode: 0o700 });
-        preservedFileCount = preserveDirtyState(checkout, preservedStatePath);
+        ({ copied: preservedFileCount, deleted } = preserveDirtyState(checkout, preservedStatePath));
         fsyncDir(preservedStatePath);
+        // Logged now: if a later step refuses or fails, this is the only record of where the copy went.
+        log.info('Preserved uncommitted state before adopting a canonical', {
+          workgroupId,
+          repo: checkout.repo,
+          preservedStatePath,
+          preservedFileCount,
+        });
       }
 
-      // Container-absolute worktree records would keep branches reserved against the new topic worktrees.
-      const before = (tryGit(checkout.path, ['worktree', 'list', '--porcelain'], 60_000) ?? '')
-        .split('\n')
-        .filter((line) => line.startsWith('worktree ')).length;
-      tryGit(checkout.path, ['worktree', 'prune', '--expire', 'now'], 120_000);
-      const after = (tryGit(checkout.path, ['worktree', 'list', '--porcelain'], 60_000) ?? '')
-        .split('\n')
-        .filter((line) => line.startsWith('worktree ')).length;
-
-      const remoteHead = resolveOriginHead(checkout.path);
+      const step = await activationOps.run(
+        { op: 'prepare', path: checkout.path, preserved: checkout.dirtyPathBytes, deleted, liveWorktrees },
+        [legacyRoot],
+      );
+      if (step.op !== 'prepare' || !step.prepared) {
+        throw new Error(
+          `checkout cannot become the workgroup canonical (${step.op === 'prepare' ? step.refused : 'no answer'}): ${checkout.path}`,
+        );
+      }
+      const { worktreesBefore: before, worktreesAfter: after, remoteHead, detachedAt, residue } = step.prepared;
       if (!remoteHead) {
         log.warn('Canonical has no resolvable origin/HEAD; fresh topic worktrees will refuse', {
           workgroupId,
           repo: checkout.repo,
         });
       }
-      // Detach onto an object id: a full ref path is ambiguous with a pathspec.
-      const target = git(checkout.path, ['rev-parse', '--verify', `${remoteHead ?? 'HEAD'}^{commit}`], 30_000);
-      if (checkout.dirtyPaths.length > 0) {
-        // No `-x`: an ignored `.env` exists nowhere else and isn't preserved. Single `-f` spares nested repos.
-        git(checkout.path, ['reset', '--hard', '--quiet'], 300_000);
-        git(checkout.path, ['clean', '-qfd'], 300_000);
-      }
-      git(checkout.path, ['checkout', '-q', '--detach', target], 300_000);
-      const detachedAt = git(checkout.path, ['rev-parse', 'HEAD'], 30_000);
-
       // Different ignore rules at the target can leave files visible; reported, not thrown, since it blocks refresh.
-      const residue = dirtyWorktreePaths(checkout.path);
       if (residue.length > 0) {
         log.warn('Canonical is not clean after detaching; canonical refresh will refuse until resolved', {
           workgroupId,
@@ -473,10 +407,6 @@ export async function activateCanonicalRepository(input: {
           residueCount: residue.length,
         });
       }
-
-      // Automatic GC must never run while linked worktrees hold refs.
-      git(checkout.path, ['config', 'gc.auto', '0'], 30_000);
-      git(checkout.path, ['config', 'gc.worktreePruneExpire', 'never'], 30_000);
 
       // Pin first: a pin without a canonical reconciles; a canonical without a pin refuses every spawn.
       writeOriginPin(workgroupId, checkout.repo, { origin, repositoryId: origin }, dataDir);

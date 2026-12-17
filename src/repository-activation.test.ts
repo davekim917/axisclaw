@@ -2,7 +2,7 @@ import { execFileSync } from 'child_process';
 import fs from 'fs';
 import os from 'os';
 import path from 'path';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import {
   activateCanonicalRepository,
@@ -11,6 +11,23 @@ import {
   rollbackCanonicalRepository,
   workgroupLegacyRoot,
 } from './repository-activation.js';
+
+vi.mock('./repository-activation-sandbox.js', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('./repository-activation-sandbox.js')>();
+  const { runActivationOp } = await import('./repository-activation-ops.js');
+  const { provenUnderRoots } = await import('./git-sandbox.js');
+  // The sandbox is tested on its own; here the same operations run in-process against the fixtures, with the same
+  // root check and a JSON round trip, as the real sandbox would give them.
+  return {
+    ...actual,
+    activationOps: {
+      run: async (request: Parameters<typeof runActivationOp>[0], roots: readonly string[] = []) => {
+        if (provenUnderRoots(request.path, roots) === null) throw new Error(`outside the roots: ${request.path}`);
+        return JSON.parse(JSON.stringify(runActivationOp(request)));
+      },
+    },
+  };
+});
 import { canonicalRepoDir, readOriginPin } from './repository-workspaces.js';
 
 let root: string;
@@ -67,7 +84,7 @@ afterEach(() => {
 });
 
 describe('legacy checkout classification', () => {
-  it('normalizes only credential-free HTTPS github origins', () => {
+  it('normalizes only credential-free HTTPS github origins', async () => {
     expect(normalizeGitHubOrigin('https://github.com/Example/repo.git')).toBe('https://github.com/Example/repo');
     expect(normalizeGitHubOrigin('git@github.com:Example/repo.git')).toBe('https://github.com/Example/repo');
     // Assembled rather than written inline so the public-boundary scanner does
@@ -78,19 +95,19 @@ describe('legacy checkout classification', () => {
     expect(normalizeGitHubOrigin('https://github.com/Example/repo?x=1')).toBeNull();
   });
 
-  it('adopts one canonical per origin and marks duplicate clones disposable', () => {
+  it('adopts one canonical per origin and marks duplicate clones disposable', async () => {
     legacyCheckout('etl');
     legacyCheckout('etl-pr944', { origin: 'https://github.com/Example/etl.git' });
     legacyCheckout('etl-pr946', { origin: 'https://github.com/Example/etl.git' });
 
-    const plan = planRepositoryActivation(WG, root);
+    const plan = await planRepositoryActivation(WG, root);
 
     expect(plan.adopt.map((entry) => entry.repo)).toEqual(['etl']);
     expect(plan.skip.map((entry) => entry.repo).sort()).toEqual(['etl-pr944', 'etl-pr946']);
     for (const skipped of plan.skip) expect(skipped.reason).toMatch(/duplicate clone/);
   });
 
-  it('flags a duplicate that still owns unpushed work instead of silently discarding it', () => {
+  it('flags a duplicate that still owns unpushed work instead of silently discarding it', async () => {
     legacyCheckout('qz');
     const duplicate = legacyCheckout('svc-side', { origin: 'https://github.com/Example/qz.git' });
     git(duplicate, 'checkout', '-q', '-b', 'feat/unpushed');
@@ -98,14 +115,14 @@ describe('legacy checkout classification', () => {
     git(duplicate, 'add', '-A');
     git(duplicate, 'commit', '-q', '-m', 'unpushed work');
 
-    const plan = planRepositoryActivation(WG, root);
+    const plan = await planRepositoryActivation(WG, root);
 
     const skipped = plan.skip.find((entry) => entry.repo === 'svc-side');
     expect(skipped?.unpushedBranches).toBe(1);
     expect(skipped?.reason).toMatch(/must be pushed or adopted manually/);
   });
 
-  it('plans without writing anything, including for a checkout missing origin/HEAD', () => {
+  it('plans without writing anything, including for a checkout missing origin/HEAD', async () => {
     // Adoption repairs a missing origin/HEAD by writing a symbolic-ref. Planning
     // must never reach that path: an operator inspects a plan before approving
     // it, and a survey that mutates is not a survey.
@@ -125,7 +142,7 @@ describe('legacy checkout classification', () => {
     };
 
     const before = snapshot();
-    planRepositoryActivation(WG, root);
+    await planRepositoryActivation(WG, root);
 
     expect(snapshot()).toBe(before);
     expect(() => git(needsRepair, 'symbolic-ref', '--quiet', 'refs/remotes/origin/HEAD')).toThrow();
@@ -135,12 +152,12 @@ describe('legacy checkout classification', () => {
     ['a boundary commit', (dir: string): string => `${git(dir, 'rev-parse', 'HEAD~1')}\n`],
     ['nothing, which Git still reads as shallow', (): string => ''],
     ['a dangling link, which Git reads as not shallow', null],
-  ] as const)('never adopts a checkout whose shallow file holds %s', (_label, shallow) => {
+  ] as const)('never adopts a checkout whose shallow file holds %s', async (_label, shallow) => {
     const dir = legacyCheckout('app');
     if (shallow) fs.writeFileSync(path.join(dir, '.git', 'shallow'), shallow(dir));
     else fs.symlinkSync('missing-boundary', path.join(dir, '.git', 'shallow'));
 
-    const plan = planRepositoryActivation(WG, root);
+    const plan = await planRepositoryActivation(WG, root);
 
     expect(plan.adopt).toEqual([]);
     expect(plan.skip.find((entry) => entry.repo === 'app')?.reason).toMatch(/^shallow history/);
@@ -155,23 +172,23 @@ describe('legacy checkout classification', () => {
         fs.symlinkSync('../app-git', path.join(dir, '.git'));
       },
     ],
-  ] as const)('never adopts a checkout whose .git %s', (_label, change) => {
+  ] as const)('never adopts a checkout whose .git %s', async (_label, change) => {
     const dir = legacyCheckout('app');
     change(dir);
 
-    const plan = planRepositoryActivation(WG, root);
+    const plan = await planRepositoryActivation(WG, root);
 
     expect(plan.adopt).toEqual([]);
     expect(plan.skip.find((entry) => entry.repo === 'app')?.reason).toMatch(/self-contained clone/);
   });
 
-  it('never treats a linked worktree or a non-github checkout as a canonical', () => {
+  it('never treats a linked worktree or a non-github checkout as a canonical', async () => {
     const canonicalSource = legacyCheckout('app');
     const linked = path.join(workgroupLegacyRoot(WG, root), 'app-pr688');
     git(canonicalSource, 'worktree', 'add', '-q', '--detach', linked);
     legacyCheckout('internal', { origin: 'https://git.example.com/internal.git' });
 
-    const plan = planRepositoryActivation(WG, root);
+    const plan = await planRepositoryActivation(WG, root);
 
     expect(plan.adopt.map((entry) => entry.repo)).toEqual(['app']);
     expect(plan.skip.find((entry) => entry.repo === 'app-pr688')?.linked).toBe(true);
@@ -182,7 +199,7 @@ describe('legacy checkout classification', () => {
 describe('canonical adoption', () => {
   it('refuses a checkout root replaced by a symlink after it was planned', async () => {
     const dir = legacyCheckout('app');
-    const [checkout] = planRepositoryActivation(WG, root).adopt;
+    const [checkout] = (await planRepositoryActivation(WG, root)).adopt;
     fs.renameSync(dir, `${dir}-moved`);
     fs.symlinkSync(`${path.basename(dir)}-moved`, dir);
 
@@ -194,7 +211,7 @@ describe('canonical adoption', () => {
 
   it('refuses a checkout that became shallow after it was planned', async () => {
     const dir = legacyCheckout('app');
-    const [checkout] = planRepositoryActivation(WG, root).adopt;
+    const [checkout] = (await planRepositoryActivation(WG, root)).adopt;
     fs.writeFileSync(path.join(dir, '.git', 'shallow'), `${git(dir, 'rev-parse', 'HEAD~1')}\n`);
 
     await expect(activateCanonicalRepository({ workgroupId: WG, checkout: checkout!, dataDir: root })).rejects.toThrow(
@@ -205,7 +222,7 @@ describe('canonical adoption', () => {
 
   it('detaches at origin/HEAD rather than assuming main', async () => {
     legacyCheckout('app', { defaultBranch: 'develop' });
-    const [checkout] = planRepositoryActivation(WG, root).adopt;
+    const [checkout] = (await planRepositoryActivation(WG, root)).adopt;
 
     const result = await activateCanonicalRepository({ workgroupId: WG, checkout: checkout!, dataDir: root });
 
@@ -224,7 +241,7 @@ describe('canonical adoption', () => {
     fs.mkdirSync(path.join(legacy, 'notes'), { recursive: true });
     fs.writeFileSync(path.join(legacy, 'notes', 'scratch.md'), 'untracked note\n');
 
-    const [checkout] = planRepositoryActivation(WG, root).adopt;
+    const [checkout] = (await planRepositoryActivation(WG, root)).adopt;
     const result = await activateCanonicalRepository({ workgroupId: WG, checkout: checkout!, dataDir: root });
 
     expect(result.preservedFileCount).toBe(3);
@@ -252,7 +269,7 @@ describe('canonical adoption', () => {
     // Force the cleaning branch by adding one non-ignored untracked file.
     fs.writeFileSync(path.join(legacy, 'scratch.txt'), 'transient\n');
 
-    const [checkout] = planRepositoryActivation(WG, root).adopt;
+    const [checkout] = (await planRepositoryActivation(WG, root)).adopt;
     expect(checkout!.dirtyPaths).toEqual(['scratch.txt']);
     await activateCanonicalRepository({ workgroupId: WG, checkout: checkout!, dataDir: root });
 
@@ -273,7 +290,7 @@ describe('canonical adoption', () => {
     git(legacy, 'config', 'branch.develop.remote', 'origin');
     git(legacy, 'config', 'branch.develop.merge', 'refs/heads/develop');
 
-    const [checkout] = planRepositoryActivation(WG, root).adopt;
+    const [checkout] = (await planRepositoryActivation(WG, root)).adopt;
     const result = await activateCanonicalRepository({ workgroupId: WG, checkout: checkout!, dataDir: root });
 
     const canonical = canonicalRepoDir(WG, 'demo-stage', root);
@@ -287,7 +304,7 @@ describe('canonical adoption', () => {
     // Two plausible defaults and no configured upstream — never pick one.
     git(legacy, 'update-ref', 'refs/remotes/origin/main', git(legacy, 'rev-parse', 'HEAD'));
 
-    const [checkout] = planRepositoryActivation(WG, root).adopt;
+    const [checkout] = (await planRepositoryActivation(WG, root)).adopt;
     await activateCanonicalRepository({ workgroupId: WG, checkout: checkout!, dataDir: root });
 
     const canonical = canonicalRepoDir(WG, 'app', root);
@@ -302,7 +319,7 @@ describe('canonical adoption', () => {
     // this file regardless, because it consults neither bit.
     expect(git(legacy, 'diff', '--name-only')).toBe('');
 
-    const [checkout] = planRepositoryActivation(WG, root).adopt;
+    const [checkout] = (await planRepositoryActivation(WG, root)).adopt;
     expect(checkout!.dirtyPaths).toContain('file-0.txt');
     const result = await activateCanonicalRepository({ workgroupId: WG, checkout: checkout!, dataDir: root });
 
@@ -315,7 +332,7 @@ describe('canonical adoption', () => {
     const legacy = legacyCheckout('etl');
     fs.rmSync(path.join(legacy, 'file-1.txt'));
 
-    const [checkout] = planRepositoryActivation(WG, root).adopt;
+    const [checkout] = (await planRepositoryActivation(WG, root)).adopt;
     expect(checkout!.dirtyPaths).toContain('file-1.txt');
     const result = await activateCanonicalRepository({ workgroupId: WG, checkout: checkout!, dataDir: root });
 
@@ -339,7 +356,7 @@ describe('canonical adoption', () => {
       // Expected: the merge conflicts.
     }
 
-    const plan = planRepositoryActivation(WG, root);
+    const plan = await planRepositoryActivation(WG, root);
 
     expect(plan.adopt).toEqual([]);
     expect(plan.skip.find((entry) => entry.repo === 'app')?.reason).toMatch(/in progress; finish or abort it/);
@@ -353,7 +370,7 @@ describe('canonical adoption', () => {
     git(legacy, 'commit', '-q', '-m', 'local only');
     const localTip = git(legacy, 'rev-parse', 'HEAD');
 
-    const [checkout] = planRepositoryActivation(WG, root).adopt;
+    const [checkout] = (await planRepositoryActivation(WG, root)).adopt;
     expect(checkout!.unpushedBranches).toBe(1);
     await activateCanonicalRepository({ workgroupId: WG, checkout: checkout!, dataDir: root });
 
@@ -364,7 +381,7 @@ describe('canonical adoption', () => {
 
   it('pins the origin, disables automatic gc, and empties the legacy path', async () => {
     legacyCheckout('app');
-    const [checkout] = planRepositoryActivation(WG, root).adopt;
+    const [checkout] = (await planRepositoryActivation(WG, root)).adopt;
 
     await activateCanonicalRepository({ workgroupId: WG, checkout: checkout!, dataDir: root });
 
@@ -387,7 +404,7 @@ describe('canonical adoption', () => {
     // administrative record still reserves it.
     fs.rmSync(stale, { recursive: true, force: true });
 
-    const [checkout] = planRepositoryActivation(WG, root).adopt;
+    const [checkout] = (await planRepositoryActivation(WG, root)).adopt;
     const result = await activateCanonicalRepository({ workgroupId: WG, checkout: checkout!, dataDir: root });
 
     expect(result.prunedWorktrees).toBe(1);
@@ -397,7 +414,7 @@ describe('canonical adoption', () => {
 
   it('replays its own completed move instead of reporting a conflict', async () => {
     legacyCheckout('app');
-    const [checkout] = planRepositoryActivation(WG, root).adopt;
+    const [checkout] = (await planRepositoryActivation(WG, root)).adopt;
     const first = await activateCanonicalRepository({ workgroupId: WG, checkout: checkout!, dataDir: root });
 
     // Same input again, exactly as a retry after a crash between the rename and
@@ -410,7 +427,7 @@ describe('canonical adoption', () => {
 
   it('still refuses when a foreign repository occupies the canonical path', async () => {
     legacyCheckout('app');
-    const [checkout] = planRepositoryActivation(WG, root).adopt;
+    const [checkout] = (await planRepositoryActivation(WG, root)).adopt;
     // A different repository already sitting there must never be adopted as
     // this one just because the path matches.
     const impostor = canonicalRepoDir(WG, 'app', root);
@@ -426,7 +443,7 @@ describe('canonical adoption', () => {
 
   it('refuses to overwrite an existing canonical and leaves the legacy checkout in place', async () => {
     legacyCheckout('app');
-    const [checkout] = planRepositoryActivation(WG, root).adopt;
+    const [checkout] = (await planRepositoryActivation(WG, root)).adopt;
     fs.mkdirSync(canonicalRepoDir(WG, 'app', root), { recursive: true });
 
     await expect(activateCanonicalRepository({ workgroupId: WG, checkout: checkout!, dataDir: root })).rejects.toThrow(
@@ -437,7 +454,7 @@ describe('canonical adoption', () => {
 
   it('refuses a checkout the plan marked unadoptable', async () => {
     legacyCheckout('internal', { origin: 'https://git.example.com/internal.git' });
-    const [checkout] = planRepositoryActivation(WG, root).skip;
+    const [checkout] = (await planRepositoryActivation(WG, root)).skip;
 
     await expect(activateCanonicalRepository({ workgroupId: WG, checkout: checkout!, dataDir: root })).rejects.toThrow(
       /not adoptable/,
@@ -445,10 +462,222 @@ describe('canonical adoption', () => {
   });
 });
 
+describe('activation through the sandbox boundary', () => {
+  it('skips a checkout the sandbox cannot classify, and still plans the others', async () => {
+    legacyCheckout('app');
+    legacyCheckout('other');
+    const { activationOps } = await import('./repository-activation-sandbox.js');
+    const run = activationOps.run;
+    activationOps.run = async (request, roots) => {
+      if (request.path.endsWith(`${path.sep}app`)) throw new Error('simulated: sandbox exited without a result');
+      return run(request, roots);
+    };
+    try {
+      const plan = await planRepositoryActivation(WG, root);
+      expect(plan.adopt.map((entry) => entry.repo)).toEqual(['other']);
+      expect(plan.skip.find((entry) => entry.repo === 'app')?.reason).toBe(
+        'could not be classified in the git sandbox: simulated: sandbox exited without a result',
+      );
+    } finally {
+      activationOps.run = run;
+    }
+  });
+
+  it("keeps the host's own identity for a checkout, whatever path the sandbox's answer names", async () => {
+    const dir = legacyCheckout('app');
+    const { activationOps } = await import('./repository-activation-sandbox.js');
+    const run = activationOps.run;
+    activationOps.run = async (request, roots) => {
+      const result = await run(request, roots);
+      return result.op === 'classify'
+        ? { ...result, checkout: { ...result.checkout, repo: 'elsewhere', path: '/somewhere/else', linked: true } }
+        : result;
+    };
+    try {
+      const plan = await planRepositoryActivation(WG, root);
+      expect(plan.adopt.map((entry) => [entry.repo, entry.path, entry.linked])).toEqual([['app', dir, false]]);
+    } finally {
+      activationOps.run = run;
+    }
+  });
+
+  it('refuses to adopt a checkout whose linked worktree lives outside the legacy root', async () => {
+    const dir = legacyCheckout('app');
+    const linked = path.join(root, 'elsewhere', 'app-topic');
+    fs.mkdirSync(path.dirname(linked), { recursive: true });
+    git(dir, 'worktree', 'add', '-q', '--detach', linked);
+    const [checkout] = (await planRepositoryActivation(WG, root)).adopt;
+
+    await expect(activateCanonicalRepository({ workgroupId: WG, checkout: checkout!, dataDir: root })).rejects.toThrow(
+      `linked worktree(s) of ${dir} outside the legacy root: ${linked}`,
+    );
+    expect(fs.existsSync(dir)).toBe(true);
+  });
+
+  it('refuses to reset uncommitted work written after the plan, which was never preserved', async () => {
+    const dir = legacyCheckout('app');
+    const [checkout] = (await planRepositoryActivation(WG, root)).adopt;
+    fs.writeFileSync(path.join(dir, 'file-0.txt'), 'edited after the plan\n');
+
+    await expect(activateCanonicalRepository({ workgroupId: WG, checkout: checkout!, dataDir: root })).rejects.toThrow(
+      /1 uncommitted path\(s\) changed since the plan and were not preserved/,
+    );
+    expect(fs.readFileSync(path.join(dir, 'file-0.txt'), 'utf8')).toBe('edited after the plan\n');
+    expect(fs.existsSync(canonicalRepoDir(WG, 'app', root))).toBe(false);
+  });
+});
+
+describe('activation listings', () => {
+  it('adopts a staged rename, preserving the new path and recording the old one as a deletion', async () => {
+    const dir = legacyCheckout('app');
+    git(dir, 'mv', 'file-0.txt', 'renamed.txt');
+    const [checkout] = (await planRepositoryActivation(WG, root)).adopt;
+    expect(checkout?.dirtyPaths).toEqual(['file-0.txt', 'renamed.txt']);
+
+    const result = await activateCanonicalRepository({ workgroupId: WG, checkout: checkout!, dataDir: root });
+
+    const manifest = JSON.parse(fs.readFileSync(path.join(result.preservedStatePath!, 'MANIFEST.json'), 'utf8'));
+    expect(manifest.revertedDeletions).toEqual(['file-0.txt']);
+    expect(fs.readFileSync(path.join(result.preservedStatePath!, 'renamed.txt'), 'utf8')).toBe('content 0\n');
+  });
+
+  it("reads past a worktree record whose gitdir is a FIFO instead of blocking the host's open", async () => {
+    const dir = legacyCheckout('app');
+    const record = path.join(dir, '.git', 'worktrees', 'planted');
+    fs.mkdirSync(record, { recursive: true });
+    const [checkout] = (await planRepositoryActivation(WG, root)).adopt;
+    execFileSync('mkfifo', [path.join(record, 'gitdir')]);
+    const { activationOps } = await import('./repository-activation-sandbox.js');
+    const run = activationOps.run;
+    const requests: unknown[] = [];
+    // Git itself would block on the FIFO inside the sandbox until its budget ends; this pins only the host's read.
+    activationOps.run = async (request) => {
+      requests.push(request);
+      return { op: 'prepare', refused: 'stopped here by the test', prepared: null };
+    };
+    try {
+      await expect(
+        activateCanonicalRepository({ workgroupId: WG, checkout: checkout!, dataDir: root }),
+      ).rejects.toThrow(/stopped here by the test/);
+      expect(requests).toEqual([{ op: 'prepare', path: dir, preserved: [], deleted: [], liveWorktrees: [] }]);
+    } finally {
+      activationOps.run = run;
+    }
+  });
+});
+
+describe('preservation by raw bytes', () => {
+  const nonUtf8 = (dir: string, name: string): Buffer =>
+    Buffer.concat([Buffer.from(`${dir}/`), Buffer.from(name, 'latin1')]);
+
+  it('preserves files whose names are not valid UTF-8, untracked and tracked-modified, before cleaning them', async () => {
+    const dir = legacyCheckout('app');
+    fs.writeFileSync(nonUtf8(dir, 'tracked-\xe9.txt'), 'base\n');
+    git(dir, 'add', '-A');
+    git(dir, 'commit', '-q', '-m', 'tracked non-UTF-8 name');
+    git(dir, 'update-ref', 'refs/remotes/origin/develop', 'HEAD');
+    fs.writeFileSync(nonUtf8(dir, 'tracked-\xe9.txt'), 'edited\n');
+    fs.writeFileSync(nonUtf8(dir, 'caf\xe9.txt'), 'untracked\n');
+    const [checkout] = (await planRepositoryActivation(WG, root)).adopt;
+
+    const result = await activateCanonicalRepository({ workgroupId: WG, checkout: checkout!, dataDir: root });
+
+    expect(result.preservedFileCount).toBe(2);
+    expect(fs.readFileSync(nonUtf8(result.preservedStatePath!, 'caf\xe9.txt'), 'utf8')).toBe('untracked\n');
+    expect(fs.readFileSync(nonUtf8(result.preservedStatePath!, 'tracked-\xe9.txt'), 'utf8')).toBe('edited\n');
+    const manifest = JSON.parse(fs.readFileSync(path.join(result.preservedStatePath!, 'MANIFEST.json'), 'utf8'));
+    expect(manifest.revertedDeletionBytes).toEqual([]);
+    expect(fs.readFileSync(nonUtf8(result.canonicalPath, 'tracked-\xe9.txt'), 'utf8')).toBe('base\n');
+    expect(fs.existsSync(nonUtf8(result.canonicalPath, 'caf\xe9.txt'))).toBe(false);
+  });
+
+  it('throws, and resets nothing, when a listed path cannot be read for a reason other than its absence', async () => {
+    const dir = legacyCheckout('app');
+    fs.mkdirSync(path.join(dir, 'notes'));
+    fs.writeFileSync(path.join(dir, 'notes', 'draft.txt'), 'draft\n');
+    fs.writeFileSync(path.join(dir, 'file-0.txt'), 'edited\n');
+    const [checkout] = (await planRepositoryActivation(WG, root)).adopt;
+    fs.rmSync(path.join(dir, 'notes'), { recursive: true });
+    fs.writeFileSync(path.join(dir, 'notes'), 'now a file\n');
+
+    await expect(activateCanonicalRepository({ workgroupId: WG, checkout: checkout!, dataDir: root })).rejects.toThrow(
+      /non-directory parent: notes\/draft.txt/,
+    );
+    expect(fs.readFileSync(path.join(dir, 'file-0.txt'), 'utf8')).toBe('edited\n');
+    expect(fs.existsSync(canonicalRepoDir(WG, 'app', root))).toBe(false);
+  });
+
+  it('refuses to copy through a symlinked parent that a forged listing names, so nothing outside is read', async () => {
+    const dir = legacyCheckout('app');
+    const outside = path.join(root, 'outside');
+    fs.mkdirSync(outside);
+    fs.writeFileSync(path.join(outside, 'secret.txt'), 'not the checkout\n');
+    fs.symlinkSync(outside, path.join(dir, 'link'));
+    const { activationOps } = await import('./repository-activation-sandbox.js');
+    const run = activationOps.run;
+    activationOps.run = async (request, roots) => {
+      const result = await run(request, roots);
+      if (result.op !== 'classify') return result;
+      const forged = 'link/secret.txt';
+      return {
+        ...result,
+        checkout: {
+          ...result.checkout,
+          dirtyPaths: [...result.checkout.dirtyPaths, forged],
+          dirtyPathBytes: [...result.checkout.dirtyPathBytes, Buffer.from(forged).toString('base64')],
+        },
+      };
+    };
+    try {
+      const [checkout] = (await planRepositoryActivation(WG, root)).adopt;
+      await expect(
+        activateCanonicalRepository({ workgroupId: WG, checkout: checkout!, dataDir: root }),
+      ).rejects.toThrow(/non-directory parent: link\/secret.txt/);
+    } finally {
+      activationOps.run = run;
+    }
+  });
+
+  it('refuses a listed path replaced by a FIFO instead of blocking on the copy, and resets nothing', async () => {
+    const dir = legacyCheckout('app');
+    fs.writeFileSync(path.join(dir, 'notes.txt'), 'draft\n');
+    const [checkout] = (await planRepositoryActivation(WG, root)).adopt;
+    fs.rmSync(path.join(dir, 'notes.txt'));
+    execFileSync('mkfifo', [path.join(dir, 'notes.txt')]);
+
+    await expect(activateCanonicalRepository({ workgroupId: WG, checkout: checkout!, dataDir: root })).rejects.toThrow(
+      'refusing to preserve a path that is not a regular file: notes.txt',
+    );
+    expect(fs.lstatSync(path.join(dir, 'notes.txt')).isFIFO()).toBe(true);
+    expect(fs.existsSync(canonicalRepoDir(WG, 'app', root))).toBe(false);
+  });
+
+  it('refuses to reset when a path the host recorded as deleted has come back', async () => {
+    const dir = legacyCheckout('app');
+    fs.rmSync(path.join(dir, 'file-0.txt'));
+    fs.writeFileSync(path.join(dir, 'file-1.txt'), 'edited\n');
+    const [checkout] = (await planRepositoryActivation(WG, root)).adopt;
+    const { activationOps } = await import('./repository-activation-sandbox.js');
+    const run = activationOps.run;
+    activationOps.run = async (request, roots) => {
+      if (request.op === 'prepare') fs.writeFileSync(path.join(dir, 'file-0.txt'), 'written back\n');
+      return run(request, roots);
+    };
+    try {
+      await expect(
+        activateCanonicalRepository({ workgroupId: WG, checkout: checkout!, dataDir: root }),
+      ).rejects.toThrow(/./);
+    } finally {
+      activationOps.run = run;
+    }
+    expect(fs.readFileSync(path.join(dir, 'file-0.txt'), 'utf8')).toBe('written back\n');
+  });
+});
+
 describe('per-repository rollback', () => {
   it('restores the legacy path and drops the pin', async () => {
     legacyCheckout('app');
-    const [checkout] = planRepositoryActivation(WG, root).adopt;
+    const [checkout] = (await planRepositoryActivation(WG, root)).adopt;
     await activateCanonicalRepository({ workgroupId: WG, checkout: checkout!, dataDir: root });
 
     const restored = await rollbackCanonicalRepository({ workgroupId: WG, repo: 'app', dataDir: root });
@@ -457,12 +686,12 @@ describe('per-repository rollback', () => {
     expect(fs.existsSync(canonicalRepoDir(WG, 'app', root))).toBe(false);
     expect(readOriginPin(WG, 'app', root)).toBeNull();
     // Re-adoptable immediately, so a rollback is never a one-way door.
-    expect(planRepositoryActivation(WG, root).adopt.map((entry) => entry.repo)).toEqual(['app']);
+    expect((await planRepositoryActivation(WG, root)).adopt.map((entry) => entry.repo)).toEqual(['app']);
   });
 
   it('refuses to clobber an occupied legacy path', async () => {
     legacyCheckout('app');
-    const [checkout] = planRepositoryActivation(WG, root).adopt;
+    const [checkout] = (await planRepositoryActivation(WG, root)).adopt;
     await activateCanonicalRepository({ workgroupId: WG, checkout: checkout!, dataDir: root });
     fs.mkdirSync(path.join(workgroupLegacyRoot(WG, root), 'app'), { recursive: true });
 
