@@ -53,6 +53,14 @@ vi.mock('child_process', async (importOriginal) => {
     },
   };
 });
+const proofHarness = vi.hoisted(() => ({ requests: [] as string[] }));
+// The sandbox is proved in checkout-proof-worker.test.ts and the docker test; here the same proof runs in-process
+// against the fixtures, so these tests keep checking what cleanup decides from it.
+vi.mock('./checkout-proof-worker.js', async (importOriginal) => {
+  const { withInProcessProofs } = await import('./test-fixtures/checkout-proofs-in-process.js');
+  return withInProcessProofs(await importOriginal(), proofHarness.requests);
+});
+
 vi.mock('./container-mounts.js', async (importOriginal) => ({
   ...(await importOriginal<typeof import('./container-mounts.js')>()),
   runningContainerMounts: () => state.mounts,
@@ -141,8 +149,7 @@ import {
   writeCheckoutInheritedTags,
   writeTransferTombstone,
 } from './repository-workspaces.js';
-import { MAIN_THREAD_BUDGET } from './checkout-proof.js';
-import { openCheckoutProofs, type CheckoutProofs } from './checkout-proof-worker.js';
+import { PROOF_SANDBOX_FAILED, openCheckoutProofs, type CheckoutProofs } from './checkout-proof-worker.js';
 import { SESSION_RECLAIM_JOURNAL_FILENAME, SESSION_RESCUES_DIRNAME } from './storage-manager.js';
 
 function git(cwd: string, args: string[]): string {
@@ -241,6 +248,10 @@ afterEach(() => {
   delete process.env.NANOCLAW_STORAGE_GC;
 });
 
+/** The entry budget proofs on the host's main thread once had; every proof now runs with the worker budget. */
+const OLD_MAIN_THREAD_ENTRIES = 50_000;
+
+import { PROOF_CRASHED } from './checkout-proof.js';
 describe('per-topic linked worktree cleanup', () => {
   it('preserves an idle clean linked worktree and its branch, warning with its path', async () => {
     const fixture = repositoryFixture();
@@ -886,17 +897,35 @@ describe('branch clone checkouts', () => {
       return checkout;
     }
 
-    it('takes a failed proof from the worker and runs no git proof on the main thread', async () => {
+    it.each([PROOF_SANDBOX_FAILED, `${PROOF_CRASHED}: request unreadable`])(
+      'never caches a proof that was not given (%s): the next pass asks again, where a real refusal would be reused',
+      async (reason) => {
+        const checkout = dirtyClone(`p1725-retry-${reason.length}`);
+        const prove = vi.fn<CheckoutProofs['prove']>(async () => ({ ok: false, reason }));
+        const forCheckout = () => prove.mock.calls.filter(([request]) => request.path === checkout).length;
+        await runWorktreeCleanupOnce(state.dataDir, { prove, close: vi.fn() });
+        expect(forCheckout()).toBe(1);
+        await runWorktreeCleanupOnce(state.dataDir, { prove, close: vi.fn() });
+        expect(forCheckout()).toBe(2);
+      },
+    );
+
+    it('reuses a real refusal on the next pass while the clone is unchanged', async () => {
+      const checkout = dirtyClone('p1725-reuse');
+      const prove = vi.fn<CheckoutProofs['prove']>(async () => ({ ok: false, reason: 'dirty' }));
+      const forCheckout = () => prove.mock.calls.filter(([request]) => request.path === checkout).length;
+      await runWorktreeCleanupOnce(state.dataDir, { prove, close: vi.fn() });
+      await runWorktreeCleanupOnce(state.dataDir, { prove, close: vi.fn() });
+      expect(forCheckout()).toBe(1);
+    });
+
+    it("takes the pass's prover's refusal, proving nothing any other way, and keeps the clone", async () => {
       const checkout = dirtyClone('p1725-refused');
-      const mainThreadProof = vi.spyOn(disposability, 'proveCheckoutDisposable');
+      proofHarness.requests.length = 0;
       const proofs = { prove: vi.fn(async () => ({ ok: false, reason: 'dirty' })), close: vi.fn() };
-      try {
-        await runWorktreeCleanupOnce(state.dataDir, proofs);
-        expect(proofs.prove).toHaveBeenCalledWith(expect.objectContaining({ path: checkout }));
-        expect(mainThreadProof).not.toHaveBeenCalled();
-      } finally {
-        mainThreadProof.mockRestore();
-      }
+      await runWorktreeCleanupOnce(state.dataDir, proofs);
+      expect(proofs.prove).toHaveBeenCalledWith(expect.objectContaining({ path: checkout, liveTopic: true }));
+      expect(proofHarness.requests).toEqual([]);
       expect(proofs.close).toHaveBeenCalledOnce();
       expect(fs.existsSync(checkout)).toBe(true);
     });
@@ -913,15 +942,14 @@ describe('branch clone checkouts', () => {
       expect(state.trashed).toEqual([]);
     });
 
-    it('proves under the lock on the main thread when the worker gives no answer', async () => {
+    it('keeps the checkout, proving nothing on the host, when the sandbox gives no proof', async () => {
       const checkout = dirtyClone('p1725-silent');
-      const mainThreadProof = vi.spyOn(disposability, 'proveCheckoutDisposable');
-      try {
-        await runWorktreeCleanupOnce(state.dataDir, { prove: async () => null, close: vi.fn() });
-        expect(mainThreadProof).toHaveBeenCalledOnce();
-      } finally {
-        mainThreadProof.mockRestore();
-      }
+      proofHarness.requests.length = 0;
+      await runWorktreeCleanupOnce(state.dataDir, {
+        prove: async () => ({ ok: false, reason: 'proof-sandbox-failed' }),
+        close: vi.fn(),
+      });
+      expect(proofHarness.requests).toEqual([]);
       expect(fs.existsSync(checkout)).toBe(true);
       expect(state.trashed).toEqual([]);
     });
@@ -1169,7 +1197,7 @@ describe('branch clone checkouts', () => {
   it(
     'lets build output go with an open-topic clone, and keeps refusing other ignored entries',
     { timeout: 90_000 },
-    () => {
+    async () => {
       const canon = canonicalFixture('repo-a');
       const cases: Array<{
         exclude: string;
@@ -1630,85 +1658,92 @@ describe('branch clone checkouts', () => {
           reason: 'unlisted-output-file',
         },
       ];
-      const verdicts = cases.map((testCase, index) => {
-        const {
-          exclude,
-          files = [],
-          repository,
-          bareRepository,
-          committed,
-          tracked,
-          contents,
-          symlink,
-          links,
-          trackedLink,
-          unreadable,
-        } = testCase;
-        const { checkout } = cloneCheckout(canon, `p1404-ignorable-${index}`, 'repo-a@feat', 'feat');
-        fs.writeFileSync(path.join(checkout, '.git', 'info', 'exclude'), `${exclude}\n`);
-        if (tracked) {
-          for (const [file, content] of Object.entries(tracked)) {
-            fs.mkdirSync(path.dirname(path.join(checkout, file)), { recursive: true });
-            fs.writeFileSync(path.join(checkout, file), content);
-          }
-          git(checkout, ['add', '--', ...Object.keys(tracked).map((file) => `./${file}`)]);
-          git(checkout, ['commit', '-qm', 'manifests']);
-          git(checkout, ['push', '-q', 'origin', `HEAD:refs/heads/p1404-ignorable-${index}`]);
-        }
-        if (trackedLink) {
-          fs.symlinkSync(trackedLink[1], path.join(checkout, trackedLink[0]));
-          git(checkout, ['add', '--', `./${trackedLink[0]}`]);
-          git(checkout, ['commit', '-qm', 'linked manifest']);
-          git(checkout, ['push', '-q', 'origin', `HEAD:refs/heads/p1404-ignorable-${index}`]);
-        }
-        for (const [file, content] of Object.entries(contents ?? {})) {
-          fs.mkdirSync(path.dirname(path.join(checkout, file)), { recursive: true });
-          fs.writeFileSync(path.join(checkout, file), content);
-        }
-        for (const [link, target] of Object.entries(links ?? {})) {
-          fs.mkdirSync(path.dirname(path.join(checkout, link)), { recursive: true });
-          fs.symlinkSync(target, path.join(checkout, link));
-        }
-        if (symlink) {
-          fs.mkdirSync(path.join(state.dataDir, 'shared-modules', 'left-pad'), { recursive: true });
-          fs.symlinkSync(path.join(state.dataDir, 'shared-modules'), path.join(checkout, symlink));
-        }
-        if (committed) {
-          fs.mkdirSync(path.dirname(path.join(checkout, committed)), { recursive: true });
-          fs.writeFileSync(path.join(checkout, committed), 'tracked\n');
-          git(checkout, ['add', '--', `./${committed}`]);
-          git(checkout, ['commit', '-qm', 'tracked']);
-          git(checkout, ['push', '-q', 'origin', `HEAD:refs/heads/p1404-ignorable-${index}`]);
-        }
-        for (const file of files) {
-          fs.mkdirSync(path.dirname(path.join(checkout, file)), { recursive: true });
-          fs.writeFileSync(path.join(checkout, file), 'output\n');
-        }
-        if (bareRepository) git(checkout, ['init', '-q', '--bare', bareRepository]);
-        if (repository) {
-          git(path.join(checkout, repository), ['init', '-q']);
-          git(path.join(checkout, repository), ['add', '.']);
-          git(path.join(checkout, repository), ['commit', '-qm', 'only copy']);
-        }
-        age(checkout);
-        if (unreadable) fs.chmodSync(path.join(checkout, unreadable), 0o000);
-        try {
-          return disposability.proveCheckoutDisposable({
-            path: checkout,
-            shape: 'clone',
-            inheritedTagsRecord: checkoutInheritedTagsPath(checkout),
-            liveTopic: true,
-          }).reason;
-        } finally {
-          if (unreadable) fs.chmodSync(path.join(checkout, unreadable), 0o755);
-        }
-      });
+      const verdicts: string[] = [];
+      for (const [index, testCase] of cases.entries()) {
+        verdicts.push(
+          await (async () => {
+            const {
+              exclude,
+              files = [],
+              repository,
+              bareRepository,
+              committed,
+              tracked,
+              contents,
+              symlink,
+              links,
+              trackedLink,
+              unreadable,
+            } = testCase;
+            const { checkout } = cloneCheckout(canon, `p1404-ignorable-${index}`, 'repo-a@feat', 'feat');
+            fs.writeFileSync(path.join(checkout, '.git', 'info', 'exclude'), `${exclude}\n`);
+            if (tracked) {
+              for (const [file, content] of Object.entries(tracked)) {
+                fs.mkdirSync(path.dirname(path.join(checkout, file)), { recursive: true });
+                fs.writeFileSync(path.join(checkout, file), content);
+              }
+              git(checkout, ['add', '--', ...Object.keys(tracked).map((file) => `./${file}`)]);
+              git(checkout, ['commit', '-qm', 'manifests']);
+              git(checkout, ['push', '-q', 'origin', `HEAD:refs/heads/p1404-ignorable-${index}`]);
+            }
+            if (trackedLink) {
+              fs.symlinkSync(trackedLink[1], path.join(checkout, trackedLink[0]));
+              git(checkout, ['add', '--', `./${trackedLink[0]}`]);
+              git(checkout, ['commit', '-qm', 'linked manifest']);
+              git(checkout, ['push', '-q', 'origin', `HEAD:refs/heads/p1404-ignorable-${index}`]);
+            }
+            for (const [file, content] of Object.entries(contents ?? {})) {
+              fs.mkdirSync(path.dirname(path.join(checkout, file)), { recursive: true });
+              fs.writeFileSync(path.join(checkout, file), content);
+            }
+            for (const [link, target] of Object.entries(links ?? {})) {
+              fs.mkdirSync(path.dirname(path.join(checkout, link)), { recursive: true });
+              fs.symlinkSync(target, path.join(checkout, link));
+            }
+            if (symlink) {
+              fs.mkdirSync(path.join(state.dataDir, 'shared-modules', 'left-pad'), { recursive: true });
+              fs.symlinkSync(path.join(state.dataDir, 'shared-modules'), path.join(checkout, symlink));
+            }
+            if (committed) {
+              fs.mkdirSync(path.dirname(path.join(checkout, committed)), { recursive: true });
+              fs.writeFileSync(path.join(checkout, committed), 'tracked\n');
+              git(checkout, ['add', '--', `./${committed}`]);
+              git(checkout, ['commit', '-qm', 'tracked']);
+              git(checkout, ['push', '-q', 'origin', `HEAD:refs/heads/p1404-ignorable-${index}`]);
+            }
+            for (const file of files) {
+              fs.mkdirSync(path.dirname(path.join(checkout, file)), { recursive: true });
+              fs.writeFileSync(path.join(checkout, file), 'output\n');
+            }
+            if (bareRepository) git(checkout, ['init', '-q', '--bare', bareRepository]);
+            if (repository) {
+              git(path.join(checkout, repository), ['init', '-q']);
+              git(path.join(checkout, repository), ['add', '.']);
+              git(path.join(checkout, repository), ['commit', '-qm', 'only copy']);
+            }
+            age(checkout);
+            if (unreadable) fs.chmodSync(path.join(checkout, unreadable), 0o000);
+            try {
+              return (
+                await disposability.proveCheckoutDisposable({
+                  path: checkout,
+                  shape: 'clone',
+                  inheritedTagsRecord: checkoutInheritedTagsPath(checkout),
+                  liveTopic: true,
+                })
+              ).reason;
+            } finally {
+              if (unreadable) fs.chmodSync(path.join(checkout, unreadable), 0o755);
+            }
+          })(),
+        );
+      }
       expect(verdicts).toEqual(cases.map((entry) => entry.reason));
     },
   );
 
   it(
-    'collects an open-topic clone whose ignored output, across trees, is too large to walk on the main thread, on the proof worker',
+    'collects an open-topic clone whose ignored output, across trees, is over the old main-thread budget: every proof gets the worker budget',
     { timeout: 120_000 },
     async () => {
       const canon = canonicalFixture('repo-a');
@@ -1727,7 +1762,7 @@ describe('branch clone checkouts', () => {
         ['packages/web/dist', '.mjs'],
       ]) {
         fs.mkdirSync(path.join(fixture.checkout, tree), { recursive: true });
-        for (let i = 0; i <= MAIN_THREAD_BUDGET.entries / 2; i++) {
+        for (let i = 0; i <= OLD_MAIN_THREAD_ENTRIES / 2; i++) {
           fs.writeFileSync(path.join(fixture.checkout, tree, `${i}${extension}`), '');
         }
       }
@@ -1742,15 +1777,6 @@ describe('branch clone checkouts', () => {
       const target = (await _discoverWorktreesForTesting(state.dataDir)).find(
         (t) => t.worktreePath === fixture.checkout,
       );
-      expect(
-        disposability.proveCheckoutDisposable({
-          path: fixture.checkout,
-          shape: 'clone',
-          inheritedTagsRecord: checkoutInheritedTagsPath(fixture.checkout),
-          liveTopic: true,
-        }).reason,
-      ).toBe('ignored-files');
-
       const proofs = openCheckoutProofs();
       try {
         expect(await _cleanupOneForTesting(target!, state.dataDir, proofs)).toEqual({
@@ -1765,7 +1791,7 @@ describe('branch clone checkouts', () => {
     },
   );
 
-  it('refuses ignored output holding a name that is not valid UTF-8, which the walk would read as its lookalike', () => {
+  it('refuses ignored output holding a name that is not valid UTF-8, which the walk would read as its lookalike', async () => {
     const canon = canonicalFixture('repo-a');
     const { checkout } = cloneCheckout(canon, 'p-invalid-utf8-walk', 'repo-a@feat', 'feat');
     fs.writeFileSync(path.join(checkout, 'package.json'), '{}');
@@ -1782,16 +1808,18 @@ describe('branch clone checkouts', () => {
     age(checkout);
 
     expect(
-      disposability.proveCheckoutDisposable({
-        path: checkout,
-        shape: 'clone',
-        inheritedTagsRecord: checkoutInheritedTagsPath(checkout),
-        liveTopic: true,
-      }).reason,
+      (
+        await disposability.proveCheckoutDisposable({
+          path: checkout,
+          shape: 'clone',
+          inheritedTagsRecord: checkoutInheritedTagsPath(checkout),
+          liveTopic: true,
+        })
+      ).reason,
     ).toBe('unlisted-output-file');
   });
 
-  it('refuses an ignored path whose name is not valid UTF-8, which could stand for another directory', () => {
+  it('refuses an ignored path whose name is not valid UTF-8, which could stand for another directory', async () => {
     const canon = canonicalFixture('repo-a');
     const { checkout } = cloneCheckout(canon, 'p-invalid-utf8', 'repo-a@feat', 'feat');
     const invalid = Buffer.concat([Buffer.from(`${checkout}/out`), Buffer.from([0xff])]);
@@ -1811,12 +1839,14 @@ describe('branch clone checkouts', () => {
     age(checkout);
 
     expect(
-      disposability.proveCheckoutDisposable({
-        path: checkout,
-        shape: 'clone',
-        inheritedTagsRecord: checkoutInheritedTagsPath(checkout),
-        liveTopic: true,
-      }).reason,
+      (
+        await disposability.proveCheckoutDisposable({
+          path: checkout,
+          shape: 'clone',
+          inheritedTagsRecord: checkoutInheritedTagsPath(checkout),
+          liveTopic: true,
+        })
+      ).reason,
     ).toBe('ignored-files');
   });
 
@@ -2139,7 +2169,7 @@ describe('branch clone checkouts', () => {
     expect(state.trashed).toEqual([]);
   });
 
-  it('the disposability proof runs nothing a clone configures: filters, signature programs, or a submodule', () => {
+  it('the disposability proof runs nothing a clone configures: filters, signature programs, or a submodule', async () => {
     // A clone's .git is container-writable (worktrees/ is mounted read-write,
     // container-runner.ts:4386), and the proof runs host git inside it.
     const canon = canonicalFixture('repo-a');
@@ -2203,9 +2233,10 @@ describe('branch clone checkouts', () => {
     git(embedding.checkout, ['commit', '-q', '-m', 'embed']);
     fs.utimesSync(path.join(nested, 'inner.txt'), OLD, OLD);
 
-    const verdicts = [filtered, equalsNamed, nonUtf8, signed, embedding].map((fixture) =>
-      disposability.proveCheckoutDisposable({ path: fixture.checkout, shape: 'clone' }),
-    );
+    const verdicts: Array<{ reason: string }> = [];
+    for (const fixture of [filtered, equalsNamed, nonUtf8, signed, embedding]) {
+      verdicts.push(await disposability.proveCheckoutDisposable({ path: fixture.checkout, shape: 'clone' }));
+    }
 
     expect(fs.readdirSync(sentinels).filter((name) => !name.endsWith('.sh'))).toEqual([]);
     expect(verdicts.map((verdict) => verdict.reason)).toEqual([
@@ -2217,7 +2248,7 @@ describe('branch clone checkouts', () => {
     ]);
   });
 
-  it('a repository staged between the submodule check and status is not recursed into', () => {
+  it('a repository staged between the submodule check and status is not recursed into', async () => {
     const canon = canonicalFixture('repo-a');
     const fixture = cloneCheckout(canon, 'exec-late-submodule', 'repo-a@feat', 'feat');
     const sentinel = path.join(state.dataDir, 'fixtures', 'late-submodule-filter-ran');
@@ -2238,7 +2269,7 @@ describe('branch clone checkouts', () => {
       git(fixture.checkout, ['add', 'nested']);
     };
     try {
-      disposability.proveCheckoutDisposable({ path: fixture.checkout, shape: 'clone' });
+      await disposability.proveCheckoutDisposable({ path: fixture.checkout, shape: 'clone' });
     } finally {
       state.afterGit = null;
     }
@@ -2283,22 +2314,19 @@ describe('branch clone checkouts', () => {
 
     state.rows = [];
     const prove = vi.spyOn(disposability, 'proveCheckoutDisposable');
-    const proven = vi.spyOn(disposability, 'provenDisposable');
+    proofHarness.requests.length = 0;
     const groupsDir = path.join(state.dataDir, 'groups');
     fs.mkdirSync(groupsDir, { recursive: true });
     fs.chmodSync(unreadable.root, 0o000);
     let report: GcReport;
     // Copied before mockRestore, which also clears a spy's recorded calls.
     let proveCalls: typeof prove.mock.calls;
-    let provenCalls: typeof proven.mock.calls;
     try {
       report = await runStorageGcOnce(state.dataDir, groupsDir);
     } finally {
       fs.chmodSync(unreadable.root, 0o755);
       proveCalls = [...prove.mock.calls];
-      provenCalls = [...proven.mock.calls];
       prove.mockRestore();
-      proven.mockRestore();
     }
 
     expect(find(report, mixed.topicDir)).toMatchObject({ collect: true, reason: 'orphaned-and-clean' });
@@ -2331,17 +2359,10 @@ describe('branch clone checkouts', () => {
         [oddEntry, 'unknown'],
       ].sort(byPath),
     );
-    // ...and nothing reached the underlying git proof any other way: clones with scope `all`, the linked
-    // worktree and `unknown` never.
-    expect(provenCalls.map(([dir, scope]) => [dir, scope]).sort(byPath)).toEqual(
-      [
-        [mixed.checkout, 'all'],
-        [unknown.checkout, 'all'],
-        [odd.checkout, 'all'],
-      ].sort(byPath),
-    );
+    // ...and only the clones reached the git proof: the linked worktree and `unknown` never.
+    expect([...proofHarness.requests].sort()).toEqual([mixed.checkout, unknown.checkout, odd.checkout].sort());
     // Staging sits outside worktrees/ and goes with its topic: never probed.
-    const proved = [...proveCalls.map(([c]) => c.path), ...provenCalls.map(([dir]) => dir)];
+    const proved = [...proveCalls.map(([c]) => c.path), ...proofHarness.requests];
     expect(proved.filter((dir) => dir.startsWith(checkoutStagingRoot(mixed.root)))).toEqual([]);
     expect(fs.readFileSync(path.join(staged, 'half-built.txt'), 'utf8')).toBe('not yet published\n');
   });

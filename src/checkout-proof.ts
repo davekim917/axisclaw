@@ -1,7 +1,7 @@
 /**
  * The read-only git proof that a checkout holds nothing worth keeping. Kept apart from worktree cleanup, which reaches
- * the container runner and the central DB, so a worker thread can load it: one proof walked a large ignored tree for
- * 5-6 s, and on the host's main thread that froze every channel for as long.
+ * the container runner and the central DB, so the git sandbox can load it alone (src/checkout-proof-sandbox-entry.ts):
+ * its Git runs only there, never on the host.
  */
 import { execFileSync } from 'child_process';
 import fs from 'fs';
@@ -316,12 +316,11 @@ const OUTPUT_TREES: ReadonlyMap<string, OutputTree> = new Map([
 
 const RECLAIM_IGNORABLE_FILE_SUFFIX = '.tsbuildinfo';
 
-/** On the host's main thread a long walk or parse stalls every channel, so a larger tree or lockfile is unprovable. */
+/** A bound on the proof's walk and lockfile parse; a larger tree or lockfile is unprovable. */
 export interface ProofBudget {
   entries: number;
   lockfileBytes: number;
 }
-export const MAIN_THREAD_BUDGET: Readonly<ProofBudget> = { entries: 50_000, lockfileBytes: 1024 * 1024 };
 export const WORKER_BUDGET: Readonly<ProofBudget> = { entries: 2_000_000, lockfileBytes: 32 * 1024 * 1024 };
 
 /**
@@ -417,27 +416,47 @@ function ignoredEntryRefusal(dir: string, entry: string, checks: IgnoredEntryChe
  * A `git worktree lock` marker makes a checkout non-disposable: the agent said "don't touch", and `worktree prune`
  * (git 2.43) keeps a locked registration even once its path is gone. No-op for a plain clone.
  */
+/** A gitfile is one short line; anything larger is not one. */
+const GITFILE_MAX_BYTES = 4096;
+
+/** A proof that threw inside the sandbox: no verdict on the checkout, so never cached as one. */
+export const PROOF_CRASHED = 'proof-crashed';
+
 export function isWorktreeLocked(dir: string): boolean {
-  const gitDir = git(dir, ['rev-parse', '--path-format=absolute', '--git-dir'], checkoutGitEnv(dir));
-  return gitDir !== null && fs.existsSync(path.join(gitDir, 'locked'));
+  const dotGit = path.join(dir, '.git');
+  try {
+    const stat = fs.lstatSync(dotGit);
+    if (stat.isDirectory()) return fs.existsSync(path.join(dotGit, 'locked'));
+    if (!stat.isFile() || stat.size > GITFILE_MAX_BYTES) return true;
+    // A linked worktree's gitfile names its admin dir, where `git worktree lock` leaves the marker; read as a file,
+    // so no Git runs in a checkout a container may have configured.
+    const match = /^gitdir: (.+)$/m.exec(fs.readFileSync(dotGit, 'utf8'));
+    if (!match) return true;
+    return fs.existsSync(path.join(path.resolve(dir, match[1]!.trim()), 'locked'));
+    // eslint-disable-next-line no-catch-all/no-catch-all -- deny: only a missing .git means no checkout, so nothing to lock; any other error reads as locked, so the entry is kept
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException).code;
+    return code !== 'ENOENT' && code !== 'ENOTDIR';
+  }
 }
 
 /**
- * Positive proof that a checkout holds nothing worth keeping; reach it through proveCheckoutDisposable. A git
- * invocation that fails (pruned admin dir, container-only gitdir) returns unprovable, never clean.
+ * Positive proof that a checkout holds nothing worth keeping; run only in the git sandbox, through
+ * proveCheckoutDisposable. A git invocation that fails (pruned admin dir, container-only gitdir) returns unprovable,
+ * never clean.
  */
 export function provenDisposable(
   dir: string,
   scope: 'head' | 'all',
   inheritedTags: ReadonlyMap<string, string> | null = null,
   liveTopic = false,
-  budget: Readonly<ProofBudget> = MAIN_THREAD_BUDGET,
+  budget: Readonly<ProofBudget> = WORKER_BUDGET,
 ): { ok: boolean; reason: string; path?: string } {
   if (isWorktreeLocked(dir)) return { ok: false, reason: 'worktree-locked' };
   const env = checkoutGitEnv(dir);
 
-  // Host git runs in a repository a container may have configured: signature programs are off and every filter
-  // is neutralized by name. An embedded repository is refused before `status` could recurse into it; one whose
+  // Even in the sandbox, Git runs in a repository a container may have configured: signature programs are off and
+  // every filter is neutralized by name, so the verdict does not depend on a program the repository names. An embedded repository is refused before `status` could recurse into it; one whose
   // config or index cannot be read is unprovable.
   const filters = repositoryFilterNames(dir, env);
   if (filters === null) return { ok: false, reason: 'status-unprovable' };

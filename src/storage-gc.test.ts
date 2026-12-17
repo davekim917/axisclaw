@@ -22,6 +22,11 @@ const state = vi.hoisted(() => ({
   beforeRemovalLock: null as (() => void) | null,
 }));
 
+vi.mock('./checkout-proof-worker.js', async (importOriginal) => {
+  const { withInProcessProofs } = await import('./test-fixtures/checkout-proofs-in-process.js');
+  return withInProcessProofs(await importOriginal(), []);
+});
+
 vi.mock('child_process', async (importOriginal) => {
   const actual = await importOriginal<typeof import('child_process')>();
   return {

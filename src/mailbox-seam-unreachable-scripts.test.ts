@@ -819,8 +819,8 @@ describe('worktree-cleanup.ts contains no literal seam call, and the only contai
   // rather than walked or classified against a curated module set.
   it('worktree-cleanup.ts imports exactly this complete relative-import manifest', () => {
     expect(collectRelativeImportManifest('src/worktree-cleanup.ts')).toEqual({
-      'src/checkout-proof-worker.ts': ['openCheckoutProofs'],
-      'src/checkout-proof.ts': ['isWorktreeLocked', 'provenDisposable', 'safeDirectories'],
+      'src/checkout-proof-worker.ts': ['openCheckoutProofs', 'PROOF_SANDBOX_FAILED', 'PROOFS_CLOSED'],
+      'src/checkout-proof.ts': ['isWorktreeLocked', 'PROOF_CRASHED', 'safeDirectories'],
       'src/config.ts': ['DATA_DIR', 'GROUPS_DIR'],
       'src/container-mounts.ts': ['mountRelation', 'relationToMounts', 'runningContainerMounts'],
       'src/container-runner.ts': ['isContainerRunning', 'isContainerSpawning'],

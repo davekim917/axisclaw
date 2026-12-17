@@ -14,8 +14,7 @@ import { DATA_DIR, GROUPS_DIR } from './config.js';
 import { mountRelation, relationToMounts, runningContainerMounts } from './container-mounts.js';
 import { isContainerRunning, isContainerSpawning } from './container-runner.js';
 import { withCentralSync, withRawDb } from './db/central-lease.js';
-// The GC's reclaim gate is synchronous up through `runStorageGcOnce`, so the busy probe uses the mailbox's
-// synchronous read funnel rather than an async mailbox session. Not on the raw-access allowlist: the remaining
+// The busy probe uses the mailbox's synchronous read funnel rather than an async mailbox session. Not on the raw-access allowlist: the remaining
 // inbound touches are `fs.existsSync` on paths, not opens.
 import { readSessionOutbound, sessionMailboxPath } from './modules/mailbox/index.js';
 import { onHostShutdown, onHostStart } from './host-lifecycle.js';
@@ -36,8 +35,14 @@ import {
   type TopicCheckout,
 } from './repository-workspaces.js';
 
-import { isWorktreeLocked, provenDisposable, safeDirectories } from './checkout-proof.js';
-import { openCheckoutProofs, type CheckoutProofs } from './checkout-proof-worker.js';
+import { isWorktreeLocked, PROOF_CRASHED, safeDirectories } from './checkout-proof.js';
+import {
+  openCheckoutProofs,
+  PROOF_SANDBOX_FAILED,
+  PROOFS_CLOSED,
+  type CheckoutProof,
+  type CheckoutProofs,
+} from './checkout-proof-worker.js';
 import { dirSizeBytes, sessionWasReclaimed } from './storage-manager.js';
 
 const CLEANUP_INTERVAL_MS = 6 * 60 * 60 * 1000;
@@ -376,7 +381,6 @@ async function cleanupOne(
 const CHECKOUT_ACTIVITY_FILES = ['', '.git/HEAD', '.git/index', '.git/logs/HEAD'];
 /** A failed clone proof is reused while its activity files are unchanged, at most this long (a push moves none). */
 const FAILED_PROOF_REUSE_MS = 24 * 60 * 60 * 1000;
-type CheckoutProof = ReturnType<typeof provenDisposable>;
 const failedCloneProofs = new Map<string, { signature: string; at: number; reason: string; path?: string }>();
 
 function checkoutActivityMtimes(checkoutPath: string): number[] | null {
@@ -411,6 +415,14 @@ function reusableProofFailure(
 }
 
 function recordCloneProofFailure(target: TopicWorktreeTarget, signature: string, proof: CheckoutProof): void {
+  // No proof was given, so there is no refusal to reuse: the next pass asks again.
+  if (
+    proof.reason === PROOF_SANDBOX_FAILED ||
+    proof.reason === PROOFS_CLOSED ||
+    proof.reason.startsWith(PROOF_CRASHED)
+  ) {
+    return;
+  }
   failedCloneProofs.set(target.worktreePath, { signature, at: Date.now(), reason: proof.reason, path: proof.path });
   if (proof.path !== undefined) {
     log.info('Worktree cleanup: keeping a clone for an ignored path the proof does not take', {
@@ -422,42 +434,25 @@ function recordCloneProofFailure(target: TopicWorktreeTarget, signature: string,
 }
 
 /**
- * Fills the failed-proof cache off the main thread, so the proof under the lock answers from it without running git.
- * A passing proof records nothing: that one still runs under the lock, because only that one can authorize a delete.
- */
-async function recordProofFailureOffThread(target: TopicWorktreeTarget, proofs: CheckoutProofs): Promise<void> {
-  const signature = checkoutActivitySignature(target);
-  if (reusableProofFailure(target, signature) !== null) return;
-  const proof = await proofs.prove({
-    path: target.worktreePath,
-    inheritedTags: readCheckoutInheritedTags(checkoutInheritedTagsPath(target.worktreePath), target.worktreePath),
-  });
-  if (proof && !proof.ok) recordCloneProofFailure(target, signature, proof);
-}
-
-/**
  * The topic-clone proof, with `liveTopic`: plain `status` calls an ignored export, a `.env` or an edit behind an
  * index flag clean, and an open topic may still want them, so each of those refuses.
  */
-async function cloneCheckoutProof(target: TopicWorktreeTarget, proofs?: CheckoutProofs): Promise<CheckoutProof> {
+async function cloneCheckoutProof(
+  target: TopicWorktreeTarget,
+  proofs: CheckoutProofs = openCheckoutProofs(),
+): Promise<CheckoutProof> {
   const signature = checkoutActivitySignature(target);
   const reused = reusableProofFailure(target, signature);
   if (reused !== null) return reused;
-  const inheritedTagsRecord = checkoutInheritedTagsPath(target.worktreePath);
-  const offThread = proofs
-    ? await proofs.prove({
-        path: target.worktreePath,
-        inheritedTags: readCheckoutInheritedTags(inheritedTagsRecord, target.worktreePath),
-      })
-    : null;
-  const proof =
-    offThread ??
-    disposability.proveCheckoutDisposable({
+  const proof = await disposability.proveCheckoutDisposable(
+    {
       path: target.worktreePath,
       shape: target.shape,
-      inheritedTagsRecord,
+      inheritedTagsRecord: checkoutInheritedTagsPath(target.worktreePath),
       liveTopic: true,
-    });
+    },
+    proofs,
+  );
   if (proof.ok) failedCloneProofs.delete(target.worktreePath);
   else recordCloneProofFailure(target, signature, proof);
   return proof;
@@ -523,7 +518,6 @@ async function cleanupCloneCheckout(
   const refusal = (): string | null => cloneCheckoutRefusal(target, dataDir, liveness);
   const early = refusal();
   if (early) return { collected: false, reason: early };
-  if (proofs) await recordProofFailureOffThread(target, proofs);
 
   return withRepositoryLifecycleClaims([target.workUnit], () =>
     withHostRepositoryLock(
@@ -675,15 +669,16 @@ function gcMode(): 'dry-run' | 'apply' {
  * The one disposability primitive: a clone is proved at scope `all`, a linked worktree at its HEAD, and an
  * undecided shape is refused. Only a topic clone has an inherited-tags record; without one every tag counts.
  */
-export function proveCheckoutDisposable(
+export async function proveCheckoutDisposable(
   checkout: Pick<TopicCheckout, 'path' | 'shape'> & { inheritedTagsRecord?: string | null; liveTopic?: boolean },
-): CheckoutProof {
+  proofs: CheckoutProofs = openCheckoutProofs(),
+): Promise<CheckoutProof> {
   if (checkout.shape === 'clone') {
     // The record survives a quarantine rename, so the moved copy's re-proof still matches it.
     const inherited = checkout.inheritedTagsRecord
       ? readCheckoutInheritedTags(checkout.inheritedTagsRecord, checkout.path)
       : null;
-    return disposability.provenDisposable(checkout.path, 'all', inherited, checkout.liveTopic);
+    return proofs.prove({ path: checkout.path, inheritedTags: inherited, liveTopic: checkout.liveTopic ?? false });
   }
   if (checkout.shape === 'linked') {
     log.warn('Storage GC: preserving linked worktree; host Git does not run in linked worktrees', {
@@ -695,7 +690,7 @@ export function proveCheckoutDisposable(
 }
 
 /** Every proof is called through this object so a spy sees each one. */
-export const disposability = { provenDisposable, proveCheckoutDisposable };
+export const disposability = { proveCheckoutDisposable };
 
 /** Directories with a real .git DIRECTORY. Symlinks are never candidates (a container-absolute link dangles). */
 function isPrivateClone(dir: string): boolean {
@@ -847,11 +842,12 @@ function topicDisposabilityProbes(worktreeRoot: string): Array<Pick<TopicCheckou
   return [...checkouts, ...others];
 }
 
-function collectOrphanTopics(
+async function collectOrphanTopics(
   report: GcReport,
   dataDir: string,
   owners: Map<string, TopicParticipant[]>,
-): GcCandidate[] {
+  proofs: CheckoutProofs,
+): Promise<GcCandidate[]> {
   const topicsRoot = path.join(dataDir, 'v2-topics');
   const idleReclaimDays = topicIdleReclaimDays();
   const skipped: GcCandidate[] = [];
@@ -893,10 +889,10 @@ function collectOrphanTopics(
       }
       let refused: string | null = null;
       for (const probe of probes) {
-        const decision = disposability.proveCheckoutDisposable({
-          ...probe,
-          inheritedTagsRecord: probe.shape === 'clone' ? checkoutInheritedTagsPath(probe.path) : null,
-        });
+        const decision = await disposability.proveCheckoutDisposable(
+          { ...probe, inheritedTagsRecord: probe.shape === 'clone' ? checkoutInheritedTagsPath(probe.path) : null },
+          proofs,
+        );
         if (!decision.ok) {
           refused = decision.reason;
           break;
@@ -926,12 +922,13 @@ function collectOrphanTopics(
   return skipped;
 }
 
-function collectClones(
+async function collectClones(
   report: GcReport,
   dataDir: string,
   groupsDir: string,
   bound: { pointers: string[]; unreadable: boolean },
-): void {
+  proofs: CheckoutProofs,
+): Promise<void> {
   const candidates: Array<{ dir: string; folder: string | null; workgroupId: string | null }> = [];
 
   for (const folder of safeDirectories(groupsDir) ?? []) {
@@ -968,7 +965,7 @@ function collectClones(
       skip('bound-worktrees');
       continue;
     }
-    const decision = disposability.proveCheckoutDisposable({ path: candidate.dir, shape: 'clone' });
+    const decision = await disposability.proveCheckoutDisposable({ path: candidate.dir, shape: 'clone' }, proofs);
     if (!decision.ok) {
       skip(decision.reason);
       continue;
@@ -1430,21 +1427,10 @@ async function finalizeCloneCollection(
     return restore('aborted-late-activity');
   }
   // Re-prove the moved copy, not the original path, against the same tag record: this catches writes in the gap.
-  const offThread =
-    kind === 'topic-checkout' && proofs
-      ? await proofs.prove({
-          path: quarantinePath,
-          inheritedTags: inheritedTagsRecord ? readCheckoutInheritedTags(inheritedTagsRecord, quarantinePath) : null,
-        })
-      : null;
-  const decision =
-    offThread ??
-    disposability.proveCheckoutDisposable({
-      path: quarantinePath,
-      shape: 'clone',
-      inheritedTagsRecord,
-      liveTopic: kind === 'topic-checkout',
-    });
+  const decision = await disposability.proveCheckoutDisposable(
+    { path: quarantinePath, shape: 'clone', inheritedTagsRecord, liveTopic: kind === 'topic-checkout' },
+    proofs,
+  );
   if (!decision.ok) return restore(`aborted-${decision.reason}`);
 
   try {
@@ -1730,8 +1716,9 @@ export async function runStorageGcOnce(dataDir: string = DATA_DIR, groupsDir: st
   const owners = new Map(
     [...participantsByTopic(dataDir, rows)].map(([key, value]) => [key, value.participants] as const),
   );
-  const skippedTopics = collectOrphanTopics(report, dataDir, owners);
-  collectClones(report, dataDir, groupsDir, boundGitDirs(dataDir));
+  const proofs = openCheckoutProofs();
+  const skippedTopics = await collectOrphanTopics(report, dataDir, owners, proofs);
+  await collectClones(report, dataDir, groupsDir, boundGitDirs(dataDir), proofs);
 
   if (mode === 'apply') {
     const demote = (candidate: GcCandidate, reason: string): void => {

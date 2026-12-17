@@ -3,7 +3,7 @@ import os from 'os';
 import path from 'path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
-import { isRegenerableNodeModules, type WorkspaceImporterCheck } from './checkout-proof.js';
+import { isWorktreeLocked, isRegenerableNodeModules, type WorkspaceImporterCheck } from './checkout-proof.js';
 
 const WORKSPACE: WorkspaceImporterCheck = { lockfileMaxBytes: 1024 * 1024 };
 
@@ -147,5 +147,37 @@ describe('isRegenerableNodeModules', () => {
     expect([rewritten.ino, rewritten.size, rewritten.mtimeMs]).toEqual([parsed.ino, parsed.size, parsed.mtimeMs]);
 
     expect(regenerable('packages/web')).toBe(false);
+  });
+});
+
+describe('isWorktreeLocked', () => {
+  it('reads the lock marker without Git, and calls an entry with no .git unlocked', () => {
+    const base = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'worktree-locked-')));
+    try {
+      const plain = path.join(base, 'checkout-tags');
+      fs.mkdirSync(plain);
+      const clone = path.join(base, 'clone');
+      fs.mkdirSync(path.join(clone, '.git'), { recursive: true });
+      const admin = path.join(base, 'canonical', '.git', 'worktrees', 'app');
+      fs.mkdirSync(admin, { recursive: true });
+      const linked = path.join(base, 'linked');
+      fs.mkdirSync(linked);
+      fs.writeFileSync(path.join(linked, '.git'), `gitdir: ${admin}\n`);
+      const garbled = path.join(base, 'garbled');
+      fs.mkdirSync(garbled);
+      fs.writeFileSync(path.join(garbled, '.git'), 'not a gitfile\n');
+
+      expect([plain, clone, linked].map(isWorktreeLocked)).toEqual([false, false, false]);
+      expect(isWorktreeLocked(garbled)).toBe(true);
+      const unreadable = path.join(base, 'unreadable');
+      fs.mkdirSync(unreadable);
+      fs.writeFileSync(path.join(unreadable, '.git'), `gitdir: ${admin}\n`, { mode: 0o000 });
+      expect(isWorktreeLocked(unreadable)).toBe(true);
+      fs.writeFileSync(path.join(admin, 'locked'), '');
+      fs.writeFileSync(path.join(clone, '.git', 'locked'), '');
+      expect([linked, clone].map(isWorktreeLocked)).toEqual([true, true]);
+    } finally {
+      fs.rmSync(base, { recursive: true, force: true });
+    }
   });
 });
