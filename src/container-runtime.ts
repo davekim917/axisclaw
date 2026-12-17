@@ -24,6 +24,30 @@ export function readonlyMountArgs(hostPath: string, containerPath: string): stri
   return ['-v', `${hostPath}:${containerPath}:ro`];
 }
 
+/** A `--mount` field, quoted as the runtime's CLI reads the option: as one CSV record. */
+function csvField(field: string): string {
+  return /[",\r\n]/.test(field) ? `"${field.replace(/"/g, '""')}"` : field;
+}
+
+/**
+ * The `docker run` arguments for one bind. A bind whose source must exist uses `--mount`, which fails on a missing
+ * source where `-v` would create an empty one.
+ */
+export function mountArgs(mount: {
+  hostPath: string;
+  containerPath: string;
+  readonly: boolean;
+  mustExist?: true;
+}): string[] {
+  if (mount.mustExist) {
+    const fields = ['type=bind', `source=${mount.hostPath}`, `target=${mount.containerPath}`];
+    if (mount.readonly) fields.push('readonly');
+    return ['--mount', fields.map(csvField).join(',')];
+  }
+  if (mount.readonly) return readonlyMountArgs(mount.hostPath, mount.containerPath);
+  return ['-v', `${mount.hostPath}:${mount.containerPath}`];
+}
+
 /** Plain container names only: the blocking stop interpolates the name into a shell command. */
 function assertContainerName(name: string): void {
   if (!/^[a-zA-Z0-9][a-zA-Z0-9_.-]*$/.test(name)) {

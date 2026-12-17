@@ -1,25 +1,18 @@
 /**
- * Deploy gate for the guard bundle every container spawned after the restart loads: runs the plugin updater's host
- * check once and exits 1 with its reason unless the bundle loads and judges commands.
+ * Deploy gate for the guards every container spawned after the restart loads: publishes the bootstrap guard snapshot
+ * for the checkout and the current agent image if needed, and exits 1 with the reason unless one passed validation.
  *
  * Usage: tsx scripts/check-guard-bundle.ts
  */
-import os from 'os';
-import path from 'path';
+import { bootstrapSnapshotGate } from '../src/bootstrap-snapshot.js';
 
-import { probeContainerGuardCore } from '../src/plugin-updater.js';
-
-probeContainerGuardCore(path.join(os.homedir(), 'plugins')).then(
-  ([row]) => {
-    if (!row || row.error) {
-      process.stderr.write(`guard bundle: ${row?.error ?? 'the check returned no result'}\n`);
-      process.exit(1);
-    }
-    process.stdout.write('guard bundle: loads, blocks rm -rf / and allows git status\n');
-    process.exit(0);
+bootstrapSnapshotGate().then(
+  ({ ok, message }) => {
+    (ok ? process.stdout : process.stderr).write(`guard snapshot: ${message}\n`);
+    process.exit(ok ? 0 : 1);
   },
   (err: unknown) => {
-    process.stderr.write(`guard bundle: the check failed: ${err instanceof Error ? err.message : String(err)}\n`);
+    process.stderr.write(`guard snapshot: the check failed: ${err instanceof Error ? err.message : String(err)}\n`);
     process.exit(1);
   },
 );

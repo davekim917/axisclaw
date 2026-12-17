@@ -75,7 +75,13 @@ import {
   requestCodexPluginSnapshotRefresh,
   type SnapshotBuildReport,
 } from './codex-plugin-snapshots.js';
+import {
+  _setBootstrapSnapshotDepsForTesting,
+  currentBootstrapSnapshotDir,
+  refreshBootstrapSnapshot,
+} from './bootstrap-snapshot.js';
 import { buildContainerArgs, buildMounts, providerSpawnDefaultEnvArgs } from './container-runner.js';
+import { createBootstrapCheckout } from './test-fixtures/bootstrap-checkout.js';
 import { assertMountSourcesPinned } from './mount-source-gate.js';
 import { HTML_ARTIFACT_FOUNDATION_PATH } from './html-artifact.js';
 import { workgroupSharedDir } from './modules/workgroup/shared-dirs.js';
@@ -107,6 +113,7 @@ import {
   type ProviderContainerContribution,
 } from './providers/provider-container-registry.js';
 
+import { CONTAINER_IMAGE } from './config.js';
 import type { ContainerConfig } from './container-config.js';
 import type { AgentGroup, Session } from './types.js';
 
@@ -228,11 +235,31 @@ beforeEach(async () => {
 });
 
 afterEach(async () => {
+  _setBootstrapSnapshotDepsForTesting({});
+  vi.unstubAllEnvs();
   await closeDb();
   if (savedHome === undefined) delete process.env.HOME;
   else process.env.HOME = savedHome;
   fs.rmSync(TEST_ROOT, { recursive: true, force: true });
 });
+
+/** A bootstrap checkout in the test home, published through the real store with a validation that passes. */
+async function publishBootstrapSnapshot(): Promise<string> {
+  vi.stubEnv('GIT_CONFIG_NOSYSTEM', '1');
+  vi.stubEnv('GIT_CONFIG_GLOBAL', '/dev/null');
+  const checkout = path.join(os.homedir(), 'plugins', 'bootstrap');
+  createBootstrapCheckout(checkout);
+  _setBootstrapSnapshotDepsForTesting({
+    checkout: () => checkout,
+    validate: async () => ({ ok: true }),
+    baseImageId: async () => 'sha256:test-image',
+  });
+  const outcome = await refreshBootstrapSnapshot('test');
+  const dir = currentBootstrapSnapshotDir();
+  if (outcome.state !== 'published' || !dir)
+    throw new Error(`bootstrap snapshot not published: ${JSON.stringify(outcome)}`);
+  return dir;
+}
 
 describe('agy mounts through the spawn pipeline', () => {
   it('keeps ~/.gemini/config writable and every rendered item read-only after the read-only path protection', async () => {
@@ -330,7 +357,13 @@ describe('host-enrolled wiki maintenance mounts', () => {
       '/home/node/.claude',
     ]);
     expect(mounts.filter((m) => !m.readonly).every((m) => !m.hostPath.startsWith(GROUPS_DIR))).toBe(true);
-    expect(mounts.some((m) => /worktrees|workgroup|gh-token|plugins|\.aws|\.wix/.test(m.containerPath))).toBe(false);
+    const emptyPluginsRoot = (m: { hostPath: string; containerPath: string }) =>
+      m.containerPath === '/workspace/plugins' && fs.readdirSync(m.hostPath).length === 0;
+    expect(
+      mounts.some(
+        (m) => !emptyPluginsRoot(m) && /worktrees|workgroup|gh-token|plugins|\.aws|\.wix/.test(m.containerPath),
+      ),
+    ).toBe(false);
     await expect(
       buildMounts(ag, sess, { ...cfg, githubTokenEnv: 'FAKE_TOKEN' }, 'claude', {}, 'example'),
     ).rejects.toThrow('extra runtime');
@@ -407,6 +440,34 @@ describe('host-enrolled wiki maintenance mounts', () => {
     );
 
     expect(mounts.filter((m) => m.containerPath === '/home/node/.codex')).toEqual([]);
+  });
+
+  it('mounts an empty read-only plugins root for a wiki actor, rendered so a missing source fails the spawn', async () => {
+    const ag = await enrolledWikiWriter();
+    const sess = session('wiki-bootstrap-bind', ag.id);
+    writeSessionContext(ag.id, sess.id, null);
+    const cfg = { ...containerConfig(), wikiMaintenance: true };
+    const mounts = await buildMounts(ag, sess, cfg, 'claude', {}, 'example');
+    const root = mounts.filter((m) => m.containerPath.startsWith('/workspace/plugins'));
+    expect(root).toEqual([
+      expect.objectContaining({ containerPath: '/workspace/plugins', readonly: true, mustExist: true }),
+    ]);
+    expect(fs.readdirSync(root[0].hostPath)).toEqual([]);
+    vi.stubEnv('CLAUDE_CODE_OAUTH_TOKEN', 'invented-oauth-token');
+    const args = await buildContainerArgs(
+      mounts,
+      'wiki-root-args',
+      sess.id,
+      ag,
+      cfg,
+      'claude',
+      {},
+      undefined,
+      undefined,
+      undefined,
+      'example',
+    );
+    expect(args).toContain(`type=bind,source=${root[0].hostPath},target=/workspace/plugins,readonly`);
   });
 });
 
@@ -1850,7 +1911,6 @@ describe('buildMounts agent surfaces', async () => {
         },
         imageCodexVersion: async () => VERSION,
         builderId: async () => 'runner-build-1',
-        runningMounts: async () => [],
         reapBuilders: async () => undefined,
       });
     }
@@ -2193,7 +2253,7 @@ describe('buildMounts agent surfaces', async () => {
     withWorkgroup(ag);
     await ensureContainerConfig(ag.id);
     initGroupFilesystem({ ...ag, workgroup_id: ag.folder }, { provider: 'opencode2' });
-    fs.mkdirSync(path.join(os.homedir(), 'plugins', 'bootstrap'), { recursive: true });
+    await publishBootstrapSnapshot();
     const sess = session('s-probe', ag.id);
     const contribution = await providerContribution('opencode2', ag, sess);
     const mounts = await buildMounts(ag, sess, containerConfig(), 'opencode2', contribution, ag.folder);
@@ -2582,10 +2642,10 @@ describe('buildMounts agent surfaces', async () => {
     // still validated and still drives the always-on composer; it contributes
     // no mount, and it must not disturb the repo's own.
     const homedir = path.join(TEST_ROOT, 'home');
-    const bootstrap = path.join(homedir, 'plugins', 'bootstrap');
-    fs.mkdirSync(path.join(bootstrap, 'plugins', 'orchestrate'), { recursive: true });
-    fs.mkdirSync(path.join(bootstrap, 'plugins', 'wwbd'), { recursive: true });
-    fs.mkdirSync(path.join(bootstrap, 'rootlevel'), { recursive: true });
+    const toolkit = path.join(homedir, 'plugins', 'toolkit');
+    fs.mkdirSync(path.join(toolkit, 'plugins', 'orchestrate'), { recursive: true });
+    fs.mkdirSync(path.join(toolkit, 'plugins', 'wwbd'), { recursive: true });
+    fs.mkdirSync(path.join(toolkit, 'rootlevel'), { recursive: true });
     fs.mkdirSync(path.join(homedir, 'plugins', 'codex'), { recursive: true });
     const homedirSpy = vi.spyOn(os, 'homedir').mockReturnValue(homedir);
 
@@ -2606,7 +2666,7 @@ describe('buildMounts agent surfaces', async () => {
           // All real paths: an entry matching nothing now refuses the spawn
           // outright (covered separately below), so this fixture exercises the
           // mount behaviour rather than the admission rule.
-          excludePlugins: ['codex', 'bootstrap/plugins', 'bootstrap/plugins/orchestrate', 'bootstrap/rootlevel'],
+          excludePlugins: ['codex', 'toolkit/plugins', 'toolkit/plugins/orchestrate', 'toolkit/rootlevel'],
         },
         'claude',
         {},
@@ -2617,10 +2677,10 @@ describe('buildMounts agent surfaces', async () => {
 
       // The repo mounts once, from its real host path, and nothing else under
       // /workspace/plugins is emitted for it.
-      expect(pluginMounts).toEqual(['/workspace/plugins/bootstrap']);
-      expect(mounts.find((m) => m.containerPath === '/workspace/plugins/bootstrap')).toEqual({
-        hostPath: bootstrap,
-        containerPath: '/workspace/plugins/bootstrap',
+      expect(pluginMounts).toEqual(['/workspace/plugins/toolkit']);
+      expect(mounts.find((m) => m.containerPath === '/workspace/plugins/toolkit')).toEqual({
+        hostPath: toolkit,
+        containerPath: '/workspace/plugins/toolkit',
         readonly: true,
       });
       // The top-level entry is still honoured — that is the half that works.
@@ -2643,7 +2703,7 @@ describe('buildMounts agent surfaces', async () => {
     // exactly what a warning nobody reads preserves.
     const homedir = path.join(TEST_ROOT, 'home');
     fs.mkdirSync(path.join(homedir, 'plugins', 'codex'), { recursive: true });
-    fs.mkdirSync(path.join(homedir, 'plugins', 'bootstrap', 'plugins', 'wwbd'), { recursive: true });
+    fs.mkdirSync(path.join(homedir, 'plugins', 'toolkit', 'plugins', 'wwbd'), { recursive: true });
     const homedirSpy = vi.spyOn(os, 'homedir').mockReturnValue(homedir);
 
     try {
@@ -2669,17 +2729,17 @@ describe('buildMounts agent surfaces', async () => {
         ['c'.repeat(256)],
         ['Codex'],
         ['never-installed'],
-        ['bootstrap/plugins/absent'],
-        ['bootstrap/absent/wwbd'],
+        ['toolkit/plugins/absent'],
+        ['toolkit/absent/wwbd'],
       ]) {
         await expect(build(bad), `expected ${JSON.stringify(bad[0])} to refuse`).rejects.toThrow(/do not exist under/);
       }
 
       // What DOES exist still works, at both depths.
-      const mounts = await build(['codex', 'bootstrap/plugins/wwbd']);
+      const mounts = await build(['codex', 'toolkit/plugins/wwbd']);
       const paths = mounts.map((m) => m.containerPath);
       expect(paths).not.toContain('/workspace/plugins/codex');
-      expect(paths).toContain('/workspace/plugins/bootstrap');
+      expect(paths).toContain('/workspace/plugins/toolkit');
 
       // A REDUNDANT DESCENDANT is one entry, not two: `splitExcludedPlugins`
       // drops a sub-path its ancestor already covers, and this walk reads that
@@ -2687,26 +2747,28 @@ describe('buildMounts agent surfaces', async () => {
       // absent descendant under an EXCLUDED repo does not refuse the spawn: the
       // ancestor withholds the whole subtree, so that line withholds nothing
       // whether or not it exists, and there is no fail-open for a typo to make.
-      const redundant = await build(['bootstrap', 'bootstrap/plugins/absent']);
-      expect(redundant.map((m) => m.containerPath)).not.toContain('/workspace/plugins/bootstrap');
+      const redundant = await build(['toolkit', 'toolkit/plugins/absent']);
+      expect(redundant.map((m) => m.containerPath)).not.toContain('/workspace/plugins/toolkit');
 
       // And the same absent descendant WITHOUT the covering ancestor still
       // refuses, so this is a normalization change and not a relaxation.
-      await expect(build(['bootstrap/plugins/absent'])).rejects.toThrow(/do not exist under/);
+      await expect(build(['toolkit/plugins/absent'])).rejects.toThrow(/do not exist under/);
 
       // The other covering shape: the ancestor is itself a SUB-PATH.
       // `splitExcludedPlugins` resolves that through its prefix loop, not
       // through `topLevel`, so a regression that only honoured top-level
       // coverage would pass the pair above and fail here.
-      const subAncestor = await build(['bootstrap/plugins', 'bootstrap/plugins/absent']);
-      expect(subAncestor.map((m) => m.containerPath)).toContain('/workspace/plugins/bootstrap');
+      const subAncestor = await build(['toolkit/plugins', 'toolkit/plugins/absent']);
+      expect(subAncestor.map((m) => m.containerPath)).toContain('/workspace/plugins/toolkit');
       // ...and when the sub-path ancestor itself is absent, nothing covers
       // either entry and the spawn still refuses.
-      await expect(build(['bootstrap/absent', 'bootstrap/absent/deeper'])).rejects.toThrow(/do not exist under/);
+      await expect(build(['toolkit/absent', 'toolkit/absent/deeper'])).rejects.toThrow(/do not exist under/);
 
       fs.rmSync(path.join(homedir, 'plugins'), { recursive: true });
       const bare = await build(['never-installed']);
-      expect(bare.filter((m) => m.containerPath.startsWith('/workspace/plugins'))).toEqual([]);
+      expect(bare.filter((m) => m.containerPath.startsWith('/workspace/plugins'))).toEqual([
+        expect.objectContaining({ containerPath: '/workspace/plugins', readonly: true, mustExist: true }),
+      ]);
     } finally {
       homedirSpy.mockRestore();
     }
@@ -3738,6 +3800,130 @@ describe('one archive projection per agent group', () => {
 
     expect(digest()).toBe(untouched);
     expect(fs.lstatSync(sessionCopy).isFile()).toBe(true);
+  });
+});
+
+describe('bootstrap mounts from its guard snapshot', () => {
+  async function spawnFor(folder: string, excludePlugins: string[] = []) {
+    const ag = group(`ag-${folder}`, folder);
+    await createAgentGroup(ag);
+    withWorkgroup(ag);
+    await ensureContainerConfig(ag.id);
+    initGroupFilesystem(ag, {});
+    return buildMounts(ag, session(`s-${folder}`, ag.id), { ...containerConfig(), excludePlugins }, 'claude', {});
+  }
+  const bootstrapMounts = (mounts: Array<{ hostPath: string; containerPath: string; readonly?: boolean }>) =>
+    mounts.filter((m) => /bootstrap/.test(m.containerPath) || /plugins\/bootstrap/.test(m.hostPath));
+
+  it('mounts the published snapshot at /workspace/plugins/bootstrap and the live checkout only at /opt/nanoclaw/bootstrap-live', async () => {
+    const snapshot = await publishBootstrapSnapshot();
+    expect(bootstrapMounts(await spawnFor('snapshot-mount'))).toEqual([
+      {
+        hostPath: snapshot,
+        containerPath: '/workspace/plugins/bootstrap',
+        readonly: true,
+        mustExist: true,
+        validatedImage: 'sha256:test-image',
+      },
+      {
+        hostPath: path.join(os.homedir(), 'plugins', 'bootstrap'),
+        containerPath: '/opt/nanoclaw/bootstrap-live',
+        readonly: true,
+        mustExist: true,
+      },
+    ]);
+  });
+
+  it('refuses a group that withholds bootstrap, naming the setting, before mounting either path', async () => {
+    await publishBootstrapSnapshot();
+    await expect(spawnFor('withheld-bootstrap', ['bootstrap'])).rejects.toThrow(
+      'withholds bootstrap through excludePlugins in groups/withheld-bootstrap/container.json',
+    );
+  });
+
+  const pluginsRoot = (mounts: Array<{ hostPath: string; containerPath: string }>) => {
+    const roots = mounts.filter((m) => m.containerPath === '/workspace/plugins');
+    expect(roots).toEqual([expect.objectContaining({ readonly: true, mustExist: true })]);
+    expect(roots[0].hostPath.startsWith(path.join(DATA_DIR, 'v2-sessions'))).toBe(false);
+    return fs.readdirSync(roots[0].hostPath).sort();
+  };
+
+  it('mounts a read-only plugins root holding exactly the plugins mounted beneath it', async () => {
+    await publishBootstrapSnapshot();
+    const mounts = await spawnFor('plugins-root');
+    const beneath = mounts.flatMap((m) => /^\/workspace\/plugins\/([^/]+)$/.exec(m.containerPath)?.slice(1) ?? []);
+    expect(beneath).toContain('bootstrap');
+    expect(pluginsRoot(mounts)).toEqual([...new Set(beneath)].sort());
+  });
+
+  it('mounts no bootstrap and no place for one when bootstrap is not installed', async () => {
+    const mounts = await spawnFor('no-bootstrap');
+    expect(mounts.some((m) => m.containerPath.startsWith('/workspace/plugins/bootstrap'))).toBe(false);
+    expect(pluginsRoot(mounts)).not.toContain('bootstrap');
+  });
+
+  it("replaces a link left at the session directory's plugins entry with a real directory before mounting over it", async () => {
+    await publishBootstrapSnapshot();
+    const ag = group('ag-planted-plugins', 'planted-plugins');
+    await createAgentGroup(ag);
+    withWorkgroup(ag);
+    await ensureContainerConfig(ag.id);
+    initGroupFilesystem(ag, {});
+    const sess = session('s-planted-plugins', ag.id);
+    const planted = path.join(DATA_DIR, 'v2-sessions', ag.id, sess.id, 'plugins');
+    const elsewhere = path.join(TEST_ROOT, 'planted-elsewhere');
+    fs.mkdirSync(elsewhere, { recursive: true });
+    fs.mkdirSync(path.dirname(planted), { recursive: true });
+    fs.symlinkSync(elsewhere, planted);
+
+    await buildMounts(ag, sess, containerConfig(), 'claude', {});
+    expect(fs.lstatSync(planted).isDirectory()).toBe(true);
+    expect(fs.existsSync(elsewhere)).toBe(true);
+  });
+
+  it('renders the snapshot bind so a missing source fails the spawn, and runs the image the snapshot was validated on', async () => {
+    await publishBootstrapSnapshot();
+    const ag = group('ag-snapshot-args', 'snapshot-args');
+    await createAgentGroup(ag);
+    withWorkgroup(ag);
+    await ensureContainerConfig(ag.id);
+    initGroupFilesystem(ag, {});
+    const sess = session('s-snapshot-args', ag.id);
+    const mounts = await buildMounts(ag, sess, containerConfig(), 'claude', {});
+    const snapshot = mounts.find((m) => m.containerPath === '/workspace/plugins/bootstrap')!;
+    const args = await buildContainerArgs(mounts, 'snapshot-args', sess.id, ag, containerConfig(), 'claude', {});
+    expect(args).toContain(`type=bind,source=${snapshot.hostPath},target=/workspace/plugins/bootstrap,readonly`);
+    expect(args.join(' ')).not.toContain(`${snapshot.hostPath}:/workspace/plugins/bootstrap`);
+    expect(args[args.indexOf('-c') - 1]).toBe('sha256:test-image');
+  });
+
+  it('runs the validated image ID when the base image is named by tag and retagged after admission', async () => {
+    await publishBootstrapSnapshot();
+    const ag = group('ag-snapshot-retag', 'snapshot-retag');
+    await createAgentGroup(ag);
+    withWorkgroup(ag);
+    await ensureContainerConfig(ag.id);
+    initGroupFilesystem(ag, {});
+    const sess = session('s-snapshot-retag', ag.id);
+    const cfg = { ...containerConfig(), imageTag: CONTAINER_IMAGE };
+    const mounts = await buildMounts(ag, sess, cfg, 'claude', {});
+    _setBootstrapSnapshotDepsForTesting({ baseImageId: async () => 'sha256:retagged-image' });
+    const args = await buildContainerArgs(mounts, 'snapshot-retag', sess.id, ag, cfg, 'claude', {});
+    expect(args[args.indexOf('-c') - 1]).toBe('sha256:test-image');
+  });
+
+  it('refuses a spawn before the first snapshot is published, and never binds the live checkout instead', async () => {
+    vi.stubEnv('GIT_CONFIG_NOSYSTEM', '1');
+    vi.stubEnv('GIT_CONFIG_GLOBAL', '/dev/null');
+    const checkout = path.join(os.homedir(), 'plugins', 'bootstrap');
+    createBootstrapCheckout(checkout);
+    _setBootstrapSnapshotDepsForTesting({
+      checkout: () => checkout,
+      validate: async () => ({ ok: false, unavailable: false, reason: 'error: fixture validation failure' }),
+      baseImageId: async () => 'sha256:test-image',
+    });
+    await expect(spawnFor('no-snapshot')).rejects.toThrow(/No validated bootstrap guard snapshot is published yet/);
+    await refreshBootstrapSnapshot('settle');
   });
 });
 

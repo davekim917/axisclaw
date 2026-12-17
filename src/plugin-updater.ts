@@ -11,6 +11,7 @@ import { fileURLToPath } from 'url';
 import { promisify } from 'util';
 
 import { isWorkgroupCodexLogin } from './codex-accounts.js';
+import { currentBootstrapSnapshotDir, refreshBootstrapSnapshot } from './bootstrap-snapshot.js';
 import { requestCodexPluginSnapshotRefresh } from './codex-plugin-snapshots.js';
 import {
   type PluginCacheStagingSweep,
@@ -39,21 +40,6 @@ const HOOK_SET = fileURLToPath(
 const HOOK_TRUST = 'Codex hook trust';
 const CLAUDE_PLUGIN_TIMEOUT_MS = 60_000;
 const NPM_CI_TIMEOUT_MS = 5 * 60_000;
-const GUARD_PROBE_TIMEOUT_MS = 30_000;
-const CONTAINER_PLUGINS_ROOT = '/workspace/plugins/';
-/** The module container/agent-runner/src/guard-core-paths.ts loads; plugin-updater.test.ts pins the two together. */
-export const CONTAINER_GUARD_CORE = `${CONTAINER_PLUGINS_ROOT}bootstrap/plugins/workflow-agents/hooks/guards/guard-core.mjs`;
-/** Every export the runner's guards reject a core without, then one verdict each way. */
-const GUARD_PROBE = `const core = await import(process.env.GUARD_CORE);
-const missing = ['evaluateBashCommand', 'consumeGateApproval', 'runNanoclawGate', 'checkEditProtection', 'evaluateEmailSend']
-  .filter((name) => typeof core[name] !== 'function');
-if (typeof core.IS_NANOCLAW !== 'boolean') missing.push('IS_NANOCLAW');
-if (!(core.EDIT_TOOLS instanceof Set)) missing.push('EDIT_TOOLS');
-if (missing.length) throw new Error('missing exports the container guards require: ' + missing.join(', '));
-for (const [command, action] of [['rm -rf /', 'block'], ['git status', 'allow']]) {
-  const verdict = core.evaluateBashCommand(command, { cwd: process.cwd() });
-  if (verdict?.action !== action) throw new Error(command + ' got ' + JSON.stringify(verdict) + ', not ' + action);
-}`;
 const DEFAULT_NOTIFY_TIMEOUT_MS = 60_000;
 const NPM_LOCKFILE = 'package-lock.json';
 const NPM_SHRINKWRAP = 'npm-shrinkwrap.json';
@@ -641,35 +627,33 @@ function reportPluginCacheStaging(sweep: PluginCacheStagingSweep): void {
 }
 
 /**
- * Every Codex container denies every command when its guard core does not load, and only the container's stderr,
- * which vanishes with it, says why. Loads the bundle the containers mount from the host checkout, with the host's
- * bun and no package install, so a missing or broken bundle reaches the operator through this updater's
- * failing/recovered notice. A check that could not run says so rather than blaming the bundle.
+ * Every container loads bootstrap's guards from the published snapshot, so the updater publishes one for what it
+ * pulled and reports, through its failing/recovered notice, a snapshot that failed validation (containers keep the
+ * previous one) or a checkout that is gone.
  */
-export async function probeContainerGuardCore(pluginsRoot: string): Promise<UpdateResult[]> {
-  const plugin = 'guard bundle (host checkout check)';
-  const checkout = path.join(pluginsRoot, 'bootstrap');
-  if (!fs.existsSync(pluginsRoot) || !fs.existsSync(checkout)) {
-    return [{ plugin, changed: false, error: `check could not run: no bootstrap checkout at ${checkout}` }];
+export async function checkBootstrapGuardSnapshot(pluginsRoot: string): Promise<UpdateResult[]> {
+  const plugin = 'bootstrap guard snapshot';
+  const outcome = fs.existsSync(pluginsRoot)
+    ? await refreshBootstrapSnapshot('plugin-update')
+    : ({ state: 'no-checkout' } as const);
+  if (outcome.state === 'failed') {
+    return [
+      { plugin, changed: false, error: `not published, containers keep the previous snapshot: ${outcome.reason}` },
+    ];
   }
-  const core = path.join(pluginsRoot, CONTAINER_GUARD_CORE.slice(CONTAINER_PLUGINS_ROOT.length));
-  try {
-    await execFileAsync('bun', ['--no-install', '--no-env-file', '--config=/dev/null', '-e', GUARD_PROBE], {
-      cwd: os.tmpdir(),
-      env: { PATH: process.env.PATH, GUARD_CORE: core },
-      timeout: GUARD_PROBE_TIMEOUT_MS,
-      killSignal: 'SIGKILL',
-    });
-    return [{ plugin, changed: false }];
-  } catch (err) {
-    if ((err as NodeJS.ErrnoException)?.code === 'ENOENT') {
-      log.warn('Guard bundle check could not run: no bun on the host PATH', { core });
-      return [{ plugin, changed: false, error: 'check could not run: bun is not on the host PATH' }];
-    }
-    const output = (err as { stderr?: string })?.stderr || (err instanceof Error ? err.message : String(err));
-    log.warn('Container guard core does not load', { core, err: output });
-    return [{ plugin, changed: false, error: `bundle failed: ${core}: ${failureReason(output)}` }];
+  if (outcome.state === 'no-checkout') {
+    const kept = currentBootstrapSnapshotDir();
+    return [
+      {
+        plugin,
+        changed: false,
+        error: kept
+          ? `the bootstrap checkout is missing; containers keep ${path.basename(kept)}`
+          : 'check could not run: no bootstrap checkout',
+      },
+    ];
   }
+  return [{ plugin, changed: outcome.state === 'published' }];
 }
 
 function failureReason(error: string): string {
@@ -785,7 +769,7 @@ export function stopPluginUpdater(): void {
 onHostStart(function pluginUpdaterHostStart() {
   // UNGUARDED — a synchronous startup failure must abort boot (§4.2).
   startPluginUpdater({
-    probeGuardCore: probeContainerGuardCore,
+    probeGuardCore: checkBootstrapGuardSnapshot,
     notify: async (platformId, text) => {
       const parts = platformId.split(':');
       if (parts.length < 2) throw new Error(`malformed PLUGIN_UPDATE_NOTIFY_JID: ${platformId}`);

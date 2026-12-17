@@ -14,6 +14,7 @@ import { MEMORY_SESSION_HOOK } from '../memory/session-hook.js';
 import { closeSessionDb, initTestSessionDb } from '../modules/mailbox/testing.js';
 import { allowNetwork, allowSubprocess, allowWritesTo } from '../test-hermeticity.js';
 import { ClaudeProvider, IMAGE_CLAUDE_CODE_EXECUTABLE, _setClaudeCodeExecutableForTesting } from './claude.js';
+import { messagesSideReply, messagesStreamBody, type StubReply } from './messages-api-stub.js';
 import { claudeCyclePlan } from '../cli/claude-cycle.js';
 import { getCredentialRefusals } from '../modules/mailbox/session-state.js';
 import type { ProviderEvent } from './types.js';
@@ -41,46 +42,10 @@ type MessagesRequest = {
   messages?: Array<{ role: string; content: unknown }>;
 };
 
-type Reply = { text: string } | { toolUse: { id: string; name: string; input: Record<string, unknown> } };
-
-function sse(model: string, reply: Reply): string {
-  const ev = (type: string, data: Record<string, unknown>) =>
-    `event: ${type}\ndata: ${JSON.stringify({ type, ...data })}\n\n`;
-  const block =
-    'text' in reply
-      ? { start: { type: 'text', text: '' }, delta: { type: 'text_delta', text: reply.text } }
-      : {
-          start: { type: 'tool_use', id: reply.toolUse.id, name: reply.toolUse.name, input: {} },
-          delta: { type: 'input_json_delta', partial_json: JSON.stringify(reply.toolUse.input) },
-        };
-  return [
-    ev('message_start', {
-      message: {
-        id: `msg_${Math.random().toString(36).slice(2)}`,
-        type: 'message',
-        role: 'assistant',
-        model,
-        content: [],
-        stop_reason: null,
-        stop_sequence: null,
-        usage: { input_tokens: 11, output_tokens: 0 },
-      },
-    }),
-    ev('content_block_start', { index: 0, content_block: block.start }),
-    ev('content_block_delta', { index: 0, delta: block.delta }),
-    ev('content_block_stop', { index: 0 }),
-    ev('message_delta', {
-      delta: { stop_reason: 'text' in reply ? 'end_turn' : 'tool_use', stop_sequence: null },
-      usage: { output_tokens: 7 },
-    }),
-    ev('message_stop', {}),
-  ].join('');
-}
-
 /** The streamed main-loop requests, in order; side requests (titles, classifiers) are answered but not recorded. */
 const turns: MessagesRequest[] = [];
 const REVOKED_TOKEN = 'revoked-live-path-token';
-let script: Reply[] = [];
+let script: StubReply[] = [];
 let server: ReturnType<typeof Bun.serve>;
 let home = '';
 
@@ -107,20 +72,11 @@ beforeAll(() => {
       const body = (await req.json()) as MessagesRequest;
       const model = body.model ?? 'unknown';
       if (!body.stream) {
-        return Response.json({
-          id: 'msg_side',
-          type: 'message',
-          role: 'assistant',
-          model,
-          content: [{ type: 'text', text: 'ok' }],
-          stop_reason: 'end_turn',
-          stop_sequence: null,
-          usage: { input_tokens: 1, output_tokens: 1 },
-        });
+        return Response.json(messagesSideReply(model));
       }
       turns.push(body);
       const reply = script.shift() ?? { text: 'unscripted' };
-      return new Response(sse(model, reply), { headers: { 'content-type': 'text/event-stream' } });
+      return new Response(messagesStreamBody(model, reply), { headers: { 'content-type': 'text/event-stream' } });
     },
   });
   _setClaudeCodeExecutableForTesting(undefined);

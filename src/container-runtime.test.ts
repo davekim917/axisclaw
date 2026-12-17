@@ -42,6 +42,7 @@ function execFileAnswers(answer: { stdout?: string; stderr?: string; err?: Error
 
 import {
   CONTAINER_RUNTIME_BIN,
+  mountArgs,
   readonlyMountArgs,
   stopContainer,
   ensureContainerRuntimeRunning,
@@ -445,5 +446,17 @@ describe('killContainerHard', () => {
   it('an invalid name is refused before any subprocess', async () => {
     await expect(killContainerHard('foo`id`')).rejects.toThrow('Invalid container name');
     expect(mockExecFile).not.toHaveBeenCalled();
+  });
+});
+
+describe('mountArgs', () => {
+  it('quotes a must-exist bind as the CLI reads --mount, one CSV record', () => {
+    expect(mountArgs({ hostPath: '/data/a,"b', containerPath: '/x', readonly: true, mustExist: true })).toEqual([
+      '--mount',
+      'type=bind,"source=/data/a,""b",target=/x,readonly',
+    ]);
+    expect(mountArgs({ hostPath: '/data/line\nbreak', containerPath: '/x', readonly: false, mustExist: true })).toEqual(
+      ['--mount', 'type=bind,"source=/data/line\nbreak",target=/x'],
+    );
   });
 });

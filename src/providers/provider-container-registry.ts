@@ -32,6 +32,10 @@ export interface VolumeMount {
   workgroupReadAccess?: true;
   /** Host-owned read-only mount whose host source must never be exposed read-write through any overlapping mount. */
   hostProtectedReadonly?: true;
+  /** Docker must refuse the spawn if the source is gone, rather than create an empty directory in its place. */
+  mustExist?: true;
+  /** The base image ID this mount's contents were validated on; a base-image spawn runs exactly that image. */
+  validatedImage?: string;
 }
 
 export interface ProviderContainerContext {

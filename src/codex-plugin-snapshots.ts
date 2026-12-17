@@ -21,6 +21,15 @@ import { runningContainerMountsAsync } from './container-mounts.js';
 import { killContainerHard, RUNTIME_QUERY_TIMEOUT_MS, runRuntime } from './container-runtime.js';
 import { log } from './log.js';
 import type { VolumeMount } from './providers/provider-container-registry.js';
+import {
+  isDirectory,
+  isMountedSource,
+  publishSnapshotDir,
+  retiredKeys,
+  SUPERSEDED_GRACE_MS,
+  treeStatSignature,
+  writePointerFile,
+} from './snapshot-store.js';
 
 /** The runner's CODEX_PLUGIN_SNAPSHOT_ROOT; src/provider-surfaces.test.ts holds the two equal. */
 export const CODEX_PLUGIN_SNAPSHOT_CONTAINER_ROOT = '/opt/nanoclaw/codex-plugin-snapshots';
@@ -35,8 +44,7 @@ const CODEX_VERSION_PATTERN = /^[0-9A-Za-z._+-]+$/;
 const POINTER_PATTERN = /^current\.([0-9A-Za-z._+-]+)\.json$/;
 const BUILD_DIR = '.build';
 
-/** Longer than any spawn takes from resolving its mounts to `docker run`, a gap no docker listing can see. */
-export const SUPERSEDED_GRACE_MS = 30 * 60_000;
+export { SUPERSEDED_GRACE_MS };
 /** A failed build is retried after this or once the repo changes; a spawn miss inside it starts nothing. */
 export const FAILED_BUILD_BACKOFF_MS = 30 * 60_000;
 const BUILDER_TIMEOUT_BASE_MS = 2 * 60_000;
@@ -149,27 +157,8 @@ function runnerSourceDigest(dir: string): Promise<string> {
 }
 
 /** Asynchronous: walking every plugin repo takes seconds, which must not hold the host's event loop. */
-export async function codexPluginRepoSignature(repoDir: string): Promise<string> {
-  const hash = createHash('sha256');
-  const walk = async (dir: string, rel: string): Promise<void> => {
-    const entries = (await fsp.readdir(dir, { withFileTypes: true })).sort((a, b) => (a.name < b.name ? -1 : 1));
-    for (const entry of entries) {
-      if (entry.name === '.git') continue;
-      const full = path.join(dir, entry.name);
-      const relPath = rel ? `${rel}/${entry.name}` : entry.name;
-      const stat = await fsp.lstat(full);
-      if (stat.isDirectory()) {
-        // A directory's own size and mtime move whenever an entry comes and goes; its entries already say so.
-        hash.update(`${relPath}\0dir\n`);
-        await walk(full, relPath);
-        continue;
-      }
-      const link = stat.isSymbolicLink() ? await fsp.readlink(full) : '';
-      hash.update(`${relPath}\0${stat.mode}\0${stat.size}\0${stat.mtimeMs}\0${link}\n`);
-    }
-  };
-  await walk(repoDir, '');
-  return hash.digest('hex');
+export function codexPluginRepoSignature(repoDir: string): Promise<string> {
+  return treeStatSignature(repoDir, (name) => name === '.git');
 }
 
 function failureId(repo: string, codexVersion: string): string {
@@ -193,14 +182,6 @@ function readPointerFile(file: string): SnapshotPointer | null {
     };
   } catch {
     return null;
-  }
-}
-
-function isDirectory(p: string): boolean {
-  try {
-    return fs.lstatSync(p).isDirectory();
-  } catch {
-    return false;
   }
 }
 
@@ -407,7 +388,7 @@ async function buildAndPublish(
       try {
         const cache = await plainBuildOutput(buildDir, ['out', repo, 'plugins', 'cache']);
         await removeGitEntries(cache);
-        await publishSnapshot(repo, key, cache);
+        await publishSnapshotDir(path.join(deps.root, repo, key), cache);
         await writePointer(repo, codexVersion, key, false);
         failedBuilds.delete(failureId(repo, codexVersion));
         log.info('Codex plugin snapshot published', { repo, codexVersion, key, reasons, plugins: result.registered });
@@ -452,27 +433,12 @@ async function removeGitEntries(root: string): Promise<void> {
   }
 }
 
-/** A rename on the store's own filesystem; an existing key is never replaced, since a container may mount it. */
-async function publishSnapshot(repo: string, key: string, cache: string): Promise<void> {
-  const target = path.join(deps.root, repo, key);
-  await fsp.mkdir(path.dirname(target), { recursive: true });
-  if (isDirectory(target)) return;
-  await fsp.rename(cache, target);
-}
-
 async function writePointer(repo: string, codexVersion: string, key: string, empty: boolean): Promise<void> {
   const file = pointerPath(repo, codexVersion);
-  const previous = readPointerFile(file);
   const nowIso = new Date(deps.now()).toISOString();
-  const retired: Record<string, string> = {};
-  for (const [oldKey, at] of Object.entries(previous?.retired ?? {})) {
-    if (oldKey !== key && isDirectory(path.join(deps.root, repo, oldKey))) retired[oldKey] = at;
-  }
-  if (previous && !previous.empty && previous.key !== key) retired[previous.key] = nowIso;
+  const retired = retiredKeys(readPointerFile(file), key, (k) => isDirectory(path.join(deps.root, repo, k)), nowIso);
   const pointer: SnapshotPointer = { codexVersion, key, empty, since: nowIso, retired };
-  await fsp.mkdir(path.dirname(file), { recursive: true });
-  await fsp.writeFile(`${file}.tmp`, `${JSON.stringify(pointer, null, 2)}\n`);
-  await fsp.rename(`${file}.tmp`, file);
+  await writePointerFile(file, pointer);
 }
 
 /**
@@ -521,7 +487,7 @@ export async function pruneCodexPluginSnapshots(): Promise<string[]> {
     }
     for (const key of entries.filter((name) => KEY_PATTERN.test(name))) {
       const keyDir = path.join(repoDir, key);
-      if (mounted.some((source) => source === keyDir || source.startsWith(`${keyDir}/`))) continue;
+      if (isMountedSource(mounted, keyDir)) continue;
       let since: number;
       if (current.has(key)) {
         if (goneSince === undefined) continue;

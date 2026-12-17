@@ -8,6 +8,8 @@ import { afterAll, beforeEach } from 'vitest';
 import { stripInheritedGitEnv } from './test-git-env.js';
 
 stripInheritedGitEnv();
+// A suite never reads or publishes the host's own bootstrap checkout; one that needs a checkout names its own.
+process.env.NANOCLAW_BOOTSTRAP_CHECKOUT = path.join(os.tmpdir(), 'nanoclaw-test-no-bootstrap-checkout');
 
 const createdRoots: string[] = [];
 

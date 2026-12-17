@@ -1,10 +1,10 @@
 import { createHash } from 'node:crypto';
 import fs from 'node:fs';
-import os from 'node:os';
 import path from 'node:path';
 import { z } from 'zod';
 
 import { agentRunnerSourcePath } from '../agent-runner-source.js';
+import { isPublishedBootstrapSnapshot } from '../bootstrap-snapshot.js';
 import { TASK_LIST_ENABLED } from '../config.js';
 import {
   CONTAINER_PLUGINS_DIR,
@@ -473,7 +473,9 @@ registerProviderContainerConfig(
           throw new Error('OpenCode 2 requires the workflow guard');
         requireReadonly(spawn.mounts, layout.managed, staged.config);
         requireReadonly(spawn.mounts, '/app/src', agentRunnerSourcePath());
-        requireReadonly(spawn.mounts, layout.bootstrap, path.join(os.homedir(), 'plugins', 'bootstrap'));
+        const bootstrap = spawn.mounts.find((mount) => mount.containerPath === layout.bootstrap)?.hostPath;
+        const published = bootstrap !== undefined && isPublishedBootstrapSnapshot(bootstrap);
+        requireReadonly(spawn.mounts, layout.bootstrap, published ? bootstrap : 'a published bootstrap guard snapshot');
         const packageSource = path.join(ctx.groupDir, 'plugins');
         requireReadonly(spawn.mounts, CONTAINER_PLUGINS_DIR, packageSource);
         const commentRule = !isExcludedPluginPath('bootstrap/plugins/comment-rule', excluded);

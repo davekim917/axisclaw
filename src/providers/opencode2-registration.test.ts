@@ -200,6 +200,8 @@ it('refuses missing, writable, shadowed or redirected mounts and an excluded gua
     );
   }
   expect(() => render(mounts, ['bootstrap/plugins/workflow'])).toThrow('workflow guard');
+  const live = { hostPath: bootstrap, containerPath: '/workspace/plugins/bootstrap', readonly: true };
+  expect(() => render([...mounts.filter((m) => m.containerPath !== live.containerPath), live])).toThrow('read-only');
 });
 
 it("keeps the group's capability declarations on the group's own model when a channel pins another", () => {

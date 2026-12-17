@@ -411,13 +411,6 @@ if ! pnpm run build >> "$LOG" 2>&1; then
   exit 1
 fi
 
-# Every container spawned after the restart loads this bundle from the bootstrap checkout.
-write_status "running" "guard bundle" ""
-if ! node_modules/.bin/tsx scripts/check-guard-bundle.ts >> "$LOG" 2>&1; then
-  write_status "failed" "guard bundle" "the bootstrap guard bundle under ~/plugins does not load or misjudges a command — check deploy.log"
-  exit 1
-fi
-
 resolve_spawn_image() {
   node --input-type=module -e '
       import { execFileSync } from "node:child_process";
@@ -605,6 +598,13 @@ if [ -n "$CONTAINER_CHANGES" ]; then
     write_status "failed" "container build" "Container image build failed"
     exit 1
   fi
+fi
+
+# Every container spawned after the restart mounts the bootstrap guard snapshot, validated on the image just built.
+write_status "running" "guard snapshot" ""
+if ! node_modules/.bin/tsx scripts/check-guard-bundle.ts >> "$LOG" 2>&1; then
+  write_status "failed" "guard snapshot" "no bootstrap guard snapshot passed validation on the agent image — check deploy.log"
+  exit 1
 fi
 
 # A repository action that drains sessions (publish, transfer) replays from

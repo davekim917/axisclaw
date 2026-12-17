@@ -14,6 +14,7 @@ import { promisify } from 'util';
 import { OneCLI } from '@onecli-sh/sdk';
 
 import { agentRunnerSourcePath } from './agent-runner-source.js';
+import { bootstrapInstalled, bootstrapSnapshotMounts } from './bootstrap-snapshot.js';
 import { codexPluginSnapshotMounts } from './codex-plugin-snapshots.js';
 import { assertWikiActorConfig, wikiEnrollment } from './wiki-admission/policy.js';
 import { privateWikiRuntime, wikiProviderContribution, wikiRuntimeEnvironment } from './wiki-admission/runtime.js';
@@ -81,7 +82,7 @@ import {
   hostGatewayArgs,
   killContainerHard,
   listInstallContainersWithScope,
-  readonlyMountArgs,
+  mountArgs,
   runtimeShowsRunning,
   RuntimeCallTimeoutError,
   stopContainer,
@@ -310,6 +311,7 @@ import { retireLegacySessionCreds } from './legacy-session-creds.js';
 import { folderDbEnvNames } from './folder-db-env.js';
 import { neutralReviewerReposEnvArgs } from './neutral-reviewer-repos.js';
 import { effectiveExcludePlugins, WORKGROUP_EXCLUDE_PLUGINS_ENV } from './plugin-exclusions.js';
+import { pluginMountRoot } from './plugin-mount-root.js';
 import type { AgentGroup, Session } from './types.js';
 import { openCodeModelAliases } from './opencode-model-aliases.js';
 
@@ -3993,6 +3995,7 @@ export async function buildMounts(
       ),
       ...contribution.mounts,
     ];
+    mounts.push(pluginMountRoot(mounts, sessDir));
     const pinned = pinMountSources(mounts, [], agentGroup.id);
     assertNoHostCodexLoginMount(pinned);
     if (!pinned.some((m) => m.containerPath === '/home/node/.codex')) return pinned;
@@ -4419,14 +4422,30 @@ export async function buildMounts(
   const providerHasCodexMount = providerCodexHome !== undefined;
   let codexLoginsMounted = false;
   const pluginsHostDir = path.join(os.homedir(), 'plugins');
+  const declared = splitExcludedPlugins(effectiveExcludePlugins(access.excludePlugins, containerConfig.excludePlugins));
+  const pluginScopes = loadPluginScopes(); // client plugins mount only in their workgroups
+  const mountedPlugins: string[] = [];
+  if (bootstrapInstalled()) {
+    const withheldBy = declared.topLevel.has('bootstrap')
+      ? (containerConfig.excludePlugins ?? []).includes('bootstrap')
+        ? `excludePlugins in groups/${agentGroup.folder}/container.json`
+        : `the excludePlugins of workgroup ${wgKey}`
+      : pluginAllowedForWorkgroup('bootstrap', wgKey, pluginScopes)
+        ? null
+        : `data/plugin-scopes.json, which does not scope bootstrap to workgroup ${wgKey}`;
+    if (withheldBy) {
+      throw new Error(
+        `Group ${agentGroup.id} withholds bootstrap through ${withheldBy}, and its guards cannot run without it: ` +
+          'remove that exclusion to spawn this group.',
+      );
+    }
+    mounts.push(...(await bootstrapSnapshotMounts()));
+    mountedPlugins.push('bootstrap');
+  }
   if (fs.existsSync(pluginsHostDir)) {
     // Capability ships in-tree: mounting would duplicate the skill and start a second MCP server.
     const IN_TREE_SHADOWED_PLUGINS = ['design-artifact-loop', 'gitnexus'];
-    const declared = splitExcludedPlugins(
-      effectiveExcludePlugins(access.excludePlugins, containerConfig.excludePlugins),
-    );
     const excluded = new Set([...IN_TREE_SHADOWED_PLUGINS, ...declared.topLevel]);
-    const pluginScopes = loadPluginScopes(); // client plugins mount only in their workgroups
     let entries: string[] = [];
     try {
       entries = fs.readdirSync(pluginsHostDir);
@@ -4434,7 +4453,6 @@ export async function buildMounts(
       log.warn('Failed to read ~/plugins directory', { err });
     }
     warnUnmatchedPluginScopes(pluginScopes, entries);
-    const mountedPlugins: string[] = [];
     // Every declared exclusion must equal an entry on disk (exact `readdirSync` string, sub-paths segment by
     // segment), else REFUSE the spawn: an exclusion that matches nothing silently fails open (e.g. `codex` declared
     // withheld while the plugin and the host Codex OAuth session mount anyway), and no string validator can catch
@@ -4449,6 +4467,7 @@ export async function buildMounts(
       );
     }
     for (const entry of entries) {
+      if (entry === 'bootstrap') continue;
       if (excluded.has(entry) || !pluginAllowedForWorkgroup(entry, wgKey, pluginScopes)) continue;
       const pluginHostPath = path.join(pluginsHostDir, entry);
       try {
@@ -4959,6 +4978,7 @@ export async function buildMounts(
   if (providerContribution.mounts) {
     mounts.push(...providerContribution.mounts);
   }
+  mounts.push(pluginMountRoot(mounts, sessionDir(agentGroup.id, session.id)));
 
   mounts.push(
     ...channelInstructionsMounts(
@@ -5394,7 +5414,7 @@ export async function buildContainerArgs(
     args.push('-e', AGENT_BROWSER_IDLE_ENV);
     for (const mount of mounts) {
       if (fs.realpathSync(mount.hostPath) !== mount.hostPath) throw new Error('Wiki runtime mount changed');
-      args.push('-v', `${mount.hostPath}:${mount.containerPath}${mount.readonly ? ':ro' : ''}`);
+      args.push(...mountArgs(mount));
     }
     args.push('--entrypoint', 'bash', CONTAINER_IMAGE, '-c', 'exec /app/entrypoint.sh');
     return args;
@@ -5972,11 +5992,7 @@ export async function buildContainerArgs(
       }
     }
     if (mount.workgroupReadAccess) assertWorkgroupReadAccessMountStable(mount);
-    if (mount.readonly) {
-      args.push(...readonlyMountArgs(mount.hostPath, mount.containerPath));
-    } else {
-      args.push('-v', `${mount.hostPath}:${mount.containerPath}`);
-    }
+    args.push(...mountArgs(mount));
   }
 
   // Workgroup and fleet entries are merged by `effectiveMcpServers`; declare shared tools there, not here. Below are
@@ -6089,8 +6105,11 @@ export async function buildContainerArgs(
   // setup fire before bun starts.
   args.push('--entrypoint', 'bash');
 
-  const imageTag = containerConfig.imageTag || CONTAINER_IMAGE;
-  args.push(imageTag);
+  // The base image runs by the ID the guard snapshot was validated on, named by tag or not, so a retag after admission
+  // cannot swap it. Any other image is the admin's own choice and runs as named.
+  const validatedImage = mounts.find((m) => m.validatedImage)?.validatedImage;
+  const tag = containerConfig.imageTag;
+  args.push(!tag || tag === CONTAINER_IMAGE ? (validatedImage ?? CONTAINER_IMAGE) : tag);
 
   args.push('-c', 'exec /app/entrypoint.sh');
 

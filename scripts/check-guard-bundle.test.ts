@@ -1,70 +1,94 @@
-import { spawnSync } from 'child_process';
+import { execFileSync, spawnSync } from 'child_process';
 import fs from 'fs';
 import os from 'os';
 import path from 'path';
 import { fileURLToPath } from 'url';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 
-const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
-const BUNDLE = 'plugins/bootstrap/plugins/workflow-agents/hooks/guards/guard-core.mjs';
-const ACCEPTED = [
-  "export const evaluateBashCommand = (c) => ({ action: c === 'rm -rf /' ? 'block' : 'allow' });",
-  'export const consumeGateApproval = () => false;',
-  "export const runNanoclawGate = () => 'denied';",
-  'export const IS_NANOCLAW = false;',
-  'export const checkEditProtection = () => null;',
-  'export const EDIT_TOOLS = new Set();',
-  "export const evaluateEmailSend = () => ({ action: 'allow' });",
-].join('\n');
+import {
+  createBootstrapCheckout,
+  commitAll,
+  guardBundleSource,
+  writeBootstrapFiles,
+} from '../src/test-fixtures/bootstrap-checkout.js';
 
+const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+
+let tmp: string;
 let home: string;
+let bin: string;
 
 beforeEach(() => {
-  home = fs.mkdtempSync(path.join(os.tmpdir(), 'guard-bundle-gate-'));
+  tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'guard-bundle-gate-'));
+  home = path.join(tmp, 'home');
+  fs.mkdirSync(home);
+  bin = path.join(tmp, 'bin');
+  fs.mkdirSync(bin);
+  fs.copyFileSync(path.join(root, 'src/test-fixtures/fake-container-runtime.mjs'), path.join(bin, 'docker'));
+  fs.chmodSync(path.join(bin, 'docker'), 0o755);
+  // The gate validates with the agent-runner source of the project it runs from.
+  fs.symlinkSync(path.join(root, 'container'), path.join(tmp, 'container'));
 });
 
 afterEach(() => {
-  fs.rmSync(home, { recursive: true, force: true });
+  fs.rmSync(tmp, { recursive: true, force: true });
 });
 
-function gate(): { status: number | null; output: string } {
-  const run = spawnSync(path.join(root, 'node_modules/.bin/tsx'), ['scripts/check-guard-bundle.ts'], {
-    cwd: root,
-    env: { HOME: home, PATH: process.env.PATH },
+/** The gate as deploy.sh runs it, from a project root of its own so its snapshot store is the test's. */
+function gate(): { status: number | null; output: string; stdout: string } {
+  const bun = execFileSync('which', ['bun'], { encoding: 'utf-8' }).trim();
+  const run = spawnSync(path.join(root, 'node_modules/.bin/tsx'), [path.join(root, 'scripts/check-guard-bundle.ts')], {
+    cwd: tmp,
+    env: {
+      HOME: home,
+      PATH: `${bin}:${path.dirname(bun)}:${path.dirname(process.execPath)}:/usr/bin:/bin`,
+      FAKE_DOCKER_IMAGE_ID: 'sha256:test-image',
+      FAKE_DOCKER_CLAUDE: path.join(
+        root,
+        `container/agent-runner/node_modules/@anthropic-ai/claude-agent-sdk-linux-${process.arch}/claude`,
+      ),
+      GIT_CONFIG_NOSYSTEM: '1',
+      GIT_CONFIG_GLOBAL: '/dev/null',
+    },
     encoding: 'utf-8',
-    timeout: 60_000,
+    timeout: 120_000,
   });
-  return { status: run.status, output: run.stdout + run.stderr };
+  return { status: run.status, output: run.stdout + run.stderr, stdout: run.stdout };
 }
 
-function bundle(source: string): void {
-  fs.mkdirSync(path.dirname(path.join(home, BUNDLE)), { recursive: true });
-  fs.writeFileSync(path.join(home, BUNDLE), source);
-}
-
-describe('the deploy guard-bundle gate', () => {
+describe('the deploy guard-snapshot gate', () => {
   it('refuses without a bootstrap checkout', () => {
     const { status, output } = gate();
     expect(status).toBe(1);
-    expect(output).toContain('guard bundle: check could not run: no bootstrap checkout');
+    expect(output).toContain('guard snapshot: check could not run: no bootstrap checkout');
   });
 
-  it('refuses a bundle that lets rm -rf / through', () => {
-    bundle(ACCEPTED.replace("c === 'rm -rf /' ? 'block' : 'allow'", "'allow'"));
+  it('refuses a checkout whose bundle lets rm -rf / through', () => {
+    const checkout = path.join(home, 'plugins', 'bootstrap');
+    createBootstrapCheckout(checkout);
+    writeBootstrapFiles(checkout, {
+      'plugins/workflow-agents/hooks/guards/guard-core.mjs': guardBundleSource("() => ({ action: 'allow' })"),
+    });
+    commitAll(checkout, 'allow everything');
     const { status, output } = gate();
     expect(status).toBe(1);
-    expect(output).toMatch(/guard bundle: bundle failed: .*rm -rf \/ got/);
+    expect(output).toMatch(/guard snapshot: snapshot failed validation: .*rm -rf \/ got/);
   });
 
-  it('passes a bundle the runner accepts', () => {
-    bundle(ACCEPTED);
-    expect(gate()).toEqual({ status: 0, output: 'guard bundle: loads, blocks rm -rf / and allows git status\n' });
+  it('passes a checkout whose guards pass in the agent image', () => {
+    const commit = createBootstrapCheckout(path.join(home, 'plugins', 'bootstrap'));
+    const { status, stdout } = gate();
+    expect([status, stdout.trim().split('\n').at(-1)]).toEqual([
+      0,
+      expect.stringMatching(new RegExp(`^guard snapshot: snapshot [0-9a-f]{12} of ${commit.slice(0, 12)} passed in the agent image$`)),
+    ]);
   });
 
-  it('runs after the build and before the restart, and a refusal fails the deploy', () => {
+  it('runs after the agent image is built and before the restart, and a refusal fails the deploy', () => {
     const script = fs.readFileSync(path.join(root, 'scripts', 'deploy.sh'), 'utf-8');
     const at = script.indexOf('if ! node_modules/.bin/tsx scripts/check-guard-bundle.ts');
     expect(at).toBeGreaterThan(script.indexOf('if ! pnpm run build'));
+    expect(at).toBeGreaterThan(script.indexOf('./container/build.sh "$SPAWN_TAG"'));
     expect(at).toBeLessThan(script.indexOf('Build complete, restarting'));
     expect(script.slice(at, script.indexOf('fi', at))).toContain('exit 1');
   });
