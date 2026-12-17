@@ -28,7 +28,7 @@ import { openCheckoutProofs, proveCheckoutInSandbox } from './checkout-proof-wor
 let root: string;
 let data: string;
 let checkout: string;
-const request = () => ({ path: checkout, inheritedTags: null, liveTopic: true });
+const request = () => ({ path: checkout, shape: 'clone' as const, inheritedTags: null, liveTopic: true });
 const runs = () => runtime.calls.filter((args) => args[0] === 'run');
 
 beforeEach(() => {
@@ -81,7 +81,7 @@ describe('proveCheckoutInSandbox', () => {
       liveTopic: boolean;
     };
     expect(runtime.request!.length).toBeGreaterThan(128 * 1024);
-    expect(sent).toEqual({ path: checkout, inheritedTags: [...tags], liveTopic: true });
+    expect(sent).toEqual({ path: checkout, shape: 'clone', inheritedTags: [...tags], liveTopic: true });
     const requestDir = /source=([^,]+)/.exec(
       runs()[0]!.find((arg) => arg.includes('target=/opt/nanoclaw-request'))!,
     )![1]!;

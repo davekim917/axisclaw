@@ -4,10 +4,10 @@ import os from 'os';
 import path from 'path';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 
-import { checkoutProofMounts, proveCheckoutInSandbox } from './checkout-proof-worker.js';
+import { checkoutProofDataMounts, proveCheckoutInSandbox } from './checkout-proof-worker.js';
 import { CONTAINER_IMAGE } from './config.js';
 import { CONTAINER_RUNTIME_BIN } from './container-runtime.js';
-import { runSandbox } from './git-sandbox.js';
+import { runSandbox, sandboxedEntryMounts } from './git-sandbox.js';
 import { allowSubprocess } from './test-hermeticity.js';
 
 // Opt-in: it starts a real container from the install's agent image, which CI does not build.
@@ -48,7 +48,7 @@ describe.skipIf(process.env.NANOCLAW_DOCKER_TESTS !== '1')('the checkout proof i
     return checkout;
   }
   const prove = (checkout: string, inheritedTags: ReadonlyMap<string, string> | null = null) =>
-    proveCheckoutInSandbox({ path: checkout, inheritedTags, liveTopic: true }, [data], image);
+    proveCheckoutInSandbox({ path: checkout, shape: 'clone', inheritedTags, liveTopic: true }, [data], image);
 
   it('proves a clean pushed clone disposable, and refuses one with an edit or an unpushed commit', async () => {
     const clean = pushedClone('clean');
@@ -110,7 +110,7 @@ describe.skipIf(process.env.NANOCLAW_DOCKER_TESTS !== '1')('the checkout proof i
     const stdout = await runSandbox({
       name: 'nanoclaw-git-sandbox-proof-mounts-docker-test',
       image,
-      mounts: checkoutProofMounts(checkout, requestDir),
+      mounts: sandboxedEntryMounts(requestDir, checkoutProofDataMounts(checkout, 'clone', [data])),
       entrypoint: 'sh',
       argv: ['-c', [...writes, "printf x > /tmp/control && echo 'wrote control'", 'true'].join('; ')],
       timeoutMs: 60_000,

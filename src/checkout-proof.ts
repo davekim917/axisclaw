@@ -206,7 +206,7 @@ function git(
  * Git's environment for a question about exactly one checkout. With a missing or corrupt `.git`, discovery would
  * walk up into the install's own checkout (`data/` sits inside it); the ceiling makes such a checkout unprovable.
  */
-function checkoutGitEnv(dir: string): NodeJS.ProcessEnv {
+export function checkoutGitEnv(dir: string): NodeJS.ProcessEnv {
   return { GIT_CEILING_DIRECTORIES: path.dirname(path.resolve(dir)) };
 }
 
@@ -214,7 +214,7 @@ function checkoutGitEnv(dir: string): NodeJS.ProcessEnv {
  * Every filter the repository's effective config defines, so safeGitArgs can neutralize each by name; `null` when
  * the config cannot be read. A clone's `.git` is container-writable, and `status` runs clean filters.
  */
-function repositoryFilterNames(dir: string, env: NodeJS.ProcessEnv): string[] | null {
+export function repositoryFilterNames(dir: string, env: NodeJS.ProcessEnv): string[] | null {
   const gitDir = git(dir, ['rev-parse', '--absolute-git-dir'], env);
   if (gitDir === null) return null;
   try {
@@ -416,6 +416,28 @@ function ignoredEntryRefusal(dir: string, entry: string, checks: IgnoredEntryChe
  * A `git worktree lock` marker makes a checkout non-disposable: the agent said "don't touch", and `worktree prune`
  * (git 2.43) keeps a locked registration even once its path is gone. No-op for a plain clone.
  */
+/** A linked worktree's admin dir, read from its gitfile as a file, or null when the gitfile is unreadable. */
+export function linkedAdminDir(worktree: string): string | null {
+  try {
+    const dotGit = path.join(worktree, '.git');
+    const stat = fs.lstatSync(dotGit);
+    if (!stat.isFile() || stat.size > GITFILE_MAX_BYTES) return null;
+    const match = /^gitdir: (.+)$/m.exec(fs.readFileSync(dotGit, 'utf8'));
+    return match ? path.resolve(worktree, match[1]!.trim()) : null;
+    // eslint-disable-next-line no-catch-all/no-catch-all -- deny: an unreadable gitfile names no admin dir, so callers treat the worktree as unprovable
+  } catch {
+    return null;
+  }
+}
+
+/** A linked worktree's canonical .git (`<canonical>/.git/worktrees/<id>` names it), or null. */
+export function linkedCanonicalGitDir(worktree: string): string | null {
+  const admin = linkedAdminDir(worktree);
+  if (admin === null) return null;
+  const worktrees = path.dirname(admin);
+  return path.basename(worktrees) === 'worktrees' ? path.dirname(worktrees) : null;
+}
+
 /** A gitfile is one short line; anything larger is not one. */
 const GITFILE_MAX_BYTES = 4096;
 

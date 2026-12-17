@@ -4,7 +4,9 @@
  * they run with no network, no capabilities, a read-only root and the host's uid, and can reach only the mounts.
  */
 import fs from 'fs';
+import os from 'os';
 import path from 'path';
+import { fileURLToPath } from 'url';
 
 import { RUNTIME_QUERY_TIMEOUT_MS, runRuntime } from './container-runtime.js';
 import { assertNoLinkInDirectoryChain } from './fs-safety.js';
@@ -119,5 +121,87 @@ export async function runSandbox(run: SandboxRun): Promise<string> {
     }
   } finally {
     inFlight.delete(run.name);
+  }
+}
+
+/** The running build's own module dir (`dist/` in production, `src/` under a test), so an entry runs the deployed code. */
+const MODULE_FILE = fileURLToPath(import.meta.url);
+const MODULE_DIR = path.dirname(MODULE_FILE);
+const REPO_ROOT = path.dirname(MODULE_DIR);
+const SANDBOX_SOURCE_ROOT = '/opt/nanoclaw';
+const SANDBOX_MODULE_DIR = `${SANDBOX_SOURCE_ROOT}/${path.basename(MODULE_DIR)}`;
+/** Where an entry finds its request (src/sandbox-entry-io.ts reads it): a file, since a request can outgrow one argument. */
+const SANDBOX_REQUEST_DIR = '/opt/nanoclaw-request';
+
+/** `target` as a link-free bind source under whichever of `roots` holds it, or null when none does. */
+export function provenUnderRoots(target: string, roots: readonly string[]): string | null {
+  const resolved = path.resolve(target);
+  for (const root of roots) {
+    const rel = path.relative(fs.realpathSync(root), resolved);
+    if (rel === '' || rel.startsWith('..') || path.isAbsolute(rel)) continue;
+    return provenBindSource(root, ...rel.split(path.sep));
+  }
+  return null;
+}
+
+export interface SandboxedEntryRun<T> {
+  /** A module in this build's own dir, without its extension. */
+  entry: string;
+  request: unknown;
+  /** Data mounts beyond the build, its dependencies and the request. */
+  mounts: readonly SandboxMount[];
+  name: string;
+  image: string;
+  timeoutMs: number;
+  memory: string;
+  pids: number;
+  cpus: string;
+  /** Validates the entry's last `RESULT` value; throws on anything malformed. */
+  parse: (value: unknown) => T;
+}
+
+/** The build, its dependencies and the request first, all read-only, then the run's own data mounts. */
+export function sandboxedEntryMounts(requestDir: string, data: readonly SandboxMount[]): SandboxMount[] {
+  return [
+    { source: provenBindSource(REPO_ROOT, path.basename(MODULE_DIR)), target: SANDBOX_MODULE_DIR, readonly: true },
+    {
+      source: provenBindSource(REPO_ROOT, 'node_modules'),
+      target: `${SANDBOX_SOURCE_ROOT}/node_modules`,
+      readonly: true,
+    },
+    { source: requestDir, target: SANDBOX_REQUEST_DIR, readonly: true },
+    ...data,
+  ];
+}
+
+/**
+ * Runs one of this build's entries under bun in the sandbox, with its request as a mounted file, and returns its
+ * parsed result. Throws on any failure: the caller decides what an unanswered run means.
+ */
+export async function runSandboxedEntry<T>(run: SandboxedEntryRun<T>): Promise<T> {
+  const tmp = fs.realpathSync(os.tmpdir());
+  const requestDir = provenBindSource(tmp, path.basename(fs.mkdtempSync(path.join(tmp, 'nanoclaw-sandbox-request-'))));
+  try {
+    fs.writeFileSync(path.join(requestDir, 'request.json'), JSON.stringify(run.request));
+    const stdout = await runSandbox({
+      name: run.name,
+      image: run.image,
+      mounts: sandboxedEntryMounts(requestDir, run.mounts),
+      entrypoint: 'bun',
+      argv: [`${SANDBOX_MODULE_DIR}/${run.entry}${path.extname(MODULE_FILE)}`],
+      env: { HOME: '/tmp' },
+      timeoutMs: run.timeoutMs,
+      memory: run.memory,
+      pids: run.pids,
+      cpus: run.cpus,
+    });
+    const line = stdout
+      .split('\n')
+      .reverse()
+      .find((candidate) => candidate.startsWith('RESULT '));
+    if (!line) throw new Error(`${run.entry} printed no result`);
+    return run.parse(JSON.parse(line.slice('RESULT '.length)));
+  } finally {
+    fs.rmSync(requestDir, { recursive: true, force: true });
   }
 }

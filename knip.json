@@ -41,6 +41,7 @@
         "scripts/topic-snapshot.ts",
         "scripts/topic-snapshot-worker.ts",
         "src/checkout-proof-sandbox-entry.ts",
+        "src/linked-worktree-sandbox-entry.ts",
         "scripts/upstream-dry-run-report.ts",
         "scripts/fleet-drift.ts",
         "scripts/check-remote-boundary.ts",

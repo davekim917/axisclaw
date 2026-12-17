@@ -820,7 +820,7 @@ describe('worktree-cleanup.ts contains no literal seam call, and the only contai
   it('worktree-cleanup.ts imports exactly this complete relative-import manifest', () => {
     expect(collectRelativeImportManifest('src/worktree-cleanup.ts')).toEqual({
       'src/checkout-proof-worker.ts': ['openCheckoutProofs', 'PROOF_SANDBOX_FAILED', 'PROOFS_CLOSED'],
-      'src/checkout-proof.ts': ['isWorktreeLocked', 'PROOF_CRASHED', 'safeDirectories'],
+      'src/checkout-proof.ts': ['isWorktreeLocked', 'linkedAdminDir', 'PROOF_CRASHED', 'safeDirectories'],
       'src/config.ts': ['DATA_DIR', 'GROUPS_DIR'],
       'src/container-mounts.ts': ['mountRelation', 'relationToMounts', 'runningContainerMounts'],
       'src/container-runner.ts': ['isContainerRunning', 'isContainerSpawning'],
@@ -829,6 +829,7 @@ describe('worktree-cleanup.ts contains no literal seam call, and the only contai
       // timer, so its raw SELECT can no longer land in a suspended transaction.
       'src/db/central-lease.ts': ['withCentralSync', 'withRawDb'],
       'src/host-lifecycle.ts': ['onHostShutdown', 'onHostStart'],
+      'src/linked-worktree-sandbox.ts': ['linkedWorktreeOps'],
       'src/log.ts': ['log'],
       // PR 7 moved this file's outbound read onto the seam, and the manifest
       // is how you can see it: the raw opener and the three op modules it
@@ -839,7 +840,9 @@ describe('worktree-cleanup.ts contains no literal seam call, and the only contai
       'src/repository-workspaces.ts': [
         'canonicalRepoDir',
         'checkoutInheritedTagsPath',
+        'defaultTopicBranch',
         'listTopicCheckouts',
+        'parseCheckoutDirName',
         'readCheckoutInheritedTags',
         'resolveRepositoryWorkUnit',
         'topicStateDir',

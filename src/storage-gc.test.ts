@@ -16,43 +16,46 @@ const state = vi.hoisted(() => ({
   rowsPerCall: null as Array<Array<Record<string, string | null>>> | null,
   call: 0,
   failAtCall: null as number | null,
-  /** Make the NEXT targeted `git worktree remove` call fail, then
-   *  self-clear — everything else passes through to the real execFileSync. */
+  /** Make the NEXT targeted deregistration give no removal, then self-clear. */
   failRemovalOnce: false,
+  /** Make the NEXT targeted deregistration throw, as a lock timeout would, then self-clear. */
+  throwRemovalOnce: false,
+  /** Runs once just before the next targeted deregistration checks its owner. */
   beforeRemovalLock: null as (() => void) | null,
 }));
+
+vi.mock('./linked-worktree-sandbox.js', async (importOriginal) => {
+  const { withInProcessLinkedOps } = await import('./test-fixtures/linked-worktree-in-process.js');
+  const inProcess = withInProcessLinkedOps(await importOriginal(), []);
+  return {
+    ...inProcess,
+    linkedWorktreeOps: {
+      run: async (request: import('./linked-worktree-ops.js').LinkedWorktreeRequest) => {
+        if (request.op === 'deregister' && state.beforeRemovalLock) {
+          const hook = state.beforeRemovalLock;
+          state.beforeRemovalLock = null;
+          hook();
+        }
+        if (request.op === 'deregister' && state.throwRemovalOnce) {
+          state.throwRemovalOnce = false;
+          throw new Error('simulated: timed out queueing for the repository lock');
+        }
+        if (request.op === 'deregister' && state.failRemovalOnce) {
+          state.failRemovalOnce = false;
+          state.throwRemovalOnce = false;
+          return { verdict: 'keep' as const, reason: 'simulated: targeted deregistration still failing' };
+        }
+        return inProcess.linkedWorktreeOps.run(request);
+      },
+    },
+  };
+});
 
 vi.mock('./checkout-proof-worker.js', async (importOriginal) => {
   const { withInProcessProofs } = await import('./test-fixtures/checkout-proofs-in-process.js');
   return withInProcessProofs(await importOriginal(), []);
 });
 
-vi.mock('child_process', async (importOriginal) => {
-  const actual = await importOriginal<typeof import('child_process')>();
-  return {
-    ...actual,
-    execFileSync: (...args: Parameters<typeof actual.execFileSync>) => {
-      const [file, fileArgs] = args;
-      const targetedRemoval =
-        file === 'flock' &&
-        Array.isArray(fileArgs) &&
-        fileArgs[4] === 'sh' &&
-        fileArgs[5] === '-c' &&
-        typeof fileArgs[6] === 'string' &&
-        fileArgs[6].includes('worktree remove --force');
-      if (file === 'flock' && targetedRemoval && state.beforeRemovalLock) {
-        const hook = state.beforeRemovalLock;
-        state.beforeRemovalLock = null;
-        hook();
-      }
-      if (state.failRemovalOnce && file === 'flock' && targetedRemoval) {
-        state.failRemovalOnce = false;
-        throw new Error('simulated: targeted deregistration still failing');
-      }
-      return actual.execFileSync(...args);
-    },
-  };
-});
 vi.mock('./config.js', async (importOriginal) => ({
   ...(await importOriginal<typeof import('./config.js')>()),
   get DATA_DIR() {
@@ -1198,6 +1201,24 @@ describe('storage GC — apply mode', () => {
       expect(fs.readFileSync(path.join(stagedAdmin, 'index'))).toEqual(stagedIndex);
       expect(git(canonical, [`--git-dir=${detachedAdmin}`, 'rev-parse', 'HEAD'])).toBe(detachedHead);
       expect(fs.existsSync(journalPath)).toBe(false);
+    },
+  );
+
+  it.skipIf(!hasTrash)(
+    'a deregistration that throws (a lock timeout) stays journaled, and the pass goes on',
+    async () => {
+      const { topicDir, worktree, canonical } = topicFixture('thread-idle-remove-throw');
+      const repo = path.basename(worktree);
+      fs.rmSync(topicDir, { recursive: true, force: true });
+      const journalPath = path.join(state.dataDir, '.gc-pending-prunes.json');
+      const pending = [{ workgroupId: WG, repo, worktreePath: worktree }];
+      fs.writeFileSync(journalPath, JSON.stringify(pending));
+      state.throwRemovalOnce = true;
+      process.env.NANOCLAW_STORAGE_GC = 'apply';
+
+      await expect(runStorageGcOnce(state.dataDir, state.groupsDir)).resolves.toBeDefined();
+      expect(JSON.parse(fs.readFileSync(journalPath, 'utf8'))).toEqual(pending);
+      expect(git(canonical, ['worktree', 'list', '--porcelain'])).toContain(`worktree ${worktree}`);
     },
   );
 

@@ -18,11 +18,14 @@ import { withCentralSync, withRawDb } from './db/central-lease.js';
 // inbound touches are `fs.existsSync` on paths, not opens.
 import { readSessionOutbound, sessionMailboxPath } from './modules/mailbox/index.js';
 import { onHostShutdown, onHostStart } from './host-lifecycle.js';
+import { linkedWorktreeOps } from './linked-worktree-sandbox.js';
 import { log } from './log.js';
 import {
   canonicalRepoDir,
   checkoutInheritedTagsPath,
+  defaultTopicBranch,
   listTopicCheckouts,
+  parseCheckoutDirName,
   readCheckoutInheritedTags,
   resolveRepositoryWorkUnit,
   topicStateDir,
@@ -35,7 +38,7 @@ import {
   type TopicCheckout,
 } from './repository-workspaces.js';
 
-import { isWorktreeLocked, PROOF_CRASHED, safeDirectories } from './checkout-proof.js';
+import { isWorktreeLocked, linkedAdminDir, PROOF_CRASHED, safeDirectories } from './checkout-proof.js';
 import {
   openCheckoutProofs,
   PROOF_SANDBOX_FAILED,
@@ -373,21 +376,27 @@ async function cleanupOne(
   proofs?: CheckoutProofs,
 ): Promise<CloneCleanupDecision | undefined> {
   if (target.shape === 'clone') return cleanupCloneCheckout(target, dataDir, liveness, proofs);
-  cleanupLinkedCheckout(target);
+  await cleanupLinkedCheckout(target, dataDir, liveness);
   return undefined;
 }
 
-/** The dir's own mtime misses a commit, a checkout or an index refresh, so the Git activity files count too. */
-const CHECKOUT_ACTIVITY_FILES = ['', '.git/HEAD', '.git/index', '.git/logs/HEAD'];
+/**
+ * The dir's own mtime misses a commit, a checkout or an index refresh, so the Git activity files count too: in
+ * `.git` for a clone, in the admin dir its gitfile names for a linked worktree.
+ */
+const CHECKOUT_ACTIVITY_FILES = ['HEAD', 'index', path.join('logs', 'HEAD')];
 /** A failed clone proof is reused while its activity files are unchanged, at most this long (a push moves none). */
 const FAILED_PROOF_REUSE_MS = 24 * 60 * 60 * 1000;
 const failedCloneProofs = new Map<string, { signature: string; at: number; reason: string; path?: string }>();
 
 function checkoutActivityMtimes(checkoutPath: string): number[] | null {
+  const dotGit = fs.lstatSync(path.join(checkoutPath, '.git'), { throwIfNoEntry: false });
+  const gitDir = dotGit?.isFile() ? linkedAdminDir(checkoutPath) : path.join(checkoutPath, '.git');
+  if (gitDir === null) return null;
   const mtimes: number[] = [];
-  for (const file of CHECKOUT_ACTIVITY_FILES) {
+  for (const file of [checkoutPath, ...CHECKOUT_ACTIVITY_FILES.map((name) => path.join(gitDir, name))]) {
     try {
-      mtimes.push(fs.lstatSync(path.join(checkoutPath, file)).mtimeMs);
+      mtimes.push(fs.lstatSync(file).mtimeMs);
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code !== 'ENOENT') return null;
       mtimes.push(0);
@@ -554,16 +563,57 @@ async function cleanupCloneCheckout(
 }
 
 /**
- * Never runs host Git in a linked worktree: its admin dir is shared with live sibling topics, so a check in one Git
- * process cannot vouch for the next. The worktree is preserved until that Git runs sandboxed.
+ * A linked worktree, removed through the git sandbox: the same refusals as a clone (busy, mounted, process-rooted,
+ * recent, transfer), then, under the lifecycle claim and the repository lock, one sandbox that proves the worktree
+ * at HEAD as a clone is proved, applies the branch policy, and runs `git worktree remove` without --force.
  */
-function cleanupLinkedCheckout(target: TopicWorktreeTarget): void {
-  log.warn('Worktree cleanup: preserving linked worktree; host Git does not run in linked worktrees', {
+async function cleanupLinkedCheckout(
+  target: TopicWorktreeTarget,
+  dataDir: string,
+  liveness: () => Liveness,
+): Promise<void> {
+  const context = {
     workgroupId: target.workUnit.workgroupId,
     workUnit: target.workUnit.key,
     repo: target.repo,
     worktreePath: target.worktreePath,
-  });
+  };
+  if (cloneCheckoutRefusal(target, dataDir, liveness)) return;
+  await withRepositoryLifecycleClaims([target.workUnit], () =>
+    withHostRepositoryLock(
+      target.workUnit.workgroupId,
+      target.repo,
+      async () => {
+        if (cloneCheckoutRefusal(target, dataDir, liveness)) return;
+        const idle = idleDays(target.worktreePath);
+        const result = await linkedWorktreeOps.run({
+          op: 'remove',
+          worktree: target.worktreePath,
+          canonical: target.canonicalRepoPath,
+          generatedBranch: defaultTopicBranch(target.workUnit, target.repo),
+          idleDays: idle,
+          minimumIdleDays: MINIMUM_IDLE_DAYS,
+          staleDays: STALE_WARNING_DAYS,
+          decideOnly: false,
+        });
+        if (result.reason === 'canonical-common-dir-elsewhere') {
+          log.error(
+            'Worktree cleanup: refusing a Git dir whose common dir is not its canonical .git (#669: re-raise)',
+            {
+              ...context,
+              gitDir: path.join(target.canonicalRepoPath, '.git'),
+            },
+          );
+        }
+        if (result.verdict === 'removed') {
+          log.info('Worktree cleanup: removed inactive clean linked checkout', { ...context, reason: result.reason });
+        } else if (idle >= STALE_WARNING_DAYS) {
+          log.warn('Worktree cleanup: preserving stale topic worktree', { ...context, reason: result.reason });
+        }
+      },
+      dataDir,
+    ),
+  );
 }
 
 export async function runWorktreeCleanupOnce(
@@ -678,13 +728,20 @@ export async function proveCheckoutDisposable(
     const inherited = checkout.inheritedTagsRecord
       ? readCheckoutInheritedTags(checkout.inheritedTagsRecord, checkout.path)
       : null;
-    return proofs.prove({ path: checkout.path, inheritedTags: inherited, liveTopic: checkout.liveTopic ?? false });
+    return proofs.prove({
+      path: checkout.path,
+      shape: 'clone',
+      inheritedTags: inherited,
+      liveTopic: checkout.liveTopic ?? false,
+    });
   }
   if (checkout.shape === 'linked') {
-    log.warn('Storage GC: preserving linked worktree; host Git does not run in linked worktrees', {
-      worktreePath: checkout.path,
+    return proofs.prove({
+      path: checkout.path,
+      shape: 'linked',
+      inheritedTags: null,
+      liveTopic: checkout.liveTopic ?? false,
     });
-    return { ok: false, reason: 'linked-worktree-preserved' };
   }
   return { ok: false, reason: 'unknown-shape' };
 }
@@ -1151,8 +1208,8 @@ function restoreQuarantinedEntry(
  * has only its exact registration removed: repository-wide prune is forbidden, since another missing registration
  * can hold an agent's only staged index. The marker goes only once nothing it describes is left in quarantine.
  */
-function reconcileQuarantine(candidate: GcCandidate, quarantinePath: string, dataDir: string): void {
-  if (!fs.existsSync(quarantinePath)) return;
+function reconcileQuarantine(candidate: GcCandidate, quarantinePath: string): PendingWorktreeRemoval[] {
+  if (!fs.existsSync(quarantinePath)) return [];
   const marker = path.join(quarantinePath, QUARANTINE_META_FILE);
 
   if (!fs.existsSync(candidate.path)) {
@@ -1164,7 +1221,7 @@ function reconcileQuarantine(candidate: GcCandidate, quarantinePath: string, dat
     }
     try {
       fs.renameSync(quarantinePath, candidate.path);
-      return;
+      return [];
     } catch (err) {
       rewriteQuarantineMarker(quarantinePath, candidate.path);
       if (!fs.existsSync(candidate.path)) {
@@ -1173,7 +1230,7 @@ function reconcileQuarantine(candidate: GcCandidate, quarantinePath: string, dat
           original: candidate.path,
           err,
         });
-        return;
+        return [];
       }
       // Recreated between the check and the rename: go back entry by entry.
     }
@@ -1240,8 +1297,16 @@ function reconcileQuarantine(candidate: GcCandidate, quarantinePath: string, dat
     }
   }
 
+  return pendingRemovals;
+}
+
+/**
+ * The deregistrations a rollback left: each runs in the git sandbox, so it is awaited after the rollback itself,
+ * which may sit inside a synchronous central-lease block. A failure is journaled for the next pass.
+ */
+async function deregisterAfterRollback(pendingRemovals: PendingWorktreeRemoval[], dataDir: string): Promise<void> {
   for (const pending of pendingRemovals) {
-    if (!removeMissingWorktreeRegistration(pending)) {
+    if (!(await removeMissingWorktreeRegistration(pending, dataDir)).removed) {
       const prior = readPendingPrunes(dataDir);
       if (!writePendingPrunes(dataDir, [...prior, pending])) {
         log.error('Storage GC: could not journal an exact rollback deregistration retry', { ...pending });
@@ -1301,43 +1366,236 @@ function writePendingPrunes(dataDir: string, entries: PendingWorktreeRemoval[]):
   }
 }
 
-/**
- * Deregistration runs Git in a linked worktree's admin dir, which live sibling topics can rewrite, so it is refused and
- * stays journaled until that Git runs sandboxed.
- */
-function removeMissingWorktreeRegistration(entry: PendingWorktreeRemoval): boolean {
-  log.warn('Storage GC: preserving worktree registration; host Git does not run in linked worktree admin dirs', {
-    workgroupId: entry.workgroupId,
-    repo: entry.repo,
-    worktreePath: entry.worktreePath,
-  });
-  return false;
+interface MissingWorktreeAdminRecord {
+  adminDir: string;
+  owner: string;
+  gitdir: string;
 }
 
-/** A legacy journal entry names only a repository; it stays journaled for the same reason as an exact one. */
-function completeLegacyPendingRemoval(entry: PendingWorktreeRemoval): boolean {
-  log.warn('Storage GC: preserving worktree registrations; host Git does not run in linked worktree admin dirs', {
-    workgroupId: entry.workgroupId,
-    repo: entry.repo,
-  });
-  return false;
+function linkedWorktreeAdminRecords(canonical: string): MissingWorktreeAdminRecord[] | null {
+  try {
+    const gitDir = fs.lstatSync(path.join(canonical, '.git'));
+    if (!gitDir.isDirectory() || gitDir.isSymbolicLink()) return null;
+    // eslint-disable-next-line no-catch-all/no-catch-all -- deny: an unreadable .git reads as unknown (null), so nothing is deregistered
+  } catch {
+    return null;
+  }
+  const root = path.join(canonical, '.git', 'worktrees');
+  let entries: fs.Dirent[];
+  try {
+    const stat = fs.lstatSync(root);
+    if (!stat.isDirectory() || stat.isSymbolicLink()) return null;
+    entries = fs.readdirSync(root, { withFileTypes: true });
+    // eslint-disable-next-line no-catch-all/no-catch-all -- deny: an unreadable worktrees dir reads as unknown unless it is simply absent
+  } catch (error) {
+    return (error as NodeJS.ErrnoException).code === 'ENOENT' ? [] : null;
+  }
+  const records: MissingWorktreeAdminRecord[] = [];
+  try {
+    for (const entry of entries) {
+      if (!entry.isDirectory() || entry.isSymbolicLink()) return null;
+      const adminDir = path.join(root, entry.name);
+      const pointer = path.join(adminDir, 'gitdir');
+      const stat = fs.lstatSync(pointer);
+      if (!stat.isFile() || stat.isSymbolicLink()) return null;
+      const gitdir = fs.readFileSync(pointer, 'utf8').trim();
+      if (!path.isAbsolute(gitdir) || path.basename(gitdir) !== '.git') return null;
+      records.push({ adminDir, owner: path.dirname(path.resolve(gitdir)), gitdir });
+    }
+    return records;
+    // eslint-disable-next-line no-catch-all/no-catch-all -- deny: any unreadable admin record makes the whole set unknown, so nothing is deregistered
+  } catch {
+    return null;
+  }
+}
+
+function pathIsMissing(target: string): boolean | null {
+  try {
+    fs.lstatSync(target);
+    return false;
+    // eslint-disable-next-line no-catch-all/no-catch-all -- deny: only ENOENT proves the path missing; anything else reads as unknown
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code;
+    if (code === 'ENOENT' || code === 'ENOTDIR') return true;
+    return null;
+  }
+}
+
+function linkedAdminIsLocked(adminDir: string): boolean | null {
+  try {
+    fs.lstatSync(path.join(adminDir, 'locked'));
+    return true;
+    // eslint-disable-next-line no-catch-all/no-catch-all -- deny: only ENOENT proves it unlocked; anything else reads as unknown, so it is kept
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return false;
+    return null;
+  }
+}
+
+/** Reasons a legacy journal skips one registration and goes on to the next, as before the sandbox. */
+const LEGACY_SKIPPABLE = new Set(['staged-changes', 'not-integrated']);
+
+/**
+ * Removes one missing worktree's registration through the git sandbox, under the repository lock containers take
+ * for create_worktree. A slot a spawn recreated empty is removed first and put back after, so it never vouches
+ * for a worktree that is still there.
+ */
+async function removeMissingWorktreeRegistration(
+  entry: PendingWorktreeRemoval,
+  dataDir: string,
+  requireIntegrationAncestor = false,
+): Promise<{ removed: boolean; skippable: boolean }> {
+  const failed = { removed: false, skippable: false };
+  if (
+    typeof entry.workgroupId !== 'string' ||
+    typeof entry.repo !== 'string' ||
+    typeof entry.worktreePath !== 'string' ||
+    !path.isAbsolute(entry.worktreePath) ||
+    parseCheckoutDirName(path.basename(entry.worktreePath))?.repo !== entry.repo ||
+    path.basename(path.dirname(entry.worktreePath)) !== 'worktrees'
+  ) {
+    return failed;
+  }
+  const worktreePath = entry.worktreePath;
+  // Outside the lock callback, so a throw after the empty-slot rmdir still puts the slot back.
+  let restoreEmptyDirectory = false;
+  let canonical: string;
+  try {
+    canonical = canonicalRepoDir(entry.workgroupId, entry.repo, dataDir);
+    // eslint-disable-next-line no-catch-all/no-catch-all -- refuse: a repository whose canonical cannot be named keeps its registrations, journaled
+  } catch {
+    return failed;
+  }
+  try {
+    return await withHostRepositoryLock(
+      entry.workgroupId,
+      entry.repo,
+      async () => {
+        const missing = pathIsMissing(worktreePath);
+        if (missing === null) return failed;
+        if (!missing) {
+          try {
+            const stat = fs.lstatSync(worktreePath);
+            if (!stat.isDirectory() || stat.isSymbolicLink() || fs.readdirSync(worktreePath).length !== 0)
+              return failed;
+            // A spawn can recreate an empty slot before rollback completes; rmdir atomically proves it holds no data.
+            fs.rmdirSync(worktreePath);
+            restoreEmptyDirectory = true;
+            // eslint-disable-next-line no-catch-all/no-catch-all -- refuse: a slot that cannot be proved empty keeps the registration
+          } catch {
+            return failed;
+          }
+        }
+        const restorePlaceholder = (): boolean => {
+          if (!restoreEmptyDirectory) return true;
+          try {
+            fs.mkdirSync(worktreePath, { recursive: true });
+            return true;
+            // eslint-disable-next-line no-catch-all/no-catch-all -- refuse: a placeholder that cannot be restored reports failure, so the entry stays journaled
+          } catch (error) {
+            log.warn('Storage GC: could not restore an empty topic placeholder after deregistration', {
+              worktreePath,
+              error,
+            });
+            return false;
+          }
+        };
+        const records = linkedWorktreeAdminRecords(canonical);
+        if (records === null) {
+          restorePlaceholder();
+          return failed;
+        }
+        const target = records.find((record) => path.resolve(record.owner) === path.resolve(worktreePath));
+        if (!target) return { removed: restorePlaceholder(), skippable: false };
+        if (linkedAdminIsLocked(target.adminDir) !== false) {
+          restorePlaceholder();
+          return failed;
+        }
+        const result = await linkedWorktreeOps.run({
+          op: 'deregister',
+          canonical,
+          adminDir: target.adminDir,
+          owner: target.owner,
+          expectedGitdir: target.gitdir,
+          requireIntegrationAncestor,
+        });
+        if (result.reason === 'common-dir-elsewhere') {
+          log.error(
+            'Worktree cleanup: refusing a Git dir whose common dir is not its canonical .git (#669: re-raise)',
+            {
+              workgroupId: entry.workgroupId,
+              repo: entry.repo,
+              worktreePath,
+              gitDir: target.adminDir,
+            },
+          );
+        }
+        if (result.verdict !== 'deregistered') {
+          restorePlaceholder();
+          return { removed: false, skippable: LEGACY_SKIPPABLE.has(result.reason) };
+        }
+        const after = linkedWorktreeAdminRecords(canonical);
+        const removed =
+          after !== null && !after.some((record) => path.resolve(record.owner) === path.resolve(target.owner));
+        return { removed: restorePlaceholder() && removed, skippable: false };
+      },
+      dataDir,
+    );
+    // eslint-disable-next-line no-catch-all/no-catch-all -- refuse: a lock or sandbox that fails leaves the registration, journaled for the next pass
+  } catch (err) {
+    if (restoreEmptyDirectory && !fs.existsSync(worktreePath)) fs.mkdirSync(worktreePath, { recursive: true });
+    log.warn('Storage GC: targeted deregistration could not run; it stays journaled', {
+      workgroupId: entry.workgroupId,
+      repo: entry.repo,
+      worktreePath,
+      err,
+    });
+    return failed;
+  }
+}
+
+/** A legacy journal entry names only a repository: deregister every missing, unlocked, clean and integrated owner. */
+async function completeLegacyPendingRemoval(entry: PendingWorktreeRemoval, dataDir: string): Promise<boolean> {
+  if (typeof entry.workgroupId !== 'string' || typeof entry.repo !== 'string') return false;
+  let canonical: string;
+  try {
+    canonical = canonicalRepoDir(entry.workgroupId, entry.repo, dataDir);
+    // eslint-disable-next-line no-catch-all/no-catch-all -- refuse: a repository whose canonical cannot be named stays journaled
+  } catch {
+    return false;
+  }
+  const records = linkedWorktreeAdminRecords(canonical);
+  if (records === null) return false;
+  for (const record of records) {
+    const missing = pathIsMissing(record.owner);
+    const locked = linkedAdminIsLocked(record.adminDir);
+    if (missing === null || locked === null) return false;
+    if (!missing || locked) continue;
+    // An owner outside the data root is a container path: nothing here can tell whether it still exists.
+    if (path.relative(dataDir, path.resolve(record.owner)).startsWith('..')) continue;
+    const outcome = await removeMissingWorktreeRegistration({ ...entry, worktreePath: record.owner }, dataDir, true);
+    if (outcome.removed || outcome.skippable) continue;
+    return false;
+  }
+  return true;
 }
 
 /** Finish deregistrations a crash left journaled; runs at the start of every apply pass and retries on failure. */
-function runPendingPrunes(dataDir: string): void {
+async function runPendingPrunes(dataDir: string): Promise<void> {
   const pending = readPendingPrunes(dataDir);
   if (pending.length === 0) return;
-  const remaining = pending.filter((entry) => {
+  const remaining: PendingWorktreeRemoval[] = [];
+  for (const entry of pending) {
     const completed = entry.worktreePath
-      ? removeMissingWorktreeRegistration(entry)
-      : completeLegacyPendingRemoval(entry);
+      ? (await removeMissingWorktreeRegistration(entry, dataDir)).removed
+      : await completeLegacyPendingRemoval(entry, dataDir);
     if (!completed) {
       log.warn('Storage GC: pending targeted deregistration still failing; retrying next pass', { ...entry });
-      return true;
+      remaining.push(entry);
+      continue;
     }
     log.warn('Storage GC: completed a targeted deregistration left pending by an interrupted pass', { ...entry });
-    return false;
-  });
+  }
   writePendingPrunes(dataDir, remaining);
 }
 
@@ -1470,7 +1728,7 @@ async function finalizeIdleCollection(
 
   const freshMounts = runningContainerMounts();
   if (freshMounts === null || mountRelation(resolvedOriginal, freshMounts) !== 'clear') {
-    reconcileQuarantine(candidate, quarantinePath, dataDir);
+    await deregisterAfterRollback(reconcileQuarantine(candidate, quarantinePath), dataDir);
     return { ok: false, reason: 'aborted-late-activity' };
   }
 
@@ -1496,57 +1754,63 @@ async function finalizeIdleCollection(
   // The durable-write fence runs last, right before the irreversible trash, to shrink the admission-race window.
   // An inventory failure is not evidence the topic is quiet. Fence, journal and trash are one `withCentralSync`
   // block (lease-only reads, awaitless span); the docker inspect and readdir above stay outside it.
-  const trashed = await withCentralSync((): { ok: boolean; reason?: string } => {
-    const rows = sessionInventory();
-    if (rows === null) {
-      reconcileQuarantine(candidate, quarantinePath, dataDir);
-      return { ok: false, reason: 'aborted-recheck-unavailable' };
-    }
-    const before = new Map(snapshot.map((p) => [p.sessionId, p]));
-    const owner = participantsByTopic(dataDir, rows).get(candidate.path);
-    const activityAdvanced = (owner?.participants ?? []).some((p) => {
-      const prior = before.get(p.sessionId);
-      // status/idleSince lag admission (inbound.db is written before last_active), so fence on inbound.db's mtime:
-      // a file that appeared, moved forward, vanished or could not be statted is new activity.
-      return (
-        !prior ||
-        prior.status !== p.status ||
-        Date.parse(p.idleSince) > Date.parse(prior.idleSince) ||
-        inboundAdvanced(prior.inboundMtimeMs, p.inboundMtimeMs)
-      );
-    });
-    if (activityAdvanced) {
-      reconcileQuarantine(candidate, quarantinePath, dataDir);
-      return { ok: false, reason: 'aborted-late-activity' };
-    }
+  let rolledBack: PendingWorktreeRemoval[] = [];
+  let trashed: { ok: boolean; reason?: string };
+  try {
+    trashed = await withCentralSync((): { ok: boolean; reason?: string } => {
+      const rows = sessionInventory();
+      if (rows === null) {
+        rolledBack = reconcileQuarantine(candidate, quarantinePath);
+        return { ok: false, reason: 'aborted-recheck-unavailable' };
+      }
+      const before = new Map(snapshot.map((p) => [p.sessionId, p]));
+      const owner = participantsByTopic(dataDir, rows).get(candidate.path);
+      const activityAdvanced = (owner?.participants ?? []).some((p) => {
+        const prior = before.get(p.sessionId);
+        // status/idleSince lag admission (inbound.db is written before last_active), so fence on inbound.db's mtime:
+        // a file that appeared, moved forward, vanished or could not be statted is new activity.
+        return (
+          !prior ||
+          prior.status !== p.status ||
+          Date.parse(p.idleSince) > Date.parse(prior.idleSince) ||
+          inboundAdvanced(prior.inboundMtimeMs, p.inboundMtimeMs)
+        );
+      });
+      if (activityAdvanced) {
+        rolledBack = reconcileQuarantine(candidate, quarantinePath);
+        return { ok: false, reason: 'aborted-late-activity' };
+      }
 
-    // Journal the exact deregistrations BEFORE trashing, so a crash after the trash leaves a durable record.
-    const priorPending = readPendingPrunes(dataDir);
-    const journaled = writePendingPrunes(dataDir, [...priorPending, ...deregistrations]);
-    if (!journaled) {
-      // No journal, no trash: this is the crash-without-a-record window the journal exists to close.
-      reconcileQuarantine(candidate, quarantinePath, dataDir);
-      return { ok: false, reason: 'aborted-prune-journal-unwritable' };
-    }
+      // Journal the exact deregistrations BEFORE trashing, so a crash after the trash leaves a durable record.
+      const priorPending = readPendingPrunes(dataDir);
+      const journaled = writePendingPrunes(dataDir, [...priorPending, ...deregistrations]);
+      if (!journaled) {
+        // No journal, no trash: this is the crash-without-a-record window the journal exists to close.
+        rolledBack = reconcileQuarantine(candidate, quarantinePath);
+        return { ok: false, reason: 'aborted-prune-journal-unwritable' };
+      }
 
-    // Commit the delete first; deregistration runs only once it succeeds, so a failed trash leaves the
-    // registrations and the restored checkout usable.
-    try {
-      trashPath(quarantinePath);
-    } catch (err) {
-      // Restore the exact prior contents, not a filter: filtering could drop an older retry record for the same repo.
-      writePendingPrunes(dataDir, priorPending);
-      reconcileQuarantine(candidate, quarantinePath, dataDir);
-      throw err;
-    }
-    return { ok: true };
-  }, 'storage gc idle fence and trash');
+      // Commit the delete first; deregistration runs only once it succeeds, so a failed trash leaves the
+      // registrations and the restored checkout usable.
+      try {
+        trashPath(quarantinePath);
+      } catch (err) {
+        // Restore the exact prior contents, not a filter: filtering could drop an older retry record for the same repo.
+        writePendingPrunes(dataDir, priorPending);
+        rolledBack = reconcileQuarantine(candidate, quarantinePath);
+        throw err;
+      }
+      return { ok: true };
+    }, 'storage gc idle fence and trash');
+  } finally {
+    await deregisterAfterRollback(rolledBack, dataDir);
+  }
   if (!trashed.ok) return trashed;
 
   // Deregister each exact linked worktree, so a resumed thread's create_worktree does not hit "already checked
   // out at <missing-path>". Never repository-wide prune: unrelated missing owners may retain staged work.
   for (const pending of deregistrations) {
-    if (!removeMissingWorktreeRegistration(pending)) {
+    if (!(await removeMissingWorktreeRegistration(pending, dataDir)).removed) {
       log.warn('Storage GC: targeted worktree deregistration failed after idle collection; retry is journaled', {
         ...pending,
       });
@@ -1603,7 +1867,7 @@ function stillDisposable(
  * only v2-topics). Runs at the start of every apply pass; every entry found is pre-trash, so it is restored or
  * reconciled like a live rollback.
  */
-function recoverOrphanedQuarantine(dataDir: string, report: GcReport): void {
+async function recoverOrphanedQuarantine(dataDir: string, report: GcReport): Promise<void> {
   const quarantineRoot = path.join(dataDir, '.gc-quarantine');
   for (const entry of safeDirectories(quarantineRoot) ?? []) {
     const quarantinePath = path.join(quarantineRoot, entry);
@@ -1652,7 +1916,7 @@ function recoverOrphanedQuarantine(dataDir: string, report: GcReport): void {
     };
     if (fs.existsSync(originalPath)) {
       // A spawn recreated the destination while the process was down: reconcile like a live rollback.
-      reconcileQuarantine(placeholder, quarantinePath, dataDir);
+      await deregisterAfterRollback(reconcileQuarantine(placeholder, quarantinePath), dataDir);
       log.warn('Storage GC: reconciled an orphaned quarantine entry after an interrupted pass', {
         originalPath,
         quarantinePath,
@@ -1710,8 +1974,8 @@ export async function runStorageGcOnce(dataDir: string = DATA_DIR, groupsDir: st
 
   const report = emptyReport(mode, true);
   if (mode === 'apply') {
-    recoverOrphanedQuarantine(dataDir, report);
-    runPendingPrunes(dataDir);
+    await recoverOrphanedQuarantine(dataDir, report);
+    await runPendingPrunes(dataDir);
   }
   const owners = new Map(
     [...participantsByTopic(dataDir, rows)].map(([key, value]) => [key, value.participants] as const),

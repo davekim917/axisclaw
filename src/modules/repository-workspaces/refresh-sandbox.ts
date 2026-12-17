@@ -62,13 +62,13 @@ function readDetachedHead(gitDir: string): string {
 }
 
 /**
- * The canonical read-write at its own path, under the same read-only overlays agent containers get: a program the
- * repository names may run in the sandbox, but it can change no more of the canonical than an agent can.
+ * Read-only overlays over a canonical's .git for the parts agent containers get read-only, so a program the repository
+ * names may run in the sandbox but can change no more of the canonical than an agent can. `extra` adds files the
+ * caller also keeps fixed.
  */
-export function refreshSandboxMounts(source: string): SandboxMount[] {
-  const gitDir = path.join(source, '.git');
+export function canonicalGitOverlays(gitDir: string, extra: readonly string[] = []): SandboxMount[] {
   const overlays: SandboxMount[] = [];
-  for (const name of ['config', 'commondir']) {
+  for (const name of ['config', 'commondir', ...extra]) {
     if (fs.lstatSync(path.join(gitDir, name), { throwIfNoEntry: false })) {
       const file = provenBindFile(gitDir, name);
       overlays.push({ source: file, target: file, readonly: true });
@@ -80,7 +80,12 @@ export function refreshSandboxMounts(source: string): SandboxMount[] {
       overlays.push({ source: dir, target: dir, readonly: true });
     }
   }
-  return [{ source, target: source, readonly: false }, ...overlays];
+  return overlays;
+}
+
+/** The canonical read-write at its own path, under the agent overlays. */
+export function refreshSandboxMounts(source: string): SandboxMount[] {
+  return [{ source, target: source, readonly: false }, ...canonicalGitOverlays(path.join(source, '.git'))];
 }
 
 /**

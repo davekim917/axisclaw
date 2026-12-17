@@ -5,17 +5,16 @@
  * and the checkout is kept.
  */
 import { createHash } from 'crypto';
-import fs from 'fs';
-import os from 'os';
-import path from 'path';
-import { fileURLToPath } from 'url';
 
 import { CONTAINER_IMAGE, DATA_DIR, GROUPS_DIR } from './config.js';
-import { provenBindSource, runSandbox, type SandboxMount } from './git-sandbox.js';
+import { provenUnderRoots, runSandboxedEntry, type SandboxMount } from './git-sandbox.js';
+import { linkedCanonicalGitDir } from './checkout-proof.js';
 import { log } from './log.js';
 
 export interface CheckoutProofRequest {
   path: string;
+  /** A clone is proved at scope `all`, a linked worktree at its HEAD. */
+  shape: 'clone' | 'linked';
   inheritedTags: ReadonlyMap<string, string> | null;
   liveTopic: boolean;
 }
@@ -38,49 +37,29 @@ export interface CheckoutProofs {
   close(): void;
 }
 
-/** The running build's own module dir (`dist/` in production, `src/` under a test), so a proof runs the deployed code. */
-const MODULE_FILE = fileURLToPath(import.meta.url);
-const MODULE_DIR = path.dirname(MODULE_FILE);
-const REPO_ROOT = path.dirname(MODULE_DIR);
-const SANDBOX_SOURCE_ROOT = '/opt/nanoclaw';
-const SANDBOX_MODULE_DIR = `${SANDBOX_SOURCE_ROOT}/${path.basename(MODULE_DIR)}`;
-const SANDBOX_REQUEST_DIR = '/opt/nanoclaw-request';
 /** Git's own per-command timeouts bound a proof; this bounds a wedged container, inside the repository lock. */
 const PROOF_SANDBOX_TIMEOUT_MS = 4 * 60 * 1000;
 
-/** `checkout` as a link-free bind source under the data or groups root it lies in, or null when it lies in neither. */
-function checkoutSource(checkout: string, roots: readonly string[]): string | null {
-  const resolved = path.resolve(checkout);
-  for (const root of roots) {
-    const rel = path.relative(fs.realpathSync(root), resolved);
-    if (rel === '' || rel.startsWith('..') || path.isAbsolute(rel)) continue;
-    return provenBindSource(root, ...rel.split(path.sep));
+/** The checkout, and for a linked worktree its canonical's .git, both read-only: a proof writes nothing. */
+export function checkoutProofDataMounts(
+  source: string,
+  shape: CheckoutProofRequest['shape'],
+  roots: readonly string[],
+): SandboxMount[] {
+  const mounts: SandboxMount[] = [{ source, target: source, readonly: true }];
+  if (shape === 'linked') {
+    const gitDir = linkedCanonicalGitDir(source);
+    const gitSource = gitDir === null ? null : provenUnderRoots(gitDir, roots);
+    if (gitSource === null) throw new Error(`linked worktree names no canonical under the data root: ${source}`);
+    mounts.push({ source: gitSource, target: gitSource, readonly: true });
   }
-  return null;
+  return mounts;
 }
 
-/** The running build, its dependencies, the request, and the checkout itself: all read-only. */
-export function checkoutProofMounts(source: string, requestDir: string): SandboxMount[] {
-  return [
-    { source: provenBindSource(REPO_ROOT, path.basename(MODULE_DIR)), target: SANDBOX_MODULE_DIR, readonly: true },
-    {
-      source: provenBindSource(REPO_ROOT, 'node_modules'),
-      target: `${SANDBOX_SOURCE_ROOT}/node_modules`,
-      readonly: true,
-    },
-    { source: requestDir, target: SANDBOX_REQUEST_DIR, readonly: true },
-    { source, target: source, readonly: true },
-  ];
-}
-
-function parseProof(stdout: string): CheckoutProof {
-  const line = stdout
-    .split('\n')
-    .reverse()
-    .find((candidate) => candidate.startsWith('RESULT '));
-  if (!line) throw new Error('checkout proof sandbox printed no result');
-  const parsed = JSON.parse(line.slice('RESULT '.length)) as Partial<CheckoutProof>;
+function parseProof(value: unknown): CheckoutProof {
+  const parsed = value as Partial<CheckoutProof> | null;
   if (
+    !parsed ||
     typeof parsed.ok !== 'boolean' ||
     typeof parsed.reason !== 'string' ||
     (parsed.path !== undefined && typeof parsed.path !== 'string')
@@ -99,39 +78,30 @@ export async function proveCheckoutInSandbox(
   roots: readonly string[] = [DATA_DIR, GROUPS_DIR],
   image: string = CONTAINER_IMAGE,
 ): Promise<CheckoutProof> {
-  let requestDir: string | null = null;
   try {
-    const source = checkoutSource(request.path, roots);
+    const source = provenUnderRoots(request.path, roots);
     if (source === null) return { ok: false, reason: 'proof-path-outside-roots' };
-    const tmp = fs.realpathSync(os.tmpdir());
-    requestDir = provenBindSource(tmp, path.basename(fs.mkdtempSync(path.join(tmp, 'nanoclaw-proof-'))));
-    fs.writeFileSync(
-      path.join(requestDir, 'request.json'),
-      JSON.stringify({
+    return await runSandboxedEntry({
+      entry: 'checkout-proof-sandbox-entry',
+      request: {
         path: source,
+        shape: request.shape,
         inheritedTags: request.inheritedTags ? [...request.inheritedTags] : null,
         liveTopic: request.liveTopic,
-      }),
-    );
-    const stdout = await runSandbox({
+      },
+      mounts: checkoutProofDataMounts(source, request.shape, roots),
       name: `nanoclaw-git-sandbox-proof-${createHash('sha256').update(source).digest('hex').slice(0, 16)}`,
       image,
-      mounts: checkoutProofMounts(source, requestDir),
-      entrypoint: 'bun',
-      argv: [`${SANDBOX_MODULE_DIR}/checkout-proof-sandbox-entry${path.extname(MODULE_FILE)}`],
-      env: { HOME: '/tmp' },
       timeoutMs: PROOF_SANDBOX_TIMEOUT_MS,
       memory: '1g',
       pids: 128,
       cpus: '1',
+      parse: parseProof,
     });
-    return parseProof(stdout);
     // eslint-disable-next-line no-catch-all/no-catch-all -- refuse: a proof the sandbox could not give keeps the checkout
   } catch (err) {
     log.warn('Checkout proof sandbox failed; keeping the checkout', { path: request.path, err });
     return { ok: false, reason: PROOF_SANDBOX_FAILED };
-  } finally {
-    if (requestDir) fs.rmSync(requestDir, { recursive: true, force: true });
   }
 }
 
