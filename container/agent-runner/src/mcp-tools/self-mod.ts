@@ -24,8 +24,6 @@ import {
   agentChangeModelEffortsForProvider,
   isOpenCodeModelAlias,
   modelBelongsToProvider,
-  modelVocabularyProvider,
-  OPENCODE_MODEL_SLUG_RE,
   resolveOpenCodeModelAlias,
   sessionPinVocabulary,
   supportedEffortsForModel,
@@ -310,7 +308,8 @@ export const changeModel: McpToolDefinition = {
 
     // The pattern mirrors the host flag-parser's OPENCODE_VALID_MODEL_RE exactly (the container can't import it): a
     // looser check lets malformed slugs persist, after which splitModelSlug silently drops the model.
-    if (modelVocabularyProvider(provider) === 'opencode' && !OPENCODE_MODEL_SLUG_RE.test(slug) && !isOpenCodeModelAlias(slug)) {
+    const slugPattern = providerContract(provider).modelSlugPattern;
+    if (slugPattern && !slugPattern.test(slug) && !isOpenCodeModelAlias(slug)) {
       return err(
         `"${slug}" is not a valid opencode model slug — use the provider-prefixed form ` +
           `(e.g. opencode-go/kimi-k2.7-code, nvidia/moonshotai/kimi-k2.6). Run list_models for exact ids.`,
