@@ -329,7 +329,7 @@
 ".github/labeler.yml":{"diff":636,"mode":"100644","sha256":"1e667ab51c6bd14b2a917d96eee5a8d823cae6b466333acc2bdacb9a57876bc8"},
 ".github/renovate.json":{"diff":37,"mode":"100644","sha256":null,"deleted":true},
 ".github/workflows/approve-agent-image.yml":{"diff":223,"mode":"100644","sha256":null,"deleted":true},
-".github/workflows/ci.yml":{"diff":227,"mode":"100644","sha256":"a5f14dcbebfc94dc8eeb0b635e9d167cdf20ccbfd84ebd2e49403e3010c320db"},
+".github/workflows/ci.yml":{"diff":233,"mode":"100644","sha256":"c9c7ac59910eda3ca54d3597857ba808436d3a4b6e40bdebc8c63df23bec7523"},
 ".github/workflows/label-pr.yml":{"diff":330,"mode":"100644","sha256":"41451568e453c90ffc73415148a59212a6101164bdb03358a187176d425a863c"},
 ".github/workflows/refresh-agent-image.yml":{"diff":197,"mode":"100644","sha256":null,"deleted":true},
 ".github/workflows/registry-skills.yml":{"diff":202,"mode":"100644","sha256":null,"deleted":true},
