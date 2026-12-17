@@ -1,3 +1,4 @@
+import { execFileSync } from 'child_process';
 import fs from 'fs';
 import path from 'path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -208,5 +209,39 @@ describe('commit and PR attribution', () => {
     fs.writeFileSync(file, JSON.stringify(s, null, 2) + '\n');
     initGroupFilesystem(ag, {});
     expect(JSON.parse(fs.readFileSync(file, 'utf-8')).attribution).toEqual({ commit: '', pr: '', sessionUrl: false });
+  });
+});
+
+describe('settings.json that an agent replaced with a link', () => {
+  it.each([
+    ['a JSON file outside', '{"env":{"KEEP":"1"}}\n'],
+    ['a non-JSON file outside', 'host config\n'],
+  ])('rewrites the group settings in place and leaves %s untouched', async (_label, outside) => {
+    const ag = await makeGroup(`ag-link-${outside.length}`);
+    initGroupFilesystem(ag, {});
+    const shared = path.join(TEST_ROOT, 'data', 'v2-sessions', ag.id, '.claude-shared');
+    const target = path.join(TEST_ROOT, `host-file-${outside.length}`);
+    fs.writeFileSync(target, outside);
+    fs.rmSync(path.join(shared, 'settings.json'));
+    fs.symlinkSync(target, path.join(shared, 'settings.json'));
+
+    initGroupFilesystem(ag, {});
+
+    expect(fs.readFileSync(target, 'utf8')).toBe(outside);
+    expect(fs.lstatSync(path.join(shared, 'settings.json')).isFile()).toBe(true);
+    const settings = JSON.parse(fs.readFileSync(path.join(shared, 'settings.json'), 'utf8'));
+    expect(settings.env.CLAUDE_CODE_DISABLE_AUTO_MEMORY).toBe('1');
+  });
+
+  it('never blocks on a FIFO at settings.json', async () => {
+    const ag = await makeGroup('ag-fifo');
+    initGroupFilesystem(ag, {});
+    const shared = path.join(TEST_ROOT, 'data', 'v2-sessions', ag.id, '.claude-shared');
+    fs.rmSync(path.join(shared, 'settings.json'));
+    execFileSync('mkfifo', [path.join(shared, 'settings.json')]);
+
+    initGroupFilesystem(ag, {});
+
+    expect(fs.lstatSync(path.join(shared, 'settings.json')).isFile()).toBe(true);
   });
 });

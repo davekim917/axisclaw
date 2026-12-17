@@ -123,6 +123,7 @@ import { applyWorkgroupNetwork, assertSurvivorNetwork, assertWorkgroupNetwork } 
 import {
   assertNoLinkInDirectoryChain,
   assertRealDirectory,
+  ensureRealDirectoryChain,
   removeUntrustedPathEntry,
   replaceUntrustedDirectory,
   replaceUntrustedFile,
@@ -3293,9 +3294,8 @@ function isHostStateFailure(err: unknown): err is Error {
  * A session-owned CODEX_HOME for one container login: a generated config.toml and links into the login's mounted
  * credential directory. Its rollouts stay in the session; nothing of a host Codex home reaches it.
  */
-export function stageCodexHome(runtimeHostPath: string, account: CodexAccount): VolumeMount[] {
-  fs.mkdirSync(runtimeHostPath, { recursive: true });
-  assertRealDirectory(runtimeHostPath);
+export function stageCodexHome(sessionRoot: string, home: readonly string[], account: CodexAccount): VolumeMount[] {
+  const runtimeHostPath = ensureRealDirectoryChain(sessionRoot, ...home);
   removeUntrustedPathEntry(runtimeHostPath, 'plugins');
   removeCodexRemoteCatalog(runtimeHostPath);
   removeUntrustedPathEntry(runtimeHostPath, '.tmp');
@@ -3383,7 +3383,8 @@ export async function codexLoginMounts(opts: {
         const staged = ownsThis
           ? []
           : stageCodexHome(
-              path.join(opts.sessionRoot, index === 0 ? 'codex-peer' : path.join('codex-fallbacks', String(index))),
+              opts.sessionRoot,
+              index === 0 ? ['codex-peer'] : ['codex-fallbacks', String(index)],
               account,
             );
         if (ownsThis && opts.primaryHome) linkCodexLogin(opts.primaryHome, account);
@@ -3574,8 +3575,7 @@ async function writeCapabilitiesSnapshot(
 ): Promise<void> {
   try {
     const rendered = await renderCapabilitiesSnapshot(agentGroupId, sessionMessagingGroupId, workgroupId);
-    const outPath = path.join(sessionDir(agentGroupId, sessionId), 'capabilities.json');
-    fs.writeFileSync(outPath, rendered);
+    replaceUntrustedFile(sessionDir(agentGroupId, sessionId), 'capabilities.json', rendered);
   } catch (err) {
     log.warn('Failed to write capabilities snapshot', { err });
   }
@@ -4034,20 +4034,6 @@ export async function buildMounts(
     const skillSymlinksStartedAt = Date.now();
     syncSkillSymlinks(claudeDir, containerConfig);
     logSpawnStage('skill-symlinks', skillSymlinksStartedAt);
-
-    // Claude-only (other providers don't read ~/.claude/agents). Best-effort: a copy failure must not abort the spawn.
-    if (provider === 'claude') {
-      const workerAgentDefsStartedAt = Date.now();
-      try {
-        syncWorkerAgentDefs(claudeDir);
-      } catch (err) {
-        log.warn('Worker agent def sync failed — spawning without roster', {
-          group: agentGroup.id,
-          err: err instanceof Error ? err.message : String(err),
-        });
-      }
-      logSpawnStage('worker-agent-defs', workerAgentDefsStartedAt);
-    }
 
     const claudeMdStartedAt = Date.now();
     await composeGroupClaudeMd(agentGroup, provider, {
@@ -5089,10 +5075,9 @@ export function replaceClaudeNativeMemoryMount(
 
 /** Symlinks target container paths (/app/skills/<name>), so they dangle on the host by design. */
 function syncSkillSymlinks(claudeDir: string, containerConfig: import('./container-config.js').ContainerConfig): void {
-  const skillsDir = path.join(claudeDir, 'skills');
-  if (!fs.existsSync(skillsDir)) {
-    fs.mkdirSync(skillsDir, { recursive: true });
-  }
+  fs.mkdirSync(claudeDir, { recursive: true });
+  // Agent-writable through /home/node/.claude: a link here would carry the entries below into another directory.
+  const skillsDir = ensureRealDirectoryChain(claudeDir, 'skills');
 
   const desired = selectedSkillNames(containerConfig);
   const desiredSet = new Set(desired);
@@ -5131,59 +5116,6 @@ function syncSkillSymlinks(claudeDir: string, containerConfig: import('./contain
         },
       );
     }
-  }
-}
-
-/**
- * Every worker-def filename ever shipped. SECURITY: prune targets come ONLY from this in-source list, never from
- * `.claude-shared/agents/` (container-writable), or an agent could make the host delete an arbitrary path. When a
- * def is renamed or removed, add its OLD filename here so existing groups get it pruned.
- */
-const MANAGED_WORKER_DEFS = [
-  'worker-fast.md',
-  'worker.md',
-  'worker-high.md',
-  'worker-codex.md',
-  // Retired (renamed to worker-high.md).
-  'worker-opus.md',
-  // Retired: trunk ships no worker def; this list is the only thing that removes existing copies.
-  'worker-frontier.md',
-];
-
-// A stale user-scope `worker-high.md` shares its bare in-container name with the orchestrate plugin's live
-// `worker-high` shim; pruning it removes any ambiguity about which one a dispatch resolves to.
-
-/**
- * Copy trunk worker defs (container/agents/*.md) into .claude-shared/agents/; managed defs absent from trunk are
- * pruned, operator-added defs are untouched. Trunk ships NO defs, so a missing `container/agents/` must not return
- * early: that would never prune retired copies.
- */
-function syncWorkerAgentDefs(claudeDir: string): void {
-  const srcDir = path.join(process.cwd(), 'container', 'agents');
-  const dstDir = path.join(claudeDir, 'agents');
-  fs.mkdirSync(dstDir, { recursive: true });
-
-  let current: Set<string>;
-  try {
-    current = new Set(fs.readdirSync(srcDir).filter((e) => e.endsWith('.md')));
-  } catch (err) {
-    // ENOENT only (trunk ships no defs). Any other error is not an answer about trunk, and swallowing it would prune
-    // every managed def: rethrow so the caller spawns without touching the group's files.
-    if ((err as NodeJS.ErrnoException)?.code !== 'ENOENT') throw err;
-    current = new Set<string>();
-  }
-  // Names are compile-time constants, so no traversal is possible even though dstDir is container-writable.
-  for (const name of MANAGED_WORKER_DEFS) {
-    if (!current.has(name)) {
-      try {
-        fs.rmSync(path.join(dstDir, name), { force: true });
-      } catch {
-        /* e.g. a dir shadowing the name — skip; not worth aborting the spawn */
-      }
-    }
-  }
-  for (const entry of current) {
-    fs.copyFileSync(path.join(srcDir, entry), path.join(dstDir, entry));
   }
 }
 
@@ -6000,18 +5932,18 @@ export async function buildContainerArgs(
   if (workspaceHostRoot) {
     for (const mount of mounts) {
       if (!mount.containerPath.startsWith('/workspace/')) continue;
-      const stubPath = path.join(workspaceHostRoot, mount.containerPath.slice('/workspace/'.length));
+      const parts = path.posix.relative('/workspace', path.posix.normalize(mount.containerPath)).split('/');
+      const stubPath = path.join(workspaceHostRoot, ...parts);
       try {
-        if (fs.existsSync(stubPath)) continue;
+        if (fs.lstatSync(stubPath, { throwIfNoEntry: false })) continue;
         // statSync, not lstatSync: a symlink source (AGENTS.md -> CLAUDE.md) must stub as what it RESOLVES to, or
         // Docker fails the file bind with "not a directory".
         const sourceIsFile = fs.existsSync(mount.hostPath) && fs.statSync(mount.hostPath).isFile();
-        if (sourceIsFile) {
-          fs.mkdirSync(path.dirname(stubPath), { recursive: true });
-          fs.writeFileSync(stubPath, '');
-        } else {
-          fs.mkdirSync(stubPath, { recursive: true });
-        }
+        // The session dir is agent-writable: a link on the way would carry the stub to another directory.
+        const leaf = parts[parts.length - 1];
+        const parent = ensureRealDirectoryChain(workspaceHostRoot, ...parts.slice(0, -1));
+        if (sourceIsFile) fs.writeFileSync(path.join(parent, leaf), '', { flag: 'wx' });
+        else ensureRealDirectoryChain(parent, leaf);
       } catch (err) {
         log.warn('Failed to pre-create workspace mountpoint stub — Docker will create it root-owned', {
           stubPath,

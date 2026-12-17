@@ -11,7 +11,7 @@ import { describe, expect, it } from 'vitest';
 const PINNED: Record<string, number> = {
   'src/claude-md-compose.ts': 3,
   'src/codex-accounts.ts': 1,
-  'src/container-runner.ts': 6,
+  'src/container-runner.ts': 5,
   'src/daily-summary.ts': 1,
   'src/db/container-configs.ts': 1,
   'src/db/usage-trust.ts': 2,

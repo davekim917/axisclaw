@@ -2977,53 +2977,25 @@ describe('buildMounts agent surfaces', async () => {
   });
 });
 
-describe('worker agent def sync (orchestrator roster)', async () => {
-  const MANAGED_DEFS = [
-    'worker-fast.md',
-    'worker.md',
-    'worker-high.md',
-    'worker-opus.md',
-    'worker-codex.md',
-    'worker-frontier.md',
-  ];
-
-  it('prunes every managed def when trunk ships none, and preserves operator files', async () => {
+describe('worker agent defs reach a container through the plugin, never a host copy', async () => {
+  it('leaves .claude-shared/agents untouched, ships no trunk defs, and composes no roster fragment', async () => {
     const ag = group('ag-worker-defs', 'worker-defs');
     await createAgentGroup(ag);
     withWorkgroup(ag);
     await ensureContainerConfig(ag.id);
     initGroupFilesystem(ag, {});
-
     const agentsDir = path.join(DATA_DIR, 'v2-sessions', ag.id, '.claude-shared', 'agents');
-    // Seed: an operator-owned def, a specialized def, and every managed name
-    // this feature has ever shipped. Trunk ships no worker def at all now —
-    // delegation roles reach a container through the bootstrap plugin mount —
-    // so the whole managed set must go, `worker-frontier.md` included. Every
-    // group on this install has that file today; this prune is the only thing
-    // that removes it.
     fs.mkdirSync(agentsDir, { recursive: true });
     fs.writeFileSync(path.join(agentsDir, 'custom-op.md'), 'operator-owned\n');
-    for (const retired of MANAGED_DEFS) {
-      fs.writeFileSync(path.join(agentsDir, retired), 'old managed definition\n');
-    }
-    fs.writeFileSync(path.join(agentsDir, 'impeccable-reviewer.md'), 'specialized definition\n');
+    fs.writeFileSync(path.join(agentsDir, 'worker-frontier.md'), 'old managed definition\n');
 
     await buildMounts(ag, session('s-wd', ag.id), containerConfig(), 'claude', {});
 
-    // Operator file untouched.
-    expect(fs.readFileSync(path.join(agentsDir, 'custom-op.md'), 'utf-8')).toBe('operator-owned\n');
-    for (const retired of MANAGED_DEFS) {
-      expect(fs.existsSync(path.join(agentsDir, retired)), `${retired} should have been pruned`).toBe(false);
-    }
-    expect(fs.readFileSync(path.join(agentsDir, 'impeccable-reviewer.md'), 'utf8')).toBe('specialized definition\n');
-    // Trunk must really ship nothing: a def re-added to container/agents/ is a
-    // roster this prune would then have to copy rather than remove, and the
-    // assertions above would silently stop meaning what they say.
+    expect(fs.readdirSync(agentsDir).sort()).toEqual(['custom-op.md', 'worker-frontier.md']);
     const trunkDefs = fs.existsSync(path.join(process.cwd(), 'container', 'agents'))
       ? fs.readdirSync(path.join(process.cwd(), 'container', 'agents')).filter((e) => e.endsWith('.md'))
       : [];
     expect(trunkDefs, 'container/agents/ must stay empty — delegation ships in the plugin').toEqual([]);
-    // The retired always-on roster fragment stays absent.
     expect(
       fs.existsSync(
         path.join(
@@ -3036,84 +3008,9 @@ describe('worker agent def sync (orchestrator roster)', async () => {
         ),
       ),
     ).toBe(false);
-    // The retired fragment is never composed for any provider.
     expect(fs.readFileSync(path.join(GROUPS_DIR, ag.folder, 'CLAUDE.md'), 'utf-8')).not.toContain(
       'module-orchestrator-workers.md',
     );
-  });
-
-  it('leaves the managed defs alone when the trunk source is unreadable, rather than pruning them', async () => {
-    // ENOENT means "trunk ships no defs" and prunes. Any other read failure is
-    // not an answer about what trunk ships, and treating it as one would turn
-    // an unreadable source directory into a destructive prune. The call site
-    // catches and spawns without the roster, so the group's files survive.
-    const ag = group('ag-worker-defs-eacces', 'worker-defs-eacces');
-    await createAgentGroup(ag);
-    withWorkgroup(ag);
-    await ensureContainerConfig(ag.id);
-    initGroupFilesystem(ag, {});
-
-    const agentsDir = path.join(DATA_DIR, 'v2-sessions', ag.id, '.claude-shared', 'agents');
-    fs.mkdirSync(agentsDir, { recursive: true });
-    fs.writeFileSync(path.join(agentsDir, 'worker-frontier.md'), 'old managed definition\n');
-
-    // Fail ONLY the trunk def dir; every other readdirSync on the spawn path
-    // must keep working, so the real implementation is captured before the spy
-    // replaces it and every other path delegates to it.
-    const real = fs.readdirSync;
-    const readdir = vi.spyOn(fs, 'readdirSync');
-    readdir.mockImplementation(((p: fs.PathLike, ...rest: never[]) => {
-      if (String(p).endsWith(path.join('container', 'agents'))) {
-        const err = new Error('EACCES: permission denied') as NodeJS.ErrnoException;
-        err.code = 'EACCES';
-        throw err;
-      }
-      return (real as (...a: never[]) => unknown)(p as never, ...rest);
-    }) as never);
-
-    try {
-      await buildMounts(ag, session('s-wd-eacces', ag.id), containerConfig(), 'claude', {});
-    } finally {
-      readdir.mockRestore();
-    }
-
-    expect(fs.existsSync(path.join(agentsDir, 'worker-frontier.md'))).toBe(true);
-  });
-
-  it('never deletes outside the agents dir even if a poisoned file is planted (F1 traversal guard)', async () => {
-    const ag = group('ag-worker-defs-sec', 'worker-defs-sec');
-    await createAgentGroup(ag);
-    withWorkgroup(ag);
-    await ensureContainerConfig(ag.id);
-    initGroupFilesystem(ag, {});
-
-    // A canary the old manifest-driven prune could have deleted via traversal.
-    const canary = path.join(DATA_DIR, 'canary-must-survive.txt');
-    fs.writeFileSync(canary, 'do not delete\n');
-    const agentsDir = path.join(DATA_DIR, 'v2-sessions', ag.id, '.claude-shared', 'agents');
-    fs.mkdirSync(agentsDir, { recursive: true });
-    // Container-writable state an agent could plant; prune must ignore it
-    // entirely (targets come only from the in-source MANAGED_WORKER_DEFS list).
-    fs.writeFileSync(
-      path.join(agentsDir, '.nanoclaw-managed.json'),
-      JSON.stringify(['../../../../canary-must-survive.txt']),
-    );
-
-    await buildMounts(ag, session('s-wd-sec', ag.id), containerConfig(), 'claude', {});
-
-    expect(fs.existsSync(canary)).toBe(true);
-  });
-
-  it('skips the worker-def sync when the spawn-resolved provider is codex', async () => {
-    const ag = group('ag-worker-defs-cx', 'worker-defs-cx');
-    await createAgentGroup(ag);
-    withWorkgroup(ag);
-    await ensureContainerConfig(ag.id);
-    initGroupFilesystem(ag, {});
-
-    await buildMounts(ag, session('s-wd-cx', ag.id), containerConfig(), 'codex', {});
-
-    expect(fs.existsSync(path.join(DATA_DIR, 'v2-sessions', ag.id, '.claude-shared', 'agents'))).toBe(false);
   });
 });
 
@@ -4219,5 +4116,125 @@ describe('credential staging root', () => {
     );
     expect(tree(external)).toEqual(before);
     expect(fs.existsSync(path.join(root, 'aws'))).toBe(false);
+  });
+});
+
+describe('host writes into agent-writable session trees never follow a link', () => {
+  async function spawnable(folder: string) {
+    const ag = group(`ag-${folder}`, folder);
+    await createAgentGroup(ag);
+    withWorkgroup(ag);
+    await ensureContainerConfig(ag.id);
+    initGroupFilesystem(ag, {});
+    const sess = session(`s-${folder}`, ag.id);
+    return { ag, sess, sessPath: sessionDir(ag.id, sess.id) };
+  }
+
+  it.each([
+    [
+      'the shared Claude projects directory',
+      (agId: string) => path.join(DATA_DIR, 'v2-sessions', agId, '.claude-shared', 'projects'),
+    ],
+    [
+      'the session Claude projects directory',
+      (agId: string) => path.join(DATA_DIR, 'v2-sessions', agId, 's-link-projects-' + agId.length, '.claude-projects'),
+    ],
+  ])('refuses a linked %s before creating anything inside it', async (label, planted) => {
+    const folder = `link-projects-${label.length}`;
+    const target = path.join(TEST_ROOT, `${folder}-elsewhere`);
+    fs.mkdirSync(target, { recursive: true });
+    const ag = group(`ag-${folder}`, folder);
+    await createAgentGroup(ag);
+    withWorkgroup(ag);
+    await ensureContainerConfig(ag.id);
+    initGroupFilesystem(ag, {});
+    const sess = session(`s-link-projects-${ag.id.length}`, ag.id);
+    const link = planted(ag.id);
+    fs.mkdirSync(path.dirname(link), { recursive: true });
+    fs.rmSync(link, { recursive: true, force: true });
+    fs.symlinkSync(target, link);
+
+    await expect(buildMounts(ag, sess, containerConfig(), 'claude', {})).rejects.toThrow(
+      `${link} is a link to ${target}`,
+    );
+    expect(fs.readdirSync(target)).toEqual([]);
+  });
+
+  it('refuses a linked shared skills directory before syncing a skill into it', async () => {
+    const { ag, sess } = await spawnable('link-skills-sync');
+    const target = path.join(TEST_ROOT, 'link-skills-sync-elsewhere');
+    fs.mkdirSync(target, { recursive: true });
+    fs.writeFileSync(path.join(target, 'keep'), 'fixture');
+    fs.symlinkSync('/nowhere', path.join(target, 'stale-skill'));
+    const shared = path.join(DATA_DIR, 'v2-sessions', ag.id, '.claude-shared');
+    fs.rmSync(path.join(shared, 'skills'), { recursive: true, force: true });
+    fs.symlinkSync(target, path.join(shared, 'skills'));
+
+    await expect(buildMounts(ag, sess, containerConfig(), 'claude', {})).rejects.toThrow(
+      `${path.join(shared, 'skills')} is a link to ${target}`,
+    );
+    expect(fs.readdirSync(target).sort()).toEqual(['keep', 'stale-skill']);
+  });
+
+  it('prunes and copies nothing through a linked shared agents directory', async () => {
+    const { ag, sess } = await spawnable('link-agents-sync');
+    const target = path.join(TEST_ROOT, 'link-agents-sync-elsewhere');
+    fs.mkdirSync(target, { recursive: true });
+    fs.writeFileSync(path.join(target, 'worker.md'), 'host file');
+    const shared = path.join(DATA_DIR, 'v2-sessions', ag.id, '.claude-shared');
+    fs.rmSync(path.join(shared, 'agents'), { recursive: true, force: true });
+    fs.symlinkSync(target, path.join(shared, 'agents'));
+
+    await buildMounts(ag, sess, containerConfig(), 'claude', {});
+
+    expect(fs.readdirSync(target)).toEqual(['worker.md']);
+    expect(fs.readFileSync(path.join(target, 'worker.md'), 'utf8')).toBe('host file');
+  });
+
+  it('composes CLAUDE.md without opening a link planted at the composer temp name', async () => {
+    const { ag, sess } = await spawnable('link-compose');
+    const outside = path.join(TEST_ROOT, 'link-compose-host-file');
+    fs.writeFileSync(outside, 'host file');
+    const groupDir = path.join(GROUPS_DIR, 'link-compose');
+    fs.symlinkSync(outside, path.join(groupDir, `CLAUDE.md.tmp-${process.pid}`));
+
+    await buildMounts(ag, sess, containerConfig(), 'claude', {});
+
+    expect(fs.readFileSync(outside, 'utf8')).toBe('host file');
+    expect(fs.lstatSync(path.join(groupDir, 'CLAUDE.md')).isFile()).toBe(true);
+  });
+
+  it('builds the central projection in the session dir, never through a dangling link at its name', async () => {
+    const { ag, sess, sessPath } = await spawnable('link-central');
+    const outside = path.join(TEST_ROOT, 'link-central-elsewhere');
+    fs.mkdirSync(outside, { recursive: true });
+    fs.mkdirSync(sessPath, { recursive: true });
+    fs.symlinkSync(path.join(outside, 'created.db'), path.join(sessPath, 'central.db'));
+
+    await buildMounts(ag, sess, containerConfig(), 'claude', {});
+
+    expect(fs.readdirSync(outside)).toEqual([]);
+    expect(fs.lstatSync(path.join(sessPath, 'central.db')).isFile()).toBe(true);
+  });
+
+  it('creates a workspace mountpoint stub only in the session dir, never through a link on its way', async () => {
+    const { ag, sess, sessPath } = await spawnable('link-stub');
+    const target = path.join(TEST_ROOT, 'link-stub-elsewhere');
+    fs.mkdirSync(target, { recursive: true });
+    const source = path.join(TEST_ROOT, 'link-stub-source');
+    fs.mkdirSync(source, { recursive: true });
+    fs.writeFileSync(path.join(source, 'file.md'), 'x');
+    fs.mkdirSync(sessPath, { recursive: true });
+    fs.symlinkSync(target, path.join(sessPath, 'linked'));
+    const mounts = [
+      { hostPath: sessPath, containerPath: '/workspace', readonly: false },
+      { hostPath: source, containerPath: '/workspace/linked/inner', readonly: true },
+      { hostPath: path.join(source, 'file.md'), containerPath: '/workspace/real/nested/file.md', readonly: true },
+    ];
+
+    await buildContainerArgs(mounts, 'link-stub', sess.id, ag, containerConfig(), 'claude', {});
+
+    expect(fs.readdirSync(target)).toEqual([]);
+    expect(fs.lstatSync(path.join(sessPath, 'real', 'nested', 'file.md')).isFile()).toBe(true);
   });
 });

@@ -10,6 +10,7 @@ import { onHostShutdown, onHostStart } from './host-lifecycle.js';
 import { log } from './log.js';
 import { refreshCanonicalFromLocalRefs } from './modules/repository-workspaces/index.js';
 import { discoverCanonicalRepositories, repositoriesRoot, repositoryCoordinationDir } from './repository-workspaces.js';
+import { writeFileAtomic } from './fs-safety.js';
 
 const FRESHNESS_INTERVAL_MS = 10 * 60 * 1000;
 const STARTUP_DELAY_MS = 90_000;
@@ -57,17 +58,7 @@ function writeState(target: CanonicalRefreshTarget, state: CanonicalRefreshState
   const directory = repositoryCoordinationDir(target.workgroupId, target.repo, dataDir);
   fs.mkdirSync(directory, { recursive: true, mode: 0o700 });
   const file = path.join(directory, 'refresh.json');
-  const temp = `${file}.tmp-${process.pid}`;
-  try {
-    fs.writeFileSync(temp, `${JSON.stringify(state, null, 2)}\n`, { mode: 0o600 });
-    fs.renameSync(temp, file);
-  } finally {
-    try {
-      fs.unlinkSync(temp);
-    } catch {
-      // Published or never created.
-    }
-  }
+  writeFileAtomic(file, `${JSON.stringify(state, null, 2)}\n`, { mode: 0o600 });
 }
 
 export async function refreshOne(

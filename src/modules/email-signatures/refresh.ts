@@ -8,6 +8,7 @@ import { promisify } from 'node:util';
 import { DATA_DIR } from '../../config.js';
 import { log } from '../../log.js';
 import { hostInboundDirFor } from '../mailbox/index.js';
+import { writeFileAtomic } from '../../fs-safety.js';
 
 const execFileP = promisify(execFile);
 
@@ -90,9 +91,7 @@ function recordedMailbox(file: string): { credentialsSha256: string; mailbox: st
 }
 
 function writeAtomically(target: string, content: string): void {
-  const staging = `${target}.tmp-${process.pid}`;
-  fs.writeFileSync(staging, content, { mode: 0o644 });
-  fs.renameSync(staging, target);
+  writeFileAtomic(target, content, { mode: 0o644 });
 }
 
 /**

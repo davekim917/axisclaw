@@ -20,6 +20,7 @@ import { SELF_HEAL_ENABLED, SELF_HEAL_TAKEOVER_ENABLED } from '../../config.js';
 import { readContainedFile } from '../../contained-fs.js';
 import { log } from '../../log.js';
 import { claimsBaseDir, declaresItselfFinished } from './escalation.js';
+import { writeFileAtomic } from '../../fs-safety.js';
 
 /** The sweep calls this every tick; the throttle lives here. */
 export const SELF_HEAL_SCAN_INTERVAL_MS = 10 * 60 * 1000;
@@ -360,9 +361,7 @@ function stampClaim(root: string, workgroupId: string, slug: string, patch: Reco
     throw new Error(`self-heal: cannot stamp claim ${workgroupId}/${slug} — unreadable or escapes the workgroup`);
   }
   const raw = JSON.parse(found.text) as Record<string, unknown>;
-  const tmp = path.join(path.dirname(found.file), `.tmp.${path.basename(found.file)}.${process.pid}-${Date.now()}`);
-  fs.writeFileSync(tmp, JSON.stringify({ ...raw, ...patch }, null, 2));
-  fs.renameSync(tmp, found.file);
+  writeFileAtomic(found.file, JSON.stringify({ ...raw, ...patch }, null, 2));
 }
 
 interface WiredCandidate {

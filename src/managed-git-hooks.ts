@@ -12,7 +12,7 @@ import fs from 'fs';
 import path from 'path';
 
 import { DATA_DIR, REPO_ROOT } from './config.js';
-import { resolveContainedRealDirectory } from './fs-safety.js';
+import { writeFileAtomic, resolveContainedRealDirectory } from './fs-safety.js';
 import { log } from './log.js';
 import { repositoryConfigPath, safeGitConfigGet, safeGitConfigSet } from './safe-git.js';
 import { discoverCanonicalRepositories, repositoriesRoot } from './repository-workspaces.js';
@@ -53,30 +53,7 @@ function readSourceOrThrow(file: string): Buffer {
 }
 
 function atomicWriteInDir(dir: string, filename: string, content: Buffer, mode: number): void {
-  const dest = path.join(dir, filename);
-  const temp = path.join(dir, `${filename}.tmp-${process.pid}-${Date.now()}`);
-  try {
-    fs.writeFileSync(temp, content, { mode });
-    const fd = fs.openSync(temp, fs.constants.O_RDONLY);
-    try {
-      fs.fsyncSync(fd);
-    } finally {
-      fs.closeSync(fd);
-    }
-    fs.renameSync(temp, dest);
-  } finally {
-    try {
-      fs.unlinkSync(temp);
-    } catch {
-      // Published or never created.
-    }
-  }
-  const dirFd = fs.openSync(dir, fs.constants.O_RDONLY);
-  try {
-    fs.fsyncSync(dirFd);
-  } finally {
-    fs.closeSync(dirFd);
-  }
+  writeFileAtomic(path.join(dir, filename), content, { mode, fsyncDir: true });
 }
 
 /**

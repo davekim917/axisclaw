@@ -8,6 +8,7 @@ import {
 } from './claude-spawn-defaults.js';
 import { DATA_DIR, DEFAULT_AGENT_PROVIDER, GROUPS_DIR } from './config.js';
 import { stageGroupPersona, STANDING_INSTRUCTIONS_FILE } from './group-persona.js';
+import { replaceUntrustedFile } from './fs-safety.js';
 import { log } from './log.js';
 import { providerProvidesAgentSurfaces } from './providers/provider-container-registry.js';
 import { prepareWorkgroupMemoryMember } from './modules/workgroup/shared-dirs.js';
@@ -109,7 +110,14 @@ function entryExists(target: string): boolean {
 function ensureRequiredSettings(settingsFile: string): boolean {
   let settings: Record<string, unknown>;
   try {
-    settings = JSON.parse(fs.readFileSync(settingsFile, 'utf-8'));
+    // No-follow: the directory is agent-writable, and a sibling could swap in a link after the caller's lstat.
+    const fd = fs.openSync(settingsFile, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK);
+    try {
+      if (!fs.fstatSync(fd).isFile()) return false;
+      settings = JSON.parse(fs.readFileSync(fd, 'utf-8'));
+    } finally {
+      fs.closeSync(fd);
+    }
   } catch {
     return false;
   }
@@ -165,7 +173,11 @@ function ensureRequiredSettings(settingsFile: string): boolean {
     changed = true;
   }
   if (changed) {
-    fs.writeFileSync(settingsFile, JSON.stringify(settings, null, 2) + '\n');
+    replaceUntrustedFile(
+      path.dirname(settingsFile),
+      path.basename(settingsFile),
+      JSON.stringify(settings, null, 2) + '\n',
+    );
   }
   return changed;
 }
@@ -238,8 +250,9 @@ export function initGroupFilesystem(
     }
 
     const settingsFile = path.join(claudeDir, 'settings.json');
-    if (!fs.existsSync(settingsFile)) {
-      fs.writeFileSync(settingsFile, DEFAULT_SETTINGS_JSON);
+    // Agent-writable through /home/node/.claude: anything but a regular file is replaced, never written through.
+    if (!fs.lstatSync(settingsFile, { throwIfNoEntry: false })?.isFile()) {
+      replaceUntrustedFile(claudeDir, 'settings.json', DEFAULT_SETTINGS_JSON);
       initialized.push('settings.json');
     } else if (ensureRequiredSettings(settingsFile)) {
       initialized.push('settings.json (merged required keys)');

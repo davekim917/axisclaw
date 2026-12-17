@@ -1178,7 +1178,7 @@ describe('stageCodexHome', () => {
     const root = fs.mkdtempSync(path.join(os.tmpdir(), 'nanoclaw-codex-fb-runtime-'));
     const runtimeHome = path.join(root, 'session', 'fallback-1');
     try {
-      const mounts = stageCodexHome(runtimeHome, account);
+      const mounts = stageCodexHome(root, ['session', 'fallback-1'], account);
 
       expect(mounts).toEqual([
         { hostPath: runtimeHome, containerPath: '/home/node/.codex-fallback-1', readonly: false },
@@ -1216,7 +1216,7 @@ describe('stageCodexHome', () => {
     fs.symlinkSync(path.join(outside, 'sessions'), path.join(runtimeHome, 'sessions'), 'dir');
 
     try {
-      stageCodexHome(runtimeHome, account);
+      stageCodexHome(root, ['session', 'fallback-1'], account);
       for (const victim of ['config-victim', 'auth-victim', 'hooks-victim', 'lock-victim']) {
         expect(fs.readFileSync(path.join(outside, victim), 'utf8')).toBe('keep');
       }
@@ -1234,7 +1234,7 @@ describe('stageCodexHome', () => {
       // A later spawn keeps the rollouts the last container wrote.
       const rollout = path.join(runtimeHome, 'sessions', 'rollout-1.jsonl');
       fs.writeFileSync(rollout, '{}\n');
-      stageCodexHome(runtimeHome, account);
+      stageCodexHome(root, ['session', 'fallback-1'], account);
       expect(fs.readFileSync(rollout, 'utf8')).toBe('{}\n');
     } finally {
       fs.rmSync(root, { recursive: true, force: true });
@@ -1248,7 +1248,29 @@ describe('stageCodexHome', () => {
     fs.mkdirSync(outside);
     fs.symlinkSync(outside, linkedRuntime, 'dir');
     try {
-      expect(() => stageCodexHome(linkedRuntime, account)).toThrow(/Unsafe runtime directory/);
+      expect(() => stageCodexHome(root, ['runtime-link'], account)).toThrow(/Unsafe runtime directory/);
+      expect(fs.readdirSync(outside)).toEqual([]);
+    } finally {
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  });
+});
+
+describe('stageCodexHome under a linked parent', () => {
+  it('creates and writes nothing through a linked fallbacks directory', () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'nanoclaw-codex-fb-parent-link-'));
+    const outside = path.join(root, 'outside');
+    fs.mkdirSync(path.join(root, 'session'), { recursive: true });
+    fs.mkdirSync(outside);
+    fs.symlinkSync(outside, path.join(root, 'session', 'codex-fallbacks'), 'dir');
+    try {
+      expect(() =>
+        stageCodexHome(path.join(root, 'session'), ['codex-fallbacks', '1'], {
+          hostHome: '/host/.codex-containers-secondary',
+          containerPath: '/home/node/.codex-fallback-1',
+          loginMountPath: '/home/node/.codex-logins/2',
+        }),
+      ).toThrow(`${path.join(root, 'session', 'codex-fallbacks')} is a link to ${outside}`);
       expect(fs.readdirSync(outside)).toEqual([]);
     } finally {
       fs.rmSync(root, { recursive: true, force: true });

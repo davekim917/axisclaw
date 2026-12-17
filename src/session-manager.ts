@@ -20,7 +20,7 @@ import { isSafeAttachmentName } from './attachment-safety.js';
 import type { OutboundFile } from './channels/adapter.js';
 import { DATA_DIR } from './config.js';
 import { assertChannelRoutingConsistency } from './delivery.js';
-import { unsafeChainEntry } from './fs-safety.js';
+import { ensureRealDirectoryChain, unsafeChainEntry } from './fs-safety.js';
 import { ensureContainedInboxDir, isPathInside } from './inbox-safety.js';
 import {
   stripPlatformMessageId,
@@ -245,10 +245,19 @@ export function groupClaudeMemoryDir(agentGroupId: string): string {
  * AS ROOT, transcripts would silently fail to persist, and resume would start fresh. chown is best-effort.
  */
 export function prepareSessionClaudeDir(agentGroupId: string, sessionId: string): void {
-  const projectsDir = sessionClaudeProjectsDir(agentGroupId, sessionId);
-  fs.mkdirSync(projectsDir, { recursive: true });
+  // The session dir is agent-writable at /workspace: a link at either level would carry the mount source elsewhere.
+  const projectsDir = ensureRealDirectoryChain(
+    sessionDir(agentGroupId, sessionId),
+    path.basename(path.dirname(sessionClaudeProjectsDir(agentGroupId, sessionId))),
+    CLAUDE_CODE_PROJECTS_DIR,
+  );
+  // `.claude-shared` is agent-writable at /home/node/.claude, so its directories are made without following a link.
+  // The `memory` leaf may be the host's own link into the workgroup's memory, and is only created when absent.
   const memoryDir = groupClaudeMemoryDir(agentGroupId);
-  fs.mkdirSync(memoryDir, { recursive: true });
+  const agentRoot = path.join(DATA_DIR, 'v2-sessions', agentGroupId);
+  fs.mkdirSync(agentRoot, { recursive: true });
+  ensureRealDirectoryChain(agentRoot, ...path.relative(agentRoot, path.dirname(memoryDir)).split(path.sep));
+  if (!fs.lstatSync(memoryDir, { throwIfNoEntry: false })) fs.mkdirSync(memoryDir);
 
   // Creates dirs and copies NOTHING: do not reintroduce a copy from the group-shared `.claude-shared/projects/`.
 

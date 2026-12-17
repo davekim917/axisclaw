@@ -20,6 +20,7 @@ import { resolveGitHubToken } from './github-token.js';
 import { onHostShutdown, onHostStart } from './host-lifecycle.js';
 import { log } from './log.js';
 import type { AgentGroup, MessagingGroup } from './types.js';
+import { writeFileAtomic } from './fs-safety.js';
 
 const TICK_INTERVAL_MS = 5 * 60 * 1000;
 const STARTUP_DELAY_MS = 60_000;
@@ -618,9 +619,7 @@ function readState(): State {
 function writeState(state: State): void {
   try {
     if (!fs.existsSync(DATA_DIR)) fs.mkdirSync(DATA_DIR, { recursive: true });
-    const tmp = `${STATE_PATH}.tmp`;
-    fs.writeFileSync(tmp, JSON.stringify(state, null, 2) + '\n');
-    fs.renameSync(tmp, STATE_PATH);
+    writeFileAtomic(STATE_PATH, JSON.stringify(state, null, 2) + '\n');
   } catch (err) {
     log.error('Daily summary: failed to write state', { err });
   }

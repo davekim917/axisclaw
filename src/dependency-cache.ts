@@ -17,6 +17,7 @@ import path from 'path';
 import { CONTAINER_IMAGE } from './config.js';
 import { CONTAINER_RUNTIME_BIN } from './container-runtime.js';
 import { log } from './log.js';
+import { writeFileAtomic } from './fs-safety.js';
 
 export const DEPENDENCY_CACHE_DIRNAME = 'dependency-cache';
 /**
@@ -1082,11 +1083,8 @@ function touchLastLinked(pass: DependencyCachePass, entryDir: string, sealed: Se
   const last = Date.parse(sealed.lastLinkedAt);
   if (Number.isFinite(last) && pass.now - last < LAST_LINKED_REFRESH_MS) return;
   const updated: SealedRecord = { ...sealed, lastLinkedAt: new Date(pass.now).toISOString() };
-  const tmp = path.join(entryDir, `${SEALED_FILE}.tmp`);
   try {
-    fs.writeFileSync(tmp, JSON.stringify(updated));
-    fs.chmodSync(tmp, 0o444);
-    fs.renameSync(tmp, path.join(entryDir, SEALED_FILE));
+    writeFileAtomic(path.join(entryDir, SEALED_FILE), JSON.stringify(updated), { mode: 0o444 });
   } catch (err) {
     log.warn('dependency-cache: could not record lastLinkedAt', { entry: entryDir, err: errorMessage(err) });
   }

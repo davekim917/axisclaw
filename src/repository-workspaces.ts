@@ -6,7 +6,7 @@
  * they never choose a workgroup or canonical host path themselves.
  */
 import { execFileSync } from 'child_process';
-import { createHash, randomBytes } from 'crypto';
+import { createHash } from 'crypto';
 import fs from 'fs';
 import path from 'path';
 
@@ -14,6 +14,7 @@ import { readCanonicalCommondir, type CanonicalCommondirState } from './canonica
 import { DATA_DIR } from './config.js';
 import { ensureLockFile, withFileLock } from './file-lock.js';
 import { safeGitArgs, safeGitEnv } from './safe-git.js';
+import { writeFileAtomic } from './fs-safety.js';
 
 const SAFE_SEGMENT = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
 const TASK_THREAD_PREFIX = 'system:tasks:';
@@ -322,29 +323,7 @@ export function writeTransferTombstone(
 /** Durable JSON write: temp file, fsync, rename, fsync of the parent directory. */
 export function atomicJson(file: string, value: unknown): void {
   fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
-  const temp = `${file}.tmp-${process.pid}-${randomBytes(8).toString('hex')}`;
-  try {
-    fs.writeFileSync(temp, `${JSON.stringify(value, null, 2)}\n`, { mode: 0o600 });
-    const fd = fs.openSync(temp, fs.constants.O_RDONLY);
-    try {
-      fs.fsyncSync(fd);
-    } finally {
-      fs.closeSync(fd);
-    }
-    fs.renameSync(temp, file);
-    const parentFd = fs.openSync(path.dirname(file), fs.constants.O_RDONLY);
-    try {
-      fs.fsyncSync(parentFd);
-    } finally {
-      fs.closeSync(parentFd);
-    }
-  } finally {
-    try {
-      fs.unlinkSync(temp);
-    } catch {
-      // Published or never created.
-    }
-  }
+  writeFileAtomic(file, `${JSON.stringify(value, null, 2)}\n`, { mode: 0o600, fsyncDir: true });
 }
 
 export function fsyncDirectories(...directories: string[]): void {
@@ -585,29 +564,7 @@ export function writeOriginPin(
 
   const file = originPinPath(workgroupId, repo, dataDir);
   fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
-  const temp = `${file}.tmp-${process.pid}-${randomBytes(8).toString('hex')}`;
-  let fd: number | null = null;
-  try {
-    fd = fs.openSync(temp, 'wx', 0o600);
-    fs.writeFileSync(fd, `${JSON.stringify(pin, null, 2)}\n`, 'utf8');
-    fs.fsyncSync(fd);
-    fs.closeSync(fd);
-    fd = null;
-    fs.renameSync(temp, file);
-    const parentFd = fs.openSync(path.dirname(file), fs.constants.O_RDONLY | fs.constants.O_DIRECTORY);
-    try {
-      fs.fsyncSync(parentFd);
-    } finally {
-      fs.closeSync(parentFd);
-    }
-  } finally {
-    if (fd !== null) fs.closeSync(fd);
-    try {
-      fs.unlinkSync(temp);
-    } catch {
-      // Already atomically published or never created.
-    }
-  }
+  writeFileAtomic(file, `${JSON.stringify(pin, null, 2)}\n`, { mode: 0o600, fsyncDir: true });
 }
 
 // Checkout layout: `worktrees/<repo>` is the primary checkout, `worktrees/<repo>@<slug>` any other branch's.
@@ -800,21 +757,8 @@ export function checkoutInheritedTagsPath(checkoutPath: string): string {
 export function writeCheckoutInheritedTags(checkoutPath: string, identity: string, forEachRef: string): void {
   const file = checkoutInheritedTagsPath(checkoutPath);
   fs.mkdirSync(path.dirname(file), { recursive: true });
-  const tmp = `${file}.${process.pid}.${Date.now()}.tmp`;
   const tags = forEachRef === '' || forEachRef.endsWith('\n') ? forEachRef : `${forEachRef}\n`;
-  try {
-    const fd = fs.openSync(tmp, 'wx', 0o644);
-    try {
-      fs.writeFileSync(fd, `clone ${identity}\n${tags}`, 'utf8');
-      fs.fsyncSync(fd);
-    } finally {
-      fs.closeSync(fd);
-    }
-    fs.renameSync(tmp, file);
-  } catch (error) {
-    fs.rmSync(tmp, { force: true });
-    throw error;
-  }
+  writeFileAtomic(file, `clone ${identity}\n${tags}`, { mode: 0o644 });
 }
 
 /** Recorded tags for the clone at `checkoutPath`; null (no exemption) when absent, unreadable, for another clone, or malformed. */

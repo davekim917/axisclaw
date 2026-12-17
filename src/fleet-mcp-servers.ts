@@ -9,6 +9,7 @@ import path from 'path';
 import { DATA_DIR } from './config.js';
 import { validateMcpServerName, validateMcpServers, type McpServerConfig } from './container-config.js';
 import { DEFAULT_FLEET_MCP_SERVERS } from './fleet-mcp-default-servers.js';
+import { writeFileAtomic } from './fs-safety.js';
 
 export const FLEET_MCP_SERVERS_PATH = path.join(DATA_DIR, 'fleet-mcp-servers.json');
 
@@ -158,9 +159,7 @@ export function updateFleetMcpServers(
   const validated = validateInheritedMcpServers(servers, FLEET_WHERE);
   const file: FleetMcpServersFile = { version: 1, mcpServers: validated };
   fs.mkdirSync(path.dirname(FLEET_MCP_SERVERS_PATH), { recursive: true });
-  const tmp = `${FLEET_MCP_SERVERS_PATH}.tmp`;
-  fs.writeFileSync(tmp, JSON.stringify(file, null, 2) + '\n');
-  fs.renameSync(tmp, FLEET_MCP_SERVERS_PATH);
+  writeFileAtomic(FLEET_MCP_SERVERS_PATH, JSON.stringify(file, null, 2) + '\n');
   return servers;
 }
 

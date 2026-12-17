@@ -665,6 +665,22 @@ describe('claim-first spawn', () => {
     expect(retired).toBeGreaterThan(spawned);
   });
 
+  it('writes the capabilities snapshot in place of a planted link, leaving the link target untouched', async () => {
+    const id = 'sess-caps-link';
+    await seedSession(id);
+    const outside = path.join(path.dirname(TEST_DATA_DIR), 'caps-outside.txt');
+    fsNode.writeFileSync(outside, 'host file');
+    const snapshot = path.join(TEST_DATA_DIR, 'v2-sessions', AGENT_GROUP_ID, id, 'capabilities.json');
+    fsNode.symlinkSync(outside, snapshot);
+
+    expect(await wakeContainer(callerSnapshot(id)), wakeFailures().join(', ')).toBe(true);
+    await waitForFinalize(id);
+
+    expect(fsNode.readFileSync(outside, 'utf8')).toBe('host file');
+    expect(fsNode.lstatSync(snapshot).isFile()).toBe(true);
+    expect(Object.keys(JSON.parse(fsNode.readFileSync(snapshot, 'utf8'))).length).toBeGreaterThan(0);
+  });
+
   it('a spawn claims before it touches session runtime state', async () => {
     await seedSession('sess-order');
 

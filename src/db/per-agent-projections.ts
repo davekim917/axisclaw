@@ -757,7 +757,8 @@ export function buildCentralProjection(
   }
   // Same sidecar discipline as the archive projection.
   removeStaleProjectionSidecars(dstPath);
-  if (fs.existsSync(dstPath)) fs.unlinkSync(dstPath);
+  // rmSync unlinks a dangling link, which existsSync reports as absent and SQLite would then create through.
+  fs.rmSync(dstPath, { force: true });
   const dst = new Database(dstPath);
   // FK targets (agent_groups, users) are absent from the projection, so enforcement is off.
   dst.pragma('foreign_keys = OFF');
@@ -853,7 +854,7 @@ export function buildCentralProjection(
 }
 
 function writeEmptyCentral(dstPath: string): void {
-  if (fs.existsSync(dstPath)) fs.unlinkSync(dstPath);
+  fs.rmSync(dstPath, { force: true });
   const db = new Database(dstPath);
   try {
     // Minimal schemas matching the container's backlog.ts queries.

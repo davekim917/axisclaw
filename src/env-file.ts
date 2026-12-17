@@ -3,9 +3,9 @@
  * matched quotes stripped, empty reads as absent): everything written here is read back through that parser. Writes
  * replace the key's line in place and preserve every other line. Values include live credentials: never log them.
  */
-import { randomUUID } from 'node:crypto';
 import fs from 'fs';
 import path from 'path';
+import { writeFileAtomic } from './fs-safety.js';
 
 function envPath(rootDir: string): string {
   return path.join(rootDir, '.env');
@@ -73,19 +73,7 @@ export function upsertEnvKeys(rootDir: string, values: Record<string, string>): 
     text = replaced ? next.join('\n') : text + (text.endsWith('\n') || text === '' ? '' : '\n') + line + '\n';
   }
   const target = envPath(rootDir);
-  const temporary = `${target}.${randomUUID()}.tmp`;
-  const fd = fs.openSync(temporary, 'wx', 0o600);
-  try {
-    try {
-      fs.writeFileSync(fd, text);
-      fs.fsyncSync(fd);
-    } finally {
-      fs.closeSync(fd);
-    }
-    fs.renameSync(temporary, target);
-  } finally {
-    fs.rmSync(temporary, { force: true });
-  }
+  writeFileAtomic(target, text, { mode: 0o600 });
 }
 
 /**

@@ -24,6 +24,7 @@ import { getDb } from './db/connection.js';
 import { log } from './log.js';
 import { loadPluginScopes, pluginAllowedForWorkgroup } from './plugin-scopes.js';
 import type { AgentGroup } from './types.js';
+import { writeFileAtomic } from './fs-safety.js';
 
 const STANDING_INSTRUCTIONS_FRAGMENT = 'standing-instructions.md';
 
@@ -323,7 +324,7 @@ export async function composeGroupClaudeMd(
     pushFragment(name);
   }
   const body = [...sections, ''].join('\n');
-  writeAtomic(path.join(groupDir, 'CLAUDE.md'), body);
+  writeFileAtomic(path.join(groupDir, 'CLAUDE.md'), body);
 
   // Same flat body for Codex/OpenCode, which do not expand @-references.
   const fullAgents = agentsDocOf(AGENTS_HEADER, sections);
@@ -334,12 +335,12 @@ export async function composeGroupClaudeMd(
   }
   const layout = options.instructionLayout;
   if (!layout) {
-    writeAtomic(path.join(groupDir, 'AGENTS.md'), fullAgents);
+    writeFileAtomic(path.join(groupDir, 'AGENTS.md'), fullAgents);
     return;
   }
   const { workspace, overflow } = splitAgentsDoc(sections, layout.maxBytesPerFile, group.folder);
-  writeAtomic(path.join(groupDir, 'AGENTS.md'), workspace);
-  writeAtomic(layout.overflowPath, overflow ?? '');
+  writeFileAtomic(path.join(groupDir, 'AGENTS.md'), workspace);
+  writeFileAtomic(layout.overflowPath, overflow ?? '');
 }
 
 const AGENTS_HEADER =
@@ -465,10 +466,4 @@ function removeStaleFragmentArtifacts(groupFolder: string, groupDir: string): vo
       group: groupFolder,
     });
   }
-}
-
-function writeAtomic(filePath: string, content: string): void {
-  const tmp = `${filePath}.tmp-${process.pid}`;
-  fs.writeFileSync(tmp, content);
-  fs.renameSync(tmp, filePath);
 }
