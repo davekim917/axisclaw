@@ -24,6 +24,7 @@ vi.mock('../../container-runner.js', async () => {
     isContainerRunning: vi.fn().mockReturnValue(false),
     getActiveContainerCount: vi.fn().mockReturnValue(0),
     killContainer: vi.fn(),
+    sessionContainerLacksInboundMount: () => false,
     // The real definition. The route hands its liveness proof to the wake path
     // rather than proving it before the call; it only builds the guard here.
     sessionStillActive: (sessionId: string) => async () => {
@@ -76,6 +77,11 @@ const { TEST_DIR } = vi.hoisted(() => ({ TEST_DIR: uniqueTmpRoot('test-a2a-route
 
 function now(): string {
   return new Date().toISOString();
+}
+
+/** `localPath` is `.inbound/<message>/<file>`; the host keeps that tree under the session's inbound root. */
+function inboundHostPath(agentGroupId: string, sessionId: string, localPath: string): string {
+  return path.join(TEST_DIR, 'v2-session-inbound', agentGroupId, sessionId, path.relative('.inbound', localPath));
 }
 
 function readPairedInboundTriggers(agentGroupId: string, sessionId: string) {
@@ -714,15 +720,15 @@ describe('routeAgentMessage return-path', () => {
     expect(parsed.attachments[0].name).toBe('report.pdf');
     expect(parsed.attachments[0].type).toBe('file');
 
-    // Verify actual file bytes were copied to the target inbox.
-    const targetPath = path.join(sessionDir(B, SB.id), parsed.attachments[0].localPath);
+    // Verify actual file bytes were copied to the target's inbound root.
+    const targetPath = inboundHostPath(B, SB.id, parsed.attachments[0].localPath);
     expect(fs.existsSync(targetPath)).toBe(true);
     expect(fs.readFileSync(targetPath, 'utf-8')).toBe('fake-pdf-bytes');
   });
 
-  /** Every file under a session's inbox tree, relative to it. */
+  /** Every file under a session's inbound root, relative to it. */
   function inboxFiles(agentGroupId: string, sessionId: string): string[] {
-    const root = path.join(sessionDir(agentGroupId, sessionId), 'inbox');
+    const root = path.join(TEST_DIR, 'v2-session-inbound', agentGroupId, sessionId);
     if (!fs.existsSync(root)) return [];
     const out: string[] = [];
     const walk = (dir: string, prefix: string): void => {
@@ -899,12 +905,10 @@ describe('routeAgentMessage return-path', () => {
     expect(parsed.attachments).toHaveLength(0);
   });
 
-  // #2828 — target-side symlink containment. A compromised target agent can
-  // write inside its own session dir; these tests prove it cannot redirect a
-  // forwarded attachment outside the session sandbox via a pre-placed symlink.
+  // A compromised target agent can write inside its own session dir; a link it pre-places there must not redirect a
+  // forwarded attachment.
 
-  it('file forwarding (#2828): skips a symlinked target inbox dir, writes nothing outside', async () => {
-    const warnSpy = vi.spyOn(log, 'warn');
+  it('file forwarding (#2828): a symlinked target inbox dir redirects nothing', async () => {
     const canaryDir = path.join(TEST_DIR, 'canary-outside-inbox');
     fs.mkdirSync(canaryDir, { recursive: true });
 
@@ -928,19 +932,16 @@ describe('routeAgentMessage return-path', () => {
       S1,
     );
 
-    // Message still routes — just with no attachments.
     const bRows = readPairedInboundTriggers(B, SB.id);
     expect(bRows).toHaveLength(1);
-    expect(JSON.parse(bRows[0].content).attachments).toHaveLength(0);
+    const [attachment] = JSON.parse(bRows[0].content).attachments;
+    expect(fs.readFileSync(inboundHostPath(B, SB.id, attachment.localPath), 'utf-8')).toBe('attacker-bytes');
 
     // Nothing was written through the symlink to the canary location.
     expect(fs.readdirSync(canaryDir)).toHaveLength(0);
-    expect(warnSpy).toHaveBeenCalled();
-    warnSpy.mockRestore();
   });
 
-  it('file forwarding (#2828): skips a symlinked inbox/<msgId> subdir, writes nothing outside', async () => {
-    const warnSpy = vi.spyOn(log, 'warn');
+  it('file forwarding (#2828): a symlinked inbox/<msgId> subdir redirects nothing', async () => {
     const canaryDir = path.join(TEST_DIR, 'canary-outside-subdir');
     fs.mkdirSync(canaryDir, { recursive: true });
 
@@ -961,14 +962,11 @@ describe('routeAgentMessage return-path', () => {
       { agentGroupId: B, sessionId: SB.id, messageId: targetMsgId },
     );
 
-    expect(attachments).toHaveLength(0);
+    expect(attachments.map((a) => a.localPath)).toEqual([`.inbound/${targetMsgId}/pwn.txt`]);
     expect(fs.readdirSync(canaryDir)).toHaveLength(0);
-    expect(warnSpy).toHaveBeenCalled();
-    warnSpy.mockRestore();
   });
 
-  it('file forwarding (#2828): refuses a pre-existing symlinked dst file (COPYFILE_EXCL)', async () => {
-    const warnSpy = vi.spyOn(log, 'warn');
+  it('file forwarding (#2828): a pre-existing symlinked dst file is not followed', async () => {
     const canaryFile = path.join(TEST_DIR, 'canary-dst-target.txt');
     fs.writeFileSync(canaryFile, 'original-canary');
 
@@ -991,12 +989,9 @@ describe('routeAgentMessage return-path', () => {
       { agentGroupId: B, sessionId: SB.id, messageId: targetMsgId },
     );
 
-    // The exclusive write failed → nothing forwarded.
-    expect(attachments).toHaveLength(0);
+    expect(attachments.map((a) => a.localPath)).toEqual([`.inbound/${targetMsgId}/doc.txt`]);
     // Canary file untouched (symlink not followed/overwritten).
     expect(fs.readFileSync(canaryFile, 'utf-8')).toBe('original-canary');
-    expect(warnSpy).toHaveBeenCalled();
-    warnSpy.mockRestore();
   });
 
   it('file forwarding (#2828 regression): a normal forward still works end-to-end', async () => {
@@ -1019,7 +1014,7 @@ describe('routeAgentMessage return-path', () => {
     const parsed = JSON.parse(bRows[0].content);
     expect(parsed.attachments).toHaveLength(1);
     expect(parsed.attachments[0].name).toBe('ok.txt');
-    const targetPath = path.join(sessionDir(B, SB.id), parsed.attachments[0].localPath);
+    const targetPath = inboundHostPath(B, SB.id, parsed.attachments[0].localPath);
     expect(fs.existsSync(targetPath)).toBe(true);
     expect(fs.readFileSync(targetPath, 'utf-8')).toBe('legit-bytes');
   });

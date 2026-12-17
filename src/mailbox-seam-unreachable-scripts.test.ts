@@ -761,6 +761,7 @@ describe('storage-manager.ts / storage-activity.ts contain no literal seam call'
       // database, so this widens the manifest without widening seam reach.
       'src/modules/mailbox/index.ts': ['resolveInboundDbPath', 'sessionMailboxDir', 'sessionMailboxPath'],
       'src/repository-workspaces.ts': ['listTopicCheckouts', 'resolveRepositoryWorkUnit'],
+      'src/session-inbound-files.ts': ['sessionInboundRootFor'],
       'src/session-manager.ts': [
         'assertSessionHostStatePaths',
         'removeSessionHostState',

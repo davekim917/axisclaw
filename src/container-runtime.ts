@@ -3,6 +3,7 @@ import os from 'os';
 
 import {
   CONTAINER_GROUP_LABEL_KEY,
+  CONTAINER_INBOUND_MOUNT_LABEL_KEY,
   CONTAINER_INSTALL_LABEL,
   CONTAINER_SESSION_LABEL_KEY,
   CONTAINER_WORKGROUP_LABEL_KEY,
@@ -242,6 +243,8 @@ export interface InstallContainerScope {
   workgroupId: string | null;
   sessionId: string | null;
   groupId: string | null;
+  /** True only when the container carries the inbound-mount label; absent or false means it started without it. */
+  inboundMount?: boolean;
 }
 
 /** Docker emits an empty string for a label a container does not carry. */
@@ -261,6 +264,7 @@ export async function listInstallContainersWithScope(timeoutMs = 0): Promise<Ins
     `{{.Label "${CONTAINER_WORKGROUP_LABEL_KEY}"}}`,
     `{{.Label "${CONTAINER_SESSION_LABEL_KEY}"}}`,
     `{{.Label "${CONTAINER_GROUP_LABEL_KEY}"}}`,
+    `{{.Label "${CONTAINER_INBOUND_MOUNT_LABEL_KEY}"}}`,
   ].join('\\t');
   let output: string;
   try {
@@ -274,12 +278,13 @@ export async function listInstallContainersWithScope(timeoutMs = 0): Promise<Ins
     .split('\n')
     .filter(Boolean)
     .map((line) => {
-      const [name, workgroupId, sessionId, groupId] = line.split('\t');
+      const [name, workgroupId, sessionId, groupId, inboundMount] = line.split('\t');
       return {
         name: (name ?? '').trim(),
         workgroupId: labelOrNull(workgroupId),
         sessionId: labelOrNull(sessionId),
         groupId: labelOrNull(groupId),
+        inboundMount: labelOrNull(inboundMount) === '1',
       };
     })
     .filter((entry) => entry.name !== '');

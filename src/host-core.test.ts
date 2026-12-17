@@ -386,9 +386,9 @@ describe('session manager', () => {
       }),
     });
 
-    const inboxRoot = path.join(sessionDir('ag-1', session.id), 'inbox');
-    if (fs.existsSync(inboxRoot)) {
-      expect(fs.readdirSync(inboxRoot)).toEqual([]);
+    const inboundRoot = path.join(TEST_DIR, 'v2-session-inbound', 'ag-1', session.id);
+    if (fs.existsSync(inboundRoot)) {
+      expect(fs.readdirSync(inboundRoot)).toEqual([]);
     }
   });
 
@@ -406,7 +406,7 @@ describe('session manager', () => {
       }),
     });
 
-    const expected = path.join(sessionDir('ag-1', session.id), 'inbox', 'msg-ok', 'photo.png');
+    const expected = path.join(path.join(TEST_DIR, 'v2-session-inbound', 'ag-1', session.id), 'msg-ok', 'photo.png');
     expect(fs.existsSync(expected)).toBe(true);
     expect(fs.readFileSync(expected, 'utf-8')).toBe('PNGBYTES');
   });
@@ -478,7 +478,7 @@ describe('session manager', () => {
     // `../../../tmp/pwned` filename escapes the inbox dir and writes anywhere
     // the host process can reach.
     const { session } = await resolveSession('ag-1', 'mg-1', null, 'shared');
-    const inboxBase = path.join(sessionDir('ag-1', session.id), 'inbox');
+    const inboxBase = path.join(TEST_DIR, 'v2-session-inbound', 'ag-1', session.id);
     // Per-process canary: the traversal target is outside DATA_DIR by
     // construction, so a fixed name would be shared with any concurrent run.
     const escapeTarget = uniqueTmpRoot('traversal-canary');

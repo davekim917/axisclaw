@@ -1,10 +1,10 @@
 import { createHash } from 'crypto';
-import fs from 'fs';
 import path from 'path';
 
 import { INBOUND_ATTACHMENT_MAX_BYTES } from './config.js';
 import { sessionDir } from './session-manager.js';
 import { log } from './log.js';
+import { placeInboundFile } from './session-inbound-files.js';
 
 function sanitizeSegment(segment: string, fallback: string): string {
   const cleaned = segment
@@ -44,7 +44,7 @@ export function persistInboundAttachments(
   if (!Array.isArray(attachments) || attachments.length === 0) return rawContent;
 
   const safeMessageId = sanitizeSegment(messageId, 'msg');
-  const baseDir = path.join(sessionDir(agentGroupId, sessionId), 'attachments', safeMessageId);
+  const sessionPath = sessionDir(agentGroupId, sessionId);
   let anyPersisted = false;
 
   for (const raw of attachments as AttachmentEntry[]) {
@@ -61,18 +61,15 @@ export function persistInboundAttachments(
         delete raw.data;
         continue;
       }
-      fs.mkdirSync(baseDir, { recursive: true });
       // Content-hashed so same-named attachments (every pasted clipboard image is "image.png") don't collide.
       const sha = createHash('sha256').update(buffer).digest('hex').slice(0, 8);
       const rawName = sanitizeSegment(raw.name || raw.filename || 'file', 'file');
       const ext = path.extname(rawName);
       const base = ext ? rawName.slice(0, -ext.length) : rawName;
       const filename = `${base}-${sha}${ext}`;
-      const absPath = path.join(baseDir, filename);
-      fs.writeFileSync(absPath, buffer);
-
-      // Relative to the session root (which the container mounts as /workspace)
-      raw.localPath = path.posix.join('attachments', safeMessageId, filename);
+      const placed = placeInboundFile(sessionPath, safeMessageId, filename, { bytes: buffer });
+      if (!placed) continue;
+      raw.localPath = placed.localPath;
       delete raw.data;
       anyPersisted = true;
     } catch (err) {

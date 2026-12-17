@@ -6,10 +6,9 @@
  * the source agent must have a row for the target. Content is copied into the
  * target's inbound DB; if the source message had `files` (from `send_file`),
  * the actual bytes are copied from the source's outbox into the target's
- * `inbox/<a2a-msg-id>/` directory and surfaced to the target agent as
- * `attachments` (the runner formatter's existing convention).
- * The target agent can then forward the file onward via its own `send_file`
- * call using the absolute `/workspace/inbox/<a2a-msg-id>/<filename>` path.
+ * host-owned inbound root and surfaced to the target agent as `attachments`
+ * (the runner formatter's existing convention), readable in the target's
+ * container at `/workspace/.inbound/<a2a-msg-id>/<filename>`.
  *
  * Self-chat messages are allowed (used for deliberate notes injected back
  * into an agent's own session). Self-directed status messages are dropped:
@@ -23,7 +22,8 @@ import fs from 'fs';
 import path from 'path';
 
 import { isSafeAttachmentName } from '../../attachment-safety.js';
-import { ensureContainedInboxDir, isPathInside } from '../../inbox-safety.js';
+import { isPathInside } from '../../inbox-safety.js';
+import { inboundHostPathFor, placeInboundFile } from '../../session-inbound-files.js';
 import { getChannelAdapter } from '../../channels/channel-registry.js';
 import { gateCommand } from '../../command-gate.js';
 import { getAgentGroup } from '../../db/agent-groups.js';
@@ -62,7 +62,7 @@ export interface ForwardedAttachment {
 
 /**
  * Copy file attachments from the source agent's outbox into the target
- * agent's inbox. Returns attachments using the formatter's existing
+ * session's host-owned inbound root. Returns attachments using the formatter's existing
  * `{name, type, localPath}` convention — target agent reads `localPath`
  * as relative to `/workspace/`, matching how channel-inbound attachments
  * are surfaced today.
@@ -79,6 +79,10 @@ export function forwardAttachedFiles(
 
   if (!isSafeAttachmentName(source.messageId)) {
     log.warn('agent-route: rejecting unsafe source outbox message id', { sourceMsgId: source.messageId });
+    return [];
+  }
+  if (!isSafeAttachmentName(target.messageId)) {
+    log.warn('agent-route: rejecting unsafe target message id', { targetMsgId: target.messageId });
     return [];
   }
 
@@ -111,21 +115,7 @@ export function forwardAttachedFiles(
     return [];
   }
 
-  // Target-side containment — shared with the channel-inbound path. A
-  // compromised target agent can write inside its own session dir, so it could
-  // pre-place `inbox` (or `inbox/<future-msgId>`) as a symlink pointing
-  // anywhere host-writable; ensureContainedInboxDir refuses the symlink before
-  // any copy lands outside the sandbox (CWE-59).
-  const inboxRoot = path.join(sessionDir(target.agentGroupId, target.sessionId), 'inbox');
-  const targetInboxDir = ensureContainedInboxDir(inboxRoot, target.messageId, {
-    targetGroup: target.agentGroupId,
-    targetSession: target.sessionId,
-    targetMsgId: target.messageId,
-  });
-  if (!targetInboxDir) {
-    return [];
-  }
-
+  const targetSession = sessionDir(target.agentGroupId, target.sessionId);
   const attachments: ForwardedAttachment[] = [];
   for (const filename of source.filenames) {
     if (!isSafeAttachmentName(filename)) {
@@ -161,12 +151,9 @@ export function forwardAttachedFiles(
       });
       continue;
     }
-    const dst = path.join(targetInboxDir, filename);
+    let placed: ReturnType<typeof placeInboundFile>;
     try {
-      // COPYFILE_EXCL: fail with EEXIST rather than follow or overwrite a
-      // pre-placed symlink / existing file at dst — the host is the sole
-      // writer of these attachments.
-      fs.copyFileSync(realSrc, dst, fs.constants.COPYFILE_EXCL);
+      placed = placeInboundFile(targetSession, target.messageId, filename, { copyFrom: realSrc });
     } catch (err) {
       log.warn('agent-route: refusing to write target inbox file', {
         sourceMsgId: source.messageId,
@@ -176,11 +163,12 @@ export function forwardAttachedFiles(
       });
       continue;
     }
+    if (!placed) continue;
     attachments.push({
       name: filename,
       filename,
       type: 'file',
-      localPath: `inbox/${target.messageId}/${filename}`,
+      localPath: placed.localPath,
     });
   }
   return attachments;
@@ -723,7 +711,7 @@ function forwardFileAttachments(
   const targetSessionRoot = sessionDir(targetAgentGroupId, targetSessionId);
   return {
     content: JSON.stringify(parsed),
-    writtenPaths: attachments.map((attachment) => path.join(targetSessionRoot, attachment.localPath)),
+    writtenPaths: attachments.map((attachment) => inboundHostPathFor(targetSessionRoot, attachment.localPath)),
   };
 }
 

@@ -164,6 +164,8 @@ export const CONTAINER_GROUP_LABEL_KEY = 'nanoclaw-group';
 export const CONTAINER_SESSION_LABEL_KEY = 'nanoclaw-session';
 export const CONTAINER_WORKGROUP_LABEL_KEY = 'nanoclaw-workgroup';
 export const CONTAINER_ROLE_LABEL_KEY = 'nanoclaw-role';
+/** Stamped `=1` on a container spawned with the read-only `/workspace/.inbound` mount; absent on older containers. */
+export const CONTAINER_INBOUND_MOUNT_LABEL_KEY = 'nanoclaw-inbound-mount';
 export const CONTAINER_TIMEOUT = parseInt(
   process.env.CONTAINER_TIMEOUT || envConfig.CONTAINER_TIMEOUT || '1800000',
   10,

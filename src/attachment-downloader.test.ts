@@ -15,7 +15,7 @@ vi.mock('./container-config.js', async (importOriginal) => ({
 }));
 vi.mock('./session-manager.js', async (importOriginal) => ({
   ...(await importOriginal<typeof import('./session-manager.js')>()),
-  sessionDir: (ag: string, sess: string) => path.join(tmpRoot, ag, sess),
+  sessionDir: (ag: string, sess: string) => path.join(tmpRoot, 'v2-sessions', ag, sess),
 }));
 vi.mock('./config.js', async (importOriginal) => ({
   ...(await importOriginal<typeof import('./config.js')>()),
@@ -27,12 +27,18 @@ import { persistInboundAttachments } from './attachment-downloader.js';
 const AG = 'ag-test';
 const SESS = 'sess-test';
 
+/** `localPath` is `.inbound/<message>/<file>`; the host keeps that tree under the session's inbound root. */
+function hostPathOf(localPath: string): string {
+  return path.join(tmpRoot, 'v2-session-inbound', AG, SESS, path.relative('.inbound', localPath));
+}
+
 beforeEach(() => {
-  fs.rmSync(path.join(tmpRoot, AG), { recursive: true, force: true });
+  fs.rmSync(tmpRoot, { recursive: true, force: true });
+  fs.mkdirSync(tmpRoot, { recursive: true });
 });
 
 afterEach(() => {
-  fs.rmSync(path.join(tmpRoot, AG), { recursive: true, force: true });
+  fs.rmSync(tmpRoot, { recursive: true, force: true });
 });
 
 describe('persistInboundAttachments', () => {
@@ -56,7 +62,7 @@ describe('persistInboundAttachments', () => {
     // Every file must exist on disk and contain the original bytes.
     const expectedBytes = ['AAAA', 'BBBB', 'CCCC', 'DDDD'];
     for (let i = 0; i < 4; i++) {
-      const abs = path.join(tmpRoot, AG, SESS, localPaths[i]);
+      const abs = hostPathOf(localPaths[i]);
       expect(fs.existsSync(abs)).toBe(true);
       expect(fs.readFileSync(abs).toString()).toBe(expectedBytes[i]);
     }
@@ -71,7 +77,7 @@ describe('persistInboundAttachments', () => {
     };
     const parsed = JSON.parse(persistInboundAttachments(AG, SESS, 'msg-2', JSON.stringify(content)));
     expect(parsed.attachments[0].localPath).toBe(parsed.attachments[1].localPath);
-    const abs = path.join(tmpRoot, AG, SESS, parsed.attachments[0].localPath);
+    const abs = hostPathOf(parsed.attachments[0].localPath);
     expect(fs.readFileSync(abs).toString()).toBe('SAME');
   });
 });

@@ -24,6 +24,7 @@ import {
   CONTAINER_GROUP_LABEL_KEY,
   CONTAINER_IMAGE,
   CONTAINER_IMAGE_BASE,
+  CONTAINER_INBOUND_MOUNT_LABEL_KEY,
   CONTAINER_INSTALL_LABEL,
   CONTAINER_MEMORY_BUDGET,
   CONTAINER_NAME_PREFIX,
@@ -278,6 +279,7 @@ import {
   writeSessionContext,
   writeSessionRouting,
 } from './session-manager.js';
+import { carriesSessionInboundMount, sessionInboundMount } from './session-inbound-files.js';
 import {
   classifyCanonicalRepositories,
   isRepositoryLifecycleClaimed,
@@ -500,6 +502,8 @@ interface ActiveContainerEntry {
    */
   spawnedAt: number;
   adopted: boolean;
+  /** Whether it was spawned with the read-only `/workspace/.inbound` mount. */
+  inboundMount: boolean;
   /** The provider this host spawned it on; unknown for an adopted entry. */
   provider?: string;
   /** null for an adopted entry: this host holds no lease for a container it did not spawn. */
@@ -685,6 +689,17 @@ async function releaseClaimQuietly(sessionId: string, incarnation: number): Prom
  */
 export function getContainerSpawnedAt(sessionId: string): number {
   return activeContainers.get(sessionId)?.spawnedAt ?? 0;
+}
+
+/**
+ * True when the session's running container cannot read `/workspace/.inbound`: it was spawned before that mount, or
+ * it is a survivor whose labels were never read. A host-written inbound file reaches it only after a restart.
+ */
+export function sessionContainerLacksInboundMount(sessionId: string): boolean {
+  const entry = activeContainers.get(sessionId);
+  if (entry) return !entry.inboundMount;
+  if (pendingAdoptions.has(sessionId)) return !(pendingHolds.get(sessionId)?.inboundMount ?? false);
+  return false;
 }
 
 export function isAdoptedContainer(sessionId: string): boolean {
@@ -1771,6 +1786,7 @@ async function spawnContainer(
           containerName,
           spawnedAt: Date.now(),
           adopted: false,
+          inboundMount: carriesSessionInboundMount(mounts),
           provider,
           storageActivity,
           claimIncarnation,
@@ -2160,6 +2176,8 @@ interface PendingHold {
   waiter: ChildProcess | null;
   /** Exit work from a stop that could not be proven; runs once, when the container is proven gone. */
   parkedExits: ContainerExitCallback[];
+  /** From the listing's label; false for a survivor held on an inventory failure, whose labels were never read. */
+  inboundMount: boolean;
 }
 const pendingHolds = new Map<string, PendingHold>();
 
@@ -2227,7 +2245,7 @@ function disarmPendingWaiter(hold: PendingHold): void {
  */
 async function holdAsPending(
   session: Session,
-  container: { name: string; workgroupId: string | null } | null,
+  container: { name: string; workgroupId: string | null; inboundMount?: boolean } | null,
 ): Promise<PendingHold> {
   pendingAdoptions.add(session.id);
   let hold = pendingHolds.get(session.id);
@@ -2244,6 +2262,7 @@ async function holdAsPending(
     }
     hold.containerName = container.name;
   }
+  if (container) hold.inboundMount = container.inboundMount === true;
   if (!hold.lease) {
     try {
       hold.lease = await acquireContainerStorageActivity(
@@ -2390,7 +2409,15 @@ async function stopPendingSurvivorRuntime(
 }
 
 function emptyPendingHold(): PendingHold {
-  return { containerName: null, lease: null, reservedMb: null, fits: null, waiter: null, parkedExits: [] };
+  return {
+    containerName: null,
+    lease: null,
+    reservedMb: null,
+    fits: null,
+    waiter: null,
+    parkedExits: [],
+    inboundMount: false,
+  };
 }
 
 /**
@@ -2416,6 +2443,7 @@ export async function resolvePendingSurvivor(sessionId: string): Promise<'runnin
   }
   const named = hold ?? emptyPendingHold();
   named.containerName = listed.name;
+  named.inboundMount = listed.inboundMount === true;
   pendingHolds.set(sessionId, named);
   observePending(sessionId);
   return 'running';
@@ -2580,6 +2608,7 @@ async function registerAdoptedContainer(
   containerName: string,
   claimIncarnation: number,
   storageActivity: StorageActivityLease,
+  inboundMount: boolean,
 ): Promise<void> {
   const channel: AdoptedChannel = {
     kind: 'adopted',
@@ -2592,6 +2621,7 @@ async function registerAdoptedContainer(
     containerName,
     spawnedAt: Date.now(),
     adopted: true,
+    inboundMount,
     storageActivity,
     claimIncarnation,
   });
@@ -2651,9 +2681,10 @@ async function adoptRunningSession(
   session: Session,
   containerName: string,
   workgroupId: string | null,
+  inboundMount: boolean,
 ): Promise<AdoptionOutcome> {
   // Hold everything FIRST: a survivor that stays running stays owned, leased and counted.
-  const hold = await holdAsPending(session, { name: containerName, workgroupId });
+  const hold = await holdAsPending(session, { name: containerName, workgroupId, inboundMount });
   const pending = (): AdoptionOutcome => {
     observePending(session.id);
     return { outcome: 'pending' };
@@ -2717,7 +2748,7 @@ async function adoptRunningSession(
     return { outcome: 'stopped', reason: refusal };
   }
   try {
-    await registerAdoptedContainer(session, containerName, claimIncarnation, hold.lease);
+    await registerAdoptedContainer(session, containerName, claimIncarnation, hold.lease, hold.inboundMount);
   } catch (err) {
     // No waiter: hand the claim back (the hold stays pending) and let the wake path retry.
     log.error('Could not register an adopted container — releasing its claim for retry', {
@@ -2927,7 +2958,12 @@ export async function adoptRunningSessions(
       counts.stopped += 1;
       continue;
     }
-    const result = await adoptRunningSession(session!, container.name, container.workgroupId);
+    const result = await adoptRunningSession(
+      session!,
+      container.name,
+      container.workgroupId,
+      container.inboundMount === true,
+    );
     if (result.outcome === 'pending') {
       counts.pendingClaim += 1;
       continue;
@@ -2969,7 +3005,7 @@ async function retryPendingAdoption(session: Session): Promise<boolean> {
     await releasePendingHold(session.id);
     return false;
   }
-  const result = await adoptRunningSession(fresh, survivor.name, survivor.workgroupId);
+  const result = await adoptRunningSession(fresh, survivor.name, survivor.workgroupId, survivor.inboundMount === true);
   if (result.outcome === 'pending') {
     throw new Error(`session ${session.id} has a running container this host could not claim — not spawning`);
   }
@@ -4072,6 +4108,7 @@ export async function buildMounts(
     const mounts: VolumeMount[] = [
       { hostPath: sessDir, containerPath: '/workspace', readonly: false },
       ...hostInboundMounts(sessDir),
+      sessionInboundMount(sessDir),
       {
         hostPath: sessionContextPath(agentGroup.id, session.id),
         containerPath: '/app/.nanoclaw-session.json',
@@ -4164,6 +4201,7 @@ export async function buildMounts(
   await migrateInboundDbToHostDir(sessDir, { agentGroupId: agentGroup.id, sessionId: session.id });
   assertHostOwnedInboundDb(sessDir, session.id);
   mounts.push(...hostInboundMounts(sessDir));
+  mounts.push(sessionInboundMount(sessDir));
 
   // One canonical work-unit resolver: same-topic siblings share a checkout; different topics get different roots.
   const workgroupMountsStartedAt = Date.now();
@@ -5490,7 +5528,7 @@ export async function buildContainerArgs(
       '--init',
       '--name',
       containerName,
-      ...containerLabelArgs(agentGroup.id, sessionId, resolvedWgId),
+      ...containerLabelArgs(agentGroup.id, sessionId, resolvedWgId, carriesSessionInboundMount(mounts)),
       ...dockerResourceLimitArgs(containerConfig.resources),
       ...securityArgs(),
       '--user',
@@ -5516,7 +5554,7 @@ export async function buildContainerArgs(
     '--init',
     '--name',
     containerName,
-    ...containerLabelArgs(agentGroup.id, sessionId, resolvedWgId),
+    ...containerLabelArgs(agentGroup.id, sessionId, resolvedWgId, carriesSessionInboundMount(mounts)),
   ];
   args.push(...dockerResourceLimitArgs(containerConfig.resources));
   args.push(...securityArgs(containerConfig.security));
@@ -6130,7 +6168,12 @@ export async function buildContainerArgs(
  * The install label plus the four scope labels a boot inventory reads. `workgroupId` emits an EMPTY value rather
  * than dropping the label, so "no workgroup" and "predates the labels" stay distinguishable.
  */
-export function containerLabelArgs(agentGroupId: string, sessionId: string, workgroupId?: string): string[] {
+export function containerLabelArgs(
+  agentGroupId: string,
+  sessionId: string,
+  workgroupId?: string,
+  inboundMount = false,
+): string[] {
   return [
     '--label',
     CONTAINER_INSTALL_LABEL,
@@ -6142,6 +6185,7 @@ export function containerLabelArgs(agentGroupId: string, sessionId: string, work
     `${CONTAINER_WORKGROUP_LABEL_KEY}=${workgroupId ?? ''}`,
     '--label',
     `${CONTAINER_ROLE_LABEL_KEY}=agent`,
+    ...(inboundMount ? ['--label', `${CONTAINER_INBOUND_MOUNT_LABEL_KEY}=1`] : []),
   ];
 }
 

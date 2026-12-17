@@ -3270,6 +3270,34 @@ describe('storage-manager rescue archive round-trip', () => {
     }
   });
 
+  it('carries the session inbound files in the archive and removes their root with the session', () => {
+    const dir = seedIdle('sess-inbound');
+    const inboundRoot = path.join(tmpRoot, 'v2-session-inbound', 'ag-1', 'sess-inbound');
+    const estimate = (): number | undefined =>
+      getStorageReport({
+        mode: 'dry-run',
+        now,
+        sessionsRoot,
+        threadsRoot: path.join(tmpRoot, 'no-threads'),
+        includeDocker: false,
+        policy: { filesystemPath: tmpRoot, idleArtifactMs: 1 * DAY, worktreeReclaimMs: 30 * DAY },
+      }).actions.find((a) => a.kind === 'archive-session')?.estimatedBytes;
+    const withoutInbound = estimate()!;
+    fs.mkdirSync(path.join(inboundRoot, 'msg-1'), { recursive: true });
+    fs.writeFileSync(path.join(inboundRoot, 'msg-1', 'note.txt'), 'attachment bytes');
+    expect(estimate()).toBe(withoutInbound + 'attachment bytes'.length);
+
+    expect(runApply().actions.find((a) => a.kind === 'archive-session')?.status).toBe('applied');
+    expect(fs.existsSync(dir)).toBe(false);
+    expect(fs.existsSync(inboundRoot)).toBe(false);
+
+    const out = extract(readReclaimJournal(rescuesDir).get('sess-inbound')!.rescue_path);
+    expect(fs.readFileSync(path.join(out, '.context', 'sess-inbound.inbound', 'msg-1', 'note.txt'), 'utf8')).toBe(
+      'attachment bytes',
+    );
+    expect(fs.readdirSync(out).sort()).toEqual(['.context', 'sess-inbound']);
+  });
+
   it('excludes creds and regenerable trees, and preserves everything else', () => {
     const dir = seedIdle('sess-excludes');
     // makeSessionDir already writes creds/secret.json. Add one tree per

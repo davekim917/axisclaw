@@ -16,9 +16,15 @@ data/v2-sessions/<agent_group_id>/<session_id>/
   inbound.db              ← hard link to .host/inbound.db (same inode)
   outbound.db             ← container writes, host reads (read-only open)
   .heartbeat              ← mtime touched by container (not a DB write); /workspace/.heartbeat inside it
-  inbox/<message_id>/     ← user attachments, decoded from inbound message content
+  inbox/, attachments/    ← attachments of messages written before the inbound root (still resolve)
   outbox/<message_id>/    ← attachments the agent produced
+
+data/v2-session-inbound/<agent_group_id>/<session_id>/<message_id>/
+                          ← host-written inbound files (channel attachments, agent-to-agent forwards),
+                            mounted READ-ONLY at /workspace/.inbound
 ```
+
+**Why inbound files live outside the session directory.** The host used to write attachments by path into the session directory, which the container can write, so a link the agent planted there redirected the host's write (a check-then-write guard loses that race). Every host-written inbound file now goes under a root no container mounts read-write (`src/session-inbound-files.ts`), and `localPath` is `.inbound/<message_id>/<file>`. A container spawned before this root carries no `nanoclaw-inbound-mount` label; a message with an attachment for it says the file arrives after the session restarts, and the host logs it.
 
 The session directory itself is mounted read-write into the container (`src/container-runner.ts`) — read-only is _not_ a mount property.
 

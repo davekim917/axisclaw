@@ -29,7 +29,7 @@ export function assertNoLinkInDirectoryChain(parent: string, ...components: stri
   if (unsafe !== null) throw new Error(`Unsafe directory chain: ${unsafe}`);
 }
 
-function assertSinglePathEntry(entry: string): void {
+export function assertSinglePathEntry(entry: string): void {
   if (!entry || entry === '.' || entry === '..' || path.basename(entry) !== entry) {
     throw new Error(`Expected one path entry, got: ${entry}`);
   }

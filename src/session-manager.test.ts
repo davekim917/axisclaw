@@ -406,7 +406,7 @@ describe('writeSessionMessage re-provisions a deleted session folder', () => {
     const messageId = 'discord-attachment-replay:ag-test';
     const filename = 'evidence.txt';
     const bytes = Buffer.from('same attachment bytes');
-    const inboxDir = path.join(sessionDir(AG, SESS), 'inbox', messageId);
+    const inboxDir = path.join(TEST_DATA_DIR, 'v2-session-inbound', AG, SESS, messageId);
     fs.mkdirSync(inboxDir, { recursive: true });
     fs.writeFileSync(path.join(inboxDir, filename), bytes);
 
@@ -431,7 +431,7 @@ describe('writeSessionMessage re-provisions a deleted session folder', () => {
       const parsed = JSON.parse(row.content) as { attachments: Array<{ data?: string; localPath?: string }> };
       expect(parsed.attachments[0]).toEqual({
         name: filename,
-        localPath: `inbox/${messageId}/${filename}`,
+        localPath: `.inbound/${messageId}/${filename}`,
       });
     } finally {
       db.close();
@@ -2321,9 +2321,9 @@ describe('writeSessionMessage evaluates its caller guard at the insert', () => {
     content: JSON.stringify({ text: 'hello' }),
   });
 
-  /** Every file under the session's inbox tree, relative to it. */
+  /** Every file under the session's inbound root, relative to it. */
   function inboxFiles(): string[] {
-    const root = path.join(sessionDir(AG, GUARD_SESS), 'inbox');
+    const root = path.join(TEST_DATA_DIR, 'v2-session-inbound', AG, GUARD_SESS);
     if (!fs.existsSync(root)) return [];
     const out: string[] = [];
     const walk = (dir: string, prefix: string): void => {
@@ -2349,7 +2349,7 @@ describe('writeSessionMessage evaluates its caller guard at the insert', () => {
    * A guard already false must not let the BYTES land either.
    *
    * `extractAttachmentFiles` decodes inline base64 into the target session's
-   * mounted `inbox`, which its container reads — so extraction is a delivery in
+   * mounted inbound root, which its container reads — so extraction is a delivery in
    * its own right, and it happens before the mailbox action where the guard
    * first ran. A precondition already false on entry should write nothing at
    * all.

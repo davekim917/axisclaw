@@ -68,7 +68,13 @@ vi.mock('./notify-owner.js', () => ({
  * truth re-read. `stopped` records every `docker stop`.
  */
 const fakes = vi.hoisted(() => {
-  type Scope = { name: string; workgroupId: string | null; sessionId: string | null; groupId: string | null };
+  type Scope = {
+    name: string;
+    workgroupId: string | null;
+    sessionId: string | null;
+    groupId: string | null;
+    inboundMount?: boolean;
+  };
   type Waiter = import('node:events').EventEmitter & {
     exitCode: number | null;
     killed: boolean;
@@ -272,6 +278,7 @@ vi.mock('./memory-admission.js', () => {
 });
 
 import { EventEmitter } from 'node:events';
+import BetterSqlite3 from 'better-sqlite3';
 
 import {
   adoptRunningSessions,
@@ -301,7 +308,8 @@ import { outboundDbPath } from './mailbox/sqlite/paths.js';
 import { openOutboundDbWritable } from './modules/mailbox/openers.js';
 import { openPreview, previewStatus } from './modules/preview/service.js';
 import { notifyOwner } from './notify-owner.js';
-import { withExistingMailboxSession } from './session-manager.js';
+import { withExistingMailboxSession, writeSessionMessage } from './session-manager.js';
+import { resolveInboundDbPath } from './modules/mailbox/host-inbound.js';
 import {
   CLAIM_HARNESS_AGENT_GROUP_ID,
   callerSnapshot,
@@ -401,6 +409,54 @@ describe('adoptRunningSessions', () => {
       await closeDb();
     }
   });
+
+  it.each([
+    { label: 'spawned without it', id: 'sess-inbound-legacy', inboundMount: undefined, notice: true },
+    { label: 'stamped as carrying it', id: 'sess-inbound-stamped', inboundMount: true, notice: false },
+  ])(
+    'an attachment for a survivor $label says whether it arrives after the restart',
+    async ({ id, inboundMount, notice }) => {
+      await seedSession(TEST_DATA_DIR, id);
+      fakes.listing = [{ ...survivor(id), ...(inboundMount === undefined ? {} : { inboundMount }) }];
+      await adoptRunningSessions({ list: fakes.list });
+
+      await writeSessionMessage(CLAIM_HARNESS_AGENT_GROUP_ID, id, {
+        id: 'msg-attached',
+        kind: 'chat',
+        timestamp: '2026-09-05T00:00:00.000Z',
+        platformId: 'chat:example',
+        channelType: 'example',
+        threadId: null,
+        content: JSON.stringify({
+          text: 'see attached',
+          attachments: [{ name: 'note.txt', data: Buffer.from('bytes').toString('base64') }],
+        }),
+      });
+
+      const db = new BetterSqlite3(
+        resolveInboundDbPath(path.join(TEST_DATA_DIR, 'v2-sessions', CLAIM_HARNESS_AGENT_GROUP_ID, id)),
+        {
+          readonly: true,
+        },
+      );
+      const row = db.prepare("SELECT content FROM messages_in WHERE id = 'msg-attached'").get() as { content: string };
+      db.close();
+      const text = JSON.parse(row.content).text as string;
+      const logged = warnings(
+        'Attachment delivered to a container without /workspace/.inbound; it is readable after the session restarts',
+      );
+      if (notice) {
+        expect(text).toContain('see attached');
+        expect(text).toContain('/workspace/.inbound/msg-attached/note.txt arrives after this session restarts');
+        expect(logged).toEqual([
+          [expect.any(String), expect.objectContaining({ sessionId: id, messageId: 'msg-attached' })],
+        ]);
+      } else {
+        expect(text).toBe('see attached');
+        expect(logged).toEqual([]);
+      }
+    },
+  );
 
   it('a running container for an active session is adopted and registered', async () => {
     await seedSession(TEST_DATA_DIR, 'sess-adopt');

@@ -3,6 +3,7 @@ import path from 'path';
 
 import { DATA_DIR, GROUPS_DIR } from './config.js';
 import { log } from './log.js';
+import { SESSION_INBOUND_DIRNAME } from './session-inbound-files.js';
 import type { VolumeMount } from './providers/provider-container-registry.js';
 import { isInside, realOrResolved } from './workgroup-readonly-paths.js';
 
@@ -72,10 +73,14 @@ export function pinMountSources(
   knownTrees: readonly string[],
   agentGroupId: string,
   sessionsRoot: string = path.join(DATA_DIR, 'v2-sessions'),
-  reservedStagingRoots: readonly string[] = [path.join(DATA_DIR, 'locks'), path.join(GROUPS_DIR, '.tmp-config-stage')],
+  reservedStagingRoots: readonly string[] = [
+    path.join(DATA_DIR, 'locks'),
+    path.join(GROUPS_DIR, '.tmp-config-stage'),
+    path.join(DATA_DIR, SESSION_INBOUND_DIRNAME),
+  ],
 ): VolumeMount[] {
-  // Reject any writable mount overlapping a host-protected read-only mount, either host-only config staging root
-  // (`data/locks` or `groups/.tmp-config-stage`), OR any session's staged OpenCode config layout under `sessionsRoot`,
+  // Reject any writable mount overlapping a host-protected read-only mount, a host-only root (`data/locks`,
+  // `groups/.tmp-config-stage` or the host-written inbound files), OR any session's staged OpenCode config layout under `sessionsRoot`,
   // BEFORE building `agentWritableTrees` so rejected mounts cannot widen the remaining checks either.
   const protectedMounts = mounts.filter((m) => m.readonly && m.hostProtectedReadonly);
   const protectedSources = [

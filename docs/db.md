@@ -40,8 +40,10 @@ data/
         inbound.db                        ← hard link to .host/inbound.db; container reads
         outbound.db                       ← container writes, host reads
         .heartbeat                        ← mtime touched by container
-        inbox/<message_id>/               ← decoded user attachments
+        inbox/, attachments/              ← attachments of older messages
         outbox/<message_id>/              ← attachments the agent produced
+  v2-session-inbound/
+    <agent_group_id>/<session_id>/<message_id>/  ← host-written inbound files; /workspace/.inbound, read-only
 ```
 
 Path helpers: `sessionDir()`, `inboundDbPath()`, `outboundDbPath()`, `heartbeatPath()` — all in `src/session-manager.ts`.

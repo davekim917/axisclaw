@@ -243,6 +243,63 @@ afterEach(async () => {
   fs.rmSync(TEST_ROOT, { recursive: true, force: true });
 });
 
+function expectInboundRootMountedReadOnly(
+  mounts: Awaited<ReturnType<typeof buildMounts>>,
+  ag: AgentGroup,
+  sess: Session,
+): void {
+  const root = path.join(DATA_DIR, 'v2-session-inbound', ag.id, sess.id);
+  expect(mounts.filter((m) => m.containerPath === '/workspace/.inbound')).toEqual([
+    expect.objectContaining({ hostPath: root, readonly: true }),
+  ]);
+  const writableReach = mounts.filter(
+    (m) => !m.readonly && (m.hostPath === root || root.startsWith(m.hostPath + path.sep)),
+  );
+  expect(writableReach).toEqual([]);
+}
+
+describe('host-owned inbound file root', () => {
+  it('an ordinary spawn mounts it read-only', async () => {
+    const ag = group('ag-inbound-mount', 'inbound-mount');
+    await createAgentGroup(ag);
+    assignWorkgroup(ag, 'example');
+    await ensureContainerConfig(ag.id);
+    const sess = session('sess-inbound-mount', ag.id);
+
+    const mounts = await buildMounts(ag, sess, containerConfig(), 'claude', {}, 'example');
+
+    expectInboundRootMountedReadOnly(mounts, ag, sess);
+  });
+
+  it('refuses a writable mount that would reach the inbound roots', async () => {
+    const ag = group('ag-inbound-rw', 'inbound-rw');
+    await createAgentGroup(ag);
+    assignWorkgroup(ag, 'example');
+    await ensureContainerConfig(ag.id);
+    const sess = session('sess-inbound-rw', ag.id);
+    const roots = path.join(DATA_DIR, 'v2-session-inbound');
+    const siblingRoot = path.join(roots, 'ag-other', 'sess-other');
+    fs.mkdirSync(siblingRoot, { recursive: true });
+
+    const mounts = await buildMounts(
+      ag,
+      sess,
+      containerConfig(),
+      'claude',
+      {
+        mounts: [
+          { hostPath: roots, containerPath: '/workspace/extra/inbound', readonly: false },
+          { hostPath: siblingRoot, containerPath: '/workspace/extra/sibling', readonly: false },
+        ],
+      },
+      'example',
+    );
+
+    expect(mounts.some((m) => m.containerPath.startsWith('/workspace/extra/'))).toBe(false);
+    expectInboundRootMountedReadOnly(mounts, ag, sess);
+  });
+});
+
 /** A bootstrap checkout in the test home, published through the real store with a validation that passes. */
 async function publishBootstrapSnapshot(): Promise<string> {
   vi.stubEnv('GIT_CONFIG_NOSYSTEM', '1');
@@ -376,6 +433,14 @@ describe('host-enrolled wiki maintenance mounts', () => {
     // A target workgroup's ordinary OneCLI roster must not make the actor
     // unusable or add a mount to that isolated surface.
     expect(withWorkgroupSecrets.map((m) => m.containerPath)).toEqual(mounts.map((m) => m.containerPath));
+  });
+
+  it('mounts the session inbound root read-only for a wiki actor too', async () => {
+    const ag = await enrolledWikiWriter();
+    const sess = session('wiki-inbound-session', ag.id);
+    const cfg = { ...containerConfig(), wikiMaintenance: true, provider: 'claude' };
+
+    expectInboundRootMountedReadOnly(await buildMounts(ag, sess, cfg, 'claude', {}, 'example'), ag, sess);
   });
 
   it('gives a Codex wiki actor its primary container login and nothing of a host login', async () => {

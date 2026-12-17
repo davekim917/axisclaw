@@ -59,6 +59,7 @@ import {
 } from './container-runtime.js';
 import {
   CONTAINER_GROUP_LABEL_KEY,
+  CONTAINER_INBOUND_MOUNT_LABEL_KEY,
   CONTAINER_INSTALL_LABEL,
   CONTAINER_SESSION_LABEL_KEY,
   CONTAINER_WORKGROUP_LABEL_KEY,
@@ -324,16 +325,21 @@ describe('inspectContainerMounts', () => {
 });
 
 describe('listInstallContainersWithScope', () => {
-  it('reads the three scope labels beside the name', async () => {
-    execFileAnswers({ stdout: 'nanoclaw-v2-a-1\twg-a\tsess-a\tgrp-a\n' });
+  it('reads the three scope labels and the inbound-mount stamp beside the name', async () => {
+    execFileAnswers({ stdout: 'nanoclaw-v2-a-1\twg-a\tsess-a\tgrp-a\t1\n' });
 
     expect(await listInstallContainersWithScope()).toEqual([
-      { name: 'nanoclaw-v2-a-1', workgroupId: 'wg-a', sessionId: 'sess-a', groupId: 'grp-a' },
+      { name: 'nanoclaw-v2-a-1', workgroupId: 'wg-a', sessionId: 'sess-a', groupId: 'grp-a', inboundMount: true },
     ]);
     const [bin, args] = mockExecFile.mock.calls[0] as [string, string[]];
     expect(bin).toBe(CONTAINER_RUNTIME_BIN);
     expect(args.slice(0, 3)).toEqual(['ps', '--filter', `label=${CONTAINER_INSTALL_LABEL}`]);
-    for (const key of [CONTAINER_WORKGROUP_LABEL_KEY, CONTAINER_SESSION_LABEL_KEY, CONTAINER_GROUP_LABEL_KEY]) {
+    for (const key of [
+      CONTAINER_WORKGROUP_LABEL_KEY,
+      CONTAINER_SESSION_LABEL_KEY,
+      CONTAINER_GROUP_LABEL_KEY,
+      CONTAINER_INBOUND_MOUNT_LABEL_KEY,
+    ]) {
       expect(args.at(-1)).toContain(`{{.Label "${key}"}}`);
     }
     expect(mockExecFile).toHaveBeenCalledTimes(1);
@@ -343,10 +349,10 @@ describe('listInstallContainersWithScope', () => {
   it('reads a missing label as null — unknown scope, never an empty string', async () => {
     // Divergence 7: every container spawned before the labels shipped looks
     // like this, and the boot door must treat it as unknown scope.
-    execFileAnswers({ stdout: 'nanoclaw-v2-legacy-1\t\t\t\n' });
+    execFileAnswers({ stdout: 'nanoclaw-v2-legacy-1\t\t\t\t\n' });
 
     expect(await listInstallContainersWithScope()).toEqual([
-      { name: 'nanoclaw-v2-legacy-1', workgroupId: null, sessionId: null, groupId: null },
+      { name: 'nanoclaw-v2-legacy-1', workgroupId: null, sessionId: null, groupId: null, inboundMount: false },
     ]);
   });
 

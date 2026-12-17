@@ -21,7 +21,8 @@ import type { OutboundFile } from './channels/adapter.js';
 import { DATA_DIR } from './config.js';
 import { assertChannelRoutingConsistency } from './delivery.js';
 import { ensureRealDirectoryChain, unsafeChainEntry } from './fs-safety.js';
-import { ensureContainedInboxDir, isPathInside } from './inbox-safety.js';
+import { isPathInside } from './inbox-safety.js';
+import { placeInboundFile, removeSessionInboundRoot, withRestartNotice } from './session-inbound-files.js';
 import {
   stripPlatformMessageId,
   stripRelayVia,
@@ -117,6 +118,7 @@ export function removeSessionHostState(sessionPath: string): void {
   assertSessionHostStatePaths(sessionPath);
   fs.rmSync(sessionContextPathFor(sessionPath), { force: true });
   fs.rmSync(sessionHostStateDirFor(sessionPath), { recursive: true, force: true });
+  removeSessionInboundRoot(sessionPath);
 }
 
 /**
@@ -966,7 +968,10 @@ async function writeSessionMessageLocked(
   const withoutClaimedRelay = stripRelayVia(withPlatformId, message.kind);
   const messageContent =
     relayVia !== undefined ? withRelayVia(withoutClaimedRelay, message.kind, relayVia) : withoutClaimedRelay;
-  const { content, writtenPaths } = extractAttachmentFiles(agentGroupId, sessionId, message.id, messageContent);
+  const extracted = extractAttachmentFiles(agentGroupId, sessionId, message.id, messageContent);
+  const { writtenPaths } = extracted;
+  const restartNotice = await restartNoticeFor(sessionId, extracted.content);
+  const content = restartNotice?.content ?? extracted.content;
 
   // Scheduled occurrences are always inert until the due-time admission seam
   // builds current recall and flips them wakeable. Keep this invariant even if
@@ -1033,9 +1038,32 @@ async function writeSessionMessageLocked(
     return false;
   }
 
+  if (restartNotice) {
+    log.warn(
+      'Attachment delivered to a container without /workspace/.inbound; it is readable after the session restarts',
+      {
+        agentGroupId,
+        sessionId,
+        messageId: message.id,
+        paths: restartNotice.paths,
+      },
+    );
+  }
+
   await updateSession(sessionId, { last_active: new Date().toISOString() });
 
   return true;
+}
+
+/** A container spawned before the host-owned inbound root has no `/workspace/.inbound` until it restarts. */
+async function restartNoticeFor(
+  sessionId: string,
+  content: string,
+): Promise<{ content: string; paths: string[] } | null> {
+  const notice = withRestartNotice(content);
+  if (notice === null) return null;
+  const { sessionContainerLacksInboundMount } = await import('./container-runner.js');
+  return sessionContainerLacksInboundMount(sessionId) ? notice : null;
 }
 
 /**
@@ -1387,22 +1415,11 @@ export function admitDueTaskContextsFor(
 }
 
 /**
- * If message content has attachments with base64 `data`, save them to
- * the session's inbox directory and replace with `localPath`.
+ * If message content has attachments with base64 `data`, save them under the session's host-owned inbound root and
+ * replace with `localPath`.
  *
- * Both `messageId` and `att.name` originate in untrusted input. WhatsApp
- * passes `msg.key.id` through raw (and that field is client generated, so a
- * peer can craft it), and other adapters may follow. The session dir is
- * mounted writable into the container, so a compromised agent can also
- * pre-place a symlink at `inbox/<future msgId>/` and wait for a chat message
- * with a matching id to redirect the host's write.
- *
- * Defenses, mirrored from the outbound side:
- *   1. basename check on `messageId` and `filename`.
- *   2. lstat of the inbox dir to refuse pre-placed symlinks.
- *   3. realpath-based containment under the session inbox root.
- *   4. `wx` flag on writeFileSync to refuse following a pre-existing symlink
- *      at the target file path or overwriting any existing file.
+ * Both `messageId` and `att.name` originate in untrusted input (WhatsApp passes the client-generated `msg.key.id`
+ * through raw), so both must be single path entries.
  */
 interface ExtractedAttachments {
   content: string;
@@ -1431,14 +1448,7 @@ function extractAttachmentFiles(
     return { content: contentStr, writtenPaths: [] };
   }
 
-  const inboxRoot = path.join(sessionDir(agentGroupId, sessionId), 'inbox');
-  // Resolved lazily on the first attachment that actually carries bytes, so a
-  // message whose attachments have no inline `data` never creates an inbox dir.
-  // ensureContainedInboxDir refuses a pre-placed symlink at the inbox root or
-  // the per-message subdir before any write lands outside the sandbox.
-  let inboxDir: string | null = null;
-  let inboxResolved = false;
-
+  const sessionPath = sessionDir(agentGroupId, sessionId);
   let changed = false;
   const writtenPaths: string[] = [];
   for (const att of attachments) {
@@ -1454,62 +1464,16 @@ function extractAttachmentFiles(
       });
     }
 
-    if (!inboxResolved) {
-      inboxDir = ensureContainedInboxDir(inboxRoot, messageId, { messageId });
-      inboxResolved = true;
-    }
-    // Unsafe inbox (symlink / escape) — no attachment can be written safely.
-    if (!inboxDir) break;
-
-    const filePath = path.join(inboxDir, filename);
-    const attachmentBytes = Buffer.from(att.data as string, 'base64');
-    try {
-      // wx = exclusive create. Refuses to follow a pre existing symlink or
-      // overwrite any existing file. The host expects to be the sole writer
-      // of these attachments.
-      fs.writeFileSync(filePath, attachmentBytes, { flag: 'wx' });
-    } catch (err: unknown) {
-      const e = err as NodeJS.ErrnoException;
-      if (e.code === 'EEXIST') {
-        // A crash can land between the exclusive write and the insert: accept only an identical regular file in the
-        // validated inbox, so the replay finishes without weakening the symlink/overwrite defenses.
-        try {
-          const existing = fs.lstatSync(filePath);
-          const realFile = fs.realpathSync(filePath);
-          if (
-            existing.isFile() &&
-            !existing.isSymbolicLink() &&
-            isPathInside(inboxDir, realFile) &&
-            fs.readFileSync(realFile).equals(attachmentBytes)
-          ) {
-            log.debug('Reusing identical inbox attachment from interrupted ingress', {
-              messageId,
-              filename,
-            });
-          } else {
-            log.warn('Inbox attachment target already exists, refusing to overwrite', {
-              messageId,
-              filename,
-            });
-            continue;
-          }
-        } catch {
-          log.warn('Inbox attachment target could not be verified, refusing to reuse', {
-            messageId,
-            filename,
-          });
-          continue;
-        }
-      } else {
-        throw err;
-      }
-    }
+    const placed = placeInboundFile(sessionPath, messageId, filename, {
+      bytes: Buffer.from(att.data as string, 'base64'),
+    });
+    if (!placed) continue;
 
     att.name = filename;
-    att.localPath = `inbox/${messageId}/${filename}`;
+    att.localPath = placed.localPath;
     delete att.data;
     changed = true;
-    writtenPaths.push(filePath);
+    writtenPaths.push(placed.hostPath);
     log.debug('Saved attachment to inbox', { messageId, filename, size: att.size });
   }
 

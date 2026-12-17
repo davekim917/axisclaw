@@ -60,6 +60,7 @@ import {
   threadsBaseDir,
   threadWorktreeDir,
 } from './session-manager.js';
+import { sessionInboundRootFor } from './session-inbound-files.js';
 
 const DOCKER_PRUNE_IMAGE_LABEL = 'nanoclaw.commit';
 const DEFAULT_CLEANUP_THRESHOLD_PCT = 85;
@@ -692,6 +693,18 @@ function canUnlinkEntries(dir: string): boolean {
   } catch (err) {
     return (err as NodeJS.ErrnoException).code === 'ENOENT';
   }
+}
+
+/**
+ * The inbound root lives outside the sessions dir, so tar stores it under a name that extracts beside the host state
+ * dir, never as a sibling a walker would take for a session.
+ */
+function inboundArchiveArgs(inboundRoot: string, sessionName: string): { options: string[]; members: string[] } {
+  const dataRoot = path.dirname(path.dirname(path.dirname(inboundRoot)));
+  const member = path.relative(dataRoot, inboundRoot);
+  const pattern = member.replace(/[\\^$.*[\],]/g, '\\$&');
+  const replacement = `.context/${sessionName}.inbound`.replace(/[\\&,]/g, '\\$&');
+  return { options: [`--transform=s,^${pattern},${replacement},`], members: ['-C', dataRoot, member] };
 }
 
 /** `dirSizeBytes` plus the first directory (the root's parent included) a recursive delete of `root` may fail in. */
@@ -1388,15 +1401,20 @@ function archiveSessionDir(
       return;
     }
 
-    // The host-owned state dir is removed with the session, so it rides in the same archive, at its own relative
-    // path: extracting into the group's sessions dir restores both. Looked up before the row is claimed, so a
-    // failure here leaves the row untouched.
+    // The host-owned state dir and inbound files are removed with the session, so they ride in the same archive:
+    // extracting into the group's sessions dir restores the state dir in place, and the inbound files at
+    // `.context/<session>.inbound`, which a restore moves back to `sessionInboundRootFor`. Looked up before the row
+    // is claimed, so a failure here leaves the row untouched.
     assertSessionHostStatePaths(args.sessPath);
     const hostState = sessionHostStateDirFor(args.sessPath);
     const members = [path.basename(args.sessPath)];
     if (fs.lstatSync(hostState, { throwIfNoEntry: false })?.isDirectory()) {
       members.push(path.relative(path.dirname(args.sessPath), hostState));
     }
+    const inbound = sessionInboundRootFor(args.sessPath);
+    const inboundArchive = fs.lstatSync(inbound, { throwIfNoEntry: false })?.isDirectory()
+      ? inboundArchiveArgs(inbound, path.basename(args.sessPath))
+      : { options: [], members: [] };
 
     // Claim the row before touching the disk; an 'unavailable' DB throws and the dir is kept.
     if (args.sessionStatus === 'active') {
@@ -1425,11 +1443,13 @@ function archiveSessionDir(
           ...ARCHIVE_EXCLUDED_DIR_NAMES.map((name) => `--exclude=${name}`),
           ...SESSION_ARCHIVE_EXTRA_EXCLUDES.map((name) => `--exclude=${name}`),
           ...sessionArchiveCodexHomeExcludes(path.basename(args.sessPath)),
+          ...inboundArchive.options,
           '-cf',
           tempPath,
           '-C',
           path.dirname(args.sessPath),
           ...members,
+          ...inboundArchive.members,
         ],
         { stdio: ['pipe', 'pipe', 'pipe'], timeout: 60 * 60 * 1000, maxBuffer: TAR_MAX_BUFFER_BYTES },
       );
@@ -1756,6 +1776,7 @@ function collectSessionCacheActions(args: {
   for (const candidate of selected) {
     const footprint = sessionTreeFootprint(candidate.sessPath);
     const hostStateFootprint = sessionTreeFootprint(sessionHostStateDirFor(candidate.sessPath));
+    const inboundFootprint = sessionTreeFootprint(sessionInboundRootFor(candidate.sessPath));
     actions.push(
       createArchiveSessionAction({
         id: `session-reclaim:${candidate.groupName}:${candidate.sessionId}`,
@@ -1765,10 +1786,11 @@ function collectSessionCacheActions(args: {
         sessPath: candidate.sessPath,
         sessionsRoot: args.root,
         rescuesDir,
-        estimatedBytes: footprint.bytes,
+        estimatedBytes: footprint.bytes + inboundFootprint.bytes,
         reason: `session ${candidate.sessionStatus === 'active' ? 'idle' : candidate.sessionStatus} for at least ${Math.round(args.policy.sessionReclaimMs / 86400000)}d — archived to ${SESSION_RESCUES_DIRNAME}/ then reclaimed`,
         collectedActivityMs: candidate.collectedActivityMs,
-        unremovableDir: footprint.unremovableDir ?? hostStateFootprint.unremovableDir,
+        unremovableDir:
+          footprint.unremovableDir ?? hostStateFootprint.unremovableDir ?? inboundFootprint.unremovableDir,
         isContainerRunning: args.isContainerRunning,
       }),
     );

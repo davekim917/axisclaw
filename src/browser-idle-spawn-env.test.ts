@@ -152,4 +152,18 @@ describe('ordinary and wiki spawn environments', () => {
     expect(args).toContain('NANOCLAW_WIKI_MAINTENANCE=1');
     expect(idleTimeouts(args)).toEqual(['AGENT_BROWSER_IDLE_TIMEOUT_MS=600000']);
   });
+
+  it.each([
+    { kind: 'ordinary', config: base, provider: 'claude' },
+    { kind: 'wiki', config: { ...base, wikiMaintenance: true, provider: 'codex' }, provider: 'codex' },
+  ])('stamps the inbound-mount label only on a $kind spawn that carries the mount', async ({ config, provider }) => {
+    const inboundRoot = path.join(TEST_DATA_DIR, 'v2-session-inbound', agentGroup.id, 's');
+    fs.mkdirSync(inboundRoot, { recursive: true });
+    const inbound = { hostPath: inboundRoot, containerPath: '/workspace/.inbound', readonly: true };
+    const spawnArgs = (mounts: (typeof inbound)[]) =>
+      buildContainerArgs(mounts, 'c', 's', agentGroup, config, provider, {}, agentGroup.id, undefined, null, 'example');
+
+    expect(await spawnArgs([inbound])).toContain('nanoclaw-inbound-mount=1');
+    expect((await spawnArgs([])).filter((arg) => arg.startsWith('nanoclaw-inbound-mount'))).toEqual([]);
+  });
 });
