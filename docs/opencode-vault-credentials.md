@@ -76,7 +76,7 @@ or recreate each with `opencode providers login` under a throwaway `XDG_DATA_HOM
 ## Short model names
 
 Each registry model can carry a short `-m` word, declared once as `alias` on its
-entry in `container/agent-runner/src/providers/opencode-custom-models.json`.
+entry in `container/agent-runner/src/providers/opencode-models.json`.
 The host reads that file and hands the runner the resulting map at spawn as
 `NANOCLAW_OPENCODE_MODEL_ALIASES`, as it does the Codex family words:
 
@@ -100,7 +100,7 @@ OpenCode group, and an unknown word is refused with the list of short names.
 Model id for `--model`: `bedrock-runtime/global.amazon.ergo-1.0` (or
 `bedrock-runtime/us.amazon.ergo-1.0` to stay in US regions; the base id
 `amazon.ergo-1.0` cannot be called). `bedrock-runtime` is not in OpenCode's
-catalog; the runner declares it (`container/agent-runner/src/providers/opencode-custom-providers.ts`)
+catalog; it is declared in `container/agent-runner/src/providers/opencode-models.json`
 with OpenCode's bundled `@ai-sdk/openai-compatible` package, the endpoint
 `https://bedrock-runtime.<region>.amazonaws.com/openai/v1`, a 1,048,568-token
 context and a 32,000-token output limit (the most OpenCode requests per call).

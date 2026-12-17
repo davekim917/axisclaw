@@ -203,6 +203,18 @@
       "denied": false
     },
     {
+      "provider": "opencode2",
+      "input": "anthropic/claude-opus-4-7",
+      "canonical": "anthropic/claude-opus-4-7",
+      "denied": true
+    },
+    {
+      "provider": "opencode2",
+      "input": "savant",
+      "canonical": "subq/subq-savant-latest",
+      "denied": false
+    },
+    {
       "provider": "codex",
       "input": "gpt5.6-sol",
       "canonical": "gpt-5.6-sol",

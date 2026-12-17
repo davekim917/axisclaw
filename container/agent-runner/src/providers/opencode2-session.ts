@@ -1,6 +1,7 @@
 import { setTimeout as delay } from 'node:timers/promises';
 import { untilAborted } from './opencode2-lease.js';
 import permissions from './opencode2-permissions.json' with { type: 'json' };
+import type { ModelClient } from './opencode2-model.js';
 import { ProviderRequestRejectedError } from './types.js';
 
 type Model = { providerID: string; id: string; variant?: string };
@@ -24,7 +25,7 @@ type Message = {
 };
 type LocationList<T> = { location: { directory: string }; data: T[] };
 export type StreamEvent = { type: string; data: unknown; location?: { directory: string } };
-export type RuntimeClient = {
+export type RuntimeClient = ModelClient & {
   session: {
     create(
       input: { title?: string; location: { directory: string }; model: Model; permissions: Rule[] },

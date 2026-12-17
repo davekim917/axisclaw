@@ -1,10 +1,18 @@
-import REGISTRY_MODELS from './opencode-custom-models.json' with { type: 'json' };
+import TABLE from './opencode-models.json' with { type: 'json' };
 
 /**
  * Upstreams OpenCode's own catalog does not ship, so OpenCode needs their SDK package and endpoint in its config. Each
- * `npm` must be one OpenCode bundles into its binary; any other package is fetched from npm when the provider loads.
- * The models live in opencode-custom-models.json, which the host reads too: it passes their `-m` aliases to the
- * runner as NANOCLAW_OPENCODE_MODEL_ALIASES.
+ * `package` must be one OpenCode bundles into its binary; any other package is fetched from npm when the provider
+ * loads. opencode-models.json is the one table of them, which the host reads too.
+ *
+ * Why the table holds what it does:
+ * - Bedrock output 32000: OpenCode requests min(limit.output, 32000) output tokens, and Bedrock reserves the requested
+ *   amount against the account's quota on every call, so a larger declared limit would only skew compaction.
+ * - subq-savant-latest moves to each new Savant version, whose limits and parameter rules may differ. No output cap is
+ *   published (input and output share the 4M window); 32000 is the most OpenCode requests, and SubQ asks for more than
+ *   16000 because reasoning spends from the same allowance.
+ * - SubQ's chat completions take temperature 1 only and answer any other with a 400; OpenCode's title agent asks for
+ *   0.5. Savant runs low, high and max and cannot turn reasoning off, so `none` stays unsent.
  */
 interface CustomModel {
   limit: { context: number; output: number };
@@ -29,56 +37,52 @@ interface CustomProvider {
   requestRules?: RequestRules;
 }
 
-const DEFAULT_BEDROCK_REGION = 'us-east-2';
-const AWS_REGION_RE = /^[a-z]{2}(?:-[a-z]+)+-\d+$/;
-
-/** Throws on a malformed value rather than falling back: the region becomes part of the hostname. */
-function bedrockRegion(env: NodeJS.ProcessEnv): string {
-  const raw = env.OPENCODE_BEDROCK_REGION?.trim();
-  if (!raw) return DEFAULT_BEDROCK_REGION;
-  if (!AWS_REGION_RE.test(raw)) {
-    throw new Error(`OPENCODE_BEDROCK_REGION "${raw}" is not an AWS region name (e.g. us-east-1)`);
-  }
-  return raw;
+interface Endpoint {
+  name: string;
+  package: string;
+  baseURL: string;
+  region?: { env: string; default: string; pattern: string };
 }
 
-const SUBQ_RULES: RequestRules = {
-  chatCompletionFields: new Set([
-    'model',
-    'messages',
-    'tools',
-    'tool_choice',
-    'stream',
-    'stream_options',
-    'max_tokens',
-    'max_completion_tokens',
-  ]),
-  // SubQ's chat completions take temperature 1 only and answer any other with a 400; OpenCode's title agent asks for 0.5.
-  temperature: false,
-  // Savant runs low, high and max; it cannot turn reasoning off, so `none` stays unsent.
-  reasoningEffort: { minimal: 'low', low: 'low', medium: 'high', high: 'high', xhigh: 'max', max: 'max' },
-};
+/** Throws on a malformed region rather than falling back: the region becomes part of the hostname. */
+function endpoint(declared: Endpoint): Pick<CustomProvider, 'npm' | 'name' | 'baseURL'> {
+  const { region } = declared;
+  return {
+    npm: declared.package,
+    name: declared.name,
+    baseURL(env) {
+      if (!region) return declared.baseURL;
+      const raw = env[region.env]?.trim();
+      if (raw && !new RegExp(region.pattern).test(raw))
+        throw new Error(`${region.env} "${raw}" is not an AWS region name (e.g. us-east-1)`);
+      return declared.baseURL.replace('{region}', raw || region.default);
+    },
+  };
+}
 
-const OPENCODE_CUSTOM_PROVIDERS: Readonly<Record<string, CustomProvider>> = {
-  'bedrock-runtime': {
-    npm: '@ai-sdk/openai-compatible',
-    name: 'Amazon Bedrock',
-    baseURL: (env) => `https://bedrock-runtime.${bedrockRegion(env)}.amazonaws.com/openai/v1`,
-    // Output 32000: OpenCode requests min(limit.output, 32000) output tokens, and Bedrock reserves the requested amount
-    // against the account's quota on every call, so a larger declared limit would only skew compaction.
-    models: REGISTRY_MODELS['bedrock-runtime'],
-  },
-  subq: {
-    npm: '@ai-sdk/openai-compatible',
-    name: 'SubQ',
-    baseURL: () => 'https://api.subq.ai/v1',
-    // subq-savant-latest moves to each new Savant version, whose limits and parameter rules may differ from these. No
-    // output cap is published (input and output share the 4M window); 32000 is the most OpenCode requests, and SubQ
-    // asks for more than 16000 because reasoning spends from the same allowance.
-    models: REGISTRY_MODELS.subq,
-    requestRules: SUBQ_RULES,
-  },
-};
+const OPENCODE_CUSTOM_PROVIDERS: Readonly<Record<string, CustomProvider>> = Object.fromEntries(
+  Object.entries(TABLE.providers).map(([id, declared]) => {
+    const rules = 'requestRules' in declared ? declared.requestRules : undefined;
+    if (rules && rules.temperature !== false) throw new Error(`opencode-models.json: ${id} request rules must fix temperature`);
+    const provider: CustomProvider = {
+      ...endpoint(declared),
+      models: declared.models,
+      ...(rules
+        ? {
+            requestRules: {
+              chatCompletionFields: new Set(rules.chatCompletionFields),
+              temperature: false,
+              reasoningEffort: rules.reasoningEffort,
+            },
+          }
+        : {}),
+    };
+    return [id, provider];
+  }),
+);
+
+/** Anything outside OpenCode's accepted set makes it reject the whole config. */
+export const OPENCODE_INPUT_MODALITIES: readonly string[] = TABLE.inputModalities;
 
 export function customOpenCodeProvider(providerId: string): CustomProvider | undefined {
   return Object.hasOwn(OPENCODE_CUSTOM_PROVIDERS, providerId) ? OPENCODE_CUSTOM_PROVIDERS[providerId] : undefined;

@@ -162,7 +162,7 @@ it('allows offline recovery after failed startup has reaped the server', async (
   const open: OpenLease = async (_, directory, signal) =>
     openCode2Lease({ ...options, cwd: directory, signal, plugins: { plugins: [], verify } }, () => client) as ReturnType<OpenLease>;
   const pool = openCode2Pool(
-    { env: {}, plugins: options.plugins } as Parameters<typeof openCode2Pool>[0],
+    { env: {}, plugins: options.plugins, gatewayHosts: [] } as Parameters<typeof openCode2Pool>[0],
     open,
     new AbortController().signal,
   );

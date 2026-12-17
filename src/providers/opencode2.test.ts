@@ -12,7 +12,7 @@ import { TASK_LIST_ENABLED } from '../config.js';
 import { enforceHermeticity } from '../test-hermeticity.js';
 import { openCode2PackageDigest } from '../templates/plugin-package-snapshot.js';
 import { stageOpenCodeXdg } from './opencode.js';
-import { openCode2McpAction, openCode2ToolPolicies } from './opencode2.js';
+import { openCode2GroupDefaults, openCode2McpAction, openCode2Routing, openCode2ToolPolicies } from './opencode2.js';
 import './index.js';
 import { grant, testContribution, trustedMounts } from './__test-fixtures__/opencode2.js';
 
@@ -164,6 +164,12 @@ describe('OpenCode 2 host admission', () => {
       ...['nanoclaw', 'catalog', 'local'].map((resource) => ({ action: 'mcp.use', resource, effect: 'allow' })),
       { action: 'plugin.use', resource: '*', effect: 'deny' },
       ...config.plugins.map((resource: string) => ({ action: 'plugin.use', resource, effect: 'allow' })),
+      { action: 'provider.use', resource: '*', effect: 'deny' },
+      ...['opencode-go', 'bedrock-runtime', 'subq'].map((resource) => ({
+        action: 'provider.use',
+        resource,
+        effect: 'allow',
+      })),
       { action: 'tool.use', resource: '*', effect: 'deny' },
       ...[
         'edit',
@@ -451,5 +457,160 @@ describe('OpenCode 2 managed tool policy', () => {
     );
     const granted = ['inspect', 'report.v2', 'list-items'].map((tool) => openCode2McpAction('catalog', tool));
     expect(openCode2ToolPolicies(true, granted)).toEqual(JSON.parse(fs.readFileSync(fixture, 'utf8')));
+  });
+});
+
+describe('OpenCode 2 model routing', () => {
+  const none = () => undefined;
+  const fixture = (name: string) =>
+    JSON.parse(
+      fs.readFileSync(path.join(agentRunnerSourcePath(), 'providers', '__test-fixtures__', 'opencode2', name), 'utf8'),
+    );
+  const allowed = (routing: ReturnType<typeof openCode2Routing>) =>
+    routing.policies.filter((rule) => rule.effect === 'allow').map((rule) => rule.resource);
+
+  it('renders exactly the routing the live-path test mounts on the real CLI', () => {
+    expect(openCode2Routing('opencode-go/deepseek-v4.1-flash', none)).toEqual(fixture('managed-routing.json'));
+  });
+
+  it("adds the group model's own catalog provider with the placeholder key and admits only the configured set", () => {
+    const routing = openCode2Routing('nvidia/meta/llama-3.3-70b-instruct', none);
+    expect(routing.providers.nvidia).toEqual({ settings: { apiKey: 'placeholder', transport: 'http' } });
+    expect(allowed(routing)).toEqual(['opencode-go', 'nvidia', 'bedrock-runtime', 'subq']);
+    expect(routing.policies[0]).toEqual({ action: 'provider.use', resource: '*', effect: 'deny' });
+  });
+
+  it('declares a registry model the registry does not list, so a new id under that provider still routes', () => {
+    expect(openCode2Routing('subq/subq-savant-2.0', none).providers.subq.models!['subq-savant-2.0']).toEqual({
+      capabilities: { reasoning: { supported: true, effort: ['low', 'medium', 'high', 'max'] } },
+    });
+  });
+
+  it('applies the group capability declarations to the group model only, dropping invalid values', () => {
+    const env: Record<string, string> = {
+      OPENCODE_MODEL_CONTEXT_LIMIT: '500000',
+      OPENCODE_MODEL_OUTPUT_LIMIT: '64k',
+      OPENCODE_MODEL_INPUT_MODALITIES: 'Image, audio, bogus, image',
+    };
+    const warn = vi.spyOn(log, 'warn').mockImplementation(() => {});
+    const routing = openCode2Routing('nvidia/sample', (name) => env[name]);
+    expect(routing.providers.nvidia.models).toEqual({
+      sample: { limit: { context: 500000 }, capabilities: { input: ['text', 'image', 'audio'] } },
+    });
+    expect(warn).toHaveBeenCalledWith(expect.any(String), { name: 'OPENCODE_MODEL_OUTPUT_LIMIT', value: '64k' });
+    expect(openCode2Routing('opencode-go/deepseek-v4.1-flash', (name) => env[name]).providers.nvidia).toBeUndefined();
+    expect(
+      openCode2Routing('subq/subq-savant-latest', (name) => env[name]).providers.subq.models!['subq-savant-latest']
+        .limit,
+    ).toEqual({
+      context: 500000,
+      output: 32000,
+    });
+  });
+
+  it('resolves the Bedrock region to a literal endpoint and leaves a malformed one unconfigured unless the group runs it', () => {
+    const region = (value: string) => (name: string) => (name === 'OPENCODE_BEDROCK_REGION' ? value : undefined);
+    expect(openCode2Routing('opencode-go/sample', region('eu-west-1')).providers['bedrock-runtime'].settings).toEqual({
+      apiKey: 'placeholder',
+      transport: 'http',
+      baseURL: 'https://bedrock-runtime.eu-west-1.amazonaws.com/openai/v1',
+    });
+    const error = vi.spyOn(log, 'error').mockImplementation(() => {});
+    const skipped = openCode2Routing('opencode-go/sample', region('evil.example/x'));
+    expect(skipped.providers['bedrock-runtime']).toBeUndefined();
+    expect(allowed(skipped)).not.toContain('bedrock-runtime');
+    expect(error).toHaveBeenCalledWith(expect.any(String), expect.objectContaining({ provider: 'bedrock-runtime' }));
+    expect(() => openCode2Routing('bedrock-runtime/global.amazon.ergo-1.0', region('evil.example/x'))).toThrow(
+      'OPENCODE_BEDROCK_REGION "evil.example/x" is not an AWS region name',
+    );
+  });
+
+  it('leaves a denied model out of the managed inventory, except the group model', () => {
+    const row = (provider: string, slug: string) => ({ provider, slug, reason: null, created_at: '' });
+    const routing = openCode2Routing('opencode-go/deepseek-v4.1-flash', none, [
+      row('opencode', 'subq/subq-savant-1.4'),
+      row('opencode', 'opencode-go/glm-5.4'),
+      row('opencode', 'opencode-go/deepseek-v4.1-flash'),
+      row('opencode', 'nvidia/unconfigured'),
+      row('codex', 'opencode-go/kimi-k3'),
+    ]);
+    expect(routing.providers.subq.models!['subq-savant-1.4']).toMatchObject({ disabled: true });
+    expect(routing.providers['opencode-go'].models).toEqual({ 'glm-5.4': { disabled: true } });
+    expect(routing.providers.nvidia).toBeUndefined();
+  });
+
+  it('disables a denied declared model under the id the table spells, not the deny row', () => {
+    const table = {
+      inputModalities: ['text'],
+      providers: {
+        sample: {
+          name: 'Sample',
+          package: '@ai-sdk/openai-compatible',
+          baseURL: 'https://models.invalid/v1',
+          models: { 'Sample-Model': { limit: { context: 1000, output: 100 } } },
+        },
+      },
+    };
+    const denied = [{ provider: 'opencode', slug: 'sample/sample-model', reason: null, created_at: '' }];
+    const { models } = openCode2Routing('opencode-go/deepseek-v4.1-flash', none, denied, { table }).providers.sample;
+    expect(Object.keys(models!)).toEqual(['Sample-Model']);
+    expect(models!['Sample-Model']).toMatchObject({ disabled: true });
+  });
+
+  it("lets a channel wiring's pin choose the routed model and effort, and fills only what it leaves unset", () => {
+    const groupDir = path.join(root, 'fixture');
+    const render = (containerEnv: Record<string, string>) => {
+      const provider = testContribution(groupDir, session, { sample: { nanoclaw: [], servers: {} } });
+      const renderedEnv: Record<string, string> = {};
+      provider.renderMcpServers!({}, containerEnv, {
+        mounts: [...trustedMounts(groupDir), ...provider.mounts!],
+        excludePlugins: [],
+        renderedEnv,
+      });
+      const policy = JSON.parse(fs.readFileSync(path.join(provider.mounts![1].hostPath, 'opencode.json'), 'utf8'));
+      return { model: policy.model, providers: Object.keys(policy.providers), env: renderedEnv };
+    };
+    expect(render({ NANOCLAW_OPENCODE2_MODEL: 'nvidia/pinned', NANOCLAW_OPENCODE2_EFFORT: 'max' })).toMatchObject({
+      model: 'nvidia/pinned',
+      providers: ['opencode-go', 'nvidia', 'bedrock-runtime', 'subq'],
+      env: expect.not.objectContaining({ NANOCLAW_OPENCODE2_MODEL: expect.anything() }),
+    });
+    expect(render({}).env).toMatchObject({
+      NANOCLAW_OPENCODE2_MODEL: 'opencode-go/deepseek-v4.1-flash',
+      NANOCLAW_OPENCODE2_EFFORT: 'high',
+    });
+  });
+
+  it.each<[Parameters<typeof openCode2GroupDefaults>[0], string, string]>([
+    [{}, 'opencode-go/deepseek-v4.1-flash', 'high'],
+    [{ model: 'savant', effort: 'medium' }, 'subq/subq-savant-latest', 'medium'],
+    [
+      { providerConfig: { model: 'nvidia/first', reasoning_effort: 'max' }, model: 'nvidia/second' },
+      'nvidia/first',
+      'max',
+    ],
+    [{ defaultModel: 'nvidia/fallback', defaultEffort: 'xhigh' }, 'nvidia/fallback', 'high'],
+    [{ model: 'opus', effort: 'ultra' }, 'opencode-go/deepseek-v4.1-flash', 'high'],
+    [{ providerConfig: { reasoning_effort: 'ultra' }, effort: 'max' }, 'opencode-go/deepseek-v4.1-flash', 'max'],
+    [{ effort: 'turbo', defaultEffort: 'low' }, 'opencode-go/deepseek-v4.1-flash', 'low'],
+  ])('boots %j as %s at %s effort', (config, model, effort) => {
+    expect(openCode2GroupDefaults(config, [])).toEqual({ model, effort });
+  });
+
+  it('names each effort layer it skips, including when the default runs because none is valid', () => {
+    const warn = vi.spyOn(log, 'warn').mockImplementation(() => {});
+    openCode2GroupDefaults({ providerConfig: { reasoning_effort: 'ultra' }, effort: 'turbo' }, []);
+    expect(warn.mock.calls.map(([, detail]) => detail)).toEqual([
+      { layer: 'providerConfig.reasoning_effort', value: 'ultra' },
+      { layer: 'effort', value: 'turbo' },
+    ]);
+  });
+
+  it('skips a layer whose model the deny list holds under OpenCode, as the spawn screen does', () => {
+    const denied = [{ provider: 'opencode', slug: 'nvidia/denied', reason: 'fixture', created_at: '' }];
+    expect(
+      openCode2GroupDefaults({ providerConfig: { model: 'nvidia/denied' }, model: 'nvidia/allowed' }, denied).model,
+    ).toBe('nvidia/allowed');
+    expect(openCode2GroupDefaults({ model: 'nvidia/denied' }, denied).model).toBe('opencode-go/deepseek-v4.1-flash');
   });
 });

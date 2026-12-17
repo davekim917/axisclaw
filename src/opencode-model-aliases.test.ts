@@ -37,9 +37,11 @@ describe('OpenCode registry model aliases on the host', () => {
     ['-m1 ERGO hi', { turnModel: 'ERGO' }],
     ['-m subq/subq-savant-1.4 hi', { stickyModel: 'subq/subq-savant-1.4' }],
   ])('accepts %p on an OpenCode group, stored as typed', (text, intent) => {
-    const parsed = parseMessageFlags(text, 'opencode');
-    expect(parsed.errors).toEqual([]);
-    expect(parsed.intent).toEqual(intent);
+    for (const provider of ['opencode', 'opencode2']) {
+      const parsed = parseMessageFlags(text, provider);
+      expect(parsed.errors).toEqual([]);
+      expect(parsed.intent).toEqual(intent);
+    }
   });
 
   it('refuses an unknown word on an OpenCode group and names the short names', () => {

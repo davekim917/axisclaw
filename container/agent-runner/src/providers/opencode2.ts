@@ -6,11 +6,12 @@ import type { openCode2Reservations } from '../modules/mailbox/opencode2-reserva
 import { appendActiveRuntimeContext } from '../runtime-context.js';
 import { taskListEnabled } from '../task-list.js';
 import { OPENCODE_MODEL_SLUG_RE, resolveOpenCodeModelAlias } from './model-vocabulary.js';
-import { clampOpenCodeEffort } from './opencode-custom-providers.js';
+import { routeHostsThroughGateway } from './opencode-subprocess-proxy.js';
 import { openCode2HostLaunch } from './opencode2-host.js';
+import { openCode2Effort, selectOpenCode2Model } from './opencode2-model.js';
 import type { openCode2ChargeSource } from './opencode2-charge-source.js';
 import { untilAborted } from './opencode2-lease.js';
-import { openCode2Runtime } from './opencode2-runtime.js';
+import { OPENCODE2_ADMISSION_MS, openCode2Runtime } from './opencode2-runtime.js';
 import { InvalidOpenCode2Session } from './opencode2-session.js';
 import { openCode2Pool, type OpenLease } from './opencode2-pool.js';
 import { registerProvider } from './provider-registry.js';
@@ -42,7 +43,10 @@ function provider(options: OpenCode2Options): AgentProvider {
     throw new Error('OpenCode 2 requires a managed lease and prompt reservation');
   if (typeof bindings.charges !== 'function') throw new Error('OpenCode 2 requires a charge source');
   const env = options.env ?? {};
-  const pool = openCode2Pool(openCode2HostLaunch(env), bindings.lease, bindings.lifetime);
+  const launch = openCode2HostLaunch(env);
+  const pool = openCode2Pool(launch, bindings.lease, bindings.lifetime);
+  const serverEnv: NodeJS.ProcessEnv = { ...launch.env };
+  routeHostsThroughGateway(serverEnv, launch.gatewayHosts);
   let charges: Charges | undefined;
   if (!bindings.lifetime.aborted) {
     const timer = setInterval(() => {
@@ -68,15 +72,11 @@ function provider(options: OpenCode2Options): AgentProvider {
     },
     query(input) {
       if (!memory) throw new Error('OpenCode 2 memory session hook was not registered');
-      const model = resolveOpenCodeModelAlias(input.model ?? options.model, env);
+      const model = resolveOpenCodeModelAlias(input.model ?? env.NANOCLAW_OPENCODE2_MODEL ?? options.model, env);
       if (!model || !OPENCODE_MODEL_SLUG_RE.test(model)) throw new Error('Expected an explicit OpenCode 2 model');
-      const slash = model.indexOf('/');
-      const requested = input.effort ?? options.effort;
-      // The session selects the variant; the HTTP hook maps its wire effort (e.g. SubQ medium sends high).
-      const variant = clampOpenCodeEffort(requested, undefined);
-      const effort = clampOpenCodeEffort(requested, model);
+      const requested = input.effort ?? env.NANOCLAW_OPENCODE2_EFFORT ?? options.effort;
+      const { effort } = openCode2Effort(requested, model);
       const runtime = appendActiveRuntimeContext(undefined, { provider: 'opencode2', model, effort });
-      const selected = { providerID: model.slice(0, slash), id: model.slice(slash + 1), variant: variant ?? undefined };
       const instructions = [
         appendActiveRuntimeContext(
           [input.systemContext?.instructions, OPENCODE2_EDIT_CHECKS].filter(Boolean).join('\n\n'),
@@ -164,7 +164,7 @@ function provider(options: OpenCode2Options): AgentProvider {
               effectiveModel: model,
               env: {
                 NANOCLAW_OPENCODE_MODEL_ALIASES: env.NANOCLAW_OPENCODE_MODEL_ALIASES,
-                OPENCODE_MODEL: env.NANOCLAW_OPENCODE2_MODEL ?? options.model,
+                OPENCODE_MODEL: env.NANOCLAW_OPENCODE2_DECLARED_MODEL,
                 OPENCODE_MODEL_INPUT_MODALITIES: env.NANOCLAW_OPENCODE2_MODEL_INPUT_MODALITIES,
               },
               exists: (file) => {
@@ -180,6 +180,7 @@ function provider(options: OpenCode2Options): AgentProvider {
               },
             }).map((file) => ({ uri: file.url, name: file.filename }));
             let turnId: string | undefined;
+            let sent: string | null = null;
             let steps = 0;
             const pending: ProviderEvent[] = [];
             let notify = Promise.withResolvers<void>();
@@ -191,8 +192,11 @@ function provider(options: OpenCode2Options): AgentProvider {
             const execute = pool.run(input.cwd, instructions, signal, async (lease, discard, stale) => {
               const fresh = sessionID === undefined;
               let observedID: string | undefined;
+              const listing = AbortSignal.any([signal, lease.signal, AbortSignal.timeout(OPENCODE2_ADMISSION_MS)]);
+              const selected = await selectOpenCode2Model(lease.client, input.cwd, model, requested, serverEnv, listing);
+              sent = selected.effort;
               const submission = openCode2Runtime(lease, { discard }).submit({
-                model: selected,
+                model: selected.model,
                 // A new session believes its server's instructions; a resumed one, what it was last told, unknown after a restart.
                 text: (sessionID === undefined ? stale : told.get(sessionID) !== runtime)
                   ? `<system>Active Runtime update, replacing the Active Runtime block of your instructions:\n${runtime}</system>\n\n${next.text}`
@@ -213,7 +217,7 @@ function provider(options: OpenCode2Options): AgentProvider {
                       else charges.advance(sessionID);
                     }
                     observedID = sessionID;
-                    const reserved = bindings.reservePrompt(sessionID, signal, promptId, next.ownerKey, effort ?? undefined, requested ?? undefined);
+                    const reserved = bindings.reservePrompt(sessionID, signal, promptId, next.ownerKey, sent ?? undefined, requested ?? undefined);
                     if (reserved.promptId !== promptId || !reserved.turnId || (attempt && reserved.turnId !== turnId))
                       throw new ProviderRequestRejectedError('OpenCode 2 prompt reservation mismatch');
                     turnId = reserved.turnId;
@@ -291,7 +295,7 @@ function provider(options: OpenCode2Options): AgentProvider {
               text: result.text,
               answeredPrompts: [next.id],
               turnId,
-              usage: { model, effort: effort ?? null, effortRequested: requested ?? null },
+              usage: { model, effort: sent, effortRequested: requested ?? null },
               steps: steps || null,
             };
             submitted.delete(next.id);

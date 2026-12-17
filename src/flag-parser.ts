@@ -178,7 +178,12 @@ const PROVIDER_MODEL_ALIASES: Readonly<Record<string, () => ReadonlyMap<string, 
   opencode: () => new Map(Object.entries(openCodeModelAliases())),
 };
 
-export function providerModelAliases(provider: string): ReadonlyMap<string, string> {
+export function modelVocabularyProvider(provider: string): string {
+  return provider === 'opencode2' ? 'opencode' : provider;
+}
+
+export function providerModelAliases(runtime: string): ReadonlyMap<string, string> {
+  const provider = modelVocabularyProvider(runtime);
   return Object.hasOwn(PROVIDER_MODEL_ALIASES, provider) ? PROVIDER_MODEL_ALIASES[provider]() : new Map();
 }
 
@@ -293,7 +298,8 @@ const AGY_VOCAB: ProviderFlagVocab = {
  * A provider's flag vocabulary; unknown providers get Claude's. The spawn path validates against the same tables
  * so a model id carried across a provider switch cannot reach the wrong API.
  */
-export function vocabFor(provider: string): ProviderFlagVocab {
+export function vocabFor(runtime: string): ProviderFlagVocab {
+  const provider = modelVocabularyProvider(runtime);
   if (provider === 'codex') return CODEX_VOCAB;
   if (provider === 'opencode') return OPENCODE_VOCAB;
   if (provider === 'agy') return AGY_VOCAB;

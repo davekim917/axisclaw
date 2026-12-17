@@ -1,5 +1,6 @@
 /** The operator deny list as the runner sees it: the host projects the spawn's `denied_models` snapshot into central.db. */
 import { getCentralDb } from './central-db.js';
+import { modelVocabularyProvider } from './providers/model-vocabulary.js';
 
 export interface ModelDenial {
   slug: string;
@@ -40,22 +41,40 @@ export function canonicalModelId(
   env: Record<string, string | undefined> = process.env,
 ): string {
   const bare = spelledId(raw);
-  return spelledId(denyAliases(provider.toLowerCase(), env).get(bare) ?? bare);
+  return spelledId(denyAliases(modelVocabularyProvider(provider), env).get(bare) ?? bare);
 }
 
-/** Undefined when the projection has no deny table (a host predating it denies nothing). */
-export function deniedModelFor(provider: string, model: string): ModelDenial | undefined {
+function denialRows(provider: string): ModelDenial[] | undefined {
   const central = getCentralDb();
   if (!central) return undefined;
-  let rows: ModelDenial[];
   try {
-    rows = central
+    return central
       .prepare('SELECT slug, reason FROM denied_models WHERE provider = ?')
       .all(provider.toLowerCase()) as ModelDenial[];
   } catch {
     return undefined;
   }
+}
+
+function matchDenial(rows: readonly ModelDenial[], provider: string, model: string): ModelDenial | undefined {
   // The host projects only rows naming one concrete model, so a stored row is compared as spelled.
   const canonical = canonicalModelId(provider, model);
   return rows.find((row) => spelledId(row.slug) === canonical);
+}
+
+/** Undefined when the projection has no deny table (a host predating it denies nothing). */
+export function deniedModelFor(runtime: string, model: string): ModelDenial | undefined {
+  const provider = modelVocabularyProvider(runtime);
+  const rows = denialRows(provider);
+  return rows && matchDenial(rows, provider, model);
+}
+
+export function requireDenialCheck(runtime: string, model: string): ModelDenial | undefined {
+  const provider = modelVocabularyProvider(runtime);
+  const rows = denialRows(provider);
+  if (!rows)
+    throw new Error(
+      `Refusing ${model}: the operator deny list could not be read, so the model cannot be checked against it.`,
+    );
+  return matchDenial(rows, provider, model);
 }

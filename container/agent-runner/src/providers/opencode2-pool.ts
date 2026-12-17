@@ -1,5 +1,5 @@
 import fs from 'node:fs';
-import { NO_PROXY_KEYS } from './opencode-subprocess-proxy.js';
+import { NO_PROXY_KEYS, routeHostsThroughGateway } from './opencode-subprocess-proxy.js';
 import { stripMcpHeaderOnlySecrets } from './secret-env.js';
 import { OpenCode2StartupFailure, untilAborted } from './opencode2-lease.js';
 import { runningShells } from './opencode2-session.js';
@@ -20,15 +20,16 @@ export function openCode2Pool(launch: Launch, open: OpenLease, lifetime: AbortSi
   async function start(cwd: string, instructions: string, signal: AbortSignal) {
     const { writeOpenCodeSystemInstructionsFile } = await import('./opencode.js');
     signal.throwIfAborted();
+    const env = stripMcpHeaderOnlySecrets(launch.env);
+    env.NANOCLAW_OPENCODE2_SUBPROCESS_PROXY_ENV = JSON.stringify(
+      Object.fromEntries(NO_PROXY_KEYS.map((key) => [key, env[key]])),
+    );
+    routeHostsThroughGateway(env, launch.gatewayHosts);
     const handoff = instructions ? writeOpenCodeSystemInstructionsFile(instructions) : undefined;
     const stop = new AbortController();
     const cancel = () => stop.abort(signal.reason);
     signal.addEventListener('abort', cancel, { once: true });
-    const env = stripMcpHeaderOnlySecrets(launch.env);
     env.NANOCLAW_OPENCODE2_SYSTEM_INSTRUCTIONS_FILE = handoff?.filePath ?? '';
-    env.NANOCLAW_OPENCODE2_SUBPROCESS_PROXY_ENV = JSON.stringify(
-      Object.fromEntries(NO_PROXY_KEYS.map((key) => [key, env[key]])),
-    );
     let lease: Lease | undefined;
     try {
       lease = await open({ ...launch, env: env as Launch['env'] }, cwd, AbortSignal.any([stop.signal, lifetime]));

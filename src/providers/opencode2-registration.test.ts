@@ -33,7 +33,7 @@ import { testContribution, trustedMounts, grant } from './__test-fixtures__/open
 import { openCode2PackageDigest } from '../templates/plugin-package-snapshot.js';
 import { CONTAINER_PLUGINS_DIR } from '../container-config.js';
 import { markPluginServers, withPluginOwner } from '../templates/create-agent.js';
-import { buildContainerArgs } from '../container-runner.js';
+import { buildContainerArgs, providerSpawnDefaultEnvArgs } from '../container-runner.js';
 import { closeDb, getDb, initMigratedTestDb } from '../db/index.js';
 import { listUsageDaily, rollupSessionUsage, summarizeTurnUsage } from '../db/usage.js';
 import { listTurnUsageSince } from '../modules/mailbox/ops/reads.js';
@@ -91,6 +91,7 @@ it('uses the final spawn map and exact group grants without exposing the host po
   const keyDir = path.join(root, '.config', 'nanoclaw-gcp');
   fs.mkdirSync(keyDir, { recursive: true });
   fs.writeFileSync(path.join(keyDir, group.folder + '.json'), JSON.stringify({ project_id: 'fixture-project' }));
+  fs.writeFileSync(path.join(groupDir, 'container.json'), JSON.stringify({ model: 'savant', effort: 'medium' }));
   const provider = contribution();
   const mounts = [...trustedMounts(groupDir), ...provider.mounts!];
   const access = emptyWorkgroupAccess();
@@ -146,6 +147,14 @@ it('uses the final spawn map and exact group grants without exposing the host po
     createHash('sha256').update(bytes).update(tools).digest('hex'),
   );
   const config = JSON.parse(bytes);
+  expect(value('NANOCLAW_OPENCODE2_MODEL')).toBe('subq/subq-savant-latest');
+  expect(value('NANOCLAW_OPENCODE2_EFFORT')).toBe('medium');
+  expect(config.model).toBe('subq/subq-savant-latest');
+  expect(config.providers.subq.settings).toEqual({
+    apiKey: 'placeholder',
+    transport: 'http',
+    baseURL: 'https://api.subq.ai/v1',
+  });
   expect(config.plugins.some((p: string) => p.includes('comment-rule'))).toBe(false);
   const servers = config.mcp.servers;
   expect(Object.keys(servers).sort()).toEqual(['empty', 'local', 'nanoclaw', 'remote']);
@@ -163,6 +172,12 @@ it('uses the final spawn map and exact group grants without exposing the host po
     { action: 'mcp.use', resource: '*', effect: 'deny' },
     ...Object.keys(servers).map((resource) => ({ action: 'mcp.use', resource, effect: 'allow' })),
   ]);
+});
+
+it("forwards a channel wiring's model and effort pins under the names the managed routing reads", () => {
+  expect(providerSpawnDefaultEnvArgs('opencode2', {}, { model: 'savant', effort: 'max' })).toEqual(
+    expect.arrayContaining(['NANOCLAW_OPENCODE2_MODEL=savant', 'NANOCLAW_OPENCODE2_EFFORT=max']),
+  );
 });
 
 it('cannot borrow a different group’s approvals or grant a wildcard to the built-in server', () => {
@@ -185,6 +200,32 @@ it('refuses missing, writable, shadowed or redirected mounts and an excluded gua
     );
   }
   expect(() => render(mounts, ['bootstrap/plugins/workflow'])).toThrow('workflow guard');
+});
+
+it("keeps the group's capability declarations on the group's own model when a channel pins another", () => {
+  fs.writeFileSync(path.join(groupDir, 'container.json'), JSON.stringify({ model: 'savant' }));
+  const provider = testContribution(
+    groupDir,
+    sessionDir,
+    { [group.id]: policy },
+    { OPENCODE_MODEL_CONTEXT_LIMIT: '500000', OPENCODE_MODEL_INPUT_MODALITIES: 'audio' },
+  );
+  provider.renderMcpServers!(
+    {},
+    { NANOCLAW_OPENCODE2_MODEL: 'nvidia/pinned' },
+    { mounts: [...trustedMounts(groupDir), ...provider.mounts!], excludePlugins: [], renderedEnv: {} },
+  );
+  const managed = JSON.parse(fs.readFileSync(path.join(provider.mounts![1].hostPath, 'opencode.json'), 'utf8'));
+  expect(managed.model).toBe('nvidia/pinned');
+  expect(managed.providers.nvidia).toEqual({ settings: { apiKey: 'placeholder', transport: 'http' } });
+  expect(managed.providers.subq.models['subq-savant-latest']).toMatchObject({
+    limit: { context: 500000, output: 32000 },
+    capabilities: { input: ['text', 'audio'] },
+  });
+  expect(provider.env).toEqual({
+    NANOCLAW_OPENCODE2_MODEL_INPUT_MODALITIES: 'audio',
+    NANOCLAW_OPENCODE2_DECLARED_MODEL: 'subq/subq-savant-latest',
+  });
 });
 
 function runManagedProbe(probeEnv: Record<string, string>) {

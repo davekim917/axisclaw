@@ -100,6 +100,11 @@ function fixture(...batches: ReturnType<typeof event>[][]) {
         job: { list: mock(async () => [] as any[]), cancel: mock(async (_: unknown) => {}) },
       },
       message: { list: mock(async () => ({ data: [{ id: 'msg_old', type: 'assistant' }] as any[], cursor: {} })) },
+      model: {
+        list: mock(async () => ({
+          data: [{ providerID: 'sample', id: 'test', variants: ['low', 'medium', 'high', 'max'].map((id) => ({ id })) }],
+        })),
+      },
       form: { list: mock(async () => ({ location, data: [] as any[] })) },
       permission: {
         request: { list: mock(async () => ({ location, data: [] })) },
@@ -147,15 +152,22 @@ afterEach(() => {
   providerLifetimes.clear();
 });
 
-function registered(f: ReturnType<typeof fixture>, mismatch = false, open = async () => f.lease, charges = () => f.charges) {
+function registered(
+  f: ReturnType<typeof fixture>,
+  mismatch = false,
+  open = async () => f.lease,
+  charges = () => f.charges,
+  selection: { model?: string; effort?: string; env?: Record<string, string> } = { model: 'sample/test', effort: 'low' },
+) {
   providerLifetimes.add(f.providerLifetime);
   const policy = JSON.stringify({ plugins: openCode2Plugins('/workspace/plugins/bootstrap', false).plugins });
   const read = spyOn(fs, 'readFileSync').mockReturnValueOnce(policy);
   try {
     const options = {
-      model: 'sample/test',
-      effort: 'low',
+      model: selection.model,
+      effort: selection.effort,
       env: {
+        ...selection.env,
         NANOCLAW_OPENCODE2_MCP_TOOLS: '{}',
         NANOCLAW_OPENCODE2_POLICY_SHA256: createHash('sha256').update(policy).update('{}').digest('hex'),
       },
@@ -713,6 +725,51 @@ describe('registered OpenCode 2 query', () => {
     Object.assign(first.data, { inboxID: q.initialPromptId });
     await expect(consume(q.events)).rejects.toThrow('model failed');
     expect(f.charges.advance).toHaveBeenCalledWith(sessionID);
+  });
+
+  it('runs the host-rendered model and effort when neither the turn nor container.json names one', async () => {
+    const first = event(delivery.type);
+    const f = fixture([connected, first, ended('ok'), done]);
+    const env = { NANOCLAW_OPENCODE2_MODEL: 'sample/test', NANOCLAW_OPENCODE2_EFFORT: 'low' };
+    const q = registered(f, false, undefined, undefined, { env }).query(input);
+    Object.assign(first.data, { inboxID: q.initialPromptId });
+    q.end();
+    const results = (await consume(q.events)).filter((e) => e.type === 'result');
+    expect(f.session.create.mock.calls[0][0]).toMatchObject({ model });
+    expect(results).toMatchObject([{ text: 'ok', usage: { model: 'sample/test', effort: 'low' } }]);
+  });
+
+  it("forwards media the group's declarations open only to the group's own model, not a channel pin", async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'oc2-media-'));
+    const audio = path.join(dir, 'note.mp3');
+    fs.writeFileSync(audio, 'fixture');
+    try {
+      const forwarded: Record<string, unknown> = {};
+      for (const declared of ['sample/group', 'sample/test']) {
+        const first = event(delivery.type);
+        const f = fixture([connected, first, ended('ok'), done]);
+        const env = {
+          NANOCLAW_OPENCODE2_MODEL: 'sample/test',
+          NANOCLAW_OPENCODE2_EFFORT: 'low',
+          NANOCLAW_OPENCODE2_MODEL_INPUT_MODALITIES: 'audio',
+          NANOCLAW_OPENCODE2_DECLARED_MODEL: declared,
+        };
+        const q = registered(f, false, undefined, undefined, { env }).query({
+          ...input,
+          attachments: [{ filename: 'note.mp3', mime: 'audio/mpeg', path: audio }],
+        });
+        Object.assign(first.data, { inboxID: q.initialPromptId });
+        q.end();
+        await consume(q.events);
+        forwarded[declared] = (f.session.prompt.mock.calls[0][0] as { files?: unknown }).files;
+      }
+      expect(forwarded).toEqual({
+        'sample/group': undefined,
+        'sample/test': [{ uri: 'file://' + audio, name: 'note.mp3' }],
+      });
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
   });
 
   it('does not dispatch after the mailbox refuses a reservation', async () => {

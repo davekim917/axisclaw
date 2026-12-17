@@ -576,6 +576,40 @@ describe('buildCentralProjection — the spawn deny-list snapshot', () => {
   });
 });
 
+describe('buildCentralProjection — a deny list it cannot copy', () => {
+  it('projects no denied_models table, so OpenCode 2 refuses, and keeps every other table', () => {
+    const src = makeSrcFileWithWorkgroups('deny-copy-src');
+    addWorkgroupToSrc(src, 'wg-deny');
+    addAgentToSrc(src, 'ag-a', 'wg-deny');
+    withDb(src, (db) => {
+      migration039.up(db);
+      db.prepare(
+        `INSERT INTO backlog_items (id, agent_group_id, title, status, created_at) VALUES ('bi-a', 'ag-a', 'Task', 'open', '2026-01-01')`,
+      ).run();
+    });
+    const row = (slug: string | null) => ({
+      provider: 'opencode',
+      slug: slug as string,
+      reason: null,
+      created_at: '2026-01-01T00:00:00.000Z',
+    });
+    const dst = tmpPath('deny-copy-dst');
+    buildCentralProjection(src, dst, 'ag-a', { deniedModels: [row('nvidia/copied-first'), row(null)] });
+
+    const db = new Database(dst, { readonly: true });
+    try {
+      const tables = (
+        db.prepare("SELECT name FROM sqlite_master WHERE type = 'table'").all() as { name: string }[]
+      ).map((r) => r.name);
+      expect(tables).not.toContain('denied_models');
+      expect(tables).toContain('backlog_items');
+      expect(db.prepare('SELECT id FROM backlog_items').all()).toEqual([{ id: 'bi-a' }]);
+    } finally {
+      db.close();
+    }
+  });
+});
+
 describe('buildCentralProjection — per-table isolation (B4)', () => {
   it('test_backlog_items_isolated_per_agent', () => {
     const src = makeSrcFileWithWorkgroups('b4-backlog-src');

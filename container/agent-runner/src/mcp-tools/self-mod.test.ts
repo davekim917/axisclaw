@@ -258,8 +258,8 @@ describe('change_model sets the session-sticky model like the -m flag', () => {
     expect(getStickyEffort()).toBe('xhigh');
   });
 
-  it('refuses an OpenCode slug without a provider prefix', async () => {
-    _setConfigForTest({ provider: 'opencode' });
+  it.each(['opencode', 'opencode2'])('refuses a %s slug without a provider prefix', async (provider) => {
+    _setConfigForTest({ provider });
     for (const slug of ['kimi-k2.6', 'opencode-go/', '/kimi']) {
       const result = await changeModel.handler({ slug });
       expect(result.isError).toBe(true);

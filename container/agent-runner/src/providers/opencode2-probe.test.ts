@@ -27,7 +27,14 @@ import { openCode2Plugins } from './opencode2-plugins.js';
 import { openCode2Pool, type OpenLease } from './opencode2-pool.js';
 import { openCode2Database, openCode2HostLaunch } from './opencode2-host.js';
 import type { PromptOrigin, ProviderEvent } from './types.js';
-import { loopbackModel, pinnedClient, runIsolated } from './__test-fixtures__/opencode2/transport.js';
+import {
+  fixtureCertificates,
+  forwardTo,
+  gatewayStandIn,
+  loopbackModel,
+  pinnedClient,
+  runIsolated,
+} from './__test-fixtures__/opencode2/transport.js';
 import layout from './opencode2-layout.json' with { type: 'json' };
 
 // The lease refuses reconfiguration. The probe still reloads and drives auxiliary work through a second client on the same server, to show admission and accounting hold if a reload ever happens.
@@ -83,6 +90,10 @@ it.skipIf(!enabled || isolated)(
     for (const dir of mounts) readonly.push([path.join(bootstrap, dir), path.join(layout.bootstrap, dir)]);
     const args = ['test', '--preload', './src/test-hermeticity.ts', './src/providers/opencode2-probe.test.ts'];
     const plugins = process.env.OC2_PROBE_PLUGIN_DIR;
+    const certificates = fs.mkdtempSync(path.join(os.tmpdir(), 'oc2-probe-certificates-'));
+    allowWritesTo(certificates);
+    fixtureCertificates(certificates, ['api.subq.ai']);
+    readonly.push([certificates, '/tools/certs']);
     if (managed && builtIn && state && pluginRoot) {
       env.OC2_PROBE_MANAGED = '1';
       env.OC2_PROBE_SAME_MODEL = process.env.OC2_PROBE_SAME_MODEL ?? '0';
@@ -96,6 +107,7 @@ it.skipIf(!enabled || isolated)(
         [plugins, path.dirname(pluginRoot)],
       );
     }
+    using _certificates = { [Symbol.dispose]: () => fs.rmSync(certificates, { recursive: true, force: true }) };
     const setenv: Record<string, string> = {};
     if (probeCase) {
       if (!state || !env.OC2_PROBE_MANAGED) throw new Error('Probe cases need the managed state mount');
@@ -1018,6 +1030,9 @@ it.skipIf(!isolated || !managed || Boolean(probeCase))(
       ['library_ungranted', {}],
     ];
     await using fixture = loopbackModel(calls, false, true);
+    // The managed config pins SubQ's own endpoint, so the fixture model is reached the way the gateway reaches SubQ.
+    const origin = new URL(fixture.config.providers.subq.settings.baseURL).origin;
+    await using gateway = await gatewayStandIn('/tools/certs', (request) => forwardTo(origin, request));
     const models = fixture.config.providers.subq.models;
     Object.assign(models, { 'gpt-child': { ...models['gpt-fixture'], name: 'Child', modelID: 'child-wire' } });
     allowWritesTo(layout.state);
@@ -1057,6 +1072,8 @@ it.skipIf(!isolated || !managed || Boolean(probeCase))(
       expect(env.OPENCODE_FLAGS).toBe('-full_codemode,-env_secrets');
       env.OPENCODE_CONFIG_CONTENT = JSON.stringify(fixture.config);
       env.FIXTURE_KEY = 'placeholder';
+      env.HTTPS_PROXY = gateway.url;
+      env.NODE_EXTRA_CA_CERTS = '/tools/certs/ca.pem';
       // Exercise managed policy independently of both project discovery and the bootstrap tool grant.
       if (inject) {
         env.OPENCODE_CONFIG = project;
@@ -1445,7 +1462,7 @@ it.skipIf(!isolated || Boolean(managed))(
     const leases: Awaited<ReturnType<typeof controlled>>[] = [];
     const lifetime = new AbortController();
     const pool = openCode2Pool(
-      { plugins: plan, env } as unknown as Parameters<typeof openCode2Pool>[0],
+      { plugins: plan, env, gatewayHosts: [] } as unknown as Parameters<typeof openCode2Pool>[0],
       async (launch, directory, signal) => {
         const lease = await controlled({ executable: cli, cwd: directory, env: launch.env, plugins: plan, signal }, OpenCode);
         leases.push(lease);
@@ -1531,10 +1548,15 @@ async function managedProvider(name: string, calls: [string, object][]) {
   const { env, plugins } = openCode2HostLaunch(source);
   const OpenCode = await pinnedClient(cli, clientRoot, cwd, env);
   const fixture = loopbackModel(calls, false, true);
+  // The managed config pins SubQ's own endpoint, so the fixture model is reached the way the gateway reaches SubQ.
+  const origin = new URL(fixture.config.providers.subq.settings.baseURL).origin;
+  const gateway = await gatewayStandIn('/tools/certs', (request) => forwardTo(origin, request));
   const models = fixture.config.providers.subq.models;
   Object.assign(models, { 'gpt-child': { ...models['gpt-fixture'], name: 'Child', modelID: 'child-wire' } });
   env.OPENCODE_CONFIG_CONTENT = JSON.stringify(fixture.config);
   env.FIXTURE_KEY = 'placeholder';
+  env.HTTPS_PROXY = gateway.url;
+  env.NODE_EXTRA_CA_CERTS = '/tools/certs/ca.pem';
   const { outbound } = initTestSessionDbAt(path.join(layout.state, name + '-outbound.db'));
   applyOutboundPragmas(outbound);
   _setConfigForTest({ provider: 'opencode2', model: 'subq/gpt-fixture', effort: 'medium' });
@@ -1584,6 +1606,7 @@ async function managedProvider(name: string, calls: [string, object][]) {
     async [Symbol.asyncDispose]() {
       closeSessionDb();
       _resetConfig();
+      await gateway[Symbol.asyncDispose]();
       await fixture[Symbol.asyncDispose]();
     },
   };

@@ -12,7 +12,12 @@ export const grant = (server: McpServerConfig, tools: readonly string[], package
   tools,
 });
 
-export function testContribution(groupDir: string, sessionDir: string, grants: unknown) {
+export function testContribution(
+  groupDir: string,
+  sessionDir: string,
+  grants: unknown,
+  hostEnv: Record<string, string> = {},
+) {
   const factory = getProviderContainerConfig('opencode2');
   if (!factory) throw new Error('OpenCode 2 missing from the host provider barrel');
   const provider = factory({
@@ -21,7 +26,7 @@ export function testContribution(groupDir: string, sessionDir: string, grants: u
     sessionDir,
     selectedSkills: [],
     deniedModels: [],
-    hostEnv: { NANOCLAW_OPENCODE2_MCP_GRANTS: JSON.stringify(grants) },
+    hostEnv: { ...hostEnv, NANOCLAW_OPENCODE2_MCP_GRANTS: JSON.stringify(grants) },
     workgroupId: 'sample-workgroup',
     workgroupExcludePlugins: [],
   });

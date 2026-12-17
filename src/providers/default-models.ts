@@ -1,4 +1,4 @@
-import { CODEX_FAMILY_DEFAULTS, DEFAULT_OPUS_MODEL, FAMILY_DEFAULTS } from '../flag-parser.js';
+import { CODEX_FAMILY_DEFAULTS, DEFAULT_OPUS_MODEL, FAMILY_DEFAULTS, modelVocabularyProvider } from '../flag-parser.js';
 import { openCodeModelAliases } from '../opencode-model-aliases.js';
 
 export const DEFAULT_OPENCODE_MODEL = 'opencode-go/deepseek-v4.1-flash';
@@ -21,6 +21,7 @@ export function knownModelProviders(): string[] {
   return Object.keys(INSTALL_DEFAULTS);
 }
 
-export function installDefaultModels(provider: string): Record<string, string> {
+export function installDefaultModels(runtime: string): Record<string, string> {
+  const provider = modelVocabularyProvider(runtime);
   return Object.hasOwn(INSTALL_DEFAULTS, provider) ? INSTALL_DEFAULTS[provider]() : {};
 }

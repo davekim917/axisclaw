@@ -39,7 +39,7 @@ import { registerProviderContainerConfig, type VolumeMount } from './provider-co
 // The ONLY place the fleet default lives; no DB row shadows it. DeepSeek models on Go are China-hosted: the OpenCode
 // workspace must have opted in, or every request errors while `opencode models` still lists the slug. The provider
 // is derived from the model prefix at runtime; the constant only guards a malformed override.
-const DEFAULT_OPENCODE_PROVIDER = 'opencode-go';
+export const DEFAULT_OPENCODE_PROVIDER = 'opencode-go';
 const DEFAULT_OPENCODE_EFFORT = 'high';
 
 /**
@@ -205,7 +205,7 @@ export function skillLinkCopyAllowed(link: string, roots: readonly string[]): bo
  * `<VAR>_<FOLDER>` (upper-cased, `-` → `_`) wins over `<VAR>`, as in container-runner's `resolveScopedEnv`. Only for
  * the model-capability declarations, which have no DB column; provider and model are DB-authoritative.
  */
-function resolveScopedOpenCodeEnv(
+export function resolveScopedOpenCodeEnv(
   hostEnv: NodeJS.ProcessEnv,
   baseName: string,
   folder: string | undefined,
@@ -296,7 +296,7 @@ export interface StagedOpenCodeXdg {
 }
 
 /** What OpenCode sends as the provider key; the gateway overwrites it with the vault secret for that host. */
-const OPENCODE_GATEWAY_API_KEY = 'placeholder';
+export const OPENCODE_GATEWAY_API_KEY = 'placeholder';
 
 /**
  * Matches what pinned OpenCode v1.18.34's `Config.ensureGitignore` writes into `OPENCODE_CONFIG_DIR`; staging it on
@@ -340,12 +340,17 @@ function stagedOpenCodeConfig(): string {
  * Mirrors OpenCode's runtime effort clamp (`minimal` -> `low`, `xhigh` -> `high`) so existing DB rows stay consistent
  * across respawns instead of jumping to `DEFAULT_OPENCODE_EFFORT`.
  */
-function resolveOpenCodeDbEffort(raw: string | null | undefined): string {
+export function resolveOpenCodeDbEffort(raw: string | null | undefined): string {
   const normalized = raw?.trim().toLowerCase();
-  if (!normalized) return DEFAULT_OPENCODE_EFFORT;
+  if (!normalized || !isOpenCodeDbEffort(normalized)) return DEFAULT_OPENCODE_EFFORT;
   if (normalized === 'minimal') return 'low';
   if (normalized === 'xhigh') return 'high';
-  return vocabFor('opencode').validEfforts.has(normalized) ? normalized : DEFAULT_OPENCODE_EFFORT;
+  return normalized;
+}
+
+export function isOpenCodeDbEffort(raw: string): boolean {
+  const normalized = raw.trim().toLowerCase();
+  return normalized === 'minimal' || normalized === 'xhigh' || vocabFor('opencode').validEfforts.has(normalized);
 }
 
 /**

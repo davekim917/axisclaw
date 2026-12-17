@@ -6,6 +6,7 @@ import os from 'node:os';
 import path from 'node:path';
 
 import { setCapabilitiesPathForTest } from '../approved-run-hint.js';
+import { _setCentralDbForTest } from '../central-db.js';
 import { openCode2HostLaunch } from './opencode2-host.js';
 import { openCode2Plugins } from './opencode2-plugins.js';
 import plugin from './opencode2-runner/index.js';
@@ -23,6 +24,17 @@ const [runner, comment, guard] = active;
 const builtin = { ...runner, id: 'standard', source: { type: 'builtin' } };
 const inventory = (data: unknown[], directory = cwd) => ({ location: { directory }, data });
 const client = (rows: unknown[], directory = cwd) => ({ plugin: { list: async () => inventory(rows, directory) } });
+
+let central: Database;
+beforeEach(() => {
+  central = new Database(':memory:');
+  central.run('CREATE TABLE denied_models (provider TEXT, slug TEXT, reason TEXT)');
+  _setCentralDbForTest(central);
+});
+afterEach(() => {
+  _setCentralDbForTest(null);
+  central.close();
+});
 
 describe('OpenCode 2 activation', () => {
   it('replaces inherited helper search paths before launch', () => {
@@ -407,6 +419,51 @@ describe('OpenCode 2 session HTTP hook', () => {
   const schema = { type: ['object', 'null'], properties: { limit: { type: 'integer', enum: [3] } } };
   const safe = { type: ['object', 'null'], properties: { limit: { type: 'integer', minimum: 3, maximum: 3 } } };
   const route = 'https://opencode.ai/inference/go/google/v1beta/';
+  it('refuses a model request NO_PROXY would send past the gateway, and lets loopback through', async () => {
+    const saved = process.env.no_proxy;
+    process.env.no_proxy = 'localhost,127.0.0.1,googleapis.com';
+    try {
+      const direct = new Request('https://generativelanguage.googleapis.com/v1beta/models/sample:generateContent', {
+        method: 'POST',
+        body: '{}',
+      });
+      const refusal = await shapeHttpRequest({ model: { providerID: 'google', id: 'sample' }, request: direct }).catch(
+        (error: Error) => error.message,
+      );
+      expect(refusal).toContain('NO_PROXY sends generativelanguage.googleapis.com past the OneCLI gateway');
+      await transform('http://127.0.0.1:9/v1/chat/completions', {});
+    } finally {
+      if (saved === undefined) delete process.env.no_proxy;
+      else process.env.no_proxy = saved;
+    }
+  });
+  it('refuses a denied model however the catalog capitalises it, and passes an allowed one', async () => {
+    central.run("INSERT INTO denied_models VALUES ('opencode', 'nvidia/minimax-m4', 'fixture')");
+    const url = 'https://integrate.api.nvidia.com/v1/chat/completions';
+    const request = new Request(url, { method: 'POST', body: '{}' });
+    const refusal = await shapeHttpRequest({ model: { providerID: 'nvidia', id: 'MiniMax-M4' }, request }).catch(
+      (error: Error) => error.message,
+    );
+    expect(refusal).toBe('OpenCode 2 refuses nvidia/MiniMax-M4: it is on the operator deny list (fixture).');
+    await transform(url, {}, 'nvidia');
+  });
+  it('refuses every model request when the deny list cannot be read', async () => {
+    const unreadable = new Database(':memory:');
+    _setCentralDbForTest(unreadable);
+    try {
+      const request = new Request('https://api.subq.ai/v1/chat/completions', { method: 'POST', body: '{}' });
+      const model = { providerID: 'subq', id: 'subq-savant-latest' };
+      const refusal = await shapeHttpRequest({ model, request }).then(
+        () => 'sent',
+        (error: Error) => error.message,
+      );
+      expect(refusal).toBe(
+        'Refusing subq/subq-savant-latest: the operator deny list could not be read, so the model cannot be checked against it.',
+      );
+    } finally {
+      unreadable.close();
+    }
+  });
   it('fixes generateContent declarations without dropping JSON Schema unions or consuming the original', async () => {
     const body = {
       tools: [{ functionDeclarations: [{ parametersJsonSchema: schema }] }],

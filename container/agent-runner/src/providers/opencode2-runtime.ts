@@ -305,7 +305,12 @@ async function run(lease: Lease, turn: Turn, idleMs: number, admissionMs: number
   }
 }
 
-export function openCode2Runtime(lease: Lease, { idleMs = 90000, admissionMs = 90000, discard = lease.close } = {}) {
+export const OPENCODE2_ADMISSION_MS = 90_000;
+
+export function openCode2Runtime(
+  lease: Lease,
+  { idleMs = 90000, admissionMs = OPENCODE2_ADMISSION_MS, discard = lease.close } = {},
+) {
   const { submissions } = lease;
   return {
     submit(turn: Turn) {

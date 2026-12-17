@@ -8,6 +8,14 @@ import { openCode2Plugins } from './opencode2-plugins.js';
 const dataHome = path.join(layout.state, 'data');
 export const openCode2Database = path.join(dataHome, 'opencode', 'opencode.db');
 
+/** Catalog providers keep their catalog endpoints, so only an endpoint the managed config names is a host here. */
+export function managedGatewayHosts(policy: string): string[] {
+  const { providers = {} } = JSON.parse(policy) as { providers?: Record<string, { settings?: { baseURL?: unknown } }> };
+  return Object.values(providers).flatMap(({ settings }) =>
+    typeof settings?.baseURL === 'string' ? [new URL(settings.baseURL).hostname.toLowerCase()] : [],
+  );
+}
+
 export function openCode2HostLaunch(source: NodeJS.ProcessEnv) {
   const grants = source.NANOCLAW_OPENCODE2_MCP_TOOLS;
   const policy = fs.readFileSync(path.join(layout.managed, 'opencode.json'), 'utf8');
@@ -27,6 +35,7 @@ export function openCode2HostLaunch(source: NodeJS.ProcessEnv) {
   const global = path.join(layout.managed, 'xdg');
   return {
     plugins,
+    gatewayHosts: managedGatewayHosts(policy),
     env: {
       ...env,
       PATH: '/usr/local/bin:/usr/bin:/bin',

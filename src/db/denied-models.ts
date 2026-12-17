@@ -1,4 +1,10 @@
-import { parseMessageFlags, providerModelAliases, vocabFor, type FlagParseResult } from '../flag-parser.js';
+import {
+  modelVocabularyProvider,
+  parseMessageFlags,
+  providerModelAliases,
+  vocabFor,
+  type FlagParseResult,
+} from '../flag-parser.js';
 import { log } from '../log.js';
 import { knownModelProviders } from '../providers/default-models.js';
 import { centralTransaction } from './central-lease.js';
@@ -168,20 +174,21 @@ export function denyAliasTable(providers: readonly string[]): Record<string, Rec
   );
 }
 
-export function findDenial(rows: readonly DeniedModel[], provider: string, model: string): DeniedModel | undefined {
+export function findDenial(rows: readonly DeniedModel[], runtime: string, model: string): DeniedModel | undefined {
+  const provider = modelVocabularyProvider(runtime);
   const canonical = canonicalModelId(provider, model);
   return rows.find((row) => row.provider === provider && isValidDenial(row) && spelledId(row.slug) === canonical);
 }
 
 export async function getDenialFor(provider: string, model: string): Promise<DeniedModel | undefined> {
-  return findDenial(await listDeniedModels(provider), provider, model);
+  return findDenial(await listDeniedModels(modelVocabularyProvider(provider)), provider, model);
 }
 
 /** parseMessageFlags with the deny list applied; the list is read only when the text names a model. */
 export async function parseFlagsAgainstDenyList(rawText: string, provider: string): Promise<FlagParseResult> {
   const parsed = parseMessageFlags(rawText, provider);
   if (!parsed.intent?.stickyModel && !parsed.intent?.turnModel) return parsed;
-  const denied = await listDeniedModels(provider);
+  const denied = await listDeniedModels(modelVocabularyProvider(provider));
   return parseMessageFlags(rawText, provider, { denial: (model) => findDenial(denied, provider, model) });
 }
 

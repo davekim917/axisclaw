@@ -825,7 +825,12 @@ export function buildCentralProjection(
           const msg = err instanceof Error ? err.message : String(err);
           // Suppress only a table missing from an older source; anything else is logged.
           const tableMissing = new RegExp(`no such table: ${table}\\b`).test(msg);
-          if (!tableMissing) {
+          if (table === 'denied_models') {
+            // An empty or partial deny list reads as "nothing denied"; without the table OpenCode 2 refuses every model.
+            dst.exec('DROP TABLE IF EXISTS denied_models');
+            if (!tableMissing)
+              log.error('buildCentralProjection: deny list copy failed, projected without denied_models', { err });
+          } else if (!tableMissing) {
             log.warn('buildCentralProjection: table copy failed (continuing)', { table, err });
           }
         }

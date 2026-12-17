@@ -1,5 +1,6 @@
 import { expect, it, mock } from 'bun:test';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { openCode2Pool, type OpenLease } from './opencode2-pool.js';
 import { openCode2Plugins } from './opencode2-plugins.js';
@@ -17,7 +18,8 @@ function fixture() {
     expect(fs.statSync(path.dirname(file)).mode & 0o777).toBe(0o700);
     const name = fs.readFileSync(file, 'utf8');
     expect(env.EXA_API_KEY).toBeUndefined();
-    expect(JSON.parse(env.NANOCLAW_OPENCODE2_SUBPROCESS_PROXY_ENV!)).toEqual({ NO_PROXY: 'fixture.invalid' });
+    expect(JSON.parse(env.NANOCLAW_OPENCODE2_SUBPROCESS_PROXY_ENV!)).toEqual({ NO_PROXY: 'fixture.invalid,.api.invalid' });
+    expect(env.NO_PROXY).toBe('fixture.invalid');
     calls.push('start ' + name);
     start.resolve();
     await ready.promise;
@@ -35,7 +37,8 @@ function fixture() {
   const pool = openCode2Pool(
     {
       plugins: openCode2Plugins('/fixture', false),
-      env: { EXA_API_KEY: 'fixture', NO_PROXY: 'fixture.invalid' },
+      env: { EXA_API_KEY: 'fixture', NO_PROXY: 'fixture.invalid,.api.invalid' },
+      gatewayHosts: ['models.api.invalid'],
     } as Parameters<typeof openCode2Pool>[0],
     open,
     lifetime.signal,
@@ -131,4 +134,34 @@ it('reports a rejected close once and lets the next turn open a fresh lease', as
   expect(close).toHaveBeenCalledTimes(1);
   expect(f.calls).toEqual(['start first', 'run first', 'start second', 'run second']);
   f.lifetime.abort();
+});
+
+it('refuses a NO_PROXY that sends every host direct before writing the instruction handoff', async () => {
+  const previous = process.env.TMPDIR;
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'oc2-pool-handoff-'));
+  process.env.TMPDIR = tmp;
+  const open = mock(async () => {
+    throw new Error('unreachable');
+  }) as unknown as OpenLease;
+  const lifetime = new AbortController();
+  const pool = openCode2Pool(
+    {
+      plugins: openCode2Plugins('/fixture', false),
+      env: { NO_PROXY: '*' },
+      gatewayHosts: ['models.api.invalid'],
+    } as Parameters<typeof openCode2Pool>[0],
+    open,
+    lifetime.signal,
+  );
+  try {
+    const refusal = await pool.run('/a', 'instructions', lifetime.signal, async () => 'ran').catch((error: Error) => error.message);
+    expect(refusal).toContain('NO_PROXY bypasses every host');
+    expect(fs.readdirSync(tmp)).toEqual([]);
+    expect(open).not.toHaveBeenCalled();
+  } finally {
+    if (previous === undefined) delete process.env.TMPDIR;
+    else process.env.TMPDIR = previous;
+    fs.rmSync(tmp, { recursive: true, force: true });
+    lifetime.abort();
+  }
 });

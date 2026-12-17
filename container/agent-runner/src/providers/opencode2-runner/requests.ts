@@ -1,8 +1,10 @@
 import { promisify } from 'node:util';
 import { gzip, gunzip } from 'node:zlib';
 
+import { requireDenialCheck } from '../../denied-models.js';
 import { geminiSafeSchema, isGeminiRoute } from '../../gemini-request-schema.js';
 import { clampOpenCodeEffort, constrainRegistryParams, openCodeRequestRules } from '../opencode-custom-providers.js';
+import { skipsGateway } from '../opencode-subprocess-proxy.js';
 
 type Json = Record<string, unknown>;
 type Model = { providerID: string; id: string; variant?: string };
@@ -57,10 +59,22 @@ const codecs = {
   zstd: { decode: (body: Uint8Array) => Bun.zstdDecompress(body), encode: (body: string) => Bun.zstdCompress(body) },
 };
 
+/** Every model request, subagent, title and compaction ones included, passes here before it leaves the server. */
 export async function shapeHttpRequest(event: HttpRequest): Promise<void> {
   const { request, model } = event;
-  if (request.method !== 'POST') return;
   const url = new URL(request.url);
+  if (skipsGateway(process.env, url.hostname.toLowerCase()))
+    throw new Error(
+      `OpenCode 2 refuses ${model.providerID}/${model.id}: NO_PROXY sends ${url.hostname} past the OneCLI gateway, ` +
+        'so the request would carry the placeholder key.',
+    );
+  const denied = requireDenialCheck('opencode2', `${model.providerID}/${model.id}`);
+  if (denied)
+    throw new Error(
+      `OpenCode 2 refuses ${model.providerID}/${model.id}: it is on the operator deny list` +
+        (denied.reason ? ` (${denied.reason}).` : '.'),
+    );
+  if (request.method !== 'POST') return;
   const interactions = /\/interactions(?::createPerUserQuota)?$/.test(url.pathname);
   const gemini = isGeminiRoute(url) && (interactions || /:(stream)?generateContent$/i.test(url.pathname));
   const slug = `${model.providerID}/${model.id}`;

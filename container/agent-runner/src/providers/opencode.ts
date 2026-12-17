@@ -42,10 +42,11 @@ import { mcpServersToOpenCodeConfig } from './mcp-to-opencode.js';
 import {
   clampOpenCodeEffort,
   customOpenCodeProvider,
+  OPENCODE_INPUT_MODALITIES,
   openCodeRequestRules,
   registeredModelLimit,
 } from './opencode-custom-providers.js';
-import { NO_PROXY_KEYS } from './opencode-subprocess-proxy.js';
+import { bypassesProxy, routeHostsThroughGateway } from './opencode-subprocess-proxy.js';
 import { resolveOpenCodeModelAlias } from './model-vocabulary.js';
 import { attachTurnEffort } from './turn-effort.js';
 import { MCP_HEADER_ONLY_SECRET_VARS } from './secret-env.js';
@@ -221,37 +222,6 @@ function configuredOpenCodeModel(env: NodeJS.ProcessEnv = process.env): string |
 /** What OpenCode sends as the provider key; the OneCLI gateway overwrites it with the vault secret for that host. */
 const OPENCODE_GATEWAY_API_KEY = 'placeholder';
 
-/**
- * Bun, OpenCode's runtime, reads `no_proxy` when it is non-empty and `NO_PROXY` otherwise, and sends a host direct when
- * a comma-separated entry is `*`, the host, or any parent domain, with or without a leading dot. It does not expand
- * `*.` prefixes.
- */
-function noProxyEntryCovers(entry: string, host: string): boolean {
-  const name = entry.toLowerCase().replace(/^\./, '');
-  if (!name) return false;
-  return name === '*' || host === name || host.endsWith(`.${name}`);
-}
-
-function noProxyEntries(list: string | undefined): string[] {
-  return (list ?? '')
-    .split(',')
-    .map((entry) => entry.trim())
-    .filter(Boolean);
-}
-
-function bunBypassesProxy(env: NodeJS.ProcessEnv, host: string): boolean {
-  return noProxyEntries(env.no_proxy || env.NO_PROXY).some((e) => noProxyEntryCovers(e, host));
-}
-
-function bypassesProxy(env: NodeJS.ProcessEnv, host: string): boolean {
-  return [env.NO_PROXY, env.no_proxy].some((list) =>
-    (list ?? '')
-      .split(/[\s,]+/)
-      .map((entry) => entry.trim().toLowerCase())
-      .includes(host),
-  );
-}
-
 const SUBPROCESS_PROXY_ENV = 'NANOCLAW_OPENCODE_SUBPROCESS_PROXY_ENV';
 
 /** Hosts of the providers whose endpoint the config names itself; each needs the gateway to replace its key. */
@@ -261,36 +231,6 @@ function configGatewayHosts(config: Record<string, unknown>): string[] {
     .map((p) => p?.options?.baseURL)
     .filter((url): url is string => typeof url === 'string')
     .map((url) => new URL(url).hostname.toLowerCase());
-}
-
-/**
- * The container's NO_PROXY can send a provider host direct (the `aws` tool's `amazonaws.com` covers Bedrock), and a
- * direct call carries the placeholder key. The covering entries come out for the OpenCode server alone; the
- * subprocess-proxy-env plugin gives its shells and every local MCP server, project-declared ones included, the
- * container's value back.
- */
-function routeProviderHostsThroughGateway(env: NodeJS.ProcessEnv, config: Record<string, unknown>): void {
-  const hosts = configGatewayHosts(config);
-  if (hosts.length === 0) return;
-  const original: Record<string, string> = {};
-  for (const key of NO_PROXY_KEYS) {
-    const list = env[key];
-    if (list === undefined) continue;
-    const entries = noProxyEntries(list);
-    const kept = entries.filter((e) => e === '*' || !hosts.some((h) => noProxyEntryCovers(e, h)));
-    if (kept.length === entries.length) continue;
-    original[key] = list;
-    env[key] = kept.join(',');
-  }
-  for (const host of hosts) {
-    if (bunBypassesProxy(env, host)) {
-      throw new Error(
-        `OpenCode provider host ${host} cannot authenticate: NO_PROXY bypasses every host (\`*\`), so the OneCLI ` +
-          'gateway never injects its key.',
-      );
-    }
-  }
-  if (Object.keys(original).length > 0) env[SUBPROCESS_PROXY_ENV] = JSON.stringify(original);
 }
 
 function openCodeProviderFor(model: string | undefined): string {
@@ -358,7 +298,8 @@ export function buildOpencodeServerEnv(baseEnv: NodeJS.ProcessEnv, config: Recor
       continue;
     env[k] = v;
   }
-  routeProviderHostsThroughGateway(env, config);
+  const original = routeHostsThroughGateway(env, configGatewayHosts(config));
+  if (Object.keys(original).length > 0) env[SUBPROCESS_PROXY_ENV] = JSON.stringify(original);
   env.OPENCODE_CONFIG_CONTENT = JSON.stringify(config);
   // OpenCode holds plugin loading until it has npm-installed its plugin SDK into each writable config dir. That
   // install's audit step walks every published version of the SDK's dependents, which costs minutes of CPU once an
@@ -489,9 +430,6 @@ function spawnOpencodeServer(
   });
 }
 
-/** Anything outside OpenCode's accepted set makes it reject the whole config. */
-const MODEL_INPUT_MODALITIES = ['text', 'audio', 'image', 'video', 'pdf'] as const;
-
 /**
  * Bare positive integers only: blank would become 0 (silently disabling compaction) and "64k" NaN (an unparseable
  * config). Invalid input is treated as unset.
@@ -564,7 +502,7 @@ export function resolveModelModalities(
     .filter(Boolean)
     .filter((entry, i, a) => a.indexOf(entry) === i)
     .filter((entry) => {
-      if ((MODEL_INPUT_MODALITIES as readonly string[]).includes(entry)) return true;
+      if (OPENCODE_INPUT_MODALITIES.includes(entry)) return true;
       log(`Ignoring unknown OPENCODE_MODEL_INPUT_MODALITIES entry: ${entry}`);
       return false;
     })

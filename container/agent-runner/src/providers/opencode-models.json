@@ -1,0 +1,77 @@
+{
+  "inputModalities": [
+    "text",
+    "audio",
+    "image",
+    "video",
+    "pdf"
+  ],
+  "providers": {
+    "bedrock-runtime": {
+      "name": "Amazon Bedrock",
+      "package": "@ai-sdk/openai-compatible",
+      "baseURL": "https://bedrock-runtime.{region}.amazonaws.com/openai/v1",
+      "region": {
+        "env": "OPENCODE_BEDROCK_REGION",
+        "default": "us-east-2",
+        "pattern": "^[a-z]{2}(?:-[a-z]+)+-\\d+$"
+      },
+      "models": {
+        "global.amazon.ergo-1.0": {
+          "alias": "ergo",
+          "limit": {
+            "context": 1048568,
+            "output": 32000
+          }
+        },
+        "us.amazon.ergo-1.0": {
+          "limit": {
+            "context": 1048568,
+            "output": 32000
+          }
+        }
+      }
+    },
+    "subq": {
+      "name": "SubQ",
+      "package": "@ai-sdk/openai-compatible",
+      "baseURL": "https://api.subq.ai/v1",
+      "models": {
+        "subq-savant-latest": {
+          "alias": "savant",
+          "limit": {
+            "context": 4000000,
+            "output": 32000
+          }
+        },
+        "subq-savant-1.4": {
+          "limit": {
+            "context": 4000000,
+            "output": 32000
+          }
+        }
+      },
+      "requestRules": {
+        "chatCompletionFields": [
+          "model",
+          "messages",
+          "tools",
+          "tool_choice",
+          "stream",
+          "stream_options",
+          "max_tokens",
+          "max_completion_tokens"
+        ],
+        "temperature": false,
+        "reasoningEffort": {
+          "minimal": "low",
+          "low": "low",
+          "medium": "high",
+          "high": "high",
+          "xhigh": "max",
+          "max": "max"
+        }
+      }
+    }
+  }
+}

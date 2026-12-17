@@ -9,16 +9,29 @@ import { TASK_LIST_ENABLED } from '../config.js';
 import {
   CONTAINER_PLUGINS_DIR,
   parseMcpServerConfig,
+  readContainerConfig,
   validateMcpServerName,
+  type ContainerConfig,
   type McpServerConfig,
 } from '../container-config.js';
+import { canonicalModelId, findDenial, type DeniedModel } from '../db/denied-models.js';
+import { isOpenCodeModelSlug, modelVocabularyProvider, vocabFor } from '../flag-parser.js';
 import { RETIRED_MCP_SERVER_NAMES } from '../fleet-mcp-servers.js';
 import { assertRealDirectory, replaceUntrustedFile } from '../fs-safety.js';
 import { log } from '../log.js';
 import { builtInNanoclawMcpEnv } from '../nanoclaw-mcp-env.js';
+import { openCodeModelTable, resolveOpenCodeModelAlias, type OpenCodeModelTable } from '../opencode-model-aliases.js';
 import { isExcludedPluginPath, splitExcludedPlugins } from '../plugin-exclusions.js';
 import { resolvePluginServer } from '../plugin-mcp.js';
 import { PackageApprovalError, packageSnapshots } from '../templates/plugin-package-snapshot.js';
+import { DEFAULT_OPENCODE_MODEL } from './default-models.js';
+import {
+  DEFAULT_OPENCODE_PROVIDER,
+  OPENCODE_GATEWAY_API_KEY,
+  isOpenCodeDbEffort,
+  resolveOpenCodeDbEffort,
+  resolveScopedOpenCodeEnv,
+} from './opencode.js';
 import { ensureOpenCodeDirectory, openCodeDirectories } from './opencode-staging.js';
 import { registerProviderContainerConfig, type VolumeMount } from './provider-container-registry.js';
 
@@ -84,7 +97,10 @@ function nativeServer(
   };
 }
 
-function allowOnly(action: 'mcp.use' | 'plugin.use' | 'tool.use' | 'websearch.use', resources: string[]) {
+function allowOnly(
+  action: 'mcp.use' | 'plugin.use' | 'provider.use' | 'tool.use' | 'websearch.use',
+  resources: string[],
+) {
   return [
     { action, resource: '*', effect: 'deny' },
     ...resources.map((resource) => ({ action, resource, effect: 'allow' })),
@@ -131,6 +147,143 @@ function openCode2PermissionTable() {
   );
 }
 
+/** A literal endpoint: OpenCode expands `${VAR}` in a provider URL at request time, and managed admission takes none. */
+function registryEndpoint(
+  declared: OpenCodeModelTable['providers'][string],
+  scoped: (name: string) => string | undefined,
+) {
+  const { region } = declared;
+  if (!region) return declared.baseURL;
+  const value = scoped(region.env)?.trim() || region.default;
+  if (!new RegExp(region.pattern).test(value))
+    throw new Error(`${region.env} "${value}" is not an AWS region name (e.g. us-east-1)`);
+  return declared.baseURL.replace('{region}', value);
+}
+
+function splitSlug(slug: string): [string, string] {
+  const slash = slug.indexOf('/');
+  return [slug.slice(0, slash), slug.slice(slash + 1)];
+}
+
+function positiveInteger(name: string, raw: string | undefined): number | undefined {
+  if (raw === undefined || raw.trim() === '') return undefined;
+  if (/^\d+$/.test(raw.trim()) && Number(raw) > 0) return Number(raw);
+  log.warn('Ignoring an invalid OpenCode model declaration', { name, value: raw });
+  return undefined;
+}
+
+export function openCode2Routing(
+  model: string,
+  scoped: (name: string) => string | undefined,
+  deniedModels: readonly DeniedModel[] = [],
+  { table = openCodeModelTable(), group = model }: { table?: OpenCodeModelTable; group?: string } = {},
+) {
+  const [owner, id] = splitSlug(model);
+  const [groupOwner, groupId] = splitSlug(group);
+  // OpenAI-family plugins default to a WebSocket transport, which the runner's `http.request` gateway check never sees.
+  const key = { apiKey: OPENCODE_GATEWAY_API_KEY, transport: 'http' };
+  const reasoning = { supported: true, effort: [...vocabFor('opencode2').validEfforts] };
+  type ModelEntry = {
+    limit?: { context?: number; output?: number };
+    capabilities?: Record<string, unknown>;
+    disabled?: boolean;
+  };
+  const providers: Record<
+    string,
+    { name?: string; package?: string; settings: object; models?: Record<string, ModelEntry> }
+  > = {
+    [DEFAULT_OPENCODE_PROVIDER]: { settings: key },
+    [owner]: { settings: key },
+  };
+  for (const [provider, declared] of Object.entries(table.providers)) {
+    let baseURL: string;
+    try {
+      baseURL = registryEndpoint(declared, scoped);
+    } catch (error) {
+      if (provider === owner) throw error;
+      log.error('OpenCode 2 registry provider left unconfigured', { provider, err: (error as Error).message });
+      continue;
+    }
+    const models: Record<string, ModelEntry> = Object.fromEntries(
+      Object.entries(declared.models).map(([name, entry]) => [
+        name,
+        { limit: { ...entry.limit }, capabilities: { reasoning } },
+      ]),
+    );
+    // OpenCode's catalog has no registry models, so one the table does not list runs only if declared.
+    if (provider === owner) models[id] ??= { capabilities: { reasoning } };
+    if (provider === groupOwner) models[groupId] ??= { capabilities: { reasoning } };
+    providers[provider] = {
+      name: declared.name,
+      package: declared.package,
+      settings: { ...key, baseURL },
+      models,
+    };
+  }
+  const limit = {
+    context: positiveInteger('OPENCODE_MODEL_CONTEXT_LIMIT', scoped('OPENCODE_MODEL_CONTEXT_LIMIT')),
+    output: positiveInteger('OPENCODE_MODEL_OUTPUT_LIMIT', scoped('OPENCODE_MODEL_OUTPUT_LIMIT')),
+  };
+  const input = (scoped('OPENCODE_MODEL_INPUT_MODALITIES') ?? '')
+    .split(',')
+    .map((entry) => entry.trim().toLowerCase())
+    .filter(
+      (entry, index, all) => entry !== 'text' && table.inputModalities.includes(entry) && all.indexOf(entry) === index,
+    );
+  if ((limit.context || limit.output || input.length) && providers[groupOwner]) {
+    const target = (providers[groupOwner].models ??= {});
+    const entry = (target[groupId] ??= {});
+    const declared = Object.fromEntries(Object.entries(limit).filter(([, value]) => value !== undefined));
+    if (Object.keys(declared).length) entry.limit = { ...entry.limit, ...declared };
+    if (input.length) entry.capabilities = { ...entry.capabilities, input: ['text', ...input] };
+  }
+  // OpenCode picks subagent and title models without the runner. A catalog id the host cannot see is disabled as the
+  // deny row spells it; the runner's request hook refuses any other spelling.
+  const denied = deniedModels.filter((row) => row.provider === modelVocabularyProvider('opencode2'));
+  const routed = canonicalModelId('opencode', model);
+  for (const [provider, target] of Object.entries(providers)) {
+    const known = Object.keys(target.models ?? {});
+    const matches = (row: DeniedModel, name: string) => Boolean(findDenial([row], 'opencode2', `${provider}/${name}`));
+    const unseen = denied
+      .filter((row) => row.slug.startsWith(`${provider}/`) && !known.some((name) => matches(row, name)))
+      .map((row) => row.slug.slice(provider.length + 1));
+    for (const name of [...known.filter((name) => denied.some((row) => matches(row, name))), ...unseen]) {
+      if (canonicalModelId('opencode', `${provider}/${name}`) === routed) continue;
+      const models = (target.models ??= {});
+      models[name] = { ...models[name], disabled: true };
+    }
+  }
+  return {
+    model,
+    providers,
+    policies: allowOnly('provider.use', Object.keys(providers)),
+  };
+}
+
+const SELECTION_ENV = { model: 'NANOCLAW_OPENCODE2_MODEL', effort: 'NANOCLAW_OPENCODE2_EFFORT' } as const;
+
+export function openCode2GroupDefaults(
+  config: Pick<ContainerConfig, 'model' | 'effort' | 'defaultModel' | 'defaultEffort' | 'providerConfig'>,
+  deniedModels: readonly DeniedModel[],
+) {
+  const model =
+    [config.providerConfig?.model, config.model, config.defaultModel]
+      .map((value) => (typeof value === 'string' && value.trim() ? resolveOpenCodeModelAlias(value.trim()) : undefined))
+      .find((value) => value && isOpenCodeModelSlug(value) && !findDenial(deniedModels, 'opencode2', value)) ??
+    DEFAULT_OPENCODE_MODEL;
+  const layers = [
+    ['providerConfig.reasoning_effort', config.providerConfig?.reasoning_effort],
+    ['effort', config.effort],
+    ['defaultEffort', config.defaultEffort],
+  ] as const;
+  for (const [layer, value] of layers) {
+    if (typeof value !== 'string' || value.trim() === '') continue;
+    if (isOpenCodeDbEffort(value)) return { model, effort: resolveOpenCodeDbEffort(value) };
+    log.warn('Skipping an OpenCode 2 effort the vocabulary does not hold', { layer, value });
+  }
+  return { model, effort: resolveOpenCodeDbEffort(undefined) };
+}
+
 function prepareOpenCode2(sessionDir: string) {
   const layout = JSON.parse(
     fs.readFileSync(path.join(agentRunnerSourcePath(), 'providers', 'opencode2-layout.json'), 'utf8'),
@@ -160,6 +313,7 @@ function renderOpenCode2(
   commentRule: boolean,
   policyGrants: z.infer<typeof groupPolicy>,
   env: Readonly<Record<string, string>>,
+  routing: ReturnType<typeof openCode2Routing>,
 ) {
   const snapshot = packageSnapshots(packageSource, config);
   const plugins = [
@@ -232,12 +386,15 @@ function renderOpenCode2(
       policies: [
         ...allowOnly('mcp.use', Object.keys(servers)),
         ...allowOnly('plugin.use', plugins),
+        ...routing.policies,
         ...openCode2ToolPolicies(
           TASK_LIST_ENABLED,
           Object.entries(tools).flatMap(([server, names]) => names.map((tool) => openCode2McpAction(server, tool))),
         ),
       ],
       plugins,
+      model: routing.model,
+      providers: routing.providers,
       mcp: { servers },
       // Without a selected provider, websearch asks the user which one to use, and the runner fails the turn on that form.
       websearch: { provider: openCode2PermissionTable().websearch },
@@ -280,34 +437,58 @@ function requireReadonly(mounts: readonly VolumeMount[], target: string, source:
   assertRealDirectory(source);
 }
 
-registerProviderContainerConfig('opencode2', (ctx) => {
-  const raw = ctx.hostEnv.NANOCLAW_OPENCODE2_MCP_GRANTS;
-  let groups: unknown;
-  try {
-    groups = raw ? JSON.parse(raw) : {};
-  } catch (error) {
-    throw new Error('Invalid OpenCode 2 MCP approval document', { cause: error });
-  }
-  if (!groups || typeof groups !== 'object' || Array.isArray(groups) || !Object.hasOwn(groups, ctx.agentGroupId))
-    throw new Error('Missing OpenCode 2 MCP approval for this group');
-  const policy = groupPolicy.safeParse((groups as Record<string, unknown>)[ctx.agentGroupId]);
-  if (!policy.success) throw new Error('Invalid OpenCode 2 MCP approval for this group');
-  const staged = prepareOpenCode2(ctx.sessionDir);
-  const { layout, mounts } = staged;
-  return {
-    mounts,
-    renderMcpServers(servers, env, spawn) {
-      if (!spawn) throw new Error('Missing OpenCode 2 spawn context');
-      const excluded = splitExcludedPlugins(spawn.excludePlugins);
-      if (isExcludedPluginPath('bootstrap/plugins/workflow', excluded))
-        throw new Error('OpenCode 2 requires the workflow guard');
-      requireReadonly(spawn.mounts, layout.managed, staged.config);
-      requireReadonly(spawn.mounts, '/app/src', agentRunnerSourcePath());
-      requireReadonly(spawn.mounts, layout.bootstrap, path.join(os.homedir(), 'plugins', 'bootstrap'));
-      const packageSource = path.join(ctx.groupDir, 'plugins');
-      requireReadonly(spawn.mounts, CONTAINER_PLUGINS_DIR, packageSource);
-      const commentRule = !isExcludedPluginPath('bootstrap/plugins/comment-rule', excluded);
-      Object.assign(spawn.renderedEnv, renderOpenCode2(staged, servers, packageSource, commentRule, policy.data, env));
-    },
-  };
-});
+registerProviderContainerConfig(
+  'opencode2',
+  (ctx) => {
+    const raw = ctx.hostEnv.NANOCLAW_OPENCODE2_MCP_GRANTS;
+    let groups: unknown;
+    try {
+      groups = raw ? JSON.parse(raw) : {};
+    } catch (error) {
+      throw new Error('Invalid OpenCode 2 MCP approval document', { cause: error });
+    }
+    if (!groups || typeof groups !== 'object' || Array.isArray(groups) || !Object.hasOwn(groups, ctx.agentGroupId))
+      throw new Error('Missing OpenCode 2 MCP approval for this group');
+    const policy = groupPolicy.safeParse((groups as Record<string, unknown>)[ctx.agentGroupId]);
+    if (!policy.success) throw new Error('Invalid OpenCode 2 MCP approval for this group');
+    const defaults = openCode2GroupDefaults(readContainerConfig(path.basename(ctx.groupDir)), ctx.deniedModels);
+    const scoped = (name: string) => resolveScopedOpenCodeEnv(ctx.hostEnv, name, ctx.agentGroupFolder);
+    const modalities = scoped('OPENCODE_MODEL_INPUT_MODALITIES');
+    const staged = prepareOpenCode2(ctx.sessionDir);
+    const { layout, mounts } = staged;
+    return {
+      mounts,
+      ...(modalities?.trim()
+        ? {
+            env: {
+              NANOCLAW_OPENCODE2_MODEL_INPUT_MODALITIES: modalities,
+              NANOCLAW_OPENCODE2_DECLARED_MODEL: defaults.model,
+            },
+          }
+        : {}),
+      renderMcpServers(servers, env, spawn) {
+        if (!spawn) throw new Error('Missing OpenCode 2 spawn context');
+        const excluded = splitExcludedPlugins(spawn.excludePlugins);
+        if (isExcludedPluginPath('bootstrap/plugins/workflow', excluded))
+          throw new Error('OpenCode 2 requires the workflow guard');
+        requireReadonly(spawn.mounts, layout.managed, staged.config);
+        requireReadonly(spawn.mounts, '/app/src', agentRunnerSourcePath());
+        requireReadonly(spawn.mounts, layout.bootstrap, path.join(os.homedir(), 'plugins', 'bootstrap'));
+        const packageSource = path.join(ctx.groupDir, 'plugins');
+        requireReadonly(spawn.mounts, CONTAINER_PLUGINS_DIR, packageSource);
+        const commentRule = !isExcludedPluginPath('bootstrap/plugins/comment-rule', excluded);
+        const selection: Record<string, string> = {};
+        if (!env[SELECTION_ENV.model]) selection[SELECTION_ENV.model] = defaults.model;
+        if (!env[SELECTION_ENV.effort]) selection[SELECTION_ENV.effort] = defaults.effort;
+        const model = resolveOpenCodeModelAlias(env[SELECTION_ENV.model] || defaults.model);
+        const routing = openCode2Routing(model, scoped, ctx.deniedModels, { group: defaults.model });
+        Object.assign(
+          spawn.renderedEnv,
+          selection,
+          renderOpenCode2(staged, servers, packageSource, commentRule, policy.data, env, routing),
+        );
+      },
+    };
+  },
+  { channelDefaultEnv: SELECTION_ENV },
+);

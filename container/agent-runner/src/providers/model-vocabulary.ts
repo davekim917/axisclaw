@@ -19,9 +19,14 @@ export const AGENT_CHANGE_MODEL_EFFORTS: readonly string[] = ALL_SESSION_EFFORTS
   (effort) => !AGENT_CHANGE_MODEL_DISALLOWED_EFFORTS.has(effort),
 );
 
+export function modelVocabularyProvider(providerName: string): string {
+  const name = providerName.toLowerCase();
+  return name === 'opencode2' ? 'opencode' : name;
+}
+
 /** Efforts each provider accepts for session-sticky switches, mirroring the host flag-parser vocabularies. */
 export function sessionEffortsForProvider(providerName: string): readonly string[] {
-  switch (providerName.toLowerCase()) {
+  switch (modelVocabularyProvider(providerName)) {
     case 'codex':
       return CODEX_EFFORTS;
     case 'opencode':
@@ -130,7 +135,8 @@ export function resolveCodexFamily(model: string, env: Record<string, string | u
   return codexFamilyMap(env)[key] ?? model;
 }
 
-export function modelBelongsToProvider(model: string, providerName: string): boolean {
+export function modelBelongsToProvider(model: string, runtime: string): boolean {
+  const providerName = modelVocabularyProvider(runtime);
   const codex = CODEX_MODEL_RE.test(model) || CODEX_FAMILY_NAMES.has(model.toLowerCase());
   const opencode = OPENCODE_MODEL_SLUG_RE.test(model) || isOpenCodeModelAlias(model);
   const agy = AGY_MODEL_RE.test(model);

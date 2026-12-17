@@ -36,6 +36,7 @@ describe('modelBelongsToProvider', () => {
       expect(modelBelongsToProvider(model, 'claude')).toBe(claude);
       expect(modelBelongsToProvider(model, 'codex')).toBe(codex);
       expect(modelBelongsToProvider(model, 'opencode')).toBe(opencode);
+      expect(modelBelongsToProvider(model, 'opencode2')).toBe(opencode);
       expect(modelBelongsToProvider(model, 'agy')).toBe(agy);
     });
   }
@@ -92,6 +93,7 @@ describe('sessionEffortsForProvider', () => {
     expect([...sessionEffortsForProvider('claude')]).toEqual(['low', 'medium', 'high', 'xhigh', 'max']);
     expect([...sessionEffortsForProvider('codex')]).toEqual(['low', 'medium', 'high', 'xhigh', 'max', 'ultra']);
     expect([...sessionEffortsForProvider('opencode')]).toEqual(['low', 'medium', 'high', 'max']);
+    expect([...sessionEffortsForProvider('opencode2')]).toEqual(['low', 'medium', 'high', 'max']);
     expect([...sessionEffortsForProvider('agy')]).toEqual(['low', 'medium', 'high', 'xhigh']);
     expect([...sessionEffortsForProvider('CODEX')]).toEqual(['low', 'medium', 'high', 'xhigh', 'max', 'ultra']);
     expect([...sessionEffortsForProvider('mock')]).toEqual(['low', 'medium', 'high', 'xhigh', 'max']);
