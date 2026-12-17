@@ -506,6 +506,34 @@ describe('host-enrolled wiki maintenance mounts', () => {
 
     expect(mounts.filter((m) => m.containerPath === '/home/node/.codex')).toEqual([]);
   });
+  it('refuses a wiki spawn whose session directory holds a link at a mount destination', async () => {
+    const ag = await enrolledWikiWriter();
+    const sess = session('wiki-destination-link', ag.id);
+    writeSessionContext(ag.id, sess.id, null);
+    const cfg = { ...containerConfig(), wikiMaintenance: true };
+    const mounts = await buildMounts(ag, sess, cfg, 'claude', {}, 'example');
+    expect(mounts.map((m) => m.containerPath)).toContain('/workspace/agent');
+    const link = path.join(sessionDir(ag.id, sess.id), 'agent');
+    fs.rmSync(link, { recursive: true, force: true });
+    fs.symlinkSync('/app/src', link);
+    vi.stubEnv('CLAUDE_CODE_OAUTH_TOKEN', 'invented-oauth-token');
+
+    await expect(
+      buildContainerArgs(
+        mounts,
+        'wiki-link',
+        sess.id,
+        ag,
+        cfg,
+        'claude',
+        {},
+        undefined,
+        undefined,
+        undefined,
+        'example',
+      ),
+    ).rejects.toThrow(`${link} is a link to /app/src`);
+  });
 
   it('mounts an empty read-only plugins root for a wiki actor, rendered so a missing source fails the spawn', async () => {
     const ag = await enrolledWikiWriter();
@@ -3104,6 +3132,202 @@ describe('buildMounts agent surfaces', async () => {
   });
 });
 
+describe('a spawn refuses a mount destination that passes through a link', () => {
+  const TARGET = '/app/src';
+  async function spawnSet(
+    folder: string,
+    prepare: (groupDir: string) => void,
+    cfg: ContainerConfig = containerConfig(),
+  ) {
+    const ag = group(`ag-${folder}`, folder);
+    await createAgentGroup(ag);
+    assignWorkgroup(ag, `${folder}-wg`);
+    await ensureContainerConfig(ag.id);
+    initGroupFilesystem(ag, {});
+    fs.mkdirSync(path.join(DATA_DIR, 'workgroups', `${folder}-wg`), { recursive: true });
+    fs.writeFileSync(path.join(DATA_DIR, 'workgroups', `${folder}-wg`, '.migrated'), '');
+    prepare(path.join(GROUPS_DIR, folder));
+    const sess = session(`s-${folder}`, ag.id);
+    const mounts = await buildMounts(ag, sess, cfg, 'claude', {});
+    return { ag, sess, cfg, mounts, sessPath: sessionDir(ag.id, sess.id) };
+  }
+
+  it.each([
+    [
+      'the session directory, for the worktrees bind',
+      '/workspace/worktrees',
+      (s: { sessPath: string }) => path.join(s.sessPath, 'worktrees'),
+    ],
+    [
+      'the session directory, for a project file',
+      '/workspace/project/src',
+      (s: { sessPath: string }) => path.join(s.sessPath, 'project'),
+    ],
+    [
+      'the session directory, for the workgroup memory bind',
+      '/workspace/workgroup/memory',
+      (s: { sessPath: string }) => path.join(s.sessPath, 'workgroup'),
+    ],
+    [
+      'the session directory, for the tone profiles bind',
+      '/workspace/tone-profiles',
+      (s: { sessPath: string }) => path.join(s.sessPath, 'tone-profiles'),
+    ],
+    [
+      'the session directory, for an additional mount',
+      '/workspace/extra/fixture-extra',
+      (s: { sessPath: string }) => path.join(s.sessPath, 'extra'),
+    ],
+    [
+      'the group directory, for a nested read-only file',
+      '/workspace/agent/spawn-template.md',
+      (s: { ag: AgentGroup }) => path.join(GROUPS_DIR, s.ag.folder, 'spawn-template.md'),
+    ],
+    [
+      'the shared Claude directory, for the skills bind',
+      '/home/node/.claude/skills',
+      (s: { ag: AgentGroup }) => path.join(DATA_DIR, 'v2-sessions', s.ag.id, '.claude-shared', 'skills'),
+    ],
+  ])('in %s', async (label, destination, planted) => {
+    const folder = `dest-link-${crypto.createHash('sha256').update(label).digest('hex').slice(0, 8)}`;
+    const extraSource = path.join(TEST_ROOT, `${folder}-extra`);
+    fs.mkdirSync(extraSource, { recursive: true });
+    fs.writeFileSync(
+      path.join(TEST_ROOT, 'mount-allowlist.json'),
+      JSON.stringify({ allowedRoots: [{ path: extraSource, allowReadWrite: true }], blockedPatterns: [] }),
+    );
+    fs.mkdirSync(path.join(TEST_ROOT, 'tone-profiles'), { recursive: true });
+    const set = await spawnSet(
+      folder,
+      (groupDir) => {
+        fs.mkdirSync(path.join(groupDir, 'channel-instructions'), { recursive: true });
+        fs.writeFileSync(path.join(groupDir, 'channel-instructions', 'lab.md'), 'fixture');
+      },
+      {
+        ...containerConfig(),
+        additionalMounts: [{ hostPath: extraSource, containerPath: 'fixture-extra', readonly: false }],
+      },
+    );
+    expect(set.mounts.map((m) => m.containerPath)).toContain(destination);
+    const link = planted(set);
+    fs.rmSync(link, { recursive: true, force: true });
+    fs.symlinkSync(TARGET, link);
+
+    await expect(buildContainerArgs(set.mounts, folder, set.sess.id, set.ag, set.cfg, 'claude', {})).rejects.toThrow(
+      `${link} is a link to ${TARGET}`,
+    );
+  });
+
+  it('refuses a link at a file mount destination and writes nothing where it points', async () => {
+    const folder = 'dest-link-host-write';
+    const target = path.join(TEST_ROOT, `${folder}-elsewhere`, 'planted.md');
+    fs.mkdirSync(path.dirname(target), { recursive: true });
+    const extraRoot = path.join(TEST_ROOT, `${folder}-extra`);
+    fs.mkdirSync(extraRoot, { recursive: true });
+    fs.writeFileSync(path.join(extraRoot, 'notes.md'), 'fixture');
+    fs.writeFileSync(
+      path.join(TEST_ROOT, 'mount-allowlist.json'),
+      JSON.stringify({ allowedRoots: [{ path: extraRoot, allowReadWrite: false }], blockedPatterns: [] }),
+    );
+    const set = await spawnSet(folder, () => {}, {
+      ...containerConfig(),
+      additionalMounts: [{ hostPath: path.join(extraRoot, 'notes.md'), containerPath: 'notes.md', readonly: true }],
+    });
+    expect(set.mounts.map((m) => m.containerPath)).toContain('/workspace/extra/notes.md');
+    const link = path.join(set.sessPath, 'extra', 'notes.md');
+    fs.mkdirSync(path.dirname(link), { recursive: true });
+    fs.symlinkSync(target, link);
+
+    await expect(buildContainerArgs(set.mounts, folder, set.sess.id, set.ag, set.cfg, 'claude', {})).rejects.toThrow(
+      `${link} is a link to ${target}`,
+    );
+    expect(fs.existsSync(target)).toBe(false);
+  });
+
+  it('never writes a workspace stub through a link hidden under another bind', async () => {
+    const folder = 'dest-link-hidden-stub';
+    const target = path.join(TEST_ROOT, `${folder}-elsewhere`, 'planted.lock');
+    fs.mkdirSync(path.dirname(target), { recursive: true });
+    const set = await spawnSet(folder, () => {
+      fs.mkdirSync(path.join(DATA_DIR, 'workgroups', folder), { recursive: true });
+      fs.writeFileSync(path.join(DATA_DIR, 'workgroups', folder, '.migrated'), '');
+    });
+    expect(set.mounts.map((m) => m.containerPath)).toContain('/workspace/workgroup');
+    expect(set.mounts.map((m) => m.containerPath)).toContain('/workspace/workgroup/.memory-write.lock');
+    fs.mkdirSync(path.join(set.sessPath, 'workgroup'), { recursive: true });
+    fs.symlinkSync(target, path.join(set.sessPath, 'workgroup', '.memory-write.lock'));
+
+    await buildContainerArgs(set.mounts, folder, set.sess.id, set.ag, set.cfg, 'claude', {});
+    expect(fs.existsSync(target)).toBe(false);
+  });
+
+  it('renders a spawn whose hidden link sits under another bind, while channel instructions skip it conservatively', async () => {
+    const folder = 'dest-link-hidden-ci';
+    const target = path.join(TEST_ROOT, `${folder}-elsewhere`, 'planted.lock');
+    fs.mkdirSync(path.dirname(target), { recursive: true });
+    let planted = '';
+    const set = await spawnSet(folder, (groupDir) => {
+      fs.mkdirSync(path.join(DATA_DIR, 'workgroups', folder), { recursive: true });
+      fs.writeFileSync(path.join(DATA_DIR, 'workgroups', folder, '.migrated'), '');
+      fs.mkdirSync(path.join(groupDir, 'channel-instructions'), { recursive: true });
+      fs.writeFileSync(path.join(groupDir, 'channel-instructions', 'lab.md'), 'lab rules');
+      planted = path.join(sessionDir(`ag-${folder}`, `s-${folder}`), 'workgroup', '.memory-write.lock');
+      fs.mkdirSync(path.dirname(planted), { recursive: true });
+      fs.symlinkSync(target, planted);
+    });
+    expect(set.mounts.map((m) => m.containerPath)).toContain('/workspace/workgroup/.memory-write.lock');
+    expect(set.mounts.some((m) => m.containerPath.startsWith('/workspace/channel-instructions/'))).toBe(false);
+    expect(log.warn).toHaveBeenCalledWith(
+      'Skipping channel-instructions mounts: another bind could land on their directory',
+      expect.objectContaining({ path: planted, target }),
+    );
+
+    await expect(buildContainerArgs(set.mounts, folder, set.sess.id, set.ag, set.cfg, 'claude', {})).resolves.toContain(
+      '--rm',
+    );
+    expect(fs.existsSync(target)).toBe(false);
+  });
+
+  it('refuses an additional mount whose destination is spelled with a trailing slash', async () => {
+    const folder = 'dest-link-trailing-slash';
+    const extraSource = path.join(TEST_ROOT, `${folder}-extra`);
+    fs.mkdirSync(extraSource, { recursive: true });
+    fs.writeFileSync(
+      path.join(TEST_ROOT, 'mount-allowlist.json'),
+      JSON.stringify({ allowedRoots: [{ path: extraSource, allowReadWrite: true }], blockedPatterns: [] }),
+    );
+    const set = await spawnSet(folder, () => {}, {
+      ...containerConfig(),
+      additionalMounts: [{ hostPath: extraSource, containerPath: 'fixture-extra/', readonly: false }],
+    });
+    expect(set.mounts.map((m) => m.containerPath)).toContain('/workspace/extra/fixture-extra');
+    const link = path.join(set.sessPath, 'extra', 'fixture-extra');
+    fs.mkdirSync(path.dirname(link), { recursive: true });
+    fs.symlinkSync(TARGET, link);
+
+    await expect(buildContainerArgs(set.mounts, folder, set.sess.id, set.ag, set.cfg, 'claude', {})).rejects.toThrow(
+      `${link} is a link to ${TARGET}`,
+    );
+  });
+
+  it('renders and stubs a provider mount given to the renderer with a non-canonical destination at its canonical path', async () => {
+    const folder = 'dest-canonical-render';
+    const source = path.join(TEST_ROOT, `${folder}-source`);
+    fs.mkdirSync(source, { recursive: true });
+    const set = await spawnSet(folder, () => {});
+    const mounts = [
+      ...set.mounts,
+      { hostPath: source, containerPath: '/workspace//fixture-provider/./', readonly: true },
+    ];
+
+    const args = await buildContainerArgs(mounts, folder, set.sess.id, set.ag, set.cfg, 'claude', {});
+
+    expect(args).toContain(`${source}:/workspace/fixture-provider:ro`);
+    expect(args.some((arg) => arg.includes('/workspace//fixture-provider'))).toBe(false);
+    expect(fs.statSync(path.join(set.sessPath, 'fixture-provider')).isDirectory()).toBe(true);
+  });
+});
+
 describe('worker agent defs reach a container through the plugin, never a host copy', async () => {
   it('leaves .claude-shared/agents untouched, ships no trunk defs, and composes no roster fragment', async () => {
     const ag = group('ag-worker-defs', 'worker-defs');
@@ -3167,7 +3391,7 @@ describe('retired mirror snapshot topology', async () => {
 });
 
 describe('symlink overlay workgroup allowlist', async () => {
-  it('mounts same-workgroup targets and refuses outside targets', async () => {
+  it('skips an absolute same-workgroup alias, whose only destination is the link, and refuses outside targets', async () => {
     const ag = group('ag-sym', 'sym-main');
     const sib = group('ag-sym-sib', 'sym-sib');
     const outsider = group('ag-out', 'out-group');
@@ -3187,16 +3411,23 @@ describe('symlink overlay workgroup allowlist', async () => {
     fs.mkdirSync(sibTarget, { recursive: true });
     fs.mkdirSync(outsiderTarget, { recursive: true });
     fs.mkdirSync(hostTarget, { recursive: true });
-    // Sibling share (legit clone-as-codex pattern), cross-workgroup theft,
-    // and arbitrary host path — only the first may mount.
     fs.symlinkSync(sibTarget, path.join(groupDir, 'SHARED-REPO'));
-    fs.symlinkSync(outsiderTarget, path.join(groupDir, 'STOLEN'));
+    fs.symlinkSync(`../${outsider.folder}/SECRET`, path.join(groupDir, 'STOLEN'));
     fs.symlinkSync(hostTarget, path.join(groupDir, 'HOST'));
 
     const mounts = await buildMounts(ag, session('s-sym', ag.id), containerConfig(), 'claude', {}, 'wg-sym');
     const containerPaths = mounts.map((m) => m.containerPath);
-    expect(containerPaths).toContain('/workspace/agent/SHARED-REPO');
-    expect(containerPaths).not.toContain('/workspace/agent/STOLEN');
+    expect(containerPaths).not.toContain('/workspace/agent/SHARED-REPO');
+    expect(mounts.some((m) => m.hostPath === sibTarget)).toBe(false);
+    expect(log.warn).toHaveBeenCalledWith(
+      'Skipping symlink-overlay alias: its only destination is the link itself',
+      expect.objectContaining({ link: path.join(groupDir, 'SHARED-REPO'), target: sibTarget }),
+    );
+    expect(mounts.some((m) => m.hostPath === outsiderTarget)).toBe(false);
+    expect(log.warn).toHaveBeenCalledWith(
+      'Refusing symlink-overlay mount outside workgroup boundary',
+      expect.objectContaining({ link: path.join(groupDir, 'STOLEN'), target: outsiderTarget }),
+    );
     expect(containerPaths).not.toContain('/workspace/agent/HOST');
   });
 
@@ -3219,7 +3450,7 @@ describe('symlink overlay workgroup allowlist', async () => {
     // that path lets spawnContainer pre-create the parent as the host user
     // instead of leaving runc to create it root-owned.
     fs.symlinkSync('../rel-sib/SHARED-REL', path.join(groupDir, 'SHARED-REL'));
-    // An absolute target resolves to itself — no redirect.
+    // An absolute target could bind only at the link itself, which runc would follow: skipped.
     fs.mkdirSync(path.join(GROUPS_DIR, sib.folder, 'SHARED-ABS'), { recursive: true });
     fs.symlinkSync(path.join(GROUPS_DIR, sib.folder, 'SHARED-ABS'), path.join(groupDir, 'SHARED-ABS'));
 
@@ -3227,7 +3458,14 @@ describe('symlink overlay workgroup allowlist', async () => {
     const containerPaths = mounts.map((m) => m.containerPath);
     expect(containerPaths).toContain('/workspace/rel-sib/SHARED-REL');
     expect(containerPaths).not.toContain('/workspace/agent/SHARED-REL');
-    expect(containerPaths).toContain('/workspace/agent/SHARED-ABS');
+    expect(containerPaths).not.toContain('/workspace/agent/SHARED-ABS');
+    expect(log.warn).toHaveBeenCalledWith(
+      'Skipping symlink-overlay alias: its only destination is the link itself',
+      expect.objectContaining({
+        link: path.join(groupDir, 'SHARED-ABS'),
+        target: path.join(GROUPS_DIR, sib.folder, 'SHARED-ABS'),
+      }),
+    );
     expect(mounts.find((m) => m.containerPath === '/workspace/rel-sib/SHARED-REL')?.hostPath).toBe(
       fs.realpathSync(path.join(GROUPS_DIR, sib.folder, 'SHARED-REL')),
     );
@@ -3573,24 +3811,30 @@ describe('buildMounts symlink overlay', () => {
       },
     );
 
-    it("keeps the agent's own plugins read-only through an absolute link", async () => {
+    it("never binds the agent's own plugins writable through an absolute link: the alias is skipped", async () => {
       const plugins = path.join(ownDir, 'plugins');
       const mounts = await mountsWith(() => fs.symlinkSync(plugins, path.join(ownDir, 'planted')));
 
-      expect(mounts).toContainEqual(
-        expect.objectContaining({ hostPath: plugins, containerPath: '/workspace/agent/planted', readonly: true }),
+      expect(mounts.some((m) => m.containerPath === '/workspace/agent/planted')).toBe(false);
+      expect(mounts.filter((m) => m.hostPath === plugins && !m.readonly)).toEqual([]);
+      expect(log.warn).toHaveBeenCalledWith(
+        'Skipping symlink-overlay alias: its only destination is the link itself',
+        expect.objectContaining({ link: path.join(ownDir, 'planted'), target: plugins }),
       );
     });
 
-    it("keeps a sub-folder of the agent's own plugins read-only through a link", async () => {
+    it("never binds a sub-folder of the agent's own plugins writable through an absolute link", async () => {
       const inner = path.join(ownDir, 'plugins', 'inner');
       const mounts = await mountsWith(() => {
         fs.mkdirSync(inner);
         fs.symlinkSync(inner, path.join(ownDir, 'planted'));
       });
 
-      expect(mounts).toContainEqual(
-        expect.objectContaining({ hostPath: inner, containerPath: '/workspace/agent/planted', readonly: true }),
+      expect(mounts.some((m) => m.containerPath === '/workspace/agent/planted')).toBe(false);
+      expect(mounts.filter((m) => m.hostPath === inner && !m.readonly)).toEqual([]);
+      expect(log.warn).toHaveBeenCalledWith(
+        'Skipping symlink-overlay alias: its only destination is the link itself',
+        expect.objectContaining({ link: path.join(ownDir, 'planted'), target: inner }),
       );
     });
 
@@ -3686,22 +3930,40 @@ describe('workgroup read-only paths', async () => {
     expect(mounts.some((m) => m.startsWith('/workspace/workgroup/releases'))).toBe(false);
   });
 
-  it('protects the subpath behind a group-dir symlink into the workgroup tree too', async () => {
-    const ag = await workgroupMember('ag-ro-link', 'wg-link', true);
-    writeReadonlyPolicy({ 'wg-link': ['releases/ops'] });
-    const groupDir = path.join(GROUPS_DIR, ag.folder);
-    fs.mkdirSync(groupDir, { recursive: true });
-    fs.symlinkSync(path.join(DATA_DIR, 'workgroups', 'wg-link', 'releases'), path.join(groupDir, 'rel'));
+  it.each([
+    ['an absolute', (_groupDir: string, releases: string) => releases],
+    ['a relative', (groupDir: string, releases: string) => path.relative(groupDir, releases)],
+  ])(
+    'skips %s group-dir link into the workgroup tree, leaving no writable path to a read-only subpath',
+    async (_kind, raw) => {
+      const ag = await workgroupMember(`ag-ro-link-${_kind.length}`, `wg-link-${_kind.length}`, true);
+      writeReadonlyPolicy({ [`wg-link-${_kind.length}`]: ['releases/ops'] });
+      const groupDir = path.join(GROUPS_DIR, ag.folder);
+      fs.mkdirSync(groupDir, { recursive: true });
+      const releases = path.join(DATA_DIR, 'workgroups', `wg-link-${_kind.length}`, 'releases');
+      fs.mkdirSync(releases, { recursive: true });
+      fs.symlinkSync(raw(groupDir, releases), path.join(groupDir, 'rel'));
 
-    const mounts = shape(
-      await buildMounts(ag, session('s-ro-link', ag.id), containerConfig(), 'claude', {}, 'wg-link'),
-    );
+      const mounts = shape(
+        await buildMounts(
+          ag,
+          session(`s-ro-link-${_kind.length}`, ag.id),
+          containerConfig(),
+          'claude',
+          {},
+          `wg-link-${_kind.length}`,
+        ),
+      );
 
-    expect(mounts).toContain('/workspace/agent/rel:rw');
-    expect(mounts).toContain('/workspace/agent/rel/ops:ro');
-  });
+      expect(mounts.filter((m) => m.startsWith('/workspace/agent/rel'))).toEqual([]);
+      expect(log.warn).toHaveBeenCalledWith(
+        'Skipping symlink-overlay alias: its only destination is the link itself',
+        expect.objectContaining({ link: path.join(groupDir, 'rel'), target: raw(groupDir, releases) }),
+      );
+    },
+  );
 
-  it('makes a link into the workgroup tree read-only in memory-only mode, which withholds that tree', async () => {
+  it('skips a link into the workgroup tree in memory-only mode, which withholds that tree', async () => {
     const ag = await workgroupMember('ag-ro-memory-only', 'wg-memory-only', false);
     const groupDir = path.join(GROUPS_DIR, ag.folder);
     fs.mkdirSync(groupDir, { recursive: true });
@@ -3711,8 +3973,11 @@ describe('workgroup read-only paths', async () => {
       await buildMounts(ag, session('s-ro-memory-only', ag.id), containerConfig(), 'claude', {}, 'wg-memory-only'),
     );
 
-    expect(mounts).toContain('/workspace/agent/rel:ro');
-    expect(mounts).not.toContain('/workspace/agent/rel:rw');
+    expect(mounts.filter((m) => m.startsWith('/workspace/agent/rel'))).toEqual([]);
+    expect(log.warn).toHaveBeenCalledWith(
+      'Skipping symlink-overlay alias: its only destination is the link itself',
+      expect.objectContaining({ link: path.join(groupDir, 'rel') }),
+    );
   });
 });
 
@@ -3993,7 +4258,7 @@ describe('bootstrap mounts from its guard snapshot', () => {
 });
 
 describe('channel instructions whose session destination is a link', () => {
-  async function spawnWith(folder: string, plant: (sessPath: string) => void) {
+  async function spawnWith(folder: string, plant: (sessPath: string) => void, render = true) {
     const ag = group(`ag-${folder}`, folder);
     await createAgentGroup(ag);
     withWorkgroup(ag);
@@ -4008,8 +4273,8 @@ describe('channel instructions whose session destination is a link', () => {
     fs.mkdirSync(sessPath, { recursive: true });
     plant(sessPath);
     const mounts = await buildMounts(ag, sess, containerConfig(), 'claude', {});
-    const args = await buildContainerArgs(mounts, folder, sess.id, ag, containerConfig(), 'claude', {});
-    return { mounts, args };
+    const args = render ? await buildContainerArgs(mounts, folder, sess.id, ag, containerConfig(), 'claude', {}) : [];
+    return { ag, sess, mounts, args };
   }
 
   it('skips a file whose destination is a link, mounts the rest, and creates nothing where the link points', async () => {
@@ -4052,19 +4317,25 @@ describe('channel instructions whose session destination is a link', () => {
     expect(fs.readdirSync(target)).toEqual([]);
   });
 
-  it('skips every file when a session link would carry another bind onto their directory', async () => {
+  it('skips every file when a session link would carry another bind onto their directory, and the spawn is refused', async () => {
     let planted = '';
-    const { mounts, args } = await spawnWith('ci-cover-link', (sessPath) => {
-      const groupDir = path.join(GROUPS_DIR, 'ci-cover-link');
-      fs.mkdirSync(path.join(groupDir, 'tone-profiles'), { recursive: true });
-      fs.symlinkSync('/app/src/index.ts', path.join(groupDir, 'tone-profiles', 'x.md'));
-      planted = path.join(sessPath, 'tone-profiles-group');
-      fs.symlinkSync('channel-instructions', planted);
-    });
+    const { ag, sess, mounts } = await spawnWith(
+      'ci-cover-link',
+      (sessPath) => {
+        const groupDir = path.join(GROUPS_DIR, 'ci-cover-link');
+        fs.mkdirSync(path.join(groupDir, 'tone-profiles'), { recursive: true });
+        fs.symlinkSync('/app/src/index.ts', path.join(groupDir, 'tone-profiles', 'x.md'));
+        planted = path.join(sessPath, 'tone-profiles-group');
+        fs.symlinkSync('channel-instructions', planted);
+      },
+      false,
+    );
 
     expect(mounts.map((m) => m.containerPath)).toContain('/workspace/tone-profiles-group');
     expect(mounts.some((m) => m.containerPath.startsWith('/workspace/channel-instructions/'))).toBe(false);
-    expect(args.join(' ')).not.toContain('/workspace/channel-instructions/');
+    await expect(
+      buildContainerArgs(mounts, 'ci-cover-link', sess.id, ag, containerConfig(), 'claude', {}),
+    ).rejects.toThrow(`${planted} is a link to channel-instructions`);
     expect(log.warn).toHaveBeenCalledWith(
       'Skipping channel-instructions mounts: another bind could land on their directory',
       expect.objectContaining({ path: planted, target: 'channel-instructions' }),
@@ -4483,8 +4754,20 @@ describe('host writes into agent-writable session trees never follow a link', ()
       { hostPath: path.join(source, 'file.md'), containerPath: '/workspace/real/nested/file.md', readonly: true },
     ];
 
-    await buildContainerArgs(mounts, 'link-stub', sess.id, ag, containerConfig(), 'claude', {});
+    await expect(buildContainerArgs(mounts, 'link-stub', sess.id, ag, containerConfig(), 'claude', {})).rejects.toThrow(
+      `${path.join(sessPath, 'linked')} is a link to ${target}`,
+    );
+    expect(fs.readdirSync(target)).toEqual([]);
 
+    await buildContainerArgs(
+      mounts.filter((m) => m.containerPath !== '/workspace/linked/inner'),
+      'link-stub',
+      sess.id,
+      ag,
+      containerConfig(),
+      'claude',
+      {},
+    );
     expect(fs.readdirSync(target)).toEqual([]);
     expect(fs.lstatSync(path.join(sessPath, 'real', 'nested', 'file.md')).isFile()).toBe(true);
   });

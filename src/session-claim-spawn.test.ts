@@ -652,6 +652,35 @@ describe('claim-first spawn', () => {
     }
   });
 
+  it('refuses a spawn whose mount destination became a link after rendering, and creates nothing through it', async () => {
+    const id = 'sess-late-destination-link';
+    await seedSession(id);
+    const outside = path.join(path.dirname(TEST_DATA_DIR), 'late-destination-elsewhere');
+    fsNode.mkdirSync(outside, { recursive: true });
+    const destination = path.join(TEST_DATA_DIR, 'v2-sessions', AGENT_GROUP_ID, id, 'agent');
+    let release!: () => void;
+    hooks.preClaimGate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+
+    const wake = wakeContainer(callerSnapshot(id));
+    await untilEvent(`pre-claim:${id}`);
+    fsNode.rmSync(destination, { recursive: true, force: true });
+    fsNode.symlinkSync(outside, destination);
+    release();
+
+    try {
+      await expect(wake).resolves.toBe(false);
+      expect(wakeFailures()).toEqual([expect.stringContaining(`${destination} is a link to ${outside}`)]);
+      expect(containerSpawned(id)).toBe(false);
+      expect(fsNode.readdirSync(outside)).toEqual([]);
+      const refused = await getSessionClaim(id);
+      expect([refused?.incarnation, refused?.claimed_by]).toEqual([1, null]);
+    } finally {
+      fsNode.unlinkSync(destination);
+    }
+  });
+
   it('retires legacy creds for the session once its container has been started', async () => {
     await seedSession('sess-legacy');
 

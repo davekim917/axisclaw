@@ -12,6 +12,7 @@ import path from 'path';
 import { reachesHostCodexPath } from '../../codex-accounts.js';
 import { DATA_DIR, MOUNT_ALLOWLIST_PATH } from '../../config.js';
 import { log } from '../../log.js';
+import { canonicalContainerPath } from '../../mount-destinations.js';
 
 export interface AdditionalMount {
   hostPath: string;
@@ -512,7 +513,9 @@ export function validateAdditionalMounts(
     if (result.allowed) {
       validatedMounts.push({
         hostPath: result.realHostPath!,
-        containerPath: `/workspace/extra/${result.resolvedContainerPath}`,
+        containerPath: canonicalContainerPath(
+          path.posix.join('/workspace/extra', String(result.resolvedContainerPath)),
+        ),
         readonly: result.effectiveReadonly!,
       });
 

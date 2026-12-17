@@ -334,6 +334,7 @@
     "src/modules/self-mod/request.ts": 54.55,
     "src/modules/sweep-scheduling/index.ts": 100,
     "src/modules/wiki-admission/index.ts": 83,
+    "src/mount-destinations.ts": 96.55,
     "src/onecli-secret-writer.ts": 72.5,
     "src/onecli-secrets.ts": 95.18,
     "src/plugin-mount-root.ts": 90.47,

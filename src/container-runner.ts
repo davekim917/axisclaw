@@ -199,6 +199,7 @@ import { browserStateMount, privateBrowserStateMount } from './modules/browser-t
 import { endPreviewForContainer } from './modules/preview/service.js';
 import { validateAdditionalMounts } from './modules/mount-security/index.js';
 import { removeSessionAgyLogin } from './providers/agy-login.js';
+import { assertMountDestinationsUnlinked, canonicalMountDestinations, enclosingBind } from './mount-destinations.js';
 import { assertMountSourcesPinned, exposedReadonlyOverlays, pinMountSources } from './mount-source-gate.js';
 import {
   isInside,
@@ -1775,6 +1776,7 @@ async function spawnContainer(
         dockerEnvironmentFile = dockerEnvironment.file;
         const mountPinCheckStartedAt = Date.now();
         assertMountSourcesPinned(mounts);
+        assertMountDestinationsUnlinked(mounts);
         logSpawnStage('mount-sources-pinned', mountPinCheckStartedAt);
         const child = spawn(CONTAINER_RUNTIME_BIN, dockerEnvironment.args, { stdio: ['ignore', 'pipe', 'pipe'] });
         holdCodexLoginLeasesUntilListed(child, codexLeases, () => runtimeShowsRunning(containerName));
@@ -4272,9 +4274,9 @@ export async function buildMounts(
   mounts.push({ hostPath: groupDir, containerPath: '/workspace/agent', readonly: false });
 
   // Sibling-group symlink overlay: a relative symlink into a sibling group would dangle inside the container, so
-  // each host-resolvable one is bind-mounted at its container path. Absolute targets that exist only in the
-  // container are skipped. SECURITY: the group dir is agent-writable, so only targets the agent is entitled to
-  // (own group, same-workgroup siblings, the workgroup shared tree) are overlaid; anything else is skipped loudly.
+  // each host-resolvable one is bind-mounted where it resolves there. SECURITY: the group dir is agent-writable, so
+  // only targets the agent is entitled to (own group, same-workgroup siblings, the workgroup shared tree) are
+  // overlaid; anything else is skipped loudly.
   const allGroups = await getAllAgentGroups();
   const memberGroupDirs = [
     ...allGroups.filter((g) => (g.workgroup_id ?? g.folder) === wgKey).map((g) => path.resolve(GROUPS_DIR, g.folder)),
@@ -4323,10 +4325,9 @@ export async function buildMounts(
     // Docker resolves a mount DESTINATION through the container's filesystem, so an upward-escaping relative link
     // lands in the /workspace session bind, where runc would create the parent as ROOT and reclaim could never
     // delete it; declaring the path lets spawn pre-create it as the host user. Derive it by RESOLUTION
-    // (`realTarget`), never by lexical inspection of the link text, which misses intermediate symlinks. An
-    // ABSOLUTE raw target is the exception: nothing in the container resolves it, so Docker uses the literal name.
-    const containerPathFor = (resolved: string): string => {
-      if (path.isAbsolute(rawTarget)) return `/workspace/agent/${entry.name}`;
+    // (`realTarget`), never by lexical inspection of the link text, which misses intermediate symlinks.
+    const containerPathFor = (resolved: string): string | undefined => {
+      if (path.isAbsolute(rawTarget)) return undefined;
       const inOwnGroup = path.relative(groupDir, resolved);
       if (inOwnGroup && !inOwnGroup.startsWith('..') && !path.isAbsolute(inOwnGroup)) {
         return path.posix.join('/workspace/agent', ...inOwnGroup.split(path.sep));
@@ -4335,12 +4336,21 @@ export async function buildMounts(
       if (inGroups && !inGroups.startsWith('..') && !path.isAbsolute(inGroups)) {
         return path.posix.join('/workspace', ...inGroups.split(path.sep));
       }
-      // Representable only at its literal name (Docker has no symlink to follow).
-      return `/workspace/agent/${entry.name}`;
+      return undefined;
     };
+    const destination = containerPathFor(realTarget);
+    // Otherwise the only destination is the link itself, which runc would follow to wherever its text points.
+    if (destination === undefined) {
+      log.warn('Skipping symlink-overlay alias: its only destination is the link itself', {
+        agentGroupId: agentGroup.id,
+        link: linkPath,
+        target: rawTarget,
+      });
+      continue;
+    }
     mounts.push({
       hostPath: realTarget,
-      containerPath: containerPathFor(realTarget),
+      containerPath: destination,
       readonly: linkWriteWithheld.some((dir) => realTarget === dir || isInside(realTarget, dir)),
       overlayAllowedRoots: allowedOverlayRoots,
     });
@@ -5477,6 +5487,7 @@ export async function buildContainerArgs(
   /** Throws once this spawn is cancelled: its queued grants must not outlive it. */
   assertNotCancelled?: () => void,
 ): Promise<string[]> {
+  mounts = canonicalMountDestinations(mounts);
   const codexAccounts = mountedCodexAccounts(mounts);
   const codexLoginEnv = async (): Promise<string[]> => {
     if (!codexAccounts.length) return [];
@@ -5540,6 +5551,7 @@ export async function buildContainerArgs(
     args.push(...modelAliasEnv());
     args.push(...(await codexLoginEnv()));
     args.push('-e', AGENT_BROWSER_IDLE_ENV);
+    assertMountDestinationsUnlinked(mounts);
     for (const mount of mounts) {
       if (fs.realpathSync(mount.hostPath) !== mount.hostPath) throw new Error('Wiki runtime mount changed');
       args.push(...mountArgs(mount));
@@ -6074,14 +6086,17 @@ export async function buildContainerArgs(
     args.push('-e', 'HOME=/home/node');
   }
 
+  assertMountDestinationsUnlinked(mounts);
+
   // Pre-create nested /workspace mountpoints as the host user: Docker would create missing ones inside the session
-  // dir owned by ROOT, which reclaim can then never delete. Best-effort.
-  const workspaceHostRoot = mounts.find((m) => m.containerPath === '/workspace')?.hostPath;
-  if (workspaceHostRoot) {
+  // dir owned by ROOT, which reclaim can then never delete. Only where Docker resolves the destination in the session
+  // dir itself. Best-effort.
+  const workspaceMount = mounts.find((m) => m.containerPath === '/workspace');
+  if (workspaceMount) {
     for (const mount of mounts) {
-      if (!mount.containerPath.startsWith('/workspace/')) continue;
+      if (enclosingBind(mounts, mount.containerPath) !== workspaceMount) continue;
       const parts = path.posix.relative('/workspace', path.posix.normalize(mount.containerPath)).split('/');
-      const stubPath = path.join(workspaceHostRoot, ...parts);
+      const stubPath = path.join(workspaceMount.hostPath, ...parts);
       try {
         if (fs.lstatSync(stubPath, { throwIfNoEntry: false })) continue;
         // statSync, not lstatSync: a symlink source (AGENTS.md -> CLAUDE.md) must stub as what it RESOLVES to, or
@@ -6089,7 +6104,7 @@ export async function buildContainerArgs(
         const sourceIsFile = fs.existsSync(mount.hostPath) && fs.statSync(mount.hostPath).isFile();
         // The session dir is agent-writable: a link on the way would carry the stub to another directory.
         const leaf = parts[parts.length - 1];
-        const parent = ensureRealDirectoryChain(workspaceHostRoot, ...parts.slice(0, -1));
+        const parent = ensureRealDirectoryChain(workspaceMount.hostPath, ...parts.slice(0, -1));
         if (sourceIsFile) fs.writeFileSync(path.join(parent, leaf), '', { flag: 'wx' });
         else ensureRealDirectoryChain(parent, leaf);
       } catch (err) {

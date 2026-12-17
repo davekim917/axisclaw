@@ -188,7 +188,48 @@ An agent can plant a symlink in any tree it can write, and Docker follows a syml
 - A source inside those trees must resolve inside them, and is bound by its resolved path, so a later swap of the link moves nothing. Anything else is dropped with a WARN, and the spawn continues.
 - A real source swapped for a link after that pass aborts the spawn at the last check before `docker run` (log: `Spawn stage timing` `stage="mount-sources-pinned"`). Only runc's own resolution, a window of milliseconds, stays open.
 
-Two rules sit beside it. A link into a sibling's folder mounts read-only, as does a link into the workgroup tree in memory-only mode, which withholds that tree, and a link never reaches a group folder or a `container.json`. A path bound read-only over a writable parent (`plugins/`, for one) stays read-only by every other route.
+Two rules sit beside it. A relative link into a sibling's folder mounts read-only where it resolves (`/workspace/<sibling>/…`), and a link never reaches a group folder or a `container.json`. A path bound read-only over a writable parent (`plugins/`, for one) stays read-only by every other route.
+
+### Group-folder links that are not mounted
+
+A link in a group folder is bind-mounted only where it resolves inside the container. A link that could be bound only at its own name is skipped, and the spawn continues. That covers an absolute link, and a relative link that resolves outside the groups folder (into the workgroup tree, say). The host logs `Skipping symlink-overlay alias: its only destination is the link itself` with the link and its target. Such a bind would land on the link, and runc follows a link at a mount destination to wherever its text points, so a spawn that bound it would be refused by the destination check ([Mount destinations](#mount-destinations)).
+
+Links that never resolve on the host are not affected. The workgroup convenience links (`repos -> /workspace/workgroup/repos` and the like) are container paths, never mounted, and keep working inside the container.
+
+**Detect.** Before a deploy, from the install root, list candidates. The list includes links that a spawn would also refuse for other reasons:
+
+```bash
+for link in groups/*/*; do
+  [ -L "$link" ] || continue
+  real=$(realpath -e "$link" 2>/dev/null) || continue
+  case "$(readlink "$link")" in
+    /*) echo "absolute: $link -> $(readlink "$link")" ;;
+    *) case "$real" in "$(realpath groups)"/*) ;; *) echo "outside groups/: $link -> $(readlink "$link")" ;; esac ;;
+  esac
+done
+```
+
+After a deploy, the same links show up as the WARN above in `logs/nanoclaw.error.log`, one per spawn.
+
+**Fix.** Point the link at a path that resolves in the container:
+- A sibling's folder: replace the link with a relative one, `ln -sfn ../<sibling>/<path> groups/<group>/<name>`. It mounts read-only at `/workspace/<sibling>/<path>`, and the relative link resolves there.
+- The workgroup tree, when the group mounts it: link to its container path, `ln -sfn /workspace/workgroup/<path> groups/<group>/<name>`. The tree itself is the mount.
+- The workgroup tree in memory-only mode: that mode withholds the tree by design. If the group still needs a part of it, mount that part read-only from the host (operator-only; it needs approval, and the host path must sit under an allowed root in the mount allowlist), then repoint the link at the mounted path:
+  ```bash
+  ncl groups config add-mount --id <group-id> --host <host-path> --container <name> --ro
+  ln -sfn /workspace/extra/<name> groups/<group>/<name>
+  ncl groups restart --id <group-id>
+  ```
+  The mount appears at `/workspace/extra/<name>`. The repointed link is a container path, which the host does not mount, so it resolves inside the container.
+- The group's own folder: replace the absolute link with a relative one inside the folder.
+
+**Verify.** At the group's next spawn, the WARN no longer names the link, and from inside the container `stat -L /workspace/agent/<name>` succeeds. That works for a file or a directory, and it fails on a dangling link.
+
+**Rollback.** Revert the change and restart the host. That also removes the destination check, which these aliases would otherwise trip.
+
+## Mount destinations
+
+runc resolves each bind's destination inside the container as it mounts it, following any link on the way, and binds at the same depth mount in no fixed order. A link an agent leaves at a destination its own spawn did not mount (a session folder or group folder entry) can therefore carry a later spawn's bind anywhere in the container. `buildContainerArgs` walks every destination that lies below another bind, through that bind's host folder, and refuses the spawn when a component is a link, or a non-directory where a directory is needed (`src/mount-destinations.ts`). The error names each path and its link target. The spawn stays refused until the link is removed. Destinations are compared as Docker stores them: `//`, `.` and a trailing slash are cleaned first.
 
 ## How to Decide
 
