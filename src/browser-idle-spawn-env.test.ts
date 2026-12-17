@@ -28,8 +28,8 @@ vi.mock('./onecli-secrets.js', async (importOriginal) => ({
 
 vi.mock('./wiki-admission/policy.js', async (importOriginal) => ({
   ...(await importOriginal<typeof import('./wiki-admission/policy.js')>()),
-  wikiEnrollment: (_groupId: string, marked: boolean) =>
-    marked ? { policy: { workgroupId: 'example' }, role: 'writer', digest: 'test' } : null,
+  wikiActorEnrollment: (_groupId: string, config: { wikiMaintenance?: boolean }) =>
+    config.wikiMaintenance === true ? { policy: { workgroupId: 'example' }, role: 'writer', digest: 'test' } : null,
 }));
 
 import type { ContainerConfig } from './container-config.js';

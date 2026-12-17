@@ -16,12 +16,16 @@ export function openCode2PackageDigest(root: string): string {
     .digest('hex');
 }
 
+function packageName(name: string) {
+  if (!name || name === '.' || name === '..' || name !== path.basename(name)) throw new Error('Invalid package name');
+  return name;
+}
+
 export function packageSnapshots(source: string, config: string) {
   const packages = path.join(config, 'packages');
   const verified = new Map<string, string>();
   return (name: string, expected: string) => {
-    if (!name || name === '.' || name === '..' || name !== path.basename(name)) throw new Error('Invalid package name');
-    const dest = path.join(packages, name);
+    const dest = path.join(packages, packageName(name));
     if (!verified.has(name)) {
       // Hash the bytes that will be mounted. A restamp can replace the source during a session.
       try {
@@ -34,5 +38,16 @@ export function packageSnapshots(source: string, config: string) {
     }
     if (verified.get(name) !== expected) throw new PackageApprovalError();
     return dest;
+  };
+}
+
+/** Verifies each package where it sits. Only for a caller that mounts nothing, since the bytes can change after the check. */
+export function packagesInPlace(source: string): ReturnType<typeof packageSnapshots> {
+  const verified = new Map<string, string>();
+  return (name: string, expected: string) => {
+    const dir = path.join(source, packageName(name));
+    if (!verified.has(name)) verified.set(name, openCode2PackageDigest(dir));
+    if (verified.get(name) !== expected) throw new PackageApprovalError();
+    return dir;
   };
 }

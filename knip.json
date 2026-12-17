@@ -48,6 +48,7 @@
         "scripts/check-guard-bundle.ts",
         "scripts/print-storage-admission-policy.ts",
         "scripts/q.ts",
+        "scripts/opencode2-grants.ts",
         "scripts/quarantine-planted-host-dirs.ts",
         "scripts/unshallow-canonicals.ts",
         "scripts/write-deploy-json.mjs",

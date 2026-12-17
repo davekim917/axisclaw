@@ -35,6 +35,24 @@ import {
 import { ensureOpenCodeDirectory, openCodeDirectories } from './opencode-staging.js';
 import { registerProviderContainerConfig, type VolumeMount } from './provider-container-registry.js';
 
+function packagedEntry(command: string, pluginRoot: string | undefined) {
+  const absolute = command.startsWith('./') && pluginRoot ? path.posix.join(pluginRoot, command) : command;
+  if (
+    command.split('/').includes('..') ||
+    (command.startsWith('./') && pluginRoot?.split('/').includes('..')) ||
+    !path.posix.normalize(absolute).startsWith(CONTAINER_PLUGINS_DIR + '/') ||
+    absolute.endsWith('/')
+  )
+    return null;
+  return path.posix.relative(CONTAINER_PLUGINS_DIR, absolute).split('/');
+}
+
+/** The plugin directory whose bytes a stdio server's `packageSha256` approves; undefined when it has none. */
+export function openCode2PackageName(server: McpServerConfig): string | undefined {
+  if (!('command' in server)) return undefined;
+  return packagedEntry(server.command, server.pluginRoot)?.[0];
+}
+
 function nativeServer(
   server: McpServerConfig,
   packageSha256: string | undefined,
@@ -53,16 +71,9 @@ function nativeServer(
   if (timeout !== undefined && (!Number.isSafeInteger(timeout) || timeout <= 0)) throw new Error('Invalid MCP timeout');
   if ((parsed.cwd && !pluginRoot) || (pluginRoot !== undefined && !path.posix.isAbsolute(pluginRoot)))
     throw new Error('Expected an absolute MCP plugin root');
-  const absolute =
-    parsed.command.startsWith('./') && pluginRoot ? path.posix.join(pluginRoot, parsed.command) : parsed.command;
-  if (
-    parsed.command.split('/').includes('..') ||
-    (parsed.command.startsWith('./') && pluginRoot?.split('/').includes('..')) ||
-    !path.posix.normalize(absolute).startsWith(CONTAINER_PLUGINS_DIR + '/') ||
-    absolute.endsWith('/')
-  )
-    return null;
-  const [name, ...entry] = path.posix.relative(CONTAINER_PLUGINS_DIR, absolute).split('/');
+  const packaged = packagedEntry(parsed.command, pluginRoot);
+  if (!packaged) return null;
+  const [name, ...entry] = packaged;
   const root = path.posix.join(CONTAINER_PLUGINS_DIR, name);
   if (!packageSha256) throw new PackageApprovalError();
   if (
@@ -284,10 +295,14 @@ export function openCode2GroupDefaults(
   return { model, effort: resolveOpenCodeDbEffort(undefined) };
 }
 
-function prepareOpenCode2(sessionDir: string) {
-  const layout = JSON.parse(
+export function openCode2Layout() {
+  return JSON.parse(
     fs.readFileSync(path.join(agentRunnerSourcePath(), 'providers', 'opencode2-layout.json'), 'utf8'),
   ) as Record<string, string>;
+}
+
+function prepareOpenCode2(sessionDir: string) {
+  const layout = openCode2Layout();
   const { state, replaceConfig } = openCodeDirectories(sessionDir, 'opencode2');
   for (const name of ['data', 'state', 'cache', 'tmp']) {
     const dir = ensureOpenCodeDirectory(path.join(state, name));
@@ -302,6 +317,67 @@ function prepareOpenCode2(sessionDir: string) {
   return { layout, config, mounts };
 }
 
+export const openCode2SkipReasons = {
+  approval: 'Missing or mismatched server approval',
+  npx: `npx requires a packaged executable under ${CONTAINER_PLUGINS_DIR}`,
+  uvx: `uvx requires a packaged executable under ${CONTAINER_PLUGINS_DIR}`,
+  unpackaged: `Expected an absolute executable under ${CONTAINER_PLUGINS_DIR} without .. segments`,
+  package: 'Missing or mismatched package approval',
+  invalid: 'Invalid server definition or tool grant',
+} as const;
+
+/**
+ * The external servers OpenCode 2 admits under `grants`, and each one it skips with the reason the host logs as
+ * "Skipping OpenCode 2 MCP server".
+ */
+export function admitOpenCode2Servers(
+  definitions: Record<string, McpServerConfig>,
+  grants: Record<string, unknown>,
+  snapshot: ReturnType<typeof packageSnapshots>,
+  managed: string,
+) {
+  const tools: Record<string, readonly string[]> = {};
+  const servers: Record<string, NonNullable<ReturnType<typeof nativeServer>>> = {};
+  const skipped: { server: string; reason: (typeof openCode2SkipReasons)[keyof typeof openCode2SkipReasons] }[] = [];
+  for (const [name, grant] of Object.entries(grants)) {
+    try {
+      validateMcpServerName(name);
+      if (RETIRED_MCP_SERVER_NAMES.has(name)) throw new Error('Retired MCP server');
+      const entry = openCode2Approval.safeParse(grant);
+      if (
+        !entry.success ||
+        !Object.hasOwn(definitions, name) ||
+        entry.data.sha256 !== openCode2ServerDigest(definitions[name])
+      ) {
+        skipped.push({ server: name, reason: openCode2SkipReasons.approval });
+        continue;
+      }
+      const definition = definitions[name];
+      const launcher = 'command' in definition && path.posix.basename(definition.command);
+      if (launcher === 'npx' || launcher === 'uvx') {
+        skipped.push({ server: name, reason: openCode2SkipReasons[launcher] });
+        continue;
+      }
+      const server = nativeServer(definition, entry.data.packageSha256, snapshot, managed);
+      if (!server) {
+        skipped.push({ server: name, reason: openCode2SkipReasons.unpackaged });
+        continue;
+      }
+      // OpenCode expands these tokens before parsing the managed document.
+      if (/\{(?:file|env):/.test(JSON.stringify(server)))
+        throw new Error('OpenCode config substitutions are forbidden in managed admission');
+      tools[name] = entry.data.tools;
+      servers[name] = server;
+    } catch (error) {
+      skipped.push({
+        server: name,
+        reason: error instanceof PackageApprovalError ? openCode2SkipReasons.package : openCode2SkipReasons.invalid,
+      });
+    }
+  }
+  return { tools, servers, skipped };
+}
+
 const exactTools = z
   .array(z.string().regex(/^[a-zA-Z0-9_.-]+$/))
   .refine((names) => new Set(names).size === names.length);
@@ -311,7 +387,7 @@ function renderOpenCode2(
   definitions: Record<string, McpServerConfig>,
   packageSource: string,
   commentRule: boolean,
-  policyGrants: z.infer<typeof groupPolicy>,
+  policyGrants: z.infer<typeof openCode2GroupPolicy>,
   env: Readonly<Record<string, string>>,
   routing: ReturnType<typeof openCode2Routing>,
 ) {
@@ -336,51 +412,10 @@ function renderOpenCode2(
     timeout: { startup: 610000, catalog: 610000, execution: 610000 },
   };
   tools.nanoclaw = policyGrants.nanoclaw;
-  for (const [name, grant] of Object.entries(policyGrants.servers)) {
-    try {
-      validateMcpServerName(name);
-      if (RETIRED_MCP_SERVER_NAMES.has(name)) throw new Error('Retired MCP server');
-      const entry = approval.safeParse(grant);
-      if (
-        !entry.success ||
-        !Object.hasOwn(definitions, name) ||
-        entry.data.sha256 !== openCode2ServerDigest(definitions[name])
-      ) {
-        log.warn('Skipping OpenCode 2 MCP server', { server: name, reason: 'Missing or mismatched server approval' });
-        continue;
-      }
-      const definition = definitions[name];
-      const launcher = 'command' in definition && path.posix.basename(definition.command);
-      if (launcher === 'npx' || launcher === 'uvx') {
-        log.warn('Skipping OpenCode 2 MCP server', {
-          server: name,
-          reason: launcher + ' requires a packaged executable under ' + CONTAINER_PLUGINS_DIR,
-        });
-        continue;
-      }
-      const server = nativeServer(definition, entry.data.packageSha256, snapshot, layout.managed);
-      if (!server) {
-        log.warn('Skipping OpenCode 2 MCP server', {
-          server: name,
-          reason: 'Expected an absolute executable under ' + CONTAINER_PLUGINS_DIR + ' without .. segments',
-        });
-        continue;
-      }
-      // OpenCode expands these tokens before parsing the managed document.
-      if (/\{(?:file|env):/.test(JSON.stringify(server)))
-        throw new Error('OpenCode config substitutions are forbidden in managed admission');
-      tools[name] = entry.data.tools;
-      servers[name] = server;
-    } catch (error) {
-      log.warn('Skipping OpenCode 2 MCP server', {
-        server: name,
-        reason:
-          error instanceof PackageApprovalError
-            ? 'Missing or mismatched package approval'
-            : 'Invalid server definition or tool grant',
-      });
-    }
-  }
+  const admitted = admitOpenCode2Servers(definitions, policyGrants.servers, snapshot, layout.managed);
+  for (const skip of admitted.skipped) log.warn('Skipping OpenCode 2 MCP server', skip);
+  Object.assign(tools, admitted.tools);
+  Object.assign(servers, admitted.servers);
   const policy =
     JSON.stringify({
       policies: [
@@ -410,16 +445,21 @@ function renderOpenCode2(
   };
 }
 
-function openCode2ServerDigest(server: McpServerConfig) {
+/** The approval digest of one server in the final validated host map. */
+export function openCode2ServerDigest(server: McpServerConfig) {
   return createHash('sha256').update(JSON.stringify(server)).digest('hex');
 }
 
-const groupPolicy = z.strictObject({
+export const openCode2GroupPolicy = z.strictObject({
   nanoclaw: exactTools,
   servers: z.record(z.string(), z.unknown()),
 });
 const digest = z.string().regex(/^[0-9a-f]{64}$/);
-const approval = z.strictObject({ sha256: digest, packageSha256: digest.optional(), tools: exactTools });
+export const openCode2Approval = z.strictObject({
+  sha256: digest,
+  packageSha256: digest.optional(),
+  tools: exactTools,
+});
 
 function requireReadonly(mounts: readonly VolumeMount[], target: string, source: string) {
   const matching = mounts.filter((mount) => {
@@ -449,7 +489,7 @@ registerProviderContainerConfig(
     }
     if (!groups || typeof groups !== 'object' || Array.isArray(groups) || !Object.hasOwn(groups, ctx.agentGroupId))
       throw new Error('Missing OpenCode 2 MCP approval for this group');
-    const policy = groupPolicy.safeParse((groups as Record<string, unknown>)[ctx.agentGroupId]);
+    const policy = openCode2GroupPolicy.safeParse((groups as Record<string, unknown>)[ctx.agentGroupId]);
     if (!policy.success) throw new Error('Invalid OpenCode 2 MCP approval for this group');
     const defaults = openCode2GroupDefaults(readContainerConfig(path.basename(ctx.groupDir)), ctx.deniedModels);
     const scoped = (name: string) => resolveScopedOpenCodeEnv(ctx.hostEnv, name, ctx.agentGroupFolder);

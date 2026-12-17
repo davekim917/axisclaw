@@ -132,7 +132,7 @@ const MCP_SERVER_NAME_RE = /^[A-Za-z0-9_-]{1,64}$/;
  * vanishes), `constructor`/`prototype` shadow Object built-ins, and `nanoclaw` would replace the runner's server.
  */
 const RESERVED_MCP_SERVER_NAMES = new Set(['__proto__', 'constructor', 'prototype', 'nanoclaw']);
-const ENV_KEY_RE = /^[A-Za-z_][A-Za-z0-9_]*$/;
+export const ENV_KEY_RE = /^[A-Za-z_][A-Za-z0-9_]*$/;
 // The Agent Plugins fixed cwd shapes: ./p, ${PLUGIN_ROOT}[/p], ${PLUGIN_DATA}[/p].
 const CWD_FORM_RE = /^(?:\.\/|\$\{PLUGIN_ROOT\}(?:\/|$)|\$\{PLUGIN_DATA\}(?:\/|$))/;
 
@@ -158,7 +158,7 @@ export function assertMcpServerNotPluginOwned(entry: unknown, name: string, fold
 }
 
 /** RFC 7230 token charset — what a header field-name may contain. */
-const HEADER_NAME_RE = /^[A-Za-z0-9!#$%&'*+.^_`|~-]{1,64}$/;
+export const HEADER_NAME_RE = /^[A-Za-z0-9!#$%&'*+.^_`|~-]{1,64}$/;
 /**
  * The ONLY header names that may carry a literal value; everything else must be the OneCLI placeholder.
  * Deliberately an allowlist: credential header names and values are open sets, configuration headers are not.

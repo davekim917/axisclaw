@@ -142,6 +142,17 @@ export function wikiEnrollment(groupId: string, marked: boolean, file = POLICY_F
   return role && loaded ? { ...loaded, role } : null;
 }
 
+/**
+ * The enrollment that makes a group's spawn run the restricted wiki runtime, which renders no MCP servers; null for
+ * every other group. Throws where enrollment and the group's marker disagree.
+ */
+export function wikiActorEnrollment(
+  groupId: string,
+  config: Pick<ContainerConfig, 'wikiMaintenance'>,
+): Enrollment | null {
+  return wikiEnrollment(groupId, config.wikiMaintenance === true);
+}
+
 /** Reject configuration expansion rather than silently dropping permissions. */
 export function assertWikiActorConfig(config: ContainerConfig, enrollment: Enrollment, workgroup: string): void {
   if (workgroup !== enrollment.policy.workgroupId) throw new Error('Wiki actor workgroup changed');

@@ -16,7 +16,7 @@ import { resolveTaskSession, writeSessionMessageIfNew } from '../../session-mana
 import type { Session } from '../../types.js';
 import { WikiAdmission, reviewPrompt } from '../../wiki-admission/engine.js';
 import { candidateDirectory, WikiGit } from '../../wiki-admission/git.js';
-import { assertWikiActorConfig, readWikiPublicationPolicy, wikiEnrollment } from '../../wiki-admission/policy.js';
+import { assertWikiActorConfig, readWikiPublicationPolicy, wikiActorEnrollment } from '../../wiki-admission/policy.js';
 import { retrieveSource } from '../../wiki-admission/sources.js';
 import { CandidateStore } from '../../wiki-admission/store.js';
 import { REPOSITORY_REQUEST_ID_PATTERN, runRepositoryActionDetached } from '../repository-workspaces/job-runner.js';
@@ -103,7 +103,7 @@ async function assertActor(session: Session, operation: unknown): Promise<void> 
   const group = await getAgentGroup(session.agent_group_id);
   if (!group) throw new Error('Unknown wiki actor');
   const config = readContainerConfigStrict(group.folder);
-  const enrollment = wikiEnrollment(group.id, config.wikiMaintenance === true);
+  const enrollment = wikiActorEnrollment(group.id, config);
   if (!enrollment) throw new Error('Unenrolled wiki actor');
   assertWikiActorConfig(config, enrollment, group.workgroup_id ?? '');
   if (

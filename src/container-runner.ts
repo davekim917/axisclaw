@@ -16,7 +16,7 @@ import { OneCLI } from '@onecli-sh/sdk';
 import { agentRunnerSourcePath } from './agent-runner-source.js';
 import { bootstrapInstalled, bootstrapSnapshotMounts } from './bootstrap-snapshot.js';
 import { codexPluginSnapshotMounts } from './codex-plugin-snapshots.js';
-import { assertWikiActorConfig, wikiEnrollment } from './wiki-admission/policy.js';
+import { assertWikiActorConfig, wikiActorEnrollment } from './wiki-admission/policy.js';
 import { privateWikiRuntime, wikiProviderContribution, wikiRuntimeEnvironment } from './wiki-admission/runtime.js';
 import { getHostCapabilities } from './capabilities.js';
 import { htmlArtifactFoundationMount } from './html-artifact.js';
@@ -358,6 +358,96 @@ export function serializeMcpServersEnv(
     }),
   );
   return `NANOCLAW_MCP_SERVERS=${JSON.stringify(forContainer)}`;
+}
+
+/**
+ * The validated MCP map a spawn hands the runner and the provider renderer. Workgroup and fleet entries are merged by
+ * `effectiveMcpServers`; declare shared tools there, not here. Below are only servers gated on `tools` AND on scoped
+ * host credentials.
+ */
+export function spawnMcpServers(
+  containerConfig: ContainerConfig,
+  access: WorkgroupAccess,
+  folder: string,
+): Record<string, McpServerConfig> {
+  const credentialFolder = containerConfig.credentialFolder ?? folder;
+  const tools = effectiveTools(access.tools, containerConfig.tools);
+  const mcpServers: Record<string, unknown> = effectiveMcpServers(containerConfig, access);
+  const mcpExcluded = excludedFleetMcpServers(containerConfig, access);
+  const canInject = (name: string): boolean => !mcpExcluded.has(name) && !mcpServers[name];
+
+  if (canInject('linear') && isToolEnabled(tools, 'linear')) {
+    // Auth header injected by the OneCLI gateway (vault entry "Linear").
+    mcpServers.linear = {
+      type: 'http',
+      url: 'https://mcp.linear.app/mcp',
+    };
+  }
+  if (canInject('datafold') && isToolEnabled(tools, 'datafold')) {
+    // OneCLI overwrites the placeholder `Authorization: Key` header at the proxy boundary.
+    mcpServers.datafold = DATAFOLD_MCP_SERVER;
+  }
+  if (canInject('atlassian') && isToolEnabled(tools, 'atlassian')) {
+    // Direct REST (not Rovo MCP, which needs an org-admin permission grant to expose Jira/Confluence tools).
+    // Placeholder credentials satisfy startup validation; OneCLI replaces the Basic header at the proxy boundary.
+    // The site URL is tenant-specific and must come from scoped host config.
+    const atlassianServer = resolveAtlassianMcpServer(resolveScopedEnv('ATLASSIAN_BASE_URL', credentialFolder));
+    if (!atlassianServer) {
+      log.warn('Atlassian tool enabled without a valid scoped ATLASSIAN_BASE_URL; MCP omitted', {
+        folder: credentialFolder,
+      });
+    } else {
+      mcpServers.atlassian = atlassianServer;
+    }
+  }
+  if (canInject('looker') && isToolEnabled(tools, 'looker')) {
+    const baseUrl = resolveScopedEnv('LOOKER_BASE_URL', credentialFolder);
+    if (baseUrl) {
+      mcpServers.looker = lookerMcpServer(baseUrl);
+    } else {
+      log.warn('Looker tool enabled but LOOKER_BASE_URL is not set', { folder });
+    }
+  }
+  if (canInject('dbt-mcp') && isToolEnabled(tools, 'dbt-mcp')) {
+    // Read-only by default: the mutating Admin tools are off through a list a folder can replace with
+    // DBT_MCP_DISABLE_TOOLS_<FOLDER>. Every remote tool stays off too: with one enabled, dbt-mcp connects to dbt's remote
+    // MCP at session start, and most failures there kill the server, such as the 401 a token without Developer gets.
+    const host = resolveScopedEnv('DBT_HOST', credentialFolder);
+    const prodEnvId = resolveScopedEnv('DBT_PROD_ENV_ID', credentialFolder);
+    if (host && prodEnvId) {
+      const env: Record<string, string> = {
+        DBT_HOST: host,
+        DBT_TOKEN: ONECLI_PLACEHOLDER,
+        DBT_PROD_ENV_ID: prodEnvId,
+        DISABLE_DBT_CLI: 'true',
+        DISABLE_LSP: 'true',
+        DISABLE_SQL: 'true',
+        DISABLE_TOOLS:
+          resolveScopedEnv('DBT_MCP_DISABLE_TOOLS', credentialFolder) ??
+          'trigger_job_run,cancel_job_run,retry_job_run,search,get_related_models',
+      };
+      // Every Admin API tool needs DBT_ACCOUNT_ID, or dbt-mcp fails it with an empty error before any HTTP call, so
+      // without one the toolset is off.
+      const accountId = resolveScopedEnv('DBT_CLOUD_ACCOUNT_ID', credentialFolder);
+      if (accountId) env.DBT_ACCOUNT_ID = accountId;
+      else env.DISABLE_ADMIN_API = 'true';
+      const multicell = resolveScopedEnv('DBT_MULTICELL_ACCOUNT_PREFIX', credentialFolder);
+      if (multicell) env.MULTICELL_ACCOUNT_PREFIX = multicell;
+      mcpServers['dbt-mcp'] = {
+        type: 'stdio',
+        command: 'dbt-mcp',
+        args: [],
+        env,
+      };
+    } else {
+      log.warn('dbt-mcp tool enabled but credentials missing', {
+        folder: folder,
+        hasHost: !!host,
+        hasProdEnvId: !!prodEnvId,
+      });
+    }
+  }
+  return validateMcpServers(mcpServers as Record<string, McpServerConfig>);
 }
 
 export function gitIdentityEnv(identity?: GitIdentity): Record<string, string> {
@@ -1402,7 +1492,7 @@ async function spawnContainer(
   });
   logSpawnStage('provider-decision', providerDecisionStartedAt);
 
-  const wikiActor = wikiEnrollment(agentGroup.id, containerConfig.wikiMaintenance === true);
+  const wikiActor = wikiActorEnrollment(agentGroup.id, containerConfig);
   if (wikiActor) assertWikiActorConfig(containerConfig, wikiActor, admittedWorkgroupId);
   const routingWritesStartedAt = Date.now();
   if (await hasTable(getDb(), 'agent_destinations')) {
@@ -3959,7 +4049,7 @@ export async function buildMounts(
   const projectRoot = process.cwd();
   const workgroupId = resolvedWgId ?? agentGroup.workgroup_id ?? undefined;
   const wgKey = workgroupId ?? agentGroup.folder;
-  const wikiActor = wikiEnrollment(agentGroup.id, containerConfig.wikiMaintenance === true);
+  const wikiActor = wikiActorEnrollment(agentGroup.id, containerConfig);
   scrubSessionCodexCredentials(sessionDir(agentGroup.id, session.id));
   if (wikiActor) {
     assertWikiActorConfig(containerConfig, wikiActor, wgKey);
@@ -5364,7 +5454,7 @@ export async function buildContainerArgs(
         mailbox.readContinuationPresence() ? null : mailbox.getIsolatedTaskContent(),
       )) ?? null;
   }
-  const wikiActor = wikiEnrollment(agentGroup.id, containerConfig.wikiMaintenance === true);
+  const wikiActor = wikiActorEnrollment(agentGroup.id, containerConfig);
   if (wikiActor) {
     assertWikiEgressAllowed(EGRESS_LOCKDOWN || !!containerConfig.network);
     assertWikiActorConfig(containerConfig, wikiActor, resolvedWgId ?? '');
@@ -5995,83 +6085,7 @@ export async function buildContainerArgs(
     args.push(...mountArgs(mount));
   }
 
-  // Workgroup and fleet entries are merged by `effectiveMcpServers`; declare shared tools there, not here. Below are
-  // only servers gated on `tools` AND on scoped host credentials resolved in this function.
-  const mcpServers: Record<string, unknown> = effectiveMcpServers(containerConfig, access);
-  const mcpExcluded = excludedFleetMcpServers(containerConfig, access);
-  const canInject = (name: string): boolean => !mcpExcluded.has(name) && !mcpServers[name];
-
-  if (canInject('linear') && isToolEnabled(tools, 'linear')) {
-    // Auth header injected by the OneCLI gateway (vault entry "Linear").
-    mcpServers.linear = {
-      type: 'http',
-      url: 'https://mcp.linear.app/mcp',
-    };
-  }
-  if (canInject('datafold') && isToolEnabled(tools, 'datafold')) {
-    // OneCLI overwrites the placeholder `Authorization: Key` header at the proxy boundary.
-    mcpServers.datafold = DATAFOLD_MCP_SERVER;
-  }
-  if (canInject('atlassian') && isToolEnabled(tools, 'atlassian')) {
-    // Direct REST (not Rovo MCP, which needs an org-admin permission grant to expose Jira/Confluence tools).
-    // Placeholder credentials satisfy startup validation; OneCLI replaces the Basic header at the proxy boundary.
-    // The site URL is tenant-specific and must come from scoped host config.
-    const atlassianServer = resolveAtlassianMcpServer(resolveScopedEnv('ATLASSIAN_BASE_URL', credentialFolder));
-    if (!atlassianServer) {
-      log.warn('Atlassian tool enabled without a valid scoped ATLASSIAN_BASE_URL; MCP omitted', {
-        folder: credentialFolder,
-      });
-    } else {
-      mcpServers.atlassian = atlassianServer;
-    }
-  }
-  if (canInject('looker') && isToolEnabled(tools, 'looker')) {
-    const baseUrl = resolveScopedEnv('LOOKER_BASE_URL', credentialFolder);
-    if (baseUrl) {
-      mcpServers.looker = lookerMcpServer(baseUrl);
-    } else {
-      log.warn('Looker tool enabled but LOOKER_BASE_URL is not set', { folder: agentGroup.folder });
-    }
-  }
-  if (canInject('dbt-mcp') && isToolEnabled(tools, 'dbt-mcp')) {
-    // Read-only by default: the mutating Admin tools are off through a list a folder can replace with
-    // DBT_MCP_DISABLE_TOOLS_<FOLDER>. Every remote tool stays off too: with one enabled, dbt-mcp connects to dbt's remote
-    // MCP at session start, and most failures there kill the server, such as the 401 a token without Developer gets.
-    const host = resolveScopedEnv('DBT_HOST', credentialFolder);
-    const prodEnvId = resolveScopedEnv('DBT_PROD_ENV_ID', credentialFolder);
-    if (host && prodEnvId) {
-      const env: Record<string, string> = {
-        DBT_HOST: host,
-        DBT_TOKEN: ONECLI_PLACEHOLDER,
-        DBT_PROD_ENV_ID: prodEnvId,
-        DISABLE_DBT_CLI: 'true',
-        DISABLE_LSP: 'true',
-        DISABLE_SQL: 'true',
-        DISABLE_TOOLS:
-          resolveScopedEnv('DBT_MCP_DISABLE_TOOLS', credentialFolder) ??
-          'trigger_job_run,cancel_job_run,retry_job_run,search,get_related_models',
-      };
-      // Every Admin API tool needs DBT_ACCOUNT_ID, or dbt-mcp fails it with an empty error before any HTTP call, so
-      // without one the toolset is off.
-      const accountId = resolveScopedEnv('DBT_CLOUD_ACCOUNT_ID', credentialFolder);
-      if (accountId) env.DBT_ACCOUNT_ID = accountId;
-      else env.DISABLE_ADMIN_API = 'true';
-      const multicell = resolveScopedEnv('DBT_MULTICELL_ACCOUNT_PREFIX', credentialFolder);
-      if (multicell) env.MULTICELL_ACCOUNT_PREFIX = multicell;
-      mcpServers['dbt-mcp'] = {
-        type: 'stdio',
-        command: 'dbt-mcp',
-        args: [],
-        env,
-      };
-    } else {
-      log.warn('dbt-mcp tool enabled but credentials missing', {
-        folder: agentGroup.folder,
-        hasHost: !!host,
-        hasProdEnvId: !!prodEnvId,
-      });
-    }
-  }
+  const mcpServers = spawnMcpServers(containerConfig, access, agentGroup.folder);
 
   const mcpServersEnv = serializeMcpServersEnv(mcpServers, containerConfig.mcpServers ?? {});
   if (mcpServersEnv) {
@@ -6086,15 +6100,11 @@ export async function buildContainerArgs(
       if (separator > 0) containerEnv[assignment.slice(0, separator)] = assignment.slice(separator + 1);
     }
     const renderedEnv: Record<string, string> = {};
-    providerContribution.renderMcpServers(
-      validateMcpServers(mcpServers as Record<string, McpServerConfig>),
-      containerEnv,
-      {
-        mounts,
-        excludePlugins: effectiveExcludePlugins(access.excludePlugins, containerConfig.excludePlugins),
-        renderedEnv,
-      },
-    );
+    providerContribution.renderMcpServers(mcpServers, containerEnv, {
+      mounts,
+      excludePlugins: effectiveExcludePlugins(access.excludePlugins, containerConfig.excludePlugins),
+      renderedEnv,
+    });
     for (const [key, value] of Object.entries(renderedEnv)) {
       if (Object.hasOwn(containerEnv, key)) throw new Error(`Duplicate provider MCP environment key: ${key}`);
       args.push('-e', `${key}=${value}`);

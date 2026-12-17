@@ -41,7 +41,7 @@ import {
 import { recordTaskRunOutcome } from './db/task-run-outcomes.js';
 import { getMessagingGroup, getMessagingGroupByPlatform } from './db/messaging-groups.js';
 import { runGuarded, type DeliveryGuardSpec, type GuardedDeliveryHandler } from './delivery-guard.js';
-import { allowedWikiOutbound, wikiEnrollment } from './wiki-admission/policy.js';
+import { allowedWikiOutbound, wikiActorEnrollment } from './wiki-admission/policy.js';
 import { isUnguarded, unguarded, type Unguarded } from './guard/index.js';
 import { log } from './log.js';
 import { scrubSecrets } from './secret-scrubber.js';
@@ -1270,7 +1270,7 @@ async function deliverMessage(
     // Enrollment, not the model's tool list, constrains raw outbound rows too.
     const cfg = readContainerConfig(wikiGroup.folder);
     externalOutcomeChannels = cfg.outcomeReportingExternalChannels ?? [];
-    if (wikiEnrollment(wikiGroup.id, cfg.wikiMaintenance === true)) {
+    if (wikiActorEnrollment(wikiGroup.id, cfg)) {
       if (!allowedWikiOutbound(msg.kind, content.action))
         throw new DeliveryRefusal('Wiki maintenance outbound capability denied');
     }

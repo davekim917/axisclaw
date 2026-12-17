@@ -174,8 +174,7 @@ export function excludedFleetMcpServers(
 /**
  * Shared by the spawn and the capability snapshot. Precedence by name: the group's own entry, then its workgroup's,
  * then the fleet's. Exclusions (`excludedFleetMcpServers`) withhold fleet entries only: a workgroup grant is a floor
- * no member subtracts from. Excludes the host-credential-derived servers `buildContainerArgs` assembles itself from
- * scoped host env.
+ * no member subtracts from. Excludes the host-credential-derived servers `spawnMcpServers` adds from scoped host env.
  */
 export function effectiveMcpServers(
   config: { mcpServers?: Record<string, McpServerConfig>; excludeMcpServers?: string[] } | undefined,
