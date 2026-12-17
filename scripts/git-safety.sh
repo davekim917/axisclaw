@@ -993,8 +993,9 @@ commit_groups() {
 say "groups: $GROUPS_RESULT"
 
 # Topic checkouts are container-writable, so no host git runs in them: the TS
-# module only lists them in the manifest until that git runs sandboxed. It
-# runs after groups/ so that a slow or stalled topic cannot cost that commit.
+# module runs the capture in the git sandbox, and a sandbox that cannot run
+# fails this run (the next night retries). It runs after groups/ so that a
+# slow or stalled topic cannot cost that commit.
 TOPICS_RESULT=""
 if [ -n "${GIT_SAFETY_TOPIC_CHECKOUTS:-}" ]; then
   read -ra TOPIC_SPECS <<<"$GIT_SAFETY_TOPIC_CHECKOUTS"

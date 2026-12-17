@@ -100,16 +100,16 @@ function localFilterNames(configPath: string, timeoutMs?: number): string[] {
 const FILTER_VARIABLES = ['clean', 'smudge', 'process', 'required'];
 
 /** Appended to a `git config` invocation; run it with `FILTER_DISCOVERY_ENV` and read the output with `parseFilterKeys`. */
-const FILTER_DISCOVERY_ARGS = [
+export const FILTER_DISCOVERY_ARGS = [
   '--null',
   '--name-only',
   '--get-regexp',
   `^filter\\..*\\.(${FILTER_VARIABLES.join('|')})$`,
 ];
 // In a UTF-8 locale git's regex `.` skips an invalid byte, so such a name would go undiscovered.
-const FILTER_DISCOVERY_ENV = { LANG: 'C', LC_ALL: 'C' };
+export const FILTER_DISCOVERY_ENV = { LANG: 'C', LC_ALL: 'C' };
 
-function parseFilterKeys(output: Buffer): string[] {
+export function parseFilterKeys(output: Buffer): string[] {
   const utf8 = new TextDecoder('utf-8', { fatal: true });
   const keys = utf8.decode(output).split('\0');
   if (keys.pop() !== '') throw new Error('unterminated git config key');

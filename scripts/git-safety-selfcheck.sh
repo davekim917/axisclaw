@@ -1919,12 +1919,15 @@ git -C "$FIX/topic-seed" add app.txt && git -C "$FIX/topic-seed" -c user.email=t
 TOPIC="$NCDIR/data/v2-topics/wg/topic-a/worktrees/app"
 mkdir -p "$(dirname "$TOPIC")" && git clone -q "$TOPIC_REMOTE" "$TOPIC"
 echo edit >> "$TOPIC/app.txt"
-run_safety GIT_SAFETY_TOPIC_CHECKOUTS="$NCDIR/data/v2-topics/*/*/worktrees/*" GIT_SAFETY_GROUPS_COMMIT=dry
-if [ "$RC" -eq 0 ] && [[ "$OUT" == *"topics: 0 checkout(s) captured"* ]] &&
-   grep -qF "$TOPIC: WARN not snapshotted" "$(latest_snapshot)MANIFEST.txt"; then
-  ok "topic checkouts are listed by topic-snapshot.ts in the run's manifest, and none is snapshotted"
+# CI builds no agent image, so this pins the fail-closed path; the capture itself runs in
+# src/topic-snapshot.docker.test.ts against a real image.
+run_safety GIT_SAFETY_TOPIC_CHECKOUTS="$NCDIR/data/v2-topics/*/*/worktrees/*" GIT_SAFETY_GROUPS_COMMIT=dry \
+  GIT_SAFETY_SANDBOX_IMAGE=nanoclaw-git-safety-selfcheck-absent:none
+if [ "$RC" -ne 0 ] && [[ "$(tail -1 <<<"$OUT")" == "- topics: "*"topic snapshot sandbox failed"* ]] &&
+   [[ "$OUT" != *"git-safety: ok"* ]] && [ ! -e "$(latest_snapshot)topics" ]; then
+  ok "a topic snapshot whose sandbox cannot run fails the run with its reason, and captures nothing"
 else
-  bad "topic checkouts were not listed through topic-snapshot.ts" "$OUT"
+  bad "a topic snapshot whose sandbox cannot run did not fail the run" "$OUT"
 fi
 rm -rf "$NCDIR/data"
 run_safety GIT_SAFETY_TOPIC_CHECKOUTS="$NCDIR/data/v2-topics/*/*/worktrees/*" GIT_SAFETY_GROUPS_COMMIT=dry

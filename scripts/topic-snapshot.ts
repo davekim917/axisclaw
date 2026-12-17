@@ -2,6 +2,7 @@
  * Topic-checkout half of scripts/git-safety.sh's snapshot phase (src/topic-snapshot.ts). Exit 0: done; 1: one
  * or more failures, each printed as a `failure:` line on stderr for git-safety.sh to report; 2: bad usage.
  */
+import { CONTAINER_IMAGE } from '../src/config.js';
 import { snapshotTopics } from '../src/topic-snapshot.js';
 
 const USAGE =
@@ -29,6 +30,7 @@ function parse(argv: string[]): Parameters<typeof snapshotTopics>[0] | null {
     timeoutMs: timeoutSeconds * 1000,
     maxUntrackedBytes,
     patterns: argv.slice(split + 1),
+    image: process.env.GIT_SAFETY_SANDBOX_IMAGE || CONTAINER_IMAGE,
   };
 }
 
@@ -41,7 +43,7 @@ try {
   const result = await snapshotTopics(options);
   for (const failure of result.failures) console.error(`failure: ${JSON.stringify(failure)}`);
   console.log(
-    `topics: ${result.captured} checkout(s) captured, ${result.bundled} repo(s) bundled, ${result.unreadable.length} git cannot open`,
+    `topics: ${result.captured} checkout(s) captured, ${result.bundled} repo(s) bundled, ${result.unreadable.length} git cannot open, in the git sandbox in ${(result.sandboxMs / 1000).toFixed(1)}s`,
   );
   process.exit(result.failures.length > 0 ? 1 : 0);
 } catch (err) {
