@@ -39,6 +39,7 @@ export type RuntimeClient = {
     interrupt(input: Owner, options: Options): Promise<unknown>;
     active(options: Options): Promise<Record<string, unknown>>;
     inbox: { cancel(input: Owner & { inboxID: string }, options: Options): Promise<void> };
+    message: { get(input: Owner & { messageID: string }, options: Options): Promise<Message> };
     form: {
       list(input: Owner, options: Options): Promise<Form[]>;
       reply(
@@ -223,47 +224,92 @@ export function interactions(
   };
 }
 
-export async function recoverAnswer(client: RuntimeClient, sessionID: string, id: string, signal: AbortSignal) {
+type Outcome =
+  | { state: 'absent' | 'interrupted' | 'unsettled' | 'ambiguous' | 'truncated' }
+  | { state: 'answered'; text: string }
+  | { state: 'superseded'; by: string };
+
+async function outcome(client: RuntimeClient, sessionID: string, id: string, signal: AbortSignal): Promise<Outcome> {
+  signal.throwIfAborted();
   const options = { signal };
-  async function recover() {
+  const rows: Message[] = [];
+  let cursor: string | undefined;
+  for (let page = 0; page < 20; page++) {
+    const result = await client.message.list(
+      { sessionID, limit: 100, ...(cursor ? { cursor } : { order: 'desc' as const }) },
+      options,
+    );
     signal.throwIfAborted();
-    const rows: Message[] = [];
-    let cursor: string | undefined;
-    for (let page = 0; page < 20; page++) {
-      const result = await client.message.list(
-        { sessionID, limit: 100, ...(cursor ? { cursor } : { order: 'desc' as const }) },
-        options,
-      );
-      signal.throwIfAborted();
-      for (const row of result.data) {
-        if (row.id !== id) {
-          rows.push(row);
+    for (const row of result.data) {
+      if (row.id !== id) {
+        rows.push(row);
+        continue;
+      }
+      if (row.type !== 'user') return { state: 'ambiguous' };
+      let answer: Message | undefined;
+      let interrupted = false;
+      for (const message of rows.reverse()) {
+        if (message.type === 'synthetic') return { state: 'ambiguous' };
+        if (message.type === 'user') return { state: 'superseded', by: message.id };
+        if (interrupted) continue;
+        if (message.type === 'assistant') answer = message;
+        if (message.type !== 'idle') continue;
+        if (message.outcome !== 'succeeded') {
+          interrupted = true;
           continue;
         }
-        if (row.type !== 'user') return;
-        let answer: Message | undefined;
-        for (const message of rows.reverse()) {
-          if (message.type === 'user' || message.type === 'synthetic') return;
-          if (message.type === 'assistant') answer = message;
-          if (message.type !== 'idle') continue;
-          if (message.outcome !== 'succeeded' || !answer || answer.error) return;
-          return answer.content
-            ?.filter((p) => p.type === 'text')
-            .map((p) => p.text)
-            .join('');
-        }
-        return;
+        const text = answer?.error
+          ? undefined
+          : answer?.content
+              ?.filter((p) => p.type === 'text')
+              .map((p) => p.text)
+              .join('');
+        return typeof text === 'string' ? { state: 'answered', text } : { state: 'ambiguous' };
       }
-      cursor = result.cursor.next ?? undefined;
-      if (!cursor) return;
+      return { state: interrupted ? 'interrupted' : 'unsettled' };
     }
+    cursor = result.cursor.next ?? undefined;
+    if (!cursor) return { state: 'absent' };
   }
-  const text = await untilAborted(recover(), options.signal);
-  if (text === undefined)
+  return { state: 'truncated' };
+}
+
+export async function recoverAnswer(client: RuntimeClient, sessionID: string, id: string, signal: AbortSignal) {
+  const found = await untilAborted(outcome(client, sessionID, id, signal), signal);
+  if (found.state !== 'answered')
     throw new ProviderRequestRejectedError(
       'OpenCode stream disconnected without a confirmed answer. The prompt was not resent.',
     );
-  return { sessionID, id, text };
+  return { sessionID, id, text: found.text };
+}
+
+export async function earlierSubmission(
+  client: RuntimeClient,
+  sessionID: string,
+  id: string,
+  signal: AbortSignal,
+): Promise<Outcome> {
+  try {
+    await client.session.message.get({ sessionID, messageID: id }, { signal });
+  } catch (error) {
+    signal.throwIfAborted();
+    if ((error as { _tag?: string })?._tag === 'MessageNotFoundError') return { state: 'absent' };
+    throw error;
+  }
+  const scan = async () => {
+    const found = await outcome(client, sessionID, id, signal);
+    if (found.state === 'truncated' || found.state === 'absent')
+      throw new ProviderRequestRejectedError(
+        'OpenCode holds this prompt beyond the history scanned for its outcome. The prompt was not resent.',
+      );
+    return found;
+  };
+  const found = await scan();
+  if (found.state !== 'unsettled') return found;
+  // A stopped server leaves the step closed but writes no outcome. Wait out any execution still running.
+  await client.experimental.session.wait({ sessionID }, { signal });
+  const settled = await scan();
+  return settled.state === 'unsettled' ? { state: 'interrupted' } : settled;
 }
 
 export async function runningShells(client: RuntimeClient, sessionID: string, since: number) {

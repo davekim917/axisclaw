@@ -201,14 +201,20 @@ function provider(options: OpenCode2Options): AgentProvider {
                 sessionID,
                 signal,
                 taskList: taskListEnabled(),
-                async reservePrompt(sessionID, signal) {
+                async reservePrompt(sessionID, signal, attempt) {
+                  // A later retry of the same batch must find this resubmission, so its ID is derived, not random.
+                  const promptId = attempt
+                    ? 'msg_' + createHash('sha256').update(JSON.stringify([next.id, attempt])).digest('hex')
+                    : next.id;
                   try {
                     charges ??= bindings.charges();
-                    if (fresh) charges.enroll(sessionID);
-                    else charges.advance(sessionID);
+                    if (attempt === 0) {
+                      if (fresh) charges.enroll(sessionID);
+                      else charges.advance(sessionID);
+                    }
                     observedID = sessionID;
-                    const reserved = bindings.reservePrompt(sessionID, signal, next.id, next.ownerKey, effort ?? undefined, requested ?? undefined);
-                    if (reserved.promptId !== next.id || !reserved.turnId)
+                    const reserved = bindings.reservePrompt(sessionID, signal, promptId, next.ownerKey, effort ?? undefined, requested ?? undefined);
+                    if (reserved.promptId !== promptId || !reserved.turnId || (attempt && reserved.turnId !== turnId))
                       throw new ProviderRequestRejectedError('OpenCode 2 prompt reservation mismatch');
                     turnId = reserved.turnId;
                   } catch (cause) {
@@ -223,8 +229,8 @@ function provider(options: OpenCode2Options): AgentProvider {
                     });
                   }
                   signal.throwIfAborted();
-                  emit({ type: 'init', continuation: sessionID });
-                  return next.id;
+                  if (!attempt) emit({ type: 'init', continuation: sessionID });
+                  return promptId;
                 },
                 onSubmission: (sent) => {
                   if (!sent) {
@@ -283,12 +289,12 @@ function provider(options: OpenCode2Options): AgentProvider {
             yield {
               type: 'result',
               text: result.text,
-              answeredPrompts: [result.id],
+              answeredPrompts: [next.id],
               turnId,
               usage: { model, effort: effort ?? null, effortRequested: requested ?? null },
               steps: steps || null,
             };
-            submitted.delete(result.id);
+            submitted.delete(next.id);
           }
         } catch (error) {
           if (!signal.aborted || error !== signal.reason) {

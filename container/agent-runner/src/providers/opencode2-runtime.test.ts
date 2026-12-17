@@ -10,7 +10,7 @@ import { applyOutboundPragmas, getInboundDb, getOutboundDb } from '../mailbox/sq
 import { openCode2Reservations } from '../modules/mailbox/opencode2-reservations.js';
 import { initTestSessionDb, initTestSessionDbAt, closeSessionDb } from '../modules/mailbox/testing.js';
 import { getWorkContinuation, queueWorkContinuation } from '../modules/mailbox/session-state.js';
-import { getPendingMessages } from '../db/messages-in.js';
+import { getPendingMessages, markProcessing } from '../db/messages-in.js';
 import { getContinuation, setContinuation } from '../db/session-state.js';
 import { clearStaleProcessingAcks } from '../db/container-state.js';
 import { processQuery, runPollLoop } from '../poll-loop.js';
@@ -56,6 +56,11 @@ function fixture(...batches: ReturnType<typeof event>[][]) {
     update: mock(async () => {}),
     interrupt: mock(async () => {}),
     inbox: { cancel: mock(async () => {}) },
+    message: {
+      get: mock(async (_: unknown): Promise<any> => {
+        throw Object.assign(new Error('Message not found'), { _tag: 'MessageNotFoundError' });
+      }),
+    },
     form: {
       list: mock(async () => [] as any[]),
       reply: mock(async (_: unknown) => {}),
@@ -471,6 +476,76 @@ describe('OpenCode 2 mailbox follow-ups', () => {
       closeSessionDb();
       _resetConfig();
       fs.rmSync(dir, { recursive: true, force: true });
+    }
+  }, 8000);
+
+  it('re-claims a crashed batch under its prompt ID and settles it under the original turn', async () => {
+    initTestSessionDb();
+    _setConfigForTest({ provider: 'opencode2' });
+    const stop = new AbortController();
+    try {
+      // The previous container claimed the batch, reserved its prompt and submitted it before stopping mid-step.
+      pending('crashed');
+      markProcessing(['crashed']);
+      const held =
+        'msg_' +
+        createHash('sha256')
+          .update(JSON.stringify(['crashed']))
+          .digest('hex');
+      const { turnId } = openCode2Reservations()(sessionID, new AbortController().signal, held);
+      setContinuation('opencode2', sessionID);
+      const retried = event(delivery.type);
+      const f = fixture([connected, retried, ended('<internal>ok</internal>'), done]);
+      f.session.message.get.mockResolvedValueOnce({ id: held, type: 'user' });
+      f.client.message.list.mockImplementation(async (request: { type?: string }) =>
+        request.type === 'assistant'
+          ? { data: [{ id: 'msg_old', type: 'assistant' }], cursor: {} }
+          : {
+              data: [
+                { id: 'msg_step', type: 'assistant', error: { message: 'Step interrupted' } },
+                { id: held, type: 'user' },
+              ],
+              cursor: {},
+            },
+      );
+      f.session.prompt.mockImplementationOnce(async ({ id, sessionID }) => {
+        Object.assign(retried.data, { inboxID: id });
+        return { id, sessionID };
+      });
+      const provider = registered(f);
+      const query = provider.query.bind(provider);
+      const prompts: string[] = [];
+      provider.query = (request) => {
+        const q = query(request);
+        prompts.push(q.initialPromptId!);
+        q.end();
+        return q;
+      };
+      provider.onExchangeComplete = ({ status }) => {
+        if (status === 'completed') stop.abort();
+      };
+      await runPollLoop({
+        provider,
+        providerName: 'opencode2',
+        cwd: location.directory,
+        worktreeBaseline: null,
+        signal: AbortSignal.any([stop.signal, AbortSignal.timeout(2500)]),
+      });
+      expect(prompts).toEqual([held]);
+      const sent = f.session.prompt.mock.calls.map(([input]) => input.id);
+      expect(sent).toHaveLength(1);
+      expect(sent[0]).not.toBe(held);
+      expect(
+        getOutboundDb().prepare('SELECT turn_id FROM opencode2_prompt_reservations WHERE prompt_id=?').get(sent[0]),
+      ).toEqual({ turn_id: turnId });
+      expect(getOutboundDb().prepare("SELECT status FROM processing_ack WHERE message_id='crashed'").get()).toEqual({
+        status: 'completed',
+      });
+      expect(getPendingMessages()).toEqual([]);
+    } finally {
+      stop.abort();
+      closeSessionDb();
+      _resetConfig();
     }
   }, 8000);
 
@@ -1422,4 +1497,69 @@ describe('OpenCode 2 runtime', () => {
     expect(f.session.prompt).toHaveBeenCalledTimes(1);
     expect(f.released()).toBe(true);
   });
+});
+
+const held = [
+  'answered',
+  'interrupted',
+  'resent',
+  'resent after marker',
+  'foreign',
+  'foreign after marker',
+  'truncated',
+  'succeeded without answer',
+] as const;
+it.each(held)('settles a prompt ID the resumed session already holds (%s)', async (state) => {
+  const f = fixture([connected, event('session.inbox.delivered', { inboxID: 'msg_retry' }), ended('resent'), done]);
+  const user = (id: string) => ({ id, type: 'user' });
+  f.session.message.get.mockResolvedValueOnce(user('msg_new'));
+  if (state.startsWith('resent')) f.session.message.get.mockResolvedValueOnce(user('msg_retry'));
+  const answered = [
+    { id: 'msg_idle', type: 'idle', outcome: 'succeeded' },
+    { id: 'msg_answer', type: 'assistant', content: [{ type: 'text', text: 'kept' }] },
+  ];
+  const stopped = { id: 'msg_step', type: 'assistant', error: { message: 'Step interrupted' } };
+  const marker = { id: 'msg_marker', type: 'idle', outcome: 'interrupted' };
+  const history = {
+    answered: [...answered, user('msg_new')],
+    interrupted: [stopped, user('msg_new')],
+    resent: [...answered, user('msg_retry'), stopped, user('msg_new')],
+    'resent after marker': [...answered, user('msg_retry'), marker, stopped, user('msg_new')],
+    foreign: [...answered, user('msg_later'), stopped, user('msg_new')],
+    'foreign after marker': [...answered, user('msg_later'), marker, stopped, user('msg_new')],
+    truncated: answered,
+    'succeeded without answer': [{ id: 'msg_idle', type: 'idle', outcome: 'succeeded' }, stopped, user('msg_new')],
+  }[state];
+  f.client.message.list.mockImplementation(async (input: { type?: string }) =>
+    input.type === 'assistant'
+      ? { data: [{ id: 'msg_old', type: 'assistant' }], cursor: {} }
+      : { data: history as any[], cursor: state === 'truncated' ? { next: 'older' } : {} },
+  );
+  const attempts: number[] = [];
+  const reservePrompt = async (_: string, _signal: AbortSignal, attempt: number) => {
+    attempts.push(attempt);
+    return attempt ? 'msg_retry' : 'msg_new';
+  };
+  const submitted = mock((_: boolean) => {});
+  const result = f.runtime.submit({ ...f.turn, sessionID, reservePrompt, onSubmission: submitted });
+  if (state === 'foreign' || state === 'foreign after marker' || state === 'truncated' || state === 'succeeded without answer') {
+    const refused = await result.then(
+      () => undefined,
+      (error: unknown) => error,
+    );
+    expect(f.session.prompt).not.toHaveBeenCalled();
+    expect(refused).toBeInstanceOf(ProviderRequestRejectedError);
+    expect((refused as Error).message).toContain(
+      state === 'truncated' ? 'beyond the history scanned' : 'without a settled answer',
+    );
+    return;
+  }
+  expect(await result).toEqual({
+    sessionID,
+    id: state === 'answered' ? 'msg_new' : 'msg_retry',
+    text: state === 'interrupted' ? 'resent' : 'kept',
+  });
+  expect(attempts).toEqual(state === 'answered' ? [0] : [0, 1]);
+  expect(f.session.prompt.mock.calls.map(([input]) => input.id)).toEqual(state === 'interrupted' ? ['msg_retry'] : []);
+  expect(submitted).toHaveBeenCalledWith(true);
 });

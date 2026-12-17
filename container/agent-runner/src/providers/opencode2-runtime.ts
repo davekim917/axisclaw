@@ -2,6 +2,7 @@ import { untilAborted, type openCode2Lease } from './opencode2-lease.js';
 
 import {
   cancelWork,
+  earlierSubmission,
   InvalidOpenCode2Session,
   interactions,
   matches,
@@ -16,6 +17,7 @@ import { ProviderRequestRejectedError } from './types.js';
 type Model = { providerID: string; id: string; variant?: string };
 type Options = { signal: AbortSignal };
 type Lease = Awaited<ReturnType<typeof openCode2Lease>> & { client: RuntimeClient };
+const MAX_RESUBMISSIONS = 8;
 
 type Turn = {
   sessionID?: string;
@@ -25,7 +27,7 @@ type Turn = {
   files?: { uri: string; name?: string }[];
   taskList?: boolean;
   signal?: AbortSignal;
-  reservePrompt(sessionID: string, signal: AbortSignal): Promise<string>;
+  reservePrompt(sessionID: string, signal: AbortSignal, attempt: number): Promise<string>;
   onSubmission?(submitted: boolean): void;
   onInterim?(text: string): void;
   onEvent?(event: StreamEvent, signal: AbortSignal): void | Promise<void>;
@@ -91,8 +93,28 @@ async function run(lease: Lease, turn: Turn, idleMs: number, admissionMs: number
     signal.throwIfAborted();
     const sessionID = await selectSession(lease, turn, options);
     signal.throwIfAborted();
-    const id = await turn.reservePrompt(sessionID, signal);
+    let id = await turn.reservePrompt(sessionID, signal, 0);
     signal.throwIfAborted();
+    // OpenCode never admits a prompt ID it already holds, so a runner that stopped mid-turn cannot resend it.
+    for (let attempt = 1; turn.sessionID !== undefined; attempt++) {
+      const earlier = await earlierSubmission(client, sessionID, id, signal);
+      signal.throwIfAborted();
+      if (earlier.state === 'absent') break;
+      if (earlier.state === 'answered') {
+        turn.onSubmission?.(true);
+        return { sessionID, id, text: earlier.text };
+      }
+      const unsettled = () =>
+        new ProviderRequestRejectedError(
+          'OpenCode already holds this prompt without a settled answer. The prompt was not resent.',
+        );
+      if ((earlier.state !== 'interrupted' && earlier.state !== 'superseded') || attempt > MAX_RESUBMISSIONS)
+        throw unsettled();
+      const next = await turn.reservePrompt(sessionID, signal, attempt);
+      signal.throwIfAborted();
+      if (earlier.state === 'superseded' && earlier.by !== next) throw unsettled();
+      id = next;
+    }
     if (!id.startsWith('msg_') || id.length === 4) throw new Error('Missing OpenCode prompt identity');
     const stream = client.event.subscribe({ signal, onActivity: activity })[Symbol.asyncIterator]();
     const connected = await stream.next();

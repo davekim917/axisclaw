@@ -525,3 +525,29 @@ it.skipIf(!process.env.OC2_PROBE_CLI && !process.env.OC2_PROBE_IMAGE)(
   },
   175000,
 );
+
+it.skipIf(!process.env.OC2_PROBE_CLI && !process.env.OC2_PROBE_IMAGE)(
+  'retries a batch stopped mid-step under its original turn on the pinned 2.5.1 binary',
+  async () => {
+    const state = runManagedProbe({ OC2_PROBE_CASE: 'retry' });
+    const report = JSON.parse(fs.readFileSync(path.join(state, 'retry.json'), 'utf8')) as {
+      owner: string;
+      turns: string[];
+      prompts: string[];
+    };
+    expect(report.prompts).toHaveLength(2);
+    const out = new Database(path.join(state, 'retry-outbound.db'), { readonly: true });
+    try {
+      const rows = listTurnUsageSince(out, 0);
+      expect(await rollupSessionUsage(rows, group.id, group.id + '/thread')).toBe(rows.length);
+      expect(
+        await getDb().all(
+          'SELECT turn_id, sum(turn_credit) AS credit FROM turn_usage GROUP BY turn_id HAVING credit > 0 ORDER BY turn_id',
+        ),
+      ).toEqual([...report.turns].sort().map((turn_id) => ({ turn_id, credit: 1 })));
+    } finally {
+      out.close();
+    }
+  },
+  175000,
+);
