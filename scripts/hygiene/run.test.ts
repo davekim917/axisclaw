@@ -20,6 +20,7 @@ import {
   knipFindings,
   modelNameFindings,
   sourceFiles,
+  shellPipeFindings,
   testImportFindings,
 } from './run.js';
 
@@ -666,5 +667,49 @@ describe('comment growth', () => {
     const root = repo({ 'src/a.ts': code }, {});
     git(root, 'update-ref', '-d', 'refs/remotes/origin/main');
     expect(() => growthBase(root)).toThrow(/^hygiene: cannot find the merge base of HEAD and origin\/main/);
+  });
+});
+
+describe('shellPipeFindings', () => {
+  const NONE = { upstream: new Set<string>(), vendored: new Set<string>() };
+  const MESSAGE = 'under pipefail, pipe a variable into grep -q with a here-string: <<<"$var" grep -q …';
+  const scan = (files: Record<string, string>) => summary(shellPipeFindings(project('shell-pipes', files), NONE));
+  const pipefail = (line: string) => `#!/usr/bin/env bash\nset -uo pipefail\n${line}\n`;
+
+  it.each([
+    ['echo of a variable', 'echo "$OUT" | grep -q token || fail'],
+    ['echo of a braced variable, with more flags', 'if echo "${OUT}" | grep -qF token; then'],
+    ['a defaulted variable', 'echo "${OUT:-}" | grep -q token'],
+    ['the positional parameters', "printf '%s' \"$*\" | grep -qF '.head.sha'"],
+    ['a numbered parameter', 'echo "$1" | grep -q token'],
+    ['printf in double quotes, with --quiet', 'printf "%s\\n" "$OUT" | grep --quiet ok'],
+    ['the quiet flag on its own', 'echo "$OUT" | grep -E -q \'^ok$\''],
+    ['egrep', 'echo "$OUT" | egrep -q token'],
+  ])('reports %s piped into an early-exit grep', (_name, line) => {
+    expect(scan({ 'container/a.test.sh': pipefail(line) })).toEqual([
+      `piped-quiet-grep container/a.test.sh:3 ${MESSAGE}`,
+    ]);
+  });
+
+  it.each([
+    ['a here-string', '<<<"$OUT" grep -q token || fail'],
+    ['a grep that reads all its input', 'echo "$OUT" | grep -c token'],
+    ['a file argument', 'grep -q token "$FILE"'],
+    [
+      'an array expansion, which a here-string would join onto one line',
+      `printf '%s\\n' "\${LIVE[@]}" | grep -qxF "$suffix"`,
+    ],
+  ])('passes %s', (_name, line) => {
+    expect(scan({ 'container/a.test.sh': pipefail(line) })).toEqual([]);
+  });
+
+  it('reads every shell file that sets pipefail, at the top level too, and no other', () => {
+    expect(
+      scan({
+        'migrate.sh': pipefail('echo "$OUT" | grep -q x'),
+        'scripts/tool.sh': pipefail('echo "$OUT" | grep -q x'),
+        'scripts/plain.sh': '#!/usr/bin/env bash\necho "$OUT" | grep -q x\n',
+      }),
+    ).toEqual([`piped-quiet-grep migrate.sh:3 ${MESSAGE}`, `piped-quiet-grep scripts/tool.sh:3 ${MESSAGE}`]);
   });
 });

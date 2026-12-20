@@ -9,7 +9,11 @@ import fs from 'fs';
 import path from 'path';
 
 import { loadExcludedPlugins } from './excluded-plugins.js';
-import { isExcludedPluginPath, type ExcludedPlugins } from './plugin-exclusions.js';
+import {
+  type CodexPluginRegistrationPlan,
+  planCodexPluginRegistration as planPluginRegistration,
+} from './codex-plugin-plan.js';
+import type { ExcludedPlugins } from './plugin-exclusions.js';
 import {
   readCodexConfigToml,
   writeCodexConfigToml,
@@ -36,7 +40,6 @@ import {
   type AgentRuntime,
   type DiscoveredSkill,
   discoverPortableSkills,
-  readPluginDenySiblings,
   syncSkillSymlinks as syncDiscoveredSkillSymlinks,
 } from './plugin-skill-discovery.js';
 import { CODEX_MODEL_AUTO_COMPACT_TOKEN_LIMIT, CODEX_MODEL_CONTEXT_WINDOW } from './providers/codex-context-window.js';
@@ -55,6 +58,7 @@ import {
 import type { McpServerConfig } from './providers/types.js';
 
 export { readCodexConfigToml };
+export type { CodexPluginRegistrationPlan };
 
 const HOST_CODEX_DIR = '/home/node/.codex';
 const CONTAINER_CLAUDE_SKILLS_DIR = '/home/node/.claude/skills';
@@ -497,7 +501,6 @@ export function codexRuntimeEnv(home: string): Record<string, string> {
   return { CODEX_HOME: PENDING_CODEX_HOME, NANOCLAW_CODEX_REGISTER: DEFERRED_REGISTRATION_CLI, ...codexVerdictEnv() };
 }
 
-
 /**
  * Writes this registration's verdict for the home and each fallback, and returns the refusal, or null. Any failure
  * refuses: a plugin that did not register, hook trust that did not sync, or a fallback that missed the plugin tables or
@@ -718,99 +721,6 @@ export function setupCodexPrimaryRuntime(
   return { ...registration, projectedFallbacks };
 }
 
-function isDirectorySafe(p: string): boolean {
-  try {
-    return fs.statSync(p).isDirectory();
-  } catch {
-    return false;
-  }
-}
-
-/**
- * From the manifest's `name`, never the folder name: `codex plugin add` hard-errors when they differ. `null` when
- * there is no manifest; `{ error }` when one is there but cannot be read, parsed or named.
- */
-function readCodexPluginEntryName(pluginDir: string): { entryName: string } | { error: string } | null {
-  const manifest = path.join(pluginDir, '.codex-plugin', 'plugin.json');
-  let raw: string;
-  try {
-    raw = fs.readFileSync(manifest, 'utf-8');
-    // eslint-disable-next-line no-catch-all/no-catch-all -- refuses: anything but a missing file is an unreadable manifest, which fails registration closed
-  } catch (err) {
-    if ((err as NodeJS.ErrnoException).code === 'ENOENT' && !fs.lstatSync(manifest, { throwIfNoEntry: false })) return null;
-    return { error: errorText(err) };
-  }
-  try {
-    const parsed = JSON.parse(raw) as { name?: unknown };
-    if (typeof parsed.name === 'string' && parsed.name.trim()) return { entryName: parsed.name };
-    return { error: `${manifest} names no plugin` };
-    // eslint-disable-next-line no-catch-all/no-catch-all -- refuses: a manifest that does not parse fails registration closed
-  } catch (err) {
-    return { error: `${manifest} is not valid JSON: ${errorText(err)}` };
-  }
-}
-
-function readCodexMarketplaceName(pluginDir: string): string | null {
-  // Codex also accepts `.claude-plugin/marketplace.json`, which Claude-first marketplace monorepos ship.
-  for (const rel of [
-    path.join('.agents', 'plugins', 'marketplace.json'),
-    path.join('.claude-plugin', 'marketplace.json'),
-  ]) {
-    try {
-      const parsed = JSON.parse(fs.readFileSync(path.join(pluginDir, rel), 'utf-8')) as { name?: unknown };
-      if (typeof parsed.name === 'string' && parsed.name.trim()) return parsed.name;
-    } catch {
-      /* try the next location */
-    }
-  }
-  return null;
-}
-
-/** Only sub-dirs that exist AND carry a `.codex-plugin` manifest, so a sparse checkout registers only what it has. */
-function findCodexSubPlugins(
-  pluginDir: string,
-  repoName: string,
-  excluded: ExcludedPlugins,
-): Array<{ dir: string; entryName: string } | { dir: string; label: string; error: string }> {
-  const found: Array<{ dir: string; entryName: string } | { dir: string; label: string; error: string }> = [];
-  const seen = new Set<string>();
-  for (const container of [path.join(pluginDir, 'plugins'), pluginDir]) {
-    if (!isDirectorySafe(container)) continue;
-    // Exclusions are matched against the walk's own relative path, never a resolved one.
-    const containerRel = container === pluginDir ? repoName : `${repoName}/plugins`;
-    let subs: string[] = [];
-    try {
-      subs = fs.readdirSync(container).sort();
-    } catch {
-      continue;
-    }
-    for (const sub of subs) {
-      if (sub.startsWith('.')) continue;
-      const dir = path.join(container, sub);
-      if (isExcludedPluginPath(`${containerRel}/${sub}`, excluded)) continue;
-      if (seen.has(dir) || !isDirectorySafe(dir)) continue;
-      const manifest = readCodexPluginEntryName(dir);
-      if (!manifest) continue;
-      seen.add(dir);
-      found.push('entryName' in manifest ? { dir, entryName: manifest.entryName } : { dir, label: sub, ...manifest });
-    }
-  }
-  return found;
-}
-
-export interface CodexPluginRegistrationPlan {
-  name: string;
-  /** `invalid`: a Codex manifest is there but cannot be read, parsed or named; `reason` says why. */
-  action: 'register' | 'skip' | 'invalid';
-  reason?: string;
-  entryName?: string;
-  marketplaceName?: string;
-  /** `codex plugin marketplace add` target: a monorepo sub-plugin's marketplace is the repo root. */
-  repoName?: string;
-  /** Dir holding `.codex-plugin/plugin.json`: for a monorepo sub-plugin, the sub-directory. */
-  pluginDir?: string;
-}
-
 /**
  * Top-level exclusions are already omitted from the mount by the host. Sub-plugin exclusions are honoured only
  * here, and since `pluginHookTrustEntries` keys off this plan, an excluded sub-plugin never gains a trust entry.
@@ -819,79 +729,7 @@ export function planCodexPluginRegistration(
   pluginsRoot: string,
   excluded: ExcludedPlugins = loadExcludedPlugins(),
 ): CodexPluginRegistrationPlan[] {
-  let entries: string[] = [];
-  try {
-    entries = fs.readdirSync(pluginsRoot).sort();
-  } catch {
-    return [];
-  }
-
-  const plans: CodexPluginRegistrationPlan[] = [];
-  for (const name of entries) {
-    const dir = path.join(pluginsRoot, name);
-    if (isExcludedPluginPath(name, excluded)) {
-      plans.push({ name, action: 'skip', reason: 'excluded-by-config' });
-      continue;
-    }
-    if (!isDirectorySafe(dir)) {
-      plans.push({ name, action: 'skip', reason: 'not-a-directory' });
-      continue;
-    }
-    if (readPluginDenySiblings(dir).has('codex')) {
-      plans.push({ name, action: 'skip', reason: 'denied-for-codex' });
-      continue;
-    }
-    const manifest = readCodexPluginEntryName(dir);
-    const invalid = manifest !== null && 'error' in manifest;
-    if (invalid) plans.push({ name, action: 'invalid', reason: manifest.error, pluginDir: dir });
-    const marketplaceName = readCodexMarketplaceName(dir);
-    if (!marketplaceName) {
-      const invalidSubs = findCodexSubPlugins(dir, name, excluded).flatMap((sub) => ('error' in sub ? [sub] : []));
-      for (const sub of invalidSubs) {
-        plans.push({ name: `${name}/${sub.label}`, action: 'invalid', reason: sub.error, repoName: name, pluginDir: sub.dir });
-      }
-      if (!invalid && invalidSubs.length === 0) plans.push({ name, action: 'skip', reason: 'no-marketplace-manifest' });
-      continue;
-    }
-    if (manifest && 'entryName' in manifest) {
-      plans.push({
-        name,
-        action: 'register',
-        entryName: manifest.entryName,
-        marketplaceName,
-        repoName: name,
-        pluginDir: dir,
-      });
-      continue;
-    }
-    // Monorepo: each checked-out sub-plugin registers against the repo's marketplace (re-adding it is idempotent).
-    const subs = findCodexSubPlugins(dir, name, excluded);
-    if (subs.length === 0) {
-      if (!manifest) plans.push({ name, action: 'skip', reason: 'no-codex-plugin-manifest' });
-      continue;
-    }
-    for (const sub of subs) {
-      if ('error' in sub) {
-        plans.push({
-          name: `${name}/${sub.label}`,
-          action: 'invalid',
-          reason: sub.error,
-          repoName: name,
-          pluginDir: sub.dir,
-        });
-        continue;
-      }
-      plans.push({
-        name: `${name}/${sub.entryName}`,
-        action: 'register',
-        entryName: sub.entryName,
-        marketplaceName,
-        repoName: name,
-        pluginDir: sub.dir,
-      });
-    }
-  }
-  return plans;
+  return planPluginRegistration(pluginsRoot, excluded);
 }
 
 function describeSpawnFailure(result: SpawnSyncReturns<string>): string {
@@ -1151,13 +989,28 @@ export function registerContainerCodexPlugins(
   return result;
 }
 
-/** Codex scans this dir (verified via `codex debug prompt-input`); needed for codex-primary and codex-as-peer. */
-export function syncAgentSkillsMirror(runtime?: AgentRuntime): void {
+export interface AgentSkillsMirrorRoots {
+  plugins: string;
+  bundled: string;
+  target: string;
+}
+
+export const CONTAINER_SKILL_MIRROR_ROOTS: AgentSkillsMirrorRoots = {
+  plugins: CONTAINER_PLUGINS_DIR,
+  bundled: CONTAINER_CLAUDE_SKILLS_DIR,
+  target: CONTAINER_AGENTS_SKILLS_DIR,
+};
+
+/**
+ * Codex scans this dir (verified via `codex debug prompt-input`); needed for codex-primary and codex-as-peer. OpenCode
+ * 1.x and 2.x read it as their `~/.agents/skills` compatibility root.
+ */
+export function syncAgentSkillsMirror(provider?: string, roots = CONTAINER_SKILL_MIRROR_ROOTS): void {
   // Defers to any pre-existing non-symlink content (host-side mounts or operator-managed installs).
   const containerSkillEntries: DiscoveredSkill[] = [];
   try {
-    for (const entry of fs.readdirSync(CONTAINER_CLAUDE_SKILLS_DIR)) {
-      const sd = path.join(CONTAINER_CLAUDE_SKILLS_DIR, entry);
+    for (const entry of fs.readdirSync(roots.bundled)) {
+      const sd = path.join(roots.bundled, entry);
       try {
         if (fs.statSync(sd).isDirectory() && fs.existsSync(path.join(sd, 'SKILL.md'))) {
           // Bundled skills have no plugin repository, so the bundled-skills dir is their containment root.
@@ -1165,7 +1018,7 @@ export function syncAgentSkillsMirror(runtime?: AgentRuntime): void {
             name: entry,
             skillDir: sd,
             plugin: 'container-bundled',
-            pluginRoot: CONTAINER_CLAUDE_SKILLS_DIR,
+            pluginRoot: roots.bundled,
           });
         }
       } catch {
@@ -1179,25 +1032,22 @@ export function syncAgentSkillsMirror(runtime?: AgentRuntime): void {
   // A native plugin loader lists skills namespaced and with their MCP servers; mirroring them too would double-list
   // them unprefixed and MCP-less.
   const discoveryRefused: string[] = [];
-  const pluginSkills =
-    runtime !== undefined && providerContract(runtime).skills.nativePluginLoading
-      ? []
-      : discoverPortableSkills(CONTAINER_PLUGINS_DIR, {
-          runtime,
-          delivery:
-            runtime === undefined
-              ? { nativePluginLoading: false, mirrorIsSoleDelivery: false, ignoresModelInvocationFlag: false }
-              : providerContract(runtime).skills,
-          excludePlugins: loadExcludedPlugins(),
-          onRefused: (name) => discoveryRefused.push(name),
-        });
+  const skills = provider === undefined ? undefined : providerContract(provider).skills;
+  const pluginSkills = skills?.nativePluginLoading
+    ? []
+    : discoverPortableSkills(roots.plugins, {
+        runtime: skills?.runtime,
+        delivery: skills ?? { nativePluginLoading: false, mirrorIsSoleDelivery: false },
+        excludePlugins: loadExcludedPlugins(),
+        onRefused: (name) => discoveryRefused.push(name),
+      });
 
   // First occurrence wins by name, so plugin skills take precedence over bundled ones.
   const merged = new Map<string, DiscoveredSkill>();
   for (const s of pluginSkills) merged.set(s.name, s);
   for (const s of containerSkillEntries) if (!merged.has(s.name)) merged.set(s.name, s);
 
-  const result = syncDiscoveredSkillSymlinks(CONTAINER_AGENTS_SKILLS_DIR, [...merged.values()]);
+  const result = syncDiscoveredSkillSymlinks(roots.target, [...merged.values()]);
   log(
     `~/.agents/skills/: ${merged.size} desired ` +
       `(${containerSkillEntries.length} container + ${pluginSkills.length} plugin) — ` +

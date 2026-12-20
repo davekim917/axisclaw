@@ -165,6 +165,7 @@ describe('central migration registry', () => {
       'usage-credit',
       'opencode2-supplemental-usage',
       'date-undated-approval-cards',
+      'claim-self-heal-ladder',
     ]);
     const liveSchema = schemaObjects(live);
     // Canary: two empty snapshots compare equal, so assert the query actually

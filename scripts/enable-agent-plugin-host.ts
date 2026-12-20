@@ -387,7 +387,7 @@ function planAgy(plugin: HostPlugin): Plan {
   hostRoot(plugin.pluginsRoot, skillsDir);
   const skills = discoverPortableSkills(plugin.pluginsRoot, {
     runtime: 'agy',
-    delivery: { nativePluginLoading: false, mirrorIsSoleDelivery: true, ignoresModelInvocationFlag: false },
+    delivery: { nativePluginLoading: false, mirrorIsSoleDelivery: true },
     denyPlugins: DEFAULT_DENY_PLUGINS,
   }).filter((skill) => skill.plugin === plugin.name);
   if (skills.length === 0) plan.skipped.push('no skills to link');

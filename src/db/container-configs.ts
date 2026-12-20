@@ -1,4 +1,5 @@
 import { DEFAULT_AGENT_PROVIDER } from '../config.js';
+import { retiredProviderRefusal } from '../providers/provider-selection.js';
 import type { ContainerConfigRow } from '../types.js';
 import { getDb } from './connection.js';
 
@@ -57,6 +58,17 @@ export async function createContainerConfig(config: ContainerConfigRow): Promise
   );
 }
 
+export function assertDefaultProviderSelectable(): void {
+  const refusal = retiredProviderRefusal(DEFAULT_AGENT_PROVIDER);
+  if (refusal) throw new Error(`DEFAULT_AGENT_PROVIDER cannot stamp a new group: ${refusal}`);
+}
+
+export function normalizeStampedProvider(provider?: string | null): string | null {
+  if (provider == null) assertDefaultProviderSelectable();
+  const normalized = (provider ?? DEFAULT_AGENT_PROVIDER).toLowerCase();
+  return normalized && normalized !== 'claude' ? normalized : null;
+}
+
 /**
  * Create a config row if one doesn't exist, stamping the provider. Idempotent —
  * no-ops if the row already exists, so an existing group's provider is never
@@ -67,12 +79,8 @@ export async function createContainerConfig(config: ContainerConfigRow): Promise
  * `claude` and an absent value that resolves to claude are stored as NULL — the
  * column means "follows the built-in default", matching pre-feature rows.
  */
-export function normalizeStampedProvider(provider?: string | null): string | null {
-  const normalized = (provider ?? DEFAULT_AGENT_PROVIDER).toLowerCase();
-  return normalized && normalized !== 'claude' ? normalized : null;
-}
-
 export async function ensureContainerConfig(agentGroupId: string, provider?: string | null): Promise<void> {
+  if (provider == null && (await getContainerConfig(agentGroupId))) return;
   // Single chokepoint for the instance default: a fresh row with no explicit
   // provider is stamped with DEFAULT_AGENT_PROVIDER, so every new-group creation
   // path inherits it without each having to remember. INSERT OR IGNORE keeps an

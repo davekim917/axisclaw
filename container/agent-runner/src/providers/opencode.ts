@@ -46,14 +46,20 @@ import {
   openCodeRequestRules,
   registeredModelLimit,
 } from './opencode-custom-providers.js';
-import { bypassesProxy, routeHostsThroughGateway } from './opencode-subprocess-proxy.js';
+import { OPENCODE_GATEWAY_API_KEY, bypassesProxy, routeHostsThroughGateway } from './opencode-subprocess-proxy.js';
 import { resolveOpenCodeModelAlias } from './model-vocabulary.js';
 import { attachTurnEffort } from './turn-effort.js';
 import { MCP_HEADER_ONLY_SECRET_VARS } from './secret-env.js';
 import { shouldPostInfraWarning } from '../modules/mailbox/index.js';
+import {
+  cleanupOpenCodeSystemInstructionsDir,
+  writeOpenCodeSystemInstructionsFile,
+} from './opencode-system-instructions-file.js';
 import { APPROVED_RUN_HINT_OPENCODE_PLUGIN_PATH } from '../approved-run-hint.js';
 import { GEMINI_REQUEST_SCHEMA_OPENCODE_PLUGIN_PATH } from '../gemini-request-schema.js';
 import { MANAGED_GIT_OPENCODE_PLUGIN_PATH } from '../managed-git-guard.js';
+import { CONTAINER_SKILL_MIRROR_ROOTS } from '../codex-companion-setup.js';
+import { readSkillMeta } from '../plugin-skill-discovery.js';
 import { withCodexShimPath } from '../codex-shim-path.js';
 import { loadExcludedPlugins } from '../excluded-plugins.js';
 import { isExcludedPluginPath, type ExcludedPlugins } from '../plugin-exclusions.js';
@@ -170,6 +176,50 @@ export const OPENCODE_PERMISSIONS: Record<string, string> = {
   skill: 'allow',
 };
 
+/** Where an OpenCode 1.x server in this container finds plugin and bundled skills. */
+export function openCodeSkillRoots(env: NodeJS.ProcessEnv = process.env, mirror = CONTAINER_SKILL_MIRROR_ROOTS): string[] {
+  return [
+    mirror.target,
+    mirror.bundled,
+    ...(env.OPENCODE_CONFIG_DIR ? [path.join(env.OPENCODE_CONFIG_DIR, 'skill')] : []),
+  ];
+}
+
+/**
+ * OpenCode 1.x ignores `disable-model-invocation`, so each invoke-only skill under the given roots is denied to the model
+ * by name: 1.x drops a denied skill from the list it advertises and its skill tool refuses one. A person's
+ * `/<plugin>:<skill>` still runs it, as an invoked-skill block the runner writes into the prompt.
+ */
+export function openCodeSkillPermission(roots: readonly string[]): string | Record<string, string> {
+  const denied = new Set<string>();
+  const visited = new Set<string>();
+  // 1.x matches `**/SKILL.md` under each root through links, so a skill nested anywhere below counts.
+  const walk = (dir: string): void => {
+    let real: string;
+    let entries: fs.Dirent[];
+    try {
+      real = fs.realpathSync(dir);
+      if (visited.has(real)) return;
+      visited.add(real);
+      entries = fs.readdirSync(dir, { withFileTypes: true });
+    } catch (error) {
+      if (['ENOENT', 'ENOTDIR', 'EACCES', 'ELOOP'].includes((error as NodeJS.ErrnoException).code ?? '')) return;
+      throw error;
+    }
+    if (fs.statSync(path.join(dir, 'SKILL.md'), { throwIfNoEntry: false })?.isFile()) {
+      const meta = readSkillMeta(dir);
+      if (meta?.['disable-model-invocation'] === true && typeof meta.name === 'string') denied.add(meta.name);
+    }
+    for (const entry of entries) {
+      if (entry.name === 'node_modules' || !(entry.isDirectory() || entry.isSymbolicLink())) continue;
+      walk(path.join(dir, entry.name));
+    }
+  };
+  for (const root of roots) walk(root);
+  if (denied.size === 0) return 'allow';
+  return { '*': 'allow', ...Object.fromEntries([...denied].sort().map((name) => [name, 'deny'])) };
+}
+
 export type OpenCodeAssistantUsage = {
   modelID?: string;
   providerID?: string;
@@ -218,9 +268,6 @@ function splitModelSlug(slug: string): { providerID: string; modelID: string } |
 function configuredOpenCodeModel(env: NodeJS.ProcessEnv = process.env): string | undefined {
   return resolveOpenCodeModelAlias(env.OPENCODE_MODEL, env);
 }
-
-/** What OpenCode sends as the provider key; the OneCLI gateway overwrites it with the vault secret for that host. */
-const OPENCODE_GATEWAY_API_KEY = 'placeholder';
 
 const SUBPROCESS_PROXY_ENV = 'NANOCLAW_OPENCODE_SUBPROCESS_PROXY_ENV';
 
@@ -309,32 +356,6 @@ export function buildOpencodeServerEnv(baseEnv: NodeJS.ProcessEnv, config: Recor
   const shimmedPath = withCodexShimPath(env.PATH);
   if (shimmedPath !== undefined) env.PATH = shimmedPath;
   return env;
-}
-
-/**
- * Passes system instructions through a 0o400 file in a 0o700 temp directory instead of an env var value, avoiding
- * Linux's 128 KiB per-string `MAX_ARG_STRLEN` (`E2BIG`) exec limit on oversized channel profiles.
- */
-export function writeOpenCodeSystemInstructionsFile(instructions: string): { dir: string; filePath: string } {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'opencode-sys-inst-'));
-  try {
-    fs.chmodSync(dir, 0o700);
-    const filePath = path.join(dir, 'instructions.txt');
-    fs.writeFileSync(filePath, instructions, { encoding: 'utf8', mode: 0o400 });
-    return { dir, filePath };
-  } catch (err) {
-    cleanupOpenCodeSystemInstructionsDir(dir);
-    throw err;
-  }
-}
-
-function cleanupOpenCodeSystemInstructionsDir(dir: string | undefined): void {
-  if (!dir) return;
-  try {
-    fs.rmSync(dir, { recursive: true, force: true });
-  } catch {
-    /* ignore */
-  }
 }
 
 const GUARD_PLUGIN = '/workspace/plugins/bootstrap/plugins/workflow/hooks/guards/opencode-guard.ts';
@@ -599,7 +620,11 @@ export function buildOpenCodeConfig(
     enabled_providers: [provider],
     // With the live task list on, `update_task_list` is the one checklist:
     // OpenCode's own todowrite would be a second, invisible one.
-    permission: taskListEnabled() ? { ...OPENCODE_PERMISSIONS, todowrite: 'deny' } : OPENCODE_PERMISSIONS,
+    permission: {
+      ...OPENCODE_PERMISSIONS,
+      ...(taskListEnabled() ? { todowrite: 'deny' } : {}),
+      skill: openCodeSkillPermission(openCodeSkillRoots()),
+    },
     autoupdate: false,
     snapshot: false,
     provider: providerOptions,
@@ -1334,4 +1359,4 @@ export class OpenCodeProvider implements AgentProvider {
   }
 }
 
-registerProvider('opencode', (opts) => new OpenCodeProvider(opts));
+registerProvider('opencode', (opts) => new OpenCodeProvider(opts), { retiredFor: 'opencode2' });

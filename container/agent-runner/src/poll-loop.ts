@@ -693,6 +693,7 @@ export async function runPollLoop(config: PollLoopConfig): Promise<void> {
             query = config.provider.query({
               prompt: attemptPrompt,
               workContinuationId: runningWork.id,
+              foregroundOnly: routing.taskRun === true,
               continuation,
               cwd: config.cwd,
               model: settings.model,
@@ -1026,6 +1027,7 @@ export async function runPollLoop(config: PollLoopConfig): Promise<void> {
     const query = config.provider.query({
       prompt,
       inboundMessageIds: keptIds,
+      foregroundOnly: routing.taskRun === true,
       attachments: batchAttachments,
       continuation,
       cwd: config.cwd,
@@ -1189,6 +1191,7 @@ export async function runPollLoop(config: PollLoopConfig): Promise<void> {
           retryQuery = config.provider.query({
             prompt: retryPrompt,
             retryOfPromptId: query.initialPromptId,
+            foregroundOnly: routing.taskRun === true,
             attachments: batchAttachments,
             continuation: from,
             cwd: config.cwd,

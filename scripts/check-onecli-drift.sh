@@ -35,7 +35,7 @@ DRYRUN_OUTPUT=$(bash "$RUNBOOK" --dry-run 2>&1)
 echo "drift-check: dry-run output:"
 echo "$DRYRUN_OUTPUT" | sed 's/^/  /'
 
-if echo "$DRYRUN_OUTPUT" | grep -q "Already on the latest image"; then
+if <<<"$DRYRUN_OUTPUT" grep -q "Already on the latest image"; then
   echo "drift-check: gateway is current. Nothing to notify."
   exit 0
 fi

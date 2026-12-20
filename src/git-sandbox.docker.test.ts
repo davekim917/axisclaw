@@ -10,7 +10,7 @@ import { provenBindSource, runSandbox } from './git-sandbox.js';
 import { refreshInSandbox, refreshSandboxMounts } from './modules/repository-workspaces/refresh-sandbox.js';
 import { allowSubprocess } from './test-hermeticity.js';
 
-// Opt-in: it starts a real container from the install's agent image, which CI does not build.
+// Opt-in: it starts a real container from an agent image. The nightly ci-full sandbox-tests job builds one and runs it.
 describe.skipIf(process.env.NANOCLAW_DOCKER_TESTS !== '1')('the git sandbox in a real container', () => {
   // A worktree derives its own image name; this names an agent image that exists on the machine.
   const image = process.env.NANOCLAW_DOCKER_TEST_IMAGE ?? CONTAINER_IMAGE;
@@ -81,6 +81,8 @@ describe.skipIf(process.env.NANOCLAW_DOCKER_TESTS !== '1')('the git sandbox in a
     run(seed, 'commit', '-qam', 'two');
     run(seed, 'push', '-q', 'origin', 'main');
     run(canonical, 'fetch', '-q', 'origin');
+    // Packed, so a refresh that rewrote packs (and broke the clones hardlinking them) would show.
+    run(canonical, 'repack', '-qad');
     const ahead = run(canonical, 'rev-parse', 'refs/remotes/origin/main');
 
     const gitDir = path.join(canonical, '.git');
@@ -101,6 +103,13 @@ describe.skipIf(process.env.NANOCLAW_DOCKER_TESTS !== '1')('the git sandbox in a
   it('refreshes a canonical with the real script and all four read-only overlays, running none of its programs', async () => {
     const { canonical, ahead } = plantedCanonical();
     const gitDir = path.join(canonical, '.git');
+    const packDir = path.join(gitDir, 'objects', 'pack');
+    const packs = () =>
+      fs
+        .readdirSync(packDir)
+        .filter((name) => name.endsWith('.pack'))
+        .map((name) => [name, fs.statSync(path.join(packDir, name)).ino]);
+    const packsBefore = packs();
 
     const started = Date.now();
     const result = await refreshInSandbox(canonical, image);
@@ -110,6 +119,8 @@ describe.skipIf(process.env.NANOCLAW_DOCKER_TESTS !== '1')('the git sandbox in a
     expect(fs.readFileSync(path.join(gitDir, 'HEAD'), 'utf8').trim()).toBe(ahead);
     expect(fs.readFileSync(path.join(canonical, 'tracked.txt'), 'utf8')).toBe('two\n');
     expect(fs.readdirSync(gitDir).filter((name) => name.startsWith('ran-'))).toEqual([]);
+    expect(packsBefore.length).toBeGreaterThan(0);
+    expect(packs()).toEqual(packsBefore);
   }, 120_000);
 
   it('surfaces the script refusal for a canonical with local modifications, leaving it as it was', async () => {

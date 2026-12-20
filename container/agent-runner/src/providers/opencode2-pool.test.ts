@@ -2,7 +2,8 @@ import { expect, it, mock } from 'bun:test';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { openCode2Pool, type OpenLease } from './opencode2-pool.js';
+import { OpenCode2StartupFailure } from './opencode2-lease.js';
+import { OpenCode2ServerUnconfirmed, openCode2Pool, type OpenLease } from './opencode2-pool.js';
 import { openCode2Plugins } from './opencode2-plugins.js';
 
 function fixture() {
@@ -18,12 +19,15 @@ function fixture() {
     expect(fs.statSync(path.dirname(file)).mode & 0o777).toBe(0o700);
     const name = fs.readFileSync(file, 'utf8');
     expect(env.EXA_API_KEY).toBeUndefined();
-    expect(JSON.parse(env.NANOCLAW_OPENCODE2_SUBPROCESS_PROXY_ENV!)).toEqual({ NO_PROXY: 'fixture.invalid,.api.invalid' });
+    expect(JSON.parse(env.NANOCLAW_OPENCODE2_SUBPROCESS_PROXY_ENV!)).toEqual({
+      NO_PROXY: 'fixture.invalid,.api.invalid',
+    });
     expect(env.NO_PROXY).toBe('fixture.invalid');
     calls.push('start ' + name);
     start.resolve();
     await ready.promise;
-    if (name === 'fail') throw new Error('startup error');
+    if (name === 'fail') throw new OpenCode2StartupFailure(new Error('startup error'), () => true);
+    if (name === 'lost') throw new Error('startup error');
     const stopped = new AbortController();
     const close = async () => {
       calls.push('close ' + name);
@@ -90,13 +94,15 @@ it('cleans failed handoffs and skips a cancelled queued replacement', async () =
   f.lifetime.abort();
 });
 
-it('stays guarded when an opener fails without cleanup evidence', async () => {
+it('stays guarded and starts no other server when an opener fails without cleanup evidence', async () => {
   const f = fixture();
   f.ready.resolve();
-  await expect(f.run('fail')).rejects.toThrow('startup error');
+  await expect(f.run('lost')).rejects.toThrow('startup error');
   await Promise.resolve();
   expect(f.pool.busy).toBe(false);
   expect(f.pool.offline).toBe(false);
+  expect(await f.run('next').catch((refusal: unknown) => refusal)).toBeInstanceOf(OpenCode2ServerUnconfirmed);
+  expect(f.calls).toEqual(['start lost']);
   f.lifetime.abort();
 });
 
@@ -118,20 +124,21 @@ it('waits for a timed-out close to confirm cleanup before allowing offline recov
   f.lifetime.abort();
 });
 
-it('reports a rejected close once and lets the next turn open a fresh lease', async () => {
+it('starts no other server until a rejected close is confirmed, then opens a fresh lease', async () => {
   const f = fixture();
   f.ready.resolve();
   const stale = await f.run('first');
   const error = new Error('cleanup incomplete');
   let failed: Promise<void> | undefined;
-  const close = mock(() => (failed ??= Promise.reject(error)));
-  stale.close = close;
+  let reaped = false;
+  stale.close = mock(() => (failed ??= Promise.reject(error)));
+  stale.isReaped = () => reaped;
   stale.signal = AbortSignal.abort();
-  const replacement = f.run('second');
-  const retry = f.run('second');
-  await expect(replacement).rejects.toBe(error);
-  expect(await retry).not.toBe(stale);
-  expect(close).toHaveBeenCalledTimes(1);
+  for (const attempt of [f.run('second'), f.run('second')])
+    expect(await attempt.catch((refusal: unknown) => refusal)).toBe(error);
+  expect(f.calls).toEqual(['start first', 'run first']);
+  reaped = true;
+  expect(await f.run('second')).not.toBe(stale);
   expect(f.calls).toEqual(['start first', 'run first', 'start second', 'run second']);
   f.lifetime.abort();
 });
@@ -154,7 +161,9 @@ it('refuses a NO_PROXY that sends every host direct before writing the instructi
     lifetime.signal,
   );
   try {
-    const refusal = await pool.run('/a', 'instructions', lifetime.signal, async () => 'ran').catch((error: Error) => error.message);
+    const refusal = await pool
+      .run('/a', 'instructions', lifetime.signal, async () => 'ran')
+      .catch((error: Error) => error.message);
     expect(refusal).toContain('NO_PROXY bypasses every host');
     expect(fs.readdirSync(tmp)).toEqual([]);
     expect(open).not.toHaveBeenCalled();

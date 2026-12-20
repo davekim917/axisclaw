@@ -8,7 +8,7 @@
 import type { ContainerConfig } from './container-config.js';
 import { isProviderUnavailable } from './db/provider-health.js';
 import { resolveProviderName } from './db/container-configs.js';
-import { assertProductionProvider, eligibleFallback } from './providers/provider-selection.js';
+import { eligibleFallback } from './providers/provider-selection.js';
 
 export interface SpawnProviderDecision {
   provider: string;
@@ -53,9 +53,6 @@ export async function resolveSpawnProvider(options: {
   nowMs?: number;
 }): Promise<SpawnProviderDecision> {
   const { agentGroupId, sessionProvider, containerConfig, nowMs } = options;
-  // The runner still reads the group file when a session pin shadows it on the host.
-  assertProductionProvider(containerConfig.provider);
-  assertProductionProvider(sessionProvider);
   const primaryProvider = resolveProviderName(sessionProvider ?? null, containerConfig.provider);
   const fallback = eligibleFallback(containerConfig.providerFallback);
 

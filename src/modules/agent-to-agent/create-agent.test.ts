@@ -553,6 +553,24 @@ describe('test-only provider', () => {
     expect(fs.existsSync(path.join(TEST_GROUPS_DIR, 'x'))).toBe(false);
   });
 
+  it('refuses OpenCode 1.x at request and at apply, naming opencode2', async () => {
+    const { writeSessionMessage } = await import('../../session-manager.js');
+    const session = makeSession();
+
+    await runCreateAgent({ requestId: 'r-oc1', name: 'X', provider: 'opencode' }, session);
+    expect(capturedApprovalRequests).toHaveLength(0);
+    await applySavedApproval(
+      { name: 'X', instructions: null, provider: 'opencode', providerConfig: null, requestId: 'r-oc1-saved' },
+      session,
+    );
+
+    const texts = (writeSessionMessage as ReturnType<typeof vi.fn>).mock.calls.map(
+      (c) => JSON.parse(c[2].content as string).text as string,
+    );
+    expect(texts.filter((t) => t.includes("can no longer be selected; use 'opencode2'"))).toHaveLength(2);
+    expect(await getAgentGroupByFolder('x')).toBeUndefined();
+  });
+
   it('matches every provider the runner registers as test-only', () => {
     const providersDir = path.join(process.cwd(), 'container', 'agent-runner', 'src', 'providers');
     const registered = new Set<string>();
@@ -870,6 +888,30 @@ describe('host-bound provider', () => {
       expect(refusals).toHaveLength(2);
       expect(await getAgentGroupByFolder('x')).toBeUndefined();
       expect(fs.existsSync(path.join(TEST_GROUPS_DIR, 'x'))).toBe(false);
+    },
+  );
+
+  // An opencode2 spawn needs a grant keyed by the group id, which only exists after approval mints it.
+  it.each(['opencode2', ' OpenCode2 '])(
+    'refuses provider=%j before a group exists that could never spawn',
+    async (spelling) => {
+      const { writeSessionMessage } = await import('../../session-manager.js');
+      const session = makeSession();
+
+      await runCreateAgent({ requestId: 'r-oc2', name: 'Y', provider: spelling }, session);
+      await applySavedApproval(
+        { name: 'Y', instructions: null, provider: spelling, providerConfig: null, requestId: 'r-oc2-saved' },
+        session,
+      );
+
+      expect(capturedApprovalRequests).toHaveLength(0);
+      const calls = (writeSessionMessage as ReturnType<typeof vi.fn>).mock.calls;
+      const refusals = calls.filter((c) =>
+        (JSON.parse(c[2].content as string).text as string).includes('ncl groups config update --provider opencode2'),
+      );
+      expect(refusals).toHaveLength(2);
+      expect(await getAgentGroupByFolder('y')).toBeUndefined();
+      expect(fs.existsSync(path.join(TEST_GROUPS_DIR, 'y'))).toBe(false);
     },
   );
 });

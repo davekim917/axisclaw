@@ -10,7 +10,11 @@ import {
   type ParsedMcpServerConfig,
 } from '../container-config.js';
 import { createAgentGroup } from '../db/agent-groups.js';
-import { ensureContainerConfig, normalizeStampedProvider } from '../db/container-configs.js';
+import {
+  assertDefaultProviderSelectable,
+  ensureContainerConfig,
+  normalizeStampedProvider,
+} from '../db/container-configs.js';
 import { assertValidGroupFolder, resolveGroupFolderPath } from '../group-folder.js';
 import { canonicalizeIanaTimezone } from '../timezone.js';
 import { stageGroupPersona } from '../group-persona.js';
@@ -116,6 +120,7 @@ export async function createAgentFromTemplate(ref: string, opts?: CreateAgentOpt
     }
   });
 
+  assertDefaultProviderSelectable();
   const id = `ag-${randomUUID()}`;
   // Display-name fallback chain: explicit option → manifest extension
   // agentName → plugin folder leaf (exactly the pre-plugin derivation).

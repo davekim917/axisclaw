@@ -81,7 +81,14 @@ import type {
 } from './types.js';
 import { autoCommitDirtyWorktrees } from '../worktree-autosave.js';
 import { withCodexShimPath } from '../codex-shim-path.js';
-import { guardCorePaths, importGuardCore } from '../guard-core-paths.js';
+import {
+  callGuard,
+  type EmailGateVerdict,
+  type GuardFailure,
+  type GuardFunctionName,
+  type GuardsNotInstalled,
+  readGuard,
+} from '../guard-core.js';
 import { shellQuote } from '../shell-quote.js';
 import { createManagedGitMaintenanceHook } from '../managed-git-guard.js';
 import { readResumedModelUsage } from './claude-cost-state.js';
@@ -941,97 +948,51 @@ function denyBash(reason: string) {
   };
 }
 
-// The advisory bash guards delegate to pure evaluators in the shared guard core. The inline regexes are a
-// fail-CLOSED fallback for when the mount is absent, and must reproduce the core's verdict.
-type CommandEvaluator = (command: string) => { action: 'allow' | 'block'; reason?: string };
-
-// Resolved per call so a test's override is seen even after an earlier default-path miss was cached.
-function guardCorePath(): string {
-  return guardCorePaths().destructive;
-}
-
-// Keyed by path so an override swap re-imports. undefined = not yet attempted, null = unavailable.
-const _coreEvaluators: Record<string, CommandEvaluator | null | undefined> = {};
-
-/**
- * Returns null (memoized) when the core can't be imported or the export isn't a function; callers MUST then fall
- * back to their inline policy.
- */
-async function loadCoreEvaluator(exportName: string): Promise<CommandEvaluator | null> {
-  const corePath = guardCorePath();
-  const key = `${corePath}::${exportName}`;
-  if (_coreEvaluators[key] !== undefined) return _coreEvaluators[key]!;
-  try {
-    const { module: core, path } = await importGuardCore('destructive');
-    const fn = core[exportName];
-    _coreEvaluators[key] = typeof fn === 'function' ? (fn as CommandEvaluator) : null;
-    if (!_coreEvaluators[key])
-      console.error(`[guard] ${exportName} missing from guard core ${path}; using inline fallback`);
-  } catch (err) {
-    console.error(
-      `[guard] guard core unavailable (${err instanceof Error ? err.message : String(err)}); using inline fallback`,
-    );
-    _coreEvaluators[key] = null;
-  }
-  return _coreEvaluators[key]!;
-}
-
 // Blocks the agent from approving its own destructive op by writing `.claude-destructive-gate` via Bash: approval
 // must come from the user through the chat channel.
 const SELF_APPROVAL_RE = /\.claude-destructive-gate/;
 const SELF_APPROVAL_BLOCK_MSG =
   'Self-approval of destructive operation gates is not allowed. Approval must come from the user via the chat channel, not by writing .claude-destructive-gate yourself.';
 
-export function createSelfApprovalBlockHook(): HookCallback {
+type CommandCheck = Extract<GuardFunctionName, 'evaluateSelfApproval' | 'evaluateSnowflakeConnector' | 'evaluateGitCloneDestination'>;
+/** The check a hook ran before the guard core existed; it takes the not-installed outcome so nothing else can reach it. */
+type InlineCheck = (command: string, notInstalled: GuardsNotInstalled) => ReturnType<typeof denyBash> | Record<string, never>;
+
+function notInstalled(failure: GuardFailure): failure is GuardsNotInstalled {
+  return failure.cause === 'not-installed';
+}
+
+/**
+ * A Bash hook that runs one of the core's command checks. A core that cannot answer refuses the command; only a host
+ * that never had bootstrap runs `inline` instead.
+ */
+function coreCommandCheckHook(check: CommandCheck, blockMessage: string, inline: InlineCheck): HookCallback {
   return async (input) => {
     const pre = input as PreToolUseHookInput;
     const command = (pre.tool_input as { command?: string })?.command;
     if (!command) return {};
-
-    const evaluator = await loadCoreEvaluator('evaluateSelfApproval');
-    if (evaluator) {
-      try {
-        const verdict = evaluator(command);
-        // Fail-closed: anything that isn't an explicit `allow` is a block.
-        if (verdict?.action !== 'allow') return denyBash(verdict?.reason ?? SELF_APPROVAL_BLOCK_MSG);
-        return {};
-      } catch {
-        // evaluator threw — fall through to the inline fallback.
-      }
-    }
-
-    if (SELF_APPROVAL_RE.test(command)) return denyBash(SELF_APPROVAL_BLOCK_MSG);
-    return {};
+    const verdict = await callGuard(check, command);
+    if (!verdict.ok) return notInstalled(verdict) ? inline(command, verdict) : denyBash(verdict.deny);
+    return verdict.value.action === 'allow' ? {} : denyBash(verdict.value.reason ?? blockMessage);
   };
 }
 
+export function createSelfApprovalBlockHook(): HookCallback {
+  return coreCommandCheckHook('evaluateSelfApproval', SELF_APPROVAL_BLOCK_MSG, (command) =>
+    SELF_APPROVAL_RE.test(command) ? denyBash(SELF_APPROVAL_BLOCK_MSG) : {},
+  );
+}
+
 // ADVISORY, not a security boundary: `snow` is gated by destructive-operation controls and the Python connector
-// bypasses them, so direct python use of it is blocked. Base64, heredocs or script files still evade the regex.
+// bypasses them, so direct python use of it is blocked. Base64, heredocs or script files still evade the in-tree regex.
 const SNOWFLAKE_CONNECTOR_EXEC_RE = /\bpython[23]?\b.*\bsnowflake[._]connector\b/i;
 const SNOWFLAKE_CONNECTOR_BLOCK_MSG =
   "Direct use of Python snowflake.connector is blocked. Use `snow sql` for ad-hoc queries. If `snow` isn't working, report the error rather than falling back to the Python connector.";
 
 export function createBlockSnowflakeConnectorHook(): HookCallback {
-  return async (input) => {
-    const pre = input as PreToolUseHookInput;
-    const command = (pre.tool_input as { command?: string })?.command;
-    if (!command) return {};
-
-    const evaluator = await loadCoreEvaluator('evaluateSnowflakeConnector');
-    if (evaluator) {
-      try {
-        const verdict = evaluator(command);
-        // Fail-closed: anything that isn't an explicit `allow` is a block.
-        if (verdict?.action !== 'allow') return denyBash(verdict?.reason ?? SNOWFLAKE_CONNECTOR_BLOCK_MSG);
-        return {};
-      } catch {
-        // evaluator threw — fall through to the inline fallback.
-      }
-    }
-
-    if (SNOWFLAKE_CONNECTOR_EXEC_RE.test(command)) return denyBash(SNOWFLAKE_CONNECTOR_BLOCK_MSG);
-    return {};
-  };
+  return coreCommandCheckHook('evaluateSnowflakeConnector', SNOWFLAKE_CONNECTOR_BLOCK_MSG, (command) =>
+    SNOWFLAKE_CONNECTOR_EXEC_RE.test(command) ? denyBash(SNOWFLAKE_CONNECTOR_BLOCK_MSG) : {},
+  );
 }
 
 // The codex companion (/codex:* skills) forces an OS sandbox that cannot initialize under nested Docker, so it hangs;
@@ -1057,7 +1018,6 @@ export function createBlockCodexCompanionHook(): HookCallback {
 // proxy could catch them).
 export const GWS_EMAIL_SEND_RE =
   /\bgws\s+gmail\s+(?:\+(?:send|reply|reply-all|forward)|users\s+(?:messages|drafts)\s+send)\b/;
-/** Inline mirror of email-gate-core.ts (the fail-closed fallback cannot import it); keep in sync. */
 const EMAIL_BYPASS_FLAGS = new Set(['--dry-run', '--draft', '--help', '-h']);
 // Any character that could make bash do more than run one command with these exact words: separators, pipes,
 // redirects, every kind of expansion, globs, history, tilde, comments, escapes, and any break but a space.
@@ -1160,76 +1120,15 @@ export function envelopeFromJsonRaw(segment: string): {
   return out;
 }
 
-// Mirrors email-gate-core.ts EmailGateVerdict.
-type EmailGateVerdict = {
-  action: 'allow' | 'gate';
-  label?: string;
-  summary?: string;
-  reason?: string;
-  sendParts?: string[];
-  deny?: string;
-  pureSend?: boolean;
-  fullSummary?: string;
-  wholeEmail?: string;
-  /** The stored draft the card showed; the approval covers only that version of it. */
-  draft?: unknown;
-};
-type EmailGateEvaluator = (command: string, env: { isScheduledTask: boolean; cwd?: string }) => EmailGateVerdict;
-/** Null when the draft is still the version the card showed, else the refusal to give the agent. */
-type DraftChangeCheck = (binding: unknown) => string | null;
-type EmailGateCore = { evaluate: EmailGateEvaluator; draftChangedSince: DraftChangeCheck | null };
-
-function emailGateCorePath(): string {
-  return guardCorePaths().emailGate;
-}
-// Memo keyed by resolved path so an override swap re-imports.
-const _emailGateCores: Record<string, EmailGateCore | null | undefined> = {};
-
-async function loadEmailGateCore(): Promise<EmailGateCore | null> {
-  const corePath = emailGateCorePath();
-  if (_emailGateCores[corePath] !== undefined) return _emailGateCores[corePath]!;
-  try {
-    const { module: core, path } = await importGuardCore('emailGate');
-    _emailGateCores[corePath] =
-      typeof core.evaluateEmailSend === 'function'
-        ? {
-            evaluate: core.evaluateEmailSend as EmailGateEvaluator,
-            draftChangedSince:
-              typeof core.draftChangedSince === 'function' ? (core.draftChangedSince as DraftChangeCheck) : null,
-          }
-        : null;
-    if (!_emailGateCores[corePath])
-      console.error(`[guard] evaluateEmailSend missing from email-gate core ${path}; using inline fallback`);
-  } catch (err) {
-    console.error(
-      `[guard] email-gate core unavailable (${err instanceof Error ? err.message : String(err)}); using inline fallback`,
-    );
-    _emailGateCores[corePath] = null;
-  }
-  return _emailGateCores[corePath]!;
-}
-
-const DRAFT_UNCHECKED =
-  'Email send refused: the approved draft could not be re-read to confirm it is the version that was approved. ' +
-  'Ask for approval again with the same command.';
-
-/** Re-read an approved draft before its send runs. A binding that can't be checked refuses: it can't be confirmed. */
-function approvedDraftRefusal(verdict: EmailGateVerdict, check: DraftChangeCheck | null): string | null {
-  if (verdict.draft === undefined) return null;
-  if (!check) return DRAFT_UNCHECKED;
-  try {
-    const refusal = check(verdict.draft);
-    return refusal === null ? null : typeof refusal === 'string' && refusal ? refusal : DRAFT_UNCHECKED;
-  } catch {
-    return DRAFT_UNCHECKED;
-  }
-}
-
 /**
- * Inline fail-CLOSED fallback for when the core can't be imported: a verbatim port of email-gate-core.ts's policy so
- * it can never drift OPEN. Keep in sync with the core.
+ * The email check this hook ran before the guard core existed, kept for a host that never had bootstrap: reachable only
+ * with the primitive's not-installed outcome, never for a core that is configured but broken.
  */
-function evaluateEmailSendInline(command: string, env: { isScheduledTask: boolean }): EmailGateVerdict {
+function evaluateEmailSendInline(
+  command: string,
+  env: { isScheduledTask: boolean },
+  _notInstalled: GuardsNotInstalled,
+): EmailGateVerdict {
   if (!command || !GWS_EMAIL_SEND_RE.test(command)) return { action: 'allow' };
 
   if (emailSendsNothing(command)) return { action: 'allow' };
@@ -1276,42 +1175,47 @@ function evaluateEmailSendInline(command: string, env: { isScheduledTask: boolea
 
   return { action: 'gate', label, summary };
 }
+const DRAFT_UNCHECKED =
+  'Email send refused: the approved draft could not be re-read to confirm it is the version that was approved. ' +
+  'Ask for approval again with the same command.';
 
-/** The core verdict carries no bare verb, so it is re-derived the way the core does. */
-function emailActionVerb(command: string): string {
-  const segments = command.split(/[;&|]\s*|\s*&&\s*|\s*\|\|\s*|\n/);
-  const gwsSegment = segments.find((s) => GWS_EMAIL_SEND_RE.test(s)) ?? command;
-  return gwsSegment.match(/\+(send|reply|reply-all|forward)\b/)?.[1] ?? 'send';
+/** Re-read an approved draft before its send runs. A binding that can't be checked refuses: it can't be confirmed. */
+async function approvedDraftRefusal(verdict: EmailGateVerdict): Promise<string | null> {
+  if (verdict.draft === undefined) return null;
+  const changed = await callGuard('draftChangedSince', verdict.draft);
+  return changed.ok ? changed.value : DRAFT_UNCHECKED;
 }
 
-/** A core verdict is trusted only with a known action, so a malformed return can't fall through to allow. */
-function isWellFormedEmailVerdict(v: unknown): v is EmailGateVerdict {
-  const a = (v as { action?: unknown } | null | undefined)?.action;
-  return a === 'allow' || a === 'gate';
-}
-
-/**
- * Where the shell command runs: Codex's `workdir`, relative to the hook's cwd, else the hook's cwd. Unknown without
- * one; this process's own cwd is not the shell's.
- */
-function shellCwd(pre: PreToolUseHookInput): string | undefined {
-  const hookCwd = typeof pre.cwd === 'string' && path.isAbsolute(pre.cwd) ? pre.cwd : undefined;
-  const workdir = (pre.tool_input as { workdir?: unknown } | undefined)?.workdir;
-  if (typeof workdir === 'string' && workdir) {
-    if (path.isAbsolute(workdir)) return workdir;
-    return hookCwd ? path.resolve(hookCwd, workdir) : undefined;
-  }
-  return hookCwd;
-}
-
-/**
- * The plugin adapter files every email card under this action and claims under it too. The shared claim key hashes
- * the action, so any other value here gives one Codex email two cards.
- */
-const EMAIL_GATE_ACTION = 'request_bash_gate';
 /** An SDK callback hook is killed at its matcher's timeout, which the Bash matcher below sets from this wait. */
 const IN_PROCESS_GATE_WAIT_MS = MAX_GATE_WAIT_MS;
 const HOST_REFUSED_BEFORE_CARD = 'Email send refused before any card:';
+
+/** A staged request as the host reads it, and the receipt the host records when it approves that request. */
+type FiledRequest = { content: string; receipt: string };
+
+/**
+ * The card a host with no bootstrap files for the in-tree check's verdict: no core exists there to build it, and no
+ * claim is ever shared. The host's receipt is a hash of the request it parsed, re-serialized.
+ */
+function inTreeEmailRequest(
+  _notInstalled: GuardsNotInstalled,
+  requestId: string,
+  verdict: EmailGateVerdict,
+  command: string,
+  waitMs: number | undefined,
+  deadlineAt: number,
+): FiledRequest {
+  const content = JSON.stringify({
+    action: 'request_bash_gate',
+    requestId,
+    label: verdict.label ?? 'Outbound email send requires approval.',
+    summary: verdict.summary ?? '',
+    command,
+    ...(waitMs !== undefined ? { waitMs } : {}),
+    deadlineAt,
+  });
+  return { content, receipt: 'gate-v1:' + createHash('sha256').update(content, 'utf8').digest('hex') };
+}
 
 export function createEmailGateHook(opts?: {
   /**
@@ -1328,30 +1232,21 @@ export function createEmailGateHook(opts?: {
     const command = (pre.tool_input as { command?: string })?.command;
     if (!command) return {};
 
-    const evalCommand = command;
-
     const isScheduledTask = process.env.NANOCLAW_IS_SCHEDULED_TASK === '1';
-    const core = await loadEmailGateCore();
+    const where = await callGuard('shellCwdOf', pre);
+    const judged = where.ok
+      ? await callGuard('evaluateEmailSend', command, { isScheduledTask, cwd: where.value })
+      : where;
     let verdict: EmailGateVerdict;
-    if (core) {
-      try {
-        const v = core.evaluate(evalCommand, { isScheduledTask, cwd: shellCwd(pre) });
-        // A malformed core verdict is untrusted: without the shape check `{}` or `{action:'bogus'}` would ALLOW a
-        // real send unapproved.
-        verdict = isWellFormedEmailVerdict(v) ? v : evaluateEmailSendInline(evalCommand, { isScheduledTask });
-      } catch {
-        verdict = evaluateEmailSendInline(evalCommand, { isScheduledTask });
-      }
-    } else {
-      verdict = evaluateEmailSendInline(evalCommand, { isScheduledTask });
-    }
+    let absent: GuardsNotInstalled | null = null;
+    if (judged.ok) verdict = judged.value;
+    else if (notInstalled(judged)) {
+      absent = judged;
+      verdict = evaluateEmailSendInline(command, { isScheduledTask }, absent);
+    } else return denyBash(judged.deny);
 
     if (verdict.action !== 'gate') return {};
     if (typeof verdict.deny === 'string' && verdict.deny) return denyBash(verdict.deny);
-
-    const action = emailActionVerb(evalCommand);
-    const label = verdict.label ?? `Email ${action}`;
-    const summary = verdict.summary ?? '';
 
     // Dynamic imports avoid a circular import with the DB module graph during provider init.
     const { writeMessageOut } = await import('../db/messages-out.js');
@@ -1359,169 +1254,115 @@ export function createEmailGateHook(opts?: {
     const { awaitGateAnswer } = await import('../db/delivery-acks.js');
     const binding = await import('../db/gate-binding.js');
 
-    // Share ONE card with the peer guard gating this same tool call. Opt-in (see `GateClaimApi`): never armed on the
-    // Claude path, where no peer exists.
-    const claimApi = opts?.sharedApprovalClaim ? await loadGateClaimApi() : null;
+    // Share ONE card with the peer guard gating this same tool call. Opt-in: on the Claude path this hook is the only
+    // gate, so a claim could cost only a wait and another agent-writable file.
     const toolUseId = (pre as { tool_use_id?: unknown }).tool_use_id;
-    // Keyed on the tool call and gate, NOT the command: this hook gates the SANITIZED command while the plugin
-    // adapter gates the raw one, so a command-keyed claim would give each its own card.
-    const claimKey =
-      claimApi && typeof toolUseId === 'string' && toolUseId
-        ? claimApi.gateClaimKey(toolUseId, EMAIL_GATE_ACTION)
+    // Keyed on the tool call and the gate's action, NOT the command: this hook gates the SANITIZED command while the
+    // plugin adapter gates the raw one, so a command-keyed claim would give each its own card. A core that cannot key
+    // the claim leaves this hook to stage its own card: two cards for one call, never a skipped gate.
+    const gateAction =
+      !absent && opts?.sharedApprovalClaim && typeof toolUseId === 'string' && toolUseId
+        ? await readGuard('EMAIL_GATE_ACTION')
         : null;
+    const keyed = gateAction?.ok ? await callGuard('gateClaimKey', toolUseId as string, gateAction.value) : null;
+    const claimKey = keyed?.ok ? keyed.value : null;
 
     const deadlineAt = Date.now() + (waitMs ?? UNNAMED_GATE_WAIT_MS);
-    // Everything but the id this hook would file. A shared claim adds the tool call: a peer's card stands for this
-    // hook's command only when it was filed for the same call.
-    const request: Record<string, unknown> = {
-      action: EMAIL_GATE_ACTION,
-      label,
-      summary,
-      ...(Array.isArray(verdict.sendParts) && verdict.sendParts.every((p) => typeof p === 'string')
-        ? { sendParts: verdict.sendParts }
-        : {}),
-      ...(verdict.pureSend === true ? { pureSend: true } : {}),
-      ...(typeof verdict.fullSummary === 'string' && verdict.fullSummary ? { fullSummary: verdict.fullSummary } : {}),
-      ...(typeof verdict.wholeEmail === 'string' && verdict.wholeEmail ? { wholeEmail: verdict.wholeEmail } : {}),
-      // The host previews a bounded head+tail and keeps the full command in the approval record.
-      command: evalCommand,
-      ...(claimKey ? { toolUseId } : {}),
-      ...(waitMs !== undefined ? { waitMs } : {}),
-      deadlineAt,
+    /** The request this hook files under `requestId`; a shared claim adds the tool call it gates. */
+    const requestFor = (requestId: string) =>
+      callGuard('emailGateRequestContent', requestId, verdict, command, claimKey ? (toolUseId as string) : undefined, waitMs, deadlineAt);
+    const fileAs = async (requestId: string): Promise<FiledRequest | GuardFailure> => {
+      if (absent) return inTreeEmailRequest(absent, requestId, verdict, command, waitMs, deadlineAt);
+      const content = await requestFor(requestId);
+      if (!content.ok) return content;
+      const receipt = await callGuard('gateReceiptOf', content.value);
+      return receipt.ok ? { content: content.value, receipt: receipt.value } : receipt;
     };
 
-    const decide = (ack: Awaited<ReturnType<typeof awaitGateAnswer>>, receipt: string) => {
+    const decide = async (ack: Awaited<ReturnType<typeof awaitGateAnswer>>, receipt: string) => {
       if (!ack) {
-        return denyBash(`Email ${action} blocked: timed out waiting for approval. Do not retry — ask the user.`);
+        return denyBash('Email blocked: timed out waiting for approval. Do not retry — ask the user.');
       }
       if (ack.status === 'delivered') {
         if (!binding.approvalCoversRequest(ack, receipt)) {
-          return denyBash(`Email ${action} blocked: ${binding.UNBOUND_APPROVAL}`);
+          return denyBash(`Email blocked: ${binding.UNBOUND_APPROVAL}`);
         }
-        const refusal = approvedDraftRefusal(verdict, core?.draftChangedSince ?? null);
+        const refusal = await approvedDraftRefusal(verdict);
         return refusal === null ? {} : denyBash(refusal);
       }
       // No person declined this one: the host refused it before any card, and its text says how to send again.
       if (ack.error?.startsWith(HOST_REFUSED_BEFORE_CARD)) return denyBash(ack.error);
-      return denyBash(`Email ${action} blocked: ${ack.error ?? 'declined'}. Do not retry — acknowledge briefly.`);
+      return denyBash(`Email blocked: ${ack.error ?? 'declined'}. Do not retry — acknowledge briefly.`);
     };
 
-    if (claimKey && claimApi) {
-      const claim = claimApi.claimGateRequest(claimKey);
-      if (!claim.owner && claim.requestId && !claimApi.gateRequestAlreadyDecided(claim.requestId)) {
-        // The claim lives in agent-writable /tmp, so the card it names is joined only when its stored request is
-        // the one this hook would file. Anything else gets this hook's own card below.
+    // A claim step the core cannot answer leaves this hook staging its own card below.
+    const claimed = claimKey ? await callGuard('claimGateRequest', claimKey) : null;
+    const claim = claimed?.ok ? claimed.value : null;
+    if (claim) {
+      const decided = claim.requestId && !claim.owner ? await callGuard('gateRequestAlreadyDecided', claim.requestId) : null;
+      if (claim.requestId && decided?.ok && !decided.value) {
+        // The claim lives in agent-writable /tmp, so the card it names is joined only when the core finds its stored
+        // request is the row the claim named and the one this hook would file for this tool call. Anything else gets
+        // this hook's own card below.
         const peer = binding.readStagedRequest(claim.requestId);
-        if (peer && binding.peerRequestMatches(peer, claim.requestId, request)) {
+        const own = peer ? await requestFor(claim.requestId) : null;
+        const joined = own?.ok
+          ? await callGuard('claimedPeerReceipt', JSON.stringify(peer), claim.requestId, own.value)
+          : null;
+        if (peer && joined?.ok && joined.value !== null) {
           // A peer staged this card: wait on ITS decision so the human answers once.
-          const receipt = binding.gateRequestReceipt(peer);
           const peerDeadline = typeof peer.deadlineAt === 'number' ? Math.min(peer.deadlineAt, deadlineAt) : deadlineAt;
-          return decide(await awaitGateAnswer(claim.requestId, peerDeadline), receipt);
+          return decide(await awaitGateAnswer(claim.requestId, peerDeadline), joined.value);
         }
       }
       // We own the claim, or nobody published in time: stage below. Two cards beats no gate.
     }
 
-    // A throw anywhere after the claim is taken must release it, or the peer waits out the full publish window for
-    // a card that will never exist.
+    // A throw or refusal anywhere after the claim is taken must release it, or the peer waits out the full publish
+    // window for a card that will never exist.
     let requestId: string;
-    let receipt: string;
+    let filed: FiledRequest | GuardFailure;
     try {
       const routing = getSessionRouting();
       requestId = `gate-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
-      const filed = { action: request.action, requestId, ...request };
-      receipt = binding.gateRequestReceipt(filed);
-      await writeMessageOut({
-        id: requestId,
-        kind: 'system',
-        platform_id: routing?.platform_id ?? null,
-        channel_type: routing?.channel_type ?? null,
-        thread_id: routing?.thread_id ?? null,
-        content: JSON.stringify(filed),
-      });
+      filed = await fileAs(requestId);
+      if ('content' in filed) {
+        await writeMessageOut({
+          id: requestId,
+          kind: 'system',
+          platform_id: routing?.platform_id ?? null,
+          channel_type: routing?.channel_type ?? null,
+          thread_id: routing?.thread_id ?? null,
+          content: filed.content,
+        });
+      }
     } catch (err) {
-      if (claimKey && claimApi) claimApi.abandonGateClaim(claimKey);
+      if (claim) await callGuard('abandonGateClaim', claimKey as string);
       throw err;
     }
-    if (claimKey && claimApi) claimApi.publishGateClaim(claimKey, requestId);
+    if (!('content' in filed)) {
+      if (claim) await callGuard('abandonGateClaim', claimKey as string);
+      return denyBash(filed.deny);
+    }
+    if (claim) await callGuard('publishGateClaim', claimKey as string, requestId);
 
-    return decide(await awaitGateAnswer(requestId, deadlineAt), receipt);
+    return decide(await awaitGateAnswer(requestId, deadlineAt), filed.receipt);
   };
 }
 
-// One approval card per tool call (Codex only): in a Codex container this hook and the plugin's `codex-guard.ts`
-// both run concurrently on every tool call with the same `tool_use_id`, and both reach the email gate.
-// OPT-IN is load-bearing: the Claude SDK also supplies `tool_use_id`, but there this hook is the only gate, so a
-// claim could only cost a wait and another agent-writable file. Only `codex-hooks/runner.ts` passes
-// `sharedApprovalClaim`. A core without the claim exports degrades to two cards, never a skipped gate.
-
-interface GateClaimApi {
-  gateClaimKey: (toolUseId: string, action: string) => string;
-  claimGateRequest: (key: string) => { owner: boolean; requestId?: string | null };
-  publishGateClaim: (key: string, requestId: string) => void;
-  abandonGateClaim: (key: string) => void;
-  /**
-   * Makes the claim safe to read: the claim dir is agent-writable /tmp, so an ALREADY-decided requestId is a replayed
-   * past approval, not a live peer. Required; a core without it disables the claim. DECIDED is `delivered` or
-   * `failed`, never `pending`, which is the state a loser should wait on.
-   */
-  gateRequestAlreadyDecided: (requestId: string) => boolean;
-}
-
-let _gateClaimApi: GateClaimApi | null | undefined;
-
-async function loadGateClaimApi(): Promise<GateClaimApi | null> {
-  if (_gateClaimApi !== undefined) return _gateClaimApi;
-  try {
-    const core = (await import(guardCorePath())) as Record<string, unknown>;
-    const ok =
-      typeof core.gateClaimKey === 'function' &&
-      typeof core.claimGateRequest === 'function' &&
-      typeof core.publishGateClaim === 'function' &&
-      typeof core.abandonGateClaim === 'function' &&
-      typeof core.gateRequestAlreadyDecided === 'function';
-    _gateClaimApi = ok ? (core as unknown as GateClaimApi) : null;
-  } catch {
-    _gateClaimApi = null;
-  }
-  return _gateClaimApi;
-}
-
-export function resetGateClaimApiForTest(): void {
-  _gateClaimApi = undefined;
-}
-
 // ADVISORY git-clone nudge, not a security boundary (the agent already has RW to managed dirs): agents must use the
-// create_worktree / clone_repo MCP tools. The whole command is rejected when it mentions a managed dir anywhere
-// alongside `git clone`, since `git clone … /tmp/x && mv /tmp/x /workspace/agent/…` defeated a per-segment check.
-// Known residual bypasses are documented in the core.
+// create_worktree / clone_repo MCP tools. The in-tree check rejects the whole command when it mentions a managed dir
+// anywhere alongside `git clone`, since `git clone … /tmp/x && mv /tmp/x /workspace/agent/…` defeated a per-segment
+// check. Known residual bypasses are documented in the core.
 const GIT_CLONE_RE = /\bgit\s+clone\b/;
 const MANAGED_DIR_RE = /\/workspace\/(?:agent|worktrees|workgroup|global|extra|thread|plugins)\b/;
 const GIT_CLONE_BLOCK_MSG =
   'Ad-hoc `git clone` into a managed dir (/workspace/{agent,worktrees,workgroup,...}) is blocked. Use the `create_worktree` MCP tool for an existing repo, or `clone_repo` to add a new one. If the clone is ephemeral, keep the entire command within /tmp.';
 
 export function createBlockGitCloneHook(): HookCallback {
-  return async (input) => {
-    const pre = input as PreToolUseHookInput;
-    const command = (pre.tool_input as { command?: string })?.command;
-    if (!command) return {};
-
-    const evaluator = await loadCoreEvaluator('evaluateGitCloneDestination');
-    if (evaluator) {
-      try {
-        const verdict = evaluator(command);
-        // Fail-closed: anything that isn't an explicit `allow` is a block.
-        if (verdict?.action !== 'allow') return denyBash(verdict?.reason ?? GIT_CLONE_BLOCK_MSG);
-        return {};
-      } catch {
-        // evaluator threw — fall through to the inline fallback.
-      }
-    }
-
-    if (!GIT_CLONE_RE.test(command)) return {};
-    if (MANAGED_DIR_RE.test(command)) return denyBash(GIT_CLONE_BLOCK_MSG);
-    return {};
-  };
+  return coreCommandCheckHook('evaluateGitCloneDestination', GIT_CLONE_BLOCK_MSG, (command) =>
+    GIT_CLONE_RE.test(command) && MANAGED_DIR_RE.test(command) ? denyBash(GIT_CLONE_BLOCK_MSG) : {},
+  );
 }
 
 // Header-only MCP secrets must never reach the SDK's child-process env.
@@ -2263,9 +2104,15 @@ export class ClaudeProvider implements AgentProvider {
       input.continuation && perQueryEnv.NANOCLAW_CLAUDE_FRESH_TASK_CACHE === '1'
         ? '1h'
         : perQueryEnv.CLAUDE_CODE_PROMPT_CACHE_TTL;
+    const settingsEnv: Record<string, string> = {
+      ...(ttl ? { CLAUDE_CODE_PROMPT_CACHE_TTL: ttl, CLAUDE_CODE_SUBAGENT_PROMPT_CACHE_TTL: ttl } : {}),
+      // Claude Code runs subagents in the background by default; this drops background agents and Bash.
+      ...(input.foregroundOnly ? { CLAUDE_CODE_DISABLE_BACKGROUND_TASKS: '1' } : {}),
+    };
+    const hasSettingsEnv = Object.keys(settingsEnv).length > 0;
     const settings = {
       ...(this.fastMode ? { fastMode: true } : {}),
-      ...(ttl ? { env: { CLAUDE_CODE_PROMPT_CACHE_TTL: ttl, CLAUDE_CODE_SUBAGENT_PROMPT_CACHE_TTL: ttl } } : {}),
+      ...(hasSettingsEnv ? { env: settingsEnv } : {}),
     };
     const sdkResult = (sdkQueryOverride ?? sdkQuery)({
       prompt: stream,
@@ -2276,7 +2123,7 @@ export class ClaudeProvider implements AgentProvider {
         model: model,
         abortController: queryAbortController,
         ...(effort ? { effort: effort as EffortLevel } : {}),
-        ...(this.fastMode || ttl ? { settings } : {}),
+        ...(this.fastMode || hasSettingsEnv ? { settings } : {}),
         // `display: 'summarized'` makes thinking text visible; the default is empty text plus signature.
         thinking: { type: 'adaptive', display: 'summarized' },
         pathToClaudeCodeExecutable: claudeCodeExecutable,
@@ -2292,8 +2139,10 @@ export class ClaudeProvider implements AgentProvider {
         plugins: plugins.length > 0 ? plugins : undefined,
         hooks: {
           PreToolUse: [
+            // Every entry blocks the call when one of its hooks throws or times out: the SDK's default is to go ahead.
             {
               matcher: 'Bash',
+              onFailure: 'block' as const,
               // List position does NOT order execution: these run concurrently on the original input. The rewrite must
               // stay the ONLY hook returning updatedInput (see createBashCommandRewriteHook).
               hooks: [
@@ -2305,8 +2154,7 @@ export class ClaudeProvider implements AgentProvider {
                 createBashCommandRewriteHook({ closeStdin: true }),
               ],
             },
-            // A callback that throws (an ack it cannot read) proceeds unless its matcher blocks on failure, and this
-            // provider bypasses the permission prompt that would otherwise follow, so the send gate has its own entry.
+            // The send gate waits on a person for hours, so it has its own entry with a timeout that covers the wait.
             ...(pluginOwnsBashEmailGate
               ? []
               : [
@@ -2320,8 +2168,8 @@ export class ClaudeProvider implements AgentProvider {
             // NO MATCHER, deliberately: `preToolUseHook` records `container_state` for EVERY tool and enforces
             // SDK_DISALLOWED_TOOLS, which no Bash matcher would reach.
             // DO NOT DROP THIS ENTRY IN A MERGE RESOLUTION; claude.preToolUse-registration.test.ts asserts it is here.
-            { hooks: [preToolUseHook] },
-            { matcher: TASK_LIST_TOOL_NAME, hooks: [createSubagentTaskListDenyHook()] },
+            { onFailure: 'block' as const, hooks: [preToolUseHook] },
+            { matcher: TASK_LIST_TOOL_NAME, onFailure: 'block' as const, hooks: [createSubagentTaskListDenyHook()] },
           ],
           PostToolUse: [
             { hooks: [postToolUseHook, createApprovedRunHintHook('PostToolUse')] },

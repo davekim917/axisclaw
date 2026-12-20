@@ -63,6 +63,22 @@ import { tryRunWithStorageCleanupClaim } from './storage-activity.js';
 import { sessionHasOpenWork } from './storage-manager.js';
 import { getAgentMailbox, registerAgentMailbox, resetAgentMailboxForTesting } from './mailbox/index.js';
 
+/**
+ * Every repository file this suite reads as text instead of importing. vitest's `--changed` (and so
+ * `scripts/test-safe.sh changed`) picks a test by its import graph, which a file read through fs is not in, so a
+ * change to one would not select this suite. Each import below never runs; its specifier is what puts the file in
+ * the graph. The `as string` keeps tsc from compiling scripts/ into this rootDir; vitest sees the literal once the
+ * annotation is stripped.
+ */
+const SOURCES_READ_AS_TEXT: Record<string, () => Promise<unknown>> = {
+  'scripts/init-cli-agent.ts': () => import('../scripts/init-cli-agent.js' as string),
+  'scripts/init-first-agent.ts': () => import('../scripts/init-first-agent.js' as string),
+  'scripts/verify-workgroup-memory-runtime.ts': () => import('../scripts/verify-workgroup-memory-runtime.js' as string),
+  'src/storage-activity.ts': () => import('./storage-activity.js' as string),
+  'src/storage-manager.ts': () => import('./storage-manager.js' as string),
+  'src/worktree-cleanup.ts': () => import('./worktree-cleanup.js' as string),
+};
+
 const REPO_ROOT = path.resolve(__dirname, '..');
 
 /**
@@ -821,7 +837,13 @@ describe('worktree-cleanup.ts contains no literal seam call, and the only contai
   it('worktree-cleanup.ts imports exactly this complete relative-import manifest', () => {
     expect(collectRelativeImportManifest('src/worktree-cleanup.ts')).toEqual({
       'src/checkout-proof-worker.ts': ['openCheckoutProofs', 'PROOF_SANDBOX_FAILED', 'PROOFS_CLOSED'],
-      'src/checkout-proof.ts': ['isWorktreeLocked', 'linkedAdminDir', 'PROOF_CRASHED', 'safeDirectories'],
+      'src/checkout-proof.ts': [
+        'GITFILE_MAX_BYTES',
+        'isWorktreeLocked',
+        'linkedAdminDir',
+        'PROOF_CRASHED',
+        'safeDirectories',
+      ],
       'src/config.ts': ['DATA_DIR', 'GROUPS_DIR'],
       'src/container-mounts.ts': ['mountRelation', 'relationToMounts', 'runningContainerMounts'],
       'src/container-runner.ts': ['isContainerRunning', 'isContainerSpawning'],
@@ -851,6 +873,8 @@ describe('worktree-cleanup.ts contains no literal seam call, and the only contai
         'transferTombstonesDir',
         'withHostRepositoryLock',
         'withRepositoryLifecycleClaims',
+        'atomicJson',
+        'repositoriesRoot',
       ],
       'src/storage-manager.ts': ['dirSizeBytes', 'sessionWasReclaimed'],
     });
@@ -1062,5 +1086,18 @@ describe('scripts/init-cli-agent.ts, scripts/init-first-agent.ts have no relativ
 
       expect(deps.sort()).toEqual(['later-target.ts', 'side-effect-target.ts'].sort());
     });
+  });
+});
+
+describe('this suite runs when a file it reads as text changes', () => {
+  it('names every repository file it reads as text in SOURCES_READ_AS_TEXT', () => {
+    const self = fs.readFileSync(new URL(import.meta.url), 'utf8');
+    const read = [
+      ...[...self.matchAll(/readFileSync\(path\.join\(REPO_ROOT, '([^']+)'\)/g)].map((match) => match[1]),
+      ...[...self.matchAll(/collectRelativeImportManifest\('((?:src|scripts)\/[^']+)'\)/g)].map((match) => match[1]),
+      ...[...(self.match(/const TARGETS = \[([^\]]*)\]/)?.[1] ?? '').matchAll(/'([^']+)'/g)].map((match) => match[1]),
+    ];
+    expect(read.length).toBeGreaterThan(0);
+    expect([...new Set(read)].sort()).toEqual(Object.keys(SOURCES_READ_AS_TEXT).sort());
   });
 });

@@ -268,14 +268,38 @@ export function signatureOf(finding) {
 }
 
 // ── receipts ────────────────────────────────────────────────────────────────
-// A receipt asking for changes is a round. Receipts list findings as prose, so
-// a finding is a list item naming a tracked file, else the whole receipt in no place.
+// A receipt asking for changes is a round, and its findings are what form
+// classes. Which text is a finding depends on who wrote the receipt.
+//
+// A substitute receipt is the `codex-review.sh receipt` template wrapped around
+// the reviewer's report: a heading and a block of `- **Key:** value` lines,
+// then the report, then the marker. Only the report can hold a finding.
+// Reviewers write no per-finding marker, and they separate a severity label
+// from its title with whatever character they like, so a label is a P0-P3
+// token at the start of a block, after any markup, followed by anything but a
+// letter or digit. A finding is the paragraph or list item a P0, P1 or P2
+// label opens, up to the next blank line, and it sits at the first tracked
+// file cited inside it. A P3, an unlabelled line, and a label qualified as
+// non-blocking or fixed are notes. Section headings without a label are not
+// read: which words open a section has no closed answer, and a guess either
+// ends a finding before its citation or lets a note in.
+//
+// An independent receipt is a review desk's format with no severity labels:
+// its list items naming a tracked file are its findings.
 
 const SUBSTITUTE_RECEIPT =
   /(?:^|\n)<!-- pr-review-loop:substitute-receipt head=[0-9a-f]{40} outcome=(approve|changes) -->/;
+const SUBSTITUTE_HEADER = /^### [^\n]*\breceipt\b[^\n]*\n(?:[ \t]*\n)*(?:- \*\*[^*\n]+:\*\*[^\n]*\n)+/i;
 const INDEPENDENT_RECEIPT =
   /(?:^|\n)<!-- independent-review-receipt:v1 -->[ \t]*\r?\n\s*```json[ \t]*\r?\n([\s\S]*?)\n[ \t]*```/;
 const LIST_ITEM = /^\s{0,3}(?:[-*+]|\d+[.)])\s+/;
+const FINDING_LEAD =
+  /^(\s*(?:[-*+]|\d+[.)])\s+)?(#{1,6}\s+)?((?:\*\*|__|[*_[`])*)(?:CHANGES(?![A-Za-z0-9])[^A-Za-z0-9\n]*)?P([0-3])(?![A-Za-z0-9])/;
+const STATUS =
+  /^(?:non-?blocking|nits?|optional|pre-?existing|fixed|resolved|closed|remains|remaining|open|still|new)$/i;
+const NOT_BLOCKING = /\b(?:non-?blocking|nits?|optional|pre-?existing|fixed|resolved|closed)\b/i;
+const BLOCKING_SEVERITY = 2;
+const NO_FINDING = 'Asked for changes with no labelled finding';
 
 function receiptClear(json) {
   if (!['verdict', 'blocking_findings'].every((k) => json.split(`"${k}"`).length === 2)) return false;
@@ -298,6 +322,136 @@ function receiptItems(prose) {
   return items.map((lines) => lines.join('\n'));
 }
 
+const words = (text) => (text.replace(/`[^`]*`/g, ' ').match(/[A-Za-z]{2,}/g) ?? []).length;
+
+/**
+ * One label line, read: severity, whether a qualifier marks it as no finding
+ * (a parenthetical, or one status word written against the label before its
+ * separator: `P1 closed —`, `P2 #1 closed.`, `**P2 non-blocking**`). Telling
+ * a qualifier from a title any further means judging what the words mean
+ * (`P2 — fixed:` against `P2 — optional fields disappear:`), so any other
+ * line counts as a finding,
+ * the title and the rest of the line, and whether it may head a list. A
+ * markdown heading that cites nothing always does; a label line that cites nothing and says no
+ * more than a few words (`**P1 findings**`, `**CHANGES — P2** · \`abc123\``)
+ * does when a blank line and a list follow it.
+ */
+function readLabel(line, lead, files) {
+  const after = line.slice(lead[0].length).replace(/^\]/, '');
+  const bold = /\*\*|__/.exec(lead[3])?.[0];
+  const end = bold ? after.indexOf(bold) : -1;
+  let [title, rest] = end >= 0 ? [after.slice(0, end), after.slice(end + bold.length)] : [after, ''];
+  if (!title.trim()) [title, rest] = [rest, ''];
+  title = title.replace(/^[\s\]*_]+/, '');
+  let qualifier = '';
+  const paren = /^\(([^)\n]*)\)\s*/.exec(title);
+  if (paren) [qualifier, title] = [paren[1], title.slice(paren[0].length)];
+  const status = /^(#\d+[ \t]*)?([A-Za-z-]+)?[.,]?[ \t]*(?=$|[·•—–:|]|-\s)/.exec(title);
+  if (status && status[0].trim() && (!status[2] || STATUS.test(status[2]))) {
+    qualifier = `${qualifier} ${status[0]}`;
+    title = title.slice(status[0].length);
+  }
+  title = title.replace(/^[\s·•—–:|.-]+/, '');
+  if (!title.trim()) [title, rest] = [rest.replace(/^[\s·•—–:|.-]+/, ''), ''];
+  title = title.trim();
+  rest = rest.trim();
+  const severity = Number(lead[4]);
+  return {
+    severity,
+    skip: severity > BLOCKING_SEVERITY || NOT_BLOCKING.test(qualifier),
+    title,
+    rest,
+    markdown: Boolean(lead[2]) && !locate(`${title} ${rest}`, files),
+    canHead: !lead[1] && !locate(`${title} ${rest}`, files) && words(`${title} ${rest}`) <= 3,
+  };
+}
+
+function itemBlock(text, severity, skip, indent) {
+  return { severity, skip, indent, lines: [text.replace(/^(\*\*|__)(.+?)\1/, '$2\n').trim()] };
+}
+
+/**
+ * The findings in a substitute reviewer's report, each as { severity, text }
+ * with the label taken off so the title is the finding's own words. A finding
+ * runs from its label to the next blank line, the next label, or, when it is a
+ * list item, the next item at its depth. A label that heads a list gives its
+ * severity to each unlabelled item under it, and an item there keeps what is
+ * indented under it across blank lines; under a markdown heading, a paragraph
+ * that opens in bold is an item too. A bold label's list ends at the next
+ * paragraph, a markdown heading's at the next heading.
+ */
+function substituteFindings(report, files) {
+  const out = [];
+  let open = null;
+  let heading = null;
+  const emit = (b) => {
+    if (b && !b.skip && b.lines.join('').trim()) out.push({ severity: b.severity, text: b.lines.join('\n').trim() });
+  };
+  const close = () => {
+    emit(open);
+    open = null;
+  };
+  const endHeading = () => {
+    if (heading && !heading.adopted) emit({ severity: heading.severity, skip: heading.skip, lines: [heading.title] });
+    heading = null;
+  };
+  const adopt = (text, indent) => {
+    heading.adopted += 1;
+    open = itemBlock(text, heading.severity, heading.skip, indent);
+  };
+  for (const line of report.split('\n')) {
+    const lead = FINDING_LEAD.exec(line);
+    const item = LIST_ITEM.exec(line);
+    const depth = line.search(/\S/);
+    if (open?.canHead && open.blank) {
+      if (item && !lead) {
+        endHeading();
+        heading = { severity: open.severity, skip: open.skip, title: open.lines.join(' '), adopted: 0 };
+        open = null;
+        adopt(line.slice(item[0].length), depth);
+        continue;
+      }
+      if (line.trim()) close();
+    }
+    if (lead) {
+      close();
+      const label = readLabel(line, lead, files);
+      if (label.markdown) {
+        endHeading();
+        heading = { ...label, adopted: 0 };
+        continue;
+      }
+      if (heading && (item || heading.markdown)) heading.adopted += 1;
+      else endHeading();
+      open = { severity: label.severity, skip: label.skip, indent: item ? depth : null, canHead: label.canHead };
+      open.lines = [label.title, label.rest].filter(Boolean);
+      continue;
+    }
+    if (!line.trim()) {
+      if (open && (open.canHead || (heading && open.indent !== null))) open.blank = true;
+      else close();
+      continue;
+    }
+    if (/^#{1,6}\s/.test(line)) {
+      close();
+      endHeading();
+      continue;
+    }
+    if (open && (open.indent === null || depth > open.indent || (!item && !open.blank))) {
+      open.lines.push(line);
+      open.canHead = false;
+      continue;
+    }
+    close();
+    if (heading && item) adopt(line.slice(item[0].length), depth);
+    else if (heading?.markdown && /^(\*\*|__)/.test(line)) adopt(line, null);
+    else if (heading && !heading.markdown && depth === 0) endHeading();
+  }
+  close();
+  endHeading();
+  return out;
+}
+
 // Receipts cite absolute paths into the reviewer's worktree, partial paths and
 // bare filenames: a cited path is the tracked file sharing its longest tail, and
 // a tail two tracked files share names neither.
@@ -313,27 +467,46 @@ function locate(text, files) {
   return null;
 }
 
+/** The reviewer's report inside a substitute receipt: no template header, no marker. */
+function substituteReport(body, marker) {
+  return body.slice(0, marker.index).replace(SUBSTITUTE_HEADER, '');
+}
+
 function receiptFindings(receipt, files, index) {
-  const body = receipt.body ?? '';
+  const body = (receipt.body ?? '').replace(/\r\n/g, '\n');
   const substitute = SUBSTITUTE_RECEIPT.exec(body);
   const independent = substitute ? null : INDEPENDENT_RECEIPT.exec(body);
   if (substitute ? substitute[1] !== 'changes' : !independent || receiptClear(independent[1])) return [];
-  const prose = independent ? body.replace(independent[0], '\n') : body;
-  const located = receiptItems(prose)
-    .map((text) => ({ text, file: locate(text, files) }))
-    .filter((item) => item.file);
-  const items = located.length > 0 ? located : [{ text: prose.trim(), file: null }];
-  return items.map(({ text, file }) => {
-    const severity = /\bP([0-9])\b/.exec(text.slice(0, 40));
-    return {
-      reviewId: `receipt:${receipt.id ?? `#${index}`}`,
-      commentId: receipt.id,
-      createdAt: receipt.createdAt,
-      path: file,
-      body: text,
-      severity: severity ? Number(severity[1]) : null,
-    };
-  });
+  let prose;
+  let items;
+  if (substitute) {
+    prose = substituteReport(body, substitute);
+    items = substituteFindings(prose, files).map(({ severity, text }) => ({
+      text,
+      severity,
+      file: locate(text, files),
+    }));
+  } else {
+    prose = body.replace(independent[0], '\n');
+    items = receiptItems(prose)
+      .map((text) => ({ text, file: locate(text, files) }))
+      .filter((item) => item.file)
+      .map((item) => {
+        const severity = /\bP([0-9])\b/.exec(item.text.slice(0, 40));
+        return { ...item, severity: severity ? Number(severity[1]) : null };
+      });
+  }
+  // A substitute round with no finding still counts, but its notes are no
+  // evidence: their text would otherwise vouch for a seam the findings never named.
+  if (items.length === 0) items = [{ text: substitute ? NO_FINDING : prose.trim(), file: null, severity: null }];
+  return items.map(({ text, file, severity }) => ({
+    reviewId: `receipt:${receipt.id ?? `#${index}`}`,
+    commentId: receipt.id,
+    createdAt: receipt.createdAt,
+    path: file,
+    body: text,
+    severity,
+  }));
 }
 
 function trackedFiles(payload) {

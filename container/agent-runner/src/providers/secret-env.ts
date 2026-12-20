@@ -4,8 +4,8 @@
  * SDK-FREE: must not import `@anthropic-ai/claude-agent-sdk`, even transitively; sibling adapters and the
  * in-container `claude` review launcher import this without the SDK on their path.
  *
- * Container shells deliberately inherit the provider credential the container runs on (so headless `claude -p`,
- * `codex exec` and `opencode run` work). The credential boundary is scope (per-group rings, the URL-scoped git
+ * Container shells deliberately inherit the provider credential the container runs on (so headless `claude -p` and
+ * `codex exec` work). The credential boundary is scope (per-group rings, the URL-scoped git
  * helper, OneCLI proxy injection), not the bash env.
  */
 

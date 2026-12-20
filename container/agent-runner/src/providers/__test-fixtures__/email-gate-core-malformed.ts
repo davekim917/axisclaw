@@ -1,10 +1,7 @@
 /**
- * Malformed email-gate core: importable, exports evaluateEmailSend, but returns
- * a verdict with an UNKNOWN action ('bogus') for a real send. claude.ts's
- * createEmailGateHook must treat this as untrusted and fall back to the inline
- * fail-CLOSED evaluator (which gates an interactive send) — NOT let it slip
- * through the non-'gate' branch as an allow. Pointed at via setGuardCorePathsForTest({ emailGate }).
- * Regression fixture for codex #126 F2.
+ * Malformed email-gate core: importable, exports evaluateEmailSend, but returns a verdict with an UNKNOWN action
+ * ('bogus'). The hook must refuse the call rather than read the non-'gate' action as an allow. Pointed at via
+ * setGuardCorePathsForTest({ emailGate }).
  */
 export function evaluateEmailSend(
   _command: string,

@@ -24,7 +24,7 @@ it('keeps the runner and host fallback eligibility predicates identical', () => 
   const file = 'providers/provider-selection.ts';
   const host = fs.readFileSync(path.join(import.meta.dirname, file), 'utf8');
   const runner = fs.readFileSync(path.join(import.meta.dirname, '../container/agent-runner/src', file), 'utf8');
-  expect(host.slice(0, host.indexOf('export const TEST_ONLY_AGENT_PROVIDERS')).trim()).toBe(runner.trim());
+  expect(host.slice(0, host.indexOf('/**')).trim()).toBe(runner.trim());
 });
 
 describe('spawn-time provider fallback', () => {
@@ -40,29 +40,9 @@ describe('spawn-time provider fallback', () => {
   });
   afterEach(() => closeDb());
 
-  it('refuses an isolated provider in the group file even under a session pin', async () => {
-    await expect(
-      resolveSpawnProvider({
-        agentGroupId: GID,
-        sessionProvider: 'codex',
-        containerConfig: { provider: 'OpenCode2' },
-      }),
-    ).rejects.toThrow(/opencode2.*isolated tests/);
-  });
-
-  it('refuses an isolated session provider before host setup', async () => {
-    await expect(
-      resolveSpawnProvider({
-        agentGroupId: GID,
-        sessionProvider: 'OPENCODE2',
-        containerConfig: { provider: 'opencode' },
-      }),
-    ).rejects.toThrow(/opencode2.*isolated tests/);
-  });
-
-  it('skips an isolated fallback even during an outage', async () => {
+  it.each(['OpenCode2', 'OpenCode'])('skips a %s fallback even during an outage', async (fallbackProvider) => {
     await markProviderUnavailable(GID, 'codex', 'quota', { nowMs: NOW });
-    expect(await decide({ providerFallback: { provider: 'OpenCode2', model: 'sample/model' } })).toEqual({
+    expect(await decide({ providerFallback: { provider: fallbackProvider, model: 'sample/model' } })).toEqual({
       provider: 'codex',
       primaryProvider: 'codex',
       fallbackApplied: false,

@@ -1,3 +1,4 @@
+import type { AgentRuntime } from '../plugin-skill-discovery.js';
 import { OPENCODE_MODEL_SLUG_RE } from './model-vocabulary.js';
 
 export interface ProviderRuntimeContract {
@@ -8,12 +9,12 @@ export interface ProviderRuntimeContract {
   /** Runs Codex as the primary agent (persistent, session-local `~/.codex`) or as a peer (synthesized home). */
   codexHome: 'primary' | 'peer';
   skills: {
+    /** Selects the skills mirror's sub-plugin deny list. */
+    runtime: AgentRuntime;
     /** Loads plugin skills natively, so the skills mirror must not list them a second time. */
     nativePluginLoading: boolean;
     /** The mirror is the only skill delivery, so it also carries `user-invocable:false` helper skills. */
     mirrorIsSoleDelivery: boolean;
-    /** The runtime starts a skill on its own even when it sets `disable-model-invocation: true`, so the mirror leaves those invoke-only skills out. */
-    ignoresModelInvocationFlag: boolean;
   };
   /** `list_models` inventories this provider's slugs. */
   modelListing: boolean;
@@ -27,7 +28,7 @@ const PROVIDER_CONTRACTS: ReadonlyMap<string, ProviderRuntimeContract> = new Map
       channelDefaults: null,
       turnSpeedTier: false,
       codexHome: 'peer',
-      skills: { nativePluginLoading: false, mirrorIsSoleDelivery: false, ignoresModelInvocationFlag: false },
+      skills: { runtime: 'claude', nativePluginLoading: false, mirrorIsSoleDelivery: false },
       modelListing: false,
       modelSlugPattern: null,
     },
@@ -39,7 +40,7 @@ const PROVIDER_CONTRACTS: ReadonlyMap<string, ProviderRuntimeContract> = new Map
       },
       turnSpeedTier: true,
       codexHome: 'primary',
-      skills: { nativePluginLoading: true, mirrorIsSoleDelivery: false, ignoresModelInvocationFlag: false },
+      skills: { runtime: 'codex', nativePluginLoading: true, mirrorIsSoleDelivery: false },
       modelListing: false,
       modelSlugPattern: null,
     },
@@ -47,7 +48,7 @@ const PROVIDER_CONTRACTS: ReadonlyMap<string, ProviderRuntimeContract> = new Map
       channelDefaults: null,
       turnSpeedTier: false,
       codexHome: 'peer',
-      skills: { nativePluginLoading: false, mirrorIsSoleDelivery: true, ignoresModelInvocationFlag: true },
+      skills: { runtime: 'opencode', nativePluginLoading: false, mirrorIsSoleDelivery: true },
       modelListing: true,
       modelSlugPattern: OPENCODE_MODEL_SLUG_RE,
     },
@@ -55,7 +56,7 @@ const PROVIDER_CONTRACTS: ReadonlyMap<string, ProviderRuntimeContract> = new Map
       channelDefaults: null,
       turnSpeedTier: false,
       codexHome: 'peer',
-      skills: { nativePluginLoading: false, mirrorIsSoleDelivery: true, ignoresModelInvocationFlag: false },
+      skills: { runtime: 'opencode', nativePluginLoading: false, mirrorIsSoleDelivery: true },
       modelListing: false,
       modelSlugPattern: OPENCODE_MODEL_SLUG_RE,
     },
@@ -68,7 +69,7 @@ const PROVIDER_CONTRACTS: ReadonlyMap<string, ProviderRuntimeContract> = new Map
       turnSpeedTier: false,
       codexHome: 'peer',
       // The host renders agy's skills into ~/.gemini/config/skills; agy loads no plugin skills itself.
-      skills: { nativePluginLoading: false, mirrorIsSoleDelivery: true, ignoresModelInvocationFlag: false },
+      skills: { runtime: 'agy', nativePluginLoading: false, mirrorIsSoleDelivery: true },
       modelListing: false,
       modelSlugPattern: null,
     },
@@ -76,7 +77,7 @@ const PROVIDER_CONTRACTS: ReadonlyMap<string, ProviderRuntimeContract> = new Map
       channelDefaults: null,
       turnSpeedTier: false,
       codexHome: 'peer',
-      skills: { nativePluginLoading: false, mirrorIsSoleDelivery: false, ignoresModelInvocationFlag: false },
+      skills: { runtime: 'claude', nativePluginLoading: false, mirrorIsSoleDelivery: false },
       modelListing: false,
       modelSlugPattern: null,
     },

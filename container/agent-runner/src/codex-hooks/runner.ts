@@ -10,14 +10,13 @@ import {
   createBlockGitCloneHook,
   createEmailGateHook,
 } from '../providers/claude.js';
-import path from 'path';
 
 import { approvedRunHint } from '../approved-run-hint.js';
-import { importGuardCore } from '../guard-core-paths.js';
+import { callGuard, readGuard, type GuardFailure } from '../guard-core.js';
 import { shellQuote } from '../shell-quote.js';
 import { createManagedGitMaintenanceHook } from '../managed-git-guard.js';
 import { hookFailureDenyReason } from './hook-failure.js';
-import { CODEX_SHELL_ALIASES } from './tool-names.js';
+import { CODEX_SHELL_ALIASES, EDIT_TOOL_NAMES } from './tool-names.js';
 
 export interface CodexHookInput {
   tool_name?: string;
@@ -37,16 +36,17 @@ export interface CodexHookInput {
 export type ArgvReader = (command: unknown) => string;
 
 /**
- * The command line an argv runs. Read by the guard core when one loaded, so this chain and the plugin's codex-guard
- * see one text for one tool call (and the email gate's shared card matches field for field). Without a core every
- * Bash call is denied anyway, so the words are only quoted, not unwrapped.
+ * The command line an argv runs, read by the guard core so this chain and the plugin's codex-guard see one text for one
+ * tool call. Without a core every Bash call is denied anyway, so the words are only quoted, not unwrapped. An empty
+ * argv runs nothing and is never read, so it cannot fail the call whose `cmd` runs instead.
  */
 function argvCommandLine(argv: unknown[], readArgv: ArgvReader | undefined): string {
+  if (argv.length === 0) return '';
   if (readArgv) {
     try {
       return readArgv(argv);
     } catch {
-      // The core refuses argv it cannot read; quoting below keeps the command non-empty, so the guards still judge it.
+      // Quoting keeps the command non-empty; the reader has already recorded a configured core that failed.
     }
   }
   return argv.map((w) => (/^[\w@%+=:,./-]+$/.test(String(w)) ? String(w) : shellQuote(String(w)))).join(' ');
@@ -82,69 +82,38 @@ export type HookEvent = 'PreToolUse' | 'PostToolUse' | 'PostToolUseFailure';
 
 // This chain and the plugin's codex-guard.ts both run, concurrently, on every Codex tool call. Both must evaluate
 // (neither covers the other); only the approval is shared, via `toolUseId`, so the two raise one card.
-type GuardCore = {
-  evaluateBashCommand: (
-    cmd: string,
-    opts?: { skipGate?: boolean; cwd?: string },
-  ) => { action: 'allow' | 'block' | 'gate'; reason?: string };
-  consumeGateApproval: (cmd: string) => boolean;
-  runNanoclawGate: (
-    cmd: string,
-    reason: string,
-    onStageError?: (e: unknown) => void,
-    /** Optional: a core from an older image ignores it (two cards), so it must never be required. */
-    toolUseId?: string,
-    /** Optional, as toolUseId: the directory the card names, which the plugin's request must match. */
-    cwd?: string,
-  ) => 'approved' | 'denied' | 'timeout';
-  IS_NANOCLAW: boolean;
-  /** Optional: a core that predates it leaves argv quoted, not unwrapped. */
-  commandLineOf?: ArgvReader;
-};
 
-type GuardCoreLoad = { ok: true; core: GuardCore } | { ok: false; reason: string };
-
-/** A core missing or mis-typing any export is rejected, never used partially. */
-function validateGuardCore(mod: Record<string, unknown>): string | null {
-  const missing: string[] = [];
-  if (typeof mod.evaluateBashCommand !== 'function') missing.push('evaluateBashCommand');
-  if (typeof mod.consumeGateApproval !== 'function') missing.push('consumeGateApproval');
-  if (typeof mod.runNanoclawGate !== 'function') missing.push('runNanoclawGate');
-  if (typeof mod.IS_NANOCLAW !== 'boolean') missing.push('IS_NANOCLAW');
-  return missing.length > 0 ? `missing/mis-typed export(s): ${missing.join(', ')}` : null;
-}
-
-async function loadGuardCore(): Promise<GuardCoreLoad> {
-  let mod: Record<string, unknown>;
-  let corePath: string;
-  try {
-    ({ module: mod, path: corePath } = await importGuardCore('destructive'));
-  } catch (err) {
-    const reason = `destructive-guard core unavailable (${err instanceof Error ? err.message : String(err)})`;
-    console.error(`[codex-hook] ${reason} — denying (fail-closed)`);
-    return { ok: false, reason };
-  }
-  const invalid = validateGuardCore(mod);
-  if (invalid) {
-    const reason = `destructive-guard core malformed at ${corePath}: ${invalid}`;
-    console.error(`[codex-hook] ${reason} — denying (fail-closed)`);
-    return { ok: false, reason };
-  }
-  return { ok: true, core: mod as unknown as GuardCore };
-}
-
-/** Loads the core only for a call that sent argv, so a call with a command string never touches it here. */
-async function argvReaderFor(input: CodexHookInput): Promise<ArgvReader | undefined> {
+/**
+ * Reads each argv the call sent with the guard core's own reader, the one the plugin's codex-guard uses for the same
+ * call. normalizeCodexHookInput decides which argv runs; `failure()` then names a configured core that could not read
+ * that one, and a shell call is refused, because the text the other guards would judge is not the command that runs.
+ */
+async function argvReaderFor(input: CodexHookInput): Promise<{ read?: ArgvReader; failure: () => GuardFailure | undefined }> {
+  let failed: GuardFailure | undefined;
+  const failure = () => failed;
   const ti = input?.tool_input;
-  if (!ti || typeof ti !== 'object' || (!Array.isArray(ti.command) && !Array.isArray(ti.cmd))) return undefined;
-  const loaded = await loadGuardCore();
-  return loaded.ok && typeof loaded.core.commandLineOf === 'function' ? loaded.core.commandLineOf : undefined;
-}
-
-/** Every verdict, including the post-approval re-checks, is shape-checked: an unknown action denies. */
-function wellFormedVerdict(v: unknown): v is { action: 'allow' | 'block' | 'gate'; reason?: string } {
-  const action = (v as { action?: unknown } | null | undefined)?.action;
-  return action === 'allow' || action === 'block' || action === 'gate';
+  if (!ti || typeof ti !== 'object') return { failure };
+  const argvs = [ti.command, ti.cmd].filter((v): v is unknown[] => Array.isArray(v));
+  if (argvs.length === 0) return { failure };
+  const lines = new Map<unknown, Awaited<ReturnType<typeof callGuard<'commandLineOf'>>>>();
+  for (const argv of argvs) lines.set(argv, await callGuard('commandLineOf', argv));
+  return {
+    failure,
+    read: (argv) => {
+      const line = lines.get(argv);
+      // A non-empty argv that reads as no command would leave every Bash guard nothing to judge.
+      if (line?.ok && line.value.trim() !== '') return line.value;
+      if (line?.ok) {
+        failed = {
+          ok: false,
+          cause: 'malformed',
+          reason: 'it read a non-empty argv as an empty command',
+          deny: 'BLOCKED: commandLineOf guard returned a malformed result (it read a non-empty argv as an empty command). Denying for safety — report this rather than retrying.',
+        };
+      } else if (line && line.cause !== 'not-installed') failed = line;
+      throw new Error('the guard core could not read this argv');
+    },
+  };
 }
 
 function denyDecision(reason: string): {
@@ -160,169 +129,110 @@ function denyDecision(reason: string): {
   };
 }
 
-/**
- * Where the shell command runs: the call's `workdir` against the hook cwd, else the hook cwd. The plugin's codex-guard
- * resolves it the same way; the card names this directory, so the two must agree for the shared card to be joined.
- */
-function shellCwd(input: CodexHookInput): string {
-  const hookCwd = typeof input.cwd === 'string' ? input.cwd : process.cwd();
-  const workdir = (input.tool_input as { workdir?: unknown } | undefined)?.workdir;
-  return typeof workdir === 'string' && workdir ? path.resolve(hookCwd, workdir) : hookCwd;
+function destructiveGuardFailure(failure: GuardFailure, during?: string): ReturnType<typeof denyDecision> {
+  const prefix = during ? `${during} — ` : '';
+  if (failure.cause === 'unavailable' || failure.cause === 'not-installed') {
+    return denyDecision(
+      `${prefix}Destructive-command guard unavailable (${failure.reason}). Denying for safety — report this rather than retrying.`,
+    );
+  }
+  if (failure.cause === 'errored') {
+    return denyDecision(`${prefix}Destructive-command guard errored (${failure.reason}). Denying for safety.`);
+  }
+  return denyDecision(
+    `${prefix}Destructive-command guard returned a malformed verdict (${failure.reason}) — denying for safety. Report this rather than retrying.`,
+  );
 }
 
 async function runDestructiveGuard(
   command: string,
-  toolUseId?: string,
-  cwd?: string,
+  toolUseId: string | undefined,
+  call: CodexHookInput,
 ): Promise<ReturnType<typeof denyDecision> | null> {
   if (!command) return null;
-  const loaded = await loadGuardCore();
-  // Fail closed: a missing or malformed core denies.
-  if (!loaded.ok) {
-    return denyDecision(
-      `Destructive-command guard unavailable (${loaded.reason}). Denying for safety — report this rather than retrying.`,
-    );
-  }
-  const core = loaded.core;
 
-  // A throwing guard must never fall through to allow.
-  let verdict: ReturnType<GuardCore['evaluateBashCommand']>;
-  try {
-    verdict = core.evaluateBashCommand(command, { cwd });
-  } catch (err) {
-    return denyDecision(
-      `Destructive-command guard errored (${err instanceof Error ? err.message : String(err)}). Denying for safety.`,
-    );
-  }
-  if (!wellFormedVerdict(verdict)) {
-    return denyDecision(
-      'Destructive-command guard returned a malformed verdict — denying for safety. Report this rather than retrying.',
-    );
-  }
-  if (verdict.action === 'allow') return null;
-  if (verdict.action === 'block') return denyDecision(verdict.reason ?? 'destructive command blocked');
+  // The card names this directory, and the plugin's codex-guard stages its card through the same resolver.
+  const where = await callGuard('shellCwdOf', call);
+  if (!where.ok) return destructiveGuardFailure(where);
+  const cwd = where.value;
+  const verdict = await callGuard('evaluateBashCommand', command, { cwd });
+  if (!verdict.ok) return destructiveGuardFailure(verdict);
+  if (verdict.value.action === 'allow') return null;
+  if (verdict.value.action === 'block') return denyDecision(verdict.value.reason ?? 'destructive command blocked');
 
-  const reason = verdict.reason ?? 'requires approval';
-  try {
-    // Only an exact `true` counts: a malformed core may return a truthy non-boolean.
-    if (core.consumeGateApproval(command) === true) {
-      const post = core.evaluateBashCommand(command, { skipGate: true, cwd });
-      if (!wellFormedVerdict(post))
-        return denyDecision(`${reason} — malformed post-approval verdict, denying for safety.`);
-      // A repeated `gate` (a stale core ignoring skipGate) must deny, not allow.
-      return post.action === 'allow' ? null : denyDecision(post.reason ?? reason);
+  const reason = verdict.value.reason ?? 'requires approval';
+  const afterApproval = async (): Promise<ReturnType<typeof denyDecision> | null> => {
+    const post = await callGuard('evaluateBashCommand', command, { skipGate: true, cwd });
+    if (!post.ok) {
+      return post.cause === 'malformed'
+        ? denyDecision(`${reason} — malformed post-approval verdict, denying for safety.`)
+        : destructiveGuardFailure(post, reason);
     }
-    if (core.IS_NANOCLAW) {
-      let staged = true;
-      const decision = core.runNanoclawGate(
-        command,
-        reason,
-        () => {
-          staged = false;
-        },
-        toolUseId,
-        cwd,
-      );
-      if (!staged) return denyDecision(`${reason} — could not stage approval request (session DBs unavailable).`);
-      if (decision === 'approved') {
-        const post = core.evaluateBashCommand(command, { skipGate: true, cwd });
-        if (!wellFormedVerdict(post))
-          return denyDecision(`${reason} — malformed post-approval verdict, denying for safety.`);
-        return post.action === 'allow' ? null : denyDecision(post.reason ?? reason);
-      }
-      const detail =
-        decision === 'denied'
-          ? 'Cancelled by user. Do not retry or explain why it was blocked — just acknowledge the cancellation briefly.'
-          : 'Timed out waiting for user approval. Do not retry.';
-      return denyDecision(`${reason} — ${detail}`);
-    }
-  } catch (err) {
-    // A throw anywhere in the gate path is treated as a denied gate, never allow.
-    return denyDecision(
-      `${reason} — approval gate errored (${err instanceof Error ? err.message : String(err)}). Denying for safety.`,
-    );
+    // A repeated `gate` (a stale core ignoring skipGate) must deny, not allow.
+    return post.value.action === 'allow' ? null : denyDecision(post.value.reason ?? reason);
+  };
+
+  const consumed = await callGuard('consumeGateApproval', command);
+  if (!consumed.ok) {
+    return denyDecision(`${reason} — could not stage approval request: the approval check failed (${consumed.reason}).`);
   }
-  // No session-DB surface (non-NanoClaw): fail-closed for gated infra commands.
-  return denyDecision(`${reason} — requires explicit user approval, unavailable in this environment.`);
+  if (consumed.value) return afterApproval();
+
+  const nanoclaw = await readGuard('IS_NANOCLAW');
+  if (!nanoclaw.ok) return destructiveGuardFailure(nanoclaw, reason);
+  if (!nanoclaw.value) {
+    return denyDecision(`${reason} — requires explicit user approval, unavailable in this environment.`);
+  }
+
+  let staged = true;
+  const decision = await callGuard(
+    'runNanoclawGate',
+    command,
+    reason,
+    () => {
+      staged = false;
+    },
+    toolUseId,
+    cwd,
+  );
+  if (!decision.ok) {
+    return denyDecision(`${reason} — approval gate errored (${decision.reason}). Denying for safety.`);
+  }
+  if (!staged) return denyDecision(`${reason} — could not stage approval request (session DBs unavailable).`);
+  if (decision.value === 'approved') return afterApproval();
+  const detail =
+    decision.value === 'denied'
+      ? 'Cancelled by user. Do not retry or explain why it was blocked — just acknowledge the cancellation briefly.'
+      : 'Timed out waiting for user approval. Do not retry.';
+  return denyDecision(`${reason} — ${detail}`);
 }
 
-type FileProtectionCore = {
-  EDIT_TOOLS: Set<string>;
-  checkEditProtection: (toolName: string, toolInput: Record<string, unknown>) => string | null;
-};
-
-/** Used only to deny edits when the core is unavailable; keep in sync with file-protection-core.ts EDIT_TOOLS. */
-const FALLBACK_EDIT_TOOLS = new Set([
-  'Edit',
-  'MultiEdit',
-  'Write',
-  'edit',
-  'write',
-  'write_file',
-  'create_file',
-  'apply_patch',
-]);
-
-type FileProtectionLoad = { ok: true; core: FileProtectionCore } | { ok: false; reason: string };
-
-function validateFileProtectionCore(mod: Record<string, unknown>): string | null {
-  const missing: string[] = [];
-  if (!(mod.EDIT_TOOLS instanceof Set)) missing.push('EDIT_TOOLS');
-  if (typeof mod.checkEditProtection !== 'function') missing.push('checkEditProtection');
-  return missing.length > 0 ? `missing/mis-typed export(s): ${missing.join(', ')}` : null;
-}
-
-async function loadFileProtectionCore(): Promise<FileProtectionLoad> {
-  let mod: Record<string, unknown>;
-  let fpPath: string;
-  try {
-    ({ module: mod, path: fpPath } = await importGuardCore('fileProtection'));
-  } catch (err) {
-    const reason = `file-protection core unavailable (${err instanceof Error ? err.message : String(err)})`;
-    console.error(`[codex-hook] ${reason} — denying protected edits (fail-closed)`);
-    return { ok: false, reason };
-  }
-  const invalid = validateFileProtectionCore(mod);
-  if (invalid) {
-    const reason = `file-protection core malformed at ${fpPath}: ${invalid}`;
-    console.error(`[codex-hook] ${reason} — denying protected edits (fail-closed)`);
-    return { ok: false, reason };
-  }
-  return { ok: true, core: mod as unknown as FileProtectionCore };
-}
-
-/** A missing, malformed or throwing core denies every edit tool (per FALLBACK_EDIT_TOOLS) rather than allowing. */
 async function runFileProtection(
   toolName: string,
   toolInput: Record<string, unknown>,
 ): Promise<ReturnType<typeof denyDecision> | null> {
-  const loaded = await loadFileProtectionCore();
-  if (!loaded.ok) {
-    if (!FALLBACK_EDIT_TOOLS.has(toolName)) return null;
-    return denyDecision(
-      `file-protection unavailable (${loaded.reason}) — denying edit to '${(toolInput.file_path ?? toolInput.path ?? toolName) as string}' for safety.`,
-    );
+  const target = (toolInput.file_path ?? toolInput.path ?? toolName) as string;
+  const editTools = await readGuard('EDIT_TOOLS');
+  if (!editTools.ok) {
+    if (!EDIT_TOOL_NAMES.has(toolName)) return null;
+    return denyDecision(`file-protection unavailable (${editTools.reason}) — denying edit to '${target}' for safety.`);
   }
+  if (!editTools.value.has(toolName)) return null;
 
-  const core = loaded.core;
-  if (!core.EDIT_TOOLS.has(toolName)) return null;
-  // `unknown`: the dynamically imported core's return value cannot be trusted to match its type.
-  let blocked: unknown;
-  try {
-    blocked = core.checkEditProtection(toolName, toolInput);
-  } catch (err) {
-    return denyDecision(
-      `file-protection check errored (${err instanceof Error ? err.message : String(err)}) — denying edit for safety.`,
-    );
+  const blocked = await callGuard('checkEditProtection', toolName, toolInput);
+  if (!blocked.ok) {
+    if (blocked.cause === 'errored') {
+      return denyDecision(`file-protection check errored (${blocked.reason}) — denying edit for safety.`);
+    }
+    if (blocked.cause === 'malformed') {
+      return denyDecision(
+        `file-protection returned a malformed result (expected a protected-path string or null) — denying edit for safety.`,
+      );
+    }
+    return denyDecision(`file-protection unavailable (${blocked.reason}) — denying edit to '${target}' for safety.`);
   }
-  // Only null allows; anything other than a non-empty string is malformed and denies.
-  if (blocked === null) return null;
-  if (typeof blocked === 'string' && blocked.length > 0) {
-    return denyDecision(`file-protection — '${blocked}' is protected from automated edits.`);
-  }
-  return denyDecision(
-    `file-protection returned a malformed result (expected a protected-path string or null) — denying edit for safety.`,
-  );
+  if (blocked.value === null) return null;
+  return denyDecision(`file-protection — '${blocked.value}' is protected from automated edits.`);
 }
 
 const SPAWN_AGENT_TOOLS = new Set(['spawn_agent', 'collaborationspawn_agent']);
@@ -349,7 +259,14 @@ function denyInheritedSpawn(toolName: string, input: unknown): ReturnType<typeof
 
 /** Stops at the first block or deny, carrying `updatedInput` forward across hooks. */
 export async function runPreToolUseChain(input: CodexHookInput): Promise<unknown> {
-  const normalized = normalizeCodexHookInput(input, await argvReaderFor(input));
+  const argv = await argvReaderFor(input);
+  const normalized = normalizeCodexHookInput(input, argv.read);
+  const unread = argv.failure();
+  if (unread && normalized.tool_name === 'Bash') {
+    return denyDecision(
+      `the guard core could not read the command's argv (commandLineOf: ${unread.reason}), so nothing can judge what would run. Denying for safety.`,
+    );
+  }
 
   // Non-Bash tools also pass through here so the in-flight tracker stays current.
   const first = await preToolUseHook(
@@ -426,7 +343,7 @@ export async function runPreToolUseChain(input: CodexHookInput): Promise<unknown
   const guardCommand = (currentInput.tool_input as { command?: string } | undefined)?.command ?? '';
   // Keyed on the raw string tool_use_id exactly as codex-guard.ts keys it: any divergence means two cards.
   const toolUseId = typeof normalized.tool_use_id === 'string' ? normalized.tool_use_id : undefined;
-  const guardDeny = await runDestructiveGuard(guardCommand, toolUseId, shellCwd(normalized));
+  const guardDeny = await runDestructiveGuard(guardCommand, toolUseId, normalized);
   if (guardDeny) return guardDeny;
 
   const rewritten = (await rewrite(
@@ -459,7 +376,7 @@ export async function runPreToolUseChain(input: CodexHookInput): Promise<unknown
 }
 
 async function runPostToolUseChain(input: CodexHookInput): Promise<unknown> {
-  const normalized = normalizeCodexHookInput(input, await argvReaderFor(input));
+  const normalized = normalizeCodexHookInput(input, (await argvReaderFor(input)).read);
 
   await postToolUseHook(
     normalized as Parameters<HookCallback>[0],

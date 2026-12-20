@@ -1,4 +1,7 @@
 export const NO_PROXY_KEYS = ['NO_PROXY', 'no_proxy'] as const;
+
+/** What OpenCode sends as the provider key; the OneCLI gateway overwrites it with the vault secret for that host. */
+export const OPENCODE_GATEWAY_API_KEY = 'placeholder';
 type Parsing = 'legacy' | 'strict';
 type Environment = Record<string, string>;
 

@@ -6,7 +6,8 @@ import zlib from 'node:zlib';
 import { afterEach, describe, expect, it } from 'vitest';
 
 import { enforceHermeticity } from '../src/test-hermeticity.js';
-import { parseZonedInstant, scanLogWindow } from './log-window.js';
+import { scanLogWindow } from '../src/log-window.js';
+import { parseZonedInstant } from './log-window.js';
 
 enforceHermeticity();
 

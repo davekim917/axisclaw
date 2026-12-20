@@ -14,7 +14,7 @@ import { CONTAINER_RUNTIME_BIN, runRuntime } from './container-runtime.js';
 import { retireLegacySessionCreds } from './legacy-session-creds.js';
 import { allowSubprocess } from './test-hermeticity.js';
 
-// Opt-in: it starts a real container from the install's agent image, which CI does not build.
+// Opt-in: it starts a real container from an agent image. The nightly ci-full sandbox-tests job builds one and runs it.
 describe.skipIf(process.env.NANOCLAW_DOCKER_TESTS !== '1')('retireLegacySessionCreds in a real container', () => {
   // A worktree derives its own image name; this names an agent image that exists on the machine.
   const image = process.env.NANOCLAW_DOCKER_TEST_IMAGE ?? CONTAINER_IMAGE;

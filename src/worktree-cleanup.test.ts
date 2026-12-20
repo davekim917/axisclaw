@@ -21,6 +21,8 @@ const state = vi.hoisted(() => ({
   trashDir: '',
   afterGit: null as null | ((args: readonly string[], cwd: string) => void),
   afterTrash: null as null | (() => void),
+  /** The session inventory query throws, as a central DB that cannot be read would. */
+  inventoryFails: false,
 }));
 
 // The GC's removal is `/usr/bin/trash` (TRASH_BIN in worktree-cleanup.ts).
@@ -56,9 +58,10 @@ vi.mock('child_process', async (importOriginal) => {
 const proofHarness = vi.hoisted(() => ({ requests: [] as string[] }));
 // The sandbox is proved in checkout-proof-worker.test.ts and the docker test; here the same proof runs in-process
 // against the fixtures, so these tests keep checking what cleanup decides from it.
+const linkedHarness = vi.hoisted(() => ({ requests: [] as Array<{ op: string; worktree?: string }> }));
 vi.mock('./linked-worktree-sandbox.js', async (importOriginal) => {
   const { withInProcessLinkedOps } = await import('./test-fixtures/linked-worktree-in-process.js');
-  return withInProcessLinkedOps(await importOriginal(), []);
+  return withInProcessLinkedOps(await importOriginal(), linkedHarness.requests);
 });
 
 vi.mock('./checkout-proof-worker.js', async (importOriginal) => {
@@ -89,7 +92,14 @@ vi.mock('./container-runner.js', async (importOriginal) => ({
 }));
 vi.mock('./db/connection.js', async (importOriginal) => ({
   ...(await importOriginal<typeof import('./db/connection.js')>()),
-  getRawDb: () => ({ prepare: () => ({ all: () => state.rows }) }),
+  getRawDb: () => ({
+    prepare: () => ({
+      all: () => {
+        if (state.inventoryFails) throw new Error('central DB unreadable');
+        return state.rows;
+      },
+    }),
+  }),
 }));
 // The GC's reclaim gate reads outbound state through the mailbox module's
 // read-only session (it is synchronous; the seam's session() is not), so that
@@ -139,6 +149,7 @@ import {
   runWorktreeCleanupOnce,
   type GcCandidate,
   type GcReport,
+  ORPHAN_LINKED_WORKTREES_FILE,
 } from './worktree-cleanup.js';
 import {
   canonicalRepoDir,
@@ -248,6 +259,7 @@ beforeEach(() => {
   state.tools.clear();
   state.continuations.clear();
   state.unreadable.clear();
+  state.inventoryFails = false;
   state.mounts = [];
   state.trashed = [];
   state.afterTrash = null;
@@ -559,6 +571,201 @@ describe('per-topic linked worktree cleanup', () => {
       expect(fs.existsSync(infra)).toBe(true);
     },
   );
+
+  const orphanWarning =
+    'Worktree cleanup: linked worktree has no canonical it can be served from; kept and listed for an operator';
+  const orphanList = () => path.join(state.dataDir, ORPHAN_LINKED_WORKTREES_FILE);
+  const listed = () => JSON.parse(fs.readFileSync(orphanList(), 'utf8')).orphans;
+  const warnings = () => vi.mocked(log.warn).mock.calls.filter(([message]) => message === orphanWarning);
+
+  it('keeps a linked worktree whose canonical is gone, lists it once for an operator, and never asks the sandbox', async () => {
+    const fixture = repositoryFixture();
+    fs.rmSync(fixture.canonical, { recursive: true, force: true });
+    linkedHarness.requests.length = 0;
+
+    await runWorktreeCleanupOnce(state.dataDir);
+    const first = listed();
+    await runWorktreeCleanupOnce(state.dataDir);
+
+    expect(fs.existsSync(fixture.worktree)).toBe(true);
+    expect(linkedHarness.requests.filter((request) => request.worktree === fixture.worktree)).toEqual([]);
+    expect(first).toEqual([
+      {
+        kind: 'orphan-linked-worktree',
+        reason: 'no-canonical',
+        worktreePath: fixture.worktree,
+        canonical: fixture.canonical,
+        gitdir: expect.stringContaining(path.join(fixture.canonical, '.git', 'worktrees')),
+        firstSeen: expect.any(String),
+      },
+    ]);
+    expect(listed()).toEqual(first);
+    expect(warnings()).toHaveLength(1);
+    expect(log.info).toHaveBeenCalledWith(
+      'Worktree cleanup: pass complete',
+      expect.objectContaining({ orphanLinkedWorktrees: 1 }),
+    );
+
+    // Gone from the disk, gone from the list.
+    fs.rmSync(fixture.worktree, { recursive: true, force: true });
+    await runWorktreeCleanupOnce(state.dataDir);
+    expect(listed()).toEqual([]);
+  });
+
+  it('names a worktree whose directory names another repository as still registered there, not as an orphan', async () => {
+    const fixture = repositoryFixture();
+    const renamed = path.join(path.dirname(fixture.worktree), 'repo-a-review');
+    git(fixture.canonical, ['worktree', 'move', fixture.worktree, renamed]);
+
+    await runWorktreeCleanupOnce(state.dataDir);
+
+    expect(fs.existsSync(renamed)).toBe(true);
+    expect(listed()).toEqual([expect.objectContaining({ reason: 'canonical-elsewhere', worktreePath: renamed })]);
+  });
+
+  it('names a gitfile that points into a container as unresolvable here', async () => {
+    const fixture = repositoryFixture();
+    fs.rmSync(fixture.canonical, { recursive: true, force: true });
+    fs.writeFileSync(path.join(fixture.worktree, '.git'), 'gitdir: /workspace/repos/repo-a/.git/worktrees/repo-a\n');
+
+    await runWorktreeCleanupOnce(state.dataDir);
+
+    expect(listed()).toEqual([
+      expect.objectContaining({
+        reason: 'gitdir-unresolvable',
+        gitdir: '/workspace/repos/repo-a/.git/worktrees/repo-a',
+      }),
+    ]);
+  });
+
+  it('lists an orphan even while it is in use, since the check comes before every refusal', async () => {
+    const fixture = repositoryFixture();
+    fs.rmSync(fixture.canonical, { recursive: true, force: true });
+    const now = new Date();
+    fs.utimesSync(fixture.worktree, now, now);
+
+    await runWorktreeCleanupOnce(state.dataDir);
+
+    expect(listed()).toEqual([expect.objectContaining({ worktreePath: fixture.worktree })]);
+  });
+
+  const couldNotWrite = () =>
+    vi
+      .mocked(log.warn)
+      .mock.calls.filter(([message]) => message === 'Worktree cleanup: could not write the orphan list');
+
+  it('carries listed orphans through a pass with an unreadable root, without freezing the list or warning again', async () => {
+    const fixture = repositoryFixture();
+    fs.rmSync(fixture.canonical, { recursive: true, force: true });
+    await runWorktreeCleanupOnce(state.dataDir);
+    const first = listed();
+    const listMtime = fs.statSync(orphanList()).mtimeMs;
+    const root = topicWorktreesDir(fixture.workUnit, state.dataDir);
+    fs.chmodSync(root, 0o000);
+    try {
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      await runWorktreeCleanupOnce(state.dataDir);
+      // Rewritten, not frozen: the carried entry survived a probe that could not see it.
+      expect(fs.statSync(orphanList()).mtimeMs).toBeGreaterThan(listMtime);
+      expect(listed()).toEqual(first);
+    } finally {
+      fs.chmodSync(root, 0o755);
+    }
+
+    expect(couldNotWrite()).toEqual([]);
+    expect(warnings()).toHaveLength(1);
+  });
+
+  it('carries listed orphans through a pass where a target failed', async () => {
+    const fixture = repositoryFixture();
+    fs.rmSync(fixture.canonical, { recursive: true, force: true });
+    await runWorktreeCleanupOnce(state.dataDir);
+    const first = listed();
+    // The workgroup's repositories dir replaced by a file: the canonical check fails with ENOTDIR, not ENOENT.
+    const workgroupRepos = path.dirname(fixture.canonical);
+    fs.rmSync(workgroupRepos, { recursive: true, force: true });
+    fs.writeFileSync(workgroupRepos, 'not a directory\n');
+
+    await runWorktreeCleanupOnce(state.dataDir);
+
+    expect(log.info).toHaveBeenLastCalledWith(
+      'Worktree cleanup: pass complete',
+      expect.objectContaining({ skipped: 1 }),
+    );
+    expect(listed()).toEqual(first);
+    expect(warnings()).toHaveLength(1);
+  });
+
+  it('carries listed orphans through a pass whose session inventory failed', async () => {
+    const fixture = repositoryFixture();
+    fs.rmSync(fixture.canonical, { recursive: true, force: true });
+    await runWorktreeCleanupOnce(state.dataDir);
+    const first = listed();
+    state.inventoryFails = true;
+
+    await runWorktreeCleanupOnce(state.dataDir);
+
+    expect(listed()).toEqual(first);
+    expect(warnings()).toHaveLength(1);
+  });
+
+  it('classifies a gitfile an agent pointed at an unreadable path instead of failing the target every pass', async () => {
+    const fixture = repositoryFixture();
+    fs.rmSync(fixture.canonical, { recursive: true, force: true });
+    fs.writeFileSync(path.join(fixture.worktree, '.git'), 'gitdir: .git/x\n');
+
+    await runWorktreeCleanupOnce(state.dataDir);
+    await runWorktreeCleanupOnce(state.dataDir);
+
+    expect(listed()).toEqual([
+      expect.objectContaining({ reason: 'gitdir-unresolvable', worktreePath: fixture.worktree }),
+    ]);
+    expect(warnings()).toHaveLength(1);
+    expect(log.info).toHaveBeenLastCalledWith(
+      'Worktree cleanup: pass complete',
+      expect.objectContaining({ skipped: 0 }),
+    );
+  });
+
+  it("names a worktree moved away from its registration's path as registration-gone", async () => {
+    const fixture = repositoryFixture();
+    const moved = path.join(path.dirname(fixture.worktree), 'repo-a-moved');
+    fs.renameSync(fixture.worktree, moved);
+
+    await runWorktreeCleanupOnce(state.dataDir);
+
+    expect(listed()).toEqual([expect.objectContaining({ reason: 'registration-gone', worktreePath: moved })]);
+  });
+
+  it('names a worktree with no readable gitfile as gitfile-unreadable', async () => {
+    const fixture = repositoryFixture();
+    fs.rmSync(fixture.canonical, { recursive: true, force: true });
+    fs.writeFileSync(path.join(fixture.worktree, '.git'), 'not a gitfile\n');
+
+    await runWorktreeCleanupOnce(state.dataDir);
+
+    expect(listed()).toEqual([expect.objectContaining({ reason: 'gitfile-unreadable', gitdir: null })]);
+  });
+
+  it('does not call a worktree registered because its gitfile names some existing path', async () => {
+    const fixture = repositoryFixture();
+    fs.rmSync(fixture.canonical, { recursive: true, force: true });
+    fs.writeFileSync(path.join(fixture.worktree, '.git'), 'gitdir: /etc\n');
+
+    await runWorktreeCleanupOnce(state.dataDir);
+
+    expect(listed()).toEqual([expect.objectContaining({ reason: 'gitdir-unresolvable', gitdir: '/etc' })]);
+  });
+
+  it('rewrites a corrupt list instead of failing on it every pass', async () => {
+    const fixture = repositoryFixture();
+    fs.rmSync(fixture.canonical, { recursive: true, force: true });
+    fs.writeFileSync(orphanList(), JSON.stringify({ orphans: [null, { worktreePath: 7 }] }));
+
+    await runWorktreeCleanupOnce(state.dataDir);
+
+    expect(listed()).toEqual([expect.objectContaining({ worktreePath: fixture.worktree })]);
+  });
 
   it('keeps collecting after a target fails, and reports the skip', async () => {
     const failing = repositoryFixture('thread-1', 'repo-a');

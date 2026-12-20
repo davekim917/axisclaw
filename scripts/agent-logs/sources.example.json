@@ -1,0 +1,8 @@
+{
+  "sources": [
+    { "repository": "example-org/agent-host", "records": ["merged-pull-requests", "review-notes", "closed-issues"] },
+    { "repository": "example-org/agent-skills", "records": ["merged-pull-requests", "closed-issues", "skill-history"] },
+    { "workgroup": "example-retail", "records": ["memory", "analytics-verify", "review-notes"] },
+    { "hostMemory": "/srv/example-host/memory", "records": ["feedback", "project", "hub"] }
+  ]
+}

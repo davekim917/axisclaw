@@ -3,7 +3,15 @@ import os from 'os';
 import path from 'path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
-import { isWorktreeLocked, isRegenerableNodeModules, type WorkspaceImporterCheck } from './checkout-proof.js';
+import { execFileSync } from 'child_process';
+
+import {
+  GITFILE_MAX_BYTES,
+  isRegenerableNodeModules,
+  isWorktreeLocked,
+  linkedCanonicalGitDir,
+  type WorkspaceImporterCheck,
+} from './checkout-proof.js';
 
 const WORKSPACE: WorkspaceImporterCheck = { lockfileMaxBytes: 1024 * 1024 };
 
@@ -179,5 +187,58 @@ describe('isWorktreeLocked', () => {
     } finally {
       fs.rmSync(base, { recursive: true, force: true });
     }
+  });
+});
+
+describe('linkedCanonicalGitDir', () => {
+  let root: string;
+
+  beforeEach(() => {
+    root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'nc-linked-canonical-')));
+  });
+
+  afterEach(() => {
+    fs.rmSync(root, { recursive: true, force: true });
+  });
+
+  const gitfile = (dir: string, body: string) => {
+    fs.mkdirSync(dir, { recursive: true });
+    fs.writeFileSync(path.join(dir, '.git'), body);
+    return dir;
+  };
+
+  it("names the canonical's .git from a linked worktree's gitfile, read as a file", () => {
+    const canonical = path.join(root, 'canonical');
+    fs.mkdirSync(canonical);
+    execFileSync('git', ['init', '-q', '-b', 'main'], { cwd: canonical });
+    execFileSync('git', ['-c', 'user.email=t@t', '-c', 'user.name=t', 'commit', '-q', '--allow-empty', '-m', 'a'], {
+      cwd: canonical,
+    });
+    const worktree = path.join(root, 'topic', 'app');
+    execFileSync('git', ['worktree', 'add', '-q', '--detach', worktree], { cwd: canonical });
+
+    expect(linkedCanonicalGitDir(worktree)).toBe(path.join(canonical, '.git'));
+  });
+
+  it('resolves a relative gitdir against the worktree', () => {
+    const worktree = gitfile(path.join(root, 'topic', 'app'), 'gitdir: ../../canonical/.git/worktrees/app\n');
+
+    expect(linkedCanonicalGitDir(worktree)).toBe(path.join(root, 'canonical', '.git'));
+  });
+
+  it.each([
+    ['a clone, whose .git is a directory', (dir: string) => fs.mkdirSync(path.join(dir, '.git'), { recursive: true })],
+    ['an admin dir outside a worktrees/ directory', (dir: string) => gitfile(dir, 'gitdir: /elsewhere/admin/app\n')],
+    ['a gitfile with no gitdir line', (dir: string) => gitfile(dir, 'not a gitfile\n')],
+    [
+      'an oversized gitfile',
+      (dir: string) => gitfile(dir, `gitdir: /c/.git/worktrees/app\n${'#'.repeat(GITFILE_MAX_BYTES)}`),
+    ],
+    ['no .git at all', (dir: string) => fs.mkdirSync(dir, { recursive: true })],
+  ])('names nothing for %s', (_label, arrange) => {
+    const dir = path.join(root, 'checkout');
+    arrange(dir);
+
+    expect(linkedCanonicalGitDir(dir)).toBeNull();
   });
 });

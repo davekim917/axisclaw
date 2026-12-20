@@ -65,8 +65,9 @@ case " $* " in *" --json "*) json=1 ;; esac
 acted=0
 case ":$FAKE_ACTED:" in *":$CODEX_HOME:"*) acted=1 ;; esac
 id=$(printf '0000aaaa-0000-0000-0000-%012d' "$$$RANDOM")
+[ -n "\${FAKE_NO_SESSION_ID:-}" ] && set -- --json "$@"
 case " $* " in
-  *" --json "*) printf '{"type":"thread.started","thread_id":"%s"}\\n' "$id" ;;
+  *" --json "*) [ -n "\${FAKE_NO_SESSION_ID:-}" ] || printf '{"type":"thread.started","thread_id":"%s"}\\n' "$id" ;;
   *" --color "*) printf '\\033[1msession id:\\033[0m %s\\n' "$id" >&2 ;;
   *) echo "session id: $id" >&2 ;;
 esac
@@ -75,12 +76,14 @@ case " $* " in
   *)
     mkdir -p "$CODEX_HOME/sessions/2026/11/04"
     rollout="$CODEX_HOME/sessions/2026/11/04/rollout-2026-11-04T00-00-00-$id.jsonl"
+    if [ -n "\${FAKE_UNREADABLE:-}" ]; then trap 'rm -f "$rollout"; mkdir "$rollout"' EXIT; fi
     if [ -n "\${FAKE_STRAY:-}" ]; then
       echo '{"timestamp":"t","type":"response_item","payload":{"type":"message"}}' >"$CODEX_HOME/sessions/2026/11/04/rollout-2026-11-04T00-00-09-stray.jsonl"
       rollout=/dev/null
     fi
     {
       printf '{"timestamp":"t","type":"session_meta","payload":{"id":"%s","session_id":"%s"}}\\n' "$id" "$id"
+      echo '{"timestamp":"t","type":"response_item","payload":{"type":"additional_tools","tools":[]}}'
       echo '{"timestamp":"t","type":"response_item","payload":{"type":"message","role":"developer","content":[]}}'
       echo '{"timestamp":"t","type":"response_item","payload":{"type":"message","role":"user","content":[]}}'
       echo '{"timestamp":"t","type":"event_msg","payload":{"type":"task_started"}}'
@@ -132,6 +135,36 @@ case ":$FAKE_BROKEN:" in
     fi
     exit 1 ;;
 esac
+if [ -n "\${FAKE_REFUSE_TIMES:-}" ]; then
+  refused=$(cat "$FAKE_LOG.refusals" 2>/dev/null || echo 0)
+  answer="verdict from $CODEX_HOME"
+  if [ "$refused" -lt "$FAKE_REFUSE_TIMES" ]; then
+    echo $((refused + 1)) >"$FAKE_LOG.refusals"
+    answer="\${FAKE_REFUSAL:-I can’t execute shell commands in this session.}"
+  fi
+  if [ -n "\${FAKE_THEN_FAIL:-}" ] && [ "$refused" -ge "$FAKE_REFUSE_TIMES" ]; then
+    echo "ERROR: The model is not supported" >&2
+    exit 1
+  fi
+  prompt="$stdin"
+  [ -n "$prompt" ] || prompt="\${@: -1}"
+  if [ -n "\${rollout:-}" ] && [ "$refused" -ge "$FAKE_REFUSE_TIMES" ]; then
+    echo '{"timestamp":"t","type":"response_item","payload":{"type":"custom_tool_call","name":"exec"}}' >>"$rollout"
+  fi
+  if [ -n "\${rollout:-}" ]; then
+    node -e 'const fs = require("fs"); const [file, prompt, answer] = process.argv.slice(1); const line = (role, text) => JSON.stringify({ timestamp: "t", type: "response_item", payload: { type: "message", role, content: [{ type: role === "user" ? "input_text" : "output_text", text }] } }) + "\\n"; fs.appendFileSync(file, line("user", prompt) + line("assistant", answer));' "$rollout" "$prompt" "$answer"
+  fi
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      -o|--output-last-message) printf '%s\\n' "$answer" >"$2"; shift ;;
+      --output-last-message=*) printf '%s\\n' "$answer" >"\${1#--output-last-message=}" ;;
+      -o?*) printf '%s\\n' "$answer" >"\${1#-o}" ;;
+    esac
+    shift
+  done
+  printf '%s\\n' "$answer"
+  exit 0
+fi
 echo "verdict from $CODEX_HOME"
 `;
 
@@ -183,6 +216,11 @@ function run(
     stdin?: string;
     extraEnv?: Record<string, string>;
     entry?: string;
+    refuseTimes?: number;
+    refusal?: string;
+    thenFail?: boolean;
+    unreadable?: boolean;
+    noSessionId?: boolean;
   } = {},
 ) {
   const at = (name: string) => path.join(ctx.home, name);
@@ -214,6 +252,11 @@ function run(
       ...(env.codexHome ? { CODEX_HOME: at(env.codexHome) } : {}),
       ...(env.echo ? { FAKE_ECHO: env.echo } : {}),
       ...(env.locale ? { LC_ALL: env.locale } : {}),
+      ...(env.refuseTimes !== undefined ? { FAKE_REFUSE_TIMES: String(env.refuseTimes) } : {}),
+      ...(env.refusal ? { FAKE_REFUSAL: env.refusal } : {}),
+      ...(env.thenFail ? { FAKE_THEN_FAIL: '1' } : {}),
+      ...(env.unreadable ? { FAKE_UNREADABLE: '1' } : {}),
+      ...(env.noSessionId ? { FAKE_NO_SESSION_ID: '1' } : {}),
       ...env.extraEnv,
     },
   });
@@ -307,6 +350,141 @@ describe('codex-exec.sh', () => {
     expect(r.stdout).toBe(`verdict from ${path.join(ctx.home, '.codex-secondary')}\n`);
     expect(r.stderr).toContain(`rerunning with CODEX_HOME=${path.join(ctx.home, '.codex-secondary')}`);
     expect(r.stderr).toContain(`codex-exec: account=${path.join(ctx.home, '.codex-secondary')} exit=0`);
+  });
+
+  it('reruns a turn that refused its tools in a fresh session on the same account, and prints only the answer that ran', () => {
+    const ctx = setup(['.codex', '.codex-secondary']);
+    const r = run(ctx, ['review the diff in /w'], { refuseTimes: 1 });
+    expect(r.status).toBe(0);
+    expect(r.calls.map((c) => c.home)).toEqual(['.codex', '.codex']);
+    expect(r.stdout).toBe(`verdict from ${path.join(ctx.home, '.codex')}\n`);
+    expect(r.stderr).toContain('rerunning in a fresh session on the same account (1 of 2)');
+  });
+
+  it.each([
+    ['-o', (last: string) => ['-o', last]],
+    ['--output-last-message=', (last: string) => [`--output-last-message=${last}`]],
+    ['-o<path>', (last: string) => [`-o${last}`]],
+  ] as const)('exits 14 with no answer after three refusing turns (%s)', (_form, lastArgs) => {
+    const ctx = setup(['.codex', '.codex-secondary']);
+    const last = path.join(ctx.root, 'last.md');
+    const r = run(ctx, [...lastArgs(last), 'review the diff in /w'], { refuseTimes: 3 });
+    expect(r.status).toBe(14);
+    expect(r.calls.map((c) => c.home)).toEqual(['.codex', '.codex', '.codex']);
+    expect(r.stdout).toBe('');
+    expect(fs.readFileSync(last, 'utf8')).toBe('');
+    expect(r.stderr).toContain(`codex-exec: account=${path.join(ctx.home, '.codex')} exit=14`);
+  });
+
+  const kept: [string, string[], { acted?: string[]; refusal?: string; rolloutRaw?: string }][] = [
+    ['the prompt carries its own diff', ['review this:\ndiff --git a/x b/x\n@@ -1 +1 @@'], {}],
+    ['the turn made a tool call', ['review the diff in /w'], { acted: ['.codex'] }],
+    ['the answer is structured', ['review the diff in /w'], { refusal: '{"note":"I could not access the repository"}' }],
+    ['the run asked for structured output', ['--output-schema', 'schema.json', 'review the diff in /w'], {}],
+    ['the answer describes a failure in the third person', ['why did CI fail?'], { refusal: 'The runner could not open /tmp/x.' }],
+    ['its rollout holds an unparseable line', ['review the diff in /w'], { acted: ['.codex'], rolloutRaw: 'not json' }],
+    ['a first-person sentence is about a runner, not a tool', ['why did CI fail?'], { refusal: "I can't tell from the log why the runner stopped." }],
+    ['a first-person sentence uses a verb stem as part of another word', ['is this clear?'], { refusal: 'I cannot overstate how readable this is.' }],
+    ['a first-person sentence describes a failure', ['why did CI fail?'], { refusal: 'I think CI failed because the runner could not access the secret.' }],
+    ['a later line quotes an error that starts with Cannot', ['why did CI fail?'], { refusal: 'The job fails at startup.\nCannot read properties of undefined is thrown by loadConfig.' }],
+    ['the answer mentions unavailable tools', ['why is the agent idle?'], { refusal: 'A crashed host leaves the shell unavailable until it restarts.' }],
+    ['the session and the failure are in different sentences', ['why did CI fail?'], { refusal: 'The logs are in this session. The runner could not access the secret.' }],
+    ['the answer does not say it could not run anything', ['review the diff in /w'], { refusal: 'No blocking findings.' }],
+  ];
+  it.each(kept)('keeps a can-not-run answer when %s', (_why, args, extra) => {
+    const ctx = setup(['.codex', '.codex-secondary']);
+    const r = run(ctx, args, { refuseTimes: 3, ...extra });
+    expect(r.status).toBe(0);
+    expect(fs.readFileSync(`${ctx.log}.refusals`, 'utf8')).toBe('1\n');
+    expect(r.stdout).not.toBe('');
+  });
+
+  it('with --require-tools, reruns any answer given without a tool call', () => {
+    const ctx = setup(['.codex', '.codex-secondary']);
+    const r = run(ctx, ['--require-tools', 'review the diff in /w'], { refuseTimes: 1, refusal: 'No blocking findings.' });
+    expect(r.status).toBe(0);
+    expect(r.calls.map((c) => c.home)).toEqual(['.codex', '.codex']);
+    expect(r.stdout).toBe(`verdict from ${path.join(ctx.home, '.codex')}\n`);
+  });
+
+  it('with --require-tools, exits 14 after three answers given without a tool call', () => {
+    const ctx = setup(['.codex', '.codex-secondary']);
+    const r = run(ctx, ['--require-tools', 'review the diff in /w'], { refuseTimes: 3, refusal: 'No blocking findings.' });
+    expect(r.status).toBe(14);
+    expect(r.calls.map((c) => c.home)).toEqual(['.codex', '.codex', '.codex']);
+    expect(r.stdout).toBe('');
+  });
+
+  it('empties -o as soon as a turn refuses, so a rerun that then fails leaves no refused answer', () => {
+    const ctx = setup(['.codex']);
+    const last = path.join(ctx.root, 'last.md');
+    const r = run(ctx, ['-o', last, 'review the diff in /w'], { refuseTimes: 1, thenFail: true });
+    expect(r.status).toBe(1);
+    expect(fs.readFileSync(last, 'utf8')).toBe('');
+  });
+
+  it.each([
+    ['there is no rollout of the session', { stray: true }, 'no rollout of this session'],
+    ['its rollout cannot be read', { unreadable: true }, 'its rollout could not be read'],
+    ['its rollout holds an unparseable line', { acted: ['.codex'], rolloutRaw: 'not json' }, 'its rollout could not be read'],
+    ['codex printed no session id', { noSessionId: true }, "no session id in codex's output"],
+  ] as const)('with --require-tools, withholds the answer at once when %s', (_why, extra, reason) => {
+    const ctx = setup(['.codex']);
+    const last = path.join(ctx.root, 'last.md');
+    const r = run(ctx, ['--require-tools', '-o', last, 'review the diff in /w'], { ...extra, acted: 'acted' in extra ? [...extra.acted] : undefined });
+    expect(r.status).toBe(14);
+    expect(r.calls).toHaveLength(1);
+    expect(r.stdout).toBe('');
+    expect(fs.readFileSync(last, 'utf8')).toBe('');
+    expect(r.stderr).toContain(reason);
+  });
+
+  it.each([['resume'], ['fork']])('refuses --require-tools with %s, which runs codex unchecked', (sub) => {
+    const ctx = setup(['.codex']);
+    const r = run(ctx, ['--require-tools', sub, '0000aaaa-0000-0000-0000-000000000001', 'review the diff in /w']);
+    expect(r.status).toBe(2);
+    expect(r.calls).toEqual([]);
+  });
+
+  it('with --require-tools, withholds the answer when the rollout reader dies with exit 10', () => {
+    const ctx = setup(['.codex']);
+    fs.writeFileSync(
+      path.join(ctx.bin, 'node'),
+      `#!/bin/sh\ncase "$1" in *refused.cjs) exit 10 ;; esac\nexec ${process.execPath} "$@"\n`,
+      { mode: 0o755 },
+    );
+    const r = run(ctx, ['--require-tools', 'review the diff in /w'], { acted: ['.codex'] });
+    expect(r.status).toBe(14);
+    expect(r.stdout).toBe('');
+    expect(r.stderr).toContain('the rollout reader failed (exit 10)');
+  });
+
+  it('with --require-tools, lets an answer stand on a parsed tool call', () => {
+    const ctx = setup(['.codex']);
+    const r = run(ctx, ['--require-tools', 'review the diff in /w'], { acted: ['.codex'] });
+    expect(r.status).toBe(0);
+    expect(r.calls).toHaveLength(1);
+    expect(r.stdout).toBe(`verdict from ${path.join(ctx.home, '.codex')}\n`);
+  });
+
+  it('refuses --require-tools with --ephemeral, which leaves no rollout to read', () => {
+    const ctx = setup(['.codex']);
+    const r = run(ctx, ['--require-tools', '--ephemeral', 'review the diff in /w']);
+    expect(r.status).toBe(2);
+    expect(r.calls).toEqual([]);
+  });
+
+  it.each([
+    ['out of credits', [] as string[], 'Your workspace is out of credits. Ask your workspace owner to refill in order to continue.', {}],
+    ['out of credits (personal wording)', [] as string[], "You're out of credits. Add credits to continue.", {}],
+    ['at its spend cap', [] as string[], 'You hit your spend cap set in your workspace. Increase your spend cap to continue.', {}],
+    ['out of credits, under --json with another error kind', ['--json'], 'Your workspace is out of credits. Add credits to continue.', { FAKE_LIMIT_KIND: 'other' }],
+  ])('reruns on the next account when the workspace is %s', (_why, flags, limitMessage, extraEnv) => {
+    const ctx = setup(['.codex', '.codex-secondary']);
+    const r = run(ctx, [...flags, 'review this'], { limited: ['.codex'], limitMessage, extraEnv });
+    expect(r.status).toBe(0);
+    expect(r.calls.map((c) => c.home)).toEqual(['.codex', '.codex-secondary']);
+    expect(r.stdout).toContain(`verdict from ${path.join(ctx.home, '.codex-secondary')}\n`);
   });
 
   it('exits 13 after every distinct candidate is limited', () => {
@@ -710,7 +888,27 @@ describe('codex-exec.sh', () => {
     expect(fs.existsSync(path.join(ctx.home, '.local', 'state', 'codex-exec', 'exhausted'))).toBe(false);
   });
 
-  it('lets a structured error kind decide alone, over a usage-limit line on stderr', () => {
+  it.each([
+    ['an out-of-credits error', 'ERROR: Your workspace is out of credits. Ask your workspace owner to refill in order to continue.'],
+    ['a usage-limit error', `ERROR: ${LIMIT}`],
+  ])('neither reruns nor marks the account when the prompt quotes %s and codex fails for another reason', (_why, quoted) => {
+    const ctx = setup(['.codex', '.codex-secondary']);
+    const r = run(ctx, ['review this'], { broken: ['.codex'], echo: `Why did this fail?\n${quoted}` });
+    expect(r.stderr).toContain(quoted);
+    expect(r.status).toBe(1);
+    expect(r.calls.map((c) => c.home)).toEqual(['.codex']);
+    expect(fs.existsSync(path.join(ctx.home, '.local', 'state', 'codex-exec', 'exhausted'))).toBe(false);
+  });
+
+  it('still reruns on a real out-of-credits failure when the prompt quotes the same error', () => {
+    const ctx = setup(['.codex', '.codex-secondary']);
+    const message = 'Your workspace is out of credits. Ask your workspace owner to refill in order to continue.';
+    const r = run(ctx, ['review this'], { limited: ['.codex'], limitMessage: message, echo: `Why?\nERROR: ${message}` });
+    expect(r.status).toBe(0);
+    expect(r.calls.map((c) => c.home)).toEqual(['.codex', '.codex-secondary']);
+  });
+
+  it('lets a structured error kind outrank a usage-limit line on stderr', () => {
     const ctx = setup(['.codex', '.codex-secondary']);
     const r = run(ctx, ['--json', 'review this'], {
       limited: ['.codex'],

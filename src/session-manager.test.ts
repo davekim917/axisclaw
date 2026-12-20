@@ -1,5 +1,6 @@
 import path from 'path';
 import fs from 'fs';
+import os from 'os';
 
 import Database from 'better-sqlite3';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -58,12 +59,14 @@ import {
   sessionMessageExists,
   withExistingMailboxSession,
   withMailboxSession,
+  writeSessionContext,
   writeSessionMessage,
   writeSessionMessageIfNew,
   SessionWriteRefusedError,
   isAdmissiblePreTurnTrigger,
   reconcilePendingUpgradeContexts,
 } from './session-manager.js';
+import { _setBootstrapSnapshotDepsForTesting } from './bootstrap-snapshot.js';
 import { inboundDbPath, outboundDbPath } from './mailbox/sqlite/paths.js';
 import { closeDb, createAgentGroup, createMessagingGroup, getRawDb, initMigratedTestDb } from './db/index.js';
 import { createSession, taskThreadId } from './db/sessions.js';
@@ -2671,6 +2674,36 @@ describe('runner session context path', () => {
     // stops removing context files and each reclaimed session leaks one.
     expect(sessionContextPathFor(sessionDir('ag-ctx', 'sess-ctx'))).toBe(sessionContextPath('ag-ctx', 'sess-ctx'));
     expect(sessionContextPath('ag-ctx', 'sess-ctx').endsWith('/ag-ctx/.context/sess-ctx.json')).toBe(true);
+  });
+
+  it.each([
+    ['without a bootstrap entry under ~/plugins', false, false, 'not-installed'],
+    ['with a bootstrap entry under ~/plugins', true, false, 'configured'],
+    ['after the checkout is gone, once a guard snapshot was published', false, true, 'configured'],
+  ])('carries the guard mode the host resolves %s', (_label, checkout, published, guardMode) => {
+    const home = fs.mkdtempSync(path.join(os.tmpdir(), 'ctx-home-'));
+    vi.stubEnv('HOME', home);
+    const snapshots = path.join(home, 'bootstrap-snapshots');
+    _setBootstrapSnapshotDepsForTesting({ root: snapshots, checkout: () => path.join(home, 'plugins', 'bootstrap') });
+    try {
+      if (checkout) fs.mkdirSync(path.join(home, 'plugins', 'bootstrap'), { recursive: true });
+      if (published) {
+        fs.mkdirSync(snapshots, { recursive: true });
+        fs.writeFileSync(path.join(snapshots, 'current.json'), '{}');
+      }
+      writeSessionContext('ag-ctx', 'sess-ctx', { kind: 'sqlite' });
+      const written = JSON.parse(fs.readFileSync(sessionContextPath('ag-ctx', 'sess-ctx'), 'utf8'));
+      expect(written).toEqual({
+        agentGroupId: 'ag-ctx',
+        sessionId: 'sess-ctx',
+        mailbox: { kind: 'sqlite' },
+        guardMode,
+      });
+    } finally {
+      _setBootstrapSnapshotDepsForTesting({});
+      vi.unstubAllEnvs();
+      fs.rmSync(home, { recursive: true, force: true });
+    }
   });
 });
 

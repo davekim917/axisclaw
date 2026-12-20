@@ -239,6 +239,20 @@ describe('post-deploy inbound check', () => {
     expect(alerts).toEqual([expect.stringMatching(/^Post-restart inbound check \(build abc1234\) after 30 min:/)]);
   });
 
+  it('writes probe results into the report, also after the window closed, and leaves platform verdicts alone', async () => {
+    mod.createAdapterLogger('slack', 'slack');
+    start();
+    await vi.advanceTimersByTimeAsync(WINDOW_MS);
+    expect(readReport()).toMatchObject({ state: 'done', probes: null });
+
+    const probes = { state: 'pass' as const, finishedAt: '2026-12-18T10:40:00.000Z', results: [] };
+    mod.recordPostDeployProbes(probes);
+
+    const report = readReport() as ReturnType<typeof readReport> & { probes: unknown };
+    expect(report.probes).toEqual(probes);
+    expect(report.platforms.map((p) => [p.platform, p.verdict])).toEqual([['slack', 'unverified']]);
+  });
+
   it('alerts when no chat adapter started at all, instead of reading an empty list as healthy', async () => {
     start();
     await vi.advanceTimersByTimeAsync(WINDOW_MS);

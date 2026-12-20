@@ -675,21 +675,24 @@ describe("sub-plugin always-on: the plugin's own always-on.md (OpenCode only)", 
     return fs.readFileSync(path.join(GROUPS_DIR, folder, 'AGENTS.md'), 'utf-8');
   }
 
-  it("injects every sub-plugin's own always-on.md into an OpenCode group", async () => {
-    const homedirSpy = vi.spyOn(os, 'homedir').mockReturnValue(seedBootstrapPlugin(null));
-    try {
-      const ag = group('ag-sub-opencode', 'sub-opencode');
-      await seed(ag);
-      await composeGroupClaudeMd(ag, 'opencode', {});
+  it.each(['opencode', 'opencode2'])(
+    "injects every sub-plugin's own always-on.md into a %s group",
+    async (provider) => {
+      const homedirSpy = vi.spyOn(os, 'homedir').mockReturnValue(seedBootstrapPlugin(null));
+      try {
+        const ag = group(`ag-sub-${provider}`, `sub-${provider}`);
+        await seed(ag);
+        await composeGroupClaudeMd(ag, provider, {});
 
-      const doc = agentsDoc(ag.folder);
-      for (const sentinel of [ORCHESTRATE_SENTINEL, WWBD_SENTINEL, ROOTLEVEL_SENTINEL]) {
-        expect(doc).toContain(sentinel);
+        const doc = agentsDoc(ag.folder);
+        for (const sentinel of [ORCHESTRATE_SENTINEL, WWBD_SENTINEL, ROOTLEVEL_SENTINEL]) {
+          expect(doc).toContain(sentinel);
+        }
+      } finally {
+        homedirSpy.mockRestore();
       }
-    } finally {
-      homedirSpy.mockRestore();
-    }
-  });
+    },
+  );
 
   it("composes a single-plugin repo's ROOT always-on.md, with the operator override winning", async () => {
     // A repo we maintain must reach OpenCode without a NanoClaw-specific file,

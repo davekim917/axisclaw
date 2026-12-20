@@ -43,6 +43,7 @@
         "src/checkout-proof-sandbox-entry.ts",
         "src/linked-worktree-sandbox-entry.ts",
         "src/repository-activation-sandbox-entry.ts",
+        "src/repository-action-sandbox-entry.ts",
         "scripts/upstream-dry-run-report.ts",
         "scripts/fleet-drift.ts",
         "scripts/check-remote-boundary.ts",

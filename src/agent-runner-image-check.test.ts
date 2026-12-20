@@ -3,6 +3,7 @@ import { createHash } from 'crypto';
 import { readFile, stat, utimes } from 'fs/promises';
 import * as path from 'path';
 import fsSync from 'fs';
+import os from 'os';
 import cpSync from 'child_process';
 
 import {
@@ -15,6 +16,7 @@ import {
   DEPS_DRIFT_CACHE_TTL_MS,
   resetDepsDriftCacheForTests,
 } from './agent-runner-image-check.js';
+import { activateAgentRunnerSource, resetAgentRunnerSourceForTesting } from './agent-runner-source.js';
 import { CONTAINER_IMAGE, REPO_ROOT } from './config.js';
 
 // The cache is module-scoped (see agent-runner-image-check.ts), so any test
@@ -517,6 +519,95 @@ describe('checkAgentRunnerDepsDrift result cache', () => {
     } finally {
       await utimes(pkgPath, original.atime, original.mtime);
     }
+  });
+});
+
+describe('the drift check of a host left running while a deploy pulls and builds a candidate image', () => {
+  const PER_AGENT = 'nanoclaw-agent-derived-test:ag-running';
+  const CANDIDATE = 'nanoclaw-agent-derived-test:deploy-candidate';
+  let packageDir: string;
+  let dataDir: string;
+  const depsHash = (pkg: string, lock: string): string =>
+    createHash('sha256')
+      .update(createHash('sha256').update(pkg).digest('hex') + createHash('sha256').update(lock).digest('hex'))
+      .digest('hex')
+      .slice(0, 16);
+  const writeDeps = (version: string): string => {
+    const pkg = `{"name":"fixture-runner","version":"${version}"}\n`;
+    const lock = `lock ${version}\n`;
+    fsSync.writeFileSync(path.join(packageDir, 'package.json'), pkg);
+    fsSync.writeFileSync(path.join(packageDir, 'bun.lock'), lock);
+    return depsHash(pkg, lock);
+  };
+  const labelsByRef = new Map<string, Record<string, string>>();
+  const inspect = async (ref: string): Promise<string> => JSON.stringify(labelsByRef.get(ref) ?? {});
+  const baseId = { current: 'sha256:base-before-deploy' };
+  const inspectId = async (): Promise<string> => `${baseId.current}\n`;
+
+  beforeEach(() => {
+    packageDir = fsSync.mkdtempSync(path.join(os.tmpdir(), 'nanoclaw-runner-package-'));
+    dataDir = fsSync.mkdtempSync(path.join(os.tmpdir(), 'nanoclaw-runner-data-'));
+    fsSync.mkdirSync(path.join(packageDir, 'src'));
+    fsSync.writeFileSync(path.join(packageDir, 'src', 'index.ts'), 'export {};\n');
+    labelsByRef.clear();
+    baseId.current = 'sha256:base-before-deploy';
+    return () => {
+      resetAgentRunnerSourceForTesting();
+      fsSync.rmSync(packageDir, { recursive: true, force: true });
+      fsSync.rmSync(dataDir, { recursive: true, force: true });
+    };
+  });
+
+  it('passes every spawn from the pull to the restart, and the restarted host passes on the retagged image', async () => {
+    const booted = writeDeps('1');
+    activateAgentRunnerSource({ sourceDir: path.join(packageDir, 'src'), dataDir });
+    labelsByRef.set(CONTAINER_IMAGE, { 'nanoclaw.agentRunnerDepsHash': booted });
+    labelsByRef.set(PER_AGENT, { 'nanoclaw.agentRunnerDepsHash': booted, [BASE_IMAGE_ID_LABEL]: baseId.current });
+    const spawnChecks = () =>
+      Promise.all([
+        checkAgentRunnerDepsDrift(CONTAINER_IMAGE, { inspect, retryDelayMs: 0 }),
+        checkAgentRunnerDepsDrift(PER_AGENT, { inspect, inspectId, derivedFromBase: true, retryDelayMs: 0 }),
+      ]);
+
+    const pulled = writeDeps('2');
+    labelsByRef.set(CANDIDATE, { 'nanoclaw.agentRunnerDepsHash': pulled });
+    const [base, perAgent] = await spawnChecks();
+    expect(base).toMatchObject({ ok: true, expected: booted });
+    expect(perAgent.ok).toBe(true);
+
+    resetDepsDriftCacheForTests();
+    labelsByRef.set(CONTAINER_IMAGE, labelsByRef.get(CANDIDATE)!);
+    baseId.current = 'sha256:candidate';
+    labelsByRef.set(PER_AGENT, { 'nanoclaw.agentRunnerDepsHash': pulled, [BASE_IMAGE_ID_LABEL]: baseId.current });
+    activateAgentRunnerSource({ sourceDir: path.join(packageDir, 'src'), dataDir });
+    const [rebootedBase, rebootedPerAgent] = await spawnChecks();
+    expect(rebootedBase).toMatchObject({ ok: true, expected: pulled });
+    expect(rebootedPerAgent.ok).toBe(true);
+  });
+
+  it('still refuses, asking for a rebuild, an image whose deps are neither the booted nor the checked-out ones', async () => {
+    const booted = writeDeps('1');
+    activateAgentRunnerSource({ sourceDir: path.join(packageDir, 'src'), dataDir });
+    writeDeps('2');
+    labelsByRef.set(CONTAINER_IMAGE, { 'nanoclaw.agentRunnerDepsHash': 'feedfacefeedface' });
+
+    const check = await checkAgentRunnerDepsDrift(CONTAINER_IMAGE, { inspect, retryDelayMs: 0 });
+
+    expect(check).toMatchObject({ ok: false, expected: booted, actual: 'feedfacefeedface' });
+    expect(check.remedy).toBeUndefined();
+    expect(check.message).toMatch(/Run: /);
+  });
+
+  it('asks for a restart, not a rebuild, when the image was built from deps pulled after this host booted', async () => {
+    const booted = writeDeps('1');
+    activateAgentRunnerSource({ sourceDir: path.join(packageDir, 'src'), dataDir });
+    const pulled = writeDeps('2');
+    labelsByRef.set(CONTAINER_IMAGE, { 'nanoclaw.agentRunnerDepsHash': pulled });
+
+    const check = await checkAgentRunnerDepsDrift(CONTAINER_IMAGE, { inspect, retryDelayMs: 0 });
+
+    expect(check).toMatchObject({ ok: false, expected: booted, actual: pulled, remedy: 'restart' });
+    expect(check.message).toMatch(/restart the host/);
   });
 });
 

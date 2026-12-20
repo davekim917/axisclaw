@@ -1,7 +1,6 @@
 /**
  * Malformed-core stub: the named evaluators are present but NOT functions
- * (wrong export shape). claude.ts's loadCoreEvaluator must reject this via its
- * `typeof === 'function'` check and fall back to the inline fail-closed policy.
+ * (wrong export shape). Each hook must refuse the call: the core cannot answer.
  * Pointed at via setGuardCorePathsForTest({ destructive }).
  */
 export const evaluateSelfApproval = 'not-a-function';

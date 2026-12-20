@@ -11,10 +11,20 @@ import { vendoredEngineFiles } from '../../src/design-artifact-loop-vendor.js';
 import { CODEX_FAMILY_DEFAULTS, FAMILY_DEFAULTS } from '../../src/flag-parser.js';
 import { LINT_ROOTS } from '../check-build-clean.js';
 import { findAtImports, MISSING_PATH_CODES } from '../instruction-surface.js';
+import { guardImportFindings, isGuardImportTarget } from '../lib/guard-imports.js';
 import { scanComments } from './comments.js';
+import { featureMapFindings } from './feature-map.js';
 
 export interface Finding {
-  check: 'knip' | 'jscpd' | 'comments' | 'instructions' | 'test-imports';
+  check:
+    | 'knip'
+    | 'jscpd'
+    | 'comments'
+    | 'instructions'
+    | 'test-imports'
+    | 'guard-imports'
+    | 'shell-pipes'
+    | 'feature-map';
   kind: string;
   location: string;
   message: string;
@@ -443,6 +453,44 @@ export function testImportFindings(root: string): Finding[] {
   );
 }
 
+const SHELL_FILE = /\.(?:sh|bash)$/;
+/**
+ * A variable's text piped by echo or printf into an early-exit grep, in a shell file that sets pipefail. bash writes
+ * multi-line text one line per write, so `grep -q` can match and exit between writes; the writer then dies of
+ * SIGPIPE, and pipefail reads the match as a failure. `<<<"$var" grep -q …` has no writer to kill. An array expansion is
+ * not flagged: a here-string joins its elements onto one line, so its fix is `<<<"$(printf '%s\n' "${a[@]}")"`.
+ */
+const PIPED_QUIET_GREP = new RegExp(
+  String.raw`(?:\becho(?:\s+-[neE]+)?|\bprintf\s+(?:'%s(?:\\n)?'|"%s(?:\\n)?"))\s+"\$(?:\{(?![^}"]*\[[@*]\])[^}"]+\}|[A-Za-z_]\w*|[0-9*@#?])"` +
+    String.raw`\s*\|\s*(?:grep|egrep|fgrep)(?:\s+-[A-Za-z]+)*?\s+(?:-[A-Za-z]*q[A-Za-z]*\b|--quiet\b)`,
+);
+
+export function shellPipeFindings(root: string, exempt: Exempt): Finding[] {
+  const topLevel = fs
+    .readdirSync(root, { withFileTypes: true })
+    .filter((entry) => entry.isFile())
+    .map((entry) => entry.name);
+  return [...topLevel, ...TEST_ROOTS.flatMap((dir) => walkFiles(root, dir))]
+    .filter((file) => SHELL_FILE.test(file) && !isExempt(exempt, file))
+    .sort()
+    .flatMap((file) => {
+      const text = fs.readFileSync(path.join(root, file), 'utf8');
+      if (!text.includes('pipefail')) return [];
+      return text.split('\n').flatMap((line, index) =>
+        PIPED_QUIET_GREP.test(line)
+          ? [
+              {
+                check: 'shell-pipes' as const,
+                kind: 'piped-quiet-grep',
+                location: `${file}:${index + 1}`,
+                message: 'under pipefail, pipe a variable into grep -q with a here-string: <<<"$var" grep -q …',
+              },
+            ]
+          : [],
+      );
+    });
+}
+
 const GROWTH_BASE_REF = 'origin/main';
 
 export interface CommentGrowth {
@@ -544,11 +592,31 @@ export function hygieneFindings(root: string, exempt: Exempt): Finding[] {
     ...atImportFindings(root, exempt),
     ...instructionSizeFindings(root),
     ...testImportFindings(root),
+    ...files
+      .filter(isGuardImportTarget)
+      .flatMap((file) => guardImportFindings(file, fs.readFileSync(path.join(root, file), 'utf8')))
+      .map((f) => ({
+        check: 'guard-imports' as const,
+        kind: 'guard-import',
+        location: `${f.file}:${f.line}`,
+        message: f.message,
+      })),
+    ...shellPipeFindings(root, exempt),
+    ...featureMapFindings(root).map((f) => ({ check: 'feature-map' as const, ...f })),
   ];
 }
 
 function print(findings: Finding[]): void {
-  for (const check of ['knip', 'jscpd', 'comments', 'instructions', 'test-imports'] as const) {
+  for (const check of [
+    'knip',
+    'jscpd',
+    'comments',
+    'instructions',
+    'test-imports',
+    'guard-imports',
+    'shell-pipes',
+    'feature-map',
+  ] as const) {
     const group = findings.filter((finding) => finding.check === check);
     const kinds = new Map<string, number>();
     for (const finding of group) kinds.set(finding.kind, (kinds.get(finding.kind) ?? 0) + 1);

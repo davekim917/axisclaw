@@ -8,8 +8,8 @@ import {
   destroySharedRuntime,
   ensureSharedRuntime,
   OPENCODE_SYSTEM_INSTRUCTIONS_FILE_ENV,
-  writeOpenCodeSystemInstructionsFile,
 } from './opencode.js';
+import { writeOpenCodeSystemInstructionsFile } from './opencode-system-instructions-file.js';
 import { SystemInstructions } from './opencode-system-instructions-plugin.js';
 
 const savedInstructionsFile = process.env[OPENCODE_SYSTEM_INSTRUCTIONS_FILE_ENV];

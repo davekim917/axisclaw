@@ -11,7 +11,7 @@ import { allowSubprocess } from './test-hermeticity.js';
 import { runSandbox } from './git-sandbox.js';
 import { snapshotTopics, topicSnapshotMounts } from './topic-snapshot.js';
 
-// Opt-in: it starts a real container from the install's agent image, which CI does not build.
+// Opt-in: it starts a real container from an agent image. The nightly ci-full sandbox-tests job builds one and runs it.
 describe.skipIf(process.env.NANOCLAW_DOCKER_TESTS !== '1')('the topic snapshot in a real container', () => {
   const image = process.env.NANOCLAW_DOCKER_TEST_IMAGE ?? CONTAINER_IMAGE;
   let root: string;

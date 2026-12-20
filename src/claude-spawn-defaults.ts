@@ -153,6 +153,10 @@ export function claudeSpawnEnv(
     CLAUDE_FORK_SUBAGENT_OPT_OUT,
     '-e',
     'CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1',
+    // Credential rotation resumes the same session under another OAuth slot or API key; since 2.1.341 Claude Code
+    // can refuse that continuation ("This session belongs to another account") unless this is set.
+    '-e',
+    'CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG=1',
   );
   return env;
 }

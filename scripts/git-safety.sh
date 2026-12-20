@@ -394,14 +394,14 @@ snapshot_repo() { # <repo path> <label>
   local refname suffix mfile
   while read -r refname; do
     suffix=${refname#refs/git-safety/detached/}
-    printf '%s\n' "${live_detached[@]}" | grep -qxF "$suffix" && continue
+    <<<"$(printf '%s\n' "${live_detached[@]}")" grep -qxF "$suffix" && continue
     mfile="$mark_dir/detached-$suffix"
     [ -e "$mfile" ] || touch "$mfile"
     [ -n "$(find "$mfile" -mtime +"$KEEP_DAYS" 2>/dev/null)" ] && { git -C "$repo" update-ref -d "$refname" 2>/dev/null; rm -f "$mfile"; }
   done < <(git -C "$repo" for-each-ref --format='%(refname)' refs/git-safety/detached 2>/dev/null)
   while read -r refname; do
     suffix=${refname#refs/git-safety/stash/}
-    printf '%s\n' "${live_stash[@]}" | grep -qxF "$suffix" && continue
+    <<<"$(printf '%s\n' "${live_stash[@]}")" grep -qxF "$suffix" && continue
     mfile="$mark_dir/stash-$suffix"
     [ -e "$mfile" ] || touch "$mfile"
     [ -n "$(find "$mfile" -mtime +"$KEEP_DAYS" 2>/dev/null)" ] && { git -C "$repo" update-ref -d "$refname" 2>/dev/null; rm -f "$mfile"; }

@@ -23,7 +23,7 @@ import {
 import { withFileLock } from './file-lock.js';
 import { log } from './log.js';
 import { validateExcludePlugins } from './plugin-exclusions.js';
-import { assertProductionProvider } from './providers/provider-selection.js';
+import { assertEligibleFallback } from './providers/provider-selection.js';
 import { TOKEN_SHAPE_PATTERNS } from './secret-scrubber.js';
 import { isIanaTimezone } from './timezone.js';
 import type { AgentGroup, ContainerConfigRow } from './types.js';
@@ -180,7 +180,7 @@ export const ONECLI_PLACEHOLDER = 'onecli-managed';
  * `Bearer real-secret onecli-managed`.
  */
 const ONECLI_HEADER_VALUE_RE = new RegExp(`^(?:[A-Za-z][A-Za-z0-9-]* )?${ONECLI_PLACEHOLDER}$`);
-/** Real-credential prefixes TOKEN_SHAPE_PATTERNS (scoped to outbound-text scrubbing) does not carry. */
+/** Prefixes too broad for outbound-text scrubbing, safe only on an isolated value. */
 const MCP_ONLY_SECRET_PREFIX_RE = /(^|\s)(github_pat_|AKIA|-----BEGIN )/;
 
 /**
@@ -949,7 +949,7 @@ export function effectiveOutcomeReporting(config: Pick<ContainerConfig, 'outcome
  * spawn until a person repairs it.
  */
 export function writeContainerConfig(folder: string, config: ContainerConfig): void {
-  assertProductionProvider(config.providerFallback?.provider);
+  assertEligibleFallback(config.providerFallback?.provider);
   validateMcpServers(config.mcpServers ?? {});
   validateNetwork(config.network);
   validateContainerResources(config.resources);
@@ -1022,7 +1022,7 @@ function stageAndRenameFreshConfig(stageDir: string, targetPath: string, payload
  * mount (`EXDEV` on both); existing live configs continue using `writeContainerConfig`'s in-place write invariant.
  */
 function writeFreshContainerConfigAtomic(folder: string, config: ContainerConfig): void {
-  assertProductionProvider(config.providerFallback?.provider);
+  assertEligibleFallback(config.providerFallback?.provider);
   validateMcpServers(config.mcpServers ?? {});
   validateNetwork(config.network);
   validateContainerResources(config.resources);
@@ -1059,7 +1059,7 @@ function changedKeys(before: Map<ConfigKey, string | undefined>, after: Containe
  * projection back would rewrite every operator choice it does not model.
  */
 function writeChangedKeys(folder: string, config: ContainerConfig, changed: ConfigKey[]): void {
-  if (changed.includes('providerFallback')) assertProductionProvider(config.providerFallback?.provider);
+  if (changed.includes('providerFallback')) assertEligibleFallback(config.providerFallback?.provider);
   const p = configPath(folder);
   validateMcpServers(config.mcpServers ?? {});
   validateNetwork(config.network);

@@ -403,3 +403,24 @@ describe('two differently-pinned tasks in one batch', () => {
     expect(provider.inputs[0].effort).toBe('medium');
   });
 });
+
+// A task fire's one outcome is taken from its turn's `result`, so its work must not outlive the turn.
+describe('a task run keeps its work in the foreground', () => {
+  it('asks for foreground-only tool calls on a task wake', async () => {
+    insertTask('t-fg', { prompt: 'nightly audit' });
+    const provider = new RecordingProvider({}, () => '<message to="discord-test">done</message>');
+
+    await runUntilQueried(provider);
+
+    expect(provider.inputs[0].foregroundOnly).toBe(true);
+  });
+
+  it('leaves a chat turn free to background its work', async () => {
+    insertChat('c-fg', { sender: 'test-user', text: 'start the audit' });
+    const provider = new RecordingProvider({}, () => '<message to="discord-test">on it</message>');
+
+    await runUntilQueried(provider);
+
+    expect(provider.inputs[0].foregroundOnly).toBe(false);
+  });
+});

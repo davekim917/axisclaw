@@ -701,6 +701,32 @@ For Claude, `context_start_tokens` measures the first main request's prompt (unc
 
 For compaction frequency, count distinct turns with `json_array_length(compactions_json) > 0` among turns with non-null telemetry. Expand the array only after collapsing model rows. An interrupted stream without a result has no turn sample. Transcript assistant timestamps and result completion timestamps can fall in different windows, and a resumed counter can include work from previous requests.
 
+### 1.28 `claim_self_heal_ladder`, `claim_self_heal_seed`
+
+Where the claims self-heal (`src/modules/claims/self-heal.ts`) records each rung it has climbed for a claim, keyed by workgroup and claim slug. The claim file lives in a directory every workgroup member writes, so the self-heal never writes there and never takes a rung from it. The claim's `claimed_at` is also agent-written, so it is kept as text in `claimed_at_raw` and never read as a time. Each scan compares the value it reads with that column. A different value is a re-claim: it clears the count, the exhaustion and the backoff, and sets `claimed_at_first_seen` to the scan time. It keeps `nudged_at`, so a re-claim restarts the count but not the cooldown since the last delivered rung. The same value again changes nothing. A claim parked on a person (`waiting on <person>:`) gets one human escalation past `PARK_GRACE_MS`, unless `exhausted_by` is already `escalated` or the last rung is inside its cooldown; a park changes no column. The first scan after migration 114 writes a row for every claim file. Each row holds the stamps already in that file (`auto_nudge_count`, `auto_nudged_at`, `auto_heal_exhausted_at`, `auto_heal_unresolved_at`), its `claimed_at` as text, and the scan time as first seen. Then the scan writes the single `claim_self_heal_seed` row, and no claim file is read for stamps again. The seed sets `exhausted_by` to `escalated` only where `auto_nudged_at` equals `auto_heal_exhausted_at`, which only the escalation wrote, and to `takeover` otherwise. No retention: a row is a few dozen bytes per slug ever claimed. Written and read by `src/modules/claims/ladder.ts`.
+
+```sql
+CREATE TABLE claim_self_heal_ladder (
+  workgroup_id  TEXT NOT NULL,
+  slug          TEXT NOT NULL,
+  nudge_count   INTEGER NOT NULL DEFAULT 0,  -- 1-2 nudges, 3 after a takeover
+  nudged_at     TEXT,                        -- last delivered rung; kept across a re-claim for the cooldown
+  exhausted_at  TEXT,                        -- terminal: takeover spent, or the one human escalation
+  exhausted_by  TEXT,                        -- 'takeover' | 'escalated'; set exactly when exhausted_at is
+  unresolved_at TEXT,                        -- a day's backoff after no target resolved; not a rung
+  claimed_at_raw        TEXT,                -- the claim's claimed_at as last read, compared as text only
+  claimed_at_first_seen TEXT,                -- host time that value was first read
+  updated_at    TEXT NOT NULL,
+  PRIMARY KEY (workgroup_id, slug),
+  CHECK ((exhausted_at IS NULL) = (exhausted_by IS NULL))
+);
+CREATE TABLE claim_self_heal_seed (
+  id        INTEGER PRIMARY KEY CHECK (id = 1),
+  seeded_at TEXT NOT NULL,
+  rows      INTEGER NOT NULL                  -- claim files seeded
+);
+```
+
 ## 2. Migration system
 
 Migrations live in `src/db/migrations/`, one file per migration. Runner: `runMigrations()` in `src/db/migrations/index.ts`. It:
@@ -749,6 +775,7 @@ Several early migrations were later renamed/retired and replaced by "module" fil
 | 97   | `discord-relay-posts`             | `097-discord-relay-posts.ts`            | `discord_relay_posts` (see §1.24a)                                                                                                                                                                                                                   |
 | 100  | `dispatch-context-sessions`       | `100-dispatch-context-sessions.ts`      | `dispatch_context_sessions` (see §1.26)                                                                                                                                                                                                             |
 | 105  | `host-owner-relays`               | `105-host-owner-relays.ts`              | `host_owner_relays` (see §1.24b)                                                                                                                                                                                                                    |
+| 114  | `claim-self-heal-ladder`          | `114-claim-self-heal-ladder.ts`         | `claim_self_heal_ladder`, `claim_self_heal_seed` (see §1.28)                                                                                                                                                                                        |
 
 Numbers 5 and 6 are intentionally absent — migrations were renumbered during early development.
 

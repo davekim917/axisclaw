@@ -1,0 +1,241 @@
+{
+  "policies": [
+    {
+      "action": "mcp.use",
+      "resource": "*",
+      "effect": "deny"
+    },
+    {
+      "action": "plugin.use",
+      "resource": "*",
+      "effect": "deny"
+    },
+    {
+      "action": "plugin.use",
+      "resource": "/app/src/providers/opencode2-runner",
+      "effect": "allow"
+    },
+    {
+      "action": "plugin.use",
+      "resource": "/workspace/plugins/bootstrap/plugins/workflow/hooks/guards/opencode2",
+      "effect": "allow"
+    },
+    {
+      "action": "provider.use",
+      "resource": "*",
+      "effect": "deny"
+    },
+    {
+      "action": "provider.use",
+      "resource": "opencode-go",
+      "effect": "allow"
+    },
+    {
+      "action": "provider.use",
+      "resource": "bedrock-runtime",
+      "effect": "allow"
+    },
+    {
+      "action": "provider.use",
+      "resource": "subq",
+      "effect": "allow"
+    },
+    {
+      "action": "integration.use",
+      "resource": "*",
+      "effect": "deny"
+    },
+    {
+      "action": "integration.use",
+      "resource": "opencode-go",
+      "effect": "allow"
+    },
+    {
+      "action": "integration.use",
+      "resource": "bedrock-runtime",
+      "effect": "allow"
+    },
+    {
+      "action": "integration.use",
+      "resource": "subq",
+      "effect": "allow"
+    },
+    {
+      "action": "integration.use",
+      "resource": "exa",
+      "effect": "allow"
+    },
+    {
+      "action": "tool.use",
+      "resource": "*",
+      "effect": "deny"
+    },
+    {
+      "action": "tool.use",
+      "resource": "edit:*",
+      "effect": "allow"
+    },
+    {
+      "action": "tool.use",
+      "resource": "external_directory:*",
+      "effect": "allow"
+    },
+    {
+      "action": "tool.use",
+      "resource": "glob:*",
+      "effect": "allow"
+    },
+    {
+      "action": "tool.use",
+      "resource": "grep:*",
+      "effect": "allow"
+    },
+    {
+      "action": "tool.use",
+      "resource": "read:*",
+      "effect": "allow"
+    },
+    {
+      "action": "tool.use",
+      "resource": "shell:*",
+      "effect": "allow"
+    },
+    {
+      "action": "tool.use",
+      "resource": "skill:*",
+      "effect": "allow"
+    },
+    {
+      "action": "tool.use",
+      "resource": "subagent:*",
+      "effect": "allow"
+    },
+    {
+      "action": "tool.use",
+      "resource": "webfetch:*",
+      "effect": "allow"
+    },
+    {
+      "action": "tool.use",
+      "resource": "websearch:*",
+      "effect": "allow"
+    },
+    {
+      "action": "tool.use",
+      "resource": "question:*",
+      "effect": "deny"
+    },
+    {
+      "action": "tool.use",
+      "resource": "todowrite:*",
+      "effect": "deny"
+    },
+    {
+      "action": "experimental.permission.save",
+      "resource": "*",
+      "effect": "deny"
+    },
+    {
+      "action": "websearch.use",
+      "resource": "*",
+      "effect": "deny"
+    },
+    {
+      "action": "websearch.use",
+      "resource": "exa",
+      "effect": "allow"
+    }
+  ],
+  "plugins": [
+    "/app/src/providers/opencode2-runner",
+    "/workspace/plugins/bootstrap/plugins/workflow/hooks/guards/opencode2"
+  ],
+  "model": "opencode-go/deepseek-v4.1-flash",
+  "providers": {
+    "opencode-go": {
+      "settings": {
+        "apiKey": "placeholder",
+        "transport": "http"
+      }
+    },
+    "bedrock-runtime": {
+      "name": "Amazon Bedrock",
+      "package": "@ai-sdk/openai-compatible",
+      "settings": {
+        "apiKey": "placeholder",
+        "transport": "http",
+        "baseURL": "https://bedrock-runtime.us-east-2.amazonaws.com/openai/v1"
+      },
+      "models": {
+        "global.amazon.ergo-1.0": {
+          "limit": {
+            "context": 1048568,
+            "output": 32000
+          },
+          "capabilities": {
+            "reasoning": {
+              "supported": true,
+              "effort": ["low", "medium", "high", "max"]
+            }
+          }
+        },
+        "us.amazon.ergo-1.0": {
+          "limit": {
+            "context": 1048568,
+            "output": 32000
+          },
+          "capabilities": {
+            "reasoning": {
+              "supported": true,
+              "effort": ["low", "medium", "high", "max"]
+            }
+          }
+        }
+      }
+    },
+    "subq": {
+      "name": "SubQ",
+      "package": "@ai-sdk/openai-compatible",
+      "settings": {
+        "apiKey": "placeholder",
+        "transport": "http",
+        "baseURL": "https://api.subq.ai/v1"
+      },
+      "models": {
+        "subq-savant-latest": {
+          "limit": {
+            "context": 4000000,
+            "output": 32000
+          },
+          "capabilities": {
+            "reasoning": {
+              "supported": true,
+              "effort": ["low", "medium", "high", "max"]
+            }
+          }
+        },
+        "subq-savant-1.4": {
+          "limit": {
+            "context": 4000000,
+            "output": 32000
+          },
+          "capabilities": {
+            "reasoning": {
+              "supported": true,
+              "effort": ["low", "medium", "high", "max"]
+            }
+          }
+        }
+      }
+    }
+  },
+  "mcp": {
+    "servers": {}
+  },
+  "websearch": {
+    "provider": "exa"
+  },
+  "automations": false,
+  "share": "disabled",
+  "update": "disable"
+}

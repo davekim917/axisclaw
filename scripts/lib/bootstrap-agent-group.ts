@@ -4,17 +4,26 @@ import { readContainerConfig, writeContainerConfigScalars } from '../../src/cont
 import { createAgentGroup, getAgentGroupByFolder } from '../../src/db/agent-groups.js';
 import { ensureContainerConfig } from '../../src/db/container-configs.js';
 import { assertValidGroupFolder } from '../../src/group-folder.js';
+import { assertSelectableProvider } from '../../src/providers/provider-selection.js';
 import type { AgentGroup } from '../../src/types.js';
 
 export function generateId(prefix: string): string {
   return `${prefix}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
 }
 
-/** The agent group living in `folder`, created with `name` if none does yet. */
+/** The provider a new group is stamped with: the setup pick, else the install default. A retired one is refused. */
+function newGroupProvider(pickedProvider: string | undefined): string {
+  const provider = (pickedProvider ?? DEFAULT_AGENT_PROVIDER).toLowerCase();
+  assertSelectableProvider(provider);
+  return provider;
+}
+
+/** The agent group living in `folder`, created with `name` if none does yet; a new one only on a selectable provider. */
 export async function findOrCreateAgentGroup(
   folder: string,
   name: string,
   now: string,
+  pickedProvider: string | undefined,
 ): Promise<{ ag: AgentGroup; created: boolean }> {
   assertValidGroupFolder(folder);
   const existing = await getAgentGroupByFolder(folder);
@@ -22,6 +31,7 @@ export async function findOrCreateAgentGroup(
     console.log(`Reusing agent group: ${existing.id} (${folder})`);
     return { ag: existing, created: false };
   }
+  newGroupProvider(pickedProvider);
   await createAgentGroup({
     id: generateId('ag'),
     name,
@@ -45,9 +55,9 @@ export async function stampGroupProvider(
   created: boolean,
   pickedProvider: string | undefined,
 ): Promise<void> {
-  const provider = (
-    created ? (pickedProvider ?? DEFAULT_AGENT_PROVIDER) : (readContainerConfig(ag.folder).provider ?? 'claude')
-  ).toLowerCase();
+  const provider = created
+    ? newGroupProvider(pickedProvider)
+    : (readContainerConfig(ag.folder).provider ?? 'claude').toLowerCase();
   await ensureContainerConfig(ag.id, provider);
   await writeContainerConfigScalars(ag.id, ag.folder, { provider: provider === 'claude' ? null : provider });
 }

@@ -22,6 +22,9 @@
  * uses, so it fails on a dropped ENTRY as well as on a dropped import.
  */
 import { describe, it, expect, mock, spyOn } from 'bun:test';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 import type { HookCallback } from '@anthropic-ai/claude-agent-sdk';
 
 let captured: Record<string, unknown> | null = null;
@@ -120,14 +123,17 @@ describe('the in-process email send gate fails closed', () => {
   const EMAIL_STUB_CORE = new URL('./__test-fixtures__/email-gate-core-stub.ts', import.meta.url).pathname;
 
   it('sits in its own Bash entry that blocks on a callback failure, which an unreadable ack causes', async () => {
-    const gated = hookTable('PreToolUse').filter((e) => (e as GateEntry).onFailure === 'block') as GateEntry[];
-    expect(gated.map((e) => [e.matcher, e.timeout, e.hooks.length])).toEqual([['Bash', 60 * 60 + 60, 1]]);
+    const gated = (hookTable('PreToolUse') as GateEntry[]).filter((e) => e.timeout !== undefined);
+    expect(gated.map((e) => [e.matcher, e.timeout, e.hooks.length, e.onFailure])).toEqual([
+      ['Bash', 60 * 60 + 60, 1, 'block'],
+    ]);
 
     const messagesOut = await import('../db/messages-out.js');
     const sessionRouting = await import('../db/session-routing.js');
     const deliveryAcks = await import('../db/delivery-acks.js');
-    const { resetGuardCorePathsForTest, setGuardCorePathsForTest } = await import('../guard-core-paths.js');
-    setGuardCorePathsForTest({ emailGate: EMAIL_STUB_CORE });
+    const { resetGuardCorePathsForTest, setGuardCorePathsForTest } = await import('../guard-core.js');
+    const { pinnedGuardHooksDir } = await import('../../scripts/guard-pin.js');
+    setGuardCorePathsForTest({ emailGate: EMAIL_STUB_CORE, gateCard: path.join(pinnedGuardHooksDir(), 'guards', 'guard-core.mjs') });
     const spies = [
       spyOn(messagesOut, 'writeMessageOut').mockImplementation(() => 1),
       spyOn(sessionRouting, 'getSessionRouting').mockImplementation(() => null as never),
@@ -152,14 +158,15 @@ describe('the in-process email send gate fails closed', () => {
 describe('the in-process email send gate the provider registers', () => {
   it('files and waits the hour-long window', async () => {
     const EMAIL_STUB_CORE = new URL('./__test-fixtures__/email-gate-core-stub.ts', import.meta.url).pathname;
-    const gated = hookTable('PreToolUse').filter((e) => (e as { onFailure?: string }).onFailure === 'block');
+    const gated = hookTable('PreToolUse').filter((e) => (e as { timeout?: number }).timeout !== undefined);
     expect(gated).toHaveLength(1);
 
     const messagesOut = await import('../db/messages-out.js');
     const sessionRouting = await import('../db/session-routing.js');
     const deliveryAcks = await import('../db/delivery-acks.js');
-    const { resetGuardCorePathsForTest, setGuardCorePathsForTest } = await import('../guard-core-paths.js');
-    setGuardCorePathsForTest({ emailGate: EMAIL_STUB_CORE });
+    const { resetGuardCorePathsForTest, setGuardCorePathsForTest } = await import('../guard-core.js');
+    const { pinnedGuardHooksDir } = await import('../../scripts/guard-pin.js');
+    setGuardCorePathsForTest({ emailGate: EMAIL_STUB_CORE, gateCard: path.join(pinnedGuardHooksDir(), 'guards', 'guard-core.mjs') });
     const filed: Array<Record<string, unknown>> = [];
     const waited: number[] = [];
     const spies = [
@@ -187,6 +194,38 @@ describe('the in-process email send gate the provider registers', () => {
     } finally {
       for (const s of spies) s.mockRestore();
       resetGuardCorePathsForTest();
+    }
+  });
+});
+
+describe('every PreToolUse entry the provider registers blocks the call when a hook fails', () => {
+  type Entry = HookEntry & { onFailure?: string };
+  const pluginsRoot = (ownsBashEmail: boolean): string => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'guard-contract-plugins-'));
+    if (ownsBashEmail) {
+      const plugin = path.join(root, 'workflow');
+      fs.mkdirSync(path.join(plugin, '.claude-plugin'), { recursive: true });
+      fs.writeFileSync(path.join(plugin, '.claude-plugin', 'plugin.json'), '{"name":"workflow"}');
+      fs.writeFileSync(path.join(plugin, 'nanoclaw-plugin.json'), '{"preToolUseGuards":["bash-email"]}');
+    }
+    return root;
+  };
+
+  it.each([
+    ['owns the Bash email gate', true, 3],
+    ['does not own the Bash email gate', false, 4],
+  ])('with a plugin that %s', (_label, owns, entries) => {
+    const saved = process.env.CLAUDE_PLUGINS_ROOT;
+    const root = pluginsRoot(owns);
+    process.env.CLAUDE_PLUGINS_ROOT = root;
+    try {
+      const table = hookTable('PreToolUse') as Entry[];
+      expect(table).toHaveLength(entries);
+      expect(table.filter((e) => e.onFailure !== 'block').map((e) => e.matcher ?? '(every tool)')).toEqual([]);
+    } finally {
+      if (saved === undefined) delete process.env.CLAUDE_PLUGINS_ROOT;
+      else process.env.CLAUDE_PLUGINS_ROOT = saved;
+      fs.rmSync(root, { recursive: true, force: true });
     }
   });
 });

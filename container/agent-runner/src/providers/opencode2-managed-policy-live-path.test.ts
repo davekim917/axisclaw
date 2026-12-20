@@ -14,6 +14,7 @@ import { openCode2Runtime } from './opencode2-runtime.js';
 import layout from './opencode2-layout.json' with { type: 'json' };
 import policies from './__test-fixtures__/opencode2/managed-policies.json' with { type: 'json' };
 import permissions from './opencode2-permissions.json' with { type: 'json' };
+import routing from './__test-fixtures__/opencode2/managed-routing.json' with { type: 'json' };
 
 const OFFERED = [
   'catalog_inspect',
@@ -336,7 +337,11 @@ it('managed policy holds protected denies through storage tampering and admits t
     fs.mkdirSync(path.join(managed, 'skills', 'probe-skill'), { recursive: true });
     fs.writeFileSync(
       path.join(managed, 'opencode.json'),
-      JSON.stringify({ policies, websearch: { provider: permissions.websearch } }) + '\n',
+      JSON.stringify({
+        // The managed integration allow-list must keep the web search provider.
+        policies: [...routing.policies.filter((policy) => policy.action === 'integration.use'), ...policies],
+        websearch: { provider: permissions.websearch },
+      }) + '\n',
     );
     fs.writeFileSync(
       path.join(managed, 'skills', 'probe-skill', 'SKILL.md'),

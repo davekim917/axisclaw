@@ -1,0 +1,456 @@
+{
+  "objects": [
+    [
+      "table",
+      "account_state",
+      "account_state",
+      "CREATE TABLE `account_state` (\n          `id` integer PRIMARY KEY,\n          `active_account_id` text,\n          `active_org_id` text,\n          CONSTRAINT `fk_account_state_active_account_id_account_id_fk` FOREIGN KEY (`active_account_id`) REFERENCES `account`(`id`) ON DELETE SET NULL\n        )"
+    ],
+    [
+      "table",
+      "account",
+      "account",
+      "CREATE TABLE `account` (\n          `id` text PRIMARY KEY,\n          `email` text NOT NULL,\n          `url` text NOT NULL,\n          `access_token` text NOT NULL,\n          `refresh_token` text NOT NULL,\n          `token_expiry` integer,\n          `time_created` integer NOT NULL,\n          `time_updated` integer NOT NULL\n        )"
+    ],
+    ["index", "sqlite_autoindex_account_1", "account", null],
+    [
+      "table",
+      "control_account",
+      "control_account",
+      "CREATE TABLE `control_account` (\n          `email` text NOT NULL,\n          `url` text NOT NULL,\n          `access_token` text NOT NULL,\n          `refresh_token` text NOT NULL,\n          `token_expiry` integer,\n          `active` integer NOT NULL,\n          `time_created` integer NOT NULL,\n          `time_updated` integer NOT NULL,\n          CONSTRAINT `control_account_pk` PRIMARY KEY(`email`, `url`)\n        )"
+    ],
+    ["index", "sqlite_autoindex_control_account_1", "control_account", null],
+    [
+      "table",
+      "artifact",
+      "artifact",
+      "CREATE TABLE `artifact` (\n          `id` text PRIMARY KEY,\n          `project_id` text NOT NULL,\n          `session_id` text,\n          `directory` text NOT NULL,\n          `provider` text NOT NULL,\n          `title` text NOT NULL,\n          `entry` text NOT NULL,\n          `url` text NOT NULL,\n          `visibility` text,\n          `destination` text,\n          `manifest` text DEFAULT '{\"spa\":false,\"bindings\":[],\"crons\":[]}' NOT NULL,\n          `receipt` text,\n          `time_created` integer NOT NULL,\n          `time_updated` integer NOT NULL\n        )"
+    ],
+    ["index", "sqlite_autoindex_artifact_1", "artifact", null],
+    [
+      "table",
+      "automation",
+      "automation",
+      "CREATE TABLE `automation` (\n          `id` text PRIMARY KEY,\n          `project_id` text NOT NULL,\n          `session_id` text,\n          `directory` text NOT NULL,\n          `name` text NOT NULL,\n          `trigger` text NOT NULL,\n          `tz` text NOT NULL,\n          `action` text NOT NULL,\n          `status` text DEFAULT 'active' NOT NULL,\n          `next_due_at` integer,\n          `expires_at` integer,\n          `run_count` integer DEFAULT 0 NOT NULL,\n          `failures` integer DEFAULT 0 NOT NULL,\n          `last_run_at` integer,\n          `last_message_id` text,\n          `last_outcome` text,\n          `last_output` text,\n          `retry_at` integer,\n          `state` text,\n          `event_position` text,\n          `time_created` integer NOT NULL,\n          `time_updated` integer NOT NULL\n        )"
+    ],
+    ["index", "sqlite_autoindex_automation_1", "automation", null],
+    [
+      "table",
+      "blob_v2",
+      "blob_v2",
+      "CREATE TABLE `blob_v2` (\n          `id` text PRIMARY KEY,\n          `session_id` text,\n          `hash` text NOT NULL,\n          `mime` text NOT NULL,\n          `bytes` integer NOT NULL,\n          `name` text,\n          `width` integer,\n          `height` integer,\n          `duration_ms` integer,\n          `metadata` text,\n          `time_created` integer NOT NULL,\n          `time_updated` integer NOT NULL\n        )"
+    ],
+    ["index", "sqlite_autoindex_blob_v2_1", "blob_v2", null],
+    [
+      "table",
+      "codemode_repl_blob_ref",
+      "codemode_repl_blob_ref",
+      "CREATE TABLE `codemode_repl_blob_ref` (\n          `session_id` text NOT NULL,\n          `hash` text NOT NULL,\n          CONSTRAINT `codemode_repl_blob_ref_pk` PRIMARY KEY(`session_id`, `hash`),\n          CONSTRAINT `fk_codemode_repl_blob_ref_session_id_session_v2_id_fk` FOREIGN KEY (`session_id`) REFERENCES `session_v2`(`id`) ON DELETE CASCADE\n        )"
+    ],
+    ["index", "sqlite_autoindex_codemode_repl_blob_ref_1", "codemode_repl_blob_ref", null],
+    [
+      "table",
+      "codemode_repl_blob",
+      "codemode_repl_blob",
+      "CREATE TABLE `codemode_repl_blob` (\n          `hash` text PRIMARY KEY,\n          `bytes` integer NOT NULL,\n          `data` blob NOT NULL\n        )"
+    ],
+    ["index", "sqlite_autoindex_codemode_repl_blob_1", "codemode_repl_blob", null],
+    [
+      "table",
+      "codemode_repl_session",
+      "codemode_repl_session",
+      "CREATE TABLE `codemode_repl_session` (\n          `session_id` text PRIMARY KEY,\n          `visible_seq` integer NOT NULL,\n          `root_blob` blob NOT NULL,\n          `bytes` integer NOT NULL,\n          `metadata` text,\n          `time_updated` integer NOT NULL,\n          CONSTRAINT `fk_codemode_repl_session_session_id_session_v2_id_fk` FOREIGN KEY (`session_id`) REFERENCES `session_v2`(`id`) ON DELETE CASCADE\n        )"
+    ],
+    ["index", "sqlite_autoindex_codemode_repl_session_1", "codemode_repl_session", null],
+    [
+      "table",
+      "credential",
+      "credential",
+      "CREATE TABLE `credential` (\n          `id` text PRIMARY KEY,\n          `integration_id` text,\n          `label` text NOT NULL,\n          `value` text NOT NULL,\n          `connector_id` text,\n          `method_id` text,\n          `active` integer,\n          `time_created` integer NOT NULL,\n          `time_updated` integer NOT NULL\n        )"
+    ],
+    ["index", "sqlite_autoindex_credential_1", "credential", null],
+    [
+      "table",
+      "env_secret",
+      "env_secret",
+      "CREATE TABLE `env_secret` (\n          `id` text PRIMARY KEY,\n          `name` text NOT NULL,\n          `scope` text NOT NULL,\n          `scope_key` text NOT NULL,\n          `project_id` text,\n          `value` text NOT NULL,\n          `time_created` integer NOT NULL,\n          `time_updated` integer NOT NULL,\n          CONSTRAINT `fk_env_secret_project_id_project_id_fk` FOREIGN KEY (`project_id`) REFERENCES `project`(`id`) ON DELETE CASCADE\n        )"
+    ],
+    ["index", "sqlite_autoindex_env_secret_1", "env_secret", null],
+    [
+      "table",
+      "event_sequence",
+      "event_sequence",
+      "CREATE TABLE `event_sequence` (\n          `aggregate_id` text PRIMARY KEY,\n          `seq` integer NOT NULL,\n          `owner_id` text\n        )"
+    ],
+    ["index", "sqlite_autoindex_event_sequence_1", "event_sequence", null],
+    [
+      "table",
+      "event",
+      "event",
+      "CREATE TABLE `event` (\n          `id` text PRIMARY KEY,\n          `aggregate_id` text NOT NULL,\n          `seq` integer NOT NULL,\n          `created` integer DEFAULT 0 NOT NULL,\n          `type` text NOT NULL,\n          `data` text NOT NULL,\n          CONSTRAINT `fk_event_aggregate_id_event_sequence_aggregate_id_fk` FOREIGN KEY (`aggregate_id`) REFERENCES `event_sequence`(`aggregate_id`) ON DELETE CASCADE\n        )"
+    ],
+    ["index", "sqlite_autoindex_event_1", "event", null],
+    [
+      "table",
+      "job",
+      "job",
+      "CREATE TABLE `job` (\n          `notification_id` text PRIMARY KEY,\n          `id` text NOT NULL,\n          `session_id` text NOT NULL,\n          `child_session_id` text,\n          `kind` text NOT NULL,\n          `title` text,\n          `status` text NOT NULL,\n          `output` text,\n          `error` text,\n          `recovery` text NOT NULL,\n          `time_created` integer NOT NULL,\n          `time_updated` integer NOT NULL\n        )"
+    ],
+    ["index", "sqlite_autoindex_job_1", "job", null],
+    [
+      "table",
+      "kv",
+      "kv",
+      "CREATE TABLE `kv` (\n          `key` text PRIMARY KEY,\n          `value` text NOT NULL,\n          `time_created` integer NOT NULL,\n          `time_updated` integer NOT NULL\n        )"
+    ],
+    ["index", "sqlite_autoindex_kv_1", "kv", null],
+    [
+      "table",
+      "machine",
+      "machine",
+      "CREATE TABLE `machine` (\n          `id` text PRIMARY KEY,\n          `key` text,\n          `time_created` integer NOT NULL\n        )"
+    ],
+    ["index", "sqlite_autoindex_machine_1", "machine", null],
+    [
+      "table",
+      "permission",
+      "permission",
+      "CREATE TABLE `permission` (\n          `id` text PRIMARY KEY,\n          `project_id` text NOT NULL,\n          `action` text NOT NULL,\n          `resource` text NOT NULL,\n          `time_created` integer NOT NULL,\n          `time_updated` integer NOT NULL,\n          CONSTRAINT `fk_permission_project_id_project_id_fk` FOREIGN KEY (`project_id`) REFERENCES `project`(`id`) ON DELETE CASCADE\n        )"
+    ],
+    ["index", "sqlite_autoindex_permission_1", "permission", null],
+    [
+      "table",
+      "project_directory",
+      "project_directory",
+      "CREATE TABLE `project_directory` (\n          `project_id` text NOT NULL,\n          `directory` text NOT NULL,\n          `type` text,\n          `strategy` text,\n          `time_created` integer NOT NULL,\n          CONSTRAINT `project_directory_pk` PRIMARY KEY(`project_id`, `directory`),\n          CONSTRAINT `fk_project_directory_project_id_project_id_fk` FOREIGN KEY (`project_id`) REFERENCES `project`(`id`) ON DELETE CASCADE\n        )"
+    ],
+    ["index", "sqlite_autoindex_project_directory_1", "project_directory", null],
+    [
+      "table",
+      "project",
+      "project",
+      "CREATE TABLE `project` (\n          `id` text PRIMARY KEY,\n          `worktree` text NOT NULL,\n          `vcs` text,\n          `name` text,\n          `icon_url` text,\n          `icon_url_override` text,\n          `icon_color` text,\n          `time_created` integer NOT NULL,\n          `time_updated` integer NOT NULL,\n          `time_initialized` integer,\n          `time_active` integer DEFAULT 0 NOT NULL,\n          `time_archived` integer,\n          `sandboxes` text NOT NULL,\n          `commands` text\n        )"
+    ],
+    ["index", "sqlite_autoindex_project_1", "project", null],
+    [
+      "table",
+      "blob_ref",
+      "blob_ref",
+      "CREATE TABLE `blob_ref` (\n          `session_id` text NOT NULL,\n          `message_id` text NOT NULL,\n          `hash` text NOT NULL,\n          `seq` integer NOT NULL,\n          CONSTRAINT `blob_ref_pk` PRIMARY KEY(`session_id`, `message_id`, `hash`),\n          CONSTRAINT `fk_blob_ref_session_id_session_v2_id_fk` FOREIGN KEY (`session_id`) REFERENCES `session_v2`(`id`) ON DELETE CASCADE,\n          CONSTRAINT `fk_blob_ref_hash_blob_hash_fk` FOREIGN KEY (`hash`) REFERENCES `blob`(`hash`) ON DELETE CASCADE\n        )"
+    ],
+    ["index", "sqlite_autoindex_blob_ref_1", "blob_ref", null],
+    [
+      "table",
+      "blob",
+      "blob",
+      "CREATE TABLE `blob` (\n          `hash` text PRIMARY KEY,\n          `mime` text NOT NULL,\n          `bytes` integer NOT NULL,\n          `width` integer,\n          `height` integer,\n          `data` blob NOT NULL,\n          `time_created` integer NOT NULL\n        )"
+    ],
+    ["index", "sqlite_autoindex_blob_1", "blob", null],
+    [
+      "table",
+      "instruction_blob",
+      "instruction_blob",
+      "CREATE TABLE `instruction_blob` (\n          `hash` text PRIMARY KEY,\n          `value` text\n        )"
+    ],
+    ["index", "sqlite_autoindex_instruction_blob_1", "instruction_blob", null],
+    [
+      "table",
+      "instruction_entry",
+      "instruction_entry",
+      "CREATE TABLE `instruction_entry` (\n          `session_id` text NOT NULL,\n          `key` text NOT NULL,\n          `value` text,\n          `removed` integer DEFAULT false NOT NULL,\n          `time_created` integer NOT NULL,\n          `time_updated` integer NOT NULL,\n          CONSTRAINT `instruction_entry_pk` PRIMARY KEY(`session_id`, `key`),\n          CONSTRAINT `fk_instruction_entry_session_id_session_v2_id_fk` FOREIGN KEY (`session_id`) REFERENCES `session_v2`(`id`) ON DELETE CASCADE\n        )"
+    ],
+    ["index", "sqlite_autoindex_instruction_entry_1", "instruction_entry", null],
+    [
+      "table",
+      "instruction_state",
+      "instruction_state",
+      "CREATE TABLE `instruction_state` (\n          `session_id` text PRIMARY KEY,\n          `epoch_start` integer NOT NULL,\n          `through_seq` integer NOT NULL,\n          `initial_values` text NOT NULL,\n          `current_values` text NOT NULL,\n          CONSTRAINT `fk_instruction_state_session_id_session_v2_id_fk` FOREIGN KEY (`session_id`) REFERENCES `session_v2`(`id`) ON DELETE CASCADE\n        )"
+    ],
+    ["index", "sqlite_autoindex_instruction_state_1", "instruction_state", null],
+    [
+      "table",
+      "session_inbox",
+      "session_inbox",
+      "CREATE TABLE `session_inbox` (\n          `id` text PRIMARY KEY,\n          `session_id` text NOT NULL,\n          `type` text NOT NULL,\n          `payload` text NOT NULL,\n          `delivery` text NOT NULL,\n          `wake_on_restart` integer DEFAULT false NOT NULL,\n          `enqueued_seq` integer NOT NULL,\n          `time_created` integer NOT NULL,\n          CONSTRAINT `fk_session_inbox_session_id_session_v2_id_fk` FOREIGN KEY (`session_id`) REFERENCES `session_v2`(`id`) ON DELETE CASCADE\n        )"
+    ],
+    ["index", "sqlite_autoindex_session_inbox_1", "session_inbox", null],
+    [
+      "table",
+      "session_message",
+      "session_message",
+      "CREATE TABLE `session_message` (\n          `id` text PRIMARY KEY,\n          `session_id` text NOT NULL,\n          `type` text NOT NULL,\n          `seq` integer NOT NULL,\n          `time_created` integer NOT NULL,\n          `time_updated` integer NOT NULL,\n          `data` text NOT NULL,\n          CONSTRAINT `fk_session_message_session_id_session_v2_id_fk` FOREIGN KEY (`session_id`) REFERENCES `session_v2`(`id`) ON DELETE CASCADE\n        )"
+    ],
+    ["index", "sqlite_autoindex_session_message_1", "session_message", null],
+    [
+      "table",
+      "session_part",
+      "session_part",
+      "CREATE TABLE `session_part` (\n          `message_id` text NOT NULL,\n          `session_id` text NOT NULL,\n          `ordinal` integer NOT NULL,\n          `type` text NOT NULL,\n          `call_id` text,\n          `time_created` integer NOT NULL,\n          `time_updated` integer NOT NULL,\n          `data` text NOT NULL,\n          CONSTRAINT `session_part_pk` PRIMARY KEY(`message_id`, `ordinal`),\n          CONSTRAINT `fk_session_part_message_id_session_message_id_fk` FOREIGN KEY (`message_id`) REFERENCES `session_message`(`id`) ON DELETE CASCADE,\n          CONSTRAINT `fk_session_part_session_id_session_v2_id_fk` FOREIGN KEY (`session_id`) REFERENCES `session_v2`(`id`) ON DELETE CASCADE\n        )"
+    ],
+    ["index", "sqlite_autoindex_session_part_1", "session_part", null],
+    [
+      "table",
+      "session_v2",
+      "session_v2",
+      "CREATE TABLE `session_v2` (\n          `id` text PRIMARY KEY,\n          `project_id` text NOT NULL,\n          `workspace_id` text,\n          `parent_id` text,\n          `fork_session_id` text,\n          `fork_boundary` text,\n          `slug` text NOT NULL,\n          `directory` text NOT NULL,\n          `path` text,\n          `title` text,\n          `version` text NOT NULL,\n          `share_url` text,\n          `summary_additions` integer,\n          `summary_deletions` integer,\n          `summary_files` integer,\n          `summary_diffs` text,\n          `metadata` text,\n          `cost` real DEFAULT 0 NOT NULL,\n          `tokens_input` integer DEFAULT 0 NOT NULL,\n          `tokens_output` integer DEFAULT 0 NOT NULL,\n          `tokens_reasoning` integer DEFAULT 0 NOT NULL,\n          `tokens_cache_read` integer DEFAULT 0 NOT NULL,\n          `tokens_cache_write` integer DEFAULT 0 NOT NULL,\n          `revert` text,\n          `permission` text,\n          `agent` text,\n          `model` text,\n          `time_created` integer NOT NULL,\n          `time_updated` integer NOT NULL,\n          `time_busy` integer,\n          `time_idle` integer,\n          `time_viewed` integer,\n          `idle_outcome` text,\n          `time_compacting` integer,\n          `time_archived` integer,\n          `time_suspended` integer,\n          `resume_attempts` integer DEFAULT 0 NOT NULL,\n          CONSTRAINT `fk_session_v2_project_id_project_id_fk` FOREIGN KEY (`project_id`) REFERENCES `project`(`id`) ON DELETE CASCADE\n        )"
+    ],
+    ["index", "sqlite_autoindex_session_v2_1", "session_v2", null],
+    [
+      "table",
+      "space",
+      "space",
+      "CREATE TABLE `space` (\n          `space` text NOT NULL,\n          `key` text NOT NULL,\n          `value` text,\n          `revision` integer NOT NULL,\n          CONSTRAINT `space_pk` PRIMARY KEY(`space`, `key`)\n        )"
+    ],
+    ["index", "sqlite_autoindex_space_1", "space", null],
+    [
+      "table",
+      "workspace",
+      "workspace",
+      "CREATE TABLE `workspace` (\n          `id` text PRIMARY KEY,\n          `provider` text NOT NULL,\n          `binding` text,\n          `created_at` integer NOT NULL,\n          `last_used_at` integer NOT NULL\n        )"
+    ],
+    ["index", "sqlite_autoindex_workspace_1", "workspace", null],
+    [
+      "table",
+      "worktree",
+      "worktree",
+      "CREATE TABLE `worktree` (\n          `project_id` text NOT NULL,\n          `directory` text NOT NULL,\n          `strategy` text,\n          `time_created` integer NOT NULL,\n          CONSTRAINT `worktree_pk` PRIMARY KEY(`project_id`, `directory`),\n          CONSTRAINT `fk_worktree_project_id_project_id_fk` FOREIGN KEY (`project_id`) REFERENCES `project`(`id`) ON DELETE CASCADE\n        )"
+    ],
+    ["index", "sqlite_autoindex_worktree_1", "worktree", null],
+    [
+      "index",
+      "artifact_project_idx",
+      "artifact",
+      "CREATE INDEX `artifact_project_idx` ON `artifact` (`project_id`,`time_updated`)"
+    ],
+    ["index", "artifact_session_idx", "artifact", "CREATE INDEX `artifact_session_idx` ON `artifact` (`session_id`)"],
+    [
+      "index",
+      "automation_project_idx",
+      "automation",
+      "CREATE INDEX `automation_project_idx` ON `automation` (`project_id`)"
+    ],
+    [
+      "index",
+      "automation_session_idx",
+      "automation",
+      "CREATE INDEX `automation_session_idx` ON `automation` (`session_id`)"
+    ],
+    [
+      "index",
+      "automation_active_idx",
+      "automation",
+      "CREATE INDEX `automation_active_idx` ON `automation` (`next_due_at`) WHERE \"automation\".\"status\" = 'active'"
+    ],
+    ["index", "blob_v2_hash_idx", "blob_v2", "CREATE INDEX `blob_v2_hash_idx` ON `blob_v2` (`hash`)"],
+    [
+      "index",
+      "blob_v2_session_idx",
+      "blob_v2",
+      "CREATE INDEX `blob_v2_session_idx` ON `blob_v2` (`session_id`,`time_created`) WHERE \"blob_v2\".\"session_id\" is not null"
+    ],
+    [
+      "index",
+      "codemode_repl_blob_ref_hash_idx",
+      "codemode_repl_blob_ref",
+      "CREATE INDEX `codemode_repl_blob_ref_hash_idx` ON `codemode_repl_blob_ref` (`hash`)"
+    ],
+    [
+      "index",
+      "env_secret_scope_key_name_idx",
+      "env_secret",
+      "CREATE UNIQUE INDEX `env_secret_scope_key_name_idx` ON `env_secret` (`scope_key`,`name`)"
+    ],
+    [
+      "index",
+      "event_aggregate_seq_idx",
+      "event",
+      "CREATE UNIQUE INDEX `event_aggregate_seq_idx` ON `event` (`aggregate_id`,`seq`)"
+    ],
+    [
+      "index",
+      "event_aggregate_type_seq_idx",
+      "event",
+      "CREATE INDEX `event_aggregate_type_seq_idx` ON `event` (`aggregate_id`,`type`,`seq`)"
+    ],
+    ["index", "job_session_idx", "job", "CREATE INDEX `job_session_idx` ON `job` (`session_id`)"],
+    ["index", "job_child_session_idx", "job", "CREATE INDEX `job_child_session_idx` ON `job` (`child_session_id`)"],
+    ["index", "job_id_idx", "job", "CREATE INDEX `job_id_idx` ON `job` (`id`)"],
+    ["index", "machine_key_idx", "machine", "CREATE UNIQUE INDEX `machine_key_idx` ON `machine` (`key`)"],
+    [
+      "index",
+      "permission_project_action_resource_idx",
+      "permission",
+      "CREATE UNIQUE INDEX `permission_project_action_resource_idx` ON `permission` (`project_id`,`action`,`resource`)"
+    ],
+    ["index", "blob_ref_hash_idx", "blob_ref", "CREATE INDEX `blob_ref_hash_idx` ON `blob_ref` (`hash`)"],
+    [
+      "index",
+      "blob_ref_session_seq_idx",
+      "blob_ref",
+      "CREATE INDEX `blob_ref_session_seq_idx` ON `blob_ref` (`session_id`,`seq`)"
+    ],
+    [
+      "index",
+      "session_inbox_session_delivery_seq_idx",
+      "session_inbox",
+      "CREATE INDEX `session_inbox_session_delivery_seq_idx` ON `session_inbox` (`session_id`,`delivery`,`enqueued_seq`)"
+    ],
+    [
+      "index",
+      "session_inbox_session_enqueued_seq_idx",
+      "session_inbox",
+      "CREATE UNIQUE INDEX `session_inbox_session_enqueued_seq_idx` ON `session_inbox` (`session_id`,`enqueued_seq`)"
+    ],
+    [
+      "index",
+      "session_message_session_seq_idx",
+      "session_message",
+      "CREATE UNIQUE INDEX `session_message_session_seq_idx` ON `session_message` (`session_id`,`seq`)"
+    ],
+    [
+      "index",
+      "session_message_session_type_seq_idx",
+      "session_message",
+      "CREATE INDEX `session_message_session_type_seq_idx` ON `session_message` (`session_id`,`type`,`seq`)"
+    ],
+    [
+      "index",
+      "session_message_session_time_created_id_idx",
+      "session_message",
+      "CREATE INDEX `session_message_session_time_created_id_idx` ON `session_message` (`session_id`,`time_created`,`id`)"
+    ],
+    [
+      "index",
+      "session_message_time_created_idx",
+      "session_message",
+      "CREATE INDEX `session_message_time_created_idx` ON `session_message` (`time_created`)"
+    ],
+    [
+      "index",
+      "session_part_session_message_idx",
+      "session_part",
+      "CREATE INDEX `session_part_session_message_idx` ON `session_part` (`session_id`,`message_id`,`ordinal`)"
+    ],
+    [
+      "index",
+      "session_v2_project_idx",
+      "session_v2",
+      "CREATE INDEX `session_v2_project_idx` ON `session_v2` (`project_id`)"
+    ],
+    [
+      "index",
+      "session_v2_workspace_idx",
+      "session_v2",
+      "CREATE INDEX `session_v2_workspace_idx` ON `session_v2` (`workspace_id`)"
+    ],
+    [
+      "index",
+      "session_v2_parent_time_updated_idx",
+      "session_v2",
+      "CREATE INDEX `session_v2_parent_time_updated_idx` ON `session_v2` (`parent_id`,`time_updated`)"
+    ],
+    [
+      "index",
+      "session_v2_time_suspended_idx",
+      "session_v2",
+      "CREATE INDEX `session_v2_time_suspended_idx` ON `session_v2` (`time_suspended`) WHERE \"session_v2\".\"time_suspended\" is not null"
+    ],
+    ["index", "space_revision_idx", "space", "CREATE INDEX `space_revision_idx` ON `space` (`space`,`revision`)"],
+    [
+      "index",
+      "space_live_idx",
+      "space",
+      "CREATE INDEX `space_live_idx` ON `space` (`space`,`revision`) WHERE \"space\".\"value\" is not null"
+    ],
+    [
+      "index",
+      "space_tombstone_idx",
+      "space",
+      "CREATE INDEX `space_tombstone_idx` ON `space` (`space`,`revision`,`value`) WHERE \"space\".\"value\" is null"
+    ],
+    [
+      "table",
+      "migration",
+      "migration",
+      "CREATE TABLE \"migration\" (id TEXT PRIMARY KEY, time_completed INTEGER NOT NULL)"
+    ],
+    ["index", "sqlite_autoindex_migration_1", "migration", null]
+  ],
+  "migrations": [
+    ["20260127222353_familiar_lady_ursula", 1797521977829],
+    ["20260211171708_add_project_commands", 1797521977829],
+    ["20260213144116_wakeful_the_professor", 1797521977829],
+    ["20260225215848_workspace", 1797521977829],
+    ["20260227213759_add_session_workspace_id", 1797521977829],
+    ["20260228203230_blue_harpoon", 1797521977829],
+    ["20260303231226_add_workspace_fields", 1797521977829],
+    ["20260309230000_move_org_to_state", 1797521977830],
+    ["20260312043431_session_message_cursor", 1797521977830],
+    ["20260323234822_events", 1797521977830],
+    ["20260410174513_workspace-name", 1797521977830],
+    ["20260413175956_chief_energizer", 1797521977830],
+    ["20260423070820_add_icon_url_override", 1797521977830],
+    ["20260427172553_slow_nightmare", 1797521977830],
+    ["20260428004200_add_session_path", 1797521977830],
+    ["20260501142318_next_venus", 1797521977830],
+    ["20260504145000_add_sync_owner", 1797521977830],
+    ["20260507164347_add_workspace_time", 1797521977830],
+    ["20260510033149_session_usage", 1797521977830],
+    ["20260511000411_data_migration_state", 1797521977830],
+    ["20260511173437_session-metadata", 1797521977830],
+    ["20260601010001_normalize_storage_paths", 1797521977830],
+    ["20260601202201_amazing_prowler", 1797521977830],
+    ["20260602002951_lowly_union_jack", 1797521977830],
+    ["20260602182828_add_project_directories", 1797521977830],
+    ["20260603001617_session_message_projection_indexes", 1797521977830],
+    ["20260603040000_session_message_projection_order", 1797521977830],
+    ["20260603141458_session_input_inbox", 1797521977830],
+    ["20260603160727_jittery_ezekiel_stane", 1797521977830],
+    ["20260604172448_event_sourced_session_input", 1797521977831],
+    ["20260605003541_add_session_context_snapshot", 1797521977831],
+    ["20260605042240_add_context_epoch_agent", 1797521977831],
+    ["20260611035744_credential", 1797521977831],
+    ["20260611192811_lush_chimera", 1797521977831],
+    ["20260612174303_project_dir_strategy", 1797521977831],
+    ["20260622142730_simplify_session_context_epoch", 1797521977831],
+    ["20260622170816_reset_v2_session_state", 1797521977831],
+    ["20260622202450_simplify_session_input", 1797521977831],
+    ["20260804233008_loose_psylocke", 1797521977831],
+    ["20260805200742_import_legacy_credentials", 1797521977831],
+    ["20260808023530_workspace_domain", 1797521977831],
+    ["20260811161259_execution_claim_attempts", 1797521977831],
+    ["20260812181746_session_inbox", 1797521977831],
+    ["20260812213948_worktree", 1797521977831],
+    ["20260819222447_session_viewed_state", 1797521977831],
+    ["20260823191254_nullable_workspace_binding", 1797521977831],
+    ["20260910120000_clear_v1_session_permission", 1797521977831],
+    ["20260923013825_project_time_active", 1797521977831],
+    ["20261007190000_azure_cli_external_credential", 1797521977831],
+    ["20261010180456_project_time_archived", 1797521977831],
+    ["20261024002554_session_allowance", 1797521977831],
+    ["20261024175301_drop_session_allowance", 1797521977831],
+    ["20261025123711_blob", 1797521977832],
+    ["20261025154125_drop_session_pending", 1797521977832],
+    ["20261026223005_schedule", 1797521977832],
+    ["20261029002625_session_part", 1797521977832],
+    ["20261029073502_session_time_busy", 1797521977832],
+    ["20261029165540_schedule_checks", 1797521977832],
+    ["20261030054400_job", 1797521977832],
+    ["20261116043204_automation", 1797521977832],
+    ["20261116181958_automation_event_position", 1797521977832],
+    ["20261116213417_automation_active_index", 1797521977832],
+    ["20261119211416_machine", 1797521977832],
+    ["20261120004954_machine-key", 1797521977832],
+    ["20261123115523_space", 1797521977833],
+    ["20261125001949_artifact", 1797521977833],
+    ["20261125002931_artifact-provider", 1797521977833],
+    ["20261130201611_blob_catalog", 1797521977833],
+    ["20261201211559_inbox_wake_on_restart", 1797521977833],
+    ["20261202041631_blob_hash", 1797521977833],
+    ["20261202051500_blob_hash_cleanup", 1797521977833],
+    ["20261203211648_session_parent_time_updated", 1797521977833],
+    ["20261206024613_codemode_repl", 1797521977833],
+    ["20261206082423_codemode_repl_metadata", 1797521977833],
+    ["20261209143635_add_env_secret", 1797521977833]
+  ]
+}

@@ -24,6 +24,8 @@ PRODUCT_FILES = glob(
         "public-overlay/**",
         "docs/*.md",
         "docs/dependency-changes/**",
+        "docs/feature-map/*.md",
+        "docs/feature-map/unmapped.json",
         ".husky/**",
         "LICENSE",
         "CHANGELOG.md",

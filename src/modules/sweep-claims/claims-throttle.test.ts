@@ -93,6 +93,8 @@ import './index.js';
 import { _listSweepRegistrationsForTesting, type SweepTickContext } from '../../host-sweep.js';
 import { closeDb, initTestDb, getRawDb } from '../../db/connection.js';
 import { _resetSelfHealThrottleForTesting, SELF_HEAL_MAX_NUDGES } from '../claims/self-heal.js';
+import { readLadder } from '../claims/ladder.js';
+import { migration114 } from '../../db/migrations/114-claim-self-heal-ladder.js';
 
 function fakeTickContext(): SweepTickContext {
   return { now: Date.now(), sessions: [], activeContainerSessionIds: new Set() } as unknown as SweepTickContext;
@@ -132,11 +134,8 @@ function writeClaim(claimedAtMs: number): void {
   );
 }
 
-function readStamp(): { auto_nudge_count?: number; auto_nudged_at?: string } {
-  return JSON.parse(fs.readFileSync(path.join(claimDir(), `${SLUG}.json`), 'utf8')) as {
-    auto_nudge_count?: number;
-    auto_nudged_at?: string;
-  };
+async function nudgeCount(): Promise<number | undefined> {
+  return (await readLadder(WORKGROUP, SLUG))?.nudge_count;
 }
 
 describe('F-6.1', () => {
@@ -176,6 +175,7 @@ describe('F-6.1', () => {
       INSERT INTO sessions VALUES ('sess-1', 'ag-1', 'mg-1', 'slack:C0AAA:1700000000.100001', 'active', 'stopped',
         '2026-08-19T06:00:00.000Z', '2026-08-01T00:00:00Z');
     `);
+    migration114.up(db);
   });
 
   afterEach(async () => {
@@ -192,27 +192,27 @@ describe('F-6.1', () => {
     vi.setSystemTime(NOW);
     await duty.run(fakeTickContext());
     expect(mockDispatch).toHaveBeenCalledTimes(1);
-    expect(readStamp().auto_nudge_count).toBe(1);
+    expect(await nudgeCount()).toBe(1);
 
     // Tick 2 @ t0+5min: SCAN throttle (10-minute interval) — no read at all,
     // so not even a "cooling-down" decision, and no second dispatch.
     vi.setSystemTime(NOW + 5 * MIN);
     await duty.run(fakeTickContext());
     expect(mockDispatch).toHaveBeenCalledTimes(1);
-    expect(readStamp().auto_nudge_count).toBe(1);
+    expect(await nudgeCount()).toBe(1);
 
     // Tick 3 @ t0+15min: scan is no longer throttled (>10min), but the claim's
     // own 24h per-claim cooldown blocks a repeat nudge — still no dispatch.
     vi.setSystemTime(NOW + 15 * MIN);
     await duty.run(fakeTickContext());
     expect(mockDispatch).toHaveBeenCalledTimes(1);
-    expect(readStamp().auto_nudge_count).toBe(1);
+    expect(await nudgeCount()).toBe(1);
 
     // Tick 4 @ t0+24h15min: past both the scan throttle and the 24h cooldown —
     // the ladder advances to nudge 2.
     vi.setSystemTime(NOW + 24 * HOUR + 15 * MIN);
     await duty.run(fakeTickContext());
     expect(mockDispatch).toHaveBeenCalledTimes(2);
-    expect(readStamp().auto_nudge_count).toBe(2);
+    expect(await nudgeCount()).toBe(2);
   });
 });

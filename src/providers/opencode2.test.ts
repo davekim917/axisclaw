@@ -1,6 +1,8 @@
+import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import zlib from 'node:zlib';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { CONTAINER_PLUGINS_DIR, type McpServerConfig } from '../container-config.js';
@@ -11,8 +13,18 @@ import { agentRunnerSourcePath } from '../agent-runner-source.js';
 import { TASK_LIST_ENABLED } from '../config.js';
 import { enforceHermeticity } from '../test-hermeticity.js';
 import { openCode2PackageDigest } from '../templates/plugin-package-snapshot.js';
+import { wikiProviderContribution } from '../wiki-admission/runtime.js';
 import { stageOpenCodeXdg } from './opencode.js';
-import { openCode2GroupDefaults, openCode2McpAction, openCode2Routing, openCode2ToolPolicies } from './opencode2.js';
+import {
+  openCode2GroupDefaults,
+  openCode2InstallPackage,
+  openCode2McpAction,
+  openCode2Routing,
+  openCode2SkipReasons,
+  openCode2ToolPolicies,
+  stageOpenCode2Headless,
+  withOpenCode2Headless,
+} from './opencode2.js';
 import './index.js';
 import { grant, testContribution, trustedMounts } from './__test-fixtures__/opencode2.js';
 
@@ -170,6 +182,12 @@ describe('OpenCode 2 host admission', () => {
         resource,
         effect: 'allow',
       })),
+      { action: 'integration.use', resource: '*', effect: 'deny' },
+      ...['opencode-go', 'bedrock-runtime', 'subq', 'exa'].map((resource) => ({
+        action: 'integration.use',
+        resource,
+        effect: 'allow',
+      })),
       { action: 'tool.use', resource: '*', effect: 'deny' },
       ...[
         'edit',
@@ -240,6 +258,69 @@ describe('OpenCode 2 host admission', () => {
       { action: 'mcp.use', resource: 'mail', effect: 'allow' },
     ]);
     expect(JSON.parse(env.NANOCLAW_OPENCODE2_MCP_TOOLS)).toEqual({ nanoclaw: [], mail: ['read'] });
+  });
+
+  it('admits a runner-source server only as its exact definition, run as the built-in server is', () => {
+    const granola = {
+      type: 'stdio' as const,
+      command: 'bun',
+      args: ['/app/src/granola-mcp-server.ts'],
+      displayName: 'Granola',
+      description: 'Meeting notes',
+    };
+    const nearMisses: Record<string, McpServerConfig> = {
+      withEnv: { ...granola, env: { BUN_OPTIONS: '--preload /workspace/agent/sample.ts' } },
+      extraArg: { ...granola, args: [...granola.args, '--sample'] },
+      otherFile: { command: 'bun', args: ['/app/src/remote-mcp-bridge.ts', 'https://mcp.example.invalid/mcp'] },
+      unnormalized: { command: 'bun', args: ['/app/src/../src/granola-mcp-server.ts'] },
+      otherInterpreter: { command: '/workspace/agent/bun', args: [...granola.args] },
+      pluginRooted: { ...granola, pluginRoot },
+      pluginOwned: { ...granola, plugin: 'sample' },
+    };
+    const warn = vi.spyOn(log, 'warn').mockImplementation(() => {});
+    const { mounts, env } = stageOpenCode2(
+      session,
+      Object.fromEntries(
+        Object.entries({ granola, ...nearMisses }).map(([name, server]) => [
+          name,
+          { server, tools: ['list_meetings'] },
+        ]),
+      ),
+      true,
+      () => undefined,
+    );
+    const config = JSON.parse(fs.readFileSync(path.join(mounts[1].hostPath, 'opencode.json'), 'utf8'));
+    expect(config.mcp.servers.granola).toEqual({
+      type: 'local',
+      command: ['/usr/local/bin/bun', '/app/src/granola-mcp-server.ts'],
+      cwd: '/app',
+      codemode: false,
+    });
+    expect(Object.keys(config.mcp.servers)).toEqual(['nanoclaw', 'granola']);
+    expect(JSON.parse(env.NANOCLAW_OPENCODE2_MCP_TOOLS)).toEqual({ nanoclaw: [], granola: ['list_meetings'] });
+    for (const server of Object.keys(nearMisses))
+      expect(warn).toHaveBeenCalledWith('Skipping OpenCode 2 MCP server', {
+        server,
+        reason: openCode2SkipReasons.unpackaged,
+      });
+    const groupDir = path.join(root, 'fixture');
+    const writable = testContribution(groupDir, path.join(root, 'group', 'writable'), {
+      sample: { nanoclaw: [], servers: { granola: grant(granola, ['list_meetings']) } },
+    });
+    const mountsWithWritableSource = trustedMounts(groupDir).map((mount) =>
+      mount.containerPath === '/app/src' ? { ...mount, readonly: false } : mount,
+    );
+    expect(() =>
+      writable.renderMcpServers!(
+        { granola },
+        {},
+        {
+          mounts: [...mountsWithWritableSource, ...writable.mounts!],
+          excludePlugins: [],
+          renderedEnv: {},
+        },
+      ),
+    ).toThrow('/app/src');
   });
 
   it('skips unsupported servers individually and admits only commands under the plugin mount', () => {
@@ -439,6 +520,124 @@ describe('OpenCode 2 host admission', () => {
   });
 });
 
+describe('OpenCode 2 headless policy in another provider’s container', () => {
+  const ctx = () => ({ sessionDir: session, hostEnv: {}, deniedModels: [] });
+  const runner = '/app/src/providers/opencode2-runner';
+  const comment = '/workspace/plugins/bootstrap/integrations/opencode2/comment-rule';
+  const guard = '/workspace/plugins/bootstrap/plugins/workflow/hooks/guards/opencode2';
+
+  it('renders exactly the policy the headless live-path test mounts on the real CLI, with no MCP server or grant', () => {
+    const { mounts, env } = stageOpenCode2Headless('claude', ctx(), ['bootstrap/plugins/comment-rule']);
+    expect(mounts).toEqual([
+      { hostPath: expect.any(String), containerPath: '/etc/opencode', readonly: true, hostProtectedReadonly: true },
+    ]);
+    const text = fs.readFileSync(path.join(mounts[0].hostPath, 'opencode.json'), 'utf8');
+    const policy = JSON.parse(text);
+    expect(policy.mcp).toEqual({ servers: {} });
+    expect(policy.policies.filter((rule: { action: string }) => rule.action === 'mcp.use')).toEqual([
+      { action: 'mcp.use', resource: '*', effect: 'deny' },
+    ]);
+    const fixture = path.join(
+      agentRunnerSourcePath(),
+      'providers',
+      '__test-fixtures__',
+      'opencode2',
+      'managed-headless.json',
+    );
+    expect(JSON.parse(text)).toEqual(JSON.parse(fs.readFileSync(fixture, 'utf8')));
+    expect(fs.statSync(path.join(mounts[0].hostPath, 'xdg', 'opencode')).isDirectory()).toBe(true);
+    // The runner's admission check: the digest of the file and the grants it is handed.
+    expect(env.NANOCLAW_OPENCODE2_MCP_TOOLS).toBe('{}');
+    expect(env.NANOCLAW_OPENCODE2_POLICY_SHA256).toBe(createHash('sha256').update(text).update('{}').digest('hex'));
+  });
+
+  it('is a protected read-only mount: no other mount may shadow it or write its source', () => {
+    const { mounts } = stageOpenCode2Headless('claude', ctx(), []);
+    for (const target of ['/etc/opencode', '/etc/opencode/opencode.json', '/etc/opencode/xdg/opencode'])
+      expect(() =>
+        pinMountSources([...mounts, { containerPath: target, hostPath: session, readonly: false }], [], 'group', root),
+      ).toThrow('Conflicting mount');
+    const writable = [mounts[0].hostPath, path.join(mounts[0].hostPath, 'opencode.json')].map((hostPath) => ({
+      hostPath,
+      containerPath: '/other',
+      readonly: false,
+    }));
+    expect(pinMountSources(writable, [], 'peer', root)).toEqual([]);
+  });
+
+  const spawn = { excludePlugins: [], wikiActor: false };
+  const base = () => ({ mounts: [{ hostPath: root, containerPath: '/sample', readonly: true }], env: { SAMPLE: '1' } });
+
+  it('joins another provider’s contribution', () => {
+    const contribution = base();
+    const merged = withOpenCode2Headless('claude', contribution, ctx(), spawn);
+    expect(merged.mounts).toEqual([
+      contribution.mounts[0],
+      expect.objectContaining({ containerPath: '/etc/opencode' }),
+    ]);
+    expect(merged.env).toMatchObject({ SAMPLE: '1', NANOCLAW_OPENCODE2_MCP_TOOLS: '{}' });
+  });
+
+  // The spawn goes ahead without the policy; an agent that calls the launcher is refused for want of it.
+  it.each([
+    [
+      'a renderer fault',
+      () => {
+        const read = fs.readFileSync;
+        vi.spyOn(fs, 'readFileSync').mockImplementation(((file: fs.PathOrFileDescriptor, ...rest: never[]) => {
+          if (String(file).endsWith('opencode2-permissions.json')) throw new TypeError('sample renderer fault');
+          return read(file, ...rest);
+        }) as typeof fs.readFileSync);
+      },
+    ],
+    [
+      'an unsafe staging path',
+      () => {
+        const outside = path.join(root, 'outside');
+        fs.mkdirSync(outside);
+        fs.mkdirSync(path.dirname(session), { recursive: true });
+        fs.mkdirSync(path.join(path.dirname(session), '.context'));
+        fs.symlinkSync(outside, sessionHostStateDirFor(session), 'dir');
+      },
+    ],
+  ])('never fails the spawn on %s: the mount is left out and the error logged', (_fault, inject) => {
+    inject();
+    const error = vi.spyOn(log, 'error');
+    const contribution = base();
+    expect(withOpenCode2Headless('claude', contribution, ctx(), spawn)).toBe(contribution);
+    expect(error).toHaveBeenCalledWith(
+      'OpenCode 2 headless policy omitted from container (staging failed)',
+      expect.objectContaining({ provider: 'claude', err: expect.any(Error) }),
+    );
+  });
+
+  it('leaves a wiki actor’s contribution as its restricted runtime requires', () => {
+    const contribution = withOpenCode2Headless('claude', {}, ctx(), { ...spawn, wikiActor: true });
+    expect(wikiProviderContribution(contribution, session, 'claude')).toEqual({ mounts: [], env: {} });
+    const staged = withOpenCode2Headless('claude', {}, ctx(), { ...spawn, wikiActor: false });
+    expect(() => wikiProviderContribution(staged, session, 'claude')).toThrow('extra mount');
+  });
+
+  // A 1.x OpenCode server reads /etc/opencode as managed config, and its model outranks the group's.
+  it.each([
+    ['claude', [], [runner, comment, guard]],
+    ['codex', ['bootstrap/plugins/comment-rule'], [runner, guard]],
+    ['opencode', [], null],
+    ['opencode2', [], null],
+    ['claude', ['bootstrap'], null],
+    ['claude', ['bootstrap/plugins/workflow'], null],
+  ])('a %s container excluding %j gets plugins %j', (provider, excluded, plugins) => {
+    const { mounts, env } = stageOpenCode2Headless(provider, ctx(), excluded);
+    if (!plugins) {
+      expect({ mounts, env }).toEqual({ mounts: [], env: {} });
+      return;
+    }
+    expect(JSON.parse(fs.readFileSync(path.join(mounts[0].hostPath, 'opencode.json'), 'utf8')).plugins).toEqual(
+      plugins,
+    );
+  });
+});
+
 describe('OpenCode 2 managed tool policy', () => {
   it('names MCP actions as OpenCode does and moves task-list tools between allow and deny', () => {
     expect(openCode2McpAction('mail.box', 'send.v2')).toBe('mail_box_send_v2');
@@ -458,6 +657,62 @@ describe('OpenCode 2 managed tool policy', () => {
     const granted = ['inspect', 'report.v2', 'list-items'].map((tool) => openCode2McpAction('catalog', tool));
     expect(openCode2ToolPolicies(true, granted)).toEqual(JSON.parse(fs.readFileSync(fixture, 'utf8')));
   });
+
+  it('renders exactly the invoke-only skill denies the skills live-path test mounts on the real CLI', () => {
+    const fixture = path.join(
+      agentRunnerSourcePath(),
+      'providers',
+      '__test-fixtures__',
+      'opencode2',
+      'managed-skill-policies.json',
+    );
+    expect(openCode2ToolPolicies(true, [], ['lumen-audit', 'quartz-reset'])).toEqual(
+      JSON.parse(fs.readFileSync(fixture, 'utf8')),
+    );
+  });
+
+  it('denies the skill tool each invoke-only skill a mounted plugin or the bundled skills hold, and no other', () => {
+    const skill = (dir: string, name: string, flag: boolean) => {
+      fs.mkdirSync(path.join(dir, name), { recursive: true });
+      fs.writeFileSync(
+        path.join(dir, name, 'SKILL.md'),
+        `---\nname: ${name}\ndescription: d\n${flag ? 'disable-model-invocation: true\n' : ''}---\nbody\n`,
+      );
+    };
+    const plugin = path.join(root, 'store', 'quill-kit');
+    skill(path.join(plugin, 'skills'), 'quill-review', true);
+    skill(path.join(plugin, 'skills'), 'quill-draft', false);
+    const bundled = path.join(root, 'bundled');
+    skill(bundled, 'bundled-manual', true);
+    skill(bundled, 'bundled-auto', false);
+    const groupDir = path.join(root, 'fixture');
+    const provider = testContribution(groupDir, session, { sample: { nanoclaw: [], servers: {} } });
+    provider.renderMcpServers!(
+      {},
+      {},
+      {
+        mounts: [
+          ...trustedMounts(groupDir),
+          ...provider.mounts!,
+          { hostPath: plugin, containerPath: '/workspace/plugins/quill-kit', readonly: true },
+          { hostPath: bundled, containerPath: '/home/node/.claude/skills', readonly: true },
+        ],
+        excludePlugins: [],
+        renderedEnv: {},
+      },
+    );
+    const policy = JSON.parse(fs.readFileSync(path.join(provider.mounts![1].hostPath, 'opencode.json'), 'utf8')) as {
+      policies: { action: string; resource: string; effect: string }[];
+    };
+    expect(
+      policy.policies.filter(
+        (rule) => rule.action === 'tool.use' && rule.resource.startsWith('skill:') && rule.effect === 'deny',
+      ),
+    ).toEqual([
+      { action: 'tool.use', resource: 'skill:bundled-manual', effect: 'deny' },
+      { action: 'tool.use', resource: 'skill:quill-review', effect: 'deny' },
+    ]);
+  });
 });
 
 describe('OpenCode 2 model routing', () => {
@@ -466,11 +721,14 @@ describe('OpenCode 2 model routing', () => {
     JSON.parse(
       fs.readFileSync(path.join(agentRunnerSourcePath(), 'providers', '__test-fixtures__', 'opencode2', name), 'utf8'),
     );
-  const allowed = (routing: ReturnType<typeof openCode2Routing>) =>
-    routing.policies.filter((rule) => rule.effect === 'allow').map((rule) => rule.resource);
+  const allowed = (routing: ReturnType<typeof openCode2Routing>, action = 'provider.use') =>
+    routing.policies.filter((rule) => rule.action === action && rule.effect === 'allow').map((rule) => rule.resource);
 
-  it('renders exactly the routing the live-path test mounts on the real CLI', () => {
-    expect(openCode2Routing('opencode-go/deepseek-v4.1-flash', none)).toEqual(fixture('managed-routing.json'));
+  it.each([
+    ['opencode-go/deepseek-v4.1-flash', 'managed-routing.json'],
+    ['openai/gpt-5.5', 'managed-routing-openai.json'],
+  ])('renders exactly the routing the live-path tests mount on the real CLI for %s', (model, name) => {
+    expect(openCode2Routing(model, none)).toEqual(fixture(name));
   });
 
   it("adds the group model's own catalog provider with the placeholder key and admits only the configured set", () => {
@@ -478,6 +736,45 @@ describe('OpenCode 2 model routing', () => {
     expect(routing.providers.nvidia).toEqual({ settings: { apiKey: 'placeholder', transport: 'http' } });
     expect(allowed(routing)).toEqual(['opencode-go', 'nvidia', 'bedrock-runtime', 'subq']);
     expect(routing.policies[0]).toEqual({ action: 'provider.use', resource: '*', effect: 'deny' });
+    expect(allowed(routing, 'integration.use')).toEqual(['opencode-go', 'nvidia', 'bedrock-runtime', 'subq', 'exa']);
+  });
+
+  it('withholds the opencode integration even when the group model is on Zen', () => {
+    const routing = openCode2Routing('opencode/gemini-4-neon', none);
+    expect(allowed(routing)).toContain('opencode');
+    expect(allowed(routing, 'integration.use')).not.toContain('opencode');
+  });
+
+  it('withholds a provider whose package OpenCode would install from npm, from the catalog or the registry', () => {
+    const error = vi.spyOn(log, 'error').mockImplementation(() => {});
+    const routing = openCode2Routing('aihubmix/hy3', none);
+    expect(routing.providers.aihubmix).toBeUndefined();
+    expect(allowed(routing)).not.toContain('aihubmix');
+    expect(allowed(routing, 'integration.use')).not.toContain('aihubmix');
+    expect(error).toHaveBeenCalledWith(expect.any(String), {
+      provider: 'aihubmix',
+      package: '@aihubmix/ai-sdk-provider',
+    });
+    const table = {
+      inputModalities: ['text'],
+      providers: {
+        sample: {
+          name: 'Sample',
+          package: 'merge-gateway-ai-sdk-provider',
+          baseURL: 'https://models.invalid/v1',
+          models: { model: { limit: { context: 1000, output: 100 } } },
+        },
+      },
+    };
+    expect(allowed(openCode2Routing('sample/model', none, [], { table }))).toEqual(['opencode-go']);
+  });
+
+  it('judges a catalog provider as the pinned binary loads it', () => {
+    const catalog = path.join(agentRunnerSourcePath(), '..', '..', 'opencode2-models.json.gz');
+    const providers = Object.keys(JSON.parse(zlib.gunzipSync(fs.readFileSync(catalog)).toString('utf8')));
+    expect(providers.filter((provider) => openCode2InstallPackage(provider)).sort()).toEqual(
+      fixture('unbundled-providers.json'),
+    );
   });
 
   it('declares a registry model the registry does not list, so a new id under that provider still routes', () => {

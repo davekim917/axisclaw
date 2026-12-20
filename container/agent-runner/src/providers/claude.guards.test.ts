@@ -1,6 +1,7 @@
 import { describe, it, expect, beforeEach, afterEach, beforeAll, afterAll, spyOn } from 'bun:test';
 import type { HookCallback, PreToolUseHookInput } from '@anthropic-ai/claude-agent-sdk';
 import { spawn } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -14,14 +15,14 @@ import {
   createBlockGitCloneHook,
   createBlockCodexCompanionHook,
   createEmailGateHook,
-  resetGateClaimApiForTest,
 } from './claude.js';
 import * as messagesOut from '../db/messages-out.js';
 import * as sessionRouting from '../db/session-routing.js';
 import * as deliveryAcks from '../db/delivery-acks.js';
 import * as gateBinding from '../db/gate-binding.js';
 import { allowSubprocess, resetHermeticityAllowances } from '../test-hermeticity.js';
-import { resetGuardCorePathsForTest, setGuardCorePathsForTest } from '../guard-core-paths.js';
+import { pinnedGuardHooksDir } from '../../scripts/guard-pin.js';
+import { resetGuardCorePathsForTest, setGuardCorePathsForTest, setGuardSessionContextForTest } from '../guard-core.js';
 import { STUB_DRAFT_BINDING, stubDraftCheck } from './__test-fixtures__/email-gate-core-stub.js';
 
 // Fixture core paths, handed to claude.ts through setGuardCorePathsForTest.
@@ -30,8 +31,24 @@ const BROKEN_CORE = new URL('./__test-fixtures__/guard-core-broken.ts', import.m
 const THROWING_CORE = new URL('./__test-fixtures__/guard-core-throwing.ts', import.meta.url).pathname;
 const EMAIL_STUB_CORE = new URL('./__test-fixtures__/email-gate-core-stub.ts', import.meta.url).pathname;
 const EMAIL_MALFORMED_CORE = new URL('./__test-fixtures__/email-gate-core-malformed.ts', import.meta.url).pathname;
+const EMAIL_THROWING_CORE = new URL('./__test-fixtures__/email-gate-core-throwing.ts', import.meta.url).pathname;
 const EMAIL_NO_DRAFT_CHECK_CORE = new URL('./__test-fixtures__/email-gate-core-no-draft-check.ts', import.meta.url)
   .pathname;
+/** The pinned bundle; every gate files its card through the plugin's builder, whatever core judges the call. */
+const realCore = () => path.join(pinnedGuardHooksDir(), 'guards', 'guard-core.mjs');
+beforeEach(() => {
+  setGuardCorePathsForTest({ gateCard: realCore() });
+});
+
+const NOT_INSTALLED_DIR = fs.mkdtempSync(path.join(os.tmpdir(), 'guard-not-installed-'));
+afterAll(() => fs.rmSync(NOT_INSTALLED_DIR, { recursive: true, force: true }));
+
+/** The host's guard mode for a host that never had bootstrap, as the session context carries it. */
+function useNotInstalled(): void {
+  const contextPath = path.join(NOT_INSTALLED_DIR, 'session.json');
+  fs.writeFileSync(contextPath, JSON.stringify({ agentGroupId: 'g', sessionId: 's', mailbox: null, guardMode: 'not-installed' }));
+  setGuardSessionContextForTest(contextPath);
+}
 
 const EMPTY_CTX = {} as Parameters<HookCallback>[1];
 const EMPTY_OPTS = {} as Parameters<HookCallback>[2];
@@ -76,32 +93,21 @@ describe('E1 createSelfApprovalBlockHook', () => {
 
   it('test_claude_self_approval_blocks_via_core', async () => {
     setGuardCorePathsForTest({ destructive: STUB_CORE });
-    // The stub blocks on STUB_SELF_APPROVAL with a distinct reason, proving the
-    // verdict came from the delegated core (not the inline fallback regex, which
-    // keys on `.claude-destructive-gate`).
+    // The stub blocks on STUB_SELF_APPROVAL with a distinct reason, proving the verdict came from the delegated core.
     const r = await runBashHook(createSelfApprovalBlockHook(), 'echo STUB_SELF_APPROVAL');
     expect(r.permissionDecision).toBe('deny');
     expect(r.permissionDecisionReason).toContain('STUB-CORE: self-approval blocked');
   });
 
-  it('test_claude_self_approval_fallback_blocks_when_core_absent', async () => {
-    setGuardCorePathsForTest({ destructive: '/nonexistent/guard-core.ts' });
-    // Core import fails → inline fail-closed fallback blocks the marker.
-    const r = await runBashHook(createSelfApprovalBlockHook(), 'touch .claude-destructive-gate');
+  it.each([
+    ['absent', '/nonexistent/guard-core.ts', 'unavailable'],
+    ['missing the export', BROKEN_CORE, 'unavailable'],
+    ['throwing', THROWING_CORE, 'errored'],
+  ])('denies even a benign command when the core is %s: no inline policy stands in for it', async (_state, core, why) => {
+    setGuardCorePathsForTest({ destructive: core });
+    const r = await runBashHook(createSelfApprovalBlockHook(), 'ls -la');
     expect(r.permissionDecision).toBe('deny');
-    expect(r.permissionDecisionReason).toContain('Self-approval');
-  });
-
-  it('falls back (fail-closed) when the core export is malformed', async () => {
-    setGuardCorePathsForTest({ destructive: BROKEN_CORE });
-    const r = await runBashHook(createSelfApprovalBlockHook(), 'echo > .claude-destructive-gate');
-    expect(r.permissionDecision).toBe('deny');
-  });
-
-  it('falls back (fail-closed) when the core evaluator throws', async () => {
-    setGuardCorePathsForTest({ destructive: THROWING_CORE });
-    const r = await runBashHook(createSelfApprovalBlockHook(), 'rm -f .claude-destructive-gate');
-    expect(r.permissionDecision).toBe('deny');
+    expect(r.permissionDecisionReason).toContain(`evaluateSelfApproval guard ${why}`);
   });
 
   it('allows a benign command via the core', async () => {
@@ -133,29 +139,20 @@ describe('E2 createBlockSnowflakeConnectorHook', () => {
   });
 
   it('test_claude_snowflake_allows_snow_cli', async () => {
-    // `snow sql` is NOT the python connector — neither the core stub nor the
-    // inline fallback should block it. Verified under both core states.
+    // `snow sql` is NOT the python connector, so the core lets it through.
     setGuardCorePathsForTest({ destructive: STUB_CORE });
     const viaCore = await runBashHook(createBlockSnowflakeConnectorHook(), "snow sql -q 'select 1'");
     expect(viaCore.permissionDecision).toBeUndefined();
-
-    setGuardCorePathsForTest({ destructive: '/nonexistent/guard-core.ts' });
-    const viaFallback = await runBashHook(createBlockSnowflakeConnectorHook(), "snow sql -q 'select 1'");
-    expect(viaFallback.permissionDecision).toBeUndefined();
   });
 
-  it('test_claude_snowflake_fallback_when_core_absent', async () => {
-    setGuardCorePathsForTest({ destructive: '/nonexistent/guard-core.ts' });
-    // Inline fallback blocks the python snowflake.connector form.
-    const r = await runBashHook(createBlockSnowflakeConnectorHook(), 'python -c "import snowflake.connector"');
+  it.each([
+    ['absent', '/nonexistent/guard-core.ts', 'unavailable'],
+    ['throwing', THROWING_CORE, 'errored'],
+  ])('denies even `snow sql` when the core is %s: no inline policy stands in for it', async (_state, core, why) => {
+    setGuardCorePathsForTest({ destructive: core });
+    const r = await runBashHook(createBlockSnowflakeConnectorHook(), "snow sql -q 'select 1'");
     expect(r.permissionDecision).toBe('deny');
-    expect(r.permissionDecisionReason).toContain('snowflake.connector');
-  });
-
-  it('falls back (fail-closed) when the core evaluator throws', async () => {
-    setGuardCorePathsForTest({ destructive: THROWING_CORE });
-    const r = await runBashHook(createBlockSnowflakeConnectorHook(), 'python3 -c "import snowflake.connector"');
-    expect(r.permissionDecision).toBe('deny');
+    expect(r.permissionDecisionReason).toContain(`evaluateSnowflakeConnector guard ${why}`);
   });
 
   it('signature unchanged (no args → HookCallback)', () => {
@@ -185,6 +182,11 @@ function stagedRequest(
   return request;
 }
 
+/** What the host records on an approval: the receipt of the request object it parsed and rendered the card from. */
+function hostReceipt(request: Record<string, unknown>): string {
+  return 'gate-v1:' + createHash('sha256').update(JSON.stringify(request), 'utf8').digest('hex');
+}
+
 /** A host approval carries the receipt of the request as filed, unless the test chose the ack's receipt itself. */
 function approvedAsFiled(
   ack: deliveryAcks.DeliveryAck | null,
@@ -193,7 +195,7 @@ function approvedAsFiled(
 ): deliveryAcks.DeliveryAck | null {
   if (!ack || ack.status !== 'delivered' || 'gateReceipt' in ack) return ack;
   const filed = stagedRequest(staged, id);
-  return filed ? { ...ack, gateReceipt: gateBinding.gateRequestReceipt(filed) } : ack;
+  return filed ? { ...ack, gateReceipt: hostReceipt(filed) } : ack;
 }
 
 describe('E3 createEmailGateHook', () => {
@@ -254,9 +256,7 @@ describe('E3 createEmailGateHook', () => {
       createEmailGateHook(),
       'gws gmail +send STUB_EMAIL_GATE --to person8@fixture1.example.com',
     );
-    // Approved → hook allows. The staged card carries the CORE's label/summary,
-    // proving the verdict came from the core (not the inline fallback, which
-    // would render a real "*To:* person8@fixture1.example.com" envelope rather than the stub text).
+    // Approved → hook allows. The staged card carries the CORE's label/summary.
     expect(r.permissionDecision).toBeUndefined();
     const card = gateCard();
     expect(card).toBeDefined();
@@ -311,8 +311,8 @@ describe('E3 createEmailGateHook', () => {
       'STUB-CORE cwd /workspace/agent',
       'STUB-CORE cwd /workspace/agent/send',
       'STUB-CORE cwd /workspace/workgroup',
-      'STUB-CORE cwd unknown',
-      'STUB-CORE cwd unknown',
+      'STUB-CORE cwd relative',
+      `STUB-CORE cwd ${process.cwd()}`,
     ]);
     expect(staged).toHaveLength(0);
   });
@@ -457,8 +457,16 @@ describe('E3 createEmailGateHook', () => {
       expect(r.permissionDecisionReason).toContain('could not be re-read');
     });
 
-    it('without the core, still gates with the card it had before and binds nothing', async () => {
+    it('without the core, refuses the send and stages no card', async () => {
       setGuardCorePathsForTest({ emailGate: '/nonexistent/email-gate-core.ts' });
+      const r = await runBashHook(createEmailGateHook(), DRAFT_SEND);
+      expect(r.permissionDecision).toBe('deny');
+      expect(r.permissionDecisionReason).toContain('evaluateEmailSend guard unavailable');
+      expect(gateCard()).toBeUndefined();
+      expect(stubDraftCheck.calls).toEqual([]);
+    });
+    it('on a host that never had bootstrap, still gates with the card it had before and binds nothing', async () => {
+      useNotInstalled();
       const r = await runBashHook(
         createEmailGateHook(),
         `GOOGLE_WORKSPACE_CLI_CREDENTIALS_FILE=/home/node/.config/gws/accounts/team-inbox.json gws gmail users drafts send --params '{"userId":"me"}' --json '{"id":"r-stub-draft"}' 2>&1 | tail -15`,
@@ -468,10 +476,27 @@ describe('E3 createEmailGateHook', () => {
       expect(r.permissionDecision).toBeUndefined();
       expect(stubDraftCheck.calls).toEqual([]);
     });
+
+  });
+
+  it.each([
+    ['absent', '/nonexistent/email-gate-core.ts', 'unavailable'],
+    ['returning a verdict with an unknown action', EMAIL_MALFORMED_CORE, 'returned a malformed result'],
+    ['throwing', EMAIL_THROWING_CORE, 'errored'],
+  ])('with the core %s, refuses every Bash command and stages no card: no inline policy stands in', async (_state, core, why) => {
+    setGuardCorePathsForTest({ emailGate: core });
+    delete process.env.NANOCLAW_IS_SCHEDULED_TASK;
+    for (const command of ['gws gmail +send --to person25@fixture4.example.com --subject hi --body x', 'ls -la']) {
+      const r = await runBashHook(createEmailGateHook(), command);
+      expect([command, r.permissionDecision]).toEqual([command, 'deny']);
+      expect(r.permissionDecisionReason).toContain(`evaluateEmailSend guard ${why}`);
+    }
+    expect(gateCard()).toBeUndefined();
+    expect(ackedRequestId).toBeNull();
   });
 
   it('test_claude_email_gate_fallback_when_core_absent', async () => {
-    setGuardCorePathsForTest({ emailGate: '/nonexistent/email-gate-core.ts' });
+    useNotInstalled();
     delete process.env.NANOCLAW_IS_SCHEDULED_TASK;
     ackToReturn = { status: 'delivered' };
     // Core import fails → inline fallback still gates a real gws send and runs
@@ -490,7 +515,7 @@ describe('E3 createEmailGateHook', () => {
   });
 
   it('inline fallback: a real --dry-run argv token bypasses the gate (allow, no staging)', async () => {
-    setGuardCorePathsForTest({ emailGate: '/nonexistent/email-gate-core.ts' });
+    useNotInstalled();
     delete process.env.NANOCLAW_IS_SCHEDULED_TASK;
     // --dry-run as a genuine argv token in a simple gws command → bypass.
     const r = await runBashHook(
@@ -503,7 +528,7 @@ describe('E3 createEmailGateHook', () => {
   });
 
   it('inline fallback: one gws call of plain words with a real no-send flag is excused', async () => {
-    setGuardCorePathsForTest({ emailGate: '/nonexistent/email-gate-core.ts' });
+    useNotInstalled();
     delete process.env.NANOCLAW_IS_SCHEDULED_TASK;
     for (const command of [
       'gws gmail +send --to a@example.com --subject hi --body hello --dry-run',
@@ -517,7 +542,7 @@ describe('E3 createEmailGateHook', () => {
   });
 
   it('inline fallback: any shell syntax beside a send, however harmless, means a card, not an excuse', async () => {
-    setGuardCorePathsForTest({ emailGate: '/nonexistent/email-gate-core.ts' });
+    useNotInstalled();
     delete process.env.NANOCLAW_IS_SCHEDULED_TASK;
     ackToReturn = { status: 'delivered' };
     const send = ['gws', 'gmail', '+' + 'send'].join(' ');
@@ -542,7 +567,7 @@ describe('E3 createEmailGateHook', () => {
   });
 
   it('inline fallback: a bypass flag after a redirection does NOT bypass — it gates (QA codex re-pass #3)', async () => {
-    setGuardCorePathsForTest({ emailGate: '/nonexistent/email-gate-core.ts' });
+    useNotInstalled();
     delete process.env.NANOCLAW_IS_SCHEDULED_TASK;
     ackToReturn = { status: 'delivered' };
     // `<<< --dry-run` makes --dry-run a here-string operand, not gws argv — the
@@ -560,7 +585,7 @@ describe('E3 createEmailGateHook', () => {
   });
 
   it('inline fallback: a bypass flag after a # comment does NOT bypass — it gates (QA codex re-pass #4)', async () => {
-    setGuardCorePathsForTest({ emailGate: '/nonexistent/email-gate-core.ts' });
+    useNotInstalled();
     delete process.env.NANOCLAW_IS_SCHEDULED_TASK;
     ackToReturn = { status: 'delivered' };
     // `# --dry-run` is a bash comment — gws sends without --dry-run. The `#`
@@ -577,7 +602,7 @@ describe('E3 createEmailGateHook', () => {
   });
 
   it('inline fallback: a fake first send segment does NOT suppress the gate on a later real send (QA codex re-pass #4)', async () => {
-    setGuardCorePathsForTest({ emailGate: '/nonexistent/email-gate-core.ts' });
+    useNotInstalled();
     delete process.env.NANOCLAW_IS_SCHEDULED_TASK;
     ackToReturn = { status: 'delivered' };
     // First segment is a harmless `:` no-op carrying --dry-run; the real send is
@@ -595,7 +620,7 @@ describe('E3 createEmailGateHook', () => {
   });
 
   it('inline fallback: a wrapper prefix (exec -a) does NOT bypass — it gates (QA codex re-pass #8)', async () => {
-    setGuardCorePathsForTest({ emailGate: '/nonexistent/email-gate-core.ts' });
+    useNotInstalled();
     delete process.env.NANOCLAW_IS_SCHEDULED_TASK;
     ackToReturn = { status: 'delivered' };
     // `exec -a --dry-run gws …` makes --dry-run the argv0 name, not a gws flag —
@@ -612,7 +637,7 @@ describe('E3 createEmailGateHook', () => {
   });
 
   it('inline fallback: a bypass flag consumed as a prior option value does NOT bypass — it gates (QA codex re-pass #8)', async () => {
-    setGuardCorePathsForTest({ emailGate: '/nonexistent/email-gate-core.ts' });
+    useNotInstalled();
     delete process.env.NANOCLAW_IS_SCHEDULED_TASK;
     ackToReturn = { status: 'delivered' };
     // `--subject --dry-run` feeds --dry-run to --subject; gws sends.
@@ -628,7 +653,7 @@ describe('E3 createEmailGateHook', () => {
   });
 
   it('inline fallback: adjacent-quote concatenation does NOT manufacture a bypass — it gates (QA codex re-pass #7)', async () => {
-    setGuardCorePathsForTest({ emailGate: '/nonexistent/email-gate-core.ts' });
+    useNotInstalled();
     delete process.env.NANOCLAW_IS_SCHEDULED_TASK;
     ackToReturn = { status: 'delivered' };
     // bash concatenates `'x'--dry-run` into the word `x--dry-run` (no real flag,
@@ -646,7 +671,7 @@ describe('E3 createEmailGateHook', () => {
   });
 
   it('inline fallback: backslash-escaped whitespace before a bypass flag does NOT bypass — it gates (QA codex re-pass #6)', async () => {
-    setGuardCorePathsForTest({ emailGate: '/nonexistent/email-gate-core.ts' });
+    useNotInstalled();
     delete process.env.NANOCLAW_IS_SCHEDULED_TASK;
     ackToReturn = { status: 'delivered' };
     // `\ ` is an escaped (literal) space — bash joins it into the body value, so
@@ -664,7 +689,7 @@ describe('E3 createEmailGateHook', () => {
   });
 
   it('inline fallback: form-feed (non-IFS whitespace) before a bypass flag does NOT bypass — it gates (QA codex re-pass #6)', async () => {
-    setGuardCorePathsForTest({ emailGate: '/nonexistent/email-gate-core.ts' });
+    useNotInstalled();
     delete process.env.NANOCLAW_IS_SCHEDULED_TASK;
     ackToReturn = { status: 'delivered' };
     // bash keeps `x\f--dry-run` as one word (sends); the inline fallback splits
@@ -681,7 +706,7 @@ describe('E3 createEmailGateHook', () => {
   });
 
   it('inline fallback: a newline-separated decoy does NOT suppress the gate on a later real send (QA codex re-pass #5)', async () => {
-    setGuardCorePathsForTest({ emailGate: '/nonexistent/email-gate-core.ts' });
+    useNotInstalled();
     delete process.env.NANOCLAW_IS_SCHEDULED_TASK;
     ackToReturn = { status: 'delivered' };
     // Decoy --dry-run on line 1; real send on line 2. The newline is a command
@@ -699,7 +724,7 @@ describe('E3 createEmailGateHook', () => {
   });
 
   it('inline fallback: a bypass flag inside quoted body content does NOT bypass — it gates (QA codex-#2)', async () => {
-    setGuardCorePathsForTest({ emailGate: '/nonexistent/email-gate-core.ts' });
+    useNotInstalled();
     delete process.env.NANOCLAW_IS_SCHEDULED_TASK;
     ackToReturn = { status: 'delivered' };
     // --dry-run lives only inside the quoted --body; it is NOT a real argv flag.
@@ -714,24 +739,6 @@ describe('E3 createEmailGateHook', () => {
     expect(r.permissionDecision).toBeUndefined();
   });
 
-  it('malformed core verdict falls back to inline fail-closed (gates, not allow) — codex #126 F2', async () => {
-    setGuardCorePathsForTest({ emailGate: EMAIL_MALFORMED_CORE });
-    delete process.env.NANOCLAW_IS_SCHEDULED_TASK;
-    ackToReturn = { status: 'delivered' };
-    // The core returns {action:'bogus'} — untrusted. The hook must NOT treat the
-    // non-'gate' action as allow; it falls back to the inline evaluator, which
-    // gates an interactive real send (card carries the real recipient).
-    const r = await runBashHook(
-      createEmailGateHook(),
-      'gws gmail +send --to person25@fixture4.example.com --subject hi --body x',
-    );
-    const card = gateCard();
-    expect(card).toBeDefined(); // gated via inline fallback, NOT allowed
-    expect(card!.summary as string).toContain('person25@fixture4.example.com');
-    expect(ackedRequestId).not.toBeNull();
-    expect(r.permissionDecision).toBeUndefined(); // delivered ack → allow after gate
-  });
-
   it('the Bash rewrite hook prepends NO unset prefix, so the gate sees what the agent typed', async () => {
     // Was codex #126 F1: createBashCommandRewriteHook used to prepend
     // `unset <vars> 2>/dev/null; `, which the email gate then had to strip so a
@@ -744,7 +751,7 @@ describe('E3 createEmailGateHook', () => {
     const saved = process.env.ANTHROPIC_API_KEY;
     process.env.ANTHROPIC_API_KEY = 'sk-test';
     try {
-      setGuardCorePathsForTest({ emailGate: '/nonexistent/email-gate-core.ts' }); // inline path
+      setGuardCorePathsForTest({ emailGate: EMAIL_STUB_CORE });
       delete process.env.NANOCLAW_IS_SCHEDULED_TASK;
 
       const emailCommand = 'gws gmail +send --to person8@fixture1.example.com --subject hi --body x --dry-run';
@@ -755,22 +762,22 @@ describe('E3 createEmailGateHook', () => {
       // The gate evaluates the command as the agent typed it: the CLI hands
       // every hook the original input, so no guard ever sees the wrapper.
 
-      // dry-run → bypass (allow, no staging)
+      // The core lets this command through (allow, no staging).
       const dry = await runBashHook(createEmailGateHook(), emailCommand);
       expect(dry.permissionDecision).toBeUndefined();
       expect(gateCard()).toBeUndefined();
       expect(ackedRequestId).toBeNull();
 
-      // …a real (non-dry-run) send STILL gates.
+      // …and a send the core gates STILL gates.
       staged.length = 0;
       ackToReturn = { status: 'delivered' };
       const real = await runBashHook(
         createEmailGateHook(),
-        'gws gmail +send --to person25@fixture4.example.com --subject hi --body x',
+        'gws gmail +send --to person25@fixture4.example.com --subject STUB_EMAIL_GATE --body x',
       );
       const card = gateCard();
       expect(card).toBeDefined();
-      expect(card!.summary as string).toContain('person25@fixture4.example.com');
+      expect(card!.summary as string).toBe('STUB-CORE email summary');
       expect(real.permissionDecision).toBeUndefined();
     } finally {
       if (saved === undefined) delete process.env.ANTHROPIC_API_KEY;
@@ -834,20 +841,53 @@ describe('E6 claude dispatch — each guard', () => {
     }
   });
 
-  it('every bash guard is fail-closed when its core export is malformed', async () => {
+  it('every bash guard refuses even a benign command when its core export is malformed', async () => {
     setGuardCorePathsForTest({ destructive: BROKEN_CORE });
-    // Each guard must fall back to its inline policy and still BLOCK the marker.
-    const selfApproval = await runBashHook(createSelfApprovalBlockHook(), 'touch .claude-destructive-gate');
-    expect(selfApproval.permissionDecision).toBe('deny');
-    const snowflake = await runBashHook(createBlockSnowflakeConnectorHook(), 'python -c "import snowflake.connector"');
-    expect(snowflake.permissionDecision).toBe('deny');
-    const gitClone = await runBashHook(
-      createBlockGitCloneHook(),
-      'git clone https://github.com/x/y /workspace/agent/y',
-    );
-    expect(gitClone.permissionDecision).toBe('deny');
+    for (const hook of [createSelfApprovalBlockHook(), createBlockSnowflakeConnectorHook(), createBlockGitCloneHook()]) {
+      expect((await runBashHook(hook, 'git status')).permissionDecision).toBe('deny');
+    }
   });
 });
+
+describe('Claude Bash guards on a host that never had bootstrap', () => {
+  afterEach(() => {
+    resetGuardCorePathsForTest();
+  });
+
+  it.each([
+    ['self-approval', createSelfApprovalBlockHook, 'touch .claude-destructive-gate', 'Self-approval of destructive operation gates'],
+    ['Snowflake connector', createBlockSnowflakeConnectorHook, 'python -c "import snowflake.connector"', 'snowflake.connector is blocked'],
+    ['git clone', createBlockGitCloneHook, 'git clone https://example.com/x /workspace/agent/x', 'Ad-hoc `git clone`'],
+  ])('the %s hook keeps its in-tree check: it refuses what it refused before the core, and lets the rest through', async (_name, hook, refused, reason) => {
+    useNotInstalled();
+    setGuardCorePathsForTest({ destructive: '/nonexistent/guard-core.ts' });
+    const denied = await runBashHook(hook(), refused);
+    expect([denied.permissionDecision, denied.permissionDecisionReason]).toEqual(['deny', expect.stringContaining(reason)]);
+    expect((await runBashHook(hook(), 'git status')).permissionDecision).toBeUndefined();
+  });
+
+  it.each([
+    ['absent', '/nonexistent/guard-core.ts', 'unavailable'],
+    ['missing the export', BROKEN_CORE, 'unavailable'],
+    ['throwing', THROWING_CORE, 'errored'],
+  ])('a configured core that is %s never reaches the in-tree checks', async (_state, core, why) => {
+    setGuardCorePathsForTest({ destructive: core });
+    for (const [hook, check] of [
+      [createSelfApprovalBlockHook, 'evaluateSelfApproval'],
+      [createBlockSnowflakeConnectorHook, 'evaluateSnowflakeConnector'],
+      [createBlockGitCloneHook, 'evaluateGitCloneDestination'],
+    ] as const) {
+      const benign = await runBashHook(hook(), 'git status');
+      const marked = await runBashHook(hook(), 'touch .claude-destructive-gate');
+      expect([check, benign.permissionDecision, marked.permissionDecisionReason]).toEqual([
+        check,
+        'deny',
+        expect.stringContaining(`${check} guard ${why}`),
+      ]);
+    }
+  });
+});
+
 
 // ── createBlockCodexCompanionHook: block /codex:* companion in-container ──
 describe('createBlockCodexCompanionHook', () => {
@@ -1044,7 +1084,7 @@ describe('createEmailGateHook — one approval card per tool call', () => {
   async function runWithToolUseId(
     toolUseId: string | undefined,
     command: string = GATED,
-  ): Promise<{ permissionDecision?: string }> {
+  ): Promise<{ permissionDecision?: string; permissionDecisionReason?: string }> {
     const input = {
       tool_name: 'Bash',
       tool_input: { command },
@@ -1055,10 +1095,9 @@ describe('createEmailGateHook — one approval card per tool call', () => {
       EMPTY_CTX,
       EMPTY_OPTS,
     );
-    return {
-      permissionDecision: (out as { hookSpecificOutput?: { permissionDecision?: string } })?.hookSpecificOutput
-        ?.permissionDecision,
-    };
+    const said = (out as { hookSpecificOutput?: { permissionDecision?: string; permissionDecisionReason?: string } })
+      ?.hookSpecificOutput;
+    return { permissionDecision: said?.permissionDecision, permissionDecisionReason: said?.permissionDecisionReason };
   }
 
   /** Stores the card a peer guard would file for this tool call and command, under `peerId`. */
@@ -1095,7 +1134,6 @@ describe('createEmailGateHook — one approval card per tool call', () => {
     setGuardCorePathsForTest({ emailGate: EMAIL_STUB_CORE });
     setGuardCorePathsForTest({ destructive: CLAIM_CORE });
     delete process.env.NANOCLAW_IS_SCHEDULED_TASK;
-    resetGateClaimApiForTest();
     spies.push(
       spyOn(messagesOut, 'writeMessageOut').mockImplementation((row: { id: string; content: string }) => {
         staged.push({ id: row.id, ...(JSON.parse(row.content) as Record<string, unknown>) });
@@ -1115,7 +1153,7 @@ describe('createEmailGateHook — one approval card per tool call', () => {
         const filed = peers.get(messageId) ?? stagedRequest(staged, messageId);
         return {
           status: 'delivered',
-          ...(filed ? { gateReceipt: gateBinding.gateRequestReceipt(filed) } : {}),
+          ...(filed ? { gateReceipt: hostReceipt(filed) } : {}),
         } as deliveryAcks.DeliveryAck;
       }),
     );
@@ -1124,7 +1162,6 @@ describe('createEmailGateHook — one approval card per tool call', () => {
 
   afterEach(() => {
     for (const s of spies) s.mockRestore();
-    resetGateClaimApiForTest();
     resetGuardCorePathsForTest();
     if (savedSched === undefined) delete process.env.NANOCLAW_IS_SCHEDULED_TASK;
     else process.env.NANOCLAW_IS_SCHEDULED_TASK = savedSched;
@@ -1306,6 +1343,37 @@ describe('createEmailGateHook — one approval card per tool call', () => {
     expect(ackedRequestIds).toEqual([staged[0].id as string]);
   });
 
+  it('a claimed peer whose stored row is not the row the claim named gets this call its own card', async () => {
+    const peer = await peerFiles('gate-peer-1', 'exec-abc');
+    peers.set('gate-peer-1', { ...peer, requestId: 'gate-peer-elsewhere' });
+    rec().peerRequestId = 'gate-peer-1';
+    await runWithToolUseId('exec-abc');
+    expect(staged).toHaveLength(1);
+    expect(ackedRequestIds).toEqual([staged[0].id as string]);
+  });
+
+  /** Runs the hook with the pinned card builder, one export replaced by `replacement`. */
+  async function withCardExport(replacement: string, toolUseId: string): ReturnType<typeof runWithToolUseId> {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'gate-card-'));
+    try {
+      const card = path.join(dir, 'gate-card.mjs');
+      fs.writeFileSync(card, `export * from ${JSON.stringify(realCore())};\n${replacement}\n`);
+      setGuardCorePathsForTest({ gateCard: card });
+      return await runWithToolUseId(toolUseId);
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  }
+
+  it('joins a peer only when the core says the peer is this call’s card', async () => {
+    await peerFiles('gate-peer-1', 'exec-abc');
+    rec().peerRequestId = 'gate-peer-1';
+    await withCardExport('export function claimedPeerReceipt() { return null; }', 'exec-abc');
+    expect(staged).toHaveLength(1);
+    expect(staged[0].toolUseId).toBe('exec-abc');
+    expect(ackedRequestIds).toEqual([staged[0].id as string]);
+  });
+
   it('a LOSER refuses an approval whose receipt is not its peer’s card as stored', async () => {
     await peerFiles('gate-peer-1', 'exec-abc');
     rec().peerRequestId = 'gate-peer-1';
@@ -1316,6 +1384,58 @@ describe('createEmailGateHook — one approval card per tool call', () => {
     const r = await runWithToolUseId('exec-abc');
     expect(staged).toEqual([]);
     expect(r.permissionDecision).toBe('deny');
+  });
+
+  it.each([
+    [
+      'builds a request that is not JSON',
+      "export function emailGateRequestContent() { return 'not json'; }",
+      'emailGateRequestContent guard returned a malformed result',
+    ],
+    [
+      'cannot compute the receipt',
+      "export function gateReceiptOf() { throw new Error('no hash'); }",
+      'gateReceiptOf guard errored (no hash)',
+    ],
+  ])('refuses the send, stages nothing and releases the claim when the card builder %s', async (_what, replacement, why) => {
+    const r = await withCardExport(replacement, 'exec-abc');
+    expect(r.permissionDecision).toBe('deny');
+    expect(r.permissionDecisionReason).toContain(why);
+    expect(rec().claims).toEqual(['key:exec-abc|request_bash_gate']);
+    expect(staged).toEqual([]);
+    expect(ackedRequestIds).toEqual([]);
+    expect(rec().abandoned).toEqual(['key:exec-abc|request_bash_gate']);
+    expect(rec().published).toEqual([]);
+  });
+
+  it('refuses the send before judging it when the card builder cannot resolve the shell\'s directory', async () => {
+    const r = await withCardExport("export function shellCwdOf() { throw new Error('no cwd'); }", 'exec-abc');
+    expect(r.permissionDecision).toBe('deny');
+    expect(r.permissionDecisionReason).toContain('shellCwdOf guard errored (no cwd)');
+    expect(staged).toEqual([]);
+    expect(ackedRequestIds).toEqual([]);
+    expect(rec().claims).toEqual([]);
+  });
+
+  it('files the card and its receipt through the bundle on a configured host, never the in-tree builder', async () => {
+    const bundleReceipt = `gate-v1:${'b'.repeat(64)}`;
+    spies[2].mockRestore();
+    spies[2] = spyOn(deliveryAcks, 'awaitGateAnswer').mockImplementation(async (messageId: string) => {
+      ackedRequestIds.push(messageId);
+      return { status: 'delivered', gateReceipt: bundleReceipt } as deliveryAcks.DeliveryAck;
+    });
+    const r = await withCardExport(
+      [
+        `import { emailGateRequestContent as pinned } from ${JSON.stringify(realCore())};`,
+        "export function emailGateRequestContent(...a) { return JSON.stringify({ ...JSON.parse(pinned(...a)), filedBy: 'bundle' }); }",
+        `export function gateReceiptOf() { return '${bundleReceipt}'; }`,
+      ].join('\n'),
+      'exec-abc',
+    );
+    expect(staged).toHaveLength(1);
+    expect(staged[0].filedBy).toBe('bundle');
+    expect(ackedRequestIds).toEqual([staged[0].id as string]);
+    expect(r.permissionDecision).toBeUndefined();
   });
 
   it('releases the claim when staging THROWS, so a peer is not left waiting', async () => {
@@ -1512,7 +1632,7 @@ describe('universal /dev/null stdin wrap', () => {
     const cmd = `echo 'foo; snow sql --query ""'`;
     // The empty-query deny hook is gone; no remaining Bash guard objects.
     expect((await import('./claude.js')).createBlockSnowflakeEmptyQueryHook).toBeUndefined();
-    setGuardCorePathsForTest({ destructive: '/nonexistent/guard-core.ts' });
+    setGuardCorePathsForTest({ destructive: STUB_CORE });
     try {
       for (const hook of [
         createSelfApprovalBlockHook(),

@@ -14,6 +14,7 @@ import path from 'node:path';
 
 import { afterEach, describe, expect, it } from 'vitest';
 
+import { DEFAULT_OPENCODE_MODEL } from '../src/providers/default-models.js';
 import { allowSubprocess, enforceHermeticity } from '../src/test-hermeticity.js';
 
 // `git` is spawned to build the fixture repositories the confinement tests
@@ -31,11 +32,17 @@ afterEach(() => {
 });
 
 /**
- * A scratch root with a stub `gh` (PR body + diff, no network) and a stub
- * `opencode` whose behaviour the caller chooses. `opencodeBody` is the body of
- * the stub script; it may print, exit non-zero, or do nothing at all.
+ * A scratch root with a stub `gh` (PR body + diff, no network), and stubs for
+ * the managed launcher (`bun`, whose `available` answers $STUB_AVAILABLE) and
+ * the 1.x `opencode`, whose behaviour the caller chooses. `opencodeBody` is
+ * the body of each agent stub; it may print, exit non-zero, or do nothing at
+ * all. The stub that runs records its name, arguments and starting directory.
  */
-function tempRoot(opencodeBody: string, diffBytes = 200) {
+function tempRoot(
+  opencodeBody: string,
+  diffBytes = 200,
+  agents: readonly ('bun' | 'opencode')[] = ['bun', 'opencode'],
+) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'precheck-test-'));
   roots.push(root);
   const bin = path.join(root, 'bin');
@@ -52,26 +59,53 @@ exit 0
 `,
     { mode: 0o755 },
   );
-  fs.writeFileSync(path.join(bin, 'opencode'), `#!/usr/bin/env bash\nprintf '%s\\n' "$*" > "$OPENCODE_ARGS"\n${opencodeBody}\n`, {
-    mode: 0o755,
-  });
-  return { root, bin, argsFile: path.join(root, 'opencode-args') };
+  for (const agent of agents)
+    fs.writeFileSync(
+      path.join(bin, agent),
+      `#!/usr/bin/env bash\n${agent === 'bun' ? '[ "$2" = available ] && case " $* " in *" --model ${STUB_WITHHELD:-none}/"*) exit 1 ;; *) exit "${STUB_AVAILABLE:-0}" ;; esac\n' : ''}` +
+        `printf '%s\\n' "$*" > "$OPENCODE_ARGS"\nprintf '%s' "$PWD" > "$OPENCODE_ARGS.cwd"\n` +
+        `printf '%s' ${agent} > "$OPENCODE_ARGS.agent"\n` +
+        // The launcher runs with --format json: each line it prints becomes a text event unless it already is an event.
+        (agent === 'bun'
+          ? `{ ${opencodeBody}\n} | while IFS= read -r line || [ -n "$line" ]; do case "$line" in '{'*) printf '%s\\n' "$line" ;; *) jq -cn --arg t "$line" '{type: "text", part: {text: $t}}' ;; esac; done\nexit "\${PIPESTATUS[0]}"\n`
+          : `${opencodeBody}\n`),
+      { mode: 0o755 },
+    );
+  const launcher = path.join(root, 'opencode2-headless.ts');
+  fs.writeFileSync(launcher, '');
+  return { root, bin, launcher, argsFile: path.join(root, 'opencode-args') };
 }
 
-function run(opencodeBody: string, args: string[] = ['--pr', '1'], env: Record<string, string> = {}, diffBytes = 200) {
-  const { root, bin, argsFile } = tempRoot(opencodeBody, diffBytes);
+function run(
+  opencodeBody: string,
+  args: string[] = ['--pr', '1'],
+  env: Record<string, string> = {},
+  diffBytes = 200,
+  agents?: readonly ('bun' | 'opencode')[],
+) {
+  const { root, bin, launcher, argsFile } = tempRoot(opencodeBody, diffBytes, agents);
+  const { PATH: tail = process.env.PATH ?? '', ...rest } = env;
   const result = spawnSync('bash', [SCRIPT, ...args], {
     cwd: root,
     encoding: 'utf8',
     // A parsing mutation that loops forever fails this test instead of hanging
     // the worker: spawnSync blocks, so vitest's own timeout cannot interrupt it.
     timeout: 20_000,
-    env: { ...process.env, PATH: `${bin}:${process.env.PATH ?? ''}`, OPENCODE_ARGS: argsFile, ...env },
+    env: {
+      ...process.env,
+      PATH: `${bin}:${tail}`,
+      OPENCODE_ARGS: argsFile,
+      PRECHECK_OPENCODE2: launcher,
+      ...rest,
+    },
   });
   return {
     ...result,
     root,
+    launcher,
     opencodeArgs: fs.existsSync(argsFile) ? fs.readFileSync(argsFile, 'utf8') : null,
+    agentCwd: fs.existsSync(argsFile + '.cwd') ? fs.readFileSync(argsFile + '.cwd', 'utf8') : null,
+    agent: fs.existsSync(argsFile + '.agent') ? fs.readFileSync(argsFile + '.agent', 'utf8') : null,
   };
 }
 
@@ -110,6 +144,20 @@ describe('an empty result is never reported as a pass', () => {
     expect(result.stderr).toContain('produced NO output');
   });
 
+  // The launcher's server logs to stderr whether or not the model answered.
+  it('refuses a run whose only output is diagnostics on stderr, and still shows them', () => {
+    // Without 1.x installed, so the 2.x result stands.
+    const tail = (process.env.PATH ?? '')
+      .split(':')
+      .filter((dir) => !fs.existsSync(path.join(dir, 'opencode')))
+      .join(':');
+    const result = run("echo 'server diagnostic' >&2\nexit 0", ['--pr', '1'], { PATH: tail }, 200, ['bun']);
+    expect(result.agent).toBe('bun');
+    expect(result.status).toBe(1);
+    expect(result.stderr).toContain('produced NO output');
+    expect(result.stderr).toContain('server diagnostic');
+  });
+
   it('propagates a non-zero exit rather than swallowing it', () => {
     const result = run("echo 'rate limited' >&2\nexit 7");
     expect(result.status).toBe(7);
@@ -124,19 +172,144 @@ describe('an empty result is never reported as a pass', () => {
 });
 
 describe('the agent never runs in the caller directory', () => {
-  // `opencode run` has write tools; pointed at a checkout it edits files there.
-  it('passes --dir, and not the cwd', () => {
-    const result = run("echo findings\nexit 0");
-    expect(result.opencodeArgs).toContain('--dir');
-    expect(result.opencodeArgs).not.toContain(`--dir ${result.root} `);
+  // The agent has write tools; started in a checkout it edits files there. OpenCode 2 has no `--dir`: the
+  // directory it is started in is its project root.
+  it('starts the agent in a scratch directory, not the cwd', () => {
+    const result = run('echo findings\nexit 0');
+    expect(result.agentCwd).not.toBeNull();
+    expect(result.agentCwd).not.toBe(result.root);
+    expect(path.relative(os.tmpdir(), result.agentCwd!).startsWith('precheck-opencode.')).toBe(true);
   });
 
   it('honours PRECHECK_DIR when a throwaway checkout is supplied', () => {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'precheck-explicit-'));
     roots.push(dir);
-    const result = run("echo findings\nexit 0", ['--pr', '1'], { PRECHECK_DIR: dir });
-    expect(result.opencodeArgs).toContain(`--dir ${dir}`);
+    const result = run('echo findings\nexit 0', ['--pr', '1'], { PRECHECK_DIR: dir });
+    expect(result.agentCwd).toBe(dir);
     expect(fs.existsSync(dir), 'a caller-supplied directory must not be deleted').toBe(true);
+  });
+});
+
+describe('the agent runs through the managed OpenCode 2 launcher', () => {
+  it.each([
+    ['the fleet default at high effort', [], `${DEFAULT_OPENCODE_MODEL}#high`],
+    ['a named model at high effort', ['--model', 'subq/subq-savant-latest'], 'subq/subq-savant-latest#high'],
+    ['a named model at its own variant', ['--model', 'opencode-go/glm-5.4#max'], 'opencode-go/glm-5.4#max'],
+  ])('runs %s', (_case, extra, model) => {
+    const result = run('echo findings\nexit 0', ['--pr', '1', ...extra]);
+    expect(result.status).toBe(0);
+    expect(result.opencodeArgs?.startsWith(`${result.launcher} run --format json -m ${model} `)).toBe(true);
+  });
+});
+
+// Removing OpenCode 1.x deletes the fallback and these cases with it (plan.md §7 Headless).
+describe('until 1.x is removed, the 1.x CLI runs wherever the launcher cannot', () => {
+  const missing = { PRECHECK_OPENCODE2: '/nonexistent/opencode2-headless.ts' };
+  it.each([
+    ['the launcher can run', [], {}, 'bun'],
+    ['the launcher reports no policy or executable', [], { STUB_AVAILABLE: '1' }, 'opencode'],
+    ['no launcher is installed (the host, an image before OpenCode 2)', [], missing, 'opencode'],
+    ['a named model', ['--model', 'opencode-go/glm-5.4'], { STUB_AVAILABLE: '1' }, 'opencode'],
+    [
+      'the launcher withholds the named model',
+      ['--model', 'opencode/deepseek-v4.1-flash'],
+      { STUB_WITHHELD: 'opencode' },
+      'opencode',
+    ],
+    [
+      'the launcher withholds PRECHECK_MODEL',
+      [],
+      { STUB_WITHHELD: 'opencode', PRECHECK_MODEL: 'opencode/deepseek-v4.1-flash' },
+      'opencode',
+    ],
+    ['the launcher offers the named model', ['--model', 'opencode-go/glm-5.4'], { STUB_WITHHELD: 'opencode' }, 'bun'],
+  ])('%s', (_case, extra, env, agent) => {
+    const result = run('echo findings\nexit 0', ['--pr', '1', ...extra], env);
+    expect(result.status).toBe(0);
+    expect(result.agent).toBe(agent);
+    if (agent === 'bun') return;
+    const model = extra.length ? extra[1] : 'opencode/deepseek-v4.1-flash';
+    expect(result.opencodeArgs?.startsWith('run --dir ')).toBe(true);
+    expect(result.opencodeArgs).toContain(` -m ${model} `);
+    expect(result.opencodeArgs).not.toContain('#');
+    expect(result.opencodeArgs).not.toContain(`--dir ${result.root} `);
+    expect(result.stderr).toContain('running the 1.x opencode CLI');
+  });
+
+  it('refuses where neither can run', () => {
+    // The host's own PATH may hold a real opencode; leave out every directory that does.
+    const tail = (process.env.PATH ?? '')
+      .split(':')
+      .filter((dir) => !fs.existsSync(path.join(dir, 'opencode')))
+      .join(':');
+    const result = run('echo findings\nexit 0', ['--pr', '1'], { ...missing, PATH: tail }, 200, ['bun']);
+    expect(result.status).toBe(2);
+    expect(result.stderr).toContain('nor opencode can run here');
+    expect(result.opencodeArgs).toBeNull();
+  });
+});
+
+// Until the OpenCode 2 canary proves the Go credential reaches a 2.x call in every container (plan.md §7 Headless).
+describe('a 2.x run that fails before the model answers falls through to 1.x', () => {
+  const body = (launcher: string, cli: string) => `case "$0" in */bun) ${launcher} ;; *) ${cli} ;; esac`;
+  it.each([
+    [
+      'a 401',
+      `echo '{"type":"error","error":{"type":"provider.auth","message":"no key","status":401}}'; exit 1`,
+      'exit 1, HTTP 401',
+    ],
+    [
+      'a 403',
+      `echo '{"type":"error","error":{"type":"provider.auth","message":"forbidden","status":403}}'; exit 1`,
+      'exit 1, HTTP 403',
+    ],
+    ['a timeout', 'exit 124', 'exit 124'],
+  ])('runs 1.x after %s and warns with the status', (_case, launcher, status) => {
+    const result = run(body(launcher, "echo '1.x findings'; exit 0"));
+    expect(result.status).toBe(0);
+    expect(result.agent).toBe('opencode');
+    expect(result.stdout).toContain('1.x findings');
+    expect(result.stderr).toContain(
+      `WARNING: OpenCode 2 failed before the model answered (${status}); running the 1.x opencode CLI instead`,
+    );
+    expect(result.opencodeArgs).toContain(` -m ${DEFAULT_OPENCODE_MODEL} `);
+  });
+
+  it('gives 1.x the model 2.x tried when none is named, not the 1.x default', () => {
+    const result = run(body(`echo '{"type":"error","error":{"status":401}}'; exit 1`, "echo '1.x findings'; exit 0"));
+    expect(result.status).toBe(0);
+    expect(result.stderr).toContain('HTTP 401');
+    expect(result.opencodeArgs).toContain(` -m ${DEFAULT_OPENCODE_MODEL} `);
+    expect(result.opencodeArgs).not.toContain('#');
+  });
+
+  it('gives 1.x the named model without its variant', () => {
+    const result = run(body("echo 'Error: 401' >&2; exit 1", "echo '1.x findings'; exit 0"), [
+      '--pr',
+      '1',
+      '--model',
+      'opencode-go/glm-5.4#max',
+    ]);
+    expect(result.status).toBe(0);
+    expect(result.opencodeArgs).toContain(' -m opencode-go/glm-5.4 ');
+  });
+
+  it('reports the 1.x result, never the fallthrough itself, as the outcome', () => {
+    const result = run(
+      body(`echo '{"type":"error","error":{"status":401}}'; exit 1`, "echo 'rate limited' >&2; exit 7"),
+    );
+    expect(result.status).toBe(7);
+    expect(result.stderr).toContain('HTTP 401');
+    expect(result.stderr).toContain('is not a PASS');
+  });
+
+  it('does not run 1.x after a 2.x run that answered', () => {
+    const result = run(body("echo '2.x findings'; exit 0", "echo '1.x findings'; exit 0"));
+    expect(result.status).toBe(0);
+    expect(result.agent).toBe('bun');
+    expect(result.stdout).toContain('2.x findings');
+    expect(result.stdout).not.toContain('1.x findings');
+    expect(result.stderr).not.toContain('WARNING');
   });
 });
 
@@ -157,7 +330,7 @@ describe('the confinement cannot evaporate silently', () => {
   it('refuses a TMPDIR that puts the scratch dir inside a repository, leaving nothing behind', () => {
     const repo = repoDir();
     const before = fs.readdirSync(repo);
-    const result = run("echo findings\nexit 0", ['--pr', '1'], { TMPDIR: repo });
+    const result = run('echo findings\nexit 0', ['--pr', '1'], { TMPDIR: repo });
     expect(result.status).toBe(2);
     expect(result.stderr).toContain('inside a git repository');
     expect(result.opencodeArgs, 'opencode must not have been started at all').toBeNull();
@@ -169,7 +342,7 @@ describe('the confinement cannot evaporate silently', () => {
     const repo = repoDir();
     const inner = path.join(repo, 'nested');
     fs.mkdirSync(inner);
-    const result = run("echo findings\nexit 0", ['--pr', '1'], { PRECHECK_DIR: inner });
+    const result = run('echo findings\nexit 0', ['--pr', '1'], { PRECHECK_DIR: inner });
     expect(result.status).toBe(2);
     expect(result.stderr).toContain('inside a git repository');
     expect(result.opencodeArgs).toBeNull();
@@ -184,7 +357,7 @@ describe('the confinement cannot evaporate silently', () => {
     const repo = repoDir();
     const insideGitDir = path.join(repo, '.git', 'scratch');
     fs.mkdirSync(insideGitDir, { recursive: true });
-    const result = run("echo findings\nexit 0", ['--pr', '1'], { TMPDIR: insideGitDir });
+    const result = run('echo findings\nexit 0', ['--pr', '1'], { TMPDIR: insideGitDir });
     expect(result.status).toBe(2);
     expect(result.stderr).toContain('inside a git repository');
     expect(result.opencodeArgs, 'opencode must never be handed a path inside an object store').toBeNull();
@@ -192,7 +365,7 @@ describe('the confinement cannot evaporate silently', () => {
 
   it('refuses a TMPDIR inside a bare repository', () => {
     const bare = repoDir(['--bare']);
-    const result = run("echo findings\nexit 0", ['--pr', '1'], { TMPDIR: bare });
+    const result = run('echo findings\nexit 0', ['--pr', '1'], { TMPDIR: bare });
     expect(result.status).toBe(2);
     expect(result.stderr).toContain('inside a git repository');
     expect(result.opencodeArgs).toBeNull();
@@ -203,7 +376,7 @@ describe('the scratch directory is always removed', () => {
   it('removes it on the normal path', () => {
     const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'precheck-tmpdir-'));
     roots.push(tmp);
-    const result = run("echo findings\nexit 0", ['--pr', '1'], { TMPDIR: tmp });
+    const result = run('echo findings\nexit 0', ['--pr', '1'], { TMPDIR: tmp });
     expect(result.status).toBe(0);
     expect(fs.readdirSync(tmp)).toEqual([]);
   });
@@ -219,13 +392,18 @@ describe('the scratch directory is always removed', () => {
     roots.push(tmp);
     // The sentinel lives outside TMPDIR so its existence does not count against
     // the emptiness assertion below.
-    const { root, bin, argsFile } = tempRoot(
-      `dir=$(printf '%s' "$*" | sed -n 's/.*--dir \\([^ ]*\\).*/\\1/p')\ntouch "$dir/agent-wrote-this"\ntouch "$SENTINEL"\nsleep 3\n`,
-    );
+    const { root, bin, launcher, argsFile } = tempRoot(`touch "$PWD/agent-wrote-this"\ntouch "$SENTINEL"\nsleep 3\n`);
     const sentinel = path.join(root, 'started');
     const child = spawn('bash', [SCRIPT, '--pr', '1'], {
       cwd: root,
-      env: { ...process.env, PATH: `${bin}:${process.env.PATH ?? ''}`, OPENCODE_ARGS: argsFile, TMPDIR: tmp, SENTINEL: sentinel },
+      env: {
+        ...process.env,
+        PATH: `${bin}:${process.env.PATH ?? ''}`,
+        OPENCODE_ARGS: argsFile,
+        PRECHECK_OPENCODE2: launcher,
+        TMPDIR: tmp,
+        SENTINEL: sentinel,
+      },
     });
     const exited = new Promise<number | null>((resolve) => child.on('exit', (code) => resolve(code)));
     const deadline = Date.now() + 15_000;
@@ -250,7 +428,7 @@ describe('a truncated diff is announced even though output is now captured', () 
   it('warns on stderr when the diff does not fit the prompt budget', () => {
     // Budget 9000 minus the stub body minus the 2000-byte headroom leaves ~6.9KB
     // for a 9KB diff, so it truncates.
-    const result = run("echo findings\nexit 0", ['--pr', '1'], { PRECHECK_PROMPT_BUDGET: '9000' }, 9000);
+    const result = run('echo findings\nexit 0', ['--pr', '1'], { PRECHECK_PROMPT_BUDGET: '9000' }, 9000);
     expect(result.stderr).toContain('THIS PRE-CHECK SAW A PARTIAL DIFF');
     expect(result.status).toBe(0);
   });

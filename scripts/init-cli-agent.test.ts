@@ -32,6 +32,13 @@ function initCliAgent(installRoot: string, pickedProvider: string): void {
   );
 }
 
+function groupRows(installRoot: string): number {
+  const db = new Database(path.join(installRoot, 'data', 'v2.db'), { readonly: true });
+  const row = db.prepare('SELECT COUNT(*) AS n FROM agent_groups WHERE folder = ?').get(FOLDER) as { n: number };
+  db.close();
+  return row.n;
+}
+
 function fileProvider(installRoot: string): string | undefined {
   const raw = JSON.parse(fs.readFileSync(path.join(installRoot, 'groups', FOLDER, 'container.json'), 'utf8')) as {
     provider?: string;
@@ -86,5 +93,15 @@ describe('init-cli-agent', () => {
     initCliAgent(installRoot, 'opencode');
     expect(fileProvider(installRoot)).toBeUndefined();
     expect(projectedProvider(installRoot)).toBeNull();
+  }, 60_000);
+
+  it('refuses a new group on retired OpenCode 1.x before inserting it, so a retry on opencode2 creates it there', () => {
+    installRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'init-cli-agent-'));
+    expect(() => initCliAgent(installRoot, 'opencode')).toThrow();
+    expect(groupRows(installRoot)).toBe(0);
+
+    initCliAgent(installRoot, 'opencode2');
+    expect(fileProvider(installRoot)).toBe('opencode2');
+    expect(projectedProvider(installRoot)).toBe('opencode2');
   }, 60_000);
 });

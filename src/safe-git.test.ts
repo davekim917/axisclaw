@@ -5,7 +5,15 @@ import path from 'path';
 
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 
-import { repositoryConfigPath, safeGitArgs, safeGitEnv, safeGitFilterNames } from './safe-git.js';
+import {
+  repositoryConfigPath,
+  safeGitArgs,
+  safeGitConfigGet,
+  safeGitConfigList,
+  safeGitConfigTyped,
+  safeGitEnv,
+  safeGitFilterNames,
+} from './safe-git.js';
 
 let root: string;
 
@@ -126,5 +134,66 @@ describe('safeGitEnv lazy fetch', () => {
 
     expect(probe.status).not.toBe(0);
     expect(fs.existsSync(executed)).toBe(false);
+  });
+});
+
+describe('config reads from one agent-writable file', () => {
+  const config = (body: string) => {
+    const file = path.join(root, 'config');
+    fs.writeFileSync(file, body);
+    return file;
+  };
+
+  it('reads typed values from the file alone, never following an include', () => {
+    const included = path.join(root, 'included');
+    fs.writeFileSync(included, '[core]\n\tbare = true\n');
+    const file = config(`[core]\n\tbare = no\n[include]\n\tpath = ${included}\n`);
+
+    expect(safeGitConfigTyped(file, 'core.bare', 'bool')).toBe('false');
+    expect(safeGitConfigList(file)).toEqual([
+      ['core.bare', 'no'],
+      ['include.path', included],
+    ]);
+    expect(safeGitConfigTyped(config('[core]\n\tbare = maybe\n'), 'core.bare', 'bool')).toBe('invalid');
+  });
+
+  it('sees no user, global or command-line-environment config, whatever the host process has', () => {
+    const home = path.join(root, 'home');
+    fs.mkdirSync(home);
+    fs.writeFileSync(path.join(home, '.gitconfig'), '[core]\n\tbare = true\n');
+    const saved = { ...process.env };
+    Object.assign(process.env, {
+      HOME: home,
+      XDG_CONFIG_HOME: home,
+      GIT_CONFIG_GLOBAL: path.join(home, '.gitconfig'),
+      GIT_CONFIG_COUNT: '1',
+      GIT_CONFIG_KEY_0: 'core.bare',
+      GIT_CONFIG_VALUE_0: 'true',
+      // Git honours this for every command, config --file included: a trace file means the host environment leaked.
+      GIT_TRACE: path.join(root, 'trace'),
+    });
+    try {
+      const file = config('[remote "origin"]\n\turl = https://example.invalid/app\n');
+      expect(safeGitConfigTyped(file, 'core.bare', 'bool')).toBeNull();
+      expect(safeGitConfigGet(file, 'core.bare')).toBeNull();
+      expect(fs.existsSync(path.join(root, 'trace'))).toBe(false);
+    } finally {
+      for (const key of Object.keys(process.env)) if (!(key in saved)) delete process.env[key];
+      Object.assign(process.env, saved);
+    }
+  });
+
+  it('refuses a link, a FIFO and an oversized file before Git sees any of them', () => {
+    const real = config('[core]\n\tbare = false\n');
+    const link = path.join(root, 'link');
+    fs.symlinkSync(real, link);
+    const fifo = path.join(root, 'fifo');
+    execFileSync('mkfifo', [fifo]);
+    const huge = path.join(root, 'huge');
+    fs.writeFileSync(huge, `[core]\n\tbare = false\n#${'x'.repeat(1024 * 1024)}\n`);
+
+    expect(() => safeGitConfigTyped(link, 'core.bare', 'bool')).toThrow(/ELOOP/);
+    expect(() => safeGitConfigTyped(fifo, 'core.bare', 'bool')).toThrow(/unsafe Git config path/);
+    expect(() => safeGitConfigList(huge)).toThrow(/larger than/);
   });
 });

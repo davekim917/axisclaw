@@ -259,6 +259,41 @@ describe.skipIf(sdkMocked)('provider-claude live path', () => {
     expect(argv).toContain('--input-format');
     expect(claudeCyclePlan(argv, { CLAUDE_CODE_OAUTH_TOKEN: 'one', CLAUDE_CODE_OAUTH_TOKEN_2: 'two' })).toBeNull();
   }, 60_000);
+  it.each([
+    [true, 'runs it in the foreground, over a saved setting that allows background tasks'],
+    [false, 'launches it in the background'],
+  ])('with foregroundOnly %p, an Agent call that names no run_in_background %s', async (foregroundOnly) => {
+    const provider = liveProvider({ ANTHROPIC_API_KEY: 'sk-ant-live-path-fake', CLAUDE_CODE_FORK_SUBAGENT: '0' });
+    const dir = path.join(home, '.claude');
+    fs.mkdirSync(dir, { recursive: true });
+    fs.writeFileSync(path.join(dir, 'settings.json'), JSON.stringify({ env: { CLAUDE_CODE_DISABLE_BACKGROUND_TASKS: '0' } }));
+    script = [
+      {
+        toolUse: {
+          id: 'toolu_fg_agent',
+          name: 'Agent',
+          input: { description: 'probe', prompt: 'FOREGROUND-SUBAGENT-MARKER', subagent_type: 'general-purpose' },
+        },
+      },
+      { text: 'CHILD-REPLY-MARKER' },
+      { text: 'parent done' },
+    ];
+    const result = await runTurn({ prompt: 'delegate', model: 'claude-sonnet-5-5', foregroundOnly }, provider);
+
+    const agentTool = turns[0].tools?.find((t) => t.name === 'Agent');
+    expect(agentTool).toBeDefined();
+    expect(JSON.stringify(agentTool).includes('run_in_background')).toBe(!foregroundOnly);
+    const sent = turns.map((t) => JSON.stringify(t.messages));
+    if (foregroundOnly) {
+      expect(turns).toHaveLength(3);
+      expect(sent[1]).toContain('FOREGROUND-SUBAGENT-MARKER');
+      expect(sent[2]).toContain('CHILD-REPLY-MARKER');
+      expect(result.text).toContain('parent done');
+    } else {
+      expect(sent.some((s) => s.includes('Async agent launched'))).toBe(true);
+    }
+  }, 90_000);
+
   // The spawn env sets CLAUDE_CODE_SUBAGENT_MODEL as a fleet default; it is only safe while the CLI ranks it below a
   // model the Agent call names and below an agent definition's `model`, `inherit` included.
   describe('subagent model precedence', () => {
@@ -315,7 +350,13 @@ describe.skipIf(sdkMocked)('provider-claude live path', () => {
               toolUse: {
                 id: 'toolu_agent_1',
                 name: 'Agent',
-                input: { description: 'probe', prompt: 'SUBAGENT-TASK-MARKER', ...c.agentInput },
+                // Subagents run in the background by default from 2.1.353; a foreground run keeps the replies in order.
+                input: {
+                  description: 'probe',
+                  prompt: 'SUBAGENT-TASK-MARKER',
+                  run_in_background: false,
+                  ...c.agentInput,
+                },
               },
             },
             { text: 'sub done' },

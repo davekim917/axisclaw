@@ -9,6 +9,14 @@ import { canonicalRepoDir, repositoryCoordinationDir, writeOriginPin } from '../
 import { _resetCanonicalSharingReportsForTesting, canonicalSharingProblems } from './canonical-sharing.js';
 import { refreshCanonicalFromLocalRefs } from './index.js';
 
+// Refresh runs in the git sandbox; here its fixed script runs on the host against the fixture, so these tests check
+// the sharing contract, not the container. The container is src/git-sandbox.docker.test.ts's.
+vi.mock('../../git-sandbox.js', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../../git-sandbox.js')>();
+  const { runSandboxOnHost } = await import('../../test-fixtures/git-sandbox-local.js');
+  return { ...actual, runSandbox: runSandboxOnHost };
+});
+
 const WG = 'wg-share';
 let root: string;
 let remote: string;

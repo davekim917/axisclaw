@@ -1,13 +1,12 @@
 /**
- * Test stub for claude.ts's email-gate-core delegation (loadEmailGateCore).
+ * Test stub for claude.ts's email-gate-core delegation.
  *
  * The REAL core (email-gate-core.ts) lives in the bootstrap repo. This stub only
  * drives claude.ts's WIRING — that createEmailGateHook consumes the verdict
  * (allow vs gate + card) and runs its async ack round-trip on `gate`. Pointed at
  * via setGuardCorePathsForTest({ emailGate }).
  *
- * Sentinel-keyed so a test can prove the verdict came from THIS module (distinct
- * label text) rather than the inline fallback.
+ * Sentinel-keyed so a test can prove the verdict came from THIS module (distinct label text).
  */
 export const STUB_DRAFT_BINDING = {
   draftId: 'r-stub-draft',

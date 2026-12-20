@@ -11,7 +11,24 @@ export const guardBundleSource = (evaluate: string, omit = '') =>
     'export const IS_NANOCLAW = false;',
     'export const checkEditProtection = () => null;',
     'export const EDIT_TOOLS = new Set();',
+    "export const EMAIL_GATE_ACTION = 'request_bash_gate';",
     "export const evaluateEmailSend = () => ({ action: 'allow' });",
+    ...[
+      'commandLineOf',
+      'evaluateSelfApproval',
+      'evaluateSnowflakeConnector',
+      'evaluateGitCloneDestination',
+      'gateClaimKey',
+      'claimGateRequest',
+      'publishGateClaim',
+      'abandonGateClaim',
+      'gateRequestAlreadyDecided',
+      'draftChangedSince',
+      'shellCwdOf',
+      'emailGateRequestContent',
+      'gateReceiptOf',
+      'claimedPeerReceipt',
+    ].map((name) => `export const ${name} = () => null;`),
   ]
     .filter((line) => !omit || !line.includes(omit))
     .join('\n');

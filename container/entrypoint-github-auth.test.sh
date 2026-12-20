@@ -96,7 +96,7 @@ pass "gh shim resolves the token per invocation and execs the real gh"
 # container. Nothing is re-sourced here — only the file changed.
 printf 'ghs_rotated\n' > "$TOKEN_FILE"
 out=$(GITHUB_TOKEN_FILE="$TOKEN_FILE" "$BIN/nanoclaw-git-creds" get) || fail "helper failed after rotation"
-echo "$out" | grep -q '^password=ghs_rotated$' || fail "helper did not pick up the rotated token: $out"
+<<<"$out" grep -q '^password=ghs_rotated$' || fail "helper did not pick up the rotated token: $out"
 GITHUB_TOKEN_FILE="$TOKEN_FILE" GH_STUB_LOG="$CASE/gh.log" PATH="$BIN:$STUBS:/usr/bin:/bin" gh api user >/dev/null
 grep -q '^GH_TOKEN=ghs_rotated$' "$CASE/gh.log" || fail "gh shim did not pick up the rotated token"
 pass "a rewrite of the file is live for both git and gh, with no respawn"
@@ -107,7 +107,7 @@ printf 'ghs_par' > "$TOKEN_FILE"
 if out=$(GITHUB_TOKEN_FILE="$TOKEN_FILE" "$BIN/nanoclaw-git-creds" get 2>/dev/null); then
   fail "credential helper accepted a torn (unterminated) token file: $out"
 fi
-echo "$out" | grep -q 'password' && fail "credential helper emitted a password for a torn read"
+<<<"$out" grep -q 'password' && fail "credential helper emitted a password for a torn read"
 pass "torn read refused instead of handing git half a token"
 
 printf '\n' > "$TOKEN_FILE"
@@ -134,7 +134,7 @@ grep -q 'setup-git' "$CASE/gh.log" && fail "gh auth setup-git ran under org scop
 pass "gh auth setup-git still skipped under org scoping"
 
 out=$(GITHUB_TOKEN_FILE="$TOKEN_FILE" "$BIN/nanoclaw-git-creds" get)
-echo "$out" | grep -q '^password=ghs_from_file$' || fail "org-scoped helper does not read the file"
+<<<"$out" grep -q '^password=ghs_from_file$' || fail "org-scoped helper does not read the file"
 pass "org-scoped helper reads the file"
 
 # =========================================================================
@@ -149,7 +149,7 @@ pass "gh auth setup-git still runs — legacy path unchanged"
 pass "no gh shim in env mode"
 
 out=$(NANOCLAW_GH_TOKEN=ghp_from_env "$BIN/nanoclaw-git-creds" get) || fail "env-fallback helper exited nonzero"
-echo "$out" | grep -q '^password=ghp_from_env$' || fail "helper did not fall back to NANOCLAW_GH_TOKEN: $out"
+<<<"$out" grep -q '^password=ghp_from_env$' || fail "helper did not fall back to NANOCLAW_GH_TOKEN: $out"
 pass "helper falls back to NANOCLAW_GH_TOKEN when no file is mounted"
 
 # =========================================================================
@@ -168,7 +168,7 @@ CASE="$ROOT/case5"
 printf 'ghs_from_file\n' > "$TOKEN_FILE"
 run_block "$CASE" GITHUB_TOKEN_FILE="$TOKEN_FILE" GH_TOKEN=ghp_from_env || fail "block exited nonzero"
 out=$(GITHUB_TOKEN_FILE="$TOKEN_FILE" NANOCLAW_GH_TOKEN=ghp_from_env "$BIN/nanoclaw-git-creds" get)
-echo "$out" | grep -q '^password=ghs_from_file$' || fail "env shadowed the file: $out"
+<<<"$out" grep -q '^password=ghs_from_file$' || fail "env shadowed the file: $out"
 pass "the mounted file is authoritative"
 
 # =========================================================================
@@ -180,7 +180,7 @@ run_block "$CASE" GITHUB_TOKEN_FILE=/nonexistent/nanoclaw/token GH_TOKEN=ghp_env
 # Rollout-window safety net: host on the new code, mount not there yet.
 out=$(GITHUB_TOKEN_FILE=/nonexistent/nanoclaw/token NANOCLAW_GH_TOKEN=ghp_env_backstop \
   "$BIN/nanoclaw-git-creds" get 2>"$CASE/err.txt") || fail "no fallback when the mount is missing"
-echo "$out" | grep -q '^password=ghp_env_backstop$' || fail "did not fall back to the env token: $out"
+<<<"$out" grep -q '^password=ghp_env_backstop$' || fail "did not fall back to the env token: $out"
 pass "falls back to the env token when the mount is absent"
 
 # A missing file will still be missing in 250ms. Retrying it spams git's own
@@ -270,7 +270,7 @@ pass "no token location in the child: exit 1, silent"
 
 out=$(env -i PATH="/usr/bin:/bin" HOME="$CASE" GITHUB_TOKEN_FILE="$TOKEN_FILE" "$BIN/nanoclaw-git-creds" get) \
   || fail "helper failed in a child that was given only the path"
-echo "$out" | grep -q '^password=ghp_case9_secret$' || fail "child given only the path did not resolve the token"
+<<<"$out" grep -q '^password=ghp_case9_secret$' || fail "child given only the path did not resolve the token"
 pass "the path alone is enough — no credential value has to cross"
 
 : > "$CASE/gh.log"

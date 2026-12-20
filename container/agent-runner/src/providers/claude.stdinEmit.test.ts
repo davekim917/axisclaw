@@ -25,10 +25,12 @@
  */
 import { describe, it, expect, mock, spyOn, beforeEach, afterEach } from 'bun:test';
 import fs from 'node:fs';
-import { resetGuardCorePathsForTest, setGuardCorePathsForTest } from '../guard-core-paths.js';
+import { resetGuardCorePathsForTest, setGuardCorePathsForTest } from '../guard-core.js';
 import os from 'node:os';
 import path from 'node:path';
 import type { HookCallback } from '@anthropic-ai/claude-agent-sdk';
+
+import { pinnedGuardHooksDir } from '../../scripts/guard-pin.js';
 
 let captured: Record<string, unknown> | null = null;
 mock.module('@anthropic-ai/claude-agent-sdk', () => ({
@@ -58,7 +60,8 @@ const messagesOut = await import('../db/messages-out.js');
 const sessionRouting = await import('../db/session-routing.js');
 const { runPreToolUseChain } = await import('../codex-hooks/runner.js');
 
-const REAL_EMAIL_CORE = '/home/ubuntu/plugins/bootstrap/plugins/workflow-agents/hooks/guards/email-gate-core.ts';
+/** The pinned bootstrap bundle, which every guard here reads. */
+const realCore = () => path.join(pinnedGuardHooksDir(), 'guards', 'guard-core.mjs');
 
 type HookEntry = { matcher?: string; hooks: HookCallback[] };
 
@@ -103,11 +106,7 @@ describe('(iii) Claude registration: one emitter, and no guard ever sees the std
   let writeSpy: ReturnType<typeof spyOn> | undefined;
   beforeEach(() => {
     for (const k of ['NANOCLAW_IS_SCHEDULED_TASK']) saved[k] = process.env[k];
-    // Inline fallbacks: the same fail-closed email bypass check the finding cites.
-    setGuardCorePathsForTest({
-      destructive: '/nonexistent/guard-core.ts',
-      emailGate: '/nonexistent/email-gate-core.ts',
-    });
+    setGuardCorePathsForTest({ destructive: realCore(), emailGate: realCore(), gateCard: realCore() });
     delete process.env.NANOCLAW_IS_SCHEDULED_TASK;
     // Staging an approval card writes an outbound row. None may be written.
     writeSpy = spyOn(messagesOut, 'writeMessageOut').mockImplementation(() => {
@@ -188,8 +187,8 @@ describe('runPreToolUseChain — no stdin prefix here, and no guard ever sees on
         '../codex-hooks/__test-fixtures__/guard-command-recorder/block-destructive-core.ts',
         import.meta.url,
       ).pathname,
-      // Inline email policy — the same fail-closed bypass check the finding cites.
-      emailGate: '/nonexistent/email-gate-core.ts',
+      emailGate: realCore(),
+      gateCard: realCore(),
     });
     delete process.env.NANOCLAW_IS_SCHEDULED_TASK;
     sink = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'nc-guard-sink-')), 'commands.jsonl');
@@ -254,8 +253,7 @@ describe('runPreToolUseChain — no stdin prefix here, and no guard ever sees on
     expect(emitted.startsWith(PREFIX)).toBe(false);
   });
 
-  it('(iii) an email whose body names a test runner is still gated by this chain', async () => {
-    setGuardCorePathsForTest({ emailGate: REAL_EMAIL_CORE });
+  it('(iii) an email whose body names a test runner is still judged a send by this chain', async () => {
     const routingSpy = spyOn(sessionRouting, 'getSessionRouting').mockImplementation(() => null as never);
     const send = [
       'export GOOGLE_WORKSPACE_CLI_CREDENTIALS_FILE=/home/node/.config/gws/accounts/team.json',
@@ -269,25 +267,9 @@ describe('runPreToolUseChain — no stdin prefix here, and no guard ever sees on
       hookSpecificOutput?: { permissionDecision?: string };
     };
     routingSpy.mockRestore();
-    expect(writeSpy).toHaveBeenCalled();
+    // Outside a container the core refuses the send before any card (it cannot name the mailbox); either way the
+    // refusal is the email core's, which a core that read the body as a test run would never give.
     expect(out.hookSpecificOutput?.permissionDecision).toBe('deny');
-  });
-
-  it("(iv) the chain's email card names no wait, as the plugin's Codex hook names none, so the two share one card", async () => {
-    setGuardCorePathsForTest({ emailGate: REAL_EMAIL_CORE });
-    const routingSpy = spyOn(sessionRouting, 'getSessionRouting').mockImplementation(() => null as never);
-    const staged: unknown[] = [];
-    writeSpy?.mockImplementation((message: unknown) => {
-      staged.push(message);
-      throw new Error('an approval request was staged');
-    });
-    await runPreToolUseChain({
-      tool_name: 'exec_command',
-      tool_input: { command: 'gws gmail +send --to person8@fixture1.example.com --subject CI --body "hello"' },
-      tool_use_id: 'exec-wait',
-    });
-    routingSpy.mockRestore();
-    const content = JSON.parse((staged[0] as { content: string }).content) as Record<string, unknown>;
-    expect('waitMs' in content).toBe(false);
+    expect(out.hookSpecificOutput?.permissionDecisionReason).toStartWith('Email send refused');
   });
 });

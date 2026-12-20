@@ -5,8 +5,8 @@ import path from 'node:path';
 import layout from './opencode2-layout.json' with { type: 'json' };
 import { openCode2Plugins } from './opencode2-plugins.js';
 
-const dataHome = path.join(layout.state, 'data');
-export const openCode2Database = path.join(dataHome, 'opencode', 'opencode.db');
+const openCode2DataHome = path.join(layout.state, 'data');
+export const openCode2Database = path.join(openCode2DataHome, 'opencode', 'opencode.db');
 
 /** Catalog providers keep their catalog endpoints, so only an endpoint the managed config names is a host here. */
 export function managedGatewayHosts(policy: string): string[] {
@@ -40,7 +40,7 @@ export function openCode2HostLaunch(source: NodeJS.ProcessEnv) {
       ...env,
       PATH: '/usr/local/bin:/usr/bin:/bin',
       XDG_CONFIG_HOME: global,
-      XDG_DATA_HOME: dataHome,
+      XDG_DATA_HOME: openCode2DataHome,
       XDG_STATE_HOME: path.join(layout.state, 'state'),
       XDG_CACHE_HOME: path.join(layout.state, 'cache'),
       TMPDIR: path.join(layout.state, 'tmp'),

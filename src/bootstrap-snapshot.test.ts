@@ -14,9 +14,11 @@ import {
   bootstrapInstalled,
   bootstrapSnapshotGate,
   bootstrapSnapshotMounts,
+  promoteBootstrapSnapshotCandidate,
   refreshBootstrapSnapshot,
+  restoreBootstrapSnapshotPrevious,
 } from './bootstrap-snapshot.js';
-import { CONTAINER_GUARD_CORE } from './guard-probe.js';
+import { CONTAINER_GUARD_CORE, CONTAINER_GUARD_EXPORTS, validateBootstrapSnapshot } from './guard-probe.js';
 import { log } from './log.js';
 import {
   commitAll,
@@ -189,6 +191,21 @@ describe('publishing the bootstrap guard snapshot', () => {
       { 'plugins/workflow-agents/hooks/guards/guard-core.mjs': guardBundleSource(JUDGES, 'EDIT_TOOLS') },
       /EDIT_TOOLS/,
     ],
+    ...[
+      'commandLineOf',
+      'shellCwdOf',
+      'emailGateRequestContent',
+      'gateReceiptOf',
+      'claimedPeerReceipt',
+      'EMAIL_GATE_ACTION',
+    ].map(
+      (name) =>
+        [
+          `a bundle missing ${name}, which only the runner reads, not the container hooks`,
+          { 'plugins/workflow-agents/hooks/guards/guard-core.mjs': guardBundleSource(JUDGES, name) },
+          new RegExp(`missing exports the container guards require: ${name}$`),
+        ] as [string, Record<string, string | null>, RegExp],
+    ),
     [
       'a Codex wrapper guard that fails',
       { 'plugins/workflow-agents/hooks/guards/workflow-guard.mjs': 'process.exit(3);' },
@@ -292,6 +309,55 @@ describe('publishing the bootstrap guard snapshot', () => {
     expect(pointer()).toMatchObject({ imageId: 'sha256:image-two' });
     expect(pointer().key).not.toBe(first);
     expect(runs()).toHaveLength(2);
+  });
+
+  it('passes the deploy gate on the image a rebuild retagged during the validation, which deleted the one it started on', async () => {
+    createBootstrapCheckout(checkout);
+    await refreshBootstrapSnapshot('test');
+    imageId = 'sha256:deploy-build';
+    _setBootstrapSnapshotDepsForTesting({
+      root,
+      checkout: () => checkout,
+      imageRef: IMAGE,
+      baseImageId: async () => imageId,
+      now: () => now,
+      validate: async (mounts, image) => {
+        if (image !== 'sha256:deploy-build') return validateBootstrapSnapshot(mounts, image);
+        imageId = 'sha256:watcher-build';
+        return {
+          ok: false,
+          unavailable: true,
+          reason: `docker: Error response from daemon: No such image: ${image}`,
+        };
+      },
+    });
+
+    expect(await bootstrapSnapshotGate()).toMatchObject({ ok: true });
+    expect(pointer()).toMatchObject({ imageId: 'sha256:watcher-build' });
+    expect(runs().at(-1)).toContain('sha256:watcher-build');
+  });
+
+  it('fails the deploy gate, naming the rebuilds, when the agent image changes during every validation', async () => {
+    createBootstrapCheckout(checkout);
+    let builds = 0;
+    _setBootstrapSnapshotDepsForTesting({
+      root,
+      checkout: () => checkout,
+      imageRef: IMAGE,
+      baseImageId: async () => imageId,
+      now: () => now,
+      validate: async () => {
+        imageId = `sha256:build-${++builds}`;
+        return { ok: true };
+      },
+    });
+
+    expect(await bootstrapSnapshotGate()).toEqual({
+      ok: false,
+      message: expect.stringMatching(/changed during each of 3 validations .*something keeps rebuilding it/),
+    });
+    expect(builds).toBe(3);
+    expect(fs.existsSync(path.join(root, 'current.json'))).toBe(false);
   });
 
   it("keeps the last good snapshot on a new image when the checkout's commit fails there, after it passes on that image", async () => {
@@ -467,14 +533,15 @@ describe('publishing the bootstrap guard snapshot', () => {
     });
   });
 
-  it('validates the module every container guard loads', async () => {
+  it('validates the module every container guard loads, for every export the runner reads', async () => {
     // A computed specifier: the runner is a separate package outside this tsconfig's rootDir.
-    const runner = path.join(process.cwd(), 'container/agent-runner/src/guard-core-paths.ts');
-    const { guardCorePaths } = (await import(runner)) as {
-      guardCorePaths: () => Record<'destructive' | 'emailGate' | 'fileProtection', string>;
+    const runner = path.join(process.cwd(), 'container/agent-runner/src/guard-core.ts');
+    const { GUARD_BUNDLE, GUARD_EXPORTS } = (await import(runner)) as {
+      GUARD_BUNDLE: string;
+      GUARD_EXPORTS: Record<string, string>;
     };
-    const paths = guardCorePaths();
-    expect([paths.destructive, paths.emailGate, paths.fileProtection]).toEqual(Array(3).fill(CONTAINER_GUARD_CORE));
+    expect(GUARD_BUNDLE).toBe(CONTAINER_GUARD_CORE);
+    expect(CONTAINER_GUARD_EXPORTS).toEqual(GUARD_EXPORTS);
   });
 });
 
@@ -848,5 +915,139 @@ describe('what a spawn and the deploy gate accept as published', () => {
 
     expect(await refreshBootstrapSnapshot('test')).toMatchObject({ state: 'published' });
     expect(pointer().key).not.toBe(first);
+  });
+});
+
+describe('a deploy that builds its image under a candidate tag', () => {
+  const CANDIDATE = 'nanoclaw-agent:deploy-candidate';
+  let ids: Map<string, string>;
+  const mountedImage = async () => (await bootstrapSnapshotMounts())[0].validatedImage;
+  const staged = () =>
+    JSON.parse(fs.readFileSync(path.join(root, 'candidate.json'), 'utf-8')) as {
+      key: string;
+      commit: string;
+      imageId: string;
+    };
+
+  beforeEach(() => {
+    ids = new Map([
+      [IMAGE, 'sha256:image-one'],
+      [CANDIDATE, 'sha256:image-two'],
+    ]);
+    _setBootstrapSnapshotDepsForTesting({
+      root,
+      checkout: () => checkout,
+      imageRef: IMAGE,
+      baseImageId: async () => ids.get(IMAGE) ?? null,
+      inspectImageId: async (ref) => ids.get(ref) ?? null,
+      tagImage: async (source, target) => {
+        ids.set(target, ids.get(source)!);
+      },
+      now: () => now,
+    });
+  });
+
+  it('keeps the running host mounting its snapshot through the gate, and the restarted host mounts the promoted one without validating again', async () => {
+    createBootstrapCheckout(checkout);
+    await refreshBootstrapSnapshot('test');
+    const running = pointer();
+
+    expect(await bootstrapSnapshotGate(CANDIDATE)).toMatchObject({ ok: true });
+    expect(pointer()).toEqual(running);
+    expect(await mountedImage()).toBe('sha256:image-one');
+    expect(runs().at(-1)).toContain('sha256:image-two');
+
+    expect(await promoteBootstrapSnapshotCandidate(CANDIDATE)).toMatchObject({ ok: true });
+    const validations = runs().length;
+    expect(ids.get(IMAGE)).toBe('sha256:image-two');
+    expect(await mountedImage()).toBe('sha256:image-two');
+    expect(pointer().key).not.toBe(running.key);
+    expect(runs()).toHaveLength(validations);
+  });
+
+  it('neither retags nor publishes a candidate whose image changed after the gate', async () => {
+    createBootstrapCheckout(checkout);
+    await refreshBootstrapSnapshot('test');
+    const running = pointer();
+    await bootstrapSnapshotGate(CANDIDATE);
+    ids.set(CANDIDATE, 'sha256:image-three');
+
+    expect(await promoteBootstrapSnapshotCandidate(CANDIDATE)).toEqual({
+      ok: false,
+      message: expect.stringMatching(
+        /passed on sha256:image-two, but nanoclaw-agent:deploy-candidate is sha256:image-three/,
+      ),
+    });
+    expect(ids.get(IMAGE)).toBe('sha256:image-one');
+    expect(pointer()).toEqual(running);
+  });
+
+  it('fails the gate on a candidate its snapshot fails on, without touching the live pointer', async () => {
+    createBootstrapCheckout(checkout);
+    await refreshBootstrapSnapshot('test');
+    const running = pointer();
+    writeBootstrapFiles(checkout, { 'plugins/workflow/hooks/guards/block-destructive.ts': 'process.exit(0);' });
+    commitAll(checkout, 'broken hook');
+
+    expect(await bootstrapSnapshotGate(CANDIDATE)).toEqual({
+      ok: false,
+      message: expect.stringMatching(NOT_BLOCKED),
+    });
+    expect(pointer()).toEqual(running);
+    expect(staged()).toMatchObject({ key: running.key, imageId: 'sha256:image-two' });
+  });
+
+  it('puts the replaced pointer back when the deploy rolls back after promoting', async () => {
+    createBootstrapCheckout(checkout);
+    await refreshBootstrapSnapshot('test');
+    const running = pointer();
+    await bootstrapSnapshotGate(CANDIDATE);
+    await promoteBootstrapSnapshotCandidate(CANDIDATE);
+    ids.set(IMAGE, 'sha256:image-one');
+
+    expect(await restoreBootstrapSnapshotPrevious()).toMatchObject({ ok: true });
+    expect(pointer()).toEqual(running);
+    expect(await mountedImage()).toBe('sha256:image-one');
+  });
+
+  it('validates nothing again when a second gate finds the candidate and the checkout unchanged', async () => {
+    createBootstrapCheckout(checkout);
+    await refreshBootstrapSnapshot('test');
+    await bootstrapSnapshotGate(CANDIDATE);
+    const first = staged();
+    const validations = runs().length;
+
+    expect(await bootstrapSnapshotGate(CANDIDATE)).toMatchObject({ ok: true });
+    expect(runs()).toHaveLength(validations);
+    expect(staged()).toEqual(first);
+  });
+
+  it('validates the newer commit when the checkout moved between two gates, and stages it', async () => {
+    createBootstrapCheckout(checkout);
+    await refreshBootstrapSnapshot('test');
+    await bootstrapSnapshotGate(CANDIDATE);
+    const first = staged();
+    const validations = runs().length;
+    const moved = commitAll(checkout, 'newer bootstrap');
+
+    expect(await bootstrapSnapshotGate(CANDIDATE)).toMatchObject({ ok: true });
+    expect(runs()).toHaveLength(validations + 1);
+    expect(staged()).toMatchObject({ commit: moved, imageId: 'sha256:image-two' });
+    expect(staged().key).not.toBe(first.key);
+  });
+
+  it("restores nothing an earlier deploy's promotion replaced", async () => {
+    createBootstrapCheckout(checkout);
+    await refreshBootstrapSnapshot('test');
+    await bootstrapSnapshotGate(CANDIDATE);
+    await promoteBootstrapSnapshotCandidate(CANDIDATE);
+    const live = pointer();
+
+    await bootstrapSnapshotGate(CANDIDATE);
+    expect(await restoreBootstrapSnapshotPrevious()).toEqual({
+      ok: false,
+      message: 'no previous snapshot pointer to restore',
+    });
+    expect(pointer()).toEqual(live);
   });
 });

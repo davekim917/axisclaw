@@ -1,9 +1,12 @@
 /**
  * Hourly `git pull --ff-only` of each `~/plugins/<name>`, `npm ci --ignore-scripts` for each existing install whose
- * lockfile it changed, a refresh of the derived Codex surfaces, `claude plugin update` of each host install behind
- * its checkout, and a `PLUGIN_UPDATE_NOTIFY_JID` note if any advanced, started failing, or recovered.
+ * lockfile it changed, a refresh of the derived Codex surfaces, an install into each host Codex home of every Bootstrap
+ * plugin a container would register and trust for its hooks once verified against canonical main, `claude plugin
+ * update` of each host install behind its checkout, and a `PLUGIN_UPDATE_NOTIFY_JID` note if any advanced, started
+ * failing, or recovered.
  */
 import { execFile } from 'child_process';
+import { createHash } from 'crypto';
 import fs from 'fs';
 import os from 'os';
 import path from 'path';
@@ -22,11 +25,13 @@ import {
 import { refreshMaterializedCodexSkills } from './codex-skill-materialize.js';
 import { getDeliveryAdapter } from './delivery.js';
 import { vendorDesignArtifactLoop } from './design-artifact-loop-vendor.js';
+import { planCodexPluginRegistration } from './codex-plugin-plan.js';
 import { withFileLock } from './file-lock.js';
 import { onHostShutdown, onHostStart } from './host-lifecycle.js';
 import { isPathInside } from './inbox-safety.js';
 import { log } from './log.js';
 import { syncOpenCodeSubagents } from './opencode-sync.js';
+import { splitExcludedPlugins } from './plugin-exclusions.js';
 
 const execFileAsync = promisify(execFile);
 
@@ -38,6 +43,8 @@ const HOOK_SET = fileURLToPath(
   new URL('../container/skills/pr-review-loop/scripts/codex-hook-set.mjs', import.meta.url),
 );
 const HOOK_TRUST = 'Codex hook trust';
+const PLUGIN_CHECKS = 'Codex Bootstrap plugin checks';
+const PLUGIN_INSTALL = 'Codex plugin install';
 const CLAUDE_PLUGIN_TIMEOUT_MS = 60_000;
 const NPM_CI_TIMEOUT_MS = 5 * 60_000;
 const DEFAULT_NOTIFY_TIMEOUT_MS = 60_000;
@@ -49,6 +56,10 @@ const SEMVER = /^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$/;
 interface LockEntry {
   resolved?: unknown;
   version?: unknown;
+  integrity?: unknown;
+  inBundle?: unknown;
+  bundleDependencies?: unknown;
+  bundledDependencies?: unknown;
 }
 
 /** One row of `claude plugin list --json`. `readFromFolder` exists only for a directory marketplace. */
@@ -273,7 +284,128 @@ interface BootstrapPlugin {
   directory: string;
 }
 
-async function bootstrapVerifier(repo: string, sha: string, plugins: BootstrapPlugin[]) {
+interface ListedBootstrapPlugin extends BootstrapPlugin {
+  enabled: boolean;
+  /** The home's config.toml sets `enabled = false` for it: a person turned it off. */
+  disabled: boolean;
+}
+
+/**
+ * The Bootstrap plugins a container's Codex would register, keyed by directory relative to the checkout. The host
+ * has no per-group exclusions, so it plans with none, as a plugin snapshot build does.
+ */
+function plannedBootstrapPlugins(pluginsRoot: string, repo: string) {
+  const wanted = new Map<string, string>();
+  const errors: Problem[] = [];
+  for (const plan of planCodexPluginRegistration(pluginsRoot, splitExcludedPlugins([]))) {
+    if ((plan.repoName ?? plan.name) !== path.basename(repo)) continue;
+    if (plan.action === 'invalid')
+      errors.push({ subject: plan.name, kind: 'unreadable manifest', detail: plan.name + ': ' + plan.reason });
+    else if (plan.action === 'register' && plan.pluginDir && plan.entryName)
+      wanted.set(path.relative(repo, plan.pluginDir), plan.entryName);
+  }
+  return { wanted, errors };
+}
+
+interface Problem {
+  subject: string;
+  kind: string;
+  detail: string;
+}
+
+/**
+ * A row error whose first line names every subject and what failed, sorted: a notice compares that line, so any change
+ * to the set is reported, while the detail lines below it may change freely.
+ */
+function problemsError(heading: string, problems: Problem[]): string | undefined {
+  if (!problems.length) return undefined;
+  const summary = problems.map((p) => p.subject + ' (' + p.kind + ')').sort();
+  return [heading + ': ' + summary.join(', '), ...problems.map((p) => p.detail)].join('\n');
+}
+
+type TreeManifest = Map<string, string>;
+
+/** Every installed package must be pinned by its own sha512 digest; a bundled one has none of its own. */
+function unpinnedPackages(lockfile: string): string | null {
+  const packages = (JSON.parse(lockfile) as { packages?: Record<string, LockEntry> }).packages ?? {};
+  const unpinned = Object.entries(packages)
+    .filter(([key]) => key.startsWith('node_modules/'))
+    .filter(
+      ([, entry]) =>
+        entry.inBundle !== undefined ||
+        !String(entry.integrity ?? '')
+          .split(/\s+/)
+          .some((t) => /^sha512-[A-Za-z0-9+/]+={0,2}$/.test(t)),
+    )
+    .map(([key]) => key);
+  const bundling = Object.entries(packages)
+    .filter(([, entry]) => entry.bundleDependencies !== undefined || entry.bundledDependencies !== undefined)
+    .map(([key]) => key || '(root)');
+  const problems = [
+    ...(unpinned.length ? ['packages without their own sha512 integrity: ' + unpinned.join(', ')] : []),
+    ...(bundling.length ? ['packages that bundle dependencies: ' + bundling.join(', ')] : []),
+  ];
+  return problems.length ? problems.join('; ') : null;
+}
+
+/** Every entry under root, never descending into a directory `prune` names. */
+function walkTree(root: string, prune: (full: string) => boolean): Array<{ full: string; entry: fs.Dirent }> {
+  const found: Array<{ full: string; entry: fs.Dirent }> = [];
+  const pending = [root];
+  while (pending.length) {
+    const dir = pending.pop()!;
+    for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+      const full = path.join(dir, entry.name);
+      if (prune(full)) continue;
+      found.push({ full, entry });
+      if (entry.isDirectory()) pending.push(full);
+    }
+  }
+  return found;
+}
+
+function treeManifest(root: string): TreeManifest {
+  const tree: TreeManifest = new Map();
+  for (const entry of fs.readdirSync(root, { recursive: true, withFileTypes: true })) {
+    const full = path.join(entry.parentPath, entry.name);
+    const rel = path.relative(root, full);
+    if (entry.isDirectory()) tree.set(rel, 'dir');
+    else if (entry.isSymbolicLink()) tree.set(rel, 'link:' + fs.readlinkSync(full));
+    else if (entry.isFile()) tree.set(rel, 'file:' + createHash('sha256').update(fs.readFileSync(full)).digest('hex'));
+    else tree.set(rel, 'other');
+  }
+  return tree;
+}
+
+function firstDifference(a: TreeManifest, b: TreeManifest, mayLackLinks = false): string | null {
+  for (const [rel, kind] of a) if (b.get(rel) !== kind) return rel;
+  for (const [rel, kind] of b) if (!a.has(rel) && !(mayLackLinks && kind.startsWith('link:'))) return rel;
+  return null;
+}
+
+/**
+ * The tree `npm ci --ignore-scripts` makes from this package.json and lockfile in a scratch directory. npm checks each
+ * tarball against the lockfile's integrity hash, so an install byte-identical to it holds only what the lockfile pins.
+ */
+async function lockfileInstallTree(packageJson: string, lockfile: string): Promise<TreeManifest> {
+  const scratch = fs.mkdtempSync(path.join(os.tmpdir(), 'nanoclaw-lockfile-install-'));
+  try {
+    fs.writeFileSync(path.join(scratch, 'package.json'), packageJson);
+    fs.writeFileSync(path.join(scratch, NPM_LOCKFILE), lockfile);
+    const refusal = lockfileRefusal(scratch) ?? unpinnedPackages(lockfile);
+    if (refusal) throw new Error('Bootstrap dependency install refused: ' + refusal);
+    await execFileAsync('npm', ['ci', '--ignore-scripts', '--no-audit', '--no-fund', '--prefer-offline'], {
+      cwd: scratch,
+      timeout: NPM_CI_TIMEOUT_MS,
+    });
+    const modules = path.join(scratch, 'node_modules');
+    return fs.existsSync(modules) ? treeManifest(modules) : new Map();
+  } finally {
+    fs.rmSync(scratch, { recursive: true, force: true });
+  }
+}
+
+async function bootstrapVerifier(repo: string, sha: string, plugins: BootstrapPlugin[], installing: Set<string>) {
   const git = async (...args: string[]) =>
     (
       await execFileAsync('git', ['--no-replace-objects', ...args], {
@@ -282,17 +414,22 @@ async function bootstrapVerifier(repo: string, sha: string, plugins: BootstrapPl
       })
     ).stdout;
   const manifest = '.agents/plugins/marketplace.json';
-  const dirs = new Set<string>();
+  // Every plugin's canonical tree is read, so every installed cache can be compared with it. The checkout itself is
+  // walked only for hook plugins, which gain trust, and for plugins this tick installs, which gain a place.
+  const allDirs = new Set<string>();
+  const hookedDirs = new Set<string>();
   for (const directory of new Set(plugins.map((p) => p.directory))) {
+    allDirs.add(directory);
     if (!/^plugins\/[\w.-]+$/.test(directory)) throw new Error('Unexpected Bootstrap plugin directory: ' + directory);
     const config = JSON.parse(await git('show', sha + ':' + directory + '/.codex-plugin/plugin.json'));
     if (
       config.hooks != null ||
       (await git('ls-tree', '--name-only', sha, '--', directory + '/hooks/hooks.json')).trim()
     )
-      dirs.add(directory);
+      hookedDirs.add(directory);
   }
-  const tree = await git('ls-tree', '-rz', sha, '--', manifest, ...dirs);
+  const dirs = new Set([...hookedDirs, ...installing]);
+  const tree = await git('ls-tree', '-rz', sha, '--', manifest, ...allDirs);
   const files = new Map<string, string>();
   for (const row of tree.split('\0').filter(Boolean)) {
     const match = /^100(?:644|755) blob ([a-f0-9]{40})\t(.+)$/s.exec(row);
@@ -300,19 +437,97 @@ async function bootstrapVerifier(repo: string, sha: string, plugins: BootstrapPl
     files.set(match[2], match[1]);
   }
   if (!files.has(manifest)) throw new Error('Missing canonical Bootstrap marketplace');
-  const ids = new Set(plugins.filter((p) => dirs.has(p.directory)).map((p) => p.id));
+  // Python writes __pycache__/*.pyc beside any module it imports without -B, and rebuilds it on the next import.
+  // Left in place it would stop every refresh or ride it into the trusted Codex cache, so it is removed once,
+  // before the refresh; verify() stays side-effect free and still refuses one that appears during the copy.
+  async function clearIgnoredBytecode() {
+    for (const directory of allDirs) {
+      if (blocked.has(directory)) continue;
+      for (const { full, entry } of walkTree(path.join(repo, directory), inRepoInstall)) {
+        const file = path.relative(repo, full);
+        if (entry.isFile() && !files.has(file) && (await ignoredBytecode(file))) fs.rmSync(full);
+      }
+    }
+  }
+  async function ignoredBytecode(file: string) {
+    return /(?:^|\/)__pycache__\/[^/]+\.pyc$/.test(file) && (await ignored(file));
+  }
+  async function ignored(file: string) {
+    try {
+      await git('check-ignore', '-q', '--', file);
+      return true;
+    } catch (err) {
+      if ((err as { code?: unknown }).code === 1) return false;
+      throw err;
+    }
+  }
+  const ownerOf = (file: string) => [...allDirs].find((dir) => file.startsWith(dir + '/'));
+  // An ignored node_modules beside a tracked lockfile is accepted only while it matches a fresh install of that
+  // lockfile. A plugin whose install cannot be accepted is blocked: left out of this tick, the others go ahead.
+  const installs = new Map<string, TreeManifest>();
+  const blocked = new Map<string, string>();
+  for (const file of files.keys()) {
+    const dir = path.dirname(file);
+    if (path.basename(file) !== NPM_LOCKFILE) continue;
+    const modules = path.join(dir, 'node_modules');
+    try {
+      if (!fs.lstatSync(path.join(repo, modules), { throwIfNoEntry: false })) continue;
+      if (!(await ignored(modules))) throw new Error('Bootstrap dependency install is not git-ignored: ' + modules);
+      const manifestFile = path.join(dir, 'package.json');
+      if (!files.has(manifestFile)) throw new Error('Bootstrap lockfile without a tracked package.json: ' + file);
+      installs.set(
+        modules,
+        await lockfileInstallTree(await git('show', sha + ':' + manifestFile), await git('show', sha + ':' + file)),
+      );
+      // eslint-disable-next-line no-catch-all/no-catch-all -- refuses: the plugin gets no refresh, install or trust this tick, and the reason is reported
+    } catch (err) {
+      blocked.set(ownerOf(file)!, err instanceof Error ? err.message : String(err));
+    }
+  }
+  const inRepoInstall = (full: string) => installs.has(path.relative(repo, full));
+  const installDrift = (modules: string) => {
+    const full = path.join(repo, modules);
+    if (!fs.lstatSync(full).isDirectory()) return 'Linked Bootstrap dependency install: ' + modules;
+    const differs = firstDifference(treeManifest(full), installs.get(modules)!);
+    return differs === null
+      ? null
+      : 'Bootstrap dependency install differs from its lockfile: ' + path.join(modules, differs);
+  };
+  /** Blocks each plugin whose dependency install no longer matches its lockfile; returns every blocked plugin. */
+  function checkDependencies(): ReadonlyMap<string, string> {
+    for (const modules of installs.keys()) {
+      const owner = ownerOf(modules)!;
+      if (blocked.has(owner)) continue;
+      let drift: string | null;
+      try {
+        drift = installDrift(modules);
+        // eslint-disable-next-line no-catch-all/no-catch-all -- refuses: an install that cannot be read blocks its plugin for this tick, and the reason is reported
+      } catch (err) {
+        drift = 'Bootstrap dependency install unreadable: ' + (err instanceof Error ? err.message : String(err));
+      }
+      if (drift) blocked.set(owner, drift);
+    }
+    return blocked;
+  }
+  const ids = new Set(plugins.filter((p) => hookedDirs.has(p.directory)).map((p) => p.id));
   async function verify() {
     if ((await gitHead(repo)) !== sha) throw new Error('Bootstrap HEAD differs from canonical main');
     for (const directory of dirs) {
+      if (blocked.has(directory)) continue;
       const root = path.join(repo, directory);
       if (fs.realpathSync(root) !== root) throw new Error('Linked Bootstrap plugin: ' + directory);
-      for (const entry of fs.readdirSync(root, { recursive: true, withFileTypes: true })) {
+      for (const { full, entry } of walkTree(root, inRepoInstall)) {
+        const file = path.relative(repo, full);
         if (entry.isDirectory()) continue;
-        const file = path.relative(repo, path.join(entry.parentPath, entry.name));
         if (!entry.isFile() || !files.has(file)) throw new Error('Unexpected Bootstrap plugin file: ' + file);
       }
     }
-    const paths = [...files.keys()];
+    const checked = (owner: string | undefined) => owner !== undefined && dirs.has(owner) && !blocked.has(owner);
+    for (const modules of installs.keys()) {
+      const drift = checked(ownerOf(modules)) ? installDrift(modules) : null;
+      if (drift) throw new Error(drift);
+    }
+    const paths = [...files.keys()].filter((file) => file === manifest || checked(ownerOf(file)));
     for (const file of paths) {
       const full = path.join(repo, file);
       if (!fs.lstatSync(full, { throwIfNoEntry: false })?.isFile() || fs.realpathSync(full) !== full)
@@ -323,7 +538,57 @@ async function bootstrapVerifier(repo: string, sha: string, plugins: BootstrapPl
       if (hashes[i] !== files.get(file)) throw new Error('Bootstrap bytes differ from canonical main: ' + file);
     }
   }
-  return { ids, verify };
+  // What Codex installed must be what was verified: each version under <cache>/<name> holds exactly the plugin's
+  // canonical files, plus any dependency install accepted above, less only the symlinks Codex does not copy.
+  async function verifyCache(cache: string, directory: string) {
+    const entries = fs.readdirSync(cache, { withFileTypes: true });
+    if (!entries.some((entry) => entry.isDirectory())) throw new Error('Empty Codex plugin cache: ' + cache);
+    for (const entry of entries) {
+      const version = path.join(cache, entry.name);
+      if (entry.isSymbolicLink()) {
+        const target = fs.readlinkSync(version);
+        if (!entries.some((other) => other.isDirectory() && other.name === target))
+          throw new Error('Unexpected link in Codex plugin cache: ' + version);
+        continue;
+      }
+      if (!entry.isDirectory()) throw new Error('Unexpected file in Codex plugin cache: ' + version);
+      const seen: string[] = [];
+      const copies: string[] = [];
+      const inCachedInstall = (copy: string) => installs.has(path.join(directory, path.relative(version, copy)));
+      for (const { full: copy, entry: item } of walkTree(version, inCachedInstall)) {
+        const file = path.join(directory, path.relative(version, copy));
+        if (item.isDirectory()) continue;
+        if (!item.isFile() || !files.has(file)) throw new Error('Unexpected file in Codex plugin cache: ' + copy);
+        seen.push(file);
+        copies.push(copy);
+      }
+      const present = new Set(seen);
+      const missing = [...files.keys()].find((file) => file.startsWith(directory + '/') && !present.has(file));
+      if (missing)
+        throw new Error('Missing from Codex plugin cache: ' + path.join(version, path.relative(directory, missing)));
+      const hashes = copies.length
+        ? (await git('hash-object', '--no-filters', '--', ...copies)).trim().split('\n')
+        : [];
+      for (const [i, copy] of copies.entries()) {
+        if (hashes[i] !== files.get(seen[i]))
+          throw new Error('Codex plugin cache bytes differ from canonical main: ' + copy);
+      }
+      for (const [modules, expected] of installs) {
+        if (!modules.startsWith(directory + '/')) continue;
+        const copy = path.join(version, path.relative(directory, modules));
+        if (!fs.lstatSync(copy, { throwIfNoEntry: false })?.isDirectory())
+          throw new Error('Codex plugin cache lacks the dependency install: ' + copy);
+        // Codex's plugin install copies files and directories but no symlink, so a cached install lacks the
+        // `.bin` links npm made.
+        const differs = firstDifference(treeManifest(copy), expected, true);
+        if (differs !== null)
+          throw new Error(
+            'Codex plugin cache dependency install differs from its lockfile: ' + path.join(copy, differs),
+          );
+      }
+    }
+  }
+  return { ids, verify, clearIgnoredBytecode, checkDependencies, verifyCache };
 }
 
 async function hookSet(home: string, ...args: string[]): Promise<string> {
@@ -340,6 +605,7 @@ export async function refreshCodexHookTrust(): Promise<UpdateResult[]> {
   const primary = path.join(root, '.codex');
   const repo = path.join(root, 'plugins/bootstrap');
   if (!fs.existsSync(path.join(primary, 'config.toml'))) return [];
+  const reports: UpdateResult[] = [];
   try {
     if (!fs.lstatSync(primary).isDirectory()) throw new Error('unexpected primary home link');
     return await withFileLock(path.join(primary, '.bootstrap-install.lock'), async () => {
@@ -363,42 +629,160 @@ export async function refreshCodexHookTrust(): Promise<UpdateResult[]> {
             /^\.codex-(?:(?:host-)?secondary|[\w-]+-fallback|containers-[\w-]+)$/.test(name) &&
             !isWorkgroupCodexLogin(name),
         );
-      const homes = new Map<string, BootstrapPlugin[] | null>();
+      const { wanted, errors: planErrors } = plannedBootstrapPlugins(path.join(root, 'plugins'), repo);
+      const homes = new Map<string, { linked: boolean; enabled: BootstrapPlugin[]; missing: BootstrapPlugin[] }>();
       for (const name of [...backups, '.codex']) {
         const home = path.join(root, name);
         const config = fs.lstatSync(path.join(home, 'config.toml'), { throwIfNoEntry: false });
         if (!config) continue;
         if (!fs.lstatSync(home).isDirectory() || !config.isFile())
           throw new Error('unexpected home or config link: ' + home);
-        const discovered = JSON.parse(await hookSet(home, '--discover', home, repo)) as BootstrapPlugin[];
+        const listed = JSON.parse(await hookSet(home, '--discover', home, repo)) as ListedBootstrapPlugin[];
         const plugins = path.join(home, 'plugins');
+        let linked = false;
         if (fs.lstatSync(plugins, { throwIfNoEntry: false })?.isSymbolicLink()) {
           if (home === primary || fs.realpathSync(plugins) !== path.join(primary, 'plugins'))
             throw new Error('unexpected plugin link: ' + plugins);
-          homes.set(home, null);
-        } else homes.set(home, discovered);
+          linked = true;
+        }
+        const strip = ({ id, name, directory }: BootstrapPlugin): BootstrapPlugin => ({ id, name, directory });
+        homes.set(home, {
+          linked,
+          // An explicit enabled = false wins, even over a listing that calls the plugin enabled.
+          enabled: listed.filter((p) => p.enabled && !p.disabled).map(strip),
+          // A plugin a person turned off stays off; one they never had is installed.
+          missing: listed.filter((p) => !p.enabled && !p.disabled && wanted.get(p.directory) === p.name).map(strip),
+        });
+        if (!listed.length && wanted.size)
+          planErrors.push({
+            subject: name,
+            kind: 'no Bootstrap marketplace',
+            detail: 'No Bootstrap marketplace registered in ' + name + ', so nothing is installed there',
+          });
+        else {
+          for (const [directory, entry] of wanted)
+            if (!listed.some((p) => p.directory === directory && p.name === entry))
+              planErrors.push({
+                subject: name + ' ' + entry,
+                kind: 'not in marketplace',
+                detail: entry + ': planned for Codex but missing from the Bootstrap marketplace in ' + name,
+              });
+        }
       }
-      const primaryPlugins = homes.get(primary);
-      if (!primaryPlugins) throw new Error('Primary Codex home unavailable after discovery');
-      const { ids: hooked, verify } = await bootstrapVerifier(
+      const primaryHome = homes.get(primary);
+      if (!primaryHome) throw new Error('Primary Codex home unavailable after discovery');
+      // Emitted on every completed discovery, so a reported problem that goes away is seen to recover.
+      const notInstalled = problemsError('Not installed', planErrors);
+      if (notInstalled)
+        log.warn('Codex Bootstrap plugins not installed', { problems: notInstalled.split('\n').slice(1) });
+      reports.push({ plugin: PLUGIN_INSTALL, changed: false, error: notInstalled });
+      const {
+        ids: hooked,
+        verify,
+        clearIgnoredBytecode,
+        checkDependencies,
+        verifyCache,
+      } = await bootstrapVerifier(
         repo,
         sha,
-        [...homes.values()].flatMap((p) => p ?? []),
+        [...homes.values()].flatMap((h) => [...h.enabled, ...h.missing]),
+        new Set([...homes.values()].flatMap((h) => h.missing.map((p) => p.directory))),
       );
-      await verify();
-      // Refresh the primary last so a broken independent backup leaves its working cache intact.
-      for (const [home, plugins] of homes) {
-        if (!plugins?.length) continue;
-        await hookSet(home, '--refresh', home, repo, JSON.stringify(plugins.map((p) => p.name)));
-        await verify();
+      await clearIgnoredBytecode();
+      const blocked = checkDependencies();
+      // Why each plugin got no refresh or trust in a home, so its hooks' trust issues name the reason.
+      const leftOut = new Map<string, Map<string, string>>([...homes.keys()].map((home) => [home, new Map()]));
+      const failures: Problem[] = [...blocked].map(([directory, why]) => ({
+        subject: directory,
+        kind: 'dependency install',
+        detail: directory + ' left out: ' + why,
+      }));
+      for (const [name, home] of homes) {
+        for (const p of [...home.enabled, ...home.missing])
+          if (blocked.has(p.directory)) leftOut.get(name)!.set(p.id, blocked.get(p.directory)!);
+        home.enabled = home.enabled.filter((p) => !blocked.has(p.directory));
+        home.missing = home.missing.filter((p) => !blocked.has(p.directory));
       }
-      const primaryIds = primaryPlugins.map((p) => p.id).filter((id) => hooked.has(id));
+      await verify();
+      // Independent backups first, so a broken one leaves the primary's working cache intact; homes that share the
+      // primary's cache install only after the primary refreshed it.
+      const order = [
+        ...[...homes.keys()].filter((home) => home !== primary && !homes.get(home)!.linked),
+        primary,
+        ...[...homes.keys()].filter((home) => homes.get(home)!.linked),
+      ];
+      const refreshed = new Map<string, Set<string>>();
+      // The plugins refreshed this tick into the primary's cache, which every linked home shares.
+      const sharedCache = new Set<string>();
+      for (const home of order) {
+        const { linked, enabled, missing } = homes.get(home)!;
+        const done = linked || home === primary ? sharedCache : new Set<string>();
+        const stale = enabled.filter((p) => !done.has(p.id));
+        if (stale.length) {
+          await hookSet(home, '--refresh', home, repo, JSON.stringify(stale.map((p) => p.name)));
+          for (const p of stale) done.add(p.id);
+        }
+        // Reported only once its cache check passes below; a run stopped before then leaves it for the next tick's check.
+        for (const p of missing) {
+          await hookSet(home, '--refresh', home, repo, JSON.stringify([p.name]));
+          done.add(p.id);
+        }
+        if (stale.length || missing.length) await verify();
+        refreshed.set(home, done);
+      }
+      // A cache that does not match canonical main costs only its own plugin's trust.
+      const trusted = new Map<string, string[]>();
+      const cacheChecks = new Map<string, string | null>();
+      for (const home of order) {
+        const { enabled, missing } = homes.get(home)!;
+        const installed = new Set(missing.map((p) => p.id));
+        // Every enabled plugin, hooks or not, new or not: an install a stopped run never checked is caught here next time.
+        const plugins = [...enabled, ...missing].filter((p) => refreshed.get(home)!.has(p.id));
+        const ids: string[] = [];
+        for (const p of plugins) {
+          let why: string | null;
+          try {
+            const cache = fs.realpathSync(path.join(home, 'plugins/cache', p.id.split('@')[1], p.name));
+            const key = cache + '\0' + p.directory;
+            if (!cacheChecks.has(key)) {
+              cacheChecks.set(key, null);
+              await verifyCache(cache, p.directory).catch((err: unknown) => {
+                cacheChecks.set(key, err instanceof Error ? err.message : String(err));
+              });
+            }
+            why = cacheChecks.get(key) ?? null;
+            // eslint-disable-next-line no-catch-all/no-catch-all -- refuses: a cache that cannot even be resolved costs its plugin's trust, and the reason is reported
+          } catch (err) {
+            why = err instanceof Error ? err.message : String(err);
+          }
+          if (why) {
+            leftOut.get(home)!.set(p.id, why);
+            failures.push({
+              subject: path.basename(home) + ' ' + p.id,
+              kind: 'cache',
+              detail: path.basename(home) + ' ' + p.id + ' left untrusted: ' + why,
+            });
+          } else {
+            if (hooked.has(p.id)) ids.push(p.id);
+            if (installed.has(p.id)) {
+              log.info('Codex Bootstrap plugin installed', { home, sha, plugin: p.id });
+              reports.push({ plugin: PLUGIN_INSTALL + ' ' + path.basename(home) + ' ' + p.id, changed: true });
+            }
+          }
+        }
+        trusted.set(home, ids);
+      }
+      // Recorded only once every check passed or was pinned to its plugin, so an interrupted run never reads as a recovery.
+      const checks = problemsError('Left out', failures);
+      if (checks) log.warn('Codex Bootstrap plugin checks failed', { problems: checks.split('\n').slice(1) });
+      reports.push({ plugin: PLUGIN_CHECKS, changed: false, error: checks });
       const results: UpdateResult[] = [];
-      for (const [home, available] of [...homes].reverse()) {
-        const ids = available ? available.map((p) => p.id).filter((id) => primaryIds.includes(id)) : primaryIds;
+      for (const home of [primary, ...order.filter((h) => h !== primary)]) {
+        const installed = new Set(homes.get(home)!.missing.map((p) => p.id));
+        const ids = trusted.get(home)!;
         const plugin = HOOK_TRUST + ' ' + path.basename(home);
         try {
-          const output = await hookSet(home, '--reviewed', primary, home, JSON.stringify(ids));
+          const output = await hookSet(home, '--reviewed', home, JSON.stringify(ids));
           const { changed, issues, verified, active, persisted } = JSON.parse(output) as {
             changed: boolean | null;
             issues: string[];
@@ -406,10 +790,18 @@ export async function refreshCodexHookTrust(): Promise<UpdateResult[]> {
             active: string[];
             persisted: string[] | null;
           };
+          for (const hook of persisted ?? []) log.info('Codex hook trust granted', { home, sha, hook });
           if (changed || active.length)
             log.info('Codex hook trust reconciled', { home, sha, persisted, active, verified });
-          if (issues.length) log.warn('Codex hook trust issues', { home, issues });
-          results.push({ plugin, changed, error: issues.join('\n') || undefined });
+          const reported = issues.map((issue) => {
+            const fresh = [...installed].find((id) => issue.includes(id + ':'));
+            const why = [...leftOut.get(home)!].find(([id]) => issue.startsWith(id + ':'))?.[1];
+            // First line only: a notice compares this text, and an npm failure's later lines name a timestamped log.
+            const named = why ? issue + ' (left out: ' + why.split('\n')[0] + ')' : issue;
+            return fresh ? 'Newly installed ' + fresh + ' left untrusted: ' + named : named;
+          });
+          if (reported.length) log.warn('Codex hook trust issues', { home, issues: reported });
+          results.push({ plugin, changed, error: reported.join('\n') || undefined });
           if (!verified && home === primary) break;
         } catch (err) {
           const error = err instanceof Error ? err.message : String(err);
@@ -418,12 +810,12 @@ export async function refreshCodexHookTrust(): Promise<UpdateResult[]> {
           if (home === primary) break;
         }
       }
-      return results;
+      return [...results, ...reports];
     });
   } catch (err) {
     const error = err instanceof Error ? err.message : String(err);
     log.warn('Codex hook refresh failed', { error });
-    return [{ plugin: HOOK_TRUST + ' .codex', changed: false, error: failureReason(error) }];
+    return [{ plugin: HOOK_TRUST + ' .codex', changed: false, error: failureReason(error) }, ...reports];
   }
 }
 
@@ -673,7 +1065,11 @@ function failureNotice(
   const recovered: string[] = [];
   for (const r of results) {
     if (r.error) {
-      const reason = r.plugin.startsWith(HOOK_TRUST) ? r.error : failureReason(r.error);
+      const reason = r.plugin.startsWith(HOOK_TRUST)
+        ? r.error
+        : r.plugin === PLUGIN_CHECKS || r.plugin === PLUGIN_INSTALL
+          ? r.error.split('\n')[0]
+          : failureReason(r.error);
       if (reported.get(r.plugin) !== reason) fresh.push(`- ${r.plugin}: ${reason}`);
       next.set(r.plugin, reason);
     } else if (next.delete(r.plugin)) {
@@ -733,7 +1129,7 @@ function createRunner(deps: PluginUpdaterDeps): () => Promise<void> {
       await runOnce();
     } finally {
       running = false;
-      log.info('Plugin updater: run complete', { failing: reported.size });
+      log.info('Plugin updater: run complete', { failing: reported.size, rows: [...reported.keys()] });
     }
   };
 }

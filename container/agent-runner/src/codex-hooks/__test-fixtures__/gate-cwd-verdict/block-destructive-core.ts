@@ -37,3 +37,13 @@ export function runNanoclawGate(
   if (sink) fs.appendFileSync(`${sink}.requests`, JSON.stringify({ toolUseId: toolUseId ?? null, cwd: cwd ?? null }) + '\n');
   return 'approved';
 }
+
+export function evaluateSelfApproval(): { action: 'allow' } {
+  return { action: 'allow' };
+}
+export function evaluateSnowflakeConnector(): { action: 'allow' } {
+  return { action: 'allow' };
+}
+export function evaluateGitCloneDestination(): { action: 'allow' } {
+  return { action: 'allow' };
+}

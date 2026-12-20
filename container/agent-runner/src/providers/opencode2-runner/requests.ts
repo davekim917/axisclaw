@@ -4,7 +4,7 @@ import { gzip, gunzip } from 'node:zlib';
 import { requireDenialCheck } from '../../denied-models.js';
 import { geminiSafeSchema, isGeminiRoute } from '../../gemini-request-schema.js';
 import { clampOpenCodeEffort, constrainRegistryParams, openCodeRequestRules } from '../opencode-custom-providers.js';
-import { skipsGateway } from '../opencode-subprocess-proxy.js';
+import { OPENCODE_GATEWAY_API_KEY, skipsGateway } from '../opencode-subprocess-proxy.js';
 
 type Json = Record<string, unknown>;
 type Model = { providerID: string; id: string; variant?: string };
@@ -51,6 +51,19 @@ function fixGeminiTools(tools: unknown, interactions: boolean): void {
       }
     }
   }
+}
+
+// The headers OpenCode 2.5.1's provider packages put a configured key in. A credential stored in OpenCode's own state
+// replaces the configured key, or adds its own beside it, so any value here but the placeholder came from that state.
+const KEY_HEADERS = ['authorization', 'x-api-key', 'x-goog-api-key', 'api-key', 'xi-api-key', 'cf-aig-authorization'];
+
+export function requireGatewayKey({ model, request }: HttpRequest): void {
+  const keys = KEY_HEADERS.flatMap((name) => request.headers.get(name) ?? []);
+  if (keys.length && keys.every((key) => key.replace(/^Bearer /, '') === OPENCODE_GATEWAY_API_KEY)) return;
+  throw new Error(
+    `OpenCode 2 refuses ${model.providerID}/${model.id}: the gateway placeholder must be the only key a model request ` +
+      "carries, and a credential stored in OpenCode's own state replaces it.",
+  );
 }
 
 // OpenCode applies transport compression before http.request, including gzip by default on Go.

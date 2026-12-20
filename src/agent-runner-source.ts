@@ -1,9 +1,11 @@
 /**
  * Snapshots `container/agent-runner/src` once at host boot (copy, then atomic rename) and serves it as every spawn's
- * /app/src, so a `git pull` never changes what the next spawn loads before a restart. Pruning is separate and only
- * removes a snapshot no running container mounts: a bind mount pins the directory, not its entries.
- * `NANOCLAW_AGENT_RUNNER_SRC_LIVE=1` mounts the checkout directly for local dev.
+ * /app/src, so a `git pull` never changes what the next spawn loads before a restart. The deps hash of the
+ * package.json and bun.lock beside it is captured at the same moment: it is what the image's baked node_modules must
+ * match for that snapshot. Pruning is separate and only removes a snapshot no running container mounts: a bind mount
+ * pins the directory, not its entries. `NANOCLAW_AGENT_RUNNER_SRC_LIVE=1` mounts the checkout directly for local dev.
  */
+import { createHash } from 'crypto';
 import fs from 'fs';
 import path from 'path';
 
@@ -14,7 +16,46 @@ import { log } from './log.js';
 const DEFAULT_SOURCE_DIR = path.join(REPO_ROOT, 'container', 'agent-runner', 'src');
 
 let activePath: string | undefined;
+let activePackageDir: string | undefined;
+let bootDepsHash: string | null = null;
 let activationCounter = 0;
+
+/** sha256(sha256(package.json) || sha256(bun.lock)), 16 hex chars; must stay byte-identical to container/build.sh. */
+export function agentRunnerDepsHash(pkg: Buffer | string, lock: Buffer | string): string {
+  const pkgHash = createHash('sha256').update(pkg).digest('hex');
+  const lockHash = createHash('sha256').update(lock).digest('hex');
+  return createHash('sha256')
+    .update(pkgHash + lockHash)
+    .digest('hex')
+    .slice(0, 16);
+}
+
+/** The directory holding the runner's package.json and bun.lock: the parent of the source this host snapshots. */
+export function agentRunnerPackageDir(): string {
+  return activePackageDir ?? path.dirname(DEFAULT_SOURCE_DIR);
+}
+
+/** The deps hash of the runner source spawns mount, or null when they mount the checkout itself. */
+export function bootAgentRunnerDepsHash(): string | null {
+  return bootDepsHash;
+}
+
+/** Null, loudly, when either file cannot be read: the drift check then hashes the checkout's files at each spawn. */
+function readDepsHash(packageDir: string): string | null {
+  try {
+    return agentRunnerDepsHash(
+      fs.readFileSync(path.join(packageDir, 'package.json')),
+      fs.readFileSync(path.join(packageDir, 'bun.lock')),
+    );
+    // eslint-disable-next-line no-catch-all/no-catch-all -- refuses the boot baseline, loudly: the drift check then hashes the checkout's files at each spawn, as it did before boot baselines
+  } catch (err) {
+    log.warn('agent-runner source: deps unreadable at boot; the drift check reads them from the checkout instead', {
+      packageDir,
+      err: err instanceof Error ? err.message : String(err),
+    });
+    return null;
+  }
+}
 
 function countFiles(dir: string): number {
   let count = 0;
@@ -37,6 +78,8 @@ export function activateAgentRunnerSource(opts?: { sourceDir?: string; dataDir?:
   const dataDir = opts?.dataDir ?? DATA_DIR;
   const live = opts?.live ?? process.env.NANOCLAW_AGENT_RUNNER_SRC_LIVE === '1';
 
+  activePackageDir = path.dirname(sourceDir);
+  bootDepsHash = null;
   if (live) {
     activePath = sourceDir;
     log.info('agent-runner source: mounting live checkout (NANOCLAW_AGENT_RUNNER_SRC_LIVE=1)', {
@@ -50,6 +93,7 @@ export function activateAgentRunnerSource(opts?: { sourceDir?: string; dataDir?:
   const finalDir = path.join(root, stamp);
   const tmpDir = path.join(root, `${stamp}.tmp`);
 
+  const depsHash = readDepsHash(activePackageDir);
   try {
     fs.mkdirSync(root, { recursive: true });
     fs.cpSync(sourceDir, tmpDir, { recursive: true });
@@ -57,7 +101,8 @@ export function activateAgentRunnerSource(opts?: { sourceDir?: string; dataDir?:
     fs.renameSync(tmpDir, finalDir);
 
     activePath = finalDir;
-    log.info('agent-runner source: snapshot activated', { path: finalDir, files: countFiles(finalDir) });
+    bootDepsHash = depsHash;
+    log.info('agent-runner source: snapshot activated', { path: finalDir, files: countFiles(finalDir), depsHash });
     return activePath;
   } catch (err) {
     // Never throw out of boot: fall back to mounting the checkout directly.
@@ -123,5 +168,7 @@ function runningContainerMountSet(): Set<string> | null {
 
 export function resetAgentRunnerSourceForTesting(): void {
   activePath = undefined;
+  activePackageDir = undefined;
+  bootDepsHash = null;
   activationCounter = 0;
 }

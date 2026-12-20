@@ -688,7 +688,7 @@ describe('serializeMcpServersEnv', () => {
   });
 
   itSeeded('serializes the fleet defaults exactly as the per-name blocks used to', () => {
-    // The five servers that were hardcoded `if (canInject('<name>'))` blocks in
+    // The servers that were hardcoded `if (canInject('<name>'))` blocks in
     // buildContainerArgs. What reaches the container must be byte-identical to
     // what those blocks emitted, or a "pure data move" quietly reconfigures
     // every group's tooling.
@@ -697,7 +697,7 @@ describe('serializeMcpServersEnv', () => {
     );
     expect(servers.granola).toEqual({ type: 'stdio', command: 'bun', args: ['/app/src/granola-mcp-server.ts'] });
     expect(servers.deepwiki).toEqual({ type: 'http', url: 'https://mcp.deepwiki.com/mcp' });
-    expect(servers.context7).toEqual({ type: 'stdio', command: 'npx', args: ['-y', '@upstash/context7-mcp'], env: {} });
+    expect(servers.context7).toBeUndefined();
     expect(servers.exa).toEqual({
       type: 'http',
       url: 'https://mcp.exa.ai/mcp?tools=web_search_exa,web_fetch_exa,web_search_advanced_exa,agent_run',

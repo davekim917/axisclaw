@@ -19,6 +19,12 @@ import type { Session } from '../../types.js';
 // handlers (including process.exit(1)) at module scope — importOriginal() would
 // install those in this test file's worker. Kept as a complete stub instead.
 // (davekim917/nanoclaw#355 review thread)
+vi.mock('../../repository-action-sandbox.js', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../../repository-action-sandbox.js')>();
+  const { repositoryActionsInProcess } = await import('../../test-fixtures/repository-action-in-process.js');
+  return { ...actual, repositoryActionOps: { run: repositoryActionsInProcess(actual.repositoryActionMounts) } };
+});
+
 vi.mock('../../log.js', () => ({
   setLogScrubber: vi.fn(),
   log: { info: vi.fn(), warn: vi.fn(), error: vi.fn(), debug: vi.fn(), fatal: vi.fn() },

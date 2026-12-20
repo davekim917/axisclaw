@@ -100,9 +100,16 @@ const JWT_SHAPE_PATTERN =
 export const TOKEN_SHAPE_PATTERNS: ReadonlyArray<[RegExp, string]> = [
   [/\bsk-(?:ant-)?[A-Za-z0-9_-]{20,}\b/g, '[REDACTED]'],
   [/\b(?:sk|rk)_(?:live|test)_[A-Za-z0-9_-]{12,}\b/g, '[REDACTED]'],
-  [/\bxox[abpr]-[A-Za-z0-9-]+\b/g, '[REDACTED]'],
+  [/\bxox[abeprs]-[A-Za-z0-9-]+\b/g, '[REDACTED]'],
+  [/\bxapp-[A-Za-z0-9-]+\b/g, '[REDACTED]'],
   [/\bghp_[A-Za-z0-9]+\b/g, '[REDACTED]'],
+  [/\bgh[ousr]_[A-Za-z0-9]{20,}\b/g, '[REDACTED]'],
+  [/\bgithub_pat_[A-Za-z0-9_]{20,}\b/g, '[REDACTED]'],
   [/\bglpat-[A-Za-z0-9_-]+\b/g, '[REDACTED]'],
+  [/\b(?:AKIA|ASIA)[0-9A-Z]{16}\b/g, '[REDACTED]'],
+  [/\bAIza[0-9A-Za-z_-]{35}\b/g, '[REDACTED]'],
+  [/\bnpm_[A-Za-z0-9]{36}\b/g, '[REDACTED]'],
+  [/\bhf_[A-Za-z0-9]{30,}\b/g, '[REDACTED]'],
   [JWT_SHAPE_PATTERN, '[REDACTED]'],
 ];
 
@@ -308,6 +315,65 @@ function scrubJsonStringValues(json: string): string {
     i = end;
   }
   return copied === 0 ? json : out + json.slice(copied);
+}
+
+/** Names that mark the value beside them as a secret, matched on a key normalized to `_UPPER_SNAKE_`. */
+const SECRET_NAME =
+  /_(?:TOKEN|SECRET|SECRETS|PASSWORD|PASSWD|PWD|PASSPHRASE|KEY|APIKEY|CREDENTIAL|CREDENTIALS|SIGNING|OAUTH|PRIVATE)_/;
+
+function secretName(key: string): boolean {
+  const normalized = `_${key
+    .replace(/([a-z0-9])([A-Z])/g, '$1_$2')
+    .replace(/[^A-Za-z0-9]+/g, '_')
+    .toUpperCase()}_`;
+  return SECRET_NAME.test(normalized) || SECRET_KEY_PATTERNS.some((pattern) => pattern.test(normalized.slice(0, -1)));
+}
+
+/**
+ * A key and its separator, in assignment, YAML, JSON, quoted, backticked or table-cell form. The value is read
+ * after it from a bounded slice, so a match never consumes the next key and the scan stays linear.
+ */
+const KEY_SEPARATOR = /(?:^|[\s{,(|>`"'])(["'`]?)([A-Za-z][A-Za-z0-9_.-]{0,62}[A-Za-z0-9_])\1[ \t]*(?:=>|:=|=|:|\|)/g;
+const VALUE_AFTER_SEPARATOR = /^[ \t]*["'`]?[^\s"'`|,;)}\]]{4}/;
+/** A command-line flag and its value: `--password <v>`, `--api-key=<v>`. */
+const FLAG_VALUE = /(?:^|\s)--?([A-Za-z][A-Za-z0-9-]{1,40})[ =]["']?[^\s"'-][^\s"']{3}/g;
+const URL_USERINFO = /\b[a-z][a-z0-9+.-]{0,31}:\/\/([^\s/?#@]+)@/gi;
+const AUTHORIZATION = /\bauthorization\b["'`]?\s*[:=]\s*["'`]?\S|\b(?:bearer|token|basic)\s+[A-Za-z0-9._~+/=-]{12,}/i;
+const PEM_MARKER = /-----BEGIN [A-Z0-9 ]+-----/;
+const OPAQUE_RUN = /[A-Za-z0-9_+/=-]{24,}/g;
+const NAMED_IN_PROSE =
+  /\b(?:token|secret|password|passphrase|api[ _-]?key|access[ _-]?key|secret[ _-]?key|private[ _-]?key|credentials?)\b[^\n.]{0,40}?(?:\bis\b|\bwas\b|=|:)\s*["'`]?([A-Za-z0-9._~+/=-]{12,})/gi;
+
+function opaque(run: string): boolean {
+  return /[a-z]/.test(run) && /[A-Z]/.test(run) && /\d/.test(run) && !/^[0-9a-f-]+$/i.test(run);
+}
+
+/**
+ * The first reason the text may hold a credential, or null: a registered value, a vendor token shape, anything the
+ * redactor would change, a secret-named key beside any value, URL userinfo, an Authorization header or a bearer
+ * token, a PEM marker, a value named in prose, or a long opaque run. High recall by design, for a caller that
+ * withholds the whole text, where a false positive costs only that text. Never used to redact.
+ */
+export function detectSecret(text: string): string | null {
+  if (!text) return null;
+  if ([...secretValues].some((secret) => text.includes(secret))) return 'registered value';
+  if (scrubText(text) !== text) return 'token shape';
+  for (const match of text.matchAll(KEY_SEPARATOR)) {
+    const end = match.index + match[0].length;
+    if (secretName(match[2]) && VALUE_AFTER_SEPARATOR.test(text.slice(end, end + 64))) return 'secret-named key';
+  }
+  for (const match of text.matchAll(FLAG_VALUE)) if (secretName(match[1])) return 'secret-named flag';
+  for (const match of text.matchAll(URL_USERINFO)) if (match[1] !== 'git') return 'URL userinfo';
+  if (AUTHORIZATION.test(text)) return 'authorization';
+  if (PEM_MARKER.test(text)) return 'PEM marker';
+  for (const match of text.matchAll(NAMED_IN_PROSE))
+    if (/\d/.test(match[1]) && /[A-Za-z]/.test(match[1])) return 'named in prose';
+  for (const match of text.matchAll(OPAQUE_RUN)) if (opaque(match[0])) return 'opaque token';
+  return null;
+}
+
+export function containsSecret(text: string): boolean {
+  return detectSecret(text) !== null;
 }
 
 /**

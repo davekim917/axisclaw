@@ -201,3 +201,39 @@ describe('.env allowlist and defaults in config.ts', () => {
     }
   });
 });
+
+describe('NANOCLAW_GUARD_CORES', () => {
+  afterEach(() => {
+    vi.unstubAllEnvs();
+    vi.resetModules();
+  });
+
+  it.each([
+    ['none', 'none'],
+    [' none ', 'none'],
+    ['bootstrap', 'bootstrap'],
+    ['off', 'bootstrap'],
+    [undefined, undefined],
+    ['', undefined],
+  ])('reads %j as %s: an unknown value counts as a recorded checkout', async (raw, expected) => {
+    const { guardCoresSetting } = await import('./config.js');
+    expect(guardCoresSetting(raw)).toBe(expected);
+  });
+
+  it('is read from .env only, so a process env var cannot change it', async () => {
+    const origCwd = process.cwd();
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'guard-cores-env-'));
+    vi.stubEnv('NANOCLAW_GUARD_CORES', 'none');
+    try {
+      process.chdir(tmpDir);
+      vi.resetModules();
+      expect((await import('./config.js')).GUARD_CORES).toBeUndefined();
+      fs.writeFileSync(path.join(tmpDir, '.env'), 'NANOCLAW_GUARD_CORES=none\n');
+      vi.resetModules();
+      expect((await import('./config.js')).GUARD_CORES).toBe('none');
+    } finally {
+      process.chdir(origCwd);
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+});

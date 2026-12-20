@@ -21,6 +21,16 @@ export function denialProjection(rows: readonly { slug: string; reason?: string 
   return { dir, file };
 }
 
+// CI's setup-node installs Node outside /usr/bin, and under bun test process.execPath is Bun.
+function hostNode(): string {
+  for (const dir of (process.env.PATH ?? '').split(path.delimiter)) {
+    if (!dir) continue;
+    const candidate = path.join(dir, 'node');
+    if (fs.existsSync(candidate)) return fs.realpathSync(candidate);
+  }
+  throw new Error('No node executable on PATH to bind into the OpenCode 2 sandbox');
+}
+
 export function runIsolated(
   app: string,
   env: Record<string, string>,
@@ -29,6 +39,7 @@ export function runIsolated(
   state?: string,
   timeout = 135000,
   setenv: Record<string, string> = {},
+  writable: [string, string][] = [],
 ) {
   allowSubprocess(['bwrap']);
   const projection = readonly.some(([, target]) => target === CENTRAL_DB) ? undefined : denialProjection([]);
@@ -74,7 +85,7 @@ export function runIsolated(
               process.execPath,
               '/usr/local/bin/bun',
               '--ro-bind',
-              '/usr/bin/node',
+              hostNode(),
               '/usr/local/bin/node',
               '--bind',
               state,
@@ -82,6 +93,7 @@ export function runIsolated(
             ]
           : []),
         ...readonly.flatMap(([source, target]) => ['--ro-bind', source, target]),
+        ...writable.flatMap(([source, target]) => ['--bind', source, target]),
         ...(projection ? ['--ro-bind', projection.file, CENTRAL_DB] : []),
         ...Object.entries(setenv).flatMap(([key, value]) => ['--setenv', key, value]),
         '--chdir',

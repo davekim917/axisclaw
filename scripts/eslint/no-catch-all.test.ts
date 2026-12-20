@@ -10,10 +10,10 @@ import { scanComments } from '../hygiene/comments.js';
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..');
 const CLAUDE = 'container/agent-runner/src/providers/claude.ts';
 const TASK_SCRIPT = 'container/agent-runner/src/scheduling/task-script.ts';
-const GUARD_CORE_PATHS = 'container/agent-runner/src/guard-core-paths.ts';
+const GUARD_CORE = 'container/agent-runner/src/guard-core.ts';
 const CHECK_BUILD_CLEAN = 'scripts/check-build-clean.ts';
-/** claude.ts's no-catch-all count, its two guard-core loaders included: their inline fallbacks are not fail-closed. */
-const CLAUDE_GRANDFATHERED_CATCH_ALLS = 35;
+/** claude.ts's no-catch-all count after its guard-core loaders were deleted; it may only shrink. */
+const CLAUDE_GRANDFATHERED_CATCH_ALLS = 27;
 const DISABLE = '// eslint-disable-next-line no-catch-all/no-catch-all -- ';
 // The typed lint of one runner file builds the runner's whole TypeScript project once per ESLint instance.
 const TYPED_LINT_TIMEOUT_MS = 180_000;
@@ -156,7 +156,13 @@ describe('a directive that hides a swallowing catch is reported by eslint or by 
  * eslint-suppressions.json at the file's real path, as `scripts/lint-changed.ts` would lint it.
  */
 describe('restoring a swallowed guard-core load error fails lint', () => {
-  const eslint = new ESLint({ cwd: REPO_ROOT, applySuppressions: true });
+  // With CI=true, typescript-eslint infers a single run and parses from its program's on-disk files, so a restored text
+  // passed to lintText would never be linted.
+  const eslint = new ESLint({
+    cwd: REPO_ROOT,
+    applySuppressions: true,
+    overrideConfig: { languageOptions: { parserOptions: { disallowAutomaticSingleRunInference: true } } },
+  });
   const read = (file: string) => fs.readFileSync(path.join(REPO_ROOT, file), 'utf8');
   const errors = async (file: string, text: string) => {
     const [result] = await eslint.lintText(text, { filePath: path.join(REPO_ROOT, file) });
@@ -195,9 +201,8 @@ describe('restoring a swallowed guard-core load error fails lint', () => {
     TYPED_LINT_TIMEOUT_MS,
   );
 
-  // claude.ts's guard-core loaders fall back to inline checks that are not fail-closed, so their catches stay in the
-  // baseline rather than carry an exception. Restoring a bare catch there swaps one counted catch-all for another,
-  // which lint cannot see, so the count itself is what may only shrink.
+  // A bare catch restored in claude.ts swaps one counted catch-all for another, which lint cannot see, so the count
+  // itself is what may only shrink.
   it('holds claude.ts to its grandfathered catch-all count, which may only shrink', () => {
     const baseline = JSON.parse(fs.readFileSync(path.join(REPO_ROOT, 'eslint-suppressions.json'), 'utf8')) as Record<
       string,
@@ -207,14 +212,14 @@ describe('restoring a swallowed guard-core load error fails lint', () => {
   });
 
   it(
-    'fails task-script.ts with the bare catch around its guard-core load from before the guard-bundle loader',
+    'fails the primitive\'s guard-core load with the bare catch task-script.ts had before the guard-bundle loader',
     async () => {
       const text = restore(
-        read(TASK_SCRIPT),
-        describedCatch(String.raw` {4}return \{ error: \`guard core unavailable [^\n]+`),
-        '\n  } catch {\n    _evalBash = null;\n  }',
+        read(GUARD_CORE),
+        describedCatch(String.raw` {4}result = \{ error: messageOf\(err\) \};`),
+        '\n  } catch {\n    result = null;\n  }',
       );
-      await expectCatchAllAt(TASK_SCRIPT, text, [lineOf(text, '    _evalBash = null;') - 1]);
+      await expectCatchAllAt(GUARD_CORE, text, [lineOf(text, '    result = null;') - 1]);
     },
     TYPED_LINT_TIMEOUT_MS,
   );
@@ -242,7 +247,7 @@ describe('restoring a swallowed guard-core load error fails lint', () => {
       ].join('\n');
       const text = restore(
         read(TASK_SCRIPT),
-        /\n {2}const load = await loadBashEvaluator\(\);\n[\s\S]*?\n\}\n/,
+        /\n {2}const verdict = await callGuard\('evaluateBashCommand', script\);\n[\s\S]*?\n\}\n/,
         () => `\n${preFix}\n`,
       );
       await expectCatchAllAt(TASK_SCRIPT, text, [
@@ -256,13 +261,13 @@ describe('restoring a swallowed guard-core load error fails lint', () => {
     'fails a guard-core load catch whose description no longer opens with its fail-closed action',
     async () => {
       const text = restore(
-        read(TASK_SCRIPT),
-        /(\n {4}\/\/ eslint-disable-next-line no-catch-all\/no-catch-all -- )refuses the script unrun: returns the load error to classifyScript, which refuses it/,
-        '$1returns the load error to classifyScript, which refuses the script unrun',
+        read(GUARD_CORE),
+        /(\n {4}\/\/ eslint-disable-next-line no-catch-all\/no-catch-all -- )denies: a core that fails to import is recorded as unavailable, and every call needing it is refused/,
+        '$1a core that fails to import is recorded as unavailable, and every call needing it is denied',
       );
-      const found = await errors(TASK_SCRIPT, text);
+      const found = await errors(GUARD_CORE, text);
       expect(found.map((m) => `${m.line} ${m.ruleId}`)).toEqual([
-        `${lineOf(text, '    // eslint-disable-next-line no-catch-all/no-catch-all -- returns the load error to classifyScript, which refuses the script unrun')} no-catch-all/disable-description`,
+        `${lineOf(text, '    // eslint-disable-next-line no-catch-all/no-catch-all -- a core that fails to import is recorded as unavailable, and every call needing it is denied')} no-catch-all/disable-description`,
       ]);
     },
     TYPED_LINT_TIMEOUT_MS,
@@ -272,7 +277,7 @@ describe('restoring a swallowed guard-core load error fails lint', () => {
     'finds a fail-closed action in every described disable this change ships, with no baseline to lean on',
     async () => {
       const bare = new ESLint({ cwd: REPO_ROOT });
-      for (const file of [TASK_SCRIPT, GUARD_CORE_PATHS, CHECK_BUILD_CLEAN]) {
+      for (const file of [GUARD_CORE, CHECK_BUILD_CLEAN]) {
         const [result] = await bare.lintText(read(file), { filePath: path.join(REPO_ROOT, file) });
         expect(
           result!.messages.filter((m) => m.ruleId === 'no-catch-all/disable-description'),
@@ -287,13 +292,13 @@ describe('restoring a swallowed guard-core load error fails lint', () => {
   it(
     'fails a guard-core load catch whose disable comment lost its description',
     async () => {
-      const original = read(TASK_SCRIPT);
+      const original = read(GUARD_CORE);
       const text = restore(
         original,
-        /(\n {4}\/\/ eslint-disable-next-line no-catch-all\/no-catch-all) -- refuses the script unrun: returns the load error[^\n]*/,
+        /(\n {4}\/\/ eslint-disable-next-line no-catch-all\/no-catch-all) -- denies: a core that fails to import[^\n]*/,
         '$1',
       );
-      const found = await errors(TASK_SCRIPT, text);
+      const found = await errors(GUARD_CORE, text);
       expect(found.map((m) => `${m.line} ${m.ruleId}`)).toEqual([
         `${text.split('\n').findIndex((l) => l.endsWith('no-catch-all/no-catch-all')) + 1} no-catch-all/disable-description`,
       ]);

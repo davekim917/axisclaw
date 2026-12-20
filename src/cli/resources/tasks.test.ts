@@ -2745,16 +2745,83 @@ describe('groups config update --provider refuses on stranded task pins', () => 
     expect(JSON.parse(fs.readFileSync(`${TEST_DIR}/groups/ag-codex/container.json`, 'utf8')).provider).toBe('codex');
   });
 
-  it('REFUSES on an effort-only stranding (claude xhigh → opencode, the next instance of this class)', async () => {
+  it('REFUSES on an effort-only stranding (claude xhigh → opencode2, the next instance of this class)', async () => {
     await makePinGroup('ag-claude', 'claude');
     await makePinnedTask('ag-claude', 'smoke', { effort: 'xhigh' });
 
-    const r = await configUpdate({ id: 'ag-claude', provider: 'opencode' });
+    const r = await configUpdate({ id: 'ag-claude', provider: 'opencode2' });
 
     expect(r.ok).toBe(false);
     if (r.ok) return;
     expect(r.error.message).toContain('unknown effort level: xhigh');
     expect(r.error.message).toContain('expected low|medium|high|max');
+  });
+
+  it('moves a group to opencode2 through the audit, the repin it names, and both config stores', async () => {
+    await makePinGroup('ag-oc2', 'claude');
+    const task = await makePinnedTask('ag-oc2', 'nightly', { effort: 'xhigh' });
+
+    const refused = await configUpdate({ id: 'ag-oc2', provider: 'opencode2' });
+    expect(refused.ok).toBe(false);
+    if (refused.ok) return;
+    expect(refused.error.message).toContain('unknown effort level: xhigh');
+    expect(refused.error.message).toContain('--target-provider opencode2');
+
+    const repinned = await repin({
+      group: 'ag-oc2',
+      target_provider: 'opencode2',
+      from_effort: 'xhigh',
+      to_effort: 'high',
+    });
+    expect(repinned.ok).toBe(true);
+    expect(storedTaskPin('ag-oc2', task.session_id, task.series_id)).toEqual({ turnEffort: 'high' });
+
+    expect((await configUpdate({ id: 'ag-oc2', provider: 'opencode2' })).ok).toBe(true);
+    const row = getRawDb().prepare('SELECT provider FROM container_configs WHERE agent_group_id = ?').get('ag-oc2') as {
+      provider: string | null;
+    };
+    expect(row.provider).toBe('opencode2');
+    expect(JSON.parse(fs.readFileSync(`${TEST_DIR}/groups/ag-oc2/container.json`, 'utf8')).provider).toBe('opencode2');
+  });
+
+  it('refuses a switch or repin onto OpenCode 1.x, naming opencode2, and writes neither config store', async () => {
+    await makePinGroup('ag-to-oc1', 'claude');
+    await makePinnedTask('ag-to-oc1', 'nightly', { effort: 'high' });
+
+    const switched = await configUpdate({ id: 'ag-to-oc1', provider: 'opencode' });
+    expect(switched.ok).toBe(false);
+    if (switched.ok) return;
+    expect(switched.error.message).toContain(
+      "Provider 'opencode' (OpenCode 1.x) can no longer be selected; use 'opencode2'",
+    );
+
+    const repinned = await repin({
+      group: 'ag-to-oc1',
+      target_provider: 'opencode',
+      from_effort: 'high',
+      to_effort: 'low',
+    });
+    expect(repinned.ok).toBe(false);
+    if (repinned.ok) return;
+    expect(repinned.error.message).toContain("use 'opencode2'");
+
+    const row = getRawDb()
+      .prepare('SELECT provider FROM container_configs WHERE agent_group_id = ?')
+      .get('ag-to-oc1') as {
+      provider: string | null;
+    };
+    expect(row.provider).toBe('claude');
+    expect(JSON.parse(fs.readFileSync(`${TEST_DIR}/groups/ag-to-oc1/container.json`, 'utf8')).provider).toBe('claude');
+  });
+
+  it('leaves a group already on OpenCode 1.x configurable on it', async () => {
+    await makePinGroup('ag-on-oc1', 'opencode');
+    await makePinnedTask('ag-on-oc1', 'nightly', { effort: 'high' });
+
+    expect((await configUpdate({ id: 'ag-on-oc1', provider: 'opencode', effort: 'medium' })).ok).toBe(true);
+    expect(
+      (await repin({ group: 'ag-on-oc1', target_provider: 'opencode', from_effort: 'high', to_effort: 'low' })).ok,
+    ).toBe(true);
   });
 
   it('allows the switch when every armed pin is valid under the new provider', async () => {

@@ -8,8 +8,10 @@ import {
   INBOUND_MONITOR_INTERVAL_MS,
   POST_DEPLOY_FAILING_ERROR_THRESHOLD,
   POST_DEPLOY_REPORT_PATH,
+  recordPostDeployProbes,
   startPostDeployInboundCheck,
 } from './channels/post-deploy-inbound.js';
+import { hostProbeDeps, POST_BOOT_PROBE_DELAY_MS, probeAllTestGroups, startPostBootProbes } from './fleet-probe.js';
 import { markDeployBootHealthy } from './deploy-crash-guard.js';
 import { brokenDependencyLinks, describeBrokenDependencyLink } from './dependency-links.js';
 import { bootFollowsSuccessfulDeploy } from './deploy-status.js';
@@ -848,6 +850,14 @@ export async function main(): Promise<void> {
     reportPath: POST_DEPLOY_REPORT_PATH,
   });
   log.info('Post-deploy inbound check started', { windowMs: POST_DEPLOY_INBOUND_WINDOW_MS, afterDeploy: deployBoot });
+  startPostBootProbes({
+    delayMs: POST_BOOT_PROBE_DELAY_MS,
+    probe: () => probeAllTestGroups({}, hostProbeDeps()),
+    record: recordPostDeployProbes,
+    notify: notifyOperators,
+    header: `${deployBoot ? 'Post-deploy' : 'Post-restart'}${buildInfo ? ` (build ${buildInfo.shortSha})` : ''}`,
+    onError: (err) => log.error('Post-boot fleet probe failed to run', { err }),
+  });
 
   // Everything that can mutate central-DB state on this process's behalf is up only now; an earlier `ncl` call
   // could read or write mid-setup state.

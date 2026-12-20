@@ -15,9 +15,10 @@ import os from 'os';
 import path from 'path';
 import { promisify } from 'util';
 
-import { readBaseImageId } from './agent-runner-image-check.js';
+import { readImageId } from './agent-runner-image-check.js';
 import { agentRunnerSourcePath } from './agent-runner-source.js';
 import { CONTAINER_IMAGE, DATA_DIR } from './config.js';
+import { CONTAINER_RUNTIME_BIN } from './container-runtime.js';
 import { withFileLock } from './file-lock.js';
 import {
   BOOTSTRAP_CONTAINER_PATH,
@@ -50,6 +51,10 @@ const FORMAT = '2';
 const KEY_PATTERN = /^[0-9a-f]{32}$/;
 const BUILD_DIR = '.build';
 const POINTER_FILE = 'current.json';
+/** A deploy's pointer for the image it built, published over POINTER_FILE when that image becomes the spawn image. */
+const CANDIDATE_POINTER_FILE = 'candidate.json';
+/** The pointer a promotion replaced, so a deploy that fails before its restart can put it back. */
+const PREVIOUS_POINTER_FILE = 'previous.json';
 const FAILURE_FILE = 'last-failure.json';
 const EMPTY_DIR = '.empty';
 const PLUGINS_ROOT_DIR = '.plugins';
@@ -85,7 +90,11 @@ interface SnapshotDeps {
   /** Resolved per call: the host's home is read at use, not at import. */
   checkout: () => string;
   imageRef: string;
+  /** The ID of `imageRef`, the image the published snapshot must have passed on. */
   baseImageId: () => Promise<string | null>;
+  inspectImageId: (imageRef: string) => Promise<string | null>;
+  tagImage: (source: string, target: string) => Promise<void>;
+  pointerFile: string;
   /** The agent-runner source spawns mount, whose plugin discovery and Claude launcher the validation runs. */
   runnerSource: () => string;
   validate: (mounts: ValidationMounts, imageId: string) => Promise<ValidationResult>;
@@ -98,20 +107,32 @@ function defaultDeps(): SnapshotDeps {
     // The test setup points NANOCLAW_BOOTSTRAP_CHECKOUT at nothing, so no suite reads or publishes the host's checkout.
     checkout: () => process.env.NANOCLAW_BOOTSTRAP_CHECKOUT || path.join(os.homedir(), 'plugins', 'bootstrap'),
     imageRef: CONTAINER_IMAGE,
-    baseImageId: async () => {
-      const found = await readBaseImageId();
-      return found.kind === 'found' ? found.value : null;
+    baseImageId: () => inspectImageId(CONTAINER_IMAGE),
+    inspectImageId,
+    tagImage: async (source, target) => {
+      await execFileAsync(CONTAINER_RUNTIME_BIN, ['tag', source, target], { timeout: 60_000 });
     },
+    pointerFile: POINTER_FILE,
     runnerSource: agentRunnerSourcePath,
     validate: validateBootstrapSnapshot,
     now: Date.now,
   };
 }
 
+async function inspectImageId(imageRef: string): Promise<string | null> {
+  const found = await readImageId(imageRef);
+  return found.kind === 'found' ? found.value : null;
+}
+
 let deps: SnapshotDeps = defaultDeps();
 
 export function _setBootstrapSnapshotDepsForTesting(overrides: Partial<SnapshotDeps>): void {
   deps = { ...defaultDeps(), ...overrides };
+}
+
+/** Where this host's bootstrap checkout lives. */
+export function bootstrapCheckoutPath(): string {
+  return deps.checkout();
 }
 
 /** The checkout as the plugin mount saw it: a directory, through a symlink if it is one. */
@@ -144,7 +165,11 @@ function readJson<T>(file: string): T | null {
 }
 
 function readPointer(): Pointer | null {
-  const pointer = readJson<Partial<Pointer>>(path.join(deps.root, POINTER_FILE));
+  return readPointerFile(deps.pointerFile);
+}
+
+function readPointerFile(name: string): Pointer | null {
+  const pointer = readJson<Partial<Pointer>>(path.join(deps.root, name));
   if (!pointer || typeof pointer.key !== 'string' || !KEY_PATTERN.test(pointer.key)) return null;
   if (typeof pointer.digest !== 'string' || !/^[0-9a-f]{64}$/.test(pointer.digest)) return null;
   const hooks = pointer.workflowHooks;
@@ -161,7 +186,7 @@ function readPointer(): Pointer | null {
 
 /** Whether a pointer file is there at all, readable or not; one that cannot even be inspected throws. */
 function pointerFilePresent(): boolean {
-  return fs.lstatSync(path.join(deps.root, POINTER_FILE), { throwIfNoEntry: false }) !== undefined;
+  return fs.lstatSync(path.join(deps.root, deps.pointerFile), { throwIfNoEntry: false }) !== undefined;
 }
 
 /** The workflow plugin's hooks file as its plugin.json names it, read once at publish. */
@@ -411,7 +436,11 @@ function stagedContents(staged: string): Promise<{ digest: string } | { refused:
   );
 }
 
-async function refreshOnce(): Promise<RefreshOutcome> {
+type RefreshAttempt =
+  | RefreshOutcome
+  | { state: 'image-moved'; key: string; commit: string; from: string; to: string | null };
+
+async function refreshOnce(): Promise<RefreshAttempt> {
   if (!checkoutPresent()) return { state: 'no-checkout' };
   const commit = (await git('rev-parse', '--verify', 'HEAD^{commit}')).trim();
   const imageId = await deps.baseImageId();
@@ -458,11 +487,14 @@ async function refreshOnce(): Promise<RefreshOutcome> {
       return { state: 'failed', key, reason: failed.reason };
     }
     const result = await deps.validate(validationMounts(staged), imageId);
+    // A build that retags the image deletes the one it replaces, so the result answers for an image no spawn can get.
+    const after = await deps.baseImageId();
+    if (after !== imageId) return { state: 'image-moved', key, commit, from: imageId, to: after };
     if (!result.ok) return fail({ key, commit, imageId, reason: result.reason, unavailable: result.unavailable });
     const workflowHooks = workflowHooksFile(staged);
     await publishSnapshotDir(target, staged);
     const nowIso = new Date(deps.now()).toISOString();
-    await writePointerFile(path.join(deps.root, POINTER_FILE), {
+    await writePointerFile(path.join(deps.root, deps.pointerFile), {
       key,
       commit,
       imageId,
@@ -475,6 +507,31 @@ async function refreshOnce(): Promise<RefreshOutcome> {
     return { state: 'published', key };
   } finally {
     await fsp.rm(buildRoot, { recursive: true, force: true });
+  }
+}
+
+const IMAGE_MOVE_ATTEMPTS = 3;
+
+async function refreshForCurrentImage(): Promise<RefreshOutcome> {
+  for (let attempt = 1; ; attempt++) {
+    const outcome = await refreshOnce();
+    if (outcome.state !== 'image-moved') return outcome;
+    log.warn('Agent image changed during the bootstrap guard snapshot validation; validating on the new one', {
+      from: outcome.from,
+      to: outcome.to,
+      attempt,
+    });
+    if (attempt >= IMAGE_MOVE_ATTEMPTS) {
+      return fail({
+        key: outcome.key,
+        commit: outcome.commit,
+        imageId: outcome.to ?? '',
+        reason:
+          `agent image ${deps.imageRef} changed during each of ${IMAGE_MOVE_ATTEMPTS} validations (last ${outcome.from} to ` +
+          `${outcome.to ?? 'no image'}): something keeps rebuilding it; validate again once that build is done`,
+        unavailable: true,
+      });
+    }
   }
 }
 
@@ -529,7 +586,7 @@ async function keepCurrentOnNewImage(): Promise<void> {
     });
     return;
   }
-  await writePointerFile(path.join(deps.root, POINTER_FILE), {
+  await writePointerFile(path.join(deps.root, deps.pointerFile), {
     ...pointer,
     imageId,
     since: new Date(deps.now()).toISOString(),
@@ -558,7 +615,7 @@ async function refreshLocked(reason: string): Promise<RefreshOutcome> {
       async () => {
         let published: RefreshOutcome;
         try {
-          published = await refreshOnce();
+          published = await refreshForCurrentImage();
           // eslint-disable-next-line no-catch-all/no-catch-all -- refuses: the pointer does not move, the error is logged, and the caller reports the failure
         } catch (err) {
           published = refused(reason, err);
@@ -586,7 +643,7 @@ export async function bootstrapSnapshotMounts(): Promise<VolumeMount[]> {
     void refreshBootstrapSnapshot('spawn-miss');
     throw new Error(
       pointerFilePresent()
-        ? `The bootstrap guard snapshot pointer ${path.join(deps.root, POINTER_FILE)} cannot be read: spawns are ` +
+        ? `The bootstrap guard snapshot pointer ${path.join(deps.root, deps.pointerFile)} cannot be read: spawns are ` +
             'refused until a refresh publishes a snapshot over it.'
         : 'No validated bootstrap guard snapshot is published yet: one is being built and validated in the agent image, ' +
             'and this spawn will retry. If it persists, the host log says why the snapshot failed validation.',
@@ -632,13 +689,111 @@ export async function bootstrapSnapshotMounts(): Promise<VolumeMount[]> {
 
 /**
  * The deploy gate's answer: publishes if needed, then passes only when the snapshot every container spawned after the
- * restart mounts was validated on the current agent image and the latest build did not fail.
+ * restart mounts was validated on the agent image it will spawn and the latest build did not fail. With a candidate
+ * image (one the deploy built under another tag), the pointer it publishes is staged beside the live one, which the
+ * running host keeps mounting until promoteBootstrapSnapshotCandidate.
  */
-export async function bootstrapSnapshotGate(): Promise<{ ok: boolean; message: string }> {
+export async function bootstrapSnapshotGate(candidateImage?: string): Promise<{ ok: boolean; message: string }> {
+  if (!candidateImage) return gateOnCurrentDeps();
+  const live = deps;
+  deps = {
+    ...live,
+    imageRef: candidateImage,
+    baseImageId: () => live.inspectImageId(candidateImage),
+    pointerFile: CANDIDATE_POINTER_FILE,
+  };
+  try {
+    await fsp.mkdir(deps.root, { recursive: true });
+    await withFileLock(path.join(deps.root, 'refresh.lock'), () => seedCandidatePointer(), LOCK_OPTIONS);
+    return await gateOnCurrentDeps();
+  } finally {
+    deps = live;
+  }
+}
+
+/**
+ * The candidate starts as the live pointer, so a refresh treats it exactly as it would the live one on that image. One
+ * already staged for this image ID stays, so a second gate on it validates only what moved since the first. A previous
+ * pointer left by an earlier deploy goes, so a restore can only put back the one this deploy's promotion kept.
+ */
+async function seedCandidatePointer(): Promise<void> {
+  await fsp.rm(path.join(deps.root, PREVIOUS_POINTER_FILE), { force: true });
+  const imageId = await deps.baseImageId();
+  if (imageId && readPointerFile(CANDIDATE_POINTER_FILE)?.imageId === imageId) return;
+  const candidate = path.join(deps.root, CANDIDATE_POINTER_FILE);
+  await fsp.rm(candidate, { force: true });
+  const live = readPointerFile(POINTER_FILE);
+  if (live) await writePointerFile(candidate, live);
+}
+
+/**
+ * Makes the deploy's candidate image the spawn image and its staged pointer the live one, under the lock a refresh
+ * holds, so no refresh runs between the retag and the pointer. The checks that take time come before the retag. The
+ * pointer it replaces is kept for restoreBootstrapSnapshotPrevious.
+ */
+export async function promoteBootstrapSnapshotCandidate(
+  candidateImage: string,
+): Promise<{ ok: boolean; message: string }> {
+  return withFileLock(
+    path.join(deps.root, 'refresh.lock'),
+    async () => {
+      const candidate = readPointerFile(CANDIDATE_POINTER_FILE);
+      if (!candidate) return { ok: false, message: 'no candidate snapshot pointer is staged' };
+      const candidateId = await deps.inspectImageId(candidateImage);
+      if (candidate.imageId !== candidateId) {
+        return {
+          ok: false,
+          message: `the candidate snapshot passed on ${candidate.imageId}, but ${candidateImage} is ${candidateId ?? 'not inspectable'}`,
+        };
+      }
+      const problem = await treeProblem(path.join(deps.root, candidate.key), candidate.digest);
+      if (problem) return { ok: false, message: `the candidate snapshot ${problem}` };
+      await deps.tagImage(candidateImage, deps.imageRef);
+      const imageId = await deps.baseImageId();
+      if (imageId !== candidateId) {
+        return {
+          ok: false,
+          message: `${deps.imageRef} is ${imageId ?? 'not inspectable'} after the retag, not ${candidateId}`,
+        };
+      }
+      const live = readPointerFile(POINTER_FILE);
+      if (live) await writePointerFile(path.join(deps.root, PREVIOUS_POINTER_FILE), live);
+      await fsp.rename(path.join(deps.root, CANDIDATE_POINTER_FILE), path.join(deps.root, POINTER_FILE));
+      log.info('Bootstrap guard snapshot candidate promoted', {
+        key: candidate.key,
+        imageId,
+        previous: live?.key ?? null,
+      });
+      return {
+        ok: true,
+        message: `${deps.imageRef} is ${imageId}, and snapshot ${candidate.key.slice(0, 12)} is live on it`,
+      };
+    },
+    LOCK_OPTIONS,
+  );
+}
+
+/** Puts back the pointer the last promotion replaced, for a deploy rolled back before its restart. */
+export async function restoreBootstrapSnapshotPrevious(): Promise<{ ok: boolean; message: string }> {
+  return withFileLock(
+    path.join(deps.root, 'refresh.lock'),
+    async () => {
+      await fsp.rm(path.join(deps.root, CANDIDATE_POINTER_FILE), { force: true });
+      const previous = readPointerFile(PREVIOUS_POINTER_FILE);
+      if (!previous) return { ok: false, message: 'no previous snapshot pointer to restore' };
+      await fsp.rename(path.join(deps.root, PREVIOUS_POINTER_FILE), path.join(deps.root, POINTER_FILE));
+      log.warn('Bootstrap guard snapshot pointer restored after a rolled-back deploy', { key: previous.key });
+      return { ok: true, message: `snapshot ${previous.key.slice(0, 12)} is live again on ${previous.imageId}` };
+    },
+    LOCK_OPTIONS,
+  );
+}
+
+async function gateOnCurrentDeps(): Promise<{ ok: boolean; message: string }> {
   const outcome = await refreshBootstrapSnapshot('deploy');
   const pointer = readPointer();
   if (!pointer && pointerFilePresent()) {
-    return { ok: false, message: `the snapshot pointer ${path.join(deps.root, POINTER_FILE)} cannot be read` };
+    return { ok: false, message: `the snapshot pointer ${path.join(deps.root, deps.pointerFile)} cannot be read` };
   }
   if (outcome.state === 'no-checkout' && !pointer) {
     return { ok: false, message: `check could not run: no bootstrap checkout at ${deps.checkout()}` };

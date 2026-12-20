@@ -74,7 +74,7 @@ function conformantFixture(provider: MemoryConformantProvider): Map<string, stri
         'OPENCODE_VERSION="$(pnpm exec tsx -e \'import fs from "node:fs"; import { effectiveDockerArgBeforeFinalRun } from "./setup/lib/dockerfile-version.ts";',
         '"opencode-ai@${OPENCODE_VERSION}"',
         'cd container/agent-runner && bun add @opencode-ai/sdk@"${OPENCODE_VERSION}" && cd -',
-        'ncl groups config update --id <group-id> --provider opencode',
+        'ncl groups config update --id <group-id> --provider opencode2',
         'The installer fails closed before the first write for a possible local customization.',
         'No `auth.json` is ever staged into a container: the gateway injects the vault key.',
         'An `anthropic/*` model needs an Anthropic API key in the vault, registered with `--type anthropic`.',
@@ -116,6 +116,19 @@ describe('provider registry memory conformance', () => {
       );
     });
   }
+
+  it('rejects an OpenCode payload whose skill still selects OpenCode 1.x for a group', () => {
+    const fixture = conformantFixture('opencode');
+    const skillFile = '.claude/skills/add-opencode/SKILL.md';
+    fixture.set(skillFile, fixture.get(skillFile)!.replace('--provider opencode2', '--provider opencode'));
+    const issues = validateProviderMemoryPayload('opencode', (file) => fixture.get(file), { requirePayloadRoster: true });
+    expect(issues).toEqual(
+      expect.arrayContaining([
+        expect.stringContaining('container-config provider selection'),
+        expect.stringContaining('retired OpenCode 1.x group selection'),
+      ]),
+    );
+  });
 
   it('rejects an incomplete Codex branch payload with every missing path named', () => {
     const issues = validateProviderMemoryPayload('codex', () => undefined, { requirePayloadRoster: true });
@@ -541,7 +554,8 @@ describe('provider registry memory conformance', () => {
     expect(skill).not.toContain('PROVIDERS_REMOTE');
     expect(skill).not.toMatch(/skip to \*\*Configuration\*\*/);
     expect(skill).not.toContain('data/v2-sessions/*/agent-runner-src');
-    expect(skill).toContain('ncl groups config update --id <group-id> --provider opencode');
+    expect(skill).toContain('ncl groups config update --id <group-id> --provider opencode2');
+    expect(skill).not.toMatch(/ncl groups config update [^\n]*--provider opencode(?![\w-])/);
     expect(skill).toContain('ncl groups restart --id <group-id>');
     expect(skill).toMatch(/fails\s+closed before the first write/i);
     expect(skill).toMatch(/possible local\s+customization/i);

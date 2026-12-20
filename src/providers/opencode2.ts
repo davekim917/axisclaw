@@ -1,6 +1,9 @@
 import { createHash } from 'node:crypto';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { gunzipSync } from 'node:zlib';
 import { z } from 'zod';
 
 import { agentRunnerSourcePath } from '../agent-runner-source.js';
@@ -17,11 +20,13 @@ import {
 import { canonicalModelId, findDenial, type DeniedModel } from '../db/denied-models.js';
 import { isOpenCodeModelSlug, modelVocabularyProvider, vocabFor } from '../flag-parser.js';
 import { RETIRED_MCP_SERVER_NAMES } from '../fleet-mcp-servers.js';
+import { RUNNER_SOURCE_MCP_SERVERS } from '../runner-mcp-servers.js';
 import { assertRealDirectory, replaceUntrustedFile } from '../fs-safety.js';
 import { log } from '../log.js';
 import { builtInNanoclawMcpEnv } from '../nanoclaw-mcp-env.js';
 import { openCodeModelTable, resolveOpenCodeModelAlias, type OpenCodeModelTable } from '../opencode-model-aliases.js';
-import { isExcludedPluginPath, splitExcludedPlugins } from '../plugin-exclusions.js';
+import { isExcludedPluginPath, splitExcludedPlugins, type ExcludedPlugins } from '../plugin-exclusions.js';
+import { discoverPortableSkills, isModelInvocationDisabled } from '../plugin-skill-discovery.js';
 import { resolvePluginServer } from '../plugin-mcp.js';
 import { PackageApprovalError, packageSnapshots } from '../templates/plugin-package-snapshot.js';
 import { DEFAULT_OPENCODE_MODEL } from './default-models.js';
@@ -33,7 +38,36 @@ import {
   resolveScopedOpenCodeEnv,
 } from './opencode.js';
 import { ensureOpenCodeDirectory, openCodeDirectories } from './opencode-staging.js';
-import { registerProviderContainerConfig, type VolumeMount } from './provider-container-registry.js';
+import {
+  registerProviderContainerConfig,
+  type ProviderContainerContext,
+  type ProviderContainerContribution,
+  type VolumeMount,
+} from './provider-container-registry.js';
+
+const RUNNER_BUN = '/usr/local/bin/bun';
+const RUNNER_APP = '/app';
+const RUNNER_SOURCE = '/app/src';
+/** The runner-source server a definition launches, when its launch fields equal one exactly and it sets nothing else. */
+function runnerSourceEntry(
+  parsed: { command: string; args?: string[]; env?: Record<string, string>; cwd?: string },
+  server: { pluginRoot?: string; plugin?: string },
+) {
+  if (
+    parsed.cwd !== undefined ||
+    server.pluginRoot !== undefined ||
+    server.plugin !== undefined ||
+    Object.keys(parsed.env ?? {}).length
+  )
+    return undefined;
+  const args = parsed.args ?? [];
+  return Object.values(RUNNER_SOURCE_MCP_SERVERS).find(
+    (known) =>
+      known.command === parsed.command &&
+      known.args.length === args.length &&
+      known.args.every((arg, index) => arg === args[index]),
+  );
+}
 
 function packagedEntry(command: string, pluginRoot: string | undefined) {
   const absolute = command.startsWith('./') && pluginRoot ? path.posix.join(pluginRoot, command) : command;
@@ -71,6 +105,21 @@ function nativeServer(
   if (timeout !== undefined && (!Number.isSafeInteger(timeout) || timeout <= 0)) throw new Error('Invalid MCP timeout');
   if ((parsed.cwd && !pluginRoot) || (pluginRoot !== undefined && !path.posix.isAbsolute(pluginRoot)))
     throw new Error('Expected an absolute MCP plugin root');
+  const timeouts = timeout === undefined ? undefined : { startup: timeout, catalog: timeout, execution: timeout };
+  const runner = runnerSourceEntry(parsed, server);
+  if (runner) {
+    const [entry, ...rest] = runner.args;
+    if (!fs.statSync(path.join(agentRunnerSourcePath(), path.posix.relative(RUNNER_SOURCE, entry))).isFile())
+      throw new Error('Expected a runner source file');
+    return {
+      type: 'local',
+      command: [RUNNER_BUN, entry, ...rest],
+      cwd: RUNNER_APP,
+      environment: undefined,
+      codemode: false,
+      timeout: timeouts,
+    };
+  }
   const packaged = packagedEntry(parsed.command, pluginRoot);
   if (!packaged) return null;
   const [name, ...entry] = packaged;
@@ -104,12 +153,12 @@ function nativeServer(
     cwd: local.cwd ?? codeRoot,
     environment: local.env,
     codemode: false,
-    timeout: timeout === undefined ? undefined : { startup: timeout, catalog: timeout, execution: timeout },
+    timeout: timeouts,
   };
 }
 
 function allowOnly(
-  action: 'mcp.use' | 'plugin.use' | 'provider.use' | 'tool.use' | 'websearch.use',
+  action: 'integration.use' | 'mcp.use' | 'plugin.use' | 'provider.use' | 'tool.use' | 'websearch.use',
   resources: string[],
 ) {
   return [
@@ -137,7 +186,11 @@ export function openCode2McpAction(server: string, tool: string) {
  * the protected actions. OpenCode applies a managed deny before session rules and saved approvals can allow anything,
  * so state the container can write cannot weaken these.
  */
-export function openCode2ToolPolicies(taskList: boolean, mcpActions: readonly string[]) {
+export function openCode2ToolPolicies(
+  taskList: boolean,
+  mcpActions: readonly string[],
+  invokeOnlySkills: readonly string[] = [],
+) {
   const table = openCode2PermissionTable();
   const allowed = [...table.allow, ...(taskList ? [] : table.taskList), ...mcpActions];
   const denied = [...table.deny, ...(taskList ? table.taskList : [])];
@@ -147,6 +200,7 @@ export function openCode2ToolPolicies(taskList: boolean, mcpActions: readonly st
       allowed.map((action) => action + ':*'),
     ),
     ...denied.map((action) => ({ action: 'tool.use', resource: action + ':*', effect: 'deny' })),
+    ...invokeOnlySkills.map((id) => ({ action: 'tool.use', resource: 'skill:' + id, effect: 'deny' })),
     { action: 'experimental.permission.save', resource: '*', effect: 'deny' },
     ...allowOnly('websearch.use', [table.websearch]),
   ];
@@ -169,6 +223,50 @@ function registryEndpoint(
   if (!new RegExp(region.pattern).test(value))
     throw new Error(`${region.env} "${value}" is not an AWS region name (e.g. us-east-1)`);
   return declared.baseURL.replace('{region}', value);
+}
+
+const CATALOG_FILE = path.resolve(
+  path.dirname(fileURLToPath(import.meta.url)),
+  '..',
+  '..',
+  'container',
+  'opencode2-models.json.gz',
+);
+type CatalogApi = { sdk?: { aisdk?: string; opencodeai?: string } };
+type CatalogModel = { type?: string; recommended_api?: string; api?: Record<string, CatalogApi> };
+let catalogRoutes: { native: Set<string>; routed: Map<string, string[]> } | undefined;
+
+function readCatalogRoutes() {
+  const catalog = JSON.parse(gunzipSync(fs.readFileSync(CATALOG_FILE)).toString('utf8')) as Record<
+    string,
+    { models: Record<string, CatalogModel> }
+  >;
+  const native = new Set<string>();
+  const routed = new Map<string, string[]>();
+  for (const [provider, { models }] of Object.entries(catalog)) {
+    const packages = new Set<string>();
+    for (const model of Object.values(models)) {
+      const apis = Object.entries(model.api ?? {}).filter(([, { sdk }]) => sdk?.opencodeai || sdk?.aisdk);
+      for (const [, { sdk }] of apis) if (sdk!.aisdk && sdk!.opencodeai) native.add(sdk!.aisdk);
+      if (model.type !== 'chat') continue;
+      const [, route] = apis.find(([name]) => name === model.recommended_api) ?? apis[0] ?? [];
+      if (route) packages.add(route.sdk!.opencodeai ?? route.sdk!.aisdk!);
+    }
+    routed.set(provider, [...packages]);
+  }
+  return { native, routed };
+}
+
+/**
+ * The package OpenCode 2.5.1 would install from npm to load a provider's chat models, judged from the catalog the image
+ * pins. A model routes through its recommended API, else its first with a package. An `@opencode/ai` entrypoint ships
+ * in the binary, and so does an AI SDK package the catalog maps to one; any other is installed into the writable cache.
+ */
+export function openCode2InstallPackage(provider: string, declared?: string): string | undefined {
+  catalogRoutes ??= readCatalogRoutes();
+  const { native, routed } = catalogRoutes;
+  const packages = declared === undefined ? (routed.get(provider) ?? []) : [declared];
+  return packages.find((name) => !name.startsWith('@opencode/ai/') && !native.has(name));
 }
 
 function splitSlug(slug: string): [string, string] {
@@ -231,6 +329,15 @@ export function openCode2Routing(
       models,
     };
   }
+  for (const provider of Object.keys(providers)) {
+    const install = openCode2InstallPackage(provider, table.providers[provider]?.package);
+    if (!install) continue;
+    log.error('OpenCode 2 withholds a provider whose package it would install from npm', {
+      provider,
+      package: install,
+    });
+    delete providers[provider];
+  }
   const limit = {
     context: positiveInteger('OPENCODE_MODEL_CONTEXT_LIMIT', scoped('OPENCODE_MODEL_CONTEXT_LIMIT')),
     output: positiveInteger('OPENCODE_MODEL_OUTPUT_LIMIT', scoped('OPENCODE_MODEL_OUTPUT_LIMIT')),
@@ -267,7 +374,15 @@ export function openCode2Routing(
   return {
     model,
     providers,
-    policies: allowOnly('provider.use', Object.keys(providers)),
+    policies: [
+      ...allowOnly('provider.use', Object.keys(providers)),
+      // A sign-in stored in OpenCode's state makes it load a config document from the server the sign-in names, the
+      // Console's for `opencode` or a well-known source's origin, so `opencode` stays withheld and Zen with it.
+      ...allowOnly('integration.use', [
+        ...Object.keys(providers).filter((id) => id !== 'opencode'),
+        openCode2PermissionTable().websearch,
+      ]),
+    ],
   };
 }
 
@@ -301,19 +416,29 @@ export function openCode2Layout() {
   ) as Record<string, string>;
 }
 
-function prepareOpenCode2(sessionDir: string) {
+function stageManagedConfig(sessionDir: string, prepareState: (state: string) => void = () => {}) {
   const layout = openCode2Layout();
   const { state, replaceConfig } = openCodeDirectories(sessionDir, 'opencode2');
-  for (const name of ['data', 'state', 'cache', 'tmp']) {
-    const dir = ensureOpenCodeDirectory(path.join(state, name));
-    ensureOpenCodeDirectory(path.join(dir, 'opencode'));
-  }
+  prepareState(state);
   const config = replaceConfig();
   fs.mkdirSync(path.join(config, 'xdg', 'opencode'), { recursive: true });
-  const mounts: VolumeMount[] = [
-    { hostPath: state, containerPath: layout.state, readonly: false },
-    { hostPath: config, containerPath: layout.managed, readonly: true, hostProtectedReadonly: true },
-  ];
+  const mount: VolumeMount = {
+    hostPath: config,
+    containerPath: layout.managed,
+    readonly: true,
+    hostProtectedReadonly: true,
+  };
+  return { layout, state, config, mount };
+}
+
+function prepareOpenCode2(sessionDir: string) {
+  const { layout, state, config, mount } = stageManagedConfig(sessionDir, (root) => {
+    for (const name of ['data', 'state', 'cache', 'tmp']) {
+      const dir = ensureOpenCodeDirectory(path.join(root, name));
+      ensureOpenCodeDirectory(path.join(dir, 'opencode'));
+    }
+  });
+  const mounts: VolumeMount[] = [{ hostPath: state, containerPath: layout.state, readonly: false }, mount];
   return { layout, config, mounts };
 }
 
@@ -378,53 +503,32 @@ export function admitOpenCode2Servers(
   return { tools, servers, skipped };
 }
 
-const exactTools = z
-  .array(z.string().regex(/^[a-zA-Z0-9_.-]+$/))
-  .refine((names) => new Set(names).size === names.length);
-
-function renderOpenCode2(
-  { layout, config }: ReturnType<typeof prepareOpenCode2>,
-  definitions: Record<string, McpServerConfig>,
-  packageSource: string,
-  commentRule: boolean,
-  policyGrants: z.infer<typeof openCode2GroupPolicy>,
-  env: Readonly<Record<string, string>>,
-  routing: ReturnType<typeof openCode2Routing>,
-) {
-  const snapshot = packageSnapshots(packageSource, config);
-  const plugins = [
+function managedPlugins(layout: Record<string, string>, commentRule: boolean) {
+  return [
     path.posix.join(layout.providers, layout.runner),
     ...(commentRule ? [path.posix.join(layout.bootstrap, layout.comment)] : []),
     path.posix.join(layout.bootstrap, layout.guard),
   ];
-  const tools: Record<string, readonly string[]> = {};
-  const servers: Record<string, NonNullable<ReturnType<typeof nativeServer>>> = {};
-  const environment = builtInNanoclawMcpEnv(env);
-  delete environment.NANOCLAW_MCP_SERVERS;
-  delete environment.NANOCLAW_OPENCODE2_MCP_GRANTS;
-  if (/\{(?:file|env):/.test(JSON.stringify(environment))) throw new Error('Unsafe built-in MCP environment');
-  servers.nanoclaw = {
-    type: 'local',
-    command: ['/usr/local/bin/bun', '/app/src/mcp-tools/index.ts'],
-    cwd: '/app',
-    environment,
-    codemode: false,
-    timeout: { startup: 610000, catalog: 610000, execution: 610000 },
-  };
-  tools.nanoclaw = policyGrants.nanoclaw;
-  const admitted = admitOpenCode2Servers(definitions, policyGrants.servers, snapshot, layout.managed);
-  for (const skip of admitted.skipped) log.warn('Skipping OpenCode 2 MCP server', skip);
-  Object.assign(tools, admitted.tools);
-  Object.assign(servers, admitted.servers);
+}
+
+function writeManagedPolicy(
+  config: string,
+  plugins: readonly string[],
+  servers: Record<string, object>,
+  tools: Record<string, readonly string[]>,
+  routing: ReturnType<typeof openCode2Routing>,
+  invokeOnlySkills: readonly string[] = [],
+) {
   const policy =
     JSON.stringify({
       policies: [
         ...allowOnly('mcp.use', Object.keys(servers)),
-        ...allowOnly('plugin.use', plugins),
+        ...allowOnly('plugin.use', [...plugins]),
         ...routing.policies,
         ...openCode2ToolPolicies(
           TASK_LIST_ENABLED,
           Object.entries(tools).flatMap(([server, names]) => names.map((tool) => openCode2McpAction(server, tool))),
+          invokeOnlySkills,
         ),
       ],
       plugins,
@@ -443,6 +547,133 @@ function renderOpenCode2(
     NANOCLAW_OPENCODE2_MCP_TOOLS: grants,
     NANOCLAW_OPENCODE2_POLICY_SHA256: createHash('sha256').update(policy).update(grants).digest('hex'),
   };
+}
+
+/**
+ * Adds the headless policy to another provider's contribution. A wiki actor's restricted runtime admits nothing its
+ * provider did not contribute, so it gets none. A group never needs the policy unless an agent calls
+ * `opencode2-headless`, so a failure to stage it never stops the spawn: the container gets no policy, and the launcher
+ * refuses for want of one.
+ */
+export function withOpenCode2Headless(
+  provider: string,
+  contribution: ProviderContainerContribution,
+  ctx: Parameters<typeof stageOpenCode2Headless>[1],
+  spawn: { excludePlugins: readonly string[]; wikiActor: boolean },
+): ProviderContainerContribution {
+  if (spawn.wikiActor) return contribution;
+  let headless: ReturnType<typeof stageOpenCode2Headless>;
+  try {
+    headless = stageOpenCode2Headless(provider, ctx, spawn.excludePlugins);
+    // eslint-disable-next-line no-catch-all/no-catch-all -- refuse: the container gets no policy and the launcher refuses for want of one
+  } catch (err) {
+    log.error('OpenCode 2 headless policy omitted from container (staging failed)', { provider, err });
+    return contribution;
+  }
+  if (!headless.mounts.length) return contribution;
+  return {
+    ...contribution,
+    mounts: [...(contribution.mounts ?? []), ...headless.mounts],
+    env: { ...contribution.env, ...headless.env },
+  };
+}
+
+/**
+ * The policy `opencode2-headless` runs under in another provider's container: the runner's, for the fleet default
+ * model, with no MCP server. A 1.x OpenCode server reads the same file as managed config and would take its model, so
+ * an `opencode` container gets none, and neither does a group without the workflow guard.
+ */
+export function stageOpenCode2Headless(
+  provider: string,
+  ctx: Pick<ProviderContainerContext, 'sessionDir' | 'hostEnv' | 'agentGroupFolder' | 'deniedModels'>,
+  excludePlugins: readonly string[],
+): { mounts: VolumeMount[]; env: Record<string, string> } {
+  const excluded = splitExcludedPlugins(excludePlugins);
+  if (provider === 'opencode' || provider === 'opencode2' || withholdsWorkflowGuard(excluded))
+    return { mounts: [], env: {} };
+  const scoped = (name: string) => resolveScopedOpenCodeEnv(ctx.hostEnv, name, ctx.agentGroupFolder);
+  const routing = openCode2Routing(DEFAULT_OPENCODE_MODEL, scoped, ctx.deniedModels);
+  const { layout, config, mount } = stageManagedConfig(ctx.sessionDir);
+  const plugins = managedPlugins(layout, !isExcludedPluginPath('bootstrap/plugins/comment-rule', excluded));
+  return { mounts: [mount], env: writeManagedPolicy(config, plugins, {}, {}, routing) };
+}
+
+const exactTools = z
+  .array(z.string().regex(/^[a-zA-Z0-9_.-]+$/))
+  .refine((names) => new Set(names).size === names.length);
+
+function renderOpenCode2(
+  { layout, config }: ReturnType<typeof prepareOpenCode2>,
+  definitions: Record<string, McpServerConfig>,
+  packageSource: string,
+  commentRule: boolean,
+  policyGrants: z.infer<typeof openCode2GroupPolicy>,
+  env: Readonly<Record<string, string>>,
+  routing: ReturnType<typeof openCode2Routing>,
+  invokeOnlySkills: readonly string[],
+) {
+  const snapshot = packageSnapshots(packageSource, config);
+  const plugins = managedPlugins(layout, commentRule);
+  const tools: Record<string, readonly string[]> = {};
+  const servers: Record<string, NonNullable<ReturnType<typeof nativeServer>>> = {};
+  const environment = builtInNanoclawMcpEnv(env);
+  delete environment.NANOCLAW_MCP_SERVERS;
+  delete environment.NANOCLAW_OPENCODE2_MCP_GRANTS;
+  if (/\{(?:file|env):/.test(JSON.stringify(environment))) throw new Error('Unsafe built-in MCP environment');
+  servers.nanoclaw = {
+    type: 'local',
+    command: [RUNNER_BUN, path.posix.join(RUNNER_SOURCE, 'mcp-tools', 'index.ts')],
+    cwd: RUNNER_APP,
+    environment,
+    codemode: false,
+    timeout: { startup: 610000, catalog: 610000, execution: 610000 },
+  };
+  tools.nanoclaw = policyGrants.nanoclaw;
+  const admitted = admitOpenCode2Servers(definitions, policyGrants.servers, snapshot, layout.managed);
+  for (const skip of admitted.skipped) log.warn('Skipping OpenCode 2 MCP server', skip);
+  Object.assign(tools, admitted.tools);
+  Object.assign(servers, admitted.servers);
+  return writeManagedPolicy(config, plugins, servers, tools, routing, invokeOnlySkills);
+}
+
+const PLUGIN_SKILLS_ROOT = '/workspace/plugins';
+const BUNDLED_SKILLS_ROOT = '/home/node/.claude/skills';
+
+/**
+ * The invoke-only skills the container's `~/.agents/skills` mirror holds, by the ID OpenCode 2 gives each (its mirror
+ * directory name): the plugins mounted under `/workspace/plugins`, walked as the runner walks them for `opencode2`,
+ * then the bundled skills. OpenCode 2 hides such a skill from its list but its skill tool still loads one the model
+ * names, so the managed policy denies that tool each of them.
+ */
+function openCode2InvokeOnlySkills(mounts: readonly VolumeMount[], excluded: ExcludedPlugins): string[] {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'opencode2-skill-roots-'));
+  try {
+    for (const mount of mounts) {
+      if (path.posix.dirname(mount.containerPath) !== PLUGIN_SKILLS_ROOT) continue;
+      const link = path.join(root, path.posix.basename(mount.containerPath));
+      if (!fs.existsSync(link)) fs.symlinkSync(mount.hostPath, link);
+    }
+    const ids = discoverPortableSkills(root, {
+      runtime: 'opencode',
+      delivery: { nativePluginLoading: false, mirrorIsSoleDelivery: true },
+      excludePlugins: excluded,
+    })
+      .filter((skill) => isModelInvocationDisabled(skill.skillDir))
+      .map((skill) => skill.name);
+    const bundled = mounts.find((mount) => mount.containerPath === BUNDLED_SKILLS_ROOT)?.hostPath;
+    let entries: string[] = [];
+    try {
+      entries = bundled ? fs.readdirSync(bundled) : [];
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+    }
+    for (const entry of entries) {
+      if (isModelInvocationDisabled(path.join(bundled!, entry))) ids.push(entry);
+    }
+    return [...new Set(ids)].sort();
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
 }
 
 /** The approval digest of one server in the final validated host map. */
@@ -511,7 +742,7 @@ registerProviderContainerConfig(
         const excluded = splitExcludedPlugins(spawn.excludePlugins);
         if (withholdsWorkflowGuard(excluded)) throw new Error('OpenCode 2 requires the workflow guard');
         requireReadonly(spawn.mounts, layout.managed, staged.config);
-        requireReadonly(spawn.mounts, '/app/src', agentRunnerSourcePath());
+        requireReadonly(spawn.mounts, RUNNER_SOURCE, agentRunnerSourcePath());
         const bootstrap = spawn.mounts.find((mount) => mount.containerPath === layout.bootstrap)?.hostPath;
         const published = bootstrap !== undefined && isPublishedBootstrapSnapshot(bootstrap);
         requireReadonly(spawn.mounts, layout.bootstrap, published ? bootstrap : 'a published bootstrap guard snapshot');
@@ -526,7 +757,16 @@ registerProviderContainerConfig(
         Object.assign(
           spawn.renderedEnv,
           selection,
-          renderOpenCode2(staged, servers, packageSource, commentRule, policy.data, env, routing),
+          renderOpenCode2(
+            staged,
+            servers,
+            packageSource,
+            commentRule,
+            policy.data,
+            env,
+            routing,
+            openCode2InvokeOnlySkills(spawn.mounts, excluded),
+          ),
         );
       },
     };

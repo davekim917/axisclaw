@@ -206,7 +206,7 @@ jq -e '.error | test("unprotected") | not' <<<"$OUT" >/dev/null \
   || { echo "the usage error is still advertising --unprotected: $OUT" >&2; exit 1; }
 # ...but --help documents it, with the caveat.
 HELP_OUT="$(bash "$SCRIPT" --help 2>&1)"
-printf '%s' "$HELP_OUT" | grep -q -- '--unprotected' \
+<<<"$HELP_OUT" grep -q -- '--unprotected' \
   || { echo "--help does not document the escape hatch" >&2; exit 1; }
 rm -rf "$NAKED2"
 

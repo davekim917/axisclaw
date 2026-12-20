@@ -627,7 +627,7 @@ Optionally, uninstall the sibling's bot app from the platform — `api.slack.com
 
 ### Credentials in the sibling's shell
 
-A sibling's shell inherits the credential its container runs on — `claude -p`, `codex exec` and `opencode run` all work headless in-session. The controls that bound credential reach are provider-agnostic:
+A sibling's shell inherits the credential its container runs on — `claude -p`, `codex exec` and the managed OpenCode 2 launcher (`bun /app/src/providers/opencode2-headless.ts run`) all work headless in-session. The controls that bound credential reach are provider-agnostic:
 
 - Per-agent-group credential rings and OneCLI secret assignment — a sibling holds only its own group's credentials.
 - OneCLI injects the real value per request at the proxy boundary; the container-side value is frequently just the `placeholder` sentinel.

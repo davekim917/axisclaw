@@ -567,7 +567,7 @@ describe('deploy resolves and restores custom CONTAINER_IMAGE from config', () =
     fs.mkdirSync(distDir, { recursive: true });
     const probe = ['#!/usr/bin/env bash', shellFunction('resolve_spawn_image'), 'resolve_spawn_image', ''].join('\n');
 
-    const cases: Array<[image: string, base: string, expected: [string, string, string, string]]> = [
+    const cases: Array<[image: string, base: string, expected: [string, string, string, string, string]]> = [
       [
         'registry:5000/org/agent:custom-v2',
         'nanoclaw-agent',
@@ -576,18 +576,46 @@ describe('deploy resolves and restores custom CONTAINER_IMAGE from config', () =
           'registry:5000/org/agent',
           'custom-v2',
           'registry:5000/org/agent:pre-deploy',
+          'registry:5000/org/agent:deploy-candidate',
         ],
       ],
       [
         'registry:5000/org/agent',
         'nanoclaw-agent',
-        ['registry:5000/org/agent', 'registry:5000/org/agent', 'latest', 'registry:5000/org/agent:pre-deploy'],
+        [
+          'registry:5000/org/agent',
+          'registry:5000/org/agent',
+          'latest',
+          'registry:5000/org/agent:pre-deploy',
+          'registry:5000/org/agent:deploy-candidate',
+        ],
       ],
-      ['custom-base:latest', 'custom-base', ['custom-base:latest', 'custom-base', 'latest', 'custom-base:pre-deploy']],
+      [
+        'custom-base:latest',
+        'custom-base',
+        ['custom-base:latest', 'custom-base', 'latest', 'custom-base:pre-deploy', 'custom-base:deploy-candidate'],
+      ],
       [
         'example-agent:pre-deploy',
         'example-agent',
-        ['example-agent:pre-deploy', 'example-agent', 'pre-deploy', 'example-agent:pre-deploy-backup'],
+        [
+          'example-agent:pre-deploy',
+          'example-agent',
+          'pre-deploy',
+          'example-agent:pre-deploy-backup',
+          'example-agent:deploy-candidate',
+        ],
+      ],
+      [
+        'example-agent:deploy-candidate',
+        'example-agent',
+        [
+          'example-agent:deploy-candidate',
+          'example-agent',
+          'deploy-candidate',
+          'example-agent:pre-deploy',
+          'example-agent:deploy-candidate-next',
+        ],
       ],
     ];
     for (const [image, base, expected] of cases) {
@@ -598,7 +626,7 @@ describe('deploy resolves and restores custom CONTAINER_IMAGE from config', () =
       const out = runProbe(probe, { CONTAINER_IMAGE: '', CONTAINER_IMAGE_BASE: '' });
       expect(out.status, out.stderr).toBe(0);
       expect(out.stdout.trimEnd().split('\t')).toEqual(expected);
-      expect(expected[3]).not.toBe(expected[0]);
+      expect(new Set([expected[0], expected[3], expected[4]]).size).toBe(3);
     }
   });
 
@@ -628,6 +656,7 @@ describe('deploy resolves and restores custom CONTAINER_IMAGE from config', () =
       'example-agent',
       'prod',
       'example-agent:pre-deploy',
+      'example-agent:deploy-candidate',
     ]);
 
     const matching = runProbe(probe, {
@@ -942,11 +971,15 @@ describe('deploy resolves and restores custom CONTAINER_IMAGE from config', () =
         'IMAGE_SAVED_BASE="example-agent"',
         'IMAGE_SAVED_REF="example-agent:pre-deploy"',
         'IMAGE_SAVED_BACKUP_REF="example-agent:pre-deploy-backup"',
+        'SPAWN_CANDIDATE_IMAGE="example-agent:deploy-candidate"',
+        'CANDIDATE_BUILT=1',
+        'CANDIDATE_PROMOTED=0',
         'ROLLBACK_READY=1',
         'DEPLOY_HANDOFF=0',
         'COMMIT_RESTORED=0',
         'RESTART_ATTEMPTED_UNITS=""',
         shellFunction('tracked_changes'),
+        shellFunction('demote_candidate_image'),
         shellFunction('restore_before_restart'),
         'false',
         'restore_before_restart',
@@ -954,8 +987,139 @@ describe('deploy resolves and restores custom CONTAINER_IMAGE from config', () =
       ].join('\n'),
     );
     expect(run.status).toBe(1);
-    expect(fs.readFileSync(dockerCallsFile, 'utf-8').trim()).toBe(
+    expect(fs.readFileSync(dockerCallsFile, 'utf-8').trim().split('\n')).toEqual([
       'tag example-agent:pre-deploy-backup example-agent:pre-deploy',
+      'image rm example-agent:deploy-candidate',
+    ]);
+  });
+});
+
+describe('deploy builds its agent image under a candidate tag and promotes it right before the restart', () => {
+  const CANDIDATE = 'example-agent:deploy-candidate';
+  const LATEST = 'example-agent:latest';
+  let ids: string;
+  let calls: string;
+
+  beforeEach(() => {
+    ids = path.join(harness.dir, 'image-ids');
+    calls = path.join(harness.dir, 'promotion-calls');
+    fs.writeFileSync(
+      ids,
+      `${LATEST}=sha256:built\n${CANDIDATE}=sha256:built\nexample-agent:pre-deploy=sha256:running\n`,
     );
+    fs.writeFileSync(
+      path.join(harness.bin, 'docker'),
+      [
+        '#!/bin/sh',
+        `echo "docker $*" >> "${calls}"`,
+        'if [ "$1" = "tag" ]; then',
+        `  id=$(grep "^$2=" "${ids}" | cut -d= -f2-)`,
+        `  grep -v "^$3=" "${ids}" > "${ids}.tmp"; echo "$3=$id" >> "${ids}.tmp"; mv "${ids}.tmp" "${ids}"`,
+        'fi',
+        'exit 0',
+        '',
+      ].join('\n'),
+      { mode: 0o755 },
+    );
+    fs.writeFileSync(
+      path.join(harness.bin, 'git'),
+      `#!/bin/sh\n[ "$1" = "status" ] && exit 0\necho "git $*" >> "${calls}"\nexit 0\n`,
+      { mode: 0o755 },
+    );
+    fs.mkdirSync(path.join(harness.dir, 'node_modules', '.bin'), { recursive: true });
+    fs.writeFileSync(
+      path.join(harness.dir, 'node_modules', '.bin', 'tsx'),
+      `#!/bin/sh\necho "tsx $*" >> "${calls}"\n[ "$2" = "$TSX_FAIL_ON" ] && exit 1\nexit 0\n`,
+      { mode: 0o755 },
+    );
+  });
+
+  const promotionProbe = (then: string[]): string =>
+    [
+      '#!/usr/bin/env bash',
+      `STATUS_FILE="${path.join(harness.dir, 'status.json')}"`,
+      `LOG="${path.join(harness.dir, 'deploy.log')}"`,
+      'PRE_COMMIT="0000000000000000000000000000000000000000"',
+      `SPAWN_IMAGE="${LATEST}"`,
+      `SPAWN_CANDIDATE_IMAGE="${CANDIDATE}"`,
+      'IMAGE_SAVED_BASE="example-agent"',
+      `IMAGE_SAVED_REF="${LATEST}"`,
+      'IMAGE_SAVED_BACKUP_REF="example-agent:pre-deploy"',
+      'CANDIDATE_BUILT=1',
+      'CANDIDATE_PROMOTED=0',
+      'ROLLBACK_READY=1',
+      'DEPLOY_HANDOFF=0',
+      'COMMIT_RESTORED=0',
+      'RESTART_ATTEMPTED_UNITS=""',
+      shellFunction('tracked_changes'),
+      shellFunction('promote_candidate_image'),
+      shellFunction('demote_candidate_image'),
+      shellFunction('restore_before_restart'),
+      ...then,
+      '',
+    ].join('\n');
+  const recorded = (): string[] => fs.readFileSync(calls, 'utf-8').trim().split('\n');
+  const tagged = (): Record<string, string> =>
+    Object.fromEntries(
+      fs
+        .readFileSync(ids, 'utf-8')
+        .trim()
+        .split('\n')
+        .map((line) => line.split('=') as [string, string]),
+    );
+  const PROMOTE = `tsx scripts/check-guard-bundle.ts promote ${CANDIDATE}`;
+  const RESET = 'git reset --hard 0000000000000000000000000000000000000000';
+
+  it('promotes the candidate, then drops the candidate tag', () => {
+    const run = runProbe(promotionProbe(['promote_candidate_image; echo "rc=$? promoted=$CANDIDATE_PROMOTED"']));
+
+    expect(run.stdout.trim()).toBe('rc=0 promoted=1');
+    expect(recorded()).toEqual([PROMOTE, `docker image rm ${CANDIDATE}`]);
+  });
+
+  it('puts the running image back, and leaves the pointer it never replaced, when promotion fails', () => {
+    const run = runProbe(promotionProbe(['trap restore_before_restart EXIT', 'promote_candidate_image || exit 1']), {
+      TSX_FAIL_ON: 'promote',
+    });
+
+    expect(run.status).toBe(1);
+    expect(recorded()).toEqual([
+      PROMOTE,
+      `docker tag example-agent:pre-deploy ${LATEST}`,
+      `docker image rm ${CANDIDATE}`,
+      RESET,
+    ]);
+    expect(tagged()[LATEST]).toBe('sha256:running');
+  });
+
+  it('puts the running image and the replaced pointer back, before the checkout is reset, when the restart fails after promoting', () => {
+    const run = runProbe(promotionProbe(['trap restore_before_restart EXIT', 'promote_candidate_image', 'exit 1']));
+
+    expect(run.status).toBe(1);
+    expect(recorded()).toEqual([
+      PROMOTE,
+      `docker image rm ${CANDIDATE}`,
+      `docker tag example-agent:pre-deploy ${LATEST}`,
+      'tsx scripts/check-guard-bundle.ts restore',
+      `docker image rm ${CANDIDATE}`,
+      RESET,
+    ]);
+    expect(tagged()[LATEST]).toBe('sha256:running');
+  });
+
+  it('puts the saved image back when the deploy fails before promoting, though only a running watcher moved the spawn tag', () => {
+    fs.writeFileSync(
+      ids,
+      `${LATEST}=sha256:watcher-build\n${CANDIDATE}=sha256:built\nexample-agent:pre-deploy=sha256:running\n`,
+    );
+    const run = runProbe(promotionProbe(['trap restore_before_restart EXIT', 'exit 1']));
+
+    expect(run.status).toBe(1);
+    expect(recorded()).toEqual([
+      `docker tag example-agent:pre-deploy ${LATEST}`,
+      `docker image rm ${CANDIDATE}`,
+      RESET,
+    ]);
+    expect(tagged()[LATEST]).toBe('sha256:running');
   });
 });

@@ -238,8 +238,15 @@ export function validateProviderMemoryPayload(
         issues,
         skillFile,
         skill,
-        /ncl groups config update --id <group-id> --provider opencode/,
+        /ncl groups config update --id <group-id> --provider opencode2\b/,
         'container-config provider selection',
+      );
+      rejectMatch(
+        issues,
+        skillFile,
+        skill,
+        /ncl groups config update [^\n]*--provider opencode(?![\w-])/,
+        'retired OpenCode 1.x group selection',
       );
       requireMatch(
         issues,

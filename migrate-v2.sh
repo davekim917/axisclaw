@@ -249,7 +249,7 @@ V1_DB="$V1_PATH/store/messages.db"
 # misleading "registered_groups missing" abort.
 TABLES=$(pnpm exec tsx scripts/q.ts "$V1_DB" "SELECT name FROM sqlite_master WHERE type='table'" 2>/dev/null || true)
 
-if echo "$TABLES" | grep -q "registered_groups"; then
+if <<<"$TABLES" grep -q "registered_groups"; then
   step_ok "v1 database has registered_groups"
 else
   step_fail "v1 database missing registered_groups table"

@@ -49,6 +49,7 @@ const envConfig = readEnvFile([
   'VOICE_CALL_CODEX_BIN',
   'VOICE_CALL_PUBLIC_IP',
   'VOICE_GROUP_SIGNAL_PORT',
+  'NANOCLAW_GUARD_CORES',
 ]);
 
 /**
@@ -56,6 +57,18 @@ const envConfig = readEnvFile([
  * directly. Re-export retained one release for stale adapter copies
  * (the `channels` branch's whatsapp.ts imports it); scheduled for deletion.
  */
+/**
+ * Whether setup found a bootstrap checkout, written to .env by setup and read only from there: a process env var cannot
+ * change it. `bootstrap` makes a checkout deleted later fail closed (src/guard-mode.ts); `none` or no value leaves the
+ * mode to whether a checkout is there. An unknown value counts as `bootstrap`.
+ */
+export function guardCoresSetting(raw: string | undefined): 'bootstrap' | 'none' | undefined {
+  const value = raw?.trim();
+  if (value === undefined || value === '') return undefined;
+  return value === 'none' ? 'none' : 'bootstrap';
+}
+export const GUARD_CORES = guardCoresSetting(envConfig.NANOCLAW_GUARD_CORES);
+
 export const ASSISTANT_NAME = process.env.ASSISTANT_NAME || envConfig.ASSISTANT_NAME || 'Andy';
 
 // Instance-wide default agent provider for newly created groups. `claude` (the

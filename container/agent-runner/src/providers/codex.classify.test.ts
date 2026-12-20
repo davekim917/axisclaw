@@ -41,6 +41,17 @@ describe('classifyCodexError', () => {
     expect(isCodexOAuthRotationEligible(undefined)).toBe(false);
   });
 
+  it("classifies codex's spent-account failures as quota whatever their error kind", () => {
+    for (const message of [
+      'Your workspace is out of credits. Ask your workspace owner to refill in order to continue.',
+      "You're out of credits. Add credits to continue.",
+      'You hit your spend cap set in your workspace. Increase your spend cap to continue.',
+    ]) {
+      expect(classifyCodexError(message, null)).toBe('quota');
+      expect(classifyCodexError(message, 'Other')).toBe('quota');
+    }
+  });
+
   it('returns undefined for an unclassified terminal error', () => {
     expect(classifyCodexError('some other failure', null)).toBeUndefined();
   });

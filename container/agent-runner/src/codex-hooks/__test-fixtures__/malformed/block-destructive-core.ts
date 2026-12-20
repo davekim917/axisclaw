@@ -1,10 +1,15 @@
-/**
- * Malformed guard-core fixture: the required exports are present but NOT the
- * right types. loadGuardCore's validateGuardCore must reject this and the codex
- * runner must DENY (fail-closed), never allow. Pointed at via
- * setGuardCorePathsForTest({ destructive }).
- */
+/** Only the destructive guard's own exports are broken; the checks the chain asks before it allow. */
 export const evaluateBashCommand = 'not-a-function';
 export const consumeGateApproval = 123;
 export const runNanoclawGate = null;
-export const IS_NANOCLAW = 'nope'; // wrong type (string, not boolean)
+export const IS_NANOCLAW = 'nope';
+
+export function evaluateSelfApproval(): { action: 'allow' } {
+  return { action: 'allow' };
+}
+export function evaluateSnowflakeConnector(): { action: 'allow' } {
+  return { action: 'allow' };
+}
+export function evaluateGitCloneDestination(): { action: 'allow' } {
+  return { action: 'allow' };
+}

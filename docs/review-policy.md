@@ -47,14 +47,13 @@ default to **Opus on Claude** (`--model opus`, or a subagent's `opus` alias) and
 **Sol on Codex** (`codex-exec.sh -m sol`: the wrapper turns the family word into
 the fleet's current Sol id at call time and passes that id to every account it
 tries, so a fallback `CODEX_HOME` with no configured model runs the same one);
-`opencode run` uses its configured model unless given `-m`. Astra and Fable review only
+OpenCode runs the container's managed default model unless given `-m`. Astra and Fable review only
 when a human explicitly asks for that model in the request — never by default,
 by inheritance, or because the dispatching session runs on one — and a receipt
 naming either cites that request (who, when, and a link or message id). Effort is a runtime setting — a native spawn's own field, or
-a scoped CLI invocation — never prompt wording. `opencode run` has no effort
-flag at all (effort is per-model `options` in the opencode config,
-`container/agent-runner/src/providers/opencode.ts:535-536`), so on that pool
-the model id is the whole tier.
+a scoped CLI invocation — never prompt wording. On OpenCode the effort is the
+model's variant, named after a `#` in `-m` (`-m opencode-go/deepseek-v4.1-flash#high`);
+a model without variants has none to set, so there the model id is the whole tier.
 
 Eligibility is enforced as a **denylist of small tiers**:
 `REVIEWER_DENIED_TIERS` in `container/skills/pr-review-loop/scripts/codex-review.sh`
@@ -71,18 +70,23 @@ name carries none of those words passes until it is added.
 
 The reviewer reports its **exact model id from its own runtime** — a Claude
 subagent from its system prompt, Codex from the `codex-exec: model=<id>` line
-the wrapper prints or `codex exec`'s session metadata, OpenCode from `-m` — as
-that first word, and the receipt's `--reviewer` copies it verbatim, e.g.
-`claude-opus-5 (opus)`, `<printed id> high (codex exec)` or
-`opencode/deepseek-v4.1-flash (opencode run)`.
+the wrapper prints or `codex exec`'s session metadata, OpenCode from `-m`
+without its `#variant` — as that first word, and the receipt's `--reviewer`
+copies it verbatim, e.g. `claude-opus-5 (opus)`, `<printed id> high (codex exec)`
+or `opencode-go/deepseek-v4.1-flash high (opencode2)`.
 Everything after the first word is free text. Nobody has to be free for this:
 the author may start that reviewer as a fresh process
 (`container/skills/pr-review-loop/scripts/codex-exec.sh -m sol -c model_reasoning_effort=high`,
 which moves to the next Codex account once on a usage limit,
 `claude -p --model opus --effort high --safe-mode --no-session-persistence
 --permission-mode plan --tools '' --strict-mcp-config --output-format json < prompt`,
-or `opencode run -m <provider/model> '<prompt>' < /dev/null`) and hand it the
-inputs above. Keep the `claude -p` flags exactly as written: in a Claude-provider
+or, in an agent container, `bun /app/src/providers/opencode2-headless.ts run -m <provider/model>#high '<prompt>' < /dev/null`)
+and hand it the inputs above. The OpenCode form starts its own OpenCode 2 server
+under the container's managed policy; never run a bare `opencode2` for a review.
+Where the launcher cannot run (`bun /app/src/providers/opencode2-headless.ts available`
+exits non-zero, or it is absent, as on the host and in an `opencode` 1.x
+container), use the 1.x `opencode run -m <provider/model> '<prompt>' < /dev/null`
+until 1.x is removed. Keep the `claude -p` flags exactly as written: in a Claude-provider
 container signed in with an OAuth token only that tool-less form reaches the
 runner's credentials, and any other flag set fails with "Not logged in" (see
 [agent-runner-details.md](agent-runner-details.md)). With no tools, the prompt
@@ -354,7 +358,8 @@ flagged file whose findings name nothing that module exports — gates on its
 place (its files' directory, two components deep) and lifts only on that
 trailer, since naming a guessed primitive would leave the override as the only
 way out. Substitute and independent receipts that ask for changes count as
-rounds; the Codex round cap does not count them. The reframe trailer may name
+rounds; in a substitute receipt only its P0–P2 findings form classes, never its
+header or its notes. The Codex round cap does not count receipts. The reframe trailer may name
 any primitive the commit itself introduces, not only the classifier's
 candidates. `REVIEW_LOOP_ALLOW_SITE_PATCH=1` overrides the gate loudly and
 records the override in the PR body. Agent containers get the same gate at
@@ -469,7 +474,7 @@ It is P1 only for a clear second system (logger, counter, retry, config reader, 
 
 ## Hygiene checks
 
-Dead code, copy-paste clones, `file:line` citations and PR-number history in comments, an eslint directive that turns `no-catch-all` off inline or disables every rule with no `-- description` (eslint cannot report either), model or effort names in agent instructions (`container/CLAUDE.md`, `spawn-template.md`, `*.instructions.md`, container `SKILL.md`s), `@`-imports in tracked `CLAUDE.md`/`AGENTS.md` files (Codex reads them as literal text: link the doc in prose), and `/home/` or `/tmp/claude-` paths in test imports are flagged in CI by `scripts/hygiene/run.ts`.
+Dead code, copy-paste clones, `file:line` citations and PR-number history in comments, an eslint directive that turns `no-catch-all` off inline or disables every rule with no `-- description` (eslint cannot report either), model or effort names in agent instructions (`container/CLAUDE.md`, `spawn-template.md`, `*.instructions.md`, container `SKILL.md`s), `@`-imports in tracked `CLAUDE.md`/`AGENTS.md` files (Codex reads them as literal text: link the doc in prose), `/home/` or `/tmp/claude-` paths in test imports, and, in a shell file that sets `pipefail`, a variable piped by `echo` or `printf` into `grep -q` (use `<<<"$var" grep -q`: `grep -q` exiting between bash's per-line writes fails the match) are flagged in CI by `scripts/hygiene/run.ts`.
 A tracked `CLAUDE.md`, `AGENTS.md` or `CLAUDE.local.md` over 24,000 bytes is flagged too: agy loads each rule file only up to that size and cuts the rest.
 
 ## Reporting shape

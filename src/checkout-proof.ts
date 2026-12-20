@@ -188,18 +188,28 @@ function git(
   input?: string,
 ): string | null {
   try {
-    return execFileSync('git', safeGitArgs(args, undefined, filterNames), {
-      cwd,
-      env: safeGitEnv(env),
-      encoding: 'utf8',
-      input,
-      stdio: [input === undefined ? 'ignore' : 'pipe', 'pipe', 'pipe'],
-      timeout: 30_000,
-      maxBuffer: 64 * 1024 * 1024,
-    }).trim();
+    return gitOrThrow(cwd, args, env, filterNames, input);
   } catch {
     return null;
   }
+}
+
+function gitOrThrow(
+  cwd: string,
+  args: string[],
+  env: NodeJS.ProcessEnv = {},
+  filterNames: readonly string[] = [],
+  input?: string,
+): string {
+  return execFileSync('git', safeGitArgs(args, undefined, filterNames), {
+    cwd,
+    env: safeGitEnv(env),
+    encoding: 'utf8',
+    input,
+    stdio: [input === undefined ? 'ignore' : 'pipe', 'pipe', 'pipe'],
+    timeout: 30_000,
+    maxBuffer: 64 * 1024 * 1024,
+  }).trim();
 }
 
 /**
@@ -215,13 +225,16 @@ export function checkoutGitEnv(dir: string): NodeJS.ProcessEnv {
  * the config cannot be read. A clone's `.git` is container-writable, and `status` runs clean filters.
  */
 export function repositoryFilterNames(dir: string, env: NodeJS.ProcessEnv): string[] | null {
-  const gitDir = git(dir, ['rev-parse', '--absolute-git-dir'], env);
-  if (gitDir === null) return null;
   try {
-    return safeGitFilterNames(gitDir, dir);
+    return readRepositoryFilterNames(dir, env);
   } catch {
     return null;
   }
+}
+
+/** The same read, failing with Git's own error, so a caller can tell a killed or timed-out git from a refusal. */
+export function readRepositoryFilterNames(dir: string, env: NodeJS.ProcessEnv): string[] {
+  return safeGitFilterNames(gitOrThrow(dir, ['rev-parse', '--absolute-git-dir'], env), dir);
 }
 
 /**
@@ -439,7 +452,7 @@ export function linkedCanonicalGitDir(worktree: string): string | null {
 }
 
 /** A gitfile is one short line; anything larger is not one. */
-const GITFILE_MAX_BYTES = 4096;
+export const GITFILE_MAX_BYTES = 4096;
 
 /** A proof that threw inside the sandbox: no verdict on the checkout, so never cached as one. */
 export const PROOF_CRASHED = 'proof-crashed';

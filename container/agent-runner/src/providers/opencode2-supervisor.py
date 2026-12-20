@@ -13,7 +13,7 @@ PR_SET_CHILD_SUBREAPER = 36
 CHILDREN = Path("/proc/thread-self/children")
 
 
-def supervise(server, notifications, grace):
+def supervise(server, notifications, grace, stopping):
     deadline = None
     while True:
         # Adopted jobs can exit before the server. Reap them throughout the lease.
@@ -23,6 +23,12 @@ def supervise(server, notifications, grace):
                 return
             if not child:
                 break
+        if stopping and deadline is None:
+            deadline = time.monotonic() + grace
+            try:
+                os.kill(server, signal.SIGTERM)
+            except ProcessLookupError:
+                pass
         timeout = None if deadline is None else deadline - time.monotonic()
         if timeout is not None and timeout <= 0:
             return
@@ -70,6 +76,11 @@ def main():
     notifications, sender = os.pipe2(os.O_NONBLOCK | os.O_CLOEXEC)
     signal.set_wakeup_fd(sender)
     signal.signal(signal.SIGCHLD, lambda *_: None)
+    # A signal sent to the caller's whole process group reaches this process too. Stop the server and reap the tree,
+    # as on EOF, instead of dying first and leaving its detached jobs behind.
+    stopping = []
+    for name in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
+        signal.signal(name, lambda *_: stopping.append(True))
     server = os.fork()
     if not server:
         try:
@@ -78,7 +89,7 @@ def main():
             print(f"Cannot start OpenCode: {error}", file=sys.stderr, flush=True)
             os._exit(127)
     try:
-        supervise(server, notifications, grace)
+        supervise(server, notifications, grace, stopping)
     finally:
         reap_tree()
 

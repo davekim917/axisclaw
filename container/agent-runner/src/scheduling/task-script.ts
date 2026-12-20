@@ -12,7 +12,7 @@ import {
 import { evaluateManagedGitCommand } from '../managed-git-guard.js';
 import { retainCompleteRecallPairs } from '../pending-batch.js';
 import { CODEX_SHIM_DIR, withCodexShimPath } from '../codex-shim-path.js';
-import { importGuardCore } from '../guard-core-paths.js';
+import { callGuard } from '../guard-core.js';
 import { MCP_HEADER_ONLY_SECRET_VARS } from '../providers/secret-env.js';
 import { writeGateRow } from './gate-row.js';
 
@@ -40,41 +40,6 @@ function log(msg: string): void {
 
 // Pre-task scripts run unattended with no approval round-trip, so they go through the SAME evaluator as the
 // interactive Bash hook, and only its explicit allow, in a verdict that is well formed throughout, runs a script.
-type BashEvaluator = (command: string, opts?: { skipGate?: boolean }) => unknown;
-type EvaluatorLoad = { evaluate: BashEvaluator } | { error: string };
-
-/** Loaded per script: importGuardCore keeps the module until its file changes, so a repaired core is picked up. */
-async function loadBashEvaluator(): Promise<EvaluatorLoad> {
-  try {
-    const { module: core, path } = await importGuardCore('destructive');
-    const fn = core.evaluateBashCommand;
-    if (typeof fn !== 'function') return { error: `evaluateBashCommand missing from guard core ${path}` };
-    return { evaluate: fn as BashEvaluator };
-    // eslint-disable-next-line no-catch-all/no-catch-all -- refuses the script unrun: returns the load error to classifyScript, which refuses it
-  } catch (err) {
-    return { error: `guard core unavailable (${err instanceof Error ? err.message : String(err)})` };
-  }
-}
-
-type Verdict = { action: 'allow' | 'block' | 'gate'; reason?: string };
-
-/**
- * The verdict's own data properties, each read once from its descriptor, or null unless it is a plain object whose
- * `action` is a known string and whose `reason`, if present, is a string. Nothing else on the object is consulted,
- * so neither a getter nor a toJSON can change what is decided.
- */
-function wellFormedVerdict(value: unknown): Verdict | null {
-  if (typeof value !== 'object' || value === null || Object.getPrototypeOf(value) !== Object.prototype) return null;
-  const actionField = Object.getOwnPropertyDescriptor(value, 'action');
-  const reasonField = Object.getOwnPropertyDescriptor(value, 'reason');
-  if (!actionField || !('value' in actionField)) return null;
-  if (reasonField && !('value' in reasonField)) return null;
-  const action: unknown = actionField.value;
-  const reason: unknown = reasonField?.value;
-  if (action !== 'allow' && action !== 'block' && action !== 'gate') return null;
-  if (reason !== undefined && typeof reason !== 'string') return null;
-  return reason === undefined ? { action } : { action, reason };
-}
 
 export type ScriptVerdict = { safe: boolean; reason?: string; guardUnavailable?: boolean };
 
@@ -84,22 +49,18 @@ async function classifyScript(script: string): Promise<ScriptVerdict> {
   const managedGit = evaluateManagedGitCommand(script);
   if (managedGit.action === 'deny') return { safe: false, reason: managedGit.reason };
 
-  const load = await loadBashEvaluator();
-  if ('error' in load) return { safe: false, guardUnavailable: true, reason: load.error };
-  let verdict: Verdict | null;
-  try {
-    verdict = wellFormedVerdict(load.evaluate(script));
-    // eslint-disable-next-line no-catch-all/no-catch-all -- refuses the script unrun when the evaluator throws
-  } catch (err) {
-    return {
-      safe: false,
-      guardUnavailable: true,
-      reason: `guard core errored (${err instanceof Error ? err.message : String(err)})`,
+  const verdict = await callGuard('evaluateBashCommand', script);
+  if (!verdict.ok) {
+    const what = {
+      unavailable: 'guard core unavailable',
+      'not-installed': 'guard core unavailable',
+      errored: 'guard core errored',
+      malformed: 'guard core returned a malformed verdict',
     };
+    return { safe: false, guardUnavailable: true, reason: `${what[verdict.cause]} (${verdict.reason})` };
   }
-  if (!verdict) return { safe: false, guardUnavailable: true, reason: 'guard core returned a malformed verdict' };
-  if (verdict.action === 'allow') return { safe: true };
-  return { safe: false, reason: verdict.reason || verdict.action };
+  if (verdict.value.action === 'allow') return { safe: true };
+  return { safe: false, reason: verdict.value.reason || verdict.value.action };
 }
 
 /**

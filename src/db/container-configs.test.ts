@@ -7,7 +7,15 @@
  *   2. An existing row is never overwritten (INSERT OR IGNORE), so enabling a
  *      non-claude default never retroactively flips existing groups.
  */
-import { describe, it, expect, beforeEach, afterEach } from 'vitest';
+import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
+
+const config = vi.hoisted(() => ({ defaultProvider: 'claude' }));
+vi.mock('../config.js', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('../config.js')>()),
+  get DEFAULT_AGENT_PROVIDER() {
+    return config.defaultProvider;
+  },
+}));
 
 import { closeDb } from './connection.js';
 import { createAgentGroup } from './agent-groups.js';
@@ -67,5 +75,22 @@ describe('ensureContainerConfig provider stamping', () => {
     // `ncl groups config update --timezone ""` maps to null — the clear path.
     await updateContainerConfigScalars('ag-tz', { timezone: null, speed: null });
     expect((await getContainerConfig('ag-tz'))?.timezone).toBeNull();
+  });
+
+  it('keeps an existing row when the install default names a retired provider, and refuses only a fresh one', async () => {
+    await makeGroup('ag-kept');
+    await ensureContainerConfig('ag-kept', 'opencode2');
+    await makeGroup('ag-fresh');
+    config.defaultProvider = 'opencode';
+    try {
+      await ensureContainerConfig('ag-kept');
+      expect((await getContainerConfig('ag-kept'))?.provider).toBe('opencode2');
+      await expect(ensureContainerConfig('ag-fresh')).rejects.toThrow(
+        'DEFAULT_AGENT_PROVIDER cannot stamp a new group',
+      );
+      expect(await getContainerConfig('ag-fresh')).toBeUndefined();
+    } finally {
+      config.defaultProvider = 'claude';
+    }
   });
 });

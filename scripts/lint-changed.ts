@@ -20,6 +20,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 import { CONTAINER_LINT_ROOT, findLintErrors, formatLintErrors, LINT_ROOTS } from './check-build-clean.js';
+import { guardImportFindings, isGuardImportTarget } from './lib/guard-imports.js';
 
 const LINTABLE = /\.(?:[cm]?[jt]s|tsx)$/;
 /**
@@ -215,6 +216,16 @@ export function main(args: string[], root: string = REPO_ROOT): number {
     ...changedPaths(root, { worktree }),
     ...changedSuppressionFiles(suppressions.base, suppressions.head),
   ];
+  const guardFindings = changed
+    .filter((file) => isGuardImportTarget(file) && fs.existsSync(path.join(root, file)))
+    .flatMap((file) => guardImportFindings(file, fs.readFileSync(path.join(root, file), 'utf8')));
+  if (guardFindings.length > 0) {
+    console.error(
+      `lint-changed: ${guardFindings.length} guard-import error(s)`,
+      ...guardFindings.map((f) => `\n  ${f.file}:${f.line}  ${f.message}`),
+    );
+    return 1;
+  }
   const targets = args.includes('--all')
     ? LINT_ROOTS
     : lintTargets(changed, (file) => fs.existsSync(path.join(root, file)));

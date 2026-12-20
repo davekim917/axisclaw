@@ -9,25 +9,25 @@
 # the diff and answers whether the PR body's claims match the code. Catching a
 # wrong claim here means the paid round starts from a correct PR body.
 #
-# SAFETY, AND ITS LIMIT. `opencode run` is an agent with write tools, so this
-# script runs it with `--dir` pointed at an empty scratch directory, never the
-# caller's checkout. See the comment on the invocation below for what happened
-# when it was not.
+# SAFETY, AND ITS LIMIT. The agent has write tools, so this script starts it in
+# an empty scratch directory, never the caller's checkout. See the comment on
+# the invocation below for what happened when it was not.
 #
-# `--dir` IS ADVISORY, NOT ENFORCEMENT. `opencode run --help` calls it
-# "directory to run in"; nothing calls it a sandbox. OpenCode has a permission
-# category named `external_directory` precisely because reaching outside the
-# project root is a supported thing to permit — enumerated at
-# container/agent-runner/src/providers/opencode.ts:139 and set to `allow` at
-# :147. On the host this was written for, ~/.config/opencode/opencode.jsonc
-# declared no `permission` block at all, so nothing narrowed that default;
-# check your own before assuming otherwise. Bash and absolute paths run as the
-# host user either way.
+# THE WORKING DIRECTORY IS NOT A SANDBOX. It removes the MECHANISM of that
+# incident (our checkout is no longer the agent's project root, so "edit the
+# files I see" cannot reach it), but OpenCode can be allowed to reach outside
+# it (the managed policy allows `external_directory`, and 1.x's `--dir` is
+# advisory), and shell commands and absolute paths run as the caller's user.
+# Do not point this at a live repo on the strength of it.
 #
-# So `--dir` removes the MECHANISM of the incident below — the agent no longer
-# has our checkout as its project root, so "edit the files I see" cannot reach
-# the worktree — but it does NOT confine the process. Do not read it as a
-# sandbox, and do not point this at a live repo on the strength of it.
+# Where it can run, the agent runs through `opencode2-headless`
+# (container/agent-runner/src/providers/opencode2-headless.ts), which starts a
+# private OpenCode 2 server under the container's managed policy: the gateway
+# placeholder key, the runner's request hook, no stored sign-in. Nobody answers
+# a permission request in that run, so OpenCode rejects every one. Where it
+# cannot (the host, an `opencode` 1.x container, an image without OpenCode 2),
+# the 1.x `opencode run` runs as it did before OpenCode 2. Removing 1.x deletes
+# that fallback (docs/specs/opencode-2-migration/plan.md, Headless).
 #
 # This is a PRE-CHECK, not a review. It writes no receipt and the merge gate
 # neither reads nor honours its output — `codex-review.sh receipt` is still the
@@ -40,14 +40,21 @@
 # Usage:
 #   precheck-opencode.sh --pr <n> [--repo <owner/name>] [--model <provider/id>]
 #
-# The model is --model, else $PRECHECK_MODEL, else opencode/deepseek-v4.1-flash.
-# The default is only a starting point, not an eligibility list: pass any model
-# `opencode models` lists and nothing else needs to change.
+# The model is --model, else $PRECHECK_MODEL, else the fleet default
+# opencode-go/deepseek-v4.1-flash on OpenCode 2, at its `#high` variant unless
+# the model names its own `#<variant>`. When a 2.x run ends without model text,
+# 1.x runs on the model 2.x tried, without its variant. Where OpenCode 2 cannot
+# run at all (the host, an image without it), 1.x runs on --model, else
+# opencode/deepseek-v4.1-flash. A model whose provider the managed policy leaves
+# out (Zen, say) runs on that 1.x line where one is installed. The default is
+# only a starting point, not an eligibility list: pass any model
+# `opencode2-headless models` (or 1.x `opencode models`) lists.
 set -uo pipefail
 
 PR=""
 REPO=""
-MODEL="${PRECHECK_MODEL:-opencode/deepseek-v4.1-flash}"
+MODEL="${PRECHECK_MODEL:-}"
+HEADLESS="${PRECHECK_OPENCODE2:-/app/src/providers/opencode2-headless.ts}"
 
 # A trailing flag with no value used to hang forever: `shift 2` with `$#=1`
 # fails and shifts nothing, and `set -uo pipefail` above carries no `-e`, so the
@@ -68,7 +75,23 @@ while [ $# -gt 0 ]; do
 done
 
 [ -n "$PR" ] || { echo "precheck-opencode.sh: --pr <n> is required" >&2; exit 2; }
-command -v opencode >/dev/null 2>&1 || { echo "precheck-opencode.sh: opencode is not on PATH" >&2; exit 2; }
+# `available --model` answers no for a model the managed policy withholds (Zen,
+# a provider OpenCode 2 would install from npm), which only 1.x can still run.
+if command -v bun >/dev/null 2>&1 && command -v jq >/dev/null 2>&1 && [ -f "$HEADLESS" ] && bun "$HEADLESS" available ${MODEL:+--model "$MODEL"} >/dev/null 2>&1; then
+  RUNNER=opencode2
+  MODEL="${MODEL:-opencode-go/deepseek-v4.1-flash}"
+  case "$MODEL" in
+    *'#'*) ;;
+    *) MODEL="$MODEL#high" ;;
+  esac
+elif command -v opencode >/dev/null 2>&1; then
+  RUNNER=opencode1
+  echo "precheck-opencode.sh: the managed OpenCode 2 launcher cannot run here${MODEL:+ or withholds $MODEL}; running the 1.x opencode CLI" >&2
+  MODEL="${MODEL:-opencode/deepseek-v4.1-flash}"
+else
+  echo "precheck-opencode.sh: neither the managed OpenCode 2 launcher ($HEADLESS) nor opencode can run here" >&2
+  exit 2
+fi
 # git is not optional here: it is how the scratch-directory check below decides
 # whether the agent would land inside a repository. Without it that check would
 # silently answer "not a repo" for every path and fail open.
@@ -144,13 +167,19 @@ fi
 # Remove only a directory this script created. A caller-supplied PRECHECK_DIR is
 # theirs; the trap covers Ctrl-C and SIGTERM during a run that can last 900s,
 # which previously leaked the scratch dir and whatever the agent wrote into it.
-cleanup() { [ -n "$CLEANUP_DIR" ] && rm -rf "$CLEANUP_DIR"; CLEANUP_DIR=""; }
+ERRFILE=""
+cleanup() {
+  [ -n "$CLEANUP_DIR" ] && rm -rf "$CLEANUP_DIR"
+  [ -n "$ERRFILE" ] && rm -f "$ERRFILE"
+  CLEANUP_DIR=""
+  ERRFILE=""
+}
 trap cleanup EXIT
 trap 'cleanup; exit 130' INT
 trap 'cleanup; exit 143' TERM
 
-# The whole point of `--dir` is that the agent's project root is not a checkout.
-# `mktemp -d` inherits TMPDIR, so a TMPDIR inside a repository puts the scratch
+# The whole point of the scratch directory is that the agent's project root is
+# not a checkout. `mktemp -d` inherits TMPDIR, so a TMPDIR inside a repository puts the scratch
 # dir inside it, opencode's project detection walks up to the nearest `.git`,
 # and the confinement is gone with NO error — the failure is silent, which is
 # the worst kind here. A wrong PRECHECK_DIR does the same. Fail closed: refuse
@@ -173,20 +202,55 @@ if gitdir=$(git -C "$WORKDIR" rev-parse --git-dir 2>/dev/null); then
   exit 2
 fi
 
-# `< /dev/null` is load-bearing too: with an open stdin the CLI waits for more
-# prompt input and hangs silently until its timeout. That is a different hang
-# from the argument-parsing one above; both are real.
+# `< /dev/null`: the CLI reads piped stdin into the prompt, and 1.x waits on an
+# open one until its timeout, so it gets none.
 #
 # The output is CAPTURED rather than streamed so that empty output can be
-# refused. An `opencode run` that exits 0 having printed nothing is a failure
+# refused. A run that exits 0 having printed nothing is a failure
 # mode seen in practice, and streaming it produced a clean exit and a blank
 # terminal — indistinguishable from "no findings", which is exactly the false
 # confidence a pre-check must not manufacture right before a merge. The cost is
 # that nothing appears until the run ends; the alternative is a silent pass.
-out=$(timeout "${PRECHECK_TIMEOUT:-900}" opencode run --dir "$WORKDIR" -m "$MODEL" "$PROMPT" < /dev/null 2>&1)
-rc=$?
+# On OpenCode 2 only the model's text events count as output: the CLI and
+# its server write diagnostics to stderr, which a run can produce without any
+# reply. The 1.x fallback keeps its merged capture.
+ERRFILE=$(mktemp "${TMPDIR:-/tmp}/precheck-opencode-stderr.XXXXXX") || {
+  echo "precheck-opencode.sh: could not create a stderr capture file" >&2; exit 1; }
+# `--foreground` signals only the launcher, which shuts its CLI and server down
+# in order and removes its state; `-k` bounds a launcher that does not exit.
+err=""
+if [ "$RUNNER" = opencode2 ]; then
+  # JSON events, because the text format prints a provider error's message
+  # without its HTTP status.
+  events=$(cd "$WORKDIR" && timeout --foreground -k 30 "${PRECHECK_TIMEOUT:-900}" bun "$HEADLESS" run --format json -m "$MODEL" "$PROMPT" < /dev/null 2>"$ERRFILE")
+  rc=$?
+  err=$(cat "$ERRFILE")
+  out=$(printf '%s\n' "$events" | jq -rRj 'fromjson? | select(.type == "text") | .part.text + "\n"')
+  failure=$(printf '%s\n' "$events" | jq -rR 'fromjson? | select(.type == "error") | .error | "\(.type // "error"): \(.message // "")"' | head -n 1)
+  status=$(printf '%s\n' "$events" | jq -rR 'fromjson? | select(.type == "error") | .error.status // empty' | head -n 1)
+  # Until the OpenCode 2 canary proves the Go credential reaches a 2.x call in
+  # every container, a 2.x run that fails before the model answers (a 401 or
+  # 403 from the gateway, say) is not the verdict: the 1.x line runs as it
+  # would have, and its result is the one reported.
+  if [ -z "${out//[[:space:]]/}" ] && command -v opencode >/dev/null 2>&1; then
+    [ -z "$err" ] || printf '%s\n' "$err" >&2
+    [ -z "$failure" ] || echo "precheck-opencode.sh: OpenCode 2 reported $failure" >&2
+    echo "precheck-opencode.sh: WARNING: OpenCode 2 failed before the model answered (exit $rc${status:+, HTTP $status}); running the 1.x opencode CLI instead" >&2
+    RUNNER=opencode1
+    MODEL="${MODEL%%#*}"
+    err=""
+  elif [ -n "$failure" ]; then
+    err="${err:+$err
+}precheck-opencode.sh: OpenCode 2 reported $failure"
+  fi
+fi
+if [ "$RUNNER" = opencode1 ]; then
+  out=$(timeout "${PRECHECK_TIMEOUT:-900}" opencode run --dir "$WORKDIR" -m "$MODEL" "$PROMPT" < /dev/null 2>&1)
+  rc=$?
+fi
 cleanup
 printf '%s\n' "$out"
+[ -z "$err" ] || printf '%s\n' "$err" >&2
 if [ "$rc" -ne 0 ]; then
   echo "precheck-opencode.sh: opencode exited $rc (a rate limit or timeout is not a PASS — re-run or use another pool)" >&2
   exit "$rc"

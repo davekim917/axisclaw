@@ -55,10 +55,11 @@ import {
   ensureContainerConfig,
   getContainerConfig,
   normalizeStampedProvider,
+  assertDefaultProviderSelectable,
   resolveProviderName,
 } from '../../db/container-configs.js';
 import { PROVIDER_SPEED_TIERS } from '../../container-config.js';
-import { assertProductionProvider } from '../../providers/provider-selection.js';
+import { assertEligibleFallback, assertSelectableProvider } from '../../providers/provider-selection.js';
 import { assertModelNotDenied } from '../../db/denied-models.js';
 import { auditTaskPins, formatStrandedPins, formatLateStrandedPins } from '../../modules/scheduling/pin-audit.js';
 import { assertValidGroupFolder, groupFolderExistsOnDisk } from '../../group-folder.js';
@@ -357,6 +358,7 @@ registerResource({
         // Validated only on a truly fresh create: validating earlier would refuse to reuse a live group whose folder
         // predates the current grammar.
         assertValidGroupFolder(folder);
+        assertDefaultProviderSelectable();
         const id = `ag-${randomUUID()}`;
         const group: AgentGroup = { id, name, folder, agent_provider: null, created_at: new Date().toISOString() };
         // The lookup yields, so two concurrent creates for one folder can both insert; the loser adopts the winner
@@ -666,13 +668,10 @@ registerResource({
             | 'speed'
           >
         > = {};
-        if (args.provider !== undefined) {
-          assertProductionProvider(args.provider as string);
-          updates.provider = args.provider as string;
-        }
+        if (args.provider !== undefined) updates.provider = args.provider as string;
         const fallback = args.provider_fallback ?? args.fallback_provider ?? args.providerFallback;
         if (fallback !== undefined) {
-          assertProductionProvider(
+          assertEligibleFallback(
             typeof fallback === 'string' ? fallback : (fallback as { provider?: string }).provider,
           );
           throw new Error('groups config update does not set providerFallback. Configure it in container.json.');
@@ -777,6 +776,7 @@ registerResource({
           const fromProvider = await resolveGroupProvider(id);
           const toProvider = resolveProviderName(null, updates.provider);
           if (fromProvider !== toProvider) {
+            assertSelectableProvider(toProvider);
             auditedProvider = toProvider;
             fromProviderForReport = fromProvider;
             const stranded = await auditTaskPins(id, toProvider);

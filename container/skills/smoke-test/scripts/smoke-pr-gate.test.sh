@@ -98,13 +98,13 @@ case "$1" in
     esac ;;
   api)
     P="$2"
-    if printf '%s' "$P" | grep -qF '/actions/runs?'; then
+    if <<<"$P" grep -qF '/actions/runs?'; then
       sequenced_run_list; exit "$STUB_RUN_LIST_EXIT"
     fi
     # Parent-sha lookup for freeze PRs: smoke-pr-gate.sh queries the plain
     # (non-git) commits endpoint with this --jq expression; check it before
     # any path-based branch so it matches regardless of the exact endpoint.
-    if printf '%s' "$*" | grep -qF '.parents[0].sha'; then
+    if <<<"$*" grep -qF '.parents[0].sha'; then
       MAPPED="$(jq -r --arg c "${P##*/commits/}" '.[$c] // empty' <<<"$STUB_PARENT_BY_COMMIT")"
       if [ -n "$MAPPED" ]; then
         [ "$STUB_BINDING_EXIT" = 0 ] || exit "$STUB_BINDING_EXIT"
@@ -112,7 +112,7 @@ case "$1" in
       fi
       printf '%s' "$STUB_PARENT_SHA"; exit 0
     fi
-    if printf '%s' "$P" | grep -qE '^repos/[^/]+/[^/]+/commits/[0-9a-f]{40}$' && [ "$#" -eq 2 ]; then
+    if <<<"$P" grep -qE '^repos/[^/]+/[^/]+/commits/[0-9a-f]{40}$' && [ "$#" -eq 2 ]; then
       C="${P##*/commits/}"
       [ "$STUB_COMMIT_GET_EXIT" = 0 ] || exit "$STUB_COMMIT_GET_EXIT"
       PARENT="$(jq -r --arg c "$C" '.[$c] // empty' <<<"$STUB_PARENT_BY_COMMIT")"
@@ -128,35 +128,35 @@ case "$1" in
       jq -cn --arg c "$C" --arg p "$PARENT" --argjson files "$FILES" \
         '{sha:$c, parents:(if $p == "" then [] else ($p | split(",") | map({sha:.})) end), files:($files | map({status:"added"} + .))}'; exit 0
     fi
-    if printf '%s' "$*" | grep -qF '.head.sha'; then
+    if <<<"$*" grep -qF '.head.sha'; then
       [ "$STUB_BINDING_EXIT" = 0 ] || exit "$STUB_BINDING_EXIT"
       jq -r --arg n "${P##*/pulls/}" '.[$n] // empty' <<<"$STUB_PULL_HEADS"; exit 0
     fi
-    if printf '%s' "$P" | grep -qF '/pulls/' && printf '%s' "$P" | grep -qF '/files'; then
+    if <<<"$P" grep -qF '/pulls/' && <<<"$P" grep -qF '/files'; then
       printf '%s' "$STUB_PR_FILES"; exit "$STUB_PR_FILES_EXIT"
     fi
     # Freeze-PR target-tree diff (base branch vs. the marker's parent) — the
     # MG-1 fix: evaluate_pr no longer trusts a freeze PR's own two-marker
     # diff for migrations/frontend, it compares against this instead.
-    if printf '%s' "$P" | grep -qF '/compare/'; then
+    if <<<"$P" grep -qF '/compare/'; then
       # Which range was asked for is the contract under test, so record it.
       [ -z "${STUB_COMPARE_LOG:-}" ] || printf '%s\n' "${P##*/compare/}" >> "$STUB_COMPARE_LOG"
       printf '%s' "$STUB_COMPARE_FILES"; exit "$STUB_COMPARE_EXIT"
     fi
-    if printf '%s' "$P" | grep -qF '/git/ref/heads/'; then
+    if <<<"$P" grep -qF '/git/ref/heads/'; then
       if [ "$STUB_BRANCH_EXISTS" = true ]; then echo '{"ref":"exists"}'; exit 0; else exit 1; fi
     fi
-    if printf '%s' "$P" | grep -qF '/git/commits/'; then
-      if printf '%s' "$*" | grep -qF '.parents[0].sha'; then
+    if <<<"$P" grep -qF '/git/commits/'; then
+      if <<<"$*" grep -qF '.parents[0].sha'; then
         printf '%s' "$STUB_PARENT_SHA"; exit 0
       else
         printf '%s' "$STUB_COMMIT_TREE"; exit 0
       fi
     fi
-    if printf '%s' "$P" | grep -qF '/git/blobs'; then
+    if <<<"$P" grep -qF '/git/blobs'; then
       cat >/dev/null; printf '%s' "$STUB_BLOB_RESPONSE"; exit 0
     fi
-    if printf '%s' "$P" | grep -qF '/git/trees/' && printf '%s' "$P" | grep -qF 'recursive=1'; then
+    if <<<"$P" grep -qF '/git/trees/' && <<<"$P" grep -qF 'recursive=1'; then
       TREE_SHA="${P##*/git/trees/}"; TREE_SHA="${TREE_SHA%%\?*}"
       [ -z "${STUB_TREE_GET_LOG:-}" ] || printf '%s\n' "$TREE_SHA" >> "$STUB_TREE_GET_LOG"
       [ "$STUB_TREE_GET_EXIT" = 0 ] || exit "$STUB_TREE_GET_EXIT"
@@ -165,13 +165,13 @@ case "$1" in
       fi
       jq -c --arg s "$TREE_SHA" '.[$s] // {}' <<<"$STUB_TREES_BY_SHA"; exit 0
     fi
-    if printf '%s' "$P" | grep -qF '/git/trees'; then
+    if <<<"$P" grep -qF '/git/trees'; then
       cat >/dev/null; printf '%s' "$STUB_TREE_RESPONSE"; exit 0
     fi
-    if printf '%s' "$P" | grep -qF '/git/refs'; then
+    if <<<"$P" grep -qF '/git/refs'; then
       cat >/dev/null; printf '%s' "$STUB_REF_RESPONSE"; exit "${STUB_REF_EXIT:-0}"
     fi
-    if printf '%s' "$P" | grep -qF '/git/commits'; then
+    if <<<"$P" grep -qF '/git/commits'; then
       cat >/dev/null; printf '%s' "$STUB_COMMIT_RESPONSE"; exit 0
     fi
     echo '{}'; exit 0 ;;
@@ -196,7 +196,7 @@ set -u
 [ -n "${STUB_BUNDLE_JS+x}" ] || STUB_BUNDLE_JS=''
 ARGS="$*"
 [ -z "${STUB_CURL_LOG:-}" ] || printf '%s\n' "$ARGS" >> "$STUB_CURL_LOG"
-if printf '%s' "$ARGS" | grep -qF '/suspend'; then
+if <<<"$ARGS" grep -qF '/suspend'; then
   # Receipt of every suspend POST that actually went out, so a test can
   # assert a refusal issued NONE rather than inferring it from a status field.
   if [ -n "${STUB_SUSPEND_LOG:-}" ]; then
@@ -220,36 +220,36 @@ if printf '%s' "$ARGS" | grep -qF '/suspend'; then
   [ -n "${STUB_SUSPEND_SLEEP:-}" ] && sleep "$STUB_SUSPEND_SLEEP"
   printf '%s' "$STUB_SUSPEND_CODE"; exit 0
 fi
-if printf '%s' "$ARGS" | grep -qF '/healthz'; then
+if <<<"$ARGS" grep -qF '/healthz'; then
   if [ "$STUB_HEALTHZ_CODE" = "200" ]; then printf '200'; exit 0; else exit 22; fi
 fi
-if printf '%s' "$ARGS" | grep -qF '/deploys'; then
+if <<<"$ARGS" grep -qF '/deploys'; then
   SERVICE_ID="$(sed -n 's#.*https://api.render.com/v1/services/\([^/]*\)/deploys.*#\1#p' <<<"$ARGS")"
   if [ -n "$STUB_DEPLOYS_BY_SERVICE_JSON" ]; then
     jq -c --arg id "$SERVICE_ID" '.[$id] // []' <<<"$STUB_DEPLOYS_BY_SERVICE_JSON"
     exit 0
   fi
-  if printf '%s' "$ARGS" | grep -qF 'backend-pr'; then
+  if <<<"$ARGS" grep -qF 'backend-pr'; then
     printf '%s' "$STUB_BACKEND_DEPLOYS"
   else
     printf '%s' "$STUB_FRONTEND_DEPLOYS"
   fi
   exit 0
 fi
-if printf '%s' "$ARGS" | grep -qF '/version'; then
+if <<<"$ARGS" grep -qF '/version'; then
   [ -n "${STUB_VERSION_JSON:-}" ] || exit 22
   printf '%s' "$STUB_VERSION_JSON"; exit 0
 fi
-if printf '%s' "$ARGS" | grep -qF '/services?limit'; then
+if <<<"$ARGS" grep -qF '/services?limit'; then
   printf '%s' "$STUB_SERVICES"; exit 0
 fi
 # The bundle-disambiguation oracle's two fetches. Bundle path checked
 # first (it also lives under the same onrender.com host as the frontend root).
-if printf '%s' "$ARGS" | grep -qE '\.js($| )'; then
+if <<<"$ARGS" grep -qE '\.js($| )'; then
   [ "$STUB_BUNDLE_EXIT" = 0 ] || exit "$STUB_BUNDLE_EXIT"
   printf '%s' "$STUB_BUNDLE_JS"; exit 0
 fi
-if printf '%s' "$ARGS" | grep -qE 'onrender\.com/?( |$)'; then
+if <<<"$ARGS" grep -qE 'onrender\.com/?( |$)'; then
   [ "$STUB_FRONTEND_HTML_EXIT" = 0 ] || exit "$STUB_FRONTEND_HTML_EXIT"
   printf '%s' "$STUB_FRONTEND_HTML"; exit 0
 fi
@@ -308,12 +308,12 @@ cat > "$STUB_BIN/jq" <<'STUB'
 # Host jq 1.7 exits 4 on empty input, so both halves are needed for this
 # regression to kill the old source outside the live container image.
 if [ -n "${STUB_LEDGER_JQ_EMPTY_FILE:-}" ] &&
-   printf '%s' "$*" | grep -qF 'targetSha:$target,freezeSha:$freeze,freezePr:$pr'; then
+   <<<"$*" grep -qF 'targetSha:$target,freezeSha:$freeze,freezePr:$pr'; then
   printf 'attempt\n' >> "$STUB_LEDGER_JQ_EMPTY_FILE"
   exit 0
 fi
 if [ -n "${STUB_LEDGER_JQ_EMPTY_FILE:-}" ] &&
-   printf '%s' "$*" | grep -qF '.runId == $run and .finishedAt == $now'; then
+   <<<"$*" grep -qF '.runId == $run and .finishedAt == $now'; then
   STUB_JQ_INPUT="$(cat)"
   if [ -z "$STUB_JQ_INPUT" ]; then exit 0; fi
   printf '%s' "$STUB_JQ_INPUT" | "$REAL_JQ" "$@"

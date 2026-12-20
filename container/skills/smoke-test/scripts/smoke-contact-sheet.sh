@@ -175,11 +175,11 @@ BASELINE_AUTH="${6:-$AUTH_STATE}"
 [ -n "$RUN_DIR" ] && [ -n "$BASE_URL" ] && [ -n "$AUTH_STATE" ] ||
   die "usage: smoke-contact-sheet.sh <run-dir> <base-url> <auth-state.json> [source-sha] [baseline-url] [baseline-auth-state.json]"
 [ -d "$RUN_DIR" ] || die "run dir does not exist: $RUN_DIR"
-printf '%s' "$BASE_URL" | grep -Eq '^https?://' ||
+<<<"$BASE_URL" grep -Eq '^https?://' ||
   die "base url must start with http:// or https://"
 [ -s "$AUTH_STATE" ] || die "auth state file is missing or empty: $AUTH_STATE"
 if [ -n "$BASELINE_URL" ]; then
-  printf '%s' "$BASELINE_URL" | grep -Eq '^https?://' ||
+  <<<"$BASELINE_URL" grep -Eq '^https?://' ||
     die "baseline url must start with http:// or https://"
   [ -s "$BASELINE_AUTH" ] || die "baseline auth state file is missing or empty: $BASELINE_AUTH"
 fi
@@ -187,7 +187,7 @@ fi
 # refuse a malformed value rather than writing junk (e.g. a branch name, or
 # an accidentally-passed URL) into evidence other sessions read as fact.
 if [ -n "$SOURCE_SHA" ]; then
-  printf '%s' "$SOURCE_SHA" | grep -Eq '^[0-9a-f]{40}$' ||
+  <<<"$SOURCE_SHA" grep -Eq '^[0-9a-f]{40}$' ||
     die "source sha must be 40 lowercase hex characters: $SOURCE_SHA"
 fi
 
@@ -408,7 +408,7 @@ capture_view() {
     return 1
   fi
   if ! out="$(agent-browser --session "$SESSION" eval "$FREEZE_JS" 2>&1)" ||
-     ! printf '%s' "$out" | grep -q frozen; then
+     ! <<<"$out" grep -q frozen; then
     CAP_REASON="animation freeze failed: $out"
     return 1
   fi

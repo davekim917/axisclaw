@@ -6,11 +6,9 @@ import { escapeXml } from './formatter.js';
 import type { ExcludedPlugins } from './plugin-exclusions.js';
 import {
   discoverPortableSkills,
-  isAgentRuntime,
   isModelInvocationDisabled,
   isWithinResolvedRoot,
   resolveRealPath,
-  type AgentRuntime,
   type DiscoveredSkill,
 } from './plugin-skill-discovery.js';
 import type { MessageInRow } from './db/messages-in.js';
@@ -22,6 +20,8 @@ export interface InvokedSkill {
   name: string;
   plugin: string;
   body: string;
+  /** Where the skill's own files live, so the relative paths its body names resolve. */
+  directory: string;
 }
 
 export interface InvokedSkillOptions {
@@ -31,11 +31,6 @@ export interface InvokedSkillOptions {
 
 /** Maps a chat command such as `/pstack:reframe` to the skill it runs, or null. */
 export type InvokedSkillResolver = (command: string) => InvokedSkill | null;
-
-/** The discovery runtime a provider's plugin skills resolve under; a provider outside the runtime list uses Claude's. */
-export function skillRuntimeFor(providerName: string): AgentRuntime {
-  return isAgentRuntime(providerName) ? providerName : 'claude';
-}
 
 /** Undefined when the provider runs a named skill itself: native slash dispatch (Claude). */
 export function invokedSkillResolverFor(
@@ -57,15 +52,15 @@ function invokedSkillResolver(
   providerName: string,
   opts: InvokedSkillOptions = {},
 ): InvokedSkillResolver | undefined {
-  if (providerContract(providerName).skills.nativePluginLoading) return undefined;
-  const runtime = skillRuntimeFor(providerName);
+  const delivery = providerContract(providerName).skills;
+  if (delivery.nativePluginLoading) return undefined;
   let byCommand: Map<string, { skill: DiscoveredSkill; file: string }> | undefined;
   const index = () => {
     if (byCommand) return byCommand;
     byCommand = new Map();
     const skills = discoverPortableSkills(opts.pluginsRoot ?? CONTAINER_PLUGINS_DIR, {
-      runtime,
-      delivery: { ...providerContract(runtime).skills, ignoresModelInvocationFlag: false },
+      runtime: delivery.runtime,
+      delivery,
       excludePlugins: opts.excludePlugins ?? loadExcludedPlugins(),
     });
     for (const skill of skills) {
@@ -83,7 +78,7 @@ function invokedSkillResolver(
         .readFileSync(hit.file, 'utf-8')
         .replace(/^---\r?\n[\s\S]*?\r?\n---(?:\r?\n|$)/, '')
         .trim();
-      return { name: hit.skill.name, plugin: claudePluginName(hit.skill), body };
+      return { name: hit.skill.name, plugin: claudePluginName(hit.skill), body, directory: path.dirname(hit.file) };
     } catch {
       return null;
     }
@@ -140,6 +135,7 @@ export function formatInvokedSkill(skill: InvokedSkill, messageSeq: number | nul
   return [
     `<invoked-skill name="${escapeXml(skill.name)}" plugin="${escapeXml(skill.plugin)}"${seqAttr}>`,
     `${target} invokes the ${command} skill by name. Follow these instructions, applied to the text after the command in that message.`,
+    `Base directory for this skill: ${escapeXml(skill.directory)}. Relative paths in it resolve against that directory.`,
     '',
     escapeXml(skill.body),
     '</invoked-skill>',

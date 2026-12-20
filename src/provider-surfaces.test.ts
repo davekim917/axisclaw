@@ -77,10 +77,11 @@ import {
 } from './codex-plugin-snapshots.js';
 import {
   _setBootstrapSnapshotDepsForTesting,
+  bootstrapInstalled,
   currentBootstrapSnapshotDir,
   refreshBootstrapSnapshot,
 } from './bootstrap-snapshot.js';
-import { buildContainerArgs, buildMounts, providerSpawnDefaultEnvArgs } from './container-runner.js';
+import { buildContainerArgs, buildMounts, providerSpawnDefaultEnvArgs, spawnGuard } from './container-runner.js';
 import { createBootstrapCheckout } from './test-fixtures/bootstrap-checkout.js';
 import { assertMountSourcesPinned } from './mount-source-gate.js';
 import { HTML_ARTIFACT_FOUNDATION_PATH } from './html-artifact.js';
@@ -114,7 +115,8 @@ import {
 } from './providers/provider-container-registry.js';
 
 import { CONTAINER_IMAGE } from './config.js';
-import type { ContainerConfig } from './container-config.js';
+import { readContainerConfigForSpawn, type ContainerConfig } from './container-config.js';
+import { resolveSpawnProvider } from './provider-fallback.js';
 import type { AgentGroup, Session } from './types.js';
 
 // A provider that declares (at registration) that it owns its agent surfaces.
@@ -433,6 +435,29 @@ describe('host-enrolled wiki maintenance mounts', () => {
     // A target workgroup's ordinary OneCLI roster must not make the actor
     // unusable or add a mount to that isolated surface.
     expect(withWorkgroupSecrets.map((m) => m.containerPath)).toEqual(mounts.map((m) => m.containerPath));
+  });
+
+  it("tells a wiki actor's runner it has no guard cores on a host with bootstrap, and every other group it has", async () => {
+    await publishBootstrapSnapshot();
+    const ag = await enrolledWikiWriter();
+    const cfg = { ...containerConfig(), wikiMaintenance: true, provider: 'claude' };
+    expect(spawnGuard(ag.id, cfg)).toEqual({ bootstrap: false, mode: 'not-installed' });
+    expect(spawnGuard('ag-not-a-wiki-actor', containerConfig())).toEqual({ bootstrap: true, mode: 'configured' });
+  });
+
+  it('decides a wiki actor without reading the bootstrap store, so a store it cannot read does not refuse it', async () => {
+    const ag = await enrolledWikiWriter();
+    const cfg = { ...containerConfig(), wikiMaintenance: true, provider: 'claude' };
+    const sealed = path.join(os.homedir(), 'sealed');
+    fs.mkdirSync(path.join(sealed, 'store'), { recursive: true });
+    _setBootstrapSnapshotDepsForTesting({ root: path.join(sealed, 'store') });
+    fs.chmodSync(sealed, 0o000);
+    try {
+      expect(() => bootstrapInstalled()).toThrow();
+      expect(spawnGuard(ag.id, cfg)).toEqual({ bootstrap: false, mode: 'not-installed' });
+    } finally {
+      fs.chmodSync(sealed, 0o700);
+    }
   });
 
   it('mounts the session inbound root read-only for a wiki actor too', async () => {
@@ -2355,6 +2380,55 @@ describe('buildMounts agent surfaces', async () => {
     expect(JSON.parse(renderedEnv.NANOCLAW_OPENCODE2_MCP_TOOLS)).toEqual({ nanoclaw: [] });
   });
 
+  it('still spawns a group whose container.json names the retired OpenCode 1.x provider', async () => {
+    const ag = group('ag-oc1-kept', 'sample-oc1-kept');
+    await createAgentGroup(ag);
+    withWorkgroup(ag);
+    await ensureContainerConfig(ag.id);
+    initGroupFilesystem({ ...ag, workgroup_id: ag.folder }, { provider: 'opencode' });
+    fs.writeFileSync(
+      path.join(GROUPS_DIR, ag.folder, 'container.json'),
+      JSON.stringify({ ...containerConfig(), provider: 'opencode' }),
+    );
+
+    const decision = await resolveSpawnProvider({
+      agentGroupId: ag.id,
+      sessionProvider: null,
+      containerConfig: readContainerConfigForSpawn(ag.folder, true),
+    });
+    expect(decision).toEqual({ provider: 'opencode', primaryProvider: 'opencode', fallbackApplied: false });
+
+    const sess = session('s-oc1-kept', ag.id);
+    const contribution = await providerContribution(decision.provider, ag, sess);
+    const mounts = await buildMounts(ag, sess, containerConfig(), decision.provider, contribution, ag.folder);
+    expect(mounts).toContainEqual(expect.objectContaining({ containerPath: '/opencode-xdg' }));
+  });
+
+  it('spawns a group whose container.json names opencode2 on the OpenCode 2 contribution', async () => {
+    const ag = group('ag-oc2-switch', 'sample-oc2-switch');
+    await createAgentGroup(ag);
+    withWorkgroup(ag);
+    await ensureContainerConfig(ag.id);
+    initGroupFilesystem({ ...ag, workgroup_id: ag.folder }, { provider: 'opencode2' });
+    fs.writeFileSync(
+      path.join(GROUPS_DIR, ag.folder, 'container.json'),
+      JSON.stringify({ ...containerConfig(), provider: 'opencode2' }),
+    );
+    await publishBootstrapSnapshot();
+
+    const decision = await resolveSpawnProvider({
+      agentGroupId: ag.id,
+      sessionProvider: null,
+      containerConfig: readContainerConfigForSpawn(ag.folder, true),
+    });
+    expect(decision).toEqual({ provider: 'opencode2', primaryProvider: 'opencode2', fallbackApplied: false });
+
+    const sess = session('s-oc2-switch', ag.id);
+    const contribution = await providerContribution(decision.provider, ag, sess);
+    const mounts = await buildMounts(ag, sess, containerConfig(), decision.provider, contribution, ag.folder);
+    expect(mounts).toContainEqual(expect.objectContaining({ containerPath: '/opencode2-xdg', readonly: false }));
+  });
+
   it('rejects an allowlisted read-write mount of data/v2-sessions into /workspace/extra so opencode-config stays read-only', async () => {
     const ag = group('ag-opencode-extra-rw', 'opencode-extra-rw');
     await createAgentGroup(ag);
@@ -4006,6 +4080,7 @@ describe('runner session context file', () => {
       agentGroupId: ag.id,
       sessionId: sess.id,
       mailbox: null,
+      guardMode: expect.stringMatching(/^(configured|not-installed)$/),
     });
     // The container reads this file as a different UID than the host, so it
     // must be no stricter than the session DB the container already reads.
@@ -4195,6 +4270,41 @@ describe('bootstrap mounts from its guard snapshot', () => {
     const beneath = mounts.flatMap((m) => /^\/workspace\/plugins\/([^/]+)$/.exec(m.containerPath)?.slice(1) ?? []);
     expect(beneath).toContain('bootstrap');
     expect(pluginsRoot(mounts)).toEqual([...new Set(beneath)].sort());
+  });
+
+  it('mounts no snapshot published after the spawn told its session context that bootstrap is not installed', async () => {
+    const ag = group('ag-decided-absent', 'decided-absent');
+    await createAgentGroup(ag);
+    withWorkgroup(ag);
+    await ensureContainerConfig(ag.id);
+    initGroupFilesystem(ag, {});
+    await publishBootstrapSnapshot();
+    const mounts = await buildMounts(
+      ag,
+      session('s-decided-absent', ag.id),
+      containerConfig(),
+      'claude',
+      {},
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      { bootstrap: false, mode: 'not-installed' },
+    );
+    expect(bootstrapMounts(mounts)).toEqual([]);
+    expect(pluginsRoot(mounts)).not.toContain('bootstrap');
+  });
+
+  it('refuses a spawn whose host records bootstrap but has neither a checkout nor a snapshot, naming both', async () => {
+    const checkout = path.join(os.homedir(), 'plugins', 'bootstrap');
+    _setBootstrapSnapshotDepsForTesting({ checkout: () => checkout });
+    fs.mkdirSync(path.dirname(checkout), { recursive: true });
+    fs.symlinkSync(path.join(os.homedir(), 'gone'), checkout);
+    await expect(spawnFor('bootstrap-lost')).rejects.toThrow(
+      `but ${checkout} is not a checkout and no guard snapshot has been published`,
+    );
+    await expect(spawnFor('bootstrap-lost-2')).rejects.toThrow('NANOCLAW_GUARD_CORES setting');
   });
 
   it('mounts no bootstrap and no place for one when bootstrap is not installed', async () => {

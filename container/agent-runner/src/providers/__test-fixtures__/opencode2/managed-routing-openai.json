@@ -1,0 +1,164 @@
+{
+  "model": "openai/gpt-5.5",
+  "providers": {
+    "opencode-go": {
+      "settings": {
+        "apiKey": "placeholder",
+        "transport": "http"
+      }
+    },
+    "openai": {
+      "settings": {
+        "apiKey": "placeholder",
+        "transport": "http"
+      }
+    },
+    "bedrock-runtime": {
+      "name": "Amazon Bedrock",
+      "package": "@ai-sdk/openai-compatible",
+      "settings": {
+        "apiKey": "placeholder",
+        "transport": "http",
+        "baseURL": "https://bedrock-runtime.us-east-2.amazonaws.com/openai/v1"
+      },
+      "models": {
+        "global.amazon.ergo-1.0": {
+          "limit": {
+            "context": 1048568,
+            "output": 32000
+          },
+          "capabilities": {
+            "reasoning": {
+              "supported": true,
+              "effort": [
+                "low",
+                "medium",
+                "high",
+                "max"
+              ]
+            }
+          }
+        },
+        "us.amazon.ergo-1.0": {
+          "limit": {
+            "context": 1048568,
+            "output": 32000
+          },
+          "capabilities": {
+            "reasoning": {
+              "supported": true,
+              "effort": [
+                "low",
+                "medium",
+                "high",
+                "max"
+              ]
+            }
+          }
+        }
+      }
+    },
+    "subq": {
+      "name": "SubQ",
+      "package": "@ai-sdk/openai-compatible",
+      "settings": {
+        "apiKey": "placeholder",
+        "transport": "http",
+        "baseURL": "https://api.subq.ai/v1"
+      },
+      "models": {
+        "subq-savant-latest": {
+          "limit": {
+            "context": 4000000,
+            "output": 32000
+          },
+          "capabilities": {
+            "reasoning": {
+              "supported": true,
+              "effort": [
+                "low",
+                "medium",
+                "high",
+                "max"
+              ]
+            }
+          }
+        },
+        "subq-savant-1.4": {
+          "limit": {
+            "context": 4000000,
+            "output": 32000
+          },
+          "capabilities": {
+            "reasoning": {
+              "supported": true,
+              "effort": [
+                "low",
+                "medium",
+                "high",
+                "max"
+              ]
+            }
+          }
+        }
+      }
+    }
+  },
+  "policies": [
+    {
+      "action": "provider.use",
+      "resource": "*",
+      "effect": "deny"
+    },
+    {
+      "action": "provider.use",
+      "resource": "opencode-go",
+      "effect": "allow"
+    },
+    {
+      "action": "provider.use",
+      "resource": "openai",
+      "effect": "allow"
+    },
+    {
+      "action": "provider.use",
+      "resource": "bedrock-runtime",
+      "effect": "allow"
+    },
+    {
+      "action": "provider.use",
+      "resource": "subq",
+      "effect": "allow"
+    },
+    {
+      "action": "integration.use",
+      "resource": "*",
+      "effect": "deny"
+    },
+    {
+      "action": "integration.use",
+      "resource": "opencode-go",
+      "effect": "allow"
+    },
+    {
+      "action": "integration.use",
+      "resource": "openai",
+      "effect": "allow"
+    },
+    {
+      "action": "integration.use",
+      "resource": "bedrock-runtime",
+      "effect": "allow"
+    },
+    {
+      "action": "integration.use",
+      "resource": "subq",
+      "effect": "allow"
+    },
+    {
+      "action": "integration.use",
+      "resource": "exa",
+      "effect": "allow"
+    }
+  ]
+}

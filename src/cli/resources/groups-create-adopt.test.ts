@@ -134,6 +134,23 @@ describe('groups create adopts the winner of a concurrent folder race', () => {
     expect((await getContainerConfig(data.id))?.provider).toBe('codex');
   });
 
+  it('refuses a bare create when DEFAULT_AGENT_PROVIDER names OpenCode 1.x, before writing either config store', async () => {
+    defaultProviderBox.value = 'opencode';
+
+    const resp = await dispatch(
+      { id: 'req-create-oc1', command: 'groups-create', args: { folder: FOLDER, name: 'OpenCode Default' } },
+      { caller: 'host' },
+    );
+
+    expect(resp.ok).toBe(false);
+    if (resp.ok) return;
+    expect(resp.error.message).toContain(
+      "DEFAULT_AGENT_PROVIDER cannot stamp a new group: Provider 'opencode' (OpenCode 1.x) can no longer be selected; use 'opencode2'",
+    );
+    expect(count('SELECT COUNT(*) AS c FROM container_configs')).toBe(0);
+    expect(fs.existsSync(`${TEST_DIR}/groups/${FOLDER}/container.json`)).toBe(false);
+  });
+
   it('does not seed a non-claude provider from DB when retrying create on an existing group with missing container.json', async () => {
     // An existing group without container.json currently boots Claude; retrying `groups create` must stay
     // non-mutating so switching its effective provider always runs `groups config update --provider` and its pin audit.

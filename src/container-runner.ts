@@ -14,7 +14,13 @@ import { promisify } from 'util';
 import { OneCLI } from '@onecli-sh/sdk';
 
 import { agentRunnerSourcePath } from './agent-runner-source.js';
-import { bootstrapInstalled, bootstrapSnapshotMounts, withholdsWorkflowGuard } from './bootstrap-snapshot.js';
+import {
+  bootstrapCheckoutPath,
+  bootstrapInstalled,
+  bootstrapSnapshotMounts,
+  withholdsWorkflowGuard,
+} from './bootstrap-snapshot.js';
+import type { GuardMode } from './guard-mode.js';
 import { codexPluginSnapshotMounts } from './codex-plugin-snapshots.js';
 import { assertWikiActorConfig, wikiActorEnrollment } from './wiki-admission/policy.js';
 import { privateWikiRuntime, wikiProviderContribution, wikiRuntimeEnvironment } from './wiki-admission/runtime.js';
@@ -253,6 +259,7 @@ import {
   OPENCODE_XDG_ENV,
   stageOpenCodeXdg,
 } from './providers/opencode.js';
+import { withOpenCode2Headless } from './providers/opencode2.js';
 import { getSessionClaudeMounts } from './session-claude-mounts.js';
 import { getAgentMailbox } from './mailbox/index.js';
 import {
@@ -278,6 +285,7 @@ import {
   sessionsBaseDir,
   withExistingMailboxSession,
   writeSessionContext,
+  hostGuardMode,
   writeSessionRouting,
 } from './session-manager.js';
 import { carriesSessionInboundMount, sessionInboundMount } from './session-inbound-files.js';
@@ -1521,7 +1529,8 @@ async function spawnContainer(
   // Written before buildMounts pushes its bind mount. The SQLite mailbox has no context, so the file holds `null`.
   const mailboxKey = { agentGroupId: agentGroup.id, sessionId: session.id };
   const mailbox = getAgentMailbox();
-  writeSessionContext(agentGroup.id, session.id, await mailbox.runnerContext(mailboxKey));
+  const guardDecision = spawnGuard(agentGroup.id, containerConfig);
+  writeSessionContext(agentGroup.id, session.id, await mailbox.runnerContext(mailboxKey), guardDecision.mode);
   const mailboxEnvironment = await mailbox.runnerEnvironment(mailboxKey);
 
   const effectiveResources = resolveContainerResources(containerConfig.resources);
@@ -1549,6 +1558,7 @@ async function spawnContainer(
     });
     // Never awaited: refuse now; host-sweep retries once the detached rebuild lands. An image_tag naming any other
     // image is an admin override this host cannot rebuild.
+    if (depsCheck.remedy === 'restart') throw new Error(depsCheck.message);
     if (spawnImageRef === CONTAINER_IMAGE) requestContainerRebuild(depsCheck.message);
     else if (perAgentImage) void rebuildStaleAgentGroupImage(agentGroup.id, depsCheck);
     throw new Error(depsCheck.message);
@@ -1666,6 +1676,7 @@ async function spawnContainer(
       { imageRef: spawnImageRef, codexVersion: depsCheck.codexVersion ?? null },
       codexLeases,
       deniedModels,
+      guardDecision,
     );
     logSpawnStage('build-mounts', buildMountsStartedAt);
     const containerName = `${CONTAINER_NAME_PREFIX}${agentGroup.folder}-${Date.now()}`;
@@ -3784,21 +3795,24 @@ async function resolveProviderContribution(
   const provider = resolveProviderName(session.agent_provider, containerConfig.provider);
   if (provider !== 'agy') removeSessionAgyLogin(session.id);
   const fn = getProviderContainerConfig(provider);
-  const contribution = fn
-    ? await fn({
-        sessionDir: sessionDir(agentGroup.id, session.id),
-        agentGroupId: agentGroup.id,
-        agentGroupFolder: agentGroup.folder,
-        groupDir: path.resolve(GROUPS_DIR, agentGroup.folder),
-        selectedSkills: selectedSkillNames(containerConfig),
-        hostEnv: withoutDeniedHostModelEnv(provider, process.env, deniedModels, { sessionId: session.id }),
-        deniedModels,
-        workgroupId,
-        workgroupExcludePlugins,
-        providerFallbackApplied,
-      })
-    : {};
-  return { provider, contribution };
+  const ctx = {
+    sessionDir: sessionDir(agentGroup.id, session.id),
+    agentGroupId: agentGroup.id,
+    agentGroupFolder: agentGroup.folder,
+    groupDir: path.resolve(GROUPS_DIR, agentGroup.folder),
+    selectedSkills: selectedSkillNames(containerConfig),
+    hostEnv: withoutDeniedHostModelEnv(provider, process.env, deniedModels, { sessionId: session.id }),
+    deniedModels,
+    workgroupId,
+    workgroupExcludePlugins,
+    providerFallbackApplied,
+  };
+  const contribution = fn ? await fn(ctx) : {};
+  const headless = withOpenCode2Headless(provider, contribution, ctx, {
+    excludePlugins: effectiveExcludePlugins(workgroupExcludePlugins, containerConfig.excludePlugins),
+    wikiActor: containerConfig.wikiMaintenance === true,
+  });
+  return { provider, contribution: headless };
 }
 
 /**
@@ -4068,6 +4082,25 @@ async function sessionArchiveMount(
 
 const CONTAINER_MERGE_AUTHORITY_PATH = '/app/merge-authority.json';
 
+/** Whether a spawn mounts the bootstrap snapshot, and the guard mode its runner is told: decided once per spawn. */
+export interface SpawnGuard {
+  bootstrap: boolean;
+  mode: GuardMode;
+}
+
+/**
+ * A wiki actor runs the base runtime with no plugins mounted, by design rather than by failure, so its runner keeps
+ * the in-tree checks a host without bootstrap has, and the bootstrap store is never consulted for it.
+ */
+export function spawnGuard(
+  agentGroupId: string,
+  containerConfig: Pick<import('./container-config.js').ContainerConfig, 'wikiMaintenance'>,
+): SpawnGuard {
+  if (wikiActorEnrollment(agentGroupId, containerConfig)) return { bootstrap: false, mode: 'not-installed' };
+  const bootstrap = bootstrapInstalled();
+  return { bootstrap, mode: hostGuardMode(bootstrap) };
+}
+
 export async function buildMounts(
   agentGroup: AgentGroup,
   session: Session,
@@ -4083,6 +4116,9 @@ export async function buildMounts(
   codexLeases?: FileLockHandle[],
   // The spawn's deny-list snapshot, projected as-is; without it (direct callers) the live table is copied.
   deniedModels?: readonly DeniedModel[],
+  // The spawn's one answer on guard cores, the mode its session context carries; without it (direct callers) the host
+  // is asked.
+  guard: SpawnGuard = spawnGuard(agentGroup.id, containerConfig),
 ): Promise<VolumeMount[]> {
   const projectRoot = process.cwd();
   const workgroupId = resolvedWgId ?? agentGroup.workgroup_id ?? undefined;
@@ -4563,7 +4599,7 @@ export async function buildMounts(
   const declared = splitExcludedPlugins(effectiveExcludePlugins(access.excludePlugins, containerConfig.excludePlugins));
   const pluginScopes = loadPluginScopes(); // client plugins mount only in their workgroups
   const mountedPlugins: string[] = [];
-  if (bootstrapInstalled()) {
+  if (guard.bootstrap) {
     const withheldBy = withholdsWorkflowGuard(declared)
       ? withholdsWorkflowGuard(splitExcludedPlugins(containerConfig.excludePlugins))
         ? `excludePlugins in groups/${agentGroup.folder}/container.json`
@@ -4579,6 +4615,14 @@ export async function buildMounts(
     }
     mounts.push(...(await bootstrapSnapshotMounts()));
     mountedPlugins.push('bootstrap');
+  } else if (guard.mode === 'configured') {
+    const checkout = bootstrapCheckoutPath();
+    throw new Error(
+      `Group ${agentGroup.id} cannot spawn: this host records bootstrap (NANOCLAW_GUARD_CORES=bootstrap in .env, or an ` +
+        `entry at ${checkout}), but ${checkout} is not a checkout and no guard snapshot has been published, so every ` +
+        `guarded call would be refused. Restore the bootstrap checkout at ${checkout}, or, on a host that runs without ` +
+        'bootstrap, remove that entry and the NANOCLAW_GUARD_CORES setting.',
+    );
   }
   if (fs.existsSync(pluginsHostDir)) {
     // Capability ships in-tree: mounting would duplicate the skill and start a second MCP server.
@@ -6315,7 +6359,7 @@ async function rebuildDriftedAgentGroupImage(agentGroupId: string, reason: strin
   // The per-agent image is built FROM the base: building on a drifted or still-rebuilding base would bake the same
   // drift back in.
   const base = await checkAgentRunnerDepsDrift(CONTAINER_IMAGE);
-  if (base.lookup.kind === 'inspect-error') return;
+  if (base.lookup.kind === 'inspect-error' || base.remedy === 'restart') return;
   if (!base.ok) {
     requestContainerRebuild(base.message);
     return;

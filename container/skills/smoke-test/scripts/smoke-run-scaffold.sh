@@ -121,7 +121,7 @@ for _ev in "${EVIDENCE_DECLS[@]:-}"; do
   esac
   _ev_id="${_ev%%=*}"
   _ev_val="${_ev#*=}"
-  printf '%s' "$_ev_id" | grep -Eq '^[A-Za-z0-9_-]+$' ||
+  <<<"$_ev_id" grep -Eq '^[A-Za-z0-9_-]+$' ||
     die "--evidence lane id must be alphanumeric/dash/underscore: $_ev_id"
   # "api" is the only recognized value on purpose: it names one exemption
   # (this floor entry's proof is an API contract by design), not an open
@@ -134,7 +134,7 @@ iso_now() { date -u +'%Y-%m-%dT%H:%M:%SZ'; }
 
 valid_utc_timestamp() {
   local value="$1"
-  printf '%s' "$value" | grep -Eq '^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$' &&
+  <<<"$value" grep -Eq '^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$' &&
     [ "$(date -u -d "$value" +'%Y-%m-%dT%H:%M:%SZ' 2>/dev/null || true)" = "$value" ]
 }
 
@@ -271,7 +271,7 @@ begin_active_run_fence() {  # <artifact description>
   [ -n "$owner" ] && [ "$owner" = "$DEFAULT_OWNER" ] ||
     die "caller owner does not match the owner recorded by claim — STOP this campaign; do not write $description"
   pr="$(jq -r '.pr // empty' <<<"$state")"
-  printf '%s' "$pr" | grep -Eq '^[0-9]+$' || die "active PR state has no valid PR number"
+  <<<"$pr" grep -Eq '^[0-9]+$' || die "active PR state has no valid PR number"
   prepare_lease_dir
   exec 7>"$LEASE_DIR/pr-$pr-lifecycle.lock" || die "could not open shared lifecycle lock"
   flock -w "$LOCK_WAIT" 7 || die "shared lifecycle lock is busy — retry this metadata write"
@@ -337,7 +337,7 @@ require_fenced_campaign_identity() {  # <artifact description>
     die "campaign repo identity conflicts ($FENCED_REPO_CONFLICT) — refusing $1"
   [ -n "$FENCED_REPO_SLUG" ] ||
     die "campaign repo identity is unknown: the shared lease carries no repoSlug and SMOKE_GATE_REPO is unset — refusing $1; claim through a gate that records repoSlug, or export SMOKE_GATE_REPO"
-  printf '%s' "$FENCED_PR" | grep -Eq '^[0-9]+$' || die "active PR state has no valid PR number — refusing $1"
+  <<<"$FENCED_PR" grep -Eq '^[0-9]+$' || die "active PR state has no valid PR number — refusing $1"
 }
 
 # A pr contract's identity never changes after it is written: a rewrite
@@ -384,7 +384,7 @@ archive_prior_marker_if_superseded() {
   [ -f "$marker_path" ] || return 0
 
   prior_generation="$(jq -r '(.generation // 1) | tostring' "$marker_path" 2>/dev/null || printf '')"
-  printf '%s' "$prior_generation" | grep -Eq '^[1-9][0-9]*$' || prior_generation=1
+  <<<"$prior_generation" grep -Eq '^[1-9][0-9]*$' || prior_generation=1
   [ "$prior_generation" -lt "$current_generation" ] || return 0
 
   history_dir="$RUN_DIR/markers/history"
@@ -419,7 +419,7 @@ contract)
   require_coordinator_role "the completion contract"
   SOURCE_SHA="${3:-}"
   shift 3 || die "contract requires a run dir, a source SHA, and at least one lane"
-  printf '%s' "$SOURCE_SHA" | grep -Eq '^[0-9a-f]{40}$' ||
+  <<<"$SOURCE_SHA" grep -Eq '^[0-9a-f]{40}$' ||
     die "contract requires the 40-character frozen source SHA"
   [ "$#" -gt 0 ] || die "contract requires at least one lane"
   begin_active_run_fence "the completion contract"
@@ -452,7 +452,7 @@ contract)
     require_contract_identity_unchanged "the completion contract rewrite"
     PRIOR_SHA="$(jq -r 'if (type == "object" and (.sourceSha | type) == "string")
                         then .sourceSha else "" end' "$CONTRACT" 2>/dev/null || printf '')"
-    printf '%s' "$PRIOR_SHA" | grep -Eq '^[0-9a-f]{40}$' || PRIOR_SHA=""
+    <<<"$PRIOR_SHA" grep -Eq '^[0-9a-f]{40}$' || PRIOR_SHA=""
     if [ "$REGENERATE" != true ]; then
       [ -n "$PRIOR_SHA" ] ||
         die "refusing to overwrite $CONTRACT: the file exists but does not read as a contract (truncated or corrupt), so this script cannot tell which lane definitions the run already committed to, nor which markers a rewrite would leave validating. Re-run with --regenerate to retire every existing marker, or remove the run directory and start clean."
@@ -471,7 +471,7 @@ contract)
             jq -r 'select(type == "object") | (.generation // 1)' "$m" 2>/dev/null
           done
         } | grep -E '^[0-9]+$' | sort -n | tail -1 || true )"
-      printf '%s' "$GENERATION" | grep -Eq '^[0-9]+$' || GENERATION=0
+      <<<"$GENERATION" grep -Eq '^[0-9]+$' || GENERATION=0
       GENERATION=$(( GENERATION + 1 ))
     fi
   fi
@@ -484,7 +484,7 @@ contract)
     rest="${spec#"$id"}"; rest="${rest#:}"
     kind="${rest%%:*}"
     title="${rest#"$kind"}"; title="${title#:}"
-    printf '%s' "$id" | grep -Eq '^[A-Za-z0-9_-]+$' ||
+    <<<"$id" grep -Eq '^[A-Za-z0-9_-]+$' ||
       die "lane id must be alphanumeric/dash/underscore: $id"
     DECLARED_IDS+=("$id")
     lane_evidence=""
@@ -608,7 +608,7 @@ marker)
   GENERATION="$(jq -r --arg id "$LANE" \
     '[.lanes[]? | select(type=="object") | select(.id == $id) | (.generation // 1)][0] // 1' \
     "$CONTRACT" 2>/dev/null || printf '')"
-  printf '%s' "$GENERATION" | grep -Eq '^[0-9]+$' || GENERATION=1
+  <<<"$GENERATION" grep -Eq '^[0-9]+$' || GENERATION=1
   # Trailing newline is load-bearing: with no input line `jq -R` emits nothing
   # and --argjson then receives an empty string rather than `[]`.
   EVIDENCE="$(printf '%s\n' "$EVIDENCE_CSV" | jq -Rc 'split(",") | map(select(length > 0))')"
@@ -723,7 +723,7 @@ adopt)
   # `ownerAdoptions[]`, never as the author.
   require_coordinator_role "a completion-contract ownership adoption"
   SOURCE_SHA="${3:-}"
-  printf '%s' "$SOURCE_SHA" | grep -Eq '^[0-9a-f]{40}$' ||
+  <<<"$SOURCE_SHA" grep -Eq '^[0-9a-f]{40}$' ||
     die "adopt requires the 40-character frozen source SHA"
   begin_active_run_fence "a completion-contract ownership adoption"
   # A develop-fenced contract carries a null token by construction

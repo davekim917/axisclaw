@@ -59,13 +59,13 @@ IN="docker exec -e PATH=/tmp/bin:/usr/local/bin:/usr/bin:/bin $NAME"
 
 helper=$($IN git config --global --get 'credential.https://github.com.helper') \
   || fail "no credential helper configured for github.com"
-echo "$helper" | grep -q 'nanoclaw-git-creds' || fail "unexpected helper: $helper"
+<<<"$helper" grep -q 'nanoclaw-git-creds' || fail "unexpected helper: $helper"
 pass "git credential helper wired to the file reader"
 
 creds=$($IN bash -c 'printf "protocol=https\nhost=github.com\n\n" | git credential fill') \
   || fail "git credential fill failed"
-echo "$creds" | grep -qx 'username=x-access-token' || fail "wrong username: $creds"
-echo "$creds" | grep -qx 'password=ghs_smoke_first' || fail "git did not get the file token: $creds"
+<<<"$creds" grep -qx 'username=x-access-token' || fail "wrong username: $creds"
+<<<"$creds" grep -qx 'password=ghs_smoke_first' || fail "git did not get the file token: $creds"
 pass "git credential fill returns the mounted token (real git, real helper)"
 
 tok=$($IN gh auth token 2>/dev/null) || fail "gh auth token failed — shim not resolving the file"
@@ -83,7 +83,7 @@ pass "docker inspect shows a path, not a credential"
 # The headline: rewrite in place and the RUNNING container sees it.
 printf 'ghs_smoke_rotated\n' > "$ROOT/gh-token/token"
 creds=$($IN bash -c 'printf "protocol=https\nhost=github.com\n\n" | git credential fill')
-echo "$creds" | grep -qx 'password=ghs_smoke_rotated' || fail "running container still on the old token: $creds"
+<<<"$creds" grep -qx 'password=ghs_smoke_rotated' || fail "running container still on the old token: $creds"
 tok=$($IN gh auth token 2>/dev/null)
 [ "$tok" = "ghs_smoke_rotated" ] || fail "gh still on the old token: $tok"
 pass "an in-place host rewrite reaches a RUNNING container — no respawn"

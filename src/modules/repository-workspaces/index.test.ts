@@ -32,6 +32,13 @@ const hostActionMocks = vi.hoisted(() => ({
 // The real fence reader by default, so a fixture with no mailbox on disk reads
 // as holding no fence. A test that models durable barriers only through the
 // mocked quiescence overrides it to report those barriers.
+import { RepositoryActionContractError, repositoryActionOps } from '../../repository-action-sandbox.js';
+vi.mock('../../repository-action-sandbox.js', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../../repository-action-sandbox.js')>();
+  const { repositoryActionsInProcess } = await import('../../test-fixtures/repository-action-in-process.js');
+  return { ...actual, repositoryActionOps: { run: repositoryActionsInProcess(actual.repositoryActionMounts) } };
+});
+
 vi.mock('child_process', async (importOriginal) => {
   const real = await importOriginal<typeof import('child_process')>();
   return { ...real, execFileSync: vi.fn(real.execFileSync) };
@@ -2007,6 +2014,131 @@ describe('exact topic transfer', () => {
     expect(fs.existsSync(destinationPath)).toBe(true);
   });
 
+  it('relinks the registration after a crash between the host rename and the relink', async () => {
+    const canonical = canonicalRepoDir('wg-a', 'proj', root);
+    cloneTo(canonical);
+    const source = workUnit('slack:C1:relink-source');
+    const destination = workUnit('slack:C1:relink-destination');
+    const sourcePath = path.join(topicWorktreesDir(source, root), 'proj');
+    const destinationPath = path.join(topicWorktreesDir(destination, root), 'proj');
+    fs.mkdirSync(path.dirname(sourcePath), { recursive: true });
+    fs.mkdirSync(path.dirname(destinationPath), { recursive: true });
+    git(canonical, ['worktree', 'add', '-b', 'relink-carry', sourcePath]);
+    writeTransferTombstone(
+      source,
+      'proj',
+      {
+        version: 1,
+        phase: 'prepared',
+        workgroupId: 'wg-a',
+        repo: 'proj',
+        sourceWorkUnitKey: source.key,
+        destinationWorkUnitKey: destination.key,
+        sourcePath,
+        destinationPath,
+        createdAt: new Date().toISOString(),
+      },
+      root,
+    );
+    fs.renameSync(sourcePath, destinationPath);
+
+    await transferRepositoryWorktree({
+      workgroupId: 'wg-a',
+      repo: 'proj',
+      source,
+      destination,
+      dataDir: root,
+      loadSourceSessions: () => [],
+    });
+
+    expect(git(canonical, ['worktree', 'list', '--porcelain'])).toContain(`worktree ${destinationPath}\n`);
+    expect(git(destinationPath, ['rev-parse', '--abbrev-ref', 'HEAD'])).toBe('relink-carry');
+    expect(readTransferTombstone(source, 'proj', root)?.phase).toBe('moved');
+  });
+
+  it('puts the worktree and its registration back when the relink fails, and a retry then moves it', async () => {
+    const canonical = canonicalRepoDir('wg-a', 'proj', root);
+    cloneTo(canonical);
+    const source = workUnit('slack:C1:rollback-source');
+    const destination = workUnit('slack:C1:rollback-destination');
+    const sourcePath = path.join(topicWorktreesDir(source, root), 'proj');
+    const destinationPath = path.join(topicWorktreesDir(destination, root), 'proj');
+    fs.mkdirSync(path.dirname(sourcePath), { recursive: true });
+    git(canonical, ['worktree', 'add', '-b', 'rollback-carry', sourcePath]);
+    const transfer = () =>
+      transferRepositoryWorktree({
+        workgroupId: 'wg-a',
+        repo: 'proj',
+        source,
+        destination,
+        dataDir: root,
+        loadSourceSessions: () => [],
+      });
+    const run = repositoryActionOps.run;
+    repositoryActionOps.run = async (request, roots) => {
+      const result = await run(request, roots);
+      // The registration was repointed, but the answer is lost: the rollback must repoint it back.
+      if (request.op === 'relink' && request.worktree === destinationPath) {
+        throw new Error('simulated: the sandbox exited without a result');
+      }
+      return result;
+    };
+    try {
+      await expect(transfer()).rejects.toThrow('simulated: the sandbox exited without a result');
+    } finally {
+      repositoryActionOps.run = run;
+    }
+    expect(fs.existsSync(destinationPath)).toBe(false);
+    expect(git(canonical, ['worktree', 'list', '--porcelain'])).toContain(`worktree ${sourcePath}\n`);
+    expect(readTransferTombstone(source, 'proj', root)).toBeNull();
+
+    await transfer();
+    expect(git(canonical, ['worktree', 'list', '--porcelain'])).toContain(`worktree ${destinationPath}\n`);
+  });
+
+  it('relinks the source before dropping a prepared tombstone left by a rollback that never relinked', async () => {
+    const canonical = canonicalRepoDir('wg-a', 'proj', root);
+    cloneTo(canonical);
+    const source = workUnit('slack:C1:unrelinked-source');
+    const destination = workUnit('slack:C1:unrelinked-destination');
+    const sourcePath = path.join(topicWorktreesDir(source, root), 'proj');
+    const destinationPath = path.join(topicWorktreesDir(destination, root), 'proj');
+    fs.mkdirSync(path.dirname(sourcePath), { recursive: true });
+    fs.mkdirSync(path.dirname(destinationPath), { recursive: true });
+    git(canonical, ['worktree', 'add', '-b', 'unrelinked-carry', sourcePath]);
+    writeTransferTombstone(
+      source,
+      'proj',
+      {
+        version: 1,
+        phase: 'prepared',
+        workgroupId: 'wg-a',
+        repo: 'proj',
+        sourceWorkUnitKey: source.key,
+        destinationWorkUnitKey: destination.key,
+        sourcePath,
+        destinationPath,
+        createdAt: new Date().toISOString(),
+      },
+      root,
+    );
+    // The forward relink wrote the destination, then the rollback renamed back and stopped before relinking.
+    const admin = git(sourcePath, ['rev-parse', '--absolute-git-dir']);
+    fs.writeFileSync(path.join(admin, 'gitdir'), `${destinationPath}/.git\n`);
+
+    await transferRepositoryWorktree({
+      workgroupId: 'wg-a',
+      repo: 'proj',
+      source,
+      destination,
+      dataDir: root,
+      loadSourceSessions: () => [],
+    });
+
+    expect(git(canonical, ['worktree', 'list', '--porcelain'])).toContain(`worktree ${destinationPath}\n`);
+    expect(readTransferTombstone(source, 'proj', root)?.phase).toBe('moved');
+  });
+
   it('finishes reverse-transfer tombstone cleanup after a crash following the move', async () => {
     const canonical = canonicalRepoDir('wg-a', 'proj', root);
     cloneTo(canonical);
@@ -3210,6 +3342,126 @@ describe('repository_checkout host action (plan §5.2, Phase 2)', { timeout: 60_
     expect(git(clone, ['symbolic-ref', 'HEAD'])).toBe('refs/heads/feat-shared');
     expect(fs.readFileSync(path.join(clone, 'tracked.txt'), 'utf8')).toBe('base\n');
     expect(git(clone, ['status', '--porcelain=v1', '--untracked-files=all'])).toBe('');
+  });
+
+  /** A linked worktree at this thread's `proj`, on `branch`, as an agent's `git worktree add` leaves one. */
+  function linkedPrimary(canonical: string, unit: RepositoryWorkUnit, branch: string): string {
+    const primary = path.join(topicWorktreesDir(unit, root), 'proj');
+    fs.mkdirSync(path.dirname(primary), { recursive: true });
+    git(canonical, ['worktree', 'add', '-q', '-b', branch, primary, 'origin/HEAD']);
+    return primary;
+  }
+
+  it("refuses, and makes no second checkout, when Git cannot read a linked primary's branch", async () => {
+    const canonical = networkCanonical(root);
+    const unit = threadUnit('unreadable-primary');
+    const primary = linkedPrimary(canonical, unit, 'wt-unreadable');
+    // A gitfile naming an admin dir this host cannot open, as a container path does.
+    fs.writeFileSync(path.join(primary, '.git'), 'gitdir: /workspace/repos/proj/.git/worktrees/proj\n');
+
+    await expect(checkout(unit, 'feat-other', root)).rejects.toThrow(/proj's branch could not be read/);
+    expect(fs.readdirSync(topicWorktreesDir(unit, root)).filter((name) => !name.startsWith('.'))).toEqual(['proj']);
+  });
+
+  it('still serves a checkout already made for the branch beside a primary whose branch Git cannot read', async () => {
+    const canonical = networkCanonical(root);
+    const unit = threadUnit('unreadable-primary-sibling');
+    const primary = linkedPrimary(canonical, unit, 'wt-sibling');
+    const made = await checkout(unit, 'feat-made', root);
+    expect(made).toMatchObject({ dirName: checkoutDirName('proj', 'feat-made'), created: true });
+    fs.writeFileSync(path.join(primary, '.git'), 'gitdir: /workspace/repos/proj/.git/worktrees/proj\n');
+
+    await expect(checkout(unit, 'feat-made', root)).resolves.toMatchObject({ dirName: made.dirName, created: false });
+  });
+
+  it('checks the canonical again under the repository lock, just before cloning it', async () => {
+    const canonical = networkCanonical(root);
+    const unit = threadUnit('probe-under-lock');
+    const run = repositoryActionOps.run;
+    repositoryActionOps.run = async (request, roots) => {
+      const result = await run(request, roots);
+      // The canonical changes after the entry checks and the sandbox reads, before the lock.
+      if (request.op === 'checkout-inspect') {
+        fs.appendFileSync(path.join(canonical, '.git', 'config'), '[extensions]\n\tworktreeConfig = true\n');
+      }
+      return result;
+    };
+    try {
+      await expect(checkout(unit, 'feat-late', root)).rejects.toThrow(
+        /cannot be served: .*names a repository extension/,
+      );
+    } finally {
+      repositoryActionOps.run = run;
+    }
+    expect(fs.existsSync(path.join(topicWorktreesDir(unit, root), checkoutDirName('proj', 'feat-late')))).toBe(false);
+  });
+
+  it('still makes a checkout beside a linked primary whose HEAD is detached', async () => {
+    const canonical = networkCanonical(root);
+    const unit = threadUnit('detached-primary');
+    const primary = linkedPrimary(canonical, unit, 'wt-detached');
+    git(primary, ['checkout', '-q', '--detach', 'HEAD']);
+
+    await expect(checkout(unit, 'feat-beside', root)).resolves.toMatchObject({
+      dirName: checkoutDirName('proj', 'feat-beside'),
+      created: true,
+    });
+  });
+
+  it('answers "retry" when the git sandbox gives no answer, and creates nothing', async () => {
+    networkCanonical(root);
+    const unit = threadUnit('sandbox-down');
+    const run = repositoryActionOps.run;
+    repositoryActionOps.run = async () => {
+      throw new Error('simulated: the sandbox exited without a result');
+    };
+    try {
+      await expect(checkout(unit, 'feat-down', root)).rejects.toMatchObject({
+        retryable: true,
+        message: expect.stringMatching(/retry in a few seconds/),
+      });
+    } finally {
+      repositoryActionOps.run = run;
+    }
+    expect(fs.existsSync(topicWorktreesDir(unit, root))).toBe(false);
+  });
+
+  it('answers a refusal it cannot retry past as permanent, not "retry"', async () => {
+    networkCanonical(root);
+    const unit = threadUnit('sandbox-contract');
+    const run = repositoryActionOps.run;
+    repositoryActionOps.run = async () => {
+      throw new RepositoryActionContractError('simulated: repository action sandbox printed a malformed result');
+    };
+    try {
+      await expect(checkout(unit, 'feat-contract', root)).rejects.toMatchObject({
+        retryable: false,
+        message: expect.stringMatching(/Git reads were refused/),
+      });
+    } finally {
+      repositoryActionOps.run = run;
+    }
+  });
+
+  it('refuses, permanently, a canonical Git cannot open', async () => {
+    const canonical = networkCanonical(root);
+    fs.writeFileSync(path.join(canonical, '.git', 'HEAD'), 'not a ref\n');
+
+    await expect(checkout(threadUnit('canonical-unopenable'), 'feat-unopenable', root)).rejects.toMatchObject({
+      retryable: false,
+      message: expect.stringMatching(/canonical repository/),
+    });
+  });
+
+  it('refuses a canonical the discovery probe would not serve, before any clone', async () => {
+    const canonical = networkCanonical(root);
+    fs.appendFileSync(path.join(canonical, '.git', 'config'), '[extensions]\n\tworktreeConfig = true\n');
+    const unit = threadUnit('probe-refused');
+
+    await expect(checkout(unit, 'feat-probe', root)).rejects.toThrow(
+      /cannot be served: .*names a repository extension/,
+    );
+    expect(fs.existsSync(path.join(topicWorktreesDir(unit, root), checkoutDirName('proj', 'feat-probe')))).toBe(false);
   });
 
   it('start point prefers canonical refs/heads/B, then origin/B, then origin/HEAD, and the post-fetch step only moves pristine checkouts', async () => {

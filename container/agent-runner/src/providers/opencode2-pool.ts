@@ -10,21 +10,43 @@ type Launch = ReturnType<typeof openCode2HostLaunch>;
 type Lease = Parameters<typeof openCode2Runtime>[0];
 export type OpenLease = (launch: Launch, cwd: string, lifetime: AbortSignal) => Promise<Lease>;
 
+export class OpenCode2ServerUnconfirmed extends Error {
+  constructor(cause: unknown) {
+    const reason = (cause instanceof Error ? cause.message : String(cause)).split('\n')[0];
+    super(`OpenCode 2 will not start a server until the previous one is confirmed stopped: ${reason}`, { cause });
+  }
+}
+
+/** The environment one server starts with. Tools get the original proxy exclusions back through the runner plugin. */
+export function leaseEnv(launch: Launch): Launch['env'] & NodeJS.ProcessEnv {
+  const env = stripMcpHeaderOnlySecrets(launch.env);
+  env.NANOCLAW_OPENCODE2_SUBPROCESS_PROXY_ENV = JSON.stringify(
+    Object.fromEntries(NO_PROXY_KEYS.map((key) => [key, env[key]])),
+  );
+  routeHostsThroughGateway(env, launch.gatewayHosts);
+  return env as Launch['env'] & NodeJS.ProcessEnv;
+}
+
 // A provider owns a single immutable host admission snapshot. Only cwd and the per-query instructions vary.
 export function openCode2Pool(launch: Launch, open: OpenLease, lifetime: AbortSignal) {
   let current: { cwd: string; instructions: string; lease: Lease } | undefined;
   let tail = Promise.resolve();
   let pending = 0;
-  const unconfirmed = new Set<() => boolean>();
+  const unconfirmed = new Map<() => boolean, unknown>();
   const unknown = () => false;
+  // A new server resets the state tree the previous one used, so two must never run at once.
+  function refusal() {
+    for (const [reaped, cause] of unconfirmed) {
+      if (!reaped()) return new OpenCode2ServerUnconfirmed(cause);
+      unconfirmed.delete(reaped);
+    }
+  }
   async function start(cwd: string, instructions: string, signal: AbortSignal) {
-    const { writeOpenCodeSystemInstructionsFile } = await import('./opencode.js');
+    const { writeOpenCodeSystemInstructionsFile } = await import('./opencode-system-instructions-file.js');
     signal.throwIfAborted();
-    const env = stripMcpHeaderOnlySecrets(launch.env);
-    env.NANOCLAW_OPENCODE2_SUBPROCESS_PROXY_ENV = JSON.stringify(
-      Object.fromEntries(NO_PROXY_KEYS.map((key) => [key, env[key]])),
-    );
-    routeHostsThroughGateway(env, launch.gatewayHosts);
+    const refused = refusal();
+    if (refused) throw refused;
+    const env = leaseEnv(launch);
     const handoff = instructions ? writeOpenCodeSystemInstructionsFile(instructions) : undefined;
     const stop = new AbortController();
     const cancel = () => stop.abort(signal.reason);
@@ -32,7 +54,7 @@ export function openCode2Pool(launch: Launch, open: OpenLease, lifetime: AbortSi
     env.NANOCLAW_OPENCODE2_SYSTEM_INSTRUCTIONS_FILE = handoff?.filePath ?? '';
     let lease: Lease | undefined;
     try {
-      lease = await open({ ...launch, env: env as Launch['env'] }, cwd, AbortSignal.any([stop.signal, lifetime]));
+      lease = await open({ ...launch, env }, cwd, AbortSignal.any([stop.signal, lifetime]));
       if (signal.aborted || lease.signal.aborted || lease.cwd !== cwd) {
         await close(lease);
         signal.throwIfAborted();
@@ -44,10 +66,10 @@ export function openCode2Pool(launch: Launch, open: OpenLease, lifetime: AbortSi
       stop.abort(error);
       if (!lease) {
         if (error instanceof OpenCode2StartupFailure) {
-          unconfirmed.add(error.isReaped);
+          unconfirmed.set(error.isReaped, error.cause);
           throw error.cause;
         }
-        unconfirmed.add(unknown);
+        unconfirmed.set(unknown, error);
       }
       throw error;
     } finally {
@@ -83,23 +105,27 @@ export function openCode2Pool(launch: Launch, open: OpenLease, lifetime: AbortSi
     try {
       await lease.close();
     } catch (error) {
-      unconfirmed.add(lease.isReaped);
+      unconfirmed.set(lease.isReaped, error);
       throw error;
     }
   }
   async function discard(lease: Lease) {
     if (current?.lease !== lease) return;
-    current = undefined;
-    await close(lease);
+    try {
+      await close(lease);
+    } catch (error) {
+      if (!lease.isReaped()) throw error;
+    }
+    if (current?.lease === lease) current = undefined;
   }
   return {
     get busy() {
       return pending > 0;
     },
     get offline() {
-      for (const reaped of unconfirmed) if (reaped()) unconfirmed.delete(reaped);
-      return !pending && !unconfirmed.size && (!current || current.lease.isReaped());
+      return !pending && !refusal() && (!current || current.lease.isReaped());
     },
+    refusal,
     /**
      * `stale` is true when the turn runs on a server started with other instructions. A live server is never replaced
      * for that: replacing it can strand a background child, its shell or a pending request, which 2.5.1 in stdio mode

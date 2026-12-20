@@ -7,7 +7,7 @@ import { afterEach, beforeEach, describe, expect, it } from 'bun:test';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { resetGuardCorePathsForTest, setGuardCorePathsForTest } from '../guard-core-paths.js';
+import { resetGuardCorePathsForTest, setGuardCorePathsForTest } from '../guard-core.js';
 
 import { getPendingMessages, markScriptSkipped } from '../db/messages-in.js';
 import { getInboundDb, getOutboundDb } from '../mailbox/sqlite/connection.js';

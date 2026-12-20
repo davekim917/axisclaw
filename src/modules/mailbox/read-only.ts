@@ -20,6 +20,10 @@ import { resolveInboundDbPath } from './host-inbound.js';
 import {
   countLiveSeriesRows,
   type DeliveredPost,
+  type DeliveryRecord,
+  getDeliveryRecord,
+  getInboundMessageState,
+  type InboundMessageState,
   getLatestTaskDeliveryRoute,
   getLatestTaskEvent,
   getLatestTaskRoutingStamp,
@@ -81,6 +85,8 @@ export interface InboundSessionRead {
   getTaskRowById(rowId: string): ScheduledTaskRow | null;
   hasMoveCancellationReceipt(receiptId: string): boolean;
   listDeliveredSince(since: string, limit: number): DeliveredPost[];
+  getDeliveryRecord(messageOutId: string): DeliveryRecord | null;
+  getInboundMessageState(id: string): InboundMessageState | null;
   hasTriggeredInboundRow(): boolean;
   listInboundHead(limit: number): MessageTailRow[];
   listInboundTail(limit: number): MessageTailRow[];
@@ -166,6 +172,8 @@ export function readSessionInbound<T>(
       getTaskRowById: (rowId) => getTaskRowById(db, rowId),
       hasMoveCancellationReceipt: (receiptId) => hasMoveCancellationReceipt(db, receiptId),
       listDeliveredSince: (since, limit) => listDeliveredSince(db, since, limit),
+      getDeliveryRecord: (messageOutId) => getDeliveryRecord(db, messageOutId),
+      getInboundMessageState: (id) => getInboundMessageState(db, id),
       hasTriggeredInboundRow: () => hasTriggeredInboundRow(db),
       listInboundHead: (limit) => listInboundHead(db, limit),
       listInboundTail: (limit) => listInboundTail(db, limit),

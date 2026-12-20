@@ -3,7 +3,15 @@ import os from 'os';
 import path from 'path';
 import { beforeEach, describe, expect, it } from 'vitest';
 
-import { _clearSecretsForTest, registerSecrets, registerSecretsFromEnv, scrubSecrets } from './secret-scrubber.js';
+import contextualSecretShapes from '../tests/fixtures/contextual-secret-shapes.json' with { type: 'json' };
+import knownSecretShapes from '../tests/fixtures/mcp-known-secret-shapes.json' with { type: 'json' };
+import {
+  _clearSecretsForTest,
+  containsSecret,
+  registerSecrets,
+  registerSecretsFromEnv,
+  scrubSecrets,
+} from './secret-scrubber.js';
 
 describe('secret-scrubber', () => {
   beforeEach(() => _clearSecretsForTest());
@@ -250,6 +258,83 @@ describe('secret-scrubber', () => {
     registerSecrets({ A: 'aaaaaaaa' });
     expect(scrubSecrets('')).toBe('');
   });
+});
+
+describe('credential shapes', () => {
+  beforeEach(() => _clearSecretsForTest());
+  const known = knownSecretShapes as Array<{ name: string; value: string; redactedOutbound?: boolean }>;
+  const contextual = contextualSecretShapes as Array<{ name: string; text: string; secret: string }>;
+
+  it.each(known.filter((shape) => shape.redactedOutbound !== false).map(({ name, value }) => [name, value]))(
+    'redacts and detects the vendor shape %s',
+    (_name, value) => {
+      const text = `seen: ${value} end`;
+      expect(scrubSecrets(text)).not.toContain(value);
+      expect(containsSecret(text)).toBe(true);
+    },
+  );
+
+  it.each([
+    ...known.filter((shape) => shape.redactedOutbound === false).map(({ name, value }) => [name, `seen: ${value} end`]),
+    ...contextual.map(({ name, text }) => [name, text]),
+  ])('detects %s, which only withholding acts on', (_name, text) => {
+    expect(containsSecret(text)).toBe(true);
+  });
+
+  it('detects a token used as a JSON key, which the JSON-preserving scrub leaves in place', () => {
+    const key = `ghp_${'Fx7'.repeat(8)}`;
+    expect(containsSecret(JSON.stringify({ [key]: 1 }))).toBe(true);
+  });
+
+  it('detects in linear time on 1 MB adversarial inputs', () => {
+    const size = 1 << 20;
+    const inputs = [
+      ` ${'aa:('.repeat(size / 4)}`,
+      'a: '.repeat(size / 3),
+      `${'x'.repeat(63)}:`.repeat(size / 64),
+      'token is '.repeat(size / 9),
+      'A9b'.repeat(size / 3),
+      '| a | '.repeat(size / 6),
+      `${'a.'.repeat(size / 2)}:`,
+      '"a":'.repeat(size / 4),
+      '--passwordx '.repeat(size / 12),
+      `a://${'b'.repeat(size)}`,
+    ];
+    for (const text of inputs) {
+      const started = performance.now();
+      containsSecret(text);
+      expect(performance.now() - started, text.slice(0, 12)).toBeLessThan(5_000);
+    }
+  });
+
+  it('detects a registered value in any form', () => {
+    registerSecrets({ FIXTURE_SERVICE_KEY: 'opaque-value-without-a-known-shape' });
+    expect(containsSecret('see opaque-value-without-a-known-shape here')).toBe(true);
+  });
+
+  it.each([
+    'Context tokens: 150k/200k',
+    'tokenizer: cl100k_base',
+    'credentials: /path/app1.json',
+    'secrets: github-app1',
+    'token: https://example.com/oauth2/token',
+    'the token is src/modules/oauth2/handler.ts',
+    'A note about -----BEGIN PRIVATE KEY----- markers, and the rest of it stays.',
+    'Bearer authentication failed for the proxy.',
+  ])('leaves ordinary text %j unredacted for delivery and logs', (text) => {
+    expect(scrubSecrets(text)).toBe(text);
+  });
+
+  it('keeps the query parameters after a redacted one', () => {
+    expect(scrubSecrets('see /cb?access_token=x1y2z3&next=/home')).toBe('see /cb?access_token=[REDACTED]&next=/home');
+  });
+
+  it.each(['Context tokens: 150k/200k', 'tokenizer: cl100k_base', 'max_tokens: 4096', 'The token is expired.'])(
+    'does not detect %j',
+    (text) => {
+      expect(containsSecret(text)).toBe(false);
+    },
+  );
 });
 
 describe('labelled passwords', () => {

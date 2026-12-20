@@ -75,6 +75,9 @@ describe('invoke-only skills named in chat', () => {
       expect(prompt).toContain('/pstack:reframe subscribers leave after onboarding');
       expect(prompt).toContain('<invoked-skill name="reframe" plugin="pstack" message=');
       expect(prompt).toContain('REFRAME_INSTRUCTIONS');
+      expect(prompt).toContain(
+        `Base directory for this skill: ${fs.realpathSync(path.join(plugins, 'pstack', 'skills', 'reframe'))}.`,
+      );
       expect(prompt).not.toContain('disable-model-invocation');
     },
   );
@@ -205,6 +208,19 @@ describe('invoke-only skills named in chat', () => {
         'reframe',
       );
     }
+  });
+
+  it('resolves an opencode2 command under the OpenCode sub-plugin rules', () => {
+    const subPlugin = path.join(plugins, 'bootstrap', 'plugins', 'orchestrate-agents');
+    fs.mkdirSync(path.join(subPlugin, 'skills', 'fan-out'), { recursive: true });
+    fs.writeFileSync(
+      path.join(subPlugin, 'skills', 'fan-out', 'SKILL.md'),
+      '---\nname: fan-out\ndescription: fan-out skill\ndisable-model-invocation: true\n---\nFAN_OUT\n',
+    );
+    const opts = { pluginsRoot: plugins, excludePlugins: splitExcludedPlugins([]) };
+    const resolve = (provider: string) => invokedSkillResolverFor(NO_NATIVE_SLASH, provider, opts);
+    expect(resolve('opencode')?.('/bootstrap:fan-out')?.name).toBe('fan-out');
+    expect(resolve('opencode2')?.('/bootstrap:fan-out')?.name).toBe('fan-out');
   });
 
   it('ties each invocation in a batch to its own message', () => {

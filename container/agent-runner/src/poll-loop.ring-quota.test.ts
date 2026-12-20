@@ -116,7 +116,7 @@ async function runUntil(provider: AgentProvider, predicate: () => boolean): Prom
 }
 
 describe('a rate limit on every credential is the account quota wall', () => {
-  it('keeps the primary error in chat when an old config names an isolated fallback', async () => {
+  it('keeps the primary error in chat when the config names an opencode2 fallback', async () => {
     _setConfigForTest({ provider: 'claude', providerFallback: { provider: 'OpenCode2' } });
     await runUntil(
       new RingProvider(['rate_limit', 'rate_limit']),

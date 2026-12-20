@@ -7,6 +7,7 @@
 import '../resources/index.js';
 import './slack-workspaces.js';
 import './storage.js';
+import './fleet-probe.js';
 import { registerResourceHelpCommands } from './help.js';
 
 registerResourceHelpCommands();

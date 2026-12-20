@@ -1,5 +1,8 @@
 {
   "executable": "/usr/local/bin/opencode2",
+  "catalog": "/usr/local/share/opencode2/models.json",
+  "catalogSha256": "02837072ab16286e0816f18192ada46430e2d5bed22ace979644ab43191a858d",
+  "schemaSha256": "40f07dda796d17101438f75d0273a71f23d9c39ef4c2ec901638fad9eed684c8",
   "state": "/opencode2-xdg",
   "managed": "/etc/opencode",
   "providers": "/app/src/providers",

@@ -225,7 +225,7 @@ async function main(): Promise<void> {
   // 2. Agent group + filesystem.
   const folder = `dm-with-${normalizeName(args.displayName)}`;
   const pickedProvider = process.env.NANOCLAW_PICKED_PROVIDER?.trim().toLowerCase();
-  const { ag, created } = await findOrCreateAgentGroup(folder, args.agentName, now);
+  const { ag, created } = await findOrCreateAgentGroup(folder, args.agentName, now, pickedProvider);
   await stampGroupProvider(ag, created, pickedProvider);
   stageGroupPersona(
     path.resolve(GROUPS_DIR, folder),

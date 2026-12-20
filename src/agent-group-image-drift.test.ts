@@ -47,6 +47,7 @@ const hooks = vi.hoisted(() => ({
   baseChecksParked: 0,
   baseChecks: 0,
   inspectFails: false,
+  restartRefs: new Set<string>(),
   baseInspectFails: false,
   /** Routes the drift check through the real predicate, over the fake labels and base ID below. */
   realCheck: false,
@@ -61,6 +62,7 @@ const hooks = vi.hoisted(() => ({
     this.recordedBase.clear();
     this.baseInspectFails = false;
     this.inspectFails = false;
+    this.restartRefs = new Set<string>();
     this.baseChecks = 0;
     this.baseCheckGate = null;
     this.baseChecksParked = 0;
@@ -144,6 +146,18 @@ vi.mock('./agent-runner-image-check.js', async (importOriginal) => {
       if (imageRef === CONTAINER_IMAGE && hooks.baseCheckGate) {
         hooks.baseChecksParked += 1;
         await hooks.baseCheckGate;
+      }
+      if (hooks.restartRefs.has(imageRef)) {
+        return {
+          ok: false,
+          imageRef,
+          expected: 'booted',
+          actual: 'pulled',
+          lookup: { kind: 'found' as const, value: 'pulled' },
+          retried: false,
+          remedy: 'restart' as const,
+          message: `agent-runner deps on ${imageRef} are the checkout's: restart the host`,
+        };
       }
       if (imageRef === CONTAINER_IMAGE ? hooks.baseInspectFails : hooks.inspectFails) {
         return {
@@ -241,6 +255,7 @@ import path from 'node:path';
 import BetterSqlite3 from 'better-sqlite3';
 
 import { resetDepsDriftCacheForTests } from './agent-runner-image-check.js';
+import { CONTAINER_IMAGE } from './config.js';
 import { requestContainerRebuild, MIN_RETRY_INTERVAL_MS } from './container-rebuild-watcher.js';
 import {
   _agentGroupImageRebuildForTesting,
@@ -478,6 +493,33 @@ describe('a drifted per-agent image rebuilds itself', () => {
     await sweepRetry(session);
 
     expect(_agentGroupImageRebuildForTesting('ag-drift-inspect')).toBeUndefined();
+    expect(hooks.builds).toEqual([]);
+  });
+
+  it('neither builds nor asks for a base rebuild when only a restart loads deps that match the image', async () => {
+    await seedGroup('ag-drift-restart');
+    const session = await seedSession('ag-drift-restart', 'sess-drift-restart');
+    hooks.restartRefs = new Set([agentGroupImageTag('ag-drift-restart'), CONTAINER_IMAGE]);
+
+    await sweepRetry(session);
+    await rebuildSettled('ag-drift-restart');
+
+    expect(hooks.spawned.has(session.id)).toBe(false);
+    expect(_agentGroupImageRebuildForTesting('ag-drift-restart')).toBeUndefined();
+    expect(vi.mocked(requestContainerRebuild)).not.toHaveBeenCalled();
+    expect(hooks.builds).toEqual([]);
+  });
+
+  it('does not rebuild a stale per-agent image while its base waits for a restart, nor ask for the base', async () => {
+    await seedGroup('ag-drift-base-restart');
+    const session = await seedSession('ag-drift-base-restart', 'sess-drift-base-restart');
+    hooks.restartRefs = new Set([CONTAINER_IMAGE]);
+
+    await sweepRetry(session);
+    await rebuildSettled('ag-drift-base-restart');
+
+    expect(hooks.spawned.has(session.id)).toBe(false);
+    expect(vi.mocked(requestContainerRebuild)).not.toHaveBeenCalled();
     expect(hooks.builds).toEqual([]);
   });
 

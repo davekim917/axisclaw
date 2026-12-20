@@ -1,9 +1,9 @@
-const ISOLATED_PROVIDER = 'opencode2';
+const NO_FALLBACK_PROVIDERS: ReadonlySet<string> = new Set(['opencode2', 'opencode']);
 
-function isIsolatedProvider(provider: string | null | undefined): boolean {
-  return provider?.trim().toLowerCase() === ISOLATED_PROVIDER;
+function isNoFallbackProvider(provider: string | null | undefined): boolean {
+  return NO_FALLBACK_PROVIDERS.has(provider?.trim().toLowerCase() ?? '');
 }
 
 export function eligibleFallback<T extends { provider: string }>(fallback: T | undefined): T | undefined {
-  return isIsolatedProvider(fallback?.provider) ? undefined : fallback;
+  return isNoFallbackProvider(fallback?.provider) ? undefined : fallback;
 }

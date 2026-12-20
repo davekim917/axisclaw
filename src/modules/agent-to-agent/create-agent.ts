@@ -8,7 +8,7 @@
 import fs from 'fs';
 import path from 'path';
 
-import { GROUPS_DIR } from '../../config.js';
+import { DEFAULT_AGENT_PROVIDER, GROUPS_DIR } from '../../config.js';
 import { createAgentGroup, getAgentGroup, getAgentGroupByFolder, getAllAgentGroups } from '../../db/agent-groups.js';
 import { getDb } from '../../db/connection.js';
 import { getSession } from '../../db/sessions.js';
@@ -23,12 +23,20 @@ import { requestApproval, type ApprovalHandler } from '../approvals/index.js';
 import { createDestination, getDestinationByName, normalizeName } from './db/agent-destinations.js';
 import { writeDestinations } from './write-destinations.js';
 import { isOwnerOnly } from '../../owner-only.js';
-import { TEST_ONLY_AGENT_PROVIDERS } from '../../providers/provider-selection.js';
+import { retiredProviderRefusal } from '../../providers/provider-selection.js'; /** The runner's test-only providers; the container's MCP check is no trust boundary, so request and apply refuse them too. */
+export const TEST_ONLY_AGENT_PROVIDERS: ReadonlySet<string> = new Set(['mock']);
 
-export { TEST_ONLY_AGENT_PROVIDERS };
-
-/** Providers whose login sits in the container, which only the owner hands a new group, from the host. */
-const HOST_BOUND_AGENT_PROVIDERS: ReadonlySet<string> = new Set(['agy']);
+/** Providers a new group cannot spawn on until the operator does something on the host first, and what that is. */
+const HOST_BOUND_AGENT_PROVIDERS: ReadonlyMap<string, string> = new Map([
+  [
+    'agy',
+    'runs on a login only the operator hands a group, from the host. Create the agent on another provider and ask the operator to run /add-agy for it.',
+  ],
+  [
+    'opencode2',
+    'needs an MCP grant the operator adds for the new group on the host before its first spawn. Create the agent on another provider and ask the operator to switch it with ncl groups config update --provider opencode2.',
+  ],
+]);
 
 /** The spelling a spawn resolves the provider to, so a refusal and the stored value cannot disagree with it. */
 function normalizeProvider(provider: string | undefined): string | undefined {
@@ -39,9 +47,14 @@ function refuseTestOnlyProvider(provider: string | undefined): string | null {
   if (provider !== undefined && TEST_ONLY_AGENT_PROVIDERS.has(provider)) {
     return `create_agent failed: provider '${provider}' is test-only and cannot back a new agent.`;
   }
-  if (provider !== undefined && HOST_BOUND_AGENT_PROVIDERS.has(provider)) {
-    return `create_agent failed: provider '${provider}' runs on a login only the operator hands a group, from the host. Create the agent on another provider and ask the operator to run /add-${provider} for it.`;
+  const retired = retiredProviderRefusal(provider ?? DEFAULT_AGENT_PROVIDER);
+  if (retired) {
+    return provider === undefined
+      ? `create_agent failed: DEFAULT_AGENT_PROVIDER cannot stamp a new group: ${retired}`
+      : `create_agent failed: ${retired}`;
   }
+  const hostStep = provider === undefined ? undefined : HOST_BOUND_AGENT_PROVIDERS.get(provider);
+  if (hostStep) return `create_agent failed: provider '${provider}' ${hostStep}`;
   return null;
 }
 

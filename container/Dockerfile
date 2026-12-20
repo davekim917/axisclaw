@@ -34,7 +34,7 @@ ARG INSTALL_CJK_FONTS=false
 # Pin CLI versions for reproducibility. Bump deliberately — unpinned installs
 # mean every rebuild silently picks up the latest and can break in lockstep
 # across all users.
-ARG CLAUDE_CODE_VERSION=2.1.322
+ARG CLAUDE_CODE_VERSION=2.1.353
 # agent-browser stays below latest: from 0.42.0 through 0.45.0, a fresh launch
 # behind a credentialed proxy (the OneCLI gateway) sometimes leaves a second
 # blank tab active after a successful open, so the agent reads
@@ -441,6 +441,13 @@ RUN --mount=type=cache,target=/root/.npm \
     rm -rf /tmp/oc2 && \
     test "$(opencode2 --version)" = "opencode v${OPENCODE2_VERSION}" && \
     test "$(opencode --version)" = "${OPENCODE_VERSION}"
+
+# The models.dev catalog this OpenCode 2 release bundles, as its release workflow fetched it. The runner names it as
+# OpenCode's catalog file, which keeps OpenCode from reading a catalog cached in agent-writable state.
+RUN --mount=type=bind,source=opencode2-models.json.gz,target=/tmp/opencode2-models.json.gz \
+    install -d -m 0755 /usr/local/share/opencode2 && \
+    gunzip -c /tmp/opencode2-models.json.gz > /usr/local/share/opencode2/models.json && \
+    chmod 0444 /usr/local/share/opencode2/models.json
 
 # gws ships one prebuilt release binary per target triple, and its postinstall
 # picks *-unknown-linux-gnu on any glibc host. Upstream links that artifact

@@ -1,7 +1,9 @@
 /**
- * Agent-runner deps drift check. Runner source is bind-mounted live but node_modules are baked into the image, so
- * a new dependency without a rebuild crash-loops every fresh spawn silently. `container/build.sh` stamps a hash
- * of package.json + bun.lock as an image LABEL; a mismatch refuses the spawn with the rebuild command.
+ * Agent-runner deps drift check. Runner source is bind-mounted but node_modules are baked into the image, so a new
+ * dependency without a rebuild crash-loops every fresh spawn silently. `container/build.sh` stamps a hash of
+ * package.json + bun.lock as an image LABEL; a mismatch refuses the spawn. The hash it must match is the one this host
+ * booted with (agent-runner-source.ts), since spawns mount that boot's source: a pull alone moves nothing, and an image
+ * built from pulled deps waits for the restart that loads their source.
  *
  * A per-agent image (built FROM the base by install_packages) is also stale when the base it records in its
  * `nanoclaw.baseImageId` label is not the current base's image ID, or when it records none: a base change that is not
@@ -15,13 +17,13 @@
  * During a containerd image-index rewrite, `docker inspect` can return an empty label map (exit 0), which a
  * single-key read cannot tell from an unlabeled image; the whole map is read and an absent one gets one re-read.
  */
-import { createHash } from 'crypto';
 import { readFile, stat } from 'fs/promises';
 import { execFile } from 'child_process';
 import { promisify } from 'util';
 import * as path from 'path';
 
-import { CONTAINER_IMAGE, CONTAINER_IMAGE_BASE, REPO_ROOT } from './config.js';
+import { agentRunnerDepsHash, agentRunnerPackageDir, bootAgentRunnerDepsHash } from './agent-runner-source.js';
+import { CONTAINER_IMAGE, CONTAINER_IMAGE_BASE } from './config.js';
 import { CONTAINER_RUNTIME_BIN } from './container-runtime.js';
 
 const execFileAsync = promisify(execFile);
@@ -30,8 +32,8 @@ const LABEL_KEY = 'nanoclaw.agentRunnerDepsHash';
 export const BASE_IMAGE_ID_LABEL = 'nanoclaw.baseImageId';
 /** The Codex CLI version container/Dockerfile installs; a per-agent image inherits it from its base. */
 const CODEX_VERSION_LABEL = 'nanoclaw.codexVersion';
-const PKG_PATH = path.join(REPO_ROOT, 'container/agent-runner/package.json');
-const LOCK_PATH = path.join(REPO_ROOT, 'container/agent-runner/bun.lock');
+const pkgPath = (): string => path.join(agentRunnerPackageDir(), 'package.json');
+const lockPath = (): string => path.join(agentRunnerPackageDir(), 'bun.lock');
 
 export type LabelLookup =
   | { kind: 'found'; value: string }
@@ -48,6 +50,8 @@ export interface DepsDriftCheck {
   lookup: LabelLookup;
   retried: boolean;
   message: string;
+  /** Restart: the image matches the checkout's deps, not the ones this host booted with, so a rebuild changes nothing. */
+  remedy?: 'restart';
   /** From the same label read; null when the image carries none (built before the label existed). */
   codexVersion: string | null;
 }
@@ -92,7 +96,7 @@ export const DEPS_DRIFT_CACHE_TTL_MS = 60_000;
 const okResultCache = new Map<string, CachedDriftCheck>();
 
 async function currentDepsFileFingerprint(): Promise<DepsFileFingerprint> {
-  const [pkgStat, lockStat] = await Promise.all([stat(PKG_PATH), stat(LOCK_PATH)]);
+  const [pkgStat, lockStat] = await Promise.all([stat(pkgPath()), stat(lockPath())]);
   return {
     pkgMtimeMs: pkgStat.mtimeMs,
     pkgSize: pkgStat.size,
@@ -115,18 +119,10 @@ export function resetDepsDriftCacheForTests(): void {
   inFlightChecks.clear();
 }
 
-async function fileSha256Hex(p: string): Promise<string> {
-  const buf = await readFile(p);
-  return createHash('sha256').update(buf).digest('hex');
-}
-
-/** sha256(sha256(package.json) || sha256(bun.lock)), 16 hex chars; must stay byte-identical to container/build.sh. */
+/** The checkout's agent-runner deps hash as the files stand now. */
 export async function computeAgentRunnerDepsHash(): Promise<string> {
-  const [pkgHash, lockHash] = await Promise.all([fileSha256Hex(PKG_PATH), fileSha256Hex(LOCK_PATH)]);
-  return createHash('sha256')
-    .update(pkgHash + lockHash)
-    .digest('hex')
-    .slice(0, 16);
+  const [pkg, lock] = await Promise.all([readFile(pkgPath()), readFile(lockPath())]);
+  return agentRunnerDepsHash(pkg, lock);
 }
 
 /**
@@ -215,12 +211,14 @@ export async function readImageCodexVersion(
 }
 
 /** The base image's current ID, as `docker inspect` reports it: what a per-agent build records and a check compares. */
-export async function readBaseImageId(inspectId: InspectRunner = dockerInspectId): Promise<LabelLookup> {
+export function readBaseImageId(inspectId: InspectRunner = dockerInspectId): Promise<LabelLookup> {
+  return readImageId(CONTAINER_IMAGE, inspectId);
+}
+
+export async function readImageId(imageRef: string, inspectId: InspectRunner = dockerInspectId): Promise<LabelLookup> {
   try {
-    const id = (await inspectId(CONTAINER_IMAGE)).trim();
-    return id
-      ? { kind: 'found', value: id }
-      : { kind: 'inspect-error', reason: `empty image ID for ${CONTAINER_IMAGE}` };
+    const id = (await inspectId(imageRef)).trim();
+    return id ? { kind: 'found', value: id } : { kind: 'inspect-error', reason: `empty image ID for ${imageRef}` };
   } catch (err) {
     return inspectFailure(err);
   }
@@ -311,7 +309,11 @@ async function performDriftCheck(
     return cached.result;
   }
 
-  const [expected, first] = await Promise.all([computeAgentRunnerDepsHash(), lookupImageLabels(imageRef, inspect)]);
+  const booted = bootAgentRunnerDepsHash();
+  const [expected, first] = await Promise.all([
+    booted ?? computeAgentRunnerDepsHash(),
+    lookupImageLabels(imageRef, inspect),
+  ]);
 
   // Exactly one re-read: a genuinely unlabeled image must still refuse, and the spawn path must not poll.
   let labels = first;
@@ -322,6 +324,8 @@ async function performDriftCheck(
     labels = await lookupImageLabels(imageRef, inspect);
   }
   const lookup = labels.deps;
+  const checkoutHash =
+    booted !== null && lookup.kind === 'found' && lookup.value !== expected ? await computeAgentRunnerDepsHash() : null;
 
   const depsResult: Omit<DepsDriftCheck, 'codexVersion'> = ((): Omit<DepsDriftCheck, 'codexVersion'> => {
     switch (lookup.kind) {
@@ -376,6 +380,18 @@ async function performDriftCheck(
       }
       case 'found': {
         const actual = lookup.value;
+        if (actual !== expected && actual === checkoutHash) {
+          return {
+            ok: false,
+            imageRef,
+            expected,
+            actual,
+            lookup,
+            retried,
+            remedy: 'restart',
+            message: `agent-runner deps on ${imageRef} (${actual}) are the checkout's, newer than the ${expected} this host booted with and mounts: restart the host to load the matching runner source; rebuilding the image changes nothing.`,
+          };
+        }
         if (actual !== expected) {
           return {
             ok: false,

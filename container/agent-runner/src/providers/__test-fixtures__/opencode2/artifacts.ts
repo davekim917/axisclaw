@@ -1,4 +1,7 @@
+import { execFileSync } from 'node:child_process';
+import fs from 'node:fs';
 import path from 'node:path';
+import layout from '../../opencode2-layout.json' with { type: 'json' };
 
 const version = '2.5.1';
 const binaries = {
@@ -21,4 +24,29 @@ export function cliArtifact() {
       if (actual !== integrity) throw new Error(`Integrity mismatch for ${name}@${version}`);
     },
   };
+}
+
+export function imagePaths(root: string): [string, string][] {
+  const { file, verify } = cliArtifact();
+  const archive = fs.readFileSync(file);
+  verify(archive);
+  execFileSync('/usr/bin/tar', ['-xzf', '-', '--strip-components=1', '--no-same-owner', 'package/bin/opencode'], {
+    cwd: root,
+    input: archive,
+    env: { PATH: '/usr/bin:/bin' },
+    timeout: 30000,
+  });
+  const bin = path.join(root, 'local-bin');
+  fs.mkdirSync(bin);
+  fs.copyFileSync(path.join(root, 'bin/opencode'), path.join(bin, path.basename(layout.executable)));
+  fs.chmodSync(path.join(bin, path.basename(layout.executable)), 0o755);
+  const share = path.dirname(path.dirname(layout.catalog));
+  const catalog = path.join(root, 'share', path.relative(share, layout.catalog));
+  fs.mkdirSync(path.dirname(catalog), { recursive: true });
+  const vendored = path.resolve(import.meta.dir, '../../../../../opencode2-models.json.gz');
+  fs.writeFileSync(catalog, Bun.gunzipSync(fs.readFileSync(vendored)));
+  return [
+    [bin, path.dirname(layout.executable)],
+    [path.join(root, 'share'), share],
+  ];
 }

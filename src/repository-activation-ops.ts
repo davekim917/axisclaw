@@ -3,12 +3,10 @@
  * (src/repository-activation-sandbox-entry.ts): a legacy checkout is agent-writable, so its Git never runs on the
  * host. The host keeps the decisions and the file moves (src/repository-activation.ts).
  */
-import { execFileSync } from 'child_process';
 import fs from 'fs';
 import path from 'path';
 
-import { repositoryFilterNames } from './checkout-proof.js';
-import { safeGitArgs, safeGitEnv } from './safe-git.js';
+import { gitBytes } from './sandbox-git.js';
 
 export interface LegacyCheckout {
   repo: string;
@@ -44,31 +42,6 @@ export type ActivationResult =
   | { op: 'classify'; checkout: LegacyCheckout }
   | { op: 'prepare'; refused: string | null; prepared: PreparedCheckout | null }
   | { op: 'inspect-canonical'; origin: string | null; head: string; residue: string[] };
-
-const MAX_GIT_OUTPUT = 256 * 1024 * 1024;
-const filterNames = new Map<string, string[]>();
-
-/** The checkout's own filter drivers, neutralised on every call: they are programs the checkout's writers chose. */
-function filtersOf(cwd: string): string[] {
-  let names = filterNames.get(cwd);
-  if (!names) {
-    const read = repositoryFilterNames(cwd, safeGitEnv());
-    if (read === null) throw new Error(`cannot read the filter drivers configured in ${cwd}`);
-    names = read;
-    filterNames.set(cwd, names);
-  }
-  return names;
-}
-
-function gitBytes(cwd: string, args: string[], timeout: number): Buffer {
-  return execFileSync('git', safeGitArgs(['-C', cwd, ...args], undefined, filtersOf(cwd)), {
-    encoding: 'buffer',
-    env: safeGitEnv(),
-    stdio: ['ignore', 'pipe', 'pipe'],
-    timeout,
-    maxBuffer: MAX_GIT_OUTPUT,
-  });
-}
 
 function gitRaw(cwd: string, args: string[], timeout: number): string {
   return gitBytes(cwd, args, timeout).toString('utf8');

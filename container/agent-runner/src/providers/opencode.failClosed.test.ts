@@ -43,6 +43,7 @@ function stubGuardPresent(present: boolean): void {
 }
 
 const savedEnv = {
+  OPENCODE_CONFIG_DIR: process.env.OPENCODE_CONFIG_DIR,
   NO_PROXY: process.env.NO_PROXY,
   no_proxy: process.env.no_proxy,
   OPENCODE_SMALL_MODEL: process.env.OPENCODE_SMALL_MODEL,
@@ -91,6 +92,25 @@ describe('buildOpenCodeConfig — fail-closed guard (F1)', () => {
     for (const [category, action] of Object.entries(OPENCODE_PERMISSIONS)) {
       if (category === 'question') continue;
       expect(action).toBe('allow');
+    }
+  });
+
+  it('denies the model each invoke-only skill in a root OpenCode 1.x loads skills from', () => {
+    stubGuardPresent(true);
+    const config = fs.mkdtempSync(path.join(os.tmpdir(), 'oc-skill-permission-'));
+    try {
+      for (const [name, flag] of [
+        ['manual-step', 'disable-model-invocation: true\n'],
+        ['auto-step', ''],
+      ]) {
+        fs.mkdirSync(path.join(config, 'skill', name), { recursive: true });
+        fs.writeFileSync(path.join(config, 'skill', name, 'SKILL.md'), `---\nname: ${name}\ndescription: d\n${flag}---\nbody\n`);
+      }
+      process.env.OPENCODE_CONFIG_DIR = config;
+      const cfg = buildOpenCodeConfig({}, {}) as { permission?: Record<string, unknown> };
+      expect(cfg.permission?.skill).toEqual({ '*': 'allow', 'manual-step': 'deny' });
+    } finally {
+      fs.rmSync(config, { recursive: true, force: true });
     }
   });
 

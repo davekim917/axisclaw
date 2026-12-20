@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # `codex exec` with guarded usage-limit rotation through eligible accounts.
 #
-#   codex-exec.sh [--prompt-file <file>|-] [--] <codex exec arguments…>
+#   codex-exec.sh [--prompt-file <file>|-] [--require-tools] [--] <codex exec arguments…>
 #   codex-exec.sh --start-home [--same-store] [--for-thread <thread-id>] [--] [codex arguments…]
 #   codex-exec.sh --record-thread <thread-id>
 #   codex-exec.sh --check-fallback [--] [codex exec arguments…]
@@ -142,7 +142,12 @@
 # limit, when the first hit it after taking an action or left no rollout to
 # show it took none (--ephemeral; a rerun could repeat it), or when no usable
 # fallback account exists (the same meaning as `codex-review.sh wait` exit 13:
-# use a non-Codex frontier reviewer).
+# use a non-Codex frontier reviewer). 14 when three attempts in a row, one run and
+# two reruns in fresh sessions on the same account, each ended with no tool call
+# and (unless --require-tools) an answer saying it could not run or read anything,
+# or at once when --require-tools cannot confirm a tool call from the rollout; stdout and any
+# --output-last-message file are left empty, so the refusal cannot be posted as a
+# review.
 set -uo pipefail
 
 prompt_file=""
@@ -158,6 +163,7 @@ locate_thread=""
 for_thread=""
 record_thread=""
 same_store=0
+require_tools=0
 limit_message=""
 use_account=""
 while [ $# -gt 0 ]; do
@@ -166,6 +172,7 @@ while [ $# -gt 0 ]; do
       [ $# -ge 2 ] || { echo "codex-exec: --prompt-file needs a file" >&2; exit 2; }
       prompt_file="$2"; shift 2 ;;
     --start-home) start_home_only=1; shift ;;
+    --require-tools) require_tools=1; shift ;;
     --check-fallback) check_fallback_only=1; shift ;;
     --mark-limited | --move-thread | --wait-released | --locate-thread | --for-thread | --record-thread | --message | --use)
       [ $# -ge 2 ] && [ -n "$2" ] || { echo "codex-exec: $1 needs a value" >&2; exit 2; }
@@ -280,12 +287,15 @@ if [ "$ensure_home_only" -eq 1 ]; then
   exit 0
 fi
 
-# codex prints a failed turn as `ERROR: <message>` on stderr and exits 1; the
-# prompt is echoed to stderr too, so only an ERROR line counts. Under --json the
+# codex prints a failed turn as `ERROR: <message>` on stderr and exits 1, after
+# echoing the prompt there, so only the last ERROR line counts. Under --json the
 # failure is a `turn.failed` event on stdout instead. Every usage-limit sentence
-# in the codex CLI starts "You've hit your usage limit", so only a message that
-# starts so counts, never a tool's output that merely contains the words; where
-# the failure carries codex's structured error kind, that kind decides.
+# in the codex CLI starts "You've hit your usage limit", and a workspace with no
+# credits left or at its spend cap fails with "Your workspace is out of credits",
+# "You're out of credits" or "You hit your spend cap", which leave the account as
+# spent; only a failure message that starts with one of these counts. Where the
+# failure carries codex's structured error kind, stderr is not read: a usage-limit
+# kind, or codex's own failure message naming a spent account, decides.
 # limit.cjs match|reset <err> <out>: match exits 0 on a usage-limit failure;
 # reset prints the epoch its "try again at" names, or exits 1.
 limit_js() {
@@ -295,7 +305,7 @@ limit_js() {
 const fs = require('fs');
 const [mode, errFile, outFile] = process.argv.slice(2);
 const strip = (s) => s.replace(/\x1b\[[0-9;]*m/g, '');
-const LIMIT = /^You['\u{2019}]ve hit your usage limit/u;
+const LIMIT = /^(?:You['\u{2019}]ve hit your usage limit|Your workspace is out of credits|You['\u{2019}]re out of credits|You hit your spend cap)/u;
 const kindOf = (error) => {
   for (const [key, value] of Object.entries(error ?? {})) {
     if (/^codex_?error_?info$/i.test(key)) return value;
@@ -308,14 +318,20 @@ const failures = lines.flatMap((l) => {
   try { return [JSON.parse(l).error ?? {}]; } catch { return []; }
 });
 const structured = failures.filter((error) => kindOf(error) !== undefined && kindOf(error) !== null);
-const errors = structured.length ? [] : strip(fs.readFileSync(errFile, 'utf8'))
-  .split('\n')
-  .flatMap((l) => (l.startsWith('ERROR: ') && LIMIT.test(l.slice(7)) ? [l.slice(7)] : []));
-// A structured kind, where codex gives one, decides alone; else codex's own words.
+// Only codex's last ERROR line is its own failure: the prompt is echoed to stderr first and may quote an old one.
+const lastError = structured.length
+  ? undefined
+  : strip(fs.readFileSync(errFile, 'utf8'))
+      .split('\n')
+      .filter((l) => l.startsWith('ERROR: '))
+      .at(-1);
+const errors = lastError !== undefined && LIMIT.test(lastError.slice(7)) ? [lastError.slice(7)] : [];
+// A structured usage-limit kind, or codex's own failure message naming a spent account.
 const failed = (structured.length ? structured : failures).flatMap((error) => {
   const kind = kindOf(error);
   if (kind !== undefined && kind !== null) {
-    return typeof kind === 'string' && /^usage_?limit_?exceeded$/i.test(kind) ? [String(error.message ?? '')] : [];
+    if (typeof kind === 'string' && /^usage_?limit_?exceeded$/i.test(kind)) return [String(error.message ?? '')];
+    return typeof error.message === 'string' && LIMIT.test(error.message) ? [error.message] : [];
   }
   return typeof error.message === 'string' && LIMIT.test(error.message) ? [error.message] : [];
 });
@@ -347,10 +363,10 @@ usage_limited() {
   esac
   # Without node or bun: a --json failure decides from stdout alone.
   if grep -q '^{"type":"turn\.failed"' "$work/out"; then
-    grep -q -E '^\{"type":"turn\.failed","error":\{"message":"You.ve hit your usage limit' "$work/out"
+    grep -q -E '^\{"type":"turn\.failed","error":\{"message":"(You.ve hit your usage limit|Your workspace is out of credits|You.re out of credits|You hit your spend cap)' "$work/out"
     return
   fi
-  sed $'s/\x1b\\[[0-9;]*m//g' "$work/err" | grep -q -E "^ERROR: You've hit your usage limit"
+  sed $'s/\x1b\\[[0-9;]*m//g' "$work/err" | grep '^ERROR: ' | tail -n 1 | grep -q -E "^ERROR: (You've hit your usage limit|Your workspace is out of credits|You.re out of credits|You hit your spend cap)"
 }
 
 # A mark lasts until the usage-limit message's "try again at" time, at most a
@@ -481,6 +497,8 @@ resumes=0
 resume_cmd=""
 json=0
 ephemeral=0
+structured=0
+last_message_files=()
 scan_args() {
   local positional=0
   while [ $# -gt 0 ]; do
@@ -491,7 +509,18 @@ scan_args() {
         [ $# -ge 2 ] || { probe_reproducible=0; return 0; }
         probe_args+=("$1" "$2"); shift 2 ;;
       --config=*|--enable=*|--disable=*|--strict-config) probe_args+=("$1"); shift ;;
-      -m|--model|-s|--sandbox|-i|--image|-o|--output-last-message|--output-schema|--color)
+      -o|--output-last-message)
+        [ $# -ge 2 ] || { probe_reproducible=0; return 0; }
+        last_message_files+=("$(invoked_path "$2")")
+        shift 2 ;;
+      --output-last-message=*) last_message_files+=("$(invoked_path "${1#--output-last-message=}")"); shift ;;
+      -o?*) last=${1#-o}; last_message_files+=("$(invoked_path "${last#=}")"); shift ;;
+      --output-schema)
+        [ $# -ge 2 ] || { probe_reproducible=0; return 0; }
+        structured=1
+        shift 2 ;;
+      --output-schema=*) structured=1; shift ;;
+      -m|--model|-s|--sandbox|-i|--image|--color)
         [ $# -ge 2 ] || { probe_reproducible=0; return 0; }
         shift 2 ;;
       --json) json=1; shift ;;
@@ -502,7 +531,7 @@ scan_args() {
         shift 2 ;;
       --base=*|--commit=*|--title=*) shift ;;
       --ephemeral) ephemeral=1; shift ;;
-      --model=*|--sandbox=*|--image=*|--output-last-message=*|--output-schema=*|--color=*|--skip-git-repo-check) shift ;;
+      --model=*|--sandbox=*|--image=*|--color=*|--skip-git-repo-check) shift ;;
       # Sandbox and approvals only; codex 0.163's hook dispatch never reads them.
       --yolo|--dangerously-bypass-approvals-and-sandbox) shift ;;
       # codex 0.163 runs no user or plugin hook under it (their trust lives in the
@@ -695,6 +724,14 @@ pin_model() {
 }
 pin_model "$@" || exit 2
 set -- "${run_args[@]}"
+if [ "$require_tools" -eq 1 ] && [ "$ephemeral" -eq 1 ]; then
+  echo "codex-exec: --require-tools reads the run's rollout, which --ephemeral does not write" >&2
+  exit 2
+fi
+if [ "$require_tools" -eq 1 ] && [ "$passthrough" -eq 1 ]; then
+  echo "codex-exec: --require-tools checks a new exec run; resume, fork and help run codex unchecked" >&2
+  exit 2
+fi
 
 hook_set() {
   local js
@@ -858,7 +895,7 @@ trap 'rm -rf "$work"' EXIT
 cat >"$work/actions.cjs" <<'JS'
 const fs = require('fs');
 const [id, ...files] = process.argv.slice(2);
-const inert = (t) => ['message', 'reasoning', 'agent_message', 'web_search_call'].includes(t) || /_output$/.test(t);
+const inert = (t) => ['message', 'reasoning', 'agent_message', 'web_search_call', 'additional_tools'].includes(t) || /_output$/.test(t);
 let matched = 0;
 let acted = 0;
 for (const file of files) {
@@ -873,23 +910,140 @@ for (const file of files) {
 if (matched === 0) process.exit(2);
 console.log(acted);
 JS
+attempt_session() {
+  if [ "$json" -eq 1 ]; then
+    sed -n -E 's/^\{"type":"thread\.started","thread_id":"([0-9a-f-]{36})".*/\1/p' "$work/out" | head -1
+  else
+    sed $'s/\x1b\\[[0-9;]*m//g' "$work/err" | sed -n -E 's/^session id: ([0-9a-f-]{36})$/\1/p' | head -1
+  fi
+}
+attempt_rollouts() {
+  find "$1/sessions/" -name 'rollout-*.jsonl' -newer "$work/start" -print0 2>/dev/null
+}
 attempt_actions() {
   local js id count
   local rollouts=()
   [ "$ephemeral" -eq 0 ] || { echo unknown; return; }
   js=$(command -v node || command -v bun) || { echo unknown; return; }
-  if [ "$json" -eq 1 ]; then
-    id=$(sed -n -E 's/^\{"type":"thread\.started","thread_id":"([0-9a-f-]{36})".*/\1/p' "$work/out" | head -1)
-  else
-    id=$(sed $'s/\x1b\\[[0-9;]*m//g' "$work/err" | sed -n -E 's/^session id: ([0-9a-f-]{36})$/\1/p' | head -1)
-  fi
+  id=$(attempt_session)
   [ -n "$id" ] || { echo unknown; return; }
-  mapfile -d '' rollouts < <(find "$1/sessions/" -name 'rollout-*.jsonl' -newer "$work/start" -print0 2>/dev/null)
+  mapfile -d '' rollouts < <(attempt_rollouts "$1")
   if count=$("$js" "$work/actions.cjs" "$id" "${rollouts[@]}" 2>/dev/null); then
     echo "$count"
   else
     echo unknown
   fi
+}
+
+# A Codex model can end a turn with no tool call and an answer saying it could not
+# run or read anything, though every tool was offered; such an answer would read
+# as a review that inspected nothing. refused.cjs strict|heuristic <id> <rollouts…>
+# exits 0, printing the start of the answer, when the session and any sub-agent
+# rollout hold no response_item ending in _call and no unparseable line, and, in
+# heuristic mode, one sentence of the final answer mentions "tool access", or says
+# "I could not" (or opens the answer with "Unable to"/"Cannot") execute, run, read,
+# open, access, inspect, verify or use the shell/tools on a command, file, diff,
+# repository, worktree, head or similar object, or says it could not do so in this
+# session or for an unavailable shell/tool; the answer is not structured and
+# answers a prompt with no inline diff (such a prompt is answerable without
+# tools). --require-tools selects strict mode, for a caller whose prompt cannot be
+# answered without reading something: there only a parsed tool call lets the answer
+# stand, and a rollout that is missing, unreadable or holds an unparseable line
+# withholds it at once (exit 14, no rerun). Every other run gets the heuristic,
+# which lets the answer stand whenever it cannot read the rollout.
+cat >"$work/refused.cjs" <<'JS'
+const fs = require('fs');
+const [mode, id, ...files] = process.argv.slice(2);
+const CANNOT = "(?:not able to|unable to|can(?:no|['\u{2019}])?t|cannot|could(?:n['\u{2019}]t| not)|n['\u{2019}]t been able to)\\b";
+const VERB = "[^.\\n]{0,40}?\\b(?:execut(?:e|ed|ing|ion)|run(?:ning)?|read(?:ing)?|open(?:ing)?|access(?:ing)?|inspect(?:ing|ion)?|verify(?:ing)?|use (?:the )?(?:shell|tools?))\\b";
+const OBJECT = /\b(?:commands?|shell|diff|repo(?:sitory)?|worktree|checkout|files?|head|sha|tools?|workspace|source|tree|branch|PR|pull request)\b/iu;
+const FIRST_PERSON = new RegExp("(?:^|[\\s(*\"'])I\\b[^.\\n]{0,15}?" + CANNOT + VERB, 'u');
+const LEADING = new RegExp("^\\W*" + CANNOT + VERB, 'iu');
+const ANY = new RegExp(CANNOT + VERB, 'iu');
+const SESSION = /\b(?:this|the current) (?:session|turn|environment|context)\b/iu;
+const TOOL_ACCESS = /\btool access\b|\bno (?:shell|tool) access\b/iu;
+const UNAVAILABLE = /\b(?:shell|tool|command execution|filesystem)\b[^.\n]{0,40}\bunavailable\b/iu;
+const refusing = (sentence, first) =>
+  TOOL_ACCESS.test(sentence) ||
+  ((FIRST_PERSON.test(sentence) || (first && LEADING.test(sentence))) && OBJECT.test(sentence)) ||
+  ((SESSION.test(sentence) || UNAVAILABLE.test(sentence)) && ANY.test(sentence));
+const DIFF = /^(?:diff --git |@@ -\d)/m;
+let matched = 0;
+let calls = 0;
+let unparseable = 0;
+let prompt = '';
+let answer = '';
+for (const file of files) {
+  let text;
+  try {
+    text = fs.readFileSync(file, 'utf8');
+  } catch {
+    process.stdout.write('unreadable\n');
+    process.exit(0);
+  }
+  const lines = text.split('\n').filter((l) => l.trim()).map((l) => {
+    try { return JSON.parse(l); } catch { return null; }
+  });
+  const meta = lines.find((e) => e?.type === 'session_meta');
+  if (!meta || (meta.payload?.id !== id && meta.payload?.session_id !== id)) continue;
+  matched++;
+  const own = meta.payload?.id === id;
+  for (const e of lines) {
+    if (e === null) { unparseable++; continue; }
+    const p = e.payload ?? {};
+    if (e.type !== 'response_item') continue;
+    if (typeof p.type === 'string' && /_call$/.test(p.type)) calls++;
+    if (!own || p.type !== 'message') continue;
+    const content = (Array.isArray(p.content) ? p.content : []).map((c) => (typeof c?.text === 'string' ? c.text : '')).join('');
+    if (p.role === 'user') prompt = content;
+    if (p.role === 'assistant') answer = content;
+  }
+}
+// One line on stdout, exit 0: "stands", "refused<TAB>why", "missing" (no rollout of the session) or
+// "unreadable". Anything else, including a non-zero exit, is a reader failure.
+const say = (line) => { process.stdout.write(line + '\n'); process.exit(0); };
+if (matched === 0) say('missing');
+const said = answer.trim();
+const excerpt = said.replace(/\s+/g, ' ').slice(0, 200);
+if (calls > 0) say('stands');
+if (mode === 'strict') {
+  if (unparseable > 0) say('unreadable');
+  say('refused\t' + (excerpt || '(no answer)'));
+}
+if (unparseable > 0 || DIFF.test(prompt) || /^[[{]/.test(said) || !said.split(/(?<=[.!?])\s+|\n+/).some((sentence, i) => refusing(sentence, i === 0))) say('stands');
+say('refused\t' + excerpt);
+JS
+attempt_refused() {
+  local js id mode=heuristic status
+  local rollouts=()
+  [ "$ephemeral" -eq 0 ] || return 10
+  if [ "$require_tools" -eq 1 ]; then
+    mode=strict
+  elif [ "$structured" -eq 1 ]; then
+    return 10
+  fi
+  js=$(command -v node || command -v bun) || { [ "$mode" = strict ] && echo "no node or bun to read the rollout" && return 2; return 10; }
+  id=$(attempt_session)
+  [ -n "$id" ] || { [ "$mode" = strict ] && echo "no session id in codex's output" && return 2; return 10; }
+  mapfile -d '' rollouts < <(attempt_rollouts "$1")
+  local out=""
+  out=$("$js" "$work/refused.cjs" "$mode" "$id" "${rollouts[@]}" 2>/dev/null)
+  status=$?
+  if [ "$status" -eq 0 ]; then
+    case $out in
+      stands) return 10 ;;
+      refused$'\t'*) printf '%s\n' "${out#refused$'\t'}"; return 0 ;;
+    esac
+  fi
+  [ "$mode" = strict ] || return 10
+  if [ "$status" -eq 0 ] && [ "$out" = missing ]; then
+    echo "no rollout of this session"
+  elif [ "$status" -eq 0 ] && [ "$out" = unreadable ]; then
+    echo "its rollout could not be read"
+  else
+    echo "the rollout reader failed (exit $status)"
+  fi
+  return 2
 }
 
 if [ "$prompt_file" = - ]; then
@@ -1273,11 +1427,41 @@ elif ! host_runtime && counts_limited "$current" && next=$(fallback_home "$curre
   current=$next
 fi
 tried=()
+refusals=0
+refused_why="it said it could not use them"
+[ "$require_tools" -eq 0 ] || refused_why="--require-tools"
 while :; do
   : >"$work/start" || exit 1
   tried+=("$(account_of "$current")")
   attempt "$current" "$@"
   rc=$?
+  # attempt_refused: 0 refused, 10 the answer stands, 2 (or anything unexpected) unconfirmed.
+  verdict=10
+  [ "$rc" -eq 0 ] && { refused=$(attempt_refused "$current"); verdict=$?; }
+  case $verdict in
+    0 | 10) ;;
+    *) [ "$require_tools" -eq 1 ] || verdict=10 ;;
+  esac
+  if [ "$verdict" -ne 10 ]; then
+    # Emptied at once: a rerun that then fails or is killed must not leave the refused answer behind.
+    for out_file in "${last_message_files[@]}"; do
+      : >"$out_file" 2>/dev/null
+    done
+    if [ "$verdict" -ne 0 ]; then
+      [ -n "${refused:-}" ] || refused="the rollout reader failed (status $verdict)"
+      echo "codex-exec: --require-tools could not confirm a tool call in $current's run ($refused); its answer is withheld" >&2
+      echo "codex-exec: account=$current exit=14" >&2
+      exit 14
+    fi
+    if [ "$refusals" -lt 2 ]; then
+      refusals=$((refusals + 1))
+      echo "codex-exec: $current answered without a single tool call ($refused_why: \"$refused\"); rerunning in a fresh session on the same account ($refusals of 2)" >&2
+      continue
+    fi
+    echo "codex-exec: $current answered three times without a single tool call ($refused_why: \"$refused\"); its answer is withheld. Rerun later or use a non-Codex frontier reviewer" >&2
+    echo "codex-exec: account=$current exit=14" >&2
+    exit 14
+  fi
   if [ "$rc" -eq 0 ] || ! usage_limited; then
     finish "$current" "$rc"
   fi

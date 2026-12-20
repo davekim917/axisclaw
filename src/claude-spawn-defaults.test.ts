@@ -218,6 +218,8 @@ describe('claudeSpawnEnv', () => {
       'CLAUDE_CODE_FORK_SUBAGENT=0',
       '-e',
       'CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1',
+      '-e',
+      'CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG=1',
     ]);
   });
 
@@ -241,8 +243,9 @@ describe('claudeSpawnEnv', () => {
       CLAUDE_CODE_SUBAGENT_PROMPT_CACHE_TTL: '1h',
       CLAUDE_CODE_FORK_SUBAGENT: '0',
       CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: '1',
+      CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG: '1',
     });
-    expect(env).toHaveLength(24);
+    expect(env).toHaveLength(26);
   });
 
   it('claude_spawn_env_matches_the_live_fleet_baseline', () => {

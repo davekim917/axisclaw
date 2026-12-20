@@ -18,7 +18,9 @@ import path from 'path';
 import { deriveAttachmentName } from './attachment-naming.js';
 import { isSafeAttachmentName } from './attachment-safety.js';
 import type { OutboundFile } from './channels/adapter.js';
-import { DATA_DIR } from './config.js';
+import { bootstrapCheckoutPath, bootstrapInstalled } from './bootstrap-snapshot.js';
+import { DATA_DIR, GUARD_CORES } from './config.js';
+import { resolveGuardMode, type GuardMode } from './guard-mode.js';
 import { assertChannelRoutingConsistency } from './delivery.js';
 import { ensureRealDirectoryChain, unsafeChainEntry } from './fs-safety.js';
 import { isPathInside } from './inbox-safety.js';
@@ -125,13 +127,26 @@ export function removeSessionHostState(sessionPath: string): void {
  * Non-secret runner context. Takes the modes of `inbound.db` and the session dir, not upstream's 0700/0600: the
  * container runs as a different UID wherever `--user` is omitted and must be able to read it.
  */
-export function writeSessionContext(agentGroupId: string, sessionId: string, mailbox: unknown): void {
+/**
+ * What a runner on this host is told about guard cores, given whether bootstrap is installed: a published snapshot
+ * outlives a lost checkout, and otherwise the checkout entry and the recorded setting decide.
+ */
+export function hostGuardMode(bootstrap: boolean): GuardMode {
+  return bootstrap ? 'configured' : resolveGuardMode(bootstrapCheckoutPath(), GUARD_CORES);
+}
+
+export function writeSessionContext(
+  agentGroupId: string,
+  sessionId: string,
+  mailbox: unknown,
+  guardMode: GuardMode = hostGuardMode(bootstrapInstalled()),
+): void {
   const contextPath = sessionContextPath(agentGroupId, sessionId);
   const fileMode = existingMode(sessionMailboxPath({ agentGroupId, sessionId }, 'inbound'), 0o644);
   const dirMode = existingMode(sessionDir(agentGroupId, sessionId), 0o755);
   fs.mkdirSync(path.dirname(contextPath), { recursive: true });
   fs.chmodSync(path.dirname(contextPath), dirMode);
-  fs.writeFileSync(contextPath, JSON.stringify({ agentGroupId, sessionId, mailbox }));
+  fs.writeFileSync(contextPath, JSON.stringify({ agentGroupId, sessionId, mailbox, guardMode }));
   fs.chmodSync(contextPath, fileMode);
 }
 

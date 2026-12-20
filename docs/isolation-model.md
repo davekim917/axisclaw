@@ -47,7 +47,7 @@ edited or emptied home `hooks.json`, a user or project `enabled = false`, or a
 copied `auth.json` in a fresh home all still run the guard. The hook command
 starts bun by absolute path with a fixed `--config` and unsets bun's preload and
 inspector variables, and the runner loads guard cores only from their installed
-paths (`guard-core-paths.ts`). Each spawn's `hooks/list` check refuses a
+path (`guard-core.ts`). Each spawn's `hooks/list` check refuses a
 provider=codex session, and a peer runtime fails closed, when the system chain
 is missing or not dispatchable.
 

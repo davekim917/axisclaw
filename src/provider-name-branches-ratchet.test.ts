@@ -9,7 +9,7 @@ import { describe, expect, it } from 'vitest';
  * declaration; never raise one.
  */
 const PINNED: Record<string, number> = {
-  'src/claude-md-compose.ts': 3,
+  'src/claude-md-compose.ts': 2,
   'src/codex-accounts.ts': 1,
   'src/container-runner.ts': 5,
   'src/daily-summary.ts': 1,

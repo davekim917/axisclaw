@@ -24,6 +24,10 @@
       "reason": "Host and runner must agree on what an exclusion entry means; the two package trees share no modules, so the file is duplicated verbatim and src/plugin-exclusions-parity.test.ts fails on drift."
     },
     {
+      "files": ["src/codex-plugin-plan.ts", "container/agent-runner/src/codex-plugin-plan.ts"],
+      "reason": "The host installs into its own Codex homes from the registration plan a container session runs; the two package trees share no modules, so the file is duplicated verbatim and src/plugin-exclusions-parity.test.ts fails on drift."
+    },
+    {
       "files": ["src/plugin-mcp.ts", "container/agent-runner/src/plugin-mcp.ts"],
       "reason": "Plugin MCP server expansion, run by the runner for the providers it configures and by the host for agy's host-written MCP config; src/plugin-mcp-parity.test.ts fails unless the two differ only in their type import."
     },

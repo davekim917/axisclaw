@@ -3,9 +3,14 @@
 //   codex-hook-set.mjs <codex-home> [app-server config flags…]
 //     prints the hooks codex dispatches under that home: source, home-relative key, handler hash.
 //   codex-hook-set.mjs --discover <home> <bootstrap-checkout>
+//     prints every Bootstrap marketplace entry the home lists: whether it is enabled, and whether config.toml sets
+//     enabled = false for it (a person turned it off). That is the only opt-out codex leaves a record of: `codex
+//     plugin remove` (0.177) deletes the plugin's config table and cache, so a removed plugin looks never installed.
 //   codex-hook-set.mjs --refresh <home> <bootstrap-checkout> <plugin-names-json>
-//   codex-hook-set.mjs --reviewed <primary-home> <target-home> <installed-plugin-ids-json>
-//     updater mode: re-trust changed primary hooks or sync a backup, subject to the host review policy.
+//     installs each named plugin from the checkout through codex's native install.
+//   codex-hook-set.mjs --reviewed <home> <installed-plugin-ids-json>
+//     updater mode: trusts each enabled, untrusted or modified hook of the named Bootstrap plugins in the home's
+//     plugin cache. The updater names only plugins it verified byte-identical to canonical main and then refreshed.
 //   codex-hook-set.mjs --sync <from-home> <to-home> [app-server config flags…]
 //     trusts, under <to-home>, each user hooks.json or Bootstrap hook <from-home> already dispatches whose handler in <to-home> is enabled,
 //     byte-identical (same hash) and untrusted only; prints the rows it trusted. It never trusts a hook <from-home>
@@ -14,6 +19,7 @@ import { spawn } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import readline from 'node:readline';
+import { listedMarketplace, pluginChoices, trustRows, userLayerVersion } from './codex-discovery.mjs';
 import { assertHostCodexCredential } from './codex-home-guard.mjs';
 
 const marketplace = 'davekim917-bootstrap';
@@ -21,8 +27,12 @@ const discovering = process.argv[2] === '--discover';
 const refreshing = process.argv[2] === '--refresh';
 const reviewed = process.argv[2] === '--reviewed';
 const sync = reviewed || process.argv[2] === '--sync';
-const [from, to] = sync ? process.argv.slice(3, 5) : [process.argv[2], undefined];
-const installed = reviewed ? new Set(JSON.parse(process.argv[5])) : null;
+const [from, to] = reviewed
+  ? [process.argv[3], process.argv[3]]
+  : sync
+    ? process.argv.slice(3, 5)
+    : [process.argv[2], undefined];
+const installed = reviewed ? new Set(JSON.parse(process.argv[4])) : null;
 const flags = reviewed || refreshing || discovering ? [] : process.argv.slice(sync ? 5 : 3);
 if (!from || (sync && !to)) {
   console.error('usage: codex-hook-set.mjs [--sync <from-home>] <codex-home> [app-server config flags…]');
@@ -78,11 +88,6 @@ const dispatched = (hook) =>
   hook?.enabled === true && ['trusted', 'managed'].includes(String(hook.trustStatus).toLowerCase());
 
 const configRequest = { method: 'config/read', params: { includeLayers: true } };
-function userLayer(config, home) {
-  return config?.layers?.find(
-    (l) => l.name.type === 'user' && l.name.file === path.join(home, 'config.toml') && l.name.profile == null,
-  );
-}
 
 async function hooksOf(home, writable = false) {
   const requests = [{ method: 'hooks/list', params: {} }];
@@ -90,8 +95,7 @@ async function hooksOf(home, writable = false) {
   const results = await appServer(home, requests);
   const list = results.at(-1);
   const config = writable ? results[0] : undefined;
-  const layer = userLayer(config, home);
-  if (writable && !layer?.version) throw new Error('missing user config version');
+  const version = writable ? userLayerVersion(config, home) : undefined;
   if (!Array.isArray(list?.data)) throw new Error('hooks/list response has no data array');
   const prefixes = [home, fs.realpathSync(home)].map((dir) => `${dir.replace(/\/+$/, '')}/`);
   if (reviewed) {
@@ -106,7 +110,15 @@ async function hooksOf(home, writable = false) {
       const prefix = prefixes.find((p) => key.startsWith(p));
       return { hook, relativeKey: prefix ? key.slice(prefix.length) : key };
     });
-  return { entries, version: layer?.version };
+  return { entries, version };
+}
+
+function inside(file, dir) {
+  try {
+    return fs.realpathSync(file).startsWith(fs.realpathSync(dir) + path.sep);
+  } catch {
+    return false;
+  }
 }
 
 function syncSource(source, { hook, relativeKey }) {
@@ -124,23 +136,26 @@ function syncSource(source, { hook, relativeKey }) {
 }
 
 async function discover(home, repo) {
-  const [list] = await appServer(home, [{ method: 'plugin/list', params: { marketplaceKinds: ['local'] } }]);
-  if (list.marketplaceLoadErrors?.length)
-    throw new Error(
-      'marketplaceLoadErrors: ' +
-        list.marketplaceLoadErrors.map((e) => e.message + ' (' + e.marketplacePath + ')').join(', '),
-    );
-  const market = list.marketplaces.find((m) => m.name === marketplace);
+  const [config, answer] = await appServer(home, [
+    configRequest,
+    { method: 'plugin/list', params: { marketplaceKinds: ['local'] } },
+  ]);
+  const choices = pluginChoices(config, home);
+  const market = listedMarketplace(answer, marketplace);
   if (!market) return [];
   if (market.path !== path.join(repo, '.agents/plugins/marketplace.json'))
     throw new Error('unexpected Bootstrap marketplace path');
-  const plugins = market.plugins.filter((plugin) => plugin.enabled === true);
-  if (!plugins.length) return [];
-  for (const plugin of plugins) {
+  for (const plugin of market.plugins) {
     if (plugin.source.type !== 'local' || !plugin.source.path.startsWith(path.join(repo, 'plugins') + path.sep))
       throw new Error('unexpected Bootstrap source: ' + plugin.id);
   }
-  return plugins.map((p) => ({ name: p.name, id: p.id, directory: path.relative(repo, p.source.path) }));
+  return market.plugins.map((p) => ({
+    name: p.name,
+    id: p.id,
+    directory: path.relative(repo, p.source.path),
+    enabled: p.enabled,
+    disabled: choices.get(p.id) === false,
+  }));
 }
 
 async function refresh(home, repo, names) {
@@ -179,13 +194,10 @@ async function writeTrust(home, hooks, expectedVersion, issues) {
   if (!acknowledged) {
     try {
       const [config] = await appServer(home, [configRequest]);
-      const user = userLayer(config, home)?.config;
-      if (!user || typeof user !== 'object') throw new Error('missing user config layer');
+      const rows = trustRows(config, home);
       persisted = Object.keys(trust).filter((key) => {
-        const row = user.hooks?.state?.[key];
-        return (
-          row?.trusted_hash === trust[key].trusted_hash && row?.trusted_content_hash === trust[key].trusted_content_hash
-        );
+        const row = rows.get(key);
+        return row?.hash === trust[key].trusted_hash && row?.contentHash === trust[key].trusted_content_hash;
       });
       issues.push('User-layer trust after write error: ' + (persisted.join(', ') || 'none'));
     } catch (err) {
@@ -247,6 +259,7 @@ async function main() {
       market !== marketplace ||
       !installed.has(hook.pluginId) ||
       !hook.sourcePath?.startsWith(root + path.sep) ||
+      !inside(hook.sourcePath, root) ||
       !hook.key.startsWith(hook.pluginId + ':')
     )
       issues.push(relativeKey + ': outside refreshed Bootstrap plugins (manual approval)');
@@ -257,8 +270,6 @@ async function main() {
       !['modified', 'untrusted'].includes(hook.trustStatus)
     )
       issues.push(relativeKey + ': unexpected hook state or fingerprint');
-    else if (from === to ? hook.trustStatus !== 'modified' : !match)
-      issues.push(relativeKey + (from === to ? ': no prior trust' : ': no matching trusted primary hook'));
     else approved.push(entry);
   }
   const result = approved.length

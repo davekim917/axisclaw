@@ -149,6 +149,7 @@ describe('codex hook CLI fail-closed deny', () => {
   it.each([
     ['apply_patch', deny],
     ['Bash', deny],
+    ['Write', deny],
     ['view_image', { continue: true }],
   ])('answers %s when a module fails to load', (toolName, expected) => {
     const tree = treeWith({ 'codex-hooks/runner.ts': 'throw new Error("module did not load");\n' });

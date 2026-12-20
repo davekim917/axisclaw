@@ -17,8 +17,8 @@
  *                          (for packaged flows). Example: claude.
  *   NANOCLAW_SKIP          comma-separated step names to skip
  *                          (environment|container|onecli|auth|mounts|
- *                           service|cli-agent|timezone|channel|
- *                           verify|first-chat)
+ *                           guard-cores|service|cli-agent|timezone|
+ *                           channel|verify|first-chat)
  *
  * Timezone is auto-detected after the CLI agent step. UTC resolves are
  * confirmed with the user, and free-text replies fall through to a
@@ -44,6 +44,7 @@ import { currentUserName } from './lib/current-user.js';
 import { lingerWarning } from './lib/linger.js';
 import { offerClaudeOnFailure } from './lib/claude-handoff.js';
 import { setPickedProvider } from './lib/picked-provider.js';
+import { recordGuardCores } from './guard-cores.js';
 import { upsertEnvVar } from './set-env.js';
 import {
   applyToEnv,
@@ -421,6 +422,18 @@ async function main(): Promise<void> {
     );
     if (!res.ok) {
       await fail('mounts', "Couldn't write access rules.");
+    }
+  }
+
+  if (!skip.has('guard-cores')) {
+    const { value, recorded } = recordGuardCores();
+    setupLog.step('guard-cores', 'success', 0, { NANOCLAW_GUARD_CORES: value, RECORDED: recorded });
+    if (value === 'none') {
+      p.log.warn(
+        brandBody(
+          'No bootstrap plugin checkout at ~/plugins/bootstrap: Claude agents use their in-tree Bash checks, and Codex Bash and edits and pre-task scripts are refused. Clone the plugin there to judge them with its guard cores.',
+        ),
+      );
     }
   }
 

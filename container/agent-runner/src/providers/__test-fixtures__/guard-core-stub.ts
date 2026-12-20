@@ -1,5 +1,5 @@
 /**
- * Test stub for claude.ts's destructive-core delegation (loadCoreEvaluator).
+ * Test stub for claude.ts's destructive-core delegation.
  *
  * The REAL core (block-destructive-core.ts) lives in the bootstrap repo and its
  * verdict accuracy is validated there. This stub exists only to drive claude.ts's
@@ -7,8 +7,7 @@
  * verdict to a deny. Pointed at via setGuardCorePathsForTest({ destructive }).
  *
  * Each evaluator returns a deterministic verdict keyed on a sentinel string so a
- * test can prove the verdict came from THIS module (distinct reason text) rather
- * than the inline fallback.
+ * test can prove the verdict came from THIS module (distinct reason text).
  */
 export function evaluateSelfApproval(command: string): { action: 'allow' | 'block'; reason?: string } {
   if (command.includes('STUB_SELF_APPROVAL')) {

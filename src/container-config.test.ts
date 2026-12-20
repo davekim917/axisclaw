@@ -63,11 +63,26 @@ function writeGroupConfig(folder: string, content: object): void {
 }
 
 describe('workgroup and capability config', () => {
-  it('refuses an isolated fallback on creation or update without blocking repairs of an old file', async () => {
+  it('refuses a retired OpenCode 1.x fallback on creation and on update', async () => {
+    const folder = 'sample-retired-fallback';
+    const providerFallback = { provider: 'OpenCode' };
+    const config = readContainerConfig(folder);
+    expect(() => writeContainerConfig(folder, { ...config, providerFallback })).toThrow(
+      /OpenCode 1\.x\) can no longer be selected/,
+    );
+    writeContainerConfig(folder, config);
+    await expect(
+      updateContainerConfig(folder, (current) => {
+        current.providerFallback = providerFallback;
+      }),
+    ).rejects.toThrow(/OpenCode 1\.x\) can no longer be selected/);
+  });
+
+  it('refuses an opencode2 fallback on creation or update without blocking repairs of an old file', async () => {
     const folder = 'sample-fallback';
     const providerFallback = { provider: 'OpenCode2' };
     const config = readContainerConfig(folder);
-    expect(() => writeContainerConfig(folder, { ...config, providerFallback })).toThrow(/opencode2.*isolated tests/);
+    expect(() => writeContainerConfig(folder, { ...config, providerFallback })).toThrow(/opencode2.*providerFallback/);
     const file = path.join(GROUPS_DIR, folder, 'container.json');
     expect(fs.existsSync(file)).toBe(false);
     writeContainerConfig(folder, config);
@@ -76,7 +91,7 @@ describe('workgroup and capability config', () => {
       updateContainerConfig(folder, (current) => {
         current.providerFallback = providerFallback;
       }),
-    ).rejects.toThrow(/opencode2.*isolated tests/);
+    ).rejects.toThrow(/opencode2.*providerFallback/);
     expect(fs.readFileSync(file, 'utf8')).toBe(before);
     writeGroupConfig(folder, { providerFallback });
     await updateContainerConfig(folder, (current) => {

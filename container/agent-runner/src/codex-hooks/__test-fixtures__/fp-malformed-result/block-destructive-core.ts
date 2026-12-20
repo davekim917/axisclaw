@@ -17,3 +17,13 @@ export function consumeGateApproval(): boolean {
 export function runNanoclawGate(): 'approved' | 'denied' | 'timeout' {
   return 'denied';
 }
+
+export function evaluateSelfApproval(): { action: 'allow' } {
+  return { action: 'allow' };
+}
+export function evaluateSnowflakeConnector(): { action: 'allow' } {
+  return { action: 'allow' };
+}
+export function evaluateGitCloneDestination(): { action: 'allow' } {
+  return { action: 'allow' };
+}

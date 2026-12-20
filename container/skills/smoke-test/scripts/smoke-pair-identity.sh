@@ -199,7 +199,7 @@ pr_contract_source_sha() { # <run-dir> → sourceSha on stdout, empty if not PR-
   kind="$(jq -r '.ownershipKind // empty' <<<"$payload" 2>/dev/null)"
   [ "$kind" = "pr" ] || return 0
   source="$(jq -r '.sourceSha // empty' <<<"$payload" 2>/dev/null)"
-  if ! printf '%s' "$source" | grep -Eq '^[0-9a-f]{40}$'; then
+  if ! <<<"$source" grep -Eq '^[0-9a-f]{40}$'; then
     echo "REFUSED: PR completion contract at $contract has no valid 40-character sourceSha (exit 2)" >&2
     return 2
   fi
@@ -209,7 +209,7 @@ pr_contract_source_sha() { # <run-dir> → sourceSha on stdout, empty if not PR-
 stored_expected_source_sha() { # <identity.json> → validated sourceSha or empty
   local source
   source="$(jq -r '.expectedSourceSha // empty' "$1" 2>/dev/null)"
-  printf '%s' "$source" | grep -Eq '^[0-9a-f]{40}$' || return 0
+  <<<"$source" grep -Eq '^[0-9a-f]{40}$' || return 0
   printf '%s\n' "$source"
 }
 
@@ -440,13 +440,13 @@ PY
     use_frozen_pair "$F" refreeze
     require_services
     HIST_LEN="$(jq -r '(.history // []) | length' <<<"$OLD" 2>/dev/null || echo x)"
-    printf '%s' "$HIST_LEN" | grep -Eq '^[0-9]+$' || HIST_LEN=0
+    <<<"$HIST_LEN" grep -Eq '^[0-9]+$' || HIST_LEN=0
     if [ "$HIST_LEN" -ge 1 ]; then
       echo "REFUSED: this run already re-froze identity once — a second drift is BLOCKED, not re-frozen again (exit 4)" >&2
       exit 4
     fi
     OLD_GEN="$(jq -r '(.freezeGeneration // 1)' <<<"$OLD" 2>/dev/null || echo 1)"
-    printf '%s' "$OLD_GEN" | grep -Eq '^[0-9]+$' || OLD_GEN=1
+    <<<"$OLD_GEN" grep -Eq '^[0-9]+$' || OLD_GEN=1
     NEW_GEN=$(( OLD_GEN + 1 ))
     # Snapshot the contract's lane generations (header, REDISPATCH AFTER RE-FREEZE). A
     # contract that exists but cannot be read refuses: that is when this script knows least
@@ -522,7 +522,7 @@ PY
     EXPECTED_SOURCE_SHA="$CONTRACT_SOURCE_SHA"
     [ -n "$EXPECTED_SOURCE_SHA" ] || EXPECTED_SOURCE_SHA="$(stored_expected_source_sha "$F")"
     CUR_GEN="$(jq -r '(.freezeGeneration // 1)' "$F" 2>/dev/null || echo 1)"
-    printf '%s' "$CUR_GEN" | grep -Eq '^[0-9]+$' || CUR_GEN=1
+    <<<"$CUR_GEN" grep -Eq '^[0-9]+$' || CUR_GEN=1
     if [ "$1" = finish ]; then
       # Redispatch after re-freeze (header). Checked first, because it names the remedy the
       # journal checks below cannot see. With no re-freeze this reads nothing but

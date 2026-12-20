@@ -140,19 +140,74 @@ function filterNamesFrom(configArgs: string[], timeoutMs = 10_000): string[] {
   return parseFilterKeys(output);
 }
 
-export function safeGitConfigGet(configPath: string, key: string): string | null {
-  const stat = fs.lstatSync(configPath);
-  if (stat.isSymbolicLink() || !stat.isFile()) throw new Error(`unsafe Git config path: ${configPath}`);
+/** Agent-written config is at most this large; a bigger file is refused, not parsed. */
+const CONFIG_MAX_BYTES = 1024 * 1024;
+/** Config reads see no user, system or global config: only the bytes they are given. */
+const CONFIG_READ_ENV = { HOME: '/nonexistent' };
+
+/**
+ * Reads one config file's bytes through a descriptor opened without following a link or blocking on a FIFO, checks
+ * that descriptor is a regular file under the cap, and hands Git the bytes on stdin. Git parses them with
+ * `--no-includes`: it opens no path the config names and runs nothing it names.
+ */
+function gitConfigOf(configPath: string, args: readonly string[]): string {
+  const fd = fs.openSync(configPath, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK);
+  let bytes: Buffer;
   try {
-    return execFileSync('git', ['config', '--file', configPath, '--no-includes', '--get', key], {
-      encoding: 'utf8',
-      env: safeGitEnv(),
-      stdio: ['ignore', 'pipe', 'pipe'],
-      timeout: 10_000,
-    }).trim();
+    const stat = fs.fstatSync(fd);
+    if (!stat.isFile()) throw new Error(`unsafe Git config path: ${configPath}`);
+    if (stat.size > CONFIG_MAX_BYTES)
+      throw new Error(`Git config is larger than ${CONFIG_MAX_BYTES} bytes: ${configPath}`);
+    bytes = Buffer.alloc(CONFIG_MAX_BYTES + 1);
+    const read = fs.readSync(fd, bytes, 0, bytes.length, 0);
+    if (read > CONFIG_MAX_BYTES) throw new Error(`Git config is larger than ${CONFIG_MAX_BYTES} bytes: ${configPath}`);
+    // A short read would hand Git a truncated file, dropping its last keys.
+    if (read !== stat.size) throw new Error(`Git config changed size while it was read: ${configPath}`);
+    bytes = bytes.subarray(0, read);
+  } finally {
+    fs.closeSync(fd);
+  }
+  return execFileSync('git', ['config', '--file', '-', '--no-includes', ...args], {
+    input: bytes,
+    encoding: 'utf8',
+    env: safeGitEnv(CONFIG_READ_ENV),
+    stdio: ['pipe', 'pipe', 'pipe'],
+    timeout: 10_000,
+    // `--list -z` of a file of valueless keys prints more than its input; this bounds it well above the 1 MiB input.
+    maxBuffer: 16 * CONFIG_MAX_BYTES,
+  });
+}
+
+export function safeGitConfigGet(configPath: string, key: string): string | null {
+  try {
+    return gitConfigOf(configPath, ['--get', key]).trim();
   } catch (error) {
     const status = (error as NodeJS.ErrnoException & { status?: number }).status;
     if (status === 1) return null;
+    throw error;
+  }
+}
+
+/** Every entry of one config file, includes not followed; a key with no value reads `true`, as Git's bool does. */
+export function safeGitConfigList(configPath: string): Array<[string, string]> {
+  return gitConfigOf(configPath, ['--list', '-z'])
+    .split('\0')
+    .filter(Boolean)
+    .map((entry) => {
+      const newline = entry.indexOf('\n');
+      return newline === -1 ? [entry, 'true'] : [entry.slice(0, newline), entry.slice(newline + 1)];
+    });
+}
+
+/** One key as Git types it, from one file, includes not followed: `null` when unset, `'invalid'` when Git rejects it. */
+export function safeGitConfigTyped(configPath: string, key: string, type: 'bool' | 'int'): string | null {
+  try {
+    return gitConfigOf(configPath, [`--type=${type}`, '--get', key]).trim();
+  } catch (error) {
+    const status = (error as { status?: number }).status;
+    if (status === 1) return null;
+    // A value Git cannot type exits with a status; a file that could not be read at all throws, as it always did.
+    if (typeof status === 'number') return 'invalid';
     throw error;
   }
 }

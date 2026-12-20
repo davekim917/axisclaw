@@ -194,6 +194,9 @@ async function personaSymlinkRoots(group: AgentGroup, groupDir: string): Promise
   }
 }
 
+/** OpenCode loads only its own plugins, never a plugin SessionStart hook, so its rulesets arrive as composed text. */
+const PLUGIN_RULESET_TEXT_PROVIDERS: ReadonlySet<string> = new Set(['opencode', 'opencode2']);
+
 /** `provider` must be the spawn-resolved one (session override included), or this gate disagrees with buildMounts. */
 export async function composeGroupClaudeMd(
   group: AgentGroup,
@@ -277,7 +280,7 @@ export async function composeGroupClaudeMd(
       if (override) pluginRulesets.set(rootFragment, override);
       // Codex dispatches plugin hooks only once container-side hook trust is installed; composing for Codex too
       // would deliver the directive twice. Re-check this gate if hook trust is removed.
-      if (provider !== 'opencode' && !options.instructionLayout?.composesPluginRulesets) continue;
+      if (!PLUGIN_RULESET_TEXT_PROVIDERS.has(provider) && !options.instructionLayout?.composesPluginRulesets) continue;
       // An operator override set above wins over the repo root's own ruleset.
       if (!override) {
         const rootOwn = readRulesetFile(repoRoot, PLUGIN_ALWAYS_ON_FILE, repoRoot);

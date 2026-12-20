@@ -5,6 +5,7 @@ import { CronExpressionParser } from 'cron-parser';
 
 import { GROUPS_DIR, REPO_ROOT, TIMEZONE } from '../../config.js';
 import { resolveGroupProvider, resolveGroupTimezone } from '../../container-config.js';
+import { assertSelectableProvider } from '../../providers/provider-selection.js';
 import { isSessionContainerLive, sessionStillActive } from '../../container-runner.js';
 import { getAgentGroup, getAllAgentGroups } from '../../db/agent-groups.js';
 import { getMessagingGroup } from '../../db/messaging-groups.js';
@@ -1208,6 +1209,9 @@ async function repinTasks(args: Record<string, unknown>, ctx: CallerContext) {
         'and applying it fleet-wide would validate every group against a provider it is not moving to.',
     );
   }
+  if (targetProvider && group && (await resolveGroupProvider(group)) !== targetProvider.trim().toLowerCase()) {
+    assertSelectableProvider(targetProvider);
+  }
   const matchResolved = bool(args.match_resolved);
   const dryRun = bool(args.dry_run);
   const skipInvalid = bool(args.skip_invalid);
@@ -1825,7 +1829,7 @@ registerResource({
           type: 'string',
           description:
             "Validate the new pins against this provider instead of each group's current one. Use when re-pinning ahead of a `groups config update --provider` migration.",
-          enum: ['claude', 'codex', 'opencode'],
+          enum: ['claude', 'codex', 'opencode', 'opencode2'],
         },
         {
           name: 'dry_run',
@@ -1849,7 +1853,7 @@ registerResource({
       ],
       examples: [
         `# See what a model bump would touch, fleet-wide, before touching anything:\nncl tasks repin --all --from-model claude-opus-5[1m] --to-model claude-opus-5-5[1m] --dry-run`,
-        `# Fix an effort pin the target provider does not have (claude/codex xhigh -> opencode high):\nncl tasks repin --group ag-123 --target-provider opencode --from-effort xhigh --to-effort high`,
+        `# Fix an effort pin the target provider does not have (claude/codex xhigh -> opencode2 high):\nncl tasks repin --group ag-123 --target-provider opencode2 --from-effort xhigh --to-effort high`,
         `# Clear the way for a codex -> claude migration, then run the switch:\nncl tasks repin --group ag-123 --target-provider claude --from-model gpt-6-astra --to-model claude-sonnet-5`,
         `# Move ONE series off a pin several series share:\nncl tasks repin --group ag-123 --series-id task-abc --from-model sonnet --to-model opus --dry-run`,
       ],

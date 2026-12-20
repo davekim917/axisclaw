@@ -69,27 +69,27 @@ JWT='eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.abcdefghijklmnopqrstuvwxyz012345'
 reset_stubs
 export STUB_REQUESTS_JSON='[{"url":"https://app.example.com/invoices/forecast","headers":{"Authorization":"Bearer abc.def.ghi","Accept":"application/json"}}]'
 OUT="$("$WRAPPER" requests --json 2>/dev/null)"
-if echo "$OUT" | grep -q "abc.def.ghi"; then fail "requests: live Authorization header value survived"; else pass "requests: Authorization header redacted"; fi
-if echo "$OUT" | grep -q '"Authorization": "\[REDACTED\]"'; then pass "requests: Authorization header marked [REDACTED]"; else fail "requests: Authorization header not marked [REDACTED] ($OUT)"; fi
+if <<<"$OUT" grep -q "abc.def.ghi"; then fail "requests: live Authorization header value survived"; else pass "requests: Authorization header redacted"; fi
+if <<<"$OUT" grep -q '"Authorization": "\[REDACTED\]"'; then pass "requests: Authorization header marked [REDACTED]"; else fail "requests: Authorization header not marked [REDACTED] ($OUT)"; fi
 
 # 2. Cookie / Set-Cookie / newer credential header names all redacted
 reset_stubs
 export STUB_REQUESTS_JSON='[{"url":"https://app.example.com/invoices/forecast","headers":{"Cookie":"session=live-secret-value","X-Csrf-Token":"csrf-live-value"},"response":{"headers":{"Set-Cookie":"session=live-secret-value; HttpOnly"}}}]'
 OUT="$("$WRAPPER" requests --json 2>/dev/null)"
-if echo "$OUT" | grep -q "live-secret-value"; then fail "requests: live cookie value survived"; else pass "requests: Cookie/Set-Cookie redacted"; fi
-if echo "$OUT" | grep -q "csrf-live-value"; then fail "requests: X-Csrf-Token value survived"; else pass "requests: X-Csrf-Token header redacted"; fi
+if <<<"$OUT" grep -q "live-secret-value"; then fail "requests: live cookie value survived"; else pass "requests: Cookie/Set-Cookie redacted"; fi
+if <<<"$OUT" grep -q "csrf-live-value"; then fail "requests: X-Csrf-Token value survived"; else pass "requests: X-Csrf-Token header redacted"; fi
 
 # 3. JWT-shaped string in body and in URL
 reset_stubs
 export AB_NET_REDACT_ALLOW_FILE="$ALLOW_FILE"
 export STUB_REQUESTS_JSON="[{\"url\":\"https://app.example.com/invoices/forecast\",\"postData\":\"{\\\"note\\\":\\\"tok $JWT\\\"}\"}]"
 OUT="$("$WRAPPER" requests --json 2>/dev/null)"
-if echo "$OUT" | grep -qF "$JWT"; then fail "requests: JWT-shaped string in allowlisted body survived"; else pass "requests: JWT-shaped string in body redacted"; fi
+if <<<"$OUT" grep -qF "$JWT"; then fail "requests: JWT-shaped string in allowlisted body survived"; else pass "requests: JWT-shaped string in body redacted"; fi
 
 reset_stubs
 export STUB_REQUESTS_JSON="[{\"url\":\"https://app.example.com/callback?access_token=$JWT\"}]"
 OUT="$("$WRAPPER" requests --json 2>/dev/null)"
-if echo "$OUT" | grep -qF "$JWT"; then fail "requests: JWT-shaped string in URL survived"; else pass "requests: JWT-shaped string in URL redacted"; fi
+if <<<"$OUT" grep -qF "$JWT"; then fail "requests: JWT-shaped string in URL survived"; else pass "requests: JWT-shaped string in URL redacted"; fi
 
 # 4. Allowlist is install config, fail-closed by default:
 #    (a) no AB_NET_REDACT_ALLOW_FILE set (default path doesn't exist here) ->
@@ -99,15 +99,15 @@ if echo "$OUT" | grep -qF "$JWT"; then fail "requests: JWT-shaped string in URL 
 reset_stubs
 export STUB_REQUESTS_JSON='[{"url":"https://app.example.com/invoices/forecast","postData":"{\"password\":\"hunter2\",\"note\":\"ok\"}"}]'
 OUT="$("$WRAPPER" requests --json 2>/dev/null)"
-if echo "$OUT" | grep -q "DROPPED-NOT-ALLOWLISTED"; then pass "requests: no allow-file configured -> body dropped by default (fail closed)"; else fail "requests: body was not dropped with no allowlist configured ($OUT)"; fi
-if echo "$OUT" | grep -q "hunter2\|\"ok\""; then fail "requests: body content survived with no allowlist configured"; fi
+if <<<"$OUT" grep -q "DROPPED-NOT-ALLOWLISTED"; then pass "requests: no allow-file configured -> body dropped by default (fail closed)"; else fail "requests: body was not dropped with no allowlist configured ($OUT)"; fi
+if <<<"$OUT" grep -q "hunter2\|\"ok\""; then fail "requests: body content survived with no allowlist configured"; fi
 
 reset_stubs
 export AB_NET_REDACT_ALLOW_FILE="$ALLOW_FILE"
 export STUB_REQUESTS_JSON='[{"url":"https://app.example.com/invoices/forecast","postData":"{\"password\":\"hunter2\",\"note\":\"ok\"}"}]'
 OUT="$("$WRAPPER" requests --json 2>/dev/null)"
-if echo "$OUT" | grep -q "hunter2"; then fail "requests: credential-shaped body key survived on an allowlisted route"; else pass "requests: credential key redacted on an allowlisted route"; fi
-if echo "$OUT" | grep -q '\\"ok\\"'; then pass "requests: non-credential body content retained on an allowlisted route"; else fail "requests: allowlisted body was dropped instead of scrubbed ($OUT)"; fi
+if <<<"$OUT" grep -q "hunter2"; then fail "requests: credential-shaped body key survived on an allowlisted route"; else pass "requests: credential key redacted on an allowlisted route"; fi
+if <<<"$OUT" grep -q '\\"ok\\"'; then pass "requests: non-credential body content retained on an allowlisted route"; else fail "requests: allowlisted body was dropped instead of scrubbed ($OUT)"; fi
 
 # 4b. A route that isn't in the allow file still gets its body dropped even
 #     when an allow file IS configured (allowlist is an allowlist, not a
@@ -116,21 +116,21 @@ reset_stubs
 export AB_NET_REDACT_ALLOW_FILE="$ALLOW_FILE"
 export STUB_REQUESTS_JSON='[{"url":"https://app.example.com/some/other/route","postData":"{\"password\":\"hunter2\"}"}]'
 OUT="$("$WRAPPER" requests --json 2>/dev/null)"
-if echo "$OUT" | grep -q "hunter2"; then fail "requests: non-allowlisted body content survived"; else pass "requests: non-allowlisted body dropped even with an allow file present"; fi
+if <<<"$OUT" grep -q "hunter2"; then fail "requests: non-allowlisted body content survived"; else pass "requests: non-allowlisted body dropped even with an allow file present"; fi
 
 # 5. Credential-shaped query params in a plain URL string: opaque access_token
 #    and a presigned S3 URL's signature/credential/security-token.
 reset_stubs
 export STUB_REQUESTS_JSON='[{"url":"https://app.example.com/reports?access_token=opaque123&other=keep-me"}]'
 OUT="$("$WRAPPER" requests --json 2>/dev/null)"
-if echo "$OUT" | grep -q "opaque123"; then fail "requests: opaque access_token query param survived"; else pass "requests: opaque access_token query param redacted"; fi
-if echo "$OUT" | grep -q "keep-me"; then pass "requests: unrelated query param left intact"; else fail "requests: unrelated query param was dropped too"; fi
+if <<<"$OUT" grep -q "opaque123"; then fail "requests: opaque access_token query param survived"; else pass "requests: opaque access_token query param redacted"; fi
+if <<<"$OUT" grep -q "keep-me"; then pass "requests: unrelated query param left intact"; else fail "requests: unrelated query param was dropped too"; fi
 
 reset_stubs
 S3URL='https://bucket.s3.amazonaws.com/assets/report.pdf?X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Credential=AKIAEXAMPLE%2F20260101&X-Amz-Security-Token=liveSecurityTokenValue&X-Amz-Signature=liveSignatureValue'
 export STUB_REQUESTS_JSON="[{\"url\":\"$S3URL\"}]"
 OUT="$("$WRAPPER" requests --json 2>/dev/null)"
-if echo "$OUT" | grep -q "liveSecurityTokenValue\|liveSignatureValue\|AKIAEXAMPLE"; then fail "requests: presigned S3 URL credential material survived"; else pass "requests: presigned S3 URL signature/credential/security-token redacted"; fi
+if <<<"$OUT" grep -q "liveSecurityTokenValue\|liveSignatureValue\|AKIAEXAMPLE"; then fail "requests: presigned S3 URL credential material survived"; else pass "requests: presigned S3 URL signature/credential/security-token redacted"; fi
 
 # 5b. Same two cases inside a HAR request.url string.
 reset_stubs
@@ -152,9 +152,9 @@ GKEY='AIzaFAKEexampleKey0000000000000000000'
 MAPSURL="https://maps.googleapis.com/maps/api/js?key=$GKEY&v=3&libraries=places"
 export STUB_REQUESTS_JSON="[{\"url\":\"$MAPSURL\"},{\"url\":\"https://app.example.com/invoices/list\",\"responseBody\":\"{\\\"items\\\":[{\\\"key\\\":\\\"row-17\\\"}]}\"}]"
 OUT="$("$WRAPPER" requests --json 2>/dev/null)"
-if echo "$OUT" | grep -qF "$GKEY"; then fail "requests: Google key query param survived"; else pass "requests: Google key query param redacted"; fi
-if echo "$OUT" | grep -qF 'key=[REDACTED]&v=3&libraries=places'; then pass "requests: other Maps query params left intact"; else fail "requests: other Maps query params not intact ($OUT)"; fi
-if echo "$OUT" | grep -qF 'row-17'; then pass "requests: ordinary JSON key field left intact"; else fail "requests: ordinary JSON key field was redacted ($OUT)"; fi
+if <<<"$OUT" grep -qF "$GKEY"; then fail "requests: Google key query param survived"; else pass "requests: Google key query param redacted"; fi
+if <<<"$OUT" grep -qF 'key=[REDACTED]&v=3&libraries=places'; then pass "requests: other Maps query params left intact"; else fail "requests: other Maps query params not intact ($OUT)"; fi
+if <<<"$OUT" grep -qF 'row-17'; then pass "requests: ordinary JSON key field left intact"; else fail "requests: ordinary JSON key field was redacted ($OUT)"; fi
 
 reset_stubs
 export STUB_HAR_JSON="{\"log\":{\"entries\":[{\"request\":{\"url\":\"$MAPSURL\",\"queryString\":[{\"name\":\"key\",\"value\":\"$GKEY\"},{\"name\":\"v\",\"value\":\"3\"}]},\"response\":{}}]}}"
@@ -171,8 +171,8 @@ fi
 reset_stubs
 export STUB_REQUESTS_JSON="[{\"url\":\"https://tile.googleapis.com/v1/streetview/metadata\",\"headers\":{\"x-goog-api-key\":\"$GKEY\",\"Accept\":\"application/json\"}}]"
 OUT="$("$WRAPPER" requests --json 2>/dev/null)"
-if echo "$OUT" | grep -qF "$GKEY"; then fail "requests: x-goog-api-key header survived"; else pass "requests: x-goog-api-key header redacted"; fi
-if echo "$OUT" | grep -qF '"Accept": "application/json"'; then pass "requests: other headers beside x-goog-api-key left intact"; else fail "requests: other headers beside x-goog-api-key not intact ($OUT)"; fi
+if <<<"$OUT" grep -qF "$GKEY"; then fail "requests: x-goog-api-key header survived"; else pass "requests: x-goog-api-key header redacted"; fi
+if <<<"$OUT" grep -qF '"Accept": "application/json"'; then pass "requests: other headers beside x-goog-api-key left intact"; else fail "requests: other headers beside x-goog-api-key not intact ($OUT)"; fi
 
 reset_stubs
 export STUB_HAR_JSON="{\"log\":{\"entries\":[{\"request\":{\"url\":\"https://tile.googleapis.com/v1/streetview/metadata\",\"headers\":[{\"name\":\"X-Goog-Api-Key\",\"value\":\"$GKEY\"},{\"name\":\"Accept\",\"value\":\"application/json\"}]},\"response\":{}}]}}"
@@ -190,10 +190,10 @@ reset_stubs
 UPID='ADPycdFAKEuploadSession0000'
 export STUB_REQUESTS_JSON="[{\"url\":\"https://storage.googleapis.com/upload/b?upload_id=$UPID&\$key=$GKEY&alt=json\",\"headers\":{\"X-Goog-Drive-Resource-Keys\":\"fileid/0-FAKEresourceKey\",\"Accept\":\"application/json\"},\"responseHeaders\":{\"X-GUploader-UploadID\":\"$UPID\"}}]"
 OUT="$("$WRAPPER" requests --json 2>/dev/null)"
-if echo "$OUT" | grep -qF "$UPID"; then fail "requests: resumable upload id survived"; else pass "requests: resumable upload id redacted in URL and response header"; fi
-if echo "$OUT" | grep -qF "$GKEY"; then fail "requests: \$key API key alias survived"; else pass "requests: \$key API key alias redacted"; fi
-if echo "$OUT" | grep -qF "0-FAKEresourceKey"; then fail "requests: Drive resource key survived"; else pass "requests: Drive resource key header redacted"; fi
-if echo "$OUT" | grep -qF 'alt=json'; then pass "requests: ordinary query param beside Google credentials left intact"; else fail "requests: ordinary query param dropped ($OUT)"; fi
+if <<<"$OUT" grep -qF "$UPID"; then fail "requests: resumable upload id survived"; else pass "requests: resumable upload id redacted in URL and response header"; fi
+if <<<"$OUT" grep -qF "$GKEY"; then fail "requests: \$key API key alias survived"; else pass "requests: \$key API key alias redacted"; fi
+if <<<"$OUT" grep -qF "0-FAKEresourceKey"; then fail "requests: Drive resource key survived"; else pass "requests: Drive resource key header redacted"; fi
+if <<<"$OUT" grep -qF 'alt=json'; then pass "requests: ordinary query param beside Google credentials left intact"; else fail "requests: ordinary query param dropped ($OUT)"; fi
 
 reset_stubs
 RKEY='0-FAKEresourceKeyInLink'
@@ -232,7 +232,7 @@ else
 fi
 if [ -s "$OUT_PATH" ]; then
   CONTENT="$(cat "$OUT_PATH")"
-  if echo "$CONTENT" | grep -qF "live-secret-value" || echo "$CONTENT" | grep -qF "$JWT"; then
+  if <<<"$CONTENT" grep -qF "live-secret-value" || <<<"$CONTENT" grep -qF "$JWT"; then
     fail "har-stop: redacted output still contains a live credential"
   else
     pass "har-stop: Authorization/cookie/JWT redacted in HAR output"
@@ -251,7 +251,7 @@ OUT="$("$WRAPPER" requests --json 2>/dev/null)"
 RC=$?
 set -e 2>/dev/null || true
 if [ "$RC" -ne 0 ]; then pass "requests: unparsable capture exits non-zero"; else fail "requests: unparsable capture exited 0"; fi
-if echo "$OUT" | grep -q "abc123\|notarealsig"; then fail "requests: unparsable capture echoed raw content"; else pass "requests: unparsable capture never echoed raw content"; fi
+if <<<"$OUT" grep -q "abc123\|notarealsig"; then fail "requests: unparsable capture echoed raw content"; else pass "requests: unparsable capture never echoed raw content"; fi
 
 # 7b. Fail-closed for har-stop: agent-browser itself fails -> no output file
 reset_stubs
@@ -270,7 +270,7 @@ if [ -e "$OUT_PATH2" ]; then fail "har-stop: output path exists despite capture 
 reset_stubs
 export STUB_REQUESTS_JSON='[{"url":"https://app.example.com/invoices/forecast","headers":{"Authorization":"Bearer abc.def.ghi"}}]'
 OUT="$("$WRAPPER" --session myapp 2>/dev/null)"
-if echo "$OUT" | grep -q "abc.def.ghi"; then fail "back-compat: live Authorization header value survived"; else pass "back-compat: no-subcommand form redacts same as 'requests'"; fi
+if <<<"$OUT" grep -q "abc.def.ghi"; then fail "back-compat: live Authorization header value survived"; else pass "back-compat: no-subcommand form redacts same as 'requests'"; fi
 
 # 9. har-stop into a missing output directory must fail loudly, not silently
 #    (shadow-review #724 F2): the wrapper runs under `-uo pipefail`, not `-e`,
@@ -304,11 +304,11 @@ if grep -q "could not write" "$WORKDIR/missingdir.err"; then pass "har-stop: mis
 reset_stubs
 export STUB_REQUESTS_JSON='{"url":"https://app.example.com/api/report","method":"GET","headers":{"Authorization":"Bearer abc.def.ghi","Accept":"application/json"},"timestamp":1700000000000,"resourceType":"Fetch","requestId":"1234.5","status":200,"responseHeaders":{"content-type":"application/json","Set-Cookie":"session=live-secret-value"},"mimeType":"application/json","responseBody":"{\"secret\":\"do-not-leak\"}"}'
 OUT="$("$WRAPPER" request 1234.5 --json 2>/dev/null)"
-if echo "$OUT" | grep -q '"status": 200'; then pass "flat 0.33.0 shape: top-level status survives"; else fail "flat 0.33.0 shape: top-level status did not survive ($OUT)"; fi
-if echo "$OUT" | grep -q '"content-type": "application/json"'; then pass "flat 0.33.0 shape: non-sensitive response header survives"; else fail "flat 0.33.0 shape: non-sensitive response header dropped ($OUT)"; fi
-if echo "$OUT" | grep -q "abc.def.ghi"; then fail "flat 0.33.0 shape: live Authorization header value survived"; else pass "flat 0.33.0 shape: Authorization header redacted"; fi
-if echo "$OUT" | grep -q "live-secret-value"; then fail "flat 0.33.0 shape: live Set-Cookie value survived"; else pass "flat 0.33.0 shape: Set-Cookie header redacted"; fi
-if echo "$OUT" | grep -q "do-not-leak"; then fail "flat 0.33.0 shape: responseBody content survived"; else pass "flat 0.33.0 shape: responseBody dropped (no allowlist configured)"; fi
+if <<<"$OUT" grep -q '"status": 200'; then pass "flat 0.33.0 shape: top-level status survives"; else fail "flat 0.33.0 shape: top-level status did not survive ($OUT)"; fi
+if <<<"$OUT" grep -q '"content-type": "application/json"'; then pass "flat 0.33.0 shape: non-sensitive response header survives"; else fail "flat 0.33.0 shape: non-sensitive response header dropped ($OUT)"; fi
+if <<<"$OUT" grep -q "abc.def.ghi"; then fail "flat 0.33.0 shape: live Authorization header value survived"; else pass "flat 0.33.0 shape: Authorization header redacted"; fi
+if <<<"$OUT" grep -q "live-secret-value"; then fail "flat 0.33.0 shape: live Set-Cookie value survived"; else pass "flat 0.33.0 shape: Set-Cookie header redacted"; fi
+if <<<"$OUT" grep -q "do-not-leak"; then fail "flat 0.33.0 shape: responseBody content survived"; else pass "flat 0.33.0 shape: responseBody dropped (no allowlist configured)"; fi
 
 if [ "$FAIL" -ne 0 ]; then
   echo "--- FAILED ---"

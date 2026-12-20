@@ -57,6 +57,29 @@ function oldestFirst(dir: string, entries: string[]): string[] {
   return [...entries].sort((a, b) => mtime.get(a)! - mtime.get(b)!);
 }
 
+/** The claim files the board reads, oldest first past the count cap; none when `dir` cannot be listed. Shared with self-heal. */
+export function listClaimFiles(dir: string, workgroupId: string): string[] {
+  let all: string[];
+  try {
+    all = fs.readdirSync(dir).filter((f) => f.endsWith('.json') && !f.startsWith('.'));
+  } catch {
+    return []; // no claims dir — workgroup shared FS not enabled, or nothing claimed yet
+  }
+
+  const entries = all.length > MAX_CLAIM_FILES ? oldestFirst(dir, all).slice(0, MAX_CLAIM_FILES) : all;
+  const skipped = all.length - entries.length;
+  if (skipped > 0) {
+    // Loud, never silent; not a synthetic row, since self-heal and nudge would act on its fake slug.
+    log.warn('Claims board: more claim files than the read cap, reading only the oldest', {
+      workgroupId,
+      total: all.length,
+      cap: MAX_CLAIM_FILES,
+      skipped,
+    });
+  }
+  return entries;
+}
+
 /**
  * Realpath'd and proven inside the workgroup's folder, or null. `claims/` is agent-writable and could be a
  * symlink into a sibling workgroup. Self-heal re-resolves it fresh at its own later read. Never throws.
@@ -78,24 +101,7 @@ export function readClaims(workgroupId: string, now: number, root: string = clai
   const dir = resolveClaimsDir(root, workgroupId);
   if (dir === null) return [];
 
-  let all: string[];
-  try {
-    all = fs.readdirSync(dir).filter((f) => f.endsWith('.json') && !f.startsWith('.'));
-  } catch {
-    return []; // no claims dir — workgroup shared FS not enabled, or nothing claimed yet
-  }
-
-  const entries = all.length > MAX_CLAIM_FILES ? oldestFirst(dir, all).slice(0, MAX_CLAIM_FILES) : all;
-  const skipped = all.length - entries.length;
-  if (skipped > 0) {
-    // Loud, never silent; not a synthetic row, since self-heal and nudge would act on its fake slug.
-    log.warn('Claims board: more claim files than the read cap, reading only the oldest', {
-      workgroupId,
-      total: all.length,
-      cap: MAX_CLAIM_FILES,
-      skipped,
-    });
-  }
+  const entries = listClaimFiles(dir, workgroupId);
 
   const claims: BoardClaim[] = [];
   for (const entry of entries) {

@@ -2,11 +2,13 @@ import { afterEach, beforeEach, describe, expect, it } from 'bun:test';
 import type { Database } from 'bun:sqlite';
 import type { HookCallback } from '@anthropic-ai/claude-agent-sdk';
 import { createHash } from 'node:crypto';
+import path from 'node:path';
 
 import { closeSessionDb, initTestSessionDb } from '../modules/mailbox/testing.js';
-import { resetGuardCorePathsForTest, setGuardCorePathsForTest } from '../guard-core-paths.js';
+import { resetGuardCorePathsForTest, setGuardCorePathsForTest } from '../guard-core.js';
+import { pinnedGuardHooksDir } from '../../scripts/guard-pin.js';
 import { createEmailGateHook } from '../providers/claude.js';
-import { gateRequestReceipt, readStagedRequest, UNBOUND_APPROVAL } from './gate-binding.js';
+import { readStagedRequest, UNBOUND_APPROVAL } from './gate-binding.js';
 
 const EMAIL_STUB_CORE = new URL('../providers/__test-fixtures__/email-gate-core-stub.ts', import.meta.url).pathname;
 const GATED = 'printf STUB_EMAIL_GATE';
@@ -39,7 +41,10 @@ describe('a gate approval binds to the exact request the hook filed', () => {
 
   beforeEach(() => {
     ({ inbound, outbound } = initTestSessionDb());
-    setGuardCorePathsForTest({ emailGate: EMAIL_STUB_CORE });
+    setGuardCorePathsForTest({
+      emailGate: EMAIL_STUB_CORE,
+      gateCard: path.join(pinnedGuardHooksDir(), 'guards', 'guard-core.mjs'),
+    });
     delete process.env.NANOCLAW_IS_SCHEDULED_TASK;
   });
 
@@ -134,20 +139,5 @@ describe('a gate approval binds to the exact request the hook filed', () => {
     expect(readStagedRequest('gate-b')).toBeNull();
     expect(readStagedRequest('gate-c')).toBeNull();
     expect(readStagedRequest('gate-missing')).toBeNull();
-  });
-
-  it('matches the host on a fixed vector', () => {
-    // The same vector and hex are pinned in the host's bash-gate test; a change on one side only fails both.
-    expect(
-      gateRequestReceipt({
-        action: 'request_bash_gate',
-        requestId: 'gate-1700000000000-vector',
-        label: 'Post to #general: "Hi 😀"',
-        summary: '*To:* #general\n> line "two" \\ back \ud800',
-        sendParts: ['Hi 😀\n'],
-        pureSend: true,
-        command: "printf '%s' 'Hi 😀' | tee out.txt",
-      }),
-    ).toBe('gate-v1:ab6f1696f669456151c7439d24167dec07a70e4153c9352f4acc9501416985b0');
   });
 });

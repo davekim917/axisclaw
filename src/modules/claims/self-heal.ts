@@ -10,17 +10,35 @@
  *
  * Nudges must produce WORK, not chat: the only sanctioned post is "a human owes
  * me a decision", enforced by the prompt and by NUDGE_TASK_QUIET_ARGS. Every
- * action stamps the claim file (the audit trail); with the flag off it only logs.
+ * action is recorded in the host's ladder table, never in the claim file: the
+ * agent writes that file, so a rung kept there is one it can reset or forge.
+ * With the flag off it only logs.
  */
 import fs from 'fs';
 import path from 'path';
 
-import { MAX_CLAIM_BYTES, PARK_GRACE_MS, readClaims, resolveClaimsDir, type BoardClaim } from '../../claims-board.js';
+import {
+  listClaimFiles,
+  MAX_CLAIM_BYTES,
+  PARK_GRACE_MS,
+  readClaims,
+  resolveClaimsDir,
+  type BoardClaim,
+} from '../../claims-board.js';
 import { SELF_HEAL_ENABLED, SELF_HEAL_TAKEOVER_ENABLED } from '../../config.js';
 import { readContainedFile } from '../../contained-fs.js';
 import { log } from '../../log.js';
 import { claimsBaseDir, declaresItselfFinished } from './escalation.js';
-import { writeFileAtomic } from '../../fs-safety.js';
+import {
+  isLegacySeeded,
+  observeClaim,
+  recordLegacySeed,
+  writeLadder,
+  type ExhaustedBy,
+  type LadderPatch,
+  type LadderRow,
+  type LadderSeed,
+} from './ladder.js';
 
 /** The sweep calls this every tick; the throttle lives here. */
 export const SELF_HEAL_SCAN_INTERVAL_MS = 10 * 60 * 1000;
@@ -60,13 +78,10 @@ export function isHandedOffPark(raw: { status?: unknown; note?: unknown }): bool
   return words.length >= HANDOFF_NOTE_MIN_WORDS;
 }
 
-interface SelfHealStamps {
+interface ClaimFields {
   claimed_at?: unknown;
-  auto_nudged_at?: unknown;
-  auto_nudge_count?: unknown;
-  auto_heal_exhausted_at?: unknown;
-  /** A backoff, not a rung. */
-  auto_heal_unresolved_at?: unknown;
+  note?: unknown;
+  status?: unknown;
 }
 
 type SelfHealAction = 'nudge' | 'takeover' | 'exhaust' | 'escalate-human';
@@ -77,18 +92,28 @@ interface SelfHealDecision {
   reason: string;
 }
 
-/** A re-claim (fresh `claimed_at` newer than the last stamp) restarts the ladder. */
-function effectiveState(stamps: SelfHealStamps): { count: number; lastAt: number; exhausted: boolean } {
-  const lastAt = typeof stamps.auto_nudged_at === 'string' ? Date.parse(stamps.auto_nudged_at) : NaN;
-  const claimedAt = typeof stamps.claimed_at === 'string' ? Date.parse(stamps.claimed_at) : NaN;
-  const reclaimed = Number.isFinite(claimedAt) && Number.isFinite(lastAt) && claimedAt > lastAt;
-  if (reclaimed || !Number.isFinite(lastAt)) return { count: 0, lastAt: NaN, exhausted: false };
-  const rawCount = typeof stamps.auto_nudge_count === 'number' ? stamps.auto_nudge_count : 0;
+/** The claim's own `claimed_at`, kept as text: the host compares it, never reads it as a time. */
+function rawClaimedAt(claim: ClaimFields): string | null {
+  if (claim.claimed_at === undefined || claim.claimed_at === null) return null;
+  return typeof claim.claimed_at === 'string' ? claim.claimed_at : JSON.stringify(claim.claimed_at);
+}
+
+/** The row is already reset on a re-claim (`observeClaim`), so the rungs it holds are this claim's. */
+function effectiveState(ladder: LadderRow | undefined): {
+  count: number;
+  lastAt: number;
+  exhaustedBy: ExhaustedBy | null;
+} {
   return {
-    count: rawCount,
-    lastAt,
-    exhausted: typeof stamps.auto_heal_exhausted_at === 'string',
+    count: ladder?.nudge_count ?? 0,
+    lastAt: ladder?.nudged_at ? Date.parse(ladder.nudged_at) : NaN,
+    exhaustedBy: ladder?.exhausted_by ?? null,
   };
+}
+
+/** Since the last delivered rung, across a re-claim too: a re-claim restarts the count, not the clock. */
+function coolingDown(lastAt: number, now: number): boolean {
+  return Number.isFinite(lastAt) && now - lastAt < SELF_HEAL_COOLDOWN_MS;
 }
 
 /**
@@ -96,12 +121,9 @@ function effectiveState(stamps: SelfHealStamps): { count: number; lastAt: number
  * unresolvability says nothing about the owner, it only means "stop asking for
  * a day". A re-claim clears it.
  */
-function inUnresolvedBackoff(stamps: SelfHealStamps, now: number): boolean {
-  const at = typeof stamps.auto_heal_unresolved_at === 'string' ? Date.parse(stamps.auto_heal_unresolved_at) : NaN;
-  if (!Number.isFinite(at)) return false;
-  const claimedAt = typeof stamps.claimed_at === 'string' ? Date.parse(stamps.claimed_at) : NaN;
-  if (Number.isFinite(claimedAt) && claimedAt > at) return false;
-  return now - at < SELF_HEAL_COOLDOWN_MS;
+function inUnresolvedBackoff(ladder: LadderRow | undefined, now: number): boolean {
+  const at = ladder?.unresolved_at ? Date.parse(ladder.unresolved_at) : NaN;
+  return Number.isFinite(at) && now - at < SELF_HEAL_COOLDOWN_MS;
 }
 
 /**
@@ -121,13 +143,17 @@ export function namedHuman(note: string): string {
  */
 function decideHumanBlocked(
   claim: BoardClaim,
-  raw: SelfHealStamps & { note?: unknown; status?: unknown },
+  raw: ClaimFields,
+  ladder: LadderRow | undefined,
   now: number,
 ): SelfHealDecision {
   if (claim.staleMs <= PARK_GRACE_MS) return { action: 'none', reason: 'waiting-on-human' };
-  // Reuses the ladder's terminal stamp, so there is exactly one escalation.
-  if (effectiveState(raw).exhausted) return { action: 'none', reason: 'exhausted' };
-  if (inUnresolvedBackoff(raw, now)) return { action: 'none', reason: 'unresolved-backoff' };
+  // One escalation per claim, however often it is parked. A ladder that ended
+  // on a spent takeover has told no human yet, so it still gets its one.
+  const { lastAt, exhaustedBy } = effectiveState(ladder);
+  if (exhaustedBy === 'escalated') return { action: 'none', reason: 'already-escalated' };
+  if (coolingDown(lastAt, now)) return { action: 'none', reason: 'cooling-down' };
+  if (inUnresolvedBackoff(ladder, now)) return { action: 'none', reason: 'unresolved-backoff' };
   if (!claim.threadId) return { action: 'none', reason: 'no-thread' };
   if (declaresItselfFinished(raw)) return { action: 'none', reason: 'declares-finished' };
   return { action: 'escalate-human', reason: 'human-blocked-past-window' };
@@ -139,24 +165,23 @@ function decideHumanBlocked(
  */
 function decideSelfHeal(
   claim: BoardClaim,
-  raw: SelfHealStamps & { note?: unknown; status?: unknown },
+  raw: ClaimFields,
+  ladder: LadderRow | undefined,
   now: number,
 ): SelfHealDecision {
   if (claim.state !== 'stale') return { action: 'none', reason: 'not-stale' };
   if (isExplicitlyPaused(raw)) return { action: 'none', reason: 'explicitly-paused' };
   const note = typeof raw.note === 'string' ? raw.note : '';
-  if (isWaitingOnHuman(note)) return decideHumanBlocked(claim, raw, now);
+  if (isWaitingOnHuman(note)) return decideHumanBlocked(claim, raw, ladder, now);
   if (isHandedOffPark(raw)) return { action: 'none', reason: 'parked-with-handoff' };
   if (!claim.threadId) return { action: 'none', reason: 'no-thread' };
   if (declaresItselfFinished(raw)) return { action: 'none', reason: 'declares-finished' };
 
-  const { count, lastAt, exhausted } = effectiveState(raw);
-  if (exhausted) return { action: 'none', reason: 'exhausted' };
-  if (inUnresolvedBackoff(raw, now)) return { action: 'none', reason: 'unresolved-backoff' };
+  const { count, lastAt, exhaustedBy } = effectiveState(ladder);
+  if (exhaustedBy !== null) return { action: 'none', reason: 'exhausted' };
+  if (inUnresolvedBackoff(ladder, now)) return { action: 'none', reason: 'unresolved-backoff' };
+  if (coolingDown(lastAt, now)) return { action: 'none', reason: 'cooling-down' };
   if (count === 0) return { action: 'nudge', nudge: 1, reason: 'first-nudge' };
-  if (Number.isFinite(lastAt) && now - lastAt < SELF_HEAL_COOLDOWN_MS) {
-    return { action: 'none', reason: 'cooling-down' };
-  }
   if (count < SELF_HEAL_MAX_NUDGES) return { action: 'nudge', nudge: count + 1, reason: 'repeat-nudge' };
   if (count === SELF_HEAL_MAX_NUDGES) return { action: 'takeover', reason: 'nudges-spent' };
   return { action: 'exhaust', reason: 'takeover-spent' };
@@ -247,8 +272,8 @@ export function buildTakeoverPrompt(claim: BoardClaim, threadUrl?: string | null
 /**
  * The one message a human-blocked claim ever produces. The @-mention IS the
  * delivery (a human's notification, an agent's wake); naming someone without
- * mentioning them notifies nobody. Fires once: `applyDecision` stamps
- * `auto_heal_exhausted_at` on delivery.
+ * mentioning them notifies nobody. Fires once: `applyDecision` records the
+ * ladder exhausted on delivery.
  */
 function buildHumanEscalationPrompt(claim: BoardClaim, threadUrl?: string | null): string {
   const claimSh = 'bash /app/skills/work-claims/claim.sh';
@@ -317,14 +342,16 @@ export interface SelfHealOutcome {
   target?: string;
 }
 
+/** No root yet means no workgroups; any other failure throws, so the seed is not marked done over an unread root. */
 function listWorkgroupDirs(root: string): string[] {
   try {
     return fs
       .readdirSync(root, { withFileTypes: true })
       .filter((e) => e.isDirectory())
       .map((e) => e.name);
-  } catch {
-    return [];
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code === 'ENOENT') return [];
+    throw err;
   }
 }
 
@@ -350,18 +377,72 @@ function resolveAndReadClaim(
   return { file: path.join(dir, `${slug}.json`), text: read.text };
 }
 
+/** Only stamps the host itself would have written: a parseable time, a count on the ladder. */
+function legacyStamps(raw: unknown): LadderPatch | null {
+  if (typeof raw !== 'object' || raw === null) return null;
+  const r = raw as Record<string, unknown>;
+  const iso = (v: unknown): string | undefined => {
+    const at = typeof v === 'string' ? Date.parse(v) : NaN;
+    return Number.isFinite(at) ? new Date(at).toISOString() : undefined;
+  };
+  const count = r.auto_nudge_count;
+  const nudgedAt = iso(r.auto_nudged_at);
+  // The legacy ladder read a count or an exhaustion only through its last rung; without one they meant nothing.
+  const exhaustedAt = nudgedAt === undefined ? undefined : iso(r.auto_heal_exhausted_at);
+  const patch: LadderPatch = {
+    nudge_count:
+      nudgedAt !== undefined &&
+      typeof count === 'number' &&
+      Number.isInteger(count) &&
+      count >= 0 &&
+      count <= SELF_HEAL_MAX_NUDGES + 1
+        ? count
+        : undefined,
+    nudged_at: nudgedAt,
+    exhausted_at: exhaustedAt,
+    // Only the escalation wrote both stamps in one patch; a takeover-spent exhaust lands a cooldown after its rung.
+    exhausted_by: exhaustedAt === undefined ? undefined : exhaustedAt === nudgedAt ? 'escalated' : 'takeover',
+    unresolved_at: iso(r.auto_heal_unresolved_at),
+  };
+  return Object.values(patch).some((v) => v !== undefined) ? patch : null;
+}
+
 /**
- * Atomic tmp+rename, as claim.sh writes. THROWS on an unreadable claim: every
- * caller runs after the action being recorded, and dropping the stamp would
- * re-fire the same rung every scan.
+ * Runs once per install: every claim file the board can read at the first scan after the ladder table existed
+ * carries its stamps and its `claimed_at` text over, then the seed is marked done and no claim file is read for
+ * stamps again. Every file, not
+ * only stale ones, since a claim that goes stale later still owns its rungs. Runs in shadow mode too: a seed delayed
+ * until the flag is armed would read whatever an agent planted meanwhile.
  */
-function stampClaim(root: string, workgroupId: string, slug: string, patch: Record<string, unknown>): void {
-  const found = resolveAndReadClaim('self-heal stamp', root, workgroupId, slug);
-  if (found === null) {
-    throw new Error(`self-heal: cannot stamp claim ${workgroupId}/${slug} — unreadable or escapes the workgroup`);
+async function seedLegacyLadders(root: string, now: number): Promise<void> {
+  if (await isLegacySeeded()) return;
+  const seeds: LadderSeed[] = [];
+  for (const workgroupId of listWorkgroupDirs(root)) {
+    const dir = resolveClaimsDir(root, workgroupId);
+    if (dir === null) continue;
+    for (const entry of listClaimFiles(dir, workgroupId)) {
+      const read = readContainedFile('self-heal seed', dir, entry, workgroupId, MAX_CLAIM_BYTES);
+      if (read === null) continue;
+      let raw: unknown;
+      try {
+        raw = JSON.parse(read.text);
+      } catch (err) {
+        if (!(err instanceof SyntaxError)) throw err;
+        continue; // the board logs an unparseable claim
+      }
+      if (typeof raw !== 'object' || raw === null) continue;
+      seeds.push({
+        workgroupId,
+        slug: entry.replace(/\.json$/, ''),
+        ...legacyStamps(raw),
+        claimed_at_raw: rawClaimedAt(raw as ClaimFields),
+        claimed_at_first_seen: new Date(now).toISOString(),
+      });
+    }
   }
-  const raw = JSON.parse(found.text) as Record<string, unknown>;
-  writeFileAtomic(found.file, JSON.stringify({ ...raw, ...patch }, null, 2));
+  if (await recordLegacySeed(seeds)) {
+    log.info('self-heal: carried legacy claim stamps into the host ladder', { rows: seeds.length });
+  }
 }
 
 interface WiredCandidate {
@@ -612,6 +693,8 @@ export async function sweepClaimsSelfHeal(
   const resolveThreadUrl = deps.resolveThreadUrl ?? defaultResolveThreadUrl;
   const isOwnerLive = deps.isOwnerLive ?? defaultIsOwnerLive;
 
+  await seedLegacyLadders(root, now);
+
   const outcomes: SelfHealOutcome[] = [];
   for (const workgroupId of listWorkgroupDirs(root)) {
     for (const claim of readClaims(workgroupId, now, root)) {
@@ -622,21 +705,21 @@ export async function sweepClaimsSelfHeal(
       const found = resolveAndReadClaim('self-heal', root, workgroupId, claim.slug);
       if (found === null) continue; // already logged
 
-      let raw: SelfHealStamps & { note?: unknown; status?: unknown };
+      let raw: ClaimFields;
       try {
-        raw = JSON.parse(found.text) as SelfHealStamps & { note?: unknown; status?: unknown };
+        raw = JSON.parse(found.text) as ClaimFields;
       } catch (err) {
         log.warn('self-heal: unparseable claim, skipping', { file: found.file, err });
         continue;
       }
 
-      const decision = decideSelfHeal(claim, raw, now);
+      const ladder = await observeClaim(workgroupId, claim.slug, rawClaimedAt(raw), new Date(now).toISOString());
+      const decision = decideSelfHeal(claim, raw, ladder, now);
       if (decision.action === 'none') continue;
 
       const outcome = await applyDecision({
         workgroupId,
         claim,
-        root,
         decision,
         now,
         enabled,
@@ -656,7 +739,6 @@ export async function sweepClaimsSelfHeal(
 async function applyDecision(args: {
   workgroupId: string;
   claim: BoardClaim;
-  root: string;
   decision: SelfHealDecision;
   now: number;
   enabled: boolean;
@@ -667,7 +749,8 @@ async function applyDecision(args: {
   resolveThreadUrl: NonNullable<SelfHealDeps['resolveThreadUrl']>;
   isOwnerLive: NonNullable<SelfHealDeps['isOwnerLive']>;
 }): Promise<SelfHealOutcome> {
-  const { workgroupId, claim, root, decision, now, enabled, takeoverEnabled } = args;
+  const { workgroupId, claim, decision, now, enabled, takeoverEnabled } = args;
+  const at = new Date(now).toISOString();
   const base = { workgroupId, slug: claim.slug, action: decision.action, reason: decision.reason };
 
   if (decision.action === 'exhaust') {
@@ -675,7 +758,7 @@ async function applyDecision(args: {
       log.info('self-heal: would exhaust stale claim', { class: 'stale-claim', ...base });
       return { ...base, applied: false };
     }
-    stampClaim(root, workgroupId, claim.slug, { auto_heal_exhausted_at: new Date(now).toISOString() });
+    await writeLadder(workgroupId, claim.slug, { exhausted_at: at, exhausted_by: 'takeover' });
     log.warn('self-heal: stale claim exhausted — left red on the board', { class: 'stale-claim', ...base });
     return { ...base, applied: true };
   }
@@ -699,9 +782,9 @@ async function applyDecision(args: {
   const target =
     decision.action === 'takeover' ? await args.resolveSibling(workgroupId, claim, owner?.agentGroupId ?? null) : owner;
   if (!target) {
-    // Never guess a target. The backoff stamp keeps this to one line per day
-    // without spending a nudge; shadow mode stamps nothing.
-    if (enabled) stampClaim(root, workgroupId, claim.slug, { auto_heal_unresolved_at: new Date(now).toISOString() });
+    // Never guess a target. The backoff keeps this to one line per day
+    // without spending a nudge; shadow mode records nothing.
+    if (enabled) await writeLadder(workgroupId, claim.slug, { unresolved_at: at });
     log.warn('self-heal: no deliverable target for stale claim', { class: 'stale-claim', ...base });
     return { ...base, applied: false, reason: decision.action === 'takeover' ? 'no-sibling' : 'owner-unresolved' };
   }
@@ -735,18 +818,20 @@ async function applyDecision(args: {
   const sent = await args.createTask({ target, claim, prompt, name: `${verb} ${claim.slug}` });
   if (!sent) return { ...base, applied: false, reason: 'delivery-failed', target: target.agentGroupId };
 
-  // Stamp AFTER delivery: a failed send must not burn a rung. `escalate-human`
-  // is terminal, so it stamps exhausted plus `auto_nudged_at` (effectiveState
-  // reads exhaustion through it, or the escalation repeats daily).
-  stampClaim(
-    root,
+  // Recorded AFTER delivery: a failed send must not burn a rung. `escalate-human`
+  // is terminal, so it records exhausted plus `nudged_at` (effectiveState
+  // reads exhaustion through it, or the escalation repeats daily). A nudge or
+  // takeover clears an exhaustion left from before a re-claim.
+  await writeLadder(
     workgroupId,
     claim.slug,
     decision.action === 'escalate-human'
-      ? { auto_nudged_at: new Date(now).toISOString(), auto_heal_exhausted_at: new Date(now).toISOString() }
+      ? { nudged_at: at, exhausted_at: at, exhausted_by: 'escalated' }
       : {
-          auto_nudged_at: new Date(now).toISOString(),
-          auto_nudge_count: decision.action === 'takeover' ? SELF_HEAL_MAX_NUDGES + 1 : (decision.nudge ?? 1),
+          nudged_at: at,
+          nudge_count: decision.action === 'takeover' ? SELF_HEAL_MAX_NUDGES + 1 : (decision.nudge ?? 1),
+          exhausted_at: null,
+          exhausted_by: null,
         },
   );
   log.warn(`self-heal: ${decision.action} sent for stale claim`, {

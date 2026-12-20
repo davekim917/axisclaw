@@ -1,6 +1,6 @@
 ---
 name: add-opencode
-description: Use OpenCode as an agent provider. OpenRouter, OpenAI, Google, DeepSeek, etc. via OpenCode config — not the Anthropic Agent SDK. Per group via `ncl groups config update --provider opencode`; host materializes provider config and mounts provider state when spawning containers.
+description: Use OpenCode as an agent provider. OpenRouter, OpenAI, Google, DeepSeek, etc. via OpenCode config — not the Anthropic Agent SDK. Installs the OpenCode 1.x runtime, which the image still needs; OpenCode 1.x can no longer be selected for a group, so groups run OpenCode through `opencode2` (`ncl groups config update --provider opencode2`).
 ---
 
 # OpenCode agent provider
@@ -286,14 +286,16 @@ default model and placeholder key.
 
 ### Per group
 
-Make sure the group's workgroup (or the fleet default) grants an OpenCode key
-as above, then select OpenCode through the container-config source of truth,
-then restart the
-group so the host materializes the new `provider` into `container.json` and
-spawns with the matching host contribution:
+OpenCode 1.x (`opencode`) can no longer be selected for a group: `ncl`
+refuses it and names `opencode2`. A group already on `opencode` keeps running.
+To run a group on OpenCode, make sure its workgroup (or the fleet default)
+grants an OpenCode key as above, meet the `opencode2` preconditions in
+[provider migration](../../../docs/provider-migration.md#opencode-2-opencode2),
+then select it through the container-config source of truth and restart the
+group so the host materializes the new `provider` into `container.json`:
 
 ```bash
-ncl groups config update --id <group-id> --provider opencode
+ncl groups config update --id <group-id> --provider opencode2
 ncl groups restart --id <group-id>
 ```
 

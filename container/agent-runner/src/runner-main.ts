@@ -49,7 +49,6 @@ import {
   setupCodexRuntime,
   syncAgentSkillsMirror,
 } from './codex-companion-setup.js';
-import type { AgentRuntime } from './plugin-skill-discovery.js';
 import { providerContract } from './providers/contract.js';
 import { activateGcpServiceAccount } from './gcp-auth-setup.js';
 import { ensureClaudeUserConfig } from './claude-user-config.js';
@@ -58,7 +57,6 @@ import { CLAUDE_REVIEW_SOCKET_ENV } from './cli/claude-review-contract.js';
 import { startClaudeReviewService } from './cli/claude-review-service.js';
 import { dropRetiredMcpServers } from './retired-mcp-servers.js';
 import { setSourceRecording } from './source-ledger.js';
-import { skillRuntimeFor } from './invoked-skills.js';
 
 function log(msg: string): void {
   console.error(`[agent-runner] ${msg}`);
@@ -241,8 +239,7 @@ export async function runAgent(handoff: AgentBootHandoff = {}): Promise<void> {
   const instructions = baseInstructions;
 
   // Unconditional so codex-primary and codex-as-peer see the same plugin skills; the runtime picks the denylist.
-  const skillRuntime: AgentRuntime = skillRuntimeFor(providerName);
-  syncAgentSkillsMirror(skillRuntime);
+  syncAgentSkillsMirror(providerName);
 
   if (providerContract(providerName).codexHome === 'primary') {
     setupCodexPrimaryRuntime();
@@ -250,7 +247,7 @@ export async function runAgent(handoff: AgentBootHandoff = {}): Promise<void> {
     // null means no codex auth is mounted, so CODEX_HOME stays unset. Any other result must still be assigned (a
     // sentinel included): an unset CODEX_HOME would run codex against the staged ~/.codex, without the runtime's
     // config or plugin hooks.
-    const codexHome = setupCodexRuntime(mcpServers, skillRuntime);
+    const codexHome = setupCodexRuntime(mcpServers, providerContract(providerName).skills.runtime);
     if (codexHome) {
       Object.assign(process.env, codexRuntimeEnv(codexHome));
     }

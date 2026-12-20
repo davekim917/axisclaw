@@ -22,7 +22,7 @@ Create `groups/<source>-opencode/` from `groups/<source>/`. The opencode sibling
 
 > Under workgroup shared-FS (`data/workgroups/<wg>/.migrated` present), the **Repos / sources / conversations** links point at the container-absolute `/workspace/workgroup/<name>` mount instead of `../<source>/` — Step 4 detects the mode and reproduces exactly what `reconcileWorkgroupSharedDirs` already did for the existing siblings. **standing-instructions.md** stays a relative link in both modes because it is group/provider instruction state, not memory.
 
-`container.json` for the new sibling gets `provider: "opencode"` and `memory.enabled: true`.
+`container.json` for the new sibling gets `provider: "opencode2"` and `memory.enabled: true`. OpenCode 1.x (`opencode`) can no longer be selected for a group, so a new sibling runs OpenCode 2.
 
 **One-memory invariant.** Every current and future sibling — Claude, Codex,
 OpenCode, or another provider — joins the source workgroup. Workgroup membership
@@ -58,7 +58,8 @@ access some members hold and others do not.
 ## Prerequisites
 
 - The source group exists in `groups/<source>/` and has a row in `agent_groups`.
-- `provider: "opencode"` is registered. If `src/providers/opencode.ts` is missing, run `/add-opencode` first.
+- `provider: "opencode2"` is registered (`src/providers/opencode2.ts`), and the OpenCode runtime is installed (`src/providers/opencode.ts`; if missing, run `/add-opencode` first).
+- The `opencode2` preconditions in [provider migration](../../../docs/provider-migration.md#opencode-2-opencode2) hold for the sibling before its first spawn: an image with the `opencode2` CLI and models catalog, and a `NANOCLAW_OPENCODE2_MCP_GRANTS` entry for the sibling's group (without one its spawn is refused). The host reads that entry at startup, so adding it needs a host restart, which needs the operator's OK.
 - `.env` exists and is writable.
 - **You have admin rights in the platform workspace/guild** to create a second bot app for the sibling.
 - **An OpenCode account with a Go or Zen subscription.** Free-tier models work but cap out fast — Go (\$5 first month, \$10/mo after) is the recommended floor.
@@ -259,7 +260,7 @@ jq --arg folder "${SIBLING_FOLDER}" --arg src "${SOURCE_FOLDER}" '
   | if (.slack_user_token | type) == "object" then
       .slack_user_token |= del(.also_allowed_in)
     else . end
-  | { provider: "opencode" } + .
+  | { provider: "opencode2" } + .
   | .groupName = $folder
   | .assistantName = $folder
   | .agentGroupId = $folder
@@ -310,7 +311,7 @@ scoped vars were removed (one config pattern across all harnesses).
 
 A new Go-billing sibling needs **no model config at all** — it inherits
 `DEFAULT_OPENCODE_MODEL` (`opencode-go/deepseek-v4.1-flash`, effort `high`) from
-`src/providers/opencode.ts`. To run a different model, set it on the DB row
+`src/providers/default-models.ts`. To run a different model, set it on the DB row
 **after** the `agent_groups` row exists (step 7):
 
 ```bash
@@ -366,7 +367,7 @@ NOW=$(date -u +"%Y-%m-%dT%H:%M:%SZ")
 EXISTING=$(pnpm exec tsx scripts/q.ts data/v2.db "select id from agent_groups where folder='${SIBLING_FOLDER}'" 2>/dev/null | tr -d '\n')
 if [ -z "${EXISTING}" ]; then
   pnpm exec tsx scripts/q.ts data/v2.db \
-    "insert into agent_groups (id, folder, name, agent_provider, workgroup_id, created_at) values ('${SIBLING_ID}', '${SIBLING_FOLDER}', '${SIBLING_ID}', 'opencode', '${SOURCE_WORKGROUP}', '${NOW}')"
+    "insert into agent_groups (id, folder, name, agent_provider, workgroup_id, created_at) values ('${SIBLING_ID}', '${SIBLING_FOLDER}', '${SIBLING_ID}', 'opencode2', '${SOURCE_WORKGROUP}', '${NOW}')"
 fi
 ```
 

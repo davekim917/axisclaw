@@ -3,14 +3,27 @@ import fs from 'fs';
 import os from 'os';
 import path from 'path';
 
-import { resetGuardCorePathsForTest, setGuardCoreDirForTest, setGuardCorePathsForTest } from '../guard-core-paths.js';
+import {
+  resetGuardCorePathsForTest,
+  setGuardCoreDirForTest,
+  setGuardCorePathsForTest,
+  setGuardSessionContextForTest,
+} from '../guard-core.js';
+import { pinnedGuardHooksDir } from '../../scripts/guard-pin.js';
 import { normalizeCodexHookInput, runPreToolUseChain, type ArgvReader } from './runner.js';
 
+/** The pinned bootstrap bundle; a tree that is not fetched fails the rows that need it rather than skipping them. */
+const realCore = () => path.join(pinnedGuardHooksDir(), 'guards', 'guard-core.mjs');
 // The plugin's codex-guard reads a Codex argv with this core's `commandLineOf`; both sides must read one text.
-const REAL_CORE = '/home/ubuntu/plugins/bootstrap/plugins/workflow-agents/hooks/guards/guard-core.mjs';
 const realReader = async (): Promise<ArgvReader> =>
-  ((await import(REAL_CORE)) as { commandLineOf: ArgvReader }).commandLineOf;
+  ((await import(realCore())) as { commandLineOf: ArgvReader }).commandLineOf;
 const SEND = 'gws gmail +send --to person8@fixture1.example.com --body hi';
+
+// Every Bash call through the chain asks the email core and the card builder too; they answer from the pinned bundle
+// unless a test says otherwise.
+beforeEach(() => {
+  setGuardCorePathsForTest({ emailGate: realCore(), gateCard: realCore() });
+});
 
 describe('normalizeCodexHookInput', () => {
   it('translates exec_command → Bash', () => {
@@ -23,9 +36,7 @@ describe('normalizeCodexHookInput', () => {
     expect(out.tool_name).toBe('Bash');
   });
 
-  // The core is the bootstrap plugin's, installed on this host; the Actions runners cannot read it and have no
-  // locked install of its dependencies. Anywhere else a missing core fails these rows rather than skipping them.
-  describe.skipIf(process.env.GITHUB_ACTIONS === 'true')('with the installed plugin core', () => {
+  describe('with the pinned plugin core', () => {
     it('joins array commands', async () => {
       const out = normalizeCodexHookInput(
         { tool_name: 'shell', tool_input: { command: ['ls', '-la'] } },
@@ -92,17 +103,11 @@ describe('normalizeCodexHookInput', () => {
 
 describe('runPreToolUseChain — guardrails', () => {
   const savedEnv: Record<string, string | undefined> = {};
-  // The destructive guard is fail-CLOSED (D17/C4): with no core, it denies
-  // everything. These tests exercise the OTHER chain hooks (self-approval,
-  // snowflake, git-clone), so point the destructive guard at the stub
-  // core (allows anything but STUB_BLOCK/STUB_GATE) to let benign commands
-  // through to the assertions under test.
-  const STUB_CORE = new URL('./__test-fixtures__/guard-core-stub.ts', import.meta.url).pathname;
-
+  // The self-approval, Snowflake and git-clone checks live in the core, so these rows judge with the pinned bundle.
   beforeEach(() => {
     // Snapshot env vars the hooks read.
     for (const k of ['NANOCLAW_IS_SCHEDULED_TASK']) savedEnv[k] = process.env[k];
-    setGuardCorePathsForTest({ destructive: STUB_CORE });
+    setGuardCorePathsForTest({ destructive: realCore(), fileProtection: realCore() });
   });
 
   afterEach(() => {
@@ -301,6 +306,27 @@ describe('runPreToolUseChain — destructive-action guard wiring', () => {
     expect(out.hookSpecificOutput?.permissionDecision).toBe('deny');
   });
 
+  it.each([
+    ['an approval whose post-approval check throws', 'echo APPROVED_ALREADY POST_THROWS', 'Destructive-command guard errored'],
+    ['a gate that throws', 'echo GATE_THROWS', 'approval gate errored'],
+    ['a gate the user declined', 'echo GATE_DENIED', 'Cancelled by user'],
+    ['a gate that timed out', 'echo GATE_TIMEOUT', 'Timed out waiting for user approval'],
+  ])('denies %s, saying which', async (_label, command, reason) => {
+    setGuardCorePathsForTest({
+      destructive: new URL('./__test-fixtures__/gate-outcomes/block-destructive-core.ts', import.meta.url).pathname,
+    });
+    const d = decisionOf(await runPreToolUseChain({ tool_name: 'exec_command', tool_input: { command } }));
+    expect([d.denied, d.reason]).toEqual([true, expect.stringContaining(reason)]);
+  });
+
+  it('allows a gated command once its gate approves and the post-approval check allows', async () => {
+    setGuardCorePathsForTest({
+      destructive: new URL('./__test-fixtures__/gate-outcomes/block-destructive-core.ts', import.meta.url).pathname,
+    });
+    const d = decisionOf(await runPreToolUseChain({ tool_name: 'exec_command', tool_input: { command: 'echo GATE_APPROVED' } }));
+    expect(d.denied).toBe(false);
+  });
+
   // QA codex re-pass #2: the initial verdict was shape-validated, but the
   // post-approval skipGate re-check allowed any non-block action — a malformed
   // post-verdict (gate→approved→{action:'banana'}) fell through to allow.
@@ -396,15 +422,14 @@ function decisionOf(out: unknown): { decision?: string; reason?: string; denied:
   return { decision: hso?.permissionDecision, reason: hso?.permissionDecisionReason, denied };
 }
 
-// The bundle is the bootstrap plugin's, installed on this host; the Actions runners cannot read it.
-describe.skipIf(process.env.GITHUB_ACTIONS === 'true')('the installed guard bundle alone, with no node_modules', () => {
+describe('the pinned guard bundle alone, with no node_modules', () => {
   let root: string;
   beforeEach(() => {
     root = fs.mkdtempSync(path.join(os.tmpdir(), 'guard-bundle-'));
     for (let dir = root; dir !== path.dirname(dir); dir = path.dirname(dir))
       expect(fs.existsSync(path.join(dir, 'node_modules'))).toBe(false);
     const core = path.join(root, 'guard-core.mjs');
-    fs.copyFileSync(REAL_CORE, core);
+    fs.copyFileSync(realCore(), core);
     setGuardCorePathsForTest({ destructive: core, emailGate: core, fileProtection: core });
   });
   afterEach(() => {
@@ -430,7 +455,27 @@ describe.skipIf(process.env.GITHUB_ACTIONS === 'true')('the installed guard bund
   });
 });
 
-describe('a plugin checkout pulled before the guard bundle shipped', () => {
+describe('a card builder that cannot resolve the shell\'s directory', () => {
+  let dir: string;
+  beforeEach(() => {
+    dir = fs.mkdtempSync(path.join(os.tmpdir(), 'gate-card-cwd-'));
+    const card = path.join(dir, 'gate-card.mjs');
+    fs.writeFileSync(card, `export * from ${JSON.stringify(realCore())};\nexport function shellCwdOf() { throw new Error('no cwd'); }\n`);
+    setGuardCorePathsForTest({ destructive: realCore(), fileProtection: realCore(), gateCard: card });
+  });
+  afterEach(() => {
+    resetGuardCorePathsForTest();
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+
+  it('refuses a Bash call, naming the resolver', async () => {
+    const d = decisionOf(await runPreToolUseChain({ tool_name: 'exec_command', tool_input: { command: 'git status' }, cwd: dir }));
+    expect(d.denied).toBe(true);
+    expect(d.reason).toContain('shellCwdOf guard errored (no cwd)');
+  });
+});
+
+describe('a plugin checkout with only the core sources', () => {
   let dir: string;
   beforeEach(() => {
     dir = fs.mkdtempSync(path.join(os.tmpdir(), 'guard-sources-only-'));
@@ -446,12 +491,97 @@ describe('a plugin checkout pulled before the guard bundle shipped', () => {
     fs.rmSync(dir, { recursive: true, force: true });
   });
 
-  it.each([
-    ['echo STUB_BLOCK', 'stub hard-block'],
-    ['echo benign', undefined],
-  ])('judges %s with the source cores', async (command, reason) => {
+  it.each(['echo STUB_BLOCK', 'echo benign'])('denies %s, naming the missing bundle: a source core is never loaded', async (command) => {
     const d = decisionOf(await runPreToolUseChain({ tool_name: 'exec_command', tool_input: { command } }));
-    expect(d.reason).toBe(reason === undefined ? undefined : `BLOCKED: ${reason}`);
+    expect(d.denied).toBe(true);
+    expect(d.reason).toContain(`guard unavailable (${path.join(dir, 'guard-core.mjs')}: `);
+  });
+});
+
+describe('an install set up without bootstrap keeps Bash; one whose checkout is present does not', () => {
+  let root: string;
+  beforeEach(() => {
+    root = fs.mkdtempSync(path.join(os.tmpdir(), 'guard-install-'));
+  });
+  afterEach(() => {
+    resetGuardCorePathsForTest();
+    fs.rmSync(root, { recursive: true, force: true });
+  });
+
+  function install(guardMode: string): void {
+    const contextPath = path.join(root, 'session.json');
+    fs.writeFileSync(contextPath, JSON.stringify({ agentGroupId: 'g', sessionId: 's', mailbox: null, guardMode }));
+    setGuardSessionContextForTest(contextPath);
+    const missing = path.join(root, 'bootstrap', 'guard-core.mjs');
+    setGuardCorePathsForTest({ destructive: missing, emailGate: missing, fileProtection: missing });
+  }
+
+  it('on a host that never had bootstrap, refuses Bash and edits as before the bundle, and lets a read tool run', async () => {
+    install('not-installed');
+    const bash = decisionOf(await runPreToolUseChain({ tool_name: 'exec_command', tool_input: { command: 'git status' } }));
+    const edit = decisionOf(await runPreToolUseChain({ tool_name: 'Write', tool_input: { file_path: 'src/x.ts' } }));
+    const read = decisionOf(await runPreToolUseChain({ tool_name: 'view_image', tool_input: { path: 'a.png' } }));
+    expect([bash.denied, edit.denied, read.denied]).toEqual([true, true, false]);
+    expect(bash.reason).toContain('Destructive-command guard unavailable (this host has no bootstrap guard cores)');
+    expect(edit.reason).toContain('file-protection unavailable');
+  });
+
+  it('with the host mode configured, denies when its bundle does not load', async () => {
+    install('configured');
+    const bash = decisionOf(await runPreToolUseChain({ tool_name: 'exec_command', tool_input: { command: 'git status' } }));
+    const edit = decisionOf(await runPreToolUseChain({ tool_name: 'Write', tool_input: { file_path: 'src/x.ts' } }));
+    expect([bash.denied, edit.denied]).toEqual([true, true]);
+    expect(bash.reason).toContain('guard unavailable');
+  });
+});
+
+describe('a guard core that cannot answer for the part of the call the chain needs', () => {
+  afterEach(() => {
+    resetGuardCorePathsForTest();
+  });
+
+  it('refuses a shell call whose argv the core cannot read, and ignores an argv the call does not run', async () => {
+    setGuardCorePathsForTest({
+      destructive: new URL('./__test-fixtures__/argv-reader-throws/block-destructive-core.ts', import.meta.url).pathname,
+    });
+    const argv = decisionOf(
+      await runPreToolUseChain({ tool_name: 'exec_command', tool_input: { command: ['bash', '-lc', 'git status'] } }),
+    );
+    expect(argv.denied).toBe(true);
+    expect(argv.reason).toContain('commandLineOf');
+    for (const toolInput of [{ cmd: ['bash', '-lc', 'git status'] }, { command: [], cmd: ['bash', '-lc', 'git status'] }]) {
+      const viaCmd = decisionOf(await runPreToolUseChain({ tool_name: 'exec_command', tool_input: toolInput }));
+      expect([toolInput, viaCmd.denied]).toEqual([toolInput, true]);
+    }
+    for (const toolInput of [{ command: 'git status', cmd: ['bash', '-lc', 'x'] }, { command: [], cmd: 'git status' }]) {
+      const unused = decisionOf(await runPreToolUseChain({ tool_name: 'exec_command', tool_input: toolInput }));
+      expect([toolInput, unused.denied]).toEqual([toolInput, false]);
+    }
+  });
+
+  it('refuses a non-empty argv the core reads as an empty command, and still runs a string cmd beside an empty one', async () => {
+    setGuardCorePathsForTest({
+      destructive: new URL('./__test-fixtures__/argv-reader-empty/block-destructive-core.ts', import.meta.url).pathname,
+    });
+    const emptied = decisionOf(
+      await runPreToolUseChain({ tool_name: 'exec_command', tool_input: { command: ['bash', '-lc', 'rm -rf /'] } }),
+    );
+    expect([emptied.denied, emptied.reason]).toEqual([true, expect.stringContaining('read a non-empty argv as an empty command')]);
+    const fallback = decisionOf(
+      await runPreToolUseChain({ tool_name: 'exec_command', tool_input: { command: [], cmd: 'git status' } }),
+    );
+    expect(fallback.denied).toBe(false);
+  });
+
+  it('refuses an edit, and lets a read tool through, when EDIT_TOOLS cannot be listed', async () => {
+    setGuardCorePathsForTest({
+      destructive: new URL('./__test-fixtures__/fp-throwing-iterator/block-destructive-core.ts', import.meta.url).pathname,
+    });
+    const edit = decisionOf(await runPreToolUseChain({ tool_name: 'Write', tool_input: { file_path: 'src/x.ts' } }));
+    expect(edit.denied).toBe(true);
+    expect(edit.reason).toContain('EDIT_TOOLS');
+    const read = decisionOf(await runPreToolUseChain({ tool_name: 'view_image', tool_input: { path: 'a.png' } }));
+    expect(read.denied).toBe(false);
   });
 });
 
@@ -495,7 +625,8 @@ describe('E4 codex destructive guard — fail-closed', () => {
     const out = await runPreToolUseChain({ tool_name: 'exec_command', tool_input: { command: 'echo hi' } });
     const d = decisionOf(out);
     expect(d.decision).toBe('deny');
-    expect(d.reason).toContain('guard unavailable');
+    expect(d.reason).toContain('Destructive-command guard unavailable');
+    expect(d.reason).toContain('has no function evaluateBashCommand');
   });
 
   it('test_codex_destructive_fail_closed_throwing_evaluator', async () => {
@@ -567,6 +698,16 @@ describe('E5 codex file-protection — fail-closed', () => {
     const d = decisionOf(out);
     expect(d.decision).toBe('deny');
     expect(d.reason).toContain('file-protection unavailable');
+    expect(d.reason).toContain('as EDIT_TOOLS');
+  });
+
+  it('denies an edit when checkEditProtection is not a function, naming it', async () => {
+    setGuardCorePathsForTest({
+      fileProtection: new URL('./__test-fixtures__/fp-malformed-check/file-protection-core.ts', import.meta.url).pathname,
+    });
+    const d = decisionOf(await runPreToolUseChain({ tool_name: 'Write', tool_input: { file_path: 'src/x.ts' } }));
+    expect(d.decision).toBe('deny');
+    expect(d.reason).toContain('has no function checkEditProtection');
   });
 
   it('test_codex_fileprot_throwing_check_denies', async () => {
@@ -620,27 +761,10 @@ describe('E6 codex dispatch — each guard + uniform fail-closed', () => {
     const cases: Case[] = [
       // denylist (SDK_DISALLOWED_TOOLS) — first hook in preToolUseHook.
       { name: 'denylist:CronCreate', tool: 'CronCreate', input: {}, expectDeny: true },
-      // self-approval (chain hook)
-      {
-        name: 'self-approval',
-        tool: 'exec_command',
-        input: { command: 'touch .claude-destructive-gate' },
-        expectDeny: true,
-      },
-      // snowflake (chain hook)
-      {
-        name: 'snowflake',
-        tool: 'exec_command',
-        input: { command: 'python -c "import snowflake.connector"' },
-        expectDeny: true,
-      },
-      // git-clone (chain hook, inline fallback since stub lacks the export)
-      {
-        name: 'git-clone',
-        tool: 'exec_command',
-        input: { command: 'git clone https://x/y /workspace/agent/y' },
-        expectDeny: true,
-      },
+      // The three command checks (chain hooks), each answered by the stub core.
+      { name: 'self-approval', tool: 'exec_command', input: { command: 'echo STUB_SELF_APPROVAL' }, expectDeny: true },
+      { name: 'snowflake', tool: 'exec_command', input: { command: 'echo STUB_SNOWFLAKE' }, expectDeny: true },
+      { name: 'git-clone', tool: 'exec_command', input: { command: 'echo STUB_GIT_CLONE' }, expectDeny: true },
       // destructive core (post-chain guard)
       { name: 'destructive', tool: 'exec_command', input: { command: 'echo STUB_BLOCK' }, expectDeny: true },
       // file-protection (non-Bash edit tool)

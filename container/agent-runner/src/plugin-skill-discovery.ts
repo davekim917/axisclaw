@@ -87,33 +87,25 @@ const DEFAULT_DENY_PLUGINS = new Set<string>([
 const DENY_SUB_PLUGIN_SKILL_DIRS_BY_RUNTIME: Record<AgentRuntime, Set<string>> = {
   claude: new Set<string>([
     'bootstrap/plugins/workflow-agents/skills',
-    'bootstrap/plugins/orchestrate-agents/skills',
   ]),
   codex: new Set<string>([
     'bootstrap/plugins/workflow/skills',
     'bootstrap/plugins/workflow-agents/skills',
-    // orchestrate-agents needs no entry: it ships `.codex-plugin`, so the
-    // manifest rule already keeps it out of the codex mirror.
-    'bootstrap/plugins/orchestrate/skills',
   ]),
   opencode: new Set<string>([
     'bootstrap/plugins/workflow/skills',
-    // Claude orchestrate dispatches through Claude's Agent tool; the
-    // orchestrate-agents twin stays surfaced, matching team-*.
-    'bootstrap/plugins/orchestrate/skills',
     // workflow-agents is NOT denied: opencode has no codex-plugin loader, and the skill text still helps.
   ]),
   agy: new Set<string>([
     // Neither has Claude's Skill or Agent tool; agy, like OpenCode, has no codex-plugin loader either.
     'bootstrap/plugins/workflow/skills',
-    'bootstrap/plugins/orchestrate/skills',
   ]),
 };
 
 const AGENT_RUNTIMES = ['claude', 'codex', 'opencode', 'agy'] as const;
 export type AgentRuntime = (typeof AGENT_RUNTIMES)[number];
 
-export function isAgentRuntime(value: unknown): value is AgentRuntime {
+function isAgentRuntime(value: unknown): value is AgentRuntime {
   return (AGENT_RUNTIMES as readonly unknown[]).includes(value);
 }
 
@@ -225,7 +217,7 @@ function isUserInvocable(skillDir: string): boolean {
   return fm['user-invocable'] !== 'false';
 }
 
-function readSkillMeta(skillDir: string): Record<string, unknown> | null {
+export function readSkillMeta(skillDir: string): Record<string, unknown> | null {
   let content: string;
   try {
     content = fs.readFileSync(path.join(skillDir, 'SKILL.md'), 'utf-8');
@@ -431,8 +423,11 @@ interface SkillDelivery {
   nativePluginLoading: boolean;
   /** The mirror is the runtime's only skill delivery, so it also carries `user-invocable:false` helper skills. */
   mirrorIsSoleDelivery: boolean;
-  /** The runtime starts a skill on its own even when it sets `disable-model-invocation: true`, so the mirror leaves those invoke-only skills out. */
-  ignoresModelInvocationFlag: boolean;
+  /**
+   * The mirror's reader starts a skill on its own even when it sets `disable-model-invocation: true`, and nothing else
+   * in its delivery hides one, so the mirror leaves those invoke-only skills out.
+   */
+  ignoresModelInvocationFlag?: boolean;
 }
 
 export interface DiscoverOptions {

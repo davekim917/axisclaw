@@ -39,9 +39,12 @@
     "provider-opencode2": {
       "description": "OpenCode 2 CLI and promise client over authenticated loopback HTTP and SSE",
       "tests": [
+        "container/agent-runner/src/providers/opencode2-headless-live-path.test.ts",
         "container/agent-runner/src/providers/opencode2-live-path.test.ts",
         "container/agent-runner/src/providers/opencode2-managed-policy-live-path.test.ts",
-        "container/agent-runner/src/providers/opencode2-routing-live-path.test.ts"
+        "container/agent-runner/src/providers/opencode2-native-state-live-path.test.ts",
+        "container/agent-runner/src/providers/opencode2-routing-live-path.test.ts",
+        "container/agent-runner/src/providers/opencode2-skills-live-path.test.ts"
       ]
     },
     "mcp-tools": {

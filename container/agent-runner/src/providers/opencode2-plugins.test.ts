@@ -8,9 +8,11 @@ import path from 'node:path';
 import { setCapabilitiesPathForTest } from '../approved-run-hint.js';
 import { _setCentralDbForTest } from '../central-db.js';
 import { openCode2HostLaunch } from './opencode2-host.js';
+import { OpenCode2StartupFailure } from './opencode2-lease.js';
+import { openCode2Opener } from './opencode2-opener.js';
 import { openCode2Plugins } from './opencode2-plugins.js';
 import plugin from './opencode2-runner/index.js';
-import { shapeHttpRequest } from './opencode2-runner/requests.js';
+import { requireGatewayKey, shapeHttpRequest } from './opencode2-runner/requests.js';
 
 const cwd = '/work/fixture';
 const plan = openCode2Plugins('/trusted', true);
@@ -47,6 +49,25 @@ describe('OpenCode 2 activation', () => {
         NANOCLAW_OPENCODE2_POLICY_SHA256: createHash('sha256').update(policy).update('{}').digest('hex'),
       });
       expect(launch.env.PATH).toBe('/usr/local/bin:/usr/bin:/bin');
+    } finally {
+      read.mockRestore();
+    }
+  });
+
+  it('refuses a models catalog other than the pinned one before the lease starts the server', async () => {
+    const read = spyOn(fs, 'readFileSync').mockReturnValueOnce(Buffer.from('{}'));
+    try {
+      const launch = { env: {}, plugins: openCode2Plugins('/trusted', false), gatewayHosts: [] };
+      const failure = await openCode2Opener()(launch, cwd, AbortSignal.timeout(1000)).then(
+        () => undefined,
+        (error: unknown) => error,
+      );
+      // Nothing started, so the pool can count this lease as reaped.
+      expect(failure).toBeInstanceOf(OpenCode2StartupFailure);
+      expect((failure as OpenCode2StartupFailure).isReaped()).toBe(true);
+      expect((failure as Error).message).toBe(
+        'OpenCode 2 models catalog /usr/local/share/opencode2/models.json does not match its pinned digest',
+      );
     } finally {
       read.mockRestore();
     }
@@ -132,7 +153,13 @@ async function setup() {
     hooks.set(name, fn);
   };
   const mcp = { transform: (fn: Handler) => hook('servers', fn) };
-  await plugin.setup({ session: { hook }, shell: { hook }, tool: { hook, transform: (fn: Handler) => hook('tools', fn) }, mcp } as Parameters<typeof plugin.setup>[0]);
+  await plugin.setup({
+    session: { hook },
+    shell: { hook },
+    tool: { hook, transform: (fn: Handler) => hook('tools', fn) },
+    mcp,
+    integration: { transform: (fn: Handler) => hook('integrations', fn) },
+  } as Parameters<typeof plugin.setup>[0]);
   return async <T>(name: string, event: T) => {
     const fn = hooks.get(name);
     if (!fn) throw new Error('Unregistered hook: ' + name);
@@ -181,8 +208,12 @@ describe('OpenCode 2 runner hooks', () => {
         return { metadata: { sessionID: 'leaf' } };
       },
     };
-    await fire('tools', { update(_name: string, apply: (definition: typeof tool) => void) { apply(tool); } });
-    for (const id of ['one','two']) {
+    await fire('tools', {
+      update(_name: string, apply: (definition: typeof tool) => void) {
+        apply(tool);
+      },
+    });
+    for (const id of ['one', 'two']) {
       const result = await tool.execute(id, { sessionID: 'parent', messageID: 'step-' + id });
       expect(result.metadata).toMatchObject({ nanoclawPrompt: id, nanoclawWake: 'notice-' + id });
     }
@@ -204,7 +235,11 @@ describe('OpenCode 2 runner hooks', () => {
         return { metadata: { sessionID: 'leaf' } };
       },
     };
-    await fire('tools', { update(_name: string, apply: (definition: typeof tool) => void) { apply(tool); } });
+    await fire('tools', {
+      update(_name: string, apply: (definition: typeof tool) => void) {
+        apply(tool);
+      },
+    });
     const call = async (id: string) => (await tool.execute(id, { sessionID: 'parent', messageID: 'step' })).metadata;
     expect(await call('first')).toMatchObject({ nanoclawWake: 'notice' });
     db.exec(`INSERT INTO session_message SELECT * FROM session_inbox;
@@ -242,12 +277,14 @@ describe('OpenCode 2 runner hooks', () => {
         return { request, metadata: { sessionID: input === 'different' ? 'other' : 'leaf' } };
       },
     };
-    await fire('tools', { update(name: string, apply: (definition: typeof tool) => void) {
-      expect(name).toBe('subagent');
-      apply(tool);
-    } });
-    const results = await Promise.all(['first','second'].map((id) => tool.execute(id, { messageID: 'step-' + id })));
-    for (const [index,id] of ['first','second'].entries()) {
+    await fire('tools', {
+      update(name: string, apply: (definition: typeof tool) => void) {
+        expect(name).toBe('subagent');
+        apply(tool);
+      },
+    });
+    const results = await Promise.all(['first', 'second'].map((id) => tool.execute(id, { messageID: 'step-' + id })));
+    for (const [index, id] of ['first', 'second'].entries()) {
       expect(results[index]).toMatchObject({
         request: { metadata: { keep: true, nanoclawLaunch: 'step-' + id } },
         metadata: { sessionID: 'leaf', nanoclawPrompt: id },
@@ -357,6 +394,7 @@ describe('OpenCode 2 runner hooks', () => {
       request: new Request('https://example.invalid/chat/completions', {
         method: 'POST',
         body: '{"messages":[],"reasoning_effort":"low","temperature":1}',
+        headers: { authorization: 'Bearer placeholder' },
       }),
     };
     await fire('http.request', event);
@@ -419,6 +457,26 @@ describe('OpenCode 2 session HTTP hook', () => {
   const schema = { type: ['object', 'null'], properties: { limit: { type: 'integer', enum: [3] } } };
   const safe = { type: ['object', 'null'], properties: { limit: { type: 'integer', minimum: 3, maximum: 3 } } };
   const route = 'https://opencode.ai/inference/go/google/v1beta/';
+  it('sends a model request only when the gateway placeholder is the only key it carries', () => {
+    const check = (headers: Record<string, string>) => () =>
+      requireGatewayKey({ model: { providerID: 'sample', id: 'sample' }, request: new Request(route, { headers }) });
+    for (const headers of [
+      { authorization: 'Bearer placeholder' },
+      { 'x-api-key': 'placeholder', 'anthropic-version': '2023-06-01' },
+      { 'x-goog-api-key': 'placeholder' },
+    ])
+      expect(check(headers)).not.toThrow();
+    for (const headers of [
+      {},
+      { authorization: 'Bearer stored' },
+      { 'x-goog-api-key': 'stored' },
+      { 'x-api-key': 'placeholder', authorization: 'Bearer stored' },
+      { authorization: 'AWS4-HMAC-SHA256 Credential=stored' },
+    ])
+      expect(check(headers)).toThrow(
+        "OpenCode 2 refuses sample/sample: the gateway placeholder must be the only key a model request carries, and a credential stored in OpenCode's own state replaces it.",
+      );
+  });
   it('refuses a model request NO_PROXY would send past the gateway, and lets loopback through', async () => {
     const saved = process.env.no_proxy;
     process.env.no_proxy = 'localhost,127.0.0.1,googleapis.com';

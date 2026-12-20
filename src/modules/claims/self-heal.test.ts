@@ -22,10 +22,12 @@ import {
   type SelfHealDeps,
   type SelfHealTaskInput,
 } from './self-heal.js';
-import { readClaims } from '../../claims-board.js';
+import { PARK_GRACE_MS, readClaims, resolveClaimsDir } from '../../claims-board.js';
+import { readContainedFile } from '../../contained-fs.js';
 import { closeDb, getRawDb, initTestDb } from '../../db/connection.js';
 import { createAgentGroup, createSession, getDb, initMigratedTestDb } from '../../db/index.js';
 import { log } from '../../log.js';
+import { readLadder } from './ladder.js';
 
 // Only needed by the one test that exercises the REAL createTask path; the rest
 // inject a recording createTask and never reach dispatch.
@@ -42,7 +44,14 @@ vi.mock('../../cli/dispatch.js', async (importOriginal) => ({
 // import gives no hook to do that from inside a synchronous call.
 vi.mock('../../claims-board.js', async (importOriginal) => {
   const actual = await importOriginal<typeof import('../../claims-board.js')>();
-  return { ...actual, readClaims: vi.fn(actual.readClaims) };
+  return { ...actual, readClaims: vi.fn(actual.readClaims), resolveClaimsDir: vi.fn(actual.resolveClaimsDir) };
+});
+
+// Call-through, like the classifier above: only the link-swap case hooks it, to
+// move `claims/` the instant after the host's read of a claim returns.
+vi.mock('../../contained-fs.js', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../../contained-fs.js')>();
+  return { ...actual, readContainedFile: vi.fn(actual.readContainedFile) };
 });
 
 // The routing-stamp rung reads a per-session inbound DB through the mailbox
@@ -106,6 +115,35 @@ function readClaimFile(dir: string, slug: string): Record<string, unknown> {
   >;
 }
 
+function rung(slug: string) {
+  return readLadder('wg-a', slug);
+}
+
+/** The claim may have been read and recorded, but no rung was spent on it. */
+async function expectNoRung(slug: string): Promise<void> {
+  const row = await rung(slug);
+  expect({ ...row }).toMatchObject({ nudge_count: 0, nudged_at: null, exhausted_at: null, unresolved_at: null });
+}
+
+/**
+ * Two delivered nudges, the second one cooldown before NOW, so the next scan at
+ * NOW offers a takeover. The claim must already be stale two cooldowns ago.
+ */
+async function climbTwoNudges(dir: string): Promise<void> {
+  for (const at of [NOW - 2 * SELF_HEAL_COOLDOWN_MS - 2000, NOW - SELF_HEAL_COOLDOWN_MS - 1000]) {
+    expect(await sweepClaimsSelfHeal(at, deps(dir))).toMatchObject([{ action: 'nudge', applied: true }]);
+  }
+}
+
+// Every scan reads and records the ladder in the central DB.
+beforeEach(async () => {
+  await initMigratedTestDb();
+});
+
+afterEach(async () => {
+  await closeDb();
+});
+
 /** A board row in the state the prompt builders are asked about. */
 const BOARD_CLAIM = {
   slug: 'seam',
@@ -153,7 +191,7 @@ describe('exclusions — the claims self-heal must never touch', () => {
 
     expect(outcomes).toEqual([]);
     expect(d.sent).toEqual([]);
-    expect(readClaimFile(dir, 'blocked').auto_nudge_count).toBeUndefined();
+    await expectNoRung('blocked');
   });
 
   it('only anchors the exclusion at the start — prose that mentions waiting is not the discipline', () => {
@@ -174,7 +212,7 @@ describe('exclusions — the claims self-heal must never touch', () => {
 
     expect(await sweepClaimsSelfHeal(NOW, d)).toEqual([]);
     expect(d.sent).toEqual([]);
-    expect(readClaimFile(dir, 'handed').auto_nudge_count).toBeUndefined();
+    await expectNoRung('handed');
   });
 
   it('never nudges an explicit operator pause, however old it becomes', async () => {
@@ -265,13 +303,12 @@ describe('ladder', () => {
     const [outcome] = await sweepClaimsSelfHeal(NOW + SELF_HEAL_COOLDOWN_MS + 1000, later);
     expect(outcome).toMatchObject({ action: 'nudge', applied: true });
     expect(later.sent[0].prompt).toContain('Automatic nudge 2 of 2');
-    expect(readClaimFile(dir, 'seam').auto_nudge_count).toBe(2);
+    expect((await rung('seam'))?.nudge_count).toBe(2);
   });
 
   it('takes over with a SIBLING one cooldown after the second nudge, then exhausts', async () => {
-    const dir = root({
-      seam: claim(30, { auto_nudge_count: 2, auto_nudged_at: new Date(NOW - 25 * HOUR).toISOString() }),
-    });
+    const dir = root({ seam: claim(80) });
+    await climbTwoNudges(dir);
     const d = deps(dir);
 
     const [takeover] = await sweepClaimsSelfHeal(NOW, d);
@@ -284,7 +321,7 @@ describe('ladder', () => {
     const [exhausted] = await sweepClaimsSelfHeal(NOW + 2 * SELF_HEAL_COOLDOWN_MS, after);
     expect(exhausted).toMatchObject({ action: 'exhaust', applied: true });
     expect(after.sent).toEqual([]);
-    expect(readClaimFile(dir, 'seam').auto_heal_exhausted_at).toBeTruthy();
+    expect((await rung('seam'))?.exhausted_at).toBe(new Date(NOW + 2 * SELF_HEAL_COOLDOWN_MS).toISOString());
 
     // Exhausted is terminal — it stays red on the board, and nothing fires again.
     const done = deps(dir);
@@ -299,7 +336,7 @@ describe('ladder', () => {
 
     expect(await sweepClaimsSelfHeal(NOW + 60_000, second)).toEqual([]);
     expect(second.sent).toEqual([]);
-    expect(readClaimFile(dir, 'seam').auto_nudge_count).toBe(1);
+    expect((await rung('seam'))?.nudge_count).toBe(1);
   });
 
   it('does not burn a rung when delivery fails', async () => {
@@ -309,25 +346,7 @@ describe('ladder', () => {
     const [outcome] = await sweepClaimsSelfHeal(NOW, d);
 
     expect(outcome).toMatchObject({ applied: false, reason: 'delivery-failed' });
-    expect(readClaimFile(dir, 'seam').auto_nudge_count).toBeUndefined();
-  });
-
-  it('restarts the ladder when the claim is re-claimed after a nudge', async () => {
-    const dir = root({
-      seam: claim(30, {
-        auto_nudge_count: 2,
-        auto_nudged_at: new Date(NOW - 40 * HOUR).toISOString(),
-        // re-taken AFTER the last stamp → a fresh owner, a fresh ladder
-        claimed_at: new Date(NOW - 20 * HOUR).toISOString(),
-      }),
-    });
-    const d = deps(dir);
-
-    const [outcome] = await sweepClaimsSelfHeal(NOW, d);
-
-    expect(outcome).toMatchObject({ action: 'nudge', reason: 'first-nudge' });
-    expect(d.sent[0].prompt).toContain('Automatic nudge 1 of 2');
-    expect(readClaimFile(dir, 'seam').auto_nudge_count).toBe(1);
+    await expectNoRung('seam');
   });
 
   it('skips rather than guesses when the owner cannot be resolved to a wired agent group', async () => {
@@ -338,7 +357,7 @@ describe('ladder', () => {
 
     expect(outcome).toMatchObject({ applied: false, reason: 'owner-unresolved' });
     expect(d.sent).toEqual([]);
-    expect(readClaimFile(dir, 'seam').auto_nudge_count).toBeUndefined();
+    expect(await rung('seam')).toMatchObject({ nudge_count: 0, nudged_at: null });
   });
 
   it('backs an unresolvable claim off for a day instead of re-deciding it every scan', async () => {
@@ -348,7 +367,7 @@ describe('ladder', () => {
     const d = deps(dir, { resolveOwner: async () => null });
 
     await sweepClaimsSelfHeal(NOW, d);
-    expect(readClaimFile(dir, 'seam').auto_heal_unresolved_at).toBe(new Date(NOW).toISOString());
+    expect((await rung('seam'))?.unresolved_at).toBe(new Date(NOW).toISOString());
 
     // Next scan, minutes later: silent.
     expect(await sweepClaimsSelfHeal(NOW + SELF_HEAL_SCAN_INTERVAL_MS, d)).toEqual([]);
@@ -357,43 +376,34 @@ describe('ladder', () => {
     // untouched, so it is still the FIRST nudge that is owed.
     const [retry] = await sweepClaimsSelfHeal(NOW + SELF_HEAL_COOLDOWN_MS + 1, d);
     expect(retry).toMatchObject({ action: 'nudge', reason: 'owner-unresolved', applied: false });
-    expect(readClaimFile(dir, 'seam').auto_nudge_count).toBeUndefined();
+    expect((await rung('seam'))?.nudge_count).toBe(0);
   });
 
   it('re-arms immediately when the claim is re-claimed into a thread that may resolve', async () => {
-    const dir = root({
-      seam: claim(30, { auto_heal_unresolved_at: new Date(NOW - HOUR).toISOString() }),
-    });
-    const d = deps(dir);
+    const dir = root({ seam: claim(30) });
+    await sweepClaimsSelfHeal(NOW - 5 * HOUR, deps(dir, { resolveOwner: async () => null }));
 
-    const [outcome] = await sweepClaimsSelfHeal(NOW, d);
+    // claimed_at (30h ago) is OLDER than the failed resolve, so the backoff holds.
+    expect(await sweepClaimsSelfHeal(NOW, deps(dir))).toEqual([]);
 
-    // claimed_at (30h ago) is OLDER than the stamp, so the backoff holds.
-    expect(outcome).toBeUndefined();
-
-    const fresh = root({
-      seam: claim(4, {
-        // Re-claimed AFTER the failed resolve — new work, possibly a new thread.
-        auto_heal_unresolved_at: new Date(NOW - 5 * HOUR).toISOString(),
-        ttl_hours: 0,
-      }),
-    });
-    const [reclaimed] = await sweepClaimsSelfHeal(NOW, deps(fresh));
+    // Re-claimed AFTER the failed resolve — new work, possibly a new thread.
+    fs.writeFileSync(path.join(dir, 'wg-a', 'claims', 'seam.json'), JSON.stringify(claim(4, { ttl_hours: 0 })));
+    const [reclaimed] = await sweepClaimsSelfHeal(NOW, deps(dir));
     expect(reclaimed).toMatchObject({ action: 'nudge', reason: 'first-nudge', applied: true });
   });
 
-  it('stamps nothing in shadow mode, so a dry run still reports every scan', async () => {
+  it('spends no rung in shadow mode, so a dry run still reports every scan', async () => {
     const dir = root({ seam: claim(30) });
     const d = deps(dir, { resolveOwner: async () => null, enabled: false });
 
     await sweepClaimsSelfHeal(NOW, d);
 
-    expect(readClaimFile(dir, 'seam').auto_heal_unresolved_at).toBeUndefined();
+    await expectNoRung('seam');
   });
 });
 
 describe('flags', () => {
-  it('shadow mode detects and reports but spawns nothing and stamps nothing', async () => {
+  it('shadow mode detects and reports but spawns nothing and spends no rung', async () => {
     const dir = root({ seam: claim(30) });
     const d = deps(dir, { enabled: false });
 
@@ -401,20 +411,19 @@ describe('flags', () => {
 
     expect(outcome).toMatchObject({ slug: 'seam', action: 'nudge', applied: false, target: 'ag-owner' });
     expect(d.sent).toEqual([]);
-    expect(readClaimFile(dir, 'seam').auto_nudge_count).toBeUndefined();
+    await expectNoRung('seam');
   });
 
   it('blocks takeover when only the takeover sub-flag is off', async () => {
-    const dir = root({
-      seam: claim(30, { auto_nudge_count: 2, auto_nudged_at: new Date(NOW - 25 * HOUR).toISOString() }),
-    });
+    const dir = root({ seam: claim(80) });
+    await climbTwoNudges(dir);
     const d = deps(dir, { takeoverEnabled: false });
 
     const [outcome] = await sweepClaimsSelfHeal(NOW, d);
 
     expect(outcome).toMatchObject({ action: 'takeover', applied: false, reason: 'takeover-disabled' });
     expect(d.sent).toEqual([]);
-    expect(readClaimFile(dir, 'seam').auto_nudge_count).toBe(2);
+    expect((await rung('seam'))?.nudge_count).toBe(2);
   });
 
   it('still nudges when only the takeover sub-flag is off', async () => {
@@ -428,18 +437,19 @@ describe('flags', () => {
 
 describe('accountability', () => {
   // Acting silently is the named worst case: after ANY action there must be a
-  // durable artifact on the claim itself saying what happened and when.
-  it('leaves a stamp on the claim file naming the action and its time', async () => {
+  // durable record, held where the agent it acts on cannot edit it.
+  it('records the rung and its time in the host ladder', async () => {
     const dir = root({ seam: claim(30) });
 
     await sweepClaimsSelfHeal(NOW, deps(dir));
 
-    const after = readClaimFile(dir, 'seam');
-    expect(after.auto_nudge_count).toBe(1);
-    expect(after.auto_nudged_at).toBe(new Date(NOW).toISOString());
-    // The stamp is additive — the claim's own fields survive verbatim.
-    expect(after.owner).toBe('ava');
-    expect(after.note).toBe('widget recount seam');
+    expect(await rung('seam')).toMatchObject({
+      nudge_count: 1,
+      nudged_at: new Date(NOW).toISOString(),
+      exhausted_at: null,
+      exhausted_by: null,
+      unresolved_at: null,
+    });
   });
 
   it('names the claim and the three-option contract in the prompt the agent receives', async () => {
@@ -452,6 +462,466 @@ describe('accountability', () => {
     expect(prompt).toContain('`seam`');
     expect(prompt).toContain('claim.sh release seam');
     expect(prompt).toContain('@-mentions whoever owes it');
+  });
+});
+
+describe('the ladder is host-owned: the claim file is read, never written or trusted for stamps', () => {
+  const COOLDOWN = SELF_HEAL_COOLDOWN_MS;
+
+  function claimText(dir: string, slug: string): string {
+    return fs.readFileSync(path.join(dir, 'wg-a', 'claims', `${slug}.json`), 'utf8');
+  }
+
+  function rewriteClaim(dir: string, slug: string, body: Record<string, unknown>): void {
+    fs.writeFileSync(path.join(dir, 'wg-a', 'claims', `${slug}.json`), JSON.stringify(body, null, 2));
+  }
+
+  function withoutStamps(body: Record<string, unknown>): Record<string, unknown> {
+    const rest = { ...body };
+    for (const key of ['auto_nudged_at', 'auto_nudge_count', 'auto_heal_exhausted_at', 'auto_heal_unresolved_at']) {
+      delete rest[key];
+    }
+    return rest;
+  }
+
+  const LADDER: Array<[number, string]> = [
+    [NOW, 'nudge'],
+    [NOW + COOLDOWN + 1000, 'nudge'],
+    [NOW + 2 * COOLDOWN + 2000, 'takeover'],
+    [NOW + 3 * COOLDOWN + 3000, 'exhaust'],
+  ];
+
+  it('climbs nudge, nudge, takeover, exhaust without changing a byte of the claim file', async () => {
+    const dir = root({ seam: claim(30) });
+    const before = claimText(dir, 'seam');
+
+    for (const [at, action] of LADDER) {
+      const [outcome] = await sweepClaimsSelfHeal(at, deps(dir));
+      expect(outcome).toMatchObject({ action, applied: true });
+      expect(claimText(dir, 'seam')).toBe(before);
+    }
+    expect(await sweepClaimsSelfHeal(NOW + 9 * COOLDOWN, deps(dir))).toEqual([]);
+  });
+
+  it.each([
+    [
+      'a human escalation',
+      () =>
+        claim(44, {
+          status: 'parked',
+          parked_at: new Date(NOW - 40 * HOUR).toISOString(),
+          note: 'waiting on the operator: choose the paint colour before the weekend',
+        }),
+      {},
+      { action: 'escalate-human', applied: true },
+    ],
+    ['an unresolved backoff', () => claim(30), { resolveOwner: async () => null }, { reason: 'owner-unresolved' }],
+  ])('records %s without writing the claim file', async (_case, body, over, expected) => {
+    const dir = root({ seam: body() });
+    const before = claimText(dir, 'seam');
+
+    const [outcome] = await sweepClaimsSelfHeal(NOW, deps(dir, over as Partial<SelfHealDeps>));
+
+    expect(outcome).toMatchObject(expected);
+    expect(claimText(dir, 'seam')).toBe(before);
+    expect(await sweepClaimsSelfHeal(NOW + HOUR, deps(dir, over as Partial<SelfHealDeps>))).toEqual([]);
+  });
+
+  it('writes nothing outside claims/ when an agent swaps claims/ for a link after each host read', async () => {
+    const { readClaims: realReadClaims, resolveClaimsDir: realResolve } =
+      await vi.importActual<typeof import('../../claims-board.js')>('../../claims-board.js');
+    const { readContainedFile: realRead } =
+      await vi.importActual<typeof import('../../contained-fs.js')>('../../contained-fs.js');
+    const dir = root({ seam: claim(30) });
+    const claimsDir = path.join(dir, 'wg-a', 'claims');
+    const held = path.join(dir, 'wg-a', 'claims-held');
+    const victim = fs.mkdtempSync(path.join(os.tmpdir(), 'self-heal-victim-'));
+    const before = claimText(dir, 'seam');
+    const real = { openSync: fs.openSync, renameSync: fs.renameSync, writeFileSync: fs.writeFileSync };
+    // Every filesystem mutation the host makes during the scan, temporary ones
+    // included. The agent's own swaps are not the host's.
+    const writes: string[] = [];
+    let agentActing = false;
+    const asAgent = (fn: () => void) => {
+      agentActing = true;
+      try {
+        fn();
+      } finally {
+        agentActing = false;
+      }
+    };
+    const linked = () => fs.lstatSync(claimsDir).isSymbolicLink();
+    // The agent puts the real directory back whenever the host resolves it, and
+    // swaps in the link the moment a host read returns.
+    const restore = () =>
+      asAgent(() => {
+        if (!linked()) return;
+        fs.unlinkSync(claimsDir);
+        fs.renameSync(held, claimsDir);
+      });
+    const swappedAfter: string[] = [];
+    const swap = (label: string) =>
+      asAgent(() => {
+        if (linked()) return;
+        fs.renameSync(claimsDir, held);
+        fs.symlinkSync(victim, claimsDir);
+        swappedAfter.push(label);
+      });
+    vi.mocked(readClaims).mockImplementation((workgroupId, now, r) => {
+      restore();
+      return realReadClaims(workgroupId, now, r);
+    });
+    vi.mocked(resolveClaimsDir).mockImplementation((r, workgroupId) => {
+      restore();
+      return realResolve(r, workgroupId);
+    });
+    vi.mocked(readContainedFile).mockImplementation((label, ...rest) => {
+      const out = realRead(label, ...rest);
+      if (label.startsWith('self-heal')) swap(label);
+      return out;
+    });
+    const writeFlags = fs.constants.O_WRONLY | fs.constants.O_RDWR | fs.constants.O_CREAT;
+    const spies = [
+      vi.spyOn(fs, 'openSync').mockImplementation((file, flags, mode) => {
+        const writing = typeof flags === 'number' ? (flags & writeFlags) !== 0 : flags !== undefined && flags !== 'r';
+        if (writing && !agentActing) writes.push(`open ${String(file)}`);
+        return real.openSync(file, flags, mode);
+      }),
+      vi.spyOn(fs, 'renameSync').mockImplementation((from, to) => {
+        if (!agentActing) writes.push(`rename ${String(from)} -> ${String(to)}`);
+        real.renameSync(from, to);
+      }),
+      vi.spyOn(fs, 'writeFileSync').mockImplementation((file, data, options) => {
+        if (!agentActing) writes.push(`write ${String(file)}`);
+        real.writeFileSync(file, data, options);
+      }),
+    ];
+
+    try {
+      const outcomes = await sweepClaimsSelfHeal(NOW, deps(dir)).catch((err: unknown) => err);
+      for (const spy of spies) spy.mockRestore();
+      restore();
+
+      expect(swappedAfter).toContain('self-heal');
+      expect(writes).toEqual([]);
+      expect(fs.readdirSync(victim)).toEqual([]);
+      expect(outcomes).toMatchObject([{ action: 'nudge', applied: true }]);
+      expect(claimText(dir, 'seam')).toBe(before);
+    } finally {
+      for (const spy of spies) spy.mockRestore();
+      restore();
+      vi.mocked(readClaims).mockImplementation(realReadClaims);
+      vi.mocked(resolveClaimsDir).mockImplementation(realResolve);
+      vi.mocked(readContainedFile).mockImplementation(realRead);
+      fs.rmSync(victim, { recursive: true, force: true });
+    }
+  });
+
+  it.each([
+    ['zeroes auto_nudge_count', (body: Record<string, unknown>) => ({ ...body, auto_nudge_count: 0 })],
+    ['deletes every stamp', withoutStamps],
+  ])('does not reset the ladder when the agent %s in its claim', async (_case, tamper) => {
+    const nudgedAt = NOW - 2 * HOUR;
+    const dir = root({ seam: claim(30, { auto_nudge_count: 1, auto_nudged_at: new Date(nudgedAt).toISOString() }) });
+    expect(await sweepClaimsSelfHeal(NOW, deps(dir))).toEqual([]);
+    expect(readClaimFile(dir, 'seam')).toMatchObject({ auto_nudge_count: 1 });
+
+    rewriteClaim(dir, 'seam', tamper(readClaimFile(dir, 'seam')));
+
+    const soon = deps(dir);
+    expect(await sweepClaimsSelfHeal(NOW + HOUR, soon)).toEqual([]);
+    expect(soon.sent).toEqual([]);
+    const later = deps(dir);
+    await sweepClaimsSelfHeal(nudgedAt + COOLDOWN + 1000, later);
+    expect(later.sent.map((s) => s.prompt)).toEqual([expect.stringContaining('Automatic nudge 2 of 2')]);
+  });
+
+  it('restarts the count on a re-claim in the same second as the last rung, once that rung has cooled down', async () => {
+    const rungAt = NOW + 500;
+    const dir = root({ seam: claim(30) });
+    await sweepClaimsSelfHeal(rungAt, deps(dir));
+
+    // claim.sh stamps whole seconds, so this re-claim reads as 500ms before the rung.
+    rewriteClaim(dir, 'seam', { ...claim(30), claimed_at: '2026-08-20T12:00:00Z', ttl_hours: 0 });
+
+    expect(await sweepClaimsSelfHeal(NOW + 3 * HOUR, deps(dir))).toEqual([]);
+    expect(await sweepClaimsSelfHeal(rungAt + COOLDOWN + 1000, deps(dir))).toMatchObject([
+      { action: 'nudge', reason: 'first-nudge', applied: true },
+    ]);
+  });
+
+  it('restarts the ladder on a re-claim, even one the host had exhausted', async () => {
+    const dir = root({ seam: claim(30) });
+    for (const [at] of LADDER) await sweepClaimsSelfHeal(at, deps(dir));
+
+    // claim.sh writes a fresh claim; it is stale again 8h later.
+    const reclaimedAt = NOW + 3 * COOLDOWN + 4000;
+    rewriteClaim(dir, 'seam', { ...claim(30), claimed_at: new Date(reclaimedAt).toISOString() });
+
+    const first = deps(dir);
+    expect(await sweepClaimsSelfHeal(reclaimedAt + 8 * HOUR, first)).toMatchObject([
+      { action: 'nudge', reason: 'first-nudge', applied: true },
+    ]);
+    const second = deps(dir);
+    expect(await sweepClaimsSelfHeal(reclaimedAt + 8 * HOUR + COOLDOWN + 1000, second)).toMatchObject([
+      { action: 'nudge', reason: 'repeat-nudge', applied: true },
+    ]);
+  });
+
+  describe('claimed_at is compared as text, never read as a time', () => {
+    const MIN = 60 * 1000;
+    const FUTURE = '2099-01-01T00:00:00Z';
+    const PAST = '2001-01-01T00:00:00Z';
+
+    /** Scans at each instant and returns every task the self-heal created, by name. */
+    async function scanAt(dir: string, instants: number[], before?: (at: number) => void): Promise<string[]> {
+      const names: string[] = [];
+      for (const at of instants) {
+        before?.(at);
+        const d = deps(dir);
+        await sweepClaimsSelfHeal(at, d);
+        names.push(...d.sent.map((s) => s.name));
+      }
+      return names;
+    }
+
+    function parkedOnPerson(claimedAt: string) {
+      return claim(80, {
+        claimed_at: claimedAt,
+        status: 'parked',
+        parked_at: new Date(NOW - 40 * HOUR).toISOString(),
+        note: 'waiting on the operator: approve the recount window',
+      });
+    }
+
+    it('escalates a parked claim with a future claimed_at once, however many scans see it', async () => {
+      const dir = root({ held: parkedOnPerson(FUTURE) });
+
+      expect(
+        await scanAt(dir, [NOW, NOW + 10 * MIN, NOW + 20 * MIN, NOW + COOLDOWN + 1000, NOW + 9 * COOLDOWN]),
+      ).toEqual(['escalate held']);
+    });
+
+    it('escalates a parked claim whose claimed_at changes every scan at most once per cooldown', async () => {
+      const dir = root({ held: parkedOnPerson(FUTURE) });
+      let n = 0;
+      const rotate = () =>
+        rewriteClaim(dir, 'held', parkedOnPerson(`2099-01-01T00:00:${String(n++ % 60).padStart(2, '0')}Z`));
+
+      expect(await scanAt(dir, [NOW, NOW + 10 * MIN, NOW + 20 * MIN, NOW + HOUR], rotate)).toEqual(['escalate held']);
+      // Each new value is a re-claim, so once the cooldown has passed it is owed an escalation of its own.
+      expect(await scanAt(dir, [NOW + COOLDOWN + 1000], rotate)).toEqual(['escalate held']);
+    });
+
+    it('climbs the whole ladder for an unparked claim with a future claimed_at and no ttl', async () => {
+      const dir = root({ seam: claim(30, { claimed_at: FUTURE, ttl_hours: undefined }) });
+
+      expect(
+        await scanAt(dir, [
+          NOW,
+          NOW + 10 * MIN,
+          NOW + COOLDOWN + 1000,
+          NOW + COOLDOWN + 1000 + 10 * MIN,
+          NOW + 2 * COOLDOWN + 2000,
+          NOW + 3 * COOLDOWN + 3000,
+          NOW + 3 * COOLDOWN + 3000 + 10 * MIN,
+        ]),
+      ).toEqual(['push seam', 'push seam', 'take over seam']);
+      expect(await rung('seam')).toMatchObject({ exhausted_by: 'takeover' });
+    });
+
+    it.each([
+      ['no ttl and a future claimed_at', { ttl_hours: undefined, claimed_at: FUTURE }],
+      ['a text ttl and a future claimed_at', { ttl_hours: '4', claimed_at: FUTURE }],
+      ['no ttl and an unparseable claimed_at', { ttl_hours: undefined, claimed_at: 'soon' }],
+      ['no ttl and no claimed_at', { ttl_hours: undefined, claimed_at: undefined }],
+    ])('nudges a claim with %s once per cooldown, not every scan', async (_case, shape) => {
+      const dir = root({ seam: claim(30, shape) });
+
+      expect(await scanAt(dir, [NOW, NOW + 10 * MIN, NOW + HOUR])).toEqual(['push seam']);
+      expect(await scanAt(dir, [NOW + COOLDOWN + 1000])).toEqual(['push seam']);
+    });
+
+    it('records the value as text and when the host first read it, and moves that only when the value changes', async () => {
+      const dir = root({ seam: claim(30, { claimed_at: FUTURE }) });
+      await sweepClaimsSelfHeal(NOW, deps(dir, { enabled: false }));
+      const seededAt = new Date(NOW).toISOString();
+      expect(await rung('seam')).toMatchObject({ claimed_at_raw: FUTURE, claimed_at_first_seen: seededAt });
+
+      await sweepClaimsSelfHeal(NOW + HOUR, deps(dir, { enabled: false }));
+      expect(await rung('seam')).toMatchObject({ claimed_at_raw: FUTURE, claimed_at_first_seen: seededAt });
+
+      rewriteClaim(dir, 'seam', claim(30, { claimed_at: PAST }));
+      await sweepClaimsSelfHeal(NOW + 2 * HOUR, deps(dir, { enabled: false }));
+      expect(await rung('seam')).toMatchObject({
+        claimed_at_raw: PAST,
+        claimed_at_first_seen: new Date(NOW + 2 * HOUR).toISOString(),
+      });
+
+      const fresh = root({ other: claim(30, { claimed_at: 'soon', ttl_hours: undefined }) });
+      await sweepClaimsSelfHeal(NOW + 3 * HOUR, deps(fresh, { enabled: false }));
+      expect(await readLadder('wg-a', 'other')).toMatchObject({
+        claimed_at_raw: 'soon',
+        claimed_at_first_seen: new Date(NOW + 3 * HOUR).toISOString(),
+      });
+    });
+
+    it.each([
+      ['a count', { auto_nudge_count: 2 }],
+      ['an exhaustion', { auto_nudge_count: 3, auto_heal_exhausted_at: new Date(NOW - HOUR).toISOString() }],
+      ['a count beside an unparseable rung time', { auto_nudge_count: 2, auto_nudged_at: 'yesterday' }],
+    ])(
+      'seeds %s without a readable legacy rung time as the fresh ladder the legacy code read it as',
+      async (_case, legacy) => {
+        const dir = root({ seam: claim(30, legacy) });
+
+        expect(await sweepClaimsSelfHeal(NOW, deps(dir))).toMatchObject([
+          { action: 'nudge', reason: 'first-nudge', applied: true },
+        ]);
+      },
+    );
+
+    it('keeps climbing when the agent rewrites its claim with the same claimed_at', async () => {
+      const dir = root({ seam: claim(30) });
+      await sweepClaimsSelfHeal(NOW, deps(dir));
+
+      // What claim.sh park writes: the same claimed_at in a fresh file.
+      rewriteClaim(dir, 'seam', { ...claim(30), note: 'parked: schema landed, handlers next' });
+
+      const later = deps(dir);
+      await sweepClaimsSelfHeal(NOW + COOLDOWN + 1000, later);
+      expect(later.sent.map((s) => s.prompt)).toEqual([expect.stringContaining('Automatic nudge 2 of 2')]);
+    });
+
+    it.each([
+      ['a backdated', PAST],
+      ['a future', FUTURE],
+    ])('treats %s claimed_at as a re-claim that restarts the count but not the cooldown', async (_case, value) => {
+      const dir = root({ seam: claim(30) });
+      await sweepClaimsSelfHeal(NOW, deps(dir));
+
+      rewriteClaim(dir, 'seam', claim(30, { claimed_at: value, ttl_hours: undefined }));
+
+      expect(await scanAt(dir, [NOW + 10 * MIN, NOW + HOUR])).toEqual([]);
+      const later = deps(dir);
+      await sweepClaimsSelfHeal(NOW + COOLDOWN + 1000, later);
+      expect(later.sent.map((s) => s.prompt)).toEqual([expect.stringContaining('Automatic nudge 1 of 2')]);
+    });
+  });
+
+  it('seeds the ladder from legacy stamps once, then never reads them from the file again', async () => {
+    const dir = root({
+      seam: claim(30, { auto_nudge_count: 2, auto_nudged_at: new Date(NOW - 25 * HOUR).toISOString() }),
+      // Not stale at the first scan: the seed still carries its cooldown.
+      quiet: claim(5, { auto_nudge_count: 1, auto_nudged_at: new Date(NOW - HOUR).toISOString() }),
+    });
+
+    expect(await sweepClaimsSelfHeal(NOW, deps(dir))).toMatchObject([
+      { slug: 'seam', action: 'takeover', applied: true },
+    ]);
+
+    rewriteClaim(dir, 'seam', {
+      ...readClaimFile(dir, 'seam'),
+      auto_nudge_count: 1,
+      auto_nudged_at: new Date(NOW - 25 * HOUR).toISOString(),
+    });
+    rewriteClaim(dir, 'quiet', withoutStamps(readClaimFile(dir, 'quiet')));
+
+    const soon = deps(dir);
+    expect(await sweepClaimsSelfHeal(NOW + 2 * HOUR, soon)).toEqual([]);
+    expect(soon.sent).toEqual([]);
+    expect(await sweepClaimsSelfHeal(NOW + COOLDOWN + 1000, deps(dir))).toMatchObject([
+      { slug: 'quiet', action: 'nudge', reason: 'repeat-nudge' },
+      { slug: 'seam', action: 'exhaust' },
+    ]);
+  });
+
+  it('leaves the seed open when the workgroups root cannot be listed, then seeds once it can', async () => {
+    const dir = root({
+      seam: claim(30, { auto_nudge_count: 2, auto_nudged_at: new Date(NOW - 25 * HOUR).toISOString() }),
+    });
+    // A root that exists but is not a listable directory, without relying on file modes.
+    fs.renameSync(dir, `${dir}-away`);
+    fs.writeFileSync(dir, '');
+    try {
+      await expect(sweepClaimsSelfHeal(NOW - HOUR, deps(dir))).rejects.toThrow(/ENOTDIR/);
+    } finally {
+      fs.rmSync(dir);
+      fs.renameSync(`${dir}-away`, dir);
+    }
+
+    expect(await sweepClaimsSelfHeal(NOW, deps(dir))).toMatchObject([{ action: 'takeover', applied: true }]);
+  });
+
+  it.each([
+    ['an escalation (both stamps in one write)', NOW - 30 * HOUR, 'escalated', []],
+    [
+      'a spent takeover (exhausted a cooldown after its rung)',
+      NOW - 60 * HOUR,
+      'takeover',
+      [{ action: 'escalate-human', applied: true }],
+    ],
+  ])(
+    'seeds a legacy exhaustion from %s, which decides a later park on a person',
+    async (_case, nudgedAt, exhaustedBy, expected) => {
+      const dir = root({
+        held: claim(80, {
+          auto_nudge_count: 3,
+          auto_nudged_at: new Date(nudgedAt).toISOString(),
+          auto_heal_exhausted_at: new Date(NOW - 30 * HOUR).toISOString(),
+          status: 'parked',
+          parked_at: new Date(NOW - 26 * HOUR).toISOString(),
+          note: 'waiting on the operator: approve the recount window',
+        }),
+      });
+
+      await sweepClaimsSelfHeal(NOW - HOUR, deps(dir, { enabled: false }));
+      expect(await rung('held')).toMatchObject({
+        nudge_count: 3,
+        exhausted_at: new Date(NOW - 30 * HOUR).toISOString(),
+        exhausted_by: exhaustedBy,
+      });
+
+      expect(await sweepClaimsSelfHeal(NOW, deps(dir))).toMatchObject(expected);
+      expect((await rung('held'))?.nudge_count).toBe(3);
+    },
+  );
+
+  it('seeds in shadow mode too, so arming the flag later does not read stamps planted since', async () => {
+    const dir = root({
+      seam: claim(30, { auto_nudge_count: 2, auto_nudged_at: new Date(NOW - 25 * HOUR).toISOString() }),
+    });
+    expect(await sweepClaimsSelfHeal(NOW, deps(dir, { enabled: false }))).toMatchObject([
+      { action: 'takeover', applied: false },
+    ]);
+
+    rewriteClaim(dir, 'seam', withoutStamps(readClaimFile(dir, 'seam')));
+
+    expect(await sweepClaimsSelfHeal(NOW + HOUR, deps(dir))).toMatchObject([{ action: 'takeover', applied: true }]);
+  });
+
+  it.each([
+    [
+      'an exhausted stamp',
+      {
+        auto_nudge_count: 3,
+        auto_nudged_at: new Date(NOW - 25 * HOUR).toISOString(),
+        auto_heal_exhausted_at: new Date(NOW - HOUR).toISOString(),
+      },
+    ],
+    ['a spent nudge count', { auto_nudge_count: 2, auto_nudged_at: new Date(NOW - 25 * HOUR).toISOString() }],
+    ['an unresolved backoff', { auto_heal_unresolved_at: new Date(NOW - HOUR).toISOString() }],
+  ])('gives a claim created after the seed a fresh ladder, whatever %s it plants', async (_case, planted) => {
+    const dir = root({});
+    expect(await sweepClaimsSelfHeal(NOW, deps(dir))).toEqual([]);
+
+    rewriteClaim(dir, 'seam', claim(30, planted));
+
+    const d = deps(dir);
+    expect(await sweepClaimsSelfHeal(NOW + 60_000, d)).toMatchObject([
+      { action: 'nudge', reason: 'first-nudge', applied: true },
+    ]);
+    expect(d.sent[0].prompt).toContain('Automatic nudge 1 of 2');
   });
 });
 
@@ -568,7 +1038,6 @@ describe('a claim whose owning session is still working', () => {
   const THREAD = 'slack:C0AAA:1700000000.100001';
 
   beforeEach(async () => {
-    await initMigratedTestDb();
     await getDb().run(`INSERT INTO workgroups (id, display_name, created_at) VALUES ('wg-a', 'A', ?)`, iso(-HOUR));
     await createAgentGroup({
       id: OWNER.agentGroupId,
@@ -578,10 +1047,6 @@ describe('a claim whose owning session is still working', () => {
       created_at: iso(-HOUR),
     });
     await getDb().run(`UPDATE agent_groups SET workgroup_id = 'wg-a' WHERE id = ?`, OWNER.agentGroupId);
-  });
-
-  afterEach(async () => {
-    await closeDb();
   });
 
   function iso(offsetMs: number): string {
@@ -613,14 +1078,13 @@ describe('a claim whose owning session is still working', () => {
 
     expect(outcome).toMatchObject({ slug: 'seam', action: 'nudge', applied: false, reason: 'owner-live' });
     expect(d.sent).toEqual([]);
-    expect(readClaimFile(dir, 'seam').auto_nudge_count).toBeUndefined();
+    await expectNoRung('seam');
   });
 
   it('never offers a takeover while the owner posted in the thread within the hour', async () => {
     await ownerSession('stopped', iso(-20 * 60 * 1000));
-    const dir = root({
-      seam: claim(30, { auto_nudge_count: 2, auto_nudged_at: new Date(NOW - 25 * HOUR).toISOString() }),
-    });
+    const dir = root({ seam: claim(80) });
+    await climbTwoNudges(dir);
     const d = deps(dir, { isOwnerLive: undefined });
 
     const [outcome] = await sweepClaimsSelfHeal(NOW, d);
@@ -671,7 +1135,7 @@ describe('a claim whose owning session is still working', () => {
     const [outcome] = await sweepClaimsSelfHeal(NOW, d);
 
     expect(outcome).toMatchObject({ action: 'nudge', applied: false, reason: 'owner-unresolved' });
-    expect(readClaimFile(dir, 'seam').auto_heal_unresolved_at).toBe(new Date(NOW).toISOString());
+    expect((await rung('seam'))?.unresolved_at).toBe(new Date(NOW).toISOString());
   });
 
   it('nudges as before once the owner has gone quiet', async () => {
@@ -786,19 +1250,10 @@ describe('sweepClaimsSelfHeal hostile re-read handling', () => {
     expect(d.sent).toHaveLength(1);
   });
 
-  it('does not block on a FIFO swapped in during delivery, and THROWS rather than silently dropping the stamp', async () => {
-    // `stampClaim`'s own re-read has a WIDER window than the classification
-    // re-read above: it fires after `resolveOwner`, `resolveSibling` and
-    // `createTask` are all awaited, so the swap has real elapsed time to
-    // happen in, not a same-tick race. `createTask` is the hook here because
-    // it is the last await before the stamp, and by the time it resolves the
-    // nudge has already been DELIVERED — the fact the stamp exists to
-    // remember. Unlike the classification path, silently skipping this stamp
-    // would leave self-heal believing no nudge was ever sent: the next scan
-    // would recompute `count === 0` and send a SECOND nudge for the same
-    // rung, and go on doing that every scan forever. So this must throw, not
-    // skip — verified below by asserting the promise rejects rather than
-    // resolving with an empty outcome.
+  it('keeps the rung of a nudge delivered while the claim was swapped for a FIFO', async () => {
+    // The rung is the record that the nudge went out: dropping it would send
+    // the same rung again next scan. Recording it must not depend on the claim
+    // file still being readable after delivery.
     const dir = root({ seam: claim(30) });
     const file = path.join(dir, 'wg-a', 'claims', 'seam.json');
     const d = deps(dir, {
@@ -809,10 +1264,8 @@ describe('sweepClaimsSelfHeal hostile re-read handling', () => {
       },
     });
 
-    // Same discriminating signal as the classification-path FIFO test: with a
-    // plain `readFileSync` back in `stampClaim`, this does not FAIL, it
-    // HANGS — confirmed separately with an external `timeout`.
-    await expect(sweepClaimsSelfHeal(NOW, d)).rejects.toThrow(/cannot stamp claim/);
+    expect(await sweepClaimsSelfHeal(NOW, d)).toMatchObject([{ action: 'nudge', applied: true }]);
+    expect((await rung('seam'))?.nudge_count).toBe(1);
   });
 });
 
@@ -1019,15 +1472,71 @@ describe('human-blocked claims — a suppression window, not an exemption', () =
     expect(d.sent[0].target).toEqual(OWNER);
     expect(d.sent[0].name).toBe('escalate held');
 
-    // Stamped terminal on delivery — and stamped in the field effectiveState
+    // Recorded terminal on delivery — and in the field effectiveState
     // actually reads, or the one-shot would repeat every day.
-    const file = readClaimFile(dir, 'held');
-    expect(file.auto_heal_exhausted_at).toBe(new Date(NOW).toISOString());
-    expect(file.auto_nudged_at).toBe(new Date(NOW).toISOString());
+    expect(await rung('held')).toMatchObject({
+      exhausted_at: new Date(NOW).toISOString(),
+      nudged_at: new Date(NOW).toISOString(),
+    });
 
     for (const later of [SELF_HEAL_COOLDOWN_MS + 1, 9 * SELF_HEAL_COOLDOWN_MS]) {
       const again = deps(dir);
       expect(await sweepClaimsSelfHeal(NOW + later, again)).toEqual([]);
+      expect(again.sent).toEqual([]);
+    }
+  });
+
+  /** What `claim.sh park` writes: a fresh file keeping only owner, claimed_at, ttl and thread. */
+  function parkAsClaimSh(dir: string, slug: string, parkedAt: number, note: string): void {
+    const prev = readClaimFile(dir, slug);
+    fs.writeFileSync(
+      path.join(dir, 'wg-a', 'claims', `${slug}.json`),
+      JSON.stringify({
+        owner: prev.owner,
+        session_id: 'container-1',
+        claimed_at: prev.claimed_at,
+        status: 'parked',
+        parked_at: new Date(parkedAt).toISOString(),
+        note,
+        ttl_hours: prev.ttl_hours,
+        thread_id: prev.thread_id,
+      }),
+    );
+  }
+
+  it('escalates once a claim whose takeover was spent is parked on a person, and only once', async () => {
+    const dir = root({ seam: claim(80) });
+    await climbTwoNudges(dir);
+    expect(await sweepClaimsSelfHeal(NOW, deps(dir))).toMatchObject([{ action: 'takeover', applied: true }]);
+    expect(await sweepClaimsSelfHeal(NOW + SELF_HEAL_COOLDOWN_MS + 1000, deps(dir))).toMatchObject([
+      { action: 'exhaust', applied: true },
+    ]);
+
+    const parkedAt = NOW + SELF_HEAL_COOLDOWN_MS + 2000;
+    parkAsClaimSh(dir, 'seam', parkedAt, 'waiting on the operator: approve the recount window');
+
+    const d = deps(dir);
+    expect(await sweepClaimsSelfHeal(parkedAt + PARK_GRACE_MS + HOUR, d)).toMatchObject([
+      { slug: 'seam', action: 'escalate-human', applied: true },
+    ]);
+    expect(d.sent[0].name).toBe('escalate seam');
+    for (const later of [SELF_HEAL_COOLDOWN_MS, 9 * SELF_HEAL_COOLDOWN_MS]) {
+      const again = deps(dir);
+      expect(await sweepClaimsSelfHeal(parkedAt + PARK_GRACE_MS + HOUR + later, again)).toEqual([]);
+      expect(again.sent).toEqual([]);
+    }
+  });
+
+  it('never escalates a second time when an escalated claim is parked on a person again', async () => {
+    const dir = root({ held: blocked(40) });
+    expect(await sweepClaimsSelfHeal(NOW, deps(dir))).toMatchObject([{ action: 'escalate-human', applied: true }]);
+
+    const parkedAt = NOW + HOUR;
+    parkAsClaimSh(dir, 'held', parkedAt, 'waiting on the reviewer: sign off the paint colour');
+
+    for (const at of [parkedAt + PARK_GRACE_MS + HOUR, parkedAt + PARK_GRACE_MS + SELF_HEAL_COOLDOWN_MS]) {
+      const again = deps(dir);
+      expect(await sweepClaimsSelfHeal(at, again)).toEqual([]);
       expect(again.sent).toEqual([]);
     }
   });
@@ -1045,23 +1554,28 @@ describe('human-blocked claims — a suppression window, not an exemption', () =
   });
 
   it.each([
-    ['escalation', () => blocked(40)],
-    ['nudge', () => claim(30)],
-    ['takeover', () => claim(30, { auto_nudge_count: 2, auto_nudged_at: new Date(NOW - 25 * HOUR).toISOString() })],
-  ])('a %s says its post lands in the claim thread, so it never sends the reader away from it', async (_rung, body) => {
-    const url = 'https://acme.slack.com/archives/C0AAA/p1700000000100001?thread_ts=1700000000.100001&cid=C0AAA';
-    const resolveThreadUrl = vi.fn(async () => url);
-    const d = deps(root({ held: body() }), { resolveThreadUrl });
-    await sweepClaimsSelfHeal(NOW, d);
+    ['escalation', () => blocked(40), false],
+    ['nudge', () => claim(30), false],
+    ['takeover', () => claim(80), true],
+  ])(
+    'a %s says its post lands in the claim thread, so it never sends the reader away from it',
+    async (_case, body, climb) => {
+      const url = 'https://acme.slack.com/archives/C0AAA/p1700000000100001?thread_ts=1700000000.100001&cid=C0AAA';
+      const resolveThreadUrl = vi.fn(async () => url);
+      const dir = root({ held: body() });
+      if (climb) await climbTwoNudges(dir);
+      const d = deps(dir, { resolveThreadUrl });
+      await sweepClaimsSelfHeal(NOW, d);
 
-    expect(resolveThreadUrl).toHaveBeenCalledWith('slack:C0AAA:1700000000.100001');
-    const prompt = d.sent[0].prompt;
-    expect(prompt).toContain(`lands in the claim's thread (${url})`);
-    expect(prompt).not.toContain('not under your post');
-    expect(prompt).not.toContain('top of a channel');
-    // A post sent elsewhere is the one case the link still earns its place.
-    expect(prompt).toContain('Only a post you send somewhere else needs that link and a request to reply THERE');
-  });
+      expect(resolveThreadUrl).toHaveBeenCalledWith('slack:C0AAA:1700000000.100001');
+      const prompt = d.sent[0].prompt;
+      expect(prompt).toContain(`lands in the claim's thread (${url})`);
+      expect(prompt).not.toContain('not under your post');
+      expect(prompt).not.toContain('top of a channel');
+      // A post sent elsewhere is the one case the link still earns its place.
+      expect(prompt).toContain('Only a post you send somewhere else needs that link and a request to reply THERE');
+    },
+  );
 
   it.each([
     ['the claim thread', OWNER, 'slack:C0AAA:1700000000.100001'],
@@ -1098,7 +1612,7 @@ describe('human-blocked claims — a suppression window, not an exemption', () =
     expect(resolveThreadUrl).toHaveBeenCalledWith('slack:C0BBB:1786000000.000001');
 
     const channelOnly = vi.fn(async () => 'unused');
-    const d2 = deps(root({ held: blocked(40) }), {
+    const d2 = deps(root({ 'held-too': blocked(40) }), {
       resolveThreadUrl: channelOnly,
       resolveOwner: vi.fn(async () => ({ ...OWNER, deliverThreadId: null })),
     });
@@ -1118,7 +1632,7 @@ describe('human-blocked claims — a suppression window, not an exemption', () =
     const d = deps(dir, { createTask: async () => false });
 
     expect(await sweepClaimsSelfHeal(NOW, d)).toMatchObject([{ applied: false, reason: 'delivery-failed' }]);
-    expect(readClaimFile(dir, 'held').auto_heal_exhausted_at).toBeUndefined();
+    await expectNoRung('held');
   });
 
   it('still refuses to guess a room when the claim has no thread', async () => {

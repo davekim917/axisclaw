@@ -20,6 +20,7 @@ import { openCode2RunnerBindings } from '../modules/mailbox/opencode2.js';
 import './opencode2.js';
 import { OPENCODE2_EDIT_CHECKS, type OpenCode2Options } from './opencode2.js';
 import { openCode2Lease } from './opencode2-lease.js';
+import { resetOpenCode2State } from './opencode2-opener.js';
 import { openCode2Runtime } from './opencode2-runtime.js';
 import { auxiliaryPrefix, balanceFields } from './opencode2-auxiliary.js';
 import { openCode2ChargeSource } from './opencode2-charge-source.js';
@@ -1563,20 +1564,14 @@ async function managedProvider(name: string, calls: [string, object][]) {
   let lease: Awaited<ReturnType<typeof controlled>> | undefined;
   const open: OpenLease = async (launch, directory, signal) => {
     expect(directory).toBe(cwd);
-    lease = await controlled(
-      {
-        executable: cli,
-        cwd,
-        plugins,
-        env: {
-          ...launch.env,
-          ...env,
-          NANOCLAW_OPENCODE2_SYSTEM_INSTRUCTIONS_FILE: launch.env.NANOCLAW_OPENCODE2_SYSTEM_INSTRUCTIONS_FILE,
-        },
-        signal,
-      },
-      OpenCode,
-    );
+    const leaseEnv = {
+      ...launch.env,
+      ...env,
+      NANOCLAW_OPENCODE2_SYSTEM_INSTRUCTIONS_FILE: launch.env.NANOCLAW_OPENCODE2_SYSTEM_INSTRUCTIONS_FILE,
+    };
+    // As the production opener does, so continuity across a restart rests on the allow-listed state alone.
+    resetOpenCode2State(leaseEnv);
+    lease = await controlled({ executable: cli, cwd, plugins, env: leaseEnv, signal }, OpenCode);
     return lease;
   };
   function runner() {

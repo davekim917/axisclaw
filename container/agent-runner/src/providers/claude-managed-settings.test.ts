@@ -21,6 +21,9 @@ describe('the container policy keeps agent-written mods from loading', () => {
   it('names keys the bundled Claude Code CLI still reads', () => {
     const cli = fs.readFileSync(bundledCli());
     expect(cli.includes(Buffer.from(SEC_PLUGIN))).toBe(true);
-    expect(cli.includes(Buffer.from(`policyModOptions:Object.freeze(["${MODS_LOCK}"])`))).toBe(true);
+    // The CLI ships compiled ahead of time, so its source text is gone; the key and the refusal it gives a mod remain.
+    expect(cli.includes(Buffer.from('policyModOptions'))).toBe(true);
+    expect(cli.includes(Buffer.from(MODS_LOCK))).toBe(true);
+    expect(cli.includes(Buffer.from(`mods are limited to your organization's by policy (${MODS_LOCK})`))).toBe(true);
   });
 });

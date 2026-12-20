@@ -91,8 +91,21 @@ trusted_content_hash = "sha256:${'1'.repeat(64)}"
             )
             .join(''),
       );
+      // Every other plugin the checkout's marketplace lists is installed on the first run.
+      const others = (
+        JSON.parse(fs.readFileSync(path.join(repo, '.agents/plugins/marketplace.json'), 'utf8')) as {
+          plugins: Array<{ name: string }>;
+        }
+      ).plugins
+        .map((p) => p.name + '@davekim917-bootstrap')
+        .filter((plugin) => plugin !== id);
       const run = await refreshCodexHookTrust();
-      expect(run).toEqual([{ plugin: 'Codex hook trust .codex', changed: true, error: undefined }]);
+      expect(run).toEqual([
+        { plugin: 'Codex hook trust .codex', changed: true, error: undefined },
+        { plugin: 'Codex plugin install', changed: false, error: undefined },
+        ...others.map((plugin) => ({ plugin: 'Codex plugin install .codex ' + plugin, changed: true })),
+        { plugin: 'Codex Bootstrap plugin checks', changed: false, error: undefined },
+      ]);
       const plugin = path.join(home, 'plugins/cache/davekim917-bootstrap/bootstrap-workflow-agents');
       const version = JSON.parse(
         fs.readFileSync(path.join(repo, 'plugins/workflow-agents/.codex-plugin/plugin.json'), 'utf8'),
@@ -110,6 +123,8 @@ trusted_content_hash = "sha256:${'1'.repeat(64)}"
       fs.writeFileSync(guard, 'stale');
       expect(await refreshCodexHookTrust()).toEqual([
         { plugin: 'Codex hook trust .codex', changed: false, error: undefined },
+        { plugin: 'Codex plugin install', changed: false, error: undefined },
+        { plugin: 'Codex Bootstrap plugin checks', changed: false, error: undefined },
       ]);
       expect(fs.readFileSync(guard, 'utf8')).not.toBe('stale');
       await checkFreshThread(root, id);

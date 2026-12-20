@@ -430,11 +430,20 @@ export function augmentWithProxyEnv(baseEnv: Record<string, string>): Record<str
 // A rollout file is self-contained (no account binding), so OAuth fallback preserves context by copying it into the
 // new CODEX_HOME before respawning.
 
-/** Anchored on stable phrases: the full message embeds a per-account reset date and billing URL. */
-const CODEX_USAGE_LIMIT_RE = /hit your usage limit|usage limit reached|purchase more credits/i;
+/**
+ * Codex's own wording for a spent account: a usage limit, no credits left, or the workspace spend cap. Stable phrases
+ * only, since the full messages embed a per-account reset date and billing URL. The one test every path shares: a
+ * turn's own error, a thrown query error, and a framed child-agent failure.
+ */
+const CODEX_QUOTA_RE =
+  /hit your usage limit|usage limit reached|purchase more credits|workspace is out of credits|You['\u{2019}]re out of credits|You hit your spend cap/iu;
+
+export function isCodexQuotaText(text: string): boolean {
+  return CODEX_QUOTA_RE.test(text);
+}
 
 export function classifyCodexError(message: string, errorKind: string | null): string | undefined {
-  if (errorKind === 'UsageLimitExceeded') return 'quota';
+  if (errorKind === 'UsageLimitExceeded' || isCodexQuotaText(message)) return 'quota';
   if (errorKind === 'ServerOverloaded') return 'overloaded';
   if (errorKind === 'Unauthorized') return 'auth_invalidated';
   if (message.startsWith('codex_system_error')) return 'system_error';
@@ -461,7 +470,7 @@ export function isCodexOAuthRotationEligible(classification: string | undefined)
 }
 
 /**
- * A child agent's quota failure reaches the parent only as injected prose, where CODEX_USAGE_LIMIT_RE alone would
+ * A child agent's quota failure reaches the parent only as injected prose, where isCodexQuotaText alone would
  * fire on an agent merely writing those words. Detection therefore requires this framing (line-start, since versions
  * may prefix a nickname), the turn-failed sentence and the quota phrase together. Literals are verbatim from 0.151.0.
  * Accepted residual: prose reproducing the whole framed error at a line start still rotates a healthy turn.
@@ -508,7 +517,7 @@ export function detectCodexChildAgentQuotaFailure(item: unknown): string | null 
     // All three must hold; any two would be an unsafe matcher.
     if (!CODEX_CHILD_AGENT_ERROR_FRAMING_RE.test(text)) return null;
     if (!CODEX_CHILD_AGENT_TURN_FAILED_RE.test(text)) return null;
-    if (!CODEX_USAGE_LIMIT_RE.test(text)) return null;
+    if (!isCodexQuotaText(text)) return null;
     const snippet = text.replace(/\s+/g, ' ').trim().slice(0, 300);
     return `codex_child_agent_quota_exhausted: ${snippet}`;
   } catch {
@@ -816,7 +825,7 @@ export class CodexProvider implements AgentProvider {
       return true;
     }
     const msg = err instanceof Error ? err.message : String(err);
-    return CODEX_USAGE_LIMIT_RE.test(msg);
+    return isCodexQuotaText(msg);
   }
 
   query(input: QueryInput): AgentQuery {

@@ -45,6 +45,8 @@ interface Site {
   file: string;
   line: number | null;
   title?: string;
+  severity?: number | null;
+  commentId?: number | null;
 }
 interface ClassRow {
   key: string;
@@ -1403,6 +1405,272 @@ describe('review-churn gate beyond the import graph', () => {
     const { status, decision } = gate({ findings: [], receipts, files: INGEST });
     expect(decision.report.totalRounds).toBe(5);
     expect(status).toBe(0);
+  });
+
+  function receiptSites(decision: Decision) {
+    return decision.report.classes.flatMap((c) => c.sites.map((s) => `${s.file} P${s.severity}`)).sort();
+  }
+
+  it('reads only labelled findings from real substitute receipts, never the header that names codex-exec.sh', () => {
+    const { status, decision } = gate(fixture('substitute-receipts-lease'));
+    expect(status).toBe(0);
+    expect(decision.flagged).toEqual([]);
+    expect(decision.report.totalRounds).toBe(4);
+    const pool = 'container/agent-runner/src/providers/opencode2-pool.ts';
+    expect(receiptSites(decision)).toEqual([
+      '(none) P1',
+      `${pool} P1`,
+      `${pool} P1`,
+      `${pool} P1`,
+      `${pool} P2`,
+      'container/agent-runner/src/providers/opencode2-session.ts P2',
+    ]);
+  });
+
+  it('forms no class from the notes a final receipt lists beside its one blocking finding', () => {
+    const payload = fixture('substitute-receipts-grants');
+    const { status, decision } = gate(payload);
+    expect(status).toBe(0);
+    expect(decision.flagged).toEqual([]);
+    const last = payload.receipts![payload.receipts!.length - 1];
+    const lastRound = decision.report.classes.flatMap((c) =>
+      c.sites.filter((s) => s.commentId === last.id).map((s) => `${s.file} ${s.title}`),
+    );
+    expect(lastRound).toEqual(['scripts/opencode2-grants.ts the CLI creates files in the install root.']);
+    expect(receiptSites(decision)).toEqual([
+      'scripts/opencode2-grants.ts P1',
+      'scripts/opencode2-grants.ts P2',
+      'scripts/opencode2-grants.ts P2',
+      'src/providers/opencode2-grants.ts P1',
+      'src/providers/opencode2-grants.ts P1',
+      'src/providers/opencode2-grants.ts P1',
+      'src/providers/opencode2-grants.ts P2',
+    ]);
+  });
+
+  it('forms no class from P3 items, labels qualified as non-blocking or fixed, or unlabelled notes', () => {
+    const report = (n: number) =>
+      [
+        `No P1. Round ${n} found only notes.`,
+        '',
+        '- **P3 — `tools/ingest/loader.py:12`:** The cached checkpoint comment is stale.',
+        '',
+        '**P2 (non-blocking) — the writer reloads a stale snapshot.** `tools/ingest/writer.py:88`',
+        '',
+        '**Non-blocking**',
+        '- `tools/ingest/steps/merge.py` merges against stale cached rows.',
+        '',
+        '**Verified**',
+        '- **P1 (fixed) — `tools/ingest/loader.py:40`:** Refreshes the stale snapshot before loading.',
+        '- `tools/ingest/writer.py:90` no longer keeps a stale snapshot.',
+      ].join('\n');
+    const receipts = [51, 52, 53].map((id, i) =>
+      substituteReceipt(id, `2026-09-01T1${i}:00:00Z`, 'changes', report(i)),
+    );
+    const { status, decision } = gate({ findings: [], receipts, files: INGEST });
+    expect(status).toBe(0);
+    expect(decision.flagged).toEqual([]);
+    expect(decision.report.classes.flatMap((c) => c.sites.map((s) => s.file))).toEqual(['(none)', '(none)', '(none)']);
+  });
+
+  it('still refuses a site patch after three receipts find one race at a shared primitive', () => {
+    const { sources } = fixture('toctou-class');
+    const files = Object.keys(sources!);
+    const receipts = [
+      substituteReceipt(
+        61,
+        '2026-09-01T09:00:00Z',
+        'changes',
+        '**CHANGES**\n\n**P1 — Revalidate the session after the await.** The row is read, then `writeSessionMessage` runs after an await, so a container exiting in between wins the race.\n**Evidence:**\n`src/router.ts:40`.\n\n**Confirmed**\n- `src/log.ts` is unchanged.',
+      ),
+      substituteReceipt(
+        62,
+        '2026-09-01T11:00:00Z',
+        'changes',
+        '- **[P1] Recheck the session after awaiting the read.** The same race as routing.\n  **Evidence:** `src/delivery.ts:88` calls `writeSessionMessage` with nothing revalidating the row.',
+      ),
+      substituteReceipt(
+        63,
+        '2026-09-01T13:00:00Z',
+        'changes',
+        '**Confirmed**\n- `src/log.ts` is unchanged.\n\n**P1 — Revalidate the destination after the mailbox await.** `src/tasks.ts:12`\n- `wakeContainer` runs after an await on the destination read.\n- A concurrent archive is not seen, so the race writes a wake row for a dead container.',
+      ),
+    ];
+    const sitePatch = {
+      sha: 'ddd4444',
+      date: AFTER,
+      message: 'fix: recheck before the dashboard write',
+      files: ['src/dashboard/close.ts'],
+    };
+    const refused = gate({ findings: [], receipts, sources, files, commits: [sitePatch], worktree: [] });
+    expect(refused.status).toBe(3);
+    expect(refused.decision.unlifted.map((e) => e.key)).toEqual(['inv:race @ src/mailbox/write.ts']);
+
+    const atPrimitive = { ...sitePatch, sha: 'eee5555', files: ['src/mailbox/write.ts'] };
+    expect(gate({ findings: [], receipts, sources, files, commits: [atPrimitive], worktree: [] }).status).toBe(0);
+  });
+
+  it('never lets a receipt with no finding name the seam for the findings of other rounds', () => {
+    const sources = {
+      'src/feature/a.ts': "import { loadSnapshot } from './helper.js';\nimport { log } from './log.js';\n",
+      'src/feature/helper.ts': 'export function loadSnapshot() {}\n',
+      'src/feature/log.ts': 'export function log() {}\n',
+    };
+    const files = Object.keys(sources);
+    const receipts = [71, 72, 73].map((id, i) =>
+      substituteReceipt(
+        id,
+        `2026-09-01T1${i}:00:00Z`,
+        'changes',
+        `- **P1 — \`src/feature/a.ts:${10 + i}\`:** Loads from a stale cached checkpoint.`,
+      ),
+    );
+    receipts.push(
+      substituteReceipt(
+        74,
+        '2026-09-01T13:00:00Z',
+        'changes',
+        '**Verified**\n- `loadSnapshot` now rereads the stale snapshot.',
+      ),
+    );
+    const { status, decision } = gate({ findings: [], receipts, sources, files, commits: [], worktree: [] });
+    expect(status).toBe(3);
+    expect(decision.unlifted.map((e) => e.key)).toEqual(['inv:staleness @ src/feature/']);
+    expect(decision.unlifted[0].primitives).toEqual([]);
+  });
+
+  it.each([
+    ['as posted', null],
+    ['a middle dot', (n: string) => `P${n} · `],
+    ['an en dash', (n: string) => `P${n} – `],
+    ['a hyphen', (n: string) => `P${n} - `],
+    ['a colon', (n: string) => `P${n}: `],
+    ['a pipe', (n: string) => `P${n} | `],
+    ['a bullet', (n: string) => `P${n} • `],
+    ['a slash', (n: string) => `P${n} / `],
+    ['a parenthesis', (n: string) => `P${n}) `],
+    ['brackets', (n: string) => `[P${n}] `],
+  ] as [string, ((n: string) => string) | null][])(
+    'refuses real ownership churn when its labels are separated by %s',
+    (_name, label) => {
+      const payload = fixture('substitute-receipts-ownership');
+      if (label) {
+        payload.receipts = payload.receipts!.map((r) => ({
+          ...r,
+          body: r.body.replace(/\bP([0-3])\s*[—–]\s/g, (_m, n: string) => label(n)),
+        }));
+      }
+      const { status, decision } = gate(payload);
+      expect(status).toBe(3);
+      expect(decision.unlifted.map((e) => e.key)).toEqual(['inv:ownership @ src/modules/']);
+    },
+  );
+
+  it('reads every finding, and only findings, from the label shapes real receipts use', () => {
+    const report = classify(fixture('substitute-receipt-shapes'));
+    const byReceipt: Record<number, string[]> = {};
+    for (const c of report.classes) {
+      for (const s of c.sites)
+        (byReceipt[s.commentId!] ??= []).push(`P${s.severity} ${s.file} ${s.title}`.slice(0, 90));
+    }
+    for (const sites of Object.values(byReceipt)) sites.sort();
+    expect(byReceipt).toEqual({
+      1000000005: [
+        'P1 container/skills/pr-review-loop/scripts/codex-review.sh A GitHub transport failure can ',
+        'P1 container/skills/pr-review-loop/scripts/codex-review.sh A hand-posted approval can bloc',
+        'P1 container/skills/pr-review-loop/scripts/codex-review.sh Grandfathering defeats a legacy',
+        'P1 container/skills/pr-review-loop/scripts/codex-review.sh Reviewer text and operator quot',
+        'P1 container/skills/pr-review-loop/scripts/codex-review.sh The cutover can leave an open P',
+        'P1 container/skills/pr-review-loop/scripts/codex-review.sh The gate can authorize an actio',
+        'P2 container/skills/pr-review-loop/scripts/codex-review.sh A transient ledger failure afte',
+        'P2 container/skills/pr-review-loop/scripts/codex-review.sh Several new comments repeat the',
+      ],
+      1000000006: [
+        'P1 container/skills/pr-review-loop/scripts/codex-review.sh Both generated container config',
+        'P2 container/skills/pr-review-loop/SKILL.md Two live instructions need correction.',
+        'P2 container/skills/pr-review-loop/scripts/codex-review.sh Existing churning checkpoints d',
+        'P2 container/skills/pr-review-loop/scripts/codex-review.sh Publication still falls short o',
+        'P2 container/skills/pr-review-loop/scripts/codex-review.sh Round metadata can still change',
+        'P2 container/skills/pr-review-loop/scripts/codex-review.sh The checkpoint can strand a PR ',
+      ],
+      1000000009: [
+        'P2 docs/review-notes/9124.md [9124.md:1](/home/someone/wt-review/docs/review-notes/9124.md',
+        'P2 docs/review-notes/9124.md [9124.md:2](/home/someone/wt-review/docs/review-notes/9124.md',
+        'P2 docs/review-notes/9124.md [9124.md:3](/home/someone/wt-review/docs/review-notes/9124.md',
+      ],
+      1000000011: [
+        'P1 src/attachment-downloader.ts the stated residual (directory swap between check and writ',
+        'P2 src/modules/claims/self-heal.ts `writeFileAtomic` trusts `dirname(target)`.',
+        'P2 src/session-manager.ts same shape on the inbox paths, predating this PR.',
+      ],
+      1000000010: ['P1 src/topic-snapshot.ts nightly snapshot.'],
+      1000000008: ['P2 (none) MCP naming compatibility lacks live-path coverage.'],
+    });
+  });
+
+  it('keeps short titles and headings with their citations, drops labels qualified in one word, and counts the rest', () => {
+    const body = [
+      '**P2 — Lost update.**',
+      'The writer at `tools/ingest/writer.py:10` drops a concurrent change.',
+      '',
+      '- **P2 - tools/ingest/loader.py:42 misses validation.**',
+      '',
+      '- [P1] (fixed) - The earlier guard concern is addressed in tools/ingest/steps/merge.py.',
+      '',
+      '- **P2 — Optional fields disappear.** `tools/export/sink.py:7` drops persisted values.',
+      '',
+      '- **P2 non-blocking — tools/ingest/steps/merge.py:3 could use validation.**',
+      '',
+      '### **P2 — Lost rows.** tools/ingest/steps/merge.py:9',
+      '',
+      '- **P2 — Optional-field handling: updates silently disappear.** `tools/ingest/writer.py:8`',
+      '',
+      '- **P2 non-blocking** — tools/ingest/loader.py:5',
+      '',
+      '- **P1 #2 closed.** The guard in tools/export/sink.py now holds.',
+      '',
+      '- **P2 non-blocking follow-up: simplify the cache.** tools/export/sink.py:6',
+      '',
+      '- **P2 — Optional fields disappear: rows lose values.** `tools/ingest/steps/merge.py:4`',
+      '',
+      '- **P2 — optional fields disappear: rows lose values.** `tools/export/sink.py:4`',
+      '',
+      '- **P2 — fixed:** `tools/ingest/writer.py:20` now keeps every value.',
+      '',
+      '- **P2 Optional fields disappear:** `tools/ingest/loader.py:30` drops persisted values.',
+      '',
+      '1. **Area one**',
+      '    - **P2 · Missing validation.** `tools/ingest/loader.py:12`',
+      '',
+      '### P2 Node.js findings',
+      '',
+      '- **Writes race.** `tools/export/sink.py:3`',
+    ].join('\n');
+    const receipts = [
+      substituteReceipt(81, '2026-09-01T10:00:00Z', 'changes', body),
+      {
+        id: 82,
+        createdAt: '2026-09-01T11:00:00Z',
+        body: `### Findings\n\n- **P2:** Lost updates in \`tools/export/sink.py\`.\n\n<!-- pr-review-loop:substitute-receipt head=${SHA} outcome=changes -->`,
+      },
+    ];
+    const report = classify({ findings: [], receipts, files: INGEST });
+    const sites = report.classes.flatMap((c) => c.sites.map((s) => `${s.commentId} P${s.severity} ${s.file}`)).sort();
+    expect(sites).toEqual([
+      '81 P2 tools/export/sink.py',
+      '81 P2 tools/export/sink.py',
+      '81 P2 tools/export/sink.py',
+      '81 P2 tools/export/sink.py',
+      '81 P2 tools/ingest/loader.py',
+      '81 P2 tools/ingest/loader.py',
+      '81 P2 tools/ingest/loader.py',
+      '81 P2 tools/ingest/steps/merge.py',
+      '81 P2 tools/ingest/steps/merge.py',
+      '81 P2 tools/ingest/writer.py',
+      '81 P2 tools/ingest/writer.py',
+      '81 P2 tools/ingest/writer.py',
+      '82 P2 tools/export/sink.py',
+    ]);
   });
 });
 

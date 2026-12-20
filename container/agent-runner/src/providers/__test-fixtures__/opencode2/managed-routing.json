@@ -118,6 +118,31 @@
       "action": "provider.use",
       "resource": "subq",
       "effect": "allow"
+    },
+    {
+      "action": "integration.use",
+      "resource": "*",
+      "effect": "deny"
+    },
+    {
+      "action": "integration.use",
+      "resource": "opencode-go",
+      "effect": "allow"
+    },
+    {
+      "action": "integration.use",
+      "resource": "bedrock-runtime",
+      "effect": "allow"
+    },
+    {
+      "action": "integration.use",
+      "resource": "subq",
+      "effect": "allow"
+    },
+    {
+      "action": "integration.use",
+      "resource": "exa",
+      "effect": "allow"
     }
   ]
 }

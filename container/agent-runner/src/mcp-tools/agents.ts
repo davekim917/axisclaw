@@ -17,6 +17,7 @@ import '../providers/index.js';
 import {
   listProviderNames,
   listSelectableProviderNames,
+  retiredProviderReplacement,
   validateProviderConfig,
 } from '../providers/provider-registry.js';
 import { registerTools } from './server.js';
@@ -71,6 +72,10 @@ export const createAgent: McpToolDefinition = {
       const selectable = listSelectableProviderNames();
       if (!selectable.includes(provider)) {
         const registered = `Registered: [${selectable.join(', ')}].`;
+        const replacement = retiredProviderReplacement(provider);
+        if (replacement) {
+          return err(`Provider '${provider}' (OpenCode 1.x) can no longer back a new agent; use '${replacement}'. ${registered}`);
+        }
         if (listProviderNames().includes(provider)) {
           return err(`Provider '${provider}' is test-only and cannot back a new agent. ${registered}`);
         }

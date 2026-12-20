@@ -1,11 +1,10 @@
-import { execFileSync } from 'child_process';
 import fs from 'fs';
 import path from 'path';
 
 import { DATA_DIR } from '../../config.js';
 import { log } from '../../log.js';
 import { atomicJson, canonicalRepoDir, repositoryCoordinationDir } from '../../repository-workspaces.js';
-import { safeGitEnv } from '../../safe-git.js';
+import { safeGitConfigList, safeGitConfigTyped } from '../../safe-git.js';
 
 const PACK_RECORD_FILENAME = 'canonical-packs.json';
 
@@ -20,37 +19,6 @@ function lstatOrNull(target: string): fs.Stats | null {
 
 function isShallow(repoPath: string): boolean {
   return lstatOrNull(path.join(repoPath, '.git', 'shallow')) !== null;
-}
-
-function gitConfigEntries(configPath: string): Array<[string, string]> {
-  const stat = fs.lstatSync(configPath);
-  if (stat.isSymbolicLink() || !stat.isFile()) throw new Error(`unsafe Git config path: ${configPath}`);
-  const listed = execFileSync('git', ['config', '--file', configPath, '--no-includes', '--list', '-z'], {
-    encoding: 'utf8',
-    env: safeGitEnv(),
-    stdio: ['ignore', 'pipe', 'pipe'],
-    timeout: 10_000,
-  });
-  return listed
-    .split('\0')
-    .filter(Boolean)
-    .map((entry) => {
-      const newline = entry.indexOf('\n');
-      return newline === -1 ? [entry, 'true'] : [entry.slice(0, newline), entry.slice(newline + 1)];
-    });
-}
-
-function gitConfigTyped(configPath: string, key: string, type: 'bool' | 'int'): string | null {
-  try {
-    return execFileSync('git', ['config', '--file', configPath, '--no-includes', `--type=${type}`, '--get', key], {
-      encoding: 'utf8',
-      env: safeGitEnv(),
-      stdio: ['ignore', 'pipe', 'pipe'],
-      timeout: 10_000,
-    }).trim();
-  } catch (error) {
-    return (error as { status?: number }).status === 1 ? null : 'invalid';
-  }
 }
 
 function canonicalPacks(canonical: string): Record<string, string> | null {
@@ -94,12 +62,12 @@ export function canonicalSharingProblems(input: {
   const configPath = path.join(canonical, '.git', 'config');
   try {
     const config = new Map<string, string>();
-    for (const [key, value] of gitConfigEntries(configPath)) config.set(key, value);
-    if (gitConfigTyped(configPath, 'gc.auto', 'int') !== '0') problems.push('gc.auto is not 0');
+    for (const [key, value] of safeGitConfigList(configPath)) config.set(key, value);
+    if (safeGitConfigTyped(configPath, 'gc.auto', 'int') !== '0') problems.push('gc.auto is not 0');
     const strategy = config.get('maintenance.strategy');
     if (strategy !== undefined && strategy !== 'none') problems.push(`maintenance.strategy is ${strategy}`);
     for (const [key, value] of config) {
-      if (/^maintenance\..+\.enabled$/i.test(key) && gitConfigTyped(configPath, key, 'bool') !== 'false') {
+      if (/^maintenance\..+\.enabled$/i.test(key) && safeGitConfigTyped(configPath, key, 'bool') !== 'false') {
         problems.push(`${key} is ${value}`);
       }
     }

@@ -2281,7 +2281,7 @@ describe('an approval names the exact request its card was rendered from', () =>
   });
 
   it('matches the container hook on a fixed vector', () => {
-    // The same vector and hex are pinned in the container's gate-binding test; a change on one side only fails both.
+    // The same vector and hex are pinned in the container's guard-contract test, against the plugin's receipt; a change on one side only fails both.
     expect(
       gateReceipt({
         action: 'request_bash_gate',

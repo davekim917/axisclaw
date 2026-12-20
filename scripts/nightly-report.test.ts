@@ -45,6 +45,7 @@ type Job = { name: string; conclusion: string; steps: Step[] };
 
 const passed = (name: string): Step => ({ name, conclusion: 'success' });
 const failed = (name: string): Step => ({ name, conclusion: 'failure' });
+const skipped = (name: string): Step => ({ name, conclusion: 'skipped' });
 
 // A green run as the jobs API lists it: matrix jobs carry their matrix value in the name.
 const GREEN: Job[] = [
@@ -55,6 +56,11 @@ const GREEN: Job[] = [
     name: 'container-tests',
     conclusion: 'success',
     steps: [passed('Container tests'), passed('Container live-path tests')],
+  },
+  {
+    name: 'sandbox-tests',
+    conclusion: 'success',
+    steps: [passed('Build the agent image'), passed('Real-container tests')],
   },
   { name: 'shell-suites (1)', conclusion: 'success', steps: [passed('Shell suites')] },
   { name: 'skill-python', conclusion: 'success', steps: [passed('Skill Python tests')] },
@@ -325,6 +331,55 @@ describe('the nightly report job', () => {
     ['a plain need is listed as a shard', { jobs: jobsWith({ static: { name: 'static (1)' } }) }],
   ])('opens the main issue when every need read success but %s', (_case, { jobs, ...opts }) => {
     expect(run(jobs, opts)).toContain('Nightly CI is red on main');
+  });
+
+  it('names a failed agent image build as infrastructure, not a test failure', () => {
+    const action = run(
+      jobsWith({
+        'sandbox-tests': {
+          conclusion: 'failure',
+          steps: [failed('Build the agent image'), skipped('Real-container tests')],
+        },
+      }),
+    );
+
+    expect(action).toContain('Nightly CI is red on main');
+    expect(action.find((line) => line.includes('did not succeed:'))).toMatch(
+      /^agent image build failed twice \(infrastructure or a Dockerfile break; see the build log\), step "sandbox-tests: Build the agent image"; the real-container tests did not run\. /,
+    );
+  });
+
+  it('names real-container tests skipped on the self-hosted lane as NOT RUN, never green', () => {
+    const action = run(jobsWith({ 'sandbox-tests': { conclusion: 'skipped', steps: [] } }), {
+      results: 'static=success, host-tests=success, sandbox-tests=skipped',
+    });
+
+    expect(action.slice(0, 2)).toEqual(['issue', 'create']);
+    expect(action).toContain('Nightly CI is red on main');
+    expect(action.find((line) => line.includes('did not succeed:'))).toMatch(
+      /^sandbox tests NOT RUN \(Jog lane unavailable\): the real-container tests did not run this night\. /,
+    );
+  });
+
+  it('does not call a cancelled image build a failed one', () => {
+    const action = run(
+      jobsWith({
+        'sandbox-tests': {
+          conclusion: 'cancelled',
+          steps: [{ name: 'Build the agent image', conclusion: 'cancelled' }],
+        },
+      }),
+    );
+
+    expect(action.find((line) => line.includes('did not succeed:'))).not.toContain('image build failed');
+  });
+
+  it('reports a failed real-container test as a failure, not as infrastructure', () => {
+    const action = run(
+      jobsWith({ 'sandbox-tests': { conclusion: 'failure', steps: [failed('Real-container tests')] } }),
+    );
+
+    expect(action.find((line) => line.includes('did not succeed:'))).not.toContain('infrastructure');
   });
 
   it('opens the coverage issue when the coverage ratchet is the only failed step', () => {

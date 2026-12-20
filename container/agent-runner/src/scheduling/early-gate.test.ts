@@ -3,7 +3,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 
 import { codexVerdictEnv, FAILED_CODEX_HOME } from '../codex-home-sentinel.js';
-import { resetGuardCorePathsForTest, setGuardCorePathsForTest } from '../guard-core-paths.js';
+import { resetGuardCorePathsForTest, setGuardCorePathsForTest } from '../guard-core.js';
 import { getInboundDb, getOutboundDb } from '../mailbox/sqlite/connection.js';
 import { getWorkContinuation, queueWorkContinuation } from '../modules/mailbox/index.js';
 import { closeSessionDb, initTestSessionDb } from '../modules/mailbox/testing.js';

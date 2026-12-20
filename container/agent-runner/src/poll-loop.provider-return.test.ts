@@ -21,7 +21,7 @@ import { runPollLoop, STALE_SESSION_NOTICE } from './poll-loop.js';
 import { applyPreTaskScripts } from './scheduling/task-script.js';
 import { getContinuation, setContinuation } from './db/session-state.js';
 import { confirmProviderTurn, markProviderTurnUnconfirmed } from './provider-turn-completed.js';
-import { resetGuardCorePathsForTest, setGuardCorePathsForTest } from './guard-core-paths.js';
+import { resetGuardCorePathsForTest, setGuardCorePathsForTest } from './guard-core.js';
 
 const RETURN_WAKE = {
   text: '[system] This session ran on claude while codex was unavailable.',

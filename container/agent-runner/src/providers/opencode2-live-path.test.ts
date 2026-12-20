@@ -5,23 +5,12 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { allowNetwork, allowSubprocess, allowWritesTo } from '../test-hermeticity.js';
-import { cliArtifact } from './__test-fixtures__/opencode2/artifacts.js';
+import { cliArtifact, imagePaths } from './__test-fixtures__/opencode2/artifacts.js';
 import { loopbackModel, runIsolated } from './__test-fixtures__/opencode2/transport.js';
 import { openCode2Opener } from './opencode2-opener.js';
 import { RUNNER_ID } from './opencode2-plugins.js';
 import { openCode2Runtime } from './opencode2-runtime.js';
 import layout from './opencode2-layout.json' with { type: 'json' };
-
-function extract(root: string) {
-  const { file, verify } = cliArtifact();
-  const archive = fs.readFileSync(file);
-  verify(archive);
-  execFileSync(
-    '/usr/bin/tar',
-    ['-xzf', '-', '--strip-components=1', '--no-same-owner', 'package/bin/opencode'],
-    { cwd: root, input: archive, env: { PATH: '/usr/bin:/bin' }, timeout: 30000 },
-  );
-}
 
 async function exercise() {
   expect(Object.keys(os.networkInterfaces())).toEqual(['lo']);
@@ -40,6 +29,10 @@ async function exercise() {
     PATH: '/tools:/usr/bin:/bin',
     OPENCODE_TEST_HOME: root,
     OPENCODE_DB: path.join(root, 'opencode.db'),
+    XDG_DATA_HOME: path.join(root, 'data'),
+    XDG_STATE_HOME: path.join(root, 'state'),
+    XDG_CACHE_HOME: path.join(root, 'cache'),
+    TMPDIR: path.join(root, 'tmp'),
     OPENCODE_CONFIG_CONTENT: JSON.stringify({ ...model.config, plugins }),
     OPENCODE_DISABLE_MODELS_FETCH: '1',
     OPENCODE_DISABLE_AUTOUPDATE: '1',
@@ -47,6 +40,7 @@ async function exercise() {
     NANOCLAW_OPENCODE2_SYSTEM_INSTRUCTIONS_FILE: '',
     FIXTURE_KEY: 'placeholder',
   };
+  for (const dir of [env.XDG_DATA_HOME, env.XDG_STATE_HOME, env.XDG_CACHE_HOME, env.TMPDIR]) fs.mkdirSync(dir);
   const { version } = cliArtifact();
   const clientManifest = path.resolve(import.meta.dir, '../../node_modules/@opencode/client/package.json');
   expect(JSON.parse(fs.readFileSync(clientManifest, 'utf8'))).toMatchObject({ name: '@opencode/client', version });
@@ -128,18 +122,13 @@ it('drives the OpenCode 2 client and stdio lease through delivery, SSE and resta
   allowSubprocess(['tar']);
   try {
     const finishBy = Date.now() + 150000;
-    extract(root);
-    // The production opener launches the image's install path; only the CLI is visible there.
-    const bin = path.join(root, 'local-bin');
-    fs.mkdirSync(bin);
-    fs.copyFileSync(path.join(root, 'bin/opencode'), path.join(bin, path.basename(layout.executable)));
-    fs.chmodSync(path.join(bin, path.basename(layout.executable)), 0o755);
     const app = path.dirname(path.dirname(layout.providers));
     runIsolated(
       app,
       { OC2_LIVE_ISOLATED: '1', PATH: '/tools:/usr/bin:/bin', HOME: '/tmp' },
       [
-        [bin, path.dirname(layout.executable)],
+        // The production opener launches the image's install paths; only the CLI and the catalog are visible there.
+        ...imagePaths(root),
         [path.resolve(import.meta.dir, '..'), path.dirname(layout.providers)],
         [fs.realpathSync(path.resolve(import.meta.dir, '../../node_modules')), path.join(app, 'node_modules')],
       ],

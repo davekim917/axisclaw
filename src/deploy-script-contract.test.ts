@@ -75,6 +75,17 @@ describe('deploy rollback shell contract', () => {
     expect(runner).toContain("path.join(DATA_DIR, 'repository-drain-in-flight.json')");
   });
 
+  it('gates a built candidate again after the drain wait, before the last drain check, and promotes it after', () => {
+    const recheck = script.indexOf('write_status "running" "guard snapshot recheck" ""');
+    const lastDrainCheck = script.lastIndexOf('if drain_in_flight; then');
+    expect(recheck).toBeGreaterThan(script.indexOf('Build complete, restarting'));
+    expect(recheck).toBeLessThan(lastDrainCheck);
+    expect(script.indexOf('if ! promote_candidate_image; then')).toBeGreaterThan(lastDrainCheck);
+    const promote = script.match(/^promote_candidate_image\(\) \{\n[\s\S]*?^\}$/m)?.[0];
+    expect(promote).toBeDefined();
+    expect(promote).not.toContain('--image');
+  });
+
   it('waits only for a marker the running service wrote (#718)', () => {
     const drainInFlight = script.match(/^drain_in_flight\(\) \{\n[\s\S]*?^\}$/m)?.[0];
     expect(drainInFlight).toBeDefined();

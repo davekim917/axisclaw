@@ -25,11 +25,21 @@ import { log } from '../../log.js';
 import { resolveStoragePolicy } from '../../storage-manager.js';
 import { reportCanonicalSharing } from './canonical-sharing.js';
 import { refreshInSandbox } from './refresh-sandbox.js';
+import type {
+  ActionRefusal,
+  CheckoutRead,
+  RepositoryActionRequest,
+  RepositoryActionResult,
+} from '../../repository-action-ops.js';
+import { RepositoryActionContractError, repositoryActionOps } from '../../repository-action-sandbox.js';
 import { linkFarmsOffThread } from './farm-link-worker.js';
 import { REPOSITORY_REQUEST_ID_PATTERN, runRepositoryActionDetached } from './job-runner.js';
 import {
   assertRepositoryName,
   canonicalRepoDir,
+  canonicalRepositoryProblem,
+  repositoriesRoot,
+  topicsRoot,
   fsyncDirectories,
   checkoutDirName,
   checkoutStagingRoot,
@@ -63,11 +73,7 @@ import { sessionsHoldRepoIngressFence } from '../../repo-fence-recovery.js';
 import { readSessionOutbound } from '../mailbox/index.js';
 import { sessionDir, withExistingMailboxSession, writeSessionMessageIfNew } from '../../session-manager.js';
 import { safeGitArgs, safeGitConfigGet, safeGitEnv } from '../../safe-git.js';
-import {
-  ensureCanonicalCommondirSentinel,
-  gitCommonDirIs,
-  readCanonicalCommondir,
-} from '../../canonical-git-commondir.js';
+import { ensureCanonicalCommondirSentinel, readCanonicalCommondir } from '../../canonical-git-commondir.js';
 import type { Session } from '../../types.js';
 
 export interface PublishStagedCanonicalInput {
@@ -184,7 +190,7 @@ function normalizedRepositoryIdentity(origin: string, requested: string): string
   return derived;
 }
 
-/** The file-level half of `assertNormalClone`: no Git, so it is safe to run on a repository a container can write. */
+/** The file-level checks of a normal clone: no Git, so they are safe to run on a repository a container can write. */
 function assertCanonicalLayout(repoPath: string, label: string): void {
   const rootStat = fs.lstatSync(repoPath);
   if (rootStat.isSymbolicLink() || !rootStat.isDirectory()) throw new Error(`${label} must not be a symlink`);
@@ -195,23 +201,42 @@ function assertCanonicalLayout(repoPath: string, label: string): void {
   }
 }
 
-function assertNormalClone(repoPath: string, label: string): void {
-  // Git follows a `commondir` to another repository; the layout check refuses it before any git command here would.
+const REFUSAL_MESSAGES: Record<ActionRefusal, (label: string) => string> = {
+  'commondir-elsewhere': (label) =>
+    `${label} must be a normal clone, and its Git common dir (commondir) does not resolve to its own .git`,
+  'not-normal-clone': (label) => `${label} must be a normal clone`,
+  'identity-ambiguous': (label) => `${label} repository identity is ambiguous`,
+  'submodule-gitlink': (label) => `${label} has a submodule gitlink; publication refused and staging retained`,
+  'worktree-gitlink': () => 'source worktree contains a submodule gitlink, which git worktree move refuses',
+  dirty: (label) => `${label} has local modifications and was left untouched`,
+  'not-linked-worktree': () => 'source checkout is not a linked worktree',
+  'other-canonical': () => 'source worktree is attached to a different canonical',
+  locked: () => 'source worktree is locked',
+  'registration-mismatch': () => "source worktree's registration in the canonical does not name it",
+};
+
+/** Refusals about the repository's shape name it by `label`; those about its content by `contentLabel`. */
+function refusalMessage(refused: ActionRefusal, label: string, contentLabel = label): string {
+  const content: ReadonlySet<ActionRefusal> = new Set(['submodule-gitlink', 'dirty']);
+  return REFUSAL_MESSAGES[refused](content.has(refused) ? contentLabel : label);
+}
+
+/** One sandboxed step; a refusal throws with the label, and a sandbox that gives no answer throws too. */
+async function inSandbox(
+  request: RepositoryActionRequest,
+  roots: readonly string[],
+  label: string,
+  contentLabel = label,
+) {
+  const result = await repositoryActionOps.run(request, roots);
+  if (result.refused) throw new Error(refusalMessage(result.refused, label, contentLabel));
+  return result;
+}
+
+/** The file-level layout checks here, then Git's own answer from the sandbox, read-only. */
+async function assertNormalCloneSandboxed(repoPath: string, label: string, root: string, clean = false): Promise<void> {
   assertCanonicalLayout(repoPath, label);
-  const gitDir = path.join(repoPath, '.git');
-  // Then Git's own answer: the canonical .git is mounted read-write into
-  // containers, so the file check alone is check-then-use.
-  if (!gitCommonDirIs(gitDir, gitDir)) {
-    throw new Error(
-      `${label} must be a normal clone, and its Git common dir (commondir) does not resolve to its own .git`,
-    );
-  }
-  if (git(repoPath, ['rev-parse', '--is-bare-repository'], 10_000) !== 'false') {
-    throw new Error(`${label} must be a normal clone`);
-  }
-  if (fs.realpathSync(git(repoPath, ['rev-parse', '--show-toplevel'], 10_000)) !== fs.realpathSync(repoPath)) {
-    throw new Error(`${label} repository identity is ambiguous`);
-  }
+  await inSandbox({ op: 'inspect-clone', path: repoPath, clean }, [root], label);
 }
 
 function validateCloneOrigin(repoPath: string, expected: string): void {
@@ -328,13 +353,10 @@ function sanitizeCanonicalConfig(repoPath: string, expectedOrigin: string): void
  * A submodule carries its own Git config, which no host override reaches, and status enters it; publication refuses
  * one outright and leaves staging in place.
  */
-function assertNoSubmodules(repoPath: string, what: string): void {
+/** The file-level half; the sandbox's clean check refuses a gitlink in the index. */
+function assertNoSubmoduleFile(repoPath: string, what: string): void {
   if (fs.lstatSync(path.join(repoPath, '.gitmodules'), { throwIfNoEntry: false })) {
     throw new Error(`${what} has submodules (.gitmodules); publication refused and staging retained`);
-  }
-  const entries = git(repoPath, ['ls-files', '--stage', '-z'], 10_000);
-  if (entries.split('\0').some((entry) => entry.startsWith('160000 '))) {
-    throw new Error(`${what} has a submodule gitlink; publication refused and staging retained`);
   }
 }
 
@@ -359,19 +381,19 @@ function assertPinMatchesRequest(
  * stops the workgroup's containers first. publishStagedCanonical repeats these
  * under the lock and stays authoritative.
  */
-function assertPublishCanMatchCanonical(input: {
+async function assertPublishCanMatchCanonical(input: {
   workgroupId: string;
   repo: string;
   origin: string;
   repositoryId: string;
   dataDir?: string;
-}): void {
+}): Promise<void> {
   const normalizedInputOrigin = normalizeOrigin(input.origin);
   const repositoryId = normalizedRepositoryIdentity(normalizedInputOrigin, input.repositoryId);
   const canonical = canonicalRepoDir(input.workgroupId, input.repo, input.dataDir);
   const pin = readOriginPin(input.workgroupId, input.repo, input.dataDir);
   if (fs.existsSync(canonical)) {
-    assertNormalClone(canonical, 'existing canonical repository');
+    await assertNormalCloneSandboxed(canonical, 'existing canonical repository', path.dirname(canonical));
     validateCloneOrigin(canonical, input.origin);
     assertPinMatchesRequest(pin, input, normalizedInputOrigin, repositoryId);
   } else if (pin) {
@@ -388,16 +410,17 @@ export async function publishStagedCanonical(
   const normalizedInputOrigin = normalizeOrigin(input.origin);
   const repositoryId = normalizedRepositoryIdentity(normalizedInputOrigin, input.repositoryId);
 
+  const stagingRoot = path.dirname(input.stagingPath);
   return withHostRepositoryLock(
     input.workgroupId,
     input.repo,
-    () => {
+    async () => {
       if (fs.existsSync(canonical)) {
         // Read-only on an existing canonical: other threads' containers hold
         // bind mounts of its config, HEAD and index, so a rewrite changes it
         // under them (and a config change would leave them without the managed
         // hook until restart). Validate, discard staging, answer.
-        assertNormalClone(canonical, 'existing canonical repository');
+        await assertNormalCloneSandboxed(canonical, 'existing canonical repository', path.dirname(canonical));
         validateCloneOrigin(canonical, input.origin);
         assertCanonicalConfigContract(canonical, input.origin);
         assertPinMatchesRequest(
@@ -410,12 +433,26 @@ export async function publishStagedCanonical(
           if (fs.realpathSync(input.stagingPath) === fs.realpathSync(canonical)) {
             throw new Error('repository staging path aliases the canonical');
           }
-          assertNormalClone(input.stagingPath, 'idempotent repository staging path');
+          assertCanonicalLayout(input.stagingPath, 'idempotent repository staging path');
           validateCloneOrigin(input.stagingPath, input.origin);
+          // The host's template config first, so the sandbox's Git reads no config the agent wrote.
           sanitizeCanonicalConfig(input.stagingPath, input.origin);
-          assertNoSubmodules(input.stagingPath, 'idempotent repository staging clone');
-          if (git(input.stagingPath, ['status', '--porcelain=v1', '--untracked-files=all'], 10_000) !== '') {
+          assertNoSubmoduleFile(input.stagingPath, 'idempotent repository staging clone');
+          const inspected = await repositoryActionOps.run(
+            { op: 'inspect-clone', path: input.stagingPath, clean: true },
+            [stagingRoot],
+          );
+          if (inspected.refused === 'dirty') {
             throw new Error('idempotent repository staging clone is dirty and was retained');
+          }
+          if (inspected.refused) {
+            throw new Error(
+              refusalMessage(
+                inspected.refused,
+                'idempotent repository staging path',
+                'idempotent repository staging clone',
+              ),
+            );
           }
           fs.rmSync(input.stagingPath, { recursive: true });
           fsyncDirectories(path.dirname(input.stagingPath));
@@ -430,20 +467,24 @@ export async function publishStagedCanonical(
 
       // Validate staging only when publication is still needed: a retry after a
       // crash post-rename is satisfied by the canonical though staging is gone.
-      assertNormalClone(input.stagingPath, 'repository staging path');
+      assertCanonicalLayout(input.stagingPath, 'repository staging path');
       validateCloneOrigin(input.stagingPath, input.origin);
       // Git never hardlinks from a shallow repository, so every clone checkout of one would copy its objects.
       if (fs.lstatSync(path.join(input.stagingPath, '.git', 'shallow'), { throwIfNoEntry: false })) {
         throw new Error('repository staging clone is shallow; a workgroup canonical must hold full history');
       }
+      // The host's template config first, so the sandbox's Git reads no config the agent wrote.
       sanitizeCanonicalConfig(input.stagingPath, input.origin);
-      assertNoSubmodules(input.stagingPath, 'repository staging clone');
-      if (git(input.stagingPath, ['status', '--porcelain=v1', '--untracked-files=all'], 10_000) !== '') {
-        throw new Error('repository staging clone has local modifications and was left untouched');
-      }
-      const head = git(input.stagingPath, ['rev-parse', '--verify', 'HEAD^{commit}'], 10_000);
-      // The host canonical must not own a user branch.
-      git(input.stagingPath, ['checkout', '-q', '--no-recurse-submodules', '--detach', head], 30_000);
+      assertNoSubmoduleFile(input.stagingPath, 'repository staging clone');
+      // Checks clean, then detaches onto HEAD: the host canonical must not own a user branch.
+      await inSandbox(
+        { op: 'detach', path: input.stagingPath },
+        [stagingRoot],
+        'repository staging path',
+        'repository staging clone',
+      );
+      // The sandbox wrote the staging clone; its config contract is proved again before anything is pinned.
+      assertCanonicalConfigContract(input.stagingPath, input.origin);
       // Published already carrying its commondir sentinel, so it never exists without one.
       if (ensureCanonicalCommondirSentinel(path.join(input.stagingPath, '.git')) !== 'sentinel') {
         throw new Error('repository staging clone .git holds a commondir file that is not the sentinel');
@@ -552,9 +593,13 @@ export async function transferRepositoryWorktree(
         await input.beforeMoveWhileClaimed?.();
 
         const canonical = canonicalRepoDir(input.workgroupId, input.repo, input.dataDir);
-        assertNormalClone(canonical, 'canonical repository');
+        assertCanonicalLayout(canonical, 'canonical repository');
         const sourcePath = path.join(topicWorktreesDir(input.source, input.dataDir), input.repo);
         const destinationPath = path.join(topicWorktreesDir(input.destination, input.dataDir), input.repo);
+        const roots = [path.dirname(canonical), path.join(topicsRoot(input.dataDir), input.workgroupId)];
+        // Points the canonical's registration at where the worktree now is; the move is not done until it holds.
+        const relink = (worktree: string, previous: string) =>
+          inSandbox({ op: 'relink', canonical, worktree, previous }, roots, 'transferred worktree');
         const reverseTombstone = readTransferTombstone(input.destination, input.repo, input.dataDir);
         if (
           reverseTombstone &&
@@ -572,6 +617,8 @@ export async function transferRepositoryWorktree(
           const destinationExists = fs.existsSync(existingSourceTombstone.destinationPath);
           if (!sourceExists && destinationExists) {
             if (existingSourceTombstone.phase === 'prepared') {
+              // A crash between the rename and the relink leaves the registration naming the source.
+              await relink(existingSourceTombstone.destinationPath, existingSourceTombstone.sourcePath);
               writeTransferTombstone(
                 input.source,
                 input.repo,
@@ -590,6 +637,8 @@ export async function transferRepositoryWorktree(
             return recoveredResult;
           }
           if (sourceExists && !destinationExists && existingSourceTombstone.phase === 'prepared') {
+            // A rollback that renamed back but never relinked leaves the registration naming the destination.
+            await relink(existingSourceTombstone.sourcePath, existingSourceTombstone.destinationPath);
             removeOwnedTombstone(transferTombstonePath(input.source, input.repo, input.dataDir));
           } else {
             throw new Error('repository transfer tombstone and filesystem state are inconsistent');
@@ -598,10 +647,7 @@ export async function transferRepositoryWorktree(
         if (!fs.existsSync(sourcePath)) throw new Error(`source worktree does not exist: ${sourcePath}`);
         const pointer = path.join(sourcePath, '.git');
         if (!fs.lstatSync(pointer).isFile()) throw new Error('source checkout is not a linked worktree');
-        const common = git(sourcePath, ['rev-parse', '--path-format=absolute', '--git-common-dir'], 10_000);
-        if (fs.realpathSync(common) !== fs.realpathSync(path.join(canonical, '.git'))) {
-          throw new Error('source worktree is attached to a different canonical');
-        }
+        await inSandbox({ op: 'transfer-check', canonical, source: sourcePath }, roots, 'canonical repository');
 
         if (fs.existsSync(destinationPath)) {
           const entries = fs.readdirSync(destinationPath);
@@ -624,19 +670,22 @@ export async function transferRepositoryWorktree(
 
         writeTransferTombstone(input.source, input.repo, tombstone, input.dataDir);
         try {
-          git(canonical, ['worktree', 'move', sourcePath, destinationPath], 120_000);
+          // The host renames; the sandbox then repoints the one registration, as `git worktree move` would.
+          fs.renameSync(sourcePath, destinationPath);
           fsyncDirectories(path.dirname(sourcePath), path.dirname(destinationPath));
+          await relink(destinationPath, sourcePath);
           writeTransferTombstone(input.source, input.repo, { ...tombstone, phase: 'moved' }, input.dataDir);
           if (reverseTombstone) {
             removeOwnedTombstone(transferTombstonePath(input.destination, input.repo, input.dataDir));
           }
         } catch (error) {
-          // Restore the original path; the worktree stays linked and intact throughout.
+          // Restore the original path and its registration; the tombstone goes only once both are proved.
           if (fs.existsSync(destinationPath) && !fs.existsSync(sourcePath)) {
-            tryGit(canonical, ['worktree', 'move', destinationPath, sourcePath], 120_000);
+            fs.renameSync(destinationPath, sourcePath);
             fsyncDirectories(path.dirname(destinationPath), path.dirname(sourcePath));
           }
           if (fs.existsSync(sourcePath) && !fs.existsSync(destinationPath)) {
+            await relink(sourcePath, destinationPath);
             removeOwnedTombstone(transferTombstonePath(input.source, input.repo, input.dataDir));
           }
           throw error;
@@ -782,25 +831,31 @@ function deleteRefs(repoPath: string, refs: string[]): void {
   gitWithInput(repoPath, ['update-ref', '--stdin'], refs.map((ref) => `option no-deref\ndelete ${ref}\n`).join(''));
 }
 
-/** Checked without letting `--branch` expand `@{-N}`. */
-function assertCheckoutBranch(canonical: string, branch: string): void {
-  if (
-    !branch ||
-    branch === 'HEAD' ||
-    branch.startsWith('-') ||
-    tryGit(canonical, ['check-ref-format', `refs/heads/${branch}`], 10_000) === null
-  ) {
+/** Checked without letting `--branch` expand `@{-N}`; Git's own name check comes back from the sandbox. */
+function assertCheckoutBranch(branch: string, gitAccepts: boolean | null): void {
+  if (!branch || branch === 'HEAD' || branch.startsWith('-') || gitAccepts !== true) {
     throw new RepositoryCheckoutError(`Invalid branch name: ${JSON.stringify(branch)}`);
   }
 }
 
-function currentBranch(checkoutPath: string): string | null {
-  return tryGit(checkoutPath, ['symbolic-ref', '--quiet', '--short', 'HEAD'], 10_000);
+/** One request's Git reads, keyed by checkout path. */
+type CheckoutReads = ReadonlyMap<string, CheckoutRead>;
+
+/** HEAD's branch, or null when detached. Never a guess: a HEAD Git could not read refuses, naming the checkout. */
+function currentBranch(checkout: TopicCheckout, reads: CheckoutReads): string | null {
+  const read = reads.get(checkout.path);
+  if (!read || read.unreadable !== undefined) {
+    throw new RepositoryCheckoutError(
+      `${checkout.name}'s branch could not be read (${read?.unreadable ?? 'not inspected'}); it was left untouched, ` +
+        'and no second checkout is made beside it',
+    );
+  }
+  return read.branch ?? null;
 }
 
 /** A clone's recorded branch, a linked worktree's current one; `null` when unknown. */
-function branchOfCheckout(checkout: TopicCheckout): string | null {
-  if (checkout.shape === 'linked') return currentBranch(checkout.path);
+function branchOfCheckout(checkout: TopicCheckout, reads: CheckoutReads): string | null {
+  if (checkout.shape === 'linked') return currentBranch(checkout, reads);
   if (checkout.shape !== 'clone') return null;
   try {
     return readCheckoutMetadata(checkout.path)?.branch ?? null;
@@ -824,11 +879,12 @@ interface CheckoutTarget {
  */
 function selectCheckoutTarget(
   topicRoot: string,
+  checkouts: TopicCheckout[],
   repo: string,
   branch: string | null,
   workUnit: RepositoryWorkUnit,
+  reads: CheckoutReads,
 ): CheckoutTarget {
-  const checkouts = listTopicCheckouts(topicRoot);
   const named = (name: string): TopicCheckout | null => checkouts.find((checkout) => checkout.name === name) ?? null;
   const primary = named(repo);
   const at = (dirName: string, targetBranch: string, existing: TopicCheckout | null): CheckoutTarget => ({
@@ -838,9 +894,19 @@ function selectCheckoutTarget(
     existing,
   });
   if (branch === null) return at(repo, defaultTopicBranch(workUnit, repo), primary);
-  if (!primary || branchOfCheckout(primary) === branch) return at(repo, branch, primary);
+  if (!primary) return at(repo, branch, null);
   const dirName = checkoutDirName(repo, branch);
-  return at(dirName, branch, named(dirName));
+  const sibling = named(dirName);
+  let primaryBranch: string | null;
+  try {
+    primaryBranch = branchOfCheckout(primary, reads);
+  } catch (error) {
+    // A checkout already made for this branch is still served; only a new one beside an unreadable primary is refused.
+    if (sibling && error instanceof RepositoryCheckoutError) return at(dirName, branch, sibling);
+    throw error;
+  }
+  if (primaryBranch === branch) return at(repo, branch, primary);
+  return at(dirName, branch, sibling);
 }
 
 /**
@@ -852,21 +918,20 @@ function validateExistingCheckout(input: {
   checkout: TopicCheckout;
   repo: string;
   branch: string | null;
-  canonical: string;
   pin: OriginPin;
+  reads: CheckoutReads;
 }): string | null {
-  const { checkout } = input;
+  const { checkout, reads } = input;
   if (checkout.shape === 'unknown') {
     throw new RepositoryCheckoutError(`${checkout.name} is not a Git checkout and was left untouched`);
   }
   if (checkout.shape === 'linked') {
-    const common = tryGit(checkout.path, ['rev-parse', '--path-format=absolute', '--git-common-dir'], 10_000);
-    if (!common || fs.realpathSync(common) !== fs.realpathSync(path.join(input.canonical, '.git'))) {
+    if (reads.get(checkout.path)?.commonDirIsCanonical !== true) {
       throw new RepositoryCheckoutError(
         `${checkout.name} is a linked worktree Git cannot serve from this workgroup's canonical; it was left untouched`,
       );
     }
-    const current = currentBranch(checkout.path);
+    const current = currentBranch(checkout, reads);
     if (input.branch !== null && current !== input.branch) {
       throw new RepositoryCheckoutError(
         `${checkout.name} is on '${current ?? 'detached HEAD'}', not '${input.branch}'; it was left untouched`,
@@ -878,7 +943,7 @@ function validateExistingCheckout(input: {
   if (!metadata || metadata.repo !== input.repo) {
     throw new RepositoryCheckoutError(`${checkout.name} is a clone this host did not record; it was left untouched`);
   }
-  const current = currentBranch(checkout.path);
+  const current = currentBranch(checkout, reads);
   if (current !== metadata.branch) {
     throw new RepositoryCheckoutError(
       `${checkout.name} is on '${current ?? 'detached HEAD'}' but its recorded branch is '${metadata.branch}'. ` +
@@ -953,12 +1018,19 @@ function reportCanonicalSharingSafely(workgroupId: string, repo: string, dataDir
 }
 
 /** Under the repository flock because it reads the canonical. */
-async function stageClone(input: { canonical: string; staging: string; branch: string; pin: OriginPin }): Promise<{
+async function stageClone(input: {
+  canonical: string;
+  staging: string;
+  branch: string;
+  pin: OriginPin;
+  /** The canonical's symbolic origin/HEAD target, as the sandbox read it. */
+  originHead: string | null;
+}): Promise<{
   startedFrom: CheckoutStartedFrom;
   startCommit: string;
   objectsLinked: boolean;
 }> {
-  const { canonical, staging, branch, pin } = input;
+  const { canonical, staging, branch, pin, originHead } = input;
   // The fetch below can trigger automatic maintenance that repacks the
   // hardlinked packs into packs the clone owns, so gc and maintenance are off
   // from the clone's first command.
@@ -968,9 +1040,18 @@ async function stageClone(input: { canonical: string; staging: string; branch: s
     600_000,
   );
 
+  // What the canonical held when cloned, read from the clone rather than by Git in the canonical: clone maps its
+  // refs/heads/* to refs/remotes/origin/* and points HEAD at its HEAD's commit.
+  const canonicalHead = git(staging, ['rev-parse', '--verify', 'HEAD^{commit}'], 10_000);
+  const canonicalBranchCommit = tryGit(
+    staging,
+    ['rev-parse', '--verify', '--quiet', `refs/remotes/origin/${branch}^{commit}`],
+    10_000,
+  );
+
   // Neither the refs clone maps into refs/remotes nor its guessed local branch
   // may survive: the disposability proof trusts --remotes.
-  git(staging, ['update-ref', '--no-deref', 'HEAD', git(staging, ['rev-parse', '--verify', 'HEAD^{commit}'], 10_000)]);
+  git(staging, ['update-ref', '--no-deref', 'HEAD', canonicalHead]);
   const cloned = git(staging, ['for-each-ref', '--format=%(refname)', 'refs/heads', 'refs/remotes'], 10_000)
     .split('\n')
     .filter(Boolean);
@@ -990,7 +1071,6 @@ async function stageClone(input: { canonical: string; staging: string; branch: s
     );
     // The glob copies origin/HEAD as a plain ref; the canonical's is symbolic.
     deleteRefs(staging, ['refs/remotes/origin/HEAD']);
-    const originHead = tryGit(canonical, ['symbolic-ref', '--quiet', 'refs/remotes/origin/HEAD'], 10_000);
     if (originHead) git(staging, ['symbolic-ref', 'refs/remotes/origin/HEAD', originHead], 10_000);
   }
   const objectsLinked = objectsAreLinked(staging, input.canonical);
@@ -998,15 +1078,11 @@ async function stageClone(input: { canonical: string; staging: string; branch: s
   // Start point: the most complete known state of the branch (unpushed legacy
   // work in canonical refs/heads/B stays reachable).
   let startedFrom: CheckoutStartedFrom;
-  let startCommit: string | null = tryGit(
-    canonical,
-    ['rev-parse', '--verify', '--quiet', `refs/heads/${branch}^{commit}`],
-    10_000,
-  );
+  let startCommit: string | null = canonicalBranchCommit;
   if (startCommit) {
     startedFrom = 'canonical-local';
   } else if (pin.kind === 'local-only') {
-    startCommit = git(canonical, ['rev-parse', '--verify', 'HEAD^{commit}'], 10_000);
+    startCommit = canonicalHead;
     startedFrom = 'local-head';
   } else {
     startCommit = tryGit(
@@ -1081,6 +1157,7 @@ async function createCheckout(input: {
   topicRoot: string;
   target: CheckoutTarget;
   farms: CheckoutFarmPolicy;
+  originHead: string | null;
 }): Promise<CheckoutRepositoryResult> {
   const { target } = input;
   const requestRoot = path.join(checkoutStagingRoot(input.topicRoot), input.requestId);
@@ -1101,7 +1178,16 @@ async function createCheckout(input: {
       input.workgroupId,
       input.repo,
       async () => {
-        const cloned = await stageClone({ canonical: input.canonical, staging, branch: target.branch, pin: input.pin });
+        // Clone and fetch are the host's own Git reading the canonical; they run only on a canonical the discovery
+        // probe accepts at this moment, under the repository lock.
+        assertCanonicalServable(input.workgroupId, input.repo, input.dataDir);
+        const cloned = await stageClone({
+          canonical: input.canonical,
+          staging,
+          branch: target.branch,
+          pin: input.pin,
+          originHead: input.originHead,
+        });
         if (cloned.objectsLinked) return cloned;
         return {
           ...cloned,
@@ -1178,6 +1264,59 @@ function isSymlink(target: string): boolean {
   }
 }
 
+function assertCanonicalServable(workgroupId: string, repo: string, dataDir: string): void {
+  const problem = canonicalRepositoryProblem(workgroupId, repo, dataDir);
+  if (problem) throw new RepositoryCheckoutError(`${repo}'s workgroup canonical cannot be served: ${problem}`);
+}
+
+/**
+ * One read-only sandbox run for every Git read a checkout request needs: the canonical's own answer that it is a
+ * normal clone, the branch name, its origin/HEAD, and the HEAD and common dir of each existing checkout the request
+ * may serve. A run that gives no answer is retryable; it never reads as "on another branch".
+ */
+async function inspectForCheckout(input: {
+  requestId: string;
+  canonical: string;
+  branch: string | null;
+  repo: string;
+  checkouts: TopicCheckout[];
+  dataDir: string;
+}): Promise<{ branchValid: boolean | null; originHead: string | null; reads: CheckoutReads }> {
+  const names = new Set([input.repo, ...(input.branch === null ? [] : [checkoutDirName(input.repo, input.branch)])]);
+  const toRead = input.checkouts
+    .filter((checkout) => names.has(checkout.name) && (checkout.shape === 'linked' || checkout.shape === 'clone'))
+    .map((checkout) => ({ path: checkout.path, linked: checkout.shape === 'linked' }));
+  let result: RepositoryActionResult;
+  try {
+    result = await repositoryActionOps.run(
+      {
+        op: 'checkout-inspect',
+        requestId: input.requestId,
+        canonical: input.canonical,
+        branch: input.branch,
+        checkouts: toRead,
+      },
+      [repositoriesRoot(input.dataDir), topicsRoot(input.dataDir)],
+    );
+  } catch (error) {
+    const reason = error instanceof Error ? error.message : String(error);
+    if (error instanceof RepositoryActionContractError) {
+      throw new RepositoryCheckoutError(`the checkout's Git reads were refused: ${reason}`);
+    }
+    throw new RepositoryCheckoutError(
+      `the checkout's Git reads did not complete in the git sandbox; retry in a few seconds (${reason})`,
+      true,
+    );
+  }
+  if (result.op !== 'checkout-inspect') throw new Error(`checkout inspection answered ${result.op}`);
+  if (result.refused) throw new RepositoryCheckoutError(refusalMessage(result.refused, 'canonical repository'));
+  const reads = new Map(result.checkouts.map((read) => [read.path, read]));
+  if (reads.size !== toRead.length || toRead.some((checkout) => !reads.has(checkout.path))) {
+    throw new Error('checkout inspection did not answer for the checkouts it was asked about');
+  }
+  return { branchValid: result.branchValid, originHead: result.originHead, reads };
+}
+
 /** Preconditions come from the trusted work unit, never from payload paths. */
 export async function checkoutRepository(input: CheckoutRepositoryInput): Promise<CheckoutRepositoryResult> {
   const dataDir = input.dataDir ?? DATA_DIR;
@@ -1210,13 +1349,13 @@ export async function checkoutRepository(input: CheckoutRepositoryInput): Promis
     if (!fs.existsSync(canonical)) {
       throw new RepositoryCheckoutError(`${repo} has no workgroup canonical; clone_repo it first`);
     }
-    assertNormalClone(canonical, 'canonical repository');
+    assertCanonicalLayout(canonical, 'canonical repository');
+    assertCanonicalServable(workgroupId, repo, dataDir);
     const pin = readOriginPin(workgroupId, repo, dataDir);
     if (!pin) throw new RepositoryCheckoutError(`${repo}'s workgroup canonical has no origin pin`);
     if (readTransferTombstone(workUnit, repo, dataDir)) {
       throw new RepositoryCheckoutError(`this thread's ${repo} checkout was transferred to another thread`);
     }
-    if (branch !== null) assertCheckoutBranch(canonical, branch);
 
     const topicRoot = topicWorktreesDir(workUnit, dataDir);
     // This lane runs one job at a time, so any other staging entry here is
@@ -1224,10 +1363,13 @@ export async function checkoutRepository(input: CheckoutRepositoryInput): Promis
     removeStaleCheckoutStaging(topicRoot, { now: Date.now(), keep: requestId });
     fs.rmSync(path.join(checkoutStagingRoot(topicRoot), requestId), { recursive: true, force: true });
 
-    const target = selectCheckoutTarget(topicRoot, repo, branch, workUnit);
+    const checkouts = listTopicCheckouts(topicRoot);
+    const inspected = await inspectForCheckout({ requestId, canonical, branch, repo, checkouts, dataDir });
+    if (branch !== null) assertCheckoutBranch(branch, inspected.branchValid);
+    const target = selectCheckoutTarget(topicRoot, checkouts, repo, branch, workUnit, inspected.reads);
     const farms = input.farms ?? checkoutFarmPolicyFromEnvironment();
     if (target.existing) {
-      const served = validateExistingCheckout({ checkout: target.existing, repo, branch, canonical, pin });
+      const served = validateExistingCheckout({ checkout: target.existing, repo, branch, pin, reads: inspected.reads });
       return {
         dirName: target.dirName,
         path: target.path,
@@ -1238,7 +1380,18 @@ export async function checkoutRepository(input: CheckoutRepositoryInput): Promis
         farmsLinked: 0,
       };
     }
-    return createCheckout({ workgroupId, repo, requestId, dataDir, canonical, pin, topicRoot, target, farms });
+    return createCheckout({
+      workgroupId,
+      repo,
+      requestId,
+      dataDir,
+      canonical,
+      pin,
+      topicRoot,
+      target,
+      farms,
+      originHead: inspected.originHead,
+    });
   });
 }
 
@@ -1442,7 +1595,7 @@ export async function applyRepositoryPublishAction(content: Record<string, unkno
   let quiescence: RepositoryMountQuiescence | null = null;
   let claimHeldAfterWait = false;
   try {
-    assertPublishCanMatchCanonical({ workgroupId, repo, origin, repositoryId });
+    await assertPublishCanMatchCanonical({ workgroupId, repo, origin, repositoryId });
     const requesterWorkUnit = await workUnitForSession(session, workgroupId);
     // Only the requester's work unit is drained: other threads' containers keep
     // their spawn-time mounts and see the new canonical at next start, and a

@@ -634,7 +634,7 @@ elif [ "$PAIR_IDENTITY_MODE" = required ] && [ -z "${refreeze_error:-}" ]; then
     fi
   else
     FREEZE_GEN="$(jq -r '(.freezeGeneration // 1) | tostring' "$RUN_DIR/$IDENTITY_REL" 2>/dev/null || printf '1')"
-    printf '%s' "$FREEZE_GEN" | grep -Eq '^[0-9]+$' || FREEZE_GEN=1
+    <<<"$FREEZE_GEN" grep -Eq '^[0-9]+$' || FREEZE_GEN=1
     FROZEN_FE="$(jq -r '.frontend.service // "<frontend service>"' "$RUN_DIR/$IDENTITY_REL" 2>/dev/null || printf '<frontend service>')"
     FROZEN_BE="$(jq -r '.backend.service // "<backend service>"' "$RUN_DIR/$IDENTITY_REL" 2>/dev/null || printf '<backend service>')"
     # The frozen ids ride on the command line on purpose: the gate env the

@@ -84,6 +84,18 @@ const REGISTRY_LOCK = JSON.stringify({
   },
 });
 
+const PINNED_LOCK = JSON.stringify({
+  lockfileVersion: 3,
+  packages: {
+    '': { name: 'p' },
+    'node_modules/a': {
+      version: '1.0.0',
+      resolved: 'https://registry.npmjs.org/a/-/a-1.0.0.tgz',
+      integrity: 'sha512-' + 'A'.repeat(86) + '==',
+    },
+  },
+});
+
 const GIT_DEP_LOCK = JSON.stringify({
   lockfileVersion: 3,
   packages: {
@@ -272,28 +284,59 @@ const file = home + '/rows.json';
 const rows = JSON.parse(fs.readFileSync(file));
 const repo = process.env.HOME + '/plugins/bootstrap';
 const source = repo + '/plugins/workflow-agents';
-const cache = home + '/plugins/cache/davekim917-bootstrap/compass/1.0.0';
-const plugin = { id: rows[0].pluginId, name: 'compass', enabled: true, source: { type: 'local', path: source } };
-const market = { name: 'davekim917-bootstrap', path: repo + '/.agents/plugins/marketplace.json', plugins:[plugin] };
+const cacheOf = (name) => home + '/plugins/cache/davekim917-bootstrap/' + name + '/1.0.0';
+const read = (name, fallback) => fs.existsSync(home + '/' + name) ? JSON.parse(fs.readFileSync(home + '/' + name)) : fallback;
+const enabled = read('enabled.json', ['compass', 'plain']);
+const disabled = read('disabled.json', []);
+const entry = (name, dir) => ({ id: name + '@davekim917-bootstrap', name, enabled: enabled.includes(name),
+  installed: enabled.includes(name) || disabled.includes(name) || fs.existsSync(cacheOf(name)),
+  source: { type: 'local', path: repo + '/plugins/' + dir } });
+const plugins = [entry('compass', 'workflow-agents'), entry('plain', 'plain')];
+if (fs.existsSync(repo + '/plugins/fresh')) plugins.push(entry('fresh', 'fresh'));
+if (fs.existsSync(repo + '/plugins/quiet')) plugins.push(entry('quiet', 'quiet'));
+const market = { name: 'davekim917-bootstrap', path: repo + '/.agents/plugins/marketplace.json', plugins };
+const malformed = read('malformed.json', null);
+const hash = (f) => require('node:crypto').createHash('sha256').update(fs.readFileSync(f)).digest('hex');
 require('node:readline').createInterface({ input: process.stdin }).on('line', line => {
   const { id, method, params } = JSON.parse(line);
   const reply = { id, result: {} };
   if (method === 'plugin/list') {
-    if (fs.existsSync(home + '/plain')) market.plugins.push({name:'plain',id:'plain@davekim917-bootstrap',source:{type:'local',path:repo+'/plugins/plain'},enabled:true});
-    if (fs.existsSync(home + '/market-error')) reply.result = {marketplaces:[], marketplaceLoadErrors:[{marketplacePath:market.path, message:'catalog unavailable'}]};
-    else reply.result = {marketplaces:[market]};
+    if (fs.existsSync(home + '/list-fails')) process.exit(1);
+    if (fs.existsSync(home + '/no-market')) reply.result = {marketplaces:[], marketplaceLoadErrors:[]};
+    else if (fs.existsSync(home + '/market-error')) reply.result = {marketplaces:[], marketplaceLoadErrors:[{marketplacePath:market.path, message:'catalog unavailable'}]};
+    else reply.result = {marketplaces:[market], marketplaceLoadErrors:[]};
+    if (malformed?.entry) reply.result = {marketplaces:[{...market, plugins:[{...plugins[0], ...malformed.entry}, ...plugins.slice(1)]}], marketplaceLoadErrors:[]};
   }
   if (method === 'plugin/install') {
-    if (params.pluginName === 'plain') return console.log(JSON.stringify(reply));
-    if (params.marketplacePath !== market.path || params.pluginName !== plugin.name) process.exit(2);
+    const plugin = plugins.find((p) => p.name === params.pluginName);
+    if (params.marketplacePath !== market.path || !plugin) process.exit(2);
+    if (fs.existsSync(home + '/fail-install-' + plugin.name)) process.exit(3);
+    if (!enabled.includes(plugin.name)) fs.writeFileSync(home + '/enabled.json', JSON.stringify([...enabled, plugin.name]));
     if (fs.existsSync(home + '/fail-refresh')) process.exit(3);
-    fs.cpSync(source,cache,{recursive:true});
+    fs.cpSync(plugin.source.path, cacheOf(plugin.name), {recursive:true, filter:(from) => !fs.lstatSync(from).isSymbolicLink()});
+    if (plugin.name === 'fresh' && fs.existsSync(home + '/cache-link')) fs.symlinkSync('/bin/sh', cacheOf(plugin.name) + '/node_modules/.bin/dep');
+    if (plugin.name === 'fresh' && fs.existsSync(home + '/cache-drop')) fs.rmSync(cacheOf(plugin.name) + '/node_modules/dep/index.js');
+    if (plugin.name === 'fresh' && fs.existsSync(home + '/cache-tamper')) fs.writeFileSync(cacheOf(plugin.name) + '/hooks/run.json', 'tampered');
+    for (const [marker, target] of [['local-alias', '1.0.0'], ['dot-alias', '.']])
+      if (plugin.name === 'fresh' && fs.existsSync(home + '/' + marker)) { fs.rmSync(cacheOf(plugin.name) + '/../local', {force:true}); fs.symlinkSync(target, cacheOf(plugin.name) + '/../local'); }
+    if (fs.existsSync(home + '/cache-extra') && plugin.name === (fs.readFileSync(home + '/cache-extra', 'utf8') || 'fresh')) fs.writeFileSync(cacheOf(plugin.name) + '/extra', 'extra');
+    if (plugin.name === 'fresh' && !rows.some((row) => row.pluginId === plugin.id)) {
+      rows.push({ source: 'plugin', pluginId: plugin.id, key: plugin.id + ':hooks/run.json:session_start:0:0',
+        sourcePath: cacheOf('fresh') + '/hooks/run.json', enabled: true, trustStatus: 'untrusted',
+        isManaged: fs.existsSync(home + '/fresh-managed') });
+      fs.writeFileSync(file, JSON.stringify(rows));
+    }
     if (fs.existsSync(home + '/dirty')) fs.writeFileSync(source + '/hooks/handler.sh','changed');
+    if (fs.existsSync(home + '/bytecode')) { fs.mkdirSync(source + '/hooks/__pycache__', {recursive:true}); fs.writeFileSync(source + '/hooks/__pycache__/handler.cpython-312.pyc','compiled'); }
     if (fs.existsSync(home + '/advance')) require('node:child_process').execFileSync('git', ['-C', repo, '-c','user.name=Test','-c','user.email=test@example.org','commit','--allow-empty','-qm','next']);
   }
   if (method === 'hooks/list' || method === 'config/batchWrite') {
-    const content = require('node:crypto').createHash('sha256').update(fs.readFileSync(cache + '/hooks/handler.sh')).digest('hex');
-    rows[0].currentHash = 'sha256:' + '1'.repeat(64) + '/sha256:' + content;
+    for (const row of rows) {
+      const [name, market] = String(row.pluginId).split('@');
+      const handler = cacheOf(name) + '/hooks/handler.sh';
+      if (market === 'davekim917-bootstrap' && row.key.startsWith(row.pluginId + ':hooks/run.json:session_start:0:0') && fs.existsSync(handler))
+        row.currentHash = 'sha256:' + '1'.repeat(64) + '/sha256:' + hash(handler);
+    }
   }
   if (method === 'hooks/list') {
     if (fs.existsSync(home + '/requests')) fs.appendFileSync(home + '/reconciled','yes');
@@ -304,8 +347,11 @@ require('node:readline').createInterface({ input: process.stdin }).on('line', li
   if (method === 'config/read') {
     if (fs.existsSync(home + '/requests') && fs.existsSync(home + '/layer-failure')) process.exit(1);
     const state = fs.existsSync(home + '/state') ? JSON.parse(fs.readFileSync(home + '/state')) : {};
-    const config = {hooks:{state:fs.existsSync(home + '/other-layer') ? {} : state}};
-    reply.result = { config:{hooks:{state}}, layers: [{name:{type:'user',file:home + '/config.toml'}, version:'v1',config}] };
+    const choices = Object.fromEntries(disabled.map((name) => [name + '@davekim917-bootstrap', { enabled: false }]));
+    const config = {hooks:{state:fs.existsSync(home + '/other-layer') ? {} : state}, plugins: malformed && 'plugins' in malformed ? malformed.plugins : choices};
+    if (fs.existsSync(home + '/requests') && fs.existsSync(home + '/malformed-state')) config.hooks.state = { [rows[0].key]: { trusted_hash: 7 } };
+    const layers = fs.existsSync(home + '/no-user-layer') ? [] : [{name:{type:'user',file:home + '/config.toml'}, version:'v1',config}];
+    reply.result = { config:{hooks:{state}}, layers };
   }
   if (method === 'config/batchWrite') {
     fs.appendFileSync(home + '/requests', JSON.stringify(params) + '\\n');
@@ -379,13 +425,19 @@ enabled = true
       path.join(repo, '.agents/plugins/marketplace.json'),
       JSON.stringify({
         name: marketplace,
-        plugins: [{ name: 'compass', source: { source: 'local', path: './plugins/workflow-agents' } }],
+        plugins: [
+          { name: 'compass', source: { source: 'local', path: './plugins/workflow-agents' } },
+          { name: 'plain', source: { source: 'local', path: './plugins/plain' } },
+        ],
       }),
     );
     const plugin = path.join(repo, 'plugins/workflow-agents');
-    write(path.join(plugin, '.codex-plugin/plugin.json'), JSON.stringify({ hooks: './hooks/run.json' }));
+    write(
+      path.join(plugin, '.codex-plugin/plugin.json'),
+      JSON.stringify({ name: 'compass', hooks: './hooks/run.json' }),
+    );
     write(path.join(repo, '.gitignore'), 'node_modules/\n');
-    write(path.join(repo, 'plugins/plain/.codex-plugin/plugin.json'), '{}');
+    write(path.join(repo, 'plugins/plain/.codex-plugin/plugin.json'), JSON.stringify({ name: 'plain' }));
     write(path.join(plugin, 'hooks/run.json'), '{}');
     write(path.join(plugin, 'hooks/handler.sh'), 'merged');
     git('init', '-q', '-b', 'main');
@@ -427,7 +479,7 @@ esac`,
       ),
     ];
     fs.unlinkSync(path.join(dirs[3], 'plugins'));
-    const result = await refreshCodexHookTrust();
+    const result = (await refreshCodexHookTrust()).filter((r) => r.plugin.startsWith('Codex hook trust'));
     expect(result).toHaveLength(dirs.length);
     expect(
       result.every((r) => r.changed && r.error?.includes('compass@elsewhere') && r.error.includes('hooks.json:stop')),
@@ -516,10 +568,43 @@ esac`,
   it('ignores unrelated local settings, Claude dependencies and non-hook plugin files', async () => {
     write(path.join(repo, 'sample.local.json'), '{}');
     write(path.join(repo, 'plugins/workflow/hooks/node_modules/example'), 'dependency');
-    write(path.join(primary, 'plain'), '');
     write(path.join(repo, 'plugins/plain/extra'), 'scratch');
     const [result] = await refreshCodexHookTrust();
     expect(result.changed).toBe(true);
+  });
+
+  it('removes an ignored Python bytecode cache from a hook plugin, then trusts the refreshed hooks', async () => {
+    write(path.join(repo, '.git/info/exclude'), '__pycache__/\n');
+    const bytecode = path.join(repo, 'plugins/workflow-agents/hooks/__pycache__/handler.cpython-312.pyc');
+    write(bytecode, 'compiled');
+    const [result] = await refreshCodexHookTrust();
+    expect(result.error).not.toContain('Unexpected Bootstrap plugin file');
+    expect(result.changed).toBe(true);
+    expect(fs.existsSync(bytecode)).toBe(false);
+  });
+
+  it('refuses ignored bytecode that appears while the refresh copies the plugin', async () => {
+    write(path.join(repo, '.git/info/exclude'), '__pycache__/\n');
+    write(path.join(primary, 'bytecode'), '');
+    const [result] = await refreshCodexHookTrust();
+    expect(result.error).toContain('Unexpected Bootstrap plugin file');
+    expect(fs.existsSync(path.join(primary, 'requests'))).toBe(false);
+  });
+
+  it.each([
+    ['an ignored file in __pycache__ that is not bytecode', '__pycache__/notes.txt', true],
+    ['bytecode git does not ignore', '__pycache__/handler.cpython-312.pyc', false],
+  ])('still refuses %s', async (_why, name, ignored) => {
+    vi.stubEnv('GIT_CONFIG_GLOBAL', '/dev/null');
+    vi.stubEnv('GIT_CONFIG_NOSYSTEM', '1');
+    vi.stubEnv('XDG_CONFIG_HOME', path.join(tmp, 'xdg'));
+    if (ignored) write(path.join(repo, '.git/info/exclude'), '__pycache__/\n');
+    const stray = path.join(repo, 'plugins/workflow-agents/hooks', name);
+    write(stray, 'stray');
+    const [result] = await refreshCodexHookTrust();
+    expect(result.error).toContain('Unexpected Bootstrap plugin file');
+    expect(fs.existsSync(stray)).toBe(true);
+    expect(fs.existsSync(path.join(primary, 'requests'))).toBe(false);
   });
 
   it.each(['missing', 'symlink'])('refuses a %s canonical plugin file', async (kind) => {
@@ -549,6 +634,8 @@ esac`,
     ['readback', true, false],
     ['layer-failure', null, true],
     ['other-layer', false, true],
+    // A readback that cannot be parsed leaves the outcome unknown; it must never read as "not persisted".
+    ['malformed-state', null, true],
   ] as const)(
     'separates user-layer persistence and dispatch after lost acknowledgement (%s)',
     async (mode, changed, dispatching) => {
@@ -571,13 +658,600 @@ esac`,
     },
   );
 
-  it('does not grant first trust on the primary or transfer it from an untrusted primary', async () => {
+  it('grants first trust to a refreshed Bootstrap hook in the primary and a backup, and to nothing else', async () => {
     setupHome('.codex', 'untrusted');
     const backup = setupHome('.codex-secondary', 'untrusted');
+    const result = (await refreshCodexHookTrust()).filter((r) => r.plugin.startsWith('Codex hook trust'));
+    expect(result.map((r) => r.changed)).toEqual([true, true]);
+    for (const r of result) {
+      expect(r.error?.split('\n')).toEqual([
+        'compass@elsewhere:hooks/run.json:session_start:0:0: outside refreshed Bootstrap plugins (manual approval)',
+        'hooks.json:stop:0:0: outside refreshed Bootstrap plugins (manual approval)',
+      ]);
+    }
+    for (const dir of [primary, backup]) expect(Object.keys(trustWritten(dir))).toEqual([key]);
+    expect(log.info).toHaveBeenCalledWith(
+      'Codex hook trust granted',
+      expect.objectContaining({ home: backup, hook: key }),
+    );
+  });
+
+  const freshId = 'fresh@' + marketplace;
+  const freshKey = freshId + ':hooks/run.json:session_start:0:0';
+  function trustWritten(dir: string): Record<string, unknown> {
+    const file = path.join(dir, 'requests');
+    if (!fs.existsSync(file)) return {};
+    return Object.assign(
+      {},
+      ...fs
+        .readFileSync(file, 'utf8')
+        .trim()
+        .split('\n')
+        .map((line) => JSON.parse(line).edits[0].value),
+    );
+  }
+  function addFresh(files: Record<string, string> = {}, alreadyEnabled = false) {
+    const dir = path.join(repo, 'plugins/fresh');
+    write(path.join(dir, '.codex-plugin/plugin.json'), JSON.stringify({ name: 'fresh', hooks: './hooks/run.json' }));
+    write(path.join(dir, 'hooks/run.json'), '{}');
+    write(path.join(dir, 'hooks/handler.sh'), 'fresh');
+    for (const [name, content] of Object.entries(files)) write(path.join(dir, name), content);
+    const market = path.join(repo, '.agents/plugins/marketplace.json');
+    const manifest = JSON.parse(fs.readFileSync(market, 'utf8'));
+    manifest.plugins.push({ name: 'fresh', source: { source: 'local', path: './plugins/fresh' } });
+    write(market, JSON.stringify(manifest));
+    git('add', '.');
+    git('commit', '-qm', 'fresh');
+    write(path.join(home, 'main'), git('rev-parse', 'HEAD'));
+    if (alreadyEnabled) write(path.join(primary, 'enabled.json'), JSON.stringify(['compass', 'plain', 'fresh']));
+    return dir;
+  }
+  /** A planned plugin with no hooks, so only an install makes it reach the verifier. */
+  function addQuiet() {
+    const dir = path.join(repo, 'plugins/quiet');
+    write(path.join(dir, '.codex-plugin/plugin.json'), JSON.stringify({ name: 'quiet' }));
+    write(path.join(dir, 'skills/quiet/SKILL.md'), 'quiet');
+    const market = path.join(repo, '.agents/plugins/marketplace.json');
+    const manifest = JSON.parse(fs.readFileSync(market, 'utf8'));
+    manifest.plugins.push({ name: 'quiet', source: { source: 'local', path: './plugins/quiet' } });
+    write(market, JSON.stringify(manifest));
+    git('add', '.');
+    git('commit', '-qm', 'quiet');
+    write(path.join(home, 'main'), git('rev-parse', 'HEAD'));
+    return dir;
+  }
+  const quietCache = (dir: string) => path.join(dir, 'plugins/cache', marketplace, 'quiet/1.0.0');
+  const freshCache = (dir: string) => path.join(dir, 'plugins/cache', marketplace, 'fresh/1.0.0');
+
+  it('installs a planned plugin into every home that lacks it and trusts its hook on the first tick', async () => {
+    const independent = setupHome('.codex-sample-fallback', 'untrusted');
+    fs.unlinkSync(path.join(independent, 'plugins'));
+    const shared = setupHome('.codex-secondary', 'untrusted');
+    addFresh();
     const result = await refreshCodexHookTrust();
-    expect(result[0].error).toContain('no prior trust');
-    expect(result[1].error).toContain('no matching trusted primary hook');
-    for (const dir of [primary, backup]) expect(fs.existsSync(path.join(dir, 'requests'))).toBe(false);
+    expect(result.filter((r) => r.plugin.startsWith('Codex plugin install'))).toEqual([
+      { plugin: 'Codex plugin install', changed: false },
+      ...['.codex-sample-fallback', '.codex', '.codex-secondary'].map((name) => ({
+        plugin: 'Codex plugin install ' + name + ' ' + freshId,
+        changed: true,
+      })),
+    ]);
+    for (const dir of [primary, independent, shared]) {
+      expect(trustWritten(dir)).toHaveProperty([freshKey]);
+      expect(log.info).toHaveBeenCalledWith(
+        'Codex hook trust granted',
+        expect.objectContaining({ home: dir, hook: freshKey }),
+      );
+    }
+    expect(fs.readFileSync(path.join(freshCache(independent), 'hooks/handler.sh'), 'utf8')).toBe('fresh');
+    expect(fs.readFileSync(path.join(freshCache(primary), 'hooks/handler.sh'), 'utf8')).toBe('fresh');
+    const again = await refreshCodexHookTrust();
+    expect(again.some((r) => r.plugin.startsWith('Codex plugin install '))).toBe(false);
+    expect(again.every((r) => !r.changed)).toBe(true);
+  }, 30000);
+
+  it.each([
+    [
+      'the planner denies Bootstrap to Codex',
+      () => write(path.join(repo, '.nanoclaw-plugin.json'), JSON.stringify({ denySiblings: ['codex'] })),
+    ],
+    ['a person turned it off', () => write(path.join(primary, 'disabled.json'), JSON.stringify(['fresh']))],
+  ])('installs nothing when %s, and keeps refreshing what is installed', async (_why, arrange) => {
+    addFresh();
+    arrange();
+    const result = await refreshCodexHookTrust();
+    expect(result).toEqual([
+      expect.objectContaining({ plugin: 'Codex hook trust .codex', changed: true }),
+      { plugin: 'Codex plugin install', changed: false },
+      { plugin: 'Codex Bootstrap plugin checks', changed: false },
+    ]);
+    expect(fs.existsSync(freshCache(primary))).toBe(false);
+    expect(Object.keys(trustWritten(primary))).toEqual([key]);
+  });
+
+  it('reports a planned plugin the Bootstrap marketplace does not list, per home', async () => {
+    const backup = setupHome('.codex-secondary', 'untrusted');
+    write(path.join(repo, 'plugins/unlisted/.codex-plugin/plugin.json'), JSON.stringify({ name: 'unlisted' }));
+    const result = await refreshCodexHookTrust();
+    expect(result.find((r) => r.plugin === 'Codex plugin install')).toEqual({
+      plugin: 'Codex plugin install',
+      changed: false,
+      error: [
+        'Not installed: .codex unlisted (not in marketplace), .codex-secondary unlisted (not in marketplace)',
+        ...[backup, primary].map(
+          (dir) => 'unlisted: planned for Codex but missing from the Bootstrap marketplace in ' + path.basename(dir),
+        ),
+      ].join('\n'),
+    });
+  });
+
+  it('reports a home with no Bootstrap marketplace registered instead of skipping it quietly', async () => {
+    const backup = setupHome('.codex-secondary', 'untrusted');
+    write(path.join(backup, 'no-market'), '');
+    const result = await refreshCodexHookTrust();
+    expect(result.find((r) => r.plugin === 'Codex plugin install')).toEqual({
+      plugin: 'Codex plugin install',
+      changed: false,
+      error:
+        'Not installed: .codex-secondary (no Bootstrap marketplace)\nNo Bootstrap marketplace registered in .codex-secondary, so nothing is installed there',
+    });
+    fs.unlinkSync(path.join(backup, 'no-market'));
+    expect((await refreshCodexHookTrust()).find((r) => r.plugin === 'Codex plugin install')).toEqual({
+      plugin: 'Codex plugin install',
+      changed: false,
+    });
+  });
+
+  it.each([
+    ['changed bytes', 'cache-tamper', 'Codex plugin cache bytes differ from canonical main', true],
+    ['an extra file', 'cache-extra', 'Unexpected file in Codex plugin cache', true],
+    ['changed bytes', 'cache-tamper', 'Codex plugin cache bytes differ from canonical main', false],
+    ['an extra file', 'cache-extra', 'Unexpected file in Codex plugin cache', false],
+  ])(
+    'gives no trust to the plugin whose installed cache holds %s, and trusts the others (already enabled: %s)',
+    async (_why, marker, message, alreadyEnabled) => {
+      write(path.join(primary, marker), '');
+      addFresh({}, alreadyEnabled);
+      const result = await refreshCodexHookTrust();
+      expect(result.at(-1)).toEqual({
+        plugin: 'Codex Bootstrap plugin checks',
+        changed: false,
+        error: expect.stringContaining('.codex ' + freshId + ' left untrusted: ' + message),
+      });
+      expect(trustWritten(primary)).toHaveProperty([key]);
+      expect(trustWritten(primary)).not.toHaveProperty([freshKey]);
+    },
+  );
+
+  it.each([
+    ['accepts', 'local-alias', true, true],
+    ['refuses', 'dot-alias', false, true],
+    ['accepts', 'local-alias', true, false],
+    ['refuses', 'dot-alias', false, false],
+  ])(
+    '%s a version alias Codex links beside the installed version (%s, already enabled: %s)',
+    async (_verb, marker, accepted, alreadyEnabled) => {
+      write(path.join(primary, marker), '');
+      addFresh({}, alreadyEnabled);
+      const result = await refreshCodexHookTrust();
+      expect(trustWritten(primary)).toHaveProperty([key]);
+      if (accepted) expect(trustWritten(primary)).toHaveProperty([freshKey]);
+      else {
+        expect(result.at(-1)?.error).toContain(freshId + ' left untrusted: Unexpected link in Codex plugin cache');
+        expect(trustWritten(primary)).not.toHaveProperty([freshKey]);
+      }
+    },
+  );
+
+  it('installs a plugin without hooks only after verifying its source against canonical main', async () => {
+    write(path.join(addQuiet(), 'skills/quiet/SKILL.md'), 'tampered');
+    const [result] = await refreshCodexHookTrust();
+    expect(result.error).toContain('bytes differ from canonical main: plugins/quiet/skills/quiet/SKILL.md');
+    expect(fs.existsSync(quietCache(primary))).toBe(false);
+  });
+
+  it('reports a plugin without hooks whose installed cache does not match canonical main', async () => {
+    addQuiet();
+    write(path.join(primary, 'cache-extra'), 'quiet');
+    const result = await refreshCodexHookTrust();
+    expect(result.at(-1)).toEqual({
+      plugin: 'Codex Bootstrap plugin checks',
+      changed: false,
+      error: expect.stringMatching(/^Left out: \.codex quiet@davekim917-bootstrap \(cache\)\n/),
+    });
+    expect(result.some((r) => r.plugin === 'Codex plugin install .codex quiet@davekim917-bootstrap')).toBe(false);
+    expect(trustWritten(primary)).toHaveProperty([key]);
+  });
+
+  it('neither refreshes nor trusts a plugin its config turns off, even when the listing calls it enabled', async () => {
+    write(path.join(primary, 'disabled.json'), JSON.stringify(['compass']));
+    const result = await refreshCodexHookTrust();
+    expect(fs.readFileSync(path.join(cache, 'hooks/handler.sh'), 'utf8')).toBe('old');
+    expect(trustWritten(primary)).not.toHaveProperty([key]);
+    expect(result[0].changed).toBe(false);
+  });
+
+  it('notifies when a second planned plugin goes missing from the marketplace while the first still is', async () => {
+    write(path.join(repo, 'plugins/unlisted/.codex-plugin/plugin.json'), JSON.stringify({ name: 'unlisted' }));
+    const notify = vi.fn(async () => {});
+    vi.stubEnv('PLUGIN_UPDATE_NOTIFY_JID', 'slack:C123');
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'setInterval', 'clearInterval'] });
+    const installs = () =>
+      notify.mock.calls
+        .map((call) => String((call as unknown[])[1]))
+        .filter((text) => text.includes('- Codex plugin install:'));
+    try {
+      startPluginUpdater({ notify });
+      await vi.advanceTimersByTimeAsync(5 * 60 * 1000);
+      await vi.waitFor(() => expect(installs()).toHaveLength(1), { timeout: 20000 });
+      write(path.join(repo, 'plugins/unlisted2/.codex-plugin/plugin.json'), JSON.stringify({ name: 'unlisted2' }));
+      await vi.advanceTimersByTimeAsync(60 * 60 * 1000);
+      await vi.waitFor(() => expect(installs()).toHaveLength(2), { timeout: 20000 });
+      expect(installs()).toEqual([
+        expect.stringMatching(/^- Codex plugin install: Not installed: \.codex unlisted \(not in marketplace\)$/m),
+        expect.stringMatching(
+          /^- Codex plugin install: Not installed: \.codex unlisted \(not in marketplace\), \.codex unlisted2 \(not in marketplace\)$/m,
+        ),
+      ]);
+    } finally {
+      stopPluginUpdater();
+      vi.useRealTimers();
+    }
+  }, 60000);
+
+  it('reports no install a stopped run never checked, and the next tick catches its tampered cache', async () => {
+    const independent = setupHome('.codex-sample-fallback', 'untrusted');
+    fs.unlinkSync(path.join(independent, 'plugins'));
+    write(path.join(primary, 'fail-refresh'), '');
+    addFresh();
+    const stopped = await refreshCodexHookTrust();
+    expect(stopped[0]).toEqual({
+      plugin: 'Codex hook trust .codex',
+      changed: false,
+      error: expect.stringContaining('app-server exited'),
+    });
+    expect(stopped.some((r) => r.plugin.startsWith('Codex plugin install .'))).toBe(false);
+    write(path.join(freshCache(independent), 'extra'), 'tampered');
+    fs.unlinkSync(path.join(primary, 'fail-refresh'));
+    const next = await refreshCodexHookTrust();
+    expect(next.at(-1)).toEqual({
+      plugin: 'Codex Bootstrap plugin checks',
+      changed: false,
+      error: expect.stringContaining('.codex-sample-fallback ' + freshId + ' (cache)'),
+    });
+    expect(trustWritten(independent)).not.toHaveProperty([freshKey]);
+    expect(next.some((r) => r.plugin === 'Codex plugin install .codex-sample-fallback ' + freshId)).toBe(false);
+  });
+
+  it("reports none of a home's installs when a later one in the same run fails", async () => {
+    write(path.join(primary, 'enabled.json'), JSON.stringify(['compass']));
+    write(path.join(primary, 'fail-install-fresh'), '');
+    addFresh();
+    const result = await refreshCodexHookTrust();
+    expect(result.some((r) => r.plugin.startsWith('Codex plugin install .'))).toBe(false);
+    expect(result[0].error).toContain('app-server exited');
+  });
+
+  it('reports an enabled plugin without hooks whose cache does not match canonical main, with no install', async () => {
+    write(path.join(cache, '../../plain/1.0.0/extra'), 'tampered');
+    const result = await refreshCodexHookTrust();
+    expect(result.at(-1)).toEqual({
+      plugin: 'Codex Bootstrap plugin checks',
+      changed: false,
+      error: expect.stringMatching(/^Left out: \.codex plain@davekim917-bootstrap \(cache\)\n/),
+    });
+    expect(result.some((r) => r.plugin.startsWith('Codex plugin install .'))).toBe(false);
+    expect(trustWritten(primary)).toHaveProperty([key]);
+  });
+
+  it.each([
+    ['with the Bootstrap marketplace registered', false],
+    ['before the Bootstrap marketplace is registered', true],
+  ])('installs nothing when a home answers without its user config layer, %s', async (_when, noMarket) => {
+    const backup = setupHome('.codex-host-secondary', 'untrusted');
+    write(path.join(backup, 'no-user-layer'), '');
+    if (noMarket) write(path.join(backup, 'no-market'), '');
+    addFresh();
+    const result = await refreshCodexHookTrust();
+    expect(result).toEqual([
+      { plugin: 'Codex hook trust .codex', changed: false, error: expect.stringContaining('0 user layers for') },
+    ]);
+    expect(fs.existsSync(freshCache(primary))).toBe(false);
+  });
+
+  it("refreshes and trusts a plugin enabled only in a home that shares the primary's cache", async () => {
+    const shared = setupHome('.codex-secondary', 'untrusted');
+    write(path.join(primary, 'disabled.json'), JSON.stringify(['fresh']));
+    write(path.join(shared, 'enabled.json'), JSON.stringify(['compass', 'plain', 'fresh']));
+    addFresh();
+    await refreshCodexHookTrust();
+    expect(trustWritten(shared)).toHaveProperty([freshKey]);
+    expect(trustWritten(primary)).not.toHaveProperty([freshKey]);
+  });
+
+  it('confirms a single-hash hook a sync persisted after its acknowledgement was lost', () => {
+    const userRow = (dir: string, trustStatus: string) => {
+      const rows = JSON.parse(fs.readFileSync(path.join(dir, 'rows.json'), 'utf8'));
+      rows[4].trustStatus = trustStatus;
+      write(path.join(dir, 'rows.json'), JSON.stringify(rows));
+    };
+    userRow(primary, 'trusted');
+    const backup = setupHome('.codex-sample-fallback', 'untrusted');
+    fs.unlinkSync(path.join(backup, 'plugins'));
+    write(path.join(backup, 'lost-ack'), '');
+    const output = execFileSync(
+      process.execPath,
+      [path.resolve('container/skills/pr-review-loop/scripts/codex-hook-set.mjs'), '--sync', primary, backup],
+      { env: { ...process.env, CODEX_HOME: backup }, encoding: 'utf8' },
+    );
+    expect(output).toBe('user\thooks.json:stop:0:0\n');
+    expect(trustWritten(backup)).toEqual({
+      [path.join(backup, 'hooks.json') + ':stop:0:0']: { trusted_hash: handler },
+    });
+  });
+
+  it('reports no plugin-check outcome when verification stops the run part way', async () => {
+    write(path.join(primary, 'dirty'), '');
+    const result = await refreshCodexHookTrust();
+    expect(result).toEqual([
+      { plugin: 'Codex hook trust .codex', changed: false, error: expect.stringContaining('canonical main') },
+      { plugin: 'Codex plugin install', changed: false },
+    ]);
+  });
+
+  it('refuses a hook whose file resolves outside the plugin cache', () => {
+    write(path.join(primary, 'state'), '{}');
+    const outside = path.join(tmp, 'outside.json');
+    write(outside, '{}');
+    fs.rmSync(path.join(cache, 'hooks'), { recursive: true, force: true });
+    write(path.join(cache, 'hooks/handler.sh'), 'merged');
+    fs.symlinkSync(outside, path.join(cache, 'hooks/run.json'));
+    const output = execFileSync(
+      process.execPath,
+      [
+        path.resolve('container/skills/pr-review-loop/scripts/codex-hook-set.mjs'),
+        '--reviewed',
+        primary,
+        JSON.stringify([id]),
+      ],
+      { env: { ...process.env, CODEX_HOME: primary }, encoding: 'utf8' },
+    );
+    expect(JSON.parse(output).issues).toContain(key + ': outside refreshed Bootstrap plugins (manual approval)');
+    expect(fs.existsSync(path.join(primary, 'requests'))).toBe(false);
+  });
+
+  // Shapes are covered field by field in src/codex-discovery.test.ts; these rows prove discovery refuses before installing.
+  it.each([
+    [
+      'a plugin choice whose enabled is the string "false"',
+      { plugins: { [freshId]: { enabled: 'false' } } },
+      '.enabled is not a boolean',
+    ],
+    ['a Bootstrap entry with no id', { entry: { id: null } }, 'plugin 0 id is not a string'],
+  ])('installs nothing anywhere when a home answers discovery with %s', async (_shape, malformed, message) => {
+    const backup = setupHome('.codex-host-secondary', 'untrusted');
+    write(path.join(backup, 'malformed.json'), JSON.stringify(malformed));
+    addFresh();
+    expect(await refreshCodexHookTrust()).toEqual([
+      { plugin: 'Codex hook trust .codex', changed: false, error: expect.stringContaining(message) },
+    ]);
+    expect(fs.existsSync(freshCache(primary))).toBe(false);
+  });
+
+  it('fails loud on a home it cannot read, before installing into any home', async () => {
+    const backup = setupHome('.codex-host-secondary', 'untrusted');
+    write(path.join(backup, 'list-fails'), '');
+    addFresh();
+    const result = await refreshCodexHookTrust();
+    expect(result).toEqual([
+      { plugin: 'Codex hook trust .codex', changed: false, error: expect.stringContaining('.codex-host-secondary') },
+    ]);
+    expect(fs.existsSync(freshCache(primary))).toBe(false);
+    expect(fs.existsSync(path.join(primary, 'requests'))).toBe(false);
+  });
+
+  it('gives a planned plugin whose bytes differ from canonical main neither an install nor trust', async () => {
+    write(path.join(addFresh(), 'hooks/handler.sh'), 'tampered');
+    const [result, ...rest] = await refreshCodexHookTrust();
+    expect(result.error).toContain('bytes differ from canonical main: plugins/fresh/hooks/handler.sh');
+    expect(rest).toEqual([{ plugin: 'Codex plugin install', changed: false }]);
+    expect(fs.existsSync(freshCache(primary))).toBe(false);
+    expect(fs.existsSync(path.join(primary, 'requests'))).toBe(false);
+  });
+
+  it('names a newly installed plugin whose hook it could not trust', async () => {
+    write(path.join(primary, 'fresh-managed'), '');
+    addFresh();
+    const [result] = await refreshCodexHookTrust();
+    expect(result.error).toContain(
+      'Newly installed ' + freshId + ' left untrusted: ' + freshKey + ': unexpected hook state',
+    );
+    expect(trustWritten(primary)).not.toHaveProperty([freshKey]);
+  });
+
+  describe('a hook plugin with an npm lockfile and an ignored install beside it', () => {
+    const NPM_INSTALL = `#!/bin/sh
+echo "$PWD $*" >> "$FAKE_NPM_LOG"
+[ "$1" = ci ] && [ -f package-lock.json ] || exit 2
+mkdir -p node_modules/dep node_modules/.bin
+printf canonical > node_modules/dep/index.js
+ln -s ../dep/index.js node_modules/.bin/dep
+`;
+    function personInstall(dir: string, index = 'canonical') {
+      write(path.join(dir, 'node_modules/dep/index.js'), index);
+      fs.mkdirSync(path.join(dir, 'node_modules/.bin'));
+      fs.symlinkSync('../dep/index.js', path.join(dir, 'node_modules/.bin/dep'));
+    }
+    beforeEach(() => writeExecutable(path.join(tmp, 'bin/npm'), NPM_INSTALL));
+
+    it('installs and trusts it while the install matches a fresh install of the lockfile', async () => {
+      const dir = addFresh({ 'package.json': '{"name":"p"}', 'package-lock.json': PINNED_LOCK });
+      personInstall(dir);
+      const [result] = await refreshCodexHookTrust();
+      expect(result.changed).toBe(true);
+      expect(trustWritten(primary)).toHaveProperty([freshKey]);
+      expect(fs.readFileSync(path.join(freshCache(primary), 'node_modules/dep/index.js'), 'utf8')).toBe('canonical');
+      expect(npmCalls().length).toBeGreaterThan(0);
+      expect(npmCalls().every((call) => call.includes('ci --ignore-scripts') && !call.includes('bootstrap'))).toBe(
+        true,
+      );
+    });
+
+    it.each([
+      ['a retargeted link', 'cache-link', 'node_modules/.bin/dep'],
+      ['a missing file', 'cache-drop', 'node_modules/dep/index.js'],
+    ])('refuses a cached install with %s, naming why on its trust issue', async (_why, marker, entry) => {
+      const dir = addFresh({ 'package.json': '{"name":"p"}', 'package-lock.json': PINNED_LOCK });
+      personInstall(dir);
+      write(path.join(primary, marker), '');
+      const result = await refreshCodexHookTrust();
+      const reason =
+        'Codex plugin cache dependency install differs from its lockfile: ' + path.join(freshCache(primary), entry);
+      expect(result.at(-1)?.error).toContain('.codex ' + freshId + ' left untrusted: ' + reason);
+      expect(result[0].error).toContain(
+        freshKey + ': outside refreshed Bootstrap plugins (manual approval) (left out: ' + reason + ')',
+      );
+      expect(trustWritten(primary)).not.toHaveProperty([freshKey]);
+    });
+
+    // The plugin with the bad install gets nothing; compass's hook, updated in the same tick, is still trusted.
+    async function expectOnlyFreshLeftOut(message: string) {
+      const result = await refreshCodexHookTrust();
+      expect(result[0]).toMatchObject({ plugin: 'Codex hook trust .codex', changed: true });
+      expect(result.at(-1)).toEqual({
+        plugin: 'Codex Bootstrap plugin checks',
+        changed: false,
+        error: expect.stringContaining('plugins/fresh left out: ' + message),
+      });
+      expect(fs.readFileSync(path.join(cache, 'hooks/handler.sh'), 'utf8')).toBe('merged');
+      expect(trustWritten(primary)).toHaveProperty([key]);
+      expect(trustWritten(primary)).not.toHaveProperty([freshKey]);
+      expect(fs.existsSync(freshCache(primary))).toBe(false);
+    }
+
+    it.each([
+      [
+        'a changed file',
+        (dir: string) => write(path.join(dir, 'node_modules/dep/index.js'), 'tampered'),
+        'node_modules/dep/index.js',
+      ],
+      [
+        'an extra file',
+        (dir: string) => write(path.join(dir, 'node_modules/dep/extra.js'), 'extra'),
+        'node_modules/dep/extra.js',
+      ],
+      [
+        'a retargeted link',
+        (dir: string) => {
+          fs.unlinkSync(path.join(dir, 'node_modules/.bin/dep'));
+          fs.symlinkSync('/bin/sh', path.join(dir, 'node_modules/.bin/dep'));
+        },
+        'node_modules/.bin/dep',
+      ],
+    ])('leaves out only the plugin whose install has %s', async (_why, tamper, file) => {
+      const dir = addFresh({ 'package.json': '{"name":"p"}', 'package-lock.json': PINNED_LOCK });
+      personInstall(dir);
+      tamper(dir);
+      await expectOnlyFreshLeftOut('Bootstrap dependency install differs from its lockfile: plugins/fresh/' + file);
+    });
+
+    it('leaves out only the plugin whose install git does not ignore', async () => {
+      const dir = addFresh({
+        'package.json': '{"name":"p"}',
+        'package-lock.json': PINNED_LOCK,
+        '.gitignore': '!node_modules/\n',
+      });
+      personInstall(dir);
+      await expectOnlyFreshLeftOut('Bootstrap dependency install is not git-ignored: plugins/fresh/node_modules');
+    });
+
+    it('leaves out only the plugin whose lockfile pins a package without a sha512 integrity', async () => {
+      const dir = addFresh({ 'package.json': '{"name":"p"}', 'package-lock.json': REGISTRY_LOCK });
+      personInstall(dir);
+      await expectOnlyFreshLeftOut(
+        'Bootstrap dependency install refused: packages without their own sha512 integrity: node_modules/a',
+      );
+      expect(npmCalls()).toEqual([]);
+    });
+
+    it.each([
+      ['a bundled package', { inBundle: true }, 'packages without their own sha512 integrity: node_modules/a'],
+      [
+        'a package that bundles others',
+        { bundleDependencies: ['b'] },
+        'packages that bundle dependencies: node_modules/a',
+      ],
+    ])('leaves out only the plugin whose lockfile has %s', async (_why, extra, message) => {
+      const lock = JSON.parse(PINNED_LOCK);
+      Object.assign(lock.packages['node_modules/a'], extra);
+      const dir = addFresh({ 'package.json': '{"name":"p"}', 'package-lock.json': JSON.stringify(lock) });
+      personInstall(dir);
+      await expectOnlyFreshLeftOut('Bootstrap dependency install refused: ' + message);
+    });
+
+    it('leaves out only an installed plugin whose install cannot even be probed', async () => {
+      const dir = addFresh({ 'package.json': '{"name":"p"}', 'package-lock.json': PINNED_LOCK });
+      personInstall(dir);
+      write(path.join(primary, 'enabled.json'), JSON.stringify(['compass', 'plain', 'fresh']));
+      fs.chmodSync(dir, 0o600);
+      try {
+        await expectOnlyFreshLeftOut('EACCES: permission denied, lstat');
+      } finally {
+        fs.chmodSync(dir, 0o755);
+      }
+    });
+
+    it.each([
+      ['file', 'node_modules/dep/index.js'],
+      ['directory', 'node_modules/dep'],
+    ])('leaves out only the plugin whose install has an unreadable %s', async (_kind, entry) => {
+      const dir = addFresh({ 'package.json': '{"name":"p"}', 'package-lock.json': PINNED_LOCK });
+      personInstall(dir);
+      fs.chmodSync(path.join(dir, entry), 0o000);
+      try {
+        await expectOnlyFreshLeftOut('Bootstrap dependency install unreadable: EACCES');
+      } finally {
+        fs.chmodSync(path.join(dir, entry), 0o755);
+      }
+    });
+
+    it('notifies when a second plugin starts failing while the first still is', async () => {
+      const dir = addFresh({ 'package.json': '{"name":"p"}', 'package-lock.json': PINNED_LOCK });
+      personInstall(dir, 'tampered');
+      const notify = vi.fn(async () => {});
+      vi.stubEnv('PLUGIN_UPDATE_NOTIFY_JID', 'slack:C123');
+      vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'setInterval', 'clearInterval'] });
+      const checks = () =>
+        notify.mock.calls
+          .map((call) => String((call as unknown[])[1]))
+          .filter((text) => text.includes('Codex Bootstrap plugin checks'));
+      try {
+        startPluginUpdater({ notify });
+        await vi.advanceTimersByTimeAsync(5 * 60 * 1000);
+        await vi.waitFor(() => expect(checks()).toHaveLength(1), { timeout: 20000 });
+        write(path.join(primary, 'cache-extra'), 'compass');
+        await vi.advanceTimersByTimeAsync(60 * 60 * 1000);
+        await vi.waitFor(() => expect(checks()).toHaveLength(2), { timeout: 20000 });
+        expect(checks()).toEqual([
+          expect.stringMatching(/^- Codex Bootstrap plugin checks: Left out: plugins\/fresh \(dependency install\)$/m),
+          expect.stringContaining(
+            '- Codex Bootstrap plugin checks: Left out: .codex compass@' +
+              marketplace +
+              ' (cache), plugins/fresh (dependency install)',
+          ),
+        ]);
+      } finally {
+        stopPluginUpdater();
+        vi.useRealTimers();
+      }
+    }, 60000);
+
+    it('leaves out only the plugin whose lockfile npm would install from outside the registry', async () => {
+      const dir = addFresh({ 'package.json': '{"name":"p"}', 'package-lock.json': GIT_DEP_LOCK });
+      personInstall(dir);
+      await expectOnlyFreshLeftOut('Bootstrap dependency install refused: linked, workspace or non-registry packages');
+      expect(npmCalls()).toEqual([]);
+    });
   });
 
   it('reports persisted trust separately from failed dispatch readback and stops propagation', async () => {
@@ -589,6 +1263,8 @@ esac`,
         changed: true,
         error: expect.stringContaining('Trust persisted, dispatch unverified'),
       },
+      { plugin: 'Codex plugin install', changed: false },
+      { plugin: 'Codex Bootstrap plugin checks', changed: false },
     ]);
     expect(JSON.parse(fs.readFileSync(path.join(primary, 'rows.json'), 'utf8'))[0].trustStatus).toBe('trusted');
     expect(fs.existsSync(path.join(backup, 'requests'))).toBe(false);
@@ -608,12 +1284,14 @@ esac`,
     const before = fs.readFileSync(path.join(primary, 'rows.json'));
     expect(await refreshCodexHookTrust()).toEqual([
       { plugin: 'Codex hook trust .codex', changed: false, error: expect.stringContaining('version conflict') },
+      { plugin: 'Codex plugin install', changed: false },
+      { plugin: 'Codex Bootstrap plugin checks', changed: false },
     ]);
     expect(fs.readFileSync(path.join(primary, 'rows.json'))).toEqual(before);
     expect(fs.existsSync(path.join(primary, 'reconciled'))).toBe(true);
     expect(fs.existsSync(path.join(backup, 'requests'))).toBe(false);
     fs.unlinkSync(path.join(primary, 'reject'));
-    expect((await refreshCodexHookTrust()).map((result) => result.changed)).toEqual([true, true]);
+    expect((await refreshCodexHookTrust()).map((result) => result.changed)).toEqual([true, true, false, false]);
   });
 
   it('alerts on marketplaceLoadErrors before refreshing or writing any home', async () => {

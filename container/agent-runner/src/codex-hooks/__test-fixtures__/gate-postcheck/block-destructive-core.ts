@@ -39,3 +39,13 @@ export function runNanoclawGate(
   onStageError?.(new Error('no session DB in test'));
   return 'denied';
 }
+
+export function evaluateSelfApproval(): { action: 'allow' } {
+  return { action: 'allow' };
+}
+export function evaluateSnowflakeConnector(): { action: 'allow' } {
+  return { action: 'allow' };
+}
+export function evaluateGitCloneDestination(): { action: 'allow' } {
+  return { action: 'allow' };
+}

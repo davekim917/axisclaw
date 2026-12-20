@@ -144,6 +144,33 @@ export function listDeliveredSince(db: Database.Database, since: string, limit: 
     .all(since, limit) as DeliveredPost[];
 }
 
+export interface DeliveryRecord {
+  status: string;
+  platform_message_id: string | null;
+  delivered_at: string;
+}
+
+/** Any outcome, a NULL platform id included: `listDeliveredSince` sees only successful posts that carry one. */
+export function getDeliveryRecord(db: Database.Database, messageOutId: string): DeliveryRecord | null {
+  return (
+    (db
+      .prepare('SELECT status, platform_message_id, delivered_at FROM delivered WHERE message_out_id = ?')
+      .get(messageOutId) as DeliveryRecord | undefined) ?? null
+  );
+}
+
+export interface InboundMessageState {
+  status: string | null;
+  timestamp: string;
+}
+
+export function getInboundMessageState(db: Database.Database, id: string): InboundMessageState | null {
+  return (
+    (db.prepare('SELECT status, timestamp FROM messages_in WHERE id = ?').get(id) as InboundMessageState | undefined) ??
+    null
+  );
+}
+
 /**
  * THROWS on a DB too old to have `trigger`; callers decide what an unanswerable
  * probe means (today both fail closed to "has woken").

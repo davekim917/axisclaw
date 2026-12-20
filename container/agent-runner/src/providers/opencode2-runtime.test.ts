@@ -21,6 +21,8 @@ import './opencode2.js';
 import { ProviderRequestRejectedError } from './types.js';
 import { rules, InvalidOpenCode2Session } from './opencode2-session.js';
 import { openCode2Runtime } from './opencode2-runtime.js';
+import { OpenCode2StartupFailure } from './opencode2-lease.js';
+import { OpenCode2ServerUnconfirmed } from './opencode2-pool.js';
 
 const model = { id: 'test', providerID: 'sample', variant: 'low' };
 const sessionID = 'ses_sample';
@@ -598,6 +600,111 @@ describe('OpenCode 2 mailbox follow-ups', () => {
       _resetConfig();
     }
   }, 12000);
+  it.each([
+    ['an opener failure without cleanup evidence', 'lost'],
+    ['a close that never confirms', 'close'],
+    ['a startup failure whose server was reaped', 'reaped'],
+  ] as const)(
+    'ends the runner with the claim kept after %s, and a fresh runner answers it',
+    async (_name, row) => {
+      initTestSessionDb();
+      _setConfigForTest({ provider: 'opencode2' });
+      const ids = row === 'close' ? ['first', 'second', 'third'] : ['first', 'second'];
+      const delivered = event(delivery.type);
+      const f = fixture([connected, delivered, ended('<internal>ok</internal>'), done]);
+      let opened = 0;
+      const open = mock(async () => {
+        if (row === 'close' || ++opened > 1) return f.lease;
+        throw row === 'lost'
+          ? new Error('startup lost')
+          : new OpenCode2StartupFailure(new Error('startup error'), () => true);
+      });
+      const loop = (provider: ReturnType<typeof registered>, batches: string[]) => {
+        const query = provider.query.bind(provider);
+        let calls = 0;
+        provider.query = (request) => {
+          if (row === 'close' && calls++ === 1)
+            Object.assign(f.lease, {
+              signal: AbortSignal.abort(),
+              close: mock(async () => {
+                throw new Error('cleanup incomplete');
+              }),
+            });
+          const q = query(request);
+          Object.assign(delivered.data, { inboxID: q.initialPromptId });
+          q.end();
+          return q;
+        };
+        const stop = new AbortController();
+        let next = 1;
+        provider.onExchangeComplete = () => {
+          if (next < batches.length) pending(batches[next++]);
+          else stop.abort();
+        };
+        if (batches.length) pending(batches[0]);
+        return runPollLoop({
+          provider,
+          providerName: 'opencode2',
+          cwd: location.directory,
+          worktreeBaseline: null,
+          signal: AbortSignal.any([stop.signal, AbortSignal.timeout(3000)]),
+        }).then(
+          () => undefined,
+          (exit: unknown) => exit,
+        );
+      };
+      const acks = () =>
+        Object.fromEntries(
+          (
+            getOutboundDb().prepare('SELECT message_id, status FROM processing_ack').all() as {
+              message_id: string;
+              status: string;
+            }[]
+          ).map((ack) => [ack.message_id, ack.status]),
+        );
+      const chat = () =>
+        (
+          getOutboundDb().prepare("SELECT content FROM messages_out WHERE kind='chat' ORDER BY seq").all() as {
+            content: string;
+          }[]
+        ).map((message) => JSON.parse(message.content).text);
+      try {
+        const exit = await loop(registered(f, false, open), ids);
+        if (row === 'reaped') {
+          expect(exit).toBeUndefined();
+          expect(open).toHaveBeenCalledTimes(2);
+          expect(acks()).toEqual({ first: 'completed', second: 'completed' });
+          expect(chat()).toEqual(['Error: startup error']);
+          return;
+        }
+        const cause = row === 'lost' ? 'startup lost' : 'cleanup incomplete';
+        expect(exit).toBeInstanceOf(OpenCode2ServerUnconfirmed);
+        expect((exit as Error).message).toBe(
+          `OpenCode 2 will not start a server until the previous one is confirmed stopped: ${cause}`,
+        );
+        expect(open).toHaveBeenCalledTimes(1);
+        const kept = ids.at(-1)!;
+        expect(acks()).toEqual({
+          ...Object.fromEntries(ids.slice(0, -1).map((id) => [id, 'completed'])),
+          [kept]: 'processing',
+        });
+        expect(chat()).toEqual([`Error: ${cause}`]);
+
+        // The replacement container's runner starts with no unconfirmed server and gives the kept batch a real attempt.
+        const again = mock(async (): Promise<typeof f.lease> => {
+          throw new Error('startup lost again');
+        });
+        expect(await loop(registered(fixture(), false, again), [])).toBeUndefined();
+        expect(again).toHaveBeenCalledTimes(1);
+        expect(acks()[kept]).toBe('completed');
+        expect(chat()).toEqual([`Error: ${cause}`, 'Error: startup lost again']);
+      } finally {
+        closeSessionDb();
+        _resetConfig();
+      }
+    },
+    12000,
+  );
 });
 
 describe('registered OpenCode 2 query', () => {

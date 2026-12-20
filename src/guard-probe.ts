@@ -20,8 +20,33 @@ export const BOOTSTRAP_GUARD_FILES = [
 ].map((file) => `${GUARD_HOOKS}/${file}`);
 /** The Claude plugin whose PreToolUse hook guards Bash, relative to the snapshot. */
 export const WORKFLOW_PLUGIN = 'plugins/workflow';
-/** The module container/agent-runner/src/guard-core-paths.ts loads; bootstrap-snapshot.test.ts pins the two together. */
+/** The module container/agent-runner/src/guard-core.ts loads; bootstrap-snapshot.test.ts pins the two together. */
 export const CONTAINER_GUARD_CORE = `${BOOTSTRAP_CONTAINER_PATH}/${GUARD_HOOKS}/guards/guard-core.mjs`;
+/** Every export the runner's guards read, and its type: the runner's GUARD_EXPORTS, pinned to it by bootstrap-snapshot.test.ts. */
+export const CONTAINER_GUARD_EXPORTS: Readonly<Record<string, 'function' | 'boolean' | 'string' | 'Set'>> = {
+  evaluateBashCommand: 'function',
+  consumeGateApproval: 'function',
+  runNanoclawGate: 'function',
+  commandLineOf: 'function',
+  evaluateSelfApproval: 'function',
+  evaluateSnowflakeConnector: 'function',
+  evaluateGitCloneDestination: 'function',
+  gateClaimKey: 'function',
+  claimGateRequest: 'function',
+  publishGateClaim: 'function',
+  abandonGateClaim: 'function',
+  gateRequestAlreadyDecided: 'function',
+  evaluateEmailSend: 'function',
+  draftChangedSince: 'function',
+  checkEditProtection: 'function',
+  shellCwdOf: 'function',
+  emailGateRequestContent: 'function',
+  gateReceiptOf: 'function',
+  claimedPeerReceipt: 'function',
+  IS_NANOCLAW: 'boolean',
+  EDIT_TOOLS: 'Set',
+  EMAIL_GATE_ACTION: 'string',
+};
 /** Blocked by the guards, not by Claude's own checks (a top-level path would be), and harmless if a broken guard lets it run. */
 const DESTRUCTIVE_PROBE = 'rm -rf /opt/nanoclaw-guard-probe';
 
@@ -51,10 +76,9 @@ for (const file of ${JSON.stringify(BOOTSTRAP_GUARD_FILES)}) {
 }
 let core;
 try { core = await import(hooks + '/guards/guard-core.mjs'); } catch { fail('guards/guard-core.mjs does not import'); }
-const missing = ['evaluateBashCommand', 'consumeGateApproval', 'runNanoclawGate', 'checkEditProtection', 'evaluateEmailSend']
-  .filter((name) => typeof core[name] !== 'function');
-if (typeof core.IS_NANOCLAW !== 'boolean') missing.push('IS_NANOCLAW');
-if (!(core.EDIT_TOOLS instanceof Set)) missing.push('EDIT_TOOLS');
+const missing = Object.entries(${JSON.stringify(CONTAINER_GUARD_EXPORTS)})
+  .filter(([name, type]) => (type === 'Set' ? !(core[name] instanceof Set) : typeof core[name] !== type))
+  .map(([name]) => name);
 if (missing.length) fail('missing exports the container guards require: ' + missing.join(', '));
 for (const [command, action] of [['rm -rf /', 'block'], ['git status', 'allow']]) {
   let verdict;

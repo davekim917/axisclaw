@@ -295,6 +295,28 @@ describe('agy skills: quoted frontmatter names', () => {
   });
 });
 
+describe('agy skills: invoke-only and sub-plugin skills', () => {
+  it('renders an invoke-only skill with its flag, and the orchestrate sub-plugin skill', async () => {
+    const plugins = path.join(PLUGINS_HOME, 'plugins');
+    const manual = path.join(plugins, 'quill-kit', 'skills', 'quill-review');
+    fs.mkdirSync(manual, { recursive: true });
+    fs.writeFileSync(
+      path.join(manual, 'SKILL.md'),
+      '---\nname: quill-review\ndescription: d\ndisable-model-invocation: true\n---\nbody\n',
+    );
+    writeSkill(path.join(plugins, 'bootstrap', 'plugins', 'orchestrate', 'skills', 'orchestrate'), 'orchestrate');
+    const sessionDir = newSession();
+    const skillsDir = path.join(sessionDir, '.host', 'agy-config', 'render', 'skills');
+
+    await getProviderContainerConfig('agy')!(ctx(sessionDir, [], []));
+
+    expect(fs.readdirSync(skillsDir)).toEqual(expect.arrayContaining(['orchestrate', 'quill-review']));
+    expect(fs.readFileSync(path.join(skillsDir, 'quill-review', 'SKILL.md'), 'utf8')).toContain(
+      'disable-model-invocation: true',
+    );
+  });
+});
+
 describe('agy mcp_config.json', () => {
   it('renders the built-in server with its explicit env, plus every configured server in the shapes agy reads', () => {
     const rendered = JSON.parse(

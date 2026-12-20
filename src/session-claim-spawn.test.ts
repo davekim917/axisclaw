@@ -1064,7 +1064,13 @@ describe('claim-first spawn', () => {
           .mock.calls.filter(([text]) => String(text).startsWith('Container exited'))
           .map(([text, context]) => ({ at, text, context })),
       );
-      expect(exits).toEqual([{ at: level, text: message, context: expect.objectContaining({ code }) }]);
+      expect(exits).toEqual([
+        {
+          at: level,
+          text: message,
+          context: expect.objectContaining({ code, ...(level === 'warn' && { stderrTail: [stderr?.trim()] }) }),
+        },
+      ]);
       expect(exits[0].context).toEqual(
         labelled
           ? expect.objectContaining({

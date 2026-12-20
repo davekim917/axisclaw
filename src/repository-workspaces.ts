@@ -5,7 +5,6 @@
  * only the resulting topic root, canonical `.git`, pin, and stable lock mounts;
  * they never choose a workgroup or canonical host path themselves.
  */
-import { execFileSync } from 'child_process';
 import { createHash } from 'crypto';
 import fs from 'fs';
 import path from 'path';
@@ -13,7 +12,7 @@ import path from 'path';
 import { readCanonicalCommondir, type CanonicalCommondirState } from './canonical-git-commondir.js';
 import { DATA_DIR } from './config.js';
 import { ensureLockFile, withFileLock } from './file-lock.js';
-import { safeGitArgs, safeGitEnv } from './safe-git.js';
+import { safeGitConfigList } from './safe-git.js';
 import { writeFileAtomic } from './fs-safety.js';
 
 const SAFE_SEGMENT = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
@@ -402,22 +401,45 @@ function containedNormalCloneProblem(repoPath: string, root: string): { reason: 
       commondir: true,
     };
   }
-  let bare: string;
+  // Read once, compared exactly, for what decides how Git sets up the repository: not bare, no work tree elsewhere,
+  // no include, no extension, format 0 or 1, each as the host template writes it. Other keys are not judged here.
+  const config = path.join(gitDir, 'config');
+  let entries: Array<[string, string]>;
   try {
-    bare = execFileSync('git', safeGitArgs(['-C', repoPath, 'rev-parse', '--is-bare-repository']), {
-      encoding: 'utf8',
-      env: safeGitEnv(),
-      stdio: ['ignore', 'pipe', 'pipe'],
-      timeout: 10_000,
-    }).trim();
+    entries = safeGitConfigList(config).map(([key, value]) => [key.toLowerCase(), value]);
   } catch (error) {
     return {
-      reason: `canonical repository could not be probed by Git: ${repoPath}: ${describeError(error)}`,
+      reason: `canonical repository config could not be read: ${repoPath}: ${describeError(error)}`,
       commondir: false,
     };
   }
-  if (bare !== 'false') return { reason: `canonical repository is not a normal clone: ${repoPath}`, commondir: false };
+  const refuse = (why: string) => ({ reason: `canonical repository config ${why}: ${repoPath}`, commondir: false });
+  if (entries.some(([key]) => key === 'include.path' || key.startsWith('includeif.'))) {
+    return refuse('includes other files');
+  }
+  if (entries.some(([key]) => key.startsWith('extensions.'))) return refuse('names a repository extension');
+  // Git changes directory to it during setup: a canonical's work tree is its own directory, never a configured one.
+  if (entries.some(([key]) => key === 'core.worktree')) return refuse('names a work tree');
+  const values = (key: string) => entries.filter(([name]) => name === key).map(([, value]) => value);
+  const bare = values('core.bare');
+  if (bare.length > 1 || (bare.length === 1 && bare[0] !== 'false')) return refuse('does not say core.bare = false');
+  const version = values('core.repositoryformatversion');
+  if (version.length > 1 || (version.length === 1 && version[0] !== '0' && version[0] !== '1')) {
+    return refuse('has a repository format other than 0 or 1');
+  }
   return null;
+}
+
+/** The discovery probe's verdict on one canonical, from its files alone: why it is not served, or null. */
+export function canonicalRepositoryProblem(
+  workgroupId: string,
+  repo: string,
+  dataDir: string = DATA_DIR,
+): string | null {
+  assertWorkgroupId(workgroupId);
+  assertRepositoryName(repo);
+  const workgroupRoot = path.join(repositoriesRoot(dataDir), workgroupId);
+  return containedNormalCloneProblem(path.join(workgroupRoot, repo), workgroupRoot)?.reason ?? null;
 }
 
 /**

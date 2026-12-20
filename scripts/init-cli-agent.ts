@@ -106,7 +106,7 @@ async function main(): Promise<void> {
   // 2. Agent group + filesystem.
   const folder = args.folder || `cli-with-${normalizeName(args.displayName)}`;
   const pickedProvider = process.env.NANOCLAW_PICKED_PROVIDER?.trim().toLowerCase();
-  const { ag, created } = await findOrCreateAgentGroup(folder, args.agentName, now);
+  const { ag, created } = await findOrCreateAgentGroup(folder, args.agentName, now, pickedProvider);
   initGroupFilesystem(ag, {
     instructions:
       `# ${args.agentName}\n\n` +

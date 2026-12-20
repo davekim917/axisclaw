@@ -654,6 +654,22 @@ else
   bad "no orphan marker file was created for the dropped stash pin" "$(find "$BACKUPS/.git-safety-refs" 2>/dev/null)"
 fi
 
+# ═══ With two live stashes, neither pin is marked orphaned ═══
+new_fixture
+echo one >> "$NCDIR/README.md"
+git -C "$NCDIR" stash push -q -m "selfcheck stash one"
+echo two >> "$NCDIR/README.md"
+git -C "$NCDIR" stash push -q -m "selfcheck stash two"
+STASH_ONE=$(git -C "$NCDIR" rev-parse 'refs/stash@{1}')
+STASH_TWO=$(git -C "$NCDIR" rev-parse refs/stash)
+run_safety
+run_safety
+if [ -e "$BACKUPS/.git-safety-refs/nanoclaw/stash-$STASH_ONE" ] || [ -e "$BACKUPS/.git-safety-refs/nanoclaw/stash-$STASH_TWO" ]; then
+  bad "a live stash pin was marked orphaned while two stashes exist" "$(find "$BACKUPS/.git-safety-refs" 2>/dev/null)"
+else
+  ok "with two live stashes, neither pin is marked orphaned"
+fi
+
 # ═══ GIT_OPTIONAL_LOCKS=0 is honored (no incidental .git/index rewrite) ═══
 new_fixture
 echo '{"a":2}' > "$G/foo/container.json"

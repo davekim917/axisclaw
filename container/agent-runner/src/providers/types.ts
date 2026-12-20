@@ -211,6 +211,13 @@ export interface QueryInput extends PromptOrigin {
   ultracode?: boolean;
 
   speedTier?: CodexSpeedTier;
+
+  /**
+   * Keep subagents and shell commands in the foreground, so the query's `result` comes after the work its turn
+   * delegated. Set for task runs, whose one outcome record is taken from that result. On Claude, Monitor and MCP
+   * tasks can still outlive the turn. Providers that never background work ignore it.
+   */
+  foregroundOnly?: boolean;
 }
 
 export { ProviderAdmissionDeferredError, ProviderRequestRejectedError } from '../provider-request-errors.js';

@@ -630,14 +630,13 @@ describe('buildSessionServicesSnapshot', () => {
       additionalMounts: [],
       skills: 'all',
       tools: [],
-      excludeMcpServers: ['exa', 'deepwiki', 'context7', 'pocket', 'granola'],
+      excludeMcpServers: ['exa', 'deepwiki', 'pocket', 'granola'],
     });
 
     const names = (await buildSessionServicesSnapshot(ag.id)).services.map((service) => service.name);
 
     expect(names).not.toContain('Exa');
     expect(names).not.toContain('DeepWiki');
-    expect(names).not.toContain('Context7');
     expect(names).not.toContain('Pocket');
     expect(names).not.toContain('Granola');
   });
@@ -759,7 +758,7 @@ describe('buildSessionServicesSnapshot', () => {
     } as Parameters<typeof writeContainerConfig>[1]);
 
     const snapshot = await buildSessionServicesSnapshot(ag.id, OWNER_SAFE_MG);
-    const universals = ['Pocket', 'Exa', 'Context7', 'DeepWiki', 'Granola'];
+    const universals = ['Pocket', 'Exa', 'DeepWiki', 'Granola'];
 
     // Structure first: the fleet universals are marked retained, a
     // group-specific server is not, and the derived block sits BEFORE the
@@ -1387,7 +1386,7 @@ describe('buildSessionServicesSnapshot', () => {
       const byName = (name: string) => snapshot.services.find((s) => s.name === name);
 
       // Nothing threw, and every fleet universal is still here.
-      for (const universal of ['Pocket', 'Exa', 'Context7', 'DeepWiki', 'Granola']) {
+      for (const universal of ['Pocket', 'Exa', 'DeepWiki', 'Granola']) {
         expect(byName(universal), universal).toBeDefined();
       }
       // A bad `description` falls back to the generic line, as an absent one does.
@@ -1460,7 +1459,6 @@ describe('buildSessionServicesSnapshot', () => {
     );
     expect(services.find((s) => s.name === 'DeepWiki')?.mcpNamespace).toBe('mcp__deepwiki__*');
     expect(services.find((s) => s.name === 'Granola')?.useFor).toContain('Meeting transcripts + notes');
-    expect(services.find((s) => s.name === 'Context7')?.useFor).toContain('Live library / framework / SDK / API docs');
   });
 
   it('test_capability_and_parity_output_omit_legacy_gitnexus_field', async () => {

@@ -52,6 +52,9 @@ describe('detectCodexChildAgentQuotaFailure — the multi_agent_v2 injected-mess
       'usage limit reached for this account',
       'Purchase more credits to continue.',
       'You have hit your usage limit.',
+      'Your workspace is out of credits. Ask your workspace owner to refill in order to continue.',
+      "You're out of credits. Add credits to continue.",
+      'You hit your spend cap set in your workspace. Increase your spend cap to continue.',
     ]) {
       expect(
         detectCodexChildAgentQuotaFailure({ type: 'agentMessage', text: framedChildError(phrasing) }),
@@ -124,6 +127,15 @@ describe('detectCodexChildAgentQuotaFailure — false-positive guard', () => {
       detectCodexChildAgentQuotaFailure({
         type: 'agentMessage',
         text: `The app-server throws: "${REAL_QUOTA_SENTENCE}" — that string is what CODEX_USAGE_LIMIT_RE keys on.`,
+      }),
+    ).toBeNull();
+  });
+
+  it('does not fire on prose quoting the out-of-credits error verbatim', () => {
+    expect(
+      detectCodexChildAgentQuotaFailure({
+        type: 'agentMessage',
+        text: 'The container log said "ERROR: Your workspace is out of credits. Ask your workspace owner to refill in order to continue."',
       }),
     ).toBeNull();
   });

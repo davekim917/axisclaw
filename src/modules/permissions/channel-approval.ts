@@ -56,6 +56,7 @@ import { channelNameProvenance, getMessagingGroup, updateMessagingGroup } from '
 import { getDeliveryAdapter } from '../../delivery.js';
 import { groupFolderExistsOnDisk } from '../../group-folder.js';
 import { initGroupFilesystem } from '../../group-init.js';
+import { assertDefaultProviderSelectable } from '../../db/container-configs.js';
 import { log } from '../../log.js';
 import { conversationDisplayName, formatParticipantList } from '../../channels/adapter.js';
 import type { ChannelConversation, InboundEvent } from '../../channels/adapter.js';
@@ -489,6 +490,7 @@ const FOLDER_ALLOCATION_ATTEMPTS = 5;
  * operator's agent), so the loser re-runs allocation to the next suffix.
  */
 export async function createNewAgentGroup(name: string): Promise<AgentGroup> {
+  assertDefaultProviderSelectable();
   const baseFolder = toFolder(name);
   let folder = baseFolder;
   let suffix = 2;

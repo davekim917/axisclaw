@@ -33,3 +33,15 @@ export function runNanoclawGate(
 ): 'approved' | 'denied' | 'timeout' {
   return 'denied';
 }
+
+export function evaluateSelfApproval(command: string): { action: 'allow' | 'block'; reason?: string } {
+  return command.includes('STUB_SELF_APPROVAL') ? { action: 'block', reason: 'stub self-approval' } : { action: 'allow' };
+}
+
+export function evaluateSnowflakeConnector(command: string): { action: 'allow' | 'block'; reason?: string } {
+  return command.includes('STUB_SNOWFLAKE') ? { action: 'block', reason: 'stub snowflake connector' } : { action: 'allow' };
+}
+
+export function evaluateGitCloneDestination(command: string): { action: 'allow' | 'block'; reason?: string } {
+  return command.includes('STUB_GIT_CLONE') ? { action: 'block', reason: 'stub git clone' } : { action: 'allow' };
+}

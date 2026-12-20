@@ -99,6 +99,9 @@ IMAGE_SAVED_BACKUP_REF=""
 # not in here — it restarts last, under its own guard.
 RESTART_ATTEMPTED_UNITS=""
 COMMIT_RESTORED=0
+SPAWN_CANDIDATE_IMAGE=""
+CANDIDATE_BUILT=0
+CANDIDATE_PROMOTED=0
 
 # The operator-facing deploy status, written by a JSON encoder rather than a
 # `printf '{"status":"%s"…}'` template. `error` carries a unit id at the
@@ -248,12 +251,39 @@ snapshot_dir() {
   mv "$tmp" "${name}.pre-deploy"
 }
 
+# The image the deploy built goes live only here, immediately before the restart, so the running host spawns the image
+# matching the runner source it booted with until then. The retag and the pointer move together inside promote.
+promote_candidate_image() {
+  node_modules/.bin/tsx scripts/check-guard-bundle.ts promote "$SPAWN_CANDIDATE_IMAGE" >> "$LOG" 2>&1 || return 1
+  CANDIDATE_PROMOTED=1
+  docker image rm "$SPAWN_CANDIDATE_IMAGE" >> "$LOG" 2>&1 || true
+}
+
+# Undoes promote_candidate_image with this deploy's own code, before the rollback below resets the checkout to a commit
+# that may not know how. The pointer goes back after the image, the order spawns can follow. The saved image goes back
+# whether or not promote ran: a running host from before boot baselines rebuilds the spawn tag itself when a pull moves
+# its deps, and after the checkout reset its watcher finds that image current and builds nothing.
+demote_candidate_image() {
+  if [ -n "$IMAGE_SAVED_BASE" ]; then
+    docker tag "${IMAGE_SAVED_BACKUP_REF:-${IMAGE_SAVED_BASE}:pre-deploy}" "${IMAGE_SAVED_REF:-${IMAGE_SAVED_BASE}:latest}" >> "$LOG" 2>&1 \
+      || echo "$(date -u '+%Y-%m-%dT%H:%M:%SZ') Rollback could not retag the previous agent image" >> "$LOG"
+  fi
+  if [ "$CANDIDATE_PROMOTED" = "1" ] && ! node_modules/.bin/tsx scripts/check-guard-bundle.ts restore >> "$LOG" 2>&1; then
+    echo "$(date -u '+%Y-%m-%dT%H:%M:%SZ') Rollback could not restore the previous guard snapshot pointer; the host validates its image again at the next spawn" >> "$LOG"
+  fi
+}
+
 restore_before_restart() {
   local exit_code="$?" restored=""
   trap - EXIT HUP INT TERM
 
   if [ "$ROLLBACK_READY" != "1" ] || [ "$DEPLOY_HANDOFF" = "1" ]; then
     exit "$exit_code"
+  fi
+
+  demote_candidate_image
+  if [ "$CANDIDATE_BUILT" = "1" ]; then
+    docker image rm "$SPAWN_CANDIDATE_IMAGE" >> "$LOG" 2>&1 || true
   fi
 
   # The service is still running the old build. Put its on-disk artifacts back
@@ -303,9 +333,6 @@ restore_before_restart() {
     done
   fi
 
-  if [ -n "$IMAGE_SAVED_BASE" ]; then
-    docker tag "${IMAGE_SAVED_BACKUP_REF:-${IMAGE_SAVED_BASE}:pre-deploy}" "${IMAGE_SAVED_REF:-${IMAGE_SAVED_BASE}:latest}" >> "$LOG" 2>&1 || true
-  fi
   rm -f data/deploy-rollback.json data/deploy-rollback.json.tmp data/deploy-boot-attempts.json
   echo "$(date -u '+%Y-%m-%dT%H:%M:%SZ') Pre-restart rollback restored ${restored:-nothing}" >> "$LOG"
   exit "$exit_code"
@@ -552,17 +579,23 @@ resolve_spawn_image() {
       const tag = hasTag ? ref.slice(lastColon + 1) : "latest";
       const backupTag = tag === "pre-deploy" ? "pre-deploy-backup" : "pre-deploy";
       const backupRef = `${base}:${backupTag}`;
-      if (!ref || !base || !tag || backupRef === ref || [ref, base, tag, backupRef].some(hasCtrlOrWs)) {
-        fail(`invalid spawn image resolution (ref=${JSON.stringify(ref)}, backup=${JSON.stringify(backupRef)})`);
+      const candidateTag = tag === "deploy-candidate" ? "deploy-candidate-next" : "deploy-candidate";
+      const candidateRef = `${base}:${candidateTag}`;
+      if (
+        !ref || !base || !tag || new Set([ref, backupRef, candidateRef]).size !== 3
+        || [ref, base, tag, backupRef, candidateRef].some(hasCtrlOrWs)
+      ) {
+        fail(`invalid spawn image resolution (ref=${JSON.stringify(ref)}, backup=${JSON.stringify(backupRef)}, candidate=${JSON.stringify(candidateRef)})`);
       }
-      process.stdout.write(`${ref}\t${base}\t${tag}\t${backupRef}\n`);
+      process.stdout.write(`${ref}\t${base}\t${tag}\t${backupRef}\t${candidateRef}\n`);
     '
 }
 
 if ! RESOLVE_OUT="$(resolve_spawn_image 2>> "$LOG")" \
-  || ! IFS=$'\t' read -r SPAWN_IMAGE SPAWN_IMAGE_BASE SPAWN_TAG SPAWN_BACKUP_IMAGE <<< "$RESOLVE_OUT" \
+  || ! IFS=$'\t' read -r SPAWN_IMAGE SPAWN_IMAGE_BASE SPAWN_TAG SPAWN_BACKUP_IMAGE SPAWN_CANDIDATE_IMAGE <<< "$RESOLVE_OUT" \
   || [ -z "$SPAWN_IMAGE" ] || [ -z "$SPAWN_IMAGE_BASE" ] || [ -z "$SPAWN_BACKUP_IMAGE" ] \
-  || [ "$SPAWN_BACKUP_IMAGE" = "$SPAWN_IMAGE" ]; then
+  || [ -z "$SPAWN_CANDIDATE_IMAGE" ] || [ "$SPAWN_BACKUP_IMAGE" = "$SPAWN_IMAGE" ] \
+  || [ "$SPAWN_CANDIDATE_IMAGE" = "$SPAWN_IMAGE" ]; then
   write_status "failed" "container image" "could not resolve CONTAINER_IMAGE from dist/config.js — check deploy.log"
   exit 1
 fi
@@ -580,7 +613,7 @@ else
 fi
 if [ -n "$CONTAINER_CHANGES" ]; then
   # Keep the current spawn image reachable for the crash guard's rollback:
-  # the rebuild replaces SPAWN_IMAGE, so retag it to a distinct backup tag first.
+  # the promotion below replaces SPAWN_IMAGE, so retag it to a distinct backup tag first.
   # Record that THIS deploy saved it — the guard must never retag a stale tag
   # from an older deploy.
   if docker inspect "$SPAWN_IMAGE" >/dev/null 2>&1; then
@@ -592,9 +625,13 @@ if [ -n "$CONTAINER_CHANGES" ]; then
     IMAGE_SAVED_REF="$SPAWN_IMAGE"
     IMAGE_SAVED_BACKUP_REF="$SPAWN_BACKUP_IMAGE"
   fi
-  echo "$(date -u '+%Y-%m-%dT%H:%M:%SZ') Container changed (or image unlabeled), rebuilding ${SPAWN_IMAGE}..." >> "$LOG"
+  # The running host keeps spawning SPAWN_IMAGE until promote_candidate_image moves it, right before the restart:
+  # its agent-runner source and deps are the ones it booted with, and the new image's are not.
+  # SPAWN_TAG, not the candidate tag, is what build.sh stamps the image's retention role from.
+  echo "$(date -u '+%Y-%m-%dT%H:%M:%SZ') Container changed (or image unlabeled), building ${SPAWN_CANDIDATE_IMAGE}..." >> "$LOG"
   write_status "running" "container build" ""
-  if ! CONTAINER_IMAGE_REF="$SPAWN_IMAGE" ./container/build.sh "$SPAWN_TAG" >> "$LOG" 2>&1; then
+  CANDIDATE_BUILT=1
+  if ! CONTAINER_IMAGE_REF="$SPAWN_CANDIDATE_IMAGE" ./container/build.sh "$SPAWN_TAG" >> "$LOG" 2>&1; then
     write_status "failed" "container build" "Container image build failed"
     exit 1
   fi
@@ -602,7 +639,9 @@ fi
 
 # Every container spawned after the restart mounts the bootstrap guard snapshot, validated on the image just built.
 write_status "running" "guard snapshot" ""
-if ! node_modules/.bin/tsx scripts/check-guard-bundle.ts >> "$LOG" 2>&1; then
+GUARD_GATE_ARGS=()
+if [ "$CANDIDATE_BUILT" = "1" ]; then GUARD_GATE_ARGS=(--image "$SPAWN_CANDIDATE_IMAGE"); fi
+if ! node_modules/.bin/tsx scripts/check-guard-bundle.ts "${GUARD_GATE_ARGS[@]}" >> "$LOG" 2>&1; then
   write_status "failed" "guard snapshot" "no bootstrap guard snapshot passed validation on the agent image — check deploy.log"
   exit 1
 fi
@@ -656,6 +695,16 @@ echo "$(date -u '+%Y-%m-%dT%H:%M:%SZ') Build complete, restarting..." >> "$LOG"
 # guard gets armed at all; the manifest that arms it is written further down,
 # after the sibling restarts it has to record. Read the diff HERE, while
 # PRE_COMMIT and HEAD are both still what the checks below assume.
+# The candidate's gate again: the bootstrap checkout can move during the drain wait, and promoting the first gate's
+# pointer would then replace the snapshot the running host published for the newer commit. Nothing moved costs no
+# validation. It runs before the last drain check below, so a validation it does run cannot widen that window.
+if [ "$CANDIDATE_BUILT" = "1" ]; then
+  write_status "running" "guard snapshot recheck" ""
+  if ! node_modules/.bin/tsx scripts/check-guard-bundle.ts --image "$SPAWN_CANDIDATE_IMAGE" >> "$LOG" 2>&1; then
+    write_status "failed" "guard snapshot recheck" "the bootstrap guard snapshot no longer passes on the built image — check deploy.log"
+    exit 1
+  fi
+fi
 MIGRATION_CHANGES=$(git diff --name-only "$PRE_COMMIT" HEAD -- src/db/migrations/ 2>/dev/null)
 if tracked_changes; then
   write_status "failed" "pre-restart" "tracked source changed during deploy — restart refused to preserve customizations"
@@ -813,6 +862,14 @@ if [ -z "$MIGRATION_CHANGES" ]; then
 else
   echo "$(date -u '+%Y-%m-%dT%H:%M:%SZ') Crash guard NOT armed: deploy ships migrations ($(echo "$MIGRATION_CHANGES" | head -3 | tr '\n' ' '))" >> "$LOG"
   rm -f data/deploy-rollback.json
+fi
+
+if [ "$CANDIDATE_BUILT" = "1" ]; then
+  write_status "running" "image promotion" ""
+  if ! promote_candidate_image; then
+    write_status "failed" "image promotion" "could not make the built image and its guard snapshot the spawn image's — restored the previous image"
+    exit 1
+  fi
 fi
 
 # Write success status BEFORE restart — systemctl restart kills this script's

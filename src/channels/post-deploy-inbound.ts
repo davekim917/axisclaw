@@ -10,6 +10,7 @@ import path from 'path';
 import type { Logger } from 'chat';
 
 import { REPO_ROOT } from '../config.js';
+import type { ProbeRunSummary } from '../fleet-probe-report.js';
 import { log } from '../log.js';
 import { atomicJson } from '../repository-workspaces.js';
 
@@ -153,6 +154,11 @@ export interface PostDeployReport {
   /** Whether this boot followed a successful `deploy.sh`, or was a manual, crash or hot-patch restart. */
   afterDeploy: boolean;
   platforms: PlatformReport[];
+  /**
+   * End-to-end turns on the test agent groups after this boot; `null` until they finish. They enter through the CLI
+   * channel, so they say nothing about a platform's inbound and never change a platform verdict.
+   */
+  probes: ProbeRunSummary | null;
 }
 
 export interface PostDeployCheckDeps {
@@ -187,9 +193,19 @@ function writeReport(file: string, report: PostDeployReport): void {
  * closes, so nobody reads a previous boot's verdict as this one's. The monitor then keeps judging each interval on its
  * own and pages once when a platform starts failing, however long after boot.
  */
+let probes: ProbeRunSummary | null = null;
+let rewriteReport: (() => void) | null = null;
+
+/** Written at once, also after the window closes, so a slow probe run still lands in this boot's report. */
+export function recordPostDeployProbes(summary: ProbeRunSummary): void {
+  probes = summary;
+  rewriteReport?.();
+}
+
 export function startPostDeployInboundCheck(deps: PostDeployCheckDeps): void {
   const startedAt = new Date().toISOString();
   let done = false;
+  probes = null;
   const snapshot = (): PostDeployReport => ({
     build: deps.build,
     startedAt,
@@ -197,7 +213,9 @@ export function startPostDeployInboundCheck(deps: PostDeployCheckDeps): void {
     state: done ? 'done' : 'running',
     afterDeploy: deps.afterDeploy,
     platforms: evaluatePlatforms(deps.failingErrorThreshold),
+    probes,
   });
+  rewriteReport = () => writeReport(deps.reportPath, snapshot());
   const header = `${deps.afterDeploy ? 'Post-deploy' : 'Post-restart'} inbound check${deps.build ? ` (build ${deps.build})` : ''}`;
   writeReport(deps.reportPath, snapshot());
 

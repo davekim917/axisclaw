@@ -34,6 +34,12 @@ fs.writeFileSync('started',JSON.stringify({
 process.stdin.resume();
 if(env.MODE==='stuck') setInterval(()=>{},1000);
 else process.stdin.on('end',()=>{fs.writeFileSync('eof','closed');process.exit(0)});
+if(env.MODE==='job'){
+  const {spawn}=await import('node:child_process');
+  const job=spawn('/bin/sleep',['60'],{detached:true,stdio:'ignore'});
+  fs.writeFileSync('job',String(job.pid));
+  job.unref();
+}
 if(env.MODE==='exit') process.exit(7);
 else if(env.MODE==='wrong') console.log('{"url":"http://example.invalid:1234"}');
 else if(env.MODE==='bad') console.log('not ready');
@@ -132,6 +138,23 @@ it('refuses every write that reconfigures the server and passes the writes a tur
   }
 });
 
+it('stops the server and reaps its detached jobs when a signal reaches the supervisor', async () => {
+  const lease = await openCode2Lease(server('job'), () => client);
+  try {
+    for (let i = 0; i < 200 && !fs.existsSync(path.join(cwd, 'job')); i++) await Bun.sleep(10);
+    const job = Number(fs.readFileSync(path.join(cwd, 'job'), 'utf8'));
+    const supervisor = Number(fs.readFileSync(`/proc/${started().pid}/stat`, 'utf8').split(') ')[1].split(' ')[1]);
+    process.kill(supervisor, 'SIGTERM');
+    for (let i = 0; i < 300 && !lease.signal.aborted; i++) await Bun.sleep(10);
+    expect(lease.signal.aborted).toBe(true);
+    for (let i = 0; i < 300 && fs.existsSync('/proc/' + job); i++) await Bun.sleep(10);
+    expect(fs.existsSync('/proc/' + job)).toBe(false);
+    expect(lease.isReaped()).toBe(true);
+  } finally {
+    await lease.close();
+  }
+});
+
 it('reports a reaped server after an unexpected exit without another launch', async () => {
   const lease = await openCode2Lease(server(), () => client);
   try {
@@ -160,7 +183,10 @@ it('allows offline recovery after failed startup has reaped the server', async (
     throw error;
   });
   const open: OpenLease = async (_, directory, signal) =>
-    openCode2Lease({ ...options, cwd: directory, signal, plugins: { plugins: [], verify } }, () => client) as ReturnType<OpenLease>;
+    openCode2Lease(
+      { ...options, cwd: directory, signal, plugins: { plugins: [], verify } },
+      () => client,
+    ) as ReturnType<OpenLease>;
   const pool = openCode2Pool(
     { env: {}, plugins: options.plugins, gatewayHosts: [] } as Parameters<typeof openCode2Pool>[0],
     open,

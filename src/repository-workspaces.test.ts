@@ -109,7 +109,115 @@ describe('canonical repository layout', () => {
     fs.mkdirSync(path.dirname(bare), { recursive: true });
     execFileSync('git', ['init', '-q', '--bare', bare]);
 
-    expect(() => discoverCanonicalRepositories('wg-a', root)).toThrow(/Git metadata|not a normal clone/);
+    expect(() => discoverCanonicalRepositories('wg-a', root)).toThrow(/Git metadata|does not say core.bare = false/);
+  });
+
+  it.each<[string, string, RegExp]>([
+    [
+      'sets core.bare = true',
+      '[core]\n\trepositoryformatversion = 0\n\tbare = true\n',
+      /does not say core.bare = false/,
+    ],
+    [
+      'spells core.bare false another way',
+      '[core]\n\trepositoryformatversion = 0\n\tbare = no\n',
+      /does not say core.bare = false/,
+    ],
+    [
+      'quotes core.bare with a trailing space',
+      '[core]\n\trepositoryformatversion = 0\n\tbare = "false "\n',
+      /does not say core.bare = false/,
+    ],
+    [
+      'sets core.bare twice',
+      '[core]\n\trepositoryformatversion = 0\n\tbare = false\n\tbare = false\n',
+      /does not say core.bare = false/,
+    ],
+    [
+      'includes another file',
+      '[core]\n\trepositoryformatversion = 0\n\tbare = false\n' + '[include]\n\tpath = /elsewhere/config\n',
+      /includes other files/,
+    ],
+    [
+      'includes another file conditionally',
+      '[includeIf "gitdir:/"]\n\tpath = /elsewhere/config\n',
+      /includes other files/,
+    ],
+    [
+      'has a format Git does not read',
+      '[core]\n\trepositoryformatversion = 2\n\tbare = false\n',
+      /format other than 0 or 1/,
+    ],
+    [
+      'sets its format twice',
+      '[core]\n\trepositoryformatversion = 0\n\trepositoryformatversion = 1\n\tbare = false\n',
+      /format other than 0 or 1/,
+    ],
+    [
+      'names a work tree elsewhere',
+      '[core]\n\trepositoryformatversion = 0\n\tbare = false\n' + '[core]\n\tworktree = /elsewhere\n',
+      /names a work tree/,
+    ],
+    [
+      'names a valueless work tree',
+      '[core]\n\trepositoryformatversion = 0\n\tbare = false\n' + '[core]\n\tworktree\n',
+      /names a work tree/,
+    ],
+    [
+      'quotes its format with a space',
+      '[core]\n\trepositoryformatversion = "0 "\n\tbare = false\n',
+      /format other than 0 or 1/,
+    ],
+    ...[
+      ['objectFormat sha1', '[extensions]\n\tobjectFormat = sha1\n'],
+      ['objectFormat "sha1 "', '[extensions]\n\tobjectFormat = "sha1 "\n'],
+      ['objectFormat "sha1\\n"', '[extensions]\n\tobjectFormat = "sha1\\n"\n'],
+      ['worktreeConfig', '[extensions]\n\tworktreeConfig = true\n'],
+      ['an invalid worktreeConfig', '[extensions]\n\tworktreeConfig = maybe\n'],
+      ['preciousObjects = maybe', '[extensions]\n\tpreciousObjects = maybe\n'],
+      ['a valueless partialClone', '[extensions]\n\tpartialClone\n'],
+      ['refStorage at format 0', '[extensions]\n\trefStorage = files\n'],
+    ].map(([what, extra]): [string, string, RegExp] => [
+      `names ${what}`,
+      '[core]\n\trepositoryformatversion = 0\n\tbare = false\n' + extra!,
+      /names a repository extension/,
+    ]),
+    ...[
+      ['objectFormat sha1', '[extensions]\n\tobjectFormat = sha1\n'],
+      ['objectFormat "sha1 "', '[extensions]\n\tobjectFormat = "sha1 "\n'],
+      ['objectFormat sha256', '[extensions]\n\tobjectFormat = sha256\n'],
+    ].map(([what, extra]): [string, string, RegExp] => [
+      `names ${what} at format 1`,
+      '[core]\n\trepositoryformatversion = 1\n\tbare = false\n' + extra!,
+      /names a repository extension/,
+    ]),
+  ])('withholds a canonical whose config %s, from the config alone', (_label, extra, reason) => {
+    const repo = canonicalRepoDir('wg-a', 'proj', root);
+    fs.mkdirSync(repo, { recursive: true });
+    execFileSync('git', ['init', '-q'], { cwd: repo });
+    // The whole file, so each row tests the one rule it names and not a duplicate of git init's own keys.
+    fs.writeFileSync(path.join(repo, '.git', 'config'), extra);
+
+    const { repositories, unusable } = classifyCanonicalRepositories('wg-a', root);
+
+    expect(repositories).toEqual([]);
+    expect(unusable[0]?.reason).toMatch(reason);
+  });
+
+  it.each([
+    ['as git init writes it', null],
+    ['at format 1', '[core]\n\trepositoryformatversion = 1\n\tbare = false\n'],
+    ['with no core.bare', '[core]\n\trepositoryformatversion = 0\n'],
+    ['with no format', '[core]\n\tbare = false\n'],
+  ])('serves a canonical whose setup keys are exactly the template, %s', (_label, config) => {
+    const repo = canonicalRepoDir('wg-a', 'proj', root);
+    fs.mkdirSync(repo, { recursive: true });
+    execFileSync('git', ['init', '-q'], { cwd: repo });
+    if (config !== null) fs.writeFileSync(path.join(repo, '.git', 'config'), config);
+
+    expect(classifyCanonicalRepositories('wg-a', root).repositories.map((repository) => repository.name)).toEqual([
+      'proj',
+    ]);
   });
 
   it('classifies one repository at a time, so a broken canonical leaves its siblings servable (#669)', () => {

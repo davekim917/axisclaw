@@ -72,6 +72,9 @@ function provider(options: OpenCode2Options): AgentProvider {
     },
     query(input) {
       if (!memory) throw new Error('OpenCode 2 memory session hook was not registered');
+      // Only the container's exit ends a server whose stop was never confirmed, so this ends the runner, not the turn.
+      const refused = pool.refusal();
+      if (refused) throw refused;
       const model = resolveOpenCodeModelAlias(input.model ?? env.NANOCLAW_OPENCODE2_MODEL ?? options.model, env);
       if (!model || !OPENCODE_MODEL_SLUG_RE.test(model)) throw new Error('Expected an explicit OpenCode 2 model');
       const requested = input.effort ?? env.NANOCLAW_OPENCODE2_EFFORT ?? options.effort;
@@ -334,4 +337,4 @@ function provider(options: OpenCode2Options): AgentProvider {
   };
 }
 
-registerProvider('opencode2', provider, { testOnly: true });
+registerProvider('opencode2', provider);

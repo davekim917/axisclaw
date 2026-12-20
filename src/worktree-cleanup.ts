@@ -36,9 +36,17 @@ import {
   type CheckoutShape,
   type RepositoryWorkUnit,
   type TopicCheckout,
+  atomicJson,
+  repositoriesRoot,
 } from './repository-workspaces.js';
 
-import { isWorktreeLocked, linkedAdminDir, PROOF_CRASHED, safeDirectories } from './checkout-proof.js';
+import {
+  GITFILE_MAX_BYTES,
+  isWorktreeLocked,
+  linkedAdminDir,
+  PROOF_CRASHED,
+  safeDirectories,
+} from './checkout-proof.js';
 import {
   openCheckoutProofs,
   PROOF_SANDBOX_FAILED,
@@ -374,10 +382,151 @@ async function cleanupOne(
   dataDir: string = DATA_DIR,
   liveness: () => Liveness = passLiveness(),
   proofs?: CheckoutProofs,
-): Promise<CloneCleanupDecision | undefined> {
+): Promise<CloneCleanupDecision | OrphanLinkedWorktree | undefined> {
   if (target.shape === 'clone') return cleanupCloneCheckout(target, dataDir, liveness, proofs);
-  await cleanupLinkedCheckout(target, dataDir, liveness);
-  return undefined;
+  return cleanupLinkedCheckout(target, dataDir, liveness);
+}
+
+/**
+ * A linked worktree cleanup cannot serve, because the canonical its directory name gives is gone. It is kept without
+ * the sandbox and listed for an operator, with what its own gitfile says. The gitfile is agent-written, so a label
+ * is only as strong as what the host can check:
+ * - `canonical-elsewhere`: it names an admin dir inside this host's repositories whose own `gitdir` points back
+ *   at this worktree; its work is still registered there.
+ * - `registration-gone`: it names a registration in a repository that exists, but no admin dir there points back.
+ * - `no-canonical`: the repository it names is gone too.
+ * - `gitdir-unresolvable`: it names a path that is not a registration in this host's repositories (a container
+ *   path, say), or one that could not be read.
+ * - `gitfile-unreadable`: it has no readable gitfile.
+ */
+export interface OrphanLinkedWorktree {
+  kind: 'orphan-linked-worktree';
+  reason: 'canonical-elsewhere' | 'registration-gone' | 'no-canonical' | 'gitdir-unresolvable' | 'gitfile-unreadable';
+  worktreePath: string;
+  /** The repository the directory name gives. */
+  canonical: string;
+  /** The admin dir the worktree's own gitfile names, or null when it names nothing readable. */
+  gitdir: string | null;
+  firstSeen: string;
+}
+
+/** The operator's list of linked worktrees kept because their canonical is gone, rewritten every pass. */
+export const ORPHAN_LINKED_WORKTREES_FILE = 'worktree-cleanup-orphans.json';
+
+/** A host-owned path: anything but a confirmed absence is thrown, and the pass counts the target as failed. */
+function exists(target: string): boolean {
+  try {
+    fs.lstatSync(target);
+    return true;
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code === 'ENOENT') return false;
+    throw err;
+  }
+}
+
+/** A path an agent-written gitfile named: any error but a confirmed absence is reported, never thrown. */
+function probe(target: string): 'present' | 'absent' | 'unknown' {
+  try {
+    fs.lstatSync(target);
+    return 'present';
+    // eslint-disable-next-line no-catch-all/no-catch-all -- deny: a path an agent named that cannot be read is reported as unknown, labelled unresolvable, and kept
+  } catch (err) {
+    return (err as NodeJS.ErrnoException).code === 'ENOENT' ? 'absent' : 'unknown';
+  }
+}
+
+function pointsBack(admin: string, worktree: string): boolean {
+  try {
+    const stat = fs.lstatSync(path.join(admin, 'gitdir'));
+    if (!stat.isFile() || stat.size > GITFILE_MAX_BYTES) return false;
+    return fs.readFileSync(path.join(admin, 'gitdir'), 'utf8').trim() === path.join(worktree, '.git');
+    // eslint-disable-next-line no-catch-all/no-catch-all -- deny: an unreadable back-pointer is no back-pointer, so the worktree is not called registered
+  } catch {
+    return false;
+  }
+}
+
+/** Null when the canonical the directory name gives is there (the ordinary path). */
+function orphanState(target: TopicWorktreeTarget, dataDir: string): OrphanLinkedWorktree | null {
+  if (exists(target.canonicalRepoPath) && exists(path.join(target.canonicalRepoPath, '.git'))) return null;
+  const gitdir = linkedAdminDir(target.worktreePath);
+  // A registration is <repositories>/<workgroup>/<repo>/.git/worktrees/<name>, nothing shallower or deeper.
+  const parts = gitdir === null ? [] : path.relative(repositoriesRoot(dataDir), gitdir).split(path.sep);
+  const contained = parts.length === 5 && parts[0] !== '..' && parts[2] === '.git' && parts[3] === 'worktrees';
+  let reason: OrphanLinkedWorktree['reason'];
+  if (gitdir === null) {
+    reason = 'gitfile-unreadable';
+  } else if (!contained) {
+    reason = 'gitdir-unresolvable';
+  } else {
+    const admin = probe(gitdir);
+    const owner = probe(path.dirname(path.dirname(gitdir)));
+    if (admin === 'unknown' || owner === 'unknown') reason = 'gitdir-unresolvable';
+    else if (admin === 'present' && pointsBack(gitdir, target.worktreePath)) reason = 'canonical-elsewhere';
+    else if (owner === 'present') reason = 'registration-gone';
+    else reason = 'no-canonical';
+  }
+  return {
+    kind: 'orphan-linked-worktree',
+    reason,
+    worktreePath: target.worktreePath,
+    canonical: target.canonicalRepoPath,
+    gitdir,
+    firstSeen: new Date().toISOString(),
+  };
+}
+
+function isOrphanEntry(value: unknown): value is OrphanLinkedWorktree {
+  const entry = value as Partial<OrphanLinkedWorktree> | null;
+  return (
+    typeof entry === 'object' &&
+    entry !== null &&
+    typeof entry.worktreePath === 'string' &&
+    typeof entry.firstSeen === 'string'
+  );
+}
+
+/**
+ * Rewrites the list to this pass's orphans, keeping each one's first sighting, and warns once per worktree when it
+ * first appears, so an orphan is reported once rather than as a sandbox failure every pass.
+ */
+function recordOrphanLinkedWorktrees(dataDir: string, found: OrphanLinkedWorktree[], degraded: boolean): void {
+  const file = path.join(dataDir, ORPHAN_LINKED_WORKTREES_FILE);
+  let previous: OrphanLinkedWorktree[] = [];
+  try {
+    const parsed = JSON.parse(fs.readFileSync(file, 'utf8')) as { orphans?: OrphanLinkedWorktree[] };
+    previous = Array.isArray(parsed.orphans) ? parsed.orphans.filter(isOrphanEntry) : [];
+    // eslint-disable-next-line no-catch-all/no-catch-all -- deny: an unreadable list is rewritten from this pass's findings; it decides nothing kept or removed
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code !== 'ENOENT') {
+      log.warn('Worktree cleanup: orphan list unreadable; rewriting it', { file, err });
+    }
+  }
+  const seen = new Map(previous.map((entry) => [entry.worktreePath, entry.firstSeen]));
+  // A pass that could not see every topic (a failed inventory, an unreadable root) did not look for the rest, so
+  // entries it did not find stay while their worktree is still on disk.
+  const carried = degraded
+    ? previous.filter(
+        (entry) => !found.some((f) => f.worktreePath === entry.worktreePath) && probe(entry.worktreePath) !== 'absent',
+      )
+    : [];
+  const orphans = [...found, ...carried]
+    .map((entry) => ({ ...entry, firstSeen: seen.get(entry.worktreePath) ?? entry.firstSeen }))
+    .sort((a, b) => a.worktreePath.localeCompare(b.worktreePath));
+  for (const entry of orphans.filter((entry) => !seen.has(entry.worktreePath))) {
+    log.warn(
+      'Worktree cleanup: linked worktree has no canonical it can be served from; kept and listed for an operator',
+      {
+        reason: entry.reason,
+        worktreePath: entry.worktreePath,
+        canonical: entry.canonical,
+        gitdir: entry.gitdir,
+        list: file,
+      },
+    );
+  }
+  if (orphans.length === 0 && previous.length === 0) return;
+  atomicJson(file, { version: 1, orphans });
 }
 
 /**
@@ -571,14 +720,16 @@ async function cleanupLinkedCheckout(
   target: TopicWorktreeTarget,
   dataDir: string,
   liveness: () => Liveness,
-): Promise<void> {
+): Promise<OrphanLinkedWorktree | undefined> {
   const context = {
     workgroupId: target.workUnit.workgroupId,
     workUnit: target.workUnit.key,
     repo: target.repo,
     worktreePath: target.worktreePath,
   };
-  if (cloneCheckoutRefusal(target, dataDir, liveness)) return;
+  const orphan = orphanState(target, dataDir);
+  if (orphan) return orphan;
+  if (cloneCheckoutRefusal(target, dataDir, liveness)) return undefined;
   await withRepositoryLifecycleClaims([target.workUnit], () =>
     withHostRepositoryLock(
       target.workUnit.workgroupId,
@@ -614,22 +765,26 @@ async function cleanupLinkedCheckout(
       dataDir,
     ),
   );
+  return undefined;
 }
 
 export async function runWorktreeCleanupOnce(
   dataDir: string = DATA_DIR,
   proofs: CheckoutProofs = openCheckoutProofs(),
 ): Promise<void> {
-  const { targets, filteredNames, unreadableRoots } = discover(dataDir, await readSessionInventory());
+  const inventory = await readSessionInventory();
+  const { targets, filteredNames, unreadableRoots } = discover(dataDir, inventory);
   // A failing target is skipped and counted, never allowed to abort the rest of the fleet's pass.
   let skipped = 0;
+  const orphans: OrphanLinkedWorktree[] = [];
   const liveness = passLiveness();
   try {
     for (const target of targets) {
       // A target's remaining git work is synchronous; a macrotask between targets lets message routing run.
       await new Promise((resolve) => setImmediate(resolve));
       try {
-        await cleanupOne(target, dataDir, liveness, proofs);
+        const outcome = await cleanupOne(target, dataDir, liveness, proofs);
+        if (outcome && 'kind' in outcome && outcome.kind === 'orphan-linked-worktree') orphans.push(outcome);
       } catch (err) {
         skipped += 1;
         log.warn('Worktree cleanup: target failed; continuing pass', {
@@ -645,9 +800,16 @@ export async function runWorktreeCleanupOnce(
   }
   // A pass that collected nothing because of failures, filtering or unreadable roots must not read like one
   // that had nothing to do.
+  try {
+    recordOrphanLinkedWorktrees(dataDir, orphans, inventory === null || unreadableRoots > 0 || skipped > 0);
+    // eslint-disable-next-line no-catch-all/no-catch-all -- deny: a list that cannot be written changes nothing kept; the pass still reports its count
+  } catch (err) {
+    log.warn('Worktree cleanup: could not write the orphan list', { err });
+  }
   log.info('Worktree cleanup: pass complete', {
     examined: targets.length,
     skipped,
+    orphanLinkedWorktrees: orphans.length,
     filtered: filteredNames.length,
     filteredNames,
     unreadableRoots,
@@ -2069,7 +2231,7 @@ export async function _cleanupOneForTesting(
   target: TopicWorktreeTarget,
   dataDir: string = DATA_DIR,
   proofs?: CheckoutProofs,
-): Promise<CloneCleanupDecision | undefined> {
+): Promise<CloneCleanupDecision | OrphanLinkedWorktree | undefined> {
   return cleanupOne(target, dataDir, passLiveness(), proofs);
 }
 

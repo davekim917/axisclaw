@@ -15,10 +15,14 @@
     "src/psql-record.ts",
     "src/granola-mcp-server.ts",
     "src/managed-git-guard-opencode.ts",
-    "src/mcp-tools/memory-write-process-helper.ts"
+    "src/mcp-tools/memory-write-process-helper.ts",
+    "src/providers/opencode2-headless.ts"
   ],
   "project": ["src/**/*.ts", "scripts/**/*.ts"],
-  "ignoreFiles": ["src/codex-hooks/__test-fixtures__/**"],
+  "ignoreFiles": [
+    "src/codex-hooks/__test-fixtures__/**",
+    "src/providers/__test-fixtures__/opencode2/guard-stand-in/**"
+  ],
   "ignoreBinaries": ["bwrap", "codex", "gcc", "gcloud", "opencode"],
   "includeEntryExports": true,
   "ignoreIssues": {

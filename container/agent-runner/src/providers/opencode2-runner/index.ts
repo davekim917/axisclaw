@@ -14,13 +14,20 @@ import {
 } from '../opencode2-auxiliary.js';
 import { openCode2Database } from '../opencode2-host.js';
 import { RUNNER_ID } from '../opencode2-plugins.js';
-import { shapeHttpRequest, shapeRequest, type HttpRequest, type RequestContext } from './requests.js';
+import {
+  requireGatewayKey,
+  shapeHttpRequest,
+  shapeRequest,
+  type HttpRequest,
+  type RequestContext,
+} from './requests.js';
 
 type Json = Record<string, unknown>;
 type Hook<T> = (event: T) => void | Promise<void>;
 type ToolResult = { output?: unknown; content?: string | readonly unknown[] };
 type After = { status: 'completed'; result: ToolResult } | { status: 'error'; error: { message: string } };
 type Server = { type: string; environment?: Record<string, string> };
+type SignInMethod = { type: string };
 
 type Tool = {
   execute(
@@ -50,6 +57,17 @@ interface Context {
       fn: Hook<{
         list(): readonly [string, Server][];
         update(name: string, fn: (entry: Server) => void): void;
+      }>,
+    ): Promise<unknown>;
+  };
+  integration: {
+    transform(
+      fn: Hook<{
+        list(): readonly { id: string }[];
+        method: {
+          list(id: string): readonly SignInMethod[];
+          remove(id: string, method: SignInMethod): void;
+        };
       }>,
     ): Promise<unknown>;
   };
@@ -181,9 +199,16 @@ export default {
     for (const name of ['context', 'compaction', 'generate', 'title'] as const) {
       await ctx.session.hook(name, (event) => shapeRequest(event, text));
     }
+    // OpenCode refreshes a stored OAuth credential through its integration's OAuth method while resolving it, before
+    // any request hook runs. A managed lease signs in to nothing, so no integration keeps one.
+    await ctx.integration.transform((editor) => {
+      for (const { id } of editor.list())
+        for (const method of [...editor.method.list(id)]) if (method.type === 'oauth') editor.method.remove(id, method);
+    });
     const file = process.env.OPENCODE_DB || openCode2Database;
     const requests = new WeakMap<Request, PendingRequest>();
     await ctx.session.hook('http.request', async (event) => {
+      requireGatewayKey(event);
       await shapeHttpRequest(event);
       const attempt = await captureAuxiliary(file, ctx.storage, event);
       if (attempt) requests.set(event.request, attempt);
