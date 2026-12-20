@@ -78,7 +78,7 @@ export async function main(
   }
 
   const output =
-    !json && res.ok && res.human !== undefined
+    !json && res.human !== undefined
       ? res.human + '\n' // server-rendered view — print verbatim
       : formatResponse(res, json ? 'json' : 'human');
   // Exit only after stdout drains: process.exit() discards buffered pipe

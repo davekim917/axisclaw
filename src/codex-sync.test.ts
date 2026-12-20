@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { spawn, spawnSync } from 'child_process';
 import fs from 'fs';
 import os from 'os';
 import path from 'path';
@@ -6,6 +7,7 @@ import path from 'path';
 import {
   discoverCodexAgentTargets,
   STAGING_LEFTOVER_MIN_AGE_MS,
+  sweepCodexPluginCacheStaging,
   syncCodexLocalMarketplacePluginCache,
   syncCodexSubagents,
 } from './codex-sync.js';
@@ -518,5 +520,31 @@ describe('retired worker sync', () => {
     }
     expect(fs.readFileSync(path.join(target, 'custom.toml'), 'utf8')).toBe('name = "custom"\n');
     expect(fs.existsSync(path.join(target, 'impeccable-reviewer.toml'))).toBe(true);
+  });
+});
+
+describe('host shutdown', () => {
+  it('starts no cache sync or sweep when shutdown fires while it waits for the cache lock', async () => {
+    const { pluginCache } = setUpLocalMarketplace('0.1.0');
+    const lock = path.join(tmpDir, '.codex', '.plugin-cache-sync.lock');
+    const release = path.join(tmpDir, 'release');
+    fs.writeFileSync(release, '');
+    const holder = spawn('flock', [lock, 'sh', '-c', 'while [ -e "$0" ]; do sleep 0.05; done', release], {
+      stdio: 'ignore',
+    });
+    const held = new Promise((resolve) => holder.once('close', resolve));
+    await vi.waitFor(() => expect(spawnSync('flock', ['-n', lock, 'true']).status).toBe(1));
+    expect(fs.existsSync(pluginCache)).toBe(false);
+
+    const host = new AbortController();
+    const sync = syncCodexLocalMarketplacePluginCache(undefined, host.signal);
+    const sweep = sweepCodexPluginCacheStaging(undefined, host.signal);
+    host.abort(new Error('host shutting down'));
+    fs.rmSync(release);
+    await held;
+
+    await expect(sync).rejects.toThrow('host shutting down');
+    await expect(sweep).rejects.toThrow('host shutting down');
+    expect(fs.existsSync(pluginCache)).toBe(false);
   });
 });

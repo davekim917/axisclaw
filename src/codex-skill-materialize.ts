@@ -28,8 +28,16 @@ export function findCodexSkillsRoot(dir: string): string | null {
   return null;
 }
 
-/** Materialize when any skill's SKILL.md is a symlink; otherwise `skillsRoot` unchanged. */
-export function materializeSymlinkedSkills(dir: string, skillsRoot: string, dryRun = false): string {
+/**
+ * Materialize when any skill's SKILL.md is a symlink; otherwise `skillsRoot` unchanged. A child that fails is skipped
+ * (a partial skill dir still beats none) and named in `failures`.
+ */
+export function materializeSymlinkedSkills(
+  dir: string,
+  skillsRoot: string,
+  dryRun = false,
+  failures: string[] = [],
+): string {
   const srcRoot = path.join(dir, skillsRoot);
   let entries: string[];
   try {
@@ -49,7 +57,12 @@ export function materializeSymlinkedSkills(dir: string, skillsRoot: string, dryR
 
   for (const skill of entries) {
     const from = path.join(srcRoot, skill);
-    if (!fs.existsSync(path.join(from, 'SKILL.md'))) continue;
+    if (!fs.existsSync(path.join(from, 'SKILL.md'))) {
+      if (symlinked.includes(skill)) {
+        failures.push(`${path.join(from, 'SKILL.md')}: broken symlink, its materialized copy is left stale`);
+      }
+      continue;
+    }
     const to = path.join(dir, CODEX_MATERIALIZED_ROOT, skill);
     fs.mkdirSync(to, { recursive: true });
     for (const child of fs.readdirSync(from)) {
@@ -63,8 +76,8 @@ export function materializeSymlinkedSkills(dir: string, skillsRoot: string, dryR
         } else {
           fs.symlinkSync(fs.realpathSync(childSrc), childDst);
         }
-      } catch {
-        /* best-effort per child; a partial skill dir still beats none */
+      } catch (err) {
+        failures.push(`${childDst}: ${err instanceof Error ? err.message : String(err)}`);
       }
     }
   }
@@ -73,6 +86,7 @@ export function materializeSymlinkedSkills(dir: string, skillsRoot: string, dryR
 
 export interface MaterializeRefreshResult {
   refreshed: string[];
+  failures: string[];
 }
 
 /** Staleness refresh of plugins already materialized; never materializes a plugin not set up that way. */
@@ -80,19 +94,20 @@ export function refreshMaterializedCodexSkills(
   pluginsRoot = path.join(os.homedir(), 'plugins'),
 ): MaterializeRefreshResult {
   const refreshed: string[] = [];
+  const failures: string[] = [];
   let names: string[];
   try {
     names = fs.readdirSync(pluginsRoot);
   } catch {
-    return { refreshed };
+    return { refreshed, failures };
   }
   for (const name of names) {
     const dir = path.join(pluginsRoot, name);
     if (!isDirectory(path.join(dir, CODEX_MATERIALIZED_ROOT))) continue;
     const root = findCodexSkillsRoot(dir);
     if (root === null || root === CODEX_MATERIALIZED_ROOT) continue;
-    materializeSymlinkedSkills(dir, root, false);
+    materializeSymlinkedSkills(dir, root, false, failures);
     refreshed.push(name);
   }
-  return { refreshed };
+  return { refreshed, failures };
 }

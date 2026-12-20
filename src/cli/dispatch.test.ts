@@ -1149,3 +1149,18 @@ describe('formatHuman hook', () => {
     if (resp.ok) expect(resp.human).toBeUndefined();
   });
 });
+
+describe('failure frames', () => {
+  it('refuses a failure hook on a command a container could run', () => {
+    expect(() =>
+      register({
+        name: 'test-failure-not-host-only',
+        description: 'test',
+        access: 'open',
+        parseArgs: () => ({}),
+        handler: async () => ({}),
+        failure: () => 'failed',
+      }),
+    ).toThrow('sets failure but is not hostOnly');
+  });
+});

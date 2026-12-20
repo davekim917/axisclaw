@@ -22,12 +22,12 @@ import { startContainerRebuildWatcher, stopContainerRebuildWatcher } from '../co
 import { consumeDeployStatus, readDeployStatus, RECENT_DEPLOY_MS, type DeployStatus } from '../deploy-status.js';
 import { writeUpstreamPolicySnapshot } from '../container-updates.js';
 import { log } from '../log.js';
-import { runPluginUpdates } from '../plugin-updater.js';
+import { formatPluginUpdateReport, runPluginUpdatesNow, summarizePluginUpdate } from '../plugin-updater.js';
 import { routeInbound } from '../router.js';
 
 const COMMANDS = [
   { name: 'update-container', description: 'Audit stable dependency drift and open reviewed PRs' },
-  { name: 'update-plugins', description: 'Run git pull on all ~/plugins repos now' },
+  { name: 'update-plugins', description: 'Run the hourly plugin update now' },
 ];
 
 let client: Client | null = null;
@@ -116,22 +116,12 @@ async function getTextChannel(channelId: string): Promise<TextChannel | null> {
   }
 }
 
-async function handleUpdatePlugins(interaction: ChatInputCommandInteraction): Promise<void> {
-  await interaction.reply({ content: 'Running git pull on all ~/plugins…' });
+export async function handleUpdatePlugins(
+  interaction: Pick<ChatInputCommandInteraction, 'reply' | 'followUp'>,
+): Promise<void> {
+  await interaction.reply({ content: 'Running the plugin update…' });
   try {
-    const results = await runPluginUpdates();
-    if (results.length === 0) {
-      await interaction.followUp({ content: 'No plugins found in ~/plugins.' });
-      return;
-    }
-    const lines = results.map((r) => {
-      if (r.error) return `✗ ${r.plugin}: ${r.error}`;
-      return r.changed ? `↑ ${r.plugin}: updated` : `· ${r.plugin}: up to date`;
-    });
-    const changedCount = results.filter((r) => r.changed).length;
-    const errCount = results.filter((r) => r.error).length;
-    const summary = `${changedCount} updated, ${errCount} failed, ${results.length - changedCount - errCount} up to date`;
-    const body = [summary, '', ...lines].join('\n').slice(0, 1900);
+    const body = formatPluginUpdateReport(summarizePluginUpdate(await runPluginUpdatesNow())).slice(0, 1900);
     await interaction.followUp({ content: `\`\`\`\n${body}\n\`\`\`` });
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);

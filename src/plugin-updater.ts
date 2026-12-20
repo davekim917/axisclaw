@@ -3,7 +3,7 @@
  * lockfile it changed, a refresh of the derived Codex surfaces, an install into each host Codex home of every Bootstrap
  * plugin a container would register and trust for its hooks once verified against canonical main, `claude plugin
  * update` of each host install behind its checkout, and a `PLUGIN_UPDATE_NOTIFY_JID` note if any advanced, started
- * failing, or recovered.
+ * failing, or recovered. `ncl plugins update` and Discord's /update-plugins run the same runner on demand.
  */
 import { execFile } from 'child_process';
 import { createHash } from 'crypto';
@@ -35,9 +35,19 @@ import { splitExcludedPlugins } from './plugin-exclusions.js';
 
 const execFileAsync = promisify(execFile);
 
+/**
+ * The updater's one way to start a process, change a file or call a mutating module. It checks for shutdown at the
+ * moment of launch, after every await before it, so a shutdown that lands mid-run never starts another step.
+ */
+function launch<T>(signal: AbortSignal | undefined, step: () => T): T {
+  signal?.throwIfAborted();
+  return step();
+}
+
 const INTERVAL_MS = 60 * 60 * 1000;
 const STARTUP_DELAY_MS = 5 * 60 * 1000; // let the host settle after boot
 const GIT_PULL_TIMEOUT_MS = 30_000;
+const SHUTTING_DOWN = 'host shutting down; rerun after restart';
 const CODEX_MARKETPLACE_UPGRADE_TIMEOUT_MS = 60_000;
 const HOOK_SET = fileURLToPath(
   new URL('../container/skills/pr-review-loop/scripts/codex-hook-set.mjs', import.meta.url),
@@ -80,14 +90,20 @@ export interface PluginUpdaterDeps {
   notify?: (platformId: string, text: string) => Promise<void>;
   /** How long one notice may take before it counts as undelivered (default 60s). */
   notifyTimeoutMs?: number;
+  /** The host's shutdown signal, aborted before any shutdown callback runs; stops the updater as it fires. */
+  hostSignal?: AbortSignal;
   /** Reports whether the container guard core still loads, as one more row of each run. */
-  probeGuardCore?: (pluginsRoot: string) => Promise<UpdateResult[]>;
+  probeGuardCore?: (pluginsRoot: string, signal?: AbortSignal) => Promise<UpdateResult[]>;
 }
 
 export interface UpdateResult {
   plugin: string;
   changed: boolean | null;
   error?: string;
+  /** The checkout's new HEAD, on a repo row whose pull moved it. */
+  sha?: string;
+  /** The hooks this run trusted, on a hook trust row. */
+  granted?: string[];
 }
 
 export interface CodexSurfaceRefreshResult {
@@ -99,14 +115,14 @@ export interface CodexSurfaceRefreshResult {
     error?: string;
   };
   localPluginCache?: Awaited<ReturnType<typeof syncCodexLocalMarketplacePluginCache>>;
+  /** Every step that failed, so the run reports it. */
+  errors: string[];
 }
 
-async function gitHead(pluginPath: string): Promise<string> {
-  const { stdout } = await execFileAsync('git', ['rev-parse', 'HEAD'], {
-    cwd: pluginPath,
-    timeout: GIT_PULL_TIMEOUT_MS,
-    encoding: 'utf-8',
-  });
+async function gitHead(pluginPath: string, signal: AbortSignal | undefined): Promise<string> {
+  const { stdout } = await launch(signal, () =>
+    execFileAsync('git', ['rev-parse', 'HEAD'], { cwd: pluginPath, timeout: GIT_PULL_TIMEOUT_MS, encoding: 'utf-8' }),
+  );
   return stdout.trim();
 }
 
@@ -117,44 +133,60 @@ function pullEnv(): NodeJS.ProcessEnv {
   return env;
 }
 
-async function updatePlugin(pluginPath: string, name: string): Promise<UpdateResult> {
+/** A repo's row, and whether its pull succeeded: a dependency failure fails the row but leaves the checkout current. */
+interface RepoOutcome {
+  row: UpdateResult;
+  pulled: boolean;
+}
+
+async function updatePlugin(pluginPath: string, name: string, signal: AbortSignal | undefined): Promise<RepoOutcome> {
   try {
-    const before = await gitHead(pluginPath);
-    const { stdout } = await execFileAsync('git', ['pull', '--ff-only'], {
-      cwd: pluginPath,
-      env: pullEnv(),
-      timeout: GIT_PULL_TIMEOUT_MS,
-      encoding: 'utf-8',
-    });
-    const after = await gitHead(pluginPath);
-    const changed = before !== after;
-    if (changed) {
-      log.info('Plugin updated', { plugin: name, output: stdout.trim() });
-      await installChangedLockfiles(pluginPath, name, before, after);
-    }
-    return { plugin: name, changed };
+    const before = await gitHead(pluginPath, signal);
+    const { stdout } = await launch(signal, () =>
+      execFileAsync('git', ['pull', '--ff-only'], {
+        cwd: pluginPath,
+        env: pullEnv(),
+        timeout: GIT_PULL_TIMEOUT_MS,
+        encoding: 'utf-8',
+      }),
+    );
+    const after = await gitHead(pluginPath, signal);
+    const moved = before !== after;
+    if (moved) log.info('Plugin updated', { plugin: name, output: stdout.trim() });
+    const failed = moved ? await installChangedLockfiles(pluginPath, name, before, after, signal) : new Map();
+    const errors = [...failed.values()];
+    const row: UpdateResult = moved ? { plugin: name, changed: true, sha: after } : { plugin: name, changed: false };
+    return { row: errors.length ? { ...row, error: errors.join('\n') } : row, pulled: true };
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);
     log.warn('Plugin update failed', { plugin: name, err: msg });
-    return { plugin: name, changed: false, error: msg };
+    return { row: { plugin: name, changed: false, error: msg }, pulled: false };
   }
 }
 
-async function installChangedLockfiles(pluginPath: string, name: string, from: string, to: string): Promise<void> {
+async function installChangedLockfiles(
+  pluginPath: string,
+  name: string,
+  from: string,
+  to: string,
+  signal: AbortSignal | undefined,
+): Promise<Map<string, string>> {
+  /** Failure line by lockfile directory; the empty key is the diff itself. */
+  const failed = new Map<string, string>();
   let lockfiles: string[];
   try {
-    const { stdout } = await execFileAsync(
-      'git',
-      ['diff', '--name-only', '-z', '--diff-filter=d', `${from}..${to}`, '--', `:(glob)**/${NPM_LOCKFILE}`],
-      { cwd: pluginPath, timeout: GIT_PULL_TIMEOUT_MS, encoding: 'utf-8' },
+    const { stdout } = await launch(signal, () =>
+      execFileAsync(
+        'git',
+        ['diff', '--name-only', '-z', '--diff-filter=d', `${from}..${to}`, '--', `:(glob)**/${NPM_LOCKFILE}`],
+        { cwd: pluginPath, timeout: GIT_PULL_TIMEOUT_MS, encoding: 'utf-8' },
+      ),
     );
     lockfiles = stdout.split('\0').filter(Boolean);
   } catch (err) {
-    log.warn('Plugin lockfile diff failed; skipping dependency install', {
-      plugin: name,
-      err: err instanceof Error ? err.message : String(err),
-    });
-    return;
+    const msg = err instanceof Error ? err.message : String(err);
+    log.warn('Plugin lockfile diff failed; skipping dependency install', { plugin: name, err: msg });
+    return new Map([['', 'error: lockfile diff failed, no dependency install ran: ' + failureReason(msg)]]);
   }
 
   for (const lockfile of lockfiles) {
@@ -163,36 +195,46 @@ async function installChangedLockfiles(pluginPath: string, name: string, from: s
     const args = ['ci', '--ignore-scripts', '--prefix', cwd];
     const command = ['npm', ...args].join(' ');
     try {
-      if (!(await hasHostMadeInstall(pluginPath, dir, to))) {
+      if (!(await hasHostMadeInstall(pluginPath, dir, to, signal))) {
         log.info('Plugin lockfile changed; no existing install to refresh', { plugin: name, dir });
         continue;
       }
       const refusal = lockfileRefusal(cwd);
       if (refusal) {
         log.warn('Plugin dependency install refused', { plugin: name, dir, command, reason: refusal });
+        failed.set(dir, `error: dependency install refused in ${dir}: ${refusal}`);
         continue;
       }
-      await execFileAsync('npm', args, { cwd, timeout: NPM_CI_TIMEOUT_MS, encoding: 'utf-8' });
+      await launch(signal, () => execFileAsync('npm', args, { cwd, timeout: NPM_CI_TIMEOUT_MS, encoding: 'utf-8' }));
       log.info('Plugin dependencies installed', { plugin: name, dir, command });
     } catch (err) {
-      log.warn('Plugin dependency install failed', {
-        plugin: name,
-        dir,
-        command,
-        err: err instanceof Error ? err.message : String(err),
-      });
+      if (signal?.aborted) {
+        log.warn('Plugin dependency install not started: host shutting down', { plugin: name, dir });
+        return failed;
+      }
+      const msg = err instanceof Error ? err.message : String(err);
+      log.warn('Plugin dependency install failed', { plugin: name, dir, command, err: msg });
+      failed.set(dir, `error: dependency install failed in ${dir}: ${failureReason(msg)}`);
     }
   }
+  return failed;
 }
 
-async function hasHostMadeInstall(pluginPath: string, dir: string, rev: string): Promise<boolean> {
+async function hasHostMadeInstall(
+  pluginPath: string,
+  dir: string,
+  rev: string,
+  signal: AbortSignal | undefined,
+): Promise<boolean> {
   const nodeModules = path.join(dir, 'node_modules');
   if (!fs.lstatSync(path.join(pluginPath, nodeModules), { throwIfNoEntry: false })?.isDirectory()) return false;
-  const { stdout } = await execFileAsync('git', ['ls-tree', '--name-only', rev, '--', `:(literal)${nodeModules}`], {
-    cwd: pluginPath,
-    timeout: GIT_PULL_TIMEOUT_MS,
-    encoding: 'utf-8',
-  });
+  const { stdout } = await launch(signal, () =>
+    execFileAsync('git', ['ls-tree', '--name-only', rev, '--', `:(literal)${nodeModules}`], {
+      cwd: pluginPath,
+      timeout: GIT_PULL_TIMEOUT_MS,
+      encoding: 'utf-8',
+    }),
+  );
   return stdout.trim() === '';
 }
 
@@ -224,7 +266,7 @@ function fromRegistry(entry: LockEntry): boolean {
 }
 
 /** Pull every `~/plugins/<name>`; no notification side effect. */
-export async function runPluginUpdates(): Promise<UpdateResult[]> {
+export async function runPluginUpdates(signal?: AbortSignal): Promise<UpdateResult[]> {
   const pluginsRoot = path.join(os.homedir(), 'plugins');
   if (!fs.existsSync(pluginsRoot)) {
     log.debug('Plugin updater: ~/plugins missing, skipping');
@@ -251,29 +293,46 @@ export async function runPluginUpdates(): Promise<UpdateResult[]> {
   if (repos.length === 0) return [];
 
   log.info('Plugin updater: scanning', { count: repos.length });
-  const results = await Promise.all(repos.map((name) => updatePlugin(path.join(pluginsRoot, name), name)));
-  const bootstrap = results.find((r) => r.plugin === 'bootstrap');
-  if (results.some((r) => r.changed)) {
-    await refreshCodexPluginSurfaces();
+  const outcomes = await Promise.all(repos.map((name) => updatePlugin(path.join(pluginsRoot, name), name, signal)));
+  const rows: UpdateResult[] = outcomes.map((o) => o.row);
+  const changed = rows.filter((r) => r.changed).map((r) => r.plugin);
+  if (signal?.aborted) return rows;
+  if (changed.length > 0) {
+    const { errors } = await refreshCodexPluginSurfaces(signal);
+    rows.push({ plugin: CODEX_SURFACES, changed: false, ...(errors.length ? { error: errors.join('\n') } : {}) });
   }
-  const trust = bootstrap && !bootstrap.error ? await refreshCodexHookTrust() : [];
-  // Hook discovery starts a short-lived app-server per Codex home, and one stopped mid-install leaves staging behind.
+  if (signal?.aborted) return rows;
+  if (outcomes.some((o) => o.row.plugin === 'bootstrap' && o.pulled))
+    rows.push(...(await refreshCodexHookTrust(signal)));
+  if (signal?.aborted) return rows;
+  rows.push(await sweepPluginCacheStaging(signal));
+  if (signal?.aborted) return rows;
+  // Not awaited: the snapshot lane builds in a container and reports its own failures; the sweep rebuilds it.
+  if (changed.length > 0)
+    void launch(signal, () => requestCodexPluginSnapshotRefresh({ reason: 'plugin-update', repos: changed }));
+  if (changed.includes('design-artifact-loop')) rows.push(vendorDesignArtifactLoopIfPresent(signal));
+  if (signal?.aborted) return rows;
+  return [...rows, ...(await updateHostPlugins(pluginsRoot, signal))];
+}
+
+const CODEX_SURFACES = 'Codex plugin surfaces';
+const STAGING_SWEEP = 'Codex plugin cache staging';
+
+// Hook discovery starts a short-lived app-server per Codex home, and one stopped mid-install leaves staging behind.
+async function sweepPluginCacheStaging(signal: AbortSignal | undefined): Promise<UpdateResult> {
   try {
-    reportPluginCacheStaging(await sweepCodexPluginCacheStaging());
-    // eslint-disable-next-line no-catch-all/no-catch-all -- abort this tick's sweep: logged as a warning, nothing is removed, the next tick retries
+    const sweep = await launch(signal, () => sweepCodexPluginCacheStaging(undefined, signal));
+    reportPluginCacheStaging(sweep);
+    return {
+      plugin: STAGING_SWEEP,
+      changed: false,
+      ...(sweep.errors.length ? { error: sweep.errors.join('\n') } : {}),
+    };
+    // eslint-disable-next-line no-catch-all/no-catch-all -- refuse: the failure becomes this run's failing row, nothing more is removed, the next run sweeps again
   } catch (err) {
     log.warn('Codex plugin cache staging sweep failed', { err });
+    return { plugin: STAGING_SWEEP, changed: false, error: err instanceof Error ? err.message : String(err) };
   }
-  if (results.some((r) => r.changed)) {
-    void requestCodexPluginSnapshotRefresh({
-      reason: 'plugin-update',
-      repos: results.filter((r) => r.changed).map((r) => r.plugin),
-    });
-  }
-  if (results.some((r) => r.plugin === 'design-artifact-loop' && r.changed)) {
-    vendorDesignArtifactLoopIfPresent();
-  }
-  return [...results, ...trust, ...(await updateHostPlugins(pluginsRoot))];
 }
 
 const BOOTSTRAP_ORIGIN = 'https://github.com/davekim917/bootstrap.git';
@@ -387,17 +446,23 @@ function firstDifference(a: TreeManifest, b: TreeManifest, mayLackLinks = false)
  * The tree `npm ci --ignore-scripts` makes from this package.json and lockfile in a scratch directory. npm checks each
  * tarball against the lockfile's integrity hash, so an install byte-identical to it holds only what the lockfile pins.
  */
-async function lockfileInstallTree(packageJson: string, lockfile: string): Promise<TreeManifest> {
-  const scratch = fs.mkdtempSync(path.join(os.tmpdir(), 'nanoclaw-lockfile-install-'));
+async function lockfileInstallTree(
+  packageJson: string,
+  lockfile: string,
+  signal: AbortSignal | undefined,
+): Promise<TreeManifest> {
+  const scratch = launch(signal, () => fs.mkdtempSync(path.join(os.tmpdir(), 'nanoclaw-lockfile-install-')));
   try {
-    fs.writeFileSync(path.join(scratch, 'package.json'), packageJson);
-    fs.writeFileSync(path.join(scratch, NPM_LOCKFILE), lockfile);
+    launch(signal, () => fs.writeFileSync(path.join(scratch, 'package.json'), packageJson));
+    launch(signal, () => fs.writeFileSync(path.join(scratch, NPM_LOCKFILE), lockfile));
     const refusal = lockfileRefusal(scratch) ?? unpinnedPackages(lockfile);
     if (refusal) throw new Error('Bootstrap dependency install refused: ' + refusal);
-    await execFileAsync('npm', ['ci', '--ignore-scripts', '--no-audit', '--no-fund', '--prefer-offline'], {
-      cwd: scratch,
-      timeout: NPM_CI_TIMEOUT_MS,
-    });
+    await launch(signal, () =>
+      execFileAsync('npm', ['ci', '--ignore-scripts', '--no-audit', '--no-fund', '--prefer-offline'], {
+        cwd: scratch,
+        timeout: NPM_CI_TIMEOUT_MS,
+      }),
+    );
     const modules = path.join(scratch, 'node_modules');
     return fs.existsSync(modules) ? treeManifest(modules) : new Map();
   } finally {
@@ -405,13 +470,18 @@ async function lockfileInstallTree(packageJson: string, lockfile: string): Promi
   }
 }
 
-async function bootstrapVerifier(repo: string, sha: string, plugins: BootstrapPlugin[], installing: Set<string>) {
+async function bootstrapVerifier(
+  repo: string,
+  sha: string,
+  plugins: BootstrapPlugin[],
+  installing: Set<string>,
+  signal: AbortSignal | undefined,
+) {
   const git = async (...args: string[]) =>
     (
-      await execFileAsync('git', ['--no-replace-objects', ...args], {
-        cwd: repo,
-        timeout: GIT_PULL_TIMEOUT_MS,
-      })
+      await launch(signal, () =>
+        execFileAsync('git', ['--no-replace-objects', ...args], { cwd: repo, timeout: GIT_PULL_TIMEOUT_MS }),
+      )
     ).stdout;
   const manifest = '.agents/plugins/marketplace.json';
   // Every plugin's canonical tree is read, so every installed cache can be compared with it. The checkout itself is
@@ -445,7 +515,7 @@ async function bootstrapVerifier(repo: string, sha: string, plugins: BootstrapPl
       if (blocked.has(directory)) continue;
       for (const { full, entry } of walkTree(path.join(repo, directory), inRepoInstall)) {
         const file = path.relative(repo, full);
-        if (entry.isFile() && !files.has(file) && (await ignoredBytecode(file))) fs.rmSync(full);
+        if (entry.isFile() && !files.has(file) && (await ignoredBytecode(file))) launch(signal, () => fs.rmSync(full));
       }
     }
   }
@@ -477,7 +547,11 @@ async function bootstrapVerifier(repo: string, sha: string, plugins: BootstrapPl
       if (!files.has(manifestFile)) throw new Error('Bootstrap lockfile without a tracked package.json: ' + file);
       installs.set(
         modules,
-        await lockfileInstallTree(await git('show', sha + ':' + manifestFile), await git('show', sha + ':' + file)),
+        await lockfileInstallTree(
+          await git('show', sha + ':' + manifestFile),
+          await git('show', sha + ':' + file),
+          signal,
+        ),
       );
       // eslint-disable-next-line no-catch-all/no-catch-all -- refuses: the plugin gets no refresh, install or trust this tick, and the reason is reported
     } catch (err) {
@@ -511,7 +585,7 @@ async function bootstrapVerifier(repo: string, sha: string, plugins: BootstrapPl
   }
   const ids = new Set(plugins.filter((p) => hookedDirs.has(p.directory)).map((p) => p.id));
   async function verify() {
-    if ((await gitHead(repo)) !== sha) throw new Error('Bootstrap HEAD differs from canonical main');
+    if ((await gitHead(repo, signal)) !== sha) throw new Error('Bootstrap HEAD differs from canonical main');
     for (const directory of dirs) {
       if (blocked.has(directory)) continue;
       const root = path.join(repo, directory);
@@ -591,16 +665,18 @@ async function bootstrapVerifier(repo: string, sha: string, plugins: BootstrapPl
   return { ids, verify, clearIgnoredBytecode, checkDependencies, verifyCache };
 }
 
-async function hookSet(home: string, ...args: string[]): Promise<string> {
-  const { stdout } = await execFileAsync(process.execPath, [HOOK_SET, ...args], {
-    cwd: os.homedir(),
-    timeout: 150_000,
-    env: { ...process.env, CODEX_HOME: home },
-  });
+async function hookSet(signal: AbortSignal | undefined, home: string, ...args: string[]): Promise<string> {
+  const { stdout } = await launch(signal, () =>
+    execFileAsync(process.execPath, [HOOK_SET, ...args], {
+      cwd: os.homedir(),
+      timeout: 150_000,
+      env: { ...process.env, CODEX_HOME: home },
+    }),
+  );
   return stdout;
 }
 
-export async function refreshCodexHookTrust(): Promise<UpdateResult[]> {
+export async function refreshCodexHookTrust(signal?: AbortSignal): Promise<UpdateResult[]> {
   const root = os.homedir();
   const primary = path.join(root, '.codex');
   const repo = path.join(root, 'plugins/bootstrap');
@@ -609,18 +685,16 @@ export async function refreshCodexHookTrust(): Promise<UpdateResult[]> {
   try {
     if (!fs.lstatSync(primary).isDirectory()) throw new Error('unexpected primary home link');
     return await withFileLock(path.join(primary, '.bootstrap-install.lock'), async () => {
-      const { stdout } = await execFileAsync(
-        'git',
-        ['ls-remote', '--exit-code', '--refs', BOOTSTRAP_ORIGIN, 'refs/heads/main'],
-        {
+      const { stdout } = await launch(signal, () =>
+        execFileAsync('git', ['ls-remote', '--exit-code', '--refs', BOOTSTRAP_ORIGIN, 'refs/heads/main'], {
           cwd: root,
           env: pullEnv(),
           timeout: GIT_PULL_TIMEOUT_MS,
-        },
+        }),
       );
       const sha = /^([0-9a-f]{40})\trefs\/heads\/main$/.exec(stdout.trim())?.[1];
       if (!sha) throw new Error('No canonical main SHA for Bootstrap');
-      if ((await gitHead(repo)) !== sha) throw new Error('Bootstrap HEAD differs from canonical main');
+      if ((await gitHead(repo, signal)) !== sha) throw new Error('Bootstrap HEAD differs from canonical main');
 
       const backups = fs
         .readdirSync(root)
@@ -637,7 +711,7 @@ export async function refreshCodexHookTrust(): Promise<UpdateResult[]> {
         if (!config) continue;
         if (!fs.lstatSync(home).isDirectory() || !config.isFile())
           throw new Error('unexpected home or config link: ' + home);
-        const listed = JSON.parse(await hookSet(home, '--discover', home, repo)) as ListedBootstrapPlugin[];
+        const listed = JSON.parse(await hookSet(signal, home, '--discover', home, repo)) as ListedBootstrapPlugin[];
         const plugins = path.join(home, 'plugins');
         let linked = false;
         if (fs.lstatSync(plugins, { throwIfNoEntry: false })?.isSymbolicLink()) {
@@ -687,6 +761,7 @@ export async function refreshCodexHookTrust(): Promise<UpdateResult[]> {
         sha,
         [...homes.values()].flatMap((h) => [...h.enabled, ...h.missing]),
         new Set([...homes.values()].flatMap((h) => h.missing.map((p) => p.directory))),
+        signal,
       );
       await clearIgnoredBytecode();
       const blocked = checkDependencies();
@@ -719,12 +794,12 @@ export async function refreshCodexHookTrust(): Promise<UpdateResult[]> {
         const done = linked || home === primary ? sharedCache : new Set<string>();
         const stale = enabled.filter((p) => !done.has(p.id));
         if (stale.length) {
-          await hookSet(home, '--refresh', home, repo, JSON.stringify(stale.map((p) => p.name)));
+          await hookSet(signal, home, '--refresh', home, repo, JSON.stringify(stale.map((p) => p.name)));
           for (const p of stale) done.add(p.id);
         }
         // Reported only once its cache check passes below; a run stopped before then leaves it for the next tick's check.
         for (const p of missing) {
-          await hookSet(home, '--refresh', home, repo, JSON.stringify([p.name]));
+          await hookSet(signal, home, '--refresh', home, repo, JSON.stringify([p.name]));
           done.add(p.id);
         }
         if (stale.length || missing.length) await verify();
@@ -782,7 +857,7 @@ export async function refreshCodexHookTrust(): Promise<UpdateResult[]> {
         const ids = trusted.get(home)!;
         const plugin = HOOK_TRUST + ' ' + path.basename(home);
         try {
-          const output = await hookSet(home, '--reviewed', home, JSON.stringify(ids));
+          const output = await hookSet(signal, home, '--reviewed', home, JSON.stringify(ids));
           const { changed, issues, verified, active, persisted } = JSON.parse(output) as {
             changed: boolean | null;
             issues: string[];
@@ -801,7 +876,12 @@ export async function refreshCodexHookTrust(): Promise<UpdateResult[]> {
             return fresh ? 'Newly installed ' + fresh + ' left untrusted: ' + named : named;
           });
           if (reported.length) log.warn('Codex hook trust issues', { home, issues: reported });
-          results.push({ plugin, changed, error: reported.join('\n') || undefined });
+          results.push({
+            plugin,
+            changed,
+            ...(persisted?.length ? { granted: persisted } : {}),
+            error: reported.join('\n') || undefined,
+          });
           if (!verified && home === primary) break;
         } catch (err) {
           const error = err instanceof Error ? err.message : String(err);
@@ -824,13 +904,12 @@ export async function refreshCodexHookTrust(): Promise<UpdateResult[]> {
  * pulled are synced: a Git marketplace is third-party code nobody here reviewed. Runs on every tick, so an install
  * left behind by an earlier failure catches up without a new commit. The running sessions keep their copy until restart.
  */
-async function updateHostPlugins(pluginsRoot: string): Promise<UpdateResult[]> {
+async function updateHostPlugins(pluginsRoot: string, signal: AbortSignal | undefined): Promise<UpdateResult[]> {
   let entries: ClaudePluginEntry[];
   try {
-    const { stdout } = await execFileAsync('claude', ['plugin', 'list', '--json'], {
-      timeout: CLAUDE_PLUGIN_TIMEOUT_MS,
-      encoding: 'utf-8',
-    });
+    const { stdout } = await launch(signal, () =>
+      execFileAsync('claude', ['plugin', 'list', '--json'], { timeout: CLAUDE_PLUGIN_TIMEOUT_MS, encoding: 'utf-8' }),
+    );
     entries = JSON.parse(stdout) as ClaudePluginEntry[];
     if (!Array.isArray(entries)) throw new Error('claude plugin list --json did not return a list');
   } catch (err) {
@@ -851,17 +930,19 @@ async function updateHostPlugins(pluginsRoot: string): Promise<UpdateResult[]> {
   const fromCheckout = (e: ClaudePluginEntry) => e.readFromFolder && isPathInside(pluginsRoot, e.readFromFolder);
   for (const entry of entries.filter((e) => e.scope === 'user' && fromCheckout(e))) {
     const behind = entry.folderVersion !== undefined && entry.folderVersion !== entry.version;
-    results.push(behind ? await updateHostPlugin(entry.id) : { plugin: entry.id, changed: false });
+    results.push(behind ? await updateHostPlugin(entry.id, signal) : { plugin: entry.id, changed: false });
   }
   return results;
 }
 
-async function updateHostPlugin(id: string): Promise<UpdateResult> {
+async function updateHostPlugin(id: string, signal: AbortSignal | undefined): Promise<UpdateResult> {
   try {
-    const { stdout } = await execFileAsync('claude', ['plugin', 'update', id, '--scope', 'user', '--json'], {
-      timeout: CLAUDE_PLUGIN_TIMEOUT_MS,
-      encoding: 'utf-8',
-    });
+    const { stdout } = await launch(signal, () =>
+      execFileAsync('claude', ['plugin', 'update', id, '--scope', 'user', '--json'], {
+        timeout: CLAUDE_PLUGIN_TIMEOUT_MS,
+        encoding: 'utf-8',
+      }),
+    );
     const { updateOutcome, message } = JSON.parse(stdout) as { updateOutcome?: string; message?: string };
     if (updateOutcome !== 'updated' && updateOutcome !== 'up_to_date') {
       throw new Error(message ?? `claude plugin update returned ${updateOutcome}`);
@@ -891,27 +972,32 @@ function updateFailureMessage(err: unknown): string {
  * The vendored design-artifact-loop copies are bind-mounted at spawn, so no rebuild is needed. Writes into the
  * git-tracked tree and does NOT commit: the operator reviews and commits the result.
  */
-function vendorDesignArtifactLoopIfPresent(): void {
+function vendorDesignArtifactLoopIfPresent(signal: AbortSignal | undefined): UpdateResult {
+  const plugin = 'design-artifact-loop vendor';
   try {
-    const changed = vendorDesignArtifactLoop();
+    const changed = launch(signal, () => vendorDesignArtifactLoop());
     if (changed.length > 0) {
       log.info('design-artifact-loop auto-vendored from updated plugin repo', { files: changed });
     } else {
       log.debug('design-artifact-loop plugin repo updated but nothing to vendor (e.g. docs/assets only)');
     }
+    return { plugin, changed: false };
   } catch (err) {
     log.warn('design-artifact-loop auto-vendor failed', { err });
+    return { plugin, changed: false, error: err instanceof Error ? err.message : String(err) };
   }
 }
 
 /** Refresh every Codex surface derived from plugin repos that reaches containers (the plugin cache is bind-mounted). */
-export async function refreshCodexPluginSurfaces(): Promise<CodexSurfaceRefreshResult> {
-  const result: CodexSurfaceRefreshResult = {};
+export async function refreshCodexPluginSurfaces(signal?: AbortSignal): Promise<CodexSurfaceRefreshResult> {
+  const result: CodexSurfaceRefreshResult = { errors: [] };
+  const failed = (step: string, err: unknown) =>
+    result.errors.push(`${step}: ${err instanceof Error ? err.message : String(err)}`);
 
   // Plugin skills are deliberately not mirrored to host CLI paths: containers build their own skill set from
   // /workspace/plugins at spawn. Subagent mirrors stay: `~/.codex*/agents` is bind-mounted into containers.
   try {
-    result.subagents = syncCodexSubagents();
+    result.subagents = launch(signal, () => syncCodexSubagents());
     log.info('Codex subagent mirror refreshed', {
       targets: result.subagents.targets.length,
       discovered: result.subagents.discovered,
@@ -921,10 +1007,11 @@ export async function refreshCodexPluginSurfaces(): Promise<CodexSurfaceRefreshR
     });
   } catch (err) {
     log.warn('Codex subagent mirror refresh failed', { err });
+    failed('Codex subagent mirror', err);
   }
 
   try {
-    result.opencodeSubagents = syncOpenCodeSubagents();
+    result.opencodeSubagents = launch(signal, () => syncOpenCodeSubagents());
     log.info('OpenCode subagent mirror refreshed', {
       targets: result.opencodeSubagents.targets.length,
       discovered: result.opencodeSubagents.discovered,
@@ -934,13 +1021,16 @@ export async function refreshCodexPluginSurfaces(): Promise<CodexSurfaceRefreshR
     });
   } catch (err) {
     log.warn('OpenCode subagent mirror refresh failed', { err });
+    failed('OpenCode subagent mirror', err);
   }
 
   try {
-    const { stdout, stderr } = await execFileAsync('codex', ['plugin', 'marketplace', 'upgrade'], {
-      timeout: CODEX_MARKETPLACE_UPGRADE_TIMEOUT_MS,
-      encoding: 'utf-8',
-    });
+    const { stdout, stderr } = await launch(signal, () =>
+      execFileAsync('codex', ['plugin', 'marketplace', 'upgrade'], {
+        timeout: CODEX_MARKETPLACE_UPGRADE_TIMEOUT_MS,
+        encoding: 'utf-8',
+      }),
+    );
     const output = [stdout.trim(), stderr.trim()].filter(Boolean).join('\n');
     const changed =
       !/(No configured Git marketplaces to upgrade\.|All configured Git marketplaces are already up to date\.)/.test(
@@ -961,24 +1051,27 @@ export async function refreshCodexPluginSurfaces(): Promise<CodexSurfaceRefreshR
       }
     } else {
       log.warn('Codex marketplace upgrade failed', { err: msg });
+      failed('Codex marketplace upgrade', failureReason(msg));
     }
   }
 
   // MUST run before the plugin cache is re-copied: materialized copies of symlinked SKILL.md files go stale on
   // `git pull`, and the cache would copy the stale file.
   try {
-    const materialized = refreshMaterializedCodexSkills();
+    const materialized = launch(signal, () => refreshMaterializedCodexSkills());
     if (materialized.refreshed.length > 0) {
       log.info('Re-materialized codex skills for symlink-shipping plugins', {
         plugins: materialized.refreshed,
       });
     }
+    for (const failure of materialized.failures) failed('Codex skill re-materialization', failure);
   } catch (err) {
     log.warn('Codex skill re-materialization failed', { err });
+    failed('Codex skill re-materialization', err);
   }
 
   try {
-    result.localPluginCache = await syncCodexLocalMarketplacePluginCache();
+    result.localPluginCache = await launch(signal, () => syncCodexLocalMarketplacePluginCache(undefined, signal));
     log.info('Codex marketplace plugin cache refreshed', {
       target: result.localPluginCache.target,
       marketplaces: result.localPluginCache.marketplaces,
@@ -993,8 +1086,10 @@ export async function refreshCodexPluginSurfaces(): Promise<CodexSurfaceRefreshR
       errors: result.localPluginCache.errors.length,
     });
     reportPluginCacheStaging(result.localPluginCache);
+    for (const error of result.localPluginCache.errors) failed('Codex plugin cache', error);
   } catch (err) {
     log.warn('Codex marketplace plugin cache refresh failed', { err });
+    failed('Codex plugin cache', err);
   }
 
   return result;
@@ -1023,10 +1118,10 @@ function reportPluginCacheStaging(sweep: PluginCacheStagingSweep): void {
  * pulled and reports, through its failing/recovered notice, a snapshot that failed validation (containers keep the
  * previous one) or a checkout that is gone.
  */
-export async function checkBootstrapGuardSnapshot(pluginsRoot: string): Promise<UpdateResult[]> {
+export async function checkBootstrapGuardSnapshot(pluginsRoot: string, signal?: AbortSignal): Promise<UpdateResult[]> {
   const plugin = 'bootstrap guard snapshot';
   const outcome = fs.existsSync(pluginsRoot)
-    ? await refreshBootstrapSnapshot('plugin-update')
+    ? await launch(signal, () => refreshBootstrapSnapshot('plugin-update'))
     : ({ state: 'no-checkout' } as const);
   if (outcome.state === 'failed') {
     return [
@@ -1083,15 +1178,21 @@ function failureNotice(
   return { text: parts.length > 0 ? parts.join('\n') : null, next };
 }
 
-function createRunner(deps: PluginUpdaterDeps): () => Promise<void> {
+type Runner = () => Promise<UpdateResult[]>;
+
+function createRunner(deps: PluginUpdaterDeps, signal: AbortSignal): Runner {
   const notifyTimeoutMs = deps.notifyTimeoutMs ?? DEFAULT_NOTIFY_TIMEOUT_MS;
   let reported = new Map<string, string>();
-  let running = false;
+  let inFlight: Promise<UpdateResult[]> | null = null;
 
-  async function runOnce(): Promise<void> {
-    const results = await runPluginUpdates();
+  async function runOnce(): Promise<UpdateResult[]> {
+    const results = await runPluginUpdates(signal);
+    // A run cut short by shutdown observed nothing complete: it neither notifies nor changes `reported`.
+    if (signal.aborted) return results;
     const pluginsRoot = path.join(os.homedir(), 'plugins');
-    if (deps.probeGuardCore) results.push(...(await deps.probeGuardCore(pluginsRoot)));
+    const probe = deps.probeGuardCore;
+    if (probe) results.push(...(await launch(signal, () => probe(pluginsRoot, signal))));
+    if (signal.aborted) return results;
     const changed = results.filter((r) => r.changed);
     const messages: string[] = [];
     if (changed.length > 0)
@@ -1111,35 +1212,133 @@ function createRunner(deps: PluginUpdaterDeps): () => Promise<void> {
         ]);
       } catch (err) {
         log.warn('Plugin update notify failed', { err });
-        return;
+        return results;
       } finally {
         clearTimeout(timer);
       }
     }
     reported = failures.next;
+    return results;
   }
 
-  return async () => {
-    if (running) {
-      log.info('Plugin updater: previous run still in progress, skipping');
-      return;
+  return () => {
+    if (inFlight) {
+      log.info('Plugin updater: previous run still in progress, joining it');
+      return inFlight;
     }
-    running = true;
-    try {
-      await runOnce();
-    } finally {
-      running = false;
+    inFlight = runOnce().finally(() => {
+      inFlight = null;
       log.info('Plugin updater: run complete', { failing: reported.size, rows: [...reported.keys()] });
-    }
+    });
+    return inFlight;
   };
 }
 
 let intervalHandle: NodeJS.Timeout | null = null;
 let startupHandle: NodeJS.Timeout | null = null;
+let runner: Runner | null = null;
+let shutdown: AbortController | null = null;
+
+/**
+ * Runs the updater now through the hourly tick's runner, or returns the results of the run already in flight. Rejects
+ * at once when the host starts shutting down, without waiting for that run.
+ */
+export async function runPluginUpdatesNow(): Promise<UpdateResult[]> {
+  const signal = shutdown?.signal;
+  if (signal?.aborted) throw signal.reason;
+  if (!runner || !signal) throw new Error('the plugin updater is not running in this process');
+  const run = runner;
+  return new Promise<UpdateResult[]>((resolve, reject) => {
+    const onAbort = () => reject(signal.reason);
+    signal.addEventListener('abort', onAbort, { once: true });
+    run()
+      .then(resolve, reject)
+      .finally(() => signal.removeEventListener('abort', onAbort));
+  });
+}
+
+export interface PluginUpdateReport {
+  failed: boolean;
+  updated: Array<{ plugin: string; sha?: string }>;
+  codexInstalls: Array<{ home: string; plugin: string }>;
+  hookTrust: Array<{ home: string; changed: boolean | null; granted: string[] }>;
+  leftOut: string[];
+  failures: Array<{ plugin: string; error: string }>;
+}
+
+export function summarizePluginUpdate(results: UpdateResult[]): PluginUpdateReport {
+  const report: PluginUpdateReport = {
+    failed: false,
+    updated: [],
+    codexInstalls: [],
+    hookTrust: [],
+    leftOut: [],
+    failures: [],
+  };
+  for (const r of results) {
+    if (r.plugin === PLUGIN_CHECKS || r.plugin === PLUGIN_INSTALL) {
+      if (r.error) {
+        const [heading, ...details] = r.error.split('\n').filter(Boolean);
+        report.leftOut.push(...(details.length ? details : [heading]));
+      }
+      continue;
+    }
+    if (r.plugin.startsWith(PLUGIN_INSTALL + ' ')) {
+      const [home, ...plugin] = r.plugin.slice(PLUGIN_INSTALL.length + 1).split(' ');
+      if (r.changed) report.codexInstalls.push({ home, plugin: plugin.join(' ') });
+    } else if (r.plugin.startsWith(HOOK_TRUST + ' ')) {
+      report.hookTrust.push({
+        home: r.plugin.slice(HOOK_TRUST.length + 1),
+        changed: r.changed,
+        granted: r.granted ?? [],
+      });
+    } else if (r.changed) {
+      report.updated.push(r.sha ? { plugin: r.plugin, sha: r.sha } : { plugin: r.plugin });
+    }
+    if (r.error) report.failures.push({ plugin: r.plugin, error: r.error });
+  }
+  report.failed = report.failures.length > 0 || report.leftOut.length > 0;
+  return report;
+}
+
+export function formatPluginUpdateReport(report: PluginUpdateReport): string {
+  const lines = [
+    `Plugin update ${report.failed ? 'FAILED' : 'ok'}: ${report.updated.length} updated, ` +
+      `${report.codexInstalls.length} Codex install(s), ${report.leftOut.length} left out, ${report.failures.length} failed`,
+  ];
+  const section = (title: string, rows: string[]) => {
+    if (rows.length) lines.push('', title, ...rows.map((row) => '  ' + row));
+  };
+  section(
+    'Updated:',
+    report.updated.map((u) => (u.sha ? `${u.plugin} → ${u.sha.slice(0, 12)}` : u.plugin)),
+  );
+  section(
+    'Codex installs:',
+    report.codexInstalls.map((i) => `${i.home}: ${i.plugin}`),
+  );
+  section(
+    'Hook trust:',
+    report.hookTrust.map((t) =>
+      t.granted.length
+        ? `${t.home}: granted ${t.granted.join(', ')}`
+        : `${t.home}: ${t.changed === null ? 'outcome unknown' : t.changed ? 'changed' : 'unchanged'}`,
+    ),
+  );
+  section('Left out:', report.leftOut);
+  section(
+    'Failed:',
+    report.failures.map((f) => `${f.plugin}: ${failureReason(f.error)}`),
+  );
+  return lines.join('\n');
+}
 
 export function startPluginUpdater(deps: PluginUpdaterDeps = {}): void {
   if (intervalHandle || startupHandle) return;
-  const run = createRunner(deps);
+  shutdown = new AbortController();
+  const run = createRunner(deps, shutdown.signal);
+  runner = run;
+  deps.hostSignal?.addEventListener('abort', () => stopPluginUpdater(), { once: true });
   startupHandle = setTimeout(() => {
     startupHandle = null;
     run().catch((err) => log.error('Plugin updater startup run failed', { err }));
@@ -1151,7 +1350,10 @@ export function startPluginUpdater(deps: PluginUpdaterDeps = {}): void {
   intervalHandle.unref?.();
 }
 
+/** Stops new runs and fails every waiting caller at once; the run in flight starts no further step. */
 export function stopPluginUpdater(): void {
+  runner = null;
+  shutdown?.abort(new Error(SHUTTING_DOWN));
   if (startupHandle) {
     clearTimeout(startupHandle);
     startupHandle = null;
@@ -1162,9 +1364,10 @@ export function stopPluginUpdater(): void {
   }
 }
 
-onHostStart(function pluginUpdaterHostStart() {
+onHostStart(function pluginUpdaterHostStart({ signal }) {
   // UNGUARDED — a synchronous startup failure must abort boot (§4.2).
   startPluginUpdater({
+    hostSignal: signal,
     probeGuardCore: checkBootstrapGuardSnapshot,
     notify: async (platformId, text) => {
       const parts = platformId.split(':');

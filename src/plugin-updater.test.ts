@@ -12,21 +12,26 @@ vi.mock('./log.js', () => ({
 vi.mock('./opencode-sync.js', () => ({
   syncOpenCodeSubagents: vi.fn(() => ({ targets: [], discovered: 0, writes: 0, removedFiles: 0, skipped: [] })),
 }));
-vi.mock('./codex-skill-materialize.js', () => ({ refreshMaterializedCodexSkills: vi.fn(() => ({ refreshed: [] })) }));
+vi.mock('./codex-skill-materialize.js', () => ({
+  refreshMaterializedCodexSkills: vi.fn(() => ({ refreshed: [], failures: [] as string[] })),
+}));
 vi.mock('./design-artifact-loop-vendor.js', () => ({ vendorDesignArtifactLoop: vi.fn(() => []) }));
 vi.mock('./delivery.js', () => ({ getDeliveryAdapter: vi.fn() }));
 vi.mock('./host-lifecycle.js', () => ({ onHostStart: vi.fn(), onHostShutdown: vi.fn() }));
 vi.mock('./codex-plugin-snapshots.js', () => ({ requestCodexPluginSnapshotRefresh: vi.fn(async () => undefined) }));
 
 import { requestCodexPluginSnapshotRefresh } from './codex-plugin-snapshots.js';
+import { refreshMaterializedCodexSkills } from './codex-skill-materialize.js';
 import { syncCodexLocalMarketplacePluginCache } from './codex-sync.js';
 import { log } from './log.js';
 import {
   checkBootstrapGuardSnapshot,
   refreshCodexHookTrust,
   runPluginUpdates,
+  runPluginUpdatesNow,
   startPluginUpdater,
   stopPluginUpdater,
+  summarizePluginUpdate,
   type UpdateResult,
 } from './plugin-updater.js';
 import { _setBootstrapSnapshotDepsForTesting, refreshBootstrapSnapshot } from './bootstrap-snapshot.js';
@@ -45,15 +50,22 @@ echo "All configured Git marketplaces are already up to date."
 const FAKE_GIT = `#!/bin/sh
 state="$PWD/.git/fake"
 case "$1" in
-  rev-parse) if [ -e "$state/pulled" ]; then echo new; else echo old; fi ;;
+  rev-parse)
+    [ -e "$state/rev-parse-blocks" ] && : > "$state/rev-parse-started"
+    while [ -e "$state/rev-parse-blocks" ]; do sleep 0.05; done
+    if [ -e "$state/pulled" ]; then echo new; else echo old; fi ;;
   pull)
     fails=; [ -e "$state/pull-fails" ] && fails=$(cat "$state/pull-fails"; echo .)
     echo "pull $(env | grep -oE '^(HTTPS_PROXY|https_proxy|HTTP_PROXY|http_proxy)=' | tr -d '=' | tr '\\n' ' ')" >> "$state/pulls"
+    while [ -e "$state/pull-blocks" ]; do sleep 0.05; done
     [ "$fails" = "." ] && { echo "fatal: pull boom" >&2; exit 1; }
     [ -n "$fails" ] && { printf '%s' "\${fails%.}" >&2; exit 1; }
     [ -e "$state/upstream-moved" ] && : > "$state/pulled"
     echo "Updating" ;;
-  ls-tree) if [ -e "$state/ls-tree-fails" ]; then echo "fatal: ls-tree boom" >&2; exit 128; fi ;;
+  ls-tree)
+    [ -e "$state/ls-tree-blocks" ] && : > "$state/ls-tree-started"
+    while [ -e "$state/ls-tree-blocks" ]; do sleep 0.05; done
+    if [ -e "$state/ls-tree-fails" ]; then echo "fatal: ls-tree boom" >&2; exit 128; fi ;;
   diff)
     [ -e "$state/diff-fails" ] && { echo "fatal: diff boom" >&2; exit 128; }
     [ -e "$state/diff-out" ] && tr '\\n' '\\0' < "$state/diff-out" ;;
@@ -75,6 +87,9 @@ case "$1 $2" in
   *) exit 2 ;;
 esac
 `;
+
+const SURFACES = { plugin: 'Codex plugin surfaces', changed: false };
+const STAGING = { plugin: 'Codex plugin cache staging', changed: false };
 
 const REGISTRY_LOCK = JSON.stringify({
   lockfileVersion: 3,
@@ -221,7 +236,18 @@ describe('with real git: installs only where the pulled range changed a lockfile
 
     const results = await runPluginUpdates();
 
-    expect(results).toEqual([{ plugin: 'bootstrap', changed: true }]);
+    expect(results).toEqual([
+      {
+        plugin: 'bootstrap',
+        changed: true,
+        sha: git(upstream, 'rev-parse', 'HEAD').trim(),
+        error: expect.stringMatching(
+          /^error: dependency install refused in plugins\/gitdep: linked, workspace or non-registry packages .*node_modules\/evil$/,
+        ),
+      },
+      SURFACES,
+      STAGING,
+    ]);
     expect(vi.mocked(requestCodexPluginSnapshotRefresh).mock.calls).toEqual([
       [{ reason: 'plugin-update', repos: ['bootstrap'] }],
     ]);
@@ -262,7 +288,7 @@ describe('with real git: installs only where the pulled range changed a lockfile
   it('runs nothing when the pull brings no commits', async () => {
     const results = await runPluginUpdates();
 
-    expect(results).toEqual([{ plugin: 'bootstrap', changed: false }]);
+    expect(results).toEqual([{ plugin: 'bootstrap', changed: false }, STAGING]);
     expect(npmCalls()).toEqual([]);
   });
 
@@ -272,7 +298,11 @@ describe('with real git: installs only where the pulled range changed a lockfile
 
     const results = await runPluginUpdates();
 
-    expect(results).toEqual([{ plugin: 'bootstrap', changed: true }]);
+    expect(results).toEqual([
+      { plugin: 'bootstrap', changed: true, sha: git(upstream, 'rev-parse', 'HEAD').trim() },
+      SURFACES,
+      STAGING,
+    ]);
     expect(npmCalls()).toEqual([]);
   });
 });
@@ -1261,6 +1291,7 @@ ln -s ../dep/index.js node_modules/.bin/dep
       {
         plugin: 'Codex hook trust .codex',
         changed: true,
+        granted: ['compass@davekim917-bootstrap:hooks/run.json:session_start:0:0'],
         error: expect.stringContaining('Trust persisted, dispatch unverified'),
       },
       { plugin: 'Codex plugin install', changed: false },
@@ -1397,6 +1428,7 @@ describe('with fake git: failures stay inside their plugin', () => {
       expect(claudeCalls()).toEqual(['plugin list --json', 'plugin update orchestrate --scope user --json']);
       expect(results).toEqual([
         { plugin: 'bootstrap', changed: false },
+        STAGING,
         { plugin: 'orchestrate', changed: true },
         { plugin: 'current', changed: false },
       ]);
@@ -1411,6 +1443,7 @@ describe('with fake git: failures stay inside their plugin', () => {
 
       expect(await runPluginUpdates()).toEqual([
         { plugin: 'bootstrap', changed: false },
+        STAGING,
         { plugin: 'claude plugin list', changed: false, error: expect.any(String) },
       ]);
     });
@@ -1464,7 +1497,7 @@ describe('with fake git: failures stay inside their plugin', () => {
     });
   });
 
-  it('a failing npm ci warns and does not stop other plugins or their installs', async () => {
+  it("a failing npm ci fails its plugin's row and does not stop other plugins or their installs", async () => {
     const broken = fakePlugin(
       'broken',
       { 'upstream-moved': '', 'diff-out': 'package-lock.json\n' },
@@ -1480,8 +1513,10 @@ describe('with fake git: failures stay inside their plugin', () => {
     const results = await runPluginUpdates();
 
     expect(results.sort((a, b) => a.plugin.localeCompare(b.plugin))).toEqual([
-      { plugin: 'broken', changed: true },
-      { plugin: 'healthy', changed: true },
+      { plugin: 'broken', changed: true, sha: 'new', error: 'error: dependency install failed in .: npm ERR! boom' },
+      STAGING,
+      SURFACES,
+      { plugin: 'healthy', changed: true, sha: 'new' },
     ]);
     expect(npmCalls().sort()).toEqual([
       'broken ci --ignore-scripts --prefix broken',
@@ -1497,12 +1532,21 @@ describe('with fake git: failures stay inside their plugin', () => {
     );
   });
 
-  it('a failing lockfile diff warns and installs nothing for that plugin', async () => {
+  it("a failing lockfile diff fails its plugin's row and installs nothing for it", async () => {
     fakePlugin('p', { 'upstream-moved': '', 'diff-fails': '' }, { 'package-lock.json': REGISTRY_LOCK });
 
     const results = await runPluginUpdates();
 
-    expect(results).toEqual([{ plugin: 'p', changed: true }]);
+    expect(results).toEqual([
+      {
+        plugin: 'p',
+        changed: true,
+        sha: 'new',
+        error: 'error: lockfile diff failed, no dependency install ran: fatal: diff boom',
+      },
+      SURFACES,
+      STAGING,
+    ]);
     expect(npmCalls()).toEqual([]);
     expect(log.warn).toHaveBeenCalledWith(
       'Plugin lockfile diff failed; skipping dependency install',
@@ -1510,7 +1554,7 @@ describe('with fake git: failures stay inside their plugin', () => {
     );
   });
 
-  it('a failing install-provenance check warns and installs nothing for that lockfile', async () => {
+  it("a failing install-provenance check fails its plugin's row and installs nothing for that lockfile", async () => {
     fakePlugin(
       'p',
       { 'upstream-moved': '', 'diff-out': 'package-lock.json\n', 'ls-tree-fails': '' },
@@ -1519,12 +1563,122 @@ describe('with fake git: failures stay inside their plugin', () => {
 
     const results = await runPluginUpdates();
 
-    expect(results).toEqual([{ plugin: 'p', changed: true }]);
+    expect(results).toEqual([
+      { plugin: 'p', changed: true, sha: 'new', error: 'error: dependency install failed in .: fatal: ls-tree boom' },
+      SURFACES,
+      STAGING,
+    ]);
     expect(npmCalls()).toEqual([]);
     expect(log.warn).toHaveBeenCalledWith(
       'Plugin dependency install failed',
       expect.objectContaining({ plugin: 'p', err: expect.stringContaining('ls-tree boom') }),
     );
+  });
+
+  describe('host shutdown', () => {
+    const SHUTTING_DOWN = 'host shutting down; rerun after restart';
+    const completedRuns = () =>
+      vi.mocked(log.info).mock.calls.filter(([msg]) => msg === 'Plugin updater: run complete').length;
+
+    afterEach(() => stopPluginUpdater());
+
+    it('fails a waiting caller at once, and starts no step after the pull in flight', async () => {
+      const dir = fakePlugin(
+        'p',
+        { 'upstream-moved': '', 'pull-blocks': '', 'diff-out': 'package-lock.json\n' },
+        { 'package-lock.json': REGISTRY_LOCK },
+      );
+      const host = new AbortController();
+      startPluginUpdater({ hostSignal: host.signal });
+      const waiting = runPluginUpdatesNow();
+      await vi.waitFor(() => expect(fs.existsSync(path.join(dir, '.git/fake/pulls'))).toBe(true));
+
+      host.abort();
+      await expect(waiting).rejects.toThrow(SHUTTING_DOWN);
+      await expect(runPluginUpdatesNow()).rejects.toThrow(SHUTTING_DOWN);
+      expect(completedRuns()).toBe(0);
+
+      fs.rmSync(path.join(dir, '.git/fake/pull-blocks'));
+      await vi.waitFor(() => expect(completedRuns()).toBe(1));
+      expect(fs.existsSync(path.join(dir, '.git/fake/pulled'))).toBe(true);
+      expect(npmCalls()).toEqual([]);
+    });
+
+    it.each([
+      ['reading HEAD, before the pull', 'rev-parse'],
+      ['checking for an install, before npm ci', 'ls-tree'],
+    ])('a shutdown that lands while %s starts nothing after it', async (_when, step) => {
+      const dir = fakePlugin(
+        'p',
+        { 'upstream-moved': '', 'diff-out': 'package-lock.json\n' },
+        { 'package-lock.json': REGISTRY_LOCK },
+      );
+      write(path.join(dir, '.git/fake', step + '-blocks'), '');
+      startPluginUpdater({});
+      runPluginUpdatesNow().catch(() => undefined);
+      await vi.waitFor(() => expect(fs.existsSync(path.join(dir, '.git/fake', step + '-started'))).toBe(true));
+
+      stopPluginUpdater();
+      fs.rmSync(path.join(dir, '.git/fake', step + '-blocks'));
+      await vi.waitFor(() => expect(completedRuns()).toBe(1));
+      expect(fs.existsSync(path.join(dir, '.git/fake/pulls'))).toBe(step !== 'rev-parse');
+      expect(npmCalls()).toEqual([]);
+    });
+
+    it('starts no pull once the host is shutting down', async () => {
+      const dir = fakePlugin('p', { 'upstream-moved': '' });
+      startPluginUpdater({});
+      stopPluginUpdater();
+      await expect(runPluginUpdatesNow()).rejects.toThrow(SHUTTING_DOWN);
+      expect(fs.existsSync(path.join(dir, '.git/fake/pulls'))).toBe(false);
+    });
+  });
+
+  it('still runs the hook trust pass when only a bootstrap dependency install failed', async () => {
+    const dir = fakePlugin(
+      'bootstrap',
+      { 'upstream-moved': '', 'diff-out': 'package-lock.json\n' },
+      { 'package-lock.json': REGISTRY_LOCK },
+    );
+    write(path.join(dir, '.npm-fails'), '');
+    write(path.join(home, '.codex/config.toml'), '');
+
+    const results = await runPluginUpdates();
+
+    expect(results.find((r) => r.plugin === 'bootstrap')?.error).toBe(
+      'error: dependency install failed in .: npm ERR! boom',
+    );
+    expect(results.some((r) => r.plugin.startsWith('Codex hook trust'))).toBe(true);
+  });
+
+  it('reports a skill it could not re-materialize as a failing row', async () => {
+    fakePlugin('p', { 'upstream-moved': '' });
+    vi.mocked(refreshMaterializedCodexSkills).mockReturnValueOnce({
+      refreshed: ['p'],
+      failures: ['/x/SKILL.md: EACCES'],
+    });
+
+    const results = await runPluginUpdates();
+
+    expect(results.find((r) => r.plugin === 'Codex plugin surfaces')).toEqual({
+      plugin: 'Codex plugin surfaces',
+      changed: false,
+      error: 'Codex skill re-materialization: /x/SKILL.md: EACCES',
+    });
+  });
+
+  it('reports a failed Codex marketplace upgrade as a failing row', async () => {
+    fakePlugin('p', { 'upstream-moved': '' });
+    writeExecutable(path.join(tmp, 'bin', 'codex'), '#!/bin/sh\necho "error: upgrade boom" >&2\nexit 1\n');
+
+    const results = await runPluginUpdates();
+
+    expect(results.find((r) => r.plugin === 'Codex plugin surfaces')).toEqual({
+      plugin: 'Codex plugin surfaces',
+      changed: false,
+      error: 'Codex marketplace upgrade: error: upgrade boom',
+    });
+    expect(summarizePluginUpdate(results).failed).toBe(true);
   });
 
   it('pulls without the gateway proxy the daemon runs behind', async () => {
@@ -1598,7 +1752,7 @@ describe('with fake git: failures stay inside their plugin', () => {
       probe.mockResolvedValue([{ plugin: 'guard bundle (host checkout check)', changed: false }]);
       await nextRun(60 * 60 * 1000);
 
-      expect(probe).toHaveBeenCalledWith(path.join(home, 'plugins'));
+      expect(probe).toHaveBeenCalledWith(path.join(home, 'plugins'), expect.any(AbortSignal));
       expect(notify.mock.calls).toEqual([
         [
           'slack:C123',
@@ -1630,7 +1784,7 @@ describe('with fake git: failures stay inside their plugin', () => {
       expect(log.warn).toHaveBeenCalledWith('Plugin update notify failed', expect.anything());
     });
 
-    it('skips a tick that lands while the previous run is still delivering its notice', async () => {
+    it('joins, and does not repeat, a run still delivering its notice when a tick lands', async () => {
       fakePlugin('down', { 'pull-fails': 'fatal: Authentication failed for repo\n' });
       let deliver!: () => void;
       const notify = vi.fn(() => new Promise<void>((resolve) => (deliver = resolve)));
@@ -1639,7 +1793,7 @@ describe('with fake git: failures stay inside their plugin', () => {
       await vi.advanceTimersByTimeAsync(5 * 60 * 1000);
       await vi.waitFor(() => expect(notify).toHaveBeenCalledTimes(1));
       await vi.advanceTimersByTimeAsync(60 * 60 * 1000);
-      expect(log.info).toHaveBeenCalledWith('Plugin updater: previous run still in progress, skipping');
+      expect(log.info).toHaveBeenCalledWith('Plugin updater: previous run still in progress, joining it');
       deliver();
       await vi.waitFor(() => expect(completedRuns()).toBe(1));
       await nextRun(60 * 60 * 1000);
@@ -1680,7 +1834,7 @@ describe('with fake git: failures stay inside their plugin', () => {
     const results = await runPluginUpdates();
 
     expect(results.find((r) => r.plugin === 'down')).toMatchObject({ changed: false, error: expect.any(String) });
-    expect(results.find((r) => r.plugin === 'up')).toEqual({ plugin: 'up', changed: true });
+    expect(results.find((r) => r.plugin === 'up')).toEqual({ plugin: 'up', changed: true, sha: 'new' });
     expect(npmCalls()).toEqual(['up ci --ignore-scripts --prefix up']);
   });
 
@@ -1850,5 +2004,40 @@ describe('the bootstrap guard snapshot in the updater notice', () => {
         error: expect.stringMatching(/^the bootstrap checkout is missing; containers keep [0-9a-f]{32}$/),
       },
     ]);
+  });
+});
+
+describe('every mutating launch goes through launch()', () => {
+  // Spawns, any fs call that is not a read, and the mutating calls this module imports. A new one outside launch() fails.
+  const FS_READS = [
+    'existsSync',
+    'readFileSync',
+    'readdirSync',
+    'statSync',
+    'lstatSync',
+    'realpathSync',
+    'readlinkSync',
+  ];
+  const LAUNCH_SITE =
+    /\b(execFileAsync|fs\.(\w+)|sweepCodexPluginCacheStaging|requestCodexPluginSnapshotRefresh|syncCodexSubagents|syncOpenCodeSubagents|syncCodexLocalMarketplacePluginCache|refreshMaterializedCodexSkills|vendorDesignArtifactLoop|refreshBootstrapSnapshot|writeFileAtomic|probe)\(/g;
+  // Removes the step's own scratch directory: cleanup has to run after a shutdown too.
+  const EXEMPT = ['fs.rmSync(scratch, { recursive: true, force: true })'];
+  const source = fs.readFileSync(new URL('./plugin-updater.ts', import.meta.url), 'utf8');
+
+  it('checks for shutdown immediately before each one', () => {
+    const sites = [...source.matchAll(LAUNCH_SITE)].filter((m) => !m[2] || !FS_READS.includes(m[2]));
+    const unguarded = sites
+      .filter((m) => !/launch\(signal, \(\) =>\s*$/.test(source.slice(Math.max(0, m.index - 60), m.index)))
+      .map((m) => source.slice(m.index, source.indexOf('\n', m.index)).trim())
+      .filter((line) => !EXEMPT.some((e) => line.startsWith(e)));
+    expect(sites.length).toBeGreaterThan(20);
+    expect(unguarded).toEqual([]);
+    expect(source.match(/throwIfAborted\(/g)).toHaveLength(1);
+  });
+
+  it('hands every launch() the run signal', () => {
+    const calls = [...source.matchAll(/\blaunch\(([^,)]*)/g)].map((m) => m[1]);
+    expect(calls.length).toBeGreaterThan(20);
+    expect(calls.filter((arg) => arg !== 'signal' && arg !== 'signal: AbortSignal | undefined')).toEqual([]);
   });
 });

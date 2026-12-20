@@ -31,7 +31,7 @@ export type ResponseFrame =
   // old clients that don't know the field just fall back to their own
   // rendering of `data`.
   | { id: string; ok: true; data: unknown; human?: string }
-  | { id: string; ok: false; error: { code: ErrorCode; message: string } };
+  | { id: string; ok: false; error: { code: ErrorCode; message: string }; data?: unknown; human?: string };
 
 export type ErrorCode =
   | 'unknown-command'

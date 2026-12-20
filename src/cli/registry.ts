@@ -84,6 +84,12 @@ export type CommandDef<TArgs = unknown, TData = unknown> = {
    * throwing formatter is ignored — clients fall back to rendering `data`.
    */
   formatHuman?: (data: TData) => string;
+  /**
+   * Names a failure the handler's result reports; dispatch then answers with an error frame that still carries
+   * `data` and `human`, so `ncl` prints the result and exits non-zero. Host-only: the container client reads no
+   * data from an error frame.
+   */
+  failure?: (data: TData) => string | null;
 };
 
 const registry = new Map<string, CommandDef>();
@@ -92,6 +98,9 @@ const commandGuards = new Map<string, GuardedAction>();
 export function register<TArgs, TData>(def: CommandDef<TArgs, TData>): void {
   if (registry.has(def.name)) {
     throw new Error(`CLI command "${def.name}" already registered`);
+  }
+  if (def.failure && !def.hostOnly) {
+    throw new Error(`CLI command "${def.name}" sets failure but is not hostOnly`);
   }
   registry.set(def.name, def as CommandDef);
   // Declaration is registration: every command gets a guard-catalog entry

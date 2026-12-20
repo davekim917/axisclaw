@@ -228,14 +228,18 @@ export async function dispatch(
     // the Bun container client (which can't import host formatters) — prints
     // one canonical rendering. Runs after scope filtering; a throwing
     // formatter degrades to plain `data`, never fails the response.
+    let human: string | undefined;
     if (cmd.formatHuman) {
       try {
-        return { id: req.id, ok: true, data, human: cmd.formatHuman(data) };
+        human = cmd.formatHuman(data);
       } catch {
         // fall through to the plain frame
       }
     }
-    return { id: req.id, ok: true, data };
+    const shown = human === undefined ? {} : { human };
+    const failure = cmd.failure?.(data);
+    if (failure) return { id: req.id, ok: false, error: { code: 'handler-error', message: failure }, data, ...shown };
+    return { id: req.id, ok: true, data, ...shown };
   } catch (e) {
     return err(req.id, 'handler-error', errMsg(e));
   }

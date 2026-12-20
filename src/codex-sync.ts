@@ -123,18 +123,26 @@ function pluginCacheLocations(): { codexDir: string; target: string; lock: strin
  */
 export async function syncCodexLocalMarketplacePluginCache(
   now: number = Date.now(),
+  signal?: AbortSignal,
 ): Promise<CodexLocalMarketplacePluginCacheSyncResult> {
   const { codexDir, target, lock } = pluginCacheLocations();
-  return withFileLock(lock, () => syncPluginCacheLocked(codexDir, target, now), {
+  // Checked once the lock is held: the wait for it can outlast a host shutdown.
+  return withFileLock(lock, () => (signal?.throwIfAborted(), syncPluginCacheLocked(codexDir, target, now)), {
     label: 'Codex plugin cache sync',
     waitSec: 600,
   });
 }
 
 /** Remove abandoned install staging from `~/.codex/plugins/cache` without re-syncing any plugin. */
-export async function sweepCodexPluginCacheStaging(now: number = Date.now()): Promise<PluginCacheStagingSweep> {
+export async function sweepCodexPluginCacheStaging(
+  now: number = Date.now(),
+  signal?: AbortSignal,
+): Promise<PluginCacheStagingSweep> {
   const { target, lock } = pluginCacheLocations();
-  return withFileLock(lock, () => sweepStaging(target, now), { label: 'Codex plugin cache sync', waitSec: 600 });
+  return withFileLock(lock, () => (signal?.throwIfAborted(), sweepStaging(target, now)), {
+    label: 'Codex plugin cache sync',
+    waitSec: 600,
+  });
 }
 
 function syncPluginCacheLocked(
