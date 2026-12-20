@@ -24,7 +24,7 @@ server the agent knows about. There is no second list to update:
 - `--description` becomes the entry's `useFor` text verbatim.
 - Without one, the agent gets a generic line naming the transport and saying the tools are
   self-describing under `mcp__<name>__*`. Nothing invents a purpose for the server.
-- `--display-name` is the label (`DeepWiki`); absent, it is the server name capitalized.
+- `--display-name` is the label (`Exa`); absent, it is the server name capitalized.
 
 Both fields are host-only metadata: `serializeMcpServersEnv` strips them before the map reaches a
 container, so no provider ever sees them.

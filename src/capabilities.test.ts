@@ -630,13 +630,12 @@ describe('buildSessionServicesSnapshot', () => {
       additionalMounts: [],
       skills: 'all',
       tools: [],
-      excludeMcpServers: ['exa', 'deepwiki', 'pocket', 'granola'],
+      excludeMcpServers: ['exa', 'pocket', 'granola'],
     });
 
     const names = (await buildSessionServicesSnapshot(ag.id)).services.map((service) => service.name);
 
     expect(names).not.toContain('Exa');
-    expect(names).not.toContain('DeepWiki');
     expect(names).not.toContain('Pocket');
     expect(names).not.toContain('Granola');
   });
@@ -659,9 +658,9 @@ describe('buildSessionServicesSnapshot', () => {
     const services = (await buildSessionServicesSnapshot(ag.id)).services;
 
     // Fleet default, inherited by every group with no per-group wiring at all.
-    const deepwiki = services.find((s) => s.name === 'DeepWiki');
-    expect(deepwiki?.mcpNamespace).toBe('mcp__deepwiki__*');
-    expect(deepwiki?.useFor).toContain('AI-powered documentation');
+    const exa = services.find((s) => s.name === 'Exa');
+    expect(exa?.mcpNamespace).toBe('mcp__exa__*');
+    expect(exa?.useFor).toContain('Web search, research, and code context');
 
     // The group's own entry, described by its own `description`.
     const acme = services.find((s) => s.name === 'Acme');
@@ -699,7 +698,7 @@ describe('buildSessionServicesSnapshot', () => {
     expect(names.some((n) => /slack-user-token/i.test(n))).toBe(false);
     expect(names).not.toContain('Broken');
     // The rest of the snapshot still builds.
-    expect(names).toContain('DeepWiki');
+    expect(names).toContain('Exa');
   });
 
   itSeeded('survives the capability budget on a widest-wired group, universals intact', async () => {
@@ -758,7 +757,7 @@ describe('buildSessionServicesSnapshot', () => {
     } as Parameters<typeof writeContainerConfig>[1]);
 
     const snapshot = await buildSessionServicesSnapshot(ag.id, OWNER_SAFE_MG);
-    const universals = ['Pocket', 'Exa', 'DeepWiki', 'Granola'];
+    const universals = ['Pocket', 'Exa', 'Granola'];
 
     // Structure first: the fleet universals are marked retained, a
     // group-specific server is not, and the derived block sits BEFORE the
@@ -1386,7 +1385,7 @@ describe('buildSessionServicesSnapshot', () => {
       const byName = (name: string) => snapshot.services.find((s) => s.name === name);
 
       // Nothing threw, and every fleet universal is still here.
-      for (const universal of ['Pocket', 'Exa', 'DeepWiki', 'Granola']) {
+      for (const universal of ['Pocket', 'Exa', 'Granola']) {
         expect(byName(universal), universal).toBeDefined();
       }
       // A bad `description` falls back to the generic line, as an absent one does.
@@ -1457,7 +1456,6 @@ describe('buildSessionServicesSnapshot', () => {
     expect(services.find((s) => s.name === 'Exa')?.useFor).toContain(
       'Web search, research, and code context. Prefer exa over ad-hoc WebSearch/WebFetch',
     );
-    expect(services.find((s) => s.name === 'DeepWiki')?.mcpNamespace).toBe('mcp__deepwiki__*');
     expect(services.find((s) => s.name === 'Granola')?.useFor).toContain('Meeting transcripts + notes');
   });
 

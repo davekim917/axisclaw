@@ -1464,7 +1464,7 @@ describe('groups config — the container.json + container_configs dual write ho
     });
     // The shipped defaults survive the write — a --fleet add is additive, not
     // a replacement of the file.
-    expect(readFleetMcpServers().deepwiki).toBeDefined();
+    expect(readFleetMcpServers().exa).toBeDefined();
 
     const shown = await dispatch(
       { id: 'req-fleet-get', command: 'groups-config-get', args: { fleet: true } },
@@ -1581,7 +1581,7 @@ describe('groups config — the container.json + container_configs dual write ho
       fs.mkdirSync(`${home}/plugins/skills`, { recursive: true });
       const homedirSpy = vi.spyOn(os, 'homedir').mockReturnValue(home);
       try {
-        const first = await run('groups-config-add-exclusion', { workgroup: 'team', 'mcp-server': 'deepwiki' });
+        const first = await run('groups-config-add-exclusion', { workgroup: 'team', 'mcp-server': 'exa' });
         expect(first).toMatchObject({ ok: true });
         expect((await run('groups-config-add-exclusion', { workgroup: 'team', plugin: 'skills' })).ok).toBe(true);
         const missing = await run('groups-config-add-exclusion', { workgroup: 'team', plugin: 'no-such-plugin' });
@@ -1597,15 +1597,15 @@ describe('groups config — the container.json + container_configs dual write ho
         });
         const excluded = await run('groups-config-add-mcp-server', {
           workgroup: 'team',
-          name: 'deepwiki',
+          name: 'exa',
           url: 'https://d.example/mcp',
         });
-        expect(excluded).toMatchObject({ error: { message: expect.stringMatching(/excludes MCP server "deepwiki"/) } });
+        expect(excluded).toMatchObject({ error: { message: expect.stringMatching(/excludes MCP server "exa"/) } });
         // Per-member opt-outs stay hand-edited in container.json: the CLI only sets the workgroup's.
         expect((await run('groups-config-add-exclusion', { id: 'ag-main', plugin: 'skills' })).ok).toBe(false);
 
         expect(await run('groups-config-get', { workgroup: 'team' })).toMatchObject({
-          data: { exclude_mcp_servers: ['deepwiki'], exclude_plugins: ['skills'] },
+          data: { exclude_mcp_servers: ['exa'], exclude_plugins: ['skills'] },
         });
         expect((await run('groups-config-remove-exclusion', { workgroup: 'team', plugin: 'skills' })).ok).toBe(true);
         expect((await run('groups-config-remove-exclusion', { workgroup: 'team', plugin: 'skills' })).ok).toBe(false);

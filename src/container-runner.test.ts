@@ -696,7 +696,7 @@ describe('serializeMcpServersEnv', () => {
       serializeMcpServersEnv(effectiveMcpServers({ mcpServers: {} }), {})!.replace(/^NANOCLAW_MCP_SERVERS=/, ''),
     );
     expect(servers.granola).toEqual({ type: 'stdio', command: 'bun', args: ['/app/src/granola-mcp-server.ts'] });
-    expect(servers.deepwiki).toEqual({ type: 'http', url: 'https://mcp.deepwiki.com/mcp' });
+    expect(servers.deepwiki).toBeUndefined();
     expect(servers.context7).toBeUndefined();
     expect(servers.exa).toEqual({
       type: 'http',
@@ -731,7 +731,7 @@ describe('serializeMcpServersEnv', () => {
     expect(servers.remote).toEqual({ type: 'http', url: 'https://mcp.acme.test/mcp' });
     expect(servers.handAdded).toEqual({ type: 'stdio', command: 'hand-tool', args: [] });
     expect(servers.emptyProvenance).toEqual({ type: 'stdio', command: 'hand-tool', args: [], pluginRoot: '' });
-    expect(servers.deepwiki).toEqual({ type: 'http', url: 'https://mcp.deepwiki.com/mcp' });
+    expect(servers.pocket).toEqual({ type: 'http', url: 'https://public.heypocketai.com/mcp' });
   });
 });
 

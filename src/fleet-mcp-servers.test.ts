@@ -185,14 +185,14 @@ describe('effectiveMcpServers', () => {
   });
 
   it('lets the group’s own entry win over the fleet entry of the same name', () => {
-    const own = { type: 'http' as const, url: 'https://mcp.deepwiki.com/mcp', description: 'mine' };
-    expect(effectiveMcpServers({ mcpServers: { deepwiki: own } }).deepwiki).toBe(own);
+    const own = { type: 'http' as const, url: 'https://own.example.com/mcp', description: 'mine' };
+    expect(effectiveMcpServers({ mcpServers: { exa: own } }).exa).toBe(own);
   });
 
   itSeeded('drops a fleet entry the group excludes, and keeps one it declares itself', () => {
-    const excludedOnly = effectiveMcpServers({ mcpServers: {}, excludeMcpServers: ['pocket', 'deepwiki'] });
+    const excludedOnly = effectiveMcpServers({ mcpServers: {}, excludeMcpServers: ['pocket', 'granola'] });
     expect(excludedOnly.pocket).toBeUndefined();
-    expect(excludedOnly.deepwiki).toBeUndefined();
+    expect(excludedOnly.granola).toBeUndefined();
     expect(excludedOnly.exa).toBeDefined();
 
     // Excluding a name the group ALSO declares itself is not a way to lose it:
@@ -226,7 +226,7 @@ describe('effectiveMcpServers', () => {
       const member = effectiveMcpServers({ mcpServers: { pocket: own } }, workgroup);
       expect(member.exa).toBeUndefined();
       expect(member.pocket).toBe(own);
-      expect(member.deepwiki).toBeDefined();
+      expect(member.granola).toBeDefined();
     },
   );
 
