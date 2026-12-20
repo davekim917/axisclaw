@@ -46,12 +46,33 @@ no curl config applies:
 ```bash
 ID=<post id>
 case "$ID" in ''|*[!0-9]*) echo "not a post id"; exit 1;; esac
-curl -q -sS "https://api.fxtwitter.com/i/status/$ID" | jq '{code, message, post: (.tweet // null | if . then {text, author: .author.screen_name, created_at, replies, quote} else null end)}'
+curl -q -sS "https://api.fxtwitter.com/i/status/$ID" | jq '{code, message, post: (.tweet // null | if . then {text, author: .author.screen_name, created_at, replies, quote, photos: [.media.photos[]?.url], videos: [.media.videos[]?.url]} else null end)}'
 ```
 
 `code` 200 with a `post` is the post. Anything else is not: 404 means it does not exist or was deleted, 401 that the
 account is private, 500 that X or FxTwitter failed. No output or a `curl` error means the fetch failed. Say which,
 and never read a missing `post` as an empty one.
+
+`photos` and `videos` list the post's attached media as URLs; the text alone often leaves out what an infographic
+or diagram says. When the task depends on what the post shows, download each photo under `/workspace` and open it
+with your image reading before you summarise. This runs on its own, fetches the post's photos and the quoted post's,
+never pastes a URL into the command, and prints one `saved <file>` or `FAILED <url>` line per photo:
+
+```bash
+ID=<post id>
+case "$ID" in ''|*[!0-9]*) echo "not a post id"; exit 1;; esac
+mkdir -p /workspace/x-media; n=0
+curl -q -sS "https://api.fxtwitter.com/i/status/$ID" | jq -r 'if .code != 200 then error("fetch failed: \(.code)") else .tweet | (.media.photos, .quote.media.photos)[]?.url end' |
+  while read -r U; do
+    n=$((n+1)); F="/workspace/x-media/$ID-$n.jpg"
+    if printf '%s\n' "$U" | grep -qE '^https://pbs\.twimg\.com/[A-Za-z0-9/_.?=&-]+$' && curl -q -sSf -o "$F" "$U"
+    then echo "saved $F"; else echo "FAILED $U"; fi
+  done
+```
+
+`fetch failed` means nothing was downloaded. Open every `saved` file; report each `FAILED` line as a photo you could
+not view, and never describe an image you did not open.
+Videos stay links: say one is attached, never what it shows.
 
 It has the full text and any quoted post, but never the replies, and nothing reads a thread, a profile timeline or a
 search. When a task needs those, say you could read only the post itself. Never present a lone post as the whole
