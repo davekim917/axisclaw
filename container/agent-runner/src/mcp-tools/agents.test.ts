@@ -91,6 +91,18 @@ describe('create_agent handler', () => {
     expect(systemActions()).toHaveLength(0);
   });
 
+  it('refuses retired OpenCode 1.x, naming opencode2 as the provider to use, and writes no request', async () => {
+    const refused = await createAgent.handler({ name: 'X', provider: 'opencode' });
+
+    expect(refused.isError).toBe(true);
+    const refusal = refused.content[0].text as string;
+    expect(refusal).toContain("Provider 'opencode' (OpenCode 1.x) can no longer back a new agent; use 'opencode2'.");
+    const offered = refusal.slice(refusal.indexOf('Registered:'));
+    expect(offered).toContain('opencode2');
+    expect(offered).not.toMatch(/\bopencode\b(?!2)/);
+    expect(systemActions()).toHaveLength(0);
+  });
+
   it('test_create_agent_unknown_key_rejected: unknown key in provider_config returns error; no system action written', async () => {
     const result = await createAgent.handler({
       name: 'X',
