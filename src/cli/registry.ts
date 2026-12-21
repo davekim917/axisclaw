@@ -26,6 +26,7 @@ export const GROUP_SCOPE_RESOURCES = new Set([
   'secrets',
   'browser',
   'preview',
+  'social',
   'voice',
   'mobile',
 ]);

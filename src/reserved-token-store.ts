@@ -14,7 +14,7 @@ import {
   type OnecliInjectionSpec,
   type OnecliSecretRef,
 } from './onecli-secret-writer.js';
-import { isReservedAgent, reservedTokenName } from './reserved-secrets.js';
+import { isReservedAgent, reservedOwner } from './reserved-secrets.js';
 
 /** The write may have gone through: only a look at the vault, or fixing a grant, settles what is live. */
 export class ReservedTokenMayBeLive extends Error {}
@@ -23,26 +23,23 @@ function messageOf(err: unknown): string {
   return err instanceof Error ? err.message : String(err);
 }
 
-async function soleHolder(agent: string): Promise<void> {
-  const problem = await tokenHeldOnlyBy(agentsHoldingSecret, reservedTokenName(agent), agent);
+async function soleHolder(agent: string, name: string): Promise<void> {
+  const problem = await tokenHeldOnlyBy(agentsHoldingSecret, name, agent);
   if (problem) throw new Error(problem);
 }
 
-function removal(id: string): Promise<string> {
-  return deleteOnecliSecret(id).then(
-    () => 'it was removed from the vault',
-    (err: unknown) => `removing it also failed (${messageOf(err)}); delete it by hand`,
-  );
-}
-
-/** Only a reserved agent's own token is written here, so no write reaches an agent group's identity or its secrets. */
+/** Only a reserved agent's own token or its parts are written here, so no write reaches an agent group's secrets. */
 function assertTokenName(agent: string, name: string): void {
   if (!isReservedAgent(agent)) throw new Error(`${agent} is not a reserved agent`);
-  if (name !== reservedTokenName(agent)) throw new Error(`"${name}" is not ${agent}'s token name`);
+  if (reservedOwner(name) !== agent) throw new Error(`"${name}" is not ${agent}'s token name`);
 }
 
-/** For a name the caller has just seen absent from the vault. */
-export async function createReservedToken(agent: string, injection: OnecliInjectionSpec, value: string): Promise<void> {
+/** For a name the caller has just seen absent from the vault. Resolves the stored entry. */
+export async function createReservedToken(
+  agent: string,
+  injection: OnecliInjectionSpec,
+  value: string,
+): Promise<OnecliSecretRef> {
   assertTokenName(agent, injection.name);
   let ref: OnecliSecretRef;
   try {
@@ -59,14 +56,36 @@ export async function createReservedToken(agent: string, injection: OnecliInject
       );
     }
     if (!leftover) throw err;
-    throw new Error(`${messageOf(err)}; ${await removal(leftover.id)}`, { cause: err });
+    throw await undoneError(err, leftover);
   }
   try {
     await ensureOnecliAgent({ name: agent, identifier: agent });
     await grantOnecliSecretToAgent(agent, ref);
-    await soleHolder(agent);
+    await soleHolder(agent, injection.name);
   } catch (err) {
-    throw new Error(`${messageOf(err)}; ${await removal(ref.id)}`, { cause: err });
+    throw await undoneError(err, ref);
+  }
+  return ref;
+}
+
+/**
+ * Removes a token a failed create left in the vault, and says what is now true: removed, or possibly live (a
+ * `ReservedTokenMayBeLive`), since a token that could not be removed may already be granted.
+ */
+async function undoneError(err: unknown, ref: OnecliSecretRef): Promise<Error> {
+  const undone = await removeCreatedToken(ref);
+  const message = `${messageOf(err)}; ${undone.detail}`;
+  return undone.removed ? new Error(message, { cause: err }) : new ReservedTokenMayBeLive(message, { cause: err });
+}
+
+/** Deletes a token this writer created moments ago, saying what happened in words a card can show. */
+export async function removeCreatedToken(ref: OnecliSecretRef): Promise<{ removed: boolean; detail: string }> {
+  try {
+    await deleteOnecliSecret(ref.id);
+    return { removed: true, detail: 'it was removed from the vault' };
+    // eslint-disable-next-line no-catch-all/no-catch-all -- refuse: the failed delete is returned, and the caller reports the part as possibly live
+  } catch (err) {
+    return { removed: false, detail: `removing it also failed (${messageOf(err)}); delete it by hand` };
   }
 }
 
@@ -81,10 +100,10 @@ export async function rotateReservedToken(
   match?: Pick<OnecliInjectionSpec, 'hostPattern' | 'pathPattern'>,
 ): Promise<void> {
   assertTokenName(agent, existing.name);
-  await soleHolder(agent);
+  await soleHolder(agent, existing.name);
   await updateOnecliSecretValue(existing, value, match);
   try {
-    await soleHolder(agent);
+    await soleHolder(agent, existing.name);
   } catch (err) {
     throw new ReservedTokenMayBeLive(
       `the new value is stored, but ${messageOf(err)}; approved runs refuse until it is fixed`,

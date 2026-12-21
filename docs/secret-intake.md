@@ -32,7 +32,7 @@ ncl secrets grant --name <n> [--groups <ids>] [--workgroups <ids>]
    with a private (ephemeral) reply. Both skip the forwarded-event queue, which could otherwise hold them past
    the window. A Discord modal cannot mark a field invalid, so a refused submit says why privately and the
    person clicks the button again.
-3. Submit validates each field (non-empty, no whitespace), claims the intake and closes the modal. Only then does the host
+3. Submit validates each field (non-empty, no whitespace except the `; ` separators of a `Cookie` header as a browser copies it), claims the intake and closes the modal. Only then does the host
    check authority (below); a refused submit stores nothing, returns the intake to pending, and says why in
    the card's conversation. The vault write and grants follow: `POST /api/secrets` for a new secret, `PATCH` of the
    value for a rotation — through `src/onecli-secret-writer.ts`, which keeps the value out of argv. Any failure
@@ -78,7 +78,7 @@ ncl secrets intake --reserved-for <approved-run-agent> --rotate
 An approved-run lane's token is named `<agent> token`, and only that agent may be injected it (`src/reserved-secrets.ts`). `--reserved-for` is how one arrives through the form:
 
 - **Host callers only.** `intake` is open to every caller, so this refusal is the boundary: an agent's request is refused whatever its `cli_scope`.
-- The name comes from the agent, so `--name`, `--groups` and `--workgroups` are refused with it, and so are `--field` and `--compose`, except `--compose basic` with its two fields, for an API that takes HTTP Basic such as an OAuth client's token exchange: the two parts are joined into the one token, sent as `Basic {value}`.
+- The name comes from the agent, so `--name`, `--groups` and `--workgroups` are refused with it, and so are `--field` and `--compose`, except `--compose basic` with its two fields, for an API that takes HTTP Basic such as an OAuth client's token exchange (the two parts are joined into the one token, sent as `Basic {value}`), and two or more fields sent as separate headers (`--compose separate`, the default), for a web session's cookie and CSRF header: each part is its own reserved secret `<agent> token-<field>`, all created or none (a later part's failure removes the earlier ones), and a rotation replaces only the parts filled in.
 - **A new token needs `--path-pattern` naming one exact path, with no `*`, unless the operator asks for `--host-wide` by name.** A lane key is usually member-wide on its platform, so the gateway path is a real second limit, and the exact path is the default.
 - **`--host-wide`** stores no path rule. OneCLI reads that as `*`, so the gateway injects the token on every path of that one host, and the card and the form say so. It is for a lane that calls more than one path, whose token is used only by host code and never enters a sandbox: the lane's own allowlist is then the boundary, and nothing at the gateway backs it up. The Render lanes qualify: `render-request.ts` is the whole write policy, and reads go only to listed resources. It is refused without `--reserved-for`, with `--path-pattern`, and with `--rotate`.
 - Only an owner or global admin can enter it, unless `--entered-by` names one more person; the form's one field is labelled with the agent.

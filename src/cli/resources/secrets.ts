@@ -83,7 +83,7 @@ registerResource({
           name: 'reserved_for',
           type: 'string',
           description:
-            'Host operator only: an approved-run-* OneCLI agent. The secret is named "<agent> token" and attached to that agent alone; needs an exact --path-pattern or --host-wide, and takes no --name, --groups or --workgroups, and no --field or --compose except --compose basic with two fields (an API that takes HTTP Basic).',
+            'Host operator only: an approved-run-* OneCLI agent. The secret is named "<agent> token" and attached to that agent alone; needs an exact --path-pattern or --host-wide, and takes no --name, --groups or --workgroups, and no --field or --compose except --compose basic with two fields (an API that takes HTTP Basic) or two or more --field parts sent as separate headers, each stored as "<agent> token-<field>" (a web session\'s cookie and CSRF header).',
         },
         {
           name: 'host_wide',

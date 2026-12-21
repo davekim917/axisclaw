@@ -924,7 +924,16 @@ describe('the form', () => {
       message: 'Paste a value for "Secret value".',
     });
     expect(await submitValue(intakeId, 'UOWNER', 'sk one')).toMatchObject({ ok: false });
+    expect(await submitValue(intakeId, 'UOWNER', 'a=b;  c=d')).toMatchObject({ ok: false });
+    expect(await submitValue(intakeId, 'UOWNER', 'a=b; c d')).toMatchObject({ ok: false });
     expect(getSecretIntake(intakeId)?.status).toBe('pending');
+  });
+
+  it('takes a Cookie header as copied, its "; " separators included', async () => {
+    const { intakeId } = await startSecretIntake({ ...newKey, caller: agentCaller });
+    expect(await submitValue(intakeId, 'UOWNER', `sid=${SECRET}; theme=dark`)).toEqual({ ok: true });
+    await settle();
+    expect(h.createCalls.map((c) => c.value)).toEqual([`sid=${SECRET}; theme=dark`]);
   });
 
   it('stores the value, grants after the store, edits the card and tells the agent — without the value', async () => {
@@ -1825,7 +1834,7 @@ describe('reserved lane tokens', () => {
     ['--field', { fields: ['value|Value'] }, /drop --field/],
     ['--compose', { compose: 'basic' }, /drop --compose/],
     ['--compose basic with one field', { compose: 'basic', fields: ['a|A'] }, /drop --field, --compose/],
-    ['--compose separate', { compose: 'separate', fields: ['a|A|X-A', 'b|B|X-B'] }, /drop --field, --compose/],
+    ['--compose separate with one field', { compose: 'separate', fields: ['a|A|X-A'] }, /drop --field, --compose/],
     ['--compose basic with an optional field', { compose: 'basic', fields: ['a|A', 'b?|B'] }, /two required fields/],
     ['no path', { pathPattern: undefined }, /one exact path/],
     ['a wildcard path', { pathPattern: '/v1/things/*' }, /one exact path/],
@@ -1928,6 +1937,101 @@ describe('reserved lane tokens', () => {
     });
   });
 
+  describe('in parts sent as separate headers', () => {
+    const COOKIE = 'session_id=SENTINEL-c00k1e; csrf_token=SENTINEL-c5rf';
+    const CSRF = 'SENTINEL-c5rf';
+    const parts = { ...wide, fields: ['cookie|Cookie request header|Cookie', 'csrf|CSRF request header|X-Csrf-Token'] };
+    const COOKIE_PART = `${TOKEN}-cookie`;
+    const CSRF_PART = `${TOKEN}-csrf`;
+
+    it('stores each part as its own reserved secret, every one attached to its agent alone, a pasted Cookie header included', async () => {
+      const v = await startSecretIntake({ ...laneKey, ...parts });
+      expect(v.secrets).toEqual([COOKIE_PART, CSRF_PART]);
+      expect(await hooks.submit(v.intakeId, 'UOWNER', { cookie: COOKIE, csrf: CSRF })).toEqual({ ok: true });
+      await settle();
+      expect(h.createCalls).toEqual([
+        {
+          spec: {
+            name: COOKIE_PART,
+            hostPattern: 'api.example.com',
+            pathPattern: null,
+            headerName: 'Cookie',
+            valueFormat: '{value}',
+          },
+          value: COOKIE,
+        },
+        {
+          spec: {
+            name: CSRF_PART,
+            hostPattern: 'api.example.com',
+            pathPattern: null,
+            headerName: 'X-Csrf-Token',
+            valueFormat: '{value}',
+          },
+          value: CSRF,
+        },
+      ]);
+      expect(h.lane.granted).toEqual([`${AGENT}:id-${COOKIE_PART}`, `${AGENT}:id-${CSRF_PART}`]);
+      expect(status(v.intakeId)).toBe('stored');
+      expect([h.groupGrants, h.workgroupGrants]).toEqual([[], []]);
+      expect(everythingObservable()).not.toContain('SENTINEL');
+    });
+
+    it('removes the parts already written when a later part fails, so none is left alone', async () => {
+      h.createFailsFor.add(CSRF_PART);
+      const v = await startSecretIntake({ ...laneKey, ...parts });
+      await hooks.submit(v.intakeId, 'UOWNER', { cookie: COOKIE, csrf: CSRF });
+      await settle();
+      expect(status(v.intakeId)).toBe('failed');
+      expect(h.deletes).toEqual([`id-${COOKIE_PART}`]);
+      expect(getSecretIntake(v.intakeId)?.detail).toMatch(
+        new RegExp(`the parts already written: ${COOKIE_PART}: it was removed from the vault`),
+      );
+    });
+
+    it('reports a part that could not be removed after a later part failed as possibly live, never as not stored', async () => {
+      h.createFailsFor.add(CSRF_PART);
+      h.deleteFails = true;
+      const v = await startSecretIntake({ ...laneKey, ...parts });
+      await hooks.submit(v.intakeId, 'UOWNER', { cookie: COOKIE, csrf: CSRF });
+      await settle();
+      expect(status(v.intakeId)).toBe('failed');
+      expect(getSecretIntake(v.intakeId)?.detail).toMatch(
+        new RegExp(`${COOKIE_PART}: removing it also failed .*delete it by hand`),
+      );
+      expect(JSON.stringify(h.deliveries)).not.toContain('NOT stored');
+    });
+
+    it('refuses an optional part, since a lane token is stored whole', async () => {
+      await expect(
+        startSecretIntake({
+          ...laneKey,
+          ...wide,
+          fields: ['cookie|Cookie request header|Cookie', 'csrf?|CSRF|X-Csrf-Token'],
+        }),
+      ).rejects.toThrow('cannot be optional');
+    });
+
+    it('rotates only the parts filled in, by value', async () => {
+      for (const name of [COOKIE_PART, CSRF_PART]) {
+        h.vault.set(name, { id: `id-${name}`, name });
+        h.lane.granted.push(`${AGENT}:id-${name}`);
+      }
+      const v = await startSecretIntake({
+        reservedFor: AGENT,
+        rotate: true,
+        groups: [],
+        workgroups: [],
+        caller: host,
+        fields: ['cookie|Cookie request header', 'csrf|CSRF request header'],
+      });
+      await hooks.submit(v.intakeId, 'UOWNER', { cookie: COOKIE, csrf: '' });
+      await settle();
+      expect(h.updateCalls).toEqual([{ ref: { id: `id-${COOKIE_PART}`, name: COOKIE_PART }, value: COOKIE }]);
+      expect(status(v.intakeId)).toBe('stored');
+    });
+  });
+
   it('stores a --host-wide token with no path rule, and says so on the card and the form before anyone enters it', async () => {
     const v = await ncl({ 'reserved-for': AGENT, 'host-pattern': 'api.example.com', 'host-wide': true });
     const card = JSON.parse(h.deliveries[0].args[4] as string) as { body: string };
@@ -1990,6 +2094,8 @@ describe('reserved lane tokens', () => {
     await settle();
     expect(status(v.intakeId)).toBe('failed');
     expect(getSecretIntake(v.intakeId)?.detail).toMatch(/removing it also failed .*delete it by hand/);
+    expect(JSON.stringify(h.deliveries)).toContain('only partly stored');
+    expect(JSON.stringify(h.deliveries)).not.toContain('NOT stored');
   });
 
   it('rotates the token by value only, keeping its host and path, and checks its holder again', async () => {

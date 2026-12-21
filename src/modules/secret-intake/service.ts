@@ -25,9 +25,10 @@ import {
   type OnecliInjectionSpec,
   type OnecliSecretRef,
 } from '../../onecli-secret-writer.js';
-import { isReservedAgent, reservedTokenName } from '../../reserved-secrets.js';
+import { isReservedAgent, reservedOwner, reservedTokenName } from '../../reserved-secrets.js';
 import {
   createReservedToken,
+  removeCreatedToken,
   ReservedTokenMayBeLive,
   rotateReservedToken,
   writeReservedTokenAlone,
@@ -57,6 +58,10 @@ const VALUE_FORMAT_RE = /^(?!.*:\/\/)(?:(?![<>`])[ -~]){1,200}$/;
 const MAX_PENDING_PER_SESSION = 3;
 const OPEN_AUTHORITY_WAIT_MS = 1000;
 const FIELD_ID_RE = /^[a-z][a-z0-9_]{0,31}$/;
+// A Cookie request header as a browser's developer tools copy it: `name=value` pairs joined by "; ". Its spaces are the
+// separators the header needs, not stray whitespace around a pasted key.
+const COOKIE_PAIR = "[!#$%&'*+.^_`|~0-9A-Za-z-]+=[\\x21-\\x3A\\x3C-\\x7E]*";
+const COOKIE_STRING_RE = new RegExp(`^${COOKIE_PAIR}(?:; ${COOKIE_PAIR})+$`);
 const LABEL_RE = /^[^|\n]{1,40}$/;
 const MAX_FIELDS = 5;
 const MAX_HOSTS = 4;
@@ -407,7 +412,9 @@ function planForm(
   const headers = new Set<string>();
   const targets = specs.map((spec): VaultTarget => {
     const secretName = `${name}-${spec.id}`;
-    if (!SECRET_NAME_RE.test(secretName)) throw new Error(`Secret name "${secretName}" is longer than 64 characters.`);
+    const named =
+      input.reservedFor === undefined ? SECRET_NAME_RE.test(secretName) : reservedOwner(secretName) !== null;
+    if (!named) throw new Error(`Secret name "${secretName}" is longer than 64 characters.`);
     if (!where) {
       if (spec.header || spec.format) {
         throw new Error('--rotate replaces only values; drop the header and format from each --field.');
@@ -416,6 +423,9 @@ function planForm(
     }
     if (!spec.header)
       throw new Error(`Field "${spec.id}" needs a header: --field '${spec.id}|${spec.label}|<Header>'.`);
+    if (input.reservedFor !== undefined && spec.optional) {
+      throw new Error(`A lane token is stored whole, so its part "${spec.id}" cannot be optional.`);
+    }
     const injection = { name: secretName, ...where, ...headerAndFormat(spec.header, spec.format, '{value}') };
     if (headers.has(injection.headerName.toLowerCase())) {
       throw new Error(`Two fields are sent as header "${injection.headerName}".`);
@@ -462,7 +472,7 @@ function composeValues(
     const value = (values[field.id] ?? '').trim();
     if (!value && !field.optional)
       return { ok: false, field: field.id, message: `Paste a value for "${field.label}".` };
-    if (/\s/.test(value)) {
+    if (/\s/.test(value) && !COOKIE_STRING_RE.test(value)) {
       return {
         ok: false,
         field: field.id,
@@ -590,14 +600,18 @@ function reservedTarget(input: StartSecretIntakeInput): string | null {
   const agent = input.reservedFor.trim();
   if (!isReservedAgent(agent))
     throw new Error(`--reserved-for must name an approved-run-* OneCLI agent, not "${agent}".`);
-  // An API that takes HTTP Basic, such as an OAuth client's token exchange, needs its two parts joined into the token.
-  const basicPair = input.compose === 'basic' && input.fields?.length === 2;
+  // An API that takes HTTP Basic, such as an OAuth client's token exchange, needs its two parts joined into the token;
+  // one that authenticates by several headers, such as a web session's cookie and CSRF header, takes one part each.
+  const fieldCount = input.fields?.length ?? 0;
+  const parts =
+    (input.compose === 'basic' && fieldCount === 2) ||
+    ((input.compose === undefined || input.compose === 'separate') && fieldCount >= 2);
   const conflicting = [
     input.name !== undefined ? '--name' : null,
     splitList(input.groups).length ? '--groups' : null,
     splitList(input.workgroups).length ? '--workgroups' : null,
-    input.fields?.length && !basicPair ? '--field' : null,
-    input.compose !== undefined && !basicPair ? '--compose' : null,
+    fieldCount && !parts ? '--field' : null,
+    input.compose !== undefined && !parts ? '--compose' : null,
   ].filter((flag): flag is string => flag !== null);
   if (conflicting.length) {
     throw new Error(`--reserved-for sets the secret's name and its only holder; drop ${conflicting.join(', ')}.`);
@@ -692,7 +706,7 @@ export async function startSecretIntake(input: StartSecretIntakeInput): Promise<
     : planForm(input, name);
   if (reservedFor) {
     if (compose === 'single') fields[0].label = `Key for ${reservedFor}`;
-    targets[0].hostWide = input.hostWide;
+    for (const target of targets) target.hostWide = input.hostWide;
   }
 
   const caller = input.caller;
@@ -1199,15 +1213,16 @@ async function completeIntake(
     return;
   }
   if (intake.reservedFor) {
+    const names = writes.map((w) => w.target.name);
     try {
-      await completeReserved(intake, intake.reservedFor, writes[0]);
+      await completeReserved(intake, intake.reservedFor, writes);
     } catch (err) {
       if (authority === 'named' && err instanceof PartialStoreError) {
-        await noticeOwners(intake, namespacedUserId, [intake.secretName], true, `It did not finish: ${err.message}.`);
+        await noticeOwners(intake, namespacedUserId, names, true, `It did not finish: ${err.message}.`);
       }
       throw err;
     }
-    if (authority === 'named') await noticeOwners(intake, namespacedUserId, [intake.secretName], false);
+    if (authority === 'named') await noticeOwners(intake, namespacedUserId, names, false);
     return;
   }
   if (intake.rotate && intake.compose === 'single' && intake.targets.length > 1) {
@@ -1340,27 +1355,57 @@ function messageOf(err: unknown): string {
 
 /**
  * A lane token counts as stored only once its agent holds it and nothing else can be injected it. A new token that
- * fails that is removed again, so it never sits in the vault half-granted.
+ * fails that is removed again, so it never sits in the vault half-granted; a token in parts is created whole or not at
+ * all, so an earlier part is removed when a later one fails.
  */
 async function completeReserved(
   intake: Intake,
   agent: string,
-  write: { target: VaultTarget; value: string },
+  writes: Array<{ target: VaultTarget; value: string }>,
 ): Promise<void> {
+  const names = writes.map((w) => w.target.name);
   try {
     await writeReservedTokenAlone(agent, async () => {
-      const copies = await findOnecliSecretsByName(intake.secretName);
-      if (write.target.injection) {
-        if (copies.length)
-          throw new Error(`"${intake.secretName}" was added to the vault after this request; nothing was stored`);
-        await createReservedToken(agent, write.target.injection, write.value);
-      } else {
-        if (copies.length !== 1) {
-          throw new Error(
-            `${copies.length} vault entries are named "${intake.secretName}"; leave exactly one before rotating`,
+      const copies = await Promise.all(names.map((name) => findOnecliSecretsByName(name)));
+      if (writes.every((w) => w.target.injection)) {
+        const present = names.filter((_, i) => copies[i].length);
+        if (present.length)
+          throw new Error(`${quoted(present)} was added to the vault after this request; nothing was stored`);
+        const created: OnecliSecretRef[] = [];
+        for (const write of writes) {
+          try {
+            created.push(await createReservedToken(agent, write.target.injection!, write.value));
+          } catch (err) {
+            if (!created.length) throw err;
+            const undone = await Promise.all(created.map(async (ref) => ({ ref, ...(await removeCreatedToken(ref)) })));
+            const detail = `${messageOf(err)}; the parts already written: ${undone.map((u) => `${u.ref.name}: ${u.detail}`).join('; ')}`;
+            // A part left in the vault is live and granted, and a part whose create answer was lost may be too.
+            if (err instanceof ReservedTokenMayBeLive || undone.some((u) => !u.removed)) {
+              throw new ReservedTokenMayBeLive(detail, { cause: err });
+            }
+            throw new Error(detail, { cause: err });
+          }
+        }
+        return;
+      }
+      const ambiguous = names.findIndex((_, i) => copies[i].length !== 1);
+      if (ambiguous >= 0) {
+        throw new Error(
+          `${copies[ambiguous].length} vault entries are named "${names[ambiguous]}"; leave exactly one before rotating`,
+        );
+      }
+      const rotated: string[] = [];
+      for (const [i, write] of writes.entries()) {
+        try {
+          await rotateReservedToken(agent, copies[i][0], write.value);
+        } catch (err) {
+          if (!rotated.length) throw err;
+          throw new ReservedTokenMayBeLive(
+            `${quoted(rotated)} took the new value; then "${write.target.name}" failed (${messageOf(err)}), so the parts may now disagree: rotate again`,
+            { cause: err },
           );
         }
-        await rotateReservedToken(agent, copies[0], write.value);
+        rotated.push(write.target.name);
       }
     });
   } catch (err) {
@@ -1369,10 +1414,10 @@ async function completeReserved(
   }
   intake.status = 'stored';
   intake.finishedAt = Date.now();
-  log.info('Secret intake stored', { intakeId: intake.id, stored: [intake.secretName], reservedFor: agent });
+  log.info('Secret intake stored', { intakeId: intake.id, stored: names, reservedFor: agent });
   await editCard(
     intake,
-    `${cardTitle(intake)}\n\nStored ${quoted([intake.secretName])}. ${grantsLine([], [], intake.rotate, agent)}.`,
+    `${cardTitle(intake)}\n\nStored ${quoted(names)}. ${grantsLine([], [], intake.rotate, agent)}.`,
   );
 }
 

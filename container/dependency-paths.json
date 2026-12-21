@@ -79,6 +79,7 @@
     "kleur": { "kind": "runtime" },
     "livekit-client": { "kind": "runtime" },
     "undici": { "kind": "runtime" },
+    "x-client-transaction-id": { "kind": "runtime" },
     "yaml": { "kind": "runtime" },
 
     "@eslint/js": { "kind": "dev" },

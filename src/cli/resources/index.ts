@@ -23,6 +23,7 @@ import './integrations.js';
 import './secrets.js';
 import './browser.js';
 import './preview.js';
+import './social.js';
 import './voice.js';
 import './mobile.js';
 import './asks.js';

@@ -1,13 +1,15 @@
 ---
 name: social-read
 description: >
-  Read YouTube videos (info, captions, search) and single X/Twitter posts, for research. Use whenever a task involves
-  a youtube.com, youtu.be, x.com or twitter.com link. Read-only: never post, reply, like, follow or message.
+  Read YouTube videos (info, captions, search), and X/Twitter and Reddit as a signed-in reader (threads, replies,
+  search, profiles, timelines, lists, subreddits, posts and comment trees), for research. Use whenever a task involves a
+  youtube.com, youtu.be, x.com, twitter.com, reddit.com or redd.it link. Read-only: never post, reply, like, follow,
+  vote or message.
 ---
 
-# Reading YouTube and X
+# Reading YouTube, X and Reddit
 
-Web search and `web_fetch` do not reach these: X answers 402. For LinkedIn people, companies and posts, use Exa's
+Web search and `web_fetch` do not reach these: X answers 402 and Reddit refuses this host. For LinkedIn people, companies and posts, use Exa's
 `web_search_advanced_exa` with `category: "people"` or `"company"`, or `includeDomains: ["linkedin.com"]`; nothing
 here is needed for that.
 
@@ -38,7 +40,50 @@ quoting) and tells you what happened by exit status:
 
 "Sign in to confirm you're not a bot" is YouTube refusing this host for a while; report it.
 
-## X (Twitter): single posts
+## X (Twitter) and Reddit: `ncl social`
+
+Every X and Reddit read goes through the host's read lane, signed in as a throwaway reader account. You never see or
+handle the account's session, and the lane can only read. Run `ncl social status` first when unsure; if a site is not
+set up, say so (see the fallback below).
+
+Each command below prints an `id` at once and runs on the host. The result arrives in this conversation as a host note
+starting `Social read <id>`; wait for it rather than sending the read again. `ncl social status --id <id>` shows it too
+(running, done with the result, or failed), for an hour.
+
+```bash
+ncl social x-thread --id 1234567890123456789              # a post, its thread and replies; or pass the post link
+ncl social x-search --query 'from:example_handle since:2026-12-01' [--tab latest|top|people|media]
+ncl social x-user --handle example_handle                 # profile
+ncl social x-posts --handle example_handle [--kind posts|replies|media|likes]
+ncl social x-follows --handle example_handle --direction followers|following
+ncl social x-list --id 1234567890123456789 [--part posts|members|info]
+ncl social x-engagers --id 1234567890123456789 --kind reposts|likes
+ncl social reddit --path /r/examplesub/top --limit 10     # any listing; or a reddit.com / redd.it link
+ncl social reddit --path https://www.reddit.com/r/examplesub/comments/abc123/   # post + comment tree
+ncl social reddit --path '/search?q=vector+databases&sort=new'
+ncl social reddit --path /user/example_user/comments
+ncl social reddit-more --post abc123 --children def456,ghi789   # expand a "more" item
+```
+
+- **Paging:** X answers carry `next`; pass it back as `--cursor`. Reddit listings carry `after`; pass it as `--after`.
+- **Answers are JSON**: X gives `posts` (author, text, metrics, `media` with photo and video URLs, `links`,
+  `reply_to`, `quoted_id`), `users`, `lists` and `unavailable`; Reddit gives `post` with nested `comments`, or
+  `items`. A reply's `reply_to` is the post it answers, so a thread is the chain of `reply_to` ids.
+- **Photos and videos:** a post's `media` lists its attached photos (`type: photo`, `url`) and videos (`video`). The
+  text alone often leaves out what an infographic or diagram says, so when the task depends on what a post shows,
+  save each photo URL under `/workspace` (only `https://pbs.twimg.com/` URLs, `curl -q -sSf -o <file> <url>`, one
+  file per photo) and open it with your image reading before you summarise. Report a photo that fails to download as
+  one you could not view, and never describe an image you did not open. Videos stay links: say one is attached, never
+  what it shows.
+- **`truncated`** means the answer was cut to fit: say so, and read the next page or a narrower scope rather than
+  presenting it as complete.
+- **Errors are the answer:** never retry in a loop, and never reach X or Reddit another way (no mirrors, scrapers or
+  logins of your own).
+- A failed read's note says why in the lane's own words (a rate limit says when reads resume). Report it as it says.
+
+### Fallback while X reading is not set up
+
+A single X post, without replies, comes from FxTwitter.
 
 A post id is the number after `/status/`. Check it is digits only before using it, and call curl with `-q` first so
 no curl config applies:
@@ -74,11 +119,5 @@ curl -q -sS "https://api.fxtwitter.com/i/status/$ID" | jq -r 'if .code != 200 th
 not view, and never describe an image you did not open.
 Videos stay links: say one is attached, never what it shows.
 
-It has the full text and any quoted post, but never the replies, and nothing reads a thread, a profile timeline or a
-search. When a task needs those, say you could read only the post itself. Never present a lone post as the whole
-thread.
-
-## Reddit
-
-Not available yet: Reddit refuses this host without an account, and there is no approved way in. Say so, and don't
-try to work around it (no mirrors, no logins).
+The fallback has the full text and any quoted post, but never the replies. Never present a lone post as the whole
+thread. Reddit has no fallback: say it is not set up.

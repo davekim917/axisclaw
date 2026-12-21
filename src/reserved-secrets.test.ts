@@ -6,6 +6,12 @@ describe('the reserved-token naming rule', () => {
   it.each([
     ['approved-run-acme token', 'approved-run-acme'],
     ['approved-run-acme-2 token', 'approved-run-acme-2'],
+    ['approved-run-acme token-cookie', 'approved-run-acme'],
+    ['approved-run-acme token-csrf_2', 'approved-run-acme'],
+    ['approved-run-acme token-', null],
+    ['approved-run-acme token-Cookie', null],
+    ['approved-run-acme token-2x', null],
+    ['approved-run-acme token -cookie', null],
     ['approved-run-acme  token', null],
     ['Approved-run-acme token', null],
     ['approved-run-acme token ', null],

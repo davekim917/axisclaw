@@ -1637,6 +1637,21 @@ describe('a reserved token', () => {
     expect(await reservedAgentStrays()).toEqual([{ agent: 'approved-run-acme', secret: 'Hex' }]);
   });
 
+  test("a lane agent's own token parts are not strays, but another lane agent's part is", async () => {
+    const part = 'abababab-abab-abab-abab-abababababab';
+    const foreign = 'cdcdcdcd-cdcd-cdcd-cdcd-cdcdcdcdcdcd';
+    fakeVault({
+      grants: { [LANE]: [TOKEN, part, foreign] },
+      extraSecrets: [
+        { id: part, name: 'approved-run-acme token-csrf' },
+        { id: foreign, name: 'approved-run-other token-cookie' },
+      ],
+    });
+    expect(await reservedAgentStrays()).toEqual([
+      { agent: 'approved-run-acme', secret: 'approved-run-other token-cookie' },
+    ]);
+  });
+
   test('a spawn declaring it for another agent is refused before any grant changes', async () => {
     const vault = fakeVault({ grants: { [CODEX]: [HEX] } });
     await expect(applyOnecliSecrets('example-labs-codex', [TOKEN_NAME])).rejects.toThrow(

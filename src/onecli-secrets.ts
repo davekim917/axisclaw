@@ -9,7 +9,7 @@ import { execFile } from 'child_process';
 
 import { ONECLI_API_BASE } from './config.js';
 import { log } from './log.js';
-import { isReservedAgent, reservedOwner, reservedTokenName } from './reserved-secrets.js';
+import { isReservedAgent, reservedOwner } from './reserved-secrets.js';
 import { OnecliCurlError, onecliAuthConfigLine, sanitizeCurlFailure } from './onecli-curl.js';
 
 interface OnecliAgent {
@@ -534,7 +534,7 @@ export async function reservedVaultSecrets(): Promise<Array<{ secret: string; ow
 }
 
 /**
- * Secrets a reserved agent can be injected other than its own token, by name. Its token renamed out of the rule
+ * Secrets a reserved agent can be injected other than its own token and its parts, by name. Its token renamed out of the rule
  * shows up here, since the agent still holds it under a name the rule no longer covers.
  */
 export async function reservedAgentStrays(): Promise<Array<{ agent: string; secret: string }>> {
@@ -544,7 +544,7 @@ export async function reservedAgentStrays(): Promise<Array<{ agent: string; secr
     if (!isReservedAgent(agent.identifier)) continue;
     for (const e of await effectiveSecrets(agent.id)) {
       const name = byId.get(e.id) ?? e.id;
-      if (name !== reservedTokenName(agent.identifier)) strays.push({ agent: agent.identifier, secret: name });
+      if (reservedOwner(name) !== agent.identifier) strays.push({ agent: agent.identifier, secret: name });
     }
   }
   return strays;
