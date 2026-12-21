@@ -423,7 +423,7 @@
 "container/agent-runner/src/mcp-tools/interactive.ts":{"diff":209,"mode":"100644","sha256":"c97c3c4968e565b1d29b228ffac525cff45cf90bd777bd0b788423183a574832"},
 "container/agent-runner/src/mcp-tools/scheduling.instructions.md":{"diff":25,"mode":"100644","sha256":null,"deleted":true},
 "container/agent-runner/src/mcp-tools/self-mod.instructions.md":{"diff":36,"mode":"100644","sha256":null,"deleted":true},
-"container/agent-runner/src/mcp-tools/self-mod.test.ts":{"diff":544,"mode":"100644","sha256":"fad19b7df27b6ca2bfa3594351fa0e891d1ab70504ae576cacc479e35fe52bbc"},
+"container/agent-runner/src/mcp-tools/self-mod.test.ts":{"diff":546,"mode":"100644","sha256":"0a096c3198cff9f9bb268ca951a1c8fbb3aa9e7f14f9da61306ccfaf6a2b8a95"},
 "container/agent-runner/src/mcp-tools/self-mod.ts":{"diff":399,"mode":"100644","sha256":"44cbf1a8b23466665c160dfe303f952ff3609fb5e56406aa7286f211fa333711"},
 "container/agent-runner/src/mcp-tools/server.extend.test.ts":{"diff":306,"mode":"100644","sha256":null,"deleted":true},
 "container/agent-runner/src/mcp-tools/server.ts":{"diff":155,"mode":"100644","sha256":"1143ae7a834759ae838029f764e22feb81bc4ea82e33e1f17023249d53691265"},

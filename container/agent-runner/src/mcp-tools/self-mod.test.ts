@@ -382,7 +382,7 @@ describe('list_models inventories OpenCode slugs', () => {
     }
   });
 
-  it('queries denied_models using the active runtime provider during fallback instead of the DB primary provider', async () => {
+  it('queries denied_models using the active runtime provider instead of the DB primary, and never applies a declared OpenCode 1.x fallback', async () => {
     const db = new Database(':memory:');
     db.exec(`
       CREATE TABLE container_configs (agent_group_id TEXT PRIMARY KEY, provider TEXT, model TEXT, effort TEXT);
@@ -404,6 +404,8 @@ describe('list_models inventories OpenCode slugs', () => {
 
     process.env.NANOCLAW_PROVIDER_OVERRIDE = 'opencode';
     process.env.NANOCLAW_PROVIDER_FALLBACK_APPLIED = '1';
+    process.env.OPENCODE_MODEL = 'opencode-go/runtime-model';
+    process.env.OPENCODE_EFFORT = 'low';
     _setConfigForTest({
       provider: 'claude',
       agentGroupId: 'ag-fallback',
@@ -420,7 +422,7 @@ describe('list_models inventories OpenCode slugs', () => {
         grouped: Record<string, string[]>;
       };
       expect(inventory.provider).toBe('opencode');
-      expect(inventory.current).toEqual({ model: 'opencode-go/allowed-model', effort: 'medium' });
+      expect(inventory.current).toEqual({ model: 'opencode-go/runtime-model', effort: 'low' });
       expect(inventory.total).toBe(1);
       expect(inventory.denied).toBe(1);
       expect(inventory.grouped).toEqual({ 'opencode-go': ['opencode-go/allowed-model'] });
