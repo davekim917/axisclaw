@@ -1039,6 +1039,11 @@ platform resizes the app for the keyboard, because Android draws edge to edge, s
 Native measures an Android keyboard from the top of the navigation bar and an iOS keyboard from the bottom of the
 screen, so `keyboardTop` in `mobile/src/keyboard.ts` adds the navigation bar back on Android only.
 
+A thread row, an open thread and a New call channel each show one Call button for the agents the host lists there
+(`callButton` in `mobile/src/threads.ts`). With one agent the button carries its name and calls it; with several it
+reads Call and opens a sheet of those agents (`mobile/src/call-sheet.tsx`), and picking one closes the sheet and starts or
+joins that agent's call. A row with a live call keeps its Join.
+
 The scope button opens a sheet over the list. It holds the workgroups when there are several, as one row of chips that
 scrolls sideways (`mobile/src/chips.tsx`), with the chosen one scrolled into view when the sheet opens; then a Find a
 channel filter, and the chosen workgroup's channels as one vertical list: All channels first, then the most recently

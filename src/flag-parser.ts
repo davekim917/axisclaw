@@ -187,12 +187,16 @@ export function providerModelAliases(runtime: string): ReadonlyMap<string, strin
   return Object.hasOwn(PROVIDER_MODEL_ALIASES, provider) ? PROVIDER_MODEL_ALIASES[provider]() : new Map();
 }
 
+/** The agy tiers named in its hint and heard by name on a call; `-m` still takes any gemini-* id, since agy decides. */
+const AGY_NAMED_MODELS: readonly string[] = ['gemini-4-neon', 'gemini-4-hydrogen'];
+
 export const MODEL_FLAG_WORDS: readonly string[] = Object.freeze([
   ...Object.keys(FAMILY_DEFAULTS),
   ...Object.keys(MODEL_ALIAS_MAP),
   ...Object.keys(CODEX_FAMILY_DEFAULTS),
   ...Object.keys(CODEX_MODEL_ALIAS_MAP),
   ...Object.keys(openCodeModelAliases()),
+  ...AGY_NAMED_MODELS,
 ]);
 
 /** Shape only: the codex app-server is the authority; this catches cross-provider mistakes, not the catalog. */
@@ -286,7 +290,7 @@ const AGY_VOCAB: ProviderFlagVocab = {
   resolveModel: (raw) => raw.trim().toLowerCase(),
   isValidModel: (resolved) => AGY_VALID_MODEL_RE.test(resolved),
   isConcreteModel: (id) => AGY_VALID_MODEL_RE.test(id),
-  modelHint: ' (agy models look like gemini-4-neon, gemini-4-hydrogen)',
+  modelHint: ` (agy models look like ${AGY_NAMED_MODELS.join(', ')})`,
   validEfforts: AGY_VALID_EFFORT,
   effortHint: 'low|medium|high|xhigh',
   allowsUltracode: false,

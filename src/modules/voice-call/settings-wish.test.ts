@@ -1,5 +1,7 @@
 import { describe, expect, it } from 'vitest';
 
+import { parseMessageFlags } from '../../flag-parser.js';
+import { openCodeModelAliases } from '../../opencode-model-aliases.js';
 import { settingsWishes, wishFlags } from './settings-wish.js';
 
 const flagsFor = (said: string, final = true, agentName = 'Atlas') =>
@@ -18,6 +20,8 @@ describe('settingsWishes', () => {
     ['use sonnet 5.5 please.', ['-m sonnet55']],
     ['use opus four point six.', ['-m opus46']],
     ['use GPT 6.1 sol.', ['-m gpt6.1-sol']],
+    ['switch to Gemini 4 Neon.', ['-m gemini-4-neon']],
+    ['use gemini four hydrogen please.', ['-m gemini-4-hydrogen']],
     ['go back to the default model.', ["-m ''"]],
     ['reset the effort.', ["-e ''"]],
     ['go back to the default settings.', ["-m '' -e ''"]],
@@ -32,7 +36,8 @@ describe('settingsWishes', () => {
 
   it.each([
     ['a model the parser has no alias for, which it then refuses', 'use opus 4.5.', ['-m opus4.5']],
-    ['a model no provider has', 'switch to gemini.', []],
+    ['a bare family word agy runs no model by, which its parser then refuses', 'switch to gemini.', ['-m gemini']],
+    ['a model no provider has', 'switch to llama.', []],
     ['a negated switch', "Don't switch to max effort.", []],
     ['a question about a switch', 'did you switch to max effort?', []],
     ['a question whether to switch', 'do we need to switch to max effort?', []],
@@ -55,5 +60,14 @@ describe('settingsWishes', () => {
     ['a switch with a whole word after it', 'use max effort and redo', ['-e max'], ['-e max']],
   ])('holds %s until a word follows or the turn ends: "%s"', (_name, said, midTurn, atTurnEnd) => {
     expect([flagsFor(said, false), flagsFor(said, true)]).toEqual([midTurn, atTurnEnd]);
+  });
+
+  it.each([
+    ['agy', 'Switch to Gemini 4 Neon.', 'gemini-4-neon'],
+    ['opencode', `use ${Object.keys(openCodeModelAliases())[0]}.`, Object.keys(openCodeModelAliases())[0]],
+  ])('hands the %s parser a switch it applies: "%s"', (provider, said, model) => {
+    const [flags] = flagsFor(said);
+    const parsed = parseMessageFlags(flags, provider);
+    expect([parsed.errors, parsed.intent?.stickyModel]).toEqual([[], model]);
   });
 });
