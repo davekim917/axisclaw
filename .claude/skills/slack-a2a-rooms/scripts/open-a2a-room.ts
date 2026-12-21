@@ -30,7 +30,7 @@
  * nothing back, because a room carries no host-side registration. Sibling-bot
  * inbound reaches the router in every conversation via `isSiblingBotSender`
  * (src/modules/permissions/access.ts), and runaway loops are bounded per
- * thread by `SLACK_MAX_BOT_HOPS` (src/channels/slack-hop-limit.ts).
+ * thread by `SLACK_MAX_BOT_HOPS` (src/channels/bot-hop-limit.ts).
  *
  * Token values are never printed.
  */

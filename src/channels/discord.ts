@@ -6,7 +6,7 @@
  * stay bound to the primary token.
  */
 import { createDiscordAdapter, DiscordAdapter } from '@chat-adapter/discord';
-import type { CardElement } from 'chat';
+import type { CardElement, Message as ChatMessage } from 'chat';
 import {
   ChannelType,
   Constants,
@@ -21,6 +21,8 @@ import { getDb } from '../db/connection.js';
 import { isRelayCopy, loadRelayPosts } from '../discord-relay-posts.js';
 import { readEnvFileMatching } from '../env.js';
 import { log } from '../log.js';
+import { admittedOutsideBot } from '../outside-bots.js';
+import { createBotHopGovernor, maxBotHopsFromEnv, type BotHopGovernor } from './bot-hop-limit.js';
 import { getOwners } from '../modules/permissions/db/user-roles.js';
 import { transformOutsideProtectedRegions } from '../text-styles.js';
 import { chartPng } from './card-chart.js';
@@ -557,6 +559,51 @@ export function resolveIncomingDiscordMentions(
   );
 }
 
+/**
+ * A listed outside bot is a person from the bridge on: its member access, engage rules and command rights are a
+ * member's, and agents see it under its listed name.
+ */
+export const outsideBotAuthorHooks = {
+  isHumanAuthor: (userId: string): boolean => admittedOutsideBot(userId) !== null,
+  transformInboundSender: (author: { userId?: string }): string | null =>
+    admittedOutsideBot(author.userId)?.displayName ?? null,
+};
+
+/** Slow steering through an outside bot never trips the hop limit; a reply loop never goes quiet this long. */
+const OUTSIDE_BOT_HOP_QUIET_RESET_MS = 15 * 60_000;
+
+/**
+ * The bridge's inbound filter for one Discord bot. The bridge has already turned a listed outside bot into a person
+ * (`isHumanAuthor`), so only siblings remain to admit among bots. The hop governor counts the outside bot's messages,
+ * since it and an agent can answer each other with no person in the thread, and runs on live dispatch only: recovery
+ * pages arrive newest-first and were already judged live.
+ */
+export function createDiscordInboundFilter(
+  channelType: string,
+  admitsBot: (message: { author: { userId: string } }) => boolean,
+  hopGovernor: BotHopGovernor,
+): (message: ChatMessage, ctx: { recovered: boolean }) => boolean {
+  return (message, ctx) => {
+    if (!isDiscordInbound(message)) return false;
+    if (message.author.isBot === true && !admitsBot(message)) {
+      log.info('Discord: dropped a message from a bot that is neither a NanoClaw sibling nor an admitted outside bot', {
+        channelType,
+        authorId: message.author.userId,
+      });
+      return false;
+    }
+    const outside = admittedOutsideBot(message.author.userId) !== null;
+    return (
+      ctx.recovered ||
+      hopGovernor.admit({
+        threadId: message.threadId,
+        countsAsHop: outside,
+        isHuman: message.author.isBot !== true && !outside,
+      })
+    );
+  };
+}
+
 export interface DiscordRestClient {
   post(
     route: `/${string}`,
@@ -1005,6 +1052,9 @@ for (const ws of workspaces) {
         const authorId = message.author.userId;
         return authorId !== identity?.userId && [...knownDiscordBots.values()].some((bot) => bot.userId === authorId);
       };
+      const hopGovernor = createBotHopGovernor(ws.channelType, maxBotHopsFromEnv('DISCORD_MAX_BOT_HOPS'), {
+        quietResetMs: OUTSIDE_BOT_HOP_QUIET_RESET_MS,
+      });
       const bridge = createChatSdkBridge({
         adapter: discordAdapter,
         concurrency: 'concurrent',
@@ -1028,15 +1078,8 @@ for (const ws of workspaces) {
         subtextMarkup: 'discord-markdown',
         // Rewrites raw `<@snowflake>` to `@bot_username` for sibling bots.
         transformInboundText: (text) => resolveIncomingDiscordMentions(text),
-        inboundFilter: (message) => {
-          if (!isDiscordInbound(message)) return false;
-          if (message.author.isBot !== true || admitsBot(message)) return true;
-          log.info('Discord: dropped a message from a bot that is not a NanoClaw sibling', {
-            channelType: ws.channelType,
-            authorId: message.author.userId,
-          });
-          return false;
-        },
+        ...outsideBotAuthorHooks,
+        inboundFilter: createDiscordInboundFilter(ws.channelType, admitsBot, hopGovernor),
         detectRecoveredMention: (message) => {
           if (!identity) return false;
           const raw = message.raw as { mentions?: Array<{ id?: string }> } | undefined;

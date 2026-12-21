@@ -22,7 +22,7 @@ import { isSlackHostRelay } from './slack-host-relay.js';
 import { slackApiUrl } from './slack-lib.js';
 import { installSlackSubtextBlocks } from './slack-subtext.js';
 import { linkSlackChannelNames, warmChannelDirectory } from './channel-links.js';
-import { createSlackHopGovernor, type SlackHopGovernor } from './slack-hop-limit.js';
+import { createBotHopGovernor, maxBotHopsFromEnv, type BotHopGovernor } from './bot-hop-limit.js';
 import { createSlackAgentSessions, slackSessionTitle } from './slack-agent-sessions.js';
 import {
   fetchSlackBotIdentity,
@@ -102,7 +102,7 @@ export function isSlackTaskListPost(message: { author?: { isBot?: boolean | 'unk
 }
 
 export function slackHopInboundFilter(
-  governor: SlackHopGovernor,
+  governor: BotHopGovernor,
   identity: SlackBotIdentity | null,
   message: { threadId: string; author?: { userId?: string; isBot?: boolean | 'unknown' } },
 ): boolean {
@@ -113,7 +113,7 @@ export function slackHopInboundFilter(
     [...getKnownSlackBots().values()].some((bot) => bot.teamId === identity.teamId && bot.userId === authorId);
   return governor.admit({
     threadId: message.threadId,
-    isSiblingBot,
+    countsAsHop: isSiblingBot,
     isHuman: !isSiblingBot && message.author?.isBot !== true,
   });
 }
@@ -768,7 +768,7 @@ export function registerSlackWorkspace(ws: SlackWorkspace): void {
       routeStopPressesWithoutStatusWrite(slackAdapter, () => sessions.enabled);
 
       // One governor per bridge instance: each is one bot identity.
-      const hopGovernor = createSlackHopGovernor(ws.channelType);
+      const hopGovernor = createBotHopGovernor(ws.channelType, maxBotHopsFromEnv('SLACK_MAX_BOT_HOPS'));
 
       const bridge = createChatSdkBridge({
         adapter: slackAdapter,

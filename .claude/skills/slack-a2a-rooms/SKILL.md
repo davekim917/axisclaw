@@ -161,7 +161,7 @@ not assemble the ids by hand.
 
 **Access policy governs the humans in the room.** Sibling bots reach the router
 in every conversation on this host — `isSiblingBotSender`
-(`src/modules/permissions/access.ts`) admits them, and `slack-hop-limit.ts`
+(`src/modules/permissions/access.ts`) admits them, and `bot-hop-limit.ts`
 bounds a runaway exchange per thread at `SLACK_MAX_BOT_HOPS` (default 24). Set
 the policy for the people: a human who is not yet a known sender is governed by
 the row's `unknown_sender_policy`, and a private room with known humans is a
@@ -200,7 +200,7 @@ of them on every later message in that thread, mention or not, so dropping the
 mentions no longer disengages anyone. What remains is the hop governor, and it
 is a backstop rather than a stopping rule: after `SLACK_MAX_BOT_HOPS`
 consecutive agent-to-agent turns with no human message (24 by default,
-`DEFAULT_MAX_BOT_HOPS` in `src/channels/slack-hop-limit.ts`) sibling traffic in
+`DEFAULT_MAX_BOT_HOPS` in `src/channels/bot-hop-limit.ts`) sibling traffic in
 that thread is dropped until a human speaks — by which point the thread holds
 two dozen turns nobody asked for and needs a human to restart it.
 

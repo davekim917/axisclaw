@@ -180,6 +180,21 @@ Other platforms, the native CLI channels included, are not affected.
 
 ---
 
+## Outside Discord bots
+
+A Discord bot NanoClaw doesn't run, such as a bot that relays the owner's messages, is dropped at the adapter unless it is listed in `data/outside-bots.json`. The list is managed by `ncl outside-bots list|add|remove`, which is operator-only, and changes apply from the bot's next message. A listed bot is treated as a person, under its listed display name. Its access is a person's: each channel's `unknown_sender_policy` and each wiring's `sender_scope` and engage rules apply, so on a gated channel it needs a membership (`ncl members add`), and a `public` channel admits it as it admits anyone. Like any member it holds no role, so every owner and admin gate still applies to it. Its messages count toward a per-thread hop limit (`DISCORD_MAX_BOT_HOPS`, default 24, `0` turns it off), which stops it and an agent from answering each other indefinitely. A person's message in the thread resets the count, and so do 15 minutes without a message from the bot.
+
+Each Discord bot this host runs names its senders under its own channel type (`discord:<id>`, `discord-codex:<id>`, …), so membership is one row per channel type and group. Setup is a production data change, run from the host:
+
+```bash
+ncl outside-bots add --user-id 123456789000000001 --display-name "Owner Relay"
+# Every Discord-wired agent group, with the channel type its wiring receives on:
+pnpm exec tsx scripts/q.ts data/v2.db "SELECT DISTINCT mg.channel_type, mga.agent_group_id FROM messaging_group_agents mga JOIN messaging_groups mg ON mg.id = mga.messaging_group_id WHERE mg.channel_type = 'discord' OR mg.channel_type LIKE 'discord-%'"
+# For each row:
+ncl users create --id <channel_type>:123456789000000001 --kind <channel_type> --display-name "Owner Relay"
+ncl members add --user <channel_type>:123456789000000001 --group <agent_group_id>
+```
+
 ## Bind sources
 
 An agent can plant a symlink in any tree it can write, and Docker follows a symlinked bind source as root. So `buildMounts` ends with one pass over every mount (`pinMountSources`, `src/mount-source-gate.ts`), whichever site added it:
@@ -212,6 +227,7 @@ done
 After a deploy, the same links show up as the WARN above in `logs/nanoclaw.error.log`, one per spawn.
 
 **Fix.** Point the link at a path that resolves in the container:
+
 - A sibling's folder: replace the link with a relative one, `ln -sfn ../<sibling>/<path> groups/<group>/<name>`. It mounts read-only at `/workspace/<sibling>/<path>`, and the relative link resolves there.
 - The workgroup tree, when the group mounts it: link to its container path, `ln -sfn /workspace/workgroup/<path> groups/<group>/<name>`. The tree itself is the mount.
 - The workgroup tree in memory-only mode: that mode withholds the tree by design. If the group still needs a part of it, mount that part read-only from the host (operator-only; it needs approval, and the host path must sit under an allowed root in the mount allowlist), then repoint the link at the mounted path:

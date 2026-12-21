@@ -9,6 +9,7 @@ import './slack-workspaces.js';
 import './storage.js';
 import './fleet-probe.js';
 import './plugins.js';
+import './outside-bots.js';
 import { registerResourceHelpCommands } from './help.js';
 
 registerResourceHelpCommands();

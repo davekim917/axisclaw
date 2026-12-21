@@ -25,7 +25,7 @@ import type { ChannelSetup, InboundMessage } from './adapter.js';
 import { createChatSdkBridge } from './chat-sdk-bridge.js';
 import { registerSlackBot, registerSlackWorkspaceHumans, type SlackBotIdentity } from './slack-mentions.js';
 import { isSlackWorkspaceHuman, slackHopInboundFilter } from './slack.js';
-import { createSlackHopGovernor, DEFAULT_MAX_BOT_HOPS, parseMaxBotHops } from './slack-hop-limit.js';
+import { createBotHopGovernor, DEFAULT_MAX_BOT_HOPS, parseMaxBotHops } from './bot-hop-limit.js';
 
 const THREAD = 'slack:C1:ts-1';
 
@@ -42,19 +42,19 @@ describe('parseMaxBotHops', () => {
   });
 });
 
-describe('createSlackHopGovernor', () => {
-  const sibling = { threadId: THREAD, isSiblingBot: true, isHuman: false };
-  const human = { threadId: THREAD, isSiblingBot: false, isHuman: true };
+describe('createBotHopGovernor', () => {
+  const sibling = { threadId: THREAD, countsAsHop: true, isHuman: false };
+  const human = { threadId: THREAD, countsAsHop: false, isHuman: true };
 
   it('admits sibling turns up to the limit, then drops', () => {
-    const governor = createSlackHopGovernor('slack', () => 3);
+    const governor = createBotHopGovernor('slack', () => 3);
     expect([1, 2, 3].map(() => governor.admit(sibling))).toEqual([true, true, true]);
     expect(governor.admit(sibling)).toBe(false);
     expect(governor.admit(sibling)).toBe(false);
   });
 
   it('resets on a human message, so a supervised exchange never stalls', () => {
-    const governor = createSlackHopGovernor('slack', () => 2);
+    const governor = createBotHopGovernor('slack', () => 2);
     governor.admit(sibling);
     governor.admit(sibling);
     expect(governor.admit(sibling)).toBe(false);
@@ -64,15 +64,15 @@ describe('createSlackHopGovernor', () => {
   });
 
   it('counts per thread, so a runaway in one thread does not mute another', () => {
-    const governor = createSlackHopGovernor('slack', () => 1);
+    const governor = createBotHopGovernor('slack', () => 1);
     expect(governor.admit(sibling)).toBe(true);
     expect(governor.admit(sibling)).toBe(false);
     expect(governor.admit({ ...sibling, threadId: 'slack:C1:ts-2' })).toBe(true);
   });
 
   it('never counts or drops a third-party bot', () => {
-    const governor = createSlackHopGovernor('slack', () => 1);
-    const foreign = { threadId: THREAD, isSiblingBot: false, isHuman: false };
+    const governor = createBotHopGovernor('slack', () => 1);
+    const foreign = { threadId: THREAD, countsAsHop: false, isHuman: false };
     for (let i = 0; i < 5; i++) expect(governor.admit(foreign)).toBe(true);
     expect(governor.hops(THREAD)).toBe(0);
     expect(governor.admit(sibling)).toBe(true);
@@ -82,7 +82,7 @@ describe('createSlackHopGovernor', () => {
     const { log } = await import('../log.js');
     const warn = vi.spyOn(log, 'warn').mockImplementation(() => {});
     try {
-      const governor = createSlackHopGovernor('slack', () => 1);
+      const governor = createBotHopGovernor('slack', () => 1);
       governor.admit(sibling);
       for (let i = 0; i < 5; i++) expect(governor.admit(sibling)).toBe(false);
       expect(warn).toHaveBeenCalledTimes(1);
@@ -97,13 +97,38 @@ describe('createSlackHopGovernor', () => {
     }
   });
 
+  it('starts a thread again from zero after a quiet spell, when one is set', () => {
+    let clock = 0;
+    const governor = createBotHopGovernor('discord', () => 2, { quietResetMs: 1000, now: () => clock });
+    expect([governor.admit(sibling), governor.admit(sibling), governor.admit(sibling)]).toEqual([true, true, false]);
+    // Refused hops are activity too: a loop that keeps talking stays muted.
+    clock = 999;
+    expect(governor.admit(sibling)).toBe(false);
+    clock = 1500;
+    expect(governor.admit(sibling)).toBe(false);
+    clock = 1500 + 1000;
+    expect(governor.hops(THREAD)).toBe(0);
+    expect(governor.admit(sibling)).toBe(true);
+  });
+
+  it('a refused hop leaves a muted thread where it was in the eviction order', () => {
+    const governor = createBotHopGovernor('slack', () => 1);
+    expect(governor.admit(sibling)).toBe(true);
+    for (let i = 0; i < 999; i++) governor.admit({ ...sibling, threadId: `slack:C2:ts-${i}` });
+    expect(governor.admit(sibling)).toBe(false);
+    governor.admit({ ...sibling, threadId: 'slack:C2:ts-999' });
+    // The muted thread was tracked first, so it is the one forgotten, refusal or not.
+    expect(governor.hops(THREAD)).toBe(0);
+    expect(governor.hops('slack:C2:ts-0')).toBe(1);
+  });
+
   it('is disabled at 0', () => {
-    const governor = createSlackHopGovernor('slack', () => 0);
+    const governor = createBotHopGovernor('slack', () => 0);
     for (let i = 0; i < 50; i++) expect(governor.admit(sibling)).toBe(true);
   });
 
   it('bounds the tracked-thread map instead of growing for the life of the host', () => {
-    const governor = createSlackHopGovernor('slack', () => 5);
+    const governor = createBotHopGovernor('slack', () => 5);
     for (let i = 0; i < 1200; i++) governor.admit({ ...sibling, threadId: `slack:C1:ts-${i}` });
     // The oldest threads were evicted; the newest are still counted.
     expect(governor.hops('slack:C1:ts-0')).toBe(0);
@@ -125,13 +150,13 @@ describe('slackHopInboundFilter — projecting a Chat SDK message', () => {
   const msg = (author: { userId?: string; isBot?: boolean | 'unknown' }) => ({ threadId: THREAD, author });
 
   it('counts a sibling in the same workspace', () => {
-    const governor = createSlackHopGovernor('slack', () => 1);
+    const governor = createBotHopGovernor('slack', () => 1);
     expect(slackHopInboundFilter(governor, SELF, msg({ userId: SIBLING.userId, isBot: true }))).toBe(true);
     expect(slackHopInboundFilter(governor, SELF, msg({ userId: SIBLING.userId, isBot: true }))).toBe(false);
   });
 
   it('does not count a bot from another workspace', () => {
-    const governor = createSlackHopGovernor('slack', () => 1);
+    const governor = createBotHopGovernor('slack', () => 1);
     for (let i = 0; i < 4; i++) {
       expect(slackHopInboundFilter(governor, SELF, msg({ userId: FOREIGN_WORKSPACE.userId, isBot: true }))).toBe(true);
     }
@@ -139,7 +164,7 @@ describe('slackHopInboundFilter — projecting a Chat SDK message', () => {
   });
 
   it('fails closed with no identity — nothing is a sibling, nothing is dropped', () => {
-    const governor = createSlackHopGovernor('slack', () => 1);
+    const governor = createBotHopGovernor('slack', () => 1);
     for (let i = 0; i < 4; i++) {
       expect(slackHopInboundFilter(governor, null, msg({ userId: SIBLING.userId, isBot: true }))).toBe(true);
     }
@@ -147,7 +172,7 @@ describe('slackHopInboundFilter — projecting a Chat SDK message', () => {
   });
 
   it('treats an unknown-isBot stranger as a human, so the counter still resets', () => {
-    const governor = createSlackHopGovernor('slack', () => 1);
+    const governor = createBotHopGovernor('slack', () => 1);
     slackHopInboundFilter(governor, SELF, msg({ userId: SIBLING.userId, isBot: true }));
     expect(governor.hops(THREAD)).toBe(1);
     expect(slackHopInboundFilter(governor, SELF, msg({ userId: 'U-human', isBot: 'unknown' }))).toBe(true);
@@ -155,7 +180,7 @@ describe('slackHopInboundFilter — projecting a Chat SDK message', () => {
   });
 
   it('a third-party bot neither counts nor resets', () => {
-    const governor = createSlackHopGovernor('slack', () => 2);
+    const governor = createBotHopGovernor('slack', () => 2);
     slackHopInboundFilter(governor, SELF, msg({ userId: SIBLING.userId, isBot: true }));
     expect(slackHopInboundFilter(governor, SELF, msg({ userId: 'B-github', isBot: true }))).toBe(true);
     expect(governor.hops(THREAD)).toBe(1);
@@ -173,7 +198,7 @@ async function runThroughBridge(
     channelIdFromThreadId: (threadId: string) => threadId.split(':').slice(0, 2).join(':'),
   } as unknown as Adapter;
 
-  const governor = createSlackHopGovernor('slack', () => maxHops);
+  const governor = createBotHopGovernor('slack', () => maxHops);
   const bridge = createChatSdkBridge({
     adapter,
     supportsThreads: true,
@@ -218,14 +243,14 @@ describe('the governor never runs on recovery', () => {
    * opt-out is dropped from the Slack wiring.
    */
   const wired =
-    (governor: ReturnType<typeof createSlackHopGovernor>) =>
+    (governor: ReturnType<typeof createBotHopGovernor>) =>
     (
       message: { threadId: string; author?: { userId?: string; isBot?: boolean | 'unknown' } },
       ctx: { recovered: boolean },
     ) => (ctx.recovered ? true : slackHopInboundFilter(governor, SELF, message));
 
   it('admits recovered sibling messages past the limit and leaves the counter untouched', () => {
-    const governor = createSlackHopGovernor('slack', () => 1);
+    const governor = createBotHopGovernor('slack', () => 1);
     const filter = wired(governor);
     const message = { threadId: THREAD, author: { userId: SIBLING.userId, isBot: true } };
     for (let i = 0; i < 5; i++) expect(filter(message, { recovered: true })).toBe(true);
