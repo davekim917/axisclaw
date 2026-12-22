@@ -122,7 +122,7 @@ async function exercise() {
     excludePlugins: splitExcludedPlugins(undefined),
   })?.(INVOKED);
   if (!invoked) throw new Error(`${INVOKED} did not resolve`);
-  const lease = await openCode2Opener()(launch, cwd, AbortSignal.timeout(60000));
+  const lease = await openCode2Opener()({ ...launch, startupMs: 60000 }, cwd, AbortSignal.timeout(60000));
   let report: Record<string, unknown>;
   try {
     const listed = await lease.client.skill.list({ location: { directory: cwd } });

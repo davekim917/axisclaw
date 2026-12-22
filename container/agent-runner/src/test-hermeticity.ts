@@ -180,6 +180,21 @@ function commandOf(api: string, args: unknown[]): string {
   return first;
 }
 
+/**
+ * The GitHub runner ends what a job left behind by this variable in each process's environment. A test that starts a
+ * child with its own environment drops it, so a child outliving a cancelled job would never be found. `child_process`
+ * passes through here with its environment filled in; `Bun.spawn` without one hands down the startup environment.
+ */
+const jobTrackingId = process.env.RUNNER_TRACKING_ID;
+
+function withJobTracking(args: unknown[]): unknown[] {
+  if (jobTrackingId === undefined) return args;
+  return args.map((arg) => {
+    const env = Array.isArray(arg) ? undefined : (arg as { env?: Record<string, unknown> } | undefined)?.env;
+    return env ? { ...(arg as object), env: { ...env, RUNNER_TRACKING_ID: jobTrackingId } } : arg;
+  });
+}
+
 /** Bun implements `child_process` on `Bun.spawn`, so without this one call records twice. */
 let insideGuardedSubprocess = false;
 
@@ -234,7 +249,7 @@ function guardBunSubprocess(): void {
           ? (first as { cmd: unknown[] }).cmd
           : [];
       if (!insideGuardedSubprocess) checkSubprocess(`Bun.${api}`, [String(argv[0] ?? first)]);
-      return original(...withCurrentEnv(args));
+      return original(...withJobTracking(withCurrentEnv(args)));
     };
   }
 }

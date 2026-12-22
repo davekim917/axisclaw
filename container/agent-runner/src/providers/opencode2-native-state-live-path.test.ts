@@ -139,7 +139,7 @@ async function catalog() {
       },
       OpenCode.make,
     );
-  const production = () => openCode2Opener()({ env, plugins: plugins([]), gatewayHosts: [] }, cwd, signal());
+  const production = () => openCode2Opener()({ env, plugins: plugins([]), gatewayHosts: [], startupMs: 60000 }, cwd, signal());
 
   const bundled = await offered(await stock());
   expect(bundled.length).toBeGreaterThan(1000);
@@ -257,7 +257,12 @@ async function credential() {
     env,
     managedGatewayHosts(fs.readFileSync(path.join(layout.managed, 'opencode.json'), 'utf8')),
   );
-  const launch = { env, plugins: plugins([path.join(layout.providers, layout.runner)]), gatewayHosts: [] };
+  const launch = {
+    env,
+    plugins: plugins([path.join(layout.providers, layout.runner)]),
+    gatewayHosts: [],
+    startupMs: 60000,
+  };
   const signal = AbortSignal.timeout(150000);
   const stock = () =>
     openCode2Lease(
@@ -414,7 +419,12 @@ async function refresh() {
     NODE_EXTRA_CA_CERTS: '/tools/certs/ca.pem',
   };
   const signal = AbortSignal.timeout(90000);
-  const launch = { env, plugins: plugins([path.join(layout.providers, layout.runner)]), gatewayHosts: [] };
+  const launch = {
+    env,
+    plugins: plugins([path.join(layout.providers, layout.runner)]),
+    gatewayHosts: [],
+    startupMs: 60000,
+  };
   const lease = await openCode2Opener()(launch, cwd, signal);
   let outcome: string;
   let oauth: string[];
@@ -682,7 +692,11 @@ async function reset() {
   };
   const database = path.join(roots.XDG_DATA_HOME, 'opencode', 'opencode.db');
   const production = () =>
-    openCode2Opener()({ env, plugins: plugins([runner]), gatewayHosts: [] }, cwd, AbortSignal.timeout(60000));
+    openCode2Opener()(
+      { env, plugins: plugins([runner]), gatewayHosts: [], startupMs: 60000 },
+      cwd,
+      AbortSignal.timeout(60000),
+    );
   const turn = (lease: Awaited<ReturnType<typeof production>>, text: string, sessionID?: string) =>
     openCode2Runtime(lease).submit({
       sessionID,

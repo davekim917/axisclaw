@@ -10,7 +10,7 @@
  * than thrown from — that is the "remove the tripwire and assert the recorded
  * attempt count is non-zero" case from the issue.
  */
-import { execFile, execFileSync } from 'node:child_process';
+import { exec, execFile, execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -99,6 +99,52 @@ describe('subprocess guard', () => {
     allowSubprocess(['git']);
     expect(execFileSync('git', ['--version'], { encoding: 'utf8' })).toMatch(/^git version/);
     expect(hermeticityAttempts()).toHaveLength(0);
+  });
+});
+
+describe('CI job tracking', () => {
+  afterEach(() => {
+    globalThis.__nanoclawHermeticity!.jobTrackingId = process.env.RUNNER_TRACKING_ID;
+  });
+
+  it('gives the job id to a child started with its own environment', async () => {
+    allowSubprocess(['env']);
+    globalThis.__nanoclawHermeticity!.jobTrackingId = 'job-1';
+    const env = { KEPT: 'yes' };
+    const sync = execFileSync('/usr/bin/env', [], { encoding: 'utf8', env });
+    const { stdout } = await promisify(execFile)('/usr/bin/env', [], { env });
+    vi.stubEnv('RUNNER_TRACKING_ID', undefined);
+    const inherited = execFileSync('/usr/bin/env', { encoding: 'utf8' });
+    vi.unstubAllEnvs();
+    expect(inherited).toContain('RUNNER_TRACKING_ID=job-1');
+    for (const seen of [sync, stdout])
+      expect(seen.trim().split('\n').sort()).toEqual(['KEPT=yes', 'RUNNER_TRACKING_ID=job-1']);
+  });
+
+  it.each(['other', '', undefined])('keeps the job id over %j in the child environment', (RUNNER_TRACKING_ID) => {
+    allowSubprocess(['env']);
+    globalThis.__nanoclawHermeticity!.jobTrackingId = 'job-1';
+    expect(execFileSync('/usr/bin/env', [], { encoding: 'utf8', env: { RUNNER_TRACKING_ID } })).toBe(
+      'RUNNER_TRACKING_ID=job-1\n',
+    );
+  });
+
+  it('leaves the callback last when the options are null', async () => {
+    allowSubprocess(['env']);
+    globalThis.__nanoclawHermeticity!.jobTrackingId = 'job-1';
+    const called = (start: (done: (error: unknown, stdout: string | Buffer) => void) => unknown) =>
+      new Promise<string>((resolve, reject) => {
+        start((error, stdout) => (error ? reject(error) : resolve(String(stdout))));
+      });
+    const outputs = await Promise.all([
+      called((done) => exec('/usr/bin/env', null, done)),
+      called((done) => execFile('/usr/bin/env', null, done)),
+      called((done) => execFile('/usr/bin/env', [], null, done)),
+      promisify(exec)('/usr/bin/env', null).then(({ stdout }) => String(stdout)),
+      promisify(execFile)('/usr/bin/env', null).then(({ stdout }) => String(stdout)),
+      promisify(execFile)('/usr/bin/env', [], null).then(({ stdout }) => String(stdout)),
+    ]);
+    for (const stdout of outputs) expect(stdout).toContain('RUNNER_TRACKING_ID=job-1');
   });
 });
 

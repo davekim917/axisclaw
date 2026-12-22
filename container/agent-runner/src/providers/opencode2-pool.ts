@@ -8,7 +8,11 @@ import type { openCode2HostLaunch } from './opencode2-host.js';
 
 type Launch = ReturnType<typeof openCode2HostLaunch>;
 type Lease = Parameters<typeof openCode2Runtime>[0];
-export type OpenLease = (launch: Launch, cwd: string, lifetime: AbortSignal) => Promise<Lease>;
+export type OpenLease = (
+  launch: Launch & { startupMs?: number },
+  cwd: string,
+  lifetime: AbortSignal,
+) => Promise<Lease>;
 
 export class OpenCode2ServerUnconfirmed extends Error {
   constructor(cause: unknown) {

@@ -40,6 +40,11 @@ interface HermeticityState {
   /** Warn output is deduped by `kind|api|target|callSite`; one git loop in a
    *  test would otherwise print a hundred identical lines. */
   warned: Set<string>;
+  /**
+   * The GitHub runner ends what a job left behind by this variable in each process's environment. A test that starts a
+   * child with its own environment drops it, so a child outliving a cancelled job would never be found.
+   */
+  jobTrackingId: string | undefined;
 }
 
 declare global {
@@ -49,7 +54,15 @@ declare global {
 function state(): HermeticityState {
   let s = globalThis.__nanoclawHermeticity;
   if (!s) {
-    s = { mode: readMode(), attempts: [], commands: new Set(), network: false, writePaths: [], warned: new Set() };
+    s = {
+      mode: readMode(),
+      attempts: [],
+      commands: new Set(),
+      network: false,
+      writePaths: [],
+      warned: new Set(),
+      jobTrackingId: process.env.RUNNER_TRACKING_ID,
+    };
     globalThis.__nanoclawHermeticity = s;
   }
   return s;
@@ -181,6 +194,17 @@ function subprocessAllowed(command: string): boolean {
 
 type AnyFn = (...args: unknown[]) => unknown;
 
+function withJobTracking(args: unknown[]): unknown[] {
+  const { jobTrackingId } = state();
+  if (jobTrackingId === undefined) return args;
+  const at = args.findIndex((arg, i) => i > 0 && arg !== null && typeof arg === 'object' && !Array.isArray(arg));
+  const options = (args[at] ?? {}) as { env?: Record<string, unknown> };
+  const tracked = { ...options, env: { ...(options.env ?? process.env), RUNNER_TRACKING_ID: jobTrackingId } };
+  if (at > 0) return args.map((arg, i) => (i === at ? tracked : arg));
+  // An omitted or null options argument goes, so the callback stays last.
+  return [args[0], ...args.slice(1).filter(Array.isArray), tracked, ...args.filter((arg) => typeof arg === 'function')];
+}
+
 /**
  * The guard body shared by the direct call and its promisified twin.
  */
@@ -198,7 +222,7 @@ function guardChildProcess(real: Record<string, unknown>): Record<string, unknow
     if (typeof original !== 'function') continue;
     const wrapper = (...args: unknown[]): unknown => {
       checkSubprocess(api, args);
-      return original(...args);
+      return original(...withJobTracking(args));
     };
     // `promisify(execFile)` calls this symbol INSTEAD of the function; copying it across would bypass the check.
     const promisifyCustom = Symbol.for('nodejs.util.promisify.custom');
@@ -206,7 +230,7 @@ function guardChildProcess(real: Record<string, unknown>): Record<string, unknow
     if (typeof custom === 'function') {
       (wrapper as unknown as Record<symbol, unknown>)[promisifyCustom] = (...args: unknown[]): unknown => {
         checkSubprocess(api, args);
-        return (custom as AnyFn)(...args);
+        return (custom as AnyFn)(...withJobTracking(args));
       };
     }
     guarded[api] = wrapper;

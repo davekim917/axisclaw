@@ -7,6 +7,7 @@ import path from 'node:path';
 import { MEMORY_SESSION_HOOK } from '../memory/session-hook.js';
 import { closeSessionDb, initTestSessionDb } from '../modules/mailbox/testing.js';
 import { allowNetwork, allowSubprocess, allowWritesTo } from '../test-hermeticity.js';
+import { endProcessesUnder } from '../test-processes.js';
 import {
   destroySharedRuntime,
   ensureSharedRuntime,
@@ -355,16 +356,20 @@ beforeAll(async () => {
   initTestSessionDb();
 }, 180_000);
 
-afterAll(() => {
-  // A fresh query that is aborted at once tears down the shared server.
-  provider().query({ prompt: 'shutdown', cwd: workspace }).abort();
-  chat?.stop(true);
-  bedrockProxy?.stop(true);
-  closeSessionDb();
+afterAll(async () => {
+  // First, because the isolated TMPDIR lies inside the scratch directory.
   for (const key of Object.keys(process.env)) delete process.env[key];
   Object.assign(process.env, savedEnv);
-  if (scratch) fs.rmSync(scratch, { recursive: true, force: true });
-});
+  try {
+    if (scratch) await endProcessesUnder(scratch);
+  } finally {
+    destroySharedRuntime();
+    chat?.stop(true);
+    bedrockProxy?.stop(true);
+    closeSessionDb();
+    if (scratch) fs.rmSync(scratch, { recursive: true, force: true });
+  }
+}, 30_000);
 
 describe('provider-opencode live path', () => {
   it('streams a turn to its end, reports usage, and resumes the session after a server restart', async () => {

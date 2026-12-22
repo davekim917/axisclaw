@@ -207,6 +207,7 @@ export function openCode2Opener(make: typeof OpenCode.make = OpenCode.make): Ope
         env: { ...env, OPENCODE_MODELS_PATH: catalog },
         plugins: launch.plugins,
         signal,
+        startupMs: launch.startupMs,
       },
       make,
     );

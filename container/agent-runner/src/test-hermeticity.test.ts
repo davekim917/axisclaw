@@ -221,3 +221,62 @@ describe('inherited GIT_* environment', () => {
     expect(direct.split('\n').filter((line) => line.startsWith('GIT_'))).toEqual([]);
   });
 });
+
+describe('CI job tracking', () => {
+  test('gives the job id to a child started with its own environment', () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'job-tracking-'));
+    const seen = path.join(dir, 'seen');
+    const preload = path.join(import.meta.dir, 'test-hermeticity.ts');
+    // In a CI job this process has an id already, and its own guard gives that one to the test process below.
+    const id = process.env.RUNNER_TRACKING_ID ?? 'job-1';
+    // The preload reads the id once, so the case runs in a test process of its own that has one.
+    fs.writeFileSync(
+      path.join(dir, 'tracking.test.ts'),
+      `import { test } from 'bun:test';
+import { execFile, execFileSync, spawnSync } from 'node:child_process';
+import fs from 'node:fs';
+import { promisify } from 'node:util';
+import { allowSubprocess } from ${JSON.stringify(preload)};
+allowSubprocess(['env']);
+async function afterReset(env) {
+  Object.assign(process.env, env);
+  const { stdout } = await promisify(execFile)('/usr/bin/env');
+  return [String(execFileSync('/usr/bin/env')), String(spawnSync('/usr/bin/env', []).stdout), stdout];
+}
+test('spawns', async () => {
+  for (const key of Object.keys(process.env)) delete process.env[key];
+  const env = { KEPT: 'yes' };
+  const out = [
+    execFileSync('/usr/bin/env', [], { encoding: 'utf8', env }),
+    spawnSync('/usr/bin/env', { encoding: 'utf8', env }).stdout,
+    ...(await afterReset(env)),
+    new TextDecoder().decode(Bun.spawnSync(['/usr/bin/env'], { env }).stdout),
+    new TextDecoder().decode(Bun.spawnSync({ cmd: ['/usr/bin/env'], env }).stdout),
+    ...['other', '', undefined].map((RUNNER_TRACKING_ID) =>
+      String(execFileSync('/usr/bin/env', [], { env: { ...env, RUNNER_TRACKING_ID } })),
+    ),
+  ];
+  fs.writeFileSync(${JSON.stringify(seen)}, JSON.stringify(out));
+});
+`,
+    );
+    allowSubprocess([process.execPath]);
+    try {
+      const run = Bun.spawnSync(
+        [process.execPath, 'test', '--preload', preload, './tracking.test.ts'],
+        {
+          cwd: dir,
+          env: { ...process.env, RUNNER_TRACKING_ID: id, NANOCLAW_TEST_HERMETICITY: 'enforce' },
+          stderr: 'pipe',
+        },
+      );
+      expect(run.exitCode).toBe(0);
+      const children = JSON.parse(fs.readFileSync(seen, 'utf8')) as string[];
+      expect(children.map((child) => child.trim().split('\n').sort())).toEqual(
+        Array(10).fill(['KEPT=yes', `RUNNER_TRACKING_ID=${id}`]),
+      );
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  }, 30_000);
+});

@@ -69,9 +69,10 @@ async function exercise() {
             }
           },
         },
+        startupMs: 60000,
       },
       cwd,
-      AbortSignal.timeout(30000),
+      AbortSignal.timeout(60000),
     );
   let sessionID: string | undefined;
   for (const text of ['first request', 'prompt cobalt']) {
