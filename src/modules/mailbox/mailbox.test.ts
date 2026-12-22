@@ -591,7 +591,7 @@ describe('NanoclawAgentMailbox', () => {
         continuation: session.readWorkContinuation(),
         barrierAck: session.readRepositoryMountBarrierAck(),
         lastOutboundAt: session.latestOutboundTimestamp(),
-        due: session.getDueOutboundMessages(),
+        due: session.getDueOutboundMessages(['out-1']),
         // Every outbound READ degrades, not just the ones with an obvious
         // caller: `deliverSessionMessages` calls this for every recently active
         // session, and a throw here is caught as `pending`, so its
@@ -973,8 +973,37 @@ describe('delivery-family lookups', () => {
     expect(new Set(ids)).toEqual(new Set(['out-due', 'out-later']));
     // Only the undeferred one is due — the pair is what lets the drain tell
     // "nothing outstanding" from "nothing due yet".
-    const due = await mailbox.session(key, (m) => fork(m).getDueOutboundMessages());
+    const due = await mailbox.session(key, (m) => fork(m).getDueOutboundMessages(ids));
     expect(due.map((r) => r.id)).toEqual(['out-due']);
+  });
+
+  it('getDueOutboundMessages reads only the ids it is given, oldest first and in written order on a tie', async () => {
+    const key = freshKey();
+    const mailbox = getAgentMailbox();
+    mailbox.prepare(key);
+    raw(dbPath(key, 'outbound'), (db) => {
+      const stmt = db.prepare(
+        `INSERT INTO messages_out (id, timestamp, kind, platform_id, channel_type, content)
+         VALUES (?, ?, 'chat', 'slack:C1', 'slack', '{}')`,
+      );
+      stmt.run('z-tie-first', '2026-01-01T00:00:01.000Z');
+      stmt.run('a-tie-second', '2026-01-01T00:00:01.000Z');
+      stmt.run('not-asked-for', '2026-01-01T00:00:00.500Z');
+      stmt.run('m-oldest', '2026-01-01T00:00:00.000Z');
+    });
+
+    const read = (ids: string[]) =>
+      mailbox.session(key, (m) =>
+        fork(m)
+          .getDueOutboundMessages(ids)
+          .map((row) => row.id),
+      );
+    expect(await read(['a-tie-second', 'm-oldest', 'z-tie-first'])).toEqual([
+      'm-oldest',
+      'z-tie-first',
+      'a-tie-second',
+    ]);
+    expect(await read([])).toEqual([]);
   });
 });
 

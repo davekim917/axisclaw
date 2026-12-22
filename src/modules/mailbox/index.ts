@@ -349,7 +349,8 @@ export interface NanoclawMailboxSession extends MailboxSession {
   inboundHasMessage(messageId: string): boolean;
 
   markPending(messageOutId: string): void;
-  getDueOutboundMessages(): ForkOutboundMessage[];
+  /** The due rows among `ids`, bodies included; pass only what is outstanding. */
+  getDueOutboundMessages(ids: readonly string[]): ForkOutboundMessage[];
   /** Due or not: what "outstanding" means to the drain loop. */
   listOutboundMessageIds(): string[];
 
@@ -897,7 +898,7 @@ function forkOps(
     inboundHasMessage: (messageId) => inboundHasMessage(inbound, messageId),
 
     markPending: (messageOutId) => markPending(inbound, messageOutId),
-    getDueOutboundMessages: () => readOutbound([], getDueOutboundMessages),
+    getDueOutboundMessages: (ids) => readOutbound([], (outbound) => getDueOutboundMessages(outbound, ids)),
     listOutboundMessageIds: () => readOutbound([], listOutboundMessageIds),
 
     getRecentInboundChatSenders: (limit) => getRecentInboundChatSenders(inbound, limit),

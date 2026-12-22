@@ -35,11 +35,18 @@ vi.mock('./config.js', async () => {
 
 const { TEST_DIR } = vi.hoisted(() => ({ TEST_DIR: uniqueTmpRoot('test-delivery') }));
 const ackFailures = vi.hoisted(() => ({ remaining: 0 }));
+/** The id of every outbound row whose body a drain read. */
+const bodiesRead = vi.hoisted((): string[] => []);
 
 vi.mock('./modules/mailbox/ops/delivery.js', async (importOriginal) => {
   const actual = await importOriginal<typeof import('./modules/mailbox/ops/delivery.js')>();
   return {
     ...actual,
+    getDueOutboundMessages: ((...args) => {
+      const rows = actual.getDueOutboundMessages(...args);
+      bodiesRead.push(...rows.map((row) => row.id));
+      return rows;
+    }) as typeof actual.getDueOutboundMessages,
     markDelivered: ((...args: Parameters<typeof actual.markDelivered>) => {
       if (ackFailures.remaining > 0) {
         ackFailures.remaining--;
@@ -2933,6 +2940,68 @@ describe('quietDeliveryDeadlineMs (A13)', () => {
     }
     // Deterministic: survives a restart.
     expect(quietDeliveryDeadlineMs('sess-a', armedAtMs)).toBe(deadlines[0]);
+  });
+});
+
+describe('drain over a long history', () => {
+  async function sessionWithHistory(delivered: number) {
+    await seedAgentAndChannel();
+    const { session } = await resolveSession('ag-1', 'mg-1', null, 'shared');
+    const out = new Database(outboundDbPath('ag-1', session.id));
+    const inbound = openInboundDb('ag-1', session.id);
+    const send = out.prepare(
+      `INSERT INTO messages_out (id, timestamp, kind, platform_id, channel_type, content, deliver_after)
+       VALUES (?, ?, 'chat', 'telegram:123', 'telegram', ?, ?)`,
+    );
+    const receipt = inbound.prepare(
+      "INSERT INTO delivered (message_out_id, status, delivered_at) VALUES (?, 'delivered', ?)",
+    );
+    const add = (id: string, at: string, deliverAfter: string | null = null) =>
+      send.run(id, at, JSON.stringify({ text: id }), deliverAfter);
+    out.transaction(() => {
+      for (let i = 0; i < delivered; i++) add(`old-${i}`, new Date(Date.UTC(2026, 0, 1) + i * 1000).toISOString());
+    })();
+    inbound.transaction(() => {
+      for (let i = 0; i < delivered; i++) receipt.run(`old-${i}`, '2026-01-02T00:00:00.000Z');
+    })();
+    inbound.close();
+    const sent: string[] = [];
+    setDeliveryAdapter({
+      async deliver(_channelType, _platformId, _threadId, _kind, content) {
+        sent.push((JSON.parse(content) as { text: string }).text);
+        return `plat-${sent.length}`;
+      },
+    });
+    bodiesRead.length = 0;
+    return { session, add, sent, close: () => out.close() };
+  }
+
+  it('reads and delivers only the new rows, oldest first, and nothing once they are out', async () => {
+    const { session, add, sent, close } = await sessionWithHistory(5000);
+    // Older than most of the history, so only the receipts tell it from a delivered row.
+    add('new-late', '2026-01-01T00:20:00.000Z');
+    add('new-early', '2026-01-01T00:10:00.000Z');
+    close();
+
+    expect(await deliverSessionMessages(session)).toBe('clean');
+    expect(sent).toEqual(['new-early', 'new-late']);
+    expect(bodiesRead).toEqual(['new-early', 'new-late']);
+
+    expect(await deliverSessionMessages(session)).toBe('clean');
+    expect(sent).toHaveLength(2);
+    expect(bodiesRead).toHaveLength(2);
+  });
+
+  it('leaves the session pending, body unread, while its only new row is scheduled for later', async () => {
+    const { session, add, sent, close } = await sessionWithHistory(3);
+    add('later', '2026-01-01T00:10:00.000Z', '2099-01-01T00:00:00.000Z');
+    close();
+    _resetQuietDeliveryCacheForTest();
+
+    expect(await sweepDeliverSession(session, Date.now())).toBe('pending');
+    expect(peekQuietDeliveryMark(session.id)).toBeUndefined();
+    expect(sent).toEqual([]);
+    expect(bodiesRead).toEqual([]);
   });
 });
 

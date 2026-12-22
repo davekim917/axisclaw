@@ -12,14 +12,20 @@ export interface OutboundMessage {
   in_reply_to: string | null;
 }
 
-export function getDueOutboundMessages(db: Database.Database): OutboundMessage[] {
+/**
+ * Bodies of the due rows among `ids`. The caller names what is outstanding, because the table keeps every message the
+ * session ever sent. `rowid` keeps rows with one timestamp in the order they were written.
+ */
+export function getDueOutboundMessages(db: Database.Database, ids: readonly string[]): OutboundMessage[] {
+  if (ids.length === 0) return [];
   return db
     .prepare(
       `SELECT * FROM messages_out
-       WHERE (deliver_after IS NULL OR datetime(deliver_after) <= datetime('now'))
-       ORDER BY timestamp ASC`,
+       WHERE id IN (SELECT value FROM json_each(?))
+         AND (deliver_after IS NULL OR datetime(deliver_after) <= datetime('now'))
+       ORDER BY timestamp ASC, rowid ASC`,
     )
-    .all() as OutboundMessage[];
+    .all(JSON.stringify(ids)) as OutboundMessage[];
 }
 
 /**

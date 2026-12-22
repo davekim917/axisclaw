@@ -848,11 +848,12 @@ async function drainSession(session: Session): Promise<DrainOutcome> {
   try {
     snapshot = await withExistingMailboxSession(agentGroup.id, session.id, (mailbox) => {
       const delivered = mailbox.getDeliveredIds();
+      // Everything outstanding, not just due: a row scheduled for later must block arming.
+      const outstanding = mailbox.listOutboundMessageIds().filter((id) => !delivered.has(id));
       return {
         delivered,
-        // Everything outstanding, not just due: a row scheduled for later must block arming.
-        outstanding: mailbox.listOutboundMessageIds().filter((id) => !delivered.has(id)),
-        due: mailbox.getDueOutboundMessages(),
+        outstanding,
+        due: mailbox.getDueOutboundMessages(outstanding),
         notices: mailbox.pendingDeliveryRefusalNotices(),
       };
     });
@@ -862,12 +863,11 @@ async function drainSession(session: Session): Promise<DrainOutcome> {
   }
   // Vanished or never provisioned (a read never provisions one): nothing to deliver.
   if (snapshot === undefined) return 'pending';
-  const { delivered, outstanding } = snapshot;
+  const { delivered, outstanding, due } = snapshot;
   const noticesComplete = await retryDeliveryRefusalNotices(session, snapshot.notices);
 
   if (outstanding.length === 0) return noticesComplete ? 'clean' : 'error';
 
-  const due = snapshot.due.filter((m) => !delivered.has(m.id));
   if (due.length === 0) return 'pending';
   // Superseded task-list edits are never sent: each edit carries the whole list, so only the newest matters.
   const supersededEdits = supersededTaskListEdits(due);
