@@ -27,9 +27,12 @@ Check a user's claim ("X is on Sonnet") against what actually ran before changin
 # Group config (authoritative). An indented line is inside providerConfig OR providerFallback: open the file to tell which.
 grep -HE '"(provider|model|effort|reasoning_effort|defaultModel|defaultEffort)":' groups/*/container.json   # defaultModel/defaultEffort = legacy keys, still honoured
 # Host-wide Codex default (below providerConfig.model, above DEFAULT_CODEX_MODEL). Check BOTH sources:
-# the host loads .env into process.env after exec, so the service environ alone misses it (loadEnvIntoProcess in src/main.ts).
+# the host loads .env into process.env after exec, so the unit's environment alone misses it (loadEnvIntoProcess in src/main.ts).
 # Either one set = the effective default. The environ wins over .env, because .env never overrides an existing key (loadEnvIntoProcess in src/main.ts).
-tr '\0' '\n' < /proc/$(systemctl show -p MainPID --value nanoclaw-v2)/environ | grep -E '^CODEX_MODEL='
+# This reads the unit's configuration, so it matches the running host only if the unit hasn't changed since the host started.
+# Never read /proc/<pid>/environ for this: it holds the host's tokens, and agents are blocked from it. If the unit lists EnvironmentFiles, grep those too;
+# a CODEX_MODEL in PassEnvironment or UnsetEnvironment also changes the answer.
+systemctl show nanoclaw-v2 -p Environment --value | grep -oE '(^| )CODEX_MODEL=[^ ]*'; systemctl show nanoclaw-v2 -p EnvironmentFiles -p PassEnvironment -p UnsetEnvironment
 grep -E '^\s*CODEX_MODEL=' .env
 # Channel wiring overrides
 pnpm exec tsx scripts/q.ts data/v2.db "select mga.id, mg.name, mga.agent_group_id, mga.default_model, mga.default_effort from messaging_group_agents mga join messaging_groups mg on mg.id = mga.messaging_group_id where coalesce(mga.default_model,'') <> '' or coalesce(mga.default_effort,'') <> ''"
@@ -85,10 +88,11 @@ Code:
 - New Codex id: add its `MIN_CODEX_CLI` row in `setup/lib/codex-model-min-cli.test.ts` with the minimum version the step-2 probe proved. The test fails when `DEFAULT_CODEX_MODEL` or any `CODEX_FAMILY_DEFAULTS` target has no row; it reads the map, so a new family is covered automatically. A new family name also goes into the runner's `CODEX_FAMILY_NAMES` (`container/agent-runner/src/providers/model-vocabulary.ts`), which the same test checks against the host map.
 
 Contract (CONTRIBUTING.md "Breaking Changes"). A moved default is breaking:
-- A `[BREAKING]` CHANGELOG entry saying what moves, what's required (CLI minimum, image rebuild), and a link to the migration doc.
-- A migration section in `docs/claude-default-model.md` or `docs/codex-default-model.md` with **detect / why / fix / verify / rollback**. Mark the old section as history. Facts the first draft got wrong last time:
+- A `[BREAKING]` CHANGELOG entry saying what moves, what's required (CLI minimum, image rebuild), and a link to the migration doc. Anything particular to the release goes here too: an account requirement, a setting the new model refuses, a price.
+- **Claude family:** one row per moved id in the Releases table of `docs/claude-default-model.md`, and link the CHANGELOG entry to `#how-a-family-bump-behaves`. Write no new section and rewrite no prose: that section holds for every bump. Change it only when the bump proves a sentence in it wrong, and then fix that sentence.
+- **Codex family:** a migration section in `docs/codex-default-model.md` with **detect / why / fix / verify / rollback**, and mark the old section as history. Facts an earlier draft got wrong:
   - a pure task fire ignores session stickies (`effectiveTurnSettings`, `container/agent-runner/src/poll-loop.ts`);
-  - a group's `providerConfig.model` outranks the wiring (`container/agent-runner/src/providers/claude.ts`: `input.model ?? stickyConfig.model ?? NANOCLAW_CLAUDE_MODEL ?? ANTHROPIC_DEFAULT_OPUS_MODEL`);
+  - a wiring outranks `providerConfig.model`, the opposite of Claude, and `providerConfig.model` outranks a group `model` and a legacy `defaultModel` (step 4);
   - a host restart **adopts** running containers, which keep their spawn-time runner and CLI. Tell operators to recycle with `ncl groups restart`.
 
 Tests:
@@ -101,13 +105,16 @@ Then follow the repo's merge gate. Deploy is the deployer's job, and the restart
 
 ### Before the host restart: per-group images
 
-Do this after the base `./container/build.sh` and before the host restart. A group with `imageTag` in its `container.json` spawns from that image (`spawnImageRef`, `src/container-runner.ts`), and a base rebuild doesn't rebuild it (`checkAgentRunnerDepsDrift`, `src/agent-runner-image-check.ts`). If it isn't rebuilt, the group breaks in one of two ways:
-- **Codex-only bump:** the deps hash doesn't change, so the group spawns the new default on its old baked CLI and gets the HTTP 400.
-- **Claude SDK bump:** the group fails the deps-drift check and refuses to spawn.
+A group with `imageTag` in its `container.json` spawns from that image (`spawnImageRef`, `src/container-runner.ts`), not from the base. List them with `grep -HE '"imageTag"' groups/*/container.json`. What to do depends on how the image was made:
 
-List them with `grep -lE '"imageTag"' groups/*/container.json`, then rebuild according to how each image was made:
-- A package image built by `install_packages` (tag `<image base>:<group-id>`, packages set in `container_configs`): `ncl groups restart --id <group-id> --rebuild` (`buildAgentGroupImage`, `src/container-runner.ts`). This also recycles the group's containers and kills in-flight work, so run it at a quiet moment.
-- Any other tag is an operator-supplied custom image. `--rebuild` would fail ("No packages to install", `buildAgentGroupImage`) or build a different tag. Rebuild it with its own build process, on top of the new base.
+- **Package image** (tag `<image base>:<group-id>`, built by `install_packages`): nothing. A per-group image must be built on the current base, so any base rebuild makes it stale, and the host rebuilds it at boot (`prewarmAgentGroupImages`, `src/container-runner.ts`). Until that ends, the group's new spawns are refused and retried. Don't run `ncl groups restart --rebuild` for this: it also kills the group's in-flight work.
+- **The base image's own tag:** nothing. The deploy rebuilds it.
+- **Operator image** (any other tag): nothing rebuilds it, and `--rebuild` fails ("No packages to install", `buildAgentGroupImage`) or builds a different tag. Left alone, it breaks in one of three ways:
+  - Codex-only bump: the deps hash doesn't change, so the group spawns the new default on its old baked CLI and gets the HTTP 400.
+  - Claude SDK bump, image with a deps label: every new spawn is refused (`checkAgentRunnerDepsDrift`, `src/agent-runner-image-check.ts`).
+  - Claude SDK bump, image with no deps label: the check passes, nothing is logged, and it runs the old CLI with the new defaults.
+
+  So build it with its own process on a base built from the bump's commit (`./container/build.sh <candidate tag>`), under a **new** tag, and just before running `scripts/deploy.sh` point the group at it: `ncl groups config update --id <group-id> --image-tag <new tag>`. Switching after the restart leaves a gap in which a message waiting at boot can start the old image. On an SDK bump the running host refuses the new image until it restarts, so the group's new containers pause for the whole deploy run; a refused message stays due, the host sweep retries it every 60 seconds, and it expires only after `PENDING_MESSAGE_MAX_AGE_HOURS` (default 24). On a Codex-only bump the running host accepts it. If the deploy rolls back, set the old tag again: the rollback (`src/deploy-crash-guard.ts`) restores the base image, not a group's tag.
 
 ## 4. Fleet pins (no deploy)
 
@@ -126,22 +133,22 @@ ncl wirings update <mga-id> --default-model opus --default-effort low          #
 ncl groups config update --id <ag-id> --model <full-id> --effort medium        # writes DB + container.json; applies at restart
 ```
 
-- **`providerConfig.model`, `providerFallback.model`, and legacy `defaultModel` have no `ncl` verb.** `groups config update --model` writes only `model` (`src/cli/resources/groups.ts`). Repin those three by editing `groups/<g>/container.json` directly:
+- **`groups config update --model` also clears `providerConfig.model`** (`writeContainerConfigScalars`, `src/container-config.ts`) and outranks a legacy `defaultModel`, so one command repins a group whichever of the three held the old id. On a Claude group that also uncovers any channel wiring the old `providerConfig.model` was hiding, and the wiring then wins over the new pin: check the group's wirings (step 1) and pin those too. `--effort` does the same for `providerConfig.effort` and `reasoning_effort`. **`providerFallback.model` has no `ncl` verb**; edit it in `groups/<g>/container.json` directly:
   - check `git -C groups status` first, since another session may have uncommitted edits;
   - the edit applies at the group's next restart;
   - the `container_configs` DB projection doesn't see it, so `ncl groups config get` won't show it. Read the file to confirm.
 
-- **Host `CODEX_MODEL`** (found by the step-1 check) overrides `DEFAULT_CODEX_MODEL` for every Codex group with nothing more specific set, so a Codex bump does nothing for them while it's set. Change or remove it at its source: the service unit's environment wins (`systemctl show nanoclaw-v2 -p Environment`, set in a unit drop-in); otherwise `.env`, since `.env` never overrides an existing key (`loadEnvIntoProcess`, `src/main.ts`). The host reads it once at startup, and each container gets it at spawn (`src/providers/codex.ts`). So the change needs a host restart (operator approval) and then a recycle of each running Codex group.
+- **Host `CODEX_MODEL`** (found by the step-1 check) overrides `DEFAULT_CODEX_MODEL` for every Codex group with nothing more specific set. A family word there (`astra`) follows the bump through the family map; a full id doesn't, so the bump does nothing for those groups while it's set. Change or remove it at its source: the service unit's environment wins (`systemctl show nanoclaw-v2 -p Environment`, set in a unit drop-in, or an `EnvironmentFile` or `PassEnvironment` entry if step 1 showed one); otherwise `.env`, since `.env` never overrides an existing key (`loadEnvIntoProcess`, `src/main.ts`). The host reads it once at startup, and each container gets it at spawn (`src/providers/codex.ts`). So the change needs a host restart (operator approval) and then a recycle of each running Codex group.
 
 - **Subagent defs**: edit the canonical source.
   - Group-local: `groups/<g>/.claude/agents/*.md`. Check `git -C groups status` first; another session may have uncommitted edits.
   - Plugin agents: the plugin's own repo.
   - `.codex/agents/*.toml` carrying `# managed by nanoclaw codex-sync` are generated mirrors (`src/codex-sync.ts`); never edit one.
   - Keep model names out of descriptions and prose. Frontmatter is the only place a model is named.
-- **Session stickies** come from a chat `-m`/`-e`, which writes `sticky_model`/`sticky_effort` to that session's `outbound.db` `session_state` (`setStickyModel` in `applyFlagBatch`, `container/agent-runner/src/poll-loop.ts`). They override the wiring and the group for that session only, and a bump doesn't move them. Report them; clear or set one only when asked. There is no `ncl` verb. The container owns `outbound.db`, so write only while that session's container is stopped: check `sessions.container_status` and the `nanoclaw-session` label in `docker ps`.
+- **Session stickies** come from a chat `-m`/`-e`, which writes `sticky_model`/`sticky_effort` to that session's `outbound.db` `session_state` (`setStickyModel` in `applyFlagBatch`, `container/agent-runner/src/poll-loop.ts`). They override the wiring and the group for that session only. A bump moves one stored as a family word and leaves one stored as a full id or version alias. Report them; clear or set one only when asked. There is no `ncl` verb. The container owns `outbound.db`, so write only while that session's container is stopped: check `sessions.container_status` and the `nanoclaw-session` label in `docker ps`.
 - **A task pin covers the task's own fires only.** The support poller also passes its pin to the issue threads it dispatches to, but as a one-turn flag on its own seed and customer-reply messages (`getSupportTaskContext`, `src/modules/support-threads/dispatch.ts`), so it never becomes a thread sticky. A human reply in a task post's thread routes to that channel's thread session. That session's order depends on the provider:
   - **Claude**: sticky → `providerConfig.model` → wiring → `container.json` `model` → legacy `defaultModel` → install default. The host folds the last four into `NANOCLAW_CLAUDE_MODEL` (`modelLayers`, `src/claude-spawn-defaults.ts`), and the runner puts `providerConfig.model` above that env (the `rawModel` chain, `container/agent-runner/src/providers/claude.ts`). **Setting the wiring does nothing for a Claude group whose `providerConfig` sets a model**; change that group's config instead.
-  - **Codex**: sticky (per turn, `container/agent-runner/src/providers/codex.ts`) → wiring → `container.json` `model` → legacy `defaultModel` → `providerConfig.model` → host `CODEX_MODEL` env → install default. The host folds wiring, `model`, and `defaultModel` into `NANOCLAW_CODEX_MODEL_OVERRIDE` (`src/container-runner.ts`), and the runner takes that env ahead of `providerConfig.model` (`container/agent-runner/src/config.ts`). So a Codex group's `providerConfig.model` counts only when no wiring, `model`, or `defaultModel` is set, and a repin that touches only `providerConfig` leaves such a group on the old model. Below all of those, the host's own `CODEX_MODEL` env is forwarded to the container (`src/providers/codex.ts`) and sits just above `DEFAULT_CODEX_MODEL` (`container/agent-runner/src/providers/codex.ts`): if it's set, it becomes the effective default, not the bump.
+  - **Codex**: sticky (per turn, `container/agent-runner/src/providers/codex.ts`) → wiring → `providerConfig.model` → `container.json` `model` → legacy `defaultModel` → host `CODEX_MODEL` env → install default. The host sends only the wiring, as `NANOCLAW_CODEX_MODEL_OVERRIDE` (`providerSpawnDefaultEnvArgs`, `src/container-runner.ts`); the runner reads the other three from the file in that order (`resolvedChannelModel`, `container/agent-runner/src/config.ts`). So the wiring is the only stored pin above a Codex group's `providerConfig.model`: `ncl groups config update --model` repins every channel that has no wiring model, a channel with one needs `ncl wirings update` as well, and a hand edit of `model` does nothing while `providerConfig.model` is set. Below all of those, the host's own `CODEX_MODEL` env is forwarded to the container (`src/providers/codex.ts`) and sits just above `DEFAULT_CODEX_MODEL` (`container/agent-runner/src/providers/codex.ts`): if it's set, it becomes the effective default, not the bump.
 
   To make follow-ups match the task, set the channel's wiring (subject to the Claude exception above), or send `-e <level>` in the thread.
 

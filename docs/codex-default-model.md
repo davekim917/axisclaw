@@ -34,7 +34,7 @@ ncl wirings update <wiring-id> --default-model gpt-6.2-astra
 ncl tasks update --id <series-id> --group <group-id> --model gpt-6.2-astra
 ```
 
-For `providerConfig.model`, `providerFallback.model` or legacy `defaultModel`, edit that field in `groups/<g>/container.json` (no `ncl` verb writes them). A host `CODEX_MODEL=astra` resolves through the family map too: set it to `gpt-6.2-astra` at its source (service environment, else `.env`). A session sticky outranks the group and wiring: send `-m gpt-6.2-astra` in that thread to keep it.
+The group command also clears a `providerConfig.model` and outranks a legacy `defaultModel`. For `providerFallback.model`, edit that field in `groups/<g>/container.json` (no `ncl` verb writes it). For a Codex group the order is sticky, wiring, `providerConfig.model`, `model`, legacy `defaultModel`, host `CODEX_MODEL`, then the install default. A host `CODEX_MODEL=astra` resolves through the family map too: set it to `gpt-6.2-astra` at its source (service environment, else `.env`). A session sticky outranks the group and wiring: send `-m gpt-6.2-astra` in that thread to keep it.
 
 **Which model a container runs.** A container keeps the Codex CLI and the alias map it was spawned with until it exits, and `astra` resolves through that container's own map. A host restart adopts running containers (`adoptRunningSessions`, `src/container-runner.ts`) without changing either. So check a container's pairing, not the clock:
 
@@ -61,6 +61,8 @@ An explicit `gpt-6.3-astra` pin (chat `-m`, task, wiring or group) behaves like 
 **Rollback.** To roll back, follow Recovery after a rollback above, which starts before the revert is deployed.
 
 ## History: 2026-11-18 — GPT-6.2 Sol and Astra
+
+Kept as written at the time; some commands and orders below have changed since. For a new bump use the section at the top (Codex: the model-bump skill).
 
 This section records the previous migration.
 

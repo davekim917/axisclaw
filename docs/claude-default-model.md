@@ -1,72 +1,64 @@
 # Migration: the Claude default model
 
-## Current: Opus and Sonnet defaults move to 5.6 (2026-12-21)
+## How a family bump behaves
 
-This section is the current migration. The Opus and Sonnet family defaults and the container's pinned CLI move. Haiku, Fable and every family default effort stay where they are.
+This section holds for every Claude model bump. A bump moves the model a family word stands for (`opus`, `sonnet`, `haiku`, `fable`), and the container CLI with it when the new id needs a newer one. **[Releases](#releases)** says which ids moved; what is particular to one release (an account requirement, a setting it refuses, a price) is in its CHANGELOG entry. In the commands, `<word>` is the family word, and `<old id>` and `<new id>` come from the release's row.
 
 **What moves.**
-- `DEFAULT_OPUS_MODEL` (`src/flag-parser.ts`) is `claude-opus-5-6[1m]`, was `claude-opus-5-5[1m]`. Every unpinned Claude group runs it, and so does everything that resolves through the word `opus`: a chat `-m opus`, an `opus` wiring, group, task or `providerFallback` pin, a subagent's `model: opus`, and a subagent nothing gives a model (`CLAUDE_CODE_SUBAGENT_MODEL`).
-- `DEFAULT_SONNET_MODEL` is `claude-sonnet-5-6`, was `claude-sonnet-5-5`, for everything that resolves through the word `sonnet`.
-- A frozen id (`claude-opus-5-5[1m]`, `claude-sonnet-5-5`) or version alias (`opus55`, `sonnet55`) does **not** move. New pinned aliases: `opus56` / `opus5-6` / `opus-5-6` and `sonnet56` / `sonnet5-6` / `sonnet-5-6`.
-- Effort does not move: `defaultEffortForModel` (`container/agent-runner/src/providers/claude.ts`) gives `high` to both families wherever no layer sets one. The API's own default for both 5.6 models is `medium`, but the runner always sends an effort. A level is not the same amount of thinking on 5.6 as on 5.5.
-- The public export's AI read (`scripts/public-export/run.ts`) defaults to the word `opus` instead of a pinned id, so it follows the host CLI's Opus.
+- The family's constant in `src/flag-parser.ts` (`DEFAULT_OPUS_MODEL`, `DEFAULT_SONNET_MODEL`, `DEFAULT_HAIKU_MODEL`, `DEFAULT_FABLE_MODEL`), and everything that resolves through the word: a chat `-m <word>`, a wiring, group, task or `providerFallback` pin, a subagent's `model: <word>`, and any call the CLI makes through the word (`ANTHROPIC_DEFAULT_<FAMILY>_MODEL`, set by `claudeSpawnEnv`, `src/claude-spawn-defaults.ts`).
+- An **Opus** bump also moves every Claude group with no model set, and every subagent nothing gives a model (`CLAUDE_CODE_SUBAGENT_MODEL`). The other families move only where the word is used.
+- A full id or a version alias (`opus55`) does **not** move. It keeps its model until someone repins it.
+- A **Haiku** bump also moves the host's thread and session titles (`callHaiku`, `src/llm.ts`). They run on the host's own `claude`, so that CLI must know the id too.
+- Effort: `defaultEffortForModel` (`container/agent-runner/src/providers/claude.ts`) sets the default wherever no layer names one. A bump keeps it unless its CHANGELOG entry says otherwise, as when Haiku 5.5 became the first Haiku to take effort. An explicit effort pin always keeps its value, but a level is not the same amount of thinking on two models.
 
-Prices, the 1M context window and the 128K output limit are the same as 5.5's.
+**Live threads move too.** A session started on the old model resumes on the new one at its next spawn, with its history.
+- Its first turn there reads almost nothing from the prompt cache, which is per model, so that turn writes the whole context once.
+- The CLI keeps sending the system prompt the session started with, so the thread's Active Runtime block goes on naming the old model, while a later system message from the CLI names the new one. `turn_usage` records the model that ran.
+- Thinking does not always cross a switch. From 5.6 on, the API signs it against the system prompt; when it answers "bound to a different conversation" the CLI resends without the thinking and the turn completes. `container/agent-runner/src/providers/claude-live-path.test.ts` holds both for the 5.5 to 5.6 switch, against a local API with one CLI on both sides; add the new pair when a family moves.
 
-**Live threads move too.** A session started on 5.5 resumes on 5.6 at its next spawn, with its history. What to expect:
-- Its first 5.6 turn reads almost nothing from the prompt cache, which is per model, so that turn writes the whole context once.
-- The API signs thinking against the system prompt before it, and 5.6 returns a 400 when that changed. The CLI keeps sending the prompt the session started with, and if the API answers "bound to a different conversation" it resends without the thinking and the turn completes. `container/agent-runner/src/providers/claude-live-path.test.ts` holds both against a local API, with 2.1.354 on both sides of the switch. Sessions written by 2.1.353 on Opus 5.5 and Sonnet 5.5 were also resumed by 2.1.354 on 5.6, and then back on 5.5, against the real API: every turn completed with its history.
-- So the thread's Active Runtime block still names 5.5, while a later system message from the CLI names 5.6. This is not new: a resumed thread keeps that block after any model switch. `turn_usage` records the model that ran.
-- Moving a thread back to 5.5 keeps its messages, but 5.5 cannot read 5.6's thinking, so it answers without it. By Anthropic's documentation 5.6 thinking is also tied to the account that produced it, so after a credential rotation to another account the API drops it, without an error; no test here rotates accounts.
-
-**Account requirements.** Opus 5.6 needs 30-day data retention: an organization on zero data retention that is not eligible gets a 400. On an Enterprise plan both 5.6 models are off until an admin turns them on. Keep such an install on the 5.5 ids.
-
-**Detect.** A path moves when its chain ends at the word `opus` or `sonnet`, or names no model. A path that names a full id or version alias stays; to make it follow this and every later bump, repin it to the family word. List both kinds:
+**Detect.** List everything that can name a model, then apply one rule: a path moves when the first Claude model named in its chain is the family word, or, for Opus, when nothing names one.
 
 ```bash
-# 1. Every group, with each field that can name a model. An empty or missing provider means Claude.
-#    Codex, agy and OpenCode groups without a Claude fallback don't move.
+# 1. Every group. An empty or missing provider means Claude; Codex, agy and OpenCode groups without a Claude fallback don't move.
 jq -r '[input_filename, "provider=\(.provider // "-")", "providerConfig.model=\(.providerConfig.model // "-")", "model=\(.model // "-")", "defaultModel=\(.defaultModel // "-")", "fallback=\(.providerFallback // "-")"] | @tsv' groups/*/container.json
-#    A path moves unless the FIRST field that names a Claude model, in the order providerConfig.model, wiring (2), model, defaultModel, is a frozen id or
-#    version alias. A non-Claude value in the last three is skipped (resolveClaudeSpawnDefaults, src/claude-spawn-defaults.ts): a Codex `model` with
-#    `defaultModel` sonnet55 stays on 5.5. The same rule covers a Claude fallback, with its own `model` field only.
+#    Order: providerConfig.model, wiring (2), model, defaultModel. A non-Claude value in the last three is skipped (resolveClaudeSpawnDefaults,
+#    src/claude-spawn-defaults.ts): a Codex `model` with `defaultModel` sonnet55 stays on Sonnet 5.5. A Claude fallback follows the same rule
+#    with its own `model` field only.
 # 2. Channel wirings
-pnpm exec tsx scripts/q.ts data/v2.db "select mga.id, mg.name, mga.agent_group_id, mga.default_model, mga.default_effort from messaging_group_agents mga join messaging_groups mg on mg.id = mga.messaging_group_id where lower(coalesce(mga.default_model,'')) like '%opus%' or lower(coalesce(mga.default_model,'')) like '%sonnet%'"
+pnpm exec tsx scripts/q.ts data/v2.db "select mga.id, mg.name, mga.agent_group_id, mga.default_model, mga.default_effort from messaging_group_agents mga join messaging_groups mg on mg.id = mga.messaging_group_id where coalesce(mga.default_model,'') <> ''"
 # 3. Task series (pending and paused; repeat after in-flight fires finish)
-ncl tasks list --json | jq -r '.data[] | select((.model_pin // "") | test("opus|sonnet"; "i")) | [.agent_group_id, .series_id, .model_pin, .effort_pin] | @tsv'
+ncl tasks list --json | jq -r '.data[] | select((.model_pin // "") != "") | [.agent_group_id, .series_id, .model_pin, .effort_pin] | @tsv'
 # 4. Subagent frontmatter (group-local, then plugin agents)
-grep -rHiE '^model: *[^ ]*(opus|sonnet)' groups/*/.claude/agents; find ~/plugins -type d -name agents -not -path '*/node_modules/*' -exec grep -rHiE '^model: *[^ ]*(opus|sonnet)' {} +
-# 5. Session stickies: run the sticky sweep in History: 2026-09-22 (Detect §4) and look for `opus` and `sonnet`.
-# 6. A setting that turns thinking off. 5.6 refuses `disabled` and `between_tools` with a 400:
-grep -lE 'CLAUDE_CODE_EXTRA_BODY|between_tools' groups/*/container.json groups/*/.claude/settings*.json data/v2-sessions/*/.claude-shared/settings.json .env
-#    A repository an agent works in can carry its own .claude/settings*.json; check those too.
+grep -rHE '^model:' groups/*/.claude/agents; find ~/plugins -type d -name agents -not -path '*/node_modules/*' -exec grep -rHE '^model:' {} +
+# 5. Session stickies (every session's outbound.db; unreadable DBs are reported)
+pnpm exec tsx -e "import Database from 'better-sqlite3'; import fs from 'fs'; for (const g of fs.readdirSync('data/v2-sessions')) { let ss = []; try { ss = fs.readdirSync('data/v2-sessions/' + g) } catch { continue } for (const s of ss) { const p = 'data/v2-sessions/' + g + '/' + s + '/outbound.db'; if (!fs.existsSync(p)) continue; try { const d = new Database(p, { readonly: true }); for (const r of d.prepare(\"select key, value from session_state where key in ('sticky_model','sticky_effort')\").all()) console.log(g, s, r.key, r.value); d.close() } catch (e) { if (!/no such table/.test(e.message)) console.error('UNREADABLE', p, e.message) } } }"
 ```
 
-Which layer wins: a query opened by scheduled fires alone ignores session stickies, while a fire batched with a chat message, or joining a running query, runs on the session's settings unless every triggering row carries the pin; a group's `providerConfig.model` outranks the channel wiring.
+Which layer wins: a query opened by scheduled fires alone ignores session stickies, while a fire batched with a chat message, or joining a running query, runs on the session's settings unless every triggering row carries the pin. A group's `providerConfig.model` outranks the channel wiring, so a wiring change does nothing for a group that sets it.
 
-**Why.** Opus 5.6 and Sonnet 5.6 replace the 5.5 models as Anthropic's current ones at the same price. The container CLI must know an id: one the binary does not contain silently loses its family behaviour (1M window, effort ladder). 2.1.353 has neither id; 2.1.354 adds both. This change pins exactly claude-code 2.1.354, with agent SDK 0.3.354 in the same patch (`setup/lib/image-version-pins.test.ts` enforces the pair and `versions.json`). Behaviour changes: [docs/dependency-changes/2026-12-21-claude-code-2.1.354.md](dependency-changes/2026-12-21-claude-code-2.1.354.md).
-
-**Fix: keep 5.5 on a path, before deploying.** Pins are data and take effect without a deploy:
+**Keep the old model on a path, before deploying.** Pins are data and take effect without a deploy:
 
 ```bash
-ncl groups config update --id <group-id> --model claude-opus-5-5[1m]            # or claude-sonnet-5-5
-ncl wirings update <wiring-id> --default-model claude-opus-5-5[1m]
-ncl tasks repin --all --from-model opus --to-model claude-opus-5-5[1m] --dry-run     # literal match; apply without --dry-run
-ncl tasks repin --all --from-model sonnet --to-model claude-sonnet-5-5 --dry-run
+ncl groups config update --id <group-id> --model <old id>
+ncl wirings update <wiring-id> --default-model <old id>
+ncl tasks repin --all --from-model <word> --to-model <old id> --dry-run     # literal match; apply without --dry-run
 ```
 
-A group pin does not cover subagents: they follow `DEFAULT_OPUS_MODEL` unless their definition or the Agent call names a model. `ncl groups config update --model` also removes a `providerConfig.model` and outranks a legacy `defaultModel`; `providerFallback.model` has no `ncl` verb, so edit it in `groups/<g>/container.json`. To keep the public export on 5.5, set `PUBLIC_EXPORT_AI_MODEL=claude-opus-5-5`.
+- A thread pinned with `-m <word>` (Detect 5) outranks its group and wiring, so it still moves: send `-m <old id>` in that thread to keep it.
+- A group pin does not cover subagents: they follow `DEFAULT_OPUS_MODEL` unless their definition or the Agent call names a model.
+- `ncl groups config update --model` also removes a `providerConfig.model` and outranks a legacy `defaultModel`. Removing it uncovers any channel wiring it was hiding, which then wins over the new pin: check the wirings (Detect 2) and pin those too. `providerFallback.model` has no `ncl` verb: edit it in `groups/<g>/container.json`.
+- The public export's AI read (`scripts/public-export/run.ts`) sends the word `opus` to the host's CLI, so it follows that CLI and not the constant. To hold it, set `PUBLIC_EXPORT_AI_MODEL` to the old id without `[1m]`.
 
-The reverse, after deploy: `--model opus` / `--default-model opus` / `ncl tasks repin --all --from-model claude-opus-5-5[1m] --to-model opus`, and the same with `sonnet`. Never pin a live task or wiring to a 5.6 id while its container still runs the old CLI (see Deploy).
+To make a frozen path follow the family, after the deploy: `--model <word>`, `--default-model <word>`, or `ncl tasks repin --all --from-model <old id> --to-model <word>`. Never pin a live task or wiring to the new id while its container still runs the old CLI.
 
-**Deploy.** In this order:
+**Deploy.** The container CLI must know an id: one the binary does not contain silently loses its family behaviour (1M window, effort ladder). So a bump usually moves claude-code and the agent SDK together, on one patch number (`setup/lib/image-version-pins.test.ts`). If the pinned CLI already knows the id and no dependency moves, the deps hash stays the same: step 2 is the whole deploy. Otherwise, in this order:
 1. Prepare any operator image first: an `imageTag` in `groups/*/container.json` that is neither the base image nor `<image base>:<group-id>`. Nothing rebuilds it for you, and an old one with no deps label passes the spawn check with nothing logged, so it would run its old CLI with the new defaults.
-   - Build it with its own process on a base built from this commit (`./container/build.sh <candidate tag>`), under a **new** tag.
+   - Build it with its own process on a base built from the bump's commit (`./container/build.sh <candidate tag>`), under a **new** tag.
    - Just **before** step 2, point the group at it: `ncl groups config update --id <group-id> --image-tag <new tag>`. Switched after the restart, a message waiting at boot could still start the old image. Switched before, the running host refuses the group's new spawns, because the image carries the new deps hash.
    - The cost is a pause for that group's new containers, from the switch until the restarted host is up, so for the whole `deploy.sh` run, image build included. Containers already running carry on. A refused message stays due and the host sweep retries it every 60 seconds (`src/host-sweep.ts`); it expires only after `PENDING_MESSAGE_MAX_AGE_HOURS` (default 24).
    - If the deploy rolls back, set the old tag again. The rollback restores the base image, not a group's tag, and the restored host keeps refusing the new image.
-   - Pinning the group to 5.5 is no substitute: an old image with a deps label is still refused, and its subagents still get the 5.6 default.
-2. `scripts/deploy.sh`. It rebuilds the base agent image because `container/` changed, then restarts the host in the same run. The rebuild is required: the SDK bump changes the runner's deps hash, and `src/agent-runner-image-check.ts` refuses a spawn from an image whose hash does not match.
+   - Pinning the group to the old model is no substitute: an old image with a deps label is still refused, and on an Opus bump its subagents still get the new default.
+2. `scripts/deploy.sh`. It rebuilds the base agent image when `container/` changed, then restarts the host in the same run. An SDK bump requires that rebuild: it changes the runner's deps hash, and `src/agent-runner-image-check.ts` refuses a spawn from an image whose hash does not match.
 3. Nothing for package images (`<image base>:<group-id>`, built by `install_packages`): the host rebuilds them on the new base at boot (`prewarmAgentGroupImages`, `src/container-runner.ts`). Until its rebuild ends, such a group's new spawns are refused and retried.
 
 A host restart **adopts** running containers, which keep their spawn-time runner, CLI and model until they exit. Recycle a group with `ncl groups restart --id <group-id>` at a quiet moment.
@@ -74,16 +66,51 @@ A host restart **adopts** running containers, which keep their spawn-time runner
 **Verify.**
 
 ```bash
-docker inspect <fresh claude container> --format '{{range .Config.Env}}{{println .}}{{end}}' | grep -E '^(NANOCLAW_CLAUDE_MODEL|CLAUDE_CODE_SUBAGENT_MODEL|ANTHROPIC_DEFAULT_(OPUS|SONNET)_MODEL)='
+docker inspect <fresh claude container> --format '{{range .Config.Env}}{{println .}}{{end}}' | grep -E '^(NANOCLAW_CLAUDE_MODEL|CLAUDE_CODE_SUBAGENT_MODEL|ANTHROPIC_DEFAULT_[A-Z]+_MODEL)='
 docker exec <fresh claude container> claude --version
-pnpm exec tsx scripts/q.ts data/v2.db "select model, effort, count(*) from turn_usage where ts > '<deploy time>' and (model like '%opus%' or model like '%sonnet%') group by 1,2"
+pnpm exec tsx scripts/q.ts data/v2.db "select model, effort, count(*) from turn_usage where ts > '<deploy time>' group by 1,2"
 ```
 
-Expect `claude-opus-5-6[1m]` and `claude-sonnet-5-6` in the env, CLI 2.1.354, and new rows on the 5.6 ids at `high` where nothing set an effort. Then send a message in a thread that last ran on 5.5 and check that it answers from its history. A container that still reads 5.5 was spawned before the deploy or is pinned.
+Expect the new id in the family's variable, the row's CLI version, and new `turn_usage` rows on the new id at the family's default effort where nothing set one. A row can be a subagent's, so check the group you expect to have moved. Unpinned groups run Opus, so a bump of another family shows there only on a turn that uses its word. The variables come from the host and prove its build, not a group's image: `claude --version` proves that. Then send a message in a thread that last ran on the old model and check that it answers from its history. A container that still reads the old id was spawned before the deploy or is pinned.
 
-**Rollback.**
-- **One path:** apply the Fix commands above, then `ncl groups restart --id <group-id>`.
-- **The fleet default:** set `DEFAULT_OPUS_MODEL` / `DEFAULT_SONNET_MODEL` back to the 5.5 ids and redeploy. The CLI/SDK pins can stay: 2.1.354 still carries both 5.5 ids. Threads that ran on 5.6 resume on 5.5 without 5.6's thinking.
+**Roll back.**
+- **One path:** pin the old id as above, then `ncl groups restart --id <group-id>`.
+- **The fleet default:** set the constant back to the old id and redeploy. The CLI and SDK pins can stay while that CLI still carries the old id. Threads that ran on the new model resume on the old one with their messages, but not necessarily their thinking.
+
+### Releases
+
+One row per moved default, newest first. A bump adds its rows here and rewrites nothing above.
+
+| Date | Old id | New id | CLI |
+|---|---|---|---|
+| 2026-12-21 | `claude-opus-5-5[1m]` | `claude-opus-5-6[1m]` | 2.1.354 |
+| 2026-12-21 | `claude-sonnet-5-5` | `claude-sonnet-5-6` | 2.1.354 |
+| 2026-11-10 | `claude-fable-5-1[1m]` | `claude-fable-5-2[1m]` | 2.1.322 |
+| 2026-10-18 | `claude-haiku-4-5-20251001` | `claude-haiku-5-5` | 2.1.302 |
+| 2026-09-29 | `claude-sonnet-5` | `claude-sonnet-5-5` | 2.1.284 |
+| 2026-09-22 | `claude-opus-5[1m]` | `claude-opus-5-5[1m]` | 2.1.280 |
+
+---
+
+## History: 2026-12-21 — Opus and Sonnet defaults move to 5.6
+
+Kept as written at the time; some commands and orders below have changed since. For a new bump use the section at the top (Codex: the model-bump skill).
+
+What is particular to this release; the rest is in **How a family bump behaves**.
+
+- **Aliases.** New pinned aliases: `opus56` / `opus5-6` / `opus-5-6` and `sonnet56` / `sonnet5-6` / `sonnet-5-6`. Haiku, Fable and every family default effort stayed where they were.
+- **Effort.** Both families default to `high`. The API's own default for both 5.6 models is `medium`, but the runner always sends an effort.
+- **Price and limits.** Prices, the 1M context window and the 128K output limit are the same as 5.5's.
+- **Account requirements.** Opus 5.6 needs 30-day data retention: an organization on zero data retention that is not eligible gets a 400. On an Enterprise plan both 5.6 models are off until an admin turns them on. Keep such an install on the 5.5 ids.
+- **Thinking.** 5.6 returns a 400 when the system prompt before its thinking changed. 5.5 cannot read 5.6's thinking, so a thread moved back answers without it. By Anthropic's documentation 5.6 thinking is also tied to the account that produced it, so after a credential rotation to another account the API drops it, without an error; no test here rotates accounts.
+- **Refused settings.** 5.6 refuses `disabled` and `between_tools` thinking with a 400. Find a setting that asks for either; a repository an agent works in can carry its own `.claude/settings*.json`, so check those too:
+
+  ```bash
+  grep -lE 'CLAUDE_CODE_EXTRA_BODY|between_tools' groups/*/container.json groups/*/.claude/settings*.json data/v2-sessions/*/.claude-shared/settings.json .env
+  ```
+- **CLI.** 2.1.353 has neither id; 2.1.354 adds both and still carries the 5.5 ids. Agent SDK 0.3.354. Behaviour changes: [docs/dependency-changes/2026-12-21-claude-code-2.1.354.md](dependency-changes/2026-12-21-claude-code-2.1.354.md).
+- **Resume evidence.** The local-API test runs 2.1.354 on both sides of the switch. Sessions written by 2.1.353 on Opus 5.5 and Sonnet 5.5 were resumed by 2.1.354 on 5.6, and then back on 5.5, against the real API: every turn completed with its history.
+- **Public export.** Its AI read (`scripts/public-export/run.ts`) defaults to the word `opus` instead of a pinned id since this release.
 
 ---
 
