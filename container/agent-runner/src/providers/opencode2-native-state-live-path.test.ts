@@ -129,7 +129,14 @@ async function catalog() {
   const signal = () => AbortSignal.timeout(60000);
   const stock = (extra: NodeJS.ProcessEnv = {}) =>
     openCode2Lease(
-      { executable: layout.executable, cwd, env: { ...env, ...extra }, plugins: plugins([]), signal: signal() },
+      {
+        executable: layout.executable,
+        cwd,
+        env: { ...env, ...extra },
+        plugins: plugins([]),
+        signal: signal(),
+        startupMs: 60000,
+      },
       OpenCode.make,
     );
   const production = () => openCode2Opener()({ env, plugins: plugins([]), gatewayHosts: [] }, cwd, signal());
@@ -253,7 +260,10 @@ async function credential() {
   const launch = { env, plugins: plugins([path.join(layout.providers, layout.runner)]), gatewayHosts: [] };
   const signal = AbortSignal.timeout(150000);
   const stock = () =>
-    openCode2Lease({ executable: layout.executable, cwd, env, plugins: launch.plugins, signal }, OpenCode.make);
+    openCode2Lease(
+      { executable: layout.executable, cwd, env, plugins: launch.plugins, signal, startupMs: 60000 },
+      OpenCode.make,
+    );
   const production = () => openCode2Opener()(launch, cwd, signal);
   const turns = async (lease: Awaited<ReturnType<typeof stock>>, routes = ROUTES) => {
     const runtime = openCode2Runtime(lease);

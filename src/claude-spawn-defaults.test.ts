@@ -197,13 +197,13 @@ describe('claudeSpawnEnv', () => {
       '-e',
       `ANTHROPIC_DEFAULT_OPUS_MODEL=${DEFAULT_OPUS_MODEL}`,
       '-e',
-      'ANTHROPIC_DEFAULT_SONNET_MODEL=claude-sonnet-5-5',
+      `ANTHROPIC_DEFAULT_SONNET_MODEL=${DEFAULT_SONNET_MODEL}`,
       '-e',
       'ANTHROPIC_DEFAULT_HAIKU_MODEL=claude-haiku-5-5',
       '-e',
       `ANTHROPIC_DEFAULT_FABLE_MODEL=${DEFAULT_FABLE_MODEL}`,
       '-e',
-      'CLAUDE_CODE_SUBAGENT_MODEL=claude-opus-5-5[1m]',
+      `CLAUDE_CODE_SUBAGENT_MODEL=${DEFAULT_OPUS_MODEL}`,
       '-e',
       'NANOCLAW_EFFORT_OVERRIDE=medium',
       '-e',
@@ -253,9 +253,10 @@ describe('claudeSpawnEnv', () => {
     // container applies Opus's family default (high), which is the value no
     // host-side env could express without also pinning every other group.
     // The deliberate literals: a model bump must change them on purpose.
-    expect(pairs(claudeSpawnEnv(cfg())).NANOCLAW_CLAUDE_MODEL).toBe('claude-opus-5-5[1m]');
+    expect(pairs(claudeSpawnEnv(cfg())).NANOCLAW_CLAUDE_MODEL).toBe('claude-opus-5-6[1m]');
+    expect(pairs(claudeSpawnEnv(cfg())).ANTHROPIC_DEFAULT_SONNET_MODEL).toBe('claude-sonnet-5-6');
     expect(pairs(claudeSpawnEnv(cfg())).ANTHROPIC_DEFAULT_FABLE_MODEL).toBe('claude-fable-5-2[1m]');
-    expect(pairs(claudeSpawnEnv(cfg())).CLAUDE_CODE_SUBAGENT_MODEL).toBe('claude-opus-5-5[1m]');
+    expect(pairs(claudeSpawnEnv(cfg())).CLAUDE_CODE_SUBAGENT_MODEL).toBe('claude-opus-5-6[1m]');
     expect(claudeSpawnEnv(cfg()).includes('NANOCLAW_EFFORT_OVERRIDE=')).toBe(false);
   });
 

@@ -52,7 +52,7 @@
       "opus47": "claude-opus-4-7",
       "opus4-7": "claude-opus-4-7",
       "opus46": "claude-opus-4-6",
-      "opus": "claude-opus-5-5"
+      "opus": "claude-opus-5-6"
     },
     "codex": {
       "gpt5.6-sol": "gpt-5.6-sol",
@@ -109,13 +109,13 @@
     {
       "provider": "claude",
       "input": "opus",
-      "canonical": "claude-opus-5-5",
+      "canonical": "claude-opus-5-6",
       "denied": false
     },
     {
       "provider": "claude",
       "input": "Opus[1m]",
-      "canonical": "claude-opus-5-5",
+      "canonical": "claude-opus-5-6",
       "denied": false
     },
     {

@@ -18,6 +18,7 @@ import { messagesSideReply, messagesStreamBody, type StubReply } from './message
 import { claudeCyclePlan } from '../cli/claude-cycle.js';
 import { getCredentialRefusals } from '../modules/mailbox/session-state.js';
 import type { ProviderEvent } from './types.js';
+import { DEFAULT_OPUS_MODEL, DEFAULT_SONNET_MODEL } from '../../../../src/flag-parser.ts';
 
 const SDK = '@anthropic-ai/claude-agent-sdk';
 // bun's mock.module lasts for the rest of the process, so in a run that also loads a test mocking the SDK
@@ -46,6 +47,8 @@ type MessagesRequest = {
 const turns: MessagesRequest[] = [];
 const REVOKED_TOKEN = 'revoked-live-path-token';
 let script: StubReply[] = [];
+/** Answer a request that sends thinking back as the API does when the block's prefix changed. */
+let rejectThinking = false;
 let server: ReturnType<typeof Bun.serve>;
 let home = '';
 
@@ -75,6 +78,19 @@ beforeAll(() => {
         return Response.json(messagesSideReply(model));
       }
       turns.push(body);
+      if (rejectThinking && thinkingBlocks(body) > 0) {
+        return Response.json(
+          {
+            type: 'error',
+            error: {
+              type: 'invalid_request_error',
+              message: 'messages.1.content.0: The block is bound to a different conversation.',
+            },
+            request_id: 'req_live_path',
+          },
+          { status: 400 },
+        );
+      }
       const reply = script.shift() ?? { text: 'unscripted' };
       return new Response(messagesStreamBody(model, reply), { headers: { 'content-type': 'text/event-stream' } });
     },
@@ -91,6 +107,7 @@ afterAll(() => {
 afterEach(() => {
   turns.length = 0;
   script = [];
+  rejectThinking = false;
   if (home) fs.rmSync(home, { recursive: true, force: true });
   home = '';
 });
@@ -129,6 +146,12 @@ async function runTurn(
   }
 }
 
+function thinkingBlocks(req: MessagesRequest): number {
+  return (req.messages ?? [])
+    .flatMap((m) => (Array.isArray(m.content) ? (m.content as Array<{ type?: string }>) : []))
+    .filter((b) => b.type === 'thinking').length;
+}
+
 function systemText(req: MessagesRequest): string {
   return typeof req.system === 'string' ? req.system : (req.system ?? []).map((b) => b.text).join('\n');
 }
@@ -162,7 +185,7 @@ describe.skipIf(sdkMocked)('provider-claude live path', () => {
       const saved = { CLAUDE_CODE_PROMPT_CACHE_TTL: pin, CLAUDE_CODE_SUBAGENT_PROMPT_CACHE_TTL: '1h' };
       fs.writeFileSync(settings, JSON.stringify({ env: saved }));
       script = [{ text: 'ok' }];
-      await runTurn({ prompt: 'ping', model: 'claude-sonnet-5-5' }, provider);
+      await runTurn({ prompt: 'ping', model: DEFAULT_SONNET_MODEL }, provider);
       expect(turns).toHaveLength(1);
       function expectTtl(request: MessagesRequest, expected: string) {
         const controls: Array<{ ttl?: string }> = [];
@@ -175,7 +198,7 @@ describe.skipIf(sdkMocked)('provider-claude live path', () => {
       }
       expectTtl(turns[0], ttl);
       script = [{ text: 'ok' }];
-      await runTurn({ prompt: 'ping again', model: 'claude-sonnet-5-5' });
+      await runTurn({ prompt: 'ping again', model: DEFAULT_SONNET_MODEL });
       expectTtl(turns[1], pin);
       expect(JSON.parse(fs.readFileSync(settings, 'utf8')).env).toEqual(saved);
     },
@@ -186,7 +209,7 @@ describe.skipIf(sdkMocked)('provider-claude live path', () => {
     script = [{ text: 'pong from the fake' }];
     const result = await runTurn({
       prompt: 'ping',
-      model: 'claude-sonnet-5-5',
+      model: DEFAULT_SONNET_MODEL,
       effort: 'low',
       systemContext: { instructions: 'LIVE-PATH-INSTRUCTIONS-MARKER' },
     });
@@ -194,7 +217,7 @@ describe.skipIf(sdkMocked)('provider-claude live path', () => {
     expect(result.isError ?? false).toBe(false);
     expect(result.text).toContain('pong from the fake');
     expect(turns).toHaveLength(1);
-    expect(turns[0].model).toBe('claude-sonnet-5-5');
+    expect(turns[0].model).toBe(DEFAULT_SONNET_MODEL);
     expect(turns[0].output_config?.effort).toBe('low');
     expect(turns[0].thinking?.type).toBe('adaptive');
     expect(systemText(turns[0])).toContain('LIVE-PATH-INSTRUCTIONS-MARKER');
@@ -212,7 +235,7 @@ describe.skipIf(sdkMocked)('provider-claude live path', () => {
       },
       { text: 'tool done' },
     ];
-    const result = await runTurn({ prompt: 'run the echo', model: 'claude-sonnet-5-5' });
+    const result = await runTurn({ prompt: 'run the echo', model: DEFAULT_SONNET_MODEL });
 
     expect(result.text).toContain('tool done');
     expect(turns).toHaveLength(2);
@@ -222,6 +245,58 @@ describe.skipIf(sdkMocked)('provider-claude live path', () => {
     expect(followUp).toContain('live-path-tool-output');
   }, 60_000);
 
+  it.each([
+    ['claude-opus-5-5[1m]', DEFAULT_OPUS_MODEL],
+    ['claude-sonnet-5-5', DEFAULT_SONNET_MODEL],
+  ])(
+    'resumes a session started on %s on %s, and recovers when the API refuses its thinking',
+    async (from, to) => {
+      const sessions: string[] = [];
+      async function resumable(prompt: string, model: string) {
+        const q = liveProvider({ ANTHROPIC_API_KEY: 'sk-ant-live-path-fake' }).query({
+          prompt,
+          model,
+          cwd: path.join(home, 'work'),
+          continuation: sessions[0],
+          systemContext: { instructions: 'RESUME-INSTRUCTIONS-MARKER' },
+        });
+        try {
+          for await (const event of q.events) {
+            if (event.type === 'init') sessions.push(event.continuation);
+            if (event.type === 'result') return event;
+          }
+          throw new Error('the query ended without a result');
+        } finally {
+          q.end();
+          q.abort();
+        }
+      }
+      script = [
+        { text: 'OLD-MODEL-REPLY', thinking: 'old thought' },
+        { text: 'NEW-MODEL-REPLY', thinking: 'new thought' },
+      ];
+      await resumable('first question', from);
+      const switched = await resumable('second question', to);
+
+      expect(switched.isError ?? false).toBe(false);
+      expect(switched.text).toContain('NEW-MODEL-REPLY');
+      expect(turns.map((t) => t.model)).toEqual([from, to].map((m) => m.replace('[1m]', '')));
+      expect(turns[1].thinking?.type).toBe('adaptive');
+      expect(JSON.stringify(turns[1].messages)).toContain('OLD-MODEL-REPLY');
+      // Thinking is signed against the system prompt before it, so a resume must send the one the session started with.
+      expect(systemText(turns[1])).toBe(systemText(turns[0]));
+
+      rejectThinking = true;
+      script = [{ text: 'RECOVERED-REPLY' }];
+      const recovered = await resumable('third question', to);
+      expect(recovered.isError ?? false).toBe(false);
+      expect(recovered.text).toContain('RECOVERED-REPLY');
+      expect(turns.slice(2).map(thinkingBlocks)).toEqual([1, 0]);
+      expect(JSON.stringify(turns[3].messages)).toContain('NEW-MODEL-REPLY');
+    },
+    90_000,
+  );
+
   it('turns the real CLI rendering of a revoked OAuth token into a rotation', async () => {
     script = [{ text: 'served by the next slot' }];
     const provider = liveProvider({
@@ -230,12 +305,12 @@ describe.skipIf(sdkMocked)('provider-claude live path', () => {
     });
     provider.resetRotationCycle();
 
-    const failure = await runTurn({ prompt: 'ping', model: 'claude-sonnet-5-5' }, provider).catch((err) => err);
+    const failure = await runTurn({ prompt: 'ping', model: DEFAULT_SONNET_MODEL }, provider).catch((err) => err);
     expect(provider.isRetryable(failure)).toBe(true);
     expect((failure as Error).message).toContain('OAuth token revoked');
 
     expect(provider.rotateApiKey(failure)).toMatchObject({ rotated: true, slot: 'CLAUDE_CODE_OAUTH_TOKEN_2' });
-    const result = await runTurn({ prompt: 'ping', model: 'claude-sonnet-5-5' }, provider);
+    const result = await runTurn({ prompt: 'ping', model: DEFAULT_SONNET_MODEL }, provider);
     expect(result.text).toContain('served by the next slot');
     expect(Object.keys(getCredentialRefusals('claude'))).toEqual([
       createHash('sha256').update(REVOKED_TOKEN).digest('hex'),
@@ -278,7 +353,7 @@ describe.skipIf(sdkMocked)('provider-claude live path', () => {
       { text: 'CHILD-REPLY-MARKER' },
       { text: 'parent done' },
     ];
-    const result = await runTurn({ prompt: 'delegate', model: 'claude-sonnet-5-5', foregroundOnly }, provider);
+    const result = await runTurn({ prompt: 'delegate', model: DEFAULT_SONNET_MODEL, foregroundOnly }, provider);
 
     const agentTool = turns[0].tools?.find((t) => t.name === 'Agent');
     expect(agentTool).toBeDefined();
@@ -298,13 +373,13 @@ describe.skipIf(sdkMocked)('provider-claude live path', () => {
   // model the Agent call names and below an agent definition's `model`, `inherit` included.
   describe('subagent model precedence', () => {
     const MAIN = 'claude-fable-5-2[1m]';
-    const SUBAGENT_DEFAULT = 'claude-opus-5-5[1m]';
+    const SUBAGENT_DEFAULT = DEFAULT_OPUS_MODEL;
     const cases: Array<{ name: string; agentInput: Record<string, unknown>; env: boolean; want: string }> = [
       {
         name: 'an unnamed model takes the env default',
         agentInput: { subagent_type: 'general-purpose' },
         env: true,
-        want: 'claude-opus-5-5',
+        want: DEFAULT_OPUS_MODEL.replace('[1m]', ''),
       },
       {
         name: 'without the env an unnamed model inherits the main model',
@@ -328,7 +403,7 @@ describe.skipIf(sdkMocked)('provider-claude live path', () => {
         name: 'a model named on the Agent call beats the env default',
         agentInput: { subagent_type: 'general-purpose', model: 'sonnet' },
         env: true,
-        want: 'claude-sonnet-5-5',
+        want: DEFAULT_SONNET_MODEL,
       },
     ];
     for (const c of cases) {
@@ -365,7 +440,7 @@ describe.skipIf(sdkMocked)('provider-claude live path', () => {
           const provider = liveProvider({
             ANTHROPIC_API_KEY: 'sk-ant-live-path-fake',
             ANTHROPIC_DEFAULT_OPUS_MODEL: SUBAGENT_DEFAULT,
-            ANTHROPIC_DEFAULT_SONNET_MODEL: 'claude-sonnet-5-5',
+            ANTHROPIC_DEFAULT_SONNET_MODEL: DEFAULT_SONNET_MODEL,
             ANTHROPIC_DEFAULT_HAIKU_MODEL: 'claude-haiku-5-5',
             ANTHROPIC_DEFAULT_FABLE_MODEL: MAIN,
             CLAUDE_CODE_FORK_SUBAGENT: '0',

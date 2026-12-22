@@ -34,7 +34,7 @@ ARG INSTALL_CJK_FONTS=false
 # Pin CLI versions for reproducibility. Bump deliberately — unpinned installs
 # mean every rebuild silently picks up the latest and can break in lockstep
 # across all users.
-ARG CLAUDE_CODE_VERSION=2.1.353
+ARG CLAUDE_CODE_VERSION=2.1.354
 # agent-browser stays below latest: from 0.42.0 through 0.45.0, a fresh launch
 # behind a credentialed proxy (the OneCLI gateway) sometimes leaves a second
 # blank tab active after a successful open, so the agent reads

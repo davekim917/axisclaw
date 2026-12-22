@@ -1,8 +1,8 @@
 {
   "onecli-gateway": "1.36.0",
   "onecli-cli": "2.2.5",
-  "claude-code": "2.1.353",
-  "claude-agent-sdk": "0.3.353",
+  "claude-code": "2.1.354",
+  "claude-agent-sdk": "0.3.354",
   "codex-cli": "0.177.4",
   "opencode2-cli": "2.5.1"
 }

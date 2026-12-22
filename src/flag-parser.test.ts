@@ -55,6 +55,9 @@ describe('resolveModelAlias', () => {
     expect(resolveModelAlias('sonnet55')).toBe('claude-sonnet-5-5');
     expect(resolveModelAlias('sonnet5-5')).toBe('claude-sonnet-5-5');
     expect(resolveModelAlias('sonnet-5-5')).toBe('claude-sonnet-5-5');
+    expect(resolveModelAlias('sonnet56')).toBe('claude-sonnet-5-6');
+    expect(resolveModelAlias('sonnet5-6')).toBe('claude-sonnet-5-6');
+    expect(resolveModelAlias('sonnet-5-6')).toBe('claude-sonnet-5-6');
     expect(resolveModelAlias('haiku55')).toBe('claude-haiku-5-5');
     expect(resolveModelAlias('haiku5-5')).toBe('claude-haiku-5-5');
     expect(resolveModelAlias('haiku-5-5')).toBe('claude-haiku-5-5');
@@ -164,6 +167,13 @@ describe('parseMessageFlags', () => {
         expect(parseMessageFlags(`-m ${a} hi`).intent).toEqual({ stickyModel: 'claude-opus-5-5[1m]' });
       }
       expect(ensureOpus1mSuffix('claude-opus-5-5')).toBe('claude-opus-5-5[1m]');
+    });
+
+    it('resolves opus56 / opus5-6 / opus-5-6 aliases to claude-opus-5-6[1m]', () => {
+      for (const a of ['opus56', 'opus5-6', 'opus-5-6']) {
+        expect(parseMessageFlags(`-m ${a} hi`).intent).toEqual({ stickyModel: 'claude-opus-5-6[1m]' });
+      }
+      expect(ensureOpus1mSuffix('claude-opus-5-6')).toBe('claude-opus-5-6[1m]');
     });
 
     it('resolves opus5 / opus-5 aliases to claude-opus-5[1m]', () => {
@@ -349,6 +359,19 @@ describe('parseMessageFlags', () => {
           expect(r.intent).toEqual({ stickyModel: 'claude-sonnet-5-5', stickyEffort: effort });
         }
       }
+    });
+
+    it.each([
+      ['opus56', 'claude-opus-5-6[1m]'],
+      ['sonnet56', 'claude-sonnet-5-6'],
+    ])('accepts every effort level through max on %s', (alias, model) => {
+      for (const effort of ['low', 'medium', 'high', 'xhigh', 'max']) {
+        const r = parseMessageFlags(`-m ${alias} -e ${effort} explain`);
+        expect(r.errors).toEqual([]);
+        expect(r.warnings).toEqual([]);
+        expect(r.intent).toEqual({ stickyModel: model, stickyEffort: effort });
+      }
+      expect(vocabFor('claude').effortSupportFor(model)).toEqual(new Set(['low', 'medium', 'high', 'xhigh', 'max']));
     });
 
     it('resolves the bare sonnet family word to the install Sonnet default', () => {
@@ -767,6 +790,8 @@ describe('runner effort-vocabulary parity with host flag-parser', () => {
       'claude-haiku-4-5-20251001',
       'claude-opus-5-5[1m]',
       'claude-sonnet-5-5',
+      DEFAULT_OPUS_MODEL,
+      DEFAULT_SONNET_MODEL,
       'opus',
     ]) {
       expect(new Set(supportedEffortsForModel('claude', model))).toEqual(claudeVocab.effortSupportFor(model));

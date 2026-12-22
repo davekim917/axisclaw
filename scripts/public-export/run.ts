@@ -38,7 +38,7 @@ import {
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const DEFAULT_AI_MAX_CHARS = 400_000;
-const DEFAULT_AI_MODEL = 'claude-opus-5-5';
+const DEFAULT_AI_MODEL = 'opus';
 const DEFAULT_AI_TIMEOUT_MS = 10 * 60_000;
 const DEFAULT_AI_MAX_CALLS = 15;
 

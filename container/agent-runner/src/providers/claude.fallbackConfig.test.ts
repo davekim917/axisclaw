@@ -36,6 +36,7 @@ mock.module('../worktree-autosave.js', () => ({
 }));
 
 const { claudeSpawnEnv } = await import('../../../../src/claude-spawn-defaults.ts');
+const { DEFAULT_OPUS_MODEL } = await import('../../../../src/flag-parser.ts');
 const { ClaudeProvider } = await import('./claude.js');
 const { parseRawConfig } = await import('../config.js');
 const { MEMORY_SESSION_HOOK } = await import('../memory/session-hook.js');
@@ -129,13 +130,13 @@ describe('a claude provider fallback reaches the provider without a container-si
     // own vocabulary refuses both, so the container never sees them — and a
     // boot-time crash loop is impossible because nothing is parsed there.
     const r = fallbackSpawn({ model: 'gpt-5.6-sol', effort: 'ultra' });
-    expect(r.model).toBe('claude-opus-5-5[1m]');
+    expect(r.model).toBe(DEFAULT_OPUS_MODEL);
     expect(r.effort).toBe('high');
   });
 
   it('test_a_fallback_with_no_declaration_runs_the_install_default', () => {
     const r = fallbackSpawn({});
-    expect(r.model).toBe('claude-opus-5-5[1m]');
+    expect(r.model).toBe(DEFAULT_OPUS_MODEL);
     expect(r.effort).toBe('high');
   });
 });

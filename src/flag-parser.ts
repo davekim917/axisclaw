@@ -44,6 +44,10 @@ const MODEL_ALIAS_MAP: Record<string, string> = {
   opus55: 'claude-opus-5-5[1m]',
   'opus5-5': 'claude-opus-5-5[1m]',
   'opus-5-5': 'claude-opus-5-5[1m]',
+  // Needs claude-code >= 2.1.354.
+  opus56: 'claude-opus-5-6[1m]',
+  'opus5-6': 'claude-opus-5-6[1m]',
+  'opus-5-6': 'claude-opus-5-6[1m]',
   // $10/$50 per MTok: opt-in via flag, never a default.
   fable52: 'claude-fable-5-2[1m]',
   'fable5-2': 'claude-fable-5-2[1m]',
@@ -59,6 +63,9 @@ const MODEL_ALIAS_MAP: Record<string, string> = {
   sonnet55: 'claude-sonnet-5-5',
   'sonnet5-5': 'claude-sonnet-5-5',
   'sonnet-5-5': 'claude-sonnet-5-5',
+  sonnet56: 'claude-sonnet-5-6',
+  'sonnet5-6': 'claude-sonnet-5-6',
+  'sonnet-5-6': 'claude-sonnet-5-6',
   haiku55: 'claude-haiku-5-5',
   'haiku5-5': 'claude-haiku-5-5',
   'haiku-5-5': 'claude-haiku-5-5',
@@ -68,8 +75,8 @@ const MODEL_ALIAS_MAP: Record<string, string> = {
 
 // Single source of truth for what `opus`/`sonnet`/`haiku` mean: the spawn env (ANTHROPIC_DEFAULT_*_MODEL) and the
 // chat ack both read these. Per-channel, per-group and per-session layers override on top.
-export const DEFAULT_OPUS_MODEL = 'claude-opus-5-5[1m]';
-export const DEFAULT_SONNET_MODEL = 'claude-sonnet-5-5';
+export const DEFAULT_OPUS_MODEL = 'claude-opus-5-6[1m]';
+export const DEFAULT_SONNET_MODEL = 'claude-sonnet-5-6';
 export const DEFAULT_HAIKU_MODEL = 'claude-haiku-5-5';
 export const DEFAULT_FABLE_MODEL = 'claude-fable-5-2[1m]';
 
@@ -133,12 +140,14 @@ const MODEL_EFFORT_SUPPORT: Record<string, ReadonlySet<EffortLevel>> = {
   sonnet: new Set(['low', 'medium', 'high', 'xhigh', 'max']),
   'claude-sonnet-5': new Set(['low', 'medium', 'high', 'xhigh', 'max']),
   'claude-sonnet-5-5': new Set(['low', 'medium', 'high', 'xhigh', 'max']),
+  'claude-sonnet-5-6': new Set(['low', 'medium', 'high', 'xhigh', 'max']),
   'claude-opus-4-6[1m]': new Set(['low', 'medium', 'high', 'max']),
   opus: new Set(['low', 'medium', 'high', 'xhigh', 'max']),
   'claude-opus-4-7[1m]': new Set(['low', 'medium', 'high', 'xhigh', 'max']),
   'claude-opus-4-8[1m]': new Set(['low', 'medium', 'high', 'xhigh', 'max']),
   'claude-opus-5[1m]': new Set(['low', 'medium', 'high', 'xhigh', 'max']),
   'claude-opus-5-5[1m]': new Set(['low', 'medium', 'high', 'xhigh', 'max']),
+  'claude-opus-5-6[1m]': new Set(['low', 'medium', 'high', 'xhigh', 'max']),
   fable: new Set(['low', 'medium', 'high', 'xhigh', 'max']),
   // Fable: adaptive thinking is always on (`disabled` is rejected), so effort is the only depth control.
   'claude-fable-5[1m]': new Set(['low', 'medium', 'high', 'xhigh', 'max']),
