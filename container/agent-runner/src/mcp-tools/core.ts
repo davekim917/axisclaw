@@ -8,7 +8,12 @@
  */
 import crypto from 'crypto';
 import { outcomeReportingEnabled } from '../outcome-reporting.js';
-import { OUTCOME_PURPOSES, renderWorkOutcome, type TrustedRequestIdentity } from '../outcome-reporting-schema.js';
+import {
+  OUTCOME_LIMITS,
+  OUTCOME_PURPOSES,
+  renderWorkOutcome,
+  type TrustedRequestIdentity,
+} from '../outcome-reporting-schema.js';
 import fs from 'fs';
 import path from 'path';
 
@@ -273,7 +278,7 @@ export const sendMessage: McpToolDefinition = {
         },
         text: {
           type: 'string',
-          description: 'Message content; for outcome, the short product result and why it matters.',
+          description: `Message content. For purpose="outcome": one line, at most ${OUTCOME_LIMITS.summary} characters, giving the product result and why it matters. A longer or multi-line outcome is refused.`,
         },
         purpose: {
           type: 'string',
@@ -283,6 +288,7 @@ export const sendMessage: McpToolDefinition = {
         },
         outcome: {
           type: 'object',
+          description: `The rest of an outcome report. With \`text\` and the labels added when it is posted, at most ${OUTCOME_LIMITS.report} characters in total.`,
           properties: {
             workItem: {
               type: 'string',
@@ -294,10 +300,26 @@ export const sendMessage: McpToolDefinition = {
               description:
                 'Harness-supplied id from the original inbound <message id="…"> or <task id="…">. Required when several requests are available.',
             },
-            verified: { type: 'string' },
-            evidence: { type: 'string', description: 'Optional accessible HTTPS evidence link.' },
-            remaining: { type: 'string' },
-            needsYou: { type: 'string' },
+            verified: {
+              type: 'string',
+              maxLength: OUTCOME_LIMITS.verified,
+              description: `One line, at most ${OUTCOME_LIMITS.verified} characters: what you checked and the result.`,
+            },
+            evidence: {
+              type: 'string',
+              maxLength: OUTCOME_LIMITS.evidence,
+              description: `Optional accessible HTTPS evidence link, at most ${OUTCOME_LIMITS.evidence} characters.`,
+            },
+            remaining: {
+              type: 'string',
+              maxLength: OUTCOME_LIMITS.remaining,
+              description: `Optional. One line, at most ${OUTCOME_LIMITS.remaining} characters: what is left and who owns it.`,
+            },
+            needsYou: {
+              type: 'string',
+              maxLength: OUTCOME_LIMITS.needsYou,
+              description: `Optional. One line, at most ${OUTCOME_LIMITS.needsYou} characters: the decision or action you need from the person.`,
+            },
           },
           required: ['verified'],
         },

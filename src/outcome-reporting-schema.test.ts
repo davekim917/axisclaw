@@ -1,5 +1,6 @@
 import fs from 'fs';
 import { describe, it, expect } from 'vitest';
+import { OUTCOME_REPORTING_INSTRUCTIONS } from './outcome-reporting-instructions.js';
 import { canonicalWorkItem, renderWorkOutcome, requestWorkItem } from './outcome-reporting-schema.js';
 
 describe('outcome wire contract', () => {
@@ -31,6 +32,14 @@ describe('outcome wire contract', () => {
     expect(
       renderWorkOutcome('Checkout works again.', { workItem: evidence.workItem, verified: 'Tests passed' }).text,
     ).not.toContain('Details:');
+  });
+  it('tells every group the exact outcome length the validator accepts', () => {
+    const outcome = { workItem: 'https://github.com/org/repo/pull/17', verified: 'Tests passed' };
+    const limit = Number(
+      /one plain-language line of at most (\d+) characters/.exec(OUTCOME_REPORTING_INSTRUCTIONS)?.[1],
+    );
+    expect(() => renderWorkOutcome('x'.repeat(limit), outcome)).not.toThrow();
+    expect(() => renderWorkOutcome('x'.repeat(limit + 1), outcome)).toThrow('must be one short line');
   });
   it('derives shared opaque keys from a trusted platform origin and session fallback otherwise', () => {
     const a = {

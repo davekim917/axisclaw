@@ -67,6 +67,19 @@ export function canonicalWorkItem(value: unknown): string {
   throw new Error('workItem must identify the original GitHub PR/issue or Slack request, not a phase or free-text key');
 }
 
+/**
+ * Characters allowed in each one-line field, and in the rendered `report` with its labels. The `send_message` schema
+ * and the group instructions state these.
+ */
+export const OUTCOME_LIMITS = {
+  summary: 320,
+  verified: 180,
+  remaining: 180,
+  needsYou: 160,
+  evidence: 500,
+  report: 1100,
+} as const;
+
 function field(value: unknown, name: string, max: number, optional = false): string {
   if (optional && value === undefined) return '';
   if (typeof value !== 'string' || !value.trim() || value.length > max || /[\r\n]/.test(value))
@@ -93,11 +106,11 @@ export function renderWorkOutcome(
       : (() => {
           throw new Error('requestId is not an admissible original request for this session');
         })();
-  const summary = field(text, 'Outcome', 320);
-  const verified = field(outcome.verified, 'Verified', 180);
-  const remaining = field(outcome.remaining, 'Remaining', 180, true);
-  const needsYou = field(outcome.needsYou, 'Needs you', 160, true);
-  const evidence = field(outcome.evidence, 'Evidence', 500, true);
+  const summary = field(text, 'Outcome', OUTCOME_LIMITS.summary);
+  const verified = field(outcome.verified, 'Verified', OUTCOME_LIMITS.verified);
+  const remaining = field(outcome.remaining, 'Remaining', OUTCOME_LIMITS.remaining, true);
+  const needsYou = field(outcome.needsYou, 'Needs you', OUTCOME_LIMITS.needsYou, true);
+  const evidence = field(outcome.evidence, 'Evidence', OUTCOME_LIMITS.evidence, true);
   if (evidence) {
     let url: URL;
     try {
@@ -117,6 +130,7 @@ export function renderWorkOutcome(
   ]
     .filter(Boolean)
     .join('\n');
-  if (body.length > 1100) throw new Error('Outcome exceeds 1100 characters; shorten it without dropping material risk');
+  if (body.length > OUTCOME_LIMITS.report)
+    throw new Error(`Outcome exceeds ${OUTCOME_LIMITS.report} characters; shorten it without dropping material risk`);
   return { key, text: body };
 }

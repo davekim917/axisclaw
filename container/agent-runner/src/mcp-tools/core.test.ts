@@ -1110,6 +1110,26 @@ describe('outcome reporting send_message contract', () => {
     }
   });
 
+  // An agent sees only the schema, so a limit it can't read there comes back as a refused report.
+  it.each(['text', 'verified', 'remaining', 'needsYou', 'evidence'])(
+    'states the exact limit it enforces on an outcome: %s',
+    async (field) => {
+      publishRequestCandidates([{ sequence: 2, messageId: 'platform-message:agent' }]);
+      const { outcome, text } = sendMessage.tool.inputSchema.properties;
+      const { description } = field === 'text' ? text : outcome.properties[field];
+      const limit = Number(/at most (\d+) characters/.exec(description)?.[1]);
+      const send = (value: string) =>
+        sendMessage.handler({
+          purpose: 'outcome',
+          text: field === 'text' ? value : 'Fixed.',
+          outcome: { verified: 'Tests passed', ...(field === 'text' ? {} : { [field]: value }) },
+        });
+      const fill = 'https://example.com/'.padEnd(limit, 'x');
+      expect((await withHostVerdict(() => send(fill), 'delivered')).result.isError).not.toBe(true);
+      expect((await send(`${fill}x`)).content[0].text).toContain('must be one short line');
+    },
+  );
+
   it('resolves the second recurring task occurrence by its displayed request id', async () => {
     const description = sendMessage.tool.inputSchema.properties.outcome.properties.requestId.description;
     expect(description).toContain('<message id="…">');
