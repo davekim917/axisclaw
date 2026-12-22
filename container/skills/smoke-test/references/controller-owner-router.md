@@ -1,8 +1,8 @@
 # PR smoke campaign: owner step router (live controller)
 
-Use this file verbatim as the prompt of the PR-gate task once it runs
-`smoke-controller-live.sh`. The script already ran one controller fire, and it
-woke you for exactly one of two reasons. **Read `scriptOutput` first.**
+`smoke-controller-live.sh` already ran one controller fire for this PR-gate
+task, and it woke you for exactly one of two reasons. **Read `scriptOutput`
+first.**
 
 **A `failure` key** means the fire could not complete. Go to "A failure wake"
 below and do only that; nothing else in this file applies.
@@ -121,7 +121,7 @@ things, and nothing else:
    If two rooms look plausible, pick the one the controller's earlier posts
    went to (`<outDir>/journal.ndjson`, `kind: "send"` records) and say in your
    reply which you chose. If no destination resolves at all, do not retry in
-   a loop: say so plainly in your reply and stop — your reply is the report of
+   a loop: say so plainly in your reply and stop. That reply is the report.
 
    This is the one send this task may make, and it is not affected by the
    mute: `enqueue-send` is its own process and writes the outbound row

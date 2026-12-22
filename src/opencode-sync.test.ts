@@ -404,6 +404,23 @@ describe('syncOpenCodeSubagents carries the delegation shims', () => {
     expect(out).not.toContain('inherit');
   });
 
+  it('gives OpenCode no agent for one that names a Claude model, and prunes one it wrote before', () => {
+    subPluginAgent('example', 'review', 'claude-reviewer', 'model: inherit\n');
+    subPluginAgent('example', 'review', 'any-model-reviewer', 'model: inherit\n');
+    subPluginAgent('example', 'review', 'folded-inherit-reviewer', 'model: >-\n  inherit\n');
+    subPluginAgent('example', 'review', 'indented-claude-reviewer', 'model:\n  opus\n');
+    syncOpenCodeSubagents();
+    expect(fs.existsSync(path.join(GLOBAL_AGENTS, 'claude-reviewer.md'))).toBe(true);
+
+    subPluginAgent('example', 'review', 'claude-reviewer', 'model: opus\n');
+    syncOpenCodeSubagents();
+
+    expect(fs.existsSync(path.join(GLOBAL_AGENTS, 'claude-reviewer.md'))).toBe(false);
+    expect(fs.existsSync(path.join(GLOBAL_AGENTS, 'any-model-reviewer.md'))).toBe(true);
+    expect(fs.existsSync(path.join(GLOBAL_AGENTS, 'folded-inherit-reviewer.md'))).toBe(true);
+    expect(fs.existsSync(path.join(GLOBAL_AGENTS, 'indented-claude-reviewer.md'))).toBe(false);
+  });
+
   it('emits no options block for an agent with no effort', () => {
     pluginAgent('shared-plugin', 'plain-agent');
     syncOpenCodeSubagents();

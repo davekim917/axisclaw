@@ -67,9 +67,8 @@ Pause before implementation when a missing field changes the contract.
    state, and any remaining risk.
 
 If a required architectural, schema, deployment, or output-contract decision
-is unresolved, call `spawn_request_steer` and stop. A low-risk presentation or
-naming preference may use `ask_question` while continuing with a reasonable
-documented default.
+is unresolved, call `spawn_request_steer` and stop. For a low-risk presentation
+or naming preference, pick a reasonable default, document it and continue.
 
 If a phase cannot proceed because of a terminal blocker, call `spawn_failed`
 with the phase, concrete evidence, and failure category, then stop.

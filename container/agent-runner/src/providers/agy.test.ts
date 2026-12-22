@@ -280,6 +280,8 @@ describe('AgyProvider.query', () => {
     expect(sent[0]).toMatch(
       /^<system>\nGroup instructions\.\nNever ask users to paste credentials\.[\s\S]*## Active Runtime[\s\S]*provider "agy", model "gemini-4-neon", and reasoning effort "high"[\s\S]*## Workgroup Memory[\s\S]*## Open Knowledge Format[\s\S]*<\/system>\n\nfirst$/,
     );
+    // agy has a built-in tool of the same name that no person sees.
+    expect(sent[0]).toContain('ServerName "nanoclaw" and ToolName "send_message"');
     expect(sent[1]).toBe('second');
   });
 

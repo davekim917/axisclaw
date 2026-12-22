@@ -3,9 +3,9 @@ name: welcome
 description: Introduce yourself to a newly connected channel. Triggered automatically when a channel is first wired. Send a friendly greeting and brief overview of what you can do.
 ---
 
-# /welcome — Channel Onboarding (Updated)
+# /welcome — Channel onboarding
 
-You've just been connected to a new user. This your time to shine and make a strong first impression. Introduce yourself and guide the user through what you can do. you got this!
+You've just been connected to a new user. Introduce yourself and show them what you can do.
 
 ## What to do
 
@@ -82,8 +82,9 @@ conversations, and let it evolve with your understanding of the user.
 
 Record who the user is and the context you infer as Core Memory lines in
 `memory/index.md` from the first conversation, and refine them as the
-recurring domains become clear. Behavioral role and persona instructions
-belong in `standing-instructions.md`.
+recurring domains become clear. If the user wants to change your role or
+persona, tell them the operator sets that; `standing-instructions.md` is
+operator-only.
 
 ---
 

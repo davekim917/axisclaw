@@ -382,9 +382,8 @@ export function buildCodexSubagentLifecycleInstructions(maxConcurrentThreadsPerS
 This session allows up to ${maxConcurrentThreadsPerSession} concurrent subagents, excluding the primary thread.
 
 - Track every subagent you spawn.
-- A completed, errored, or interrupted subagent still owns runtime resources until you call \`close_agent\`.
-- Call \`close_agent\` as soon as you no longer need follow-up from that subagent. Waiting for completion is not cleanup.
-- Before ending your turn, close every subagent you spawned, including failure and cancellation paths.`;
+- Before ending your turn, make sure none is still working: collect it with \`wait_agent\`, or stop it with \`interrupt_agent\`, on failure and cancellation paths too.
+- Codex evicts finished subagents itself. Only if you have a \`close_agent\` tool, call it on each subagent you are done with.`;
 }
 
 // Group instructions reach Codex only through the auto-loaded AGENTS.md; folding CLAUDE.md in here would duplicate
@@ -918,7 +917,6 @@ export class CodexProvider implements AgentProvider {
           cwd: input.cwd,
           sandbox: 'danger-full-access',
           approvalPolicy: 'never',
-          personality: 'friendly',
           baseInstructions: composeBaseInstructions(
             lifecycleInstructions,
             effectiveConfig.max_concurrent_threads_per_session,

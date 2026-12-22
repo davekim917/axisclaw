@@ -1,6 +1,6 @@
 /**
- * Claude-format subagent `.md` → OpenCode agent `.md` converter. Always emits `mode: subagent`; `model`, `tools`,
- * `color` and `proactive` are dropped (OpenCode inherits the parent's model when `model` is unset).
+ * Claude-format subagent `.md` → OpenCode agent `.md` converter. Always emits `mode: subagent`; `model: inherit`,
+ * `tools`, `color` and `proactive` are dropped (OpenCode inherits the parent's model when `model` is unset).
  *
  * Effort goes under `options.reasoningEffort`, not `variant:`: OpenCode resolves an agent's `variant` only when
  * the agent names its own `model:`, which these shims deliberately don't, so `variant` would be dropped silently.

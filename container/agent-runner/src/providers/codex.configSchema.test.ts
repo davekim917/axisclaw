@@ -97,14 +97,14 @@ describe('codexConfigSchema', () => {
 });
 
 describe('Codex subagent lifecycle instructions', () => {
-  it('states both the enforced worker budget and mandatory close behavior', () => {
+  it('states the enforced worker budget and treats close_agent as optional', () => {
     const maxConcurrentThreadsPerSession = codexConfigSchema.parse({}).max_concurrent_threads_per_session;
     expect(maxConcurrentThreadsPerSession).toBe(5);
     const instructions = buildCodexSubagentLifecycleInstructions(maxConcurrentThreadsPerSession);
     expect(instructions).toContain('up to 5 concurrent subagents, excluding the primary thread');
-    expect(instructions).toContain('call `close_agent`');
-    expect(instructions).toContain('Waiting for completion is not cleanup');
-    expect(instructions).toContain('including failure and cancellation paths');
+    expect(instructions).toContain('Only if you have a `close_agent` tool');
+    expect(instructions).toContain('collect it with `wait_agent`, or stop it with `interrupt_agent`');
+    expect(instructions).toContain('on failure and cancellation paths too');
   });
 });
 

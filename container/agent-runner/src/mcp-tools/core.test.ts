@@ -1116,8 +1116,10 @@ describe('outcome reporting send_message contract', () => {
     async (field) => {
       publishRequestCandidates([{ sequence: 2, messageId: 'platform-message:agent' }]);
       const { outcome, text } = sendMessage.tool.inputSchema.properties;
-      const { description } = field === 'text' ? text : outcome.properties[field];
+      const { description, maxLength } = field === 'text' ? text : outcome.properties[field];
       const limit = Number(/at most (\d+) characters/.exec(description)?.[1]);
+      // `text` carries every other purpose too, and those have no limit here.
+      expect(maxLength).toBe(field === 'text' ? undefined : limit);
       const send = (value: string) =>
         sendMessage.handler({
           purpose: 'outcome',

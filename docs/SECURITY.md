@@ -233,10 +233,10 @@ Per-group overrides are file-canonical in `groups/<folder>/container.json`:
 ```
 
 Codex groups also bound native subagent collaboration independently of the
-Docker ceiling. The default is seven concurrent threads (one coordinator plus
-six workers), and completed workers are instructed to call `close_agent` so
-their MCP process trees are released. Exceptional groups can override the
-provider cap without removing the container safety boundary:
+Docker ceiling. The default is five concurrent subagents beside the
+coordinator. Codex evicts finished subagents when it needs their slots; a
+model that still exposes `close_agent` is told to call it. Exceptional groups
+can override the provider cap without removing the container safety boundary:
 
 ```json
 {

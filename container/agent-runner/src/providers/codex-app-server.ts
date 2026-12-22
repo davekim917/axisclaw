@@ -344,7 +344,6 @@ export interface ThreadParams {
   cwd: string;
   sandbox?: string;
   approvalPolicy?: string;
-  personality?: string;
   baseInstructions?: string;
   serviceTier?: string | null;
 }

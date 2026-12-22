@@ -521,6 +521,38 @@ describe('retired worker sync', () => {
     expect(fs.readFileSync(path.join(target, 'custom.toml'), 'utf8')).toBe('name = "custom"\n');
     expect(fs.existsSync(path.join(target, 'impeccable-reviewer.toml'))).toBe(true);
   });
+
+  it('gives Codex no role for an agent that names a Claude model, and prunes one it wrote before', () => {
+    const source = path.join(tmpDir, '.claude/agents');
+    const target = path.join(tmpDir, '.codex/agents');
+    fs.mkdirSync(source, { recursive: true });
+    const agent = (name: string, model: string) =>
+      fs.writeFileSync(
+        path.join(source, `${name}.md`),
+        `---\nname: ${name}\ndescription: Reviewer. Example: review this\nmodel: ${model}\n---\nReview.\n`,
+      );
+    agent('claude-reviewer', 'inherit');
+    agent('any-model-reviewer', '"inherit" # the parent model');
+    agent('folded-inherit-reviewer', '>-\n  inherit');
+    agent('indented-claude-reviewer', '\n  opus');
+    agent('unparseable-model-reviewer', '[');
+    agent('mapping-model-reviewer', '{ toString: opus }');
+    agent('commented-claude-reviewer', '\n# the gate reviewer\n  opus');
+    fs.symlinkSync(path.join(tmpDir, 'gone.md'), path.join(source, 'unreadable-reviewer.md'));
+    syncCodexSubagents();
+    expect(fs.existsSync(path.join(target, 'claude-reviewer.toml'))).toBe(true);
+
+    agent('claude-reviewer', 'opus');
+    syncCodexSubagents();
+
+    expect(fs.existsSync(path.join(target, 'claude-reviewer.toml'))).toBe(false);
+    expect(fs.existsSync(path.join(target, 'any-model-reviewer.toml'))).toBe(true);
+    expect(fs.existsSync(path.join(target, 'folded-inherit-reviewer.toml'))).toBe(true);
+    expect(fs.existsSync(path.join(target, 'indented-claude-reviewer.toml'))).toBe(false);
+    expect(fs.existsSync(path.join(target, 'unparseable-model-reviewer.toml'))).toBe(false);
+    expect(fs.existsSync(path.join(target, 'mapping-model-reviewer.toml'))).toBe(false);
+    expect(fs.existsSync(path.join(target, 'commented-claude-reviewer.toml'))).toBe(false);
+  });
 });
 
 describe('host shutdown', () => {

@@ -2,18 +2,17 @@
 name: onecli-gateway
 description: >-
   OneCLI Gateway: transparent HTTPS proxy that injects stored credentials
-  into outbound calls. You MUST use this skill when the user asks you to
-  read emails, check calendar, access GitHub repos, create issues, check
-  Stripe payments, or interact with ANY external service or API. Do NOT
-  use browser extensions or OAuth CLI tools. Make HTTP requests directly;
-  the gateway injects credentials automatically. On a 401, 403, or gateway
-  error, the error code decides: a missing API key (credential_not_found,
-  carries a secret_url, on an endpoint that needs one) goes to an admin for
-  a path-scope check when you know a vaulted key for the host; otherwise it
-  ALWAYS goes to `ncl secrets intake`, which posts the
-  secure entry form; never show the user a secret_url or a link for a key.
-  Only an OAuth app's app_not_connected gets its connect_url, shown as a bare
-  URL on its own line so they can click to connect.
+  into outbound calls. Load before the first direct API call to an outside
+  service. Prefer a tool or CLI that covers the call (Google Workspace has
+  `gws`). Make the HTTP request directly; the gateway injects the
+  credential. On a 401, 403, or gateway error, the error code decides: a
+  missing API key (credential_not_found, carries a secret_url, on an
+  endpoint that needs one) goes to an admin for a path-scope check when
+  you know a vaulted key for the host; otherwise it ALWAYS goes to
+  `ncl secrets intake`, which posts the secure entry form;
+  never show the user a secret_url or a link for a key. Only an OAuth
+  app's app_not_connected gets its connect_url, shown as a bare URL on its
+  own line so they can click to connect.
 compatibility: Requires HTTPS_PROXY set in environment (automatic when launched via `onecli run`)
 metadata:
   author: onecli

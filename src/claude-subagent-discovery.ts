@@ -2,6 +2,7 @@ import fs from 'fs';
 import os from 'os';
 import path from 'path';
 
+import { namesClaudeModel } from './claude-agent-md.js';
 import { loadPluginScopes, scopedPluginNames } from './plugin-scopes.js';
 
 export interface DiscoveredSubagent {
@@ -14,6 +15,7 @@ export interface DiscoveredSubagent {
  * Claude-format subagent `.md` files from `~/.claude/agents/*.md` and
  * `~/plugins/<plugin>/[plugins/<sub>/]agents/*.md`. First occurrence by name wins, personal scope first.
  * Runtime-specific (`.claude/`, `.cursor/`, `.codex/`), hidden and `deprecated/` dirs under a plugin root are skipped.
+ * An agent that names a Claude model is left out: both consumers write roles for another provider.
  */
 export function discoverClaudeSubagents(): DiscoveredSubagent[] {
   const home = os.homedir();
@@ -38,7 +40,19 @@ export function discoverClaudeSubagents(): DiscoveredSubagent[] {
     }
   }
 
-  return [...seen.values()];
+  return [...seen.values()].filter((agent) => !readsAsClaudeOnly(agent.path));
+}
+
+/** An unreadable file stays listed: a sync skips it and keeps the copy it made before. */
+function readsAsClaudeOnly(file: string): boolean {
+  let content: string;
+  try {
+    content = fs.readFileSync(file, 'utf-8');
+  } catch (err) {
+    if (!(err instanceof Error && 'code' in err)) throw err;
+    return false;
+  }
+  return namesClaudeModel(content);
 }
 
 function walkPluginAgents(dir: string, seen: Map<string, DiscoveredSubagent>, depth = 0): void {

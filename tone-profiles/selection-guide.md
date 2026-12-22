@@ -22,13 +22,7 @@
 
 ## Per-Group Defaults
 
-Each group's CLAUDE.md should declare its default tone:
-
-```
-Default tone profile: tone-profiles/assistant.md
-```
-
-The agent reads this file at the start of each interaction. Per-response overrides take precedence.
+The default tone is set on the channel wiring (`default_tone`), or on the group's `container.json` (`tone`) when the wiring has none, and is loaded into the prompt for you. With neither set, pick one from the tables above. Per-response overrides take precedence.
 
 ## Per-Response Overrides
 

@@ -4,7 +4,8 @@
  *   frontmatter.description → toml description
  *   frontmatter.effort      → toml model_reasoning_effort (omitted when absent)
  *   markdown body           → toml developer_instructions (multiline `"""…"""`)
- * Dropped: `model` (Claude names; `inherit` is not a Codex id), `tools`, `color`, `proactive`.
+ * Dropped: `model: inherit` (not a Codex id), `tools`, `color`, `proactive`. An agent that names a model never gets
+ * here (`namesClaudeModel`).
  *
  * The role file denies unknown fields, so a misspelled key fails the WHOLE file, not just the key. An unrecognised
  * effort value is carried as a custom value; only an empty string is rejected.
@@ -14,6 +15,8 @@
  * silently downgrading. Validation is skipped when the role changes neither model nor effort, or the model
  * metadata is a fallback.
  */
+
+import { parseYaml } from './skill-frontmatter-yaml.js';
 
 const MANAGED_MARKER = '# managed by nanoclaw codex-sync';
 
@@ -34,6 +37,24 @@ function splitClaudeAgentMd(content: string): { frontmatter: string; body: strin
   let bodyStart = endIdx + '\n---'.length;
   if (rest[bodyStart] === '\n') bodyStart++;
   return { frontmatter: rest.slice(0, endIdx), body: rest.slice(bodyStart) };
+}
+
+/**
+ * True when the agent is written for one Claude model. On another provider it would run that provider's model under a
+ * name and description that promise Claude, so a reviewer picked for its model family would be the wrong family.
+ */
+export function namesClaudeModel(content: string): boolean {
+  // The entry alone, because published agents have an unquoted colon in `description`, which is invalid YAML.
+  const entry = /^model[ \t]*:.*(?:\n(?:[ \t#].*)?$)*/m.exec(splitClaudeAgentMd(content)?.frontmatter ?? '')?.[0];
+  if (!entry) return false;
+  let model: unknown;
+  try {
+    model = (parseYaml(entry) as { model: unknown }).model;
+    // eslint-disable-next-line no-catch-all/no-catch-all -- deny: a value YAML rejects counts as a name, so the agent is not copied
+  } catch {
+    return true;
+  }
+  return typeof model === 'string' ? !['', 'inherit'].includes(model.trim()) : model != null;
 }
 
 /** Null when the frontmatter is missing or lacks `name`/`description`. */

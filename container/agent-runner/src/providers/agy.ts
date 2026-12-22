@@ -31,6 +31,11 @@ const agyConfigSchema = z.strictObject({
 });
 registerProviderConfigSchema('agy', agyConfigSchema);
 
+/** agy ships its own `send_message`, which its built-in prompt reserves for other agents. */
+const AGY_SEND_MESSAGE = `## Which send_message
+
+In these instructions, \`send_message\` is the \`nanoclaw\` MCP server's tool: \`call_mcp_tool\` with ServerName "nanoclaw" and ToolName "send_message". Use that one to reach people. agy's built-in \`send_message\` reaches only other agents.`;
+
 const AGY_BINARY = '/usr/local/bin/agy';
 const AGY_HOOKS_PATH = '/home/node/.gemini/config/hooks.json';
 /**
@@ -241,7 +246,8 @@ export class AgyProvider implements AgentProvider {
     const initialPromptId = newPromptId();
     // Always forward current channel instructions and Active Runtime (a respawn may reload updated channel policy or
     // model/effort), deduplicating only the static startup memory guidance on resumed conversations.
-    const instructions = appendActiveRuntimeContext(input.systemContext?.instructions, {
+    const channelInstructions = [input.systemContext?.instructions, AGY_SEND_MESSAGE].filter(Boolean).join('\n\n');
+    const instructions = appendActiveRuntimeContext(channelInstructions, {
       provider: 'agy',
       model,
       effort: effort ?? null,
