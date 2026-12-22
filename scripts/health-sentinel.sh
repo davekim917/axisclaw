@@ -24,6 +24,10 @@
 #  11. heavy-line  — the heavy-run line's head has waited on memory that no heavy
 #                    run holds past the line's stall bound (`heavy-run stalls`);
 #                    one alert per stall episode, naming the largest holders
+#  12. runaway     — a process whose parent is gone, and that no system service
+#                    runs as its main process, has averaged most of a CPU core
+#                    over a life of 2h or more; one alert per process, never a
+#                    kill
 #
 # Log windows are measured by BYTE OFFSET deltas stored in the state file —
 # never by log timestamps (the log has multiple writers stamping different
@@ -60,6 +64,9 @@ RECOVERY_MAX=${RECOVERY_MAX:-200}
 SWEEP_MS_MAX=${SWEEP_MS_MAX:-120000}
 DISK_MAX_PCT=${DISK_MAX_PCT:-90}
 RESTARTS_MAX=${RESTARTS_MAX:-3}
+RUNAWAY_MIN_AGE_S=${RUNAWAY_MIN_AGE_S:-7200}
+RUNAWAY_CORE_PCT=${RUNAWAY_CORE_PCT:-50}
+PROC_DIR=${PROC_DIR:-/proc}
 ALERT_COOLDOWN_S=${ALERT_COOLDOWN_S:-21600}
 # A paused series is a standing state the operator already knows about, so it repeats daily, not every 6h.
 PAUSED_SERIES_COOLDOWN_S=${PAUSED_SERIES_COOLDOWN_S:-86400}
@@ -213,6 +220,59 @@ if [ -x scripts/heavy-run ]; then
     BREACHES+=("heavy-line|scripts/heavy-run stalls exited $HEAVY_RC (124 is a timeout), so a stalled heavy-run line would go unreported: $(tr '\n' ' ' <"$HEAVY_ERR" | head -c 400)")
   fi
   rm -f "$HEAVY_ERR"
+fi
+
+# Leftover processes that burn CPU. A process whose parent died belongs to pid 1 or to a user's systemd manager, and
+# nothing ends it. A service's main process has the same parent, so it is left out, system and user services alike.
+# Anything else inside a service's cgroup is not: a CI job's leftovers stay in the runner's, and an agent session's stay
+# in the user service that hosts its terminal. A terminal server with no unit of its own (tmux) may alert once if it
+# really burns that much. The command line is never reported: it can hold a secret. The key carries the start time, so
+# a reused pid is a new process.
+proc_state_and_start() { # fields 3 and 22 of stat, after the parenthesised name, which can hold spaces and line breaks
+  (tr '\n' ' ' <"$PROC_DIR/$1/stat" | sed 's/.*) //' | cut -d' ' -f1,20) 2>/dev/null || true
+}
+if RUNAWAYS=$(ps -eo pid=,ppid=,etimes=,times=,user:32=,comm=); then
+  RUNAWAYS=$(awk -v age="$RUNAWAY_MIN_AGE_S" -v pct="$RUNAWAY_CORE_PCT" '
+    { row[NR] = $0 }
+    $2 == 1 && $6 == "systemd" && NF == 6 { adopter[$1] = 1 }
+    END {
+      adopter[1] = 1
+      for (i = 1; i <= NR; i++) {
+        n = split(row[i], f, " ")
+        if (!(f[2] in adopter) || f[3] < age || f[4] * 100 < f[3] * pct) continue
+        name = f[6]
+        for (j = 7; j <= n; j++) name = name " " f[j]
+        print f[1], f[3], f[4], f[5], name
+      }
+    }' <<<"$RUNAWAYS")
+  while read -r pid age cpu user comm; do
+    [ -n "$pid" ] || continue
+    read -r STATE STARTED <<<"$(proc_state_and_start "$pid")"
+    [ -n "$STARTED" ] && [ "$STATE" != Z ] || continue
+    CGROUP=$(cat "$PROC_DIR/$pid/cgroup" 2>/dev/null || true)
+    UNIT=$(grep -oE '[^/]+\.service' <<<"$CGROUP" | tail -1 || true)
+    DOUBT=""
+    if [ -n "$UNIT" ]; then
+      case "$CGROUP" in
+        */user@"$(id -u)".service/*.service*)
+          MAIN=$(XDG_RUNTIME_DIR="/run/user/$(id -u)" systemctl --user show "$UNIT" -p MainPID --value 2>/dev/null || true) ;;
+        */user@*.service/*.service*) MAIN=0 DOUBT=" (it may be that service's main process)" ;; # its manager does not answer this user
+        *) MAIN=$(systemctl show "$UNIT" -p MainPID --value 2>/dev/null || true) ;;
+      esac
+      if [ -z "$MAIN" ]; then
+        BREACHES+=("runaway|systemd did not name the main process of $UNIT, so busy process $pid in it could not be judged")
+        continue
+      fi
+      [ "$MAIN" != "$pid" ] || continue
+    fi
+    # A path can hold any byte, and one that is not UTF-8 would fail the whole alert.
+    CWD=$( (readlink -n "$PROC_DIR/$pid/cwd" || printf "not readable from here") 2>/dev/null | LC_ALL=C tr -c "[:print:]" "?")
+    read -r _ STARTED_NOW <<<"$(proc_state_and_start "$pid")"
+    [ "$STARTED_NOW" = "$STARTED" ] || continue
+    BREACHES+=("runaway-$pid-$STARTED|process $pid ($comm, user $user) has no parent and has used $((cpu / 3600))h$((cpu % 3600 / 60))m of CPU in the $((age / 3600))h$((age % 3600 / 60))m since it started; working directory: $CWD${UNIT:+; inside $UNIT}$DOUBT. Nothing will end it: check what it is, then stop it by pid if it is a leftover")
+  done <<<"$RUNAWAYS"
+else
+  BREACHES+=("runaway|\`ps\` failed, so a leftover process burning CPU would go unreported")
 fi
 
 # Watched sibling timers. A detector that STOPPED FIRING is invisible to
@@ -531,7 +591,7 @@ fi
 # nanoclaw-v2 (and anything depending on it, like the old cli.sock delivery
 # path) may be unreachable, and the old code then sat silent for 6h having
 # "already alerted".
-export STATE_FILE LOG_SIZE ERR_SIZE RESTARTS
+export STATE_FILE LOG_SIZE ERR_SIZE RESTARTS PROC_DIR
 ALERT_FILE=$(mktemp)
 trap 'rm -f "$ALERT_FILE"' EXIT
 export ALERT_FILE
@@ -544,11 +604,21 @@ try:
     with open(state_file) as f: state = json.load(f)
 except Exception: state = {}
 last = state.get("last_alert", {})
+def gone(key):
+    _, pid, started = key.split("-")
+    try:
+        with open(f"{os.environ['PROC_DIR']}/{pid}/stat", "rb") as f:
+            return f.read().rpartition(b") ")[2].split()[19] != started.encode()
+    except (FileNotFoundError, ProcessLookupError):
+        return True
+    except (OSError, IndexError):
+        return False
+state["last_alert"] = last = {k: at for k, at in last.items() if not (k.startswith("runaway-") and gone(k))}
 lines, keys = [], []
 for key, msg in breaches:
     wait = paused_cooldown if key.startswith("paused-") and key != "paused-series" else cooldown
-    # A heavy-line stall's key names its episode, which alerts once however long it lasts.
-    if key.startswith("heavy-line-stall-") and key in last:
+    # These keys name one stall episode or one process, which alerts once however long it lasts.
+    if key.startswith(("heavy-line-stall-", "runaway-")) and key in last:
         continue
     if now - int(last.get(key, 0)) >= wait and key not in keys:
         lines.append(f"- {msg}")

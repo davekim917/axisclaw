@@ -69,6 +69,11 @@ case "$*" in
   "is-active nanoclaw-v2") echo active ;;
   "show nanoclaw-v2 -p NRestarts --value") echo 0 ;;
   "show nanoclaw-v2 -p ActiveEnterTimestamp --value") echo "${STUB_SVC_START:-}" ;;
+  "show ci-runner.service -p MainPID --value" | "--user show terminal.service -p MainPID --value")
+    # The pid passes to a new process while the sentinel is still looking at the old one.
+    [ -z "${STUB_REUSED:-}" ] || sed -i 's/ 777 0$/ 888 0/' "$PROC_DIR/4242/stat"
+    [ "${STUB_MAINPID:-}" != fail ] || exit 1
+    echo "${STUB_MAINPID:-0}" ;;
   *"-p LoadState --value") echo "${STUB_LOADSTATE:-loaded}" ;;
   *"-p LastTriggerUSec --value") echo "${STUB_LASTTRIGGER:-}" ;;
   is-active*) echo "${STUB_ACTIVE:-active}" ;;
@@ -76,6 +81,14 @@ case "$*" in
 esac
 EOS
 chmod +x "$ROOT/bin/systemctl"
+
+# ps stub: STUB_PS replaces the host's process list, so a real leftover on the machine running this cannot breach.
+cat > "$ROOT/bin/ps" <<'EOS'
+#!/bin/bash
+[ "${STUB_PS:-}" != fail ] || exit 1
+[ -z "${STUB_PS:-}" ] || printf '%s\n' "$STUB_PS"
+EOS
+chmod +x "$ROOT/bin/ps"
 
 # `env` and not a bare assignment prefix: "$@" expands after the shell has
 # already decided what the command word is.
@@ -326,6 +339,110 @@ case "$OUT" in
   *) bad "a live series on a live session breached" "$OUT" ;;
 esac
 rm -f "$ROOT/bin/ncl"
+
+# ── runaway vital ───────────────────────────────────────────────────────────
+# The stubbed listing and this /proc describe one process: a CI job's leftover inside the runner's service.
+mkdir -p "$ROOT/proc/4242"
+printf '4242 (a (b)\n c) S 1 4242 4242 0 -1 0 0 0 0 0 0 0 0 0 0 0 0 0 777 0\n' > "$ROOT/proc/4242/stat"
+echo '0::/ci.slice/ci-runner.service' > "$ROOT/proc/4242/cgroup"
+ln -s "$ROOT/logs/"$'\xff' "$ROOT/proc/4242/cwd"
+cp -r "$ROOT/proc" "$ROOT/proc-zombie"
+sed -i 's/ c) S / c) Z /' "$ROOT/proc-zombie/4242/stat"
+USER_TREE="$(printf '%s\n' '900 1 99999 1 me systemd' "4242 900 9000 8000 me node")"
+runaway_case() { # quiet|breach label env...
+  local want="$1" label="$2"; shift 2
+  rm -f "$ROOT/data/health-sentinel-state.json" "$OUTBOX"/*health-sentinel*.md
+  run_sentinel PROC_DIR="$ROOT/proc" "$@"
+  local got=neither
+  case "$OUT" in *"all vitals OK"*) got=quiet ;; esac
+  grep -q '"runaway-' "$ROOT/data/health-sentinel-state.json" 2>/dev/null && got=breach
+  [ "$got" = "$want" ] && ok "$label: $want" || bad "$label should be $want" "$OUT"
+}
+runaway_case quiet "a busy process with a living parent" STUB_PS="4242 4141 9000 8000 me node"
+runaway_case quiet "a parentless process younger than 2h" STUB_PS="4242 1 7000 7000 me node"
+runaway_case quiet "a parentless process using little CPU" STUB_PS="4242 1 90000 9000 me node"
+runaway_case quiet "a service's own main process" STUB_MAINPID=4242 STUB_PS="4242 1 9000 8000 me node"
+runaway_case quiet "a zombie" STUB_PS="4242 1 9000 8000 me node" PROC_DIR="$ROOT/proc-zombie"
+runaway_case quiet "a pid reused during the check" STUB_REUSED=1 STUB_PS="4242 1 9000 8000 me node"
+sed -i 's/ 888 0$/ 777 0/' "$ROOT/proc/4242/stat"
+
+run_unjudged() { # label env...
+  local label="$1"; shift
+  rm -f "$ROOT/data/health-sentinel-state.json"
+  run_sentinel PROC_DIR="$ROOT/proc" STUB_PS="4242 1 9000 8000 me node" "$@"
+  case "$(cat "$ROOT/data/health-sentinel-state.json")" in
+    *'"runaway-'*) bad "$label was reported as a runaway" "$OUT" ;;
+    *'"runaway"'*) ok "$label is reported as not judged" ;;
+    *) bad "$label read as healthy" "$OUT" ;;
+  esac
+}
+run_unjudged "a failed main-process lookup" STUB_MAINPID=fail
+
+echo "0::/user.slice/user-$(id -u).slice/user@$(id -u).service/app.slice/terminal.service" > "$ROOT/proc/4242/cgroup"
+runaway_case quiet "a user service's own main process" STUB_MAINPID=4242 STUB_PS="$USER_TREE"
+runaway_case breach "a leftover inside a user service" STUB_MAINPID=4343 STUB_PS="$USER_TREE"
+echo '0::/user.slice/user-1.slice/user@1.service/app.slice/terminal.service' > "$ROOT/proc/4242/cgroup"
+runaway_case breach "a process in another user's service" STUB_PS="$USER_TREE"
+grep -q "inside terminal.service (it may be that service's main process)" "$OUTBOX"/*health-sentinel*.md \
+  && ok "the alert says it may be the service's main process" || bad "the alert does not say it may be a main process" "$OUT"
+echo '0::/user.slice/user-1.slice/session-7.scope' > "$ROOT/proc/4242/cgroup"
+runaway_case breach "a login's leftover adopted by a user's systemd" STUB_PS="$USER_TREE"
+echo '0::/ci.slice/ci-runner.service' > "$ROOT/proc/4242/cgroup"
+runaway_case breach "a busy process adopted by a user's systemd" \
+  STUB_PS="$(printf '%s\n' '900 1 99999 1 me systemd' "4242 900 9000 8000 me node")"
+runaway_case quiet "a busy process under a container's own systemd" \
+  STUB_PS="$(printf '%s\n' '900 800 99999 1 me systemd' "4242 900 9000 8000 me node")"
+runaway_case breach "a busy process with no parent" STUB_PS="4242 1 9000 8000 me node worker"
+RUNAWAY_ALERT=$(cat "$OUTBOX"/*health-sentinel*.md 2>/dev/null)
+case "$RUNAWAY_ALERT" in
+  *"process 4242 (node worker, user me)"*"2h13m of CPU in the 2h30m"*"working directory: $ROOT/logs/?"*)
+    ok "the runaway alert names the pid, CPU time, age and working directory" ;;
+  *) bad "the runaway alert is missing a fact" "$RUNAWAY_ALERT" ;;
+esac
+case "$(cat "$ROOT/data/health-sentinel-state.json")" in
+  *'"runaway-4242-777"'*) ok "the runaway key carries the start time" ;;
+  *) bad "the runaway key does not carry the start time" "$(cat "$ROOT/data/health-sentinel-state.json")" ;;
+esac
+
+# Once per process, past the 6h cooldown that other vitals repeat on.
+python3 - "$ROOT/data/health-sentinel-state.json" <<'EOF'
+import json, sys
+state = json.load(open(sys.argv[1]))
+state["last_alert"] = {key: at - 25 * 3600 for key, at in state["last_alert"].items()}
+json.dump(state, open(sys.argv[1], "w"))
+EOF
+run_sentinel PROC_DIR="$ROOT/proc" STUB_PS="4242 1 99000 98000 me node"
+case "$OUT" in
+  *"within alert cooldown"*) ok "a runaway alerts once" ;;
+  *) bad "a runaway alerted again" "$OUT" ;;
+esac
+
+# A receipt lives as long as its process: pid 4242 started at 777, pid 9999 does not exist.
+python3 - "$ROOT/data/health-sentinel-state.json" <<'EOF'
+import json, sys
+json.dump({"last_alert": {"runaway-4242-777": 1, "runaway-4242-111": 1, "runaway-9999-777": 1, "disk": 1}}, open(sys.argv[1], "w"))
+EOF
+run_sentinel PROC_DIR="$ROOT/proc"
+KEPT=$(python3 -c "import json,sys; print(*sorted(json.load(open(sys.argv[1]))['last_alert']))" "$ROOT/data/health-sentinel-state.json")
+[ "$KEPT" = "disk runaway-4242-777" ] && ok "a runaway's receipt goes when its process does" \
+  || bad "receipts kept: $KEPT" "$OUT"
+
+# A directory in place of stat cannot be read by any user, root included.
+mkdir -p "$ROOT/proc/5555/stat"
+rm -f "$OUTBOX"/*health-sentinel*.md
+echo '{"last_alert": {"runaway-5555-1": 1}}' > "$ROOT/data/health-sentinel-state.json"
+run_sentinel PROC_DIR="$ROOT/proc" DISK_MAX_PCT=0
+case "$(cat "$ROOT/data/health-sentinel-state.json")" in
+  *'"runaway-5555-1"'*'"disk"'*) ok "an unreadable process keeps its receipt and does not stop the disk alert" ;;
+  *) bad "an unreadable process stopped the disk alert" "$OUT" ;;
+esac
+
+rm -f "$ROOT/data/health-sentinel-state.json"
+run_sentinel STUB_PS=fail
+case "$(cat "$ROOT/data/health-sentinel-state.json")" in
+  *'"runaway"'*) ok "an unreadable process list breached (fail-closed)" ;;
+  *) bad "a failing ps read as healthy" "$OUT" ;;
+esac
 
 # ── deploy-lag and deploy-restart ───────────────────────────────────────────
 # The fixture becomes a git repo so the vital has something to measure. There
