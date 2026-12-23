@@ -42,6 +42,7 @@ const ACCOUNT_REFUSED_RE =
 /** `kind` is the `error` of the assistant record before the result, for callers that see one. */
 export function isAccountRefusal(record: Record<string, unknown>, kind?: string): boolean {
   if (record.is_error !== true) return false;
+  if (record.api_error_status === 402) return true;
   if (ACCOUNT_REFUSALS.has(kind) || ACCOUNT_REFUSALS.has(record.api_error_code)) return true;
   const text = record.result;
   return typeof text === 'string' && (SUBSCRIPTION_BLOCKED_RE.test(text) || ACCOUNT_REFUSED_RE.test(text));

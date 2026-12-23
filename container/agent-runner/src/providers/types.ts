@@ -4,6 +4,14 @@ import type { ToldInstructionsStore } from '../runtime-context.js';
 /** One step of what follows a compaction: the text to put back, at most `maxChars` long, or ''. A step that throws costs only itself. */
 export type CompactionContextPart = (maxChars: number) => string;
 
+export interface SpentCredential {
+  slot: string;
+  fingerprint: string;
+  resetAt: string | null;
+  /** The provider's own sentence, when it turned the account away rather than reporting a limit. */
+  refusal?: string;
+}
+
 export interface AgentProvider {
   /**
    * True if the provider's underlying SDK handles slash commands natively and
@@ -86,7 +94,7 @@ export interface AgentProvider {
    * The active credential slot, when `err` says its whole account is spent until a window resets, or refused (not a
    * model-scoped limit, not a transient error). Called before `rotateApiKey` moves off it.
    */
-  spentCredential?(err: unknown): { slot: string; fingerprint: string; resetAt: string | null } | null;
+  spentCredential?(err: unknown): SpentCredential | null;
 
   /** Whether the most recent query started any tool call; absent means unknown, which callers treat as true. */
   lastAttemptActed?(): boolean;
@@ -467,11 +475,12 @@ export type ProviderEvent =
   | { type: 'codex_account_exhausted'; home: string; resetAt?: string | null; loginId?: string | null }
   | { type: 'codex_login_refused'; loginId: string }
   /**
-   * The Claude OAuth slot named `slot` (its container env name) hit an account-wide limit until `resetAt`.
+   * The Claude OAuth slot named `slot` (its container env name) hit an account-wide limit until `resetAt`,
+   * or was turned away.
    * `fingerprint` (sha256 hex of the token) is what the host marks: the slot name can name a different token by
    * the time the report lands.
    */
-  | { type: 'claude_account_exhausted'; slot: string; fingerprint: string; resetAt: string | null }
+  | ({ type: 'claude_account_exhausted' } & SpentCredential)
   /** File to deliver as an attachment; the poll-loop owns routing and outbox staging. */
   | { type: 'file'; path: string; filename?: string; text?: string }
   /**

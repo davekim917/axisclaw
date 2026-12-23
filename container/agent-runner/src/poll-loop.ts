@@ -234,14 +234,11 @@ async function rotateOffCredential(
   if (next?.rotated && next.position !== undefined && next.ringSize !== undefined) {
     const reason = (failure instanceof ProviderEventError && failure.classification) || 'retryable error';
     const label = `${providerName.charAt(0).toUpperCase()}${providerName.slice(1)}`;
+    const what = isAccountRefused(failure)
+      ? `${label} account was turned away, so another one is used`
+      : `${label} credential rotating (${reason})`;
     await handleEvent(
-      {
-        type: 'progress',
-        message: formatBlockquoteLabel(
-          '↻',
-          `${label} credential rotating (${reason}) → slot ${next.position}/${next.ringSize}`,
-        ),
-      },
+      { type: 'progress', message: formatBlockquoteLabel('↻', `${what} → slot ${next.position}/${next.ringSize}`) },
       routing,
     );
   }
@@ -1538,10 +1535,11 @@ export async function runPollLoop(config: PollLoopConfig): Promise<void> {
       if (!recovered && !quotaHandled && !deferredForRepositoryBarrier && !deferredAdmission) {
         // Deliberately un-deduped: an unclassified error can be a real bug.
         const providerEventErr = ringFailure instanceof ProviderEventError && ringFailure.retryable === false;
-        const isInfraWarning = !requestRejection && (transient || codexIdle || providerEventErr);
+        const overloaded = config.provider.isTransientOverload?.(ringFailure) ?? false;
+        const isInfraWarning = !requestRejection && (overloaded || codexIdle || providerEventErr);
         const chatText = requestRejection
           ? `Error: ${requestRejection.message}`
-          : transient
+          : overloaded
             ? `⚠️ Anthropic's API stayed overloaded across ${TRANSIENT_OVERLOAD_MAX_TRIES} retries — I couldn't finish this turn. I'll pick up from your next message.`
             : codexIdle
               ? `⚠️ The Codex app-server stalled across ${CODEX_IDLE_RETRY_MAX} retries — I couldn't finish this turn. I'll pick up from your next message.`
@@ -3095,6 +3093,7 @@ export async function handleEvent(event: ProviderEvent, routing: RoutingContext)
           slot: event.slot,
           fingerprint: event.fingerprint,
           resetAt: event.resetAt,
+          refusal: event.refusal,
         }),
       });
       break;

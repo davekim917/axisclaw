@@ -429,9 +429,9 @@ host tells later containers that forward that token which slots are marked
 (`CLAUDE_SPENT_SLOTS`).
 
 An account the API turns away is skipped the same way: its plan ended or a
-payment is past due, it is on hold or must be verified, its organization is
-disabled, or its credit balance is empty. No reset comes with such a refusal, so
-the mark lasts an hour; containers that start after it try the account again, and
+payment is past due (any 402), it is on hold or must be verified, its
+organization is disabled, or its credit balance is empty. No reset comes with
+such a refusal, so the mark lasts an hour; containers that start after it try the account again, and
 a refusal renews the mark. A group parked on its fallback comes back only when
 that window ends. The runner reads the refusal from the CLI's structured error
 first and from its wording only where there is nothing else (`isAccountRefusal`,
@@ -455,7 +455,9 @@ the mark. It lasts until the reported reset, at most a week, or an hour when
 none was reported. It lives in host memory (`src/claude-accounts.ts`), and a
 wrong or lost mark costs one refused turn, after which the runner rotates as
 before. Each rotation posts a status row (`Claude credential rotating (…) →
-slot N/M`). A retry after a refusal that came before any tool call omits the
+slot N/M`, or `Claude account was turned away, so another one is used → slot
+N/M`). When an account was turned away, the host's log line for the mark names the
+slot and carries the CLI's own sentence. A retry after a refusal that came before any tool call omits the
 instruction to check for side effects, since there are none.
 
 An app-server that does not answer `initialize` within 30 seconds is replaced

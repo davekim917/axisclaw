@@ -86,6 +86,7 @@ import type {
   ProviderEvent,
   ProviderOptions,
   QueryInput,
+  SpentCredential,
   TurnContext,
   TurnUsageInfo,
 } from './types.js';
@@ -715,8 +716,9 @@ const ACCOUNT_REFUSED_TEXT =
   'due; whoever manages the account needs to fix that before I can answer.';
 
 function accountRefused(cliText: string | null): Error {
-  log(`Account refused: ${cliText ?? '(no text)'}`);
-  return Object.assign(new Error(ACCOUNT_REFUSED_TEXT), { classification: ACCOUNT_REFUSED });
+  const refusal = cliText ?? '(no text)';
+  log(`Account refused: ${refusal}`);
+  return Object.assign(new Error(ACCOUNT_REFUSED_TEXT), { classification: ACCOUNT_REFUSED, refusal });
 }
 
 function classificationOf(err: unknown): unknown {
@@ -1875,11 +1877,12 @@ export class ClaudeProvider implements AgentProvider {
     return { rotated: true, slot: next.name, position: this.nextFallback + 1, ringSize: this.fallbackKeys.length + 1 };
   }
 
-  spentCredential(err: unknown): { slot: string; fingerprint: string; resetAt: string | null } | null {
+  spentCredential(err: unknown): SpentCredential | null {
     const active = this.oauthRing[this.oauthRingPos];
     if (!active || !this.usingOauth()) return null;
     if (classificationOf(err) === ACCOUNT_REFUSED) {
-      return { slot: active.name, fingerprint: tokenFingerprint(active), resetAt: null };
+      const { refusal } = err as { refusal?: string };
+      return { slot: active.name, fingerprint: tokenFingerprint(active), resetAt: null, refusal };
     }
     const event = (err as { event?: { classification?: unknown; resetAt?: unknown; window?: unknown } } | null)?.event;
     if (event?.classification !== 'rate_limit' && event?.classification !== 'quota') return null;
@@ -2425,6 +2428,7 @@ export class ClaudeProvider implements AgentProvider {
             const quotaError = subagentQuotaFromTaskNotification(tn, toolName);
             if (quotaError) {
               const split = quotaError.indexOf(': ');
+              const refused = quotaError.startsWith('subscription_access_disabled');
               log(
                 `Subagent hit ${quotaError.slice(0, split)} — interrupting turn so poll-loop can rotate: ` +
                   quotaError.slice(split + 2),
@@ -2441,10 +2445,15 @@ export class ClaudeProvider implements AgentProvider {
               // to tell the user why the turn restarted.
               yield {
                 type: 'progress',
-                message: formatBlockquoteLabel('↻', "subagent hit the credential slot's limit — rotating and retrying"),
+                message: formatBlockquoteLabel(
+                  '↻',
+                  refused
+                    ? "subagent's account was turned away — retrying"
+                    : "subagent hit the credential slot's limit — rotating and retrying",
+                ),
               };
               // Thrown directly: an interrupted stream may never emit another message.
-              if (quotaError.startsWith('subscription_access_disabled')) throw accountRefused(quotaError);
+              if (refused) throw accountRefused(quotaError.slice(split + 2));
               throw new Error(quotaError);
             }
             if (shouldForwardTaskNotification(toolName)) {

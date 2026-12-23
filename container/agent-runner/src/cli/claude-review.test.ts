@@ -194,6 +194,7 @@ describe('Claude review credential rotation', () => {
       'the sentence of an ended plan',
       { api_error_status: 403, result: "Claude Code can't use your Claude subscription, usually because your plan has ended" },
     ],
+    ['a payment problem, the 402 the API documents', { api_error_status: 402 }],
     ['an empty credit balance', { api_error_status: 400, result: 'Credit balance is too low' }],
     ['an account with no usage allocation', { api_error: 'usage_limit_reached' }],
     ['a revoked token the API answers with a 403', { api_error_status: 403, api_error: 'token_revoked' }],

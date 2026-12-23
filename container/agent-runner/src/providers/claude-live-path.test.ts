@@ -55,14 +55,14 @@ type MessagesRequest = {
 const turns: MessagesRequest[] = [];
 const REVOKED_TOKEN = 'revoked-live-path-token';
 const LIMITED_TOKEN = 'limited-live-path-token';
-const ENDED_PLAN_TOKEN = 'ended-plan-live-path-token';
 interface Refusal {
   status: number;
   message: string;
   headers?: Record<string, string>;
 }
 let script: Array<StubReply | Refusal> = [];
-let limitHit: string | undefined;
+/** What the API answers on LIMITED_TOKEN. */
+let refuseLimited: Refusal | undefined;
 /** The credential of each request, repeats left out. */
 let askedAs: string[] = [];
 
@@ -81,9 +81,11 @@ const PLAN_ENDED: Refusal = {
   status: 403,
   message: 'OAuth authentication is currently not allowed for this organization.',
 };
+/** The API's documented `billing_error`; the message is invented. */
+const PAYMENT_DUE: Refusal = { status: 402, message: "Your organization's payment is past due." };
 
 function refusal({ status, message, headers }: Refusal): Response {
-  const type = { 403: 'permission_error', 429: 'rate_limit_error' }[status] ?? 'invalid_request_error';
+  const type = { 402: 'billing_error', 403: 'permission_error', 429: 'rate_limit_error' }[status] ?? 'invalid_request_error';
   return Response.json({ type: 'error', error: { type, message } }, { status, headers });
 }
 
@@ -128,8 +130,7 @@ beforeAll(() => {
       }
       const credential = req.headers.get('authorization')?.replace('Bearer ', '') ?? 'none';
       if (askedAs.at(-1) !== credential) askedAs.push(credential);
-      if (limitHit && credential === LIMITED_TOKEN) return refusal(atLimit(limitHit));
-      if (credential === ENDED_PLAN_TOKEN) return refusal(PLAN_ENDED);
+      if (refuseLimited && credential === LIMITED_TOKEN) return refusal(refuseLimited);
       const body = (await req.json()) as MessagesRequest;
       const model = body.model ?? 'unknown';
       if (!body.stream) {
@@ -180,7 +181,7 @@ afterEach(() => {
   turns.length = 0;
   script = [];
   refusedPrompt = undefined;
-  limitHit = undefined;
+  refuseLimited = undefined;
   askedAs = [];
   rejectThinking = false;
   overloaded = false;
@@ -550,16 +551,24 @@ describe.skipIf(sdkMocked)('provider-claude live path', () => {
     ]);
   }, 60_000);
 
-  it('turns the real CLI rendering of an ended plan into a rotation', async () => {
+  it.each([
+    ['an ended plan', PLAN_ENDED, "can't use your Claude subscription"],
+    ['a payment past due', PAYMENT_DUE, PAYMENT_DUE.message],
+  ])('turns the real CLI rendering of %s into a rotation that names the reason', async (_name, answer, reason) => {
+    refuseLimited = answer;
     script = [{ text: 'served by the next account' }];
     const provider = liveProvider({
-      CLAUDE_CODE_OAUTH_TOKEN: ENDED_PLAN_TOKEN,
+      CLAUDE_CODE_OAUTH_TOKEN: LIMITED_TOKEN,
       CLAUDE_CODE_OAUTH_TOKEN_2: 'healthy-live-path-token',
     });
 
     const failure = await runTurn({ prompt: 'ping', model: DEFAULT_SONNET_MODEL }, provider).catch((err) => err);
     expect(provider.isRetryable(failure)).toBe(true);
-    expect(provider.spentCredential(failure)).toMatchObject({ slot: 'CLAUDE_CODE_OAUTH_TOKEN', resetAt: null });
+    expect(provider.spentCredential(failure)).toMatchObject({
+      slot: 'CLAUDE_CODE_OAUTH_TOKEN',
+      resetAt: null,
+      refusal: expect.stringContaining(reason),
+    });
 
     provider.rotateApiKey(failure);
     const result = await runTurn({ prompt: 'ping', model: DEFAULT_SONNET_MODEL }, provider);
@@ -613,15 +622,16 @@ describe.skipIf(sdkMocked)('provider-claude live path', () => {
   }, 60_000);
 
   it.each([
-    ['five_hour', DEFAULT_SONNET_MODEL],
-    ['seven_day', DEFAULT_SONNET_MODEL],
-    ['seven_day_opus', DEFAULT_OPUS_MODEL],
-    ['seven_day_sonnet', DEFAULT_SONNET_MODEL],
+    ['at the five_hour limit', DEFAULT_SONNET_MODEL, atLimit('five_hour')],
+    ['at the seven_day limit', DEFAULT_SONNET_MODEL, atLimit('seven_day')],
+    ['at the seven_day_opus limit', DEFAULT_OPUS_MODEL, atLimit('seven_day_opus')],
+    ['at the seven_day_sonnet limit', DEFAULT_SONNET_MODEL, atLimit('seven_day_sonnet')],
+    ['when a payment is past due', DEFAULT_SONNET_MODEL, PAYMENT_DUE],
   ])(
-    'moves a review to the next account at the %s limit',
-    async (limit, model) => {
+    'moves a review to the next account %s',
+    async (_when, model, answer) => {
       home = fs.mkdtempSync(path.join(os.tmpdir(), 'claude-live-path-'));
-      limitHit = limit;
+      refuseLimited = answer;
       script = [{ text: 'REVIEWED-BY-THE-NEXT-ACCOUNT' }];
       const service = await startClaudeReviewService({
         executable: bundledClaude(),

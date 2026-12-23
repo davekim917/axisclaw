@@ -37,6 +37,7 @@ import { outboundDbPath } from '../../mailbox/sqlite/paths.js';
 import { withMailboxSession } from '../../session-manager.js';
 import { openOutboundDbWritable } from '../mailbox/openers.js';
 import { getProviderHealth, isProviderUnavailable, markProviderUnavailable } from '../../db/provider-health.js';
+import { log } from '../../log.js';
 import type { Session } from '../../types.js';
 import { notifyOwner } from '../../notify-owner.js';
 import { SYSTEM_ERROR_PARK_MAX_MS, handleProviderUnavailable, measuredResetAt } from './handler.js';
@@ -554,6 +555,32 @@ describe('claude_account_exhausted handler', () => {
     expect(isClaudeAccountSpent('invented-claude-second')).toBe(true);
     expect(isClaudeAccountSpent('invented-claude-second', Date.parse(reset))).toBe(false);
     expect(isClaudeAccountSpent('invented-claude-primary')).toBe(false);
+  });
+
+  it("logs which slot was turned away and the CLI's sentence, never a token in it", async () => {
+    const warn = vi.spyOn(log, 'warn').mockImplementation(() => {});
+    const token = ['sk', 'ant', 'invented'.repeat(4)].join('-');
+    try {
+      await handleClaudeAccountExhausted(
+        {
+          slot: 'CLAUDE_CODE_OAUTH_TOKEN_2',
+          fingerprint: claudeTokenFingerprint('invented-claude-second'),
+          resetAt: null,
+          refusal: `API Error: 402 Payment is past due. ${token} ${'x'.repeat(600)}`,
+        },
+        session,
+      );
+      expect(warn).toHaveBeenCalledTimes(1);
+      const [message, data] = warn.mock.calls[0];
+      expect(message).toContain('Claude account turned away');
+      expect(data).toMatchObject({
+        slot: 'CLAUDE_CODE_OAUTH_TOKEN_2',
+        refusal: expect.stringMatching(/^API Error: 402 Payment is past due\. \[REDACTED\] x+$/),
+      });
+      expect(String(data?.refusal)).toHaveLength(500);
+    } finally {
+      warn.mockRestore();
+    }
   });
 
   it('ignores a token this group no longer forwards, even under a slot name it still uses', async () => {

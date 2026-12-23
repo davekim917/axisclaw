@@ -22,6 +22,8 @@ type Outcome =
   | 'plan-ended'
   | 'plan-ended-reworded'
   | 'org-disabled'
+  | 'payment-due'
+  | 'overloaded'
   | 'quotes-plan-ended'
   | 'ok';
 
@@ -35,6 +37,13 @@ const PLAN_ENDED_TEXT =
 const ACCOUNT_REFUSED_CHAT =
   "Error: This workgroup's Claude account can't be used right now, usually because its plan has ended or a payment " +
   'is past due; whoever manages the account needs to fix that before I can answer.';
+const REFUSALS = {
+  'plan-ended': [403, 'oauth_org_not_allowed', PLAN_ENDED_TEXT],
+  'plan-ended-reworded': [403, 'oauth_org_not_allowed', 'New words.'],
+  'org-disabled': [400, 'unknown', 'API Error: 400 This organization has been disabled.'],
+  'payment-due': [402, 'unknown', "API Error: 402 Your organization's payment is past due."],
+  overloaded: [529, 'server_error', 'API Error: 529 Overloaded'],
+} as const;
 const ZERO_USAGE = { input_tokens: 0, output_tokens: 0, cache_creation_input_tokens: 0, cache_read_input_tokens: 0 };
 
 let outcomes: Record<string, Outcome>;
@@ -48,8 +57,8 @@ function rejected(rateLimitType: string, resetsAt = RESET_S): unknown {
   return { type: 'rate_limit_event', rate_limit_info: { status: 'rejected', rateLimitType, resetsAt } };
 }
 
-/** The pair of records CLI 2.1.354 emits when the API refuses the account. */
-function* refusedAccount(status: number, error: string, text: string): Generator<unknown> {
+/** The pair of records CLI 2.1.354 emits when the API refuses a request. */
+function* refusedCall(status: number, error: string, text: string): Generator<unknown> {
   yield {
     type: 'assistant',
     parent_tool_use_id: null,
@@ -72,10 +81,7 @@ function* refusedAccount(status: number, error: string, text: string): Generator
 
 function* recordsFor(outcome: Outcome): Generator<unknown> {
   yield { type: 'system', subtype: 'init', session_id: 'session-1' };
-  if (outcome === 'plan-ended') return yield* refusedAccount(403, 'oauth_org_not_allowed', PLAN_ENDED_TEXT);
-  if (outcome === 'plan-ended-reworded') return yield* refusedAccount(403, 'oauth_org_not_allowed', 'New words.');
-  if (outcome === 'org-disabled')
-    return yield* refusedAccount(400, 'unknown', 'API Error: 400 This organization has been disabled.');
+  if (outcome in REFUSALS) return yield* refusedCall(...REFUSALS[outcome as keyof typeof REFUSALS]);
   if (outcome === 'quotes-plan-ended') {
     const result = `${PLAN_ENDED_TEXT}\n<message to="discord-test">answered</message>`;
     yield { type: 'result', subtype: 'success', is_error: false, result };
@@ -317,7 +323,7 @@ describe('a slot refused at a model-scoped limit', () => {
 describe('an account the API turns away', () => {
   const systemRows = () => contents('system').map((c) => JSON.parse(c) as Record<string, unknown>);
 
-  it.each<[Outcome]>([['plan-ended'], ['plan-ended-reworded'], ['org-disabled']])(
+  it.each<[keyof typeof REFUSALS]>([['plan-ended'], ['plan-ended-reworded'], ['org-disabled'], ['payment-due']])(
     'moves a turn refused as %s to the next account, and the next spawn skips the refused one for an hour',
     async (outcome) => {
       outcomes.a = outcome;
@@ -332,7 +338,11 @@ describe('an account the API turns away', () => {
         slot: 'CLAUDE_CODE_OAUTH_TOKEN',
         fingerprint: createHash('sha256').update('a').digest('hex'),
         resetAt: null,
+        refusal: REFUSALS[outcome][2],
       });
+      const notice = contents('status').join('\n');
+      expect(notice).toContain('Claude account was turned away, so another one is used → slot 2/3');
+      expect(notice).not.toContain('retryable error');
 
       outcomes.a = 'ok';
       asked = [];
@@ -374,6 +384,17 @@ describe('an account the API turns away', () => {
     expect(asked).toEqual(['a', 'b', 'c']);
     expect(contents('chat')).toHaveLength(1);
     expect(contents('chat')[0]).toContain('Rate limit [seven_day]');
+  });
+
+  it('gives the usual overload sentence when the other accounts are overloaded', async () => {
+    outcomes = { a: 'plan-ended', b: 'overloaded', c: 'overloaded' };
+    inbound('m1');
+    await runUntil(() => contents('chat').length > 0);
+
+    expect(asked).toEqual(['a', 'b', 'c']);
+    expect(contents('chat')).toHaveLength(1);
+    expect(contents('chat')[0]).toContain("Anthropic's API stayed overloaded");
+    expect(contents('chat')[0]).not.toContain('transient_overload');
   });
 
   it('delivers a healthy answer that opens with the same sentence', async () => {

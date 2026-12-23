@@ -111,6 +111,29 @@ describe('async subagent quota via task_notification', () => {
     expect(events.some((e) => e.type === 'result')).toBe(false);
   });
 
+  it("says the subagent's account was turned away, and keeps the CLI's words for the host", async () => {
+    const summary =
+      'Agent terminated early due to an API error: New words. (error type oauth_org_not_allowed, HTTP 403, ' +
+      'request id req_011EXAMPLE00000000000002, model sent to the API: claude-sonnet-5)';
+    sdkMessages.push(
+      { type: 'system', subtype: 'init', session_id: 'sess-1' },
+      { type: 'assistant', message: { content: [{ type: 'tool_use', id: 'toolu_async', name: 'Agent' }] } },
+      {
+        type: 'system',
+        subtype: 'task_notification',
+        task_id: 't1',
+        tool_use_id: 'toolu_async',
+        status: 'failed',
+        summary,
+      },
+    );
+
+    const { events, error } = await drain();
+    expect(error).toMatchObject({ classification: 'account_refused', refusal: summary });
+    const labels = events.filter((e) => e.type === 'progress').map((e) => e.message);
+    expect(labels).toEqual([expect.stringContaining("subagent's account was turned away")]);
+  });
+
   it('lets a completed notification carrying the same wording finish the turn normally', async () => {
     sdkMessages.push(
       { type: 'system', subtype: 'init', session_id: 'sess-2' },
