@@ -578,13 +578,13 @@ function skillListLines(name: string, dir: string, exclude: readonly string[]): 
   const unread: string[] = [];
   const groups = listedGroups(DATA_DIR)
     .filter((group) => !exclude.includes(group.folder))
-    .map((group) => {
+    .flatMap((group) => {
       try {
-        return { ...group, listing: newestSkillListing(DATA_DIR, group.id, 0) };
+        return [{ ...group, listing: newestSkillListing(DATA_DIR, group) }];
       } catch (err) {
         if (!(err instanceof UnknownListingFormat)) throw err;
         unread.push(`WARNING ${group.folder}: not checked, its recorded list is in an unknown format`);
-        return { ...group, listing: null };
+        return [];
       }
     });
   const impact = pluginListImpact(name, sources, policy, groups, ownEntries);

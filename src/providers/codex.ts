@@ -23,7 +23,7 @@ export const CODEX_CHANNEL_DEFAULT_ENV = {
   effort: 'NANOCLAW_CODEX_EFFORT_OVERRIDE',
 } as const;
 
-const CODEX_MODEL_CONTEXT_WINDOW = 800_000;
+export const CODEX_MODEL_CONTEXT_WINDOW = 800_000;
 const CODEX_MODEL_AUTO_COMPACT_TOKEN_LIMIT = 720_000;
 
 const CONTAINER_TRUSTED_PROJECTS = ['/workspace/agent', '/workspace/workgroup', '/workspace/worktrees', '/tmp'];

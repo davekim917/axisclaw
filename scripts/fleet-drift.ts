@@ -822,16 +822,17 @@ function checkEachWorkgroup(
 
 const SKILL_LIST_WINDOW_MS = 7 * 24 * 60 * 60 * 1000;
 
-/** A group with no Claude session in the window has nothing to judge. */
+/** A group whose own provider recorded no list in the window, or since the host last started, has nothing to judge. */
 export function checkSkillLists(
-  groups: readonly Pick<ListedGroup, 'id' | 'folder'>[],
+  groups: readonly Pick<ListedGroup, 'id' | 'folder' | 'provider' | 'hostStartedMs'>[],
   dataDir: string,
   nowMs: number,
 ): Breach[] {
   const unread: Breach[] = [];
-  const losing = groups.flatMap(({ id, folder }) => {
+  const losing = groups.flatMap((group) => {
+    const { folder } = group;
     try {
-      const listing = newestSkillListing(dataDir, id, nowMs - SKILL_LIST_WINDOW_MS);
+      const listing = newestSkillListing(dataDir, group, nowMs - SKILL_LIST_WINDOW_MS);
       const lost = listing ? lostTexts(listing) : [];
       return listing && lost.length > 0 ? [{ folder, lost, chars: listing.chars }] : [];
     } catch (err) {

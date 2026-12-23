@@ -1330,17 +1330,17 @@ describe('checkSkillLists', () => {
     fs.rmSync(dataDir, { recursive: true, force: true });
   });
 
-  const list = (group: string, text: string) => {
+  const list = (group: string, text: string, content: unknown = text) => {
     const dir = path.join(dataDir, 'v2-sessions', group, 'sess-1', '.claude-projects', '-workspace-agent');
     fs.mkdirSync(dir, { recursive: true });
     const attachment = { type: 'skill_listing', skillCount: text.split('\n').length };
-    const row = { timestamp: 't', attachment, rendered: [{ content: text }] };
+    const row = { timestamp: new Date().toISOString(), attachment, rendered: [{ content }] };
     fs.writeFileSync(path.join(dir, 'a.jsonl'), JSON.stringify(row) + '\n');
   };
   const groups = [
-    { id: 'g1', folder: 'one' },
-    { id: 'g2', folder: 'two' },
-    { id: 'g3', folder: 'idle' },
+    { id: 'g1', folder: 'one', provider: 'claude', hostStartedMs: 0 },
+    { id: 'g2', folder: 'two', provider: 'claude', hostStartedMs: 0 },
+    { id: 'g3', folder: 'idle', provider: 'claude', hostStartedMs: 0 },
   ];
 
   it('names each group and skill whose text is gone, in one breach', () => {
@@ -1367,6 +1367,20 @@ describe('checkSkillLists', () => {
     expect(checkSkillLists(groups, dataDir, Date.now())).toMatchObject([
       { metric: 'skill_list_texts:one:unreadable', unchecked: true },
     ]);
+  });
+
+  it('reports a malformed record as not checked and still checks the next group', () => {
+    list('g1', '- web: W.', [null]);
+    list('g2', '- posting');
+    expect(checkSkillLists(groups, dataDir, Date.now())).toMatchObject([
+      { metric: 'skill_list_texts', todayValue: 1 },
+      { metric: 'skill_list_texts:one:unreadable', unchecked: true },
+    ]);
+  });
+
+  it('does not judge a group by the lists of a provider it only fell back to', () => {
+    list('g1', '- posting');
+    expect(checkSkillLists([{ ...groups[0]!, provider: 'codex' }], dataDir, Date.now())).toEqual([]);
   });
 
   it('is quiet when only intended names are bare, and for a list older than the window', () => {

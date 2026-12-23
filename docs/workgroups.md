@@ -201,8 +201,11 @@ mirror instead, which drops a pack's skills the next time it runs
 narrowed in `src/skill-overrides.ts`.
 
 `scripts/enable-agent-plugin.ts` prints what a plugin adds and each group's new
-total, and warns over the cap. The daily `scripts/fleet-drift.ts` reads each
-group's newest recorded list and files an issue when a skill lost its text that
+total, and warns over the cap. It measures a group by the newest list its own
+provider recorded since the host last started, against that provider's cap, and
+names the groups that have none. It reads Claude Code and Codex lists; agy and
+OpenCode groups are never measured. The daily `scripts/fleet-drift.ts` reads
+the same list and files an issue when a skill lost its text that
 `src/skill-overrides.ts` doesn't list by name on purpose.
 
 The codex-sync watcher (`nanoclaw-codex-sync`) runs as its own long-lived

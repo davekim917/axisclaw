@@ -1,7 +1,7 @@
 /**
- * What Claude Code shows an agent as its skill list, read from the sessions that recorded it. The list is capped by
- * characters: over the cap Claude Code keeps every name and drops texts, starting with the skills used least, so an
- * agent no longer knows when to load those.
+ * What Claude Code or Codex shows an agent as its skill list, read from the sessions that recorded it. Each caps the
+ * list. Over the cap Claude Code keeps every name and drops texts, starting with the skills used least, and Codex
+ * shortens every text, so an agent no longer knows when to load those.
  */
 import fs from 'node:fs';
 import path from 'node:path';
@@ -9,19 +9,23 @@ import path from 'node:path';
 import Database from 'better-sqlite3';
 import { parse as parseYaml } from 'yaml';
 
+import { sessionCodexHomes } from '../../src/codex-accounts.js';
 import { readContainerConfig } from '../../src/container-config.js';
 import { effectiveExcludePlugins, isExcludedPluginPath, splitExcludedPlugins } from '../../src/plugin-exclusions.js';
 import { pluginAllowedForWorkgroup, type PluginPolicy } from '../../src/plugin-scopes.js';
+import { resolveProviderName } from '../../src/db/container-configs.js';
+import { CODEX_MODEL_CONTEXT_WINDOW } from '../../src/providers/codex.js';
 import { CLAUDE_CODE_PROJECTS_DIR } from '../../src/session-manager.js';
 import { SKILL_OVERRIDES } from '../../src/skill-overrides.js';
 
 /** Measured: 1% of the model's context window, which on this fleet's models lists end at. */
 export const SKILL_LIST_CHAR_CAP = 30_000;
+/** Codex's own budget is 2% of the context window, counted at four bytes a token. */
+export const CODEX_SKILL_LIST_CHAR_CAP = CODEX_MODEL_CONTEXT_WINDOW * 0.02 * 4;
 /** Claude Code cuts one skill's text here whatever room is left. */
 const SKILL_TEXT_CHAR_CAP = 1_536;
 /** The list is written near the start of a transcript. */
 const TRANSCRIPT_HEAD_BYTES = 4 * 1024 * 1024;
-const TRANSCRIPTS_TRIED = 8;
 
 export interface ListedSkill {
   name: string;
@@ -32,6 +36,7 @@ export interface ListedSkill {
 export interface SkillListing {
   at: string;
   chars: number;
+  cap: number;
   skills: ListedSkill[];
 }
 
@@ -40,6 +45,12 @@ export interface ListedGroup {
   folder: string;
   workgroupId: string | null;
   excludePlugins: string[];
+  provider: string;
+  /**
+   * When the host last started: a list from before it can hold skills and settings that no longer apply. Infinite when
+   * no start is recorded, so no list counts.
+   */
+  hostStartedMs: number;
 }
 
 /** The recorded list is not in the shape this file reads, so nothing about it is known. */
@@ -78,7 +89,7 @@ function readHead(file: string): string {
   }
 }
 
-function listingIn(file: string): SkillListing | null {
+function claudeListing(file: string): SkillListing | null {
   for (const line of readHead(file).split('\n')) {
     if (!line.includes('"skill_listing"')) continue;
     let row: { timestamp?: unknown; attachment?: { type?: unknown; skillCount?: unknown }; rendered?: unknown };
@@ -100,36 +111,105 @@ function listingIn(file: string): SkillListing | null {
         `${file}: read ${skills.length} skills where the record counts ${String(row.attachment.skillCount)}`,
       );
     }
-    return { at: String(row.timestamp), chars: text.length, skills };
+    return { at: String(row.timestamp), chars: text.length, cap: SKILL_LIST_CHAR_CAP, skills };
   }
   return null;
 }
 
+function codexListing(file: string): SkillListing | null {
+  for (const line of readHead(file).split('\n')) {
+    if (!line.includes('<skills_instructions>')) continue;
+    let row: { timestamp?: unknown; payload?: { role?: unknown; content?: { text?: unknown }[] } };
+    try {
+      row = JSON.parse(line) as typeof row;
+    } catch (error) {
+      if (!(error instanceof SyntaxError)) throw error;
+      continue; // The last line of the head can be cut.
+    }
+    if (row.payload?.role !== 'developer' || !Array.isArray(row.payload.content)) continue;
+    const text = row.payload.content.map((block) => String(block.text ?? '')).join('\n');
+    const list = /<skills_instructions>[\s\S]*?\n### Available skills\n([\s\S]*?)\n?<\/skills_instructions>/.exec(
+      text,
+    )?.[1];
+    const lines = list?.split('\n') ?? [];
+    const skills = lines.flatMap((entry) => {
+      const match = /^- (\S+): (.*)\(file: [^()]+\)$/.exec(entry);
+      return match ? [{ name: match[1]!, hasText: match[2]!.trim() !== '', chars: entry.length }] : [];
+    });
+    if (skills.length === 0 || skills.length !== lines.length) {
+      throw new UnknownListingFormat(`${file}: read ${skills.length} skills in ${lines.length} lines`);
+    }
+    return { at: String(row.timestamp), chars: listChars(skills), cap: CODEX_SKILL_LIST_CHAR_CAP, skills };
+  }
+  return null;
+}
+
+function claudeTranscripts(sessionDir: string): string[] {
+  const dir = path.join(sessionDir, '.claude-projects', CLAUDE_CODE_PROJECTS_DIR);
+  return (unlessGone(() => fs.readdirSync(dir)) ?? []).map((entry) => path.join(dir, entry));
+}
+
+function codexTranscripts(sessionDir: string): string[] {
+  return (unlessGone(() => sessionCodexHomes(sessionDir)) ?? []).flatMap((home) => {
+    const dir = path.join(home, 'sessions');
+    return (unlessGone(() => fs.readdirSync(dir, { recursive: true, encoding: 'utf-8' })) ?? []).map((entry) =>
+      path.join(dir, entry),
+    );
+  });
+}
+
+/** Where a provider records its lists. One that is not here records none this file can read. */
+const RECORDS: Readonly<
+  Record<string, { transcripts: (sessionDir: string) => string[]; listing: (file: string) => SkillListing | null }>
+> = {
+  claude: { transcripts: claudeTranscripts, listing: claudeListing },
+  codex: { transcripts: codexTranscripts, listing: codexListing },
+};
+
 /**
- * The list of the group's newest session that started since `sinceMs`, or null when no session did. Every session
- * records one, so sessions without any throw: Claude Code records it some other way now.
+ * The list of the newest session the group's own provider started since `sinceMs` and since the host's last start, or
+ * null when there is none or its date can't be read: a group that fell back to another provider also holds that one's
+ * lists. Every session records one, so sessions without any throw: the provider records it some other way now.
  */
-export function newestSkillListing(dataDir: string, groupId: string, sinceMs: number): SkillListing | null {
-  const groupDir = path.join(dataDir, 'v2-sessions', groupId);
-  const transcripts: { file: string; born: number }[] = [];
+export function newestSkillListing(
+  dataDir: string,
+  group: Pick<ListedGroup, 'id' | 'provider' | 'hostStartedMs'>,
+  sinceMs = 0,
+): SkillListing | null {
+  const records = RECORDS[group.provider];
+  if (!records) return null;
+  const groupDir = path.join(dataDir, 'v2-sessions', group.id);
+  const since = Math.max(sinceMs, group.hostStartedMs);
+  let read = 0;
+  let listed = false;
+  let newest: SkillListing | null = null;
   for (const session of unlessGone(() => fs.readdirSync(groupDir)) ?? []) {
-    const dir = path.join(groupDir, session, '.claude-projects', CLAUDE_CODE_PROJECTS_DIR);
     if (!session.startsWith('sess-')) continue;
-    for (const entry of unlessGone(() => fs.readdirSync(dir)) ?? []) {
-      if (!entry.endsWith('.jsonl')) continue;
-      const file = path.join(dir, entry);
+    for (const file of records.transcripts(path.join(groupDir, session))) {
+      if (!file.endsWith('.jsonl')) continue;
       const stat = fs.lstatSync(file, { throwIfNoEntry: false });
-      if (stat?.isFile() && stat.birthtimeMs >= sinceMs) transcripts.push({ file, born: stat.birthtimeMs });
+      if (!stat?.isFile() || !(stat.birthtimeMs >= since)) continue;
+      const listing = unlessGone(() => readRecord(records.listing, file));
+      if (fs.existsSync(file)) read += 1;
+      if (listing === null) continue;
+      listed = true;
+      // Codex sessions are copied between account homes, so a file can be newer than the list in it.
+      const at = Date.parse(listing.at);
+      if (at >= since && (newest === null || at > Date.parse(newest.at))) newest = listing;
     }
   }
-  transcripts.sort((a, b) => b.born - a.born);
-  const tried = transcripts.slice(0, TRANSCRIPTS_TRIED).filter(({ file }) => fs.existsSync(file));
-  for (const { file } of tried) {
-    const listing = unlessGone(() => listingIn(file));
-    if (listing) return listing;
+  if (read > 0 && !listed) throw new UnknownListingFormat(`no skill list in ${read} transcripts`);
+  return newest;
+}
+
+/** A record whose fields are not the shapes read here is an unknown format, not a crash. */
+function readRecord(listing: (file: string) => SkillListing | null, file: string): SkillListing | null {
+  try {
+    return listing(file);
+  } catch (error) {
+    if (error instanceof TypeError) throw new UnknownListingFormat(`${file}: ${error.message}`, { cause: error });
+    throw error;
   }
-  if (tried.length > 0) throw new UnknownListingFormat(`no skill list in the newest ${tried.length} transcripts`);
-  return null;
 }
 
 export function listedGroups(dataDir: string): ListedGroup[] {
@@ -137,19 +217,24 @@ export function listedGroups(dataDir: string): ListedGroup[] {
   try {
     // An install that has not run its migrations yet has no groups.
     if (!db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'agent_groups'").get()) return [];
+    const { started } = db.prepare('SELECT MAX(started_at) AS started FROM host_instances').get() as {
+      started: string | null;
+    };
     const rows = db
       .prepare(
         `SELECT g.id, g.folder, g.workgroup_id AS workgroupId, w.exclude_plugins AS inherited
            FROM agent_groups g LEFT JOIN workgroups w ON w.id = g.workgroup_id ORDER BY g.folder`,
       )
       .all() as { id: string; folder: string; workgroupId: string | null; inherited: string | null }[];
-    return rows.map(({ inherited, ...group }) => ({
-      ...group,
-      excludePlugins: effectiveExcludePlugins(
-        JSON.parse(inherited ?? '[]') as string[],
-        readContainerConfig(group.folder).excludePlugins,
-      ),
-    }));
+    return rows.map(({ inherited, ...group }) => {
+      const config = readContainerConfig(group.folder);
+      return {
+        ...group,
+        excludePlugins: effectiveExcludePlugins(JSON.parse(inherited ?? '[]') as string[], config.excludePlugins),
+        provider: resolveProviderName(null, config.provider),
+        hostStartedMs: started === null ? Infinity : Date.parse(started),
+      };
+    });
   } finally {
     db.close();
   }
@@ -206,7 +291,10 @@ export interface PluginEntries {
   entries: readonly ListedSkill[];
 }
 
-/** One line per group the plugin reaches: what its list holds with this plugin's entries, against the cap. */
+/**
+ * One line per group the plugin reaches: what its list holds with this plugin's entries, against its provider's cap.
+ * Groups with no list to measure share the last line.
+ */
 export function pluginListImpact(
   plugin: string,
   sources: readonly PluginEntries[],
@@ -216,20 +304,28 @@ export function pluginListImpact(
   replaced: readonly ListedSkill[] = [],
 ): string[] {
   const names = new Set([...sources.flatMap(({ entries }) => entries), ...replaced].map((entry) => entry.name));
-  return groups.flatMap((group) => {
+  const unmeasured: string[] = [];
+  const lines = groups.flatMap((group) => {
     const excluded = splitExcludedPlugins(group.excludePlugins);
     const reaching = sources.filter(({ source }) => !isExcludedPluginPath(source, excluded));
     if (!pluginAllowedForWorkgroup(plugin, group.workgroupId, policy.plugins)) return [];
-    if (reaching.length === 0 || group.listing === null) return [];
+    if (reaching.length === 0) return [];
+    if (group.listing === null) {
+      unmeasured.push(`${group.folder} (${group.provider})`);
+      return [];
+    }
     const added = listChars(reaching.flatMap(({ entries }) => entries));
-    const { chars, skills } = group.listing;
+    const { chars, cap, skills } = group.listing;
     const already = listChars(skills.filter((s) => names.has(s.name)));
     const total = chars - already + added;
     const lost = lostTexts(group.listing).filter((name) => !names.has(name)).length;
-    const over = total > SKILL_LIST_CHAR_CAP || lost > 0;
+    const over = total > cap || lost > 0;
     return [
-      `${over ? 'WARNING ' : ''}${group.folder}: at least ${total} of ${SKILL_LIST_CHAR_CAP} characters` +
+      `${over ? 'WARNING ' : ''}${group.folder}: at least ${total} of ${cap} characters` +
         (lost > 0 ? `, and ${lost} other skills already lost their text` : ''),
     ];
   });
+  return unmeasured.length === 0
+    ? lines
+    : [...lines, `not measured, no list of their own provider since the host last started: ${unmeasured.join(', ')}`];
 }
