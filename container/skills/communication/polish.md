@@ -1,7 +1,7 @@
 # Polish
 
-Read `/workspace/plugins/humanizer/SKILL.md` and follow it, for one pass over the finished text. It is not registered
-as a skill, so open it by path.
+Read `/workspace/plugins/humanizer/SKILL.md` (`~/plugins/humanizer/SKILL.md` in a session on the host) and follow it,
+for one pass over the finished text. It is not registered as a skill, so open it by path.
 
 Skip it for code, commit messages, your own chat replies, and short factual notes that already read plainly. A second
 pass after a small edit isn't needed.

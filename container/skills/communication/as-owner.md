@@ -3,7 +3,7 @@
 The owner's voice, readers and posting rules are private, so they are kept outside this skill. Find them:
 
 ```bash
-ls /workspace/plugins/slack-as-*/skills/slack-as-*/SKILL.md
+ls {/workspace,"$HOME"}/plugins/slack-as-*/skills/slack-as-*/SKILL.md 2>/dev/null || true
 ```
 
 **One is listed:** read it end to end before you read their Slack or write a word, and follow it. It says how they
