@@ -52,20 +52,21 @@ function hostPathCandidates(hostPath: string): string[] {
 
 /**
  * Whether `candidate` equals, contains, or lies inside ANY session's staged read-only OpenCode config directory
- * (`opencode-config` or `opencode2-config` under `<sessionsRoot>/<group>/.context/<session>.state`). An allowlisted
- * writable mount cannot reach another session's staged config or a leftover config on a spawn that withheld its own.
+ * (`opencode2-config`, or the `opencode-config` an adopted container can still have mounted, under
+ * `<sessionsRoot>/<group>/.context/<session>.state`). An allowlisted writable mount cannot reach another session's
+ * staged config or a leftover config on a spawn that withheld its own.
  */
 function overlapsStagedOpenCodeConfigPath(candidate: string, sessionsRoot: string): boolean {
   if (candidate === sessionsRoot || isInside(sessionsRoot, candidate)) return true;
   if (!isInside(candidate, sessionsRoot)) return false;
   const segments = path.relative(sessionsRoot, candidate).split(path.sep);
-  // A group root is an ancestor of both staging directories.
+  // A group root is an ancestor of the staging directory.
   if (segments.length === 1) return true;
   if (segments[1] !== '.context') return false;
   if (segments.length === 2) return true;
   if (!segments[2].endsWith('.state')) return false;
   if (segments.length === 3) return true;
-  return segments[3] === 'opencode-config' || segments[3] === 'opencode2-config';
+  return segments[3] === 'opencode2-config' || segments[3] === 'opencode-config';
 }
 
 export function pinMountSources(

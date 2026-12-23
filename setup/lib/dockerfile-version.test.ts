@@ -69,7 +69,7 @@ describe('Dockerfile provider version parsing', () => {
   it.each([
     ['CLAUDE_CODE_VERSION', '2.1.250', '"@anthropic-ai/claude-code@${CLAUDE_CODE_VERSION}"'],
     ['CODEX_VERSION', '0.150.1', '"@openai/codex@${CODEX_VERSION}"'],
-    ['OPENCODE_VERSION', '1.18.23', '"opencode-ai@${OPENCODE_VERSION}"'],
+    ['OPENCODE2_VERSION', '2.5.1', '"@opencode/cli@${OPENCODE2_VERSION}"'],
   ])('uses the final %s declaration before its real install', (name, version, packageText) => {
     const latest = `FROM node:22\nARG ${name}=latest\nARG ${name}=${version}\nRUN pnpm install -g ${packageText}\n`;
     expect(effectiveDockerArgBeforeFinalRun(latest, name, packageText)).toBe(version);

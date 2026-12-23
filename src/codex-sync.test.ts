@@ -473,11 +473,11 @@ describe('discoverCodexAgentTargets', () => {
         path.join(groupsDir, 'acme-optout', 'container.json'),
         JSON.stringify({ provider: 'claude', codexHostAuth: false }),
       );
-      // provider=opencode, which never carried the key at all
+      // provider=opencode2, which never carried the key at all
       fs.mkdirSync(path.join(groupsDir, 'acme-opencode'));
       fs.writeFileSync(
         path.join(groupsDir, 'acme-opencode', 'container.json'),
-        JSON.stringify({ provider: 'opencode' }),
+        JSON.stringify({ provider: 'opencode2' }),
       );
       // malformed container.json → skipped, no throw. A readable config is still
       // what makes a directory a group.

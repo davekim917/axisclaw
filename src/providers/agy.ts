@@ -22,7 +22,7 @@ import { materializeTemplateSkills } from '../group-skills.js';
 import { builtInNanoclawMcpEnv } from '../nanoclaw-mcp-env.js';
 import { hostInboundDirFor } from '../modules/mailbox/host-inbound.js';
 import { sessionHostStateDirFor } from '../session-manager.js';
-import { collectSiblingSupportDirs } from '../opencode-sync.js';
+import { log } from '../log.js';
 import { resolvePluginServer } from '../plugin-mcp.js';
 import { effectiveExcludePlugins, splitExcludedPlugins } from '../plugin-exclusions.js';
 import { loadPluginScopes, packedPlugins, pluginAllowedForWorkgroup, scopedPluginNames } from '../plugin-scopes.js';
@@ -34,7 +34,6 @@ import {
   type DiscoveredSkill,
 } from '../plugin-skill-discovery.js';
 import { agyLoginForSpawn, writeSessionAgyLogin } from './agy-login.js';
-import { skillLinkCopyAllowed } from './opencode.js';
 import { registerProviderContainerConfig, type VolumeMount } from './provider-container-registry.js';
 
 export const AGY_CHANNEL_DEFAULT_ENV = {
@@ -131,6 +130,23 @@ export function renderAgyMcpConfig(
   return JSON.stringify({ mcpServers: merged }, null, 2) + '\n';
 }
 
+/**
+ * Whether a link in a host skill tree may be dereferenced into a container copy. A plugin link can be repointed at any
+ * time, so containment is decided at copy time, on a separator boundary.
+ */
+function skillLinkCopyAllowed(link: string, roots: readonly string[]): boolean {
+  const resolved = resolveRealPath(link);
+  // Dangling: a stale link must not wedge the spawn.
+  if (resolved === null) return false;
+  if (!roots.some((root) => isWithinResolvedRoot(resolved, root))) {
+    log.warn('Skill link resolves outside its plugin repository; not copying it', { link, resolved });
+    return false;
+  }
+  // A FIFO, socket or device node passes containment and then makes `cpSync` throw, failing the whole spawn.
+  const targetStat = fs.statSync(resolved, { throwIfNoEntry: false });
+  return targetStat !== undefined && (targetStat.isFile() || targetStat.isDirectory());
+}
+
 function copyContainedTree(source: string, dest: string, roots: readonly string[]): void {
   fs.rmSync(dest, { recursive: true, force: true });
   fs.cpSync(source, dest, {
@@ -157,6 +173,24 @@ function containedRoot(dir: string, pluginRoot: string): string | null {
   const root = resolveRealPath(pluginRoot);
   const resolved = resolveRealPath(dir);
   return root !== null && resolved !== null && isWithinResolvedRoot(resolved, root) ? root : null;
+}
+
+/**
+ * Non-skill child dirs beside the given skills, by name; a peer SKILL.md links to them. Only those inside `root`: a
+ * single-skill repo's skill dir is the repo itself, so what sits beside it is every other plugin.
+ */
+function siblingSupportDirs(skills: readonly DiscoveredSkill[], root: string): Map<string, string> {
+  const supportDirs = new Map<string, string>();
+  const byDir = [...skills].sort((a, b) => a.skillDir.localeCompare(b.skillDir));
+  for (const skillsRoot of new Set(byDir.map((skill) => path.dirname(skill.skillDir)))) {
+    for (const entry of fs.readdirSync(skillsRoot, { withFileTypes: true })) {
+      if (!entry.isDirectory() || entry.name.startsWith('.') || supportDirs.has(entry.name)) continue;
+      const dir = path.join(skillsRoot, entry.name);
+      if (fs.existsSync(path.join(dir, 'SKILL.md')) || containedRoot(dir, root) === null) continue;
+      supportDirs.set(entry.name, dir);
+    }
+  }
+  return supportDirs;
 }
 
 function renderAgySkills(
@@ -198,7 +232,7 @@ function renderAgySkills(
     acceptedByRoot.set(root, [...(acceptedByRoot.get(root) ?? []), skill]);
   }
   for (const [root, skills] of acceptedByRoot) {
-    for (const [name, { dir }] of collectSiblingSupportDirs(skills, [root])) {
+    for (const [name, dir] of siblingSupportDirs(skills, root)) {
       if (!fs.existsSync(path.join(skillsDir, name))) copyContainedTree(dir, path.join(skillsDir, name), [root]);
     }
   }

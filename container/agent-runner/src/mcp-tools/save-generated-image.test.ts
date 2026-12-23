@@ -56,7 +56,7 @@ describe('save_generated_image provider-scoped registration', () => {
     const registered: string[] = [];
     const record = (tools: McpToolDefinition[]) => registered.push(...tools.map((t) => t.tool.name));
 
-    for (const provider of ['claude', 'codex', 'opencode']) {
+    for (const provider of ['claude', 'codex', 'opencode2']) {
       registerSaveGeneratedImageTool(provider, record);
     }
     expect(registered).toEqual([]);

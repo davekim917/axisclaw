@@ -32,10 +32,6 @@
       "description": "Agent turns through the Codex CLI in the container",
       "tests": ["container/agent-runner/src/providers/codex-live-path.test.ts"]
     },
-    "provider-opencode": {
-      "description": "Agent turns through OpenCode in the container",
-      "tests": ["container/agent-runner/src/providers/opencode-live-path.test.ts"]
-    },
     "provider-opencode2": {
       "description": "OpenCode 2 CLI and promise client over authenticated loopback HTTP and SSE",
       "tests": [
@@ -118,7 +114,6 @@
     "@anthropic-ai/claude-agent-sdk": { "kind": "live", "paths": ["provider-claude"] },
     "@anthropic-ai/sdk": { "kind": "live", "paths": ["provider-claude"] },
     "@modelcontextprotocol/sdk": { "kind": "live", "paths": ["mcp-tools"] },
-    "@opencode-ai/sdk": { "kind": "live", "paths": ["provider-opencode"] },
     "@opencode/client": { "kind": "live", "paths": ["provider-opencode2"] },
     "zod": { "kind": "runtime" },
 
@@ -132,7 +127,6 @@
 
     "docker:claude-code": { "kind": "live", "paths": ["provider-claude"] },
     "docker:codex": { "kind": "live", "paths": ["provider-codex"] },
-    "docker:opencode": { "kind": "live", "paths": ["provider-opencode"] },
     "docker:opencode2": { "kind": "live", "paths": ["provider-opencode2"] },
     "docker:router-base": { "kind": "runtime" },
     "docker:router-ca-certificates": { "kind": "runtime" },

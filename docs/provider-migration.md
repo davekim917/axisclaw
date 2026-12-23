@@ -75,8 +75,8 @@ restart.
 
 ## OpenCode 2 (`opencode2`)
 
-`opencode2` runs OpenCode 2 and replaces OpenCode 1.x (`opencode`), which can
-no longer be selected (below). Before switching a group:
+`opencode2` runs OpenCode 2. It replaced OpenCode 1.x (`opencode`), which was
+removed (below). Before switching a group:
 
 1. The agent image must carry the `opencode2` CLI and the vendored models
    catalog (`container/opencode2-models.json.gz`, installed at
@@ -105,23 +105,20 @@ clears it. Each thread starts a fresh 2.x session; no history is imported.
 model, not the fallback's, and needs the grant entry above. The config writers
 refuse it, and a file that names it is skipped during an outage.
 
-OpenCode 1.x (`opencode`) is retired as a choice. `ncl groups config update
---provider opencode`, `ncl tasks repin --target-provider opencode` and
-`create_agent` refuse to move a group onto it and name `opencode2` instead, and
-a `DEFAULT_AGENT_PROVIDER=opencode` install default refuses to stamp a new
-group (`ncl groups create`, a template, a channel approval, `create_agent`
-without a provider) until it is changed. A
-group still on `opencode` keeps running and keeps its other settings
-editable; the 1.x binary stays in the image while the precheck fallback and the
-security-audit plugin use it.
+OpenCode 1.x (`opencode`) was removed: its provider, its CLI in the image and the
+host copies of its skills. Whatever still names `opencode` as a provider is refused
+with a message that names `opencode2`:
 
-Roll back to 1.x: revert the change that retired `opencode` as a choice and
-restart the host, then
+- a group's `container.json`, or a session stamped with it, at every spawn, before
+  any `providerFallback` is considered, so another provider never answers in its
+  place. After twenty minutes the owner gets the "can't start" alert with that message;
+- `ncl groups config update --provider`, `ncl tasks repin --target-provider` and
+  `create_agent`;
+- a `DEFAULT_AGENT_PROVIDER=opencode` install default, when it would stamp a new
+  group.
 
-```bash
-ncl groups config update --id <group-id> --provider opencode
-ncl groups restart --id <group-id>
-```
+Move such a group with the `opencode2` commands above. There is no way back to 1.x
+other than reverting the removal and rebuilding the image.
 
-The group's 1.x continuation was never touched by 2.x and resumes. Turns made
-on 2.x are not in 1.x history; the host's same-thread context covers them.
+`opencode` is still the word for OpenCode's model names: `ncl denied-models` rows, a
+plugin's `--deny opencode`, and OpenCode's skill rules.

@@ -4,7 +4,7 @@ import { log } from './log.js';
 import { HOST_MODEL_ENV, installDefaultModels } from './providers/default-models.js';
 
 /** The one ERROR line for a stored model the deny list drops (or cannot drop) at spawn. */
-export function logSpawnModelDenial(
+function logSpawnModelDenial(
   context: Record<string, unknown>,
   layer: string,
   model: string,

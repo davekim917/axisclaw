@@ -567,7 +567,7 @@ describe('test-only provider', () => {
     const texts = (writeSessionMessage as ReturnType<typeof vi.fn>).mock.calls.map(
       (c) => JSON.parse(c[2].content as string).text as string,
     );
-    expect(texts.filter((t) => t.includes("can no longer be selected; use 'opencode2'"))).toHaveLength(2);
+    expect(texts.filter((t) => t.includes("was removed; use 'opencode2'"))).toHaveLength(2);
     expect(await getAgentGroupByFolder('x')).toBeUndefined();
   });
 

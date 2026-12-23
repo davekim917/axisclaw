@@ -4,8 +4,8 @@
  * (`{ "version": 1, "plugins": { "<dir name>": ["<workgroup id>", ...] } }`) is delivered only to groups in those
  * workgroups; `excludePlugins` still applies. No file scopes nothing; an unparseable file throws so the spawn
  * aborts; an empty list scopes a plugin to no workgroup. Enforced on every path plugin content takes into a
- * container: the plugin mount, the composed ruleset, the subagent and OpenCode skill mirrors (which never copy a
- * scoped plugin), and the capabilities snapshot.
+ * container: the plugin mount, the composed ruleset, the subagent mirror (which never copies a scoped
+ * plugin), and the capabilities snapshot.
  *
  * Two optional keys keep an agent's skill list short. `skills` scopes a `container/skills` directory the same way.
  * `packs` (`{ "<plugin dir>": "<container skill>" }`) leaves a plugin mounted and readable but registers nothing in

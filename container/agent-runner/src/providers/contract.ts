@@ -16,8 +16,6 @@ export interface ProviderRuntimeContract {
     /** The mirror is the only skill delivery, so it also carries `user-invocable:false` helper skills. */
     mirrorIsSoleDelivery: boolean;
   };
-  /** `list_models` inventories this provider's slugs. */
-  modelListing: boolean;
   /** Rejects a malformed `change_model` slug before it persists; null where the provider has no slug form. */
   modelSlugPattern: RegExp | null;
 }
@@ -29,7 +27,6 @@ const PROVIDER_CONTRACTS: ReadonlyMap<string, ProviderRuntimeContract> = new Map
       turnSpeedTier: false,
       codexHome: 'peer',
       skills: { runtime: 'claude', nativePluginLoading: false, mirrorIsSoleDelivery: false },
-      modelListing: false,
       modelSlugPattern: null,
     },
     codex: {
@@ -41,23 +38,13 @@ const PROVIDER_CONTRACTS: ReadonlyMap<string, ProviderRuntimeContract> = new Map
       turnSpeedTier: true,
       codexHome: 'primary',
       skills: { runtime: 'codex', nativePluginLoading: true, mirrorIsSoleDelivery: false },
-      modelListing: false,
       modelSlugPattern: null,
-    },
-    opencode: {
-      channelDefaults: null,
-      turnSpeedTier: false,
-      codexHome: 'peer',
-      skills: { runtime: 'opencode', nativePluginLoading: false, mirrorIsSoleDelivery: true },
-      modelListing: true,
-      modelSlugPattern: OPENCODE_MODEL_SLUG_RE,
     },
     opencode2: {
       channelDefaults: null,
       turnSpeedTier: false,
       codexHome: 'peer',
       skills: { runtime: 'opencode', nativePluginLoading: false, mirrorIsSoleDelivery: true },
-      modelListing: false,
       modelSlugPattern: OPENCODE_MODEL_SLUG_RE,
     },
     agy: {
@@ -70,7 +57,6 @@ const PROVIDER_CONTRACTS: ReadonlyMap<string, ProviderRuntimeContract> = new Map
       codexHome: 'peer',
       // The host renders agy's skills into ~/.gemini/config/skills; agy loads no plugin skills itself.
       skills: { runtime: 'agy', nativePluginLoading: false, mirrorIsSoleDelivery: true },
-      modelListing: false,
       modelSlugPattern: null,
     },
     mock: {
@@ -78,17 +64,25 @@ const PROVIDER_CONTRACTS: ReadonlyMap<string, ProviderRuntimeContract> = new Map
       turnSpeedTier: false,
       codexHome: 'peer',
       skills: { runtime: 'claude', nativePluginLoading: false, mirrorIsSoleDelivery: false },
-      modelListing: false,
       modelSlugPattern: null,
     },
   } satisfies Record<string, ProviderRuntimeContract>),
 );
 
+/** OpenCode 1.x is gone: whatever still names it is refused, never run on something else. */
+export function removedProviderRefusal(provider: string | null | undefined): string | null {
+  if (provider?.trim().toLowerCase() !== 'opencode') return null;
+  return "Provider 'opencode' (OpenCode 1.x) was removed; use 'opencode2'.";
+}
+
 /** Names are matched the way the provider factory matches them: case-insensitively. */
 export function providerContract(name: string): ProviderRuntimeContract {
   const contract = PROVIDER_CONTRACTS.get(name.toLowerCase());
   if (!contract)
-    throw new Error(`No provider contract for: ${name}. Declared: ${[...PROVIDER_CONTRACTS.keys()].join(', ')}`);
+    throw new Error(
+      removedProviderRefusal(name) ??
+        `No provider contract for: ${name}. Declared: ${[...PROVIDER_CONTRACTS.keys()].join(', ')}`,
+    );
   return contract;
 }
 

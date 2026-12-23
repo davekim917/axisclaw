@@ -965,7 +965,7 @@ describe('checkEffectiveStackSafety', () => {
   it('a finding carries the effectiveStack metric and "unscannable" kind', () => {
     const g = path.join(groupsRoot(), 'kind-group');
     fs.mkdirSync(g, { recursive: true });
-    writeContainerJson(g, 'opencode');
+    writeContainerJson(g, 'opencode2');
     execFileSync('mkfifo', [path.join(g, 'AGENTS.md')]);
 
     const breaches = checkEffectiveStackSafety(groupsRoot());

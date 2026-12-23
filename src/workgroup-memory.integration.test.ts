@@ -104,7 +104,7 @@ interface Turn {
   agentGroupId: string;
   sessionId: string;
   messagingGroupId: string;
-  provider: 'claude' | 'codex' | 'opencode';
+  provider: 'claude' | 'codex' | 'opencode2';
   text: string;
   prompt: string;
   recall: {
@@ -129,7 +129,7 @@ function seedCentralScope(): void {
   );
   insertAgent.run('ag-a', 'House A Claude', 'house-a', 'claude', NOW, 'house-a');
   insertAgent.run('ag-a-codex', 'House A Codex', 'house-a-codex', 'codex', NOW, 'house-a');
-  insertAgent.run('ag-b', 'House B OpenCode', 'house-b', 'opencode', NOW, 'house-b');
+  insertAgent.run('ag-b', 'House B OpenCode', 'house-b', 'opencode2', NOW, 'house-b');
 
   const insertMessagingGroup = db.prepare(
     `INSERT INTO messaging_groups
@@ -199,7 +199,7 @@ function seedCentralScope(): void {
     'ag-b',
     'mg-other',
     'discord:999:888:777',
-    'opencode',
+    'opencode2',
     'active',
     'stopped',
     null,
@@ -242,7 +242,7 @@ async function writeTurn(
   messagingGroupId: string,
   text: string,
 ): Promise<Turn> {
-  const provider = agentGroupId === 'ag-a' ? 'claude' : agentGroupId === 'ag-a-codex' ? 'codex' : 'opencode';
+  const provider = agentGroupId === 'ag-a' ? 'claude' : agentGroupId === 'ag-a-codex' ? 'codex' : 'opencode2';
   const inserted = await writeSessionMessageIfNew(agentGroupId, sessionId, {
     id,
     kind: 'chat-sdk',
@@ -462,7 +462,7 @@ describe('workgroup memory end-to-end', () => {
     );
     const foreignChecksum = memoryTreeSha256(path.join(TEST_ROOT, 'workgroups', 'house-b', 'memory'));
     expect(new Set([claude.provider, codex.provider, other.provider])).toEqual(
-      new Set(['claude', 'codex', 'opencode']),
+      new Set(['claude', 'codex', 'opencode2']),
     );
 
     for (const sibling of [claude, codex]) {
@@ -484,7 +484,7 @@ describe('workgroup memory end-to-end', () => {
     const canon = path.join(TEST_ROOT, 'workgroups', 'house-a', 'memory');
     const foreignCanon = path.join(TEST_ROOT, 'workgroups', 'house-b', 'memory');
     const viewsRoot = path.join(TEST_ROOT, 'container-views');
-    const providers = ['claude', 'codex', 'opencode'] as const;
+    const providers = ['claude', 'codex', 'opencode2'] as const;
 
     for (const provider of providers) {
       const view = path.join(viewsRoot, provider, 'workspace', 'agent');

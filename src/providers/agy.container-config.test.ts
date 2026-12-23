@@ -277,6 +277,26 @@ describe('agy skills', () => {
   });
 });
 
+describe('agy skills: support folders', () => {
+  it('renders a folder beside a plugin’s skills, and never the plugins beside a single-skill repository', async () => {
+    const plugins = path.join(PLUGINS_HOME, 'plugins');
+    writeSkill(path.join(plugins, 'loom-kit', 'skills', 'weave'), 'weave');
+    fs.mkdirSync(path.join(plugins, 'loom-kit', 'skills', 'shared-notes'), { recursive: true });
+    fs.writeFileSync(path.join(plugins, 'loom-kit', 'skills', 'shared-notes', 'notes.md'), 'SHARED_NOTES');
+    writeSkill(path.join(plugins, 'solo-skill'), 'solo-skill');
+    fs.mkdirSync(path.join(plugins, 'other-tenant'), { recursive: true });
+    fs.writeFileSync(path.join(plugins, 'other-tenant', 'private.md'), 'OTHER_TENANT');
+    const sessionDir = newSession();
+    const skillsDir = path.join(sessionDir, '.host', 'agy-config', 'render', 'skills');
+
+    await getProviderContainerConfig('agy')!(ctx(sessionDir, [], []));
+
+    expect(fs.readFileSync(path.join(skillsDir, 'shared-notes', 'notes.md'), 'utf8')).toBe('SHARED_NOTES');
+    expect(fs.existsSync(path.join(skillsDir, 'solo-skill', 'SKILL.md'))).toBe(true);
+    expect(fs.existsSync(path.join(skillsDir, 'other-tenant'))).toBe(false);
+  });
+});
+
 describe('agy skills: packs', () => {
   it('renders none of a pack’s skills, only the selected skill that stands for it', async () => {
     writeSkill(path.join(PLUGINS_HOME, 'plugins', 'remotion-skills', 'skills', 'kit-one'), 'kit-one');

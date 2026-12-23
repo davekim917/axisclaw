@@ -188,7 +188,7 @@ export default {
       link.prompt = event.messageID;
       event.metadata = { ...event.metadata, nanoclawLaunch: link.step };
     });
-    const proxy = subprocessProxy(process.env.NANOCLAW_OPENCODE2_SUBPROCESS_PROXY_ENV, 'v2');
+    const proxy = subprocessProxy(process.env.NANOCLAW_OPENCODE2_SUBPROCESS_PROXY_ENV);
     await ctx.tool.hook('execute.before', ({ tool, input }) => {
       if (tool !== 'shell') return;
       const command = (input as Json | null)?.command;

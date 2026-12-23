@@ -76,11 +76,11 @@ describe('init-cli-agent', () => {
     initCliAgent(installRoot, 'codex');
     const configPath = path.join(installRoot, 'groups', FOLDER, 'container.json');
     const config = JSON.parse(fs.readFileSync(configPath, 'utf8')) as Record<string, unknown>;
-    fs.writeFileSync(configPath, JSON.stringify({ ...config, provider: 'opencode' }, null, 2) + '\n');
+    fs.writeFileSync(configPath, JSON.stringify({ ...config, provider: 'opencode2' }, null, 2) + '\n');
 
     initCliAgent(installRoot, 'codex');
-    expect(fileProvider(installRoot)).toBe('opencode');
-    expect(projectedProvider(installRoot)).toBe('opencode');
+    expect(fileProvider(installRoot)).toBe('opencode2');
+    expect(projectedProvider(installRoot)).toBe('opencode2');
   }, 60_000);
 
   it('leaves a reused group on the Claude its container.json boots, whatever this run picks', () => {
@@ -90,7 +90,7 @@ describe('init-cli-agent', () => {
     const { provider: _dropped, ...rest } = JSON.parse(fs.readFileSync(configPath, 'utf8')) as Record<string, unknown>;
     fs.writeFileSync(configPath, JSON.stringify(rest, null, 2) + '\n');
 
-    initCliAgent(installRoot, 'opencode');
+    initCliAgent(installRoot, 'opencode2');
     expect(fileProvider(installRoot)).toBeUndefined();
     expect(projectedProvider(installRoot)).toBeNull();
   }, 60_000);

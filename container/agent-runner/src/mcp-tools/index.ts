@@ -13,7 +13,7 @@ import './core.js';
 import './interactive.js';
 import './request-choice.js';
 import './agents.js';
-import { registerProviderSpecificSelfModTools } from './self-mod.js';
+import './self-mod.js';
 import './thread-search.js';
 import './git-worktrees.js';
 import './wiki-admission.js';
@@ -42,7 +42,6 @@ function log(msg: string): void {
 
 // This child process doesn't share the runner's config cache, and tool handlers call getConfig(): load it first.
 loadConfig();
-registerProviderSpecificSelfModTools();
 registerSaveGeneratedImageTool();
 registerPostAsOwnerTools();
 

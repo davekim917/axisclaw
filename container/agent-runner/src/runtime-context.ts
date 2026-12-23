@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto';
 
 export interface ActiveRuntimeContext {
-  provider: 'claude' | 'codex' | 'opencode' | 'opencode2' | 'agy';
+  provider: 'claude' | 'codex' | 'opencode2' | 'agy';
   model: string;
   effort: string | null;
 }

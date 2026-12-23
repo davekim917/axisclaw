@@ -636,7 +636,7 @@ describe('provider-aware vocabulary (codex)', () => {
 
 describe('provider-aware vocabulary (opencode)', () => {
   // OpenCode validates slug SHAPE (`<provider>/<id…>`), not an allowlist — the
-  // live catalog is huge and only enumerable in-container (list_models MCP).
+  // live catalog is huge and only enumerable in-container.
 
   it('accepts a provider-prefixed Go slug', () => {
     const r = parseMessageFlags('-m opencode-go/kimi-k2.7-code hi', 'opencode');

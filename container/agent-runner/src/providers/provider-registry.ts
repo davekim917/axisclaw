@@ -13,25 +13,14 @@ export type ProviderFactory = (options: ProviderOptions) => AgentProvider;
 
 const registry = new Map<string, ProviderFactory>();
 const testOnlyProviders = new Set<string>();
-const retiredProviders = new Map<string, string>();
 const schemaRegistry = new Map<string, z.ZodType>();
 
-/** `retiredFor` names the replacement: a retired provider still runs a group already on it, but cannot back a new one. */
-export function registerProvider(
-  name: string,
-  factory: ProviderFactory,
-  options: { testOnly?: boolean; retiredFor?: string } = {},
-): void {
+export function registerProvider(name: string, factory: ProviderFactory, options: { testOnly?: boolean } = {}): void {
   if (registry.has(name)) {
     throw new Error(`Provider already registered: ${name}`);
   }
   registry.set(name, factory);
   if (options.testOnly) testOnlyProviders.add(name);
-  if (options.retiredFor) retiredProviders.set(name, options.retiredFor);
-}
-
-export function retiredProviderReplacement(name: string): string | undefined {
-  return retiredProviders.get(name);
 }
 
 export function getProviderFactory(name: string): ProviderFactory {
@@ -48,7 +37,7 @@ export function listProviderNames(): string[] {
 }
 
 export function listSelectableProviderNames(): string[] {
-  return listProviderNames().filter((name) => !testOnlyProviders.has(name) && !retiredProviders.has(name));
+  return listProviderNames().filter((name) => !testOnlyProviders.has(name));
 }
 
 export function registerProviderConfigSchema(name: string, schema: z.ZodType): void {

@@ -14,7 +14,7 @@ registerResource({
   columns: [
     { name: 'date', type: 'string', description: 'UTC day (YYYY-MM-DD).' },
     { name: 'agent_group_id', type: 'string', description: 'Agent group the usage belongs to.' },
-    { name: 'provider', type: 'string', description: 'Agent provider (claude, codex, opencode, ...).' },
+    { name: 'provider', type: 'string', description: 'Agent provider (claude, codex, opencode2, ...).' },
     { name: 'model', type: 'string', description: 'Model id, or empty string when the turn reported none.' },
     {
       name: 'turns',

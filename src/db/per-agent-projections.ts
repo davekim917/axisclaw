@@ -771,7 +771,7 @@ export function buildCentralProjection(
         'ship_log',
         'tasks',
         'agent_group_capabilities',
-        // The agent's own row only; list_models reads it to mark the current model.
+        // The agent's own row only.
         'container_configs',
         // Operator blocklist, not tenant data: projected wholesale.
         'denied_models',

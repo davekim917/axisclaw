@@ -471,7 +471,7 @@ function sanitizeOutboundFilename(filename: string): string {
 export interface PollLoopConfig {
   provider: AgentProvider;
   /**
-   * Name of the provider (e.g. "claude", "codex", "opencode"). Used to key
+   * Name of the provider (e.g. "claude", "codex", "opencode2"). Used to key
    * the stored continuation per-provider so flipping providers doesn't
    * resurrect a stale id from a different backend.
    */
@@ -2561,7 +2561,7 @@ export async function processQuery(
 
   /**
    * Lower the turn level unless the provider holds accepted-but-unstarted work:
-   * a queuing provider (opencode) can reach `result` with a follow-up pending,
+   * a queuing provider (opencode2) can reach `result` with a follow-up pending,
    * and publishing idle across that gap lets a sweep kill the container. Asks
    * the PROVIDER, not `archivePrompts`, whose phantom merged entries would pin
    * every Claude session busy.

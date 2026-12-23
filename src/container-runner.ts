@@ -270,13 +270,8 @@ import {
   type VolumeMount,
 } from './providers/provider-container-registry.js';
 import { buildContainerCodexConfig, removeCodexRemoteCatalog } from './providers/codex.js';
-import {
-  OPENCODE_CONFIG_CONTAINER_PATH,
-  OPENCODE_XDG_CONTAINER_PATH,
-  OPENCODE_XDG_ENV,
-  stageOpenCodeXdg,
-} from './providers/opencode.js';
 import { withOpenCode2Headless } from './providers/opencode2.js';
+import { assertSelectableProvider } from './providers/provider-selection.js';
 import { getSessionClaudeMounts } from './session-claude-mounts.js';
 import { getAgentMailbox } from './mailbox/index.js';
 import {
@@ -1349,6 +1344,9 @@ async function spawnReservedContainer(caller: Session, guard?: WakeGuard): Promi
         process.env.NANOCLAW_CONTAINER_SPAWN_WORKGROUP_ALLOWLIST !== undefined ||
         (await spawnReadsConfigStrictly(session.agent_group_id)),
     );
+    // Before the fallback decision, which would otherwise run another provider for a group whose own is gone.
+    assertSelectableProvider(session.agent_provider);
+    assertSelectableProvider(spawnContainerConfig.provider);
     spawnWorkgroupId = await resolveWorkgroupIdAtSpawn(spawnAgentGroup, spawnContainerConfig);
     assertWorkgroupNetwork(
       spawnWorkgroupId,
@@ -4795,22 +4793,6 @@ export async function buildMounts(
     }
   }
 
-  // Staged OpenCode tree (default-model config, no credential) for every non-OpenCode container. Withheld on a
-  // host-state failure like the peer Codex stage: an agent that symlinked `/workspace/opencode-xdg` must not break its
-  // later spawns.
-  if (provider !== 'opencode') {
-    try {
-      mounts.push(...stageOpenCodeXdg(sessionDir(agentGroup.id, session.id)).mounts);
-    } catch (err) {
-      if (!isHostStateFailure(err)) throw err;
-      log.warn('OpenCode tree withheld from container (staging failed)', {
-        agentGroupId: agentGroup.id,
-        containerPath: OPENCODE_XDG_CONTAINER_PATH,
-        error: err.message,
-      });
-    }
-  }
-
   // Project source at /workspace/project (RO), as a selective allowlist that excludes .env, data/, groups/,
   // repo-tokens/, logs/ and bulky paths. scripts/ and prompts/ are INTENTIONALLY excluded (scripts/ exposes
   // credential path topology); keep them out without a specific need and a review of their contents.
@@ -5972,33 +5954,8 @@ export async function buildContainerArgs(
   args.push('-e', 'npm_config_store_dir=/workspace/agent/.pnpm-store');
   args.push('-e', 'pnpm_config_store_dir=/workspace/agent/.pnpm-store');
 
-  const providerEnv = { ...(providerContribution.env ?? {}) };
-  // A channel wiring (or an OpenCode fallback) replaces the OPENCODE_* selectors here rather than relying on
-  // duplicate Docker `-e` flags.
-  if (provider === 'opencode') {
-    const opencodeModel = activeChannelModel ?? (providerFallbackApplied ? containerConfig.model : undefined);
-    const opencodeEffort = activeChannelEffort ?? (providerFallbackApplied ? containerConfig.effort : undefined);
-    if (opencodeModel) {
-      providerEnv.OPENCODE_MODEL = opencodeModel;
-      const slash = opencodeModel.indexOf('/');
-      if (slash > 0) providerEnv.OPENCODE_PROVIDER = opencodeModel.slice(0, slash);
-    }
-    if (opencodeEffort) providerEnv.OPENCODE_EFFORT = opencodeEffort;
-  }
-  for (const [key, value] of Object.entries(providerEnv)) {
+  for (const [key, value] of Object.entries(providerContribution.env ?? {})) {
     args.push('-e', `${key}=${value}`);
-  }
-
-  // Keyed on the MOUNTS: an OpenCode session gets this env from its provider contribution, and a withheld staging
-  // must not be pointed at a path it has no mount for.
-  if (
-    provider !== 'opencode' &&
-    mounts.some((m) => m.containerPath === OPENCODE_XDG_CONTAINER_PATH) &&
-    mounts.some((m) => m.containerPath === OPENCODE_CONFIG_CONTAINER_PATH)
-  ) {
-    for (const [key, value] of Object.entries(OPENCODE_XDG_ENV)) {
-      args.push('-e', `${key}=${value}`);
-    }
   }
 
   // OneCLI gateway for EVERY container. ensureAgent must run first, or applyContainerConfig rejects the unknown

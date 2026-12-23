@@ -13,22 +13,18 @@
  * it needs to build the request: the host's precheck validates it before any
  * approval card and reports a rejection to the agent as a message.
  */
-import { getCentralDb } from '../central-db.js';
 import { deniedModelFor } from '../denied-models.js';
 import { writeMessageOut } from '../db/messages-out.js';
-import { getStickyEffort, getStickyModel, switchStickyModel } from '../modules/mailbox/index.js';
+import { switchStickyModel } from '../modules/mailbox/index.js';
 import { getConfig } from '../config.js';
 import { providerContract } from '../providers/contract.js';
 import {
   AGENT_CHANGE_MODEL_EFFORTS,
   agentChangeModelEffortsForProvider,
   isOpenCodeModelAlias,
-  modelBelongsToProvider,
-  resolveOpenCodeModelAlias,
   sessionPinVocabulary,
   supportedEffortsForModel,
 } from '../providers/model-vocabulary.js';
-import { clampOpenCodeEffort } from '../providers/opencode-custom-providers.js';
 import { registerTools } from './server.js';
 import { err, generateId, log, ok } from './tool-helpers.js';
 import type { McpToolDefinition } from './types.js';
@@ -138,140 +134,21 @@ export const addMcpServer: McpToolDefinition = {
   },
 };
 
-export function unavailableModelInventory(provider: string) {
-  if (providerContract(provider).modelListing) return null;
-  return ok(
-    `This is a ${provider} session. \`list_models\` inventories OpenCode slugs only and is not a ${provider} model catalog. ` +
-      'For an authorized request to change this channel default, call `set_channel_model` directly; the host validates the provider-specific model.',
-  );
-}
-
-export const listModels: McpToolDefinition = {
-  tool: {
-    name: 'list_models',
-    description:
-      "OpenCode-only model inventory for the session-scoped `change_model` tool. It returns OpenCode slugs reachable from this container's OpenCode config + env, grouped by upstream provider prefix (opencode-go/*, opencode/*, nvidia/*, etc.), minus any operator-denied slugs. Do NOT use it to validate or reject a channel-default request (`set_channel_model`): that host-side tool is provider-aware and must be called directly for an authorized request. Read-only, no approval needed.",
-    inputSchema: { type: 'object' as const, properties: {} },
-  },
-  async handler() {
-    const provider = getConfig().provider;
-    const unavailable = unavailableModelInventory(provider);
-    if (unavailable) return unavailable;
-
-    // `opencode models` is the live source of truth; the operator deny list is subtracted from it.
-    let opencodeOut: string;
-    try {
-      const proc = Bun.spawn(['opencode', 'models'], {
-        stdout: 'pipe',
-        stderr: 'pipe',
-      });
-      opencodeOut = await new Response(proc.stdout).text();
-      const exitCode = await proc.exited;
-      if (exitCode !== 0) {
-        const stderr = await new Response(proc.stderr).text();
-        return err(`opencode models exited ${exitCode}: ${stderr.trim() || 'no stderr'}`);
-      }
-    } catch (e) {
-      return err(`Failed to run opencode models: ${e instanceof Error ? e.message : String(e)}`);
-    }
-
-    const slugs = opencodeOut
-      .split('\n')
-      .map((l) => l.trim())
-      .filter((l) => l.length > 0 && !l.startsWith('#'));
-
-    const central = getCentralDb();
-    const runnerConfig = getConfig();
-    const agentGroupId = runnerConfig.agentGroupId;
-    if (!agentGroupId) return err('No agent group ID — container not properly initialized.');
-
-    // Missing projection tables on an older session must not kill the tool.
-    let config: { provider: string | null; model: string | null; effort: string | null } | undefined;
-    let deniedSet = new Set<string>();
-    if (central) {
-      try {
-        config = central
-          .prepare('SELECT provider, model, effort FROM container_configs WHERE agent_group_id = ?')
-          .get(agentGroupId) as typeof config;
-      } catch (e) {
-        log(`list_models: container_configs unavailable (${e instanceof Error ? e.message : String(e)})`);
-      }
-      const activeProvider = (runnerConfig.provider || config?.provider || '').trim().toLowerCase();
-      if (activeProvider) {
-        try {
-          const deniedRows = central
-            .prepare('SELECT slug FROM denied_models WHERE provider = ?')
-            .all(activeProvider) as Array<{ slug: string }>;
-          deniedSet = new Set(deniedRows.map((r) => r.slug));
-        } catch (e) {
-          log(`list_models: denied_models unavailable (${e instanceof Error ? e.message : String(e)})`);
-        }
-      }
-    }
-
-    const grouped: Record<string, string[]> = {};
-    let denied = 0;
-    for (const slug of slugs) {
-      if (deniedSet.has(slug)) {
-        denied++;
-        continue;
-      }
-      const sep = slug.indexOf('/');
-      const prefix = sep > 0 ? slug.slice(0, sep) : '(unknown)';
-      if (!grouped[prefix]) grouped[prefix] = [];
-      grouped[prefix].push(slug);
-    }
-
-    const activeProvider = (runnerConfig.provider || config?.provider || '').trim().toLowerCase() || null;
-    const envModel = process.env.OPENCODE_MODEL?.trim() || null;
-    const envEffort = process.env.OPENCODE_EFFORT?.trim() || null;
-    const rawStickyModel = getStickyModel();
-    const stickyModel =
-      rawStickyModel && activeProvider && modelBelongsToProvider(rawStickyModel, activeProvider)
-        ? rawStickyModel
-        : null;
-    const rawStickyEffort = getStickyEffort()?.trim() || undefined;
-    const rawEffectiveEffort =
-      rawStickyEffort ??
-      (runnerConfig.fallbackApplied
-        ? (runnerConfig.effort ?? envEffort)
-        : (envEffort ?? config?.effort ?? runnerConfig.effort ?? null));
-    const currentModel =
-      resolveOpenCodeModelAlias(
-        stickyModel ??
-          (runnerConfig.fallbackApplied
-            ? (runnerConfig.model ?? envModel)
-            : (envModel ?? config?.model ?? runnerConfig.model ?? undefined)),
-      ) ?? null;
-    const payload = {
-      provider: activeProvider,
-      current: {
-        model: currentModel,
-        effort: clampOpenCodeEffort(rawEffectiveEffort ?? undefined, currentModel ?? undefined),
-      },
-      total: slugs.length - denied,
-      denied,
-      grouped,
-    };
-    return ok(JSON.stringify(payload, null, 2));
-  },
-};
-
-const PROVIDER_EFFORT_HELP = (['claude', 'codex', 'opencode', 'agy'] as const)
+const PROVIDER_EFFORT_HELP = (['claude', 'codex', 'opencode2', 'agy'] as const)
   .map((p) => `${p}: ${agentChangeModelEffortsForProvider(p).join('|')}`)
   .join('; ');
 
 export const changeModel: McpToolDefinition = {
   tool: {
     name: 'change_model',
-    description: `Switch the model for YOUR session — exactly like the user's \`-m <slug>\` flag. Takes effect on your NEXT turn with NO container restart; this turn finishes on the current model. Session-scoped (does NOT change the group default — that's \`ncl groups config update\`). Use list_models first for valid slugs. Optional effort depends on the active provider and model (${PROVIDER_EFFORT_HELP}). The operator deny list is the only hard block.`,
+    description: `Switch the model for YOUR session — exactly like the user's \`-m <slug>\` flag. Takes effect on your NEXT turn with NO container restart; this turn finishes on the current model. Session-scoped (does NOT change the group default — that's \`ncl groups config update\`). Optional effort depends on the active provider and model (${PROVIDER_EFFORT_HELP}). The operator deny list is the only hard block.`,
     inputSchema: {
       type: 'object' as const,
       properties: {
         slug: {
           type: 'string',
           description:
-            'The model slug to switch to, e.g. "opencode-go/kimi-k2.7-code" (provider-prefixed for opencode). Run list_models for valid ids.',
+            'The model slug to switch to, e.g. "opencode-go/kimi-k2.7-code" (provider-prefixed on OpenCode).',
         },
         effort: {
           type: 'string',
@@ -307,12 +184,12 @@ export const changeModel: McpToolDefinition = {
     }
 
     // The pattern mirrors the host flag-parser's OPENCODE_VALID_MODEL_RE exactly (the container can't import it): a
-    // looser check lets malformed slugs persist, after which splitModelSlug silently drops the model.
+    // looser check lets a malformed slug persist as the sticky model.
     const slugPattern = providerContract(provider).modelSlugPattern;
     if (slugPattern && !slugPattern.test(slug) && !isOpenCodeModelAlias(slug)) {
       return err(
-        `"${slug}" is not a valid opencode model slug — use the provider-prefixed form ` +
-          `(e.g. opencode-go/kimi-k2.7-code, nvidia/moonshotai/kimi-k2.6). Run list_models for exact ids.`,
+        `"${slug}" is not a valid OpenCode model slug — use the provider-prefixed form ` +
+          `(e.g. opencode-go/kimi-k2.7-code, nvidia/moonshotai/kimi-k2.6).`,
       );
     }
 
@@ -333,9 +210,4 @@ export const changeModel: McpToolDefinition = {
   },
 };
 
-// `list_models` shells out to OpenCode, so it is registered only for that provider, after config loads.
 registerTools([installPackages, addMcpServer, changeModel]);
-
-export function registerProviderSpecificSelfModTools(provider: string = getConfig().provider): void {
-  if (providerContract(provider).modelListing) registerTools([listModels]);
-}

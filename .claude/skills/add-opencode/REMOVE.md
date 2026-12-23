@@ -1,11 +1,7 @@
-# Remove OpenCode provider
+# Take groups off OpenCode
 
-Idempotent — safe to run even if some steps were never applied. Reverses both the host (`src/providers/`) and container (`container/agent-runner/src/providers/`) trees, the agent-runner dependency, and the Dockerfile CLI install.
-
-## 1. Move active groups off OpenCode
-
-Before unregistering or deleting anything, list the groups and switch every
-group that still uses OpenCode through the container-config source of truth:
+The runtime is part of trunk and stays. Switch every group that uses it to another
+provider, then revoke what only OpenCode used.
 
 ```bash
 ncl groups list
@@ -13,97 +9,36 @@ ncl groups config update --id <group-id> --provider claude
 ncl groups restart --id <group-id>
 ```
 
-Do not hand-edit materialized `container.json` files or legacy
-`agent_groups.agent_provider` fields.
+Do not hand-edit the provider in `container.json` or the legacy
+`agent_groups.agent_provider` field.
 
-## 2. Delete the barrel import lines (both trees)
+Remove the group's entry from `NANOCLAW_OPENCODE2_MCP_GRANTS` in `.env`, and
+`NANOCLAW_OPENCODE_FLEET_SECRET` once no group uses OpenCode. The host reads
+`.env` only when it starts.
 
-Delete (do not comment out) the `import './opencode.js';` line from each barrel:
+## Delete a secret only when nothing names it
 
-- `src/providers/index.ts`
-- `container/agent-runner/src/providers/index.ts`
-
-This unregisters the provider from both `listProviderContainerConfigNames()` (host) and `listProviderNames()` (container).
-
-## 3. Delete the copied files (both trees)
-
-```bash
-rm -f src/providers/opencode.ts \
-      src/providers/opencode.container-config.test.ts \
-      src/providers/opencode-registration.test.ts \
-      src/opencode-dockerfile.test.ts \
-      container/agent-runner/src/providers/opencode.ts \
-      container/agent-runner/src/providers/mcp-to-opencode.ts \
-      container/agent-runner/src/providers/mcp-to-opencode.test.ts \
-      container/agent-runner/src/providers/opencode.factory.test.ts \
-      container/agent-runner/src/providers/opencode-registration.test.ts
-```
-
-## 4. Remove the agent-runner dependency
-
-`@opencode-ai/sdk` is an importable package in the container tree (agent-runner is a Bun package, not a pnpm workspace — use `bun remove`):
+A group whose own config or whose workgroup names a secret the vault no longer has
+cannot start, whatever its provider. For each OpenCode secret, find who names it, by
+name or by id:
 
 ```bash
-cd container/agent-runner && bun remove @opencode-ai/sdk && cd -
+onecli secrets list
+jq -r --arg n "<secret name>" --arg i "<secret id>" \
+  'select((.onecliSecrets // []) | any(. == $n or . == $i)) | input_filename' groups/*/container.json
+pnpm exec tsx scripts/q.ts data/v2.db "SELECT id, onecli_secrets FROM workgroups"
 ```
 
-## 5. Revert the Dockerfile CLI install
+An error from `jq` means it could not read one of the files and did not search the ones
+after it. Repair that file and search again before you delete anything.
 
-In `container/Dockerfile`, remove both OpenCode edits (skip whichever is already gone):
+1. Group: take the name out of `onecliSecrets` in `groups/<folder>/container.json`.
+2. Workgroup: set its list again without the name. This replaces the whole list; a
+   single comma (`--secrets ,`) empties it.
 
-**(a)** Delete the version ARG from the "Pin CLI versions" block:
+   ```bash
+   pnpm exec tsx scripts/set-workgroup-secrets.ts <workgroup-id> --secrets <the other names>
+   ```
 
-```dockerfile
-ARG OPENCODE_VERSION=<exact-version>
-```
-
-**(b)** Remove the OpenCode entry from the shared global CLI install block:
-
-```dockerfile
-"opencode-ai@${OPENCODE_VERSION}"
-```
-
-**(c)** Remove only the `opencode-ai` entries from the container
-`only-built-dependencies` and `allowBuilds` configuration. Leave every other
-CLI and build permission untouched.
-
-## 6. Unset OpenCode env vars
-
-Remove any OpenCode-specific lines you added to `.env` (`OPENCODE_PROVIDER`, `OPENCODE_MODEL`, `OPENCODE_SMALL_MODEL`, and `ANTHROPIC_BASE_URL` if no other integration uses it) if no other integration needs them, then re-sync to the container:
-
-```bash
-mkdir -p data/env && cp .env data/env/env
-```
-
-Agent-runner source is one shared read-only mount; there are no per-group
-source overlays to clean.
-
-## 7. Rebuild and restart
-
-Run from your NanoClaw project root:
-
-```bash
-pnpm run build && ./container/build.sh
-source setup/lib/install-slug.sh
-
-# macOS
-launchctl kickstart -k gui/$(id -u)/$(launchd_label)
-
-# Linux
-systemctl --user restart $(systemd_unit)
-```
-
-> If the rebuild still reports OpenCode after these steps, the buildkit COPY cache may be stale. Prune the builder and rebuild: `docker builder prune -f && ./container/build.sh`.
-
-## Verification
-
-After removal, the registration guards no longer apply (their files are gone). Confirm the provider is fully unwired:
-
-```bash
-grep -R "opencode.js" src/providers/index.ts container/agent-runner/src/providers/index.ts   # no output
-grep "@opencode-ai/sdk" container/agent-runner/package.json                                   # no output
-grep "opencode-ai" container/Dockerfile                                                        # no output
-```
-
-No group should still request `provider = 'opencode'`; step 1 moves every active
-group back to Claude before the provider is unregistered.
+3. Run the searches again. Only when neither they nor
+   `NANOCLAW_OPENCODE_FLEET_SECRET` name the secret: `onecli secrets delete --id <id>`.

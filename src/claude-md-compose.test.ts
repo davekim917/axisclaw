@@ -336,7 +336,7 @@ describe('standing instructions reach every provider identically', () => {
   // three. One persona file, composed into both generated docs, is the fix.
   const RULE = 'Never permanently delete an email.';
 
-  for (const provider of ['claude', 'codex', 'opencode']) {
+  for (const provider of ['claude', 'codex', 'opencode2']) {
     it(`puts the standing instructions in CLAUDE.md AND AGENTS.md for ${provider}`, async () => {
       const ag = group(`ag-reach-${provider}`, `reach-${provider}`);
       await seed(ag);
@@ -529,7 +529,7 @@ describe('AGENTS.md is never truncated', () => {
     writePersona(folder, Array.from({ length: 45 }, (_, i) => `## Filler ${i}\n\n${'x'.repeat(1000)}`).join('\n\n'));
   }
 
-  for (const provider of ['codex', 'opencode', 'claude']) {
+  for (const provider of ['codex', 'opencode2', 'claude']) {
     it(`does not truncate the document for ${provider}`, async () => {
       const ag = group(`ag-notrunc-${provider}`, `notrunc-${provider}`);
       await seed(ag);
@@ -639,7 +639,7 @@ describe('workgroup-scoped plugin rulesets (src/plugin-scopes.ts)', () => {
 
 describe("a pack's standing directive", () => {
   const SENTINEL = 'SENTINEL_PACK_DIRECTIVE_6d0f';
-  const PROVIDERS = ['claude', 'codex', 'opencode', 'opencode2', 'agy'];
+  const PROVIDERS = ['claude', 'codex', 'opencode2', 'agy'];
 
   /** What the provider's own instruction files hold after a spawn: agy reads a second, overflow file too. */
   async function delivered(provider: string, name: string, options: ComposeGroupClaudeMdOptions = {}): Promise<string> {
@@ -764,24 +764,21 @@ describe("sub-plugin always-on: the plugin's own always-on.md (OpenCode only)", 
     return fs.readFileSync(path.join(GROUPS_DIR, folder, 'AGENTS.md'), 'utf-8');
   }
 
-  it.each(['opencode', 'opencode2'])(
-    "injects every sub-plugin's own always-on.md into a %s group",
-    async (provider) => {
-      const homedirSpy = vi.spyOn(os, 'homedir').mockReturnValue(seedBootstrapPlugin(null));
-      try {
-        const ag = group(`ag-sub-${provider}`, `sub-${provider}`);
-        await seed(ag);
-        await composeGroupClaudeMd(ag, provider, {});
+  it("injects every sub-plugin's own always-on.md into an opencode2 group", async () => {
+    const homedirSpy = vi.spyOn(os, 'homedir').mockReturnValue(seedBootstrapPlugin(null));
+    try {
+      const ag = group('ag-sub-opencode2', 'sub-opencode2');
+      await seed(ag);
+      await composeGroupClaudeMd(ag, 'opencode2', {});
 
-        const doc = agentsDoc(ag.folder);
-        for (const sentinel of [ORCHESTRATE_SENTINEL, WWBD_SENTINEL, ROOTLEVEL_SENTINEL]) {
-          expect(doc).toContain(sentinel);
-        }
-      } finally {
-        homedirSpy.mockRestore();
+      const doc = agentsDoc(ag.folder);
+      for (const sentinel of [ORCHESTRATE_SENTINEL, WWBD_SENTINEL, ROOTLEVEL_SENTINEL]) {
+        expect(doc).toContain(sentinel);
       }
-    },
-  );
+    } finally {
+      homedirSpy.mockRestore();
+    }
+  });
 
   it("composes a single-plugin repo's ROOT always-on.md, with the operator override winning", async () => {
     // A repo we maintain must reach OpenCode without a NanoClaw-specific file,
@@ -803,7 +800,7 @@ describe("sub-plugin always-on: the plugin's own always-on.md (OpenCode only)", 
     try {
       const ag = group('ag-root-ruleset', 'root-ruleset');
       await seed(ag);
-      await composeGroupClaudeMd(ag, 'opencode', {});
+      await composeGroupClaudeMd(ag, 'opencode2', {});
       const doc = agentsDoc(ag.folder);
       expect(doc).toContain('SENTINEL_SOLO_ROOT_3a9c');
       expect(doc).toContain('SENTINEL_OVERRIDE_WINS_4d2f');
@@ -824,7 +821,7 @@ describe("sub-plugin always-on: the plugin's own always-on.md (OpenCode only)", 
       const ag = group('ag-root-excluded', 'root-excluded');
       await seed(ag);
       setExcludePlugins(ag.folder, ['solo']);
-      await composeGroupClaudeMd(ag, 'opencode', {});
+      await composeGroupClaudeMd(ag, 'opencode2', {});
       const doc = agentsDoc(ag.folder);
       expect(doc).not.toContain('SENTINEL_SOLO_EXCLUDED_8e4a');
       expect(doc).toContain(ORCHESTRATE_SENTINEL);
@@ -892,7 +889,7 @@ describe("sub-plugin always-on: the plugin's own always-on.md (OpenCode only)", 
       // an innocent reason. Excluding it by name leaves bootstrap's symlink as
       // the only route the sentinel could take — which is the route under test.
       setExcludePlugins(ag.folder, ['bootstrap-evil']);
-      await composeGroupClaudeMd(ag, 'opencode', {});
+      await composeGroupClaudeMd(ag, 'opencode2', {});
 
       const doc = agentsDoc(ag.folder);
       expect(doc).not.toContain('SENTINEL_HOST_SECRET_9f3e');
@@ -921,7 +918,7 @@ describe("sub-plugin always-on: the plugin's own always-on.md (OpenCode only)", 
     try {
       const ag = group('ag-sub-huge', 'sub-huge');
       await seed(ag);
-      await composeGroupClaudeMd(ag, 'opencode', {});
+      await composeGroupClaudeMd(ag, 'opencode2', {});
       const doc = agentsDoc(ag.folder);
       expect(doc).not.toContain('SENTINEL_HUGE_RULESET_8b1d');
       expect(doc).toContain(ORCHESTRATE_SENTINEL);
@@ -951,7 +948,7 @@ describe("sub-plugin always-on: the plugin's own always-on.md (OpenCode only)", 
     try {
       const ag = group('ag-sub-hardlink', 'sub-hardlink');
       await seed(ag);
-      await composeGroupClaudeMd(ag, 'opencode', {});
+      await composeGroupClaudeMd(ag, 'opencode2', {});
       const doc = agentsDoc(ag.folder);
       expect(doc).not.toContain('SENTINEL_HARDLINKED_SECRET_6e2a');
       // The escape is refused, not the feature.
@@ -986,7 +983,7 @@ describe("sub-plugin always-on: the plugin's own always-on.md (OpenCode only)", 
     try {
       const ag = group('ag-sub-order', 'sub-order');
       await seed(ag);
-      await composeGroupClaudeMd(ag, 'opencode', {});
+      await composeGroupClaudeMd(ag, 'opencode2', {});
 
       // Per READ, not globally: the composer reads one ruleset per sub-plugin,
       // so the sequence is realpath, open, realpath, open... What must never
@@ -1022,7 +1019,7 @@ describe("sub-plugin always-on: the plugin's own always-on.md (OpenCode only)", 
     try {
       const ag = group('ag-sub-noproc', 'sub-noproc');
       await seed(ag);
-      await composeGroupClaudeMd(ag, 'opencode', {});
+      await composeGroupClaudeMd(ag, 'opencode2', {});
       const doc = agentsDoc(ag.folder);
       // Every plugin ruleset is withheld — not just an escaping one.
       expect(doc).not.toContain(ORCHESTRATE_SENTINEL);
@@ -1050,7 +1047,7 @@ describe("sub-plugin always-on: the plugin's own always-on.md (OpenCode only)", 
     try {
       const ag = group('ag-sub-inrepo-link', 'sub-inrepo-link');
       await seed(ag);
-      await composeGroupClaudeMd(ag, 'opencode', {});
+      await composeGroupClaudeMd(ag, 'opencode2', {});
       expect(agentsDoc(ag.folder)).toContain('SENTINEL_IN_REPO_LINK_2c5a');
     } finally {
       homedirSpy.mockRestore();
@@ -1075,7 +1072,7 @@ describe("sub-plugin always-on: the plugin's own always-on.md (OpenCode only)", 
     try {
       const ag = group('ag-sub-nonplugin', 'sub-nonplugin');
       await seed(ag);
-      await composeGroupClaudeMd(ag, 'opencode', {});
+      await composeGroupClaudeMd(ag, 'opencode2', {});
       const doc = agentsDoc(ag.folder);
       expect(doc).not.toContain('SENTINEL_NOT_A_PLUGIN_8d3c');
       expect(doc).not.toContain('SENTINEL_NOT_A_PLUGIN_NESTED_5b7e');
@@ -1101,7 +1098,7 @@ describe("sub-plugin always-on: the plugin's own always-on.md (OpenCode only)", 
     try {
       const ag = group('ag-sub-codexmanifest', 'sub-codexmanifest');
       await seed(ag);
-      await composeGroupClaudeMd(ag, 'opencode', {});
+      await composeGroupClaudeMd(ag, 'opencode2', {});
       expect(agentsDoc(ag.folder)).toContain('SENTINEL_CODEX_MANIFEST_3f9a');
     } finally {
       homedirSpy.mockRestore();
@@ -1129,7 +1126,7 @@ describe("sub-plugin always-on: the plugin's own always-on.md (OpenCode only)", 
     try {
       const ag = group('ag-sub-badcodex', 'sub-badcodex');
       await seed(ag);
-      await composeGroupClaudeMd(ag, 'opencode', {});
+      await composeGroupClaudeMd(ag, 'opencode2', {});
       const doc = agentsDoc(ag.folder);
       for (const sentinel of [
         'SENTINEL_CODEX_BROKEN_7c1d',
@@ -1160,7 +1157,7 @@ describe("sub-plugin always-on: the plugin's own always-on.md (OpenCode only)", 
       const kept = group('ag-root-kept', 'root-kept');
       await seed(kept);
       setExcludePlugins(kept.folder, ['bootstrap/plugins/orchestrate']);
-      await composeGroupClaudeMd(kept, 'opencode', {});
+      await composeGroupClaudeMd(kept, 'opencode2', {});
       const keptDoc = agentsDoc(kept.folder);
       expect(keptDoc).not.toContain(ORCHESTRATE_SENTINEL);
       expect(keptDoc).toContain('SENTINEL_REPO_ROOT_RULES_6e2d');
@@ -1168,7 +1165,7 @@ describe("sub-plugin always-on: the plugin's own always-on.md (OpenCode only)", 
       const dropped = group('ag-root-dropped', 'root-dropped');
       await seed(dropped);
       setExcludePlugins(dropped.folder, ['bootstrap']);
-      await composeGroupClaudeMd(dropped, 'opencode', {});
+      await composeGroupClaudeMd(dropped, 'opencode2', {});
       expect(agentsDoc(dropped.folder)).not.toContain('SENTINEL_REPO_ROOT_RULES_6e2d');
     } finally {
       homedirSpy.mockRestore();
@@ -1201,7 +1198,7 @@ describe("sub-plugin always-on: the plugin's own always-on.md (OpenCode only)", 
       const ag = group('ag-sub-excluded', 'sub-excluded');
       await seed(ag);
       setExcludePlugins(ag.folder, ['bootstrap/plugins/orchestrate']);
-      await composeGroupClaudeMd(ag, 'opencode', {});
+      await composeGroupClaudeMd(ag, 'opencode2', {});
 
       const doc = agentsDoc(ag.folder);
       expect(doc).not.toContain(ORCHESTRATE_SENTINEL);
@@ -1219,7 +1216,7 @@ describe("sub-plugin always-on: the plugin's own always-on.md (OpenCode only)", 
       const ag = group('ag-sub-wg-excluded', 'sub-wg-excluded');
       await seed(ag);
       setExcludePlugins(ag.folder, ['bootstrap/plugins/wwbd']);
-      await composeGroupClaudeMd(ag, 'opencode', { workgroupExcludePlugins: ['bootstrap/plugins/orchestrate'] });
+      await composeGroupClaudeMd(ag, 'opencode2', { workgroupExcludePlugins: ['bootstrap/plugins/orchestrate'] });
 
       const doc = agentsDoc(ag.folder);
       expect(doc).not.toContain(ORCHESTRATE_SENTINEL);
@@ -1236,7 +1233,7 @@ describe("sub-plugin always-on: the plugin's own always-on.md (OpenCode only)", 
       const ag = group('ag-sub-container', 'sub-container');
       await seed(ag);
       setExcludePlugins(ag.folder, ['bootstrap/plugins']);
-      await composeGroupClaudeMd(ag, 'opencode', {});
+      await composeGroupClaudeMd(ag, 'opencode2', {});
 
       const doc = agentsDoc(ag.folder);
       expect(doc).not.toContain(ORCHESTRATE_SENTINEL);
@@ -1253,7 +1250,7 @@ describe("sub-plugin always-on: the plugin's own always-on.md (OpenCode only)", 
       const ag = group('ag-sub-repo', 'sub-repo');
       await seed(ag);
       setExcludePlugins(ag.folder, ['bootstrap']);
-      await composeGroupClaudeMd(ag, 'opencode', {});
+      await composeGroupClaudeMd(ag, 'opencode2', {});
 
       const doc = agentsDoc(ag.folder);
       for (const sentinel of [OVERRIDE_SENTINEL, ORCHESTRATE_SENTINEL, WWBD_SENTINEL, ROOTLEVEL_SENTINEL]) {
@@ -1284,7 +1281,7 @@ describe("sub-plugin always-on: the plugin's own always-on.md (OpenCode only)", 
     try {
       const ag = group('ag-sub-twin', 'sub-twin');
       await seed(ag);
-      await composeGroupClaudeMd(ag, 'opencode', {});
+      await composeGroupClaudeMd(ag, 'opencode2', {});
 
       const doc = agentsDoc(ag.folder);
       expect(doc).toContain(NESTED);
@@ -1312,7 +1309,7 @@ describe("sub-plugin always-on: the plugin's own always-on.md (OpenCode only)", 
       const ag = group('ag-sub-twin-excl', 'sub-twin-excl');
       await seed(ag);
       setExcludePlugins(ag.folder, ['bootstrap/plugins/twin']);
-      await composeGroupClaudeMd(ag, 'opencode', {});
+      await composeGroupClaudeMd(ag, 'opencode2', {});
 
       const doc = agentsDoc(ag.folder);
       expect(doc).not.toContain(NESTED);
@@ -1340,7 +1337,7 @@ describe("sub-plugin always-on: the plugin's own always-on.md (OpenCode only)", 
 });
 
 describe('default-on outcome reporting instruction parity', () => {
-  it.each(['claude', 'codex', 'opencode'])('adds the contract unless explicitly disabled (%s)', async (provider) => {
+  it.each(['claude', 'codex', 'opencode2'])('adds the contract unless explicitly disabled (%s)', async (provider) => {
     const enabled = group('ag-outcome-enabled', 'outcome-enabled');
     await seed(enabled);
     writePersona(enabled.folder, 'Existing independent review and approval authority remains.\n');
@@ -1511,7 +1508,7 @@ describe('plugin always-on.md ruleset deduplication', () => {
     try {
       const oc = group('ag-dedupe-opencode', 'dedupe-opencode');
       await seed(oc);
-      await composeGroupClaudeMd(oc, 'opencode', {});
+      await composeGroupClaudeMd(oc, 'opencode2', {});
       expect(countOccurrences(docOf(oc.folder), sentinel)).toBe(1);
       expect(countOccurrences(agentsDoc(oc.folder), sentinel)).toBe(1);
 
@@ -1579,13 +1576,13 @@ describe('plugin always-on.md ruleset deduplication', () => {
       const exclWorkflow = group('ag-dedupe-excl-workflow', 'dedupe-excl-workflow');
       await seed(exclWorkflow);
       setExcludePlugins(exclWorkflow.folder, ['bootstrap/plugins/workflow']);
-      await composeGroupClaudeMd(exclWorkflow, 'opencode', {});
+      await composeGroupClaudeMd(exclWorkflow, 'opencode2', {});
       expect(countOccurrences(agentsDoc(exclWorkflow.folder), sentinel)).toBe(1);
 
       const exclAgents = group('ag-dedupe-excl-agents', 'dedupe-excl-agents');
       await seed(exclAgents);
       setExcludePlugins(exclAgents.folder, ['bootstrap/plugins/workflow-agents']);
-      await composeGroupClaudeMd(exclAgents, 'opencode', {});
+      await composeGroupClaudeMd(exclAgents, 'opencode2', {});
       expect(countOccurrences(agentsDoc(exclAgents.folder), sentinel)).toBe(1);
     } finally {
       homedirSpy.mockRestore();
@@ -1600,7 +1597,7 @@ describe('plugin always-on.md ruleset deduplication', () => {
     try {
       const ag = group('ag-dedupe-distinct', 'dedupe-distinct');
       await seed(ag);
-      await composeGroupClaudeMd(ag, 'opencode', {});
+      await composeGroupClaudeMd(ag, 'opencode2', {});
       const doc = agentsDoc(ag.folder);
       expect(countOccurrences(doc, first)).toBe(1);
       expect(countOccurrences(doc, second)).toBe(1);
@@ -1617,7 +1614,7 @@ describe('plugin always-on.md ruleset deduplication', () => {
     try {
       const ag = group('ag-dedupe-override', 'dedupe-override');
       await seed(ag);
-      await composeGroupClaudeMd(ag, 'opencode', {});
+      await composeGroupClaudeMd(ag, 'opencode2', {});
       expect(countOccurrences(docOf(ag.folder), sentinel)).toBe(1);
       expect(countOccurrences(agentsDoc(ag.folder), sentinel)).toBe(1);
     } finally {
@@ -1633,7 +1630,7 @@ describe('plugin always-on.md ruleset deduplication', () => {
     try {
       const ag = group('ag-dedupe-crlf', 'dedupe-crlf');
       await seed(ag);
-      await composeGroupClaudeMd(ag, 'opencode', {});
+      await composeGroupClaudeMd(ag, 'opencode2', {});
       const doc = agentsDoc(ag.folder);
       expect(countOccurrences(doc, line1)).toBe(1);
       expect(countOccurrences(doc, line2)).toBe(1);
@@ -1663,7 +1660,7 @@ describe('plugin always-on.md ruleset deduplication', () => {
     try {
       const ag = group('ag-dedupe-order', 'dedupe-order');
       await seed(ag);
-      await composeGroupClaudeMd(ag, 'opencode', {});
+      await composeGroupClaudeMd(ag, 'opencode2', {});
       const doc = agentsDoc(ag.folder);
       expect(countOccurrences(doc, dupSentinel)).toBe(1);
       expect(doc.indexOf(dupSentinel)).toBeLessThan(doc.indexOf(middleSentinel));

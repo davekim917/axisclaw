@@ -8,7 +8,7 @@ description: Enable a ~/plugins/<name> plugin across all three container agent p
 Bring a plugin in `~/plugins/<name>` to **all three** container agent providers with
 parity. The container mount + `CLAUDE_PLUGINS_ROOT` already gives Claude groups any
 plugin that carries a Claude manifest — this skill closes the gaps that aren't
-automatic: missing manifests, the OpenCode skill mirror, and always-on activation on
+automatic: missing manifests, and always-on activation on
 Codex/OpenCode. Hook delivery is **conditional, and the condition is the manifest**:
 Claude always fires a plugin's SessionStart hook, Codex fires it only for a plugin it
 can register — one shipping `.codex-plugin/plugin.json` that declares a hook — and
@@ -22,9 +22,9 @@ manifest NanoClaw generated (never one the plugin's repo tracks). `Codex hooks:`
 is what the agent-runner's own registration and trust code reports (run through Bun), so
 `bun` must be on PATH; without it the enabler stops before writing or retiring any Codex hook
 file (manifests generated earlier in the same run stay, and a re-run is idempotent).
-The one OpenCode exception is a module the runner itself lists in the OpenCode config's
-`plugin` array: the destructive guard and bootstrap's comment-rule feedback
-(`commentRulePlugins` in `container/agent-runner/src/providers/opencode.ts`).
+The one OpenCode exception is a module the host itself names in the container's OpenCode
+config: the destructive guard and bootstrap's comment-rule feedback
+(`src/providers/opencode2.ts`).
 
 ## Scope: containers by default; a host CLI only when the operator names it
 
@@ -66,10 +66,9 @@ second run added meanwhile.
 
 Limits to tell the operator, not discover later:
 
-- **Host OpenCode is not selectable yet.** The container mirror is written into
-  `~/.config/opencode/skill`, which host OpenCode also reads, so every plain run already
-  changes what host OpenCode sees and there is no `--host opencode`. Invoke-only skills
-  are left out of that mirror, so they do not reach host OpenCode at all.
+- **Host OpenCode is not selectable.** There is no `--host opencode`, and nothing here
+  writes to `~/.config/opencode`. Skill copies an older version left there (marked
+  `.nanoclaw-managed`) no longer update.
 - **Host Claude Code is the user scope.** A project or local install of the same plugin
   is left alone and does not count as already installed.
 - **A plugin denied for a runtime is skipped on that runtime's host CLI too.** The
@@ -100,13 +99,13 @@ Each provider reaches the plugin by its own path, all rooted at the `~/plugins` 
 
 | Plugin provides | Claude group | Codex group | OpenCode group |
 |---|---|---|---|
-| **Skills / commands** (`skills/<n>/SKILL.md`) | `.claude-plugin/plugin.json` + mount (`CLAUDE_PLUGINS_ROOT`) | native registration at spawn from the mount, needs `.codex-plugin/plugin.json` + `.agents/plugins/marketplace.json` | mirror → `~/.config/opencode/skill/` (no plugin loader) |
+| **Skills / commands** (`skills/<n>/SKILL.md`) | `.claude-plugin/plugin.json` + mount (`CLAUDE_PLUGINS_ROOT`) | native registration at spawn from the mount, needs `.codex-plugin/plugin.json` + `.agents/plugins/marketplace.json` | mirrored in the container at spawn, from the mount into `~/.agents/skills` (no plugin loader) |
 | **Always-on directive, plugin's own** | plugin SessionStart hook (auto, via `CLAUDE_PLUGINS_ROOT`) | plugin SessionStart hook (Codex fires plugin hooks; a hook that injects context delivers it natively) | composed from the plugin's own `always-on.md` → `AGENTS.md` — the only provider with no hook path |
 | **Always-on ruleset, operator override** (e.g. impeccable) | not composed — hook only | `~/plugins/<n>/.nanoclaw-always-on.md` → `AGENTS.md`. Only for a plugin we do NOT control — never alongside the plugin's own `always-on.md`, or the directive lands twice | same |
-| **Opt-out** | `excludePlugins` (drops mount) | `excludePlugins` (drops mount) + skip the ruleset | `excludePlugins` skips the **ruleset** (and, for `bootstrap`, the runner-listed comment-rule module) — skills stay. The mirror is synced globally, not per group |
-| **Sub-plugin opt-out** | `excludePlugins: ["<n>/plugins/<sub>"]` — dropped from the SDK `plugins:` list, so its skills, commands, SessionStart hook and guards do not load | not registered (`codex plugin add`), so no skills and no hook trust; skills mirror drops it too | its `always-on.md` is not composed, its skills leave both the `~/.agents/skills` mirror and the session XDG copy, and `bootstrap/plugins/comment-rule` also drops its runner-listed feedback module. A REPO-ROOT ruleset (the repo's own `always-on.md`, or your `.nanoclaw-always-on.md`) is the repo's directive and is NOT withheld by a sub-path entry — exclude the repo to withhold that |
-| **Pack** (one entry for many skills) | `packs` in `data/plugin-scopes.json`: files stay mounted, nothing in it registers, one container skill stands for it | same | same (the legacy OpenCode mirror drops it at its next run) |
-| **Workgroup scope** | `data/plugin-scopes.json`: mounts only in the listed workgroups | same, and the ruleset skips it elsewhere; the subagent mirror never copies it | the ruleset skips it elsewhere; the skill and subagent mirrors never copy it |
+| **Opt-out** | `excludePlugins` (drops mount) | `excludePlugins` (drops mount) + skip the ruleset | `excludePlugins` (drops mount, so its skills go too) + skip the ruleset (and, for `bootstrap`, the comment-rule module) |
+| **Sub-plugin opt-out** | `excludePlugins: ["<n>/plugins/<sub>"]` — dropped from the SDK `plugins:` list, so its skills, commands, SessionStart hook and guards do not load | not registered (`codex plugin add`), so no skills and no hook trust; skills mirror drops it too | its `always-on.md` is not composed, its skills leave the `~/.agents/skills` mirror, and `bootstrap/plugins/comment-rule` also drops its feedback module. A REPO-ROOT ruleset (the repo's own `always-on.md`, or your `.nanoclaw-always-on.md`) is the repo's directive and is NOT withheld by a sub-path entry — exclude the repo to withhold that |
+| **Pack** (one entry for many skills) | `packs` in `data/plugin-scopes.json`: files stay mounted, nothing in it registers, one container skill stands for it | same | same |
+| **Workgroup scope** | `data/plugin-scopes.json`: mounts only in the listed workgroups | same, and the ruleset skips it elsewhere; the subagent mirror never copies it | same, and the ruleset skips it elsewhere |
 
 So the only artifacts ever worth generating are: **(1)** the manifests a repo ships
 none of, and **(2)** a condensed always-on ruleset for a "mode" plugin **we do not
@@ -124,98 +123,18 @@ next spawn, and the enabler run is just a verification pass.
    directory the container mount reads. If the user cloned it elsewhere, have them
    move/clone it there first: `git clone <url> ~/plugins/<name>`.
 
-2. **Run the deterministic enabler** (generates the Claude/Codex manifests if missing,
-   re-syncs OpenCode skills, and classifies the plugin):
-
-   > **The OpenCode step is a FULL re-sync of every plugin, not a mirror of the one
-   > you named, and it has a delete pass.** Any skill directory carrying
-   > `.nanoclaw-managed` whose source plugin no longer exists under `~/plugins` is
-   > removed and does not come back — there is nothing left to re-sync it from.
-   > **You cannot tell from the mirror which entries would go.** A mirrored skill
-   > directory carries only a copied `SKILL.md` and a constant `.nanoclaw-managed`
-   > marker — no source path — so listing it identifies neither the supplying plugin
-   > nor the orphans. Preserve every managed entry instead:
-   >
-   > ```bash
-   > for d in ~/.local/share/opencode-*/skill ~/.config/opencode/skill; do
-   >   [ -d "$d" ] && cp -aL "$d" "$d.pre-sync-$(date +%Y%m%dT%H%M%S)"
-   > done
-   > ```
-   >
-   > **`-L` is load-bearing.** `syncSkillSymlinks` fills each mirrored skill with
-   > per-child symlinks into `~/plugins/<name>/…`, and `cp -a` implies `-d`
-   > (`--no-dereference`), so it archives the links rather than their contents. On a
-   > live mirror that is 11 symlinks and 2 real files versus 310 real files with `-L`.
-   >
-   > Then diff after the run to see what the sync removed, and restore anything you
-   > still want by re-cloning its plugin into `~/plugins` — a copy-back alone is
-   > pruned again on the next sync.
-   >
-   > One limit, and it is narrower than "unrecoverable": if a source plugin is ALREADY
-   > gone, its mirror's linked children are dangling and `cp -aL` exits non-zero on
-   > them — but it still copies every regular file it reaches, and a managed mirror
-   > always stores `SKILL.md` and `.nanoclaw-managed` as real files. So the skill's
-   > instructions survive; only the linked attachments (`scripts/`, `reference/`, …)
-   > are lost. Measured on an orphan with one dangling child:
-   >
-   > ```
-   > cp: cannot stat '.../demo/scripts': No such file or directory   # exit 1
-   > BACKUP/demo/SKILL.md            <- intact
-   > BACKUP/demo/.nanoclaw-managed   <- intact
-   > ```
-   >
-   > **Run it regardless and keep the result even though `cp` reports failure** — the
-   > next sync deletes the original, and this is the last copy of the instructions.
-   > Scoped mirrors (`~/.local/share/opencode-<group>/`) exist only for groups with
-   > their own dir; the rest share the global dir. Watch the case where a scoped dir
-   > still holds an `auth.json` left from the retired scoped-credential route: the
-   > sync treats it as a credential store and stops targeting the dir
-   > (`discoverOpenCodeXdgTargets`, `src/opencode-sync.ts`) while the container still
-   > prefers it, because `resolveOpenCodeSourcePaths` picks the scoped `skill/` dir
-   > purely on existence (`src/providers/opencode.ts`). That group then serves a frozen
-   > mirror — neither updated nor sharing the global one. Check for it before
-   > trusting a sync result:
-   >
-   > ```bash
-   > for d in ~/.local/share/opencode-*/; do
-   >   [ -d "$d/skill" ] && [ -e "$d/auth.json" ] && echo "STALE: $d"
-   > done
-   > ```
-   >
-   > Delete that `auth.json` (no container reads it any more; OpenCode keys live in the
-   > OneCLI vault) — the dir becomes a sync target again and nothing is lost. Do **not** just delete the `skill/` dir: it can also hold skills
-   > installed by hand or natively, which `syncSkillSymlinks` deliberately keeps
-   > (`fs.rmSync` runs only behind an `isManagedMirror(entryPath)` gate,
-   > `src/plugin-skill-discovery.ts:432-433`). That protection covers **directories only**:
-   > an undesired top-level *symlink* is `unlinkSync`ed unconditionally, before the
-   > managed check is ever reached (`:426-428`), so a skill you installed as a symlink
-   > is removed by any full re-sync. Materialize such a skill as a real directory, or
-   > keep it outside the mirror, before syncing. If you do want the global fallback, move the dir aside and migrate
-   > the non-managed entries. Identify them by the marker, not by their contents:
-   > `isManagedMirror` returns `entries.includes('.nanoclaw-managed')`
-   > (`src/plugin-skill-discovery.ts:576`), and an empty dir also counts as managed.
-   > A managed mirror holds real files — `SKILL.md` is copied, not linked, because
-   > Codex auto-discovery skips symlinked `SKILL.md` — so "all children are symlinks"
-   > is not the test and would misclassify in both directions:
-   >
-   > ```bash
-   > for d in ~/.local/share/opencode-<group>/skill/*/; do
-   >   [ -e "$d/.nanoclaw-managed" ] || echo "KEEP (not managed): $d"
-   > done
-   > ```
+2. **Run the deterministic enabler** (generates the Claude/Codex manifests if missing
+   and classifies the plugin):
 
    **`--report-json` is not a probe — it writes.** It only changes the OUTPUT
-   FORMAT. Every mutation in `main()` is gated on `dryRun` alone: manifest
-   generation, `resolveDenySiblings`, `applyOptOut`, and — the dangerous one —
-   `syncOpenCodePluginSkills()` at `if (!dryRun)`. Running it "just to see the
-   classification" performs the full OpenCode sync, delete pass included. Pair it
-   with `--dry-run` to inspect safely, then re-run without:
+   FORMAT; every mutation is gated on `--dry-run` alone. Pair the two to inspect
+   safely, then re-run without:
 
    ```bash
    # safe: classify only, writes nothing
    pnpm exec tsx scripts/enable-agent-plugin.ts <name> --dry-run --report-json
 
-   # commits the change (manifests + OpenCode sync)
+   # commits the change
    pnpm exec tsx scripts/enable-agent-plugin.ts <name> --report-json
    ```
 
@@ -272,10 +191,10 @@ next spawn, and the enabler run is just a verification pass.
 
    | Mechanism | Claude | Codex | OpenCode |
    |---|---|---|---|
-   | `excludePlugins` (per group, via `--exclude`) | drops the mount | drops **both** | drops the ruleset and, for `bootstrap`, the comment-rule feedback module; **keeps the skills** |
-   | `excludePlugins` with a sub-plugin path (per group, by hand) | not registered as a plugin: no skills, no commands, no hook | not registered: no skills, no hook trust | no ruleset, no skills (both mirrors) |
+   | `excludePlugins` (per group, via `--exclude`) | drops the mount | drops **both** | drops **both**, and for `bootstrap` the comment-rule feedback module |
+   | `excludePlugins` with a sub-plugin path (per group, by hand) | not registered as a plugin: no skills, no commands, no hook | not registered: no skills, no hook trust | no ruleset, no skills |
    | `--deny <provider>` (per plugin, all groups) | only before a manifest exists | drops the skills, **keeps the ruleset** | drops the skills, **keeps the ruleset** |
-   | remove from `~/plugins` | effective | effective | **does not remove already-synced skills** |
+   | remove from `~/plugins` | effective | effective | effective |
 
    A sub-plugin path is written into the group's `container.json` by hand —
    `"excludePlugins": ["bootstrap/plugins/wwbd"]` — and the enabler's
@@ -290,9 +209,8 @@ next spawn, and the enabler run is just a verification pass.
    walker, in its own namespace (`container/agent-runner/src/plugin-exclusions.ts`, a
    verbatim copy of `src/plugin-exclusions.ts`): the Claude SDK plugin list (`plugins:`,
    which carries the SessionStart hook and any PreToolUse guard), the Codex registration
-   plan (and, keyed off it, hook trust), the `~/.agents/skills` mirror both Codex and
-   OpenCode read, and — host-side, filtered per group at spawn — the OpenCode session
-   XDG skill copy. The always-on composer skips the sub-plugin's `always-on.md` as
+   plan (and, keyed off it, hook trust), and the `~/.agents/skills` mirror both Codex and
+   OpenCode read. The always-on composer skips the sub-plugin's `always-on.md` as
    before. Not withheld: the guard cores the runner imports by absolute path from
    `bootstrap/plugins/workflow-agents/hooks/guards/` — loaded by file presence, never
    through a walker — so excluding that sub-plugin keeps the destructive-command guard.
@@ -308,18 +226,15 @@ next spawn, and the enabler run is just a verification pass.
    an uninstalled plugin look identical from the config. Use a
    TOP-LEVEL entry when you want the bytes gone from the mount as well.
 
-   `excludePlugins` is the only per-group opt-out, and it is not uniform. (A plugin that
+   `excludePlugins` is the only per-group opt-out. (A plugin that
    carries one workgroup's content belongs in `data/plugin-scopes.json` instead: opt-in,
    and uniform across all three providers. See docs/workgroups.md.) The plugin
-   mount in `src/container-runner.ts:5040-5090` has no provider conditional, so an
-   excluded plugin is absent from `/workspace/plugins` for every provider — which is
-   why Codex loses its skills too: `planCodexPluginRegistration` reads that mount, and
-   the entry simply never appears (`container/agent-runner/src/codex-companion-setup.ts`
-   says so in its own comment). OpenCode is the exception because its skills come from
-   the XDG mirror, not the mount. **So for a Codex group, prefer `--exclude` over the
-   provider-wide `--deny codex`** — it already withholds both halves, for that group only.
+   mount has no provider conditional, so an excluded plugin is absent from
+   `/workspace/plugins` for every provider, and Codex and OpenCode lose its skills with
+   it: both read them from that mount. **So for one Codex or OpenCode
+   group, prefer `--exclude` over the provider-wide `--deny`** — it already withholds both halves, for that group only.
 
-   The three traps, each with the code that causes it:
+   The two traps, each with the code that causes it:
 
    - **`--deny` never withholds an always-on ruleset.** `composeGroupClaudeMd` reads
      the group's `excludePlugins` and nothing else (`src/claude-md-compose.ts:233`);
@@ -332,36 +247,12 @@ next spawn, and the enabler run is just a verification pass.
      the mount assembly reads only `containerConfig.excludePlugins`
      (`src/container-runner.ts:5040-5090`) and the plugin auto-loads regardless. Use
      `excludePlugins` for Claude on an already-enabled plugin.
-   - **Order matters when removing from OpenCode: deny first, delete second.**
-     `--deny opencode` DOES prune an already-synced mirror, because
-     `resolveDenySiblings()` writes the marker before `syncOpenCodePluginSkills()`
-     runs (`scripts/enable-agent-plugin.ts:478,524`); discovery then omits the
-     skills and the cleanup pass `rmSync`s every managed entry no longer desired.
-     But that path exists only while the plugin is still in `~/plugins`. Delete the
-     source first and it is unreachable — the enabler refuses an absent plugin
-     (`error: not a directory`), and the mirrored `SKILL.md` is a real copied file
-     (verified: 30 KB regular file, not a link), so it survives and keeps being
-     copied into new sessions by `src/providers/opencode.ts`. Deleting the mirror by
-     hand is undone by the next sync while the source still exists.
 
-   So to withhold from OpenCode, deny **while the plugin is still present**, then
-   remove it from `~/plugins` if you want it gone entirely:
+   To withhold a plugin's skills from every OpenCode group:
 
    ```bash
    pnpm exec tsx scripts/enable-agent-plugin.ts <name> --deny opencode
    ```
-
-   Already deleted the source first? The mirror is stale but not stranded.
-   `syncOpenCodePluginSkills()` takes no arguments (`src/opencode-sync.ts:242`): it
-   rebuilds the desired set from the whole `~/plugins` root and prunes every managed
-   entry not in it. So enabling **any** remaining plugin runs the same reconciliation
-   and drops the orphan. Only a plugins root with nothing left to enable has no route.
-
-   One target it cannot reach: a scoped dir that still holds an `auth.json`.
-   `discoverOpenCodeXdgTargets` skips those as credential stores (`src/opencode-sync.ts`),
-   so reconciliation visits the global dir and the scoped dirs without one only.
-   An orphan sitting in a stale scoped dir survives every reconcile — repair it with the
-   stale-mirror steps in step 1's preflight, not by enabling another plugin.
 
    To reverse a denial — a separate operation, not the next step above:
 
@@ -370,8 +261,7 @@ next spawn, and the enabler run is just a verification pass.
    ```
 
    Note `--deny` is provider-wide: every OpenCode group loses the skills, not just one.
-   Per-group would need a filter in `syncOpenCodePluginSkills()`; for a single group,
-   there is no OpenCode equivalent of the Codex `--exclude` result.
+   For a single group, use `--exclude`.
 
 6. **Group opt-out (default is all groups).** `--exclude` writes `excludePlugins` into
    each named group's `container.json`. Opt-out is per **group folder** — `main`,
@@ -446,17 +336,10 @@ treats it as a fault will undo the opt-out trying to repair it.
 
    (Read the JSON rather than grepping it — `container.json` is pretty-printed, so the
    array spans lines and a line-based `grep` for the key returns nothing useful.)
-- **OpenCode** groups: branch on step 5 the same way, and note the two opt-outs land on
-  opposite halves. With no opt-out, the skills appear as commands (mirrored in step 2).
-  After `--deny opencode` the mirror is pruned, so the commands being **absent is the
-  success case** — do not undo the denial to "fix" it — while any always-on ruleset
-  stays, since `--deny` never withholds one. After `--exclude` it is the mirror image:
-  the commands remain (they come from the XDG mirror, which the mount never touched) and
-  the **ruleset** is gone, because `composeGroupClaudeMd` skips an excluded plugin
-  (`if (excluded.has(name)) continue;`, `src/claude-md-compose.ts:177`). The two are not
-  alternatives: `--deny` and `--exclude` parse independently in the same invocation and
-  the sync and composition paths honour them separately, so applying both to one group
-  withholds both halves and the correct expectation is that nothing appears.
+- **OpenCode** groups: branch on step 5 the same way. With no opt-out, the skills are in
+  the container's `~/.agents/skills` after its next spawn. After `--deny opencode` they are
+  **absent, which is the success case**, while any always-on ruleset stays, since `--deny`
+  never withholds one. After `--exclude` both are gone.
 - For mode plugins, the condensed ruleset is in `groups/<folder>/AGENTS.md` — spot-check
   a group **not** named in `--exclude`: `grep -c "<a distinctive ruleset phrase>"
   groups/<name>-codex/AGENTS.md`. On an excluded group the count is correctly `0` on
@@ -467,8 +350,7 @@ treats it as a fault will undo the opt-out trying to repair it.
 
 - **Skills-only plugins** (no SessionStart hook): steps 3–4 don't apply. They're live on
   all three on the next spawn; a build+restart is only needed if a manifest was generated.
-  Note the reverse is not symmetric: reaching all three is automatic, but WITHHOLDING from
-  OpenCode is not — see the opt-out limits in step 6.
+  To withhold one, see step 5.
 - Generated manifests (`.claude-plugin/plugin.json`, `.codex-plugin/plugin.json`,
   `.agents/plugins/marketplace.json`) are written into the plugin's own repo (it's your
   clone). Commit them there if you want them to survive a re-clone.

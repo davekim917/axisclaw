@@ -1018,7 +1018,7 @@ Pre-scripts: if a task message has a `script` field, run it first. If `wakeAgent
 
 ### Agent-Runner Properties
 
-- AgentProvider interface wraps SDK-specific query logic (trunk ships the `claude` provider; additional providers like OpenCode install via `/add-<provider>` skills)
+- AgentProvider interface wraps SDK-specific query logic (`container/agent-runner/src/providers/index.ts` lists the registered ones)
 - Session resume via provider-specific mechanisms
 - System prompt loading from CLAUDE.md files
 - PreCompact hook for transcript archiving (Claude provider)

@@ -15,7 +15,7 @@ export const OAUTH_KEY_RE = /^CLAUDE_CODE_OAUTH_TOKEN(_\d+)?$/;
 
 /**
  * Registration-time MCP header secrets a Bash/tool subprocess never needs. Every provider must strip these from
- * any child env it spawns (Claude filterSdkEnv, OpenCode buildOpencodeServerEnv, task scriptEnv). Never add
+ * any child env it spawns (Claude filterSdkEnv, OpenCode leaseEnv, task scriptEnv). Never add
  * data-tool secrets (SNOWFLAKE_PASSWORD, DBT_*, …): bash tools read those from env. Single source of truth; do not
  * fork this list into an adapter.
  */

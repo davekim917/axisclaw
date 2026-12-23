@@ -1,5 +1,3 @@
-import { fileURLToPath } from 'url';
-
 /**
  * Every tool's schema (OpenCode built-ins, runner tools, every MCP server) reaches Gemini in one request, after
  * OpenCode's Gemini pass and @ai-sdk/google's conversion; Gemini refuses the whole request over one bad node. OpenCode
@@ -7,14 +5,8 @@ import { fileURLToPath } from 'url';
  * `type: [T, "null"]` into `anyOf` leaves `properties` on an untyped node.
  */
 
-export const GEMINI_REQUEST_SCHEMA_OPENCODE_PLUGIN_PATH = fileURLToPath(
-  new URL('./gemini-request-schema-opencode.ts', import.meta.url),
-);
-
 type Json = Record<string, unknown>;
-type FetchFn = (input: RequestInfo | URL, init?: RequestInit) => Promise<Response>;
 
-const GENERATE_CONTENT_PATH = /:(stream)?generateContent$/i;
 const SCHEMA_LIST_KEYS = ['anyOf', 'oneOf', 'allOf'] as const;
 
 function isRecord(value: unknown): value is Json {
@@ -87,33 +79,6 @@ export function geminiSafeSchema(schema: unknown, nativeJson = false): unknown {
   return out;
 }
 
-function requestMethod(input: RequestInfo | URL, init: RequestInit): string {
-  return (init.method ?? (input instanceof Request ? input.method : 'GET')).toUpperCase();
-}
-
-function requestUrl(input: RequestInfo | URL): string {
-  if (typeof input === 'string') return input;
-  if (input instanceof URL) return input.href;
-  return input.url;
-}
-
-function geminiSafeRequestBody(body: string): string {
-  const parsed: unknown = JSON.parse(body);
-  if (!isRecord(parsed) || !Array.isArray(parsed.tools)) return body;
-  const tools = parsed.tools.map((tool) => {
-    if (!isRecord(tool) || !Array.isArray(tool.functionDeclarations)) return tool;
-    return {
-      ...tool,
-      functionDeclarations: tool.functionDeclarations.map((declaration) =>
-        isRecord(declaration) && declaration.parameters !== undefined
-          ? { ...declaration, parameters: geminiSafeSchema(declaration.parameters) }
-          : declaration,
-      ),
-    };
-  });
-  return JSON.stringify(tools) === JSON.stringify(parsed.tools) ? body : JSON.stringify({ ...parsed, tools });
-}
-
 /**
  * The Gemini routes OpenCode reaches: the Zen and OpenCode Go Google routes (every Gemini model those providers list on
  * models.dev), AI Studio (the Google SDK's default base URL) and Vertex's global, regional and multi-region hosts (the
@@ -128,27 +93,4 @@ export function isGeminiRoute(url: URL): boolean {
     /^[a-z0-9-]+-aiplatform\.googleapis\.com$/.test(host) ||
     /^aiplatform\.[a-z0-9-]+\.rep\.googleapis\.com$/.test(host)
   );
-}
-
-/** The body to send, or undefined to send the request as it came. */
-function rewrittenBody(input: RequestInfo | URL, init: RequestInit & { body: string }): string | undefined {
-  if (requestMethod(input, init) !== 'POST') return undefined;
-  const url = new URL(requestUrl(input));
-  if (!isGeminiRoute(url) || !GENERATE_CONTENT_PATH.test(url.pathname)) return undefined;
-  const body = geminiSafeRequestBody(init.body);
-  return body === init.body ? undefined : body;
-}
-
-export function geminiSafeFetch(base: FetchFn): FetchFn {
-  return (input, init) => {
-    if (typeof init?.body !== 'string') return base(input, init);
-    let body: string | undefined;
-    try {
-      body = rewrittenBody(input, init as RequestInit & { body: string });
-    } catch {
-      // A rewrite that fails (a schema deep enough to overflow the walk) must cost the rewrite, not the request.
-      body = undefined;
-    }
-    return base(input, body === undefined ? init : { ...init, body });
-  };
 }

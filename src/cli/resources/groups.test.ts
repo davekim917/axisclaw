@@ -548,11 +548,11 @@ describe('groups CLI resource config', () => {
         `INSERT INTO container_configs
            (agent_group_id, provider, model, effort, image_tag, assistant_name, max_messages_per_prompt,
             skills, mcp_servers, packages_apt, packages_npm, additional_mounts, cli_scope, updated_at)
-         VALUES (?, 'opencode', NULL, NULL, NULL, NULL, NULL, '"all"', '{}', '[]', '[]', '[]', 'group', ?)`,
+         VALUES (?, 'opencode2', NULL, NULL, NULL, NULL, NULL, '"all"', '{}', '[]', '[]', '[]', 'group', ?)`,
       )
       .run(id, now());
     fs.mkdirSync(`${TEST_DIR}/groups/${folder}`, { recursive: true });
-    fs.writeFileSync(`${TEST_DIR}/groups/${folder}/container.json`, JSON.stringify({ provider: 'opencode' }));
+    fs.writeFileSync(`${TEST_DIR}/groups/${folder}/container.json`, JSON.stringify({ provider: 'opencode2' }));
 
     const ok = await dispatch(
       { id: 'req-opencode-alias', command: 'groups-config-update', args: { id, model: 'Savant' } },
@@ -576,7 +576,7 @@ describe('groups CLI resource config', () => {
       },
       { caller: 'host' },
     );
-    expect(JSON.stringify(deniedSlug)).toContain('is denied for provider \\"opencode\\"');
+    expect(JSON.stringify(deniedSlug)).toContain('is denied for provider \\"opencode2\\"');
 
     const cleared = await dispatch(
       {

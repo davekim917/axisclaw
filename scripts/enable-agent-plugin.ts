@@ -15,9 +15,13 @@ import fs from 'fs';
 import os from 'os';
 import path from 'path';
 
-import { readPluginDenySiblings, type AgentRuntime } from '../src/plugin-skill-discovery.js';
+import {
+  DEFAULT_DENY_PLUGINS,
+  discoverPortableSkills,
+  readPluginDenySiblings,
+  type AgentRuntime,
+} from '../src/plugin-skill-discovery.js';
 import { findCodexSkillsRoot, materializeSymlinkedSkills } from '../src/codex-skill-materialize.js';
-import { openCodeMirrorSkills, syncOpenCodePluginSkills } from '../src/opencode-sync.js';
 import { readContainerConfig, updateContainerConfig } from '../src/container-config.js';
 import {
   applyHost,
@@ -622,7 +626,12 @@ async function main(): Promise<void> {
     ? { events: [], generated: false, reason: 'denied for Codex' }
     : ensureCodexPluginHooks(dir, dryRun);
 
-  const portableSkills = openCodeMirrorSkills(PLUGINS_ROOT)
+  // What an OpenCode container mirrors at spawn; a pack is listed by the one container skill that stands for it.
+  const portableSkills = discoverPortableSkills(PLUGINS_ROOT, {
+    runtime: 'opencode',
+    delivery: { nativePluginLoading: false, mirrorIsSoleDelivery: true },
+    denyPlugins: new Set([...DEFAULT_DENY_PLUGINS, ...packedPlugins()]),
+  })
     .filter((s) => s.plugin === name)
     .map((s) => s.name);
 
@@ -663,11 +672,6 @@ async function main(): Promise<void> {
     hasOwnRuleset,
   };
 
-  let opencodeCreated = 0;
-  if (!dryRun) {
-    opencodeCreated = syncOpenCodePluginSkills().created;
-  }
-
   const optedOut = await applyOptOut(exclude, name, dryRun);
 
   let hostSteps: HostStep[];
@@ -679,7 +683,7 @@ async function main(): Promise<void> {
       hostSteps = applyHost(hostPlan, { entries, reason: codexReg.reason ?? NOT_PLANNED });
     } catch (err) {
       throw new Error(
-        `${reasonOf(err)}\n  the container side of this run stays applied (plugin manifests, OpenCode skill mirror, group opt-outs); ` +
+        `${reasonOf(err)}\n  the container side of this run stays applied (plugin manifests, group opt-outs); ` +
           'only the host step failed',
         { cause: err },
       );
@@ -688,9 +692,7 @@ async function main(): Promise<void> {
 
   const skillList = skillListLines(name, dir, exclude);
   if (reportJson) {
-    console.log(
-      JSON.stringify({ ...classification, optedOut, opencodeCreated, host: hostSteps, skillList, dryRun }, null, 2),
-    );
+    console.log(JSON.stringify({ ...classification, optedOut, host: hostSteps, skillList, dryRun }, null, 2));
     return;
   }
 
@@ -718,7 +720,6 @@ async function main(): Promise<void> {
   console.log(
     `  portable skills:   ${portableSkills.length}${portableSkills.length ? ` (${portableSkills.join(', ')})` : ''}`,
   );
-  console.log(`  skills mirrored:   opencode +${opencodeCreated}`);
   console.log(`  skill list:        ${skillList.join('\n                     ')}`);
   console.log(
     `  Codex hooks:       ${codexHooks.events.length ? codexHooks.events.join(', ') : 'none'}${codexHooks.generated ? ' (generated)' : ''}${codexHooks.reason ? ` — ${codexHooks.reason}` : ''}`,

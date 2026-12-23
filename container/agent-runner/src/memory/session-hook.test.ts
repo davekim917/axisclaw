@@ -25,7 +25,7 @@ describe('memory SessionStart contract', () => {
         clear: true,
         compact: true,
       };
-      for (const provider of ['claude', 'codex', 'opencode']) {
+      for (const provider of ['claude', 'codex', 'opencode2']) {
         for (const [source, shouldInject] of Object.entries(expected)) {
           const context = memoryContextForSessionStart(source as MemorySessionStartSource, base);
           expect(Boolean(context), `${provider}:${source}`).toBe(shouldInject);

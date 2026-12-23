@@ -110,12 +110,10 @@ describe('a script that copies plugin content, run from a checkout', () => {
   it.each([
     ['enable-agent-plugin.ts', ['demo']],
     ['sync-codex-subagents.ts', []],
-    ['sync-opencode-subagents.ts', []],
     ['../src/codex-sync-watcher.ts', []],
   ])("%s refuses and writes nothing, since the plugin scopes are the install's", (script, args) => {
     writeFile(path.join(pluginDir, 'agents', 'helper.md'), '---\nname: helper\ndescription: Helps.\n---\nHELP\n');
     fs.mkdirSync(path.join(home, '.codex'));
-    fs.mkdirSync(path.join(home, '.config', 'opencode'), { recursive: true });
     const checkout = path.join(home, 'checkout');
     writeFile(path.join(checkout, 'data', 'systemd', 'example.service'), '');
     const before = fs.readdirSync(home, { recursive: true }).sort();

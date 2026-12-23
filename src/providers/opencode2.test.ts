@@ -14,7 +14,6 @@ import { TASK_LIST_ENABLED } from '../config.js';
 import { enforceHermeticity } from '../test-hermeticity.js';
 import { openCode2PackageDigest } from '../templates/plugin-package-snapshot.js';
 import { wikiProviderContribution } from '../wiki-admission/runtime.js';
-import { stageOpenCodeXdg } from './opencode.js';
 import {
   openCode2GroupDefaults,
   openCode2InstallPackage,
@@ -131,14 +130,10 @@ describe('OpenCode 2 host admission', () => {
     expect(policy.mcp.servers.packaged.command).toEqual([sealed + '/sample/bun', sealed + '/sample/src/module.js']);
   });
 
-  it('isolates config and state by session and leaves both legacy trees intact', () => {
-    const legacy = stageOpenCodeXdg(session);
-    const previous = fs.readFileSync(path.join(legacy.opencodeConfigDir, 'opencode.json'), 'utf8');
+  it('isolates config and state by session', () => {
     const [state, config] = stage().mounts;
     expect(state).toMatchObject({ containerPath: '/opencode2-xdg', readonly: false });
     expect(config).toMatchObject({ containerPath: '/etc/opencode', readonly: true, hostProtectedReadonly: true });
-    expect(state.hostPath).not.toBe(legacy.mounts[0].hostPath);
-    expect(config.hostPath).not.toBe(legacy.opencodeConfigDir);
     expect(path.dirname(config.hostPath)).toBe(sessionHostStateDirFor(session));
     const db = path.join(state.hostPath, 'data', 'sample.db');
     fs.writeFileSync(db, 'saved');
@@ -146,15 +141,10 @@ describe('OpenCode 2 host admission', () => {
     stage();
     expect(fs.existsSync(path.join(config.hostPath, 'opencode.jsonc'))).toBe(false);
     expect(fs.readFileSync(db, 'utf8')).toBe('saved');
-    expect(fs.readFileSync(path.join(legacy.opencodeConfigDir, 'opencode.json'), 'utf8')).toBe(previous);
     const other = stageOpenCode2(path.join(root, 'group', 'peer'), {}, false);
     expect(other.mounts.map((m) => m.hostPath)).not.toContain(state.hostPath);
     expect(other.mounts.map((m) => m.hostPath)).not.toContain(config.hostPath);
-    expect(pinMountSources([...legacy.mounts, state, config], [], 'group', root)).toEqual([
-      ...legacy.mounts,
-      state,
-      config,
-    ]);
+    expect(pinMountSources([state, config], [], 'group', root)).toEqual([state, config]);
   });
 
   it('denies by default and derives the ordered exceptions, grants and definitions together', () => {
@@ -439,13 +429,14 @@ describe('OpenCode 2 host admission', () => {
     expect(JSON.parse(env.NANOCLAW_OPENCODE2_MCP_TOOLS)).toEqual({ nanoclaw: [], catalog: ['inspect'] });
   });
 
-  it('preserves the legacy policy if the writable OpenCode directory is a symlink', () => {
-    const legacy = stageOpenCodeXdg(session);
-    const policy = path.join(legacy.opencodeConfigDir, 'opencode.json');
+  it('preserves the policy if a writable state directory is a symlink', () => {
+    const [state, config] = stage().mounts;
+    const policy = path.join(config.hostPath, 'opencode.json');
     const previous = fs.readFileSync(policy, 'utf8');
-    fs.rmdirSync(legacy.opencodeSubdir);
-    fs.symlinkSync(root, legacy.opencodeSubdir, 'dir');
-    expect(() => stageOpenCodeXdg(session)).toThrow(/Unsafe/);
+    const data = path.join(state.hostPath, 'data', 'opencode');
+    fs.rmdirSync(data);
+    fs.symlinkSync(root, data, 'dir');
+    expect(() => stage()).toThrow(/Unsafe/);
     expect(fs.readFileSync(policy, 'utf8')).toBe(previous);
   });
 
@@ -618,11 +609,9 @@ describe('OpenCode 2 headless policy in another provider’s container', () => {
     expect(() => wikiProviderContribution(staged, session, 'claude')).toThrow('extra mount');
   });
 
-  // A 1.x OpenCode server reads /etc/opencode as managed config, and its model outranks the group's.
   it.each([
     ['claude', [], [runner, comment, guard]],
     ['codex', ['bootstrap/plugins/comment-rule'], [runner, guard]],
-    ['opencode', [], null],
     ['opencode2', [], null],
     ['claude', ['bootstrap'], null],
     ['claude', ['bootstrap/plugins/workflow'], null],

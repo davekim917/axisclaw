@@ -17,14 +17,13 @@ export function assertEligibleFallback(provider: string | null | undefined): voi
   }
 }
 
-/** Retired providers and their replacements: a group already on one keeps running, but none can newly select it. */
+/** Removed providers and their replacements: whatever still names one is refused with the replacement's name. */
 const RETIRED_PROVIDERS: ReadonlyMap<string, string> = new Map([['opencode', 'opencode2']]);
 
 export function retiredProviderRefusal(provider: string | null | undefined): string | null {
   const name = provider?.trim().toLowerCase();
   const replacement = name ? RETIRED_PROVIDERS.get(name) : undefined;
-  if (!replacement) return null;
-  return `Provider '${name}' (OpenCode 1.x) can no longer be selected; use '${replacement}'. A group already on '${name}' keeps running.`;
+  return replacement ? `Provider '${name}' (OpenCode 1.x) was removed; use '${replacement}'.` : null;
 }
 
 export function assertSelectableProvider(provider: string | null | undefined): void {

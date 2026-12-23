@@ -14,7 +14,6 @@
     "src/remote-mcp-bridge.ts",
     "src/psql-record.ts",
     "src/granola-mcp-server.ts",
-    "src/managed-git-guard-opencode.ts",
     "src/mcp-tools/memory-write-process-helper.ts",
     "src/providers/opencode2-headless.ts"
   ],

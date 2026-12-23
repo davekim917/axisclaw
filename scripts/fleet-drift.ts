@@ -568,7 +568,7 @@ function makeFlattenGuard(
 }
 
 /**
- * Codex/opencode read AGENTS.md alone; Claude walks CLAUDE.md's @-import chain plus any
+ * Codex/OpenCode read AGENTS.md alone; Claude walks CLAUDE.md's @-import chain plus any
  * CLAUDE.local.md. The flatten output is discarded: the call is made for its `validateRead` gate.
  */
 function scanEffectiveStack(groupDir: string, groupsRootResolved: string): UnscannableFile[] {
@@ -581,7 +581,7 @@ function scanEffectiveStack(groupDir: string, groupsRootResolved: string): Unsca
     return unscannable;
   }
 
-  if (providerResult.provider === 'codex' || providerResult.provider === 'opencode') {
+  if (providerResult.provider === 'codex' || providerResult.provider === 'opencode2') {
     const agentsPath = path.join(groupDir, 'AGENTS.md');
     const agents = resolveStandingFile(agentsPath, groupsRootResolved);
     if (agents !== null && 'skip' in agents) unscannable.push({ group, path: agentsPath, reason: agents.skip });

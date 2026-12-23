@@ -62,7 +62,6 @@
           "max_tokens",
           "max_completion_tokens"
         ],
-        "temperature": false,
         "reasoningEffort": {
           "minimal": "low",
           "low": "low",

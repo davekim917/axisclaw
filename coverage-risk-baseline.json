@@ -19,7 +19,6 @@
     "container/agent-runner/src/mailbox/sqlite/index.ts": 90.85,
     "container/agent-runner/src/mailbox/sqlite/operations.ts": 81.03,
     "container/agent-runner/src/mailbox/sqlite/task-events.ts": 100,
-    "container/agent-runner/src/managed-git-guard-opencode.ts": 100,
     "container/agent-runner/src/managed-git-guard.ts": 95.44,
     "container/agent-runner/src/mcp-tools/agents.ts": 100,
     "container/agent-runner/src/mcp-tools/approved-run.ts": 100,

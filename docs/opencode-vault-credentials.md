@@ -1,12 +1,12 @@
 # OpenCode credentials move to the OneCLI vault
 
-OpenCode containers, and the headless `opencode` in every Claude and Codex container, no longer receive an
+OpenCode containers, and headless OpenCode in every Claude and Codex container, no longer receive an
 `auth.json`. OpenCode sends the key `placeholder` and the OneCLI gateway replaces it with the vault secret for the
 request's host. The per-group `~/.local/share/opencode-<folder>/auth.json` files are no longer read.
 
 ## Detect
 
-You are affected if any OpenCode group, or any agent that runs `opencode` headless, relied on a scoped file:
+You are affected if any OpenCode group, or any agent that runs OpenCode headless, relied on a scoped file:
 
 ```bash
 ls ~/.local/share/opencode-*/auth.json 2>/dev/null
@@ -50,8 +50,7 @@ account an agent uses.
    `api.anthropic.com` and granted to that group. A Claude subscription token does not work for OpenCode, and on a
    host that sets `CLAUDE_CODE_OAUTH_TOKEN` the runner refuses `anthropic/*` outright: that host takes
    `api.anthropic.com` off the proxy in every container, so the gateway never sees the call.
-5. Restart the host. Once Verify passes, delete the scoped files. A directory that still holds an `auth.json` is skipped
-   by the agent and skill mirror, so its `agent/` and `skill/` copies stop updating until the file is gone:
+5. Restart the host. Once Verify passes, delete the scoped files:
 
    ```bash
    rm ~/.local/share/opencode-*/auth.json
@@ -69,9 +68,7 @@ docker logs --since 10m onecli 2>&1 | grep 'opencode.ai' | grep -o 'url=[^ ]* st
 
 ## Rollback
 
-Revert the change and restart the host. Rollback needs the scoped files: keep them until the new route is verified,
-or recreate each with `opencode providers login` under a throwaway `XDG_DATA_HOME`.
-
+None: the version that read the scoped files was removed.
 
 ## Short model names
 
@@ -168,7 +165,7 @@ new Savant version; `subq/subq-savant-1.4` pins the current one. Both carry the
 different ones needs this entry updated. Unless SubQ gives the alias limits of its
 own, it counts against the organization's shared rate-limit pool, the pinned id
 against Savant's own. `subq` is not in OpenCode's catalog;
-the runner declares it (`container/agent-runner/src/providers/opencode-custom-providers.ts`)
+it is declared in `container/agent-runner/src/providers/opencode-models.json`
 with OpenCode's bundled `@ai-sdk/openai-compatible` package, the endpoint
 `https://api.subq.ai/v1`, a 4,000,000-token context (shared by input and
 output; SubQ publishes no separate output cap) and a 32,000-token output limit,

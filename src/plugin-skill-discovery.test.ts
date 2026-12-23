@@ -9,13 +9,13 @@ import fs from 'fs';
 import os from 'os';
 import path from 'path';
 
-import { discoverPortableSkills, syncSkillSymlinks } from './plugin-skill-discovery.js';
+import { discoverPortableSkills, isModelInvocationDisabled } from './plugin-skill-discovery.js';
 
-const NO_DELIVERY = { nativePluginLoading: false, mirrorIsSoleDelivery: false, ignoresModelInvocationFlag: false };
-const CODEX_DELIVERY = { nativePluginLoading: true, mirrorIsSoleDelivery: false, ignoresModelInvocationFlag: false };
-const OPENCODE_DELIVERY = { nativePluginLoading: false, mirrorIsSoleDelivery: true, ignoresModelInvocationFlag: true };
+const NO_DELIVERY = { nativePluginLoading: false, mirrorIsSoleDelivery: false };
+const CODEX_DELIVERY = { nativePluginLoading: true, mirrorIsSoleDelivery: false };
+const OPENCODE_DELIVERY = { nativePluginLoading: false, mirrorIsSoleDelivery: true };
 const DELIVERY_BY_RUNTIME = {
-  claude: { nativePluginLoading: false, mirrorIsSoleDelivery: false, ignoresModelInvocationFlag: false },
+  claude: { nativePluginLoading: false, mirrorIsSoleDelivery: false },
   codex: CODEX_DELIVERY,
   opencode: OPENCODE_DELIVERY,
 };
@@ -152,31 +152,8 @@ describe('discoverPortableSkills', () => {
     expect(names('codex')).not.toContain('orchestrate');
   });
 
-  it('opencode hides invoke-only skills in every layout; normal skills and helpers stay', () => {
-    writeSkill(path.join(tmpDir, 'bootstrap', 'plugins', 'reframe', 'skills', 'sharpen'), {
-      name: 'sharpen',
-      'disable-model-invocation': 'true',
-    });
-    writeSkill(path.join(tmpDir, 'bootstrap', 'plugins', 'reframe', 'skills', 'nested-normal'), {
-      name: 'nested-normal',
-    });
-    writeSkill(path.join(tmpDir, 'reframe', 'skills', 'reframe'), {
-      name: 'reframe',
-      'disable-model-invocation': 'true',
-    });
-    writeSkill(path.join(tmpDir, 'reframe', 'skills', 'top-normal'), { name: 'top-normal' });
-    writeSkill(path.join(tmpDir, 'reframe', 'skills', 'helper'), { name: 'helper', 'user-invocable': 'false' });
-    const names = (rt: 'claude' | 'opencode') =>
-      discoverPortableSkills(tmpDir, { runtime: rt, delivery: DELIVERY_BY_RUNTIME[rt] }).map((s) => s.name);
-    const opencode = names('opencode');
-    expect(opencode).not.toContain('sharpen');
-    expect(opencode).not.toContain('reframe');
-    expect(opencode).toEqual(expect.arrayContaining(['nested-normal', 'top-normal', 'helper']));
-    expect(names('claude')).toEqual(expect.arrayContaining(['sharpen', 'reframe', 'nested-normal', 'top-normal']));
-  });
-
-  it('opencode hides only a parsed boolean true: comments, continuation lines and malformed YAML', () => {
-    const dir = path.join(tmpDir, 'plug', 'skills');
+  it('takes only a parsed boolean true for invoke-only: comments, continuation lines and malformed YAML', () => {
+    const dir = tmpDir;
     const raw = (name: string, fm: string) => {
       fs.mkdirSync(path.join(dir, name), { recursive: true });
       fs.writeFileSync(path.join(dir, name, 'SKILL.md'), `---\nname: ${name}\n${fm}---\nbody\n`);
@@ -194,15 +171,8 @@ describe('discoverPortableSkills', () => {
       path.join(dir, 'no-fence', 'SKILL.md'),
       '---\nname: no-fence\ndisable-model-invocation: true\nno closing fence\n',
     );
-    let names: string[] = [];
-    expect(() => {
-      names = discoverPortableSkills(tmpDir, { runtime: 'opencode', delivery: OPENCODE_DELIVERY }).map((s) => s.name);
-    }).not.toThrow();
-    expect(names).not.toContain('commented');
-    expect(names).not.toContain('continued');
-    expect(names).not.toContain('dup-last-true');
-    expect(names).not.toContain('merged');
-    expect(names).toEqual(expect.arrayContaining(['quoted', 'true-later', 'bad-flow', 'no-fence', 'dup-last-false']));
+    const invokeOnly = fs.readdirSync(dir).filter((name) => isModelInvocationDisabled(path.join(dir, name)));
+    expect(invokeOnly.sort()).toEqual(['commented', 'continued', 'dup-last-true', 'merged']);
   });
 
   it('takes a quoted name from the parsed frontmatter, and falls back to the line reader when YAML is malformed', () => {
@@ -397,113 +367,4 @@ describe('discoverPortableSkills broken-link refusals', () => {
       expect(discoverWithRefusals(root)).toEqual([]);
     },
   );
-});
-
-describe('syncSkillSymlinks (mirror-dir mode)', () => {
-  function makeSourceSkill(dir: string, children: Record<string, 'file' | 'dir'> = { 'SKILL.md': 'file' }): string {
-    fs.mkdirSync(dir, { recursive: true });
-    for (const [name, kind] of Object.entries(children)) {
-      const p = path.join(dir, name);
-      if (kind === 'file') fs.writeFileSync(p, `content-${name}`);
-      else fs.mkdirSync(p, { recursive: true });
-    }
-    return dir;
-  }
-
-  it('materializes <dst>/<name>/ as a REAL DIR (Codex requires real dirs)', () => {
-    const src = makeSourceSkill(path.join(tmpDir, 'src-a'));
-    const dst = path.join(tmpDir, 'dst');
-    const result = syncSkillSymlinks(dst, [{ name: 'a', skillDir: src, plugin: 'p', pluginRoot: src }]);
-    expect(result.created).toEqual(['a']);
-    const stat = fs.lstatSync(path.join(dst, 'a'));
-    expect(stat.isSymbolicLink()).toBe(false);
-    expect(stat.isDirectory()).toBe(true);
-  });
-
-  it('children of the skill dir are symlinks back to source (auto-update)', () => {
-    const src = makeSourceSkill(path.join(tmpDir, 'src-imp'), {
-      'SKILL.md': 'file',
-      scripts: 'dir',
-      reference: 'dir',
-    });
-    const dst = path.join(tmpDir, 'dst');
-    syncSkillSymlinks(dst, [{ name: 'imp', skillDir: src, plugin: 'p', pluginRoot: src }]);
-    const mirror = path.join(dst, 'imp');
-    expect(fs.lstatSync(path.join(mirror, 'SKILL.md')).isFile()).toBe(true);
-    expect(fs.lstatSync(path.join(mirror, 'SKILL.md')).isSymbolicLink()).toBe(false);
-    expect(fs.readFileSync(path.join(mirror, 'SKILL.md'), 'utf-8')).toBe('content-SKILL.md');
-    expect(fs.lstatSync(path.join(mirror, 'scripts')).isSymbolicLink()).toBe(true);
-    expect(fs.readlinkSync(path.join(mirror, 'scripts'))).toBe(path.join(src, 'scripts'));
-  });
-
-  it('idempotent: re-run with same input reports unchanged', () => {
-    const src = makeSourceSkill(path.join(tmpDir, 'src-a'));
-    const dst = path.join(tmpDir, 'dst');
-    syncSkillSymlinks(dst, [{ name: 'a', skillDir: src, plugin: 'p', pluginRoot: src }]);
-    const result = syncSkillSymlinks(dst, [{ name: 'a', skillDir: src, plugin: 'p', pluginRoot: src }]);
-    expect(result.created).toEqual([]);
-    expect(result.unchanged).toEqual(['a']);
-  });
-
-  it('removes managed mirror dirs when name leaves desired set', () => {
-    const srcA = makeSourceSkill(path.join(tmpDir, 'src-a'));
-    const srcB = makeSourceSkill(path.join(tmpDir, 'src-b'));
-    const dst = path.join(tmpDir, 'dst');
-    syncSkillSymlinks(dst, [
-      { name: 'a', skillDir: srcA, plugin: 'p', pluginRoot: srcA },
-      { name: 'b', skillDir: srcB, plugin: 'p', pluginRoot: srcB },
-    ]);
-    const result = syncSkillSymlinks(dst, [{ name: 'a', skillDir: srcA, plugin: 'p', pluginRoot: srcA }]);
-    expect(result.removed).toEqual(['b']);
-    expect(fs.existsSync(path.join(dst, 'b'))).toBe(false);
-  });
-
-  it('defers to native install (real files in mirror) — gitnexus setup case', () => {
-    const src = makeSourceSkill(path.join(tmpDir, 'src'));
-    const dst = path.join(tmpDir, 'dst');
-    fs.mkdirSync(dst, { recursive: true });
-    fs.mkdirSync(path.join(dst, 'collide'), { recursive: true });
-    fs.writeFileSync(path.join(dst, 'collide', 'SKILL.md'), 'NATIVE_INSTALL');
-    const result = syncSkillSymlinks(dst, [{ name: 'collide', skillDir: src, plugin: 'p', pluginRoot: src }]);
-    expect(result.skipped).toEqual(['collide']);
-    expect(fs.readFileSync(path.join(dst, 'collide', 'SKILL.md'), 'utf-8')).toBe('NATIVE_INSTALL');
-  });
-
-  it('preserves operator-placed dirs at the top level', () => {
-    const dst = path.join(tmpDir, 'dst');
-    fs.mkdirSync(path.join(dst, 'manual'), { recursive: true });
-    fs.writeFileSync(path.join(dst, 'manual', 'real-file.txt'), '');
-    const result = syncSkillSymlinks(dst, []);
-    expect(result.removed).toEqual([]);
-    expect(fs.existsSync(path.join(dst, 'manual', 'real-file.txt'))).toBe(true);
-  });
-
-  it('updates child symlinks when source adds a file between runs', () => {
-    const src = makeSourceSkill(path.join(tmpDir, 'src'), { 'SKILL.md': 'file' });
-    const dst = path.join(tmpDir, 'dst');
-    syncSkillSymlinks(dst, [{ name: 'a', skillDir: src, plugin: 'p', pluginRoot: src }]);
-    fs.writeFileSync(path.join(src, 'NEW.md'), '');
-    syncSkillSymlinks(dst, [{ name: 'a', skillDir: src, plugin: 'p', pluginRoot: src }]);
-    expect(fs.lstatSync(path.join(dst, 'a', 'NEW.md')).isSymbolicLink()).toBe(true);
-  });
-
-  it('removes stale child symlinks when source removes a file', () => {
-    const src = makeSourceSkill(path.join(tmpDir, 'src'), { 'SKILL.md': 'file', 'OLD.md': 'file' });
-    const dst = path.join(tmpDir, 'dst');
-    syncSkillSymlinks(dst, [{ name: 'a', skillDir: src, plugin: 'p', pluginRoot: src }]);
-    fs.unlinkSync(path.join(src, 'OLD.md'));
-    syncSkillSymlinks(dst, [{ name: 'a', skillDir: src, plugin: 'p', pluginRoot: src }]);
-    expect(fs.existsSync(path.join(dst, 'a', 'OLD.md'))).toBe(false);
-  });
-
-  it('migrates legacy top-level symlinks into mirror dirs', () => {
-    const src = makeSourceSkill(path.join(tmpDir, 'src'));
-    const dst = path.join(tmpDir, 'dst');
-    fs.mkdirSync(dst, { recursive: true });
-    fs.symlinkSync(src, path.join(dst, 'legacy'));
-    syncSkillSymlinks(dst, [{ name: 'legacy', skillDir: src, plugin: 'p', pluginRoot: src }]);
-    expect(fs.lstatSync(path.join(dst, 'legacy')).isSymbolicLink()).toBe(false);
-    expect(fs.lstatSync(path.join(dst, 'legacy')).isDirectory()).toBe(true);
-    expect(fs.lstatSync(path.join(dst, 'legacy', 'SKILL.md')).isFile()).toBe(true);
-  });
 });

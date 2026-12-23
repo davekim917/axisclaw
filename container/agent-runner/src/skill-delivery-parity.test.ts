@@ -8,9 +8,8 @@ import { planCodexPluginRegistration, syncAgentSkillsMirror, type AgentSkillsMir
 import { splitExcludedPlugins } from './plugin-exclusions.js';
 import { isModelInvocationDisabled, readSkillMeta } from './plugin-skill-discovery.js';
 import { discoverPlugins } from './providers/claude.js';
-import { openCodeSkillPermission, openCodeSkillRoots } from './providers/opencode.js';
 
-type Runtime = 'claude' | 'codex' | 'opencode' | 'opencode2';
+type Runtime = 'claude' | 'codex' | 'opencode2';
 const NONE = splitExcludedPlugins(undefined);
 
 let root: string;
@@ -65,7 +64,7 @@ beforeAll(() => {
     plan.action === 'register' && plan.pluginDir ? declaredSkillPaths(plan.pluginDir, '.codex-plugin/plugin.json', []) : [],
   );
   delivered.codex = new Map([...skillsIn(codexNative), ...mirrored('codex')]);
-  for (const runtime of ['opencode', 'opencode2'] as const) delivered[runtime] = mirrored(runtime);
+  delivered.opencode2 = mirrored('opencode2');
 });
 
 afterAll(() => {
@@ -73,7 +72,7 @@ afterAll(() => {
 });
 
 describe('skill delivery parity across runtimes', () => {
-  it.each(['claude', 'opencode', 'opencode2'] as const)(
+  it.each(['claude', 'opencode2'] as const)(
     '%s receives every skill in the plugin store, invoke-only ones included',
     (runtime) => {
       expect([...delivered[runtime].keys()].sort()).toEqual(expected.skills);
@@ -112,12 +111,5 @@ describe('skill delivery parity across runtimes', () => {
     expect([...skillsIn([linked.target]).keys()]).toEqual(['chart-notes']);
     fs.unlinkSync(path.join(linked.bundled, 'chart-notes'));
     expect(fs.readFileSync(path.join(linked.target, 'chart-notes', 'run.sh'), 'utf8')).toBe('echo ran');
-  });
-
-  it('opencode 1.x, which ignores the flag, denies exactly the invoke-only skills to its model', () => {
-    expect(openCodeSkillPermission(openCodeSkillRoots({}, mirrorRoots('opencode')))).toEqual({
-      '*': 'allow',
-      ...Object.fromEntries(expected.invokeOnly.map((name) => [name, 'deny'])),
-    });
   });
 });

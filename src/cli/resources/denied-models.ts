@@ -36,13 +36,13 @@ registerResource({
   plural: 'denied-models',
   table: 'denied_models',
   description:
-    'Blocklist of model slugs the agent must never use. Refused wherever a model is set (groups config update, change_model, chat -m/-m1, task pins, channel defaults) and filtered out of list_models; a stored setting that names one is dropped at spawn and per turn, with an ERROR log. Empty by default — operator adds entries to forbid specific slugs (e.g. anthropic/claude-opus-4-7 to prevent wrong-subscription bills).',
+    'Blocklist of model slugs the agent must never use. Refused wherever a model is set (groups config update, change_model, chat -m/-m1, task pins, channel defaults); a stored setting that names one is dropped at spawn and per turn, with an ERROR log. Empty by default — operator adds entries to forbid specific slugs (e.g. anthropic/claude-opus-4-7 to prevent wrong-subscription bills).',
   idColumn: 'slug',
   columns: [
     {
       name: 'provider',
       type: 'string',
-      description: 'Matches container_configs.provider (e.g. opencode, codex, claude).',
+      description: 'The provider whose models the row names: claude, codex, agy, or opencode for every OpenCode group.',
     },
     {
       name: 'slug',

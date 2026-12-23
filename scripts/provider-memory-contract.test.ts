@@ -54,41 +54,22 @@ function conformantFixture(provider: MemoryConformantProvider): Map<string, stri
       '}',
     ].join('\n'),
   );
-  if (provider === 'codex') {
-    fixture.set(
-      'container/agent-runner/src/providers/codex-app-server.ts',
-      [
-        'interface StartParams { baseInstructions?: string }',
-        "const overrides = ['memories.generate_memories=false', 'memories.use_memories=false'];",
-      ].join('\n'),
-    );
-    fixture.set(
-      'container/agent-runner/src/providers/codex-app-server.test.ts',
-      "expect(args).toContain('memories.generate_memories=false');\nexpect(args).toContain('memories.use_memories=false');\n",
-    );
-  } else {
-    fixture.set(
-      '.claude/skills/add-opencode/SKILL.md',
-      [
-        'pnpm exec tsx scripts/provider-memory-contract.ts --provider opencode --ref "$remote/providers" --install',
-        'OPENCODE_VERSION="$(pnpm exec tsx -e \'import fs from "node:fs"; import { effectiveDockerArgBeforeFinalRun } from "./setup/lib/dockerfile-version.ts";',
-        '"opencode-ai@${OPENCODE_VERSION}"',
-        'cd container/agent-runner && bun add @opencode-ai/sdk@"${OPENCODE_VERSION}" && cd -',
-        'ncl groups config update --id <group-id> --provider opencode2',
-        'The installer fails closed before the first write for a possible local customization.',
-        'No `auth.json` is ever staged into a container: the gateway injects the vault key.',
-        'An `anthropic/*` model needs an Anthropic API key in the vault, registered with `--type anthropic`.',
-        'onecli secrets create --name "OpenCode-Go" --type generic \\',
-        '  --value YOUR_GO_KEY --host-pattern opencode.ai --path-pattern "/zen/go/*" \\',
-        '  --header-name "Authorization" --value-format "Bearer {value}"',
-      ].join('\n'),
-    );
-  }
+  fixture.set(
+    'container/agent-runner/src/providers/codex-app-server.ts',
+    [
+      'interface StartParams { baseInstructions?: string }',
+      "const overrides = ['memories.generate_memories=false', 'memories.use_memories=false'];",
+    ].join('\n'),
+  );
+  fixture.set(
+    'container/agent-runner/src/providers/codex-app-server.test.ts',
+    "expect(args).toContain('memories.generate_memories=false');\nexpect(args).toContain('memories.use_memories=false');\n",
+  );
   return fixture;
 }
 
 describe('provider registry memory conformance', () => {
-  for (const provider of ['codex', 'opencode'] as const) {
+  for (const provider of ['codex'] as const) {
     it(`accepts a conformant ${provider} payload`, () => {
       const fixture = conformantFixture(provider);
       expect(
@@ -116,19 +97,6 @@ describe('provider registry memory conformance', () => {
       );
     });
   }
-
-  it('rejects an OpenCode payload whose skill still selects OpenCode 1.x for a group', () => {
-    const fixture = conformantFixture('opencode');
-    const skillFile = '.claude/skills/add-opencode/SKILL.md';
-    fixture.set(skillFile, fixture.get(skillFile)!.replace('--provider opencode2', '--provider opencode'));
-    const issues = validateProviderMemoryPayload('opencode', (file) => fixture.get(file), { requirePayloadRoster: true });
-    expect(issues).toEqual(
-      expect.arrayContaining([
-        expect.stringContaining('container-config provider selection'),
-        expect.stringContaining('retired OpenCode 1.x group selection'),
-      ]),
-    );
-  });
 
   it('rejects an incomplete Codex branch payload with every missing path named', () => {
     const issues = validateProviderMemoryPayload('codex', () => undefined, { requirePayloadRoster: true });
@@ -159,15 +127,6 @@ describe('provider registry memory conformance', () => {
     expect(fs.existsSync(path.join(process.cwd(), 'setup/lib/dockerfile-version.test.ts'))).toBe(true);
   });
 
-  it('keeps both OpenCode registration guards inside the provider payload roster', () => {
-    expect(PROVIDER_PAYLOAD_FILES.opencode).toEqual(
-      expect.arrayContaining([
-        'src/providers/opencode-registration.test.ts',
-        'container/agent-runner/src/providers/opencode-registration.test.ts',
-      ]),
-    );
-  });
-
   it('requires both Codex opaque-memory disable overrides and their regression tests', () => {
     const fixture = conformantFixture('codex');
     fixture.set(
@@ -187,113 +146,11 @@ describe('provider registry memory conformance', () => {
   });
 
   it('the composed-tree roster gate rejects one missing copied file', () => {
-    const fixture = conformantFixture('opencode');
-    fixture.delete('src/providers/opencode-registration.test.ts');
+    const fixture = conformantFixture('codex');
+    fixture.delete('src/providers/codex-registration.test.ts');
     expect(
-      validateProviderMemoryPayload('opencode', (file) => fixture.get(file), { requirePayloadRoster: true }),
-    ).toContain('src/providers/opencode-registration.test.ts: missing from provider payload');
-  });
-
-  it('rejects a stale customization-destructive OpenCode operator skill in the fetched branch', () => {
-    const fixture = conformantFixture('opencode');
-    fixture.set(
-      '.claude/skills/add-opencode/SKILL.md',
-      [
-        'Set AGENT_PROVIDER=opencode.',
-        'If installed, skip to **Configuration**.',
-        'git show origin/providers:src/providers/opencode.ts > src/providers/opencode.ts',
-        "User edits to these files won't survive a re-run.",
-        'bun add @opencode-ai/sdk@1.4.17',
-      ].join('\n'),
-    );
-
-    expect(validateProviderMemoryPayload('opencode', (file) => fixture.get(file))).toEqual(
-      expect.arrayContaining([
-        expect.stringContaining('create-only fetched-ref installer'),
-        expect.stringContaining('Dockerfile-derived OpenCode SDK pin'),
-        expect.stringContaining('container-config provider selection'),
-        expect.stringContaining('customization-preserving fail-closed contract'),
-        expect.stringContaining('retired AGENT_PROVIDER configuration'),
-        expect.stringContaining('wholesale provider overwrite'),
-        expect.stringContaining('customization-destructive reapply'),
-        expect.stringContaining('stale OpenCode version pin'),
-        expect.stringContaining('installed-state gate bypass'),
-      ]),
-    );
-  });
-
-  it('rejects OpenCode Anthropic guidance that substitutes environment auth for the vault', () => {
-    const fixture = conformantFixture('opencode');
-    fixture.set(
-      '.claude/skills/add-opencode/SKILL.md',
-      [
-        fixture.get('.claude/skills/add-opencode/SKILL.md')!,
-        'For `anthropic/*`, OpenCode uses the normal Anthropic env inside the container.',
-      ].join('\n'),
-    );
-
-    expect(validateProviderMemoryPayload('opencode', (file) => fixture.get(file))).toContain(
-      '.claude/skills/add-opencode/SKILL.md: contains forbidden false Anthropic environment-auth guidance for OpenCode',
-    );
-  });
-
-  it.each([
-    [
-      'a scoped auth.json selection',
-      'AUTH_FILE="$HOME/.local/share/opencode-<group-folder>/auth.json"',
-      'native OpenCode auth.json selection',
-    ],
-    ['a shared-login selection', 'AUTH_FILE="${SHARED_AUTH}"', 'native OpenCode auth.json selection'],
-    ['a native login', 'XDG_DATA_HOME="$TMPXDG" opencode providers login --provider opencode', 'native OpenCode login'],
-    [
-      'a native auth.json parser check',
-      'import { parseOpenCodeAuthProviders } from "./container/agent-runner/src/providers/opencode.ts";',
-      'native OpenCode auth.json validation',
-    ],
-  ])('rejects OpenCode guidance that stages a native credential: %s', (_label, line, rule) => {
-    const fixture = conformantFixture('opencode');
-    fixture.set(
-      '.claude/skills/add-opencode/SKILL.md',
-      [fixture.get('.claude/skills/add-opencode/SKILL.md')!, line].join('\n'),
-    );
-
-    expect(validateProviderMemoryPayload('opencode', (file) => fixture.get(file))).toContain(
-      `.claude/skills/add-opencode/SKILL.md: contains forbidden ${rule}`,
-    );
-  });
-
-  it.each([
-    [
-      'vault-only OpenCode credential statement',
-      'No `auth.json` is ever staged into a container: the gateway injects the vault key.',
-    ],
-    ['vault API-key requirement for Anthropic OpenCode models', 'registered with `--type anthropic`.'],
-    ['OpenCode Go vault secret registration', '--path-pattern "/zen/go/*"'],
-  ])('requires the %s', (rule, removed) => {
-    const fixture = conformantFixture('opencode');
-    fixture.set(
-      '.claude/skills/add-opencode/SKILL.md',
-      fixture.get('.claude/skills/add-opencode/SKILL.md')!.replace(removed, ''),
-    );
-
-    expect(validateProviderMemoryPayload('opencode', (file) => fixture.get(file))).toContain(
-      `.claude/skills/add-opencode/SKILL.md: missing ${rule}`,
-    );
-  });
-
-  it('rejects size-only OpenCode auth checks', () => {
-    const fixture = conformantFixture('opencode');
-    fixture.set(
-      '.claude/skills/add-opencode/SKILL.md',
-      [
-        fixture.get('.claude/skills/add-opencode/SKILL.md')!,
-        'test -s "$HOME/.local/share/opencode-<group-folder>/auth.json" || test -s "$HOME/.local/share/opencode/auth.json"',
-      ].join('\n'),
-    );
-
-    expect(validateProviderMemoryPayload('opencode', (file) => fixture.get(file))).toContain(
-      '.claude/skills/add-opencode/SKILL.md: contains forbidden size-only native OpenCode auth validation',
-    );
+      validateProviderMemoryPayload('codex', (file) => fixture.get(file), { requirePayloadRoster: true }),
+    ).toContain('src/providers/codex-registration.test.ts: missing from provider payload');
   });
 
   it('the exact-ref parity gate rejects an older tree that is still semantically conformant', () => {
@@ -315,40 +172,12 @@ describe('provider registry memory conformance', () => {
     const original = console.error;
     console.error = (message?: unknown) => void messages.push(String(message));
     try {
-      expect(runProviderMemoryContractCli(['--provider', 'opencode', '--root', projectRoot, '--require-payload'])).toBe(
-        1,
-      );
+      expect(runProviderMemoryContractCli(['--provider', 'codex', '--root', projectRoot, '--require-payload'])).toBe(1);
     } finally {
       console.error = original;
     }
     expect(messages.join('\n')).toContain('The composed provider tree is not conformant');
     expect(messages.join('\n')).not.toContain('No provider files were copied');
-  });
-
-  it('the create-only OpenCode installer preserves prior bytes and retains publications after failure', () => {
-    const projectRoot = tempRoot('provider-memory-retention-');
-    const fixture = conformantFixture('opencode');
-    for (const [index, relativePath] of PROVIDER_PAYLOAD_FILES.opencode.entries()) {
-      if (index === 1) continue;
-      const target = path.join(projectRoot, relativePath);
-      fs.mkdirSync(path.dirname(target), { recursive: true });
-      fs.writeFileSync(target, fixture.get(relativePath)!);
-    }
-    fs.writeFileSync(path.join(projectRoot, 'unrelated.txt'), 'also-customized\n');
-    const before = treeSnapshot(projectRoot);
-
-    expect(() =>
-      installProviderMemoryPayload('opencode', (file) => fixture.get(file), projectRoot, {
-        afterWrite: (_file, index) => {
-          if (index === 3) throw new Error('simulated disk failure');
-        },
-      }),
-    ).toThrow('simulated disk failure');
-    const after = treeSnapshot(projectRoot);
-    expect(after).toMatchObject(before);
-    expect(after[PROVIDER_PAYLOAD_FILES.opencode[1]]).toBe(
-      Buffer.from(fixture.get(PROVIDER_PAYLOAD_FILES.opencode[1])!).toString('base64'),
-    );
   });
 
   it('the create-only Codex installer preserves prior bytes and retains publications after failure', () => {
@@ -379,30 +208,30 @@ describe('provider registry memory conformance', () => {
 
   it('refuses to overwrite a differing provider-owned file before any write', () => {
     const projectRoot = tempRoot('provider-memory-customization-');
-    const fixture = conformantFixture('opencode');
-    const customized = PROVIDER_PAYLOAD_FILES.opencode[2];
+    const fixture = conformantFixture('codex');
+    const customized = PROVIDER_PAYLOAD_FILES.codex[2];
     const target = path.join(projectRoot, customized);
     fs.mkdirSync(path.dirname(target), { recursive: true });
     fs.writeFileSync(target, '// operator customization\n');
     fs.writeFileSync(path.join(projectRoot, 'unrelated.txt'), 'must survive\n');
     const before = treeSnapshot(projectRoot);
 
-    expect(() => installProviderMemoryPayload('opencode', (file) => fixture.get(file), projectRoot)).toThrow(
+    expect(() => installProviderMemoryPayload('codex', (file) => fixture.get(file), projectRoot)).toThrow(
       'refusing to overwrite possible customization',
     );
     expect(treeSnapshot(projectRoot)).toEqual(before);
-    for (const relativePath of PROVIDER_PAYLOAD_FILES.opencode) {
+    for (const relativePath of PROVIDER_PAYLOAD_FILES.codex) {
       if (relativePath !== customized) expect(fs.existsSync(path.join(projectRoot, relativePath))).toBe(false);
     }
   });
 
   it('preserves a customization created after preflight instead of replacing it', () => {
     const projectRoot = tempRoot('provider-memory-concurrent-customization-');
-    const fixture = conformantFixture('opencode');
-    const racedPath = PROVIDER_PAYLOAD_FILES.opencode[1];
+    const fixture = conformantFixture('codex');
+    const racedPath = PROVIDER_PAYLOAD_FILES.codex[1];
 
     expect(() =>
-      installProviderMemoryPayload('opencode', (file) => fixture.get(file), projectRoot, {
+      installProviderMemoryPayload('codex', (file) => fixture.get(file), projectRoot, {
         afterWrite: (_file, index) => {
           if (index !== 0) return;
           const target = path.join(projectRoot, racedPath);
@@ -415,21 +244,21 @@ describe('provider registry memory conformance', () => {
     expect(fs.readFileSync(path.join(projectRoot, racedPath), 'utf8')).toBe(
       '// customization created during install\n',
     );
-    expect(fs.readFileSync(path.join(projectRoot, PROVIDER_PAYLOAD_FILES.opencode[0]), 'utf8')).toBe(
-      fixture.get(PROVIDER_PAYLOAD_FILES.opencode[0]),
+    expect(fs.readFileSync(path.join(projectRoot, PROVIDER_PAYLOAD_FILES.codex[0]), 'utf8')).toBe(
+      fixture.get(PROVIDER_PAYLOAD_FILES.codex[0]),
     );
-    for (const relativePath of PROVIDER_PAYLOAD_FILES.opencode.slice(2)) {
+    for (const relativePath of PROVIDER_PAYLOAD_FILES.codex.slice(2)) {
       expect(fs.existsSync(path.join(projectRoot, relativePath))).toBe(false);
     }
   });
 
   it('never deletes a published path that is customized before a later install failure', () => {
     const projectRoot = tempRoot('provider-memory-published-customization-');
-    const fixture = conformantFixture('opencode');
-    const publishedPath = PROVIDER_PAYLOAD_FILES.opencode[0];
+    const fixture = conformantFixture('codex');
+    const publishedPath = PROVIDER_PAYLOAD_FILES.codex[0];
 
     expect(() =>
-      installProviderMemoryPayload('opencode', (file) => fixture.get(file), projectRoot, {
+      installProviderMemoryPayload('codex', (file) => fixture.get(file), projectRoot, {
         afterWrite: (_file, index) => {
           if (index !== 0) return;
           fs.writeFileSync(path.join(projectRoot, publishedPath), '// customization after publication\n');
@@ -441,12 +270,12 @@ describe('provider registry memory conformance', () => {
     expect(fs.readFileSync(path.join(projectRoot, publishedPath), 'utf8')).toBe('// customization after publication\n');
   });
 
-  it('the create-only OpenCode installer rejects stale content before writing', () => {
+  it('the create-only Codex installer rejects stale content before writing', () => {
     const projectRoot = tempRoot('provider-memory-stale-');
     fs.writeFileSync(path.join(projectRoot, 'customization.txt'), 'must survive\n');
     const before = treeSnapshot(projectRoot);
 
-    expect(() => installProviderMemoryPayload('opencode', () => '// stale but present\n', projectRoot)).toThrow(
+    expect(() => installProviderMemoryPayload('codex', () => '// stale but present\n', projectRoot)).toThrow(
       'shared trusted-static lifecycle import',
     );
     expect(treeSnapshot(projectRoot)).toEqual(before);
@@ -455,21 +284,21 @@ describe('provider registry memory conformance', () => {
   it('the create-only installer rejects an existing symlink before writing and preserves its type and target', () => {
     const projectRoot = tempRoot('provider-memory-symlink-');
     const externalRoot = tempRoot('provider-memory-symlink-external-');
-    const fixture = conformantFixture('opencode');
-    const relativePath = PROVIDER_PAYLOAD_FILES.opencode[0];
+    const fixture = conformantFixture('codex');
+    const relativePath = PROVIDER_PAYLOAD_FILES.codex[0];
     const target = path.join(projectRoot, relativePath);
     const external = path.join(externalRoot, 'custom-provider.ts');
     fs.mkdirSync(path.dirname(target), { recursive: true });
     fs.writeFileSync(external, 'external-customization\n');
     fs.symlinkSync(external, target);
 
-    expect(() => installProviderMemoryPayload('opencode', (file) => fixture.get(file), projectRoot)).toThrow(
+    expect(() => installProviderMemoryPayload('codex', (file) => fixture.get(file), projectRoot)).toThrow(
       'existing target is not a regular file',
     );
     expect(fs.lstatSync(target).isSymbolicLink()).toBe(true);
     expect(fs.readlinkSync(target)).toBe(external);
     expect(fs.readFileSync(external, 'utf8')).toBe('external-customization\n');
-    for (const other of PROVIDER_PAYLOAD_FILES.opencode.slice(1)) {
+    for (const other of PROVIDER_PAYLOAD_FILES.codex.slice(1)) {
       expect(fs.existsSync(path.join(projectRoot, other))).toBe(false);
     }
   });
@@ -477,14 +306,14 @@ describe('provider registry memory conformance', () => {
   it('rejects a symlinked parent before publishing any provider payload outside the project root', () => {
     const projectRoot = tempRoot('provider-memory-parent-symlink-');
     const externalRoot = tempRoot('provider-memory-parent-symlink-external-');
-    const fixture = conformantFixture('opencode');
+    const fixture = conformantFixture('codex');
     fs.symlinkSync(externalRoot, path.join(projectRoot, 'src'));
 
-    expect(() => installProviderMemoryPayload('opencode', (file) => fixture.get(file), projectRoot)).toThrow(
+    expect(() => installProviderMemoryPayload('codex', (file) => fixture.get(file), projectRoot)).toThrow(
       /symlinked parent/i,
     );
     expect(fs.readdirSync(externalRoot)).toEqual([]);
-    for (const relativePath of PROVIDER_PAYLOAD_FILES.opencode) {
+    for (const relativePath of PROVIDER_PAYLOAD_FILES.codex) {
       expect(fs.existsSync(path.join(projectRoot, relativePath))).toBe(false);
     }
   });
@@ -535,52 +364,11 @@ describe('provider registry memory conformance', () => {
     expect(removal).not.toContain('filter((t) => t.name !== "@openai/codex")');
   });
 
-  it('add-opencode validates the fetched ref before its first redirect and the composed roster before integration', () => {
-    const skill = fs.readFileSync(path.join(process.cwd(), '.claude/skills/add-opencode/SKILL.md'), 'utf8');
-    const install = skill.indexOf(
-      'provider-memory-contract.ts --provider opencode --ref "$remote/providers" --install',
-    );
-    const postCopy = skill.indexOf('provider-memory-contract.ts --provider opencode --require-payload');
-    const firstIntegration = skill.indexOf("import './opencode.js';", postCopy);
-    const installFenceStart = skill.lastIndexOf('```bash', install);
-    const installFence = skill.slice(installFenceStart, skill.indexOf('```', install));
-
-    expect(install).toBeGreaterThan(-1);
-    expect(postCopy).toBeGreaterThan(install);
-    expect(firstIntegration).toBeGreaterThan(postCopy);
-    expect(installFence).toContain('set -euo pipefail');
-    expect(installFence).toContain('remote=$(resolve_channels_remote)');
-    expect(skill).not.toContain('git show origin/providers:');
-    expect(skill).not.toContain('PROVIDERS_REMOTE');
-    expect(skill).not.toMatch(/skip to \*\*Configuration\*\*/);
-    expect(skill).not.toContain('data/v2-sessions/*/agent-runner-src');
-    expect(skill).toContain('ncl groups config update --id <group-id> --provider opencode2');
-    expect(skill).not.toMatch(/ncl groups config update [^\n]*--provider opencode(?![\w-])/);
-    expect(skill).toContain('ncl groups restart --id <group-id>');
-    expect(skill).toMatch(/fails\s+closed before the first write/i);
-    expect(skill).toMatch(/possible local\s+customization/i);
-    expect(skill).toMatch(/anthropic\/\*[\s\S]{0,400}--type anthropic/i);
-    expect(skill).toContain('No `auth.json` is ever staged');
-    expect(skill).not.toContain('AUTH_FILE=');
-    expect(skill).not.toContain('opencode providers login');
-    expect(skill).not.toMatch(/anthropic\/\*[\s\S]{0,320}normal Anthropic env/i);
-  });
-
   it('add-codex treats provider reapply differences as customizations, not overwrite permission', () => {
     const skill = fs.readFileSync(path.join(process.cwd(), '.claude/skills/add-codex/SKILL.md'), 'utf8');
     expect(skill).toMatch(/fails\s+closed before the first write/i);
     expect(skill).toMatch(/local customization/i);
     expect(skill).toMatch(/full-merge customization audit/i);
     expect(skill).not.toContain('overwrite each provider-owned file');
-  });
-
-  it('add-opencode removal never mutates retired per-group source overlays', () => {
-    const removal = fs.readFileSync(path.join(process.cwd(), '.claude/skills/add-opencode/REMOVE.md'), 'utf8');
-
-    expect(removal).not.toContain('data/v2-sessions/*/agent-runner-src');
-    expect(removal).toContain('ncl groups config update --id <group-id> --provider claude');
-    expect(removal).toContain('ncl groups restart --id <group-id>');
-    expect(removal).toContain('src/providers/opencode.container-config.test.ts');
-    expect(removal).not.toContain('set `"provider": "claude"` in `groups/<folder>/container.json`');
   });
 });

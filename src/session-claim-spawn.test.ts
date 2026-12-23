@@ -769,6 +769,28 @@ describe('claim-first spawn', () => {
     }
   });
 
+  it.each([
+    ['a group still on it', 'opencode', null],
+    ['a session stamped with it', 'opencode2', 'opencode'],
+    ['a group still on it whose session names another provider', 'opencode', 'codex'],
+  ])('refuses %s, naming opencode2, even with a fallback that could answer', async (_label, provider, stamped) => {
+    const id = 'sess-oc1';
+    await seedSession(id);
+    await getDb().run('UPDATE sessions SET agent_provider = ? WHERE id = ?', stamped, id);
+    const config = path.join(TEST_GROUPS_DIR, AGENT_GROUP_FOLDER, 'container.json');
+    fsNode.writeFileSync(config, JSON.stringify({ provider, providerFallback: { provider: 'claude' } }));
+    await markProviderUnavailable(AGENT_GROUP_ID, stamped ?? provider, 'quota');
+    try {
+      await expect(wakeContainer(callerSnapshot(id))).resolves.toBe(false);
+
+      const errors = vi.mocked(log.warn).mock.calls.map((call) => String((call[1] as { err?: unknown }).err));
+      expect(errors).toContain("Error: Provider 'opencode' (OpenCode 1.x) was removed; use 'opencode2'.");
+      expect(containerSpawned(id)).toBe(false);
+    } finally {
+      fsNode.rmSync(config);
+    }
+  });
+
   it('refuses a spawn whose mount destination became a link after rendering, and creates nothing through it', async () => {
     const id = 'sess-late-destination-link';
     await seedSession(id);

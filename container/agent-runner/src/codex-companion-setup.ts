@@ -36,12 +36,8 @@ import {
   formatCodexHookTrustProblem,
   mergeCodexHookTrustIntoToml,
 } from './providers/codex-hook-trust.js';
-import {
-  type AgentRuntime,
-  type DiscoveredSkill,
-  discoverPortableSkills,
-  syncSkillSymlinks as syncDiscoveredSkillSymlinks,
-} from './plugin-skill-discovery.js';
+import { type AgentRuntime, type DiscoveredSkill, discoverPortableSkills } from './plugin-skill-discovery.js';
+import { syncSkillSymlinks as syncDiscoveredSkillSymlinks } from './plugin-skill-mirror.js';
 import { CODEX_MODEL_AUTO_COMPACT_TOKEN_LIMIT, CODEX_MODEL_CONTEXT_WINDOW } from './providers/codex-context-window.js';
 import { providerContract } from './providers/contract.js';
 import {
@@ -1004,7 +1000,7 @@ export const CONTAINER_SKILL_MIRROR_ROOTS: AgentSkillsMirrorRoots = {
 
 /**
  * Codex scans this dir (verified via `codex debug prompt-input`); needed for codex-primary and codex-as-peer. OpenCode
- * 1.x and 2.x read it as their `~/.agents/skills` compatibility root.
+ * reads it as its `~/.agents/skills` compatibility root.
  */
 export function syncAgentSkillsMirror(provider?: string, roots = CONTAINER_SKILL_MIRROR_ROOTS): void {
   // Defers to any pre-existing non-symlink content (host-side mounts or operator-managed installs).

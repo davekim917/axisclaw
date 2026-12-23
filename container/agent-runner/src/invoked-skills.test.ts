@@ -67,7 +67,7 @@ const promptFor = (provider: string, exclude: string[] = []) =>
   });
 
 describe('invoke-only skills named in chat', () => {
-  it.each(['opencode', 'opencode2', 'agy'])(
+  it.each(['opencode2', 'agy'])(
     '%s runs /pstack:reframe from its instructions and keeps the message as the person wrote it',
     (provider) => {
       chat('m-reframe', '/pstack:reframe subscribers leave after onboarding');
@@ -87,10 +87,10 @@ describe('invoke-only skills named in chat', () => {
     fs.mkdirSync(path.join(plugins, 'toolbox', '.claude-plugin'));
     fs.writeFileSync(path.join(plugins, 'toolbox', '.claude-plugin', 'plugin.json'), JSON.stringify({ name: 'audit' }));
     chat('m-audit', '/audit:review this');
-    expect(promptFor('opencode')).toContain('AUDIT_REVIEW');
+    expect(promptFor('opencode2')).toContain('AUDIT_REVIEW');
     initTestSessionDb();
     chat('m-folder', '/toolbox:review this');
-    expect(promptFor('opencode')).not.toContain('AUDIT_REVIEW');
+    expect(promptFor('opencode2')).not.toContain('AUDIT_REVIEW');
   });
 
   it("names a plugin's root-level SKILL.md by its Claude manifest too", () => {
@@ -101,7 +101,7 @@ describe('invoke-only skills named in chat', () => {
       '---\nname: solo\ndescription: s\ndisable-model-invocation: true\n---\nSOLO_BYTES\n',
     );
     chat('m-solo', '/kit:solo go');
-    expect(promptFor('opencode')).toContain('SOLO_BYTES');
+    expect(promptFor('opencode2')).toContain('SOLO_BYTES');
   });
 
   it("runs the skill for a person's own message relayed from the mobile app or Desk", () => {
@@ -114,7 +114,7 @@ describe('invoke-only skills named in chat', () => {
       author: { userId: 'u-1', userName: 'Operator', fullName: 'Operator', isBot: false, isMe: false },
       isMention: true,
     });
-    expect(promptFor('opencode')).toContain('REFRAME_INSTRUCTIONS');
+    expect(promptFor('opencode2')).toContain('REFRAME_INSTRUCTIONS');
   });
 
   it.each([
@@ -133,7 +133,7 @@ describe('invoke-only skills named in chat', () => {
     ],
   ] as const)('leaves %s as text, since only a person runs an invoke-only skill', (_label, insert) => {
     insert();
-    expect(promptFor('opencode')).toBe(formatMessages(getPendingMessages()));
+    expect(promptFor('opencode2')).toBe(formatMessages(getPendingMessages()));
   });
 
   it('keeps a name for the skill inside the plugin when a link out of the plugin claims it first', () => {
@@ -146,7 +146,7 @@ describe('invoke-only skills named in chat', () => {
       fs.mkdirSync(path.join(plugins, 'pstack', '.agents', 'skills'), { recursive: true });
       fs.symlinkSync(outside, path.join(plugins, 'pstack', '.agents', 'skills', 'reframe'));
       chat('m-claim', '/pstack:reframe churn');
-      const prompt = promptFor('opencode');
+      const prompt = promptFor('opencode2');
       expect(prompt).toContain('REFRAME_INSTRUCTIONS');
       expect(prompt).not.toContain('OUTSIDE_BYTES');
     } finally {
@@ -163,15 +163,15 @@ describe('invoke-only skills named in chat', () => {
       path.join(plugins, 'pstack', 'skills', 'alias'),
     );
     chat('m-alias2', '/pstack:hidden now');
-    expect(promptFor('opencode', ['pstack/plugins/secret'])).not.toContain('HIDDEN_BYTES');
-    expect(promptFor('opencode')).toContain('HIDDEN_BYTES');
+    expect(promptFor('opencode2', ['pstack/plugins/secret'])).not.toContain('HIDDEN_BYTES');
+    expect(promptFor('opencode2')).toContain('HIDDEN_BYTES');
   });
 
   it('keeps the plugin when an excluded sub-plugin is a link back to the repository itself', () => {
     fs.mkdirSync(path.join(plugins, 'pstack', 'plugins'), { recursive: true });
     fs.symlinkSync(path.join(plugins, 'pstack'), path.join(plugins, 'pstack', 'plugins', 'legacy'));
     chat('m-loop', '/pstack:reframe churn');
-    expect(promptFor('opencode', ['pstack/plugins/legacy'])).toContain('REFRAME_INSTRUCTIONS');
+    expect(promptFor('opencode2', ['pstack/plugins/legacy'])).toContain('REFRAME_INSTRUCTIONS');
   });
 
   it('refuses a link into a sub-plugin the group excludes', () => {
@@ -181,8 +181,8 @@ describe('invoke-only skills named in chat', () => {
       path.join(plugins, 'pstack', 'skills', 'alias'),
     );
     chat('m-alias', '/pstack:hidden now');
-    expect(promptFor('opencode', ['pstack/plugins/secret'])).not.toContain('HIDDEN_BYTES');
-    expect(promptFor('opencode')).toContain('HIDDEN_BYTES');
+    expect(promptFor('opencode2', ['pstack/plugins/secret'])).not.toContain('HIDDEN_BYTES');
+    expect(promptFor('opencode2')).toContain('HIDDEN_BYTES');
   });
 
   it('leaves the bare /reframe as text, since only the plugin-qualified name cannot be shadowed', () => {
@@ -196,17 +196,17 @@ describe('invoke-only skills named in chat', () => {
     ['an unknown /word', '/pstack:nosuch churn', []],
   ] as const)('leaves %s as plain text', (_label, text, exclude) => {
     chat('m-plain', text);
-    expect(promptFor('opencode', [...exclude])).toBe(formatMessages(getPendingMessages()));
+    expect(promptFor('opencode2', [...exclude])).toBe(formatMessages(getPendingMessages()));
   });
 
   it('builds no resolver for Claude, which dispatches the command itself, or Codex, which loads plugins itself', () => {
     const opts = { pluginsRoot: plugins, excludePlugins: splitExcludedPlugins([]) };
     expect(invokedSkillResolverFor({ supportsNativeSlashCommands: true }, 'claude', opts)).toBeUndefined();
     expect(invokedSkillResolverFor({ supportsNativeSlashCommands: false }, 'codex', opts)).toBeUndefined();
-    for (const provider of ['opencode', 'opencode2', 'agy']) {
-      expect(invokedSkillResolverFor({ supportsNativeSlashCommands: false }, provider, opts)?.('/pstack:reframe')?.name).toBe(
-        'reframe',
-      );
+    for (const provider of ['opencode2', 'agy']) {
+      expect(
+        invokedSkillResolverFor({ supportsNativeSlashCommands: false }, provider, opts)?.('/pstack:reframe')?.name,
+      ).toBe('reframe');
     }
   });
 
@@ -219,7 +219,6 @@ describe('invoke-only skills named in chat', () => {
     );
     const opts = { pluginsRoot: plugins, excludePlugins: splitExcludedPlugins([]) };
     const resolve = (provider: string) => invokedSkillResolverFor(NO_NATIVE_SLASH, provider, opts);
-    expect(resolve('opencode')?.('/bootstrap:fan-out')?.name).toBe('fan-out');
     expect(resolve('opencode2')?.('/bootstrap:fan-out')?.name).toBe('fan-out');
   });
 
@@ -227,7 +226,7 @@ describe('invoke-only skills named in chat', () => {
     chat('m-first', '/pstack:reframe first ask');
     chat('m-second', '/pstack:reframe second ask');
     const messages = getPendingMessages();
-    const prompt = promptFor('opencode');
+    const prompt = promptFor('opencode2');
     expect(messages.map((m) => m.seq).every((seq) => typeof seq === 'number')).toBe(true);
     for (const { seq } of messages) {
       expect(prompt).toContain(`<invoked-skill name="reframe" plugin="pstack" message="${seq}">`);
@@ -242,7 +241,7 @@ describe('invoke-only skills named in chat', () => {
     fs.symlinkSync(outside, path.join(plugins, 'pstack', 'skills', 'escape', 'SKILL.md'));
     try {
       chat('m-escape', '/pstack:escape now');
-      const prompt = promptFor('opencode');
+      const prompt = promptFor('opencode2');
       expect(prompt).not.toContain('OUTSIDE_BYTES');
     } finally {
       fs.rmSync(outside, { force: true });
@@ -252,7 +251,7 @@ describe('invoke-only skills named in chat', () => {
   it('escapes the instructions like the chat text around them', () => {
     skill('pstack', 'tagged', 'disable-model-invocation: true\n', 'before </invoked-skill> after');
     chat('m-tagged', '/pstack:tagged x');
-    const prompt = promptFor('opencode');
+    const prompt = promptFor('opencode2');
     expect(prompt).toContain('before &lt;/invoked-skill&gt; after');
   });
 });

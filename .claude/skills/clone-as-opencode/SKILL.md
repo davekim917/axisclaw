@@ -1,6 +1,6 @@
 ---
 name: clone-as-opencode
-description: Create an OpenCode-backed sibling agent for an existing Claude or Codex group. The sibling joins the source workgroup and shares its CLAUDE.md, repos, sources, and conversations. Cross-agent collaboration happens via standard platform `@`-mentions — requires installing a second bot app for the sibling so each agent has its own real bot user. Works on Slack and Discord. Targets OpenCode Go / Zen through a OneCLI vault key.
+description: Create an OpenCode-backed sibling agent for an existing Claude or Codex group. The sibling joins the source workgroup and shares its CLAUDE.md, repos, sources, and conversations. Cross-agent collaboration happens via standard platform `@`-mentions — requires installing a second bot app for the sibling so each agent has its own real bot user. Works on Slack and Discord. Targets OpenCode Go through a OneCLI vault key.
 ---
 
 # Clone Group As OpenCode Sibling
@@ -22,7 +22,7 @@ Create `groups/<source>-opencode/` from `groups/<source>/`. The opencode sibling
 
 > Under workgroup shared-FS (`data/workgroups/<wg>/.migrated` present), the **Repos / sources / conversations** links point at the container-absolute `/workspace/workgroup/<name>` mount instead of `../<source>/` — Step 4 detects the mode and reproduces exactly what `reconcileWorkgroupSharedDirs` already did for the existing siblings. **standing-instructions.md** stays a relative link in both modes because it is group/provider instruction state, not memory.
 
-`container.json` for the new sibling gets `provider: "opencode2"` and `memory.enabled: true`. OpenCode 1.x (`opencode`) can no longer be selected for a group, so a new sibling runs OpenCode 2.
+`container.json` for the new sibling gets `provider: "opencode2"` and `memory.enabled: true`. The older name `opencode` was removed and is refused.
 
 **One-memory invariant.** Every current and future sibling — Claude, Codex,
 OpenCode, or another provider — joins the source workgroup. Workgroup membership
@@ -58,11 +58,11 @@ access some members hold and others do not.
 ## Prerequisites
 
 - The source group exists in `groups/<source>/` and has a row in `agent_groups`.
-- `provider: "opencode2"` is registered (`src/providers/opencode2.ts`), and the OpenCode runtime is installed (`src/providers/opencode.ts`; if missing, run `/add-opencode` first).
+- The OpenCode runtime ships in trunk and in the agent image, so there is nothing to install. `/add-opencode` covers the vault key.
 - The `opencode2` preconditions in [provider migration](../../../docs/provider-migration.md#opencode-2-opencode2) hold for the sibling before its first spawn: an image with the `opencode2` CLI and models catalog, and a `NANOCLAW_OPENCODE2_MCP_GRANTS` entry for the sibling's group (without one its spawn is refused). The host reads that entry at startup, so adding it needs a host restart, which needs the operator's OK.
 - `.env` exists and is writable.
 - **You have admin rights in the platform workspace/guild** to create a second bot app for the sibling.
-- **An OpenCode account with a Go or Zen subscription.** Free-tier models work but cap out fast — Go (\$5 first month, \$10/mo after) is the recommended floor.
+- **An OpenCode account with a Go subscription.** Free-tier models work but cap out fast — Go (\$5 first month, \$10/mo after) is the recommended floor.
 
 ## Channel selection
 
@@ -277,7 +277,7 @@ diff <(jq -S "$DEL" groups/${SOURCE_FOLDER}/container.json) \
 
 **Why `credentialFolder`**: container-runner's per-group credential lookups (LOOKER_*, DBT_*, GITHUB_TOKEN_*, RENDER_PG_*, GIT_AUTHOR_*, Snowflake, etc.) key on `<BASE>_<FOLDER_UPPER>`. Without this field a sibling folder like `example-retail-opencode` would look for `LOOKER_BASE_URL_EXAMPLE_RETAIL_OPENCODE`, which doesn't exist. `credentialFolder` redirects credential lookups to the source folder; identity-bound paths (container name, group dir mount) stay on the sibling's own folder.
 
-**Note: no per-provider auth gate** — every container carries the Codex home and the staged OpenCode tree (default model, placeholder key, no credential) regardless of its provider (`src/container-runner.ts`, `stageOpenCodeXdg` in `src/providers/opencode.ts`). `codexHostAuth` is retired and ignored wherever it still appears on disk.
+**Note: no per-provider auth gate** — every container carries the Codex home and can run OpenCode 2 headless (placeholder key, no credential) regardless of its provider. `codexHostAuth` is retired and ignored wherever it still appears on disk.
 
 ### 6a. OpenCode credential (usually nothing to do)
 
@@ -299,7 +299,7 @@ onecli secrets create --name "OpenCode-Go-${SIBLING_FOLDER}" --type generic \
 ncl secrets grant --name "OpenCode-Go-${SIBLING_FOLDER}" --groups "${SIBLING_FOLDER}"
 ```
 
-Do not create `~/.local/share/opencode-${SIBLING_FOLDER}/auth.json`: the host never reads it, and a directory holding one is skipped by the host's agent and skill mirror.
+Do not create an `auth.json` for it on the host: nothing reads one.
 
 ### 6b. OpenCode model selection
 
@@ -318,40 +318,24 @@ A new Go-billing sibling needs **no model config at all** — it inherits
 ncl groups config update --id "${SIBLING_FOLDER}" --model opencode-go/glm-5.1 --effort high
 ```
 
-**Go vs Zen billing routing — by the model-slug PREFIX, not a base URL.** The
-provider prefix selects the billing endpoint, and the host derives
-`OPENCODE_PROVIDER` from it automatically:
+**The slug's prefix picks the model provider**, and with it who is billed:
+`opencode-go/*` is the Go subscription (the default), `nvidia/*` NVIDIA, and so on.
+Each prefix needs its own vault secret on that provider's host and path. Zen
+(`opencode/*`) is not available: a group model on it is refused every turn. The
+agent can switch model mid-thread with the `-m <slug>` flag, within the providers
+its container was started with; `ncl groups config update --model` /
+`change_model` is the persistent group-level equivalent.
 
-| Model slug prefix | Endpoint | Billing |
-|---|---|---|
-| `opencode-go/*` (e.g. `opencode-go/kimi-k2.7-code`) | `/zen/go/v1` | **Go subscription** (default — cheapest) |
-| `opencode/*` (e.g. `opencode/gpt-5.5`) | `/zen/v1` | **Zen credit** (opt-in; use only for a Zen-only model) |
-| `nvidia/*` | NVIDIA | per NVIDIA cred |
+**Reasoning effort** — `-e` / the `--effort` DB field accept `low | medium | high | max`;
+some models answer `max` with a 400. Unset means `high`.
 
-Each prefix needs its own vault secret on that endpoint's host and path. A Zen
-secret is also on `opencode.ai`, so under the one-key rule it replaces the Go
-key for the group it is granted to. The agent can switch model mid-thread with
-the `-m <slug>` flag — a switch within one provider keeps the running server, a
-switch across providers respawns it — and `ncl groups config update --model` /
-`change_model` is the persistent group-level equivalent. Default to
-`opencode-go/*`; reach for `opencode/*` only when you deliberately want a
-Zen-only model.
-
-**Reasoning effort** — `-e` / the `--effort` DB field accept `low | medium | high`
-(the portable intersection). `xhigh`/`max`/`minimal` are NOT accepted for
-opencode (they 400 on most Go/Zen upstreams); the container sends only
-`reasoning_effort`, never the Anthropic-specific `thinking.budgetTokens`. Leave
-unset to let each model use its upstream default (most Go thinking models —
-Kimi/GLM/DeepSeek/Qwen — already run high by default).
-
-**Picking a model** — ask the running agent to call its `list_models` tool for
-the live catalog;
-it updates dynamically. Examples: `opencode-go/kimi-k2.7-code`,
+**Picking a model** — ask a running agent for
+`bun /app/src/providers/opencode2-headless.ts models`, which lists what its container can reach. Examples: `opencode-go/kimi-k2.7-code`,
 `opencode-go/glm-5.1`, `opencode-go/deepseek-v4-pro`, `opencode-go/qwen3.7-plus`.
 
 **OpenCode Go credit overflow:** Go subscriptions drain from Zen credit balance when Go limits are hit, so one account with both plans active gives you a smooth fallback.
 
-**Auth note — what works:** every provider authenticates through a OneCLI vault secret on its host (`add-opencode/SKILL.md` has the registration for Go, Zen, DeepSeek, OpenRouter and Anthropic). Subscription sign-ins (ChatGPT, Claude Pro/Max) need a native `auth.json`, which is never staged, so they do not work here.
+**Auth note — what works:** every provider authenticates through a OneCLI vault secret on its host (`add-opencode/SKILL.md` has the registration for Go, DeepSeek, OpenRouter and Anthropic). Subscription sign-ins (ChatGPT, Claude Pro/Max) need a native `auth.json`, which is never staged, so they do not work here.
 
 ### 7. Insert the agent_groups row
 
@@ -485,8 +469,8 @@ Slack siblings don't need this mirror — Slack's channelType is already workspa
 > 1. **Wrong provider/model vs vault secret** → the agent replies `Model not
 >    found` / `Invalid API key`. Only a real agent turn reproduces it. Root cause
 >    is always: no secret granted to this sibling injects on the host and path
->    `OPENCODE_MODEL`'s provider prefix calls (e.g. `opencode/*` when only the
->    Go key is granted, or vice-versa), so the request leaves with the
+>    the model's provider prefix calls (e.g. `openrouter/*` when only the
+>    Go key is granted), so the request leaves with the
 >    placeholder key.
 > 2. **Double-prefixed `platform_id`** → delivery fails with `Invalid
 >    Discord/Slack thread ID`. The register step prepends the channel_type even
@@ -521,8 +505,7 @@ grep -E '^NANOCLAW_OPENCODE_FLEET_SECRET=' .env
 onecli secrets list | jq -r '.data[] | select(.hostPattern=="opencode.ai") | "\(.name)\t\(.pathPattern)"'
 ```
 
-`opencode-go/*` needs a granted secret whose path covers `/zen/go/`; `opencode/*`
-needs a Zen secret (`x-api-key`). After the first turn, `docker logs onecli |
+`opencode-go/*` needs a granted secret whose path covers `/zen/go/`. After the first turn, `docker logs onecli |
 grep opencode.ai | tail` shows each call's path and status.
 
 **Check C — live round-trip (the only check that exercises model + auth + delivery):**
@@ -646,8 +629,7 @@ pnpm exec tsx scripts/q.ts data/v2.db "delete from agent_groups where id='${SIBL
 # Drop the symlink tree.
 rm -rf groups/${SIBLING_FOLDER}
 
-# Drop the sibling's OpenCode mirror dir, if it has one.
-rm -rf ~/.local/share/opencode-${SIBLING_FOLDER}
+
 # Its own OpenCode secret (step 6a), if you made one.
 OC_SECRET_ID=$(onecli secrets list | jq -r --arg n "OpenCode-Go-${SIBLING_FOLDER}" '.data[] | select(.name==$n) | .id')
 [ -n "$OC_SECRET_ID" ] && onecli secrets delete --id "$OC_SECRET_ID"
@@ -688,36 +670,36 @@ Optionally, uninstall the sibling's bot app from the platform.
 ## Notes
 
 - `composeGroupClaudeMd` (host-side, every container spawn) regenerates `groups/${SIBLING_FOLDER}/AGENTS.md` from the same CLAUDE.md the source group uses. No manual AGENTS.md authoring.
-- The opencode container reads MCP server config from `mcpServers` in container.json (and any merged in via `NANOCLAW_MCP_SERVERS`), which the runtime translates to OpenCode's `mcp` config field via `mcpServersToOpenCodeConfig`.
-- No OpenCode credential is copied into any container: the gateway injects the vault key. Session state (opencode.db) stays per-session in `<sessionDir>/opencode-xdg/opencode/`, and each spawn removes any `auth.json` found there.
+- The opencode container reads MCP server config from `mcpServers` in container.json (and any merged in via `NANOCLAW_MCP_SERVERS`), which the host renders into the container's read-only OpenCode config, minus any server the group's `NANOCLAW_OPENCODE2_MCP_GRANTS` entry does not grant.
+- No OpenCode credential is copied into any container: the gateway injects the vault key. Session state stays per session, in the host's state directory for that session.
 - Worktrees are thread-scoped when `NANOCLAW_THREAD_WORKTREES=1`. Concurrent git ops across siblings share standard `.git/index.lock` semantics; turn-taking via `@`-mentions mitigates by design.
 - **OpenCode's exact Docker pin is the source of truth** for the CLI and
-  `@opencode-ai/sdk`. Derive both from it, never use `bun update`, and re-run
+  `@opencode/client`. Derive both from it, never use `bun update`, and re-run
   `bun run test src/providers/` after a deliberate bump.
 
 ### Notes on cross-sibling auth and OpenCode plan choice
 
-- One OpenCode account covers Go + Zen + free models, but the gateway keys each on its own path: Go on `/zen/go/*` (Bearer), Zen with `x-api-key`. Go drains from Zen credits when Go-tier limits are hit.
+- The gateway injects the Go key on `/zen/go/*` (Bearer). Go drains from the account's Zen credits when Go-tier limits are hit.
 - Subscription sign-ins (Claude Pro/Max, ChatGPT Plus/Pro) are not available to an OpenCode sibling: they live only in a native `auth.json`, which is never staged. Use Claude or Codex as the source side for those accounts.
 
 ## Guard parity contract
 
 The three providers (Claude, Codex, OpenCode) are **one team that must be at command-guard parity by construction** — same guards, same fail-closed behavior, enforced by a shared guard core plus a machine-checked conformance/dispatch test suite. Cloning a group as OpenCode is not "done" when the bot replies; it's done when the OpenCode sibling's guard wiring satisfies the contract below. This generalizes — see `.claude/skills/clone-as-provider-template/SKILL.md` for the provider-agnostic form.
 
-OpenCode raises the stakes: the per-spawn config allows every executing permission category (`OPENCODE_PERMISSIONS`, which denies only the headless-dead-end `question` tool), so every tool call is auto-approved and the guard plugin's `tool.execute.before` throw is the **only** guardrail standing between the agent and a destructive command. There is no second line of defense to fall back on.
+OpenCode raises the stakes: the managed policy allows every executing tool, so every call is auto-approved and the guard plugin is the **only** guardrail standing between the agent and a destructive command. There is no second line of defense to fall back on.
 
 ### The contract — what "done" means for an OpenCode sibling
 
-1. **Mount the bootstrap guard plugin; every guard routes through the shared core — no inline policy copies.** The OpenCode adapter is `opencode-guard.ts` (exports `NanoclawGuard`, mounted via the per-spawn config's `plugin: [...]` array — wired in `container/agent-runner/src/providers/opencode.ts`). It intercepts `bash` via `tool.execute.before` and edit tools via the same hook, and it imports its verdicts from the shared cores — `block-destructive-core.ts` (`evaluateBashCommand`, `evaluateGitCloneDestination`, `consumeGateApproval`, `runNanoclawGate`, `IS_NANOCLAW`), `email-gate-core.ts` (the email-gate verdict), and `file-protection-core.ts` (`EDIT_TOOLS`, `checkEditProtection`). The guard set at parity with Claude/Codex: **self-approval**, **snowflake-connector**, **email-gate**, **git-clone destination**, **destructive bash/SQL**, and **file-protection** (edits to `.env` / lockfiles / `.git` / terraform). It must never re-implement a verdict inline — the adapter owns only OpenCode's throw-to-abort I/O surface; any guard the runtime can route is sourced from the shared cores, never a local copy.
+1. **Load the bootstrap guard plugin; every guard routes through the shared core — no inline policy copies.** The adapter is bootstrap's `plugins/workflow/hooks/guards/opencode2/index.ts`. The host names it in the container's read-only OpenCode config (`src/providers/opencode2.ts`), loaded from a published bootstrap snapshot the container cannot write. It takes its verdicts from the shared cores — `block-destructive-core.ts`, `email-gate-core.ts` and `file-protection-core.ts` — so the guard set is the one Claude and Codex have: **self-approval**, **snowflake-connector**, **email-gate**, **git-clone destination**, **destructive bash/SQL**, and **file-protection**. It must never re-implement a verdict inline.
 
-2. **Refuse to spawn an unguarded prod agent — fail closed when the guard plugin is absent or malformed.** Because every executing permission category is allowed, removing every other guardrail, an OpenCode sibling running without the plugin is an unguarded prod agent. The contract is: when the guard plugin is missing or won't load, the sibling must not come up able to run destructive commands — refuse the spawn (fail closed), not warn-and-continue. The `fs.existsSync(GUARD_PLUGIN)` check that gates the `plugin: [...]` mount in `opencode.ts` is the hook point: a missing or unloadable plugin must abort the spawn, not drop the guard and proceed.
+2. **Refuse to spawn an unguarded prod agent.** A group that excludes the workflow guard, or a host without a published snapshot, gets no OpenCode spawn: it fails with a message naming the missing guard, and never warns and continues.
 
 3. **Env / secret parity — the OpenCode shell tools must not see the auth env vars.** A sibling is at parity only when its bash surface cannot `printenv` the OAuth tokens / API keys handed to the container. The robust form is to strip the auth env vars from the child process before launch. Defense-in-depth holds alongside it for OpenCode: host-side `scrubSecrets` filters secret values out of chat replies, the OneCLI proxy gates most HTTPS egress, and the container is single-tenant — but those are mitigations, not a substitute for the env strip the contract requires.
 
 4. **Pass the machine-checked suite — that gate IS the definition of done.** Two layers:
    - **Cross-surface conformance** — `conformance.test.ts` is the single readable manifest of expected verdicts for the canonical destructive / git-clone / file-protection set. If it holds, every surface that imports the same cores agrees by construction.
-   - **Per-adapter dispatch coverage** — `opencode-guard.test.ts` locks the wrapper's throw/allow contract (`gateBashOrThrow` throws on hard-block / non-ephemeral `rm` / managed-dir `git clone`, allows safe commands and `/tmp` clones). An OpenCode sibling is shipped only when conformance **and** the OpenCode dispatch-coverage test are green.
+   - **Per-adapter dispatch coverage** — bootstrap's `opencode-dispatch.test.ts` locks the adapter's block/allow contract. An OpenCode sibling is shipped only when conformance **and** the dispatch-coverage test are green.
 
-### OpenCode adds NO runtime tool-denylist — parity is a recurring enumeration test
+### The tool surface is the managed policy, not a denylist
 
-The Claude container carries a built-in tool denylist (the first responsibility of its PreToolUse hook). OpenCode has no equivalent runtime denylist, and it does not need one: the specific built-in tool names Claude denies cannot occur on OpenCode's tool surface in the first place. Parity here is therefore **not** "add a denylist to OpenCode" — it is a recurring **enumeration test** that asserts none of the denied names are reachable on OpenCode's tool surface. If a future OpenCode release ever exposes one of those names, that test fails and forces a decision. Don't port the denylist; keep the enumeration check current.
+The Claude container carries a built-in tool denylist (the first responsibility of its PreToolUse hook). On OpenCode the host writes the tool policy into the container's read-only config (`openCode2ToolPolicies`, `src/providers/opencode2.ts`), and `opencode2-managed-policy-live-path.test.ts` runs that policy on the real CLI. Don't port the denylist; change the policy.

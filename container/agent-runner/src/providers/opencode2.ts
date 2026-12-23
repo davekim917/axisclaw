@@ -12,6 +12,7 @@ import {
 import { taskListEnabled } from '../task-list.js';
 import { OPENCODE_MODEL_SLUG_RE, resolveOpenCodeModelAlias } from './model-vocabulary.js';
 import { routeHostsThroughGateway } from './opencode-subprocess-proxy.js';
+import { buildAttachmentFileParts } from './opencode2-attachments.js';
 import { openCode2HostLaunch } from './opencode2-host.js';
 import { openCode2Effort, selectOpenCode2Model } from './opencode2-model.js';
 import type { openCode2ChargeSource } from './opencode2-charge-source.js';
@@ -25,7 +26,7 @@ import type { AgentProvider, ProviderEvent, ProviderOptions, PromptAttachment, P
 
 const SHUTDOWN_MS = 15_000;
 
-// OpenCode 2's edit, write and patch tools return no language-server diagnostics, unlike the 1.x tools.
+// OpenCode 2's edit, write and patch tools return no language-server diagnostics.
 export const OPENCODE2_EDIT_CHECKS = [
   '## Checking your edits',
   "Your edit, write and patch tools do not report type or lint errors. After changing code, run the project's own typecheck and lint before you hand off or open a pull request, fix what they report, and rerun both until they pass.",
@@ -166,14 +167,9 @@ function provider(options: OpenCode2Options): AgentProvider {
               wake = undefined;
               continue;
             }
-            const { buildAttachmentFileParts } = await import('./opencode.js');
             const files = buildAttachmentFileParts(next.attachments, {
               effectiveModel: model,
-              env: {
-                NANOCLAW_OPENCODE_MODEL_ALIASES: env.NANOCLAW_OPENCODE_MODEL_ALIASES,
-                OPENCODE_MODEL: env.NANOCLAW_OPENCODE2_DECLARED_MODEL,
-                OPENCODE_MODEL_INPUT_MODALITIES: env.NANOCLAW_OPENCODE2_MODEL_INPUT_MODALITIES,
-              },
+              env,
               exists: (file) => {
                 try {
                   if (!fs.statSync(file).isFile()) return false;

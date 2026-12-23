@@ -68,14 +68,14 @@ describe('workgroup and capability config', () => {
     const providerFallback = { provider: 'OpenCode' };
     const config = readContainerConfig(folder);
     expect(() => writeContainerConfig(folder, { ...config, providerFallback })).toThrow(
-      /OpenCode 1\.x\) can no longer be selected/,
+      /OpenCode 1\.x\) was removed; use 'opencode2'/,
     );
     writeContainerConfig(folder, config);
     await expect(
       updateContainerConfig(folder, (current) => {
         current.providerFallback = providerFallback;
       }),
-    ).rejects.toThrow(/OpenCode 1\.x\) can no longer be selected/);
+    ).rejects.toThrow(/OpenCode 1\.x\) was removed; use 'opencode2'/);
   });
 
   it('refuses an opencode2 fallback on creation or update without blocking repairs of an old file', async () => {

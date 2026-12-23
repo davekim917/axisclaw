@@ -7,5 +7,4 @@
 
 import './agy.js';
 import './codex.js';
-import './opencode.js';
 import './opencode2.js';

@@ -642,7 +642,7 @@ registerResource({
         '--speed sets the provider speed tier (claude: standard|fast, the SDK fast serving tier; other providers accept only "", which clears). Takes effect at the next restart. ' +
         '--timezone takes an IANA id like "Europe/Lisbon" ("" clears back to the install default). Tasks created or edited afterwards use the new zone; an already-armed occurrence keeps its absolute fire time and the series moves onto the new grid at its next re-arm. The container clock follows after a restart. ' +
         '--provider is host-only: a container request naming it is refused, approval or not. ' +
-        '--provider REFUSES the switch when any armed scheduled-task pin would be invalid under the new provider (model/effort vocabularies do not nest: claude has ultracode, codex has ultra, opencode has neither and no xhigh). ' +
+        '--provider REFUSES the switch when any armed scheduled-task pin would be invalid under the new provider (model/effort vocabularies do not nest: claude has ultracode, codex has ultra, opencode2 has neither and no xhigh). ' +
         'Task pins are never rewritten for you and there is no --force: clear the refusal with `ncl tasks repin --target-provider <new>`, which validates against the provider you are moving TO and therefore works before the switch. ' +
         "--status-subtext on|off controls the small model/effort/context line under this group's own replies (on everywhere by default; turn it off for a group whose conversations include people outside the fleet). It is written to container.json only and takes effect at the next restart. " +
         '--sources-footer on|off adds a "Data read (recorded)" line under replies that used Looker, Snowflake or Google Sheets, built from the calls the container recorded (on by default; off writes `sourcesFooter: false`). Written to container.json only; takes effect at the next restart.',
@@ -775,8 +775,8 @@ registerResource({
           // provider while the file does not, skipping the audit.
           const fromProvider = await resolveGroupProvider(id);
           const toProvider = resolveProviderName(null, updates.provider);
+          assertSelectableProvider(toProvider);
           if (fromProvider !== toProvider) {
-            assertSelectableProvider(toProvider);
             auditedProvider = toProvider;
             fromProviderForReport = fromProvider;
             const stranded = await auditTaskPins(id, toProvider);

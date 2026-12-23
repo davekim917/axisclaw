@@ -145,7 +145,7 @@ describe('groups create adopts the winner of a concurrent folder race', () => {
     expect(resp.ok).toBe(false);
     if (resp.ok) return;
     expect(resp.error.message).toContain(
-      "DEFAULT_AGENT_PROVIDER cannot stamp a new group: Provider 'opencode' (OpenCode 1.x) can no longer be selected; use 'opencode2'",
+      "DEFAULT_AGENT_PROVIDER cannot stamp a new group: Provider 'opencode' (OpenCode 1.x) was removed; use 'opencode2'",
     );
     expect(count('SELECT COUNT(*) AS c FROM container_configs')).toBe(0);
     expect(fs.existsSync(`${TEST_DIR}/groups/${FOLDER}/container.json`)).toBe(false);

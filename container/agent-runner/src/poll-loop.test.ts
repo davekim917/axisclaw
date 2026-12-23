@@ -1484,7 +1484,7 @@ describe('fast-mode flag application', () => {
     const routing = extractRouting(messages);
     expect(applyFlagBatch(messages, routing, 'codex').speedTier).toBe('fast');
     expect(applyFlagBatch([], routing, 'claude').speedTier).toBeUndefined();
-    expect(applyFlagBatch([], routing, 'opencode').speedTier).toBeUndefined();
+    expect(applyFlagBatch([], routing, 'opencode2').speedTier).toBeUndefined();
   });
 });
 
@@ -1501,7 +1501,7 @@ describe('model pin under a provider fallback', () => {
     const onClaude = applyFlagBatch([], routing, 'claude');
     expect(onClaude.model).toBeUndefined();
     expect(onClaude.ignoredModel).toBe('gpt-6-astra');
-    expect(applyFlagBatch([], routing, 'opencode').model).toBeUndefined();
+    expect(applyFlagBatch([], routing, 'opencode2').model).toBeUndefined();
 
     // The sticky survives the fallback: the primary gets it back verbatim.
     expect(applyFlagBatch([], routing, 'codex')).toMatchObject({ model: 'gpt-6-astra' });
@@ -3707,7 +3707,7 @@ describe('processQuery provider_executing', () => {
       hasQueuedWork: () => pending.length > 0,
     };
 
-    await processQuery(query, ERR_ROUTING, ['m-queued'], 'opencode', undefined, 'prompt', undefined, {});
+    await processQuery(query, ERR_ROUTING, ['m-queued'], 'opencode2', undefined, 'prompt', undefined, {});
 
     expect(observed.inGap).toBe(1);
     expect(observed.queuedTurnRunning).toBe(1);

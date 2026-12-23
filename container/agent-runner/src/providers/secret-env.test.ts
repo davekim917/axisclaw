@@ -17,7 +17,7 @@ describe('secret-env', () => {
   //
   // MUTATION CHECK: re-adding any ANTHROPIC_API_KEY* / CLAUDE_CODE_OAUTH_TOKEN*
   // name to MCP_HEADER_ONLY_SECRET_VARS fails the exact-equality assertion here
-  // AND the "credentials survive" assertions in opencode.failClosed.test.ts and
+  // AND the "credentials survive" assertions in
   // task-script's env test (the Bash rewrite hook never reads this list, so
   // claude.guards.test.ts is unaffected by that mutation).
   it('test_header_only_list_is_exactly_the_mcp_headers', () => {

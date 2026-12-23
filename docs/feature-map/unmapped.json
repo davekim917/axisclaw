@@ -22,7 +22,6 @@
     "install_packages",
     "list_access",
     "list_backlog",
-    "list_models",
     "list_spawned_tasks",
     "list_tone_profiles",
     "post_as_owner",

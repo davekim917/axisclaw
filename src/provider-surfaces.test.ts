@@ -102,9 +102,8 @@ import { sessionContextPath, sessionDir, sessionHostStateDirFor, writeSessionCon
 import { inboundDbPath } from './mailbox/sqlite/paths.js';
 import { agyLoginFile, agyLoginFileFor } from './providers/agy-login.js';
 import { buildContainerCodexConfig } from './providers/codex.js';
-import { OPENCODE_STAGED_CONFIG_FILE, OPENCODE_XDG_ENV } from './providers/opencode.js';
 import { closeDb, createAgentGroup, createSession, getRawDb, initMigratedTestDb } from './db/index.js';
-import { ensureContainerConfig, updateContainerConfigScalars } from './db/container-configs.js';
+import { ensureContainerConfig } from './db/container-configs.js';
 import { addWorkgroupExclusion } from './db/workgroup-access.js';
 import { initGroupFilesystem } from './group-init.js';
 import { archiveProjectionPath, archiveProjectionStampPath } from './db/per-agent-projections.js';
@@ -340,7 +339,7 @@ describe('shared skills through the spawn pipeline', () => {
       .sort();
   }
 
-  it.each(['claude', 'codex', 'opencode', 'opencode2'])(
+  it.each(['claude', 'codex', 'opencode2'])(
     'a %s container holds exactly the skills selected for its group, and cannot write them',
     async (provider) => {
       fs.mkdirSync(DATA_DIR, { recursive: true });
@@ -1130,7 +1129,7 @@ describe('buildMounts agent surfaces', async () => {
     for (const [provider, ag] of [
       ['claude', recipient],
       ['codex', sibling],
-      ['opencode', sibling],
+      ['opencode2', sibling],
     ] as const) {
       const mounts = await buildMounts(
         ag,
@@ -1331,7 +1330,7 @@ describe('buildMounts agent surfaces', async () => {
     for (const [provider, ag] of [
       ['claude', claudeAg],
       ['codex', siblingAg],
-      ['opencode', siblingAg],
+      ['opencode2', siblingAg],
     ] as const) {
       const mounts = await buildMounts(
         ag,
@@ -2244,89 +2243,16 @@ describe('buildMounts agent surfaces', async () => {
     await expect(peerMounts(ag, 's-codex-unreadable', fakeHome)).rejects.toThrow(/ELOOP/);
   });
 
-  // Every container carries the staged OpenCode tree so any agent can drive
-  // `opencode` headless, and none carries an OpenCode credential: the OneCLI
-  // gateway injects the vault key, so even a host scoped auth.json stays home.
-  // Agent definitions, skills and opencode.db are OpenCode provider state.
-  it('stages the OpenCode tree into a Claude container with no credential in it', async () => {
-    const ag = group('ag-opencode-auth', 'opencode-auth');
+  it('gives no container the config or state tree of an OpenCode CLI the image no longer has', async () => {
+    const ag = group('ag-no-oc1', 'sample-no-oc1');
     await createAgentGroup(ag);
     withWorkgroup(ag);
     await ensureContainerConfig(ag.id);
     initGroupFilesystem({ ...ag, workgroup_id: ag.folder }, { provider: 'claude' });
 
-    const fakeHome = path.join(TEST_ROOT, 'opencode-auth-home');
-    // Scoped host dir with every surface populated. Nothing in it may cross.
-    const scoped = path.join(fakeHome, '.local', 'share', `opencode-${ag.folder}`);
-    fs.mkdirSync(path.join(scoped, 'agent'), { recursive: true });
-    fs.mkdirSync(path.join(scoped, 'skill', 'demo'), { recursive: true });
-    fs.writeFileSync(path.join(scoped, 'auth.json'), '{"opencode":{"type":"api"}}');
-    fs.writeFileSync(path.join(scoped, 'agent', 'reviewer.md'), '# reviewer\n');
-    fs.writeFileSync(path.join(scoped, 'skill', 'demo', 'SKILL.md'), '# demo\n');
+    const mounts = await buildMounts(ag, session('s-no-oc1', ag.id), containerConfig(), 'claude', {}, ag.folder);
 
-    const prevHome = process.env.HOME;
-    process.env.HOME = fakeHome;
-    let mounts;
-    try {
-      mounts = await buildMounts(ag, session('s-opencode-auth', ag.id), containerConfig(), 'claude', {}, ag.folder);
-    } finally {
-      if (prevHome === undefined) delete process.env.HOME;
-      else process.env.HOME = prevHome;
-    }
-
-    const sessPath = sessionDir(ag.id, 's-opencode-auth');
-    const xdgHost = path.join(sessPath, 'opencode-xdg');
-    const configHost = path.join(sessionHostStateDirFor(sessPath), 'opencode-config');
-    expect(path.relative(path.resolve(sessPath), path.resolve(configHost)).startsWith('..')).toBe(true);
-    expect(mounts).toContainEqual({ hostPath: xdgHost, containerPath: '/opencode-xdg', readonly: false });
-    expect(mounts).toContainEqual({
-      hostPath: configHost,
-      containerPath: '/opencode-config',
-      readonly: true,
-      hostProtectedReadonly: true,
-    });
-    expect(fs.readdirSync(path.join(xdgHost, 'opencode'))).toEqual([]);
-    expect(fs.readdirSync(configHost).sort()).toEqual(['.gitignore', OPENCODE_STAGED_CONFIG_FILE]);
-    // A bare `opencode run` in this container runs the fleet default model
-    // rather than OpenCode's own first-credentialed-provider guess, with
-    // the placeholder key the gateway replaces.
-    expect(JSON.parse(fs.readFileSync(path.join(configHost, OPENCODE_STAGED_CONFIG_FILE), 'utf8'))).toEqual({
-      $schema: 'https://opencode.ai/config.json',
-      model: 'opencode-go/deepseek-v4.1-flash',
-      provider: { 'opencode-go': { options: { apiKey: 'placeholder' } } },
-    });
-  });
-
-  // The env half. `buildContainerArgs` is not reachable from a unit test
-  // (src/container-runner.ts:85-87), so the seam that makes the two sides
-  // agree is the shared constant: the spawn path emits it verbatim for every
-  // non-OpenCode provider, and the OpenCode provider spreads the same object
-  // into its own env. Asserting both against one value is what pins that.
-  it('points every container at the staged XDG tree through one env definition', async () => {
-    const ag = group('ag-opencode-xdgenv', 'opencode-xdgenv');
-    await createAgentGroup(ag);
-    await ensureContainerConfig(ag.id);
-
-    expect(OPENCODE_XDG_ENV).toEqual({
-      XDG_DATA_HOME: '/opencode-xdg',
-      // Ephemeral container tmpfs matching container/entrypoint.sh so even `docker exec`
-      // never searches writable persisted /opencode-xdg for opencode.jsonc/plugins.
-      XDG_CONFIG_HOME: '/tmp/.chromium',
-      // Names the read-only staged config root explicitly so writable session
-      // state under /opencode-xdg is never searched for opencode.jsonc/plugins,
-      // and the entrypoint's XDG_CONFIG_HOME re-export never hides it.
-      OPENCODE_CONFIG: '/opencode-config/opencode.json',
-      OPENCODE_CONFIG_DIR: '/opencode-config',
-    });
-
-    const contribution = await providerContribution('opencode', ag, session('s-opencode-xdgenv', ag.id));
-    expect(contribution.env).toMatchObject(OPENCODE_XDG_ENV);
-    expect(contribution.mounts).toContainEqual(
-      expect.objectContaining({ containerPath: '/opencode-xdg', readonly: false }),
-    );
-    expect(contribution.mounts).toContainEqual(
-      expect.objectContaining({ containerPath: '/opencode-config', readonly: true }),
-    );
+    expect(mounts.filter((m) => m.containerPath.startsWith('/opencode-'))).toEqual([]);
   });
 
   it('routes provider spawn defaults without leaking claudeSpawnEnv, clobbering file precedence, or dropping the Claude fork opt-out', () => {
@@ -2371,12 +2297,19 @@ describe('buildMounts agent surfaces', async () => {
     ).toEqual(['-e', 'CLAUDE_CODE_FORK_SUBAGENT=0']);
 
     const opencodeArgs = providerSpawnDefaultEnvArgs(
-      'opencode',
+      'opencode2',
       { model: 'opencode-go/deepseek-v4.1-flash', effort: 'high' },
       { model: 'nvidia/moonshotai/kimi-k2.6', effort: 'max' },
       onWarn,
     );
-    expect(opencodeArgs).toEqual(['-e', 'CLAUDE_CODE_FORK_SUBAGENT=0']);
+    expect(opencodeArgs).toEqual([
+      '-e',
+      'CLAUDE_CODE_FORK_SUBAGENT=0',
+      '-e',
+      'NANOCLAW_OPENCODE2_MODEL=nvidia/moonshotai/kimi-k2.6',
+      '-e',
+      'NANOCLAW_OPENCODE2_EFFORT=max',
+    ]);
     expect(warnings).toEqual([]);
 
     const codexArgs = providerSpawnDefaultEnvArgs(
@@ -2406,56 +2339,6 @@ describe('buildMounts agent surfaces', async () => {
     expect(warnings).toEqual([]);
   });
 
-  // Same rule as the peer Codex credential (round-3 review): OpenCode is a PEER
-  // capability in a Claude or Codex container, so a host-state failure withholds
-  // it instead of failing the spawn. The wedge is the one an agent can actually
-  // reach — the session dir is mounted RW at /workspace, so it can replace
-  // `/workspace/opencode-xdg` with a symlink and `assertRealDirectory` refuses
-  // it on every later spawn (src/fs-safety.ts:41).
-  it('withholds the OpenCode tree from a container that wedged its own staging dir', async () => {
-    const ag = group('ag-opencode-wedged', 'opencode-wedged');
-    await createAgentGroup(ag);
-    withWorkgroup(ag);
-    await ensureContainerConfig(ag.id);
-    initGroupFilesystem({ ...ag, workgroup_id: ag.folder }, { provider: 'claude' });
-
-    const sess = session('s-opencode-wedged', ag.id);
-    const sessDir = sessionDir(ag.id, sess.id);
-    fs.mkdirSync(sessDir, { recursive: true });
-    fs.symlinkSync(path.join(TEST_ROOT, 'home'), path.join(sessDir, 'opencode-xdg'), 'dir');
-
-    const mounts = await buildMounts(ag, sess, containerConfig(), 'claude', {}, ag.folder);
-
-    expect(mounts.some((m) => m.containerPath === '/opencode-xdg')).toBe(false);
-    expect(mounts.some((m) => m.containerPath === '/opencode-config')).toBe(false);
-    expect(mounts.some((m) => m.containerPath === '/workspace')).toBe(true);
-    expect(log.warn).toHaveBeenCalledWith(
-      expect.stringContaining('OpenCode tree withheld'),
-      expect.objectContaining({ containerPath: '/opencode-xdg' }),
-    );
-  });
-
-  // Mutation check for the `provider !== 'opencode'` guard on the staging call
-  // (src/container-runner.ts). Drop or invert it and an OpenCode session gets
-  // /opencode-xdg twice — once from the provider contribution, once from the
-  // fleet-wide staging — which Docker rejects, so every opencode spawn fails.
-  it('mounts /opencode-xdg and /opencode-config exactly once for an OpenCode session', async () => {
-    const ag = group('ag-opencode-once', 'opencode-once');
-    await createAgentGroup(ag);
-    withWorkgroup(ag);
-    await ensureContainerConfig(ag.id);
-    initGroupFilesystem({ ...ag, workgroup_id: ag.folder }, { provider: 'opencode' });
-
-    const sess = session('s-opencode-once', ag.id);
-    const contribution = await providerContribution('opencode', ag, sess);
-    const mounts = await buildMounts(ag, sess, containerConfig(), 'opencode', contribution, ag.folder);
-
-    expect(mounts.filter((m) => m.containerPath === '/opencode-xdg')).toHaveLength(1);
-    expect(mounts.filter((m) => m.containerPath === '/opencode-config')).toEqual([
-      expect.objectContaining({ containerPath: '/opencode-config', readonly: true, hostProtectedReadonly: true }),
-    ]);
-  });
-
   it('accepts the real OpenCode 2 source mounts and stages the built-in alone for an empty external map', async () => {
     const ag = group('ag-probe', 'sample-probe');
     await createAgentGroup(ag);
@@ -2469,30 +2352,6 @@ describe('buildMounts agent surfaces', async () => {
     const renderedEnv: Record<string, string> = {};
     contribution.renderMcpServers!({}, {}, { mounts, excludePlugins: [], renderedEnv });
     expect(JSON.parse(renderedEnv.NANOCLAW_OPENCODE2_MCP_TOOLS)).toEqual({ nanoclaw: [] });
-  });
-
-  it('still spawns a group whose container.json names the retired OpenCode 1.x provider', async () => {
-    const ag = group('ag-oc1-kept', 'sample-oc1-kept');
-    await createAgentGroup(ag);
-    withWorkgroup(ag);
-    await ensureContainerConfig(ag.id);
-    initGroupFilesystem({ ...ag, workgroup_id: ag.folder }, { provider: 'opencode' });
-    fs.writeFileSync(
-      path.join(GROUPS_DIR, ag.folder, 'container.json'),
-      JSON.stringify({ ...containerConfig(), provider: 'opencode' }),
-    );
-
-    const decision = await resolveSpawnProvider({
-      agentGroupId: ag.id,
-      sessionProvider: null,
-      containerConfig: readContainerConfigForSpawn(ag.folder, true),
-    });
-    expect(decision).toEqual({ provider: 'opencode', primaryProvider: 'opencode', fallbackApplied: false });
-
-    const sess = session('s-oc1-kept', ag.id);
-    const contribution = await providerContribution(decision.provider, ag, sess);
-    const mounts = await buildMounts(ag, sess, containerConfig(), decision.provider, contribution, ag.folder);
-    expect(mounts).toContainEqual(expect.objectContaining({ containerPath: '/opencode-xdg' }));
   });
 
   it('spawns a group whose container.json names opencode2 on the OpenCode 2 contribution', async () => {
@@ -2520,12 +2379,12 @@ describe('buildMounts agent surfaces', async () => {
     expect(mounts).toContainEqual(expect.objectContaining({ containerPath: '/opencode2-xdg', readonly: false }));
   });
 
-  it('rejects an allowlisted read-write mount of data/v2-sessions into /workspace/extra so opencode-config stays read-only', async () => {
+  it('rejects an allowlisted read-write mount of data/v2-sessions into /workspace/extra so opencode2-config stays read-only', async () => {
     const ag = group('ag-opencode-extra-rw', 'opencode-extra-rw');
     await createAgentGroup(ag);
     withWorkgroup(ag);
     await ensureContainerConfig(ag.id);
-    initGroupFilesystem({ ...ag, workgroup_id: ag.folder }, { provider: 'opencode' });
+    initGroupFilesystem({ ...ag, workgroup_id: ag.folder }, { provider: 'opencode2' });
 
     const sessionsRoot = path.join(DATA_DIR, 'v2-sessions');
     fs.mkdirSync(sessionsRoot, { recursive: true });
@@ -2539,30 +2398,28 @@ describe('buildMounts agent surfaces', async () => {
       additionalMounts: [{ hostPath: sessionsRoot, containerPath: 'v2-sessions', readonly: false }],
     };
 
-    for (const provider of ['opencode', 'claude'] as const) {
-      const sess = session(`s-extra-rw-${provider}`, ag.id);
-      const contribution = provider === 'opencode' ? await providerContribution('opencode', ag, sess) : {};
-      const mounts = await buildMounts(ag, sess, cfg, provider, contribution, ag.folder);
-      const configHost = fs.realpathSync(
-        path.join(sessionHostStateDirFor(sessionDir(ag.id, sess.id)), 'opencode-config'),
-      );
+    const sess = session('s-extra-rw', ag.id);
+    const contribution = await providerContribution('opencode2', ag, sess);
+    const mounts = await buildMounts(ag, sess, cfg, 'opencode2', contribution, ag.folder);
+    const configHost = fs.realpathSync(
+      path.join(sessionHostStateDirFor(sessionDir(ag.id, sess.id)), 'opencode2-config'),
+    );
 
-      expect(mounts.some((m) => m.containerPath === '/workspace/extra/v2-sessions')).toBe(false);
-      expect(mounts.some((m) => m.containerPath === '/opencode-config' && m.readonly)).toBe(true);
-      expect(mounts.some((m) => m.containerPath === '/workspace' && !m.readonly)).toBe(true);
-      for (const m of mounts) {
-        if (m.readonly) continue;
-        const resolved = fs.realpathSync(m.hostPath);
-        expect(
-          resolved === configHost ||
-            configHost.startsWith(resolved + path.sep) ||
-            resolved.startsWith(configHost + path.sep),
-        ).toBe(false);
-      }
+    expect(mounts.some((m) => m.containerPath === '/workspace/extra/v2-sessions')).toBe(false);
+    expect(mounts.some((m) => m.containerPath === '/etc/opencode' && m.readonly)).toBe(true);
+    expect(mounts.some((m) => m.containerPath === '/workspace' && !m.readonly)).toBe(true);
+    for (const m of mounts) {
+      if (m.readonly) continue;
+      const resolved = fs.realpathSync(m.hostPath);
+      expect(
+        resolved === configHost ||
+          configHost.startsWith(resolved + path.sep) ||
+          resolved.startsWith(configHost + path.sep),
+      ).toBe(false);
     }
   });
 
-  it('rejects allowlisted rw mounts targeting another session or leftover staged opencode-config even when OpenCode staging is withheld', async () => {
+  it('rejects allowlisted rw mounts targeting another session or leftover staged opencode2-config when this spawn stages none', async () => {
     const ag = group('ag-opencode-cross-rw', 'opencode-cross-rw');
     await createAgentGroup(ag);
     withWorkgroup(ag);
@@ -2571,14 +2428,12 @@ describe('buildMounts agent surfaces', async () => {
 
     const sess = session('s-withheld-rw', ag.id);
     const sessPath = sessionDir(ag.id, sess.id);
-    const ownLeftoverConfig = path.join(sessionHostStateDirFor(sessPath), 'opencode-config');
+    const ownLeftoverConfig = path.join(sessionHostStateDirFor(sessPath), 'opencode2-config');
     const otherSessionPath = sessionDir('ag-other', 's-other');
-    const otherConfig = path.join(sessionHostStateDirFor(otherSessionPath), 'opencode-config');
+    const otherConfig = path.join(sessionHostStateDirFor(otherSessionPath), 'opencode2-config');
     fs.mkdirSync(sessPath, { recursive: true });
     fs.mkdirSync(ownLeftoverConfig, { recursive: true });
     fs.mkdirSync(otherConfig, { recursive: true });
-    // Wedge this session's opencode-xdg with a symlink so non-OpenCode staging is withheld (no /opencode-config mount).
-    fs.symlinkSync(path.join(TEST_ROOT, 'home'), path.join(sessPath, 'opencode-xdg'), 'dir');
 
     const sessionsRoot = path.join(DATA_DIR, 'v2-sessions');
     fs.writeFileSync(
@@ -2597,14 +2452,13 @@ describe('buildMounts agent surfaces', async () => {
 
     const mounts = await buildMounts(ag, sess, cfg, 'claude', {}, ag.folder);
 
-    expect(mounts.some((m) => m.containerPath === '/opencode-config')).toBe(false);
     expect(mounts.some((m) => m.containerPath === '/workspace/extra/own-leftover')).toBe(false);
     expect(mounts.some((m) => m.containerPath === '/workspace/extra/other-config')).toBe(false);
     expect(mounts.some((m) => m.containerPath === '/workspace/extra/other-state')).toBe(false);
     expect(mounts.some((m) => m.containerPath === '/workspace' && !m.readonly)).toBe(true);
   });
 
-  it('refuses to follow a symlinked .context parent when staging opencode-config', async () => {
+  it('refuses to follow a symlinked .context parent when building mounts', async () => {
     const ag = group('ag-opencode-ctx-link', 'opencode-ctx-link');
     await createAgentGroup(ag);
     withWorkgroup(ag);
@@ -2624,35 +2478,6 @@ describe('buildMounts agent surfaces', async () => {
     expect(fs.readdirSync(outside)).toEqual([]);
   });
 
-  it('uses the OpenCode Go default at high effort when no DB override exists', async () => {
-    const ag = group('ag-opencode-defaults', 'opencode-defaults');
-    await createAgentGroup(ag);
-    await ensureContainerConfig(ag.id);
-
-    const contribution = await providerContribution('opencode', ag, session('s-opencode-defaults', ag.id));
-
-    expect(contribution.env).toMatchObject({
-      OPENCODE_MODEL: 'opencode-go/deepseek-v4.1-flash',
-      OPENCODE_PROVIDER: 'opencode-go',
-      OPENCODE_EFFORT: 'high',
-    });
-  });
-
-  it('keeps explicit OpenCode DB model and effort overrides authoritative', async () => {
-    const ag = group('ag-opencode-overrides', 'opencode-overrides');
-    await createAgentGroup(ag);
-    await ensureContainerConfig(ag.id);
-    await updateContainerConfigScalars(ag.id, { model: 'opencode-go/kimi-k3', effort: 'high' });
-
-    const contribution = await providerContribution('opencode', ag, session('s-opencode-overrides', ag.id));
-
-    expect(contribution.env).toMatchObject({
-      OPENCODE_MODEL: 'opencode-go/kimi-k3',
-      OPENCODE_PROVIDER: 'opencode-go',
-      OPENCODE_EFFORT: 'high',
-    });
-  });
-
   it('mounts one shared kernel-lock inode for real Claude, Codex, and OpenCode build plans', async () => {
     writeContainerLogin(path.join(TEST_ROOT, 'home'), '.codex-containers-primary', 'invented-container-a');
     // The spawns below run at once, and a login's first spawn moves it under a lease the others would find busy.
@@ -2661,7 +2486,7 @@ describe('buildMounts agent surfaces', async () => {
     const providerGroups = [
       { provider: 'claude', ag: group('ag-lock-claude', 'lock-claude') },
       { provider: 'codex', ag: group('ag-lock-codex', 'lock-codex') },
-      { provider: 'opencode', ag: group('ag-lock-opencode', 'lock-opencode') },
+      { provider: 'opencode2', ag: group('ag-lock-opencode', 'lock-opencode') },
     ];
 
     for (const { provider, ag } of providerGroups) {
@@ -2808,7 +2633,7 @@ describe('buildMounts agent surfaces', async () => {
     const cases: Array<{ provider: string; skills: ContainerConfig['skills']; suffix: string; expected?: string[] }> = [
       { provider: 'claude', skills: 'all', suffix: 'all' },
       { provider: 'codex', skills: [], suffix: 'empty', expected: [] },
-      { provider: 'opencode', skills: ['debug', 'debug'], suffix: 'restricted', expected: ['debug'] },
+      { provider: 'opencode2', skills: ['debug', 'debug'], suffix: 'restricted', expected: ['debug'] },
     ];
 
     for (const testCase of cases) {

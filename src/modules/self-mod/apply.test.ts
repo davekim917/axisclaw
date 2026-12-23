@@ -321,8 +321,8 @@ describe('performModelChange', () => {
   });
 
   it('stores an OpenCode registry alias as typed, and refuses it, padded or not, when the slug it names is denied', async () => {
-    await updateContainerConfigScalars('ag-1', { provider: 'opencode' });
-    writeContainerConfig('agent', { ...readContainerConfig('agent'), provider: 'opencode' });
+    await updateContainerConfigScalars('ag-1', { provider: 'opencode2' });
+    writeContainerConfig('agent', { ...readContainerConfig('agent'), provider: 'opencode2' });
     await addDeniedModel('opencode', 'subq/subq-savant-latest', 'not yet');
     const notify = vi.fn();
 
@@ -337,12 +337,12 @@ describe('performModelChange', () => {
   });
 
   it('validates against the provider in container.json when the projection disagrees', async () => {
-    writeContainerConfig('agent', { ...readContainerConfig('agent'), provider: 'opencode' });
+    writeContainerConfig('agent', { ...readContainerConfig('agent'), provider: 'opencode2' });
     const notify = vi.fn();
 
     await performModelChange(session, 'gpt-6-sol', 'high', notify);
 
-    expect(notify).toHaveBeenCalledWith(expect.stringContaining('not a valid opencode slug'));
+    expect(notify).toHaveBeenCalledWith(expect.stringContaining('not a valid OpenCode slug'));
     expect(readContainerConfig('agent').model).toBeUndefined();
     expect((await getContainerConfig('ag-1'))!.model).toBeNull();
   });

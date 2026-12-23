@@ -122,7 +122,7 @@ async function personaSymlinkRoots(group: AgentGroup, groupDir: string): Promise
 }
 
 /** OpenCode loads only its own plugins, never a plugin SessionStart hook, so its rulesets arrive as composed text. */
-const PLUGIN_RULESET_TEXT_PROVIDERS: ReadonlySet<string> = new Set(['opencode', 'opencode2']);
+const PLUGIN_RULESET_TEXT_PROVIDERS: ReadonlySet<string> = new Set(['opencode2']);
 
 /** `provider` must be the spawn-resolved one (session override included), or this gate disagrees with buildMounts. */
 export async function composeGroupClaudeMd(

@@ -11,11 +11,12 @@ import { describe, expect, it } from 'vitest';
 const PINNED: Record<string, number> = {
   'src/claude-md-compose.ts': 2,
   'src/codex-accounts.ts': 1,
-  'src/container-runner.ts': 5,
+  'src/container-runner.ts': 2,
   'src/daily-summary.ts': 1,
   'src/db/container-configs.ts': 1,
   'src/db/usage-trust.ts': 2,
-  'src/flag-parser.ts': 2,
+  'src/db/usage.ts': 2,
+  'src/flag-parser.ts': 3,
   'src/modules/channel-config/index.ts': 1,
   'src/modules/self-mod/apply.ts': 1,
   'src/repository-discovery.ts': 1,
@@ -23,7 +24,7 @@ const PINNED: Record<string, number> = {
 };
 
 const PROVIDER_NAME_COMPARISON =
-  /[=!]==?\s*['"](claude|codex|opencode)['"]|['"](claude|codex|opencode)['"]\s*[=!]==?|case\s+['"](claude|codex|opencode)['"]/g;
+  /[=!]==?\s*['"](claude|codex|opencode2?)['"]|['"](claude|codex|opencode2?)['"]\s*[=!]==?|case\s+['"](claude|codex|opencode2?)['"]/g;
 
 function countBranches(root: string): Record<string, number> {
   const counts: Record<string, number> = {};

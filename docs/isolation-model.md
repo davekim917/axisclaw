@@ -11,7 +11,7 @@ or archived conversation must not cross between agents.
 
 Agent credentials are not an isolation boundary, and were never a reliable one.
 Every container carries all three provider credentials whatever its own
-provider, so an agent can drive `codex exec` or `opencode` headless with the
+provider, so an agent can drive `codex exec` or OpenCode headless with the
 fleet's own accounts, and `claude -p` from any shell the Claude Code CLI did not
 start. The Claude CLI deletes `CLAUDE_CODE_OAUTH_TOKEN` (not an
 `ANTHROPIC_API_KEY`) from every child it spawns, so in a Claude-provider session

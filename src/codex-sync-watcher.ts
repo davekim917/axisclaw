@@ -13,7 +13,6 @@ import chokidar from 'chokidar';
 
 import { syncCodexLocalMarketplacePluginCache, syncCodexSubagents } from './codex-sync.js';
 import { requireInstall } from './plugin-scopes.js';
-import { syncOpenCodeSubagents } from './opencode-sync.js';
 
 const HOME = os.homedir();
 const CODEX_DIR = path.join(HOME, '.codex');
@@ -192,13 +191,6 @@ async function runSync(trigger: string): Promise<void> {
         `writes=${subagentsResult.writes} unchangedFiles=${subagentsResult.unchangedFiles} ` +
         `removedFiles=${subagentsResult.removedFiles} skipped=${subagentsResult.skipped.length} ` +
         `targets=${subagentsResult.targets.join(',')}`,
-    );
-    const ocSubagentsResult = syncOpenCodeSubagents();
-    log(
-      `opencode-subagents: ${ocSubagentsResult.targets.length} target(s) — discovered=${ocSubagentsResult.discovered} ` +
-        `writes=${ocSubagentsResult.writes} unchangedFiles=${ocSubagentsResult.unchangedFiles} ` +
-        `removedFiles=${ocSubagentsResult.removedFiles} skipped=${ocSubagentsResult.skipped.length} ` +
-        `targets=${ocSubagentsResult.targets.join(',')}`,
     );
     const localPluginCacheResult = await syncCodexLocalMarketplacePluginCache();
     log(

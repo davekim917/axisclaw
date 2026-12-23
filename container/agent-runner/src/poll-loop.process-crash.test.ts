@@ -8,10 +8,8 @@ import { _resetConfig, _setConfigForTest } from './config.js';
 import { getInboundDb } from './mailbox/sqlite/connection.js';
 import { closeSessionDb, initTestSessionDb } from './modules/mailbox/testing.js';
 import { getContinuation, setContinuation } from './db/session-state.js';
-import { MEMORY_SESSION_HOOK } from './memory/session-hook.js';
 import { getUndeliveredMessages } from './db/messages-out.js';
 import { _setSdkQueryForTesting, ClaudeProvider } from './providers/claude.js';
-import { OpenCodeProvider, type OpenCodeRuntimeDeps, type OpenCodeRuntimeHandle } from './providers/opencode.js';
 import type { AgentProvider, AgentQuery, QueryInput } from './providers/types.js';
 import { ProviderEventError, runPollLoop } from './poll-loop.js';
 
@@ -113,112 +111,51 @@ describe('a crashed provider process does not spend the provider', () => {
   }, 15_000);
 });
 
-type OpenCodeEvent = { type: string; properties: Record<string, unknown> };
+const STALE = 'session is gone';
 
-function recoveringOpenCodeRuntime(failure: 'drop' | 'empty') {
-  const prompts: Array<{ id: string; text: string }> = [];
-  let servers = 0;
-  const deps: OpenCodeRuntimeDeps = {
-    async getRuntime() {
-      servers += 1;
-      const first = servers === 1;
-      const sessionID = first && failure === 'empty' ? 'ses-stale' : 'ses-1';
-      async function* stream(): AsyncGenerator<OpenCodeEvent, void, void> {
-        yield { type: 'message.updated', properties: { info: { id: 'm1', role: 'assistant', sessionID } } };
-        if (first) {
-          if (failure === 'empty') yield { type: 'session.idle', properties: { sessionID } };
-          return;
-        }
-        yield {
-          type: 'message.part.updated',
-          properties: {
-            part: {
-              id: 'p1',
-              type: 'text',
-              messageID: 'm1',
-              sessionID,
-              text: '<message to="discord-test">answered</message>',
-            },
-          },
-        };
-        yield { type: 'session.idle', properties: { sessionID } };
-        await new Promise(() => {});
-      }
-      const runtime: OpenCodeRuntimeHandle = {
-        client: {
-          session: {
-            async create() {
-              return { data: { id: 'ses-1' } };
-            },
-            async promptAsync({ path, body }) {
-              const part = body.parts.find((p) => p.type === 'text');
-              prompts.push({ id: path.id, text: part?.text ?? '' });
-              return {};
-            },
-          },
-          async postSessionIdPermissionsPermissionId() {
-            return {};
-          },
-        },
-        stream: stream(),
-        questionClient: {
-          question: {
-            async reply() {
-              return { data: true };
-            },
-            async list() {
-              return { data: [] };
-            },
-          },
-        },
-      };
-      return runtime;
-    },
-  };
-  class SingleTurnProvider extends OpenCodeProvider {
-    override query(input: QueryInput) {
-      const query = super.query(input);
-      query.end();
-      return query;
-    }
+class StaleResumeProvider implements AgentProvider {
+  readonly supportsNativeSlashCommands = false;
+  readonly queries: Array<{ continuation: string | undefined; prompt: string }> = [];
+
+  registerMemorySessionHook(): void {}
+  isSessionInvalid(err: unknown): boolean {
+    return err instanceof Error && err.message === STALE;
   }
-  const provider = new SingleTurnProvider({}, deps);
-  provider.registerMemorySessionHook(MEMORY_SESSION_HOOK);
-  return { provider, prompts, servers: () => servers };
+
+  query({ continuation, prompt }: QueryInput): AgentQuery {
+    this.queries.push({ continuation, prompt });
+    const events = {
+      async *[Symbol.asyncIterator]() {
+        if (continuation === 'ses-stale') throw new Error(STALE);
+        yield { type: 'init', continuation: 'ses-1' } as const;
+        yield { type: 'result', text: '<message to="discord-test">answered</message>' } as const;
+      },
+    };
+    return { resolvedModel: 'mock', push() {}, end() {}, events, abort() {} } as AgentQuery;
+  }
 }
 
-describe('OpenCode poll-loop recovery', () => {
-  it('retries an empty resume on a fresh session with completed history and persists the new continuation', async () => {
-    _setConfigForTest({ provider: 'opencode' });
-    setContinuation('opencode', 'ses-stale');
+describe('stale-session recovery', () => {
+  it('retries on a fresh session with completed history and persists the new continuation', async () => {
+    _setConfigForTest({ provider: 'opencode2' });
+    setContinuation('opencode2', 'ses-stale');
     getInboundDb()
       .prepare(
         `INSERT INTO messages_in (id, kind, timestamp, status, platform_id, channel_type, thread_id, content)
          VALUES ('m0', 'chat', ?, 'completed', 'chan-1', 'discord', 'thread-1', ?)`,
       )
       .run(new Date(Date.now() - 1000).toISOString(), JSON.stringify({ text: 'prior sketch' }));
-    const { provider, prompts } = recoveringOpenCodeRuntime('empty');
-    await runUntil(provider, () => outRows().some((r) => r.content.includes('answered')), 'opencode');
+    const provider = new StaleResumeProvider();
+    await runUntil(provider, () => outRows().some((r) => r.content.includes('answered')), 'opencode2');
 
-    expect(prompts.map((p) => p.id)).toEqual(['ses-stale', 'ses-1']);
-    expect(prompts[0].text).not.toContain('prior sketch');
-    expect(prompts[1].text).toMatch(
+    const [stale, fresh] = provider.queries;
+    expect(provider.queries.map((q) => q.continuation)).toEqual(['ses-stale', undefined]);
+    expect(stale.prompt).not.toContain('prior sketch');
+    expect(fresh.prompt).toMatch(
       /<session-recap reason="stale-session-recovered">[\s\S]*user: prior sketch[\s\S]*<\/session-recap>/,
     );
-    expect(prompts[1].text.match(/>go<\/message>/g)).toHaveLength(1);
-    expect(getContinuation('opencode')).toBe('ses-1');
-    expect(actions()).not.toContain('provider_unavailable');
-  }, 15_000);
-
-  it('replays the same batch on a fresh server instead of completing it with an error', async () => {
-    _setConfigForTest({ provider: 'opencode' });
-    const { provider, prompts, servers } = recoveringOpenCodeRuntime('drop');
-    await runUntil(provider, () => outRows().some((r) => r.content.includes('answered')), 'opencode');
-
-    expect(servers()).toBe(2);
-    expect(prompts).toHaveLength(2);
-    for (const prompt of prompts) expect(prompt.text.match(/>go<\/message>/g)).toHaveLength(1);
-    expect(outRows().some((r) => r.kind === 'chat' && r.content.includes('stream ended'))).toBe(false);
+    expect(fresh.prompt.match(/>go<\/message>/g)).toHaveLength(1);
+    expect(getContinuation('opencode2')).toBe('ses-1');
     expect(actions()).not.toContain('provider_unavailable');
   }, 15_000);
 });

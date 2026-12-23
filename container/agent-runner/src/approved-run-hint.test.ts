@@ -3,7 +3,6 @@ import fs from 'fs';
 import os from 'os';
 import path from 'path';
 
-import { ApprovedRunHint } from './approved-run-hint-opencode.js';
 import { approvedRunHint, createApprovedRunHintHook, setCapabilitiesPathForTest } from './approved-run-hint.js';
 import { runHookForCodex } from './codex-hooks/runner.js';
 import { closeSessionDb, initTestSessionDb } from './modules/mailbox/testing.js';
@@ -126,18 +125,5 @@ describe('provider adapters carry the hint to the model', () => {
     })) as { hookSpecificOutput?: { hookEventName: string; additionalContext: string } };
     expect(out.hookSpecificOutput?.hookEventName).toBe('PostToolUse');
     expect(out.hookSpecificOutput?.additionalContext).toContain('example-snowflake');
-  });
-
-  it('OpenCode: appended to a built-in tool output, and added as text content to an MCP result', async () => {
-    const after = (await ApprovedRunHint())['tool.execute.after'];
-    const bash = { output: DENIED };
-    await after({ tool: 'bash' }, bash);
-    expect(bash.output.startsWith(DENIED)).toBe(true);
-    expect(bash.output).toContain('example-snowflake');
-
-    const mcp = { content: [{ type: 'text', text: INSUFFICIENT }] };
-    await after({ tool: 'example_mcp_query' }, mcp);
-    expect(mcp.content).toHaveLength(2);
-    expect(mcp.content[1]!.text).toContain('example-snowflake');
   });
 });

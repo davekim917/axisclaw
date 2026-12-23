@@ -19,7 +19,7 @@ export function writeOpenCodeSystemInstructionsFile(instructions: string): { dir
   }
 }
 
-export function cleanupOpenCodeSystemInstructionsDir(dir: string | undefined): void {
+function cleanupOpenCodeSystemInstructionsDir(dir: string | undefined): void {
   if (!dir) return;
   try {
     fs.rmSync(dir, { recursive: true, force: true });

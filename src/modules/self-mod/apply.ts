@@ -258,17 +258,17 @@ export async function performModelChange(
   // The file, not the projection: it is what the respawned container boots.
   const provider = await resolveGroupProvider(agentGroup.id);
 
-  // Opencode slugs MUST be provider-prefixed: the host derives the routing
+  // OpenCode slugs MUST be provider-prefixed: the host derives the routing
   // provider from the prefix, and a bare slug restarts into an unresolvable model.
   // A registry alias is stored as typed and resolved at spawn, like `-m`.
   if (
-    provider === 'opencode' &&
+    provider === 'opencode2' &&
     !isOpenCodeModelSlug(slug) &&
     !Object.hasOwn(openCodeModelAliases(), slug.toLowerCase())
   ) {
     await notify(
-      `change_model failed: "${slug}" is not a valid opencode slug — it must be provider-prefixed ` +
-        `(e.g. opencode-go/kimi-k2.7-code, nvidia/meta/llama-3.3-70b-instruct). Run list_models for exact ids.`,
+      `change_model failed: "${slug}" is not a valid OpenCode slug — it must be provider-prefixed ` +
+        `(e.g. opencode-go/kimi-k2.7-code, nvidia/meta/llama-3.3-70b-instruct).`,
     );
     return;
   }

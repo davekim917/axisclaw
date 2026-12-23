@@ -76,7 +76,7 @@ async function exercise() {
       await new Promise((resolve) => request.signal.addEventListener('abort', resolve, { once: true }));
     return chatStream('routed');
   });
-  // The XDG data a container shell already points at: 1.x's tree, or the runner's own lease. A sign-in planted there
+  // The XDG data a container shell can already point at, as the runner's own lease does. A sign-in planted there
   // is imported by any new OpenCode 2 database created in it.
   const inherited = path.join(root, 'inherited');
   fs.mkdirSync(path.join(inherited, 'opencode'), { recursive: true });
@@ -87,7 +87,6 @@ async function exercise() {
   const bin = path.join(root, 'bin');
   fs.mkdirSync(bin);
   fs.writeFileSync(path.join(bin, 'gh'), GH_STUB, { mode: 0o755 });
-  fs.writeFileSync(path.join(bin, 'opencode'), '#!/usr/bin/env bash\necho "1.x ran"\n', { mode: 0o755 });
   const tmp = path.join(root, 'tmp');
   const project = path.join(root, 'project');
   for (const dir of [tmp, project]) fs.mkdirSync(dir);
@@ -143,7 +142,7 @@ async function exercise() {
     },
   };
   console.log('HEADLESS ' + JSON.stringify({ argv: ['in-process'], ...inProcess }));
-  // Zen is left out of the managed policy, so only 1.x can run a model there.
+  // Zen is left out of the managed policy.
   const withheld = await run([process.execPath, LAUNCHER, 'available', '--model', 'opencode/deepseek-v4.1-flash']);
   const offered = await run([process.execPath, LAUNCHER, 'available', '--model', MODEL + '#high']);
   const zenPrecheck = await run(['bash', PRECHECK, '--pr', '1', '--model', 'opencode/deepseek-v4.1-flash']);
@@ -163,7 +162,7 @@ async function exercise() {
     STALL: 'route stalled',
     PRECHECK_TIMEOUT: '15',
   });
-  // A 401 from the gateway is not the pre-check's verdict: 1.x runs, and its result is the one reported.
+  // A 401 from the gateway fails the pre-check and is named.
   const unauthorized = await run(['bash', PRECHECK, '--pr', '1'], { STALL: 'route unauthorized' });
   // The runner's request hook refuses a model on the operator deny list.
   const denied = await run([process.execPath, LAUNCHER, 'run', '-m', DENIED, 'route denied']);
@@ -216,14 +215,13 @@ async function exercise() {
   expect(withheld.code).toBe(1);
   expect(withheld.stderr).toContain('the managed policy offers no provider "opencode"');
   expect(offered.code).toBe(0);
-  expect(zenPrecheck).toMatchObject({ code: 0, stdout: '1.x ran\n' });
-  expect(zenPrecheck.stderr).toContain('withholds opencode/deepseek-v4.1-flash; running the 1.x opencode CLI');
+  expect(zenPrecheck).toMatchObject({ code: 2, stdout: '', sent: [] });
+  expect(zenPrecheck.stderr).toContain('the managed policy offers no provider "opencode"');
   expect(hung.during).toHaveLength(1);
   expect(hung.after).toEqual([]);
   expect(hung.stderr).not.toContain('without confirming cleanup');
   expect(inProcess.sent).toContainEqual(turn);
   expect(keys(inProcess)).toEqual(['opencode.ai Bearer placeholder']);
-  // 1.x's default slug names Zen, which the managed policy withholds.
   expect(zen.code).not.toBe(0);
   expect(zen.sent).toEqual([]);
   const listed = models.stdout.trim().split('\n');
@@ -243,14 +241,14 @@ async function exercise() {
   ).toEqual(['routed']);
   expect(available.code).toBe(0);
   expect(precheck).toMatchObject({ code: 0, stdout: 'routed\n' });
-  expect(precheck.stderr).not.toContain('running the 1.x opencode CLI');
   expect(precheck.sent).toContainEqual(turn);
   expect(keys(precheck)).toEqual(['opencode.ai Bearer placeholder']);
-  expect(stalled).toMatchObject({ code: 0, stdout: '1.x ran\n' });
-  expect(stalled.stderr).toContain('failed before the model answered (exit 124)');
+  expect(stalled).toMatchObject({ code: 124, stdout: '\n' });
+  expect(stalled.stderr).toContain('opencode exited 124');
   expect(stalled.stderr).not.toContain('without confirming cleanup');
-  expect(unauthorized).toMatchObject({ code: 0, stdout: '1.x ran\n' });
-  expect(unauthorized.stderr).toContain('HTTP 401); running the 1.x opencode CLI instead');
+  expect(unauthorized.code).not.toBe(0);
+  expect(unauthorized.stdout).toBe('\n');
+  expect(unauthorized.stderr).toContain('(HTTP 401)');
   expect(keys(unauthorized)).toEqual(['opencode.ai Bearer placeholder']);
   expect(stalled.sent).toContainEqual(turn);
   const deniedModel = DENIED.slice(DENIED.indexOf('/') + 1);
@@ -268,14 +266,13 @@ async function exercise() {
   expect(Object.keys(files(inherited))).toContain('opencode/opencode.db');
 }
 
-function fallback() {
+function refused() {
   allowSubprocess(['bun', 'bash']);
-  const root = fs.mkdtempSync('/tmp/fallback-');
+  const root = fs.mkdtempSync('/tmp/refused-');
   allowWritesTo(root);
   const bin = path.join(root, 'bin');
   fs.mkdirSync(bin);
   fs.writeFileSync(path.join(bin, 'gh'), GH_STUB, { mode: 0o755 });
-  fs.writeFileSync(path.join(bin, 'opencode'), '#!/usr/bin/env bash\necho "1.x ran"\n', { mode: 0o755 });
   const env = {
     HOME: root,
     PATH: [bin, '/tools', path.dirname(layout.executable), '/usr/bin', '/bin'].join(':'),
@@ -285,11 +282,11 @@ function fallback() {
   };
   const available = spawnSync(process.execPath, [LAUNCHER, 'available'], { env, encoding: 'utf8', timeout: 30000 });
   const precheck = spawnSync('bash', [PRECHECK, '--pr', '1'], { cwd: root, env, encoding: 'utf8', timeout: 60000 });
-  console.log('FALLBACK ' + JSON.stringify({ available: available.stderr, precheck: precheck.stderr }));
+  console.log('REFUSED ' + JSON.stringify({ available: available.stderr, precheck: precheck.stderr }));
   expect(available.status).toBe(1);
   expect(available.stderr).toContain(process.env.OC2_HEADLESS_MISSING!);
-  expect(precheck).toMatchObject({ status: 0, stdout: '1.x ran\n' });
-  expect(precheck.stderr).toContain('running the 1.x opencode CLI');
+  expect(precheck).toMatchObject({ status: 2, stdout: '' });
+  expect(precheck.stderr).toContain(process.env.OC2_HEADLESS_MISSING!);
 }
 
 function stage(root: string) {
@@ -355,8 +352,8 @@ it('runs headless OpenCode 2 under the managed policy and fresh state, where a b
   }
 }, 300000);
 
-it('says it cannot run where a run would fail first, and the pre-check runs 1.x there', async () => {
-  if (process.env.OC2_HEADLESS_INNER === 'fallback') return fallback();
+it('says it cannot run where a run would fail first, and the pre-check refuses there with the reason', async () => {
+  if (process.env.OC2_HEADLESS_INNER === 'refused') return refused();
   if (process.env.OC2_HEADLESS_INNER) return;
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'oc2-headless-'));
   allowWritesTo(root);
@@ -365,8 +362,8 @@ it('says it cannot run where a run would fail first, and the pre-check runs 1.x 
     const { image, guard, binds, isolated } = stage(root);
     const [executable] = image.filter(([, target]) => target === path.dirname(layout.executable));
     // An image built before the vendored catalog, and a container without bootstrap's guard.
-    isolated('fallback', [executable, ...binds, guard], 60000, { OC2_HEADLESS_MISSING: layout.catalog });
-    isolated('fallback', [...image, ...binds], 60000, {
+    isolated('refused', [executable, ...binds, guard], 60000, { OC2_HEADLESS_MISSING: layout.catalog });
+    isolated('refused', [...image, ...binds], 60000, {
       OC2_HEADLESS_MISSING: path.join(layout.bootstrap, layout.guard) + ' is not in this container',
     });
   } finally {

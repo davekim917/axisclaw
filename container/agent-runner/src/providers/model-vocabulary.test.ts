@@ -1,13 +1,15 @@
-import { describe, expect, it } from 'bun:test';
+import { describe, expect, it, onTestFinished } from 'bun:test';
 
 import {
   AGENT_CHANGE_MODEL_EFFORTS,
   ALL_SESSION_EFFORTS,
   agentChangeModelEffortsForProvider,
   isCodexFamilyName,
+  isOpenCodeModelAlias,
   modelBelongsToProvider,
   resolveCodexFamily,
   resolveFamilyModel,
+  resolveOpenCodeModelAlias,
   sessionEffortsForProvider,
   supportedEffortsForModel,
 } from './model-vocabulary.js';
@@ -45,6 +47,44 @@ describe('modelBelongsToProvider', () => {
     // src/flag-parser.ts `vocabFor`: unknown providers fall back to the Claude vocabulary.
     expect(modelBelongsToProvider('opus', 'mock')).toBe(true);
     expect(modelBelongsToProvider('gpt-6-astra', 'mock')).toBe(false);
+  });
+});
+
+describe('OpenCode registry model aliases', () => {
+  const env = {
+    NANOCLAW_OPENCODE_MODEL_ALIASES: JSON.stringify({
+      ergo: 'bedrock-runtime/global.amazon.ergo-1.0',
+      savant: 'subq/subq-savant-latest',
+    }),
+  };
+
+  it('resolves a word through the host map, case-insensitively, and passes anything else through', () => {
+    expect(resolveOpenCodeModelAlias(' Savant ', env)).toBe('subq/subq-savant-latest');
+    expect(resolveOpenCodeModelAlias('opencode-go/glm-5.3-flash', env)).toBe('opencode-go/glm-5.3-flash');
+    expect(resolveOpenCodeModelAlias('unknownword', env)).toBe('unknownword');
+    expect(resolveOpenCodeModelAlias(null, env)).toBeUndefined();
+  });
+
+  it('knows no word without the host map, and drops a target that is not a slug', () => {
+    expect(isOpenCodeModelAlias('savant', {})).toBe(false);
+    expect(resolveOpenCodeModelAlias('savant', {})).toBe('savant');
+    const odd = { NANOCLAW_OPENCODE_MODEL_ALIASES: JSON.stringify({ bad: 'not-a-slug', SAVANT: 'subq/x' }) };
+    expect(isOpenCodeModelAlias('bad', odd)).toBe(false);
+    expect(resolveOpenCodeModelAlias('savant', odd)).toBe('subq/x');
+  });
+
+  it("counts an alias as an OpenCode model and no other provider's", () => {
+    const saved = process.env.NANOCLAW_OPENCODE_MODEL_ALIASES;
+    onTestFinished(() => {
+      if (saved === undefined) delete process.env.NANOCLAW_OPENCODE_MODEL_ALIASES;
+      else process.env.NANOCLAW_OPENCODE_MODEL_ALIASES = saved;
+    });
+    process.env.NANOCLAW_OPENCODE_MODEL_ALIASES = env.NANOCLAW_OPENCODE_MODEL_ALIASES;
+    for (const word of ['savant', 'ergo', 'SAVANT']) {
+      expect(modelBelongsToProvider(word, 'opencode2')).toBe(true);
+      for (const other of ['claude', 'codex', 'agy']) expect(modelBelongsToProvider(word, other)).toBe(false);
+    }
+    expect(modelBelongsToProvider('unknownword', 'opencode2')).toBe(false);
   });
 });
 

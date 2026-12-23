@@ -1,5 +1,4 @@
 import fs from 'fs';
-import { fileURLToPath } from 'url';
 
 import type { HookCallback } from '@anthropic-ai/claude-agent-sdk';
 
@@ -11,10 +10,6 @@ let capabilitiesPathForTest: string | null = null;
 export function setCapabilitiesPathForTest(p: string | null): void {
   capabilitiesPathForTest = p;
 }
-
-export const APPROVED_RUN_HINT_OPENCODE_PLUGIN_PATH = fileURLToPath(
-  new URL('./approved-run-hint-opencode.ts', import.meta.url),
-);
 
 /**
  * Snowflake's own error for a statement the session's role may not run, with the error class it prints first, so prose

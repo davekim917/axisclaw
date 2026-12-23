@@ -17,9 +17,9 @@ import '../providers/index.js';
 import {
   listProviderNames,
   listSelectableProviderNames,
-  retiredProviderReplacement,
   validateProviderConfig,
 } from '../providers/provider-registry.js';
+import { removedProviderRefusal } from '../providers/contract.js';
 import { registerTools } from './server.js';
 import { err, generateId, log, ok } from './tool-helpers.js';
 import type { McpToolDefinition } from './types.js';
@@ -45,7 +45,7 @@ export const createAgent: McpToolDefinition = {
           type: 'string',
           description:
             "Agent provider backend. Default: the host's default (currently 'claude'). " +
-            "Valid values depend on what's installed on this host — e.g. 'claude', 'codex' (via /add-codex), 'opencode' (via /add-opencode).",
+            "Valid values depend on what's installed on this host — e.g. 'claude', 'codex' (via /add-codex), 'opencode2'.",
         },
         provider_config: {
           type: 'object',
@@ -72,10 +72,8 @@ export const createAgent: McpToolDefinition = {
       const selectable = listSelectableProviderNames();
       if (!selectable.includes(provider)) {
         const registered = `Registered: [${selectable.join(', ')}].`;
-        const replacement = retiredProviderReplacement(provider);
-        if (replacement) {
-          return err(`Provider '${provider}' (OpenCode 1.x) can no longer back a new agent; use '${replacement}'. ${registered}`);
-        }
+        const removed = removedProviderRefusal(provider);
+        if (removed) return err(`${removed} ${registered}`);
         if (listProviderNames().includes(provider)) {
           return err(`Provider '${provider}' is test-only and cannot back a new agent. ${registered}`);
         }

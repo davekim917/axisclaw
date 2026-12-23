@@ -3,7 +3,7 @@ import fs from 'fs';
 import os from 'os';
 import path from 'path';
 
-import { discoverPortableSkills, type AgentRuntime } from '../plugin-skill-discovery.js';
+import { discoverPortableSkills } from '../plugin-skill-discovery.js';
 import { declaredContractNames, providerContract } from './contract.js';
 import './index.js';
 import { listProviderNames } from './provider-registry.js';
@@ -20,6 +20,12 @@ describe('provider contracts', () => {
   it('an undeclared provider fails loudly, including names an object prototype would answer', () => {
     for (const name of ['bogus', 'toString', 'constructor', '__proto__']) {
       expect(() => providerContract(name)).toThrow(/No provider contract/);
+    }
+  });
+
+  it('a removed provider is refused by name, with the one that replaces it', () => {
+    for (const name of ['opencode', 'OpenCode']) {
+      expect(() => providerContract(name)).toThrow("Provider 'opencode' (OpenCode 1.x) was removed; use 'opencode2'.");
     }
   });
 
@@ -75,10 +81,12 @@ describe('skill delivery follows the contract', () => {
     fs.rmSync(root, { recursive: true, force: true });
   });
 
-  const names = (runtime: AgentRuntime): string[] =>
-    discoverPortableSkills(root, { runtime, delivery: providerContract(runtime).skills })
+  const names = (provider: string): string[] => {
+    const delivery = providerContract(provider).skills;
+    return discoverPortableSkills(root, { runtime: delivery.runtime, delivery })
       .map((s) => s.name)
       .sort();
+  };
 
   it('a runtime that loads plugins natively skips them in the mirror', () => {
     expect(providerContract('codex').skills.nativePluginLoading).toBe(true);
@@ -87,8 +95,8 @@ describe('skill delivery follows the contract', () => {
   });
 
   it('only a runtime whose mirror is its sole delivery gets non-invocable helpers', () => {
-    expect(providerContract('opencode').skills.mirrorIsSoleDelivery).toBe(true);
-    expect(names('opencode')).toEqual(['helper', 'shared', 'visible']);
+    expect(providerContract('opencode2').skills.mirrorIsSoleDelivery).toBe(true);
+    expect(names('opencode2')).toEqual(['helper', 'shared', 'visible']);
     expect(names('claude')).not.toContain('helper');
   });
 });

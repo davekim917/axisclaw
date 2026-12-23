@@ -9,7 +9,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-export type MemoryConformantProvider = 'codex' | 'opencode';
+export type MemoryConformantProvider = 'codex';
 
 export const PROVIDER_PAYLOAD_FILES: Readonly<Record<MemoryConformantProvider, readonly string[]>> = {
   codex: [
@@ -25,16 +25,6 @@ export const PROVIDER_PAYLOAD_FILES: Readonly<Record<MemoryConformantProvider, r
     'setup/providers/codex.ts',
     'setup/providers/codex.test.ts',
     'setup/providers/codex-registration.test.ts',
-  ],
-  opencode: [
-    '.claude/skills/add-opencode/SKILL.md',
-    'src/providers/opencode.ts',
-    'src/providers/opencode-registration.test.ts',
-    'container/agent-runner/src/providers/opencode.ts',
-    'container/agent-runner/src/providers/mcp-to-opencode.ts',
-    'container/agent-runner/src/providers/mcp-to-opencode.test.ts',
-    'container/agent-runner/src/providers/opencode.factory.test.ts',
-    'container/agent-runner/src/providers/opencode-registration.test.ts',
   ],
 };
 
@@ -170,141 +160,49 @@ export function validateProviderMemoryPayload(
     );
   }
 
-  if (provider === 'codex') {
-    const appServerFile = 'container/agent-runner/src/providers/codex-app-server.ts';
-    const appServer = read(appServerFile);
-    if (appServer !== undefined) {
-      requireMatch(
-        issues,
-        appServerFile,
-        appServer,
-        /['"]memories\.generate_memories=false['"]/,
-        'Codex memory-generation disable override',
-      );
-      requireMatch(
-        issues,
-        appServerFile,
-        appServer,
-        /['"]memories\.use_memories=false['"]/,
-        'Codex memory-retrieval disable override',
-      );
-      requireMatch(
-        issues,
-        appServerFile,
-        appServer,
-        /baseInstructions\??:\s*string/,
-        'baseInstructions request contract',
-      );
-    }
+  const appServerFile = 'container/agent-runner/src/providers/codex-app-server.ts';
+  const appServer = read(appServerFile);
+  if (appServer !== undefined) {
+    requireMatch(
+      issues,
+      appServerFile,
+      appServer,
+      /['"]memories\.generate_memories=false['"]/,
+      'Codex memory-generation disable override',
+    );
+    requireMatch(
+      issues,
+      appServerFile,
+      appServer,
+      /['"]memories\.use_memories=false['"]/,
+      'Codex memory-retrieval disable override',
+    );
+    requireMatch(
+      issues,
+      appServerFile,
+      appServer,
+      /baseInstructions\??:\s*string/,
+      'baseInstructions request contract',
+    );
+  }
 
-    const appServerTestFile = 'container/agent-runner/src/providers/codex-app-server.test.ts';
-    const appServerTest = read(appServerTestFile);
-    if (appServerTest !== undefined) {
-      requireMatch(
-        issues,
-        appServerTestFile,
-        appServerTest,
-        /memories\.generate_memories=false/,
-        'test for disabled Codex memory generation',
-      );
-      requireMatch(
-        issues,
-        appServerTestFile,
-        appServerTest,
-        /memories\.use_memories=false/,
-        'test for disabled Codex memory retrieval',
-      );
-    }
-  } else {
-    const skillFile = '.claude/skills/add-opencode/SKILL.md';
-    const skill = read(skillFile);
-    if (skill !== undefined) {
-      requireMatch(
-        issues,
-        skillFile,
-        skill,
-        /provider-memory-contract\.ts --provider opencode --ref "\$remote\/providers" --install/,
-        'create-only fetched-ref installer',
-      );
-      requireMatch(
-        issues,
-        skillFile,
-        skill,
-        /OPENCODE_VERSION="\$\(pnpm exec tsx -e[\s\S]*effectiveDockerArgBeforeFinalRun[\s\S]*dockerfile-version\.ts[\s\S]*@opencode-ai\/sdk@"?\$\{OPENCODE_VERSION\}"?/,
-        'Dockerfile-derived OpenCode SDK pin',
-      );
-      rejectMatch(issues, skillFile, skill, /(?:mapfile|sed -nE)/, 'duplicate OpenCode pin parser');
-      requireMatch(
-        issues,
-        skillFile,
-        skill,
-        /ncl groups config update --id <group-id> --provider opencode2\b/,
-        'container-config provider selection',
-      );
-      rejectMatch(
-        issues,
-        skillFile,
-        skill,
-        /ncl groups config update [^\n]*--provider opencode(?![\w-])/,
-        'retired OpenCode 1.x group selection',
-      );
-      requireMatch(
-        issues,
-        skillFile,
-        skill,
-        /fails closed before the first write[\s\S]*possible local[\s\S]*customization/i,
-        'customization-preserving fail-closed contract',
-      );
-      rejectMatch(issues, skillFile, skill, /AGENT_PROVIDER/, 'retired AGENT_PROVIDER configuration');
-      rejectMatch(
-        issues,
-        skillFile,
-        skill,
-        /git show (?:origin|"\$remote")\/providers:/,
-        'wholesale provider overwrite',
-      );
-      rejectMatch(
-        issues,
-        skillFile,
-        skill,
-        /user edits[\s\S]{0,80}won't survive/i,
-        'customization-destructive reapply',
-      );
-      rejectMatch(issues, skillFile, skill, /1\.4\.17/, 'stale OpenCode version pin');
-      rejectMatch(issues, skillFile, skill, /skip to \*\*Configuration\*\*/i, 'installed-state gate bypass');
-      requireMatch(
-        issues,
-        skillFile,
-        skill,
-        /anthropic\/\*[\s\S]{0,400}--type anthropic/i,
-        'vault API-key requirement for Anthropic OpenCode models',
-      );
-      requireMatch(
-        issues,
-        skillFile,
-        skill,
-        /No `auth\.json` is ever staged/,
-        'vault-only OpenCode credential statement',
-      );
-      requireMatch(
-        issues,
-        skillFile,
-        skill,
-        /--host-pattern opencode\.ai --path-pattern "\/zen\/go\/\*"[\s\S]{0,120}--header-name "Authorization" --value-format "Bearer \{value\}"/,
-        'OpenCode Go vault secret registration',
-      );
-      rejectMatch(issues, skillFile, skill, /AUTH_FILE=/, 'native OpenCode auth.json selection');
-      rejectMatch(issues, skillFile, skill, /opencode providers login/, 'native OpenCode login');
-      rejectMatch(issues, skillFile, skill, /parseOpenCodeAuthProviders/, 'native OpenCode auth.json validation');
-      rejectMatch(issues, skillFile, skill, /test -s [^\n]*auth\.json/, 'size-only native OpenCode auth validation');
-      rejectMatch(
-        issues,
-        skillFile,
-        skill,
-        /anthropic\/\*[\s\S]{0,320}(?:normal Anthropic env|ANTHROPIC_(?:API_KEY|AUTH_TOKEN|BASE_URL))/i,
-        'false Anthropic environment-auth guidance for OpenCode',
-      );
-    }
+  const appServerTestFile = 'container/agent-runner/src/providers/codex-app-server.test.ts';
+  const appServerTest = read(appServerTestFile);
+  if (appServerTest !== undefined) {
+    requireMatch(
+      issues,
+      appServerTestFile,
+      appServerTest,
+      /memories\.generate_memories=false/,
+      'test for disabled Codex memory generation',
+    );
+    requireMatch(
+      issues,
+      appServerTestFile,
+      appServerTest,
+      /memories\.use_memories=false/,
+      'test for disabled Codex memory retrieval',
+    );
   }
 
   return issues;
@@ -460,7 +358,7 @@ function parseCli(argv: string[]): {
     const arg = argv[i];
     if (arg === '--provider') {
       const value = argv[++i];
-      if (value === 'codex' || value === 'opencode') provider = value;
+      if (value === 'codex') provider = value;
       else throw new Error(`unsupported provider: ${value ?? '(missing)'}`);
     } else if (arg === '--root') {
       projectRoot = path.resolve(argv[++i] ?? '');
@@ -478,7 +376,7 @@ function parseCli(argv: string[]): {
       throw new Error(`unknown argument: ${arg}`);
     }
   }
-  if (!provider) throw new Error('--provider codex|opencode is required');
+  if (!provider) throw new Error('--provider codex is required');
   if (install && !ref) throw new Error('--install requires --ref');
   if (ref && matchRef) throw new Error('--ref and --match-ref are mutually exclusive');
   return { provider, projectRoot, ref, requirePayloadRoster, install, matchRef };

@@ -30,7 +30,6 @@ import { withFileLock } from './file-lock.js';
 import { onHostShutdown, onHostStart } from './host-lifecycle.js';
 import { isPathInside } from './inbox-safety.js';
 import { log } from './log.js';
-import { syncOpenCodeSubagents } from './opencode-sync.js';
 import { splitExcludedPlugins } from './plugin-exclusions.js';
 
 const execFileAsync = promisify(execFile);
@@ -108,7 +107,6 @@ export interface UpdateResult {
 
 export interface CodexSurfaceRefreshResult {
   subagents?: ReturnType<typeof syncCodexSubagents>;
-  opencodeSubagents?: ReturnType<typeof syncOpenCodeSubagents>;
   marketplaceUpgrade?: {
     changed: boolean;
     output?: string;
@@ -1008,20 +1006,6 @@ export async function refreshCodexPluginSurfaces(signal?: AbortSignal): Promise<
   } catch (err) {
     log.warn('Codex subagent mirror refresh failed', { err });
     failed('Codex subagent mirror', err);
-  }
-
-  try {
-    result.opencodeSubagents = launch(signal, () => syncOpenCodeSubagents());
-    log.info('OpenCode subagent mirror refreshed', {
-      targets: result.opencodeSubagents.targets.length,
-      discovered: result.opencodeSubagents.discovered,
-      writes: result.opencodeSubagents.writes,
-      removed: result.opencodeSubagents.removedFiles,
-      skipped: result.opencodeSubagents.skipped.length,
-    });
-  } catch (err) {
-    log.warn('OpenCode subagent mirror refresh failed', { err });
-    failed('OpenCode subagent mirror', err);
   }
 
   try {

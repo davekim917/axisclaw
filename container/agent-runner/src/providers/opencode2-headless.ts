@@ -30,8 +30,8 @@ export function headlessStateBase(tmpdir: string, runnerRoots: readonly string[]
 /** What a caller may layer under the managed policy: agents and permissions, never what the policy outranks. */
 const CALLER_CONFIG = 'OPENCODE_CONFIG_CONTENT';
 
-// `available` must not answer yes where a run would fail before reaching the model: the pre-check falls back to 1.x
-// only on a no. An image older than the vendored catalog, or a container without bootstrap's guard, is a no.
+// `available` must not answer yes where a run would fail before reaching the model: an image older than the vendored
+// catalog, or a container without bootstrap's guard, is a no.
 function ready(source: NodeJS.ProcessEnv): { launch: ReturnType<typeof openCode2HostLaunch> } | { reason: string } {
   if (!fs.existsSync(path.join(layout.managed, 'opencode.json')))
     return { reason: `no managed OpenCode 2 policy at ${layout.managed} in this container` };

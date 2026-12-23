@@ -47,7 +47,6 @@ ARG BUN_VERSION=1.4.5
 ARG MMDC_VERSION=12.0.0
 ARG GWS_VERSION=0.22.5
 ARG CODEX_VERSION=0.177.4
-ARG OPENCODE_VERSION=1.18.34
 ARG OPENCODE2_VERSION=2.5.1
 ARG WIX_CLI_VERSION=1.1.256
 ARG DBT_MCP_VERSION=2.10.0
@@ -405,9 +404,8 @@ RUN --mount=type=cache,target=/root/.cache/pnpm \
     echo "only-built-dependencies[]=agent-browser" > /root/.npmrc && \
     echo "only-built-dependencies[]=@anthropic-ai/claude-code" >> /root/.npmrc && \
     echo "only-built-dependencies[]=@googleworkspace/cli" >> /root/.npmrc && \
-    echo "only-built-dependencies[]=opencode-ai" >> /root/.npmrc && \
     pnpm config set --global --json allowBuilds \
-        '{"agent-browser":true,"@anthropic-ai/claude-code":true,"@googleworkspace/cli":true,"opencode-ai":true}' && \
+        '{"agent-browser":true,"@anthropic-ai/claude-code":true,"@googleworkspace/cli":true}' && \
     pnpm install -g "vercel@${VERCEL_VERSION}"
 
 RUN --mount=type=cache,target=/root/.cache/pnpm \
@@ -431,16 +429,14 @@ RUN --mount=type=cache,target=/root/.cache/pnpm \
     pnpm install -g \
         "@mermaid-js/mermaid-cli@${MMDC_VERSION}" \
         "@googleworkspace/cli@${GWS_VERSION}" \
-        "@openai/codex@${CODEX_VERSION}" \
-        "opencode-ai@${OPENCODE_VERSION}"
+        "@openai/codex@${CODEX_VERSION}"
 
-# The wrapper claims both CLI names. Only copy the native v2 executable.
+# The package's own launcher claims the `opencode` name. Only copy the native executable, as `opencode2`.
 RUN --mount=type=cache,target=/root/.npm \
     npm install -g --prefix /tmp/oc2 --no-bin-links --no-audit --no-fund --ignore-scripts --no-save "@opencode/cli@${OPENCODE2_VERSION}" && \
     install -m 0755 "/tmp/oc2/lib/node_modules/@opencode/cli/node_modules/@opencode/cli-linux-$(node -p process.arch)/bin/opencode" /usr/local/bin/opencode2 && \
     rm -rf /tmp/oc2 && \
-    test "$(opencode2 --version)" = "opencode v${OPENCODE2_VERSION}" && \
-    test "$(opencode --version)" = "${OPENCODE_VERSION}"
+    test "$(opencode2 --version)" = "opencode v${OPENCODE2_VERSION}"
 
 # The models.dev catalog this OpenCode 2 release bundles, as its release workflow fetched it. The runner names it as
 # OpenCode's catalog file, which keeps OpenCode from reading a catalog cached in agent-writable state.

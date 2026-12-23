@@ -204,7 +204,7 @@ describe('resolveProviderName', () => {
   });
 
   it('falls back to container config when session is null', () => {
-    expect(resolveProviderName(null, 'opencode')).toBe('opencode');
+    expect(resolveProviderName(null, 'opencode2')).toBe('opencode2');
   });
 
   it('defaults to claude when nothing is set', () => {
@@ -217,7 +217,7 @@ describe('resolveProviderName', () => {
   });
 
   it('treats empty string as unset (falls through)', () => {
-    expect(resolveProviderName('', 'opencode')).toBe('opencode');
+    expect(resolveProviderName('', 'opencode2')).toBe('opencode2');
     expect(resolveProviderName(null, '')).toBe('claude');
   });
 });
@@ -493,7 +493,7 @@ describe('canonical workgroup memory mount', () => {
     });
   });
 
-  it.each(['claude', 'codex', 'opencode'])(
+  it.each(['claude', 'codex', 'opencode2'])(
     'maps the %s native loader to the same canonical host path read-only and after the RW neutral mount',
     (provider) => {
       const dataDir = '/srv/nanoclaw/data';
@@ -1584,18 +1584,13 @@ describe('Claude Bash timeout policy (structural)', () => {
 });
 
 describe('pnpm store-dir pinning (structural)', () => {
-  it('pins the store to the group mount unconditionally, ahead of the opencode-only block', () => {
+  it('pins the store to the group mount unconditionally', () => {
     const src = fs.readFileSync(path.join(process.cwd(), 'src', 'container-runner.ts'), 'utf-8');
     const storeDirLine = "args.push('-e', 'npm_config_store_dir=/workspace/agent/.pnpm-store')";
     const storeDirLinePnpm = "args.push('-e', 'pnpm_config_store_dir=/workspace/agent/.pnpm-store')";
-    expect(src).toContain(storeDirLine);
-    expect(src).toContain(storeDirLinePnpm);
-
-    // Not nested inside `if (provider === 'opencode') {' — it must apply to
-    // every provider, so it has to appear before that gate in source order.
-    const opencodeGateIdx = src.indexOf("if (provider === 'opencode')");
-    expect(src.indexOf(storeDirLine)).toBeGreaterThan(-1);
-    expect(src.indexOf(storeDirLine)).toBeLessThan(opencodeGateIdx);
+    // Function-body indentation: nested in a provider branch it would be deeper.
+    expect(src).toContain(`\n  ${storeDirLine}`);
+    expect(src).toContain(`\n  ${storeDirLinePnpm}`);
   });
 });
 

@@ -2791,9 +2791,7 @@ describe('groups config update --provider refuses on stranded task pins', () => 
     const switched = await configUpdate({ id: 'ag-to-oc1', provider: 'opencode' });
     expect(switched.ok).toBe(false);
     if (switched.ok) return;
-    expect(switched.error.message).toContain(
-      "Provider 'opencode' (OpenCode 1.x) can no longer be selected; use 'opencode2'",
-    );
+    expect(switched.error.message).toContain("Provider 'opencode' (OpenCode 1.x) was removed; use 'opencode2'");
 
     const repinned = await repin({
       group: 'ag-to-oc1',
@@ -2803,7 +2801,7 @@ describe('groups config update --provider refuses on stranded task pins', () => 
     });
     expect(repinned.ok).toBe(false);
     if (repinned.ok) return;
-    expect(repinned.error.message).toContain("use 'opencode2'");
+    expect(repinned.error.message).toContain('--target-provider must be one of: claude, codex, opencode2');
 
     const row = getRawDb()
       .prepare('SELECT provider FROM container_configs WHERE agent_group_id = ?')
@@ -2814,14 +2812,24 @@ describe('groups config update --provider refuses on stranded task pins', () => 
     expect(JSON.parse(fs.readFileSync(`${TEST_DIR}/groups/ag-to-oc1/container.json`, 'utf8')).provider).toBe('claude');
   });
 
-  it('leaves a group already on OpenCode 1.x configurable on it', async () => {
+  it('refuses OpenCode 1.x for a group that still names it too, and lets that group move to opencode2', async () => {
     await makePinGroup('ag-on-oc1', 'opencode');
     await makePinnedTask('ag-on-oc1', 'nightly', { effort: 'high' });
 
-    expect((await configUpdate({ id: 'ag-on-oc1', provider: 'opencode', effort: 'medium' })).ok).toBe(true);
-    expect(
-      (await repin({ group: 'ag-on-oc1', target_provider: 'opencode', from_effort: 'high', to_effort: 'low' })).ok,
-    ).toBe(true);
+    const kept = await configUpdate({ id: 'ag-on-oc1', provider: 'opencode', effort: 'medium' });
+    expect(JSON.stringify(kept)).toContain("was removed; use 'opencode2'");
+    const repinned = await repin({
+      group: 'ag-on-oc1',
+      target_provider: 'opencode',
+      from_effort: 'high',
+      to_effort: 'low',
+    });
+    expect(JSON.stringify(repinned)).toContain('--target-provider must be one of: claude, codex, opencode2');
+
+    expect((await configUpdate({ id: 'ag-on-oc1', provider: 'opencode2' })).ok).toBe(true);
+    expect(JSON.parse(fs.readFileSync(`${TEST_DIR}/groups/ag-on-oc1/container.json`, 'utf8')).provider).toBe(
+      'opencode2',
+    );
   });
 
   it('allows the switch when every armed pin is valid under the new provider', async () => {

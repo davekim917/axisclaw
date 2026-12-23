@@ -229,7 +229,7 @@ it('preserves preexisting container.json provider and providerConfig when claimi
   const opencodeDir = path.join(root, 'groups', opencodeFolder);
   fs.mkdirSync(opencodeDir, { recursive: true });
   const initialOpencode = {
-    provider: 'opencode',
+    provider: 'opencode2',
     providerConfig: { model: 'opencode-go/kimi-k2.6', effort: 'high' },
   };
   fs.writeFileSync(path.join(opencodeDir, 'container.json'), JSON.stringify(initialOpencode, null, 2) + '\n');
@@ -246,7 +246,7 @@ it('preserves preexisting container.json provider and providerConfig when claimi
   ]);
 
   const opencodeAgent = await getAgentGroupByFolder(opencodeFolder);
-  expect((await getContainerConfig(opencodeAgent!.id))?.provider).toBe('opencode');
+  expect((await getContainerConfig(opencodeAgent!.id))?.provider).toBe('opencode2');
   expect(JSON.parse(fs.readFileSync(path.join(opencodeDir, 'container.json'), 'utf-8'))).toEqual(initialOpencode);
 
   const implicitClaudeFolder = 'preexisting-implicit-claude';
@@ -278,11 +278,11 @@ it('reconciles a conflicting DB provider row to match an existing container.json
   const initialAgent = await getAgentGroupByFolder(folder);
   expect((await getContainerConfig(initialAgent!.id))?.provider).toBe('codex');
 
-  // Operator replaces container.json on disk with opencode + providerConfig (no top-level model/effort)
+  // Operator replaces container.json on disk with opencode2 + providerConfig (no top-level model/effort)
   // while DB still says codex with stale model and effort='low'.
   await updateContainerConfigScalars(initialAgent!.id, { model: 'gpt-5', effort: 'low' });
   const opencodeOnDisk = {
-    provider: 'opencode',
+    provider: 'opencode2',
     providerConfig: { model: 'opencode-go/kimi-k2.6', effort: 'high' },
   };
   const filePath = path.join(root, 'groups', folder, 'container.json');
@@ -302,11 +302,11 @@ it('reconciles a conflicting DB provider row to match an existing container.json
 
   expect(JSON.parse(fs.readFileSync(filePath, 'utf-8'))).toEqual(opencodeOnDisk);
   const reconciled = await getContainerConfig(initialAgent!.id);
-  expect(reconciled?.provider).toBe('opencode');
+  expect(reconciled?.provider).toBe('opencode2');
   expect(reconciled?.model).toBeNull();
   expect(reconciled?.effort).toBeNull();
 
-  // When DB provider already matches container.json (opencode), legacy DB-only effort='minimal' is preserved.
+  // When DB provider already matches container.json (opencode2), legacy DB-only effort='minimal' is preserved.
   await updateContainerConfigScalars(initialAgent!.id, { effort: 'minimal' });
   await run([
     '--channel',
@@ -319,7 +319,7 @@ it('reconciles a conflicting DB provider row to match an existing container.json
     folder,
   ]);
   const preserved = await getContainerConfig(initialAgent!.id);
-  expect(preserved?.provider).toBe('opencode');
+  expect(preserved?.provider).toBe('opencode2');
   expect(preserved?.effort).toBe('minimal');
   expect(JSON.parse(fs.readFileSync(filePath, 'utf-8'))).toEqual(opencodeOnDisk);
 });
@@ -330,7 +330,7 @@ it('checks and creates container.json atomically under the config lock when crea
   const groupDir = path.join(root, 'groups', folder);
   const filePath = path.join(groupDir, 'container.json');
   const concurrentConfig = {
-    provider: 'opencode',
+    provider: 'opencode2',
     providerConfig: { model: 'opencode-go/kimi-k2.6' },
   };
 
@@ -354,7 +354,7 @@ it('checks and creates container.json atomically under the config lock when crea
 
   const agent = await getAgentGroupByFolder(folder);
   expect(JSON.parse(fs.readFileSync(filePath, 'utf-8'))).toEqual(concurrentConfig);
-  expect((await getContainerConfig(agent!.id))?.provider).toBe('opencode');
+  expect((await getContainerConfig(agent!.id))?.provider).toBe('opencode2');
 });
 
 it.each([

@@ -20,7 +20,7 @@ describe('stampGroupProvider', () => {
       created_at: new Date().toISOString(),
     };
     await expect(stampGroupProvider(ag, true, 'OpenCode')).rejects.toThrow(
-      "Provider 'opencode' (OpenCode 1.x) can no longer be selected",
+      "Provider 'opencode' (OpenCode 1.x) was removed; use 'opencode2'",
     );
   });
 });

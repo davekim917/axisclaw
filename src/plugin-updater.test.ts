@@ -9,9 +9,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 vi.mock('./log.js', () => ({
   log: { info: vi.fn(), warn: vi.fn(), error: vi.fn(), debug: vi.fn() },
 }));
-vi.mock('./opencode-sync.js', () => ({
-  syncOpenCodeSubagents: vi.fn(() => ({ targets: [], discovered: 0, writes: 0, removedFiles: 0, skipped: [] })),
-}));
+
 vi.mock('./codex-skill-materialize.js', () => ({
   refreshMaterializedCodexSkills: vi.fn(() => ({ refreshed: [], failures: [] as string[] })),
 }));
@@ -2019,7 +2017,7 @@ describe('every mutating launch goes through launch()', () => {
     'readlinkSync',
   ];
   const LAUNCH_SITE =
-    /\b(execFileAsync|fs\.(\w+)|sweepCodexPluginCacheStaging|requestCodexPluginSnapshotRefresh|syncCodexSubagents|syncOpenCodeSubagents|syncCodexLocalMarketplacePluginCache|refreshMaterializedCodexSkills|vendorDesignArtifactLoop|refreshBootstrapSnapshot|writeFileAtomic|probe)\(/g;
+    /\b(execFileAsync|fs\.(\w+)|sweepCodexPluginCacheStaging|requestCodexPluginSnapshotRefresh|syncCodexSubagents|syncCodexLocalMarketplacePluginCache|refreshMaterializedCodexSkills|vendorDesignArtifactLoop|refreshBootstrapSnapshot|writeFileAtomic|probe)\(/g;
   // Removes the step's own scratch directory: cleanup has to run after a shutdown too.
   const EXEMPT = ['fs.rmSync(scratch, { recursive: true, force: true })'];
   const source = fs.readFileSync(new URL('./plugin-updater.ts', import.meta.url), 'utf8');

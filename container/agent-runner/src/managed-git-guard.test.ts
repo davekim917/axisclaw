@@ -6,12 +6,7 @@ import path from 'path';
 
 import { afterEach, describe, expect, it } from 'bun:test';
 
-import {
-  createManagedGitMaintenanceHook,
-  evaluateManagedGitCommand,
-  MANAGED_GIT_OPENCODE_PLUGIN_PATH,
-} from './managed-git-guard.js';
-import { ManagedGitWorktreeGuard } from './managed-git-guard-opencode.js';
+import { createManagedGitMaintenanceHook, evaluateManagedGitCommand } from './managed-git-guard.js';
 import { runPreToolUseChain } from './codex-hooks/runner.js';
 
 const roots: string[] = [];
@@ -147,10 +142,9 @@ describe('managed repository Git maintenance guard', () => {
       expect(evaluateManagedGitCommand(command, managedEnv)).toEqual({ action: 'allow' });
     }
     expect(evaluateManagedGitCommand('git worktree prune', {})).toEqual({ action: 'allow' });
-    expect(MANAGED_GIT_OPENCODE_PLUGIN_PATH).toBe(path.join(import.meta.dir, 'managed-git-guard-opencode.ts'));
   });
 
-  it('is enforced by the Claude, Codex, and OpenCode tool adapters', async () => {
+  it('is enforced by the Claude and Codex tool adapters', async () => {
     process.env.NANOCLAW_HOST_DATA_DIR = managedEnv.NANOCLAW_HOST_DATA_DIR;
     process.env.NANOCLAW_HOST_TOPIC_WORKTREES_DIR = managedEnv.NANOCLAW_HOST_TOPIC_WORKTREES_DIR;
 
@@ -166,11 +160,6 @@ describe('managed repository Git maintenance guard', () => {
       tool_input: { command: "nice -n 5 sh -c 'git --git-dir=/host/canonical/.git gc'" },
     })) as { hookSpecificOutput?: { permissionDecision?: string } };
     expect(codex.hookSpecificOutput?.permissionDecision).toBe('deny');
-
-    const opencode = await ManagedGitWorktreeGuard();
-    await expect(
-      opencode['tool.execute.before']({ tool: 'bash' }, { args: { command: 'stdbuf -oL git maintenance run' } }),
-    ).rejects.toThrow(/git maintenance is host-only/);
   });
 
   it('preserves an invisible sibling admin, staged index, and ref while normal topic work succeeds', () => {

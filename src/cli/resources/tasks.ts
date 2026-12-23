@@ -5,7 +5,6 @@ import { CronExpressionParser } from 'cron-parser';
 
 import { GROUPS_DIR, REPO_ROOT, TIMEZONE } from '../../config.js';
 import { resolveGroupProvider, resolveGroupTimezone } from '../../container-config.js';
-import { assertSelectableProvider } from '../../providers/provider-selection.js';
 import { isSessionContainerLive, sessionStillActive } from '../../container-runner.js';
 import { getAgentGroup, getAllAgentGroups } from '../../db/agent-groups.js';
 import { getMessagingGroup } from '../../db/messaging-groups.js';
@@ -1207,9 +1206,6 @@ async function repinTasks(args: Record<string, unknown>, ctx: CallerContext) {
         'and applying it fleet-wide would validate every group against a provider it is not moving to.',
     );
   }
-  if (targetProvider && group && (await resolveGroupProvider(group)) !== targetProvider.trim().toLowerCase()) {
-    assertSelectableProvider(targetProvider);
-  }
   const matchResolved = bool(args.match_resolved);
   const dryRun = bool(args.dry_run);
   const skipInvalid = bool(args.skip_invalid);
@@ -1826,7 +1822,7 @@ registerResource({
           type: 'string',
           description:
             "Validate the new pins against this provider instead of each group's current one. Use when re-pinning ahead of a `groups config update --provider` migration.",
-          enum: ['claude', 'codex', 'opencode', 'opencode2'],
+          enum: ['claude', 'codex', 'opencode2'],
         },
         {
           name: 'dry_run',

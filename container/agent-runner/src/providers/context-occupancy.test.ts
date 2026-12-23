@@ -6,7 +6,7 @@
  * nobody double-checks. The two ways to get it wrong are opposites, which is
  * why no shared helper can do this job:
  *
- *   - Anthropic and OpenCode report DISJOINT prompt counters. Occupancy is the
+ *   - Anthropic reports DISJOINT prompt counters. Occupancy is the
  *     sum; reading `input` alone renders a nearly full window as almost empty.
  *   - Codex reports cached input as a SUBSET of input. Summing them
  *     double-counts the cached prefix, which on a warm thread is most of it.
@@ -18,7 +18,6 @@
 import { describe, expect, it, beforeEach } from 'bun:test';
 
 import { claudeContextOccupancy } from './claude.js';
-import { openCodeContextOccupancy } from './opencode.js';
 import { formatStatusSubtext, recordContextTokens, resetTurnStatus } from '../turn-status.js';
 
 beforeEach(() => resetTurnStatus());
@@ -51,28 +50,6 @@ describe('Claude — disjoint prompt counters', () => {
     recordContextTokens(claudeContextOccupancy({ input_tokens: 500, cache_read_input_tokens: 141_900 }));
     recordContextTokens(claudeContextOccupancy(undefined));
     expect(formatStatusSubtext()).toBe('142k context');
-  });
-});
-
-describe('OpenCode — disjoint, like Anthropic', () => {
-  it('sums input, cache read and cache write', () => {
-    // Last assistant message of the real session recorded in
-    // sumOpenCodeTurnUsage's header.
-    expect(openCodeContextOccupancy({ input: 497, output: 252, cache: { read: 131_904, write: 0 } })).toBe(132_401);
-  });
-
-  it('does NOT treat cache.read as a subset of input', () => {
-    // The whole-session evidence: input summed to 325,382 while cache.read
-    // summed to 1,927,040 — impossible if read were contained in input. So
-    // the sum is right here and would be a double-count under Codex's rules.
-    const occupancy = openCodeContextOccupancy({ input: 1_939, cache: { read: 127_936 } });
-    expect(occupancy).toBe(129_875);
-    expect(occupancy).not.toBe(1_939);
-  });
-
-  it('answers 0 for a message with no token report', () => {
-    expect(openCodeContextOccupancy(undefined)).toBe(0);
-    expect(openCodeContextOccupancy({})).toBe(0);
   });
 });
 

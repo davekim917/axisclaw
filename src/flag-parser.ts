@@ -277,7 +277,7 @@ const OPENCODE_VOCAB: ProviderFlagVocab = {
   get modelHint() {
     const aliases = Object.entries(openCodeModelAliases()).map(([word, slug]) => `${word} (${slug})`);
     return (
-      ' (opencode slugs are provider-prefixed, e.g. opencode-go/kimi-k2.7-code or nvidia/meta/llama-3.3-70b-instruct — ask the agent to run list_models for exact ids' +
+      ' (opencode slugs are provider-prefixed, e.g. opencode-go/kimi-k2.7-code or nvidia/meta/llama-3.3-70b-instruct' +
       (aliases.length ? `; short names: ${aliases.join(', ')}` : '') +
       ')'
     );

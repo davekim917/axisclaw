@@ -31,13 +31,6 @@ import { discoverPortableSkills, isModelInvocationDisabled } from '../plugin-ski
 import { resolvePluginServer } from '../plugin-mcp.js';
 import { PackageApprovalError, packageSnapshots } from '../templates/plugin-package-snapshot.js';
 import { DEFAULT_OPENCODE_MODEL } from './default-models.js';
-import {
-  DEFAULT_OPENCODE_PROVIDER,
-  OPENCODE_GATEWAY_API_KEY,
-  isOpenCodeDbEffort,
-  resolveOpenCodeDbEffort,
-  resolveScopedOpenCodeEnv,
-} from './opencode.js';
 import { ensureOpenCodeDirectory, openCodeDirectories } from './opencode-staging.js';
 import {
   registerProviderContainerConfig,
@@ -45,6 +38,37 @@ import {
   type ProviderContainerContribution,
   type VolumeMount,
 } from './provider-container-registry.js';
+
+// DeepSeek models on Go are China-hosted: the OpenCode workspace must have opted in, or every request errors while
+// `opencode2 models` still lists the slug.
+const DEFAULT_OPENCODE_PROVIDER = 'opencode-go';
+const DEFAULT_OPENCODE_EFFORT = 'high';
+/** What OpenCode sends as the provider key; the gateway overwrites it with the vault secret for that host. */
+const OPENCODE_GATEWAY_API_KEY = 'placeholder';
+
+/** The runner's clamp (`minimal` -> `low`, `xhigh` -> `high`) of a stored effort; undefined outside the vocabulary. */
+function storedOpenCodeEffort(raw: string): string | undefined {
+  const normalized = raw.trim().toLowerCase();
+  if (normalized === 'minimal') return 'low';
+  if (normalized === 'xhigh') return 'high';
+  return vocabFor('opencode2').validEfforts.has(normalized) ? normalized : undefined;
+}
+
+/**
+ * `<VAR>_<FOLDER>` (upper-cased, `-` → `_`) wins over `<VAR>`, as in container-runner's `resolveScopedEnv`. Only for
+ * the OPENCODE_MODEL_* declarations and the Bedrock region, which have no DB column.
+ */
+function resolveScopedOpenCodeEnv(
+  hostEnv: NodeJS.ProcessEnv,
+  baseName: string,
+  folder: string | undefined,
+): string | undefined {
+  if (folder) {
+    const scoped = hostEnv[`${baseName}_${folder.toUpperCase().replace(/-/g, '_')}`];
+    if (scoped !== undefined) return scoped;
+  }
+  return hostEnv[baseName];
+}
 
 const RUNNER_BUN = '/usr/local/bin/bun';
 const RUNNER_APP = '/app';
@@ -405,10 +429,11 @@ export function openCode2GroupDefaults(
   ] as const;
   for (const [layer, value] of layers) {
     if (typeof value !== 'string' || value.trim() === '') continue;
-    if (isOpenCodeDbEffort(value)) return { model, effort: resolveOpenCodeDbEffort(value) };
+    const effort = storedOpenCodeEffort(value);
+    if (effort) return { model, effort };
     log.warn('Skipping an OpenCode 2 effort the vocabulary does not hold', { layer, value });
   }
-  return { model, effort: resolveOpenCodeDbEffort(undefined) };
+  return { model, effort: DEFAULT_OPENCODE_EFFORT };
 }
 
 export function openCode2Layout() {
@@ -419,7 +444,7 @@ export function openCode2Layout() {
 
 function stageManagedConfig(sessionDir: string, prepareState: (state: string) => void = () => {}) {
   const layout = openCode2Layout();
-  const { state, replaceConfig } = openCodeDirectories(sessionDir, 'opencode2');
+  const { state, replaceConfig } = openCodeDirectories(sessionDir);
   prepareState(state);
   const config = replaceConfig();
   fs.mkdirSync(path.join(config, 'xdg', 'opencode'), { recursive: true });
@@ -581,8 +606,7 @@ export function withOpenCode2Headless(
 
 /**
  * The policy `opencode2-headless` runs under in another provider's container: the runner's, for the fleet default
- * model, with no MCP server. A 1.x OpenCode server reads the same file as managed config and would take its model, so
- * an `opencode` container gets none, and neither does a group without the workflow guard.
+ * model, with no MCP server. A group without the workflow guard gets none.
  */
 export function stageOpenCode2Headless(
   provider: string,
@@ -590,8 +614,7 @@ export function stageOpenCode2Headless(
   excludePlugins: readonly string[],
 ): { mounts: VolumeMount[]; env: Record<string, string> } {
   const excluded = splitExcludedPlugins(excludePlugins);
-  if (provider === 'opencode' || provider === 'opencode2' || withholdsWorkflowGuard(excluded))
-    return { mounts: [], env: {} };
+  if (provider === 'opencode2' || withholdsWorkflowGuard(excluded)) return { mounts: [], env: {} };
   const scoped = (name: string) => resolveScopedOpenCodeEnv(ctx.hostEnv, name, ctx.agentGroupFolder);
   const routing = openCode2Routing(DEFAULT_OPENCODE_MODEL, scoped, ctx.deniedModels);
   const { layout, config, mount } = stageManagedConfig(ctx.sessionDir);

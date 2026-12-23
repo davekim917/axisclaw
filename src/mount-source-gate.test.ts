@@ -62,7 +62,7 @@ describe('pinMountSources — hostProtectedReadonly overlap rejection', () => {
       const sessionsRoot = path.join(root, 'data', 'v2-sessions');
       const sessionPath = path.join(sessionsRoot, 'ag-1', 'sess-1');
       const stateRoot = path.join(sessionsRoot, 'ag-1', '.context', 'sess-1.state');
-      const opencodeConfig = path.join(stateRoot, 'opencode-config');
+      const opencodeConfig = path.join(stateRoot, 'opencode2-config');
       const opencodeAgent = path.join(opencodeConfig, 'agent');
       const agyConfig = path.join(stateRoot, 'agy-config');
       const aliasLink = path.join(root, 'sessions-alias');
@@ -76,7 +76,7 @@ describe('pinMountSources — hostProtectedReadonly overlap rejection', () => {
         { hostPath: agyConfig, containerPath: '/home/node/.gemini/config', readonly: false },
         {
           hostPath: opencodeConfig,
-          containerPath: '/opencode-config',
+          containerPath: '/etc/opencode',
           readonly: true,
           hostProtectedReadonly: true,
         },
@@ -93,7 +93,7 @@ describe('pinMountSources — hostProtectedReadonly overlap rejection', () => {
       const containerPaths = admitted.map((m) => m.containerPath);
       expect(containerPaths).toContain('/workspace');
       expect(containerPaths).toContain('/home/node/.gemini/config');
-      expect(containerPaths).toContain('/opencode-config');
+      expect(containerPaths).toContain('/etc/opencode');
       expect(containerPaths).toContain('/workspace/extra/v2-sessions-ro');
       expect(containerPaths).not.toContain('/workspace/extra/v2-sessions');
       expect(containerPaths).not.toContain('/workspace/extra/oc-exact');
@@ -104,24 +104,32 @@ describe('pinMountSources — hostProtectedReadonly overlap rejection', () => {
     }
   });
 
-  it('unconditionally rejects writable mounts targeting another session or leftover opencode-config even when /opencode-config is absent from this spawn', () => {
+  it('unconditionally rejects writable mounts targeting another session or leftover opencode2-config even when /etc/opencode is absent from this spawn', () => {
     const root = fs.mkdtempSync(path.join(os.tmpdir(), 'nc-mount-gate-unconditional-'));
     try {
       const sessionsRoot = path.join(root, 'data', 'v2-sessions');
       const ownSession = path.join(sessionsRoot, 'ag-1', 'sess-1');
       const ownClaudeShared = path.join(sessionsRoot, 'ag-1', '.claude-shared');
       const ownAgyConfig = path.join(sessionsRoot, 'ag-1', '.context', 'sess-1.state', 'agy-config');
-      const ownLeftoverOpenCode = path.join(sessionsRoot, 'ag-1', '.context', 'sess-1.state', 'opencode-config');
+      const ownLeftoverOpenCode = path.join(sessionsRoot, 'ag-1', '.context', 'sess-1.state', 'opencode2-config');
       const otherGroup = path.join(sessionsRoot, 'ag-other');
       const otherContext = path.join(otherGroup, '.context');
       const otherState = path.join(otherContext, 'sess-other.state');
-      const otherOpenCode = path.join(otherState, 'opencode-config');
+      const otherOpenCode = path.join(otherState, 'opencode2-config');
       const otherOpenCodeSkill = path.join(otherOpenCode, 'skill');
-      for (const dir of [ownSession, ownClaudeShared, ownAgyConfig, ownLeftoverOpenCode, otherOpenCodeSkill]) {
+      const otherOldOpenCode = path.join(otherState, 'opencode-config');
+      for (const dir of [
+        ownSession,
+        ownClaudeShared,
+        ownAgyConfig,
+        ownLeftoverOpenCode,
+        otherOpenCodeSkill,
+        otherOldOpenCode,
+      ]) {
         fs.mkdirSync(dir, { recursive: true });
       }
 
-      // Notice NO /opencode-config mount in this spawn (simulating withheld OpenCode staging).
+      // Notice NO /etc/opencode mount in this spawn (simulating withheld OpenCode staging).
       const mounts: VolumeMount[] = [
         { hostPath: ownSession, containerPath: '/workspace', readonly: false },
         { hostPath: ownClaudeShared, containerPath: '/home/node/.claude', readonly: false },
@@ -132,6 +140,7 @@ describe('pinMountSources — hostProtectedReadonly overlap rejection', () => {
         { hostPath: otherState, containerPath: '/workspace/extra/other-state', readonly: false },
         { hostPath: otherOpenCode, containerPath: '/workspace/extra/other-opencode', readonly: false },
         { hostPath: otherOpenCodeSkill, containerPath: '/workspace/extra/other-opencode-skill', readonly: false },
+        { hostPath: otherOldOpenCode, containerPath: '/workspace/extra/other-old-opencode', readonly: false },
         { hostPath: otherOpenCode, containerPath: '/workspace/extra/other-opencode-ro', readonly: true },
       ];
 

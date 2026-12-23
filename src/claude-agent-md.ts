@@ -24,7 +24,7 @@ export interface ClaudeAgent {
   name: string;
   description: string;
   body: string;
-  /** Both converters write it (`model_reasoning_effort` here, `options.reasoningEffort` in opencode-agent-md.ts). */
+  /** Written as `model_reasoning_effort`. */
   effort?: string;
 }
 

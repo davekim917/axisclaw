@@ -546,7 +546,7 @@ const CODEX_EFFORT = pick('DEFAULT_CODEX_EFFORT');
 // What a spawn on `provider` resolves to, given the model/effort that reaches
 // it. The claude half calls the host's own resolver; the codex half applies
 // its constants the way the provider does (a pin always wins). OpenCode has
-// its own default (DEFAULT_OPENCODE_MODEL, src/providers/opencode.ts) that
+// its own default (DEFAULT_OPENCODE_MODEL, src/providers/default-models.ts) that
 // this change does not touch — say so rather than running it through the
 // wrong resolver.
 const resolve = (provider: string, model?: string | null, effort?: string | null) => {

@@ -26,7 +26,7 @@ export function shapeRequest({ model, system, options }: RequestContext, instruc
   if (!openCodeRequestRules(`${model.providerID}/${model.id}`)) return;
   const { maxTokens } = options;
   options.reasoningEffort = effortOf(model, options.reasoningEffort);
-  constrainRegistryParams({ model }, { options });
+  constrainRegistryParams(model.providerID, options);
   if (maxTokens !== undefined) options.maxTokens = maxTokens;
 }
 

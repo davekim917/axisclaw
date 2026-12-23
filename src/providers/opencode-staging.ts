@@ -10,7 +10,7 @@ export function ensureOpenCodeDirectory(dir: string): string {
   return dir;
 }
 
-export function openCodeDirectories(sessionDir: string, provider: 'opencode' | 'opencode2') {
+export function openCodeDirectories(sessionDir: string) {
   const group = path.dirname(sessionDir);
   if (!fs.lstatSync(group, { throwIfNoEntry: false })) fs.mkdirSync(group, { recursive: true });
   assertRealDirectory(group);
@@ -18,11 +18,11 @@ export function openCodeDirectories(sessionDir: string, provider: 'opencode' | '
   const host = sessionHostStateDirFor(sessionDir);
   ensureOpenCodeDirectory(path.dirname(host));
   ensureOpenCodeDirectory(host);
-  const state = ensureOpenCodeDirectory(path.join(provider === 'opencode' ? sessionDir : host, provider + '-xdg'));
+  const state = ensureOpenCodeDirectory(path.join(host, 'opencode2-xdg'));
   return {
     state,
     replaceConfig() {
-      const config = replaceUntrustedDirectory(host, provider + '-config');
+      const config = replaceUntrustedDirectory(host, 'opencode2-config');
       const root = path.dirname(group);
       resolveContainedRealDirectory(fs.realpathSync(root), ...path.relative(root, config).split(path.sep));
       return config;

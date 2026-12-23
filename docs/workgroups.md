@@ -119,15 +119,12 @@ Authenticate the refresh through the host's git credential helper.
 
 `~/plugins` is fleet-wide: every agent group mounts every plugin unless its
 `container.json` `excludePlugins` names it. A whole entry (`"bootstrap"`)
-drops the mount (on OpenCode, whose skills come from the host mirror rather
-than that mount, it drops the mount and the ruleset and keeps the skills — see
-[skills-model.md](skills-model.md)). A sub-plugin path
+drops the mount. A sub-plugin path
 (`"bootstrap/plugins/wwbd"`, or `"<repo>/<sub>"` for a repo that puts
 its sub-plugins at the root) leaves the repo mounted whole — the files stay
 readable — and withholds that sub-plugin's REGISTRATION instead: the Claude SDK
 plugin list and its hooks, the Codex registration plan and its hook trust, the
-`~/.agents/skills` mirror, the OpenCode session XDG skill copy, and the
-standing directive in the composed prompt. Each is decided in the namespace
+`~/.agents/skills` mirror, and the standing directive in the composed prompt. Each is decided in the namespace
 where the path resolves, through one shared predicate.
 For a plugin that carries one
 tenant's content, that default is backwards, because a group created later
@@ -142,14 +139,11 @@ A plugin named there reaches only agent groups in the listed workgroups, on
 every path plugin content takes:
 - the mount (Claude, and Codex, which registers plugins from it);
 - the always-on ruleset composed for Codex and OpenCode;
-- the Codex and OpenCode subagent mirrors and the OpenCode skill mirror, which
-  never copy a scoped plugin's agents or skills, because their targets aren't
-  keyed by workgroup. A copy made before scoping is pruned the next time that
-  mirror runs. The subagent mirrors run when a plugin pull brings changes, when
-  the codex-sync watcher sees a watched file change, and when it restarts. The
-  skill mirror runs at the next enable. To prune at once, run
-  `pnpm exec tsx scripts/sync-codex-subagents.ts` and
-  `pnpm exec tsx scripts/sync-opencode-subagents.ts`;
+- the Codex subagent mirror, which never copies a scoped plugin's agents,
+  because its targets aren't keyed by workgroup. A copy made before scoping is
+  pruned the next time the mirror runs: when a plugin pull brings changes, when
+  the codex-sync watcher sees a watched file change, and when it restarts. To
+  prune at once, run `pnpm exec tsx scripts/sync-codex-subagents.ts`;
 - the capabilities snapshot, which names a scoped plugin only inside its
   workgroups.
 
