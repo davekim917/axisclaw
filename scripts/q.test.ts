@@ -35,8 +35,8 @@ describe('scripts/q.ts', () => {
     fs.rmSync(tempDir, { recursive: true, force: true });
   });
 
-  function run(sql: string): { stdout: string; stderr: string; status: number } {
-    const r = spawnSync(process.execPath, ['--import', 'tsx', Q, dbPath, sql], {
+  function run(sql: string, target = dbPath): { stdout: string; stderr: string; status: number } {
+    const r = spawnSync(process.execPath, ['--import', 'tsx', Q, target, sql], {
       encoding: 'utf-8',
       cwd: path.resolve(__dirname, '..'),
     });
@@ -93,6 +93,14 @@ describe('scripts/q.ts', () => {
     const rows = db.prepare('SELECT name FROM t').all() as { name: string }[];
     db.close();
     expect(rows).toEqual([{ name: 'bob' }]);
+  });
+
+  it('refuses a path with no database, and creates none', () => {
+    const missing = path.join(tempDir, 'missing.db');
+    const r = run('SELECT 1', missing);
+    expect(r.status).toBe(1);
+    expect(r.stderr).toContain(`No database at ${missing}`);
+    expect(fs.existsSync(missing)).toBe(false);
   });
 
   it('exits 2 with usage when args are missing', () => {

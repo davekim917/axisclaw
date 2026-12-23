@@ -22,7 +22,17 @@ if (!dbPath || sql === undefined) {
   process.exit(2);
 }
 
-const db = new Database(dbPath);
+function openExisting(file: string): Database.Database {
+  try {
+    return new Database(file, { fileMustExist: true });
+  } catch (err) {
+    if (!(err instanceof Error)) throw err;
+    console.error(`No database at ${file}: ${err.message}`);
+    process.exit(1);
+  }
+}
+
+const db = openExisting(dbPath);
 try {
   try {
     const stmt = db.prepare(sql);
