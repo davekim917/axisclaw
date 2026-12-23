@@ -79,6 +79,8 @@ interface PnpmLock {
 }
 
 type NpmEntry = {
+  /** Set only where the install folder is an alias for another package. */
+  name?: string;
   version?: string;
   dependencies?: Record<string, string>;
   devDependencies?: Record<string, string>;
@@ -199,6 +201,8 @@ export interface Locked {
   graph: Map<Source, Map<string, Set<string>>>;
   /** `<source>:<name>[@version]` → patch hash (pnpm) or patch file (bun), from the lockfile's patchedDependencies. */
   patches: Map<string, string>;
+  /** Every name still in use: what is installed, what a consumer loads it as where that is an alias, what is patched. */
+  names: Set<string>;
 }
 
 function tree<T>(map: Map<Source, Map<string, T>>, source: Source): Map<string, T> {
@@ -214,8 +218,15 @@ function tree<T>(map: Map<Source, Map<string, T>>, source: Source): Map<string, 
 export function lockedVersions(
   files: DependencyFiles,
   tools: TrackedTool[] = trackedTools(files.updateSources),
+  patchFiles: string[] = [],
 ): Locked {
-  const locked: Locked = { versions: new Map(), dependsOn: new Map(), graph: new Map(), patches: new Map() };
+  const locked: Locked = {
+    versions: new Map(),
+    dependsOn: new Map(),
+    graph: new Map(),
+    patches: new Map(),
+    names: new Set(patchFiles.flatMap((file) => patchedPackage(file)?.name ?? [])),
+  };
   const pnpm: Array<[Source, string | null]> = [
     ['host', files.pnpmLock],
     ['remotion', files.remotionLock],
@@ -226,6 +237,7 @@ export function lockedVersions(
     for (const key of Object.keys(lock.packages ?? {})) {
       const spec = splitSpec(key.replace(/\(.*$/, ''));
       if (spec) add(tree(locked.versions, source), spec[0], spec[1]);
+      if (spec) locked.names.add(spec[0]);
     }
     const nodes = new Set(Object.keys(lock.snapshots ?? {}).map((key) => key.replace(/\(.*$/, '')));
     for (const [key, snapshot] of Object.entries(lock.snapshots ?? {})) {
@@ -235,6 +247,7 @@ export function lockedVersions(
       tree(locked.graph, source).set(node, tree(locked.graph, source).get(node) ?? new Set());
       for (const [dep, ref] of Object.entries({ ...snapshot?.dependencies, ...snapshot?.optionalDependencies })) {
         add(tree(locked.dependsOn, source), spec[0], dep);
+        locked.names.add(dep);
         const version = String(ref).replace(/\(.*$/, '');
         const target = nodes.has(`${dep}@${version}`) || !nodes.has(version) ? `${dep}@${version}` : version;
         add(tree(locked.graph, source), node, target);
@@ -245,6 +258,7 @@ export function lockedVersions(
       tree(locked.graph, source).set(node, tree(locked.graph, source).get(node) ?? new Set());
       for (const deps of [importer.dependencies, importer.devDependencies, importer.optionalDependencies]) {
         for (const [dep, ref] of Object.entries(deps ?? {})) {
+          locked.names.add(dep);
           const version = String(typeof ref === 'string' ? ref : (ref?.version ?? '')).replace(/\(.*$/, '');
           if (version) add(tree(locked.graph, source), node, `${dep}@${version}`);
         }
@@ -252,6 +266,7 @@ export function lockedVersions(
     }
     for (const [key, entry] of Object.entries(lock.patchedDependencies ?? {})) {
       locked.patches.set(`${source}:${key}`, typeof entry === 'string' ? entry : (entry?.hash ?? ''));
+      locked.names.add(splitSpec(key)?.[0] ?? key);
     }
   }
   if (files.bunLock) {
@@ -270,12 +285,16 @@ export function lockedVersions(
         if (typeof target === 'string') add(tree(locked.graph, 'runner'), node, target);
       }
     }
-    for (const [key, file] of Object.entries(lock.patchedDependencies ?? {})) locked.patches.set(`runner:${key}`, file);
+    for (const [key, file] of Object.entries(lock.patchedDependencies ?? {})) {
+      locked.patches.set(`runner:${key}`, file);
+      locked.names.add(splitSpec(key)?.[0] ?? key);
+    }
     for (const [key, entry] of Object.entries(entries)) {
       const node = typeof entry[0] === 'string' ? entry[0] : '';
       const spec = splitSpec(node);
       if (!spec) continue;
       add(tree(locked.versions, 'runner'), spec[0], spec[1]);
+      locked.names.add(spec[0]).add(bunKeyNames(key).at(-1)!);
       tree(locked.graph, 'runner').set(node, tree(locked.graph, 'runner').get(node) ?? new Set());
       const meta = (entry[2] ?? {}) as {
         dependencies?: object;
@@ -302,6 +321,7 @@ export function lockedVersions(
       const spec = node ? splitSpec(node) : null;
       if (!node || (key !== '' && !spec)) continue;
       if (spec) add(tree(locked.versions, 'mobile'), spec[0], spec[1]);
+      if (spec) locked.names.add(spec[0]).add(entry.name ?? spec[0]);
       tree(locked.graph, 'mobile').set(node, tree(locked.graph, 'mobile').get(node) ?? new Set());
       for (const dep of Object.keys({
         ...entry.dependencies,
@@ -445,6 +465,29 @@ export function packageChanges(
     });
   }
   return changes;
+}
+
+/**
+ * Whether a change takes a package out for good: at the head no lockfile or patch knows it, or what its Docker pin
+ * installs, by any name (a fork installed under its name included), and no Dockerfile instruction names it. A Docker
+ * pin whose tool has no package name (a download, a base image) is never one: nothing tells its absence from an
+ * install spelled differently.
+ */
+export function isRemoval(
+  change: PackageChange,
+  head: Locked,
+  files: Pick<DependencyFiles, 'dockerfile' | 'routerDockerfile'>,
+  tools: TrackedTool[],
+): boolean {
+  if (change.to !== 'none') return false;
+  const name = change.name.startsWith('docker:')
+    ? tools.find((tool) => `docker:${tool.id}` === change.name)?.source?.package
+    : change.name;
+  if (!name || head.names.has(name)) return false;
+  const instructions = [files.dockerfile, files.routerDockerfile]
+    .flatMap((text) => (text ? dockerInstructions(text) : []))
+    .join('\n');
+  return !new RegExp(`(?<![\\w-])${escapeRegExp(name)}(?![\\w-])`, 'i').test(instructions);
 }
 
 /** A consumer — a `name@version` node or a project's `importer:<path>` — that loads `to` where it loaded `from`. */
@@ -1010,10 +1053,14 @@ export function changeProblems(
   ];
   const result: GateResult = { problems: [...ledger.problems], warnings: [] };
   for (const change of changes) {
-    const explicit = registry.packages[change.name];
+    const was = baseRegistry?.packages[change.name];
+    const now = registry.packages[change.name];
+    // A package or an entry on its way out is judged as the base classed it: the head can say nothing, or "dev".
+    const leaving = (!now || change.to === 'none') && was !== undefined && was.kind !== 'dev';
+    const explicit = leaving ? was : now;
     const reached = change.sources.some((source) => reach.get(source)?.has(change.name));
     const moved = change.sources.some((source) => moves.get(source)?.has(change.name));
-    if (!reached && !moved && explicit?.kind !== 'live') continue;
+    if (!reached && !moved && !leaving && explicit?.kind !== 'live') continue;
     const label = `${change.name} ${change.from} → ${change.to}`;
     const section = ledger.sections.get(change.name);
 
@@ -1074,7 +1121,8 @@ const RANK = { dev: 0, runtime: 1, live: 2 } as const;
 
 /**
  * A weaker registry than the base's needs a `Reclassified:` line in a ledger, and can never ride along with a version
- * change of a package it weakens: the reclassification has to merge, and be reviewed, on its own first.
+ * change of a package it weakens: the reclassification has to merge, and be reviewed, on its own first. A package taken
+ * out for good (`isRemoval`) is no version change, so its caller leaves it out of `changes`.
  */
 export function weakenedRegistryProblems(
   base: Registry | null,
@@ -1256,7 +1304,19 @@ export function runCheck(root: string, base: string): GateResult {
       .map((file) => ({ file, text: read(file)! })),
   );
 
-  const head = lockedVersions(headFiles, tools);
+  const patchFiles = gitRead(root, [
+    'ls-files',
+    '--cached',
+    '--others',
+    '--exclude-standard',
+    ...PATCH_DIRS.map(([dir]) => dir),
+  ]);
+  if (patchFiles === null) throw new Error('dependency-gate: cannot list the patch files');
+  const head = lockedVersions(
+    headFiles,
+    tools,
+    patchFiles.split('\n').filter((file) => file && exists(file)),
+  );
   const baseLocked = lockedVersions(baseFiles, tools);
   const patchedFiles = changedFiles
     .map(patchedPackage)
@@ -1283,7 +1343,12 @@ export function runCheck(root: string, base: string): GateResult {
     problems: [
       ...registryProblems(registry, directDependencies(headFiles), read),
       ...movedRegistry,
-      ...weakenedRegistryProblems(baseRegistry, registry, ledger, changes),
+      ...weakenedRegistryProblems(
+        baseRegistry,
+        registry,
+        ledger,
+        changes.filter((change) => !isRemoval(change, head, headFiles, tools)),
+      ),
       ...dockerfileProblems(baseFiles.dockerfile, headFiles.dockerfile, tools),
       ...result.problems,
     ],

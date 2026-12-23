@@ -10,6 +10,7 @@ import {
   type DependencyFiles,
   directDependencies,
   dockerfileProblems,
+  isRemoval,
   liveAtEitherEnd,
   liveMoves,
   lockedVersions,
@@ -605,6 +606,130 @@ describe('registry', () => {
     expect(weakenedRegistryProblems(registry, weaker, explained, [bump(name, '1.0.0', '9.9.9')])).toEqual([
       expect.stringContaining(`${name} changes version in the same change that weakens its classification`),
     ]);
+  });
+});
+
+describe('taking packages out with their registry entries', () => {
+  const tools = [
+    { id: 'loom', arg: 'LOOM_VERSION', source: { kind: 'npm', package: 'loom-cli' } },
+    { id: 'kiln', arg: 'KILN_VERSION', source: { kind: 'github', repo: 'example/kiln' } },
+  ];
+  const updateSources = JSON.stringify({ dockerfile: tools });
+  const base: Registry = {
+    livePaths: { weaving: { description: 'x', tests: ['src/channels/chat-live-path.test.ts'] } },
+    packages: {
+      'loom-sdk': { kind: 'live', paths: ['weaving'] },
+      'docker:loom': { kind: 'live', paths: ['weaving'] },
+      'docker:kiln': { kind: 'runtime' },
+      dye: { kind: 'runtime' },
+    },
+  };
+  const lock = (...specs: string[]): string =>
+    JSON.stringify({ packages: Object.fromEntries(specs.map((spec) => [spec.split('@')[0], [spec, '', {}, 'x']])) });
+  const kiln = 'ARG KILN_VERSION=2.0.0\nRUN curl https://downloads.example/kiln-${KILN_VERSION}\n';
+  const loom = 'ARG LOOM_VERSION=1.0.0\nRUN pnpm add -g loom-cli@${LOOM_VERSION}\n';
+  const before = files({ bunLock: lock('loom-sdk@1.0.0', 'dye@3.0.0'), dockerfile: loom + kiln, updateSources });
+  const section = (name: string, from: string) => `## ${name} ${from} → none\nSource: x\n- y · not covered: z\n`;
+  const reclassified = ['loom-sdk', 'docker:loom', 'weaving']
+    .map((name) => `Reclassified: ${name} · removed\n`)
+    .join('');
+  const explained =
+    section('loom-sdk', '1.0.0') + section('docker:loom', '1.0.0') + section('dye', '3.0.0') + reclassified;
+  const problems = (
+    after: Partial<DependencyFiles>,
+    text = explained,
+    { patches, entries }: { patches?: string[]; entries?: Registry['packages'] } = {},
+  ) => {
+    const headFiles = files({ bunLock: lock(), dockerfile: kiln, updateSources, ...after });
+    const locked = lockedVersions(headFiles, tools, patches);
+    const changes = packageChanges(lockedVersions(before, tools), locked);
+    const within: Registry = { livePaths: {}, packages: { 'docker:kiln': { kind: 'runtime' }, ...entries } };
+    const ledger = ledgerOf(text);
+    return [
+      ...weakenedRegistryProblems(
+        base,
+        after.dockerfile === '' ? { livePaths: {}, packages: {} } : within,
+        ledger,
+        changes.filter((change) => !isRemoval(change, locked, headFiles, tools)),
+      ),
+      ...changeProblems(within, runtimeReach(within, locked.dependsOn), changes, ledger, exists, new Map(), base)
+        .problems,
+    ];
+  };
+
+  it('passes when no version of them is left and the ledger covers each', () => {
+    expect(problems({})).toEqual([]);
+  });
+
+  it('still wants a section and a Reclassified line for each', () => {
+    expect(problems({}, '')).toEqual([
+      expect.stringContaining('loom-sdk no longer carries live path(s) weaving'),
+      expect.stringContaining('docker:loom no longer carries live path(s) weaving'),
+      expect.stringContaining('live path weaving no longer lists'),
+      expect.stringContaining('"## docker:loom 1.0.0 → none" section'),
+      expect.stringContaining('"## dye 3.0.0 → none" section'),
+      expect.stringContaining('"## loom-sdk 1.0.0 → none" section'),
+    ]);
+  });
+
+  it.each([
+    ['another lockfile still holds it', 'loom-sdk', { remotionLock: 'packages:\n  loom-sdk@0.9.0: {}\n' }],
+    [
+      'the app lockfile holds it under an alias',
+      'loom-sdk',
+      { mobileLock: JSON.stringify({ packages: { 'node_modules/spun': { name: 'loom-sdk', version: '2.0.0' } } }) },
+    ],
+    [
+      'a fork is installed under its name',
+      'loom-sdk',
+      { bunLock: JSON.stringify({ packages: { 'loom-sdk': ['@fork/loom-sdk@1.0.1', '', {}, 'x'] } }) },
+    ],
+    [
+      'a consumer loads a fork under its name',
+      'loom-sdk',
+      {
+        remotionLock:
+          "packages:\n  '@fork/loom-sdk@1.0.1': {}\nsnapshots:\n  frame@1.0.0:\n    dependencies:\n      loom-sdk: '@fork/loom-sdk@1.0.1'\n",
+      },
+    ],
+    ['an image installs it without a pin', 'loom-sdk', { dockerfile: `${kiln}RUN pnpm add -g loom-sdk@1.2.0\n` }],
+    ['a lockfile holds what the pin installed', 'docker:loom', { bunLock: lock('loom-cli@1.0.0') }],
+    ['the pin of a download went, which no name can confirm', 'docker:kiln', { dockerfile: '' }],
+    ['the pin moves instead', 'docker:loom', { dockerfile: `${kiln}ARG LOOM_VERSION=1.1.0\n` }],
+    ['the lockfile moves it instead', 'loom-sdk', { bunLock: lock('loom-sdk@1.1.0') }],
+  ])('refuses it while %s', (_label, name, left) => {
+    expect(problems(left)).toContainEqual(
+      expect.stringContaining(`${name} changes version in the same change that weakens its classification`),
+    );
+  });
+
+  it('refuses it while a patch for it is kept', () => {
+    expect(
+      problems({}, explained, { patches: ['container/agent-runner/patches/loom-sdk@1.0.0.patch'] }),
+    ).toContainEqual(
+      expect.stringContaining('loom-sdk changes version in the same change that weakens its classification'),
+    );
+  });
+
+  it('wants the section of a live package whose entry the same change turns to dev', () => {
+    const text = section('docker:loom', '1.0.0') + section('dye', '3.0.0') + reclassified;
+    expect(problems({}, text, { entries: { 'loom-sdk': { kind: 'dev' } } })).toEqual([
+      expect.stringContaining('"## loom-sdk 1.0.0 → none" section'),
+    ]);
+  });
+
+  it('still wants a ledger for a bump of a dependency the app installs under an alias', () => {
+    const app = (version: string) =>
+      files({
+        mobileLock: JSON.stringify({ packages: { 'node_modules/spun': { name: 'spun-yarn', version } } }),
+      });
+    const locked = lockedVersions(app('2.0.0'));
+    const within: Registry = { livePaths: {}, packages: { spun: { kind: 'runtime' } } };
+    const changes = packageChanges(lockedVersions(app('1.0.0')), locked);
+    expect(
+      changeProblems(within, runtimeReach(within, locked.dependsOn), changes, ledgerOf(''), exists, new Map(), within)
+        .problems,
+    ).toEqual([expect.stringContaining('"## spun 1.0.0 → 2.0.0" section')]);
   });
 });
 
