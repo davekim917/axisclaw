@@ -59,10 +59,7 @@ export function containedRealpath(base: string, p: string): string | null {
 export function openContainedFile(
   rootDir: string,
   target: string,
-  opts?: { requireFdPath?: boolean },
-):
-  | { fd: number; stat: fs.Stats; realPath: string }
-  | { refused: 'absent-or-escapes' | 'not-a-file' | 'unreadable'; err?: unknown } {
+): { fd: number; stat: fs.Stats } | { refused: 'absent-or-escapes' | 'not-a-file' | 'unreadable'; err?: unknown } {
   let fd: number;
   try {
     // O_NONBLOCK, ALWAYS: opening an agent-planted FIFO blocks until a writer appears, before `fstat` can reject it,
@@ -75,12 +72,7 @@ export function openContainedFile(
   }
   try {
     // `openSync` follows symlinks, so a successful open proves nothing about WHERE the file is; ask the descriptor.
-    const fromFd = fdPath(fd);
-    if (opts?.requireFdPath && fromFd === null) {
-      fs.closeSync(fd);
-      return { refused: 'unreadable' };
-    }
-    const opened = fromFd ?? fs.realpathSync(target);
+    const opened = fdPath(fd) ?? fs.realpathSync(target);
     if (!isInside(rootDir, opened)) {
       fs.closeSync(fd);
       return { refused: 'absent-or-escapes' };
@@ -90,7 +82,7 @@ export function openContainedFile(
       fs.closeSync(fd);
       return { refused: 'not-a-file' };
     }
-    return { fd, stat, realPath: opened };
+    return { fd, stat };
   } catch (err) {
     fs.closeSync(fd);
     return { refused: 'unreadable', err };

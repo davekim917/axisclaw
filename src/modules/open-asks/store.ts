@@ -85,12 +85,7 @@ interface ReceiptRow {
   needs_you: string | null;
 }
 
-interface RoutedAsk extends Ask {
-  deliveryPlatformId: string | null;
-  deliveryThreadId: string | null;
-}
-
-async function outcomeAsks(opts: { workgroupId?: string; nowMs: number }, dir: Directory): Promise<RoutedAsk[]> {
+async function outcomeAsks(opts: { workgroupId?: string; nowMs: number }, dir: Directory): Promise<Ask[]> {
   const since = new Date(opts.nowMs - OUTCOME_LOOKBACK_MS).toISOString();
   const receipts = await getDb().all<ReceiptRow>(
     `SELECT r.message_id, r.workgroup_id, r.session_id, s.agent_group_id, r.thread_id, r.platform_id,
@@ -105,7 +100,7 @@ async function outcomeAsks(opts: { workgroupId?: string; nowMs: number }, dir: D
     ...(opts.workgroupId ? [since, opts.workgroupId] : [since]),
   );
 
-  const asks: RoutedAsk[] = [];
+  const asks: Ask[] = [];
   for (const r of receipts) {
     const text = outcomeAskText(r.needs_you);
     const askedAt = isoOf(r.delivered_at);
@@ -120,8 +115,6 @@ async function outcomeAsks(opts: { workgroupId?: string; nowMs: number }, dir: D
       agentGroupId: r.agent_group_id,
       sessionId: r.session_id,
       threadId: threads.find((t) => t !== null) ?? null,
-      deliveryPlatformId: r.platform_id,
-      deliveryThreadId: threads.find((t) => t !== null) ?? null,
       askedAt,
       text,
       forOperator: forOperator(text, conv, askedAt, dir),
@@ -148,7 +141,7 @@ interface SessionAskJoinRow {
   parent_platform_id: string | null;
 }
 
-async function sessionAsks(opts: { workgroupId?: string }, dir: Directory): Promise<RoutedAsk[]> {
+async function sessionAsks(opts: { workgroupId?: string }, dir: Directory): Promise<Ask[]> {
   const rows = await getDb().all<SessionAskJoinRow>(
     `SELECT s.id, s.agent_group_id, ag.workgroup_id, s.thread_id, s.last_active, s.last_outbound_at,
             s.last_outbound_kind, t.task_id, t.needs_input, t.steer_question,
@@ -167,7 +160,7 @@ async function sessionAsks(opts: { workgroupId?: string }, dir: Directory): Prom
     ...(opts.workgroupId ? [opts.workgroupId] : []),
   );
 
-  const asks: RoutedAsk[] = [];
+  const asks: Ask[] = [];
   for (const row of rows) {
     const cause = sessionAskCause({
       attached_task_needs_input: row.needs_input,
@@ -192,8 +185,6 @@ async function sessionAsks(opts: { workgroupId?: string }, dir: Directory): Prom
       agentGroupId: row.agent_group_id,
       sessionId: row.id,
       threadId: row.thread_id || null,
-      deliveryPlatformId: isTask && row.parent_session_id ? row.parent_platform_id : row.platform_id,
-      deliveryThreadId: isTask && row.parent_session_id ? row.parent_thread_id || null : row.thread_id || null,
       askedAt,
       text,
       forOperator: forOperator(text, conv, askedAt, dir),
@@ -202,14 +193,10 @@ async function sessionAsks(opts: { workgroupId?: string }, dir: Directory): Prom
   return asks;
 }
 
-export async function listAsksWithRoutes(opts: { workgroupId?: string; nowMs: number }): Promise<RoutedAsk[]> {
+export async function listAsks(opts: { workgroupId?: string; nowMs: number }): Promise<Ask[]> {
   const dir = await directory();
   const asks = [...(await outcomeAsks(opts, dir)), ...(await sessionAsks(opts, dir))];
   return asks.sort((a, b) => a.askedAt.localeCompare(b.askedAt));
-}
-
-export async function listAsks(opts: { workgroupId?: string; nowMs: number }): Promise<Ask[]> {
-  return (await listAsksWithRoutes(opts)).map(({ deliveryPlatformId: _p, deliveryThreadId: _t, ...ask }) => ask);
 }
 
 export async function getMarks(ids: string[]): Promise<Map<string, AskMark>> {

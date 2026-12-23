@@ -166,7 +166,7 @@ export function openTaskList(record: Record<string, unknown>): OpenTaskList | nu
 }
 
 /** Same malformed-is-absent rule and SQL size bound as the worktree record: the value is agent-written. */
-function readBoundedTaskListRecord(outbound: Database.Database): Record<string, unknown> | null {
+function readBoundedOpenTaskList(outbound: Database.Database): OpenTaskList | null {
   let record: Record<string, unknown> | null;
   try {
     const row = outbound
@@ -184,12 +184,8 @@ function readBoundedTaskListRecord(outbound: Database.Database): Record<string, 
   } catch {
     return null;
   }
-  return typeof record === 'object' && record !== null ? record : null;
-}
-
-function readBoundedOpenTaskList(outbound: Database.Database): OpenTaskList | null {
-  const record = readBoundedTaskListRecord(outbound);
-  return record ? openTaskList(record) : null;
+  if (typeof record !== 'object' || record === null) return null;
+  return openTaskList(record);
 }
 
 /** Item text is free-form where a checkout's name is not: one printable line, or the item is not named in a note. */
@@ -233,63 +229,6 @@ export function readTaskListInFlight(outbound: Database.Database): TaskListInFli
     else unfinished.push({ text: line, status: status === 'pending' || status === 'in_progress' ? status : 'open' });
   }
   return { at: open.touchedAt, title: recordedItemText(open.record.title), unfinished, waiting };
-}
-
-export interface TaskListSummaryItem {
-  text: string;
-  status: 'done' | 'in_progress' | 'waiting' | 'pending' | 'open';
-  waitingOn: string | null;
-}
-
-/** Complete bounded snapshot of `session_state.task_list`, including finished lists and completed items. */
-export interface TaskListSummary {
-  at: string;
-  title: string | null;
-  platformId: string | null;
-  threadId: string | null;
-  finished: boolean;
-  stale: boolean;
-  done: number;
-  total: number;
-  items: TaskListSummaryItem[];
-}
-
-export function readTaskListSummary(outbound: Database.Database): TaskListSummary | null {
-  const record = readBoundedTaskListRecord(outbound);
-  if (!record || record.version !== 1 || !Array.isArray(record.items)) return null;
-  const touchedAt = typeof record.touchedAt === 'string' ? record.touchedAt : record.updatedAt;
-  if (typeof touchedAt !== 'string') return null;
-  const items: TaskListSummaryItem[] = [];
-  let done = 0;
-  for (const value of record.items as unknown[]) {
-    if (typeof value !== 'object' || value === null) continue;
-    const { text, status, waitingOn } = value as { text?: unknown; status?: unknown; waitingOn?: unknown };
-    const line = recordedItemText(text);
-    if (line === null || typeof status !== 'string') continue;
-    if (status === 'done') {
-      done += 1;
-      items.push({ text: line, status: 'done', waitingOn: null });
-    } else if (status === 'waiting') {
-      items.push({ text: line, status: 'waiting', waitingOn: recordedItemText(waitingOn) });
-    } else {
-      items.push({
-        text: line,
-        status: status === 'pending' || status === 'in_progress' ? status : 'open',
-        waitingOn: null,
-      });
-    }
-  }
-  return {
-    at: touchedAt,
-    title: recordedItemText(record.title),
-    platformId: recordedText(record.platformId),
-    threadId: recordedText(record.threadId),
-    finished: record.finished === true,
-    stale: record.stale === true,
-    done,
-    total: items.length,
-    items,
-  };
 }
 
 /**

@@ -211,10 +211,8 @@ function landingLine(threadUrl: string | null | undefined): string {
 }
 
 /**
- * Shared by the human (dashboard/nudge.ts) and autonomous paths so they can't
- * drift. Moving the claim is SILENT (the board already renders it; announcing
- * every move floods channels); the one thing that posts is a human who owes a
- * decision.
+ * Moving the claim is SILENT (the board already renders it; announcing every
+ * move floods channels); the one thing that posts is a human who owes a decision.
  */
 export function buildNudgePrompt(claim: BoardClaim, origin: string, threadUrl?: string | null): string {
   const claimSh = 'bash /app/skills/work-claims/claim.sh';
@@ -232,7 +230,7 @@ export function buildNudgePrompt(claim: BoardClaim, origin: string, threadUrl?: 
     `4. The work is still being worked in its own thread by a session that is not this one: leave the claim exactly ` +
     `as it is. Do not park, release, take over or re-thread it, and post nothing; that session moves it when it is done.\n` +
     landingLine(threadUrl) +
-    `\nPost NOTHING for 1, 2 or 4. The claims board and the Observatory already show claim state, so announcing a finish, ` +
+    `\nPost NOTHING for 1, 2 or 4. The claims board already shows claim state, so announcing a finish, ` +
     `a release or a park duplicates what a human can already see — and your standing instructions forbid it. Option 3 ` +
     `is the ONLY sanctioned post here, because a blocked hand-off is the one thing no board can show. Do not hedge by ` +
     `posting anyway.\n` +

@@ -1225,7 +1225,7 @@ export async function runSweepDeliveryCycle(nowMs: number = Date.now()): Promise
 interface TaskSeriesRoute {
   /** `--thread-anchor false`: one new thread per item, so no rolling anchor. */
   anchorExempt: boolean;
-  /** The series' routing stamp; a thread here is where the series was started, e.g. by an Observatory steer. */
+  /** The series' routing stamp; a thread here is where the series was started. */
   stamp: RoutedTaskRow | null;
   /** `--thread-hide`: how long a thread the series' posts open stays visible. */
   threadHide: ThreadHide | null;

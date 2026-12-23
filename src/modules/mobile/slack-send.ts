@@ -23,7 +23,6 @@ import {
   type SlackResult,
 } from '../../slack-user-api.js';
 import { getWorkgroupAccessForGroup } from '../../workgroup-access.js';
-import { ownerOnlyAdmission } from '../permissions/owner-only.js';
 import { ensureUserDm } from '../permissions/user-dm.js';
 import { rawUserId } from '../voice-call/group/place.js';
 import { deliverText, dmRoute, mayCall } from '../voice-call/service.js';
@@ -314,49 +313,28 @@ interface SlackThread {
   groups: string[];
 }
 
-/** A Slack thread, in the person's own workspace, served by an agent they can call. */
-async function slackThread(
-  thread: ThreadToRead,
-  pairedId: string,
-  enforceOwnerOnly = false,
-): Promise<SlackThread | null> {
+/**
+ * A Slack thread, in the person's own workspace, served by an agent they can call. Access is asked again here because
+ * finding the thread waits on the platform, and it can be taken away meanwhile.
+ */
+async function slackThread(thread: ThreadToRead, pairedId: string): Promise<SlackThread | null> {
   const sender = await senderOf(pairedId);
   if (!sender || !thread.threadId || !thread.platformId.startsWith('slack:')) return null;
   const bots = getKnownSlackBots();
-  const senderIdentities = await identitiesOf(pairedId);
-  const senderIdentitySet = new Set(senderIdentities);
-  const workspaceAgents = thread.agents.filter(
-    ({ channelType, viewerUserId }) =>
-      bots.get(channelType)?.teamId === sender.teamId &&
-      (viewerUserId === undefined || senderIdentitySet.has(viewerUserId)),
-  );
-  if (workspaceAgents.length === 0) return null;
-  let callableAgents = workspaceAgents;
-  if (!thread.dm || enforceOwnerOnly) {
-    const admitted = await withCentralSync(
-      () =>
-        new Set(
-          workspaceAgents
-            .map(({ agentGroupId }) => agentGroupId)
-            .filter((group) => senderIdentities.some((id) => mayCall(id, group))),
-        ),
-      'mobile slack reply access',
-    );
-    callableAgents = workspaceAgents.filter(({ agentGroupId }) => admitted.has(agentGroupId));
-  }
-  const allowedAgents = enforceOwnerOnly
-    ? (
-        await Promise.all(
-          callableAgents.map(async (agent) => {
-            const verdicts = await Promise.all(
-              senderIdentities.map((id) => ownerOnlyAdmission(id, agent.agentGroupId, agent.channelType)),
-            );
-            return verdicts.every((v) => v === null) || verdicts.includes('admit') ? agent : null;
-          }),
-        )
-      ).filter((agent): agent is (typeof callableAgents)[number] => agent !== null)
-    : callableAgents;
-  const groups = [...new Set(allowedAgents.map(({ agentGroupId }) => agentGroupId))];
+  const inWorkspace = [
+    ...new Set(
+      thread.agents
+        .filter(({ channelType }) => bots.get(channelType)?.teamId === sender.teamId)
+        .map(({ agentGroupId }) => agentGroupId),
+    ),
+  ];
+  const identities = await identitiesOf(pairedId);
+  const groups = thread.dm
+    ? inWorkspace
+    : await withCentralSync(
+        () => inWorkspace.filter((group) => identities.some((id) => mayCall(id, group))),
+        'mobile slack reply access',
+      );
   if (groups.length === 0) return null;
   const channel = extractSlackChannelId(thread.platformId);
   const [platform, threadChannel, threadTs] = thread.threadId.split(':');
@@ -439,9 +417,8 @@ export async function slackReplyTarget(
   device: MobileDevice,
   shown = false,
   recipient: Recipient = undefined,
-  enforceOwnerOnly = false,
 ): Promise<ReplyTarget | null> {
-  const found = await slackThread(thread, device.user_id, enforceOwnerOnly);
+  const found = await slackThread(thread, device.user_id);
   const poster = found && (await posterFor(found, !shown));
   if (!found || !poster) return null;
   const agent = thread.agents.find(

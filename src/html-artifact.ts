@@ -242,7 +242,7 @@ export async function htmlArtifactRefusal(
   return htmlAttachmentRefusal(files ?? [], workgroupId);
 }
 
-export async function htmlAttachmentRefusal(files: OutboundFile[], workgroupId: string | null): Promise<string | null> {
+async function htmlAttachmentRefusal(files: OutboundFile[], workgroupId: string | null): Promise<string | null> {
   for (const file of files) {
     if (!checkedFilename(file.filename)) continue;
     const issue = await validateFile(file, workgroupId);

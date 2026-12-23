@@ -934,6 +934,8 @@ describe('anti-noise — a nudge must produce work, not chat', () => {
     expect(prompt).not.toContain('say here');
     expect(prompt).not.toContain('say so here');
     expect(prompt).not.toContain('and say so');
+    // The reason not to post has to name something a person can still open.
+    expect(prompt).not.toContain('Observatory');
   });
 
   it('keeps mentioning a blocker (human or agent) as the ONE sanctioned post, self-contained', () => {

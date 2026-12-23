@@ -4,7 +4,7 @@ Begin with the approved foundation mounted read-only at `/app/html-artifact-foun
 
 Follow html-artifact's render guidance and use design-artifact-loop's independent screenshot critique. Attach the finished file with `send_file`.
 
-The host checks the embedded foundation in `.html` and `.htm` files, including members of `.zip` archives. Chat, Slack owner uploads and Desk previews use the same check. Direct HTML file links are refused because the host cannot verify which bytes a reader will open. A refusal records the reason and queues a durable notice to the authoring session. Outbound email follows its existing approval gate.
+The host checks the embedded foundation in `.html` and `.htm` files, including members of `.zip` archives. Chat and Slack owner uploads use the same check. Direct HTML file links are refused because the host cannot verify which bytes a reader will open. A refusal records the reason and queues a durable notice to the authoring session. Outbound email follows its existing approval gate.
 
 The gate catches deliveries that skip their approved foundation. Deliberate evasion, such as renaming HTML to an ordinary extension, is outside its scope. The host activates the check on restart and mounts the selected stylesheet when it sets up each fresh container. Containers already running can use the same stylesheet from their existing skill assets where available. The host checks the delivered bytes regardless of the runner version.
 

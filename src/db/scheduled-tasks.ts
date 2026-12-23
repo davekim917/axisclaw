@@ -223,7 +223,7 @@ export async function scheduleTask(def: TaskDef): Promise<void> {
       // can be revoked in that window, and a persisted route becomes real at fire time (`delivery.ts` permits a
       // non-origin send when `agent_destinations` has no entry). A separate transaction ahead of the block is not
       // enough, since a queued revocation commits between them. It throws before anything is written.
-      // The routing stamp (`sessions.task_routing_platform_id`, which the Observatory reads) lands only after that
+      // The routing stamp (`sessions.task_routing_platform_id`) lands only after that
       // re-proof. The task row and the stamp are in two databases with no shared transaction, so they are
       // compensated: write the row, then stamp, and if the stamp throws, restore the ONE row the upsert touched (by
       // row id, never series id: a series can hold a second live row) and rethrow.
