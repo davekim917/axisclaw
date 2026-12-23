@@ -7,6 +7,7 @@ import fs from 'fs';
 import os from 'os';
 import path from 'path';
 
+import { CODEX_LOGIN_EXCLUSION } from './codex-accounts.js';
 import { GROUPS_DIR } from './config.js';
 import { updateContainerConfig } from './container-config.js';
 import { getAllAgentGroups } from './db/agent-groups.js';
@@ -31,6 +32,12 @@ export interface ExclusionPrunePlan {
  */
 function assertPluginGone(plugin: string): void {
   validateExcludePlugins([plugin]);
+  if (plugin === CODEX_LOGIN_EXCLUSION) {
+    throw new Error(
+      `"${plugin}" also withholds the Codex login, with or without a plugin of that name, so it is not pruned; ` +
+        'to give a group the login, remove the entry from that group or workgroup',
+    );
+  }
   const root = path.join(os.homedir(), 'plugins');
   const segments = plugin.split('/');
   for (let depth = 1; depth <= segments.length; depth++) {

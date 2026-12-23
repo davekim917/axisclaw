@@ -111,6 +111,7 @@ import {
   holdCodexLoginLeasesUntilListed,
   releaseCodexLoginLeases,
   assertNoHostCodexLoginMount,
+  CODEX_LOGIN_EXCLUSION,
   CodexLoginBusyError,
   codexAccountAt,
   codexAccountRing,
@@ -3935,10 +3936,14 @@ export function workgroupTenantEnv(
   return out;
 }
 
-/** `excludePlugins` entries that name nothing under `pluginsHostDir`, compared as exact `readdirSync` strings. */
+/**
+ * `excludePlugins` entries that withhold nothing: they name nothing under `pluginsHostDir`, compared as exact
+ * `readdirSync` strings. CODEX_LOGIN_EXCLUSION withholds the login with or without a folder of that name.
+ */
 export function pluginExclusionsMissingOnDisk(pluginsHostDir: string, entries: readonly string[]): string[] {
   const missing: string[] = [];
   for (const entry of entries) {
+    if (entry === CODEX_LOGIN_EXCLUSION) continue;
     let cursor = pluginsHostDir;
     for (const segment of entry.split('/')) {
       let listing: string[];
@@ -4691,7 +4696,6 @@ export async function buildMounts(
   // empty mount failed: an absolute symlink is absent to the host and live in the container).
   const providerCodexHome = providerContribution.mounts?.find((m) => m.containerPath === '/home/node/.codex')?.hostPath;
   const providerHasCodexMount = providerCodexHome !== undefined;
-  let codexLoginsMounted = false;
   const pluginsHostDir = path.join(os.homedir(), 'plugins');
   const declared = splitExcludedPlugins(effectiveExcludePlugins(access.excludePlugins, containerConfig.excludePlugins));
   const pluginScopes = loadPluginScopes(); // client plugins mount only in their workgroups
@@ -4721,7 +4725,8 @@ export async function buildMounts(
         'bootstrap, remove that entry and the NANOCLAW_GUARD_CORES setting.',
     );
   }
-  if (fs.existsSync(pluginsHostDir)) {
+  // Throws when the host cannot tell whether the folder is there: read as absent, it would leave exclusions unchecked.
+  if (fs.statSync(pluginsHostDir, { throwIfNoEntry: false })) {
     // Capability ships in-tree: mounting would duplicate the skill and start a second MCP server.
     const IN_TREE_SHADOWED_PLUGINS = ['design-artifact-loop', 'gitnexus'];
     const excluded = new Set([...IN_TREE_SHADOWED_PLUGINS, ...declared.topLevel]);
@@ -4761,7 +4766,6 @@ export async function buildMounts(
       });
       mountedPlugins.push(entry);
     }
-    let peerCodexStaged = false;
 
     // Opt-in via `wixHostAuth`. RW because the Wix CLI rewrites its auth on refresh; mounted at /home/node/.wix
     // directly because additionalMounts sandboxes under /workspace/extra, where the CLI would never look.
@@ -4771,40 +4775,24 @@ export async function buildMounts(
         mounts.push({ hostPath: hostWix, containerPath: '/home/node/.wix', readonly: false });
       }
     }
+  }
 
-    // Codex logins for every container; the withholding lever for a peer is excluding the `codex` plugin (made
-    // fail-closed by the refusal above). provider=codex always gets them: the login IS its session.
-    if (providerHasCodexMount || (!excluded.has('codex') && entries.includes('codex'))) {
-      const loginMounts = await codexLoginMounts({
-        providerOwnsPrimary: providerHasCodexMount,
-        sessionRoot: sessionDir(agentGroup.id, session.id),
-        agentGroupId: agentGroup.id,
-        workgroupId,
-        apiKeyAuth: Boolean(providerContribution.env?.OPENAI_API_KEY),
-        primaryHome: providerCodexHome,
-        leases: codexLeases,
-      });
-      peerCodexStaged = !providerHasCodexMount && loginMounts.length > 0;
-      codexLoginsMounted = true;
-      mounts.push(...loginMounts);
-    }
-
-    if (codexPluginSnapshots && (providerHasCodexMount || peerCodexStaged)) {
+  // Codex logins for every container, whether or not any Codex plugin is installed; a peer's are withheld by excluding
+  // CODEX_LOGIN_EXCLUSION. provider=codex always gets them: the login IS its session.
+  if (providerHasCodexMount || !declared.topLevel.has(CODEX_LOGIN_EXCLUSION)) {
+    const loginMounts = await codexLoginMounts({
+      providerOwnsPrimary: providerHasCodexMount,
+      sessionRoot: sessionDir(agentGroup.id, session.id),
+      agentGroupId: agentGroup.id,
+      workgroupId,
+      apiKeyAuth: Boolean(providerContribution.env?.OPENAI_API_KEY),
+      primaryHome: providerCodexHome,
+      leases: codexLeases,
+    });
+    mounts.push(...loginMounts);
+    if (codexPluginSnapshots && (providerHasCodexMount || loginMounts.length > 0)) {
       mounts.push(...codexPluginSnapshotMounts(mountedPlugins, codexPluginSnapshots));
     }
-  }
-  if (providerHasCodexMount && !codexLoginsMounted) {
-    mounts.push(
-      ...(await codexLoginMounts({
-        providerOwnsPrimary: true,
-        sessionRoot: sessionDir(agentGroup.id, session.id),
-        agentGroupId: agentGroup.id,
-        workgroupId,
-        apiKeyAuth: Boolean(providerContribution.env?.OPENAI_API_KEY),
-        primaryHome: providerCodexHome,
-        leases: codexLeases,
-      })),
-    );
   }
 
   // Staged OpenCode tree (default-model config, no credential) for every non-OpenCode container. Withheld on a

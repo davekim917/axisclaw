@@ -94,6 +94,7 @@ import {
   codexAccountRing,
   codexLoginForReport,
   markCodexAccountExhausted,
+  prepareCodexLoginCredentialDir,
   withCodexLoginLease,
 } from './codex-accounts.js';
 import { getAgentMailbox } from './mailbox/index.js';
@@ -104,6 +105,7 @@ import { buildContainerCodexConfig } from './providers/codex.js';
 import { OPENCODE_STAGED_CONFIG_FILE, OPENCODE_XDG_ENV } from './providers/opencode.js';
 import { closeDb, createAgentGroup, createSession, getRawDb, initMigratedTestDb } from './db/index.js';
 import { ensureContainerConfig, updateContainerConfigScalars } from './db/container-configs.js';
+import { addWorkgroupExclusion } from './db/workgroup-access.js';
 import { initGroupFilesystem } from './group-init.js';
 import { archiveProjectionPath, archiveProjectionStampPath } from './db/per-agent-projections.js';
 import { archiveMessage } from './message-archive.js';
@@ -2119,9 +2121,40 @@ describe('buildMounts agent surfaces', async () => {
     });
   });
 
-  // The withholding lever, and the only one: a group that excludes the `codex`
-  // plugin gets neither the plugin nor the credential that rides on it.
-  it('withholds the Codex login from a group that excludes the codex plugin', async () => {
+  it.each([
+    ['~/plugins holds no codex folder', 'other-plugin'],
+    ['there is no ~/plugins at all', null],
+  ])('gives a Claude group the Codex login when %s', async (_label, installed) => {
+    const folder = `codex-no-plugin-${installed ?? 'none'}`;
+    const ag = group(`ag-${folder}`, folder);
+    await createAgentGroup(ag);
+    withWorkgroup(ag);
+    await ensureContainerConfig(ag.id);
+    initGroupFilesystem({ ...ag, workgroup_id: ag.folder }, { provider: 'claude' });
+    const fakeHome = path.join(TEST_ROOT, `${folder}-home`);
+    if (installed) fs.mkdirSync(path.join(fakeHome, 'plugins', installed), { recursive: true });
+    const login = writeContainerLogin(fakeHome, '.codex-containers-primary', 'invented-container-a');
+
+    const mounts = await peerMounts(ag, `s-${folder}`, fakeHome);
+
+    expect(mounts.filter((m) => m.containerPath.startsWith('/home/node/.codex'))).toEqual([
+      { hostPath: path.join(login, 'credential'), containerPath: '/home/node/.codex-logins/1', readonly: false },
+      {
+        hostPath: path.join(sessionDir(ag.id, `s-${folder}`), 'codex-peer'),
+        containerPath: '/home/node/.codex',
+        readonly: false,
+      },
+    ]);
+  });
+
+  // The withholding lever, and the only one: a group that excludes `codex` gets neither the plugin nor the login,
+  // and the login does not depend on the plugin being installed.
+  it.each([
+    ['the group excludes codex, with the plugin installed', ['codex'], 'group'],
+    ['the group excludes codex, with other plugins only', ['other-plugin'], 'group'],
+    ['the group excludes codex, with no ~/plugins', [], 'group'],
+    ['its workgroup excludes codex, with other plugins only', ['other-plugin'], 'workgroup'],
+  ])('withholds the Codex login when %s', async (_label, installed, level) => {
     const ag = group('ag-codex-excluded', 'codex-excluded');
     await createAgentGroup(ag);
     withWorkgroup(ag);
@@ -2129,8 +2162,9 @@ describe('buildMounts agent surfaces', async () => {
     initGroupFilesystem({ ...ag, workgroup_id: ag.folder }, { provider: 'claude' });
 
     const fakeHome = path.join(TEST_ROOT, 'codex-excluded-home');
-    fs.mkdirSync(path.join(fakeHome, 'plugins', 'codex'), { recursive: true });
+    for (const name of installed) fs.mkdirSync(path.join(fakeHome, 'plugins', name), { recursive: true });
     writeContainerLogin(fakeHome, '.codex-containers-primary', 'invented-container-a');
+    if (level === 'workgroup') await addWorkgroupExclusion(ag.folder, 'exclude_plugins', 'codex');
 
     const prevHome = process.env.HOME;
     process.env.HOME = fakeHome;
@@ -2139,7 +2173,7 @@ describe('buildMounts agent surfaces', async () => {
       mounts = await buildMounts(
         ag,
         session('s-codex-excluded', ag.id),
-        { ...containerConfig(), excludePlugins: ['codex'] },
+        { ...containerConfig(), ...(level === 'group' ? { excludePlugins: ['codex'] } : {}) },
         'claude',
         {},
         ag.folder,
@@ -2151,6 +2185,19 @@ describe('buildMounts agent surfaces', async () => {
 
     expect(mounts.some((m) => m.containerPath.startsWith('/home/node/.codex'))).toBe(false);
     expect(mounts.some((m) => m.containerPath === '/workspace/plugins/codex')).toBe(false);
+  });
+
+  it('refuses the spawn when the host cannot tell whether ~/plugins is there', async () => {
+    const ag = group('ag-codex-unreadable', 'codex-unreadable');
+    await createAgentGroup(ag);
+    withWorkgroup(ag);
+    await ensureContainerConfig(ag.id);
+    initGroupFilesystem({ ...ag, workgroup_id: ag.folder }, { provider: 'claude' });
+    const fakeHome = path.join(TEST_ROOT, 'codex-unreadable-home');
+    writeContainerLogin(fakeHome, '.codex-containers-primary', 'invented-container-a');
+    fs.symlinkSync('plugins', path.join(fakeHome, 'plugins'));
+
+    await expect(peerMounts(ag, 's-codex-unreadable', fakeHome)).rejects.toThrow(/ELOOP/);
   });
 
   // Every container carries the staged OpenCode tree so any agent can drive
@@ -2564,6 +2611,8 @@ describe('buildMounts agent surfaces', async () => {
 
   it('mounts one shared kernel-lock inode for real Claude, Codex, and OpenCode build plans', async () => {
     writeContainerLogin(path.join(TEST_ROOT, 'home'), '.codex-containers-primary', 'invented-container-a');
+    // The spawns below run at once, and a login's first spawn moves it under a lease the others would find busy.
+    await prepareCodexLoginCredentialDir(codexAccountRing(path.join(TEST_ROOT, 'home'))[0]!);
     const workgroupId = 'shared-house';
     const providerGroups = [
       { provider: 'claude', ag: group('ag-lock-claude', 'lock-claude') },

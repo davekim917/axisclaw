@@ -25,6 +25,9 @@ import { acquireFileLock, FileLockBusyError, type FileLockHandle } from './file-
 import { removeUntrustedPathEntry } from './fs-safety.js';
 import { log } from './log.js';
 
+/** The `excludePlugins` entry that withholds the peer Codex login, and the `codex` plugin when one is installed. */
+export const CODEX_LOGIN_EXCLUSION = 'codex';
+
 const SHARED_CODEX_LOGIN_SLOTS = ['primary', 'secondary'] as const;
 export const WORKGROUP_CODEX_RING = 'ring.json';
 const WORKGROUP_CODEX_ID = /^[a-z][a-z0-9-]*$/;

@@ -63,7 +63,8 @@ them.
 
 What _is_ bounded is credential SCOPE, not presence — which account a
 container reaches — plus the one withholding lever, `excludePlugins: ["codex"]`, which withholds the Codex
-plugin and the credential that rides on it together. A per-group opt-in flag
+login, and the `codex` plugin when one is installed. The login does not depend on that plugin: every other
+container gets it with no `~/plugins/codex` on the host. A per-group opt-in flag
 for Codex host auth (`codexHostAuth`) used to sit in front of the mount; it is
 gone, because presence was the wrong thing to gate.
 

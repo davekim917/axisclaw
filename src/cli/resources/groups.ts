@@ -1015,7 +1015,8 @@ registerResource({
         'from every member of a workgroup (--workgroup <workgroup-id>). OPERATOR-ONLY. A member can withhold more in ' +
         'its own container.json but cannot take a workgroup exclusion back; an MCP server the member or the workgroup ' +
         'declares itself is not withheld (an exclusion of a server the workgroup grants is refused). A plugin entry ' +
-        "must exist under ~/plugins, since every member's spawn refuses an exclusion that matches nothing. " +
+        "must exist under ~/plugins, since every member's spawn refuses an exclusion that matches nothing; `codex` " +
+        'needs no folder, since it withholds the Codex login too. ' +
         'Requires `ncl groups restart` to take effect.',
       handler: async (args) => {
         const target = await exclusionTarget(args);
@@ -1058,7 +1059,8 @@ registerResource({
       description:
         'After deleting a plugin folder from ~/plugins, remove the excludePlugins entries that name it exactly ' +
         '(--plugin <dir>[/<sub-path>]) from every group container.json and every workgroup: a spawn refuses an ' +
-        'exclusion that matches nothing. OPERATOR-ONLY. Refuses while ~/plugins/<that path> exists. A dry run by ' +
+        'exclusion that matches nothing. OPERATOR-ONLY. Refuses while ~/plugins/<that path> exists, and always for ' +
+        '`codex`, which withholds the Codex login too. A dry run by ' +
         'default, listing what would change; --apply rewrites only those lists, returns each list as it was (recovery is ' +
         're-adding the one entry), and fails listing what it changed and what it could not. Entries beneath it ' +
         '(<dir>/...) are listed, never pruned: prune each one that also names a deleted path. Requires `ncl groups restart` to take effect.',

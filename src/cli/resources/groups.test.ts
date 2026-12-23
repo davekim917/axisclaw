@@ -1691,6 +1691,15 @@ describe('groups config — the container.json + container_configs dual write ho
         });
       });
 
+      it('never prunes codex, whose exclusion withholds the Codex login with no plugin installed', async () => {
+        const before = bytes();
+        expect(await prune({ plugin: 'codex', apply: true })).toMatchObject({
+          ok: false,
+          error: { message: expect.stringMatching(/withholds the Codex login/) },
+        });
+        expect(bytes()).toEqual(before);
+      });
+
       it('refuses an agent caller, and a path whose absence the host cannot show', async () => {
         const before = bytes();
         const agent = await dispatch(

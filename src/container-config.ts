@@ -588,7 +588,7 @@ export interface ContainerConfig {
    * entries). A sub-path entry (`"bootstrap/plugins/orchestrate"`) withholds only REGISTRATION: the repo mounts
    * whole, so absolute-path guard files stay, and each walker that would register it skips it via
    * `src/plugin-exclusions.ts`. An entry naming a path this install lacks REFUSES THE SPAWN: an exclusion that
-   * matches nothing silently withholds nothing.
+   * matches nothing silently withholds nothing. `"codex"` always matches: it withholds the Codex login too.
    */
   excludePlugins?: string[];
 
