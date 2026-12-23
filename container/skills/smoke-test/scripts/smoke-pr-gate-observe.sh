@@ -8,7 +8,7 @@
 # read GitHub is unreadable; one refused its config, its preflight, its PR
 # lock or a shared lease is blocked; waiting for a candidate, or a lease held
 # by a live coordinator, is empty.
-OBS_HELPER="${SMOKE_OBSERVATION_HELPER:-$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd)/task-observation/task_observation.py}"
+OBS_HELPER="${SMOKE_OBSERVATION_HELPER:-$(cd -P -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd)/task-observation/task_observation.py}"
 declare_quiet() { # <line> -- print it, with its observation when this is a quiet poll
   local line="$1" kind obs
   if [ "$GATE_VERB" != poll ] || [ "$(jq -r '.wakeAgent' <<<"$line" 2>/dev/null)" != false ]; then

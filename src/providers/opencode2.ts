@@ -639,12 +639,14 @@ function renderOpenCode2(
 
 const PLUGIN_SKILLS_ROOT = '/workspace/plugins';
 const BUNDLED_SKILLS_ROOT = '/home/node/.claude/skills';
+const SHARED_SKILLS_ROOT = '/app/skills';
 
 /**
  * The invoke-only skills the container's `~/.agents/skills` mirror holds, by the ID OpenCode 2 gives each (its mirror
  * directory name): the plugins mounted under `/workspace/plugins`, walked as the runner walks them for `opencode2`,
- * then the bundled skills. OpenCode 2 hides such a skill from its list but its skill tool still loads one the model
- * names, so the managed policy denies that tool each of them.
+ * then the group's bundled skills, which are links into the shared store's mount or the group's own directories.
+ * OpenCode 2 hides such a skill from its list but its skill tool still loads one the model names, so the managed policy
+ * denies that tool each of them.
  */
 function openCode2InvokeOnlySkills(mounts: readonly VolumeMount[], excluded: ExcludedPlugins): string[] {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'opencode2-skill-roots-'));
@@ -662,6 +664,7 @@ function openCode2InvokeOnlySkills(mounts: readonly VolumeMount[], excluded: Exc
       .filter((skill) => isModelInvocationDisabled(skill.skillDir))
       .map((skill) => skill.name);
     const bundled = mounts.find((mount) => mount.containerPath === BUNDLED_SKILLS_ROOT)?.hostPath;
+    const shared = mounts.find((mount) => mount.containerPath === SHARED_SKILLS_ROOT)?.hostPath;
     let entries: string[] = [];
     try {
       entries = bundled ? fs.readdirSync(bundled) : [];
@@ -669,7 +672,11 @@ function openCode2InvokeOnlySkills(mounts: readonly VolumeMount[], excluded: Exc
       if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
     }
     for (const entry of entries) {
-      if (isModelInvocationDisabled(path.join(bundled!, entry))) ids.push(entry);
+      const own = path.join(bundled!, entry);
+      const link = fs.lstatSync(own).isSymbolicLink() ? fs.readlinkSync(own) : '';
+      const linked = shared !== undefined && link.startsWith(`${SHARED_SKILLS_ROOT}/`);
+      const dir = linked ? path.join(shared, path.posix.relative(SHARED_SKILLS_ROOT, link)) : own;
+      if (isModelInvocationDisabled(dir)) ids.push(entry);
     }
     return [...new Set(ids)].sort();
   } finally {

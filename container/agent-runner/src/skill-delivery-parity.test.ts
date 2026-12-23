@@ -92,6 +92,28 @@ describe('skill delivery parity across runtimes', () => {
     },
   );
 
+  it('a shared skill the group holds as a link is mirrored and outlives the link, and one it does not hold is not', () => {
+    const shared = path.join(root, 'shared');
+    const linked: AgentSkillsMirrorRoots = {
+      plugins: path.join(root, 'no-plugins'),
+      bundled: path.join(root, 'group-skills'),
+      target: path.join(root, 'linked', '.agents', 'skills'),
+    };
+    for (const name of ['chart-notes', 'ledger-notes']) {
+      fs.mkdirSync(path.join(shared, name), { recursive: true });
+      fs.writeFileSync(path.join(shared, name, 'SKILL.md'), `---\nname: ${name}\ndescription: d\n---\n`);
+      fs.writeFileSync(path.join(shared, name, 'run.sh'), 'echo ran');
+    }
+    fs.mkdirSync(linked.bundled);
+    fs.symlinkSync(path.join(shared, 'chart-notes'), path.join(linked.bundled, 'chart-notes'));
+
+    syncAgentSkillsMirror('codex', linked);
+
+    expect([...skillsIn([linked.target]).keys()]).toEqual(['chart-notes']);
+    fs.unlinkSync(path.join(linked.bundled, 'chart-notes'));
+    expect(fs.readFileSync(path.join(linked.target, 'chart-notes', 'run.sh'), 'utf8')).toBe('echo ran');
+  });
+
   it('opencode 1.x, which ignores the flag, denies exactly the invoke-only skills to its model', () => {
     expect(openCodeSkillPermission(openCodeSkillRoots({}, mirrorRoots('opencode')))).toEqual({
       '*': 'allow',

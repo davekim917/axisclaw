@@ -9,9 +9,10 @@ import fs from 'fs';
 
 import { shellQuote } from './shell-quote.js';
 
+/** The shared store first: a group's own folder may hold a template's skill under the same name. */
 export const CHURN_GATE_SCRIPT_PATHS = [
-  '/home/node/.claude/skills/pr-review-loop/scripts/codex-review.sh',
   '/app/skills/pr-review-loop/scripts/codex-review.sh',
+  '/home/node/.claude/skills/pr-review-loop/scripts/codex-review.sh',
 ];
 
 /** Set only by the host at spawn, so an agent cannot use it to bypass the gate. */

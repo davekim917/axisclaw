@@ -685,6 +685,12 @@ describe('OpenCode 2 managed tool policy', () => {
     const bundled = path.join(root, 'bundled');
     skill(bundled, 'bundled-manual', true);
     skill(bundled, 'bundled-auto', false);
+    const shared = path.join(root, 'shared');
+    skill(shared, 'shared-manual', true);
+    skill(shared, 'shared-auto', false);
+    skill(shared, 'shared-unselected', true);
+    for (const name of ['shared-manual', 'shared-auto'])
+      fs.symlinkSync(`/app/skills/${name}`, path.join(bundled, name));
     const groupDir = path.join(root, 'fixture');
     const provider = testContribution(groupDir, session, { sample: { nanoclaw: [], servers: {} } });
     provider.renderMcpServers!(
@@ -696,6 +702,7 @@ describe('OpenCode 2 managed tool policy', () => {
           ...provider.mounts!,
           { hostPath: plugin, containerPath: '/workspace/plugins/quill-kit', readonly: true },
           { hostPath: bundled, containerPath: '/home/node/.claude/skills', readonly: true },
+          { hostPath: shared, containerPath: '/app/skills', readonly: true },
         ],
         excludePlugins: [],
         renderedEnv: {},
@@ -711,6 +718,7 @@ describe('OpenCode 2 managed tool policy', () => {
     ).toEqual([
       { action: 'tool.use', resource: 'skill:bundled-manual', effect: 'deny' },
       { action: 'tool.use', resource: 'skill:quill-review', effect: 'deny' },
+      { action: 'tool.use', resource: 'skill:shared-manual', effect: 'deny' },
     ]);
   });
 });

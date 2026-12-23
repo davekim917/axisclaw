@@ -25,7 +25,7 @@ set -- ${_ARGS[@]+"${_ARGS[@]}"}
 # unreadable; one refused its lock, its config, its preflight or its freeze
 # is blocked; a legitimate wait or a completed step is empty.
 GATE_VERB="${1:-poll}"
-OBS_HELPER="${SMOKE_OBSERVATION_HELPER:-$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd)/task-observation/task_observation.py}"
+OBS_HELPER="${SMOKE_OBSERVATION_HELPER:-$(cd -P -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd)/task-observation/task_observation.py}"
 declare_quiet() { # <line> -- print it, with its observation when this is a quiet poll
   local line="$1" kind obs
   if [ "$GATE_VERB" != poll ] || [ "$(jq -r '.wakeAgent' <<<"$line" 2>/dev/null)" != false ]; then

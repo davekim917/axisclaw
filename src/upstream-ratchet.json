@@ -1161,7 +1161,7 @@
 "src/provider-contracts/realize.ts":{"diff":329,"mode":"100644","sha256":null,"deleted":true},
 "src/provider-contracts/registry.test.ts":{"diff":525,"mode":"100644","sha256":null,"deleted":true},
 "src/provider-contracts/registry.ts":{"diff":551,"mode":"100644","sha256":null,"deleted":true},
-"src/provider-surfaces.test.ts":{"diff":5244,"mode":"100644","sha256":"4c2e0bdc69efa146a9b77556ba8133556c53deb834fe7071f457c236ff4b5471"},
+"src/provider-surfaces.test.ts":{"diff":5294,"mode":"100644","sha256":"3944487d685c161d5a2cb906c14f389f5054b4923e6b7ab9a1951ab94860308b"},
 "src/providers/index.ts":{"diff":5,"mode":"100644","sha256":"7fedfa58f3cac40fe8c8dea885d102c1ec8bd70c4feae073a1fa8c7111d7d968"},
 "src/providers/legacy-payload-compat.test.ts":{"diff":85,"mode":"100644","sha256":null,"deleted":true},
 "src/providers/provider-container-registry.ts":{"diff":81,"mode":"100644","sha256":"d89d2c6d2a2b7dfa697a97c07d35d738e6111605efc4f09cb27d7260f577b1bf"},

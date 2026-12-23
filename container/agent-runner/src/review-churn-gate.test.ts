@@ -203,11 +203,11 @@ describe('review churn gate at git_push', () => {
   });
 
   test('reads the mounted skill from both provider paths', () => {
-    // Claude sees the read-only trunk mount at ~/.claude/skills; every other
-    // provider reaches the same directory through /app/skills.
+    // /app/skills holds every shared skill for every provider; ~/.claude/skills
+    // holds the group's own list, where a template's skill can take the name.
     expect(CHURN_GATE_SCRIPT_PATHS).toEqual([
-      '/home/node/.claude/skills/pr-review-loop/scripts/codex-review.sh',
       '/app/skills/pr-review-loop/scripts/codex-review.sh',
+      '/home/node/.claude/skills/pr-review-loop/scripts/codex-review.sh',
     ]);
     const seen: string[] = [];
     evaluateReviewChurnGate({

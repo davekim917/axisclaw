@@ -1014,12 +1014,14 @@ export function syncAgentSkillsMirror(provider?: string, roots = CONTAINER_SKILL
       const sd = path.join(roots.bundled, entry);
       try {
         if (fs.statSync(sd).isDirectory() && fs.existsSync(path.join(sd, 'SKILL.md'))) {
-          // Bundled skills have no plugin repository, so the bundled-skills dir is their containment root.
+          // Mirrored from where it really sits: the host can drop a group's link while this container runs. Bundled
+          // skills have no plugin repository, so that store is the containment root.
+          const skillDir = fs.realpathSync(sd);
           containerSkillEntries.push({
             name: entry,
-            skillDir: sd,
+            skillDir,
             plugin: 'container-bundled',
-            pluginRoot: roots.bundled,
+            pluginRoot: path.dirname(skillDir),
           });
         }
       } catch {

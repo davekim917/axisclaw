@@ -168,4 +168,14 @@ OUT="$(run_config "$T/mut/smoke-develop-gate.sh" SMOKE_CONTROLLER_ENV_FILE="$T/c
 [ "$RC" -eq 0 ] && ok "mutant without the comparison accepts the divergence (so the check above is what refuses it)" \
   || fail "mutation not observable: rc=$RC $OUT"
 
+# A group can list this skill and not task-observation. Its skills folder then
+# holds one link, and the observation helper is found beside the link's target.
+mkdir "$T/listed"; ln -s "$(cd "$SCRIPT_DIR/.." && pwd)" "$T/listed/smoke-test"
+for name in smoke-develop-gate.sh smoke-pr-gate.sh smoke-controller-renew.sh smoke-controller-live.sh smoke-controller-shadow.sh; do
+  fixture
+  OUT="$(env -i "${BASE_ENV[@]}" bash "$T/listed/smoke-test/scripts/$name" poll 2>/dev/null)"
+  jq -e '.wakeAgent == false and (.observation.kind | type) == "string"' <<<"$OUT" >/dev/null \
+    && ok "$name declares its observation with only smoke-test listed" || fail "$name without task-observation listed: $OUT"
+done
+
 [ "$FAIL" -eq 0 ] && echo "PASS smoke-gate-config.test.sh" || { echo "FAIL smoke-gate-config.test.sh" >&2; exit 1; }

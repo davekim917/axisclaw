@@ -119,6 +119,7 @@ import {
 import { CONTAINER_IMAGE } from './config.js';
 import { readContainerConfigForSpawn, type ContainerConfig } from './container-config.js';
 import { resolveSpawnProvider } from './provider-fallback.js';
+import { selectedSkillNames } from './skill-selection.js';
 import type { AgentGroup, Session } from './types.js';
 
 // A provider that declares (at registration) that it owns its agent surfaces.
@@ -321,6 +322,49 @@ async function publishBootstrapSnapshot(): Promise<string> {
     throw new Error(`bootstrap snapshot not published: ${JSON.stringify(outcome)}`);
   return dir;
 }
+
+describe('shared skills through the spawn pipeline', () => {
+  /** What `~/.claude/skills` holds inside the container: each entry whose `SKILL.md` opens through the spawn's mounts. */
+  function listedInContainer(mounts: Awaited<ReturnType<typeof buildMounts>>): string[] {
+    const hostDir = (target: string) => mounts.filter((m) => m.containerPath === target).at(-1)!.hostPath;
+    const listed = hostDir('/home/node/.claude/skills');
+    return fs
+      .readdirSync(listed)
+      .filter((name) => {
+        const entry = path.join(listed, name);
+        const dir = fs.lstatSync(entry).isSymbolicLink()
+          ? fs.readlinkSync(entry).replace(/^\/app\/skills(?=\/)/, hostDir('/app/skills'))
+          : entry;
+        return fs.existsSync(path.join(dir, 'SKILL.md'));
+      })
+      .sort();
+  }
+
+  it.each(['claude', 'codex', 'opencode', 'opencode2'])(
+    'a %s container holds exactly the skills selected for its group, and cannot write them',
+    async (provider) => {
+      fs.mkdirSync(DATA_DIR, { recursive: true });
+      fs.writeFileSync(
+        path.join(DATA_DIR, 'plugin-scopes.json'),
+        JSON.stringify({ version: 1, plugins: {}, skills: { hex: ['other-wg'], 'agent-logs': ['skills-wg'] } }),
+      );
+      const ag = group(`ag-skills-${provider}`, `skills-${provider}`);
+      await createAgentGroup(ag);
+      assignWorkgroup(ag, 'skills-wg');
+      await ensureContainerConfig(ag.id);
+      const config: ContainerConfig = { ...containerConfig(), skills: 'all' };
+
+      const mounts = await buildMounts(ag, session(`s-skills-${provider}`, ag.id), config, provider, {}, 'skills-wg');
+
+      const listed = listedInContainer(mounts);
+      expect(listed).toEqual(selectedSkillNames(config, { workgroupId: 'skills-wg', excludePlugins: [] }).sort());
+      expect(listed).toEqual(expect.arrayContaining(['agent-logs', 'pr-review-loop']));
+      expect(listed).not.toContain('hex');
+      for (const target of ['/home/node/.claude/skills', '/app/skills'])
+        expect(mounts.filter((m) => m.containerPath === target).map((m) => m.readonly)).toEqual([true]);
+    },
+  );
+});
 
 describe('agy mounts through the spawn pipeline', () => {
   it('keeps ~/.gemini/config writable and every rendered item read-only after the read-only path protection', async () => {

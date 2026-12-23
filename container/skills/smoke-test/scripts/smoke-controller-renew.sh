@@ -202,7 +202,7 @@ heartbeat() { # <status>
 # this series records. Nothing to renew is empty; a tick that could not read
 # its journal or its tools is unreadable; one that was refused its
 # configuration or its renewals is blocked. 30m is six ticks.
-OBS_HELPER="${SMOKE_OBSERVATION_HELPER:-$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd)/task-observation/task_observation.py}"
+OBS_HELPER="${SMOKE_OBSERVATION_HELPER:-$(cd -P -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd)/task-observation/task_observation.py}"
 OBS_BOUND=30m
 final() { # <status> <detail-or-empty>
   local status="$1" detail="${2:-}" data kind
