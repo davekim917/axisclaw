@@ -882,7 +882,11 @@ export async function runPollLoop(config: PollLoopConfig): Promise<void> {
       }
       if (isUploadTraceCommand(msg)) {
         log('Uploading session trace to Hugging Face');
-        await answerCommand(uploadTrace());
+        await answerCommand(
+          uploadTrace(
+            providerContract(config.providerName).claudeTranscript ? getContinuation(config.providerName) : undefined,
+          ),
+        );
         commandIds.push(msg.id);
         continue;
       }

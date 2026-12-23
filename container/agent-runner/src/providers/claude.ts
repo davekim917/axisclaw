@@ -1527,19 +1527,19 @@ function isRecord(value: unknown): value is Record<string, unknown> {
  * Scans project dirs for `<sessionId>.jsonl` rather than reproducing the SDK's mangled-cwd dir naming (session ids
  * are UUIDs, so this is unambiguous).
  */
-function findTranscriptPath(sessionId: string): string | null {
+export function findTranscriptPaths(sessionId: string): string[] {
   const projects = claudeProjectsDir();
   let dirs: string[];
   try {
     dirs = fs.readdirSync(projects);
   } catch {
-    return null;
+    return [];
   }
-  for (const dir of dirs) {
-    const candidate = path.join(projects, dir, `${sessionId}.jsonl`);
-    if (fs.existsSync(candidate)) return candidate;
-  }
-  return null;
+  return dirs.map((dir) => path.join(projects, dir, `${sessionId}.jsonl`)).filter((file) => fs.existsSync(file));
+}
+
+function findTranscriptPath(sessionId: string): string | null {
+  return findTranscriptPaths(sessionId)[0] ?? null;
 }
 
 /**

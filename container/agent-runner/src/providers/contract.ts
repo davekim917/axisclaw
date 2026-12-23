@@ -4,6 +4,8 @@ import { OPENCODE_MODEL_SLUG_RE } from './model-vocabulary.js';
 export interface ProviderRuntimeContract {
   /** Host channel defaults the provider reads as sticky `providerConfig` values at startup, by env var name. */
   channelDefaults: { modelEnv: string; effortEnv: string; effortKey: 'effort' | 'reasoning_effort' } | null;
+  /** Its stored continuation is the id of a Claude transcript on disk, the file `/upload-trace` sends. */
+  claudeTranscript: boolean;
   /** Honours the per-turn `fast` toggle; elsewhere a sticky fast value is preserved but never applied. */
   turnSpeedTier: boolean;
   /** Runs Codex as the primary agent (persistent, session-local `~/.codex`) or as a peer (synthesized home). */
@@ -24,6 +26,7 @@ const PROVIDER_CONTRACTS: ReadonlyMap<string, ProviderRuntimeContract> = new Map
   Object.entries({
     claude: {
       channelDefaults: null,
+      claudeTranscript: true,
       turnSpeedTier: false,
       codexHome: 'peer',
       skills: { runtime: 'claude', nativePluginLoading: false, mirrorIsSoleDelivery: false },
@@ -35,6 +38,7 @@ const PROVIDER_CONTRACTS: ReadonlyMap<string, ProviderRuntimeContract> = new Map
         effortEnv: 'NANOCLAW_CODEX_EFFORT_OVERRIDE',
         effortKey: 'reasoning_effort',
       },
+      claudeTranscript: false,
       turnSpeedTier: true,
       codexHome: 'primary',
       skills: { runtime: 'codex', nativePluginLoading: true, mirrorIsSoleDelivery: false },
@@ -42,6 +46,7 @@ const PROVIDER_CONTRACTS: ReadonlyMap<string, ProviderRuntimeContract> = new Map
     },
     opencode2: {
       channelDefaults: null,
+      claudeTranscript: false,
       turnSpeedTier: false,
       codexHome: 'peer',
       skills: { runtime: 'opencode', nativePluginLoading: false, mirrorIsSoleDelivery: true },
@@ -53,6 +58,7 @@ const PROVIDER_CONTRACTS: ReadonlyMap<string, ProviderRuntimeContract> = new Map
         effortEnv: 'NANOCLAW_AGY_EFFORT_OVERRIDE',
         effortKey: 'effort',
       },
+      claudeTranscript: false,
       turnSpeedTier: false,
       codexHome: 'peer',
       // The host renders agy's skills into ~/.gemini/config/skills; agy loads no plugin skills itself.
@@ -61,6 +67,7 @@ const PROVIDER_CONTRACTS: ReadonlyMap<string, ProviderRuntimeContract> = new Map
     },
     mock: {
       channelDefaults: null,
+      claudeTranscript: false,
       turnSpeedTier: false,
       codexHome: 'peer',
       skills: { runtime: 'claude', nativePluginLoading: false, mirrorIsSoleDelivery: false },
