@@ -15,10 +15,7 @@ export { dispatchEventId, dispatchSeriesId, isDispatchSeries, validateDispatchKe
 
 import { sessionMailboxDir, sessionMailboxPath } from '../../mailbox/sqlite/paths.js';
 import { SqliteAgentMailbox, wrapSqliteInbound, wrapSqliteOutbound } from '../../mailbox/sqlite/index.js';
-import {
-  deleteOrphanProcessingClaims,
-  migrateMessagesInTable as upstreamMigrateMessagesInTable,
-} from '../../mailbox/sqlite/session-db.js';
+import { migrateMessagesInTable as upstreamMigrateMessagesInTable } from '../../mailbox/sqlite/session-db.js';
 import { parseIsoTimestamp } from '../../mailbox/model.js';
 import type {
   ContainerState as UpstreamContainerState,
@@ -177,6 +174,7 @@ import {
 } from './ops/session-state.js';
 import {
   countDueMessages,
+  deleteOrphanProcessingClaims,
   expireClosedSessionPending,
   expireStalePending,
   getContainerState,

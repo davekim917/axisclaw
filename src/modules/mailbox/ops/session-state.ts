@@ -5,6 +5,8 @@
  */
 import type Database from 'better-sqlite3';
 
+import { hasTable } from '../schema.js';
+
 /**
  * Deliberately NOT `readWorkContinuation`: a row that is present but
  * unparseable must not read as cleared.
@@ -16,6 +18,7 @@ export interface ContinuationPresence {
 }
 
 export function readContinuationPresence(outbound: Database.Database): ContinuationPresence | null {
+  if (!hasTable(outbound, 'session_state')) return null;
   const row = outbound
     .prepare("SELECT key, value FROM session_state WHERE key IN ('work_continuation', 'pending_next') LIMIT 1")
     .get() as { key: string; value: string } | undefined;

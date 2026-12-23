@@ -6,6 +6,7 @@
 import type Database from 'better-sqlite3';
 
 import { TASK_ORIGIN_SQL } from '../content-indexes.js';
+import { hasTable } from '../schema.js';
 
 export interface ScheduledTaskRow {
   id: string;
@@ -123,9 +124,7 @@ export interface SessionTurnUsageRow {
 
 /** `[]` when the table is absent (the normal case for a container that never wrote usage). */
 export function listTurnUsageSince(db: Database.Database, afterId: number): SessionTurnUsageRow[] {
-  const present =
-    db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name = 'turn_usage' LIMIT 1").get() !== undefined;
-  if (!present) return [];
+  if (!hasTable(db, 'turn_usage')) return [];
   return db.prepare('SELECT * FROM turn_usage WHERE id > ? ORDER BY id ASC').all(afterId) as SessionTurnUsageRow[];
 }
 

@@ -1,13 +1,23 @@
 import type Database from 'better-sqlite3';
 
-import { getProcessingClaims } from '../../../mailbox/sqlite/session-db.js';
-import { migrateMessagesInTable } from '../schema.js';
-
-export {
-  deleteOrphanProcessingClaims,
-  getProcessingClaims,
+import {
+  deleteOrphanProcessingClaims as deleteOrphanClaimRows,
+  getProcessingClaims as getClaimRows,
   type ProcessingClaim,
 } from '../../../mailbox/sqlite/session-db.js';
+import { hasNoTables, migrateMessagesInTable } from '../schema.js';
+
+export type { ProcessingClaim } from '../../../mailbox/sqlite/session-db.js';
+
+/** Upstream's op, for an outbound.db that may never have got its tables: such a file holds no claims. */
+export function getProcessingClaims(outDb: Database.Database): ProcessingClaim[] {
+  return hasNoTables(outDb) ? [] : getClaimRows(outDb);
+}
+
+/** Upstream's op, under the same rule as `getProcessingClaims`. */
+export function deleteOrphanProcessingClaims(outDb: Database.Database): number {
+  return hasNoTables(outDb) ? 0 : deleteOrphanClaimRows(outDb);
+}
 
 /**
  * Earliest FUTURE process_after among pending rows, or null: a quiet session

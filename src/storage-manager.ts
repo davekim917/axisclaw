@@ -859,6 +859,9 @@ export function sessionHasOpenWork(agentGroupId: string, sessionId: string, sess
   const outboundPath = sessPath
     ? path.join(sessPath, 'outbound.db')
     : sessionMailboxPath({ agentGroupId, sessionId }, 'outbound');
+  // One that never got any table holds no work; one that has some but lacks processing_ack stays "could not tell".
+  const hasTables = dbHasRows(outboundPath, "SELECT 1 AS found FROM sqlite_master WHERE type = 'table' LIMIT 1");
+  if (!hasTables) return hasTables;
   const claimed = dbHasRows(outboundPath, "SELECT 1 AS found FROM processing_ack WHERE status = 'processing' LIMIT 1");
   if (claimed === null || claimed) return claimed;
 

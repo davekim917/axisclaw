@@ -12,12 +12,20 @@ import {
   migrateMessagesInTable as migrateUpstreamMessagesInColumns,
 } from '../../mailbox/sqlite/session-db.js';
 
+export function hasTable(db: Database.Database, name: string): boolean {
+  return db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?").get(name) !== undefined;
+}
+
+/** A file that never got its schema. Any table at all makes a missing one a fault, not an empty database. */
+export function hasNoTables(db: Database.Database): boolean {
+  return db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' LIMIT 1").get() === undefined;
+}
+
 export function ensureSchema(dbPath: string, schema: 'inbound' | 'outbound'): void {
   const db = new Database(dbPath);
   db.pragma('journal_mode = DELETE');
   if (schema === 'inbound') {
-    const existing = db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'messages_in'").get();
-    if (existing) migrateMessagesInTable(db);
+    if (hasTable(db, 'messages_in')) migrateMessagesInTable(db);
     ensureNanoclawInboundSchema(db);
   } else {
     db.exec(OUTBOUND_SCHEMA);

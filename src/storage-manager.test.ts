@@ -600,6 +600,33 @@ describe('storage-manager cache cleanup', () => {
     );
     expect(report.skipped.unreadableSessions).toBe(1);
   });
+
+  it('reads an outbound database with no tables as holding no work, and refuses a half-made or corrupt one', () => {
+    const schemalessDir = makeSession({ id: 'sess-schemaless-outbound' });
+    fs.writeFileSync(path.join(schemalessDir, 'outbound.db'), '');
+    const corruptDir = makeSession({ id: 'sess-corrupt-outbound' });
+    fs.writeFileSync(path.join(corruptDir, 'outbound.db'), 'this is not a sqlite database');
+    const halfMadeDir = makeSession({ id: 'sess-half-made-outbound' });
+    const halfMade = new Database(path.join(halfMadeDir, 'outbound.db'));
+    halfMade.exec('CREATE TABLE messages_out (id TEXT PRIMARY KEY)');
+    halfMade.close();
+    for (const dir of [schemalessDir, corruptDir, halfMadeDir]) markSessionIdle(dir);
+
+    const report = getStorageReport({
+      mode: 'dry-run',
+      now,
+      sessionsRoot: tmpRoot,
+      threadsRoot: path.join(tmpRoot, 'no-threads'),
+      includeDocker: false,
+      policy: { filesystemPath: tmpRoot, idleArtifactMs: 24 * 60 * 60 * 1000 },
+    });
+
+    const plannedPaths = report.actions.map((action) => action.path);
+    expect(plannedPaths).toContain(path.join(schemalessDir, 'worktrees', 'repo', '.turbo'));
+    expect(plannedPaths).not.toContain(path.join(corruptDir, 'worktrees', 'repo', '.turbo'));
+    expect(plannedPaths).not.toContain(path.join(halfMadeDir, 'worktrees', 'repo', '.turbo'));
+    expect(report.skipped.unreadableSessions).toBe(2);
+  });
 });
 
 describe('storage-manager session archive-then-reclaim', () => {

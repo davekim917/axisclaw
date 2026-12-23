@@ -39,14 +39,16 @@ import {
 } from './ops/ingress.js';
 import {
   closeOrphanRecallRows,
+  deleteOrphanProcessingClaims,
   expireClosedSessionPending,
   expireStalePending,
   getDueWakePriority,
+  getProcessingClaims,
   syncProcessingAcks,
 } from './ops/sweep.js';
 import { readTaskListSummary } from './ops/session-state.js';
 import { cancelTask } from '../../mailbox/sqlite/tasks.js';
-import { INBOUND_SCHEMA } from '../../db/schema.js';
+import { INBOUND_SCHEMA, OUTBOUND_SCHEMA } from '../../db/schema.js';
 import { DATA_DIR } from '../../config.js';
 
 const TEST_DIR = uniqueTmpRoot('session-db-test');
@@ -54,6 +56,21 @@ const DB_PATH = path.join(TEST_DIR, 'inbound.db');
 
 afterEach(() => {
   if (fs.existsSync(TEST_DIR)) fs.rmSync(TEST_DIR, { recursive: true });
+});
+
+it('reads an outbound database with no tables as holding no claims, and fails on a half-made one', () => {
+  const db = new Database(':memory:');
+  expect(getProcessingClaims(db)).toEqual([]);
+  db.exec('CREATE TABLE messages_out (id TEXT PRIMARY KEY)');
+  expect(() => getProcessingClaims(db)).toThrow(/no such table: processing_ack/);
+  expect(() => deleteOrphanProcessingClaims(db)).toThrow(/no such table: processing_ack/);
+  db.exec('DROP TABLE messages_out');
+  db.exec(OUTBOUND_SCHEMA);
+  db.prepare("INSERT INTO processing_ack (message_id, status, status_changed) VALUES ('m-1', 'processing', ?)").run(
+    '2026-08-06T00:00:00.000Z',
+  );
+  expect(getProcessingClaims(db)).toEqual([{ message_id: 'm-1', status_changed: '2026-08-06T00:00:00.000Z' }]);
+  db.close();
 });
 
 describe('repository ingress fence statement-time admission', () => {

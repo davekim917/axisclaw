@@ -71,6 +71,7 @@ import path from 'node:path';
 
 import Database from 'better-sqlite3';
 
+import { log } from './log.js';
 import { getAgentMailbox } from './mailbox/index.js';
 import { drainClosedSessionPendingBacklog, expireClosedSessionWork } from './session-close-expiry.js';
 import { withExistingMailboxSession } from './session-manager.js';
@@ -544,6 +545,20 @@ describe('drainClosedSessionPendingBacklog — the window advances', () => {
 
     expect(outboundState('sess-outbound-only').claims).toBe(0);
     expect(pinned('sess-outbound-only')).toBe(false); // and released, after
+  });
+
+  it('a session whose outbound.db never got its tables has nothing to release, and is no failure', async () => {
+    const outPath = path.join(sessionDir('sess-schemaless'), 'outbound.db');
+    fs.mkdirSync(sessionDir('sess-schemaless'), { recursive: true });
+    fs.writeFileSync(outPath, '');
+    sessionRows.value = [{ id: 'sess-schemaless', agent_group_id: AGENT_GROUP_ID }];
+    vi.mocked(log.warn).mockClear();
+
+    const result = await drainClosedSessionPendingBacklog(SESSIONS_ROOT);
+
+    expect(result).toMatchObject({ visited: 1, claimsCleared: 0, continuationsCleared: 0 });
+    expect(vi.mocked(log.warn).mock.calls).toEqual([]);
+    expect(fs.statSync(outPath).size).toBe(0);
   });
 
   it('leaves an outbound-only session alone when a container owns it', async () => {
