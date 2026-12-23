@@ -48,6 +48,9 @@ const BLOCKED_WORDINGS = [
   'Your organization has disabled Claude Code access',
   'Your admin has disabled Claude access for your team',
   'Your team has disabled Claude subscription access',
+  "Claude Code can't use your Claude subscription, usually because your plan has ended or a payment is past due · Pay or renew at https://claude.ai/settings/billing (if you just paid, try again shortly)",
+  "Claude Code can't use your Claude subscription, usually because your organization's payment is past due, its plan has ended, or you don't have a seat that includes Claude Code",
+  "Claude Code isn't included in your plan · Upgrade to Pro to keep going: https://claude.ai/upgrade (if you just paid, try again shortly)",
 ];
 
 /** How a quota message actually reaches us from a subagent: buried mid-string. */
@@ -240,6 +243,15 @@ describe('tier 2: structured termination template', () => {
     expect(SUBSCRIPTION_BLOCKED_EMBEDDED_RE.test(summary)).toBe(false);
     expect(classifySubagentQuotaText(summary)).toBe('subscription_quota_exhausted');
     expect(subagentQuotaFromTaskNotification({ status: 'failed', summary }, 'Agent')).not.toBe(null);
+  });
+
+  it.each([
+    'error type oauth_org_not_allowed, HTTP 403, request id r, model sent to the API: claude-opus-5',
+    'error type billing_error, HTTP 400, request id r, model sent to the API: claude-opus-5',
+  ])('reads a refused account from the fields, whatever the wording: %s', (fields) => {
+    const summary = terminationTemplate('A sentence nobody has seen yet', fields);
+    expect(classifySubagentQuotaText(summary)).toBe('subscription_access_disabled');
+    expect(classifySubagentQuotaText(`The log says (${fields})`)).toBe(null);
   });
 
   it('excludes transient server overload, which carries the same rate_limit/429 fields', () => {

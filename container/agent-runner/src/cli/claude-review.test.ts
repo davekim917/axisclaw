@@ -188,6 +188,24 @@ describe('Claude review credential rotation', () => {
       expect(isPreInferenceCredentialFailure(JSON.stringify(bad))).toBe(false);
     expect(isPreInferenceCredentialFailure('bad json')).toBe(false);
   });
+  it.each([
+    ['the code of an ended plan', { api_error_status: 403, api_error_code: 'oauth_not_allowed_for_organization' }],
+    [
+      'the sentence of an ended plan',
+      { api_error_status: 403, result: "Claude Code can't use your Claude subscription, usually because your plan has ended" },
+    ],
+    ['an empty credit balance', { api_error_status: 400, result: 'Credit balance is too low' }],
+    ['an account with no usage allocation', { api_error: 'usage_limit_reached' }],
+    ['a revoked token the API answers with a 403', { api_error_status: 403, api_error: 'token_revoked' }],
+  ])('moves on from an account refused with %s', (_name, fields) => {
+    const refused = { ...quota, result: 'A sentence nobody has seen yet', ...fields };
+    expect(isPreInferenceCredentialFailure(JSON.stringify(refused))).toBe(true);
+    expect(isPreInferenceCredentialFailure(JSON.stringify({ ...refused, is_error: false }))).toBe(false);
+  });
+  it('does not replay a 403 that may be about the request or the network', () => {
+    const forbidden = { ...quota, api_error_status: 403, api_error: 'request_forbidden', result: 'API Error: 403 No.' };
+    expect(isPreInferenceCredentialFailure(JSON.stringify(forbidden))).toBe(false);
+  });
   it('passes other CLI invocations through', () => {
     const args = reviewCliArgs(request('/tmp'));
     expect(parseClaudeReviewArgs(args)).not.toBeNull();

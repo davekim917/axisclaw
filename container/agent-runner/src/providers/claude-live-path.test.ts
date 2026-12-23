@@ -55,6 +55,7 @@ type MessagesRequest = {
 const turns: MessagesRequest[] = [];
 const REVOKED_TOKEN = 'revoked-live-path-token';
 const LIMITED_TOKEN = 'limited-live-path-token';
+const ENDED_PLAN_TOKEN = 'ended-plan-live-path-token';
 interface Refusal {
   status: number;
   message: string;
@@ -75,8 +76,14 @@ const atLimit = (limit: string): Refusal => ({
   },
 });
 
+/** What the API answers for an account whose plan has ended. */
+const PLAN_ENDED: Refusal = {
+  status: 403,
+  message: 'OAuth authentication is currently not allowed for this organization.',
+};
+
 function refusal({ status, message, headers }: Refusal): Response {
-  const type = status === 429 ? 'rate_limit_error' : 'invalid_request_error';
+  const type = { 403: 'permission_error', 429: 'rate_limit_error' }[status] ?? 'invalid_request_error';
   return Response.json({ type: 'error', error: { type, message } }, { status, headers });
 }
 
@@ -122,6 +129,7 @@ beforeAll(() => {
       const credential = req.headers.get('authorization')?.replace('Bearer ', '') ?? 'none';
       if (askedAs.at(-1) !== credential) askedAs.push(credential);
       if (limitHit && credential === LIMITED_TOKEN) return refusal(atLimit(limitHit));
+      if (credential === ENDED_PLAN_TOKEN) return refusal(PLAN_ENDED);
       const body = (await req.json()) as MessagesRequest;
       const model = body.model ?? 'unknown';
       if (!body.stream) {
@@ -542,6 +550,22 @@ describe.skipIf(sdkMocked)('provider-claude live path', () => {
     ]);
   }, 60_000);
 
+  it('turns the real CLI rendering of an ended plan into a rotation', async () => {
+    script = [{ text: 'served by the next account' }];
+    const provider = liveProvider({
+      CLAUDE_CODE_OAUTH_TOKEN: ENDED_PLAN_TOKEN,
+      CLAUDE_CODE_OAUTH_TOKEN_2: 'healthy-live-path-token',
+    });
+
+    const failure = await runTurn({ prompt: 'ping', model: DEFAULT_SONNET_MODEL }, provider).catch((err) => err);
+    expect(provider.isRetryable(failure)).toBe(true);
+    expect(provider.spentCredential(failure)).toMatchObject({ slot: 'CLAUDE_CODE_OAUTH_TOKEN', resetAt: null });
+
+    provider.rotateApiKey(failure);
+    const result = await runTurn({ prompt: 'ping', model: DEFAULT_SONNET_MODEL }, provider);
+    expect(result.text).toContain('served by the next account');
+  }, 60_000);
+
   it('turns the real CLI rendering of a 529 into a wait-and-retry, not an answer', async () => {
     overloaded = true;
     const provider = liveProvider({ ANTHROPIC_API_KEY: 'sk-ant-live-path-fake', CLAUDE_CODE_MAX_RETRIES: '1' });
@@ -702,6 +726,13 @@ describe.skipIf(sdkMocked)('provider-claude live path', () => {
         (err: Error) => err.message,
       );
       expect(end).toMatch(/^subscription_quota_exhausted: .*hit your 5-hour limit/);
+    }, 90_000);
+
+    it('ends the turn for another account when an ended plan stops it', async () => {
+      script = [delegate, PLAN_ENDED, { text: 'parent went on' }];
+
+      const end = await run().catch((err: unknown) => err);
+      expect(end).toMatchObject({ classification: 'account_refused' });
     }, 90_000);
 
     it('takes a finished report that quotes the limit as a report', async () => {

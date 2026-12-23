@@ -428,6 +428,16 @@ reports it (`claude_account_exhausted`, with the window's `resetAt`), and the
 host tells later containers that forward that token which slots are marked
 (`CLAUDE_SPENT_SLOTS`).
 
+An account the API turns away is skipped the same way: its plan ended or a
+payment is past due, it is on hold or must be verified, its organization is
+disabled, or its credit balance is empty. No reset comes with such a refusal, so
+the mark lasts an hour; containers that start after it try the account again, and
+a refusal renews the mark. A group parked on its fallback comes back only when
+that window ends. The runner reads the refusal from the CLI's structured error
+first and from its wording only where there is nothing else (`isAccountRefusal`,
+`claude-review-classification.ts`). When every account is turned away and no
+fallback is declared, chat gets one sentence saying so.
+
 The session also records, in its own `session_state`, each token it was
 refused on (by the same hash the host's marks use) and when it is usable again:
 the reported reset (capped at a week), or an hour from the refusal when none

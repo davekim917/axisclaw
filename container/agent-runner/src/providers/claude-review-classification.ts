@@ -8,14 +8,43 @@ export const QUOTA_EMBEDDED_RE = new RegExp(QUOTA_PATTERN_BODY, 'i');
 const NAMED_LIMIT_RE = /^\s*You['’]ve (?:hit|reached) your [^.\n·]{1,60}\blimit\b/i;
 
 const SUBSCRIPTION_BLOCKED_PATTERN_BODY =
-  'Your (organization|org|team|admin|account) has disabled Claude( Code)?( subscription)? access\\b';
+  '(Your (organization|org|team|admin|account) has disabled Claude( Code)?( subscription)? access' +
+  "|Claude Code (can['’]t use your Claude subscription|isn['’]t included in your plan))\\b";
 
 export const SUBSCRIPTION_BLOCKED_RE = new RegExp(`^\\s*${SUBSCRIPTION_BLOCKED_PATTERN_BODY}`, 'i');
 export const SUBSCRIPTION_BLOCKED_EMBEDDED_RE = new RegExp(SUBSCRIPTION_BLOCKED_PATTERN_BODY, 'i');
 
 /** The API refused the credential itself. The CLI renders this as a result, so it never arrives as a thrown error. */
-export function isCredentialRejection(record: { is_error?: unknown; api_error_status?: unknown }): boolean {
-  return record.is_error === true && record.api_error_status === 401;
+export function isCredentialRejection(record: {
+  is_error?: unknown;
+  api_error_status?: unknown;
+  api_error?: unknown;
+}): boolean {
+  return record.is_error === true && (record.api_error_status === 401 || record.api_error === 'token_revoked');
+}
+
+/**
+ * Refusals of the account itself, which another account may not hit. The CLI puts its own name for one on the
+ * assistant record and in a subagent's failure; its result record carries only the API's code.
+ */
+export const ACCOUNT_REFUSALS: ReadonlySet<unknown> = new Set([
+  'oauth_org_not_allowed',
+  'oauth_not_allowed_for_organization',
+  'account_on_hold',
+  'verification_required',
+  'billing_error',
+]);
+
+/** Refusals a result can carry as text alone. Only for a failed call: a healthy answer can open with the same words. */
+const ACCOUNT_REFUSED_RE =
+  /^\s*(?:API Error: \d{3} )?(?:Credit balance is too low|Your account is on hold|This organization has been disabled)\b/i;
+
+/** `kind` is the `error` of the assistant record before the result, for callers that see one. */
+export function isAccountRefusal(record: Record<string, unknown>, kind?: string): boolean {
+  if (record.is_error !== true) return false;
+  if (ACCOUNT_REFUSALS.has(kind) || ACCOUNT_REFUSALS.has(record.api_error_code)) return true;
+  const text = record.result;
+  return typeof text === 'string' && (SUBSCRIPTION_BLOCKED_RE.test(text) || ACCOUNT_REFUSED_RE.test(text));
 }
 
 /** Only known account-local failures with no inference are safe to rotate. */
@@ -41,9 +70,10 @@ export function isPreInferenceCredentialResult(record: Record<string, unknown>):
   if (!allNumbersZero(record.modelUsage)) return false;
   return (
     isCredentialRejection(record) ||
+    isAccountRefusal(record) ||
+    record.api_error === 'usage_limit_reached' ||
     QUOTA_RESULT_RE.test(record.result) ||
-    NAMED_LIMIT_RE.test(record.result) ||
-    SUBSCRIPTION_BLOCKED_RE.test(record.result)
+    NAMED_LIMIT_RE.test(record.result)
   );
 }
 

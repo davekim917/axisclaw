@@ -65,11 +65,12 @@ import { registerProvider, registerProviderConfigSchema } from './provider-regis
 import { MCP_HEADER_ONLY_SECRET_VARS } from './secret-env.js';
 import { oauthCredentialRing, type CredentialSlot } from './claude-credential-ring.js';
 import {
+  ACCOUNT_REFUSALS,
+  isAccountRefusal,
   isCredentialRejection,
   QUOTA_EMBEDDED_RE,
   QUOTA_RESULT_RE,
   SUBSCRIPTION_BLOCKED_EMBEDDED_RE,
-  SUBSCRIPTION_BLOCKED_RE,
 } from './claude-review-classification.js';
 export {
   QUOTA_EMBEDDED_RE,
@@ -699,13 +700,28 @@ function usableAgainAt(failure: unknown, nowMs = Date.now()): string {
 
 const OAUTH_FALLBACK_RE = /^CLAUDE_CODE_OAUTH_TOKEN_(\d+)$/;
 
-// `subscription_quota_exhausted` / `subscription_access_disabled` are our own markers: a quota or access failure
-// the SDK returns as result text is re-thrown with them so the rotation+retry path picks it up.
+// `subscription_quota_exhausted` is our own marker: a quota failure the SDK returns as result text is re-thrown with
+// it so the rotation+retry path picks it up.
 const RETRYABLE_ERROR_RE =
-  /429|rate[\s_-]?limit|overloaded|upstream_error|External provider returned|subscription_quota_exhausted|subscription_access_disabled/i;
+  /429|rate[\s_-]?limit|overloaded|upstream_error|External provider returned|subscription_quota_exhausted/i;
 
-/** Thrown unprefixed, unlike the markers above: when the ring cannot recover, this text reaches chat as the error. */
+/** Thrown unprefixed, unlike the marker above: when the ring cannot recover, this text reaches chat as the error. */
 const CREDENTIAL_REJECTED = 'credential_rejected';
+
+const ACCOUNT_REFUSED = 'account_refused';
+/** Reaches chat when every account is refused: the CLI's own text tells the reader to renew a plan that is not theirs. */
+const ACCOUNT_REFUSED_TEXT =
+  "This workgroup's Claude account can't be used right now, usually because its plan has ended or a payment is past " +
+  'due; whoever manages the account needs to fix that before I can answer.';
+
+function accountRefused(cliText: string | null): Error {
+  log(`Account refused: ${cliText ?? '(no text)'}`);
+  return Object.assign(new Error(ACCOUNT_REFUSED_TEXT), { classification: ACCOUNT_REFUSED });
+}
+
+function classificationOf(err: unknown): unknown {
+  return (err as { classification?: unknown } | null | undefined)?.classification;
+}
 
 // The SDK surfaces the thinking-signature 400 as result text, not a thrown error, so isSessionInvalid never fires on
 // its own. Re-thrown with the original text so STALE_SESSION_RE matches and the continuation is cleared.
@@ -741,6 +757,7 @@ export const AGENT_API_ERROR_TERMINATION_RE = /Agent terminated early due to an 
  * Whitespace is flexible because the field list's `join(', ')` spacing is not a contract.
  */
 export const AGENT_API_RATE_LIMIT_SUFFIX_RE = /\(\s*error\s+type\s+rate_limit\s*,\s*HTTP\s+429\b/i;
+const AGENT_API_ERROR_TYPE_RE = /\(\s*error\s+type\s+(\w+)\s*,\s*HTTP\s+\d{3}\b/i;
 
 export type SubagentQuotaMarker = 'subscription_quota_exhausted' | 'subscription_access_disabled';
 
@@ -749,6 +766,9 @@ export function classifySubagentQuotaText(text: string): SubagentQuotaMarker | n
   // Tier 1 first: only it can tell an org access block from quota exhaustion.
   if (QUOTA_EMBEDDED_RE.test(text)) return 'subscription_quota_exhausted';
   if (SUBSCRIPTION_BLOCKED_EMBEDDED_RE.test(text)) return 'subscription_access_disabled';
+  if (AGENT_API_ERROR_TERMINATION_RE.test(text) && ACCOUNT_REFUSALS.has(AGENT_API_ERROR_TYPE_RE.exec(text)?.[1])) {
+    return 'subscription_access_disabled';
+  }
   // Excluding the transient-overload forms keeps tier 2 from rotating away from a merely busy server.
   if (
     AGENT_API_ERROR_TERMINATION_RE.test(text) &&
@@ -1787,11 +1807,13 @@ export class ClaudeProvider implements AgentProvider {
   }
 
   isRetryable(err: unknown): boolean {
-    const classification =
-      typeof err === 'object' && err !== null && 'classification' in err
-        ? (err as { classification?: unknown }).classification
-        : undefined;
-    if (classification === 'quota' || classification === 'rate_limit' || classification === CREDENTIAL_REJECTED) {
+    const classification = classificationOf(err);
+    if (
+      classification === 'quota' ||
+      classification === 'rate_limit' ||
+      classification === CREDENTIAL_REJECTED ||
+      classification === ACCOUNT_REFUSED
+    ) {
       return true;
     }
     const msg = err instanceof Error ? err.message : String(err);
@@ -1856,6 +1878,9 @@ export class ClaudeProvider implements AgentProvider {
   spentCredential(err: unknown): { slot: string; fingerprint: string; resetAt: string | null } | null {
     const active = this.oauthRing[this.oauthRingPos];
     if (!active || !this.usingOauth()) return null;
+    if (classificationOf(err) === ACCOUNT_REFUSED) {
+      return { slot: active.name, fingerprint: tokenFingerprint(active), resetAt: null };
+    }
     const event = (err as { event?: { classification?: unknown; resetAt?: unknown; window?: unknown } } | null)?.event;
     if (event?.classification !== 'rate_limit' && event?.classification !== 'quota') return null;
     // A model-scoped window (a pinned tier spent) leaves the account serving other models.
@@ -2227,6 +2252,7 @@ export class ClaudeProvider implements AgentProvider {
       // Latest `rate_limit_event` since the last result; cleared after each result so a turn with none reports NULL
       // rather than a stale reading.
       let lastRateLimitInfo: SdkRateLimitInfo | undefined;
+      let assistantErrorKind: string | undefined;
 
       // ultracode is a flag SETTING, settable only through the apply_flag_settings control request. Non-fatal: a CLI
       // that doesn't honor it continues at the already-set xhigh effort.
@@ -2277,6 +2303,9 @@ export class ClaudeProvider implements AgentProvider {
               // The SDK's own round-trip count for the turn: the `steps` signal.
               num_turns?: number;
               api_error_status?: number | null;
+              // Sent by the CLI, not declared by the SDK.
+              api_error?: string;
+              api_error_code?: string;
               stop_reason?: string | null;
             };
             const text = m.result ?? (m.errors && m.errors.length > 0 ? m.errors.join('\n') : null);
@@ -2285,10 +2314,8 @@ export class ClaudeProvider implements AgentProvider {
             if (text && QUOTA_RESULT_RE.test(text)) {
               throw new Error(`subscription_quota_exhausted: ${text}`);
             }
-            if (text && SUBSCRIPTION_BLOCKED_RE.test(text)) {
-              // Same rotation path as quota exhaustion; a distinct marker for diagnosability.
-              throw new Error(`subscription_access_disabled: ${text}`);
-            }
+            if (isAccountRefusal({ ...m, result: text }, assistantErrorKind)) throw accountRefused(text);
+            assistantErrorKind = undefined;
             if (text && POISONED_CONTINUATION_RE.test(text)) {
               // The same history would fail every future turn; poll-loop's isSessionInvalid branch clears it.
               throw new Error(text);
@@ -2417,6 +2444,7 @@ export class ClaudeProvider implements AgentProvider {
                 message: formatBlockquoteLabel('↻', "subagent hit the credential slot's limit — rotating and retrying"),
               };
               // Thrown directly: an interrupted stream may never emit another message.
+              if (quotaError.startsWith('subscription_access_disabled')) throw accountRefused(quotaError);
               throw new Error(quotaError);
             }
             if (shouldForwardTaskNotification(toolName)) {
@@ -2482,6 +2510,7 @@ export class ClaudeProvider implements AgentProvider {
             // Top-level only: a subagent's usage measures ITS context window, not ours.
             if (topLevel) {
               turnPrompts.push(...consumedPrompts(message));
+              assistantErrorKind = message.error;
               if (message.message?.model !== '<synthetic>' && !message.error && !message.aborted) {
                 turnAnswered = true;
                 recordIfRead();

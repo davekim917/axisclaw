@@ -14,12 +14,28 @@ import { closeSessionDb, initTestSessionDb } from './modules/mailbox/testing.js'
 import { formatCredentialRetryPrompt, runPollLoop } from './poll-loop.js';
 import { _setSdkQueryForTesting, ClaudeProvider } from './providers/claude.js';
 
-type Outcome = 'weekly' | 'five-hour' | 'model-weekly' | 'acted-then-weekly' | 'ok';
+type Outcome =
+  | 'weekly'
+  | 'five-hour'
+  | 'model-weekly'
+  | 'acted-then-weekly'
+  | 'plan-ended'
+  | 'plan-ended-reworded'
+  | 'org-disabled'
+  | 'quotes-plan-ended'
+  | 'ok';
 
 const RING = { CLAUDE_CODE_OAUTH_TOKEN: 'a', CLAUDE_CODE_OAUTH_TOKEN_2: 'b', CLAUDE_CODE_OAUTH_TOKEN_3: 'c' };
 const RESET_S = Math.floor(Date.parse('2126-01-05T06:00:00Z') / 1000);
 const INSPECT = 'Before repeating side effects, inspect durable effects already produced';
 const FIVE_HOUR_RESET_MS = Date.now() + 2 * 60 * 60_000;
+const PLAN_ENDED_TEXT =
+  "Claude Code can't use your Claude subscription, usually because your plan has ended or a payment is past due · " +
+  'Pay or renew at https://claude.ai/settings/billing (if you just paid, try again shortly)';
+const ACCOUNT_REFUSED_CHAT =
+  "Error: This workgroup's Claude account can't be used right now, usually because its plan has ended or a payment " +
+  'is past due; whoever manages the account needs to fix that before I can answer.';
+const ZERO_USAGE = { input_tokens: 0, output_tokens: 0, cache_creation_input_tokens: 0, cache_read_input_tokens: 0 };
 
 let outcomes: Record<string, Outcome>;
 let asked: string[];
@@ -32,8 +48,39 @@ function rejected(rateLimitType: string, resetsAt = RESET_S): unknown {
   return { type: 'rate_limit_event', rate_limit_info: { status: 'rejected', rateLimitType, resetsAt } };
 }
 
+/** The pair of records CLI 2.1.354 emits when the API refuses the account. */
+function* refusedAccount(status: number, error: string, text: string): Generator<unknown> {
+  yield {
+    type: 'assistant',
+    parent_tool_use_id: null,
+    error,
+    request_id: 'req_011EXAMPLE00000000000003',
+    is_api_error_message: true,
+    api_error_status: status,
+    message: { model: '<synthetic>', role: 'assistant', content: [{ type: 'text', text }], usage: ZERO_USAGE },
+  };
+  yield {
+    type: 'result',
+    subtype: 'success',
+    is_error: true,
+    api_error_status: status,
+    terminal_reason: 'api_error',
+    result: text,
+    usage: ZERO_USAGE,
+  };
+}
+
 function* recordsFor(outcome: Outcome): Generator<unknown> {
   yield { type: 'system', subtype: 'init', session_id: 'session-1' };
+  if (outcome === 'plan-ended') return yield* refusedAccount(403, 'oauth_org_not_allowed', PLAN_ENDED_TEXT);
+  if (outcome === 'plan-ended-reworded') return yield* refusedAccount(403, 'oauth_org_not_allowed', 'New words.');
+  if (outcome === 'org-disabled')
+    return yield* refusedAccount(400, 'unknown', 'API Error: 400 This organization has been disabled.');
+  if (outcome === 'quotes-plan-ended') {
+    const result = `${PLAN_ENDED_TEXT}\n<message to="discord-test">answered</message>`;
+    yield { type: 'result', subtype: 'success', is_error: false, result };
+    return;
+  }
   if (outcome === 'weekly') {
     yield rejected('seven_day');
     return;
@@ -92,8 +139,10 @@ const contents = (kind: string) =>
     .map((m) => m.content);
 const answered = () => contents('chat').some((c) => c.includes('answered'));
 
+const runUntilAnswered = (spawnAt?: number) => runUntil(answered, spawnAt);
+
 /** Each call is a fresh container for the same session; `spawnAt` is the clock its spawn reads. */
-async function runUntilAnswered(spawnAt?: number): Promise<void> {
+async function runUntil(done: () => boolean, spawnAt?: number): Promise<void> {
   const provider = new ClaudeProvider({ env: RING });
   provider.registerMemorySessionHook(MEMORY_SESSION_HOOK);
   if (spawnAt !== undefined) setSystemTime(new Date(spawnAt));
@@ -108,7 +157,7 @@ async function runUntilAnswered(spawnAt?: number): Promise<void> {
     new Promise((resolve) => setTimeout(resolve, 10_000)),
   ]);
   const deadline = Date.now() + 8000;
-  while (!answered()) {
+  while (!done()) {
     if (Date.now() > deadline) throw new Error(`timed out; asked ${asked.join()}`);
     await new Promise((r) => setTimeout(r, 25));
   }
@@ -262,6 +311,77 @@ describe('a slot refused at a model-scoped limit', () => {
     expect(asked[0]).toBe('a');
     expect(asked).toContain('b');
     expect(contents('system').map((c) => JSON.parse(c).action)).not.toContain('claude_account_exhausted');
+  });
+});
+
+describe('an account the API turns away', () => {
+  const systemRows = () => contents('system').map((c) => JSON.parse(c) as Record<string, unknown>);
+
+  it.each<[Outcome]>([['plan-ended'], ['plan-ended-reworded'], ['org-disabled']])(
+    'moves a turn refused as %s to the next account, and the next spawn skips the refused one for an hour',
+    async (outcome) => {
+      outcomes.a = outcome;
+      inbound('m1');
+      const refusedAt = Date.now();
+      await runUntilAnswered();
+
+      expect(asked).toEqual(['a', 'b']);
+      expect(contents('chat')).toHaveLength(1);
+      expect(systemRows()).toContainEqual({
+        action: 'claude_account_exhausted',
+        slot: 'CLAUDE_CODE_OAUTH_TOKEN',
+        fingerprint: createHash('sha256').update('a').digest('hex'),
+        resetAt: null,
+      });
+
+      outcomes.a = 'ok';
+      asked = [];
+      inbound('m2');
+      await runUntilAnswered(refusedAt + 30 * 60_000);
+      expect(asked).toEqual(['b']);
+
+      asked = [];
+      inbound('m3');
+      await runUntilAnswered(refusedAt + 62 * 60_000);
+      expect(asked).toEqual(['a']);
+    },
+  );
+
+  it("says once, in plain words, that the workgroup's account is the problem when every one is refused", async () => {
+    outcomes = { a: 'plan-ended', b: 'plan-ended', c: 'plan-ended' };
+    inbound('m1');
+    await runUntil(() => contents('chat').length > 0);
+
+    expect(asked).toEqual(['a', 'b', 'c']);
+    expect(contents('chat').map((c) => JSON.parse(c).text)).toEqual([ACCOUNT_REFUSED_CHAT]);
+  });
+
+  it('hands the turn to the fallback provider when every one is refused, and keeps chat quiet', async () => {
+    _setConfigForTest({ provider: 'claude', providerFallback: { provider: 'codex' } });
+    outcomes = { a: 'plan-ended', b: 'plan-ended', c: 'plan-ended' };
+    inbound('m1');
+    await runUntil(() => systemRows().some((row) => row.action === 'provider_unavailable'));
+
+    expect(asked).toEqual(['a', 'b', 'c']);
+    expect(contents('chat')).toEqual([]);
+  });
+
+  it('blames the limit, not the plan, when the other accounts are only spent', async () => {
+    outcomes = { a: 'plan-ended', b: 'weekly', c: 'weekly' };
+    inbound('m1');
+    await runUntil(() => contents('chat').length > 0);
+
+    expect(asked).toEqual(['a', 'b', 'c']);
+    expect(contents('chat')).toHaveLength(1);
+    expect(contents('chat')[0]).toContain('Rate limit [seven_day]');
+  });
+
+  it('delivers a healthy answer that opens with the same sentence', async () => {
+    outcomes.a = 'quotes-plan-ended';
+    inbound('m1');
+    await runUntilAnswered();
+
+    expect(asked).toEqual(['a']);
   });
 });
 

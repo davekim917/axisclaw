@@ -83,7 +83,7 @@ export interface AgentProvider {
   rotateApiKey?(failure?: unknown): { rotated: boolean; slot?: string; position?: number; ringSize?: number };
 
   /**
-   * The active credential slot, when `err` says its whole account is spent until a window resets (not a
+   * The active credential slot, when `err` says its whole account is spent until a window resets, or refused (not a
    * model-scoped limit, not a transient error). Called before `rotateApiKey` moves off it.
    */
   spentCredential?(err: unknown): { slot: string; fingerprint: string; resetAt: string | null } | null;

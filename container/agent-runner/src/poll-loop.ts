@@ -329,6 +329,11 @@ function isProviderQuotaExhausted(err: unknown): boolean {
   return err instanceof ProviderEventError && err.classification === 'quota';
 }
 
+/** The account itself was turned away: its plan ended, say. */
+function isAccountRefused(err: unknown): boolean {
+  return (err as { classification?: unknown } | null | undefined)?.classification === 'account_refused';
+}
+
 /**
  * Every credential in the ring rejected on a rate-limit window: the account's quota wall, not an outage. The reset is
  * the earliest slot's, when one can serve again.
@@ -1386,6 +1391,8 @@ export async function runPollLoop(config: PollLoopConfig): Promise<void> {
         }
       }
       const ringQuota = ringRateLimitQuota(ringFailures, !recovered && rotation?.rotated === false);
+      // An account refusal explains the failed turn only when every slot met one.
+      const ringFailure = ringFailures.find((f) => !isAccountRefused(f)) ?? err;
 
       // Context-too-long: clear the continuation and retry once with a recap.
       // Gated on `continuation`: a first message already over the limit falls
@@ -1474,9 +1481,9 @@ export async function runPollLoop(config: PollLoopConfig): Promise<void> {
       const eventResetAt = (e: unknown): string | null =>
         e instanceof ProviderEventError ? (e.event.resetAt ?? null) : null;
       const quotaExhausted = ringQuota.exhausted || providerQuota(err);
-      let reportErr = err;
+      let reportErr = ringFailure;
       let reportQuota = quotaExhausted;
-      let reportResetAt = ringQuota.exhausted ? ringQuota.resetAt : eventResetAt(err);
+      let reportResetAt = ringQuota.exhausted ? ringQuota.resetAt : eventResetAt(ringFailure);
       if (!recovered && canRecoverInTurn() && quotaExhausted && effectiveModel !== undefined) {
         log(`Quota rejection while pinned to ${effectiveModel} — retrying once on the group's default model`);
         try {
@@ -1504,7 +1511,7 @@ export async function runPollLoop(config: PollLoopConfig): Promise<void> {
       // routes to the fallback; only a recognized quota also silences the chat
       // error. The fire's failure is only recorded here: the `finally` decides
       // whether to write it, since `deferredToFallback` is set below.
-      if (fireOutcomes.size === 0) fireErrorMessage = requestRejection?.message ?? errMsg;
+      if (fireOutcomes.size === 0) fireErrorMessage = requestRejection?.message ?? errorText(ringFailure);
       deferredAdmission = !recovered && requestRejection instanceof ProviderAdmissionDeferredError;
       if (deferredAdmission) {
         await retryDeferredCleanup(() => releaseProcessingClaims(processingIds));
@@ -1530,7 +1537,7 @@ export async function runPollLoop(config: PollLoopConfig): Promise<void> {
 
       if (!recovered && !quotaHandled && !deferredForRepositoryBarrier && !deferredAdmission) {
         // Deliberately un-deduped: an unclassified error can be a real bug.
-        const providerEventErr = err instanceof ProviderEventError && err.retryable === false;
+        const providerEventErr = ringFailure instanceof ProviderEventError && ringFailure.retryable === false;
         const isInfraWarning = !requestRejection && (transient || codexIdle || providerEventErr);
         const chatText = requestRejection
           ? `Error: ${requestRejection.message}`
@@ -1539,8 +1546,8 @@ export async function runPollLoop(config: PollLoopConfig): Promise<void> {
             : codexIdle
               ? `⚠️ The Codex app-server stalled across ${CODEX_IDLE_RETRY_MAX} retries — I couldn't finish this turn. I'll pick up from your next message.`
               : providerEventErr
-                ? `⚠️ Turn ended with an error: ${err.message}. I'll pick up from your next message.`
-                : `Error: ${errMsg}`;
+                ? `⚠️ Turn ended with an error: ${errorText(ringFailure)}. I'll pick up from your next message.`
+                : `Error: ${errorText(ringFailure)}`;
         if (!isInfraWarning || shouldPostInfraWarning(chatText)) {
           await postNotice(routing, chatText);
         }

@@ -13,7 +13,7 @@ import { closeSessionDb, initTestSessionDb } from './modules/mailbox/testing.js'
 import { runPollLoop } from './poll-loop.js';
 import { _setSdkQueryForTesting, ClaudeProvider } from './providers/claude.js';
 
-type Outcome = 'revoked' | 'limited' | 'overloaded' | 'ok';
+type Outcome = 'revoked' | 'revoked-403' | 'limited' | 'overloaded' | 'ok';
 
 const REVOKED_TEXT = 'Failed to authenticate: OAuth token revoked. Please log in again or contact your administrator.';
 const LIMITED_TEXT = "You've hit your session limit · resets 2:40pm (America/New_York)";
@@ -48,6 +48,18 @@ function* recordsFor(outcome: Outcome): Generator<unknown> {
       subtype: 'success',
       is_error: true,
       api_error_status: 401,
+      result: REVOKED_TEXT,
+      usage: ZERO_USAGE,
+    };
+    return;
+  }
+  if (outcome === 'revoked-403') {
+    yield {
+      type: 'result',
+      subtype: 'success',
+      is_error: true,
+      api_error_status: 403,
+      api_error: 'token_revoked',
       result: REVOKED_TEXT,
       usage: ZERO_USAGE,
     };
@@ -160,8 +172,11 @@ const refused = () => {
 };
 
 describe('a slot the API refuses', () => {
-  it('moves the turn to the next slot, records the refusal, and the next spawn skips the refused slot', async () => {
-    outcomes.a = 'revoked';
+  it.each([
+    ['401', 'revoked'],
+    ['403', 'revoked-403'],
+  ] as const)('moves the turn to the next slot on a %s, and the next spawn skips the refused slot', async (_status, outcome) => {
+    outcomes.a = outcome;
     inbound('m1');
 
     await runUntil(spawnProvider(), answered);
