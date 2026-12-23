@@ -16,6 +16,7 @@ import { SessionWriteRefusedError, writeSessionMessage } from '../../../session-
 import { formatLocalTime } from '../../../timezone.js';
 import type { MessagingGroup, Session } from '../../../types.js';
 import { getUser } from '../../permissions/db/users.js';
+import { ownerOnlyAdmission } from '../../permissions/owner-only.js';
 import { ensureUserDm } from '../../permissions/user-dm.js';
 import type { ReplyFile } from '../../mobile/uploads.js';
 import { VoiceCallBridge, type AdmittedRequest, type CallPorts } from '../call.js';
@@ -238,9 +239,15 @@ async function viewers(call: Pick<GroupCall, 'route' | 'place'>, userIds: string
   return whoCanSee(place, call.route.channelType, userIds);
 }
 
+/** The half of the check the host answers itself: an owner-only agent in Slack takes calls from its owner alone. */
+async function mayUseAgent({ agentGroupId, route }: Pick<GroupCall, 'route' | 'agentGroupId'>, userId: string) {
+  if (!(await withCentralSync(() => mayCall(userId, agentGroupId), 'group-call caller check'))) return false;
+  return (await ownerOnlyAdmission(userId, agentGroupId, route.channelType)) !== 'refuse';
+}
+
 /** The call hears its thread, so only people who can see that conversation may join it. */
 async function mayJoin(call: Pick<GroupCall, 'route' | 'place' | 'agentGroupId'>, userId: string) {
-  if (!(await withCentralSync(() => mayCall(userId, call.agentGroupId), 'group-call caller check'))) return false;
+  if (!(await mayUseAgent(call, userId))) return false;
   return (await viewers(call, [userId])).has(rawUserId(userId));
 }
 
@@ -742,11 +749,7 @@ async function recheck(call: GroupCall): Promise<void> {
     if (!checked.has(person.userId)) continue;
     // A rate limit says nothing about who can see the channel, so that half waits a round; this DB half does not.
     const allowed =
-      (!members || members.has(rawUserId(person.userId))) &&
-      (await stillOn(
-        call,
-        withCentralSync(() => mayCall(person.userId, call.agentGroupId), 'group-call caller check'),
-      ));
+      (!members || members.has(rawUserId(person.userId))) && (await stillOn(call, mayUseAgent(call, person.userId)));
     if (!allowed) await removePerson(call, person, 'lost access');
   }
 }

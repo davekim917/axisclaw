@@ -143,7 +143,9 @@ Other platforms, the native CLI channels included, are not affected.
   within one workspace. That verdict replaces the access and sender-scope gates,
   so `sender_scope` and `unknown_sender_policy` neither widen nor narrow it.
   Members and admins do not count. A refused message is neither answered,
-  carded, declined nor kept as context.
+  carded, declined nor kept as context. The phone app asks the same for what it
+  lists and before a read, a reply or a call, and a group call asks it of
+  everyone who joins, again every minute.
 - **Wiring:** in Slack the group may be wired, and may hold a channel destination,
   only to the owner's DM or to a room listed in `"owner_only_rooms"` (messaging
   group ids). Every write of a wiring or destination refuses anything else inside

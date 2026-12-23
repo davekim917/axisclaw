@@ -161,7 +161,8 @@ read both use. It reads `user_dms`, which holds the platform's own answer: the c
 or the one the platform marked as a DM when they posted in it. The row must name one of the person's ids, as
 `identitiesOf` holds them, and point at a one-to-one DM (a Slack `D` channel or a Discord `@me` one). Nothing else
 counts: not a workgroup, a role or access to the agent, so an owner never sees someone else's DM, and a person who has
-lost access to the agent still sees their own. Who is in a one-to-one DM never changes, so a DM takes no platform check
+lost access to the agent still sees their own. The one exception is an agent that takes only its owner in Slack
+([isolation-model.md](isolation-model.md)): its DMs show to the owner alone. Who is in a one-to-one DM never changes, so a DM takes no platform check
 and no visibility cache, and calls need not be configured on the host. Its session must be active, not archived and not
 a system or task thread, as in a channel.
 
@@ -623,7 +624,7 @@ ignores `dmCalls`, so it shows no Call button in a DM.
 `{ url, agentName, joined, expiresAt }` as `POST /v1/threads/:sessionId/call`, and the app joins through the same path.
 
 Access is the rule above, with no session yet: the agent is wired to the channel, the channel is on the person's own
-platform and workspace and is not a DM, they pass `mayCall`, and the platform says they can see the channel, asked live
+platform and workspace and is not a DM, they pass `mayCall` and `ownerOnlyAdmission`, and the platform says they can see the channel, asked live
 and never of the list's cache. Everything refused for those reasons answers the same 404. Voice off for the agent, or a
 host at its call limit, answers 409 before anything is posted.
 

@@ -44,6 +44,7 @@ const H = vi.hoisted(() => {
     written: [] as Array<{ content: string }>,
     discordBusy: false,
     denied: new Set<string>(),
+    notOwner: new Set<string>(),
   };
 });
 
@@ -92,6 +93,10 @@ vi.mock('../../../env.js', async (orig) => ({
 }));
 vi.mock('../../permissions/user-dm.js', () => ({
   ensureUserDm: async (userId: string) => (H.noDm ? null : { channel_type: 'slack-test', platform_id: `dm:${userId}` }),
+}));
+vi.mock('../../permissions/owner-only.js', () => ({
+  ownerOnlyAdmission: async (userId: string, _group: string, channelType: string) =>
+    channelType === 'slack-test' && H.notOwner.has(userId) ? 'refuse' : null,
 }));
 vi.mock('../../permissions/db/users.js', () => ({ getUser: async () => ({ display_name: 'Someone' }) }));
 vi.mock('../../../session-manager.js', () => ({
@@ -274,6 +279,7 @@ afterEach(async () => {
   vi.useRealTimers();
   H.discordBusy = false;
   H.denied.clear();
+  H.notOwner.clear();
   for (const shutdown of getHostShutdownCallbacks()) await shutdown();
   H.dms.clear();
   H.removed.length = 0;
@@ -646,6 +652,29 @@ describe('group calls', () => {
     H.members = new Set(['U2']);
     await vi.advanceTimersByTimeAsync(60_000);
     expect(H.removed).toHaveLength(1);
+  });
+
+  it('opens no call for someone the agent does not take because it takes only its owner', async () => {
+    H.notOwner.add('slack-test:U1');
+
+    await expect(callWith('U1')).rejects.toThrow(/Only people in this channel who can talk to this agent/);
+    expect(groupCallLive('sess-test')).toBe(false);
+  });
+
+  it('removes someone who is not the owner once the agent takes only its owner', async () => {
+    vi.useFakeTimers({
+      toFake: ['setInterval', 'clearInterval', 'setTimeout', 'clearTimeout'],
+      shouldAdvanceTime: true,
+    });
+    const links = await callWith('U1', 'U2');
+    await until(() => claimLink(links.U1));
+    await until(() => claimLink(links.U2));
+
+    H.notOwner.add('slack-test:U2');
+    await vi.advanceTimersByTimeAsync(65_000);
+
+    expect(H.removed).toHaveLength(1);
+    expect([linkFor(links.U1), linkFor(links.U2)]).toEqual([expect.anything(), null]);
   });
 
   it('still removes someone who lost access in the central DB while Discord is rate limiting', async () => {

@@ -31,6 +31,7 @@ import { isHumanChatSdkContent } from '../../task-list-host.js';
 import { parseUtcTimestampMs } from '../../thread-context.js';
 import type { MessagingGroup, Session } from '../../types.js';
 import { getUser } from '../permissions/db/users.js';
+import { ownerOnlyAdmission } from '../permissions/owner-only.js';
 import {
   type CallPlace,
   discordThreadKind,
@@ -282,13 +283,22 @@ async function ownDms(pairedId: string): Promise<OwnDms> {
   return dms;
 }
 
-async function dmWirings(dms: OwnDms): Promise<Wiring[]> {
+async function dmWirings(dms: OwnDms, userId: string): Promise<Wiring[]> {
   const ids = [...dms.keys()];
   if (ids.length === 0) return [];
-  return getDb().all<Wiring>(
+  const wirings = await getDb().all<Wiring>(
     `${WIRINGS_SQL} WHERE mga.messaging_group_id IN (${ids.map(() => '?').join(', ')})`,
     ...ids,
   );
+  return withoutOwnerOnly(wirings, userId);
+}
+
+/** Drops each agent the router would refuse this person as one that takes only its owner. */
+async function withoutOwnerOnly(wirings: Wiring[], userId: string): Promise<Wiring[]> {
+  const refused = new Set<string>();
+  for (const [group, channelType] of new Map(wirings.map((wiring) => [wiring.agent_group_id, wiring.channel_type])))
+    if ((await ownerOnlyAdmission(userId, group, channelType)) === 'refuse') refused.add(group);
+  return wirings.filter((wiring) => !refused.has(wiring.agent_group_id));
 }
 
 function listedPlace(
@@ -897,7 +907,10 @@ async function callableWirings(userId: string): Promise<Wiring[]> {
     () => new Set(groups.filter((group) => identities.some((id) => mayCall(id, group)))),
     'mobile thread list access',
   );
-  return wirings.filter((wiring) => allowed.has(wiring.agent_group_id));
+  return withoutOwnerOnly(
+    wirings.filter((wiring) => allowed.has(wiring.agent_group_id)),
+    userId,
+  );
 }
 
 function workgroupsOf(wirings: Wiring[]): ThreadList['workgroups'] {
@@ -1174,7 +1187,7 @@ async function buildList(
 ): Promise<ThreadList> {
   const callable = await callableWirings(userId);
   const dms = await ownDms(userId);
-  const ownDmWirings = await dmWirings(dms);
+  const ownDmWirings = await dmWirings(dms, userId);
   const allWirings = [...callable, ...ownDmWirings];
   const nameOf = agentNames();
   const channels = () => channelsOf(callable, ownDmWirings, userId, nameOf);
@@ -1274,7 +1287,7 @@ async function callerIn(
     () => [...here, ...identities].find((id) => mayCall(id, agentGroupId)),
     'mobile thread access',
   );
-  if (!userId) return null;
+  if (!userId || (await ownerOnlyAdmission(userId, agentGroupId, mg.channel_type)) === 'refuse') return null;
   return (await seen(place, mg.channel_type, userId)) ? userId : null;
 }
 
@@ -1408,7 +1421,7 @@ export async function threadToRead(
   reads: DiscordReads = new Map(),
 ): Promise<ThreadToRead | null> {
   const dms = await ownDms(pairedId);
-  const wirings = [...(await callableWirings(pairedId)), ...(await dmWirings(dms))];
+  const wirings = [...(await callableWirings(pairedId)), ...(await dmWirings(dms, pairedId))];
   if (wirings.length === 0) return null;
   const wired = new Set(wirings.map(agentKey));
   const channels = [...new Set(wirings.map((wiring) => wiring.messaging_group_id))];

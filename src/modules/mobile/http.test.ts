@@ -337,7 +337,7 @@ const { initSessionFolder } = await import('../../session-manager.js');
 const { setTaskThreadAnchor } = await import('../../db/task-thread-anchors.js');
 const { findSessionForAgent } = await import('../../db/sessions.js');
 const { resolveInboundDbPath } = await import('../mailbox/host-inbound.js');
-const { grantRole } = await import('../permissions/db/user-roles.js');
+const { grantRole, revokeRole } = await import('../permissions/db/user-roles.js');
 const { createUser } = await import('../permissions/db/users.js');
 const { getHostShutdownCallbacks } = await import('../../host-lifecycle.js');
 const { log } = await import('../../log.js');
@@ -1886,6 +1886,86 @@ describe('GET /v1/threads', () => {
 
     await vi.waitFor(async () => expect(sessionIds(await listThreads(key))).toEqual([older, newer]), {
       timeout: 5000,
+    });
+  });
+
+  describe('an agent that takes only its owner in Slack', () => {
+    beforeEach(() => {
+      fs.mkdirSync(path.join(H.groupsDir, 'juniper'), { recursive: true });
+      fs.writeFileSync(path.join(H.groupsDir, 'juniper', 'container.json'), JSON.stringify({ owner_only: true }));
+    });
+
+    afterEach(() => fs.rmSync(path.join(H.groupsDir, 'juniper'), { recursive: true, force: true }));
+
+    /** Everything the app can ask about one thread: how many rows each list has, and what each request answers. */
+    async function reach(key: string, sessionId: string, threadKey: string, call: 'call' | 'dm-call') {
+      const { threads, workgroups, channels } = await listing(key);
+      const { places } = parsed<{ places: unknown[] }>(await listPlacesFor(key));
+      const found = await listThreads(key, { q: 'zeppelin' });
+      const statusOf = async (method: string, route: string) =>
+        (await send(method, `/v1/threads/${route}`, { key })).status;
+      return {
+        rows: [threads, found, workgroups, channels, places].map((list) => list.length),
+        read: await statusOf('GET', `${threadKey}/messages`),
+        call: await statusOf('POST', `${sessionId}/${call}`),
+      };
+    }
+
+    it('shows its channel thread to the owner, and to a member nowhere', async () => {
+      const sessionId = await newSession({ thread_id: 'slack:C0TEST:7.0' });
+      await said('the zeppelin landed');
+      const key = await pairedKey(person);
+      await makeOwner();
+      await searchable();
+      const [{ threadKey }] = await listThreads(key);
+      expect(await reach(key, sessionId, threadKey, 'call')).toEqual({ rows: [1, 1, 1, 1, 1], read: 200, call: 200 });
+
+      await revokeRole(person, 'owner', null);
+      expect(await reach(key, sessionId, threadKey, 'call')).toEqual({ rows: [0, 0, 0, 0, 0], read: 404, call: 404 });
+    });
+
+    it('shows its DM to the owner, and to a member not even their own', async () => {
+      await channel('mg-dm', 'slack:D0DM');
+      await getDb().run('UPDATE messaging_groups SET is_group = 0 WHERE id = ?', 'mg-dm');
+      await getDb().run(
+        `INSERT INTO user_dms (user_id, channel_type, messaging_group_id, resolved_at) VALUES (?, 'slack', 'mg-dm', ?)`,
+        person,
+        NOW,
+      );
+      const sessionId = await newSession({ messaging_group_id: 'mg-dm', thread_id: null });
+      await said('the zeppelin landed', { platformId: 'slack:D0DM', threadId: null });
+      const key = await pairedKey(person);
+      await makeOwner();
+      const [{ threadKey }] = await listThreads(key);
+      expect(await reach(key, sessionId, threadKey, 'dm-call')).toEqual({
+        rows: [1, 1, 1, 1, 0],
+        read: 200,
+        call: 200,
+      });
+
+      await revokeRole(person, 'owner', null);
+      expect(await reach(key, sessionId, threadKey, 'dm-call')).toEqual({
+        rows: [0, 0, 0, 0, 0],
+        read: 404,
+        call: 409,
+      });
+    });
+
+    it('shows its Discord thread to a member as before', async () => {
+      const member = 'discord:1234567890';
+      await createUser({ id: member, kind: 'discord', display_name: 'A Member', created_at: NOW });
+      await memberOf('ag-voice', member);
+      H.visible.add(member);
+      await channel('mg-discord', 'discord:111:222', 'discord', 'general');
+      const threadId = 'discord:111:222:7';
+      const sessionId = await newSession({ messaging_group_id: 'mg-discord', thread_id: threadId });
+      await said('the zeppelin landed', { channelType: 'discord', platformId: 'discord:111:222', threadId });
+      await searchable();
+      const key = await pairedKey(member);
+      await searchable();
+      const [{ threadKey }] = await listThreads(key);
+
+      expect(await reach(key, sessionId, threadKey, 'call')).toEqual({ rows: [1, 1, 1, 1, 1], read: 200, call: 200 });
     });
   });
 
@@ -5520,20 +5600,39 @@ describe('replying in Slack as the person', () => {
     expect(loggedText()).not.toContain('xoxp-');
   });
 
-  it('posts nothing for a person who loses the agent while Slack is asked whether they can see the thread', async () => {
-    await newSession({ thread_id: THREAD });
-    const { key, sendKey } = await connected(person);
-    const threadKey = await threadKeyFor(key);
-    vi.useFakeTimers({ toFake: ['Date'] });
-    vi.setSystemTime(Date.now() + 11 * 60_000);
-    H.seeGate = async () => {
-      await getDb().run('DELETE FROM agent_group_members WHERE user_id = ?', person);
-    };
+  it.each<[string, () => Promise<unknown>, () => Promise<unknown>]>([
+    [
+      'loses the agent',
+      async () => undefined,
+      () => getDb().run('DELETE FROM agent_group_members WHERE user_id = ?', person),
+    ],
+    [
+      'stops being the owner of an agent that takes only its owner',
+      async () => {
+        fs.mkdirSync(path.join(H.groupsDir, 'juniper'), { recursive: true });
+        fs.writeFileSync(path.join(H.groupsDir, 'juniper', 'container.json'), JSON.stringify({ owner_only: true }));
+        await makeOwner();
+      },
+      () => revokeRole(person, 'owner', null),
+    ],
+  ])(
+    'posts nothing for a person who %s while Slack is asked whether they can see the thread',
+    async (_name, arrange, lose) => {
+      await arrange();
+      await newSession({ thread_id: THREAD });
+      const { key, sendKey } = await connected(person);
+      const threadKey = await threadKeyFor(key);
+      vi.useFakeTimers({ toFake: ['Date'] });
+      vi.setSystemTime(Date.now() + 11 * 60_000);
+      H.seeGate = async () => {
+        await lose();
+      };
 
-    const res = await reply(sendKey, threadKey, 'Ship it');
+      const res = await reply(sendKey, threadKey, 'Ship it');
 
-    expect([res.status, posts]).toEqual([409, []]);
-  });
+      expect([res.status, posts]).toEqual([409, []]);
+    },
+  );
 
   it('replies in the person’s own Slack DM thread, into that DM, and in no one else’s', async () => {
     await createMessagingGroup({

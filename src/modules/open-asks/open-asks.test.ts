@@ -448,6 +448,46 @@ describe('listAsks', () => {
     expect((await getMarks([second.id])).size).toBe(0);
   });
 
+  it('lists a task ask in the thread of the session that asks, not its parent’s, and no ask says how it was routed', async () => {
+    await session('sess-parent', 'ag-alpha', 'mg-1', `${ROOM}:thread-2`);
+    await session('sess-child', 'ag-beta', 'mg-2', `${ROOM}:thread-3`);
+    await receipt('msg-9', 'Say merge', NOW - 4 * HOUR);
+    await getDb().run(
+      `INSERT INTO tasks (task_id, idempotency_key, parent_session_id, parent_agent_group_id, child_session_id, status,
+         task_content, request_hash, needs_input, steer_question, needs_input_at, admitted_at, created_at)
+       VALUES ('task-2', 'k2', 'sess-parent', 'ag-alpha', 'sess-child', 'running', 'content', 'hash2', 1, 'Which region?',
+         ?, ?, ?)`,
+      iso(-HOUR),
+      iso(-2 * HOUR),
+      iso(-2 * HOUR),
+    );
+
+    expect(await listAsks({ nowMs: NOW })).toStrictEqual([
+      {
+        id: 'outcome:msg-9',
+        cause: 'outcome',
+        workgroupId: 'wg-alpha',
+        agentGroupId: 'ag-alpha',
+        sessionId: 'sess-1',
+        threadId: THREAD,
+        askedAt: iso(-4 * HOUR),
+        text: 'Say merge',
+        forOperator: false,
+      },
+      {
+        id: `task:task-2:${NOW - HOUR}`,
+        cause: 'task_needs_input',
+        workgroupId: 'wg-alpha',
+        agentGroupId: 'ag-beta',
+        sessionId: 'sess-child',
+        threadId: `${ROOM}:thread-3`,
+        askedAt: iso(-HOUR),
+        text: 'Which region?',
+        forOperator: false,
+      },
+    ]);
+  });
+
   it('marks an ask answering someone else as not for the operator', async () => {
     said('user-owner', NOW - 9 * HOUR);
     said('user-colleague', NOW - 5 * HOUR);

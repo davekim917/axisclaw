@@ -23,6 +23,7 @@ import {
   type SlackResult,
 } from '../../slack-user-api.js';
 import { getWorkgroupAccessForGroup } from '../../workgroup-access.js';
+import { ownerOnlyAdmission } from '../permissions/owner-only.js';
 import { ensureUserDm } from '../permissions/user-dm.js';
 import { rawUserId } from '../voice-call/group/place.js';
 import { deliverText, dmRoute, mayCall } from '../voice-call/service.js';
@@ -321,13 +322,14 @@ async function slackThread(thread: ThreadToRead, pairedId: string): Promise<Slac
   const sender = await senderOf(pairedId);
   if (!sender || !thread.threadId || !thread.platformId.startsWith('slack:')) return null;
   const bots = getKnownSlackBots();
-  const inWorkspace = [
-    ...new Set(
-      thread.agents
-        .filter(({ channelType }) => bots.get(channelType)?.teamId === sender.teamId)
-        .map(({ agentGroupId }) => agentGroupId),
-    ),
-  ];
+  const inWorkspace: string[] = [];
+  for (const { agentGroupId, channelType } of thread.agents)
+    if (
+      bots.get(channelType)?.teamId === sender.teamId &&
+      !inWorkspace.includes(agentGroupId) &&
+      (await ownerOnlyAdmission(pairedId, agentGroupId, channelType)) !== 'refuse'
+    )
+      inWorkspace.push(agentGroupId);
   const identities = await identitiesOf(pairedId);
   const groups = thread.dm
     ? inWorkspace
