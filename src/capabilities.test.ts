@@ -701,6 +701,20 @@ describe('buildSessionServicesSnapshot', () => {
     expect(names).toContain('Exa');
   });
 
+  it('lists a server only a plugin declares, retained under budget like a fleet entry', async () => {
+    const home = `${dirs.TEST_ROOT}/plugin-home`;
+    fs.mkdirSync(`${home}/plugins/word-tools`, { recursive: true });
+    const glossary = { type: 'http', url: 'https://glossary.example.com/mcp' };
+    fs.writeFileSync(`${home}/plugins/word-tools/.mcp.json`, JSON.stringify({ mcpServers: { glossary } }));
+    vi.stubEnv('HOME', home);
+    insertWorkgroup('ws-plugin', []);
+    const ag = group('ag-plugin', 'ws-plugin');
+    await createGroupInWorkgroup(ag, 'ws-plugin');
+
+    const { services } = await buildSessionServicesSnapshot(ag.id);
+    expect(services.find((service) => service.mcpNamespace === 'mcp__glossary__*')?.retainUnderBudget).toBe(true);
+  });
+
   itSeeded('survives the capability budget on a widest-wired group, universals intact', async () => {
     // The regression this pins: the derived MCP entries are appended to the
     // services array, and BOTH capability budgets evict from the END

@@ -1,4 +1,5 @@
 import fs from 'fs';
+import path from 'path';
 
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
@@ -20,6 +21,7 @@ import {
   readFleetMcpServers,
   updateFleetMcpServers,
 } from './fleet-mcp-servers.js';
+import { PLUGIN_SCOPES_POLICY_PATH } from './plugin-scopes.js';
 
 // The public export seeds no fleet MCP servers; src/fleet-mcp-default-servers.test.ts keeps the seed non-empty here.
 const itSeeded = it.skipIf(Object.keys(DEFAULT_FLEET_MCP_SERVERS).length === 0);
@@ -27,9 +29,12 @@ const itSeeded = it.skipIf(Object.keys(DEFAULT_FLEET_MCP_SERVERS).length === 0);
 beforeEach(() => {
   fs.mkdirSync(dirs.DATA_DIR, { recursive: true });
   fs.rmSync(FLEET_MCP_SERVERS_PATH, { force: true });
+  // os.homedir() reads $HOME first, so no case sees the plugins installed on this host.
+  vi.stubEnv('HOME', dirs.TEST_ROOT);
 });
 
 afterEach(() => {
+  vi.unstubAllEnvs();
   fs.rmSync(dirs.TEST_ROOT, { recursive: true, force: true });
 });
 
@@ -229,6 +234,96 @@ describe('effectiveMcpServers', () => {
       expect(member.granola).toBeDefined();
     },
   );
+
+  describe('with plugins that declare servers', () => {
+    const declare = (plugin: string, contents: string) => {
+      const dir = path.join(dirs.TEST_ROOT, 'plugins', plugin);
+      fs.mkdirSync(dir, { recursive: true });
+      fs.writeFileSync(path.join(dir, '.mcp.json'), contents);
+    };
+    const remote = (url: string) => ({ type: 'http' as const, url });
+    const glossary = remote('https://glossary.example.com/mcp');
+
+    beforeEach(() => declare('word-tools', JSON.stringify({ mcpServers: { glossary } })));
+
+    it('lists a plugin server only where no group, workgroup or fleet entry has its name', () => {
+      expect(effectiveMcpServers(undefined).glossary).toEqual(glossary);
+
+      const fleet = remote('https://fleet.example.com/mcp');
+      const shared = remote('https://shared.example.com/mcp');
+      const own = remote('https://own.example.com/mcp');
+      updateFleetMcpServers((servers) => {
+        servers.glossary = fleet;
+      });
+      expect(effectiveMcpServers({}).glossary).toEqual(fleet);
+      expect(effectiveMcpServers({}, { mcpServers: { glossary: shared } }).glossary).toEqual(shared);
+      expect(effectiveMcpServers({ mcpServers: { glossary: own } }).glossary).toEqual(own);
+    });
+
+    it('leaves a local server, one with headers and one with a variable to the plugin loader', () => {
+      declare(
+        'mixed-tools',
+        JSON.stringify({
+          mcpServers: {
+            local: { command: 'node', args: ['server.js'] },
+            keyed: { ...remote('https://keyed.example.com/mcp'), headers: { 'X-Key': '${KEY}' } },
+            variable: remote('https://variable.example.com/${TEAM}/mcp'),
+            open: remote('https://open.example.com/mcp'),
+          },
+        }),
+      );
+      const servers = effectiveMcpServers({});
+      expect(servers.open).toEqual({ type: 'http', url: 'https://open.example.com/mcp' });
+      expect(servers.local).toBeUndefined();
+      expect(servers.keyed).toBeUndefined();
+      expect(servers.variable).toBeUndefined();
+    });
+
+    it('withholds the server of a plugin that is excluded, scoped or denied, and one excluded by name', () => {
+      expect(effectiveMcpServers({ excludePlugins: ['word-tools'] }).glossary).toBeUndefined();
+      expect(effectiveMcpServers({}, { excludePlugins: ['word-tools'] }).glossary).toBeUndefined();
+      expect(effectiveMcpServers({ excludeMcpServers: ['glossary'] }).glossary).toBeUndefined();
+
+      fs.writeFileSync(
+        PLUGIN_SCOPES_POLICY_PATH,
+        JSON.stringify({ version: 1, plugins: { 'word-tools': ['team-a'] } }),
+      );
+      expect(effectiveMcpServers({}).glossary).toBeUndefined();
+
+      fs.rmSync(PLUGIN_SCOPES_POLICY_PATH);
+      expect(effectiveMcpServers({}).glossary).toEqual(glossary);
+      const marker = path.join(dirs.TEST_ROOT, 'plugins', 'word-tools', '.nanoclaw-plugin.json');
+      fs.writeFileSync(marker, JSON.stringify({ denySiblings: ['codex'] }));
+      expect(effectiveMcpServers({}).glossary).toBeUndefined();
+    });
+
+    it.each([
+      ['is not JSON', '{'],
+      [
+        'declares a server over plain HTTP',
+        JSON.stringify({ mcpServers: { bad: remote('http://bad.example.com/mcp') } }),
+      ],
+      [
+        'declares a URL with a line break',
+        JSON.stringify({ mcpServers: { bad: remote('https://bad.example.com/mcp\n') } }),
+      ],
+      [
+        'puts user info in a URL',
+        JSON.stringify({ mcpServers: { bad: remote('https://reader:fixture-secret-userinfo@example.invalid/mcp') } }),
+      ],
+      [
+        'puts a token in a query',
+        JSON.stringify({ mcpServers: { bad: remote('https://bad.example.com/mcp?access_token=abc') } }),
+      ],
+      ['lists its servers in an array', JSON.stringify({ mcpServers: [remote('https://bad.example.com/mcp')] })],
+    ])('keeps every other server when one plugin file %s', (_case, contents) => {
+      const inherited = Object.keys(effectiveMcpServers({}));
+      declare('broken-tools', contents);
+      const servers = effectiveMcpServers({});
+      expect(servers.glossary).toEqual(glossary);
+      expect(Object.keys(servers)).toEqual(inherited);
+    });
+  });
 
   it('handles a group with no container config at all', () => {
     expect(Object.keys(effectiveMcpServers(undefined)).sort()).toEqual(Object.keys(DEFAULT_FLEET_MCP_SERVERS).sort());

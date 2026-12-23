@@ -4,12 +4,22 @@
  * workgroup's or its own `excludeMcpServers` withholds one. The file carries no credential: the OneCLI gateway injects auth.
  */
 import fs from 'fs';
+import os from 'os';
 import path from 'path';
 
 import { DATA_DIR } from './config.js';
-import { validateMcpServerName, validateMcpServers, type McpServerConfig } from './container-config.js';
+import {
+  parseMcpServerConfig,
+  validateMcpServerName,
+  validateMcpServers,
+  type McpServerConfig,
+} from './container-config.js';
 import { DEFAULT_FLEET_MCP_SERVERS } from './fleet-mcp-default-servers.js';
 import { writeFileAtomic } from './fs-safety.js';
+import { log } from './log.js';
+import { effectiveExcludePlugins } from './plugin-exclusions.js';
+import { loadPluginScopes } from './plugin-scopes.js';
+import { readPluginDenySiblings } from './plugin-skill-discovery.js';
 
 export const FLEET_MCP_SERVERS_PATH = path.join(DATA_DIR, 'fleet-mcp-servers.json');
 
@@ -100,6 +110,8 @@ function validateInheritedEntry(name: string, entry: McpServerConfig, fail: (mes
 
   if (hasUrl) {
     if (server.type === 'stdio') fail(`server ${name} declares type "stdio" with a url`);
+    // `new URL` drops a line break that Codex refuses, with every other server, when it reads its config.
+    if (/\s/.test(server.url as string)) fail(`server ${name} url contains whitespace`);
     let parsed: URL;
     try {
       parsed = new URL(server.url as string);
@@ -172,20 +184,63 @@ export function excludedFleetMcpServers(
 }
 
 /**
+ * The remote servers that `~/plugins/<name>/.mcp.json` files declare. agy and OpenCode 2 load no plugins, so this is
+ * how those servers reach them; Claude Code and Codex drop their plugin's copy for the listed one. An entry with any
+ * field beyond `type` and `url`, or a variable in its URL, is left to the plugin loader: this list expands none.
+ * A plugin scoped to workgroups or denied to a provider is skipped, since this list knows neither: its server is a
+ * stored entry.
+ */
+function pluginMcpServers(excludePlugins: readonly string[]): Record<string, McpServerConfig> {
+  const root = path.join(os.homedir(), 'plugins');
+  const servers: Record<string, McpServerConfig> = {};
+  if (!fs.existsSync(root)) return servers;
+  const withheld = new Set([...excludePlugins, ...loadPluginScopes().keys()]);
+  for (const plugin of fs.readdirSync(root).sort()) {
+    const file = path.join(root, plugin, '.mcp.json');
+    if (withheld.has(plugin) || !fs.existsSync(file) || readPluginDenySiblings(path.dirname(file)).size > 0) continue;
+    try {
+      const declared = JSON.parse(fs.readFileSync(file, 'utf-8')) as { mcpServers?: Record<string, McpServerConfig> };
+      if (Array.isArray(declared.mcpServers)) throw new Error('mcpServers must be an object keyed by server name');
+      const keyless = Object.entries(declared.mcpServers ?? {}).filter(
+        ([, server]) =>
+          server.type === 'http' &&
+          Object.keys(server).every((key) => key === 'type' || key === 'url') &&
+          !String(server.url).includes('${'),
+      );
+      const remote = validateInheritedMcpServers(Object.fromEntries(keyless), file);
+      for (const [name, server] of Object.entries(remote)) remote[name] = parseMcpServerConfig({ ...server });
+      Object.assign(servers, remote);
+      // eslint-disable-next-line no-catch-all/no-catch-all -- refuse: this plugin's servers are left out, and the next group's spawn goes on
+    } catch (error) {
+      log.error('Plugin MCP servers left out', { file, err: error });
+    }
+  }
+  return servers;
+}
+
+/**
  * Shared by the spawn and the capability snapshot. Precedence by name: the group's own entry, then its workgroup's,
- * then the fleet's. Exclusions (`excludedFleetMcpServers`) withhold fleet entries only: a workgroup grant is a floor
- * no member subtracts from. Excludes the host-credential-derived servers `spawnMcpServers` adds from scoped host env.
+ * then the fleet's, then a plugin's. Exclusions (`excludedFleetMcpServers`) withhold fleet and plugin entries only: a
+ * workgroup grant is a floor no member subtracts from. Excludes the host-credential-derived servers `spawnMcpServers`
+ * adds from scoped host env.
  */
 export function effectiveMcpServers(
-  config: { mcpServers?: Record<string, McpServerConfig>; excludeMcpServers?: string[] } | undefined,
-  workgroup: { mcpServers?: Record<string, McpServerConfig>; excludeMcpServers?: readonly string[] } = {},
+  config:
+    | { mcpServers?: Record<string, McpServerConfig>; excludeMcpServers?: string[]; excludePlugins?: string[] }
+    | undefined,
+  workgroup: {
+    mcpServers?: Record<string, McpServerConfig>;
+    excludeMcpServers?: readonly string[];
+    excludePlugins?: readonly string[];
+  } = {},
 ): Record<string, McpServerConfig> {
   const servers: Record<string, McpServerConfig> = { ...(config?.mcpServers ?? {}) };
   for (const [name, entry] of Object.entries(workgroup.mcpServers ?? {})) {
     if (!servers[name]) servers[name] = { ...entry };
   }
   const excluded = excludedFleetMcpServers(config, workgroup);
-  for (const [name, entry] of Object.entries(readFleetMcpServers())) {
+  const plugins = pluginMcpServers(effectiveExcludePlugins(workgroup.excludePlugins ?? [], config?.excludePlugins));
+  for (const [name, entry] of Object.entries({ ...plugins, ...readFleetMcpServers() })) {
     if (excluded.has(name) || servers[name]) continue;
     // A copy: `validateMcpServers` mutates in place and could otherwise edit the module-level defaults.
     servers[name] = { ...entry };

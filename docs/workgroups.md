@@ -399,8 +399,9 @@ Every kind is a **union** (additive, no subtract):
 ```
 secrets     = workgroup.onecli_secrets ∪ container.json.onecliSecrets
 tools       = workgroup.tools ∪ container.json.tools     (no tools list in container.json = every surface, unchanged)
-mcpServers  = container.json.mcpServers, then workgroup.mcp_servers, then fleet defaults (first one wins per name)
-              minus workgroup.exclude_mcp_servers ∪ container.json.excludeMcpServers (fleet entries only)
+mcpServers  = container.json.mcpServers, then workgroup.mcp_servers, then fleet defaults, then keyless servers plugins
+              declare (first one wins per name), minus workgroup.exclude_mcp_servers ∪ container.json.excludeMcpServers
+              (fleet and plugin entries only)
 excluded plugins = workgroup.exclude_plugins ∪ container.json.excludePlugins
 ```
 

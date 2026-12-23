@@ -100,6 +100,7 @@ Each provider reaches the plugin by its own path, all rooted at the `~/plugins` 
 | Plugin provides | Claude group | Codex group | OpenCode group |
 |---|---|---|---|
 | **Skills / commands** (`skills/<n>/SKILL.md`) | `.claude-plugin/plugin.json` + mount (`CLAUDE_PLUGINS_ROOT`) | native registration at spawn from the mount, needs `.codex-plugin/plugin.json` + `.agents/plugins/marketplace.json` | mirrored in the container at spawn, from the mount into `~/.agents/skills` (no plugin loader) |
+| **Keyless remote MCP server** (`.mcp.json` at the repo root) | in the group's server list ([precedence](../../../docs/fleet-mcp-servers.md#precedence)); the plugin's own copy gives way to it | same | same list, plus a grant per group (`scripts/opencode2-grants.ts`) |
 | **Always-on directive, plugin's own** | plugin SessionStart hook (auto, via `CLAUDE_PLUGINS_ROOT`) | plugin SessionStart hook (Codex fires plugin hooks; a hook that injects context delivers it natively) | composed from the plugin's own `always-on.md` → `AGENTS.md` — the only provider with no hook path |
 | **Always-on ruleset, operator override** (e.g. impeccable) | not composed — hook only | `~/plugins/<n>/.nanoclaw-always-on.md` → `AGENTS.md`. Only for a plugin we do NOT control — never alongside the plugin's own `always-on.md`, or the directive lands twice | same |
 | **Opt-out** | `excludePlugins` (drops mount) | `excludePlugins` (drops mount) + skip the ruleset | `excludePlugins` (drops mount, so its skills go too) + skip the ruleset (and, for `bootstrap`, the comment-rule module) |

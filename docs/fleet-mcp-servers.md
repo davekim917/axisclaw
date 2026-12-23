@@ -42,9 +42,18 @@ the spawn resolves, so their entry says something the stored config cannot; an e
    `ncl groups config add-mcp-server --workgroup`) applies. A server every sibling should have
    belongs there, not in each `container.json` — see [Workgroup access](workgroups.md#workgroup-access).
 3. Otherwise the fleet entry applies.
-4. Its workgroup's `exclude_mcp_servers` (`ncl groups config add-exclusion --workgroup … --mcp-server`)
-   and its own `container.json` `excludeMcpServers` each withhold a **fleet** entry. Neither removes
-   one the group declares itself, nor one its workgroup grants.
+4. Otherwise a server that a plugin declares applies: each keyless remote entry (`type: "http"` and a `url`, nothing
+   else) in a `~/plugins/<name>/.mcp.json`. So a plugin's server reaches agy and OpenCode 2, which load no plugins,
+   and needs no fleet entry. Claude Code and Codex find it both here and in the plugin, and keep this one, so its tools
+   are `mcp__<server>__*` everywhere. OpenCode 2 still admits it only with a grant for the group,
+   and a grant names the exact definition: moving a server from the fleet file to a plugin needs a new one.
+   A local server, one with headers, and one with a variable in its URL are left to the plugin loader. A URL that
+   carries a credential is refused, as in every other store. A plugin scoped to workgroups in
+   `data/plugin-scopes.json` is skipped (declare its server on those workgroups), and so is one with a `--deny`.
+5. Its workgroup's `exclude_mcp_servers` (`ncl groups config add-exclusion --workgroup … --mcp-server`)
+   and its own `container.json` `excludeMcpServers` each withhold a **fleet** or **plugin** entry. Neither removes
+   one the group declares itself, nor one its workgroup grants. Claude Code and Codex would still load a withheld
+   plugin server from the plugin, so for them exclude the plugin (`excludePlugins`).
 
 That is the same `canInject` rule the per-name blocks in `buildContainerArgs` use, in one
 function (`effectiveMcpServers`, `src/fleet-mcp-servers.ts`) that both the spawn path and the

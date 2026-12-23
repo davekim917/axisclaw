@@ -11,7 +11,7 @@ import { GROUPS_DIR } from './config.js';
 import { getRegisteredChannelNames } from './channels/channel-registry.js';
 import { readContainerConfig, type McpServerConfig } from './container-config.js';
 import { folderDbEnvNames } from './folder-db-env.js';
-import { RETIRED_MCP_SERVER_NAMES, effectiveMcpServers, readFleetMcpServers } from './fleet-mcp-servers.js';
+import { RETIRED_MCP_SERVER_NAMES, effectiveMcpServers } from './fleet-mcp-servers.js';
 import { getAllAgentGroups, getAgentGroup } from './db/agent-groups.js';
 import type { AgentGroup } from './types.js';
 import { gatewayRestHosts, mergeWorkgroupAndGroupSecrets, slackUserTokenSecrets } from './onecli-secrets.js';
@@ -938,9 +938,10 @@ export function buildSessionServicesSnapshotFrom(
       .filter((namespace): namespace is string => typeof namespace === 'string')
       .map((namespace) => namespace.replace(/^mcp__/, '').replace(/__\*$/, '')),
   );
-  // The fleet baseline is retained under budget (an agent that loses the line stops believing in the tool);
-  // keyed on the fleet registry, not on which copy won the merge. `evictCapability` still terminates.
-  const fleetProvided = new Set(Object.keys(readFleetMcpServers()));
+  // The fleet baseline, plugin servers included, is retained under budget (an agent that loses the line stops
+  // believing in the tool); keyed on what every group inherits, not on which copy won the merge. `evictCapability`
+  // still terminates.
+  const fleetProvided = new Set(Object.keys(effectiveMcpServers(undefined)));
   const derived: SessionServicesSnapshot['services'] = [];
   for (const [name, server] of Object.entries(effectiveMcpServers(cfg, workgroupAccess))) {
     if (describedMcpServers.has(name)) continue;
