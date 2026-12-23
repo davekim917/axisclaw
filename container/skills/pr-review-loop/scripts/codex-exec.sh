@@ -1005,7 +1005,11 @@ attempt_session() {
   fi
 }
 attempt_rollouts() {
-  find "$1/sessions/" -name 'rollout-*.jsonl' -newer "$work/start" -print0 2>/dev/null
+  local file
+  # Not `find -newer`: a file written in the marker's own clock tick has an equal time, and is this attempt's too.
+  while IFS= read -r -d '' file; do
+    [ "$work/start" -nt "$file" ] || printf '%s\0' "$file"
+  done < <(find "$1/sessions/" -name 'rollout-*.jsonl' -print0 2>/dev/null)
 }
 attempt_actions() {
   local js id count

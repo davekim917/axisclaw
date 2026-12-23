@@ -92,6 +92,7 @@ case " $* " in
   *)
     mkdir -p "$CODEX_HOME/sessions/2026/11/04"
     rollout="$CODEX_HOME/sessions/2026/11/04/rollout-2026-11-04T00-00-00-$id.jsonl"
+    if [ -n "\${FAKE_SAME_TICK:-}" ]; then trap 'touch -r "$TMPDIR"/*/start "$rollout" || rm -f "$rollout"' EXIT; fi
     if [ -n "\${FAKE_UNREADABLE:-}" ]; then trap 'rm -f "$rollout"; mkdir "$rollout"' EXIT; fi
     if [ -n "\${FAKE_STRAY:-}" ]; then
       echo '{"timestamp":"t","type":"response_item","payload":{"type":"message"}}' >"$CODEX_HOME/sessions/2026/11/04/rollout-2026-11-04T00-00-09-stray.jsonl"
@@ -527,6 +528,17 @@ describe('codex-exec.sh', () => {
     const r = run(ctx, ['review this'], { limited: ['.codex', '.codex-fallback-1'], acted: ['.codex-fallback-1'] });
     expect(r.status).toBe(13);
     expect(r.calls.map((call) => call.home)).toEqual(['.codex', '.codex-fallback-1']);
+    expect(r.stderr).toContain('mid-run after 1 action(s)');
+  });
+
+  it('counts the actions of a session file written in the same clock tick the attempt started', () => {
+    const ctx = setup(['.codex', '.codex-secondary']);
+    const tmp = path.join(ctx.root, 'tmp');
+    fs.mkdirSync(tmp);
+    const extraEnv = { TMPDIR: tmp, FAKE_SAME_TICK: '1' };
+    const r = run(ctx, ['review this'], { limited: ['.codex'], acted: ['.codex'], extraEnv });
+    expect(r.status).toBe(13);
+    expect(r.calls.map((call) => call.home)).toEqual(['.codex']);
     expect(r.stderr).toContain('mid-run after 1 action(s)');
   });
 
