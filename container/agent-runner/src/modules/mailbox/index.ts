@@ -15,6 +15,7 @@ import {
 import type { InboundMessage, MailboxOperations, MailboxSessionKey, ProcessingStatus } from '../../mailbox/types.js';
 import type { MessageInRow } from '../../db/messages-in.js';
 import type { WriteMessageOut } from '../../db/messages-out.js';
+import { clearCurrentReplyRoute } from '../../db/session-state.js';
 import { ensureNanoclawOutboundSchema } from './schema.js';
 import {
   classifyTrigger,
@@ -227,7 +228,10 @@ export class NanoclawAgentMailbox extends SqliteAgentMailbox {
 
   // Upstream declares these two as instance FIELDS, so a prototype method here
   // would be shadowed by the base constructor's assignment — override as fields.
-  override clearStaleProcessingAcks = clearStaleProcessingAcks;
+  override clearStaleProcessingAcks = (): void => {
+    clearStaleProcessingAcks();
+    clearCurrentReplyRoute();
+  };
 
   getActiveRepositoryMountBarrier = getActiveRepositoryMountBarrier;
   acknowledgeRepositoryMountBarrier = acknowledgeRepositoryMountBarrier;

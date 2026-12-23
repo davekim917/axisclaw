@@ -705,13 +705,11 @@ export async function runPollLoop(config: PollLoopConfig): Promise<void> {
           const settings = applyFlagBatch([], routing, config.providerName);
           log(`Resuming durable continuation: ${runningWork.task.slice(0, 120)}`);
           config.provider.resetRotationCycle?.();
-          setCurrentReplyRoute(routing);
-          setCurrentBatchAnchors(sourceBatch);
-          rememberRequestCandidates(sourceBatch);
           let query: AgentQuery | undefined;
           const abortDirectQuery = () => query?.abort();
           const continuationStartedAt = Date.now();
           const runContinuationAttempt = async (attemptPrompt: string): Promise<void> => {
+            publishReplyRoute(sourceBatch, routing);
             query = config.provider.query({
               prompt: attemptPrompt,
               workContinuationId: runningWork.id,
@@ -845,9 +843,7 @@ export async function runPollLoop(config: PollLoopConfig): Promise<void> {
       const savedWork = getWorkContinuation();
       if (own.platformId || !savedWork?.source_message_id || !isContinuationRecoveryBatch(batch)) return own;
       const sourceMessage = getMessageIn(savedWork.source_message_id);
-      if (!sourceMessage) return own;
-      const { quietStatus, taskRun, selfWake } = own;
-      return { ...extractRouting([sourceMessage]), quietStatus, taskRun, selfWake };
+      return sourceMessage ? routeWithin(own, [sourceMessage]) : own;
     };
     let routing = routingOf(messages);
 
@@ -1202,6 +1198,8 @@ export async function runPollLoop(config: PollLoopConfig): Promise<void> {
         model: string | undefined,
       ): Promise<void> => {
         let retryQuery: AgentQuery | undefined;
+        // A message queued before the failure left its own route behind.
+        publishReplyRoute(keep, routing);
         try {
           retryQuery = config.provider.query({
             prompt: retryPrompt,
@@ -1624,6 +1622,18 @@ export async function runPollLoop(config: PollLoopConfig): Promise<void> {
 
 export { isAdmissibleTrigger, retainCompleteRecallPairs };
 
+/** Answers `messages` inside a run that keeps its own kind: what may be delivered does not change with who is answered. */
+function routeWithin(run: RoutingContext, messages: MessageInRow[]): RoutingContext {
+  const { quietStatus, taskRun, selfWake } = run;
+  return { ...extractRouting(messages), quietStatus, taskRun, selfWake };
+}
+
+function publishReplyRoute(batch: MessageInRow[], routing: RoutingContext): void {
+  setCurrentReplyRoute(routing);
+  setCurrentBatchAnchors(batch);
+  rememberRequestCandidates(batch);
+}
+
 function hasRealInbound(messages: MessageInRow[]): boolean {
   return messages.some((message) => {
     if (message.kind !== 'chat' && message.kind !== 'chat-sdk') return false;
@@ -1856,6 +1866,13 @@ export async function processQuery(
   let initialReturnNoticesSettled = returnNoticeIds.length === 0;
   let provisionalReturnConfirm = false;
   const completedReturnNoticeIds: string[] = [];
+  /** Who the running prompt answers. Tool sends read its stamp; files, status lines and `to="here"` read `replyRouting`. */
+  let replyRouting = routing;
+  const answerFor = (batch: MessageInRow[], batchRouting: RoutingContext, outputs: RoutingContext): void => {
+    replyRouting = outputs;
+    setOwnConversation(outputs.channelType, outputs.platformId);
+    publishReplyRoute(batch, batchRouting);
+  };
   const openingDebt = replyDebt(initialBatch, routing);
   let humanReplyOwed = openingDebt;
   let openingConsumed = false;
@@ -2063,6 +2080,11 @@ export async function processQuery(
     const prompt = buildWorkContinuationPrompt(running.task);
     log(`Starting durable continuation: ${running.task.slice(0, 120)}`);
     renewChatBudget();
+    // The last follow-up may be someone else's: this work answers the message it was promised to.
+    const source = running.source_message_id ? getMessageIn(running.source_message_id) : undefined;
+    const sourceBatch = source ? [source] : [];
+    // Work with no message behind it has no chat of its own to answer in: `to="here"` stays where it was.
+    answerFor(sourceBatch, extractRouting(sourceBatch), source ? routeWithin(routing, sourceBatch) : replyRouting);
     pushToQuery(prompt, undefined, { workContinuationId: running.id });
     archivePrompts.push({ prompt, continuationId: running.id });
   };
@@ -2428,9 +2450,7 @@ export async function processQuery(
         // Refresh the reply route to the follow-up batch, or a mid-turn reply routes to the outer turn's source
         // session and thread.
         const followUpRouting = extractRouting(keep);
-        setCurrentReplyRoute(followUpRouting);
-        setCurrentBatchAnchors(keep);
-        rememberRequestCandidates(keep);
+        answerFor(keep, followUpRouting, routing);
         log(`Pushing ${keep.length} follow-up message(s) into active query`);
         unwrappedNudged = false;
         taskBlockNudged = false;
@@ -2528,7 +2548,7 @@ export async function processQuery(
       } finally {
         // Second continuation launch site: gates on observed idleness, since a
         // merged push corrupts the prompt ledger (see `turnIdle`).
-        if (!admittedInbound && !pollFailed && turnIdle && !done && !endedForCommand) {
+        if (!admittedInbound && !pollFailed && turnIdle && !resultScopeOpen && !done && !endedForCommand) {
           maybeLaunchContinuation(true);
         }
         pollInFlight = false;
@@ -2606,7 +2626,7 @@ export async function processQuery(
         event.type === 'model_fallback' &&
         humanReplyOwed !== null &&
         !hasChatOutboundAfter(humanReplyOwed.sinceSeq, humanReplyOwed);
-      await handleEvent(event, routing);
+      await handleEvent(event, replyRouting);
       if (unanswered && humanReplyOwed) humanReplyOwed.sinceSeq = maxOutboundSeq();
       touchHeartbeat();
       try {
@@ -2739,7 +2759,7 @@ export async function processQuery(
             sent,
             hasUnwrapped,
             taskBlocks: finalTaskBlocks,
-          } = await dispatchResultText(event.text, routing, {
+          } = await dispatchResultText(event.text, replyRouting, {
             alreadyDelivered: new Set(interimThisTurn),
           });
           const taskBlocks = [...interimTaskBlocks, ...finalTaskBlocks];
@@ -2765,7 +2785,7 @@ export async function processQuery(
             // <message> envelope: deliver the notice instead of dropping it as
             // scratchpad, and skip the re-wrap nudge — it would just re-hammer
             // the failing gateway turn after turn.
-            if (sent === 0) await deliverErrorResult(event.text, routing);
+            if (sent === 0) await deliverErrorResult(event.text, replyRouting);
             notifyExchangeComplete(onExchangeComplete, {
               prompt: archivePrompts[0]?.prompt ?? initialPrompt,
               result: event.text,
@@ -2937,12 +2957,12 @@ export async function processQuery(
         // queued follow-up runs.
         pushToQuery(ensureFreshContextBootstrap(compactionReminder()));
       } else if (event.type === 'interim_text') {
-        for (const block of await dispatchInterimMessageBlocks(event.text, routing, (blocks) =>
+        for (const block of await dispatchInterimMessageBlocks(event.text, replyRouting, (blocks) =>
           suppressedInterimTaskBlocks.push(...blocks),
         ))
           deliveredInterimBlocks.add(block);
       } else if (event.type === 'file') {
-        await dispatchFileAttachment(event, routing);
+        await dispatchFileAttachment(event, replyRouting);
       }
     }
     // Only retryable events and no result: the SDK's retries are exhausted.
@@ -3609,12 +3629,16 @@ async function sendToDestination(dest: DestinationEntry, body: string, routing: 
 }
 
 /**
- * Thread context of the most recent inbound on this channel+platform, or null.
+ * Thread context of the answered inbound on this channel+platform, else of the most recent one, or null.
  * Never its row id as in_reply_to: that row can be a sibling task's future
  * fire, and stamping it replied-to suppresses the series forever.
  */
 function resolveDestinationThread(channelType: string, platformId: string): { threadId: string | null } | null {
   try {
+    // The message being answered wins: a newer row can come from another thread of the same chat.
+    const anchorId = getBatchAnchor(channelType, platformId);
+    const anchor = anchorId ? getMessageIn(anchorId) : undefined;
+    if (anchor) return { threadId: anchor.thread_id };
     // The route's `inReplyTo` is deliberately dropped: thread context only.
     const route = getAgentMailbox().operations.getLatestInboundRoute(channelType, platformId);
     if (route) return { threadId: route.threadId };

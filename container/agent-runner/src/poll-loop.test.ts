@@ -1,6 +1,7 @@
 import { describe, it, expect, beforeEach, afterEach, spyOn, test } from 'bun:test';
 import { Database } from 'bun:sqlite';
 import * as fs from 'fs';
+import nodeFs from 'fs';
 import os from 'os';
 import path from 'path';
 
@@ -8,7 +9,7 @@ import { evaluateAdmission, registerAdmissionGate } from './admission-gate.js';
 import { _setCentralDbForTest } from './central-db.js';
 import { _resetConfig, _setConfigForTest, loadConfig } from './config.js';
 import { clearStaleProcessingAcks, setContainerToolInFlight } from './db/container-state.js';
-import { setContinuation } from './db/session-state.js';
+import { getCurrentReplyRoute, setContinuation, setCurrentReplyRoute } from './db/session-state.js';
 import {
   getMemoryContextEpoch,
   getRequestCandidates,
@@ -26,7 +27,7 @@ import type { ToldInstructionsStore } from './runtime-context.js';
 import { getInboundDb, getOutboundDb } from './mailbox/sqlite/connection.js';
 import { getAgentMailbox } from './mailbox/index.js';
 import { closeSessionDb, initTestSessionDb } from './modules/mailbox/testing.js';
-import { getPendingMessages, markCompleted } from './db/messages-in.js';
+import { getPendingMessages, markCompleted, markProcessing } from './db/messages-in.js';
 import { getUndeliveredMessages } from './db/messages-out.js';
 import { allowSubprocess, resetHermeticityAllowances } from './test-hermeticity.js';
 import { getTurnUsageRows } from './modules/mailbox/index.js';
@@ -4849,6 +4850,165 @@ describe('durable continuation wiring', () => {
     expect(pushes[0]).toContain('write the dbt tests');
     expect(pushes[0]).toContain('Continue with it NOW');
     expect(getWorkContinuation()).toMatchObject({ task: 'write the dbt tests', phase: 'queued' });
+  });
+
+  it('answers in the thread that asked for the work, not the one a follow-up came from', async () => {
+    const ask = getInboundDb().prepare(
+      `INSERT INTO messages_in (id, seq, kind, timestamp, status, trigger, platform_id, channel_type, thread_id, content)
+       VALUES (?, ?, 'chat', '2026-01-05T12:00:00.000Z', 'pending', 1, 'chan-1', 'discord', ?, '{"sender":"Rae Doe","text":"hi"}')`,
+    );
+    ask.run('asked-in-a', 2, 'chan-1:a');
+    ask.run('asked-in-b', 4, 'chan-1:b');
+    queueWorkContinuation('finish the bed plan', 'asked-in-a');
+    setCurrentReplyRoute({ inReplyTo: 'asked-in-b', platformId: 'chan-1', threadId: 'chan-1:b' });
+    markProcessing(['asked-in-a', 'asked-in-b']);
+    const pushes: string[] = [];
+    async function* events(): AsyncGenerator<ProviderEvent> {
+      yield { type: 'init', continuation: 'sess-1' };
+      yield { type: 'result', text: '<message to="chan-1">b is dry</message>' };
+      yield { type: 'result', text: '<message to="chan-1">the plan is done</message>' };
+    }
+    const query: AgentQuery = { push: (p) => pushes.push(p), end: () => {}, abort: () => {}, events: events() };
+
+    await processQuery(query, ERR_ROUTING, ['asked-in-b'], 'claude', undefined, 'prompt', undefined, {}, 'runner-a');
+
+    expect(pushes).toEqual([expect.stringContaining('finish the bed plan')]);
+    expect(getCurrentReplyRoute()).toEqual({ inReplyTo: 'asked-in-a', platformId: 'chan-1', threadId: 'chan-1:a' });
+    const said = getUndeliveredMessages().filter((m) => m.content.includes('the plan is done'));
+    expect(said).toEqual([expect.objectContaining({ in_reply_to: 'asked-in-a', thread_id: 'chan-1:a' })]);
+  });
+
+  describe('two people in one open conversation, each in a chat of their own', () => {
+    const route = (id: string, chat: string) => ({ inReplyTo: id, platformId: chat, threadId: `${chat}:t` });
+
+    function ask(id: string, seq: number, chat: string): void {
+      getInboundDb()
+        .prepare(
+          `INSERT INTO messages_in (id, seq, kind, timestamp, status, trigger, platform_id, channel_type, thread_id, content)
+           VALUES (?, ?, 'chat', '2026-01-05T12:00:00.000Z', 'pending', 1, ?, 'discord', ?, ?)`,
+        )
+        .run(id, seq, chat, `${chat}:t`, JSON.stringify({ sender: 'Rae Doe', text: `please do ${id}` }));
+    }
+
+    beforeEach(() => {
+      getInboundDb()
+        .prepare(
+          `INSERT INTO destinations (name, display_name, type, channel_type, platform_id, agent_group_id)
+           VALUES ('chan-2', 'Chan 2', 'channel', 'discord', 'chan-2', NULL)`,
+        )
+        .run();
+    });
+
+    it('continued work sends its file and its to="here" answer to who it was promised to', async () => {
+      ask('asked-a', 2, 'chan-2');
+      ask('asked-b', 4, 'chan-1');
+      markProcessing(['asked-a', 'asked-b']);
+      queueWorkContinuation('finish the bed plan', 'asked-a');
+      const picture = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'nanoclaw-image-')), 'beds.png');
+      fs.writeFileSync(picture, 'png-bytes');
+      const outbox = [
+        spyOn(nodeFs, 'mkdirSync').mockReturnValue(undefined),
+        spyOn(nodeFs, 'copyFileSync').mockReturnValue(undefined),
+      ];
+      async function* events(): AsyncGenerator<ProviderEvent> {
+        yield { type: 'init', continuation: 'sess-1' };
+        yield { type: 'result', text: '<message to="here">b is dry</message>' };
+        yield { type: 'file', path: picture };
+        yield { type: 'result', text: '<message to="here">the plan is done</message>' };
+      }
+      const query: AgentQuery = { push: () => {}, end: () => {}, abort: () => {}, events: events() };
+
+      try {
+        await processQuery(query, ERR_ROUTING, ['asked-b'], 'claude', undefined, 'prompt', undefined, {}, 'runner-a');
+      } finally {
+        for (const spy of outbox) spy.mockRestore();
+      }
+
+      expect(getUndeliveredMessages().map((m) => [m.platform_id, m.in_reply_to, m.content])).toEqual([
+        ['chan-1', expect.anything(), expect.stringContaining('b is dry')],
+        ['chan-2', 'asked-a', expect.stringContaining('beds.png')],
+        ['chan-2', 'asked-a', expect.stringContaining('the plan is done')],
+      ]);
+    });
+
+    it('a retry of the opening prompt answers its own message, not one queued before the failure', async () => {
+      ask('asked-a', 2, 'chan-1');
+      const routes: unknown[] = [];
+      let queries = 0;
+      const provider = {
+        supportsNativeSlashCommands: false,
+        registerMemorySessionHook: () => {},
+        isSessionInvalid: () => false,
+        isRetryable: () => true,
+        rotateApiKey: () => ({ rotated: true }),
+        query: () => {
+          const attempt = ++queries;
+          let queued!: () => void;
+          const second = new Promise<void>((resolve) => (queued = resolve));
+          async function* events(): AsyncGenerator<ProviderEvent> {
+            yield { type: 'init', continuation: 'sess-1' };
+            if (attempt === 1) {
+              ask('asked-b', 4, 'chan-2');
+              await second;
+            }
+            routes.push(getCurrentReplyRoute());
+            if (attempt === 1) throw new Error('retryable upstream failure');
+            yield { type: 'result', text: '<message to="here">done</message>' };
+          }
+          return { push: () => queued(), end: () => {}, abort: () => {}, events: events() };
+        },
+      };
+      const abort = new AbortController();
+      const loop = runPollLoop({
+        provider: provider as never,
+        providerName: 'claude',
+        cwd: '/tmp',
+        signal: abort.signal,
+        autosaveWorktrees: async () => ({ committed: [], failed: [], skipped: [] }),
+      });
+      try {
+        const deadline = Date.now() + 8_000;
+        while (routes.length < 2) {
+          if (Date.now() >= deadline) throw new Error('timed out waiting for the retry');
+          await Bun.sleep(10);
+        }
+      } finally {
+        abort.abort();
+        await loop;
+      }
+
+      expect(routes.slice(0, 2)).toEqual([route('asked-b', 'chan-2'), route('asked-a', 'chan-1')]);
+    }, 15_000);
+
+    it('continued work inside a task run stays silent, whoever it was promised to', async () => {
+      ask('asked-a', 2, 'chan-2');
+      getInboundDb().prepare("UPDATE messages_in SET channel_type = 'agent' WHERE id = 'asked-a'").run();
+      queueWorkContinuation('finish the bed plan', 'asked-a');
+      const pushes: string[] = [];
+      async function* events(): AsyncGenerator<ProviderEvent> {
+        yield { type: 'init', continuation: 'sess-1' };
+        yield { type: 'result', text: 'the beds are checked' };
+        yield { type: 'result', text: '<message to="chan-1">the plan is done</message>' };
+      }
+      const query: AgentQuery = { push: (p) => pushes.push(p), end: () => {}, abort: () => {}, events: events() };
+      const task = { ...ERR_ROUTING, taskRun: true, selfWake: false };
+
+      await processQuery(query, task, ['m1'], 'claude', undefined, 'prompt', undefined, {}, 'runner-a');
+
+      expect(pushes[0]).toContain('finish the bed plan');
+      expect(getCurrentReplyRoute()?.inReplyTo).toBe('asked-a');
+      expect(getUndeliveredMessages()).toEqual([]);
+    });
+  });
+
+  it('work with no message behind it does not borrow the last follow-up', async () => {
+    queueWorkContinuation('tidy the shed');
+    setCurrentReplyRoute({ inReplyTo: 'asked-in-b', platformId: 'chan-1', threadId: 'chan-1:b' });
+    const { query } = makeResultQuery({ type: 'result', text: '<message to="chan-1">On it.</message>' });
+
+    await processQuery(query, ERR_ROUTING, ['m1'], 'claude', undefined, 'prompt', undefined, {}, 'runner-a');
+
+    expect(getCurrentReplyRoute()).toMatchObject({ inReplyTo: null, threadId: null });
   });
 
   it.each(['fast', 'ultrafast'] as const)('closes the one-turn query before a continuation at %s', async (tier) => {

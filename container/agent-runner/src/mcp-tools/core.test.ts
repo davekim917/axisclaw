@@ -19,6 +19,7 @@ import path from 'path';
 
 import { getInboundDb, getOutboundDb } from '../mailbox/sqlite/connection.js';
 import { closeSessionDb, initTestSessionDb } from '../modules/mailbox/testing.js';
+import { clearStaleProcessingAcks } from '../db/container-state.js';
 import { getUndeliveredMessages } from '../db/messages-out.js';
 import {
   addReaction,
@@ -34,21 +35,20 @@ import { sendCard } from './interactive.js';
 
 /**
  * Publish the a2a reply stamp the way the poll loop does: a direct write to
- * session_state in outbound.db. `ageMs` back-dates updated_at to exercise the
- * staleness guard MCP tools apply when reading it.
+ * session_state in outbound.db.
  */
-function publishReplyRoute(
-  route: { inReplyTo: string | null; platformId: string | null; threadId: string | null },
-  ageMs = 0,
-): void {
-  const updatedAt = new Date(Date.now() - ageMs).toISOString();
+function publishReplyRoute(route: {
+  inReplyTo: string | null;
+  platformId: string | null;
+  threadId: string | null;
+}): void {
   getOutboundDb()
     .prepare('INSERT OR REPLACE INTO session_state (key, value, updated_at) VALUES (?, ?, ?)')
-    .run('current_reply_route', JSON.stringify(route), updatedAt);
+    .run('current_reply_route', JSON.stringify(route), new Date().toISOString());
 }
 
-function publishInReplyTo(id: string, ageMs = 0): void {
-  publishReplyRoute({ inReplyTo: id, platformId: null, threadId: null }, ageMs);
+function publishInReplyTo(id: string): void {
+  publishReplyRoute({ inReplyTo: id, platformId: null, threadId: null });
 }
 
 function publishRequestCandidates(candidates: Array<{ sequence: number; messageId: string }>): void {
@@ -123,7 +123,8 @@ describe('send_message MCP tool — in_reply_to plumbing', () => {
   });
 
   it('ignores a stale stamp left behind by a killed container', async () => {
-    publishInReplyTo('inbound-msg-1', 60 * 60 * 1000); // an hour old
+    publishInReplyTo('inbound-msg-1');
+    clearStaleProcessingAcks();
 
     await sendMessage.handler({ to: 'peer', text: 'hello' });
 
@@ -203,7 +204,8 @@ describe('sends from a shared session thread into the conversation being answere
     expect(lastThread()).toBe(THREAD);
 
     bindSession(null);
-    publishReplyRoute({ inReplyTo: 'inbound-1', platformId: CHAT, threadId: THREAD }, 60 * 60 * 1000);
+    publishReplyRoute({ inReplyTo: 'inbound-1', platformId: CHAT, threadId: THREAD });
+    clearStaleProcessingAcks();
     await sendMessage.handler({ text: 'stale' });
     expect(lastThread()).toBeNull();
   });

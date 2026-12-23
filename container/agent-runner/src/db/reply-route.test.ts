@@ -7,6 +7,7 @@ import {
   getCurrentReplyRoute,
   setCurrentReplyRoute,
 } from './session-state.js';
+import { clearStaleProcessingAcks } from './container-state.js';
 
 beforeEach(() => {
   initTestSessionDb();
@@ -39,9 +40,21 @@ describe('reply route', () => {
     expect(getCurrentInReplyTo()).toBeNull();
   });
 
-  it('expires after the batch age ceiling', () => {
-    writeRouteRow(JSON.stringify({ inReplyTo: 'stale' }), new Date(Date.now() - 31 * 60 * 1000).toISOString());
+  it.each([
+    ['an old', 31],
+    ['a fresh', 0],
+  ])('%s stamp of a killed container is gone once the next one starts', (_what, ageMinutes) => {
+    writeRouteRow(JSON.stringify({ inReplyTo: 'stale' }), new Date(Date.now() - ageMinutes * 60 * 1000).toISOString());
+    clearStaleProcessingAcks();
     expect(getCurrentReplyRoute()).toBeNull();
+  });
+
+  it('holds for a turn of any length', () => {
+    writeRouteRow(
+      JSON.stringify({ inReplyTo: 'msg-1', platformId: 'C123', threadId: '1700.1' }),
+      new Date(Date.now() - 3 * 60 * 60 * 1000).toISOString(),
+    );
+    expect(getCurrentReplyRoute()).toEqual({ inReplyTo: 'msg-1', platformId: 'C123', threadId: '1700.1' });
   });
 
   it('fills missing fields with null and reads a malformed row as absent', () => {
