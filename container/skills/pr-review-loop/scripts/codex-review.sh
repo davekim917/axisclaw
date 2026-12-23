@@ -32,7 +32,9 @@
 #                                             # must start with a frontier model id (see REVIEWER_DENIED_TIERS); a repo
 #                                             # named in CODEX_REVIEW_NEUTRAL_REVIEWER_REPOS, or whose base's
 #                                             # .github/pr-review-loop.json sets "neutralReviewerLabel": true, gets
-#                                             # NEUTRAL_REVIEWER_LABEL in the comment and the id in the receipt ledger
+#                                             # NEUTRAL_REVIEWER_LABEL in the comment and the id in the receipt ledger;
+#                                             # where that file sets "publicBoundaryScan": true, posts nothing (2) while the
+#                                             # comment or the PR's title or body names a private identifier
 #   codex-review.sh checkpoint --head <sha> --decision converging|churning --assessor "<model + runtime>" --assessment "<one line>"
 #
 # Exit codes, one contract across commands (0 and 3 are the originals):
@@ -653,10 +655,16 @@ findings_json() {
 # The classifier reads the worktree to find the seam (which module the flagged
 # sites import the shared callee from), so repoRoot must be the checkout the
 # PR's branch is in.
+#
+# The two lists go through stdin, not --argjson: they hold whole review comments,
+# and Linux caps one argument at 128 KB.
 payload_json() {
-  jq -n --argjson findings "$(findings_json)" --argjson receipts "$(receipts_json)" \
-    --arg root "$(git rev-parse --show-toplevel)" \
-    '{ findings: $findings, receipts: $receipts, repoRoot: $root }'
+  local findings receipts root
+  findings=$(findings_json) || return 1
+  receipts=$(receipts_json) || return 1
+  root=$(git rev-parse --show-toplevel) || return 1
+  printf '%s\n%s\n' "$findings" "$receipts" |
+    jq -es --arg root "$root" 'if length == 2 then { findings: .[0], receipts: .[1], repoRoot: $root } else empty end'
 }
 
 # The comment pages $1 with each comment's `standing`: yes when its author may
@@ -756,7 +764,7 @@ PUSH_HEAD=""
 PUSH_DEST=""
 PUSH_DRY_RUN=0
 run_gate() {
-  local node out status=0 sha classes pr saved_pr="$PR"
+  local node out verdict status=0 sha classes pr saved_pr="$PR"
   GATE_OVERRIDE_LINE=""
   GATE_OVERRIDE_LINES=()
   node=$(runtime) || return 2
@@ -768,7 +776,17 @@ run_gate() {
       PR="$saved_pr"
       return "$status"
     fi
-    if [ "$(printf '%s' "$out" | jq -r .status)" = "override" ]; then
+    verdict=$(printf '%s' "$out" | jq -er .status) || verdict=""
+    # The only two decisions the gate gives with exit 0.
+    case "$verdict" in
+      pass | override) ;;
+      *)
+        PR="$saved_pr"
+        echo "the churn gate's answer could not be read, so an override could go unrecorded: nothing was pushed or requested" >&2
+        return 2
+        ;;
+    esac
+    if [ "$verdict" = "override" ]; then
       sha=$(git rev-parse --short "${PUSH_HEAD:-HEAD}")
       classes=$(printf '%s' "$out" | jq -r '[.unlifted[] | "`\(.key)`"] | join(", ")')
       GATE_OVERRIDE_LINE="⚠️ \`REVIEW_LOOP_ALLOW_SITE_PATCH=1\` used at \`$sha\`: site patch pushed for $classes without the primitive fix."
@@ -1135,10 +1153,25 @@ public_boundary_verdict() {
   return 2
 }
 
+# Prints the install whose scanner and identifier list the boundary scan uses, or,
+# non-zero, what it lacks.
+public_boundary_install() {
+  local install need missing=""
+  install=$(install_root)
+  for need in "${PUBLIC_BOUNDARY_NEEDS[@]}"; do
+    [ -r "$install/$need" ] || missing="$missing $need"
+  done
+  if [ -n "$missing" ]; then
+    printf '%s lacks the scanner or the identifier list (missing:%s)' "$install" "$missing"
+    return 1
+  fi
+  printf '%s' "$install"
+}
+
 # Scans head $2 with the scanner and identifier list in install $1: its tree, as
 # .husky/pre-push scans a pushed commit but with the base's baseline $3 and
 # allowlist $4, then the squash commit message the merge publishes, subject $5
-# and body $6, as the file pr-text. Prints the scanner's redacted report and
+# and body $6, as the file pr-text. An empty $2 scans the text alone. Prints the scanner's redacted report and
 # returns public_boundary_verdict's code, the worse of the two.
 public_boundary_run() {
   local install="$1" head="$2" dir report tree=0 text=0 worst=0 status=0 var
@@ -1148,29 +1181,39 @@ public_boundary_run() {
   # git, and the scanner's, at the caller's repository and index.
   for var in $(git rev-parse --local-env-vars); do unset "$var"; done
   command -v ionice >/dev/null 2>&1 && scan=(ionice -c3 nice -n 10)
-  PUBLIC_BOUNDARY_DIR=$(mktemp -d)
+  PUBLIC_BOUNDARY_DIR=$(mktemp -d) || return 2
   trap 'rm -rf "$PUBLIC_BOUNDARY_DIR"' EXIT
-  printf '%s\n' "$3" > "$PUBLIC_BOUNDARY_DIR/baseline.json"
-  printf '%s\n' "$4" > "$PUBLIC_BOUNDARY_DIR/allowlist.json"
-  printf '%s\n\n%s\n' "$5" "$6" > "$PUBLIC_BOUNDARY_DIR/pr-text"
+  # Callers read the status, which turns set -e off here: a write cut short must not leave part of the text to scan.
+  {
+    printf '%s\n' "$3" > "$PUBLIC_BOUNDARY_DIR/baseline.json" &&
+      printf '%s\n' "$4" > "$PUBLIC_BOUNDARY_DIR/allowlist.json" &&
+      printf '%s\n\n%s\n' "$5" "$6" > "$PUBLIC_BOUNDARY_DIR/pr-text"
+  } || {
+    echo "could not write the scan's input"
+    return 2
+  }
   scan+=("$install/node_modules/.bin/tsx" "$install/scripts/check-public-boundary.ts"
     --db "$install/data/v2.db" --identifiers "$install/.nanoclaw/public-boundary-identifiers"
     --allowlist "$PUBLIC_BOUNDARY_DIR/allowlist.json")
   dir="$PUBLIC_BOUNDARY_DIR/head"
   export GIT_TERMINAL_PROMPT=0
-  {
-    git init -q "$dir" &&
-      git -C "$dir" remote add origin "https://github.com/$REPO" &&
-      git -C "$dir" config credential.helper '!gh auth git-credential' &&
-      git -C "$dir" fetch -q --no-tags --depth=1 origin "$head" &&
-      git -C "$dir" read-tree "$head"
-  } 2>&1 >/dev/null || {
-    echo "could not fetch $head from $REPO"
-    return 2
-  }
-  report=$(cd "$install" && "${scan[@]}" --root "$dir" --index --baseline "$PUBLIC_BOUNDARY_DIR/baseline.json" 2>&1 </dev/null) || tree=$?
-  printf '%s\n' "$report"
-  public_boundary_verdict "$tree" "$report" || worst=$?
+  if [ -z "$head" ]; then
+    git init -q "$dir" >/dev/null 2>&1 || return 2
+  else
+    {
+      git init -q "$dir" &&
+        git -C "$dir" remote add origin "https://github.com/$REPO" &&
+        git -C "$dir" config credential.helper '!gh auth git-credential' &&
+        git -C "$dir" fetch -q --no-tags --depth=1 origin "$head" &&
+        git -C "$dir" read-tree "$head"
+    } 2>&1 >/dev/null || {
+      echo "could not fetch $head from $REPO"
+      return 2
+    }
+    report=$(cd "$install" && "${scan[@]}" --root "$dir" --index --baseline "$PUBLIC_BOUNDARY_DIR/baseline.json" 2>&1 </dev/null) || tree=$?
+    printf '%s\n' "$report"
+    public_boundary_verdict "$tree" "$report" || worst=$?
+  fi
   report=$(cd "$install" && "${scan[@]}" --root "$dir" --message "$PUBLIC_BOUNDARY_DIR/pr-text" --message-raw 2>&1 </dev/null) || text=$?
   printf '%s\n' "$report"
   public_boundary_verdict "$text" "$report" || status=$?
@@ -1200,7 +1243,7 @@ public_boundary_policy() {
 # scanned to $PUBLIC_BOUNDARY_PUBLISH, when `merge` set it, which merges with
 # exactly them.
 public_boundary_gate() {
-  local default tip enabled install missing="" need pr subject body baseline allowlist report status=0
+  local default tip enabled install pr subject body baseline allowlist report status=0
   default=$(gh api "repos/$REPO" --jq .default_branch) && [ -n "$default" ] || {
     echo "merge=error head=$SCOPE_HEAD: public_boundary: could not read the default branch of $REPO, whose $REVIEW_LOOP_CONFIG decides the private-identifier scan" >&2
     exit 1
@@ -1222,14 +1265,10 @@ public_boundary_gate() {
       exit 1
       ;;
   esac
-  install=$(install_root)
-  for need in "${PUBLIC_BOUNDARY_NEEDS[@]}"; do
-    [ -r "$install/$need" ] || missing="$missing $need"
-  done
-  if [ -n "$missing" ]; then
-    echo "merge=error head=$SCOPE_HEAD: public_boundary: $REVIEW_LOOP_CONFIG on $SCOPE_BASE_REF turns the private-identifier scan on, but $install lacks the scanner or the identifier list (missing:$missing). Run merge-check on the host, with NANOCLAW_DIR set to the install that holds them" >&2
+  install=$(public_boundary_install) || {
+    echo "merge=error head=$SCOPE_HEAD: public_boundary: $REVIEW_LOOP_CONFIG on $SCOPE_BASE_REF turns the private-identifier scan on, but $install. Run merge-check on the host, with NANOCLAW_DIR set to the install that holds them" >&2
     exit 1
-  fi
+  }
   baseline=$(public_boundary_policy "$tip" .public-boundary-baseline.json '{"files": {}}') &&
     allowlist=$(public_boundary_policy "$tip" .public-boundary-allowlist.json '{"entries": []}') || {
     echo "merge=error head=$SCOPE_HEAD: public_boundary: could not read the baseline and allowlist at $tip ($default)" >&2
@@ -1262,6 +1301,43 @@ public_boundary_gate() {
       exit 1
       ;;
   esac
+}
+
+# Refuses a receipt whose comment $1, or whose PR's title or body, names a private
+# identifier, where the PR's base branch turns the scan on. Runs before the post:
+# GitHub keeps a deleted passage in a comment's or a body's edit history.
+receipt_boundary_gate() {
+  local enabled install pr base tip allowlist what text report status
+  enabled=$(base_branch_review_loop_flag publicBoundaryScan false) || {
+    echo "receipt: could not read $REVIEW_LOOP_CONFIG on the PR's base branch as an object with a boolean publicBoundaryScan; nothing posted" >&2
+    exit 1
+  }
+  [ "$enabled" = true ] || return 0
+  install=$(public_boundary_install) || {
+    echo "receipt: this repository scans what it publishes for private identifiers, but $install. Post it from the host, with NANOCLAW_DIR set to the install that holds them; nothing posted" >&2
+    exit 1
+  }
+  pr=$(gh pr view "$PR" --repo "$REPO" --json title,body,baseRefName) &&
+    base=$(printf '%s' "$pr" | jq -er '.baseRefName | strings') &&
+    tip=$(base_tip "$base") &&
+    allowlist=$(public_boundary_policy "$tip" .public-boundary-allowlist.json '{"entries": []}') || {
+    echo "receipt: could not read the PR's text or its base branch's allowlist for the private-identifier scan; nothing posted" >&2
+    exit 1
+  }
+  for what in receipt "PR title or body"; do
+    text="$1"
+    [ "$what" = receipt ] || text=$(printf '%s' "$pr" | jq -r '"\(.title)\n\n\(.body // "")"')
+    status=0
+    report=$(public_boundary_run "$install" "" '{"files": {}}' "$allowlist" "$what" "$text") || status=$?
+    [ "$status" -ne 0 ] || continue
+    printf '%s\n' "$report" >&2
+    if [ "$status" -eq 1 ]; then
+      echo "receipt: the $what names a private identifier (redacted report above). Replace it with a fictional value and post again; nothing posted" >&2
+      exit 2
+    fi
+    echo "receipt: the private-identifier scan of the $what gave no verdict; nothing posted" >&2
+    exit 1
+  done
 }
 
 final_gates() {
@@ -1918,13 +1994,14 @@ review_notes_state() {
   state=$(changes_receipt_state) || return 1
   if [ "$state" = none ]; then echo ok; return 0; fi
   if [ "$files" = null ] && [ "$SCOPE_FILES_TRUNCATED" = true ]; then files=$(fragment_touch_by_contents); fi
-  printf '%s' "$1" | jq_here -r --arg state "$state" --arg lineRe "$REVIEW_NOTES_NONE_LINE_RE" \
+  # The listing goes through stdin: one argument may hold 128 KB, and long paths pass that.
+  printf '%s\n%s\n' "$1" "$files" | jq_here -rs --arg state "$state" --arg lineRe "$REVIEW_NOTES_NONE_LINE_RE" \
     --arg candidateRe "$REVIEW_NOTES_NONE_CANDIDATE_RE" --arg anywhereRe "$REVIEW_NOTES_NONE_ANYWHERE_RE" \
     --arg splitRe "$REVIEW_NOTES_REASON_SPLIT_RE" \
-    --arg notes "$REVIEW_NOTES_FILE" --arg fragment "$REVIEW_NOTES_DIR/$PR.md" \
-    --argjson files "$files" '
+    --arg notes "$REVIEW_NOTES_FILE" --arg fragment "$REVIEW_NOTES_DIR/$PR.md" '
     include "pr-body";
     include "visible-text";
+    .[1] as $files | .[0] |
     # A replacement pr-body.jq can drop the shape check in pr_body_text, so it is
     # asserted here. Empty or doubled output stays "no verdict" for the caller.
     (
@@ -1999,8 +2076,8 @@ review_notes_state() {
 # only labels the PR for people to read, and counting it would pass a head no
 # CI ever ran on. The pages go through stdin, not --argjson, because a page of
 # runs can exceed the kernel's per-argument limit. Under `audit`, a run or
-# status created after GATE_AS_OF (the merge) did not gate it: shadow-review.yml
-# runs on the head seconds after every merge, on `pull_request_target: closed`.
+# status created after GATE_AS_OF (the merge) did not gate it: a workflow on
+# `pull_request_target: closed` runs on the head seconds after the merge.
 # A run created before the merge but last updated after it had not finished by
 # the merge, or has been re-run since; its conclusion at the merge is unknown,
 # so it counts as pending there. `actions/runs` gives no completion time, and a
@@ -3905,6 +3982,7 @@ $body
         exit 2
       fi
     fi
+    receipt_boundary_gate "$comment"
     url=$(gh pr comment "$PR" --repo "$REPO" --body "$comment")
     ledger=""
     if [ "$neutral" = true ]; then

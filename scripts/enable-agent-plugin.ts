@@ -29,8 +29,18 @@ import {
   type HostPlugin,
   type HostStep,
 } from './enable-agent-plugin-host.js';
-import { codexRegistrations, ensureCodexPluginHooks } from './plugin-hook-delivery.js';
-import { GROUPS_DIR } from '../src/config.js';
+import { claudePluginDirs, codexRegistrations, ensureCodexPluginHooks } from './plugin-hook-delivery.js';
+import {
+  listChars,
+  listedGroups,
+  newestSkillListing,
+  pluginListEntries,
+  pluginListImpact,
+  skillEntry,
+  UnknownListingFormat,
+} from './lib/skill-listing.js';
+import { DATA_DIR, GROUPS_DIR } from '../src/config.js';
+import { defaultSkillRoots, loadPluginPolicy, packedPlugins, requireInstall } from '../src/plugin-scopes.js';
 
 const PLUGINS_ROOT = path.join(os.homedir(), 'plugins');
 const VALID_RUNTIMES = new Set<AgentRuntime>(['claude', 'codex', 'opencode']);
@@ -543,8 +553,49 @@ function hostPlugin(name: string, dir: string, host: HostCli[], preview: Runtime
 
 const reasonOf = (err: unknown): string => (err instanceof Error ? err.message : String(err));
 
+/** What the plugin does to each group's skill list, which drops texts past its cap. */
+function skillListLines(name: string, dir: string, exclude: readonly string[]): string[] {
+  const policy = loadPluginPolicy();
+  const loaded = claudePluginDirs(PLUGINS_ROOT, name);
+  const own = (loaded.length > 0 ? loaded : [dir]).map((pluginDir) => ({
+    source: path.relative(PLUGINS_ROOT, pluginDir),
+    entries: pluginListEntries(pluginDir),
+  }));
+  const ownEntries = own.flatMap(({ entries }) => entries);
+  const packSkill = packedPlugins(policy).includes(name) ? policy.packs.get(name) : undefined;
+  const packEntry =
+    packSkill && skillEntry(packSkill, path.join(defaultSkillRoots().skillsRoot, packSkill, 'SKILL.md'));
+  const sources = packEntry ? [{ source: name, entries: [packEntry] }] : own;
+  const chars = listChars(sources.flatMap(({ entries }) => entries));
+  const adds = packEntry
+    ? `a pack: one entry, the ${packSkill} skill (${chars} characters), for at least ${ownEntries.length} of its own`
+    : `at least ${ownEntries.length} entries, ${chars} characters`;
+  if (!fs.existsSync(path.join(DATA_DIR, 'v2.db'))) return [adds, 'no group totals: this checkout has no install'];
+  const unread: string[] = [];
+  const groups = listedGroups(DATA_DIR)
+    .filter((group) => !exclude.includes(group.folder))
+    .map((group) => {
+      try {
+        return { ...group, listing: newestSkillListing(DATA_DIR, group.id, 0) };
+      } catch (err) {
+        if (!(err instanceof UnknownListingFormat)) throw err;
+        unread.push(`WARNING ${group.folder}: not checked, its recorded list is in an unknown format`);
+        return { ...group, listing: null };
+      }
+    });
+  const impact = pluginListImpact(name, sources, policy, groups, ownEntries);
+  const over = impact.some((line) => line.startsWith('WARNING'));
+  return [
+    adds,
+    ...impact,
+    ...unread,
+    ...(over ? ['over the cap, agents lose texts: docs/workgroups.md#keeping-the-skill-list-short'] : []),
+  ];
+}
+
 async function main(): Promise<void> {
   const { target, exclude, deny: denyFlags, allow: allowFlags, host, dryRun, reportJson } = parseArgs();
+  if (!dryRun) requireInstall();
   const { name, dir } = resolvePluginDir(target);
 
   // The host step is planned here, from what this run would write, before it writes anything. Every check and read
@@ -635,8 +686,11 @@ async function main(): Promise<void> {
     }
   }
 
+  const skillList = skillListLines(name, dir, exclude);
   if (reportJson) {
-    console.log(JSON.stringify({ ...classification, optedOut, opencodeCreated, host: hostSteps, dryRun }, null, 2));
+    console.log(
+      JSON.stringify({ ...classification, optedOut, opencodeCreated, host: hostSteps, skillList, dryRun }, null, 2),
+    );
     return;
   }
 
@@ -665,6 +719,7 @@ async function main(): Promise<void> {
     `  portable skills:   ${portableSkills.length}${portableSkills.length ? ` (${portableSkills.join(', ')})` : ''}`,
   );
   console.log(`  skills mirrored:   opencode +${opencodeCreated}`);
+  console.log(`  skill list:        ${skillList.join('\n                     ')}`);
   console.log(
     `  Codex hooks:       ${codexHooks.events.length ? codexHooks.events.join(', ') : 'none'}${codexHooks.generated ? ' (generated)' : ''}${codexHooks.reason ? ` — ${codexHooks.reason}` : ''}`,
   );

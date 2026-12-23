@@ -12,6 +12,7 @@ import path from 'path';
 import chokidar from 'chokidar';
 
 import { syncCodexLocalMarketplacePluginCache, syncCodexSubagents } from './codex-sync.js';
+import { requireInstall } from './plugin-scopes.js';
 import { syncOpenCodeSubagents } from './opencode-sync.js';
 
 const HOME = os.homedir();
@@ -228,6 +229,7 @@ async function runSync(trigger: string): Promise<void> {
 }
 
 function main(): void {
+  requireInstall();
   log(`starting (debounce=${DEBOUNCE_MS}ms)`);
   log(`watching: ${WATCH_PATHS.join(', ')}`);
 

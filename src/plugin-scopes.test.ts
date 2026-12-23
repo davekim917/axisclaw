@@ -23,7 +23,10 @@ vi.mock('./log.js', () => ({
 import { validateExcludePlugins } from './plugin-exclusions.js';
 import {
   PLUGIN_SCOPES_POLICY_PATH,
+  loadPluginPolicy,
   loadPluginScopes,
+  packedPlugins,
+  parsePluginPolicy,
   parsePluginScopes,
   pluginAllowedForWorkgroup,
   scopedPluginNames,
@@ -118,5 +121,96 @@ describe('warnUnmatchedPluginScopes', () => {
     warnUnmatchedPluginScopes(scopes, ['real-plugin', 'shared-plugin']);
     expect(warn).toHaveBeenCalledTimes(1);
     expect(warn.mock.calls[0][1]).toMatchObject({ plugin: 'typo-plugin' });
+  });
+});
+
+describe('skills and packs in the policy', () => {
+  const root = path.dirname(DATA_DIR);
+  const pluginsRoot = path.join(root, 'plugins');
+  const skillsRoot = path.join(root, 'skills');
+  const packed = (packs: Record<string, string>) =>
+    packedPlugins(parsePluginPolicy(JSON.stringify({ version: 1, plugins: {}, packs })), { pluginsRoot, skillsRoot });
+
+  beforeEach(() => {
+    warn.mockClear();
+    fs.rmSync(root, { recursive: true, force: true });
+    fs.mkdirSync(path.join(pluginsRoot, 'vendor-kit', 'skills', 'one'), { recursive: true });
+    fs.mkdirSync(path.join(skillsRoot, 'kit'), { recursive: true });
+    fs.writeFileSync(
+      path.join(skillsRoot, 'kit', 'SKILL.md'),
+      '---\nname: kit\ndescription: d\nmetadata:\n  requires-plugin: vendor-kit\n---\n',
+    );
+  });
+
+  it('reads both optional keys, and a file without them scopes no skill and packs no plugin', () => {
+    writePolicy({ version: 1, plugins: {}, skills: { gate: ['client-wg'] }, packs: { 'vendor-kit': 'kit' } });
+    const policy = loadPluginPolicy();
+    expect([...(policy.skills.get('gate') ?? [])]).toEqual(['client-wg']);
+    expect([...policy.packs]).toEqual([['vendor-kit', 'kit']]);
+
+    writePolicy({ version: 1, plugins: {} });
+    expect(loadPluginPolicy()).toMatchObject({ skills: new Map(), packs: new Map() });
+  });
+
+  it.each([
+    ['a skill list that is not an array', { skills: { gate: 'client-wg' } }],
+    ['a pack that names no skill', { packs: { 'vendor-kit': '' } }],
+    ['a pack whose skill is a path', { packs: { 'vendor-kit': '../kit' } }],
+    ['packs that is not an object', { packs: ['vendor-kit'] }],
+    ['a null skills key, which must not read as "nothing scoped"', { skills: null }],
+    ['a scope on the skill that stands for a pack', { packs: { 'vendor-kit': 'kit' }, skills: { kit: ['client-wg'] } }],
+    ['bootstrap as a pack, which would withhold the guards', { packs: { bootstrap: 'kit' } }],
+  ])('throws on %s', (_label, extra) => {
+    expect(() => parsePluginPolicy(JSON.stringify({ version: 1, plugins: {}, ...extra }))).toThrow(
+      'Invalid plugin scope policy',
+    );
+  });
+
+  it('packs a plugin whose entry skill exists', () => {
+    expect(packed({ 'vendor-kit': 'kit' })).toEqual(['vendor-kit']);
+    expect(warn).not.toHaveBeenCalled();
+  });
+
+  it('keeps a plugin registered when only a person can start its entry skill', () => {
+    const typed = 'metadata:\n  requires-plugin: vendor-kit\ndisable-model-invocation: true\n';
+    fs.writeFileSync(path.join(skillsRoot, 'kit', 'SKILL.md'), `---\nname: kit\ndescription: d\n${typed}---\n`);
+    expect(packed({ 'vendor-kit': 'kit' })).toEqual([]);
+  });
+
+  it.each(['gone', 'other'])('keeps a plugin registered, and says so, when "%s" does not stand for it', (skill) => {
+    fs.mkdirSync(path.join(skillsRoot, 'other'));
+    fs.writeFileSync(path.join(skillsRoot, 'other', 'SKILL.md'), '---\nname: other\ndescription: d\n---\n');
+    expect(packed({ 'vendor-kit': skill })).toEqual([]);
+    expect(warn).toHaveBeenCalledWith(expect.any(String), expect.objectContaining({ plugin: 'vendor-kit' }));
+  });
+
+  it.each([
+    ['a hooks folder', 'hooks/hooks.json', '{}'],
+    ['hooks in its manifest', '.claude-plugin/plugin.json', '{"name":"k","hooks":"./h.json"}'],
+    ['hooks in its Codex manifest', '.codex-plugin/plugin.json', '{"name":"k","hooks":"./h.json"}'],
+    ['a tool server', '.mcp.json', '{}'],
+    ['a standing directive', 'always-on.md', 'rule'],
+    ['tool guards', 'nanoclaw-plugin.json', '{}'],
+    ['a sub-plugin with hooks', 'plugins/sub/hooks/hooks.json', '{}'],
+    ['a Codex-only sub-plugin with hooks', 'sub/.codex-plugin/plugin.json', '{"name":"s","hooks":{}}'],
+    ['declared subagents', '.claude-plugin/plugin.json', '{"name":"k","agents":"./a"}'],
+    ['subagents as deep as they are mirrored', 'a/b/c/agents/helper.md', '---\nname: helper\n---\n'],
+    ['a plugin its marketplace publishes from far down', 'a/b/c/d/e/f/hooks/hooks.json', '{}'],
+    ['a plugin its marketplace publishes from a hidden folder', '.agents/kit/hooks/hooks.json', '{}'],
+    ['anything, when a manifest does not parse', '.claude-plugin/plugin.json', '{'],
+  ])('keeps a plugin registered when packing it would drop %s', (_label, file, body) => {
+    const target = path.join(pluginsRoot, 'vendor-kit', file);
+    fs.mkdirSync(path.dirname(target), { recursive: true });
+    fs.writeFileSync(target, body);
+    expect(packed({ 'vendor-kit': 'kit' })).toEqual([]);
+    expect(warn).toHaveBeenCalledWith(expect.any(String), expect.objectContaining({ plugin: 'vendor-kit' }));
+  });
+
+  it('finds subagents in a folder that a hidden link reaches first', () => {
+    const plugin = path.join(pluginsRoot, 'vendor-kit');
+    fs.mkdirSync(path.join(plugin, 'agents'));
+    fs.writeFileSync(path.join(plugin, 'agents', 'helper.md'), '---\nname: helper\n---\n');
+    fs.symlinkSync('agents', path.join(plugin, '.agents'));
+    expect(packed({ 'vendor-kit': 'kit' })).toEqual([]);
   });
 });

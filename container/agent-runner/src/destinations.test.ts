@@ -132,6 +132,14 @@ describe('buildSystemPromptAddendum — multi-destination routing guidance', () 
     expect(prompt).not.toContain('fall back');
   });
 
+  it('gives a task report_problem only for when it has nowhere else to say it is blocked', () => {
+    seedDestination('casa', 'Casa', 'whatsapp', 'group1@fixture6.example.com');
+
+    const task = buildSystemPromptAddendum('Casa', { kind: 'task', taskId: 'weekly-report' });
+    expect(task).toMatch(/nowhere to say so, because the task carries no `from`[^\n]*muted, call `report_problem`/);
+    expect(buildSystemPromptAddendum('Casa')).not.toContain('report_problem');
+  });
+
   it('names every agent destination, plural, rather than a hardcoded example', () => {
     seedDestination('casa', 'Casa', 'whatsapp', 'group1@fixture6.example.com');
     seedAgentDestination('codex-sibling', 'Casa Codex', 'ag-a');

@@ -4,6 +4,8 @@
  */
 import type Database from 'better-sqlite3';
 
+import { RECALL_EPOCH_SQL, RECALL_PROVIDER_SQL } from '../content-indexes.js';
+
 export interface ProviderRecallState {
   contextEpoch: number;
   hasContinuation: boolean;
@@ -73,16 +75,16 @@ export function hasMatchingBootstrapRecall(
         `SELECT 1
            FROM messages_in
           WHERE kind = 'system'
+            AND ${RECALL_PROVIDER_SQL} = ?
+            AND ${RECALL_EPOCH_SQL} = ?
             AND id LIKE 'recall-%'
             AND (? IS NULL OR id <> ?)
             AND status NOT IN ('failed', 'cancelled')
             AND json_valid(content)
             AND json_extract(content, '$.subtype') = 'recall_context'
-            AND json_extract(content, '$.provider') = ?
-            AND json_extract(content, '$.contextEpoch') = ?
             AND json_type(content, '$.trustedCapabilities') = 'object'
           LIMIT 1`,
       )
-      .get(excludeRecallId, excludeRecallId, provider, contextEpoch) !== undefined
+      .get(provider, contextEpoch, excludeRecallId, excludeRecallId) !== undefined
   );
 }

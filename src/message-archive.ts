@@ -461,16 +461,14 @@ function archiveFtsTerms(query: string, dropped: RegExp): string[] {
 
 const quotedFtsTerm = (term: string) => `"${term.replaceAll('"', '""')}"`;
 
-/** FTS5 query shape shared with the container thread-search tool: OR quoted, non-trivial tokens. */
-export function sanitizeArchiveFtsQuery(query: string): string {
-  return archiveFtsTerms(query, /[^\p{L}\p{N}_\s-]/gu)
-    .map(quotedFtsTerm)
-    .join(' OR ');
+/** FTS5 phrases of the non-trivial tokens. ORed together they are the query the container's thread-search tool sends. */
+export function archiveEvidenceTerms(query: string): string[] {
+  return archiveFtsTerms(query, /[^\p{L}\p{N}_\s-]/gu).map(quotedFtsTerm);
 }
 
 /**
  * Every term in one message body, never its sender. A search box narrows as it gets longer, so terms AND where
- * `sanitizeArchiveFtsQuery` ORs them, and the last term is a prefix because it is the one still being typed. Empty when
+ * `searchArchiveEvidence` ORs them, and the last term is a prefix because it is the one still being typed. Empty when
  * nothing searchable is left.
  */
 export function archiveTextMatch(query: string): string {
@@ -539,15 +537,17 @@ export function latestHumanMessage(input: {
 }): { senderId: string; sentAt: string } | null {
   if (input.channelTypes.length === 0) return null;
   const named = input.threads.filter((t): t is string => t !== null);
-  // One branch per thread shape, so each keeps idx_archive_channel's thread_id column.
+  // One branch per thread shape, so each keeps idx_archive_channel's thread_id column. The index is named because this
+  // database keeps no planner statistics, and without them SQLite prefers idx_archive_message, which reads every message
+  // of the channel.
   const branches = [
     ...(named.length ? [`thread_id IN (${named.map(() => '?').join(',')})`] : []),
     ...(input.threads.includes(null) ? ['thread_id IS NULL', "thread_id = ''"] : []),
   ];
   if (branches.length === 0) return null;
   const select = (thread: string) =>
-    `SELECT sender_id, sent_at
-       FROM messages_archive
+    `SELECT sender_id, sent_at, rowid AS written
+       FROM messages_archive INDEXED BY idx_archive_channel
       WHERE channel_type IN (${input.channelTypes.map(() => '?').join(',')})
         AND platform_id = ?
         AND ${thread}
@@ -558,7 +558,7 @@ export function latestHumanMessage(input: {
         AND (? IS NULL OR julianday(sent_at) <= julianday(?))`;
   const window = [input.after ?? null, input.after ?? null, input.atOrBefore ?? null, input.atOrBefore ?? null];
   const rows = openDb()
-    .prepare(`${branches.map(select).join(' UNION ALL ')} ORDER BY sent_at DESC`)
+    .prepare(`${branches.map(select).join(' UNION ALL ')} ORDER BY sent_at DESC, written DESC`)
     .iterate(
       ...branches.flatMap((branch) => [
         ...input.channelTypes,
@@ -762,9 +762,9 @@ export function searchArchiveEvidence(input: {
 }): ArchiveEvidenceRow[] {
   const db = openDb();
   assertArchiveSearchReady(db);
-  const fts = sanitizeArchiveFtsQuery(input.query);
-  if (!fts || input.candidateLimit <= 0) return [];
-  const search = { ...input, fts, candidateLimit: Math.max(1, Math.floor(input.candidateLimit)) };
+  const terms = archiveEvidenceTerms(input.query);
+  if (terms.length === 0 || input.candidateLimit <= 0) return [];
+  const search = { ...input, terms, candidateLimit: Math.max(1, Math.floor(input.candidateLimit)) };
   const rows = searchTenant(db, search);
   return rows.map((row) => rankedEvidence(row, input.currentMessagingGroupId, input.currentThreadId));
 }
@@ -823,56 +823,161 @@ export function archiveCopiesOf(input: {
 
 interface EvidenceSearch {
   tenantKey: string;
-  fts: string;
+  terms: string[];
   currentMessagingGroupId: string | null;
   currentThreadId: string | null;
   currentNormalizedContent: string;
   candidateLimit: number;
 }
 
+/** A word in more messages than this says little about which of them matter, and its hits take most of the search. */
+const COMMON_SHARE = 0.05;
+/** Up to this many hits cost little, so no word is common in a small archive. */
+const COMMON_MIN_HITS = 2_000;
+
+const inBody = (fts: string): string => `{text sender_name} : (${fts})`;
+
+/** The terms that are not common; when every term found at all is, the rarest one. */
+function tellingTerms(db: Database.Database, table: string, terms: string[]): string[] {
+  const messages = db.prepare(`SELECT count(*) FROM ${table}_docsize`).pluck().get() as number;
+  const most = Math.max(COMMON_MIN_HITS, Math.floor(messages * COMMON_SHARE));
+  // Bounded: counting every hit of every term takes as long as the search for the telling ones.
+  const count = db.prepare(`SELECT count(*) FROM (SELECT 1 FROM ${table} WHERE ${table} MATCH ? LIMIT ?)`).pluck();
+  const hitsOf = (term: string, limit: number) => count.get(inBody(term), limit) as number;
+  const counted = terms.map((term) => ({ term, hits: hitsOf(term, most + 1) }));
+  const telling = counted.filter(({ hits }) => hits > 0 && hits <= most);
+  if (telling.length > 0) return telling.map(({ term }) => term);
+  const [rarest] = counted
+    .filter(({ hits }) => hits > most)
+    .map(({ term }) => ({ term, hits: hitsOf(term, messages) }))
+    .sort((a, b) => a.hits - b.hits);
+  return rarest ? [rarest.term] : [];
+}
+
+interface ScoredRow {
+  rowid: number;
+  score: number;
+}
+
+/** How many hits are widened to their copies at a time, best first, until there are enough. */
+const HITS_PER_READ = 200;
+
+/**
+ * The rows that can hold a copy of a message in the current thread, in order, found from the thread's own rows by
+ * index.
+ */
+function rowsNearThread(db: Database.Database, input: EvidenceSearch): number[] {
+  if (input.currentThreadId !== null) {
+    // Copies in a thread share it. Its index leads with the agent group, so this steps through the groups there are.
+    const inThread = db.prepare(
+      `WITH RECURSIVE agent(id) AS (
+         SELECT MIN(agent_group_id) FROM messages_archive
+         UNION ALL
+         SELECT (SELECT MIN(agent_group_id) FROM messages_archive WHERE agent_group_id > agent.id)
+           FROM agent WHERE agent.id IS NOT NULL
+       )
+       SELECT m.rowid FROM agent CROSS JOIN messages_archive m
+           ON m.agent_group_id = agent.id AND m.thread_id = ?`,
+    );
+    return (inThread.pluck().all(input.currentThreadId) as number[]).sort((a, b) => a - b);
+  }
+  // Copies of a channel's own messages differ in messaging group, but share its platform id and their time.
+  const copies = db.prepare(
+    `SELECT copy.rowid
+       FROM (SELECT DISTINCT platform_id, sent_at FROM messages_archive
+              WHERE messaging_group_id = ? AND thread_id IS NULL) own
+      CROSS JOIN messages_archive copy ON copy.platform_id IS own.platform_id AND copy.sent_at = own.sent_at`,
+  );
+  return (copies.pluck().all(input.currentMessagingGroupId) as number[]).sort((a, b) => a - b);
+}
+
 /**
  * A tenant's table indexes one copy of each message archived for it, so a hit is widened back to every copy recorded
- * with it there, and to no copy archived for another tenant.
+ * with it there, and to no copy archived for another tenant. Copies in the current thread come first, then the best
+ * scores; rowid completes the sort key so the rows that survive the cut are ours to choose, not the planner's.
  */
 function searchTenant(db: Database.Database, input: EvidenceSearch): ArchiveSqlRow[] {
   const partitionId = searchablePartitionId(db, input.tenantKey);
   if (partitionId === undefined) return [];
   const table = archiveSearchTable(partitionId);
-  const hits = `SELECT rowid AS rowid, bm25(${table}, 1.0, 1.0, 0.0) AS score FROM ${table} WHERE ${table} MATCH @fts`;
+  const scored = `SELECT rowid AS rowid, bm25(${table}, 1.0, 1.0, 0.0) AS score FROM ${table} WHERE ${table} MATCH ?`;
+
+  const readCopies = db.prepare(
+    `SELECT hit.key AS hit,
+            copy.rowid AS rowid,
+            CASE
+              WHEN (@thread IS NOT NULL AND copy.thread_id = @thread)
+                OR (@thread IS NULL AND copy.messaging_group_id = @messagingGroup AND copy.thread_id IS NULL)
+              THEN 1 ELSE 0
+            END AS current
+       FROM json_each(@hits) hit
+       CROSS JOIN messages_archive hit_row ON hit_row.rowid = hit.value
+       CROSS JOIN messages_archive copy ON ${archiveDedupMatch('copy', 'hit_row')}
+       CROSS JOIN archive_search_rows placed ON placed.row_id = copy.rowid AND placed.partition_id = @partition`,
+  );
+  /** The `wanted` best copies of `hits`, which are in score order, that are (or are not) in the current thread. */
+  const bestCopies = (hits: ScoredRow[], current: 0 | 1, wanted: number): ScoredRow[] => {
+    let found: ScoredRow[] = [];
+    for (let at = 0; at < hits.length; at += HITS_PER_READ) {
+      // A hit that ties with the last one wanted can still win on rowid.
+      const last = found[wanted - 1];
+      if (last && hits[at]!.score > last.score) break;
+      const batch = hits.slice(at, at + HITS_PER_READ);
+      const copies = readCopies.all({
+        hits: JSON.stringify(batch.map((hit) => hit.rowid)),
+        thread: input.currentThreadId,
+        messagingGroup: input.currentMessagingGroupId,
+        partition: partitionId,
+      }) as Array<{ hit: number; rowid: number; current: number }>;
+      for (const copy of copies) {
+        if (copy.current === current) found.push({ rowid: copy.rowid, score: batch[copy.hit]!.score });
+      }
+      found = found.sort((a, b) => a.score - b.score || a.rowid - b.rowid).slice(0, wanted);
+    }
+    return found;
+  };
+
+  const cut = input.candidateLimit * 8;
+  // Every word counts for the thread's own messages: they come first, and only they are scored here.
+  const near = rowsNearThread(db, input);
+  const nearHits =
+    near.length === 0
+      ? []
+      : (db
+          .prepare(`${scored} AND rowid BETWEEN ? AND ? AND +rowid IN (SELECT value FROM json_each(?)) ORDER BY score`)
+          // FTS5 ignores a bound that is not an integer, and better-sqlite3 binds a JS number as REAL.
+          .all(
+            inBody(input.terms.join(' OR ')),
+            BigInt(near[0]!),
+            BigInt(near.at(-1)!),
+            JSON.stringify(near),
+          ) as ScoredRow[]);
+  const inThread = bestCopies(nearHits, 1, cut);
+  const room = cut - inThread.length;
+  const telling = room > 0 ? tellingTerms(db, table, input.terms) : [];
+  const hits =
+    telling.length === 0
+      ? []
+      : (db.prepare(`${scored} ORDER BY score`).all(inBody(telling.join(' OR '))) as ScoredRow[]);
+  const elsewhere = bestCopies(hits, 0, room);
+  // Numbered, not sent as scores: a score may not survive the trip through JSON exactly, and ties must stay ties.
+  let place = 0;
+  const places = [inThread, elsewhere].flatMap((copies) =>
+    copies.map((copy, at) => [copy.rowid, at > 0 && copies[at - 1]!.score === copy.score ? place : ++place]),
+  );
   return db
     .prepare(
-      `WITH hits AS MATERIALIZED (${hits}),
-       matches AS MATERIALIZED (
-         SELECT copy.rowid AS rowid,
-                hits.score AS score,
-                CASE
-                  WHEN (@thread IS NOT NULL AND copy.thread_id = @thread)
-                    OR (@thread IS NULL AND copy.messaging_group_id = @messagingGroup AND copy.thread_id IS NULL)
-                  THEN 0 ELSE 1
-                END AS current_rank
-           FROM hits
-           JOIN messages_archive hit_row ON hit_row.rowid = hits.rowid
-           JOIN messages_archive copy ON ${archiveDedupMatch('copy', 'hit_row')}
-           JOIN archive_search_rows placed ON placed.row_id = copy.rowid AND placed.partition_id = @partition
-          -- rowid completes the sort key so the rows that survive the cut are ours to choose, not the planner's.
-          ORDER BY current_rank ASC, score ASC, copy.rowid ASC
-          LIMIT @inner
-       )
-       SELECT a.id, a.agent_group_id, a.messaging_group_id, a.channel_type,
+      `SELECT a.id, a.agent_group_id, a.messaging_group_id, a.channel_type,
               a.channel_name, a.platform_id, a.thread_id, a.role, a.sender_id,
               a.sender_name, a.text, a.sent_at
-         FROM messages_archive a
-         JOIN matches m ON m.rowid = a.rowid
+         FROM json_each(@places) m
+         CROSS JOIN messages_archive a ON a.rowid = json_extract(m.value, '$[0]')
         WHERE trim(a.text) <> trim(@current)
-        ORDER BY m.current_rank ASC, m.score ASC, a.sent_at DESC, a.id ASC
+        ORDER BY json_extract(m.value, '$[1]') ASC, a.sent_at DESC, a.id ASC
         LIMIT @limit`,
     )
     .all({
-      fts: `{text sender_name} : (${input.fts})`,
-      thread: input.currentThreadId,
-      messagingGroup: input.currentMessagingGroupId,
-      partition: partitionId,
-      inner: input.candidateLimit * 8,
+      places: JSON.stringify(places),
       current: input.currentNormalizedContent,
       limit: input.candidateLimit,
     }) as ArchiveSqlRow[];

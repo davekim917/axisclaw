@@ -346,7 +346,7 @@ function snowflakeLaneUse(lanes: Array<{ target: string; roles: string[] }>): st
   );
 }
 
-/** Where a production change goes when Render's protected environments refuse it to the agents' own key. */
+/** Where a production change goes, whether or not Render would accept it from the agents' own key. */
 function renderProdRouting(agentGroupId: string): string {
   return targetsFor(agentGroupId, 'render')
     .map((t) => {
@@ -375,7 +375,7 @@ function renderProdRouting(agentGroupId: string): string {
         ...(deploys ? [`a deploy of ${deploys}`] : []),
         'an auto-deploy toggle',
       ].join(', ');
-      return ` Production (${names}): your key ${ownDeploys ? `deploys ${ownDeploys} and ` : ''}reads status, events and logs. ${writes}, a custom domain or routes go through \`propose_render_change\` with target \`${t.id}\` (a named approver approves a card; batch the calls of one decision, such as several jobs, into one request).${jobsBlocked} Env reads go through \`render_env_read\` (secret values masked); for the database use the scoped login in your \`RENDER_PG_URL_*\` variables, never the owner connection string from Render. Deleting, suspending or creating services or databases, and any other setting, are dashboard steps for a human.`;
+      return ` Production (${names}): your own key is there only for ${ownDeploys ? `deploying ${ownDeploys} and ` : ''}reading status, events and logs, even where Render accepts more from it. ${writes}, a custom domain or routes go through \`propose_render_change\` with target \`${t.id}\` (a named approver approves a card; batch the calls of one decision, such as several jobs, into one request).${jobsBlocked} Env reads go through \`render_env_read\` (secret values masked); for the database use the scoped login in your \`RENDER_PG_URL_*\` variables, never the owner connection string from Render. Deleting, suspending or creating services or databases, and any other setting, are dashboard steps for a human.`;
     })
     .join('');
 }

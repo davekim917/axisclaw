@@ -241,6 +241,29 @@ describe('ensureFreshContextBootstrap', () => {
     for (const service of services) expect(result).toContain(`mcp__${service.mcpNamespace.slice(5, -3)}__*`);
   });
 
+  it('fits the widest roster the host allows and a full index in what one Claude hook delivers', () => {
+    const howToUse = 'h'.repeat(822);
+    const services = Array.from({ length: 28 }, (_, index) => ({
+      name: `Service ${index}`,
+      mcpNamespace: `mcp__service-${index}__*`,
+      summary: 's'.repeat(100),
+    }));
+    const roster = { agentGroupId: 'agent-a', howToUse, services };
+    // PRE_TURN_BOUNDS.capabilityRosterChars, which src/capabilities.test.ts holds the real roster to.
+    expect(
+      JSON.stringify(services.map((s) => ({ name: s.name, via: s.mcpNamespace, use: s.summary }))).length + 822,
+    ).toBeGreaterThan(5_200);
+    fs.writeFileSync(CAPABILITIES, JSON.stringify({ session: roster }));
+    fs.writeFileSync(INDEX, `# Canon\n${'i'.repeat(2_480)}\nLAST LINE`);
+
+    const result = ensureFreshContextBootstrap('', { capabilities: CAPABILITIES, index: INDEX }, 10_000).trimEnd();
+
+    expect(result.length).toBeLessThanOrEqual(10_000);
+    expect(result).not.toContain('truncated');
+    expect(result).toContain('LAST LINE');
+    expect(result).toContain('Service 27');
+  });
+
   it('reports when runner-side capability bounding drops services', () => {
     // Past MAX_CAPABILITY_SERVICES (32), so the count limit fires. It used to
     // be exactly 32 and leant on the byte bound, which a host-accepted roster

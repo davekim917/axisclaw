@@ -64,12 +64,13 @@ export function operatorAlertLength(rawText: string): number {
 
 /**
  * `requireCompleteDelivery`: a split alert whose continuation fails counts as undelivered instead of resolving with
- * the first part's id. For a caller that records which items the alert carried.
+ * the first part's id. For a caller that records which items the alert carried. `ownersOnly`: no failover to an
+ * admin, for text from a group that answers its owner alone.
  */
 export async function notifyOperators(
   rawText: string,
   context: Record<string, unknown> = {},
-  opts: { requireCompleteDelivery?: boolean } = {},
+  opts: { requireCompleteDelivery?: boolean; ownersOnly?: boolean } = {},
 ): Promise<boolean> {
   // Alerts quote failed output; `adapter.deliver` bypasses delivery.ts's scrubber, so scrub here.
   const text = `${HOST_NOTICE_HEADER}\n${scrubSecrets(rawText)}`;
@@ -89,6 +90,7 @@ export async function notifyOperators(
           GROUP BY user_id
           ORDER BY priority, user_id`,
     );
+    if (opts.ownersOnly) recipients = recipients.filter((r) => r.priority === 0);
   } catch (err) {
     log.warn('operator-alert: cannot resolve recipients; alert undelivered', { ...context, err, text });
     return false;

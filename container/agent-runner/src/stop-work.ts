@@ -116,7 +116,7 @@ function isPersonMessage(m: MessageInRow): boolean {
     return false;
   }
   // A card click is relayed by the host, but the answer in it is a person's.
-  if (content.origin === 'host') return content.event === 'choice_response';
+  if (content.origin === 'host') return content.event === 'choice_response' || content.event === 'question_response';
   if (m.channel_type === 'agent') return false;
   return content.sender !== 'system' && content.senderId !== 'system';
 }

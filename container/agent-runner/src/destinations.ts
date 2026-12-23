@@ -210,7 +210,7 @@ function buildDestinationsSection(mode: SessionMode, structuredReporting: boolea
 
   if (mode.kind === 'task') {
     lines.push(
-      'This is an isolated task run with no attached chat. Only notify someone when the task asks you to. For a user-visible message, call `send_message` with an explicit named destination and purpose; for a file, call `send_file` with `to`. Always pass the explicit named destination.',
+      'This is an isolated task run with no attached chat. Only notify someone when the task asks you to, or when you are blocked, as below. For a user-visible message, call `send_message` with an explicit named destination and purpose; for a file, call `send_file` with `to`. Always pass the explicit named destination.',
     );
 
     // A task run has no `here`; without this steer the agent escalates into a sibling agent, which reaches no person.
@@ -239,6 +239,8 @@ function buildDestinationsSection(mode: SessionMode, structuredReporting: boolea
     }
 
     lines.push(
+      '',
+      'If something only a person can fix stops this run and it has nowhere to say so, because the task carries no `from` or its posts are refused as muted, call `report_problem`: it messages the operator.',
       '',
       `Your final output is not sent to the user. End with a concise work-log summary. It is recorded automatically in \`tasks/${mode.taskId}.md\`. Read that file when you need context from earlier runs. Use \`ncl tasks append-log --msg "…"\` only for optional mid-run notes.`,
     );

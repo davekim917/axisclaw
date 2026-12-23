@@ -1141,6 +1141,28 @@ export async function updateContainerConfig(
 }
 
 /**
+ * Drops `tag` from both stores, from each only when it names that tag: an image chosen by hand in one stays while the
+ * other still names the generated one. Resolves whether either did.
+ */
+export async function dropImageTag(agentGroupId: string, folder: string, tag: string): Promise<boolean> {
+  let dropped = false;
+  await updateContainerConfig(
+    folder,
+    (config) => {
+      if (config.imageTag !== tag) return;
+      delete config.imageTag;
+      dropped = true;
+    },
+    async () => {
+      if ((await getContainerConfig(agentGroupId))?.image_tag !== tag) return;
+      await updateContainerConfigScalars(agentGroupId, { image_tag: null });
+      dropped = true;
+    },
+  );
+  return dropped;
+}
+
+/**
  * Write scalar config to both stores: the runtime fields to container.json, which the spawn and runner read, and
  * every field to the `container_configs` projection. THE FILE COMMITS FIRST: if one write fails, file-ahead is the
  * recoverable disagreement (the container boots what was asked; the flag vocabulary lags until a re-run), while

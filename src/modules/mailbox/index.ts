@@ -206,7 +206,7 @@ import {
 import {
   countRecoveryAttemptsSinceRealInbound,
   hasDueRecoveryWake,
-  hasNonStatusReplyTo,
+  hasAnswerTo,
   latestInboundTimestamp,
   latestOutboundChat,
   latestOutboundTimestamp,
@@ -255,6 +255,8 @@ export {
   migrateInboundDbToHostDir,
   resolveInboundDbPath,
 } from './host-inbound.js';
+
+export { indexLargeInboundDbs } from './content-indexes.js';
 
 /** Read-only session access for operator surfaces; see read-only.ts. */
 export { readSessionInbound, readSessionOutbound } from './read-only.js';
@@ -533,7 +535,7 @@ export interface NanoclawMailboxSession extends MailboxSession {
   markInboundCompletedIfPending(messageId: string): void;
   outboundHasContentLike(marker: string): boolean;
   outboundHasRecentContentLike(marker: string, withinSeconds: number): boolean;
-  hasNonStatusReplyTo(messageId: string): boolean;
+  hasAnswerTo(messageId: string, processAfter: string | null): boolean;
   /** The fork's `MAX(seq) + 2` direct write; opens the writable outbound handle. */
   writeOutboundDirect(message: DirectOutboundRow): void;
 }
@@ -1011,6 +1013,7 @@ function forkOps(
     outboundHasContentLike: (marker) => readOutbound(false, (outbound) => outboundHasContentLike(outbound, marker)),
     outboundHasRecentContentLike: (marker, withinSeconds) =>
       readOutbound(false, (outbound) => outboundHasRecentContentLike(outbound, marker, withinSeconds)),
-    hasNonStatusReplyTo: (messageId) => readOutbound(false, (outbound) => hasNonStatusReplyTo(outbound, messageId)),
+    hasAnswerTo: (messageId, processAfter) =>
+      readOutbound(false, (outbound) => hasAnswerTo(outbound, messageId, processAfter)),
   };
 }

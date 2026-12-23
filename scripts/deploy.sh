@@ -428,12 +428,19 @@ if ! pnpm run -s check:dependency-links >> "$LOG" 2>&1; then
 fi
 
 write_status "running" "build" ""
-# `build` is bare `tsc` — it never prunes dist/. A renamed or deleted source
+# `build` is bare `tsc` — it never prunes its output. A renamed or deleted source
 # file leaves an orphan .js behind that the service (ExecStart runs
-# dist/index.js) still resolves at runtime. Clean first.
-rm -rf dist
+# dist/index.js) still resolves at runtime. So build into an empty directory,
+# and only then put it in dist/'s place: the running service and other jobs on
+# the host import from dist/ during the minutes a build takes.
+build_dist() {
+  rm -rf dist.next dist.old || return 1
+  BUILD_DIR=dist.next pnpm run build --outDir dist.next || return 1
+  mv dist dist.old && mv dist.next dist || return 1
+  rm -rf dist.old
+}
 
-if ! pnpm run build >> "$LOG" 2>&1; then
+if ! build_dist >> "$LOG" 2>&1; then
   write_status "failed" "build" "TypeScript build failed"
   exit 1
 fi
@@ -705,7 +712,8 @@ if [ "$CANDIDATE_BUILT" = "1" ]; then
     exit 1
   fi
 fi
-MIGRATION_CHANGES=$(git diff --name-only "$PRE_COMMIT" HEAD -- src/db/migrations/ 2>/dev/null)
+MIGRATION_CHANGES=$(git diff --name-only "$PRE_COMMIT" HEAD -- src/db/migrations/ \
+  ':(exclude,glob)src/db/migrations/**/*.test.ts' ':(exclude)src/db/migrations/__fixtures__/' 2>/dev/null)
 if tracked_changes; then
   write_status "failed" "pre-restart" "tracked source changed during deploy — restart refused to preserve customizations"
   exit 1

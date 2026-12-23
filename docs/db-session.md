@@ -92,6 +92,8 @@ CREATE TABLE messages_in (
 CREATE INDEX idx_messages_in_series ON messages_in(series_id);
 CREATE INDEX idx_messages_in_status ON messages_in(status, id);
 CREATE INDEX idx_messages_in_recurring ON messages_in(status) WHERE recurrence IS NOT NULL;
+-- Files of 16 MB and more also get two indexes on values inside `content`, built by the storage worker
+-- (src/modules/mailbox/content-indexes.ts): idx_messages_in_task_origin and idx_messages_in_recall_epoch.
 ```
 
 Content shapes: see [api-details.md §Session DB Schema Details](api-details.md#session-db-schema-details).

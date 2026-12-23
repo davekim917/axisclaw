@@ -23,15 +23,22 @@ import { findByName, getAllDestinations } from '../destinations.js';
 import { getMessageIdBySeq, getRoutingBySeq, writeMessageOut } from '../db/messages-out.js';
 import { chatBudgetExhausted, isChatMuted } from '../modules/mailbox/index.js';
 
-// Edits and reactions stay allowed past the chat budget: amending the sent message is the sanctioned escape hatch.
+const STILL_ALLOWED =
+  'Messages to another agent, request_choice, escalate_to_owner and, for a muted task that is blocked, report_problem still work. Do not look for another way to post.';
+
 export function chatSendDenial(): string | null {
   if (isChatMuted()) {
-    return 'Chat sends are disabled for this task (muteChat). Alerts go through the outbox file contract; your completion report goes in the ledger.';
+    return `Nothing was sent. Chat sends are disabled for this task (mute_chat). Put what you found where the task tells you to; your final text goes to the run log. ${STILL_ALLOWED}`;
   }
   if (chatBudgetExhausted()) {
-    return 'The per-turn chat send budget for this scheduled task is used up. Do not post follow-up or summary messages. If something essential is missing, amend the message you already sent with edit_message.';
+    return `Nothing was sent. This task has used up its chat posts for this turn (chat_limit). Do not post follow-ups or summaries. If something essential is missing, add it to the message you already sent with edit_message. ${STILL_ALLOWED}`;
   }
   return null;
+}
+
+/** For a write the budget refused after `chatSendDenial` had passed: another send took the last post in between. */
+export function refusedByBudget() {
+  return err(chatSendDenial() ?? 'Nothing was sent: this task had no chat posts left.');
 }
 import { getCurrentInReplyTo } from '../db/session-state.js';
 import { withStatusSubtext } from '../turn-status.js';
@@ -103,8 +110,8 @@ export function readAgyGeneratedImage(
 }
 const SEND_FILE_ACK_TIMEOUT_MS = 30_000;
 
-// Content-hash dedup: browser-driver agents often send the same snapshot repeatedly. Per-container.
-const sentFileHashes = new Map<string, string>();
+// Dedup by content and requested route: browser-driver agents often send the same snapshot repeatedly. Per-container.
+const sentFiles = new Map<string, string>();
 
 // The prefix set is send_file's security boundary. Match on a path-separator boundary so a lookalike
 // (/workspace/workgroup-evil) cannot satisfy /workspace/workgroup. Mirrors poll-loop.ts's isAllowedFileEventPath.
@@ -383,7 +390,7 @@ export const sendMessage: McpToolDefinition = {
     }
     const internal = policy && purpose === 'progress';
     const id = generateId();
-    const denial = internal ? null : chatSendDenial();
+    const denial = internal || routing.channel_type === 'agent' ? null : chatSendDenial();
     if (denial) return err(denial);
     const seq = await writeMessageOut(
       withStatusSubtext({
@@ -412,10 +419,7 @@ export const sendMessage: McpToolDefinition = {
       }),
     );
 
-    if (seq < 0)
-      return err(
-        'Message was not queued: chat budget or mute rejected it. Use the existing authorized outbox/card route where required.',
-      );
+    if (seq < 0) return refusedByBudget();
     if (internal) return ok(`Recorded internally (id: ${seq}); no channel message was sent.`);
     if (policy && purpose === 'outcome') {
       const ack = await awaitDeliveryAck(id, 5000);
@@ -451,6 +455,10 @@ export const sendFile: McpToolDefinition = {
           type: 'string',
           description: 'Optional 64-character lowercase hex SHA-256; refuses to send if the opened file bytes differ.',
         },
+        resend: {
+          type: 'boolean',
+          description: 'Send a file again to a place it already went to. Without it, identical content is refused there.',
+        },
       },
       required: ['path'],
     },
@@ -480,11 +488,10 @@ export const sendFile: McpToolDefinition = {
     const cont = parseContinueThread(args.continue_thread, key.threadKey);
     if ('error' in cont) return err(cont.error);
 
-    const denial = chatSendDenial();
-    if (denial) return err(denial);
-
     const routing = resolveRouting(args.to as string | undefined, key.threadKey !== null);
     if ('error' in routing) return err(routing.error);
+    const denial = routing.channel_type === 'agent' ? null : chatSendDenial();
+    if (denial) return err(denial);
 
     const resolvedPath = path.isAbsolute(filePath) ? filePath : path.resolve('/workspace/agent', filePath);
     if (!fs.existsSync(resolvedPath)) return err(`File not found: ${filePath}`);
@@ -527,10 +534,12 @@ export const sendFile: McpToolDefinition = {
         `Digest mismatch for "${filename}": file hashes to ${contentHash.slice(0, 12)}, expected ${expectedSha256.slice(0, 12)}. NOT sent.`,
       );
     }
-    const prior = sentFileHashes.get(contentHash);
-    if (prior) {
+    const threadKey = routing.channel_type === 'agent' ? null : key.threadKey;
+    const sentKey = [routing.channel_type, routing.platform_id, routing.thread_id, threadKey, contentHash].join();
+    const prior = sentFiles.get(sentKey);
+    if (prior && args.resend !== true) {
       return err(
-        `Duplicate content: "${filename}" is identical to previously sent "${prior}". NOT sent. If this is a browser screenshot, the page likely hasn't changed — navigate or wait for re-render, then re-capture.`,
+        `Duplicate content: "${filename}" is identical to "${prior}", already sent or queued to ${routing.resolvedName}. NOT sent. To send it again on purpose, pass resend: true. If this is a browser screenshot, the page likely hasn't changed — navigate or wait for re-render, then re-capture.`,
       );
     }
 
@@ -539,7 +548,7 @@ export const sendFile: McpToolDefinition = {
     fs.mkdirSync(outboxDir, { recursive: true });
     fs.writeFileSync(path.join(outboxDir, filename), fileContent);
 
-    await writeMessageOut(
+    const seq = await writeMessageOut(
       withStatusSubtext({
         id,
         in_reply_to: getCurrentInReplyTo(),
@@ -562,19 +571,20 @@ export const sendFile: McpToolDefinition = {
       }),
     );
 
+    if (seq < 0) return refusedByBudget();
     log(`send_file: ${id} → ${routing.resolvedName} (${filename}), awaiting host ack`);
 
     // Wait for the host's delivery ack, or uploads that silently failed (scope, size) would report success.
     const ack = await awaitDeliveryAck(id, SEND_FILE_ACK_TIMEOUT_MS);
     if (!ack) {
       // The upload may already have reached the platform, so dedupe a retry.
-      sentFileHashes.set(contentHash, filename);
+      sentFiles.set(sentKey, filename);
       return ok(
         `File "${filename}" queued for ${routing.resolvedName} (id: ${id}) — delivery unconfirmed (host did not respond within ${SEND_FILE_ACK_TIMEOUT_MS / 1000}s).`,
       );
     }
     if (ack.status === 'delivered') {
-      sentFileHashes.set(contentHash, filename);
+      sentFiles.set(sentKey, filename);
       return ok(
         `File "${filename}" delivered to ${routing.resolvedName} (id: ${id}${ack.platformMessageId ? `, platform_message_id: ${ack.platformMessageId}` : ''}).`,
       );

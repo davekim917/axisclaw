@@ -194,6 +194,35 @@ describe('thread-search workgroup-pooled tests', () => {
     expect(result.isError).toBeFalsy();
   });
 
+  it.each([
+    ['its own', 'https://discord.com/channels/111/333'],
+    ['a message in it', 'https://discord.com/channels/111/333/444'],
+    ['the message it was opened on', 'https://discord.com/channels/111/222/333'],
+  ])('loads a Discord thread from the link of %s', async (_what, url) => {
+    for (const [id, thread] of [
+      ['wanted', '333'],
+      ['another', '555'],
+    ]) {
+      insertMsg(sharedDb, {
+        id,
+        agent_group_id: 'ag-self',
+        channel_type: 'discord-gardener',
+        platform_id: 'discord:111:222',
+        thread_id: `discord:111:222:${thread}`,
+        role: 'user',
+        sender_name: 'rae',
+        text: `${id} thread`,
+        sent_at: '2024-01-01T10:00:00Z',
+        channel_name: 'beds',
+      });
+    }
+
+    const text = getText(await resolveThreadLinkTool.handler({ url }));
+
+    expect(text).toContain('rae: wanted thread');
+    expect(text).not.toContain('another thread');
+  });
+
   // -----------------------------------------------------------------------
   // D2.2: search_threads returns matches from both sibling agent_groups
   // -----------------------------------------------------------------------

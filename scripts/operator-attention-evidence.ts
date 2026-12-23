@@ -11,7 +11,14 @@ import path from 'node:path';
 
 /* eslint-disable no-catch-all/no-catch-all -- malformed or unreadable evidence must become an explicit incomplete-coverage record, never a guessed count */
 import { resolveInboundDbPath } from '../src/modules/mailbox/host-inbound.js';
-import { computeWeeklyReport, findFollowUp, findRevert, isoWeekKey, type PullRequestData } from './review-outcomes.js';
+import {
+  findFollowUp,
+  findRevert,
+  isoWeekDateRange,
+  isoWeekKey,
+  MS_PER_DAY,
+  type PullRequestData,
+} from './review-outcomes.js';
 
 const DEFAULT_SAMPLE_LIMIT = 10;
 const DEFAULT_FOLLOWUP_DAYS = 14;
@@ -491,25 +498,26 @@ function scanSession(input: {
         if (controls?.muteChat) input.counters.mutedChatTaskRowsConfigured += 1;
         continue;
       }
+      // The host writes an answer as kind 'chat'; rows from before that change are kind 'system'.
+      const envelope = safeJson(row.content);
+      if (envelope && isQuestionResponseEnvelope(envelope)) {
+        input.counters.questionResponseCandidates += 1;
+        appendSample(
+          input.samples,
+          {
+            source: 'inbound',
+            session: input.session,
+            eventId: row.id,
+            timestamp: row.timestamp,
+            classifier: 'question_response_candidate',
+          },
+          input.sampleLimit,
+        );
+        continue;
+      }
       if (row.kind === 'system') {
-        const parsed = safeJson(row.content);
-        if (parsed && isQuestionResponseEnvelope(parsed)) {
-          input.counters.questionResponseCandidates += 1;
-          appendSample(
-            input.samples,
-            {
-              source: 'inbound',
-              session: input.session,
-              eventId: row.id,
-              timestamp: row.timestamp,
-              classifier: 'question_response_candidate',
-            },
-            input.sampleLimit,
-          );
-        } else {
-          // An unrecognized system subtype is still durable inbound evidence: never omit it.
-          input.counters.unknownInboundMessages += 1;
-        }
+        // An unrecognized system subtype is still durable inbound evidence: never omit it.
+        input.counters.unknownInboundMessages += 1;
         continue;
       }
       if (row.kind !== 'chat' && row.kind !== 'chat-sdk') continue;
@@ -567,10 +575,7 @@ function scanSession(input: {
     // Counted from the authoritative table, not the outbound join: an acknowledgement can
     // outlive a pruned outbound row, or be read before its row exists.
     for (const delivery of deliveredRows) {
-      if (
-        delivery.platform_message_id === null &&
-        isIsoInWindow(delivery.delivered_at, input.since, input.until)
-      ) {
+      if (delivery.platform_message_id === null && isIsoInWindow(delivery.delivered_at, input.since, input.until)) {
         input.counters.deliveryProcessedUnknown += 1;
       }
     }
@@ -629,7 +634,7 @@ export function extractReviewOutcomeEvidence(
     throw new Error('review since must be before review until');
   if (!Number.isFinite(followupDays) || followupDays <= 0) throw new Error('followupDays must be positive');
 
-  // The half-open window and `computeWeeklyReport`'s main-only population apply before BOTH
+  // The half-open window and the main-only population apply before BOTH
   // target and follow-up selection, so a later or off-main PR can't supply evidence.
   const eligiblePrs = prs.filter(
     (pr) =>
@@ -638,16 +643,15 @@ export function extractReviewOutcomeEvidence(
       isIsoInWindow(pr.mergedAt, since, until),
   );
 
-  const maturityByWeek = new Map(
-    computeWeeklyReport([...eligiblePrs], [], followupDays, until).rows.map((row) => [row.isoWeek, row.immature]),
-  );
+  const untilMs = new Date(until).getTime();
   const sorted = [...eligiblePrs].sort((a, b) => new Date(a.mergedAt).getTime() - new Date(b.mergedAt).getTime());
   const rows: ReviewOutcomeRow[] = [];
   let matureTargetPrs = 0;
   let immatureTargetPrs = 0;
 
   for (const target of sorted) {
-    const maturity = maturityByWeek.get(isoWeekKey(target.mergedAt)) === false ? 'mature' : 'immature';
+    const weekEndMs = new Date(isoWeekDateRange(isoWeekKey(target.mergedAt)).endIso).getTime();
+    const maturity = untilMs >= weekEndMs + followupDays * MS_PER_DAY ? 'mature' : 'immature';
     if (maturity === 'mature') matureTargetPrs += 1;
     else immatureTargetPrs += 1;
     const targetMs = new Date(target.mergedAt).getTime();

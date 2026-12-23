@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # `codex exec` with guarded usage-limit rotation through eligible accounts.
 #
-#   codex-exec.sh [--prompt-file <file>|-] [--require-tools] [--] <codex exec arguments…>
+#   codex-exec.sh [--prompt-file <file>|-] [--require-tools] [--with-login <NAME>]… [--] <codex exec arguments…>
 #   codex-exec.sh --start-home [--same-store] [--for-thread <thread-id>] [--] [codex arguments…]
 #   codex-exec.sh --record-thread <thread-id>
 #   codex-exec.sh --check-fallback [--] [codex exec arguments…]
@@ -19,9 +19,16 @@
 # stdin is closed, because an open stdin makes codex wait for more prompt;
 # --prompt-file feeds a file instead, and `--prompt-file -` reads stdin once and
 # feeds it to every attempt. A first positional of resume, fork or help, or
-# --help/--version, runs codex once, unwrapped, on the stdin it was given: a
+# --help/--version, runs codex once, with no rerun, on the stdin it was given: a
 # resumed thread lives in one account's home. `review`, exec's other subcommand,
 # holds no thread and is wrapped like a prompt.
+#
+# Logins: codex starts without the logins in this environment that it has no use
+# for (login-env.sh), database URLs and Claude tokens among them, and is refused
+# when the environment cannot be read. --with-login <NAME> keeps one variable, for
+# a delegated run whose task needs it, and names it on stderr. It needs an
+# explicit -s workspace-write or danger-full-access, and exec review never has
+# it: a read-only review cannot be given a login.
 #
 # --start-home prints the CODEX_HOME a long-lived codex (app-server) should start
 # on, judging hooks in its working directory (run it where the session will
@@ -138,6 +145,17 @@
 # Containers, CI runners and system services run unscoped, as before
 # (memory-scope.sh).
 #
+# Leftovers: codex can end while commands it started still run. When it ends,
+# whether it exits, fails, is stopped by a signal sent to this script or is about
+# to be rerun, everything left in its scope is stopped: SIGTERM, then SIGKILL after
+# 5 seconds. A codex that has not ended 5 seconds after such a signal is killed. A
+# run with no scope of its own stops only codex, because it cannot tell its
+# leftovers from its caller's work: one inside another run's scope (a Codex run's,
+# a heavy run's) leaves them to that run's end, one in a container to the
+# container's, and on CI, on macOS or after a failed scope they stay. Two more
+# stay: a heavy run codex started whose command ignores SIGTERM, because it has a
+# scope of its own, and everything when this script itself gets SIGKILL.
+#
 # Exit: codex's own exit code, or 13 when the last attempt also hit the usage
 # limit, when the first hit it after taking an action or left no rollout to
 # show it took none (--ephemeral; a rerun could repeat it), or when no usable
@@ -164,6 +182,7 @@ for_thread=""
 record_thread=""
 same_store=0
 require_tools=0
+with_logins=()
 limit_message=""
 use_account=""
 while [ $# -gt 0 ]; do
@@ -171,6 +190,10 @@ while [ $# -gt 0 ]; do
     --prompt-file)
       [ $# -ge 2 ] || { echo "codex-exec: --prompt-file needs a file" >&2; exit 2; }
       prompt_file="$2"; shift 2 ;;
+    --with-login)
+      [ $# -ge 2 ] && [[ "$2" =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]] || { echo "codex-exec: --with-login needs a variable's name" >&2; exit 2; }
+      [ -n "${!2:-}" ] || { echo "codex-exec: --with-login $2: no such variable is set here" >&2; exit 2; }
+      with_logins+=("$2"); shift 2 ;;
     --start-home) start_home_only=1; shift ;;
     --require-tools) require_tools=1; shift ;;
     --check-fallback) check_fallback_only=1; shift ;;
@@ -435,8 +458,31 @@ is_exhausted() {
 # script's pid (a caller's timeout or kill) reaches it instead of orphaning it.
 child=""
 forward_signal() {
-  [ -n "$child" ] && kill -s "$1" "$child" 2>/dev/null && wait "$child" 2>/dev/null
+  trap '' TERM INT HUP
+  # A signal can land between the launch and the assignment that names the child.
+  [ "$child" != starting ] || child=${!:-}
+  local until=$((SECONDS + 5))
+  [ -z "$child" ] || kill -s "$1" "$child" 2>/dev/null
+  while [ -n "$child" ] && kill -0 "$child" 2>/dev/null; do
+    [ "$SECONDS" -lt "$until" ] || { kill -s KILL "$child" 2>/dev/null; break; }
+    sleep 0.05
+  done
   exit "$2"
+}
+# codex can end while commands it started still run, so its own scope ends with it.
+enter_scope() {
+  # bash ignores SIGINT in a background subshell, which would lose one sent before codex starts.
+  trap 'exit 130' INT
+  memory_scope_enter codex-exec CODEX_EXEC_MEMORY_MAX 8G
+  printf '%s\n' "$memory_scope_dir" >"$work/scope"
+}
+end_scope() {
+  memory_scope_end "$(cat "$work/scope" 2>/dev/null)"
+  rm -f "$work/scope"
+}
+make_work() {
+  work=$(mktemp -d) || exit 1
+  trap 'trap "" TERM INT HUP; end_scope; rm -rf "$work"' EXIT
 }
 trap 'forward_signal TERM 143' TERM
 trap 'forward_signal INT 130' INT
@@ -458,9 +504,11 @@ attempt() {
   [ -n "$prompt_file" ] && stdin_src="$prompt_file"
   rm -f "$work/err" "$work/out" && : >"$work/err" || return 1
   require_registered_home "$home"
+  child=starting
   (
-    memory_scope_enter codex-exec CODEX_EXEC_MEMORY_MAX 8G
-    CODEX_HOME="$home" exec "$codex_bin" exec "$@"
+    enter_scope
+    export CODEX_HOME="$home"
+    run_codex "$@"
   ) 2>"$work/err" <"$stdin_src" >"$work/out" &
   child=$!
   if [ "$follow" -eq 1 ]; then
@@ -470,6 +518,7 @@ attempt() {
   wait "$child"
   rc=$?
   child=""
+  end_scope
   if [ -z "$relay" ]; then
     tee <"$work/err" >&2 &
     relay=$!
@@ -573,6 +622,36 @@ scan_args() {
 }
 # shellcheck source=memory-scope.sh
 . "$script_dir/memory-scope.sh"
+# shellcheck source=login-env.sh
+. "$script_dir/login-env.sh"
+# True when these codex exec arguments name a sandbox that can write, and no review.
+writes_by_request() {
+  local writes=1 value
+  while [ $# -gt 0 ]; do
+    value=""
+    case "$1" in
+      --) break ;;
+      review) return 1 ;;
+      -C | --cd | -c | --config | -m | --model | -o | --output-last-message | --output-schema | -i | --image | -p | --profile | --add-dir | --color | --enable | --disable | --local-provider)
+        [ $# -ge 2 ] || return 1
+        shift ;;
+      -s | --sandbox) value=${2:-} ;;
+      --sandbox=*) value=${1#--sandbox=} ;;
+      -s?*) value=${1#-s}; value=${value#=} ;;
+      --yolo | --dangerously-bypass-approvals-and-sandbox) value=danger-full-access ;;
+    esac
+    case "$value" in
+      "") ;;
+      workspace-write | danger-full-access) writes=0 ;;
+      *) return 1 ;;
+    esac
+    shift
+  done
+  return "$writes"
+}
+run_codex() {
+  exec env ${login_env_drop[@]+"${login_env_drop[@]}"} "$codex_bin" exec "$@"
+}
 script_root=$(cd "$script_dir/../../../.." && pwd)
 family_js='
 const fs = require("fs");
@@ -835,7 +914,18 @@ chosen_start() {
 }
 
 
+if [ "${#with_logins[@]}" -gt 0 ]; then
+  writes_by_request "$@" || { echo "codex-exec: refused: --with-login needs an explicit -s workspace-write or -s danger-full-access; a read-only run or a review gets no login" >&2; exit 2; }
+  echo "codex-exec: this run keeps the login(s) ${with_logins[*]}; what it prints of them goes to OpenAI" >&2
+fi
+drop_logins() {
+  login_env_scan ${with_logins[@]+"${with_logins[@]}"} && return 0
+  echo "codex-exec: refused: the environment could not be read, so its logins could not be taken out" >&2
+  exit 1
+}
+
 if [ "$passthrough" -eq 1 ] && [ "$start_home_only" -eq 0 ] && [ "$check_fallback_only" -eq 0 ] && [ "$is_limited_only" -eq 0 ] && [ -z "$mark_home$move_thread$wait_thread$locate_thread$record_thread$use_account" ]; then
+  drop_logins
   reopened=""
   if [ "$resumes" -eq 1 ] && follows_choice; then
     chosen=$(chosen_start "$current") && [ ! "$chosen" -ef "${CODEX_HOME:-$current}" ] && export CODEX_HOME="$chosen"
@@ -849,25 +939,23 @@ if [ "$passthrough" -eq 1 ] && [ "$start_home_only" -eq 0 ] && [ "$check_fallbac
     fi
   fi
   require_registered_home "${CODEX_HOME:-$current}"
-  memory_scope_enter codex-exec CODEX_EXEC_MEMORY_MAX 8G
-  if [ -z "$reopened" ]; then
-    if [ -n "$prompt_file" ] && [ "$prompt_file" != - ]; then
-      exec "$codex_bin" exec "$@" <"$prompt_file"
-    fi
-    exec "$codex_bin" exec "$@"
-  fi
-  # The thread's home is recorded only once codex has run on it. A failed resume
-  # may not have opened it, so a record naming another home is no longer known
-  # to hold and goes.
-  if [ -n "$prompt_file" ] && [ "$prompt_file" != - ]; then
-    "$codex_bin" exec "$@" <"$prompt_file" &
-  else
-    "$codex_bin" exec "$@" <&0 &
-  fi
+  # Help prints and starts nothing.
+  if [ "$resumes" -eq 0 ] || [ "$asks_help" -eq 1 ]; then run_codex "$@"; fi
+  make_work
+  if [ -n "$prompt_file" ] && [ "$prompt_file" != - ]; then exec <"$prompt_file"; fi
+  child=starting
+  (
+    enter_scope
+    run_codex "$@"
+  ) <&0 &
   child=$!
   wait "$child"
   rc=$?
   child=""
+  [ -n "$reopened" ] || exit "$rc"
+  # The thread's home is recorded only once codex has run on it. A failed resume
+  # may not have opened it, so a record naming another home is no longer known
+  # to hold and goes.
   opened_on=${CODEX_HOME:-$current}
   if [ "$rc" -eq 0 ]; then
     CODEX_HOME=$opened_on bash "${BASH_SOURCE[0]}" --record-thread "$reopened" </dev/null || true
@@ -880,8 +968,7 @@ if [ "$passthrough" -eq 1 ] && [ "$start_home_only" -eq 0 ] && [ "$check_fallbac
   exit "$rc"
 fi
 
-work=$(mktemp -d) || exit 1
-trap 'rm -rf "$work"' EXIT
+make_work
 
 # A rerun replays the whole prompt, so it follows only an attempt that took no
 # action, judged from codex's rollouts: the --json event stream leaves out some
@@ -1426,6 +1513,7 @@ if follows_choice && chosen=$(chosen_start "$current" 0); then
 elif ! host_runtime && counts_limited "$current" && next=$(fallback_home "$current" 1); then
   current=$next
 fi
+drop_logins
 tried=()
 refusals=0
 refused_why="it said it could not use them"

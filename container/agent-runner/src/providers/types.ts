@@ -1,4 +1,8 @@
 import type { MemorySessionHookRegistration } from '../memory/session-hook.js';
+import type { ToldInstructionsStore } from '../runtime-context.js';
+
+/** One step of what follows a compaction: the text to put back, at most `maxChars` long, or ''. A step that throws costs only itself. */
+export type CompactionContextPart = (maxChars: number) => string;
 
 export interface AgentProvider {
   /**
@@ -9,6 +13,18 @@ export interface AgentProvider {
   readonly supportsNativeSlashCommands: boolean;
 
   registerMemorySessionHook(hook: MemorySessionHookRegistration): void;
+
+  /**
+   * Takes what the poll-loop puts back after a compaction. A provider that implements it adds every part inside the
+   * compaction and never emits `compacted`, whose push the model can answer with a turn of its own.
+   */
+  registerCompactionContext?(parts: readonly CompactionContextPart[]): void;
+
+  /**
+   * For a provider whose sessions keep the instructions they started with and outlive the container: where it
+   * remembers what each was told, so a resumed session hears of a change once.
+   */
+  registerToldInstructions?(store: ToldInstructionsStore): void;
 
   /**
    * Optional. Called by the poll-loop after each completed exchange (a
@@ -402,6 +418,8 @@ export type ProviderEvent =
       type: 'result';
       text: string | null;
       isError?: boolean;
+      /** The model declined on safety grounds, and no fallback model answered either. */
+      refused?: boolean;
       /**
        * Ids of the runner's prompts this turn consumed, as echoed. Empty for a turn the CLI started itself (resume
        * continuation, background-task notification); a prompt consumed without an echo is reported later through
@@ -440,6 +458,8 @@ export type ProviderEvent =
       window?: string | null;
     }
   | { type: 'progress'; message: string }
+  /** The runtime itself moved the session to another model after a safety refusal; the person is told. */
+  | { type: 'model_fallback'; from: string; to: string }
   /**
    * The Codex account at `home` (a CODEX_HOME inside the container) is at its quota and the provider is moving to
    * the next one. Reported to the host so new containers start past it.
@@ -466,7 +486,8 @@ export type ProviderEvent =
    */
   | { type: 'activity' }
   /**
-   * The SDK auto-compacted the context: the poll-loop re-injects a destination reminder so `<message to="…">`
-   * wrapping survives. Distinct from `result` so it neither completes the turn nor is dispatched.
+   * The context was compacted and the provider cannot add to it there (see `registerCompactionContext`): the
+   * poll-loop pushes the memory index, capabilities, destinations and task list as a prompt. Distinct from `result`
+   * so it neither completes the turn nor is dispatched.
    */
   | { type: 'compacted'; text: string };

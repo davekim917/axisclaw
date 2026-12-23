@@ -580,7 +580,7 @@ describe('S2-PR11 scheduling', () => {
 
     // The paused notice is an obligation due NOW, not on-wake: the series that
     // just paused may have been the only thing that ever woke this container.
-    const note = paused.prepare(`SELECT * FROM messages_in WHERE id = ?`).get('task-paused-task-s-0') as {
+    const note = paused.prepare(`SELECT * FROM messages_in WHERE id = ?`).get(`task-paused-${liveId}`) as {
       content: string;
       process_after: string | null;
       on_wake: number;

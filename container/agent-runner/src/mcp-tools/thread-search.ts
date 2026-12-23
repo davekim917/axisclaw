@@ -312,8 +312,9 @@ function parseSlackUrl(url: string): { channel: string; ts: string; threadTs?: s
   return { channel, ts, threadTs: threadTsMatch ? threadTsMatch[1] : undefined };
 }
 
-function parseDiscordUrl(url: string): { guild: string; channel: string; message: string } | null {
-  const m = url.match(/discord(?:app)?\.com\/channels\/(\d+)\/(\d+)\/(\d+)/);
+/** A Discord thread is itself a channel, so `channel` can be a thread's id. A thread opened on a message has its id. */
+function parseDiscordUrl(url: string): { guild: string; channel: string; message?: string } | null {
+  const m = url.match(/discord(?:app)?\.com\/channels\/(\d+)\/(\d+)(?:\/(\d+))?/);
   if (!m) return null;
   const [, guild, channel, message] = m;
   return { guild, channel, message };
@@ -342,39 +343,27 @@ export const resolveThreadLinkTool: McpToolDefinition = {
     const db = getDb();
     if (!db) return err('archive database not mounted');
 
-    let channelType: string | null = null;
-    let platformId: string | null = null;
-    let threadId: string | null = null;
-
+    // The channel type can carry a suffix: 'slack-<workspace>', 'discord-<agent>'.
+    let where: string;
+    let params: string[];
     const slack = parseSlackUrl(url);
+    const discord = parseDiscordUrl(url);
     if (slack) {
-      // channelType may be 'slack' or 'slack-<workspace>'.
-      channelType = 'slack%';
-      platformId = `slack:${slack.channel}`;
-      threadId = slack.threadTs
-        ? `slack:${slack.channel}:${slack.threadTs}`
-        : `slack:${slack.channel}:${slack.ts}`;
+      where = "channel_type LIKE 'slack%' AND platform_id = ? AND thread_id = ?";
+      params = [`slack:${slack.channel}`, `slack:${slack.channel}:${slack.threadTs ?? slack.ts}`];
+    } else if (discord) {
+      where = "channel_type LIKE 'discord%' AND (thread_id LIKE ? OR thread_id = ?)";
+      params = [
+        `discord:${discord.guild}:%:${discord.channel}`,
+        `discord:${discord.guild}:${discord.channel}:${discord.message}`,
+      ];
     } else {
-      const dc = parseDiscordUrl(url);
-      if (dc) {
-        channelType = 'discord';
-        platformId = `discord:${dc.guild}:${dc.channel}`;
-        threadId = dc.message;
-      }
-    }
-
-    if (!channelType || !platformId) {
       return err('Could not parse URL — only Slack and Discord thread links are supported.');
     }
 
     let page: TranscriptPage;
     try {
-      page = readTranscriptPage(
-        db,
-        'channel_type LIKE ? AND platform_id = ? AND thread_id = ?',
-        [channelType, platformId, threadId],
-        paging,
-      );
+      page = readTranscriptPage(db, where, params, paging);
     } catch (e) {
       return err(`lookup failed: ${e instanceof Error ? e.message : String(e)}`);
     }

@@ -132,6 +132,11 @@ afterEach(async () => {
 });
 
 describe('browser takeover proxy', () => {
+  it('keeps an idle connection longer than the 90 s the tunnel may reuse it', async () => {
+    const { headers } = await request('/t/link-0123456789abcdef');
+    expect(Number(/timeout=(\d+)/.exec(String(headers['keep-alive']))?.[1])).toBeGreaterThan(90);
+  });
+
   it('a GET of a link spends nothing, so a link scanner or unfurler cannot burn it', async () => {
     const res = await request('/t/link-0123456789abcdef');
     expect(res.status).toBe(200);

@@ -161,11 +161,17 @@ function interruptedState(items: TaskItem[]): string {
  * what is running matters more than a long tail of ticks.
  */
 export function renderBody(title: string, items: TaskItem[], interrupted = false): string {
+  const body = foldDone(title, items, TASK_LIST_RENDER_MAX, interrupted);
+  return body.length <= TASK_LIST_RENDER_MAX ? body : body.slice(0, TASK_LIST_RENDER_MAX - 1) + '…';
+}
+
+/** Every open item, and as many done ones as fit in `max`. Longer than `max` only when the open items alone are. */
+function foldDone(title: string, items: TaskItem[], max: number, interrupted = false): string {
   const lines = items.map((item) => renderLine(item, interrupted));
   const build = (folded: number, rest: string[]) =>
     [title, ...(folded > 0 ? [`✓ ${folded} earlier item${folded === 1 ? '' : 's'} done`] : []), ...rest].join('\n');
   let body = build(0, lines);
-  if (body.length <= TASK_LIST_RENDER_MAX) return body;
+  if (body.length <= max) return body;
   const doneIdx = items.map((item, i) => (item.status === 'done' ? i : -1)).filter((i) => i >= 0);
   let folded = 0;
   const drop = new Set<number>();
@@ -176,9 +182,9 @@ export function renderBody(title: string, items: TaskItem[], interrupted = false
       folded,
       lines.filter((_, j) => !drop.has(j)),
     );
-    if (body.length <= TASK_LIST_RENDER_MAX) return body;
+    if (body.length <= max) return body;
   }
-  return body.slice(0, TASK_LIST_RENDER_MAX - 1) + '…';
+  return body;
 }
 
 export function renderSubtext(
@@ -405,13 +411,49 @@ export function describeOutcome(outcome: Extract<TaskListOutcome, { ok: true }>)
 }
 
 /** Re-injected after compaction or into a fresh context with an unfinished list: compaction can summarize it away. */
-export function taskListReminder(state: TaskListState | null): string | null {
+export function taskListReminder(state: TaskListState | null, maxChars = Infinity): string | null {
   if (!state || state.finished || state.stale) return null;
-  const lines = state.items.map((item) => renderLine(item, false)).join('\n');
-  return (
-    `[system] Your live task list in this conversation (keep it current with update_task_list, sending the whole list):\n` +
-    `${state.title}\n${lines}`
-  );
+  const heading = `[system] Your live task list in this conversation (keep it current with update_task_list, sending the whole list):\n`;
+  const render = (items: TaskItem[]): string => {
+    const cut = state.items.length - items.length;
+    const note =
+      cut > 0
+        ? `\n[${cut} more open item${cut === 1 ? '' : 's'} did not fit here. Recover ${cut === 1 ? 'it' : 'them'} from the thread before you send the list again.]`
+        : '';
+    return heading + foldDone(state.title, items, maxChars - heading.length - note.length) + note;
+  };
+  // Cut from the end of the list, and what is running last.
+  const open = state.items.filter((item) => item.status !== 'done').reverse();
+  const cuttable = [
+    ...open.filter((item) => item.status !== 'in_progress'),
+    ...open.filter((item) => item.status === 'in_progress'),
+  ];
+  let kept = state.items;
+  let text = render(kept);
+  for (const item of cuttable) {
+    if (text.length <= maxChars) break;
+    kept = kept.filter((other) => other !== item);
+    text = render(kept);
+  }
+  return text;
+}
+
+const UNREADABLE_TASK_LIST =
+  '[system] Your live task list in this conversation could not be read, so it is missing here. Rebuild it from the ' +
+  'thread before you call update_task_list, which replaces the whole list.';
+
+/** The reminder for the stored list, null when there is none to resume. A list that cannot be read is said to be. */
+export function storedTaskListReminder(store: TaskListStore, maxChars?: number): string | null {
+  if (!taskListEnabled()) return null;
+  try {
+    const raw = store.getState(TASK_LIST_STATE_KEY)?.value;
+    const state = parseTaskListState(raw);
+    return raw && !state ? UNREADABLE_TASK_LIST : taskListReminder(state, maxChars);
+    // eslint-disable-next-line no-catch-all/no-catch-all -- refuses to pass for "no list": the agent is told it could not be read
+  } catch (err) {
+    console.error(`[task-list] stored list not read: ${err instanceof Error ? err.message : String(err)}`);
+    return UNREADABLE_TASK_LIST;
+  }
 }
 
 interface TaskListStore {
@@ -419,7 +461,7 @@ interface TaskListStore {
   setState(key: string, value: string): void;
 }
 
-export function loadTaskListState(store: TaskListStore): TaskListState | null {
+function loadTaskListState(store: TaskListStore): TaskListState | null {
   return parseTaskListState(store.getState(TASK_LIST_STATE_KEY)?.value);
 }
 

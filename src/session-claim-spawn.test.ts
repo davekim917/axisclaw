@@ -101,6 +101,7 @@ const hooks = vi.hoisted(() => ({
   staleRead: false,
   /** `tryClaimSession` rejects — a claim that cannot be recorded. */
   claimWriteFails: false,
+  claimWriteDetail: '',
   /** `startHostInstanceLease` rejects — the host has no durable id at all. */
   leaseStartFails: false,
   /** How many times the spawn path entered the lease starter. */
@@ -153,6 +154,7 @@ const hooks = vi.hoisted(() => ({
     this.runtimeCalls = 0;
     this.staleRead = false;
     this.claimWriteFails = false;
+    this.claimWriteDetail = '';
     this.leaseStartFails = false;
     this.leaseRenewalFails = false;
     this.leaseStartCalls = 0;
@@ -174,6 +176,12 @@ const { settleTaskListOnKill } = vi.hoisted(() => ({ settleTaskListOnKill: vi.fn
 vi.mock('./task-list-host.js', async (importOriginal) => ({
   ...(await importOriginal<typeof import('./task-list-host.js')>()),
   settleTaskListOnKill,
+}));
+
+const { notifyOperators } = vi.hoisted(() => ({ notifyOperators: vi.fn(async (_text: string) => true) }));
+vi.mock('./operator-alert.js', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('./operator-alert.js')>()),
+  notifyOperators,
 }));
 
 vi.mock('child_process', async (importOriginal) => {
@@ -234,7 +242,7 @@ vi.mock('./db/coordination.js', async (importOriginal) => {
       return row;
     },
     tryClaimSession: async (args: Parameters<typeof real.tryClaimSession>[0]) => {
-      if (hooks.claimWriteFails) throw new Error('session_claims write failed');
+      if (hooks.claimWriteFails) throw new Error(`session_claims write failed${hooks.claimWriteDetail}`);
       const incarnation = await real.tryClaimSession(args);
       hooks.events.push(`claim:${args.sessionId}:${incarnation}`);
       return incarnation;
@@ -405,6 +413,10 @@ import { getSessionClaim } from './db/coordination.js';
 import { getProviderHealth, markProviderUnavailable } from './db/provider-health.js';
 import { getAgentMailbox } from './mailbox/index.js';
 import { closeDb, getDb, initDb } from './db/connection.js';
+import { createMessagingGroup } from './db/messaging-groups.js';
+import { setDeliveryAdapter } from './delivery.js';
+import { registerSecrets } from './secret-scrubber.js';
+import { withExistingMailboxSession } from './session-manager.js';
 import { runMigrations } from './db/index.js';
 import { getHostInstanceId, startHostInstanceLease, stopHostInstanceLease } from './host-instance.js';
 import { CONTAINER_PIDS_LIMIT } from './config.js';
@@ -630,6 +642,111 @@ describe('claim-first spawn', () => {
     expect(hooks.events.filter((event) => event === `spawn:${id}`)).toHaveLength(5);
     expect(JSON.parse((await read())!.continuation_launch!)).toMatchObject({ count: 5, exhausted: true });
   }, 60000);
+
+  it('tells the owner and the thread, once per episode, that every start has failed for twenty minutes', async () => {
+    const [inThread, shared, readOnly] = [
+      'sess-cannot-start',
+      'sess-cannot-start-shared',
+      'sess-cannot-start-reserved',
+    ];
+    for (const [id, platformId] of [
+      ['mg-beds', 'slack:C0BEDS'],
+      ['mg-reserved', 'slack:C0SEED'],
+    ]) {
+      await createMessagingGroup({
+        id,
+        channel_type: 'slack',
+        platform_id: platformId,
+        instance: 'slack-garden',
+        name: id,
+        is_group: 1,
+        unknown_sender_policy: 'strict',
+        created_at: STAMP,
+      });
+    }
+    await getDb().run(
+      `INSERT INTO local_agent_channels (platform_id, workgroup_id, poster, team_id, live, created_at)
+       VALUES ('slack:C0SEED', 'wg-session-claim', 'slack-garden', 'T0', 1, ?)`,
+      STAMP,
+    );
+    const start = Date.parse('2026-01-05T12:00:00.000Z');
+    const insert = (sessionId: string, id: string) =>
+      withExistingMailboxSession(AGENT_GROUP_ID, sessionId, (mailbox) =>
+        mailbox.insertMessage({
+          id,
+          kind: 'chat',
+          timestamp: new Date().toISOString(),
+          platformId: 'slack:C0BEDS',
+          channelType: 'slack',
+          threadId: sessionId,
+          content: JSON.stringify({ text: 'Water the beds.' }),
+          processAfter: null,
+          recurrence: null,
+        }),
+      );
+    const posts: string[] = [];
+    setDeliveryAdapter({
+      deliver: async (_channelType, platformId, threadId, _kind, content, _files, instance) => {
+        posts.push(`${instance} ${platformId} ${threadId}: ${JSON.parse(content).text}`);
+        return undefined;
+      },
+    });
+    const all = [inThread, shared, readOnly];
+    const attempts = async (minutes: number[], ids: string[]) => {
+      for (const minute of minutes) {
+        vi.setSystemTime(start + minute * 60_000);
+        for (const id of ids) expect(await wakeContainer(callerSnapshot(id))).toBe(false);
+      }
+    };
+    const notice = expect.stringMatching(
+      new RegExp(`^slack-garden slack:C0BEDS ${inThread}: ⚠️ I can't start right now.* The owner has been told\\.`),
+    );
+    notifyOperators.mockReset().mockResolvedValue(true);
+    vi.useFakeTimers({ toFake: ['Date'], now: start });
+    try {
+      for (const id of all) {
+        await seedSession(id);
+        await insert(id, `m-${id}`);
+      }
+      await getDb().run("UPDATE sessions SET messaging_group_id = 'mg-beds' WHERE id = ?", inThread);
+      await getDb().run("UPDATE sessions SET messaging_group_id = 'mg-reserved' WHERE id = ?", readOnly);
+      hooks.claimWriteFails = true;
+      // A secret that lies across the 500 characters the alert quotes.
+      registerSecrets({ GARDEN_TOKEN: 'tulips-and-daffodils' });
+      hooks.claimWriteDetail = `: ${'.'.repeat(461)}tulips-and-daffodils`;
+      await attempts([0, 10, 19], all);
+      expect(notifyOperators).not.toHaveBeenCalled();
+
+      let settle = (_arrived: boolean) => {};
+      notifyOperators.mockReturnValueOnce(new Promise<boolean>((resolve) => (settle = resolve)));
+      await attempts([21], all);
+      await vi.waitFor(() => expect(notifyOperators).toHaveBeenCalledTimes(1));
+      settle(false);
+
+      await attempts([22], all);
+      await vi.waitFor(() => expect(posts).toEqual([notice]));
+      expect(notifyOperators).toHaveBeenCalledTimes(2);
+      expect(notifyOperators.mock.calls[1][0]).toMatch(
+        /^session claim can't start\. .*session_claims write failed: \.+\[REDACTED\]\n/,
+      );
+      await attempts([23, 30], all);
+
+      hooks.claimWriteFails = false;
+      expect(await wakeContainer(callerSnapshot(inThread))).toBe(true);
+      await waitForFinalize(inThread);
+      hooks.claimWriteFails = true;
+      vi.setSystemTime(start + 31 * 60_000);
+      await withExistingMailboxSession(AGENT_GROUP_ID, inThread, (mailbox) => mailbox.expireStalePending(60_000));
+      await attempts([32, 45, 53], [inThread]);
+
+      await insert(inThread, 'm-later');
+      await attempts([54], [inThread]);
+      await vi.waitFor(() => expect(posts).toEqual([notice, notice]));
+      expect(notifyOperators).toHaveBeenCalledTimes(3);
+    } finally {
+      vi.useRealTimers();
+    }
+  }, 60_000);
 
   it('refuses a spawn whose host-owned state path is a link before any host write through it', async () => {
     const id = 'sess-linked-context';

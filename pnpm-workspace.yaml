@@ -1,3 +1,6 @@
+# This repo is one package. Without this list, a pnpm that another pnpm started searches every folder here, data/ included.
+packages:
+  - .
 minimumReleaseAge: 0
 allowBuilds:
   better-sqlite3: true

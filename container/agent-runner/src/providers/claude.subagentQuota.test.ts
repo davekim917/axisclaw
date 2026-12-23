@@ -5,21 +5,17 @@ import {
   AGENT_API_RATE_LIMIT_SUFFIX_RE,
   QUOTA_EMBEDDED_RE,
   QUOTA_RESULT_RE,
-  SUBAGENT_QUOTA_REPLACEMENT_TEXT,
   SUBSCRIPTION_BLOCKED_EMBEDDED_RE,
-  SUBAGENT_TOOL_MATCHER,
-  SUBAGENT_TOOL_NAMES,
   SUBSCRIPTION_BLOCKED_RE,
   TRANSIENT_OVERLOAD_EMBEDDED_RE,
   TRANSIENT_OVERLOAD_RESULT_RE,
   classifySubagentQuotaText,
-  createSubagentQuotaHook,
   subagentQuotaFromTaskNotification,
 } from './claude.js';
 
 // Every real wording enumerated in the claude.ts comment block, plus the
 // curly-apostrophe variant. The anchored form guards the top-level `result`
-// path; the unanchored form guards a subagent's tool_response, where the same
+// path; the unanchored form guards a subagent's failure notice, where the same
 // prose arrives buried mid-string. Both are derived from ONE pattern body, and
 // this table is the check that they stay in lockstep — the historical failure
 // is a wording that keeps rotating on one surface and silently stops on the
@@ -94,155 +90,6 @@ describe('quota patterns: anchored and embedded stay in lockstep', () => {
   });
 });
 
-// Self-match guard: the hook rewrites the very output it matched on. If the
-// replacement text re-matched, the replayed turn would look quota-exhausted
-// again and rotation would loop.
-describe('SUBAGENT_QUOTA_REPLACEMENT_TEXT', () => {
-  it('does not match the quota or blocked patterns', () => {
-    expect(QUOTA_EMBEDDED_RE.test(SUBAGENT_QUOTA_REPLACEMENT_TEXT)).toBe(false);
-    expect(QUOTA_RESULT_RE.test(SUBAGENT_QUOTA_REPLACEMENT_TEXT)).toBe(false);
-    expect(SUBSCRIPTION_BLOCKED_EMBEDDED_RE.test(SUBAGENT_QUOTA_REPLACEMENT_TEXT)).toBe(false);
-    expect(SUBSCRIPTION_BLOCKED_RE.test(SUBAGENT_QUOTA_REPLACEMENT_TEXT)).toBe(false);
-  });
-
-  it('does not tell the model to get anyone to raise a limit', () => {
-    expect(SUBAGENT_QUOTA_REPLACEMENT_TEXT).not.toMatch(/raise it|claude\.ai\/settings\/usage/i);
-  });
-});
-
-type HookHarness = {
-  hook: ReturnType<typeof createSubagentQuotaHook>;
-  detections: string[];
-  interrupts: number;
-};
-
-function harness(interruptImpl?: () => Promise<unknown>): HookHarness {
-  const detections: string[] = [];
-  const state = { interrupts: 0 };
-  const hook = createSubagentQuotaHook({
-    onDetect: (marked) => detections.push(marked),
-    interrupt: () => {
-      state.interrupts++;
-      return interruptImpl ? interruptImpl() : Promise.resolve(undefined);
-    },
-  });
-  return {
-    hook,
-    detections,
-    get interrupts() {
-      return state.interrupts;
-    },
-  } as HookHarness;
-}
-
-function invoke(h: HookHarness, toolResponse: unknown, toolName = 'Agent') {
-  return h.hook(
-    {
-      hook_event_name: 'PostToolUse',
-      tool_name: toolName,
-      tool_input: { prompt: 'review the diff' },
-      tool_response: toolResponse,
-      tool_use_id: 'toolu_test',
-      session_id: 's',
-      transcript_path: '/tmp/t.jsonl',
-      cwd: '/workspace',
-      permission_mode: 'bypassPermissions',
-    } as never,
-    'toolu_test',
-    { signal: new AbortController().signal },
-  );
-}
-
-describe('createSubagentQuotaHook', () => {
-  it('records the quota marker and rewrites the output, for every response shape', async () => {
-    const wording =
-      "You've hit your org's monthly spend limit · ask your admin to raise it at claude.ai/settings/usage";
-    const shapes: unknown[] = [
-      embed(wording),
-      [{ type: 'text', text: embed(wording) }],
-      [
-        { type: 'text', text: 'partial notes' },
-        { type: 'text', text: embed(wording) },
-      ],
-      { content: [{ type: 'text', text: embed(wording) }] },
-      { content: embed(wording) },
-    ];
-
-    for (const shape of shapes) {
-      const h = harness();
-      const out = (await invoke(h, shape)) as {
-        hookSpecificOutput?: { hookEventName?: string; updatedToolOutput?: unknown };
-      };
-      expect(h.detections.length).toBe(1);
-      expect(h.detections[0].startsWith('subscription_quota_exhausted: ')).toBe(true);
-      expect(h.interrupts).toBe(1);
-      expect(out.hookSpecificOutput?.hookEventName).toBe('PostToolUse');
-      expect(out.hookSpecificOutput?.updatedToolOutput).toBe(SUBAGENT_QUOTA_REPLACEMENT_TEXT);
-    }
-  });
-
-  it('fires under the legacy tool name too', async () => {
-    const h = harness();
-    await invoke(h, embed("You've hit your session limit · resets 10:30pm"), 'Task');
-    expect(h.detections.length).toBe(1);
-    expect(h.interrupts).toBe(1);
-  });
-
-  it('uses the access-disabled marker for an org block', async () => {
-    const h = harness();
-    const out = (await invoke(h, [
-      { type: 'text', text: embed('Your organization has disabled Claude subscription access for Claude Code') },
-    ])) as { hookSpecificOutput?: { updatedToolOutput?: unknown } };
-    expect(h.detections.length).toBe(1);
-    expect(h.detections[0].startsWith('subscription_access_disabled: ')).toBe(true);
-    expect(out.hookSpecificOutput?.updatedToolOutput).toBe(SUBAGENT_QUOTA_REPLACEMENT_TEXT);
-  });
-
-  it('leaves a normal Task response untouched — no detection, no rewrite', async () => {
-    const h = harness();
-    const out = (await invoke(h, [
-      {
-        type: 'text',
-        text: 'Reviewed the diff. Two findings, both in src/router.ts. The rate limit on the endpoint is 100 req/min.',
-      },
-    ])) as { hookSpecificOutput?: unknown; continue?: boolean };
-    expect(h.detections).toEqual([]);
-    expect(h.interrupts).toBe(0);
-    // No rewrite at all, not an identity rewrite: an identity rewrite races
-    // sibling PostToolUse hooks last-write-wins and can clobber a redaction.
-    expect(out.hookSpecificOutput).toBeUndefined();
-    expect(out.continue).toBe(true);
-  });
-
-  it('never throws on an unexpected or hostile tool_response shape', async () => {
-    const cyclic: Record<string, unknown> = { type: 'text' };
-    cyclic.self = cyclic;
-    for (const shape of [undefined, null, 0, false, [], {}, cyclic, Symbol('x')]) {
-      const h = harness();
-      const out = (await invoke(h, shape)) as { continue?: boolean; hookSpecificOutput?: unknown };
-      expect(h.detections).toEqual([]);
-      expect(out.continue).toBe(true);
-      expect(out.hookSpecificOutput).toBeUndefined();
-    }
-  });
-
-  it('swallows a rejected interrupt instead of failing the hook', async () => {
-    const h = harness(() => Promise.reject(new Error('interrupt unavailable')));
-    const out = (await invoke(h, embed("You've hit your session limit · resets 10:30pm"))) as {
-      hookSpecificOutput?: { updatedToolOutput?: unknown };
-    };
-    expect(h.detections.length).toBe(1);
-    expect(out.hookSpecificOutput?.updatedToolOutput).toBe(SUBAGENT_QUOTA_REPLACEMENT_TEXT);
-    // Let the rejected promise settle so the .catch() runs before teardown.
-    await new Promise((resolve) => setTimeout(resolve, 0));
-  });
-});
-
-// ── Async subagents: the task_notification surface ──
-//
-// An agent that launches a subagent ASYNCHRONOUSLY gets an `Agent` tool_result of
-// just "Async agent launched successfully…" — the PostToolUse hook above has
-// nothing to match on. The death arrives later as a system/task_notification.
 // The CLI's session-limit failure message, with a placeholder request id:
 const INCIDENT_SUMMARY =
   'Agent "Wave 2A pricing web pages" failed: Agent terminated early due to an API error: ' +
@@ -267,16 +114,11 @@ describe('classifySubagentQuotaText', () => {
     expect(classifySubagentQuotaText('')).toBe(null);
   });
 
-  it('is the single source both detection surfaces agree on', () => {
-    // Whatever the hook's embedded regexes match, the classifier must too —
-    // this is the lockstep guard for the two-surface split.
+  it('classifies every real wording buried mid-string', () => {
     for (const wording of QUOTA_WORDINGS)
       expect(classifySubagentQuotaText(embed(wording))).toBe('subscription_quota_exhausted');
     for (const wording of BLOCKED_WORDINGS)
       expect(classifySubagentQuotaText(embed(wording))).toBe('subscription_access_disabled');
-    // And the replacement text must not classify, or a replayed turn would
-    // look quota-exhausted forever.
-    expect(classifySubagentQuotaText(SUBAGENT_QUOTA_REPLACEMENT_TEXT)).toBe(null);
   });
 });
 
@@ -304,12 +146,7 @@ describe('subagentQuotaFromTaskNotification', () => {
     );
   });
 
-  // ── Negative cases: the framing the synchronous surface cannot require ──
-
   it('ignores a COMPLETED notification whose summary quotes the exact quota string', () => {
-    // A subagent reporting ON quota handling is not an outage. This is the
-    // false positive the sync hook is knowingly exposed to and this surface
-    // is not.
     expect(subagentQuotaFromTaskNotification({ status: 'completed', summary: INCIDENT_SUMMARY }, 'Task')).toBe(null);
     expect(
       subagentQuotaFromTaskNotification(
@@ -350,59 +187,6 @@ describe('subagentQuotaFromTaskNotification', () => {
     expect(subagentQuotaFromTaskNotification({ summary: INCIDENT_SUMMARY }, 'Task')).toBe(null);
     expect(subagentQuotaFromTaskNotification({ status: 'failed' }, 'Task')).toBe(null);
     expect(subagentQuotaFromTaskNotification({ status: 'failed', summary: undefined }, 'Task')).toBe(null);
-  });
-});
-
-// The subagent tool is named `Agent` on this SDK — sdk-tools.d.ts declares
-// AgentInput (with subagent_type / run_in_background) and has NO TaskInput.
-// `Task` is the old name. A hook registered under `matcher: 'Task'` matches
-// nothing here, which is exactly how the synchronous detection path shipped
-// dead.
-describe('SUBAGENT_TOOL_MATCHER', () => {
-  // Replicates the CLI's own matcher semantics (verified against the installed
-  // claude 2.1.258): a matcher of the plain-list shape /^[a-zA-Z0-9_|]+$/ is
-  // split on `|` and compared to the tool name by EXACT membership; only a
-  // matcher failing that shape is compiled as an unanchored RegExp.
-  const PLAIN_LIST_SHAPE = /^[a-zA-Z0-9_|]+$/;
-  function cliMatches(matcher: string, toolName: string): boolean {
-    if (PLAIN_LIST_SHAPE.test(matcher)) {
-      return matcher
-        .split('|')
-        .map((n) => n.trim())
-        .filter(Boolean)
-        .includes(toolName);
-    }
-    return new RegExp(matcher).test(toolName);
-  }
-
-  it('takes the CLI plain-list path, not the unanchored-regex fallback', () => {
-    expect(PLAIN_LIST_SHAPE.test(SUBAGENT_TOOL_MATCHER)).toBe(true);
-  });
-
-  it('matches the live subagent tool name and the legacy one', () => {
-    expect(cliMatches(SUBAGENT_TOOL_MATCHER, 'Agent')).toBe(true);
-    expect(cliMatches(SUBAGENT_TOOL_MATCHER, 'Task')).toBe(true);
-  });
-
-  it('does not match Bash, so a backgrounded command never trips the hook', () => {
-    expect(cliMatches(SUBAGENT_TOOL_MATCHER, 'Bash')).toBe(false);
-  });
-
-  it('does not leak onto the unrelated Task* management tools', () => {
-    // The reason the matcher must stay plain-list shaped: an unanchored
-    // `new RegExp('Task')` would match every one of these.
-    for (const t of ['TaskOutput', 'TaskStop', 'TaskCreate', 'TaskList', 'AgentTaskThing']) {
-      expect(cliMatches(SUBAGENT_TOOL_MATCHER, t)).toBe(false);
-    }
-  });
-
-  it('agrees with shouldForwardTaskNotification on every subagent name', () => {
-    // The hook matcher and the task_notification gate must cover the same
-    // tools, or one surface detects a quota death the other ignores.
-    for (const name of SUBAGENT_TOOL_NAMES) {
-      expect(cliMatches(SUBAGENT_TOOL_MATCHER, name)).toBe(true);
-      expect(subagentQuotaFromTaskNotification({ status: 'failed', summary: INCIDENT_SUMMARY }, name)).not.toBe(null);
-    }
   });
 });
 
@@ -495,12 +279,6 @@ describe('tier 2: structured termination template', () => {
       null,
     );
   });
-
-  it('leaves the replacement text unclassified, so a replay cannot loop', () => {
-    expect(AGENT_API_ERROR_TERMINATION_RE.test(SUBAGENT_QUOTA_REPLACEMENT_TEXT)).toBe(false);
-    expect(AGENT_API_RATE_LIMIT_SUFFIX_RE.test(SUBAGENT_QUOTA_REPLACEMENT_TEXT)).toBe(false);
-    expect(classifySubagentQuotaText(SUBAGENT_QUOTA_REPLACEMENT_TEXT)).toBe(null);
-  });
 });
 
 // The transient pattern is now single-sourced the same way the quota pattern
@@ -526,6 +304,14 @@ describe('TRANSIENT_OVERLOAD anchored and embedded stay in lockstep', () => {
       expect(TRANSIENT_OVERLOAD_EMBEDDED_RE.test(wrapped)).toBe(true);
     }
   });
+
+  it.each(['API Error: 529 Overloaded', 'API Error: Repeated 529 Overloaded errors. The API is at capacity.'])(
+    'reads "%s" as an overload only in a subagent error, which carries no status',
+    (form) => {
+      expect(TRANSIENT_OVERLOAD_RESULT_RE.test(form)).toBe(false);
+      expect(TRANSIENT_OVERLOAD_EMBEDDED_RE.test(terminationTemplate(form, RATE_LIMIT_FIELDS))).toBe(true);
+    },
+  );
 
   it('keeps rejecting quota prose and benign mentions on both forms', () => {
     for (const re of [TRANSIENT_OVERLOAD_RESULT_RE, TRANSIENT_OVERLOAD_EMBEDDED_RE]) {

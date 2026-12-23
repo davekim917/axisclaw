@@ -205,14 +205,14 @@ findings with `write_memory_file`.
 
 The operator sees what is left without asking: `scripts/fleet-drift.ts`, the
 daily fleet-health check, runs the lint, read-only, on every
-`data/workgroups/<id>/memory` (each in its own process), then files one
-`fleet-drift: memoryLint:<key>` issue per workgroup with findings. It never
+`data/workgroups/<id>/memory` (each in its own process), then lists one
+`memoryLint:<key>` entry per workgroup with findings in the fleet-drift issue. It never
 writes to a tree: unreachable files and a root past the cap are fixed by hand
 with the repair below. The key is an opaque `wg-<hex>`
 assigned on first sight; the name-to-key map stays on the host in
 `data/fleet-drift/workgroup-keys.json`, so no issue names a workgroup. The
-issue carries counts, never paths; the open issue is the cooldown, and closing
-it re-arms. Only a missing path counts as absent: a tree it cannot read files
+issue carries counts, never paths; each daily run rewrites them, and the entry
+goes when the tree is clean. Only a missing path counts as absent: a tree it cannot read files
 `memoryLint:<key>:unreadable`, and a workgroups folder it cannot list, or a
 key map it cannot read or write, files `memoryLint:discovery` (the reasons go to the journal), and the other checks
 still run. `FLEET_DRIFT_DRY_RUN=1` reads the real key map and writes new keys only to a temp copy.
@@ -315,8 +315,7 @@ Deploying it:
 5. restart whenever
 6. run the lint on the host (`node container/skills/memory-lint/memory-lint.mjs data/workgroups/<workgroup-id>/memory`) for each tree once the last
    container on the old runner has exited, and again after any split. Do not
-   rely on the daily fleet-drift issue for this: while one is open it
-   suppresses new filings and keeps its old counts. An old runner has no cap
+   wait for the fleet-drift issue for this: it is rewritten once a day. An old runner has no cap
    rule and can grow a root past it, and the new write tool then refuses any
    root edit that leaves it over the cap, so split it again after a fresh
    backup
@@ -431,7 +430,9 @@ render a mention differently, stay separate.
 The epoch reuses the existing provider continuation lifecycle and
 `outbound.db` session-state key/value store. Compaction, rotation, `/clear`,
 and invalid-continuation recovery advance it; no new schema, ledger, daemon, or
-retrieval service exists.
+retrieval service exists. On Claude the runner puts the bootstrap back inside a
+compaction of the main thread and advances the epoch there, trying again on
+later polls when that write fails; a subagent's compaction does neither.
 
 If one source fails, the host keeps the trigger and healthy sources and adds an
 explicit degraded notice. It never presents a partial read as complete recall.

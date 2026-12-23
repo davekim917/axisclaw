@@ -5,6 +5,7 @@ import { getConfig } from './config.js';
 import { writeMessageOut } from './db/messages-out.js';
 import { getSessionRouting } from './db/session-routing.js';
 import type { MessageInRow } from './db/messages-in.js';
+import { writeNotice } from './modules/mailbox/index.js';
 
 let unconfirmed = true;
 
@@ -51,7 +52,7 @@ export async function confirmProviderTurn(
   if (back && back.provider.toLowerCase() === opts.providerName.toLowerCase()) {
     try {
       const routing = getSessionRouting();
-      await writeMessageOut({
+      await writeNotice({
         id: `provider-return-note-${randomUUID()}`,
         kind: 'chat',
         platform_id: routing.platform_id,

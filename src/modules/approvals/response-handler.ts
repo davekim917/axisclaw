@@ -359,7 +359,7 @@ async function applyResponse(
   await requestWake(session, 'approval-response');
 }
 
-function namespacedUserId(payload: ResponsePayload): string | null {
+export function namespacedUserId(payload: ResponsePayload): string | null {
   if (!payload.userId) return null;
   return payload.userId.includes(':') ? payload.userId : `${payload.channelType}:${payload.userId}`;
 }

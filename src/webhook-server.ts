@@ -3,6 +3,7 @@ import http from 'http';
 import type { Chat } from 'chat';
 
 import { log } from './log.js';
+import { createTunnelServer } from './tunnel-server.js';
 
 const DEFAULT_PORT = 3000;
 
@@ -108,7 +109,7 @@ export function ensureServerStarted(): void {
 
   const port = parseInt(process.env.WEBHOOK_PORT || String(DEFAULT_PORT), 10);
 
-  server = http.createServer((req, res) => {
+  server = createTunnelServer((req, res) => {
     // The body is fully try/caught, so this IIFE never rejects and `void` is safe.
     void (async () => {
       try {

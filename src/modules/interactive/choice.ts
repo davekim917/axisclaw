@@ -501,8 +501,13 @@ function payloadKey(row: PendingApproval): string | undefined {
  * router does (creating it when absent). Undefined when the card's channel is
  * not wired to the agent group; the caller then falls back to the requester.
  */
-async function cardConversationSession(
-  approval: PendingApproval,
+export async function cardConversationSession(
+  approval: Pick<
+    PendingApproval,
+    'agent_group_id' | 'channel_type' | 'platform_id' | 'thread_id' | 'platform_message_id'
+  > & {
+    instance?: string | null;
+  },
   requester: Session | undefined,
 ): Promise<Session | undefined> {
   const agentGroupId = approval.agent_group_id ?? requester?.agent_group_id;
@@ -572,8 +577,13 @@ export function formatChoiceResponse(fields: {
   ];
   // Keep the generic response byte-for-byte compatible for existing parsers.
   if (fields.releaseScope !== undefined) pairs.push(['release_scope', fields.releaseScope]);
-  const encode = (v: string): string => encodeURIComponent(v.replace(LONE_SURROGATE_RE, '�'));
-  return ['choice_response', ...pairs.map(([k, v]) => `${k}=${encode(v)}`)].join(' ');
+  return encodeAnswer('choice_response', pairs);
+}
+
+/** A question card's option values come from the agent's JSON unchecked, so one can be a number. */
+export function encodeAnswer(kind: string, pairs: Array<[string, string]>): string {
+  const encode = (v: string): string => encodeURIComponent(String(v).replace(LONE_SURROGATE_RE, '�'));
+  return [kind, ...pairs.map(([k, v]) => `${k}=${encode(v)}`)].join(' ');
 }
 
 async function relayChoice(ctx: ChoiceHandlerContext): Promise<Session | null> {

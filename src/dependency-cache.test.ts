@@ -1712,4 +1712,184 @@ describe('dependency cache', () => {
     mockExecFileSync.mockImplementation(() => 'PATH=/usr/local/bin\n');
     expect(agentImageFingerprint('agent:latest')).toBeNull();
   });
+
+  describe('verdicts kept between passes', () => {
+    const HOUR_MS = 60 * 60 * 1000;
+    const readFile = fs.readFileSync;
+
+    /** A sealed entry whose passed check is kept, and the time of that check. */
+    function checkedEntry(now = Date.now()): { src: string; entry: string; now: number } {
+      const src = makeProject(path.join(tmpRoot, 'topic-a', 'repo'));
+      expect(processPackageDir(startPass('apply', now), 'wg-a', src)).toBe('adopted');
+      collectCacheGarbage(startPass('apply', now));
+      return { src, entry: path.join(cacheRoot, 'wg-a', keyOf(src)), now };
+    }
+
+    /** Only a walk of the entry can see this: SEALED is untouched. */
+    function damage(entry: string): void {
+      fs.unlinkSync(path.join(entry, 'node_modules', 'left-pad', 'README.md'));
+    }
+
+    function gcQuarantines(now: number, ignoreKeptVerdicts = false): boolean {
+      const pass = startDependencyCachePass({
+        mode: 'apply',
+        cacheRoot,
+        now,
+        reclaimableBytes: dirSizeBytes,
+        fingerprint: () => FP,
+        ignoreKeptVerdicts,
+      });
+      collectCacheGarbage(pass);
+      return pass.counters.quarantined === 1;
+    }
+
+    it('trusts a kept verdict for the farm check and GC, and ignores it when told to', () => {
+      const { src, entry, now } = checkedEntry();
+      damage(entry);
+
+      expect(processPackageDir(startPass('apply', now), 'wg-a', src)).toBe('farm');
+      expect(gcQuarantines(now)).toBe(false);
+      expect(gcQuarantines(now, true)).toBe(true);
+    });
+
+    it('never links or converts on a kept verdict', () => {
+      const { entry, now } = checkedEntry();
+      damage(entry);
+      const bare = path.join(tmpRoot, 'topic-b', 'repo');
+      writeManifests(bare);
+      const linkPass = startPass('apply', now);
+      expect(linkPackageDir(linkPass, 'wg-a', bare)).toBe('quarantined');
+      expect(fs.existsSync(path.join(bare, 'node_modules'))).toBe(false);
+
+      fs.rmSync(cacheRoot, { recursive: true });
+      fs.rmSync(path.join(tmpRoot, 'topic-a'), { recursive: true });
+      const second = checkedEntry(now);
+      damage(second.entry);
+      const target = makeProject(path.join(tmpRoot, 'topic-c', 'repo'));
+      const before = inodes(path.join(target, 'node_modules'));
+      expect(processPackageDir(startPass('apply', now), 'wg-a', target)).toBe('quarantined');
+      expect(inodes(path.join(target, 'node_modules'))).toEqual(before);
+    });
+
+    it('never deletes on a kept verdict', () => {
+      const { src, entry } = checkedEntry();
+      fs.rmSync(path.join(src, 'node_modules'), { recursive: true });
+      const { sealedAt, lastLinkedAt } = JSON.parse(fs.readFileSync(path.join(entry, 'SEALED'), 'utf8')) as {
+        sealedAt: string;
+        lastLinkedAt: string;
+      };
+      const agedAt = Math.max(Date.parse(sealedAt), Date.parse(lastLinkedAt)) + 14 * DAY_MS;
+      // Kept as unlinked but one millisecond too young, so the next pass finds it aged on the kept verdict.
+      collectCacheGarbage(startPass('apply', agedAt - 1));
+      expect(fs.existsSync(entry)).toBe(true);
+      fs.mkdirSync(path.join(tmpRoot, 'late'));
+      fs.linkSync(path.join(entry, 'node_modules', 'left-pad', 'index.js'), path.join(tmpRoot, 'late', 'index.js'));
+
+      const pass = startPass('apply', agedAt);
+      collectCacheGarbage(pass);
+
+      expect(pass.counters.gcDeleted).toBe(0);
+      expect(fs.existsSync(entry)).toBe(true);
+    });
+
+    it('keeps no verdict made without a readable hidden lockfile', () => {
+      const now = Date.now();
+      const src = makeProject(path.join(tmpRoot, 'topic-a', 'repo'));
+      expect(processPackageDir(startPass('apply', now), 'wg-a', src)).toBe('adopted');
+      const entry = path.join(cacheRoot, 'wg-a', keyOf(src));
+      const read = vi.spyOn(fs, 'readFileSync').mockImplementation(((
+        file: fs.PathOrFileDescriptor,
+        ...rest: never[]
+      ) => {
+        if (file === path.join(entry, 'node_modules', '.package-lock.json')) throw new Error('EMFILE');
+        return readFile(file, ...rest);
+      }) as typeof fs.readFileSync);
+      collectCacheGarbage(startPass('apply', now));
+      read.mockRestore();
+      damage(entry);
+
+      expect(gcQuarantines(now)).toBe(true);
+    });
+
+    it('still recognizes a farm after one failed read of the hidden lockfile', () => {
+      const now = Date.now();
+      // Sorts before every other file, so without the lockfile it is taken for the shared one.
+      const pkgs = (built: string): PkgSpec[] => [
+        ...PKGS,
+        {
+          key: 'node_modules/@a/native',
+          name: '@a/native',
+          version: '1.0.0',
+          files: { 'build.txt': built },
+          lock: { hasInstallScript: true },
+        },
+      ];
+      const src = makeProject(path.join(tmpRoot, 'topic-a', 'repo'), { pkgs: pkgs('built in a') });
+      const farm = makeProject(path.join(tmpRoot, 'topic-b', 'repo'), { pkgs: pkgs('built in b') });
+      expect(processPackageDir(startPass('apply', now), 'wg-a', src)).toBe('adopted');
+      expect(processPackageDir(startPass('apply', now), 'wg-a', farm)).toBe('converted');
+      const lockfile = path.join(cacheRoot, 'wg-a', keyOf(src), 'node_modules', '.package-lock.json');
+      let failed = false;
+      const read = vi.spyOn(fs, 'readFileSync').mockImplementation(((
+        file: fs.PathOrFileDescriptor,
+        ...rest: never[]
+      ) => {
+        if (file === lockfile && !failed) {
+          failed = true;
+          throw new Error('EMFILE');
+        }
+        return readFile(file, ...rest);
+      }) as typeof fs.readFileSync);
+      const pass = startDependencyCachePass({
+        mode: 'apply',
+        cacheRoot,
+        now,
+        reclaimableBytes: dirSizeBytes,
+        fingerprint: () => FP,
+        ignoreKeptVerdicts: true,
+      });
+      collectCacheGarbage(pass);
+      read.mockRestore();
+      expect(failed).toBe(true);
+
+      expect(processPackageDir(startPass('apply', now), 'wg-a', farm)).toBe('farm');
+    });
+
+    it('checks again when SEALED changed', () => {
+      const { entry, now } = checkedEntry();
+      damage(entry);
+      expect(gcQuarantines(now)).toBe(false);
+
+      const sealed = path.join(entry, 'SEALED');
+      const bytes = fs.readFileSync(sealed);
+      fs.unlinkSync(sealed);
+      fs.writeFileSync(sealed, bytes);
+
+      expect(gcQuarantines(now)).toBe(true);
+    });
+
+    it('checks every entry once per 6 hours, spread over the hourly passes', () => {
+      const now = Date.now();
+      for (let i = 0; i < 12; i++) {
+        const src = makeProject(path.join(tmpRoot, `topic-${i}`, 'repo'), { pkgs: variantPkgs(`spread-${i}`) });
+        expect(processPackageDir(startPass('apply', now), 'wg-a', src)).toBe('adopted');
+      }
+      const read = vi.spyOn(fs, 'readFileSync');
+      const checkedIn = (at: number): string[] => {
+        read.mockClear();
+        collectCacheGarbage(startPass('apply', at));
+        return read.mock.calls.map(([file]) => String(file)).filter((file) => file.endsWith('/SEALED'));
+      };
+      expect(checkedIn(now)).toHaveLength(12);
+
+      for (const firstHour of [1, 7]) {
+        const passes = Array.from({ length: 6 }, (_, i) => checkedIn(now + (firstHour + i) * HOUR_MS));
+        expect(passes.flat().sort()).toEqual(
+          cacheEntries('wg-a').map((key) => path.join(cacheRoot, 'wg-a', key, 'SEALED')),
+        );
+        expect(Math.max(...passes.map((files) => files.length))).toBeLessThan(12);
+      }
+      read.mockRestore();
+    });
+  });
 });

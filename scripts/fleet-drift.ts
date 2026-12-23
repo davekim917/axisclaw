@@ -2,10 +2,10 @@
 /**
  * Daily control-band fleet-health check, run by a systemd timer (data/systemd/ holds reference
  * copies). Fail-closed: any unreadable source throws, never a silent zero. Banded metrics breach at
- * median + 3×MAD of the prior days (warm-up below 7 days, except the instruction-stack tripwire). A
- * breach files one `fleet-drift` issue per metric; an open issue with that title prefix IS the
- * cooldown, and closing it re-arms. Each workgroup's memory tree is linted, read-only, as a static check of the same
- * kind.
+ * median + 3×MAD of the prior days (warm-up below 7 days, except the instruction-stack tripwire).
+ * Breaches share one `fleet-drift` issue, which each run rewrites and the first clean run closes. Each workgroup's
+ * memory tree is linted, read-only, as a static check of the same kind, and each group's newest recorded skill list is
+ * read for skills that lost their text.
  *
  * FLEET_DRIFT_DRY_RUN=1 writes to a temp path and never files, but still reads the REAL history.
  */
@@ -51,19 +51,9 @@ export function checkBand(value: number, priorValues: number[], flatZeroGuardAbs
   return { breach: value > threshold, median: med, madScaled, threshold };
 }
 
-/** A paused series is an absorbing state: flag it once it's been sitting unresumed for a few days. */
-export function pausedSeriesBreach(pausedSeries: number, oldestPausedDays: number): boolean {
-  return pausedSeries > 0 && oldestPausedDays >= 3;
-}
-
 /** Below recurrence.ts SCRIPT_FAIL_PAUSE_CAP (8), to catch the streak before it pauses itself. */
 export function failedStreakBreach(failedStreakMax: number): boolean {
   return failedStreakMax >= 6;
-}
-
-export function isDuplicateBreach(openTitles: string[], metric: string): boolean {
-  const prefix = `fleet-drift: ${metric} `;
-  return openTitles.some((t) => t.startsWith(prefix));
 }
 
 export function isWarmingUp(priorLineCount: number): boolean {
@@ -73,28 +63,6 @@ export function isWarmingUp(priorLineCount: number): boolean {
 /** Excludes cancelled/paused series: nothing resets a dead series' streak, so it would breach forever. */
 export function isLiveForStreak(latestStatus: string): boolean {
   return latestStatus !== 'cancelled' && latestStatus !== 'paused';
-}
-
-export interface PauseState {
-  [seriesKey: string]: string; // ISO timestamp this script first observed the series paused
-}
-
-/**
- * `pauseTask` stamps no timestamp, so first-observed-paused is tracked across runs: a LOWER bound
- * on pause duration.
- */
-export function advancePauseState(
-  prevState: PauseState,
-  currentlyPausedKeys: string[],
-  nowIso: string,
-): { state: PauseState; oldestPausedDays: number } {
-  const state: PauseState = {};
-  for (const key of currentlyPausedKeys) state[key] = prevState[key] ?? nowIso;
-
-  const firstSeenMs = Object.values(state).map((iso) => Date.parse(iso));
-  if (firstSeenMs.length === 0) return { state, oldestPausedDays: 0 };
-  const oldestPausedDays = (Date.parse(nowIso) - Math.min(...firstSeenMs)) / (24 * 60 * 60 * 1000);
-  return { state, oldestPausedDays };
 }
 
 interface TaskRow {
@@ -179,25 +147,11 @@ function collectErrorEvents24h(logsDir: string, nowMs: number): number {
   return countRecentErrorLines(primary, nowMs) + countRecentErrorLines(rotated, nowMs);
 }
 
-/** Missing state.json is a normal first run; a present-but-corrupt one fails closed. */
-function readPauseState(p: string): PauseState {
-  try {
-    return JSON.parse(fs.readFileSync(p, 'utf-8')) as PauseState;
-  } catch (err) {
-    const code = (err as NodeJS.ErrnoException).code;
-    if (code === 'ENOENT') return {};
-    throw new Error(`cannot read pause-tracking state ${p}: ${err instanceof Error ? err.message : String(err)}`, {
-      cause: err,
-    });
-  }
-}
-
-export function collectScheduledTaskHealth(dataDir: string): { pausedSeriesKeys: string[]; failedStreakMax: number } {
+export function collectFailedStreakMax(dataDir: string): number {
   const sessionsRoot = path.join(dataDir, 'v2-sessions');
-  const pausedSeriesKeys: string[] = [];
   let failedStreakMax = 0;
 
-  if (!fs.existsSync(sessionsRoot)) return { pausedSeriesKeys, failedStreakMax };
+  if (!fs.existsSync(sessionsRoot)) return failedStreakMax;
 
   for (const groupDir of fs.readdirSync(sessionsRoot)) {
     const groupPath = path.join(sessionsRoot, groupDir);
@@ -214,11 +168,10 @@ export function collectScheduledTaskHealth(dataDir: string): { pausedSeriesKeys:
             `SELECT id, series_id, status, seq, timestamp FROM messages_in WHERE kind = 'task' ORDER BY seq DESC`,
           )
           .all() as TaskRow[];
-        for (const [seriesKey, stat] of computeSeriesStats(rows)) {
+        for (const stat of computeSeriesStats(rows).values()) {
           if (isLiveForStreak(stat.latestStatus) && stat.failedStreak > failedStreakMax) {
             failedStreakMax = stat.failedStreak;
           }
-          if (stat.latestStatus === 'paused') pausedSeriesKeys.push(seriesKey);
         }
       } finally {
         db.close();
@@ -226,7 +179,7 @@ export function collectScheduledTaskHealth(dataDir: string): { pausedSeriesKeys:
     }
   }
 
-  return { pausedSeriesKeys, failedStreakMax };
+  return failedStreakMax;
 }
 
 interface StoredMetrics {
@@ -234,20 +187,18 @@ interface StoredMetrics {
   disk_used_bytes: number;
   disk_pct: number;
   error_events_24h: number;
-  paused_series: number;
-  oldest_paused_days: number;
   failed_streak_max: number;
 }
 
 function collectRaw(now: Date): {
   disk: { usedBytes: number; pct: number };
   errorEvents24h: number;
-  taskHealth: { pausedSeriesKeys: string[]; failedStreakMax: number };
+  failedStreakMax: number;
 } {
   return {
     disk: collectDisk(DATA_DIR),
     errorEvents24h: collectErrorEvents24h(path.join(REPO_ROOT, 'logs'), now.getTime()),
-    taskHealth: collectScheduledTaskHealth(DATA_DIR),
+    failedStreakMax: collectFailedStreakMax(DATA_DIR),
   };
 }
 
@@ -260,14 +211,16 @@ function loadPriorMetrics(ndjsonPath: string): StoredMetrics[] {
     .map((l) => JSON.parse(l) as StoredMetrics);
 }
 
-interface Breach {
+export interface Breach {
   metric: string;
   ruleDescription: string;
   todayValue?: number;
   last7RawValues?: number[];
+  /** Something could not be checked, so what an earlier run found there may still stand. */
+  unchecked?: true;
 }
 
-function detectBreaches(metrics: StoredMetrics, priorMetrics: StoredMetrics[]): Breach[] {
+function detectBandBreaches(metrics: StoredMetrics, priorMetrics: StoredMetrics[]): Breach[] {
   const breaches: Breach[] = [];
 
   const priorDiskUsed = priorMetrics.map((m) => m.disk_used_bytes);
@@ -300,17 +253,12 @@ function detectBreaches(metrics: StoredMetrics, priorMetrics: StoredMetrics[]): 
     });
   }
 
-  if (pausedSeriesBreach(metrics.paused_series, metrics.oldest_paused_days)) {
-    breaches.push({
-      metric: 'paused_series',
-      todayValue: metrics.paused_series,
-      ruleDescription:
-        `paused_series=${metrics.paused_series} > 0 AND oldest_paused_days=${metrics.oldest_paused_days} >= 3 ` +
-        `(fixed rule, no band — a paused series is an absorbing state)`,
-      last7RawValues: [...priorMetrics.map((m) => m.paused_series), metrics.paused_series].slice(-7),
-    });
-  }
+  return breaches;
+}
 
+/** The bands need a week of history; the fixed rule does not. */
+export function detectBreaches(metrics: StoredMetrics, priorMetrics: StoredMetrics[]): Breach[] {
+  const breaches = isWarmingUp(priorMetrics.length) ? [] : detectBandBreaches(metrics, priorMetrics);
   if (failedStreakBreach(metrics.failed_streak_max)) {
     breaches.push({
       metric: 'failed_streak_max',
@@ -323,6 +271,14 @@ function detectBreaches(metrics: StoredMetrics, priorMetrics: StoredMetrics[]): 
   return breaches;
 }
 
+import {
+  listedGroups,
+  lostTexts,
+  newestSkillListing,
+  UnknownListingFormat,
+  type ListedGroup,
+} from './lib/skill-listing.js';
+
 // The scan lives in ./instruction-surface.ts so it imports without loading better-sqlite3.
 import { findAtImports, MISSING_PATH_CODES, scanBannedPatterns } from './instruction-surface.js';
 
@@ -330,6 +286,8 @@ export { scanBannedPatterns };
 
 /** Claude Code still auto-loads a leftover CLAUDE.local.md, so it is scanned too. */
 const GROUP_STANDING_FILENAMES = ['standing-instructions.md', 'CLAUDE.local.md'];
+/** A group's standing file cites the operator's rulings by date and PR on purpose. */
+const RULING_REFERENCES = new Set(['iso_date', 'issue_or_pr_ref']);
 
 export interface InstructionStackBreach {
   metric: 'container' | 'trunkDoc' | 'groupStanding' | 'effectiveStack';
@@ -443,7 +401,9 @@ function readGroupStandingFiles(
     }
     files.push({
       realPath: resolved.realPath,
-      bannedHits: scanBannedPatterns(fs.readFileSync(resolved.realPath, 'utf-8'), ticketKeys),
+      bannedHits: scanBannedPatterns(fs.readFileSync(resolved.realPath, 'utf-8'), ticketKeys).filter(
+        (pattern) => !RULING_REFERENCES.has(pattern),
+      ),
     });
   }
   return { files, unscannable };
@@ -691,7 +651,7 @@ function describeInstructionStackBreach(b: InstructionStackBreach): string {
   return parts.join('; ');
 }
 
-/** Pattern and unscannable breaches must not share a metric identity, or the issue-title dedup collapses them. */
+/** Pattern and unscannable breaches must not share a metric identity, or the second reads as already reported. */
 export function instructionStackBreachKind(b: InstructionStackBreach): string {
   return b.unscannable.length > 0 ? 'unscannable' : 'pattern';
 }
@@ -704,6 +664,7 @@ function detectInstructionStackBreaches(
   return checkInstructionStack(containerClaudeMdPath, groupsRoot, trunkClaudeMdPath).map((b) => ({
     metric: `instructionStack:${b.metric}:${instructionStackBreachKind(b)}:${b.scope}`,
     ruleDescription: describeInstructionStackBreach(b),
+    ...(b.unscannable.length > 0 ? { unchecked: true as const } : {}),
   }));
 }
 
@@ -782,7 +743,9 @@ export function checkWorkgroupMemory(
     console.error(`fleet-drift: memory check stopped: ${String(err)}`);
     out.breaches.push({
       metric: 'memoryLint:discovery',
-      ruleDescription: 'the memory check could not finish, so some trees were not checked; the reason is in the fleet-drift journal',
+      ruleDescription:
+        'the memory check could not finish, so some trees were not checked; the reason is in the fleet-drift journal',
+      unchecked: true,
     });
     return out;
   }
@@ -807,7 +770,9 @@ function checkEachWorkgroup(
     console.error(`fleet-drift: could not list workgroups: ${String(err)}`);
     breaches.push({
       metric: 'memoryLint:discovery',
-      ruleDescription: 'the workgroups folder could not be listed, so no memory tree was checked; the reason is in the fleet-drift journal',
+      ruleDescription:
+        'the workgroups folder could not be listed, so no memory tree was checked; the reason is in the fleet-drift journal',
+      unchecked: true,
     });
     return out;
   }
@@ -817,7 +782,9 @@ function checkEachWorkgroup(
       console.error(`fleet-drift: memory lint could not check workgroup ${workgroup}: ${reason}`);
       breaches.push({
         metric: `memoryLint:${keyOf(workgroup)}:unreadable`,
-        ruleDescription: "the memory lint could not check this workgroup's tree; the reason is in the fleet-drift journal",
+        ruleDescription:
+          "the memory lint could not check this workgroup's tree; the reason is in the fleet-drift journal",
+        unchecked: true,
       });
     };
     try {
@@ -851,6 +818,48 @@ function checkEachWorkgroup(
     });
   }
   return out;
+}
+
+const SKILL_LIST_WINDOW_MS = 7 * 24 * 60 * 60 * 1000;
+
+/** A group with no Claude session in the window has nothing to judge. */
+export function checkSkillLists(
+  groups: readonly Pick<ListedGroup, 'id' | 'folder'>[],
+  dataDir: string,
+  nowMs: number,
+): Breach[] {
+  const unread: Breach[] = [];
+  const losing = groups.flatMap(({ id, folder }) => {
+    try {
+      const listing = newestSkillListing(dataDir, id, nowMs - SKILL_LIST_WINDOW_MS);
+      const lost = listing ? lostTexts(listing) : [];
+      return listing && lost.length > 0 ? [{ folder, lost, chars: listing.chars }] : [];
+    } catch (err) {
+      if (!(err instanceof UnknownListingFormat) && (err as NodeJS.ErrnoException).code === undefined) throw err;
+      console.error(`fleet-drift: the skill list of ${folder} could not be read: ${String(err)}`);
+      unread.push({
+        metric: `skill_list_texts:${folder}:unreadable`,
+        ruleDescription: `the skill list of ${folder} could not be read; the reason is in the fleet-drift journal`,
+        unchecked: true,
+      });
+      return [];
+    }
+  });
+  if (losing.length === 0) return unread;
+  const detail = losing.map(({ folder, lost, chars }) => {
+    const more = lost.length > 5 ? ` and ${lost.length - 5} more` : '';
+    return `${folder} (${chars} characters): ${lost.slice(0, 5).join(', ')}${more}`;
+  });
+  return [
+    {
+      metric: 'skill_list_texts',
+      todayValue: losing.reduce((sum, { lost }) => sum + lost.length, 0),
+      ruleDescription:
+        `skills lost their text in the list agents get, so agents cannot tell when to load them. ${detail.join('; ')}. ` +
+        'Shorten texts, scope a plugin or make it a pack: docs/workgroups.md#keeping-the-skill-list-short',
+    },
+    ...unread,
+  ];
 }
 
 /**
@@ -938,16 +947,17 @@ export function checkHostTool(tool: HostToolPin, dockerfilePath: string, home: s
   if (!bin) return [];
 
   const breach = (ruleDescription: string): Breach[] => [{ metric: tool.metric, ruleDescription }];
+  const notCompared = (reason: string): Breach[] => breach(reason).map((b) => ({ ...b, unchecked: true }));
   const pin = readArg(fs.readFileSync(dockerfilePath, 'utf-8'), tool.arg);
-  if (!pin) return breach(`no ${tool.arg} in ${dockerfilePath} to compare ${bin} with`);
+  if (!pin) return notCompared(`no ${tool.arg} in ${dockerfilePath} to compare ${bin} with`);
   let output: string;
   try {
     output = execFileSync(bin, ['--version'], { encoding: 'utf-8', timeout: 60_000 });
   } catch (err) {
-    return breach(`${bin} --version failed: ${err instanceof Error ? err.message : String(err)}`);
+    return notCompared(`${bin} --version failed: ${err instanceof Error ? err.message : String(err)}`);
   }
   const version = /\d+\.\S+/.exec(output)?.[0];
-  if (!version) return breach(`no version in ${bin} --version: ${JSON.stringify(output)}`);
+  if (!version) return notCompared(`no version in ${bin} --version: ${JSON.stringify(output)}`);
   if (tool.newerLine) {
     console.log(`fleet-drift: host launcher vs Dockerfile pin: ${bin} ${version}, ${tool.arg} ${pin}`);
   }
@@ -955,7 +965,7 @@ export function checkHostTool(tool: HostToolPin, dockerfilePath: string, home: s
     return breach(`${bin} is ${version}, older than the image's ${pin}. ${tool.upgrade(pin)}`);
   }
   if (tool.newerLine && releaseLine(version) !== releaseLine(pin)) {
-    // One open issue per metric is the cooldown, so this fix gets its own metric and never hides a host-behind issue.
+    // Its own metric, so a host that goes from behind to ahead is announced as something new.
     return [
       {
         metric: `${tool.metric}:newerLine`,
@@ -966,60 +976,105 @@ export function checkHostTool(tool: HostToolPin, dockerfilePath: string, home: s
   return [];
 }
 
-function fetchOpenFleetDriftTitles(): string[] {
-  const out = execFileSync(
-    'gh',
-    ['issue', 'list', '--state', 'open', '--label', 'fleet-drift', '--limit', '500', '--json', 'title'],
-    { encoding: 'utf-8' },
-  );
-  return (JSON.parse(out) as Array<{ title: string }>).map((r) => r.title);
-}
+/** The one open issue every breach is reported in: rewritten by each complete run, closed by the first clean one. */
+export const DRIFT_ISSUE_TITLE = 'fleet-drift: checks out of band';
+/** First line of the issue's body. The script files as the owner, so the author cannot tell its issue from a person's. */
+export const DRIFT_ISSUE_MARKER = '<!-- fleet-drift -->';
 
-function buildIssueBody(breach: Breach): string {
-  return [
-    `Metric: ${breach.metric}`,
+type Gh = (args: string[]) => string;
+
+const gh: Gh = (args) => execFileSync('gh', args, { encoding: 'utf-8' });
+
+function breachSections(breaches: Breach[]): string[] {
+  return breaches.flatMap((breach) => [
+    `### \`${breach.metric}\``,
     ...(breach.todayValue === undefined ? [] : [`Today's value: ${breach.todayValue}`]),
     `Rule: ${breach.ruleDescription}`,
     ...(breach.last7RawValues === undefined ? [] : [`Last 7 raw values: ${breach.last7RawValues.join(', ')}`]),
     '',
+  ]);
+}
+
+function buildIssueBody(breaches: Breach[], nowIso: string): string {
+  return [
+    DRIFT_ISSUE_MARKER,
+    `Out of band in the run of ${nowIso}. Each daily run that checks everything rewrites this list and closes the issue once every check is back in band; one that could not check everything only adds to it. A check new to the list is announced in a comment.`,
+    '',
+    ...breachSections(breaches),
     'Reproduce: `FLEET_DRIFT_DRY_RUN=1 node_modules/.bin/tsx scripts/fleet-drift.ts` ' +
-      '(collects and prints, writes ndjson to a temp path, never files issues)',
+      '(collects and prints, writes ndjson to a temp path, never touches the issue)',
     '',
     'Filed by scripts/fleet-drift.ts (deterministic; no model involved).',
   ].join('\n');
 }
 
-function fileBreachIssues(breaches: Breach[]): void {
-  execFileSync(
-    'gh',
-    ['label', 'create', 'fleet-drift', '--description', 'filed by scripts/fleet-drift.ts', '--force'],
-    { stdio: 'pipe' },
-  );
-  const openTitles = fetchOpenFleetDriftTitles();
-  const dateStr = new Date().toISOString().slice(0, 10);
-  for (const breach of breaches) {
-    if (isDuplicateBreach(openTitles, breach.metric)) {
-      console.log(`fleet-drift: ${breach.metric} suppressed (open issue exists)`);
-      continue;
-    }
-    const title = `fleet-drift: ${breach.metric} out of band (${dateStr})`;
-    const url = execFileSync(
-      'gh',
-      ['issue', 'create', '--title', title, '--body', buildIssueBody(breach), '--label', 'fleet-drift'],
-      { encoding: 'utf-8' },
-    ).trim();
-    console.log(`fleet-drift: filed issue for ${breach.metric}: ${url}`);
-  }
+function reportedMetrics(body: string): Set<string> {
+  return new Set([...body.matchAll(/^### `(.+)`\r?$/gm)].map((match) => match[1]));
 }
 
-function logAndFileBreaches(breaches: Breach[], dryRun: boolean): void {
-  for (const b of breaches) console.log(`fleet-drift: BREACH ${b.metric} — ${b.ruleDescription}`);
-  if (breaches.length === 0) return;
-  if (dryRun) {
-    console.log(`fleet-drift: dry run — skipping gh issue create for: ${breaches.map((b) => b.metric).join(', ')}`);
-  } else {
-    fileBreachIssues(breaches);
+/** A `partial` run skipped a check. It, or one with an `unchecked` breach, only adds to the issue. */
+export function syncDriftIssue(
+  breaches: Breach[],
+  nowIso: string,
+  run: Gh = gh,
+  options: { partial?: boolean } = {},
+): void {
+  const partial = options.partial === true || breaches.some((breach) => breach.unchecked);
+  const listed = run([
+    'issue',
+    'list',
+    '--state',
+    'open',
+    '--label',
+    'fleet-drift',
+    '--limit',
+    '500',
+    '--json',
+    'number,title,body',
+  ]);
+  const open = (JSON.parse(listed) as Array<{ number: number; title: string; body: string }>).find(
+    (issue) => issue.title === DRIFT_ISSUE_TITLE && issue.body.startsWith(DRIFT_ISSUE_MARKER),
+  );
+
+  if (breaches.length === 0) {
+    if (!open || partial) return;
+    run(['issue', 'close', String(open.number), '--comment', `Every check is back in band in the run of ${nowIso}.`]);
+    console.log(`fleet-drift: closed #${open.number}: every check is back in band`);
+    return;
   }
+
+  if (!open) {
+    run(['label', 'create', 'fleet-drift', '--description', 'filed by scripts/fleet-drift.ts', '--force']);
+    const url = run([
+      'issue',
+      'create',
+      '--title',
+      DRIFT_ISSUE_TITLE,
+      '--body',
+      buildIssueBody(breaches, nowIso),
+      '--label',
+      'fleet-drift',
+    ]);
+    console.log(`fleet-drift: filed ${url.trim()}`);
+    return;
+  }
+  // Comment before the edit: if the edit then fails, the next run still finds the check missing and says it again.
+  const known = reportedMetrics(open.body);
+  const added = breaches.filter((breach) => !known.has(breach.metric));
+  if (added.length > 0) {
+    const lines = added.map((breach) => `- \`${breach.metric}\`: ${breach.ruleDescription}`);
+    run(['issue', 'comment', String(open.number), '--body', ['Newly out of band:', '', ...lines].join('\n')]);
+  }
+  if (partial && added.length === 0) return;
+  const body = partial ? [open.body, '', ...breachSections(added)].join('\n') : buildIssueBody(breaches, nowIso);
+  run(['issue', 'edit', String(open.number), '--body', body]);
+  console.log(`fleet-drift: updated #${open.number} (${breaches.length} out of band, ${added.length} new)`);
+}
+
+function reportBreaches(breaches: Breach[], nowIso: string, dryRun: boolean, partial: boolean): void {
+  for (const b of breaches) console.log(`fleet-drift: BREACH ${b.metric} — ${b.ruleDescription}`);
+  if (dryRun) console.log(`fleet-drift: dry run — issue untouched (${breaches.length} out of band)`);
+  else syncDriftIssue(breaches, nowIso, gh, { partial });
 }
 
 function main(): number {
@@ -1031,49 +1086,34 @@ function main(): number {
 
     const fleetDriftDir = path.join(DATA_DIR, 'fleet-drift');
     const realNdjsonPath = path.join(fleetDriftDir, 'metrics.ndjson');
-    const realStatePath = path.join(fleetDriftDir, 'state.json');
     const priorMetrics = loadPriorMetrics(realNdjsonPath);
-    const prevPauseState = readPauseState(realStatePath);
-    const { state: newPauseState, oldestPausedDays } = advancePauseState(
-      prevPauseState,
-      raw.taskHealth.pausedSeriesKeys,
-      nowIso,
-    );
 
     const metrics: StoredMetrics = {
       ts: nowIso,
       disk_used_bytes: raw.disk.usedBytes,
       disk_pct: raw.disk.pct,
       error_events_24h: raw.errorEvents24h,
-      paused_series: raw.taskHealth.pausedSeriesKeys.length,
-      oldest_paused_days: Math.round(oldestPausedDays * 100) / 100,
-      failed_streak_max: raw.taskHealth.failedStreakMax,
+      failed_streak_max: raw.failedStreakMax,
     };
 
     let ndjsonWritePath = realNdjsonPath;
-    let stateWritePath = realStatePath;
     const realKeysPath = path.join(fleetDriftDir, 'workgroup-keys.json');
     let keysPath = realKeysPath;
     if (dryRun) {
       const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'fleet-drift-dry-'));
       ndjsonWritePath = path.join(tmpDir, 'metrics.ndjson');
-      stateWritePath = path.join(tmpDir, 'state.json');
       keysPath = path.join(tmpDir, 'workgroup-keys.json');
     } else {
       fs.mkdirSync(fleetDriftDir, { recursive: true });
     }
     fs.appendFileSync(ndjsonWritePath, `${JSON.stringify(metrics)}\n`);
-    fs.writeFileSync(stateWritePath, JSON.stringify(newPauseState));
     if (dryRun) {
-      console.log(
-        `fleet-drift: dry run — wrote today's line to ${ndjsonWritePath} and pause-state to ${stateWritePath} (real files untouched)`,
-      );
+      console.log(`fleet-drift: dry run — wrote today's line to ${ndjsonWritePath} (real files untouched)`);
     }
 
     const memory = checkWorkgroupMemory(path.join(DATA_DIR, 'workgroups'), keysPath, MEMORY_LINT_SCRIPT, realKeysPath);
     console.log(`fleet-drift: memory lint findings=${JSON.stringify(memory.findings)}`);
 
-    // Static checks with no history: run (and can file) even during warm-up.
     const staticBreaches = [
       ...memory.breaches,
       ...detectInstructionStackBreaches(
@@ -1081,22 +1121,19 @@ function main(): number {
         path.join(REPO_ROOT, 'groups'),
         path.join(REPO_ROOT, 'CLAUDE.md'),
       ),
+      ...checkSkillLists(listedGroups(DATA_DIR), DATA_DIR, now.getTime()),
       ...checkHostGlobalInstructions(os.homedir()),
       ...Object.values(HOST_TOOL_PINS).flatMap((tool) =>
         checkHostTool(tool, path.join(REPO_ROOT, 'container', 'Dockerfile'), os.homedir(), process.env.PATH ?? ''),
       ),
     ];
 
-    if (isWarmingUp(priorMetrics.length)) {
-      console.log(`fleet-drift: warming up (${priorMetrics.length}/7 runs of history)`);
-      logAndFileBreaches(staticBreaches, dryRun);
-      return 0;
-    }
-
     const breaches = [...detectBreaches(metrics, priorMetrics), ...staticBreaches];
     const status = breaches.length > 0 ? 'breach' : 'ok';
     console.log(`fleet-drift: ${status} metrics=${JSON.stringify(metrics)}`);
-    logAndFileBreaches(breaches, dryRun);
+    const warmingUp = isWarmingUp(priorMetrics.length);
+    if (warmingUp) console.log(`fleet-drift: warming up (${priorMetrics.length}/7 runs of history)`);
+    reportBreaches(breaches, nowIso, dryRun, warmingUp);
 
     return 0;
   } catch (err) {

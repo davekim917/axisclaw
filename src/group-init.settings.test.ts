@@ -151,6 +151,11 @@ describe('skillOverrides (listing diet)', () => {
     const fresh = JSON.parse(fs.readFileSync(file, 'utf-8'));
     expect(fresh.skillOverrides['update-config']).toBe('user-invocable-only');
     expect(fresh.skillOverrides['claude-api']).toBe('name-only');
+    expect(fresh.skillOverrides).toMatchObject({
+      dataviz: 'name-only',
+      'memory-lint': 'name-only',
+      'plugin-authoring': 'user-invocable-only',
+    });
     // No entry may use 'off' — that would make a skill uninvocable even by name.
     expect(Object.values(fresh.skillOverrides)).not.toContain('off');
 

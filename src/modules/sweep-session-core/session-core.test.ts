@@ -311,7 +311,7 @@ describe('S2-PR9 — per-session core', () => {
 
   // ── Answered-but-pending backfill ──────────────────────────────────────────
   //
-  // The runner hides a pending row once messages_out holds a non-status reply
+  // The runner hides a pending row once messages_out holds an answer
   // to it written at/after its process_after (`isResponded`,
   // container/agent-runner/src/modules/mailbox/selection.ts:333-339). Every
   // case below is one side of that predicate, driven through the REGISTERED S2
@@ -396,9 +396,9 @@ describe('S2-PR9 — per-session core', () => {
       // answer (selection.ts:302-309, the series-poison rule).
       seedTask(inDb, 'task-early-reply', 1, dueAt);
       reply(outDb, 'out-early', 'task-early-reply', beforeDue);
-      // Progress rows are not answers.
-      seedTask(inDb, 'task-status-only', 2, dueAt);
-      reply(outDb, 'out-status', 'task-status-only', afterDue, 'status');
+      seedTask(inDb, 'task-notes-only', 2, dueAt);
+      for (const kind of ['status', 'work_log', 'task_list'])
+        reply(outDb, `out-${kind}`, 'task-notes-only', afterDue, kind);
       // No reply at all.
       seedTask(inDb, 'task-unanswered', 3, dueAt);
       // Malformed timestamps: the runner's `ts >= due` is false on NaN, so it
@@ -417,7 +417,7 @@ describe('S2-PR9 — per-session core', () => {
       await runPlanThroughDueCount(ctx);
 
       expect(statusOf(inDb, 'task-early-reply')).toBe('pending');
-      expect(statusOf(inDb, 'task-status-only')).toBe('pending');
+      expect(statusOf(inDb, 'task-notes-only')).toBe('pending');
       expect(statusOf(inDb, 'task-unanswered')).toBe('pending');
       expect(statusOf(inDb, 'task-bad-reply-ts')).toBe('pending');
       expect(statusOf(inDb, 'task-bad-due')).toBe('pending');
@@ -615,9 +615,24 @@ describe('S2-PR9 — per-session core', () => {
       outDb
         .prepare(
           `INSERT INTO messages_out (id, seq, in_reply_to, timestamp, kind, content)
-           VALUES ('reply-1', 1, 'm-answered', ?, 'chat', '{}')`,
+           VALUES ('reply-1', 1, 'm-answered', ?, 'chat', '{}'), ('note-1', 3, 'm-retry', ?, 'work_log', '{}')`,
         )
-        .run(new Date(t0).toISOString());
+        .run(new Date(t0).toISOString(), new Date(t0).toISOString());
+      // Replied to before it was due: that reply was to an earlier occurrence.
+      const at = (minutesAgo: number) => new Date(t0 - minutesAgo * 60_000).toISOString();
+      inDb
+        .prepare(
+          `INSERT INTO messages_in (id, seq, kind, timestamp, status, process_after, tries, content)
+           VALUES ('m-early-reply', 4, 'task', ?, 'pending', ?, 0, '{}')`,
+        )
+        .run(at(60), at(20));
+      outDb.prepare("INSERT INTO processing_ack VALUES ('m-early-reply', 'processing', ?)").run(at(10));
+      outDb
+        .prepare(
+          `INSERT INTO messages_out (id, seq, in_reply_to, timestamp, kind, content)
+           VALUES ('reply-early', 5, 'm-early-reply', ?, 'chat', '{}')`,
+        )
+        .run(at(30));
 
       const calls: string[] = [];
       await runRegisteredOrphanReset(mailbox, calls);
@@ -631,6 +646,7 @@ describe('S2-PR9 — per-session core', () => {
 
       // Dup-reply guard: an already-answered input is completed, never retried.
       expect(read('m-answered')).toEqual({ status: 'completed', tries: 0, process_after: null });
+      expect(read('m-early-reply')).toMatchObject({ status: 'pending', tries: 1 });
       // At MAX_TRIES: failed, not deferred again.
       expect(read('m-spent')).toMatchObject({ status: 'failed', tries: MAX_TRIES });
       expect(read('m-spent').process_after).toBeNull();

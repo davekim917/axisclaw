@@ -1078,7 +1078,9 @@ describe('buildSessionServicesSnapshot', () => {
         expect(text).toContain('never the owner connection string from Render');
         expect(text).toContain('dashboard steps for a human');
         expect(text).not.toContain('blocked at the gateway');
-        expect(text).toContain('Production (Initech backend): your key deploys Initech backend and reads status');
+        expect(text).toContain(
+          'Production (Initech backend): your own key is there only for deploying Initech backend and reading status',
+        );
         expect(text).not.toContain('a restart of');
 
         write([ag.id], 'execute', {
@@ -1089,12 +1091,12 @@ describe('buildSessionServicesSnapshot', () => {
         });
         const optedIn = await renderActivation();
         expect(optedIn).toContain(
-          'Production (Initech backend, Initech worker, Initech nightly, Initech db): your key deploys Initech worker and reads status, events and logs. An env-var write or delete, a one-off job, a restart of Initech backend, a deploy of Initech backend, Initech nightly, an auto-deploy toggle, a custom domain or routes go through `propose_render_change`',
+          'Production (Initech backend, Initech worker, Initech nightly, Initech db): your own key is there only for deploying Initech worker and reading status, events and logs, even where Render accepts more from it. An env-var write or delete, a one-off job, a restart of Initech backend, a deploy of Initech backend, Initech nightly, an auto-deploy toggle, a custom domain or routes go through `propose_render_change`',
         );
 
         write([ag.id], 'execute', { 'srv-aaaaaaaaaaaaaaaaaaaa': { ...backend, deploys: true } });
         expect(await renderActivation()).toContain(
-          'Production (Initech backend): your key reads status, events and logs.',
+          'Production (Initech backend): your own key is there only for reading status, events and logs, even where',
         );
 
         write([ag.id], 'execute', { 'srv-aaaaaaaaaaaaaaaaaaaa': { ...backend, oneOffJobs: false } });

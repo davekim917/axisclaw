@@ -4,6 +4,7 @@ import type { Duplex } from 'stream';
 
 import { PREVIEW_ORIGIN_SUFFIX, PREVIEW_PORT } from '../../config.js';
 import { log } from '../../log.js';
+import { createTunnelServer } from '../../tunnel-server.js';
 import { openContainerLoopback } from '../browser-takeover/bridge.js';
 import { handleMobileRequest, isMobileHost } from '../mobile/http.js';
 import { handleGroupCallRequest, handleGroupCallUpgrade } from '../voice-call/group/http.js';
@@ -166,7 +167,7 @@ export function createPreviewProxy(deps: PreviewProxyDeps = defaultDeps): http.S
     return id ? resolve(id) : null;
   };
 
-  const server = http.createServer((req, res) => {
+  const server = createTunnelServer((req, res) => {
     if (isMobileHost(req.headers.host)) {
       handleMobileRequest(req, res);
       return;

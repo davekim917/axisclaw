@@ -43,6 +43,7 @@ const QUARANTINED_PATTERN = /^([0-9a-f]{64})\.quarantined-(\d+)$/;
 const DAY_MS = 24 * 60 * 60 * 1000;
 const ENTRY_GC_AGE_MS = 14 * DAY_MS;
 const QUARANTINE_GC_AGE_MS = 7 * DAY_MS;
+const KEPT_VERDICT_MS = 6 * 60 * 60 * 1000;
 // Hourly is enough for day-granular GC; rewriting SEALED on every link would be write amplification.
 const LAST_LINKED_REFRESH_MS = 60 * 60 * 1000;
 /** Adopts plus convert attempts per pass; each reads a whole tree, so this bounds a pass's I/O too. */
@@ -126,8 +127,47 @@ function sameVerdict(a: ConvertMismatchVerdict, b: ConvertMismatchVerdict): bool
   );
 }
 
+/** What the farm check and GC need from a passed `verifyEntry`, without its inventory. */
+interface EntryVerdict {
+  ok: true;
+  sealedStamp: string;
+  allSingleLinked: boolean;
+  lastUseMs: number;
+  sharedFile: string | null;
+}
+
+interface KeptVerdict {
+  verdict: EntryVerdict;
+  checkedAt: number;
+  dueAt: number;
+}
+
+/** Passed verdicts by entry dir, kept across passes in the one persistent storage worker. */
+const keptVerdicts = new Map<string, KeptVerdict>();
+
+/**
+ * Each entry falls due at its own fixed point in every period, taken from its key. A plain "period from now" would
+ * bring all entries due in one pass after every restart or pressure pass.
+ */
+function nextDueAt(entryDir: string, now: number): number {
+  const phase = (parseInt(path.basename(entryDir).slice(0, 8), 16) / 2 ** 32) * KEPT_VERDICT_MS;
+  return now + KEPT_VERDICT_MS - ((now - phase) % KEPT_VERDICT_MS);
+}
+
+function sealedStamp(entryDir: string): string | null {
+  const st = lstatOrNull(path.join(entryDir, SEALED_FILE));
+  return st && `${st.ino}:${st.size}:${st.ctimeMs}`;
+}
+
+function pruneKeptVerdicts(): void {
+  for (const entryDir of keptVerdicts.keys()) {
+    if (!fs.existsSync(entryDir)) keptVerdicts.delete(entryDir);
+  }
+}
+
 export function _resetDependencyCacheForTesting(): void {
   fingerprintByImage.clear();
+  keptVerdicts.clear();
   convertMismatchMemo.clear();
 }
 
@@ -457,8 +497,11 @@ function owningPackageKey(rel: string, packages: JsonObject): string | null {
  * native binary, and `--ignore-scripts` skips both. Read from the hidden lockfile of the tree the others are
  * compared with, so one entry always yields one predicate.
  */
-function perInstallPredicate(referenceNodeModulesDir: string): (rel: string) => boolean {
-  const packages = packagesOf(readJsonObject(path.join(referenceNodeModulesDir, HIDDEN_LOCKFILE))) ?? {};
+function perInstallPredicate(
+  referenceNodeModulesDir: string,
+  hiddenLockfile = readJsonObject(path.join(referenceNodeModulesDir, HIDDEN_LOCKFILE)),
+): (rel: string) => boolean {
+  const packages = packagesOf(hiddenLockfile) ?? {};
   return (rel) => {
     if (rel === HIDDEN_LOCKFILE) return true;
     const owner = owningPackageKey(rel, packages);
@@ -666,9 +709,13 @@ interface WouldSealEntry extends EntryIdentity {
   stamped: boolean;
 }
 
-export type VerifyResult =
-  | { ok: true; sealed: SealedRecord; allSingleLinked: boolean }
-  | { ok: false; offendingPath: string; reason: string };
+interface VerifyFailure {
+  ok: false;
+  offendingPath: string;
+  reason: string;
+}
+
+export type VerifyResult = { ok: true; sealed: SealedRecord; allSingleLinked: boolean } | VerifyFailure;
 
 function readSealed(entryDir: string): SealedRecord | null {
   const raw = readJsonObject(path.join(entryDir, SEALED_FILE));
@@ -766,8 +813,10 @@ export interface DependencyCachePass {
   readonly decisions: DependencyCacheDecision[];
   /** Reclaimable bytes of a dir — `dirSizeBytes`, the §5.8 primitive, injected to avoid an import cycle. */
   readonly reclaimableBytes: (dir: string) => number;
-  /** Farm decisions verify each entry at most once per pass; link, convert and GC re-verify. */
-  readonly verified: Map<string, VerifyResult>;
+  /** The farm check and GC share one verdict per entry; link, convert and a GC delete verify again. */
+  readonly verified: Map<string, EntryVerdict | VerifyFailure>;
+  /** Ignore verdicts kept from earlier passes, so space freed since then is found now. */
+  readonly ignoreKeptVerdicts: boolean;
   readonly quarantinedThisPass: Set<string>;
   /** Report passes only: entries this pass would have sealed, by entry dir. */
   readonly wouldSeal: Map<string, WouldSealEntry>;
@@ -781,8 +830,10 @@ export function startDependencyCachePass(options: {
   now: number;
   reclaimableBytes: (dir: string) => number;
   fingerprint?: () => string | null;
+  ignoreKeptVerdicts?: boolean;
 }): DependencyCachePass {
   pruneConvertMismatchMemo();
+  pruneKeptVerdicts();
   const source = options.fingerprint ?? (() => agentImageFingerprint());
   const fingerprintState: { resolved: boolean; value: string | null } = { resolved: false, value: null };
   const fingerprint = (): string | null => {
@@ -821,6 +872,7 @@ export function startDependencyCachePass(options: {
     },
     decisions: [],
     verified: new Map(),
+    ignoreKeptVerdicts: options.ignoreKeptVerdicts ?? false,
     quarantinedThisPass: new Set(),
     wouldSeal: new Map(),
     mutations: 0,
@@ -867,17 +919,47 @@ function workgroupDir(pass: DependencyCachePass, workgroupId: string): string {
   return path.join(pass.cacheRoot, workgroupId);
 }
 
-function verifyOnce(pass: DependencyCachePass, entryDir: string): VerifyResult {
+/** This pass's verdict, or one kept from an earlier pass. Never enough to link, convert or delete on. */
+function entryVerdict(pass: DependencyCachePass, entryDir: string): EntryVerdict | VerifyFailure {
   const memo = pass.verified.get(entryDir);
   if (memo) return memo;
-  const result = verifyEntry(entryDir);
-  pass.verified.set(entryDir, result);
-  return result;
+  const kept = keptVerdicts.get(entryDir);
+  if (
+    kept &&
+    !pass.ignoreKeptVerdicts &&
+    kept.checkedAt <= pass.now &&
+    pass.now < kept.dueAt &&
+    kept.verdict.sealedStamp === sealedStamp(entryDir)
+  ) {
+    return kept.verdict;
+  }
+  verifyFresh(pass, entryDir);
+  return pass.verified.get(entryDir)!;
 }
 
 function verifyFresh(pass: DependencyCachePass, entryDir: string): VerifyResult {
+  // Stamped before the walk: a SEALED replaced during it must not match later.
+  const stamp = sealedStamp(entryDir);
   const result = verifyEntry(entryDir);
-  pass.verified.set(entryDir, result);
+  keptVerdicts.delete(entryDir);
+  if (!result.ok) {
+    pass.verified.set(entryDir, result);
+    return result;
+  }
+  // One read serves both: a sample picked without the lockfile may be a per-install file, so it is not kept.
+  const entryNodeModulesDir = path.join(entryDir, NODE_MODULES);
+  const hiddenLockfile = readJsonObject(path.join(entryNodeModulesDir, HIDDEN_LOCKFILE));
+  const verdict: EntryVerdict = {
+    ok: true,
+    sealedStamp: stamp ?? '',
+    allSingleLinked: result.allSingleLinked,
+    lastUseMs: Math.max(Date.parse(result.sealed.sealedAt), Date.parse(result.sealed.lastLinkedAt) || 0),
+    sharedFile: sampleSharedFile(entryDir, result.sealed, perInstallPredicate(entryNodeModulesDir, hiddenLockfile)),
+  };
+  pass.verified.set(entryDir, verdict);
+  if (hiddenLockfile) {
+    keptVerdicts.set(entryDir, { verdict, checkedAt: pass.now, dueAt: nextDueAt(entryDir, pass.now) });
+  }
   return result;
 }
 
@@ -934,9 +1016,12 @@ function warnNoEntry(pass: DependencyCachePass, workgroupId: string, key: string
  * The first regular file in the entry's inventory that is not per-install (a farm may hold its own copy of
  * those); with no readable SEALED, the first such file a short walk finds.
  */
-function sampleSharedFile(entryDir: string, sealed: SealedRecord | null): string | null {
+function sampleSharedFile(
+  entryDir: string,
+  sealed: SealedRecord | null,
+  perInstall = perInstallPredicate(path.join(entryDir, NODE_MODULES)),
+): string | null {
   const root = path.join(entryDir, NODE_MODULES);
-  const perInstall = perInstallPredicate(root);
   const record = sealed ?? readSealed(entryDir);
   if (record) return record.inventory.find(([rel, type]) => type === 'f' && !perInstall(rel))?.[0] ?? null;
   const stack = [''];
@@ -957,9 +1042,8 @@ function sampleSharedFile(entryDir: string, sealed: SealedRecord | null): string
   return null;
 }
 
-/** "Already a farm": the sampled file is the entry's own inode. */
-function sharesEntryInodes(nodeModulesDir: string, entryDir: string, sealed: SealedRecord | null): boolean {
-  const rel = sampleSharedFile(entryDir, sealed);
+/** "Already a farm": `rel`, a file from `sampleSharedFile`, is the entry's own inode. */
+function sharesEntryInode(nodeModulesDir: string, entryDir: string, rel: string | null): boolean {
   if (!rel) return false;
   const mine = lstatOrNull(path.join(nodeModulesDir, rel));
   const theirs = lstatOrNull(path.join(entryDir, NODE_MODULES, rel));
@@ -1588,7 +1672,9 @@ export function convertPackageDir(
     quarantineEntry(pass, pkg.entryDir, verified);
     return 'quarantined';
   }
-  if (sharesEntryInodes(pkg.nodeModulesDir, pkg.entryDir, verified.sealed)) return 'farm';
+  if (sharesEntryInode(pkg.nodeModulesDir, pkg.entryDir, sampleSharedFile(pkg.entryDir, verified.sealed))) {
+    return 'farm';
+  }
   const completeness = checkCompleteness(pkgDir);
   if (!completeness.complete) {
     decide(pass, 'incomplete', pkgDir, { key: pkg.key, detail: completeness.reason });
@@ -1628,14 +1714,16 @@ function decidePackageDir(pass: DependencyCachePass, workgroupId: string, pkgDir
   // The would-be entry's source: adopt would have made it the first farm.
   if (wouldBe?.source === pkgDir) return 'farm';
   if (entryExists) {
-    const verified = verifyOnce(pass, pkg.entryDir);
-    if (!verified.ok) {
-      quarantineEntry(pass, pkg.entryDir, verified);
+    const verdict = entryVerdict(pass, pkg.entryDir);
+    if (!verdict.ok) {
+      quarantineEntry(pass, pkg.entryDir, verdict);
       return 'quarantined';
     }
-    if (sharesEntryInodes(pkg.nodeModulesDir, pkg.entryDir, verified.sealed)) return 'farm';
+    if (sharesEntryInode(pkg.nodeModulesDir, pkg.entryDir, verdict.sharedFile)) return 'farm';
   } else if (
-    quarantinedDirsFor(pass, workgroupId, pkg.key).some((dir) => sharesEntryInodes(pkg.nodeModulesDir, dir, null))
+    quarantinedDirsFor(pass, workgroupId, pkg.key).some((dir) =>
+      sharesEntryInode(pkg.nodeModulesDir, dir, sampleSharedFile(dir, null)),
+    )
   ) {
     return 'quarantined';
   }
@@ -1816,8 +1904,8 @@ export function recoverPackageDir(pass: DependencyCachePass, workgroupId: string
 export function isFarmPackageDir(pass: DependencyCachePass, workgroupId: string, pkgDir: string): boolean {
   const pkg = preparePackage(pass, workgroupId, pkgDir);
   if (typeof pkg === 'string' || !isRealDir(pkg.entryDir)) return false;
-  const verified = verifyOnce(pass, pkg.entryDir);
-  return verified.ok && sharesEntryInodes(pkg.nodeModulesDir, pkg.entryDir, verified.sealed);
+  const verdict = entryVerdict(pass, pkg.entryDir);
+  return verdict.ok && sharesEntryInode(pkg.nodeModulesDir, pkg.entryDir, verdict.sharedFile);
 }
 
 function deleteCacheDir(pass: DependencyCachePass, dir: string, detail: string): void {
@@ -1831,8 +1919,12 @@ function deleteCacheDir(pass: DependencyCachePass, dir: string, detail: string):
   }
 }
 
+function isCollectable(pass: DependencyCachePass, verdict: EntryVerdict): boolean {
+  return verdict.allSingleLinked && pass.now - verdict.lastUseMs >= ENTRY_GC_AGE_MS;
+}
+
 /**
- * Cache GC (§5.7.7), also the hourly verify. Deletes an entry no farm shares (every file nlink 1) 14 days past
+ * Cache GC (§5.7.7), also the periodic verify (§5.7.6). Deletes an entry no farm shares (every file nlink 1) 14 days past
  * max(sealedAt, lastLinkedAt); quarantined after 7 days; a leftover `<key>.tmp` holds links only.
  */
 export function collectCacheGarbage(pass: DependencyCachePass): void {
@@ -1855,15 +1947,16 @@ export function collectCacheGarbage(pass: DependencyCachePass): void {
       const dir = path.join(wgDir, name);
       if (!isRealDir(dir)) continue;
       if (KEY_PATTERN.test(name)) {
-        const verified = verifyFresh(pass, dir);
-        if (!verified.ok) {
-          quarantineEntry(pass, dir, verified);
+        const verdict = entryVerdict(pass, dir);
+        if (!verdict.ok) {
+          quarantineEntry(pass, dir, verdict);
           continue;
         }
-        const lastUse = Math.max(Date.parse(verified.sealed.sealedAt), Date.parse(verified.sealed.lastLinkedAt) || 0);
-        if (verified.allSingleLinked && pass.now - lastUse >= ENTRY_GC_AGE_MS) {
-          deleteCacheDir(pass, dir, 'no farm links and aged');
-        }
+        if (!isCollectable(pass, verdict)) continue;
+        verifyFresh(pass, dir);
+        const fresh = pass.verified.get(dir)!;
+        if (!fresh.ok) quarantineEntry(pass, dir, fresh);
+        else if (isCollectable(pass, fresh)) deleteCacheDir(pass, dir, 'no farm links and aged');
         continue;
       }
       if (name.endsWith(ENTRY_TMP_SUFFIX) && KEY_PATTERN.test(name.slice(0, -ENTRY_TMP_SUFFIX.length))) {

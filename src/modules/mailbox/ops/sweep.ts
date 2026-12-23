@@ -236,17 +236,23 @@ function parseRunnerUtc(value: string): number {
   return Date.parse(s);
 }
 
-/** Mirrors the runner's `isResponded`: NaN on either side compares false → not answered. */
-function answeredSinceDue(answeredAt: string, processAfter: string | null): boolean {
+/** The outbound rows that answer a message; the runner selects by the same rule. */
+export const IS_ANSWER_SQL = "kind NOT IN ('status', 'work_log', 'task_list')";
+
+/**
+ * Mirrors the runner's `isResponded`: NaN on either side compares false → not answered. Rows are admitted by whole
+ * seconds, so a real answer can be up to a second older than the exact due time.
+ */
+export function answeredSinceDue(answeredAt: string, processAfter: string | null): boolean {
   if (processAfter === null) return true;
-  return parseRunnerUtc(answeredAt) >= parseRunnerUtc(processAfter);
+  return parseRunnerUtc(answeredAt) >= Math.floor(parseRunnerUtc(processAfter) / 1000) * 1000;
 }
 
 export const ANSWERED_LOOKUP_CHUNK = 500;
 
 /**
- * Complete due rows with no ack that the runner treats as answered (a non-status
- * reply at/after `process_after`) and will never select again, e.g. a claim
+ * Complete due rows with no ack that the runner treats as answered (an answer
+ * at/after `process_after`) and will never select again, e.g. a claim
  * deleted at the next container's startup. Otherwise the host counts them due
  * forever and a recurring series never re-arms. The predicate strictly mirrors
  * the runner's (positive comparison, so NaN keeps a row selectable). "Answered,
@@ -275,7 +281,7 @@ export function completeAnsweredPendingRows(inDb: Database.Database, outDb: Data
         `SELECT in_reply_to AS id, MAX(timestamp) AS ts
            FROM messages_out
           WHERE in_reply_to IN (${ids.map(() => '?').join(', ')})
-            AND kind != 'status'
+            AND ${IS_ANSWER_SQL}
           GROUP BY in_reply_to`,
       )
       .all(...ids) as Array<{ id: string; ts: string }>;

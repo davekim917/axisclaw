@@ -1479,8 +1479,13 @@ export async function main(argv) {
 
 const entry = process.argv[1] ? fs.realpathSync(process.argv[1]) : '';
 if (entry && entry === fs.realpathSync(fileURLToPath(import.meta.url))) {
+  // A reader that has gone must not change the answer the exit code gives.
+  process.stdout.on('error', () => {});
   main(process.argv.slice(2)).then(
-    (code) => process.exit(code),
+    (code) => {
+      // Not process.exit(): it cuts the JSON at one pipe buffer when the reader is slow.
+      process.exitCode = code;
+    },
     (err) => {
       process.stderr.write(`review-churn: ${err?.stack ?? err}\n`);
       process.exit(2);

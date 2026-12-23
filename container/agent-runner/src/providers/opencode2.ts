@@ -3,7 +3,12 @@ import fs from 'node:fs';
 import { memoryContextForSessionStart } from '../memory/session-hook.js';
 import { sqliteLockCode } from '../modules/mailbox/sqlite-lock.js';
 import type { openCode2Reservations } from '../modules/mailbox/opencode2-reservations.js';
-import { appendActiveRuntimeContext } from '../runtime-context.js';
+import {
+  appendActiveRuntimeContext,
+  instructionsUpdate,
+  toldInstructions,
+  type ToldInstructions,
+} from '../runtime-context.js';
 import { taskListEnabled } from '../task-list.js';
 import { OPENCODE_MODEL_SLUG_RE, resolveOpenCodeModelAlias } from './model-vocabulary.js';
 import { routeHostsThroughGateway } from './opencode-subprocess-proxy.js';
@@ -62,8 +67,7 @@ function provider(options: OpenCode2Options): AgentProvider {
     bindings.lifetime.addEventListener('abort', () => clearInterval(timer), { once: true });
   }
   let memory = false;
-  // The Active Runtime each session was last told, by its server's instructions or an in-prompt update.
-  const told = new Map<string, string>();
+  const told = new Map<string, ToldInstructions>();
   return {
     supportsNativeSlashCommands: false,
     isSessionInvalid: (error) => error instanceof InvalidOpenCode2Session,
@@ -79,7 +83,7 @@ function provider(options: OpenCode2Options): AgentProvider {
       if (!model || !OPENCODE_MODEL_SLUG_RE.test(model)) throw new Error('Expected an explicit OpenCode 2 model');
       const requested = input.effort ?? env.NANOCLAW_OPENCODE2_EFFORT ?? options.effort;
       const { effort } = openCode2Effort(requested, model);
-      const runtime = appendActiveRuntimeContext(undefined, { provider: 'opencode2', model, effort });
+      const current = { runtime: appendActiveRuntimeContext(undefined, { provider: 'opencode2', model, effort }) };
       const instructions = [
         appendActiveRuntimeContext(
           [input.systemContext?.instructions, OPENCODE2_EDIT_CHECKS].filter(Boolean).join('\n\n'),
@@ -201,9 +205,10 @@ function provider(options: OpenCode2Options): AgentProvider {
               const submission = openCode2Runtime(lease, { discard }).submit({
                 model: selected.model,
                 // A new session believes its server's instructions; a resumed one, what it was last told, unknown after a restart.
-                text: (sessionID === undefined ? stale : told.get(sessionID) !== runtime)
-                  ? `<system>Active Runtime update, replacing the Active Runtime block of your instructions:\n${runtime}</system>\n\n${next.text}`
-                  : next.text,
+                text:
+                  (sessionID === undefined && !stale
+                    ? ''
+                    : instructionsUpdate(current, sessionID === undefined ? undefined : told.get(sessionID))) + next.text,
                 files,
                 sessionID,
                 signal,
@@ -291,7 +296,7 @@ function provider(options: OpenCode2Options): AgentProvider {
             });
             if (signal.aborted) return;
             sessionID = result.sessionID;
-            told.set(result.sessionID, runtime);
+            told.set(result.sessionID, toldInstructions(current));
             if (!result.text.trim()) throw new ProviderRequestRejectedError('OpenCode returned an empty response.');
             yield {
               type: 'result',

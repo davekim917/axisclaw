@@ -4106,11 +4106,11 @@ describe('storage-manager regenerable tree sweep', () => {
   // ── Dependency cache (docs/specs/repository-branch-clones/plan.md §5.7) ──
 
   /** Answers the agent image inspect the dependency-cache fingerprint needs. */
-  function enableDependencyCache(): void {
+  function enableDependencyCache(usagePct = 50): void {
     process.env[cacheFlag] = 'apply';
     mockExecFileSync.mockImplementation((cmd: string, args: string[]) => {
       if (cmd === 'df') {
-        return 'Filesystem 1024-blocks Used Available Capacity Mounted on\n/dev/sda1 1000 500 500 50% /\n';
+        return `Filesystem 1024-blocks Used Available Capacity Mounted on\n/dev/sda1 1000 ${usagePct * 10} ${(100 - usagePct) * 10} ${usagePct}% /\n`;
       }
       if (cmd === CONTAINER_RUNTIME_BIN && args[0] === 'image' && args[1] === 'inspect') {
         return 'PATH=/usr/local/bin\nNODE_VERSION=22.23.2\n';
@@ -4337,6 +4337,22 @@ describe('storage-manager regenerable tree sweep', () => {
     ]);
     expect(fs.existsSync(path.join(repoDir, 'node_modules'))).toBe(false);
     expect(fs.readFileSync(path.join(repoDir, 'src', 'app.ts'), 'utf8')).toBe('the actual work');
+  });
+
+  it('trusts an earlier check of a cache entry until the disk reaches the cleanup threshold', () => {
+    enableDependencyCache();
+    const { repoDir } = makeNpmTopic('thread-b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3');
+    expect(sweep().dependencyCache?.counters.adopted).toBe(1);
+    const key = dependencyKey(repoDir, envFingerprint('22.23.2'))!.key;
+    fs.unlinkSync(path.join(dataRoot, 'dependency-cache', 'wg-acme', key, 'node_modules', 'left-pad', 'index.js'));
+    const quarantinedAt = (usagePct: number) => {
+      enableDependencyCache(usagePct);
+      _resetStorageManagerThrottleForTesting();
+      return sweep().dependencyCache?.counters.quarantined;
+    };
+
+    expect(quarantinedAt(84)).toBe(0);
+    expect(quarantinedAt(85)).toBe(1);
   });
 
   it('the 2-day delete never removes node_modules beside a pending conversion, in any flag mode', () => {

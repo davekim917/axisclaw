@@ -1,6 +1,7 @@
 /** Non-blocking sibling of ask_user_question. A kind='system' row never touches the chat budget, so a muted task can still post a card. */
 import { writeMessageOut } from '../db/messages-out.js';
 import { getSessionRouting, getTaskSeriesId } from '../db/session-routing.js';
+import { getCurrentInReplyTo } from '../db/session-state.js';
 import { findByName, getAllDestinations } from '../destinations.js';
 import { registerTools } from './server.js';
 import { err, log, ok } from './tool-helpers.js';
@@ -291,6 +292,7 @@ export const requestChoice: McpToolDefinition = {
     const choiceId = `choice-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
     await writeMessageOut({
       id: choiceId,
+      in_reply_to: getCurrentInReplyTo(),
       kind: 'system',
       content: JSON.stringify({
         action: 'request_choice',

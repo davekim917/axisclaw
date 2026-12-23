@@ -39,7 +39,7 @@ The procedure, for each eligible item:
 
 ## Host tools
 
-The audit reads the image, not the host. The daily `scripts/fleet-drift.ts` checks two host tools against the image's pins (`HOST_TOOL_PINS`). For `snow`, it files an issue when the host is older than `SNOWFLAKE_CLI_VERSION`, because Snowflake flags an account whose clients are outdated. For `codex`, the signal is host launcher vs Dockerfile pin: every run journals the pair, and an issue is filed only when the host is behind `CODEX_VERSION` (fix: the `update-codex` skill) or on a newer major.minor (fix: `/update-container`, since the fast lane never crosses a minor). A host that leads by a patch is routine and only journaled. The operator upgrades the install the issue names by hand; one shadowed by a newer `~/.local/bin` install is not checked.
+The audit reads the image, not the host. The daily `scripts/fleet-drift.ts` checks two host tools against the image's pins (`HOST_TOOL_PINS`). For `snow`, it reports the host in the fleet-drift issue when the host is older than `SNOWFLAKE_CLI_VERSION`, because Snowflake flags an account whose clients are outdated. For `codex`, the signal is host launcher vs Dockerfile pin: every run journals the pair, and the issue names it only when the host is behind `CODEX_VERSION` (fix: the `update-codex` skill) or on a newer major.minor (fix: `/update-container`, since the fast lane never crosses a minor). A host that leads by a patch is routine and only journaled. The operator upgrades the install the issue names by hand; one shadowed by a newer `~/.local/bin` install is not checked.
 
 ## The mobile app
 

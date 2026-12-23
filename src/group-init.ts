@@ -12,6 +12,7 @@ import { replaceUntrustedFile } from './fs-safety.js';
 import { log } from './log.js';
 import { providerProvidesAgentSurfaces } from './providers/provider-container-registry.js';
 import { prepareWorkgroupMemoryMember } from './modules/workgroup/shared-dirs.js';
+import { SKILL_OVERRIDES } from './skill-overrides.js';
 import type { AgentGroup } from './types.js';
 
 // Reconciled on every spawn: these values win over disk, DEPRECATED_ENV keys are deleted, the rest is user-owned.
@@ -55,24 +56,7 @@ const REQUIRED_SETTINGS: Record<string, unknown> = {
   outputStyle: 'Concise',
   // Not includeCoAuthoredBy: deprecated, and the CLI ignores it once attribution.commit or .pr is set.
   attribution: { commit: '', pr: '' },
-  // Hides unused bundled skills (re-read every model call). Not plugin skills: use container.json excludePlugins.
-  skillOverrides: {
-    'update-config': 'user-invocable-only',
-    'keybindings-help': 'user-invocable-only',
-    'fewer-permission-prompts': 'user-invocable-only',
-    schedule: 'user-invocable-only',
-    loop: 'user-invocable-only',
-    run: 'user-invocable-only',
-    simplify: 'user-invocable-only',
-    init: 'user-invocable-only',
-    'security-review': 'user-invocable-only',
-    'code-review': 'user-invocable-only',
-    'workflow-authoring': 'user-invocable-only',
-    'claude-api': 'name-only',
-    welcome: 'name-only',
-    hex: 'name-only',
-    'slack-a2a-rooms': 'name-only',
-  },
+  skillOverrides: SKILL_OVERRIDES,
 };
 
 const REQUIRED_HOOKS = {

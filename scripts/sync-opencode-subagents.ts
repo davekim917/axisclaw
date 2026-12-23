@@ -6,8 +6,10 @@
  *   pnpm exec tsx scripts/sync-opencode-subagents.ts
  */
 import { syncOpenCodeSubagents } from '../src/opencode-sync.js';
+import { requireInstall } from '../src/plugin-scopes.js';
 
 function main(): void {
+  requireInstall();
   const result = syncOpenCodeSubagents();
   console.log(`Targets (${result.targets.length}):`);
   for (const t of result.targets) console.log(`  ${t}`);

@@ -96,6 +96,20 @@ describe('syncOpenCodePluginSkills with workgroup-scoped plugins (src/plugin-sco
     expect(fs.existsSync(path.join(GLOBAL_SKILLS, 'shared-skill'))).toBe(true);
   });
 
+  it('mirrors none of a pack’s skills', () => {
+    pluginSkill('remotion-skills', 'pack-skill');
+    syncOpenCodePluginSkills();
+    expect(fs.existsSync(path.join(GLOBAL_SKILLS, 'pack-skill'))).toBe(true);
+    fs.mkdirSync(path.join(TEST_ROOT, 'data'), { recursive: true });
+    fs.writeFileSync(
+      path.join(TEST_ROOT, 'data', 'plugin-scopes.json'),
+      JSON.stringify({ version: 1, plugins: {}, packs: { 'remotion-skills': 'remotion' } }),
+    );
+    syncOpenCodePluginSkills();
+    expect(fs.existsSync(path.join(GLOBAL_SKILLS, 'pack-skill'))).toBe(false);
+    expect(fs.existsSync(path.join(GLOBAL_SKILLS, 'shared-skill'))).toBe(true);
+  });
+
   it('lets an unscoped plugin keep a skill name a scoped plugin also uses', () => {
     pluginSkill('a-client', 'dup-skill');
     pluginSkill('b-shared', 'dup-skill');

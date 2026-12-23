@@ -163,6 +163,7 @@ describe('codex provider container-config: agents/ mount', () => {
       expect(written).toContain('fast_mode = false');
       expect(written).toContain('multi_agent = true');
       expect(written).toContain('apps = false');
+      expect(written).toContain('omit_skill_descriptions = false');
       expect(written).toContain('[agents]');
       // Operator, 2026-09-17: no global subagent effort — Codex's native
       // default unless the spawn or the role names one (matches the host config).

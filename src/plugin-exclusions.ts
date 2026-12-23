@@ -15,6 +15,9 @@
  */
 export const WORKGROUP_EXCLUDE_PLUGINS_ENV = 'NANOCLAW_WORKGROUP_EXCLUDE_PLUGINS';
 
+/** Carries the packs (a JSON array of `~/plugins` directory names) into the container; the host reads the policy. */
+export const PLUGIN_PACKS_ENV = 'NANOCLAW_PLUGIN_PACKS';
+
 /** A member's opt-outs: its workgroup's plus its own. Neither list alone is the answer. */
 export function effectiveExcludePlugins(
   workgroupExcludes: readonly string[],
@@ -47,6 +50,8 @@ export interface ExcludedPlugins {
   topLevel: Set<string>;
   /** Sub-plugin paths inside a repo that IS still delivered. */
   subPaths: Set<string>;
+  /** Whole repos that stay mounted and readable while nothing in them registers: one skill of ours stands for each. */
+  packs?: ReadonlySet<string>;
 }
 
 /**
@@ -86,7 +91,10 @@ export function validateExcludePlugins(value: unknown): string[] | undefined {
  * Shared by the mount builder, the always-on composer and all three container walkers, so none can disagree.
  * `subPaths` holds only entries no broader exclusion already covers.
  */
-export function splitExcludedPlugins(entries: readonly string[] | undefined): ExcludedPlugins {
+export function splitExcludedPlugins(
+  entries: readonly string[] | undefined,
+  packs: readonly string[] = [],
+): ExcludedPlugins {
   const topLevel = new Set<string>();
   const allSubPaths = new Set<string>();
   for (const entry of entries ?? []) {
@@ -104,7 +112,7 @@ export function splitExcludedPlugins(entries: readonly string[] | undefined): Ex
     }
     if (!covered) subPaths.add(subPath);
   }
-  return { topLevel, subPaths };
+  return { topLevel, subPaths, ...(packs.length > 0 ? { packs: new Set(packs) } : {}) };
 }
 
 /**
@@ -113,7 +121,7 @@ export function splitExcludedPlugins(entries: readonly string[] | undefined): Ex
  */
 export function isExcludedPluginPath(relPath: string, excluded: ExcludedPlugins): boolean {
   const segments = relPath.split('/');
-  if (excluded.topLevel.has(segments[0])) return true;
+  if (excluded.topLevel.has(segments[0]) || excluded.packs?.has(segments[0])) return true;
   // `i <= segments.length` includes the entry itself: an exact sub-path match.
   for (let i = 2; i <= segments.length; i++) {
     if (excluded.subPaths.has(segments.slice(0, i).join('/'))) return true;

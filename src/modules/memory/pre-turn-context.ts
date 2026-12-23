@@ -1673,14 +1673,16 @@ export function buildPreTurnContext(input: PreTurnContextInput): PreTurnContext 
     }
   } catch (error) {
     if (!(error instanceof Error)) throw error;
+    log.warn('Linked message lookup failed; the turn starts without it', { sessionId: input.sessionId, err: error });
     notices.push({
       source: 'exact-link',
       status: 'degraded',
       code: 'exact-link-read-failed',
-      detail: error instanceof Error ? error.message : String(error),
+      detail: 'Linked messages could not be read. The resolve_thread_link tool, if you have it, can still open them.',
     });
   }
 
+  let archiveSearched = true;
   try {
     const rankArchive = (searchQuery: string, scoreTokens: string[]) =>
       rankByBestPassage(
@@ -1744,14 +1746,16 @@ export function buildPreTurnContext(input: PreTurnContextInput): PreTurnContext 
     }
   } catch (error) {
     if (!(error instanceof Error)) throw error;
+    archiveSearched = false;
+    log.warn('Archive search failed; the turn starts without it', { sessionId: input.sessionId, err: error });
     notices.push({
       source: 'archive',
       status: 'degraded',
       code: 'archive-read-failed',
-      detail: error instanceof Error ? error.message : String(error),
+      detail: 'Past messages could not be searched. The search_threads tool, if you have it, can still find them.',
     });
   }
-  if (conversationRows.length === 0) {
+  if (conversationRows.length === 0 && archiveSearched) {
     notices.push({
       source: 'archive',
       status: 'no-match',

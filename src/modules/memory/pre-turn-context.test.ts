@@ -892,14 +892,28 @@ describe('bounded authoritative pre-turn retrieval', () => {
     const archiveFailure = await withCentralSync(() => buildPreTurnContext(input), 'test');
     expect(archiveFailure.memoryEvidence.excerpts[0]?.path).toBe('preferences/operator.md');
     expect(archiveFailure.trustedCapabilities?.services[0]?.name).toBe('safe-for:mg-a');
-    expect(archiveFailure.notices.some((notice) => notice.code === 'archive-read-failed')).toBe(true);
+    expect(archiveFailure.notices.filter((notice) => notice.source === 'archive')).toEqual([
+      {
+        source: 'archive',
+        status: 'degraded',
+        code: 'archive-read-failed',
+        detail: 'Past messages could not be searched. The search_threads tool, if you have it, can still find them.',
+      },
+    ]);
     expect(archiveFailure.notices.some((notice) => notice.code === 'exact-link-read-failed')).toBe(false);
 
     FAILURES.archive = false;
     FAILURES.exactLink = true;
     const exactLinkFailure = await withCentralSync(() => buildPreTurnContext(input), 'test');
     expect(exactLinkFailure.memoryEvidence.excerpts[0]?.path).toBe('preferences/operator.md');
-    expect(exactLinkFailure.notices.some((notice) => notice.code === 'exact-link-read-failed')).toBe(true);
+    expect(exactLinkFailure.notices.filter((notice) => notice.source === 'exact-link')).toEqual([
+      {
+        source: 'exact-link',
+        status: 'degraded',
+        code: 'exact-link-read-failed',
+        detail: 'Linked messages could not be read. The resolve_thread_link tool, if you have it, can still open them.',
+      },
+    ]);
     expect(exactLinkFailure.notices.some((notice) => notice.code === 'archive-read-failed')).toBe(false);
 
     FAILURES.exactLink = false;

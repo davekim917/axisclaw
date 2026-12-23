@@ -1,6 +1,8 @@
 /** SQL for the sweep's self-heal paths; every cap, throttle and message body stays in the sweep. */
 import type Database from 'better-sqlite3';
 
+import { answeredSinceDue, IS_ANSWER_SQL } from './sweep.js';
+
 /** Id prefixes of the deferred wake rows the sweep parks when a budget is spent. */
 const RECOVERY_WAKE_ID_PATTERNS =
   "(id LIKE 'ceiling-respawn-%' OR id LIKE 'reap-respawn-%' OR id LIKE 'host-restart-%' OR id LIKE 'provider-heal-%')";
@@ -140,15 +142,11 @@ export function outboundHasRecentContentLike(outDb: Database.Database, marker: s
   );
 }
 
-/**
- * Progress rows are not answers: `kind != 'status'` matches the container's
- * pending query, so a turn that emitted only status updates is retried.
- */
-export function hasNonStatusReplyTo(outDb: Database.Database, messageId: string): boolean {
-  return (
-    outDb.prepare("SELECT 1 FROM messages_out WHERE in_reply_to = ? AND kind != 'status' LIMIT 1").get(messageId) !==
-    undefined
-  );
+export function hasAnswerTo(outDb: Database.Database, messageId: string, processAfter: string | null): boolean {
+  const { ts } = outDb
+    .prepare(`SELECT MAX(timestamp) AS ts FROM messages_out WHERE in_reply_to = ? AND ${IS_ANSWER_SQL}`)
+    .get(messageId) as { ts: string | null };
+  return ts !== null && answeredSinceDue(ts, processAfter);
 }
 
 export interface DirectOutboundRow {

@@ -24,4 +24,5 @@ SCRIPT_DIR="$(cd -P "$(dirname "$SCRIPT")" && pwd)"
 PROJECT_ROOT="$(dirname "$SCRIPT_DIR")"
 
 cd "$PROJECT_ROOT"
-exec pnpm exec tsx src/cli/client.ts "$@"
+# Not through pnpm: corepack may stop to download it, and a failed download would fail every call.
+exec node_modules/.bin/tsx src/cli/client.ts "$@"

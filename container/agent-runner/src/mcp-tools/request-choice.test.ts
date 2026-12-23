@@ -2,7 +2,6 @@ import { afterEach, beforeEach, describe, expect, it } from 'bun:test';
 
 import { writeMessageOut } from '../db/messages-out.js';
 import { getInboundDb, getOutboundDb } from '../mailbox/sqlite/connection.js';
-import { setChatLimit } from '../modules/mailbox/index.js';
 import { closeSessionDb, initTestSessionDb } from '../modules/mailbox/testing.js';
 import { applyChatBudget } from '../poll-loop.js';
 import { requestChoice } from './request-choice.js';
@@ -84,9 +83,6 @@ beforeEach(() => {
 });
 
 afterEach(() => {
-  // The chat budget is module state shared by every test file in this bun
-  // process; a muted budget left behind would drop later files' chat writes.
-  setChatLimit(null);
   closeSessionDb();
 });
 

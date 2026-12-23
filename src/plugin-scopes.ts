@@ -6,12 +6,18 @@
  * aborts; an empty list scopes a plugin to no workgroup. Enforced on every path plugin content takes into a
  * container: the plugin mount, the composed ruleset, the subagent and OpenCode skill mirrors (which never copy a
  * scoped plugin), and the capabilities snapshot.
+ *
+ * Two optional keys keep an agent's skill list short. `skills` scopes a `container/skills` directory the same way.
+ * `packs` (`{ "<plugin dir>": "<container skill>" }`) leaves a plugin mounted and readable but registers nothing in
+ * it: the named skill is the one entry an agent sees for it.
  */
 import fs from 'fs';
+import os from 'os';
 import path from 'path';
 
 import { DATA_DIR } from './config.js';
 import { log } from './log.js';
+import { isModelInvocationDisabled, readSkillMeta } from './plugin-skill-discovery.js';
 
 export const PLUGIN_SCOPES_POLICY_PATH = path.join(DATA_DIR, 'plugin-scopes.json');
 
@@ -19,14 +25,59 @@ export const PLUGIN_SCOPES_POLICY_PATH = path.join(DATA_DIR, 'plugin-scopes.json
 const WORKGROUP_ID_RE = /^[a-z][a-z0-9-]*$/;
 // One ~/plugins directory name: no path separators, and not "." or "..".
 const PLUGIN_NAME_RE = /^(?!\.\.?$)[A-Za-z0-9._-]+$/;
+// The skill standard's own name rule.
+const SKILL_NAME_RE = /^[a-z0-9-]{1,64}$/;
 
 export type PluginScopes = ReadonlyMap<string, ReadonlySet<string>>;
+
+export interface PluginPolicy {
+  plugins: PluginScopes;
+  /** `container/skills` directory → the workgroups that get it. */
+  skills: PluginScopes;
+  /** `~/plugins` directory → the container skill that stands for it. */
+  packs: ReadonlyMap<string, string>;
+}
 
 function fail(message: string): never {
   throw new Error(`Invalid plugin scope policy at ${PLUGIN_SCOPES_POLICY_PATH}: ${message}`);
 }
 
-export function parsePluginScopes(contents: string): PluginScopes {
+function asObject(value: unknown, what: string): Record<string, unknown> {
+  if (value === null || typeof value !== 'object' || Array.isArray(value)) fail(`${what} must be an object`);
+  return value as Record<string, unknown>;
+}
+
+function parseScopes(raw: unknown, key: string, nameRe: RegExp, kind: string): PluginScopes {
+  const scopes = new Map<string, ReadonlySet<string>>();
+  for (const [name, workgroups] of Object.entries(asObject(raw, key))) {
+    if (!nameRe.test(name)) fail(`${JSON.stringify(name)} is not a ${kind} directory name`);
+    if (!Array.isArray(workgroups)) fail(`${kind} ${JSON.stringify(name)} must map to an array of workgroup IDs`);
+    const allowed = new Set<string>();
+    for (const workgroup of workgroups) {
+      if (typeof workgroup !== 'string' || !WORKGROUP_ID_RE.test(workgroup)) {
+        fail(`${kind} ${JSON.stringify(name)} lists ${JSON.stringify(workgroup)}, which is not a workgroup slug`);
+      }
+      allowed.add(workgroup);
+    }
+    scopes.set(name, allowed);
+  }
+  return scopes;
+}
+
+function parsePacks(raw: unknown): ReadonlyMap<string, string> {
+  const packs = new Map<string, string>();
+  for (const [plugin, skill] of Object.entries(asObject(raw, 'packs'))) {
+    if (!PLUGIN_NAME_RE.test(plugin)) fail(`${JSON.stringify(plugin)} is not a plugin directory name`);
+    if (plugin === 'bootstrap') fail('bootstrap cannot be a pack: its guards must register');
+    if (typeof skill !== 'string' || !SKILL_NAME_RE.test(skill)) {
+      fail(`pack ${JSON.stringify(plugin)} must name the container skill that stands for it`);
+    }
+    packs.set(plugin, skill);
+  }
+  return packs;
+}
+
+export function parsePluginPolicy(contents: string): PluginPolicy {
   let raw: unknown;
   try {
     raw = JSON.parse(contents);
@@ -36,44 +87,56 @@ export function parsePluginScopes(contents: string): PluginScopes {
       { cause: error },
     );
   }
-  if (raw === null || typeof raw !== 'object' || Array.isArray(raw)) fail('top level must be an object');
-  const policy = raw as Record<string, unknown>;
-  if (Object.keys(policy).some((key) => key !== 'version' && key !== 'plugins')) {
-    fail('only version and plugins are allowed at the top level');
+  const policy = asObject(raw, 'top level');
+  if (Object.keys(policy).some((key) => !['version', 'plugins', 'skills', 'packs'].includes(key))) {
+    fail('only version, plugins, skills and packs are allowed at the top level');
   }
   if (policy.version !== 1) fail('version must be 1');
-  if (policy.plugins === null || typeof policy.plugins !== 'object' || Array.isArray(policy.plugins)) {
-    fail('plugins must be an object keyed by plugin directory name');
+  const plugins = parseScopes(policy.plugins, 'plugins', PLUGIN_NAME_RE, 'plugin');
+  const { skills: rawSkills = {}, packs: rawPacks = {} } = policy;
+  const skills = parseScopes(rawSkills, 'skills', SKILL_NAME_RE, 'skill');
+  const packs = parsePacks(rawPacks);
+  for (const [plugin, skill] of packs) {
+    if (skills.has(skill)) fail(`skill ${skill} stands for pack ${plugin}, so scope the plugin instead`);
   }
-  const scopes = new Map<string, ReadonlySet<string>>();
-  for (const [plugin, workgroups] of Object.entries(policy.plugins as Record<string, unknown>)) {
-    if (!PLUGIN_NAME_RE.test(plugin)) fail(`${JSON.stringify(plugin)} is not a plugin directory name`);
-    if (!Array.isArray(workgroups)) fail(`plugin ${JSON.stringify(plugin)} must map to an array of workgroup IDs`);
-    const allowed = new Set<string>();
-    for (const workgroup of workgroups) {
-      if (typeof workgroup !== 'string' || !WORKGROUP_ID_RE.test(workgroup)) {
-        fail(`plugin ${JSON.stringify(plugin)} lists ${JSON.stringify(workgroup)}, which is not a workgroup slug`);
-      }
-      allowed.add(workgroup);
-    }
-    scopes.set(plugin, allowed);
-  }
-  return scopes;
+  return { plugins, skills, packs };
+}
+
+export function parsePluginScopes(contents: string): PluginScopes {
+  return parsePluginPolicy(contents).plugins;
+}
+
+/**
+ * A script that copies plugin content out of ~/plugins calls this before it writes: DATA_DIR follows the working
+ * directory, so outside the install a missing policy reads as "nothing is scoped". A checkout has a data folder too;
+ * only an install has the central database.
+ */
+export function requireInstall(): void {
+  if (fs.existsSync(path.join(DATA_DIR, 'v2.db'))) return;
+  throw new Error(
+    `${DATA_DIR} is not an install's data folder, so plugin scopes are unknown: run this from the install root`,
+  );
 }
 
 /** Reads the policy on every call, so an edit applies at the next spawn. */
-export function loadPluginScopes(): PluginScopes {
+export function loadPluginPolicy(): PluginPolicy {
   let contents: string;
   try {
     contents = fs.readFileSync(PLUGIN_SCOPES_POLICY_PATH, 'utf-8');
   } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return new Map();
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') {
+      return { plugins: new Map(), skills: new Map(), packs: new Map() };
+    }
     throw new Error(
       `Could not read plugin scope policy at ${PLUGIN_SCOPES_POLICY_PATH}: ${error instanceof Error ? error.message : String(error)}`,
       { cause: error },
     );
   }
-  return parsePluginScopes(contents);
+  return parsePluginPolicy(contents);
+}
+
+export function loadPluginScopes(): PluginScopes {
+  return loadPluginPolicy().plugins;
 }
 
 /** Whether an agent group in `workgroupId` may receive `plugin`. Unscoped plugins always may. */
@@ -89,6 +152,112 @@ export function pluginAllowedForWorkgroup(
 
 export function scopedPluginNames(scopes: PluginScopes): ReadonlySet<string> {
   return new Set(scopes.keys());
+}
+
+export interface SkillRoots {
+  pluginsRoot: string;
+  skillsRoot: string;
+}
+
+export function defaultSkillRoots(): SkillRoots {
+  return {
+    pluginsRoot: path.join(os.homedir(), 'plugins'),
+    skillsRoot: path.join(process.cwd(), 'container', 'skills'),
+  };
+}
+
+function subdirectories(dir: string): string[] {
+  return fs
+    .readdirSync(dir)
+    .filter((entry) => entry !== '.git' && entry !== 'node_modules')
+    .map((entry) => path.join(dir, entry))
+    .filter((entry) => fs.statSync(entry, { throwIfNoEntry: false })?.isDirectory());
+}
+
+const PLUGIN_MANIFESTS = ['.claude-plugin/plugin.json', '.codex-plugin/plugin.json'];
+const UNPACKABLE_FILES = [
+  'hooks/hooks.json',
+  '.mcp.json',
+  'always-on.md',
+  '.nanoclaw-always-on.md',
+  'nanoclaw-plugin.json',
+];
+
+/**
+ * Every folder below `dir`, since a marketplace can publish a plugin at any depth. A folder reached again through a link
+ * is listed under that name too, but walked once.
+ */
+function tree(dir: string, seen = new Set<string>()): string[] {
+  const real = fs.realpathSync(dir);
+  if (seen.has(real)) return [dir];
+  seen.add(real);
+  return [dir, ...subdirectories(dir).flatMap((sub) => tree(sub, seen))];
+}
+
+/**
+ * What packing a plugin would drop besides its skills and commands, or null. It asks for less proof than the provider
+ * walkers do: a false find only keeps the plugin registered.
+ */
+function packLoss(pluginDir: string): string | null {
+  for (const dir of tree(pluginDir)) {
+    const within = (file: string) => path.relative(pluginDir, path.join(dir, file));
+    const file = UNPACKABLE_FILES.find((name) => fs.existsSync(path.join(dir, name)));
+    if (file) return `it ships ${within(file)}`;
+    if (path.basename(dir) === 'agents' && fs.readdirSync(dir).some((name) => name.endsWith('.md'))) {
+      return `it ships subagents in ${path.relative(pluginDir, dir)}`;
+    }
+    for (const name of PLUGIN_MANIFESTS.filter((manifest) => fs.existsSync(path.join(dir, manifest)))) {
+      const manifest = JSON.parse(fs.readFileSync(path.join(dir, name), 'utf-8')) as Record<string, unknown> | null;
+      const key = ['hooks', 'mcpServers', 'agents'].find((field) => manifest?.[field] !== undefined);
+      if (key) return `${within(name)} declares ${key}`;
+    }
+  }
+  return null;
+}
+
+/** `metadata.requires-plugin`: the skill only points into that plugin's folder, so without it it is a dead link. */
+export function requiredPlugin(skillDir: string): string | undefined {
+  const plugin = (readSkillMeta(skillDir)?.metadata as Record<string, unknown> | null | undefined)?.['requires-plugin'];
+  return typeof plugin === 'string' ? plugin : undefined;
+}
+
+function packRefusal(pluginDir: string, skillDir: string): string | null {
+  const plugin = path.basename(pluginDir);
+  if (requiredPlugin(skillDir) !== plugin) return `${skillDir} is no skill with metadata.requires-plugin: ${plugin}`;
+  if (isModelInvocationDisabled(skillDir)) return `${skillDir} is a skill only a person can start`;
+  try {
+    return packLoss(pluginDir);
+    // eslint-disable-next-line no-catch-all/no-catch-all -- refuses the pack: a plugin that cannot be read stays registered
+  } catch (error) {
+    return `it could not be read: ${error instanceof Error ? error.message : String(error)}`;
+  }
+}
+
+const warnedPacks = new Set<string>();
+
+/**
+ * The policy's packs that can be applied. One whose entry skill is missing would leave its files unreachable, and one
+ * that ships hooks, agents, tool servers or a standing directive would lose them, so either stays registered.
+ */
+export function packedPlugins(
+  policy: PluginPolicy = loadPluginPolicy(),
+  roots: SkillRoots = defaultSkillRoots(),
+): string[] {
+  const packed: string[] = [];
+  for (const [plugin, skill] of policy.packs) {
+    const pluginDir = path.join(roots.pluginsRoot, plugin);
+    if (!fs.existsSync(pluginDir)) continue;
+    const reason = packRefusal(pluginDir, path.join(roots.skillsRoot, skill));
+    if (reason === null) {
+      packed.push(plugin);
+      continue;
+    }
+    const key = `${plugin}: ${reason}`;
+    if (warnedPacks.has(key)) continue;
+    warnedPacks.add(key);
+    log.warn('Plugin cannot be a pack, so all its skills stay listed', { plugin, skill, reason });
+  }
+  return packed;
 }
 
 const warnedUnmatched = new Set<string>();

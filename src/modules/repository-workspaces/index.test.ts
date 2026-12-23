@@ -3464,7 +3464,7 @@ describe('repository_checkout host action (plan §5.2, Phase 2)', { timeout: 60_
     expect(fs.existsSync(path.join(topicWorktreesDir(unit, root), checkoutDirName('proj', 'feat-probe')))).toBe(false);
   });
 
-  it('start point prefers canonical refs/heads/B, then origin/B, then origin/HEAD, and the post-fetch step only moves pristine checkouts', async () => {
+  it('start point prefers unpushed work in canonical refs/heads/B, then origin/B, then origin/HEAD, and the post-fetch step only moves pristine checkouts', async () => {
     // Host half of P2-6: the start point and its note. The post-fetch step
     // runs in the container (git-worktrees.test.ts).
     const canonical = networkCanonical(root);
@@ -3472,12 +3472,15 @@ describe('repository_checkout host action (plan §5.2, Phase 2)', { timeout: 60_
     pushToRemote(canonical, 'dual', { 'dual.txt': 'remote\n' });
     const legacy = unpushedBranch(canonical, 'legacy-local', 'committed, never pushed');
     const dualLocal = unpushedBranch(canonical, 'dual', 'local work on a branch the remote also has');
+    const newer = pushToRemote(canonical, 'moved-on', { 'newer.txt': 'pushed since the repository was cloned\n' });
+    git(canonical, ['branch', 'moved-on', `${newer}~1`]);
     const originHead = git(canonical, ['rev-parse', 'refs/remotes/origin/HEAD']);
     const unit = threadUnit('p2-6');
     const topicRoot = topicWorktreesDir(unit, root);
     const cases = [
       { branch: 'legacy-local', startedFrom: 'canonical-local', head: legacy, upstream: null },
       { branch: 'dual', startedFrom: 'canonical-local', head: dualLocal, upstream: null },
+      { branch: 'moved-on', startedFrom: 'origin-branch', head: newer, upstream: 'origin/moved-on' },
       { branch: 'feat-remote', startedFrom: 'origin-branch', head: remoteOnly, upstream: 'origin/feat-remote' },
       { branch: 'brand-new', startedFrom: 'origin-head', head: originHead, upstream: null },
     ];
@@ -3503,6 +3506,33 @@ describe('repository_checkout host action (plan §5.2, Phase 2)', { timeout: 60_
     // The canonical keeps its own refs exactly.
     expect(git(canonical, ['rev-parse', 'refs/heads/legacy-local'])).toBe(legacy);
     expect(git(canonical, ['rev-parse', 'refs/heads/dual'])).toBe(dualLocal);
+  });
+
+  it("starts from the canonical's own branch when origin's cannot be read", async () => {
+    const canonical = networkCanonical(root);
+    const newer = pushToRemote(canonical, 'moved-on', { 'newer.txt': 'pushed since the repository was cloned\n' });
+    git(canonical, ['branch', 'moved-on', `${newer}~1`]);
+    const unit = threadUnit('origin-unreadable');
+    const spawn = vi.mocked(execFileSync);
+    const real = spawn.getMockImplementation()!;
+    let reads = 0;
+    spawn.mockImplementation(((file: string, args: string[], options: object) => {
+      // The clone reads this ref twice: first as the canonical's own branch, then, once fetched, as origin's.
+      if (args.includes('refs/remotes/origin/moved-on^{commit}') && ++reads === 2)
+        throw new Error('simulated: timed out');
+      return real(file, args, options);
+    }) as typeof execFileSync);
+    let result: Awaited<ReturnType<typeof checkout>>;
+    try {
+      result = await checkout(unit, 'moved-on', root);
+    } finally {
+      spawn.mockImplementation(real);
+    }
+
+    expect(reads).toBe(2);
+    expect(result).toMatchObject({ created: true, startedFrom: 'canonical-local' });
+    const clone = path.join(topicWorktreesDir(unit, root), result.dirName);
+    expect(git(clone, ['rev-parse', 'HEAD'])).toBe(git(canonical, ['rev-parse', 'refs/heads/moved-on']));
   });
 
   it('refresh never reads a checkout: a clone redirecting to another repository leaks nothing', async () => {

@@ -53,6 +53,7 @@ import {
 } from './config.js';
 import {
   CONTAINER_PLUGINS_DIR,
+  dropImageTag,
   effectiveOutcomeReporting,
   effectiveTimezone,
   ONECLI_PLACEHOLDER,
@@ -170,8 +171,16 @@ import {
   type SessionClaimRow,
 } from './db/coordination.js';
 import { getHostInstanceId, startHostInstanceLease } from './host-instance.js';
+import { isReservedLocalAgentChannel } from './db/local-agent-channels.js';
 import { getMessagingGroup } from './db/messaging-groups.js';
-import { getSession, queueContinuationAlert, taskSeriesId, SESSION_BY_ID_SQL, updateSession } from './db/sessions.js';
+import {
+  getSession,
+  isTaskThread,
+  queueContinuationAlert,
+  taskSeriesId,
+  SESSION_BY_ID_SQL,
+  updateSession,
+} from './db/sessions.js';
 import {
   archiveProjectionPath,
   buildCentralProjection,
@@ -182,6 +191,7 @@ import { initGroupFilesystem } from './group-init.js';
 import { stopTypingRefresh } from './modules/typing/index.js';
 import { copySecretFile, DBT_CONTAINER_DIR, stageDbtProfiles, tagSnowflakeConnections } from './credential-stage.js';
 import { log } from './log.js';
+import { scrubSecrets } from './secret-scrubber.js';
 import { recordOwnerOnlyFlag, spawnReadsConfigStrictly } from './owner-only.js';
 import { applyOnecliContainerConfig, describeDiagnosis } from './onecli-apply.js';
 import { previewProxyEnv } from './modules/preview/preview-identity.js';
@@ -229,7 +239,13 @@ import {
   getWorkgroupAccessForGroup,
   type WorkgroupAccess,
 } from './workgroup-access.js';
-import { loadPluginScopes, pluginAllowedForWorkgroup, warnUnmatchedPluginScopes } from './plugin-scopes.js';
+import {
+  loadPluginScopes,
+  packedPlugins,
+  pluginAllowedForWorkgroup,
+  warnUnmatchedPluginScopes,
+} from './plugin-scopes.js';
+import { selectedSkillNames, type SkillAudience } from './skill-selection.js';
 import {
   GMAIL_PRIMARY_SCOPE,
   gmailAccountDir,
@@ -321,7 +337,7 @@ import { emailSignaturesDirFor, stageEmailSignatures } from './modules/email-sig
 import { retireLegacySessionCreds } from './legacy-session-creds.js';
 import { folderDbEnvNames } from './folder-db-env.js';
 import { neutralReviewerReposEnvArgs } from './neutral-reviewer-repos.js';
-import { effectiveExcludePlugins, WORKGROUP_EXCLUDE_PLUGINS_ENV } from './plugin-exclusions.js';
+import { effectiveExcludePlugins, PLUGIN_PACKS_ENV, WORKGROUP_EXCLUDE_PLUGINS_ENV } from './plugin-exclusions.js';
 import { pluginMountRoot } from './plugin-mount-root.js';
 import type { AgentGroup, Session } from './types.js';
 import { openCodeModelAliases } from './opencode-model-aliases.js';
@@ -1060,6 +1076,70 @@ export function wakeContainer(
   });
 }
 
+/** A base image build may take 15 minutes, and the starts it refuses work again by themselves. */
+const CANNOT_START_NOTICE_MS = 20 * 60_000;
+const wakeFailures = new Map<string, { since: number; last: number; told: boolean }>();
+/** Per agent group, until one of its containers starts: whether the owner's alert arrived. */
+const cannotStartAlerts = new Map<string, Promise<boolean>>();
+
+/** The sweep retries a failed start every minute while a message waits, and a config error never passes by itself. */
+async function noteWakeFailure(session: Session, err: unknown): Promise<void> {
+  const now = Date.now();
+  let failure = wakeFailures.get(session.id);
+  if (!failure || now - failure.last >= CANNOT_START_NOTICE_MS) failure = { since: now, last: now, told: false };
+  failure.last = now;
+  wakeFailures.set(session.id, failure);
+  if (failure.told || now - failure.since < CANNOT_START_NOTICE_MS) return;
+  const groupId = session.agent_group_id;
+  if (!(await withExistingMailboxSession(groupId, session.id, (mailbox) => mailbox.countDueMessages()))) return;
+
+  const name = (await getAgentGroup(groupId))?.name ?? groupId;
+  // Dynamic: both reach delivery, which imports this module.
+  const { notifyOperators } = await import('./operator-alert.js');
+  const { getDeliveryAdapter } = await import('./delivery.js');
+  const alert =
+    cannotStartAlerts.get(groupId) ??
+    notifyOperators(
+      `${name} can't start. Every start has failed for ${Math.round((now - failure.since) / 60_000)} minutes, and ` +
+        `messages are waiting: ${scrubSecrets(err instanceof Error ? err.message : String(err)).slice(0, 500)}\n\n` +
+        'The host keeps trying. There is no further alert until this agent has started once.',
+      { sessionId: session.id },
+    );
+  cannotStartAlerts.set(groupId, alert);
+  if (!(await alert)) {
+    cannotStartAlerts.delete(groupId);
+    return;
+  }
+  if (failure.told || wakeFailures.get(session.id) !== failure) return;
+  failure.told = true;
+
+  const room =
+    session.messaging_group_id && !isTaskThread(session.thread_id)
+      ? await getMessagingGroup(session.messaging_group_id)
+      : undefined;
+  if (!room || (await isReservedLocalAgentChannel(room.platform_id))) return;
+  // Not through the outbox: delivery reads the config that can be what fails.
+  await getDeliveryAdapter()?.deliver(
+    room.channel_type,
+    room.platform_id,
+    session.thread_id,
+    'chat',
+    JSON.stringify({
+      text:
+        "⚠️ I can't start right now, so I haven't read your last message. The owner has been told. " +
+        "I'll answer once it's fixed; if you hear nothing for a few hours, please send it again.",
+    }),
+    undefined,
+    room.instance,
+  );
+}
+
+function reportWakeFailure(session: Session, err: unknown): void {
+  noteWakeFailure(session, err).catch((noteErr: unknown) =>
+    log.warn('Could not report an agent that cannot start', { sessionId: session.id, err: noteErr }),
+  );
+}
+
 async function runWake(
   session: Session,
   priority: MemoryAdmissionPriority,
@@ -1087,6 +1167,7 @@ async function runWake(
       agentGroup: agentGroup.folder,
       err,
     });
+    reportWakeFailure(admitted, err);
     return false;
   }
 
@@ -1105,6 +1186,10 @@ async function runWake(
       requestMb: decision.requestMb,
       budgetMb: decision.budgetMb,
     });
+    reportWakeFailure(
+      admitted,
+      `its memory request (${decision.requestMb} MB) is above the host's budget (${decision.budgetMb} MB)`,
+    );
     return false;
   }
   if (decision.status === 'queued') {
@@ -1277,6 +1362,7 @@ async function spawnReservedContainer(caller: Session, guard?: WakeGuard): Promi
       err,
     });
     releaseMemoryReservation(session.id);
+    reportWakeFailure(session, err);
     return false;
   }
   if (
@@ -1327,10 +1413,13 @@ async function spawnReservedContainer(caller: Session, guard?: WakeGuard): Promi
     }
     await spawnContainer(spawnSession, storageActivity, spawnAgentGroup, spawnContainerConfig, spawnWorkgroupId, guard);
     storageActivity = null; // activeContainers owns it until process exit
+    wakeFailures.delete(session.id);
+    cannotStartAlerts.delete(session.agent_group_id);
     return true;
   } catch (err) {
     log.warn('wakeContainer failed — host-sweep will retry', { sessionId: session.id, err });
     releaseMemoryReservation(session.id);
+    reportWakeFailure(session, err);
     return false;
   } finally {
     if (storageActivity) await storageActivity.release();
@@ -3800,7 +3889,10 @@ async function resolveProviderContribution(
     agentGroupId: agentGroup.id,
     agentGroupFolder: agentGroup.folder,
     groupDir: path.resolve(GROUPS_DIR, agentGroup.folder),
-    selectedSkills: selectedSkillNames(containerConfig),
+    selectedSkills: selectedSkillNames(containerConfig, {
+      workgroupId,
+      excludePlugins: effectiveExcludePlugins(workgroupExcludePlugins, containerConfig.excludePlugins),
+    }),
     hostEnv: withoutDeniedHostModelEnv(provider, process.env, deniedModels, { sessionId: session.id }),
     deniedModels,
     workgroupId,
@@ -3816,8 +3908,8 @@ async function resolveProviderContribution(
 }
 
 /**
- * What a member's container gets from its workgroup by env: that workgroup's Estuary key, and its plugin opt-outs for
- * the container's own plugin walkers. Keyed by the spawn's workgroup, never by `credentialFolder`.
+ * What a member's container gets from its workgroup by env: that workgroup's Estuary key, and, for the container's own
+ * plugin walkers, its plugin opt-outs and the install's packs. Keyed by the spawn's workgroup, never by `credentialFolder`.
  */
 export function workgroupTenantEnv(
   agentGroup: Pick<AgentGroup, 'folder' | 'workgroup_id'>,
@@ -3825,6 +3917,7 @@ export function workgroupTenantEnv(
   groupTools: string[] | undefined,
   access: Pick<WorkgroupAccess, 'excludePlugins' | 'tools'>,
   env: NodeJS.ProcessEnv = process.env,
+  packs: readonly string[] = packedPlugins(),
 ): Record<string, string> {
   const workgroupKey = resolvedWgId ?? agentGroup.workgroup_id ?? agentGroup.folder;
   const out: Record<string, string> = {};
@@ -3838,6 +3931,7 @@ export function workgroupTenantEnv(
     });
   }
   if (access.excludePlugins.length > 0) out[WORKGROUP_EXCLUDE_PLUGINS_ENV] = JSON.stringify(access.excludePlugins);
+  if (packs.length > 0) out[PLUGIN_PACKS_ENV] = JSON.stringify(packs);
   return out;
 }
 
@@ -4200,7 +4294,10 @@ export async function buildMounts(
   const claudeDir = path.join(DATA_DIR, 'v2-sessions', agentGroup.id, '.claude-shared');
   if (defaultSurfaces) {
     const skillSymlinksStartedAt = Date.now();
-    syncSkillSymlinks(claudeDir, containerConfig);
+    syncSkillSymlinks(claudeDir, containerConfig, {
+      workgroupId: wgKey,
+      excludePlugins: effectiveExcludePlugins(access.excludePlugins, containerConfig.excludePlugins),
+    });
     logSpawnStage('skill-symlinks', skillSymlinksStartedAt);
 
     const claudeMdStartedAt = Date.now();
@@ -5276,12 +5373,16 @@ export function replaceClaudeNativeMemoryMount(
 }
 
 /** Symlinks target container paths (/app/skills/<name>), so they dangle on the host by design. */
-function syncSkillSymlinks(claudeDir: string, containerConfig: import('./container-config.js').ContainerConfig): void {
+function syncSkillSymlinks(
+  claudeDir: string,
+  containerConfig: import('./container-config.js').ContainerConfig,
+  audience: SkillAudience,
+): void {
   fs.mkdirSync(claudeDir, { recursive: true });
   // Agent-writable through /home/node/.claude: a link here would carry the entries below into another directory.
   const skillsDir = ensureRealDirectoryChain(claudeDir, 'skills');
 
-  const desired = selectedSkillNames(containerConfig);
+  const desired = selectedSkillNames(containerConfig, audience);
   const desiredSet = new Set(desired);
 
   for (const entry of fs.readdirSync(skillsDir)) {
@@ -5376,33 +5477,6 @@ export async function resolveAssistantName(
   }
 
   return agentGroup.name;
-}
-
-/**
- * Resolve the group's skill selection to concrete names — `'all'` recomputes
- * from `container/skills/` so newly-added upstream skills appear automatically.
- */
-export function selectedSkillNames(containerConfig: import('./container-config.js').ContainerConfig): string[] {
-  const requested =
-    containerConfig.skills === 'all'
-      ? (() => {
-          const sharedSkillsDir = path.join(process.cwd(), 'container', 'skills');
-          return fs.existsSync(sharedSkillsDir)
-            ? fs
-                .readdirSync(sharedSkillsDir)
-                .filter((entry) => {
-                  try {
-                    return fs.statSync(path.join(sharedSkillsDir, entry)).isDirectory();
-                  } catch {
-                    return false;
-                  }
-                })
-                .sort()
-            : [];
-        })()
-      : containerConfig.skills;
-
-  return [...new Set(requested)];
 }
 
 const DOCKER_ENV_KEY = /^[A-Za-z_][A-Za-z0-9_]*$/;
@@ -6411,7 +6485,11 @@ async function buildAgentGroupImageNow(agentGroupId: string, adding: { apt: stri
   const aptPackages = [...new Set([...(JSON.parse(configRow.packages_apt) as string[]), ...adding.apt])];
   const npmPackages = [...new Set([...(JSON.parse(configRow.packages_npm) as string[]), ...adding.npm])];
   if (aptPackages.length === 0 && npmPackages.length === 0) {
-    throw new Error('No packages to install. Use install_packages first.');
+    // Its last package was removed. Kept on the old image, the group could not start once the base image changes.
+    if (!(await dropImageTag(agentGroupId, agentGroup.folder, agentGroupImageTag(agentGroupId))))
+      throw new Error('No packages to install. Use install_packages first.');
+    log.info('Per-agent-group image dropped: no packages left', { agentGroupId });
+    return;
   }
 
   let dockerfile = `FROM ${CONTAINER_IMAGE}\nUSER root\n`;

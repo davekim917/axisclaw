@@ -512,7 +512,7 @@ RUN --mount=type=cache,target=/root/.cache/pnpm \
     cd /opt/remotion && pnpm install --frozen-lockfile --ignore-workspace
 COPY remotion/tsconfig.json remotion/remotion.config.ts /opt/remotion/
 COPY remotion/src /opt/remotion/src
-COPY remotion/new-video.sh /opt/remotion/new-video.sh
+COPY remotion/new-video.sh remotion/README.md /opt/remotion/
 # Placeholder shots so the DemoVideo composition renders out of the box, which
 # is what proves the demo engine (camera, cursor, captions) works before an
 # agent has captured anything. Generated with the ffmpeg installed above rather
@@ -652,6 +652,7 @@ RUN unreadable="$(find /opt/remotion \( -type f ! -readable -o -type d ! -execut
     && test -x /app/entrypoint.sh \
     && test -x /usr/local/bin/hex-wrapper.sh \
     && test -x /opt/remotion/new-video.sh \
+    && test -r /opt/remotion/README.md \
     && test -r /etc/codex/hooks.json \
     && ! test -w /etc/codex \
     && ! test -w /etc/codex/hooks.json \

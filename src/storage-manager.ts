@@ -2249,6 +2249,7 @@ function collectTopicRegenerableActions(args: {
   runningMounts: () => string[] | null;
   skipped: StorageReport['skipped'];
   warnings: string[];
+  underPressure: boolean;
   dependencyCacheOut: { report?: DependencyCacheReport };
 }): StorageAction[] {
   const actions: StorageAction[] = [];
@@ -2281,6 +2282,7 @@ function collectTopicRegenerableActions(args: {
     topicsRoot: args.topicsRoot,
     policy: args.policy,
     warnings: args.warnings,
+    underPressure: args.underPressure,
   });
   for (const workgroupEntry of safeReaddirDirents(args.topicsRoot)) {
     if (!workgroupEntry.isDirectory() || workgroupEntry.isSymbolicLink()) continue;
@@ -2383,6 +2385,7 @@ function startTopicDependencyCache(args: {
   topicsRoot: string;
   policy: StoragePolicy;
   warnings: string[];
+  underPressure: boolean;
 }): TopicDependencyCache | null {
   const flag = args.policy.dependencyCacheMode ?? 'off';
   if (flag === 'off' && args.mode !== 'apply') return null;
@@ -2394,6 +2397,7 @@ function startTopicDependencyCache(args: {
     cacheRoot: path.join(path.dirname(args.topicsRoot), DEPENDENCY_CACHE_DIRNAME),
     now: args.now,
     reclaimableBytes: dirSizeBytes,
+    ignoreKeptVerdicts: args.underPressure,
   });
   return { pass, mutate, exemptFarms: flag === 'apply', cleanupOnly: flag === 'off' };
 }
@@ -3273,6 +3277,7 @@ function runStorageReportPass(options: StorageReportOptions, policy: StoragePoli
       runningMounts: options.runningContainerMounts ?? inspectRunningContainerMounts,
       skipped,
       warnings,
+      underPressure: usageBefore === null || usageBefore.usagePct >= policy.cleanupThresholdPct,
       dependencyCacheOut,
     }),
     ...collectRescueRetentionActions({ now, dataRoot: path.dirname(sessionsRoot), policy }),

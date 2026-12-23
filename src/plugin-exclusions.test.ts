@@ -65,3 +65,17 @@ describe('isExcludedPluginPath', () => {
     expect(isExcludedPluginPath('bootstrap/other', pair)).toBe(false);
   });
 });
+
+describe('packs', () => {
+  const excluded = splitExcludedPlugins(['other'], ['vendor-kit']);
+
+  it('withholds registration of the whole plugin and everything in it', () => {
+    expect(isExcludedPluginPath('vendor-kit', excluded)).toBe(true);
+    expect(isExcludedPluginPath('vendor-kit/skills/one', excluded)).toBe(true);
+    expect(isExcludedPluginPath('vendor-kit-2', excluded)).toBe(false);
+  });
+
+  it('is not a top-level exclusion, so the mount builder still mounts the files', () => {
+    expect([...excluded.topLevel]).toEqual(['other']);
+  });
+});

@@ -5,6 +5,8 @@
  */
 import type Database from 'better-sqlite3';
 
+import { TASK_ORIGIN_SQL } from '../content-indexes.js';
+
 export interface ScheduledTaskRow {
   id: string;
   /** Distinguishes "the row I approved" from one rewritten in place (admission mutates rows). */
@@ -331,14 +333,8 @@ export function getLatestTaskEvent(db: Database.Database): TaskEvent | null {
   const origin = typeof row.origin === 'string' && row.origin ? row.origin : null;
   const foreign =
     origin !== null &&
-    db
-      .prepare(
-        `SELECT 1 FROM messages_in WHERE kind = 'task' AND (
-            NOT json_valid(content)
-            OR json_extract(content, '$.originSessionId') IS NOT ?
-          ) LIMIT 1`,
-      )
-      .get(origin) !== undefined;
+    db.prepare(`SELECT 1 FROM messages_in WHERE kind = 'task' AND ${TASK_ORIGIN_SQL} IS NOT ? LIMIT 1`).get(origin) !==
+      undefined;
   return {
     originSessionId: foreign ? null : origin,
     prompt: typeof row.prompt === 'string' ? row.prompt : null,

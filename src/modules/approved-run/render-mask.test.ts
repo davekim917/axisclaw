@@ -41,6 +41,36 @@ describe('showEnvValue', () => {
   });
 });
 
+describe('a listed value that holds only email addresses and @domain entries', () => {
+  const show = (value: string, listed = ['ALLOWLIST']) =>
+    showEnvValue({ label: 'x', plaintextEnv: listed }, 'ALLOWLIST', value, KEY);
+
+  it.each([
+    'person@example.com',
+    'a.b+qa@example.com, c-d@example.org',
+    '@example.com;person@example.net',
+    '*@example.com @example.org',
+  ])('is shown (%s)', (value) => {
+    expect(show(value)).toBe(value);
+    expect(show(value, [])).toBe(maskValue(value, KEY));
+  });
+
+  it.each([
+    'person:secret@example.com',
+    'person@example.com,user:secret@example.com',
+    'token@example.com/repo',
+    'token@example.com:5432',
+    'to%6ben@example.com',
+    'person@example.com?key=abc',
+    'person@localhost',
+    'person@example.com example.org',
+    'person@example.com aGVhZA.cGF5bG9hZA.c2ln',
+    'person@example.com, hunter2',
+  ])('is masked whole when anything else is in it (%s)', (value) => {
+    expect(show(value)).toBe(maskValue(value, KEY));
+  });
+});
+
 describe('a listed connection string URL cannot take apart', () => {
   it.each([
     'mongodb://admin:hunter2@h1:27017,h2:27017/db?replicaSet=rs0',

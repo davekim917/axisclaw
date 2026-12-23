@@ -52,14 +52,23 @@ beforeEach(() => {
   writeFile(path.join(pluginDir, 'skills', 'manual', '.cache', 'state'), 'local\n');
   stubCli('claude');
   stubCli('codex');
+  writeFile(path.join(home, 'install', 'data', 'v2.db'), '');
 });
 
 afterEach(() => {
   fs.rmSync(home, { recursive: true, force: true });
 });
 
+const TSX = path.resolve('node_modules/.bin/tsx');
+
 function enable(...args: string[]): { status: number | null; out: string } {
-  const result = spawnSync('npx', ['tsx', SCRIPT, 'demo', ...args], {
+  return runScript(SCRIPT, ['demo', ...args], path.join(home, 'install'));
+}
+
+function runScript(script: string, args: string[], cwd: string): { status: number | null; out: string } {
+  const result = spawnSync(TSX, [script, ...args], {
+    cwd,
+    timeout: 60_000,
     encoding: 'utf-8',
     env: {
       ...process.env,
@@ -96,6 +105,28 @@ function cloneFiles(): string[] {
   walk(pluginDir);
   return out.sort();
 }
+
+describe('a script that copies plugin content, run from a checkout', () => {
+  it.each([
+    ['enable-agent-plugin.ts', ['demo']],
+    ['sync-codex-subagents.ts', []],
+    ['sync-opencode-subagents.ts', []],
+    ['../src/codex-sync-watcher.ts', []],
+  ])("%s refuses and writes nothing, since the plugin scopes are the install's", (script, args) => {
+    writeFile(path.join(pluginDir, 'agents', 'helper.md'), '---\nname: helper\ndescription: Helps.\n---\nHELP\n');
+    fs.mkdirSync(path.join(home, '.codex'));
+    fs.mkdirSync(path.join(home, '.config', 'opencode'), { recursive: true });
+    const checkout = path.join(home, 'checkout');
+    writeFile(path.join(checkout, 'data', 'systemd', 'example.service'), '');
+    const before = fs.readdirSync(home, { recursive: true }).sort();
+
+    const { status, out } = runScript(path.join(path.dirname(SCRIPT), script), args, checkout);
+
+    expect(out).toContain('run this from the install root');
+    expect(status).not.toBe(0);
+    expect(fs.readdirSync(home, { recursive: true }).sort()).toEqual(before);
+  });
+});
 
 describe('enable-agent-plugin --host', () => {
   it('touches no host CLI unless --host names one', () => {

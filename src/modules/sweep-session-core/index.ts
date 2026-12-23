@@ -38,7 +38,7 @@ function resetStuckProcessingRows(mailbox: NanoclawMailboxSession, session: Sess
     // Already answered (death after reply, before mark-completed): retrying would
     // duplicate the reply. Backfill completed on inbound.db only; the host must
     // never write outbound.db here (one-writer invariant, readonly handle).
-    const responded = mailbox.hasNonStatusReplyTo(msg.id);
+    const responded = mailbox.hasAnswerTo(msg.id, msg.processAfter);
     if (responded) {
       mailbox.markInboundCompletedIfPending(msg.id);
       log.info('Reset skipped — response already written; marking completed', {

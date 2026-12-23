@@ -22,7 +22,7 @@ import { readGroupPersona } from './group-persona.js';
 import type { ProviderInstructionLayout } from './providers/provider-container-registry.js';
 import { getDb } from './db/connection.js';
 import { log } from './log.js';
-import { loadPluginScopes, pluginAllowedForWorkgroup } from './plugin-scopes.js';
+import { loadPluginScopes, packedPlugins, pluginAllowedForWorkgroup } from './plugin-scopes.js';
 import type { AgentGroup } from './types.js';
 import { writeFileAtomic } from './fs-safety.js';
 
@@ -261,6 +261,7 @@ export async function composeGroupClaudeMd(
     // Same predicate as the container walkers (runner plugin-exclusions.ts is a verbatim copy).
     const excluded = splitExcludedPlugins(
       effectiveExcludePlugins(options.workgroupExcludePlugins ?? [], readContainerConfig(group.folder).excludePlugins),
+      packedPlugins(),
     );
     const pluginScopes = loadPluginScopes();
     const pluginsRoot = path.join(os.homedir(), 'plugins');

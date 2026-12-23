@@ -333,6 +333,9 @@ describe('handleRecurrence — script-failure backoff (streak derived from faile
       recurrence: string | null;
     };
 
+  const pauseNotices = (db: ReturnType<typeof freshDb>) =>
+    db.prepare(`SELECT id FROM messages_in WHERE kind = 'chat' AND content LIKE '%task-auto-paused%'`).all();
+
   it('exports the documented 2,4,8,…,60 progression', () => {
     expect([1, 2, 3, 4, 5, 6, 7].map(scriptBackoffMinutes)).toEqual([2, 4, 8, 16, 32, 60, 60]);
   });
@@ -392,10 +395,10 @@ describe('handleRecurrence — script-failure backoff (streak derived from faile
   // nobody reads it, which is exactly how one series sat dead for 15 days.
   it('leaves the owning agent an obligation, due now rather than on-wake', async () => {
     const db = freshDb();
-    seedFailedStreak(db, 8);
+    const pausedBy = seedFailedStreak(db, 8);
     await handleRecurrence(sessionFor(db), fakeSession());
 
-    const note = db.prepare(`SELECT * FROM messages_in WHERE id = ?`).get('task-paused-task-s-0') as
+    const note = db.prepare(`SELECT * FROM messages_in WHERE id = ?`).get(`task-paused-${pausedBy}`) as
       | { content: string; process_after: string | null; on_wake: number; kind: string }
       | undefined;
     expect(note).toBeTruthy();
@@ -418,10 +421,19 @@ describe('handleRecurrence — script-failure backoff (streak derived from faile
     await handleRecurrence(sessionFor(db), fakeSession());
     await handleRecurrence(sessionFor(db), fakeSession());
 
-    const n = db.prepare(`SELECT COUNT(*) c FROM messages_in WHERE id = ?`).get('task-paused-task-s-0') as {
-      c: number;
-    };
-    expect(n.c).toBe(1);
+    expect(pauseNotices(db)).toHaveLength(1);
+  });
+
+  it('raises another notice when a resumed series fails its way to a second pause', async () => {
+    const db = freshDb();
+    seedFailedStreak(db, 8);
+    await handleRecurrence(sessionFor(db), fakeSession());
+
+    expect(sessionFor(db).resumeTask('task-s-0')).toBe(1);
+    db.prepare(`UPDATE messages_in SET status = 'failed' WHERE kind = 'task' AND recurrence IS NOT NULL`).run();
+    await handleRecurrence(sessionFor(db), fakeSession());
+
+    expect(pauseNotices(db)).toHaveLength(2);
   });
 });
 

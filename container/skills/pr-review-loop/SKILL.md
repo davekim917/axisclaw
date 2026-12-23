@@ -66,7 +66,7 @@ A high round count is not automatically a bad change. Three different things pro
 
 - **Churn — your fixes are generating the findings.** The same file or seam draws comments round after round: you patch, the patch creates the next finding, you patch that. Severity stays flat, each round is small, and it feels like progress because every individual fix is correct. This is the runaway case. Stop and zoom out — see below.
 - **Real defects.** P1s still arriving after round 2, or findings on original diff lines the reviewer already passed over. The change isn't sound. Stop patching: rework it as one commit or split the PR, and say so.
-- **Diminishing returns.** Only low-severity nits with no correctness consequence are left. Not every comment blocks a merge — reject with evidence or file them to the backlog, then merge. Chasing zero comments is how a clean PR reaches round 12.
+- **Diminishing returns.** Only low-severity nits with no correctness consequence are left. Not every comment blocks a merge — answer them in the PR with the reason, then merge. Chasing zero comments is how a clean PR reaches round 12.
 
 Legitimate new surface exists too: the first review of a structural fix is expected, and one follow-up round on it is normal. What separates it from churn is recurrence. One round on a fix is review. Three rounds on the same seam is churn.
 
@@ -382,9 +382,9 @@ the sites and the primitive in it. Nothing to remember, but two things to know:
 
 One commit per round, not per comment. If a finding needs a design decision from the user, leave it out of the batch and say so — keep that thread open rather than stalling the other fixes on it. `codex-review.sh status` reports it in `open=`, so it can't be forgotten at merge time.
 
-**A finding that belongs to a different change gets tracked, then resolved — not left open.** Some accepted findings are real and correctly not fixed here: the defect is cross-cutting, or the fix lands on another PR, or it is one instance of a pattern already filed as an issue. Reply with the trace and the issue or PR that owns it, link this thread from there, then **resolve the thread**. An open thread is a merge blocker with no owner and nobody woken to clear it — the tracking issue is what carries the finding forward, and it carries it better than a thread on a PR that merged. Leave a thread open only when the answer must arrive on THIS PR before it ships.
+**A finding you will not fix here is answered in the PR and ends there.** Reply with the trace, the reason and what would make it worth raising again, then **resolve the thread**: an open thread is a merge blocker with no owner and nobody woken to clear it. File no issue and keep no follow-up list for it. When another PR already owns the fix, link the two. Leave a thread open only when the answer must arrive on THIS PR before it ships.
 
-**"Tracked" means something will pick it up.** A record is not tracking if nothing sweeps it and nobody is assigned — that is the same finding, moved somewhere quieter. The destination depends on the class: a **blocking-class** finding needs an issue carrying whatever label this deployment's fix queue selects on, or a named assignee; a **non-blocking** one belongs in the shared record the deployment sweeps, not its own issue — one issue per nit rebuilds the jam somewhere cheaper to ignore. Check which exists here before you resolve on a link.
+**File an issue only for real harm:** ordinary use reaches the defect, and it can hurt a person, a credential, data or uptime. Name that harm in the issue's first line, link it from the thread, and give it whatever label this deployment's fix queue selects on, or a named assignee. A record nothing sweeps and nobody is assigned is the same finding, moved somewhere quieter.
 
 The failure this prevents, observed: a cross-cutting P1 that two separate PRs deferred to with good traces, filed under a label no queue polled, unassigned and with no PR twenty hours later — while both PRs stayed blocked on the fix it was supposed to be carrying.
 

@@ -24,7 +24,7 @@ import {
   syncSkillSymlinks,
   writeMirrorSourceRoot,
 } from './plugin-skill-discovery.js';
-import { loadPluginScopes, scopedPluginNames } from './plugin-scopes.js';
+import { loadPluginPolicy, packedPlugins, scopedPluginNames } from './plugin-scopes.js';
 
 export interface OpenCodeSubagentsSyncResult {
   targets: string[];
@@ -190,8 +190,10 @@ export interface OpenCodeSkillSyncResult {
  */
 function openCodeMirrorDenyPlugins(): Set<string> {
   // Scoped plugins are never mirrored: every target is either global or a per-sibling dir not keyed by workgroup.
-  // Denied before first-wins dedup, so a scoped plugin cannot shadow an unscoped one.
-  return new Set([...DEFAULT_DENY_PLUGINS, ...scopedPluginNames(loadPluginScopes())]);
+  // Denied before first-wins dedup, so a scoped plugin cannot shadow an unscoped one. A pack is listed by the one
+  // container skill that stands for it.
+  const policy = loadPluginPolicy();
+  return new Set([...DEFAULT_DENY_PLUGINS, ...scopedPluginNames(policy.plugins), ...packedPlugins(policy)]);
 }
 
 /** The one population every reader of the mirror must use (see openCodeMirrorDenyPlugins). */

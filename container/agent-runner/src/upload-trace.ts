@@ -4,7 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 
 import type { MessageInRow } from './db/messages-in.js';
-import { categorizeMessage } from './formatter.js';
+import { categorizeMessage, isAddressedChat } from './formatter.js';
 
 /**
  * `/upload-trace` command: upload this session's Claude Code transcript to the user's
@@ -23,7 +23,7 @@ import { categorizeMessage } from './formatter.js';
  * (no LLM turn). Admin-gated by the host router before it reaches the container.
  */
 export function isUploadTraceCommand(msg: MessageInRow): boolean {
-  return categorizeMessage(msg).command === '/upload-trace';
+  return isAddressedChat(msg) && categorizeMessage(msg).command === '/upload-trace';
 }
 
 /** Newest Claude Code transcript jsonl (the current session). */

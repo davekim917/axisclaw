@@ -57,6 +57,8 @@ export function categorizeMessage(msg: MessageInRow): CommandInfo {
 
   // Extract the command name (e.g., '/clear' from '/clear some args')
   const command = text.split(/\s/)[0].toLowerCase();
+  // A second slash makes it a path ('/workspace/a.csv is the right file'), which no command name holds.
+  if (command.includes('/', 1)) return { category: 'none', command: '', text };
 
   if (FILTERED_COMMANDS.has(command)) {
     return { category: 'filtered', command, text };
@@ -85,7 +87,7 @@ export function senderName(content: any): string | null {
 
 /** Narrow check for /clear, which the runner handles itself (session reset). */
 export function isClearCommand(msg: MessageInRow): boolean {
-  return categorizeMessage(msg).command === '/clear';
+  return isAddressedChat(msg) && categorizeMessage(msg).command === '/clear';
 }
 
 /** Narrow check for /kill, which the runner handles itself: it stops the work in this session. */
@@ -94,7 +96,7 @@ export function isStopCommand(msg: MessageInRow): boolean {
 }
 
 /** A chat row that woke this agent. An accumulated row (`trigger` 0) is context another agent was addressed in. */
-function isAddressedChat(msg: MessageInRow): boolean {
+export function isAddressedChat(msg: MessageInRow): boolean {
   return (msg.kind === 'chat' || msg.kind === 'chat-sdk') && msg.trigger === 1;
 }
 

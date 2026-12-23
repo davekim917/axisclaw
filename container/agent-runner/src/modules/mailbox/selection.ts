@@ -4,6 +4,9 @@ import { isClearCommand } from '../../formatter.js';
 import type { MessageInRow } from '../../db/messages-in.js';
 import { isProviderFallbackReturnNotice } from '../../pending-batch.js';
 
+/** A turn can write these and then die before it answers. A `wait` row is not among them: its wake brings the work back. */
+const IS_ANSWER_SQL = "kind NOT IN ('status', 'work_log', 'task_list')";
+
 // inbound.db is opened read-only, so an older session DB without on_wake degrades instead of ALTERing.
 let _hasOnWake: boolean | null = null;
 function hasOnWakeColumn(db: ReturnType<typeof openInboundDb>): boolean {
@@ -20,6 +23,11 @@ function parseDbUtc(value: string): number {
   let s = value.includes('T') ? value : value.replace(' ', 'T');
   if (!/(?:[zZ]|[+-]\d{2}:?\d{2})$/.test(s)) s += 'Z';
   return Date.parse(s);
+}
+
+/** Rows are admitted by whole seconds, so a real answer can be up to a second older than the exact due time. */
+function dueSecond(processAfter: string): number {
+  return Math.floor(parseDbUtc(processAfter) / 1000) * 1000;
 }
 
 export interface PendingSelectionDiagnostics {
@@ -274,8 +282,8 @@ export function selectPendingRows(
       ).map((row) => [row.message_id, parseDbUtc(row.status_changed)] as const),
     );
 
-    // Idempotency: a row with a real response in messages_out is handled even if processing_ack was lost. Progress
-    // rows are not answers. A reply counts only if written at/after the row became due (process_after): a task's
+    // Idempotency: a row with a real response in messages_out is handled even if processing_ack was lost.
+    // A reply counts only if written at/after the row became due (process_after): a task's
     // output must not "answer" a sibling's not-yet-due fire row and stall that series.
     const respondedAt = new Map<string, number>();
     for (const r of outbound
@@ -283,7 +291,7 @@ export function selectPendingRows(
         `SELECT in_reply_to AS id, MAX(timestamp) AS ts
          FROM messages_out
          WHERE in_reply_to IS NOT NULL
-           AND kind != 'status'
+           AND ${IS_ANSWER_SQL}
            AND in_reply_to IN (${candidatePlaceholders})
          GROUP BY in_reply_to`,
       )
@@ -296,16 +304,18 @@ export function selectPendingRows(
       if (ts === undefined) return false;
       const row = pendingById.get(id);
       if (!row || row.process_after == null) return true;
+      // A waiting ask_user_question takes its answer before the answer is due.
+      if (row.id.startsWith('qr-')) return true;
       // Admission may recycle recall-<X> after a backoff or task edit. An ack
       // from before the new due boundary belongs to the prior generation.
-      return ts >= parseDbUtc(row.process_after);
+      return ts >= dueSecond(row.process_after);
     };
     const isResponded = (id: string): boolean => {
       const ts = respondedAt.get(id);
       if (ts === undefined) return false;
       const row = pendingById.get(id);
       if (!row || row.process_after == null) return true;
-      return ts >= parseDbUtc(row.process_after);
+      return ts >= dueSecond(row.process_after);
     };
 
     // Drop completed rows, then keep a recall row only when its target is in the same eligible snapshot: an orphan

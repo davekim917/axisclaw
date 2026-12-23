@@ -2,7 +2,7 @@
   "//": "MCP tools and container skills with no feature entry yet. Shrink-only: hygiene's feature-map check fails on a name here that is mapped or gone, and on a list longer than its max. Lower max when you map one.",
   "max": {
     "mcp_tools": 42,
-    "skills": 19
+    "skills": 18
   },
   "mcp_tools": [
     "add_backlog_item",
@@ -57,7 +57,6 @@
     "live-preview",
     "memory-lint",
     "narrated-deck",
-    "remotion",
     "scratch-postgres",
     "slack-a2a-rooms",
     "smoke-test",

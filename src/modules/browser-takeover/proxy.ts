@@ -3,6 +3,7 @@ import type { Duplex } from 'stream';
 
 import { BROWSER_TAKEOVER_ORIGIN, BROWSER_TAKEOVER_PORT } from '../../config.js';
 import { log } from '../../log.js';
+import { createTunnelServer } from '../../tunnel-server.js';
 import { DASHBOARD_CONTAINER_PORT, openContainerLoopback } from './bridge.js';
 import { escapeHtml } from '../mcp-oauth/loopback.js';
 import { consumeTakeoverLink, describeTakeoverLink, resolveTakeoverBinding } from './service.js';
@@ -89,7 +90,7 @@ export function createTakeoverProxy(deps: TakeoverProxyDeps = defaultDeps): http
     const id = bindingId(req);
     return id ? resolveBinding(id) : null;
   };
-  const server = http.createServer((req, res) => {
+  const server = createTunnelServer((req, res) => {
     let path: string;
     try {
       path = new URL(req.url ?? '/', 'http://takeover.invalid').pathname;

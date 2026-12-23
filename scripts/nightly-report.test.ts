@@ -36,7 +36,7 @@ case "$1 $2" in
     if [ -n "$jq_filter" ]; then jq -r "$jq_filter" "$src"; else cat "$src"; fi ;;
   'issue list')
     jq -r "$jq_filter" "$STUB_DIR/issues.json" ;;
-  *) printf '%s\\n' "$@" > "$STUB_DIR/action.log" ;;
+  *) printf '%s\\n' "$@" >> "$STUB_DIR/action.log" ;;
 esac
 `;
 
@@ -78,12 +78,17 @@ function jobsWith(changes: Record<string, Partial<Job>>): Job[] {
   return GREEN.map((job) => ({ ...job, ...changes[job.name] }));
 }
 
+const MARKER = '<!-- nightly-report -->';
+
 const RATCHET_ONLY = {
   conclusion: 'failure',
   steps: [passed('Merge host coverage'), failed('Risk-path coverage ratchet')],
 };
 
-const REPORT_JOB = { name: 'report', steps: [{ name: 'Open or update the red-nightly issue', conclusion: null }] };
+const REPORT_JOB = {
+  name: 'report',
+  steps: [{ name: 'Open, update or close the red-nightly issue', conclusion: null }],
+};
 
 const isMatrix = (name: string): boolean =>
   Boolean((workflow.jobs[name] as { strategy?: { matrix?: unknown } } | undefined)?.strategy?.matrix);
@@ -109,7 +114,10 @@ function run(
   jobs: Job[],
   opts: {
     jobsFail?: boolean;
-    openIssue?: number;
+    /** Open issues by number. */
+    openIssues?: Record<number, string>;
+    /** The open issues a person filed: their body does not start with the report's marker. */
+    byPerson?: number[];
     results?: string;
     /** The total_count the API claims, when it differs from the jobs returned. */
     totalCount?: number;
@@ -132,7 +140,16 @@ function run(
       JSON.stringify({ total_count: page.totalCount ?? totalCount, jobs: page.jobs }),
     ),
   );
-  fs.writeFileSync(path.join(dir, 'issues.json'), JSON.stringify(opts.openIssue ? [{ number: opts.openIssue }] : []));
+  fs.writeFileSync(
+    path.join(dir, 'issues.json'),
+    JSON.stringify(
+      Object.entries(opts.openIssues ?? {}).map(([number, title]) => ({
+        number: Number(number),
+        title,
+        body: opts.byPerson?.includes(Number(number)) ? `Seen again.\n\n> ${MARKER}` : `${MARKER}\nRed.`,
+      })),
+    ),
+  );
   const result = spawnSync('bash', ['-c', reportScript], {
     env: {
       PATH: `${dir}:${process.env.PATH}`,
@@ -246,6 +263,31 @@ describe('when the nightly report job runs', () => {
 describe('the nightly report job', () => {
   it('posts nothing when every need and every job succeeded', () => {
     expect(run(GREEN)).toEqual([]);
+  });
+
+  it('closes both of its open issues on a green night, and no other', () => {
+    const actions = run(GREEN, {
+      openIssues: {
+        7: 'Nightly CI is red on main: flaky host test',
+        41: 'Nightly coverage ratchet is red on main',
+        42: 'Nightly CI is red on main',
+      },
+    }).join(' ');
+    expect(actions).toMatch(/^issue close 42 .*issue close 41 /);
+    expect(actions).not.toContain('close 7 ');
+    expect(actions).toContain('https://example.invalid/run/1');
+  });
+
+  it('leaves an issue a person filed under its title alone, on a green night and a red one', () => {
+    const issues = { openIssues: { 42: 'Nightly CI is red on main' }, byPerson: [42] };
+    expect(run(GREEN, issues)).toEqual([]);
+
+    const red = run(jobsWith({ static: { conclusion: 'failure', steps: [failed('Lint')] } }), {
+      ...issues,
+      results: 'static=failure',
+    });
+    expect(red.slice(0, 2)).toEqual(['issue', 'create']);
+    expect(red[red.indexOf('--body') + 1]).toBe(MARKER);
   });
 
   it('reads every page of the jobs list before calling the night green', () => {
@@ -452,7 +494,7 @@ describe('the nightly report job', () => {
 
   it('comments on the open issue its title finds instead of opening another', () => {
     const action = run(jobsWith({ 'host-tests (1)': { conclusion: 'failure', steps: [failed('Host tests')] } }), {
-      openIssue: 42,
+      openIssues: { 41: 'Nightly coverage ratchet is red on main', 42: 'Nightly CI is red on main' },
     });
 
     expect(action.slice(0, 3)).toEqual(['issue', 'comment', '42']);

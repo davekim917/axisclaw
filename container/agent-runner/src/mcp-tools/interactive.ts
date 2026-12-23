@@ -8,8 +8,9 @@ import { awaitDeliveryAck } from '../db/delivery-acks.js';
 import { findQuestionResponse, markCompleted } from '../db/messages-in.js';
 import { writeMessageOut } from '../db/messages-out.js';
 import { getSessionRouting, inheritedThreadFor } from '../db/session-routing.js';
+import { getCurrentInReplyTo } from '../db/session-state.js';
 import { CARD_SPEC_GUIDE } from './card-guide.generated.js';
-import { chatSendDenial } from './core.js';
+import { chatSendDenial, refusedByBudget } from './core.js';
 import { registerTools } from './server.js';
 import { err, generateId, log, ok } from './tool-helpers.js';
 import type { McpToolDefinition } from './types.js';
@@ -23,7 +24,7 @@ function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
-const askUserQuestion: McpToolDefinition = {
+export const askUserQuestion: McpToolDefinition = {
   tool: {
     name: 'ask_user_question',
     description:
@@ -77,9 +78,12 @@ const askUserQuestion: McpToolDefinition = {
 
     const questionId = generateId();
     const r = routing();
+    const denial = chatSendDenial();
+    if (denial) return err(denial);
 
     // Write question card to outbound.db
-    await writeMessageOut({
+    const seq = await writeMessageOut({
+      // Not linked to the request as its answer: a question answers nothing, so a turn that dies here must run again.
       id: questionId,
       kind: 'chat-sdk',
       platform_id: r.platform_id,
@@ -94,6 +98,7 @@ const askUserQuestion: McpToolDefinition = {
       }),
     });
 
+    if (seq < 0) return refusedByBudget();
     log(`ask_user_question: ${questionId} → "${question}" [${options.join(', ')}]`);
 
     // Poll for response in inbound.db (host writes the response there)
@@ -114,7 +119,9 @@ const askUserQuestion: McpToolDefinition = {
     }
 
     log(`ask_user_question timeout: ${questionId}`);
-    return err(`Question timed out after ${timeout / 1000}s`);
+    return err(
+      `Question timed out after ${timeout / 1000}s. The card stays open: an answer given later arrives as a "question_response" message.`,
+    );
   },
 };
 
@@ -151,14 +158,16 @@ export const sendCard: McpToolDefinition = {
       return err('This session has no conversation to post a card in. Use send_message to reach a destination.');
     }
     const id = generateId();
-    await writeMessageOut({
+    const seq = await writeMessageOut({
       id,
+      in_reply_to: getCurrentInReplyTo(),
       kind: 'chat-sdk',
       platform_id: r.platform_id,
       channel_type: r.channel_type,
       thread_id: r.thread_id,
       content: JSON.stringify({ type: 'card', spec, fallbackText }),
     });
+    if (seq < 0) return refusedByBudget();
     log(`send_card: ${id}, awaiting host ack`);
 
     const ack = await awaitDeliveryAck(id, SEND_CARD_ACK_TIMEOUT_MS);

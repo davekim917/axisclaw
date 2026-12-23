@@ -2734,4 +2734,11 @@ describe('workgroupTenantEnv', () => {
     });
     expect(workgroupTenantEnv(member, 'wg', [], noOptOuts, {})).toEqual({});
   });
+
+  it("carries the install's packs to the container's walkers", () => {
+    const member = { folder: 'm', workgroup_id: 'wg' };
+    expect(workgroupTenantEnv(member, 'wg', [], noOptOuts, {}, ['vendor-kit'])).toEqual({
+      NANOCLAW_PLUGIN_PACKS: '["vendor-kit"]',
+    });
+  });
 });

@@ -1300,7 +1300,9 @@ describe('poll loop — a stop in a batch with other rows', () => {
 
 describe('poll loop — a stop moves the worktree baseline', () => {
   let tmp = '';
+  let controller = new AbortController();
   afterEach(() => {
+    controller.abort();
     if (tmp) fs.rmSync(tmp, { recursive: true, force: true });
   });
 
@@ -1359,7 +1361,7 @@ describe('poll loop — a stop moves the worktree baseline', () => {
       ).length;
 
     insertMessage('m1', { sender: 'Alice', text: 'refactor the loader' }, { platformId: 'chan-1', channelType: 'discord' });
-    const controller = new AbortController();
+    controller = new AbortController();
     const loop = Promise.race([
       runPollLoop({
         provider,
@@ -1371,8 +1373,8 @@ describe('poll loop — a stop moves the worktree baseline', () => {
       }),
       sleep(15_000),
     ]);
-    await waitFor(() => turnEnds() === 1, 6000);
-    expect(getWorktreeInFlight()?.checkouts).toHaveLength(1);
+    // The turn-end record lands before the checkpoint that writes this one.
+    await waitFor(() => getWorktreeInFlight()?.checkouts.length === 1, 6000);
 
     insertMessage('m2', { sender: 'Blake', text: '/kill' }, { platformId: 'chan-1', channelType: 'discord' });
     await waitFor(() => deliverableOut().some((m) => JSON.parse(m.content).text === 'Stopped by Blake.'), 4000);
@@ -1512,7 +1514,7 @@ describe('poll loop — what a stop leaves for later', () => {
     expect(prompts.some((p) => p.includes('account for the later request'))).toBe(true);
   });
 
-  it("after a stop: a card answer reaches the model, a child's result does not, and a follow-up keeps its recall row", async () => {
+  it.each(['choice_response', 'question_response'])("after a stop: a %s reaches the model, a child's result does not, and a follow-up keeps its recall row", async (event) => {
     const recall = (seq: number, target: string) =>
       insertAt(seq, `recall-${target}`, { subtype: 'recall_context', text: `recall for ${target}` }, { kind: 'system', trigger: 0 });
     recall(1, 'm1');
@@ -1521,7 +1523,7 @@ describe('poll loop — what a stop leaves for later', () => {
     insertAt(
       4,
       'choice-answer-a1',
-      { text: 'choice_response choice_id=ship value=hold', sender: 'system', senderId: 'system', origin: 'host', event: 'choice_response' },
+      { text: `${event} value=hold`, sender: 'system', senderId: 'system', origin: 'host', event },
       { channelType: 'agent' },
     );
     recall(5, 'child-done');
@@ -1532,7 +1534,7 @@ describe('poll loop — what a stop leaves for later', () => {
     await run(prompts, () => prompts.length > 0);
 
     expect(prompts).toHaveLength(1);
-    expect(prompts[0]).toContain('choice_response choice_id=ship');
+    expect(prompts[0]).toContain(`${event} value=hold`);
     expect(prompts[0]).toContain('what state is it in?');
     expect(prompts[0]).toContain('RECALLED-CONTEXT-FOR-M2');
     expect(prompts[0]).not.toContain('migrated');

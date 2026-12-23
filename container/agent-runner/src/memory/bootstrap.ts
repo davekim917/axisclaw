@@ -136,6 +136,7 @@ function readIndexFrom(filePath: string): { text?: string; degraded?: string } {
 export function ensureFreshContextBootstrap(
   prompt: string,
   paths: { capabilities?: string; index?: string } = {},
+  maxChars?: number,
 ): string {
   if (prompt.includes('<trusted_capabilities_json>')) return prompt;
 
@@ -199,7 +200,8 @@ export function ensureFreshContextBootstrap(
       notices,
     });
   let bootstrap = render();
-  const limit = prompt.includes('"rank":"exact-link"') ? EXACT_LINK_RECALL_CHARS : NORMAL_RECALL_CHARS;
+  const limit =
+    maxChars ?? (prompt.includes('"rank":"exact-link"') ? EXACT_LINK_RECALL_CHARS : NORMAL_RECALL_CHARS);
 
   // Shed the bootstrap's own size before evidence: the capability bound plus a full index can exceed
   // NORMAL_RECALL_CHARS alone. Order matches the host's `enforceFinalBound` (memory core first, capability

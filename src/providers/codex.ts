@@ -52,6 +52,8 @@ export function buildContainerCodexConfig(): string {
     'goals = true',
     'multi_agent = true',
     'apps = false',
+    // Codex lists skills by name alone unless told otherwise, so an agent cannot tell when to load one.
+    'omit_skill_descriptions = false',
     '',
     // A code-mode cell answers the model only when its tools finish, so a call held for an owner's approval keeps the
     // model waiting for the answer, up to the guard hooks' timeout, rather than moving on and cancelling it.

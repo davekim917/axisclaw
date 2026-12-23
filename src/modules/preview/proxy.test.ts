@@ -180,6 +180,11 @@ function upgrade(path: string, host = HOST): Promise<{ socket: net.Socket; first
 }
 
 describe('preview proxy routing', () => {
+  it('keeps an idle connection longer than the 90 s the tunnel may reuse it', async () => {
+    const { headers } = await request('/');
+    expect(Number(/timeout=(\d+)/.exec(String(headers['keep-alive']))?.[1])).toBeGreaterThan(90);
+  });
+
   it('forwards method, path, query, headers and body to the preview container, with Host unchanged', async () => {
     const res = await request('/api/items?page=2&sort=name', {
       method: 'POST',

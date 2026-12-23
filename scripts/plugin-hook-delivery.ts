@@ -63,6 +63,10 @@ function containerView(pluginsRoot: string, repo: string): ContainerView {
   return JSON.parse(out.trim().split('\n').pop() ?? '{}') as ContainerView;
 }
 
+export function claudePluginDirs(pluginsRoot: string, repo: string): string[] {
+  return containerView(pluginsRoot, repo).claudeDirs;
+}
+
 /** What a container registers with Codex for `repo`, from the agent-runner's own planner, so the host cannot diverge. */
 export function codexRegistrations(pluginsRoot: string, repo: string): { entry: string; marketplace: string }[] {
   const out = execFileSync(

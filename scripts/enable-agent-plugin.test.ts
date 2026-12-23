@@ -90,6 +90,16 @@ describe('enable-agent-plugin next steps', () => {
   });
 });
 
+describe('enable-agent-plugin skill list', () => {
+  it('prints what the plugin adds to an agent’s skill list', () => {
+    seedPlugin('kit');
+    const skill = path.join(home, 'plugins', 'kit', 'skills', 'one');
+    fs.mkdirSync(skill, { recursive: true });
+    fs.writeFileSync(path.join(skill, 'SKILL.md'), '---\nname: one\ndescription: First.\n---\n');
+    expect(runEnabler('kit')).toMatch(/skill list:\s+at least 1 entries, 18 characters/);
+  });
+});
+
 describe('enable-agent-plugin Claude manifest for a marketplace repo', () => {
   /** A repo shipping only `.claude-plugin/marketplace.json`, its plugins sourced from `sources`. */
   function seedMarketplace(name: string, sources: string[]): string {

@@ -685,6 +685,38 @@ describe('thread_key from a session bound to a thread', () => {
     }
   });
 
+  it('sends one file to two conversations, and again to the same one only when told to', async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'nanoclaw-send-file-resend-'));
+    const filePath = path.join(tmpDir, 'summary.txt');
+    fs.writeFileSync(filePath, `resent file ${Date.now()}`);
+    const realMkdirSync = fs.mkdirSync.bind(fs);
+    const realWriteFileSync = fs.writeFileSync.bind(fs);
+    const mkdirSpy = spyOn(fs, 'mkdirSync').mockImplementation((target, opts) => {
+      if (typeof target === 'string' && target.startsWith('/workspace/outbox')) return undefined;
+      return realMkdirSync(target, opts as never);
+    });
+    const writeFileSpy = spyOn(fs, 'writeFileSync').mockImplementation((target, data, opts) => {
+      if (typeof target === 'string' && target.startsWith('/workspace/outbox')) return undefined;
+      return realWriteFileSync(target, data as never, opts as never);
+    });
+    const send = async (args: Record<string, unknown>) =>
+      (await withHostVerdict(() => sendFile.handler({ path: filePath, ...args }), 'delivered')).row.thread_id;
+    try {
+      expect(await send({})).toBe(THREAD);
+      expect(await send({ to: 'team', thread_key: 'inc-12' })).toBeNull();
+
+      const repeat = await sendFile.handler({ path: filePath });
+      expect(repeat).toMatchObject({ isError: true, content: [{ text: expect.stringContaining('resend: true') }] });
+
+      expect(await send({ resend: true })).toBe(THREAD);
+      expect(getUndeliveredMessages()).toHaveLength(3);
+    } finally {
+      mkdirSpy.mockRestore();
+      writeFileSpy.mockRestore();
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
   it('edit_message and add_reaction on a keyed post name no thread and carry the key', async () => {
     await sendMessage.handler({ to: 'team', text: 'incident', thread_key: 'inc-7' });
     const [original] = getUndeliveredMessages();

@@ -178,7 +178,6 @@ export async function createScheduledTask(
               prompt: task.prompt,
               script: task.script,
               originSessionId: options?.originSessionId ?? null,
-              // The runner drops chat-kind outbound writes for muteChat tasks.
               ...(task.muteChat ? { muteChat: true } : {}),
             }),
             status: options?.status ?? 'pending',

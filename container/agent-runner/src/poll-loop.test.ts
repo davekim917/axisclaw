@@ -9,19 +9,26 @@ import { _setCentralDbForTest } from './central-db.js';
 import { _resetConfig, _setConfigForTest, loadConfig } from './config.js';
 import { clearStaleProcessingAcks, setContainerToolInFlight } from './db/container-state.js';
 import { setContinuation } from './db/session-state.js';
-import { getRequestCandidates, rememberRequestCandidates } from './modules/mailbox/session-state.js';
+import {
+  getMemoryContextEpoch,
+  getRequestCandidates,
+  rememberRequestCandidates,
+} from './modules/mailbox/session-state.js';
 import {
   clearPrimaryRetryRequest,
   setStickyModel,
   setStickyEffort,
   setStickySpeedTier,
   setStickyUltracode,
+  toldInstructionsStore,
 } from './modules/mailbox/session-state.js';
+import type { ToldInstructionsStore } from './runtime-context.js';
 import { getInboundDb, getOutboundDb } from './mailbox/sqlite/connection.js';
 import { getAgentMailbox } from './mailbox/index.js';
 import { closeSessionDb, initTestSessionDb } from './modules/mailbox/testing.js';
 import { getPendingMessages, markCompleted } from './db/messages-in.js';
 import { getUndeliveredMessages } from './db/messages-out.js';
+import { allowSubprocess, resetHermeticityAllowances } from './test-hermeticity.js';
 import { getTurnUsageRows } from './modules/mailbox/index.js';
 import { formatMessages, extractRouting } from './formatter.js';
 import {
@@ -34,7 +41,6 @@ import {
   buildWorkContinuationPrompt,
   handleEvent,
   isAdmissibleTrigger,
-  isAupRefusal,
   isCorruptionError,
   noteIgnoredModel,
   noteModelQuotaFallback,
@@ -62,7 +68,12 @@ import {
   setTurnSettings,
 } from './turn-status.js';
 import { postToolUseHook, preToolUseHook } from './providers/claude.js';
-import { ProviderRequestRejectedError, type AgentQuery, type ProviderEvent } from './providers/types.js';
+import {
+  ProviderRequestRejectedError,
+  type AgentQuery,
+  type CompactionContextPart,
+  type ProviderEvent,
+} from './providers/types.js';
 
 beforeEach(() => {
   initTestSessionDb();
@@ -986,15 +997,227 @@ describe('native slash command thread context', () => {
   }, 5_000);
 });
 
+it('advances the memory epoch once for a compaction, although its write kept failing after the query ended', async () => {
+  getOutboundDb().exec(
+    `CREATE TRIGGER epoch_write_fails BEFORE INSERT ON session_state WHEN NEW.key LIKE 'memory_context_epoch:%'
+     BEGIN SELECT RAISE(ABORT, 'disk I/O error'); END`,
+  );
+  const abort = new AbortController();
+  let parts: readonly CompactionContextPart[] = [];
+  let answered = 0;
+  const provider = Object.assign(new MockProvider(), {
+    registerCompactionContext: (given: readonly CompactionContextPart[]) => {
+      parts = given;
+    },
+    query: () => {
+      async function* events(): AsyncGenerator<ProviderEvent> {
+        yield { type: 'init', continuation: 'sess-1' };
+        if (answered === 0) for (const part of parts) part(10_000);
+        yield { type: 'result', text: '<internal>done</internal>' };
+        answered++;
+      }
+      return { push: () => {}, end: () => {}, abort: () => {}, events: events() };
+    },
+  });
+  const until = async (done: () => boolean) => {
+    const deadline = Date.now() + 8_000;
+    while (!done() && Date.now() < deadline) await Bun.sleep(10);
+    expect(done()).toBe(true);
+  };
+  insertMessage('m-compacted', 'chat', { sender: 'Operator', text: 'hi' });
+  const loop = runPollLoop({ provider, providerName: 'claude', cwd: '/tmp', signal: abort.signal, worktreeBaseline: null });
+  try {
+    await until(() => answered === 1);
+    insertMessage('m-after', 'chat', { sender: 'Operator', text: 'still there?' });
+    await until(() => answered === 2);
+    expect(getMemoryContextEpoch('claude')).toBe(0);
+    getOutboundDb().exec('DROP TRIGGER epoch_write_fails');
+    await until(() => getMemoryContextEpoch('claude') === 1);
+    await Bun.sleep(1_300);
+  } finally {
+    abort.abort();
+    await loop;
+  }
+  expect(getMemoryContextEpoch('claude')).toBe(1);
+}, 30_000);
+
+it('opens the first turn after a rotation with a reset notice and a recap, and the next turn with neither', async () => {
+  setContinuation('claude', 'continuation-that-must-rotate');
+  insertMessage('before-rotation', 'chat', { sender: 'Operator', text: 'Paint the shed green.' });
+  // The host marks a row completed in its own database; the recap reads that.
+  getInboundDb().prepare("UPDATE messages_in SET status = 'completed' WHERE id = 'before-rotation'").run();
+  insertMessage('first-after', 'chat', { sender: 'Operator', text: 'Which colour was it?' });
+
+  const prompts: string[] = [];
+  const provider = {
+    supportsNativeSlashCommands: true,
+    registerMemorySessionHook: () => {},
+    isSessionInvalid: () => false,
+    maybeRotateContinuation: () => 'transcript 13.0MB > 12MB cap',
+    query: ({ prompt }: { prompt: string }) => {
+      prompts.push(prompt);
+      async function* events(): AsyncGenerator<ProviderEvent> {
+        yield { type: 'init', continuation: 'fresh-after-rotation' };
+        yield { type: 'result', text: '<internal>done</internal>' };
+      }
+      return { push: () => {}, end: () => {}, abort: () => {}, events: events() };
+    },
+  };
+  const abort = new AbortController();
+  const loop = runPollLoop({
+    provider: provider as never,
+    providerName: 'claude',
+    cwd: '/tmp',
+    signal: abort.signal,
+    autosaveWorktrees: async () => ({ committed: [], failed: [], skipped: [] }),
+  });
+  const reached = async (count: number) => {
+    const deadline = Date.now() + 4_000;
+    while (prompts.length < count) {
+      if (Date.now() >= deadline) throw new Error(`timed out waiting for prompt ${count}`);
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    }
+  };
+  try {
+    await reached(1);
+    insertMessage('second-after', 'chat', { sender: 'Operator', text: 'Thanks.' });
+    await reached(2);
+  } finally {
+    abort.abort();
+    await loop;
+  }
+  expect(prompts[0]).toContain('your conversation memory was reset');
+  expect(prompts[0]).toMatch(/<session-recap reason="session-rotated">.*Paint the shed green\..*<\/session-recap>/s);
+  expect(prompts[0]).toContain('Which colour was it?');
+  expect(prompts[1]).toContain('Thanks.');
+  expect(prompts[1]).not.toMatch(/memory was reset|session-recap/);
+}, 10_000);
+
+it('hands the provider a record of what its sessions were told, kept in session state', async () => {
+  let store: ToldInstructionsStore | undefined;
+  const abort = new AbortController();
+  const provider = Object.assign(new MockProvider(), {
+    registerToldInstructions: (given: ToldInstructionsStore) => {
+      store = given;
+      abort.abort();
+    },
+  });
+  await runPollLoop({ provider, providerName: 'claude', cwd: '/tmp', signal: abort.signal, worktreeBaseline: null });
+
+  const told = { rules: 'digest-of-rules', runtime: 'digest-of-runtime' };
+  store!.set('session-1', told);
+  expect(toldInstructionsStore('claude').get('session-1')).toEqual(told);
+  expect(toldInstructionsStore('claude').get('session-2')).toBeUndefined();
+});
+
 describe('chat budget from task content', () => {
-  // The budget is a process-global in db/messages-out.ts and bun runs every
-  // test file in one process. Reset it here, not at the end of a test body: a
-  // failing expect above would otherwise leave it exhausted and silently drop
-  // every later kind:'chat' write in the whole run — which looks exactly like
-  // the unrelated "expected length 1, received 0" failures.
-  afterEach(() => {
+  it.each([
+    ['/clear', 'Operator', 'Session cleared.'],
+    ['/kill', 'Operator', 'Stopped by Operator.'],
+    ['/clear', 'system', 'Session cleared.'],
+  ])('answers %s from %s after a muted task in the room, in a new container', async (command, sender, answer) => {
+    const { isChatMuted } = require('./modules/mailbox/index.js');
+    getInboundDb().exec(
+      `CREATE TABLE IF NOT EXISTS session_routing (id INTEGER PRIMARY KEY, channel_type TEXT, platform_id TEXT, thread_id TEXT);
+       INSERT INTO session_routing VALUES (1, 'slack', 'slack:C0GARDEN', NULL)`,
+    );
+    const ackStatus = (id: string) =>
+      (getOutboundDb().prepare('SELECT status FROM processing_ack WHERE message_id = ?').get(id) as { status: string } | null)
+        ?.status;
+    const container = async (id: string) => {
+      const abort = new AbortController();
+      const provider = new MockProvider({}, () => '<internal>done</internal>');
+      const loop = runPollLoop({ provider, providerName: 'mock', cwd: '/tmp', signal: abort.signal, worktreeBaseline: null });
+      const deadline = Date.now() + 8_000;
+      while (ackStatus(id) !== 'completed' && Date.now() < deadline) await Bun.sleep(10);
+      abort.abort();
+      await loop;
+      expect(ackStatus(id)).toBe('completed');
+    };
+    insertMessage('muted-fire', 'task', { prompt: 'watch', muteChat: true });
+    await container('muted-fire');
+    expect(isChatMuted()).toBe(true);
+
+    insertMessage('command', 'chat', { sender, senderId: 'U0RAE', text: command });
+    await container('command');
+    const said = getUndeliveredMessages().filter((m) => m.kind === 'chat').map((m) => JSON.parse(m.content).text);
+    expect(said).toEqual([answer]);
+  }, 30_000);
+
+  it('keeps a mute for a continuation without a source when a task its script stopped comes between', async () => {
     const { setChatLimit } = require('./modules/mailbox/index.js');
-    setChatLimit(null);
+    const { writeMessageOut } = require('./db/messages-out.js');
+    setChatLimit(0);
+    queueWorkContinuation('finish the muted report');
+    insertMessage('gated-fire', 'task', { prompt: 'watch', script: `echo '{"wakeAgent": false}'` });
+
+    const abort = new AbortController();
+    const posts: number[] = [];
+    const provider = Object.assign(new MockProvider(), {
+      query: () => {
+        async function* events(): AsyncGenerator<ProviderEvent> {
+          yield { type: 'init', continuation: 'sess-1' };
+          posts.push(await writeMessageOut({ id: 'report', kind: 'chat', content: JSON.stringify({ text: 'report' }) }));
+          yield { type: 'result', text: '<internal>done</internal>' };
+          abort.abort();
+        }
+        return { push: () => {}, end: () => {}, abort: () => {}, events: events() };
+      },
+    });
+    const timeout = setTimeout(() => abort.abort(), 15_000);
+    allowSubprocess(['bash']);
+    try {
+      await runPollLoop({ provider, providerName: 'mock', cwd: '/tmp', signal: abort.signal, worktreeBaseline: null });
+    } finally {
+      clearTimeout(timeout);
+      resetHermeticityAllowances();
+    }
+    expect(getPendingMessages()).toEqual([]);
+    expect(posts).toEqual([-1]);
+  }, 30_000);
+
+  it("holds a mute and renews a limit on a wake in the task's own session", async () => {
+    const { isChatMuted, spendChatPost } = require('./modules/mailbox/index.js');
+    getInboundDb().exec(
+      `CREATE TABLE IF NOT EXISTS session_routing (id INTEGER PRIMARY KEY, channel_type TEXT, platform_id TEXT, thread_id TEXT);
+       INSERT INTO session_routing VALUES (1, 'agent', 'ag-1', 'system:tasks:watch-1')`,
+    );
+    const batch = (id: string) => getPendingMessages().filter((m) => m.id === id);
+
+    insertMessage('wake-1', 'chat', { sender: 'system', text: '[system] check the build' });
+
+    insertMessage('fire-1', 'task', { prompt: 'watch', muteChat: true });
+    applyChatBudget(batch('fire-1'));
+    applyChatBudget(batch('wake-1'));
+    expect(isChatMuted()).toBe(true);
+
+    insertMessage('fire-2', 'task', { prompt: 'digest', chatLimit: 1 });
+    applyChatBudget(batch('fire-2'));
+    expect(spendChatPost()).toBe(true);
+    applyChatBudget(batch('wake-1'));
+    expect([spendChatPost(), spendChatPost()]).toEqual([true, false]);
+  });
+
+  it('gives a post back when its row could not be written', async () => {
+    const { setChatLimit, spendChatPost } = require('./modules/mailbox/index.js');
+    const { writeMessageOut } = require('./db/messages-out.js');
+    const post = () => writeMessageOut({ id: 'same-id', kind: 'chat', content: JSON.stringify({ text: 'digest' }) });
+    setChatLimit(2);
+    await post();
+    const again = await post().then(
+      () => 'written',
+      () => 'failed',
+    );
+    expect(again).toBe('failed');
+    expect([spendChatPost(), spendChatPost()]).toEqual([true, false]);
+  });
+
+  it('refuses every post when the stored budget cannot be read', () => {
+    const { isChatMuted, setChatLimit, spendChatPost } = require('./modules/mailbox/index.js');
+    setChatLimit(3);
+    getOutboundDb().prepare("UPDATE session_state SET value = 'three' WHERE key = 'chat_budget'").run();
+    expect(isChatMuted()).toBe(true);
+    expect(spendChatPost()).toBe(false);
   });
 
   it('muteChat zeroes the budget; chatLimit sets it; absent leaves unlimited', () => {
@@ -1470,6 +1693,21 @@ describe('model-scoped quota: the pin is spent, not the provider', () => {
     expect(posted[0]).toContain('re-pin with `-m claude-fable-5-1[1m]`');
   });
 
+  it('takes no post from a limited task, and says nothing in a muted one', async () => {
+    const { setChatLimit, spendChatPost } = require('./modules/mailbox/index.js');
+    insertMessage('m1', 'chat', { sender: 'Operator', text: 'hi' });
+    const routing = extractRouting(getPendingMessages());
+    setChatLimit(1);
+    await noteModelQuotaFallback('claude-fable-5-1[1m]', false, new Error('Rate limit'), routing);
+    expect(spendChatPost()).toBe(true);
+    await noteModelQuotaFallback('claude-opus-5-5[1m]', false, new Error('Rate limit'), routing);
+    expect(onlyChatText()).toHaveLength(2);
+
+    setChatLimit(0);
+    await noteModelQuotaFallback('claude-sonnet-5-5[1m]', false, new Error('Rate limit'), routing);
+    expect(onlyChatText()).toHaveLength(2);
+  });
+
   it('does not tell the user to re-pin a one-off -m they never stored', async () => {
     insertMessage('m1', 'chat', { sender: 'Operator', text: 'hi' });
     const routing = extractRouting(getPendingMessages());
@@ -1511,6 +1749,33 @@ describe('model-scoped quota: the pin is spent, not the provider', () => {
 
     expect(onlyChatText()[0]).not.toContain('window resets');
   });
+});
+
+it('tells the person once when a safety refusal moves the thread to another model', async () => {
+  insertMessage('m1', 'chat', { sender: 'Operator', text: 'hi' });
+  const routing = extractRouting(getPendingMessages());
+  const move: ProviderEvent = { type: 'model_fallback', from: 'claude-opus-5-6', to: 'claude-opus-4-8' };
+  await handleEvent(move, routing);
+  await handleEvent(move, routing);
+
+  const chat = getUndeliveredMessages().filter((m) => m.kind === 'chat');
+  expect(chat.map((m) => (JSON.parse(m.content) as { text: string }).text)).toEqual([
+    '⚙️ A safety filter stopped claude-opus-5-6 on this request, so this thread is using claude-opus-4-8 for now.',
+  ]);
+});
+
+it('still asks for the reply a person is owed after the notice of a safety model switch', async () => {
+  insertMessage('m-owed', 'chat', { sender: 'Operator', text: 'hi' });
+  const routing = extractRouting(getPendingMessages());
+  const pushes: string[] = [];
+  async function* events(): AsyncGenerator<ProviderEvent> {
+    yield { type: 'init', continuation: 'sess-1' };
+    yield { type: 'model_fallback', from: 'claude-opus-5-6', to: 'claude-opus-4-8' };
+    yield { type: 'result', text: null };
+  }
+  const query = { push: (m: string) => void pushes.push(m), end: () => {}, abort: () => {}, events: events() };
+  await processQuery(query, routing, ['m-owed'], 'claude', undefined, 'prompt', undefined, {});
+  expect(pushes).toEqual([expect.stringContaining('ended without delivering anything')]);
 });
 
 describe('accumulate gate (trigger column)', () => {
@@ -1764,19 +2029,15 @@ describe('accumulate gate (trigger column)', () => {
     expect(ids).toEqual(['Y']);
   });
 
-  it('getPendingMessages: status-only output does not hide a pending turn after restart', () => {
-    // A restart between progress delivery and the final answer leaves status
-    // rows in messages_out but the inbound trigger still pending. Those status
-    // rows are not a response; the replacement container must retry X with its
-    // paired recall context instead of polling "0 pending" forever.
+  it.each(['status', 'work_log', 'task_list'])('getPendingMessages: a %s row does not hide a pending turn after restart', (kind) => {
     insertMessage('X', 'chat-sdk', { sender: 'A', text: 'hey @bot' }, { trigger: 1 });
     insertMessage('recall-X', 'system', { subtype: 'recall_context', text: 'facts' }, { trigger: 0 });
     getOutboundDb()
       .prepare(
         `INSERT INTO messages_out (id, kind, timestamp, in_reply_to, content)
-         VALUES ('status-1', 'status', datetime('now'), 'X', '{"text":"thinking"}')`,
+         VALUES ('note-1', ?, datetime('now'), 'X', '{"text":"thinking"}')`,
       )
-      .run();
+      .run(kind);
     const ids = getPendingMessages()
       .map((m) => m.id)
       .sort();
@@ -1800,7 +2061,7 @@ describe('accumulate gate (trigger column)', () => {
     expect(ids).toEqual(['t-next']);
   });
 
-  it('getPendingMessages: task row IS filtered when the reply came after it was due (crash-dup protection)', () => {
+  it.each(['chat', 'task_log', 'system'])('getPendingMessages: task row IS filtered when a %s reply came after it was due (crash-dup protection)', (kind) => {
     // The original guard's purpose: container died between writing the
     // reply and markCompleted. Reply timestamp >= process_after means the
     // row genuinely ran — don't re-process it.
@@ -1809,10 +2070,23 @@ describe('accumulate gate (trigger column)', () => {
     getOutboundDb()
       .prepare(
         `INSERT INTO messages_out (id, kind, timestamp, in_reply_to, content)
-         VALUES ('real-reply', 'chat', datetime('now', '-1 hour'), 't-ran', '{"text":"briefing output"}')`,
+         VALUES ('real-reply', ?, datetime('now', '-1 hour'), 't-ran', '{"text":"briefing output"}')`,
       )
-      .run();
+      .run(kind);
     expect(getPendingMessages().map((m) => m.id)).toEqual([]);
+  });
+
+  it.each([
+    ['2026-01-05T12:00:00.400Z', []],
+    ['2026-01-05T11:59:59.900Z', ['t-due']],
+  ])('getPendingMessages: for a row due at 12:00:00.900, a reply at %s leaves %j to run', (repliedAt, pending) => {
+    insertMessage('t-due', 'task', { prompt: 'daily briefing' }, { processAfter: '2026-01-05T12:00:00.900Z' });
+    getOutboundDb()
+      .prepare(
+        `INSERT INTO messages_out (id, kind, timestamp, in_reply_to, content) VALUES ('reply', 'chat', ?, 't-due', '{}')`,
+      )
+      .run(repliedAt);
+    expect(getPendingMessages().map((m) => m.id)).toEqual(pending);
   });
 
   it('getPendingMessages: due-aware guard handles SQLite-format process_after (retryWithBackoff shape)', () => {
@@ -3027,26 +3301,49 @@ describe('processQuery done-flag invariant (codex F4 regression guard)', () => {
   });
 });
 
-describe('isAupRefusal', () => {
-  it('test_isAupRefusal_matches_canonical_anthropic_envelope', () => {
-    const refusal =
-      'API Error: Claude Code is unable to respond to this request, which appears to violate our Usage Policy ' +
-      '(https://www.anthropic.com/legal/aup). Try rephrasing the request or attempting a different approach. ' +
-      'If you are seeing this refusal repeatedly, try running /model claude-sonnet-4-20250514 to switch models.';
-    expect(isAupRefusal(refusal)).toBe(true);
+describe('a turn the model refused on safety grounds', () => {
+  const REFUSAL = "API Error: Opus 5.6's safeguards flagged this message.";
+  const spawnFailures = () =>
+    getUndeliveredMessages()
+      .filter((m) => m.kind === 'system')
+      .map((m) => JSON.parse(m.content) as { action: string; task_id?: string; fail_reason?: string })
+      .filter((m) => m.action === 'spawn_failed');
+
+  beforeEach(() => {
+    getInboundDb().exec(
+      `CREATE TABLE IF NOT EXISTS session_routing
+         (id INTEGER PRIMARY KEY, channel_type TEXT, platform_id TEXT, thread_id TEXT, spawn_task_id TEXT, session_id TEXT);
+       INSERT INTO session_routing (id, spawn_task_id) VALUES (1, 'spawn-refused')`,
+    );
   });
 
-  it('test_isAupRefusal_does_not_match_legitimate_prose_about_policy', () => {
-    // Discussion of the policy URL alone shouldn't trip the detector — both
-    // anchors are required.
-    expect(isAupRefusal('See https://www.anthropic.com/legal/aup for details on the usage policy.')).toBe(false);
-    expect(isAupRefusal('Claude Code is unable to respond when offline.')).toBe(false);
+  it('tells the parent of a spawned child at once and shows the person the refusal', async () => {
+    const { query, pushes } = makeResultQuery({ type: 'result', text: REFUSAL, isError: true, refused: true });
+    await processQuery(query, ERR_ROUTING, ['m1'], 'claude', undefined, 'prompt', undefined, {});
+
+    expect(spawnFailures()).toMatchObject([{ task_id: 'spawn-refused', fail_reason: 'aup_refusal' }]);
+    const chat = getUndeliveredMessages().filter((m) => m.kind === 'chat');
+    expect(chat.map((m) => (JSON.parse(m.content) as { text: string }).text)).toEqual([expect.stringContaining(REFUSAL)]);
+    expect(pushes).toEqual([]);
   });
 
-  it('test_isAupRefusal_returns_false_for_empty_and_short_text', () => {
-    expect(isAupRefusal('')).toBe(false);
-    expect(isAupRefusal('Done.')).toBe(false);
-    expect(isAupRefusal('API Error: rate limit exceeded.')).toBe(false);
+  it('tells the parent when the refusal came with no text', async () => {
+    const { query } = makeResultQuery({ type: 'result', text: null, isError: true, refused: true });
+    await processQuery(query, ERR_ROUTING, ['m1'], 'claude', undefined, 'prompt', undefined, {});
+    expect(spawnFailures()).toMatchObject([{ task_id: 'spawn-refused', fail_reason: 'aup_refusal' }]);
+  });
+
+  it('asks a refused scheduled run for nothing more', async () => {
+    const text = `<message to="nowhere">half an update</message>\n${REFUSAL}`;
+    const { query, pushes } = makeResultQuery({ type: 'result', text, isError: true, refused: true });
+    await processQuery(query, { ...ERR_ROUTING, taskRun: true }, ['m1'], 'claude', undefined, 'prompt', undefined, {});
+    expect(pushes).toEqual([]);
+  });
+
+  it('leaves the parent alone when an ordinary answer quotes a refusal', async () => {
+    const { query } = makeResultQuery({ type: 'result', text: `<internal>The log says "${REFUSAL}"</internal>` });
+    await processQuery(query, ERR_ROUTING, ['m1'], 'claude', undefined, 'prompt', undefined, {});
+    expect(spawnFailures()).toEqual([]);
   });
 });
 
@@ -4541,10 +4838,13 @@ describe('durable continuation wiring', () => {
   it('pushes a queued continuation only after a delivered final result', async () => {
     const queued = queueWorkContinuation('write the dbt tests');
     expect(queued.accepted).toBe(true);
+    const { setChatLimit, spendChatPost } = require('./modules/mailbox/index.js');
+    setChatLimit(1);
     const { query, pushes } = makeResultQuery({ type: 'result', text: '<message to="chan-1">On it.</message>' });
 
     await processQuery(query, ERR_ROUTING, ['m1'], 'claude', undefined, 'prompt', undefined, {}, 'runner-a');
 
+    expect([spendChatPost(), spendChatPost()]).toEqual([true, false]); // the continuation is a turn of its own
     expect(pushes).toHaveLength(1);
     expect(pushes[0]).toContain('write the dbt tests');
     expect(pushes[0]).toContain('Continue with it NOW');
@@ -5021,14 +5321,19 @@ describe('terminal task outcomes reach the run-outcome ledger', () => {
   it('admits a later occurrence into the RUNNING stream and gives it its own turn', async () => {
     // Pending before the query opens, but NOT in the initial batch — so the
     // only way it can be seen is the in-stream follow-up poll.
-    insertMessage('occ-2', 'task', { continuous: true, prompt: 'second fire of the same series' });
+    insertMessage('occ-2', 'task', { continuous: true, prompt: 'second fire of the same series', chatLimit: 1 });
+    const { chatBudgetExhausted, setChatLimit, spendChatPost } = require('./modules/mailbox/index.js');
+    setChatLimit(1);
 
     async function* events(): AsyncGenerator<ProviderEvent> {
       yield { type: 'init', continuation: 'c1' };
+      spendChatPost();
+      expect(chatBudgetExhausted()).toBe(true);
       yield { type: 'result', text: 'first fire failed', isError: true };
       // Outlast ACTIVE_POLL_INTERVAL_MS (500ms) so the follow-up poll runs and
       // admits occ-2 into this same stream.
       await Bun.sleep(1600);
+      expect(chatBudgetExhausted()).toBe(false);
       yield { type: 'result', text: 'second fire failed', isError: true };
     }
     const pushed: string[] = [];
@@ -5056,6 +5361,30 @@ describe('terminal task outcomes reach the run-outcome ledger', () => {
     expect(result.taskTurns!.map((t) => t.key)).toEqual(['occ-1', 'occ-2']);
     expect(result.taskTurns![0]!.outcome?.text).toBe('first fire failed');
     expect(result.taskTurns![1]!.outcome?.text).toBe('second fire failed');
+  }, 15_000);
+
+  it('adds the posts of an occurrence that joins a turn still under way', async () => {
+    insertMessage('occ-2', 'task', { continuous: true, prompt: 'second fire of the same series', chatLimit: 1 });
+    const { setChatLimit, spendChatPost } = require('./modules/mailbox/index.js');
+    setChatLimit(1);
+    let spent: boolean[] = [];
+    let joined = (): void => {};
+    const pushed = new Promise<void>((resolve) => (joined = resolve));
+    async function* events(): AsyncGenerator<ProviderEvent> {
+      yield { type: 'init', continuation: 'c1' };
+      await pushed;
+      spent = [spendChatPost(), spendChatPost(), spendChatPost()];
+      yield { type: 'result', text: 'both fires done' };
+    }
+    const query: AgentQuery = {
+      push: () => joined(),
+      end: () => {},
+      abort: () => {},
+      applySettings: async () => {},
+      events: events(),
+    };
+    await processQuery(query, TASK_ROUTING, ['occ-1'], 'claude', undefined, 'p', undefined, { ultracode: false });
+    expect(spent).toEqual([true, true, false]);
   }, 15_000);
 
   // The default (fresh) twin of the case above: the later occurrence must not
@@ -5599,6 +5928,7 @@ describe('terminal task outcomes reach the run-outcome ledger', () => {
         flagAck: '⚙️ effort → high',
       });
       await Bun.sleep(1600);
+      yield { type: 'result', text: 'done', isError: true };
     }
     const query: AgentQuery = {
       push: (text: string) => {
@@ -7035,6 +7365,43 @@ describe('a follow-up pushed mid-turn is acked only once consumed', () => {
     await runPushed('m-poison', dies, { insert: false });
     expect(ackStatus('m-poison')).toBe('completed');
   }, 60_000);
+
+  describe('counts a hand-back only when the provider did not fail', () => {
+    const PENDING = undefined;
+    const answered = (text: string, isError = false): ProviderEvent => ({
+      type: 'result',
+      text: `<internal>${text}</internal>`,
+      isError,
+      answeredPrompts: ['p-initial'],
+    });
+    const limit = (retryable: boolean): ProviderEvent => ({ type: 'error', message: 'account limit reached', retryable });
+    const STREAMS: Record<string, ProviderEvent[]> = {
+      clean: [answered('t1')],
+      refused: [answered('t1'), limit(false)],
+      overloaded: [answered('t1'), limit(true)],
+      errorResult: [answered('account limit reached', true)],
+      recovered: [limit(true), answered('t1')],
+    };
+
+    it.each([
+      [['refused', 'refused', 'refused'], [PENDING, PENDING, PENDING]],
+      [['overloaded', 'overloaded', 'overloaded'], [PENDING, PENDING, PENDING]],
+      [['errorResult', 'errorResult', 'errorResult'], [PENDING, PENDING, PENDING]],
+      [['refused', 'clean', 'clean'], [PENDING, PENDING, 'completed']],
+      [['clean', 'refused', 'clean'], [PENDING, PENDING, 'completed']],
+      [['recovered', 'recovered'], [PENDING, 'completed']],
+    ])('%j', async (streams, expected) => {
+      const seen: Array<string | undefined> = [];
+      for (const [i, name] of streams.entries()) {
+        await runPushed('m-handed-back', async function* () { yield* STREAMS[name]; }, { insert: i === 0 }).catch(() => {});
+        seen.push(ackStatus('m-handed-back'));
+        // Nothing would push a completed message again, and the next query would wait for it.
+        if (seen.at(-1) === 'completed') break;
+      }
+      expect(seen).toEqual(expected);
+      if (expected.at(-1) === PENDING) expect(inboundStatus('m-handed-back')).toBe('pending');
+    }, 60_000);
+  });
 
   // #1014 review P1: the host forgives a held claim during a long think only
   // while THIS query has produced an event. The runner publishes that as

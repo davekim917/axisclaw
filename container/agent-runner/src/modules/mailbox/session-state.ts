@@ -12,6 +12,7 @@ import { getOutboundDb } from '../../mailbox/sqlite/connection.js';
 import { sqliteDeleteState, sqliteGetState, sqliteSetState } from '../../mailbox/sqlite/operations.js';
 import { isAdmissibleOutcomeRequestSource } from '../../outcome-reporting-schema.js';
 import type { CodexSpeedTier } from '../../providers/types.js';
+import type { ToldInstructions, ToldInstructionsStore } from '../../runtime-context.js';
 
 const STICKY_MODEL_KEY = 'sticky_model';
 const STICKY_EFFORT_KEY = 'sticky_effort';
@@ -54,6 +55,26 @@ export function getCredentialRefusals(providerName: string): Record<string, stri
 export function setCredentialRefusals(providerName: string, refusals: Record<string, string>): void {
   if (Object.keys(refusals).length === 0) deleteValue(credentialSlotKey(providerName));
   else setValue(credentialSlotKey(providerName), JSON.stringify(refusals));
+}
+
+function toldInstructionsKey(providerName: string): string {
+  return `told_instructions:${providerName.toLowerCase()}`;
+}
+
+/** Outlives the container, and holds the latest session only: one it has no record of is told again. */
+export function toldInstructionsStore(providerName: string): ToldInstructionsStore {
+  const key = toldInstructionsKey(providerName);
+  return {
+    get(session) {
+      const { session: recorded, ...told } = JSON.parse(getValue(key) ?? '{}') as Partial<ToldInstructions> & {
+        session?: string;
+      };
+      return recorded === session ? (told as ToldInstructions) : undefined;
+    },
+    set(session, told) {
+      setValue(key, JSON.stringify({ session, ...told }));
+    },
+  };
 }
 
 function getValue(key: string): string | undefined {
@@ -362,6 +383,67 @@ export function cancelWorkContinuation(): boolean {
   deleteValue(LEGACY_PENDING_NEXT_KEY);
   return existed;
 }
+
+const CHAT_BUDGET_KEY = 'chat_budget';
+
+/**
+ * How many more posts the running task may make this turn, stored as "left/limit". The poll loop sets it and the MCP
+ * server spends it from a process of its own. No row is no limit; a row that cannot be read allows nothing.
+ */
+function chatBudget(): { left: number; limit: number } | null {
+  const raw = getValue(CHAT_BUDGET_KEY);
+  if (raw === undefined) return null;
+  const [, left, limit] = /^(\d+)\/(\d+)$/.exec(raw) ?? [];
+  return { left: Number(left ?? 0), limit: Number(limit ?? 0) };
+}
+
+/** Null lifts the limit, 0 mutes, N allows N new posts. */
+export function setChatLimit(limit: number | null): void {
+  if (limit !== null) setValue(CHAT_BUDGET_KEY, `${Math.floor(limit)}/${Math.floor(limit)}`);
+  else if (getValue(CHAT_BUDGET_KEY) !== undefined) deleteValue(CHAT_BUDGET_KEY);
+}
+
+/** For a run that joins a turn under way: its posts come on top of what that turn has left. */
+export function addChatLimit(limit: number | null): void {
+  if (!limit) return setChatLimit(limit);
+  getOutboundDb()
+    .transaction(() => {
+      const left = chatBudget()?.left ?? 0;
+      setValue(CHAT_BUDGET_KEY, `${left + Math.floor(limit)}/${Math.floor(limit)}`);
+    })
+    .immediate();
+}
+
+export function renewChatBudget(): void {
+  const budget = chatBudget();
+  if (budget) setChatLimit(budget.limit);
+}
+
+export function isChatMuted(): boolean {
+  return chatBudget()?.limit === 0;
+}
+
+export function chatBudgetExhausted(): boolean {
+  return chatBudget()?.left === 0;
+}
+
+function moveChatBudget(by: 1 | -1): boolean {
+  if (!chatBudget()) return true;
+  return getOutboundDb()
+    .transaction(() => {
+      const budget = chatBudget();
+      if (!budget) return true;
+      const left = budget.left + by;
+      if (left < 0) return false;
+      setValue(CHAT_BUDGET_KEY, `${left}/${budget.limit}`);
+      return true;
+    })
+    .immediate();
+}
+
+export const spendChatPost = (): boolean => moveChatBudget(-1);
+
+export const refundChatPost = (): boolean => moveChatBudget(1);
 
 const INFRA_WARNING_KEY = 'last_infra_warning';
 

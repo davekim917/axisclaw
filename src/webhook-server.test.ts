@@ -90,6 +90,26 @@ describe('webhook-server', () => {
     delete process.env.WEBHOOK_PORT;
   });
 
+  it('keeps an idle connection longer than the 90 s the tunnel may reuse it', async () => {
+    const port = await getFreePort();
+    process.env.WEBHOOK_PORT = String(port);
+    const { ensureServerStarted, stopWebhookServer } = await import('./webhook-server.js');
+    ensureServerStarted();
+
+    const keepAlive = await new Promise<string>((resolve, reject) => {
+      http
+        .get({ hostname: '127.0.0.1', port, path: '/' }, (res) => {
+          res.resume();
+          res.on('end', () => resolve(String(res.headers['keep-alive'])));
+        })
+        .on('error', reject);
+    });
+    expect(Number(/timeout=(\d+)/.exec(keepAlive)?.[1])).toBeGreaterThan(90);
+
+    await stopWebhookServer();
+    delete process.env.WEBHOOK_PORT;
+  });
+
   it('test_webhook_route_still_works', async () => {
     const port = await getFreePort();
     process.env.WEBHOOK_PORT = String(port);

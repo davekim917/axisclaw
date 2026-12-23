@@ -341,11 +341,9 @@ async function createTask(args: Record<string, unknown>, ctx: CallerContext) {
               ...(args.thread_anchor !== undefined && !bool(args.thread_anchor) ? { threadAnchor: false } : {}),
               originSessionId,
               ...(flagIntent && (flagIntent.turnModel || flagIntent.turnEffort) ? { flagIntent } : {}),
-              // Enforced by the agent-runner: chat-kind outbound writes are dropped.
               ...(bool(args.mute_chat) ? { muteChat: true } : {}),
               ...(bool(args.quiet_status) ? { quietStatus: true } : {}),
               ...(bool(args.continuous) ? { continuous: true } : {}),
-              // Per-turn chat send budget.
               ...(chatLimitArg(args) !== undefined ? { chatLimit: chatLimitArg(args) } : {}),
             }),
           });
@@ -1625,13 +1623,13 @@ registerResource({
           name: 'mute_chat',
           type: 'boolean',
           description:
-            'Physically disable chat sends from this task — the agent-runner drops them at the write layer. For tasks whose contract is file/board output only (e.g. a watcher).',
+            'Refuse every message, file and card this task tries to post to a channel; the tool tells the agent nothing was sent. For tasks whose contract is file/board output only (e.g. a watcher). Still allowed: messages to another agent, request_choice, escalate_to_owner, and posts a script makes with enqueue-send.',
         },
         {
           name: 'chat_limit',
           type: 'string',
           description:
-            'Max chat sends per turn, enforced by the agent-runner at the write layer (e.g. 1 for a digest task — extra work-log messages are dropped). Omit for unlimited.',
+            'Max new channel posts per turn, counting messages, files and cards together (e.g. 1 for a digest task). Further ones are refused and the tool says so; edits and reactions do not count, nor does what --mute-chat still allows. A run that goes on after `wait` starts a new turn with a fresh count. Omit for unlimited.',
         },
         {
           name: 'quiet_status',
@@ -1735,7 +1733,7 @@ registerResource({
         {
           name: 'chat_limit',
           type: 'string',
-          description: 'Max chat sends per turn (agent-runner enforced). 0 = mute.',
+          description: 'Max new channel posts per turn, as in `tasks create`. 0 = mute.',
         },
         {
           name: 'quiet_status',

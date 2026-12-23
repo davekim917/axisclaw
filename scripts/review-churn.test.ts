@@ -16,7 +16,7 @@ import { describe, expect, it } from 'vitest';
 
 import { allowSubprocess, enforceHermeticity } from '../src/test-hermeticity.js';
 
-allowSubprocess(['node', 'bun', 'git']);
+allowSubprocess(['node', 'bun', 'git', 'bash']);
 enforceHermeticity();
 
 const SCRIPT = path.resolve('.claude/skills/pr-review-loop/scripts/review-churn.mjs');
@@ -143,6 +143,31 @@ const AFTER = '2026-09-02T00:00:00Z'; // later than every finding in toctou-clas
 const BEFORE = '2026-08-30T00:00:00Z'; // earlier than every finding in toctou-class
 
 describe('review-churn classifier', () => {
+  it.each(['node', 'bun'])('gives a slow reader the whole decision, however long it is, under %s', (name) => {
+    const payload = fixture('toctou-class');
+    payload.findings = Array.from({ length: 40 }, (_, i) =>
+      (payload.findings as { commentId: string }[]).map((f) => ({ ...f, commentId: `${f.commentId}-${i}` })),
+    ).flat();
+    const runtime = name === 'bun' ? bunBinary() : name;
+    // A shell pipe, as codex-review.sh reads it: the pipe spawnSync makes holds more and hides the cut.
+    const through = (reader: string) =>
+      spawnSync(
+        'bash',
+        ['-c', `"$0" "$1" gate --json 2>/dev/null | ${reader}; exit "\${PIPESTATUS[0]}"`, runtime, SCRIPT],
+        {
+          input: JSON.stringify(payload),
+          encoding: 'utf8',
+          env: { ...process.env, REVIEW_LOOP_ALLOW_SITE_PATCH: '' },
+          maxBuffer: 16 * 1024 * 1024,
+        },
+      );
+    const read = through('(sleep 0.5; cat)');
+    expect(read.stdout.length).toBeGreaterThan(65_536);
+    expect((JSON.parse(read.stdout) as Decision).status).toBe('refuse');
+    expect(read.status).toBe(3);
+    expect(through('true').status, 'a reader that left early').toBe(3);
+  });
+
   it('collapses one invariant reported at four call sites into one class', () => {
     const report = classify(fixture('toctou-class'));
 

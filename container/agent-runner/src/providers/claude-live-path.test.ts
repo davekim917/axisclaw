@@ -4,20 +4,28 @@
  * mocked, so a bump of either package that changes what reaches the API, or how a streamed reply becomes a turn,
  * fails here.
  */
-import { afterAll, afterEach, beforeAll, describe, expect, it } from 'bun:test';
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from 'bun:test';
 import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 
+import { getUndeliveredMessages } from '../db/messages-out.js';
+import { getInboundDb } from '../mailbox/sqlite/connection.js';
+import { getAgentMailbox } from '../mailbox/index.js';
 import { MEMORY_SESSION_HOOK } from '../memory/session-hook.js';
 import { closeSessionDb, initTestSessionDb } from '../modules/mailbox/testing.js';
+import { compactionRestore } from '../compaction-context.js';
+import { runPollLoop } from '../poll-loop.js';
 import { allowNetwork, allowSubprocess, allowWritesTo } from '../test-hermeticity.js';
 import { ClaudeProvider, IMAGE_CLAUDE_CODE_EXECUTABLE, _setClaudeCodeExecutableForTesting } from './claude.js';
 import { messagesSideReply, messagesStreamBody, type StubReply } from './messages-api-stub.js';
 import { claudeCyclePlan } from '../cli/claude-cycle.js';
-import { getCredentialRefusals } from '../modules/mailbox/session-state.js';
-import type { ProviderEvent } from './types.js';
+import { requestClaudeReview } from '../cli/claude-review.js';
+import { startClaudeReviewService } from '../cli/claude-review-service.js';
+import { getCredentialRefusals, getMemoryContextEpoch, toldInstructionsStore } from '../modules/mailbox/session-state.js';
+import type { ToldInstructions, ToldInstructionsStore } from '../runtime-context.js';
+import type { CompactionContextPart, ProviderEvent } from './types.js';
 import { DEFAULT_OPUS_MODEL, DEFAULT_SONNET_MODEL } from '../../../../src/flag-parser.ts';
 
 const SDK = '@anthropic-ai/claude-agent-sdk';
@@ -46,9 +54,48 @@ type MessagesRequest = {
 /** The streamed main-loop requests, in order; side requests (titles, classifiers) are answered but not recorded. */
 const turns: MessagesRequest[] = [];
 const REVOKED_TOKEN = 'revoked-live-path-token';
-let script: StubReply[] = [];
+const LIMITED_TOKEN = 'limited-live-path-token';
+interface Refusal {
+  status: number;
+  message: string;
+  headers?: Record<string, string>;
+}
+let script: Array<StubReply | Refusal> = [];
+let limitHit: string | undefined;
+/** The credential of each request, repeats left out. */
+let askedAs: string[] = [];
+
+const atLimit = (limit: string): Refusal => ({
+  status: 429,
+  message: "This request would exceed your account's rate limit.",
+  headers: {
+    'anthropic-ratelimit-unified-status': 'rejected',
+    'anthropic-ratelimit-unified-representative-claim': limit,
+    'anthropic-ratelimit-unified-reset': String(Math.floor(Date.now() / 1000) + 3600),
+  },
+});
+
+function refusal({ status, message, headers }: Refusal): Response {
+  const type = status === 429 ? 'rate_limit_error' : 'invalid_request_error';
+  return Response.json({ type: 'error', error: { type, message } }, { status, headers });
+}
+
+/** The CLI build the SDK bundles; the image runs its own install of the same release. */
+function bundledClaude(): string {
+  return path.join(
+    path.dirname(require.resolve(`@anthropic-ai/claude-agent-sdk-${process.platform}-${process.arch}/package.json`)),
+    'claude',
+  );
+}
+/** Refuses every request whose last prompt holds this text: the CLI sends a refused one again before it gives up. */
+let refusedPrompt: string | undefined;
+let onNextTurn: (() => void) | undefined;
 /** Answer a request that sends thinking back as the API does when the block's prefix changed. */
 let rejectThinking = false;
+/** Answer every main-loop request as an API at capacity does. */
+let overloaded = false;
+/** Models whose requests the safety classifier refuses. */
+let refusing: string[] = [];
 let server: ReturnType<typeof Bun.serve>;
 let home = '';
 
@@ -72,6 +119,9 @@ beforeAll(() => {
           { status: 401 },
         );
       }
+      const credential = req.headers.get('authorization')?.replace('Bearer ', '') ?? 'none';
+      if (askedAs.at(-1) !== credential) askedAs.push(credential);
+      if (limitHit && credential === LIMITED_TOKEN) return refusal(atLimit(limitHit));
       const body = (await req.json()) as MessagesRequest;
       const model = body.model ?? 'unknown';
       if (!body.stream) {
@@ -91,7 +141,21 @@ beforeAll(() => {
           { status: 400 },
         );
       }
-      const reply = script.shift() ?? { text: 'unscripted' };
+      if (overloaded) {
+        return Response.json(
+          { type: 'error', error: { type: 'overloaded_error', message: 'Overloaded' }, request_id: 'req_live_path' },
+          { status: 529 },
+        );
+      }
+      if (refusing.includes(model)) {
+        const reply = messagesStreamBody(model, { refusal: 'cyber' });
+        return new Response(reply, { headers: { 'content-type': 'text/event-stream' } });
+      }
+      onNextTurn?.();
+      onNextTurn = undefined;
+      const refused = refusedPrompt !== undefined && JSON.stringify(body.messages?.at(-1)).includes(refusedPrompt);
+      const reply = refused ? { status: 400, message: 'Refused.' } : (script.shift() ?? { text: 'unscripted' });
+      if ('status' in reply) return refusal(reply);
       return new Response(messagesStreamBody(model, reply), { headers: { 'content-type': 'text/event-stream' } });
     },
   });
@@ -107,7 +171,12 @@ afterAll(() => {
 afterEach(() => {
   turns.length = 0;
   script = [];
+  refusedPrompt = undefined;
+  limitHit = undefined;
+  askedAs = [];
   rejectThinking = false;
+  overloaded = false;
+  refusing = [];
   if (home) fs.rmSync(home, { recursive: true, force: true });
   home = '';
 });
@@ -156,16 +225,52 @@ function systemText(req: MessagesRequest): string {
   return typeof req.system === 'string' ? req.system : (req.system ?? []).map((b) => b.text).join('\n');
 }
 
+/** Sends each prompt from a new provider, as a respawned container would, resuming the session the first one started. */
+function resumingSession(
+  told: ToldInstructionsStore = new Map<string, ToldInstructions>(),
+  auth: Record<string, string> = { ANTHROPIC_API_KEY: 'sk-ant-live-path-fake' },
+) {
+  let session: string | undefined;
+  return async (
+    prompt: string,
+    model: string,
+    instructions: string,
+    { liveEffort, pushed, results = 1 }: { liveEffort?: string; pushed?: string; results?: number } = {},
+  ) => {
+    const provider = liveProvider(auth);
+    provider.registerToldInstructions(told);
+    const q = provider.query({
+      prompt,
+      model,
+      cwd: path.join(home, 'work'),
+      continuation: session,
+      systemContext: { instructions },
+    });
+    if (pushed) onNextTurn = () => q.push(pushed);
+    try {
+      for await (const event of q.events) {
+        if (event.type === 'init') session ??= event.continuation;
+        // The poll loop leaves the query here too.
+        if (event.type === 'error' && !event.retryable) throw new Error(event.message);
+        if (event.type !== 'result' || --results > 0) continue;
+        if (liveEffort) await q.applySettings!({ effort: liveEffort });
+        return event;
+      }
+      throw new Error('the query ended without a result');
+    } finally {
+      q.end();
+      q.abort();
+    }
+  };
+}
+
 describe.skipIf(sdkMocked)('provider-claude live path', () => {
   it('runs the Claude Code release the image pins', () => {
     // The image runs its own install of that pin (/pnpm/claude); this test can only run the SDK's bundled build.
     const pin = /^ARG CLAUDE_CODE_VERSION=(\S+)$/m.exec(
       fs.readFileSync(path.join(import.meta.dir, '../../../Dockerfile'), 'utf8'),
     )?.[1];
-    const platformPackage = require.resolve(
-      `@anthropic-ai/claude-agent-sdk-${process.platform}-${process.arch}/package.json`,
-    );
-    const version = Bun.spawnSync([path.join(path.dirname(platformPackage), 'claude'), '--version']);
+    const version = Bun.spawnSync([bundledClaude(), '--version']);
     expect(pin).toBeDefined();
     expect(version.stdout.toString().trim().split(' ')[0]).toBe(pin!);
   });
@@ -251,26 +356,8 @@ describe.skipIf(sdkMocked)('provider-claude live path', () => {
   ])(
     'resumes a session started on %s on %s, and recovers when the API refuses its thinking',
     async (from, to) => {
-      const sessions: string[] = [];
-      async function resumable(prompt: string, model: string) {
-        const q = liveProvider({ ANTHROPIC_API_KEY: 'sk-ant-live-path-fake' }).query({
-          prompt,
-          model,
-          cwd: path.join(home, 'work'),
-          continuation: sessions[0],
-          systemContext: { instructions: 'RESUME-INSTRUCTIONS-MARKER' },
-        });
-        try {
-          for await (const event of q.events) {
-            if (event.type === 'init') sessions.push(event.continuation);
-            if (event.type === 'result') return event;
-          }
-          throw new Error('the query ended without a result');
-        } finally {
-          q.end();
-          q.abort();
-        }
-      }
+      const send = resumingSession();
+      const resumable = (prompt: string, model: string) => send(prompt, model, 'RESUME-INSTRUCTIONS-MARKER');
       script = [
         { text: 'OLD-MODEL-REPLY', thinking: 'old thought' },
         { text: 'NEW-MODEL-REPLY', thinking: 'new thought' },
@@ -297,6 +384,144 @@ describe.skipIf(sdkMocked)('provider-claude live path', () => {
     90_000,
   );
 
+  it('tells a resumed session once what changed in its instructions, ahead of its next prompt', async () => {
+    const send = resumingSession(toldInstructionsStore('claude'));
+    const [A, B] = [DEFAULT_SONNET_MODEL, 'claude-sonnet-5-5'];
+    home = fs.mkdtempSync(path.join(os.tmpdir(), 'claude-live-path-'));
+    allowWritesTo(home);
+    const commands = path.join(home, 'work', '.claude', 'commands');
+    fs.mkdirSync(commands, { recursive: true });
+    fs.writeFileSync(path.join(commands, 'probe.md'), 'PROBE-COMMAND-BODY');
+
+    await send('start', A, 'RULES-ONE');
+    await send('nothing changed', A, 'RULES-ONE');
+    await send('rules changed', A, 'RULES-TWO');
+    await send('nothing changed again', A, 'RULES-TWO');
+    await send('model changed', B, 'RULES-TWO');
+    await send('/probe', B, 'RULES-THREE');
+    await send('after the command', B, 'RULES-THREE');
+    // A session from before this was recorded: the first resume after the deploy that added it.
+    closeSessionDb();
+    initTestSessionDb();
+    await send('first resume after a deploy', B, 'RULES-THREE');
+    await send('second resume after a deploy', B, 'RULES-THREE');
+
+    const prompts = turns.map((t) => {
+      const content = t.messages?.findLast((m) => m.role === 'user')?.content;
+      return typeof content === 'string' ? content : JSON.stringify(content);
+    });
+    expect(prompts.map((p) => /(Instructions|Active Runtime) update/.exec(p)?.[0] ?? null)).toEqual([
+      null,
+      null,
+      'Instructions update',
+      null,
+      'Active Runtime update',
+      null,
+      'Instructions update',
+      'Instructions update',
+      null,
+    ]);
+    expect(prompts[2]).toMatch(/<system>Instructions update.*RULES-TWO.*<\/system>.*rules changed/s);
+    expect(prompts[4]).toContain(B);
+    expect(prompts[4]).not.toContain('RULES-TWO');
+    expect(prompts[5]).toContain('PROBE-COMMAND-BODY');
+    expect(prompts[6]).toContain('RULES-THREE');
+    for (const turn of turns) expect(systemText(turn)).toBe(systemText(turns[0]));
+  }, 120_000);
+
+  describe('counts a change as told only once the model has answered the prompt that carried it', () => {
+    const UPDATE = 'Instructions update';
+    const TOOL: StubReply = {
+      toolUse: { id: 'toolu_told', name: 'Bash', input: { command: 'echo told', description: 'echo' } },
+    };
+    const updates = (value: unknown) => JSON.stringify(value).split(UPDATE).length - 1;
+    /** What the last request holds as the prompt with this text; a refused prompt stays in the history beside it. */
+    const prompt = (text: string) =>
+      turns
+        .at(-1)!
+        .messages!.flatMap((m) => (typeof m.content === 'string' ? [m.content] : (m.content as Array<{ text?: string }>).map((b) => b.text)))
+        .findLast((t) => t?.includes(text));
+
+    it('states it again after a refused request, then never again', async () => {
+      const send = resumingSession(toldInstructionsStore('claude'));
+      await send('start', DEFAULT_SONNET_MODEL, 'RULES-ONE');
+      refusedPrompt = 'REFUSED-PROMPT';
+      expect((await send('REFUSED-PROMPT', DEFAULT_SONNET_MODEL, 'RULES-TWO')).isError).toBe(true);
+      refusedPrompt = undefined;
+      await send('SECOND-PROMPT', DEFAULT_SONNET_MODEL, 'RULES-TWO');
+      expect(prompt('SECOND-PROMPT')).toMatch(/Instructions update.*RULES-TWO.*SECOND-PROMPT/s);
+      await send('THIRD-PROMPT', DEFAULT_SONNET_MODEL, 'RULES-TWO');
+      expect(updates(prompt('THIRD-PROMPT'))).toBe(0);
+    }, 90_000);
+
+    it('states it once when the turn that read it then ran out of quota', async () => {
+      const send = resumingSession(toldInstructionsStore('claude'), { CLAUDE_CODE_OAUTH_TOKEN: 'quota-live-path-token' });
+      await send('start', DEFAULT_SONNET_MODEL, 'RULES-ONE');
+      script = [
+        TOOL,
+        atLimit('five_hour'),
+      ];
+      const failure = await send('work', DEFAULT_SONNET_MODEL, 'RULES-TWO').then(
+        () => 'none',
+        (err: Error) => err.message,
+      );
+      expect(failure).toContain('Rate limit [five_hour]');
+      await send('go on', DEFAULT_SONNET_MODEL, 'RULES-TWO');
+      expect(updates(turns.at(-1)!.messages)).toBe(1);
+    }, 90_000);
+
+    it.each([
+      ['queued behind a turn the model did answer, then refused', 'PUSHED-PROMPT', [{ text: 'ok' }], 2, 1],
+      ['folded into a running turn that then succeeded', undefined, [TOOL, { text: 'ok' }], 1, 0],
+    ])('with the prompt that carries it %s', async (_name, refused, replies, results, statedAgain) => {
+      const send = resumingSession(toldInstructionsStore('claude'));
+      home = fs.mkdtempSync(path.join(os.tmpdir(), 'claude-live-path-'));
+      allowWritesTo(home);
+      const commands = path.join(home, 'work', '.claude', 'commands');
+      fs.mkdirSync(commands, { recursive: true });
+      fs.writeFileSync(path.join(commands, 'probe.md'), 'PROBE-COMMAND-BODY');
+      await send('start', DEFAULT_SONNET_MODEL, 'RULES-ONE');
+      script = [...replies];
+      refusedPrompt = refused;
+      // The command goes first and bare, so the pushed prompt is the carrier.
+      await send('/probe', DEFAULT_SONNET_MODEL, 'RULES-TWO', { pushed: 'PUSHED-PROMPT', results });
+      expect(updates(prompt('PUSHED-PROMPT'))).toBe(1);
+      refusedPrompt = undefined;
+      await send('NEXT-PROMPT', DEFAULT_SONNET_MODEL, 'RULES-TWO');
+      expect(updates(prompt('NEXT-PROMPT'))).toBe(statedAgain);
+    }, 90_000);
+  });
+
+  it('states the runtime again on the first resume after a live effort change, once', async () => {
+    const send = resumingSession(toldInstructionsStore('claude'));
+    const RUNTIME = 'Active Runtime update';
+    const updates = () => JSON.stringify(turns.at(-1)!.messages).split(RUNTIME).length - 1;
+    await send('first question', DEFAULT_SONNET_MODEL, 'RULES-ONE', { liveEffort: 'low' });
+    await send('second question', DEFAULT_SONNET_MODEL, 'RULES-ONE');
+    expect(updates()).toBe(1);
+    await send('third question', DEFAULT_SONNET_MODEL, 'RULES-ONE');
+    expect(updates()).toBe(1);
+    expect(JSON.stringify(turns.at(-1)!.messages)).not.toContain('RULES-ONE');
+  }, 90_000);
+
+  it('leaves an update out once a compaction has put the current instructions in the system prompt', async () => {
+    const send = resumingSession(toldInstructionsStore('claude'));
+    const model = DEFAULT_SONNET_MODEL;
+    // The CLI skips a conversation it finds too short to summarize.
+    for (const n of [1, 2, 3]) await send(`question ${n} ${'word '.repeat(1000)}`, model, 'RULES-ONE');
+    script = [{ text: '<summary>SUMMARY-MARKER</summary>' }];
+    await send('/compact', model, 'RULES-TWO');
+    await send('after the compaction', model, 'RULES-TWO');
+
+    const last = turns.at(-1)!;
+    const messages = JSON.stringify(last.messages);
+    expect(messages).toContain('SUMMARY-MARKER');
+    expect(messages).toContain('after the compaction');
+    expect(messages).not.toContain('RULES-TWO');
+    expect(systemText(last)).toContain('RULES-TWO');
+    expect(systemText(last)).not.toContain('RULES-ONE');
+  }, 90_000);
+
   it('turns the real CLI rendering of a revoked OAuth token into a rotation', async () => {
     script = [{ text: 'served by the next slot' }];
     const provider = liveProvider({
@@ -316,6 +541,86 @@ describe.skipIf(sdkMocked)('provider-claude live path', () => {
       createHash('sha256').update(REVOKED_TOKEN).digest('hex'),
     ]);
   }, 60_000);
+
+  it('turns the real CLI rendering of a 529 into a wait-and-retry, not an answer', async () => {
+    overloaded = true;
+    const provider = liveProvider({ ANTHROPIC_API_KEY: 'sk-ant-live-path-fake', CLAUDE_CODE_MAX_RETRIES: '1' });
+    const failure = await runTurn({ prompt: 'ping', model: DEFAULT_SONNET_MODEL }, provider).catch((err) => err);
+    expect(failure).toBeInstanceOf(Error);
+    expect(provider.isTransientOverload(failure)).toBe(true);
+  }, 60_000);
+
+  it('posts an answer that opens with the wording of a 529', async () => {
+    const text = 'API Error: 529 Overloaded means the API is at capacity.';
+    script = [{ text }];
+    const result = await runTurn({ prompt: 'what does this error mean?', model: DEFAULT_SONNET_MODEL });
+    expect(result.isError ?? false).toBe(false);
+    expect(result.text).toBe(text);
+  }, 60_000);
+
+  it.each([
+    { refuses: ['claude-opus-5-6'], refused: undefined, text: 'answered by the fallback' },
+    { refuses: ['claude-opus-5-6', 'claude-opus-4-8'], refused: true, text: 'safeguards flagged' },
+  ])('reports the model a safety refusal moves the session to when $refuses refuse', async ({ refuses, refused, text }) => {
+    refusing = refuses;
+    script = [{ text: 'answered by the fallback' }];
+    const q = liveProvider({ ANTHROPIC_API_KEY: 'sk-ant-live-path-fake' }).query({
+      prompt: 'ping',
+      model: DEFAULT_OPUS_MODEL,
+      cwd: path.join(home, 'work'),
+    });
+    const moves: ProviderEvent[] = [];
+    let result: Extract<ProviderEvent, { type: 'result' }> | undefined;
+    try {
+      for await (const event of q.events) {
+        if (event.type === 'model_fallback') moves.push(event);
+        if (event.type === 'result') {
+          result = event;
+          break;
+        }
+      }
+    } finally {
+      q.end();
+      q.abort();
+    }
+    expect(moves).toEqual([{ type: 'model_fallback', from: 'claude-opus-5-6', to: 'claude-opus-4-8' }]);
+    expect(result?.text).toContain(text);
+    expect(result?.refused).toBe(refused);
+  }, 60_000);
+
+  it.each([
+    ['five_hour', DEFAULT_SONNET_MODEL],
+    ['seven_day', DEFAULT_SONNET_MODEL],
+    ['seven_day_opus', DEFAULT_OPUS_MODEL],
+    ['seven_day_sonnet', DEFAULT_SONNET_MODEL],
+  ])(
+    'moves a review to the next account at the %s limit',
+    async (limit, model) => {
+      home = fs.mkdtempSync(path.join(os.tmpdir(), 'claude-live-path-'));
+      limitHit = limit;
+      script = [{ text: 'REVIEWED-BY-THE-NEXT-ACCOUNT' }];
+      const service = await startClaudeReviewService({
+        executable: bundledClaude(),
+        getEnv: () => ({
+          PATH: process.env.PATH,
+          HOME: home,
+          CLAUDE_CONFIG_DIR: path.join(home, '.claude'),
+          ANTHROPIC_BASE_URL: `http://127.0.0.1:${server.port}`,
+          CLAUDE_CODE_OAUTH_TOKEN: LIMITED_TOKEN,
+          CLAUDE_CODE_OAUTH_TOKEN_2: 'healthy-live-path-token',
+        }),
+      });
+      try {
+        const review = { stdin: Buffer.from('review this'), cwd: home, model, effort: 'high' };
+        const { stdout } = await requestClaudeReview(service.socketPath, review);
+        expect(JSON.parse(stdout).result).toBe('REVIEWED-BY-THE-NEXT-ACCOUNT');
+        expect(askedAs).toEqual([LIMITED_TOKEN, 'healthy-live-path-token']);
+      } finally {
+        await service.stop();
+      }
+    },
+    60_000,
+  );
 
   it('spawns the CLI in a form the claude launcher leaves to the provider', async () => {
     const dir = (home = fs.mkdtempSync(path.join(os.tmpdir(), 'claude-live-path-')));
@@ -368,6 +673,253 @@ describe.skipIf(sdkMocked)('provider-claude live path', () => {
       expect(sent.some((s) => s.includes('Async agent launched'))).toBe(true);
     }
   }, 90_000);
+
+  describe('a foreground subagent and the usage limit', () => {
+    const delegate = {
+      toolUse: {
+        id: 'toolu_limit_agent',
+        name: 'Agent',
+        input: { description: 'count', prompt: 'Count the beds.', subagent_type: 'general-purpose' },
+      },
+    };
+    const works = {
+      says: 'The first bed has twelve plants.',
+      toolUse: { id: 'toolu_limit_bash', name: 'Bash', input: { command: 'echo beds', description: 'count' } },
+    };
+    const run = () => {
+      const provider = liveProvider({ CLAUDE_CODE_OAUTH_TOKEN: 'slot-live-path-token', CLAUDE_CODE_FORK_SUBAGENT: '0' });
+      return runTurn({ prompt: 'delegate', model: DEFAULT_SONNET_MODEL, foregroundOnly: true }, provider);
+    };
+
+    it.each<[string, StubReply[]]>([
+      ['at once', []],
+      ['after part of its work', [works]],
+    ])('ends the turn for another account when the limit stops it %s', async (_when, before) => {
+      script = [delegate, ...before, atLimit('five_hour'), { text: 'parent went on' }];
+
+      const end = await run().then(
+        () => 'finished',
+        (err: Error) => err.message,
+      );
+      expect(end).toMatch(/^subscription_quota_exhausted: .*hit your 5-hour limit/);
+    }, 90_000);
+
+    it('takes a finished report that quotes the limit as a report', async () => {
+      script = [
+        delegate,
+        { text: "Yesterday's run stopped with: You've hit your session limit · resets 3pm." },
+        { text: 'parent done' },
+      ];
+
+      expect((await run()).text).toContain('parent done');
+      expect(JSON.stringify(turns.at(-1)?.messages)).toContain("You've hit your session limit");
+    }, 90_000);
+  });
+
+  describe('compaction', () => {
+    /** Over the threshold of every window up to 1M, so an ambient CLAUDE_CODE_AUTO_COMPACT_WINDOW changes nothing. */
+    const NEAR_FULL = 990_000;
+    /** The CLI skips a conversation it finds too short to summarize. */
+    const LONG = 'word '.repeat(3000);
+    const RESTORED = [
+      'Context was just compacted',
+      'The greenhouse ledger lives in garden.md.',
+      'mcp__greenhouse__*',
+      'you have 2 destinations',
+      'Run the backfill',
+    ];
+    const ENV = {
+      NANOCLAW_TASK_LIST: '1',
+      NANOCLAW_CLAUDE_MODEL: DEFAULT_OPUS_MODEL,
+      NANOCLAW_OUTCOME_REPORTING: undefined,
+      NANOCLAW_EFFORT_OVERRIDE: undefined,
+      NANOCLAW_CONVERSATIONS_DIR: undefined,
+    };
+    const saved = Object.fromEntries(Object.keys(ENV).map((key) => [key, process.env[key]]));
+    const setEnv = (values: Record<string, string | undefined>) => {
+      for (const [key, value] of Object.entries(values)) {
+        if (value === undefined) delete process.env[key];
+        else process.env[key] = value;
+      }
+    };
+    const echo = (inputTokens?: number): StubReply => ({
+      toolUse: { id: `toolu_${Math.random().toString(36).slice(2)}`, name: 'Bash', input: { command: 'echo hi' } },
+      inputTokens,
+    });
+    const answer = (text: string, inputTokens?: number): StubReply => ({
+      text: `<message to="chat-test">${text}</message>`,
+      inputTokens,
+    });
+    const SUMMARY: StubReply = { text: '<summary>SUMMARY-MARKER, asked for in MESSAGE-1</summary>' };
+    const NO_REPLY: StubReply = { text: '<internal>no reply</internal>' };
+    const count = (req: MessagesRequest, text: string) => JSON.stringify(req.messages).split(text).length - 1;
+
+    beforeEach(() => {
+      closeSessionDb();
+      initTestSessionDb();
+      setEnv(ENV);
+      getInboundDb()
+        .prepare(
+          `INSERT INTO destinations (name, display_name, type, channel_type, platform_id, agent_group_id)
+           VALUES ('chat-test', 'Chat Test', 'channel', 'discord', 'chan-1', NULL),
+                  ('other-test', 'Other Test', 'channel', 'discord', 'chan-2', NULL)`,
+        )
+        .run();
+      getAgentMailbox().operations.setState(
+        'task_list',
+        JSON.stringify({
+          version: 1,
+          generation: 1,
+          revision: 1,
+          title: 'Backfilling the orders table',
+          items: [{ text: 'Run the backfill', status: 'in_progress' }],
+          channelType: 'discord',
+          platformId: 'chan-1',
+          threadId: null,
+          finished: false,
+        }),
+      );
+    });
+
+    afterEach(() => {
+      setEnv(saved);
+    });
+
+    const chatTexts = (): string[] =>
+      getUndeliveredMessages()
+        .filter((m) => m.kind === 'chat')
+        .map((m) => (JSON.parse(m.content) as { text: string }).text);
+
+    /** A provider whose restore, once the poll loop registers it, reads a memory index and a service list from `home`. */
+    function restoringProvider(extra: CompactionContextPart[] = []): ClaudeProvider {
+      const provider = liveProvider({ ANTHROPIC_API_KEY: 'sk-ant-live-path-fake', CLAUDE_CODE_FORK_SUBAGENT: '0' });
+      const paths = { index: path.join(home, 'index.md'), capabilities: path.join(home, 'capabilities.json') };
+      fs.writeFileSync(paths.index, '# Index\nThe greenhouse ledger lives in garden.md.\n');
+      const services = [{ name: 'Greenhouse', mcpNamespace: 'mcp__greenhouse__*', summary: 'Read the greenhouse ledger' }];
+      fs.writeFileSync(paths.capabilities, JSON.stringify({ session: { agentGroupId: 'agent-a', services } }));
+      const register = provider.registerCompactionContext.bind(provider);
+      provider.registerCompactionContext = () => register([...extra, ...compactionRestore('claude', paths).parts]);
+      return provider;
+    }
+
+    /** Sends each message once the one before it is done: a slash command is, once its summary and NO_REPLY are served. */
+    async function converse(messages: string[], provider = restoringProvider()): Promise<string[]> {
+      const controller = new AbortController();
+      process.env.NANOCLAW_CONVERSATIONS_DIR = path.join(home, 'conversations');
+      const loop = runPollLoop({
+        provider,
+        providerName: 'claude',
+        cwd: path.join(home, 'work'),
+        signal: controller.signal,
+        worktreeBaseline: null,
+      });
+      try {
+        let answered = 0;
+        for (const [i, text] of messages.entries()) {
+          const requests = turns.length;
+          getInboundDb()
+            .prepare(
+              `INSERT INTO messages_in (id, kind, timestamp, status, platform_id, channel_type, content)
+               VALUES (?, 'chat', ?, 'pending', 'chan-1', 'discord', ?)`,
+            )
+            .run(`m${i}`, new Date().toISOString(), JSON.stringify({ sender: 'Operator', text }));
+          if (!text.startsWith('/')) answered++;
+          const reached = () =>
+            text.startsWith('/') ? turns.length > requests + 1 : chatTexts().includes(`answer ${answered}`);
+          const deadline = Date.now() + 25_000;
+          while (!reached()) {
+            if (Date.now() > deadline) throw new Error(`${text.slice(0, 20)}: ${JSON.stringify(chatTexts())}`);
+            await Bun.sleep(25);
+          }
+        }
+        return chatTexts();
+      } finally {
+        controller.abort();
+        await loop;
+      }
+    }
+
+    it.each([
+      {
+        name: 'in the middle of a turn',
+        replies: [echo(), echo(), echo(), echo(NEAR_FULL), SUMMARY, answer('answer 1'), answer('answer 2')],
+        summaryAt: 4,
+      },
+      {
+        name: 'between two turns',
+        replies: [echo(), echo(), echo(), answer('answer 1', NEAR_FULL), SUMMARY, answer('answer 2')],
+        summaryAt: 4,
+      },
+      {
+        // It ends in an empty result, so the runner asks once whether the person is owed a reply.
+        name: 'on a manual /compact',
+        replies: [echo(), echo(), echo(), answer('answer 1'), SUMMARY, NO_REPLY, answer('answer 2')],
+        summaryAt: 4,
+        command: ['/compact'],
+      },
+    ])(
+      'puts memory, capabilities and the task list back once when the context compacts $name, and starts no reply',
+      async ({ replies, summaryAt, command = [] }) => {
+        script = [...replies, answer('answer 3')];
+        const answers = script.map((reply) => ('text' in reply ? /answer (\d)/.exec(reply.text)?.[1] : undefined));
+        expect(await converse([`MESSAGE-1 ${LONG}`, ...command, 'MESSAGE-2', 'MESSAGE-3'])).toEqual([
+          'answer 1',
+          'answer 2',
+          'answer 3',
+        ]);
+
+        // Each answer was asked for by its message: a restore that ran as a turn of its own would take the next one.
+        expect(turns).toHaveLength(answers.length);
+        for (const [i, n] of answers.entries())
+          if (n) expect([n, count(turns[i], `MESSAGE-${n}`) > 0]).toEqual([n, true]);
+        const [first, ...later] = turns.slice(summaryAt + 1);
+        expect(count(first, 'SUMMARY-MARKER')).toBe(1);
+        for (const text of RESTORED) {
+          for (const req of [first, ...later]) expect([text, count(req, text)]).toEqual([text, 1]);
+        }
+        expect(getMemoryContextEpoch('claude')).toBe(1);
+      },
+      90_000,
+    );
+
+    it('puts the rest back, and still answers, when one step of the restore fails', async () => {
+      const failing = () => {
+        throw new Error('the store cannot be read');
+      };
+      script = [echo(), echo(), echo(), echo(NEAR_FULL), SUMMARY, answer('answer 1')];
+      expect(await converse([`MESSAGE-1 ${LONG}`], restoringProvider([failing]))).toEqual(['answer 1']);
+      for (const text of RESTORED) expect([text, count(turns.at(-1)!, text)]).toEqual([text, 1]);
+    }, 90_000);
+
+    it('leaves the main context alone when a subagent compacts', async () => {
+      script = [
+        {
+          toolUse: {
+            id: 'toolu_compacting_agent',
+            name: 'Agent',
+            input: {
+              description: 'probe',
+              prompt: `dig ${LONG}`,
+              subagent_type: 'general-purpose',
+              run_in_background: false,
+            },
+          },
+        },
+        echo(),
+        echo(),
+        echo(),
+        echo(NEAR_FULL),
+        SUMMARY,
+        { text: 'CHILD-REPLY' },
+        answer('answer 1'),
+      ];
+      expect(await converse(['delegate'])).toEqual(['answer 1']);
+
+      expect(turns.filter((t) => count(t, 'SUMMARY-MARKER') > 0)).toHaveLength(1);
+      expect(turns.filter((t) => count(t, 'Context was just compacted') > 0)).toEqual([]);
+      expect(getMemoryContextEpoch('claude')).toBe(0);
+    }, 90_000);
+  });
 
   // The spawn env sets CLAUDE_CODE_SUBAGENT_MODEL as a fleet default; it is only safe while the CLI ranks it below a
   // model the Agent call names and below an agent definition's `model`, `inherit` included.

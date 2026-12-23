@@ -4,13 +4,23 @@
 #   creates that cgroup's directory under $MEMORY_SCOPE_ROOT/sys/fs/cgroup.
 #   SCOPE_START changes that: refuse fails the call as systemd does, hang never answers, and quiet answers without
 #   moving the caller.
+#   With SCOPE_KILL=1, the new cgroup has a cgroup.kill that, once written, kills the pids in its cgroup.procs. With
+#   SCOPE_KILL=refuse, writing cgroup.kill fails.
 # - GetUnit answers with the unit's path. With SCOPE_LATE_MOVE set, it first moves the caller, as a queued start that
 #   ran in the meantime would have.
 # - The Job property is SCOPE_JOB (default 0, nothing pending), and CancelJob succeeds.
 printf '%s\n' "$*" >>"$SCOPE_LOG"
 move() {
   printf '0::/user.slice/user-%s.slice/user@%s.service/app.slice/%s\n' "$UID" "$UID" "$1" >"$MEMORY_SCOPE_ROOT/proc/self/cgroup"
-  mkdir -p "$MEMORY_SCOPE_ROOT/sys/fs/cgroup/user.slice/user-$UID.slice/user@$UID.service/app.slice/$1"
+  local dir="$MEMORY_SCOPE_ROOT/sys/fs/cgroup/user.slice/user-$UID.slice/user@$UID.service/app.slice/$1"
+  mkdir -p "$dir"
+  [ -n "${SCOPE_KILL:-}" ] || return 0
+  if [ "$SCOPE_KILL" = refuse ]; then
+    mkdir "$dir/cgroup.kill"
+    return 0
+  fi
+  mkfifo "$dir/cgroup.kill"
+  timeout 60 bash -c 'read -r _ <"$0/cgroup.kill" && xargs kill -9 <"$0/cgroup.procs"' "$dir" </dev/null >/dev/null 2>&1 &
 }
 case "$2:$6" in
   call:StartTransientUnit)

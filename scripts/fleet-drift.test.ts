@@ -1,5 +1,6 @@
 import { execFileSync } from 'child_process';
 import fs from 'fs';
+import os from 'os';
 import path from 'path';
 
 import Database from 'better-sqlite3';
@@ -8,12 +9,10 @@ import { afterEach, beforeEach, describe, it, expect, vi } from 'vitest';
 import {
   median,
   checkBand,
-  pausedSeriesBreach,
   failedStreakBreach,
-  isDuplicateBreach,
   isWarmingUp,
+  detectBreaches,
   isLiveForStreak,
-  advancePauseState,
   computeSeriesStats,
   countRecentErrorLines,
   scanBannedPatterns,
@@ -25,9 +24,14 @@ import {
   instructionStackBreachKind,
   checkHostGlobalInstructions,
   checkHostTool,
+  checkSkillLists,
   HOST_TOOL_PINS,
   checkWorkgroupMemory,
-  collectScheduledTaskHealth,
+  collectFailedStreakMax,
+  DRIFT_ISSUE_MARKER,
+  DRIFT_ISSUE_TITLE,
+  syncDriftIssue,
+  type Breach,
 } from './fleet-drift.js';
 
 /** Mirrors src/log.ts's `ts()` — local wall-clock, not UTC. Kept TZ-agnostic by building both the log
@@ -91,19 +95,6 @@ describe('checkBand', () => {
   });
 });
 
-describe('pausedSeriesBreach', () => {
-  it('breaches once a paused series is at least 3 days old', () => {
-    expect(pausedSeriesBreach(1, 3)).toBe(true);
-    expect(pausedSeriesBreach(2, 10)).toBe(true);
-  });
-  it('does not breach a fresh pause', () => {
-    expect(pausedSeriesBreach(1, 2.9)).toBe(false);
-  });
-  it('does not breach when nothing is paused', () => {
-    expect(pausedSeriesBreach(0, 999)).toBe(false);
-  });
-});
-
 describe('failedStreakBreach', () => {
   it('breaches at the 6-run threshold, ahead of the 8-run auto-pause cap', () => {
     expect(failedStreakBreach(6)).toBe(true);
@@ -115,23 +106,179 @@ describe('failedStreakBreach', () => {
   });
 });
 
-describe('isDuplicateBreach (dedup — stands in for a stubbed `gh issue list --json title` result)', () => {
-  const openTitles = ['fleet-drift: error_events_24h out of band (2026-08-29)', 'some unrelated issue'];
-  it('suppresses a metric with an already-open issue', () => {
-    expect(isDuplicateBreach(openTitles, 'error_events_24h')).toBe(true);
+describe('detectBreaches', () => {
+  const day = (error_events_24h: number, failed_streak_max = 0) => ({
+    ts: '2026-08-29T09:45:00.000Z',
+    disk_used_bytes: 1_000,
+    disk_pct: 50,
+    error_events_24h,
+    failed_streak_max,
   });
-  it('does not suppress a metric with no open issue', () => {
-    expect(isDuplicateBreach(openTitles, 'paused_series')).toBe(false);
+  const metricsOf = (today: ReturnType<typeof day>, priorDays: number) =>
+    detectBreaches(
+      today,
+      Array.from({ length: priorDays }, () => day(0)),
+    ).map((breach) => breach.metric);
+
+  it('holds the bands back during warm-up, but not the failed-streak rule', () => {
+    expect(metricsOf(day(500, 6), 6)).toEqual(['failed_streak_max']);
   });
-  it('does not let an open issue suppress a metric its name merely starts with', () => {
-    expect(isDuplicateBreach(['fleet-drift: link:.codex-secondary out of band (2026-01-01)'], 'link:.codex')).toBe(
-      false,
-    );
+
+  it('checks the bands and the failed streak once a week of history exists', () => {
+    expect(metricsOf(day(500, 6), 7)).toEqual(['error_events_24h', 'failed_streak_max']);
   });
-  it('matches on title prefix, not full equality (date suffix varies)', () => {
-    expect(isDuplicateBreach(['fleet-drift: disk_growth_bytes out of band (2026-01-01)'], 'disk_growth_bytes')).toBe(
-      true,
-    );
+});
+
+describe('syncDriftIssue', () => {
+  type Issue = { number: number; title: string; body: string; open: boolean; comments: string[] };
+  const DAY1 = '2026-08-29T09:45:00.000Z';
+  const DAY2 = '2026-08-30T09:45:00.000Z';
+  const errors = { metric: 'error_events_24h', todayValue: 31, ruleDescription: 'count 31 > threshold 25' };
+  const disk = { metric: 'disk_growth_bytes', todayValue: 9, ruleDescription: 'growth 9 > threshold 5' };
+
+  /** An issue tracker behind gh's argument list; `failOn` makes one subcommand fail, as an outage would. */
+  function tracker(seed: Issue[] = []) {
+    const issues = [...seed];
+    const state = { failOn: '' };
+    const run = (args: string[]): string => {
+      const [group, verb, number] = args;
+      const flag = (name: string) => args[args.indexOf(name) + 1];
+      if (verb === state.failOn) throw new Error(`gh issue ${verb} failed`);
+      if (group === 'label') return '';
+      const issue = issues.find((candidate) => String(candidate.number) === number);
+      if (verb === 'list') return JSON.stringify(issues.filter((candidate) => candidate.open));
+      if (verb === 'create') {
+        issues.push({
+          number: issues.length + 1,
+          title: flag('--title'),
+          body: flag('--body'),
+          open: true,
+          comments: [],
+        });
+      } else if (verb === 'edit') issue!.body = flag('--body');
+      else if (verb === 'comment') issue!.comments.push(flag('--body'));
+      else if (verb === 'close') {
+        issue!.open = false;
+        issue!.comments.push(flag('--comment'));
+      } else throw new Error(`unexpected gh call: ${args.join(' ')}`);
+      return '';
+    };
+    return { issues, state, run };
+  }
+
+  it('reports every breach in one issue', () => {
+    const { issues, run } = tracker();
+    syncDriftIssue([errors, disk], DAY1, run);
+    expect(issues).toHaveLength(1);
+    expect(issues[0].title).toBe(DRIFT_ISSUE_TITLE);
+    expect(issues[0].body).toContain('count 31 > threshold 25');
+    expect(issues[0].body).toContain('growth 9 > threshold 5');
+  });
+
+  it('rewrites the open issue each run and comments only on a check that is new to it', () => {
+    const { issues, run } = tracker();
+    syncDriftIssue([errors], DAY1, run);
+    syncDriftIssue([{ ...errors, ruleDescription: 'count 40 > threshold 25' }], DAY2, run);
+    expect(issues).toHaveLength(1);
+    expect(issues[0].body).toContain('count 40 > threshold 25');
+    expect(issues[0].body).not.toContain('count 31');
+    expect(issues[0].comments).toEqual([]);
+
+    syncDriftIssue([errors, disk], DAY2, run);
+    expect(issues[0].comments).toHaveLength(1);
+    expect(issues[0].comments[0]).toContain('disk_growth_bytes');
+    expect(issues[0].comments[0]).not.toContain('error_events_24h');
+  });
+
+  it('announces a check again after it went back in band', () => {
+    const { issues, run } = tracker();
+    syncDriftIssue([errors, disk], DAY1, run);
+    syncDriftIssue([disk], DAY1, run);
+    syncDriftIssue([errors, disk], DAY2, run);
+    expect(issues[0].comments).toHaveLength(1);
+    expect(issues[0].comments[0]).toContain('error_events_24h');
+  });
+
+  it('closes the issue on the first clean run, and opens a new one for the next breach', () => {
+    const { issues, run } = tracker();
+    syncDriftIssue([errors], DAY1, run);
+    syncDriftIssue([], DAY2, run);
+    expect(issues[0].open).toBe(false);
+    syncDriftIssue([errors], DAY2, run);
+    expect(issues.map((issue) => issue.open)).toEqual([false, true]);
+  });
+
+  it('files nothing on a clean run with no open issue', () => {
+    const { issues, run } = tracker();
+    syncDriftIssue([], DAY1, run);
+    expect(issues).toEqual([]);
+  });
+
+  it('never touches an issue a person filed under its title, even one that quotes its marker', () => {
+    const mine = {
+      number: 1,
+      title: DRIFT_ISSUE_TITLE,
+      body: `Can someone look at this?\n\n> ${DRIFT_ISSUE_MARKER}`,
+      open: true,
+      comments: [],
+    };
+    const { issues, run } = tracker([{ ...mine }]);
+    syncDriftIssue([errors], DAY1, run);
+    syncDriftIssue([errors, disk], DAY2, run);
+    syncDriftIssue([], DAY2, run);
+    expect(issues[0]).toEqual(mine);
+    expect(issues.map((issue) => issue.open)).toEqual([true, false]);
+  });
+
+  it.each<[string, Breach[], { partial?: boolean }]>([
+    ['skipped a check', [], { partial: true }],
+    [
+      'could not check something',
+      [{ metric: 'memoryLint:discovery', ruleDescription: 'stopped', unchecked: true }],
+      {},
+    ],
+  ])(
+    'a run that %s adds what is new, and neither drops a listed check nor closes the issue',
+    (_case, found, options) => {
+      const { issues, run } = tracker();
+      syncDriftIssue([errors], DAY1, run);
+      syncDriftIssue(found, DAY2, run, options);
+      syncDriftIssue([...found, disk], DAY2, run, options);
+      syncDriftIssue([...found, disk], DAY2, run, options);
+      expect(issues).toHaveLength(1);
+      expect(issues[0].open).toBe(true);
+      expect(issues[0].body).toContain('count 31 > threshold 25');
+      expect(issues[0].body.match(/growth 9 > threshold 5/g)).toHaveLength(1);
+      expect(issues[0].comments.filter((comment) => comment.includes('disk_growth_bytes'))).toHaveLength(1);
+
+      syncDriftIssue([disk], DAY2, run);
+      expect(issues[0].body).not.toContain('count 31');
+    },
+  );
+
+  it('is not silenced by an open issue from the one-issue-per-check format', () => {
+    const old = {
+      number: 1,
+      title: 'fleet-drift: error_events_24h out of band (2026-06-22)',
+      body: '',
+      open: true,
+      comments: [],
+    };
+    const { issues, run } = tracker([old]);
+    syncDriftIssue([errors], DAY1, run);
+    expect(issues).toHaveLength(2);
+    expect(issues[0].comments).toEqual([]);
+  });
+
+  it('throws when gh fails, and still announces the new check on the next run', () => {
+    const { issues, state, run } = tracker();
+    syncDriftIssue([errors], DAY1, run);
+    state.failOn = 'comment';
+    expect(() => syncDriftIssue([errors, disk], DAY2, run)).toThrow('gh issue comment failed');
+    state.failOn = '';
+    syncDriftIssue([errors, disk], DAY2, run);
+    expect(issues[0].comments).toHaveLength(1);
+    expect(issues[0].comments[0]).toContain('disk_growth_bytes');
   });
 });
 
@@ -328,51 +475,6 @@ describe('isLiveForStreak', () => {
   });
 });
 
-describe('advancePauseState', () => {
-  it('stamps first observation as "now"', () => {
-    const { state, oldestPausedDays } = advancePauseState({}, ['s1'], '2026-08-30T00:00:00.000Z');
-    expect(state).toEqual({ s1: '2026-08-30T00:00:00.000Z' });
-    expect(oldestPausedDays).toBe(0);
-  });
-
-  it('keeps the original first-seen timestamp on repeat observation (does not reset the clock)', () => {
-    const prev = { s1: '2026-08-27T00:00:00.000Z' };
-    const { state, oldestPausedDays } = advancePauseState(prev, ['s1'], '2026-08-30T00:00:00.000Z');
-    expect(state).toEqual({ s1: '2026-08-27T00:00:00.000Z' });
-    expect(oldestPausedDays).toBe(3);
-  });
-
-  it('drops a series no longer paused (resumed or gone)', () => {
-    const prev = { s1: '2026-08-20T00:00:00.000Z', s2: '2026-08-29T00:00:00.000Z' };
-    const { state } = advancePauseState(prev, ['s2'], '2026-08-30T00:00:00.000Z');
-    expect(state).toEqual({ s2: '2026-08-29T00:00:00.000Z' });
-  });
-
-  it('a re-paused series (absent from prevState) is stamped fresh, not resuming its old age', () => {
-    const { state, oldestPausedDays } = advancePauseState({}, ['s1'], '2026-08-30T00:00:00.000Z');
-    expect(state.s1).toBe('2026-08-30T00:00:00.000Z');
-    expect(oldestPausedDays).toBe(0);
-  });
-
-  it('no currently-paused series → empty state, zero age', () => {
-    const { state, oldestPausedDays } = advancePauseState(
-      { s1: '2026-08-01T00:00:00.000Z' },
-      [],
-      '2026-08-30T00:00:00.000Z',
-    );
-    expect(state).toEqual({});
-    expect(oldestPausedDays).toBe(0);
-  });
-
-  it('oldest_paused_days breaches pausedSeriesBreach only after 3+ observed days', () => {
-    const prev = { s1: '2026-08-27T12:00:00.000Z' };
-    const under = advancePauseState(prev, ['s1'], '2026-08-30T11:59:00.000Z').oldestPausedDays;
-    const over = advancePauseState(prev, ['s1'], '2026-08-30T12:01:00.000Z').oldestPausedDays;
-    expect(pausedSeriesBreach(1, under)).toBe(false);
-    expect(pausedSeriesBreach(1, over)).toBe(true);
-  });
-});
-
 // ────────────────────── L4: instruction-stack tripwire ─────────────────────
 // docs/specs/instruction-stack-prune/plan.md
 
@@ -486,21 +588,11 @@ describe('checkGroupStandingPatterns', () => {
     expect(checkGroupStandingPatterns(groupsRoot())).toEqual([]);
   });
 
-  it('flags an ISO date in a group standing file', () => {
-    const g = path.join(groupsRoot(), 'dated-group');
+  it("passes the dates and PR numbers a group's rulings cite", () => {
+    const g = path.join(groupsRoot(), 'ruled-group');
     fs.mkdirSync(g, { recursive: true });
-    fs.writeFileSync(path.join(g, 'standing-instructions.md'), 'Fixed on 2026-08-31 during triage.\n');
-    const breaches = checkGroupStandingPatterns(groupsRoot());
-    expect(breaches).toHaveLength(1);
-    expect(breaches[0].bannedHits[0].patterns).toContain('iso_date');
-  });
-
-  it('flags a #123 issue reference', () => {
-    const g = path.join(groupsRoot(), 'ref-group');
-    fs.mkdirSync(g, { recursive: true });
-    fs.writeFileSync(path.join(g, 'CLAUDE.local.md'), 'Root-caused in #123.\n');
-    const breaches = checkGroupStandingPatterns(groupsRoot());
-    expect(breaches[0].bannedHits[0].patterns).toContain('issue_or_pr_ref');
+    fs.writeFileSync(path.join(g, 'standing-instructions.md'), 'Ruled 2026-08-31 in #123: ask before a deploy.\n');
+    expect(checkGroupStandingPatterns(groupsRoot())).toEqual([]);
   });
 
   it('flags a "Current Focus" header', () => {
@@ -513,13 +605,13 @@ describe('checkGroupStandingPatterns', () => {
 
   it('a clean file passes with zero breaches even alongside other flagged groups', () => {
     const clean = path.join(groupsRoot(), 'clean-group');
-    const dated = path.join(groupsRoot(), 'dated-group');
+    const focus = path.join(groupsRoot(), 'focus-group');
     fs.mkdirSync(clean, { recursive: true });
-    fs.mkdirSync(dated, { recursive: true });
+    fs.mkdirSync(focus, { recursive: true });
     fs.writeFileSync(path.join(clean, 'standing-instructions.md'), cleanContent(1000));
-    fs.writeFileSync(path.join(dated, 'standing-instructions.md'), 'Fixed on 2026-08-31.\n');
+    fs.writeFileSync(path.join(focus, 'standing-instructions.md'), '## Current Focus\n');
     const breaches = checkGroupStandingPatterns(groupsRoot());
-    expect(breaches.map((b) => b.scope)).toEqual(['dated-group']);
+    expect(breaches.map((b) => b.scope)).toEqual(['focus-group']);
   });
 
   it('counts a symlinked CLAUDE.local.md once, not once per sibling group (no double-count, no double-flag)', () => {
@@ -527,7 +619,7 @@ describe('checkGroupStandingPatterns', () => {
     const sibling = path.join(groupsRoot(), 'acme-codex');
     fs.mkdirSync(source, { recursive: true });
     fs.mkdirSync(sibling, { recursive: true });
-    fs.writeFileSync(path.join(source, 'standing-instructions.md'), 'Root-caused in #123.\n');
+    fs.writeFileSync(path.join(source, 'standing-instructions.md'), '## Current Focus\n');
     fs.writeFileSync(path.join(source, 'CLAUDE.local.md'), cleanContent(200));
     fs.symlinkSync(path.join(source, 'standing-instructions.md'), path.join(sibling, 'standing-instructions.md'));
     fs.symlinkSync(path.join(source, 'CLAUDE.local.md'), path.join(sibling, 'CLAUDE.local.md'));
@@ -555,7 +647,7 @@ describe('checkGroupStandingPatterns', () => {
     fs.mkdirSync(groupB, { recursive: true });
     fs.writeFileSync(path.join(groupA, 'standing-instructions.md'), cleanContent(500)); // own, distinct
     fs.writeFileSync(path.join(groupB, 'standing-instructions.md'), cleanContent(600)); // own, distinct — different size so the cluster signature truly differs
-    fs.writeFileSync(path.join(groupA, 'CLAUDE.local.md'), 'Root-caused in #123.\n'); // shared, real
+    fs.writeFileSync(path.join(groupA, 'CLAUDE.local.md'), '## Current Focus\n'); // shared, real
     fs.symlinkSync(path.join(groupA, 'CLAUDE.local.md'), path.join(groupB, 'CLAUDE.local.md')); // shared, symlink
 
     const breaches = checkGroupStandingPatterns(groupsRoot());
@@ -563,13 +655,13 @@ describe('checkGroupStandingPatterns', () => {
     expect(patternBreaches).toHaveLength(1); // not one per cluster
     expect(patternBreaches[0].scope).toBe('group-a, group-b');
     expect(patternBreaches[0].bannedHits).toHaveLength(1);
-    expect(patternBreaches[0].bannedHits[0].patterns).toContain('issue_or_pr_ref');
+    expect(patternBreaches[0].bannedHits[0].patterns).toContain('current_focus_header');
   });
 
   it('a banned-pattern hit and an unscannable file in the same group are two distinct breach entries, not merged or colliding', () => {
     const g = path.join(groupsRoot(), 'dup-group');
     fs.mkdirSync(g, { recursive: true });
-    fs.writeFileSync(path.join(g, 'standing-instructions.md'), 'Fixed on 2026-08-31.\n');
+    fs.writeFileSync(path.join(g, 'standing-instructions.md'), '## Current Focus\n');
     execFileSync('mkfifo', [path.join(g, 'CLAUDE.local.md')]);
 
     const breaches = checkGroupStandingPatterns(groupsRoot());
@@ -578,7 +670,7 @@ describe('checkGroupStandingPatterns', () => {
     const unscannableBreach = breaches.find((b) => b.unscannable.length > 0);
     expect(patternBreach?.scope).toBe('dup-group');
     expect(unscannableBreach?.scope).toBe('dup-group');
-    // Same scope string on both — they must still carry a distinct kind so the issue-title dedup doesn't collapse them.
+    // Same scope string on both — they must still carry a distinct kind or the second reads as already reported.
     expect(instructionStackBreachKind(patternBreach!)).not.toBe(instructionStackBreachKind(unscannableBreach!));
   });
 });
@@ -663,11 +755,11 @@ describe('checkGroupStandingPatterns safety (P1: symlink containment, non-regula
     expect(checkGroupStandingPatterns(groupsRoot())).toEqual([]); // clean content, nothing unscannable
 
     // Same layout, banned content: the target really is read through the symlink, not just stat'd.
-    fs.writeFileSync(path.join(source, 'CLAUDE.local.md'), 'Fixed on 2026-08-31.\n');
+    fs.writeFileSync(path.join(source, 'CLAUDE.local.md'), '## Current Focus\n');
     const breaches = checkGroupStandingPatterns(groupsRoot());
     expect(breaches).toHaveLength(1);
     expect(breaches[0].scope).toBe('legit-sibling, legit-source');
-    expect(breaches[0].bannedHits[0].patterns).toContain('iso_date');
+    expect(breaches[0].bannedHits[0].patterns).toContain('current_focus_header');
   });
 });
 
@@ -1040,13 +1132,21 @@ describe('checkHostTool: codex', () => {
   it.each(['0.177.3', '0.177.5'])('journals host %s against the pin 0.177.3 and files nothing', (version) => {
     expect(run(version)).toEqual({
       breaches: [],
-      journal: [expect.stringMatching(new RegExp(`^fleet-drift: host launcher vs Dockerfile pin: .*codex ${version.replace(/\./g, '\\.')}, CODEX_VERSION 0\\.177\\.3$`))],
+      journal: [
+        expect.stringMatching(
+          new RegExp(
+            `^fleet-drift: host launcher vs Dockerfile pin: .*codex ${version.replace(/\./g, '\\.')}, CODEX_VERSION 0\\.177\\.3$`,
+          ),
+        ),
+      ],
     });
   });
 
   it('files a host behind the pin', () => {
     expect(run('0.177.1').breaches).toEqual([
-      expect.stringMatching(/^hostCodexVersion: .* is 0\.177\.1, older than the image's 0\.177\.3\. Update the host Codex/),
+      expect.stringMatching(
+        /^hostCodexVersion: .* is 0\.177\.1, older than the image's 0\.177\.3\. Update the host Codex/,
+      ),
     ]);
   });
 
@@ -1061,14 +1161,14 @@ describe('checkHostTool: codex', () => {
   });
 });
 
-describe('collectScheduledTaskHealth', () => {
+describe('collectFailedStreakMax', () => {
   function group(): string {
     const dataDir = globalThis.uniqueTmpRoot('fleet-drift-task-health');
     const groupDir = path.join(dataDir, 'v2-sessions', 'ag-example');
     fs.mkdirSync(path.join(groupDir, 'sess-1'), { recursive: true });
     const db = new Database(path.join(groupDir, 'sess-1', 'inbound.db'));
     db.exec('CREATE TABLE messages_in (id TEXT, series_id TEXT, kind TEXT, status TEXT, seq INTEGER, timestamp TEXT)');
-    db.exec("INSERT INTO messages_in VALUES ('t1', 'series-1', 'task', 'paused', 2, '2026-01-01T00:00:00.000Z')");
+    db.exec("INSERT INTO messages_in VALUES ('t1', 'series-1', 'task', 'failed', 2, '2026-01-01T00:00:00.000Z')");
     db.close();
     return dataDir;
   }
@@ -1078,7 +1178,7 @@ describe('collectScheduledTaskHealth', () => {
     const stray = path.join(dataDir, 'v2-sessions', 'ag-example', '.claude-shared');
     fs.mkdirSync(stray);
     fs.writeFileSync(path.join(stray, 'inbound.db'), '');
-    expect(collectScheduledTaskHealth(dataDir)).toEqual({ pausedSeriesKeys: ['series-1'], failedStreakMax: 0 });
+    expect(collectFailedStreakMax(dataDir)).toBe(1);
   });
 
   it('reads the host-owned database, not a stray file at the legacy path', () => {
@@ -1087,14 +1187,14 @@ describe('collectScheduledTaskHealth', () => {
     fs.mkdirSync(path.join(session, '.host'));
     fs.renameSync(path.join(session, 'inbound.db'), path.join(session, '.host', 'inbound.db'));
     fs.writeFileSync(path.join(session, 'inbound.db'), '');
-    expect(collectScheduledTaskHealth(dataDir).pausedSeriesKeys).toEqual(['series-1']);
+    expect(collectFailedStreakMax(dataDir)).toBe(1);
   });
 
   it('still fails closed on a session whose inbound.db has no messages table', () => {
     const dataDir = group();
     fs.mkdirSync(path.join(dataDir, 'v2-sessions', 'ag-example', 'sess-2'));
     fs.writeFileSync(path.join(dataDir, 'v2-sessions', 'ag-example', 'sess-2', 'inbound.db'), '');
-    expect(() => collectScheduledTaskHealth(dataDir)).toThrow('no such table');
+    expect(() => collectFailedStreakMax(dataDir)).toThrow('no such table');
   });
 });
 
@@ -1218,5 +1318,61 @@ describe('checkWorkgroupMemory', () => {
     const { breaches } = checkWorkgroupMemory(TMP, KEYS);
 
     expect(breaches.map((b) => b.metric)).toEqual([`${keyed('acme-ops')}:unreadable`]);
+  });
+});
+
+describe('checkSkillLists', () => {
+  let dataDir: string;
+  beforeEach(() => {
+    dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'fleet-drift-skills-'));
+  });
+  afterEach(() => {
+    fs.rmSync(dataDir, { recursive: true, force: true });
+  });
+
+  const list = (group: string, text: string) => {
+    const dir = path.join(dataDir, 'v2-sessions', group, 'sess-1', '.claude-projects', '-workspace-agent');
+    fs.mkdirSync(dir, { recursive: true });
+    const attachment = { type: 'skill_listing', skillCount: text.split('\n').length };
+    const row = { timestamp: 't', attachment, rendered: [{ content: text }] };
+    fs.writeFileSync(path.join(dir, 'a.jsonl'), JSON.stringify(row) + '\n');
+  };
+  const groups = [
+    { id: 'g1', folder: 'one' },
+    { id: 'g2', folder: 'two' },
+    { id: 'g3', folder: 'idle' },
+  ];
+
+  it('names each group and skill whose text is gone, in one breach', () => {
+    list('g1', '- welcome\n- posting\n- web: W.');
+    list('g2', '- web: W.');
+    const breaches = checkSkillLists(groups, dataDir, Date.now());
+    expect(breaches).toHaveLength(1);
+    expect(breaches[0]).toMatchObject({ metric: 'skill_list_texts', todayValue: 1 });
+    expect(breaches[0]!.ruleDescription).toMatch(/one \(\d+ characters\): posting\./);
+  });
+
+  it('reports a group it cannot read and still checks the others', () => {
+    list('g1', '- posting');
+    fs.mkdirSync(path.join(dataDir, 'v2-sessions'), { recursive: true });
+    fs.writeFileSync(path.join(dataDir, 'v2-sessions', 'g2'), 'not a folder');
+    expect(checkSkillLists(groups, dataDir, Date.now())).toMatchObject([
+      { metric: 'skill_list_texts', todayValue: 1 },
+      { metric: 'skill_list_texts:two:unreadable', unchecked: true },
+    ]);
+  });
+
+  it('reports a list in a format it does not know as not checked', () => {
+    list('g1', '* web — W.');
+    expect(checkSkillLists(groups, dataDir, Date.now())).toMatchObject([
+      { metric: 'skill_list_texts:one:unreadable', unchecked: true },
+    ]);
+  });
+
+  it('is quiet when only intended names are bare, and for a list older than the window', () => {
+    list('g1', '- welcome\n- web: W.');
+    expect(checkSkillLists(groups, dataDir, Date.now())).toEqual([]);
+    list('g1', '- posting');
+    expect(checkSkillLists(groups, dataDir, Date.now() + 8 * 24 * 60 * 60 * 1000)).toEqual([]);
   });
 });

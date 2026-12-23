@@ -121,7 +121,7 @@ interface ProducedQuestionResponse {
 
 async function produceQuestionResponse(): Promise<ProducedQuestionResponse> {
   vi.resetModules();
-  const writeSessionMessage = vi.fn(async (..._args: unknown[]) => {});
+  const writeSessionMessageIfNew = vi.fn(async (..._args: unknown[]) => true);
   vi.doMock('../src/db/connection.js', () => ({ getDb: () => ({}), hasTable: async () => true }));
   vi.doMock('../src/db/sessions.js', () => ({
     getPendingQuestion: async () => ({
@@ -129,17 +129,27 @@ async function produceQuestionResponse(): Promise<ProducedQuestionResponse> {
       platform_id: 'C-fixture',
       channel_type: 'slack',
       thread_id: null,
+      title: 'Status update?',
+      question: 'Private question text',
+      options: [],
     }),
-    getSession: async () => ({ id: 'sess-fixture', agent_group_id: 'ag-fixture' }),
+    getSession: async () => ({ id: 'sess-fixture', agent_group_id: 'ag-fixture', status: 'active' }),
     deletePendingQuestion: async () => {},
   }));
-  vi.doMock('../src/session-manager.js', () => ({ writeSessionMessage }));
+  vi.doMock('../src/session-manager.js', () => ({ writeSessionMessageIfNew }));
   vi.doMock('../src/log.js', () => ({ log: { info: vi.fn(), warn: vi.fn() } }));
-  vi.doMock('../src/modules/interactive/choice.js', () => ({}));
+  vi.doMock('../src/modules/interactive/choice.js', () => ({
+    encodeAnswer: (kind: string, pairs: Array<[string, string]>) =>
+      [kind, ...pairs.map(([key, value]) => `${key}=${value}`)].join(' '),
+  }));
+  vi.doMock('../src/modules/approvals/response-handler.js', () => ({
+    namespacedUserId: (payload: { userId: string }) => payload.userId,
+  }));
+  vi.doMock('../src/modules/permissions/db/users.js', () => ({ getUser: async () => undefined }));
   vi.useFakeTimers();
   vi.setSystemTime('2026-09-10T09:01:00.000Z');
   try {
-    // Drive the registered host producer itself. It writes kind='system' with
+    // Drive the registered host producer itself. It writes
     // the question_response envelope in `handleInteractiveResponse` (src/modules/interactive/index.ts).
     await import('../src/modules/interactive/index.js');
     const { getResponseHandlers } = await import('../src/response-registry.js');
@@ -160,8 +170,8 @@ async function produceQuestionResponse(): Promise<ProducedQuestionResponse> {
       }
     }
     expect(handled).toBe(true);
-    expect(writeSessionMessage).toHaveBeenCalledOnce();
-    return writeSessionMessage.mock.calls[0]![2] as ProducedQuestionResponse;
+    expect(writeSessionMessageIfNew).toHaveBeenCalledOnce();
+    return writeSessionMessageIfNew.mock.calls[0]![2] as ProducedQuestionResponse;
   } finally {
     vi.useRealTimers();
     vi.doUnmock('../src/db/connection.js');
@@ -169,6 +179,8 @@ async function produceQuestionResponse(): Promise<ProducedQuestionResponse> {
     vi.doUnmock('../src/session-manager.js');
     vi.doUnmock('../src/log.js');
     vi.doUnmock('../src/modules/interactive/choice.js');
+    vi.doUnmock('../src/modules/approvals/response-handler.js');
+    vi.doUnmock('../src/modules/permissions/db/users.js');
     vi.resetModules();
   }
 }
@@ -325,12 +337,7 @@ function pr(overrides: Partial<PullRequestData> & { number: number }): PullReque
     body: '',
     mergedAt: '2026-09-11T00:00:00.000Z',
     files: [],
-    labels: [],
     baseRefName: 'main',
-    changedLines: 0,
-    changedFiles: 0,
-    mergeCommitOid: null,
-    headRefOid: 'head',
     ...overrides,
   };
 }
@@ -508,7 +515,12 @@ describe('collectOperatorAttentionEvidence', () => {
 
     source.inDb
       .prepare('INSERT INTO messages_in (id, timestamp, kind, content) VALUES (?, ?, ?, ?)')
-      .run('in-unrecognized-system', '2026-09-10T09:06:00.000Z', 'system', JSON.stringify({ type: 'new_system_event' }));
+      .run(
+        'in-unrecognized-system',
+        '2026-09-10T09:06:00.000Z',
+        'system',
+        JSON.stringify({ type: 'new_system_event' }),
+      );
     source.inDb
       .prepare('INSERT INTO messages_in (id, timestamp, kind, content) VALUES (?, ?, ?, ?)')
       .run('in-human-file-only', '2026-09-10T09:07:00.000Z', 'chat-sdk', JSON.stringify({ author: { isBot: false } }));
@@ -679,6 +691,15 @@ describe('collectOperatorAttentionEvidence', () => {
 });
 
 describe('extractReviewOutcomeEvidence', () => {
+  // 2026-W37 ends 2026-09-13T23:59:59.999Z; 14 days on is 2026-09-27T23:59:59.999Z.
+  it.each([
+    ['one millisecond before the follow-up days have passed since the week ended', '2026-09-27T23:59:59.998Z', 0, 1],
+    ['exactly when they have', '2026-09-27T23:59:59.999Z', 1, 0],
+  ])('judges a week %s', (_when, until, mature, immature) => {
+    const report = extractReviewOutcomeEvidence([pr({ number: 1 })], SINCE, until, 14);
+    expect([report.matureTargetPrs, report.immatureTargetPrs]).toEqual([mature, immature]);
+  });
+
   it('keeps explicit reverts separate from named proxies and preserves weekly 14-day maturity', () => {
     const report = extractReviewOutcomeEvidence(
       [

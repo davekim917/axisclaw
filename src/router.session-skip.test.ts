@@ -13,6 +13,7 @@
  * All identifiers are synthetic.
  */
 import fs from 'fs';
+import path from 'path';
 
 import Database from 'better-sqlite3';
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
@@ -56,6 +57,7 @@ import { getDb } from './db/connection.js';
 import { findSessionForAgent, createSession } from './db/sessions.js';
 import { inboundDbPath } from './mailbox/sqlite/paths.js';
 import { archiveMessage } from './message-archive.js';
+import { sessionDir } from './session-manager.js';
 import { buildThreadContextBlock, THREAD_CONTEXT_LIMIT } from './thread-context.js';
 import type { ChannelAdapter, InboundEvent } from './channels/adapter.js';
 import type { IgnoredMessagePolicy, SessionMode } from './types.js';
@@ -233,6 +235,33 @@ beforeEach(async () => {
 afterEach(async () => {
   await closeDb();
   if (fs.existsSync(TEST_DIR)) fs.rmSync(TEST_DIR, { recursive: true });
+});
+
+describe('a message that arrives while the session is claimed for cleanup or an index build', () => {
+  it('waits for the claim and lands once', async () => {
+    await wire();
+    await withAdapter(async () => {
+      const { routeInbound } = await import('./router.js');
+      await routeInbound(event({ id: 'm-1', text: '@agent first', isMention: true }));
+      const session = (await findSessionForAgent(AG, MG, THREAD))!;
+      const claim = path.join(sessionDir(AG, session.id), '.nanoclaw-storage-cleanup');
+      fs.writeFileSync(claim, JSON.stringify({ pid: process.pid, createdAt: now() }));
+
+      let settled = false;
+      const routed = routeInbound(event({ id: 'm-2', text: '@agent second', isMention: true })).finally(() => {
+        settled = true;
+      });
+      routed.catch(() => {});
+      await new Promise((resolve) => setTimeout(resolve, 300));
+      expect(settled).toBe(false);
+      expect(inboundRowCount(session.id)).toBe(1);
+
+      fs.rmSync(claim);
+      await routed;
+      expect(inboundRowCount(session.id)).toBe(2);
+      expect(triggerTexts(session.id)[1]).toContain('@agent second');
+    });
+  });
 });
 
 describe('non-engaged session skip', () => {

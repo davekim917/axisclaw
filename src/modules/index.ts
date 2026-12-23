@@ -47,6 +47,7 @@ import './sweep-codex-plugin-snapshots/index.js';
 import './sweep-codex-cutover/index.js';
 
 import './escalation/index.js';
+import './escalation/report-problem.js';
 
 import './sweep-idle-reap/index.js';
 import './sweep-central/index.js';

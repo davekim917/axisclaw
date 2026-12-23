@@ -13,7 +13,7 @@ This section holds for every Claude model bump. A bump moves the model a family 
 
 **Live threads move too.** A session started on the old model resumes on the new one at its next spawn, with its history.
 - Its first turn there reads almost nothing from the prompt cache, which is per model, so that turn writes the whole context once.
-- The CLI keeps sending the system prompt the session started with, so the thread's Active Runtime block goes on naming the old model, while a later system message from the CLI names the new one. `turn_usage` records the model that ran.
+- The CLI keeps sending the system prompt the session started with, and its Active Runtime block names the old model. The thread's first prompt on the new model opens with an update that replaces the block, once, as after any change to the thread's instructions. `turn_usage` records the model that ran.
 - Thinking does not always cross a switch. From 5.6 on, the API signs it against the system prompt; when it answers "bound to a different conversation" the CLI resends without the thinking and the turn completes. `container/agent-runner/src/providers/claude-live-path.test.ts` holds both for the 5.5 to 5.6 switch, against a local API with one CLI on both sides; add the new pair when a family moves.
 
 **Detect.** List everything that can name a model, then apply one rule: a path moves when the first Claude model named in its chain is the family word, or, for Opus, when nothing names one.

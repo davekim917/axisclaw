@@ -86,6 +86,7 @@ const CONTAINER_CODEX_CONFIG_BASE = [
   'goals = true',
   'multi_agent = true',
   'apps = false',
+  'omit_skill_descriptions = false',
   '',
   // Kept with src/providers/codex.ts: a code-mode cell holding a call for an owner's approval keeps the model waiting.
   '[features.code_mode]',

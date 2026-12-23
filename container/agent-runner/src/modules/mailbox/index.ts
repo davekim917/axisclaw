@@ -10,9 +10,11 @@ import {
   sqliteMarkFailed,
   sqliteMarkProcessing,
   sqliteTimestamp,
+  sqliteWriteMessageOut,
 } from '../../mailbox/sqlite/operations.js';
 import type { InboundMessage, MailboxOperations, MailboxSessionKey, ProcessingStatus } from '../../mailbox/types.js';
 import type { MessageInRow } from '../../db/messages-in.js';
+import type { WriteMessageOut } from '../../db/messages-out.js';
 import { ensureNanoclawOutboundSchema } from './schema.js';
 import {
   classifyTrigger,
@@ -42,7 +44,7 @@ import {
   type RateLimitSample,
   type RateLimitSampleRow,
 } from './rate-limit-samples.js';
-import { acknowledgeRepositoryMountBarrier } from './session-state.js';
+import { acknowledgeRepositoryMountBarrier, isChatMuted, refundChatPost, spendChatPost } from './session-state.js';
 import { repositoryFenceAdmissionGate } from './admission.js';
 
 export * from './admission.js';
@@ -60,47 +62,33 @@ export { setMailboxTestMode } from './test-mode.js';
 // Registered here so the fence stays out of poll-loop.ts without patching an upstream barrel.
 registerAdmissionGate(repositoryFenceAdmissionGate);
 
-/**
- * Per-turn chat budget for tasks (null = unlimited, 0 = muted, N = at most N new posts). Enforced at this choke
- * point because every send path funnels through writeMessageOut, and instructions demonstrably do not hold.
- * Non-chat kinds, edits and reactions pass through.
- */
-let chatBudget: number | null = null;
-let chatLimitInitial: number | null = null;
-
-export function setChatMute(muted: boolean): void {
-  setChatLimit(muted ? 0 : null);
+/** The runner's own words, not the agent's: a mute drops them, but they take no post from the agent. */
+export async function writeNotice(msg: WriteMessageOut): Promise<void> {
+  if (isChatMuted()) {
+    console.error(`[messages-out] muted task — dropped notice ${msg.id}`);
+    return;
+  }
+  sqliteWriteMessageOut({
+    id: msg.id,
+    inReplyTo: msg.in_reply_to,
+    kind: msg.kind,
+    platformId: msg.platform_id,
+    channelType: msg.channel_type,
+    threadId: msg.thread_id,
+    content: msg.content,
+  });
 }
 
-export function setChatLimit(limit: number | null): void {
-  chatBudget = limit;
-  chatLimitInitial = limit;
-}
-
-export function isChatMuted(): boolean {
-  return chatLimitInitial === 0;
-}
-
-export function chatBudgetExhausted(): boolean {
-  return chatBudget !== null && chatBudget <= 0;
-}
-
-/** Returns false when the budget swallows this write. */
-function admitChatWrite(id: string, kind: string, content: string): boolean {
-  if (kind !== 'chat' || chatBudget === null) return true;
+/** What the chat budget counts. `system` rows are left out because request_choice and escalate_to_owner have a gate of their own. */
+function isChatPost(message: Parameters<MailboxOperations['writeMessageOut']>[0]): boolean {
+  if ((message.kind !== 'chat' && message.kind !== 'chat-sdk') || message.channelType === 'agent') return false;
   let operation: string | undefined;
   try {
-    operation = (JSON.parse(content) as { operation?: string }).operation;
+    operation = (JSON.parse(message.content) as { operation?: string }).operation;
   } catch {
     // non-JSON content — treat as a new post
   }
-  if (operation) return true;
-  if (chatBudget <= 0) {
-    console.error(`[messages-out] chat budget exhausted for this task — dropped outbound message ${id}`);
-    return false;
-  }
-  chatBudget -= 1;
-  return true;
+  return !operation;
 }
 
 /**
@@ -222,10 +210,19 @@ export class NanoclawAgentMailbox extends SqliteAgentMailbox {
     else this.markScriptSkipped(ids.map((id) => ({ id, reason: 'error' })));
   }
 
-  /** Applies the per-turn chat budget before upstream's insert. */
+  /** Spends the task's chat budget before upstream's insert, which opens a transaction of its own; -1 when it is spent. */
   override async writeMessageOut(message: Parameters<MailboxOperations['writeMessageOut']>[0]): Promise<number> {
-    if (!admitChatWrite(message.id, message.kind, message.content)) return -1;
-    return super.writeMessageOut(message);
+    const post = isChatPost(message);
+    if (post && !spendChatPost()) {
+      console.error(`[messages-out] chat budget exhausted for this task — dropped outbound message ${message.id}`);
+      return -1;
+    }
+    try {
+      return await super.writeMessageOut(message);
+    } catch (err) {
+      if (post) refundChatPost();
+      throw err;
+    }
   }
 
   // Upstream declares these two as instance FIELDS, so a prototype method here

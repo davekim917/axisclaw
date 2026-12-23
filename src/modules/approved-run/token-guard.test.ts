@@ -81,6 +81,18 @@ describe('guardReservedTokens', () => {
     expect(d.notify).toHaveBeenCalledTimes(2);
   });
 
+  it('keeps a standing alert while an agent cannot be read, since it may be the one the alert is about', async () => {
+    const open = { removed: [] as string[], unremovable: [{ identifier: 'ag-open', via: 'rule "All secrets"' }] };
+    const enforce = vi
+      .fn()
+      .mockResolvedValueOnce(open)
+      .mockResolvedValueOnce({ ...clean, unreadable: [{ identifier: 'ag-open', error: 'gateway refused' }] })
+      .mockResolvedValueOnce(open);
+    const d = deps({ enforce });
+    for (let pass = 0; pass < 3; pass += 1) await guardReservedTokens(d);
+    expect(d.notify).toHaveBeenCalledTimes(1);
+  });
+
   it('retries a standing alert whose delivery failed, instead of counting it as sent', async () => {
     const notify = vi.fn(async (_title: string, _body: string) => false);
     const d = deps({
@@ -105,6 +117,23 @@ describe('guardReservedTokens', () => {
           'approved-run-a can be injected "Snowflake old name", but the only secret it should hold is "approved-run-a token"',
         ),
       ],
+    ]);
+  });
+
+  it('keeps the alert about a lane agent that cannot be read, and still reports the others', async () => {
+    const strays = vi
+      .fn()
+      .mockResolvedValueOnce([{ agent: 'approved-run-a', secret: 'Old' }])
+      .mockImplementationOnce(async (onUnreadable: (agent: string, err: unknown) => void) => {
+        onUnreadable('approved-run-a', new Error('gateway refused'));
+        return [{ agent: 'approved-run-b', secret: 'New' }];
+      })
+      .mockResolvedValueOnce([{ agent: 'approved-run-a', secret: 'Old' }]);
+    const d = deps({ strays });
+    for (let pass = 0; pass < 3; pass += 1) await guardReservedTokens(d);
+    expect(d.notify.mock.calls.map(([, body]) => /agent (\S+) can/.exec(body as string)?.[1])).toEqual([
+      'approved-run-a',
+      'approved-run-b',
     ]);
   });
 

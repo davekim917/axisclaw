@@ -12,6 +12,7 @@ import {
   TASK_LIST_DISCORD_REPOST_AFTER_MS,
   TASK_LIST_REPOST_AFTER_MS,
   TASK_LIST_STATE_KEY,
+  storedTaskListReminder,
   taskListReminder,
   type TaskItem,
   type TaskListDeps,
@@ -443,5 +444,54 @@ describe('state and reminders', () => {
     await applyTaskListUpdate(input('T', items(['A', 'done'], ['B', 'done'])), SLACK, h.deps);
     expect(taskListReminder(h.state)).toBeNull();
     expect(taskListReminder(null)).toBeNull();
+  });
+
+  const long = (name: string, status: TaskItem['status']): [string, TaskItem['status']] => [
+    `${name} ${'x'.repeat(290 - name.length)}`,
+    status,
+  ];
+  const numbered = (count: number, name: string, status: TaskItem['status']) =>
+    Array.from({ length: count }, (_, i) => long(`${name}-${i}.`, status));
+
+  it('keeps every open item of a list too long for its reminder by folding finished ones', async () => {
+    const h = harness();
+    const list = items(...numbered(10, 'finished', 'done'), ...numbered(19, 'open', 'pending'), ['Backfill', 'in_progress']);
+    await applyTaskListUpdate(input('T', list), SLACK, h.deps);
+    const reminder = taskListReminder(h.state, 7_000)!;
+    expect(reminder.length).toBeLessThanOrEqual(7_000);
+    for (let i = 0; i < 19; i++) expect(reminder).toContain(`○ open-${i}.`);
+    expect(reminder).toContain('✱ Backfill');
+    expect(reminder).toMatch(/✓ \d+ earlier items done/);
+    expect(reminder).not.toContain('did not fit');
+  });
+
+  it('cuts open items only when they alone are too long, says how many, and keeps the running one', async () => {
+    const h = harness();
+    const list = items(...numbered(5, 'finished', 'done'), ...numbered(24, 'open', 'pending'), ['Backfill', 'in_progress']);
+    await applyTaskListUpdate(input('T', list), SLACK, h.deps);
+    const reminder = taskListReminder(h.state, 4_000)!;
+    expect(reminder.length).toBeLessThanOrEqual(4_000);
+    expect(reminder).toContain('✱ Backfill');
+    expect(reminder).toContain('✓ 5 earlier items done');
+    const shown = reminder.split('○ ').length - 1;
+    expect(shown).toBeGreaterThan(5);
+    expect(reminder).toContain(`${24 - shown} more open items did not fit`);
+  });
+
+  it('tells a stored list that cannot be read from no list', () => {
+    const saved = process.env.NANOCLAW_TASK_LIST;
+    process.env.NANOCLAW_TASK_LIST = '1';
+    const store = (getState: () => { value: string } | undefined) => ({ getState, setState: () => {} });
+    try {
+      expect(storedTaskListReminder(store(() => undefined))).toBeNull();
+      expect(storedTaskListReminder(store(() => ({ value: '{"version":1' })))).toContain('could not be read');
+      const locked = store(() => {
+        throw new Error('database is locked');
+      });
+      expect(storedTaskListReminder(locked)).toContain('could not be read');
+    } finally {
+      if (saved === undefined) delete process.env.NANOCLAW_TASK_LIST;
+      else process.env.NANOCLAW_TASK_LIST = saved;
+    }
   });
 });

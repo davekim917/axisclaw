@@ -44,10 +44,15 @@ vi.mock('./agent-runner-image-check.js', async (importOriginal) => ({
 }));
 
 import { CONTAINER_IMAGE_BASE } from './config.js';
-import { readContainerConfig, writeContainerConfig } from './container-config.js';
+import { readContainerConfig, updateContainerConfig, writeContainerConfig } from './container-config.js';
 import { buildAgentGroupImage } from './container-runner.js';
 import { createAgentGroup } from './db/agent-groups.js';
-import { ensureContainerConfig, getContainerConfig, updateContainerConfigJson } from './db/container-configs.js';
+import {
+  ensureContainerConfig,
+  getContainerConfig,
+  updateContainerConfigJson,
+  updateContainerConfigScalars,
+} from './db/container-configs.js';
 import { closeDb, initMigratedTestDb } from './db/index.js';
 
 beforeEach(async () => {
@@ -129,6 +134,27 @@ describe('buildAgentGroupImage', () => {
     baseImage.id = { kind: 'inspect-error', reason: 'context deadline exceeded' };
     await expect(buildAgentGroupImage('ag-1')).rejects.toThrow('context deadline exceeded');
     expect(built.commands).toHaveLength(1);
+  });
+
+  it('puts a group back on the base image once its last package is removed', async () => {
+    await buildAgentGroupImage('ag-1');
+    await updateContainerConfigJson('ag-1', 'packages_apt', []);
+
+    await buildAgentGroupImage('ag-1');
+
+    expect(built.commands).toHaveLength(1);
+    expect(readContainerConfig('agent').imageTag).toBeUndefined();
+    expect((await getContainerConfig('ag-1'))!.image_tag).toBeNull();
+
+    // A reset that reached only one store is finished, and an image chosen by hand is not the group's to clear.
+    await updateContainerConfigScalars('ag-1', { image_tag: `${CONTAINER_IMAGE_BASE}:ag-1` });
+    await updateContainerConfig('agent', (config) => {
+      config.imageTag = 'garden-tools:7';
+    });
+    await buildAgentGroupImage('ag-1');
+    expect((await getContainerConfig('ag-1'))!.image_tag).toBeNull();
+    expect(readContainerConfig('agent').imageTag).toBe('garden-tools:7');
+    await expect(buildAgentGroupImage('ag-1')).rejects.toThrow('No packages to install');
   });
 
   it('lets the next queued build run after one fails', async () => {

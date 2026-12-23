@@ -40,21 +40,19 @@ const SCRIPT_BACKOFF_CAP_MIN = 60;
  * container, and for a group whose only wake source was the series that just
  * paused, that is never. A due row makes the sweep wake it (host-sweep.ts's
  * `dueCount > 0` branch), so the obligation lands even on an otherwise idle
- * agent. Dedup id is the series, so one pause raises one note.
+ * agent. Dedup id is the occurrence that paused the series, so each pause
+ * raises one note, a second pause of a resumed series included.
  */
-type PauseCause =
-  | { kind: 'script-fails'; scriptFails: number }
-  | { kind: 'guard-refused'; occurrenceId: string; reason: string };
+type PauseCause = { kind: 'script-fails'; scriptFails: number } | { kind: 'guard-refused'; reason: string };
 
 function notifyOwnerOfPause(
   mailbox: NanoclawMailboxSession,
   session: Session,
   seriesId: string,
+  occurrenceId: string,
   cause: PauseCause,
 ): void {
-  // A guard pause is keyed by its occurrence: a resumed script the guard refuses again pauses again, and that pause
-  // owes its own notice.
-  const id = cause.kind === 'guard-refused' ? `task-guard-paused-${cause.occurrenceId}` : `task-paused-${seriesId}`;
+  const id = `${cause.kind === 'guard-refused' ? 'task-guard-paused' : 'task-paused'}-${occurrenceId}`;
   const why =
     cause.kind === 'guard-refused'
       ? `auto-paused on its first fire refused by the command guard and is NOT running. Every retry would be ` +
@@ -168,8 +166,9 @@ export async function handleRecurrence(mailbox: NanoclawMailboxSession, session:
           mailbox,
           session,
           seriesId,
+          msg.id,
           guardReason !== undefined
-            ? { kind: 'guard-refused', occurrenceId: msg.id, reason: guardReason }
+            ? { kind: 'guard-refused', reason: guardReason }
             : { kind: 'script-fails', scriptFails },
         );
         if (guardReason !== undefined) {

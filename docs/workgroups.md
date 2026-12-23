@@ -162,6 +162,51 @@ directory enforces nothing, and the host logs a warning once per process. The
 policy sits outside the plugin clone, so re-cloning a plugin can't drop its
 scope. See `src/plugin-scopes.ts`.
 
+### Keeping the skill list short
+
+Claude Code shows an agent a list of its skills with a text for each, and caps
+that list by size. Over the cap it keeps the names and drops texts, so the
+agent can't tell when to load those skills. Two more optional keys in the same
+file keep the list under it, for every provider:
+
+```json
+{
+  "version": 1,
+  "plugins": {},
+  "skills": { "<container/skills directory>": ["<workgroup-id>"] },
+  "packs": { "<plugin directory name>": "<container/skills directory>" }
+}
+```
+
+- `skills` gives a shared container skill only to the listed workgroups. It
+  narrows a group's `skills: "all"` and an explicit list alike.
+- `packs` turns a plugin with many small skills into one entry. The plugin
+  stays mounted and readable at `/workspace/plugins/<name>`, but no walker
+  registers anything in it, so none of its skills or commands is listed and
+  none can be typed as a command. The named container skill stands for it and
+  says which file to open. No vendor clone is edited.
+
+A pack is applied only when that is safe. If the named skill doesn't exist or
+doesn't name the plugin (`metadata.requires-plugin`, below), or
+the plugin ships hooks, subagents, tool servers, tool guards or a standing
+directive, which packing would drop, the plugin stays registered as before and
+the host logs why. `bootstrap` is refused, and so is a `skills` scope on a
+pack's skill: scope the plugin.
+
+A container skill that only points into a plugin names it in its frontmatter
+(`metadata.requires-plugin`), and a group that doesn't get the plugin doesn't
+get the skill either.
+
+A policy edit applies at each group's next spawn. Legacy OpenCode reads a host
+mirror instead, which drops a pack's skills the next time it runs
+(`enable-agent-plugin.ts` on any plugin). A built-in Claude Code skill is
+narrowed in `src/skill-overrides.ts`.
+
+`scripts/enable-agent-plugin.ts` prints what a plugin adds and each group's new
+total, and warns over the cap. The daily `scripts/fleet-drift.ts` reads each
+group's newest recorded list and files an issue when a skill lost its text that
+`src/skill-overrides.ts` doesn't list by name on purpose.
+
 The codex-sync watcher (`nanoclaw-codex-sync`) runs as its own long-lived
 process. After deploying a change to these paths, restart it with
 `sudo systemctl restart nanoclaw-codex-sync`, or it keeps mirroring with the

@@ -3,15 +3,21 @@
  * `ncl secrets grant` refuse to grant a reserved token elsewhere, but a grant made straight against the vault
  * bypasses both; this removes any such grant within one interval and tells the owner. It also reports a reserved
  * agent holding any secret other than its own token, which is what a token renamed out of the naming rule looks like.
- * Everything it checks is read fresh from the vault each pass. Each pass then retries the lane's undelivered reports
- * (outbox.ts), including the removed-grant alert, whose grant is gone by the next pass and so is never seen again.
+ * Everything it checks is read fresh from the vault each pass: each agent once, and again after a grant is taken from
+ * it. Each pass then retries the lane's undelivered reports (outbox.ts), including the removed-grant alert, whose grant
+ * is gone by the next pass and so is never seen again.
  */
 import { randomUUID } from 'node:crypto';
 
 import { registerSweepDuty, registerSweepDutySource, SWEEP_DUTY_INVENTORY } from '../../host-sweep.js';
 import { log } from '../../log.js';
 import { notifyOwner } from '../../notify-owner.js';
-import { enforceReservedSecret, reservedAgentStrays, reservedVaultSecrets } from '../../onecli-secrets.js';
+import {
+  credentialReader,
+  enforceReservedSecret,
+  reservedAgentStrays,
+  reservedVaultSecrets,
+} from '../../onecli-secrets.js';
 import { deliverQueued, queueReport } from './outbox.js';
 
 const INTERVAL_MS = 10 * 60 * 1000;
@@ -22,8 +28,8 @@ export interface TokenGuardDeps {
     secret: string,
     owner: string,
     beforeRevoke: (identifier: string) => void,
-  ) => Promise<{ removed: string[]; unremovable: Array<{ identifier: string; via: string }> }>;
-  strays: () => Promise<Array<{ agent: string; secret: string }>>;
+  ) => ReturnType<typeof enforceReservedSecret>;
+  strays: (onUnreadable: (agent: string, err: unknown) => void) => ReturnType<typeof reservedAgentStrays>;
   /** Resolves true only when the owner was actually told. */
   notify: (title: string, body: string) => Promise<boolean>;
   /** Queues a one-off alert for the owner: its event is not seen again, so it must survive a failed delivery. */
@@ -69,7 +75,10 @@ export async function guardReservedTokens(deps: TokenGuardDeps): Promise<void> {
       log.warn('Approved-run token guard could not check a reserved secret', { secret, err });
       continue;
     }
-    const { removed, unremovable } = result;
+    const { removed, unremovable, unreadable } = result;
+    if (unreadable) {
+      log.warn('Approved-run token guard could not check every agent for a reserved secret', { secret, unreadable });
+    }
     if (removed.length)
       log.error('Approved-run token was granted to other agents; grants removed', { secret, owner, removed });
     const who = unremovable.map((u) => `${u.identifier} (via ${u.via})`).join(', ');
@@ -79,6 +88,8 @@ export async function guardReservedTokens(deps: TokenGuardDeps): Promise<void> {
         unremovable,
       });
     }
+    // An agent that could not be read may be the one the standing alert is about, so the alert still stands.
+    if (unreadable && !unremovable.length) continue;
     await standing(
       deps,
       `unremovable:${secret}`,
@@ -89,8 +100,12 @@ export async function guardReservedTokens(deps: TokenGuardDeps): Promise<void> {
   }
 
   let strays: Array<{ agent: string; secret: string }>;
+  const unread = new Set<string>();
   try {
-    strays = await deps.strays();
+    strays = await deps.strays((agent, err) => {
+      unread.add(agent);
+      log.warn('Approved-run token guard could not read what a lane agent holds', { agent, err });
+    });
     // eslint-disable-next-line no-catch-all/no-catch-all -- retried on the next pass
   } catch (err) {
     log.warn('Approved-run token guard could not read what the lane agents hold', { err });
@@ -99,7 +114,8 @@ export async function guardReservedTokens(deps: TokenGuardDeps): Promise<void> {
   const byAgent = new Map<string, string[]>();
   for (const { agent, secret } of strays) byAgent.set(agent, [...(byAgent.get(agent) ?? []), secret]);
   for (const subject of [...deps.sent.keys()].filter((k) => k.startsWith('stray:'))) {
-    if (!byAgent.has(subject.slice('stray:'.length))) deps.sent.delete(subject);
+    const agent = subject.slice('stray:'.length);
+    if (!byAgent.has(agent) && !unread.has(agent)) deps.sent.delete(subject);
   }
   for (const [agent, secrets] of byAgent) {
     const list = secrets.map((s) => `"${s}"`).join(', ');
@@ -127,11 +143,12 @@ function registerApprovedRunSweepDuties(): void {
       if (running || Date.now() - lastRunAt < INTERVAL_MS) return;
       running = true;
       lastRunAt = Date.now();
+      const read = credentialReader();
       // Detached: one vault listing plus a reflection read per agent must never hold the tick.
       void guardReservedTokens({
         reserved: reservedVaultSecrets,
-        enforce: enforceReservedSecret,
-        strays: reservedAgentStrays,
+        enforce: (secret, owner, beforeRevoke) => enforceReservedSecret(secret, owner, beforeRevoke, read),
+        strays: (onUnreadable) => reservedAgentStrays(read, onUnreadable),
         notify: async (title, body) => (await notifyOwner({ title, body })).code === 0,
         alert: (title, body) => queueReport(`alert-${randomUUID()}`, [{ to: 'owner', title, text: body }]),
         sent,

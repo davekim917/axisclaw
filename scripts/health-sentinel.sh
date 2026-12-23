@@ -27,7 +27,12 @@
 #  12. runaway     — a process whose parent is gone, and that no system service
 #                    runs as its main process, has averaged most of a CPU core
 #                    over a life of 2h or more; one alert per process, never a
-#                    kill
+#                    kill. It goes to data/leftover-processes.txt for the
+#                    repository Anderton (scripts/anderton-probe), and to the
+#                    owner only while no probe has read that file for an hour
+#  13. starts      — agents are woken but not started: 20 or more refusals
+#                    (START_REFUSALS_MAX) and most wakes refused, or 3 wakes
+#                    and no start at all
 #
 # Log windows are measured by BYTE OFFSET deltas stored in the state file —
 # never by log timestamps (the log has multiple writers stamping different
@@ -64,6 +69,7 @@ RECOVERY_MAX=${RECOVERY_MAX:-200}
 SWEEP_MS_MAX=${SWEEP_MS_MAX:-120000}
 DISK_MAX_PCT=${DISK_MAX_PCT:-90}
 RESTARTS_MAX=${RESTARTS_MAX:-3}
+START_REFUSALS_MAX=${START_REFUSALS_MAX:-20}
 RUNAWAY_MIN_AGE_S=${RUNAWAY_MIN_AGE_S:-7200}
 RUNAWAY_CORE_PCT=${RUNAWAY_CORE_PCT:-50}
 PROC_DIR=${PROC_DIR:-/proc}
@@ -148,6 +154,17 @@ if [ "$PREV_LOG_OFF" -gt 0 ] || [ "$PREV_ERR_OFF" -gt 0 ]; then
   if [ "$CRASHED" -ge 1 ]; then
     BREACHES+=("crashloop|$CRASHED session(s) crash-looped ${CONTAINER_CRASHES_MAX:-3}+ times in the last window — those agents are not answering")
   fi
+
+  # A start refused before its container exists never exits, so crashloop cannot
+  # see it, and the service stays active throughout. A few refusals that a retry
+  # clears are routine; most wakes refused is an outage. Compared with wakes, not
+  # starts, because "Spawning container" is logged before docker can still refuse.
+  WAKES=$(window_log | grep -c "Waking container for due messages" || true)
+  STARTS=$(window_log | grep -c "Spawning container" || true)
+  REFUSED=$(window_err | grep -cE "wakeContainer failed|Container spawn error" || true)
+  if { [ "$REFUSED" -ge "$START_REFUSALS_MAX" ] && [ $((REFUSED * 2)) -gt "$WAKES" ]; } || { [ "$WAKES" -ge 3 ] && [ "$STARTS" -eq 0 ]; }; then
+    BREACHES+=("starts|agents are not starting: $REFUSED refused, $STARTS begun, for $WAKES wake(s) in the last window — the reason is in logs/nanoclaw.error.log (wakeContainer failed, Container spawn error)")
+  fi
 fi
 
 DISK_PCT=$(df --output=pcent "$NANOCLAW_DIR/data" 2>/dev/null | tail -1 | tr -dc '0-9')
@@ -228,6 +245,8 @@ fi
 # in the user service that hosts its terminal. A terminal server with no unit of its own (tmux) may alert once if it
 # really burns that much. The command line is never reported: it can hold a secret. The key carries the start time, so
 # a reused pid is a new process.
+LEFTOVERS=()
+LEFTOVER_FILE="$NANOCLAW_DIR/data/leftover-processes.txt"
 proc_state_and_start() { # fields 3 and 22 of stat, after the parenthesised name, which can hold spaces and line breaks
   (tr '\n' ' ' <"$PROC_DIR/$1/stat" | sed 's/.*) //' | cut -d' ' -f1,20) 2>/dev/null || true
 }
@@ -260,7 +279,7 @@ if RUNAWAYS=$(ps -eo pid=,ppid=,etimes=,times=,user:32=,comm=); then
         *) MAIN=$(systemctl show "$UNIT" -p MainPID --value 2>/dev/null || true) ;;
       esac
       if [ -z "$MAIN" ]; then
-        BREACHES+=("runaway|systemd did not name the main process of $UNIT, so busy process $pid in it could not be judged")
+        LEFTOVERS+=("unjudged-$UNIT|systemd did not name the main process of $UNIT, so busy process $pid in it could not be judged")
         continue
       fi
       [ "$MAIN" != "$pid" ] || continue
@@ -269,10 +288,20 @@ if RUNAWAYS=$(ps -eo pid=,ppid=,etimes=,times=,user:32=,comm=); then
     CWD=$( (readlink -n "$PROC_DIR/$pid/cwd" || printf "not readable from here") 2>/dev/null | LC_ALL=C tr -c "[:print:]" "?")
     read -r _ STARTED_NOW <<<"$(proc_state_and_start "$pid")"
     [ "$STARTED_NOW" = "$STARTED" ] || continue
-    BREACHES+=("runaway-$pid-$STARTED|process $pid ($comm, user $user) has no parent and has used $((cpu / 3600))h$((cpu % 3600 / 60))m of CPU in the $((age / 3600))h$((age % 3600 / 60))m since it started; working directory: $CWD${UNIT:+; inside $UNIT}$DOUBT. Nothing will end it: check what it is, then stop it by pid if it is a leftover")
+    LEFTOVERS+=("runaway-$pid-$STARTED|process $pid ($comm, user $user) has no parent and has used $((cpu / 3600))h$((cpu % 3600 / 60))m of CPU in the $((age / 3600))h$((age % 3600 / 60))m since it started; working directory: $CWD${UNIT:+; inside $UNIT}$DOUBT. Nothing will end it: check what it is, then stop it by pid if it is a leftover")
   done <<<"$RUNAWAYS"
 else
-  BREACHES+=("runaway|\`ps\` failed, so a leftover process burning CPU would go unreported")
+  LEFTOVERS+=("ps-failed|\`ps\` failed, so a leftover process burning CPU would go unreported")
+fi
+if [ "${DRY_RUN:-0}" != "1" ]; then
+  { (IFS=$'\n'; echo "${LEFTOVERS[*]-}") >"$LEFTOVER_FILE.tmp" && mv -f "$LEFTOVER_FILE.tmp" "$LEFTOVER_FILE"; } ||
+    BREACHES+=("leftovers|$LEFTOVER_FILE could not be written, so the repository Anderton does not hear of ${#LEFTOVERS[@]} leftover process(es)")
+fi
+# The probe stamps each read. With no read in the last hour nobody else hears these, so the owner does.
+if [ -z "$(find "$LEFTOVER_FILE.read" -mmin -60 2>/dev/null || true)" ]; then
+  BREACHES+=("${LEFTOVERS[@]}")
+elif [ ${#LEFTOVERS[@]} -gt 0 ]; then
+  printf 'health-sentinel: for the repository Anderton: %s\n' "${LEFTOVERS[@]#*|}"
 fi
 
 # Watched sibling timers. A detector that STOPPED FIRING is invisible to

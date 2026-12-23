@@ -14,6 +14,9 @@ import { fileURLToPath } from 'node:url';
 
 const IGNORABLE_DIRT_PREFIXES = ['docs/'];
 
+/** Where the build goes. A deploy builds beside dist/, which the running service still imports from. */
+export const BUILD_DIR = process.env.BUILD_DIR || 'dist';
+
 export function isIgnorableDirtPath(filePath: string): boolean {
   if (IGNORABLE_DIRT_PREFIXES.some((prefix) => filePath.startsWith(prefix))) return true;
   if (!filePath.includes('/')) {
@@ -355,9 +358,9 @@ function readFreshness(): { head: string; originMain: string } {
 }
 
 function recordBuildStart(head: string, dirtFingerprint: string): void {
-  fs.mkdirSync('dist', { recursive: true });
-  fs.writeFileSync(path.join('dist', '.build-start-sha'), `${head}\n`);
-  fs.writeFileSync(path.join('dist', '.build-allowed-dirt-fingerprint'), dirtFingerprint);
+  fs.mkdirSync(BUILD_DIR, { recursive: true });
+  fs.writeFileSync(path.join(BUILD_DIR, '.build-start-sha'), `${head}\n`);
+  fs.writeFileSync(path.join(BUILD_DIR, '.build-allowed-dirt-fingerprint'), dirtFingerprint);
 }
 
 const realSteps: CheckBuildCleanSteps = {

@@ -112,6 +112,8 @@ forks.md
 /.lock
 
 # deploy crash-guard rollback snapshots (scripts/deploy.sh, src/deploy-crash-guard.ts)
+dist.next/
+dist.old/
 dist.pre-deploy/
 dist.failed/
 node_modules.pre-deploy/

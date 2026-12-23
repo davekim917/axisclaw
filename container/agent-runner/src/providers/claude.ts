@@ -8,11 +8,12 @@ import {
   query as sdkQuery,
   type EffortLevel,
   type HookCallback,
-  type PostToolUseHookInput,
   type PreCompactHookInput,
   type PreToolUseHookInput,
+  type SessionStartHookInput,
   type SDKResultError,
   type SDKResultSuccess,
+  type SDKAssistantMessage,
   type SdkPluginConfig,
 } from '@anthropic-ai/claude-agent-sdk';
 
@@ -25,7 +26,14 @@ import { recordRateLimitSamples, type AccountIdentity, type RateLimitSample } fr
 import { getCredentialRefusals, setCredentialRefusals } from '../modules/mailbox/session-state.js';
 import type { MemorySessionHookRegistration } from '../memory/session-hook.js';
 import { GATE_HOOK_KILL_MARGIN_S, MAX_GATE_WAIT_MS, UNNAMED_GATE_WAIT_MS } from '../gate-wait.js';
-import { appendActiveRuntimeContext } from '../runtime-context.js';
+import {
+  appendActiveRuntimeContext,
+  instructionsUpdate,
+  toldInstructions,
+  type SessionInstructions,
+  type ToldInstructions,
+  type ToldInstructionsStore,
+} from '../runtime-context.js';
 import { recordContextTokens, recordServedModel, recordSubagent } from '../turn-status.js';
 
 /**
@@ -72,6 +80,7 @@ export {
 import type {
   AgentProvider,
   AgentQuery,
+  CompactionContextPart,
   McpServerConfig,
   ProviderEvent,
   ProviderOptions,
@@ -255,12 +264,6 @@ const TASK_NOTIFICATION_EMOJI: Record<string, string> = {
 export const SUBAGENT_TOOL_NAMES = ['Agent', 'Task'] as const;
 
 /**
- * The CLI matches a plain `A|B` list by EXACT name (only other shapes compile as an unanchored regex), so this
- * cannot leak onto `TaskOutput` / `TaskStop` / `TaskCreate`.
- */
-export const SUBAGENT_TOOL_MATCHER = SUBAGENT_TOOL_NAMES.join('|');
-
-/**
  * `task_notification` also fires for auto-backgrounded Bash, whose summary is the raw command text: forward only
  * subagent work. An absent tool name is a planned task not tied to one tool, so it is forwarded.
  */
@@ -317,6 +320,13 @@ interface SDKUserMessage {
   parent_tool_use_id: null;
   session_id: string;
   uuid: ReturnType<typeof randomUUID>;
+}
+
+/** The prompts a frame says its turn has consumed. Typed from the SDK, so a bump that drops the echo fails typecheck. */
+function consumedPrompts(
+  frame: Pick<SDKResultSuccess | SDKResultError | SDKAssistantMessage, 'user_message_uuid' | 'user_message_uuids'>,
+): string[] {
+  return [...(frame.user_message_uuids ?? []), ...(frame.user_message_uuid ? [frame.user_message_uuid] : [])];
 }
 
 /**
@@ -630,6 +640,23 @@ function archiveTranscriptFile(
   }
 }
 
+/** Claude Code swaps a longer hook string for a file path and a short preview. */
+const HOOK_CONTEXT_MAX_CHARS = 10_000;
+
+function createCompactionContextHook(part: CompactionContextPart): HookCallback {
+  return async (input) => {
+    // A subagent's compaction fires this hook too, and leaves the main context as it was.
+    if ((input as SessionStartHookInput).agent_id) return {};
+    try {
+      const additionalContext = part(HOOK_CONTEXT_MAX_CHARS);
+      return additionalContext ? { hookSpecificOutput: { hookEventName: 'SessionStart', additionalContext } } : {};
+    } catch (err) {
+      log(`Compaction context not restored: ${err instanceof Error ? err.message : String(err)}`);
+      throw err;
+    }
+  };
+}
+
 export function createPreCompactHook(assistantName?: string): HookCallback {
   return async (input) => {
     const preCompact = input as PreCompactHookInput;
@@ -689,49 +716,17 @@ export const POISONED_CONTINUATION_RE = /invalid `?signature`? in `?thinking`? b
 // Never rotate on it: "not your usage limit" means the credential is fine and the server is busy.
 // Anchored on the rendered "API Error:" prefix so an agent quoting the words in prose can't trip it; the embedded
 // twin serves subagent errors wrapped in the CLI's termination template. One body for both, since drift that
-// misreads an overload as quota burns a credential slot.
+// misreads an overload as quota burns a credential slot. A 529 is in the twin alone: a turn's result carries its status,
+// and an answer can open with the same words.
 const TRANSIENT_OVERLOAD_PATTERN_BODY =
   'API Error:\\s*(?:Server is temporarily limiting requests|Request rejected \\(429\\))';
 
 export const TRANSIENT_OVERLOAD_RESULT_RE = new RegExp(`^${TRANSIENT_OVERLOAD_PATTERN_BODY}`, 'i');
 
-export const TRANSIENT_OVERLOAD_EMBEDDED_RE = new RegExp(TRANSIENT_OVERLOAD_PATTERN_BODY, 'i');
-
-/**
- * What the parent sees in place of a quota-exhausted subagent's output. It must NOT match QUOTA_EMBEDDED_RE /
- * SUBSCRIPTION_BLOCKED_EMBEDDED_RE (a re-match makes every replayed turn look exhausted again), and must not repeat
- * the SDK's "ask your admin to raise it" remediation, which the parent would relay to the user.
- */
-export const SUBAGENT_QUOTA_REPLACEMENT_TEXT =
-  '[nanoclaw] The subagent was aborted before it produced any result: the credential slot ' +
-  'it was running on stopped serving requests. The parent turn is being aborted and replayed ' +
-  'automatically on the next credential slot. This is infrastructure, not a task outcome — do ' +
-  'not report it as a finding, do not act on anything the subagent returned, and do not ask ' +
-  'anyone to change an account, billing, or plan setting.';
-
-/**
- * Flattens an untyped PostToolUse `tool_response` for the quota regexes. Never throws; depth-capped so a cyclic
- * structure can't spin.
- */
-function stringifyToolResponse(response: unknown, depth = 0): string {
-  if (response == null || depth > 4) return '';
-  if (typeof response === 'string') return response;
-  if (typeof response === 'number' || typeof response === 'boolean') return String(response);
-  if (Array.isArray(response)) return response.map((entry) => stringifyToolResponse(entry, depth + 1)).join('\n');
-  if (typeof response === 'object') {
-    const o = response as Record<string, unknown>;
-    const parts: string[] = [];
-    if (typeof o.text === 'string') parts.push(o.text);
-    if (o.content !== undefined) parts.push(stringifyToolResponse(o.content, depth + 1));
-    if (parts.length > 0) return parts.join('\n');
-    try {
-      return JSON.stringify(response) ?? '';
-    } catch {
-      return '';
-    }
-  }
-  return '';
-}
+export const TRANSIENT_OVERLOAD_EMBEDDED_RE = new RegExp(
+  `${TRANSIENT_OVERLOAD_PATTERN_BODY}|API Error:\\s*(?:Repeated )?529 Overloaded`,
+  'i',
+);
 
 // Tier 2: tier 1 matches PROSE, and new Anthropic wordings have repeatedly slipped past it and silently killed
 // rotation. Tier 2 keys off the CLI's wrapper around EVERY subagent API death (verified against claude 2.1.259):
@@ -749,10 +744,6 @@ export const AGENT_API_RATE_LIMIT_SUFFIX_RE = /\(\s*error\s+type\s+rate_limit\s*
 
 export type SubagentQuotaMarker = 'subscription_quota_exhausted' | 'subscription_access_disabled';
 
-/**
- * The one classifier both subagent surfaces run (a sync tool_response and an async task_notification summary):
- * two hand-maintained copies would drift silently.
- */
 export function classifySubagentQuotaText(text: string): SubagentQuotaMarker | null {
   if (!text) return null;
   // Tier 1 first: only it can tell an org access block from quota exhaustion.
@@ -774,11 +765,9 @@ function quotaSnippet(text: string): string {
 }
 
 /**
- * Returns the `<marker>: <snippet>` throw message when an ASYNC subagent died on quota, else null.
- *
- * The async twin of createSubagentQuotaHook: an async launch's tool_result is just "Async agent launched…", and the
- * CLI folds the later failure notification back in as a user message that auto-continues the turn, so without this
- * the parent runs on with a dead subagent and never rotates. `status === 'failed'` is strict: a completed or stopped
+ * The CLI sends this notification for a foreground subagent too, before the tool call returns. The parent would run on
+ * with a dead subagent and never rotate: a foreground one hands back its error text or part of its work as a report,
+ * and a background one's failure is folded in as a user message. `status === 'failed'` is strict: a completed or stopped
  * subagent whose summary merely QUOTES the quota string is a report, not an outage.
  */
 export function subagentQuotaFromTaskNotification(
@@ -791,54 +780,6 @@ export function subagentQuotaFromTaskNotification(
   const marker = classifySubagentQuotaText(summary);
   if (!marker) return null;
   return `${marker}: ${quotaSnippet(summary)}`;
-}
-
-/**
- * PostToolUse on the subagent tools: a subagent's quota failure returns as a tool_result inside the parent's running
- * turn, never a top-level result, so the parent would read "…ask your admin to raise it…" as an instruction.
- * The credential is fixed for the query's life, so recovery means interrupting the query and letting poll-loop's
- * rotation replay the turn. The output rewrite covers an interrupt that races the next model request.
- */
-export function createSubagentQuotaHook(options: {
-  /** Called once per detection with the full `<marker>: <text>` throw message. */
-  onDetect: (markedMessage: string) => void;
-  interrupt: () => Promise<unknown>;
-}): HookCallback {
-  return async (input) => {
-    try {
-      const i = input as PostToolUseHookInput;
-      const text = stringifyToolResponse(i.tool_response);
-      if (!text) return { continue: true };
-
-      const marker = classifySubagentQuotaText(text);
-      // No match: return NO rewrite. An identity rewrite races sibling PostToolUse hooks last-write-wins and could
-      // clobber a real redaction.
-      if (!marker) return { continue: true };
-
-      const snippet = quotaSnippet(text);
-      log(`Subagent hit ${marker} — interrupting turn so poll-loop can rotate: ${snippet}`);
-      options.onDetect(`${marker}: ${snippet}`);
-
-      try {
-        void options.interrupt()?.catch?.((err: unknown) => {
-          log(`Subagent quota interrupt failed: ${err instanceof Error ? err.message : String(err)}`);
-        });
-      } catch (err) {
-        log(`Subagent quota interrupt threw: ${err instanceof Error ? err.message : String(err)}`);
-      }
-
-      return {
-        continue: true,
-        hookSpecificOutput: {
-          hookEventName: 'PostToolUse',
-          updatedToolOutput: SUBAGENT_QUOTA_REPLACEMENT_TEXT,
-        },
-      };
-    } catch (err) {
-      log(`Subagent quota hook failed: ${err instanceof Error ? err.message : String(err)}`);
-      return { continue: true };
-    }
-  };
 }
 
 // Every CLAUDE Bash command gets /dev/null on stdin: the Claude Code Bash tool's fd 0 is a unix socket never
@@ -1722,6 +1663,8 @@ export class ClaudeProvider implements AgentProvider {
   private attemptActed = false;
   private refusedUntil = new Map<string, string>();
   private memorySessionHook?: MemorySessionHookRegistration;
+  private compactionContext: readonly CompactionContextPart[] = [];
+  private told: ToldInstructionsStore = new Map<string, ToldInstructions>();
 
   constructor(options: ProviderOptions = {}) {
     this.assistantName = options.assistantName;
@@ -1818,6 +1761,14 @@ export class ClaudeProvider implements AgentProvider {
     } catch (err) {
       log(`Failed to persist credential refusals: ${err instanceof Error ? err.message : String(err)}`);
     }
+  }
+
+  registerCompactionContext(parts: readonly CompactionContextPart[]): void {
+    this.compactionContext = parts;
+  }
+
+  registerToldInstructions(store: ToldInstructionsStore): void {
+    this.told = store;
   }
 
   registerMemorySessionHook(hook: MemorySessionHookRegistration): void {
@@ -2002,7 +1953,7 @@ export class ClaudeProvider implements AgentProvider {
       this.attemptActed = true;
     };
     const stream = new MessageStream();
-    const initialPromptId = stream.push(input.prompt);
+    const told = this.told;
     // Set by the first `session_state_changed`. Until the CLI proves it emits idle, report no queued work, so a CLI
     // without the events cannot pin a turn.
     let sessionStateSeen = false;
@@ -2039,11 +1990,45 @@ export class ClaudeProvider implements AgentProvider {
       input.effort ?? this.stickyConfig.effort ?? process.env.NANOCLAW_EFFORT_OVERRIDE ?? defaultEffortForModel(model);
     // Clamp: an effort the model doesn't support would 400 at the API.
     const effort = clampEffortForModel(model, requestedEffort);
-    const instructions = appendActiveRuntimeContext(input.systemContext?.instructions, {
-      provider: 'claude',
-      model: model ?? 'claude:cli-default',
-      effort: effort ?? null,
+    const rules = input.systemContext?.instructions;
+    const sessionInstructions = (inForce: string | undefined, atEffort: string | undefined): SessionInstructions => ({
+      rules,
+      runtime: appendActiveRuntimeContext(undefined, {
+        provider: 'claude',
+        model: inForce ?? 'claude:cli-default',
+        effort: atEffort ?? null,
+      }),
     });
+    const installed = sessionInstructions(model, effort);
+    const instructions = [installed.rules, installed.runtime].filter(Boolean).join('\n\n');
+    // The CLI replays the system prompt a session started with, so a resumed one reads a change from its next prompt.
+    let unread = input.continuation === undefined ? '' : instructionsUpdate(installed, told.get(input.continuation));
+    let carrier: string | undefined;
+    const send = (text: string): string => {
+      // A native slash command dispatches only from byte zero; the update waits for the prompt after it.
+      if (!unread || text.startsWith('/')) return stream.push(text);
+      const update = unread;
+      unread = '';
+      return (carrier = stream.push(update + text));
+    };
+    const initialPromptId = send(input.prompt);
+    let sessionId = input.continuation;
+    let recorded = false;
+    // The poll-loop announces a live change in a prompt the session may never read, so its next resume states the
+    // runtime again.
+    let runtimeInDoubt = false;
+    // What the CLI says the turn under way has consumed, and whether the model has answered in it. An answer to a prompt
+    // ahead of the carrier, or an error in the model's place, proves nothing: the next resume then states it again.
+    let turnPrompts: string[] = [];
+    let turnAnswered = false;
+    const recordTold = (): void => {
+      if (!sessionId) return;
+      recorded = true;
+      told.set(sessionId, { ...toldInstructions(installed), ...(runtimeInDoubt ? { runtime: '' } : {}) });
+    };
+    const recordIfRead = (): void => {
+      if (!recorded && !unread && turnAnswered && (!carrier || turnPrompts.includes(carrier))) recordTold();
+    };
     // ultracode is a session flag applied via the SDK control request below, not an effort value; effort is already
     // forced to xhigh when it is set.
     const ultracode = input.ultracode === true;
@@ -2080,11 +2065,6 @@ export class ClaudeProvider implements AgentProvider {
       credentialSet: usingOauth ? (process.env.NANOCLAW_OAUTH_CREDENTIAL_SET ?? null) : null,
       lane: laneForSlot(process.env.CLAUDE_CODE_OAUTH_LANES, oauthSlot),
     };
-
-    // Set when a SUBAGENT hits quota (sync PostToolUse hook or async task_notification). The credential is fixed for
-    // the query's life, so detection interrupts the query and translateEvents throws this into poll-loop's rotation
-    // catch.
-    let subagentQuotaError: string | null = null;
 
     // Passed as `options.abortController` so abort() really tears the CLI child down: stdin EOF alone was not
     // reliably observed, and an abandoned query could keep burning an exhausted credential after the replay moved on.
@@ -2173,22 +2153,10 @@ export class ClaudeProvider implements AgentProvider {
           ],
           PostToolUse: [
             { hooks: [postToolUseHook, createApprovedRunHintHook('PostToolUse')] },
-            // A sync subagent's quota exhaustion arrives only as a tool_result inside this turn, so this hook is the
-            // only place to see it (async ones land on task_notification in translateEvents).
-            {
-              matcher: SUBAGENT_TOOL_MATCHER,
-              hooks: [
-                createSubagentQuotaHook({
-                  onDetect: (marked) => {
-                    if (!subagentQuotaError) subagentQuotaError = marked;
-                  },
-                  interrupt: () => sdkResult.interrupt(),
-                }),
-              ],
-            },
           ],
           PostToolUseFailure: [{ hooks: [postToolUseHook, createApprovedRunHintHook('PostToolUseFailure')] }],
           PreCompact: [{ hooks: [createPreCompactHook(this.assistantName)] }],
+          SessionStart: [{ matcher: 'compact', hooks: this.compactionContext.map(createCompactionContextHook) }],
         },
       },
     });
@@ -2279,13 +2247,12 @@ export class ClaudeProvider implements AgentProvider {
       try {
         for await (const message of sdkResult) {
           if (aborted) return;
-          // Thrown here because a subagent's quota failure never reaches the result-branch throws below.
-          if (subagentQuotaError) throw new Error(subagentQuotaError);
           messageCount++;
 
           yield { type: 'activity' };
 
           if (message.type === 'system' && message.subtype === 'init') {
+            sessionId = message.session_id;
             yield { type: 'init', continuation: message.session_id };
           } else if (message.type === 'result') {
             pendingAssistantText = null;
@@ -2297,8 +2264,6 @@ export class ClaudeProvider implements AgentProvider {
               result?: string;
               is_error?: boolean;
               errors?: string[];
-              // Typed from the SDK so a bump that drops the echo fails typecheck
-              // instead of silently making every result unprompted.
               user_message_uuid?: (SDKResultSuccess | SDKResultError)['user_message_uuid'];
               user_message_uuids?: (SDKResultSuccess | SDKResultError)['user_message_uuids'];
               usage?: {
@@ -2312,6 +2277,7 @@ export class ClaudeProvider implements AgentProvider {
               // The SDK's own round-trip count for the turn: the `steps` signal.
               num_turns?: number;
               api_error_status?: number | null;
+              stop_reason?: string | null;
             };
             const text = m.result ?? (m.errors && m.errors.length > 0 ? m.errors.join('\n') : null);
             // Retry-path guards run FIRST: they turn error text into a throw so poll-loop retries instead of posting
@@ -2327,8 +2293,9 @@ export class ClaudeProvider implements AgentProvider {
               // The same history would fail every future turn; poll-loop's isSessionInvalid branch clears it.
               throw new Error(text);
             }
-            if (text && TRANSIENT_OVERLOAD_RESULT_RE.test(text)) {
-              throw new Error(`transient_overload: ${text}`);
+            // A 529 by its status: the CLI words it differently per route and release.
+            if ((m.is_error && m.api_error_status === 529) || (text && TRANSIENT_OVERLOAD_RESULT_RE.test(text))) {
+              throw new Error(`transient_overload: ${text ?? 'API Error: 529 Overloaded'}`);
             }
             if (isCredentialRejection(m) && recordCredentialRejection()) {
               throw Object.assign(new Error(text ?? 'Claude credential rejected'), {
@@ -2336,11 +2303,16 @@ export class ClaudeProvider implements AgentProvider {
               });
             }
             if (m.is_error !== true) clearServingSlotRefusal();
-            const answeredPrompts = stream.answer([
-              ...(m.user_message_uuids ?? []),
-              ...(m.user_message_uuid ? [m.user_message_uuid] : []),
-            ]);
+            const answeredPrompts = stream.answer(consumedPrompts(m));
             turnActive = sessionStateSeen ? stream.outstanding.size > 0 : false;
+            // Only here does the CLI name a prompt it folded into a running turn. If the turn then failed, the answer
+            // may have come before the fold.
+            if (m.is_error !== true) {
+              turnPrompts.push(...answeredPrompts);
+              recordIfRead();
+            }
+            turnPrompts = [];
+            turnAnswered = false;
             const effortHeldAllTurn = effortTransitionsThisTurn === 0;
             // Cleared BEFORE the yield: poll-loop applies settings while the generator is suspended there, so a later
             // reset would wipe transitions belonging to the NEXT turn.
@@ -2353,6 +2325,7 @@ export class ClaudeProvider implements AgentProvider {
               type: 'result',
               text,
               isError: m.is_error === true,
+              ...(m.stop_reason === 'refusal' ? { refused: true } : {}),
               // Cleared from the outstanding set before the yield, so hasQueuedWork is truthful at this result.
               answeredPrompts,
               // Only the `activeModel` entry gets effort; see providers/turn-effort.ts.
@@ -2402,30 +2375,34 @@ export class ClaudeProvider implements AgentProvider {
             const meta = message.compact_metadata;
             if (!('parent_tool_use_id' in message) || message.parent_tool_use_id == null) {
               context.compactions.push({ preTokens: meta?.pre_tokens ?? null, postTokens: meta?.post_tokens ?? null });
+              // A compaction rebuilds the system prompt from this query's own instructions, which a live change left behind.
+              recordTold();
+              unread = instructionsUpdate(sessionInstructions(activeModel, activeEffort), toldInstructions(installed));
             }
             const detail = meta?.pre_tokens ? ` (${meta.pre_tokens.toLocaleString()} tokens compacted)` : '';
             // Not a `result`: a synthetic result without a <message> block triggers the re-send nudge and the agent
             // duplicates its previous message.
             log(`Context compacted${detail}.`);
             yield { type: 'activity' };
+          } else if (message.type === 'system' && message.subtype === 'model_refusal_fallback') {
+            log(`Safety refusal (${message.scope ?? 'session'}, ${message.direction}): ${message.original_model} → ${message.fallback_model}`);
+            // A 'local' fallback answers one subagent or side call and leaves the session's model as it was.
+            if (message.scope !== 'local' && message.direction !== 'revert') {
+              yield { type: 'model_fallback', from: message.original_model, to: message.fallback_model };
+            }
           } else if (message.type === 'system' && (message as { subtype?: string }).subtype === 'task_notification') {
             const tn = message as { summary?: string; status?: string; tool_use_id?: string };
             const toolName = tn.tool_use_id ? toolNameById.get(tn.tool_use_id) : undefined;
-            // An ASYNC subagent's quota death lands here, not on the PostToolUse hook.
-            const asyncQuotaError = subagentQuotaFromTaskNotification(tn, toolName);
-            if (asyncQuotaError) {
-              if (!subagentQuotaError) subagentQuotaError = asyncQuotaError;
-              const split = asyncQuotaError.indexOf(': ');
+            // The credential is fixed for the query's life, so recovery means ending the query and letting poll-loop's
+            // rotation replay the turn.
+            const quotaError = subagentQuotaFromTaskNotification(tn, toolName);
+            if (quotaError) {
+              const split = quotaError.indexOf(': ');
               log(
-                `Subagent hit ${asyncQuotaError.slice(0, split)} — interrupting turn so poll-loop can rotate: ` +
-                  asyncQuotaError.slice(split + 2),
+                `Subagent hit ${quotaError.slice(0, split)} — interrupting turn so poll-loop can rotate: ` +
+                  quotaError.slice(split + 2),
               );
-              // Yield the label BEFORE throwing: the throw unwinds straight to poll-loop, so this is the last chance
-              // to tell the user why the turn restarted.
-              yield {
-                type: 'progress',
-                message: formatBlockquoteLabel('↻', "subagent hit the credential slot's limit — rotating and retrying"),
-              };
+              // Before the label: every yield is time in which the parent can go on with the dead subagent's report.
               try {
                 void sdkResult.interrupt()?.catch?.((err: unknown) => {
                   log(`Subagent quota interrupt failed: ${err instanceof Error ? err.message : String(err)}`);
@@ -2433,8 +2410,14 @@ export class ClaudeProvider implements AgentProvider {
               } catch (err) {
                 log(`Subagent quota interrupt threw: ${err instanceof Error ? err.message : String(err)}`);
               }
+              // Yield the label BEFORE throwing: the throw unwinds straight to poll-loop, so this is the last chance
+              // to tell the user why the turn restarted.
+              yield {
+                type: 'progress',
+                message: formatBlockquoteLabel('↻', "subagent hit the credential slot's limit — rotating and retrying"),
+              };
               // Thrown directly: an interrupted stream may never emit another message.
-              throw new Error(subagentQuotaError);
+              throw new Error(quotaError);
             }
             if (shouldForwardTaskNotification(toolName)) {
               const summary = tn.summary || 'Task notification';
@@ -2498,6 +2481,11 @@ export class ClaudeProvider implements AgentProvider {
             const topLevel = (message as { parent_tool_use_id?: string | null }).parent_tool_use_id == null;
             // Top-level only: a subagent's usage measures ITS context window, not ours.
             if (topLevel) {
+              turnPrompts.push(...consumedPrompts(message));
+              if (message.message?.model !== '<synthetic>' && !message.error && !message.aborted) {
+                turnAnswered = true;
+                recordIfRead();
+              }
               const occupancy = claudeContextOccupancy(message.message?.usage);
               recordContextTokens(occupancy);
               if (!sawMainRequest && context.compactions.length === 0 && message.message?.model !== '<synthetic>') {
@@ -2558,9 +2546,6 @@ export class ClaudeProvider implements AgentProvider {
         if (aborted) return;
         throw err;
       }
-      // Second, load-bearing gate: `interrupt()` may end the stream with no further message, so the top-of-loop check
-      // never runs again and the turn would complete silently with a dead subagent.
-      if (subagentQuotaError) throw new Error(subagentQuotaError);
       log(`Query completed after ${messageCount} SDK messages`);
     }
 
@@ -2582,7 +2567,7 @@ export class ClaudeProvider implements AgentProvider {
     return {
       push: (msg) => {
         turnActive = true;
-        return stream.push(msg);
+        return send(msg);
       },
       initialPromptId,
       // Holds the turn level while a prompt is unanswered, until its echo or the CLI's idle; there is no runner-side
@@ -2679,6 +2664,9 @@ export class ClaudeProvider implements AgentProvider {
         }
         activeEffort = clamped;
         activeRequestedEffort = requested;
+        runtimeInDoubt = true;
+        const before = sessionId ? told.get(sessionId) : undefined;
+        if (sessionId && before) told.set(sessionId, { ...before, runtime: '' });
         log(
           `applySettings (live): model=${activeModel} effort=${clamped ?? '(none)'}` +
             `${s.ultracode !== undefined ? ` ultracode=${s.ultracode}` : ''}`,

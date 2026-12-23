@@ -26,6 +26,7 @@ import { log } from '../log.js';
 import { builtInNanoclawMcpEnv } from '../nanoclaw-mcp-env.js';
 import { openCodeModelTable, resolveOpenCodeModelAlias, type OpenCodeModelTable } from '../opencode-model-aliases.js';
 import { isExcludedPluginPath, splitExcludedPlugins, type ExcludedPlugins } from '../plugin-exclusions.js';
+import { packedPlugins } from '../plugin-scopes.js';
 import { discoverPortableSkills, isModelInvocationDisabled } from '../plugin-skill-discovery.js';
 import { resolvePluginServer } from '../plugin-mcp.js';
 import { PackageApprovalError, packageSnapshots } from '../templates/plugin-package-snapshot.js';
@@ -739,7 +740,7 @@ registerProviderContainerConfig(
         : {}),
       renderMcpServers(servers, env, spawn) {
         if (!spawn) throw new Error('Missing OpenCode 2 spawn context');
-        const excluded = splitExcludedPlugins(spawn.excludePlugins);
+        const excluded = splitExcludedPlugins(spawn.excludePlugins, packedPlugins());
         if (withholdsWorkflowGuard(excluded)) throw new Error('OpenCode 2 requires the workflow guard');
         requireReadonly(spawn.mounts, layout.managed, staged.config);
         requireReadonly(spawn.mounts, RUNNER_SOURCE, agentRunnerSourcePath());

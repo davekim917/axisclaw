@@ -977,7 +977,8 @@ async function runCloneFreshnessStep(context: RepositoryContext, checkoutPath: s
         10_000,
       );
       if (originCommit && isAncestor(checkoutPath, head, originCommit)) {
-        runGitAt(checkoutPath, ['merge', '--ff-only', originCommit], 30_000);
+        // Git would replace an ignored file the origin tracks by now, and that file is the agent's own.
+        runGitAt(checkoutPath, ['merge', '--ff-only', '--no-overwrite-ignore', originCommit], 30_000);
         writeCloneMetadata(checkoutPath, {
           ...metadata,
           startCommit: runGitAt(checkoutPath, ['rev-parse', 'HEAD'], 10_000),

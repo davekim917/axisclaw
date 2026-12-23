@@ -11,7 +11,7 @@ import path from 'path';
 import { writeMessageOut } from '../db/messages-out.js';
 import { getInboundDb, getOutboundDb } from '../mailbox/sqlite/connection.js';
 import { sendMessage } from '../mcp-tools/core.js';
-import { setChatMute } from '../modules/mailbox/index.js';
+import { setChatLimit } from '../modules/mailbox/index.js';
 import { closeSessionDb, initTestSessionDb } from '../modules/mailbox/testing.js';
 import {
   CONTROLLER_SEND_BUDGET,
@@ -81,7 +81,6 @@ beforeEach(() => {
 });
 
 afterEach(() => {
-  setChatMute(false);
   closeSessionDb();
   fs.rmSync(tmp, { recursive: true, force: true });
 });
@@ -215,7 +214,7 @@ describe('controller-send budget', () => {
   });
 
   test("is separate from the model's chat budget: a muted turn does not drop controller sends", () => {
-    setChatMute(true);
+    setChatLimit(0);
     expect(enqueueSend(input()).outcome).toBe('enqueued');
     expect(rows()).toHaveLength(1);
   });

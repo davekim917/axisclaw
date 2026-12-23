@@ -1,7 +1,7 @@
 import fs from 'fs';
 import path from 'path';
 
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 
 const { TEST_ROOT } = vi.hoisted(() => ({ TEST_ROOT: uniqueTmpRoot('message-archive-read-test') }));
 
@@ -20,19 +20,21 @@ import Database from 'better-sqlite3';
 import {
   __resetArchiveConnectionForTest,
   archiveCopiesOf,
+  archiveEvidenceTerms,
   archiveMessage,
   archiveTextMatch,
+  type ArchiveRowBindings,
   ensureArchiveSchema,
   initArchiveSchema,
+  latestHumanMessage,
   writeArchiveRow,
   parseArchivePermalinks,
   queryArchiveExactLinks,
   recentConversationSenders,
-  sanitizeArchiveFtsQuery,
   searchArchiveEvidence,
   upsertArchiveMessage,
 } from './message-archive.js';
-import { archivePartitionId, archiveSearchTable } from './archive-search-index.js';
+import { archiveDedupMatch, archivePartitionId, archiveSearchTable } from './archive-search-index.js';
 
 /** Archives as the writers do, under the workgroup the central DB has the agent group in at this write. */
 function add(
@@ -81,7 +83,7 @@ afterEach(() => fs.rmSync(TEST_ROOT, { recursive: true, force: true }));
 
 describe('archive retrieval helpers', () => {
   it('removes high-frequency stop words from bounded FTS candidate generation', () => {
-    expect(sanitizeArchiveFtsQuery('Where is https://initech.example.com DNS hosted?')).toBe(
+    expect(archiveEvidenceTerms('Where is https://initech.example.com DNS hosted?').join(' OR ')).toBe(
       '"initech" OR "example" OR "dns" OR "hosted"',
     );
   });
@@ -486,6 +488,78 @@ describe('archive retrieval helpers', () => {
   });
 });
 
+describe('latestHumanMessage', () => {
+  const post = (id: string, threadId: string | null, sentAt: string) =>
+    upsertArchiveMessage(
+      {
+        id,
+        agentGroupId: 'ag-a',
+        messagingGroupId: 'mg',
+        channelType: 'discord',
+        channelName: 'room',
+        platformId: 'discord:g:c',
+        threadId,
+        role: 'user',
+        senderId: `discord:${id}`,
+        senderName: 'Operator',
+        text: id,
+        sentAt,
+      },
+      { workgroupId: null },
+    );
+
+  it('reads only the asked threads of a channel, not the whole channel', () => {
+    post('asked', 'discord:g:c:t1', '2026-07-25T00:00:01.000Z');
+    post('top', null, '2026-07-25T00:00:02.000Z');
+    for (let i = 0; i < 20; i++) post(`other-${i}`, `discord:g:c:o${i}`, '2026-07-25T00:00:03.000Z');
+
+    const prepare = vi.spyOn(Database.prototype, 'prepare');
+    const newestIn = (threads: Array<string | null>) =>
+      latestHumanMessage({
+        channelTypes: ['discord', 'discord-two'],
+        platformId: 'discord:g:c',
+        threads,
+        isBot: () => false,
+      })?.senderId;
+    const found = [newestIn(['discord:g:c:t1']), newestIn(['discord:g:c:t1', null])];
+    const queries = prepare.mock.calls.map(([sql]) => sql).filter((sql) => sql.includes('sender_is_bot'));
+    prepare.mockRestore();
+
+    expect(found).toEqual(['discord:asked', 'discord:top']);
+    const db = new Database(path.join(TEST_ROOT, 'archive.db'), { readonly: true });
+    const reads = queries.map((sql) =>
+      (
+        db.prepare(`EXPLAIN QUERY PLAN ${sql}`).all(...Array((sql.match(/\?/g) ?? []).length).fill(null)) as Array<{
+          detail: string;
+        }>
+      )
+        .map((step) => step.detail)
+        .filter((detail) => /^(SEARCH|SCAN) messages_archive/.test(detail)),
+    );
+    db.close();
+    const byThread =
+      'SEARCH messages_archive USING INDEX idx_archive_channel (channel_type=? AND platform_id=? AND thread_id=?)';
+    expect(reads).toEqual([[byThread], [byThread, byThread, byThread]]);
+  });
+
+  it.each([
+    { threads: ['discord:g:c:t1', 'discord:g:c:t1'], asked: 'discord:g:c:t1' },
+    { threads: [null, ''], asked: null },
+  ])('takes the later-written of two messages sent in the same millisecond, threads $threads', ({ threads, asked }) => {
+    post('first', threads[0]!, '2026-07-25T00:00:01.000Z');
+    post('second', threads[1]!, '2026-07-25T00:00:01.000Z');
+
+    expect(
+      latestHumanMessage({
+        channelTypes: ['discord'],
+        platformId: 'discord:g:c',
+        threads: [asked],
+        isBot: () => false,
+      })?.senderId,
+    ).toBe('discord:second');
+  });
+});
+
 describe('archive evidence candidate ordering', () => {
   // Pins the CTE tie-break in searchArchiveEvidence. 12 rows share one text, so
   // they share a bm25 score and a current_rank; candidateLimit 1 sets the inner
@@ -528,6 +602,155 @@ describe('archive evidence candidate ordering', () => {
     });
 
     expect(rows.map((r) => r.id)).toEqual(['m07']);
+  });
+});
+
+/** The whole search as one statement: what the search must find while no word is common. */
+const ONE_STATEMENT = (table: string, copies: string) => `
+  WITH hits AS MATERIALIZED (
+    SELECT rowid AS rowid, bm25(${table}, 1.0, 1.0, 0.0) AS score FROM ${table} WHERE ${table} MATCH @fts
+  ), matches AS MATERIALIZED (
+    SELECT copy.rowid AS rowid, hits.score AS score,
+           CASE WHEN (@thread IS NOT NULL AND copy.thread_id = @thread)
+                  OR (@thread IS NULL AND copy.messaging_group_id = @group AND copy.thread_id IS NULL)
+                THEN 0 ELSE 1 END AS current_rank
+      FROM hits
+      JOIN messages_archive hit_row ON hit_row.rowid = hits.rowid
+      JOIN messages_archive copy ON ${copies}
+      JOIN archive_search_rows placed ON placed.row_id = copy.rowid AND placed.partition_id = @partition
+     ORDER BY current_rank, score, copy.rowid LIMIT @limit * 8
+  )
+  SELECT a.id FROM messages_archive a JOIN matches m ON m.rowid = a.rowid
+   WHERE trim(a.text) <> trim(@current)
+   ORDER BY m.current_rank, m.score, a.sent_at DESC, a.id LIMIT @limit`;
+
+describe('archive evidence search over many messages', () => {
+  const LARGE = uniqueTmpRoot('message-archive-large');
+  const TEXTS = ['alpha', 'alpha beta', 'beta alpha alpha gamma', 'delta filler words here', 'gamma', 'alpha current'];
+  const THREADS = ['thr-1', 'thr-2', null];
+
+  function write(db: Database.Database, workgroupId: string, id: string, over: Partial<ArchiveRowBindings>): void {
+    const row: ArchiveRowBindings = {
+      id,
+      agentGroupId: `ag-${workgroupId}`,
+      messagingGroupId: 'mg',
+      channelType: 'slack',
+      channelName: null,
+      platformId: 'slack:C1',
+      threadId: 'thr-other',
+      role: 'user',
+      senderId: 'slack:U1',
+      senderName: 'Sender',
+      senderIsBot: 0,
+      text: '',
+      sentAt: '2026-01-01T00:00:00.000Z',
+      ...over,
+    };
+    writeArchiveRow(db, row, { workgroupId });
+  }
+
+  beforeAll(() => {
+    fs.mkdirSync(LARGE, { recursive: true });
+    const db = new Database(path.join(LARGE, 'archive.db'));
+    initArchiveSchema(db);
+    db.transaction(() => {
+      // Too few for a common word. A sibling bot in its own messaging group holds a copy of every second one.
+      for (let at = 0; at < 1_800; at += 1) {
+        for (const sibling of at % 2 === 0 ? ['a', 'b'] : ['a']) {
+          write(db, 'quiet', `${at}:${sibling}`, {
+            agentGroupId: `ag-${sibling}`,
+            messagingGroupId: `mg-${at % 7 === 0 ? 'renamed' : at % 5}-${sibling}`,
+            channelType: `slack-${sibling}`,
+            platformId: `slack:C${at % 5}`,
+            threadId: THREADS[at % 3]!,
+            senderId: `slack-${sibling}:U1`,
+            text: `${TEXTS[at % TEXTS.length]}${at % 4 === 0 ? ` note ${at % 11}` : ''}`,
+            sentAt: new Date(Date.UTC(2026, 0, 1) + Math.floor(at / 7) * 1_000).toISOString(),
+          });
+        }
+      }
+      // "status" is in all 2,300 and "update" in 2,200, so both are common; "zeppelin" is in three.
+      for (let at = 0; at < 2_300; at += 1) {
+        const words = ['status', at < 2_200 ? 'update' : '', [10, 20, 2_250].includes(at) ? 'zeppelin' : ''];
+        write(db, 'busy', `busy-${at}`, {
+          text: words.join(' '),
+          threadId: at === 2_299 ? 'thr-here' : 'thr-other',
+          sentAt: new Date(Date.UTC(2026, 1, 1) + at * 1_000).toISOString(),
+        });
+      }
+    })();
+    db.close();
+  }, 60_000);
+
+  afterAll(() => fs.rmSync(LARGE, { recursive: true, force: true }));
+
+  beforeEach(() => {
+    __resetArchiveConnectionForTest();
+    fs.copyFileSync(path.join(LARGE, 'archive.db'), path.join(TEST_ROOT, 'archive.db'));
+  });
+
+  it.each([
+    ['a thread', 'alpha', 'mg-1-a', 'thr-1'],
+    ['several words, one of them twice', 'alpha gamma beta alpha', 'mg-2-b', 'thr-2'],
+    ["a channel's own messages", 'alpha gamma', 'mg-3-b', null],
+    ['a messaging group that held several channels', 'alpha beta', 'mg-renamed-a', null],
+    ['a thread the archive has not seen', 'gamma delta', 'mg-1-a', 'thr-new'],
+    ['no conversation', 'alpha', null, null],
+    ['a thread, by a hyphenated word and one nobody wrote', 'filler-words dirigible alpha', 'mg-3-a', 'thr-1'],
+  ])('finds what one statement would, in the same order, in %s', (_label, query, group, thread) => {
+    const db = new Database(path.join(TEST_ROOT, 'archive.db'), { readonly: true });
+    const partition = archivePartitionId(db, 'workgroup:quiet')!;
+    const statement = db.prepare(ONE_STATEMENT(archiveSearchTable(partition), archiveDedupMatch('copy', 'hit_row')));
+    for (const candidateLimit of [3, 40, 96]) {
+      const expected = statement.pluck().all({
+        fts: `{text sender_name} : (${archiveEvidenceTerms(query).join(' OR ')})`,
+        thread,
+        group,
+        partition,
+        current: 'alpha current',
+        limit: candidateLimit,
+      });
+      const found = searchArchiveEvidence({
+        tenantKey: 'workgroup:quiet',
+        query,
+        currentMessagingGroupId: group,
+        currentThreadId: thread,
+        currentNormalizedContent: 'alpha current',
+        candidateLimit,
+      });
+      expect(found).toHaveLength(candidateLimit);
+      expect(found.map((row) => row.id)).toEqual(expected);
+    }
+    db.close();
+  });
+
+  const busy = (query: string, currentThreadId = 'thr-new') =>
+    searchArchiveEvidence({
+      tenantKey: 'workgroup:busy',
+      query,
+      currentMessagingGroupId: 'mg',
+      currentThreadId,
+      currentNormalizedContent: '',
+      candidateLimit: 3_000,
+    }).map((row) => row.id);
+
+  it('skips common words beside a telling one', () => {
+    expect(busy('zeppelin status update').sort()).toEqual(['busy-10', 'busy-20', 'busy-2250']);
+  });
+
+  it.each([
+    ['only common words', 'status update', 2_200],
+    ['one common word', 'status', 2_300],
+    ['a common word and one nobody wrote', 'status dirigible', 2_300],
+    ['a word nobody wrote', 'dirigible', 0],
+  ])('searches for the rarest word there is in a message of %s', (_label, query, found) => {
+    expect(busy(query)).toHaveLength(found);
+  });
+
+  it("still finds the thread's own messages by a common word", () => {
+    const [first, ...others] = busy('zeppelin status', 'thr-here');
+    expect(first).toBe('busy-2299');
+    expect(others.sort()).toEqual(['busy-10', 'busy-20', 'busy-2250']);
   });
 });
 

@@ -8,6 +8,7 @@ import {
   assertNotReservedIdentity,
   applyOnecliSecrets,
   assertSecretNotReserved,
+  credentialReader,
   enforceReservedSecret,
   reservedAgentStrays,
   reservedVaultSecrets,
@@ -1244,10 +1245,19 @@ function fakeVault(opts: {
   grants?: Record<string, string[]>;
   rules?: Record<string, Array<{ id: string; rule: string }>>;
   extraSecrets?: Array<{ id: string; name: string; hostPattern?: string }>;
+  extraAgents?: Array<{ id: string; name: string; identifier: string }>;
+  /** What the gateway says an agent can be injected, where the test decides; undefined answers as usual. */
+  injectable?: (agent: string) => unknown[] | undefined;
 }): { deletes: string[]; puts: string[] } {
   const grants = Object.fromEntries(Object.entries(opts.grants ?? {}).map(([k, v]) => [k, [...v]]));
   const log = { deletes: [] as string[], puts: [] as string[] };
-  const agents = { data: [...AGENT_FIXTURE.data, { id: LANE, name: 'lane', identifier: 'approved-run-acme' }] };
+  const agents = {
+    data: [
+      ...AGENT_FIXTURE.data,
+      ...(opts.extraAgents ?? []),
+      { id: LANE, name: 'lane', identifier: 'approved-run-acme' },
+    ],
+  };
   const secrets = {
     data: [...SECRET_FIXTURE.data, { id: TOKEN, name: TOKEN_NAME }, ...(opts.extraSecrets ?? [])],
   };
@@ -1267,6 +1277,8 @@ function fakeVault(opts: {
     }
     const effective = url.match(/\/v1\/agents\/([^/]+)\/effective-credentials/)?.[1];
     if (effective) {
+      const decided = opts.injectable?.(effective);
+      if (decided) return JSON.stringify({ agentId: effective, mode: 'selective', secrets: decided, connections: [] });
       const held = [
         ...(grants[effective] ?? []).map((id) => ({ id, provenance: [{ kind: 'rule', rule: { name: 'grant' } }] })),
         ...(opts.rules?.[effective] ?? []).map((r) => ({
@@ -1629,6 +1641,115 @@ describe('a reserved token', () => {
     expect(await enforceReservedSecret(TOKEN_NAME, 'approved-run-acme', () => undefined)).toEqual({
       removed: ['example-labs-codex'],
       unremovable: [{ identifier: 'example-labs-codex', via: 'rule "Every workspace secret"' }],
+    });
+  });
+
+  describe('checked with every other token in one pass', () => {
+    const OTHER = 'eeeeeeee-eeee-eeee-eeee-eeeeeeeeeeee';
+    const OTHER_NAME = 'approved-run-other token';
+    const reads = (agent: string) =>
+      mockedExec.mock.calls.filter(([, argv]) =>
+        ((argv ?? []) as string[]).join(' ').includes(`/v1/agents/${agent}/effective-credentials`),
+      ).length;
+    const failReadsOf = (agent: string, times: number) => {
+      const answer = mockedExec.getMockImplementation() as (...args: unknown[]) => unknown;
+      let left = times;
+      mockedExec.mockImplementation((bin: unknown, argv: unknown, options: unknown, callback: unknown) => {
+        const url = ((argv ?? []) as string[]).join(' ');
+        if (url.includes(`/v1/agents/${agent}/effective-credentials`) && left-- > 0) throw new Error('gateway refused');
+        return answer(bin, argv, options, callback);
+      });
+    };
+
+    test('each agent is read once for all of them, and again once a grant is taken from it', async () => {
+      const vault = fakeVault({
+        grants: { [CODEX]: [TOKEN, OTHER], [LANE]: [TOKEN, OTHER, HEX] },
+        extraSecrets: [{ id: OTHER, name: OTHER_NAME }],
+      });
+      mockedExec.mockClear();
+      const read = credentialReader();
+      const first = await enforceReservedSecret(TOKEN_NAME, 'approved-run-acme', () => undefined, read);
+      expect([reads(RETAIL), reads(CODEX)]).toEqual([1, 2]);
+      const second = await enforceReservedSecret(OTHER_NAME, 'approved-run-other', () => undefined, read);
+      expect(await reservedAgentStrays(read)).toEqual([{ agent: 'approved-run-acme', secret: 'Hex' }]);
+
+      expect([first.removed, second.removed]).toEqual([
+        ['example-labs-codex'],
+        ['example-labs-codex', 'approved-run-acme'],
+      ]);
+      expect(vault.deletes).toHaveLength(3);
+      expect([reads(RETAIL), reads(CODEX), reads(LANE)]).toEqual([1, 3, 2]);
+    });
+
+    test('an agent that cannot be read is named, and a grant held by the next one is still removed', async () => {
+      const vault = fakeVault({ grants: { [CODEX]: [TOKEN] } });
+      failReadsOf(RETAIL, 1);
+      const result = await enforceReservedSecret(TOKEN_NAME, 'approved-run-acme', () => undefined);
+      expect(result.removed).toEqual(['example-labs-codex']);
+      expect(result.unreadable).toEqual([
+        { identifier: 'example-retail', error: expect.stringContaining('gateway refused') },
+      ]);
+      expect(vault.deletes).toHaveLength(1);
+    });
+
+    test('an agent that cannot be read after its grant is removed is named, and the next one is still checked', async () => {
+      const vault = fakeVault({ grants: { [RETAIL]: [TOKEN], [CODEX]: [TOKEN] } });
+      const read = credentialReader();
+      await read(RETAIL);
+      failReadsOf(RETAIL, 1);
+      const result = await enforceReservedSecret(TOKEN_NAME, 'approved-run-acme', () => undefined, read);
+      expect(result.removed).toEqual(['example-retail', 'example-labs-codex']);
+      expect(result.unreadable?.map((agent) => agent.identifier)).toEqual(['example-retail']);
+      expect(vault.deletes).toHaveLength(2);
+    });
+
+    test.each([
+      ['an entry whose id is no secret id', { id: 'not-a-uuid', provenance: [] }],
+      ['an entry with no id', { provenance: [] }],
+      ['an entry that is nothing', null],
+      ['an entry whose rules are not a list', { id: HEX, provenance: 'grant' }],
+    ])(
+      'an answer with %s is not kept: the agent is unreadable, and is asked again for the next token',
+      async (_l, bad) => {
+        let left = 1;
+        const vault = fakeVault({
+          grants: { [RETAIL]: [OTHER] },
+          extraSecrets: [{ id: OTHER, name: OTHER_NAME }],
+          injectable: (agent) => (agent === RETAIL && left-- > 0 ? [bad] : undefined),
+        });
+        const read = credentialReader();
+        const first = await enforceReservedSecret(TOKEN_NAME, 'approved-run-acme', () => undefined, read);
+        expect(first.unreadable).toEqual([
+          { identifier: 'example-retail', error: expect.stringContaining('Malformed OneCLI effective-credentials') },
+        ]);
+        const second = await enforceReservedSecret(OTHER_NAME, 'approved-run-other', () => undefined, read);
+        expect(second).toEqual({ removed: ['example-retail'], unremovable: [] });
+        expect(vault.deletes).toHaveLength(1);
+      },
+    );
+
+    test('a lane agent that cannot be read does not hide what the next one holds', async () => {
+      const FIRST = 'fefefefe-fefe-4efe-8efe-fefefefefefe';
+      fakeVault({
+        grants: { [LANE]: [TOKEN, HEX] },
+        extraAgents: [{ id: FIRST, name: 'first', identifier: 'approved-run-first' }],
+        injectable: (agent) => (agent === FIRST ? [null] : undefined),
+      });
+      const unreadable: string[] = [];
+      expect(await reservedAgentStrays(credentialReader(), (agent) => unreadable.push(agent))).toEqual([
+        { agent: 'approved-run-acme', secret: 'Hex' },
+      ]);
+      expect(unreadable).toEqual(['approved-run-first']);
+      await expect(reservedAgentStrays()).rejects.toThrow('Malformed OneCLI effective-credentials');
+    });
+
+    test('a failed read is tried again for the next token', async () => {
+      fakeVault({ grants: { [RETAIL]: [OTHER] }, extraSecrets: [{ id: OTHER, name: OTHER_NAME }] });
+      failReadsOf(RETAIL, 1);
+      const read = credentialReader();
+      await enforceReservedSecret(TOKEN_NAME, 'approved-run-acme', () => undefined, read);
+      const second = await enforceReservedSecret(OTHER_NAME, 'approved-run-other', () => undefined, read);
+      expect(second).toEqual({ removed: ['example-retail'], unremovable: [] });
     });
   });
 

@@ -277,6 +277,20 @@ describe('agy skills', () => {
   });
 });
 
+describe('agy skills: packs', () => {
+  it('renders none of a pack’s skills, only the selected skill that stands for it', async () => {
+    writeSkill(path.join(PLUGINS_HOME, 'plugins', 'remotion-skills', 'skills', 'kit-one'), 'kit-one');
+    fs.mkdirSync(path.join(TEST_ROOT, 'data'), { recursive: true });
+    fs.writeFileSync(
+      path.join(TEST_ROOT, 'data', 'plugin-scopes.json'),
+      JSON.stringify({ version: 1, plugins: {}, packs: { 'remotion-skills': 'remotion' } }),
+    );
+    const sessionDir = newSession();
+    await getProviderContainerConfig('agy')!(ctx(sessionDir, ['remotion'], []));
+    expect(fs.readdirSync(path.join(sessionDir, '.host', 'agy-config', 'render', 'skills'))).toEqual(['remotion']);
+  });
+});
+
 describe('agy skills: quoted frontmatter names', () => {
   it('renders a skill whose frontmatter quotes its name under the decoded name', async () => {
     const dir = path.join(PLUGINS_HOME, 'plugins', 'tutor', 'skills', 'socratic-tutor');

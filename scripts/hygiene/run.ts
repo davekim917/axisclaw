@@ -252,11 +252,6 @@ interface ModelNameExemption {
 
 const MODEL_NAME_EXEMPTIONS: ModelNameExemption[] = [
   {
-    file: 'container/skills/remotion/SKILL.md',
-    names: ['gpt-4o-mini-tts'],
-    reason: 'the OpenAI text-to-speech model the skill calls for narration, not a model an agent runs on',
-  },
-  {
     file: 'container/skills/pr-review-loop/SKILL.md',
     names: [
       'opus',

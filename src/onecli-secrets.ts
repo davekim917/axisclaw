@@ -397,7 +397,7 @@ async function effectiveSecrets(agentUuid: string): Promise<Array<{ id: string; 
     throw new Error(`Malformed OneCLI effective-credentials response for agent ${agentUuid}`);
   return secrets.map((raw) => {
     const e = raw as { id?: unknown; provenance?: unknown };
-    if (typeof e?.id !== 'string') {
+    if (typeof e?.id !== 'string' || !isUuid(e.id) || !Array.isArray(e.provenance ?? [])) {
       throw new Error(`Malformed OneCLI effective-credentials response for agent ${agentUuid}`);
     }
     const rules = Array.isArray(e.provenance)
@@ -408,6 +408,23 @@ async function effectiveSecrets(agentUuid: string): Promise<Array<{ id: string; 
       : [];
     return { id: e.id, via: rules.length ? rules.join(', ') : 'an unnamed rule' };
   });
+}
+
+export type CredentialReader = (agentUuid: string, fresh?: boolean) => ReturnType<typeof effectiveSecrets>;
+
+/** Reads each agent once and answers from that until asked for a `fresh` read. A failed read is not kept. */
+export function credentialReader(): CredentialReader {
+  const reads = new Map<string, ReturnType<typeof effectiveSecrets>>();
+  return async (agentUuid, fresh = false) => {
+    const read = (!fresh && reads.get(agentUuid)) || effectiveSecrets(agentUuid);
+    reads.set(agentUuid, read);
+    try {
+      return await read;
+    } catch (err) {
+      reads.delete(agentUuid);
+      throw err;
+    }
+  };
 }
 
 /** Names (case-sensitive) or UUIDs (presence-checked) → UUIDs. Any unresolved declaration throws. */
@@ -535,14 +552,24 @@ export async function reservedVaultSecrets(): Promise<Array<{ secret: string; ow
 
 /**
  * Secrets a reserved agent can be injected other than its own token and its parts, by name. Its token renamed out of the rule
- * shows up here, since the agent still holds it under a name the rule no longer covers.
+ * shows up here, since the agent still holds it under a name the rule no longer covers. An agent that cannot be read goes
+ * to `onUnreadable` and the others are still checked; without one, it throws.
  */
-export async function reservedAgentStrays(): Promise<Array<{ agent: string; secret: string }>> {
+export async function reservedAgentStrays(
+  read: CredentialReader = credentialReader(),
+  onUnreadable: (agent: string, err: unknown) => void = (_agent, err) => {
+    throw err;
+  },
+): Promise<Array<{ agent: string; secret: string }>> {
   const byId = new Map((await loadSecrets(true)).secrets.map((s) => [s.id, s.name] as const));
   const strays: Array<{ agent: string; secret: string }> = [];
   for (const agent of await listedAgents()) {
     if (!isReservedAgent(agent.identifier)) continue;
-    for (const e of await effectiveSecrets(agent.id)) {
+    const held = await read(agent.id).catch((err: unknown) => {
+      onUnreadable(agent.identifier, err);
+      return [];
+    });
+    for (const e of held) {
       const name = byId.get(e.id) ?? e.id;
       if (reservedOwner(name) !== agent.identifier) strays.push({ agent: agent.identifier, secret: name });
     }
@@ -555,30 +582,42 @@ export async function reservedAgentStrays(): Promise<Array<{ agent: string; secr
  * is not a single-secret grant (an equipment or custom rule, a whole-pool rule) cannot be removed here, so an agent
  * still holding it comes back as `unremovable`, with the rules that grant it. `beforeRevoke` hears each other holder
  * before its grant is deleted, and a throw from it leaves the grant in place, so an exposure is never removed without
- * first being recorded. Throws (fail-closed) when the vault cannot be read.
+ * first being recorded. An agent that cannot be read comes back as `unreadable` and the others are still checked. Throws
+ * (fail-closed) when the vault's own lists cannot be read. A caller that checks several tokens shares one `read`.
  */
 export async function enforceReservedSecret(
   secretName: string,
   owner: string,
   beforeRevoke: (identifier: string) => void,
-): Promise<{ removed: string[]; unremovable: Array<{ identifier: string; via: string }> }> {
+  read: CredentialReader = credentialReader(),
+): Promise<{
+  removed: string[];
+  unremovable: Array<{ identifier: string; via: string }>;
+  unreadable?: Array<{ identifier: string; error: string }>;
+}> {
   const ids = await secretIdsNamed(secretName);
   const removed: string[] = [];
   const unremovable: Array<{ identifier: string; via: string }> = [];
+  const unreadable: Array<{ identifier: string; error: string }> = [];
   for (const agent of await listedAgents()) {
     if (agent.identifier === owner) continue;
-    if (!(await effectiveSecrets(agent.id)).some((e) => ids.has(e.id))) continue;
-    const held = (await getAgentGrants(agent.id)).secrets.map((g) => g.secretId).filter((id) => ids.has(id));
+    const orUnreadable = (err: unknown): undefined => {
+      unreadable.push({ identifier: agent.identifier, error: err instanceof Error ? err.message : String(err) });
+    };
+    if (!(await read(agent.id).catch(orUnreadable))?.some((e) => ids.has(e.id))) continue;
+    const grants = await getAgentGrants(agent.id).catch(orUnreadable);
+    if (!grants) continue;
+    const held = grants.secrets.map((g) => g.secretId).filter((id) => ids.has(id));
     if (held.length) beforeRevoke(agent.identifier);
     for (const id of held) {
       await requestViaApi('DELETE', `agents/${encodeURIComponent(agent.id)}/grants/secrets/${encodeURIComponent(id)}`);
     }
     if (held.length) removed.push(agent.identifier);
-    const still = (await effectiveSecrets(agent.id)).filter((e) => ids.has(e.id));
-    if (still.length)
+    const still = (await read(agent.id, true).catch(orUnreadable))?.filter((e) => ids.has(e.id));
+    if (still?.length)
       unremovable.push({ identifier: agent.identifier, via: [...new Set(still.map((e) => e.via))].join(', ') });
   }
-  return { removed, unremovable };
+  return { removed, unremovable, ...(unreadable.length ? { unreadable } : {}) };
 }
 
 async function applyOnecliSecretsLocked(

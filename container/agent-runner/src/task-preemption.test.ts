@@ -61,6 +61,7 @@ function provider(
     reportsToolCalls?: boolean;
     answersPushes?: 'result' | 'settled';
     failsFirstPush?: boolean;
+    failsQuery?: number;
   } = {},
 ) {
   const tools = { inFlight: [] as { tool: string; ageMs: number }[], background: false };
@@ -101,6 +102,7 @@ function provider(
           await ended;
           if (record.aborted && !opts.resultAfterAbort) return;
         }
+        if (n === opts.failsQuery) throw new Error('upstream refused the turn');
         yield { type: 'result' as const, text: `answer ${n}` };
         if (opts.answersPushes) {
           for (;;) {
@@ -154,6 +156,7 @@ async function runUntil(
     reportsToolCalls?: boolean;
     answersPushes?: 'result' | 'settled';
     failsFirstPush?: boolean;
+    failsQuery?: number;
   } = {},
 ) {
   const { provider: p, queries, tools } = provider(providerOpts);
@@ -373,11 +376,14 @@ describe("a person's message during a task run in its room", () => {
         insertRow('c1', 'chat', REPLY);
         insertRow('s1', 'chat', { ...REPLY, text: '/compact' });
       },
-      (q) => q.length >= 2,
+      (q) => q.length >= 3,
       500,
     );
 
-    expect(queries.slice(1).every((q) => !q.prompt.startsWith('<system>This message interrupted'))).toBe(true);
+    expect(queries[1]!.prompt).toContain('This message interrupted');
+    expect(queries[1]!.prompt).not.toContain('/compact');
+    expect(queries[2]!.prompt).toContain('/compact');
+    expect(queries[2]!.prompt).not.toContain('This message interrupted');
   }, 30_000);
 
   describe('the interruption note on messages pushed into the active query', () => {
@@ -385,14 +391,13 @@ describe("a person's message during a task run in its room", () => {
     const LATER = 'Thanks, that works.';
     const NOTE = 'This message interrupted';
     const AFTER = 'One more thing.';
-    // A command ends the active query; the plain message after it opens or reaches the next one.
     const thenNewQuery = (at: number) => {
-      setTimeout(() => insertRow('k9', 'chat', { ...REPLY, text: '/compact' }), at);
+      setTimeout(() => insertRow('k9', 'chat', { ...REPLY, text: '/clear' }), at);
       setTimeout(() => insertRow('c9', 'chat', { ...REPLY, text: AFTER }), at + 1_500);
     };
     const carrying = (queries: Array<{ prompt: string; pushes: string[] }>, text: string) =>
       queries.flatMap((x) => [x.prompt, ...x.pushes]).filter((t) => t.includes(text));
-    // The first batch holds a slash command, so the note is carried past it to the pushes that follow.
+    // The query that took the note fails and gives it back. A command opens the next one, so the pushes there carry it.
     const carriedPastCommand = (answersPushes?: 'result' | 'settled', failsFirstPush = false) =>
       runUntil(
         () => insertRow('d1', 'task', DISPATCH),
@@ -405,16 +410,16 @@ describe("a person's message during a task run in its room", () => {
         },
         (q) => carrying(q, AFTER).length > 0,
         500,
-        { ...(answersPushes ? { answersPushes } : {}), failsFirstPush },
+        { ...(answersPushes ? { answersPushes } : {}), failsFirstPush, failsQuery: 2 },
       );
-    const pushOf = (queries: Array<{ pushes: string[] }>, text: string) =>
-      queries[1]!.pushes.filter((t) => t.includes(text));
+    const pushOf = (queries: Array<{ pushes: string[] }>, text: string, query = 2) =>
+      queries[query]!.pushes.filter((t) => t.includes(text));
 
     it('gives it to the first plain push, and once a result answers that push, not to the next', async () => {
       const { queries } = await carriedPastCommand('result');
 
-      expect(queries).toHaveLength(3);
-      expect(queries[1]!.prompt).not.toContain(NOTE);
+      expect(queries).toHaveLength(4);
+      expect(queries[2]!.prompt).not.toContain(NOTE);
       expect(pushOf(queries, FOLLOW)).toEqual([expect.stringContaining(NOTE)]);
       expect(pushOf(queries, LATER)).toEqual([expect.not.stringContaining(NOTE)]);
       expect(carrying(queries, AFTER)).toEqual([expect.not.stringContaining(NOTE)]);
@@ -435,7 +440,7 @@ describe("a person's message during a task run in its room", () => {
       expect(pushOf(queries, LATER)).toEqual([expect.not.stringContaining(NOTE)]);
       expect(
         queries
-          .slice(2)
+          .slice(3)
           .flatMap((x) => [x.prompt, ...x.pushes])
           .filter((t) => t.includes(NOTE)),
       ).toHaveLength(1);
@@ -462,7 +467,7 @@ describe("a person's message during a task run in its room", () => {
       );
 
       expect(queries[1]!.prompt).toContain(NOTE);
-      expect(pushOf(queries, FOLLOW)).toEqual([expect.not.stringContaining(NOTE)]);
+      expect(pushOf(queries, FOLLOW, 1)).toEqual([expect.not.stringContaining(NOTE)]);
       expect(carrying(queries, AFTER)).toEqual([expect.not.stringContaining(NOTE)]);
     }, 30_000);
   });

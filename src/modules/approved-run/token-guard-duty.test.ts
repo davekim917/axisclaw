@@ -4,7 +4,8 @@ const sweep = vi.hoisted(() => ({ sources: [] as Array<() => void>, duties: [] a
 const vault = vi.hoisted(() => ({
   reservedVaultSecrets: vi.fn(),
   enforceReservedSecret: vi.fn(),
-  reservedAgentStrays: vi.fn(async () => [] as Array<{ agent: string; secret: string }>),
+  reservedAgentStrays: vi.fn(async (_read: unknown) => [] as Array<{ agent: string; secret: string }>),
+  credentialReader: vi.fn(() => ({})),
 }));
 const owner = vi.hoisted(() => ({ notifyOwner: vi.fn(async () => ({ code: 0 })) }));
 const outbox = vi.hoisted(() => ({ deliverQueued: vi.fn(async () => undefined), queueReport: vi.fn() }));
@@ -18,6 +19,7 @@ vi.mock('../../onecli-secrets.js', () => ({
   reservedVaultSecrets: vault.reservedVaultSecrets,
   enforceReservedSecret: vault.enforceReservedSecret,
   reservedAgentStrays: vault.reservedAgentStrays,
+  credentialReader: vault.credentialReader,
 }));
 vi.mock('../../notify-owner.js', () => owner);
 vi.mock('./outbox.js', () => outbox);
@@ -76,6 +78,32 @@ describe('approved-run token guard duty', () => {
     await vi.advanceTimersByTimeAsync(INTERVAL_MS);
     d.run();
     expect(vault.reservedVaultSecrets).toHaveBeenCalledTimes(2);
+  });
+
+  it('checks every token and every lane agent of a pass through one reader, and the next pass through a new one', async () => {
+    vault.reservedVaultSecrets.mockResolvedValue([
+      { secret: 'approved-run-a token', owner: 'approved-run-a' },
+      { secret: 'approved-run-b token', owner: 'approved-run-b' },
+    ]);
+    vault.enforceReservedSecret.mockReset().mockResolvedValue({ removed: [], unremovable: [] });
+    vault.reservedAgentStrays.mockClear();
+    const d = await duty();
+    for (let pass = 1; pass <= 2; pass += 1) {
+      await vi.advanceTimersByTimeAsync(INTERVAL_MS);
+      d.run();
+      await vi.waitFor(() => expect(outbox.deliverQueued).toHaveBeenCalledTimes(pass));
+    }
+    expect(vault.enforceReservedSecret).toHaveBeenCalledTimes(4);
+    expect(vault.reservedAgentStrays).toHaveBeenCalledTimes(2);
+    const [a, b, nextA, nextB] = vault.enforceReservedSecret.mock.calls.map((call) => call[3]);
+    const [strays, nextStrays] = vault.reservedAgentStrays.mock.calls.map((call) => call[0]);
+    expect(a).toBeTruthy();
+    expect(b).toBe(a);
+    expect(strays).toBe(a);
+    expect(nextA).toBeTruthy();
+    expect(nextA).not.toBe(a);
+    expect(nextB).toBe(nextA);
+    expect(nextStrays).toBe(nextA);
   });
 
   it('retries undelivered reports after each pass, even one whose vault read failed', async () => {

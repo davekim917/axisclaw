@@ -490,6 +490,36 @@ describe('writeSessionMessage re-provisions a deleted session folder', () => {
     }
   });
 
+  it('reads the earlier recall rows for a chat that goes on, and not for a scheduled run that starts fresh', async () => {
+    initSessionFolder(AG, SESS);
+    const outbound = new Database(outboundDbPath(AG, SESS));
+    outbound
+      .prepare('INSERT INTO session_state (key, value, updated_at) VALUES (?, ?, ?)')
+      .run('continuation:claude', 'claude-context-1', new Date().toISOString());
+    outbound.close();
+    const prepare = vi.spyOn(Database.prototype, 'prepare');
+    const readsDuring = async (action: () => Promise<unknown>): Promise<number> => {
+      prepare.mockClear();
+      await action();
+      return prepare.mock.calls.filter(([sql]) => /SELECT id, status, content\s.*'recall-%'/s.test(sql)).length;
+    };
+    const write = (id: string, kind: string, content: object) =>
+      writeSessionMessage(AG, SESS, {
+        id,
+        kind,
+        timestamp: '2026-07-25T00:00:00.000Z',
+        content: JSON.stringify(content),
+      });
+    try {
+      expect(await readsDuring(() => write('chat', 'chat-sdk', { text: 'Who owns deployment?' }))).toBe(1);
+
+      await write('scheduled', 'task', { prompt: 'Report who owns deployment.' });
+      expect(await readsDuring(async () => expect(await admitDueTaskContexts(AG, SESS)).toBe(1))).toBe(0);
+    } finally {
+      prepare.mockRestore();
+    }
+  });
+
   it('emits one bootstrap per provider context epoch and suppresses unchanged warm evidence', async () => {
     const memoryRoot = path.join(TEST_DATA_DIR, 'workgroups', 'reset', 'memory');
     fs.mkdirSync(path.join(memoryRoot, 'preferences'), { recursive: true });

@@ -17,6 +17,7 @@ set -uo pipefail
 SENTINEL="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/health-sentinel.sh"
 ROOT="$(mktemp -d)"
 trap 'rm -rf "$ROOT"' EXIT
+export PROC_DIR="$ROOT/proc" # never the host's own processes
 FAILED=0
 
 mkdir -p "$ROOT/data" "$ROOT/logs" "$ROOT/node_modules/.bin" "$ROOT/bin" "$ROOT/scripts"
@@ -204,6 +205,38 @@ case "$OUT" in
   *"all vitals OK"*) ok "fresh trigger inside the bound stays quiet" ;;
   *) bad "fresh trigger breached" "$OUT" ;;
 esac
+# ── starts vital ────────────────────────────────────────────────────────────
+# The host stays active while it refuses every agent start.
+starts_case() { # wakes starts refusals [refusal line] -> $OUT and state for one window holding exactly those lines
+  rm -f "$ROOT/data/health-sentinel-state.json"
+  run_sentinel # the first run only sets the window's start
+  for _ in $(seq 1 "$1"); do echo "INFO Waking container for due messages"; done >> "$ROOT/logs/nanoclaw.log"
+  for _ in $(seq 1 "$2"); do echo "INFO Spawning container"; done >> "$ROOT/logs/nanoclaw.log"
+  for _ in $(seq 1 "$3"); do echo "${4:-WARN wakeContainer failed — host-sweep will retry}"; done >> "$ROOT/logs/nanoclaw.error.log"
+  run_sentinel
+}
+for case in "101 1 100" "30 30 30" "3 0 0"; do
+  # shellcheck disable=SC2086 # three numbers
+  starts_case $case
+  case "$(cat "$ROOT/data/health-sentinel-state.json")" in
+    *'"starts"'*) ok "wakes, starts, refusals of $case breached" ;;
+    *) bad "agents not starting ($case) read as healthy" "$OUT" ;;
+  esac
+done
+starts_case 30 30 30 "ERROR Container spawn error"
+case "$(cat "$ROOT/data/health-sentinel-state.json")" in
+  *'"starts"'*) ok "starts that docker could not launch breached" ;;
+  *) bad "starts that docker could not launch read as healthy" "$OUT" ;;
+esac
+for case in "19 11 8" "60 40 25" "2 0 2" "0 0 0"; do
+  # shellcheck disable=SC2086 # three numbers
+  starts_case $case
+  case "$OUT" in
+    *"all vitals OK"*) ok "wakes, starts, refusals of $case stay quiet" ;;
+    *) bad "routine refusals ($case) breached" "$OUT" ;;
+  esac
+done
+
 # ── paused-series vital ─────────────────────────────────────────────────────
 # A pause is an absorbing state that only the 8-strike auto-pause reports. Every
 # other pause was silent until this vital: a daily briefing sat paused 12 days.
@@ -372,11 +405,15 @@ run_unjudged() { # label env...
   run_sentinel PROC_DIR="$ROOT/proc" STUB_PS="4242 1 9000 8000 me node" "$@"
   case "$(cat "$ROOT/data/health-sentinel-state.json")" in
     *'"runaway-'*) bad "$label was reported as a runaway" "$OUT" ;;
-    *'"runaway"'*) ok "$label is reported as not judged" ;;
+    *'"unjudged-ci-runner.service"'*) ok "$label is reported as not judged" ;;
     *) bad "$label read as healthy" "$OUT" ;;
   esac
 }
 run_unjudged "a failed main-process lookup" STUB_MAINPID=fail
+rm -f "$OUTBOX"/*health-sentinel*.md
+run_sentinel STUB_PS=fail
+grep -q '`ps` failed' "$OUTBOX"/*health-sentinel*.md 2>/dev/null && ok "a failed ps is told right after a process that could not be judged" \
+  || bad "a failed ps went unsaid after a process that could not be judged" "$OUT"
 
 echo "0::/user.slice/user-$(id -u).slice/user@$(id -u).service/app.slice/terminal.service" > "$ROOT/proc/4242/cgroup"
 runaway_case quiet "a user service's own main process" STUB_MAINPID=4242 STUB_PS="$USER_TREE"
@@ -440,9 +477,27 @@ esac
 rm -f "$ROOT/data/health-sentinel-state.json"
 run_sentinel STUB_PS=fail
 case "$(cat "$ROOT/data/health-sentinel-state.json")" in
-  *'"runaway"'*) ok "an unreadable process list breached (fail-closed)" ;;
+  *'"ps-failed"'*) ok "an unreadable process list breached (fail-closed)" ;;
   *) bad "a failing ps read as healthy" "$OUT" ;;
 esac
+
+# With a probe reading the list, the repository Anderton hears of a leftover and the owner does not.
+LEFTOVER_LIST="$ROOT/data/leftover-processes.txt"
+touch "$LEFTOVER_LIST.read"
+runaway_case quiet "a leftover while a probe reads the list" STUB_PS="4242 1 9000 8000 me node"
+grep -q '^runaway-4242-777|process 4242 (node, user me)' "$LEFTOVER_LIST" && ok "the list names it for the probe" \
+  || bad "the list does not name the leftover" "$(cat "$LEFTOVER_LIST")"
+runaway_case quiet "no leftover while a probe reads the list"
+grep -q . "$LEFTOVER_LIST" && bad "the list keeps a leftover that is gone" "$(cat "$LEFTOVER_LIST")" || ok "the list drops a leftover that is gone"
+mkdir "$LEFTOVER_LIST.tmp"
+rm -f "$OUTBOX"/*health-sentinel*.md
+run_sentinel STUB_PS="4242 1 9000 8000 me node"
+grep -q "does not hear of 1 leftover" "$OUTBOX"/*health-sentinel*.md 2>/dev/null && ok "a list it cannot write alerts the owner" \
+  || bad "a list it cannot write went unreported" "$OUT"
+rmdir "$LEFTOVER_LIST.tmp"
+touch -d '2 hours ago' "$LEFTOVER_LIST.read"
+runaway_case breach "a leftover no probe has read of for two hours" STUB_PS="4242 1 9000 8000 me node"
+rm "$LEFTOVER_LIST.read"
 
 # ── deploy-lag and deploy-restart ───────────────────────────────────────────
 # The fixture becomes a git repo so the vital has something to measure. There

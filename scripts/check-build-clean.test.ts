@@ -3,7 +3,7 @@ import fs from 'fs';
 import os from 'os';
 import path from 'path';
 
-import { describe, expect, it, afterEach, beforeEach } from 'vitest';
+import { describe, expect, it, afterEach, beforeEach, vi } from 'vitest';
 
 import {
   checkFreshness,
@@ -315,7 +315,7 @@ describe('scripts/check-build-clean.ts and scripts/write-build-info.ts', () => {
     execFileSync('git', ['remote', 'add', 'origin', originDir], { cwd: dir });
     fs.mkdirSync(path.join(dir, 'docs'), { recursive: true });
     fs.mkdirSync(path.join(dir, 'src'), { recursive: true });
-    fs.writeFileSync(path.join(dir, '.gitignore'), 'dist/\n');
+    fs.writeFileSync(path.join(dir, '.gitignore'), 'dist/\ndist.next/\n');
     fs.writeFileSync(path.join(dir, 'README.md'), 'hello\n');
     // docs/ must already be a tracked directory (as it is in the real repo)
     // so a later new file inside it shows up as its own porcelain line
@@ -543,6 +543,31 @@ describe('scripts/check-build-clean.ts and scripts/write-build-info.ts', () => {
   it('stamps dirty:false in BUILD_INFO.json on a fully clean tree', () => {
     runWriteInfo();
     expect(readBuildInfo().dirty).toBe(false);
+  });
+
+  it('stamps and checks the folder the build goes to, not dist/', async () => {
+    vi.stubEnv('BUILD_DIR', 'dist.next');
+    vi.resetModules();
+    try {
+      const staged = await import('./check-build-clean.js');
+      const passes = (): { ok: true } => ({ ok: true });
+      const quiet = { warn: () => undefined, error: () => undefined };
+      const check = (): number =>
+        staged.runCheckBuildClean({ env: {}, log: quiet, steps: { typecheck: passes, lint: passes } });
+      const writeInfo = () => spawnSync(tsx, [writeInfoScript], { cwd: dir, encoding: 'utf8' });
+
+      expect(inFixture(check)).toBe(0);
+      expect(writeInfo().status).toBe(0);
+      expect(fs.existsSync(path.join(dir, 'dist.next', 'BUILD_INFO.json'))).toBe(true);
+      expect(fs.readdirSync(dir)).not.toContain('dist');
+
+      execFileSync('git', ['commit', '--allow-empty', '-qm', 'peer mid-build commit'], { cwd: dir });
+      const moved = writeInfo();
+      expect(moved.status).toBe(1);
+      expect(moved.stderr).toContain('HEAD moved during the build');
+    } finally {
+      vi.unstubAllEnvs();
+    }
   });
 
   describe('HEAD-freshness guard', () => {

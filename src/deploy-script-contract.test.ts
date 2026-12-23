@@ -86,6 +86,39 @@ describe('deploy rollback shell contract', () => {
     expect(promote).not.toContain('--image');
   });
 
+  it.each<[string, string[], string]>([
+    ['a migration', ['900-add-widgets.ts'], 'src/db/migrations/900-add-widgets.ts'],
+    ['the migration list', ['index.ts'], 'src/db/migrations/index.ts'],
+    [
+      'a migration and its test',
+      ['900-add-widgets.ts', '900-add-widgets.test.ts'],
+      'src/db/migrations/900-add-widgets.ts',
+    ],
+    ['a test alone', ['900-add-widgets.test.ts'], ''],
+    ['a test fixture alone', ['__fixtures__/widgets.json'], ''],
+  ])('counts %s in a deploy as shipping migrations only when the host would run it', (_what, changed, counted) => {
+    const command = script.match(/^MIGRATION_CHANGES=\$\([\s\S]*?\)$/m)?.[0];
+    expect(command).toBeDefined();
+    const repo = fs.mkdtempSync(path.join(os.tmpdir(), 'deploy-migrations-'));
+    try {
+      const write = (file: string) => {
+        const at = path.join(repo, 'src/db/migrations', file);
+        fs.mkdirSync(path.dirname(at), { recursive: true });
+        fs.writeFileSync(at, 'changed\n');
+      };
+      const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith('GIT_')));
+      const sh = (line: string) => execFileSync('bash', ['-c', line], { cwd: repo, encoding: 'utf-8', env });
+      const commit = 'git add -A && git -c user.name=t -c user.email=t@example.invalid commit -qm change';
+      write('001-first.ts');
+      sh(`git init -q && ${commit}`);
+      changed.forEach(write);
+      sh(commit);
+      expect(sh(`PRE_COMMIT=HEAD~1\n${command}\nprintf %s "$MIGRATION_CHANGES"`)).toBe(counted);
+    } finally {
+      fs.rmSync(repo, { recursive: true, force: true });
+    }
+  });
+
   it('waits only for a marker the running service wrote (#718)', () => {
     const drainInFlight = script.match(/^drain_in_flight\(\) \{\n[\s\S]*?^\}$/m)?.[0];
     expect(drainInFlight).toBeDefined();

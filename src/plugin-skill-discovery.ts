@@ -225,7 +225,7 @@ function isUserInvocable(skillDir: string): boolean {
   return fm['user-invocable'] !== 'false';
 }
 
-function readSkillMeta(skillDir: string): Record<string, unknown> | null {
+export function readSkillMeta(skillDir: string): Record<string, unknown> | null {
   let content: string;
   try {
     content = fs.readFileSync(path.join(skillDir, 'SKILL.md'), 'utf-8');

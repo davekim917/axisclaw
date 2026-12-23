@@ -12,11 +12,11 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-import { fingerprintDirt, partitionDirt } from './check-build-clean.js';
+import { BUILD_DIR, fingerprintDirt, partitionDirt } from './check-build-clean.js';
 
-const BUILD_INFO_PATH = path.join('dist', 'BUILD_INFO.json');
-const START_SHA_PATH = path.join('dist', '.build-start-sha');
-const ALLOWED_DIRT_FINGERPRINT_PATH = path.join('dist', '.build-allowed-dirt-fingerprint');
+const BUILD_INFO_PATH = path.join(BUILD_DIR, 'BUILD_INFO.json');
+const START_SHA_PATH = path.join(BUILD_DIR, '.build-start-sha');
+const ALLOWED_DIRT_FINGERPRINT_PATH = path.join(BUILD_DIR, '.build-allowed-dirt-fingerprint');
 
 export interface PostbuildCheck {
   ok: boolean;
@@ -117,7 +117,7 @@ function main(): void {
   };
 
   fs.writeFileSync(BUILD_INFO_PATH, JSON.stringify(buildInfo, null, 2) + '\n');
-  console.log(`dist/BUILD_INFO.json written (${shortSha}${dirty ? ', dirty' : ''})`);
+  console.log(`${BUILD_INFO_PATH} written (${shortSha}${dirty ? ', dirty' : ''})`);
 }
 
 if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {

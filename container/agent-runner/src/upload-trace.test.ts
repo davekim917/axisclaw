@@ -30,7 +30,7 @@ afterEach(() => {
 });
 
 describe('isUploadTraceCommand', () => {
-  const make = (text: unknown) => ({ content: JSON.stringify({ text }) }) as MessageInRow;
+  const make = (text: unknown) => ({ kind: 'chat', trigger: 1, content: JSON.stringify({ text }) }) as MessageInRow;
 
   it('matches /upload-trace (case-insensitive, with args)', () => {
     expect(isUploadTraceCommand(make('/upload-trace'))).toBe(true);
@@ -43,7 +43,7 @@ describe('isUploadTraceCommand', () => {
     expect(isUploadTraceCommand(make('/upload'))).toBe(false);
     expect(isUploadTraceCommand(make('/upload-trace-extra'))).toBe(false);
     expect(isUploadTraceCommand(make('/clear'))).toBe(false);
-    expect(isUploadTraceCommand({ content: 'not json' } as MessageInRow)).toBe(false);
+    expect(isUploadTraceCommand({ kind: 'chat', trigger: 1, content: 'not json' } as MessageInRow)).toBe(false);
   });
 });
 

@@ -297,3 +297,24 @@ describe('an exclusion that matches nothing', () => {
     ).toEqual(discoverPortableSkills(root, { runtime: 'opencode', delivery: OPENCODE_DELIVERY, excludePlugins: none }));
   });
 });
+
+describe('a pack: mounted, but registered by no walker', () => {
+  const packed = splitExcludedPlugins(undefined, ['standalone', 'mono']);
+
+  it('is absent from the Claude plugin list, the Codex plan and the skill mirror', () => {
+    const claude = discoverPlugins(root, packed).plugins.map((p) => path.relative(root, p.path));
+    expect(claude.sort()).toEqual(['knowledge/data', 'knowledge/docs']);
+
+    const codex = planCodexPluginRegistration(root, packed)
+      .filter((p) => p.action === 'register')
+      .map((p) => p.repoName);
+    expect([...new Set(codex)]).toEqual(['knowledge']);
+
+    const mirrored = discoverPortableSkills(root, {
+      runtime: 'opencode',
+      delivery: OPENCODE_DELIVERY,
+      excludePlugins: packed,
+    }).map((s) => s.name);
+    expect(mirrored.sort()).toEqual(['data', 'docs']);
+  });
+});

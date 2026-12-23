@@ -4,6 +4,8 @@ const QUOTA_PATTERN_BODY =
 
 export const QUOTA_RESULT_RE = new RegExp(`^\\s*${QUOTA_PATTERN_BODY}`, 'i');
 export const QUOTA_EMBEDDED_RE = new RegExp(QUOTA_PATTERN_BODY, 'i');
+/** A limit of any name. Only for a call that failed without inference: a healthy agent can write such a sentence. */
+const NAMED_LIMIT_RE = /^\s*You['’]ve (?:hit|reached) your [^.\n·]{1,60}\blimit\b/i;
 
 const SUBSCRIPTION_BLOCKED_PATTERN_BODY =
   'Your (organization|org|team|admin|account) has disabled Claude( Code)?( subscription)? access\\b';
@@ -38,7 +40,10 @@ export function isPreInferenceCredentialResult(record: Record<string, unknown>):
   if (!allNumbersZero(usageRecord.output_tokens_details) || !allNumbersZero(usageRecord.server_tool_use)) return false;
   if (!allNumbersZero(record.modelUsage)) return false;
   return (
-    isCredentialRejection(record) || QUOTA_RESULT_RE.test(record.result) || SUBSCRIPTION_BLOCKED_RE.test(record.result)
+    isCredentialRejection(record) ||
+    QUOTA_RESULT_RE.test(record.result) ||
+    NAMED_LIMIT_RE.test(record.result) ||
+    SUBSCRIPTION_BLOCKED_RE.test(record.result)
   );
 }
 

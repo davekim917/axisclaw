@@ -102,7 +102,7 @@ type ProviderEvent =
 ### What the interface does NOT include
 
 - **Message formatting** — the agent-runner formats messages before passing to the provider. The provider receives a ready-to-send prompt string.
-- **Hooks** — Claude-specific. The Claude provider registers hooks internally (PreToolUse, PostToolUse, PreCompact). Other providers don't need them.
+- **Hooks** — Claude-specific. The Claude provider registers hooks internally (PreToolUse, PostToolUse, PreCompact, SessionStart). Other providers don't need them.
 - **Tool allowlists** — Claude uses `allowedTools` + `disallowedTools`. Other SDKs use their own equivalents. Each provider configures this internally.
 - **Session persistence** — the agent-runner stores one opaque `continuation` token per provider (see [Session Resume](#session-resume)) and passes it back as `QueryInput.continuation`. What it means is provider-private; Claude persists its own `.jsonl` transcript on disk keyed by the continuation (session ID).
 - **Sandbox configuration** — provider-specific. Each provider configures its own sandbox internally.
@@ -165,6 +165,7 @@ class ClaudeProvider implements AgentProvider {
           PostToolUse: [{ hooks: [postToolUseHook] }],
           PostToolUseFailure: [{ hooks: [postToolUseHook] }],
           PreCompact: [{ hooks: [createPreCompactHook(this.assistantName)] }],
+          SessionStart: [{ matcher: 'compact', hooks: this.compactionContext.map(createCompactionContextHook) }],
         },
       },
     });
@@ -189,10 +190,11 @@ class ClaudeProvider implements AgentProvider {
 SDK message (so the idle timer stays honest) and maps recognized messages to `ProviderEvent`:
 
 - `system`/`init` → `{ type: 'init', continuation: session_id }`
-- `result` → `{ type: 'result', text, isError }` — `text` is `result.result`, or the joined `result.errors[]` on error subtypes (billing/quota), so the notice still reaches the user
+- `result` → `{ type: 'result', text, isError }` — `text` is `result.result`, or the joined `result.errors[]` on error subtypes (billing/quota), so the notice still reaches the user; `refused` is set from `stop_reason: "refusal"`. An error result with `api_error_status: 529` is thrown as `transient_overload` instead, so the poll-loop waits and retries
+- `system`/`model_refusal_fallback` → `{ type: 'model_fallback', from, to }` when the session itself moved to another model after a safety refusal; the poll-loop tells the person once. The thread stays on that model until its next query
 - `system`/`api_retry` → `{ type: 'error', retryable: true }`
 - `system`/`rate_limit_event` → `{ type: 'error', retryable: false, classification: 'quota' }`
-- `system`/`compact_boundary` → `{ type: 'result', text: 'Context compacted…' }`
+- `system`/`compact_boundary` → `{ type: 'activity' }`, and an entry in the turn's `context.compactions`. Never a `result`: that made the agent send its last message again
 - `system`/`task_notification` → `{ type: 'progress', message }`
 - when the `aborted` flag is set → the generator returns immediately
 
@@ -200,6 +202,7 @@ SDK message (so the idle timer stays honest) and maps recognized messages to `Pr
 
 - `MessageStream` for async iterable input (push-based follow-ups)
 - Resume via the SDK `resume` option keyed on the stored `continuation` (the SDK session ID) — no separate resume-at cursor
+- **Changed instructions on resume**: the CLI replays the system prompt a session started with, so a new `append` alone never reaches a resumed session. `query()` compares the current instructions with what the session was last told (`told_instructions:claude` in `session_state`) and puts a difference ahead of the next prompt that is not a slash command: the whole text when the rules changed, only the Active Runtime block when just the model or effort did. OpenCode 2 uses the same helper for its Active Runtime block
 - No explicit `allowedTools` list — enumerating one only risks silently dropping a new SDK built-in the next time the CLI adds one, and the query already runs under `bypassPermissions`, so every tool the SDK surfaces (including any registered MCP server's tools) is open by default; `SDK_DISALLOWED_TOOLS` blocks SDK builtins that collide with NanoClaw's own scheduling/interaction model (CronCreate/Delete/List, ScheduleWakeup, AskUserQuestion, Enter/ExitPlanMode, Enter/ExitWorktree)
 - **PreToolUse hook** records the current tool + its declared timeout to `container_state` (so the host sweep widens its stuck tolerance while a long Bash runs) and, as defense-in-depth, blocks any `SDK_DISALLOWED_TOOLS` call that slips through. It does **not** sanitize bash env vars — there is no such hook.
 - **PostToolUse / PostToolUseFailure** hooks clear the in-flight tool
@@ -207,7 +210,8 @@ SDK message (so the idle timer stays honest) and maps recognized messages to `Pr
 - **Credentials in container shells**: a container's shell inherits all three provider credentials, whatever provider it runs on, with one exception: the Claude Code CLI deletes `CLAUDE_CODE_OAUTH_TOKEN` (not `ANTHROPIC_API_KEY`) from every child it spawns, so in a Claude-provider session signed in with an OAuth token a plain `claude -p` from the Bash tool fails with "Not logged in". The one form that works there is the tool-less review form, `claude -p --model <m> --effort <e> --safe-mode --no-session-persistence --permission-mode plan --tools '' --strict-mcp-config --output-format json [--json-schema <s>] < prompt`: `/pnpm/claude` is `container/claude-review-wrapper.sh`, which sends exactly that grammar (`parseClaudeReviewArgs`, `container/agent-runner/src/cli/claude-review-contract.ts`) to the runner's review service on the OAuth ring and passes every other form to the real CLI. It has no tools, so the prompt carries the diff and files. Plain `claude -p` keeps failing that way in that session, deliberately: making it work would start tool-bearing agents outside the runner's in-process hooks. Where the shell does hold the primary token (a task script, a Codex or OpenCode container), `/pnpm/claude` runs `claude -p` through `container/agent-runner/src/cli/claude-cycle.ts`, which moves to the next slot on a failure the API reported before any inference and never replays a run that did work. `codex exec` works as usual. Headless OpenCode is `bun /app/src/providers/opencode2-headless.ts run|models`: each call starts its own OpenCode 2 server under the container's managed policy at `/etc/opencode`, with fresh state, the gateway placeholder key and the runner's request hook; a bare `opencode2` keeps none of these. An `opencode2` container has the runner's own policy; the host stages a headless one for other providers except `opencode` 1.x, a wiki actor, or a group that excludes the workflow guard. A staging failure is logged as an error and never stops the spawn. Where there is no policy the launcher refuses, and `available` says so in advance. Beyond that, our Claude and OpenCode children strip only `MCP_HEADER_ONLY_SECRET_VARS`; Codex children strip nothing (pre-existing, tracked separately) — see `container/agent-runner/src/providers/secret-env.ts`
 - **Resource telemetry** samples cgroup v2 `memory.current`, `memory.peak`, `memory.max`, and `memory.events` every 15 seconds into `container_state`; the host sweep logs increases in `oom_kill`
 - **PreCompact** hook archives the transcript to `conversations/` before compaction
-- `maybeRotateContinuation` drops an oversized/aged transcript (default caps 12 MB / 14 days, both operator-overridable) so a cold container isn't killed reloading days of `.jsonl` before the host idle ceiling; `isSessionInvalid` clears a continuation whose transcript is gone
+- **SessionStart** hook (`compact`) puts the memory index, capabilities, destinations and live task list back inside a main-thread compaction (`registerCompactionContext`), so the next request has them. A provider without such a hook emits `compacted` instead and the poll-loop pushes the same text as a prompt; on Claude that prompt can become a turn of its own and an extra message to the person
+- `maybeRotateContinuation` drops an oversized/aged transcript (default caps 12 MB / 14 days, both operator-overridable) so a cold container isn't killed reloading days of `.jsonl` before the host idle ceiling. The first prompt after it opens with a reset notice and a recap of the thread; `isSessionInvalid` clears a continuation whose transcript is gone
 - `additionalDirectories` for multi-directory access
 
 ### Codex Provider
@@ -517,7 +521,7 @@ batches that way, but the Claude Agent SDK answered the wrapped shape with a syn
 "No response requested." stub instead of calling the API (#2555). Dropping the wrapper made
 the single-message path just the N=1 case of the same concatenation.
 
-**Command detection:** Messages starting with `/` are checked against a command list. Recognized commands bypass formatting and are passed raw to the provider (for Claude's slash command handling) or intercepted by the agent-runner (for NanoClaw-level commands like session reset).
+**Command detection:** Messages starting with `/` are checked against a command list. Recognized commands bypass formatting and are passed raw to the provider (for Claude's slash command handling) or intercepted by the agent-runner (for NanoClaw-level commands like session reset). Only a message addressed to this agent is a command, and one that opens with a file path isn't. While a turn answers a person, `/clear` and `/kill` stop it. Any other command waits until the turn and its background work are done, then opens a query of its own. A dispatched scheduled task is stopped only by `/kill` or a person's message; `/clear` waits for it too.
 
 ### Routing
 

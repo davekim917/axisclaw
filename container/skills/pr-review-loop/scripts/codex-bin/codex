@@ -19,6 +19,14 @@ launch() {
   ensure_home
   exec "$real" "$@"
 }
+# An exec run codex-exec.sh cannot take still starts without the logins it has no use for.
+launch_exec() {
+  ensure_home
+  # shellcheck source=../login-env.sh
+  . "$(dirname "$codex_exec")/login-env.sh"
+  login_env_scan || { echo "codex: refused: the environment could not be read, so its logins could not be taken out" >&2; exit 1; }
+  exec env ${login_env_drop[@]+"${login_env_drop[@]}"} "$real" "$@"
+}
 
 # The subcommand is the first word past codex's root options; lead holds those
 # options, rest what follows the subcommand.
@@ -48,7 +56,7 @@ case "$sub" in
         --config=* | --enable=* | --disable=* | --strict-config) ;;
         *)
           echo "codex: ${lead[$i]} before exec is not an exec option, so this run goes to codex directly: no usage-limit rerun and no codex-use account" >&2
-          launch "$@" ;;
+          launch_exec "$@" ;;
       esac
     done
     if [ -t 0 ] || [ ! -e /dev/stdin ]; then

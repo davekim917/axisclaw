@@ -766,19 +766,15 @@ function resolveRecallLifecycle(
       .some((row) => latestUserText(row.content).toLocaleLowerCase('en-US').startsWith('/clear'));
   if (pendingClear) hasContinuation = false;
 
-  const rows = mailbox.listRecentRecallRows(256);
   const bootstrapAlreadyQueuedOrDelivered =
     !pendingClear && mailbox.hasMatchingBootstrapRecall(excludeRecallId ?? null, provider, contextEpoch);
   const seen = new Set<string>();
-  for (const row of rows) {
-    if (row.id === excludeRecallId) continue;
+  // A fresh context has seen nothing, and parsing these rows takes over 100 ms on a long-lived session.
+  for (const row of hasContinuation ? mailbox.listRecentRecallRows(256) : []) {
+    if (row.id === excludeRecallId || (row.status !== 'completed' && row.status !== 'processing')) continue;
     const parsed = parseRecallContext(row.content);
-    if (!parsed || parsed.provider !== provider || parsed.contextEpoch !== contextEpoch) {
-      continue;
-    }
-    if (hasContinuation && (row.status === 'completed' || row.status === 'processing')) {
-      for (const fingerprint of recallFingerprints(parsed)) seen.add(fingerprint);
-    }
+    if (!parsed || parsed.provider !== provider || parsed.contextEpoch !== contextEpoch) continue;
+    for (const fingerprint of recallFingerprints(parsed)) seen.add(fingerprint);
   }
 
   return {
@@ -795,11 +791,18 @@ export async function sessionMessageExists(
   sessionId: string,
   messageId: string,
 ): Promise<boolean> {
-  // Existing-only: a replay guard must never create a session.
-  return (
-    (await withExistingMailboxSession(agentGroupId, sessionId, (mailbox) => mailbox.inboundHasMessage(messageId))) ??
-    false
-  );
+  // Existing-only: a replay guard must never create a session, and the lease below makes the session's folder.
+  if (!(await getAgentMailbox().exists(mailboxKey(agentGroupId, sessionId)))) return false;
+  // As the write does: opening under a cleanup claim throws, and the router would drop the message it asks about.
+  const lease = await acquireStorageActivityLease(sessionDir(agentGroupId, sessionId), `replay-check-${sessionId}`);
+  try {
+    return (
+      (await withExistingMailboxSession(agentGroupId, sessionId, (mailbox) => mailbox.inboundHasMessage(messageId))) ??
+      false
+    );
+  } finally {
+    await lease.release();
+  }
 }
 
 /**

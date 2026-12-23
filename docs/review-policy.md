@@ -122,8 +122,8 @@ case-insensitively and exactly, e.g. `ExampleOrg/web,ExampleOrg/data`. Set it
 in the install's `.env`: the host forwards it to every agent container it spawns
 (Claude, Codex and OpenCode alike; not the wiki-maintenance runtime), so a change reaches a container at its first
 spawn after a host restart, and at boot a malformed entry is logged at WARN and
-DMed to the owner while the list is still forwarded as written. A listed
-repo skips the file read. An entry that is not `owner/repo` matches nothing,
+DMed to the owner while the list is still forwarded as written. For a listed
+repo the file does not decide the label. An entry that is not `owner/repo` matches nothing,
 and while one is present `receipt` refuses (exit 1, nothing posted) any repo
 that neither the list nor the file opts in, since the bad entry may have meant
 it. `codex-review.sh receipt` then still takes `--reviewer` with the model id and
@@ -313,10 +313,11 @@ automated review, QA, humans using the thing.
   like any other non-destructive finding; it does not block. Example: a parser
   change that lets a force-push past the destructive-command guard blocks; a
   force-push spelling the guard never caught is recorded.
-- **Does not block — record it and merge.** Everything else, including real
-  defects that are narrow, cosmetic, adjacent, pre-existing, or hardening
-  niceties. Record the finding wherever the deployment collects them, link
-  it from the thread, resolve the thread, merge.
+- **Does not block — answer it in the PR and merge.** Everything else,
+  including real defects that are narrow, cosmetic, adjacent, pre-existing, or
+  hardening niceties. The answer in the thread is the record: resolve it and
+  merge. File an issue only when ordinary use reaches the defect and it can
+  hurt a person, a credential, data or uptime.
 - **Exception — a finding that contradicts a behavioral, security, scope, or
   test-outcome claim (passes, failures, skips, or coverage) in the PR body
   never merely gets recorded, at any severity.** Fix the code or fix the body.
@@ -332,9 +333,8 @@ automated review, QA, humans using the thing.
 State the classification in one line in the thread. An unnamed call cannot
 be overruled, and a human overruling you is the point.
 
-Every finding deferred (recorded instead of fixed) carries its reason and a
-re-raise trigger — a deferral with no trigger is a finding that quietly
-disappears.
+Every finding not fixed gets its reason in the thread, and what would make it
+worth raising again.
 
 ## Escalation is severity direction, not round count
 

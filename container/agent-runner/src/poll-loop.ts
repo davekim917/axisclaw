@@ -26,6 +26,7 @@ import { writeMessageOut } from './db/messages-out.js';
 import { getAgentMailbox } from './mailbox/index.js';
 import { touchHeartbeat } from './heartbeat.js';
 import { clearStaleProcessingAcks } from './db/container-state.js';
+import { isTaskSession } from './db/session-routing.js';
 import { activeRuntimeEffortUpdate } from './runtime-context.js';
 import {
   clearContinuation,
@@ -67,7 +68,10 @@ import {
   recordTaskPreemption,
   resetWorkContinuationForRealInbound,
   retainCompleteRecallUnits,
+  addChatLimit,
+  renewChatBudget,
   setChatLimit,
+  writeNotice,
   chatBudgetExhausted,
   setProviderTurnExecuting,
   markProviderQueryEvent,
@@ -77,6 +81,7 @@ import {
   switchStickyModel,
   setStickyUltracode,
   shouldPostInfraWarning,
+  toldInstructionsStore,
   type TurnTrigger,
 } from './modules/mailbox/index.js';
 import { retryDeferredCleanup } from './modules/mailbox/admission.js';
@@ -122,10 +127,11 @@ import {
 } from './pending-batch.js';
 import { buildSessionRecap, wrapRecap } from './session-recap.js';
 import { confirmProviderTurn, markProviderTurnUnconfirmed } from './provider-turn-completed.js';
+import { compactionReminder, compactionRestore } from './compaction-context.js';
 import { ensureFreshContextBootstrap } from './memory/bootstrap.js';
 import { isFreshContextTaskBatch, sessionHasOpenWork, startsFreshFire } from './fresh-context-task.js';
 import { preemptsTaskRun, rowsForNewQuery, rowsForQuery, waitsForOtherQuery } from './query-mode.js';
-import { loadTaskListState, markTaskListStale, taskListEnabled, taskListReminder } from './task-list.js';
+import { markTaskListStale, storedTaskListReminder, taskListEnabled } from './task-list.js';
 import { providerContract } from './providers/contract.js';
 import {
   formatInvokedSkill,
@@ -251,6 +257,11 @@ export const STALE_SESSION_NOTICE =
   '[Your saved conversation could not be resumed, so this is a fresh session and your conversation memory was ' +
   'reset. Catch up from this thread and your durable notes before acting.]\n\n';
 
+export const ROTATED_SESSION_NOTICE =
+  '[Your saved conversation grew too large or too old to resume, so this is a fresh session and your conversation ' +
+  'memory was reset. Catch up from the recap, this thread and your durable notes before acting; an abridged ' +
+  'copy may be in `conversations/`.]\n\n';
+
 export function buildWorkContinuationPrompt(task: string): string {
   return (
     `<system>You durably handed yourself this unfinished task, and it has not been done:\n${task}\n` +
@@ -284,8 +295,8 @@ function generateId(): string {
   return `msg-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
 }
 
-async function postProviderError(routing: RoutingContext, text: string): Promise<void> {
-  await writeMessageOut({
+async function postNotice(routing: RoutingContext, text: string): Promise<void> {
+  await writeNotice({
     id: generateId(),
     kind: 'chat',
     platform_id: routing.platformId,
@@ -452,11 +463,6 @@ function sanitizeOutboundFilename(filename: string): string {
   return base && base !== '.' && base !== '..' ? base : `attachment-${Date.now()}`;
 }
 
-/** Match BOTH anchors: either alone false-positives on prose that discusses the AUP. */
-export function isAupRefusal(text: string): boolean {
-  return text.includes('Claude Code is unable to respond') && text.includes('anthropic.com/legal/aup');
-}
-
 export interface PollLoopConfig {
   provider: AgentProvider;
   /**
@@ -513,17 +519,20 @@ async function checkpointTurnEnd(
  */
 export async function runPollLoop(config: PollLoopConfig): Promise<void> {
   const runnerId = randomUUID();
-  const processQueryFallbackOptions = {
+  const compaction = compactionRestore(config.providerName);
+  config.provider.registerCompactionContext?.(compaction.parts);
+  const processQueryOptions = {
     ignoreTaskFlagIntents: config.providerFallbackActive === true,
     providerFallbackActive: config.providerFallbackActive === true,
+    settleCompactionEpoch: compaction.settleEpoch,
   };
+  config.provider.registerToldInstructions?.(toldInstructionsStore(config.providerName));
   const autosaveWorktrees = config.autosaveWorktrees ?? autoCommitDirtyWorktrees;
   const idleSuppressedContinuationIds = new Set<string>();
   // The task fires the last preemption ended, named once to the person's own turn. In memory only: nothing resumes.
   let lastInterruption: { fires: string[]; at: string } | undefined;
   const interruptedTaskNote = (keep: MessageInRow[], routing: RoutingContext): string => {
-    // Never ahead of a slash command, which dispatches only when it starts the prompt: the note waits for a plain message.
-    if (!lastInterruption || routing.taskRun || !keep.some(preemptsTaskRun) || keep.some(isRunnerCommand)) return '';
+    if (!lastInterruption || routing.taskRun || !keep.some(preemptsTaskRun)) return '';
     return interruptionNote(lastInterruption.fires, lastInterruption.at);
   };
   // One prompt at a time carries the note: it is reserved when given, spent when a result consumes that prompt, and
@@ -554,6 +563,13 @@ export async function runPollLoop(config: PollLoopConfig): Promise<void> {
   // a Codex thread id never gets handed to Claude or vice versa.
   let continuation: string | undefined = migrateLegacyContinuation(config.providerName);
   let freshContextBootstrapRequired = continuation === undefined;
+  let rotationNotice = '';
+  const withRotationNotice = (prompt: string): string => {
+    const notice = rotationNotice;
+    rotationNotice = '';
+    if (!notice) return prompt;
+    return prompt.startsWith('/') ? `${prompt}\n\n${notice.trimEnd()}` : notice + prompt;
+  };
 
   // Before resuming, drop a session whose on-disk transcript has grown too
   // large/old to cold-resume within the host's idle ceiling. Without this a
@@ -566,6 +582,8 @@ export async function runPollLoop(config: PollLoopConfig): Promise<void> {
       resetProviderContext(config.providerName);
       continuation = undefined;
       freshContextBootstrapRequired = true;
+      const recap = buildSessionRecap();
+      rotationNotice = ROTATED_SESSION_NOTICE + (recap ? wrapRecap(recap, 'session-rotated') : '');
     }
   }
 
@@ -625,6 +643,7 @@ export async function runPollLoop(config: PollLoopConfig): Promise<void> {
       await sleep(POLL_INTERVAL_MS, config.signal);
       continue;
     }
+    compaction.settleEpoch();
     // isFirstPoll: on_wake rows fire only on a fresh container's first poll, except an idle provider_fallback_return
     // notice stays eligible across all polls of a primary container (still gated on_wake=0 on fallback containers).
     const rawPending = pollableRows(
@@ -676,10 +695,11 @@ export async function runPollLoop(config: PollLoopConfig): Promise<void> {
           const sourceMessage = runningWork.source_message_id ? getMessageIn(runningWork.source_message_id) : undefined;
           const sourceBatch = sourceMessage ? [sourceMessage] : [];
           const routing = extractRouting(sourceBatch);
-          const prompt = buildWorkContinuationPrompt(runningWork.task);
+          const prompt = withRotationNotice(buildWorkContinuationPrompt(runningWork.task));
           // Budget inherits from the continuation's source row; with no source
-          // row keep the current one, so an empty batch never lifts a mute/cap.
+          // row the limit in force holds, so an empty batch never lifts a mute/cap.
           if (sourceBatch.length > 0) applyChatBudget(sourceBatch);
+          else renewChatBudget();
           const settings = applyFlagBatch([], routing, config.providerName);
           log(`Resuming durable continuation: ${runningWork.task.slice(0, 120)}`);
           config.provider.resetRotationCycle?.();
@@ -720,7 +740,7 @@ export async function runPollLoop(config: PollLoopConfig): Promise<void> {
               'continuation',
               undefined,
               {
-                ...processQueryFallbackOptions,
+                ...processQueryOptions,
                 interruptionNote: interruptionNoteOption,
                 onPreempt: (preemption) => {
                   preempted = preemption;
@@ -768,7 +788,7 @@ export async function runPollLoop(config: PollLoopConfig): Promise<void> {
             idleSuppressedContinuationIds.add(runningWork.id);
             log(`Durable continuation paused after query error: ${errorText(err)}`);
             if (err instanceof ProviderRequestRejectedError) {
-              await postProviderError(routing, `Error: ${err.message}`);
+              await postNotice(routing, `Error: ${err.message}`);
             }
             return undefined;
           };
@@ -818,20 +838,16 @@ export async function runPollLoop(config: PollLoopConfig): Promise<void> {
       continue;
     }
 
-    let routing = extractRouting(messages);
-    const savedWork = getWorkContinuation();
-    if (!routing.platformId && savedWork?.source_message_id && isContinuationRecoveryBatch(messages)) {
+    const routingOf = (batch: MessageInRow[]): RoutingContext => {
+      const own = extractRouting(batch);
+      const savedWork = getWorkContinuation();
+      if (own.platformId || !savedWork?.source_message_id || !isContinuationRecoveryBatch(batch)) return own;
       const sourceMessage = getMessageIn(savedWork.source_message_id);
-      if (sourceMessage) {
-        const sourceRouting = extractRouting([sourceMessage]);
-        routing = {
-          ...sourceRouting,
-          quietStatus: routing.quietStatus,
-          taskRun: routing.taskRun,
-          selfWake: routing.selfWake,
-        };
-      }
-    }
+      if (!sourceMessage) return own;
+      const { quietStatus, taskRun, selfWake } = own;
+      return { ...extractRouting([sourceMessage]), quietStatus, taskRun, selfWake };
+    };
+    let routing = routingOf(messages);
 
     // Command handling: the host router gates filtered and unauthorized
     // admin commands before they reach the container. The runner handles
@@ -839,22 +855,21 @@ export async function runPollLoop(config: PollLoopConfig): Promise<void> {
     let normalMessages: MessageInRow[] = [];
     const commandIds: string[] = [];
     const stops: MessageInRow[] = [];
+    // Whatever limit the last run left. A batch without a command leaves that limit alone: its continuation may need it.
+    const answerCommand = async (text: string) => {
+      applyChatBudget([]);
+      await postNotice(routing, text);
+    };
 
     for (const msg of messages) {
-      if ((msg.kind === 'chat' || msg.kind === 'chat-sdk') && isClearCommand(msg)) {
+      if (isClearCommand(msg)) {
         log('Clearing session (resetting continuation)');
         continuation = undefined;
         resetProviderContext(config.providerName);
         freshContextBootstrapRequired = true;
+        rotationNotice = '';
         if (taskListEnabled()) markTaskListStale(getAgentMailbox().operations);
-        await writeMessageOut({
-          id: generateId(),
-          kind: 'chat',
-          platform_id: routing.platformId,
-          channel_type: routing.channelType,
-          thread_id: routing.threadId,
-          content: JSON.stringify({ text: 'Session cleared.' }),
-        });
+        await answerCommand('Session cleared.');
         commandIds.push(msg.id);
         continue;
       }
@@ -863,27 +878,13 @@ export async function runPollLoop(config: PollLoopConfig): Promise<void> {
         lastInterruption = undefined;
         log('Work stopped');
         stops.push(msg);
-        await writeMessageOut({
-          id: generateId(),
-          kind: 'chat',
-          platform_id: routing.platformId,
-          channel_type: routing.channelType,
-          thread_id: routing.threadId,
-          content: JSON.stringify({ text: stopped.note }),
-        });
+        await answerCommand(stopped.note);
         commandIds.push(msg.id);
         continue;
       }
-      if ((msg.kind === 'chat' || msg.kind === 'chat-sdk') && isUploadTraceCommand(msg)) {
+      if (isUploadTraceCommand(msg)) {
         log('Uploading session trace to Hugging Face');
-        await writeMessageOut({
-          id: generateId(),
-          kind: 'chat',
-          platform_id: routing.platformId,
-          channel_type: routing.channelType,
-          thread_id: routing.threadId,
-          content: JSON.stringify({ text: uploadTrace() }),
-        });
+        await answerCommand(uploadTrace());
         commandIds.push(msg.id);
         continue;
       }
@@ -896,7 +897,7 @@ export async function runPollLoop(config: PollLoopConfig): Promise<void> {
       normalMessages = split.now;
     }
     // Recall pairs survive command admission together or not at all.
-    normalMessages = retainCompleteRecallPairs(messages, normalMessages);
+    normalMessages = retainCompleteRecallPairs(messages, untilNextCommand(normalMessages));
 
     if (commandIds.length > 0) {
       markCompleted(commandIds);
@@ -906,6 +907,8 @@ export async function runPollLoop(config: PollLoopConfig): Promise<void> {
       log(`All ${messages.length} message(s) were commands, skipping query`);
       continue;
     }
+
+    routing = routingOf(normalMessages);
 
     // Pre-task scripts: for any task rows with a `script`, run it before the
     // provider call. Scripts returning wakeAgent=false (or erroring) gate
@@ -990,7 +993,10 @@ export async function runPollLoop(config: PollLoopConfig): Promise<void> {
     // Format messages: passthrough commands get raw text (only if the
     // provider natively handles slash commands), others get XML.
     // A fresh scheduled fire resets like /clear, without its chat notice.
-    const freshFire = continuation !== undefined && startsFreshFire(keep);
+    const startsFresh = startsFreshFire(keep);
+    // Such a fire carries nothing over from the session before it, rotated or not.
+    if (startsFresh) rotationNotice = '';
+    const freshFire = continuation !== undefined && startsFresh;
     if (freshFire) {
       log('Fresh-context task fire: not resuming the stored session');
       continuation = undefined;
@@ -998,12 +1004,12 @@ export async function runPollLoop(config: PollLoopConfig): Promise<void> {
       freshContextBootstrapRequired = true;
     }
     const batchNote = interruptionNoteOption.take(keep, routing);
-    const formattedPrompt = batchNote + formatTurnPrompt(keep, config.provider, config.providerName);
+    const formattedPrompt = withRotationNotice(
+      batchNote + formatTurnPrompt(keep, config.provider, config.providerName),
+    );
     // A reset that is not /clear keeps the work going, so it restores the task list.
     const listReminder =
-      freshContextBootstrapRequired && taskListEnabled()
-        ? taskListReminder(loadTaskListState(getAgentMailbox().operations))
-        : null;
+      freshContextBootstrapRequired ? storedTaskListReminder(getAgentMailbox().operations) : null;
     const prompt = freshContextBootstrapRequired
       ? ensureFreshContextBootstrap(listReminder ? `${listReminder}\n\n${formattedPrompt}` : formattedPrompt)
       : formattedPrompt;
@@ -1045,8 +1051,12 @@ export async function runPollLoop(config: PollLoopConfig): Promise<void> {
     let deferredForRepositoryBarrier = false;
     let deferredAdmission = false;
     let preempted: QueryResult['preempted'];
+    let openingAnswered = false;
     const preemptOptions = {
-      ...processQueryFallbackOptions,
+      ...processQueryOptions,
+      onOpeningAnswered: () => {
+        openingAnswered = true;
+      },
       interruptionNote: { ...interruptionNoteOption, initial: batchNote !== '' },
       onPreempt: (preemption: NonNullable<QueryResult['preempted']>) => {
         preempted = preemption;
@@ -1149,11 +1159,14 @@ export async function runPollLoop(config: PollLoopConfig): Promise<void> {
       // exhausted credential. abort() is idempotent.
       query.abort();
       // Retries resume the session the first attempt stored at `init` (whether a fresh fire or a new chat session).
-      if (continuation === undefined) continuation = getContinuation(config.providerName);
+      if (continuation === undefined || openingAnswered)
+        continuation = getContinuation(config.providerName) ?? continuation;
       const pausedWork = getWorkContinuation();
       if (pausedWork?.phase === 'queued') idleSuppressedContinuationIds.add(pausedWork.id);
 
-      let recovered = false;
+      // The retries below resend the opening batch. Once that has its answer, the message that failed is left to the next
+      // query, where it is the opening batch.
+      let recovered = openingAnswered;
       let requestRejection = err instanceof ProviderRequestRejectedError ? err : null;
       const canRecoverInTurn = (): boolean => {
         if (deferredForRepositoryBarrier) return false;
@@ -1228,6 +1241,14 @@ export async function runPollLoop(config: PollLoopConfig): Promise<void> {
           }
         } catch (retryErr) {
           retryQuery?.abort();
+          if (openingAnswered) {
+            log(
+              `Retry failed after its batch was answered: ` +
+                `${retryErr instanceof Error ? retryErr.message : String(retryErr)}`,
+            );
+            continuation = getContinuation(config.providerName) ?? continuation;
+            return;
+          }
           if (retryErr instanceof ProviderRequestRejectedError) requestRejection = retryErr;
           throw retryErr;
         }
@@ -1521,7 +1542,7 @@ export async function runPollLoop(config: PollLoopConfig): Promise<void> {
                 ? `⚠️ Turn ended with an error: ${err.message}. I'll pick up from your next message.`
                 : `Error: ${errMsg}`;
         if (!isInfraWarning || shouldPostInfraWarning(chatText)) {
-          await postProviderError(routing, chatText);
+          await postNotice(routing, chatText);
         }
       }
     } finally {
@@ -1667,7 +1688,7 @@ export function selectInTurnFollowUps(allPending: MessageInRow[]): MessageInRow[
       const pairedTriggerId = m.id.startsWith('recall-') ? m.id.slice('recall-'.length) : null;
       return pairedTriggerId !== null && triggerIds.has(pairedTriggerId);
     }
-    if (isChatRow(m) && isClearCommand(m)) return false;
+    if (isClearCommand(m)) return false;
     if (isChatRow(m)) return true;
     return m.trigger === 1;
   });
@@ -1675,6 +1696,15 @@ export function selectInTurnFollowUps(allPending: MessageInRow[]): MessageInRow[
 
 // The `recall-` id prefix is reserved for host-written recall rows: an adapter
 // id starting with it would silently corrupt recall pairing.
+
+/** A provider runs a command only at the start of a query: the plain messages go first, then each command alone. */
+function untilNextCommand(rows: MessageInRow[]): MessageInRow[] {
+  // An `on_wake` row is read only on a container's first poll, so it is never left for later.
+  const waits = (row: MessageInRow) => isRunnerCommand(row) && !row.on_wake;
+  const [first, ...later] = rows.filter(waits);
+  const plain = rows.filter((row) => !waits(row));
+  return first && !plain.some(isAdmissibleTrigger) ? rows.filter((row) => !later.includes(row)) : plain;
+}
 
 /**
  * Format messages, handling passthrough commands differently.
@@ -1779,6 +1809,8 @@ export async function processQuery(
   options: {
     ignoreTaskFlagIntents?: boolean;
     providerFallbackActive?: boolean;
+    settleCompactionEpoch?: () => void;
+    onOpeningAnswered?: () => void;
     /** Told before the abort, so a preemption survives an error the abort itself raises. */
     onPreempt?: (preemption: NonNullable<QueryResult['preempted']>) => void;
     /** The note a person's turn carries after a preemption; `initial` when the opening prompt already holds it. */
@@ -1819,7 +1851,16 @@ export async function processQuery(
   let initialReturnNoticesSettled = returnNoticeIds.length === 0;
   let provisionalReturnConfirm = false;
   const completedReturnNoticeIds: string[] = [];
-  let humanReplyOwed: ReplyDebt | null = replyDebt(initialBatch, routing);
+  const openingDebt = replyDebt(initialBatch, routing);
+  let humanReplyOwed = openingDebt;
+  let openingConsumed = false;
+  // `humanReplyOwed` holds the latest message's debt: once one was pushed, its state says nothing about the opening's.
+  let debtMoved = false;
+  const noteOpeningAnswered = (): void => {
+    if (!openingConsumed) return;
+    const settled = !openingDebt || (!debtMoved && !humanReplyOwed);
+    if (settled || hasChatOutboundAfter(openingDebt.sinceSeq, openingDebt)) options.onOpeningAnswered?.();
+  };
   let providerTurnConfirmed = false;
   const confirmInitialReturnNotices = async (isError: boolean): Promise<void> => {
     if (!providerTurnConfirmed && !isError) {
@@ -1981,6 +2022,7 @@ export async function processQuery(
     return (
       rowsForQuery(pending, routing.taskRun === true).held ||
       continuationWaits() ||
+      pending.some(isRunnerCommand) ||
       (options.providerFallbackActive !== true && pending.some(isProviderFallbackReturnNotice))
     );
   };
@@ -2015,6 +2057,7 @@ export async function processQuery(
     }
     const prompt = buildWorkContinuationPrompt(running.task);
     log(`Starting durable continuation: ${running.task.slice(0, 120)}`);
+    renewChatBudget();
     pushToQuery(prompt, undefined, { workContinuationId: running.id });
     archivePrompts.push({ prompt, continuationId: running.id });
   };
@@ -2057,6 +2100,7 @@ export async function processQuery(
       let admittedInbound = false;
       let pollFailed = false;
       try {
+        options.settleCompactionEpoch?.();
         const repositoryBarrier = getActiveRepositoryMountBarrier();
         if (repositoryBarrier !== null) {
           // The outer loop acknowledges only after processQuery returns, which
@@ -2109,18 +2153,10 @@ export async function processQuery(
           return;
         }
 
-        // Slash commands need a fresh query: /clear resets the SDK's
-        // resume id (fixed at sdkQuery() time); admin/passthrough commands
-        // (/compact, /cost, …) only dispatch when they're the first input
-        // of a query — pushed mid-stream they arrive as plain text and
-        // the SDK never runs them. Abort the active stream and leave the
-        // rows pending; the outer loop handles them on next iteration via
-        // the canonical command path + formatMessagesWithCommands. Abort,
-        // not end: end() lets an in-flight turn run to completion, which
-        // can block the command (e.g. /clear during a long task) for as
-        // long as the turn takes.
-        if (forQuery.rows.some((m) => isRunnerCommand(m))) {
-          log('Pending slash command — aborting active stream so outer loop can process');
+        // /clear and /kill stop the running turn, so the outer loop can run them now: end() would let the turn finish
+        // first. Nothing else may cancel work nobody asked to stop.
+        if (forQuery.rows.some((m) => isClearCommand(m) || isStopCommand(m))) {
+          log('Pending /clear or /kill — aborting active stream so outer loop can process');
           endedForCommand = true;
           query.abort();
           return;
@@ -2152,13 +2188,13 @@ export async function processQuery(
         }
 
         if (
-          (forQuery.held || continuationWaits()) &&
+          (forQuery.held || continuationWaits() || forQuery.rows.some(isRunnerCommand)) &&
           turnIdle &&
           !resultScopeOpen &&
           !query.hasQueuedWork?.() &&
           !query.hasBackgroundWork?.()
         ) {
-          log('Pending row for the other query mode — ending the idle stream so outer loop can start it');
+          log('Pending row for the outer loop — ending the idle stream so it can start');
           endedForCommand = true;
           query.end();
           return;
@@ -2169,7 +2205,7 @@ export async function processQuery(
 
         // No thread_id filter: mismatched thread ids between batch and follow-ups
         // deadlocked, and per-thread sessions already isolate threads.
-        const candidates = selectInTurnFollowUps(forQuery.rows);
+        const candidates = selectInTurnFollowUps(forQuery.rows.filter((m) => !isRunnerCommand(m)));
         if (candidates.length === 0) return;
 
         // Run pre-task scripts BEFORE claiming: a gated trigger would otherwise
@@ -2307,15 +2343,7 @@ export async function processQuery(
               const notice = acked && queuedSettingsNotice(acked.ack);
               if (acked && notice && notice !== deferredSettingsNotice) {
                 deferredSettingsNotice = notice;
-                const routing = extractRouting([acked.row]);
-                await writeMessageOut({
-                  id: generateId(),
-                  kind: 'chat',
-                  platform_id: routing.platformId,
-                  channel_type: routing.channelType,
-                  thread_id: routing.threadId,
-                  content: JSON.stringify({ text: notice }),
-                });
+                await postNotice(extractRouting([acked.row]), notice);
               }
               preservePreTaskResults();
               return;
@@ -2406,7 +2434,10 @@ export async function processQuery(
         // request does not answer this one.
         const pushedDebt = replyDebt(keep, followUpRouting);
         const pushedHumanTrigger = pushedDebt !== null;
-        if (pushedDebt) humanReplyOwed = pushedDebt;
+        if (pushedDebt) {
+          humanReplyOwed = pushedDebt;
+          debtMoved = true;
+        }
         // A later occurrence is a SEPARATE fire with its own outcome slot, or a
         // failing series can stay under the escalation threshold forever.
         let admittedTurn: TaskTurnRecord | undefined;
@@ -2417,6 +2448,8 @@ export async function processQuery(
             taskTurns.push(admittedTurn);
           }
         }
+        const bringsRun = keep.some((m) => m.kind === 'task');
+        if (turnIdle || bringsRun) applyChatBudget(keep, bringsRun && (!turnIdle || resultScopeOpen));
         // A push into a RUNNING turn is merged, and only result text is
         // dispatched, so an acknowledgment typed between tool calls reaches nobody.
         const midTurnNote =
@@ -2536,6 +2569,7 @@ export async function processQuery(
   };
 
   let admissionDeferred = false;
+  let providerFailed = false;
   setProviderTurnExecuting(true);
   // Until its first event the host treats a new query as possibly hung at the gate.
   resetProviderQueryEvent();
@@ -2547,6 +2581,7 @@ export async function processQuery(
           // Don't abort: the SDK retries internally and a result usually follows.
           log(`Retryable upstream event (${event.message}) — continuing; SDK is retrying`);
           lastRetryableErr = err;
+          providerFailed = true;
           continue;
         }
         // Report upward, never write here: the outer loop may recover in-turn,
@@ -2561,7 +2596,13 @@ export async function processQuery(
         throw err;
       }
 
+      // The model-move notice is a chat row, and must not pass for the reply the person is owed.
+      const unanswered =
+        event.type === 'model_fallback' &&
+        humanReplyOwed !== null &&
+        !hasChatOutboundAfter(humanReplyOwed.sinceSeq, humanReplyOwed);
       await handleEvent(event, routing);
+      if (unanswered && humanReplyOwed) humanReplyOwed.sinceSeq = maxOutboundSeq();
       touchHeartbeat();
       try {
         markProviderQueryEvent();
@@ -2589,6 +2630,7 @@ export async function processQuery(
         setProviderTurnExecuting(true);
       } else if (event.type === 'result') {
         sawResult = true; // the SDK produced output → any prior api_retry recovered
+        providerFailed = event.isError === true;
         // Interim deliveries belong to the turn this result ends, even an empty
         // one, or they eat the next turn's identical block.
         const interimThisTurn = [...deliveredInterimBlocks];
@@ -2654,6 +2696,7 @@ export async function processQuery(
           query.initialPromptId === undefined ||
           event.answeredPrompts.includes(query.initialPromptId);
         if (initialPromptConsumed) {
+          openingConsumed = true;
           provisionalReturnConfirm = false;
           await confirmInitialReturnNotices(event.isError === true);
         } else if (!answersRunnerPrompt && !providerTurnConfirmed) {
@@ -2665,30 +2708,27 @@ export async function processQuery(
           answered === undefined || f.promptId === undefined || answered.includes(f.promptId);
         spendNoteIfConsumed(initialPromptConsumed, consumedByResult);
         completeConsumedFollowUps(consumedByResult);
+        // A refused child falls silent, and its parent would wait 30 min for
+        // the no-progress watchdog; emit spawn_failed so the parent learns
+        // the real cause now.
+        const refusedSpawn = event.refused ? getSessionSpawnTaskId() : null;
+        if (refusedSpawn !== null) {
+          log(`Safety refusal — emitting spawn_failed for ${refusedSpawn}`);
+          await writeMessageOut({
+            id: generateId(),
+            kind: 'system',
+            content: JSON.stringify({
+              action: 'spawn_failed',
+              task_id: refusedSpawn,
+              fail_reason: 'aup_refusal',
+              summary:
+                "Anthropic's Usage Policy filter refused this task mid-stream. " +
+                'Retry as-is (filters are probabilistic), reword the brief to avoid trigger phrasing, ' +
+                'or do the task manually outside the spawn flow.',
+            }),
+          });
+        }
         if (event.text) {
-          // AUP refusal: the agent falls silent, and a spawned child would wait
-          // 30 min for the parent's no-progress watchdog; emit spawn_failed so
-          // the parent learns the real cause now.
-          const aupRefusal = isAupRefusal(event.text);
-          if (aupRefusal) {
-            const taskId = getSessionSpawnTaskId();
-            if (taskId !== null) {
-              log(`AUP refusal detected — emitting spawn_failed for ${taskId}`);
-              await writeMessageOut({
-                id: generateId(),
-                kind: 'system',
-                content: JSON.stringify({
-                  action: 'spawn_failed',
-                  task_id: taskId,
-                  fail_reason: 'aup_refusal',
-                  summary:
-                    "Anthropic's Usage Policy filter refused this task mid-stream. " +
-                    'Retry as-is (filters are probabilistic), reword the brief to avoid trigger phrasing, ' +
-                    'or do the task manually outside the spawn flow.',
-                }),
-              });
-            }
-          }
           // A mid-turn update is often repeated verbatim in the final text.
           const {
             sent,
@@ -2699,6 +2739,7 @@ export async function processQuery(
           });
           const taskBlocks = [...interimTaskBlocks, ...finalTaskBlocks];
           const willRetryTaskBlocks =
+            !event.refused &&
             shouldNudgeTaskBlocks(routing.taskRun, taskBlocks, taskBlockNudged) &&
             (!outcomeReportingEnabled() ||
               (!chatBudgetExhausted() &&
@@ -2714,7 +2755,7 @@ export async function processQuery(
               { text: event.text, isError: event.isError === true, model: modelInForce },
               event.answeredPrompts,
             );
-          if ((event.isError === true || aupRefusal) && !routing.taskRun) {
+          if ((event.isError === true || event.refused) && !routing.taskRun) {
             // Non-retryable error turn (e.g. a 403 billing_error) with no
             // <message> envelope: deliver the notice instead of dropping it as
             // scratchpad, and skip the re-wrap nudge — it would just re-hammer
@@ -2801,6 +2842,7 @@ export async function processQuery(
           // result text and misses an answer typed between tool calls. One
           // nudge per batch, shared with the wrapping retry.
           if (
+            !event.refused &&
             outcomeReportingEnabled() &&
             shouldNudgeTaskBlocks(routing.taskRun, interimTaskBlocks, taskBlockNudged) &&
             !chatBudgetExhausted() &&
@@ -2851,6 +2893,7 @@ export async function processQuery(
         clearContextTokens();
         // Same boundary for the roster, or it names workers a later turn never deployed.
         clearSubagents();
+        noteOpeningAnswered();
         // If handling pushed, the level stays raised; otherwise the container
         // becomes reapable here.
         closeResultScope();
@@ -2860,16 +2903,12 @@ export async function processQuery(
         const settledIds = event.unansweredPrompts;
         const consumedBySettle = (f: PendingFollowUp): boolean =>
           f.promptId !== undefined && settledIds.includes(f.promptId);
-        spendNoteIfConsumed(
-          query.initialPromptId !== undefined && settledIds.includes(query.initialPromptId),
-          consumedBySettle,
-        );
+        const openingSettled = query.initialPromptId !== undefined && settledIds.includes(query.initialPromptId);
+        if (openingSettled) openingConsumed = true;
+        noteOpeningAnswered();
+        spendNoteIfConsumed(openingSettled, consumedBySettle);
         completeConsumedFollowUps(consumedBySettle);
-        if (
-          (!providerTurnConfirmed || !initialReturnNoticesSettled) &&
-          query.initialPromptId !== undefined &&
-          settledIds.includes(query.initialPromptId)
-        ) {
+        if ((!providerTurnConfirmed || !initialReturnNoticesSettled) && openingSettled) {
           await confirmInitialReturnNotices(!provisionalReturnConfirm);
         }
         provisionalReturnConfirm = false;
@@ -2891,22 +2930,7 @@ export async function processQuery(
         // Compaction can drop the bootstrap and `<message to>` wrapping
         // discipline: re-inject the canonical index and capabilities before any
         // queued follow-up runs.
-        const destinations = getAllDestinations();
-        let reminder = '[system] Context was just compacted. Canonical memory and capabilities were refreshed.';
-        if (destinations.length > 1) {
-          const names = destinations.map((d) => d.name).join(', ');
-          reminder +=
-            ` Reminder: you have ${destinations.length} destinations (${names}). ` +
-            (outcomeReportingEnabled()
-              ? 'Use send_message with an explicit purpose to address them; omit to for the current conversation.'
-              : 'Use <message to="name"> blocks to address them. Bare text goes to the scratchpad fallback only.');
-        }
-        // Compaction can summarize the live task list away mid-run; hand it back.
-        const listReminder = taskListEnabled()
-          ? taskListReminder(loadTaskListState(getAgentMailbox().operations))
-          : null;
-        if (listReminder) reminder += `\n\n${listReminder}`;
-        pushToQuery(ensureFreshContextBootstrap(reminder));
+        pushToQuery(ensureFreshContextBootstrap(compactionReminder()));
       } else if (event.type === 'interim_text') {
         for (const block of await dispatchInterimMessageBlocks(event.text, routing, (blocks) =>
           suppressedInterimTaskBlocks.push(...blocks),
@@ -2921,6 +2945,7 @@ export async function processQuery(
     if (!sawResult && lastRetryableErr) throw lastRetryableErr;
     requeueLedgerHead(true);
   } catch (err) {
+    providerFailed = true;
     admissionDeferred = err instanceof ProviderAdmissionDeferredError;
     requeueLedgerHead(true);
     const errMsg = err instanceof Error ? err.message : String(err);
@@ -2948,7 +2973,8 @@ export async function processQuery(
     // the message, and a claim kept across queries hides it until the container
     // exits. Bounded by FOLLOW_UP_MAX_RELEASES per container (it cannot bump the
     // host-written `tries`), so a poison follow-up is completed, not redelivered
-    // forever.
+    // forever. A provider that failed says nothing about the message, so that
+    // release does not count.
     if (!initialReturnNoticesSettled) {
       initialReturnNoticesSettled = true;
       try {
@@ -2965,12 +2991,15 @@ export async function processQuery(
       // An unanswered push that carried the note is re-run without it, so the note goes back for the next carrier.
       if (pendingFollowUps.some((f) => f.carriesNote)) options.interruptionNote?.release();
       pendingFollowUps = [];
-      const exhausted = unconsumed.filter((id) => (followUpReleaseCounts.get(id) ?? 0) >= FOLLOW_UP_MAX_RELEASES);
+      const exhausted = providerFailed
+        ? []
+        : unconsumed.filter((id) => (followUpReleaseCounts.get(id) ?? 0) >= FOLLOW_UP_MAX_RELEASES);
       const release = unconsumed.filter((id) => !exhausted.includes(id));
       try {
         if (release.length > 0) {
           releaseProcessingClaims(release);
-          for (const id of release) followUpReleaseCounts.set(id, (followUpReleaseCounts.get(id) ?? 0) + 1);
+          if (!providerFailed)
+            for (const id of release) followUpReleaseCounts.set(id, (followUpReleaseCounts.get(id) ?? 0) + 1);
           log(`Released ${release.length} follow-up claim(s) the stream ended without consuming`);
         }
         if (exhausted.length > 0) {
@@ -3034,7 +3063,7 @@ export async function handleEvent(event: ProviderEvent, routing: RoutingContext)
       if (event.retryable === false) {
         const chatText = `⚠️ Turn ended with an error: ${event.message}. I'll pick up from your next message.`;
         if (shouldPostInfraWarning(chatText)) {
-          await postProviderError(routing, chatText);
+          await postNotice(routing, chatText);
         }
       }
       break;
@@ -3090,6 +3119,14 @@ export async function handleEvent(event: ProviderEvent, routing: RoutingContext)
       break;
     case 'file':
       log(`File: ${event.path}`);
+      break;
+    case 'model_fallback':
+      // A scheduled run posts what it was asked to post, and nothing about its model.
+      if (routing.taskRun) break;
+      await postModelNotice(
+        `⚙️ A safety filter stopped ${event.from} on this request, so this thread is using ${event.to} for now.`,
+        routing,
+      );
       break;
   }
 }
@@ -3164,7 +3201,7 @@ export async function dispatchFileAttachment(
  */
 async function deliverErrorResult(text: string, routing: RoutingContext): Promise<void> {
   log('Error result with no <message> envelope — delivering to channel');
-  await writeMessageOut(
+  await writeNotice(
     withStatusSubtext({
       id: generateId(),
       in_reply_to: routing.inReplyTo,
@@ -3613,10 +3650,17 @@ interface FlagIntent {
   turnSpeed?: 'standard' | 'ultrafast';
 }
 
-// Chat budget (muteChat / chatLimit) is set before the provider runs and reset
-// at every turn boundary. Not in applyFlagBatch, which also runs mid-turn: a
-// follow-up without a task row must not clear an active mute.
-export function applyChatBudget(messages: MessageInRow[]): void {
+// Chat budget (muteChat / chatLimit), set at every turn boundary. Not in
+// applyFlagBatch, which also runs mid-turn: a follow-up without a task row must
+// not clear an active mute. In a task's own session such a batch starts another
+// turn of the same run (a `wait` wake, an answer to its card), so the limit holds.
+// A run that joins a turn still under way brings its posts along: the provider
+// may answer it after that turn, with no boundary of its own.
+export function applyChatBudget(messages: MessageInRow[], joinsTurn = false): void {
+  if (isTaskSession() && !messages.some((m) => m.kind === 'task')) {
+    renewChatBudget();
+    return;
+  }
   let limit: number | null = null;
   for (const m of messages) {
     if (m.kind !== 'task') continue;
@@ -3633,7 +3677,8 @@ export function applyChatBudget(messages: MessageInRow[]): void {
       // malformed content row
     }
   }
-  setChatLimit(limit);
+  if (joinsTurn) addChatLimit(limit);
+  else setChatLimit(limit);
 }
 
 function everyTriggerShares(
@@ -3843,7 +3888,7 @@ export async function noteIgnoredModel(
   denial?: ModelDenial,
 ): Promise<void> {
   if (denial) {
-    await postIgnoredModelNotice(
+    await postModelNotice(
       `⚙️ model pin ${model} is on the operator deny list for ${providerName}` +
         `${denial.reason ? ` (${denial.reason})` : ''} — ignored; this turn runs the group's default model. ` +
         `Set another model with -m <model>, or clear the pin with -m ''.`,
@@ -3862,20 +3907,12 @@ export async function noteIgnoredModel(
       : fallbackActive
         ? `it applies again when the primary provider is back.`
         : `set a ${providerName} model with -m <model>, or clear the pin with -m.`);
-  await postIgnoredModelNotice(text, routing);
+  await postModelNotice(text, routing);
 }
 
-async function postIgnoredModelNotice(text: string, routing: RoutingContext): Promise<void> {
+async function postModelNotice(text: string, routing: RoutingContext): Promise<void> {
   log(text);
-  if (!shouldPostInfraWarning(text)) return;
-  await writeMessageOut({
-    id: generateId(),
-    kind: 'chat',
-    platform_id: routing.platformId,
-    channel_type: routing.channelType,
-    thread_id: routing.threadId,
-    content: JSON.stringify({ text }),
-  });
+  if (shouldPostInfraWarning(text)) await postNotice(routing, text);
 }
 
 /**
@@ -3895,16 +3932,7 @@ export async function noteModelQuotaFallback(
     `⚙️ ${pinnedModel} is out of quota — ran this turn on the group's default model instead.` +
     when +
     (cleared ? ` The pin is cleared; re-pin with \`-m ${pinnedModel}\` when you want it back.` : '');
-  log(text);
-  if (!shouldPostInfraWarning(text)) return;
-  await writeMessageOut({
-    id: generateId(),
-    kind: 'chat',
-    platform_id: routing.platformId,
-    channel_type: routing.channelType,
-    thread_id: routing.threadId,
-    content: JSON.stringify({ text }),
-  });
+  await postModelNotice(text, routing);
 }
 
 /**

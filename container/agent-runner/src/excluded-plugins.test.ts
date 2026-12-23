@@ -13,7 +13,7 @@ import os from 'os';
 import path from 'path';
 
 import { _resetExcludedPlugins, loadExcludedPlugins, parseExcludedPlugins } from './excluded-plugins.js';
-import { WORKGROUP_EXCLUDE_PLUGINS_ENV } from './plugin-exclusions.js';
+import { isExcludedPluginPath, PLUGIN_PACKS_ENV, WORKGROUP_EXCLUDE_PLUGINS_ENV } from './plugin-exclusions.js';
 
 let dir: string;
 let configPath: string;
@@ -136,5 +136,23 @@ describe('parseExcludedPlugins', () => {
     expect([...parseExcludedPlugins(JSON.stringify({ excludePlugins: ['bootstrap'] })).topLevel]).toEqual([
       'bootstrap',
     ]);
+  });
+});
+
+describe('packs from the spawn env', () => {
+  it('withholds registration of each pack, with or without a config file', () => {
+    const env = { [PLUGIN_PACKS_ENV]: '["vendor-kit"]' };
+    fs.writeFileSync(configPath, JSON.stringify({ excludePlugins: ['legacy'] }));
+    const split = loadExcludedPlugins(configPath, env);
+    expect(isExcludedPluginPath('vendor-kit/skills/one', split)).toBe(true);
+    expect([...split.topLevel]).toEqual(['legacy']);
+    expect(isExcludedPluginPath('vendor-kit', loadExcludedPlugins(path.join(dir, 'none.json'), env))).toBe(true);
+  });
+
+  it('throws on a value it cannot read', () => {
+    fs.writeFileSync(configPath, '{}');
+    for (const raw of ['{', '"vendor-kit"', '["../x"]']) {
+      expect(() => loadExcludedPlugins(configPath, { [PLUGIN_PACKS_ENV]: raw })).toThrow();
+    }
   });
 });

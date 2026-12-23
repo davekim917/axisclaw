@@ -1013,6 +1013,20 @@ describe('topic-linked worktree topology', () => {
           expect(JSON.parse(readFileSync(join(clonePath, '.git', 'nanoclaw-checkout.json'), 'utf8')).startCommit).toBe(
             advanced,
           );
+
+          // Fixture 1b: the origin now tracks a file the agent keeps here, ignored -> refused, the file untouched.
+          writeFileSync(join(clonePath, '.git', 'info', 'exclude'), 'notes.local\n');
+          writeFileSync(join(clonePath, 'notes.local'), 'mine\n');
+          writeFileSync(join(seedScratch, 'notes.local'), 'theirs\n');
+          git(seedScratch, ['add', '-A']);
+          git(seedScratch, ['commit', '-q', '-m', 'track the notes']);
+          git(seedScratch, ['push', '-q', 'origin', branch]);
+          const again = createWorktreeTool.handler({ repo: 'proj', branch });
+          const second = await waitForOutboundAction(outbound, 'repository_checkout', seen);
+          writeRepositoryActionResponse(inbound, second.requestId, { ok: true, dirName, branch, created: false });
+          expect((await again).content[0].text).toContain('notes.local');
+          expect(readFileSync(join(clonePath, 'notes.local'), 'utf8')).toBe('mine\n');
+          expect(git(clonePath, ['rev-parse', 'HEAD'])).toBe(advanced);
         }
 
         // Fixture 2: pristine, startedFrom origin-head -> reset --keep to a

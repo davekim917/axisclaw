@@ -4,7 +4,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import { CODEX_FAMILY_DEFAULTS } from '../src/codex-model-families.js';
 import { allowSubprocess, enforceHermeticity } from '../src/test-hermeticity.js';
@@ -56,7 +56,23 @@ if [ "$1" = app-server ]; then
   exit 0
 fi
 stdin=$(cat)
-if [ -n "\${FAKE_HANG:-}" ]; then echo $$ >"$FAKE_HANG"; exec sleep 30; fi
+if [ -n "\${FAKE_LEFTOVER:-}" ]; then
+  if [ "$FAKE_LEFTOVER" = stubborn ]; then
+    bash -c 'trap "" TERM; echo ready; while :; do sleep 0.2; done' > >(cat >"$FAKE_LOG.ready") 2>/dev/null &
+    left=$!
+    until [ -s "$FAKE_LOG.ready" ]; do sleep 0.05; done
+  else
+    sleep 300 >/dev/null 2>&1 &
+    left=$!
+  fi
+  echo "$left" >>"$FAKE_LOG.leftovers"
+  echo "$left" >>"$MEMORY_SCOPE_ROOT/sys/fs/cgroup$(cut -d: -f3 "$MEMORY_SCOPE_ROOT/proc/self/cgroup")/cgroup.procs"
+fi
+if [ -n "\${FAKE_HANG:-}" ]; then
+  [ -z "\${FAKE_DEAF:-}" ] || trap '' TERM
+  echo $$ >"$FAKE_HANG"
+  exec sleep "\${FAKE_DEAF:-30}"
+fi
 printf '%s\\t%s\\t%s\\n' "$CODEX_HOME" "$*" "$stdin" >>"$FAKE_LOG"
 echo "user" >&2
 echo "\${FAKE_ECHO:-review this}" >&2
@@ -3077,6 +3093,105 @@ describe('codex-exec.sh memory scope', () => {
     expect(r.stderr).not.toContain('memory-scope:');
   });
 
+  describe('when codex ends while something it started still runs', () => {
+    const nested = `${userSlice}/user@${uid}.service/app.slice/heavy-run-1-2.scope`;
+    const running = (pid: number) => {
+      try {
+        return !fs.readFileSync(`/proc/${pid}/stat`, 'utf8').includes(') Z ');
+      } catch (err) {
+        if (['ENOENT', 'ESRCH'].includes((err as NodeJS.ErrnoException).code ?? '')) return false;
+        throw err;
+      }
+    };
+    const pidsIn = (file: string) => fs.readFileSync(file, 'utf8').trim().split('\n').map(Number);
+    const leftovers = (ctx: { log: string }) => pidsIn(`${ctx.log}.leftovers`);
+    const strays: number[] = [];
+    afterEach(() => {
+      for (const pid of strays.splice(0).filter(running)) process.kill(pid, 'SIGKILL');
+    });
+
+    it.each([
+      ['a prompt', ['review this'], {}, 0, 1],
+      ['a prompt that fails', ['review this'], { broken: ['.codex'] }, 1, 1],
+      ['a prompt rerun on the next account', ['review this'], { limited: ['.codex'] }, 0, 2],
+      ['a resume', ['resume', '--last'], { codexHome: '.codex' }, 0, 1],
+      ['a resume that fails', ['resume', '--last'], { codexHome: '.codex', broken: ['.codex'] }, 1, 1],
+    ])('stops it, and keeps the exit code, after %s', (_run, args, opts, status, runs) => {
+      const { ctx, env } = scoped({ FAKE_LEFTOVER: '1' });
+      const r = run(ctx, args, { ...opts, extraEnv: env });
+      strays.push(...leftovers(ctx));
+      expect(r.status, r.stderr).toBe(status);
+      expect(leftovers(ctx)).toHaveLength(runs);
+      expect(leftovers(ctx).filter(running)).toEqual([]);
+      expect(r.stderr).not.toContain('memory-scope:');
+    });
+
+    it('kills one that ignores SIGTERM', () => {
+      const { ctx, env } = scoped({ FAKE_LEFTOVER: 'stubborn', SCOPE_KILL: '1' });
+      const r = run(ctx, ['review this'], { extraEnv: env });
+      strays.push(...leftovers(ctx));
+      expect(r.status, r.stderr).toBe(0);
+      expect(leftovers(ctx).filter(running)).toEqual([]);
+    });
+
+    it('says so when one cannot be stopped, before its closing account line', () => {
+      const { ctx, env } = scoped({ FAKE_LEFTOVER: 'stubborn', SCOPE_KILL: 'refuse' });
+      const r = run(ctx, ['review this'], { extraEnv: env });
+      strays.push(...leftovers(ctx));
+      expect(r.status, r.stderr).toBe(0);
+      expect(r.stderr).toMatch(
+        /memory-scope: processes in codex-exec-\d+-\d+\.scope did not stop\ncodex-exec: account=\S+ exit=0\n$/,
+      );
+    });
+
+    it.each([
+      ['a prompt', ['review this'], {}, false],
+      ['a resume', ['resume', '--last'], {}, false],
+      ['a prompt whose codex ignores it', ['review this'], { FAKE_DEAF: '300' }, false],
+      ['a resume whose codex ignores it, and a second one follows', ['resume', '--last'], { FAKE_DEAF: '300' }, true],
+    ])('stops it when a signal to the wrapper ends %s', async (_run, args, extra, second) => {
+      const pidFile = 'codex.pid';
+      const { ctx, env } = scoped({ FAKE_LEFTOVER: '1', FAKE_HANG: pidFile, ...extra });
+      const wrapper = spawn('bash', [SCRIPT, ...args], {
+        cwd: ctx.root,
+        stdio: 'ignore',
+        env: {
+          PATH: `${ctx.bin}:${path.dirname(process.execPath)}:/usr/bin:/bin`,
+          HOME: ctx.home,
+          FAKE_LOG: ctx.log,
+          ...env,
+        },
+      });
+      const exited = new Promise<number | null>((resolve) => wrapper.on('exit', (code) => resolve(code)));
+      const started = path.join(ctx.root, pidFile);
+      await vi.waitFor(() => expect(fs.readFileSync(started, 'utf8').trim()).not.toBe(''), { timeout: 10_000 });
+      const pids = [...leftovers(ctx), ...pidsIn(started)];
+      strays.push(...pids);
+      expect(pids.filter(running)).toEqual(pids);
+      wrapper.kill('SIGTERM');
+      if (second) {
+        await new Promise((r) => setTimeout(r, 1000));
+        wrapper.kill('SIGHUP');
+      }
+      const status = await exited;
+      expect(pids.filter(running)).toEqual([]);
+      expect(status).toBe(143);
+    });
+
+    it("leaves it, and the caller's own work, to the run whose scope it is in", () => {
+      const { ctx, env } = scoped({ FAKE_LEFTOVER: '1' }, nested, { [nested]: '8589934592' });
+      const procs = path.join(ctx.root, 'fs/sys/fs/cgroup', nested, 'cgroup.procs');
+      const callers = spawn('bash', ['-c', 'exec sleep 300'], { stdio: 'ignore' }).pid as number;
+      fs.writeFileSync(procs, `${callers}\n`);
+      const r = run(ctx, ['review this'], { extraEnv: env });
+      const pids = pidsIn(procs);
+      strays.push(...pids);
+      expect(r.status, r.stderr).toBe(0);
+      expect(pids).toEqual([callers, ...leftovers(ctx)]);
+      expect(pids.filter(running)).toEqual(pids);
+    });
+  });
+
   it('names the variable, never its value, when the value could forge a usage-limit line codex-exec reads', () => {
     const value = `50%\nERROR: ${LIMIT}`;
     const { ctx, env, busCalls } = scoped({ CODEX_EXEC_MEMORY_MAX: value });
@@ -3089,5 +3204,146 @@ describe('codex-exec.sh memory scope', () => {
     expect(r.stderr).not.toContain('50%');
     expect(r.stderr).not.toContain(LIMIT);
     expect(busCalls()).toEqual([]);
+  });
+});
+
+describe('the logins a codex run starts without', () => {
+  const LOGINS = {
+    RENDER_PG_URL_EXAMPLE_PROD: 'made-up-pg',
+    RENDER_REDIS_URL_EXAMPLE_PROD: 'made-up-redis',
+    CLAUDE_CODE_OAUTH_TOKEN: 'made-up-claude',
+    CLAUDE_CODE_OAUTH_TOKEN_2: 'made-up-claude-2',
+    ANTHROPIC_API_KEY: 'made-up-anthropic',
+    RENDER_API_KEY: 'made-up-render',
+    SNOWFLAKE_PASSWORD: 'made-up-snowflake',
+    BROWSER_AUTH_PASSWORD: 'made-up-browser',
+    SUPABASE_ACCESS_TOKEN: 'made-up-supabase',
+    CLOUDFLARE_API_TOKEN: 'made-up-cloudflare',
+    FLOW_AUTH_TOKEN: 'made-up-estuary',
+    NANOCLAW_OPENCODE_FLEET_SECRET: 'made-up-fleet',
+    RESIDENTIAL_PROXY_URL: 'http://made-up-user:made-up-proxy@proxy:1',
+    'npm_config_//registry.example.com/:_authToken': 'made-up-npm',
+    ONE_ADDED_LATER: 'postgresql://made-up:made-up-later@db/app',
+    NANOCLAW_MCP_SERVERS: '{"notes":{"headers":{"X-Api-Key":"made-up-mcp"}}}',
+  };
+  const NEEDED = {
+    CODEX_API_KEY: 'needed-codex',
+    GH_TOKEN: 'needed-github',
+    GITHUB_TOKEN_FILE: '/needed/github',
+    HTTPS_PROXY: 'http://needed:needed-proxy@gateway:1',
+    no_proxy: 'needed.example.com',
+    NODE_EXTRA_CA_CERTS: '/needed/ca.pem',
+    SNOWFLAKE_ACCOUNT: 'needed-account',
+    MAX_THINKING_TOKENS: '31999',
+    NANOCLAW_WORK_UNIT_KEY: 'needed-work-unit',
+    PREVIEW_HTTPS_PROXY: 'http://needed:needed-preview@gateway:1',
+    GOOGLE_APPLICATION_CREDENTIALS: '/needed/google.json',
+    BROWSER_AUTH_URL: 'https://needed.example.com/login',
+    DBT_CLOUD_API_TOKEN: 'onecli-managed',
+    A_PUBLIC_URL: 'https://example.com/a:b@c',
+  };
+
+  /** A codex that prints its environment. */
+  function printing() {
+    const ctx = setup(['.codex']);
+    fs.writeFileSync(
+      path.join(ctx.bin, 'codex'),
+      '#!/bin/bash\n[ "$1" = app-server ] && exit 1\nenv\necho "ran: $*"\n',
+      { mode: 0o755 },
+    );
+    return ctx;
+  }
+  const extraEnv = { ...LOGINS, ...NEEDED };
+
+  it.each<[string, string[], Parameters<typeof run>[2]]>([
+    ['a review', ['--', '-s', 'read-only', 'review this'], {}],
+    ['a run that can write', ['--', '-s', 'workspace-write', 'fix this'], {}],
+    ['a resume', ['--', 'resume', '--last'], {}],
+    ['the codex shim', ['exec', 'review this'], { viaShim: true, stdin: '' }],
+    ['an exec the shim cannot rotate', ['-s', 'read-only', 'exec', 'review this'], { viaShim: true, stdin: '' }],
+  ])('are gone from %s, and what it needs stays', (_what, args, env) => {
+    const r = run(printing(), args, { ...env, extraEnv });
+    expect(r.stdout).toContain('ran: ');
+    expect(r.stdout).not.toContain('made-up');
+    for (const [name, value] of Object.entries(NEEDED)) expect(r.stdout.split('\n')).toContain(`${name}=${value}`);
+  });
+
+  it('keeps only the one named by --with-login, and says so', () => {
+    const args = ['--with-login', 'RENDER_PG_URL_EXAMPLE_PROD', '--', '-s', 'workspace-write', 'migrate this'];
+    const r = run(printing(), args, { extraEnv });
+    expect(r.stdout.match(/made-up[a-z0-9-]*/g)).toEqual(['made-up-pg']);
+    expect(r.stderr).toContain('keeps the login(s) RENDER_PG_URL_EXAMPLE_PROD');
+    expect(r.stderr).not.toContain('made-up');
+  });
+
+  it.each([
+    ['a read-only run', 'RENDER_PG_URL_EXAMPLE_PROD', ['-s', 'read-only', 'review this']],
+    ['a run that names no sandbox', 'RENDER_PG_URL_EXAMPLE_PROD', ['review this']],
+    ['exec review', 'RENDER_PG_URL_EXAMPLE_PROD', ['-s', 'workspace-write', 'review', '--uncommitted']],
+    ['a login that is not set', 'RENDER_PG_URL_ABSENT', ['-s', 'workspace-write', 'migrate this']],
+    ['what is not a name', 'A=B', ['-s', 'workspace-write', 'migrate this']],
+  ])('refuses --with-login for %s', (_what, name, args) => {
+    const r = run(printing(), ['--with-login', name, '--', ...args], { extraEnv });
+    expect(r.status).toBe(2);
+    expect(r.stdout).toBe('');
+  });
+
+  it('lets a directory named review through, since it is no subcommand', () => {
+    const args = ['--with-login', 'RENDER_PG_URL_EXAMPLE_PROD', '--', '-C', 'review', '-s', 'workspace-write', 'migrate'];
+    const ctx = printing();
+    fs.mkdirSync(path.join(ctx.root, 'review'));
+    expect(run(ctx, args, { extraEnv }).stdout).toContain('made-up-pg');
+  });
+
+  it('matches a --with-login name in its exact case', () => {
+    const both = { example_token: 'made-up-lower', EXAMPLE_TOKEN: 'made-up-upper' };
+    const r = run(printing(), ['--with-login', 'example_token', '--', '-s', 'workspace-write', 'migrate'], {
+      extraEnv: { ...NEEDED, ...both },
+    });
+    expect(r.stdout.match(/made-up[a-z0-9-]*/g)).toEqual(['made-up-lower']);
+  });
+
+  const gitConfig = (key: string, value: string) => ({
+    GIT_CONFIG_COUNT: '2',
+    GIT_CONFIG_KEY_0: 'safe.directory',
+    GIT_CONFIG_VALUE_0: '/workspace',
+    GIT_CONFIG_KEY_1: key,
+    GIT_CONFIG_VALUE_1: value,
+  });
+  it.each<[string, Record<string, string>, number]>([
+    ['keeps git settings whole', gitConfig('core.pager', 'cat'), 5],
+    ['drops them all for a header with a login', gitConfig('http.extraheader', 'Authorization: Basic bWFkZS11cA=='), 0],
+    ['drops them all for a URL with a login', gitConfig('url.https://x:made-up@host/.insteadOf', 'https://host/'), 0],
+  ])('%s', (_what, settings, left) => {
+    const r = run(printing(), ['--', '-s', 'read-only', 'review this'], { extraEnv: settings });
+    expect(r.stdout).toContain('ran: ');
+    expect(r.stdout.match(/^GIT_CONFIG_/gm) ?? []).toHaveLength(left);
+  });
+
+  it('keeps every numbered git setting when --with-login names one', () => {
+    const extraEnv = gitConfig('http.extraheader', 'Authorization: Basic bWFkZS11cA==');
+    const args = ['--with-login', 'GIT_CONFIG_VALUE_1', '--', '-s', 'workspace-write', 'push this'];
+    const r = run(printing(), args, { extraEnv });
+    expect(r.stdout.match(/^GIT_CONFIG_/gm)).toHaveLength(5);
+  });
+
+  it.each<[string, string[], boolean]>([
+    ['the wrapper', ['--', '-s', 'read-only', 'review this'], false],
+    ['a resume', ['--', 'resume', '--last'], false],
+    ['the shim', ['-s', 'read-only', 'exec', 'review this'], true],
+  ])('starts nothing from %s when the environment is read only in part', (_what, args, viaShim) => {
+    const ctx = printing();
+    // Answers when asked whether it can, then breaks off halfway through the real read.
+    const cut = `#!/bin/bash
+[ "$1" = -0 ] || exec /usr/bin/env "$@"
+if mkdir "${path.join(ctx.root, 'asked')}" 2>/dev/null; then exec /usr/bin/env -0; fi
+printf 'PATH=/bin\\0'
+exit 1
+`;
+    fs.writeFileSync(path.join(ctx.bin, 'env'), cut, { mode: 0o755 });
+    const r = run(ctx, args, { extraEnv, viaShim, stdin: '' });
+    expect(r.status).toBe(1);
+    expect(r.stdout).toBe('');
+    expect(r.stderr).toContain('its logins could not be taken out');
   });
 });

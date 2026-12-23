@@ -105,6 +105,7 @@ Each provider reaches the plugin by its own path, all rooted at the `~/plugins` 
 | **Always-on ruleset, operator override** (e.g. impeccable) | not composed — hook only | `~/plugins/<n>/.nanoclaw-always-on.md` → `AGENTS.md`. Only for a plugin we do NOT control — never alongside the plugin's own `always-on.md`, or the directive lands twice | same |
 | **Opt-out** | `excludePlugins` (drops mount) | `excludePlugins` (drops mount) + skip the ruleset | `excludePlugins` skips the **ruleset** (and, for `bootstrap`, the runner-listed comment-rule module) — skills stay. The mirror is synced globally, not per group |
 | **Sub-plugin opt-out** | `excludePlugins: ["<n>/plugins/<sub>"]` — dropped from the SDK `plugins:` list, so its skills, commands, SessionStart hook and guards do not load | not registered (`codex plugin add`), so no skills and no hook trust; skills mirror drops it too | its `always-on.md` is not composed, its skills leave both the `~/.agents/skills` mirror and the session XDG copy, and `bootstrap/plugins/comment-rule` also drops its runner-listed feedback module. A REPO-ROOT ruleset (the repo's own `always-on.md`, or your `.nanoclaw-always-on.md`) is the repo's directive and is NOT withheld by a sub-path entry — exclude the repo to withhold that |
+| **Pack** (one entry for many skills) | `packs` in `data/plugin-scopes.json`: files stay mounted, nothing in it registers, one container skill stands for it | same | same (the legacy OpenCode mirror drops it at its next run) |
 | **Workgroup scope** | `data/plugin-scopes.json`: mounts only in the listed workgroups | same, and the ruleset skips it elsewhere; the subagent mirror never copies it | the ruleset skips it elsewhere; the skill and subagent mirrors never copy it |
 
 So the only artifacts ever worth generating are: **(1)** the manifests a repo ships
@@ -222,6 +223,13 @@ next spawn, and the enabler run is just a verification pass.
    do step 3. `false` means skills-only → skip to step 5. `codexRegisterable: true`
    means Codex **containers** will register it themselves at spawn — there is no
    command for you to run.
+
+   **Then read `skill list:` in the summary.** It gives what this plugin adds and each
+   group's new total. Claude Code caps that list, and over the cap agents lose the texts
+   that tell them when to load a skill. On a `WARNING`, don't leave it there: scope the
+   plugin to the workgroups that need it, or make it a pack with one entry
+   ([docs/workgroups.md](../../../docs/workgroups.md#keeping-the-skill-list-short)).
+   A plugin of many small vendor skills should be a pack from the start.
 
 3. **Author the always-on ruleset** — only for a plugin we do NOT control, and only
    when `sessionStartHook` is true, `hasOwnRuleset` is false, and `hasAlwaysOnFile` is

@@ -89,6 +89,7 @@ import {
 import { makeOnAction } from './channels/action-response.js';
 import { secretIntakeHooks } from './modules/secret-intake/service.js';
 import { routeInbound } from './router.js';
+import { startStallWatch } from './stall-watch.js';
 import { log } from './log.js';
 import { startBrowserTakeoverProxy } from './modules/browser-takeover/proxy.js';
 import { reportPreviewLost } from './modules/preview/notify.js';
@@ -876,6 +877,7 @@ export async function main(): Promise<void> {
       log.error('Initial channel recovery coordinator failed', { err });
     });
   startChannelRecoveryMonitor();
+  startStallWatch();
 
   startActiveDeliveryPoll();
   startSweepDeliveryPoll();

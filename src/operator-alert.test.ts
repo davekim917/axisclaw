@@ -207,6 +207,16 @@ describe('notifyOperators', () => {
     expect(await notifyOperators(long)).toBe(true);
   });
 
+  it('with ownersOnly, never falls over to an admin', async () => {
+    mocks.roleRows = [
+      { user_id: 'discord:owner-1', priority: 0 },
+      { user_id: 'slack:admin-2', priority: 1 },
+    ];
+    mocks.deliver.mockRejectedValue(new Error('down'));
+    expect(await notifyOperators('something broke', {}, { ownersOnly: true })).toBe(false);
+    expect(mocks.ensureUserDm.mock.calls.flat()).toEqual(['discord:owner-1']);
+  });
+
   it('falls over to the next recipient when the first is unreachable', async () => {
     mocks.roleRows = [{ user_id: 'discord:owner-1' }, { user_id: 'slack:owner-1' }];
     mocks.ensureUserDm.mockResolvedValueOnce(null);

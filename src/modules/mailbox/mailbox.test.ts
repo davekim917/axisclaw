@@ -599,7 +599,7 @@ describe('NanoclawAgentMailbox', () => {
         // same session on every pass.
         outboundIds: session.listOutboundMessageIds(),
         noticed: session.outboundHasContentLike('anything'),
-        answered: session.hasNonStatusReplyTo('m-inbound-only'),
+        answered: session.hasAnswerTo('m-inbound-only', null),
         // These two opened the accessors directly, ignoring the degrade this
         // whole case documents. The reads threw; worse, the CLEAR took the
         // WRITABLE handle and authored the container-owned outbound.db the

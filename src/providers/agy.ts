@@ -25,7 +25,7 @@ import { sessionHostStateDirFor } from '../session-manager.js';
 import { collectSiblingSupportDirs } from '../opencode-sync.js';
 import { resolvePluginServer } from '../plugin-mcp.js';
 import { effectiveExcludePlugins, splitExcludedPlugins } from '../plugin-exclusions.js';
-import { loadPluginScopes, pluginAllowedForWorkgroup, scopedPluginNames } from '../plugin-scopes.js';
+import { loadPluginScopes, packedPlugins, pluginAllowedForWorkgroup, scopedPluginNames } from '../plugin-scopes.js';
 import {
   DEFAULT_DENY_PLUGINS,
   discoverPortableSkills,
@@ -186,6 +186,7 @@ function renderAgySkills(
     denyPlugins: new Set([...DEFAULT_DENY_PLUGINS, ...outOfScope]),
     excludePlugins: splitExcludedPlugins(
       effectiveExcludePlugins(workgroupExcludePlugins, readContainerConfig(groupFolder).excludePlugins),
+      packedPlugins(),
     ),
   });
   // Support dirs are looked for only beside accepted skills, and only inside the root each was accepted under.

@@ -1076,20 +1076,26 @@ async function stageClone(input: {
   const objectsLinked = objectsAreLinked(staging, input.canonical);
 
   // Start point: the most complete known state of the branch (unpushed legacy
-  // work in canonical refs/heads/B stays reachable).
+  // work in canonical refs/heads/B stays reachable). A canonical keeps its own
+  // branches where they were published, so one that origin/B contains is only old.
+  const originBranchCommit = tryGit(
+    staging,
+    ['rev-parse', '--verify', '--quiet', `refs/remotes/origin/${branch}^{commit}`],
+    10_000,
+  );
+  const outdated =
+    canonicalBranchCommit !== null &&
+    originBranchCommit !== null &&
+    tryGit(staging, ['merge-base', '--is-ancestor', canonicalBranchCommit, originBranchCommit], 10_000) !== null;
   let startedFrom: CheckoutStartedFrom;
-  let startCommit: string | null = canonicalBranchCommit;
+  let startCommit: string | null = outdated ? null : canonicalBranchCommit;
   if (startCommit) {
     startedFrom = 'canonical-local';
   } else if (pin.kind === 'local-only') {
     startCommit = canonicalHead;
     startedFrom = 'local-head';
   } else {
-    startCommit = tryGit(
-      staging,
-      ['rev-parse', '--verify', '--quiet', `refs/remotes/origin/${branch}^{commit}`],
-      10_000,
-    );
+    startCommit = originBranchCommit;
     startedFrom = 'origin-branch';
     if (!startCommit) {
       startCommit = tryGit(staging, ['rev-parse', '--verify', '--quiet', 'refs/remotes/origin/HEAD^{commit}'], 10_000);

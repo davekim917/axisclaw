@@ -37,6 +37,11 @@
 # yields the CPU to its sibling cgroups (the interactive sessions) when they contend for it. MEMORY_SCOPE_TASKS_MAX,
 # an integer from 1 to 9999999, caps the processes and threads in the scope (TasksMax), so a fork loop stops there.
 #
+# It leaves the directory of that new scope's cgroup in memory_scope_dir, which is empty whenever the work gets no scope
+# of its own. memory_scope_end <dir> ends every process in such a scope: SIGTERM, which a heavy-run launcher
+# among them passes on to the run it holds in another scope, then SIGKILL for whatever is left 5 seconds later. An empty <dir> does
+# nothing, so work that runs inside a caller's scope never ends the caller's.
+#
 # MEMORY_SCOPE_ROOT prefixes its /proc/self and /sys/fs/cgroup paths, for tests.
 
 memory_scope_note() {
@@ -101,6 +106,7 @@ memory_scope_enter() {
   local least='' at=''
   local sd=(org.freedesktop.systemd1 /org/freedesktop/systemd1 org.freedesktop.systemd1.Manager) prop=()
   local required="${MEMORY_SCOPE_REQUIRED:-}"
+  memory_scope_dir=
   if [ "$limit" = infinity ]; then
     [ "$required" = 1 ] || return 0
     memory_scope_fail "$label" "$var is infinity, and the work needs a limit"
@@ -202,8 +208,34 @@ memory_scope_enter() {
     fi
   fi
   if memory_scope_in "$root" "$unit"; then
+    read -r self <"$root/proc/self/cgroup"
+    memory_scope_dir="$root/sys/fs/cgroup${self#0::}"
     memory_scope_adj "$root" "$label" "$unit"
     return
   fi
   memory_scope_fail "$label" "systemd did not move it into $unit within ${wait_s} s${reply:+: $reply}"
+}
+
+# memory_scope_signal <dir> <signal>: signals every process in the cgroup; 1 when it holds none.
+memory_scope_signal() {
+  local pids
+  mapfile -t pids < <(grep '^[1-9]' "$1/cgroup.procs" 2>/dev/null)
+  [ "${#pids[@]}" -gt 0 ] && kill -s "$2" "${pids[@]}" 2>/dev/null
+}
+
+memory_scope_end() {
+  local tries until=$((SECONDS + 5))
+  [ -n "$1" ] || return 0
+  memory_scope_signal "$1" TERM &&
+    while [ "$SECONDS" -lt "$until" ]; do
+      sleep 0.05
+      memory_scope_signal "$1" 0 || break
+    done
+  # Always, since a process can have forked and exited between the last two looks. The write fails once the cgroup is gone.
+  { echo 1 >"$1/cgroup.kill"; } 2>/dev/null || true
+  for ((tries = 0; tries < 40; tries++)); do
+    memory_scope_signal "$1" 0 || return 0
+    sleep 0.05
+  done
+  memory_scope_note "processes in ${1##*/} did not stop"
 }
