@@ -20,6 +20,7 @@ import {
   type NanoclawMailboxSession,
 } from './modules/mailbox/index.js';
 import type { HostWorkContinuation } from './modules/mailbox/ops/continuation.js';
+import type { InboundRoutingAnchor } from './modules/mailbox/ops/lookups.js';
 import { log } from './log.js';
 import { syncStalledDutyPages } from './sweep-stall-alert.js';
 import { withExistingMailboxSession } from './session-manager.js';
@@ -670,15 +671,29 @@ export function writeSystemWake(
   system: Record<string, unknown>,
   /** 1 = only the NEXT fresh container's first poll sees it; 0 = the running container sees it on its next poll. */
   onWake: 0 | 1 = 1,
+  opts: {
+    /** The conversation the wake continues; without one the runner uses the session's own. */
+    route?: InboundRoutingAnchor | null;
+    /** Renders it as a host note of this name (`src/host-origin.ts`). */
+    event?: string;
+  } = {},
 ): boolean {
+  const { route, event } = opts;
   return mailbox.insertDeferredMessageWithContextIfNew({
     id,
     kind: 'chat',
     timestamp: new Date().toISOString(),
-    platformId: session.agent_group_id,
-    channelType: 'agent',
-    threadId: null,
-    content: JSON.stringify({ text, sender: 'system', senderId: 'system', _system: withRequestSeq(mailbox, system) }),
+    platformId: route ? route.platform_id : session.agent_group_id,
+    channelType: route ? route.channel_type : 'agent',
+    threadId: route?.thread_id ?? null,
+    sourceSessionId: route?.source_session_id ?? null,
+    content: JSON.stringify({
+      text,
+      sender: 'system',
+      senderId: 'system',
+      ...(event && { origin: 'host', event }),
+      _system: withRequestSeq(mailbox, system),
+    }),
     processAfter: null,
     recurrence: null,
     onWake,

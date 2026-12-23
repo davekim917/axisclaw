@@ -74,6 +74,7 @@ import {
   markPending,
   pendingDeliveryRefusalNotices,
   clearDeliveryRefusalNotice,
+  countFailureNoticesBefore,
   type OutboundMessage as ForkOutboundMessage,
   type PendingDeliveryRefusalNotice,
 } from './ops/delivery.js';
@@ -186,6 +187,7 @@ import {
   listOverdueRecurringRows,
   listStuckGateResults,
   hasUnrecordedGateRows,
+  owesChatDelivery,
   syncProcessingAcks,
   type ContainerState as ForkContainerState,
   type OverdueRecurringRows,
@@ -309,6 +311,7 @@ export interface NanoclawMailboxSession extends MailboxSession {
   markDeliveryFailedIfUnsettled(messageOutId: string, errorMessage: string): void;
   pendingDeliveryRefusalNotices(): PendingDeliveryRefusalNotice[];
   clearDeliveryRefusalNotice(messageOutId: string): void;
+  countFailureNoticesBefore(msg: Pick<ForkOutboundMessage, 'seq' | 'channel_type' | 'platform_id'>): number;
   /** Approves a gate, recording the receipt of the request its card was rendered from. */
   markGateApproved(messageOutId: string, receipt: string | null): void;
   /** Preserve the delivery receipt while marking its activity line terminal. */
@@ -395,6 +398,7 @@ export interface NanoclawMailboxSession extends MailboxSession {
   listStuckGateResults(cutoffIso: string): StuckGateResults;
   /** A container gate row delivery has not recorded yet (see the op). */
   hasUnrecordedGateRows(): boolean;
+  owesChatDelivery(sinceIso: string): boolean;
   /** Raw snake_case claim rows; upstream's `getProcessingClaims` returns the record shape. */
   getProcessingClaimRows(): ProcessingClaim[];
   /** Oldest first; `[]` when the container never wrote the table (the normal case). */
@@ -850,6 +854,7 @@ function forkOps(
       markDeliveryFailedIfUnsettled(inbound, messageOutId, errorMessage),
     pendingDeliveryRefusalNotices: () => pendingDeliveryRefusalNotices(inbound),
     clearDeliveryRefusalNotice: (messageOutId) => clearDeliveryRefusalNotice(inbound, messageOutId),
+    countFailureNoticesBefore: (msg) => countFailureNoticesBefore(inbound, msg),
     markGateApproved: (messageOutId, receipt) => markGateApproved(inbound, messageOutId, receipt),
     markLifecycleTerminal: (messageOutId) => markLifecycleTerminal(inbound, messageOutId),
     insertMessage: async (message) => {
@@ -928,6 +933,7 @@ function forkOps(
     listStuckGateResults: (cutoffIso) =>
       listStuckGateResults(inbound, outboundPresent ? readableOutbound() : null, cutoffIso),
     hasUnrecordedGateRows: () => hasUnrecordedGateRows(inbound, outboundPresent ? readableOutbound() : null),
+    owesChatDelivery: (sinceIso) => owesChatDelivery(inbound, outboundPresent ? readableOutbound() : null, sinceIso),
     // Never-woken sessions: empty, not the opener's throw (runs every tick).
     listTurnUsageSince: (afterId) => readOutbound([], (outbound) => listTurnUsageSince(outbound, afterId)),
 

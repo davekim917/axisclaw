@@ -16,6 +16,7 @@ import { closeSessionDb, initTestSessionDb } from './modules/mailbox/testing.js'
 import { getPendingMessages } from './db/messages-in.js';
 import {
   extractAttachments,
+  extractRouting,
   formatMessages,
   stripInternalTags,
   stripLegacyTaskContract,
@@ -1096,6 +1097,57 @@ describe('spawn cancel envelope (_spawn_cancel)', () => {
     const result = formatMessages(getPendingMessages());
     // Should be a plain readable system note, not raw JSON
     expect(result).not.toContain('"task_id"');
+  });
+});
+
+describe('the note about a message that never arrived', () => {
+  const note = (over: Partial<MessageInRow>, content: object): MessageInRow =>
+    ({
+      id: 'delivery-failed-out-1',
+      kind: 'chat',
+      timestamp: '2026-01-05T12:00:00.000Z',
+      trigger: 1,
+      seq: 4,
+      platform_id: 'ag-peer',
+      channel_type: 'agent',
+      thread_id: null,
+      source_session_id: 'sess-peer',
+      content: JSON.stringify({
+        text: '[system] Your message #3 to harbor was not delivered.',
+        sender: 'system',
+        senderId: 'system',
+        ...content,
+      }),
+      ...over,
+    }) as MessageInRow;
+  const hostNote = { origin: 'host', event: 'delivery_failed' };
+
+  beforeEach(() => {
+    getInboundDb().exec(`
+      CREATE TABLE IF NOT EXISTS session_routing (id INTEGER PRIMARY KEY, channel_type TEXT, platform_id TEXT, thread_id TEXT);
+      INSERT OR REPLACE INTO session_routing VALUES (1, 'slack', 'slack:C0GARDEN', 'slack:C0GARDEN:100.1')`);
+  });
+
+  it('answers the peer it was meant for, never the chat bound here', () => {
+    expect(extractRouting([note({}, hostNote)])).toMatchObject({
+      channelType: 'agent',
+      platformId: 'ag-peer',
+      threadId: null,
+      inReplyTo: 'delivery-failed-out-1',
+    });
+  });
+
+  it.each([
+    ['about no conversation', { platform_id: 'ag-self', source_session_id: null }, hostNote],
+    ['any other system message from an agent', {}, {}],
+  ])('stays in the session when it is %s', (_what, over, content) => {
+    expect(extractRouting([note(over, content)])).toMatchObject({ platformId: 'slack:C0GARDEN' });
+  });
+
+  it('shows the host as its author, which a person called system does not get', () => {
+    const chat = { platform_id: 'slack:C0GARDEN', channel_type: 'slack', source_session_id: null };
+    expect(formatMessages([note(chat, hostNote)])).toContain(' origin="host" event="delivery_failed" sender="system"');
+    expect(formatMessages([note(chat, {})])).not.toContain('origin=');
   });
 });
 

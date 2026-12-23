@@ -18,7 +18,7 @@ import {
 } from '../../db/sessions.js';
 import { getMessagingGroup } from '../../db/messaging-groups.js';
 import { readContainerConfig } from '../../container-config.js';
-import { recordHtmlArtifactRefusal, reenterGuardedDeliveryAction, registerDeliveryAction } from '../../delivery.js';
+import { failWithNotice, reenterGuardedDeliveryAction, registerDeliveryAction } from '../../delivery.js';
 import { DENY, HOLD, defineGuardedAction, type GuardInput } from '../../guard/index.js';
 import { htmlArtifactRefusal } from '../../html-artifact.js';
 import { log } from '../../log.js';
@@ -428,7 +428,7 @@ async function execute(content: Record<string, unknown>, session: Session): Prom
     finished.set(req.requestId, { error: why });
     if (replay) refusals.set(content.approvalId as string, why);
     if (result.refusedHtml) {
-      await recordHtmlArtifactRefusal(session, req.requestId, why);
+      await failWithNotice(session, req.requestId, why);
       return { deferAck: true };
     }
     // Before recording, which can throw: the waiting tool call may have stopped listening before Slack answered.

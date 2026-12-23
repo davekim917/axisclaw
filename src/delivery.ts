@@ -55,7 +55,11 @@ import { checkCardContent, isAgentCardContent } from './channels/card-spec.js';
 import { clearOutbox, readOutboxFiles, withExistingMailboxSession } from './session-manager.js';
 import { isDispatchSeries, sessionOutboundStorageStat, type NanoclawMailboxSession } from './modules/mailbox/index.js';
 import type { RoutedTaskRow } from './modules/mailbox/ops/lookups.js';
-import type { OutboundMessage, PendingDeliveryRefusalNotice } from './modules/mailbox/ops/delivery.js';
+import {
+  DELIVERY_FAILED_NOTICE_PREFIX,
+  type OutboundMessage,
+  type PendingDeliveryRefusalNotice,
+} from './modules/mailbox/ops/delivery.js';
 import { pauseTypingRefreshAfterDelivery, setTypingAdapter } from './modules/typing/index.js';
 import { TASK_LIST_ENABLED } from './config.js';
 import {
@@ -74,7 +78,7 @@ import type { OutboundFile, ThreadHide } from './channels/adapter.js';
 import { parseTaskContent } from './modules/scheduling/task-content.js';
 import { isChannelVariant, type PendingApproval, type Session } from './types.js';
 import { attachSourcesFooter, sourcesFooterContext } from './sources-footer.js';
-import { htmlArtifactRefusal } from './html-artifact.js';
+import { HTML_REFUSAL, htmlArtifactRefusal } from './html-artifact.js';
 
 /** Cached per process and never invalidated: a session's spawn-child status never changes. */
 const spawnChildSessionCache = new Map<string, boolean>();
@@ -89,6 +93,13 @@ async function isSpawnChildSession(sessionId: string): Promise<boolean> {
 const ACTIVE_POLL_MS = 1000;
 const SWEEP_POLL_MS = 60_000;
 const MAX_DELIVERY_ATTEMPTS = 3;
+/**
+ * Wait before the second and the third try of a chat post, so a platform fault of a few seconds cannot use them all up.
+ * One message's waits stay inside the 30s send_file and send_card give it before they answer "unconfirmed".
+ */
+const POST_RETRY_DELAYS_MS = [3_000, 12_000];
+/** Each notice may prompt another send to the place that fails: this ends the exchange until someone writes. */
+const MAX_FAILURE_NOTICES_PER_PLACE = 3;
 
 /** A deterministic policy refusal: retrying cannot change the verdict, so it is recorded on the first attempt. */
 class DeliveryRefusal extends Error {}
@@ -105,14 +116,19 @@ export class NonBlockingDeliveryRetry extends Error {}
  * Bookkeeping failures never break delivery. The count is read BEFORE calling the adapter: recording attempt N and
  * marking the message failed are separate writes, so a host dying between them would otherwise re-send forever.
  */
-async function recordAttemptRow(messageId: string, sessionId: string, err: unknown): Promise<number | null> {
+async function recordAttemptRow(
+  messageId: string,
+  sessionId: string,
+  err: unknown,
+  retryDelayMs: number | undefined,
+): Promise<number | null> {
   /* eslint-disable no-catch-all/no-catch-all -- attempt bookkeeping must never break delivery */
   try {
     return await recordDeliveryAttempt({
       messageId,
       sessionId,
       now: new Date().toISOString(),
-      nextAttemptAt: null,
+      nextAttemptAt: retryDelayMs === undefined ? null : new Date(Date.now() + retryDelayMs).toISOString(),
       error: err instanceof Error ? err.message : String(err),
     });
   } catch (recordErr) {
@@ -778,6 +794,39 @@ export async function deliverSessionMessages(session: Session): Promise<DrainOut
   }
 }
 
+/** The content of a row someone was meant to read; null for every other row, a reaction included. */
+function readableChatContent(msg: { kind: string; content: string }): Record<string, unknown> | null {
+  if (msg.kind !== 'chat' && msg.kind !== 'chat-sdk') return null;
+  try {
+    const content = JSON.parse(msg.content) as Record<string, unknown> | null;
+    return content && typeof content === 'object' && content.operation !== 'reaction' ? content : null;
+    // eslint-disable-next-line no-catch-all/no-catch-all -- refuses the row as unreadable; deliverMessage's own JSON.parse reports it
+  } catch {
+    return null;
+  }
+}
+
+async function destinationLabel(channelType: string | null, platformId: string | null): Promise<string> {
+  if (!channelType || !platformId) return 'an unknown destination';
+  const name =
+    channelType === 'agent'
+      ? (await getAgentGroup(platformId))?.name
+      : (await getMessagingGroupByPlatform(channelType, platformId))?.name;
+  return name ?? platformId;
+}
+
+async function failedMessageNotice(msg: OutboundMessage, error: string): Promise<string> {
+  const content = readableChatContent(msg);
+  const said = [content?.text, content?.fallbackText, content?.question].find((v) => typeof v === 'string' && v !== '');
+  return scrubSecrets(
+    [
+      `[system] Your message${msg.seq === null ? '' : ` #${msg.seq}`} to ${await destinationLabel(msg.channel_type, msg.platform_id)} was not delivered, and the host will not try it again. Error: ${error}`,
+      ...(said ? [`It began: ${JSON.stringify((said as string).slice(0, 200))}`] : []),
+      'If it still matters, do what the error allows: send it again, or reach the person another way. If the error leaves open that it did arrive (a timeout, for example), check the conversation first, so nobody gets it twice. If sending there keeps failing, you stop hearing about it until someone writes to you again.',
+    ].join('\n'),
+  );
+}
+
 async function retryDeliveryRefusalNotices(
   session: Session,
   notices: PendingDeliveryRefusalNotice[],
@@ -790,7 +839,7 @@ async function retryDeliveryRefusalNotices(
     });
     return written === true;
   } catch (err) {
-    log.error('Could not queue an HTML delivery refusal notice. The next drain will retry.', {
+    log.error('Could not queue a failed-delivery notice. The next drain will retry.', {
       sessionId: session.id,
       err,
     });
@@ -806,19 +855,35 @@ export async function flushDeliveryRefusalNotices(
   if (notices.length === 0) return;
   const { writeSystemWake } = await import('./host-sweep.js');
   for (const notice of notices) {
+    const failed = notice.error.startsWith(HTML_REFUSAL)
+      ? undefined
+      : mailbox.getDueOutboundMessages([notice.message_out_id]).find((msg) => readableChatContent(msg));
     writeSystemWake(
       mailbox,
       session,
-      `html-delivery-refused-${notice.message_out_id}`,
-      `[system] ${notice.error}`,
-      { kind: 'html_artifact_delivery_refused', request_seq: notice.refusal_notice_seq || undefined },
+      `${DELIVERY_FAILED_NOTICE_PREFIX}${notice.message_out_id}`,
+      failed ? await failedMessageNotice(failed, notice.error) : `[system] ${notice.error}`,
+      {
+        kind: 'delivery_failed',
+        request_seq: notice.refusal_notice_seq || undefined,
+        ...(failed && {
+          failed_channel_type: failed.channel_type,
+          failed_platform_id: failed.platform_id,
+          told_through_seq: mailbox.readMaxOutboundSeq(),
+        }),
+      },
       0,
+      {
+        // Where the message was going to answer, so a second try lands in the same thread.
+        route: failed?.in_reply_to ? mailbox.getInboundRoutingAnchor(failed.in_reply_to) : null,
+        event: 'delivery_failed',
+      },
     );
     mailbox.clearDeliveryRefusalNotice(notice.message_out_id);
   }
 }
 
-export async function recordHtmlArtifactRefusal(
+export async function failWithNotice(
   session: Session,
   messageId: string,
   error: string,
@@ -902,6 +967,14 @@ async function drainSession(session: Session): Promise<DrainOutcome> {
   let sawError = !noticesComplete;
   const deliveredNow = new Set<string>(supersededEdits);
 
+  const owesFailureNotice = async (msg: OutboundMessage): Promise<boolean> =>
+    readableChatContent(msg) !== null &&
+    (await withExistingMailboxSession(
+      agentGroup.id,
+      session.id,
+      (mailbox) => mailbox.countFailureNoticesBefore(msg) < MAX_FAILURE_NOTICES_PER_PLACE,
+    )) === true;
+
   /** `decidedFrom` tells a fresh exhaustion from one inherited from a previous host's stored count. */
   const giveUpOnMessage = async (
     msg: (typeof undelivered)[number],
@@ -921,8 +994,8 @@ async function drainSession(session: Session): Promise<DrainOutcome> {
         err: err ?? errMsg,
       },
     );
-    if (err instanceof HtmlArtifactRefusal) {
-      await recordHtmlArtifactRefusal(session, msg.id, errMsg, msg.seq ?? 0);
+    if (err instanceof HtmlArtifactRefusal || (await owesFailureNotice(msg))) {
+      await failWithNotice(session, msg.id, errMsg, msg.seq ?? 0);
     } else {
       await ackDelivery(agentGroup.id, session.id, (mailbox) => {
         mailbox.markDeliveryFailed(msg.id, errMsg);
@@ -970,6 +1043,10 @@ async function drainSession(session: Session): Promise<DrainOutcome> {
       );
       // Nothing was sent, so nothing can overtake this row: no need to break the drain.
       continue;
+    }
+    if (stored?.next_attempt_at && Date.parse(stored.next_attempt_at) > Date.now()) {
+      sawError = true;
+      break;
     }
     try {
       // Outbound ids are unique only within one session's mailbox.
@@ -1036,7 +1113,12 @@ async function drainSession(session: Session): Promise<DrainOutcome> {
         await giveUpOnMessage(msg, 1, err.message, 'this attempt', err);
         continue;
       }
-      const attempts = await recordAttemptRow(msg.id, session.id, err);
+      // Agent routes and reactions fail for reasons of our own, and a wait would only hold back the rows behind them.
+      const retryDelayMs =
+        msg.channel_type !== 'agent' && readableChatContent(msg)
+          ? POST_RETRY_DELAYS_MS[stored?.attempts ?? 0]
+          : undefined;
+      const attempts = await recordAttemptRow(msg.id, session.id, err, retryDelayMs);
       if (attempts !== null && attempts >= MAX_DELIVERY_ATTEMPTS) {
         await giveUpOnMessage(msg, attempts, err instanceof Error ? err.message : String(err), 'this attempt', err);
       } else {
@@ -1842,7 +1924,7 @@ async function deliverMessage(
     if (rawOutcome?.workItem === undefined) {
       const sequence = rawOutcome?.requestId;
       if (!Number.isSafeInteger(sequence) || (sequence as number) < 1)
-        throw new Error('Malformed harness request identity');
+        throw new DeliveryRefusal('Malformed harness request identity');
       const source = await withExistingMailboxSession(session.agent_group_id, session.id, (mailbox) =>
         mailbox.getInboundRequestIdentity(sequence as number),
       );
@@ -1857,10 +1939,10 @@ async function deliverMessage(
       try {
         sourceContent = JSON.parse(source.content) as typeof sourceContent;
       } catch (error) {
-        throw new Error('Malformed harness request source', { cause: error });
+        throw new DeliveryRefusal('Malformed harness request source', { cause: error });
       }
       if (!isAdmissibleOutcomeRequestSource(source.kind, sourceContent))
-        throw new Error('Harness request identity is not an original human request');
+        throw new DeliveryRefusal('Harness request identity is not an original human request');
       const platformMessageId =
         typeof sourceContent.platformMsgId === 'string' && sourceContent.platformMsgId
           ? sourceContent.platformMsgId
@@ -1882,7 +1964,7 @@ async function deliverMessage(
     }
     const rendered = renderWorkOutcome(content.reporting.summary, rawOutcome, trustedRequest);
     if (content.text !== rendered.text || content.operation || content.files)
-      throw new Error('Malformed outcome envelope');
+      throw new DeliveryRefusal('Malformed outcome envelope');
     if (!wikiGroup) throw new Error('Outcome reporting requires a source agent group');
     const receiptScope = wikiGroup.workgroup_id ?? `agent-group:${wikiGroup.id}`;
     const claim = await claimWorkOutcome({
@@ -1906,7 +1988,7 @@ async function deliverMessage(
           );
       }
       if (claim.receipt.platform_id !== msg.platform_id)
-        throw new Error(
+        throw new DeliveryRefusal(
           'This work item already belongs to another reporting destination; inspect its receipt rather than reposting.',
         );
       if (claim.receipt.state === 'delivered')

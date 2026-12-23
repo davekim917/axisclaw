@@ -3,7 +3,8 @@
  * DBs. S5: a host-gated wake whose result cannot be recorded is not admitted;
  * the next tick runs the script again, and only a recorded execution is handed
  * to the container. S19: a spent task session is not closed while a container
- * gate row is still unrecorded, because delivery never visits it again.
+ * gate row is still unrecorded, or a message it sent has no verdict yet, because
+ * delivery never visits it again.
  */
 import fs from 'fs';
 
@@ -17,7 +18,8 @@ vi.mock('../../config.js', async () => {
   return { ...actual, DATA_DIR: TEST_DATA_DIR };
 });
 
-import { closeDb, createAgentGroup, getDb, initMigratedTestDb } from '../../db/index.js';
+import { closeDb, createAgentGroup, createMessagingGroup, getDb, initMigratedTestDb } from '../../db/index.js';
+import { deliverSessionMessages, setDeliveryAdapter } from '../../delivery.js';
 import { createSession, getSession } from '../../db/sessions.js';
 import { SWEEP_DUTY_INVENTORY, _listSweepRegistrationsForTesting, _sweepOnceForTesting } from '../../host-sweep.js';
 import { inboundDbPath, outboundDbPath } from '../../mailbox/sqlite/paths.js';
@@ -56,6 +58,7 @@ beforeEach(async () => {
 });
 
 afterEach(async () => {
+  vi.useRealTimers();
   await closeDb();
   fs.rmSync(TEST_DATA_DIR, { recursive: true, force: true });
 });
@@ -132,7 +135,7 @@ describe('S5 withholds a host-gated occurrence it could not record', () => {
     try {
       inbound.exec(`
         CREATE TRIGGER fail_notice BEFORE INSERT ON messages_in
-        WHEN NEW.id = 'html-delivery-refused-desk-test'
+        WHEN NEW.id = 'delivery-failed-desk-test'
         BEGIN SELECT RAISE(ABORT, 'notice write failed'); END
       `);
       await withExistingMailboxSession(AG, SESS, (mailbox) =>
@@ -151,7 +154,7 @@ describe('S5 withholds a host-gated occurrence it could not record', () => {
       });
       const notice = inbound.prepare("SELECT refusal_notice_seq FROM delivered WHERE message_out_id = 'desk-test'");
       const noticeCount = inbound.prepare(
-        "SELECT count(*) AS count FROM messages_in WHERE id = 'html-delivery-refused-desk-test'",
+        "SELECT count(*) AS count FROM messages_in WHERE id = 'delivery-failed-desk-test'",
       );
 
       await _sweepOnceForTesting();
@@ -190,6 +193,99 @@ describe('S5 withholds a host-gated occurrence it could not record', () => {
   });
 });
 
+/** The state S19 leaves the one session in. */
+async function collectSpentSession(): Promise<string> {
+  const s19 = _listSweepRegistrationsForTesting().duties.find((d) => d.name === SWEEP_DUTY_INVENTORY.S19)!;
+  const session = (await getSession(SESS))!;
+  await withExistingMailboxSession(AG, SESS, (mailbox) =>
+    s19.run({ session, agentGroupId: AG, mailbox, alive: false, plan: {} } as never),
+  );
+  return (await getSession(SESS))!.status;
+}
+
+describe('S19 keeps a finished one-shot task open while a message it sent has no verdict', () => {
+  function finishedTaskThatWrote(messageId: string, writtenAt: string): void {
+    const inbound = new Database(inboundDbPath(AG, SESS));
+    insertTaskRow(inbound, {
+      id: 'occ-once',
+      seriesId: 'watch',
+      processAfter: '2020-01-01T00:00:00.000Z',
+      recurrence: null,
+      content: JSON.stringify({ prompt: 'report once' }),
+    });
+    inbound.prepare("UPDATE messages_in SET status = 'completed' WHERE id = 'occ-once'").run();
+    inbound.close();
+    const outbound = new Database(outboundDbPath(AG, SESS));
+    outbound
+      .prepare(
+        `INSERT INTO messages_out (id, seq, timestamp, kind, platform_id, channel_type, content)
+         VALUES (?, 1, ?, 'chat', 'telegram:123', 'telegram', '{"text":"the beds are dry"}')`,
+      )
+      .run(messageId, writtenAt);
+    outbound.close();
+  }
+
+  it('through every try and until the agent has read that it failed', async () => {
+    await createMessagingGroup({
+      id: 'mg-beds',
+      channel_type: 'telegram',
+      platform_id: 'telegram:123',
+      name: 'Beds',
+      is_group: 1,
+      unknown_sender_policy: 'public',
+      created_at: new Date().toISOString(),
+    });
+    await getDb().run(
+      `INSERT INTO agent_destinations (agent_group_id, local_name, target_type, target_id, created_at)
+       VALUES (?, 'beds', 'channel', 'mg-beds', ?)`,
+      AG,
+      new Date().toISOString(),
+    );
+    const deliver = vi.fn().mockRejectedValue(new Error('channel archived'));
+    setDeliveryAdapter({ deliver });
+    finishedTaskThatWrote('report', new Date().toISOString());
+
+    expect(await collectSpentSession()).toBe('active');
+    for (let tries = 1; tries <= 3; tries++) {
+      await deliverSessionMessages((await getSession(SESS))!);
+      expect(deliver).toHaveBeenCalledTimes(tries);
+      expect(await collectSpentSession()).toBe('active');
+      vi.useFakeTimers({ toFake: ['Date'], now: Date.now() + 20_000 });
+    }
+
+    const inbound = new Database(inboundDbPath(AG, SESS));
+    const readByAgent = inbound.prepare(
+      "UPDATE messages_in SET status = 'completed' WHERE id IN ('delivery-failed-report', 'recall-delivery-failed-report')",
+    );
+    expect(readByAgent.run().changes).toBe(2);
+    inbound.close();
+    expect(await collectSpentSession()).toBe('closed');
+  });
+
+  it('but not for longer than a day', async () => {
+    finishedTaskThatWrote('never-settled', new Date(Date.now() - 25 * 60 * 60 * 1000).toISOString());
+    expect(await collectSpentSession()).toBe('closed');
+  });
+
+  it.each([
+    [1, 'active'],
+    [25, 'closed'],
+  ])('%i hours after a failure whose notice could not be written, it is %s', async (hours, status) => {
+    const failedAt = new Date(Date.now() - hours * 60 * 60 * 1000).toISOString();
+    finishedTaskThatWrote('report', failedAt);
+    const inbound = new Database(inboundDbPath(AG, SESS));
+    inbound
+      .prepare(
+        `INSERT INTO delivered (message_out_id, status, error, delivered_at, refusal_notice_seq)
+         VALUES ('report', 'failed', 'channel archived', ?, 1)`,
+      )
+      .run(failedAt);
+    inbound.close();
+
+    expect(await collectSpentSession()).toBe(status);
+  });
+});
+
 describe('S19 keeps a spent task session open while a gate row is unrecorded', () => {
   it('closes it only once delivery has recorded the row', async () => {
     const inbound = new Database(inboundDbPath(AG, SESS));
@@ -207,21 +303,12 @@ describe('S19 keeps a spent task session open while a gate row is unrecorded', (
       .prepare(`INSERT INTO messages_out (id, seq, timestamp, kind, content) VALUES ('gate-once', 1, ?, 'task_log', ?)`)
       .run(new Date().toISOString(), JSON.stringify({ gate: { occurrenceId: 'occ-once', wakeAgent: false } }));
 
-    const s19 = _listSweepRegistrationsForTesting().duties.find((d) => d.name === SWEEP_DUTY_INVENTORY.S19)!;
-    const gc = async () => {
-      const session = (await getSession(SESS))!;
-      await withExistingMailboxSession(AG, SESS, (mailbox) =>
-        s19.run({ session, agentGroupId: AG, mailbox, alive: false, plan: {} } as never),
-      );
-      return (await getSession(SESS))!.status;
-    };
-
-    expect(await gc()).toBe('active');
+    expect(await collectSpentSession()).toBe('active');
 
     inbound
       .prepare("INSERT INTO delivered (message_out_id, status, delivered_at) VALUES ('gate-once', 'delivered', ?)")
       .run(new Date().toISOString());
-    expect(await gc()).toBe('closed');
+    expect(await collectSpentSession()).toBe('closed');
     inbound.close();
     outbound.close();
   });

@@ -175,9 +175,15 @@ beforeEach(async () => {
 });
 
 afterEach(async () => {
+  vi.useRealTimers();
   await closeDb();
   if (fs.existsSync(TEST_DIR)) fs.rmSync(TEST_DIR, { recursive: true });
 });
+
+/** Moves the host's clock past any wait before the next try. */
+function passRetryWait(): void {
+  vi.useFakeTimers({ toFake: ['Date'], now: Date.now() + 20_000 });
+}
 
 describe('HTML artifacts at the public delivery boundary', () => {
   const registryFile = `${TEST_DIR}/html-artifact-designs.json`;
@@ -217,7 +223,7 @@ describe('HTML artifacts at the public delivery boundary', () => {
   function notices(groupId: string, sessionId: string, id: string): unknown[] {
     const db = openInboundDbAt(inboundDbPath(groupId, sessionId));
     try {
-      return db.prepare('SELECT content FROM messages_in WHERE id = ?').all(`html-delivery-refused-${id}`);
+      return db.prepare('SELECT content FROM messages_in WHERE id = ?').all(`delivery-failed-${id}`);
     } finally {
       db.close();
     }
@@ -1503,14 +1509,17 @@ describe('deliverSessionMessages — retry and permanent failure', () => {
     expect(callCount).toBe(1);
 
     // Attempt 2
+    passRetryWait();
     await deliverSessionMessages(session);
     expect(callCount).toBe(2);
 
     // Attempt 3 — should mark as permanently failed
+    passRetryWait();
     await deliverSessionMessages(session);
     expect(callCount).toBe(3);
 
     // Attempt 4 — message is now in delivered (as failed), adapter not called
+    passRetryWait();
     await deliverSessionMessages(session);
     expect(callCount).toBe(3);
 
@@ -1541,7 +1550,9 @@ describe('deliverSessionMessages — retry and permanent failure', () => {
     inDb.close();
 
     // Attempts 2 and 3 — exhausts MAX_DELIVERY_ATTEMPTS
+    passRetryWait();
     await deliverSessionMessages(session);
+    passRetryWait();
     await deliverSessionMessages(session);
 
     // The row must end as status='failed', never 'delivered'
@@ -1574,10 +1585,12 @@ describe('deliverSessionMessages — retry and permanent failure', () => {
     expect(callCount).toBe(1);
 
     // Attempt 2 — succeeds
+    passRetryWait();
     await deliverSessionMessages(session);
     expect(callCount).toBe(2);
 
     // Attempt 3 — not called, message already delivered
+    passRetryWait();
     await deliverSessionMessages(session);
     expect(callCount).toBe(2);
   });
@@ -1691,7 +1704,9 @@ describe('deliverSessionMessages — permission check', () => {
 
     // Deliver 3 times to exhaust retries
     await deliverSessionMessages(session);
+    passRetryWait();
     await deliverSessionMessages(session);
+    passRetryWait();
     await deliverSessionMessages(session);
 
     // Adapter never called — permission check throws before reaching it
@@ -3308,6 +3323,7 @@ describe('delivery sweep gate — delivery is never stranded (A14-A17)', () => {
     expect(first).toBe('error');
     expect(peekQuietDeliveryMark(session.id)).toBeUndefined();
 
+    passRetryWait();
     await sweepDeliverSession(session, Date.now());
     expect(attempts).toBe(2);
   });

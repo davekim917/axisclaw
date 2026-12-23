@@ -14,7 +14,7 @@ skills: [communication]
 **Observe it:**
 - `messages_in` (session `inbound.db`): the human message, `kind = 'chat-sdk'`.
 - `messages_out` (session `outbound.db`): the reply, `kind = 'chat'`, `in_reply_to` = the inbound id.
-- `delivered` (session `inbound.db`): `status = 'delivered'` and the platform message id for that reply.
+- `delivered` (session `inbound.db`): `status = 'delivered'` and the platform message id for that reply. After the last try fails it is `failed` with the error, and `messages_in` gets a `delivery-failed-<outbound id>` note that wakes the agent.
 - `turn_usage` (central `data/v2.db`): one row per model, `trigger = 'human'`, with provider and model.
 
 **Verify:** `pnpm exec tsx scripts/fleet-probe.ts --group fleet-probe-<provider>` runs this path end to end on a test group, through `routeInbound` on the CLI channel. It does not cover a platform adapter's inbound or a platform post: for those, `logs/post-deploy-inbound.json` has the per-platform verdict.

@@ -161,13 +161,59 @@ function insertOutbound(
   msgId: string,
   kind = 'chat',
   content: Record<string, unknown> = { text: msgId },
+  row: { seq?: number; inReplyTo?: string } = {},
 ): void {
   const db = new Database(outboundDbPath('ag-1', sessionId));
   db.prepare(
-    `INSERT INTO messages_out (id, timestamp, kind, platform_id, channel_type, content)
-     VALUES (?, ?, ?, 'telegram:123', 'telegram', ?)`,
-  ).run(msgId, now(), kind, JSON.stringify(content));
+    `INSERT INTO messages_out (id, timestamp, kind, platform_id, channel_type, content, seq, in_reply_to)
+     VALUES (?, ?, ?, 'telegram:123', 'telegram', ?, ?, ?)`,
+  ).run(msgId, now(), kind, JSON.stringify(content), row.seq ?? null, row.inReplyTo ?? null);
   db.close();
+}
+
+/** Moves the host's clock past any wait before the next try. */
+function passRetryWait(): void {
+  vi.setSystemTime(Date.now() + 20_000);
+}
+
+async function drainUntilGivenUp(session: Session): Promise<void> {
+  for (let i = 0; i < 3; i++) {
+    await host!.delivery.deliverSessionMessages(session);
+    passRetryWait();
+  }
+}
+
+interface Notice {
+  id: string;
+  platform_id: string | null;
+  thread_id: string | null;
+  content: string;
+}
+
+/** What the agent was woken with about messages that did not arrive. */
+function failureNotices(sessionId: string): Notice[] {
+  const db = new Database(inboundDbPath('ag-1', sessionId), { readonly: true });
+  try {
+    return db
+      .prepare(
+        "SELECT id, platform_id, thread_id, content FROM messages_in WHERE id LIKE 'delivery-failed-%' ORDER BY seq",
+      )
+      .all() as Notice[];
+  } finally {
+    db.close();
+  }
+}
+
+async function personWrites(session: Session, id: string, threadId: string | null = null): Promise<void> {
+  await host!.sessions.writeSessionMessage(session.agent_group_id, session.id, {
+    id,
+    kind: 'chat-sdk',
+    timestamp: now(),
+    platformId: 'telegram:123',
+    channelType: 'telegram',
+    threadId,
+    content: JSON.stringify({ text: 'which bed is dry?', sender: 'Rae Doe', senderId: 'U-RAE' }),
+  });
 }
 
 /** Attempts a previous host recorded — rows only, no module state. */
@@ -234,6 +280,7 @@ function gaveUpCalls(): Array<Record<string, unknown>> {
 }
 
 beforeEach(() => {
+  vi.useFakeTimers({ toFake: ['Date'] });
   if (fs.existsSync(TEST_DIR)) fs.rmSync(TEST_DIR, { recursive: true });
   fs.mkdirSync(TEST_DIR, { recursive: true });
   poisoned.clear();
@@ -247,6 +294,7 @@ beforeEach(() => {
 afterEach(async () => {
   await host?.db.closeDb();
   host = undefined;
+  vi.useRealTimers();
   vi.resetModules();
   if (fs.existsSync(TEST_DIR)) fs.rmSync(TEST_DIR, { recursive: true });
 });
@@ -259,11 +307,13 @@ describe('delivery_attempts is the retry authority', () => {
     insertOutbound(session.id, 'out-poison');
 
     expect(await delivery.deliverSessionMessages(session)).toBe('error');
+    passRetryWait();
     expect(await delivery.deliverSessionMessages(session)).toBe('error');
     expect(gaveUpCalls()).toHaveLength(0);
     expect(attemptRow('out-poison')?.attempts).toBe(2);
 
     // The host goes away. The row does not.
+    passRetryWait();
     ({ delivery } = await restartHost());
     expect(await delivery.deliverSessionMessages(session)).toBe('error');
 
@@ -282,10 +332,12 @@ describe('delivery_attempts is the retry authority', () => {
     // The incident shape: a crash-looping host, one delivery attempt per
     // process lifetime. With an in-memory counter this never gives up.
     await delivery.deliverSessionMessages(session);
+    passRetryWait();
     ({ delivery } = await restartHost());
     await delivery.deliverSessionMessages(session);
     expect(gaveUpCalls()).toHaveLength(0);
 
+    passRetryWait();
     ({ delivery } = await restartHost());
     await delivery.deliverSessionMessages(session);
 
@@ -303,6 +355,7 @@ describe('delivery_attempts is the retry authority', () => {
     expect(attemptRow('out-flaky')?.attempts).toBe(1);
 
     poisoned.delete('out-flaky');
+    passRetryWait();
     expect(await delivery.deliverSessionMessages(session)).toBe('clean');
 
     expect(attemptRow('out-flaky')).toBeUndefined();
@@ -386,12 +439,12 @@ describe('delivery_attempts is the retry authority', () => {
   });
 
   it('the give-up path still runs orphaned repository-fence recovery', async () => {
-    const { delivery } = await bootHost();
+    await bootHost();
     const session = await seedSession();
     poisoned.add('out-fenced');
     insertOutbound(session.id, 'out-fenced');
 
-    for (let i = 0; i < 3; i++) await delivery.deliverSessionMessages(session);
+    await drainUntilGivenUp(session);
 
     expect(gaveUpCalls()).toHaveLength(1);
     expect(fenceRecovery).toHaveBeenCalledTimes(1);
@@ -445,5 +498,112 @@ describe('delivery_attempts is the retry authority', () => {
     ).toHaveLength(1);
     expect(gaveUpCalls()).toHaveLength(0);
     expect(logSpy.error).not.toHaveBeenCalled();
+  });
+});
+
+describe('a chat message whose tries fail', () => {
+  /** The active poll, one drain a second. */
+  async function pollFor(session: Session, seconds: number): Promise<void> {
+    for (let i = 0; i < seconds; i++) {
+      await host!.delivery.deliverSessionMessages(session);
+      vi.setSystemTime(Date.now() + 1_000);
+    }
+  }
+
+  it('outlasts a platform fault of ten seconds and is sent once', async () => {
+    await bootHost();
+    const session = await seedSession();
+    poisoned.add('out-answer');
+    insertOutbound(session.id, 'out-answer');
+
+    await pollFor(session, 10);
+    expect(deliveredRow(session.id, 'out-answer')).toBeUndefined();
+
+    poisoned.delete('out-answer');
+    attempted = [];
+    await pollFor(session, 20);
+
+    expect(attempted).toEqual(['out-answer']);
+    expect(deliveredRow(session.id, 'out-answer')?.status).toBe('delivered');
+    expect(failureNotices(session.id)).toEqual([]);
+  });
+
+  it('gets its verdict before a send_file call stops waiting for it', async () => {
+    await bootHost();
+    const session = await seedSession();
+    poisoned.add('out-file');
+    insertOutbound(session.id, 'out-file');
+
+    await pollFor(session, 25);
+
+    expect(deliveredRow(session.id, 'out-file')).toEqual({ status: 'failed', error: 'refused out-file' });
+  });
+
+  it('is told to the agent once, in the conversation it was answering', async () => {
+    await bootHost();
+    const session = await seedSession();
+    await personWrites(session, 'asked', 'telegram:123:7');
+    poisoned.add('out-reply');
+    insertOutbound(session.id, 'out-reply', 'chat', { text: 'out-reply' }, { seq: 5, inReplyTo: 'asked' });
+
+    await drainUntilGivenUp(session);
+    await drainUntilGivenUp(session);
+
+    const notices = failureNotices(session.id);
+    expect(notices).toEqual([
+      expect.objectContaining({
+        id: 'delivery-failed-out-reply',
+        platform_id: 'telegram:123',
+        thread_id: 'telegram:123:7',
+      }),
+    ]);
+    const content = JSON.parse(notices[0].content) as { text: string };
+    expect(content).toMatchObject({ senderId: 'system', origin: 'host', event: 'delivery_failed' });
+    expect(content.text).toContain('Your message #5 to Test Chat was not delivered');
+    expect(content.text).toContain('refused out-reply');
+    expect(attempted).toEqual(['out-reply', 'out-reply', 'out-reply']);
+  });
+
+  it('tells of every message written before the first notice, and stops after three to a place nobody writes from', async () => {
+    await bootHost();
+    const session = await seedSession();
+    const send = (id: string, seq: number): void => {
+      poisoned.add(id);
+      insertOutbound(session.id, id, 'chat', { text: id }, { seq });
+    };
+    const told = (): string[] => failureNotices(session.id).map((n) => n.id.replace('delivery-failed-', ''));
+
+    const together = ['out-1', 'out-2', 'out-3', 'out-4'];
+    together.forEach((id, i) => send(id, 101 + 2 * i));
+    for (let i = 0; i < together.length; i++) await drainUntilGivenUp(session);
+    expect(told()).toEqual(together);
+
+    send('out-answer-to-notice', 109);
+    await drainUntilGivenUp(session);
+    expect(deliveredRow(session.id, 'out-answer-to-notice')?.status).toBe('failed');
+    expect(told()).toEqual(together);
+
+    await personWrites(session, 'asked-again');
+    const afterwards = ['out-5', 'out-6', 'out-7'];
+    for (const [i, id] of [...afterwards, 'out-8'].entries()) {
+      send(id, 111 + 2 * i);
+      await drainUntilGivenUp(session);
+    }
+    expect(deliveredRow(session.id, 'out-8')?.status).toBe('failed');
+    expect(told()).toEqual([...together, ...afterwards]);
+  });
+
+  it('says nothing about a reaction, and does not hold the answer behind one', async () => {
+    await bootHost();
+    const session = await seedSession();
+    poisoned.add('out-eyes');
+    insertOutbound(session.id, 'out-eyes', 'chat', { operation: 'reaction', emoji: 'eyes', text: 'out-eyes' });
+    insertOutbound(session.id, 'out-answer');
+
+    await pollFor(session, 4);
+
+    expect(deliveredRow(session.id, 'out-eyes')?.status).toBe('failed');
+    expect(deliveredRow(session.id, 'out-answer')?.status).toBe('delivered');
+    expect(failureNotices(session.id)).toEqual([]);
   });
 });

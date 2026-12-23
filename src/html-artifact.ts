@@ -211,6 +211,9 @@ async function validateFile(file: OutboundFile, workgroupId: string | null): Pro
   }
 }
 
+/** How every refusal below begins: it says what to fix, and says nothing about the place the file was going to. */
+export const HTML_REFUSAL = 'HTML artifact delivery refused';
+
 export async function htmlArtifactRefusal(
   content: Record<string, unknown>,
   files: OutboundFile[] | undefined,
@@ -223,7 +226,7 @@ export async function htmlArtifactRefusal(
     if (typeof value === 'string') {
       const issue = htmlLinkIssue(value);
       if (issue)
-        return `HTML artifact delivery refused. ${issue} ${await artifactAdvice(workgroupId)} For chat, attach it with send_file.`;
+        return `${HTML_REFUSAL}. ${issue} ${await artifactAdvice(workgroupId)} For chat, attach it with send_file.`;
     } else if (value !== null && typeof value === 'object') {
       for (const child of Object.values(value)) values.push(child);
     }
@@ -233,7 +236,7 @@ export async function htmlArtifactRefusal(
     : [];
   for (const name of names) {
     if (!files?.some(({ filename }) => filename === name)) {
-      return `HTML artifact delivery refused for ${JSON.stringify(name.slice(0, 160))}. The staged file is missing or unreadable. ${await artifactAdvice(workgroupId)} For chat, attach it with send_file.`;
+      return `${HTML_REFUSAL} for ${JSON.stringify(name.slice(0, 160))}. The staged file is missing or unreadable. ${await artifactAdvice(workgroupId)} For chat, attach it with send_file.`;
     }
   }
   return htmlAttachmentRefusal(files ?? [], workgroupId);
@@ -244,7 +247,7 @@ export async function htmlAttachmentRefusal(files: OutboundFile[], workgroupId: 
     if (!checkedFilename(file.filename)) continue;
     const issue = await validateFile(file, workgroupId);
     if (issue) {
-      return `HTML artifact delivery refused for ${JSON.stringify(file.filename.slice(0, 160))}. ${issue} ${await artifactAdvice(workgroupId)}`;
+      return `${HTML_REFUSAL} for ${JSON.stringify(file.filename.slice(0, 160))}. ${issue} ${await artifactAdvice(workgroupId)}`;
     }
   }
   return null;

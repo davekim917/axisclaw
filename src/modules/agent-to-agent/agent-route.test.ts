@@ -8,8 +8,9 @@ import { log } from '../../log.js';
 import { createDestination } from './db/agent-destinations.js';
 import { closeDb, createAgentGroup, initMigratedTestDb } from '../../db/index.js';
 import { createSession, updateSession } from '../../db/sessions.js';
+import { failWithNotice } from '../../delivery.js';
 import { initSessionFolder, sessionDir, writeSessionMessage } from '../../session-manager.js';
-import { inboundDbPath } from '../../mailbox/sqlite/paths.js';
+import { inboundDbPath, outboundDbPath } from '../../mailbox/sqlite/paths.js';
 import { getRawDb } from '../../db/connection.js';
 import { RawAccessOutsideSyncBlockError, withRawDb } from '../../db/central-lease.js';
 import { SessionDbMissingError } from '../mailbox/index.js';
@@ -309,6 +310,36 @@ describe('routeAgentMessage return-path', () => {
     expect(s1Rows[0].platform_id).toBe(B);
     expect(JSON.parse(s1Rows[0].content).text).toBe('pong');
     expect(s2Rows).toHaveLength(0);
+  });
+
+  it('a second try after a lost reply still lands in the originating session', async () => {
+    await routeAgentMessage(
+      { id: 'msg-from-S1', platform_id: B, content: JSON.stringify({ text: 'ping' }), in_reply_to: null },
+      S1,
+    );
+    const asked = readPairedInboundTriggers(B, SB.id)[0].id;
+    const outbound = new Database(outboundDbPath(B, SB.id));
+    outbound
+      .prepare(
+        `INSERT INTO messages_out (id, seq, timestamp, kind, platform_id, channel_type, content, in_reply_to)
+         VALUES ('lost-reply', 5, ?, 'chat', ?, 'agent', ?, ?)`,
+      )
+      .run(now(), A, JSON.stringify({ text: 'pong' }), asked);
+    outbound.close();
+
+    await failWithNotice(SB, 'lost-reply', 'database is locked', 5);
+    await routeAgentMessage(
+      {
+        id: 'second-try',
+        platform_id: A,
+        content: JSON.stringify({ text: 'pong again' }),
+        in_reply_to: 'delivery-failed-lost-reply',
+      },
+      SB,
+    );
+
+    expect(readPairedInboundTriggers(A, S1.id).map((row) => JSON.parse(row.content).text)).toEqual(['pong again']);
+    expect(readPairedInboundTriggers(A, S2.id)).toHaveLength(0);
   });
 
   it('fallback: a2a with no in_reply_to falls through to newest-session lookup', async () => {

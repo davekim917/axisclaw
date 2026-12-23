@@ -90,6 +90,38 @@ export function clearDeliveryRefusalNotice(db: Database.Database, messageOutId: 
   db.prepare('UPDATE delivered SET refusal_notice_seq = NULL WHERE message_out_id = ?').run(messageOutId);
 }
 
+/** The runner derives the same id to hold the notice of a failure its own tool reports (`db/delivery-acks.ts`). */
+export const DELIVERY_FAILED_NOTICE_PREFIX = 'delivery-failed-';
+
+/**
+ * Notices that the place `msg` goes to fails, queued before `msg` was written and with nobody but the host heard from
+ * since. Order is read from outbound seqs on one side and inbound seqs on the other: the two are not one sequence.
+ */
+export function countFailureNoticesBefore(
+  db: Database.Database,
+  msg: Pick<OutboundMessage, 'seq' | 'channel_type' | 'platform_id'>,
+): number {
+  return (
+    db
+      .prepare(
+        `WITH rows AS (
+           SELECT id, seq, kind, CASE WHEN json_valid(content) THEN content ELSE '{}' END AS content FROM messages_in
+         )
+         SELECT COUNT(*) AS told FROM rows AS notice
+          WHERE substr(notice.id, 1, ${DELIVERY_FAILED_NOTICE_PREFIX.length}) = '${DELIVERY_FAILED_NOTICE_PREFIX}'
+            AND json_extract(notice.content, '$._system.failed_channel_type') IS ?
+            AND json_extract(notice.content, '$._system.failed_platform_id') IS ?
+            AND json_extract(notice.content, '$._system.told_through_seq') < ?
+            AND NOT EXISTS (
+              SELECT 1 FROM rows AS heard
+               WHERE heard.seq > notice.seq AND heard.kind <> 'system'
+                 AND json_extract(heard.content, '$.senderId') IS NOT 'system'
+            )`,
+      )
+      .get(msg.channel_type, msg.platform_id, msg.seq ?? Number.MAX_SAFE_INTEGER) as { told: number }
+  ).told;
+}
+
 export function markDeliveryFailed(
   db: Database.Database,
   messageOutId: string,

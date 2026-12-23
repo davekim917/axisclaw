@@ -147,7 +147,15 @@ export interface RoutingContext {
 function isSessionLocalSystemNotification(message: MessageInRow | undefined): boolean {
   if (message?.channel_type !== 'agent') return false;
   try {
-    const content = JSON.parse(message.content) as { sender?: unknown; senderId?: unknown };
+    const content = JSON.parse(message.content) as {
+      sender?: unknown;
+      senderId?: unknown;
+      origin?: unknown;
+      event?: unknown;
+    };
+    // A lost answer to a peer: the second try goes back to that peer's session, never to the chat bound here.
+    const toPeer = content.origin === 'host' && content.event === 'delivery_failed' && message.source_session_id;
+    if (toPeer) return false;
     return content.sender === 'system' && content.senderId === 'system';
   } catch {
     return false;

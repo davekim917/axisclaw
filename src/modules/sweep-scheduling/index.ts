@@ -62,6 +62,9 @@ export async function _prepareDueWakeForTesting(
   return prepareDueWake(mailbox, agentGroupId, sessionId);
 }
 
+/** Far past a message's last try, and a spent session cannot stay open on it for longer. */
+const UNSETTLED_MESSAGE_HOLD_MS = 24 * 60 * 60 * 1000;
+
 function registerSchedulingSweepDuties(): void {
   const id = SWEEP_DUTY_INVENTORY;
 
@@ -144,6 +147,13 @@ function registerSchedulingSweepDuties(): void {
         // result would never be recorded after close.
         if (mailbox!.hasUnrecordedGateRows()) {
           log.info('Kept a spent task session open — a pre-task result is not recorded yet', {
+            sessionId: session.id,
+            threadId: session.thread_id,
+          });
+          return;
+        }
+        if (mailbox!.owesChatDelivery(new Date(Date.now() - UNSETTLED_MESSAGE_HOLD_MS).toISOString())) {
+          log.info('Kept a spent task session open — a message it sent has no verdict yet', {
             sessionId: session.id,
             threadId: session.thread_id,
           });

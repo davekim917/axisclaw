@@ -2,7 +2,8 @@
  * Wait for the host's delivery verdict in inbound.db's `delivered` table, so send_file can surface upload
  * failures instead of fire-and-forget.
  */
-import { readDeliveredRow, type DeliveredRow } from '../modules/mailbox/index.js';
+import { readDeliveredRow, releaseProcessingClaims, type DeliveredRow } from '../modules/mailbox/index.js';
+import { markCompleted, markProcessing } from './messages-in.js';
 
 export interface DeliveryAck {
   status: 'delivered' | 'failed';
@@ -13,6 +14,8 @@ export interface DeliveryAck {
 }
 
 const POLL_INTERVAL_MS = 300;
+/** Same value as the host's (`src/modules/mailbox/ops/delivery.ts`): the id of its wake about a failed message. */
+const DELIVERY_FAILED_NOTICE_PREFIX = 'delivery-failed-';
 
 function readRow(messageId: string): DeliveredRow | undefined {
   const row = readDeliveredRow(messageId);
@@ -37,7 +40,18 @@ function toAck(row: DeliveredRow): DeliveryAck {
 
 /** null on timeout: the host may still deliver, so callers report "sent; delivery unconfirmed", not failure. */
 export async function awaitDeliveryAck(messageId: string, timeoutMs: number): Promise<DeliveryAck | null> {
-  return pollAck(messageId, Date.now() + timeoutMs, false);
+  // Held while the caller waits: it reports a failure itself, and being told twice invites sending twice.
+  const notice = [`${DELIVERY_FAILED_NOTICE_PREFIX}${messageId}`];
+  markProcessing(notice);
+  let reported = false;
+  try {
+    const ack = await pollAck(messageId, Date.now() + timeoutMs, false);
+    reported = ack?.status === 'failed';
+    return ack;
+  } finally {
+    if (reported) markCompleted(notice);
+    else releaseProcessingClaims(notice);
+  }
 }
 
 /**

@@ -443,6 +443,28 @@ export function hasUnrecordedGateRows(inDb: Database.Database, outDb: Database.D
 }
 
 /**
+ * Delivery visits active sessions only, so closing a session holding one would lose the message or the notice of its
+ * failure. `sinceIso` ends the hold for a row that never gets a verdict, such as an outcome whose post is uncertain, and
+ * for a notice that can never be written.
+ */
+export function owesChatDelivery(inDb: Database.Database, outDb: Database.Database | null, sinceIso: string): boolean {
+  if (outDb === null) return false;
+  const isSettled = inDb.prepare('SELECT 1 FROM delivered WHERE message_out_id = ? LIMIT 1');
+  const recent = outDb
+    .prepare("SELECT id FROM messages_out WHERE kind IN ('chat', 'chat-sdk') AND datetime(timestamp) > datetime(?)")
+    .pluck()
+    .all(sinceIso) as string[];
+  return (
+    recent.some((id) => isSettled.get(id) === undefined) ||
+    inDb
+      .prepare(
+        'SELECT 1 FROM delivered WHERE refusal_notice_seq IS NOT NULL AND datetime(delivered_at) > datetime(?) LIMIT 1',
+      )
+      .get(sinceIso) !== undefined
+  );
+}
+
+/**
  * ANY ack in ANY status: a finished claim is still a claim. `messages_in.status`
  * is not a consumption record: it stays `pending` for up to one sweep interval
  * after the container claims.

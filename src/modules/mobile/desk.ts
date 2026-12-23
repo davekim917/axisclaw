@@ -6,7 +6,7 @@ import { DATA_DIR, GROUPS_DIR } from '../../config.js';
 import { openContainedFile, readOpenFile } from '../../contained-fs.js';
 import { getDb } from '../../db/connection.js';
 import { getSession } from '../../db/sessions.js';
-import { recordHtmlArtifactRefusal } from '../../delivery.js';
+import { failWithNotice } from '../../delivery.js';
 import { htmlAttachmentRefusal } from '../../html-artifact.js';
 import { log } from '../../log.js';
 import { recentThreadMessages, type ThreadMessage } from '../../message-archive.js';
@@ -1107,9 +1107,7 @@ export async function readDeskArtifact(
   if (author) {
     await getSession(author.sessionId)
       .then((session) =>
-        session
-          ? recordHtmlArtifactRefusal(session, `desk-artifact-${artifactId}-${source.messageId}`, refused)
-          : undefined,
+        session ? failWithNotice(session, `desk-artifact-${artifactId}-${source.messageId}`, refused) : undefined,
       )
       .catch((err: unknown) =>
         log.error('Desk artifact refusal could not be recorded', { sessionId: author.sessionId, err }),
