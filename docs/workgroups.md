@@ -187,15 +187,19 @@ file keep the list under it, for every provider:
   says which file to open. No vendor clone is edited.
 
 A pack is applied only when that is safe. If the named skill doesn't exist or
-doesn't name the plugin (`metadata.requires-plugin`, below), or
-the plugin ships hooks, subagents, tool servers, tool guards or a standing
-directive, which packing would drop, the plugin stays registered as before and
-the host logs why. `bootstrap` is refused, and so is a `skills` scope on a
+doesn't name the plugin (below), or the plugin ships hooks, subagents, tool
+servers or tool guards, which packing would drop, the plugin stays registered
+as before and the host logs why. A pack's own `always-on.md` is kept: the host
+composes it into every provider's instructions, so a hook that only prints that
+file is no loss. `bootstrap` is refused, and so is a `skills` scope on a
 pack's skill: scope the plugin.
 
 A container skill that only points into a plugin names it in its frontmatter
 (`metadata.requires-plugin`), and a group that doesn't get the plugin doesn't
-get the skill either.
+get the skill either. A skill that also works alone lists what it reads in
+`metadata.fronts-plugins`, separated by spaces; a name may end in `-*`, so a
+public skill never names a private plugin. Several packs can share one such
+skill.
 
 A policy edit applies at each group's next spawn. Legacy OpenCode reads a host
 mirror instead, which drops a pack's skills the next time it runs

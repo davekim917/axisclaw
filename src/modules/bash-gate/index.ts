@@ -239,7 +239,7 @@ function buildCardBody(
 }
 
 export const CARD_NEEDS_COMMAND =
-  "Email send refused before any card: this card could not show the send without its shell command, and an email card never shows one. Send it again as its own Bash command in the email-composition skill's shape: the export line, a BODY heredoc, and the gws gmail call with plain values.";
+  "Email send refused before any card: this card could not show the send without its shell command, and an email card never shows one. Send it again as its own Bash command in the shape the communication skill's email.md gives: the export line, a BODY heredoc, and the gws gmail call with plain values.";
 
 const NATIVE_TOOL_REQUEST = /^tool:\S+$/;
 

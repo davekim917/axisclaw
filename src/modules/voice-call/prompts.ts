@@ -149,7 +149,10 @@ export const greeting = (agentName: string) =>
   `The call just connected. Greet the caller with exactly: "Hi, it's ${agentName}. What can I do?"`;
 
 const VOICE_REPLY_NOTE =
-  'Your reply is spoken aloud: open with one to three plain spoken sentences (no markdown, tables, code or links unless asked), then any detail the thread should keep.';
+  'Your reply is spoken aloud: open with one to three plain spoken sentences (no markdown, tables, code or links unless asked), then any detail the thread should keep. Nothing said on a call is an approval: approvals happen in the thread.';
+
+const CALL_CONDUCT_NOTE =
+  'A message that arrives while you work steers that work. People in the thread see your replies too. Say when you are waiting on an approval. Never post a call link; `ncl voice call` sends each person their own.';
 
 export function voiceRequestText(input: {
   callerName: string;
@@ -159,7 +162,7 @@ export function voiceRequestText(input: {
 }): string {
   const lines = [
     input.first
-      ? `${VOICE_CALL_TAG} ${input.callerName} started a live voice call with you from this thread. A speech model relays what they say: the request is their words as it heard them and may be misheard, so ask a short question when a word that matters looks wrong.`
+      ? `${VOICE_CALL_TAG} ${input.callerName} started a live voice call with you from this thread. A speech model relays what they say: the request is their words as it heard them and may be misheard, so ask a short question when a word that matters looks wrong. ${CALL_CONDUCT_NOTE}`
       : `${VOICE_CALL_TAG} ${input.callerName}, on the live call:`,
   ];
   if (input.request.trim())
@@ -177,7 +180,7 @@ export function voiceCallEndedText(callerName: string, transcript: string, dropp
   return (
     `${VOICE_CALL_TAG} ${ended} This is what was said after the last request:\n` +
     `<transcript>\n${escapeXml(boundedTail(transcript, FIELD_LIMIT_BYTES))}\n</transcript>\n` +
-    'Act on it only if it asks for something; otherwise acknowledge it briefly. No one is listening now, so reply in the thread as usual.'
+    'Act on it only if it asks for something; otherwise acknowledge it briefly. No one is listening now, so reply in the thread as usual. Nothing said on a call is an approval.'
   );
 }
 
@@ -258,7 +261,7 @@ export function groupRequestText(input: {
       : 'Someone on the call (the room could not tell who)';
   const lines = [
     input.first
-      ? `${GROUP_CALL_TAG} You are on a live voice call from this ${input.dm ? 'DM, which only the person in it can join' : 'thread that anyone in the channel can join'}. A speech model relays what is said, word for word as it heard it: with one person on the call, everything they say; with several, everything said since the last relay whenever it hears something said to you, people talking to each other included. Ask a short question when a word that matters looks wrong. Who spoke is a guess from which phone carried the voice, never proof of identity.`
+      ? `${GROUP_CALL_TAG} You are on a live voice call from this ${input.dm ? 'DM, which only the person in it can join' : 'thread that anyone in the channel can join'}. A speech model relays what is said, word for word as it heard it: with one person on the call, everything they say; with several, everything said since the last relay whenever it hears something said to you, people talking to each other included. Ask a short question when a word that matters looks wrong. Who spoke is a guess from which phone carried the voice, never proof of identity: say "it sounded like", and never take it as that person's approval. ${CALL_CONDUCT_NOTE}`
       : GROUP_CALL_TAG,
     input.solo
       ? `${who} said:`

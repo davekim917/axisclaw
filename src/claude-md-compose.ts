@@ -22,6 +22,7 @@ import { readGroupPersona } from './group-persona.js';
 import type { ProviderInstructionLayout } from './providers/provider-container-registry.js';
 import { getDb } from './db/connection.js';
 import { log } from './log.js';
+import { PLUGIN_ALWAYS_ON_FILE, readRulesetFile } from './plugin-ruleset.js';
 import { loadPluginScopes, packedPlugins, pluginAllowedForWorkgroup } from './plugin-scopes.js';
 import type { AgentGroup } from './types.js';
 import { writeFileAtomic } from './fs-safety.js';
@@ -33,80 +34,6 @@ const MCP_TOOLS_HOST_SUBPATH = path.join('container', 'agent-runner', 'src', 'mc
 
 /** Operator override (via /enable-agent-plugins) for a third-party plugin that ships no clean ruleset. */
 const NANOCLAW_ALWAYS_ON_MARKER = '.nanoclaw-always-on.md';
-
-const PLUGIN_ALWAYS_ON_FILE = 'always-on.md';
-
-/** Bounded because one plugin's directive is a fraction of the capped composed doc. */
-const MAX_PLUGIN_RULESET_BYTES = 64 * 1024;
-
-/**
- * One ruleset file's trimmed contents, or null when absent, empty, unreadable, or resolving outside `repoRoot`.
- * Security boundary: the host reads plugin-choosable paths and publishes them into the container-visible
- * AGENTS.md, so containment is checked on the realpath (separator-bounded) of the opened descriptor.
- */
-function readRulesetFile(dir: string, filename: string, repoRoot: string): string | null {
-  const file = path.join(dir, filename);
-  // Resolve the root BEFORE the open: a root resolved afterwards can be swapped to contain the opened fd.
-  let root: string;
-  try {
-    root = fs.realpathSync(repoRoot);
-  } catch {
-    return null;
-  }
-  let fd: number;
-  try {
-    // O_NONBLOCK: opening a FIFO for reading would otherwise block the host's event loop.
-    fd = fs.openSync(file, fs.constants.O_RDONLY | fs.constants.O_NONBLOCK);
-  } catch {
-    return null;
-  }
-  try {
-    // Containment is judged on the OPEN DESCRIPTOR via /proc/self/fd, which cannot be raced, never on a path.
-    // Not O_NOFOLLOW: it misses walked parent symlinks and refuses legitimate in-repo leaf symlinks.
-    // Fails closed without /proc (macOS composes no plugin rulesets).
-    let opened: string;
-    try {
-      opened = fs.readlinkSync(`/proc/self/fd/${fd}`);
-    } catch {
-      log.warn('Cannot identify the open descriptor (no /proc); not composing plugin rulesets on this host', { file });
-      return null;
-    }
-    if (!path.isAbsolute(opened)) return null;
-    if (opened !== root && !opened.startsWith(root + path.sep)) {
-      log.warn('Plugin ruleset resolves outside its plugin repository; not composing it', { file, repoRoot: root });
-      return null;
-    }
-    // Answer everything from the same descriptor, including size, which a second statSync would let a growing
-    // file defeat.
-    const st = fs.fstatSync(fd);
-    if (!st.isFile()) return null;
-    // A hard link to a secret passes both realpath and fd-path containment; nlink is what differs.
-    if (st.nlink !== 1) {
-      log.warn('Plugin ruleset has more than one hard link; not composing it', { file, nlink: st.nlink });
-      return null;
-    }
-    if (st.size > MAX_PLUGIN_RULESET_BYTES) {
-      log.warn('Plugin ruleset is too large to compose; skipping it', {
-        file,
-        bytes: st.size,
-        maxBytes: MAX_PLUGIN_RULESET_BYTES,
-      });
-      return null;
-    }
-    const buf = Buffer.allocUnsafe(st.size);
-    let read = 0;
-    while (read < st.size) {
-      const n = fs.readSync(fd, buf, read, st.size - read, read);
-      if (n === 0) break; // truncated under us — use what the fd actually held
-      read += n;
-    }
-    return buf.subarray(0, read).toString('utf8').trim() || null;
-  } catch {
-    return null;
-  } finally {
-    fs.closeSync(fd);
-  }
-}
 
 /**
  * Whether either container-side walker treats `dir` as a plugin: Claude needs `.claude-plugin/plugin.json` to
@@ -254,57 +181,60 @@ export async function composeGroupClaudeMd(
   }
 
   // Always-on plugin rulesets. Claude and Codex get a plugin's own directive through its SessionStart hook
-  // from the mount; this composes it for OpenCode only. `.nanoclaw-always-on.md` is the operator override,
-  // composed for every non-Claude provider. `excludePlugins` and workgroup plugin scopes withhold it here as
-  // they do the mount.
-  if (provider !== 'claude') {
-    // Same predicate as the container walkers (runner plugin-exclusions.ts is a verbatim copy).
-    const excluded = splitExcludedPlugins(
-      effectiveExcludePlugins(options.workgroupExcludePlugins ?? [], readContainerConfig(group.folder).excludePlugins),
-      packedPlugins(),
-    );
-    const pluginScopes = loadPluginScopes();
-    const pluginsRoot = path.join(os.homedir(), 'plugins');
-    let pluginDirs: string[] = [];
-    try {
-      pluginDirs = fs.readdirSync(pluginsRoot).sort();
-    } catch {
-      /* no ~/plugins — nothing to inject */
+  // from the mount; this composes it for OpenCode only. A pack registers no hook anywhere, so its directive is
+  // composed for every provider. `.nanoclaw-always-on.md` is the operator override, composed for every non-Claude
+  // provider. `excludePlugins` and workgroup plugin scopes withhold it here as they do the mount.
+  // Same predicate as the container walkers (runner plugin-exclusions.ts is a verbatim copy).
+  const excluded = splitExcludedPlugins(
+    effectiveExcludePlugins(options.workgroupExcludePlugins ?? [], readContainerConfig(group.folder).excludePlugins),
+  );
+  const packs = new Set(packedPlugins());
+  const pluginScopes = loadPluginScopes();
+  const pluginsRoot = path.join(os.homedir(), 'plugins');
+  let pluginDirs: string[] = [];
+  try {
+    pluginDirs = fs.readdirSync(pluginsRoot).sort();
+  } catch {
+    /* no ~/plugins — nothing to inject */
+  }
+  const pluginRulesets = new Map<string, string>();
+  for (const name of pluginDirs) {
+    if (provider === 'claude' && !packs.has(name)) continue;
+    if (isExcludedPluginPath(name, excluded) || !pluginAllowedForWorkgroup(name, options.workgroupId, pluginScopes))
+      continue;
+    const repoRoot = path.join(pluginsRoot, name);
+    const rootFragment = `plugin-${name}.md`;
+    const override = readRulesetFile(repoRoot, NANOCLAW_ALWAYS_ON_MARKER, repoRoot);
+    if (override) pluginRulesets.set(rootFragment, override);
+    // Codex dispatches plugin hooks only once container-side hook trust is installed; composing for Codex too
+    // would deliver the directive twice. Re-check this gate if hook trust is removed.
+    const composesOwn =
+      packs.has(name) ||
+      PLUGIN_RULESET_TEXT_PROVIDERS.has(provider) ||
+      options.instructionLayout?.composesPluginRulesets;
+    if (!composesOwn) continue;
+    // An operator override set above wins over the repo root's own ruleset.
+    if (!override) {
+      const rootOwn = readRulesetFile(repoRoot, PLUGIN_ALWAYS_ON_FILE, repoRoot);
+      if (rootOwn) pluginRulesets.set(rootFragment, rootOwn);
     }
-    const pluginRulesets = new Map<string, string>();
-    for (const name of pluginDirs) {
-      if (isExcludedPluginPath(name, excluded) || !pluginAllowedForWorkgroup(name, options.workgroupId, pluginScopes))
-        continue;
-      const repoRoot = path.join(pluginsRoot, name);
-      const rootFragment = `plugin-${name}.md`;
-      const override = readRulesetFile(repoRoot, NANOCLAW_ALWAYS_ON_MARKER, repoRoot);
-      if (override) pluginRulesets.set(rootFragment, override);
-      // Codex dispatches plugin hooks only once container-side hook trust is installed; composing for Codex too
-      // would deliver the directive twice. Re-check this gate if hook trust is removed.
-      if (!PLUGIN_RULESET_TEXT_PROVIDERS.has(provider) && !options.instructionLayout?.composesPluginRulesets) continue;
-      // An operator override set above wins over the repo root's own ruleset.
-      if (!override) {
-        const rootOwn = readRulesetFile(repoRoot, PLUGIN_ALWAYS_ON_FILE, repoRoot);
-        if (rootOwn) pluginRulesets.set(rootFragment, rootOwn);
-      }
-      for (const { subPath, dir } of subPluginDirs(pluginsRoot, name)) {
-        if (isExcludedPluginPath(subPath, excluded)) continue;
-        const content = readRulesetFile(dir, PLUGIN_ALWAYS_ON_FILE, repoRoot);
-        if (!content) continue;
-        // Keyed by the full sub-path: `repo/plugins/foo` and `repo/foo` share a basename. Keys are never used
-        // as paths, so the `/` is safe.
-        pluginRulesets.set(`plugin-${subPath}.md`, content);
-      }
-    }
-    const seenRulesets = new Set<string>();
-    for (const key of [...pluginRulesets.keys()].sort()) {
-      const content = pluginRulesets.get(key);
+    for (const { subPath, dir } of subPluginDirs(pluginsRoot, name)) {
+      if (isExcludedPluginPath(subPath, excluded)) continue;
+      const content = readRulesetFile(dir, PLUGIN_ALWAYS_ON_FILE, repoRoot);
       if (!content) continue;
-      const dedupeKey = content.trim().replace(/\r\n/g, '\n');
-      if (seenRulesets.has(dedupeKey)) continue;
-      seenRulesets.add(dedupeKey);
-      desired.set(key, content);
+      // Keyed by the full sub-path: `repo/plugins/foo` and `repo/foo` share a basename. Keys are never used
+      // as paths, so the `/` is safe.
+      pluginRulesets.set(`plugin-${subPath}.md`, content);
     }
+  }
+  const seenRulesets = new Set<string>();
+  for (const key of [...pluginRulesets.keys()].sort()) {
+    const content = pluginRulesets.get(key);
+    if (!content) continue;
+    const dedupeKey = content.trim().replace(/\r\n/g, '\n');
+    if (seenRulesets.has(dedupeKey)) continue;
+    seenRulesets.add(dedupeKey);
+    desired.set(key, content);
   }
 
   const persona = readGroupPersona(groupDir, await personaSymlinkRoots(group, groupDir));

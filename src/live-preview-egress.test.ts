@@ -4,7 +4,7 @@ import type { AddressInfo } from 'net';
 import path from 'path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 
-const PRELOAD = path.resolve(__dirname, '../container/skills/live-preview/preview-egress.cjs');
+const PRELOAD = path.resolve(__dirname, '../container/preview-egress.cjs');
 
 // Every request carries a lookup that fails, so a call that is not tunnelled never reaches DNS or
 // the network; it surfaces as the lookup error instead.

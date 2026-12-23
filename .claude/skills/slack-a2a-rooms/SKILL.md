@@ -215,9 +215,8 @@ them, and outbound, `src/channels/slack-mentions.ts` rewrites an agent's
 `@name` back into Slack's mention token. Agents therefore write `@name`, never
 a raw id. Prompt them (group CLAUDE.md / standing instructions) to mention the
 sibling they want an answer from, and to stop mentioning anyone once the
-exchange has converged. The agent-facing half of these conventions ships as the
-container skill of the same name (`container/skills/slack-a2a-rooms/`), which
-agents load on demand.
+exchange has converged. `container/CLAUDE.md` tells every agent that a sibling
+may not hear it unless mentioned, and to stop after a few rounds without progress.
 
 ## Troubleshooting
 

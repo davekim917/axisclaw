@@ -45,7 +45,7 @@ separate content-removal decision.
 - Copied OpenClaw skills: directories you added under `container/skills/`
   (compare against the stock set before removing — do not delete
   `onecli-gateway`, `welcome`, `agent-browser`,
-  `slack-formatting`, or other shipped container skills).
+  `communication`, or other shipped container skills).
 
 Per-group standing instructions live in `groups/<folder>/instructions.prepend.md`;
 durable facts live in the one workgroup canon at

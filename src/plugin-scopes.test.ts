@@ -189,7 +189,8 @@ describe('skills and packs in the policy', () => {
     ['hooks in its manifest', '.claude-plugin/plugin.json', '{"name":"k","hooks":"./h.json"}'],
     ['hooks in its Codex manifest', '.codex-plugin/plugin.json', '{"name":"k","hooks":"./h.json"}'],
     ['a tool server', '.mcp.json', '{}'],
-    ['a standing directive', 'always-on.md', 'rule'],
+    ["a sub-plugin's standing directive", 'plugins/sub/always-on.md', 'rule'],
+    ['an operator override of a directive', '.nanoclaw-always-on.md', 'rule'],
     ['tool guards', 'nanoclaw-plugin.json', '{}'],
     ['a sub-plugin with hooks', 'plugins/sub/hooks/hooks.json', '{}'],
     ['a Codex-only sub-plugin with hooks', 'sub/.codex-plugin/plugin.json', '{"name":"s","hooks":{}}'],
@@ -211,6 +212,76 @@ describe('skills and packs in the policy', () => {
     fs.mkdirSync(path.join(plugin, 'agents'));
     fs.writeFileSync(path.join(plugin, 'agents', 'helper.md'), '---\nname: helper\n---\n');
     fs.symlinkSync('agents', path.join(plugin, '.agents'));
+    expect(packed({ 'vendor-kit': 'kit' })).toEqual([]);
+  });
+
+  const entrySkill = (metadata: string) =>
+    fs.writeFileSync(
+      path.join(skillsRoot, 'kit', 'SKILL.md'),
+      `---\nname: kit\ndescription: d\nmetadata:\n  ${metadata}\n---\n`,
+    );
+
+  it('packs several plugins behind one skill that works without them', () => {
+    fs.mkdirSync(path.join(pluginsRoot, 'voice-of-ana'));
+    entrySkill('fronts-plugins: vendor-kit voice-of-*');
+    expect(packed({ 'vendor-kit': 'kit', 'voice-of-ana': 'kit' })).toEqual(['vendor-kit', 'voice-of-ana']);
+  });
+
+  it.each(['fronts-plugins: "*"', 'fronts-plugins: vendor', 'fronts-plugins: kit-*'])(
+    'keeps a plugin registered when its entry skill has only %s',
+    (metadata) => {
+      entrySkill(metadata);
+      expect(packed({ 'vendor-kit': 'kit' })).toEqual([]);
+    },
+  );
+
+  const DIRECTIVE_HOOK = 'cat "${CLAUDE_PLUGIN_ROOT}/always-on.md"';
+  const directivePlugin = (command: string, event = 'SessionStart', type = 'command') => {
+    const plugin = path.join(pluginsRoot, 'vendor-kit');
+    fs.mkdirSync(path.join(plugin, '.claude-plugin'), { recursive: true });
+    fs.mkdirSync(path.join(plugin, 'hooks'), { recursive: true });
+    fs.writeFileSync(path.join(plugin, 'always-on.md'), 'rule');
+    fs.writeFileSync(path.join(plugin, '.claude-plugin/plugin.json'), '{"name":"k","hooks":"./hooks/k.json"}');
+    fs.writeFileSync(
+      path.join(plugin, 'hooks/k.json'),
+      JSON.stringify({ hooks: { [event]: [{ matcher: 'startup', hooks: [{ type, command }] }] } }),
+    );
+  };
+
+  it('packs a plugin whose only hook prints its standing directive, which the composer delivers', () => {
+    directivePlugin(DIRECTIVE_HOOK);
+    expect(packed({ 'vendor-kit': 'kit' })).toEqual(['vendor-kit']);
+  });
+
+  it('packs it with the hook in the default file too', () => {
+    directivePlugin(DIRECTIVE_HOOK);
+    const hooks = path.join(pluginsRoot, 'vendor-kit', 'hooks');
+    fs.renameSync(path.join(hooks, 'k.json'), path.join(hooks, 'hooks.json'));
+    fs.writeFileSync(path.join(pluginsRoot, 'vendor-kit', '.claude-plugin/plugin.json'), '{"name":"k"}');
+    expect(packed({ 'vendor-kit': 'kit' })).toEqual(['vendor-kit']);
+  });
+
+  it.each([
+    ['does more than print it', `${DIRECTIVE_HOOK} && ./more.sh`, 'SessionStart', 'command'],
+    ['runs at another event', DIRECTIVE_HOOK, 'PreToolUse', 'command'],
+    ['is no command', DIRECTIVE_HOOK, 'SessionStart', 'prompt'],
+  ])('keeps a plugin registered when its directive hook %s', (_label, command, event, type) => {
+    directivePlugin(command, event, type);
+    expect(packed({ 'vendor-kit': 'kit' })).toEqual([]);
+  });
+
+  it('keeps a plugin registered when its directive hook has no directive to print', () => {
+    directivePlugin(DIRECTIVE_HOOK);
+    fs.rmSync(path.join(pluginsRoot, 'vendor-kit', 'always-on.md'));
+    expect(packed({ 'vendor-kit': 'kit' })).toEqual([]);
+  });
+
+  it('keeps a plugin registered when the composer would refuse its directive', () => {
+    directivePlugin(DIRECTIVE_HOOK);
+    const outside = path.join(root, 'elsewhere.md');
+    fs.writeFileSync(outside, 'rule');
+    fs.rmSync(path.join(pluginsRoot, 'vendor-kit', 'always-on.md'));
+    fs.symlinkSync(outside, path.join(pluginsRoot, 'vendor-kit', 'always-on.md'));
     expect(packed({ 'vendor-kit': 'kit' })).toEqual([]);
   });
 });

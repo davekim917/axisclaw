@@ -1,3 +1,6 @@
+import fs from 'fs';
+import path from 'path';
+
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 const h = vi.hoisted(() => ({ container: 'nanoclaw-v2-example-1' as string | null }));
@@ -15,7 +18,9 @@ vi.mock('../../log.js', () => ({
 
 import { closeDb, getDb, initMigratedTestDb } from '../../db/index.js';
 import { previewStatus, resolvePreview } from '../../modules/preview/service.js';
+import { getResource } from '../crud.js';
 import type { CallerContext } from '../frame.js';
+import { renderVerbHelp } from '../help-render.js';
 import { GROUP_SCOPE_RESOURCES, lookup } from '../registry.js';
 import './preview.js';
 
@@ -63,7 +68,17 @@ describe('ncl preview', () => {
     });
     expect(human).toContain(url);
     expect(human).toMatch(/open until/);
-    expect(human).toContain('live-preview skill');
+    expect(human).toContain('`ncl preview help open`');
+  });
+
+  it('open prints the safety rules in its help, before anything is started', () => {
+    const help = renderVerbHelp(getResource('preview')!, 'open')!;
+    expect(help).toContain('Production is never allowed');
+    expect(help).toContain('env -i HOME="$HOME" PATH="$PATH"');
+    expect(help).toContain('never with `git add -A`, `commit -a` or `--amend`');
+    expect(help).toContain('If "done" could mean either, ask once.');
+    const preload = /--require \/workspace\/project\/(\S+?)"/.exec(help)?.[1];
+    expect(fs.existsSync(path.join(process.cwd(), preload!))).toBe(true);
   });
 
   it('status shows the open preview, close ends it', async () => {

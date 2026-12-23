@@ -1,8 +1,3 @@
----
-name: slack-formatting
-description: Format messages for Slack. Use when the conversation or the destination is a Slack channel or DM. The host adapter converts standard Markdown to Slack mrkdwn on delivery, including native Block Kit table rendering, so write plain Markdown — don't pre-render.
----
-
 # Slack Message Formatting
 
 The NanoClaw host runs your Markdown through the Slack chat-adapter, which converts to Slack mrkdwn and emits Block Kit blocks where they help (tables). **Write standard Markdown.** Don't pre-render to mrkdwn — the adapter does it, and pre-rendering disables Block Kit features.

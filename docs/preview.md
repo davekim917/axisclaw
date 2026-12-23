@@ -33,16 +33,16 @@ pending at boot does: the host never writes under a container, so that note is s
 ## Backend changes
 
 A preview's frontend can call a backend the agent runs in the same container, so a backend change shows as fast as
-a frontend one. The image carries Postgres 15 and Redis for this. `ncl preview open` points the agent at the
-`live-preview` container skill (`container/skills/live-preview/SKILL.md`), which sets the rules: check where the app
-points before starting it, never production; local data stores first, a shared non-production database only for
-code changes; start the backend with a clean environment, because the agent's own environment routes outbound
+a frontend one. The image carries Postgres 15 and Redis for this. `ncl preview help open` prints the rules
+(`src/modules/preview/rules.ts`), and the always-on instructions say to read it first: check where the app points
+before starting it, never production; local data stores first, a shared non-production database only for code changes;
+start the backend with a clean environment, because the agent's own environment routes outbound
 calls through the credential proxy and an inherited one would let anyone with the link drive real, credentialed
 calls.
 
 A group whose `container.json` declares `previewOnecliSecrets` (test-mode keys only) gets a second gateway identity,
 `<group>-preview`, granted exactly that list, and its containers receive `PREVIEW_HTTPS_PROXY`, the proxy address for
-that identity. The skill hands that address to the backend, so payments, maps, email and push can run for real in test
+that identity. The rules hand that address to the backend, so payments, maps, email and push can run for real in test
 mode while the agent's own live keys stay out of reach. Two declared secrets that inject on the same host are refused
 (the gateway would pick between them arbitrarily, so a live key could ride along). A declaration the gateway cannot
 apply leaves backends stubbed and logs a warning; it never refuses the agent's spawn

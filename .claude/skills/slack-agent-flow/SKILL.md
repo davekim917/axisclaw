@@ -311,8 +311,8 @@ Walk it once, in this order — each check tells you which step to go back to:
 
 ## Conventions worth setting
 
-The agent-facing versions of these live in the container skill
-`slack-a2a-rooms`, which agents load on demand. Put anything a specific team
+`container/CLAUDE.md` tells every agent that a sibling may not hear it
+unless mentioned, and when to stay silent. Put anything a specific team
 must always follow in that group's `standing-instructions.md`, where it becomes
 standing context rather than something the agent has to go and read.
 

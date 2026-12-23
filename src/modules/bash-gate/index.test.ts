@@ -509,7 +509,9 @@ describe('an email card for a send that runs alone', () => {
       expect(
         inDb.prepare('SELECT status, error FROM delivered WHERE message_out_id = ?').get('gate-email-refused-told'),
       ).toEqual({ status: 'failed', error: CARD_NEEDS_COMMAND });
-      expect(CARD_NEEDS_COMMAND).toMatch(/^Email send refused before any card: .+ email-composition skill's shape/);
+      expect(CARD_NEEDS_COMMAND).toMatch(
+        /^Email send refused before any card: .+ communication skill's email\.md gives/,
+      );
     } finally {
       inDb.close();
     }

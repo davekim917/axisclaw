@@ -31,13 +31,10 @@ file is copied in:
 src/channels/slack.ts
 src/channels/slack-a2a-guard.ts
 src/channels/slack-registration.test.ts
-container/skills/slack-formatting/SKILL.md
 ```
 
-The `slack-formatting` container skill is part of the channel payload: it
-reaches agents via `~/.claude/skills` (synced at spawn) and teaches Slack's
-mrkdwn syntax. Trunk does not ship it — without this copy step agents send
-Slack messages with generic markdown that renders literally.
+Trunk already ships how to write for Slack, in the `communication` container
+skill, so the branch's `slack-formatting` skill is not copied.
 
 ### 2. Register the adapter
 

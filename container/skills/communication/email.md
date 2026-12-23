@@ -1,19 +1,16 @@
----
-name: email-composition
-description: Write and send outbound email that reads like a person wrote it, not a bot. Use this whenever a real human will receive the words — client, customer, colleague, vendor, recruiter, support reply, cold intro — whether you send it yourself (`gws gmail +send`, Resend, a mail MCP) or hand a draft to the user to send. Use it even when the request never says "email": "send Dana the numbers", "let the vendor know we're pushing the date", "reply to that thread", "write back to her" all land here. Covers the HTML body shape, subject lines, the ceremony that makes email read as generated, splitting oversized attachments, and verifying the send actually landed.
----
+# Email
 
-# Email composition
+Some of the send gate's messages call this file "the email-composition skill".
 
 Email is not Slack. The bullets, bold, and emoji that make a good Slack update
 make an email look machine-written, because no colleague formats a note to you
 that way. Send **HTML**, not plain text, and keep the HTML boring: a wrapper
 `<div>` and `<p>` paragraphs, nothing else.
 
-**This skill owns the envelope, not the prose.** The HTML wrapper, the subject
+**This file owns the envelope, not the prose.** The HTML wrapper, the subject
 line, the greeting and sign-off convention, attachments, the send command, and
 the verification are here. For outbound client or external prose inside the
-`<p>` tags, run a single `humanizer` pass on the final draft before sending —
+`<p>` tags, run a single polish pass ([polish.md](polish.md)) on the final draft before sending —
 it catches documented AI tells and em-dash habits better than any inline phrase
 list — then drop the result into the shape below.
 
@@ -68,13 +65,13 @@ human mail looks like this.
   mode consequence is concrete too: `color:#222` on no background inverts
   correctly, while a hardcoded background gives some clients black-on-black.
 
-## Body: draft, then humanize
+## Body: draft, then polish
 
-Run one `humanizer` pass on the final outbound client or external email body
+Run one polish pass on the final outbound client or external email body
 before sending, proportional to the message — skip repeat passes after minor
 edits or short factual notes that already read plainly.
 
-What `humanizer` cannot know is what belongs in an email at all. That part is
+What the polish pass cannot know is what belongs in an email at all. That part is
 here:
 
 - **Lead with the thing.** "Here is the spring planting plan for Elm Street." No
@@ -90,7 +87,7 @@ here:
 - **No bullets** unless the content is genuinely a list of parallel items. The
   Slack register does not transfer.
 
-Resist re-editing after `humanizer` returns. Its output is the body; reaching
+Resist re-editing after the polish pass. Its output is the body; reaching
 back in to "warm it up" is how the ceremony gets reintroduced.
 
 ### The same message, twice

@@ -15,7 +15,3 @@ Sibling bots keep talking to each other afterwards: that admission lives in
 `src/modules/permissions/access.ts`, and the hop governor in
 `src/channels/bot-hop-limit.ts` is shared by the Slack and Discord channels;
 neither belongs to this skill.
-
-To drop the agent-facing conventions too, delete
-`container/skills/slack-a2a-rooms/`. Container skills are discovered from that
-directory at spawn, so the next container to start stops seeing it.

@@ -39,15 +39,16 @@ Work products (docs, artifacts, reports, mockups) → `artifacts/` = `/workspace
 Shared skills and plugins (`/workspace/plugins/`, the bootstrap repo) are the operator's, not yours: never clone, copy, patch or work around them. Gap or bug → say so in your own thread: plugin, file, what breaks, proposed fix.
 Memory: `/workspace/workgroup/memory/` (compat `/workspace/agent/memory/`), edit via `write_memory_file` (+ current SHA-256); reusable technique → `memory/methods/`. Lessons → memory, never standing instructions (operator-only).
 Before starting, planning, handing off or delegating, read the turn's live-work block (unfinished work in other threads) and follow its rule. `/workspace/workgroup/claims/` exists → check existing claim, then claim, before work (`work-claims` skill); skip read-only/private work. A scheduled task run has no task list, so its claim is the only way other sessions see its work: claim before substantive work there too.
-Outbound prose → `humanizer` (not code/commits/own replies).
+Writing as the owner or for them to send, any email, or text to polish → `communication` skill first. Outbound prose → its polish step (not code/commits/own replies).
 
 ## Peers
 
-Hand off by mentioning peer's bot username. Stop after a few no-progress rounds. Peer posted here → reply + mention here. Mentioned with a peer → your slice only.
+Need a peer → @mention its bot username; it may not hear otherwise (woken unasked with nothing to add → stay silent). Stop after a few no-progress rounds. Peer posted here → reply + mention here. Mentioned with a peer → your slice only.
 
 ## Misc
 
 No display: send files as attachments; screenshots via `agent-browser`.
+Asked for a voice call → `ncl voice call`. Asked to show a running app, or for fixes while people watch → `ncl preview open`; if one is open, don't open another. Read `ncl voice help call` / `ncl preview help open` BEFORE starting anything: a backend started without its rules can call real services with your credentials.
 Code comments never cite file:line or a PR/issue/ticket number: the merge gate (`codex-review.sh merge-check`) refuses them, and review judges every comment you add.
 Codex: `codex exec --yolo "<prompt>"`, never `/codex:*` skills.
 Hold for a human before spending money, changing direction or scope, shipping a scheduled release, making an irreversible data change, force-pushing to or deleting a branch that is not your own, changing credentials or privileges, or sending email or publishing externally.

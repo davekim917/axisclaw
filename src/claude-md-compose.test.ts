@@ -30,7 +30,7 @@ vi.mock('./log.js', () => ({
   isSurvivableIoError: vi.fn(() => false),
 }));
 
-import { composeGroupClaudeMd } from './claude-md-compose.js';
+import { composeGroupClaudeMd, type ComposeGroupClaudeMdOptions } from './claude-md-compose.js';
 import { log } from './log.js';
 import {
   ensureContainerConfig,
@@ -634,6 +634,95 @@ describe('workgroup-scoped plugin rulesets (src/plugin-scopes.ts)', () => {
     } finally {
       homedirSpy.mockRestore();
     }
+  });
+});
+
+describe("a pack's standing directive", () => {
+  const SENTINEL = 'SENTINEL_PACK_DIRECTIVE_6d0f';
+  const PROVIDERS = ['claude', 'codex', 'opencode', 'opencode2', 'agy'];
+
+  /** What the provider's own instruction files hold after a spawn: agy reads a second, overflow file too. */
+  async function delivered(provider: string, name: string, options: ComposeGroupClaudeMdOptions = {}): Promise<string> {
+    const member = group(`ag-${name}-${provider}`, `${name}-${provider}`);
+    await seed(member);
+    if (provider !== 'agy') {
+      await composeGroupClaudeMd(member, provider, options);
+      const doc = provider === 'claude' ? 'CLAUDE.md' : 'AGENTS.md';
+      return fs.readFileSync(path.join(GROUPS_DIR, member.folder, doc), 'utf-8');
+    }
+    const overflowPath = path.join(TEST_ROOT, 'agy-config', member.folder, 'AGENTS.md');
+    fs.mkdirSync(path.dirname(overflowPath), { recursive: true });
+    const instructionLayout = { maxBytesPerFile: 23500, overflowPath, composesPluginRulesets: true };
+    await composeGroupClaudeMd(member, provider, { ...options, instructionLayout });
+    const own = fs.readFileSync(path.join(GROUPS_DIR, member.folder, 'AGENTS.md'), 'utf-8');
+    return own + (fs.existsSync(overflowPath) ? fs.readFileSync(overflowPath, 'utf-8') : '');
+  }
+
+  beforeEach(() => {
+    const home = path.join(TEST_ROOT, 'home');
+    for (const plugin of ['voice-kit', 'voice-kit-copy', 'client-voice']) {
+      fs.mkdirSync(path.join(home, 'plugins', plugin), { recursive: true });
+      const text = plugin === 'client-voice' ? `${SENTINEL}_CLIENT\n` : `${SENTINEL}\n`;
+      fs.writeFileSync(path.join(home, 'plugins', plugin, 'always-on.md'), text);
+    }
+    const entry = path.join(TEST_ROOT, 'container', 'skills', 'writing');
+    fs.mkdirSync(entry, { recursive: true });
+    fs.writeFileSync(
+      path.join(entry, 'SKILL.md'),
+      '---\nname: writing\ndescription: d\nmetadata:\n  fronts-plugins: voice-kit voice-kit-copy client-voice\n---\n',
+    );
+    fs.mkdirSync(path.join(TEST_ROOT, 'data'), { recursive: true });
+    fs.writeFileSync(
+      path.join(TEST_ROOT, 'data', 'plugin-scopes.json'),
+      JSON.stringify({
+        version: 1,
+        plugins: { 'client-voice': ['client-wg'] },
+        packs: { 'voice-kit': 'writing', 'voice-kit-copy': 'writing', 'client-voice': 'writing' },
+      }),
+    );
+    vi.spyOn(os, 'homedir').mockReturnValue(home);
+    vi.spyOn(process, 'cwd').mockReturnValue(TEST_ROOT);
+  });
+
+  afterEach(() => {
+    vi.mocked(os.homedir).mockRestore();
+    vi.mocked(process.cwd).mockRestore();
+  });
+
+  const times = (doc: string, text: string) => doc.split(text).length - 1;
+
+  it.each(PROVIDERS)('reaches a %s group once, however many packs carry the same text', async (provider) => {
+    expect(times(await delivered(provider, 'pack'), `${SENTINEL}\n`)).toBe(1);
+  });
+
+  it.each(PROVIDERS)('stays out of a %s group when it or its workgroup excludes the plugins', async (provider) => {
+    const excludePlugins = ['voice-kit', 'voice-kit-copy'];
+    const folder = path.join(GROUPS_DIR, `pack-own-ex-${provider}`);
+    fs.mkdirSync(folder, { recursive: true });
+    fs.writeFileSync(path.join(folder, 'container.json'), JSON.stringify({ excludePlugins }));
+    expect(await delivered(provider, 'pack-own-ex')).not.toContain(SENTINEL);
+    expect(await delivered(provider, 'pack-ex', { workgroupExcludePlugins: excludePlugins })).not.toContain(SENTINEL);
+  });
+
+  it('reaches an agy group in the overflow file when the first file is full', async () => {
+    const directive = `${SENTINEL}\n${'x'.repeat(2400)}\n`;
+    for (const plugin of ['voice-kit', 'voice-kit-copy']) {
+      fs.writeFileSync(path.join(TEST_ROOT, 'home', 'plugins', plugin, 'always-on.md'), directive);
+    }
+    const member = group('ag-pack-overflow', 'pack-overflow');
+    await seed(member);
+    writePersona(member.folder, 'y'.repeat(4000));
+    const overflowPath = path.join(TEST_ROOT, 'agy-config', member.folder, 'AGENTS.md');
+    fs.mkdirSync(path.dirname(overflowPath), { recursive: true });
+    const instructionLayout = { maxBytesPerFile: 5500, overflowPath, composesPluginRulesets: true };
+    await composeGroupClaudeMd(member, 'agy', { instructionLayout });
+    expect(times(fs.readFileSync(overflowPath, 'utf-8'), SENTINEL)).toBe(1);
+    expect(fs.readFileSync(path.join(GROUPS_DIR, member.folder, 'AGENTS.md'), 'utf-8')).not.toContain(SENTINEL);
+  });
+
+  it.each(PROVIDERS)("follows the plugin's workgroup scope for a %s group", async (provider) => {
+    expect(await delivered(provider, 'pack-in', { workgroupId: 'client-wg' })).toContain(`${SENTINEL}_CLIENT`);
+    expect(await delivered(provider, 'pack-out', { workgroupId: 'other-wg' })).not.toContain(`${SENTINEL}_CLIENT`);
   });
 });
 

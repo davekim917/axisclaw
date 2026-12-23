@@ -2,7 +2,7 @@
 feature: chat-reply
 rank: 3
 mcp_tools: [send_message, edit_message, add_reaction, send_card]
-skills: [slack-formatting]
+skills: [communication]
 ---
 
 # Chat reply

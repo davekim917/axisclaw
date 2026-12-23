@@ -21,5 +21,4 @@ export const SKILL_OVERRIDES: Readonly<Record<string, 'name-only' | 'user-invoca
   welcome: 'name-only',
   hex: 'name-only',
   'memory-lint': 'name-only',
-  'slack-a2a-rooms': 'name-only',
 };

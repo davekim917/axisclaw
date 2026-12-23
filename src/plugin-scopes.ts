@@ -17,6 +17,7 @@ import path from 'path';
 
 import { DATA_DIR } from './config.js';
 import { log } from './log.js';
+import { PLUGIN_ALWAYS_ON_FILE, readRulesetFile } from './plugin-ruleset.js';
 import { isModelInvocationDisabled, readSkillMeta } from './plugin-skill-discovery.js';
 
 export const PLUGIN_SCOPES_POLICY_PATH = path.join(DATA_DIR, 'plugin-scopes.json');
@@ -174,11 +175,14 @@ function subdirectories(dir: string): string[] {
     .filter((entry) => fs.statSync(entry, { throwIfNoEntry: false })?.isDirectory());
 }
 
+const DIRECTIVE_HOOK_COMMAND = `cat "\${CLAUDE_PLUGIN_ROOT}/${PLUGIN_ALWAYS_ON_FILE}"`;
+
 const PLUGIN_MANIFESTS = ['.claude-plugin/plugin.json', '.codex-plugin/plugin.json'];
+const DEFAULT_HOOKS_FILE = 'hooks/hooks.json';
 const UNPACKABLE_FILES = [
-  'hooks/hooks.json',
+  DEFAULT_HOOKS_FILE,
   '.mcp.json',
-  'always-on.md',
+  PLUGIN_ALWAYS_ON_FILE,
   '.nanoclaw-always-on.md',
   'nanoclaw-plugin.json',
 ];
@@ -194,36 +198,76 @@ function tree(dir: string, seen = new Set<string>()): string[] {
   return [dir, ...subdirectories(dir).flatMap((sub) => tree(sub, seen))];
 }
 
+/** Whether a manifest's hooks do nothing but print the plugin's own always-on.md at session start. */
+function onlyPrintsDirective(pluginDir: string, hooks: unknown): boolean {
+  if (typeof hooks !== 'string') return false;
+  const file = path.resolve(pluginDir, hooks);
+  if (!file.startsWith(pluginDir + path.sep) || !fs.existsSync(file)) return false;
+  if (readRulesetFile(pluginDir, PLUGIN_ALWAYS_ON_FILE, pluginDir) === null) return false;
+  const events = asObject((JSON.parse(fs.readFileSync(file, 'utf-8')) as { hooks?: unknown }).hooks, 'hooks');
+  return Object.entries(events).every(
+    ([event, groups]) =>
+      event === 'SessionStart' &&
+      (groups as { hooks: { type?: string; command?: string }[] }[]).every((group) =>
+        group.hooks.every((hook) => hook.type === 'command' && hook.command === DIRECTIVE_HOOK_COMMAND),
+      ),
+  );
+}
+
 /**
  * What packing a plugin would drop besides its skills and commands, or null. It asks for less proof than the provider
  * walkers do: a false find only keeps the plugin registered.
  */
 function packLoss(pluginDir: string): string | null {
+  const composed = (name: string) =>
+    name === PLUGIN_ALWAYS_ON_FILE
+      ? readRulesetFile(pluginDir, name, pluginDir) !== null
+      : name === DEFAULT_HOOKS_FILE && onlyPrintsDirective(pluginDir, name);
   for (const dir of tree(pluginDir)) {
     const within = (file: string) => path.relative(pluginDir, path.join(dir, file));
-    const file = UNPACKABLE_FILES.find((name) => fs.existsSync(path.join(dir, name)));
+    const isRoot = dir === pluginDir;
+    const file = UNPACKABLE_FILES.find((name) => fs.existsSync(path.join(dir, name)) && !(isRoot && composed(name)));
     if (file) return `it ships ${within(file)}`;
     if (path.basename(dir) === 'agents' && fs.readdirSync(dir).some((name) => name.endsWith('.md'))) {
       return `it ships subagents in ${path.relative(pluginDir, dir)}`;
     }
     for (const name of PLUGIN_MANIFESTS.filter((manifest) => fs.existsSync(path.join(dir, manifest)))) {
       const manifest = JSON.parse(fs.readFileSync(path.join(dir, name), 'utf-8')) as Record<string, unknown> | null;
-      const key = ['hooks', 'mcpServers', 'agents'].find((field) => manifest?.[field] !== undefined);
+      const key = ['hooks', 'mcpServers', 'agents'].find(
+        (field) =>
+          manifest?.[field] !== undefined &&
+          !(isRoot && field === 'hooks' && onlyPrintsDirective(pluginDir, manifest[field])),
+      );
       if (key) return `${within(name)} declares ${key}`;
     }
   }
   return null;
 }
 
+function skillMetadata(skillDir: string, key: string): string | undefined {
+  const value = (readSkillMeta(skillDir)?.metadata as Record<string, unknown> | null | undefined)?.[key];
+  return typeof value === 'string' ? value : undefined;
+}
+
 /** `metadata.requires-plugin`: the skill only points into that plugin's folder, so without it it is a dead link. */
 export function requiredPlugin(skillDir: string): string | undefined {
-  const plugin = (readSkillMeta(skillDir)?.metadata as Record<string, unknown> | null | undefined)?.['requires-plugin'];
-  return typeof plugin === 'string' ? plugin : undefined;
+  return skillMetadata(skillDir, 'requires-plugin');
+}
+
+/**
+ * `metadata.fronts-plugins`: plugins the skill reads when they are there and works without, separated by spaces. A
+ * name may end in `-*`, so a skill in this repo need not name a private plugin.
+ */
+function frontsPlugin(skillDir: string, plugin: string): boolean {
+  const names = skillMetadata(skillDir, 'fronts-plugins')?.split(/\s+/) ?? [];
+  return names.some((name) => (name.endsWith('-*') ? plugin.startsWith(name.slice(0, -1)) : name === plugin));
 }
 
 function packRefusal(pluginDir: string, skillDir: string): string | null {
   const plugin = path.basename(pluginDir);
-  if (requiredPlugin(skillDir) !== plugin) return `${skillDir} is no skill with metadata.requires-plugin: ${plugin}`;
+  if (requiredPlugin(skillDir) !== plugin && !frontsPlugin(skillDir, plugin)) {
+    return `${skillDir} is no skill that names ${plugin} in metadata.requires-plugin or metadata.fronts-plugins`;
+  }
   if (isModelInvocationDisabled(skillDir)) return `${skillDir} is a skill only a person can start`;
   try {
     return packLoss(pluginDir);
@@ -237,7 +281,7 @@ const warnedPacks = new Set<string>();
 
 /**
  * The policy's packs that can be applied. One whose entry skill is missing would leave its files unreachable, and one
- * that ships hooks, agents, tool servers or a standing directive would lose them, so either stays registered.
+ * that ships hooks, agents or tool servers would lose them, so either stays registered.
  */
 export function packedPlugins(
   policy: PluginPolicy = loadPluginPolicy(),
