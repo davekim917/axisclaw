@@ -145,7 +145,7 @@ On cgroup v2, `nice` only orders processes inside one cgroup. The scope's `CPUWe
 
 ### Memory limits on this host
 
-The host has no swap, so a process that outgrows memory is killed rather than paged out. Three limits stop one runaway from taking the host down:
+The host has no swap, so a process that outgrows memory is killed rather than paged out. Four limits stop one runaway from taking the host down:
 
 - **Per run.** Run from a host login (under `/user.slice/user-<uid>.slice`), every run the heavy-run line admits (`scripts/test-safe.sh` included) and each `codex exec` run through `codex-exec.sh` move into a transient systemd user scope of their own before starting any work: `heavy-run-<run id>-<label>-<pid>-<random>.scope` once the line admits a run (`…-test-safe-…` for a test run, before `vitest list`), at `CPUWeight=10` and `TasksMax` 2048; `codex-exec-<pid>-<random>.scope` for every attempt, and for a resume or fork.
   - The limit is the run's declaration for a line run (6G for a test run, `TEST_SAFE_MEMORY_MAX`) and 8G for a Codex run (`CODEX_EXEC_MEMORY_MAX`). Each limit is an absolute size (e.g. 8G). A Codex run outside the user's own slice, or already under a limit set below that slice, is not scoped; a line run follows the containment rules in [Heavy runs on this host](#heavy-runs-on-this-host). Exact validation rules are in `container/skills/pr-review-loop/scripts/memory-scope.sh` and its tests.
@@ -161,6 +161,13 @@ The host has no swap, so a process that outgrows memory is killed rather than pa
 - **herdr.** pairfob starts the herdr server as the transient unit `pairfob-herdr-<hex>.service`. Its default `OOMPolicy=stop` ends every session when the kernel kills a single process in it.
   - The drop-in `~/.config/systemd/user/pairfob-herdr-.service.d/50-oom-continue.conf` sets `OOMPolicy=continue` for every such unit.
   - Started by hand from a login with no server running, `herdr` starts its server inside that login session instead. It is then outside the unit, though still inside the slice.
+
+- **Containers without limits of their own.** `data/systemd/docker-scope-ceiling.conf` gives each container started without `--memory` 6 GB, and each without `--pids-limit` 4,096 processes and threads. The kernel then kills inside that container only. Numbers given to `docker run` win, so agent containers keep theirs. Starting one unlimited on purpose isn't possible, because docker reads `--memory=0` and `--pids-limit=-1` as "not given": who needs more gives a number.
+  - The limit is per container, not a total. A `RUN` step of an image build is not covered: BuildKit makes its cgroup without systemd.
+  - It applies at once, also to running containers without limits. Look first: `systemctl show 'docker-*.scope' -p Id -p MemoryMax -p MemoryCurrent -p TasksCurrent`. Above 6 GB the kernel first gives back file cache, which `MemoryCurrent` includes, and kills only when the container's own memory is above 6 GB. At the process limit new processes fail and the running ones stay.
+  - Install, with nothing restarted: `sudo install -D -m 0644 data/systemd/docker-scope-ceiling.conf /etc/systemd/system/docker-.scope.d/10-ceiling.conf && sudo systemctl daemon-reload`. Keep the name's `10-`: a name sorted after `50-` would override the containers' own flags.
+  - Check: `systemctl show 'docker-*.scope' -p Id -p MemoryMax -p TasksMax` shows 6442450944 and 4096 for a container without flags (`onecli-postgres` is one), and 12884901888 and 4096 for agent containers as before.
+  - Undo: `sudo rm /etc/systemd/system/docker-.scope.d/10-ceiling.conf && sudo systemctl daemon-reload`.
 
 `memhist.timer` samples per-cgroup memory every minute into `/var/log/memhist/`, kept for 30 days, so these limits can be sized from history.
 
