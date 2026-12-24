@@ -1,3 +1,7 @@
+import { createHash } from 'node:crypto';
+
+import { ANTHROPIC_KEY_RE, OAUTH_KEY_RE } from './secret-env.js';
+
 /**
  * Reads a container's Claude credential slots from env. Every OAuth ring comes from here; the provider's forward-only
  * API-key pool keeps its own reading. SDK-free: the `claude` launcher imports it without the SDK on its path. The host
@@ -10,6 +14,10 @@ export interface CredentialSlot {
 }
 
 type CredentialFamily = 'ANTHROPIC_API_KEY' | 'CLAUDE_CODE_OAUTH_TOKEN';
+
+export function isCredentialFamily(name: unknown): name is CredentialFamily {
+  return name === 'ANTHROPIC_API_KEY' || name === 'CLAUDE_CODE_OAUTH_TOKEN';
+}
 
 function slotsFor(env: NodeJS.ProcessEnv, family: CredentialFamily): CredentialSlot[] {
   const fallback = family === 'ANTHROPIC_API_KEY' ? /^ANTHROPIC_API_KEY_(\d+)$/ : /^CLAUDE_CODE_OAUTH_TOKEN_(\d+)$/;
@@ -27,6 +35,23 @@ function slotsFor(env: NodeJS.ProcessEnv, family: CredentialFamily): CredentialS
     seen.add(slot.value);
     return true;
   });
+}
+
+/** Names an account without its token: refusals and the host's marks are kept under it, whatever slot it sits in. */
+export function tokenFingerprint(slot: CredentialSlot): string {
+  return createHash('sha256').update(slot.value).digest('hex');
+}
+
+/** The environment for a headless CLI that signs in with `slot` and holds no other Claude credential. */
+export function envWithOnly(slot: CredentialSlot | null, source: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
+  const env = { ...source };
+  env.CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC ??= '1';
+  if (!slot) return env;
+  for (const name of Object.keys(env)) {
+    if (ANTHROPIC_KEY_RE.test(name) || OAUTH_KEY_RE.test(name)) delete env[name];
+  }
+  env[slot.envName] = slot.value;
+  return env;
 }
 
 export function oauthCredentialRing(env: NodeJS.ProcessEnv): CredentialSlot[] {

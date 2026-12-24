@@ -9,6 +9,7 @@ import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { PassThrough, Readable } from 'node:stream';
 
 import { getUndeliveredMessages } from '../db/messages-out.js';
 import { getInboundDb } from '../mailbox/sqlite/connection.js';
@@ -21,10 +22,11 @@ import { pinnedGuardHooksDir } from '../../scripts/guard-pin.js';
 import { resetGuardCorePathsForTest, setGuardCoreDirForTest } from '../guard-core.js';
 import { allowNetwork, allowSubprocess, allowWritesTo } from '../test-hermeticity.js';
 import { ClaudeProvider, IMAGE_CLAUDE_CODE_EXECUTABLE, _setClaudeCodeExecutableForTesting } from './claude.js';
+import { activeCredentialRing } from './claude-credential-ring.js';
 import { messagesSideReply, messagesStreamBody, type StubReply } from './messages-api-stub.js';
-import { claudeCyclePlan } from '../cli/claude-cycle.js';
-import { requestClaudeReview } from '../cli/claude-review.js';
-import { startClaudeReviewService } from '../cli/claude-review-service.js';
+import { claudeCyclePlan, runClaudeCycle } from '../cli/claude-cycle.js';
+import { requestNextAccount } from '../cli/claude-account-client.js';
+import { startClaudeAccountService } from '../cli/claude-account-service.js';
 import { getCredentialRefusals, getMemoryContextEpoch, toldInstructionsStore } from '../modules/mailbox/session-state.js';
 import type { ToldInstructions, ToldInstructionsStore } from '../runtime-context.js';
 import type { CompactionContextPart, ProviderEvent } from './types.js';
@@ -638,26 +640,31 @@ describe.skipIf(sdkMocked)('provider-claude live path', () => {
     ['at the seven_day_sonnet limit', DEFAULT_SONNET_MODEL, atLimit('seven_day_sonnet')],
     ['when a payment is past due', DEFAULT_SONNET_MODEL, PAYMENT_DUE],
   ])(
-    'moves a review to the next account %s',
+    'moves a headless run to the next account %s',
     async (_when, model, answer) => {
+      initTestSessionDb();
       home = fs.mkdtempSync(path.join(os.tmpdir(), 'claude-live-path-'));
       refuseLimited = answer;
       script = [{ text: 'REVIEWED-BY-THE-NEXT-ACCOUNT' }];
-      const service = await startClaudeReviewService({
-        executable: bundledClaude(),
-        getEnv: () => ({
-          PATH: process.env.PATH,
-          HOME: home,
-          CLAUDE_CONFIG_DIR: path.join(home, '.claude'),
-          ANTHROPIC_BASE_URL: `http://127.0.0.1:${server.port}`,
-          CLAUDE_CODE_OAUTH_TOKEN: LIMITED_TOKEN,
-          CLAUDE_CODE_OAUTH_TOKEN_2: 'healthy-live-path-token',
-        }),
-      });
+      const env = {
+        PATH: process.env.PATH,
+        HOME: home,
+        CLAUDE_CONFIG_DIR: path.join(home, '.claude'),
+        ANTHROPIC_BASE_URL: `http://127.0.0.1:${server.port}`,
+        CLAUDE_CODE_OAUTH_TOKEN: LIMITED_TOKEN,
+        CLAUDE_CODE_OAUTH_TOKEN_2: 'healthy-live-path-token',
+      };
+      const service = await startClaudeAccountService(activeCredentialRing(env));
       try {
-        const review = { stdin: Buffer.from('review this'), cwd: home, model, effort: 'high' };
-        const { stdout } = await requestClaudeReview(service.socketPath, review);
-        expect(JSON.parse(stdout).result).toBe('REVIEWED-BY-THE-NEXT-ACCOUNT');
+        const stdout = new PassThrough();
+        await runClaudeCycle(claudeCyclePlan(['-p', '--model', model, '--output-format', 'json'])!, {
+          nextAccount: (request) => requestNextAccount(service.socketPath, request),
+          executable: bundledClaude(),
+          env,
+          stdin: Readable.from([Buffer.from('review this')]),
+          stdout,
+        });
+        expect(JSON.parse(String(stdout.read())).result).toBe('REVIEWED-BY-THE-NEXT-ACCOUNT');
         expect(askedAs).toEqual([LIMITED_TOKEN, 'healthy-live-path-token']);
       } finally {
         await service.stop();
@@ -807,7 +814,7 @@ describe.skipIf(sdkMocked)('provider-claude live path', () => {
 
     const argv = fs.readFileSync(recorded, 'utf8').trim().split('\n');
     expect(argv).toContain('--input-format');
-    expect(claudeCyclePlan(argv, { CLAUDE_CODE_OAUTH_TOKEN: 'one', CLAUDE_CODE_OAUTH_TOKEN_2: 'two' })).toBeNull();
+    expect(claudeCyclePlan(argv)).toBeNull();
   }, 60_000);
   it.each([
     [true, 'runs it in the foreground, over a saved setting that allows background tasks'],

@@ -4,11 +4,12 @@ import path from 'path';
 
 const BASE = '/tmp/nanoclaw-memory-hook-test';
 
-function runHook(input: string): ReturnType<typeof Bun.spawnSync> {
+function runHook(input: string, env: Record<string, string> = {}): ReturnType<typeof Bun.spawnSync> {
   const inputFile = path.join(BASE, 'hook-input.json');
   fs.writeFileSync(inputFile, input);
   return Bun.spawnSync(['bun', path.join(import.meta.dir, 'hook.ts'), BASE], {
     stdin: Bun.file(inputFile),
+    env: { ...process.env, ...env },
   });
 }
 
@@ -35,6 +36,13 @@ describe('memory-hook script', () => {
 
   it('prints nothing for resume', () => {
     const proc = runHook(JSON.stringify({ source: 'resume' }));
+
+    expect(proc.exitCode).toBe(0);
+    expect(proc.stdout.toString()).toBe('');
+  });
+
+  it('prints nothing for a headless run, which starts cold', () => {
+    const proc = runHook(JSON.stringify({ source: 'startup' }), { NANOCLAW_HEADLESS_DEPTH: '1' });
 
     expect(proc.exitCode).toBe(0);
     expect(proc.stdout.toString()).toBe('');

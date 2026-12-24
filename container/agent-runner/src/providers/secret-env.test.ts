@@ -44,9 +44,8 @@ describe('secret-env', () => {
     }
   });
 
-  // The regexes survive the removal of the unset list: claude-review-service.ts
-  // uses them to clear every credential slot from a review child's env before
-  // pinning exactly one (claude-review-service.ts:67-75).
+  // The regexes survive the removal of the unset list: a headless run's env is
+  // cleared of every credential slot with them before it gets exactly one.
   it('regexes match base + _N variants only', () => {
     expect(ANTHROPIC_KEY_RE.test('ANTHROPIC_API_KEY')).toBe(true);
     expect(ANTHROPIC_KEY_RE.test('ANTHROPIC_API_KEY_5')).toBe(true);

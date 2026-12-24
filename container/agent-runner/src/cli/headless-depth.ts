@@ -4,9 +4,10 @@
  * runner's own session is level 0.
  */
 const MAX_HEADLESS_DEPTH = 2;
+export const HEADLESS_DEPTH_ENV = 'NANOCLAW_HEADLESS_DEPTH';
 
 export function headlessDepthRefusal(env: NodeJS.ProcessEnv): string | null {
-  return Number(env.NANOCLAW_HEADLESS_DEPTH ?? 0) < MAX_HEADLESS_DEPTH
+  return Number(env[HEADLESS_DEPTH_ENV] ?? 0) < MAX_HEADLESS_DEPTH
     ? null
     : `this is already a headless run inside a headless run, which may not start another`;
 }

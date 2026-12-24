@@ -84,11 +84,8 @@ or, in an agent container, `bun /app/src/providers/opencode2-headless.ts run -m 
 and hand it the inputs above. The OpenCode form starts its own OpenCode 2 server
 under the container's managed policy; never run a bare `opencode2` for a review.
 Where the launcher cannot run (`bun /app/src/providers/opencode2-headless.ts available`
-exits non-zero, or it is absent, as on the host), use one of the other forms. Keep the `claude -p` flags exactly as written: in a Claude-provider
-container signed in with an OAuth token only that tool-less form reaches the
-runner's credentials, and any other flag set fails with "Not logged in" (see
-[agent-runner-details.md](agent-runner-details.md)). With no tools, the prompt
-must carry the diff and the files.
+exits non-zero, or it is absent, as on the host), use one of the other forms. The `claude -p` form has no tools, so the
+prompt must carry the diff and the files.
 
 A substitute reviewer run on Claude also gets the PR body, then
 `container/skills/pr-review-loop/references/claims-and-guards.md` verbatim,

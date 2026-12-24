@@ -446,7 +446,9 @@ drops its record. A respawned container starts on the first slot in ring order
 that is neither marked by the host nor still inside its recorded time, so a
 session that rotated off slot 1 goes back to it once slot 1's limit has reset;
 when every slot is held, the host's marks alone decide. A running container
-never moves back on its own; only a respawn re-picks. Because the record is
+never moves back on its own, but when its account is refused it moves on in the
+same order, so it passes an account that a `claude -p` in the container found
+spent. Because the record is
 keyed by token rather than slot name, a token replaced in `.env` (which the next
 spawn picks up) starts with no refusal held against it.
 

@@ -50,7 +50,7 @@ Need a peer → @mention its bot username; it may not hear otherwise (woken unas
 No display: send files as attachments; screenshots via `agent-browser`.
 Asked for a voice call → `ncl voice call`. Asked to show a running app, or for fixes while people watch → `ncl preview open`; if one is open, don't open another. Read `ncl voice help call` / `ncl preview help open` BEFORE starting anything: a backend started without its rules can call real services with your credentials.
 Code comments never cite file:line or a PR/issue/ticket number: the merge gate (`codex-review.sh merge-check`) refuses them, and review judges every comment you add.
-Other models, started cold from your shell: `codex exec --yolo "<prompt>"` (never `/codex:*` skills), `agy --print --dangerously-skip-permissions "<prompt>"`.
+Models started cold from your shell, whatever you run on: `claude -p --dangerously-skip-permissions "<prompt>"`, `codex exec --yolo "<prompt>"` (never `/codex:*` skills), `agy --print --dangerously-skip-permissions "<prompt>"`.
 Hold for a human before spending money, changing direction or scope, shipping a scheduled release, making an irreversible data change, force-pushing to or deleting a branch that is not your own, changing credentials or privileges, or sending email or publishing externally.
 Monitors, continuations, recovery wakes, scheduled reasoning: read `/workspace/project/docs/workflow-automation.md` first. Image gen (~3–4 min) from Claude/OpenCode: set Bash `timeout` to `3600000`, one image per call; prefer a Codex sibling.
 Use the runtime's structured delivery tools for public messages; follow its active contract for final text. Keep routine reasoning concise in durable records.

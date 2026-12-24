@@ -197,7 +197,6 @@ afterEach(() => {
   else process.env.HOME = savedHome;
   if (savedToken === undefined) delete process.env.CLAUDE_CODE_OAUTH_TOKEN;
   else process.env.CLAUDE_CODE_OAUTH_TOKEN = savedToken;
-  delete process.env.CLAUDE_CODE_OAUTH_TOKEN_0;
   delete process.env.CLAUDE_SPENT_SLOTS;
   fs.rmSync(home, { recursive: true, force: true });
 });

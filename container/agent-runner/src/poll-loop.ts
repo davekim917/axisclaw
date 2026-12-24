@@ -88,6 +88,7 @@ import {
 import { retryDeferredCleanup } from './modules/mailbox/admission.js';
 import { clearBatchAnchors, getBatchAnchor, setCurrentBatchAnchors } from './current-batch.js';
 import { deniedModelFor, type ModelDenial } from './denied-models.js';
+import { reportSpentAccount } from './providers/claude-accounts.js';
 import { modelBelongsToProvider } from './providers/model-vocabulary.js';
 import { formatLocalTime, TIMEZONE } from './timezone.js';
 import { formatCredentialRotationNotice } from './credential-rotation-notice.js';
@@ -3178,17 +3179,7 @@ export async function handleEvent(event: ProviderEvent, routing: RoutingContext)
       });
       break;
     case 'claude_account_exhausted':
-      await writeMessageOut({
-        id: generateId(),
-        kind: 'system',
-        content: JSON.stringify({
-          action: 'claude_account_exhausted',
-          slot: event.slot,
-          fingerprint: event.fingerprint,
-          resetAt: event.resetAt,
-          refusal: event.refusal,
-        }),
-      });
+      await reportSpentAccount(event);
       break;
     case 'progress':
       log(`Progress: ${event.message}`);

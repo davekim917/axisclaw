@@ -24,7 +24,6 @@ const RING = { CLAUDE_CODE_OAUTH_TOKEN: 'a', CLAUDE_CODE_OAUTH_TOKEN_2: 'b', CLA
 
 let outcomes: Record<string, Outcome>;
 let asked: string[];
-let cliEnvNames: string[];
 let onAsk: () => void;
 let home: string;
 const savedHome = process.env.HOME;
@@ -80,7 +79,6 @@ const fakeSdkQuery = ((args: { options?: { env?: Record<string, string> } }) => 
   const env = args.options?.env ?? {};
   const credential = env.ANTHROPIC_API_KEY ?? env.CLAUDE_CODE_OAUTH_TOKEN;
   asked.push(credential);
-  cliEnvNames = Object.keys(env);
   onAsk();
   const records = recordsFor(outcomes[credential]);
   const stream = (async function* () {
@@ -144,7 +142,6 @@ beforeEach(() => {
     .run();
   outcomes = { a: 'ok', b: 'ok', c: 'ok' };
   asked = [];
-  cliEnvNames = [];
   onAsk = () => {};
   _setSdkQueryForTesting(fakeSdkQuery);
 });
@@ -159,8 +156,6 @@ afterEach(() => {
   else process.env.CLAUDE_CODE_OAUTH_TOKEN = savedToken;
   if (savedKey === undefined) delete process.env.ANTHROPIC_API_KEY;
   else process.env.ANTHROPIC_API_KEY = savedKey;
-  delete process.env.CLAUDE_CODE_OAUTH_TOKEN_0;
-  delete process.env.ANTHROPIC_API_KEY_0;
   fs.rmSync(home, { recursive: true, force: true });
 });
 
@@ -184,8 +179,6 @@ describe('a slot the API refuses', () => {
     expect(asked).toEqual(['a', 'b']);
     expect(refused()).toEqual(['CLAUDE_CODE_OAUTH_TOKEN']);
     expect(chat().join()).not.toContain('Failed to authenticate');
-    // The CLI strips only the name it reads, so the kept primary must never reach its children.
-    expect(cliEnvNames).not.toContain('CLAUDE_CODE_OAUTH_TOKEN_0');
 
     asked = [];
     inbound('m2');

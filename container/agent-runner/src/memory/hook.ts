@@ -1,5 +1,6 @@
 import fs from 'fs';
 
+import { HEADLESS_DEPTH_ENV } from '../cli/headless-depth.js';
 import { MEMORY_SESSION_HOOK, memoryContextForSessionStart, type MemorySessionStartSource } from './session-hook.js';
 
 function readSource(): MemorySessionStartSource | undefined {
@@ -17,6 +18,7 @@ function readSource(): MemorySessionStartSource | undefined {
   return undefined;
 }
 
-const source = readSource();
+// A headless run starts cold: it gets its folder and its prompt, not the memory of the agent that started it.
+const source = process.env[HEADLESS_DEPTH_ENV] ? undefined : readSource();
 const context = source ? memoryContextForSessionStart(source, process.argv[2]) : undefined;
 if (context) console.log(context);

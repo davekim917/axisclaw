@@ -23,7 +23,6 @@ import { loadExcludedPlugins } from '../excluded-plugins.js';
 import { isExcludedPluginPath, type ExcludedPlugins } from '../plugin-exclusions.js';
 import { marketplaceSubPlugins } from '../plugin-marketplace.js';
 import { recordRateLimitSamples, type AccountIdentity, type RateLimitSample } from '../modules/mailbox/index.js';
-import { getCredentialRefusals, setCredentialRefusals } from '../modules/mailbox/session-state.js';
 import type { MemorySessionHookRegistration } from '../memory/session-hook.js';
 import { GATE_HOOK_KILL_MARGIN_S, MAX_GATE_WAIT_MS, UNNAMED_GATE_WAIT_MS } from '../gate-wait.js';
 import {
@@ -65,15 +64,23 @@ import { formatBlockquoteLabel, thinkingForwardingEnabled, truncate } from './th
 import { registerProvider, registerProviderConfigSchema } from './provider-registry.js';
 import { MCP_HEADER_ONLY_SECRET_VARS } from './secret-env.js';
 import { oauthCredentialRing, type CredentialSlot } from './claude-credential-ring.js';
+import { accountServed, inServingOrder, restAccount, spentAccount } from './claude-accounts.js';
 import {
   ACCOUNT_REFUSALS,
+  ACCOUNT_REFUSED,
+  type AccountRefusal,
+  classifyRateLimitEvent,
+  CREDENTIAL_REJECTED,
   isAccountRefusal,
   isCredentialRejection,
   QUOTA_EMBEDDED_RE,
   QUOTA_RESULT_RE,
+  resetsAtIso,
+  type SdkRateLimitInfo,
   SUBSCRIPTION_BLOCKED_EMBEDDED_RE,
 } from './claude-review-classification.js';
 export {
+  classifyRateLimitEvent,
   QUOTA_EMBEDDED_RE,
   QUOTA_RESULT_RE,
   SUBSCRIPTION_BLOCKED_EMBEDDED_RE,
@@ -120,44 +127,6 @@ export const claudeConfigSchema = z.strictObject({
 
 function log(msg: string): void {
   console.error(`[claude-provider] ${msg}`);
-}
-
-export interface SdkRateLimitInfo {
-  status?: string;
-  resetsAt?: number;
-  rateLimitType?: string;
-  utilization?: number;
-  errorCode?: string;
-  overageDisabledReason?: string;
-  /** SDK-internal: read only through `unifiedWindowsToSamples`, which feature-detects the shape. */
-  unifiedWindows?: unknown;
-}
-
-/**
- * The SDK reports `resetsAt` in epoch seconds or epoch ms (observed both).
- */
-function resetsAtIso(resetsAt: number | undefined): string | null {
-  if (typeof resetsAt !== 'number' || !Number.isFinite(resetsAt)) return null;
-  const ms = resetsAt < 1e12 ? resetsAt * 1000 : resetsAt;
-  return new Date(ms).toISOString();
-}
-
-/**
- * Rate-limit events are telemetry unless the SDK explicitly rejects the request.
- */
-export function classifyRateLimitEvent(
-  info: SdkRateLimitInfo | undefined,
-): { message: string; classification: 'rate_limit' | 'quota'; resetAt: string | null } | null {
-  if (info?.status !== 'rejected') return null;
-  const outOfCredits = info.errorCode === 'credits_required' || info.overageDisabledReason === 'out_of_credits';
-  const iso = resetsAtIso(info.resetsAt);
-  const detail = iso ? ` (resets ${iso})` : '';
-  const window = info.rateLimitType ? ` [${info.rateLimitType}]` : '';
-  return {
-    message: `${outOfCredits ? 'Out of credits' : 'Rate limit'}${window}${detail}`,
-    classification: outOfCredits ? 'quota' : 'rate_limit',
-    resetAt: iso,
-  };
 }
 
 /**
@@ -683,23 +652,6 @@ export function createPreCompactHook(assistantName?: string): HookCallback {
 
 const ANTHROPIC_FALLBACK_RE = /^ANTHROPIC_API_KEY_(\d+)$/;
 
-/** The host's spent-account marks use the same retry and cap, so a respawn and the host agree on when a slot is back. */
-const REFUSAL_RETRY_MS = 60 * 60_000;
-const REFUSAL_MAX_MS = 7 * 24 * 60 * 60_000;
-
-/** Keys a refusal to the token, not its slot name: a token edited in `.env` reaches the next spawn under the same name. */
-function tokenFingerprint(slot: CredentialSlot): string {
-  return createHash('sha256').update(slot.value).digest('hex');
-}
-
-function usableAgainAt(failure: unknown, nowMs = Date.now()): string {
-  const resetAt = (failure as { event?: { resetAt?: unknown } } | null | undefined)?.event?.resetAt;
-  const reset = typeof resetAt === 'string' ? Date.parse(resetAt) : Number.NaN;
-  const until =
-    Number.isFinite(reset) && reset > nowMs ? Math.min(reset, nowMs + REFUSAL_MAX_MS) : nowMs + REFUSAL_RETRY_MS;
-  return new Date(until).toISOString();
-}
-
 const OAUTH_FALLBACK_RE = /^CLAUDE_CODE_OAUTH_TOKEN_(\d+)$/;
 
 // `subscription_quota_exhausted` is our own marker: a quota failure the SDK returns as result text is re-thrown with
@@ -707,10 +659,6 @@ const OAUTH_FALLBACK_RE = /^CLAUDE_CODE_OAUTH_TOKEN_(\d+)$/;
 const RETRYABLE_ERROR_RE =
   /429|rate[\s_-]?limit|overloaded|upstream_error|External provider returned|subscription_quota_exhausted/i;
 
-/** Thrown unprefixed, unlike the marker above: when the ring cannot recover, this text reaches chat as the error. */
-const CREDENTIAL_REJECTED = 'credential_rejected';
-
-const ACCOUNT_REFUSED = 'account_refused';
 /** Reaches chat when every account is refused: the CLI's own text tells the reader to renew a plan that is not theirs. */
 const ACCOUNT_REFUSED_TEXT =
   "This workgroup's Claude account can't be used right now, usually because its plan has ended or a payment is past " +
@@ -720,6 +668,11 @@ function accountRefused(cliText: string | null): Error {
   const refusal = cliText ?? '(no text)';
   log(`Account refused: ${refusal}`);
   return Object.assign(new Error(ACCOUNT_REFUSED_TEXT), { classification: ACCOUNT_REFUSED, refusal });
+}
+
+/** A limit arrives as the event that reported it, any other refusal as the error itself. */
+function refusalOf(failure: unknown): AccountRefusal {
+  return (failure as { event?: AccountRefusal } | null | undefined)?.event ?? (failure as AccountRefusal | null) ?? {};
 }
 
 function classificationOf(err: unknown): unknown {
@@ -918,9 +871,15 @@ const SELF_APPROVAL_RE = /\.claude-destructive-gate/;
 const SELF_APPROVAL_BLOCK_MSG =
   'Self-approval of destructive operation gates is not allowed. Approval must come from the user via the chat channel, not by writing .claude-destructive-gate yourself.';
 
-type CommandCheck = Extract<GuardFunctionName, 'evaluateSelfApproval' | 'evaluateSnowflakeConnector' | 'evaluateGitCloneDestination'>;
+type CommandCheck = Extract<
+  GuardFunctionName,
+  'evaluateSelfApproval' | 'evaluateSnowflakeConnector' | 'evaluateGitCloneDestination'
+>;
 /** The check a hook ran before the guard core existed; it takes the not-installed outcome so nothing else can reach it. */
-type InlineCheck = (command: string, notInstalled: GuardsNotInstalled) => ReturnType<typeof denyBash> | Record<string, never>;
+type InlineCheck = (
+  command: string,
+  notInstalled: GuardsNotInstalled,
+) => ReturnType<typeof denyBash> | Record<string, never>;
 
 function notInstalled(failure: GuardFailure): failure is GuardsNotInstalled {
   return failure.cause === 'not-installed';
@@ -1234,7 +1193,15 @@ export function createEmailGateHook(opts?: {
     const deadlineAt = Date.now() + (waitMs ?? UNNAMED_GATE_WAIT_MS);
     /** The request this hook files under `requestId`; a shared claim adds the tool call it gates. */
     const requestFor = (requestId: string) =>
-      callGuard('emailGateRequestContent', requestId, verdict, command, claimKey ? (toolUseId as string) : undefined, waitMs, deadlineAt);
+      callGuard(
+        'emailGateRequestContent',
+        requestId,
+        verdict,
+        command,
+        claimKey ? (toolUseId as string) : undefined,
+        waitMs,
+        deadlineAt,
+      );
     const fileAs = async (requestId: string): Promise<FiledRequest | GuardFailure> => {
       if (absent) return inTreeEmailRequest(absent, requestId, verdict, command, waitMs, deadlineAt);
       const content = await requestFor(requestId);
@@ -1263,7 +1230,8 @@ export function createEmailGateHook(opts?: {
     const claimed = claimKey ? await callGuard('claimGateRequest', claimKey) : null;
     const claim = claimed?.ok ? claimed.value : null;
     if (claim) {
-      const decided = claim.requestId && !claim.owner ? await callGuard('gateRequestAlreadyDecided', claim.requestId) : null;
+      const decided =
+        claim.requestId && !claim.owner ? await callGuard('gateRequestAlreadyDecided', claim.requestId) : null;
       if (claim.requestId && decided?.ok && !decided.value) {
         // The claim lives in agent-writable /tmp, so the card it names is joined only when the core finds its stored
         // request is the row the claim named and the one this hook would file for this tool call. Anything else gets
@@ -1674,17 +1642,16 @@ export class ClaudeProvider implements AgentProvider {
 
   /**
    * OAuth tokens (CLAUDE_CODE_OAUTH_TOKEN, _N). If ANTHROPIC_API_KEY is also set, API-key rotation is used instead: it
-   * is the only credential the SDK uses then. Circular [primary, ...fallbacks]: wrapping back to the primary means a
-   * transient blip can't strand the container on a worse credential. Position is sticky across turns; the per-turn
-   * cycle budget resets each turn.
+   * is the only credential the SDK uses then. [primary, ...fallbacks], and each change of account goes back to the
+   * first usable one, so a transient blip can't strand the container on a worse credential. Position is sticky across
+   * turns; which slots a turn has left resets each turn.
    */
   private oauthRing: CredentialSlot[] = [];
   private oauthRingPos = 0;
-  private oauthRotationsThisCycle = 0;
+  private readonly oauthSlotsLeftThisTurn = new Set<string>();
   /** Names of slots the API refused. Env is fixed for the container's life, so a refused token stays refused. */
   private readonly rejectedOauthSlots = new Set<string>();
   private attemptActed = false;
-  private refusedUntil = new Map<string, string>();
   private memorySessionHook?: MemorySessionHookRegistration;
   private compactionContext: readonly CompactionContextPart[] = [];
   private told: ToldInstructionsStore = new Map<string, ToldInstructions>();
@@ -1740,20 +1707,7 @@ export class ClaudeProvider implements AgentProvider {
    * after the mailbox has started. Best-effort: a read failure is logged and ignored.
    */
   restorePersistedCredentialSlot(): void {
-    const now = Date.now();
-    let stored: Record<string, string> = {};
-    try {
-      stored = getCredentialRefusals('claude');
-    } catch (err) {
-      log(`Could not read persisted credential refusals: ${err instanceof Error ? err.message : String(err)}`);
-    }
-    this.refusedUntil = new Map(Object.entries(stored).filter(([, until]) => Date.parse(until) > now));
-    if (this.refusedUntil.size < Object.keys(stored).length) this.persistRefusals();
-
-    const spent = new Set((process.env.CLAUDE_SPENT_SLOTS ?? '').split(',').filter(Boolean));
-    const firstSlot = (skip: (slot: CredentialSlot) => boolean) => this.oauthRing.findIndex((slot) => !skip(slot));
-    let start = firstSlot((slot) => spent.has(slot.name) || this.refusedUntil.has(tokenFingerprint(slot)));
-    if (start === -1) start = firstSlot((slot) => spent.has(slot.name));
+    const start = this.oauthRing.indexOf(inServingOrder(this.oauthRing)[0]);
     if (start <= 0) return;
     this.oauthRingPos = start;
     const active = this.oauthRing[start];
@@ -1761,29 +1715,10 @@ export class ClaudeProvider implements AgentProvider {
     log(`Starting on credential slot ${active.name}: the slots before it are marked spent or still refused`);
   }
 
-  /**
-   * Bash subprocesses and other in-process callers sign with the active slot. Callers that read the ring from
-   * process.env (the review service, task scripts) lose the primary's value when it is overwritten, so it stays there
-   * as `_0`. Only in process.env: this.env is what the SDK hands the CLI, and the CLI's children must not gain a token.
-   */
+  /** Bash subprocesses and other in-process callers sign with the active slot. */
   private mirrorActiveCredential(name: 'CLAUDE_CODE_OAUTH_TOKEN' | 'ANTHROPIC_API_KEY', value: string): void {
-    const primary = process.env[name];
-    if (primary && !process.env[`${name}_0`]) process.env[`${name}_0`] = primary;
     this.env[name] = value;
     process.env[name] = value;
-  }
-
-  /** Best-effort persist; never throws — a respawn just re-derives via rotation. */
-  private persistRefusals(): void {
-    const now = Date.now();
-    try {
-      setCredentialRefusals(
-        'claude',
-        Object.fromEntries([...this.refusedUntil].filter(([, until]) => Date.parse(until) > now)),
-      );
-    } catch (err) {
-      log(`Failed to persist credential refusals: ${err instanceof Error ? err.message : String(err)}`);
-    }
   }
 
   registerCompactionContext(parts: readonly CompactionContextPart[]): void {
@@ -1848,21 +1783,18 @@ export class ClaudeProvider implements AgentProvider {
   rotateApiKey(failure?: unknown): { rotated: boolean; slot?: string; position?: number; ringSize?: number } {
     if (this.usingOauth()) {
       const refused = this.oauthRing[this.oauthRingPos];
-      if (refused && !this.isTransientOverload(failure)) {
-        this.refusedUntil.set(tokenFingerprint(refused), usableAgainAt(failure));
-        this.persistRefusals();
-      }
-      // Circular, giving up only once every OTHER credential was tried this cycle, so a healed primary is reachable
-      // again on a later turn.
-      const landing = this.nextOauthSlot();
-      if (!landing) return { rotated: false };
-      this.oauthRingPos = landing.index;
-      this.oauthRotationsThisCycle += landing.steps;
-      const next = this.oauthRing[this.oauthRingPos];
+      if (refused && !this.isTransientOverload(failure)) restAccount(refused, refusalOf(failure));
+      if (refused) this.oauthSlotsLeftThisTurn.add(refused.name);
+      // The order headless runs follow too, over every slot this turn has not left and the API has not refused.
+      const next = inServingOrder(this.oauthRing).find(
+        ({ name }) => !this.oauthSlotsLeftThisTurn.has(name) && !this.rejectedOauthSlots.has(name),
+      );
+      if (!next) return { rotated: false };
+      this.oauthRingPos = this.oauthRing.indexOf(next);
       this.mirrorActiveCredential('CLAUDE_CODE_OAUTH_TOKEN', next.value);
       log(
         `Rotated CLAUDE_CODE_OAUTH_TOKEN → ${next.name} ` +
-          `(ring ${this.oauthRingPos + 1}/${this.oauthRing.length}, cycle ${this.oauthRotationsThisCycle}/${this.oauthRing.length - 1})`,
+          `(ring ${this.oauthRingPos + 1}/${this.oauthRing.length}, cycle ${this.oauthSlotsLeftThisTurn.size}/${this.oauthRing.length - 1})`,
       );
       return { rotated: true, slot: next.name, position: this.oauthRingPos + 1, ringSize: this.oauthRing.length };
     }
@@ -1881,33 +1813,11 @@ export class ClaudeProvider implements AgentProvider {
   spentCredential(err: unknown): SpentCredential | null {
     const active = this.oauthRing[this.oauthRingPos];
     if (!active || !this.usingOauth()) return null;
-    if (classificationOf(err) === ACCOUNT_REFUSED) {
-      const { refusal } = err as { refusal?: string };
-      return { slot: active.name, fingerprint: tokenFingerprint(active), resetAt: null, refusal };
-    }
-    const event = (err as { event?: { classification?: unknown; resetAt?: unknown; window?: unknown } } | null)?.event;
-    if (event?.classification !== 'rate_limit' && event?.classification !== 'quota') return null;
-    // A model-scoped window (a pinned tier spent) leaves the account serving other models.
-    if (event.window !== 'five_hour' && event.window !== 'seven_day') return null;
-    return {
-      slot: active.name,
-      fingerprint: tokenFingerprint(active),
-      resetAt: typeof event.resetAt === 'string' ? event.resetAt : null,
-    };
+    return spentAccount(active, refusalOf(err));
   }
 
   lastAttemptActed(): boolean {
     return this.attemptActed;
-  }
-
-  /** The first slot past the active one that this cycle's budget reaches and the API has not refused. */
-  private nextOauthSlot(): { index: number; steps: number } | null {
-    const size = this.oauthRing.length;
-    for (let steps = 1; this.oauthRotationsThisCycle + steps <= size - 1; steps++) {
-      const index = (this.oauthRingPos + steps) % size;
-      if (!this.rejectedOauthSlots.has(this.oauthRing[index].name)) return { index, steps };
-    }
-    return null;
   }
 
   /**
@@ -1926,8 +1836,7 @@ export class ClaudeProvider implements AgentProvider {
 
   private clearServingSlotRefusal(): void {
     const active = this.oauthRing[this.oauthRingPos];
-    if (!active || !this.usingOauth() || !this.refusedUntil.delete(tokenFingerprint(active))) return;
-    this.persistRefusals();
+    if (active && this.usingOauth()) accountServed(active);
   }
 
   /**
@@ -1935,7 +1844,7 @@ export class ClaudeProvider implements AgentProvider {
    * The API-key pool stays forward-only.
    */
   resetRotationCycle(): void {
-    this.oauthRotationsThisCycle = 0;
+    this.oauthSlotsLeftThisTurn.clear();
   }
 
   maybeRotateContinuation(continuation: string): string | null {
@@ -2182,9 +2091,7 @@ export class ClaudeProvider implements AgentProvider {
             { onFailure: 'block' as const, hooks: [preToolUseHook] },
             { matcher: TASK_LIST_TOOL_NAME, onFailure: 'block' as const, hooks: [createSubagentTaskListDenyHook()] },
           ],
-          PostToolUse: [
-            { hooks: [postToolUseHook, createApprovedRunHintHook('PostToolUse')] },
-          ],
+          PostToolUse: [{ hooks: [postToolUseHook, createApprovedRunHintHook('PostToolUse')] }],
           PostToolUseFailure: [{ hooks: [postToolUseHook, createApprovedRunHintHook('PostToolUseFailure')] }],
           PreCompact: [{ hooks: [createPreCompactHook(this.assistantName)] }],
           SessionStart: [{ matcher: 'compact', hooks: this.compactionContext.map(createCompactionContextHook) }],
@@ -2420,7 +2327,9 @@ export class ClaudeProvider implements AgentProvider {
             log(`Context compacted${detail}.`);
             yield { type: 'activity' };
           } else if (message.type === 'system' && message.subtype === 'model_refusal_fallback') {
-            log(`Safety refusal (${message.scope ?? 'session'}, ${message.direction}): ${message.original_model} → ${message.fallback_model}`);
+            log(
+              `Safety refusal (${message.scope ?? 'session'}, ${message.direction}): ${message.original_model} → ${message.fallback_model}`,
+            );
             // A 'local' fallback answers one subagent or side call and leaves the session's model as it was.
             if (message.scope !== 'local' && message.direction !== 'revert') {
               yield { type: 'model_fallback', from: message.original_model, to: message.fallback_model };

@@ -4,7 +4,6 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { MEMORY_SESSION_HOOK } from '../memory/session-hook.js';
-import { activeCredentialRing } from './claude-credential-ring.js';
 import { _setSdkQueryForTesting, ClaudeProvider } from './claude.js';
 import { getCredentialRefusals, setCredentialRefusals } from '../modules/mailbox/session-state.js';
 import { initTestSessionDb } from '../modules/mailbox/testing.js';
@@ -211,7 +210,6 @@ describe('ClaudeProvider respawn start slot', () => {
   });
   afterEach(() => {
     delete process.env.CLAUDE_SPENT_SLOTS;
-    delete process.env.CLAUDE_CODE_OAUTH_TOKEN_0;
     if (savedOauth === undefined) delete process.env.CLAUDE_CODE_OAUTH_TOKEN;
     else process.env.CLAUDE_CODE_OAUTH_TOKEN = savedOauth;
   });
@@ -257,21 +255,6 @@ describe('ClaudeProvider respawn start slot', () => {
     respawn(oauthEnv);
     expect(process.env.CLAUDE_CODE_OAUTH_TOKEN).toBe('primary');
     expect(Object.keys(getCredentialRefusals('claude'))).toEqual([fp('two')]);
-  });
-
-  it('keeps every slot readable from process.env after the active one overwrites the primary', () => {
-    process.env.CLAUDE_CODE_OAUTH_TOKEN = 'primary';
-    process.env.CLAUDE_CODE_OAUTH_TOKEN_2 = 'two';
-    try {
-      const provider = new ClaudeProvider({ env: { CLAUDE_CODE_OAUTH_TOKEN: 'primary', CLAUDE_CODE_OAUTH_TOKEN_2: 'two' } });
-      provider.resetRotationCycle();
-      provider.rotateApiKey(); // → two
-
-      expect(process.env.CLAUDE_CODE_OAUTH_TOKEN).toBe('two');
-      expect(activeCredentialRing(process.env).map((slot) => slot.value)).toEqual(['two', 'primary']);
-    } finally {
-      delete process.env.CLAUDE_CODE_OAUTH_TOKEN_2;
-    }
   });
 
   it('starts on a refused slot once its token was replaced', () => {

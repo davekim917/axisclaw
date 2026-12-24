@@ -53,8 +53,7 @@ import { providerContract } from './providers/contract.js';
 import { activateGcpServiceAccount } from './gcp-auth-setup.js';
 import { ensureClaudeUserConfig } from './claude-user-config.js';
 import { startResourceTelemetry } from './resource-telemetry.js';
-import { CLAUDE_REVIEW_SOCKET_ENV } from './cli/claude-review-contract.js';
-import { startClaudeReviewService } from './cli/claude-review-service.js';
+import type { ClaudeAccountService } from './cli/claude-account-service.js';
 import { dropRetiredMcpServers } from './retired-mcp-servers.js';
 import { setSourceRecording } from './source-ledger.js';
 
@@ -75,6 +74,7 @@ const CWD = '/workspace/agent';
 export interface AgentBootHandoff {
   afterScripts?: AfterGateScripts;
   openCode2Lease?: OpenLease;
+  claudeAccounts?: ClaudeAccountService;
 }
 
 /** Expects index.ts to have started the mailbox, and stops it after this returns. */
@@ -86,29 +86,14 @@ export async function runAgent(handoff: AgentBootHandoff = {}): Promise<void> {
       ? (await import('./providers/opencode2-opener.js')).openCode2Opener()
       : undefined);
   setSourceRecording(config.sourcesFooter);
-  // Start before any provider snapshots process.env; the service reads the current runner env per request.
-  let reviewService: Awaited<ReturnType<typeof startClaudeReviewService>> | undefined;
-  delete process.env[CLAUDE_REVIEW_SOCKET_ENV];
-  try {
-    reviewService = await startClaudeReviewService({ onDiagnostic: log });
-    process.env[CLAUDE_REVIEW_SOCKET_ENV] = reviewService.socketPath;
-  } catch {
-    log('Claude review launcher unavailable: could not start local review service');
-  }
-  let reviewServiceStopped = false;
-  const stopReviewService = async () => {
-    if (reviewServiceStopped) return;
-    reviewServiceStopped = true;
-    delete process.env[CLAUDE_REVIEW_SOCKET_ENV];
-    await reviewService?.stop();
-  };
+  const stopClaudeAccounts = async () => handoff.claudeAccounts?.stop();
   let handlingSignal = false;
   const leaseLifetime = openCode2Lease ? new AbortController() : undefined;
   const stopForSignal = (signal: NodeJS.Signals) => {
     if (handlingSignal) return;
     handlingSignal = true;
     leaseLifetime?.abort();
-    void stopReviewService().finally(() => process.exit(signal === 'SIGINT' ? 130 : 143));
+    void stopClaudeAccounts().finally(() => process.exit(signal === 'SIGINT' ? 130 : 143));
   };
   process.once('SIGINT', stopForSignal);
   process.once('SIGTERM', stopForSignal);
@@ -291,7 +276,7 @@ export async function runAgent(handoff: AgentBootHandoff = {}): Promise<void> {
     leaseLifetime?.abort();
     process.off('SIGINT', stopForSignal);
     process.off('SIGTERM', stopForSignal);
-    await stopReviewService();
+    await stopClaudeAccounts();
     stopResourceTelemetry();
   }
 }

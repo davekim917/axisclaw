@@ -32,8 +32,8 @@ function credentialSlotKey(providerName: string): string {
 }
 
 /**
- * Keyed by the token's sha256, the fingerprint the host's spent marks use, never the credential itself. Only Claude's circular OAuth ring writes it: the forward-only
- * API-key pool relies on a respawn as its reset, and Codex keeps its slot in CODEX_HOME.
+ * Keyed by the token's sha256, the fingerprint the host's spent marks use, never the credential itself. Only Claude's OAuth accounts are kept (providers/claude-accounts.ts):
+ * the forward-only API-key pool relies on a respawn as its reset, and Codex keeps its slot in CODEX_HOME.
  */
 export function getCredentialRefusals(providerName: string): Record<string, string> {
   const raw = getValue(credentialSlotKey(providerName));

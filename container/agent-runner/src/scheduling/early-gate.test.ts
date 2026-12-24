@@ -336,8 +336,11 @@ describe('early task gate', () => {
 describe('process entry', () => {
   const SRC = path.resolve(import.meta.dir, '..');
   const STATIC_IMPORT_RE = /^(?:import|export)\s+(?!type\b)(?:[^'"]*?\s+from\s+)?['"]([^'"]+)['"]/gm;
-  /** Leaf data modules; a provider implementation or the Codex runtime here would load on every scheduled fire. */
+  /** Leaf modules; a provider implementation or the Codex runtime here would load on every scheduled fire. */
   const PROVIDER_MODULES_BEFORE_GATE = [
+    'providers/claude-accounts.ts',
+    'providers/claude-credential-ring.ts',
+    'providers/claude-review-classification.ts',
     'providers/contract.ts',
     'providers/model-vocabulary.ts',
     'providers/provider-selection.ts',

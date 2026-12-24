@@ -1,6 +1,6 @@
 #!/bin/bash
 # Offline image integration check. Pass a candidate image built with the wrapper.
-# No production state or credentials are mounted; inference uses a fake CLI.
+# No production state or credentials are mounted; inference uses a fake API.
 set -euo pipefail
 ROOT=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 IMAGE=${1:?usage: claude-review-wrapper.test.sh candidate-image}
@@ -9,8 +9,10 @@ BOOTSTRAP=$HOME/plugins/bootstrap # as this host's agents get it; an install wit
 bounded=(--rm --network none --memory 2g --memory-swap 2g --pids-limit 256 --entrypoint timeout)
 docker run "${bounded[@]}" --name "claude-launcher-test-$$" -i \
   -v "$ROOT/container/agent-runner/src:/app/src:ro" "$IMAGE" -k 5 60 bun - <<'TEST'
-import fs from 'node:fs';
-import { startClaudeReviewService } from '/app/src/cli/claude-review-service.ts';
+import { startClaudeAccountService } from '/app/src/cli/claude-account-service.ts';
+import { initTestSessionDb } from '/app/src/modules/mailbox/testing.ts';
+import { activeCredentialRing } from '/app/src/providers/claude-credential-ring.ts';
+import { messagesSideReply, messagesStreamBody } from '/app/src/providers/messages-api-stub.ts';
 const versions = [];
 for (const bin of ['/pnpm/claude', '/usr/local/bin/claude', '/pnpm/claude-real']) {
   const child = Bun.spawn([bin, '--version'], { stdout: 'pipe', stderr: 'pipe' });
@@ -18,24 +20,28 @@ for (const bin of ['/pnpm/claude', '/usr/local/bin/claude', '/pnpm/claude-real']
   if (await child.exited !== 0) throw new Error('version passthrough failed');
 }
 if (new Set(versions).size !== 1) throw new Error('original CLI differs from wrapper');
-const fake = '/tmp/claude-review-fake';
-fs.writeFileSync(fake, `#!${process.execPath}
-const input=await Bun.stdin.text();
-if(input!=='review smoke 日本語\\n') process.exit(9);
-const failed=process.env.CLAUDE_CODE_OAUTH_TOKEN!=='fake-healthy';
-console.log(JSON.stringify({type:'result',is_error:failed,result:failed?"You've hit your session limit · resets 2:40pm (America/New_York)":'review completed',usage:{input_tokens:0,output_tokens:0,cache_creation_input_tokens:0,cache_read_input_tokens:0},modelUsage:{}}));
-process.exit(failed?1:0);
-`, { mode: 0o700 });
-const service = await startClaudeReviewService({executable:fake,getEnv:()=>({PATH:process.env.PATH,CLAUDE_CODE_OAUTH_TOKEN:'fake-limited',CLAUDE_CODE_OAUTH_TOKEN_2:'fake-healthy'})});
-try {
-  const child = Bun.spawn(['/bin/bash','-lc','claude -p --model claude-fable-5-1 --effort high --safe-mode --no-session-persistence --permission-mode plan --tools "" --strict-mcp-config --output-format json'], {
-    env:{PATH:process.env.PATH,HOME:'/home/node',NANOCLAW_CLAUDE_REVIEW_SOCKET:service.socketPath},
-    stdin:new Blob(['review smoke 日本語\n']), stdout:'pipe', stderr:'pipe',
-  });
-  const [out,err,code] = await Promise.all([new Response(child.stdout).text(),new Response(child.stderr).text(),child.exited]);
-  if(code!==0 || JSON.parse(out).result!=='review completed' || !err.includes('CLAUDE_CODE_OAUTH_TOKEN_2') || err.includes('fake-')) throw new Error('sanitized-client rotation failed');
-  console.log('PASS: pinned CLI passthrough and login-shell review rotation with a sanitized client');
-} finally { await service.stop(); }
+// The API refuses one of the workgroup's two accounts, and the calling shell has neither.
+const api = Bun.serve({ hostname: '127.0.0.1', port: 0, async fetch(req) {
+  const { model = 'fake', stream } = await req.json().catch(() => ({}));
+  if (req.headers.get('authorization')?.includes('fake-limited')) {
+    const headers = {
+      'anthropic-ratelimit-unified-status': 'rejected', 'anthropic-ratelimit-unified-representative-claim': 'five_hour',
+      'anthropic-ratelimit-unified-reset': String(Math.floor(Date.now() / 1000) + 3600),
+    };
+    return Response.json({ type: 'error', error: { type: 'rate_limit_error', message: 'limit' } }, { status: 429, headers });
+  }
+  if (!stream) return Response.json(messagesSideReply(model));
+  return new Response(messagesStreamBody(model, { text: 'review completed' }), { headers: { 'content-type': 'text/event-stream' } });
+} });
+initTestSessionDb();
+const accounts = await startClaudeAccountService(activeCredentialRing({ CLAUDE_CODE_OAUTH_TOKEN: 'fake-limited', CLAUDE_CODE_OAUTH_TOKEN_2: 'fake-healthy' }));
+const child = Bun.spawn(['/bin/bash', '-lc', 'claude -p --model opus --effort high --safe-mode --no-session-persistence --permission-mode plan --tools "" --strict-mcp-config --output-format json'], {
+  env: { PATH: process.env.PATH, HOME: '/tmp', ANTHROPIC_BASE_URL: 'http://127.0.0.1:' + api.port, NANOCLAW_CLAUDE_ACCOUNT_SOCKET: accounts.socketPath },
+  stdin: new Blob(['review smoke 日本語\n']), stdout: 'pipe', stderr: 'pipe',
+});
+const [out, err, code] = await Promise.all([new Response(child.stdout).text(), new Response(child.stderr).text(), child.exited]);
+if (code !== 0 || JSON.parse(out).result !== 'review completed' || !err.includes('CLAUDE_CODE_OAUTH_TOKEN_2') || err.includes('fake-')) throw new Error('a shell without a login did not get the next account: ' + out + err);
+console.log('PASS: pinned CLI passthrough, and a shell without a login runs on the next account');
 process.exit(0);
 TEST
 # Missing runner source is a launcher failure, never ordinary CLI passthrough.
