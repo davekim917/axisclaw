@@ -55,7 +55,13 @@ import { CodexRateLimitTracker } from './codex-rate-limit-tracker.js';
 import type { CodexRateLimitPark } from './codex-rate-limits.js';
 import { attachTurnEffort } from './turn-effort.js';
 import { formatBlockquoteLabel, thinkingForwardingEnabled, truncate } from './thinking-labels.js';
-import { recordCodexSpeedTier, recordContextTokens, recordSubagent } from '../turn-status.js';
+import {
+  describeSubagent,
+  noteSubagentWork,
+  recordCodexSpeedTier,
+  recordContextTokens,
+  recordSubagent,
+} from '../turn-status.js';
 
 /**
  * Idle is measured from the last notification, not turn start: a quiet turn can be legitimate for hours. Once quiet,
@@ -1322,11 +1328,9 @@ export async function* runOneTurn(
   // Read the roster as soon as a child appears, not at turn end: with outcome reporting the reply goes out mid-turn,
   // stamped from the snapshot at that moment. Reads coalesce and are never awaited on the stream path.
   const subagentThreadIds = new Set<string>();
+  const subagentActivityIds = new Set<string>();
   let rosterRead: Promise<void> | null = null;
   let rosterReadAgain = false;
-  // A read still in flight after an error-path end must not write into the next turn's roster; not awaited in
-  // `finally` because against a dead server that adds a full request timeout.
-  let rosterTurnOver = false;
   const enrichRoster = (): void => {
     if (rosterRead) {
       rosterReadAgain = true;
@@ -1336,13 +1340,8 @@ export async function* runOneTurn(
       do {
         rosterReadAgain = false;
         const threads = await readCodexSubagentThreads(server, threadId, CODEX_HEALTH_PROBE_TIMEOUT_MS);
-        if (rosterTurnOver) return;
-        for (const thread of threads) {
-          if (subagentThreadIds.has(thread.id)) {
-            recordSubagent(thread.id, { model: thread.model, effort: thread.effort });
-          }
-        }
-      } while (rosterReadAgain && !rosterTurnOver);
+        for (const { id, model, effort } of threads) describeSubagent(id, { model, effort });
+      } while (rosterReadAgain);
     })().finally(() => {
       rosterRead = null;
     });
@@ -1352,6 +1351,7 @@ export async function* runOneTurn(
     if (message) buffer.push({ type: 'progress', message });
     if (item && typeof item === 'object') {
       const activity = item as {
+        id?: unknown;
         type?: unknown;
         agentThreadId?: unknown;
         agent_thread_id?: unknown;
@@ -1360,7 +1360,10 @@ export async function* runOneTurn(
       if (activity.type === 'subAgentActivity') {
         // camelCase or snake_case depending on the app-server build: read both.
         const id = activity.agentThreadId ?? activity.agent_thread_id;
-        if (typeof id === 'string' && id) {
+        // One activity can arrive started, completed and again with the finished turn. Only the first is a sign of work.
+        const repeated = typeof activity.id === 'string' && subagentActivityIds.has(activity.id);
+        if (typeof id === 'string' && id && !repeated) {
+          if (typeof activity.id === 'string') subagentActivityIds.add(activity.id);
           const firstSighting = !subagentThreadIds.has(id);
           subagentThreadIds.add(id);
           // Record the path now so a turn whose thread list fails still reports that it delegated.
@@ -1630,6 +1633,7 @@ export async function* runOneTurn(
     if (!isActiveTurnNotification) {
       // Other turns' traffic proves liveness but must never mutate this turn's state.
       liveness.noteNotification();
+      if (method === 'item/started' && typeof params.threadId === 'string') noteSubagentWork(params.threadId);
     } else if (method === 'item/started') {
       liveness.noteItemStarted(params.item);
     } else if (method === 'turn/failed') {
@@ -1838,11 +1842,8 @@ export async function* runOneTurn(
     // Backstop: re-read once so a child not yet listable at spawn is still enriched; skipped when nothing delegated.
     if (rosterRead) await rosterRead;
     if (subagentThreadIds.size > 0 && threadId) {
-      for (const thread of await readCodexSubagentThreads(server, threadId, CODEX_HEALTH_PROBE_TIMEOUT_MS)) {
-        if (subagentThreadIds.has(thread.id)) {
-          recordSubagent(thread.id, { model: thread.model, effort: thread.effort });
-        }
-      }
+      const threads = await readCodexSubagentThreads(server, threadId, CODEX_HEALTH_PROBE_TIMEOUT_MS);
+      for (const { id, model, effort } of threads) describeSubagent(id, { model, effort });
     }
 
     yield {
@@ -1862,7 +1863,6 @@ export async function* runOneTurn(
       steps: turnAccum.steps > 0 ? turnAccum.steps : null,
     };
   } finally {
-    rosterTurnOver = true;
     try {
       clearContainerToolInFlight();
     } catch (err) {

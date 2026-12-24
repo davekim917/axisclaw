@@ -64,6 +64,7 @@ import { MockProvider } from './providers/mock.js';
 import {
   formatStatusSubtext,
   recordContextTokens,
+  recordSubagent,
   resetTurnStatus,
   setOwnConversation,
   setTurnSettings,
@@ -4781,6 +4782,149 @@ describe('a check-in pushed after a progress message', () => {
     expect(pushes).toHaveLength(2);
     expect(pushes[0]).toContain('are you there');
     expect(pushes[1]).toContain('without delivering anything');
+  }, 30_000);
+});
+
+describe('the subagent count under a reply', () => {
+  const HERE = { platformId: 'chan-1', channelType: 'discord' };
+  let nextRow = 0;
+  function arrive(id: string, content: object): void {
+    getInboundDb()
+      .prepare(
+        `INSERT INTO messages_in (id, seq, kind, timestamp, status, trigger, platform_id, channel_type, content)
+         VALUES (?, ?, 'chat', ?, 'pending', 1, ?, ?, ?)`,
+      )
+      .run(id, (nextRow += 2), new Date().toISOString(), HERE.platformId, HERE.channelType, JSON.stringify(content));
+  }
+  const ask = (id: string, text: string): void => arrive(id, { sender: 'Operator', senderId: 'U1', text });
+  const wake = (id: string, text: string): void => arrive(id, { sender: 'system', senderId: 'system', text });
+  const reply = (text: string): ProviderEvent => ({
+    type: 'interim_text',
+    text: `<message to="here">${text}</message>`,
+  });
+  const works = (id: string): void => recordSubagent(id, { type: 'worker', model: 'claude-sonnet-5' });
+  const counts = (): Record<string, string | null> =>
+    Object.fromEntries(
+      getUndeliveredMessages()
+        .filter((m) => m.kind === 'chat')
+        .map((m) => {
+          const { text, subtext } = JSON.parse(m.content) as { text: string; subtext?: string };
+          return [text, subtext?.match(/\d+ subagents?.*/)?.[0] ?? null];
+        }),
+    );
+
+  /** Drives the real loop; each entry of `queries` is one provider query, and `pushed(text)` waits for a follow-up. */
+  async function runLoop(
+    queries: Array<(pushed: (text: string) => Promise<void>) => AsyncGenerator<ProviderEvent>>,
+  ): Promise<void> {
+    const controller = new AbortController();
+    let finished!: () => void;
+    const allDone = new Promise<void>((resolve) => {
+      finished = resolve;
+    });
+    let started = 0;
+    const provider = {
+      supportsNativeSlashCommands: false,
+      registerMemorySessionHook() {},
+      isSessionInvalid: () => false,
+      query() {
+        const script = queries[started++];
+        const seen: string[] = [];
+        const pushed = async (text: string): Promise<void> => {
+          while (!seen.some((prompt) => prompt.includes(text))) await Bun.sleep(5);
+        };
+        async function* events(): AsyncGenerator<ProviderEvent> {
+          yield { type: 'init', continuation: 'sess-1' };
+          yield* script(pushed);
+          if (started === queries.length) finished();
+        }
+        return { push: (m: string) => void seen.push(m), end() {}, abort() {}, events: events() };
+      },
+    } as unknown as MockProvider;
+    const loop = runPollLoop({ provider, providerName: 'claude', cwd: '/tmp', signal: controller.signal });
+    await Promise.race([allDone, loop]);
+    controller.abort();
+    await loop.catch(() => {});
+  }
+
+  beforeEach(() => {
+    _resetConfig();
+    _setConfigForTest({});
+    resetTurnStatus();
+    getInboundDb()
+      .prepare(
+        `INSERT INTO destinations (name, display_name, type, channel_type, platform_id, agent_group_id)
+         VALUES ('discord-main', 'discord-main', 'channel', 'discord', 'chan-1', NULL)`,
+      )
+      .run();
+  });
+  afterEach(() => {
+    resetTurnStatus();
+    _resetConfig();
+  });
+
+  it('starts again at each message pushed into one long query that never reaches a result', async () => {
+    ask('m1', 'first job');
+    await runLoop([
+      async function* (pushed) {
+        works('a');
+        works('b');
+        yield reply('one');
+        ask('m2', 'second job');
+        await pushed('second job');
+        yield reply('two, nobody yet');
+        works('b');
+        works('c');
+        yield reply('two');
+        ask('m3', 'third job');
+        await pushed('third job');
+        yield reply('three');
+      },
+    ]);
+
+    expect(counts()).toEqual({
+      one: '2 subagents: 2x sonnet-5',
+      'two, nobody yet': null,
+      two: '2 subagents: 2x sonnet-5',
+      three: null,
+    });
+  }, 30_000);
+
+  it('keeps counting for one message across results and wakes', async () => {
+    ask('m1', 'first job');
+    await runLoop([
+      async function* (pushed) {
+        works('a');
+        yield { type: 'result', text: '<message to="here">started</message>' };
+        works('b');
+        yield reply('halfway');
+        wake('w1', 'your timer is up');
+        await pushed('your timer is up');
+        yield reply('finished');
+      },
+    ]);
+
+    expect(counts()).toEqual({
+      started: '1 subagent: sonnet-5',
+      halfway: '2 subagents: 2x sonnet-5',
+      finished: '2 subagents: 2x sonnet-5',
+    });
+  }, 30_000);
+
+  it('starts again when the next message opens a query of its own', async () => {
+    ask('m1', 'first job');
+    await runLoop([
+      async function* () {
+        works('a');
+        yield { type: 'result', text: '<message to="here">one</message>' };
+        ask('m2', 'second job');
+      },
+      async function* () {
+        yield { type: 'result', text: '<message to="here">two</message>' };
+      },
+    ]);
+
+    expect(counts()).toEqual({ one: '1 subagent: sonnet-5', two: null });
   }, 30_000);
 });
 

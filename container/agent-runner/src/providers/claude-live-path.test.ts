@@ -28,6 +28,7 @@ import { claudeCyclePlan, runClaudeCycle } from '../cli/claude-cycle.js';
 import { requestNextAccount } from '../cli/account-client.js';
 import { startAccountService } from '../cli/account-service.js';
 import { getCredentialRefusals, getMemoryContextEpoch, toldInstructionsStore } from '../modules/mailbox/session-state.js';
+import { countSubagentsFor, formatSubagentRoster, resetTurnStatus } from '../turn-status.js';
 import type { ToldInstructions, ToldInstructionsStore } from '../runtime-context.js';
 import type { CompactionContextPart, ProviderEvent } from './types.js';
 import { DEFAULT_OPUS_MODEL, DEFAULT_SONNET_MODEL } from '../../../../src/flag-parser.ts';
@@ -105,6 +106,8 @@ function bundledClaude(): string {
 /** Refuses every request whose last prompt holds this text: the CLI sends a refused one again before it gives up. */
 let refusedPrompt: string | undefined;
 let onNextTurn: (() => void) | undefined;
+/** Answers the subagent started with this prompt, whatever the script says, after `onAsked`. */
+let heldSubagent: { prompt: string; onAsked: () => void; reply: StubReply } | undefined;
 /** Answer a request that sends thinking back as the API does when the block's prefix changed. */
 let rejectThinking = false;
 /** Answer every main-loop request as an API at capacity does. */
@@ -166,6 +169,10 @@ beforeAll(() => {
         const reply = messagesStreamBody(model, { refusal: 'cyber' });
         return new Response(reply, { headers: { 'content-type': 'text/event-stream' } });
       }
+      if (heldSubagent && JSON.stringify(body.messages?.[0]).includes(heldSubagent.prompt)) {
+        heldSubagent.onAsked();
+        return new Response(messagesStreamBody(model, heldSubagent.reply), { headers: { 'content-type': 'text/event-stream' } });
+      }
       onNextTurn?.();
       onNextTurn = undefined;
       const refused = refusedPrompt !== undefined && JSON.stringify(body.messages?.at(-1)).includes(refusedPrompt);
@@ -198,6 +205,7 @@ afterEach(() => {
   rejectThinking = false;
   overloaded = false;
   refusing = [];
+  heldSubagent = undefined;
   if (home) fs.rmSync(home, { recursive: true, force: true });
   home = '';
 });
@@ -820,6 +828,7 @@ describe.skipIf(sdkMocked)('provider-claude live path', () => {
     [true, 'runs it in the foreground, over a saved setting that allows background tasks'],
     [false, 'launches it in the background'],
   ])('with foregroundOnly %p, an Agent call that names no run_in_background %s', async (foregroundOnly) => {
+    resetTurnStatus();
     const provider = liveProvider({ ANTHROPIC_API_KEY: 'sk-ant-live-path-fake', CLAUDE_CODE_FORK_SUBAGENT: '0' });
     const dir = path.join(home, '.claude');
     fs.mkdirSync(dir, { recursive: true });
@@ -837,6 +846,7 @@ describe.skipIf(sdkMocked)('provider-claude live path', () => {
     ];
     const result = await runTurn({ prompt: 'delegate', model: DEFAULT_SONNET_MODEL, foregroundOnly }, provider);
 
+    expect(formatSubagentRoster()).toStartWith('1 subagent: ');
     const agentTool = turns[0].tools?.find((t) => t.name === 'Agent');
     expect(agentTool).toBeDefined();
     expect(JSON.stringify(agentTool).includes('run_in_background')).toBe(!foregroundOnly);
@@ -849,6 +859,55 @@ describe.skipIf(sdkMocked)('provider-claude live path', () => {
     } else {
       expect(sent.some((s) => s.includes('Async agent launched'))).toBe(true);
     }
+  }, 90_000);
+
+  it('counts a subagent for a message folded into the turn before it ended with text alone', async () => {
+    resetTurnStatus();
+    script = [
+      {
+        toolUse: {
+          id: 'toolu_held_agent',
+          name: 'Agent',
+          input: { description: 'count', prompt: 'HELD-SUBAGENT-MARKER', subagent_type: 'general-purpose' },
+        },
+      },
+      { text: 'here is its answer' },
+      { text: 'third answered' },
+    ];
+    const provider = liveProvider({ ANTHROPIC_API_KEY: 'sk-ant-live-path-fake', CLAUDE_CODE_FORK_SUBAGENT: '0' });
+    const cwd = path.join(home, 'work');
+    const q = provider.query({ prompt: 'first', model: DEFAULT_SONNET_MODEL, cwd, foregroundOnly: true });
+    const atPush: Array<string | null> = [];
+    heldSubagent = {
+      prompt: 'HELD-SUBAGENT-MARKER',
+      onAsked: () => {
+        atPush.push(formatSubagentRoster());
+        countSubagentsFor(['second']);
+        atPush.push(formatSubagentRoster());
+        q.push('second');
+      },
+      reply: { text: 'the beds are counted' },
+    };
+    const results: Array<[string | null, string | null]> = [];
+    try {
+      for await (const event of q.events) {
+        if (event.type !== 'result') continue;
+        results.push([event.text, formatSubagentRoster()]);
+        if (results.length === 2) break;
+        countSubagentsFor(['third']);
+        q.push('third');
+      }
+    } finally {
+      q.end();
+      q.abort();
+    }
+
+    expect(atPush).toEqual(['1 subagent: general-purpose', null]);
+    expect(JSON.stringify(turns.at(-2)?.messages)).toContain('second');
+    expect(results).toEqual([
+      ['here is its answer', '1 subagent: general-purpose'],
+      ['third answered', null],
+    ]);
   }, 90_000);
 
   describe('a foreground subagent and the usage limit', () => {

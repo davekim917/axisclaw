@@ -919,6 +919,13 @@ for the same reason `resolvedModel` is — an optional one is a forgettable one 
 real answer meaning "this turn runs with no effort setting". `ultracode` displaces the effort level it forces, because printing `xhigh`
 would hide the orchestration half of that setting.
 
+**Which subagents are counted.** When subagents worked for the message being answered, the line ends with
+their count, for example `3 subagents: 2x sonnet-5, haiku-4-5`. The count begins when a new message is taken
+up (`publishReplyRoute` in poll-loop), not at a `result`: Claude folds a message pushed into a running
+turn into that turn, so a busy thread can go hours without one. A subagent from an earlier message counts
+again once it does something. A `wait` wake, a retry or a continuation keeps the count of the message it
+carries on, as long as the container lives and no other message came in between.
+
 **Where the context figure comes from.** Each provider reports a finished number rather than raw
 fields, because the arithmetic is provider-specific and getting it wrong is silent:
 

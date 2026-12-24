@@ -17,7 +17,7 @@ import {
 import { getConfig } from './config.js';
 import {
   clearContextTokens,
-  clearSubagents,
+  countSubagentsFor,
   setOwnConversation,
   setTurnSettings,
   withStatusSubtext,
@@ -1040,8 +1040,7 @@ export async function runPollLoop(config: PollLoopConfig): Promise<void> {
     };
     // Publish the batch's reply route so MCP tools stamp in_reply_to on outbound rows (a2a return-path routing)
     // and thread their sends into the conversation being answered.
-    setCurrentReplyRoute(routing);
-    setCurrentBatchAnchors(keep);
+    publishReplyRoute(keep, routing);
     let abortActiveQuery: (() => void) | undefined;
     if (config.signal) {
       abortActiveQuery = () => {
@@ -1613,6 +1612,13 @@ function publishReplyRoute(batch: MessageInRow[], routing: RoutingContext): void
   setCurrentReplyRoute(routing);
   setCurrentBatchAnchors(batch);
   rememberRequestCandidates(batch);
+  if (batch.some(bringsRequest)) countSubagentsFor(batch.map((message) => message.id));
+}
+
+/** A row the host or runner wrote (a `wait` wake, a recovery note) carries on the work of the message before it. */
+function bringsRequest(message: MessageInRow): boolean {
+  if (!isAdmissibleTrigger(message)) return false;
+  return (message.kind !== 'chat' && message.kind !== 'chat-sdk') || hasRealInbound([message]);
 }
 
 function hasRealInbound(messages: MessageInRow[]): boolean {
@@ -2904,8 +2910,6 @@ export async function processQuery(
         // Clear per result, not at emitTurnEnd (once per QUERY), or turn N+1
         // inherits turn N's figure. Safe here: this result's dispatches have run.
         clearContextTokens();
-        // Same boundary for the roster, or it names workers a later turn never deployed.
-        clearSubagents();
         noteOpeningAnswered();
         // If handling pushed, the level stays raised; otherwise the container
         // becomes reapable here.
@@ -3338,7 +3342,6 @@ export async function dispatchInterimMessageBlocks(
 async function emitTurnEnd(): Promise<void> {
   // Backstop for a query that ends without a result; the real clear is per result.
   clearContextTokens();
-  clearSubagents();
   const lifecycleStatusId = getCurrentLifecycleStatus();
   await writeMessageOut({
     id: generateId(),

@@ -33,7 +33,7 @@ import {
   type ToldInstructions,
   type ToldInstructionsStore,
 } from '../runtime-context.js';
-import { recordContextTokens, recordServedModel, recordSubagent } from '../turn-status.js';
+import { noteSubagentWork, recordContextTokens, recordServedModel, recordSubagent } from '../turn-status.js';
 
 /**
  * Tokens occupying the context window. Anthropic's three prompt counters are DISJOINT (`input_tokens` is only the
@@ -239,7 +239,11 @@ export const SUBAGENT_TOOL_NAMES = ['Agent', 'Task'] as const;
  * subagent work. An absent tool name is a planned task not tied to one tool, so it is forwarded.
  */
 export function shouldForwardTaskNotification(toolName: string | undefined): boolean {
-  return toolName === undefined || (SUBAGENT_TOOL_NAMES as readonly string[]).includes(toolName);
+  return toolName === undefined || isSubagentTool(toolName);
+}
+
+function isSubagentTool(toolName: string | undefined): boolean {
+  return (SUBAGENT_TOOL_NAMES as readonly (string | undefined)[]).includes(toolName);
 }
 
 export function deriveProgressLabels(message: unknown): string[] {
@@ -2364,11 +2368,20 @@ export class ClaudeProvider implements AgentProvider {
               if (refused) throw accountRefused(quotaError.slice(split + 2));
               throw new Error(quotaError);
             }
+            // A subagent that ends with text alone sends no frame of its own for it.
+            if (tn.tool_use_id) noteSubagentWork(tn.tool_use_id);
             if (shouldForwardTaskNotification(toolName)) {
               const summary = tn.summary || 'Task notification';
               const emoji = (tn.status && TASK_NOTIFICATION_EMOJI[tn.status]) || '🔧';
               yield { type: 'progress', message: formatBlockquoteLabel(emoji, summary) };
             }
+          } else if (message.type === 'system' && (message as { subtype?: string }).subtype === 'task_started') {
+            // Its first frame only comes with its first answer, and the parent may have replied by then.
+            const { tool_use_id: id, subagent_type: type } = message as {
+              tool_use_id?: string;
+              subagent_type?: string;
+            };
+            if (id && isSubagentTool(toolNameById.get(id))) recordSubagent(id, { type });
           } else if (
             message.type === 'system' &&
             (message as { subtype?: string }).subtype === 'background_tasks_changed'

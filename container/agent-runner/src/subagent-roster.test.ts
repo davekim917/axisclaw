@@ -14,7 +14,7 @@
 import { beforeEach, describe, expect, it } from 'bun:test';
 
 import {
-  clearSubagents,
+  countSubagentsFor,
   formatStatusSubtext,
   formatSubagentRoster,
   recordContextTokens,
@@ -123,13 +123,19 @@ describe('the roster inside the full subtext', () => {
     expect(formatStatusSubtext()).toBe('opus-5 · xhigh · 142k context');
   });
 
-  it('is dropped at the turn boundary', () => {
-    // A roster describes ONE turn's delegation; carrying it forward would
-    // name workers that are no longer running.
+  it('is dropped when another message is taken up', () => {
     setTurnSettings('claude-opus-5[1m]', 'xhigh');
     recordSubagent('a', { model: 'claude-sonnet-5', effort: 'high' });
-    clearSubagents();
+    countSubagentsFor(['next']);
     expect(formatStatusSubtext()).toBe('opus-5 · xhigh');
+  });
+
+  it('is kept when a retry or a continuation takes up a message already being answered', () => {
+    countSubagentsFor(['m1', 'm2']);
+    recordSubagent('a', { model: 'claude-sonnet-5' });
+    countSubagentsFor(['m1', 'm2']);
+    countSubagentsFor(['m2']);
+    expect(formatSubagentRoster()).toBe('1 subagent: sonnet-5');
   });
 });
 

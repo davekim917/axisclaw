@@ -15,7 +15,7 @@ import { closeSessionDb, initTestSessionDb } from '../modules/mailbox/testing.js
 import { _resetConfig, _setConfigForTest } from '../config.js';
 import {
   _forgetOwnershipForTest,
-  clearSubagents,
+  countSubagentsFor,
   formatStatusSubtext,
   hydrateTurnStatus,
   resetTurnStatus,
@@ -88,6 +88,11 @@ function childActivity(id: string, threadId: string) {
     turnId: 'turn-1',
     item: { id, type: 'subAgentActivity', kind: 'spawned', agentThreadId: threadId, agentPath: '/root/researcher' },
   };
+}
+
+/** What the first child does in its own thread. */
+function childCommand(id: string) {
+  return { threadId: 'child-1', turnId: 'child-turn', item: { id, type: 'commandExecution' } };
 }
 
 beforeEach(() => {
@@ -198,8 +203,8 @@ describe('Codex subagent roster enrichment (#1028)', () => {
     });
     await done.catch(() => {});
 
-    // poll-loop clears the roster at the turn boundary...
-    clearSubagents();
+    // The next message starts a new count...
+    countSubagentsFor(['next']);
     // ...and only then does the orphaned read answer.
     const pending = (fixture.server as unknown as { pending: Map<number, { resolve: (v: never) => void }> }).pending;
     pending.get(held[0].id)?.resolve({
@@ -209,5 +214,56 @@ describe('Codex subagent roster enrichment (#1028)', () => {
     await Bun.sleep(5);
 
     expect(formatStatusSubtext()).toBe('gpt-5.6-sol · high');
+  });
+
+  it('counts for a message steered into the turn only the children that work after it', async () => {
+    const fixture = fakeServer((request) => {
+      if (request.method === 'turn/start') return { result: { turn: { id: 'turn-1' } } };
+      if (request.method === 'thread/read') return { result: { thread: { status: { type: 'active' } } } };
+      if (request.method === 'thread/list')
+        return {
+          result: {
+            data: [
+              { id: 'child-1', model: 'gpt-5.6-sol', reasoning_effort: 'medium' },
+              { id: 'child-2', model: 'gpt-5.6-luna', reasoning_effort: 'low' },
+            ],
+          },
+        };
+      return null;
+    });
+    const done = (async () => {
+      for await (const _event of runOneTurn(
+        fixture.server,
+        'thread-1',
+        'delegate',
+        'gpt-5.6-sol',
+        '/workspace',
+        () => true,
+        () => {},
+        { currentTurnId: null },
+        HEALTH,
+      ));
+    })();
+
+    await Bun.sleep(5);
+    fixture.emit('item/started', childActivity('a-1', 'child-1'));
+    await Bun.sleep(10);
+    expect(formatStatusSubtext()).toBe('gpt-5.6-sol · high · 1 subagent: gpt-5.6-sol/medium');
+
+    fixture.emit('item/started', childCommand('c-1'));
+    fixture.emit('item/completed', childCommand('c-1'));
+    countSubagentsFor(['steered']);
+    fixture.emit('item/completed', childActivity('a-1', 'child-1'));
+    fixture.emit('item/completed', childCommand('c-1'));
+    expect(formatStatusSubtext()).toBe('gpt-5.6-sol · high');
+    fixture.emit('item/started', childActivity('a-2', 'child-2'));
+    await Bun.sleep(10);
+    expect(formatStatusSubtext()).toBe('gpt-5.6-sol · high · 1 subagent: gpt-5.6-luna/low');
+
+    fixture.emit('item/started', childCommand('c-2'));
+    expect(formatStatusSubtext()).toBe('gpt-5.6-sol · high · 2 subagents: gpt-5.6-luna/low, gpt-5.6-sol/medium');
+
+    fixture.emit('turn/completed', { threadId: 'thread-1', turn: { id: 'turn-1', status: 'completed', items: [] } });
+    await done;
   });
 });

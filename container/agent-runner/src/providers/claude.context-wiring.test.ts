@@ -252,6 +252,36 @@ describe('claude subagent roster is wired into the message loop', () => {
     expect(formatSubagentRoster()).toBe('1 subagent: sonnet-5');
   });
 
+  it('counts a worker from its start, and once its first frame arrives still once', async () => {
+    const started = {
+      type: 'system',
+      subtype: 'task_started',
+      task_id: 'task-1',
+      tool_use_id: 'toolu_a',
+      subagent_type: 'worker-high',
+      task_type: 'local_agent',
+    };
+    const launch = {
+      type: 'assistant',
+      message: { role: 'assistant', content: [{ type: 'tool_use', id: 'toolu_a', name: 'Agent', input: {} }] },
+    };
+    const command = {
+      type: 'assistant',
+      message: { role: 'assistant', content: [{ type: 'tool_use', id: 'toolu_sh', name: 'Bash', input: {} }] },
+    };
+    const commandStarted = { ...started, tool_use_id: 'toolu_sh', subagent_type: undefined, task_type: 'local_bash' };
+    const result = { type: 'result', subtype: 'success', result: '<message to="here">done</message>' };
+    sdkMessages.length = 0;
+    sdkMessages.push(launch, started, command, commandStarted, result);
+    await runTurn();
+    expect(formatSubagentRoster()).toBe('1 subagent: worker-high');
+
+    sdkMessages.length = 0;
+    sdkMessages.push(worker('toolu_a', 'worker-high', 'claude-sonnet-5'), result);
+    await runTurn();
+    expect(formatSubagentRoster()).toBe('1 subagent: sonnet-5');
+  });
+
   it('reports no roster for a turn that delegated nothing', async () => {
     setTurnSettings('claude-opus-5[1m]', 'high');
     sdkMessages.length = 0;

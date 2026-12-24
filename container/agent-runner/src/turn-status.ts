@@ -37,12 +37,27 @@ let servedModel: string | null = null;
 let ownChannelType: string | null = null;
 let ownPlatformId: string | null = null;
 
+/** `null` fields mean the provider did not say. */
+interface Subagent {
+  type: string | null;
+  model: string | null;
+  effort: string | null;
+  /** It worked for the message being answered. One from an earlier message stays known, but uncounted. */
+  counted: boolean;
+}
+
 /**
- * Subagents deployed this turn, keyed by the provider's handle for one
- * deployment (Claude: Task tool_use id; Codex: child thread id) so a worker
- * emitting many frames counts once. `null` fields mean the provider did not say.
+ * Keyed by the provider's handle for one deployment (Claude: Task tool_use id;
+ * Codex: child thread id) so a worker emitting many frames counts once.
  */
-const subagents = new Map<string, { type: string | null; model: string | null; effort: string | null }>();
+const subagents = new Map<string, Subagent>();
+
+/** The messages the count is for. */
+let countedMessageIds = new Set<string>();
+
+function countedSubagents(): [string, Subagent][] {
+  return [...subagents].filter(([, subagent]) => subagent.counted);
+}
 
 /**
  * Called per request, not per turn. Zero is rejected with negatives: every real
@@ -147,7 +162,7 @@ interface Snapshot {
   servedModel?: string | null;
   ownChannelType: string | null;
   ownPlatformId: string | null;
-  subagents?: [string, { type: string | null; model: string | null; effort: string | null }][];
+  subagents?: [string, Subagent][];
 }
 
 /**
@@ -167,7 +182,7 @@ function persist(): void {
     servedModel,
     ownChannelType,
     ownPlatformId,
-    subagents: [...subagents.entries()],
+    subagents: countedSubagents(),
   };
   try {
     getAgentMailbox().operations.setState(SNAPSHOT_KEY, JSON.stringify(snap));
@@ -229,31 +244,59 @@ function forgetForeignState(): void {
   subagents.clear();
 }
 
+type SubagentFields = Partial<Omit<Subagent, 'counted'>>;
+
 /**
  * MERGES per `key`: providers learn type, model and effort at different
  * moments, and a later call must not blank a field already known.
  */
-export function recordSubagent(
-  key: string,
-  fields: { type?: string | null; model?: string | null; effort?: string | null },
-): void {
-  if (!key) return;
+function mergeSubagent(key: string, fields: SubagentFields, counted: boolean): void {
   const prior = subagents.get(key);
   const next = {
     type: fields.type ?? prior?.type ?? null,
     model: fields.model ?? prior?.model ?? null,
     effort: fields.effort ?? prior?.effort ?? null,
+    counted,
   };
-  // Claude calls this once per worker frame; persist only on a real change.
-  if (prior && prior.type === next.type && prior.model === next.model && prior.effort === next.effort && !persistFailed)
+  // Claude records once per worker frame; persist only on a real change.
+  if (
+    prior &&
+    prior.type === next.type &&
+    prior.model === next.model &&
+    prior.effort === next.effort &&
+    prior.counted === counted &&
+    !persistFailed
+  )
     return;
   subagents.set(key, next);
   persist();
 }
 
-export function clearSubagents(): void {
-  if (subagents.size === 0 && !persistFailed) return;
-  subagents.clear();
+/** A sign that this subagent is at work, so it counts for the message being answered. */
+export function recordSubagent(key: string, fields: SubagentFields): void {
+  if (key) mergeSubagent(key, fields, true);
+}
+
+/** Facts about a subagent already recorded, which are no sign that it is at work. */
+export function describeSubagent(key: string, fields: SubagentFields): void {
+  const prior = subagents.get(key);
+  if (prior) mergeSubagent(key, fields, prior.counted);
+}
+
+/** As `recordSubagent`, for a handle that may not be a subagent's. */
+export function noteSubagentWork(key: string): void {
+  if (subagents.has(key)) recordSubagent(key, {});
+}
+
+/**
+ * The only place a count begins. A retry or a continuation takes up messages
+ * already being answered, and keeps their count.
+ */
+export function countSubagentsFor(messageIds: string[]): void {
+  if (messageIds.every((id) => countedMessageIds.has(id))) return;
+  countedMessageIds = new Set(messageIds);
+  if (countedSubagents().length === 0 && !persistFailed) return;
+  for (const subagent of subagents.values()) subagent.counted = false;
   persist();
 }
 
@@ -268,6 +311,7 @@ export function resetTurnStatus(): void {
   ownChannelType = null;
   ownPlatformId = null;
   subagents.clear();
+  countedMessageIds.clear();
   ownsStore = false;
   persistFailed = false;
   try {
@@ -311,14 +355,15 @@ const MAX_RENDERED_SUBAGENT_GROUPS = 3;
 
 /**
  * `3 subagents: 2x sonnet-5/high, haiku/low`, grouped by rendered label. The
- * leading count is the true total even when the list is capped. Null when the
- * turn deployed nobody.
+ * leading count is the true total even when the list is capped. Null when
+ * nobody worked for the message being answered.
  */
 export function formatSubagentRoster(): string | null {
-  if (subagents.size === 0) return null;
+  const counted = countedSubagents();
+  if (counted.length === 0) return null;
 
   const groups = new Map<string, { label: string; count: number }>();
-  for (const entry of subagents.values()) {
+  for (const [, entry] of counted) {
     const model = entry.model ? shortModelName(entry.model) : null;
     const label = [model ?? entry.type ?? null, entry.effort ?? null].filter(Boolean).join('/');
     const key = label || 'unknown';
@@ -336,7 +381,7 @@ export function formatSubagentRoster(): string | null {
   const rendered = shown.map((g) => (g.count > 1 ? `${g.count}x ${g.label}` : g.label));
   if (hidden > 0) rendered.push(`+${hidden} more`);
 
-  const total = subagents.size;
+  const total = counted.length;
   const noun = total === 1 ? 'subagent' : 'subagents';
   const detail = rendered.filter(Boolean).join(', ');
   return detail ? `${total} ${noun}: ${detail}` : `${total} ${noun}`;
