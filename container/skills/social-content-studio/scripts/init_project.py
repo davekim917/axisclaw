@@ -125,7 +125,7 @@ def main():
                    help="Project workflow: 'video' (default, full Gates 0-4) or 'stills' (standalone stills-only production)")
     p.add_argument("--aspect-ratio", default=sl.DEFAULT_ASPECT, choices=sorted(sl.ASPECT_RATIOS))
     p.add_argument("--budget-usd-cap", default="100",
-                   help="Initial budget ceiling (default 100). Never an approval to spend: each paid step needs its own human approval")
+                   help="Initial budget ceiling (default 100). Never an approval to spend: each paid step's spend is settled and recorded on its own")
     p.add_argument("--root", default=sl.DEFAULT_ROOT, help="Parent directory for studio projects")
     p.add_argument("--local-only", action="store_true",
                    help=f"Durable per-agent storage outside {sl.WORKGROUP_ROOT} (e.g. --root {sl.LOCAL_ROOT_HINT}); no path handoffs")

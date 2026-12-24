@@ -41,8 +41,8 @@ subagent with a strict scope, defined inputs and outputs, and explicit non-goals
 | [`agents/producer-editor.md`](agents/producer-editor.md) | Gate 3: motion takes, real-label compositing, voice/music/SFX on measured onsets, assembly, green preflight | video, image and voice API grants; `ffmpeg` |
 | [`agents/video-critic.md`](agents/video-critic.md) | Gate 4: blind SHIP/KILL from native playback with audio | native video + audio reading; a fresh context |
 
-**Only the human approval gates (script, stills spend, animatic, production spend) and the final cut reach
-the chat.** Everything else happens between subagents, inside the project directory.
+**Only the human approval gates (script, animatic, and spending at the line below), the spending notes and the
+final cut reach the chat.** Everything else happens between subagents, inside the project directory.
 
 ### Primary path: start with an agent whose provider plays video natively
 
@@ -55,9 +55,10 @@ never to the chat.
 1. **Showrunner** → the dispatcher posts the hook angles in the thread and asks for script approval.
 2. **Art Director** → works with zero-marginal-cost built-in image generation and the real product photos in
    `refs/`. If a shot needs a paid still (a photoreal plate, a bottle relight), the Art Director halts **before
-   the call** and returns the exact shot list and cost estimate. The dispatcher posts them, and only after a
-   human approves records `gate.py approve-stills-spend` and lets the Art Director continue. The dispatcher
-   then attaches the animatic for approval (Gate 2 step 5), and later asks for the production spend.
+   the call** and returns the exact shot list and cost estimate. The dispatcher settles the spend by the
+   [spending line](#spending-line), records it with `gate.py approve-stills-spend` and lets the Art Director
+   continue. The dispatcher then attaches the animatic for approval (Gate 2 step 5), and later settles the
+   production spend the same way.
 3. **Producer/Editor** → returns a cut that passes preflight. It spends only through the dispatcher group's
    own OneCLI grants, within the recorded production spend approval. A failed credentialed call follows
    [Credential failures](#credential-failures) below: the step stops until the credential is fixed through
@@ -125,9 +126,26 @@ Until the credential is fixed, the step is blocked: report it to the dispatcher 
   only the packet `critic_packet.py` builds and a copy of `agents/video-critic.md`.
 - The Producer/Editor **never silently rewrites approved dialogue** and never covers a defect with a banned
   transition. A line or beat that cannot be produced goes back to the human approver through the dispatcher.
-- Human approvals (script, stills spend, animatic, production spend) come from the requester or the operator
+- Human approvals (script, animatic, spending at the line) come from the requester or the operator
   in the originating thread. Record who approved and where with `--by` / `--ref`. An agent's "looks good" is
   not an approval.
+
+### Spending line
+
+Paid stills and paid production follow the line in your base instructions: $100 a month or more, one-off runs
+included, needs a person first, in the originating thread. `gate.py` holds a project to it: once stills and
+production together reach $100, it wants `--ref` with the https link to that person's message. A production approved
+before a `reopen` still counts, because its money is spent. Raising a cap wants the link too when the new cap is $100
+or more, or above the last one a person set; a budget a person named only in the brief is theirs to raise as well.
+Below it, unless your group's instructions keep more for a person, the dispatcher decides: record the spend with
+`--by "<agent>, below the spending line"`, and post the shot list and the estimate as a note, not a question. Add
+up what your other projects spend this month: the script sees only this one. The line goes by the estimate: a still can
+cost a few cents more, so a month can end just above $100. A price you can't find out still needs a person.
+
+When the paid stills have used up their estimate, record a revised total with `gate.py approve-stills-spend`. That
+works in `script_approved`, or `pitch` for a stills-only project. From `animatic_approved` or `production`, first
+run `gate.py reopen <project> --to script_approved --by "<who>"`: it clears the animatic approval and both spend
+approvals, so each of them has to be given again.
 
 ## 2. State machine (`manifest.json`)
 
@@ -251,11 +269,10 @@ clears every approval downstream of the stage it reopens to:
    extension, e.g. `.jpg`), not shell `cp` from `~/.gemini/`. The tool writes only under the two studio roots
    (and a real `/workspace/agent/artifacts`), so pass the project's canonical absolute path, never one through a
    symlink.
-3. **Paid stills need a human approval before the first paid call.** The Art Director halts and returns the
-   exact shots and cost estimate; the dispatcher posts them, and once a human approves in the originating thread
-   records: `gate.py approve-stills-spend <project> --estimated-spend-usd <n> --by "<approver>" [--ref <link>]
-   [--budget-usd-cap <new cap>] [--destination <dest> --thread <thread>]`. `manifest.json` records that human
-   approval (never self-authored without a real human message); `scripts/generate_still.py` refuses to run
+3. **Paid stills need a recorded spend before the first paid call.** The Art Director halts and returns the
+   exact shots and cost estimate; the dispatcher settles them by the [spending line](#spending-line) and records: `gate.py approve-stills-spend <project> --estimated-spend-usd <n> --by "<approver>" [--ref <link>]
+   [--budget-usd-cap <new cap>] [--destination <dest> --thread <thread>]`. `manifest.json` records who
+   decided (a person's name only with that person's own message); `scripts/generate_still.py` refuses to run
    without it or if cumulative micro-USD spend would exceed the recorded cap. If a default-model paid still
    leaves an unresolved spend row (`reserved`, `ambiguous`, or unmeasured `committed`) in
    `stills/spend_log.jsonl`, further paid stills, `--dry-run`, Gate 3 `start-production`, and
@@ -299,11 +316,11 @@ clears every approval downstream of the stage it reopens to:
 
 ### Gate 3: production & post (Producer/Editor)
 
-1. Estimate spend from the providers' current prices, get the human spend approval, then run
+1. Estimate spend from the providers' current prices, settle it by the [spending line](#spending-line), then run
    `gate.py start-production <project> --estimated-spend-usd <n> --by "<approver>"`. It refuses when the approved
    stills spend plus this estimate exceeds the cap, or while any unresolved default-model still-spend entry
    remains in `stills/spend_log.jsonl` (reconcile first with `gate.py reconcile-still-spend`; `reopen --to
-   production` enforces the same check). Raising `--budget-usd-cap` needs a human spend approval, named in `--by`.
+   production` enforces the same check). For `--budget-usd-cap`, the spending line says when a raise needs a person.
 2. Generate motion per `engine-routing.md`: prefer the **3D CGI + HyperFrames route**
    (`references/blender-modal-pipeline.md`: Blender Cycles + Mantaflow FLIP CPU-bake/GPU-render split,
    pure-vector CAD/print-flat packaging, CC0 Poly Haven assets via `scripts/fetch_polyhaven.py`,

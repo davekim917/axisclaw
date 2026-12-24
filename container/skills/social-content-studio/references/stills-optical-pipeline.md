@@ -22,7 +22,7 @@ paid social where exact typography, metallic foil, cap texture, and liquid/glass
   `manifest.approved_still_inputs`, rejects embedded artwork markup in prompts, and pins CLI egress strictly to
   `https://generativelanguage.googleapis.com`.
 - **Hard spend gate:** Every paid still follows spend discipline — halt with an exact shot list and cost
-  estimate, wait for human approval in the originating thread, record it with `gate.py approve-stills-spend`,
+  estimate, let the dispatcher settle it by the skill's spending line and record it with `gate.py approve-stills-spend`,
   and generate through `scripts/generate_still.py` (which verifies the live `manifest.json` spend approval and
   approved input digests under an exclusive project-root flock, reserves a per-model micro-USD cost in
   `stills/spend_log.jsonl` with `fsync`, releases only on definitive unbilled HTTP 4xx errors, and retains holds

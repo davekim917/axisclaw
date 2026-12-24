@@ -200,7 +200,7 @@ def main():
             problem = sl.stills_spend_problem(manifest, shotlist)
             if problem:
                 rep.add("manifest.stills_spend", "fail", problem,
-                        "Get the shot list and cost approved by the human approver, record it with "
+                        "Settle the shot list and cost by the spending line in SKILL.md, record it with "
                         "gate.py approve-stills-spend, and only then make paid still calls.")
             else:
                 rep.add("manifest.stills_spend", "pass",

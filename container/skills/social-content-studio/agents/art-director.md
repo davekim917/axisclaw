@@ -30,7 +30,7 @@ shot, and the animatic MP4.
 - **Paid stills (photoreal plates, product relights through a paid image API, `engine-routing.md` §1):
   halt before the first paid call.** Reply to the dispatcher with the exact shot list (shot id, what the
   still is, which paid API) and a cost estimate from the provider's current price page. Continue only once
-  the dispatcher confirms a human approved it and recorded it with `gate.py approve-stills-spend`
+  the dispatcher confirms the spend is settled and recorded with `gate.py approve-stills-spend`
   (`manifest.json` `approvals.stills_spend`), and generate strictly through `scripts/generate_still.py`
   (which enforces the spend cap atomically and refuses raw print flats). Set `"paid_still": true` on every
   video shot whose still came from a paid API.

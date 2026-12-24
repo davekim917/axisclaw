@@ -2030,11 +2030,11 @@ def paid_still_shots(shotlist):
 
 
 def stills_spend_problem(manifest, shotlist):
-    """Why the shotlist's paid stills are not covered by a recorded human spend approval, or None."""
+    """Why the shotlist's paid stills are not covered by a recorded spend approval, or None."""
     paid = paid_still_shots(shotlist)
     if paid and "stills_spend" not in manifest["approvals"]:
         return (f"shots {paid} use paid stills but no stills spend approval is recorded. A paid still-image call "
-                "needs a human approval of the shot list and cost first: gate.py approve-stills-spend")
+                "needs its shot list and cost settled and recorded first: gate.py approve-stills-spend")
     return None
 
 
@@ -3637,7 +3637,7 @@ def preflight_still_spend_locked(
         raise StudioError(
             f"paid still blocked by spend cap: existing ${micro_to_usd(current_micro):.4f} + call cost "
             f"${micro_to_usd(cost_micro_usd):.4f} = ${micro_to_usd(current_micro + cost_micro_usd):.4f} "
-            f"exceeds approved cap ${micro_to_usd(cap_micro):.2f}. Get fresh human spend approval before continuing."
+            f"exceeds approved cap ${micro_to_usd(cap_micro):.2f}. Record a revised estimate first (SKILL.md, Spending line)."
         )
     assert_no_unresolved_still_spend(entries, action="paid still")
     return manifest, entries, current_micro, cap_micro

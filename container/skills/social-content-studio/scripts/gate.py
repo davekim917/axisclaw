@@ -6,7 +6,7 @@ Record an explicit, append-only gate transition in <project>/manifest.json.
   set-origin            stills workflow in pitch, write-once  (records the originating route for $0 or paid stills)
   approve-still-inputs  record SHA-256 of verified non-print-flat --ref / --prompt-file inputs before paid generation
   prepare-send          stage the exact bytes for send_file and print its explicit route (animatic | ship | still)
-  approve-stills-spend  in script_approved (or pitch when workflow=stills), no transition (human approval BEFORE any paid still call)
+  approve-stills-spend  in script_approved (or pitch when workflow=stills), no transition (the settled spend, BEFORE any paid still call)
   reconcile-still-spend record verified provider billing for an unresolved default-model still reservation (retains >= hold)
   record-still-critic   records a blind 100% macro still critic verdict (SHIP | KILL) bound to image + proof receipt SHA-256
   approve-animatic      script_approved -> animatic_approved  (only the bytes prepare-send showed, re-hashed now)
@@ -369,10 +369,27 @@ def stills_estimate(m):
     return m["approvals"].get("stills_spend", {}).get("estimated_usd", 0)
 
 
-def record_spend(m, args, kind, est, cap):
-    """Write the live spend approval and append it to the spend log."""
+SPENDING_LINE_MICRO = 100_000_000
+
+
+def record_spend(m, args, kind, est, cap, total_micro):
+    """Write the live spend approval and append it to the spend log. A person's message is wanted for a project at the line,
+    a cap raised to it, and a cap raised above the last one a person set."""
     if not sl._nonempty_str(args.by):
-        raise sl.StudioError("--by must name the human who approved this spend")
+        raise sl.StudioError("--by must name who approved this spend")
+    # A reopen clears the live approval of a production, not the money it cost; the log keeps every one.
+    total_micro += sum(sl.usd_to_micro(e["estimated_usd"], rounding="ceil") for e in m["spend_approvals"] if e["kind"] == "production")
+    cap_micro = sl.usd_to_micro(cap, rounding="ceil")
+    persons_caps = [sl.usd_to_micro(e["cap_usd"], rounding="ceil") for e in m["spend_approvals"] if e.get("ref")]
+    raised = cap_micro > sl.usd_to_micro(m["budget_usd_cap"], rounding="ceil") and (
+        cap_micro >= SPENDING_LINE_MICRO or cap_micro > (persons_caps or [cap_micro])[-1])
+    asks = total_micro >= SPENDING_LINE_MICRO or raised
+    if asks and not args.ref:
+        raise sl.StudioError(
+            f"{'raising the cap to ' + _fmt_usd(cap_micro) if raised else 'a project total of ' + _fmt_usd(total_micro)} "
+            "needs a person's approval: pass --ref with the https link to that person's message, and their name in --by.")
+    if asks:
+        sl.validate_url(args.ref, what="--ref")
     rec = approval(args, estimated_usd=est, cap_usd=cap)
     m["approvals"]["stills_spend" if kind == "stills" else "spend"] = rec
     m["spend_approvals"].append(dict(rec, kind=kind))
@@ -402,8 +419,8 @@ def cmd_approve_stills_spend(project, m, args):
     cap = sl.micro_to_usd(cap_micro)
     if est_micro > cap_micro:
         raise sl.StudioError(
-            f"estimated stills spend {_fmt_usd(est_micro)} exceeds the {_fmt_usd(cap_micro)} ceiling. Re-scope, or get a human approval "
-            "for a higher ceiling and pass --budget-usd-cap <new cap> with --by naming that approver.")
+            f"estimated stills spend {_fmt_usd(est_micro)} exceeds the {_fmt_usd(cap_micro)} ceiling. Re-scope, or raise it with "
+            "--budget-usd-cap <new cap>; SKILL.md, Spending line, says when that needs a person's message in --ref.")
     spent_micro = sl.read_spend_total_micro(project)
     if min(est_micro, cap_micro) < spent_micro:
         raise sl.StudioError(
@@ -418,7 +435,7 @@ def cmd_approve_stills_spend(project, m, args):
         if not (args.destination and args.thread):
             raise sl.StudioError("pass both --destination and --thread together to record the originating delivery route")
         _set_origin_once(m, _build_origin(m, args))
-    record_spend(m, args, "stills", est, cap)
+    record_spend(m, args, "stills", est, cap, est_micro)
     m["estimated_spend_usd"] = est
 
 
@@ -486,10 +503,10 @@ def cmd_start_production(project, m, args):
     if stills_micro + prod_micro > cap_micro:
         raise sl.StudioError(
             f"approved stills {_fmt_usd(stills_micro)} + production estimate {_fmt_usd(prod_micro)} = {_fmt_usd(stills_micro + prod_micro)} "
-            f"exceeds the {_fmt_usd(cap_micro)} cap. Re-scope, or get a human spend approval and pass --budget-usd-cap <new cap> "
-            "with --by naming that approver.")
+            f"exceeds the {_fmt_usd(cap_micro)} cap. Re-scope, or raise it with --budget-usd-cap <new cap>; "
+            "SKILL.md, Spending line, says when that needs a person's message in --ref.")
     sl.transition(m, "production", args.by, args.note)
-    record_spend(m, args, "production", est, cap)
+    record_spend(m, args, "production", est, cap, stills_micro + prod_micro)
     m["estimated_spend_usd"] = sl.micro_to_usd(stills_micro + prod_micro)
 
 
@@ -543,7 +560,7 @@ def cmd_reopen(project, m, args):
             raise sl.StudioError(
                 f"stills spend {_fmt_usd(stills_micro)} + production estimate {_fmt_usd(prod_micro)} = "
                 f"{_fmt_usd(stills_micro + prod_micro)} exceeds the {_fmt_usd(cap_micro)} cap; "
-                "reopen --to animatic_approved and run start-production with a fresh human spend approval."
+                "reopen --to animatic_approved and run start-production with a revised estimate."
             )
     m["frozen"]["candidate_sha256"] = None
     m["frozen"]["candidate_path"] = None
@@ -623,10 +640,10 @@ def main():
     sp.add_argument("--sheet", default="", help="animatic: its safe-zone sheet (default: the one its passing preflight recorded)")
     sp.add_argument("--proof", default="", metavar="REL_JSON=SHA256",
                     help="still: build_still_proof.py receipt and SHA-256 (reviews/stills-r<N>/<bundle>/proof.json=<sha256>)")
-    sp = add("approve-stills-spend", "Gate 2 (or stills workflow pitch): human approves paid still calls and cap BEFORE any call")
+    sp = add("approve-stills-spend", "Gate 2 (or stills workflow pitch): record the settled spend and cap BEFORE any paid still call")
     sp.add_argument("--estimated-spend-usd", required=True, help="Total estimate for the paid stills (decimal USD)")
-    sp.add_argument("--budget-usd-cap", default=None, help="Raise the ceiling (decimal USD; needs a human spend approval)")
-    sp.add_argument("--ref", default="", help="Approval permalink")
+    sp.add_argument("--budget-usd-cap", default=None, help="Raise the ceiling (decimal USD); to $100 or more, or above the last one a person set, it needs --ref")
+    sp.add_argument("--ref", default="", help="https link to the approving person's message; required for a project total or a raised ceiling of $100 or more, and to raise one a person set")
     sp.add_argument("--destination", default="", help="stills workflow: originating chat destination name for send_file")
     sp.add_argument("--thread", default="", help="stills workflow: originating thread id or https permalink")
     sp.add_argument("--thread-key", default="", help="stills workflow: send_file thread_key (default studio-<slug>)")
@@ -640,8 +657,8 @@ def main():
     sp.add_argument("--ref", default="")
     sp = add("start-production", "Gate 3: spend approved, production starts")
     sp.add_argument("--estimated-spend-usd", required=True, help="Production spend estimate (decimal USD)")
-    sp.add_argument("--budget-usd-cap", default=None, help="Raise the cap (decimal USD; needs a human spend approval)")
-    sp.add_argument("--ref", default="")
+    sp.add_argument("--budget-usd-cap", default=None, help="Raise the cap (decimal USD); to $100 or more, or above the last one a person set, it needs --ref")
+    sp.add_argument("--ref", default="", help="https link to the approving person's message; required for a project total or a raised cap of $100 or more, and to raise one a person set")
     sp = add("record-critic", "Gate 4: record the blind critic's verdict")
     sp.add_argument("--verdict", required=True, choices=["ship", "kill", "SHIP", "KILL"])
     sp.add_argument("--video", required=True, help="Project-relative path of the candidate")

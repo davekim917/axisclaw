@@ -897,7 +897,47 @@ class StudioTests(unittest.TestCase):
         self.assertIn("reviews is a symlink", r.stderr)
         self.assertEqual(os.listdir(sink), [])
 
-    # --- finding 3: paid stills need a human spend approval first -------------------
+    # --- the spending line: an agent decides below it, a person at it ----------------
+    def test_spending_line_wants_the_persons_message(self):
+        link = ["--ref", "https://chat.example/approval/1"]
+        for slug, cap, agent_may, person_must in (
+            ("solara-line-default-cap", "100", [["99.99"]], ["100"]),
+            ("solara-line-low-cap", "20", [["20"], ["50", "--budget-usd-cap", "60"]], ["60", "--budget-usd-cap", "100"]),
+            ("solara-line-persons-cap", "20", [["50", "--budget-usd-cap", "60", *link], ["50", "--budget-usd-cap", "55"]],
+             ["50", "--budget-usd-cap", "70"]),
+        ):
+            with self.subTest(slug=slug):
+                self.studio.ok("init_project.py", "--slug", slug, "--brand", BRAND, "--format", "product-stunt",
+                               "--workflow", "stills", "--budget-usd-cap", cap, "--root", self.root)
+                p = os.path.join(self.root, slug)
+                spend = ["gate.py", "approve-stills-spend", p, "--by", "Test Agent", "--estimated-spend-usd"]
+                for step in agent_may:
+                    self.studio.ok(*spend, *step)
+                for ref, why in (([], "needs a person's approval: pass --ref"), (["--ref", "the agent agreed"], "--ref"),
+                                 (["--ref", "https://"], "--ref")):
+                    refused = self.studio.run(*spend, *person_must, *ref)
+                    self.assertEqual(refused.returncode, 1)
+                    self.assertIn(why, refused.stderr)
+                self.assertEqual(len(read_json(os.path.join(p, "manifest.json"))["spend_approvals"]), len(agent_may))
+                self.studio.ok(*spend, *person_must, *link)
+
+    def test_what_a_reopened_production_cost_still_counts_toward_the_line(self):
+        p = self.copy_base("line-reopened")
+        start = ["gate.py", "start-production", p, "--by", "Test Agent", "--estimated-spend-usd"]
+        reopen = ["gate.py", "reopen", p, "--by", "Test Agent", "--to"]
+        self.studio.ok(*reopen, "animatic_approved")
+        self.studio.ok(*start, "78")  # with the $12 of the base project, $90
+        self.studio.ok(*reopen, "animatic_approved")
+        refused = self.studio.run(*start, "10")
+        self.assertEqual(refused.returncode, 1)
+        self.assertIn("a project total of $100.00 needs a person's approval", refused.stderr)
+        self.studio.ok(*start, "9.99")
+        self.studio.ok(*reopen, "script_approved")
+        stills = ["gate.py", "approve-stills-spend", p, "--by", "Test Agent", "--estimated-spend-usd", "0.01"]
+        self.assertIn("a project total of $100.00 needs a person's approval", self.studio.run(*stills).stderr)
+        self.studio.ok(*stills, "--ref", "https://chat.example/approval/1")
+
+    # --- finding 3: paid stills need a recorded spend first --------------------------
 
     def test_paid_stills_need_an_approval_that_counts_against_the_cap(self):
         slug = "solara-paid-stills"
@@ -915,7 +955,9 @@ class StudioTests(unittest.TestCase):
                                   "--by", "Test Lead")
         self.assertEqual(refused.returncode, 1)
         self.assertIn("approve-stills-spend", refused.stderr)
-        self.assert_fails_only(p, ANIMATIC, {"manifest.stills_spend"}, "--animatic-mode")
+        rep = self.assert_fails_only(p, ANIMATIC, {"manifest.stills_spend"}, "--animatic-mode")
+        [fix] = [c["fix"] for c in rep["checks"] if c["id"] == "manifest.stills_spend"]
+        self.assertIn("by the spending line in SKILL.md", fix)
         over = self.studio.run("gate.py", "approve-stills-spend", p, "--estimated-spend-usd", "150", "--by", "Test Producer")
         self.assertEqual(over.returncode, 1)
         self.assertIn("exceeds", over.stderr)
@@ -933,6 +975,9 @@ class StudioTests(unittest.TestCase):
         over = self.studio.run("gate.py", "start-production", p, "--estimated-spend-usd", "80", "--by", "Test Producer")
         self.assertEqual(over.returncode, 1)
         self.assertIn("$30.00 + production estimate $80.00", over.stderr)
+        at_line = self.studio.run("gate.py", "start-production", p, "--estimated-spend-usd", "70", "--by", "Test Agent")
+        self.assertEqual(at_line.returncode, 1)
+        self.assertIn("a project total of $100.00 needs a person's approval", at_line.stderr)
         self.assertEqual(read_json(os.path.join(p, "manifest.json"))["state"], "animatic_approved")
         self.studio.ok("gate.py", "start-production", p, "--estimated-spend-usd", "60", "--by", "Test Producer")
         m = read_json(os.path.join(p, "manifest.json"))
@@ -3684,6 +3729,7 @@ class StudioTests(unittest.TestCase):
                                             "--prompt", "NB3 exceeds cap after $3.525 reconcile", "--ref", ref_rel, "--dry-run")
                 self.assertEqual(r_dry_cap.returncode, 1)
                 self.assertIn("blocked by spend cap", r_dry_cap.stderr)
+                self.assertIn("Record a revised estimate first (SKILL.md, Spending line)", r_dry_cap.stderr)
                 r_dry_leg = self.studio.ok("generate_still.py", sp_dw, "--out", f"stills/raw/{tag}_after_leg.jpg",
                                            "--prompt", "Legacy fits after $3.525 reconcile", "--ref", ref_rel,
                                            "--model", "gemini-nano-banana-2.1", "--dry-run")
