@@ -3,6 +3,8 @@
  * files under `src/mailbox/` are byte-identical to upstream and never edited)
  * with the fork's session-DB behavior.
  */
+import fs from 'node:fs';
+
 import type Database from 'better-sqlite3';
 import {
   dispatchTaskEvent,
@@ -34,7 +36,7 @@ import {
 } from './openers.js';
 import { deleteHostInboundProvenance } from '../../db/host-inbound-provenance.js';
 import { hostInboundDbPathFor, removeHostInboundDir, resolveInboundDbPath } from './host-inbound.js';
-import { ensureNanoclawInboundSchema, ensureSchema } from './schema.js';
+import { createSessionDb, ensureNanoclawInboundSchema, ensureSchema } from './schema.js';
 import {
   activateRepoIngressFence,
   admitRepoIngressFenceMessage,
@@ -622,8 +624,8 @@ export class NanoclawAgentMailbox extends SqliteAgentMailbox {
   }
 
   /**
-   * `super.prepare()` creates missing files; the fork's `ensureSchema` then runs
-   * on both ALWAYS, because an existing DB may still lack baseline tables (the
+   * Missing files are created before `super.prepare()` would, which commits every
+   * statement on its own. The fork's `ensureSchema` then runs on both ALWAYS, because an existing DB may still lack baseline tables (the
    * v1→v2 migration provisions over such directories). The migration memo is
    * untouched here.
    */
@@ -632,8 +634,11 @@ export class NanoclawAgentMailbox extends SqliteAgentMailbox {
     // under live containers whose `/workspace` is read-WRITE, and creating
     // `.host/` there would hand the container the authoritative file with no
     // overlay. Only `buildMounts` migrates, then refuses a non-host-owned spawn.
-    super.prepare(key);
     const sessionPath = sessionMailboxDir(key);
+    fs.mkdirSync(sessionPath, { recursive: true });
+    // inbound.db last: a session counts as provisioned, and is not provisioned again, once that file is there.
+    for (const side of ['outbound', 'inbound'] as const) createSessionDb(sessionMailboxPath(key, side), side);
+    super.prepare(key);
     // The RESOLVED path: naming `.host/` unconditionally would provision a
     // second, empty database for a not-yet-migrated session.
     ensureSchema(resolveInboundDbPath(sessionPath), 'inbound');

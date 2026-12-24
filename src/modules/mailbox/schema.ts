@@ -4,6 +4,8 @@
  * repeat; it runs lazily on writable opens (read-only opens never migrate), and
  * that IS the upgrade path (no central migration exists for session DBs).
  */
+import fs from 'node:fs';
+
 import Database from 'better-sqlite3';
 
 import { INBOUND_SCHEMA, OUTBOUND_SCHEMA } from '../../db/schema.js';
@@ -11,6 +13,10 @@ import {
   migrateDeliveredTable as migrateUpstreamDeliveredColumns,
   migrateMessagesInTable as migrateUpstreamMessagesInColumns,
 } from '../../mailbox/sqlite/session-db.js';
+import {
+  INBOUND_SCHEMA as UPSTREAM_INBOUND_SCHEMA,
+  OUTBOUND_SCHEMA as UPSTREAM_OUTBOUND_SCHEMA,
+} from '../../mailbox/sqlite/schema.js';
 
 export function hasTable(db: Database.Database, name: string): boolean {
   return db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?").get(name) !== undefined;
@@ -21,9 +27,49 @@ export function hasNoTables(db: Database.Database): boolean {
   return db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' LIMIT 1").get() === undefined;
 }
 
+/**
+ * Creates a missing session DB, whole or not at all, in the shape upstream's own creation and then `ensureSchema` give
+ * it: the runner adds the rest of outbound.db at boot. One transaction, because outside one every statement syncs to
+ * disk on its own, over a hundred times a session. Built beside its path, because a crash must not leave an empty file
+ * there.
+ */
+export function createSessionDb(dbPath: string, schema: 'inbound' | 'outbound'): void {
+  const building = `${dbPath}.new`;
+  const discard = () => [building, `${building}-journal`].forEach((file) => fs.rmSync(file, { force: true }));
+  discard();
+  if (fs.existsSync(dbPath)) return;
+  // SQLite would roll back a journal left by an earlier file of this name into the new one.
+  fs.rmSync(`${dbPath}-journal`, { force: true });
+  try {
+    const db = new Database(building);
+    try {
+      db.pragma('journal_mode = DELETE');
+      db.transaction(() => {
+        db.exec(schema === 'inbound' ? UPSTREAM_INBOUND_SCHEMA : UPSTREAM_OUTBOUND_SCHEMA);
+        applySchema(db, schema);
+      })();
+    } finally {
+      db.close();
+    }
+    // inbound.db must never have a second name, not even after a crash: a container could write through it. outbound.db
+    // is the container's own, and a link never replaces one that a starting container just created.
+    if (schema === 'inbound') fs.renameSync(building, dbPath);
+    else fs.linkSync(building, dbPath);
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code !== 'EEXIST') throw err;
+  } finally {
+    discard();
+  }
+}
+
 export function ensureSchema(dbPath: string, schema: 'inbound' | 'outbound'): void {
   const db = new Database(dbPath);
   db.pragma('journal_mode = DELETE');
+  applySchema(db, schema);
+  db.close();
+}
+
+function applySchema(db: Database.Database, schema: 'inbound' | 'outbound'): void {
   if (schema === 'inbound') {
     if (hasTable(db, 'messages_in')) migrateMessagesInTable(db);
     ensureNanoclawInboundSchema(db);
@@ -38,7 +84,6 @@ export function ensureSchema(dbPath: string, schema: 'inbound' | 'outbound'): vo
       db.exec('ALTER TABLE container_state ADD COLUMN provider_executing INTEGER NOT NULL DEFAULT 0');
     }
   }
-  db.close();
 }
 
 /**

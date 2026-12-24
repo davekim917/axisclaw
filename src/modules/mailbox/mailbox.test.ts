@@ -30,6 +30,7 @@ vi.mock('../../log.js', () => ({
 }));
 
 import { getAgentMailbox } from '../../mailbox/index.js';
+import { ensureSchema as upstreamEnsureSchema } from '../../mailbox/sqlite/session-db.js';
 import { closeDb, initMigratedTestDb } from '../../db/index.js';
 import type { InboundMessage, MailboxSessionKey } from '../../mailbox/types.js';
 import {
@@ -1184,6 +1185,122 @@ describe('provider_query_event_at across the container to host seam', () => {
     expect(decideStuckAction({ now: NOW, heartbeatMtimeMs, containerState: gate ?? null, claims }).action).toBe(
       'kill-claim',
     );
+  });
+});
+
+describe('prepare() creates each missing file whole', () => {
+  /** SQLite counts the transactions that changed a file at byte 24 of its header. */
+  const commits = (file: string) => fs.readFileSync(file).readUInt32BE(24);
+  const shape = (file: string) =>
+    raw(
+      file,
+      (db) =>
+        db.prepare('SELECT type, name, sql FROM sqlite_master ORDER BY type, name').raw().all() as Array<
+          [type: string, name: string, sql: string | null]
+        >,
+    );
+
+  it('in one commit, with nothing left beside it', () => {
+    const key = freshKey();
+    getAgentMailbox().prepare(key);
+
+    expect([commits(dbPath(key, 'inbound')), commits(dbPath(key, 'outbound'))]).toEqual([1, 1]);
+    expect(fs.readdirSync(path.dirname(dbPath(key, 'inbound'))).sort()).toEqual(['inbound.db', 'outbound.db']);
+  });
+
+  it('in the shape that a file of upstream’s own creation is brought to', () => {
+    const [ours, upgraded] = [freshKey(), freshKey()];
+    getAgentMailbox().prepare(ours);
+    fs.mkdirSync(path.dirname(dbPath(upgraded, 'inbound')), { recursive: true });
+    for (const side of ['inbound', 'outbound'] as const) upstreamEnsureSchema(dbPath(upgraded, side), side);
+    getAgentMailbox().prepare(upgraded);
+
+    expect(shape(dbPath(ours, 'inbound'))).toEqual(shape(dbPath(upgraded, 'inbound')));
+    expect(shape(dbPath(ours, 'outbound'))).toEqual(shape(dbPath(upgraded, 'outbound')));
+  });
+
+  it.each([
+    ['outbound.db', 'linkSync'],
+    ['inbound.db', 'renameSync'],
+  ] as const)('or not at all: cut off at %s, the session is provisioned again and whole', async (_file, step) => {
+    const key = freshKey();
+    const cut = vi.spyOn(fs, step).mockImplementationOnce(() => {
+      throw new Error('killed');
+    });
+    try {
+      expect(() => getAgentMailbox().prepare(key)).toThrow('killed');
+    } finally {
+      cut.mockRestore();
+    }
+    expect(await getAgentMailbox().exists(key)).toBe(false);
+    // What a killed process leaves: a half-built file and its journal.
+    fs.writeFileSync(`${dbPath(key, 'inbound')}.new`, 'half');
+    fs.writeFileSync(`${dbPath(key, 'inbound')}.new-journal`, 'half');
+
+    getAgentMailbox().prepare(key);
+    await withMailboxSession(key.agentGroupId, key.sessionId, (mailbox) => mailbox.insertMessage(message('m1')));
+
+    expect(raw(dbPath(key, 'inbound'), (db) => db.prepare('SELECT id FROM messages_in').all())).toEqual([{ id: 'm1' }]);
+    expect(shape(dbPath(key, 'outbound')).map(([, name]) => name)).toContain('processing_ack');
+  });
+
+  it('without the pages of an earlier file whose journal is still there', () => {
+    const [key, fresh] = [freshKey(), freshKey()];
+    getAgentMailbox().prepare(key);
+    getAgentMailbox().prepare(fresh);
+    const outbound = dbPath(key, 'outbound');
+    const journal = `${outbound}-journal`;
+    raw(outbound, (db) => {
+      db.exec('CREATE TABLE earlier (body TEXT)');
+      const insert = db.prepare('INSERT INTO earlier VALUES (?)');
+      db.transaction(() => Array.from({ length: 200 }, () => insert.run('x'.repeat(1000))))();
+      // A cache of one page spills to the file mid-transaction, which is what makes the journal a real one.
+      db.pragma('cache_size = 1');
+      db.exec("BEGIN; UPDATE earlier SET body = replace(body, 'x', 'y')");
+      fs.copyFileSync(journal, `${journal}.kept`);
+      db.exec('ROLLBACK');
+    });
+    fs.rmSync(outbound);
+    fs.renameSync(`${journal}.kept`, journal);
+
+    getAgentMailbox().prepare(key);
+
+    expect(fs.existsSync(journal)).toBe(false);
+    expect(fs.readFileSync(outbound).equals(fs.readFileSync(dbPath(fresh, 'outbound')))).toBe(true);
+  });
+
+  it('and never gives inbound.db a second name, which a container could write through', () => {
+    const key = freshKey();
+    const link = vi.spyOn(fs, 'linkSync');
+    try {
+      getAgentMailbox().prepare(key);
+      expect(link.mock.calls.map(([, to]) => to)).toEqual([dbPath(key, 'outbound')]);
+    } finally {
+      link.mockRestore();
+    }
+    expect(fs.statSync(dbPath(key, 'inbound')).nlink).toBe(1);
+
+    // A crash right after the link leaves outbound.db with two names; the next preparation drops the extra one.
+    fs.linkSync(dbPath(key, 'outbound'), `${dbPath(key, 'outbound')}.new`);
+    getAgentMailbox().prepare(key);
+    expect(fs.statSync(dbPath(key, 'outbound')).nlink).toBe(1);
+  });
+
+  it('and never replaces a file that a container created in the meantime', () => {
+    const key = freshKey();
+    const outbound = dbPath(key, 'outbound');
+    const linkSync = fs.linkSync;
+    const link = vi.spyOn(fs, 'linkSync').mockImplementation((from, to) => {
+      if (to === outbound) raw(outbound, (db) => db.exec('CREATE TABLE made_by_container (id)'));
+      linkSync(from, to);
+    });
+    try {
+      getAgentMailbox().prepare(key);
+    } finally {
+      link.mockRestore();
+    }
+    const tables = shape(outbound).map(([, name]) => name);
+    expect(tables).toEqual(expect.arrayContaining(['made_by_container', 'messages_out']));
   });
 });
 
