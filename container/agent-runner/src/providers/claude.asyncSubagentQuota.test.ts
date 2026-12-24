@@ -15,12 +15,23 @@ import { describe, it, expect, beforeEach, afterEach, mock } from 'bun:test';
 import fs from 'fs';
 import os from 'os';
 import path from 'path';
+import type { Options, SpawnedProcess } from '@anthropic-ai/claude-agent-sdk';
+
+import { allowSubprocess } from '../test-hermeticity.js';
 
 const sdkMessages: unknown[] = [];
 let interrupts = 0;
+/** Stands in for the CLI, started the way the SDK starts it. */
+let cli: SpawnedProcess | undefined;
 
 mock.module('@anthropic-ai/claude-agent-sdk', () => ({
-  query: () => {
+  query: ({ options }: { options: Options }) => {
+    cli = options.spawnClaudeCodeProcess?.({
+      command: 'sleep',
+      args: ['30'],
+      env: { PATH: process.env.PATH },
+      signal: options.abortController!.signal,
+    });
     const gen = (async function* () {
       for (const m of sdkMessages) yield m;
     })();
@@ -44,6 +55,7 @@ let tmp: string;
 let prevHome: string | undefined;
 
 beforeEach(() => {
+  allowSubprocess(['sleep']);
   tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'claude-async-quota-'));
   prevHome = process.env.HOME;
   process.env.HOME = tmp;
@@ -74,7 +86,7 @@ async function drain(): Promise<{ events: Ev[]; error: Error | null }> {
 }
 
 describe('async subagent quota via task_notification', () => {
-  it('throws the rotation marker, interrupts, and labels the retry before unwinding', async () => {
+  it('throws the rotation marker, ends the CLI, and labels the retry before unwinding', async () => {
     sdkMessages.push(
       { type: 'system', subtype: 'init', session_id: 'sess-1' },
       {
@@ -97,10 +109,13 @@ describe('async subagent quota via task_notification', () => {
     );
 
     const { events, error } = await drain();
+    // An interrupt would tell the agent that a person stopped it.
+    expect(interrupts).toBe(0);
+    if (cli?.signalCode === null) await new Promise<void>((resolve) => cli!.once('exit', () => resolve()));
+    expect(cli?.signalCode).toBe('SIGTERM');
     expect(error).not.toBe(null);
     expect(error!.message.startsWith('subscription_quota_exhausted: ')).toBe(true);
     expect(error!.message).toContain("You've hit your session limit");
-    expect(interrupts).toBe(1);
     // The user-facing rotation label is yielded before the unwind.
     expect(
       events.some(

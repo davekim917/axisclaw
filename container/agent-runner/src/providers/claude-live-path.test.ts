@@ -16,7 +16,9 @@ import { getAgentMailbox } from '../mailbox/index.js';
 import { MEMORY_SESSION_HOOK } from '../memory/session-hook.js';
 import { closeSessionDb, initTestSessionDb } from '../modules/mailbox/testing.js';
 import { compactionRestore } from '../compaction-context.js';
-import { runPollLoop } from '../poll-loop.js';
+import { CUT_TURN_TASK, runPollLoop } from '../poll-loop.js';
+import { pinnedGuardHooksDir } from '../../scripts/guard-pin.js';
+import { resetGuardCorePathsForTest, setGuardCoreDirForTest } from '../guard-core.js';
 import { allowNetwork, allowSubprocess, allowWritesTo } from '../test-hermeticity.js';
 import { ClaudeProvider, IMAGE_CLAUDE_CODE_EXECUTABLE, _setClaudeCodeExecutableForTesting } from './claude.js';
 import { messagesSideReply, messagesStreamBody, type StubReply } from './messages-api-stub.js';
@@ -60,7 +62,9 @@ interface Refusal {
   message: string;
   headers?: Record<string, string>;
 }
-let script: Array<StubReply | Refusal> = [];
+/** `spent`: served from extra usage, as the API does for an account that just reached its limit. */
+type Scripted = StubReply & { spent?: true };
+let script: Array<Scripted | Refusal> = [];
 /** What the API answers on LIMITED_TOKEN. */
 let refuseLimited: Refusal | undefined;
 /** The credential of each request, repeats left out. */
@@ -165,7 +169,13 @@ beforeAll(() => {
       const refused = refusedPrompt !== undefined && JSON.stringify(body.messages?.at(-1)).includes(refusedPrompt);
       const reply = refused ? { status: 400, message: 'Refused.' } : (script.shift() ?? { text: 'unscripted' });
       if ('status' in reply) return refusal(reply);
-      return new Response(messagesStreamBody(model, reply), { headers: { 'content-type': 'text/event-stream' } });
+      const headers = {
+        'content-type': 'text/event-stream',
+        ...(reply.spent
+          ? { ...atLimit('five_hour').headers, 'anthropic-ratelimit-unified-overage-status': 'allowed' }
+          : {}),
+      };
+      return new Response(messagesStreamBody(model, reply), { headers });
     },
   });
   _setClaudeCodeExecutableForTesting(undefined);
@@ -655,6 +665,132 @@ describe.skipIf(sdkMocked)('provider-claude live path', () => {
     },
     60_000,
   );
+
+  it("reports a session the CLI doesn't have as invalid, by what it wrote to stderr", async () => {
+    const provider = liveProvider({ ANTHROPIC_API_KEY: 'sk-ant-live-path-fake' });
+    const q = provider.query({
+      prompt: 'ping',
+      model: DEFAULT_SONNET_MODEL,
+      cwd: path.join(home, 'work'),
+      continuation: '00000000-0000-4000-8000-000000000000',
+    });
+    const failure = await (async () => {
+      for await (const event of q.events) void event;
+    })().catch((err) => err);
+    expect(provider.isSessionInvalid(failure)).toBe(true);
+  }, 60_000);
+
+  describe('an account that reaches its limit while the agent works', () => {
+    const answer = (text: string): Scripted => ({ text: `<message to="chat-test">${text}</message>` });
+    const bash = (input: Record<string, unknown>): Scripted => ({
+      toolUse: { id: `toolu_${crypto.randomUUID().slice(0, 8)}`, name: 'Bash', input },
+    });
+    const cutCall = {
+      toolUse: { id: 'toolu_cut_call', name: 'Bash', input: { command: 'echo hi' } },
+      spent: true as const,
+    };
+    beforeEach(() => setGuardCoreDirForTest(path.join(pinnedGuardHooksDir(), 'guards')));
+    afterEach(() => resetGuardCorePathsForTest());
+    const rows = (kind: string) =>
+      getUndeliveredMessages()
+        .filter((m) => m.kind === kind)
+        .map((m) => JSON.parse(m.content) as Record<string, unknown>);
+
+    it.each([
+      {
+        turn: 'a second message started',
+        messages: ['one', 'MESSAGE-2'],
+        replies: [answer('answer 1'), cutCall],
+        goesOnWith: 'MESSAGE-2',
+        sends: ['answer 1', 'answer 2'],
+      },
+      {
+        turn: 'a second message started, which already has a first reply,',
+        messages: ['one', 'MESSAGE-2'],
+        replies: [answer('answer 1'), { ...cutCall, says: '<message to="chat-test">working on it</message>' }],
+        goesOnWith: '',
+        sends: ['answer 1', 'working on it', 'answer 2'],
+      },
+      {
+        turn: 'a finished background command started',
+        messages: ['one'],
+        replies: [bash({ command: 'sleep 2', run_in_background: true }), answer('answer 1'), cutCall],
+        goesOnWith: '',
+        sends: ['answer 1', 'answer 2'],
+      },
+    ])(
+      'finishes the turn $turn on the next account, and never says that a person stopped it',
+      async ({ messages, replies, goesOnWith, sends }) => {
+        closeSessionDb();
+        initTestSessionDb();
+        getInboundDb()
+          .prepare(
+            `INSERT INTO destinations (name, display_name, type, channel_type, platform_id, agent_group_id)
+             VALUES ('chat-test', 'Chat Test', 'channel', 'discord', 'chan-1', NULL)`,
+          )
+          .run();
+        script = [...replies, answer('answer 2')];
+        const provider = liveProvider({
+          CLAUDE_CODE_OAUTH_TOKEN: LIMITED_TOKEN,
+          CLAUDE_CODE_OAUTH_TOKEN_2: 'healthy-live-path-token',
+        });
+        // A hook that is still running when the limit is reported, as a plugin's guard often is.
+        fs.mkdirSync(path.join(home, '.claude'), { recursive: true });
+        fs.writeFileSync(
+          path.join(home, '.claude', 'settings.json'),
+          JSON.stringify({
+            hooks: { PreToolUse: [{ matcher: 'Bash', hooks: [{ type: 'command', command: 'sleep 0.3' }] }] },
+          }),
+        );
+        const controller = new AbortController();
+        const loop = runPollLoop({
+          provider,
+          providerName: 'claude',
+          cwd: path.join(home, 'work'),
+          signal: controller.signal,
+          worktreeBaseline: null,
+        });
+        const chats = () => rows('chat').map((content) => content.text);
+        const until = async (holds: () => boolean) => {
+          const deadline = Date.now() + 30_000;
+          while (!holds()) {
+            if (Date.now() > deadline) throw new Error(`stuck: ${JSON.stringify([chats(), askedAs, turns.length])}`);
+            await Bun.sleep(25);
+          }
+        };
+        try {
+          for (const [i, text] of messages.entries()) {
+            getInboundDb()
+              .prepare(
+                `INSERT INTO messages_in (id, kind, timestamp, status, platform_id, channel_type, content)
+                 VALUES (?, 'chat', ?, 'pending', 'chan-1', 'discord', ?)`,
+              )
+              .run(`m${i}`, new Date().toISOString(), JSON.stringify({ sender: 'Operator', text }));
+            await until(() => chats().includes(`answer ${i + 1}`));
+          }
+          await until(() => chats().includes('answer 2'));
+        } finally {
+          controller.abort();
+          await loop;
+        }
+
+        expect(turns.filter((turn) => JSON.stringify(turn.messages).includes("user doesn't want"))).toEqual([]);
+        expect(askedAs).toEqual([LIMITED_TOKEN, 'healthy-live-path-token']);
+        expect(turns).toHaveLength(replies.length + 1);
+        const resumedWith = JSON.stringify(turns.at(-1)!.messages!.findLast((m) => m.role === 'user'));
+        expect(resumedWith).toContain(CUT_TURN_TASK);
+        expect(resumedWith).toContain(goesOnWith);
+        expect(chats()).toEqual(sends);
+        expect(rows('system').filter((content) => content.action === 'calls_cancelled')).toEqual([
+          expect.objectContaining({
+            calls: [expect.stringContaining('Bash')],
+            reason: 'account limit',
+          }),
+        ]);
+      },
+      90_000,
+    );
+  });
 
   it('spawns the CLI in a form the claude launcher leaves to the provider', async () => {
     const dir = (home = fs.mkdtempSync(path.join(os.tmpdir(), 'claude-live-path-')));

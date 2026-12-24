@@ -64,6 +64,7 @@ import {
   endProviderBusyScope,
   releaseProcessingClaims,
   reclaimWorkContinuation,
+  queueWorkContinuation,
   requeueWorkContinuationIfMatches,
   recordTaskPreemption,
   resetWorkContinuationForRealInbound,
@@ -258,6 +259,18 @@ export const ROTATED_SESSION_NOTICE =
   '[Your saved conversation grew too large or too old to resume, so this is a fresh session and your conversation ' +
   'memory was reset. Catch up from the recap, this thread and your durable notes before acting; an abridged ' +
   'copy may be in `conversations/`.]\n\n';
+
+/** The task of a turn that a provider failure ended after its query had answered the message that opened it. */
+export const CUT_TURN_TASK =
+  'Your last turn was cut off by the runner, because of an account change or a provider failure. No person stopped ' +
+  'it, whatever a tool result in this conversation says. Background commands and sub-agents that were still running ' +
+  'ended with it. If it had started work, check what its last calls did before you repeat them, and finish it.';
+
+/** The queued work, when it is a cut turn and not work the agent queued itself. */
+function cutTurnWork(): ReturnType<typeof getWorkContinuation> {
+  const work = getWorkContinuation();
+  return work?.task === CUT_TURN_TASK ? work : undefined;
+}
 
 export function buildWorkContinuationPrompt(task: string): string {
   return (
@@ -867,6 +880,8 @@ export async function runPollLoop(config: PollLoopConfig): Promise<void> {
         freshContextBootstrapRequired = true;
         rotationNotice = '';
         if (taskListEnabled()) markTaskListStale(getAgentMailbox().operations);
+        const cut = cutTurnWork();
+        if (cut) clearWorkContinuationIfMatches(cut.id);
         await answerCommand('Session cleared.');
         commandIds.push(msg.id);
         continue;
@@ -1006,9 +1021,11 @@ export async function runPollLoop(config: PollLoopConfig): Promise<void> {
       freshContextBootstrapRequired = true;
     }
     const batchNote = interruptionNoteOption.take(keep, routing);
-    const formattedPrompt = withRotationNotice(
-      batchNote + formatTurnPrompt(keep, config.provider, config.providerName),
-    );
+    const batchPrompt = formatTurnPrompt(keep, config.provider, config.providerName);
+    // Told with the message that comes first, not in a second turn. A slash command must open its prompt.
+    const cut = routing.taskRun || batchPrompt.startsWith('/') ? undefined : cutTurnWork();
+    const cutNote = cut && clearWorkContinuationIfMatches(cut.id) ? `<system>${CUT_TURN_TASK}</system>\n\n` : '';
+    const formattedPrompt = withRotationNotice(batchNote + cutNote + batchPrompt);
     // A reset that is not /clear keeps the work going, so it restores the task list.
     const listReminder =
       freshContextBootstrapRequired ? storedTaskListReminder(getAgentMailbox().operations) : null;
@@ -1164,7 +1181,8 @@ export async function runPollLoop(config: PollLoopConfig): Promise<void> {
       if (continuation === undefined || openingAnswered)
         continuation = getContinuation(config.providerName) ?? continuation;
       const pausedWork = getWorkContinuation();
-      if (pausedWork?.phase === 'queued') idleSuppressedContinuationIds.add(pausedWork.id);
+      if (pausedWork?.phase === 'queued' && pausedWork.task !== CUT_TURN_TASK)
+        idleSuppressedContinuationIds.add(pausedWork.id);
 
       // The retries below resend the opening batch. Once that has its answer, the message that failed is left to the next
       // query, where it is the opening batch.
@@ -1366,6 +1384,8 @@ export async function runPollLoop(config: PollLoopConfig): Promise<void> {
         !transient && !recovered && canRecoverInTurn() && config.provider.isRetryable?.(err)
           ? await rotateOff(err)
           : undefined;
+      // An answered batch isn't sent again, but what runs next must not open on the account that just failed.
+      if (openingAnswered && !transient && config.provider.isRetryable?.(err)) await rotateOff(err);
       while (rotation?.rotated && !recovered) {
         log(`Upstream transient error — rotated credential, retrying same batch in-turn with provenance`);
         if (!canRecoverInTurn()) break;
@@ -1880,12 +1900,15 @@ export async function processQuery(
   const openingDebt = replyDebt(initialBatch, routing);
   let humanReplyOwed = openingDebt;
   let openingConsumed = false;
+  let openingAnswered = false;
   // `humanReplyOwed` holds the latest message's debt: once one was pushed, its state says nothing about the opening's.
   let debtMoved = false;
   const noteOpeningAnswered = (): void => {
     if (!openingConsumed) return;
     const settled = !openingDebt || (!debtMoved && !humanReplyOwed);
-    if (settled || hasChatOutboundAfter(openingDebt.sinceSeq, openingDebt)) options.onOpeningAnswered?.();
+    if (!settled && !hasChatOutboundAfter(openingDebt.sinceSeq, openingDebt)) return;
+    openingAnswered = true;
+    options.onOpeningAnswered?.();
   };
   let providerTurnConfirmed = false;
   const confirmInitialReturnNotices = async (isError: boolean): Promise<void> => {
@@ -2011,6 +2034,8 @@ export async function processQuery(
   // cannot gate launches: a merged mid-turn push yields one result for two
   // entries, so its FIFO never empties again.
   let turnIdle = false;
+  // A provider can refuse a push before it starts a turn for it, even after `init`.
+  let turnBegan = false;
   // Reset at the same push choke point as `turnIdle`.
   let turnStartedAtMs = Date.now();
   const pushToQuery = (
@@ -2020,6 +2045,7 @@ export async function processQuery(
   ): string | undefined => {
     // A preempted fire is over: no nudge or retry prompt may start it again.
     if (preemption) return undefined;
+    if (turnIdle) turnBegan = false;
     turnIdle = false;
     // A pushed turn has no processing claim of its own, so this flag is all that
     // keeps the idle reaper off it.
@@ -2604,6 +2630,7 @@ export async function processQuery(
   resetProviderQueryEvent();
   try {
     for await (const event of query.events) {
+      if (event.type === 'activity') turnBegan = true;
       if (event.type === 'error') {
         const err = new ProviderEventError(event);
         if (event.retryable) {
@@ -2978,6 +3005,19 @@ export async function processQuery(
     admissionDeferred = err instanceof ProviderAdmissionDeferredError;
     requeueLedgerHead(true);
     const errMsg = err instanceof Error ? err.message : String(err);
+    const background = query.hasBackgroundWork?.() ?? false;
+    const calls = query.foregroundToolsInFlight?.() ?? [];
+    if (background || calls.length > 0) {
+      await reportCancelledCalls(calls, background, cutReason(err)).catch((failure: unknown) =>
+        log(`Failed to report cancelled calls: ${errorText(failure)}`),
+      );
+    }
+    // No message may bring this turn back: the CLI can have started it itself, and a message with a reply is answered.
+    // OpenCode may still hold a rejected prompt. This also skips a Codex turn whose retry was refused (Ultrafast).
+    const cutTurn = background || (!turnIdle && turnBegan && !(err instanceof ProviderRequestRejectedError));
+    if (cutTurn && openingAnswered && !routing.taskRun && !getWorkContinuation()) {
+      queueWorkContinuation(CUT_TURN_TASK, replyRouting.inReplyTo);
+    }
     notifyExchangeComplete(onExchangeComplete, {
       prompt: archivePrompts[0]?.prompt ?? initialPrompt,
       result: `Error: ${errMsg}`,
@@ -3053,6 +3093,35 @@ export async function processQuery(
   }
 
   return { continuation: queryContinuation, taskTurns, completedReturnNoticeIds, preempted: preemption };
+}
+
+/** Fixed words for the host log: a provider's own text can hold anything. */
+function cutReason(err: unknown): string {
+  const classification = (err as { classification?: unknown } | null | undefined)?.classification;
+  const text = errorText(err);
+  if (classification === 'rate_limit' || classification === 'quota') return 'account limit';
+  if (text.startsWith('subscription_quota_exhausted')) return 'account limit';
+  if (classification === 'account_refused' || classification === 'credential_rejected') return 'login refused';
+  if (text.startsWith('Claude Code process ')) return 'process ended';
+  return 'other';
+}
+
+/** A provider failure cut calls off, so no person did: the host logs it, since this container's log goes with it. */
+async function reportCancelledCalls(
+  calls: { tool: string; ageMs: number }[],
+  background: boolean,
+  reason: string,
+): Promise<void> {
+  await writeMessageOut({
+    id: generateId(),
+    kind: 'system',
+    content: JSON.stringify({
+      action: 'calls_cancelled',
+      calls: calls.map((call) => `${call.tool} after ${Math.round(call.ageMs / 1000)}s`),
+      background,
+      reason,
+    }),
+  });
 }
 
 function notifyExchangeComplete(

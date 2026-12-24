@@ -30,6 +30,8 @@ vi.mock('../../config.js', async () => {
 
 const { TEST_DIR } = vi.hoisted(() => ({ TEST_DIR: uniqueTmpRoot('test-provider-fallback') }));
 
+import { getDeliveryAction } from '../../delivery.js';
+import './index.js';
 import { closeDb, createAgentGroup, initMigratedTestDb } from '../../db/index.js';
 import { createSession } from '../../db/sessions.js';
 import { isAdoptedContainer, killContainer, wakeContainer } from '../../container-runner.js';
@@ -599,5 +601,25 @@ describe('claude_account_exhausted handler', () => {
     expect(isClaudeAccountSpent('invented-claude-replaced')).toBe(false);
     expect(isClaudeAccountSpent('invented-claude-primary-b')).toBe(false);
     expect(isClaudeAccountSpent('invented-claude-second-b')).toBe(false);
+  });
+});
+
+describe('calls_cancelled action', () => {
+  it.each([
+    ['account limit', 'account limit'],
+    ['a made-up text from a provider', 'other'],
+  ])('logs which calls a provider failure cut off, and "%s" as "%s"', async (reported, reason) => {
+    const warn = vi.spyOn(log, 'warn').mockImplementation(() => {});
+    await getDeliveryAction('calls_cancelled')!(
+      { calls: ['Bash after 0s'], background: false, reason: reported },
+      session,
+    );
+    expect(warn.mock.calls).toEqual([
+      [
+        'Agent calls cancelled, not by a person',
+        { sessionId: 'sess-pf', calls: ['Bash after 0s'], background: false, reason },
+      ],
+    ]);
+    warn.mockRestore();
   });
 });

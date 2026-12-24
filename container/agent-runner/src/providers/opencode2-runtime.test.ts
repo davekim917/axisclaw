@@ -13,7 +13,7 @@ import { getWorkContinuation, queueWorkContinuation } from '../modules/mailbox/s
 import { getPendingMessages, markProcessing } from '../db/messages-in.js';
 import { getContinuation, setContinuation } from '../db/session-state.js';
 import { clearStaleProcessingAcks } from '../db/container-state.js';
-import { processQuery, runPollLoop } from '../poll-loop.js';
+import { CUT_TURN_TASK, processQuery, runPollLoop } from '../poll-loop.js';
 import { MEMORY_SESSION_HOOK } from '../memory/session-hook.js';
 import { createProvider } from './factory.js';
 import { openCode2Plugins } from './opencode2-plugins.js';
@@ -230,6 +230,7 @@ describe('OpenCode 2 mailbox follow-ups', () => {
         const f = fixture(
           [connected, first, ended('<internal>ok</internal>'), done],
           row === 'unsent' ? [done] : [connected, second, event('session.tool.called')],
+          [connected, second, ended('<internal>ok</internal>'), done],
         );
         if (row === 'missing')
           f.session.prompt
@@ -253,6 +254,7 @@ describe('OpenCode 2 mailbox follow-ups', () => {
           await expect(run(q)).rejects.toThrow(failure);
           expect(follow).toMatch(/^msg_/);
           expect(f.session.prompt).toHaveBeenCalledTimes(row === 'unsent' ? 1 : 2);
+          expect(getWorkContinuation()).toBeUndefined();
           const replay = getPendingMessages().map((m) => m.id);
           if (row === 'ambiguous') {
             expect(replay).toEqual([]);
@@ -262,6 +264,25 @@ describe('OpenCode 2 mailbox follow-ups', () => {
           } else {
             expect(replay).toEqual([row]);
             expect(provider.query({ ...input, inboundMessageIds: replay }).initialPromptId).toBe(follow);
+            const stop = new AbortController();
+            const query = provider.query.bind(provider);
+            const prompts: string[] = [];
+            provider.query = (request) => {
+              prompts.push(request.prompt);
+              const turn = query(request);
+              turn.end();
+              return turn;
+            };
+            provider.onExchangeComplete = () => stop.abort();
+            await runPollLoop({
+              provider,
+              providerName: 'opencode2',
+              cwd: location.directory,
+              worktreeBaseline: null,
+              signal: AbortSignal.any([stop.signal, AbortSignal.timeout(2500)]),
+            });
+            expect(prompts).toEqual([expect.stringContaining('follow me')]);
+            expect(prompts[0]).not.toContain(CUT_TURN_TASK);
           }
         } finally {
           q.abort();

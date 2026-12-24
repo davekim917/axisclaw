@@ -58,6 +58,7 @@ export function claudeContextOccupancy(
 }
 import { TIMEZONE, formatLocalStamp } from '../timezone.js';
 import { CLAUDE_FAMILY_ALIAS_ENV } from './model-vocabulary.js';
+import { createClaudeProcess } from './claude-process.js';
 import { shimCwd } from './cwd-shim.js';
 import { attachTurnEffort } from './turn-effort.js';
 import { formatBlockquoteLabel, thinkingForwardingEnabled, truncate } from './thinking-labels.js';
@@ -1649,7 +1650,7 @@ const STALE_SESSION_RE =
 const PROMPT_TOO_LONG_RE = /prompt is too long|prompt_too_long|maximum context length|context[_ ]length.*exceed/i;
 
 /**
- * The Agent SDK's process-exit errors. `claude` is a `/bin/sh` wrapper, so a signal reaches the SDK as exit
+ * The Agent SDK's process-exit errors. A shell around the CLI, or the CLI itself, can report a signal as exit
  * 128+N (134 = SIGABRT); a low exit code is the CLI's own deliberate failure and is left to the other rungs.
  */
 const PROCESS_EXIT_RE = /^Claude Code process (?:exited with code (\d+)\b|terminated by signal SIG[A-Z0-9]+)/;
@@ -2097,6 +2098,7 @@ export class ClaudeProvider implements AgentProvider {
     // Passed as `options.abortController` so abort() really tears the CLI child down: stdin EOF alone was not
     // reliably observed, and an abandoned query could keep burning an exhausted credential after the replay moved on.
     const queryAbortController = new AbortController();
+    const cli = createClaudeProcess();
 
     // Outer bound on the `toolsInFlight` leak: a fresh query has no tool running.
     resetToolInFlightTracking();
@@ -2135,6 +2137,7 @@ export class ClaudeProvider implements AgentProvider {
         // `display: 'summarized'` makes thinking text visible; the default is empty text plus signature.
         thinking: { type: 'adaptive', display: 'summarized' },
         pathToClaudeCodeExecutable: claudeCodeExecutable,
+        spawnClaudeCodeProcess: cli.spawn,
         systemPrompt: instructions
           ? { type: 'preset' as const, preset: 'claude_code' as const, append: instructions }
           : undefined,
@@ -2273,8 +2276,10 @@ export class ClaudeProvider implements AgentProvider {
       // An intentional abort() surfaces as an error thrown by the iterator itself, not as a message. The catch
       // swallows ONLY that, keyed on the `aborted` flag rather than the error's shape; every deliberate throw in the
       // loop fires before `aborted` is set and still propagates.
+      const messages = sdkResult[Symbol.asyncIterator]();
       try {
-        for await (const message of sdkResult) {
+        for (let next = await messages.next(); !next.done; next = await messages.next()) {
+          const message = next.value;
           if (aborted) return;
           messageCount++;
 
@@ -2434,13 +2439,8 @@ export class ClaudeProvider implements AgentProvider {
                   quotaError.slice(split + 2),
               );
               // Before the label: every yield is time in which the parent can go on with the dead subagent's report.
-              try {
-                void sdkResult.interrupt()?.catch?.((err: unknown) => {
-                  log(`Subagent quota interrupt failed: ${err instanceof Error ? err.message : String(err)}`);
-                });
-              } catch (err) {
-                log(`Subagent quota interrupt threw: ${err instanceof Error ? err.message : String(err)}`);
-              }
+              // Not interrupt(), which tells the agent that a person stopped it.
+              await cli.stop();
               // Yield the label BEFORE throwing: the throw unwinds straight to poll-loop, so this is the last chance
               // to tell the user why the turn restarted.
               yield {
@@ -2452,7 +2452,7 @@ export class ClaudeProvider implements AgentProvider {
                     : "subagent hit the credential slot's limit — rotating and retrying",
                 ),
               };
-              // Thrown directly: an interrupted stream may never emit another message.
+              // Thrown directly: a stopped CLI may never emit another message.
               if (refused) throw accountRefused(quotaError.slice(split + 2));
               throw new Error(quotaError);
             }
@@ -2582,7 +2582,15 @@ export class ClaudeProvider implements AgentProvider {
         }
       } catch (err) {
         if (aborted) return;
+        if (err instanceof Error && PROCESS_EXIT_RE.test(err.message)) {
+          const stderr = await cli.stderr();
+          if (stderr) err.message += `. stderr: ${stderr}`;
+        }
         throw err;
+      } finally {
+        // Before return(), in which the SDK closes the CLI's input.
+        await cli.stop();
+        await messages.return();
       }
       log(`Query completed after ${messageCount} SDK messages`);
     }
@@ -2663,6 +2671,7 @@ export class ClaudeProvider implements AgentProvider {
       },
       abort: () => {
         aborted = true;
+        void cli.stop();
         stream.end();
         // Idempotent: aborting an already-aborted controller is a documented no-op.
         queryAbortController.abort();
