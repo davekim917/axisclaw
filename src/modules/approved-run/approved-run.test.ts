@@ -2550,7 +2550,7 @@ describe('migration targets', () => {
     writeMigrateTarget({ lossCheck: lossCheck(`open('${runs}', 'a').write('x') and ['overwrites rows']`) });
     await proposeMigration(PROPOSAL);
     const card = await cardShown();
-    expect(card.question).toContain('**Why you are asked:** overwrites rows (301_add_widgets)');
+    expect(card.question).toContain('**Why you are asked:** 301_add_widgets: overwrites rows');
     expect(applies).toEqual([]);
     await resolveChoice(card, 'run', ALICE);
     await vi.waitFor(() => expect(applies).toHaveLength(1));

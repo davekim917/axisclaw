@@ -61,11 +61,16 @@ describe('migrateCardQuestion', () => {
   });
 
   it('says why the list waits, once a check said so', () => {
-    const asks = ['090_add_sprockets overwrites rows, and no kept copy is confirmed'];
+    const asks = ['090_add_sprockets: overwrites rows, and no kept copy is confirmed'];
     const question = (c: Partial<MigrateClassification>) =>
       migrateCardQuestion(TARGET, { ...classification(P), asks, ...c }, ['Alice'], null);
     expect(question({ reasons: [null, 'overwrites rows, and no kept copy is confirmed'] })).toContain(
-      '**Why you are asked:** 090_add_sprockets overwrites rows, and no kept copy is confirmed\n',
+      '**Why you are asked:** 090_add_sprockets: overwrites rows, and no kept copy is confirmed\n',
+    );
+    // However long the reasons are, each file keeps its name.
+    const long = ['301_add_widgets', '090_add_sprockets'].map((name, i) => `${name}: ${'xy'[i].repeat(900)}`);
+    expect(question({ reasons: ['x', 'y'], asks: long })).toMatch(
+      /\*\*Why you are asked:\*\* 301_add_widgets: x+…; 090_add_sprockets: y+…\n/,
     );
     expect(question({})).not.toContain('Why you are asked');
   });

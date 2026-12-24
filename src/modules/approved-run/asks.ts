@@ -122,5 +122,5 @@ export function migrationAsks(
     const reason = why ?? `changes the ${f.database} database`;
     files.set(reason, [...(files.get(reason) ?? []), f.migration]);
   }
-  return [...files].map(([reason, names]) => `${reason} (${names.join(', ')})`);
+  return [...files].map(([reason, names]) => `${names.join(', ')}: ${reason}`);
 }

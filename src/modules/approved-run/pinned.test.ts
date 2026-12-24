@@ -39,10 +39,11 @@ describe('runPinned', () => {
     expect(await run(script)).toEqual({ error });
   });
 
-  it('takes no answer from a script that is over its time, even one that wants to finish', async () => {
+  it('takes no answer from a script that is over its time, even one that has answered and wants to finish', async () => {
     const script = [
       'import os, signal, time',
-      "signal.signal(signal.SIGTERM, lambda *_: (print('[null]', flush=True), os._exit(0)))",
+      "print('[null]', flush=True)",
+      'signal.signal(signal.SIGTERM, lambda *_: os._exit(0))',
       'time.sleep(30)',
     ].join('\n');
     expect(await run(script, 3000)).toEqual({ error: 'the check ran over its time' });

@@ -96,9 +96,14 @@ export function migrateCardQuestion(
   const identities = listOf([...new Set(p.files.map((f) => target.execute.agents[f.database].onecliAgent))]);
   const onApproval = `On approval: the host runs this commit's ${applyName(target)} in a sandbox, once per file, as ${identities}; one run per database at a time.`;
   const foot = `_Only ${listOf(approverNames, false, ' or ')} can answer. Silence runs nothing._`;
+  // Each entry is `<files>: <reason>`, and only the reason is cut to fit.
+  const ask = (entry: string, max: number) => {
+    const at = entry.indexOf(': ') + 2;
+    return entry.slice(0, at) + repoText(entry.slice(at), max);
+  };
   // Without a check every file asks, which says nothing about this one.
   const why = (max: number) =>
-    c.reasons && c.asks?.length ? `**Why you are asked:** ${c.asks.map((a) => repoText(a, max)).join('; ')}` : '';
+    c.reasons && c.asks?.length ? `**Why you are asked:** ${c.asks.map((a) => ask(a, max)).join('; ')}` : '';
   const build = (whyMax: number) =>
     [sentence, fileLines(target, c, whyMax), why(whyMax), driftLine(target, p, c, last), meta, onApproval, foot]
       .filter(Boolean)
