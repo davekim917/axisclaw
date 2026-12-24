@@ -166,6 +166,31 @@ export function insertMessageWithContext(
   })();
 }
 
+/**
+ * Closes the inbox when `idle` holds, before the host stops `containerName`, which is then on its way out for good:
+ * the runner takes no row while it is closed. One write transaction, so no row can arrive between the check and the close; the runner reads the flag
+ * after its rows, so a row it takes is one the check saw. Rows keep their own times and order for the next container.
+ */
+export function closeInboxIf(db: Database.Database, containerName: string, idle: () => boolean): boolean {
+  return db
+    .transaction(() => {
+      if (!idle()) return false;
+      db.prepare('INSERT OR REPLACE INTO inbox_closed (id, container_name) VALUES (1, ?)').run(containerName);
+      return true;
+    })
+    .immediate();
+}
+
+/** The container the inbox was closed for, or null while it is open. */
+export function inboxClosedFor(db: Database.Database): string | null {
+  const row = db.prepare('SELECT container_name FROM inbox_closed').get() as { container_name: string } | undefined;
+  return row?.container_name ?? null;
+}
+
+export function openInbox(db: Database.Database): void {
+  db.prepare('DELETE FROM inbox_closed').run();
+}
+
 export function upsertSessionRouting(
   db: Database.Database,
   routing: {

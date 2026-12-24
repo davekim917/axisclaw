@@ -11,10 +11,14 @@ import { voiceCallHeldUntilMs } from '../voice-call/registry.js';
  * - an open live preview, whose visitors use the app the container serves;
  * - a voice call link not yet used, or a live call, whose caller is talking to the agent.
  */
-export async function heldAwakeUntilMs(sessionId: string): Promise<number | null> {
+export async function heldAwakeUntilMs(
+  sessionId: string,
+  options: { unknownGateHolds?: boolean } = {},
+): Promise<number | null> {
+  const unknownGateHolds = options.unknownGateHolds ?? false;
   const gate = await openGateDeadlineMs(sessionId).catch((err: unknown) => {
-    log.warn('Gate deadline lookup failed; the session is not held awake by it this tick', { sessionId, err });
-    return null;
+    log.warn('Gate deadline lookup failed this tick', { sessionId, heldAwake: unknownGateHolds, err });
+    return unknownGateHolds ? Infinity : null;
   });
   const reasons = [gate, previewHeldUntilMs(sessionId), voiceCallHeldUntilMs(sessionId)].filter(
     (at): at is number => at !== null,

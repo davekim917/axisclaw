@@ -176,7 +176,7 @@ vi.mock('./container-runner.js', async (importOriginal) => {
       h.registered.has(id)
         ? { containerName: `nanoclaw-${id}`, claimIncarnation: undefined }
         : real.containerIdentityFor(id),
-    isContainerStopping: (id: string) => h.stopping.has(id),
+    isStopUnfinished: (id: string) => h.stopping.has(id),
     getContainerSpawnedAt: () => h.spawnedAtMs,
     getActiveContainerSessionIds: () => [...h.running],
     killContainer: (sessionId: string, reason: string, onExit?: () => void) => {
@@ -1382,6 +1382,7 @@ describe('sweep duty registry (S2-PR2)', () => {
     ['duty', 'orphan-claim-reset', 'session:tail', 10],
     ['duty', 'recurrence-fanout', 'session:tail', 20],
     ['duty', 'spent-task-session-gc', 'session:tail', 30],
+    ['duty', 'idle-slot-handover', 'tick:post-session', 5],
     ['duty', 'orchestrator-reconciler', 'tick:post-session', 10],
     ['duty', 'storage-maintenance', 'tick:post-session', 30],
     ['duty', 'usage-rollup', 'tick:post-session', 40],
@@ -1448,11 +1449,11 @@ describe('sweep duty registry (S2-PR2)', () => {
     // coordination-orphans (seam 4 series A', issue #430),
     // task-failure-escalation, mcp-oauth-refresh, promise-watch,
     // provider-fallback-return, orphan-containers, gate-expiry, open-asks-backstop, approved-run-token-guard, oauth-slot-health, mobile-channel-visibility, codex-login-cutover, email-signature-refresh, host-approval-expiry, local-agents-poster, codex-plugin-snapshots and mcp-oauth-pages.
-    expect(actual).toHaveLength(54);
+    expect(actual).toHaveLength(55);
     const names = new Set(actual.map((r) => r[1]));
-    expect(names.size).toBe(53);
+    expect(names.size).toBe(54);
     expect(names).toEqual(new Set(Object.values(SWEEP_DUTY_INVENTORY)));
-    expect(Object.keys(SWEEP_DUTY_INVENTORY)).toHaveLength(53);
+    expect(Object.keys(SWEEP_DUTY_INVENTORY)).toHaveLength(54);
     // The one duty registered twice is the orphan-claim reset: once in the tail
     // window, once as the post-kill follow-up (rev-3 grounding §2, S17).
     expect(actual.filter((r) => r[1] === SWEEP_DUTY_INVENTORY.S17)).toHaveLength(2);
@@ -1602,6 +1603,8 @@ describe('sweep duty registry (S2-PR2)', () => {
       'QUIET_SESSION_BACKOFF_MS',
       'providerFailedTicks',
       'writeSystemWake',
+      // The driver's own observe read, for a duty that must look again after the walk.
+      'observeContainer',
       // The outbound-ownership guard the families share on both sides of a kill
       // (mailbox seam PR 5 / 5b — 7199be48, 3b6cbb5f, bb9fb1ff). A predicate and
       // two wrappers around a caller's own action: no duty body, no session held.
@@ -1872,12 +1875,12 @@ describe('sweep duty registry (S2-PR2)', () => {
     // `provider-fallback-return` from `sweep-provider-return`. The numbers here
     // said 39/38/38 from before those landed; the tuple comparison above was
     // already right, which is why it never failed. FORK15 `host-approval-expiry` from `sweep-repo-fence` and FORK16 `local-agents-poster` from `local-agents` add two, and FORK17 `codex-plugin-snapshots` one more, and FORK18 `mcp-oauth-pages` from `mcp-oauth` another.
-    expect(actual).toHaveLength(54);
+    expect(actual).toHaveLength(55);
     const names = new Set(actual.map((r) => r[1]));
-    expect(names.size).toBe(53);
+    expect(names.size).toBe(54);
     // The inventory comes from the same fresh instance, not this file's binding.
     expect(names).toEqual(new Set(Object.values(hs.SWEEP_DUTY_INVENTORY)));
-    expect(Object.keys(hs.SWEEP_DUTY_INVENTORY)).toHaveLength(53);
+    expect(Object.keys(hs.SWEEP_DUTY_INVENTORY)).toHaveLength(54);
     expect(actual.filter((r) => r[1] === hs.SWEEP_DUTY_INVENTORY.S17)).toHaveLength(2);
     expect(h.spawns).toEqual([]);
   });

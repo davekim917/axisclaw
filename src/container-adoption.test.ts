@@ -310,6 +310,7 @@ import { openPreview, previewStatus } from './modules/preview/service.js';
 import { notifyOwner } from './notify-owner.js';
 import { withExistingMailboxSession, writeSessionMessage } from './session-manager.js';
 import { resolveInboundDbPath } from './modules/mailbox/host-inbound.js';
+import type { NanoclawMailboxSession } from './modules/mailbox/index.js';
 import {
   CLAIM_HARNESS_AGENT_GROUP_ID,
   callerSnapshot,
@@ -752,6 +753,121 @@ describe('adoptRunningSessions', () => {
     expect(hasPendingAdoption('sess-peer')).toBe(true);
     const claim = await getSessionClaim('sess-peer');
     expect([claim?.incarnation, claim?.claimed_by]).toEqual([5, 'peer-live']);
+  });
+
+  it('a container with a closed inbox is not adopted: it is stopped, and only the next spawn opens the inbox', async () => {
+    await seedSession(TEST_DATA_DIR, 'sess-closed');
+    const entry = survivor('sess-closed');
+    const inMailbox = <T>(act: (mailbox: NanoclawMailboxSession) => T): Promise<T | undefined> =>
+      withExistingMailboxSession(CLAIM_HARNESS_AGENT_GROUP_ID, 'sess-closed', act);
+    await inMailbox((mailbox) => mailbox.closeInboxIf(entry.name, () => true));
+    const closedFor = (): Promise<string | null | undefined> => inMailbox((mailbox) => mailbox.inboxClosedFor());
+    fakes.listing = [entry];
+    fakes.running.add(entry.name);
+    // The stop the dead host asked for has not taken effect yet.
+    fakes.stopFails = true;
+
+    expect(await adoptRunningSessions({ list: fakes.list })).toMatchObject({ adopted: 0, pendingClaim: 1 });
+    expect(await wakeContainer(callerSnapshot('sess-closed'))).toBe(false);
+    expect(isContainerRunning('sess-closed')).toBe(false);
+    expect(infos('Spawning container')).toEqual([]);
+    expect(await closedFor()).toBe(entry.name);
+
+    fakes.stopFails = false;
+    await wakeContainer(callerSnapshot('sess-closed'));
+    expect(fakes.stopped).toEqual([entry.name]);
+    expect(infos('Spawning container')).toHaveLength(1);
+    expect(await closedFor()).toBeNull();
+  });
+
+  it('a retry whose listing hangs is given up, and the next wake brings the session back', async () => {
+    await seedSession(TEST_DATA_DIR, 'sess-hung-list');
+    const entry = survivor('sess-hung-list');
+    const inMailbox = <T>(act: (mailbox: NanoclawMailboxSession) => T): Promise<T | undefined> =>
+      withExistingMailboxSession(CLAIM_HARNESS_AGENT_GROUP_ID, 'sess-hung-list', act);
+    await inMailbox((mailbox) => mailbox.closeInboxIf(entry.name, () => true));
+    fakes.listing = [entry];
+    fakes.running.add(entry.name);
+    fakes.stopFails = true;
+    let hangs = false;
+    // A hung docker call ends only by the caller's own time limit.
+    const list = (timeoutMs?: number) =>
+      hangs ? new Promise<never>((_, reject) => timeoutMs && reject(new Error('timed out'))) : fakes.list();
+    expect(await adoptRunningSessions({ list })).toMatchObject({ adopted: 0, pendingClaim: 1 });
+
+    hangs = true;
+    expect(await wakeContainer(callerSnapshot('sess-hung-list'))).toBe(false);
+    expect(await inMailbox((mailbox) => mailbox.inboxClosedFor())).toBe(entry.name);
+
+    hangs = false;
+    fakes.stopFails = false;
+    await wakeContainer(callerSnapshot('sess-hung-list'));
+    expect(infos('Spawning container')).toHaveLength(1);
+    expect(await inMailbox((mailbox) => mailbox.inboxClosedFor())).toBeNull();
+  });
+
+  it.each([
+    ['its inbox is closed', {}],
+    ['its session is archived', { archivedAt: '2026-09-04T00:00:00.000Z' }],
+  ])('a refused survivor that will not stop is stopped again by the sweep, without a wake: %s', async (_why, seed) => {
+    await seedSession(TEST_DATA_DIR, 'sess-refused', seed);
+    const entry = survivor('sess-refused');
+    await withExistingMailboxSession(CLAIM_HARNESS_AGENT_GROUP_ID, 'sess-refused', (mailbox) =>
+      mailbox.closeInboxIf(entry.name, () => true),
+    );
+    fakes.listing = [entry];
+    fakes.running.add(entry.name);
+    fakes.stopFails = true;
+    expect(await adoptRunningSessions({ list: fakes.list })).toMatchObject({ adopted: 0, pendingClaim: 1 });
+    expect(memoryStub.reservedMb()).toBeGreaterThan(0);
+
+    fakes.stopFails = false;
+    await stopOrphanedSessions();
+
+    await until(() => !hasPendingAdoption('sess-refused'), 'the refused survivor was never released');
+    expect(fakes.stopped).toEqual([entry.name]);
+    expect(memoryStub.reservedMb()).toBe(0);
+  });
+
+  it('a wake never adopts a survivor whose restart failed to stop it: the instruction and the intent wait for the next container', async () => {
+    const id = 'sess-failed-restart';
+    await seedSession(TEST_DATA_DIR, id);
+    const entry = survivor(id);
+    fakes.listing = [entry];
+    fakes.running.add(entry.name);
+    hooks.claimWriteFails = true;
+    await adoptRunningSessions({ list: fakes.list });
+    hooks.claimWriteFails = false;
+    await writeSessionMessage(CLAIM_HARNESS_AGENT_GROUP_ID, id, {
+      id: 'm-restart',
+      kind: 'chat',
+      timestamp: new Date().toISOString(),
+      content: JSON.stringify({ text: 'Go on with the seed order.' }),
+      onWake: 1,
+    });
+    const instruction = (): unknown => {
+      const db = new BetterSqlite3(
+        resolveInboundDbPath(path.join(TEST_DATA_DIR, 'v2-sessions', CLAIM_HARNESS_AGENT_GROUP_ID, id)),
+        { readonly: true },
+      );
+      const row = db.prepare("SELECT status, on_wake FROM messages_in WHERE id = 'm-restart'").get();
+      db.close();
+      return row;
+    };
+    fakes.stopFails = true;
+    killContainer(id, 'restart', undefined, 'respawn_after_stop');
+    await until(() => !isContainerStopping(id), 'the failed stop never settled');
+
+    expect(await wakeContainer(callerSnapshot(id))).toBe(false);
+    expect(isContainerRunning(id)).toBe(false);
+    expect(instruction()).toEqual({ status: 'pending', on_wake: 1 });
+    expect((await getSessionClaim(id))?.stop_intent).toBe('respawn_after_stop');
+
+    fakes.stopFails = false;
+    await wakeContainer(callerSnapshot(id));
+    expect(fakes.stopped).toEqual([entry.name]);
+    expect(infos('Spawning container')).toHaveLength(1);
+    expect(instruction()).toEqual({ status: 'pending', on_wake: 1 });
   });
 
   it('adoption counts a session whose inbound DB is fenced', async () => {

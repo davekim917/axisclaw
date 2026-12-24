@@ -221,6 +221,24 @@ describe('runner mailbox seam', () => {
     expect(getPendingMessages(true).map((row) => row.id)).toEqual(['fenced-1']);
   });
 
+  test('a closed inbox gives out no row of any kind, and all of them in order once it is open', () => {
+    insertMessage('m-chat', { text: 'Are the bean seeds in?' });
+    insertMessage('task-dispatched', { prompt: 'Order the seeds.' }, { kind: 'task' });
+    insertMessage('schedule-wake-1', { text: '[system] Check the bed.', sender: 'system' });
+    insertMessage('m-restart', { text: 'Go on.' }, { onWake: 1 });
+    insertMessage('m-context', { text: 'Rain today.' }, { trigger: 0 });
+    const all = ['m-chat', 'task-dispatched', 'schedule-wake-1', 'm-restart', 'm-context'];
+    getInboundDb().exec('CREATE TABLE inbox_closed (id INTEGER PRIMARY KEY)');
+    expect(getPendingMessages(true).map((row) => row.id)).toEqual(all);
+
+    getInboundDb().exec('INSERT INTO inbox_closed (id) VALUES (1)');
+    expect(getPendingMessages(true)).toEqual([]);
+    expect(getPendingMessages(false)).toEqual([]);
+
+    getInboundDb().exec('DELETE FROM inbox_closed');
+    expect(getPendingMessages(true).map((row) => row.id)).toEqual(all);
+  });
+
   test('sticky settings, work continuation and done proposal ops persist through session_state', () => {
     setStickyModel('opus');
     setStickyEffort('high');

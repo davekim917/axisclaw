@@ -201,8 +201,9 @@ Lockdown is **off by default**; opt in with `NANOCLAW_EGRESS_LOCKDOWN=true`.
 
 Every agent session container is memory- and PID-bounded by default. The host
 also reserves each container's declared memory request before spawn and queues
-wakes in FIFO order when admitting another container would exceed the host
-memory budget.
+wakes in FIFO order, people before scheduled runs, when admitting another
+container would exceed the host memory budget. While wakes are queued, each
+sweep ends the longest-idle chat containers, at most one per wake it starts.
 
 | Env                            | Default                   | Meaning                                                                         |
 | ------------------------------ | ------------------------- | ------------------------------------------------------------------------------- |

@@ -231,6 +231,27 @@ export function readTaskListInFlight(outbound: Database.Database): TaskListInFli
   return { at: open.touchedAt, title: recordedItemText(open.record.title), unfinished, waiting };
 }
 
+/** True when a checkout list or task list is recorded and the readers above had to drop it, or an entry in it. */
+export function hasUnreadableWorkRecord(outbound: Database.Database): boolean {
+  if (!hasTable(outbound, 'session_state')) return false;
+  const ask = (key: string, question: string): number | null | undefined =>
+    (
+      outbound
+        .prepare(`SELECT CASE WHEN json_valid(value) THEN ${question} END AS answer FROM session_state WHERE key = ?`)
+        .get(key) as { answer: number | null } | undefined
+    )?.answer;
+  const checkouts = ask('worktree_in_flight', "json_array_length(value, '$.checkouts')");
+  if (checkouts !== undefined && readWorktreeInFlight(outbound)?.checkouts.length !== (checkouts ?? -1)) return true;
+  const settled = ask('task_list', "json_extract(value, '$.finished') IS 1 OR json_extract(value, '$.stale') IS 1");
+  if (settled === undefined || settled === 1) return false;
+  const list = readTaskListInFlight(outbound);
+  const open = ask(
+    'task_list',
+    "(SELECT COUNT(*) FROM json_each(session_state.value, '$.items') AS item WHERE json_extract(item.value, '$.status') IS NOT 'done')",
+  );
+  return list === null || Number.isNaN(Date.parse(list.at)) || list.unfinished.length + list.waiting.length !== open;
+}
+
 /**
  * An outbound watermark the runner recorded: `stopped_through_seq`, the last stop's; `provider_failed_through_seq`,
  * the last provider failure's. Null when never recorded.

@@ -91,6 +91,7 @@ import {
   killContainerHard,
   listInstallContainersWithScope,
   mountArgs,
+  RUNTIME_QUERY_TIMEOUT_MS,
   runtimeShowsRunning,
   RuntimeCallTimeoutError,
   stopContainer,
@@ -286,6 +287,7 @@ import {
   hostInboundMounts,
   isDispatchSeries,
   migrateInboundDbToHostDir,
+  type NanoclawMailboxSession,
 } from './modules/mailbox/index.js';
 import {
   assertSessionHostStatePaths,
@@ -552,6 +554,16 @@ function channelHasExited(channel: SupervisionChannel): boolean {
  */
 async function channelKillFallback(entry: ActiveContainerEntry, sessionId: string): Promise<void> {
   if (entry.channel.kind === 'spawned') {
+    if (!(await containerProvenGone(entry.containerName))) {
+      try {
+        await killContainerHard(entry.containerName);
+        // eslint-disable-next-line no-catch-all/no-catch-all -- deny: the client is left alone until the container is proven gone
+      } catch (err) {
+        log.warn('docker kill failed for a container', { sessionId, containerName: entry.containerName, err });
+      }
+      // Killing the client frees the claim and the slot, so it waits until the container is gone.
+      if (!(await containerProvenGone(entry.containerName))) return;
+    }
     try {
       entry.channel.process.kill('SIGKILL');
     } catch {
@@ -856,6 +868,30 @@ function getMemoryAdmission(): MemoryAdmissionController<QueuedWake> {
     });
   }
   return memoryAdmission;
+}
+
+/**
+ * Sessions that got a slot from the queue, and when. No further container is ended for one until its runner has shown
+ * itself since, or a wake that cannot start would end them all.
+ */
+const servedFromQueue = new Map<string, { agentGroupId: string; atMs: number }>();
+
+function servedAndNotRunSince(): Set<string> {
+  for (const [sessionId, { agentGroupId, atMs }] of servedFromQueue) {
+    const heartbeat = fs.statSync(heartbeatPath(agentGroupId, sessionId), { throwIfNoEntry: false });
+    if (heartbeat && heartbeat.mtimeMs > atMs) servedFromQueue.delete(sessionId);
+  }
+  return new Set(servedFromQueue.keys());
+}
+
+/** Whether ending this container would start a queued wake that the stops under way do not already make room for. */
+export function slotWouldStartQueuedWake(sessionId: string): boolean {
+  if (!memoryAdmission || isStopUnfinished(sessionId)) return false;
+  const leaving = getStorageProtectedSessionIds().filter(isStopUnfinished);
+  const served = servedAndNotRunSince();
+  return (
+    memoryAdmission.admittedAfter([...leaving, sessionId], served) > memoryAdmission.admittedAfter(leaving, served)
+  );
 }
 
 function releaseMemoryReservation(sessionId: string): void {
@@ -1232,6 +1268,7 @@ function startReservedWake(queued: QueuedWake): Promise<boolean> {
   const existing = wakePromises.get(session.id);
   if (existing) return existing;
 
+  servedFromQueue.set(session.id, { agentGroupId: session.agent_group_id, atMs: Date.now() });
   return trackWake(session.id, async () => {
     // The queue wait is unbounded: re-read before spending the slot, and release the reservation on a bail.
     const dequeued = await refreshActiveSession(session, 'memory-admission-dequeue');
@@ -1833,6 +1870,8 @@ async function spawnContainer(
 
     log.info('Spawning container', { sessionId: session.id, agentGroup: agentGroup.name, containerName });
 
+    await openInboxForNextContainer(session);
+
     // THE CROSS-PROCESS SPAWN FENCE: winning the claim licenses touching this session's runtime state (the heartbeat
     // clear below included).
     const claimIncarnation = await claimSessionRun(session.id, containerName);
@@ -1966,6 +2005,24 @@ async function spawnContainer(
   } finally {
     if (!codexLeasesHeld) await releaseCodexLoginLeases(codexLeases);
   }
+}
+
+/**
+ * A closed inbox names a container the host was stopping, and opens only once that one is proven gone. Asked by name:
+ * its `docker run` client can exit before it does, which releases the claim that would show it.
+ */
+async function openInboxForNextContainer(session: Session): Promise<void> {
+  const inMailbox = <T>(act: (mailbox: NanoclawMailboxSession) => T): Promise<T | undefined> =>
+    withExistingMailboxSession(session.agent_group_id, session.id, act);
+  const leaving = await inMailbox((mailbox) => mailbox.inboxClosedFor());
+  if (!leaving) return;
+  if (!(await containerProvenGone(leaving))) {
+    await stopUnadoptable(leaving, 'its session has a closed inbox and needs a new container', session.id);
+    if (!(await containerProvenGone(leaving))) {
+      throw new Error(`container ${leaving} was stopped for this session but is not proven gone — spawn will retry`);
+    }
+  }
+  await inMailbox((mailbox) => mailbox.openInbox());
 }
 
 /**
@@ -2128,8 +2185,29 @@ function settleUnexpectedExit(sessionId: string, containerName: string): boolean
 const stopsInFlight = new Set<string>();
 
 export function isContainerStopping(sessionId: string): boolean {
-  const name = activeContainers.get(sessionId)?.containerName ?? pendingHolds.get(sessionId)?.containerName ?? null;
+  const name = supervisedContainerName(sessionId);
   return name !== null && stopsInFlight.has(name);
+}
+
+/** From the stop request to the container's exit, which frees its reservation; the stop command can return earlier. */
+export function isStopUnfinished(sessionId: string): boolean {
+  const name = supervisedContainerName(sessionId);
+  return name !== null && hostStoppedContainers.has(name);
+}
+
+/** Its intent and exit work stand from the first request. */
+function repeatUnfinishedStop(sessionId: string, containerName: string): void {
+  if (stopsInFlight.has(containerName)) return;
+  log.warn('Repeating a stop — its container is still there', { sessionId, containerName });
+  const entry = activeContainers.get(sessionId);
+  const hold = pendingHolds.get(sessionId);
+  if (entry) issueTrackedStop(entry, sessionId);
+  else if (hold)
+    runStopInFlight(containerName, () => stopPendingSurvivorRuntime(sessionId, hold, containerName, 'repeated stop'));
+}
+
+function supervisedContainerName(sessionId: string): string | null {
+  return activeContainers.get(sessionId)?.containerName ?? pendingHolds.get(sessionId)?.containerName ?? null;
 }
 
 function runStopInFlight(containerName: string, stop: () => Promise<void>): void {
@@ -2237,7 +2315,8 @@ export interface StartupReconciliation {
 /**
  * Stop the containers this host supervises (adopted or spawned, and survivors held pending a claim) whose session
  * row or agent group no longer exists. The per-session sweep fans out over `getActiveSessions()`, so a deleted row
- * is never visited and its container would run until the idle ceiling or the next host restart. A session with a
+ * is never visited and its container would run until the idle ceiling or the next host restart. A stop that was asked
+ * for and has not ended its container is repeated here, whatever state the session is in. A session with a
  * wake in flight is left for the next tick: its row was read by the spawn path and it is registered only after
  * that read.
  */
@@ -2251,6 +2330,10 @@ export async function stopOrphanedSessions(): Promise<number> {
   ];
   for (const [sessionId, listedName] of supervised) {
     if (wakePromises.has(sessionId) || pendingKills.has(sessionId)) continue;
+    if (listedName !== null && isStopUnfinished(sessionId)) {
+      repeatUnfinishedStop(sessionId, listedName);
+      continue;
+    }
     const session = await getSession(sessionId);
     if (session && (await getAgentGroup(session.agent_group_id))) continue;
     // A survivor held on an inventory failure has no name to stop by; re-list it first, and leave it for a later
@@ -2538,7 +2621,7 @@ export async function resolvePendingSurvivor(sessionId: string): Promise<'runnin
   if (hold?.containerName) return 'running';
   let listed: InstallContainerScope | undefined;
   try {
-    listed = (await adoptionListing()).find((container) => container.sessionId === sessionId);
+    listed = (await adoptionListing(RUNTIME_QUERY_TIMEOUT_MS)).find((container) => container.sessionId === sessionId);
   } catch (err) {
     log.warn('Could not re-list an unlisted pending survivor', { sessionId, err });
     return 'unknown';
@@ -2574,7 +2657,8 @@ async function containerProvenGone(containerName: string): Promise<boolean> {
 }
 
 /** Replaceable for tests; `adoptRunningSessions` pins it so the wake-path retry re-lists through the same source. */
-let adoptionListing: () => InstallContainerScope[] | Promise<InstallContainerScope[]> = listInstallContainersWithScope;
+let adoptionListing: (timeoutMs?: number) => InstallContainerScope[] | Promise<InstallContainerScope[]> =
+  listInstallContainersWithScope;
 
 /** `docker wait` against an unreachable daemon exits at once, so a re-arm without this pause would spin. */
 const ADOPTED_WAITER_REARM_MS = 5_000;
@@ -2797,6 +2881,16 @@ async function adoptRunningSession(
     return { outcome: 'pending' };
   };
   if (!hold.lease) return pending();
+  let leaving: boolean;
+  try {
+    leaving =
+      (await withExistingMailboxSession(session.agent_group_id, session.id, (mailbox) => mailbox.inboxClosedFor())) ===
+      containerName;
+    // eslint-disable-next-line no-catch-all/no-catch-all -- deny: a container whose inbox cannot be read is not adopted
+  } catch (err) {
+    log.warn("Could not read an unadopted session's inbox — retrying on wake", { sessionId: session.id, err });
+    return pending();
+  }
   // Claim next: only a container this host claimed may be stopped for local admission pressure.
   let claimIncarnation: number | null;
   try {
@@ -2817,7 +2911,13 @@ async function adoptRunningSession(
     return pending();
   }
   let refusal: string | undefined;
-  if (!hold.fits) {
+  if (leaving) {
+    refusal = 'was already being stopped';
+    log.info('Adoption refused — the last host was stopping this idle container; stopping it', {
+      sessionId: session.id,
+      containerName,
+    });
+  } else if (!hold.fits) {
     refusal = 'does not fit the memory admission budget';
     log.warn('Adoption refused — the container does not fit the memory admission budget; stopping it', {
       sessionId: session.id,
@@ -2842,10 +2942,13 @@ async function adoptRunningSession(
   if (refusal) {
     const stopped = await stopUnadoptable(containerName, refusal, session.id);
     if (!stopped || !(await containerProvenGone(containerName))) {
+      hostStoppedContainers.add(containerName);
       log.warn(
-        hold.fits
-          ? 'VPN survivor is not proven gone — keeping its claim and retrying on wake'
-          : 'Adoption refused for memory but the container is not proven gone — keeping its claim and retrying on wake',
+        leaving
+          ? 'A container the last host was stopping is not proven gone — keeping its claim and retrying on wake'
+          : hold.fits
+            ? 'VPN survivor is not proven gone — keeping its claim and retrying on wake'
+            : 'Adoption refused for memory but the container is not proven gone — keeping its claim and retrying on wake',
         { sessionId: session.id, containerName, stopIssued: stopped },
       );
       return pending();
@@ -2945,7 +3048,7 @@ async function holdUnlistedSurvivor(sessionId: string): Promise<void> {
  */
 export async function adoptRunningSessions(
   deps: {
-    list?: () => InstallContainerScope[] | Promise<InstallContainerScope[]>;
+    list?: (timeoutMs?: number) => InstallContainerScope[] | Promise<InstallContainerScope[]>;
     /** The door's survivable partition: when given, THE candidate set; a listed container outside it is stopped. */
     survivableSessionIds?: ReadonlySet<string> | readonly string[];
     /**
@@ -3008,6 +3111,7 @@ export async function adoptRunningSessions(
       sessionId: session.id,
       why,
     });
+    hostStoppedContainers.add(container.name);
     await holdAsPending(session, container);
     observePending(session.id);
     counts.pendingClaim += 1;
@@ -3093,7 +3197,10 @@ export async function adoptRunningSessions(
  * refused claim or an unlistable runtime THROWS, so no spawn happens and the sweep retries.
  */
 async function retryPendingAdoption(session: Session): Promise<boolean> {
-  const survivor = (await adoptionListing()).find((container) => container.sessionId === session.id);
+  // Bounded, unlike boot's: a listing that hangs would hold this wake, and with it every later one.
+  const survivor = (await adoptionListing(RUNTIME_QUERY_TIMEOUT_MS)).find(
+    (container) => container.sessionId === session.id,
+  );
   if (!survivor) {
     await releasePendingHold(session.id);
     log.info('Pending adoption cleared — the container is gone, a fresh spawn is correct', {
@@ -3102,12 +3209,11 @@ async function retryPendingAdoption(session: Session): Promise<boolean> {
     return false;
   }
   const fresh = await refreshActiveSession(session, 'pending-adoption');
-  if (!fresh) {
+  const stopFailed = isStopUnfinished(session.id) && !isContainerStopping(session.id);
+  if (!fresh || stopFailed) {
     // Ownership is dropped only once the stop is proven; otherwise it stays pending for the next wake.
-    if (
-      !(await stopUnadoptable(survivor.name, 'session cannot take a wake', session.id)) ||
-      !(await containerProvenGone(survivor.name))
-    ) {
+    const why = stopFailed ? 'it was already asked to stop' : 'session cannot take a wake';
+    if (!(await stopUnadoptable(survivor.name, why, session.id)) || !(await containerProvenGone(survivor.name))) {
       throw new Error(`session ${session.id} has a running container that could not be stopped — not spawning`);
     }
     await releasePendingHold(session.id);
@@ -3130,6 +3236,8 @@ async function retryPendingAdoption(session: Session): Promise<boolean> {
  * every bookkeeping-only kill at the next boot. Not awaited because `killContainer` must stay synchronous.
  */
 function recordStopIntent(sessionId: string, intent: StopIntent): void {
+  // A repeated plain stop doesn't take back the restart somebody asked for since the first one.
+  if (intent === 'stop' && respawnIntents.has(sessionId) && isStopUnfinished(sessionId)) return;
   if (intent === 'respawn_after_stop') respawnIntents.set(sessionId, ++respawnIntentSeq);
   else respawnIntents.delete(sessionId);
   void shadowWrite('stop-intent', () => setStopIntent(sessionId, intent, new Date().toISOString()));

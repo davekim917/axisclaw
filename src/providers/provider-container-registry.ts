@@ -165,6 +165,15 @@ export function providerChannelDefaultEnv(
   return registry.get(name)?.capabilities.channelDefaultEnv;
 }
 
+/**
+ * Whether the provider's runner holds the session's busy flag while background commands or sub-agents outlive the
+ * turn. The built-in Claude provider registers no config, so it is named here; null is a container whose provider this
+ * host does not know.
+ */
+export function providerReportsBackgroundWork(name: string | null): boolean {
+  return name === 'claude';
+}
+
 export function listProviderContainerConfigNames(): string[] {
   return [...registry.keys()];
 }

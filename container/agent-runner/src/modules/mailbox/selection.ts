@@ -51,6 +51,20 @@ function activeRepositoryMountBarrier(db: ReturnType<typeof openInboundDb>): str
   }
 }
 
+/** The host closed the inbox to stop this container: nothing more may begin here, the next container reads the rows. */
+export function inboxIsClosed(): boolean {
+  const inbound = openInboundDb();
+  try {
+    return inbound.prepare('SELECT 1 FROM inbox_closed').get() !== null;
+  } catch (error) {
+    // A session DB from before the table cannot be closed.
+    if (error instanceof Error && /no such table: inbox_closed/i.test(error.message)) return false;
+    throw error;
+  } finally {
+    inbound.close();
+  }
+}
+
 /** Fresh, host-visible read used at both outer and active-query admission seams. */
 export function getActiveRepositoryMountBarrier(): string | null {
   const inbound = openInboundDb();

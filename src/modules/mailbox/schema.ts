@@ -206,4 +206,7 @@ export function ensureNanoclawInboundSchema(db: Database.Database): void {
   migrateMessagesInTable(db);
   migrateSessionRoutingTable(db);
   migrateDeliveredTable(db);
+  db.exec(
+    'CREATE TABLE IF NOT EXISTS inbox_closed (id INTEGER PRIMARY KEY CHECK (id = 1), container_name TEXT NOT NULL)',
+  );
 }

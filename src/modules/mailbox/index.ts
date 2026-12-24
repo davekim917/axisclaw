@@ -46,13 +46,16 @@ import {
   type RepoIngressReleaseResult,
 } from './ops/fence.js';
 import {
+  closeInboxIf,
   inboundHasMessage,
+  inboxClosedFor,
   insertDeferredMessageWithContextIfNew,
   withdrawUnconsumedWake,
   insertMessageIfNew,
   insertMessageWithContext,
   insertMessageWithContextIfNew,
   nextEvenSeq,
+  openInbox,
   readSessionRouting,
   replaceDestinations,
   runInsertMessage,
@@ -160,6 +163,7 @@ import {
 } from './ops/recall.js';
 import {
   clearWorkContinuation,
+  hasUnreadableWorkRecord,
   readContinuationPresence,
   readTaskListInFlight,
   readWorktreeInFlight,
@@ -323,6 +327,10 @@ export interface NanoclawMailboxSession extends MailboxSession {
   insertMessageWithContext(trigger: MessageInsert, context: MessageInsert | null): void;
   insertMessageWithContextIfNew(trigger: MessageInsert, context: MessageInsert | null): boolean;
   insertDeferredMessageWithContextIfNew(message: MessageInsert): boolean;
+  /** Before a stop: true when `idle` held and the runner takes no more rows. Only the next container's start reopens it. */
+  closeInboxIf(containerName: string, idle: () => boolean): boolean;
+  inboxClosedFor(): string | null;
+  openInbox(): void;
   /**
    * Withdraw an `on_wake` row and its recall partner only on proof no container
    * could have claimed it. `containerOwnsOutbound` must be a LIVE probe: it is
@@ -499,6 +507,8 @@ export interface NanoclawMailboxSession extends MailboxSession {
   clearWorkContinuation(): ContinuationPresence | null;
   readWorktreeInFlight(): WorktreeInFlight | null;
   readTaskListInFlight(): TaskListInFlight | null;
+  /** The two readers above answer null for a record they cannot read; true tells that apart from none. */
+  hasUnreadableWorkRecord(): boolean;
   readStateSeq(key: StateSeqKey): number | null;
   readOutboundSeq(messageId: string): number | null;
   readMaxOutboundSeq(): number | null;
@@ -552,6 +562,7 @@ type NanoclawOutboundRead = Pick<
   | 'readRepositoryMountBarrierAck'
   | 'readWorktreeInFlight'
   | 'readTaskListInFlight'
+  | 'hasUnreadableWorkRecord'
   | 'readContinuationPresence'
   | 'readStateSeq'
   | 'readOutboundSeq'
@@ -707,6 +718,7 @@ function composeOutboundOps(
     // never create.
     readWorktreeInFlight: () => readOutbound(null, readWorktreeInFlight),
     readTaskListInFlight: () => readOutbound(null, readTaskListInFlight),
+    hasUnreadableWorkRecord: () => readOutbound(false, hasUnreadableWorkRecord),
     readStateSeq: (key: StateSeqKey) => readOutbound(null, (outbound) => readStateSeq(outbound, key)),
     readOutboundSeq: (id: string) => readOutbound(null, (outbound) => readOutboundSeq(outbound, id)),
     readMaxOutboundSeq: () => readOutbound(null, readMaxOutboundSeq),
@@ -860,6 +872,9 @@ function forkOps(
     insertMessageWithContext: (trigger, context) => insertMessageWithContext(inbound, trigger, context),
     insertMessageWithContextIfNew: (trigger, context) => insertMessageWithContextIfNew(inbound, trigger, context),
     insertDeferredMessageWithContextIfNew: (message) => insertDeferredMessageWithContextIfNew(inbound, message),
+    closeInboxIf: (containerName, idle) => closeInboxIf(inbound, containerName, idle),
+    inboxClosedFor: () => inboxClosedFor(inbound),
+    openInbox: () => openInbox(inbound),
     withdrawUnconsumedWake: (messageId, containerOwnsOutbound) =>
       withdrawUnconsumedWake(inbound, messageId, () => {
         // Ownership first: an owning container can write a claim between an ack

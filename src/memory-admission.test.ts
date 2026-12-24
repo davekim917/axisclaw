@@ -108,6 +108,38 @@ describe('MemoryAdmissionController', () => {
     expect(admission.isQueued('scheduled')).toBe(true);
   });
 
+  it('tells how many queued requests start once some containers have left', () => {
+    const none = new Set<string>();
+    const admission = new MemoryAdmissionController<string>(8192);
+    admission.request('first', 4096, 'first');
+    admission.request('second', 4096, 'second');
+    expect(admission.admittedAfter(['first'], none)).toBe(0);
+
+    admission.request('nightly', 2048, 'nightly', 'scheduled');
+    admission.request('large', 6144, 'large');
+    expect(admission.admittedAfter([], none)).toBe(0);
+    // The person's request is the head and does not fit yet; the smaller scheduled one may not pass it.
+    expect(admission.admittedAfter(['first', 'not-admitted'], none)).toBe(0);
+    expect(admission.admittedAfter(['first', 'second'], none)).toBe(2);
+  });
+
+  it('does not count a queued request that gave its last slot back, but still lets it hold up the ones behind it', () => {
+    const admission = new MemoryAdmissionController<string>(4096);
+    admission.request('first', 2048, 'first');
+    admission.request('second', 2048, 'second');
+    admission.request('failed', 2048, 'failed');
+    expect(admission.admittedAfter(['first'], new Set(['failed']))).toBe(0);
+    admission.request('waiting', 2048, 'waiting');
+    expect(admission.admittedAfter(['first'], new Set(['failed']))).toBe(1);
+
+    const blocked = new MemoryAdmissionController<string>(4096);
+    blocked.request('first', 2048, 'first');
+    blocked.request('second', 2048, 'second');
+    blocked.request('failed', 4096, 'failed');
+    blocked.request('waiting', 2048, 'waiting');
+    expect(blocked.admittedAfter(['first'], new Set(['failed']))).toBe(0);
+  });
+
   it('test_memory_admission_rejects_request_above_budget', () => {
     const admission = new MemoryAdmissionController<string>(4096);
 

@@ -22,6 +22,7 @@ import {
   getActiveRepositoryMountBarrier,
   releaseProcessingClaims,
   retainCompleteRecallUnits,
+  inboxIsClosed,
   selectPendingRows,
   type PendingSelectionDiagnostics,
   type PendingSelectionOptions,
@@ -181,7 +182,10 @@ export class NanoclawAgentMailbox extends SqliteAgentMailbox {
     isFirstPoll: boolean,
     options?: PendingSelectionOptions,
   ): NanoclawInboundMessage[] {
-    return selectPendingRows(limit, isFirstPoll, undefined, options).flatMap((row) => {
+    const rows = selectPendingRows(limit, isFirstPoll, undefined, options);
+    // Asked after the read: a row written after the host closed the inbox is then never taken.
+    if (rows.length > 0 && inboxIsClosed()) return [];
+    return rows.flatMap((row) => {
       const message = parseInboundMessage(row);
       return message ? [message] : [];
     });

@@ -28,7 +28,7 @@ import {
   containerIdentityFor,
   getActiveContainerSessionIds,
   isContainerRunning,
-  isContainerStopping,
+  isStopUnfinished,
   containerOwnsOutbound,
   type ContainerIdentity,
 } from './container-runner.js';
@@ -589,6 +589,7 @@ export const SWEEP_DUTY_INVENTORY: Readonly<Record<string, string>> = {
   FORK17: 'codex-plugin-snapshots',
   FORK18: 'mcp-oauth-pages',
   FORK19: 'continuation-alerts',
+  FORK20: 'idle-slot-handover',
   S2: 'processing-ack-sync',
   S3: 'stale-pending-expiry',
   S4: 'pre-wake-orphan-claim-reset',
@@ -973,6 +974,16 @@ function getLastOutboundAtMs(mailbox: NanoclawMailboxSession): number | null {
   return Number.isNaN(ms) ? null : ms;
 }
 
+export function observeContainer(mailbox: NanoclawMailboxSession, sessionId: string): ContainerObservation {
+  return {
+    containerState: mailbox.getContainerState(),
+    processingClaimCount: mailbox.getProcessingClaimRows().length,
+    lastOutboundAtMs: getLastOutboundAtMs(mailbox),
+    lastInboundAtMs: getLastInboundAtMs(mailbox),
+    containerIdentity: containerIdentityFor(sessionId),
+  };
+}
+
 /** Unreadable sessions take the quiet backoff too, but are counted so the tick can report them. */
 let unreadableSessions: { sessionId: string; reason: string }[] = [];
 function skipUnreadable(sessionId: string, reason: string): number {
@@ -1098,18 +1109,12 @@ async function sweepSession(session: Session, tick: SweepTickContext): Promise<n
       observed =
         (await ctx.run((m) =>
           // Carries its own duty identifier so a throw logs with `duty` and `window`.
-          runDutyBody(DRIVER_OBSERVE_DUTY, 'session:observe', () => ({
-            containerState: m.getContainerState(),
-            processingClaimCount: m.getProcessingClaimRows().length,
-            lastOutboundAtMs: getLastOutboundAtMs(m),
-            lastInboundAtMs: getLastInboundAtMs(m),
-            containerIdentity: containerIdentityFor(session.id),
-          })),
+          runDutyBody(DRIVER_OBSERVE_DUTY, 'session:observe', () => observeContainer(m, session.id)),
         )) ?? null;
 
-      // W4: session:health, EXCLUSIVE, nothing open. Skipped while a host stop is in flight: the container is already
-      // going, and a second kill from a health duty would attach its exit work a second time.
-      if (observed && !isContainerStopping(session.id)) {
+      // W4: session:health, EXCLUSIVE, nothing open. Skipped once the host asked for a stop: it is repeated until the
+      // container is gone, and a second kill from a health duty would attach its exit work a second time.
+      if (observed && !isStopUnfinished(session.id)) {
         window = 'session:health';
         await runExclusiveSessionPhase(ctx, 'session:health');
       }

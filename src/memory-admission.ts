@@ -39,6 +39,23 @@ export class MemoryAdmissionController<T> {
     return this.queue.length;
   }
 
+  /**
+   * How many queued requests would start, in queue order, once `leaving` have released their reservations. One in
+   * `alreadyServed` isn't counted, and its room goes to the next: it had a slot before and gave it back.
+   */
+  admittedAfter(leaving: Iterable<string>, alreadyServed: ReadonlySet<string>): number {
+    let freeMb = this.budgetMb - this.reservedMb;
+    for (const id of leaving) freeMb += this.reservations.get(id) ?? 0;
+    let admitted = 0;
+    for (const entry of this.orderedQueue()) {
+      if (entry.requestMb > freeMb) break;
+      if (alreadyServed.has(entry.id)) continue;
+      freeMb -= entry.requestMb;
+      admitted++;
+    }
+    return admitted;
+  }
+
   isQueued(id: string): boolean {
     return this.queuedIds.has(id);
   }

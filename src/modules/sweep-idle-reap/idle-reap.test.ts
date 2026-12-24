@@ -534,7 +534,7 @@ describe('the idle reaps win over ceiling enforcement in the exclusive chain', (
       lastInboundAtMs?: number | null;
     }): SweepSessionContext {
       return {
-        session: { id: 'sess-direct', thread_id: overrides.threadId ?? null } as unknown,
+        session: { id: 'sess-direct', agent_group_id: 'ag-1', thread_id: overrides.threadId ?? null } as unknown,
         plan: {
           dueCount: overrides.dueCount ?? 0,
           workContinuation: overrides.continuation ?? (overrides.hasContinuation ? { id: 'c1' } : null),
