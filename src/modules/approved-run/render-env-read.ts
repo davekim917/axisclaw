@@ -9,7 +9,9 @@ import { ALLOW, DENY, defineGuardedAction } from '../../guard/index.js';
 import { log } from '../../log.js';
 import type { Session } from '../../types.js';
 import { renderApiFor, type RenderApi } from './render-api.js';
+import type { SettingBefore } from './asks.js';
 import { maskKey, showEnvValue } from './render-mask.js';
+import { callsOf, type RenderClassification } from './render-request.js';
 import { ENV_KEY_RE, loadTarget, type RenderTarget } from './targets.js';
 
 const READ_ACTION = 'request_render_env_read';
@@ -57,6 +59,68 @@ async function readServiceEnv(api: RenderApi, service: string, key: string | nul
     cursor = last.cursor;
   }
   return { entries, truncated: true };
+}
+
+const ROUTES_MAX = 100;
+
+/** What a call is about to change held before, for calls that overwrite a setting; null for any other call. */
+async function settingBefore(
+  api: RenderApi,
+  target: RenderTarget,
+  call: RenderClassification,
+  key: Buffer,
+): Promise<SettingBefore | null> {
+  const id = call.resource as string;
+  if (call.op === 'routes') {
+    const res = await api('GET', `/v1/services/${id}/routes?limit=${ROUTES_MAX}`);
+    if (res.status !== 200 || !Array.isArray(res.body)) return { unreadable: `Render answered HTTP ${res.status}` };
+    if (res.body.length >= ROUTES_MAX) return { unreadable: 'there are too many to read at once' };
+    const routes = (res.body as Array<{ route?: Record<string, unknown> } | null>).map((r) => {
+      const { type, source, destination } = r?.route ?? {};
+      return { type, source, destination };
+    });
+    if (routes.some((r) => Object.values(r).some((v) => typeof v !== 'string')))
+      return { unreadable: 'Render listed a route without all its parts' };
+    return { was: JSON.stringify(routes) };
+  }
+  if (call.op === 'auto-deploy') {
+    const res = await api('GET', `/v1/services/${id}`);
+    const s = res.body as { autoDeploy?: unknown; autoDeployTrigger?: unknown } | null;
+    const was = s?.autoDeployTrigger ?? s?.autoDeploy;
+    return res.status === 200 && typeof was === 'string'
+      ? { was }
+      : { unreadable: `Render answered HTTP ${res.status}` };
+  }
+  if (call.op !== 'env-set' && call.op !== 'env-delete') return null;
+  const resource = target.resources[id];
+  const name = call.key as string;
+  if (!resource.plaintextEnv.includes(name)) return { unreadable: 'its value is hidden from the agents' };
+  const res = await api('GET', `/v1/services/${id}/env-vars/${name}`);
+  if (res.status === 404) return { was: null };
+  const value = res.status === 200 ? entryOf(res.body)?.value : undefined;
+  if (value === undefined) return { unreadable: `Render answered HTTP ${res.status}` };
+  const whole = value.length <= 500 && !/[`\r\n]/.test(value) && showEnvValue(resource, name, value, key) === value;
+  return whole ? { was: value } : { unreadable: 'its value holds something the host hides' };
+}
+
+/** settingBefore for one call; a read that fails leaves its setting unreadable. */
+export async function readBefore(target: RenderTarget, call: RenderClassification): Promise<SettingBefore | null> {
+  try {
+    return await settingBefore(await renderApiFor(target.execute.onecliAgent), target, call, maskKey(target.id));
+    // eslint-disable-next-line no-catch-all/no-catch-all -- deny: an unread old value puts the change to a person
+  } catch (err) {
+    return { unreadable: err instanceof Error ? err.message.slice(0, 200) : 'it could not be read' };
+  }
+}
+
+/** readBefore for each call of a request, in order. */
+export async function settingsBefore(
+  target: RenderTarget,
+  c: RenderClassification,
+): Promise<Array<SettingBefore | null>> {
+  const before = [];
+  if (c.tier !== 'deny') for (const call of callsOf(c)) before.push(await readBefore(target, call));
+  return before;
 }
 
 function formatEnvReply(target: RenderTarget, service: string, read: EnvRead, key: Buffer): string {
@@ -114,7 +178,7 @@ registerDeliveryAction(
         service,
         (content.key as string | undefined) ?? null,
       );
-      // eslint-disable-next-line no-catch-all/no-catch-all -- a failed read is reported to the agent, not retried
+      // eslint-disable-next-line no-catch-all/no-catch-all -- refuse: a failed read is reported to the agent, not retried
     } catch (err) {
       return reply(session, `Render env read failed: ${err instanceof Error ? err.message.slice(0, 200) : 'error'}`);
     }

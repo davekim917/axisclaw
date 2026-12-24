@@ -3,7 +3,7 @@ import { createHash } from 'node:crypto';
 import { describe, expect, it } from 'vitest';
 
 import { QUESTION_MAX } from './card.js';
-import { renderCardQuestion, renderResponseForAgent, renderRunReport } from './render-card.js';
+import { oldRoutes, renderCardQuestion, renderResponseForAgent, renderRunReport } from './render-card.js';
 import { maskValue, requestRef } from './render-mask.js';
 import { MAX_CALLS, classifyRenderRequest } from './render-request.js';
 import type { RenderTarget } from './targets.js';
@@ -304,6 +304,95 @@ describe('a batch report', () => {
     ],
   ])('says which calls landed, which is unknown and which were never sent (%#)', (result, text) => {
     expect(renderRunReport(TARGET, 'r-1', SHA, 'Alice', c, result, KEY)).toBe(text);
+  });
+
+  it('opens with "No approval needed" when nobody was asked, and says what each setting held', () => {
+    const set = { method: 'PUT', path: `/v1/services/${SRV}/env-vars/NODE_ENV`, body: { value: 'test' } };
+    const done = { kind: 'ok' as const, status: 200, body: {}, was: 'production' };
+    const one = renderRunReport(TARGET, 'r-1', SHA, null, classifyRenderRequest(TARGET, set), done, KEY);
+    expect(one).toMatch(/^No approval needed\. Acme Render run `r-1`/);
+    expect(one).toContain('`NODE_ENV` was `production`.');
+    const two = renderRunReport(
+      TARGET,
+      'r-1',
+      SHA,
+      null,
+      classifyRenderRequest(TARGET, { calls: [set, set] }),
+      {
+        kind: 'batch',
+        total: 2,
+        results: [
+          { ...done, was: null },
+          { kind: 'failed', status: 422, body: {} },
+        ],
+      },
+      KEY,
+    );
+    expect(two).toContain('`NODE_ENV` was not set before.');
+    expect(two).not.toContain('was `production`');
+  });
+
+  it('gives the agent the old routes only of a call that was sent', () => {
+    const routes = { method: 'PUT', path: `/v1/services/${SRV}/routes`, body: [] };
+    const c = classifyRenderRequest(TARGET, { calls: [routes, routes] });
+    const results = [{ kind: 'unknown' as const, detail: 'no answer', was: '[1]' }];
+    expect(oldRoutes(c, { kind: 'batch', total: 2, results })).toBe(`\n\nRoutes of ${SRV} before: [1]`);
+  });
+
+  it.each<[Record<string, unknown>, string]>([
+    [{ method: 'PUT', path: `/v1/services/${SRV}/env-vars/NODE_ENV`, body: { value: 'test' } }, '"value": "test"'],
+    [{ method: 'PUT', path: `/v1/services/${SRV}/env-vars/KEY`, body: { value: 's3cret' } }, maskValue('s3cret', KEY)],
+    [{ method: 'POST', path: `/v1/services/${SRV}/deploys`, body: { clearCache: 'clear' } }, '"clearCache": "clear"'],
+    [{ method: 'PATCH', path: `/v1/services/${SRV}`, body: { autoDeploy: 'no' } }, '"autoDeploy": "no"'],
+    [{ method: 'POST', path: `/v1/services/${SRV}/custom-domains`, body: { name: 'shop.example' } }, 'shop.example'],
+    [
+      {
+        method: 'PUT',
+        path: `/v1/services/${SRV}/routes`,
+        body: [{ type: 'redirect', source: '/a', destination: '/```b' }],
+      },
+      '"destination": "/ b"',
+    ],
+  ])('says what was sent, masked as on a card (%#)', (request, shown) => {
+    const c = classifyRenderRequest(TARGET, request);
+    expect(c.denyReasons).toEqual([]);
+    const report = renderRunReport(TARGET, 'r-1', SHA, null, c, { kind: 'ok', status: 200, body: null }, KEY);
+    expect(report).toContain(`\nSent:\n\`\`\`\n${request.method} ${request.path}`);
+    expect(report).toContain(shown);
+    expect(report).not.toContain('s3cret');
+  });
+
+  it.each<[unknown, string]>([
+    [null, 'export started, but Render had not listed it after an hour; look in the Render dashboard'],
+    [{ id: 'exp-1', createdAt: '2026-12-20T10:00:00Z', state: 'running' }, 'was not finished after an hour'],
+    [{ id: 'exp-1', createdAt: '2026-12-20T10:00:00Z', state: 'finished' }, 'Render keeps it for seven days'],
+  ])('says what became of a backup (%#)', (body, said) => {
+    const db = 'dpg-aaaaaaaaaaaaaaaaaaaa-a';
+    const target = { ...TARGET, resources: { [db]: { label: 'Acme db', plaintextEnv: [] } } };
+    const c = classifyRenderRequest(target, { method: 'POST', path: `/v1/postgres/${db}/export` });
+    const report = renderRunReport(target, 'r-1', SHA, null, c, { kind: 'ok', status: 200, body }, KEY);
+    expect(report).toContain(said);
+  });
+
+  it('says that nothing was sent when a single call was stopped before it went out', () => {
+    const c = classifyRenderRequest(TARGET, { method: 'DELETE', path: `/v1/services/${SRV}/env-vars/NODE_ENV` });
+    const result = { kind: 'unsent' as const, detail: 'NODE_ENV no longer holds what it held when this was checked' };
+    expect(renderRunReport(TARGET, 'r-1', SHA, null, c, result, KEY)).toMatch(
+      /: nothing was sent, because NODE_ENV no longer holds .*\. A retry is a new proposal\.$/,
+    );
+  });
+
+  it('says that nothing was sent, and why, for a call the run stopped before', () => {
+    const c = classifyRenderRequest(TARGET, {
+      calls: ['A', 'B', 'C'].map((k) => ({ method: 'DELETE', path: `/v1/services/${SRV}/env-vars/${k}` })),
+    });
+    const results = [
+      { kind: 'ok' as const, status: 204, body: null },
+      { kind: 'unsent' as const, detail: 'B no longer holds what it held when this was checked' },
+    ];
+    const report = renderRunReport(TARGET, 'r-1', SHA, null, c, { kind: 'batch', total: 3, results }, KEY);
+    expect(report).toContain('env-vars/B`: not sent, because B no longer holds');
+    expect(report).toContain('a retry is a new proposal for calls 2–3.');
   });
 
   it('names the job each done call started', () => {

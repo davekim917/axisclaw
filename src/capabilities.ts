@@ -325,7 +325,7 @@ function snowflakeSummary(connections: string[], lanes: Array<{ target: string; 
   if (lanes.length === 0) return sql;
   const head = connections.length > 0 ? `SQL: \`snow sql -c ${connections[0]}\`` : 'No SQL connection';
   const lane = lanes[0]!;
-  const full = `${head}; grants/roles/users your role can't do: \`propose_run\` target \`${lane.target}\` runs as ${lane.roles.join('/')} after a card`;
+  const full = `${head}; grants/roles/users your role can't do: \`propose_run\` target \`${lane.target}\` runs as ${lane.roles.join('/')}`;
   return full.length <= ROSTER_USE_CHARS
     ? full
     : `${head}; grants/roles/users your role can't do: \`propose_run\` (targets and roles: get_capabilities)`;
@@ -335,7 +335,7 @@ function snowflakeSummary(connections: string[], lanes: Array<{ target: string; 
 function snowflakeLaneUse(lanes: Array<{ target: string; roles: string[] }>): string {
   const targets = lanes.map((l) => `target \`${l.target}\` runs as ${l.roles.join(', ')}`).join('; ');
   return (
-    `Admin SQL your own connection's role can't run (grants, roles, users, ownership) goes through \`propose_run\`: write the exact SQL to a file and propose it. ${targets}, once a named approver approves the card. ` +
+    `Admin SQL your own connection's role can't run (grants, roles, users, ownership) goes through \`propose_run\`: write the exact SQL to a file and propose it. ${targets}. A revoke, a SHOW, a new role or table, and a grant inside a dev database run at once; access on production, a new login or warehouse, a SELECT, a view or dynamic table, and changed or deleted rows wait for a named approver's card. ` +
     'Begin the file with `USE ROLE <role>;`: every GRANT, REVOKE or ownership move needs one. ' +
     'A privilege error on your own connection ("Insufficient privileges", "Grant not executed", or a role, user, warehouse, integration or share that "does not exist or not authorized") means propose it; never tell anyone it cannot be done before you have. A table or database that does not exist or is not authorized for a read is a data-access question, not a lane case. ' +
     (lanes.some((l) => l.roles.includes('SECURITYADMIN'))
@@ -368,14 +368,16 @@ function renderProdRouting(agentGroupId: string): string {
       const ownDeploys = labels((r, id) => r.deploys !== true && appliesTo('deploy', id));
       const restarts = labels((r, id) => r.restarts === true && appliesTo('restart', id));
       const deploys = labels((r, id) => r.deploys === true && appliesTo('deploy', id));
+      const backups = labels((_, id) => appliesTo('export', id));
       const writes = [
         'An env-var write or delete',
         'a one-off job',
         ...(restarts ? [`a restart of ${restarts}`] : []),
         ...(deploys ? [`a deploy of ${deploys}`] : []),
         'an auto-deploy toggle',
+        ...(backups ? [`a backup of ${backups}`] : []),
       ].join(', ');
-      return ` Production (${names}): your own key is there only for ${ownDeploys ? `deploying ${ownDeploys} and ` : ''}reading status, events and logs, even where Render accepts more from it. ${writes}, a custom domain or routes go through \`propose_render_change\` with target \`${t.id}\` (a named approver approves a card; batch the calls of one decision, such as several jobs, into one request).${jobsBlocked} Env reads go through \`render_env_read\` (secret values masked); for the database use the scoped login in your \`RENDER_PG_URL_*\` variables, never the owner connection string from Render. Deleting, suspending or creating services or databases, and any other setting, are dashboard steps for a human.`;
+      return ` Production (${names}): your own key is there only for ${ownDeploys ? `deploying ${ownDeploys} and ` : ''}reading status, events and logs, even where Render accepts more from it. ${writes}, a custom domain or routes go through \`propose_render_change\` with target \`${t.id}\` (what can be undone is sent at once; an env var, a deploy of a named commit or image and a one-off job wait for a named approver's card; batch the calls of one decision, such as several jobs, into one request).${jobsBlocked} Env reads go through \`render_env_read\` (secret values masked); for the database use the scoped login in your \`RENDER_PG_URL_*\` variables, never the owner connection string from Render. Deleting, suspending or creating services or databases, and any other setting, are dashboard steps for a human.`;
     })
     .join('');
 }

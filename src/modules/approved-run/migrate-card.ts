@@ -1,6 +1,6 @@
 import path from 'node:path';
 
-import { QUESTION_MAX, UNSHOWABLE, listOf } from './card.js';
+import { QUESTION_MAX, UNSHOWABLE, decidedBy, listOf } from './card.js';
 import { changedFiles, type Baseline } from './migrate-drift.js';
 import type { FileOutcome, MigrateRunResult } from './migrate-execute.js';
 import type { MigrateClassification, MigrationEntry, MigrationProposal } from './migrate-request.js';
@@ -119,7 +119,7 @@ export function migrateRunReport(
   approvedBy: string | null,
   result: MigrateRunResult,
 ): string {
-  const head = `Approved by ${approvedBy ?? 'a named approver'}. ${target.label} run \`${runId}\``;
+  const head = `${decidedBy(approvedBy)} ${target.label} run \`${runId}\``;
   if (result.kind === 'refused') return `${head}: nothing ran. ${result.detail}`;
   const lines = p.files.map((f, i) => {
     const step = result.steps[i];

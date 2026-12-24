@@ -344,6 +344,10 @@ export function ranPhrase(ran: number, total: number): string {
   return `steps 1–${ran} of ${total} ran and are committed`;
 }
 
+/** How a report opens: who approved the run, or that nobody had to. */
+export const decidedBy = (approvedBy: string | null): string =>
+  approvedBy ? `Approved by ${approvedBy}.` : 'No approval needed.';
+
 export function runReport(
   target: SnowflakeTarget,
   runId: string,
@@ -351,7 +355,7 @@ export function runReport(
   approvedBy: string | null,
   result: RunResult,
 ): string {
-  const head = `Approved by ${approvedBy ?? 'a named approver'}. ${target.label} run \`${runId}\` (sha256 \`${fileSha.slice(0, 12)}\`)`;
+  const head = `${decidedBy(approvedBy)} ${target.label} run \`${runId}\` (sha256 \`${fileSha.slice(0, 12)}\`)`;
   if (result.kind !== 'done') return `${head}: nothing ran. ${result.detail}`;
   const ran = result.steps.filter((s) => s.outcome.status === 'ok').length;
   const stopped = result.steps.find((s) => s.outcome.status !== 'ok');

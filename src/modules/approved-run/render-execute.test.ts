@@ -66,8 +66,11 @@ function deps(
       if (res instanceof Error) throw res;
       return res;
     },
+    before: async () => null,
+    decidedOn: [],
     holders: async () => opts.holders ?? [EXECUTE.onecliAgent],
     settled: (r) => settled.push(r),
+    sleep: async () => undefined,
     maskKey: KEY,
   };
 }
@@ -79,6 +82,125 @@ beforeEach(() => {
 });
 
 afterEach(() => fs.rmSync(root, { recursive: true, force: true }));
+
+describe('a database export', () => {
+  const DB = 'dpg-aaaaaaaaaaaaaaaaaaaa-a';
+  const target: RenderTarget = { ...TARGET, resources: { [DB]: { label: 'Acme database', plaintextEnv: [] } } };
+  const c = classifyRenderRequest(target, { method: 'POST', path: `/v1/postgres/${DB}/export` });
+  const LINK = 'https://storage.example.com/dump?signature=s3cret';
+  const old = { id: 'exp-old', createdAt: '2026-12-01T00:00:00Z', url: LINK };
+  const fresh = { id: 'exp-new', createdAt: '2026-12-24T05:00:00Z' };
+
+  let looked: string[];
+  let waited: number;
+  beforeEach(() => {
+    looked = [];
+    waited = 0;
+  });
+
+  /** Render's exports: the list before the start, then one answer per look, the last one repeated. */
+  function exporting(before: RenderApiResponse, ...looks: unknown[]): RenderExecuteDeps {
+    let started = false;
+    const base = deps(() => {
+      started = true;
+      return { status: 202, body: null };
+    });
+    return {
+      ...base,
+      sleep: async (ms) => void (waited += ms),
+      api: async (method, p, body) => {
+        if (method !== 'GET' || p === '/v1/users') return base.api(method, p, body);
+        looked.push(p);
+        if (!started) return before;
+        return { status: 200, body: looks.length > 1 ? looks.shift() : looks[0] };
+      },
+    };
+  }
+
+  it('is followed until it is finished, and its link is in neither the result nor the record', async () => {
+    const result = await executeRenderRun(
+      target,
+      c,
+      meta(),
+      exporting({ status: 200, body: [old] }, [old], [old, fresh], [old, { ...fresh, url: LINK }]),
+      root,
+    );
+    expect(result).toEqual({
+      kind: 'ok',
+      status: 202,
+      body: { id: 'exp-new', createdAt: '2026-12-24T05:00:00.000Z', state: 'finished' },
+    });
+    expect(writes).toEqual([`POST /v1/postgres/${DB}/export`]);
+    expect(looked).toEqual(Array(4).fill(`/v1/postgres/${DB}/export`));
+    const dir = path.join(root, 'ag-1--req-1');
+    for (const f of fs.readdirSync(dir))
+      expect(fs.readFileSync(path.join(dir, f), 'utf8'), f).not.toContain('storage.example');
+  });
+
+  it('is reported as still running when it has not finished in an hour', async () => {
+    const result = await executeRenderRun(target, c, meta(), exporting({ status: 200, body: [] }, [fresh]), root);
+    expect(result).toMatchObject({ kind: 'ok', body: { id: 'exp-new', state: 'running' } });
+    expect(waited).toBe(60 * 60 * 1000);
+  });
+
+  it('repeats nothing Render says when it refuses', async () => {
+    const refused = deps(() => ({ status: 400, body: { message: LINK } }));
+    const api: RenderExecuteDeps['api'] = async (method, p, body) =>
+      method === 'GET' && p !== '/v1/users' ? { status: 200, body: [] } : refused.api(method, p, body);
+    const result = await executeRenderRun(target, c, meta(), { ...refused, api }, root);
+    expect(result).toEqual({ kind: 'failed', status: 400, body: null });
+  });
+
+  it('is not started when the list to tell it apart by cannot be read', async () => {
+    const result = await executeRenderRun(target, c, meta(), exporting({ status: 500, body: null }, []), root);
+    expect(result.kind).toBe('unsent');
+    expect(writes).toEqual([]);
+  });
+});
+
+describe('a setting that changes between the decision and its call', () => {
+  const batch = classifyRenderRequest(TARGET, {
+    calls: ['A', 'B', 'C'].map((k) => ({ ...REQUEST, path: REQUEST.path.replace('FEATURE_X', k) })),
+  });
+  const ok = () => ({ status: 200, body: null });
+
+  it('stops the run at that call, and reports what each earlier one replaced', async () => {
+    const held = ['a', 'b', 'a'];
+    const result = await executeRenderRun(
+      TARGET,
+      batch,
+      meta(),
+      {
+        ...deps(ok),
+        before: async () => ({ was: held.shift() ?? null }),
+        decidedOn: [{ was: 'a' }, { was: 'a' }, { was: 'a' }],
+      },
+      root,
+    );
+    expect(result).toEqual({
+      kind: 'batch',
+      total: 3,
+      results: [
+        { kind: 'ok', status: 200, body: null, was: 'a' },
+        { kind: 'unsent', detail: 'B no longer holds what it held when this was checked' },
+      ],
+    });
+    expect(writes).toHaveLength(1);
+  });
+
+  it('stops the run too when the value can no longer be read', async () => {
+    const before = async () => ({ unreadable: 'Render answered HTTP 500' });
+    const result = await executeRenderRun(TARGET, C, meta(), { ...deps(ok), before, decidedOn: [{ was: 'a' }] }, root);
+    expect(result.kind).toBe('unsent');
+    expect(writes).toEqual([]);
+  });
+
+  it('does not stop a run a person decided, which still reports the value read right before', async () => {
+    const before = async () => ({ was: 'b' });
+    const result = await executeRenderRun(TARGET, C, meta(), { ...deps(ok), before }, root);
+    expect(result).toMatchObject({ kind: 'ok', was: 'b' });
+  });
+});
 
 describe('executeRenderRun', () => {
   it('sends the approved request once and reports it settled', async () => {

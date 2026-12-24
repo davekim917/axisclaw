@@ -40,6 +40,8 @@ interface CheckedEntry {
 export interface MigrateClassification {
   tier: 'card' | 'deny';
   denyReasons: string[];
+  /** Why a person decides the list; empty when it runs without a card. Set by the host before the guard reads it. */
+  asks?: string[];
   proposal: MigrationProposal | null;
   branch?: 'develop' | 'main';
   /** One per proposed file, in order. */

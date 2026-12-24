@@ -49,7 +49,7 @@ describe('propose_run', () => {
       reason: 'add a dev reader role',
     });
     expect(result.content[0]?.text).toContain(rows[0].id);
-    expect(result.content[0]?.text).toContain('Nothing has run yet');
+    expect(result.content[0]?.text).toContain('tells you what ran, or that it waits for a named approver');
   });
 
   it('passes the source the agent names to the host for it to check', async () => {
@@ -125,7 +125,7 @@ describe('propose_render_change', () => {
       request: { method: 'PUT', path: '/v1/services/srv-x/env-vars/FLAG', body: { value: 'on' } },
       reason: 'turn the flag on',
     });
-    expect(result.content[0]?.text).toContain('Nothing has been sent yet');
+    expect(result.content[0]?.text).toContain('tells you what it sent, or that it waits for a named approver');
   });
 
   it('sends a batch of calls in the order given, each body only where given', async () => {
@@ -194,7 +194,7 @@ describe('propose_migration', () => {
       },
       reason: 'add tables',
     });
-    expect(result.content[0]?.text).toContain('Nothing has run yet');
+    expect(result.content[0]?.text).toContain('tells you what ran, or that it waits for a named approver');
   });
 
   it('refuses a proposal with no files, and writes nothing', async () => {

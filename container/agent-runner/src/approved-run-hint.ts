@@ -79,7 +79,7 @@ export function approvedRunHint(output: unknown): string | null {
   const routes = lanes.map((l) => `target \`${l.target}\` runs it as ${l.roles.join(', ')}`).join('; ');
   return (
     "Snowflake refused that for your own connection's privileges (if the object exists). That is not a dead end: " +
-    `\`propose_run\` with ${routes}, once a named approver approves the card. ` +
+    `\`propose_run\` with ${routes}; access on production waits for a named approver's card. ` +
     'Write the exact SQL to a file that begins with `USE ROLE <role>;` and propose it before telling anyone this cannot be done. ' +
     'Running as a role the target lists is the normal case; the lane refuses granting a system role or granting anything to one, and a file that names ACCOUNTADMIN or ORGADMIN anywhere, even in a comment.'
   );

@@ -30,6 +30,7 @@ import { log } from '../../log.js';
 import { allowSubprocess, enforceHermeticity } from '../../test-hermeticity.js';
 import type { PendingApproval, Session } from '../../types.js';
 import { resolveChoice } from '../approvals/choices.js';
+import { notifyOwner } from '../../notify-owner.js';
 import { canAnswerApproval } from '../approvals/response-handler.js';
 import { grantRole, revokeRole } from '../permissions/db/user-roles.js';
 import { upsertUser } from '../permissions/db/users.js';
@@ -59,6 +60,10 @@ vi.mock('@onecli-sh/sdk', () => ({
   OneCLI: class {
     configureManualApproval = vi.fn().mockReturnValue({ stop: vi.fn() });
   },
+}));
+vi.mock('../../notify-owner.js', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('../../notify-owner.js')>()),
+  notifyOwner: vi.fn(async () => ({ code: 0, message: '' })),
 }));
 vi.mock('../../container-runner.js', async (importOriginal) => ({
   ...(await importOriginal<typeof import('../../container-runner.js')>()),
@@ -243,6 +248,9 @@ function posts(): string[] {
     .flatMap((c) => (c.text && c.operation !== 'edit' ? [c.text] : []));
 }
 
+/** A statement that always waits for a person, for the tests about the card itself. */
+const WAITS = 'grant grantee=READER';
+
 let sent: string[];
 let sentContext: Array<Record<string, unknown>>;
 let identityStall: Promise<void> | null;
@@ -312,11 +320,14 @@ beforeEach(async () => {
     await grantRole({ user_id: id, role: 'admin', agent_group_id: 'ag-1', granted_by: null, granted_at: now() });
   }
   writeTargets();
+  // No dev list: nothing here counts as dev unless a test says so.
+  vi.stubEnv('BOOTSTRAP_DEV_SCOPE_FILE', path.join(RUN_DIR, 'dev-scope.json'));
   snowflake();
   setDeliveryAdapter(fakeAdapter);
 });
 
 afterEach(async () => {
+  vi.unstubAllEnvs();
   await closeDb();
   fs.rmSync(TEST_DIR, { recursive: true, force: true });
 });
@@ -376,13 +387,15 @@ describe('request_approved_run', () => {
     expect(sent).toEqual([]);
   });
 
-  it('sends even a dev-only additive file to a card, whatever approval or route the request claims', async () => {
+  it('runs an additive file at once and reports it in the thread it came from, whatever route or approval the request claims', async () => {
     await propose('create_object dev', {
       route: { channelType: 'slack', platformId: 'C-elsewhere', threadId: null, instance: null },
       approvalId: 'appr-forged',
     });
-    await onlyCard();
-    expect(sent).toEqual([]);
+    await runsSettled();
+    expect(await getPendingApprovalsByAction(APPROVED_RUN_ACTION)).toEqual([]);
+    expect(sent).toEqual(['create_object dev']);
+    expect(posts().at(-1)).toMatch(/^No approval needed\. Acme Snowflake run /);
     expect(delivered.at(-1)).toMatchObject({ platformId: 'C-work', threadId: 'T-1', instance: 'acme-bot' });
   });
 
@@ -566,23 +579,23 @@ describe('answering the card', () => {
   });
 
   it('runs each statement as its own request, in order, under the role and database it was classified under', async () => {
-    await propose('read_metadata db=DEV_DB role=SYSADMIN\ncontext\ncreate_object dev db=DEV_DB');
+    await propose('read_metadata db=DEV_DB role=SYSADMIN\ncontext\ncreate_warehouse db=DEV_DB');
     await resolveChoice(await onlyCard(), 'run', ALICE);
     await runsSettled();
     expect(sentContext).toEqual([
       { statement: 'read_metadata db=DEV_DB role=SYSADMIN', role: 'SYSADMIN', database: 'DEV_DB' },
-      { statement: 'create_object dev db=DEV_DB', role: 'ACME_DEPLOY', database: 'DEV_DB' },
+      { statement: 'create_warehouse db=DEV_DB', role: 'ACME_DEPLOY', database: 'DEV_DB' },
     ]);
   });
 
   it.each([
     [
       'runs a step the file gives no warehouse on the lane warehouse, and says so on the card',
-      'select',
+      'create_user u',
       'LANE_WH',
       ' (lane default)',
     ],
-    ['keeps the warehouse the file declares over the lane one', 'select wh=FILE_WH', 'FILE_WH', ''],
+    ['keeps the warehouse the file declares over the lane one', 'create_user u wh=FILE_WH', 'FILE_WH', ''],
   ])('%s', async (_name, sql, warehouse, label) => {
     writeTargets({ execute: { ...EXECUTE, warehouse: 'LANE_WH' } });
     await propose(sql);
@@ -595,7 +608,7 @@ describe('answering the card', () => {
 
   it('runs nothing from a card whose stored steps ran on another warehouse than the host would now send', async () => {
     writeTargets({ execute: { ...EXECUTE, warehouse: 'LANE_WH' } });
-    await propose('select');
+    await propose('create_user u');
     const card = await onlyCard();
     const held = JSON.parse(card.payload) as { classification: { statements: Array<Record<string, unknown>> } };
     for (const s of held.classification.statements) {
@@ -849,11 +862,11 @@ describe('a tap while the run is still going', () => {
   it('marks the card answered before the run ends, and a second tap in that window runs nothing more', async () => {
     let release!: () => void;
     statementStall = new Promise((resolve) => (release = resolve));
-    await propose('create_role a', { requestId: 'req-run' });
+    await propose('create_user a', { requestId: 'req-run' });
     const card = await onlyCard();
 
     await resolveChoice(card, 'run', ALICE);
-    await vi.waitFor(() => expect(sent).toEqual(['create_role a']));
+    await vi.waitFor(() => expect(sent).toEqual(['create_user a']));
     expect(fs.existsSync(path.join(runDir, 'finished.json'))).toBe(false);
     expect(await getPendingApprovalsByAction(APPROVED_RUN_ACTION)).toEqual([]);
     expect(edits().at(-1)).toContain('✅ Run it — Alice');
@@ -861,7 +874,7 @@ describe('a tap while the run is still going', () => {
     await resolveChoice(card, 'run', BOB);
     release();
     await runsSettled();
-    expect(sent).toEqual(['create_role a']);
+    expect(sent).toEqual(['create_user a']);
     expect(posts().filter((p) => p.startsWith('Approved by'))).toHaveLength(1);
     expect(edits().filter((e) => e.includes('✅ Run it'))).toHaveLength(1);
   });
@@ -869,7 +882,7 @@ describe('a tap while the run is still going', () => {
   it('a run that throws after its claim still tells the thread and the agent, from its step log', async () => {
     let release!: () => void;
     identityStall = new Promise((resolve) => (release = resolve));
-    await propose('create_role a', { requestId: 'req-run' });
+    await propose('create_user a', { requestId: 'req-run' });
     await resolveChoice(await onlyCard(), 'run', ALICE);
     await vi.waitFor(() => expect(fs.existsSync(path.join(runDir, 'meta.json'))).toBe(true));
     fs.mkdirSync(path.join(runDir, 'log.jsonl'));
@@ -1108,7 +1121,7 @@ describe('data statements', () => {
   });
 
   it('posts no card for a cut VALUES list unless the file is linked where it is merged', async () => {
-    await propose('merge obj=DEV_DB.APP.T actions=INSERT cut=1800');
+    await propose('merge obj=DEV_DB.APP.T actions=DELETE,INSERT cut=1800');
     expect(await getPendingApprovalsByAction(APPROVED_RUN_ACTION)).toEqual([]);
     expect(notes().at(-1)).toContain(
       'a long VALUES list is shown cut, so the card must link the file: propose it again with source { commit, path } for the file merged to develop or main in acme/warehouse',
@@ -1116,7 +1129,7 @@ describe('data statements', () => {
   });
 
   it('links the merged file and states the cut when the source checks out', async () => {
-    const sql = 'merge obj=DEV_DB.APP.T actions=INSERT cut=1800';
+    const sql = 'merge obj=DEV_DB.APP.T actions=DELETE,INSERT cut=1800';
     await proposeMerged(sql);
     const question = (await onlyCard()).question;
     expect(question).toContain(
@@ -1128,7 +1141,7 @@ describe('data statements', () => {
   });
 
   it('ignores a link the agent supplies itself', async () => {
-    await propose('merge obj=DEV_DB.APP.T actions=INSERT cut=1800', {
+    await propose('merge obj=DEV_DB.APP.T actions=DELETE,INSERT cut=1800', {
       sourceLink: { url: 'https://example.test/anything', branch: 'main' },
     });
     expect(await getPendingApprovalsByAction(APPROVED_RUN_ACTION)).toEqual([]);
@@ -1147,7 +1160,7 @@ describe('data statements', () => {
       'is not on develop or main of acme/warehouse',
     ],
   ])('posts no card when %s', async (_name, plant, why) => {
-    const sql = 'merge obj=DEV_DB.APP.T actions=INSERT cut=1800';
+    const sql = 'merge obj=DEV_DB.APP.T actions=DELETE,INSERT cut=1800';
     merged = sql;
     plant();
     await propose(sql, { source: { commit: COMMIT, path: FILE } });
@@ -1201,7 +1214,7 @@ describe('data statements', () => {
         display_name: `${'A'.repeat(40)} ${'#ops '.repeat(8).trim()} @here {{emoji:info}}`,
         created_at: now(),
       });
-      await proposeMerged(`create_view obj=DEV_DB.APP.V replaces '${'x'.repeat(1750)}'`);
+      await proposeMerged(`create_dynamic_table obj=DEV_DB.APP.V replaces '${'x'.repeat(1750)}'`);
       await resolveChoice(await onlyCard(), 'decline', A1);
       const edit = delivered
         .map((d) => JSON.parse(d.content) as { operation?: string; text?: string })
@@ -1215,12 +1228,12 @@ describe('data statements', () => {
     it.each([
       [
         'emoji placeholders Slack expands',
-        `create_view obj=DEV_DB.APP.V replaces '${'{{emoji:info}}'.repeat(110)}'`,
+        `create_dynamic_table obj=DEV_DB.APP.V replaces '${'{{emoji:info}}'.repeat(110)}'`,
         'grant reads',
       ],
       [
         'channel references Slack links',
-        `create_view obj=DEV_DB.APP.V replaces '${'x'.repeat(1700)}'`,
+        `create_dynamic_table obj=DEV_DB.APP.V replaces '${'x'.repeat(1700)}'`,
         `grant reads ${'#ops '.repeat(12)}`,
       ],
     ])(
@@ -1235,7 +1248,7 @@ describe('data statements', () => {
   });
 
   it('posts no card for statements too long to show in full when there is no source to link', async () => {
-    await propose(longData);
+    await propose(`${longData}\n${WAITS}`);
     expect(await getPendingApprovalsByAction(APPROVED_RUN_ACTION)).toEqual([]);
     expect(notes().at(-1)).toContain('too long to show in full on one card, so the card must link the file');
   });
@@ -1311,7 +1324,7 @@ describe('procedures from a verified source', () => {
   });
 
   it('names EXECUTE AS on each procedure a card shows by reference', async () => {
-    const long = `${PROC} ${'x'.repeat(2400)}`;
+    const long = `${PROC} ${'x'.repeat(2400)}\n${WAITS}`;
     await proposeFrom(long);
     const question = (await onlyCard()).question;
     expect(question).toContain('CREATE PROCEDURE DEV_DB.CONFIG.SP_HOLD (OR REPLACE) · EXECUTE AS OWNER · sha256');
@@ -1384,7 +1397,7 @@ describe('procedures from a verified source', () => {
     ['the merged file changed', () => (merged = 'something else')],
     ['the commit left main', () => (onBranch = null)],
   ])('runs nothing on Run it when %s since the card', async (_name, change) => {
-    await proposeFrom(PROC);
+    await proposeFrom(`${PROC}\n${WAITS}`);
     const card = await onlyCard();
     change();
     await resolveChoice(card, 'run', ALICE);
@@ -1395,7 +1408,7 @@ describe('procedures from a verified source', () => {
 
   it('runs a card from a target without verified sources on Run it without fetching its source again', async () => {
     writeTargets({ schemas: ['DEV_DB.APP'], repo: ANALYTICS });
-    const sql = `create_view obj=DEV_DB.APP.V replaces ${'x'.repeat(2600)}`;
+    const sql = `create_dynamic_table obj=DEV_DB.APP.V replaces ${'x'.repeat(2600)}`;
     await proposeFrom(sql, undefined);
     const card = await onlyCard();
     fetchFails = true;
@@ -1405,7 +1418,7 @@ describe('procedures from a verified source', () => {
   });
 
   it('runs nothing on Run it, and says so, when the source cannot be fetched again', async () => {
-    await proposeFrom(PROC);
+    await proposeFrom(`${PROC}\n${WAITS}`);
     const card = await onlyCard();
     fetchFails = true;
     await resolveChoice(card, 'run', ALICE);
@@ -1420,7 +1433,7 @@ describe('procedures from a verified source', () => {
   ])(
     'lets its link stand in only for what it admits: %s beside a procedure still needs showing in full',
     async (_n, line) => {
-      await proposeFrom(`${PROC}\n${line}`);
+      await proposeFrom(`${PROC}\n${line}\n${WAITS}`);
       await refused('too long to show in full on one card; split the file');
     },
   );
@@ -1435,10 +1448,10 @@ describe('procedures from a verified source', () => {
   });
 
   it('runs the procedure on Run it while its source still checks out', async () => {
-    await proposeFrom(PROC);
+    await proposeFrom(`${PROC}\n${WAITS}`);
     await resolveChoice(await onlyCard(), 'run', ALICE);
     await runsSettled();
-    expect(sent).toEqual([PROC]);
+    expect(sent).toEqual([PROC, WAITS]);
   });
 
   it.each([
@@ -1522,7 +1535,7 @@ describe('executing on approval', () => {
 
   it('tells the approver that what a read returns goes back to the agent', async () => {
     snowflake();
-    await propose('read_metadata\ncreate_role a');
+    await propose('read_metadata\ncreate_user a');
     expect((await onlyCard()).question).toContain('stopping at the first failure; what SHOW returns goes to the agent');
   });
 
@@ -1600,12 +1613,12 @@ describe('executing on approval', () => {
 
   it("keeps a run's report queued when the thread post fails, and the next pass posts it without telling the agent twice", async () => {
     snowflake();
-    await propose('create_role a');
+    await propose('create_user a');
     failDeliveries = 1;
     await resolveChoice(await onlyCard(), 'run', ALICE);
     await vi.waitFor(() => expect(failDeliveries).toBe(0));
     await vi.waitFor(() => expect(notes().some((n) => n.includes('step ran and is committed'))).toBe(true));
-    expect(sent).toEqual(['create_role a']);
+    expect(sent).toEqual(['create_user a']);
     expect(posts().filter((p) => p.includes('ran and'))).toEqual([]);
     expect(queued()).toHaveLength(1);
     const toldAgent = () => notes().filter((n) => n.includes('step ran and is committed') || n.includes('steps ran'));
@@ -1742,7 +1755,8 @@ describe('Render targets', () => {
     release();
     await runsSettled();
     expect(sent).toHaveLength(1);
-    expect(posts().at(-1)).toMatch(/^Approved by Alice\. Acme Render run .*: done \(HTTP 200\)\.$/);
+    expect(posts().at(-1)).toMatch(/^Approved by Alice\. Acme Render run .*: done \(HTTP 200\)\.\nSent:\n/);
+    expect(posts().at(-1)).not.toContain('s3cret-new');
   });
 
   it('a named approver who is an admin of the group, not an owner, may answer and run it', async () => {
@@ -1812,7 +1826,8 @@ describe('Render targets', () => {
     await resolveChoice(card, 'run', ALICE);
     await runsSettled();
     expect(sent).toEqual([{ method: 'PUT', path: SET_SECRET.path, body: { value: 's3cret-new' } }]);
-    expect(posts().at(-1)).toMatch(/^Approved by Alice\. Acme Render run .*: done \(HTTP 200\)\.$/);
+    expect(posts().at(-1)).toMatch(/^Approved by Alice\. Acme Render run .*: done \(HTTP 200\)\.\nSent:\n/);
+    expect(posts().at(-1)).not.toContain('s3cret-new');
     expect(notes().at(-1)).not.toContain('s3cret-new');
     await resolveChoice(card, 'run', BOB);
     await runsSettled();
@@ -1919,7 +1934,7 @@ describe('Render targets', () => {
     expect(notes().at(-1)).toContain('resources is invalid');
   });
 
-  it('sends a deploy and a restart a resource opted into exactly as the card showed, and refuses them on one that has not', async () => {
+  it('sends a deploy and a restart a resource opted into at once, without a card, and refuses them on one that has not', async () => {
     const calls = [
       { method: 'POST', path: `/v1/services/${SRV}/deploys`, body: { clearCache: 'clear' } },
       { method: 'POST', path: `/v1/services/${SRV}/restart` },
@@ -1935,14 +1950,171 @@ describe('Render targets', () => {
 
     writeRenderTarget(['ag-1'], 'execute', { label: 'Acme backend', plaintextEnv: [], restarts: true, deploys: true });
     await proposeRender({ calls });
-    const card = await onlyCard();
-    expect(card.question).toContain('clearing the build cache first');
-    expect(card.question).toContain(`POST /v1/services/${SRV}/restart`);
-    await resolveChoice(card, 'run', ALICE);
     await runsSettled();
+    expect(await getPendingApprovalsByAction(APPROVED_RUN_ACTION)).toEqual([]);
+    expect(posts().at(-1)).toMatch(/^No approval needed\. Acme Render run .*: all 2 calls done\./);
     expect(sent).toEqual([
       { method: 'POST', path: calls[0].path, body: { clearCache: 'clear' } },
       { method: 'POST', path: calls[1].path, body: null },
+    ]);
+  });
+
+  const CARD_FREE = { label: 'Acme backend', plaintextEnv: ['NODE_ENV'], cardFreeEnv: ['NODE_ENV'] };
+
+  it('sets an env var without a card only once the resource lists it, and repeats the old value', async () => {
+    const set = { method: 'PUT', path: `/v1/services/${SRV}/env-vars/NODE_ENV`, body: { value: 'test' } };
+    await proposeRender(set);
+    expect(JSON.parse((await onlyCard()).payload).classification.asks).toEqual([
+      'NODE_ENV changes how Acme backend runs',
+    ]);
+    writeRenderTarget(['ag-1'], 'execute', CARD_FREE);
+    await getDb().run('DELETE FROM pending_approvals');
+    const answer = await vi.mocked(renderApiFor)('approved-run-acme-render');
+    let old = { status: 200, body: { key: 'NODE_ENV', value: 'production' } as unknown };
+    vi.mocked(renderApiFor).mockResolvedValue(async (method, p, body) =>
+      method === 'GET' && p.endsWith('/env-vars/NODE_ENV') ? old : answer(method, p, body),
+    );
+    await proposeRender(set);
+    await runsSettled();
+    expect(await getPendingApprovalsByAction(APPROVED_RUN_ACTION)).toEqual([]);
+    expect(sent).toEqual([set]);
+    expect(posts().at(-1)).toMatch(/^No approval needed\..*done \(HTTP 200\)\.\n`NODE_ENV` was `production`\.\nSent:/s);
+
+    old = { status: 500, body: null };
+    await proposeRender(set);
+    await onlyCard();
+    expect(sent).toHaveLength(1);
+  });
+
+  const ROUTE = { type: 'redirect', source: '/a', destination: '/b' };
+  it.each<[string, Record<string, unknown>, string, unknown, unknown, string]>([
+    [
+      'the routes',
+      { method: 'PUT', path: `/v1/services/${SRV}/routes`, body: [] },
+      `/v1/services/${SRV}/routes?limit=100`,
+      [{ route: ROUTE }],
+      [{ route: { ...ROUTE, destination: undefined } }],
+      `Routes of ${SRV} before: ${JSON.stringify([ROUTE])}`,
+    ],
+    [
+      'the auto-deploy switch',
+      { method: 'PATCH', path: `/v1/services/${SRV}`, body: { autoDeploy: 'no' } },
+      `/v1/services/${SRV}`,
+      { autoDeploy: 'yes', autoDeployTrigger: 'checksPass' },
+      {},
+      '`auto-deploy` was `checksPass`.',
+    ],
+  ])(
+    'replaces %s without a card only when it could read all of the old value',
+    async (_n, request, read, whole, part, said) => {
+      const answer = await vi.mocked(renderApiFor)('approved-run-acme-render');
+      let old = part;
+      vi.mocked(renderApiFor).mockResolvedValue(async (method, p, body) =>
+        method === 'GET' && p === read ? { status: 200, body: old } : answer(method, p, body),
+      );
+      await proposeRender(request);
+      await onlyCard();
+      expect(sent).toEqual([]);
+
+      old = whole;
+      await proposeRender(request);
+      await runsSettled();
+      expect(sent).toEqual([request]);
+      expect(notes().at(-1)).toContain(said);
+    },
+  );
+
+  describe('a request that changes one setting twice', () => {
+    const autoDeploy = (value: string) => ({
+      method: 'PATCH',
+      path: `/v1/services/${SRV}`,
+      body: { autoDeploy: value },
+    });
+    const DEPLOY = { method: 'POST', path: `/v1/services/${SRV}/deploys`, body: {} };
+    const CALLS = [autoDeploy('no'), DEPLOY, autoDeploy('yes')];
+
+    /** Render keeps the switch, as a trigger name; `meanwhile` is what somebody else sets it to during the deploy. */
+    async function keepsTheSwitch(meanwhile?: string): Promise<void> {
+      writeRenderTarget(['ag-1'], 'execute', { label: 'Acme backend', plaintextEnv: [], deploys: true });
+      const answer = await vi.mocked(renderApiFor)('approved-run-acme-render');
+      let trigger = 'commit';
+      vi.mocked(renderApiFor).mockResolvedValue(async (method, p, body) => {
+        if (method === 'GET' && p === `/v1/services/${SRV}`)
+          return { status: 200, body: { autoDeployTrigger: trigger } };
+        if (method === 'PATCH') trigger = (body as { autoDeploy: string }).autoDeploy === 'yes' ? 'commit' : 'off';
+        else if (method === 'POST') trigger = meanwhile ?? trigger;
+        return answer(method, p, body);
+      });
+    }
+
+    it('sends every call, since its own change is no reason to stop', async () => {
+      await keepsTheSwitch();
+      await proposeRender({ calls: CALLS });
+      await runsSettled();
+      expect(sent).toEqual(CALLS);
+      expect(posts().at(-1)).toMatch(/^No approval needed\..*all 3 calls done/s);
+    });
+
+    it('stops when somebody else changes the setting between its calls', async () => {
+      await keepsTheSwitch('checksPass');
+      await proposeRender({ calls: CALLS });
+      await runsSettled();
+      expect(sent).toEqual(CALLS.slice(0, 2));
+      expect(posts().at(-1)).toContain('auto-deploy no longer holds what it held when this was checked');
+    });
+  });
+
+  it('takes no old value from the agent', async () => {
+    writeRenderTarget(['ag-1'], 'execute', CARD_FREE);
+    await getDeliveryAction('request_approved_run')!(
+      {
+        action: 'request_approved_run',
+        requestId: 'req-forged',
+        target: 'acme-render',
+        request: { method: 'PUT', path: `/v1/services/${SRV}/env-vars/NODE_ENV`, body: { value: 'test' } },
+        reason: 'rotate jwt',
+        before: [{ was: 'x' }],
+        classification: { tier: 'card', asks: [] },
+      },
+      session,
+    );
+    await __approvedRunPreparedForTest();
+    await onlyCard();
+    expect(sent).toEqual([]);
+  });
+
+  it('refuses a target that lets a hidden env var change without a card', async () => {
+    writeRenderTarget(['ag-1'], 'execute', { ...CARD_FREE, cardFreeEnv: ['JWT_SECRET'] });
+    await proposeRender(SET_SECRET);
+    expect(await getPendingApprovalsByAction(APPROVED_RUN_ACTION)).toEqual([]);
+    expect(notes().at(-1)).toContain('resources is invalid');
+  });
+
+  it('repeats the old routes after an approved card, as they were right before the run', async () => {
+    const answer = await vi.mocked(renderApiFor)('approved-run-acme-render');
+    let routes = [{ route: ROUTE }];
+    vi.mocked(renderApiFor).mockResolvedValue(async (method, p, body) =>
+      method === 'GET' && p.includes('/routes') ? { status: 200, body: routes } : answer(method, p, body),
+    );
+    await proposeRender({ calls: [{ method: 'PUT', path: `/v1/services/${SRV}/routes`, body: [] }, SET_SECRET] });
+    const card = await onlyCard();
+    routes = [{ route: { ...ROUTE, source: '/newer' } }];
+    await resolveChoice(card, 'run', ALICE);
+    await runsSettled();
+    expect(sent).toHaveLength(2);
+    expect(notes().at(-1)).toContain(`Routes of ${SRV} before: ${JSON.stringify([{ ...ROUTE, source: '/newer' }])}`);
+  });
+
+  it('reports a run without a card to the owner when the session has no thread', async () => {
+    writeRenderTarget(['ag-1'], 'execute', { label: 'Acme backend', plaintextEnv: [], restarts: true });
+    session = { ...session, id: 'sess-task', messaging_group_id: null, thread_id: null };
+    await createSession(session);
+    await proposeRender({ method: 'POST', path: `/v1/services/${SRV}/restart` });
+    await runsSettled();
+    expect(sent).toHaveLength(1);
+    expect(posts()).toEqual([]);
+    expect(vi.mocked(notifyOwner).mock.calls).toEqual([
+      [expect.objectContaining({ body: expect.stringMatching(/^No approval needed\. Acme Render run .*\/restart/) })],
     ]);
   });
 
@@ -2347,6 +2519,31 @@ describe('migration targets', () => {
     await proposeMigration(PROPOSAL);
     expect(await getPendingApprovalsByAction(APPROVED_RUN_ACTION)).toHaveLength(0);
     expect(notes().at(-1)).toContain(reason);
+  });
+
+  it('runs nothing on a card older than 24 hours, even when the request would need none by then', async () => {
+    await proposeMigration(PROPOSAL);
+    const card = await cardShown();
+    fs.writeFileSync(
+      path.join(RUN_DIR, 'dev-scope.json'),
+      JSON.stringify({ render: { resources: ['dpg-aaaaaaaaaaaaaaaaaaaa'] } }),
+    );
+    const stale = new Date(Date.now() - 25 * 60 * 60 * 1000).toISOString();
+    await getDb().run('UPDATE pending_approvals SET created_at = ? WHERE approval_id = ?', stale, card.approval_id);
+    await resolveChoice({ ...card, created_at: stale }, 'run', ALICE);
+    expect(applies).toEqual([]);
+    expect(posts().at(-1)).toMatch(/^Nothing ran: this approval no longer covers the request/);
+  });
+
+  it('applies a file to a database on the dev list without a card', async () => {
+    fs.writeFileSync(
+      path.join(RUN_DIR, 'dev-scope.json'),
+      JSON.stringify({ render: { resources: ['dpg-aaaaaaaaaaaaaaaaaaaa'] } }),
+    );
+    await proposeMigration(PROPOSAL);
+    await vi.waitFor(() => expect(posts().at(-1)).toMatch(/^No approval needed\./));
+    expect(applies).toHaveLength(1);
+    expect(await getPendingApprovalsByAction(APPROVED_RUN_ACTION)).toEqual([]);
   });
 
   it('shows the file, database and sha256 on the card, and runs nothing before approval', async () => {

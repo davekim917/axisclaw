@@ -64,6 +64,8 @@ export interface StatementFact {
 
 export interface Classification {
   tier: Tier;
+  /** Why a person decides the file; empty when it runs without a card. Set by the host before the guard reads it. */
+  asks?: string[];
   statements: Array<StatementFact & { tier: Tier | 'none'; why?: string }>;
   denyReasons: string[];
   classifierSha256: string;

@@ -196,6 +196,9 @@ function run(raw: unknown, g: Gateway): Promise<import('./render-execute.js').Re
       api: g.api,
       holders: async () => [LANE],
       settled: () => {},
+      sleep: async () => undefined,
+      before: async () => null,
+      decidedOn: [],
       maskKey: Buffer.alloc(32, 7),
     },
     path.join(env.dir, 'runs'),
@@ -438,6 +441,46 @@ describe('every held write to Render', () => {
     await expectNoCard();
   });
 
+  it("decides a held read of a database's exports, whose answer holds download links: only for the run following its own", async () => {
+    const { armRenderCall, decideRenderWrite, NONCE_HEADER } = await import('./render-job-gate.js');
+    expect(NONCE_HEADER).toBe('X-OneCLI-Batch');
+    const db = 'dpg-aaaaaaaaaaaaaaaaaaaa-a';
+    const entry = {
+      ...TARGET_ENTRY,
+      resources: { ...TARGET_ENTRY.resources, [db]: { label: 'Acme database', plaintextEnv: [] } },
+    };
+    writeTargets([entry]);
+    const { loadTarget } = await import('./targets.js');
+    const target = loadTarget(TARGET_ENTRY.id);
+    if ('error' in target) throw new Error(target.error);
+    const list = `/v1/postgres/${db}/export`;
+    const armed = armRenderCall({
+      runId: 'r-1',
+      targetId: target.id,
+      entrySha: target.entrySha,
+      onecliAgent: TARGET_ENTRY.execute.onecliAgent,
+      method: 'GET',
+      path: list,
+      body: undefined,
+    });
+    const held = (id: string, over: Record<string, unknown> = {}) =>
+      decideRenderWrite({
+        id,
+        method: 'GET',
+        host: 'api.render.com',
+        path: list,
+        agent: { externalId: TARGET_ENTRY.execute.onecliAgent },
+        rawBody: null,
+        batch: { id: armed.nonce },
+        ...over,
+      } as never);
+    expect(held('exp-agent', { agent: { externalId: AGENT }, batch: null })).toBe('deny');
+    expect(held('exp-query', { path: `${list}?limit=1` })).toBe('deny');
+    expect(held('exp-run')).toBe('approve');
+    expect(held('exp-again')).toBe('deny');
+    armed.disarm();
+  });
+
   it('denies an armed call for an operation the target does not allow', async () => {
     const { armRenderCall } = await import('./render-job-gate.js');
     const t = target();
@@ -581,6 +624,9 @@ describe('every held write to Render', () => {
         },
         holders: async () => [LANE],
         settled: () => {},
+        sleep: async () => undefined,
+        before: async () => null,
+        decidedOn: [],
         maskKey: Buffer.alloc(32, 7),
       },
       path.join(env.dir, 'runs'),

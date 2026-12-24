@@ -543,17 +543,20 @@ registerResource({
       },
     },
     restart: {
-      access: 'approval',
+      access: 'open',
+      hostOnlyArgs: ['rebuild'],
       description:
         'Restart containers for a group. Use --id <group-id> [--rebuild] [--message <text>]. ' +
         'From inside a container, --id is auto-filled and only the calling session is restarted. ' +
-        '--rebuild rebuilds the container image first (required for package changes). ' +
+        '--rebuild (host only; install_packages rebuilds by itself) rebuilds the container image first. ' +
         '--message sets an on-wake instruction for the fresh container to act on when it starts — ' +
         'use this when you need to continue after the restart (e.g. verify a new tool works, notify the user). ' +
         'Without --message, the container stops and only starts again on the next user message.',
       handler: async (args, ctx) => {
         const id = (args.id as string) || (ctx.caller === 'agent' ? ctx.agentGroupId : undefined);
         if (!id) throw new Error('--id is required');
+        if (ctx.caller === 'agent' && id !== ctx.agentGroupId)
+          throw new Error('an agent restarts only its own container');
         if (args.rebuild) {
           await buildAgentGroupImage(id);
         }

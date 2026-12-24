@@ -40,6 +40,7 @@ import { closeDb, createAgentGroup, getRawDb, initMigratedTestDb } from '../../d
 import { createSession } from '../../db/sessions.js';
 import { recordDeliveryAttempt } from '../../db/coordination.js';
 import { addDeniedModel } from '../../db/denied-models.js';
+import { killContainer } from '../../container-runner.js';
 import { dispatch } from '../dispatch.js';
 import { applyExclusionPrune, planExclusionPrune } from '../../plugin-exclusion-prune.js';
 import { readContainerConfig } from '../../container-config.js';
@@ -1110,6 +1111,33 @@ describe('groups config update --provider (host-only)', () => {
     );
     expect(host.ok).toBe(true);
     expect(readContainerConfig('p').provider).toBe('codex');
+  });
+});
+
+describe('groups restart from inside a container', () => {
+  beforeEach(async () => {
+    vi.mocked(killContainer).mockClear();
+    await initMigratedTestDb();
+    for (const id of ['ag-self', 'ag-other']) {
+      await createAgentGroup({ id, name: id, folder: id, agent_provider: null, created_at: now() });
+      await ensureContainerConfig(id);
+    }
+  });
+  afterEach(closeDb);
+
+  it('stops the calling session at once, with no approval card, and never another group', async () => {
+    const agent = { caller: 'agent' as const, sessionId: 'sess-1', agentGroupId: 'ag-self', messagingGroupId: 'mg-1' };
+    const own = await dispatch({ id: 'r-own', command: 'groups-restart', args: {} }, agent);
+    expect(own).toMatchObject({ ok: true, data: { restarted: 1 } });
+    const other = await dispatch({ id: 'r-other', command: 'groups-restart', args: { id: 'ag-other' } }, agent);
+    expect(other).toMatchObject({ ok: false, error: { code: 'forbidden' } });
+    const rebuild = await dispatch({ id: 'r-rebuild', command: 'groups-restart', args: { rebuild: true } }, agent);
+    expect(rebuild).toMatchObject({ ok: false, error: { code: 'forbidden' } });
+    getRawDb().prepare("UPDATE container_configs SET cli_scope = 'global' WHERE agent_group_id = 'ag-self'").run();
+    const global = await dispatch({ id: 'r-global', command: 'groups-restart', args: { id: 'ag-other' } }, agent);
+    expect(global).toMatchObject({ ok: false, error: { message: 'an agent restarts only its own container' } });
+    expect(vi.mocked(killContainer).mock.calls.map(([id]) => id)).toEqual(['sess-1']);
+    expect(count('SELECT COUNT(*) AS c FROM pending_approvals')).toBe(0);
   });
 });
 

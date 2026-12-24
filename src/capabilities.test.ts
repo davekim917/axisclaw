@@ -1105,7 +1105,7 @@ describe('buildSessionServicesSnapshot', () => {
         });
         const optedIn = await renderActivation();
         expect(optedIn).toContain(
-          'Production (Initech backend, Initech worker, Initech nightly, Initech db): your own key is there only for deploying Initech worker and reading status, events and logs, even where Render accepts more from it. An env-var write or delete, a one-off job, a restart of Initech backend, a deploy of Initech backend, Initech nightly, an auto-deploy toggle, a custom domain or routes go through `propose_render_change`',
+          'Production (Initech backend, Initech worker, Initech nightly, Initech db): your own key is there only for deploying Initech worker and reading status, events and logs, even where Render accepts more from it. An env-var write or delete, a one-off job, a restart of Initech backend, a deploy of Initech backend, Initech nightly, an auto-deploy toggle, a backup of Initech db, a custom domain or routes go through `propose_render_change`',
         );
 
         write([ag.id], 'execute', { 'srv-aaaaaaaaaaaaaaaaaaaa': { ...backend, deploys: true } });
@@ -1176,7 +1176,7 @@ describe('buildSessionServicesSnapshot', () => {
         ]);
         expect(listed?.retainUnderBudget).toBe(true);
         expect(listed?.summary).toBe(
-          "No SQL connection; grants/roles/users your role can't do: `propose_run` target `initech-snowflake` runs as SECURITYADMIN/SYSADMIN/USERADMIN after a card",
+          "No SQL connection; grants/roles/users your role can't do: `propose_run` target `initech-snowflake` runs as SECURITYADMIN/SYSADMIN/USERADMIN",
         );
         expect(listed?.useFor).toContain('target `initech-snowflake` runs as SECURITYADMIN, SYSADMIN, USERADMIN');
         expect(listed?.useFor).toContain(

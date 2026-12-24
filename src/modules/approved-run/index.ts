@@ -10,6 +10,7 @@ import { cardOverrun } from '../approvals/card-budget.js';
 import { notifyAgent, requestApprovalOutcome } from '../approvals/primitive.js';
 import { getUser } from '../permissions/db/users.js';
 import { resolveUserChannelType } from '../permissions/user-dm.js';
+import { migrationAsks, renderAsks, snowflakeAsks, type SettingBefore } from './asks.js';
 import {
   CARD_OPTIONS,
   RUN_VALUE,
@@ -21,6 +22,7 @@ import {
   runReport,
 } from './card.js';
 import { classify, sha256, type Classification } from './classify.js';
+import { devDatabases, devRenderResources } from './dev-scope.js';
 import { APPROVED_RUN_ACTION, approvedRunExecute } from './guard.js';
 import {
   RunClaimedError,
@@ -36,7 +38,7 @@ import {
 import { deliverQueued, queueReport, type Leg, type Route } from './outbox.js';
 import { sqlApiFor } from './sql-api.js';
 import { renderApiFor } from './render-api.js';
-import { renderCardQuestion, renderResponseForAgent, renderRunReport } from './render-card.js';
+import { oldRoutes, renderCardQuestion, renderResponseForAgent, renderRunReport } from './render-card.js';
 import { executeRenderRun, type RenderRunResult } from './render-execute.js';
 import { maskKey, requestRef } from './render-mask.js';
 import { classificationSha, classifyRenderRequest, type RenderClassification } from './render-request.js';
@@ -66,7 +68,7 @@ import {
   type MigrateTarget,
   type RenderTarget,
 } from './targets.js';
-import './render-env-read.js';
+import { readBefore, settingsBefore } from './render-env-read.js';
 import './token-guard.js';
 
 const REQUEST_ACTION = 'request_approved_run';
@@ -102,6 +104,12 @@ function sendReport(id: string, legs: Leg[]): void {
   queueReport(id, legs);
   void deliverQueued([id]).catch((err) => log.warn('Approved-run report delivery failed', { id, err }));
 }
+
+/** A run's report: to its thread, or to the owner when it came from a session without one, and to the agent. */
+const reportLegs = (route: Route | null, sessionId: string, text: string, forAgent = ''): Leg[] => [
+  route ? { to: 'thread', route, text } : { to: 'owner', title: 'A run from a scheduled task', text },
+  { to: 'agent', sessionId, text: `${text}${forAgent}` },
+];
 
 async function sessionRoute(session: Session): Promise<Route | null> {
   const mg = session.messaging_group_id ? await getMessagingGroup(session.messaging_group_id) : undefined;
@@ -215,6 +223,7 @@ async function precheck(content: Record<string, unknown>, session: Session): Pro
     report(content, session, classification.error);
     return false;
   }
+  classification.asks = snowflakeAsks(classification, devDatabases(target.execute.account));
   snapshots.set(content, target);
   content.sha256 = fileSha;
   content.targetSha = target.entrySha;
@@ -223,8 +232,21 @@ async function precheck(content: Record<string, unknown>, session: Session): Pro
   return true;
 }
 
+/** Nothing counts as dev while the dev list can't be read. */
+function devResources(): ReadonlySet<string> {
+  const dev = devRenderResources();
+  return 'error' in dev ? new Set() : dev;
+}
+
+/** What the settings a fresh request changes held when it was prepared; host-read, so never taken from agent content. */
+const beforeOf = (content: Record<string, unknown>): Array<SettingBefore | null> =>
+  hostReady.has(content) ? (content.before as Array<SettingBefore | null>) : [];
+
 function precheckRender(content: Record<string, unknown>, session: Session, target: RenderTarget): boolean {
   const classification = classifyRenderRequest(target, content.request);
+  if (classification.tier === 'card') {
+    classification.asks = renderAsks(target, classification, devResources(), beforeOf(content));
+  }
   const sha = classificationSha(classification) ?? sha256(JSON.stringify(content.request ?? null));
   if (typeof content.approvalId === 'string' && content.sha256 !== sha) {
     report(content, session, 'the stored request no longer matches the sha256 the card showed');
@@ -288,7 +310,9 @@ function prepare(content: Record<string, unknown>, session: Session, target: App
         if (link && 'error' in link) return report(content, session, link.error);
         sourceLink = link;
       }
-      const payload = { ...content, ...classification, sourceLink, readyFor: target.entrySha };
+      const before =
+        target.kind === 'render' ? await settingsBefore(target, classifyRenderRequest(target, content.request)) : [];
+      const payload = { ...content, ...classification, sourceLink, before, readyFor: target.entrySha };
       hostReady.add(payload);
       await getDeliveryAction(REQUEST_ACTION)!(payload, session);
     })
@@ -314,6 +338,7 @@ async function precheckMigrate(
   const classification = hostReady.has(content)
     ? (content.classification as MigrateClassification)
     : await classifyRequest(target, content.migration);
+  classification.asks = migrationAsks(target.postgresIds, classification, devResources());
   const sha = classification.proposal
     ? proposalSha(classification.proposal)
     : sha256(JSON.stringify(content.migration ?? null));
@@ -434,10 +459,7 @@ async function execute(content: Record<string, unknown>, session: Session): Prom
         sleep: (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
         settled: (settledResult) => {
           const text = runReport(target, runId, fileSha, meta.approvedBy, settledResult);
-          queueReport(`run-${runId}`, [
-            ...(route ? [{ to: 'thread' as const, route, text }] : []),
-            { to: 'agent', sessionId: session.id, text: `${text}${rowsForAgent(settledResult)}` },
-          ]);
+          queueReport(`run-${runId}`, reportLegs(route, session.id, text, rowsForAgent(settledResult)));
         },
       },
     );
@@ -483,6 +505,9 @@ async function executeRender(
     key = maskKey(target.id);
     running = executeRenderRun(target, classification, meta, {
       api: await renderApiFor(target.execute.onecliAgent),
+      before: (call) => readBefore(target, call),
+      decidedOn: beforeOf(content),
+      sleep: (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
       holders: agentsHoldingSecret,
       maskKey: key,
       settled: (settledResult) => {
@@ -495,14 +520,8 @@ async function executeRender(
           settledResult,
           key,
         );
-        queueReport(`run-${meta.runId}`, [
-          ...(route ? [{ to: 'thread' as const, route, text }] : []),
-          {
-            to: 'agent',
-            sessionId: session.id,
-            text: `${text}${renderResponseForAgent(target, classification, settledResult, key)}`,
-          },
-        ]);
+        const forAgent = `${renderResponseForAgent(target, classification, settledResult, key)}${oldRoutes(classification, settledResult)}`;
+        queueReport(`run-${meta.runId}`, reportLegs(route, session.id, text, forAgent));
       },
     });
   } catch (err) {
@@ -541,10 +560,7 @@ async function executeMigrate(
       holders: agentsHoldingSecret,
       settled: (settledResult) => {
         const text = migrateRunReport(target, meta.runId, proposal, meta.approvedBy, settledResult);
-        queueReport(`run-${meta.runId}`, [
-          ...(route ? [{ to: 'thread' as const, route, text }] : []),
-          { to: 'agent', sessionId: session.id, text: `${text}${migrateOutputForAgent(settledResult)}` },
-        ]);
+        queueReport(`run-${meta.runId}`, reportLegs(route, session.id, text, migrateOutputForAgent(settledResult)));
       },
     });
   } catch (err) {
@@ -644,9 +660,11 @@ function renderInterruptedText(
       .flatMap(([step, r]) =>
         r.jobId
           ? [`call ${step} started job \`${r.jobId}\``]
-          : r.deployStarted
-            ? [`call ${step} started a deploy, which goes live or fails in Render`]
-            : [],
+          : r.exportStarted
+            ? [`call ${step} started an export, which finishes in Render`]
+            : r.deployStarted
+              ? [`call ${step} started a deploy, which goes live or fails in Render`]
+              : [],
       );
     const started = starts.length ? ` (${starts.join(', ')})` : '';
     const landed = ran
@@ -672,6 +690,7 @@ function renderInterruptedText(
   if (!ran) {
     return `${head}; its request was not sent or Render refused it, so nothing changed, and a retry is a new proposal.`;
   }
+  if (records.get(1)?.exportStarted) return `${head} after Render accepted its export; the export finishes in Render.`;
   return records.get(1)?.status === 'ok' && records.get(1)?.deployStarted
     ? `${head} after Render accepted its deploy; the deploy started, and it builds and goes live, or fails, in Render.`
     : `${head} after Render accepted its request; it is done.`;
@@ -713,10 +732,7 @@ function closeInterrupted(lead: string, only?: string): void {
               )
             : snowflakeInterruptedText(lead, meta.runId, ran, meta.steps, open, logUnreadable === true);
       // Queued before the run is closed, so a boot that dies in between finds the run still open and queues it again.
-      queueReport(`run-${meta.runId}`, [
-        ...(meta.route ? [{ to: 'thread' as const, route: meta.route as Route, text }] : []),
-        { to: 'agent', sessionId: meta.sessionId, text },
-      ]);
+      queueReport(`run-${meta.runId}`, reportLegs(meta.route as Route | null, meta.sessionId, text));
       markInterrupted(meta.runId, text);
       // eslint-disable-next-line no-catch-all/no-catch-all -- one unreadable record must not stop the others being reported
     } catch (err) {

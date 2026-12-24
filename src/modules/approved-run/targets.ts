@@ -78,6 +78,8 @@ export interface RenderResource {
   label: string;
   /** Env keys whose values may be shown in plaintext, on env reads and on env-write cards; every other value is masked. */
   plaintextEnv: string[];
+  /** Keys of `plaintextEnv` an agent may set or delete without a card. Any other key waits for one outside dev. */
+  cardFreeEnv?: string[];
   /** false: the gateway refuses one-off jobs on this resource, so the lane refuses them before any card. */
   oneOffJobs?: false;
   /** true: the lane may propose restarts of this resource; absent or false refuses them before any card. */
@@ -206,12 +208,15 @@ function parseRender(common: Common, t: Record<string, unknown>): RenderTarget |
     const plaintextEnv =
       Array.isArray(r.plaintextEnv) && r.plaintextEnv.length === 0 ? [] : stringList(r.plaintextEnv, ENV_KEY_RE);
     if (!plaintextEnv) return at('resources');
+    const cardFreeEnv = r.cardFreeEnv === undefined ? undefined : stringList(r.cardFreeEnv, ENV_KEY_RE);
+    if (cardFreeEnv === null || cardFreeEnv?.some((k) => !plaintextEnv.includes(k))) return at('resources');
     if ([r.oneOffJobs, r.restarts, r.deploys].some((f) => f !== undefined && typeof f !== 'boolean')) {
       return at('resources');
     }
     resources[id] = {
       label: r.label.trim(),
       plaintextEnv,
+      ...(cardFreeEnv ? { cardFreeEnv } : {}),
       ...(r.oneOffJobs === false ? { oneOffJobs: false } : {}),
       ...(r.restarts === true ? { restarts: true } : {}),
       ...(r.deploys === true ? { deploys: true } : {}),

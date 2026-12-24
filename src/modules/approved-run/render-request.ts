@@ -25,11 +25,14 @@ export type OpKind =
   | 'auto-deploy'
   | 'domain-add'
   | 'domain-verify'
-  | 'routes';
+  | 'routes'
+  | 'export';
 
 export interface RenderClassification {
   tier: 'card' | 'deny';
   denyReasons: string[];
+  /** Why a person decides it; empty when it runs without a card. Set by the host before the guard reads it. */
+  asks?: string[];
   op: OpKind | null;
   /** The resource the request names, and the env key or domain when the operation has one. */
   resource: string | null;
@@ -45,6 +48,8 @@ export const MAX_CALLS = 20;
 /** OneCLI's held request carries at most 8 KiB of its body, and the gateway gate approves a call by matching all of it. */
 const MAX_BODY_BYTES = 8 * 1024;
 const DOMAIN_RE = /^(?=.{1,253}$)([a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$/;
+/** A database's exports: `POST` starts one, and `GET` lists them, each with a link that downloads it. */
+export const EXPORT_LIST_RE = /^\/v1\/postgres\/([^/?]+)\/export\/?(?:\?|$)/;
 export const WRITE_METHODS: readonly string[] = ['POST', 'PUT', 'PATCH', 'DELETE'];
 /** Characters a path segment may hold; nothing that could re-route the request once a URL parser reads it. */
 const SEGMENT_RE = /^[A-Za-z0-9_.-]+$/;
@@ -189,6 +194,13 @@ const OPS: OpSpec[] = [
     template: ['v1', 'services', '{id}', 'routes'],
     resourcePrefixes: ['srv'],
     body: (b) => (Array.isArray(b) || isPlainObject(b) ? null : 'the body must be a JSON array or object of routes'),
+  },
+  {
+    kind: 'export',
+    method: 'POST',
+    template: ['v1', 'postgres', '{id}', 'export'],
+    resourcePrefixes: ['dpg'],
+    body: noBody,
   },
 ];
 

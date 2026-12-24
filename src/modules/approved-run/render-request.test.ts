@@ -52,6 +52,7 @@ describe('classifyRenderRequest', () => {
       'app.example.com',
     ],
     ['routes', { method: 'PUT', path: `/v1/services/${SRV}/routes`, body: [{ type: 'redirect' }] }, null],
+    ['export', { method: 'POST', path: `/v1/postgres/${DPG}/export` }, null],
   ])('accepts %s and keeps the request exactly as sent', (op, request, key) => {
     const c = classifyRenderRequest(TARGET, request);
     expect(c).toMatchObject({ tier: 'card', op, key, denyReasons: [] });
@@ -65,7 +66,9 @@ describe('classifyRenderRequest', () => {
     ['service create', { method: 'POST', path: '/v1/services', body: { name: 'x' } }],
     ['database delete', { method: 'DELETE', path: `/v1/postgres/${DPG}` }],
     ['database change', { method: 'PATCH', path: `/v1/postgres/${DPG}`, body: { name: 'x' } }],
-    ['database export', { method: 'POST', path: `/v1/postgres/${DPG}/export` }],
+    ['database export of a service', { method: 'POST', path: `/v1/postgres/${SRV}/export` }],
+    ['database export with a body', { method: 'POST', path: `/v1/postgres/${DPG}/export`, body: { name: 'x' } }],
+    ['list of exports', { method: 'GET', path: `/v1/postgres/${DPG}/export` }],
     ['database credentials', { method: 'POST', path: `/v1/postgres/${DPG}/credentials`, body: {} }],
     ['secret file', { method: 'PUT', path: `/v1/services/${SRV}/secret-files/a.pem`, body: { content: 'x' } }],
     ['deploy', { method: 'POST', path: `/v1/services/${SRV}/deploys`, body: {} }],
