@@ -496,12 +496,74 @@ describe('codex-exec.sh', () => {
     ['out of credits (personal wording)', [] as string[], "You're out of credits. Add credits to continue.", {}],
     ['at its spend cap', [] as string[], 'You hit your spend cap set in your workspace. Increase your spend cap to continue.', {}],
     ['out of credits, under --json with another error kind', ['--json'], 'Your workspace is out of credits. Add credits to continue.', { FAKE_LIMIT_KIND: 'other' }],
+    ['on a plan that has ended', [] as string[], 'To use Codex with your ChatGPT plan, upgrade to Plus: https://chatgpt.com/explore/plus.', {}],
+    ['on a plan with no quota, under --json', ['--json'], 'Quota exceeded. Check your plan and billing details.', {}],
   ])('reruns on the next account when the workspace is %s', (_why, flags, limitMessage, extraEnv) => {
     const ctx = setup(['.codex', '.codex-secondary']);
     const r = run(ctx, [...flags, 'review this'], { limited: ['.codex'], limitMessage, extraEnv });
     expect(r.status).toBe(0);
     expect(r.calls.map((c) => c.home)).toEqual(['.codex', '.codex-secondary']);
     expect(r.stdout).toContain(`verdict from ${path.join(ctx.home, '.codex-secondary')}\n`);
+  });
+
+  const REFUSED_LOGIN =
+    'Your access token could not be refreshed because your refresh token was revoked. Please log out and sign in again.';
+
+  it('reruns on the next account when the login is refused, and tries it again on the next run', () => {
+    const ctx = setup(['.codex', '.codex-secondary']);
+    for (const _run of [1, 2]) {
+      fs.rmSync(ctx.log, { force: true });
+      const r = run(ctx, ['review this'], { limited: ['.codex'], limitMessage: REFUSED_LOGIN });
+      expect(r.status).toBe(0);
+      expect(r.calls.map((c) => c.home)).toEqual(['.codex', '.codex-secondary']);
+      expect(r.stderr).toContain('had its Codex login refused; rerunning');
+    }
+  });
+
+  it('in a container, the runner says which accounts rest and in which order they serve, and hears of every refusal', () => {
+    const ctx = setup(['.codex', '.codex-fallback-1', '.codex-fallback-2']);
+    const asked = path.join(ctx.root, 'asked');
+    fs.writeFileSync(
+      path.join(ctx.bin, 'bun'),
+      '#!/usr/bin/env bash\n[[ "$*" == *" /app/src/cli/codex-account.ts "* ]] || exit 9\nhome=$(basename "$4")\n[ $# -eq 4 ] || echo "$home ${*:5}" >>"$ASKED"\nprintf "%s\\n" "$HOME/.codex-fallback-2" "$HOME/.codex-fallback-1" "$HOME/.codex"\n[ "$home" != .codex ] || exit 3\n',
+      { mode: 0o755 },
+    );
+    const r = run(ctx, ['review this'], {
+      limited: ['.codex-fallback-1', '.codex-fallback-2'],
+      limitMessage: REFUSED_LOGIN,
+      extraEnv: { NANOCLAW_ACCOUNT_SOCKET: '/tmp/invented.sock', ASKED: asked },
+    });
+    expect(r.calls.map((c) => c.home)).toEqual(['.codex-fallback-2', '.codex-fallback-1']);
+    expect(r.status).toBe(13);
+    expect(fs.readFileSync(asked, 'utf8')).toBe(
+      '.codex-fallback-2 auth_invalidated \n.codex-fallback-1 auth_invalidated \n',
+    );
+    expect(fs.existsSync(path.join(ctx.home, '.local'))).toBe(false);
+  });
+
+  it.each(
+    (
+      [
+        ["a Codex agent's", '.codex', ['.codex-fallback-1', '.codex-fallback-2', '.codex']],
+        ["another agent's", '.codex-runtime', ['.codex-fallback-1', '.codex-fallback-2', '.codex-runtime']],
+        ["a Codex agent's", '.codex', ['.codex-fallback-2', '.codex', '.codex-fallback-1']],
+      ] as const
+    ).flatMap(([whose, own, order]) => [
+      [whose, own, order, 'without a runner', false] as const,
+      [whose, own, order, 'when the runner does not answer', true] as const,
+    ]),
+  )("goes round %s accounts in the runner's order from the one in use: %s, %j, %s", (_whose, own, order, _runner, silent) => {
+    const ctx = setup([...new Set(['.codex', own]), '.codex-fallback-1', '.codex-fallback-2']);
+    // What codex-account.ts does then: it says so on stderr and exits 1.
+    fs.writeFileSync(path.join(ctx.bin, 'bun'), '#!/usr/bin/env bash\necho "no answer" >&2\nexit 1\n', { mode: 0o755 });
+    const r = run(ctx, ['review this'], {
+      codexHome: order[0],
+      limited: order.slice(0, 2),
+      extraEnv: silent ? { NANOCLAW_ACCOUNT_SOCKET: path.join(ctx.root, 'silent.sock') } : {},
+    });
+    expect(r.calls.map((c) => c.home)).toEqual(order);
+    expect(r.status).toBe(0);
+    expect(r.stderr.includes('no answer')).toBe(silent);
   });
 
   it('exits 13 after every distinct candidate is limited', () => {
@@ -946,6 +1008,17 @@ describe('codex-exec.sh', () => {
     expect(r.status).toBe(1);
     expect(r.calls.map((c) => c.home)).toEqual(['.codex']);
     expect(fs.existsSync(path.join(ctx.home, '.local', 'state', 'codex-exec', 'exhausted'))).toBe(false);
+  });
+
+  it.each([[LIMIT], [REFUSED_LOGIN]])('does not take a line on stderr for the failure a --json run reports: %s', (quoted) => {
+    const ctx = setup(['.codex', '.codex-secondary']);
+    const r = run(ctx, ['--json', 'review this'], {
+      limited: ['.codex'],
+      limitMessage: 'The model is not supported',
+      extraEnv: { FAKE_LIMIT_STDERR: quoted },
+    });
+    expect(r.status).toBe(1);
+    expect(r.calls.map((c) => c.home)).toEqual(['.codex']);
   });
 
   it('recognises a usage limit printed in color', () => {

@@ -12,7 +12,6 @@ import path from 'node:path';
 import { z } from 'zod';
 
 import { memoryContextForSessionStart, type MemorySessionHookRegistration } from '../memory/session-hook.js';
-import { CODEX_SHIM_DIR, withCodexShimPath } from '../codex-shim-path.js';
 import { appendActiveRuntimeContext } from '../runtime-context.js';
 import { GATE_HOOK_KILL_MARGIN_S, MAX_GATE_WAIT_MS } from '../gate-wait.js';
 import { AGY_WORKSPACE_CUSTOMIZATION_DIRS } from './agy-workspace-dirs.js';
@@ -195,12 +194,11 @@ export class AgyProvider implements AgentProvider {
   private readonly binary: string;
   private readonly hooksPath: string;
   private readonly guardCommand: string;
-  private readonly codexShimDir: string;
   private memorySessionHook?: MemorySessionHookRegistration;
 
   constructor(
     options: ProviderOptions = {},
-    internals: { binary?: string; hooksPath?: string; guardCommand?: string; codexShimDir?: string } = {},
+    internals: { binary?: string; hooksPath?: string; guardCommand?: string } = {},
   ) {
     const raw: Record<string, unknown> = { ...(options.providerConfig ?? {}) };
     if (raw.model === undefined && options.model && AGY_MODEL_RE.test(options.model)) raw.model = options.model;
@@ -213,7 +211,6 @@ export class AgyProvider implements AgentProvider {
     this.binary = internals.binary ?? AGY_BINARY;
     this.hooksPath = internals.hooksPath ?? AGY_HOOKS_PATH;
     this.guardCommand = internals.guardCommand ?? AGY_GUARD_COMMAND;
-    this.codexShimDir = internals.codexShimDir ?? CODEX_SHIM_DIR;
   }
 
   registerMemorySessionHook(hook: MemorySessionHookRegistration): void {
@@ -271,7 +268,6 @@ export class AgyProvider implements AgentProvider {
     const binary = this.binary;
     const hooksPath = this.hooksPath;
     const guardCommand = this.guardCommand;
-    const codexShimDir = this.codexShimDir;
     const mapper = createAgyStreamMapper(model);
 
     const writeNext = () => {
@@ -292,7 +288,6 @@ export class AgyProvider implements AgentProvider {
         cwd: input.cwd,
         env: {
           ...stripMcpHeaderOnlySecrets(process.env),
-          PATH: withCodexShimPath(process.env.PATH, codexShimDir),
           AGY_CLI_DISABLE_AUTO_UPDATE: 'true',
         },
         stdio: ['pipe', 'pipe', 'pipe'],

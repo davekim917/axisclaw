@@ -46,9 +46,24 @@ describe('classifyCodexError', () => {
       'Your workspace is out of credits. Ask your workspace owner to refill in order to continue.',
       "You're out of credits. Add credits to continue.",
       'You hit your spend cap set in your workspace. Increase your spend cap to continue.',
+      'usage limit reached for this account',
     ]) {
       expect(classifyCodexError(message, null)).toBe('quota');
       expect(classifyCodexError(message, 'Other')).toBe('quota');
+    }
+  });
+
+  it("moves on from an ended plan and a refused login by codex's own words, which is all `codex exec` prints", () => {
+    for (const [message, refusal] of [
+      ['To use Codex with your ChatGPT plan, upgrade to Plus: https://chatgpt.com/explore/plus.', 'quota'],
+      ['Quota exceeded. Check your plan and billing details.', 'quota'],
+      [
+        'Your access token could not be refreshed because your refresh token has expired. Please log out and sign in again.',
+        'auth_invalidated',
+      ],
+    ]) {
+      expect(classifyCodexError(message, null)).toBe(refusal);
+      expect(classifyCodexError(`The log said: ${message}`, null)).toBeUndefined();
     }
   });
 

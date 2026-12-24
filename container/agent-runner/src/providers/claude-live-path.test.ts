@@ -25,8 +25,8 @@ import { ClaudeProvider, IMAGE_CLAUDE_CODE_EXECUTABLE, _setClaudeCodeExecutableF
 import { activeCredentialRing } from './claude-credential-ring.js';
 import { messagesSideReply, messagesStreamBody, type StubReply } from './messages-api-stub.js';
 import { claudeCyclePlan, runClaudeCycle } from '../cli/claude-cycle.js';
-import { requestNextAccount } from '../cli/claude-account-client.js';
-import { startClaudeAccountService } from '../cli/claude-account-service.js';
+import { requestNextAccount } from '../cli/account-client.js';
+import { startAccountService } from '../cli/account-service.js';
 import { getCredentialRefusals, getMemoryContextEpoch, toldInstructionsStore } from '../modules/mailbox/session-state.js';
 import type { ToldInstructions, ToldInstructionsStore } from '../runtime-context.js';
 import type { CompactionContextPart, ProviderEvent } from './types.js';
@@ -654,7 +654,7 @@ describe.skipIf(sdkMocked)('provider-claude live path', () => {
         CLAUDE_CODE_OAUTH_TOKEN: LIMITED_TOKEN,
         CLAUDE_CODE_OAUTH_TOKEN_2: 'healthy-live-path-token',
       };
-      const service = await startClaudeAccountService(activeCredentialRing(env));
+      const service = await startAccountService(activeCredentialRing(env));
       try {
         const stdout = new PassThrough();
         await runClaudeCycle(claudeCyclePlan(['-p', '--model', model, '--output-format', 'json'])!, {

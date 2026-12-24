@@ -53,7 +53,7 @@ import { providerContract } from './providers/contract.js';
 import { activateGcpServiceAccount } from './gcp-auth-setup.js';
 import { ensureClaudeUserConfig } from './claude-user-config.js';
 import { startResourceTelemetry } from './resource-telemetry.js';
-import type { ClaudeAccountService } from './cli/claude-account-service.js';
+import type { AccountService } from './cli/account-service.js';
 import { dropRetiredMcpServers } from './retired-mcp-servers.js';
 import { setSourceRecording } from './source-ledger.js';
 
@@ -74,7 +74,7 @@ const CWD = '/workspace/agent';
 export interface AgentBootHandoff {
   afterScripts?: AfterGateScripts;
   openCode2Lease?: OpenLease;
-  claudeAccounts?: ClaudeAccountService;
+  accounts?: AccountService;
 }
 
 /** Expects index.ts to have started the mailbox, and stops it after this returns. */
@@ -86,14 +86,14 @@ export async function runAgent(handoff: AgentBootHandoff = {}): Promise<void> {
       ? (await import('./providers/opencode2-opener.js')).openCode2Opener()
       : undefined);
   setSourceRecording(config.sourcesFooter);
-  const stopClaudeAccounts = async () => handoff.claudeAccounts?.stop();
+  const stopAccounts = async () => handoff.accounts?.stop();
   let handlingSignal = false;
   const leaseLifetime = openCode2Lease ? new AbortController() : undefined;
   const stopForSignal = (signal: NodeJS.Signals) => {
     if (handlingSignal) return;
     handlingSignal = true;
     leaseLifetime?.abort();
-    void stopClaudeAccounts().finally(() => process.exit(signal === 'SIGINT' ? 130 : 143));
+    void stopAccounts().finally(() => process.exit(signal === 'SIGINT' ? 130 : 143));
   };
   process.once('SIGINT', stopForSignal);
   process.once('SIGTERM', stopForSignal);
@@ -276,7 +276,7 @@ export async function runAgent(handoff: AgentBootHandoff = {}): Promise<void> {
     leaseLifetime?.abort();
     process.off('SIGINT', stopForSignal);
     process.off('SIGTERM', stopForSignal);
-    await stopClaudeAccounts();
+    await stopAccounts();
     stopResourceTelemetry();
   }
 }

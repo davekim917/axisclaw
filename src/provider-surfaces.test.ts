@@ -1815,7 +1815,8 @@ describe('buildMounts agent surfaces', async () => {
     }
     expect(credentials((await codexMounts(outsider, 's-ring-other', 'claude')).mounts)).toEqual(expected.slice(1));
 
-    markCodexAccountExhausted(scoped);
+    const reset = new Date(Date.now() + 24 * 60 * 60_000).toISOString();
+    markCodexAccountExhausted(scoped, Date.now(), reset);
     await persistCodexSession('s-ring-fallback', sibling.id);
     const args = await buildContainerArgs(
       fallback.mounts,
@@ -1826,8 +1827,23 @@ describe('buildMounts agent surfaces', async () => {
       'codex',
       fallback.contribution,
     );
-    expect(args).toContain('CODEX_START_HOME=/home/node/.codex-fallback-1');
+    const resting = `CODEX_RESTING_HOMES=${JSON.stringify({ '/home/node/.codex': reset })}`;
+    expect(args).toContain(resting);
     expect(args).toContain('CODEX_FALLBACK_HOMES=/home/node/.codex-fallback-1:/home/node/.codex-fallback-2');
+    // The `codex exec` of an agent on another provider starts past the same spent account.
+    const { mounts: peerMounts, contribution: peerContribution } = peer;
+    await persistCodexSession('s-ring-peer', sibling.id);
+    expect(
+      await buildContainerArgs(
+        peerMounts,
+        'test-peer',
+        's-ring-peer',
+        sibling,
+        containerConfig(),
+        'claude',
+        peerContribution,
+      ),
+    ).toContain(resting);
     const ids = JSON.parse(args.find((arg) => arg.startsWith('NANOCLAW_CODEX_LOGIN_IDS='))!.split('=')[1]);
     expect((await codexLoginForReport('s-ring-fallback', ids['/home/node/.codex']))?.hostHome).toBe(scoped);
     expect((await codexLoginForReport('s-ring-fallback', ids['/home/node/.codex-fallback-2']))?.hostHome).toBe(

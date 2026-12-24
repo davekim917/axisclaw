@@ -3,6 +3,7 @@ import path from 'path';
 import { spawn, type ChildProcess } from 'child_process';
 import { createInterface, type Interface as ReadlineInterface } from 'readline';
 
+import { HEADLESS_DEPTH_ENV } from '../cli/headless-depth.js';
 import { writeCodexConfigToml } from './codex-config-file.js';
 import { CODEX_MODEL_AUTO_COMPACT_TOKEN_LIMIT, CODEX_MODEL_CONTEXT_WINDOW } from './codex-context-window.js';
 import {
@@ -702,6 +703,7 @@ export function renderCodexMcpServer(name: string, config: CodexMcpServer): stri
   lines.push('type = "stdio"');
   lines.push(`command = ${tomlBasicString(config.command)}`);
   // Must stay above the `[mcp_servers.*.env]` sub-table header or TOML re-parents it into the env table.
+  if (name === NANOCLAW_MCP_SERVER) lines.push(`env_vars = [${tomlBasicString(HEADLESS_DEPTH_ENV)}]`);
   if (config.cwd) {
     lines.push(`cwd = ${tomlBasicString(config.cwd)}`);
   }

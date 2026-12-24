@@ -11,7 +11,7 @@ import os from 'node:os';
 
 import { envWithOnly, tokenFingerprint, type CredentialSlot } from '../providers/claude-credential-ring.js';
 import { cliRecords, didNothing, headlessRefusal, resultRecord } from '../providers/claude-review-classification.js';
-import type { NextAccountRequest } from './claude-account-client.js';
+import type { NextAccountRequest } from './account-client.js';
 
 const ORIGINAL_CLAUDE_CLI = '/pnpm/claude-real';
 const MAX_PROMPT_BYTES = 32 * 1024 * 1024;

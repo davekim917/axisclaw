@@ -99,7 +99,6 @@ import type {
   TurnUsageInfo,
 } from './types.js';
 import { autoCommitDirtyWorktrees } from '../worktree-autosave.js';
-import { withCodexShimPath } from '../codex-shim-path.js';
 import {
   callGuard,
   type EmailGateVerdict,
@@ -1990,7 +1989,7 @@ export class ClaudeProvider implements AgentProvider {
 
     // Never rewrite a family alias or CLAUDE_CODE_SUBAGENT_MODEL to the group's model here: both are install
     // constants from the spawn env, and the model in force travels as the SDK's own `model` option.
-    const perQueryEnv: Record<string, string | undefined> = { ...this.env, PATH: withCodexShimPath(this.env.PATH) };
+    const perQueryEnv: Record<string, string | undefined> = { ...this.env };
 
     // The ring slot is fixed for the query's life (the CLI subprocess starts with this env), so it is captured here,
     // not at sample time; utilization is per account, and unlabelled samples would blend accounts. When an API key is

@@ -1,12 +1,12 @@
 /** What the image's `claude` command (container/claude-review-wrapper.sh) runs before, or in place of, the CLI. */
-import { CLAUDE_ACCOUNT_SOCKET_ENV, requestNextAccount } from './claude-account-client.js';
+import { ACCOUNT_SOCKET_ENV, requestNextAccount } from './account-client.js';
 import { claudeCyclePlan, runClaudeCycle } from './claude-cycle.js';
 import { headlessDepthRefusal } from './headless-depth.js';
 
 async function main(): Promise<void> {
   const [mode, ...argv] = process.argv.slice(2);
   // Without a runner to ask (an image check), a headless run signs in with what its own environment holds.
-  const socketPath = process.env[CLAUDE_ACCOUNT_SOCKET_ENV];
+  const socketPath = process.env[ACCOUNT_SOCKET_ENV];
   const plan = socketPath ? claudeCyclePlan(argv) : null;
   if (mode === '--nanoclaw-review-eligible') {
     const refusal = argv.includes('-p') || argv.includes('--print') ? headlessDepthRefusal(process.env) : null;

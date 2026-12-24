@@ -12,7 +12,7 @@ or archived conversation must not cross between agents.
 Agent credentials are not an isolation boundary, and were never a reliable one.
 Every container carries all four provider credentials whatever its own
 provider, so an agent can drive `claude -p`, `codex exec`, `agy --print` or
-OpenCode headless with its workgroup's own accounts. The Claude CLI deletes
+`opencode run` with its workgroup's own accounts. The Claude CLI deletes
 `CLAUDE_CODE_OAUTH_TOKEN` from every child it spawns, so there the `claude`
 launcher gets the account from the runner
 ([agent-runner-details.md](agent-runner-details.md)). The credentials:

@@ -5,17 +5,12 @@
  *   --check <home>   before any launch: `requireRegisteredCodexHome`, never registering.
  * A non-zero exit refuses the call.
  */
-import path from 'path';
-
 import { codexHomeRegistered, requireRegisteredCodexHome, RUNTIME_CODEX_DIR } from './codex-home-sentinel.js';
 
 /** The runtime home once its plugins are registered: registers them unless this container already did; throws to refuse. */
 export async function registeredCodexHome(home: string = RUNTIME_CODEX_DIR): Promise<string> {
   if (codexHomeRegistered(home)) return home;
   const { completeDeferredCodexRegistration } = await import('./codex-companion-setup.js');
-  // The caller's PATH leads with the codex shim; registration spawns the real binary codex-exec.sh resolved.
-  const realCodex = process.env.CODEX_REAL_BIN;
-  if (realCodex) process.env.PATH = `${path.dirname(realCodex)}:${process.env.PATH ?? ''}`;
   return completeDeferredCodexRegistration({ home });
 }
 

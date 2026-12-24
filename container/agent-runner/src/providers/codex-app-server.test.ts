@@ -321,6 +321,15 @@ describe('MCP server startup', () => {
     expect(createCodexConfigOverrides()).toContain('mcp_optional_startup_grace_ms=0');
   });
 
+  it('passes the headless level on to the built-in server only, above its env table', () => {
+    const stdio = { type: 'stdio' as const, command: 'bun', env: { A: 'b' } };
+    const toml = renderCodexMcpConfigToml('', { nanoclaw: stdio, other: stdio });
+    expect(toml).toContain(
+      'command = "bun"\nenv_vars = ["NANOCLAW_HEADLESS_DEPTH"]\n[mcp_servers.nanoclaw.env]\nA = "b"',
+    );
+    expect(toml.match(/env_vars/g)).toHaveLength(1);
+  });
+
   it('marks only the built-in nanoclaw server required in the provider config', () => {
     const toml = renderCodexMcpConfigToml('', {
       nanoclaw: { type: 'stdio', command: 'bun', args: ['mcp.ts'] },

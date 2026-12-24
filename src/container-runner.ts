@@ -115,7 +115,7 @@ import {
   CodexLoginBusyError,
   codexAccountAt,
   codexAccountRing,
-  codexStartHome,
+  restingCodexHomes,
   isWorkgroupCodexLogin,
   linkCodexLogin,
   issueCodexLoginIds,
@@ -200,6 +200,7 @@ import {
   applyOnecliSecrets,
   assertNotReservedIdentity,
   ensureOnecliAgent,
+  grantsOpenCode,
   resolveOnecliSpawnIdentity,
   resolveSpawnSecrets,
   slackUserTokenSecrets,
@@ -5839,14 +5840,15 @@ export async function buildContainerArgs(
 
   args.push(...(await codexLoginEnv()));
 
-  const codexStart = codexStartHome(provider, codexAccounts);
-  if (codexStart) args.push('-e', `CODEX_START_HOME=${codexStart}`);
+  // For the runner's own session and for the `codex exec` of an agent on any provider.
+  const codexResting = restingCodexHomes(codexAccounts);
+  if (Object.keys(codexResting).length) args.push('-e', `CODEX_RESTING_HOMES=${JSON.stringify(codexResting)}`);
   if (codexAccounts.some(({ hostHome }) => isWorkgroupCodexLogin(hostHome))) {
     log.info('Workgroup Codex login staged', {
       sessionId,
       agentGroupId: agentGroup.id,
       accounts: codexAccounts.map(({ hostHome, containerPath }) => ({ home: path.basename(hostHome), containerPath })),
-      startHome: codexStart ?? codexAccounts[0].containerPath,
+      resting: codexResting,
     });
   }
 
@@ -6036,6 +6038,7 @@ export async function buildContainerArgs(
           modalBlenderHost = host;
         },
       });
+      if (!(await grantsOpenCode(effectiveGrantDeclarations))) args.push('-e', 'NANOCLAW_OPENCODE_KEYLESS=1');
       effectiveIdentifier = identity;
     }
     // Retried once for the proved-transient class only (src/onecli-apply.ts); a deterministic 4xx throws.

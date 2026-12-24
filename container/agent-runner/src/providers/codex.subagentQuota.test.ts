@@ -55,6 +55,8 @@ describe('detectCodexChildAgentQuotaFailure — the multi_agent_v2 injected-mess
       'Your workspace is out of credits. Ask your workspace owner to refill in order to continue.',
       "You're out of credits. Add credits to continue.",
       'You hit your spend cap set in your workspace. Increase your spend cap to continue.',
+      'To use Codex with your ChatGPT plan, upgrade to Plus: https://chatgpt.com/explore/plus.',
+      'Quota exceeded. Check your plan and billing details.',
     ]) {
       expect(
         detectCodexChildAgentQuotaFailure({ type: 'agentMessage', text: framedChildError(phrasing) }),

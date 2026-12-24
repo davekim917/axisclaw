@@ -338,9 +338,12 @@ describe('process entry', () => {
   const STATIC_IMPORT_RE = /^(?:import|export)\s+(?!type\b)(?:[^'"]*?\s+from\s+)?['"]([^'"]+)['"]/gm;
   /** Leaf modules; a provider implementation or the Codex runtime here would load on every scheduled fire. */
   const PROVIDER_MODULES_BEFORE_GATE = [
+    'providers/account-rest.ts',
     'providers/claude-accounts.ts',
     'providers/claude-credential-ring.ts',
     'providers/claude-review-classification.ts',
+    'providers/codex-accounts.ts',
+    'providers/codex-refusal.ts',
     'providers/contract.ts',
     'providers/model-vocabulary.ts',
     'providers/provider-selection.ts',

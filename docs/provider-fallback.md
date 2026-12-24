@@ -48,8 +48,9 @@ A Codex container can only learn that an account is at its quota by starting an
 app-server on it, so every fresh container used to start on the primary, read
 the wall, and start a second app-server on the next account. Rung 1 now reports
 the spent account to the host (`codex_account_exhausted`, with the reset the
-app-server measured when it has one), and until then the host starts every Codex
-container that mounts that account on the next one instead (`CODEX_START_HOME`).
+app-server measured when it has one), and until then the host tells every
+container that mounts that account when its mark ends (`CODEX_RESTING_HOMES`), so
+that the container starts on the next one.
 
 The mark is keyed by the container login, so every group shares it. It lasts until the reported reset, at most a week, or an hour when
 none was reported; then containers start on the account again, until one of
@@ -199,18 +200,25 @@ unrecorded thread while the choice is `secondary`, or when the choice changed
 after the thread began. `codex-use status` prints the choice and each account's
 mark: homes and times, never a token.
 
-### Codex: a Claude or OpenCode agent's own `codex exec`
+### Codex: an agent's own `codex exec`
 
-A peer agent's shells (the Claude SDK's env and the OpenCode server's env, not
-the runner's own `process.env`) put the rotation shim from the skills mount
-first on PATH (`container/agent-runner/src/codex-shim-path.ts`), so its
-`codex exec` goes through `codex-exec.sh`. At a usage limit it tries the next
-unexhausted `~/.codex-fallback-N` after proving the preceding attempt took no
-action and the fallback dispatches the same guard chain. The host
+In the agent image `codex` is `container/codex-wrapper.sh`: the real CLI for the
+runner's own session, and the rotation shim from the skills mount for everybody
+else, whatever provider the agent runs on. So `codex exec` goes through
+`codex-exec.sh`. When the account is refused (limit reached, plan ended, login
+refused) it tries the next `~/.codex-fallback-N` that is not resting, after
+proving the preceding attempt took no action and the fallback dispatches the
+same guard chain. The runner's session moves on for the same refusals
+(`providers/codex-refusal.ts`) and both share one memory of the resting accounts
+and one order (`providers/codex-accounts.ts`): round the ring from the account in
+use, resting ones last. That memory starts with the host's marks
+(`CODEX_RESTING_HOMES`), and it reports a spent account or a refused login to the
+host. `codex app-server` from an agent's shell keeps to one account; like `codex
+exec` it counts a headless level and has none of the agent's NanoClaw tools. The host
 stages a peer's fallback as a bare credential, so the runner gives each one the
 runtime home's config, generated guard chain and plugins under its own path
 (`setupCodexFallbackRuntimes`); one it cannot build is left for the wrapper to
-refuse. With no skills mount, PATH is left as it was and plain codex runs.
+refuse. With no skills mount, plain codex runs.
 
 ### Codex: container logins
 

@@ -21,6 +21,8 @@ launch() {
 }
 # An exec run codex-exec.sh cannot take still starts without the logins it has no use for.
 launch_exec() {
+  # shellcheck source=../headless-level.sh
+  . "$(dirname "$codex_exec")/headless-level.sh"
   ensure_home
   # shellcheck source=../login-env.sh
   . "$(dirname "$codex_exec")/login-env.sh"
@@ -45,6 +47,12 @@ while [ "$i" -le $# ]; do
       break ;;
   esac
 done
+
+# These start an agent as exec does, which counts for itself.
+case "$sub" in app-server | mcp-server | review | resume | fork)
+  # shellcheck source=../headless-level.sh
+  . "$(dirname "$codex_exec")/headless-level.sh" ;;
+esac
 
 case "$sub" in
   exec | e)

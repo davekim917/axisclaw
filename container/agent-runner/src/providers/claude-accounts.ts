@@ -7,13 +7,10 @@ import { randomUUID } from 'node:crypto';
 
 import { writeMessageOut } from '../db/messages-out.js';
 import { getCredentialRefusals, setCredentialRefusals } from '../modules/mailbox/session-state.js';
+import { restsUntil } from './account-rest.js';
 import { tokenFingerprint, type CredentialSlot } from './claude-credential-ring.js';
 import { ACCOUNT_REFUSED, type AccountRefusal } from './claude-review-classification.js';
 import type { SpentCredential } from './types.js';
-
-/** The host's spent-account marks use the same retry and cap, so a respawn and the host agree on when a slot is back. */
-const REFUSAL_RETRY_MS = 60 * 60_000;
-const REFUSAL_MAX_MS = 7 * 24 * 60 * 60_000;
 
 function log(msg: string): void {
   console.error(`[claude-accounts] ${msg}`);
@@ -52,9 +49,8 @@ export function inServingOrder(ring: readonly CredentialSlot[]): CredentialSlot[
 
 export function restAccount(slot: CredentialSlot, refusal: AccountRefusal): void {
   const now = Date.now();
-  const reset = Date.parse(refusal.resetAt ?? '');
-  const until = reset > now ? Math.min(reset, now + REFUSAL_MAX_MS) : now + REFUSAL_RETRY_MS;
-  writeResting({ ...readResting(now), [tokenFingerprint(slot)]: new Date(until).toISOString() });
+  const until = new Date(restsUntil(refusal.resetAt, now)).toISOString();
+  writeResting({ ...readResting(now), [tokenFingerprint(slot)]: until });
 }
 
 export function accountServed(slot: CredentialSlot): void {

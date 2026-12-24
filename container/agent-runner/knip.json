@@ -5,6 +5,7 @@
     "src/mcp-tools/index.ts",
     "src/cli/ncl.ts",
     "src/cli/claude-review.ts",
+    "src/cli/codex-account.ts",
     "src/cli/enqueue-send.ts",
     "src/compact-instructions.ts",
     "src/memory/hook.ts",

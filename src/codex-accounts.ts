@@ -1103,17 +1103,15 @@ export function isCodexAccountExhausted(hostHome: string, nowMs: number = Date.n
   return false;
 }
 
-/**
- * The container path to start on when it is not the primary (`ring[0]`); null keeps the primary. With every
- * account marked the primary is kept too: the runner's own rotation then decides, as it did before the hint.
- */
-export function pickCodexStartHome(ring: readonly CodexAccount[], nowMs: number = Date.now()): string | null {
-  const first = ring.findIndex((account) => !isCodexAccountExhausted(account.hostHome, nowMs));
-  return first > 0 ? ring[first].containerPath : null;
-}
-
-/** The fallback a Codex container should start on while its earlier accounts are marked at quota; null otherwise. */
-export function codexStartHome(provider: string, ring: readonly CodexAccount[] = codexAccountRing()): string | null {
-  if (provider !== 'codex') return null;
-  return pickCodexStartHome(ring);
+/** What a container is told of the marks: the Codex homes of the marked accounts, each with the time its mark ends. */
+export function restingCodexHomes(
+  ring: readonly CodexAccount[],
+  nowMs: number = Date.now(),
+): Readonly<Record<string, string>> {
+  return Object.fromEntries(
+    ring.flatMap(({ hostHome, containerPath }) => {
+      const mark = isCodexAccountExhausted(hostHome, nowMs) && exhaustedUntil.get(hostHome);
+      return mark ? [[containerPath, new Date(mark.until).toISOString()]] : [];
+    }),
+  );
 }

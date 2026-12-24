@@ -11,7 +11,8 @@ import { sqliteSetState } from './mailbox/sqlite/operations.js';
 import { MEMORY_SESSION_HOOK } from './memory/session-hook.js';
 import { queueWorkContinuation } from './modules/mailbox/session-state.js';
 import { closeSessionDb, initTestSessionDb } from './modules/mailbox/testing.js';
-import { formatCredentialRetryPrompt, runPollLoop } from './poll-loop.js';
+import { formatCredentialRetryPrompt } from './credential-rotation-notice.js';
+import { runPollLoop } from './poll-loop.js';
 import { _setSdkQueryForTesting, ClaudeProvider } from './providers/claude.js';
 
 type Outcome =

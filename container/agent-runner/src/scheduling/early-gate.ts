@@ -46,8 +46,8 @@ function isGatedFireBatch(messages: MessageInRow[]): boolean {
 
 /**
  * Before the full boot nothing has set CODEX_HOME, and an unset one runs `codex` against the staged home, without the
- * runtime's config or plugin hooks. Naming the launch gate puts the codex shim on a script's PATH, and no home has a
- * verdict this container wrote yet, so any codex a script starts, on any home, is refused.
+ * runtime's config or plugin hooks. Naming the launch gate makes the codex shim check a home's verdict, and no home has
+ * one this container wrote yet, so any codex a script starts, on any home, is refused.
  */
 async function withFailClosedCodexHome<T>(run: () => Promise<T>): Promise<T> {
   const gate = codexVerdictEnv();

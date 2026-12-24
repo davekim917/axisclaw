@@ -80,10 +80,10 @@ the author may start that reviewer as a fresh process
 which moves to the next Codex account once on a usage limit,
 `claude -p --model opus --effort high --safe-mode --no-session-persistence
 --permission-mode plan --tools '' --strict-mcp-config --output-format json < prompt`,
-or, in an agent container, `bun /app/src/providers/opencode2-headless.ts run -m <provider/model>#high '<prompt>' < /dev/null`)
+or, in an agent container, `opencode run -m <provider/model>#high '<prompt>' < /dev/null`)
 and hand it the inputs above. The OpenCode form starts its own OpenCode 2 server
 under the container's managed policy; never run a bare `opencode2` for a review.
-Where the launcher cannot run (`bun /app/src/providers/opencode2-headless.ts available`
+Where the launcher cannot run (`opencode available`
 exits non-zero, or it is absent, as on the host), use one of the other forms. The `claude -p` form has no tools, so the
 prompt must carry the diff and the files.
 

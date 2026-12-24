@@ -781,6 +781,13 @@ export async function resolveSpawnSecrets(
   return { secrets, withheld: merged.filter(loses) };
 }
 
+/** Whether what a spawn was granted reaches OpenCode's own models. Asked after the grant, which refreshed the rows. */
+export async function grantsOpenCode(secrets: readonly string[]): Promise<boolean> {
+  if (secrets.length === 0) return false;
+  const { secrets: rows } = await loadSecrets(false);
+  return secrets.some((declaration) => injectsOnOpenCode(findLastSecretRow(rows, declaration)));
+}
+
 /** OneCLI v2.16.0 rejects agent identifiers longer than 50 characters. */
 const ONECLI_MAX_IDENTIFIER_LENGTH = 50;
 

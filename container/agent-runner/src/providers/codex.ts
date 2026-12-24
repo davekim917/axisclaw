@@ -9,10 +9,18 @@ import path from 'path';
 import { z } from 'zod';
 
 import { memoryContextForSessionStart, type MemorySessionHookRegistration } from '../memory/session-hook.js';
+import {
+  codexFallbackHomes,
+  codexHomeRests,
+  codexHomesAfter,
+  parseByCodexHome,
+  restCodexHome,
+} from './codex-accounts.js';
+import { codexAccountRefusal, isCodexQuotaText } from './codex-refusal.js';
 import { clearContainerToolInFlight, setContainerToolInFlight } from '../db/container-state.js';
 import { appendActiveRuntimeContext } from '../runtime-context.js';
 import { setProviderHealthState, type ProviderHealthState } from '../modules/mailbox/index.js';
-import { formatCredentialRotationNotice } from '../credential-rotation-notice.js';
+import { formatCredentialRetryPrompt, formatCredentialRotationNotice } from '../credential-rotation-notice.js';
 import { touchHeartbeat } from '../heartbeat.js';
 import { CODEX_MODEL_RE, isCodexFamilyName, resolveCodexFamily } from './model-vocabulary.js';
 import { registerProvider, registerProviderConfigSchema } from './provider-registry.js';
@@ -429,22 +437,10 @@ export function augmentWithProxyEnv(baseEnv: Record<string, string>): Record<str
 // A rollout file is self-contained (no account binding), so OAuth fallback preserves context by copying it into the
 // new CODEX_HOME before respawning.
 
-/**
- * Codex's own wording for a spent account: a usage limit, no credits left, or the workspace spend cap. Stable phrases
- * only, since the full messages embed a per-account reset date and billing URL. The one test every path shares: a
- * turn's own error, a thrown query error, and a framed child-agent failure.
- */
-const CODEX_QUOTA_RE =
-  /hit your usage limit|usage limit reached|purchase more credits|workspace is out of credits|You['\u{2019}]re out of credits|You hit your spend cap/iu;
-
-export function isCodexQuotaText(text: string): boolean {
-  return CODEX_QUOTA_RE.test(text);
-}
-
 export function classifyCodexError(message: string, errorKind: string | null): string | undefined {
-  if (errorKind === 'UsageLimitExceeded' || isCodexQuotaText(message)) return 'quota';
+  const refusal = codexAccountRefusal(message, errorKind);
+  if (refusal) return refusal;
   if (errorKind === 'ServerOverloaded') return 'overloaded';
-  if (errorKind === 'Unauthorized') return 'auth_invalidated';
   if (message.startsWith('codex_system_error')) return 'system_error';
   if (message.startsWith('codex_control_plane_unresponsive')) return 'control_plane_unresponsive';
   if (message.startsWith('codex_protocol_desync')) return 'protocol_desync';
@@ -453,8 +449,10 @@ export function classifyCodexError(message: string, errorKind: string | null): s
 }
 
 function reportedCodexErrorKind(info: string | { type?: string } | undefined): string | undefined {
-  // The pinned app-server reports unauthorized as a lower-case enum string.
-  if (typeof info === 'string') return info.toLowerCase() === 'unauthorized' ? 'Unauthorized' : undefined;
+  // The pinned app-server reports these as enum strings in camel case.
+  if (typeof info === 'string') {
+    return ['Unauthorized', 'UsageLimitExceeded'].find((kind) => kind.toLowerCase() === info.toLowerCase());
+  }
   return info?.type;
 }
 
@@ -533,16 +531,21 @@ export function buildCodexRecoveryPrompt(): string {
   ].join(' ');
 }
 
-/** A resumed thread already holds the request, so it gets only the recovery prompt; a fresh one needs the original. */
+/**
+ * A resumed thread already holds the request, so it gets only the recovery prompt. A fresh one needs the original and,
+ * when the lost thread had `acted`, the instruction to look at what it did first.
+ */
 export function resolveCodexRestartTransition({
   previousThreadId,
   nextThreadId,
   originalText,
+  acted,
   initYielded,
 }: {
   previousThreadId: string | undefined;
   nextThreadId: string | undefined;
   originalText: string;
+  acted: boolean;
   initYielded: boolean;
 }): { attemptText: string; initYielded: boolean; resetThreadDedupe: boolean } {
   if (nextThreadId === previousThreadId) {
@@ -553,7 +556,7 @@ export function resolveCodexRestartTransition({
     };
   }
   return {
-    attemptText: originalText,
+    attemptText: acted ? formatCredentialRetryPrompt(originalText, []) : originalText,
     initYielded: false,
     resetThreadDedupe: true,
   };
@@ -615,20 +618,6 @@ export function copyRolloutToFallback(srcRollout: string, srcCodexHome: string, 
 }
 
 /** agents/ is mounted only at the primary home; the copy is an exact snapshot so retired roles do not survive. */
-export function parseCodexLoginIds(raw: string | undefined): Readonly<Record<string, string>> {
-  try {
-    const parsed: unknown = JSON.parse(raw ?? '{}');
-    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return {};
-    return Object.fromEntries(
-      Object.entries(parsed as Record<string, unknown>).filter(
-        (entry): entry is [string, string] => typeof entry[1] === 'string',
-      ),
-    );
-  } catch {
-    return {};
-  }
-}
-
 export function mirrorCodexAgentsToHome(primaryCodexHome: string, targetCodexHome: string): boolean {
   if (primaryCodexHome === targetCodexHome) return false;
   const src = path.join(primaryCodexHome, 'agents');
@@ -687,8 +676,6 @@ export class CodexProvider implements AgentProvider {
    */
   readonly fallbackHomes: readonly string[];
   private readonly primaryCodexHome: string;
-  /** The host's start hint, consumed by the first query; later queries keep whatever home the last one left. */
-  private pendingStartHome: string | null;
   /** The host's id for each Codex home's login, quoted back on a quota report so it marks only that login. */
   private readonly codexLoginIds: Readonly<Record<string, string>>;
   /** The installed guard chain every spawn is verified against; a test points it at a fixture. */
@@ -768,17 +755,9 @@ export class CodexProvider implements AgentProvider {
       DEFAULT_CODEX_MODEL;
 
     // Read from process.env: options.env is filtered for SDK consumption and would drop it.
-    const fallbackEnv = process.env.CODEX_FALLBACK_HOMES ?? '';
-    this.fallbackHomes = Object.freeze(
-      fallbackEnv
-        .split(':')
-        .map((s) => s.trim())
-        .filter((s) => s.length > 0),
-    );
+    this.fallbackHomes = Object.freeze(codexFallbackHomes());
     this.primaryCodexHome = resolveCodexConfigDir();
-    this.codexLoginIds = parseCodexLoginIds(process.env.NANOCLAW_CODEX_LOGIN_IDS);
-    const startHome = process.env.CODEX_START_HOME;
-    this.pendingStartHome = startHome && this.fallbackHomes.includes(startHome) ? startHome : null;
+    this.codexLoginIds = parseByCodexHome(process.env.NANOCLAW_CODEX_LOGIN_IDS);
     if (this.fallbackHomes.length > 0) {
       console.error(
         `[codex-provider] Loaded ${this.fallbackHomes.length} Codex OAuth fallback(s): ${this.fallbackHomes.join(', ')}`,
@@ -791,18 +770,18 @@ export class CodexProvider implements AgentProvider {
   }
 
   /**
-   * Circular, skipping every home in `tried` (per turn), so a recovered primary is retried; null once all were tried.
-   * Nothing persists here: `process.env.CODEX_HOME` carries the active home, and a respawn starts on the primary
-   * unless the host names another home in `CODEX_START_HOME`.
+   * Skips every home in `tried` (per turn), so a recovered primary is retried; null once all were tried.
+   * `process.env.CODEX_HOME` carries the active home.
    */
   rotateCodexHome(current: string, tried: ReadonlySet<string>): string | null {
-    const ring = this.codexHomeRing;
-    const start = Math.max(0, ring.indexOf(current));
-    for (let step = 1; step <= ring.length; step++) {
-      const candidate = ring[(start + step) % ring.length];
-      if (!tried.has(candidate)) return candidate;
-    }
-    return null;
+    return codexHomesAfter(current, this.codexHomeRing).find((home) => !tried.has(home)) ?? null;
+  }
+
+  /** The home to move to before a query, while the active one rests; null to stay. */
+  private homeInsteadOfResting(): string | null {
+    const active = resolveCodexConfigDir();
+    if (!codexHomeRests(active)) return null;
+    return codexHomesAfter(active, this.codexHomeRing).find((home) => !codexHomeRests(home)) ?? null;
   }
 
   registerMemorySessionHook(hook: MemorySessionHookRegistration): void {
@@ -867,14 +846,12 @@ export class CodexProvider implements AgentProvider {
 
     async function* gen(): AsyncGenerator<ProviderEvent> {
       // Before any config write or app-server start, so a later startup failure cannot hide the recorded reason.
-      refuseUnregisteredCodexHome(self.pendingStartHome ?? resolveCodexConfigDir());
-      if (self.pendingStartHome) {
-        console.error(
-          `[codex-provider] Starting on ${self.pendingStartHome}: the host marked earlier accounts at quota`,
-        );
-        process.env.CODEX_HOME = self.pendingStartHome;
-        mirrorCodexAgentsToHome(self.primaryCodexHome, self.pendingStartHome);
-        self.pendingStartHome = null;
+      const startHome = self.homeInsteadOfResting();
+      refuseUnregisteredCodexHome(startHome ?? resolveCodexConfigDir());
+      if (startHome) {
+        console.error(`[codex-provider] Starting on ${startHome}: the account before it was refused`);
+        process.env.CODEX_HOME = startHome;
+        mirrorCodexAgentsToHome(self.primaryCodexHome, startHome);
       }
       writeCodexMcpConfigToml(self.mcpServers);
       syncCodexHookTrust(resolveCodexConfigDir());
@@ -996,6 +973,7 @@ export class CodexProvider implements AgentProvider {
               previousThreadId,
               nextThreadId: threadId,
               originalText: text,
+              acted: turnAccum.acted,
               initYielded,
             });
             attemptText = transition.attemptText;
@@ -1086,6 +1064,17 @@ export class CodexProvider implements AgentProvider {
                 }
                 const eligible = isCodexOAuthRotationEligible(ev.classification);
                 if (eligible) slotResets.push(ev.resetAt ?? null);
+                if (ev.classification === 'quota' || ev.classification === 'auth_invalidated') {
+                  restCodexHome(currentCodexHome, ev.resetAt);
+                }
+                if (ev.classification === 'quota') {
+                  yield {
+                    type: 'codex_account_exhausted',
+                    home: currentCodexHome,
+                    resetAt: ev.resetAt ?? null,
+                    loginId: loginId ?? null,
+                  };
+                }
                 const nextHome = eligible ? self.rotateCodexHome(currentCodexHome, triedHomes) : null;
                 if (nextHome) {
                   triedHomes.add(nextHome);
@@ -1101,14 +1090,6 @@ export class CodexProvider implements AgentProvider {
                     }
                   }
 
-                  if (ev.classification === 'quota') {
-                    yield {
-                      type: 'codex_account_exhausted',
-                      home: currentCodexHome,
-                      resetAt: ev.resetAt ?? null,
-                      loginId: self.codexLoginIds[currentCodexHome] ?? null,
-                    };
-                  }
                   yield {
                     type: 'progress',
                     message: formatBlockquoteLabel(
@@ -1232,7 +1213,18 @@ export type CodexTurnAccumulator = {
   countedItemIds: Set<string>;
   // Duplicate-emission guard; see the `thread/tokenUsage/updated` handler.
   lastUsageKey: string | null;
+  /** An attempt at this turn started something other than text. */
+  acted: boolean;
 };
+
+const TEXT_ITEM_TYPES: ReadonlySet<unknown> = new Set([
+  'userMessage',
+  'agentMessage',
+  'reasoning',
+  'plan',
+  'contextCompaction',
+  'hookPrompt',
+]);
 
 export function createCodexTurnAccumulator(): CodexTurnAccumulator {
   return {
@@ -1244,6 +1236,7 @@ export function createCodexTurnAccumulator(): CodexTurnAccumulator {
     steps: 0,
     countedItemIds: new Set(),
     lastUsageKey: null,
+    acted: false,
   };
 }
 
@@ -1418,6 +1411,7 @@ export async function* runOneTurn(
       turnAccum.steps++;
       if (stepItemId) turnAccum.countedItemIds.add(stepItemId);
     }
+    turnAccum.acted ||= !TEXT_ITEM_TYPES.has(item?.type);
     emitCollaborationProgress(item);
     noteChildAgentQuotaFailure(item);
     if (item?.type === 'agentMessage' && item.text) resultText = item.text;
@@ -1703,6 +1697,7 @@ export async function* runOneTurn(
         break;
       }
       case 'item/started': {
+        turnAccum.acted ||= !TEXT_ITEM_TYPES.has((params.item as { type?: unknown } | undefined)?.type);
         emitCollaborationProgress(params.item);
         // A child's quota failure can already be visible on item/started; catching it here saves a round trip.
         noteChildAgentQuotaFailure(params.item);
@@ -1714,6 +1709,7 @@ export async function* runOneTurn(
       }
       case 'rawResponseItem/completed': {
         const item = params.item as RawImageGenerationResponseItem | undefined;
+        turnAccum.acted ||= item?.type === 'image_generation_call';
         const generatedImagePath = materializeRawImageGeneration(item);
         if (generatedImagePath) {
           emitGeneratedFile(generatedImagePath, imageGenerationKey(item, `path:${generatedImagePath}`));

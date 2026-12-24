@@ -16,6 +16,7 @@ import type { McpToolDefinition } from './types.js';
 import { getSessionSpawnTaskId } from '../modules/mailbox/index.js';
 import { getCentralDb } from '../central-db.js';
 import { getConfig } from '../config.js';
+import { HEADLESS_DEPTH_ENV } from '../cli/headless-depth.js';
 
 function log(msg: string): void {
   console.error(`[mcp-tools] ${msg}`);
@@ -74,6 +75,8 @@ const allTools: McpToolDefinition[] = [];
 const toolMap = new Map<string, McpToolDefinition>();
 
 export function registerTools(tools: McpToolDefinition[]): void {
+  // A headless run reads this server from the config of the agent that started it, whose thread these tools act in.
+  if (process.env[HEADLESS_DEPTH_ENV]) return;
   for (const t of tools) {
     if (process.env.NANOCLAW_WIKI_MAINTENANCE === '1' && t.tool.name !== 'wiki_admission') continue;
     if (toolMap.has(t.tool.name)) {

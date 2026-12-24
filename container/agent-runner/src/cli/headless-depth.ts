@@ -11,3 +11,12 @@ export function headlessDepthRefusal(env: NodeJS.ProcessEnv): string | null {
     ? null
     : `this is already a headless run inside a headless run, which may not start another`;
 }
+
+/** For codex-exec.sh, with the command's name as its argument. */
+if (import.meta.main) {
+  const refusal = headlessDepthRefusal(process.env);
+  if (refusal) {
+    process.stderr.write(`${process.argv[2]}: refused: ${refusal}\n`);
+    process.exitCode = 2;
+  }
+}

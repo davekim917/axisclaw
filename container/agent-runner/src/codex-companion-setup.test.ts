@@ -77,6 +77,7 @@ describe('renderMcpServer', () => {
       '[mcp_servers.nanoclaw]',
       'type = "stdio"',
       'command = "bun"',
+      'env_vars = ["NANOCLAW_HEADLESS_DEPTH"]',
       'args = ["run", "/app/mcp.ts"]',
       '[mcp_servers.nanoclaw.env]',
       'FOO = "bar"',

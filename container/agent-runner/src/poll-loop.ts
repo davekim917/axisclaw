@@ -89,9 +89,10 @@ import { retryDeferredCleanup } from './modules/mailbox/admission.js';
 import { clearBatchAnchors, getBatchAnchor, setCurrentBatchAnchors } from './current-batch.js';
 import { deniedModelFor, type ModelDenial } from './denied-models.js';
 import { reportSpentAccount } from './providers/claude-accounts.js';
+import { reportCodexRefusal } from './providers/codex-accounts.js';
 import { modelBelongsToProvider } from './providers/model-vocabulary.js';
 import { formatLocalTime, TIMEZONE } from './timezone.js';
-import { formatCredentialRotationNotice } from './credential-rotation-notice.js';
+import { formatCredentialRetryPrompt } from './credential-rotation-notice.js';
 import { formatBlockquoteLabel } from './providers/thinking-labels.js';
 import {
   formatMessages,
@@ -173,51 +174,6 @@ const TRANSIENT_OVERLOAD_HEARTBEAT_MS = 10_000;
 export function transientOverloadDelayMs(n: number, rand: number = Math.random()): number {
   const ceil = Math.min(TRANSIENT_OVERLOAD_CAP_MS, TRANSIENT_OVERLOAD_BASE_MS * 2 ** n);
   return Math.floor(ceil / 2 + rand * (ceil / 2));
-}
-
-/**
- * The prompt is replaced by a pointer when the resumed transcript already holds
- * it, so the batch is not in context twice. Pass `rotation` only from the
- * rotation retry: the notice must never appear on a retry that swapped nothing.
- * `acted: false` (no attempt at this batch started a tool call) drops the
- * instruction to inspect side effects, since there are none.
- */
-export function formatCredentialRetryPrompt(
-  prompt: string,
-  batch: MessageInRow[],
-  rotation?: { rotated: boolean; position?: number; ringSize?: number },
-  promptAlreadyInTranscript = false,
-  acted = true,
-): string {
-  const payload = promptAlreadyInTranscript
-    ? 'The interrupted batch is the inbound message this attempt already recorded above in this conversation; it is not repeated here.\n'
-    : prompt;
-  if (!acted && rotation?.rotated) {
-    return (
-      '<runner-retry-provenance>\n' +
-      'The previous attempt at this batch was refused by the API before it took any action, so there is nothing to ' +
-      'inspect or undo. It ran on a credential that has since been rotated: any usage-limit text in this ' +
-      'conversation describes that credential, not this attempt.\n' +
-      '</runner-retry-provenance>\n\n' +
-      payload
-    );
-  }
-  const task = batch.find((message) => message.kind === 'task');
-  const occurrence = task ? ` Task occurrence ID: ${JSON.stringify(task.id)}.` : '';
-  const rotationNotice =
-    rotation?.rotated && rotation.position !== undefined && rotation.ringSize !== undefined
-      ? `${formatCredentialRotationNotice({ position: rotation.position, ringSize: rotation.ringSize })}\n\n`
-      : '';
-  return (
-    '<runner-retry-provenance>\n' +
-    'A retryable failure interrupted an earlier attempt for this same inbound batch.' +
-    `${occurrence} The runner has not recorded a completed result for this batch. ` +
-    'Treat the repeated payload below as retry context, not a new delivery. ' +
-    'Before repeating side effects, inspect durable effects already produced, then continue the unfinished work.\n' +
-    '</runner-retry-provenance>\n\n' +
-    rotationNotice +
-    payload
-  );
 }
 
 /**
@@ -3168,15 +3124,7 @@ export async function handleEvent(event: ProviderEvent, routing: RoutingContext)
       break;
     case 'codex_login_refused':
     case 'codex_account_exhausted':
-      await writeMessageOut({
-        id: generateId(),
-        kind: 'system',
-        content: JSON.stringify({
-          action: event.type,
-          ...(event.type === 'codex_account_exhausted' ? { home: event.home, resetAt: event.resetAt ?? null } : {}),
-          loginId: event.loginId ?? null,
-        }),
-      });
+      await reportCodexRefusal(event);
       break;
     case 'claude_account_exhausted':
       await reportSpentAccount(event);

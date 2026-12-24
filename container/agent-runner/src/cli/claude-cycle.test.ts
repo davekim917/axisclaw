@@ -13,8 +13,8 @@ import { activeCredentialRing } from '../providers/claude-credential-ring.js';
 import { ClaudeProvider } from '../providers/claude.js';
 import { allowSubprocess } from '../test-hermeticity.js';
 import { claudeCyclePlan, runClaudeCycle } from './claude-cycle.js';
-import { requestNextAccount, type NextAccountRequest } from './claude-account-client.js';
-import { startClaudeAccountService } from './claude-account-service.js';
+import { requestNextAccount, type NextAccountRequest } from './account-client.js';
+import { startAccountService } from './account-service.js';
 
 allowSubprocess(['claude-fake']);
 
@@ -114,7 +114,7 @@ async function run(
   stderr.on('data', (chunk: Buffer) => err.push(chunk));
   const plan = claudeCyclePlan(argv);
   if (!plan) throw new Error('not a cycling call');
-  const runner = await startClaudeAccountService(activeCredentialRing(env));
+  const runner = await startAccountService(activeCredentialRing(env));
   const code = await runClaudeCycle(plan, {
     nextAccount: (request) => requestNextAccount(runner.socketPath, request),
     env: shellEnv,
@@ -251,7 +251,7 @@ describe('the account the runner names', () => {
   it('is never "none" when the runner cannot answer', async () => {
     const answer = (socketPath: string, request: NextAccountRequest) =>
       requestNextAccount(socketPath, request).then(JSON.stringify, String);
-    const service = await startClaudeAccountService(activeCredentialRing(RING));
+    const service = await startAccountService(activeCredentialRing(RING));
     try {
       await requestNextAccount(service.socketPath, { tried: [] });
       const tried = [fingerprint('dead')];
@@ -263,14 +263,14 @@ describe('the account the runner names', () => {
         { tried: [fingerprint('healthy')], refusal: { classification: 'quota' } },
       ]) {
         const request = malformed as unknown as NextAccountRequest;
-        expect(await answer(service.socketPath, request)).toContain('did not name an account');
+        expect(await answer(service.socketPath, request)).toContain('did not answer');
       }
       expect(getCredentialRefusals('claude')).toEqual({});
       expect(getUndeliveredMessages()).toEqual([]);
     } finally {
       await service.stop();
     }
-    expect(await answer(service.socketPath, { tried: [] })).toContain('did not name an account');
+    expect(await answer(service.socketPath, { tried: [] })).toContain('did not answer');
   });
 });
 
@@ -313,9 +313,7 @@ describe('a runner that does not answer', () => {
     ['a name that is no text', { account: { ...account, name: 7 } }],
   ])('starts no CLI on an answer with %s', async (_name, reply) => {
     const { executable, started } = fakeCli();
-    await withRunner([reply], (socketPath) =>
-      expect(cycle(socketPath, executable)).rejects.toThrow('did not name an account'),
-    );
+    await withRunner([reply], (socketPath) => expect(cycle(socketPath, executable)).rejects.toThrow('did not answer'));
     expect(started()).toBe(false);
   });
 
@@ -323,7 +321,7 @@ describe('a runner that does not answer', () => {
     for (const replies of [[], [{ account }]]) {
       const { executable, started } = fakeCli();
       await withRunner(replies, (socketPath) =>
-        expect(cycle(socketPath, executable, 200)).rejects.toThrow('did not name an account'),
+        expect(cycle(socketPath, executable, 200)).rejects.toThrow('did not answer'),
       );
       expect(started()).toBe(replies.length > 0);
     }
@@ -414,7 +412,7 @@ describe('one memory of the accounts, for the runner and for headless runs', () 
   it("moves the session past an account that a headless run spent while the session's own still served", async () => {
     const env = { CLAUDE_CODE_OAUTH_TOKEN: 'a', CLAUDE_CODE_OAUTH_TOKEN_2: 'b', CLAUDE_CODE_OAUTH_TOKEN_3: 'c' };
     const session = new ClaudeProvider({ env });
-    const service = await startClaudeAccountService(activeCredentialRing(env));
+    const service = await startAccountService(activeCredentialRing(env));
     const saved = process.env.CLAUDE_CODE_OAUTH_TOKEN;
     try {
       const tried = [fingerprint('a')];

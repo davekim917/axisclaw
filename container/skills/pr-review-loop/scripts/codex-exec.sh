@@ -312,23 +312,23 @@ fi
 
 # codex prints a failed turn as `ERROR: <message>` on stderr and exits 1, after
 # echoing the prompt there, so only the last ERROR line counts. Under --json the
-# failure is a `turn.failed` event on stdout instead. Every usage-limit sentence
-# in the codex CLI starts "You've hit your usage limit", and a workspace with no
-# credits left or at its spend cap fails with "Your workspace is out of credits",
-# "You're out of credits" or "You hit your spend cap", which leave the account as
-# spent; only a failure message that starts with one of these counts. Where the
-# failure carries codex's structured error kind, stderr is not read: a usage-limit
-# kind, or codex's own failure message naming a spent account, decides.
-# limit.cjs match|reset <err> <out>: match exits 0 on a usage-limit failure;
-# reset prints the epoch its "try again at" names, or exits 1.
-limit_js() {
-  local js
-  js=$(command -v node || command -v bun) || return 2
-  [ -f "$work/limit.cjs" ] || cat >"$work/limit.cjs" <<'JS'
-const fs = require('fs');
-const [mode, errFile, outFile] = process.argv.slice(2);
+# failure is a `turn.failed` event on stdout instead. Whether it is about the
+# account (its limit is reached, its plan has ended, its login is refused) is
+# decided by the agent runner's own test, codex-refusal.ts. Where there is such an
+# event, stderr is not read.
+# refusal.mjs match|reset <err> <out>: match prints the refusal (quota or
+# auth_invalidated), or exits 1; reset prints the epoch its "try again at" names,
+# or exits 1. Exit 2: nothing here can load the test.
+refusal_test="$script_dir/../../../agent-runner/src/providers/codex-refusal.ts"
+[ -f "$refusal_test" ] || refusal_test=/app/src/providers/codex-refusal.ts
+refusal_js() {
+  local rt rc
+  [ -f "$work/refusal.mjs" ] || cat >"$work/refusal.mjs" <<'JS'
+import fs from 'node:fs';
+import { pathToFileURL } from 'node:url';
+const [mode, errFile, outFile, test] = process.argv.slice(2);
+const { codexAccountRefusal } = await import(pathToFileURL(test).href).catch(() => process.exit(2));
 const strip = (s) => s.replace(/\x1b\[[0-9;]*m/g, '');
-const LIMIT = /^(?:You['\u{2019}]ve hit your usage limit|Your workspace is out of credits|You['\u{2019}]re out of credits|You hit your spend cap)/u;
 const kindOf = (error) => {
   for (const [key, value] of Object.entries(error ?? {})) {
     if (/^codex_?error_?info$/i.test(key)) return value;
@@ -342,24 +342,24 @@ const failures = lines.flatMap((l) => {
 });
 const structured = failures.filter((error) => kindOf(error) !== undefined && kindOf(error) !== null);
 // Only codex's last ERROR line is its own failure: the prompt is echoed to stderr first and may quote an old one.
-const lastError = structured.length
+const lastError = failures.length
   ? undefined
   : strip(fs.readFileSync(errFile, 'utf8'))
       .split('\n')
       .filter((l) => l.startsWith('ERROR: '))
       .at(-1);
-const errors = lastError !== undefined && LIMIT.test(lastError.slice(7)) ? [lastError.slice(7)] : [];
-// A structured usage-limit kind, or codex's own failure message naming a spent account.
-const failed = (structured.length ? structured : failures).flatMap((error) => {
+const failed = (structured.length ? structured : failures).map((error) => {
   const kind = kindOf(error);
-  if (kind !== undefined && kind !== null) {
-    if (typeof kind === 'string' && /^usage_?limit_?exceeded$/i.test(kind)) return [String(error.message ?? '')];
-    return typeof error.message === 'string' && LIMIT.test(error.message) ? [error.message] : [];
-  }
-  return typeof error.message === 'string' && LIMIT.test(error.message) ? [error.message] : [];
+  return { message: String(error.message ?? ''), kind: typeof kind === 'string' ? kind : undefined };
 });
-if (mode === 'match') process.exit(errors.length + failed.length ? 0 : 1);
-const text = failed.at(-1) ?? errors.at(-1) ?? '';
+if (lastError !== undefined) failed.unshift({ message: lastError.slice(7) });
+const refused = failed.filter(({ message, kind }) => codexAccountRefusal(message, kind)).at(-1);
+if (!refused) process.exit(1);
+const text = refused.message;
+if (mode === 'match') {
+  console.log(codexAccountRefusal(text, refused.kind));
+  process.exit(0);
+}
 // codex prints local time, with the date only when the reset falls on a later day.
 const dated = /try again at ([A-Za-z]{3,9}\.? \d{1,2}(?:st|nd|rd|th)?,? \d{4},? \d{1,2}:\d{2}(?::\d{2})? ?(?:AM|PM)?)/i.exec(text);
 const timeOnly = /try again at (\d{1,2}):(\d{2})(?::(\d{2}))? ?(AM|PM)\b/i.exec(text);
@@ -376,15 +376,26 @@ const now = Date.now();
 if (!Number.isFinite(at) || at <= now) process.exit(1);
 console.log(Math.floor(Math.min(at, now + 7 * 24 * 60 * 60 * 1000) / 1000));
 JS
-  "$js" "$work/limit.cjs" "$1" "$work/err" "$work/out"
+  # As run_family_js: which of them imports TypeScript depends on the version.
+  for rt in "node" "node --experimental-strip-types" "bun --no-env-file --config=/dev/null"; do
+    command -v "${rt%% *}" >/dev/null || continue
+    # shellcheck disable=SC2086
+    (cd / && NODE_NO_WARNINGS=1 $rt "$work/refusal.mjs" "$1" "$work/err" "$work/out" "$refusal_test")
+    rc=$?
+    [ "$rc" -eq 2 ] || return "$rc"
+  done
+  return 2
 }
-usage_limited() {
-  limit_js match
+# Whether the attempt failed on its account; sets refused_for to the refusal.
+refused_for=""
+account_refused() {
+  refused_for=$(refusal_js match)
   case $? in
     0) return 0 ;;
     1) return 1 ;;
   esac
-  # Without node or bun: a --json failure decides from stdout alone.
+  refused_for=quota
+  # Without the test, only a usage limit is read: a --json failure decides from stdout alone.
   if grep -q '^{"type":"turn\.failed"' "$work/out"; then
     grep -q -E '^\{"type":"turn\.failed","error":\{"message":"(You.ve hit your usage limit|Your workspace is out of credits|You.re out of credits|You hit your spend cap)' "$work/out"
     return
@@ -433,13 +444,24 @@ mark_file() {
   real=$(account_of "$1")
   printf '%s/%s\n' "$mark_dir" "$(printf '%s' "$real" | tr '/' '%')"
 }
-# Only the failure itself, as usage_limited reads it: a prompt quoting an older
+# Only the failure itself, as account_refused reads it: a prompt quoting an older
 # limit message is echoed earlier, and never as codex's own ERROR line.
 limit_reset_epoch() {
-  limit_js reset
+  refusal_js reset
 }
+# In an agent container the runner keeps the marks: one memory and one order for its
+# own session and every codex exec, and it tells the host. Prints the homes to move
+# on to from the one named, and exits 3 while that one's account rests.
+runner_keeps_marks() { [ -n "${NANOCLAW_ACCOUNT_SOCKET:-}" ] && ! host_runtime; }
+ask_runner() { (cd / && bun --no-env-file --config=/dev/null /app/src/cli/codex-account.ts "$@"); }
 mark_exhausted() {
   local file until was
+  if runner_keeps_marks; then
+    ask_runner "$1" "${refused_for:-quota}" "$(limit_reset_epoch 2>/dev/null)" >/dev/null
+    return 0
+  fi
+  # A refused login gets no mark: a new sign-in works at once, and no session is started off the account before it.
+  [ "$refused_for" != auth_invalidated ] || return 0
   file=$(mark_file "$1")
   until=$(limit_reset_epoch 2>/dev/null) || until=$(($(date +%s) + 3600))
   # A mark only grows: a later limit with no reset time keeps the known one.
@@ -450,6 +472,11 @@ mark_exhausted() {
 }
 is_exhausted() {
   local until
+  if runner_keeps_marks; then
+    ask_runner "$1" >/dev/null
+    [ $? -eq 3 ]
+    return
+  fi
   until=$(cat "$(mark_file "$1")" 2>/dev/null) || return 1
   [[ "$until" =~ ^[0-9]+$ ]] && [ "$until" -gt "$(date +%s)" ]
 }
@@ -924,6 +951,11 @@ drop_logins() {
   exit 1
 }
 
+if [ "$asks_help$start_home_only$check_fallback_only$is_limited_only" = 0000 ] && [ -z "$mark_home$move_thread$wait_thread$locate_thread$record_thread$use_account" ]; then
+  # shellcheck source=headless-level.sh
+  . "$script_dir/headless-level.sh"
+fi
+
 if [ "$passthrough" -eq 1 ] && [ "$start_home_only" -eq 0 ] && [ "$check_fallback_only" -eq 0 ] && [ "$is_limited_only" -eq 0 ] && [ -z "$mark_home$move_thread$wait_thread$locate_thread$record_thread$use_account" ]; then
   drop_logins
   reopened=""
@@ -1144,15 +1176,28 @@ fi
 
 fallback_home() {
   local current="$1" skip_exhausted="${2:-0}" need_store="${3:-0}" candidate n=1 unguarded=0 gap
-  local candidates=() tried=("${@:4}") prior account
-  while [ -d "$HOME/.codex-fallback-$n" ]; do
-    candidates+=("$HOME/.codex-fallback-$n")
-    n=$((n + 1))
-  done
+  local candidates=() ring=() tried=("${@:4}") prior account
+  if runner_keeps_marks; then
+    mapfile -t candidates < <(ask_runner "$current")
+  fi
+  if [ "${#candidates[@]}" -eq 0 ]; then
+    while [ -d "$HOME/.codex-fallback-$n" ]; do
+      candidates+=("$HOME/.codex-fallback-$n")
+      n=$((n + 1))
+    done
+    if ! host_runtime; then
+      # No runner answers, so its order from here: the container's own home (a peer's
+      # is its runtime home), then the fallbacks, and round again from the one in use.
+      [ -d "$HOME/.codex-runtime" ] && ring=("$HOME/.codex-runtime") || ring=("$HOME/.codex")
+      ring+=("${candidates[@]}")
+      for n in "${!ring[@]}"; do
+        [ "${ring[n]}" -ef "$current" ] && candidates=("${ring[@]:n+1}" "${ring[@]:0:n}")
+      done
+    fi
+  fi
   candidates+=("$HOME/.codex-host-secondary" "$HOME/.codex-secondary")
   # The host's ~/.codex pairs with ~/.codex-host-secondary, so a session moved
-  # there can come back. A container's ~/.codex is its runtime home's own staged
-  # credential.
+  # there can come back.
   if [ "$current" -ef "$HOME/.codex-host-secondary" ] || [ "$current" -ef "$HOME/.codex-secondary" ]; then
     candidates+=("$HOME/.codex")
   fi
@@ -1554,10 +1599,12 @@ while :; do
     echo "codex-exec: account=$current exit=14" >&2
     exit 14
   fi
-  if [ "$rc" -eq 0 ] || ! usage_limited; then
+  if [ "$rc" -eq 0 ] || ! account_refused; then
     finish "$current" "$rc"
   fi
   mark_exhausted "$current"
+  hit="hit its Codex usage limit"
+  [ "$refused_for" != auth_invalidated ] || hit="had its Codex login refused"
   actions=$(attempt_actions "$current")
   if [ "$actions" != 0 ]; then
     if [ "$actions" = unknown ]; then
@@ -1570,19 +1617,19 @@ while :; do
     else
       replay_status="no further attempt was made"
     fi
-    echo "codex-exec: $current hit its Codex usage limit mid-run after $actions; $replay_status, so no command, edit or tool call repeats on another account. Resume or redo the task by hand" >&2
+    echo "codex-exec: $current $hit mid-run after $actions; $replay_status, so no command, edit or tool call repeats on another account. Resume or redo the task by hand" >&2
     finish "$current" 13
   fi
   next=$(fallback_home "$current" 1 0 "${tried[@]}")
   case $? in
     0) ;;
     3)
-      echo "codex-exec: $current hit its Codex usage limit; no fallback account here is confirmed to dispatch every hook $current does, so none is used; use a non-Codex frontier reviewer" >&2
+      echo "codex-exec: $current $hit; no fallback account here is confirmed to dispatch every hook $current does, so none is used; use a non-Codex frontier reviewer" >&2
       finish "$current" 13 ;;
     *)
-      echo "codex-exec: $current hit its Codex usage limit and no eligible fallback account is available; use a non-Codex frontier reviewer" >&2
+      echo "codex-exec: $current $hit and no eligible fallback account is available; use a non-Codex frontier reviewer" >&2
       finish "$current" 13 ;;
   esac
-  echo "codex-exec: $current hit its Codex usage limit; rerunning with CODEX_HOME=$next" >&2
+  echo "codex-exec: $current $hit; rerunning with CODEX_HOME=$next" >&2
   current=$next
 done

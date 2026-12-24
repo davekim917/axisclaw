@@ -4,6 +4,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 
+import { HEADLESS_DEPTH_ENV, headlessDepthRefusal } from '../cli/headless-depth.js';
 import layout from './opencode2-layout.json' with { type: 'json' };
 import { openCode2HostLaunch } from './opencode2-host.js';
 import { openCode2Opener, pinnedCatalog, STATE_ROOTS } from './opencode2-opener.js';
@@ -48,18 +49,20 @@ function ready(source: NodeJS.ProcessEnv): { launch: ReturnType<typeof openCode2
   }
 }
 
-/** `available --model <slug>` answers no for a model whose provider the host's managed policy leaves out. */
-function withheldModel(args: readonly string[]): string | undefined {
+/** Why the model asked for, or else the managed default, cannot answer here. */
+function unservedModel(args: readonly string[], source: NodeJS.ProcessEnv): string | undefined {
+  const { model: managed = '', providers = {} } = JSON.parse(
+    fs.readFileSync(path.join(layout.managed, 'opencode.json'), 'utf8'),
+  ) as { model?: string; providers?: Record<string, { settings?: { baseURL?: string } }> };
   const at = args.findIndex((arg) => arg === '--model' || arg === '-m');
-  const model = at >= 0 ? args[at + 1] : args.find((arg) => arg.startsWith('--model='))?.slice('--model='.length);
-  if (model === undefined) return undefined;
+  const asked = at >= 0 ? args[at + 1] : args.find((arg) => arg.startsWith('--model='))?.slice('--model='.length);
+  const model = asked ?? managed;
   const provider = model.includes('/') ? model.slice(0, model.indexOf('/')) : '';
-  const { providers = {} } = JSON.parse(fs.readFileSync(path.join(layout.managed, 'opencode.json'), 'utf8')) as {
-    providers?: Record<string, unknown>;
-  };
-  return Object.hasOwn(providers, provider)
-    ? undefined
-    : `the managed policy offers no provider "${provider}" for ${model}`;
+  if (!Object.hasOwn(providers, provider)) return `the managed policy offers no provider "${provider}" for ${model}`;
+  // OpenCode's own models run on the workgroup's OpenCode key; another provider names its endpoint and has its own.
+  return source.NANOCLAW_OPENCODE_KEYLESS === '1' && !providers[provider].settings?.baseURL
+    ? 'this workgroup has no OpenCode key'
+    : undefined;
 }
 
 function cliEnv(env: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
@@ -87,15 +90,14 @@ export async function openCode2Headless(
     );
     return 2;
   }
-  const status = ready(source);
-  if ('reason' in status) console.error(`opencode2-headless: ${status.reason}`);
-  if (command === 'available') {
-    if ('reason' in status) return 1;
-    const withheld = withheldModel(args);
-    if (withheld) console.error(`opencode2-headless: ${withheld}`);
-    return withheld ? 1 : 0;
-  }
-  if ('reason' in status) return 2;
+  const status = ready({ ...source, [HEADLESS_DEPTH_ENV]: String(Number(source[HEADLESS_DEPTH_ENV] ?? 0) + 1) });
+  const refusal =
+    ('reason' in status ? status.reason : undefined) ??
+    (command === 'run' ? headlessDepthRefusal(source) : undefined) ??
+    (command === 'models' ? undefined : unservedModel(args, source));
+  if (refusal) console.error(`opencode2-headless: ${refusal}`);
+  if (command === 'available') return refusal ? 1 : 0;
+  if (refusal || 'reason' in status) return 2;
   const { launch } = status;
   const root = fs.mkdtempSync(
     path.join(

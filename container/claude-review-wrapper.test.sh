@@ -9,7 +9,7 @@ BOOTSTRAP=$HOME/plugins/bootstrap # as this host's agents get it; an install wit
 bounded=(--rm --network none --memory 2g --memory-swap 2g --pids-limit 256 --entrypoint timeout)
 docker run "${bounded[@]}" --name "claude-launcher-test-$$" -i \
   -v "$ROOT/container/agent-runner/src:/app/src:ro" "$IMAGE" -k 5 60 bun - <<'TEST'
-import { startClaudeAccountService } from '/app/src/cli/claude-account-service.ts';
+import { startAccountService } from '/app/src/cli/account-service.ts';
 import { initTestSessionDb } from '/app/src/modules/mailbox/testing.ts';
 import { activeCredentialRing } from '/app/src/providers/claude-credential-ring.ts';
 import { messagesSideReply, messagesStreamBody } from '/app/src/providers/messages-api-stub.ts';
@@ -34,9 +34,9 @@ const api = Bun.serve({ hostname: '127.0.0.1', port: 0, async fetch(req) {
   return new Response(messagesStreamBody(model, { text: 'review completed' }), { headers: { 'content-type': 'text/event-stream' } });
 } });
 initTestSessionDb();
-const accounts = await startClaudeAccountService(activeCredentialRing({ CLAUDE_CODE_OAUTH_TOKEN: 'fake-limited', CLAUDE_CODE_OAUTH_TOKEN_2: 'fake-healthy' }));
+const accounts = await startAccountService(activeCredentialRing({ CLAUDE_CODE_OAUTH_TOKEN: 'fake-limited', CLAUDE_CODE_OAUTH_TOKEN_2: 'fake-healthy' }));
 const child = Bun.spawn(['/bin/bash', '-lc', 'claude -p --model opus --effort high --safe-mode --no-session-persistence --permission-mode plan --tools "" --strict-mcp-config --output-format json'], {
-  env: { PATH: process.env.PATH, HOME: '/tmp', ANTHROPIC_BASE_URL: 'http://127.0.0.1:' + api.port, NANOCLAW_CLAUDE_ACCOUNT_SOCKET: accounts.socketPath },
+  env: { PATH: process.env.PATH, HOME: '/tmp', ANTHROPIC_BASE_URL: 'http://127.0.0.1:' + api.port, NANOCLAW_ACCOUNT_SOCKET: accounts.socketPath },
   stdin: new Blob(['review smoke 日本語\n']), stdout: 'pipe', stderr: 'pipe',
 });
 const [out, err, code] = await Promise.all([new Response(child.stdout).text(), new Response(child.stderr).text(), child.exited]);
@@ -53,6 +53,24 @@ docker run "${bounded[@]}" --name "claude-launcher-source-test-$$" "$IMAGE" -k 5
     *"claude review launcher: unavailable"*) echo "PASS: missing launcher source fails explicitly" ;;
     *) exit 1 ;;
   esac
+'
+# Codex and OpenCode from the PATH OpenCode gives its shells, and the level at which each is refused.
+docker run "${bounded[@]}" --name "codex-opencode-launcher-test-$$" -v "$ROOT/container/agent-runner/src:/app/src:ro" \
+  -v "$ROOT/container/skills:/app/skills:ro" -e PATH=/usr/local/bin:/usr/bin:/bin "$IMAGE" -k 5 60 /bin/bash -c '
+  codex --version | grep -q "^codex-cli " || { echo "codex does not start"; exit 1; }
+  export NANOCLAW_HEADLESS_DEPTH=2 NANOCLAW_CODEX_MODEL_ALIASES="{\"sol\":\"gpt-1\"}"
+  for run in "codex exec hi" "codex app-server" "opencode run hi"; do
+    output=$($run 2>&1 </dev/null; exit $?) # not an exec: this shell stands where the runner does
+    [ $? -eq 2 ] || { echo "$run: $output"; exit 1; }
+    case "$run: $output" in
+      codex*"already a headless run"* | opencode*"no managed OpenCode 2 policy"*) ;;
+      *) echo "$run: $output"; exit 1 ;;
+    esac
+  done
+  printf "#!/bin/sh\necho level \$NANOCLAW_HEADLESS_DEPTH\n" > /tmp/real && chmod 0755 /tmp/real
+  output=$(NANOCLAW_HEADLESS_DEPTH=0 CODEX_REAL_BIN=/tmp/real codex app-server; exit $?)
+  [ "$output" = "level 1" ] || { echo "the app-server an agent starts has: $output"; exit 1; }
+  echo "PASS: codex and opencode start from every shell, count their level and refuse what they may not run"
 '
 # The real CLI, started from a shell with its hooks switched off, is asked for one command after another. This script
 # stands where the runner does, so the shell must stay between it and the CLI: `; exit` keeps it from an exec.

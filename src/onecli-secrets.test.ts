@@ -21,6 +21,7 @@ import {
   resolveModalBlenderAllowedHost,
   resolveOnecliSpawnIdentity,
   resolveSecretUuids,
+  grantsOpenCode,
   resolveSpawnSecrets,
   sharedHostSecrets,
   slackUserTokenSecrets,
@@ -753,6 +754,18 @@ describe('resolveSpawnSecrets — exactly one OpenCode secret per agent', async 
 
     const granted = mutations.filter((m) => m.method === 'PUT').map((m) => m.url.split('/').pop());
     expect(granted.sort()).toEqual(['e3e3e3e3-e3e3-e3e3-e3e3-e3e3e3e3e3e3', 'e4e4e4e4-e4e4-e4e4-e4e4-e4e4e4e4e4e4']);
+  });
+
+  test("only a grant of an OpenCode secret reaches OpenCode's own models", async () => {
+    expect(await grantsOpenCode(['Exa', 'Retail OpenCode'])).toBe(true);
+    expect(await grantsOpenCode(['Exa', 'Hex'])).toBe(false);
+    expect(await grantsOpenCode([])).toBe(false);
+    // Of two rows with one name the grant takes the last.
+    const [openCode, exa] = [OPENCODE_ROWS[0], OPENCODE_ROWS[3]].map((row) => ({ ...row, name: 'Shared' }));
+    __setSecretsCacheForTest([openCode, exa]);
+    expect(await grantsOpenCode(['Shared'])).toBe(false);
+    __setSecretsCacheForTest([exa, openCode]);
+    expect(await grantsOpenCode(['Shared'])).toBe(true);
   });
 
   test('the spawn path resolves its grants through resolveSpawnSecrets with the fleet default and identity isolation', () => {

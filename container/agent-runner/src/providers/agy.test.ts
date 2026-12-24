@@ -401,19 +401,6 @@ describe('AgyProvider.query', () => {
     }
   });
 
-  it('gives agy the codex shim first on PATH, so a codex it runs passes the launch gate', async () => {
-    if (runsAsRoot) return;
-    const shimDir = path.join(dir, 'codex-shim');
-    fs.mkdirSync(shimDir);
-    fs.writeFileSync(path.join(shimDir, 'codex'), '#!/bin/sh\n', { mode: 0o755 });
-    const provider = registeredAgy({}, { binary, hooksPath, guardCommand, codexShimDir: shimDir });
-    const query = provider.query({ prompt: 'hi', cwd: dir });
-    for await (const event of query.events) {
-      if (event.type === 'result') query.end();
-    }
-    expect(fs.readFileSync(path.join(dir, 'env'), 'utf-8')).toContain(`PATH=${shimDir}:`);
-  });
-
   it('refuses to start agy without the guard registration', async () => {
     const provider = registeredAgy({}, { binary, hooksPath: path.join(dir, 'absent.json'), guardCommand });
     const query = provider.query({ prompt: 'hi', cwd: dir });

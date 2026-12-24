@@ -23,7 +23,7 @@ describe('a headless Claude inside headless runs', () => {
   });
 
   it('gets its account from the runner, where there is one to ask', () => {
-    const runner = { NANOCLAW_CLAUDE_ACCOUNT_SOCKET: '/tmp/runner.sock' };
+    const runner = { NANOCLAW_ACCOUNT_SOCKET: '/tmp/runner.sock' };
     expect(launch(runner, ['-p', 'x']).status).toBe(0);
     expect(launch(runner, ['--version']).status).toBe(64);
   });

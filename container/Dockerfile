@@ -534,13 +534,14 @@ RUN --mount=type=cache,target=/root/.cache/pnpm \
 
 # Login shells reset PATH on Debian and can drop Docker ENV-provided /pnpm,
 # which makes globally installed CLIs invisible to Codex/OpenCode shell tools.
-# Expose pnpm shims through /usr/local/bin as a belt-and-suspenders fallback.
+# Expose pnpm's commands through /usr/local/bin too, which is on every shell's
+# PATH. Not as links: a pnpm shim finds its package beside its own path.
 RUN printf "%s\n" \
         "export PNPM_HOME=/pnpm" \
         "case \":\$PATH:\" in *\":/pnpm:\"*) ;; *) export PATH=\"/pnpm:\$PATH\" ;; esac" \
         > /etc/profile.d/nanoclaw-pnpm.sh && \
     chmod 0644 /etc/profile.d/nanoclaw-pnpm.sh && \
-    find /pnpm -maxdepth 1 -type f -perm /111 -exec sh -c "ln -sf \"\$1\" \"/usr/local/bin/\$(basename \"\$1\")\"" _ {} \;
+    find /pnpm -maxdepth 1 -type f -perm /111 -exec sh -c 'to="/usr/local/bin/$(basename "$1")" && rm -f "$to" && printf "#!/bin/sh\nexec %s \"\$@\"\n" "$1" > "$to" && chmod 0755 "$to"' _ {} \;
 
 # Puppeteer config used by mmdc — points at the system Chromium and passes
 # --no-sandbox, without which mmdc launches and silently exits 0 producing no
@@ -559,8 +560,14 @@ COPY --chown=root:root --chmod=0755 started-by-runner.sh /usr/local/libexec/star
 COPY --chmod=0755 claude-review-wrapper.sh /pnpm/claude
 RUN test -x /pnpm/claude
 
+# The same for codex. The variable names the real one for the shim and for what registers plugins.
+ENV CODEX_REAL_BIN=/pnpm/codex-real
+RUN mv /pnpm/codex "$CODEX_REAL_BIN" && test -x "$CODEX_REAL_BIN"
+COPY --chmod=0755 codex-wrapper.sh /pnpm/codex
+
 # In /usr/local/bin, the one install directory on every shell's PATH: OpenCode 2 gives its shells no /pnpm.
 COPY --chmod=0755 agy-wrapper.sh /usr/local/bin/agy
+COPY --chmod=0755 opencode-wrapper.sh /usr/local/bin/opencode
 
 # ---- Source taps --------------------------------------------------------------
 # Record data-source calls to the per-container ledger the reply's sources footer is built from, only in a container

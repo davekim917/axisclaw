@@ -14,6 +14,7 @@ import { getRateLimitSampleRows } from '../modules/mailbox/index.js';
 import { closeSessionDb, initTestSessionDb } from '../modules/mailbox/testing.js';
 import { MEMORY_SESSION_HOOK } from '../memory/session-hook.js';
 import { writeCodexRegistrationVerdict } from '../codex-home-sentinel.js';
+import { restCodexHome } from './codex-accounts.js';
 import { CodexProvider } from './codex.js';
 import { getOutboundDb } from '../mailbox/sqlite/connection.js';
 
@@ -35,7 +36,7 @@ const ORIGINAL_ENV = {
   FAKE_CODEX_RESET_BY_INSTANCE: process.env.FAKE_CODEX_RESET_BY_INSTANCE,
   FAKE_CODEX_PUSH_WEEKLY_BY_INSTANCE: process.env.FAKE_CODEX_PUSH_WEEKLY_BY_INSTANCE,
   FAKE_CODEX_SILENT_INIT_INSTANCES: process.env.FAKE_CODEX_SILENT_INIT_INSTANCES,
-  CODEX_START_HOME: process.env.CODEX_START_HOME,
+  CODEX_RESTING_HOMES: process.env.CODEX_RESTING_HOMES,
   NANOCLAW_CODEX_LOGIN_IDS: process.env.NANOCLAW_CODEX_LOGIN_IDS,
   FAKE_CODEX_REFUSE_FIRST_LOGIN: process.env.FAKE_CODEX_REFUSE_FIRST_LOGIN,
   CODEX_INIT_TIMEOUT_MS: process.env.CODEX_INIT_TIMEOUT_MS,
@@ -225,8 +226,8 @@ async function run(opts: {
   pushedTurns?: number;
   /** Weekly usedPercent each instance pushes mid-turn (comma list, blank = default weekly+1). */
   pushWeeklyByInstance?: string;
-  /** The host's `CODEX_START_HOME` hint. */
-  startHome?: string;
+  /** Homes whose account the host had marked when it started the container. */
+  resting?: string[];
   /** Instances that never answer `initialize` (comma list); the init timeout drops to 200ms when set. */
   silentInitInstances?: string;
   refuseFirstLogin?: 'unauthorized' | 'status-only';
@@ -252,7 +253,10 @@ async function run(opts: {
   else delete process.env.CODEX_FALLBACK_HOMES;
   for (const home of [codexHome, ...(opts.fallbackHomes ?? [])]) {
     const failed = opts.failedVerdicts?.includes(home);
-    writeCodexRegistrationVerdict(home, failed ? { ok: false, reason: 'plugin registration failed: held: disk full' } : { ok: true });
+    writeCodexRegistrationVerdict(
+      home,
+      failed ? { ok: false, reason: 'plugin registration failed: held: disk full' } : { ok: true },
+    );
   }
   process.env.FAKE_CODEX_STATE = statePath;
   process.env.FAKE_CODEX_LOG = logPath;
@@ -263,8 +267,10 @@ async function run(opts: {
   else delete process.env.FAKE_CODEX_PUSH_WEEKLY_BY_INSTANCE;
   if (opts.untrustedHomeMatch) process.env.FAKE_CODEX_UNTRUSTED_HOME_MATCH = opts.untrustedHomeMatch;
   else delete process.env.FAKE_CODEX_UNTRUSTED_HOME_MATCH;
-  if (opts.startHome) process.env.CODEX_START_HOME = opts.startHome;
-  else delete process.env.CODEX_START_HOME;
+  const tomorrow = new Date(Date.now() + 24 * 60 * 60_000).toISOString();
+  process.env.CODEX_RESTING_HOMES = JSON.stringify(
+    Object.fromEntries((opts.resting ?? []).map((home) => [path.join(tmpDir, home), tomorrow])),
+  );
   if (opts.silentInitInstances) {
     process.env.FAKE_CODEX_SILENT_INIT_INSTANCES = opts.silentInitInstances;
     process.env.CODEX_INIT_TIMEOUT_MS = '200';
@@ -449,13 +455,25 @@ describe('Codex rate-limit read → park through gen()', () => {
     expect(events.some((e) => e.type === 'result')).toBe(true);
   }, 5_000);
 
-  it('a host start hint puts the first app-server on the fallback: one spawn, no rotation, the primary never read', async () => {
+  it('starts past an account that a codex exec found spent', async () => {
+    const [home, fallbackHome] = ['codex-home', 'codex-fallback-1'].map((name) => path.join(tmpDir, name));
+    for (const dir of [home, fallbackHome]) fs.mkdirSync(dir, { recursive: true });
+    fs.writeFileSync(path.join(home, 'auth.json'), '{}');
+    restCodexHome(home);
+    const { requests, spawned } = await run({ weeklyByInstance: '30', fallbackHomes: [fallbackHome] });
+    expect(spawned).toBe(1);
+    expect(requests.filter((r) => r.method === 'turn/start').map((r) => r.instance)).toEqual([1]);
+    const pulls = getRateLimitSampleRows().filter((r) => r.source === 'usage_pull' && r.limit_type === 'seven_day');
+    expect(pulls.map((r) => r.credential_set)).toEqual(['codex:codex-fallback-1']);
+  }, 5_000);
+
+  it('a host mark on the primary puts the first app-server on the fallback: one spawn, no rotation, the primary never read', async () => {
     const fallbackHome = path.join(tmpDir, 'codex-fallback-1');
     fs.mkdirSync(fallbackHome, { recursive: true });
     const { events, requests, spawned } = await run({
       weeklyByInstance: '30',
       fallbackHomes: [fallbackHome],
-      startHome: fallbackHome,
+      resting: ['codex-home'],
     });
     expect(spawned).toBe(1);
     expect(events.some((e) => e.type === 'error' || e.type === 'codex_account_exhausted')).toBe(false);
@@ -465,13 +483,13 @@ describe('Codex rate-limit read → park through gen()', () => {
     expect(pulls.map((r) => r.credential_set)).toEqual(['codex:codex-fallback-1']);
   }, 5_000);
 
-  it('a hinted fallback that is itself spent rotates back to the primary and reports the fallback', async () => {
+  it('a fallback after a marked primary that is itself spent rotates back to the primary and reports the fallback', async () => {
     const fallbackHome = path.join(tmpDir, 'codex-fallback-1');
     fs.mkdirSync(fallbackHome, { recursive: true });
     const { events, requests, spawned } = await run({
       weeklyByInstance: '97,20',
       fallbackHomes: [fallbackHome],
-      startHome: fallbackHome,
+      resting: ['codex-home'],
     });
     expect(spawned).toBe(2);
     expect(events.filter((e) => e.type === 'codex_account_exhausted')).toEqual([
@@ -481,13 +499,13 @@ describe('Codex rate-limit read → park through gen()', () => {
     expect(events.filter((e) => e.type === 'result')).toHaveLength(1);
   }, 5_000);
 
-  it('the start hint applies to the first query only: a later query keeps the home the rotation left', async () => {
+  it('a later query keeps the home the rotation left, though the host had marked it', async () => {
     const fallbackHome = path.join(tmpDir, 'codex-fallback-1');
     fs.mkdirSync(fallbackHome, { recursive: true });
     const { events, spawned } = await run({
       weeklyByInstance: '97,20,20',
       fallbackHomes: [fallbackHome],
-      startHome: fallbackHome,
+      resting: ['codex-home'],
       queries: 2,
     });
     expect(spawned).toBe(3);
@@ -500,8 +518,8 @@ describe('Codex rate-limit read → park through gen()', () => {
     ]);
   }, 5_000);
 
-  it('a start hint naming a home that is not a mounted fallback is ignored', async () => {
-    const { spawned } = await run({ weeklyByInstance: '20', startHome: path.join(tmpDir, 'not-mounted') });
+  it('a host mark on a home that is not mounted is ignored', async () => {
+    const { spawned } = await run({ weeklyByInstance: '20', resting: ['not-mounted'] });
     expect(spawned).toBe(1);
     const pulls = getRateLimitSampleRows().filter((r) => r.source === 'usage_pull' && r.limit_type === 'seven_day');
     expect(pulls.map((r) => r.credential_set)).toEqual(['codex:codex-home']);
@@ -599,7 +617,9 @@ describe('Codex rate-limit read → park through gen()', () => {
     expect(spawned).toBe(1);
     expect(thrown).toBe(`Codex refused under ${fallbackHome}: plugin registration failed: held: disk full`);
     expect(
-      getOutboundDb().prepare('SELECT provider_status, provider_failure_reason FROM container_state WHERE id = 1').get(),
+      getOutboundDb()
+        .prepare('SELECT provider_status, provider_failure_reason FROM container_state WHERE id = 1')
+        .get(),
     ).toEqual({ provider_status: 'failed', provider_failure_reason: thrown });
   }, 5_000);
 
@@ -620,6 +640,12 @@ describe('Codex rate-limit read → park through gen()', () => {
     expect(errors).toHaveLength(1);
     expect(errors[0]).toMatchObject({ retryable: false, classification: 'quota', resetAt: RESET_ISO });
     expect(String(errors[0]?.message)).toContain('all 2 Codex accounts tried this turn');
+    // The host hears of each of them, the last one too, with its own reset.
+    const nextDay = new Date((RESET_S + 86_400) * 1000).toISOString();
+    expect(events.filter((e) => e.type === 'codex_account_exhausted')).toEqual([
+      { type: 'codex_account_exhausted', home: path.join(tmpDir, 'codex-home'), resetAt: nextDay, loginId: null },
+      { type: 'codex_account_exhausted', home: fallbackHome, resetAt: RESET_ISO, loginId: null },
+    ]);
   }, 5_000);
 
   // The fail-closed wiring itself, driven through the real provider rather than

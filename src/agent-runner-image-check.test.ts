@@ -249,7 +249,7 @@ describe('agent runner image global CLI PATH', () => {
     expect(dockerfile).toContain('"export PNPM_HOME=/pnpm"');
     expect(dockerfile).toContain('export PATH=\\"/pnpm:\\$PATH\\"');
     expect(dockerfile).toContain('find /pnpm -maxdepth 1 -type f -perm /111');
-    expect(dockerfile).toContain('/usr/local/bin/\\$(basename \\"\\$1\\")');
+    expect(dockerfile).toContain('/usr/local/bin/$(basename "$1")');
   });
 });
 

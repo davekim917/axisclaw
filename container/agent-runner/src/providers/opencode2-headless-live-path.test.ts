@@ -164,6 +164,11 @@ async function exercise() {
   });
   // A 401 from the gateway fails the pre-check and is named.
   const unauthorized = await run(['bash', PRECHECK, '--pr', '1'], { STALL: 'route unauthorized' });
+  const refusals = await Promise.all(
+    [{ NANOCLAW_OPENCODE_KEYLESS: '1' }, { NANOCLAW_HEADLESS_DEPTH: '2' }].map((env) =>
+      run([process.execPath, LAUNCHER, 'run', 'route refused'], env as Record<string, string>),
+    ),
+  );
   // The runner's request hook refuses a model on the operator deny list.
   const denied = await run([process.execPath, LAUNCHER, 'run', '-m', DENIED, 'route denied']);
   // A hangup, as when the terminal or session that started it goes away, still stops the server and removes the state.
@@ -251,6 +256,10 @@ async function exercise() {
   expect(unauthorized.stderr).toContain('(HTTP 401)');
   expect(keys(unauthorized)).toEqual(['opencode.ai Bearer placeholder']);
   expect(stalled.sent).toContainEqual(turn);
+  expect(refusals.map(({ code, stderr, sent }) => ({ code, stderr, sent }))).toEqual([
+    { code: 2, stderr: 'opencode2-headless: this workgroup has no OpenCode key\n', sent: [] },
+    { code: 2, stderr: expect.stringMatching(/^opencode2-headless: this is already a headless run inside/), sent: [] },
+  ]);
   const deniedModel = DENIED.slice(DENIED.indexOf('/') + 1);
   expect(denied.code).not.toBe(0);
   expect(denied.stderr).toContain('on the operator deny list (fixture)');

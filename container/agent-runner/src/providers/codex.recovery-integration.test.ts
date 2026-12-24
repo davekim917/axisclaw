@@ -266,9 +266,9 @@ lines.on('line', (line) => {
         if ('dropVerdict' in scenario) {
           expect(String(failure)).toContain(`Codex refused under ${codexHome}: no plugin registration verdict`);
           expect(fs.readFileSync(statePath, 'utf8')).toBe('1');
-          expect(
-            getOutboundDb().prepare('SELECT provider_status FROM container_state WHERE id = 1').get(),
-          ).toEqual({ provider_status: 'failed' });
+          expect(getOutboundDb().prepare('SELECT provider_status FROM container_state WHERE id = 1').get()).toEqual({
+            provider_status: 'failed',
+          });
           return;
         }
         expect(failure).toBeNull();
@@ -804,7 +804,15 @@ describe('codex usage stays container-respawn safe', () => {
 // comment on `CodexProvider.rotateCodexHome` in codex.ts), so a container
 // respawn starts on the primary.
 describe('CodexProvider OAuth-rotation notice', () => {
-  it('rotates on UsageLimitExceeded and tells the resumed thread it was rotated', async () => {
+  /** Runs one request whose first account fails its turn, and returns what each account was then asked. */
+  async function rotate(
+    fake: {
+      FAKE_CODEX_FAILURE?: string;
+      FAKE_CODEX_WRITES?: string;
+      FAKE_CODEX_DRAWS?: string;
+      FAKE_CODEX_LOSES_THREAD?: string;
+    } = {},
+  ) {
     const binDir = path.join(tmpDir, 'bin');
     const codexHome = path.join(tmpDir, 'codex-home');
     const fallbackHome = path.join(tmpDir, 'codex-fallback');
@@ -813,7 +821,7 @@ describe('CodexProvider OAuth-rotation notice', () => {
     fs.mkdirSync(binDir, { recursive: true });
     fs.mkdirSync(codexHome, { recursive: true });
 
-    // Instance 1 fails its turn with a structured UsageLimitExceeded — the
+    // Instance 1 fails its turn, by default with a structured UsageLimitExceeded — the
     // exact shape `classifyCodexError` maps to classification 'quota',
     // which `isCodexOAuthRotationEligible` treats as rotation-eligible.
     // Instance 2 (spawned on the fallback CODEX_HOME) completes normally.
@@ -882,39 +890,53 @@ lines.on('line', (line) => {
     });
     return;
   }
+  if (request.method === 'thread/resume' && process.env.FAKE_CODEX_LOSES_THREAD) {
+    send({ id: request.id, error: { code: -32600, message: 'thread not found' } });
+    return;
+  }
   if (request.method === 'thread/start' || request.method === 'thread/resume') {
-    send({ id: request.id, result: { thread: { id: 'thread-1', status: { type: 'idle' } } } });
+    const id = process.env.FAKE_CODEX_LOSES_THREAD ? 'thread-' + instance : 'thread-1';
+    send({ id: request.id, result: { thread: { id, status: { type: 'idle' } } } });
     return;
   }
   if (request.method === 'turn/start') {
     const turnId = 'turn-' + instance;
+    const { threadId } = request.params;
     send({ id: request.id, result: { turn: { id: turnId } } });
-    send({
-      method: 'turn/started',
-      params: { threadId: 'thread-1', turn: { id: turnId, status: 'inProgress', items: [] } },
-    });
+    send({ method: 'turn/started', params: { threadId, turn: { id: turnId, status: 'inProgress', items: [] } } });
+    if (instance === 1 && process.env.FAKE_CODEX_WRITES) {
+      fs.appendFileSync(process.env.FAKE_CODEX_WRITES, 'written\\n');
+      const item = { id: 'item-1', type: 'commandExecution', status: 'completed' };
+      send({ method: 'item/completed', params: { threadId, turnId, item } });
+    }
+    if (instance === 1 && process.env.FAKE_CODEX_DRAWS) {
+      const item = { id: 'image-1', type: 'image_generation_call', status: 'completed', result: 'aW1hZ2U=' };
+      send({ method: 'rawResponseItem/completed', params: { threadId, turnId, item } });
+    }
     setTimeout(() => {
       if (instance === 1) {
         send({
           method: 'turn/completed',
           params: {
-            threadId: 'thread-1',
+            threadId,
             turn: {
               id: turnId,
               status: 'failed',
               items: [],
-              error: { message: 'usage limit reached', codexErrorInfo: { type: 'UsageLimitExceeded' } },
+              error: process.env.FAKE_CODEX_FAILURE
+                ? { message: process.env.FAKE_CODEX_FAILURE, codexErrorInfo: 'other' }
+                : { message: 'usage limit reached', codexErrorInfo: { type: 'UsageLimitExceeded' } },
             },
           },
         });
       } else {
         send({
           method: 'item/agentMessage/delta',
-          params: { threadId: 'thread-1', turnId, delta: 'recovered result' },
+          params: { threadId, turnId, delta: 'recovered result' },
         });
         send({
           method: 'turn/completed',
-          params: { threadId: 'thread-1', turn: { id: turnId, status: 'completed', items: [] } },
+          params: { threadId, turn: { id: turnId, status: 'completed', items: [] } },
         });
       }
     }, 5);
@@ -945,6 +967,15 @@ lines.on('line', (line) => {
     writeCodexRegistrationVerdict(fallbackHome, { ok: true });
     process.env.FAKE_CODEX_STATE = statePath;
     process.env.FAKE_CODEX_LOG = logPath;
+    for (const name of [
+      'FAKE_CODEX_FAILURE',
+      'FAKE_CODEX_WRITES',
+      'FAKE_CODEX_DRAWS',
+      'FAKE_CODEX_LOSES_THREAD',
+    ] as const) {
+      if (fake[name]) process.env[name] = fake[name];
+      else delete process.env[name];
+    }
     process.env.CODEX_HEALTH_PROBE_QUIET_MS = '60000';
     process.env.CODEX_HEALTH_PROBE_INTERVAL_MS = '1000';
     process.env.CODEX_HEALTH_PROBE_TIMEOUT_MS = '1000';
@@ -981,20 +1012,54 @@ lines.on('line', (line) => {
       );
     const starts = requests.filter((request) => request.method === 'turn/start');
     expect(starts).toHaveLength(2);
-    expect(starts[0]?.params?.input?.[0]?.text).toBe('perform the original task once');
+    const prompts = starts.map((start) => start.params?.input?.[0]?.text ?? '');
+    expect(prompts[0]).toBe('perform the original task once');
+    // Live rotation still takes effect immediately (this is NOT persistence
+    // — the same process's CODEX_HOME env just reflects the in-memory
+    // rotation the running turn performed).
+    expect(process.env.CODEX_HOME).toBe(fallbackHome);
+    return prompts[1];
+  }
+
+  it('rotates on UsageLimitExceeded and tells the resumed thread it was rotated', async () => {
+    const secondPromptText = await rotate();
     // Rotation is eligible on a resumed thread here (thread/resume succeeds),
     // so the resumed prompt is the short recovery nudge — NOT the original
     // request — plus the rotation notice appended after it.
-    const secondPromptText = starts[1]?.params?.input?.[0]?.text ?? '';
     expect(secondPromptText).toContain('Continue the same user request from the persisted thread state');
     expect(secondPromptText).toContain('<runner-credential-rotation>');
     expect(secondPromptText).toContain('slot 2 of 2');
     expect(secondPromptText).toContain('does not apply to this attempt');
     expect(secondPromptText).not.toContain('perform the original task once');
+  }, 5_000);
 
-    // Live rotation still takes effect immediately (this is NOT persistence
-    // — the same process's CODEX_HOME env just reflects the in-memory
-    // rotation the running turn performed).
-    expect(process.env.CODEX_HOME).toBe(fallbackHome);
+  it.each([
+    ['its limit', undefined],
+    ['an ended plan', 'Quota exceeded. Check your plan and billing details.'],
+  ])(
+    'a thread lost at %s hands on its request with the order to look at the work first',
+    async (_what, failure) => {
+      const written = path.join(tmpDir, 'written');
+      const prompt = await rotate({
+        FAKE_CODEX_LOSES_THREAD: '1',
+        FAKE_CODEX_WRITES: written,
+        ...(failure ? { FAKE_CODEX_FAILURE: failure } : {}),
+      });
+      expect(fs.readFileSync(written, 'utf8')).toBe('written\n');
+      expect(prompt).toStartWith('<runner-retry-provenance>');
+      expect(prompt).toContain('Before repeating side effects, inspect durable effects already produced');
+      expect(prompt).toContain('perform the original task once');
+    },
+    5_000,
+  );
+
+  it('a lost thread that had only drawn an image, which codex reports as a raw item alone, counts as work too', async () => {
+    const prompt = await rotate({ FAKE_CODEX_LOSES_THREAD: '1', FAKE_CODEX_DRAWS: '1' });
+    expect(prompt).toStartWith('<runner-retry-provenance>');
+    expect(prompt).toContain('perform the original task once');
+  }, 5_000);
+
+  it('a lost thread that had only been refused hands on the plain request', async () => {
+    expect(await rotate({ FAKE_CODEX_LOSES_THREAD: '1' })).toStartWith('perform the original task once');
   }, 5_000);
 });

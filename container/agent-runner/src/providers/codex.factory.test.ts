@@ -6,6 +6,7 @@ import { describe, it, expect, beforeEach, afterEach } from 'bun:test';
 
 import { createProvider } from './factory.js';
 import { MEMORY_SESSION_HOOK } from '../memory/session-hook.js';
+import { parseByCodexHome, restCodexHome } from './codex-accounts.js';
 import {
   CodexProvider,
   augmentWithProxyEnv,
@@ -19,7 +20,6 @@ import {
   isCodexNotificationForActiveTurn,
   materializeRawImageGeneration,
   mirrorCodexAgentsToHome,
-  parseCodexLoginIds,
   resolveCodexRestartTransition,
   resolveQueryModel,
   resolveQueryEffort,
@@ -880,14 +880,14 @@ describe('codex OAuth fallback — rotation primitives', () => {
     });
   });
 
-  describe('parseCodexLoginIds', () => {
+  describe('parseByCodexHome', () => {
     it('reads the host map of Codex home to login id, and reads anything else as none', () => {
-      expect(parseCodexLoginIds('{"/home/node/.codex":"id-1","/home/node/.codex-fallback-1":"id-2"}')).toEqual({
+      expect(parseByCodexHome('{"/home/node/.codex":"id-1","/home/node/.codex-fallback-1":"id-2"}')).toEqual({
         '/home/node/.codex': 'id-1',
         '/home/node/.codex-fallback-1': 'id-2',
       });
-      expect(parseCodexLoginIds('{"/home/node/.codex":7}')).toEqual({});
-      for (const raw of [undefined, '', 'not json', '[]', 'null']) expect(parseCodexLoginIds(raw)).toEqual({});
+      expect(parseByCodexHome('{"/home/node/.codex":7}')).toEqual({});
+      for (const raw of [undefined, '', 'not json', '[]', 'null']) expect(parseByCodexHome(raw)).toEqual({});
     });
   });
 
@@ -954,6 +954,15 @@ describe('codex OAuth fallback — rotation primitives', () => {
         const p = new CodexProvider();
         expect(p.rotateCodexHome('/a', new Set(['/a']))).toBe('/p');
         expect(p.rotateCodexHome('/p', new Set(['/a', '/p']))).toBeNull();
+      });
+    });
+
+    it('rotateCodexHome comes last to an account that a codex exec found spent', () => {
+      withEnv({ CODEX_HOME: '/p', CODEX_FALLBACK_HOMES: '/spent:/b' }, () => {
+        const p = new CodexProvider();
+        restCodexHome('/spent');
+        expect(p.rotateCodexHome('/p', new Set(['/p']))).toBe('/b');
+        expect(p.rotateCodexHome('/b', new Set(['/p', '/b']))).toBe('/spent');
       });
     });
 
@@ -1157,6 +1166,7 @@ describe('codex OAuth fallback — rotation primitives', () => {
           previousThreadId: 'thread-1',
           nextThreadId: 'thread-1',
           originalText: 'perform the original task once',
+          acted: true,
           initYielded: true,
         }),
       ).toEqual({
@@ -1172,6 +1182,7 @@ describe('codex OAuth fallback — rotation primitives', () => {
           previousThreadId: 'thread-1',
           nextThreadId: 'thread-2',
           originalText: 'perform the original task once',
+          acted: false,
           initYielded: true,
         }),
       ).toEqual({

@@ -12,7 +12,7 @@ import { allowSubprocess } from '../test-hermeticity.js';
 import { CodexProvider } from './codex.js';
 
 const SYSTEM_HOOKS = new URL('../../../codex-system/hooks.json', import.meta.url).pathname;
-const ENV_KEYS = ['PATH', 'CODEX_HOME', 'FAKE_CODEX_LOG', 'CODEX_FALLBACK_HOMES', 'CODEX_START_HOME', 'NANOCLAW_CODEX_VERDICT'];
+const ENV_KEYS = ['PATH', 'CODEX_HOME', 'FAKE_CODEX_LOG', 'CODEX_FALLBACK_HOMES', 'CODEX_RESTING_HOMES', 'NANOCLAW_CODEX_VERDICT'];
 const originalEnv = Object.fromEntries(ENV_KEYS.map((key) => [key, process.env[key]]));
 
 /** `plugin add` fails for broken@broken; every call is logged, so an app-server start would show. */
@@ -95,13 +95,12 @@ it.each([
     'its plugin registration verdict was not written by this container',
   ],
   [
-    'the start hint names a fallback whose registration failed',
+    'the host marked the first account and the registration of the next one failed',
     () => {
       const fallback = fallbackHome();
       writeCodexRegistrationVerdict(home, { ok: true });
       writeCodexRegistrationVerdict(fallback, { ok: false, reason: 'the plugin tables were not projected here: disk full' });
-      process.env.CODEX_START_HOME = fallback;
-    },
+      process.env.CODEX_RESTING_HOMES = JSON.stringify({ [home]: new Date(Date.now() + 60_000).toISOString() });    },
     'the plugin tables were not projected here: disk full',
   ],
 ])(

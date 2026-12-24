@@ -880,6 +880,8 @@ export function installCodexPluginPlans(
     result.failures.push({ name: plan.name, error });
   };
   const env = { ...process.env, CODEX_HOME: runtimeHome };
+  // Not the image's `codex` command, which waits for this registration.
+  const codex = process.env.CODEX_REAL_BIN || 'codex';
   const addedMarketplaces = new Set<string>();
   const links: Array<{ plan: CodexPluginRegistrationPlan; snapshotDir: string }> = [];
 
@@ -901,7 +903,7 @@ export function installCodexPluginPlans(
     // Monorepo sub-plugins register against their REPO root, not the label path, and the repo is added once.
     const dir = path.join(pluginsRoot, plan.repoName ?? plan.name);
     if (!addedMarketplaces.has(dir)) {
-      const addMarketplace = spawnSync('codex', ['plugin', 'marketplace', 'add', dir], {
+      const addMarketplace = spawnSync(codex, ['plugin', 'marketplace', 'add', dir], {
         env,
         timeout: 60_000,
         encoding: 'utf-8',
@@ -913,7 +915,7 @@ export function installCodexPluginPlans(
       addedMarketplaces.add(dir);
     }
 
-    const addPlugin = spawnSync('codex', ['plugin', 'add', `${plan.entryName}@${plan.marketplaceName}`], {
+    const addPlugin = spawnSync(codex, ['plugin', 'add', `${plan.entryName}@${plan.marketplaceName}`], {
       env,
       timeout: 60_000,
       encoding: 'utf-8',

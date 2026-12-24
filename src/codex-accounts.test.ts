@@ -22,15 +22,14 @@ import {
   workgroupCodexAccount,
   codexLoginAbsent,
   codexLoginForReport,
-  codexStartHome,
   finishCodexLoginInstall,
   installCodexContainerLogin,
   isCodexAccountExhausted,
   issueCodexLoginIds,
   mountedCodexAccounts,
   markCodexAccountExhausted,
-  pickCodexStartHome,
   prepareCodexLoginCredentialDir,
+  restingCodexHomes,
   scrubSessionCodexCredentials,
   withCodexLoginLease,
 } from './codex-accounts.js';
@@ -60,34 +59,34 @@ function ring(tag: string) {
 }
 
 describe('codex account health', () => {
-  it('keeps the primary while nothing is marked', () => {
-    expect(pickCodexStartHome(ring('clean'), T0)).toBeNull();
+  const retryEnd = new Date(T0 + CODEX_ACCOUNT_RETRY_MS).toISOString();
+
+  it('tells a container nothing while nothing is marked', () => {
+    expect(restingCodexHomes(ring('clean'), T0)).toEqual({});
   });
 
-  it('starts on the first fallback while the primary is marked', () => {
-    const accounts = ring('primary-spent');
-    markCodexAccountExhausted(accounts[0].hostHome, T0);
-    expect(pickCodexStartHome(accounts, T0 + 1)).toBe('/home/node/.codex-fallback-1');
-  });
-
-  it('skips every marked account in ring order', () => {
+  it('names each marked account by its container home, with the time its own mark ends', () => {
     const accounts = ring('two-spent');
-    markCodexAccountExhausted(accounts[0].hostHome, T0);
-    markCodexAccountExhausted(accounts[1].hostHome, T0);
-    expect(pickCodexStartHome(accounts, T0 + 1)).toBe('/home/node/.codex-fallback-2');
+    const reset = new Date(T0 + 5 * 60_000).toISOString();
+    markCodexAccountExhausted(accounts[0].hostHome, T0, reset);
+    markCodexAccountExhausted(accounts[2].hostHome, T0);
+    expect(restingCodexHomes(accounts, T0 + 1)).toEqual({
+      '/home/node/.codex': reset,
+      '/home/node/.codex-fallback-2': retryEnd,
+    });
   });
 
-  it('keeps the primary when every account is marked', () => {
+  it('names all of them when every account is marked', () => {
     const accounts = ring('all-spent');
     for (const account of accounts) markCodexAccountExhausted(account.hostHome, T0);
-    expect(pickCodexStartHome(accounts, T0 + 1)).toBeNull();
+    expect(Object.keys(restingCodexHomes(accounts, T0 + 1))).toEqual(accounts.map((account) => account.containerPath));
   });
 
   it('tries the primary again once the mark is an hour old', () => {
     const accounts = ring('expiry');
     markCodexAccountExhausted(accounts[0].hostHome, T0);
     expect(isCodexAccountExhausted(accounts[0].hostHome, T0 + CODEX_ACCOUNT_RETRY_MS - 1)).toBe(true);
-    expect(pickCodexStartHome(accounts, T0 + CODEX_ACCOUNT_RETRY_MS)).toBeNull();
+    expect(restingCodexHomes(accounts, T0 + CODEX_ACCOUNT_RETRY_MS)).toEqual({});
     expect(isCodexAccountExhausted(accounts[0].hostHome, T0 + 1)).toBe(false);
   });
 
@@ -109,7 +108,7 @@ describe('codex account health', () => {
   });
 });
 
-describe('codexStartHome', () => {
+describe('the Codex account ring', () => {
   it('maps the two container logins, in order, to their container home and mount', () => {
     expect(codexAccountRing('/host/ring-home')).toEqual([
       {
@@ -125,12 +124,11 @@ describe('codexStartHome', () => {
     ]);
   });
 
-  it('names the fallback only for a Codex container while the primary login is marked at quota', () => {
+  it('names the primary while its login is marked at quota', () => {
     const accounts = codexAccountRing('/host/start-home');
-    expect(codexStartHome('codex', accounts)).toBeNull();
+    expect(restingCodexHomes(accounts)).toEqual({});
     markCodexAccountExhausted('/host/start-home/.codex-containers-primary');
-    expect(codexStartHome('codex', accounts)).toBe('/home/node/.codex-fallback-1');
-    expect(codexStartHome('claude', accounts)).toBeNull();
+    expect(Object.keys(restingCodexHomes(accounts))).toEqual(['/home/node/.codex']);
   });
 
   it('adds a dedicated login only to its workgroup and accepts an ordered subset of shared fallbacks', () => {
