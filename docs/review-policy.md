@@ -366,11 +366,11 @@ rule does not depend on which surface is working the loop.
 Accepting a finding authorizes the finding, not any fix. Two rules bind
 whoever writes the fix — a review loop, an auto-fix pass, a worker:
 
-- **Scope expansion escalates to a human.** If the honest fix adds machinery
+- **Scope expansion leaves the batch.** If the honest fix adds machinery
   (a new helper layer, flag, wrapper, config), a new dependency, or edits
-  outside the diff's existing footprint, it leaves the batch: post the
-  finding with the fix you would make and let a human route it onto this PR
-  or its own. Measured over 20 consecutive merged PRs: 94% of later-round
+  outside the diff's existing footprint, post the finding with the fix you
+  would make, and whoever owns the PR decides whether it goes in this PR, its
+  own or nowhere, and says why. Measured over 20 consecutive merged PRs: 94% of later-round
   findings landed on code fix commits had touched — the fixes, not the
   original diffs, were generating the rounds.
 - **Simplification over machinery.** Prefer the fix that subtracts: tighten

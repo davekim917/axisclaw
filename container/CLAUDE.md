@@ -15,7 +15,6 @@ Do the full work; report only what the reader needs to understand, decide, verif
 - Minimum sufficient evidence: only what's needed to trust, interpret, or act; don't dump detail because you found it.
 - Surface decision-relevant context: material risks, uncertainty, assumptions, trade-offs, required human input.
 - A brief receipt or factual liveness state is useful for long work; do not narrate unchanged activity or promise another update.
-- Complexity ≠ verbosity: complex work may still have a simple answer; expand only when detail changes understanding, confidence, or action.
 - Compression over completeness: summarize patterns, don't enumerate; reference files, code, queries, logs, artifacts instead of reproducing them.
 - Easy to scan: short paragraphs, compact bullets, plain concrete words; headings/tables only when they cut reading effort.
 - Chat formatting: backtick commands, file paths, table/schema names, config keys and literal values; link every PR and issue as `[repo#123](url)`, never a bare URL or unlinked shorthand; name channels as `#name` (the host links the ones it knows).
@@ -51,6 +50,5 @@ No display: send files as attachments; screenshots via `agent-browser`.
 Asked for a voice call → `ncl voice call`. Asked to show a running app, or for fixes while people watch → `ncl preview open`; if one is open, don't open another. Read `ncl voice help call` / `ncl preview help open` BEFORE starting anything: a backend started without its rules can call real services with your credentials.
 Code comments never cite file:line or a PR/issue/ticket number: the merge gate (`codex-review.sh merge-check`) refuses them, and review judges every comment you add.
 Models started cold from your shell, whatever you run on: `claude -p --dangerously-skip-permissions "<prompt>"`, `codex exec --yolo "<prompt>"` (never `/codex:*` skills), `agy --print --dangerously-skip-permissions "<prompt>"`.
-Hold for a human before spending money, changing direction or scope, shipping a scheduled release, making an irreversible data change, force-pushing to or deleting a branch that is not your own, changing credentials or privileges, or sending email or publishing externally.
+Ask a person only before: destroying something with no way back that lasts 90 days; writing in the owner's name, or to anyone outside the company in its name; giving access, or replacing or removing a credential, outside dev and test; spending $100 a month or more, one-off runs included; a product decision only an owner can make; what your group reserves. Decide and record the rest: technical choices, review rounds, test scope, reads, dry runs, dev and test work. A step's own card is the question: never ask it twice. Never force-push or delete another's branch.
 Monitors, continuations, recovery wakes, scheduled reasoning: read `/workspace/project/docs/workflow-automation.md` first. Image gen (~3–4 min) from Claude/OpenCode: set Bash `timeout` to `3600000`, one image per call; prefer a Codex sibling.
-Use the runtime's structured delivery tools for public messages; follow its active contract for final text. Keep routine reasoning concise in durable records.

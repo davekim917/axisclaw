@@ -771,9 +771,9 @@ describe('container instruction contracts', async () => {
     // behavior IS the current contract, and a review comment alone never
     // overrides it without an explicit contract change from the user.
     expect(instructions).toContain('IS the current contract');
-    // Human holds the guards enforce only in part, or not at all.
+    // What only a person decides. The guards enforce it in part, or not at all.
     expect(instructions).toContain(
-      'Hold for a human before spending money, changing direction or scope, shipping a scheduled release, making an irreversible data change, force-pushing to or deleting a branch that is not your own, changing credentials or privileges, or sending email or publishing externally.',
+      "Ask a person only before: destroying something with no way back that lasts 90 days; writing in the owner's name, or to anyone outside the company in its name; giving access, or replacing or removing a credential, outside dev and test; spending $100 a month or more, one-off runs included; a product decision only an owner can make; what your group reserves. Decide and record the rest: technical choices, review rounds, test scope, reads, dry runs, dev and test work. A step's own card is the question: never ask it twice.",
     );
   });
 
