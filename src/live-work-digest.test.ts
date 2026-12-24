@@ -23,6 +23,7 @@ const MY_THREAD = 'slack:CREVIEW:1.000';
 const NOW = Date.parse('2026-10-06T22:00:00.000Z');
 const HOUR = 60 * 60 * 1000;
 const CLAIMS_ROOT = path.join(TEST_DATA_DIR, 'claims-root');
+const PROVISIONED = path.join(TEST_DATA_DIR, 'provisioned-session');
 const linkFor = (threadId: string) => Promise.resolve(`https://chat.example/${threadId}`);
 
 const at = (offsetMs: number) => new Date(NOW + offsetMs).toISOString();
@@ -44,7 +45,15 @@ async function session(
     last_active: at(-HOUR),
     created_at: at(-2 * HOUR),
   });
-  initSessionFolder(agentGroupId, id);
+  // Provisioning syncs to disk over a hundred times, which takes a busy host a second. The rest of a test's sessions
+  // start as a copy of its first.
+  const folder = path.dirname(outboundDbPath(agentGroupId, id));
+  if (fs.existsSync(PROVISIONED)) {
+    fs.cpSync(PROVISIONED, folder, { recursive: true });
+  } else {
+    initSessionFolder(agentGroupId, id);
+    fs.cpSync(folder, PROVISIONED, { recursive: true });
+  }
   if (!list) return;
   const db = new Database(outboundDbPath(agentGroupId, id));
   try {
