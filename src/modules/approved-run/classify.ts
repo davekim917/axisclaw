@@ -8,17 +8,11 @@
  * this file decides what that means, so every target is tiered by the same
  * rules. The run executes the classifier's statements, never the raw file.
  */
-import { execFile } from 'node:child_process';
-import { createHash, randomUUID } from 'node:crypto';
-import fs from 'node:fs';
-import path from 'node:path';
-import { promisify } from 'node:util';
+import { createHash } from 'node:crypto';
 
+import { runPinned } from './pinned.js';
 import type { SourceLink } from './snowflake-source.js';
-import { APPROVED_RUN_DIR, type SnowflakeTarget, type VerifiedSource } from './targets.js';
-
-const execFileAsync = promisify(execFile);
-const CLASSIFIER_TIMEOUT_MS = 60_000;
+import type { SnowflakeTarget, VerifiedSource } from './targets.js';
 
 type Tier = 'card' | 'deny';
 
@@ -297,60 +291,21 @@ export async function classify(
   sql: string,
   source: SourceLink | null,
 ): Promise<Classification | { error: string }> {
-  let classifierBytes: Buffer;
-  try {
-    classifierBytes = fs.readFileSync(target.classifier.path);
-    // eslint-disable-next-line no-catch-all/no-catch-all -- a missing classifier refuses the request
-  } catch {
-    return { error: `the ${target.label} classifier is not installed on this host` };
-  }
-  const classifierSha = sha256(classifierBytes);
-  if (classifierSha !== target.classifier.sha256) {
-    return { error: `the ${target.label} classifier does not match its pinned sha256; nothing was classified` };
-  }
-  const tmpDir = path.join(APPROVED_RUN_DIR, 'tmp');
-  fs.mkdirSync(tmpDir, { recursive: true, mode: 0o700 });
-  const file = path.join(tmpDir, `${randomUUID()}.sql`);
-  // Run the bytes that were hashed, not the path, which can change after the check.
-  const script = path.join(tmpDir, `${randomUUID()}.py`);
-  fs.writeFileSync(file, sql, { mode: 0o600 });
-  fs.writeFileSync(script, classifierBytes, { mode: 0o600 });
-  try {
-    const { stdout } = await execFileAsync(
-      'python3',
-      [
-        '-I',
-        script,
-        '--facts',
-        '--allowed-roles',
-        target.allowedRoles.join(','),
-        '--default-role',
-        target.defaultRole,
-        '--snow-root',
-        target.classifier.snowRoot,
-        file,
-      ],
-      { timeout: CLASSIFIER_TIMEOUT_MS, maxBuffer: 16 * 1024 * 1024 },
-    );
-    const facts = parseFacts(stdout);
-    if (!facts) return { error: `the ${target.label} classifier returned output the host can't read` };
-    return withLaneWarehouse(
-      classifyFacts(
-        facts,
-        classifierSha,
-        new Set([...target.allowedRoles, target.defaultRole]),
-        new Set(target.schemas),
-        verifiedSourceOf(target, source),
-      ),
-      target.execute.warehouse,
-    );
-    // eslint-disable-next-line no-catch-all/no-catch-all -- a crashed or timed-out classifier refuses the request
-  } catch (err) {
-    return {
-      error: `the ${target.label} classifier failed: ${err instanceof Error ? err.message.slice(0, 200) : 'error'}`,
-    };
-  } finally {
-    fs.rmSync(file, { force: true });
-    fs.rmSync(script, { force: true });
-  }
+  const what = `the ${target.label} classifier`;
+  const { classifier } = target;
+  const args = ['--facts', '--allowed-roles', target.allowedRoles.join(','), '--default-role', target.defaultRole];
+  const ran = await runPinned(what, classifier, [...args, '--snow-root', classifier.snowRoot], sql, 60_000);
+  if ('error' in ran) return ran;
+  const facts = parseFacts(ran.stdout);
+  if (!facts) return { error: `${what} returned output the host can't read` };
+  return withLaneWarehouse(
+    classifyFacts(
+      facts,
+      classifier.sha256,
+      new Set([...target.allowedRoles, target.defaultRole]),
+      new Set(target.schemas),
+      verifiedSourceOf(target, source),
+    ),
+    target.execute.warehouse,
+  );
 }

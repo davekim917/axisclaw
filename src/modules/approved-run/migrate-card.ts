@@ -3,7 +3,12 @@ import path from 'node:path';
 import { QUESTION_MAX, UNSHOWABLE, decidedBy, listOf } from './card.js';
 import { changedFiles, type Baseline } from './migrate-drift.js';
 import type { FileOutcome, MigrateRunResult } from './migrate-execute.js';
-import type { MigrateClassification, MigrationEntry, MigrationProposal } from './migrate-request.js';
+import {
+  migrationPath,
+  type MigrateClassification,
+  type MigrationEntry,
+  type MigrationProposal,
+} from './migrate-request.js';
 import type { MigrateTarget } from './targets.js';
 
 const STATEMENT_MAX = 60;
@@ -21,6 +26,8 @@ function repoText(text: string, max: number): string {
 }
 
 const github = (target: MigrateTarget) => `https://github.com/${target.repo}`;
+const fileLink = (target: MigrateTarget, p: MigrationProposal, f: MigrationEntry) =>
+  `[${f.migration}.sql](${github(target)}/blob/${p.commit}/${migrationPath(target, f)})`;
 const applyName = (target: MigrateTarget) => path.posix.basename(target.layout.applyScript);
 
 function driftLine(
@@ -68,7 +75,7 @@ function fileLines(target: MigrateTarget, c: MigrateClassification, whyMax: numb
             ]
           : []),
       ];
-      const head = `${i + 1}. \`${f.database}\` [${f.migration}.sql](${github(target)}/blob/${p.commit}/${checked?.path}) · sha256 \`${f.sha256.slice(0, 12)}\``;
+      const head = `${i + 1}. \`${f.database}\` ${fileLink(target, p, f)} · sha256 \`${f.sha256.slice(0, 12)}\``;
       return notes.length ? `${head}\n   ${notes.join('\n   ')}` : head;
     })
     .join('\n');
@@ -89,8 +96,11 @@ export function migrateCardQuestion(
   const identities = listOf([...new Set(p.files.map((f) => target.execute.agents[f.database].onecliAgent))]);
   const onApproval = `On approval: the host runs this commit's ${applyName(target)} in a sandbox, once per file, as ${identities}; one run per database at a time.`;
   const foot = `_Only ${listOf(approverNames, false, ' or ')} can answer. Silence runs nothing._`;
+  // Without a check every file asks, which says nothing about this one.
+  const why = (max: number) =>
+    c.reasons && c.asks?.length ? `**Why you are asked:** ${c.asks.map((a) => repoText(a, max)).join('; ')}` : '';
   const build = (whyMax: number) =>
-    [sentence, fileLines(target, c, whyMax), driftLine(target, p, c, last), meta, onApproval, foot]
+    [sentence, fileLines(target, c, whyMax), why(whyMax), driftLine(target, p, c, last), meta, onApproval, foot]
       .filter(Boolean)
       .join('\n\n');
   for (const whyMax of [300, 160, 80]) {
@@ -119,11 +129,14 @@ export function migrateRunReport(
   approvedBy: string | null,
   result: MigrateRunResult,
 ): string {
-  const head = `${decidedBy(approvedBy)} ${target.label} run \`${runId}\``;
+  // A card showed the commit and the files; without one, nobody has seen them yet.
+  const unseen = approvedBy === null;
+  const head = `${decidedBy(approvedBy)} ${target.label} run \`${runId}\`${unseen ? ` at commit \`${p.commit.slice(0, 12)}\`` : ''}`;
   if (result.kind === 'refused') return `${head}: nothing ran. ${result.detail}`;
   const lines = p.files.map((f, i) => {
     const step = result.steps[i];
-    const where = `${i + 1}. \`${f.migration}\` on \`${f.database}\``;
+    const name = unseen ? fileLink(target, p, f) : `\`${f.migration}\``;
+    const where = `${i + 1}. ${name} on \`${f.database}\``;
     return step ? `${MARK[step.outcome.status]} ${where}: ${outcomeWords(step.outcome)}` : `– ${where}: not run`;
   });
   const last = result.steps[result.steps.length - 1];

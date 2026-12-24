@@ -36,7 +36,7 @@ interface TargetBase extends Common {
   /** The role every step runs as until the file's own USE ROLE; no step falls back to the connection's role. */
   defaultRole: string;
   /** `snowRoot` is the snow install the classifier pins; it is passed to the classifier, never written into it. */
-  classifier: { path: string; sha256: string; snowRoot: string };
+  classifier: PinnedScript & { snowRoot: string };
   /** `DB.SCHEMA` names a file may create tables or views in, or merge into; none means no such statement. */
   schemas: string[];
   /** `owner/name` on GitHub where proposed files are merged; a file whose card links its source needs it. */
@@ -120,6 +120,12 @@ interface MigrateLayout {
   factsModule: string;
 }
 
+/** A script on this host that runs only while its bytes hash to `sha256`. */
+export interface PinnedScript {
+  path: string;
+  sha256: string;
+}
+
 /** The host runs numbered migration files with the repository's own apply script, both read from one verified commit. */
 export interface MigrateTarget extends Common {
   kind: 'repo-migrate';
@@ -135,6 +141,8 @@ export interface MigrateTarget extends Common {
   checked: string[];
   /** The Render Postgres instance each database is; the host fetches only its connection details. */
   postgresIds: Record<string, string>;
+  /** Says of each file why a person decides it. Without one, every file outside dev waits. */
+  lossCheck?: PinnedScript;
   /** Another migration target whose last approved run a card compares with while this one has none of its own. */
   compareWith?: string;
   /**
@@ -249,6 +257,13 @@ function parseLayout(raw: unknown): MigrateLayout | null {
   return { applyScript, extract, watched, factsModule };
 }
 
+function parsePinned(raw: unknown): PinnedScript | null {
+  const p = raw as Record<string, unknown> | null | undefined;
+  return typeof p?.path === 'string' && path.isAbsolute(p.path) && typeof p.sha256 === 'string' && SHA_RE.test(p.sha256)
+    ? { path: p.path, sha256: p.sha256 }
+    : null;
+}
+
 function parseMigrate(common: Common, t: Record<string, unknown>): MigrateTarget | { error: string } {
   const at = (field: string) => ({ error: `target ${common.id}: ${field} is invalid` });
   if (t.mode !== 'execute') return at('mode');
@@ -267,6 +282,8 @@ function parseMigrate(common: Common, t: Record<string, unknown>): MigrateTarget
   ) {
     return at('compareWith');
   }
+  const lossCheck = t.lossCheck === undefined ? undefined : parsePinned(t.lossCheck);
+  if (lossCheck === null) return at('lossCheck');
   const folders: Record<string, string> = {};
   const checked: string[] = [];
   const postgresIds: Record<string, string> = {};
@@ -297,6 +314,7 @@ function parseMigrate(common: Common, t: Record<string, unknown>): MigrateTarget
     checked,
     postgresIds,
     ...(typeof t.compareWith === 'string' ? { compareWith: t.compareWith } : {}),
+    ...(lossCheck ? { lossCheck } : {}),
     execute: { agents },
   };
 }
@@ -334,18 +352,9 @@ function parseTarget(raw: unknown): ApprovedRunTarget | { error: string } {
   ) {
     return at('defaultRole');
   }
-  const c = t.classifier as Record<string, unknown> | undefined;
-  if (
-    !c ||
-    typeof c.path !== 'string' ||
-    !path.isAbsolute(c.path) ||
-    typeof c.sha256 !== 'string' ||
-    !SHA_RE.test(c.sha256) ||
-    typeof c.snowRoot !== 'string' ||
-    !path.isAbsolute(c.snowRoot)
-  ) {
-    return at('classifier');
-  }
+  const classifier = parsePinned(t.classifier);
+  const { snowRoot } = (t.classifier ?? {}) as { snowRoot?: unknown };
+  if (!classifier || typeof snowRoot !== 'string' || !path.isAbsolute(snowRoot)) return at('classifier');
   const schemas = t.schemas === undefined ? [] : stringList(t.schemas, SCHEMA_RE);
   if (!schemas) return at('schemas');
   if (t.repo !== undefined && (typeof t.repo !== 'string' || !REPO_RE.test(t.repo))) return at('repo');
@@ -360,7 +369,7 @@ function parseTarget(raw: unknown): ApprovedRunTarget | { error: string } {
     paused: t.paused === true,
     allowedRoles,
     defaultRole: t.defaultRole,
-    classifier: { path: c.path, sha256: c.sha256, snowRoot: c.snowRoot },
+    classifier: { ...classifier, snowRoot },
     schemas,
     repo: typeof t.repo === 'string' ? t.repo : null,
     verifiedSources,

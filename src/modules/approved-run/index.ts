@@ -51,6 +51,7 @@ import {
 import { baselineFor } from './migrate-drift.js';
 import { executeMigrateRun, removeRunLeftovers, type MigrateRunResult } from './migrate-execute.js';
 import { migrationFacts } from './migrate-facts.js';
+import { lossReasons } from './migrate-loss.js';
 import { repoReader } from './migrate-repo.js';
 import {
   classifyMigration,
@@ -66,6 +67,7 @@ import {
   laneIdentities,
   type ApprovedRunTarget,
   type MigrateTarget,
+  type PinnedScript,
   type RenderTarget,
 } from './targets.js';
 import { readBefore, settingsBefore } from './render-env-read.js';
@@ -265,9 +267,15 @@ const hostReady = new WeakSet<object>();
 /** One request per target at a time: each reads every agent's grants, and a migration also starts a sandbox. */
 const preparing = new Map<string, Promise<unknown>>();
 
-async function classifyRequest(target: MigrateTarget, migration: unknown): Promise<MigrateClassification> {
+async function classifyRequest(
+  target: MigrateTarget,
+  migration: unknown,
+  lossCheck?: PinnedScript,
+): Promise<MigrateClassification> {
   const repo = repoReader(target.repo);
-  return classifyMigration(target, migration, repo, (p) => migrationFacts(target, repo, p));
+  const c = await classifyMigration(target, migration, repo, (p) => migrationFacts(target, repo, p));
+  if (c.tier !== 'card' || !c.proposal || !lossCheck) return c;
+  return { ...c, reasons: await lossReasons(target, lossCheck, repo, c.proposal) };
 }
 
 function identitiesFor(target: ApprovedRunTarget, content: Record<string, unknown>) {
@@ -303,7 +311,9 @@ function prepare(content: Record<string, unknown>, session: Session, target: App
       const refusal = await notReady(target, content);
       if (refusal) return report(content, session, refusal);
       const classification =
-        target.kind === 'repo-migrate' ? { classification: await classifyRequest(target, content.migration) } : {};
+        target.kind === 'repo-migrate'
+          ? { classification: await classifyRequest(target, content.migration, target.lossCheck) }
+          : {};
       let sourceLink: SourceLink | null = null;
       if (target.kind === 'snowflake') {
         const link = await verifySource(target, content.source, content.sql as string);

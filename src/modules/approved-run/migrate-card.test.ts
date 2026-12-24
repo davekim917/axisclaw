@@ -60,6 +60,16 @@ describe('migrateCardQuestion', () => {
     expect(q).not.toContain('⚠️');
   });
 
+  it('says why the list waits, once a check said so', () => {
+    const asks = ['090_add_sprockets overwrites rows, and no kept copy is confirmed'];
+    const question = (c: Partial<MigrateClassification>) =>
+      migrateCardQuestion(TARGET, { ...classification(P), asks, ...c }, ['Alice'], null);
+    expect(question({ reasons: [null, 'overwrites rows, and no kept copy is confirmed'] })).toContain(
+      '**Why you are asked:** 090_add_sprockets overwrites rows, and no kept copy is confirmed\n',
+    );
+    expect(question({})).not.toContain('Why you are asked');
+  });
+
   it('warns when the code that runs with the password changed since the last approved run, or there is none', () => {
     const changed = migrateCardQuestion(TARGET, classification(P), ['Alice'], {
       commit: LAST,
@@ -158,7 +168,13 @@ describe('migrateRunReport', () => {
       total: 1,
       steps: [{ file: APP, outcome: { status: 'unknown', detail: 'the sandbox stopped', output: '' } }],
     });
-    expect(unknown).toContain('? 1. `301_add_widgets` on `app`: outcome unknown (the sandbox stopped)');
+    // Nobody was asked, so the report says what a card would have.
+    expect(unknown).toMatch(
+      new RegExp(`^No approval needed\\. Acme migrate run \`run-2\` at commit \`${COMMIT.slice(0, 12)}\``),
+    );
+    expect(unknown).toContain(
+      `? 1. [301_add_widgets.sql](https://github.com/acme/widgets/blob/${COMMIT}/backend/migrations/301_add_widgets.sql) on \`app\`: outcome unknown (the sandbox stopped)`,
+    );
     expect(unknown).toContain('Check the ledger for `301_add_widgets` before anything else');
     expect(migrateRunReport(TARGET, 'run-3', P, 'Bob', { kind: 'refused', detail: 'commit gone' })).toBe(
       'Approved by Bob. Acme migrate run `run-3`: nothing ran. commit gone',

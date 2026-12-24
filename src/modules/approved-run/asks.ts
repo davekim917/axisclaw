@@ -109,13 +109,18 @@ export function renderAsks(
   });
 }
 
-/** Every migration outside dev asks: nothing here can tell which one loses data. */
+/** Without an answer from the target's own check, every file outside dev asks. */
 export function migrationAsks(
   postgresIds: Record<string, string>,
   c: MigrateClassification,
   dev: ReadonlySet<string>,
 ): string[] {
-  return (c.proposal?.files ?? [])
-    .filter((f) => !dev.has(postgresIds[f.database]))
-    .map((f) => `${f.migration} changes the ${f.database} database`);
+  const files = new Map<string, string[]>();
+  for (const [i, f] of (c.proposal?.files ?? []).entries()) {
+    const why = c.reasons?.[i];
+    if (why === null || dev.has(postgresIds[f.database])) continue;
+    const reason = why ?? `changes the ${f.database} database`;
+    files.set(reason, [...(files.get(reason) ?? []), f.migration]);
+  }
+  return [...files].map(([reason, names]) => `${reason} (${names.join(', ')})`);
 }

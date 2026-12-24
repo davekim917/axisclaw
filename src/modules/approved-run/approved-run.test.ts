@@ -816,7 +816,7 @@ const MERGE_FACT = {
 describe('classifier output', () => {
   it.each([
     ['output that is not JSON', 'grant\n!garbage', "returned output the host can't read"],
-    ['a classifier that exits non-zero', 'grant\n!crash', 'Acme Snowflake classifier failed'],
+    ['a classifier that exits non-zero', 'grant\n!crash', 'Acme Snowflake classifier exited with code 3'],
     ...(
       [
         ['statements that are not a list', { statements: {} }],
@@ -2502,6 +2502,7 @@ describe('migration targets', () => {
     ],
     ['a comparison target that is not a target id', { compareWith: 'Not An Id' }, 'compareWith is invalid'],
     ['a target that compares with itself', { compareWith: 'acme-migrate' }, 'compareWith is invalid'],
+    ['a loss check nothing pins', { lossCheck: { path: '/srv/check.py' } }, 'lossCheck is invalid'],
     [
       'an apply script outside the repository',
       {
@@ -2519,6 +2520,41 @@ describe('migration targets', () => {
     await proposeMigration(PROPOSAL);
     expect(await getPendingApprovalsByAction(APPROVED_RUN_ACTION)).toHaveLength(0);
     expect(notes().at(-1)).toContain(reason);
+  });
+
+  /** Names a loss check that prints what `answer`, a Python expression over the input `d`, gives. */
+  function lossCheck(answer: string): { path: string; sha256: string } {
+    const script = `import json, sys\nd = json.load(open(sys.argv[1]))\nprint(json.dumps(${answer}))\n`;
+    const file = path.join(RUN_DIR, 'loss-check.py');
+    fs.writeFileSync(file, script);
+    return { path: file, sha256: createHash('sha256').update(script).digest('hex') };
+  }
+
+  it('applies a production file without a card when the check the target pins clears it', async () => {
+    const input = {
+      repo: 'acme/widgets',
+      commit: COMMIT,
+      files: [{ database: 'app', migration: FILE.migration, path: 'backend/migrations/301_add_widgets.sql', sql: SQL }],
+    };
+    writeMigrateTarget({
+      lossCheck: lossCheck(`[None if d == json.loads('${JSON.stringify(input)}') else 'other input']`),
+    });
+    await proposeMigration(PROPOSAL);
+    await vi.waitFor(() => expect(posts().at(-1)).toMatch(/^No approval needed\./));
+    expect(applies).toHaveLength(1);
+    expect(await getPendingApprovalsByAction(APPROVED_RUN_ACTION)).toEqual([]);
+  });
+
+  it('posts a card with the reason the check gives, and does not check again once a person answers', async () => {
+    const runs = path.join(RUN_DIR, 'checks');
+    writeMigrateTarget({ lossCheck: lossCheck(`open('${runs}', 'a').write('x') and ['overwrites rows']`) });
+    await proposeMigration(PROPOSAL);
+    const card = await cardShown();
+    expect(card.question).toContain('**Why you are asked:** overwrites rows (301_add_widgets)');
+    expect(applies).toEqual([]);
+    await resolveChoice(card, 'run', ALICE);
+    await vi.waitFor(() => expect(applies).toHaveLength(1));
+    expect(fs.readFileSync(runs, 'utf8')).toBe('x');
   });
 
   it('runs nothing on a card older than 24 hours, even when the request would need none by then', async () => {

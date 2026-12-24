@@ -42,6 +42,8 @@ export interface MigrateClassification {
   denyReasons: string[];
   /** Why a person decides the list; empty when it runs without a card. Set by the host before the guard reads it. */
   asks?: string[];
+  /** What the target's loss check says of each file, in order; absent when the target names no check. */
+  reasons?: Array<string | null>;
   proposal: MigrationProposal | null;
   branch?: 'develop' | 'main';
   /** One per proposed file, in order. */

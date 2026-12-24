@@ -206,7 +206,15 @@ it('a migration asks for each file outside dev, and for none inside it', () => {
   ];
   const c = { tier: 'card', denyReasons: [], proposal: { commit: '', goLink: '', files } } as MigrateClassification;
   const ids = { app: 'dpg-aaaaaaaaaaaaaaaaaaaa', 'app-dev': 'dpg-bbbbbbbbbbbbbbbbbbbb' };
-  expect(migrationAsks(ids, c, new Set(['dpg-bbbbbbbbbbbbbbbbbbbb']))).toEqual(['301_a changes the app database']);
+  const dev = new Set(['dpg-bbbbbbbbbbbbbbbbbbbb']);
+  expect(migrationAsks(ids, c, dev)).toEqual(['changes the app database (301_a)']);
+  expect(migrationAsks(ids, { ...c, reasons: ['overwrites rows', 'overwrites rows'] }, dev)).toEqual([
+    'overwrites rows (301_a)',
+  ]);
+  expect(migrationAsks(ids, { ...c, reasons: [null, null] }, dev)).toEqual([]);
+  expect(migrationAsks(ids, { ...c, reasons: ['not checked', 'not checked'] }, new Set())).toEqual([
+    'not checked (301_a, 302_b)',
+  ]);
 });
 
 describe('the dev list', () => {

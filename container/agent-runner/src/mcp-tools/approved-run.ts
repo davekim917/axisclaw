@@ -155,13 +155,17 @@ export const proposeMigration: McpToolDefinition = {
   tool: {
     name: 'propose_migration',
     description:
-      "Propose numbered migration files for a database you may not migrate yourself (for example a production app or hub database): one file, or a release's files in the order they run, all at one commit. Name each file by database, stem and sha256; you never send SQL. The host checks the commit is on develop or main and every file there hashes to its sha256, reads the repository's own deploy-safety class and runner rules at that commit, and refuses the whole list if any entry fails. Files for a dev database run at once; a list with one for production waits for a card only the named approvers can answer. The host runs that commit's own apply script once per file, in a sandbox: each file is its own transaction with its ledger row, and the list stops at the first file that does not apply, leaving earlier files applied. A file that ships its own runner, or is a baseline, is refused. Send files that must not block each other, or that need no approval, as separate proposals. Results arrive as messages; nothing runs in your container.",
+      "Propose numbered migration files for a database you may not migrate yourself (for example a production app or hub database): one file, or a release's files in the order they run, all at one commit. Name each file by database, stem and sha256; you never send SQL. The host checks the commit is on develop or main and every file there hashes to its sha256, reads the repository's own deploy-safety class and runner rules at that commit, and refuses the whole list if any entry fails. A file for a dev database never waits. A production file waits when the target has no check of its own, or when its check finds that the file can lose data or widen access. One file that waits holds the whole list for a card only the named approvers can answer; a list without one runs at once. The host runs that commit's own apply script once per file, in a sandbox: each file is its own transaction with its ledger row, and the list stops at the first file that does not apply, leaving earlier files applied. A file that ships its own runner, or is a baseline, is refused. Send files that must not block each other, or that need no approval, as separate proposals. Results arrive as messages; nothing runs in your container.",
     inputSchema: {
       type: 'object' as const,
       properties: {
         target: { type: 'string', description: 'Migration target id configured on the host.' },
         commit: { type: 'string', description: 'Full 40-character commit on develop or main that holds every file.' },
-        goLink: { type: 'string', description: 'https link to the Go that covers these migrations.' },
+        goLink: {
+          type: 'string',
+          description:
+            "https link to the decision that covers these migrations: a person's Go where one was given, else the reviewed pull request.",
+        },
         files: {
           type: 'array',
           description: 'Up to 8 files, in the order they run.',
