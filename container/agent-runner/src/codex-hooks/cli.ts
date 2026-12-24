@@ -38,6 +38,8 @@ const DENY_UNREADABLE_TOOL = JSON.stringify({
 });
 
 const eventArg = process.argv[2];
+/** A Claude the agent started, rather than Codex (container/claude-system/guard.sh). */
+const headlessClaude = process.argv[3] === 'headless';
 let stage: HookFailureStage = 'module load';
 let tool: string | undefined;
 let answered = false;
@@ -56,7 +58,7 @@ async function startMailbox(): Promise<void> {
 }
 
 function fail(err: unknown): never {
-  const deny = eventArg === 'PreToolUse' && (tool === undefined || isGuardedCodexTool(tool));
+  const deny = eventArg === 'PreToolUse' && (tool === undefined || headlessClaude || isGuardedCodexTool(tool));
   answer(deny ? (DENY_BY_STAGE.get(stage) as string) : ALLOW);
   try {
     const detail = summarizeHookError(err);
@@ -126,7 +128,7 @@ async function main(): Promise<void> {
     // Separate process from the runner: without its own mailbox the email gate throws, denying every gated command.
     await startMailbox();
     stage = 'hook chain';
-    const result = await runHookForCodex(eventArg as HookEvent, input);
+    const result = await runHookForCodex(eventArg as HookEvent, input, headlessClaude);
     answer(JSON.stringify(result));
   } catch (err) {
     fail(err);

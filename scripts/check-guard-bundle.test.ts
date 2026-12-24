@@ -80,7 +80,9 @@ describe('the deploy guard-snapshot gate', () => {
     const { status, stdout } = gate();
     expect([status, stdout.trim().split('\n').at(-1)]).toEqual([
       0,
-      expect.stringMatching(new RegExp(`^guard snapshot: snapshot [0-9a-f]{12} of ${commit.slice(0, 12)} passed in the agent image$`)),
+      expect.stringMatching(
+        new RegExp(`^guard snapshot: snapshot [0-9a-f]{12} of ${commit.slice(0, 12)} passed in the agent image$`),
+      ),
     ]);
   });
 
@@ -91,5 +93,30 @@ describe('the deploy guard-snapshot gate', () => {
     expect(at).toBeGreaterThan(script.indexOf('./container/build.sh "$SPAWN_TAG"'));
     expect(at).toBeLessThan(script.indexOf('Build complete, restarting'));
     expect(script.slice(at, script.indexOf('fi', at))).toContain('exit 1');
+  });
+
+  it.each([
+    ['holds', 0, 'running agent image check\nchecked candidate without the lock\ndeploy goes on'],
+    ['does not hold', 1, 'running agent image check\nchecked candidate without the lock\nfailed agent image check'],
+  ])('asks the built image first whether its own policy holds: it %s', (_label, exitCode, printed) => {
+    const script = fs.readFileSync(path.join(root, 'scripts', 'deploy.sh'), 'utf-8');
+    const from = script.indexOf('write_status "running" "agent image check"');
+    expect(from).toBeGreaterThan(script.indexOf('./container/build.sh "$SPAWN_TAG"'));
+    expect(from).toBeLessThan(script.indexOf('if ! node_modules/.bin/tsx scripts/check-guard-bundle.ts'));
+    const check = script.slice(from, script.indexOf('\n  fi\n', from) + '\n  fi\n'.length);
+    fs.rmSync(path.join(tmp, 'container'));
+    fs.mkdirSync(path.join(tmp, 'container'));
+    fs.writeFileSync(
+      path.join(tmp, 'container/claude-review-wrapper.test.sh'),
+      `#!/bin/sh\nif [ -e /proc/$$/fd/9 ]; then lock=with; else lock=without; fi\necho "checked $1 $lock the lock"\nexit ${exitCode}\n`,
+      { mode: 0o755 },
+    );
+    const probe = path.join(tmp, 'probe.sh');
+    fs.writeFileSync(
+      probe,
+      `exec 9>lock; LOG=log; SPAWN_CANDIDATE_IMAGE=candidate; write_status() { echo "$1 $2" >> "$LOG"; }\n${check}\necho "deploy goes on" >> "$LOG"\n`,
+    );
+    const run = spawnSync('bash', [probe], { cwd: tmp, encoding: 'utf-8' });
+    expect([run.status, fs.readFileSync(path.join(tmp, 'log'), 'utf-8').trim()]).toEqual([exitCode, printed]);
   });
 });

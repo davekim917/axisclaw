@@ -52,6 +52,19 @@ path (`guard-core.ts`). Each spawn's `hooks/list` check refuses a
 provider=codex session, and a peer runtime fails closed, when the system chain
 is missing or not dispatchable.
 
+A Claude that an agent starts (`claude -p` from any container's shell, a task
+script's included) has the same guards, from Claude Code's policy tier:
+`/etc/claude-code/managed-settings.json` (sources: `container/claude-system/`)
+runs `guard.sh` before every tool call and every shell command a loading skill
+injects. No settings file, `--settings`, `--setting-sources`, `--bare`,
+`--safe-mode` or permission flag turns it off. It runs the two guards Codex runs
+under, the runner's chain and the plugin's `codex-guard.sh`, and refuses any tool
+but Bash that runs commands. The runner's own session has its guards in the
+runner, so the hook lets it pass: a CLI that the container's first process started
+itself, in its own process session (`container/started-by-runner.sh`). A task
+script has a process session of its own. The bootstrap snapshot's validation masks
+the policy, because it tests the plugin's own hook.
+
 What this does not close: the agent can read every `auth.json`, so it can call
 the model API with the token from its own code, outside codex. Codex runs hook
 commands as `<login shell> -c` under the caller's environment, so bash startup

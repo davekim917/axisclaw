@@ -13,6 +13,7 @@ import {
   type ClaudeReviewRequest,
   type ClaudeReviewResponse,
 } from './claude-review-contract.js';
+import { headlessDepthRefusal } from './headless-depth.js';
 
 async function readBoundedStdin(): Promise<Buffer> {
   const chunks: Buffer[] = [];
@@ -70,6 +71,12 @@ export async function requestClaudeReview(
 async function main(): Promise<void> {
   const [mode, ...argv] = process.argv.slice(2);
   if (mode === '--nanoclaw-review-eligible') {
+    const refusal = argv.includes('-p') || argv.includes('--print') ? headlessDepthRefusal(process.env) : null;
+    if (refusal) {
+      process.stderr.write(`claude: refused: ${refusal}\n`);
+      process.exitCode = 65;
+      return;
+    }
     process.exitCode = parseClaudeReviewArgs(argv) || claudeCyclePlan(argv, process.env) ? 0 : 64;
     return;
   }

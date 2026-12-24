@@ -642,6 +642,13 @@ if [ -n "$CONTAINER_CHANGES" ]; then
     write_status "failed" "container build" "Container image build failed"
     exit 1
   fi
+  # The image's own policy is what guards a Claude an agent starts, so the built image has to show that it holds.
+  write_status "running" "agent image check" ""
+  # Without the lock's descriptor: a docker client that outlives the deploy must not keep the next one out.
+  if ! timeout -k 10 300 ./container/claude-review-wrapper.test.sh "$SPAWN_CANDIDATE_IMAGE" >> "$LOG" 2>&1 9>&-; then
+    write_status "failed" "agent image check" "the built agent image failed container/claude-review-wrapper.test.sh — check deploy.log"
+    exit 1
+  fi
 fi
 
 # Every container spawned after the restart mounts the bootstrap guard snapshot, validated on the image just built.

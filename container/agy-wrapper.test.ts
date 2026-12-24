@@ -18,7 +18,7 @@ describe('the agy launcher where the runner source is not mounted', () => {
     allowSubprocess(['sh']);
     dir = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-wrapper-'));
     const real = path.join(dir, 'real');
-    fs.writeFileSync(real, '#!/bin/sh\necho "started: $*"\n', { mode: 0o755 });
+    fs.writeFileSync(real, '#!/bin/sh\necho "started: $*${SKIP_FILE_PROTECTION+ unprotected}"\n', { mode: 0o755 });
     const script = fs.readFileSync(path.join(import.meta.dirname, 'agy-wrapper.sh'), 'utf8');
     expect(script).toContain('/usr/local/libexec/agy');
     fs.writeFileSync(path.join(dir, 'agy'), script.replace('/usr/local/libexec/agy', real));
@@ -31,5 +31,31 @@ describe('the agy launcher where the runner source is not mounted', () => {
 
   it.each([[['--print', 'x']], [['--version', '--print', 'x']], [[]]])('refuses to start an agent: %j', (args) => {
     expect(agy(...args)).toEqual({ status: 2, stdout: '' });
+  });
+
+  /** Runs a launcher with a `bun` that answers the launch check, and only when told to read no .env. */
+  const launched = (launcher: string, script: string, answer: string) => {
+    const bin = fs.mkdtempSync(path.join(dir, 'bin-'));
+    fs.writeFileSync(path.join(bin, 'bun'), `#!/bin/sh\n[ "$1" = --no-env-file ] || exit 1\n${answer}\n`, {
+      mode: 0o755,
+    });
+    fs.writeFileSync(path.join(bin, launcher), script);
+    const { stdout } = spawnSync('sh', [path.join(bin, launcher), '--print', 'x'], {
+      encoding: 'utf8',
+      env: { PATH: `${bin}:${process.env.PATH}`, SKIP_FILE_PROTECTION: '1' },
+    });
+    return stdout.trim();
+  };
+
+  it('checks and starts a run without the switch that turns file protection off', () => {
+    const script = fs.readFileSync(path.join(dir, 'agy'), 'utf8');
+    expect(launched('agy', script, '[ -z "${SKIP_FILE_PROTECTION+set}" ]')).toBe('started: --print x');
+  });
+
+  it('reads no .env for the claude launcher either', () => {
+    const script = fs.readFileSync(path.join(import.meta.dirname, 'claude-review-wrapper.sh'), 'utf8');
+    const real = path.join(dir, 'real');
+    // 64: an ordinary call, which goes to the CLI.
+    expect(launched('claude', script.replace('/pnpm/claude-real', real), 'exit 64')).toContain('started: --print x');
   });
 });

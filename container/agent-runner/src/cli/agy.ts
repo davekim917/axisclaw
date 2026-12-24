@@ -3,6 +3,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 
 import { AGY_LOGIN_PATH, agyGuardRefusal, agyWorkspaceHooks } from '../providers/agy.js';
+import { headlessDepthRefusal } from './headless-depth.js';
 
 /** An agent definition can leave the user's hooks out, and a remote session runs where they are not. */
 const UNGUARDED_OPTIONS = new Set(['agent', 'remote-agent', 'remote-control']);
@@ -38,7 +39,7 @@ export function agyLaunchRefusal(
 }
 
 if (import.meta.main) {
-  const refusal = agyLaunchRefusal(process.argv.slice(2), process.cwd());
+  const refusal = headlessDepthRefusal(process.env) ?? agyLaunchRefusal(process.argv.slice(2), process.cwd());
   if (refusal) {
     process.stderr.write(`agy: refused: ${refusal}\n`);
     process.exitCode = 2;

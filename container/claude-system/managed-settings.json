@@ -1,4 +1,22 @@
 {
+  "hooks": {
+    "PreToolUse": [
+      {
+        "hooks": [
+          { "type": "command", "command": "/etc/claude-code/guard.sh", "args": ["runner"], "timeout": 3660, "onFailure": "block" },
+          { "type": "command", "command": "/etc/claude-code/guard.sh", "args": ["plugin"], "timeout": 3660, "onFailure": "block" }
+        ]
+      }
+    ],
+    "PreSkillShellCommand": [
+      {
+        "hooks": [
+          { "type": "command", "command": "/etc/claude-code/guard.sh", "args": ["runner"], "timeout": 3660, "onFailure": "block" },
+          { "type": "command", "command": "/etc/claude-code/guard.sh", "args": ["plugin"], "timeout": 3660, "onFailure": "block" }
+        ]
+      }
+    ]
+  },
   "pluginConfigs": {
     "cc-plugin-sec-default@builtin": {
       "options": {

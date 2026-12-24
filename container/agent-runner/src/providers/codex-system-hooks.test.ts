@@ -120,6 +120,17 @@ describeWithImageBun('the guard hook command against a hostile caller', () => {
     });
   }
 
+  it('SKIP_FILE_PROTECTION, which the guard core obeys, in the caller env or a .env of its cwd', () => {
+    fs.writeFileSync(probe, 'console.log(process.env.SKIP_FILE_PROTECTION ?? "unset");');
+    const env = { SKIP_FILE_PROTECTION: '1' };
+    expect(run(`${IMAGE_BUN} ${probe}`, env)).toBe('1\n');
+    expect(run(shippedCommand(), env)).toBe('unset\n');
+
+    fs.writeFileSync(path.join(root, '.env'), 'SKIP_FILE_PROTECTION=1\n');
+    expect(run(`${IMAGE_BUN} ${probe}`, {})).toBe('1\n');
+    expect(run(shippedCommand(), {})).toBe('unset\n');
+  });
+
   it('a bun or env earlier on the caller PATH', () => {
     const bin = path.join(root, 'bin');
     fs.mkdirSync(bin);

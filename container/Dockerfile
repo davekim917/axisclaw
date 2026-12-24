@@ -551,6 +551,7 @@ COPY --chmod=0644 puppeteer-config.json /app/puppeteer-config.json
 # node/module lookup keeps working after the public `claude` command becomes
 # the constrained NanoClaw review launcher below.
 RUN mv /pnpm/claude /pnpm/claude-real && test -x /pnpm/claude-real
+COPY --chown=root:root --chmod=0755 started-by-runner.sh /usr/local/libexec/started-by-runner
 COPY --chmod=0755 claude-review-wrapper.sh /pnpm/claude
 RUN test -x /pnpm/claude
 
@@ -598,9 +599,11 @@ RUN home="$(mktemp -d /root/codex-pin-check.XXXXXX)" \
             || { echo "codex features list has no single '$feature stable false' row despite /etc/codex/requirements.toml (rows: $rows)" >&2; exit 1; }; \
     done
 
-# Keeps a mod the agent writes from loading (its hooks would run above the runner's guards). Only this file can set
-# it: the SDK's managedSettings option drops pluginConfigs.
+# Claude Code's policy tier, which no home, project, flag or `--bare` turns off. It puts the command guard on every
+# Claude an agent starts, and keeps a mod the agent writes from loading (its hooks would run above the runner's
+# guards); only this file can set that, because the SDK's managedSettings option drops pluginConfigs.
 COPY --chown=root:root --chmod=0644 claude-system/managed-settings.json /etc/claude-code/
+COPY --chown=root:root --chmod=0755 claude-system/guard.sh /etc/claude-code/
 RUN chmod 0755 /etc/claude-code
 
 # ---- Workspace + permissions -------------------------------------------------
@@ -658,6 +661,8 @@ RUN unreadable="$(find /opt/remotion \( -type f ! -readable -o -type d ! -execut
     && ! test -w /etc/codex/requirements.toml \
     && ! test -w /etc/codex/hook-bunfig.toml \
     && test -r /etc/claude-code/managed-settings.json \
+    && test -x /etc/claude-code/guard.sh \
+    && ! test -w /etc/claude-code/guard.sh \
     && ! test -w /etc/claude-code \
     && ! test -w /etc/claude-code/managed-settings.json
 # The runtime cwd is /workspace/agent (agent-runner's CWD constant, passed to

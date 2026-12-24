@@ -24,8 +24,9 @@ describe('deploy rollback shell contract', () => {
     expect(script).toMatch(/^if ! flock -n 9; then$/m);
     expect(lockAt).toBeLessThan(pullAt);
     expect(lockAt).toBeLessThan(reexecAt);
-    // fd 9 is opened once, on the lock file, and never closed or redirected elsewhere.
-    expect(script.match(/\b9[<>]/g)).toEqual(['9>']);
+    // fd 9 is opened once, on the lock file, and the deploy never closes it: only the image check runs without it.
+    expect(script.match(/\b9[<>]\S*/g)).toEqual(['9>>"$DEPLOY_LOCK"', '9>&-;']);
+    expect(script).not.toMatch(/exec 9[<>]&-/);
     expect(script).toContain('exec 9>>"$DEPLOY_LOCK"');
   });
 

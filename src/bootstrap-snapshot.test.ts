@@ -157,6 +157,7 @@ describe('publishing the bootstrap guard snapshot', () => {
       expect.stringMatching(/\/\.build\/[^:]+:\/workspace\/plugins\/bootstrap:ro$/),
       expect.stringMatching(/^(?!.*plugins\/bootstrap:).*:\/opt\/nanoclaw\/bootstrap-live:ro$/),
       `${path.join(process.cwd(), 'container/agent-runner/src')}:/app/src:ro`,
+      `${root}/.empty:/etc/claude-code:ro`,
     ]);
     expect(fs.readdirSync(path.join(root, '.plugins'))).toEqual(['bootstrap']);
     expect(options.flatMap((arg, i) => (options[i - 1] === '-e' ? [arg.split('=')[0]] : [])).sort()).toEqual([
@@ -410,6 +411,7 @@ describe('publishing the bootstrap guard snapshot', () => {
       `${good}:/workspace/plugins/bootstrap:ro`,
       expect.stringMatching(/:\/opt\/nanoclaw\/bootstrap-live:ro$/),
       expect.stringMatching(/:\/app\/src:ro$/),
+      `${root}/.empty:/etc/claude-code:ro`,
     ]);
   });
 

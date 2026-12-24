@@ -258,7 +258,7 @@ function denyInheritedSpawn(toolName: string, input: unknown): ReturnType<typeof
 }
 
 /** Stops at the first block or deny, carrying `updatedInput` forward across hooks. */
-export async function runPreToolUseChain(input: CodexHookInput): Promise<unknown> {
+export async function runPreToolUseChain(input: CodexHookInput, headlessClaude = false): Promise<unknown> {
   const argv = await argvReaderFor(input);
   const normalized = normalizeCodexHookInput(input, argv.read);
   const unread = argv.failure();
@@ -268,23 +268,30 @@ export async function runPreToolUseChain(input: CodexHookInput): Promise<unknown
     );
   }
 
-  // Non-Bash tools also pass through here so the in-flight tracker stays current.
-  const first = await preToolUseHook(
-    normalized as Parameters<HookCallback>[0],
-    {} as Parameters<HookCallback>[1],
-    {} as Parameters<HookCallback>[2],
-  );
-  if ((first as { decision?: string })?.decision === 'block') {
+  // Non-Bash tools also pass through here so the in-flight tracker stays current. A Claude the agent started runs
+  // inside the agent's own shell call, whose record and declared timeout the tracker must keep.
+  const first = headlessClaude
+    ? undefined
+    : await preToolUseHook(
+        normalized as Parameters<HookCallback>[0],
+        {} as Parameters<HookCallback>[1],
+        {} as Parameters<HookCallback>[2],
+      );
+  if ((first as { decision?: string } | undefined)?.decision === 'block') {
     return first;
+  }
+  if (headlessClaude && normalized.tool_name !== 'Bash' && normalized.tool_input?.command) {
+    return denyDecision(`${normalized.tool_name} runs commands outside the command guard. Run the command with Bash.`);
   }
 
   if (normalized.tool_name !== 'Bash') {
     const spawnDeny = denyInheritedSpawn(normalized.tool_name ?? '', normalized.tool_input);
     if (spawnDeny) return spawnDeny;
-    const fpDeny = await runFileProtection(
-      normalized.tool_name ?? '',
-      (normalized.tool_input ?? {}) as Record<string, unknown>,
-    );
+    const toolInput = (normalized.tool_input ?? {}) as Record<string, unknown>;
+    const fpDeny =
+      normalized.tool_name === 'NotebookEdit'
+        ? await runFileProtection('Edit', { file_path: toolInput.notebook_path })
+        : await runFileProtection(normalized.tool_name ?? '', toolInput);
     if (fpDeny) return fpDeny;
     return first ?? { continue: true };
   }
@@ -300,7 +307,8 @@ export async function runPreToolUseChain(input: CodexHookInput): Promise<unknown
     // wait, so the two file the same request and share one card.
     createEmailGateHook({ sharedApprovalClaim: true }),
   ];
-  const rewrite = createBashCommandRewriteHook();
+  // Claude's Bash leaves stdin open to a socket nothing writes to; Codex's does not.
+  const rewrite = createBashCommandRewriteHook({ closeStdin: headlessClaude });
   let currentInput: CodexHookInput = normalized;
   let mergedUpdatedInput: Record<string, unknown> | undefined;
 
@@ -346,6 +354,10 @@ export async function runPreToolUseChain(input: CodexHookInput): Promise<unknown
   const guardDeny = await runDestructiveGuard(guardCommand, toolUseId, normalized);
   if (guardDeny) return guardDeny;
 
+  // Claude judges a rewritten command by its own permission rules, and does not run a skill's shell command with one.
+  if (headlessClaude && !(normalized.permission_mode === 'bypassPermissions' && normalized.hook_event_name === 'PreToolUse')) {
+    return { continue: true };
+  }
   const rewritten = (await rewrite(
     currentInput as Parameters<HookCallback>[0],
     {} as Parameters<HookCallback>[1],
@@ -358,16 +370,13 @@ export async function runPreToolUseChain(input: CodexHookInput): Promise<unknown
     };
   }
 
-  // No `exec </dev/null` stdin prefix here: nothing shows Codex needs it, and whether Codex honours
-  // `updatedInput` on every Bash call is unverified. The Claude side applies it at its own emit point.
-
   // Codex 0.170 applies updatedInput only beside permissionDecision "allow"; alone it fails the hook and runs the
-  // original command.
+  // original command. Claude applies it alone, and an "allow" there would answer its own permission check.
   if (mergedUpdatedInput) {
     return {
       hookSpecificOutput: {
         hookEventName: 'PreToolUse',
-        permissionDecision: 'allow',
+        ...(headlessClaude ? {} : { permissionDecision: 'allow' }),
         updatedInput: mergedUpdatedInput,
       },
     };
@@ -388,10 +397,14 @@ async function runPostToolUseChain(input: CodexHookInput): Promise<unknown> {
   return hint ? { hookSpecificOutput: { hookEventName: 'PostToolUse', additionalContext: hint } } : { continue: true };
 }
 
-export async function runHookForCodex(eventName: HookEvent, input: CodexHookInput): Promise<unknown> {
+export async function runHookForCodex(
+  eventName: HookEvent,
+  input: CodexHookInput,
+  headlessClaude = false,
+): Promise<unknown> {
   switch (eventName) {
     case 'PreToolUse':
-      return runPreToolUseChain(input);
+      return runPreToolUseChain(input, headlessClaude);
     case 'PostToolUse':
     case 'PostToolUseFailure':
       return runPostToolUseChain(input);

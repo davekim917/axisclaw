@@ -267,6 +267,9 @@ export async function validateBootstrapSnapshot(mounts: ValidationMounts, image:
     `${mounts.empty}:${BOOTSTRAP_LIVE_CONTAINER_PATH}:ro`,
     '-v',
     `${mounts.runnerSource}:${RUNNER_SOURCE_CONTAINER_PATH}:ro`,
+    // The image's own Claude guard would answer first: this validates the plugin's, which guards the runner's session.
+    '-v',
+    `${mounts.empty}:/etc/claude-code:ro`,
     '--entrypoint',
     'timeout',
     image,

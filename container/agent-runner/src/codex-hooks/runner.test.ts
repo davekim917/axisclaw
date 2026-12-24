@@ -175,6 +175,49 @@ describe('runPreToolUseChain — guardrails', () => {
     expect(out.hookSpecificOutput?.updatedInput?.command).toContain(command);
   });
 
+  describe('for a Claude the agent started', () => {
+    const headless = (
+      tool_name: string,
+      tool_input: Record<string, unknown>,
+      permission_mode = 'default',
+      hook_event_name = 'PreToolUse',
+    ) =>
+      runPreToolUseChain(
+        { hook_event_name, tool_name, tool_input, permission_mode, tool_use_id: 'toolu_headless' },
+        true,
+      ) as Promise<{
+        continue?: boolean;
+        hookSpecificOutput?: { permissionDecision?: string; permissionDecisionReason?: string; updatedInput?: unknown };
+      }>;
+
+    it('rewrites a command only where Claude runs it unchecked, and never answers its check', async () => {
+      const out = await headless('Bash', { command: 'ls -la' }, 'bypassPermissions');
+      expect(out.hookSpecificOutput).toEqual({
+        hookEventName: 'PreToolUse',
+        updatedInput: { command: 'exec </dev/null\nls -la' },
+      } as never);
+      // Claude would judge the rewritten command, or refuse it outright in a loading skill.
+      expect(await headless('Bash', { command: 'npx jest' }, 'dontAsk')).toEqual({ continue: true });
+      expect(await headless('Bash', { command: 'ls' }, 'bypassPermissions', 'PreSkillShellCommand')).toEqual({
+        continue: true,
+      });
+    });
+
+    it('protects a file from the notebook tool too', async () => {
+      setGuardCorePathsForTest({ destructive: realCore(), fileProtection: realCore() });
+      const out = await headless('NotebookEdit', { notebook_path: '/workspace/agent/.env', new_source: 'x' });
+      expect(out.hookSpecificOutput?.permissionDecision).toBe('deny');
+      expect(await headless('NotebookEdit', { notebook_path: '/workspace/agent/a.ipynb' })).toEqual({ continue: true });
+    });
+
+    it('refuses any other tool that runs a command, and lets the rest through', async () => {
+      const out = await headless('Monitor', { command: 'ls -la', description: 'watch' });
+      expect(out.hookSpecificOutput?.permissionDecision).toBe('deny');
+      expect(out.hookSpecificOutput?.permissionDecisionReason).toContain('Run the command with Bash');
+      expect(await headless('Read', { file_path: '/workspace/agent/a.md' })).toEqual({ continue: true });
+    });
+  });
+
   it('allows /tmp-only git clone', async () => {
     const out = (await runPreToolUseChain({
       tool_name: 'exec_command',
