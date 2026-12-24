@@ -2501,8 +2501,12 @@ Two further wrapper-optional artifacts and behaviours:
   by `config` and in `gate_misconfigured` rather than accepting a lag.
 - A head that stays unsettled beyond `SMOKE_GATE_UNSETTLED_ALERT_SECONDS`
   (default 45 min) produces exactly one `develop_unsettled` wake naming the
-  failing workflows and lagging deploys — one per SHA, never a re-spam. A red
-  or hung branch must never be silent.
+  failing workflows and lagging deploys — one per SHA, never a re-spam. A poll
+  whose predecessor is two hours or more back, such as a daily check, says it
+  at once and every time, and names a freeze that is overdue as well in
+  `unclaimedFreeze`. A red or hung branch must never be silent.
+- Both gates judge a commit by all its runs except those that GitHub books on
+  it for other work: `workflow_run`, `status`, `issue_comment`, `schedule`.
 - `SMOKE_GATE_WAKE_WINDOW` (`HH:MM-HH:MM`, may wrap midnight) with
   `SMOKE_GATE_WAKE_TZ` restricts **campaign starts** to quiet hours. Unset =
   always open, so an existing deployment is unchanged by picking up this
@@ -3242,7 +3246,8 @@ freeze is abandoned — and so do `develop_freeze_stale` and
 `develop_freeze_abandoned`, whose hint then says whether closing the PR is
 right. A freeze still `never_started` or `unknown` after
 `SMOKE_GATE_HANDOFF_UNCLAIMED_SECONDS` (default 5400) wakes
-`develop_freeze_unclaimed` once per freeze PR: do not close the PR or start a
+`develop_freeze_unclaimed` (or the `unclaimedFreeze` of a daily gate's
+`develop_unsettled`) once per freeze PR: do not close the PR or start a
 campaign from that wake — find out why the PR-gate poll series has not picked
 the freeze up (for `unknown`, whether it has), and report it. A freeze PR that
 goes stale while `unknown` is closed by a person, never by the agent that was

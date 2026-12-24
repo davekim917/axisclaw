@@ -147,7 +147,7 @@ case "$*" in
     printf '' ;;
   *branches*)  [ -n "${FAKE_FETCH_DELAY:-}" ] && sleep "$FAKE_FETCH_DELAY"
                jq -cn --arg s "$FAKE_SOURCE" '{commit:{sha:$s}}' ;;
-  *"run list"*) cat "$FAKE_CHECKS" ;;
+  *"/actions/runs?"*) cat "$FAKE_CHECKS" ;;
   *compare*)   jq -cn '{status:"ahead",behind_by:0,files:[{filename:"api/src/x.ts"}]}' ;;
 esac
 SH

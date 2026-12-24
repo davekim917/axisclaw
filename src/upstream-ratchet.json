@@ -342,7 +342,7 @@
 ".nvmrc":{"diff":0,"mode":"100644","sha256":"f14b4987904bcb5814e4459a057ed4d20f58a633152288a761214dcd28780b56"},
 ".prettierrc":{"diff":0,"mode":"100644","sha256":"c9396af8dd02064188ba41407fb182d2e8fdc3103a1f5f3ea4d1ec703e29bafd"},
 "AGENTS.md":{"diff":0,"mode":"120000","sha256":"6ebdb617a8104a7756d0cf36578ab01103dc9f07e4dc6feb751296b9c402faf7"},
-"CHANGELOG.md":{"diff":347,"mode":"100644","sha256":"d9ee77f9338abe8505478fb92ea9149c3801bc2d4fed4616b75b9b7ab41d4df2"},
+"CHANGELOG.md":{"diff":349,"mode":"100644","sha256":"4deb83e695bc0a9145eefbf1d27d63de34f85b41bd03e1562a313333a491b571"},
 "CLAUDE.md":{"diff":345,"mode":"100644","sha256":"17ee6db6474ce29ed365c282e9c3e102121a69721e33bbd1d0f5695ced3a5315"},
 "CODE_OF_CONDUCT.md":{"diff":0,"mode":"100644","sha256":"ffb0652539c6d61f2cf0219f908f7221140764bb70cb1b78a9d15d3e5e1f5d36"},
 "CONTRIBUTING.md":{"diff":139,"mode":"100644","sha256":"a536ed25fd8314900092b88f16760a602e43000ba5a129fb02d6ff77d9680010"},

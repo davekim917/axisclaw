@@ -99,6 +99,12 @@ case "$1" in
   api)
     P="$2"
     if <<<"$P" grep -qF '/actions/runs?'; then
+      # The API's own answer, one document a page, put through the gate's --jq
+      # as gh does; without --paginate gh asks for the first page only.
+      if [ -n "${STUB_WORKFLOW_RUNS:-}" ]; then
+        case "$*" in *--paginate*) ;; *) STUB_WORKFLOW_RUNS="$(head -1 <<<"$STUB_WORKFLOW_RUNS")" ;; esac
+        jq -c "$4" <<<"$STUB_WORKFLOW_RUNS"; exit
+      fi
       sequenced_run_list; exit "$STUB_RUN_LIST_EXIT"
     fi
     # Parent-sha lookup for freeze PRs: smoke-pr-gate.sh queries the plain
@@ -2955,6 +2961,24 @@ PR_MIXED="$(bash "$GATE" check 61)"
 jq -e '.ciTotal == 5 and .ciPending == 1 and .ciFailed == 3 and .ciSucceeded == 1 and
        .ciReady == false and .settled == false' <<<"$PR_MIXED" >/dev/null || {
   echo "16b: completed non-success runs were not all counted as failed: $PR_MIXED" >&2; exit 1; }
+# 16c. Runs about other work that GitHub booked on the commit don't judge it.
+api_runs() {  # <event> <conclusion> ...
+  jq -cn --arg s "$HEAD_SHA" '$ARGS.positional as $a | {workflow_runs:[range(0; $a | length; 2) as $i |
+    {head_sha:$s,event:$a[$i],status:"completed",conclusion:$a[$i + 1],name:"CI"}]}' --args "$@"
+}
+export STUB_WORKFLOW_RUNS="$(api_runs push success pull_request success workflow_run cancelled status failure issue_comment failure schedule failure)"
+PR_FOREIGN="$(bash "$GATE" check 61)"
+jq -e '.ciTotal == 2 and .ciFailed == 0 and .ciReady == true and .settled == true' <<<"$PR_FOREIGN" >/dev/null || {
+  echo "16c: runs about other work judged the commit: $PR_FOREIGN" >&2; exit 1; }
+export STUB_WORKFLOW_RUNS="$(api_runs workflow_run success status success)"
+PR_FOREIGN="$(bash "$GATE" check 61)"
+jq -e '.ciTotal == 0 and .ciReady == false and .settled == false' <<<"$PR_FOREIGN" >/dev/null || {
+  echo "16c: runs about other work stood in for the commit's CI: $PR_FOREIGN" >&2; exit 1; }
+export STUB_WORKFLOW_RUNS="$(api_runs push success status skipped; api_runs pull_request failure)"
+PR_FOREIGN="$(bash "$GATE" check 61)"
+jq -e '.ciTotal == 2 and .ciFailed == 1 and .ciReady == false' <<<"$PR_FOREIGN" >/dev/null || {
+  echo "16c: a failed run on the second page was not read: $PR_FOREIGN" >&2; exit 1; }
+unset STUB_WORKFLOW_RUNS
 
 # --- 17. A PR that can never settle alarms instead of failing silently ----
 # A freeze PR is built, live and warm while its CI fetch returns nothing, and

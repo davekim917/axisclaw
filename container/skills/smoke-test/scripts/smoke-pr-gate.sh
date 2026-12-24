@@ -36,7 +36,7 @@ for _a in "$@"; do
 done
 set -- ${_ARGS[@]+"${_ARGS[@]}"}; GATE_VERB="${1:-poll}"; . "$(dirname -- "${BASH_SOURCE[0]}")/smoke-pr-gate-observe.sh"
 . "$(dirname -- "${BASH_SOURCE[0]}")/smoke-gate-layout.sh"
-. "$(dirname -- "${BASH_SOURCE[0]}")/smoke-run-path.sh"
+. "$(dirname -- "${BASH_SOURCE[0]}")/smoke-run-path.sh"; . "$(dirname -- "${BASH_SOURCE[0]}")/smoke-head-runs.sh"
 
 REPO="${SMOKE_GATE_REPO:-}"
 BRANCH="${SMOKE_GATE_BRANCH:-develop}"
@@ -2733,9 +2733,9 @@ evaluate_pr() {
     # Same listing API family as `gh run list`, so the scoped-container-token
     # property that motivated the original `gh run list` choice carries over
     # — and it was executed in-container under that token during one campaign.
-    if runs_json="$(timeout 10 gh api "repos/$REPO/actions/runs?head_sha=$ci_sha&per_page=100" \
-         --jq '[.workflow_runs[] | {headSha: .head_sha, status, conclusion, workflowName: .name}]' 2>/dev/null)" &&
-       jq -e 'type == "array"' <<<"$runs_json" >/dev/null 2>&1; then
+    # The query is in smoke-head-runs.sh, shared with the develop gate, so both
+    # judge a commit by the same runs.
+    if runs_json="$(head_runs "$REPO" "$ci_sha")"; then
       runs_len="$(jq -r 'length' <<<"$runs_json")"
       ci_total="$(jq -r --arg s "$ci_sha" '[.[] | select(.headSha == $s)] | length' <<<"$runs_json")"
       if [ "$runs_len" -ge 100 ] && [ "$ci_total" -eq 0 ]; then

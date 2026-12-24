@@ -83,8 +83,13 @@ case "$1 $2" in
   "pr view") printf '{"state":"%s"}' "${STUB_FREEZE_PR_STATE:-OPEN}"; exit 0 ;;
   "api repos/org/repo/branches/develop")
     printf '{"commit":{"sha":"%s"}}' "$STUB_SOURCE_SHA" ;;
-  "run list")
-    if [ -n "${STUB_RUN_LIST_JSON:-}" ]; then printf '%s' "$STUB_RUN_LIST_JSON"; exit 0; fi
+  "api repos/org/repo/actions/runs?"*)
+    # Fixture rows become GitHub's answer, which goes through the gate's --jq.
+    # One that names no event is a push run.
+    github_runs() {
+      jq -c '{workflow_runs: map({head_sha:.headSha,event:(.event // "push"),status,conclusion,name:.workflowName})}' | jq -c "$1"
+    }
+    if [ -n "${STUB_RUN_LIST_JSON:-}" ]; then github_runs "$4" <<<"$STUB_RUN_LIST_JSON"; exit; fi
     # wait-settled tests only: flip from failure to success after N calls, so
     # a bounded poll loop can observe a build settle mid-wait instead of every
     # attempt reading the same static fixture. Unset = unchanged behavior.
@@ -96,7 +101,7 @@ case "$1 $2" in
     fi
     printf '[{"headSha":"%s","status":"completed","conclusion":"%s","workflowName":"Frontend CI"},
              {"headSha":"%s","status":"completed","conclusion":"success","workflowName":"Backend CI"}]' \
-      "$STUB_SOURCE_SHA" "$FRONTEND_CI" "$STUB_SOURCE_SHA" ;;
+      "$STUB_SOURCE_SHA" "$FRONTEND_CI" "$STUB_SOURCE_SHA" | github_runs "$4" ;;
   *)
     case "$2" in
       */activity\?*) printf '%s' "${STUB_ACTIVITY_JSON:-{\}}"; exit "${STUB_ACTIVITY_EXIT:-0}" ;;
@@ -389,8 +394,8 @@ unset STUB_FRONTEND_CI
 bash "$GATE" poll >/dev/null
 jq -e '.unsettledSha == null and .unsettledWakeSha == null' "$STATE_DIR2/develop-state.json" >/dev/null
 
-# 18b. A run still in flight is pending, never failed. `gh run list` reports
-# an unfinished run's conclusion as "", so the head reads 1 pending, 0 failed
+# 18b. A run still in flight is pending, never failed. An unfinished run has
+# no conclusion, so the head reads 1 pending, 0 failed
 # and names no failed workflow; the gate still refuses to settle on it.
 run_row() { printf '{"headSha":"%s","status":"%s","conclusion":"%s","workflowName":"%s"}' "$STUB_SOURCE_SHA" "$1" "$2" "$3"; }
 fresh_state
@@ -420,6 +425,51 @@ jq -e '.wakeAgent == true and .data.trigger == "develop_unsettled" and
        .data.failedChecks == 4 and .data.pendingChecks == 1 and
        .data.failedWorkflows == ["E2E","Frontend CI","Lint","Mobile CI"]' <<<"$MIXED_POLL" >/dev/null || {
   echo "18c: failedWorkflows did not name exactly the completed non-success runs: $MIXED_POLL" >&2; exit 1; }
+# 18d. GitHub books runs about other work on this head as well. They neither
+# block it nor stand in for its own CI. Every other kind counts.
+event_row() {  # <event> <conclusion, empty while it runs>
+  jq -cn --arg s "$STUB_SOURCE_SHA" --arg e "$1" --arg c "$2" \
+    '{headSha:$s,event:$e,status:(if $c == "" then "in_progress" else "completed" end),conclusion:$c,workflowName:($e + " " + $c)}'
+}
+FOREIGN="$(event_row workflow_run cancelled),$(event_row workflow_run success),$(event_row status failure),$(event_row issue_comment failure),$(event_row schedule failure)"
+own_ci() {  # <label> <own runs> <jq condition>
+  local out
+  fresh_state
+  export STUB_RUN_LIST_JSON="[$2$FOREIGN]"
+  out="$(bash "$GATE" check)"
+  jq -e "$3" <<<"$out" >/dev/null || { echo "18d: $1: $out" >&2; exit 1; }
+}
+own_ci "green push" "$(event_row push success)," '.settled == true and .checkCount == 1 and .failedChecks == 0'
+own_ci "red push" "$(event_row push failure),$(event_row push success)," '.settled == false and .failedChecks == 1'
+own_ci "CI started by hand" "$(event_row workflow_dispatch success)," '.settled == true and .checkCount == 1'
+own_ci "red release pull request" "$(event_row push success),$(event_row pull_request failure)," '.settled == false and .failedChecks == 1'
+own_ci "merge queue still running" "$(event_row push success),$(event_row merge_group "")," '.settled == false and .pendingChecks == 1'
+own_ci "an event unknown to the gate" "$(event_row push success),$(event_row brand_new failure)," '.settled == false and .failedChecks == 1'
+own_ci "no run of its own" "" '.settled == false and .checkCount == 0 and .succeededChecks == 0'
+
+# 18e. A gate polled once a day has no second poll soon that could raise the
+# alarm of case 18, so each such poll says that the head isn't ready.
+fresh_state
+export STUB_FRONTEND_CI=failure
+expect_poll() {  # <label> <last poll, or empty> <wakeAgent> <trigger>
+  local state="$STATE_DIR2/develop-state.json" out
+  if [ -n "$2" ]; then
+    jq -c --arg at "$(date -u -d "$2" +%Y-%m-%dT%H:%M:%SZ)" '.lastPollAt = $at' "$state" >"$state.next"
+    mv "$state.next" "$state"
+  fi
+  out="$(bash "$GATE" poll)"
+  jq -e --argjson w "$3" --arg t "$4" '.wakeAgent == $w and .data.trigger == $t and (.data | has("hint")) == $w' <<<"$out" >/dev/null || {
+    echo "18e: $1: $out" >&2; exit 1; }
+}
+expect_poll "first poll ever" "" false waiting_for_settled_build
+expect_poll "an hourly poll" "1 hour ago" false waiting_for_settled_build
+expect_poll "a daily poll" "24 hours ago" true develop_unsettled
+expect_poll "a poll right after it" "" false waiting_for_settled_build
+expect_poll "the next day, same head" "24 hours ago" true develop_unsettled
+STUB_RUN_LIST_JSON=unreadable expect_poll "an hourly poll without an answer" "1 hour ago" false gate_fetch_failed
+expect_poll "the poll after it" "" false waiting_for_settled_build
+unset STUB_FRONTEND_CI
+expect_poll "a daily poll of a ready head" "24 hours ago" false debouncing_candidate
 unset STUB_RUN_LIST_JSON SMOKE_GATE_UNSETTLED_ALERT_SECONDS
 
 # 19. Live-run artifact: written on claim with a merge-hold cap, refreshed by
@@ -1063,6 +1113,17 @@ uc_age 600
 bash "$GATE" poll | jq -e '.wakeAgent == false and .data.trigger == "waiting_for_settled_build"' >/dev/null ||
   uc_fail "young freeze alarmed on a red develop"
 uc_age 6000
+# A gate polled once a day says both in one wake, and the freeze only once.
+cp "$STATE_DIR2/develop-state.json" "$STATE_DIR2/uc-64.saved"
+for UC_FREEZE_NAMED in 64 null; do
+  jq -c --arg at "$(uc_ago 86400)" '.lastPollAt = $at' "$STATE_DIR2/develop-state.json" >"$STATE_DIR2/uc-64.next"
+  mv "$STATE_DIR2/uc-64.next" "$STATE_DIR2/develop-state.json"
+  UC_OUT="$(bash "$GATE" poll)"
+  jq -e --argjson pr "$UC_FREEZE_NAMED" '.wakeAgent == true and .data.trigger == "develop_unsettled" and
+    .data.unclaimedFreeze.freezePr == $pr' <<<"$UC_OUT" >/dev/null ||
+    uc_fail "daily poll of a red develop, freeze expected: $UC_FREEZE_NAMED: $UC_OUT"
+done
+cp "$STATE_DIR2/uc-64.saved" "$STATE_DIR2/develop-state.json"
 UC_OUT="$(bash "$GATE" poll)"
 jq -e --arg sha "$UC_TARGET" '
   .wakeAgent == true and .data.trigger == "develop_freeze_unclaimed" and .data.freezePr == 64 and

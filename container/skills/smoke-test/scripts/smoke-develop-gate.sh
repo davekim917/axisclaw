@@ -21,10 +21,11 @@ set -- ${_ARGS[@]+"${_ARGS[@]}"}
 # The scheduled poll declares an observation on every line that does not wake
 # (task-observation skill, W2). The helper prints and validates it; its
 # observation is merged into the gate's own line, so every existing key stays.
-# Bound 2h: two hourly polls. A poll that could not read its sources is
+# Bound: two hourly polls. A poll that could not read its sources is
 # unreadable; one refused its lock, its config, its preflight or its freeze
 # is blocked; a legitimate wait or a completed step is empty.
 GATE_VERB="${1:-poll}"
+QUIET_BOUND_HOURS=2
 OBS_HELPER="${SMOKE_OBSERVATION_HELPER:-$(cd -P -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd)/task-observation/task_observation.py}"
 declare_quiet() { # <line> -- print it, with its observation when this is a quiet poll
   local line="$1" kind obs
@@ -36,7 +37,7 @@ declare_quiet() { # <line> -- print it, with its observation when this is a quie
     gate_lock_busy|gate_misconfigured|preflight_failed|develop_freeze_failed) kind=blocked ;;
     *) kind=empty ;;
   esac
-  obs="$(python3 "$OBS_HELPER" --kind "$kind" --bound 2h --evidence-json "$(jq -c '.data' <<<"$line")")" || return 1
+  obs="$(python3 "$OBS_HELPER" --kind "$kind" --bound "${QUIET_BOUND_HOURS}h" --evidence-json "$(jq -c '.data' <<<"$line")")" || return 1
   jq -c --argjson o "$obs" '. + {observation: $o.observation}' <<<"$line"
 }
 
@@ -264,6 +265,7 @@ LAYOUT_MISSING=""
 # this gate's own value (normalizing would otherwise hide a duplicate element).
 . "$(dirname -- "${BASH_SOURCE[0]}")/smoke-env-literal.sh"
 . "$(dirname -- "${BASH_SOURCE[0]}")/smoke-served-commit.sh"
+. "$(dirname -- "${BASH_SOURCE[0]}")/smoke-head-runs.sh"
 CONTROLLER_ENV_FILE="$(controller_env_file)"
 prefix_agreement_problems() {  # → " NAME" for each prefix the PR gate's env file does not state identically
   local key var theirs theirs_invalid
@@ -565,6 +567,7 @@ default_state() {
     completedRunId: null,
     completedVerdict: null,
     completedHoldKept: null,
+    lastPollAt: null,
     fetchFailures: 0,
     lastFailureWakeAt: null,
     holdAlertFor: null,
@@ -1584,9 +1587,6 @@ flock -u 9
 
 timeout 10 gh api "repos/$REPO/branches/$BRANCH" >"$TMP_DIR/branch.json" 2>/dev/null &
 PID_BRANCH=$!
-timeout 10 gh run list -R "$REPO" --branch "$BRANCH" --limit 100 \
-  --json headSha,status,conclusion,workflowName >"$TMP_DIR/checks.json" 2>/dev/null &
-PID_CHECKS=$!
 if [ "$COMMIT_SOURCE" = http ]; then
   commit_url_fetch "$BACKEND_COMMIT_URL" >"$TMP_DIR/backend.json" 2>/dev/null &
   PID_BACKEND=$!
@@ -1606,12 +1606,12 @@ PID_ACTIVITY=$!
 
 FETCH_OK=true
 wait "$PID_BRANCH" || FETCH_OK=false
-wait "$PID_CHECKS" || FETCH_OK=false
+SOURCE_SHA="$(jq -r '.commit.sha // empty' "$TMP_DIR/branch.json" 2>/dev/null)"
+{ [ -n "$SOURCE_SHA" ] && head_runs "$REPO" "$SOURCE_SHA" >"$TMP_DIR/checks.json"; } || FETCH_OK=false
 wait "$PID_BACKEND" || FETCH_OK=false
 wait "$PID_FRONTEND" || FETCH_OK=false
 wait "$PID_ACTIVITY" || : >"$TMP_DIR/activity.json"
 
-SOURCE_SHA="$(jq -r '.commit.sha // empty' "$TMP_DIR/branch.json" 2>/dev/null)"
 CHECK_TOTAL="$(jq -r --arg sha "$SOURCE_SHA" '[.[]? | select(.headSha == $sha)] | length' "$TMP_DIR/checks.json" 2>/dev/null)"
 CHECK_PENDING="$(jq -r --arg sha "$SOURCE_SHA" '[.[]? | select(.headSha == $sha and .status != "completed")] | length' "$TMP_DIR/checks.json" 2>/dev/null)"
 # An unfinished run reports an empty conclusion; it is pending, not failed.
@@ -1645,7 +1645,8 @@ if [ "$FETCH_OK" != true ]; then
   relock_or_exit fetch-failure
   FAILURES="$(( $(jq -r '.fetchFailures // 0' <<<"$STATE") + 1 ))"
   if [ "$FAILURES" -gt 3 ]; then FAILURES=3; fi
-  STATE="$(jq -c --argjson failures "$FAILURES" '.fetchFailures=$failures' <<<"$STATE")"
+  STATE="$(jq -c --argjson failures "$FAILURES" --arg now "$(iso_now)" \
+    '.fetchFailures=$failures | .lastPollAt=$now' <<<"$STATE")"
   WAKE=false
   if [ "$FAILURES" -ge 3 ]; then
     LAST_FAILURE_WAKE="$(jq -r '.lastFailureWakeAt // empty' <<<"$STATE")"
@@ -1858,7 +1859,8 @@ fi
 # `.fetchFailures=0` moved down with it — resetting the strike counter on the
 # pre-fetch copy would have written back a stale snapshot.
 relock_or_exit poll-state
-STATE="$(jq -c '.fetchFailures=0' <<<"$STATE")"
+LAST_POLL_EPOCH="$(epoch_or_zero "$(jq -r '.lastPollAt // empty' <<<"$STATE")")"
+STATE="$(jq -c --arg now "$NOW" '.fetchFailures=0 | .lastPollAt=$now' <<<"$STATE")"
 
 # Optional second argument: a JSON object merged into `data` (null = nothing,
 # and the line is byte-identical to the one-argument form).
@@ -1971,6 +1973,10 @@ handoff_trace_unclaimed() {  # <trace-json>
 # slot is NOT freed and nothing says "close": the freeze is still worth
 # testing — what is broken is whatever should have picked it up. Reads/sets
 # $STATE. Inert when the trace is null (SMOKE_GATE_PR_STATE_DIR unset).
+# On a daily gate's poll of an unsettled head (ONLY_LOOK) it is left in
+# UNCLAIMED_FREEZE instead, for the wake that names the head.
+ONLY_LOOK=false
+UNCLAIMED_FREEZE=null
 emit_handoff_unclaimed() {  # <trace-json> <age-seconds> <freeze-pr> <target-sha>
   local trace="$1" age="$2" pr="$3" target="$4"
   [ "$trace" != null ] && [ -n "$trace" ] || return 0
@@ -1978,11 +1984,10 @@ emit_handoff_unclaimed() {  # <trace-json> <age-seconds> <freeze-pr> <target-sha
   [ "$age" -ge "$HANDOFF_UNCLAIMED_SECONDS" ] || return 0
   [ "$(jq -r '.handoffUnclaimedAlertFor // empty' <<<"$STATE")" != "$pr" ] || return 0
   STATE="$(jq -c --arg pr "$pr" '.handoffUnclaimedAlertFor=$pr' <<<"$STATE")"
-  write_state "$STATE"
-  jq -cn --argjson pr "$pr" --arg sha "$target" --argjson age "$age" \
+  UNCLAIMED_FREEZE="$(jq -cn --argjson pr "$pr" --arg sha "$target" --argjson age "$age" \
     --argjson threshold "$HANDOFF_UNCLAIMED_SECONDS" --argjson staleAfter "$FREEZE_STALE_SECONDS" \
     --argjson trace "$trace" \
-    '{wakeAgent:true,data:{schemaVersion:1,trigger:"develop_freeze_unclaimed",
+    '{schemaVersion:1,trigger:"develop_freeze_unclaimed",
       freezePr:$pr,targetSha:$sha,ageSeconds:$age,unclaimedAfterSeconds:$threshold,
       staleAfterSeconds:$staleAfter,campaignTrace:$trace,
       hint:("This freeze PR has been open past the unclaimed window and "
@@ -1991,7 +1996,10 @@ emit_handoff_unclaimed() {  # <trace-json> <age-seconds> <freeze-pr> <target-sha
            else "no campaign has started on it" end)
         + ". Do NOT close it and do not start a campaign from this wake. Find out "
         + (if $trace.disposition == "unknown" then "whether the PR gate has picked it up and, if it has not, why" else "why the PR gate has not picked it up" end)
-        + " — is the smoke-pr-gate.sh poll series running and reaching this PR (label, preview deploy, preflight)? — and report what you find. This alarm fires once per freeze; if nothing changes, the staleness ceiling will later supersede the freeze.")}}'
+        + " — is the smoke-pr-gate.sh poll series running and reaching this PR (label, preview deploy, preflight)? — and report what you find. This alarm fires once per freeze; if nothing changes, the staleness ceiling will later supersede the freeze.")}')"
+  [ "$ONLY_LOOK" = false ] || return 0
+  write_state "$STATE"
+  jq -c '{wakeAgent:true,data:.}' <<<"$UNCLAIMED_FREEZE"
   exit 0
 }
 
@@ -2147,6 +2155,14 @@ if [ "$CI_READY" != true ] || [ "$DEPLOY_READY" != true ]; then
   # Track how long THIS head has been unsettled and wake once when it exceeds
   # the alert window, so a red or hung develop is never silent. One wake per
   # SHA: a new head resets the alert, a stuck head never re-spams.
+  # That takes a second poll soon. Where the last one is further back than a
+  # quiet line holds (a daily check), the next is as far off, so this poll says
+  # at once whatever is due.
+  # INVARIANT 3: develop-only. smoke-pr-gate.sh has no unsettled alarm.
+  if [ "$LAST_POLL_EPOCH" -gt 0 ] &&
+     [ "$(( NOW_EPOCH - LAST_POLL_EPOCH ))" -ge "$(( QUIET_BOUND_HOURS * 3600 ))" ]; then
+    ONLY_LOOK=true
+  fi
   if [ "$(jq -r '.unsettledSha // empty' <<<"$STATE")" != "$SOURCE_SHA" ]; then
     STATE="$(jq -c --arg sha "$SOURCE_SHA" --arg now "$NOW" \
       '.unsettledSha=$sha | .unsettledSince=$now' <<<"$STATE")"
@@ -2154,10 +2170,12 @@ if [ "$CI_READY" != true ] || [ "$DEPLOY_READY" != true ]; then
   # After the unsettled-since bookkeeping above (so firing loses none of it),
   # before the unsettled wake: if both are due, this poll says the watcher is
   # down and the next says develop is stuck — each is latched, neither is lost.
+  # A daily gate's one wake says both.
   emit_handoff_unclaimed_unsettled
   STUCK_FOR="$(( NOW_EPOCH - $(epoch_or_zero "$(jq -r '.unsettledSince // empty' <<<"$STATE")") ))"
-  if [ "$STUCK_FOR" -ge "$UNSETTLED_ALERT_SECONDS" ] &&
-     [ "$(jq -r '.unsettledWakeSha // empty' <<<"$STATE")" != "$SOURCE_SHA" ]; then
+  if [ "$ONLY_LOOK" = true ] ||
+     { [ "$STUCK_FOR" -ge "$UNSETTLED_ALERT_SECONDS" ] &&
+       [ "$(jq -r '.unsettledWakeSha // empty' <<<"$STATE")" != "$SOURCE_SHA" ]; }; then
     STATE="$(jq -c --arg sha "$SOURCE_SHA" '.unsettledWakeSha=$sha' <<<"$STATE")"
     write_state "$STATE"
     FAILED_WORKFLOWS="$(jq -c --arg sha "$SOURCE_SHA" \
@@ -2173,11 +2191,15 @@ if [ "$CI_READY" != true ] || [ "$DEPLOY_READY" != true ]; then
       --argjson failed "$CHECK_FAILED" \
       --argjson pending "$CHECK_PENDING" \
       --argjson stuck "$STUCK_FOR" \
-      '{wakeAgent:true,data:{schemaVersion:1,trigger:"develop_unsettled",
+      --argjson onlyLook "$ONLY_LOOK" \
+      --argjson freeze "$UNCLAIMED_FREEZE" \
+      '{wakeAgent:true,data:({schemaVersion:1,trigger:"develop_unsettled",
         sourceSha:$sha,backendDeploySha:$backend,frontendDeploySha:$frontend,
         failedChecks:$failed,pendingChecks:$pending,failedWorkflows:$failedWorkflows,
         backendDeployLag:($backend != $sha),frontendDeployLag:($frontend != $sha),
-        unsettledForSeconds:$stuck}}'
+        unsettledForSeconds:$stuck}
+        + (if $onlyLook then {hint:"Say that the branch is not ready at this check, not that the day is lost: a later poll can still start the run."} else {} end)
+        + (if $freeze == null then {} else {unclaimedFreeze:$freeze} end))}'
     exit 0
   fi
   emit_no_wake "waiting_for_settled_build"

@@ -48,7 +48,7 @@ esac
 case "$1 $2" in
   "pr list") exit 0 ;;
   "api repos/org/repo/branches/develop") printf '{"commit":{"sha":"%s"}}' "$STUB_SOURCE_SHA" ;;
-  "run list")
+  "api repos/org/repo/actions/runs?"*)
     printf '[{"headSha":"%s","status":"completed","conclusion":"success","workflowName":"CI"}]' "$STUB_SOURCE_SHA" ;;
   *)
     case "$2" in
