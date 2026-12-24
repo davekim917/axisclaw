@@ -1244,29 +1244,46 @@ describe('prepare() creates each missing file whole', () => {
     expect(shape(dbPath(key, 'outbound')).map(([, name]) => name)).toContain('processing_ack');
   });
 
-  it('without the pages of an earlier file whose journal is still there', () => {
-    const [key, fresh] = [freshKey(), freshKey()];
-    getAgentMailbox().prepare(key);
-    getAgentMailbox().prepare(fresh);
-    const outbound = dbPath(key, 'outbound');
-    const journal = `${outbound}-journal`;
-    raw(outbound, (db) => {
+  /** Leaves `file` as a writer killed mid-transaction does: 200 rows of x, some overwritten, and the journal to undo it. */
+  const killMidWrite = (file: string) => {
+    const parts = [file, `${file}-journal`];
+    raw(file, (db) => {
       db.exec('CREATE TABLE earlier (body TEXT)');
       const insert = db.prepare('INSERT INTO earlier VALUES (?)');
       db.transaction(() => Array.from({ length: 200 }, () => insert.run('x'.repeat(1000))))();
       // A cache of one page spills to the file mid-transaction, which is what makes the journal a real one.
       db.pragma('cache_size = 1');
       db.exec("BEGIN; UPDATE earlier SET body = replace(body, 'x', 'y')");
-      fs.copyFileSync(journal, `${journal}.kept`);
+      for (const part of parts) fs.copyFileSync(part, `${part}.kept`);
       db.exec('ROLLBACK');
     });
+    for (const part of parts) fs.renameSync(`${part}.kept`, part);
+  };
+
+  it('without the pages of an earlier file whose journal is still there', () => {
+    const [key, fresh] = [freshKey(), freshKey()];
+    getAgentMailbox().prepare(key);
+    getAgentMailbox().prepare(fresh);
+    const outbound = dbPath(key, 'outbound');
+    killMidWrite(outbound);
     fs.rmSync(outbound);
-    fs.renameSync(`${journal}.kept`, journal);
 
     getAgentMailbox().prepare(key);
 
-    expect(fs.existsSync(journal)).toBe(false);
+    expect(fs.existsSync(`${outbound}-journal`)).toBe(false);
     expect(fs.readFileSync(outbound).equals(fs.readFileSync(dbPath(fresh, 'outbound')))).toBe(true);
+  });
+
+  it('and leaves a present file the journal that undoes its cut-off write', () => {
+    const key = freshKey();
+    getAgentMailbox().prepare(key);
+    const outbound = dbPath(key, 'outbound');
+    killMidWrite(outbound);
+
+    getAgentMailbox().prepare(key);
+
+    const bodies = raw(outbound, (db) => db.prepare('SELECT DISTINCT body FROM earlier').pluck().all());
+    expect(bodies).toEqual(['x'.repeat(1000)]);
   });
 
   it('and never gives inbound.db a second name, which a container could write through', () => {
