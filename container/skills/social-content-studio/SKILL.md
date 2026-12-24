@@ -132,15 +132,15 @@ Until the credential is fixed, the step is blocked: report it to the dispatcher 
 
 ### Spending line
 
-Paid stills and paid production follow the line in your base instructions: $100 a month or more, one-off runs
+Paid stills and paid production follow the line in your base instructions: \$100 a month or more, one-off runs
 included, needs a person first, in the originating thread. `gate.py` holds a project to it: once stills and
-production together reach $100, it wants `--ref` with the https link to that person's message. A production approved
-before a `reopen` still counts, because its money is spent. Raising a cap wants the link too when the new cap is $100
+production together reach \$100, it wants `--ref` with the https link to that person's message. A production approved
+before a `reopen` still counts, because its money is spent. Raising a cap wants the link too when the new cap is \$100
 or more, or above the last one a person set; a budget a person named only in the brief is theirs to raise as well.
 Below it, unless your group's instructions keep more for a person, the dispatcher decides: record the spend with
 `--by "<agent>, below the spending line"`, and post the shot list and the estimate as a note, not a question. Add
 up what your other projects spend this month: the script sees only this one. The line goes by the estimate: a still can
-cost a few cents more, so a month can end just above $100. A price you can't find out still needs a person.
+cost a few cents more, so a month can end just above \$100. A price you can't find out still needs a person.
 
 When the paid stills have used up their estimate, record a revised total with `gate.py approve-stills-spend`. That
 works in `script_approved`, or `pitch` for a stills-only project. From `animatic_approved` or `production`, first
