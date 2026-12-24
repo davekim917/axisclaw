@@ -306,7 +306,7 @@ function imageGenerationKey(item: { id?: unknown } | undefined, fallback: string
 
 export function materializeRawImageGeneration(
   item: RawImageGenerationResponseItem | undefined,
-  rootDir = '/home/node/.codex/generated_images/nanoclaw-raw',
+  rootDir = path.join(process.env.HOME || '/home/node', '.codex/generated_images/nanoclaw-raw'),
 ): string | null {
   if (item?.type !== 'image_generation_call') return null;
   const status = typeof item.status === 'string' ? item.status.toLowerCase() : '';

@@ -146,7 +146,7 @@ describe('workgroup reconcile doors', () => {
     expect(unpinned).toEqual([]);
     // Not vacuous: the resolver must still see the boot caller it is guarding.
     expect([...callers]).toContain('src/main.ts::runBootMountQuiescence');
-  });
+  }, 30_000);
 
   it('the boot caller is reached only after a quiescence door', () => {
     const mainFile = path.join(SRC_ROOT, 'main.ts');

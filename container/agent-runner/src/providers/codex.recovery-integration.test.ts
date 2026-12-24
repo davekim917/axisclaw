@@ -14,6 +14,7 @@ const SYSTEM_HOOKS = new URL('../../../codex-system/hooks.json', import.meta.url
 
 const ORIGINAL_ENV = {
   PATH: process.env.PATH,
+  HOME: process.env.HOME,
   FAKE_CODEX_SYSTEM_HOOKS: process.env.FAKE_CODEX_SYSTEM_HOOKS,
   CODEX_HOME: process.env.CODEX_HOME,
   CODEX_HEALTH_PROBE_QUIET_MS: process.env.CODEX_HEALTH_PROBE_QUIET_MS,
@@ -25,6 +26,10 @@ const ORIGINAL_ENV = {
   FAKE_CODEX_STATE: process.env.FAKE_CODEX_STATE,
   FAKE_CODEX_LOG: process.env.FAKE_CODEX_LOG,
   FAKE_CODEX_FAILURE_MODE: process.env.FAKE_CODEX_FAILURE_MODE,
+  FAKE_CODEX_FAILURE: process.env.FAKE_CODEX_FAILURE,
+  FAKE_CODEX_WRITES: process.env.FAKE_CODEX_WRITES,
+  FAKE_CODEX_DRAWS: process.env.FAKE_CODEX_DRAWS,
+  FAKE_CODEX_LOSES_THREAD: process.env.FAKE_CODEX_LOSES_THREAD,
   FAKE_CODEX_DROP_VERDICT: process.env.FAKE_CODEX_DROP_VERDICT,
   CODEX_FALLBACK_HOMES: process.env.CODEX_FALLBACK_HOMES,
 };
@@ -967,15 +972,13 @@ lines.on('line', (line) => {
     writeCodexRegistrationVerdict(fallbackHome, { ok: true });
     process.env.FAKE_CODEX_STATE = statePath;
     process.env.FAKE_CODEX_LOG = logPath;
-    for (const name of [
-      'FAKE_CODEX_FAILURE',
-      'FAKE_CODEX_WRITES',
-      'FAKE_CODEX_DRAWS',
-      'FAKE_CODEX_LOSES_THREAD',
-    ] as const) {
-      if (fake[name]) process.env[name] = fake[name];
-      else delete process.env[name];
-    }
+    process.env.HOME = tmpDir;
+    // A flag the caller's own shell carries must not make a case pass.
+    delete process.env.FAKE_CODEX_FAILURE;
+    delete process.env.FAKE_CODEX_WRITES;
+    delete process.env.FAKE_CODEX_DRAWS;
+    delete process.env.FAKE_CODEX_LOSES_THREAD;
+    Object.assign(process.env, fake);
     process.env.CODEX_HEALTH_PROBE_QUIET_MS = '60000';
     process.env.CODEX_HEALTH_PROBE_INTERVAL_MS = '1000';
     process.env.CODEX_HEALTH_PROBE_TIMEOUT_MS = '1000';
@@ -986,7 +989,7 @@ lines.on('line', (line) => {
     );
     provider.registerMemorySessionHook(MEMORY_SESSION_HOOK);
     const query = provider.query({ prompt: 'perform the original task once', cwd: tmpDir });
-    const events: Array<{ type: string; text?: string | null; message?: string }> = [];
+    const events: Array<{ type: string; text?: string | null; message?: string; path?: string }> = [];
     for await (const event of query.events) {
       events.push(event);
       if (event.type === 'result') query.end();
@@ -1018,11 +1021,11 @@ lines.on('line', (line) => {
     // — the same process's CODEX_HOME env just reflects the in-memory
     // rotation the running turn performed).
     expect(process.env.CODEX_HOME).toBe(fallbackHome);
-    return prompts[1];
+    return { prompt: prompts[1], files: events.filter((event) => event.type === 'file').map((event) => event.path) };
   }
 
   it('rotates on UsageLimitExceeded and tells the resumed thread it was rotated', async () => {
-    const secondPromptText = await rotate();
+    const { prompt: secondPromptText } = await rotate();
     // Rotation is eligible on a resumed thread here (thread/resume succeeds),
     // so the resumed prompt is the short recovery nudge — NOT the original
     // request — plus the rotation notice appended after it.
@@ -1040,7 +1043,7 @@ lines.on('line', (line) => {
     'a thread lost at %s hands on its request with the order to look at the work first',
     async (_what, failure) => {
       const written = path.join(tmpDir, 'written');
-      const prompt = await rotate({
+      const { prompt } = await rotate({
         FAKE_CODEX_LOSES_THREAD: '1',
         FAKE_CODEX_WRITES: written,
         ...(failure ? { FAKE_CODEX_FAILURE: failure } : {}),
@@ -1054,12 +1057,16 @@ lines.on('line', (line) => {
   );
 
   it('a lost thread that had only drawn an image, which codex reports as a raw item alone, counts as work too', async () => {
-    const prompt = await rotate({ FAKE_CODEX_LOSES_THREAD: '1', FAKE_CODEX_DRAWS: '1' });
+    const { prompt, files } = await rotate({ FAKE_CODEX_LOSES_THREAD: '1', FAKE_CODEX_DRAWS: '1' });
+    const image = path.join(tmpDir, '.codex/generated_images/nanoclaw-raw/image-1.png');
+    expect(files).toEqual([image]);
+    expect(fs.readFileSync(image, 'utf8')).toBe('image');
     expect(prompt).toStartWith('<runner-retry-provenance>');
     expect(prompt).toContain('perform the original task once');
   }, 5_000);
 
   it('a lost thread that had only been refused hands on the plain request', async () => {
-    expect(await rotate({ FAKE_CODEX_LOSES_THREAD: '1' })).toStartWith('perform the original task once');
+    const { prompt } = await rotate({ FAKE_CODEX_LOSES_THREAD: '1' });
+    expect(prompt).toStartWith('perform the original task once');
   }, 5_000);
 });
