@@ -41,6 +41,7 @@ import {
   agyLoginForSpawn,
   handleProviderLoginRefused,
   readAgyLogin,
+  removeOrphanedAgyLogins,
   removeSessionAgyLogin,
   writeSessionAgyLogin,
   seedAgyLoginFromLegacyGrant,
@@ -292,6 +293,12 @@ describe('session copies', () => {
 
     removeSessionAgyLogin('sess-example');
     expect(fs.existsSync(path.dirname(copy))).toBe(false);
+  });
+
+  it('that cannot be listed never stop the boot', () => {
+    fs.mkdirSync(path.join(DATA_DIR, 'agy-login'), { recursive: true });
+    fs.writeFileSync(path.join(DATA_DIR, 'agy-login', 'sessions'), 'not a directory');
+    expect(() => removeOrphanedAgyLogins(new Set())).not.toThrow();
   });
 
   it('refuse a session id that is not one path segment', () => {

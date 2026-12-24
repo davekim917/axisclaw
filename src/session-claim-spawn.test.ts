@@ -421,6 +421,9 @@ import { runMigrations } from './db/index.js';
 import { getHostInstanceId, startHostInstanceLease, stopHostInstanceLease } from './host-instance.js';
 import { CONTAINER_PIDS_LIMIT } from './config.js';
 import { log } from './log.js';
+import { _setBootstrapSnapshotDepsForTesting, refreshBootstrapSnapshot } from './bootstrap-snapshot.js';
+import { agyLoginFile, agyLoginFileFor } from './providers/agy-login.js';
+import { createBootstrapCheckout } from './test-fixtures/bootstrap-checkout.js';
 import { allowSubprocess } from './test-hermeticity.js';
 import type { MemoryAdmissionResult } from './memory-admission.js';
 import type { Session } from './types.js';
@@ -1142,6 +1145,57 @@ describe('claim-first spawn', () => {
     expect(hooks.events).toContain('release:sess-early-error:1');
     // Not a host stop: the task list is settled as interrupted.
     await vi.waitFor(() => expect(settleTaskListOnKill).toHaveBeenCalledWith('sess-early-error', 'container-exit'));
+  });
+
+  it("a Claude container gets the session's own copy of the agy login, gone once the container exits or fails to start", async () => {
+    await seedSession('sess-agy-copy');
+    fsNode.mkdirSync(path.dirname(agyLoginFile()), { recursive: true, mode: 0o700 });
+    fsNode.writeFileSync(agyLoginFile(), agyLoginFileFor('refresh-token-example'), { mode: 0o600 });
+    const copy = path.join(TEST_DATA_DIR, 'agy-login', 'sessions', 'sess-agy-copy', 'antigravity-oauth-token');
+    const checkout = path.join(TEST_DATA_DIR, 'bootstrap-checkout');
+    createBootstrapCheckout(checkout);
+    _setBootstrapSnapshotDepsForTesting({
+      checkout: () => checkout,
+      root: path.join(TEST_DATA_DIR, 'bootstrap-store'),
+      validate: async () => ({ ok: true }),
+      baseImageId: async () => 'sha256:test-image',
+    });
+
+    try {
+      expect((await refreshBootstrapSnapshot('test')).state).toBe('published');
+      hooks.claimWriteFails = true;
+      expect(await wakeContainer(callerSnapshot('sess-agy-copy'))).toBe(false);
+      expect(fsNode.existsSync(path.dirname(copy)), 'a spawn that failed left the copy').toBe(false);
+      hooks.claimWriteFails = false;
+      vi.mocked(log.warn).mockClear();
+      hooks.spawnHeld = true;
+      await wakeContainer(callerSnapshot('sess-agy-copy'));
+      expect(wakeFailures()).toEqual([]);
+      expect(fsNode.statSync(copy).mode & 0o777).toBe(0o600);
+      hooks.heldChildren[0].emit('close', 0);
+      await waitForFinalize('sess-agy-copy');
+      expect(fsNode.existsSync(path.dirname(copy))).toBe(false);
+    } finally {
+      _setBootstrapSnapshotDepsForTesting({});
+      fsNode.rmSync(path.join(TEST_DATA_DIR, 'agy-login'), { recursive: true, force: true });
+    }
+  });
+
+  it('a container gets no agy login on a host without the command guard', async () => {
+    await seedSession('sess-agy-unguarded');
+    fsNode.mkdirSync(path.dirname(agyLoginFile()), { recursive: true, mode: 0o700 });
+    fsNode.writeFileSync(agyLoginFile(), agyLoginFileFor('refresh-token-example'), { mode: 0o600 });
+    hooks.spawnHeld = true;
+
+    try {
+      await wakeContainer(callerSnapshot('sess-agy-unguarded'));
+      expect(containerSpawned('sess-agy-unguarded')).toBe(true);
+      expect(fsNode.existsSync(path.join(TEST_DATA_DIR, 'agy-login', 'sessions', 'sess-agy-unguarded'))).toBe(false);
+      hooks.heldChildren[0].emit('close', 0);
+      await waitForFinalize('sess-agy-unguarded');
+    } finally {
+      fsNode.rmSync(path.join(TEST_DATA_DIR, 'agy-login'), { recursive: true, force: true });
+    }
   });
 
   it('a host stop that exits 143 is not logged as a non-zero exit', async () => {

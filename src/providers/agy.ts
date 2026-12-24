@@ -33,8 +33,19 @@ import {
   resolveRealPath,
   type DiscoveredSkill,
 } from '../plugin-skill-discovery.js';
-import { agyLoginForSpawn, writeSessionAgyLogin } from './agy-login.js';
-import { registerProviderContainerConfig, type VolumeMount } from './provider-container-registry.js';
+import {
+  agyLoginFile,
+  agyLoginForSpawn,
+  readAgyLogin,
+  removeSessionAgyLogin,
+  writeSessionAgyLogin,
+} from './agy-login.js';
+import {
+  registerProviderContainerConfig,
+  type ProviderContainerContext,
+  type ProviderContainerContribution,
+  type VolumeMount,
+} from './provider-container-registry.js';
 
 export const AGY_CHANNEL_DEFAULT_ENV = {
   model: 'NANOCLAW_AGY_MODEL_OVERRIDE',
@@ -57,8 +68,6 @@ const AGY_INSTRUCTION_FILE_MAX_BYTES = 23_500;
 const NANOCLAW_MCP_SERVER_PATH = '/app/src/mcp-tools/index.ts';
 /** agy's per-call default is 180 s, below the built-in server's longest tools; the value is the agy pilot owner's. */
 const NANOCLAW_MCP_TIMEOUT_SECONDS = 610;
-
-const AGY_HOST_DIR = 'agy-config';
 
 /** agy rewrites its login in place, so the copy must belong to whoever the container runs as. */
 function giveToContainerUser(file: string, owner = containerRuntimeUser()): void {
@@ -240,72 +249,114 @@ function renderAgySkills(
   materializeTemplateSkills(groupId, skillsDir);
 }
 
+/** Everything an `agy` process needs in a container; `identity` adds what makes it this group's own agent. */
+function stageAgyHome(sessionDir: string, login: string, name: string, identity: boolean) {
+  const home = path.join(sessionDir, name);
+  if (identity) fs.mkdirSync(home, { recursive: true });
+  else replaceUntrustedDirectory(sessionDir, name);
+  assertRealDirectory(home);
+  // The home was container-writable, so anything at the state dir or token path may be a planted link. The session
+  // tree holds only the mountpoint; the copy itself is bound over it.
+  replaceUntrustedFile(keptRealDirectory(home, AGY_STATE_DIR), AGY_TOKEN_FILE, '');
+  const loginCopy = writeSessionAgyLogin(path.basename(sessionDir), login);
+  giveToContainerUser(loginCopy);
+  const hostDir = hostInboundDirFor(sessionDir);
+  fs.mkdirSync(hostDir, { recursive: true });
+  assertRealDirectory(hostDir);
+  const agyHostDir = keptRealDirectory(hostDir, `${name}-config`);
+  const hostState = sessionHostStateDirFor(sessionDir);
+  fs.mkdirSync(hostState, { recursive: true });
+  assertRealDirectory(hostState);
+  // agy's own writes persist here across spawns; the container wrote this dir, so its managed entries are recreated.
+  const configState = (identity ? keptRealDirectory : replaceUntrustedDirectory)(hostState, `${name}-config`);
+  // An absent `.migrated` makes agy migrate the dir, moving hooks.json around.
+  replaceUntrustedFile(configState, '.migrated', '');
+  const renderDir = replaceUntrustedDirectory(agyHostDir, 'render');
+
+  const mounts: VolumeMount[] = [
+    { hostPath: home, containerPath: AGY_HOME_CONTAINER_PATH, readonly: false },
+    {
+      hostPath: loginCopy,
+      containerPath: path.posix.join(AGY_HOME_CONTAINER_PATH, AGY_STATE_DIR, AGY_TOKEN_FILE),
+      readonly: false,
+    },
+    { hostPath: configState, containerPath: AGY_CONFIG_CONTAINER_PATH, readonly: false },
+  ];
+  // Each read-only item: the dir its mountpoint sits in, its name, whether it is a directory. Mountpoints are made
+  // here so Docker does not create them root-owned, and sources exist before compose and the MCP render fill them,
+  // since a file bind mount needs its source to exist.
+  const items: ReadonlyArray<readonly [string, string, string, boolean]> = [
+    [configState, AGY_CONFIG_CONTAINER_PATH, 'mcp_config.json', false],
+    ...(identity
+      ? ([
+          [configState, AGY_CONFIG_CONTAINER_PATH, 'skills', true],
+          [home, AGY_HOME_CONTAINER_PATH, 'AGENTS.md', false],
+        ] as const)
+      : []),
+  ];
+  replaceUntrustedDirectory(home, AGY_CONFIG_DIR);
+  for (const [parent, containerParent, item, isDir] of items) {
+    if (isDir) {
+      replaceUntrustedDirectory(parent, item);
+      replaceUntrustedDirectory(renderDir, item);
+    } else {
+      replaceUntrustedFile(parent, item, '');
+      replaceUntrustedFile(renderDir, item, '');
+    }
+    mounts.push({
+      hostPath: path.join(renderDir, item),
+      containerPath: path.posix.join(containerParent, item),
+      readonly: true,
+    });
+  }
+  replaceUntrustedFile(configState, 'hooks.json', '');
+  replaceUntrustedDirectory(configState, 'plugins');
+  mounts.push(
+    { hostPath: AGY_HOOKS_SOURCE, containerPath: `${AGY_CONFIG_CONTAINER_PATH}/hooks.json`, readonly: true },
+    { hostPath: AGY_PLUGINS_SOURCE, containerPath: `${AGY_CONFIG_CONTAINER_PATH}/plugins`, readonly: true },
+  );
+  return { mounts, renderDir };
+}
+
+function assertGuardRegistration(): void {
+  if (!fs.statSync(AGY_HOOKS_SOURCE, { throwIfNoEntry: false })?.isFile()) {
+    throw new Error(`agy guard registration missing at ${AGY_HOOKS_SOURCE}; refusing to start agy without it`);
+  }
+}
+
+/**
+ * Adds a signed-in agy to another provider's container, for `agy --print`. It starts cold: a home of its own, emptied
+ * at every spawn, with the guard but without the group's instructions or MCP servers. Without the command guard, or on a
+ * host with no agy login, it adds nothing, and a login that cannot be staged never stops the spawn.
+ */
+export function withAgyHeadless(
+  provider: string,
+  contribution: ProviderContainerContribution,
+  ctx: Pick<ProviderContainerContext, 'sessionDir'>,
+  commandGuardMounted: boolean,
+): ProviderContainerContribution {
+  if (provider === 'agy') return contribution;
+  const sessionId = path.basename(ctx.sessionDir);
+  removeSessionAgyLogin(sessionId);
+  if (!commandGuardMounted || !fs.existsSync(agyLoginFile())) return contribution;
+  try {
+    assertGuardRegistration();
+    const { mounts, renderDir } = stageAgyHome(ctx.sessionDir, readAgyLogin(), 'agy-headless', false);
+    fs.writeFileSync(path.join(renderDir, 'mcp_config.json'), '{"mcpServers":{}}\n');
+    return { ...contribution, mounts: [...(contribution.mounts ?? []), ...mounts] };
+    // eslint-disable-next-line no-catch-all/no-catch-all -- refuse: the container gets no login and `agy` there says so
+  } catch (err) {
+    removeSessionAgyLogin(sessionId);
+    log.error('agy login omitted from container (staging failed)', { provider, err });
+    return contribution;
+  }
+}
+
 registerProviderContainerConfig(
   'agy',
   async (ctx) => {
-    if (!fs.statSync(AGY_HOOKS_SOURCE, { throwIfNoEntry: false })?.isFile()) {
-      throw new Error(`agy guard registration missing at ${AGY_HOOKS_SOURCE}; refusing to start agy without it`);
-    }
-    const login = await agyLoginForSpawn();
-    const home = path.join(ctx.sessionDir, 'agy');
-    fs.mkdirSync(home, { recursive: true });
-    assertRealDirectory(home);
-    // The home was container-writable, so anything at the state dir or token path may be a planted link. The session
-    // tree holds only the mountpoint; the copy itself is bound over it.
-    replaceUntrustedFile(keptRealDirectory(home, AGY_STATE_DIR), AGY_TOKEN_FILE, '');
-    const loginCopy = writeSessionAgyLogin(path.basename(ctx.sessionDir), login);
-    giveToContainerUser(loginCopy);
-    const hostDir = hostInboundDirFor(ctx.sessionDir);
-    fs.mkdirSync(hostDir, { recursive: true });
-    assertRealDirectory(hostDir);
-    const agyHostDir = keptRealDirectory(hostDir, AGY_HOST_DIR);
-    const hostState = sessionHostStateDirFor(ctx.sessionDir);
-    fs.mkdirSync(hostState, { recursive: true });
-    assertRealDirectory(hostState);
-    // agy's own writes persist here across spawns; the container wrote this dir, so its managed entries are recreated.
-    const configState = keptRealDirectory(hostState, AGY_HOST_DIR);
-    // An absent `.migrated` makes agy migrate the dir, moving hooks.json around.
-    replaceUntrustedFile(configState, '.migrated', '');
-    const renderDir = replaceUntrustedDirectory(agyHostDir, 'render');
-
-    const mounts: VolumeMount[] = [
-      { hostPath: home, containerPath: AGY_HOME_CONTAINER_PATH, readonly: false },
-      {
-        hostPath: loginCopy,
-        containerPath: path.posix.join(AGY_HOME_CONTAINER_PATH, AGY_STATE_DIR, AGY_TOKEN_FILE),
-        readonly: false,
-      },
-      { hostPath: configState, containerPath: AGY_CONFIG_CONTAINER_PATH, readonly: false },
-    ];
-    // Each read-only item: the dir its mountpoint sits in, its name, whether it is a directory. Mountpoints are made
-    // here so Docker does not create them root-owned, and sources exist before compose and the MCP render fill them,
-    // since a file bind mount needs its source to exist.
-    const items: ReadonlyArray<readonly [string, string, string, boolean]> = [
-      [configState, AGY_CONFIG_CONTAINER_PATH, 'mcp_config.json', false],
-      [configState, AGY_CONFIG_CONTAINER_PATH, 'skills', true],
-      [home, AGY_HOME_CONTAINER_PATH, 'AGENTS.md', false],
-    ];
-    replaceUntrustedDirectory(home, AGY_CONFIG_DIR);
-    for (const [parent, containerParent, name, isDir] of items) {
-      if (isDir) {
-        replaceUntrustedDirectory(parent, name);
-        replaceUntrustedDirectory(renderDir, name);
-      } else {
-        replaceUntrustedFile(parent, name, '');
-        replaceUntrustedFile(renderDir, name, '');
-      }
-      mounts.push({
-        hostPath: path.join(renderDir, name),
-        containerPath: path.posix.join(containerParent, name),
-        readonly: true,
-      });
-    }
-    replaceUntrustedFile(configState, 'hooks.json', '');
-    replaceUntrustedDirectory(configState, 'plugins');
-    mounts.push(
-      { hostPath: AGY_HOOKS_SOURCE, containerPath: `${AGY_CONFIG_CONTAINER_PATH}/hooks.json`, readonly: true },
-      { hostPath: AGY_PLUGINS_SOURCE, containerPath: `${AGY_CONFIG_CONTAINER_PATH}/plugins`, readonly: true },
-    );
+    assertGuardRegistration();
+    const { mounts, renderDir } = stageAgyHome(ctx.sessionDir, await agyLoginForSpawn(), 'agy', true);
     renderAgySkills(
       path.join(renderDir, 'skills'),
       ctx.selectedSkills,

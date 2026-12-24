@@ -25,7 +25,7 @@ import {
   providerChannelDefaultEnv,
   type ProviderContainerContext,
 } from './provider-container-registry.js';
-import { AGY_CHANNEL_DEFAULT_ENV, AGY_HOOKS_SOURCE, renderAgyMcpConfig } from './agy.js';
+import { AGY_CHANNEL_DEFAULT_ENV, AGY_HOOKS_SOURCE, renderAgyMcpConfig, withAgyHeadless } from './agy.js';
 import { _resetAgyLoginAlertsForTesting, agyLoginFile, agyLoginFileFor } from './agy-login.js';
 import { sessionHostStateDirFor } from '../session-manager.js';
 
@@ -214,6 +214,56 @@ describe('agy provider container-config', () => {
 
     expect(fs.readFileSync(outsideFile, 'utf-8')).toBe('host file');
     expect(fs.lstatSync(path.join(stateDir, 'antigravity-oauth-token')).isSymbolicLink()).toBe(false);
+  });
+});
+
+describe('agy in another provider’s container', () => {
+  const contribution = { env: { EXAMPLE: '1' }, mounts: [{ hostPath: '/x', containerPath: '/x', readonly: true }] };
+  const peer = (sessionDir: string, commandGuardMounted = true) =>
+    withAgyHeadless('claude', contribution, { sessionDir }, commandGuardMounted);
+  const copies = () => path.join(path.dirname(path.dirname(path.dirname(agyLoginFile()))), 'sessions');
+
+  it('is signed in and guarded, without the group’s instructions, skills or MCP servers', () => {
+    const sessionDir = newSession();
+    const { mounts = [], env } = peer(sessionDir);
+
+    expect(env).toEqual(contribution.env);
+    expect(mounts[0]).toEqual(contribution.mounts[0]);
+    const at = (item: string) => mounts.find((m) => m.containerPath === `/home/node/.gemini${item}`);
+    const token = at('/antigravity-cli/antigravity-oauth-token')!;
+    expect(fs.readFileSync(token.hostPath, 'utf-8')).toBe(FLEET_LOGIN);
+    expect(fs.statSync(token.hostPath).mode & 0o777).toBe(0o600);
+    expect(token.hostPath.startsWith(copies())).toBe(true);
+    expect(at('/config/hooks.json')).toMatchObject({ hostPath: AGY_HOOKS_SOURCE, readonly: true });
+    expect(at('/config/plugins')).toMatchObject({ readonly: true });
+    expect(at('/config/mcp_config.json')).toMatchObject({ readonly: true });
+    expect(JSON.parse(fs.readFileSync(at('/config/mcp_config.json')!.hostPath, 'utf-8'))).toEqual({ mcpServers: {} });
+    expect([at('/AGENTS.md'), at('/config/skills')]).toEqual([undefined, undefined]);
+  });
+
+  it('starts every spawn from an empty home', () => {
+    const sessionDir = newSession();
+    const home = () => peer(sessionDir).mounts!.find((m) => m.containerPath === '/home/node/.gemini')!.hostPath;
+    fs.writeFileSync(path.join(home(), 'AGENTS.md'), 'left behind');
+
+    expect(fs.readdirSync(home()).sort()).toEqual(['antigravity-cli', 'config']);
+  });
+
+  it('is withheld where the command guard is not mounted, and an earlier copy is removed', () => {
+    const sessionDir = newSession();
+    peer(sessionDir);
+    expect(fs.readdirSync(copies())).toEqual([path.basename(sessionDir)]);
+
+    expect(peer(sessionDir, false)).toBe(contribution);
+    expect(fs.readdirSync(copies())).toEqual([]);
+  });
+
+  it.each([
+    ['no login', () => fs.rmSync(agyLoginFile())],
+    ['a login other users can read', () => fs.chmodSync(agyLoginFile(), 0o644)],
+  ])('is left out, and the spawn goes on, on a host with %s', (_label, change) => {
+    change();
+    expect(peer(newSession())).toBe(contribution);
   });
 });
 

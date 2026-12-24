@@ -1,6 +1,6 @@
 ---
 name: add-agy
-description: Run an agent group on agy (Google's Antigravity CLI, Gemini models such as gemini-4-neon) through a Google AI subscription login. Every agy group shares one login on the host, kept for agy alone; each container gets its own copy and agy refreshes it. Per group via `ncl groups config update --provider agy`. Host session only.
+description: Run an agent group on agy (Google's Antigravity CLI, Gemini models such as gemini-4-neon) through a Google AI subscription login. Every agent container gets its own copy of one login on the host, kept for agy alone, and agy refreshes it. Per group via `ncl groups config update --provider agy`. Host session only.
 ---
 
 # agy agent provider
@@ -52,4 +52,4 @@ refuses the login, the owner is paged with the login command in step 2; log in a
 ## Remove
 
 `ncl groups config update --id <agent-group-id> --provider claude`, then restart. The shared login stays for the other
-agy groups; delete `data/agy-login` only when no group runs on agy.
+agy groups and for `agy --print` in every other container; delete `data/agy-login` to end both.

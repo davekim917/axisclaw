@@ -256,6 +256,7 @@ import { getSessionClaim } from './db/coordination.js';
 import { stopHostInstanceLease } from './host-instance.js';
 import { log } from './log.js';
 import { openPreview, previewStatus } from './modules/preview/service.js';
+import { writeSessionAgyLogin } from './providers/agy-login.js';
 import {
   CLAIM_HARNESS_AGENT_GROUP_ID,
   callerSnapshot,
@@ -509,6 +510,44 @@ describe('supervision channel', () => {
     fakes.listingFails = false;
     fakes.exit('nanoclaw-v2-sess-unreadable', 0);
     await until(() => !isContainerRunning('sess-unreadable'), 'the adopted entry never finalized');
+  });
+
+  it('an adopted container keeps its agy login until it exits; one that ended before the boot loses it', async () => {
+    const [kept, orphan] = ['sess-agy-kept', 'sess-agy-orphan'].map((id) => writeSessionAgyLogin(id, 'login-example'));
+
+    await adopt('sess-agy-kept');
+    expect([fs.existsSync(kept), fs.existsSync(orphan)]).toEqual([true, false]);
+
+    fakes.exit('nanoclaw-v2-sess-agy-kept', 0);
+    await until(() => !isContainerRunning('sess-agy-kept'), 'the adopted entry never finalized');
+    expect(fs.existsSync(kept)).toBe(false);
+  });
+
+  it('a container adoption refuses loses its agy login once it is stopped, and keeps it while it runs', async () => {
+    const [stopped, running] = ['sess-agy-stopped', 'sess-agy-running'].map((id) => {
+      const copy = writeSessionAgyLogin(id, 'login-example');
+      return { id, copy };
+    });
+    for (const { id } of [stopped, running]) await seedSession(TEST_DATA_DIR, id);
+    fakes.listing = [survivor(stopped.id), survivor(running.id)];
+    fakes.running.add(`nanoclaw-v2-${running.id}`);
+
+    const counts = await adoptRunningSessions({ list: fakes.list, survivableSessionIds: [] });
+
+    expect([counts.stopped, counts.pendingClaim]).toEqual([1, 1]);
+    expect([fs.existsSync(stopped.copy), fs.existsSync(running.copy)]).toEqual([false, true]);
+  });
+
+  it('a container that ended by itself before adoption could stop it loses its agy login', async () => {
+    const copy = writeSessionAgyLogin('sess-agy-ended', 'login-example');
+    await seedSession(TEST_DATA_DIR, 'sess-agy-ended');
+    fakes.listing = [survivor('sess-agy-ended')];
+    fakes.stopThrows = true;
+
+    await adoptRunningSessions({ list: fakes.list, survivableSessionIds: [] });
+
+    expect(fakes.calls).toContain('stop:nanoclaw-v2-sess-agy-ended');
+    expect(fs.existsSync(copy)).toBe(false);
   });
 
   it("a container's exit ends the live preview it opened", async () => {

@@ -10,9 +10,9 @@ instructions; it is not a memory store. Use different workgroups whenever memory
 or archived conversation must not cross between agents.
 
 Agent credentials are not an isolation boundary, and were never a reliable one.
-Every container carries all three provider credentials whatever its own
-provider, so an agent can drive `codex exec` or OpenCode headless with the
-fleet's own accounts, and `claude -p` from any shell the Claude Code CLI did not
+Every container carries all four provider credentials whatever its own
+provider, so an agent can drive `codex exec`, `agy --print` or OpenCode headless
+with the fleet's own accounts, and `claude -p` from any shell the Claude Code CLI did not
 start. The Claude CLI deletes `CLAUDE_CODE_OAUTH_TOKEN` (not an
 `ANTHROPIC_API_KEY`) from every child it spawns, so in a Claude-provider session
 signed in with an OAuth token a plain `claude -p` run from the Bash tool fails
@@ -23,6 +23,7 @@ is still in the container, which is why this is no boundary either. The credenti
 - the **Claude** ring, as env;
 - the **Codex** container logins, shared by default, with an optional primary
   restricted to its own workgroup ([setup](provider-fallback.md#give-a-workgroup-its-own-primary));
+- the **agy** login, a private copy per session ([agy-login.md](agy-login.md));
 - **OpenCode**: no credential at all. OpenCode sends a placeholder key and the
   OneCLI gateway injects the vault secret on `opencode.ai`, so no `auth.json`
   is staged and each spawn removes one left in the session tree. The agent can

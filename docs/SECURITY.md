@@ -128,7 +128,7 @@ boundary while preventing cross-workgroup disclosure.
 
 ### 4. Credential Isolation (OneCLI Agent Vault)
 
-Real API credentials **never enter containers**, with one owner-approved exception: the fleet's agy login, copied into each agy container ([agy-login.md](agy-login.md)). NanoClaw uses [OneCLI's Agent Vault](https://github.com/onecli/onecli) to proxy outbound requests and inject credentials at the gateway level.
+Real API credentials **never enter containers**, with one owner-approved exception: the fleet's agy login, copied into each agent container ([agy-login.md](agy-login.md)). NanoClaw uses [OneCLI's Agent Vault](https://github.com/onecli/onecli) to proxy outbound requests and inject credentials at the gateway level.
 
 **How it works:**
 

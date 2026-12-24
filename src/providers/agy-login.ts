@@ -1,5 +1,5 @@
 /**
- * The fleet's agy login. Every agy group runs on one Google account kept for agy alone, by the owner's choice: the
+ * The fleet's agy login. Every agy runs on one Google account kept for agy alone, by the owner's choice: the
  * host holds agy's own token file and each spawn gets a writable copy where agy reads it, so agy refreshes its tokens
  * itself. That is the one credential a container holds outside the OneCLI vault (docs/agy-login.md).
  */
@@ -107,7 +107,7 @@ function sessionCopyDir(sessionId: string): string | null {
 
 /**
  * Writes a session's copy of the login under the login's own private directory, never the session tree: only that
- * session's agy container binds it, and nothing that mounts, archives or moves session directories carries it.
+ * session's container binds it, and nothing that mounts, archives or moves session directories carries it.
  */
 export function writeSessionAgyLogin(sessionId: string, login: string): string {
   const dir = sessionCopyDir(sessionId);
@@ -122,9 +122,30 @@ export function writeSessionAgyLogin(sessionId: string, login: string): string {
   return file;
 }
 
+/** Never throws: it runs in container exit handlers. The session's next spawn or the next boot replaces what is left. */
 export function removeSessionAgyLogin(sessionId: string): void {
   const dir = sessionCopyDir(sessionId);
-  if (dir !== null) fs.rmSync(dir, { recursive: true, force: true });
+  if (dir === null) return;
+  try {
+    fs.rmSync(dir, { recursive: true, force: true });
+    // eslint-disable-next-line no-catch-all/no-catch-all -- abort: only the removal ends here; the copy stays in the host's private directory
+  } catch (err) {
+    log.warn('Could not remove a session copy of the agy login', { sessionId, err });
+  }
+}
+
+/** At boot, before anything spawns: a container that ended while the host was down left its copy behind. */
+export function removeOrphanedAgyLogins(runningSessionIds: ReadonlySet<string>): void {
+  let copies: string[];
+  try {
+    copies = fs.readdirSync(path.join(agyLoginHome(), 'sessions'));
+    // eslint-disable-next-line no-catch-all/no-catch-all -- abort: only the clean-up ends here, never the boot
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code !== 'ENOENT')
+      log.warn('Could not list the copies of the agy login', { err });
+    return;
+  }
+  for (const sessionId of copies) if (!runningSessionIds.has(sessionId)) removeSessionAgyLogin(sessionId);
 }
 
 /**

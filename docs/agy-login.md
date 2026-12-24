@@ -1,8 +1,8 @@
 # agy login
 
-Every agy group runs on one Google account kept for agy alone. The host holds agy's own login file, every agy spawn
-copies it into that session's `~/.gemini`, and agy refreshes its tokens there itself. Code: `src/providers/agy-login.ts`
-(the login), `src/providers/agy.ts` (the copy at spawn).
+Every agy group, and every `agy --print` an agent of another provider runs, uses one Google account kept for agy alone.
+The host holds agy's own login file, every spawn copies it into that session's `~/.gemini`, and agy refreshes its
+tokens there itself. Code: `src/providers/agy-login.ts` (the login), `src/providers/agy.ts` (the copy at spawn).
 
 ## The exception
 
@@ -10,8 +10,10 @@ Credentials otherwise live only in the OneCLI vault and never inside a container
 decided by the owner on 2026-12-01: the account exists for agy and nothing else, so a container holding its full
 `cloud-platform` grant reaches only what that account owns, while a host-side refresher with two injected bearers was
 one more thing to keep from breaking. The owner also confirmed that the account has no Google Cloud access (no
-projects, no roles). Any process in an agy container can read the copy; that is the accepted cost. The exception
-covers this login only. It is not a pattern for any other credential.
+projects, no roles). On 2026-12-24 the owner extended it to every agent container, so that any agent can run agy
+headless. Any process in any agent container can read the copy; that is the accepted cost. The exception covers this
+login only. It is not a pattern for any other credential. agy signs in to Google itself: its login never sits behind a
+proxy that answers for it, a relay or an API shim, which Google forbids.
 
 ## Where it lives
 
@@ -20,15 +22,29 @@ covers this login only. It is not a pattern for any other credential.
 - **Each session:** `data/agy-login/sessions/<session-id>/antigravity-oauth-token`, 0600 in 0700 directories, written
   again from the host file at every spawn, owned by the user the container runs as (the host user under `--user`, else
   the image's uid 1001; a uid-1000 host with the default image is unsupported and its agy spawns are refused with that
-  reason). Only that session's agy container binds it, over `~/.gemini/antigravity-cli/antigravity-oauth-token`; the
-  session directory holds only the empty mountpoint, so session mounts, rescue archives and moves never carry it. A
-  spawn of that session on any other provider deletes the copy.
+  reason). Only that session's container binds it, over `~/.gemini/antigravity-cli/antigravity-oauth-token`; the
+  session directory holds only the empty mountpoint, so session mounts, rescue archives and moves never carry it. The
+  copy is deleted when the container exits, when a spawn fails, and at host boot for a container that ended meanwhile.
+- **Who gets none:** another provider's container that is spawned without the command guard (a wiki actor's, or any on a
+  host without bootstrap), and one on a host with no login, or with one the host refuses to read (logged as `agy login omitted from container`; that spawn goes on).
 - **Never copied further:** no additional mount may reach `data/agy-login` (`src/modules/mount-security/index.ts`), and
   the host backup (`scripts/host-backup.ts`) leaves it out, matched on the configured path and, while the data directory
   keeps the name `data`, on its real path.
 - **Network:** agy's calls go through the OneCLI gateway like any container's, trusting its CA; nothing is injected on
   agy's hosts. A group with a GCP service-account key bypasses the gateway for `googleapis.com`, agy's API included, as
   every provider does.
+
+## `agy` in another provider's container
+
+`agy --print --dangerously-skip-permissions "<prompt>"` starts cold. Its `~/.gemini` is emptied at every spawn and holds
+the login and the command guard, but no instructions, memory or MCP servers of the group: agy gets its prompt, the
+directory it runs in and the container's plugin skills (`~/.agents/skills`), as `codex exec` does. In an agy group's
+container it runs on that group's own `~/.gemini`, in a new conversation.
+
+In every container `agy` is a launcher (`container/agy-wrapper.sh`) around the binary. It refuses in one line where
+there is no login, or where the guard would not cover the run: a workspace `hooks.json` at or above the directory or an
+`--add-dir`, which can switch the guard off; `--agent`, whose definition can leave the hooks out; and remote sessions.
+An agent that starts the binary by its own path skips that check, not the guard itself.
 
 ## Logging in
 

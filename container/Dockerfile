@@ -309,9 +309,9 @@ RUN ARCH=$(dpkg --print-architecture) \
     && echo "$SHA  /tmp/agy.tar.gz" | sha256sum -c - \
     && mkdir /tmp/agy \
     && tar -xzf /tmp/agy.tar.gz -C /tmp/agy antigravity \
-    && install -o root -g root -m 0755 /tmp/agy/antigravity /usr/local/bin/agy \
+    && install -D -o root -g root -m 0755 /tmp/agy/antigravity /usr/local/libexec/agy \
     && rm -rf /tmp/agy /tmp/agy.tar.gz \
-    && [ "$(HOME=/tmp/agy-version-home /usr/local/bin/agy --version)" = "${AGY_VERSION}" ] \
+    && [ "$(HOME=/tmp/agy-version-home /usr/local/libexec/agy --version)" = "${AGY_VERSION}" ] \
     && rm -rf /tmp/agy-version-home
 
 # Chromium path for agent-browser / Playwright / mmdc consumers
@@ -553,6 +553,9 @@ COPY --chmod=0644 puppeteer-config.json /app/puppeteer-config.json
 RUN mv /pnpm/claude /pnpm/claude-real && test -x /pnpm/claude-real
 COPY --chmod=0755 claude-review-wrapper.sh /pnpm/claude
 RUN test -x /pnpm/claude
+
+# In /usr/local/bin, the one install directory on every shell's PATH: OpenCode 2 gives its shells no /pnpm.
+COPY --chmod=0755 agy-wrapper.sh /usr/local/bin/agy
 
 # ---- Source taps --------------------------------------------------------------
 # Record data-source calls to the per-container ledger the reply's sources footer is built from, only in a container

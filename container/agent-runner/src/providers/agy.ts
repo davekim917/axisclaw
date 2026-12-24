@@ -37,7 +37,9 @@ const AGY_SEND_MESSAGE = `## Which send_message
 In these instructions, \`send_message\` is the \`nanoclaw\` MCP server's tool: \`call_mcp_tool\` with ServerName "nanoclaw" and ToolName "send_message". Use that one to reach people. agy's built-in \`send_message\` reaches only other agents.`;
 
 const AGY_BINARY = '/usr/local/bin/agy';
-const AGY_HOOKS_PATH = '/home/node/.gemini/config/hooks.json';
+const AGY_HOME = '/home/node/.gemini';
+const AGY_HOOKS_PATH = `${AGY_HOME}/config/hooks.json`;
+export const AGY_LOGIN_PATH = `${AGY_HOME}/antigravity-cli/antigravity-oauth-token`;
 /**
  * The one hook command the registration may hold: container/agy-system/hooks.json, which the host mounts read-only.
  * agy runs a tool when a hook exits 0 with empty output, so the guard script turns every failure into a deny.
@@ -51,11 +53,6 @@ const GUARD_PROBE_TIMEOUT_MS = 60_000;
 /** A call every guard policy refuses; the probe proves the registered command runs and denies. */
 const GUARD_PROBE_CALL = { name: 'run_command', args: { CommandLine: 'rm -rf /workspace/agent' } };
 
-/**
- * Why agy must not start, or null. The registration must be exactly the read-only guard entry, the registered command
- * must actually deny a destructive call when run, and no workspace hook file may sit at or above the cwd: agy loads
- * one from there, and an entry with `enabled: false` switches the global guard off.
- */
 /** The registration the host ships (container/agy-system/hooks.json), field for field. */
 export function agyGuardRegistration(command: string = AGY_GUARD_COMMAND) {
   return {
@@ -65,6 +62,20 @@ export function agyGuardRegistration(command: string = AGY_GUARD_COMMAND) {
   };
 }
 
+/** The hook file at or above `start`, if any: agy loads one from there, and `enabled: false` in it switches the global guard off. */
+export function agyWorkspaceHooks(start: string): string | undefined {
+  for (let dir = path.resolve(start); ; dir = path.dirname(dir)) {
+    const found = AGY_WORKSPACE_CUSTOMIZATION_DIRS.map((d) => path.join(dir, d, 'hooks.json')).find((p) =>
+      fs.existsSync(p),
+    );
+    if (found || dir === path.dirname(dir)) return found;
+  }
+}
+
+/**
+ * Why agy must not start, or null. The registration must be exactly the read-only guard entry, the registered command
+ * must actually deny a destructive call when run, and no workspace hook file may override it.
+ */
 export function agyGuardRefusal(
   cwd: string,
   hooksPath: string = AGY_HOOKS_PATH,
@@ -85,13 +96,8 @@ export function agyGuardRefusal(
   } catch {
     // Expected: a read-only mount refuses writes.
   }
-  for (let dir = path.resolve(cwd); ; dir = path.dirname(dir)) {
-    const override = AGY_WORKSPACE_CUSTOMIZATION_DIRS.map((d) => path.join(dir, d, 'hooks.json')).find((p) =>
-      fs.existsSync(p),
-    );
-    if (override) return `${override} would override the guard`;
-    if (dir === path.dirname(dir)) break;
-  }
+  const override = agyWorkspaceHooks(cwd);
+  if (override) return `${override} would override the guard`;
   const probe = spawnSync('/bin/sh', ['-c', guardCommand], {
     cwd,
     input: JSON.stringify({ hookEventName: 'PreToolUse', toolCall: GUARD_PROBE_CALL, cwd, workspacePaths: [cwd] }),

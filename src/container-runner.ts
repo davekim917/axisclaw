@@ -215,7 +215,7 @@ import {
 import { browserStateMount, privateBrowserStateMount } from './modules/browser-takeover/state-dir.js';
 import { endPreviewForContainer } from './modules/preview/service.js';
 import { validateAdditionalMounts } from './modules/mount-security/index.js';
-import { removeSessionAgyLogin } from './providers/agy-login.js';
+import { removeOrphanedAgyLogins, removeSessionAgyLogin } from './providers/agy-login.js';
 import { assertMountDestinationsUnlinked, canonicalMountDestinations, enclosingBind } from './mount-destinations.js';
 import { assertMountSourcesPinned, exposedReadonlyOverlays, pinMountSources } from './mount-source-gate.js';
 import {
@@ -270,6 +270,7 @@ import {
   type VolumeMount,
 } from './providers/provider-container-registry.js';
 import { buildContainerCodexConfig, removeCodexRemoteCatalog } from './providers/codex.js';
+import { withAgyHeadless } from './providers/agy.js';
 import { withOpenCode2Headless } from './providers/opencode2.js';
 import { assertSelectableProvider } from './providers/provider-selection.js';
 import { getSessionClaudeMounts } from './session-claude-mounts.js';
@@ -1272,6 +1273,7 @@ function trackWake(sessionId: string, run: () => Promise<boolean>): Promise<bool
     .then((woke) => {
       // Discharge here, where every wake ends: callers' fire-and-forget `wakeContainer` calls never observe success.
       if (woke) clearRespawnIntentOnWake(sessionId, respawnToken);
+      else if (!activeContainers.has(sessionId) && !pendingAdoptions.has(sessionId)) removeSessionAgyLogin(sessionId);
       return woke;
     })
     .finally(() => {
@@ -1745,6 +1747,7 @@ async function spawnContainer(
     workgroupAccess.excludePlugins,
     resolvedWgId ?? agentGroup.workgroup_id ?? agentGroup.folder,
     deniedModels,
+    guardDecision,
     providerDecision.fallbackApplied,
   );
 
@@ -1989,6 +1992,7 @@ export function finalizeSession(
     void finishSessionBookkeeping(sessionId, active.claimIncarnation);
     stopTypingRefresh(sessionId);
     endPreviewForContainer(sessionId, active.containerName);
+    removeSessionAgyLogin(sessionId);
     if (active.channel.kind === 'adopted') {
       active.channel.settled = true;
       // Exit callbacks attached through `channelOnClose` ride this, after the
@@ -2412,6 +2416,7 @@ async function releasePendingHold(sessionId: string): Promise<void> {
   if (!hold) return;
   disarmPendingWaiter(hold);
   if (hold.containerName) endPreviewForContainer(sessionId, hold.containerName);
+  removeSessionAgyLogin(sessionId);
   if (hold.reservedMb !== null) releaseMemoryReservation(sessionId);
   if (hold.lease) {
     try {
@@ -2979,12 +2984,13 @@ export async function adoptRunningSessions(
     log.warn('Session adoption skipped — runtime listing failed', { err });
     return counts;
   }
+  removeOrphanedAgyLogins(new Set(containers.flatMap(({ sessionId }) => sessionId ?? [])));
   /** Stop and PROVE gone; a stop that fails or cannot be proven is held pending (unless there is no session). */
   const stopOrHold = async (container: InstallContainerScope, why: string, session: Session | undefined) => {
-    if (
-      (await stopUnadoptable(container.name, why, container.sessionId)) &&
-      (await containerProvenGone(container.name))
-    ) {
+    const stopped = await stopUnadoptable(container.name, why, container.sessionId);
+    const gone = await containerProvenGone(container.name);
+    if (gone && container.sessionId) removeSessionAgyLogin(container.sessionId);
+    if (stopped && gone) {
       counts.stopped += 1;
       return;
     }
@@ -3878,10 +3884,10 @@ async function resolveProviderContribution(
   workgroupExcludePlugins: readonly string[],
   workgroupId: string,
   deniedModels: readonly DeniedModel[],
+  guard: SpawnGuard,
   providerFallbackApplied = false,
 ): Promise<{ provider: string; contribution: ProviderContainerContribution }> {
   const provider = resolveProviderName(session.agent_provider, containerConfig.provider);
-  if (provider !== 'agy') removeSessionAgyLogin(session.id);
   const fn = getProviderContainerConfig(provider);
   const ctx = {
     sessionDir: sessionDir(agentGroup.id, session.id),
@@ -3903,7 +3909,7 @@ async function resolveProviderContribution(
     excludePlugins: effectiveExcludePlugins(workgroupExcludePlugins, containerConfig.excludePlugins),
     wikiActor: containerConfig.wikiMaintenance === true,
   });
-  return { provider, contribution: headless };
+  return { provider, contribution: withAgyHeadless(provider, headless, ctx, guard.bootstrap) };
 }
 
 /**
