@@ -12,8 +12,8 @@ useless. S3's default SSE-S3 applies. Read access is the control (below).
 `/etc/nanoclaw-backup/config.json` lists `sources` (files or directories) and `exclude` globs
 over absolute paths (`**` crosses `/`, `*` and `?` do not). Beyond those globs, every run:
 
-- leaves out `data/agy-login/`, the agy login and every session's copy of it, by configured path and, while the data directory keeps the name `data`, by real path
-  (`ALWAYS_EXCLUDE` in `scripts/host-backup.ts`): a restored install logs agy in again ([agy-login.md](agy-login.md)).
+- leaves out the logins the host keeps for its containers, by configured path and, while the data directory keeps the name `data`, by real path
+  (`LOGIN_FOLDERS` in `scripts/host-backup.ts`): `data/agy-login/`, the agy login and every session's copy of it, `data/gh-token/` and `data/pgpass/`. A restored install logs agy in again ([agy-login.md](agy-login.md)) and writes the other two at the next spawn.
 
 - skips any directory below a source that is a git clone, worktree or bare repository with a
   remote. A source root that is itself a clone keeps its files but not its `.git`, so a clone

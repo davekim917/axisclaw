@@ -335,7 +335,7 @@ import { MemoryAdmissionController, type MemoryAdmissionPriority } from './memor
 import { effectiveMcpServers, excludedFleetMcpServers } from './fleet-mcp-servers.js';
 import { emailSignaturesDirFor, stageEmailSignatures } from './modules/email-signatures/refresh.js';
 import { retireLegacySessionCreds } from './legacy-session-creds.js';
-import { folderDbEnvNames } from './folder-db-env.js';
+import { planFolderDbEnv } from './folder-db-env.js';
 import { neutralReviewerReposEnvArgs } from './neutral-reviewer-repos.js';
 import { effectiveExcludePlugins, PLUGIN_PACKS_ENV, WORKGROUP_EXCLUDE_PLUGINS_ENV } from './plugin-exclusions.js';
 import { pluginMountRoot } from './plugin-mount-root.js';
@@ -6049,7 +6049,9 @@ export async function buildContainerArgs(
     args.push('-e', `${name}=${value}`);
   }
 
-  for (const name of folderDbEnvNames(credentialFolder)) args.push('-e', `${name}=${process.env[name]}`);
+  const databases = planFolderDbEnv({ agentGroupId: agentGroup.id, folder: credentialFolder });
+  if (databases.mount) mounts.push(databases.mount);
+  args.push(...databases.envArgs);
 
   // ADC env and the default project come from the mounted key; set regardless of gateway state (ADC needs no proxy).
   if (gcpKey) {

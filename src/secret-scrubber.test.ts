@@ -529,6 +529,13 @@ describe('registerSecretsFromEnv', () => {
     fs.unlinkSync(file);
   });
 
+  it('registers the password of a database URL on its own, however short its other parts are', () => {
+    const file = writeEnv('RENDER_PG_URL_EXAMPLE_LABS_MAIN=postgres://app:made-up-pw@db/shop');
+    registerSecretsFromEnv(file);
+    expect(scrubSecrets('db:5432:*:app:made-up-pw')).toBe('db:5432:*:app:[REDACTED]');
+    fs.unlinkSync(file);
+  });
+
   it('does NOT register config-shaped keys (the v1→v2 regression)', () => {
     // These are the actual kinds of keys that over-redacted on Operator's install:
     // short config values whose keys did not match the old NON_SECRET blacklist,

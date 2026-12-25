@@ -75,6 +75,9 @@ export function registerSecretsFromEnv(envPath?: string): number {
       secretValues.add(value);
       count++;
     }
+    // A container gets a database password apart from its URL.
+    const password = /^[a-z]+:\/\/[^:@/?#]*:([^@/?#]+)@/.exec(value)?.[1];
+    if (password && password.length >= MIN_LENGTH) secretValues.add(password);
   }
   log.info('Registered secrets for scrubbing', { count });
   return count;

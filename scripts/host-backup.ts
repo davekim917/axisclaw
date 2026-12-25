@@ -26,15 +26,17 @@ const RESTORE_CONCURRENCY = 128;
 const MANIFEST_KEY = /^manifests\/\d{4}-\d{2}-\d{2}T\d{2}-\d{2}-\d{2}Z\.jsonl\.gz$/;
 /**
  * Never uploaded, whatever the config says: `data/agy-login` holds the fleet's agy login and every session's copy of
- * it, a live Google credential. Matched on the real path too, so a source reached through a link cannot carry it. A
- * restored install logs agy in again (docs/agy-login.md).
+ * it, `data/gh-token` and `data/pgpass` the GitHub tokens and database passwords the host hands its containers. Matched
+ * on the real path too, so a source reached through a link cannot carry them. A restored install logs agy in again
+ * (docs/agy-login.md) and writes the other two at the next spawn.
  */
-const ALWAYS_EXCLUDE = ['**/data/agy-login', '**/data/agy-login/**'];
-const AGY_LOGIN_REAL_PATH = /\/data\/agy-login(\/|$)/;
+const LOGIN_FOLDERS = ['agy-login', 'gh-token', 'pgpass'];
+const ALWAYS_EXCLUDE = LOGIN_FOLDERS.flatMap((name) => [`**/data/${name}`, `**/data/${name}/**`]);
+const LOGIN_REAL_PATH = new RegExp(`/data/(?:${LOGIN_FOLDERS.join('|')})(?:/|$)`);
 
-function reachesAgyLogin(p: string): boolean {
+function reachesLogin(p: string): boolean {
   try {
-    return AGY_LOGIN_REAL_PATH.test(fs.realpathSync(p));
+    return LOGIN_REAL_PATH.test(fs.realpathSync(p));
   } catch {
     return false;
   }
@@ -313,7 +315,7 @@ function* walkSources(
       }
       if (!st) continue;
       if (st.isDirectory()) {
-        if (!reachesAgyLogin(p)) yield* visitDir(p, false);
+        if (!reachesLogin(p)) yield* visitDir(p, false);
       } else {
         const file = visitFile(p, st, siblings);
         if (file) yield { file };
@@ -323,7 +325,7 @@ function* walkSources(
 
   for (const src of sources) {
     const root = path.resolve(src);
-    if (excluded(root) || reachesAgyLogin(root)) continue;
+    if (excluded(root) || reachesLogin(root)) continue;
     const ancestors: string[] = [];
     for (let up = path.dirname(root); ; up = path.dirname(up)) {
       ancestors.unshift(up);

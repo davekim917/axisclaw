@@ -10,7 +10,7 @@ import { withCentralSync, withRawDb } from './db/central-lease.js';
 import { GROUPS_DIR } from './config.js';
 import { getRegisteredChannelNames } from './channels/channel-registry.js';
 import { readContainerConfig, type McpServerConfig } from './container-config.js';
-import { folderDbEnvNames } from './folder-db-env.js';
+import { folderDbEnvNames, hasPostgresPasswordFile } from './folder-db-env.js';
 import { RETIRED_MCP_SERVER_NAMES, effectiveMcpServers } from './fleet-mcp-servers.js';
 import { getAllAgentGroups, getAgentGroup } from './db/agent-groups.js';
 import type { AgentGroup } from './types.js';
@@ -596,12 +596,30 @@ export function buildSessionServicesSnapshotFrom(
     }
   }
 
+  {
+    const databases = folderDbEnvNames(folder);
+    if (databases.length > 0) {
+      services.push({
+        name: 'Databases',
+        cli: 'psql',
+        declaredTools: [],
+        scopes: [],
+        credentialPaths: [],
+        summary: 'Connection URLs of your own databases, in env vars',
+        activation: `Your database URLs are in these env vars: ${databases.join(', ')}.${
+          hasPostgresPasswordFile(folder)
+            ? ' Where a Postgres one holds no password, psql, pg_dump and node-postgres (`pg`) take it from `$PGPASSFILE` by themselves. For a client that needs it given (`Bun.SQL`, postgres.js 3), read it from there into `PGPASSWORD` and never print it.'
+            : ''
+        }`,
+      });
+    }
+  }
+
   // Gated on env-var presence OR a tools declaration, as for GitHub.
   {
     const apiKey = resolveScopedEnvVar('RENDER_API_KEY', folder);
     if (apiKey.set || declared(['render'])) {
       const workspace = resolveScopedEnvVar('RENDER_WORKSPACE_ID', folder);
-      const scopedDbEnv = folderDbEnvNames(folder);
       const scopeList = extractToolScopes(tools, 'render').scopes;
       services.push({
         name: 'Render',
@@ -613,7 +631,7 @@ export function buildSessionServicesSnapshotFrom(
           ? 'Render CLI: list services, tail logs, psql into managed Postgres'
           : 'Render declared but RENDER_API_KEY is unset on the host — ask the operator',
         activation: apiKey.set
-          ? `\`render\` CLI authenticated via \`RENDER_API_KEY\` (from host env \`${apiKey.name}\`${workspace.set ? `, workspace via \`${workspace.name}\`` : ''}). Common: \`render services -o json\`, \`render logs --service-id <id>\`, \`render psql --service-id <pg-id>\`.${scopedDbEnv.length > 0 ? ` Scoped DB URLs also injected as env vars: ${scopedDbEnv.join(', ')}.` : ''} DO NOT ask the user for the API key — it's already in your env.${renderProdRouting(agentGroupId)}`
+          ? `\`render\` CLI authenticated via \`RENDER_API_KEY\` (from host env \`${apiKey.name}\`${workspace.set ? `, workspace via \`${workspace.name}\`` : ''}). Common: \`render services -o json\`, \`render logs --service-id <id>\`, \`render psql --service-id <pg-id>\`. DO NOT ask the user for the API key — it's already in your env.${renderProdRouting(agentGroupId)}`
           : `render tool declared but RENDER_API_KEY not set at host — ask Operator.`,
       });
     }

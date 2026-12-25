@@ -38,7 +38,7 @@ config is staged into a session-private XDG tree.
 No codex home carries the destructive-action guard chain either. The image
 installs it root-owned at `/etc/codex/hooks.json`, beside a `requirements.toml`
 that pins `[features] hooks = true` (sources: `container/codex-system/`), and
-`shell_snapshot = false`, so no home keeps a copy of the environment. Codex
+`shell_snapshot = false`: no home gets new copies of the environment. Codex
 reads that system layer under every `CODEX_HOME` and dispatches it as managed,
 with no per-home trust row. So `--disable hooks`, `-c features.hooks=false`, an
 edited or emptied home `hooks.json`, a user or project `enabled = false`, or a

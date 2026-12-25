@@ -45,24 +45,38 @@ export function githubTokenDeliveredAsEnv(env: NodeJS.ProcessEnv = process.env, 
   return githubTokenInEnv(env) || !containerRunsAsHostUser(uid);
 }
 
-function groupTokenDir(agentGroupId: string, dataDir: string = DATA_DIR): string {
+/** The credentials a group's containers get as a file, each in its own directory under the data directory. */
+const GROUP_SECRETS = ['gh-token', 'pgpass'] as const;
+
+const isGroupDirName = (name: string): boolean => /^[A-Za-z0-9._-]+$/.test(name) && name !== '.' && name !== '..';
+
+function groupSecretDir(secret: (typeof GROUP_SECRETS)[number], agentGroupId: string, dataDir: string): string {
   // A traversal here would let one group's spawn overwrite another's token file.
-  if (!/^[A-Za-z0-9._-]+$/.test(agentGroupId) || agentGroupId === '.' || agentGroupId === '..') {
+  if (!isGroupDirName(agentGroupId)) {
     throw new Error(`Refusing to use agent group id as a path segment: ${JSON.stringify(agentGroupId)}`);
   }
-  return path.join(dataDir, 'gh-token', agentGroupId);
+  return path.join(dataDir, secret, agentGroupId);
 }
 
 export function groupTokenPath(agentGroupId: string, dataDir: string = DATA_DIR): string {
-  return path.join(groupTokenDir(agentGroupId, dataDir), 'token');
+  return path.join(groupSecretDir('gh-token', agentGroupId, dataDir), 'token');
 }
 
 /** Modes are chmod'ed explicitly because the open/mkdir mode arguments are masked by the umask. */
-export function writeGroupGitHubTokenFile(agentGroupId: string, token: string, dataDir: string = DATA_DIR): string {
-  const dir = groupTokenDir(agentGroupId, dataDir);
+export function prepareGroupSecretDir(
+  secret: (typeof GROUP_SECRETS)[number],
+  agentGroupId: string,
+  dataDir: string = DATA_DIR,
+): string {
+  const dir = groupSecretDir(secret, agentGroupId, dataDir);
   fs.mkdirSync(dir, { recursive: true });
   fs.chmodSync(path.dirname(dir), 0o700);
   fs.chmodSync(dir, 0o700);
+  return dir;
+}
+
+export function writeGroupGitHubTokenFile(agentGroupId: string, token: string, dataDir: string = DATA_DIR): string {
+  prepareGroupSecretDir('gh-token', agentGroupId, dataDir);
   const file = groupTokenPath(agentGroupId, dataDir);
   // 'w' is O_WRONLY|O_CREAT|O_TRUNC: same inode when the file already exists.
   const fd = fs.openSync(file, 'w', 0o600);
@@ -131,37 +145,36 @@ export function clearGroupTokenRefreshers(): void {
 
 async function groupStillExists(agentGroupId: string): Promise<boolean> {
   const { getAgentGroup } = await import('./db/agent-groups.js');
-  return getAgentGroup(agentGroupId) !== undefined;
+  return (await getAgentGroup(agentGroupId)) !== undefined;
 }
 
 /**
  * `ncl groups delete` leaves running containers alive, and a file the host keeps rewriting never expires, so
  * deleting the file is the revocation. Scans the directory, not the registry, to catch groups deleted while down.
  */
-async function revokeDeletedGroupTokens(
+async function revokeDeletedGroupSecrets(
   dataDir: string,
   groupExists: (id: string) => boolean | Promise<boolean>,
-): Promise<number> {
-  const root = path.join(dataDir, 'gh-token');
-  let entries: string[];
-  try {
-    entries = fs.readdirSync(root);
-  } catch {
-    return 0;
-  }
-  let revoked = 0;
-  for (const agentGroupId of entries) {
+): Promise<void> {
+  for (const secret of GROUP_SECRETS) {
+    const root = path.join(dataDir, secret);
+    let entries: string[];
     try {
-      if (await groupExists(agentGroupId)) continue;
-      refreshers.delete(agentGroupId);
-      fs.rmSync(path.join(root, agentGroupId), { recursive: true, force: true });
-      revoked += 1;
-      log.warn('Agent group no longer exists — revoked its mounted GitHub token', { agentGroupId });
-    } catch (err) {
-      log.warn('Could not revoke the mounted GitHub token of a deleted group', { agentGroupId, err });
+      entries = fs.readdirSync(root);
+    } catch {
+      continue;
+    }
+    for (const agentGroupId of entries) {
+      try {
+        if (!isGroupDirName(agentGroupId) || (await groupExists(agentGroupId))) continue;
+        refreshers.delete(agentGroupId);
+        fs.rmSync(path.join(root, agentGroupId), { recursive: true, force: true });
+        log.warn('Agent group no longer exists — revoked its mounted credential', { agentGroupId, secret });
+      } catch (err) {
+        log.warn('Could not revoke the mounted credential of a deleted group', { agentGroupId, secret, err });
+      }
     }
   }
-  return revoked;
 }
 
 /** Refreshes, never creates: env mode promises no credential on disk. Returns the count rewritten. */
@@ -169,8 +182,8 @@ export async function refreshGroupGitHubTokenFiles(
   dataDir: string = DATA_DIR,
   groupExists: (id: string) => boolean | Promise<boolean> = groupStillExists,
 ): Promise<number> {
+  await revokeDeletedGroupSecrets(dataDir, groupExists);
   if (githubTokenInEnv()) return 0;
-  await revokeDeletedGroupTokens(dataDir, groupExists);
   // Concurrent, not serial: mint dedup collapses the groups into one mint, so an outage costs one timeout, not N.
   const results = await Promise.all(
     [...refreshers].map(async ([agentGroupId, resolve]) => {

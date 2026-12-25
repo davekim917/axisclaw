@@ -26,6 +26,7 @@ import { PRE_TURN_BOUNDS, boundedCapabilities, type ContextNotice } from './modu
 import type { AgentGroup } from './types.js';
 import { DEFAULT_FLEET_MCP_SERVERS } from './fleet-mcp-default-servers.js';
 import { resolveScopedCredentialEnv } from './container-runner.js';
+import { containerRunsAsHostUser } from './github-token-file.js';
 
 // The public export seeds no fleet MCP servers; src/fleet-mcp-default-servers.test.ts keeps the seed non-empty here.
 const itSeeded = it.skipIf(Object.keys(DEFAULT_FLEET_MCP_SERVERS).length === 0);
@@ -1043,14 +1044,28 @@ describe('buildSessionServicesSnapshot', () => {
 
       it("advertises the folder's own database variables and nothing else", async () => {
         const ag = await warehouseShaped();
-        vi.stubEnv('RENDER_PG_URL_INITECH_SHOP_MAIN', 'postgres://initech-shop');
+        vi.stubEnv('RENDER_PG_URL_INITECH_SHOP_MAIN', 'postgres://app:made-up-pw@initech-shop');
         vi.stubEnv('RENDER_REDIS_URL_INITECH_SHOP_CACHE', 'redis://initech-shop');
         vi.stubEnv('RENDER_PG_URL_OTHER_INITECH_SHOP_MAIN', 'postgres://other');
         vi.stubEnv('RENDER_PG_INITECH_SHOP_OLD', 'postgres://old-shape');
-        const render = (await buildSessionServicesSnapshot(ag.id)).services.find((s) => s.name === 'Render');
-        expect(render?.activation).toContain(
-          'Scoped DB URLs also injected as env vars: RENDER_PG_URL_INITECH_SHOP_MAIN, RENDER_REDIS_URL_INITECH_SHOP_CACHE.',
-        );
+        // The host sets these by folder, so a missing Render key must not hide them.
+        vi.stubEnv('RENDER_API_KEY', '');
+        const databases = async (id: string) =>
+          (await buildSessionServicesSnapshot(id)).services.find((s) => s.name === 'Databases')?.activation;
+        const named =
+          'Your database URLs are in these env vars: RENDER_PG_URL_INITECH_SHOP_MAIN, RENDER_REDIS_URL_INITECH_SHOP_CACHE.';
+        expect(await databases(ag.id)).toContain(named);
+        expect((await databases(ag.id))?.includes('$PGPASSFILE')).toBe(containerRunsAsHostUser());
+
+        const sibling = group('ag-initech-reviewer', 'initech-reviewer');
+        await createGroupInWorkgroup(sibling, 'initech-shop');
+        expect(await databases(sibling.id)).toBeUndefined();
+        const own = { mcpServers: {}, packages: { apt: [], npm: [] }, additionalMounts: [], skills: 'all' as const };
+        writeContainerConfig(sibling.folder, { ...own, credentialFolder: ag.folder });
+        expect(await databases(sibling.id)).toBe(await databases(ag.id));
+
+        vi.stubEnv('RENDER_PG_URL_INITECH_SHOP_MAIN', 'postgres://initech-shop');
+        expect(await databases(ag.id)).toBe(named);
       });
 
       it('routes production Render changes to the approved-run tools only for a group a Render target lists', async () => {

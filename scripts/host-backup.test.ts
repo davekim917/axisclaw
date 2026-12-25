@@ -181,18 +181,20 @@ describe('scanSources', () => {
     expect(scan.files.find((f) => f.path.endsWith('link'))).toMatchObject({ kind: 'symlink', target: 'keep.txt' });
   });
 
-  it('never uploads the agy login, whatever the config excludes or however a source reaches it', () => {
+  it('never uploads a login of the host, whatever the config excludes or however a source reaches it', () => {
     write('install/data/agy-login/.gemini/antigravity-cli/antigravity-oauth-token', 'login');
     write('install/data/agy-login/sessions/sess-1/antigravity-oauth-token', 'copy');
     write('install/data/v2-sessions/ag-1/sess-1/inbound.db', 'kept');
+    write('install/data/gh-token/ag-1/token', 'token');
+    write('install/data/pgpass/ag-1/pgpass', 'password');
     fs.symlinkSync(path.join(src, 'install', 'data'), path.join(tmp, 'data-alias'));
     fs.symlinkSync(path.join(src, 'install', 'data', 'agy-login'), path.join(tmp, 'login-alias'));
+    fs.symlinkSync(path.join(src, 'install', 'data', 'pgpass'), path.join(tmp, 'password-alias'));
 
-    const scan = scanSources([src, path.join(tmp, 'data-alias'), path.join(tmp, 'login-alias')], [], () => false);
+    const aliases = ['data-alias', 'login-alias', 'password-alias'].map((name) => path.join(tmp, name));
+    const scan = scanSources([src, ...aliases], [], () => false);
 
-    expect(scan.files.map((f) => f.path).filter((p) => p.includes('agy-login') || p.includes('oauth-token'))).toEqual(
-      [],
-    );
+    expect(scan.files.map((f) => f.path).filter((p) => /agy-login|token|pgpass|password/.test(p))).toEqual([]);
     expect(scan.files.map((f) => path.relative(src, f.path))).toContain(
       'install/data/v2-sessions/ag-1/sess-1/inbound.db',
     );
