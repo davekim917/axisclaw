@@ -120,6 +120,69 @@ refuses "cannot read the descriptors of $leaderless" bash "$SPG" psql postgres -
 kill "$ZOMBIE_PARENT"
 wait "$ZOMBIE_PARENT" 2>/dev/null || true
 
+# 2b. `run` starts a program that reaches the scratch database and finds no other login: nothing of this environment
+# but what a program needs to start, and a HOME without a password file.
+bash "$SPG" createdb app_run
+REAL_HOME="$WORK/real-home"
+mkdir -p "$REAL_HOME"
+echo 'db.example.com:5432:*:app:made-up-pw' >"$REAL_HOME/.pgpass"
+got="$(HOME="$REAL_HOME" SHOP_PROD_URL=postgres://app:made-up-pw@db/shop PGPASSFILE="$REAL_HOME/.pgpass" PGSERVICE=prod TZ=UTC \
+  bash "$SPG" run app_run --as TEST_DATABASE_URL --set NODE_ENV=test --set REDIS_URL=redis://localhost:6379 --set RATE=0.5 -- env | grep -v '^_=' | sed "s#^HOME=$SCRATCH_PG_ROOT/home\..*#HOME=new#" | sort)"
+want="$(sort <<EOF
+DATABASE_URL=postgresql://scratch@127.0.0.1:$PORT/app_run
+HOME=new
+NODE_ENV=test
+PATH=$PATH
+PGDATABASE=app_run
+PGHOST=127.0.0.1
+PGPORT=$PORT
+PGUSER=scratch
+RATE=0.5
+REDIS_URL=redis://localhost:6379
+TEST_DATABASE_URL=postgresql://scratch@127.0.0.1:$PORT/app_run
+TZ=UTC
+EOF
+)"
+unexpected="$(comm -3 <(echo "$want") <(echo "$got") | grep -vE '^\s*(LANG|LC_ALL|TERM|TMPDIR|COREPACK_HOME|PNPM_HOME)=' || true)"
+[[ -z "$unexpected" ]] || fail "run's environment differs: $unexpected"
+for try in 1 2; do
+  left="$(bash "$SPG" run app_run -- bash -c 'ls -A "$HOME"; echo made-up >"$HOME/.pgpass"')"
+  [[ -z "$left" ]] || fail "run $try starts with $left in its HOME"
+done
+psql_bin="$(ls -d /usr/lib/postgresql/*/bin | sort -V | tail -1)/psql"
+[[ "$(bash "$SPG" run app_run -- "$psql_bin" -XqtAc 'select current_database()')" == app_run ]] || fail "a program without an address does not reach the database"
+[[ "$(bash "$SPG" run app_run -- bash -c '"$0" "$DATABASE_URL" -XqtAc "select current_user"' "$psql_bin")" == scratch ]] || fail "DATABASE_URL does not reach the database"
+if bash "$SPG" run app_run -- bash -c 'exit 7'; then fail "run hid a failure"; else [[ $? == 7 ]] || fail "run changed the exit code"; fi
+# The guard of a container that started before `run` existed would let anything behind it through.
+echo 'takes a card wherever it connects' >"$WORK/old-guard"
+echo 'start the program with ${SCRATCH_PG} run <db> -- <command>, with every word' >"$WORK/new-guard"
+refuses 'works only in a new session' env SCRATCH_PG_GUARD="$WORK/old-guard" bash "$SPG" run app_run -- env
+[[ "$(SCRATCH_PG_GUARD="$WORK/new-guard" bash "$SPG" run app_run -- echo started)" == started ]] || fail "run refuses under a guard that knows it"
+refuses 'database name' bash "$SPG" run 'postgresql://db.example.com/app' -- env
+refuses 'after --' bash "$SPG" run app_run
+refuses 'after --' bash "$SPG" run app_run --
+refuses 'unknown run option' bash "$SPG" run app_run env
+refuses 'unknown run option' bash "$SPG" run app_run --keep-env x -- env
+refuses 'not before the command' bash "$SPG" run app_run -- SHOP_URL=x env
+refuses 'not a variable name' bash "$SPG" run app_run --as 'A B' -- env
+refuses "can't change it" bash "$SPG" run app_run --set DATABASE_URL=x -- env
+refuses "can't change it" bash "$SPG" run app_run --set SHOP_URL=x --as SHOP_URL -- env
+for name in PATH HOME PGHOST PGPASSFILE; do
+  refuses "run sets $name itself" bash "$SPG" run app_run --set "$name=x" -- env
+  refuses "run sets $name itself" bash "$SPG" run app_run --as "$name" -- env
+done
+for value in postgres://app@db.example.com/shop redis://10.0.0.9:6379 http://localhost.example.com 'http://localhost@db.example.com' \
+  'postgresql://localhost/app?host=db.example.com' db.example.com db.example.com:5432 10.0.0.9 'one,db.example.com' \
+  'user=app host=db' 'host = db' 'User ID=app;Server=db' service=prod //db.example.com/shop --host=db.example.com \
+  $'word\nhost=db' dpg-aaaaaaaaaaaaaaaaaaaa-a; do
+  refuses "for this database's address use --as SHOP" bash "$SPG" run app_run --set "SHOP=$value" -- env
+done
+for value in '' test 'one two,three' 0.5 1.2.3 v2.0-rc1 2026-12-01 /tmp/seats.json ./seats.json ../a/b.sql \
+  '--max-old-space-size=4096 --import=./setup.mjs' http://localhost:3000/login redis://127.0.0.1:6379/1; do
+  [[ "$(bash "$SPG" run app_run --set "SHOP=$value" -- printenv SHOP)" == "$value" ]] || fail "--set does not pass on '$value'"
+done
+bash "$SPG" dropdb app_run
+
 # 3. What it runs is the exact form the guard exempts, with the libpq redirects cleared.
 line="$(SCRATCH_PG_DRY_RUN=1 bash "$SPG" psql postgres -c 'drop table if exists t')"
 [[ "$line" =~ ^/[^\ ]*/psql\ -X\ -h\ 127\.0\.0\.1\ -p\ $PORT\ -U\ scratch\ -d\ postgres\ -c\ \'drop\ table\ if\ exists\ t\'\ ?$ ]] ||
@@ -258,6 +321,7 @@ refuses 'not running' bash "$SPG" psql postgres -c 'drop table if exists t'
 # Even with a stale postmaster.pid pointing at the forwarder, the listener's holder is checked.
 echo "$LISTENER" >"$SCRATCH_PG_ROOT/data/postmaster.pid"
 refuses 'is not postgres' bash "$SPG" dropdb app_test
+refuses 'is not postgres' bash "$SPG" run postgres -- env
 if [[ -n "${GUARD_CORE:-}" ]]; then
   verdict="$(guard "$line")"
   [[ -n "$verdict" && "$verdict" != allow ]] || fail "the guard exempts a non-postgres listener"
