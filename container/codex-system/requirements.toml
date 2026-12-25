@@ -4,3 +4,5 @@
 hooks = true
 apps = false
 remote_plugin = false
+# Codex would write the whole environment, logins included, into a file of its home.
+shell_snapshot = false

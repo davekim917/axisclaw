@@ -12,7 +12,7 @@ import { getAgentMailbox, readMailboxContext } from './mailbox/index.js';
 import { runEarlyTaskGate } from './scheduling/early-gate.js';
 import { ACCOUNT_SOCKET_ENV } from './cli/account-client.js';
 import { startAccountService, type AccountService } from './cli/account-service.js';
-import { activeCredentialRing } from './providers/claude-credential-ring.js';
+import { activeCredentialRing, takeOauthLogins } from './providers/claude-credential-ring.js';
 
 function log(msg: string): void {
   console.error(`[agent-runner] ${msg}`);
@@ -38,6 +38,8 @@ async function main(): Promise<void> {
   const mailbox = getAgentMailbox();
   await mailbox.start(await readMailboxContext());
   const accounts = await serveAccounts();
+  // Before the gate: its scripts are the first children.
+  const claudeLogins = takeOauthLogins(process.env);
   const gate = await runEarlyTaskGate({ log });
   if (gate.exit) {
     await accounts?.stop();
@@ -46,7 +48,7 @@ async function main(): Promise<void> {
   }
   const { runAgent } = await import('./runner-main.js');
   try {
-    await runAgent({ afterScripts: gate.afterScripts, accounts });
+    await runAgent({ afterScripts: gate.afterScripts, accounts, claudeLogins });
   } finally {
     await mailbox.stop();
   }

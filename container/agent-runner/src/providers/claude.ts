@@ -63,7 +63,7 @@ import { attachTurnEffort } from './turn-effort.js';
 import { formatBlockquoteLabel, thinkingForwardingEnabled, truncate } from './thinking-labels.js';
 import { registerProvider, registerProviderConfigSchema } from './provider-registry.js';
 import { MCP_HEADER_ONLY_SECRET_VARS } from './secret-env.js';
-import { oauthCredentialRing, type CredentialSlot } from './claude-credential-ring.js';
+import { oauthCredentialRing, takeOauthLogins, type CredentialSlot } from './claude-credential-ring.js';
 import { accountServed, inServingOrder, restAccount, spentAccount } from './claude-accounts.js';
 import {
   ACCOUNT_REFUSALS,
@@ -1671,7 +1671,8 @@ export class ClaudeProvider implements AgentProvider {
     // The CLI emits `session_state_changed` (running/idle) only when asked.
     // Idle is what settles a prompt whose echo was dropped; see MessageStream.
     this.env = filterSdkEnv({
-      ...(options.env ?? {}),
+      ...options.env,
+      ...options.claudeLogins,
       CLAUDE_CODE_AUTO_COMPACT_WINDOW,
       CLAUDE_CODE_EMIT_SESSION_STATE_EVENTS: '1',
     });
@@ -1690,8 +1691,11 @@ export class ClaudeProvider implements AgentProvider {
       );
     }
     // The host strips OneCLI's `placeholder` sentinel, so a primary still holding it means no usable OAuth ring.
-    const ringPrimary = this.env.CLAUDE_CODE_OAUTH_TOKEN;
-    if (ringPrimary && ringPrimary !== 'placeholder') this.oauthRing = oauthCredentialRing(this.env);
+    // The CLI takes the token it signs in with out of its children's environment, but not the numbered ones.
+    const logins = takeOauthLogins(this.env);
+    const ringPrimary = logins.CLAUDE_CODE_OAUTH_TOKEN;
+    if (ringPrimary) this.env.CLAUDE_CODE_OAUTH_TOKEN = ringPrimary;
+    if (ringPrimary && ringPrimary !== 'placeholder') this.oauthRing = oauthCredentialRing(logins);
     if (this.oauthRing.length > 1) {
       log(
         `Loaded ${this.oauthRing.length - 1} CLAUDE_CODE_OAUTH_TOKEN fallback(s): ${this.oauthRing
@@ -1714,14 +1718,8 @@ export class ClaudeProvider implements AgentProvider {
     if (start <= 0) return;
     this.oauthRingPos = start;
     const active = this.oauthRing[start];
-    this.mirrorActiveCredential('CLAUDE_CODE_OAUTH_TOKEN', active.value);
+    this.env.CLAUDE_CODE_OAUTH_TOKEN = active.value;
     log(`Starting on credential slot ${active.name}: the slots before it are marked spent or still refused`);
-  }
-
-  /** Bash subprocesses and other in-process callers sign with the active slot. */
-  private mirrorActiveCredential(name: 'CLAUDE_CODE_OAUTH_TOKEN' | 'ANTHROPIC_API_KEY', value: string): void {
-    this.env[name] = value;
-    process.env[name] = value;
   }
 
   registerCompactionContext(parts: readonly CompactionContextPart[]): void {
@@ -1794,7 +1792,7 @@ export class ClaudeProvider implements AgentProvider {
       );
       if (!next) return { rotated: false };
       this.oauthRingPos = this.oauthRing.indexOf(next);
-      this.mirrorActiveCredential('CLAUDE_CODE_OAUTH_TOKEN', next.value);
+      this.env.CLAUDE_CODE_OAUTH_TOKEN = next.value;
       log(
         `Rotated CLAUDE_CODE_OAUTH_TOKEN → ${next.name} ` +
           `(ring ${this.oauthRingPos + 1}/${this.oauthRing.length}, cycle ${this.oauthSlotsLeftThisTurn.size}/${this.oauthRing.length - 1})`,
@@ -1807,7 +1805,8 @@ export class ClaudeProvider implements AgentProvider {
       // The base key already equals this fallback: skip to the next.
       return this.rotateApiKey(failure);
     }
-    this.mirrorActiveCredential('ANTHROPIC_API_KEY', next.value);
+    this.env.ANTHROPIC_API_KEY = next.value;
+    process.env.ANTHROPIC_API_KEY = next.value;
     log(`Rotated ANTHROPIC_API_KEY → ${next.name} (${this.nextFallback}/${this.fallbackKeys.length})`);
     // Never persisted: this pool is forward-only (`nextFallback` never wraps), so a respawn is its only reset.
     return { rotated: true, slot: next.name, position: this.nextFallback + 1, ringSize: this.fallbackKeys.length + 1 };

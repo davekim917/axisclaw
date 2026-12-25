@@ -12,12 +12,11 @@ or archived conversation must not cross between agents.
 Agent credentials are not an isolation boundary, and were never a reliable one.
 Every container carries all four provider credentials whatever its own
 provider, so an agent can drive `claude -p`, `codex exec`, `agy --print` or
-`opencode run` with its workgroup's own accounts. The Claude CLI deletes
-`CLAUDE_CODE_OAUTH_TOKEN` from every child it spawns, so there the `claude`
-launcher gets the account from the runner
-([agent-runner-details.md](agent-runner-details.md)). The credentials:
+`opencode run` with its workgroup's own accounts. The credentials:
 
-- the **Claude** ring, as env;
+- the **Claude** ring, as env of the runner alone, which takes it out before it
+  starts anything; the `claude` launcher asks the runner for an account
+  ([agent-runner-details.md](agent-runner-details.md));
 - the **Codex** container logins, shared by default, with an optional primary
   restricted to its own workgroup ([setup](provider-fallback.md#give-a-workgroup-its-own-primary));
 - the **agy** login, a private copy per session ([agy-login.md](agy-login.md));
@@ -38,7 +37,8 @@ config is staged into a session-private XDG tree.
 
 No codex home carries the destructive-action guard chain either. The image
 installs it root-owned at `/etc/codex/hooks.json`, beside a `requirements.toml`
-that pins `[features] hooks = true` (sources: `container/codex-system/`). Codex
+that pins `[features] hooks = true` (sources: `container/codex-system/`), and
+`shell_snapshot = false`, so no home keeps a copy of the environment. Codex
 reads that system layer under every `CODEX_HOME` and dispatches it as managed,
 with no per-home trust row. So `--disable hooks`, `-c features.hooks=false`, an
 edited or emptied home `hooks.json`, a user or project `enabled = false`, or a

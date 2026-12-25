@@ -104,4 +104,77 @@ process.exit(0);
 TEST
 }
 guard
-if [ -d "$BOOTSTRAP" ]; then guard -v "$BOOTSTRAP:/workspace/plugins/bootstrap:ro"; fi
+[ -d "$BOOTSTRAP" ] || exit 0
+guard -v "$BOOTSTRAP:/workspace/plugins/bootstrap:ro"
+# The runner itself, on a session with one message. A stand-in for each provider's CLI (the real one for Claude) starts a
+# shell, and so does a task script: none may have a Claude login in its environment, and `claude -p` must answer in each.
+STAGE=$(mktemp -d)
+trap 'rm -rf "$STAGE"' EXIT
+cat > "$STAGE/look" <<'LOOK'
+#!/bin/bash
+printenv | cut -d= -f1 | grep -E '^CLAUDE_CODE_OAUTH_TOKEN' | tr '\n' ' ' > /tmp/logins
+claude -p hi > /tmp/answer 2>&1 < /dev/null
+touch /tmp/looked
+echo '{"wakeAgent": false}'
+LOOK
+cat > "$STAGE/cli" <<'CLI'
+#!/bin/bash
+case "$*" in *--version*) echo 'codex-cli 0.0.0'; exit ;; *'plugin '*) exit ;; esac
+mkdir /tmp/started 2> /dev/null && /bin/bash -c /stage/look
+exec sleep 60
+CLI
+cat > "$STAGE/opencode.json" <<'POLICY'
+{ "plugins": ["/app/src/providers/opencode2-runner", "/workspace/plugins/bootstrap/plugins/workflow/hooks/guards/opencode2"] }
+POLICY
+chmod -R a+rX "$STAGE" && chmod a+x "$STAGE/look" "$STAGE/cli"
+for start in task claude codex agy opencode2; do
+  docker run "${bounded[@]}" --name "claude-logins-test-$start-$$" -i \
+    --tmpfs /workspace:mode=1777 --tmpfs /workspace/agent:mode=1777 --tmpfs /opencode2-xdg:mode=1777 \
+    -v "$BOOTSTRAP:/workspace/plugins/bootstrap:ro" -v "$STAGE:/stage:ro" \
+    -v "$ROOT/container/agent-runner/src:/app/src:ro" -v "$ROOT/container/skills:/app/skills:ro" \
+    -v "$ROOT/container/agy-system/hooks.json:/home/node/.gemini/config/hooks.json:ro" \
+    -v "$STAGE/cli:/usr/local/bin/agy:ro" -v "$STAGE/cli:/usr/local/bin/opencode2:ro" \
+    -v "$STAGE/opencode.json:/etc/opencode/opencode.json:ro" -e "START=$start" "$IMAGE" -k 5 60 bun - <<'TEST'
+import { createHash } from 'node:crypto';
+import fs from 'node:fs';
+import { initTestSessionDb } from '/app/src/modules/mailbox/testing.ts';
+import { messagesSideReply, messagesStreamBody } from '/app/src/providers/messages-api-stub.ts';
+const start = process.env.START;
+let asked = false;
+const api = Bun.serve({ hostname: '127.0.0.1', port: 0, async fetch(req) {
+  const { model = 'fake', stream, messages } = await req.json().catch(() => ({}));
+  if (!req.headers.get('authorization')?.startsWith('Bearer fake-')) {
+    return Response.json({ type: 'error', error: { type: 'authentication_error', message: 'no login' } }, { status: 401 });
+  }
+  if (!stream) return Response.json(messagesSideReply(model));
+  const first = !asked && JSON.stringify(messages).includes('look around');
+  asked ||= first;
+  const reply = first ? { toolUse: { id: 'toolu_1', name: 'Bash', input: { command: '/stage/look', description: 'x' } } } : { text: 'answered' };
+  return new Response(messagesStreamBody(model, reply), { headers: { 'content-type': 'text/event-stream' } });
+} });
+const { inbound, outbound } = initTestSessionDb();
+const task = start === 'task';
+const content = task ? { prompt: 'look around', script: '/stage/look' } : { sender: 'someone', senderId: 'someone', text: 'look around' };
+inbound.prepare("INSERT INTO messages_in (id, seq, kind, timestamp, status, trigger, content) VALUES ('m1', 2, ?, ?, 'pending', 1, ?)")
+  .run(task ? 'task' : 'chat', new Date().toISOString(), JSON.stringify(content));
+fs.writeFileSync('/workspace/inbound.db', inbound.serialize());
+fs.writeFileSync('/workspace/outbound.db', outbound.serialize());
+fs.writeFileSync('/workspace/agent/container.json', JSON.stringify({ provider: task ? 'claude' : start, model: start === 'opencode2' ? 'opencode/none' : undefined }));
+const policy = fs.readFileSync('/etc/opencode/opencode.json', 'utf8');
+const runner = Bun.spawn(['bun', 'run', '/app/src/index.ts'], {
+  cwd: '/workspace/agent', stdin: 'ignore', stdout: 'ignore', stderr: Bun.file('/tmp/runner.log'),
+  env: {
+    PATH: process.env.PATH, HOME: '/home/node', ANTHROPIC_BASE_URL: 'http://127.0.0.1:' + api.port, CODEX_REAL_BIN: '/stage/cli',
+    CLAUDE_CODE_OAUTH_TOKEN: 'fake-one', CLAUDE_CODE_OAUTH_TOKEN_2: 'fake-two', CLAUDE_CODE_OAUTH_TOKEN_3: 'fake-three',
+    NANOCLAW_OPENCODE2_MCP_TOOLS: '{}', NANOCLAW_OPENCODE2_POLICY_SHA256: createHash('sha256').update(policy).update('{}').digest('hex'),
+  },
+});
+for (let i = 0; i < 500 && !fs.existsSync('/tmp/looked') && runner.exitCode === null; i++) await Bun.sleep(100);
+if (!fs.existsSync('/tmp/looked')) throw new Error(start + ' never started a shell: ' + fs.readFileSync('/tmp/runner.log', 'utf8').slice(-1500));
+const [logins, answer] = ['logins', 'answer'].map((name) => fs.readFileSync('/tmp/' + name, 'utf8').trim());
+if (logins) throw new Error('a shell of ' + start + ' has Claude logins in its environment: ' + logins);
+if (answer !== 'answered') throw new Error('claude -p did not answer in a shell of ' + start + ': ' + answer);
+console.log('PASS: a shell of ' + start + ' has no Claude login in its environment, and claude -p answers there');
+process.exit(0);
+TEST
+done

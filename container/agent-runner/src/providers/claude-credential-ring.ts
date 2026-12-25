@@ -54,6 +54,17 @@ export function envWithOnly(slot: CredentialSlot | null, source: NodeJS.ProcessE
   return env;
 }
 
+/** Moves the workgroup's Claude logins out of `env`, so that nothing started with it inherits them. */
+export function takeOauthLogins(env: NodeJS.ProcessEnv): Record<string, string> {
+  const logins: Record<string, string> = {};
+  for (const [name, value] of Object.entries(env)) {
+    if (!OAUTH_KEY_RE.test(name)) continue;
+    if (value !== undefined) logins[name] = value;
+    delete env[name];
+  }
+  return logins;
+}
+
 export function oauthCredentialRing(env: NodeJS.ProcessEnv): CredentialSlot[] {
   return slotsFor(env, 'CLAUDE_CODE_OAUTH_TOKEN');
 }

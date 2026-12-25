@@ -32,7 +32,7 @@ function isRequest(value: unknown): value is NextAccountRequest | CodexHomeReque
   return Object.values(refusal ?? {}).every((entry) => entry === null || typeof entry === 'string');
 }
 
-/** `claudeRing` is the container's own, read before the runner's session moves process.env to another of its accounts. */
+/** `claudeRing` is the container's own. */
 export async function startAccountService(claudeRing: readonly CredentialSlot[]): Promise<AccountService> {
   const privateDir = fs.mkdtempSync(path.join(os.tmpdir(), 'nanoclaw-accounts-'));
   const socketPath = path.join(privateDir, 'accounts.sock');

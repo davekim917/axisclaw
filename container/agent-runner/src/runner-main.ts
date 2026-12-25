@@ -37,7 +37,7 @@ import { resolvePluginServer } from './plugin-mcp.js';
 // Provider skills append imports to providers/index.ts.
 import './providers/index.js';
 import { createProvider, type ProviderName } from './providers/factory.js';
-import type { McpServerConfig } from './providers/types.js';
+import type { McpServerConfig, ProviderOptions } from './providers/types.js';
 import type { OpenLease } from './providers/opencode2-pool.js';
 import { runPollLoop } from './poll-loop.js';
 import type { AfterGateScripts } from './scheduling/early-gate.js';
@@ -75,6 +75,7 @@ export interface AgentBootHandoff {
   afterScripts?: AfterGateScripts;
   openCode2Lease?: OpenLease;
   accounts?: AccountService;
+  claudeLogins?: ProviderOptions['claudeLogins'];
 }
 
 /** Expects index.ts to have started the mailbox, and stops it after this returns. */
@@ -242,6 +243,7 @@ export async function runAgent(handoff: AgentBootHandoff = {}): Promise<void> {
     assistantName: config.assistantName || undefined,
     mcpServers,
     env: { ...process.env },
+    claudeLogins: handoff.claudeLogins,
     ...(providerName === 'opencode2' && openCode2Lease && leaseLifetime
       ? {
           openCode2: (await import('./modules/mailbox/opencode2.js')).openCode2RunnerBindings(

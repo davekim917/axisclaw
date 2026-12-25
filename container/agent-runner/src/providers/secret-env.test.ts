@@ -10,10 +10,10 @@ import {
 
 describe('secret-env', () => {
   // test_header_only_list_is_exactly_the_mcp_headers — the ONLY list this module
-  // still exports for stripping. Provider credentials (Anthropic/OAuth), the GH
-  // tokens the URL-scoped git helper needs, and the never-produced GMAIL paths
-  // are all absent by design: a container's shell inherits the credential the
-  // container runs on, so `claude -p` works headless the way `codex exec` does.
+  // still exports for stripping. Absent by design: the API keys and GH tokens
+  // that a container's shell uses, the never-produced GMAIL paths, and the Claude
+  // logins, which the runner takes out of its own environment instead
+  // (claude-credential-ring.ts).
   //
   // MUTATION CHECK: re-adding any ANTHROPIC_API_KEY* / CLAUDE_CODE_OAUTH_TOKEN*
   // name to MCP_HEADER_ONLY_SECRET_VARS fails the exact-equality assertion here

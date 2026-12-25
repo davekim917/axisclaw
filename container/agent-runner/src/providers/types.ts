@@ -151,6 +151,8 @@ export interface ProviderOptions {
   assistantName?: string;
   mcpServers?: Record<string, McpServerConfig>;
   env?: Record<string, string | undefined>;
+  /** Kept out of `env`, which reaches every child: only the provider that signs in with them reads them. */
+  claudeLogins?: Record<string, string>;
   additionalDirectories?: string[];
 
   /**

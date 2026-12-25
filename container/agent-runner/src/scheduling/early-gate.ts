@@ -5,7 +5,7 @@
  * normal boot.
  *
  * A script here runs before the boot's agent-facing setup: Codex fails closed instead of getting the guarded runtime
- * home, there is no Claude review socket, and the Claude credential is the spawn's primary, not a rotated slot.
+ * home.
  */
 import { evaluateAdmission } from '../admission-gate.js';
 import { trustGatewayCaForChromium } from '../browser-trust.js';

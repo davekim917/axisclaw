@@ -4,9 +4,9 @@
  * SDK-FREE: must not import `@anthropic-ai/claude-agent-sdk`, even transitively; sibling adapters and the
  * in-container `claude` review launcher import this without the SDK on their path.
  *
- * Container shells deliberately inherit the provider credential the container runs on (so headless `claude -p` and
- * `codex exec` work). The credential boundary is scope (per-group rings, the URL-scoped git
- * helper, OneCLI proxy injection), not the bash env.
+ * Container shells do not inherit the Claude logins (claude-credential-ring.ts takes them out); `claude -p` asks the
+ * runner for one. That keeps them out of what a command prints and is no boundary: the credential boundary is scope
+ * (per-group rings, the URL-scoped git helper, OneCLI proxy injection), not the bash env.
  */
 
 export const ANTHROPIC_KEY_RE = /^ANTHROPIC_API_KEY(_\d+)?$/;

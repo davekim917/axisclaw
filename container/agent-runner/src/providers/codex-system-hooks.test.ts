@@ -40,9 +40,9 @@ describe('the shipped Codex guard chain', () => {
     );
   });
 
-  it.each(['apps', 'remote_plugin'])('pins the ChatGPT-account route %s off in the requirements layer', (feature: string) => {
+  it.each(['apps', 'remote_plugin', 'shell_snapshot'])('pins %s off in the requirements layer', (feature: string) => {
     expect(fs.readFileSync(path.join(CODEX_SYSTEM, 'requirements.toml'), 'utf8')).toMatch(
-      new RegExp(`^\\[features\\]\\n(?:[a-z_]+ = (?:true|false)\\n)*${feature} = false$`, 'm'),
+      new RegExp(`^\\[features\\]\\n(?:(?:#.*|[a-z_]+ = (?:true|false))\\n)*${feature} = false$`, 'm'),
     );
   });
 

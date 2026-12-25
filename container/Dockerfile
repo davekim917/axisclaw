@@ -594,17 +594,17 @@ RUN printf '#!/bin/sh\nexec bun /app/src/cli/ncl.ts "$@"\n' > /usr/local/bin/ncl
 COPY --chmod=0755 entrypoint.sh /app/entrypoint.sh
 
 # Codex's system layer: the destructive-action guard chain and the pins that keep hooks on and the codex_apps
-# connector server and the remote plugin catalog off.
+# connector server, the remote plugin catalog and the shell snapshot off.
 # Root-owned so no codex home, flag or config the agent controls can change them.
 COPY --chown=root:root --chmod=0644 codex-system/hooks.json codex-system/requirements.toml codex-system/hook-bunfig.toml /etc/codex/
 # --chmod also lands on the directory COPY creates, which would leave node unable to traverse it.
 RUN chmod 0755 /etc/codex
-# A Codex release that renames or ignores either pinned key would silently undo its pin.
+# A Codex release that renames or ignores a pinned key would silently undo its pin.
 RUN home="$(mktemp -d /root/codex-pin-check.XXXXXX)" \
-    && printf '[features]\napps = true\nremote_plugin = true\n' > "$home/config.toml" \
-    && listed="$(CODEX_HOME="$home" codex --enable apps --enable remote_plugin -c features.apps=true -c features.remote_plugin=true features list)" \
+    && printf '[features]\napps = true\nremote_plugin = true\nshell_snapshot = true\n' > "$home/config.toml" \
+    && listed="$(CODEX_HOME="$home" codex --enable apps --enable remote_plugin --enable shell_snapshot -c features.apps=true -c features.remote_plugin=true -c features.shell_snapshot=true features list)" \
     && rm -rf "$home" \
-    && for feature in apps remote_plugin; do \
+    && for feature in apps remote_plugin shell_snapshot; do \
         rows="$(printf '%s\n' "$listed" | awk -v f="$feature" '$1 == f')"; \
         { [ "$rows" = "$(printf '%s\n' "$rows" | awk 'NF == 3 && $2 == "stable" && $3 == "false"')" ] && [ "$(printf '%s\n' "$rows" | grep -c .)" = 1 ]; } \
             || { echo "codex features list has no single '$feature stable false' row despite /etc/codex/requirements.toml (rows: $rows)" >&2; exit 1; }; \
