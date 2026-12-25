@@ -20,7 +20,7 @@ describe('agyLaunchRefusal', () => {
   afterEach(() => fs.rmSync(dir, { recursive: true, force: true }));
 
   it('lets a prompt run where the guard holds, and passes on why it does not', () => {
-    const prompt = ['--print', '--dangerously-skip-permissions', 'review the --agent option'];
+    const prompt = ['--dangerously-skip-permissions', '--print', 'review the --agent option'];
     expect(check(prompt)).toBeNull();
     expect(check(prompt, () => 'the guard is writable')).toBe('the guard is writable');
   });

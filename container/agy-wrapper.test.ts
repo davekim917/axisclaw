@@ -34,13 +34,13 @@ describe('the agy launcher where the runner source is not mounted', () => {
   });
 
   /** Runs a launcher with a `bun` that answers the launch check, and only when told to read no .env. */
-  const launched = (launcher: string, script: string, answer: string) => {
+  const launched = (launcher: string, script: string, answer: string, args = ['--print', 'x']) => {
     const bin = fs.mkdtempSync(path.join(dir, 'bin-'));
     fs.writeFileSync(path.join(bin, 'bun'), `#!/bin/sh\n[ "$1" = --no-env-file ] || exit 1\n${answer}\n`, {
       mode: 0o755,
     });
     fs.writeFileSync(path.join(bin, launcher), script);
-    const { stdout } = spawnSync('sh', [path.join(bin, launcher), '--print', 'x'], {
+    const { stdout } = spawnSync('sh', [path.join(bin, launcher), ...args], {
       encoding: 'utf8',
       env: { PATH: `${bin}:${process.env.PATH}`, SKIP_FILE_PROTECTION: '1' },
     });
@@ -50,6 +50,22 @@ describe('the agy launcher where the runner source is not mounted', () => {
   it('checks and starts a run without the switch that turns file protection off', () => {
     const script = fs.readFileSync(path.join(dir, 'agy'), 'utf8');
     expect(launched('agy', script, '[ -z "${SKIP_FILE_PROTECTION+set}" ]')).toBe('started: --print x');
+  });
+
+  it.each(['--print', '-p'])('takes %s before the permissions flag, which agy reads as the prompt', (print) => {
+    const script = fs.readFileSync(path.join(dir, 'agy'), 'utf8');
+    const showCheck = 'printf "[%s]" "$@"; echo';
+    expect(launched('agy', script, showCheck, [print, '--dangerously-skip-permissions', 'two  words'])).toBe(
+      `[--no-env-file][/app/src/cli/agy.ts][--dangerously-skip-permissions][${print}][two  words]
+started: --dangerously-skip-permissions ${print} two  words`,
+    );
+    for (const untouched of [
+      ['--dangerously-skip-permissions', '--print=x'],
+      ['--dangerously-skip-permissions is what I typed'],
+    ]) {
+      const args = [print, ...untouched];
+      expect(launched('agy', script, 'exit 0', args)).toBe(`started: ${args.join(' ')}`);
+    }
   });
 
   it('reads no .env for the claude launcher either', () => {

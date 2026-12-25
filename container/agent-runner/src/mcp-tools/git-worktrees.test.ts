@@ -104,6 +104,7 @@ describe('topic-linked worktree topology', () => {
     const seed = join(root, 'seed');
     mkdirSync(seed, { recursive: true });
     git(seed, ['init', '-q', '-b', 'main']);
+    git(seed, ['config', 'maintenance.auto', 'false']);
     writeFileSync(join(seed, 'README.md'), 'base\n');
     git(seed, ['add', '-A']);
     git(seed, ['commit', '-q', '-m', 'base']);

@@ -36,15 +36,17 @@ proxy that answers for it, a relay or an API shim, which Google forbids.
 
 ## `agy` in another provider's container
 
-`agy --print --dangerously-skip-permissions "<prompt>"` starts cold. Its `~/.gemini` is emptied at every spawn and holds
+`agy --dangerously-skip-permissions --print "<prompt>"` starts cold. Its `~/.gemini` is emptied at every spawn and holds
 the login and the command guard, but no instructions, memory or MCP servers of the group: agy gets its prompt, the
 directory it runs in and the container's plugin skills (`~/.agents/skills`), as `codex exec` does. In an agy group's
-container it runs on that group's own `~/.gemini`, in a new conversation.
+container it runs on that group's own `~/.gemini`, in a new conversation. agy takes whatever follows `--print` as the
+prompt, so the prompt goes right after it.
 
 In every container `agy` is a launcher (`container/agy-wrapper.sh`) around the binary. It refuses in one line where
 there is no login, or where the guard would not cover the run: a workspace `hooks.json` at or above the directory or an
 `--add-dir`, which can switch the guard off; `--agent`, whose definition can leave the hooks out; and remote sessions.
-An agent that starts the binary by its own path skips that check, not the guard itself.
+An agent that starts the binary by its own path skips that check, not the guard itself. The launcher
+also puts `--print --dangerously-skip-permissions "<prompt>"` in the order agy takes.
 
 ## Logging in
 
