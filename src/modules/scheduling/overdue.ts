@@ -7,8 +7,12 @@
  * observer only: it completes, kills and re-arms nothing. It also reports a
  * pre-task result that has not reached the failure-escalation ledger for an
  * hour (`listStuckGateResults`), which counts only runs that happened.
+ * Occurrences waiting for a container slot share one cause, so they share one
+ * alert per jam.
  */
+import { TIMEZONE } from '../../config.js';
 import { resolveGroupTimezone } from '../../container-config.js';
+import { isWakeQueued } from '../../container-runner.js';
 import { getAgentGroup } from '../../db/agent-groups.js';
 import { taskSeriesId } from '../../db/sessions.js';
 import { log } from '../../log.js';
@@ -24,6 +28,9 @@ import { parseSqliteUtc, sqliteUtcToIso } from '../mailbox/sqlite-utc.js';
  * `process_after` alone. A flat hour, not a cadence multiple: acknowledged
  * occurrences are excluded, so this times "due work nobody picked up", which has
  * no reason to last longer on a daily series. Far past any retry backoff.
+ *
+ * Also how long an occurrence may sit after its session left the slot queue, and
+ * how long no overdue one may be queued before the next jam counts as new.
  */
 const TASK_OVERDUE_ALERT_MS = 60 * 60 * 1000;
 
@@ -38,15 +45,40 @@ export const TASK_OVERDUE_ATTEMPT_MIN_GAP_MS = 5 * 60 * 1000;
 
 // One DELIVERED alert per stuck item per host process (occurrence id,
 // `withheld:<id>`, `gate-row:<outbound id>`). In memory on purpose: repeats are
-// bounded by restarts, and a restart loop cannot hide a stuck row. The ids are
+// bounded by restarts, and no restart loop hides a stuck row while each process
+// gets two checks of it. The ids are
 // never reused, so an entry can only be stale, never wrong.
 const alerted = new Map<string, Set<string>>();
 let lastAttemptAtMs = 0;
 
-/** Test-only: forget every delivered alert and the attempt gap. */
+/** Sessions seen in the slot queue within the window, and since when their overdue occurrences were due then. */
+const lastQueued = new Map<string, { atMs: number; dueSinceMs: number[] }>();
+let jamSeenAtMs = 0;
+let jamReported = false;
+/** Per session, the overdue occurrences its last check found outside the slot queue. */
+const outsideQueue = new Map<string, Set<string>>();
+
+/** Test-only: forget every delivered alert, the attempt gap and the slot queue. */
 export function _resetOverdueAlertsForTesting(): void {
   alerted.clear();
   lastAttemptAtMs = 0;
+  lastQueued.clear();
+  jamSeenAtMs = 0;
+  jamReported = false;
+  outsideQueue.clear();
+}
+
+function formatSlotJamAlert(dueSinceMs: number[]): string {
+  const oldest = formatLocalTime(new Date(Math.min(...dueSinceMs)).toISOString(), TIMEZONE);
+  const waiting =
+    dueSinceMs.length === 1
+      ? `1 scheduled task has been waiting for one for over an hour, since ${oldest}.`
+      : `${dueSinceMs.length} scheduled tasks have been waiting for one for over an hour, the longest since ${oldest}.`;
+  return [
+    `*All container slots are taken.* ${waiting}`,
+    'Each runs by itself as soon as a slot frees, so there is nothing to do. More tasks may join them: this message ' +
+      'comes once, not for every task.',
+  ].join('\n');
 }
 
 function formatOverdueAlert(input: {
@@ -119,6 +151,8 @@ function formatUndeliveredGateAlert(input: {
 
 interface PendingAlert {
   key: string;
+  /** Only on an occurrence nothing has claimed, the one state a wait for a slot explains. */
+  unclaimedSinceMs?: number;
   source: string;
   seriesId: string;
   occurrenceId: string | null;
@@ -151,6 +185,7 @@ function pendingAlerts(
     const seriesId = row.seriesId ?? row.id;
     return {
       key: row.id,
+      unclaimedSinceMs: parseSqliteUtc(row.processAfter),
       source: 'task-overdue',
       seriesId,
       occurrenceId: row.id,
@@ -211,6 +246,29 @@ function pendingAlerts(
   return [...unclaimed, ...withheld, ...unrecorded];
 }
 
+/** Whether the slot queue explains this session's unclaimed occurrences; tells the operator once per jam. */
+async function explainedBySlotQueue(sessionId: string, dueSinceMs: number[], nowMs: number): Promise<boolean> {
+  for (const [id, { atMs }] of lastQueued) if (nowMs - atMs >= TASK_OVERDUE_ALERT_MS) lastQueued.delete(id);
+  const seenBefore = lastQueued.has(sessionId);
+  if (!isWakeQueued(sessionId)) return seenBefore;
+  lastQueued.set(sessionId, { atMs: nowMs, dueSinceMs });
+  if (dueSinceMs.length === 0) return true;
+
+  if (nowMs - jamSeenAtMs >= TASK_OVERDUE_ALERT_MS) jamReported = false;
+  jamSeenAtMs = nowMs;
+  // Seeing a session again means the sweep has been past all the others, so the count is complete.
+  if (jamReported || !seenBefore || nowMs - lastAttemptAtMs < TASK_OVERDUE_ATTEMPT_MIN_GAP_MS) return true;
+
+  const allDueSinceMs = [...lastQueued].flatMap(([id, queued]) => (isWakeQueued(id) ? queued.dueSinceMs : []));
+  const text = formatSlotJamAlert(allDueSinceMs);
+  const context = { source: 'task-slots-full', waiting: allDueSinceMs.length };
+  lastAttemptAtMs = nowMs;
+  jamReported = await notifyOperators(text, context);
+  if (jamReported) log.warn('Told the operator that scheduled tasks wait for a container slot', context);
+  else log.warn('Scheduled tasks wait for a container slot and nobody could be told', { ...context, text });
+  return true;
+}
+
 export async function escalateOverdueOccurrences(
   mailbox: NanoclawMailboxSession,
   session: Session,
@@ -218,14 +276,27 @@ export async function escalateOverdueOccurrences(
   nowMs = Date.now(),
 ): Promise<void> {
   const pending = pendingAlerts(mailbox, session, containerRunning, nowMs);
+  const waitsForSlot = await explainedBySlotQueue(
+    session.id,
+    pending.flatMap((alert) => alert.unclaimedSinceMs ?? []),
+    nowMs,
+  );
   const seen = alerted.get(session.id);
+  const outsideBefore = outsideQueue.get(session.id);
+  outsideQueue.delete(session.id);
   if (pending.length === 0) {
     if (seen) alerted.delete(session.id);
     return;
   }
+  if (!isWakeQueued(session.id)) outsideQueue.set(session.id, new Set(pending.map((alert) => alert.key)));
 
   for (const alert of pending) {
     if (seen?.has(alert.key)) continue;
+    if (alert.unclaimedSinceMs !== undefined) {
+      if (waitsForSlot) continue;
+      // The sweep does not await the wake it starts, so the first check can come before the wake reaches the queue.
+      if (!outsideBefore?.has(alert.key)) continue;
+    }
     if (nowMs - lastAttemptAtMs < TASK_OVERDUE_ATTEMPT_MIN_GAP_MS) return;
 
     const group = await getAgentGroup(session.agent_group_id);

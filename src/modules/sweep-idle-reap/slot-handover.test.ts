@@ -125,6 +125,7 @@ import {
   getActiveContainerSessionIds,
   isContainerRunning,
   isContainerSpawning,
+  isWakeQueued,
   killContainer,
   wakeContainer,
 } from '../../container-runner.js';
@@ -345,10 +346,12 @@ describe('an idle chat container gives its slot to a queued wake', () => {
 
     await running('sess-person');
     expect(getActiveContainerSessionIds().sort()).toEqual(['sess-busy', 'sess-person']);
+    expect(['sess-person', 'sess-scheduled'].filter(isWakeQueued)).toEqual(['sess-scheduled']);
 
     finishTurn('sess-person', 1 * MINUTE);
     await _sweepOnceForTesting();
     await running('sess-scheduled');
+    expect(isWakeQueued('sess-scheduled')).toBe(false);
   });
 
   it('gives the slot of a container away although a message was filed in its session just now', async () => {

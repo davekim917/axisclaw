@@ -4,6 +4,7 @@ All notable changes to NanoClaw will be documented in this file.
 
 ## [Unreleased]
 
+- **One notice when all container slots are taken, not one per scheduled task.** Every scheduled task that waited over an hour for a slot sent its own "Scheduled task not running", up to one every five minutes. Now one message says how many are waiting and since when, and that they run by themselves. The next one comes only after an hour in which none waited. A task that is stuck for another reason still sends its own. **Deploy:** host restart.
 - **A new thread is set up faster.** Preparing a session synced to disk 116 times, which took up to almost a second on a busy host. It now takes 8 syncs. A session whose preparation is cut off is prepared again at its next message; before, a cut at the wrong moment could leave a thread that never answered. **Deploy:** host restart.
 - **A daily smoke test that can't start says so.** The gate judged the branch head by every run GitHub books on it, also by cancelled ones that check other pull requests, and read only the newest 100. Now it reads them all and leaves out the kinds that judge other work (`workflow_run`, `status`, `issue_comment`, `schedule`); the PR gate does the same. A poll that finds the head not ready says so at once if the last poll is two hours or more back; the alarm used to need a second poll of the same head soon after ([container/skills/smoke-test/SKILL.md](container/skills/smoke-test/SKILL.md)). **Deploy:** a container's next spawn. The first poll only notes its time, so it can still be silent.
 

@@ -884,6 +884,11 @@ function servedAndNotRunSince(): Set<string> {
   return new Set(servedFromQueue.keys());
 }
 
+/** Whether this session's wake waits for a slot: the memory budget had no room for it. */
+export function isWakeQueued(sessionId: string): boolean {
+  return memoryAdmission?.isQueued(sessionId) ?? false;
+}
+
 /** Whether ending this container would start a queued wake that the stops under way do not already make room for. */
 export function slotWouldStartQueuedWake(sessionId: string): boolean {
   if (!memoryAdmission || isStopUnfinished(sessionId)) return false;
