@@ -110,10 +110,17 @@ marker() { # lane gen status [confirmedFindings-json]
     >"$R/markers/$1.json"
 }
 
+# REVIEWS: the challenger's rows, one per check. FILING_RUN, FILING_SHA: what the
+# filing names, where it isn't this run.
+SUPPORTED='[{"lane":"A1","status":"supported"},{"lane":"B1","generation":2,"status":"supported"}]'
+filing() { # disposition rows-json
+  jq -cn --arg d "$1" --argjson lanes "$2" --arg run "${FILING_RUN:-$RUN}" --arg sha "${FILING_SHA:-$SHA}" \
+    '{schemaVersion:1,runId:$run,sourceSha:$sha,lane:"challenger",status:"completed",disposition:$d,lanes:$lanes}' \
+    >"$R/challenger/challenge.complete.json"
+}
 parent_conclusions() { # [challenger-disposition]
   printf 'disposition\n' >"$R/challenger/disposition.md"
-  jq -cn --arg d "${1:-CLEAR}" '{schemaVersion:1,lane:"challenger",status:"completed",disposition:$d}' \
-    >"$R/challenger/challenge.complete.json"
+  filing "${1:-CLEAR}" "${REVIEWS:-$SUPPORTED}"
   # NO_IDENTITY: an owner that never runs smoke-pair-identity.sh.
   [ -n "${NO_IDENTITY:-}" ] || printf '{"label":"end","verdict":"ok"}\n' >"$R/coordinator/identity-checks.ndjson"
 }
@@ -164,8 +171,7 @@ world_writes() { # tick
   if [ -n "${LATE_DISPOSITION:-}" ] && [ "$n" -ge "$LATE_DISPOSITION" ]; then
     mkdir -p "$R/challenger"; printf 'late\n' >"$R/challenger/disposition.md"
     # LATE_CONCLUSION=<disposition>: it also says what the challenger concluded.
-    [ -z "${LATE_CONCLUSION:-}" ] || jq -cn --arg d "$LATE_CONCLUSION" \
-      '{schemaVersion:1,lane:"challenger",status:"completed",disposition:$d}' >"$R/challenger/challenge.complete.json"
+    [ -z "${LATE_CONCLUSION:-}" ] || filing "$LATE_CONCLUSION" null
   fi
   # STATUS_UNREADABLE_AT=k: from tick k the host cannot say how an owner is doing.
   if [ -n "${STATUS_UNREADABLE_AT:-}" ] && [ "$n" -ge "$STATUS_UNREADABLE_AT" ]; then
@@ -235,16 +241,17 @@ tick_time() { python3 -c 'import datetime,sys; print((datetime.datetime(2026,9,1
 
 inputs_from_fakes() { # receipts: every enqueued message delivered unless FAIL_RECEIPTS; tasks from ncl
   # RECEIPT_TIMES: each receipt is {status, at} with the message's enqueue time
-  # as its delivery time, as the live worker reads delivered_at.
-  python3 - "$C" "${FAIL_RECEIPTS:-}" "${MISSING_RECEIPTS:-}" "${RECEIPT_TIMES:-}" <<'PY'
+  # as its delivery time, as the live worker reads delivered_at. RECEIPT_AT
+  # names another one.
+  python3 - "$C" "${FAIL_RECEIPTS:-}" "${MISSING_RECEIPTS:-}" "${RECEIPT_TIMES:-}" "${RECEIPT_AT:-}" <<'PY'
 import json, os, sys
-c, fail, missing, timed = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4]
+c, fail, missing, timed, timed_at = sys.argv[1:6]
 try:
     msgs = json.load(open(os.path.join(c, "fake", "enqueue.json")))["messages"]
 except FileNotFoundError:
     msgs = {}
 status = {mid: ("failed" if fail and fail in mid else "delivered") for mid in msgs if not (missing and missing in mid)}
-json.dump({mid: ({"status": st, "at": msgs[mid]["at"]} if timed else st) for mid, st in status.items()},
+json.dump({mid: ({"status": st, "at": timed_at or msgs[mid]["at"]} if timed else st) for mid, st in status.items()},
           open(os.path.join(c, "receipts.json"), "w"))
 try:
     tasks = json.load(open(os.path.join(c, "fake", "ncl.json")))["tasks"]
@@ -276,7 +283,8 @@ step() { # now [extra args...]
   mapfile -t a < <(live_args)
   set +e
   if [ "$MODE" = live ]; then
-    STEP_OUT="$(SMOKE_CONTROLLER_MODE=live python3 "$CTL" step "${a[@]}" --now "$now" --fire "$now" "$@" 2>"$C/stderr")"
+    # GATE_CLOCK: the fake gate judges deadlines at the fire's time.
+    STEP_OUT="$(FAKE_GATE_NOW="${GATE_CLOCK:+$now}" SMOKE_CONTROLLER_MODE=live python3 "$CTL" step "${a[@]}" --now "$now" --fire "$now" "$@" 2>"$C/stderr")"
   else
     STEP_OUT="$(python3 "$CTL" step --shadow --out-dir "$C/out" --gate-state-dir "$C/state" --run-root "$C/runs" \
       --pr-heads-json "$C/heads.json" --tasks-json "$C/tasks.json" --receipts-json "$C/receipts.json" \
@@ -298,14 +306,14 @@ finish_verdict() { jr '[.[] | select(.kind=="gate" and .state=="done") | .detail
 # smoke-pr-gate.sh:4665-4670; the fake gate models that refusal), with the
 # frozen verdict and failed checks unchanged. The disposition is asserted first,
 # so a pass is never a run the late disposition never reached.
-late_disposition_finished() { # label deadline finish-at
+late_disposition_finished() { # label deadline finish-at [what the run still waited for]
   [ -s "$R/challenger/disposition.md" ] || fail "$1: precondition -- the late disposition is on disk"
   jr '[.[] | select(.kind=="verdict" and .slot=="validated") | .detail.terminalVerb] == ["challenger-timeout"]' \
     | grep -qx true || fail "$1: precondition -- the verdict was frozen as a challenger-timeout: $(jr '[.[]|select(.kind=="verdict")]')"
   [ "$(finish_verdict)" = '"BLOCKED"' ] || fail "$1: the frozen BLOCKED never finished -- the run holds its slot: $(finish_verdict)"
   jr '[.[] | select(.kind=="gate" and .state=="done") | .slot] == ["finish"]' | grep -qx true \
     || fail "$1: the frozen BLOCKED finishes through finish, exactly once: $(jr '[.[] | select(.kind=="gate")]')"
-  dq '[.[] | select(.type=="finish")] | last | .failedChecks == ["challenger-timeout: no disposition by '"$2"'"]' \
+  dq '[.[] | select(.type=="finish")] | last | .failedChecks == ["challenger-timeout: '"${4:-no disposition}"' by '"$2"'"]' \
     | grep -qx true || fail "$1: the published verdict still names the missed deadline: $(dq '[.[]|select(.type=="finish")]|last')"
   jr '[.[] | select(.kind=="gate" and .state=="done") | .at] | first == "'"$3"'"' | grep -qx true \
     || fail "$1: finish lands on $3, the fire after the receipt: $(jr '[.[] | select(.kind=="gate" and .state=="done") | .at]')"
@@ -498,8 +506,8 @@ FINDING=F1 campaign 9
 assert_once happy
 r="$(effects_once)"
 [ "$(finish_verdict)" = '"GO"' ] || fail "happy path must finish GO: $(finish_verdict) $(dq '[.[]|select(.type=="finish")]')"
-jq -e '.sends == 3 and .markers == 2 and .terminal == 1 and .tasks == 1' <<<"$r" >/dev/null \
-  || fail "happy path effects (root, sheet, verdict + comment + issue + finish + critic): $r"
+jq -e '.sends == 4 and .markers == 2 and .terminal == 1 and .tasks == 1' <<<"$r" >/dev/null \
+  || fail "happy path effects (root, sheet, call, verdict + comment + issue + finish + critic): $r"
 [ "$(jq -r '.prs["7"].state' "$C/fake/gh.json")" = CLOSED ] || fail "a freeze PR is closed after finish"
 [ "$(printf '%s ' "${WAKES[@]}")" = "intake lanes preliminary synthesis " ] \
   || fail "owner wakes must be intake, lanes, preliminary, synthesis in order, once each: ${WAKES[*]}"
@@ -508,7 +516,9 @@ import json, os, sys
 fake, run = sys.argv[1], sys.argv[2]
 msgs = sorted(json.load(open(os.path.join(fake, "enqueue.json")))["messages"].values(), key=lambda m: m["seq"])
 assert all(m["threadKey"] == run and m["to"] == "campaign-room" for m in msgs), "threadKey = runId, one destination"
-root, sheet, verdict = msgs[0], msgs[1], msgs[2]
+root, sheet, call, verdict = msgs
+assert "own-findings.json" in root["text"] and "Deadline" not in root["text"], root["text"]
+assert "all 2 checks of this run are in" in call["text"], call["text"]
 assert "checkout button" in root["text"] and "checkout-390" in root["text"], root["text"]
 assert sheet["files"] and not sheet["text"].strip(), "the sheet is a separate attachment-only row"
 assert "Safe to ship" in verdict["text"] and "GO" not in verdict["text"].replace("GO", "", 0) or True
@@ -689,7 +699,7 @@ if smoke_case 5c-late-disposition; then
 # good (PR #1066 round 1).
 new_case late-disposition
 STALL=30 LATE_DISPOSITION=4 DEADLINE=2026-09-18T10:25:00Z campaign 8
-late_disposition_finished "late disposition" 2026-09-18T10:25:00Z 2026-09-18T10:40:00Z
+late_disposition_finished "late disposition" 2026-09-18T10:25:00Z 2026-09-18T10:40:00Z "checks not finished (A1, B1)"
 [ "$(jq -s '[.[] | select(.tool=="gate" and .op=="challenger-timeout")] | length' "$FAKE_LOG")" = 0 ] \
   || fail "late disposition: a timeout the disposition had already answered was sent to the gate"
 unset STALL LATE_DISPOSITION DEADLINE
@@ -1424,19 +1434,19 @@ cite() { # <file> <line> <literal substring the cited line must contain>
     || fail "controller-owner-router.md cites $1:$2 for \"$3\", but that line is: ${got:-<absent>}"
 }
 ROUTER="$SCRIPT_DIR/../references/controller-owner-router.md"
-for c in 'smoke-pr-gate.sh:5737' 'smoke-campaign-controller.py:1805-1807' \
-         'smoke-run-scaffold.sh:270-272' 'smoke-campaign-controller.py:1794-1804'; do
+for c in 'smoke-pr-gate.sh:5741' 'smoke-campaign-controller.py:1834-1836' \
+         'smoke-run-scaffold.sh:270-272' 'smoke-campaign-controller.py:1823-1833'; do
   grep -Fq "$c" "$ROUTER" || fail "router doc no longer cites $c"
 done
-cite smoke-pr-gate.sh 5737 'OWNER_TOKEN="$(new_owner_token'
-cite smoke-pr-gate.sh 5766 'lease_acquire "$RUN_ID" "$OWNER_TOKEN"'
-cite smoke-pr-gate.sh 5771 'bind_pr_authority "$W_PR" "$RUN_ID" "$OWNER_TOKEN"'
-cite smoke-pr-gate.sh 5819 '.activeLeaseOwner=$owner'
+cite smoke-pr-gate.sh 5741 'OWNER_TOKEN="$(new_owner_token'
+cite smoke-pr-gate.sh 5770 'lease_acquire "$RUN_ID" "$OWNER_TOKEN"'
+cite smoke-pr-gate.sh 5775 'bind_pr_authority "$W_PR" "$RUN_ID" "$OWNER_TOKEN"'
+cite smoke-pr-gate.sh 5823 '.activeLeaseOwner=$owner'
 cite smoke-run-scaffold.sh 271 '[ "$owner" = "$DEFAULT_OWNER" ]'
 cite smoke-run-scaffold.sh 710 'adds NO new authority check of its own'
-cite smoke-campaign-controller.py 1750 'def _owner_wake'
-cite smoke-campaign-controller.py 1800 'os.unlink("brief-{}.ack"'
-cite smoke-campaign-controller.py 1805 'if c.get("wake"):'
+cite smoke-campaign-controller.py 1779 'def _owner_wake'
+cite smoke-campaign-controller.py 1829 'os.unlink("brief-{}.ack"'
+cite smoke-campaign-controller.py 1834 'if c.get("wake"):'
 
 
 fi
@@ -1595,6 +1605,7 @@ if smoke_case 20-pair-identity; then
 # Driven through the real barrier, with the owner acking every brief exactly as
 # the router does -- so the only way it hears about this is a re-offer.
 new_case ctl-go-without-pair-identity
+GATE_CLOCK=1  # past 11:30 the run lives on the checks' own limit
 PAIR_REQUIRED=1 NO_IDENTITY=1 campaign 8
 [ -e "$R/synthesis.json" ] && jq -e '.verdict == "GO"' "$R/synthesis.json" >/dev/null \
   || fail "pair-identity: precondition -- the owner never reached a GO synthesis"
@@ -1652,9 +1663,12 @@ mv "$R/.contract.tmp" "$R/completion-contract.json"
 marker A1 2 pass; marker B1 3 pass
 pair check "$R" lanes-rerun-end >/dev/null 2>&1 || fail "pair-identity(late): precondition -- the re-run check was not ok"
 synthesis GO '.laneGenerations = {A1:2, B1:3}'
+NO_IDENTITY=1 REVIEWS='[{"lane":"A1","generation":2,"status":"supported"},{"lane":"B1","generation":3,"status":"supported"}]' \
+  parent_conclusions
 for n in 13 14 15 16; do
   world "$n"; inputs_from_fakes; step_ok "$(tick_time "$n")"
 done
+GATE_CLOCK=""
 [ "$(finish_verdict)" = '"GO"' ] \
   || fail "pair-identity(late): redispatched lanes on the frozen pair did not let the GO through: $(finish_verdict) $STEP_OUT"
 [ ! -e "$R/controller/barrier-lanes.json" ] \
@@ -1667,12 +1681,12 @@ fi
 # really sat in that phase, and the gate's own terminal call proves the fire
 # after the deadline reached the check.
 DL=2026-09-18T10:25:00Z
-timed_out() { # label
+timed_out() { # label [what the run still waited for]
   [ "$(finish_verdict)" = '"BLOCKED"' ] || fail "$1: no BLOCKED finish -- the run holds its slot: $(finish_verdict) $STEP_OUT"
   jr '[.[] | select(.kind=="gate" and .state=="done") | .slot] == ["challenger-timeout"]' | grep -qx true \
     || fail "$1: the terminal verb is challenger-timeout, exactly once: $(jr '[.[] | select(.kind=="gate")]')"
   dq '[.[] | select(.type=="finish")] | last | .failedChecks
-      == ["challenger-timeout: no disposition by '"$DL"'"]' | grep -qx true \
+      == ["challenger-timeout: '"${2:-no disposition}"' by '"$DL"'"]' | grep -qx true \
     || fail "$1: the verdict names the missed deadline and nothing else: $(dq '[.[]|select(.type=="finish")]|last')"
   [ "$(jq -r '.prs["7"].state' "$C/fake/gh.json")" = CLOSED ] || fail "$1: the freeze PR is closed after the timeout"
   assert_once "$1"
@@ -1927,6 +1941,8 @@ OWNER_DISPATCH=1 SETTLE=intake NO_CHALLENGER=1 STALL=1 DEADLINE="$DL" campaign 7
 phase_waited "challenger-deadline(lanes unsettled)" lanes 2026-09-18T10:40:00Z
 timed_out "challenger-deadline(lanes unsettled)"
 [ -e "$R/markers/B1.json" ] || fail "challenger-deadline(f): precondition -- the lanes evidence is complete"
+jr '[.[] | select(.kind=="send" and .slot=="evidence" and .state=="delivered")] | length == 1' | grep -qx true \
+  || fail "challenger-deadline(f): the challenger was not called although the last check is in"
 
 # g) phase-dispatch: the preliminary is written but its owner never settles.
 new_case deadline-preliminary-unsettled
@@ -2140,44 +2156,50 @@ SMOKE_GATE_CLAIMANT=controller python3 "$FAKES" gate challenger-timeout "$RUN" "
 #     on that clock, so the fake answers `deadline-passed` there and the
 #     provisional deadline stands, silently.
 fi
+deadline_starts() { jq -sc '[.[] | select(.tool=="gate" and .argv[0]=="challenger-start") | .argv[3:]]' "$FAKE_LOG"; }
+thread_posts() { # slot: how many messages went out for it
+  jq -r --arg k "$(key "$RUN" send "$1")" '[.messages | keys[] | select(startswith($k))] | length' "$C/fake/enqueue.json" 2>/dev/null || echo 0
+}
 if smoke_case 24-challenger-start; then
-new_case challenger-start-at-root
+new_case challenger-start-at-evidence
 C1_DL="$(date -u -d "@$(( $(date -u +%s) + 1800 ))" +'%Y-%m-%dT%H:%M:%SZ')"
 claim "$C1_DL"; wake_json
-ticks 0 9
-[ "$(jq -s '[.[] | select(.tool=="gate" and .argv[0]=="challenger-start")] | length' "$FAKE_LOG")" = 1 ] \
-  || fail "c1: challenger-start runs once, before the root post: $(jq -sc '[.[]|select(.tool=="gate")|.argv[0]]' "$FAKE_LOG")"
+C1_FROM="$(date -u +%s)"
+ticks 0 2
+# The root post gives the checks their limit and names no time for the challenger.
+[ "$(deadline_starts)" = '[["--root"]]' ] || fail "c1: the root moves the deadline once: $(deadline_starts)"
+jq -e '.challengerStartedAt == null' "$C/state/pr-$PR-state.json" >/dev/null || fail "c1: the root post started the challenger's window"
+[ "$(date -u -d "$(jq -r '.challengerDeadline' "$C/state/pr-$PR-state.json")" +%s)" -ge $(( C1_FROM + 43200 )) ] \
+  || fail "c1: the checks did not get their limit at the root post: $(jq -r '.challengerDeadline' "$C/state/pr-$PR-state.json")"
+[ "$(thread_posts evidence)" = 0 ] || fail "c1: the challenger was called before the last check"
+ticks 3 9
+[ "$(deadline_starts)" = '[["--root"],[]]' ] || fail "c1: the last check starts the challenger's window once: $(deadline_starts)"
 C1_NEW="$(jq -r '.challengerDeadline' "$C/state/pr-$PR-state.json")"
-[ "$(jq -r '.challengerStartedAt // empty' "$C/state/pr-$PR-state.json")" != "" ] && [[ "$C1_NEW" > "$C1_DL" ]] \
-  || fail "c1: the gate's deadline was not re-anchored past the claim-time one ($C1_DL -> $C1_NEW)" 
-C1_WHEN="$(python3 -c 'import datetime,sys; d=datetime.datetime.strptime(sys.argv[1],"%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=datetime.timezone.utc); print(d.astimezone().strftime("%a %H:%M %Z"))' "$C1_NEW")"
-jq -e --arg w "Deadline $C1_WHEN." '[.messages[] | select(.text | startswith("**Smoke campaign started"))] | length == 1 and (.[0].text | contains($w))' \
-  "$C/fake/enqueue.json" >/dev/null || fail "c1: the root post does not name the re-anchored deadline ($C1_WHEN)"
+C1_SPAN="$(( $(date -u -d "$C1_NEW" +%s) - $(date -u -d "$(jq -r '.challengerStartedAt' "$C/state/pr-$PR-state.json")" +%s) ))"
+[ "$C1_SPAN" = 5400 ] || fail "c1: the window is not 90 minutes from the call: $C1_SPAN"
+jq -e '[.messages[] | select(.text | contains("all 2 checks of this run are in"))]
+  | length == 1 and (.[0].text | contains("within 90 minutes of this message'"'"'s delivery"))' "$C/fake/enqueue.json" >/dev/null \
+  || fail "c1: one post calls the challenger and says how long it has: $(jq -c '[.messages[].text]' "$C/fake/enqueue.json")"
 certified_go c1
 
 # c2) A challenger-start that decides nothing -- the gate cannot reach its
 #     lease store (a blind refusal), or its lock is busy -- defers the root
-#     post a fire instead of sending it on the claim-time deadline for good.
-#     The blind refusal raises one alarm; the start that succeeds a fire later
-#     anchors the deadline the root post then names.
+#     post a fire. The blind refusal raises one alarm.
 new_case challenger-start-transient
 C2_DL="$(date -u -d "@$(( $(date -u +%s) + 1800 ))" +'%Y-%m-%dT%H:%M:%SZ')"
-jq -cn '{"gate:challenger-start":["refuse-code:lease-unavailable","fail-before"]}' >"$C/fake/faults.json"
+# The last two: a lapsed lease, which the next poll reclaims, and a write that
+# failed. The root would otherwise leave the checks the claim's few minutes.
+jq -cn '{"gate:challenger-start":["refuse-code:lease-unavailable","fail-before","refuse-code:lease-lapsed","refuse"]}' >"$C/fake/faults.json"
 claim "$C2_DL"; wake_json
-ticks 0 11
-[ "$(jq -s '[.[] | select(.tool=="gate" and .argv[0]=="challenger-start")] | length' "$FAKE_LOG")" = 3 ] \
-  || fail "c2: challenger-start is retried until it answers: $(jq -sc '[.[]|select(.tool=="gate")|.argv[0]]' "$FAKE_LOG")"
+ticks 0 13
+[ "$(deadline_starts)" = '[["--root"],["--root"],["--root"],["--root"],["--root"],[]]' ] \
+  || fail "c2: the root's move is retried until it answers: $(deadline_starts)"
 [ "$(dq '[.[] | select(.reason=="challenger-start could not act yet; root post deferred") | .at]')" \
-  = '["2026-09-18T10:20:00Z","2026-09-18T10:30:00Z"]' ] \
-  || fail "c2: the root waits exactly the two fires the gate decided nothing: $(dq '[.[]|select(.type=="wait")|{at,reason}]')"
-[ "$(jr '[.[] | select(.kind=="send" and .slot=="root") | .at] | first')" = '"2026-09-18T10:40:00Z"' ] \
+  = '["2026-09-18T10:20:00Z","2026-09-18T10:30:00Z","2026-09-18T10:40:00Z","2026-09-18T10:50:00Z"]' ] \
+  || fail "c2: the root waits exactly the four fires the gate decided nothing: $(dq '[.[]|select(.type=="wait")|{at,reason}]')"
+[ "$(jr '[.[] | select(.kind=="send" and .slot=="root") | .at] | first')" = '"2026-09-18T11:00:00Z"' ] \
   || fail "c2: the root first goes out on the fire the start succeeds: $(jr '[.[]|select(.kind=="send" and .slot=="root")]')"
 one_alarm c2 "alarm:gate-blind:challenger-start"
-C2_NEW="$(jq -r '.challengerDeadline' "$C/state/pr-$PR-state.json")"
-[[ "$C2_NEW" > "$C2_DL" ]] || fail "c2: the deadline was not re-anchored ($C2_DL -> $C2_NEW)"
-C2_WHEN="$(python3 -c 'import datetime,sys; d=datetime.datetime.strptime(sys.argv[1],"%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=datetime.timezone.utc); print(d.astimezone().strftime("%a %H:%M %Z"))' "$C2_NEW")"
-jq -e --arg w "Deadline $C2_WHEN." '[.messages[] | select(.text | startswith("**Smoke campaign started"))] | length == 1 and (.[0].text | contains($w))' \
-  "$C/fake/enqueue.json" >/dev/null || fail "c2: the root post does not name the re-anchored deadline ($C2_WHEN)"
 certified_go c2
 
 # c3) The claim-time deadline bounds that wait. The root's first attempt, at
@@ -2204,7 +2226,7 @@ ticks 0 3
 fi
 
 # c4) The window starts at DELIVERY, not at a send that did not land. The
-#     root's first attempt comes back with a failed receipt; the retry is armed
+#     evidence post's first attempt comes back with a failed receipt; the retry is armed
 #     again before it goes out, and once its receipt is in, the gate's start is
 #     confirmed at the delivery time that receipt carries -- once, never asked
 #     again on later fires.
@@ -2215,46 +2237,46 @@ start_calls() { # arm|confirm
     jq -s '[.[] | select(.tool=="gate" and .argv[0]=="challenger-start" and .argv[3]=="--delivered")] | length' "$FAKE_LOG"
   fi
 }
-root_message_at() { # attempt
-  jq -r --arg m "$(key "$RUN" send root)#$1" '.messages[$m].at // empty' "$C/fake/enqueue.json"
+call_message_at() { # attempt
+  jq -r --arg m "$(key "$RUN" send evidence)#$1" '.messages[$m].at // empty' "$C/fake/enqueue.json"
 }
 if smoke_case 26-challenger-start-delivery; then
 new_case challenger-start-at-delivery
 C4_DL="$(date -u -d "@$(( $(date -u +%s) + 5000 ))" +'%Y-%m-%dT%H:%M:%SZ')"
 claim "$C4_DL"; wake_json
-RECEIPT_TIMES=1 FAIL_RECEIPTS="$(key "$RUN" send root)#1" ticks 0 11
-[ "$(jr '[.[] | select(.kind=="send" and .slot=="root" and .state=="failed")] | length')" = 1 ] \
-  || fail "c4: precondition -- the root's first attempt failed: $(jr '[.[]|select(.kind=="send" and .slot=="root")|{at,state,attempt}]')"
-[ "$(start_calls arm)" = 2 ] || fail "c4: each attempt of the root is armed, the retry included: $(jq -sc '[.[]|select(.tool=="gate")|.argv]' "$FAKE_LOG")"
-C4_AT="$(root_message_at 2)"
-[ -n "$C4_AT" ] || fail "c4: precondition -- the root's second attempt was enqueued"
-[ "$(start_calls confirm)" = 1 ] || fail "c4: the delivered root confirms the start exactly once: $(jq -sc '[.[]|select(.tool=="gate")|.argv]' "$FAKE_LOG")"
+RECEIPT_TIMES=1 FAIL_RECEIPTS="$(key "$RUN" send evidence)#1" ticks 0 11
+[ "$(jr '[.[] | select(.kind=="send" and .slot=="evidence" and .state=="failed")] | length')" = 1 ] \
+  || fail "c4: precondition -- the post's first attempt failed: $(jr '[.[]|select(.kind=="send" and .slot=="evidence")|{at,state,attempt}]')"
+[ "$(start_calls arm)" = 2 ] || fail "c4: each attempt of the post is armed, the retry included: $(jq -sc '[.[]|select(.tool=="gate")|.argv]' "$FAKE_LOG")"
+C4_AT="$(call_message_at 2)"
+[ -n "$C4_AT" ] || fail "c4: precondition -- the post's second attempt was enqueued"
+[ "$(start_calls confirm)" = 1 ] || fail "c4: the delivered post confirms the start exactly once: $(jq -sc '[.[]|select(.tool=="gate")|.argv]' "$FAKE_LOG")"
 jq -se --arg at "$C4_AT" '[.[] | select(.tool=="gate" and .argv[3]=="--delivered")][0].argv[4] == $at' "$FAKE_LOG" >/dev/null \
   || fail "c4: the confirm carries the delivered attempt's receipt time ($C4_AT): $(jq -sc '[.[]|select(.tool=="gate" and .argv[3]=="--delivered")|.argv]' "$FAKE_LOG")"
 C4_WANT="$(date -u -d "@$(( $(date -u -d "$C4_AT" +%s) + 5400 ))" +'%Y-%m-%dT%H:%M:%SZ')"
 jq -e --arg at "$C4_AT" --arg d "$C4_WANT" \
   '.challengerStartedAt == $at and .challengerProvisionalDeadline == null and .challengerDeadline == $d' \
   "$C/state/pr-$PR-state.json" >/dev/null \
-  || fail "c4: the challenger's window runs from the root's delivery ($C4_AT -> $C4_WANT): $(jq -c '{challengerStartedAt,challengerDeadline,challengerProvisionalDeadline}' "$C/state/pr-$PR-state.json")"
-[ "$(jr '[.[] | select(.kind=="send" and .slot=="root") | .detail.challengerStart // empty]')" = '["confirmed"]' ] \
-  || fail "c4: the confirm is journaled on the root obligation: $(jr '[.[]|select(.kind=="send" and .slot=="root")|.detail]')"
-# Not certified_go: its exactly-once check counts the root's two attempts.
+  || fail "c4: the challenger's window runs from the post's delivery ($C4_AT -> $C4_WANT): $(jq -c '{challengerStartedAt,challengerDeadline,challengerProvisionalDeadline}' "$C/state/pr-$PR-state.json")"
+[ "$(jr '[.[] | select(.kind=="send" and .slot=="evidence") | .detail.challengerStart // empty]')" = '["confirmed"]' ] \
+  || fail "c4: the confirm is journaled on the post's obligation: $(jr '[.[]|select(.kind=="send" and .slot=="evidence")|.detail]')"
+# Not certified_go: its exactly-once check counts the post's two attempts.
 [ "$(finish_verdict)" = '"GO"' ] && [ "$(jq -r '.completedVerdict' "$C/state/pr-$PR-state.json")" = GO ] \
   || fail "c4: the run certifies GO through finish: $(finish_verdict)"
 
-# c5) A confirm the gate cannot decide (blind) holds nothing -- the root is
+# c5) A confirm the gate cannot decide (blind) holds nothing -- the post is
 #     already out -- and is asked again next fire with the SAME delivery time,
 #     so waiting costs the challenger nothing. One alarm.
 new_case challenger-confirm-blind
 C5_DL="$(date -u -d "@$(( $(date -u +%s) + 5000 ))" +'%Y-%m-%dT%H:%M:%SZ')"
-jq -cn '{"gate:challenger-start":["pass","refuse-code:lease-unavailable"]}' >"$C/fake/faults.json"
+jq -cn '{"gate:challenger-start":["pass","pass","refuse-code:lease-unavailable"]}' >"$C/fake/faults.json"
 claim "$C5_DL"; wake_json
 RECEIPT_TIMES=1 ticks 0 11
 [ "$(start_calls confirm)" = 2 ] || fail "c5: a blind confirm is asked again: $(jq -sc '[.[]|select(.tool=="gate")|.argv]' "$FAKE_LOG")"
-C5_AT="$(root_message_at 1)"
+C5_AT="$(call_message_at 1)"
 jq -se --arg at "$C5_AT" '[.[] | select(.tool=="gate" and .argv[3]=="--delivered") | .argv[4]] == [$at, $at]' "$FAKE_LOG" >/dev/null \
-  || fail "c5: both confirms carry the root's delivery time ($C5_AT)"
-[ "$(dq '[.[] | select(.reason=="challenger-start could not confirm the delivered root yet")] | length')" = 1 ] \
+  || fail "c5: both confirms carry the post's delivery time ($C5_AT)"
+[ "$(dq '[.[] | select(.reason=="challenger-start could not confirm the delivered post yet")] | length')" = 1 ] \
   || fail "c5: one journaled wait for the blind confirm: $(dq '[.[]|select(.type=="wait")|{at,reason}]')"
 ! dq '[.[] | select(.reason=="challenger-start could not act yet; root post deferred")] | length > 0' | grep -qx true \
   || fail "c5: a confirm never defers anything"
@@ -2268,12 +2290,12 @@ certified_go c5
 #     deadline stands.
 new_case challenger-confirm-refused
 C6_DL="$(date -u -d "@$(( $(date -u +%s) + 5000 ))" +'%Y-%m-%dT%H:%M:%SZ')"
-jq -cn '{"gate:challenger-start":["pass","refuse-code:deadline-passed"]}' >"$C/fake/faults.json"
+jq -cn '{"gate:challenger-start":["pass","pass","refuse-code:deadline-passed"]}' >"$C/fake/faults.json"
 claim "$C6_DL"; wake_json
 RECEIPT_TIMES=1 ticks 0 11
 [ "$(start_calls confirm)" = 1 ] || fail "c6: a refused confirm is not asked again: $(jq -sc '[.[]|select(.tool=="gate")|.argv]' "$FAKE_LOG")"
-[ "$(jr '[.[] | select(.kind=="send" and .slot=="root") | .detail.challengerStart // empty]')" = '["deadline-passed"]' ] \
-  || fail "c6: the refusal is journaled on the root obligation: $(jr '[.[]|select(.kind=="send" and .slot=="root")|.detail]')"
+[ "$(jr '[.[] | select(.kind=="send" and .slot=="evidence") | .detail.challengerStart // empty]')" = '["deadline-passed"]' ] \
+  || fail "c6: the refusal is journaled on the post's obligation: $(jr '[.[]|select(.kind=="send" and .slot=="evidence")|.detail]')"
 jq -e '.challengerProvisionalDeadline != null' "$C/state/pr-$PR-state.json" >/dev/null \
   || fail "c6: the armed start stands"
 certified_go c6
@@ -2829,14 +2851,15 @@ jr '[.[] | select(.kind=="gate" and .state=="failed_terminal")] | length == 0' |
 unset SMOKE_GATE_HOLD_FILE
 
 fi
-# --- 30. no lane finished by the deadline and the challenger filed ---------------
+# --- 30. no lane finished and nobody works on one -------------------------------
 # smoke-controller-reclaim-loop.test.sh replays the incident through the real
-# gate. This is the decision itself, row by row: `no-lane-work` needs a filed
-# disposition, a passed deadline, no marker, and positive evidence that nothing
-# is running. Anything short of that keeps the slot.
-no_lane_row() { # name ends|keeps
+# gate. This is the decision itself, row by row. After the root post
+# `no-lane-work` needs 90 minutes since the lanes step began, no marker, and
+# positive evidence that nothing is running; before it, a filed disposition and
+# the claim's own deadline. Anything short of that keeps the slot.
+no_lane_row() { # name ends|keeps [last tick]
   new_case "no-lane-$1"
-  LATE_DISPOSITION=2 STALL=30 DEADLINE="${DEADLINE:-2026-09-18T10:25:00Z}" campaign 10
+  LATE_DISPOSITION="${LATE_DISPOSITION-2}" STALL=60 DEADLINE="${DEADLINE:-2999-01-01T00:00:00Z}" campaign "${3:-16}"
   if [ "$2" = ends ]; then
     [ "$(finish_verdict)" = '"BLOCKED"' ] || fail "no-lane-$1: ends BLOCKED: $(finish_verdict) $(jr '[.[]|select(.kind=="gate")]')"
     jr '[.[] | select(.kind=="gate" and .state=="done") | .slot] == ["finish"]' | grep -qx true \
@@ -2850,26 +2873,227 @@ no_lane_row() { # name ends|keeps
     jq -e --arg run "$RUN" '.activeRunId == $run' "$C/state/pr-$PR-state.json" >/dev/null || fail "no-lane-$1: keeps its slot"
   fi
 }
-for row in blocked-owner-running clear-owner-settled clear-owner-running clear-status-unreadable clear-brief-route \
+BEFORE_ROOT=2026-09-18T10:25:00Z
+for row in blocked-owner-running clear-owner-settled unfiled-owner-settled clear-owner-running clear-status-unreadable clear-brief-route \
     blocked-with-marker blocked-before-deadline blocked-no-contract clear-no-contract; do
   smoke_case "30-no-lane-$row" || continue
   case "$row" in
     blocked-owner-running)   OWNER_DISPATCH=1 SETTLE=intake LATE_CONCLUSION=BLOCKED no_lane_row "$row" ends ;;
-    clear-owner-settled)
-      # The lanes owner is admitted at 10:30, before this deadline, and settles.
-      OWNER_DISPATCH=1 SETTLE="intake lanes" STOPPED_OWNER=4 DEADLINE=2026-09-18T10:35:00Z LATE_CONCLUSION=CLEAR \
-        no_lane_row "$row" ends ;;
+    clear-owner-settled)     OWNER_DISPATCH=1 SETTLE="intake lanes" STOPPED_OWNER=4 LATE_CONCLUSION=CLEAR no_lane_row "$row" ends ;;
+    unfiled-owner-settled)   OWNER_DISPATCH=1 SETTLE="intake lanes" STOPPED_OWNER=4 LATE_DISPOSITION= no_lane_row "$row" ends ;;
     clear-owner-running)     OWNER_DISPATCH=1 SETTLE=intake LATE_CONCLUSION=CLEAR no_lane_row "$row" keeps ;;
     clear-status-unreadable)
-      OWNER_DISPATCH=1 SETTLE="intake lanes" STOPPED_OWNER=4 DEADLINE=2026-09-18T10:35:00Z LATE_CONCLUSION=CLEAR \
-        STATUS_UNREADABLE_AT=4 no_lane_row "$row" keeps ;;
+      OWNER_DISPATCH=1 SETTLE="intake lanes" STOPPED_OWNER=4 LATE_CONCLUSION=CLEAR STATUS_UNREADABLE_AT=4 \
+        no_lane_row "$row" keeps ;;
     clear-brief-route)       LATE_CONCLUSION=CLEAR no_lane_row "$row" keeps ;;
     blocked-with-marker)     OWNER_DISPATCH=1 SETTLE=intake ONE_MARKER=1 LATE_CONCLUSION=BLOCKED no_lane_row "$row" keeps ;;
-    blocked-before-deadline) OWNER_DISPATCH=1 SETTLE=intake DEADLINE=2026-09-18T14:00:00Z LATE_CONCLUSION=BLOCKED no_lane_row "$row" keeps ;;
-    blocked-no-contract)     NO_CONTRACT=1 LATE_CONCLUSION=BLOCKED no_lane_row "$row" ends ;;
-    clear-no-contract)       NO_CONTRACT=1 LATE_CONCLUSION=CLEAR no_lane_row "$row" keeps ;;
+    blocked-before-deadline) OWNER_DISPATCH=1 SETTLE=intake LATE_CONCLUSION=BLOCKED no_lane_row "$row" keeps 9 ;;
+    blocked-no-contract)     NO_CONTRACT=1 DEADLINE="$BEFORE_ROOT" LATE_CONCLUSION=BLOCKED no_lane_row "$row" ends 10 ;;
+    clear-no-contract)       NO_CONTRACT=1 DEADLINE="$BEFORE_ROOT" LATE_CONCLUSION=CLEAR no_lane_row "$row" keeps 10 ;;
   esac
 done
+
+# --- 31. the challenger files once, after the last check -------------------------
+# On the gate's clock: the root goes out at 10:20, the call at 10:30.
+last_checks() { dq '[.[] | select(.type=="finish")] | last | .failedChecks'; }
+run_record() { # empty until the comment is out
+  [ ! -e "$C/fake/gh.json" ] || jq -r --arg m "Smoke verdict" '[.. | strings | select(contains($m))] | last // ""' "$C/fake/gh.json"
+}
+row() { jq -cn --arg l "$1" --argjson g "$2" --arg s "$3" '{lane:$l,generation:$g,status:$s}'; }
+filed_at() { touch -d "$1" "$R"/challenger/*; }
+taken() { # jq-test: the statuses in the version the controller holds
+  jr "[.[] | select(.kind==\"run\" and .slot==\"claim\") | .detail.filing | select(.)] | last | .lanes | map(.status) | length == 2 and $1" | grep -qx true
+}
+filing_refused() { # why: the log says a filing is there and why it doesn't count
+  dq '[.[] | select(.reason=="the challenger'"'"'s filing does not count") | .why] | unique' | jq -e --arg why "$1" '. == [$why]' >/dev/null \
+    || fail "31: the log does not say why the filing does not count: $(dq '[.[]|select(.type=="log")|{at,reason,why}]')"
+}
+blocked_on() { # label failed-check
+  [ "$(finish_verdict)" = '"BLOCKED"' ] && [ "$(last_checks)" = "[\"$2\"]" ] || fail "31: $1: $(finish_verdict) $(last_checks)"
+}
+GATE_CLOCK=1
+if smoke_case 31-hung-check; then
+# One of two checks never finishes. The checks' limit ends the run whether the
+# challenger filed or not, and the record says what nobody looked at twice.
+export SMOKE_GATE_LANES_TIMEOUT_SECONDS=2400
+new_case hung-check-unfiled
+ONE_MARKER=1 STALL=60 campaign 8
+blocked_on "a hung check did not end the run at the checks' limit" "challenger-timeout: checks not finished (B1) by 2026-09-18T11:00:00Z"
+[ "$(thread_posts evidence)" = 0 ] || fail "31: the challenger was called although a check is open"
+run_record | grep -q -- '- No second look: A1, B1\. That says nothing about the build\.' \
+  || fail "31: the record does not name the checks without a second look: $(run_record)"
+new_case hung-check-filed
+ONE_MARKER=1 STALL=60 LATE_DISPOSITION=3 LATE_CONCLUSION=CLEAR campaign 8
+blocked_on "an early filing kept a run with a hung check open" "lanes-timeout: checks not finished (B1) by 2026-09-18T11:00:00Z"
+unset SMOKE_GATE_LANES_TIMEOUT_SECONDS
+fi
+if smoke_case 31-second-look; then
+# Each check without a `supported` row needs an answer in the synthesis' gaps.
+new_case second-look-unproven
+REVIEWS="[$(row A1 1 supported),$(row B1 2 unproven)]" campaign 9
+blocked_on "an unproven check passed unanswered" "gap: lane B1 is unproven by the challenger with no closed disposition"
+new_case second-look-contradiction
+REVIEWS="[$(row A1 1 supported),$(row B1 2 disputed),$(row B1 2 supported)]" campaign 9
+blocked_on "a second row hid the first one's doubt" "gap: lane B1 is disputed by the challenger with no closed disposition"
+new_case second-look-answered
+REVIEWS="[$(row A1 1 supported),$(row B1 2 unproven)]" SYN_MERGE='.gaps=[{lane:"B1",disposition:"not-blocking:no money at stake"}]' campaign 9
+[ "$(finish_verdict)" = '"GO"' ] || fail "31: an answered gap did not clear: $(last_checks)"
+# A filing that leaves a check out waits for the rest until the deadline. A row
+# for an older generation judged evidence that was redone since.
+new_case second-look-partial
+claim; wake_json
+REVIEWS="[$(row A1 1 supported),$(row B1 1 supported)]" ticks 0 11
+[ "$(jq -r '.challengerDeadline' "$C/state/pr-$PR-state.json")" = 2026-09-18T12:00:00Z ] || fail "31: precondition -- the challenger's deadline"
+dq '[.[] | select(.reason=="the challenger has not filed on every check") | .unseen] | length > 0 and all(. == ["B1"])' | grep -qx true \
+  || fail "31: a partial filing did not wait for the rest: $(dq '[.[]|select(.type=="wait")|{at,reason}]')"
+[ "$(finish_verdict)" = null ] || fail "31: concluded before the challenger's deadline: $(last_checks)"
+ticks 12 14
+blocked_on "past the deadline the missing check is not a gap" "gap: lane B1 is unchallenged by the challenger with no closed disposition"
+fi
+if smoke_case 31-receipt; then
+# The call's receipt is read on every fire. One that lands after a GO was
+# frozen settles it ...
+new_case receipt-after-go
+claim; wake_json
+MISSING_RECEIPTS="$(key "$RUN" send evidence)" ticks 0 8
+jr '[.[] | select(.kind=="verdict") | .detail.verdict] == ["GO"]' | grep -qx true || fail "31: precondition -- a GO waits for the receipt"
+[ "$(finish_verdict)" = null ] || fail "31: a GO without the call's receipt"
+ticks 9 11
+certified_go 31-receipt-after-go
+# ... and one that lands as the armed deadline passes moves that deadline
+# before anything acts on it, also when the gate needs a second try.
+new_case receipt-at-the-deadline
+claim; wake_json
+jq -cn '{"gate:challenger-start":["pass","pass","refuse-code:lease-lapsed"]}' >"$C/fake/faults.json"
+NO_CHALLENGER=1 MISSING_RECEIPTS="$(key "$RUN" send evidence)" ticks 0 11
+NO_CHALLENGER=1 RECEIPT_TIMES=1 RECEIPT_AT=2026-09-18T10:50:00Z ticks 12 13
+[ "$(jq -r '.challengerDeadline' "$C/state/pr-$PR-state.json")" = 2026-09-18T12:20:00Z ] || fail "31: the window does not run from the delivery"
+jr '[.[] | select(.kind=="verdict")] | length == 0' | grep -qx true || fail "31: timed out before the delivery was counted: $(jr '[.[]|select(.kind=="verdict")]')"
+NO_CHALLENGER=1 ticks 14 15
+blocked_on "a challenger that never files" "challenger-timeout: no disposition by 2026-09-18T12:20:00Z"
+fi
+if smoke_case 31-filing-in-time; then
+# The call goes out at 10:30, so the challenger has until 12:00. No fire runs
+# between 11:50 and 12:10. What counts is when both files were written.
+for at in 11:57 12:03; do
+  new_case "filed-at-${at/:/}"
+  claim; wake_json
+  NO_CHALLENGER=1 ticks 0 11
+  parent_conclusions; filed_at "2026-09-18T$at:00Z"
+  ticks 13 15
+  if [ "$at" = 11:57 ]; then certified_go "31-filed-at-$at"; else
+    blocked_on "a filing after the deadline counted" "challenger-timeout: no disposition by 2026-09-18T12:00:00Z"; fi
+done
+# Only the rows come late. Both files have to be there by the deadline.
+new_case rows-filed-late
+claim; wake_json
+NO_CHALLENGER=1 ticks 0 11
+parent_conclusions; filed_at 2026-09-18T11:57:00Z
+touch -d 2026-09-18T12:03:00Z "$R/challenger/challenge.complete.json"
+ticks 13 15
+blocked_on "rows written after the deadline counted" "challenger-timeout: no disposition by 2026-09-18T12:00:00Z"
+filing_refused "written at 2026-09-18T12:03:00Z, after the deadline 2026-09-18T12:00:00Z"
+# A timely filing without B1's row, completed after the deadline: the row does
+# not count, and the record keeps saying so.
+new_case completed-too-late
+claim; wake_json
+REVIEWS="[$(row A1 1 supported)]" ticks 0 11
+filing CLEAR "$SUPPORTED"; filed_at 2026-09-18T12:03:00Z
+ticks 13 15
+blocked_on "a row written after the deadline counted" "gap: lane B1 is unchallenged by the challenger with no closed disposition"
+run_record | grep -q -- '- No second look: B1\.' || fail "31: the record does not name the check: $(run_record)"
+fi
+if smoke_case 31-filing-corrected; then
+# The newest version written by the deadline counts, also over one that already
+# has a row for every check: a dispute that comes second still stops the GO ...
+new_case corrected-to-disputed
+claim; wake_json
+NO_CHALLENGER=1 ticks 0 4
+parent_conclusions; filed_at 2026-09-18T10:50:00Z
+NO_CHALLENGER=1 ticks 5 5
+taken "all(. == \"supported\")" || fail "31: precondition -- the first version was taken"
+filing CLEAR "[$(row A1 1 supported),$(row B1 2 disputed)]"; filed_at 2026-09-18T10:55:00Z
+ticks 6 9
+blocked_on "a dispute filed in time was ignored" "gap: lane B1 is disputed by the challenger with no closed disposition"
+# ... and a draft saved before the call doesn't stand for the answer to it.
+new_case draft-before-the-call
+claim; wake_json
+NO_CHALLENGER=1 ticks 0 2
+REVIEWS="[$(row A1 1 unproven),$(row B1 2 unproven)]" parent_conclusions; filed_at 2026-09-18T10:22:00Z
+NO_CHALLENGER=1 ticks 3 4
+taken "all(. == \"unproven\")" || fail "31: precondition -- the draft was taken"
+filing CLEAR "$SUPPORTED"; filed_at 2026-09-18T10:45:00Z
+ticks 5 9
+certified_go 31-draft-before-the-call
+fi
+if smoke_case 31-filing-binds; then
+# A filing for another run or another commit is no filing.
+for other in run sha; do
+  new_case "filing-of-another-$other"
+  claim; wake_json
+  if [ "$other" = run ]; then FILING_RUN=acme-pr-pr7-other ticks 0 14; else FILING_SHA="$SHA2" ticks 0 14; fi
+  [ -s "$R/challenger/challenge.complete.json" ] || fail "31: precondition -- a filing is on disk"
+  blocked_on "a filing of another $other counted" "challenger-timeout: no disposition by 2026-09-18T12:00:00Z"
+  if [ "$other" = run ]; then filing_refused "runId is acme-pr-pr7-other, not $RUN"; else filing_refused "sourceSha is $SHA2, not $SHA"; fi
+done
+fi
+if smoke_case 31-call-owed; then
+# The lease lapses when the call is due, and the filing and a GO synthesis are
+# already there. The call stays owed until the reclaim, then goes out once.
+new_case call-owed
+claim; wake_json
+jq -cn '{"gate:challenger-start":(["pass"] + [range(5) | "refuse-code:lease-lapsed"])}' >"$C/fake/faults.json"
+ticks 0 7
+jq -e '.verdict == "GO"' "$R/synthesis.json" >/dev/null || fail "31: precondition -- a GO synthesis is on disk"
+[ "$(thread_posts evidence)" = 0 ] || fail "31: precondition -- the call could not go out"
+jr '[.[] | select(.kind=="verdict")] | length == 0' | grep -qx true || fail "31: a GO was settled although the call is owed"
+ticks 8 11
+[ "$(thread_posts evidence)" = 1 ] || fail "31: the owed call did not go out once: $(thread_posts evidence)"
+certified_go 31-call-owed
+fi
+if smoke_case 31-record-is-fixed; then
+# The run times out in a fire with no time left to post. Rows that appear before
+# the next one writes the record change nothing in it.
+new_case record-is-fixed
+claim; wake_json
+NO_CHALLENGER=1 ticks 0 11
+fire_at 12 --deadline-epoch 1
+jr '[.[] | select(.kind=="verdict")] | length == 1' | grep -qx true || fail "31: precondition -- the timeout is frozen"
+[ -z "$(run_record)" ] || fail "31: precondition -- the comment is not out yet"
+parent_conclusions; filed_at 2026-09-18T11:57:00Z
+ticks 13 15
+run_record | grep -q -- '- No second look: A1, B1\.' || fail "31: the record followed a later write: $(run_record)"
+fi
+if smoke_case 31-redone-check; then
+# A check redone after the call has the checks' own limit, not the rest of the
+# challenger's window.
+new_case redone-check
+claim; wake_json
+NO_CHALLENGER=1 ticks 0 4
+[ "$(thread_posts evidence)" = 1 ] || fail "31: precondition -- the challenger was called"
+rm -f "$R/markers/B1.json"
+NO_CHALLENGER=1 STALL=60 ticks 5 14
+jr '[.[] | select(.kind=="verdict")] | length == 0' | grep -qx true || fail "31: a check under way was cut off: $(jr '[.[]|select(.kind=="verdict")]')"
+NO_CHALLENGER=1 ticks 15 17
+blocked_on "with the check back, the challenger's window is over" "challenger-timeout: no disposition by 2026-09-18T12:00:00Z"
+fi
+GATE_CLOCK=""
+if smoke_case 31-run-from-before; then
+# A run whose root post was written before this rule ends by the old one: no
+# call, no rows, and its first filing counts. Sent, or only journaled.
+for from in sent journaled; do
+  new_case "run-from-before-$from"
+  claim; wake_json
+  ticks 0 2
+  jr '[.[] | select(.kind=="send" and .slot=="root")] | length > 0' | grep -qx true || fail "31: precondition -- the root is out"
+  jq -c --arg from "$from" 'select($from == "sent" or .kind != "send" or .slot != "root" or .state == "intent")
+    | if .kind == "run" and .slot == "claim" then del(.detail.checksBy) else . end' "$C/out/journal.ndjson" >"$C/journal.old"
+  cat "$C/journal.old" >"$C/out/journal.ndjson"
+  REVIEWS='[]' ticks 3 9
+  [ "$(thread_posts evidence)" = 0 ] || fail "31: a run from before ($from) was called under the new rule"
+  certified_go "31-run-from-before-$from"
+done
+fi
 
 smoke_cases_done
 echo "smoke campaign controller live tests passed"

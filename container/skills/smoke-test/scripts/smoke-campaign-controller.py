@@ -79,9 +79,17 @@ keeps any other HUMAN_DECISION hold it finds (handoff.holdKept, alarmed as
 controller_hold_kept).
 
 challenger/challenge.complete.json dissent inventory (new contract, s2):
-  {..., disposition: CLEAR|<other>, dissents:[<id> | {id}]}
-  The authoritative list of dissent ids. Every id needs a closed disposition
-  in synthesis.dissents. A non-CLEAR challenger with no readable inventory
+  {..., disposition: CLEAR|<other>, dissents:[<id> | {id}],
+   runId, sourceSha, lanes:[{lane, generation?, status: supported|disputed|unproven}]}
+  `lanes` is the challenger's second look at every check, filed once the
+  `evidence` post says that the last one is in. A check without a row, or with
+  one for an older generation, is unchallenged. Each check that is not
+  `supported` needs a closed disposition in synthesis.gaps. Such a filing counts
+  if it names this runId and sourceSha and both challenger files were written
+  by the deadline; the controller journals it and judges by that copy. Until
+  the verdict is fixed, the newest such version counts.
+  `dissents` is the authoritative list of dissent ids. Every id needs a closed
+  disposition in synthesis.dissents. A non-CLEAR challenger with no readable inventory
   (absent, not a list, an empty or duplicate id) is BLOCKED: completeness
   cannot be established. Today's challenger writes only prose
   (challenger/disposition.md), so no historical run can reach GO past a
@@ -149,6 +157,7 @@ BUDGET_PER_FINGERPRINT = 2
 STEP_OUTCOMES = frozenset((None, "released", "held", "blind", "intake", "lanes", "preliminary",
                            "await_challenger", "synthesis", "verdict", "finished"))
 TERMINAL_VERBS = ("finish", "challenger-timeout")
+REVIEW_STATUSES = ("supported", "disputed", "unproven")
 # What each machine-readable gate refusal code means (smoke-pr-gate.sh: the
 # `challenger-timeout` code table above that verb, and the lease fence's
 # `lease-unavailable` and `lease-lapsed`, which it emits for every lifecycle
@@ -188,6 +197,9 @@ OWNER_STEP_SLA_SECONDS = 3600
 # hours. Its SLA stays under the gate's whole-run overrun alarm
 # (SMOKE_GATE_ACTIVE_STALE_SECONDS, 4 h), which remains the backstop.
 LANES_STEP_SLA_SECONDS = 10800
+# A run that no one works on, and none of whose lanes has finished, ends this
+# long after its lanes step began.
+IDLE_LANES_SECONDS = 5400
 
 
 def owner_step_sla(step):
@@ -967,8 +979,8 @@ OWNER_BRIEF = {
         "(the skill's machine-readable verdict file: your verdict, the frozen sourceSha, laneGenerations from the "
         "contract, `dataDate`: one line saying how recent the data behind the tested screens is, per the deployment's "
         "standing instructions, or that the run read no data, and a disposition for every confirmed finding, every "
-        "lane without a passing marker and every challenger dissent id -- leave one open rather than change the "
-        "verdict to fit). Write {run}/run-record.md "
+        "lane without a passing marker, every lane the challenger did not mark `supported` in its `lanes` rows and "
+        "every challenger dissent id -- leave one open rather than change the verdict to fit). Write {run}/run-record.md "
         "(the run record the controller posts as the PR comment: lane detail, design check, recovery history). Write "
         "{run}/controller/verdict-bullets.md: at most three plain-language bullets for the verdict post (what "
         "blocks or was proven; what was not challenged or not demonstrable; the next owner). Every confirmed "
@@ -1068,17 +1080,18 @@ class EffectLayer:
             return {"ok": True}
         return {"ok": False, "error": (doc or {}).get("error") or err or "rc={}".format(rc)}
 
-    def challenger_start(self, run_id, token, delivered_at=None):
-        """Live: anchor the challenger deadline to the root post
-        (smoke-pr-gate.sh challenger-start). Without `delivered_at` it ARMS the
-        start just before an attempt of the root goes out, so the post names
-        the deadline the challenger has; with it, it CONFIRMS the start at the
-        root's delivery time, after which the gate never moves it again. Not
-        an obligation: a repeat is answered from the gate's state, and any
-        failure leaves the deadline in force. Shadow is a no-op."""
+    def challenger_start(self, run_id, token, delivered_at=None, root=False):
+        """Live: move the run's deadline (smoke-pr-gate.sh challenger-start).
+        For the `root` post, to the checks' overall limit. For the `evidence`
+        post it ARMS the challenger's window just before an attempt goes out,
+        so the post names the deadline the challenger has; with `delivered_at`
+        it CONFIRMS the start at that post's delivery time, after which the
+        gate never moves it again. Not an obligation: a repeat is answered from
+        the gate's state, and any failure leaves the deadline in force. Shadow
+        is a no-op."""
         if self.mode != "live" or not token:
             return None
-        argv = self.gate + ["challenger-start", run_id, token]
+        argv = self.gate + ["challenger-start", run_id, token] + (["--root"] if root else [])
         if delivered_at:
             argv += ["--delivered", delivered_at]
         rc, out, err = self._run(argv, 20)
@@ -1137,7 +1150,7 @@ class EffectLayer:
         pr = detail.get("pr") or claim.get("pr") or self.ctl.gate.pr_for_run(run_id)
         sha = claim.get("sha") or detail.get("sha") or ""
         return {"pr": pr, "sha": sha, "token": detail.get("ownerToken"), "deadline": claim.get("deadline"),
-                "wake": detail.get("wake")}
+                "startedAt": claim.get("startedAt"), "wake": detail.get("wake")}
 
     def _run_dir(self, run_id):
         return os.path.join(self.ctl.args.run_root, run_id)
@@ -1187,8 +1200,6 @@ class EffectLayer:
         if slot == "root":
             summary = self._read_text(os.path.join(run, "controller", "root-summary.md"), 1500) or \
                 "What changed and what will be tested is in the run record."
-            deadline = parse_iso(c["deadline"])
-            when = deadline.astimezone().strftime("%a %H:%M %Z") if deadline else "the gate's deadline"
             lines = []
             critic, err = read_json_file(os.path.join(run, CRITIC_ARTIFACT))
             if not err and isinstance(critic, dict):
@@ -1197,10 +1208,24 @@ class EffectLayer:
                     open_issues, _ = self._open_issues(self.cfg["repo"])
                 lines = design_check_lines(critic, open_issues, self.cfg["repo"])
             design = "\n".join(lines) if lines else "- not in by the root post; see the run record"
-            text = ("**Smoke campaign started — {}**\n{}\n{} please challenge every declared lane once its evidence "
-                    "lands, and file your own disposition before reading the preliminary. Deadline {}. The frozen "
-                    "build identity and both preview hosts are in the run record.\nDesign check:\n{}\n{}").format(
-                pr_line, summary, self.cfg.get("challenger_mention") or "Challenger:", when, design, tail)
+            text = ("**Smoke campaign started — {}**\n{}\n{} please start your own checks now and save what you find in "
+                    "`challenger/own-findings.json` before you open any recorded evidence. You are called here when the "
+                    "last check is in; file then, not before. The frozen build identity and both preview hosts are in "
+                    "the run record.\nDesign check:\n{}\n{}").format(
+                pr_line, summary, self.cfg.get("challenger_mention") or "Challenger:", design, tail)
+            return text, []
+        if slot == "evidence":
+            # A length, not a time: the window runs from the delivery, which is
+            # not known yet.
+            start, end = parse_iso(c["startedAt"]), parse_iso(c["deadline"])
+            window = "within {} minutes of this message's delivery".format(
+                round((end - start).total_seconds() / 60)) if start and end else "as soon as you can"
+            view = RunView(self.ctl.args.run_root, run_id)
+            text = ("{} all {} checks of this run are in. Please review their recorded evidence and file {}, before you "
+                    "read the preliminary: `challenger/disposition.md`, and `challenger/challenge.complete.json` with this "
+                    "run's `runId` and `sourceSha` and one row per check, `supported`, `disputed` or `unproven`. File what "
+                    "you have by then; a check you didn't get to is `unproven`, and what comes later doesn't count.\n{}"
+                    ).format(self.cfg.get("challenger_mention") or "Challenger:", len(view.markers()), window, tail)
             return text, []
         if slot == "root-sheet":
             return "", [os.path.join(run, "contact-sheet", "sheet.png")]
@@ -1542,6 +1567,10 @@ class EffectLayer:
                     run_id, (claim["sha"] or "")[:12], VERDICT_CHAT.get(verdict, verdict or "no verdict"))]
         for f in hint.get("failedChecks") or []:
             head.append("- Not cleared: {}".format(f))
+        vob = self.ctl.obligations().get(obligation_key(run_id, "verdict", "validated")) or {"detail": {}}
+        if vob["detail"].get("unchallenged"):
+            head.append("- No second look: {}. That says nothing about the build.".format(
+                ", ".join(vob["detail"]["unchallenged"])))
         head.append(data_date_line(read_json_file(os.path.join(run, "synthesis.json"))[0]))
         for rel in ("run-record.md", "synthesis.md", os.path.join("coordinator", "synthesis.md")):
             text = self._read_text(os.path.join(run, rel))
@@ -2283,7 +2312,7 @@ class GateView:
 
     def note_challenger_start(self, run_id, deadline, started_at, provisional):
         """Carry a `challenger-start` the gate just committed into this fire's
-        snapshot, so the root post rendered later in the same fire names the
+        snapshot, so the post rendered later in the same fire names the
         deadline the gate now holds rather than the provisional one read at
         the start of the fire."""
         for st in self.pr_states.values():
@@ -2349,6 +2378,9 @@ class RunView:
 
     def __init__(self, run_root, run_id):
         self.run_id = run_id
+        # Set by the controller for a run whose challenger files last: the
+        # filing it journaled, {} for none. None: read the file as it is.
+        self.filing = None
         self.dir = os.path.join(run_root, run_id) if run_root else None
         self.exists = bool(self.dir) and os.path.isdir(self.dir)
         self.contract, self.contract_error = (None, "missing")
@@ -2480,8 +2512,53 @@ class RunView:
         return out
 
     def challenge_complete(self):
+        if self.filing is not None:
+            return self.filing or None
         doc, err = read_json_file(self.path("challenger/challenge.complete.json")) if self.exists else (None, "missing")
         return doc if not err else None
+
+    def filed(self):
+        return bool(self.filing) if self.filing is not None else self.has("challenger/disposition.md")
+
+    def read_filing(self, sha, deadline=None):
+        """(what the challenger filed for this run and commit, None), or (None,
+        why it doesn't count). Both files have to be there, written by the
+        deadline by their own times. (None, None): neither is there."""
+        rels = ("challenger/disposition.md", "challenger/challenge.complete.json")
+        absent = [rel for rel in rels if not self.has(rel)]
+        if absent:
+            return None, "{} is missing".format(absent[0]) if len(absent) == 1 else None
+        doc, err = read_json_file(self.path(rels[1]))
+        if err or not isinstance(doc, dict):
+            return None, "{}: {}".format(rels[1], err or "not an object")
+        for key, want in (("runId", self.run_id), ("sourceSha", sha)):
+            if doc.get(key) != want:
+                return None, "{} is {}, not {}".format(key, str(doc.get(key))[:80], want)
+        try:  # after the read, so a file replaced meanwhile shows its new time
+            written = max(os.stat(self.path(rel)).st_mtime for rel in rels)
+        except OSError as exc:
+            return None, "unreadable: {}".format(exc)
+        if deadline and written > deadline.timestamp():
+            return None, "written at {}, after the deadline {}".format(
+                iso(dt.datetime.fromtimestamp(written, dt.timezone.utc)), iso(deadline))
+        return {k: doc.get(k) for k in ("disposition", "dissents", "lanes")}, None
+
+    def challenger_blocked(self):
+        challenge = self.challenge_complete()
+        return isinstance(challenge, dict) and challenge.get("disposition") == "BLOCKED"
+
+    def reviews(self):
+        """{lane: the challenger's status for it, or None} for every declared
+        lane. A row for an older generation judged evidence that was redone."""
+        challenge = self.challenge_complete()
+        rows = challenge.get("lanes") if isinstance(challenge, dict) else None
+        out = {lane: None for lane in self.markers()}
+        for row in rows if isinstance(rows, list) else []:
+            lane = row.get("lane") if isinstance(row, dict) else None
+            if isinstance(lane, str) and lane in out and row.get("status") in REVIEW_STATUSES and \
+                    row.get("generation", 1) == self.expected_generation(lane) and out[lane] in (None, "supported"):
+                out[lane] = row["status"]  # of two rows that disagree, the doubt counts
+        return out
 
     def synthesis(self):
         if not self.exists:
@@ -2587,9 +2664,28 @@ def hold_checks(run, doc, hold):
     return [], None
 
 
-def validate_synthesis(run, claim_sha, pr_head, synthesis_barrier, identity, hold=None, repo=None):
+def is_closed(run, value):
+    return isinstance(value, str) and bool(CLOSED_DISPOSITION.match(value)) and (
+        not value.startswith("refuted:") or bool(safe_run_relative(run.dir, value[len("refuted:"):])))
+
+
+def gap_dispositions(doc):
+    return {g.get("lane"): g.get("disposition") for g in (doc or {}).get("gaps") or [] if isinstance(g, dict)}
+
+
+def unanswered_checks(run, doc):
+    """{lane: the challenger's status or None} for every check that still
+    forbids a GO: no `supported` row, and no closed answer in the synthesis."""
+    gaps = gap_dispositions(doc)
+    return {lane: status for lane, status in run.reviews().items()
+            if status != "supported" and not is_closed(run, gaps.get(lane))}
+
+
+def validate_synthesis(run, claim_sha, pr_head, synthesis_barrier, identity, hold=None, repo=None, files_last=False):
     """Returns (verdict, failed_checks). GO only when every check passes.
-    `hold` is read_live_hold's answer for this run (None: no hold file)."""
+    `hold` is read_live_hold's answer for this run (None: no hold file).
+    `files_last`: the challenger was called after the last check, so every
+    check owes a second look."""
     doc, err = run.synthesis()
     if err:
         return "BLOCKED", ["synthesis.json {}".format(err)]
@@ -2631,10 +2727,9 @@ def validate_synthesis(run, claim_sha, pr_head, synthesis_barrier, identity, hol
         failed.append("pair identity not ok (last check: {})".format((identity or {}).get("verdict", "none")))
 
     def closed(value):
-        return isinstance(value, str) and CLOSED_DISPOSITION.match(value) and (
-            not value.startswith("refuted:") or safe_run_relative(run.dir, value[len("refuted:"):]))
+        return is_closed(run, value)
 
-    gap_disp = {g.get("lane"): g.get("disposition") for g in doc.get("gaps") or [] if isinstance(g, dict)}
+    gap_disp = gap_dispositions(doc)
     findings, shape_problems = parse_synthesis_findings(doc)
     failed.extend(shape_problems)
     finding_disp = {f["id"]: f for f in findings}
@@ -2645,6 +2740,9 @@ def validate_synthesis(run, claim_sha, pr_head, synthesis_barrier, identity, hol
             failed.append("gap: lane {} is {} with no closed disposition".format(lane, status or m["error"]))
         for fid in (m["doc"] or {}).get("confirmedFindings") or []:
             confirmed_ids.add(fid)
+    for lane, status in unanswered_checks(run, doc).items() if files_last else ():
+        failed.append("gap: lane {} is {} by the challenger with no closed disposition".format(
+            lane, status or "unchallenged"))
     for fid, f in finding_disp.items():
         if f.get("blocking") or f.get("confirmed"):
             confirmed_ids.add(fid)
@@ -3921,7 +4019,7 @@ class Controller:
         claims = self.gate.active_claims()
         claim = claims.get(run_id)
         verdict_doc = self.gate.run_verdict(run_id)
-        run = RunView(self.args.run_root, run_id)
+        run = self.view(run_id)
         pr = (run_ob or {}).get("detail", {}).get("pr") or self.gate.pr_for_run(run_id)
 
         if verdict_doc and verdict_doc.get("error"):
@@ -3998,7 +4096,7 @@ class Controller:
             # look (an owner scaffolding it mid-fire, or a blip ending): the
             # cached view is stale in a direction nothing may judge from, so
             # it is read again rather than alarmed on.
-            run = RunView(self.args.run_root, run_id)
+            run = self.view(run_id)
             seen = run.visibility(expected)
         if seen == "blind":
             return self._hold_blind(run_id, None, "run-dir", {"path": run.dir})
@@ -4058,41 +4156,17 @@ class Controller:
                     self.decide(run_id, "intake", "log", "mechanical",
                                 "critic output not in by {}s; root post goes without the design check".format(
                                     CRITIC_WAIT_SECONDS))
-        # The challenger's window starts when the root post is delivered. Each
-        # attempt of the root is ARMED first, so the post names a deadline and
-        # a failed attempt does not spend the window; the delivery receipt
-        # then CONFIRMS the start at the delivery time (_confirm_challenger_start).
+        # A run follows the rule its root post states. One whose root was already
+        # out when this rule came, or is replayed from a payload written before
+        # it, has no `checksBy` and keeps its deadline and its early filing.
         root_ob = self.obligations().get(obligation_key(run_id, "send", "root"))
-        if self.live and claim and (not claim.get("startedAt") or claim.get("provisional")) and \
-                self._root_attempt_due(run_id, root_ob):
-            started = self.effects.challenger_start(run_id, run_ob["detail"].get("ownerToken"))
-            deadline = parse_iso(claim.get("deadline"))
-            blind = bool(started) and GATE_REFUSALS.get(started.get("refusal")) == "blind"
-            hold_phase = "intake" if root_ob is None else "lanes"
-            if started and started.get("ok"):
-                self._note_challenger_start(run_id, claim, started)
-            elif started and (blind or started.get("retryable")) and deadline and self.now < deadline:
-                # The gate decided nothing (it could not reach its lease store
-                # or lock, or never answered). Posting now would leave the
-                # window running from an earlier point, so the root waits a
-                # fire. The deadline in force bounds the wait: past it, the
-                # root goes out and the timeout path takes over, as before.
-                if blind:
-                    self.ensure_alarm(run_id, "controller_gate_blind", "gate-blind:challenger-start",
-                                      {"verb": "challenger-start", "refusal": started.get("refusal"),
-                                       "error": started.get("error")})
-                self.decide(run_id, hold_phase, "wait", "wait", "challenger-start could not act yet; root post deferred",
-                            refusal=started.get("refusal"), error=started.get("error"))
+        if self._attempt_due(run_id, "root") and \
+                (self.files_last(run_id) or not root_ob or root_ob["state"] != "intent"):
+            hold_phase = "lanes" if root_ob else "intake"
+            if not self._move_deadline(run_id, run_ob, claim, "root", hold_phase):
                 return hold_phase
-            elif started and not started.get("refusal"):
-                # A coded refusal (no deadline, window closed or expired) is the
-                # gate stating a fact the timeout path already acts on; only an
-                # uncoded failure is news.
-                self.decide(run_id, "lanes", "log", "mechanical",
-                            "challenger-start failed; the deadline in force stands", error=started.get("error"))
+            self.record(run_id, "run", "claim", run_ob["state"], detail={"checksBy": claim.get("deadline") or ""})
         root = self.send(run_id, "lanes", "root")
-        if self.live and claim and root == "delivered":
-            self._confirm_challenger_start(run_id, run_ob, claim)
         # PRP step 3: the sheet is a SEPARATE, later row so the host threads it
         # under the fresh root -- never before the root row exists.
         if run.has("contact-sheet/sheet.png") and root in ("enqueued", "delivered", "done"):
@@ -4105,8 +4179,15 @@ class Controller:
         # by the live replay). A frozen non-GO is
         # replayed as is; a frozen GO is re-validated and can only fall.
         vob = self.obligations().get(obligation_key(run_id, "verdict", "validated"))
-        if vob and vob["state"] == "done":
+        frozen = vob["detail"].get("verdict") if vob and vob["state"] == "done" else None
+        # The call, once made, is followed up on every fire, like the root post:
+        # its receipt sets the deadline judged below, and a GO needs it.
+        called = obligation_key(run_id, "send", "evidence") in self.obligations()
+        if called and frozen in (None, "GO"):
+            self._call_challenger(run_id, run_ob, claim)
+        if frozen:
             return self._replay_frozen_verdict(run_id, pr, claim, run, vob)
+        self._take_filing(run_id, claim, run)
 
         # An owner may conclude BLOCKED or HUMAN_DECISION before the barriers
         # are ready (lanes that cannot be repaired). Neither verdict can clear
@@ -4157,6 +4238,11 @@ class Controller:
                             invalid=lanes.get("invalid"), reasons=(lanes.get("invalidReasons") or [])[:3])
             return "lanes"
         self.publish_barrier(run_id, "lanes", None)
+        # Called when the last check is in, also while its owner's session has
+        # yet to settle.
+        files_last = self.files_last(run_id)
+        if files_last and not called:
+            self._call_challenger(run_id, run_ob, claim)
         if self.owner_step(run_id, "lanes", "lanes", done=True) != "done":
             return "lanes"
 
@@ -4166,9 +4252,22 @@ class Controller:
         if self.owner_step(run_id, "preliminary", "preliminary", done=True) != "done":
             return "preliminary"
 
-        if not run.has("challenger/disposition.md"):
+        if files_last and obligation_key(run_id, "send", "evidence") not in self.obligations():
+            # Once the call is journaled, a GO waits for its receipt like for
+            # any other post. Until then nothing here would say that it is owed.
+            self.decide(run_id, "await_challenger", "wait", "wait", "the call to the challenger is still owed")
+            return "await_challenger"
+        if not run.filed():
             self.decide(run_id, "await_challenger", "wait", "wait", "challenger disposition pending",
                         deadline=claim.get("deadline"))
+            return "await_challenger"
+        # A filing that leaves checks out waits for the rest until the deadline,
+        # which turns them into gaps. One that says BLOCKED has nothing to add.
+        unseen = [lane for lane, status in run.reviews().items() if not status] if files_last else []
+        deadline = parse_iso(claim.get("deadline"))
+        if unseen and deadline and self.now < deadline and not run.challenger_blocked():
+            self.decide(run_id, "await_challenger", "wait", "wait", "the challenger has not filed on every check",
+                        unseen=unseen[:10], deadline=claim.get("deadline"))
             return "await_challenger"
 
         syn_barrier = run.barrier("synthesis")
@@ -4225,7 +4324,7 @@ class Controller:
 
         head = self.pr_heads.get(str(pr))
         verdict, failed = validate_synthesis(run, claim.get("sha"), head, syn_barrier, run.last_identity_check(),
-                                             hold=self.live_hold(run_id), repo=self._repo())
+                                             hold=self.live_hold(run_id), repo=self._repo(), files_last=files_last)
         return self.pre_finish(run_id, pr, verdict, failed, synthesis_doc if not syn_err else {})
 
     def _repo(self):
@@ -4319,7 +4418,8 @@ class Controller:
         if frozen == "GO":
             verdict, failed = validate_synthesis(run, claim.get("sha"), self.pr_heads.get(str(pr)),
                                                  run.barrier("synthesis"), run.last_identity_check(),
-                                                 hold=self.live_hold(run_id), repo=self._repo())
+                                                 hold=self.live_hold(run_id), repo=self._repo(),
+                                                 files_last=self.files_last(run_id))
         else:
             verdict, failed = frozen, vob["detail"].get("failedChecks") or []
         return self.pre_finish(run_id, pr, verdict, failed, syn_doc if not syn_err else {},
@@ -4352,24 +4452,103 @@ class Controller:
             early, early_err = run.synthesis()
             if not early_err and isinstance(early, dict) and early.get("verdict") in ("BLOCKED", "HUMAN_DECISION"):
                 return None
+        self._take_filing(run_id, claim, run)
         timed = self._maybe_challenger_timeout(run_id, claim, run)
         if timed or not run.contract_error:
             return timed
         return self._maybe_no_lane_work(run_id, claim, run)
 
-    def _root_attempt_due(self, run_id, root_ob):
-        """Will send() put an attempt of the root post out this fire? A first
+    def checks_by(self, run_id):
+        """The checks' overall limit, for a run whose root post told the
+        challenger to file after the last check. None for an older run."""
+        ob = self.obligations().get(obligation_key(run_id, "run", "claim")) or {}
+        return (ob.get("detail") or {}).get("checksBy")
+
+    def files_last(self, run_id):
+        return self.checks_by(run_id) is not None
+
+    def view(self, run_id):
+        run = RunView(self.args.run_root, run_id)
+        if self.files_last(run_id):
+            run.filing = self.obligations()[obligation_key(run_id, "run", "claim")]["detail"].get("filing") or {}
+        return run
+
+    def _take_filing(self, run_id, claim, run):
+        """Journal the challenger's filing, for a run whose challenger files
+        last. From here on the run is judged by that copy, which a newer
+        version written by the deadline replaces until the verdict is fixed."""
+        if not self.files_last(run_id):
+            return
+        ob = self.obligations()[obligation_key(run_id, "run", "claim")]
+        run.filing = ob["detail"].get("filing") or {}
+        filing, refused = run.read_filing(claim.get("sha"), parse_iso(claim.get("deadline")))
+        if refused:
+            self.decide(run_id, "await_challenger", "log", "mechanical", "the challenger's filing does not count", why=refused)
+        if filing and filing != run.filing:
+            self.record(run_id, "run", "claim", ob["state"], detail={"filing": filing})
+            run.filing = filing
+
+    def _attempt_due(self, run_id, slot):
+        """Will send() put an attempt of this post out this fire? A first
         attempt, a replay of one that never reached the helper, or a new one
         after a definitive failed receipt."""
-        if root_ob is None:
+        ob = self.obligations().get(obligation_key(run_id, "send", slot))
+        if ob is None:
             return True
-        state, attempt = root_ob["state"], root_ob["attempt"]
+        state, attempt = ob["state"], ob["attempt"]
         if state == "intent":
             return True
         if state == "enqueued":
-            key = obligation_key(run_id, "send", "root")
-            return self.receipts.get(send_id(key, attempt)) == "failed" and attempt < MAX_SEND_ATTEMPTS
+            return self.receipts.get(send_id(ob["key"], attempt)) == "failed" and attempt < MAX_SEND_ATTEMPTS
         return state == "failed" and attempt < MAX_SEND_ATTEMPTS
+
+    def _move_deadline(self, run_id, run_ob, claim, slot, hold_phase):
+        """Before an attempt of `slot` goes out, the gate moves the deadline to
+        what the run then waits for: the checks (root) or the challenger
+        (evidence). False holds the post a fire, because the gate decided
+        nothing: without the move, the deadline in force would end the run
+        while it does what the post asks for. That deadline bounds the wait:
+        past it the post goes out and the timeout path takes over."""
+        if not self.live or not claim or (claim.get("startedAt") and not claim.get("provisional")):
+            return True
+        started = self.effects.challenger_start(run_id, run_ob["detail"].get("ownerToken"), root=slot == "root")
+        if not started:
+            return True
+        deadline = parse_iso(claim.get("deadline"))
+        if started.get("ok"):
+            self._note_challenger_start(run_id, claim, started)
+        elif deadline and self.now < deadline and \
+                (self._undecided(run_id, started) or (slot == "root" and not started.get("refusal"))):
+            self.decide(run_id, hold_phase, "wait", "wait", "challenger-start could not act yet; {} post deferred".format(
+                slot), refusal=started.get("refusal"), error=started.get("error"))
+            return False
+        elif not started.get("refusal"):
+            # A coded refusal (no deadline, window closed or expired) is the
+            # gate stating a fact the timeout path already acts on; only an
+            # uncoded failure is news.
+            self.decide(run_id, "lanes", "log", "mechanical",
+                        "challenger-start failed; the deadline in force stands", error=started.get("error"))
+        return True
+
+    def _undecided(self, run_id, started):
+        """A refused `challenger-start` that is worth repeating: the gate could
+        not look (alarmed), its lock was busy, it never answered, or the lease
+        has lapsed and the next poll reclaims it."""
+        meaning = GATE_REFUSALS.get(started.get("refusal"))
+        if meaning == "blind":
+            self.ensure_alarm(run_id, "controller_gate_blind", "gate-blind:challenger-start",
+                              {"verb": "challenger-start", "refusal": started.get("refusal"),
+                               "error": started.get("error")})
+        return meaning in ("blind", "wait") or bool(started.get("retryable"))
+
+    def _call_challenger(self, run_id, run_ob, claim):
+        """Every check is in: tell the challenger once, and give it its window
+        from the delivery of that post."""
+        if self._attempt_due(run_id, "evidence") and \
+                not self._move_deadline(run_id, run_ob, claim, "evidence", "await_challenger"):
+            return
+        if self.send(run_id, "await_challenger", "evidence") == "delivered" and self.live and claim:
+            self._confirm_challenger_start(run_id, run_ob, claim)
 
     def _note_challenger_start(self, run_id, claim, started):
         self.gate.note_challenger_start(run_id, started["deadline"], started["startedAt"], started.get("provisional"))
@@ -4377,13 +4556,13 @@ class Controller:
                       "provisional": started.get("provisional")})
 
     def _confirm_challenger_start(self, run_id, run_ob, claim):
-        """The root post is delivered: move the challenger's start to the
-        delivery time the host recorded, once. The outcome is journaled on the
-        root's own obligation, so a settled confirm is never asked again; one
+        """The `evidence` post is delivered: move the challenger's start to the
+        delivery time the host recorded, once. The outcome is journaled on that
+        post's own obligation, so a settled confirm is never asked again; one
         the gate could not decide is asked again next fire with the same
         delivery time, so waiting costs the challenger nothing. The deadline in
         force bounds that: once it passes, the timeout path below acts."""
-        ob = self.obligations().get(obligation_key(run_id, "send", "root"))
+        ob = self.obligations().get(obligation_key(run_id, "send", "evidence"))
         detail = (ob or {}).get("detail") or {}
         if not detail.get("deliveredAt") or detail.get("challengerStart"):
             return
@@ -4391,16 +4570,11 @@ class Controller:
                                                 delivered_at=detail["deliveredAt"])
         if not started:
             return
-        blind = GATE_REFUSALS.get(started.get("refusal")) == "blind"
         if started.get("ok"):
             self._note_challenger_start(run_id, claim, started)
             outcome = "confirmed"
-        elif blind or started.get("retryable"):
-            if blind:
-                self.ensure_alarm(run_id, "controller_gate_blind", "gate-blind:challenger-start",
-                                  {"verb": "challenger-start", "refusal": started.get("refusal"),
-                                   "error": started.get("error")})
-            self.decide(run_id, "lanes", "wait", "wait", "challenger-start could not confirm the delivered root yet",
+        elif self._undecided(run_id, started):
+            self.decide(run_id, "await_challenger", "wait", "wait", "challenger-start could not confirm the delivered post yet",
                         refusal=started.get("refusal"), error=started.get("error"))
             return
         else:
@@ -4409,20 +4583,33 @@ class Controller:
                             "challenger-start at delivery failed; the deadline in force stands",
                             error=started.get("error"))
             outcome = started.get("refusal") or "failed"
-        self.record(run_id, "send", "root", ob["state"], ob["attempt"], {"challengerStart": outcome})
+        self.record(run_id, "send", "evidence", ob["state"], ob["attempt"], {"challengerStart": outcome})
 
     def _maybe_challenger_timeout(self, run_id, claim, run):
         deadline = parse_iso(claim.get("deadline"))
         # has() is False for "could not look" too; that is safe ONLY because
         # the timeout concludes through pre_finish, which holds any run whose
         # tree it cannot fully read before freezing or posting anything.
-        if not deadline or self.now < deadline or run.has("challenger/disposition.md"):
+        if not deadline or self.now < deadline or run.filed():
             return None
+        call = self.obligations().get(obligation_key(run_id, "send", "evidence"))
+        if call:
+            if self.live and call["detail"].get("deliveredAt") and not call["detail"].get("challengerStart"):
+                return None  # the gate has yet to count the window from that delivery
+            checks_by = parse_iso(self.checks_by(run_id))
+            if checks_by and self.now < checks_by and not run.barrier("lanes").get("ready"):
+                return None  # a check is being redone, within the checks' own limit
         # `challenger-timeout` IS the terminal verb: it records no-disposition
         # and runs `finish ... BLOCKED` itself (smoke-pr-gate.sh:4673-4679), so
         # the controller must not call `finish` after it.
-        return self.pre_finish(run_id, claim.get("pr"), "BLOCKED", ["challenger-timeout: no disposition by {}".format(
-            claim.get("deadline"))], {}, terminal_verb="challenger-timeout")
+        why = self._checks_open(run) if self.files_last(run_id) and not call else "no disposition"
+        return self.pre_finish(run_id, claim.get("pr"), "BLOCKED", ["challenger-timeout: {} by {}".format(
+            why, claim.get("deadline"))], {}, terminal_verb="challenger-timeout")
+
+    @staticmethod
+    def _checks_open(run):
+        names = ", ".join(lane for lane, m in run.markers().items() if m["error"])
+        return "checks not finished ({})".format(names[:200] or "the lanes barrier refuses their evidence")
 
     def _nothing_running(self, run_id, run):
         """Positive evidence only, because "no lane finished yet" is also what a
@@ -4431,8 +4618,7 @@ class Controller:
         that filed BLOCKED has closed the campaign, and the host can say a
         dispatched owner's turn ended. Anything else, a status it cannot read
         and a brief-route owner it cannot see included, counts as still running."""
-        challenge = run.challenge_complete()
-        if isinstance(challenge, dict) and challenge.get("disposition") == "BLOCKED":
+        if run.challenger_blocked():
             return True
         detail = (self.obligations().get(obligation_key(run_id, "owner", "lanes")) or {}).get("detail") or {}
         if not detail.get("dispatch") or detail.get("dispatchIntent"):
@@ -4441,18 +4627,29 @@ class Controller:
         return bool(status) and (status.get("settlement") or {}).get("state") == "settled"
 
     def _maybe_no_lane_work(self, run_id, claim, run):
-        """The challenger filed, so `challenger-timeout` is moot, no lane has
-        finished by the deadline, and nothing is working on one. Nothing else
-        can end this run: the synthesis safety net sits behind the lanes
-        barrier, and the owner step is only ever re-offered. Goes out through
-        `finish`, which the gate does not refuse on a disposition, and only as
-        BLOCKED, so it can neither carry evidence forward nor clear a PR."""
-        deadline = parse_iso(claim.get("deadline"))
-        if not deadline or self.now < deadline or not run.has("challenger/disposition.md") or \
-                not run.no_lane_marker() or not self._nothing_running(run_id, run):
+        """The lanes barrier is not ready and nothing else can end this run: the
+        synthesis safety net sits behind that barrier, and the owner step is
+        only ever re-offered. Goes out through `finish`, which the gate does
+        not refuse on a disposition, and only as BLOCKED, so it can neither
+        carry evidence forward nor clear a PR. Two ends: no lane finished and
+        nothing is working on one; or, where the challenger files last, the
+        checks' overall limit has passed with a filing already there, which
+        `challenger-timeout` refuses."""
+        limit = parse_iso(claim.get("deadline"))
+        if self.files_last(run_id):
+            checks_by = parse_iso(self.checks_by(run_id))
+            if checks_by and self.now >= checks_by:
+                return self.pre_finish(run_id, claim.get("pr"), "BLOCKED", ["lanes-timeout: {} by {}".format(
+                    self._checks_open(run), iso(checks_by))], {})
+            step = self.obligations().get(obligation_key(run_id, "owner", "lanes"))
+            began = parse_iso(step["history"][0].get("at")) if step else None
+            limit = began and began + dt.timedelta(seconds=IDLE_LANES_SECONDS)
+        elif not run.has("challenger/disposition.md"):
+            return None
+        if not limit or self.now < limit or not run.no_lane_marker() or not self._nothing_running(run_id, run):
             return None
         return self.pre_finish(run_id, claim.get("pr"), "BLOCKED", [
-            "no-lane-work: no lane finished by {} and nothing is running".format(claim.get("deadline"))], {})
+            "no-lane-work: no lane finished by {} and nothing is running".format(iso(limit))], {})
 
     def pre_finish(self, run_id, pr, verdict, failed, synthesis_doc, terminal_verb="finish"):
         phase = "verdict"
@@ -4464,7 +4661,7 @@ class Controller:
         # out before it was ever briefed) has nothing to be blind to, and the
         # gate still reads the disposition through its own root before it
         # accepts a timeout.
-        run = RunView(self.args.run_root, run_id)
+        run = self.view(run_id)
         sight, why = run.sight(self._run_dir_expected(run_id))
         if sight == "blind":
             return self._hold_blind(run_id, phase, "verdict", why)
@@ -4475,8 +4672,11 @@ class Controller:
         # a non-GO is never changed after its post.
         vob = self.obligations().get(obligation_key(run_id, "verdict", "validated"))
         if vob is None:
-            self.record(run_id, "verdict", "validated", "done", 1, {"verdict": verdict, "failedChecks": failed,
-                                                                    "terminalVerb": terminal_verb})
+            detail = {"verdict": verdict, "failedChecks": failed, "terminalVerb": terminal_verb}
+            unchallenged = [lane for lane, status in run.reviews().items() if not status] if self.files_last(run_id) else []
+            if unchallenged:
+                detail["unchallenged"] = unchallenged
+            self.record(run_id, "verdict", "validated", "done", 1, detail)
         else:
             frozen = vob["detail"].get("verdict")
             if frozen == "GO" and verdict != "GO":
@@ -5184,7 +5384,19 @@ def main(argv=None):
         s.add_argument("--oneshot-effort", default=env("SMOKE_CONTROLLER_ONESHOT_EFFORT"))
         s.add_argument("--deadline-epoch", type=float, default=None,
                        help="live: no effect subprocess may run past this wall-clock time")
+    s = sub.add_parser("unanswered", help="the checks that still forbid a GO, for a run no controller drives")
+    s.add_argument("run_dir")
     args = p.parse_args(argv)
+    if args.command == "unanswered":
+        run = RunView(*os.path.split(os.path.abspath(args.run_dir)))
+        if run.contract_error or not isinstance(run.contract, dict):
+            print(json.dumps({"ok": False, "error": "completion-contract.json {}".format(run.contract_error or "is no object")}))
+            return 2
+        run.filing = run.read_filing(run.contract.get("sourceSha"))[0] or {}
+        doc, _ = run.synthesis()
+        lanes = unanswered_checks(run, doc if isinstance(doc, dict) else None)
+        print(json.dumps({"ok": not lanes, "unanswered": lanes}))
+        return 1 if lanes else 0
     journal = None
     try:
         mode = resolve_mode(args)

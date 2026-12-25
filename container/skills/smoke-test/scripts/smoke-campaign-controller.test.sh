@@ -92,13 +92,15 @@ marker() { # lane gen status [confirmedFindings-json]
 
 lanes_pass() { marker A1 1 pass; marker B1 2 pass; }
 
+SUPPORTED='[{"lane":"A1","status":"supported"},{"lane":"B1","generation":2,"status":"supported"}]'
 parent_conclusions() { # [challenger-disposition] [dissent-ids-json]
   printf 'prelim\n' >"$R/coordinator/preliminary.md"
   printf 'disposition\n' >"$R/challenger/disposition.md"
-  jq -cn --arg d "${1:-CLEAR}" --argjson ids "${2:-null}" \
-    '{schemaVersion:1,lane:"challenger",status:"completed",disposition:$d}
+  jq -cn --arg d "${1:-CLEAR}" --argjson ids "${2:-null}" --argjson lanes "$SUPPORTED" --arg run "$RUN" --arg sha "$SHA" \
+    '{schemaVersion:1,runId:$run,sourceSha:$sha,lane:"challenger",status:"completed",disposition:$d,lanes:$lanes}
      + (if $ids == null then {} else {dissents:$ids} end)' \
     >"$R/challenger/challenge.complete.json"
+  touch -d 2026-09-18T09:55:00Z "$R"/challenger/*  # before every deadline of this suite
   printf '{"label":"end","verdict":"ok"}\n' >"$R/coordinator/identity-checks.ndjson"
 }
 
@@ -507,8 +509,18 @@ expect_blocked dissent-noinventory '.dissents = [{id:"D1",disposition:"refuted:e
   "no dissent inventory" dissent_noinv
 expect_blocked dissent-dupinventory '.dissents = [{id:"D1",disposition:"refuted:evidence/A1.png"}]' \
   "repeats id D1" dissent_badinv
-no_complete() { rm -f "$R/challenger/challenge.complete.json"; }
-expect_blocked nocomplete '.' "not machine-readable" no_complete
+# A disposition without the machine-readable file may be half written: the run
+# waits for that file until the deadline, and then nothing was filed.
+new_case nocomplete
+ready_run CLEAR
+rm -f "$R/challenger/challenge.complete.json"
+synthesis GO
+step_ok 2026-09-18T10:00:00Z
+[ "$(finish_verdict)" = null ] || fail "nocomplete: concluded before the deadline: $(finish_verdict)"
+step_ok 2026-09-18T11:40:00Z
+[ "$(finish_verdict)" = '"BLOCKED"' ] || fail "nocomplete: expected BLOCKED, got $(finish_verdict)"
+dq '[.[] | select(.type=="finish") | .failedChecks[]]' | grep -q "challenger-timeout: no disposition by" \
+  || fail "nocomplete: not named: $(dq '[.[] | select(.type=="finish")]')"
 identity_bad() { printf '{"label":"end","verdict":"mismatch"}\n' >>"$R/coordinator/identity-checks.ndjson"; }
 expect_blocked identity '.' "pair identity not ok" identity_bad
 completed_lane() { marker A1 1 completed; }
@@ -837,6 +849,31 @@ dq '[.[] | select(.type=="send" and (.slot | startswith("alarm:") | not))] | len
 # ...but the refusal's own alarm is journaled and rides the separate alarm lane.
 jr '[.[] | select(.kind=="send" and (.slot | startswith("alarm:send-budget:")))] | length >= 1' | grep -qx true \
   || fail "the budget refusal journals its alarm: $(jr '[.[] | select(.kind=="send") | .slot] | unique')"
+
+# --- a develop run asks before a GO -----------------------------------------
+# No controller drives it: the command its prompt gives names every check
+# without a `supported` row and without a closed answer.
+new_case develop-unanswered
+contract; lanes_pass; parent_conclusions CLEAR
+ask() { # expected-rc expected-json: the prompt's own command, on this run
+  local cmd rc=0 out
+  cmd="$(awk '/smoke-campaign-controller.py unanswered/ {on=1} on {print; if ($0 !~ /\\$/) exit}' \
+    "$SCRIPT_DIR/../references/continuous-task-prompt.md")"
+  cmd="${cmd//\/app\/skills\/smoke-test\/scripts/$SCRIPT_DIR}"
+  cmd="${cmd//<qa-run-root>\/<runId>/$R}"
+  out="$(eval "$cmd")" || rc=$?
+  [ "$rc" = "$1" ] && [ "$(jq -c .unanswered <<<"$out")" = "$2" ] || fail "develop: wanted rc $1 and $2, got rc $rc: $out"
+}
+ask 0 '{}'
+challenge() { jq -c "$1" "$R/challenger/challenge.complete.json" >"$C/c.json"; cat "$C/c.json" >"$R/challenger/challenge.complete.json"; }
+challenge '.lanes |= map(select(.lane != "B1"))'
+ask 1 '{"B1":null}'
+synthesis GO '.gaps = [{lane:"B1",disposition:"open"}]'
+ask 1 '{"B1":null}'
+synthesis GO '.gaps = [{lane:"B1",disposition:"not-blocking:no money at stake"}]'
+ask 0 '{}'
+challenge '.runId = "acme-pr-pr7-other"'
+ask 1 '{"A1":null}'
 
 # --- challenger timeout: the gate verb is the terminal verb ----------------
 

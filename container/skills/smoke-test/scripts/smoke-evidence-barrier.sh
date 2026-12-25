@@ -382,8 +382,8 @@ floor_evidence_problem() {
 # So the challenger may post once BOTH conclusions are durable: its own (it is
 # not posting a conclusion it has not committed to) and the coordinator's (the
 # post can no longer contaminate a preliminary that does not exist). Lane
-# markers are deliberately NOT required — they belong to the coordinator's
-# contract, and the challenger must never wait on the lanes it is challenging.
+# markers are not checked here: they belong to the coordinator's contract, and
+# the challenger is called when they are all in.
 if [ "$PHASE" = "disposition" ]; then
   for required in challenger/disposition.md coordinator/preliminary.md; do
     [ -s "$RUN_DIR/$required" ] || MISSING+=("$required")

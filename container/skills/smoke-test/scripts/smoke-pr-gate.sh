@@ -1333,15 +1333,14 @@ task_lease_remove_fenced() {  # <runId>
 # `claim` now stamps a deadline and `challenger-timeout` converts an expired
 # one into a BLOCKED verdict — never into permission to synthesize.
 num_env CHALLENGER_TIMEOUT_SECONDS SMOKE_GATE_CHALLENGER_TIMEOUT_SECONDS 5400
-# The deadline `claim` stamps is provisional: the challenger only starts once
-# the root post goes out, typically 28-40 minutes after claim, so a claim
-# anchor spent that much of the challenger's window on intake. `challenger-start`
-# re-anchors it to the root post: armed at each send attempt, confirmed at
-# delivery (see that verb). The ceiling is the provisional deadline
-# plus this allowance, so re-anchoring can never push a deadline out without
-# bound, and a run whose root never goes out still times out at the
-# provisional deadline.
+# One deadline ends, in turn (see `challenger-start`): a run whose root post
+# never goes out, one whose checks never all finish, and a challenger that never
+# files. The allowance bounds how far failed attempts can push the last one.
 num_env CHALLENGER_INTAKE_ALLOWANCE_SECONDS SMOKE_GATE_CHALLENGER_INTAKE_ALLOWANCE_SECONDS 3600
+# The checks of a full run have taken up to eight hours; at half as much again
+# one of them hangs. The overrun alarm (SMOKE_GATE_ACTIVE_STALE_SECONDS) comes
+# long before that, so a person has had the time to look.
+num_env LANES_TIMEOUT_SECONDS SMOKE_GATE_LANES_TIMEOUT_SECONDS 43200
 # The skill's <qa-run-root> — the coordinator's evidence tree, which is where
 # the challenger actually writes. Unset means this deployment has not told the
 # gate where to look, and `challenger-timeout` REFUSES rather than reading a
@@ -3705,25 +3704,23 @@ if [ "$COMMAND" = "progress" ]; then
 fi
 
 # ---------------------------------------------------------------------------
-# challenger-start: the challenger's window begins when the root post is
-# delivered, not at claim and not at a send that never landed. Two calls, by
-# whoever posts the root:
+# challenger-start: move the deadline to what the run waits for next. By
+# whoever posts to the run thread:
+#   challenger-start <run> <owner> --root
+#       Before each attempt of the root post: the checks get
+#       LANES_TIMEOUT_SECONDS. A run with a check that hangs for good ends then.
 #   challenger-start <run> <owner>
-#       ARM, just before each attempt of the root post goes out, so the post
-#       can name a deadline: min(now + CHALLENGER_TIMEOUT_SECONDS, claim-time
-#       deadline + CHALLENGER_INTAKE_ALLOWANCE_SECONDS), never earlier than the
-#       deadline already set. An attempt that fails and is retried re-arms, so
-#       a failed send does not spend the window. Refused once the deadline in
-#       force has passed: an expired window is never revived.
+#       ARM, before each attempt of the post that all evidence is in, so that
+#       it can name the deadline: now + CHALLENGER_TIMEOUT_SECONDS. A later
+#       attempt re-arms, up to the first one's deadline plus
+#       CHALLENGER_INTAKE_ALLOWANCE_SECONDS and never earlier than the deadline
+#       in force. Refused once that has passed.
 #   challenger-start <run> <owner> --delivered [<delivered-at>]
-#       CONFIRM, once the root's delivery receipt is in: the same formula from
-#       the delivery time (default now; a future time reads as now). Refused if
-#       the root was delivered after the deadline in force. Final: every later
-#       call answers with the deadline it set.
-# challengerProvisionalDeadline holds the claim-time deadline while the start
-# is only armed; it is what the ceiling is measured from. A start without it
-# (confirmed, or set before arming existed) is final. A same-SHA recovery keeps
-# all three fields (claim/poll carry them with the deadline).
+#       CONFIRM, once that post's delivery receipt is in: the same from the
+#       delivery time (default now; a future time reads as now). Refused if it
+#       was delivered after the deadline in force. Final: later calls answer it.
+# challengerProvisionalDeadline is the first attempt's, while only armed. A
+# same-SHA recovery keeps all three fields.
 # Refusal codes, keyed on by callers instead of the prose:
 #   no-deadline       structural: this run has no deadline to re-anchor
 #   deadline-passed   the deadline in force expired before this start
@@ -3737,11 +3734,14 @@ if [ "$COMMAND" = "challenger-start" ]; then
     exit 2
   fi
   CONFIRM=false
+  ROOT=false
   AT_EPOCH=""
-  if [ "$#" -ge 4 ]; then
+  if [ "$#" -eq 4 ] && [ "$4" = "--root" ]; then
+    ROOT=true
+  elif [ "$#" -ge 4 ]; then
     if [ "$4" != "--delivered" ] || [ "$#" -gt 5 ]; then
       jq -cn --arg run "$RUN_ID" \
-        '{ok:false,error:"usage: challenger-start <run-id> <owner> [--delivered [<delivered-at ISO-8601>]]",runId:$run}'
+        '{ok:false,error:"usage: challenger-start <run-id> <owner> [--root | --delivered [<delivered-at ISO-8601>]]",runId:$run}'
       exit 2
     fi
     CONFIRM=true
@@ -3798,31 +3798,35 @@ if [ "$COMMAND" = "challenger-start" ]; then
       '{ok:false,refusal:"disposition-filed",error:"the challenger window is already closed for this run",pr:$pr,runId:$run}'
     exit 0
   fi
-  [ -n "$PROVISIONAL" ] || PROVISIONAL="$DEADLINE"
   NOW_EPOCH="$(date -u +%s)"
   [ -n "$AT_EPOCH" ] && [ "$AT_EPOCH" -le "$NOW_EPOCH" ] || AT_EPOCH="$NOW_EPOCH"
   DEADLINE_EPOCH="$(epoch_or_zero "$DEADLINE")"
   if [ "$AT_EPOCH" -ge "$DEADLINE_EPOCH" ]; then
     jq -cn --argjson pr "$PR" --arg run "$RUN_ID" --arg deadline "$DEADLINE" --argjson confirm "$CONFIRM" \
       '{ok:false,refusal:"deadline-passed",
-        error:(if $confirm then "the root post was delivered after the challenger deadline in force — challenger-timeout applies; the window is not reopened"
+        error:(if $confirm then "the post was delivered after the challenger deadline in force — challenger-timeout applies; the window is not reopened"
                else "the challenger deadline in force has passed — challenger-timeout applies; the window is not reopened" end),
         pr:$pr,runId:$run,challengerDeadline:$deadline}'
     exit 0
   fi
   NEXT_EPOCH="$(( AT_EPOCH + CHALLENGER_TIMEOUT_SECONDS ))"
-  CEILING_EPOCH="$(( $(epoch_or_zero "$PROVISIONAL") + CHALLENGER_INTAKE_ALLOWANCE_SECONDS ))"
-  [ "$NEXT_EPOCH" -le "$CEILING_EPOCH" ] || NEXT_EPOCH="$CEILING_EPOCH"
-  [ "$NEXT_EPOCH" -ge "$DEADLINE_EPOCH" ] || NEXT_EPOCH="$DEADLINE_EPOCH"
+  if [ "$ROOT" = true ]; then
+    NEXT_EPOCH="$(( NOW_EPOCH + LANES_TIMEOUT_SECONDS ))"
+  elif [ -n "$PROVISIONAL" ]; then
+    CEILING_EPOCH="$(( $(epoch_or_zero "$PROVISIONAL") + CHALLENGER_INTAKE_ALLOWANCE_SECONDS ))"
+    [ "$NEXT_EPOCH" -le "$CEILING_EPOCH" ] || NEXT_EPOCH="$CEILING_EPOCH"
+    [ "$NEXT_EPOCH" -ge "$DEADLINE_EPOCH" ] || NEXT_EPOCH="$DEADLINE_EPOCH"
+  fi
   NEXT_DEADLINE="$(date -u -d "@$NEXT_EPOCH" +'%Y-%m-%dT%H:%M:%SZ')"
   STARTED="$(date -u -d "@$AT_EPOCH" +'%Y-%m-%dT%H:%M:%SZ')"
-  KEEP_PROVISIONAL="$PROVISIONAL"
-  [ "$CONFIRM" = false ] || KEEP_PROVISIONAL=""
+  KEEP_PROVISIONAL="${PROVISIONAL:-$NEXT_DEADLINE}"
+  [ "$ROOT$CONFIRM" = falsefalse ] || KEEP_PROVISIONAL=""
+  [ "$ROOT" = false ] || STARTED=""
   if ! lease_fence_begin "$PR" "$RUN_ID" "$OWNER" "$COMMAND"; then
     exit 0
   fi
   STATE="$(jq -c --arg started "$STARTED" --arg deadline "$NEXT_DEADLINE" --arg provisional "$KEEP_PROVISIONAL" \
-    '.challengerStartedAt=$started | .challengerDeadline=$deadline |
+    '.challengerStartedAt=(if $started == "" then null else $started end) | .challengerDeadline=$deadline |
      .challengerProvisionalDeadline=(if $provisional == "" then null else $provisional end)' <<<"$STATE")"
   if ! write_pr_state "$PR" "$STATE"; then
     lease_fence_end
@@ -3832,8 +3836,8 @@ if [ "$COMMAND" = "challenger-start" ]; then
   fi
   lease_fence_end
   jq -cn --argjson pr "$PR" --arg run "$RUN_ID" --arg deadline "$NEXT_DEADLINE" --arg started "$STARTED" \
-    --arg provisional "$PROVISIONAL" --argjson confirm "$CONFIRM" \
-    '{ok:true,runId:$run,pr:$pr,started:true,alreadyStarted:false,confirmed:$confirm,
+    --arg provisional "$KEEP_PROVISIONAL" --argjson confirm "$CONFIRM" \
+    '{ok:true,runId:$run,pr:$pr,started:($started != ""),alreadyStarted:false,confirmed:$confirm,
       challengerStartedAt:$started,challengerDeadline:$deadline,provisionalDeadline:$provisional}'
   exit 0
 fi

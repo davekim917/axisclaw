@@ -456,6 +456,13 @@ def epoch_or_zero(value):
         return 0
 
 
+def gate_now():
+    """The wall clock, like the real gate's, or the fire's time in a case that
+    sets FAKE_GATE_NOW."""
+    now = os.environ.get("FAKE_GATE_NOW")
+    return epoch_or_zero(now) if now else int(time.time())
+
+
 def gate(argv):
     gs = os.environ["FAKE_GATE_STATE"]
     verb = argv[0]
@@ -532,9 +539,10 @@ def gate(argv):
             # provisional deadline recorded) answers with the deadline already
             # set, then no-deadline / disposition-filed / deadline-passed
             # (judged at the delivery time for --delivered, else now), then
-            # min(at + timeout, provisional + allowance), never earlier than
-            # the deadline in force. An arm keeps the provisional deadline, a
-            # confirm clears it.
+            # for --root now + the checks' limit, else at + timeout, which once
+            # armed is at most the first arm's deadline + allowance and never
+            # earlier than the deadline in force. An arm keeps the first arm's
+            # deadline, a confirm clears it.
             deadline = st.get("challengerDeadline") or ""
             provisional_iso = st.get("challengerProvisionalDeadline") or ""
             if st.get("challengerStartedAt") and deadline and not provisional_iso:
@@ -549,22 +557,27 @@ def gate(argv):
                 return "disposition-filed", out({"ok": False, "refusal": "disposition-filed",
                                                  "error": "the challenger window is already closed for this run"})
             confirm = len(argv) > 3 and argv[3] == "--delivered"
-            now_s = int(time.time())
+            root_post = len(argv) > 3 and argv[3] == "--root"
+            now_s = gate_now()
             at_s = epoch_or_zero(argv[4]) if confirm and len(argv) > 4 else now_s
             at_s = min(at_s, now_s)
-            provisional_iso = provisional_iso or deadline
             in_force = epoch_or_zero(deadline)
             if at_s >= in_force:
                 return "deadline-passed", out({"ok": False, "refusal": "deadline-passed",
                                                "error": "the challenger deadline in force has passed"})
             timeout = int(os.environ.get("SMOKE_GATE_CHALLENGER_TIMEOUT_SECONDS") or 5400)
             allowance = int(os.environ.get("SMOKE_GATE_CHALLENGER_INTAKE_ALLOWANCE_SECONDS") or 3600)
-            nxt = max(in_force, min(at_s + timeout, epoch_or_zero(provisional_iso) + allowance))
-            st["challengerStartedAt"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(at_s))
+            nxt = at_s + timeout
+            if root_post:
+                nxt = now_s + int(os.environ.get("SMOKE_GATE_LANES_TIMEOUT_SECONDS") or 43200)
+            elif provisional_iso:
+                nxt = max(in_force, min(nxt, epoch_or_zero(provisional_iso) + allowance))
             st["challengerDeadline"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(nxt))
-            st["challengerProvisionalDeadline"] = None if confirm else provisional_iso
+            st["challengerStartedAt"] = None if root_post else time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(at_s))
+            provisional_iso = "" if confirm or root_post else provisional_iso or st["challengerDeadline"]
+            st["challengerProvisionalDeadline"] = provisional_iso or None
             write(p, st)
-            return "challenger-start", out({"ok": True, "started": True, "alreadyStarted": False,
+            return "challenger-start", out({"ok": True, "started": not root_post, "alreadyStarted": False,
                                             "confirmed": confirm,
                                             "challengerStartedAt": st["challengerStartedAt"],
                                             "challengerDeadline": st["challengerDeadline"],
@@ -588,7 +601,7 @@ def gate(argv):
             # verb parses it, with epoch_or_zero (:166-173) -- `date -u -d`,
             # whose failure reads as epoch 0, so an unparsable deadline has
             # PASSED. A strict parse here would raise where the gate times out.
-            if epoch_or_zero(deadline) - int(time.time()) > 0:
+            if epoch_or_zero(deadline) - gate_now() > 0:
                 return "deadline-not-passed", out({"ok": False, "refusal": "deadline-not-passed",
                                                    "error": "the challenger deadline has not passed -- keep waiting"})
             root = os.environ.get("SMOKE_GATE_RUN_ROOT", "")

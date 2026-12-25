@@ -52,16 +52,16 @@ For `develop_build_settled`:
    is committing to; markers land at `markers/<lane-id>.json` and take their
    `sourceSha` and `generation` from the contract, never from the caller.
 
-   Declare **coordinator lanes only**. The barrier deliberately does not wait
-   on challenger output — the challenger must never queue behind the lanes it
-   exists to challenge — so a challenger marker in the required set would
-   stall the run forever.
+   Declare **coordinator lanes only**. The barrier does not wait on challenger
+   output, so a challenger marker in the required set would stall the run
+   forever.
 3. Use the task's chat budget for the channel-root message:
    `<coordinator name> — smoke campaign started` (plain words, never a
    log-style tag), then the exact SHA, dev environment, run id, and the
    challenger hand-off as a real @-mention of the challenger's bot username
-   with its independent challenge assignment and the instruction not to read
-   the coordinator's tentative conclusions — a bare name wakes nobody. Scope
+   with its independent challenge assignment and the instruction to save its own
+   findings before it opens recorded evidence and to file when it is called —
+   a bare name wakes nobody. Scope
    and lease owner go in the run record, not the post.
    Resolve the browser credential location from the group's standing
    instructions and mounts. Do not print or copy its values, search other agent
@@ -90,18 +90,31 @@ For `develop_build_settled`:
      <qa-run-root>/<runId> lanes
    ```
 
-   Do not continue until it returns `ready:true`. Then obtain the same owner's
-   `coordinator/preliminary.md` before reading the challenger's disposition. Do
-   not send another chat message from this scheduled turn. The challenger
-   writes its independent `challenger/disposition.md` and
-   `challenger/challenge.complete.json` before checking only that
+   Do not continue until it returns `ready:true`. Then call the challenger once
+   in the run thread, with a real @-mention: all evidence is in, file within the
+   challenger's window (90 minutes unless your deployment sets another), one row
+   per check, `unproven` where it didn't get to one. Obtain the same owner's
+   `coordinator/preliminary.md` before reading the challenger's disposition. Do not send another chat message from this scheduled turn. The
+   challenger writes its independent `challenger/disposition.md` and
+   `challenger/challenge.complete.json`, which names this `runId` and
+   `sourceSha`, before checking only that
    `coordinator/preliminary.md` exists, then its one thread reply mentioning
    the coordinator wakes the per-thread synthesis session.
 6. The per-thread coordinator synthesis session must first run the same
    evidence barrier with phase `synthesis`. If it does not return `ready:true`,
    it must wait for or recover the named missing lane; process state and
    elapsed time do not prove that a worker died. Only after the barrier clears
-   may it publish the sole final verdict and close the gate:
+   may it write `synthesis.json` (the skill's machine-readable verdict files).
+   Before a `GO` it asks which checks still need an answer:
+
+   ```bash
+   python3 /app/skills/smoke-test/scripts/smoke-campaign-controller.py unanswered \
+     <qa-run-root>/<runId>
+   ```
+
+   While that names a check, the verdict is not `GO`: the check has no
+   `supported` row from the challenger and no closed answer in `gaps`. Then it
+   publishes the sole final verdict and closes the gate:
 
    ```bash
    bash /workspace/agent/smoke-develop-gate.sh finish \

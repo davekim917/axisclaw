@@ -4,10 +4,10 @@
 # controller, with gh, curl, ncl and enqueue-send faked at their transport.
 #
 # The timeline is one incident's, by minutes after the claim: the lease lapses
-# at +19, the renewer then fails every tick, the owner's session ends at +60,
-# the challenger files at +76, and the deadline stands at +90 or +120 depending
-# on whether the root's delivery could be confirmed. Fires land at the gaps that
-# run saw, so a lease lapses again wherever a gap passes its TTL.
+# at +19, before the root post is due, the owner's session ends at +60, and the
+# challenger files at +76. Fires land at the gaps that run saw, so a lease
+# lapses again wherever a gap passes its TTL. A second case moves the lapse into
+# the lanes step, where the renewer fails every tick until a poll reclaims.
 #
 # SMOKE_RECLAIM_SCRIPTS points the suite at another revision of this directory,
 # so a reviewer can see which rows that revision fails:
@@ -196,20 +196,21 @@ file_disposition() { # blocked|clear|empty
     blocked)
       printf '# BLOCKED \xe2\x80\x94 campaign stopped; no certification\n\nThe lease lapsed before any lane ran.\n' \
         >"$R/challenger/disposition.md"
-      jq -cn --arg sha "$SHA" '{schemaVersion:1,lane:"challenger",state:"completed",disposition:"BLOCKED",sourceSha:$sha}' \
+      jq -cn --arg sha "$SHA" --arg run "$RUN" '{schemaVersion:1,lane:"challenger",state:"completed",disposition:"BLOCKED",runId:$run,sourceSha:$sha}' \
         >"$R/challenger/challenge.complete.json"
       jq -cn --arg sha "$SHA" '{ready:false,phase:"disposition",sourceSha:$sha,missing:["coordinator/preliminary.md"],invalid:[]}' \
         >"$R/challenger/disposition-barrier.json" ;;
     clear)
       echo '# CLEAR' >"$R/challenger/disposition.md"
-      jq -cn --arg sha "$SHA" '{schemaVersion:1,lane:"challenger",state:"completed",disposition:"CLEAR",sourceSha:$sha}' \
+      jq -cn --arg sha "$SHA" --arg run "$RUN" '{schemaVersion:1,lane:"challenger",state:"completed",disposition:"CLEAR",runId:$run,sourceSha:$sha}' \
         >"$R/challenger/challenge.complete.json" ;;
   esac
 }
 
-# +0 claim, +2 the intake owner acks, +4 the last renewal that lands, then a host
-# too busy to tick until the lease has lapsed at +19. Every tick after it fails
+# +0 claim, +2 the intake owner acks, LAST_TICK the last renewal that lands, then
+# a host too busy to tick until the lease has lapsed. Every tick after it fails
 # for as long as the owner step stays inside the renewer's ceiling.
+LAST_TICK=4
 FIRES=(0 21 30 44 60 80 89 101 110 120 140 150 163 170 190 210 230 250 270)
 FIRST_LATE_TICK=20
 replay() { # <disposition> <owner: settles|running> [last-minute]
@@ -223,7 +224,8 @@ replay() { # <disposition> <owner: settles|running> [last-minute]
   while [ "$m" -le "$last" ]; do
     at "$m"
     [ -z "$RUN" ] || world "$m" "$disposition" "$owner"
-    if [ "$m" = 4 ] || { [ "$(( m % 5 ))" = 0 ] && [ "$m" -ge "$FIRST_LATE_TICK" ]; }; then renew; fi
+    if [ "$m" = "$LAST_TICK" ] || { [ "$(( m % 5 ))" = 0 ] && [ "$m" -gt 0 ] &&
+      { [ "$m" -lt "$LAST_TICK" ] || [ "$m" -ge "$FIRST_LATE_TICK" ]; }; }; then renew; fi
     if [ "$f" -lt "${#FIRES[@]}" ] && [ "${FIRES[$f]}" = "$m" ]; then
       fire
       f=$((f + 1))
@@ -268,20 +270,20 @@ banked_nothing() {
     || fail "$1: the run ends BLOCKED and nothing else: $(cat "$C/state/runs/$RUN/verdict.json" 2>/dev/null)"
 }
 
-ended_after_deadline() { # <label>
-  local deadline minutes
+# The run ends 90 minutes after its lanes step began, not at the checks' limit.
+LANES_LIMIT=""
+ended_idle() { # <label>
+  local minutes
   [ -n "$ENDED_AT" ] || fail "$1: the run never ended: at $(iso "$FAKE_NOW") it still holds PR $PR ($(state '{activeRunId,activeProgressAt,challengerDeadline}' | tr -d '\n')), reclaims $(reclaims); a rival claim answers: $(bash "$GATE" claim "$NEXT_RUN" "$PR" "$SHA" owner-next 2>/dev/null)"
-  deadline="$(/usr/bin/date -u -d "$DEADLINE_SEEN" +%s)"
-  minutes=$(( (deadline - T0) / 60 ))
+  LANES_LIMIT="$(( $(/usr/bin/date -u -d "$(jq -rs '[.[] | select(.kind=="owner" and .slot=="lanes")][0].at' "$OUT/journal.ndjson")" +%s) + 5400 ))"
+  minutes=$(( (LANES_LIMIT - T0) / 60 ))
   [ "$ENDED_AT" -ge "$minutes" ] && [ "$ENDED_AT" -le $((minutes + 45)) ] \
-    || fail "$1: the run ended at +$ENDED_AT, its deadline was +$minutes"
+    || fail "$1: the run ended at +$ENDED_AT, its lanes step's 90 minutes were over at +$minutes"
 }
 
-no_offer_after_deadline() { # <label>
-  local deadline
-  deadline="$DEADLINE_SEEN"
-  jq -s -e --arg d "$deadline" '[.[] | select(.kind=="owner" and .state=="enqueued" and .at > $d)] | length == 0' \
-    "$OUT/journal.ndjson" >/dev/null || fail "$1: an owner step was offered past the deadline: $(jq -c 'select(.kind=="owner")|[.at,.slot,.state]' "$OUT/journal.ndjson" | tail -n 4)"
+no_offer_after_that() { # <label>
+  jq -s -e --arg d "$(iso "$LANES_LIMIT")" '[.[] | select(.kind=="owner" and .state=="enqueued" and .at > $d)] | length == 0' \
+    "$OUT/journal.ndjson" >/dev/null || fail "$1: an owner step was offered past that limit: $(jq -c 'select(.kind=="owner")|[.at,.slot,.state]' "$OUT/journal.ndjson" | tail -n 4)"
 }
 
 verdict_posted_once() { # <label> <name>
@@ -294,35 +296,40 @@ if smoke_case incident-filed-blocked; then
 # The incident: the owner stopped, the challenger filed BLOCKED, no marker.
 new_case incident
 replay blocked settles
-ended_after_deadline incident
-[ "$(fires '[.[] | select(.pollMode == "recovery-only" and .pollTrigger == "pr_build_settled")] | length')" -ge 1 ] \
-  || fail "incident: the recovery poll must reclaim the lapsed run while the renewer is failing: $(fires '[.[] | [.fire,.renewer.state,.pollMode,.pollTrigger]]')"
+ended_idle incident
+# The root was due while the lease had lapsed. It waited for the reclaim, so the
+# checks have their own limit, not what was left of the claim's 90 minutes.
+ROOT_AT="$(jq -rs '[.[] | select(.kind=="send" and .slot=="root")][0].at' "$OUT/journal.ndjson")"
+[ "$(( $(/usr/bin/date -u -d "$DEADLINE_SEEN" +%s) - $(/usr/bin/date -u -d "$ROOT_AT" +%s) ))" = 43200 ] \
+  || fail "incident: a lapsed lease at the root post cost the checks their limit: root $ROOT_AT, deadline $DEADLINE_SEEN"
+[ "$(reclaims)" -ge 1 ] || fail "incident: a poll must reclaim the lapsed run: $(fires '[.[] | [.fire,.renewer.state,.pollMode,.pollTrigger]]')"
 [ "$(state .completedRunId)" = "$RUN" ] && [ "$(state '.activeRunId // ""')" = "" ] \
   || fail "incident: the gate records the run as finished: $(cat "$C/state/pr-$PR-state.json")"
 jq -s -e '[.[] | select(.kind=="gate" and .slot=="finish" and .state=="done")] | length == 1' "$OUT/journal.ndjson" >/dev/null \
   || fail "incident: finish carries it; the gate refuses challenger-timeout on a filed disposition"
 banked_nothing incident
-no_offer_after_deadline incident
+no_offer_after_that incident
 verdict_posted_once incident no-lane-work
 slot_is_free incident
 fi
 
 if smoke_case incident-empty-disposition; then
-# The same loop with a zero-byte disposition: the gate counts that as not filed,
-# so the existing timeout ends it, and no-lane-work is never named.
+# The lease lapses during the lanes step, and the disposition is a zero-byte
+# file, which the gate counts as not filed: the run ends the same way.
 new_case empty
-replay empty settles
-ended_after_deadline empty
-jq -s -e '[.[] | select(.kind=="gate" and .slot=="challenger-timeout" and .state=="done")] | length == 1' "$OUT/journal.ndjson" >/dev/null \
-  || fail "empty: challenger-timeout carries it: $(jq -c 'select(.kind=="gate")|[.slot,.state,.detail.refusal]' "$OUT/journal.ndjson")"
+LAST_TICK=34 FIRST_LATE_TICK=60 replay empty settles
+ended_idle empty
+[ "$(fires '[.[] | select(.pollMode == "recovery-only" and .pollTrigger == "pr_build_settled")] | length')" -ge 1 ] \
+  || fail "empty: the recovery poll must reclaim the lapsed run while the renewer is failing: $(fires '[.[] | [.fire,.renewer.state,.pollMode,.pollTrigger]]')"
+jq -s -e '[.[] | select(.kind=="gate" and .state=="done") | .slot] == ["finish"]' "$OUT/journal.ndjson" >/dev/null \
+  || fail "empty: finish carries it: $(jq -c 'select(.kind=="gate")|[.slot,.state,.detail.refusal]' "$OUT/journal.ndjson")"
 banked_nothing empty
-[ "$(jq '[.messages[] | select(.text | contains("no-lane-work"))] | length' "$C/fake/enqueue.json")" = 0 ] \
-  || fail "empty: this ending is the challenger timeout, not no-lane-work"
+verdict_posted_once empty no-lane-work
 slot_is_free empty
 fi
 
 if smoke_case live-first-lane-keeps-its-slot; then
-# Past the same deadline with no lane finished, but the host says the lanes owner
+# Past the same 90 minutes with no lane finished, but the host says the lanes owner
 # is still running and the challenger's disposition does not close the campaign.
 new_case live-lane
 FIRST_LATE_TICK=5

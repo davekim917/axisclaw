@@ -313,9 +313,27 @@ its marker at whatever generation the contract carries when it writes — so bum
 ordering; it is not a substitute for it.
 
 The coordinator runs `scripts/smoke-evidence-barrier.sh <run-dir> lanes`
-and obtains its retained owner's `coordinator/preliminary.md`. The challenger
-owner writes `challenger/disposition.md` first. Neither side reads the other
-file before its own conclusion is durable.
+and obtains its retained owner's `coordinator/preliminary.md`. Neither side
+reads the other's conclusion before its own is durable.
+
+**The challenger files once, after the last check.**
+
+1. From the root post on it does its own work: replays, attacks, the UI
+   adversary lane. Before it opens any recorded evidence it saves
+   `challenger/own-findings.json`: `{"schemaVersion":1,"at":"<ISO time>",
+   "coordinatorResultsOpened":false,"findings":[...]}`. That keeps the order on
+   record.
+2. When the lanes barrier is ready, one post in the run thread mentions the
+   challenger and says how many minutes it has from that post's delivery. It then reviews the recorded evidence and,
+   before it reads `coordinator/preliminary.md`, files
+   `challenger/disposition.md` and `challenger/challenge.complete.json` with
+   one row per check (see the verdict files below).
+3. By the deadline it files what it has. A check it didn't get to is
+   `unproven`. A filing counts if it names this run and commit and both files
+   were written by the deadline, whenever the controller sees them. Until the
+   verdict is fixed, the newest such version counts. What is written after the
+   deadline changes nothing. A challenger that can't work at all files `BLOCKED` at any time,
+   and that closes a run in which no check finishes (`no-lane-work` below).
 
 **The run thread is a contamination channel, and it is gated.** A disposition
 posted with a mention injects its full contents into the other parent's context
@@ -332,9 +350,7 @@ coordinator's preliminary — so the post can no longer contaminate a conclusion
 that does not exist yet. Anything else names what is missing; preserve the owner
 and checkpoint, then use the existing controller/watcher observation or
 bounded deadline. Do not keep a technical owner polling an unchanged barrier,
-and do not post. The gate deliberately does NOT require the coordinator's lane
-markers: the challenger must never queue behind the lanes it exists to
-challenge.
+and do not post.
 
 The coordinator's own publish gate is the `synthesis` phase, which additionally
 requires every declared lane marker. Neither parent posts conclusions to the
@@ -1151,6 +1167,11 @@ run's completion:
 It is the shape a browser-only lane always records as a pass, because the
 tester never tries what the UI does not offer.
 
+The coordinator runs the crossings; the challenger's review of the recorded
+evidence is the second check. A recorded crossing carries the seat's role,
+tenant, markets and brands, the exact request and its answer, and proof that an
+allowed seat can open the same item. Without all of that its row is `unproven`.
+
 This has teeth only when the seats are real. Requirements:
 
 - **Two or more seats, scoped and non-overlapping**, and no seat holding the
@@ -1922,11 +1943,21 @@ not require racing its worker.
 
 ### Machine-readable verdict files (additive)
 
-These two files feed the shadow campaign controller
-(`scripts/smoke-campaign-controller.py`). They add records and change
-nothing else: the barrier, `finish`, and the posted verdict stay exactly as
-above. A run that lacks them still finishes the same way today. Only the
-shadow controller records it as unable to reach `GO`.
+These two files feed the campaign controller
+(`scripts/smoke-campaign-controller.py`). The barrier and the gate's `finish`
+don't read them. One rule holds with and without the controller: no `GO` while a
+check has neither a `supported` row from the challenger nor a closed answer in
+`gaps`. A live controller refuses that `GO`. In every other run the coordinator
+asks before it finishes `GO`:
+
+```bash
+python3 /app/skills/smoke-test/scripts/smoke-campaign-controller.py unanswered <run-dir>
+```
+
+It names the checks that still need an answer, and exits 1 while there are any.
+It looks at nothing else: whether the challenger filed at all, and whether it
+said `BLOCKED` or left a dissent open, the coordinator checks itself. A live
+controller checks all of it, so there a run without these files can't reach `GO`.
 
 Once an operator sets `SMOKE_CONTROLLER_MODE=live` and points the PR gate
 task at `scripts/smoke-controller-live.sh`, the controller drives new PR
@@ -2017,7 +2048,7 @@ do its job without. Both used to stay in the controller's own journal.
   branch declined to create (`_maybe_synthesis_overdue_blocked`, `:3502`,
   reading that obligation at `:3508-3509`), so it could not fire either.
 - **A re-minted owner token.** `poll` mints a fresh coordinator owner token on
-  every same-SHA recovery (`smoke-pr-gate.sh:5737`), which is how a coordinator
+  every same-SHA recovery (`smoke-pr-gate.sh:5741`), which is how a coordinator
   that died is recovered and is not negotiable; `adopt`'s fence adds no
   authority check of its own, which is what makes it safe and is also not
   negotiable. The gap was the owner in between: `controller/wake.json` is the
@@ -2172,9 +2203,13 @@ controller's kill switch: `SMOKE_CONTROLLER_MODE` other than `live` makes a
 tick a no-op.
 
 - **Challenger**: in the `challenger/challenge.complete.json` it already
-  writes, add `dissents`: one entry per disputed finding, `[{"id": "<finding
+  writes, add this run's `runId` and the full `sourceSha`; a filing without them,
+  or with others, is no filing. Add `dissents`: one entry per disputed finding, `[{"id": "<finding
   id or D-n>"}]`, with unique, non-empty ids. Use `[]` only with
-  `disposition: "CLEAR"`.
+  `disposition: "CLEAR"`. Add `lanes`: one row per declared check,
+  `[{"lane": "<laneId>", "generation": <contract lane generation>, "status":
+  "supported|disputed|unproven"}]`. A check without a row, or with a row for an
+  older generation, counts as unchallenged, and the run record names it.
 - **Coordinator-side owner**: at synthesis, after the barrier clears and
   before `finish`, write `synthesis.json` at the run root:
 
@@ -2192,8 +2227,9 @@ tick a no-op.
    "dataDate": "<one line under 200 characters, e.g. \"Client A invoices to 2026-09-11, read 2026-11-03\"; the controller prints it as the verdict's Data line and cuts anything longer>"}
   ```
 
-  Give every confirmed finding, every lane without a passing marker, and
-  every id in the challenger's `dissents` its own disposition. A disposition
+  Give every confirmed finding, every lane without a passing marker or without
+  a `supported` row from the challenger (in `gaps`), and every id in the
+  challenger's `dissents` its own disposition. A disposition
   must be `fixed-verified`, `not-blocking:<reason>`, or
   `refuted:<path>`, where the path names a non-empty file inside the run.
   `verdict` is the verdict you pass to `finish`. Never widen it to fit the
@@ -2323,8 +2359,8 @@ idle poll, wakes once per run id for any claimed run quiet for
 (default 30 + 30 min) whose PR is not a settle candidate. The wake mints
 nothing and changes no owner, lease or authority. On it: read
 `notSettling.reason` (`not_settled`, `head_moved`, `pr_closed`, `pr_merged`,
-`label_removed`, …). If `challengerDispositionFiled` is true the evidence is
-complete and only synthesis is owed — once `leaseLive` is false, resume the
+`label_removed`, …). If `challengerDispositionFiled` is true and the
+lanes barrier is ready, only synthesis is owed — once `leaseLive` is false, resume the
 **same** run id with `claim <runId> <pr> <sourceSha>`, which moves the
 completion contract onto your token itself (its answer carries
 `contractAdoption`); run `smoke-run-scaffold.sh adopt <run-dir> <sourceSha>`
@@ -2342,24 +2378,19 @@ however busy the owner looks, so an owner looping on live writes still surfaces.
 A run tree it cannot scan counts as quiet. The legacy brief route still alarms
 at the SLA, because that is where its claim renewer stops renewing.
 
-**A run nobody is working ends itself (`no-lane-work`).** `challenger-timeout`
-is refused once a disposition is filed, and the synthesis safety net sits behind
-the lanes barrier, so a run whose challenger filed before any lane finished used
-to be re-offered its lanes step for hours, reclaimed each time its lease lapsed,
-while a new `claim` was refused. The controller now finishes it `BLOCKED`,
-through `finish`, with the failed check `no-lane-work: ...` in the verdict post
-and the PR's run record, when all of these hold: the challenger deadline has
-passed, `challenger/disposition.md` is filed, the lanes barrier is not ready, no
-marker exists, and there is positive evidence nothing is running. That evidence
-is `disposition: BLOCKED` in `challenger/challenge.complete.json`, or the host
-reporting the phase-dispatched lanes owner's session settled with no new
-dispatch pending. A `progress` stamp is not evidence, because the controller's
-own keepalive stamps every fire. So a running owner, a status the host cannot
-report, and a brief-route owner (which has no host status) all keep the slot.
-A `BLOCKED` ending writes no marker and touches no hold, so nothing carries
-forward, and the slot is free for an ordinary `claim`. With no disposition
-filed, `challenger-timeout` ends the run at the deadline as before, even with a
-lane running.
+**A run whose checks never finish ends itself.** From the root post the checks
+have `SMOKE_GATE_LANES_TIMEOUT_SECONDS` (default 12 hours). After that the run
+finishes `BLOCKED`, whether a lane hangs or the challenger filed early. A run
+nobody works on ends sooner (`no-lane-work`): 90 minutes after its lanes step
+began, if no marker exists and there is positive evidence nothing is running.
+That evidence is `disposition: BLOCKED` in `challenger/challenge.complete.json`,
+or the host reporting the phase-dispatched lanes owner's session settled with no
+new dispatch pending. A `progress` stamp is not evidence, because the
+controller's own keepalive stamps every fire. So a running owner, a status the
+host cannot report, and a brief-route owner (which has no host status) all keep
+the slot until the overall limit. A `BLOCKED` ending writes no marker and
+touches no hold, so nothing carries forward, and the slot is free for an
+ordinary `claim`.
 
 **A `--takeover` does not stop the incumbent; it only stops it from *counting*.**
 The gate records who it displaced, so the displaced run's next `progress`,
@@ -2776,15 +2807,15 @@ before doing it, and progress narration ("lane B1 is still running, barrier is
 short three markers") are defects, not diligence — whether posted by the
 coordinator, the challenger, or a worker relaying through either. The
 legitimate posts for one run are exactly the ones already named above: the
-root post, one reply per browser lane whose evidence became durable, the
-verdict, the fix hand-off, and the one seat hand-off a root's seat plan named
-(the coordinator transfers the leases first, then mentions the challenger).
-Nothing else earns a message; put it in the
-final report instead, or not at all. This is checkable after the fact without
-reading intent: count the thread's posts and subtract one for the root, one
-per browser lane, one for the verdict, one per fix hand-off, and one for a
-named seat hand-off — anything left over is narration that should not have
-posted.
+root post, one reply per browser lane whose evidence became durable, the call
+to the challenger when the last check is in, the verdict, the fix hand-off, and
+the one seat hand-off a root's seat plan named (the coordinator transfers the
+leases first, then mentions the challenger). Nothing else earns a message; put
+it in the final report instead, or not at all. This is checkable after the fact
+without reading intent: count the thread's posts and subtract one for the root, one
+per browser lane, one for the call to the challenger, one for the verdict, one
+per fix hand-off, and one for a named seat hand-off — anything left over is
+narration that should not have posted.
 
 Run a changed-surface `audit` for each settled develop SHA. Any user-visible
 change must include a real-browser frontend lane even when the diff looks
@@ -2919,24 +2950,26 @@ This prevents two private state roots
 from opening different live run IDs for the same PR; only an explicitly
 authorized `--takeover` may replace a live different-run binding.
 
-**The challenger's window starts when the root post is delivered.** `claim`
-stamps a provisional `challengerDeadline` (claim + `SMOKE_GATE_CHALLENGER_TIMEOUT_SECONDS`,
-default 90 min). Whoever posts the root thread runs
-`challenger-start <run-id> <owner-token>` just before each attempt of the post
-and names the deadline it answers in the post. That arms the deadline to
-min(now + timeout, provisional + `SMOKE_GATE_CHALLENGER_INTAKE_ALLOWANCE_SECONDS`,
-default 60 min), never earlier than the deadline in force, so an attempt that
-fails and is retried does not spend the window. Once the post's delivery
-receipt is in, `challenger-start <run-id> <owner-token> --delivered <delivered-at>`
-moves the start to that delivery time by the same formula, once; every later
-call answers with that deadline. A same-SHA recovery keeps the start, and it
-refuses (`deadline-passed`) once the deadline in force has gone (for
-`--delivered`: when the post was delivered after it), so a run whose root never
-went out still times out at the provisional deadline. An answer that decides
-nothing (`lease-unavailable`, a busy lock, or no answer) means hold the root and
-ask again rather than post on the old deadline, until that deadline passes; for
-`--delivered`, ask again with the same delivery time. The campaign controller
-does this itself.
+**One deadline moves with the run** (`challengerDeadline`). Once it has passed
+with no disposition filed, `challenger-timeout` ends the run `BLOCKED`, and the
+run record names every check without a second look. `claim` sets it for the root
+post (`SMOKE_GATE_CHALLENGER_TIMEOUT_SECONDS`, default 90 min). Whoever posts to
+the run thread moves it:
+
+- `challenger-start <run-id> <owner-token> --root`, before each attempt of the
+  root post: the checks' overall limit.
+- `challenger-start <run-id> <owner-token>`, before each attempt of the call
+  that all evidence is in: now + 90 min. The post names that length, because it
+  runs from the delivery. A further attempt gets at most `SMOKE_GATE_CHALLENGER_INTAKE_ALLOWANCE_SECONDS` (60 min)
+  more than the first.
+- `challenger-start <run-id> <owner-token> --delivered <delivered-at>`, once that
+  post's delivery receipt is in: 90 min from the delivery, final.
+
+A same-SHA recovery keeps the deadline. A passed one is never revived
+(`deadline-passed`). An answer that decides nothing (`lease-unavailable`,
+`lease-lapsed`, a busy lock, or no answer) means hold the post and ask again
+until the deadline in force passes. The campaign controller does all of this itself. A run whose root
+post went out before this rule keeps its old deadline and its early filing.
 
 The default lease lasts 15 minutes. While a coordinator is actively running,
 call `progress <run-id> <owner-token>` at least every 10 minutes; a successful
@@ -2963,7 +2996,7 @@ with `different coordinator owner` until the recovery owner takes ONE of:
 
 ```bash
 # SAME run id, SAME sourceSha — continue the campaign. Keeps every lane,
-# generation and marker; the original challenger deadline still applies.
+# generation and marker; the deadline in force still applies.
 SMOKE_LANE_ROLE=coordinator SMOKE_GATE_OWNER=<your-token> \
 bash /app/skills/smoke-test/scripts/smoke-run-scaffold.sh adopt <run-dir> <source-sha>
 

@@ -2524,12 +2524,12 @@ jq -e '.activeRunId == null and .completedRunId == "run-intake-dead" and .comple
   "$STATE_DIR/pr-68-state.json" >/dev/null || { echo "7d: the slot was not released BLOCKED" >&2; exit 1; }
 unset SMOKE_GATE_RUN_ROOT
 
-# --- 7e. challenger-start anchors the challenger's window to the root post ---
-# `claim` stamps a provisional deadline; the challenger only starts at the root
-# post. `challenger-start` arms the deadline before each attempt of the root,
-# to min(now + timeout, provisional + intake allowance), never moving it back.
-# A same-SHA recovery keeps it, an expired deadline is never revived, and a run
-# whose root never goes out still times out at the provisional deadline.
+# --- 7e. challenger-start anchors the challenger's window to the call ---
+# `claim` stamps a deadline for the root post. `challenger-start` arms the
+# challenger's window before each attempt of the post that all evidence is in;
+# a further attempt moves it to at most the first one's deadline + allowance,
+# never back. A same-SHA recovery keeps it, an expired deadline is never
+# revived, and a run whose root never goes out times out at the claim's own.
 START_SHA="$(sha 5)"
 stalled_fixture 69 "$START_SHA"
 pr69() { jq -c "$1" "$STATE_DIR/pr-69-state.json" > "$STATE_DIR/pr-69-state.tmp"; mv "$STATE_DIR/pr-69-state.tmp" "$STATE_DIR/pr-69-state.json"; }
@@ -2549,18 +2549,19 @@ jq -e --arg d "$START_PROVISIONAL" '.challengerDeadline == $d and .challengerSta
 START_BEFORE="$(date -u +%s)"
 START_OUT="$(bash "$GATE" challenger-start run-start owner-start)"
 START_AFTER="$(date -u +%s)"
-jq -e --arg p "$START_PROVISIONAL" '.ok == true and .started == true and .provisionalDeadline == $p' <<<"$START_OUT" >/dev/null ||
+jq -e '.ok == true and .started == true and .provisionalDeadline == .challengerDeadline' <<<"$START_OUT" >/dev/null ||
   { echo "7e: challenger-start did not start: $START_OUT" >&2; exit 1; }
 START_DEADLINE="$(jq -r '.challengerDeadline' <<<"$START_OUT")"
 START_EPOCH="$(date -u -d "$START_DEADLINE" +%s)"
 [ "$START_EPOCH" -ge $(( START_BEFORE + 5400 )) ] && [ "$START_EPOCH" -le $(( START_AFTER + 5400 )) ] ||
-  { echo "7e: the challenger did not get its full window from the root post ($START_DEADLINE)" >&2; exit 1; }
+  { echo "7e: the challenger did not get its full window from the call ($START_DEADLINE)" >&2; exit 1; }
 jq -e --arg d "$START_DEADLINE" --argjson o "$START_OUT" \
   '.challengerDeadline == $d and .challengerStartedAt == $o.challengerStartedAt' "$STATE_DIR/pr-69-state.json" >/dev/null
-# The arm is kept provisional, measured from the claim-time deadline.
+# The arm is kept provisional, and later ones are measured from it.
+START_PROVISIONAL="$START_DEADLINE"
 jq -e --arg p "$START_PROVISIONAL" '.challengerProvisionalDeadline == $p' "$STATE_DIR/pr-69-state.json" >/dev/null ||
-  { echo "7e: an arm did not keep the claim-time deadline" >&2; exit 1; }
-# A re-arm (the root's next attempt) moves the start forward, never back.
+  { echo "7e: an arm did not keep the first attempt's deadline" >&2; exit 1; }
+# A re-arm (the post's next attempt) moves the start forward, never back.
 REARM_OUT="$(bash "$GATE" challenger-start run-start owner-start)"
 jq -e --arg p "$START_PROVISIONAL" --arg d "$START_DEADLINE" '
   .ok == true and .started == true and .confirmed == false and .provisionalDeadline == $p and .challengerDeadline >= $d' \
@@ -2569,7 +2570,7 @@ START_DEADLINE="$(jq -r '.challengerDeadline' <<<"$REARM_OUT")"
 START_OUT="$REARM_OUT"
 # challenger-timeout keys on the re-anchored deadline.
 bash "$GATE" challenger-timeout run-start owner-start | jq -e '.ok == false and .refusal == "deadline-not-passed"' >/dev/null
-# A same-SHA recovery keeps the anchor and its claim-time deadline.
+# A same-SHA recovery keeps the anchor and the first attempt's deadline.
 expire_lease "$SMOKE_GATE_LEASE_DIR/lease-run-start.json"
 SMOKE_GATE_PROGRESS_STALE_SECONDS=0 bash "$GATE" claim run-start 69 "$START_SHA" owner-start-2 | jq -e '.ok == true' >/dev/null
 jq -e --arg d "$START_DEADLINE" --argjson o "$START_OUT" --arg p "$START_PROVISIONAL" \
@@ -2643,16 +2644,28 @@ bash "$GATE" challenger-start run-floor owner-floor --delivered "$(iso_at $(( $(
   jq -e --arg d "$FLOOR_DL" '.ok == true and .confirmed == true and .challengerDeadline == $d' >/dev/null ||
   { echo "7f: a confirm moved the armed deadline back" >&2; exit 1; }
 bash "$GATE" release run-floor owner-floor >/dev/null
-# The ceiling: an intake that ate most of the window gets the allowance, not a
-# full fresh window.
+# The root post gives the checks their own limit and starts no window; the call
+# that all evidence is in then takes the deadline back to a full window. A
+# further attempt is capped at the first one's deadline plus the allowance.
 bash "$GATE" claim run-slow 69 "$START_SHA" owner-slow | jq -e '.ok == true' >/dev/null
 jq -e '.challengerStartedAt == null' "$STATE_DIR/pr-69-state.json" >/dev/null ||
   { echo "7e: a new campaign inherited the previous run's anchor" >&2; exit 1; }
-SLOW_PROVISIONAL_EPOCH="$(( $(date -u +%s) + 600 ))"
-pr69 ".challengerDeadline=\"$(iso_at "$SLOW_PROVISIONAL_EPOCH")\""
-bash "$GATE" challenger-start run-slow owner-slow | jq -e --arg d "$(iso_at $(( SLOW_PROVISIONAL_EPOCH + 3600 )))" '
+ROOT_FROM="$(date -u +%s)"
+ROOT_OUT="$(SMOKE_GATE_LANES_TIMEOUT_SECONDS=20000 bash "$GATE" challenger-start run-slow owner-slow --root)"
+ROOT_UNTIL="$(date -u -d "$(jq -r '.challengerDeadline' <<<"$ROOT_OUT")" +%s)"
+jq -e '.ok == true and .started == false' <<<"$ROOT_OUT" >/dev/null &&
+  [ "$ROOT_UNTIL" -ge $(( ROOT_FROM + 20000 )) ] && [ "$ROOT_UNTIL" -le $(( ROOT_FROM + 20100 )) ] &&
+  jq -e '.challengerStartedAt == null and .challengerProvisionalDeadline == null' "$STATE_DIR/pr-69-state.json" >/dev/null ||
+  { echo "7e: the root post did not give the checks their limit: $ROOT_OUT" >&2; exit 1; }
+bash "$GATE" challenger-timeout run-slow owner-slow | jq -e '.refusal == "deadline-not-passed"' >/dev/null
+CALL_UNTIL="$(date -u -d "$(bash "$GATE" challenger-start run-slow owner-slow | jq -r '.challengerDeadline')" +%s)"
+[ "$CALL_UNTIL" -ge $(( ROOT_FROM + 5400 )) ] && [ "$CALL_UNTIL" -le $(( ROOT_FROM + 5500 )) ] ||
+  { echo "7e: the call did not take the checks' limit back to the challenger's window" >&2; exit 1; }
+SLOW_FIRST_EPOCH="$(( $(date -u +%s) + 600 ))"
+pr69 ".challengerDeadline=\"$(iso_at "$SLOW_FIRST_EPOCH")\" | .challengerProvisionalDeadline=\"$(iso_at "$SLOW_FIRST_EPOCH")\""
+bash "$GATE" challenger-start run-slow owner-slow | jq -e --arg d "$(iso_at $(( SLOW_FIRST_EPOCH + 3600 )))" '
   .ok == true and .started == true and .challengerDeadline == $d' >/dev/null ||
-  { echo "7e: re-anchoring exceeded provisional + allowance" >&2; exit 1; }
+  { echo "7e: a further attempt exceeded the first one's deadline + allowance" >&2; exit 1; }
 bash "$GATE" release run-slow owner-slow >/dev/null
 # Structural refusals, each with its code and nothing written.
 bash "$GATE" claim run-late 69 "$START_SHA" owner-late | jq -e '.ok == true' >/dev/null

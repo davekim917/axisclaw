@@ -18,9 +18,11 @@ claimed it wakes the first fire). Artifacts appear at their recorded mtimes (the
 contract at its createdAt: its file mtime is its LAST rewrite); identity checks
 at each line's readAt. The historical gate `finish` is never applied: the
 controller must reach finish itself (actual verdict/finishedAt are compared,
-not injected). The challenger
-deadline is claim + 5400 s (smoke-pr-gate.sh:1286 default; deadlines are stamped
-since 57b339e0b, 2026-08-29, before this corpus). History has no synthesis.json
+not injected). The deadline
+is claim + 43200 s, the gate's limit for the checks from the root post on. The
+filings of this corpus predate the rule that they name their run and commit and
+carry a row per check (some are prose only), so the replay adds that, with every
+check `supported`: it compares the coordination, not the second look. History has no synthesis.json
 (a new contract, CONTROLLER-SPEC s2), so --mode chooses what the owner writes
 when synthesis.md appeared:
   faithful  proposes the verdict the campaign actually reached, bound to the
@@ -59,7 +61,7 @@ sys.path.insert(0, SCRIPT_DIR)
 import smoke_run_id  # noqa: E402
 CONTROLLER_PATH = os.path.join(SCRIPT_DIR, "smoke-campaign-controller.py")
 FIRE_SECONDS = 600
-CHALLENGER_TIMEOUT_SECONDS = 5400
+LANES_TIMEOUT_SECONDS = 43200
 TERMINAL = {"pass", "fail", "blocked", "void", "completed"}
 
 # Credential-shaped content never enters the corpus: the builder copies only
@@ -357,7 +359,7 @@ def load_controller():
     return mod
 
 
-def _write(path, content):
+def _write(path, content, at=None):
     os.makedirs(os.path.dirname(path), exist_ok=True)
     with open(path, "w") as fh:
         if content is None:
@@ -366,6 +368,16 @@ def _write(path, content):
             fh.write(content + "\n")
         else:
             json.dump(content, fh)
+    if at:
+        os.utime(path, (at.timestamp(), at.timestamp()))
+
+
+def _filing_doc(entry, content):
+    contract = next(f["content"] for f in entry["files"] if f["path"] == "completion-contract.json")
+    generation = {lane.get("id"): lane.get("generation", 1) for lane in contract.get("lanes") or []}
+    lanes = [os.path.basename(rel)[:-len(".json")] for rel in contract["requiredLaneMarkers"]]
+    return dict(content, runId=entry["runId"], sourceSha=contract["sourceSha"], lanes=[
+        {"lane": lane, "generation": generation.get(lane, 1), "status": "supported"} for lane in lanes])
 
 
 def _synthesis_doc(entry, verdict, mode):
@@ -454,7 +466,7 @@ def replay_one(ctl, entry, mode, work, effects="shadow"):
     claim_at = parse_iso(entry["claimAt"])
     actual = entry["actual"]
     fin_at = parse_iso(actual["finishedAt"])
-    deadline = claim_at + dt.timedelta(seconds=CHALLENGER_TIMEOUT_SECONDS)
+    deadline = claim_at + dt.timedelta(seconds=LANES_TIMEOUT_SECONDS)
 
     def call(argv):
         buf = io.StringIO()
@@ -515,6 +527,10 @@ def replay_one(ctl, entry, mode, work, effects="shadow"):
                 cited_by[e] = min(cited_by.get(e, f["at"]), f["at"])
     events = [(min(parse_iso(f["at"]), parse_iso(cited_by.get(f["path"], f["at"]))), "file", f)
               for f in entry["files"]]
+    filed = {f["path"]: f["at"] for f in entry["files"] if f["path"].startswith("challenger/")}
+    if "challenger/disposition.md" in filed and "challenger/challenge.complete.json" not in filed:
+        events.append((parse_iso(filed["challenger/disposition.md"]), "file",
+                       {"path": "challenger/challenge.complete.json", "content": {}}))
     events += [(parse_iso(i["at"]), "identity", i) for i in entry["identityChecks"]]
     syn = next((f for f in entry["files"] if f["path"] == "synthesis.md"), None)
     if syn:
@@ -541,7 +557,10 @@ def replay_one(ctl, entry, mode, work, effects="shadow"):
                 if payload["path"].endswith("/"):
                     os.makedirs(os.path.join(run_dir, payload["path"]), exist_ok=True)
                 else:
-                    _write(os.path.join(run_dir, payload["path"]), payload.get("content"))
+                    content = payload.get("content")
+                    if payload["path"] == "challenger/challenge.complete.json" and isinstance(content, dict):
+                        content = _filing_doc(entry, content)
+                    _write(os.path.join(run_dir, payload["path"]), content, events[ei][0])
             elif kind == "identity":
                 p = os.path.join(run_dir, "coordinator/identity-checks.ndjson")
                 os.makedirs(os.path.dirname(p), exist_ok=True)
