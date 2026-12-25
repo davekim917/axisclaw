@@ -1,7 +1,8 @@
 /**
  * How a Render env value is shown to an agent or on a card. A key on the resource's plaintext list is shown as is,
- * except that a value holding an `@` (a URL's userinfo) or a URL-like value we cannot parse is masked whole, unless it
- * is nothing but email addresses and `@domain` entries, and a URL's query and fragment (where tokens hide) are masked;
+ * except that a value holding an `@` (a URL's userinfo), a `password=` or a URL-like value we cannot parse is masked
+ * whole, unless it is nothing but email addresses and `@domain` entries, and a URL's query and fragment (where tokens
+ * hide) are masked;
  * every other value is masked. A mask is the value's length and a keyed HMAC-SHA256: the key never leaves the host, so
  * a short secret cannot be recovered by hashing guesses, while two equal values still mask the same ("matches dev",
  * "changed since").
@@ -63,8 +64,12 @@ export function maskValue(value: string, key: Buffer): string {
 /** Every entry is an address or `@domain`, so a URL, `user:password` or a dotted token among them keeps the value masked. */
 const EMAIL_LIST_RE = /^[\w.+*-]*@(?:[a-z\d-]+\.)+[a-z]{2,}(?:[\s,;]+[\w.+*-]*@(?:[a-z\d-]+\.)+[a-z]{2,})*$/i;
 
+/** The password of a `key=value` login, a JSON object or a URL's query. */
+const PASSWORD_RE = /(?:pass(?:word|wd|phrase)?|pwd|psw)["']?\s*[:=]/i;
+
 function maskUrlParts(value: string, key: Buffer): string {
   if (EMAIL_LIST_RE.test(value.trim())) return value;
+  if (PASSWORD_RE.test(value)) return maskValue(value, key);
   // A URL carries a credential in its userinfo, and the userinfo's edges (an unencoded `#`, `?` or `/`, several hosts,
   // no scheme) are exactly what parsers disagree on, so a listed value holding an `@` is masked whole.
   if (value.includes('@')) return maskValue(value, key);

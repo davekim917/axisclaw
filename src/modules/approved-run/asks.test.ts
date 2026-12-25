@@ -109,7 +109,7 @@ const TARGET: RenderTarget = {
       restarts: true,
       deploys: true,
     },
-    [DEV_SERVICE]: { label: 'Acme dev', plaintextEnv: [] },
+    [DEV_SERVICE]: { label: 'Acme dev', plaintextEnv: [], restarts: true, deploys: true },
     'dpg-aaaaaaaaaaaaaaaaaaaa-a': { label: 'Acme database', plaintextEnv: [] },
   },
 };
@@ -117,8 +117,10 @@ const TARGET: RenderTarget = {
 const render = (request: unknown, before: Array<SettingBefore | null> = []) => {
   const c = classifyRenderRequest(TARGET, request);
   expect(c.denyReasons).toEqual([]);
-  return renderAsks(TARGET, c, new Set([DEV_SERVICE]), before);
+  return renderAsks(TARGET, c, new Set([DEV_SERVICE, 'dpg-bbbbbbbbbbbbbbbbbbbb-a']), before);
 };
+
+const loginTo = (letter: string) => `postgres://app:pw@dpg-${letter.repeat(20)}-a.ohio-postgres.render.com/shop`;
 
 describe('Render calls', () => {
   const at = (service: string, rest: string) => `/v1/services/${service}/${rest}`;
@@ -148,6 +150,9 @@ describe('Render calls', () => {
       { method: 'PUT', path: at(DEV_SERVICE, 'env-vars/API_KEY'), body: { value: 'x' } },
       [{ unreadable: 'hidden' }],
     ],
+    ['a secret taken off a dev service', { method: 'DELETE', path: at(DEV_SERVICE, 'env-vars/API_KEY') }, []],
+    ['a deploy of a dev service', { method: 'POST', path: at(DEV_SERVICE, 'deploys'), body: {} }, []],
+    ['a restart of a dev service', { method: 'POST', path: at(DEV_SERVICE, 'restart') }, []],
     [
       'a job on a dev service',
       { method: 'POST', path: at(DEV_SERVICE, 'jobs'), body: { startCommand: 'npm test' } },
@@ -190,6 +195,50 @@ describe('Render calls', () => {
     ],
   ])('%s asks', (_name, request, before) => {
     expect(render(request, before)).toHaveLength(1);
+  });
+
+  const PROD_DB = `dpg-${'a'.repeat(20)}`;
+  const DEV_DB = `dpg-${'b'.repeat(20)}`;
+  const setOnDev = (value: string) => ({
+    method: 'PUT',
+    path: at(DEV_SERVICE, 'env-vars/DATABASE_URL'),
+    body: { value },
+  });
+  const REASON = "DATABASE_URL on Acme dev gets the login of a Render database that isn't on the dev list";
+
+  const REDIS_PROXY = 'ohio-kv.render.com';
+  const FORMS: Array<[string, (database: string) => string]> = [
+    ['a URL', (db) => `postgres://app:pw@${db}-a.ohio-postgres.render.com/shop`],
+    ['a URL in capitals', (db) => `postgres://app:pw@${db.toUpperCase()}-a/shop`],
+    ['a percent-encoded URL', (db) => `postgres://app:pw@%64${db.slice(1)}-a/shop`],
+    ['a URL without a login', (db) => `redis://${db}:6379`],
+    ['a URL whose query names the server', (db) => `postgres:///shop?user=app&host=${db}-a`],
+    ['a URL with a slash in the password', (db) => `postgres://app:p/w@${db}-a/shop`],
+    ['the second server of a URL', (db) => `postgres://app:pw@${DEV_DB}-a:5432,${db}-a:5432/shop`],
+    ['the second URL of a list', (db) => `${loginTo('b')},postgres://app:pw@${db}-a/shop`],
+    ['the external URL of a Redis, with the id as its user', (db) => `rediss://${db}:pw@${REDIS_PROXY}:6379`],
+    ['a key=value list', (db) => `user=app password=pw host=${db}-a`],
+    ['a key=value list with quotes', (db) => `host = '${db}-a' password='p w'`],
+    ['a list whose first name has two words', (db) => `User ID=app;Password=pw;Host=${db}-a;Database=shop`],
+    ['a list that calls the host a server', (db) => `Server=${db}-a;Port=5432;User ID=app;Password=pw`],
+    ['a list in double quotes', (db) => `"Host=${db}-a;Username=app;Password=pw"`],
+    ['JSON', (db) => `{"host":"${db}-a","password":"pw"}`],
+    ['the bare id', (db) => db],
+    ['an id right after other letters', (db) => `url:\\n${db}-a`],
+    ['the bare server name', (db) => `${db}-a.ohio-postgres.render.com:5432`],
+  ];
+
+  it.each(FORMS)(
+    'a dev service given a database outside dev as %s asks, and the reason holds none of it',
+    (_form, value) => {
+      const restart = { method: 'POST', path: at(DEV_SERVICE, 'restart') };
+      expect(render(setOnDev(value(PROD_DB)))).toEqual([REASON]);
+      expect(render({ calls: [restart, setOnDev(value(PROD_DB))] })).toEqual([REASON]);
+    },
+  );
+
+  it.each(FORMS)('a dev service given a dev database as %s runs without a card', (_form, value) => {
+    expect(render(setOnDev(value(DEV_DB)))).toEqual([]);
   });
 
   it('an operation the rule has no case for asks', () => {

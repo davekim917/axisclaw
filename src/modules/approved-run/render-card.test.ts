@@ -243,6 +243,16 @@ describe('a batch card', () => {
     expect(q.split('The card masks')).toHaveLength(2);
   });
 
+  it('hides the password of a key=value login on a key shown in plaintext, alone and in a batch', () => {
+    const value = 'host=db user=app password=hunter2';
+    const set = { method: 'PUT', path: `/v1/services/${SRV}/env-vars/NODE_ENV`, body: { value } };
+    const alone = renderCardQuestion(TARGET, classifyRenderRequest(TARGET, set), 'a'.repeat(64), ['Alice'], KEY);
+    for (const q of [alone, ask([set, job('2026-02-01')])]) {
+      expect(q).toContain(maskValue(value, KEY));
+      expect(q).not.toContain('hunter2');
+    }
+  });
+
   it('refuses, never truncates, a batch too long for the card', () => {
     expect(() => ask(Array.from({ length: MAX_CALLS }, (_, i) => job(`2026-01-${i}`)))).toThrow(
       'the calls are too long to show in full on one card; send fewer calls per request',

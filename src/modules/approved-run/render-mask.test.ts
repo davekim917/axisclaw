@@ -88,6 +88,17 @@ describe('a listed connection string URL cannot take apart', () => {
     expect(showEnvValue({ label: 'x', plaintextEnv: ['DB_URL'] }, 'DB_URL', value, KEY)).toBe(maskValue(value, KEY));
   });
 
+  it.each([
+    'host=db user=app password=hunter2',
+    "password = 'hun ter2' host=db",
+    'Host=db;Username=app;Pwd=hunter2',
+    'Host=db;Username=app;PSW=hunter2',
+    '{"host":"db","password":"hunter2"}',
+    'postgres://db/shop?user=app&password=hunter2',
+  ])('is masked whole when it holds a password under its name (%s)', (value) => {
+    expect(showEnvValue({ label: 'x', plaintextEnv: ['DB_URL'] }, 'DB_URL', value, KEY)).toBe(maskValue(value, KEY));
+  });
+
   it('masks a fragment as well as a query', () => {
     expect(showEnvValue(RESOURCE, 'PEER_URL', 'https://peer.example.com/hook#sig=abc', KEY)).toBe(
       `https://peer.example.com/hook#${maskValue('sig=abc', KEY)}`,

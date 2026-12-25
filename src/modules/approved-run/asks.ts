@@ -63,6 +63,20 @@ export function snowflakeAsks(c: Classification, dev: ReadonlySet<string>): stri
   return c.statements.filter((s) => s.tier === 'card').flatMap((s) => statementAsks(s, dev) ?? []);
 }
 
+/** The id of a Render Postgres or Redis, wherever a value holds it; a listed one may carry a letter after it. */
+const RENDER_DATABASE_RE = /(?:dpg|red)-[a-z0-9]{20}/g;
+
+const databasesIn = (text: string): string[] => text.toLowerCase().match(RENDER_DATABASE_RE) ?? [];
+
+/** Whether a new setting's value names a Render database outside dev. */
+function namesDatabaseOutsideDev(call: RenderClassification, dev: ReadonlySet<string>): boolean {
+  if (call.op !== 'env-set') return false;
+  const { value } = call.request?.body as { value: string };
+  const decoded = value.replace(/%([\da-f]{2})/gi, (_, hex) => String.fromCharCode(parseInt(hex, 16)));
+  const listed = new Set([...dev].flatMap(databasesIn));
+  return databasesIn(decoded).some((id) => !listed.has(id));
+}
+
 /** What a Render setting held before the change: `was` is null when it wasn't set. Without it nobody can set it back. */
 export type SettingBefore = { was: string | null } | { unreadable: string };
 
@@ -74,9 +88,13 @@ export function renderAsks(
 ): string[] {
   return callsOf(c).flatMap((call, i) => {
     const id = call.resource as string;
-    if (dev.has(id)) return [];
     const resource = target.resources[id];
     const label = resource?.label ?? id;
+    if (dev.has(id)) {
+      return namesDatabaseOutsideDev(call, dev)
+        ? [`${call.key} on ${label} gets the login of a Render database that isn't on the dev list`]
+        : [];
+    }
     switch (call.op) {
       // Any command runs with every secret the service holds, and its log can print them.
       case 'job':
