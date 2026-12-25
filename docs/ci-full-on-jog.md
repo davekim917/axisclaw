@@ -1,10 +1,18 @@
-# The full suite on Jog
+# CI on Jog
 
-`.github/workflows/ci-full.yml` runs on [Jog](https://usejog.com)'s hosted runners, as jobs that run side by side:
+Both test workflows run on [Jog](https://usejog.com)'s hosted runners: the pull request lane and the full suite.
+
+## The pull request lane
+
+`.github/workflows/ci.yml` is one job, `typecheck`, on `jog-4vcpu`. Each run gets a fresh VM and the read-only workflow token, no secret. A newer push to the pull request cancels the older run. The merge gate finds the run by workflow name and exact head, so it does not matter to it which runner took the job.
+
+## The full suite
+
+`.github/workflows/ci-full.yml` runs as jobs side by side:
 
 - `static`: format, lint, the three typechecks, hygiene and the three script selfchecks.
 - `host-tests`: the correctness lane (`VITEST_LANE=correctness`, `--coverage`), split by `vitest --shard` across twelve jobs. Each still runs one file at a time (`fileParallelism` in `vitest.config.ts`) and writes a blob report.
-- `container-tests`: `bun run test` (with the hermeticity preload) and the live-path tests in `container/agent-runner/`. Both run with `--isolate`, each file in a fresh global: bun runs every file in one process, in an order that differs on each Jog VM, and some files leave process-global state (`mock.module`, the provider registry) that a later file would see. The job installs Bun at the image's path, `/usr/local/bin/bun`, and sets `IMAGE_BUN_REQUIRED`, so the hostile-caller hook cases fail rather than skip without it.
+- `container-tests`: `bun run test` (with the hermeticity preload) and the live-path tests in `container/agent-runner/`. Both run with `--isolate`, each file in a fresh global: bun runs every file in one process, in an order that differs on each Jog VM, and some files leave process-global state (`mock.module`, the provider registry) that a later file would see. The job sets `IMAGE_BUN_REQUIRED`, so the hostile-caller hook cases fail rather than skip without Bun at the image's path.
 - `sandbox-tests`: builds the agent image from the tree (`./container/build.sh`, retried once) and runs every `src/**/*.docker.test.ts` against it with `NANOCLAW_DOCKER_TESTS=1`, the only tests that run the git sandbox in a real container. A run where any of them skipped, or fewer files ran than were found, is red. Only on `jog-8vcpu`; skipped on the self-hosted lane (below).
 - `shell-suites`: `container/skill-shell-tests.test.ts`, its suites split across two jobs (`SHELL_SUITE_JOB`) with eight processes each (`SHELL_SUITE_SLOTS`).
 - `skill-python`: every skill's Python suite.
@@ -14,11 +22,15 @@
 
 ## Runners
 
-The labels are `jog`, `jog-4vcpu` and `jog-8vcpu`: 2, 4 and 8 vCPUs, on Ubuntu 24.04 with docker and no ffmpeg (`skill-python` installs it). The Jog GitHub app is installed on this repository. The test jobs hold no secret beyond the read-only workflow token.
+The labels are `jog`, `jog-4vcpu` and `jog-8vcpu`: 2, 4 and 8 vCPUs, on Ubuntu 24.04 with docker, a fresh VM per job, billed by the second. What the agent image has and that VM lacks comes from two actions both workflows use, which install only what is missing: `.github/actions/image-tools` (Bun at `/usr/local/bin/bun`, the Codex CLI at the image's version, Bubblewrap with unprivileged namespaces) and `.github/actions/ffmpeg`. Only `shell-suites` needs Postgres, and installs it itself. The Jog GitHub app is installed on this repository. The test jobs hold no secret beyond the read-only workflow token.
 
 ## When Jog is down
 
-Set the repository variable `CI_FULL_LANE` to `self-hosted` (`gh variable set CI_FULL_LANE --body self-hosted`), and delete it when Jog is back. Scheduled runs then run on this host's PR lane ([build-and-runtime.md](build-and-runtime.md#self-hosted-ci-runners)), one shard per suite, and stay scheduled runs: the `report` job and the deploy preflight read them as before. A scheduled run already waiting on Jog stays there until it is cancelled, and a cancelled run says nothing about main, so that night is reported by the next one.
+Each workflow has its own repository variable, so either can move without the other.
+
+**Pull requests:** `gh variable set CI_LANE --body self-hosted`, and delete it when Jog is back. New runs then go to this host's PR lane ([build-and-runtime.md](build-and-runtime.md#self-hosted-ci-runners)), whose runners already have the tools above. A run already waiting on Jog stays there, and the gate reads it as pending: cancel it, then close and reopen the pull request for a new run on the same head.
+
+**The full suite:** set the repository variable `CI_FULL_LANE` to `self-hosted` (`gh variable set CI_FULL_LANE --body self-hosted`), and delete it when Jog is back. Scheduled runs then run on this host's PR lane ([build-and-runtime.md](build-and-runtime.md#self-hosted-ci-runners)), one shard per suite, and stay scheduled runs: the `report` job and the deploy preflight read them as before. A scheduled run already waiting on Jog stays there until it is cancelled, and a cancelled run says nothing about main, so that night is reported by the next one.
 
 `sandbox-tests` is the exception: it builds the 3 GB agent image, which never happens on this host, so on the self-hosted lane it is skipped. The night is then never green: `report` opens or updates the nightly issue with "sandbox tests NOT RUN (Jog lane unavailable)", and the real-container tests stay unproven until a night runs on Jog again.
 

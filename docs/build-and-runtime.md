@@ -80,12 +80,12 @@ A failure here does **not** fail a PR by itself: this workflow runs nightly on `
 
 ### Self-hosted CI runners
 
-Every workflow job runs on one of two runner lanes on the production host, so the repo's CI costs no GitHub-hosted minutes, except `ci-full.yml`'s suite jobs: those run on Jog unless its fallback sends them here, and its `report` job stays on the trusted lane ([ci-full-on-jog.md](ci-full-on-jog.md)). A job's lane is its `runs-on` label:
+The jobs that run branch code, `ci.yml` and `ci-full.yml`'s suite, run on Jog's hosted runners unless a repository variable sends them here ([ci-full-on-jog.md](ci-full-on-jog.md#when-jog-is-down)). Every other job, `ci-full.yml`'s `report` included, runs on the production host's trusted lane, so the repo's CI costs no GitHub-hosted minutes. A job's lane is its `runs-on` label:
 
-| Lane    | Label              | Runners    | Linux user                    | Jobs                                                                                                                                   |
-| ------- | ------------------ | ---------- | ----------------------------- | -------------------------------------------------------------------------------------------------------------------------------------- |
-| PR      | `nanoclaw-pr`      | `r2`, `r3` | `ghrunner-pr` (UID/GID 64002) | everything that runs branch code: `ci.yml`, and `ci-full.yml`'s jobs on its self-hosted lane                                           |
-| Trusted | `nanoclaw-trusted` | `r1`       | `ghrunner` (UID/GID 64001)    | everything that holds a secret or a write-capable token: labelling, main provenance, the nightly report                                |
+| Lane    | Label              | Runners    | Linux user                    | Jobs                                                                                                                       |
+| ------- | ------------------ | ---------- | ----------------------------- | -------------------------------------------------------------------------------------------------------------------------- |
+| PR      | `nanoclaw-pr`      | `r2`, `r3` | `ghrunner-pr` (UID/GID 64002) | the fallback when Jog is down: `ci.yml` with `CI_LANE`, `ci-full.yml`'s suite with `CI_FULL_LANE` or `-f lane=self-hosted` |
+| Trusted | `nanoclaw-trusted` | `r1`       | `ghrunner` (UID/GID 64001)    | everything that holds a secret or a write-capable token: labelling, main provenance, the nightly report                    |
 
 Each lane's runners live under their own `/opt/gh-runner/<rN>` (mode 750, owned by that lane's user), so a PR-lane job cannot read or plant anything in the trusted runner's files. GitHub's guidance is that a persistent self-hosted runner is not clean between jobs; the split confines that to PR-lane jobs, which carry no secrets.
 
@@ -105,7 +105,7 @@ To re-register a runner (for example after the host is rebuilt), fetch a token w
 /opt/gh-runner/<rN>/config.sh --unattended --replace --url https://github.com/<owner>/<repo> --token <token> --name nanoclaw-host-<rN> --labels <nanoclaw-pr|nanoclaw-trusted> --work _work
 ```
 
-Then start it with `sudo systemctl enable --now gh-runner@<rN>` (trusted) or `gh-runner-pr@<rN>` (PR). A job needing a tool the host lacks fails on the runner; install it host-wide rather than widening a runner's privileges.
+Then start it with `sudo systemctl enable --now gh-runner@<rN>` (trusted) or `gh-runner-pr@<rN>` (PR). A job needing a tool the host lacks fails on the runner; install it host-wide rather than widening a runner's privileges, and add it to `.github/actions/` for Jog.
 
 ### Heavy runs on this host
 
