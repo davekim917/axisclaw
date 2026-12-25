@@ -34,6 +34,7 @@ import {
   CARD_NEEDS_COMMAND,
   sessionHasActiveGates,
 } from './index.js';
+import { finalizeReject } from '../approvals/finalize.js';
 import { handleApprovalsResponse, resolveApprovalFromHost } from '../approvals/response-handler.js';
 import { grantRole } from '../permissions/db/user-roles.js';
 import { __resetArchiveConnectionForTest, archiveMessage } from '../../message-archive.js';
@@ -431,7 +432,8 @@ describe('an email card for a send that runs alone', () => {
     '> ',
     "> Can you confirm the file works? It's the one in our folder.",
   ].join('\n');
-  const FOOTER = '_Reject, or no answer within 60 min, cancels the command._';
+  const FOOTER =
+    '_Reject, or no answer within 72 hours, cancels the email. If the agent has stopped waiting when you approve, it can send exactly this email, once, within 24 hours._';
 
   async function postEmailCard(action: string, requestId: string, extra: Record<string, unknown>): Promise<string> {
     mocks.deliver.mockReset();
@@ -522,7 +524,9 @@ describe('an email card for a send that runs alone', () => {
       command: 'tool:gmail_send_email',
       summary: 'Tool: gmail_send_email\nTo: pat@example.com',
     });
-    expect(question).toBe(`Tool: gmail_send_email\nTo: pat@example.com\n\n${FOOTER}`);
+    expect(question).toBe(
+      'Tool: gmail_send_email\nTo: pat@example.com\n\n_Reject, or no answer within 60 min, cancels the command._',
+    );
   });
 
   async function postCard(requestId: string, extra: Record<string, unknown>): Promise<string | undefined> {
@@ -605,7 +609,10 @@ describe('an email card for a send that runs alone', () => {
   it('a whole email that fits is the card without the command, and the command stays on record', async () => {
     expect(WHOLE_EMAIL.length).toBeGreaterThan(1300);
     for (const [action, footer] of [
-      ['request_bash_gate', FOOTER],
+      [
+        'request_bash_gate',
+        '_Reject, or no answer within 60 min, cancels the email. An attached file could change later, so this card closes when the agent stops waiting._',
+      ],
       [
         'request_send_gate',
         '_Reject, or no answer within 60 min, cancels the post. Only an owner or admin of this agent can approve._',
@@ -2346,5 +2353,431 @@ describe('an approval names the exact request its card was rendered from', () =>
     const card = await getPendingApprovalByRequestId(requestId);
     expect(await resolveApprovalFromHost(card!.approval_id, 'reject', ADMIN)).toEqual({ resolved: true });
     expect(receiptOf(requestId)).toEqual({ status: 'failed', gate_receipt: null });
+  });
+});
+
+describe('an email card outlives the hook that filed it', () => {
+  const HOUR = 60 * 60 * 1000;
+  const LABEL = 'Email reply to pat@example.com: "Re: Garden plan"';
+  type Mail = { to?: string; body?: string; original?: string; file?: string };
+
+  function mail({ to = 'pat@example.com', body = 'See you Friday.', original = '18f0aa11bb22cc33', file }: Mail = {}) {
+    return {
+      action: 'request_bash_gate',
+      label: LABEL,
+      summary: [
+        'From: sam@example.com',
+        `To: ${to}`,
+        `In reply to: Gmail message \`${original}\`.`,
+        ...(file ? [`Attachments: \`${file}\``] : []),
+        '',
+        'Message:',
+        body,
+      ].join('\n'),
+      command: `gws gmail +reply --message-id ${original} --body '${body}'${file ? ` -a ${file}` : ''}`,
+      pureSend: true,
+    };
+  }
+
+  let filed = 0;
+  async function file(content: Record<string, unknown> = mail(), sessionId = 'sess-1', waitMs = HOUR): Promise<string> {
+    const requestId = `gate-${Date.now()}-m${++filed}`;
+    const action = content.action as string;
+    await getDeliveryAction(action)!(
+      { requestId, ...content, waitMs, deadlineAt: Date.now() + waitMs },
+      (await getSession(sessionId))!,
+    );
+    return requestId;
+  }
+
+  function inbound<T>(sql: string, param: string[] = [], sessionId = 'sess-1'): T[] {
+    const inDb = openInboundDb('ag-1', sessionId);
+    try {
+      return inDb.prepare(sql).all(...param) as T[];
+    } finally {
+      inDb.close();
+    }
+  }
+  const status = (requestId: string, sessionId?: string) =>
+    inbound<{ status: string }>('SELECT status FROM delivered WHERE message_out_id = ?', [requestId], sessionId)[0]
+      ?.status;
+  const receipt = (requestId: string) =>
+    inbound<{ gate_receipt: string }>('SELECT gate_receipt FROM delivered WHERE message_out_id = ?', [requestId])[0]
+      .gate_receipt;
+  const told = () =>
+    inbound<{ content: string }>("SELECT content FROM messages_in WHERE kind = 'chat' ORDER BY seq").map(
+      (row) => (JSON.parse(row.content) as { text: string }).text,
+    );
+  const posts = () =>
+    mocks.deliver.mock.calls.map(
+      (c) => JSON.parse(c[4] as string) as { type?: string; operation?: string; question?: string; text?: string },
+    );
+  const cards = () => posts().filter((p) => p.type === 'ask_question');
+  const edits = () => posts().filter((p) => p.operation === 'edit');
+
+  async function answer(decision: 'approve' | 'reject'): Promise<void> {
+    const open = (await getPendingApprovalsByAction('bash-gate')).filter((p) => p.status === 'pending');
+    expect(open).toHaveLength(1);
+    await resolveApprovalFromHost(open[0].approval_id, decision, 'slack:admin-1');
+  }
+
+  async function heard(messages: number): Promise<void> {
+    while (told().length < messages) await new Promise((resolve) => setImmediate(resolve));
+  }
+
+  async function hookGivesUp(): Promise<void> {
+    _dropGateTimersForTesting();
+    vi.setSystemTime(Date.now() + HOUR + 1000);
+    await expireOverdueGates();
+  }
+
+  beforeEach(() => {
+    vi.useFakeTimers({ toFake: ['Date', 'setTimeout', 'clearTimeout'] });
+    mocks.deliver.mockResolvedValue('pm-1');
+  });
+
+  afterEach(() => {
+    _dropGateTimersForTesting();
+    vi.useRealTimers();
+  });
+
+  it('a yes after the hook gave up lets the same command through once, with no second card', async () => {
+    const first = await file();
+    await vi.advanceTimersByTimeAsync(HOUR + 1000);
+    // The timer's own writes use the real filesystem, which fake timers do not wait for.
+    await heard(1);
+    expect(status(first)).toBe('failed');
+    expect(told()).toEqual([
+      expect.stringMatching(
+        /^Nobody has answered your email card yet \(Email reply to pat@example\.com: "Re: Garden plan"\)\. The card stays open until .+ Don't send this email another way and don't ask again: you will get a message when it is answered\. You can end your turn\.$/,
+      ),
+    ]);
+
+    await answer('approve');
+    expect(told()).toHaveLength(2);
+    expect(told()[1]).toContain('Run exactly the same command again before');
+    expect(told()[1]).toContain(mail().command);
+    expect(edits().at(-1)!.text).toMatch(/✅ Approved.* The agent can send it once, within 24 hours\.$/);
+
+    const content = mail();
+    const second = await file(content);
+    expect(status(second)).toBe('delivered');
+    expect(receipt(second)).toBe(
+      gateReceipt({ requestId: second, ...content, waitMs: HOUR, deadlineAt: Date.now() + HOUR }),
+    );
+    expect(cards()).toHaveLength(1);
+
+    const third = await file();
+    expect(status(third)).toBe('pending');
+    expect(cards()).toHaveLength(2);
+  });
+
+  it.each<[string, Mail]>([
+    ['one character of the text', { body: 'See you friday.' }],
+    ['a recipient', { to: 'pat@example.com, lee@example.com' }],
+    ['the message it answers', { original: '18f0aa11bb22cc34' }],
+  ])('a send that differs in %s asks again and leaves the yes unused', async (_what, change) => {
+    await file();
+    await hookGivesUp();
+    await answer('approve');
+
+    expect(status(await file(mail(change)))).toBe('pending');
+    expect(cards()).toHaveLength(2);
+    expect(status(await file())).toBe('delivered');
+  });
+
+  it('survives a host restart before the hook gives up, before the yes and before the send', async () => {
+    const first = await file();
+    _dropGateTimersForTesting();
+    vi.setSystemTime(Date.now() + HOUR + 1000);
+    await expireOverdueGates();
+    await expireOverdueGates();
+    expect(status(first)).toBe('failed');
+    expect(told()).toHaveLength(1);
+
+    await answer('approve');
+    _dropGateTimersForTesting();
+    await expireOverdueGates();
+    expect(told()).toHaveLength(2);
+    expect(status(await file())).toBe('delivered');
+    expect(cards()).toHaveLength(1);
+  });
+
+  it('finishes a yes that a stopped host claimed but never applied', async () => {
+    await file();
+    await hookGivesUp();
+    const [card] = await getPendingApprovalsByAction('bash-gate');
+    await transitionPendingApprovalStatus(card.approval_id, 'pending', 'approved');
+
+    await expireOverdueGates();
+    await expireOverdueGates();
+    await expireOverdueGates();
+    expect(told()).toHaveLength(2);
+    expect(told()[1]).toContain('Your email was approved');
+    expect(status(await file())).toBe('delivered');
+  });
+
+  it('a yes after the container stopped is kept for the next container, and its other gates leave the card open', async () => {
+    mocks.containerName = `nanoclaw-v2-agent-${Date.now() - 1000}`;
+    await file();
+    vi.setSystemTime(Date.now() + 5 * 60 * 1000);
+    mocks.containerName = `nanoclaw-v2-agent-${Date.now() - 1000}`;
+    expect(await openGateDeadlineMs('sess-1')).toBeNull();
+    await runDestructiveGate('Drop table', `gate-${Date.now()}-drop`);
+
+    await answer('approve');
+    expect(told()).toEqual([expect.stringContaining('Your email was approved')]);
+    expect(status(await file())).toBe('delivered');
+  });
+
+  it('a no after the hook gave up tells the agent which email, and lets nothing through', async () => {
+    await file();
+    await hookGivesUp();
+    await answer('reject');
+    expect(told()[1]).toBe(`Your request to send an email (${LABEL}) was rejected by admin.`);
+    expect(told()).toHaveLength(2);
+
+    expect(status(await file())).toBe('pending');
+    expect(cards()).toHaveLength(2);
+  });
+
+  it('the same email filed again while its card is open waits on that card, and one yes answers only the newer hook', async () => {
+    const first = await file();
+    const second = await file();
+    expect(status(first)).toBe('failed');
+    expect(status(second)).toBe('pending');
+    await hookGivesUp();
+    const third = await file();
+    expect(await openGateDeadlineMs('sess-1')).toBeGreaterThan(Date.now() + HOUR);
+    expect(cards()).toHaveLength(1);
+
+    await answer('approve');
+    expect([first, second, third].map((id) => status(id))).toEqual(['failed', 'failed', 'delivered']);
+    expect(await getPendingApprovalsByAction('bash-gate')).toEqual([]);
+    await heard(2);
+    expect(told()[1]).toBe(`Bash gate approved: ${LABEL}`);
+  });
+
+  it('two hooks that guard one tool call keep a card each, so neither answer refuses the call', async () => {
+    const first = await file({ ...mail(), toolUseId: 'call-1' });
+    const second = await file({ ...mail(), toolUseId: 'call-1' });
+    expect([status(first), status(second)]).toEqual(['pending', 'pending']);
+    expect(cards()).toHaveLength(2);
+
+    await hookGivesUp();
+    await file({ ...mail(), toolUseId: 'call-2' });
+    await file({ ...mail(), toolUseId: 'call-2' });
+    expect(cards()).toHaveLength(2);
+  });
+
+  it('a host that stopped while posting the card posts it again when the request comes back', async () => {
+    const requestId = await file();
+    getRawDb().prepare('UPDATE pending_approvals SET platform_message_id = NULL').run();
+    const inDb = openInboundDb('ag-1', 'sess-1');
+    inDb.prepare('DELETE FROM delivered').run();
+    inDb.close();
+    _dropGateTimersForTesting();
+
+    const content = { ...mail(), requestId, waitMs: HOUR, deadlineAt: Date.now() + HOUR };
+    await getDeliveryAction('request_bash_gate')!(content, (await getSession('sess-1'))!);
+    expect(cards()).toHaveLength(2);
+    await answer('approve');
+    expect(status(requestId)).toBe('delivered');
+    // The note to the agent is not awaited by the click; left running, it would land in the next test's session.
+    await heard(1);
+  });
+
+  it('a yes that an identical send used while it was being recorded is not announced as unsent', async () => {
+    await file();
+    await hookGivesUp();
+    const [card] = await getPendingApprovalsByAction('bash-gate');
+    await createPendingApproval({
+      approval_id: 'appr-offer',
+      session_id: 'sess-1',
+      request_id: 'withdraw:offer',
+      action: 'gate-withdraw',
+      payload: JSON.stringify({ gateApprovalId: card.approval_id }),
+      created_at: now(),
+      title: 'Withdraw',
+      options_json: '[]',
+      channel_type: 'slack-example-labs',
+      platform_id: 'slack:C123',
+      platform_message_id: 'pm-offer',
+    });
+    let meanwhile = '';
+    mocks.deliver.mockImplementation(async (...args: unknown[]) => {
+      if (String(args[4]).includes('nothing to withdraw')) meanwhile = await file();
+      return 'pm-1';
+    });
+    await answer('approve');
+    expect(status(meanwhile)).toBe('delivered');
+    expect(told()).toEqual([expect.stringContaining('Nobody has answered')]);
+    expect(edits().at(-1)!.text).not.toContain('can send it once');
+  });
+
+  it('tells the agent of a yes again when the first message could not be written', async () => {
+    await file();
+    await hookGivesUp();
+    const [card] = await getPendingApprovalsByAction('bash-gate');
+    await answer('approve');
+    const inDb = openInboundDb('ag-1', 'sess-1');
+    inDb.prepare("DELETE FROM messages_in WHERE kind = 'chat'").run();
+    inDb.close();
+    getRawDb()
+      .prepare(
+        "UPDATE pending_approvals SET payload = json_set(payload, '$.openEmail.yes', 'given') WHERE approval_id = ?",
+      )
+      .run(card.approval_id);
+
+    await expireOverdueGates();
+    await expireOverdueGates();
+    await expireOverdueGates();
+    await expireOverdueGates();
+    expect(told()).toEqual([expect.stringContaining('Your email was approved')]);
+    expect(status(await file())).toBe('delivered');
+  });
+
+  it('a no reaches the hook that joined the card after the click was read', async () => {
+    await file();
+    const [clicked] = await getPendingApprovalsByAction('bash-gate');
+    const second = await file();
+    await transitionPendingApprovalStatus(clicked.approval_id, 'pending', 'rejected');
+    await finalizeReject(clicked, (await getSession('sess-1'))!, 'slack:admin-1');
+    expect(status(second)).toBe('failed');
+  });
+
+  it('a card nobody waits on neither keeps the container awake nor offers a Withdraw', async () => {
+    await file();
+    expect(await openGateDeadlineMs('sess-1')).toBeGreaterThan(Date.now());
+    await hookGivesUp();
+    expect(await openGateDeadlineMs('sess-1')).toBeNull();
+    expect(sessionHasActiveGates('sess-1')).toBe(false);
+    await upsertUser({ id: 'slack:visitor', kind: 'slack', display_name: 'visitor', created_at: now() });
+    getRawDb().prepare("UPDATE pending_approvals SET approver_user_id = 'slack:admin-1'").run();
+    await offerGateWithdraw('sess-1', 'slack:visitor');
+    expect(await getPendingApprovalsByAction('gate-withdraw')).toEqual([]);
+  });
+
+  it('closes an unanswered card after 72 hours with one edit and one message', async () => {
+    await file();
+    await hookGivesUp();
+    vi.setSystemTime(Date.now() + 70.9 * HOUR);
+    expect(await expireOverdueGates()).toBe(0);
+    vi.setSystemTime(Date.now() + 0.2 * HOUR);
+    expect(await expireOverdueGates()).toBe(1);
+    expect(await expireOverdueGates()).toBe(0);
+
+    expect(edits().map((e) => e.text)).toEqual([
+      expect.stringMatching(/closed\n\nNobody answered within 72 hours\. The email was not sent\.$/),
+    ]);
+    expect(told()).toHaveLength(2);
+    expect(told()[1]).toContain('nobody answered within 72 hours, so the email was not sent');
+  });
+
+  it('a hook still waiting when the card ends hears once that it closed', async () => {
+    await file();
+    await hookGivesUp();
+    vi.setSystemTime(Date.now() + 70.5 * HOUR);
+    const last = await file();
+    await vi.advanceTimersByTimeAsync(HOUR);
+    await expireOverdueGates();
+    while (status(last) === 'pending') await new Promise((resolve) => setImmediate(resolve));
+    expect(status(last)).toBe('failed');
+    expect(told()).toHaveLength(2);
+    expect(told()[1]).toContain('Your email card closed');
+  });
+
+  it('a yes clicked after the 72 hours, before the sweep closes the card, sends nothing', async () => {
+    await file();
+    await hookGivesUp();
+    vi.setSystemTime(Date.now() + 72 * HOUR);
+    await answer('approve');
+    expect(edits().at(-1)!.text).toContain('This was answered after the card closed, so the email was not sent.');
+    expect(status(await file())).toBe('pending');
+  });
+
+  it('a yes runs out 24 hours after it was given', async () => {
+    await file();
+    await hookGivesUp();
+    vi.setSystemTime(Date.now() + 60 * HOUR);
+    await answer('approve');
+    vi.setSystemTime(Date.now() + 23.9 * HOUR);
+    expect(await expireOverdueGates()).toBe(0);
+    vi.setSystemTime(Date.now() + 0.2 * HOUR);
+
+    expect(status(await file())).toBe('pending');
+    expect(cards()).toHaveLength(2);
+    expect(await expireOverdueGates()).toBe(1);
+    expect(told().at(-1)).toContain('it was not sent within 24 hours of the yes');
+    expect(edits().at(-1)!.text).toContain('It was approved, but the agent did not send it within 24 hours.');
+  });
+
+  it("another session's identical email gets its own card and leaves the yes unused", async () => {
+    await createSession({
+      ...(await getSession('sess-1'))!,
+      id: 'sess-2',
+      thread_id: 'slack:C123:1790000000.000400',
+    });
+    initSessionFolder('ag-1', 'sess-2');
+    await file();
+    await hookGivesUp();
+    await answer('approve');
+
+    expect(status(await file(mail(), 'sess-2'), 'sess-2')).toBe('pending');
+    expect(cards()).toHaveLength(2);
+    expect(status(await file())).toBe('delivered');
+  });
+
+  it('uses the yes up before it answers, so a failed answer asks again instead of sending twice', async () => {
+    await file();
+    await hookGivesUp();
+    await answer('approve');
+
+    mocks.failedMailboxWrites = 1;
+    await expect(file()).rejects.toThrow('SQLITE_BUSY');
+    expect(status(await file())).toBe('pending');
+    expect(cards()).toHaveLength(2);
+  });
+
+  it('a send that reaches the host as its hook gives up keeps the yes and posts no card', async () => {
+    await file();
+    await hookGivesUp();
+    await answer('approve');
+
+    expect(status(await file(mail(), 'sess-1', 2000))).toBe('failed');
+    expect(cards()).toHaveLength(1);
+    expect(status(await file())).toBe('delivered');
+  });
+
+  it('a word of the text that looks like the start of a file option is no file', async () => {
+    await file(mail({ body: 'Bring: -apples and --attachments.' }));
+    expect(cards()[0].question).toContain('no answer within 72 hours, cancels the email.');
+  });
+
+  it.each<[string, Record<string, unknown>, string]>([
+    [
+      'an email with a file, whose contents the request does not hold',
+      mail({ file: 'send/plan.pdf' }),
+      'no answer within 60 min, cancels the email. An attached file could change later, so this card closes when the agent stops waiting.',
+    ],
+    [
+      'an email with a file only its command names',
+      { ...mail(), command: `${mail().command} --attach=send/plan.pdf` },
+      'An attached file could change later',
+    ],
+    ['a native email tool, whose request does not hold its input', { ...mail(), command: 'tool:send_email' }, '60 min'],
+    ['a destructive command', { ...mail(), action: 'request_destructive_gate' }, '60 min'],
+    ['a production change', { ...mail(), action: 'request_prod_gate' }, '60 min'],
+    ['a post in a person’s name', { ...mail(), action: 'request_send_gate' }, '60 min'],
+  ])('%s closes with its hook, and asking again posts a new card', async (_what, content, footer) => {
+    const first = await file(content);
+    expect(cards()[0].question).toContain(footer);
+    await hookGivesUp();
+    expect(status(first)).toBe('failed');
+    expect(edits()).toHaveLength(1);
+    expect(edits()[0].text).toContain('timed out');
+
+    expect(status(await file(content))).toBe('pending');
+    expect(cards()).toHaveLength(2);
   });
 });

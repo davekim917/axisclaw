@@ -11,11 +11,11 @@
  * can import it without an import cycle (finalize → primitive only).
  */
 import { requestWake } from '../../request-wake.js';
-import { deletePendingApproval } from '../../db/sessions.js';
+import { deletePendingApproval, getPendingApproval } from '../../db/sessions.js';
 import { log } from '../../log.js';
 import { writeSessionMessage } from '../../session-manager.js';
 import type { PendingApproval, Session } from '../../types.js';
-import { editApprovalCardResolution, notifyApprovalResolved } from './primitive.js';
+import { approvalRequestName, editApprovalCardResolution, notifyApprovalResolved } from './primitive.js';
 
 export async function resolveClaimed(claim: () => Promise<boolean>, resolve: () => Promise<void>): Promise<boolean> {
   if (!(await claim())) return false;
@@ -50,9 +50,8 @@ export async function finalizeReject(
   userId: string,
   reason?: string,
 ): Promise<void> {
-  const text = reason
-    ? `Your ${approval.action} request was rejected by admin: "${reason}"`
-    : `Your ${approval.action} request was rejected by admin.`;
+  const rejected = `Your ${approvalRequestName(approval)} was rejected by admin`;
+  const text = reason ? `${rejected}: "${reason}"` : `${rejected}.`;
 
   await writeApprovalNote(session, text);
 
@@ -66,7 +65,9 @@ export async function finalizeReject(
   // The bridge edits no approval card on click, so the card still shows live
   // buttons until this lands (primitive.ts editApprovalCardResolution).
   await editApprovalCardResolution(approval, 'reject', userId);
+  // The row may have changed between the click being read and its claim.
+  const resolved = (await getPendingApproval(approval.approval_id)) ?? approval;
   await deletePendingApproval(approval.approval_id);
-  await notifyApprovalResolved({ approval, session, outcome: 'reject', userId });
+  await notifyApprovalResolved({ approval: resolved, session, outcome: 'reject', userId });
   await requestWake(session, 'approval-response');
 }

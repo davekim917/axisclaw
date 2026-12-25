@@ -91,17 +91,25 @@ export interface ApprovalDeclined {
   declined: string;
 }
 
-export type ApprovalHandler = (ctx: ApprovalHandlerContext) => Promise<void | ApprovalDeclined>;
+/** The yes is recorded on the row for later use, so the row stays; `kept` follows the approver's line on the card. */
+export interface ApprovalKept {
+  kept: string;
+}
+
+export type ApprovalHandler = (ctx: ApprovalHandlerContext) => Promise<void | ApprovalDeclined | ApprovalKept>;
 
 const approvalHandlers = new Map<string, ApprovalHandler>();
 const adminClickActions = new Set<string>();
 const namedApproverActions = new Set<string>();
+const requestNames = new Map<string, (approval: PendingApproval) => string | null>();
 
 export interface ApprovalHandlerOptions {
   /** Only an owner or admin of the agent group may answer, even on a card posted in the requesting thread. */
   adminClickOnly?: boolean;
   /** A card naming its approver acts as that person, so only they may answer it; the owner may not answer for them. */
   namedApproverOnly?: boolean;
+  /** What a rejection note calls this request, after "Your"; null or absent names it by its action. */
+  requestName?: (approval: PendingApproval) => string | null;
 }
 
 export function registerApprovalHandler(
@@ -117,6 +125,12 @@ export function registerApprovalHandler(
   else adminClickActions.delete(action);
   if (options.namedApproverOnly) namedApproverActions.add(action);
   else namedApproverActions.delete(action);
+  if (options.requestName) requestNames.set(action, options.requestName);
+  else requestNames.delete(action);
+}
+
+export function approvalRequestName(approval: PendingApproval): string {
+  return requestNames.get(approval.action)?.(approval) ?? `${approval.action} request`;
 }
 
 export function requiresAdminClick(action: string): boolean {
@@ -955,7 +969,9 @@ export async function editApprovalCardResolution(
   approval: PendingApproval,
   selectedOption: string,
   userId: string,
+  note?: string,
 ): Promise<void> {
-  const resolution = await approvalResolutionLine(approval, selectedOption, userId);
+  const line = await approvalResolutionLine(approval, selectedOption, userId);
+  const resolution = note ? fitResolutionLine(`${line}. ${note}`) : line;
   await editApprovalCard(approval, [approval.title, approval.question, resolution].filter(Boolean).join('\n\n'));
 }

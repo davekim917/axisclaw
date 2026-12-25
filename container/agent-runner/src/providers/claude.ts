@@ -1115,6 +1115,11 @@ async function approvedDraftRefusal(verdict: EmailGateVerdict): Promise<string |
 /** An SDK callback hook is killed at its matcher's timeout, which the Bash matcher below sets from this wait. */
 const IN_PROCESS_GATE_WAIT_MS = MAX_GATE_WAIT_MS;
 const HOST_REFUSED_BEFORE_CARD = 'Email send refused before any card:';
+/** True whether the host keeps the card open after this wait or closes it: the hook can't tell which. */
+const EMAIL_NO_ANSWER =
+  "No answer came in time, so this email has not been sent. Don't retry, don't send it another way, and don't ask " +
+  'the person again. If its card is still open, a message here will say so, and another will bring the answer. If no ' +
+  'message comes, the card has closed: say in your reply that the email was not sent.';
 
 /** A staged request as the host reads it, and the receipt the host records when it approves that request. */
 type FiledRequest = { content: string; receipt: string };
@@ -1215,7 +1220,7 @@ export function createEmailGateHook(opts?: {
 
     const decide = async (ack: Awaited<ReturnType<typeof awaitGateAnswer>>, receipt: string) => {
       if (!ack) {
-        return denyBash('Email blocked: timed out waiting for approval. Do not retry — ask the user.');
+        return denyBash(`Email blocked: ${EMAIL_NO_ANSWER}`);
       }
       if (ack.status === 'delivered') {
         if (!binding.approvalCoversRequest(ack, receipt)) {

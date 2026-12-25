@@ -47,6 +47,7 @@ import {
   requiresAdminClick,
   requiresNamedApprover,
   type ApprovalDeclined,
+  type ApprovalKept,
   expireHostApproval,
   getHostApprovalHandler,
   isClickOnlyHostAction,
@@ -334,7 +335,7 @@ async function applyResponse(
   }
 
   const payload = JSON.parse(approval.payload);
-  let result: void | ApprovalDeclined = undefined;
+  let result: void | ApprovalDeclined | ApprovalKept = undefined;
   try {
     result = await handler({ session, payload, approval, userId, notify });
     if (!result) log.info('Approval handled', { approvalId: approval.approval_id, action: approval.action, userId });
@@ -343,6 +344,12 @@ async function applyResponse(
     await notify(
       `Your ${approval.action} was approved, but applying it failed: ${err instanceof Error ? err.message : String(err)}.`,
     );
+  }
+
+  if (result && 'kept' in result) {
+    await editApprovalCardResolution(approval, selectedOption, userId, result.kept);
+    await notifyApprovalResolved({ approval, session, outcome: 'approve', userId });
+    return;
   }
 
   if (result) {

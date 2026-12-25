@@ -673,6 +673,23 @@ export async function transitionPendingApprovalStatus(
   return result.changes > 0;
 }
 
+/** Rewrites an approval's payload and deadline only while its status and payload are still as `p` was read. */
+export async function updateApprovalIfUnchanged(
+  p: PendingApproval,
+  payload: string,
+  expiresAt: string | null = p.expires_at,
+): Promise<boolean> {
+  const result = await getDb().run(
+    'UPDATE pending_approvals SET payload = ?, expires_at = ? WHERE approval_id = ? AND status = ? AND payload = ?',
+    payload,
+    expiresAt,
+    p.approval_id,
+    p.status,
+    p.payload,
+  );
+  return result.changes > 0;
+}
+
 /**
  * Claim a pending approval into the "rejected, awaiting reason" hold: the admin
  * clicked "Reject with reason…" and we're waiting for their one-line reply.

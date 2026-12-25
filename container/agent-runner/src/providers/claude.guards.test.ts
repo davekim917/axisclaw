@@ -398,7 +398,9 @@ describe('E3 createEmailGateHook', () => {
       'gws gmail +send STUB_EMAIL_GATE --to person8@fixture1.example.com',
     );
     expect(r.permissionDecision).toBe('deny');
-    expect(r.permissionDecisionReason).toContain('timed out');
+    expect(r.permissionDecisionReason).toBe(
+      "Email blocked: No answer came in time, so this email has not been sent. Don't retry, don't send it another way, and don't ask the person again. If its card is still open, a message here will say so, and another will bring the answer. If no message comes, the card has closed: say in your reply that the email was not sent.",
+    );
   });
 
   it('scheduled tasks bypass the gate (verdict allow, no staging)', async () => {

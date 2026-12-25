@@ -157,6 +157,11 @@ original) and the body as the recipient reads it. It never shows the command:
 a send the card cannot show that way is refused before any card, and the
 refusal says what to change. Fix that and send again.
 
+Run the send once, with no choice card first: its own card stays open for 3
+days (60 minutes with a file). If the yes comes after your command stopped
+waiting, a message tells you; run exactly the same command again, don't
+rebuild it.
+
 Compose the whole thing first, then run the send as **its own Bash command**:
 the `export`, the `BODY`, and the `gws gmail` call, nothing else, optionally
 ending with `2>&1 | tail -N`. A send that shares its command with any other
