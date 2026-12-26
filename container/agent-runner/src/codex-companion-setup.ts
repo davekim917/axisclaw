@@ -25,6 +25,7 @@ import {
   listCodexHooks,
   parseTomlTableHeader,
   readSystemCodexHooks,
+  renderCodexMcpConfigToml,
   renderCodexMcpServer,
   SYSTEM_CODEX_HOOKS_PATH,
 } from './providers/codex-app-server.js';
@@ -580,6 +581,7 @@ function projectPluginsIntoFallbacks(
   fallbackHomes: string[],
   pluginsRoot?: string,
   snapshotRoot?: string | null,
+  mcpServers?: Record<string, McpServerConfig>,
 ): { projected: string[]; errors: string[]; failed: Record<string, string> } {
   const projected: string[] = [];
   const errors: string[] = [];
@@ -607,9 +609,10 @@ function projectPluginsIntoFallbacks(
         path.join(fallbackHome, '.tmp', 'marketplaces'),
         path.join(primaryHome, '.tmp', 'marketplaces'),
       );
-      writeCodexConfigToml(path.join(fallbackHome, 'config.toml'), (fallbackConfig) =>
-        projectCodexPluginConfig(primaryConfig, fallbackConfig),
-      );
+      writeCodexConfigToml(path.join(fallbackHome, 'config.toml'), (fallbackConfig) => {
+        const projectedConfig = projectCodexPluginConfig(primaryConfig, fallbackConfig);
+        return mcpServers ? renderCodexMcpConfigToml(projectedConfig, codexMcpServers(mcpServers)) : projectedConfig;
+      });
       syncCodexHookTrust(fallbackHome, { pluginsRoot, snapshotRoot });
       const baselineErrors = forgetPluginHookBaselines(fallbackHome);
       if (baselineErrors.length > 0) throw new Error(baselineErrors.join('; '));
@@ -674,9 +677,11 @@ export function setupCodexFallbackRuntimes(
 
 /**
  * Fallback homes share the primary's derived plugin cache through symlinks; auth and rollout state stay
- * independent.
+ * independent. They get the tool servers here because an agent's `codex exec` can move to one before the provider
+ * does, and the provider writes only the home it runs on.
  */
 export function setupCodexPrimaryRuntime(
+  mcpServers: Record<string, McpServerConfig>,
   fallbackHomes: string[] = configuredFallbackHomes(),
   roots: { home?: string; pluginsRoot?: string; snapshotRoot?: string | null } = {},
 ): { registered: string[]; linked: string[]; skipped: string[]; errors: string[]; projectedFallbacks: string[] } {
@@ -691,7 +696,13 @@ export function setupCodexPrimaryRuntime(
     failures.push(`hook trust sync failed — ${errorText(err)}`);
   }
   registration.errors.push(...failures.slice(registration.failures.length));
-  const projection = projectPluginsIntoFallbacks(home, fallbackHomes, roots.pluginsRoot, roots.snapshotRoot);
+  const projection = projectPluginsIntoFallbacks(
+    home,
+    fallbackHomes,
+    roots.pluginsRoot,
+    roots.snapshotRoot,
+    mcpServers,
+  );
   registration.errors.push(...projection.errors);
   const projectedFallbacks = projection.projected;
   // Recorded, not thrown: a startup error must not crash-loop the container.

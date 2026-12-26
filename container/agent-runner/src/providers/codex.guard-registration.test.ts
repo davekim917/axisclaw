@@ -73,7 +73,7 @@ it.each([
     () => {
       const pluginsRoot = path.join(tmp, 'plugins');
       addPlugin(pluginsRoot, 'broken');
-      setupCodexPrimaryRuntime([], { home, pluginsRoot, snapshotRoot: null });
+      setupCodexPrimaryRuntime({}, [], { home, pluginsRoot, snapshotRoot: null });
     },
     'plugin registration failed: broken: plugin add failed — plugin add exploded',
   ],
@@ -84,7 +84,7 @@ it.each([
       fs.writeFileSync(path.join(fallback, 'config.toml.tmp'), 'leftover', { mode: 0o400 });
       const pluginsRoot = path.join(tmp, 'plugins');
       addPlugin(pluginsRoot, 'held');
-      setupCodexPrimaryRuntime([fallback], { home, pluginsRoot, snapshotRoot: null });
+      setupCodexPrimaryRuntime({}, [fallback], { home, pluginsRoot, snapshotRoot: null });
     },
     'missed the plugin tables: ',
   ],

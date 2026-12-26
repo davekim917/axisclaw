@@ -27,7 +27,13 @@ import {
   syncCodexHookTrust,
   verifyCodexHookTrust,
 } from './codex-companion-setup.js';
-import { type AppServer, parseTomlTableHeader, renderCodexMcpServer } from './providers/codex-app-server.js';
+import {
+  type AppServer,
+  parseTomlTableHeader,
+  renderCodexMcpServer,
+  writeCodexMcpConfigToml,
+} from './providers/codex-app-server.js';
+import { CodexProvider } from './providers/codex.js';
 import {
   codexVerdictEnv,
   FAILED_CODEX_HOME,
@@ -1348,7 +1354,7 @@ describe('deferred Codex plugin registration', () => {
   }
 
   const installers: Array<[string, (fallback: string) => unknown]> = [
-    ['a primary boot', (fallback) => setupCodexPrimaryRuntime([fallback], { home, pluginsRoot })],
+    ['a primary boot', (fallback) => setupCodexPrimaryRuntime({}, [fallback], { home, pluginsRoot })],
     [
       "a peer's first codex call",
       (fallback) =>
@@ -1383,7 +1389,7 @@ describe('deferred Codex plugin registration', () => {
     fs.symlinkSync(outside, path.join(fallback, '.hook-trust', 'dir-link'));
     fs.symlinkSync(kept, path.join(fallback, '.hook-trust', 'file-link'));
 
-    const result = setupCodexPrimaryRuntime([fallback], { home, pluginsRoot });
+    const result = setupCodexPrimaryRuntime({}, [fallback], { home, pluginsRoot });
 
     expect(result.errors).toEqual([]);
     expect(
@@ -1398,7 +1404,7 @@ describe('deferred Codex plugin registration', () => {
     const linked = path.join(root, 'linked-home');
     fs.symlinkSync(home, linked);
 
-    const result = setupCodexPrimaryRuntime([], { home: linked, pluginsRoot });
+    const result = setupCodexPrimaryRuntime({}, [], { home: linked, pluginsRoot });
 
     expect(result.errors.map((error) => error.split(':')[0])).toEqual([path.join(linked, '.hook-trust')]);
     expect(fs.existsSync(pin)).toBe(true);
@@ -1411,7 +1417,7 @@ describe('deferred Codex plugin registration', () => {
     for (const dir of pinDirs) fs.chmodSync(dir, 0o500);
 
     try {
-      const result = setupCodexPrimaryRuntime([fallback], { home, pluginsRoot });
+      const result = setupCodexPrimaryRuntime({}, [fallback], { home, pluginsRoot });
 
       expect(result.errors.map((error) => error.split(':')[0])).toEqual([pinDirs[0], fallback]);
       expect(result.registered).toEqual(['humanizer']);
@@ -1426,7 +1432,7 @@ describe('deferred Codex plugin registration', () => {
 
   it('keeps the pins through a mid-session trust sync, so a copy the session edited stays refused', () => {
     addPlugin('humanizer', 'humanizer', 'humanizer');
-    setupCodexPrimaryRuntime([], { home, pluginsRoot });
+    setupCodexPrimaryRuntime({}, [], { home, pluginsRoot });
     const pin = pinBaseline(home);
 
     syncCodexHookTrust(home, { pluginsRoot });
@@ -1437,7 +1443,7 @@ describe('deferred Codex plugin registration', () => {
   it('the primary runtime still registers at start', () => {
     addPlugin('humanizer', 'humanizer', 'humanizer');
 
-    const result = setupCodexPrimaryRuntime([], { home, pluginsRoot });
+    const result = setupCodexPrimaryRuntime({}, [], { home, pluginsRoot });
 
     expect(result.registered).toEqual(['humanizer']);
     expect(result.errors).toEqual([]);
@@ -1447,11 +1453,52 @@ describe('deferred Codex plugin registration', () => {
     ]);
   });
 
+  it('a Codex-primary boot writes the server tables into a fallback that the provider writes there after a move', () => {
+    const fallback = stageFallback('fallback-1');
+    const config = path.join(fallback, 'config.toml');
+    fs.writeFileSync(config, 'model = "own-model"\n');
+    const mcpServers = {
+      nanoclaw: { command: 'bun', args: ['mcp.ts'] },
+      reports: { command: 'bun', args: ['reports.ts'], env: { REPORTS_KEY: 'invented-value' }, timeout: 610_000 },
+      catalog: { type: 'http' as const, url: 'https://catalog.example.test/mcp' },
+    };
+    const serverTables = (): string => {
+      let inside = false;
+      const lines = readCodexConfigToml(config).split('\n');
+      return lines
+        .filter((line) => {
+          const header = parseTomlTableHeader(line);
+          if (header !== null) inside = header.startsWith('mcp_servers.');
+          return inside;
+        })
+        .join('\n')
+        .trimEnd();
+    };
+
+    setupCodexPrimaryRuntime(mcpServers, [fallback], { home, pluginsRoot });
+    const atBoot = serverTables();
+
+    const provider = new CodexProvider({ mcpServers }) as unknown as {
+      mcpServers: Parameters<typeof writeCodexMcpConfigToml>[0];
+    };
+    const previous = process.env.CODEX_HOME;
+    process.env.CODEX_HOME = fallback;
+    try {
+      writeCodexMcpConfigToml(provider.mcpServers);
+    } finally {
+      if (previous === undefined) delete process.env.CODEX_HOME;
+      else process.env.CODEX_HOME = previous;
+    }
+    expect(atBoot).toBe(serverTables());
+    expect(atBoot).toContain('REPORTS_KEY = "invented-value"');
+    expect(Bun.TOML.parse(readCodexConfigToml(config))).toMatchObject({ model: 'own-model' });
+  });
+
   it('a Codex-primary boot names the launch gate and records a failed verdict naming the plugin and its error, without throwing', () => {
     addPlugin('bootstrap', 'bootstrap-workflow-agents', 'example-bootstrap', 'workflow-agents');
     process.env.FAKE_PLUGIN_ADD_FAILS = 'bootstrap-workflow-agents@example-bootstrap';
 
-    expect(() => setupCodexPrimaryRuntime([], { home, pluginsRoot })).not.toThrow();
+    expect(() => setupCodexPrimaryRuntime({}, [], { home, pluginsRoot })).not.toThrow();
     expect(process.env.NANOCLAW_CODEX_VERDICT).toBe(codexVerdictEnv().NANOCLAW_CODEX_VERDICT);
     expect(() => requireRegisteredCodexHome(home)).toThrow(
       `Codex refused under ${home}: plugin registration failed: bootstrap/bootstrap-workflow-agents: plugin add failed — plugin add exploded`,
@@ -1466,7 +1513,7 @@ describe('deferred Codex plugin registration', () => {
     fs.mkdirSync(broken);
     blockConfigWrites(broken);
 
-    const result = setupCodexPrimaryRuntime([ready, broken], { home, pluginsRoot, snapshotRoot: null });
+    const result = setupCodexPrimaryRuntime({}, [ready, broken], { home, pluginsRoot, snapshotRoot: null });
 
     expect(result.projectedFallbacks).toEqual([ready]);
     expect(() => requireRegisteredCodexHome(ready)).not.toThrow();
@@ -1592,7 +1639,7 @@ describe('deferred Codex plugin registration', () => {
 
     fs.writeFileSync(path.join(root, 'bin', 'codex'), copyingCodex, { mode: 0o755 });
 
-    const result = setupCodexPrimaryRuntime([], { home, pluginsRoot, snapshotRoot: path.join(root, 'no-snapshots') });
+    const result = setupCodexPrimaryRuntime({}, [], { home, pluginsRoot, snapshotRoot: path.join(root, 'no-snapshots') });
 
     expect(result.errors).toEqual([]);
     expect(result.registered).toEqual(['humanizer']);

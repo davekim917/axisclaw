@@ -228,7 +228,7 @@ export async function runAgent(handoff: AgentBootHandoff = {}): Promise<void> {
   syncAgentSkillsMirror(providerName);
 
   if (providerContract(providerName).codexHome === 'primary') {
-    setupCodexPrimaryRuntime();
+    setupCodexPrimaryRuntime(mcpServers);
   } else {
     // null means no codex auth is mounted, so CODEX_HOME stays unset. Any other result must still be assigned (a
     // sentinel included): an unset CODEX_HOME would run codex against the staged ~/.codex, without the runtime's
