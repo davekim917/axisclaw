@@ -367,7 +367,7 @@
 "config-examples/mount-allowlist.json":{"diff":0,"mode":"100644","sha256":"49e12b387f81a97671633bd8ec67a013bb3660911363623a34e92a6361765c66"},
 "container/.dockerignore":{"diff":0,"mode":"100644","sha256":"ac417039131d1222d33cbd69df27933f2c307e519eb441c473793c2de37fbdd0"},
 "container/CLAUDE.md":{"diff":79,"mode":"100644","sha256":"e3398ff6a2cf754c673e27bd69d7e4c802de42e8bb821340f1facbec78a75d02"},
-"container/Dockerfile":{"diff":695,"mode":"100644","sha256":"91629084101707b6b7fdd19f520ef9150e140e71af62b5fee58b2b0395780a8f"},
+"container/Dockerfile":{"diff":696,"mode":"100644","sha256":"2eee8c8768108812be7f26e8454625de677cb68fc894e07b6fe432abe9f358d7"},
 "container/agent-runner/bun.lock":{"diff":62,"mode":"100644","sha256":"284ef2fd2a6972eb49ba4dc72eeaa9f07d749b599344ef32532cf563360d6da3"},
 "container/agent-runner/bunfig.toml":{"diff":0,"mode":"100644","sha256":"3c35bbe6522d71981d126ea0ad6a1cfea291c0223f11f7deaf5b58a44bd13b43"},
 "container/agent-runner/package.json":{"diff":21,"mode":"100644","sha256":"79abbc7864708dca95c8012749df9ec7dc9c87ad14921f7c77cd10eadb3d6827"},

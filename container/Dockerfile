@@ -574,6 +574,7 @@ COPY --chmod=0755 opencode-wrapper.sh /usr/local/bin/opencode
 # whose group turned the footer on; otherwise each tap is a stat and a pass-through. A .pth in each interpreter's own
 # site dir, not PYTHONPATH or a sitecustomize, so no existing startup hook or module is shadowed.
 COPY --chmod=0755 source-taps/python/ /opt/nanoclaw-sources/python/
+RUN ln -s python3 /usr/bin/python && python --version
 RUN for py in /usr/bin/python3 /opt/snow-venv/bin/python /opt/dbt-venv/bin/python /opt/uv-venv/bin/python; do \
       site="$("$py" -c 'import sysconfig; print(sysconfig.get_paths()["purelib"])')" && \
       mkdir -p "$site" && cp /opt/nanoclaw-sources/python/nanoclaw-source-tap.pth "$site/" || exit 1; \
