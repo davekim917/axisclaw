@@ -999,7 +999,10 @@ describe('native slash command thread context', () => {
   }, 5_000);
 });
 
-it('advances the memory epoch once for a compaction, although its write kept failing after the query ended', async () => {
+it.each([
+  ['restored through the registered parts', false],
+  ['the provider reports as restored', true],
+])('advances the memory epoch once for a compaction %s, although its write kept failing after the query ended', async (_how, reported) => {
   getOutboundDb().exec(
     `CREATE TRIGGER epoch_write_fails BEFORE INSERT ON session_state WHEN NEW.key LIKE 'memory_context_epoch:%'
      BEGIN SELECT RAISE(ABORT, 'disk I/O error'); END`,
@@ -1014,7 +1017,8 @@ it('advances the memory epoch once for a compaction, although its write kept fai
     query: () => {
       async function* events(): AsyncGenerator<ProviderEvent> {
         yield { type: 'init', continuation: 'sess-1' };
-        if (answered === 0) for (const part of parts) part(10_000);
+        if (answered === 0 && reported) yield { type: 'compacted', text: 'Context compacted.', restored: true };
+        else if (answered === 0) for (const part of parts) part(10_000);
         yield { type: 'result', text: '<internal>done</internal>' };
         answered++;
       }
@@ -4023,6 +4027,26 @@ it('re-bootstraps bounded canon and capabilities immediately after provider comp
 
   expect(pushes.some((message) => message.includes('<trusted_capabilities_json>'))).toBe(true);
   expect(pushes.some((message) => message.includes('runner-fresh-context-bootstrap'))).toBe(true);
+});
+
+it('advances the memory epoch and pushes nothing when the provider restored the context itself', async () => {
+  const pushes: string[] = [];
+  async function* events(): AsyncGenerator<ProviderEvent> {
+    yield { type: 'init', continuation: 'thread-compacted' };
+    yield { type: 'compacted', text: 'Context compacted.', restored: true };
+    yield { type: 'result', text: '<internal>done</internal>' };
+  }
+  const query: AgentQuery = {
+    push: (message) => pushes.push(message),
+    end: () => {},
+    events: events(),
+    abort: () => {},
+  };
+
+  await processQuery(query, ERR_ROUTING, ['m1'], 'codex', undefined, 'prompt', 'thread-compacted', {});
+
+  expect(getMemoryContextEpoch('codex')).toBe(1);
+  expect(pushes).toEqual([]);
 });
 
 const ERR_ROUTING = {

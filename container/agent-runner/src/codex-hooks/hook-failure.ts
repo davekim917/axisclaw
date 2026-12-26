@@ -24,6 +24,7 @@ export async function recordHookFailure(
   stage: HookFailureStage,
   err: unknown,
   call?: { tool: string; decision: 'deny' | 'allow' },
+  event = 'PreToolUse',
 ): Promise<void> {
   const detail = summarizeHookError(err);
   const outcome = call?.decision === 'allow' ? 'failed open' : 'failed closed';
@@ -33,7 +34,7 @@ export async function recordHookFailure(
       id: `hook-failure-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
       kind: 'work_log',
       content: JSON.stringify({
-        text: `[codex-hook] PreToolUse ${outcome} at ${stage}${call ? ` on ${call.tool}` : ''}, ${new Date().toISOString()}: ${detail}`,
+        text: `[codex-hook] ${event} ${outcome} at ${stage}${call ? ` on ${call.tool}` : ''}, ${new Date().toISOString()}: ${detail}`,
         hookFailure: { stage, detail, ...call },
       }),
     });

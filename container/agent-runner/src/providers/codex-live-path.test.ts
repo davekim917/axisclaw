@@ -7,6 +7,9 @@ import { buildRuntimeConfigForTest, registerContainerCodexPlugins, syncCodexHook
 import { fixtureCertificates, gatewayStandIn } from './__test-fixtures__/opencode2/transport.js';
 import { collectCodexHookTrustEntries, mergeCodexHookTrustIntoToml } from './codex-hook-trust.js';
 import { buildCodexPluginSnapshots } from '../codex-plugin-snapshot-build.js';
+import { getAgentMailbox } from '../mailbox/index.js';
+import { closeSessionDb, initTestSessionDb } from '../modules/mailbox/testing.js';
+import { TASK_LIST_STATE_KEY } from '../task-list.js';
 import { allowNetwork, allowSubprocess, allowWritesTo } from '../test-hermeticity.js';
 import {
   killCodexAppServer,
@@ -23,7 +26,16 @@ let api: ReturnType<typeof Bun.serve> | undefined;
 let scratch: string | undefined;
 let previousHome: string | undefined;
 
-const ISOLATED_ENV = ['HOME', 'HTTPS_PROXY', 'HTTP_PROXY', 'https_proxy', 'http_proxy'] as const;
+const ISOLATED_ENV = [
+  'HOME',
+  'HTTPS_PROXY',
+  'HTTP_PROXY',
+  'https_proxy',
+  'http_proxy',
+  'NANOCLAW_TASK_LIST',
+  'NANOCLAW_HEADLESS_DEPTH',
+  'NODE_ENV',
+] as const;
 let previousEnv: Record<string, string | undefined> = {};
 let readonlyTree: string | undefined;
 
@@ -275,6 +287,146 @@ describe('provider-codex guard chain registration', () => {
     expect(fs.existsSync(marker)).toBe(runs);
     expect(toolOutput).toMatch(answered);
   }, 30_000);
+});
+
+/** The runner's source with its fixed container paths moved into `root`, so its programs use the fixtures there. */
+function relocatedRunner(root: string): string {
+  const runner = path.join(root, 'runner');
+  fs.cpSync(path.join(import.meta.dir, '..'), path.join(runner, 'src'), { recursive: true });
+  fs.symlinkSync(path.join(import.meta.dir, '../../node_modules'), path.join(runner, 'node_modules'));
+  for (const file of ['mailbox/sqlite/connection.ts', 'modules/mailbox/schema.ts', 'memory/bootstrap.ts']) {
+    const target = path.join(runner, 'src', file);
+    const source = fs.readFileSync(target, 'utf8');
+    expect(source).toContain("'/workspace/");
+    fs.writeFileSync(target, source.replaceAll("'/workspace/", `'${root}/workspace/`));
+  }
+  return runner;
+}
+
+/** One marker per text the runner has, in the files and databases a session would hold. */
+function writeCompactionFixtures(workspace: string): Record<string, string> {
+  fs.mkdirSync(path.join(workspace, 'workgroup/memory'), { recursive: true });
+  fs.writeFileSync(path.join(workspace, 'workgroup/memory/index.md'), '# Index\n- the orchard index\n');
+  const services = [{ name: 'Orchard Reports', cli: 'orchard', summary: 'harvest numbers' }];
+  fs.writeFileSync(
+    path.join(workspace, 'capabilities.json'),
+    JSON.stringify({ session: { agentGroupId: 'ag-orchard', howToUse: 'Use them.', services } }),
+  );
+  const { inbound, outbound } = initTestSessionDb();
+  try {
+    inbound.exec(
+      `INSERT INTO destinations (name, display_name, type, channel_type, platform_id, agent_group_id)
+       VALUES ('garden', 'Garden', 'channel', 'discord', 'chan-1', NULL), ('shed', 'Shed', 'channel', 'discord', 'chan-2', NULL)`,
+    );
+    const items = [{ text: 'Prune the pear tree', status: 'in_progress' }];
+    const list = { version: 1, generation: 1, revision: 1, title: 'Spring', channelType: 'discord', platformId: 'chan-1', items };
+    getAgentMailbox().operations.setState(TASK_LIST_STATE_KEY, JSON.stringify(list));
+    inbound.exec(`VACUUM INTO '${workspace}/inbound.db'`);
+    outbound.exec(`VACUUM INTO '${workspace}/outbound.db'`);
+  } finally {
+    closeSessionDb();
+  }
+  return {
+    index: 'the orchard index',
+    services: 'Orchard Reports',
+    destinations: '(garden, shed)',
+    tasks: 'Prune the pear tree',
+  };
+}
+
+describe('provider-codex compaction', () => {
+  it('every shipped restore command puts its text in the next request once, and none adds a reply', async () => {
+    allowNetwork();
+    allowSubprocess(['codex', 'bash', 'bun']);
+    scratch = fs.mkdtempSync(path.join(os.tmpdir(), 'codex-compaction-'));
+    allowWritesTo(scratch);
+    process.env.CODEX_HOME = path.join(scratch, 'home');
+    fs.mkdirSync(process.env.CODEX_HOME);
+    process.env.NANOCLAW_TASK_LIST = '1';
+    delete process.env.NANOCLAW_HEADLESS_DEPTH;
+    // The hook refuses the session databases under a test runner.
+    delete process.env.NODE_ENV;
+    const markers = writeCompactionFixtures(path.join(scratch, 'workspace'));
+    const runner = relocatedRunner(scratch);
+    const system = path.join(import.meta.dir, '../../../codex-system');
+    const shipped = fs
+      .readFileSync(path.join(system, 'hooks.json'), 'utf8')
+      .replaceAll('/usr/local/bin/bun', process.execPath)
+      .replaceAll('/etc/codex/hook-bunfig.toml', path.join(system, 'hook-bunfig.toml'))
+      .replaceAll('/app/src/', `${runner}/src/`);
+    const { SessionStart } = (JSON.parse(shipped) as { hooks: Record<string, unknown[]> }).hooks;
+    const hooksPath = path.join(process.env.CODEX_HOME, 'hooks.json');
+    fs.writeFileSync(hooksPath, JSON.stringify({ hooks: { SessionStart } }));
+    fs.writeFileSync(
+      path.join(process.env.CODEX_HOME, 'config.toml'),
+      mergeCodexHookTrustIntoToml('', collectCodexHookTrustEntries(hooksPath, { SessionStart })),
+    );
+    const inputs: string[] = [];
+    api = Bun.serve({
+      hostname: '127.0.0.1',
+      port: 0,
+      async fetch(request) {
+        if (request.method !== 'POST' || new URL(request.url).pathname !== '/responses') {
+          return Response.json({}, { status: 404 });
+        }
+        inputs.push(JSON.stringify(((await request.json()) as { input: unknown }).input));
+        // The first answer fills the context, so the second turn opens with a compaction.
+        const tokens = inputs.length === 1 ? 900_000 : 100;
+        const usage = { input_tokens: tokens, output_tokens: 0, total_tokens: tokens };
+        const text = `local reply ${inputs.length}`;
+        const item = { type: 'message', role: 'assistant', id: 'msg_compact', content: [{ type: 'output_text', text }] };
+        const stream = [
+          { type: 'response.created', response: { id: 'resp_compact' } },
+          { type: 'response.output_item.done', output_index: 0, item },
+          { type: 'response.completed', response: { id: 'resp_compact', usage } },
+        ]
+          .map((event) => `event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`)
+          .join('');
+        return new Response(stream, { headers: { 'content-type': 'text/event-stream' } });
+      },
+    });
+    const notifications: JsonRpcNotification[] = [];
+    await startCodexAppServer(
+      [
+        'model_provider="live_path"',
+        'model_providers.live_path.name="Local fixture"',
+        `model_providers.live_path.base_url="http://127.0.0.1:${api.port}"`,
+        'model_providers.live_path.wire_api="responses"',
+        'model_providers.live_path.requires_openai_auth=false',
+        'features.hooks=true',
+        'model_context_window=1000000',
+        'model_auto_compact_token_limit=500000',
+      ],
+      (server) => {
+        app = server;
+        server.notificationHandlers.push((notification) => notifications.push(notification));
+      },
+      () => {
+        throw new Error('CLI initialization unexpectedly needed a retry');
+      },
+    );
+    const threadId = await startOrResumeCodexThread(app!, undefined, {
+      model: 'example-model',
+      cwd: scratch,
+      sandbox: 'read-only',
+      approvalPolicy: 'never',
+    });
+    const ended = () => notifications.filter((n) => n.method === 'turn/completed').length;
+    for (const [index, inputText] of ['first local prompt', 'second local prompt', 'third local prompt'].entries()) {
+      await startCodexTurn(app!, { threadId, inputText });
+      for (let attempt = 0; attempt < 300 && ended() <= index; attempt++) await Bun.sleep(50);
+      expect(ended()).toBe(index + 1);
+    }
+
+    // The first turn, the summary, the second turn, the third.
+    expect(inputs).toHaveLength(4);
+    for (const [name, marker] of Object.entries(markers)) {
+      expect([name, ...inputs.map((input) => input.split(marker).length - 1)]).toEqual([name, 0, 0, 1, 1]);
+    }
+    const items = notifications.filter((n) => n.method === 'item/completed').map((n) => n.params.item as { type: string });
+    expect(items.filter((item) => item.type === 'contextCompaction')).toHaveLength(1);
+    expect(items.filter((item) => item.type === 'agentMessage')).toHaveLength(3);
+  }, 60_000);
 });
 
 // The container raises Codex's code-mode cell yield to the guard chain's timeout (src/providers/codex.ts), so a cell

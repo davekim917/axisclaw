@@ -108,6 +108,51 @@ describe('codex hook CLI fail-closed deny', () => {
     expect(proc.stderr.toString()).toContain('runtime error in PreToolUse at mailbox start');
   });
 
+  it('tells the agent, and records for the host, that a text could not be put back', async () => {
+    const recorded = path.join(BASE, 'recorded');
+    const tree = treeWith({
+      'modules/index.ts': '',
+      'mailbox/index.ts': MAILBOX_STUB,
+      'cli/headless-depth.ts': "export const HEADLESS_DEPTH_ENV = 'NANOCLAW_HEADLESS_DEPTH';\n",
+      'compaction-context.ts': 'throw new Error("module did not load");\n',
+      'db/messages-out.ts': `import fs from 'fs';
+        export const writeMessageOut = async (row) => fs.writeFileSync(${JSON.stringify(recorded)}, row.content);\n`,
+    });
+    const proc = Bun.spawnSync(['bun', path.join(tree, 'codex-hooks', 'cli.ts'), 'SessionStart', 'tasks'], {
+      stdin: new Blob(['{}']),
+    });
+    expect(proc.exitCode).toBe(0);
+    expect(JSON.parse(proc.stdout.toString())).toEqual({
+      hookSpecificOutput: { hookEventName: 'SessionStart', additionalContext: expect.stringContaining('could not be put back') },
+    });
+    for (let attempt = 0; attempt < 100 && !fs.existsSync(recorded); attempt++) await Bun.sleep(50);
+    const { text, hookFailure } = JSON.parse(fs.readFileSync(recorded, 'utf8')) as { text: string; hookFailure: unknown };
+    expect(text).toContain('[codex-hook] SessionStart failed open at module load on compaction restore: tasks');
+    expect(hookFailure).toMatchObject({ detail: 'Error: module did not load', decision: 'allow' });
+  });
+
+  it('puts the named text back after a compaction, and nothing in a headless run', () => {
+    const tree = treeWith({
+      'modules/index.ts': '',
+      'mailbox/index.ts': MAILBOX_STUB,
+      'cli/headless-depth.ts': "export const HEADLESS_DEPTH_ENV = 'NANOCLAW_HEADLESS_DEPTH';\n",
+      'compaction-context.ts':
+        "export const compactionTexts = () => ({ tasks: () => 'the live list', bootstrap: () => '' });\n" +
+        'export const textWithinBytes = (part, max) => part(max);\n',
+    });
+    const run = (name: string, env: Record<string, string> = {}) => {
+      const proc = Bun.spawnSync(['bun', path.join(tree, 'codex-hooks', 'cli.ts'), 'SessionStart', name], {
+        env: { PATH: process.env.PATH, ...env },
+      });
+      expect([proc.exitCode, proc.stderr.toString()]).toEqual([0, '']);
+      return proc.stdout.toString();
+    };
+    expect(JSON.parse(run('tasks'))).toEqual({
+      hookSpecificOutput: { hookEventName: 'SessionStart', additionalContext: 'the live list' },
+    });
+    expect(run('bootstrap')).toBe('');
+    expect(run('tasks', { NANOCLAW_HEADLESS_DEPTH: '1' })).toBe('');
+  });
 
   function runCli(cwdTree: string | null, input: unknown): { status: number | null; out: unknown; stderr: string } {
     const inputFile = path.join(BASE, 'input.json');

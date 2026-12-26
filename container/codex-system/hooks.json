@@ -22,6 +22,28 @@
           }
         ]
       }
+    ],
+    "SessionStart": [
+      {
+        "matcher": "compact",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "/usr/bin/env -u BUN_OPTIONS -u BUN_INSPECT -u BUN_INSPECT_CONNECT_TO -u BUN_INSPECT_NOTIFY -u BUN_INSPECT_PRELOAD -u BUN_RUNTIME_TRANSPILER_CACHE_PATH -u NODE_OPTIONS -u NODE_PATH -u LD_PRELOAD -u LD_AUDIT -u LD_LIBRARY_PATH -u SKIP_FILE_PROTECTION /usr/local/bin/bun --config=/etc/codex/hook-bunfig.toml --no-env-file /app/src/codex-hooks/cli.ts SessionStart bootstrap",
+            "timeout": 30
+          },
+          {
+            "type": "command",
+            "command": "/usr/bin/env -u BUN_OPTIONS -u BUN_INSPECT -u BUN_INSPECT_CONNECT_TO -u BUN_INSPECT_NOTIFY -u BUN_INSPECT_PRELOAD -u BUN_RUNTIME_TRANSPILER_CACHE_PATH -u NODE_OPTIONS -u NODE_PATH -u LD_PRELOAD -u LD_AUDIT -u LD_LIBRARY_PATH -u SKIP_FILE_PROTECTION /usr/local/bin/bun --config=/etc/codex/hook-bunfig.toml --no-env-file /app/src/codex-hooks/cli.ts SessionStart destinations",
+            "timeout": 30
+          },
+          {
+            "type": "command",
+            "command": "/usr/bin/env -u BUN_OPTIONS -u BUN_INSPECT -u BUN_INSPECT_CONNECT_TO -u BUN_INSPECT_NOTIFY -u BUN_INSPECT_PRELOAD -u BUN_RUNTIME_TRANSPILER_CACHE_PATH -u NODE_OPTIONS -u NODE_PATH -u LD_PRELOAD -u LD_AUDIT -u LD_LIBRARY_PATH -u SKIP_FILE_PROTECTION /usr/local/bin/bun --config=/etc/codex/hook-bunfig.toml --no-env-file /app/src/codex-hooks/cli.ts SessionStart tasks",
+            "timeout": 30
+          }
+        ]
+      }
     ]
   }
 }

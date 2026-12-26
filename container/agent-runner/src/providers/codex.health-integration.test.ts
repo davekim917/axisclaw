@@ -120,6 +120,22 @@ describe('runOneTurn Codex control-plane health integration', () => {
     expect(events.at(-1)?.type).toBe('result');
   });
 
+  it('reports a compaction of its own thread once, as already restored, and none of a sub-agent', async () => {
+    const fixture = fakeServer((request) =>
+      request.method === 'turn/start' ? { result: { turn: { id: 'turn-1' } } } : { result: { data: [] } },
+    );
+    const resultPromise = collectTurn(fixture.server);
+    const item = { id: 'compact-1', type: 'contextCompaction' };
+    fixture.emit('item/completed', { threadId: 'child-1', turnId: 'turn-child', item });
+    fixture.emit('item/completed', { threadId: 'thread-1', turnId: 'turn-1', item });
+    // A resumed app-server sends its last records again.
+    fixture.emit('item/completed', { threadId: 'thread-1', turnId: 'turn-1', item });
+    fixture.emit('turn/completed', { threadId: 'thread-1', turn: { id: 'turn-1', status: 'completed', items: [item] } });
+
+    const compactions = (await resultPromise).filter((event) => event.type === 'compacted');
+    expect(compactions).toEqual([{ type: 'compacted', text: 'Context compacted.', restored: true }]);
+  });
+
   it('keeps a quiet root alive while a descendant reports active', async () => {
     const fixture = fakeServer((request) => {
       if (request.method === 'turn/start') return { result: {} };

@@ -29,6 +29,14 @@ const DENY_BY_STAGE = new Map(
   ]),
 );
 const ALLOW = '{"continue":true}';
+const NOT_RESTORED = JSON.stringify({
+  hookSpecificOutput: {
+    hookEventName: 'SessionStart',
+    additionalContext:
+      '[system] Context was just compacted, and part of what follows a compaction could not be put back. The memory ' +
+      'index and services come with the next message. Read your task list in the thread before you send it again.',
+  },
+});
 const DENY_UNREADABLE_TOOL = JSON.stringify({
   hookSpecificOutput: {
     hookEventName: 'PreToolUse',
@@ -59,12 +67,13 @@ async function startMailbox(): Promise<void> {
 
 function fail(err: unknown): never {
   const deny = eventArg === 'PreToolUse' && (tool === undefined || headlessClaude || isGuardedCodexTool(tool));
-  answer(deny ? (DENY_BY_STAGE.get(stage) as string) : ALLOW);
+  answer(deny ? (DENY_BY_STAGE.get(stage) as string) : eventArg === 'SessionStart' ? NOT_RESTORED : ALLOW);
   try {
     const detail = summarizeHookError(err);
     process.stderr.write(`[codex-hook] runtime error in ${eventArg} at ${stage}: ${detail}\n`);
-    if (eventArg === 'PreToolUse') {
-      const payload = JSON.stringify({ stage, detail, tool: tool ?? '(unreadable)', decision: deny ? 'deny' : 'allow' });
+    if (eventArg === 'PreToolUse' || eventArg === 'SessionStart') {
+      const what = eventArg === 'SessionStart' ? `compaction restore: ${process.argv[3]}` : (tool ?? '(unreadable)');
+      const payload = JSON.stringify({ stage, detail, tool: what, decision: deny ? 'deny' : 'allow', event: eventArg });
       spawn(process.execPath, [...process.execArgv, process.argv[1], RECORD_EVENT, payload], {
         detached: true,
         stdio: 'ignore',
@@ -77,14 +86,32 @@ function fail(err: unknown): never {
 }
 
 async function record(payload: string): Promise<void> {
-  const { stage: s, detail, tool: t, decision } = JSON.parse(payload) as {
+  const { stage: s, detail, tool: t, decision, event } = JSON.parse(payload) as {
+    event: string;
     stage: HookFailureStage;
     detail: string;
     tool: string;
     decision: 'deny' | 'allow';
   };
   await startMailbox();
-  await recordHookFailure(s, detail, { tool: t, decision });
+  await recordHookFailure(s, detail, { tool: t, decision }, event);
+}
+
+/** Codex shortens a longer hook text and points to a file: its limit is 2,500 tokens, counted as four bytes each. */
+const CONTEXT_MAX_BYTES = 10_000;
+
+/** One text that goes back after a compaction (argv[3]). A headless run starts cold and has none of it. */
+async function restoreAfterCompaction(): Promise<void> {
+  const { HEADLESS_DEPTH_ENV } = await import('../cli/headless-depth.js');
+  if (process.env[HEADLESS_DEPTH_ENV]) return;
+  const { compactionTexts, textWithinBytes } = await import('../compaction-context.js');
+  stage = 'mailbox start';
+  await startMailbox();
+  stage = 'hook chain';
+  const part = compactionTexts()[process.argv[3] as keyof ReturnType<typeof compactionTexts>];
+  const additionalContext = textWithinBytes(part, CONTEXT_MAX_BYTES);
+  if (!additionalContext) return;
+  answer(JSON.stringify({ hookSpecificOutput: { hookEventName: 'SessionStart', additionalContext } }));
 }
 
 async function main(): Promise<void> {
@@ -92,12 +119,16 @@ async function main(): Promise<void> {
     await record(process.argv[3] ?? '{}').catch(() => {});
     process.exit(0);
   }
-  if (eventArg !== 'PreToolUse' && eventArg !== 'PostToolUse' && eventArg !== 'PostToolUseFailure') {
+  if (eventArg !== 'SessionStart' && eventArg !== 'PreToolUse' && eventArg !== 'PostToolUse' && eventArg !== 'PostToolUseFailure') {
     process.stderr.write(`[codex-hook] unknown event: ${eventArg ?? '(none)'}\n`);
     process.exit(2);
   }
   process.on('uncaughtException', fail);
   process.on('unhandledRejection', fail);
+  if (eventArg === 'SessionStart') {
+    await restoreAfterCompaction().catch(fail);
+    return;
+  }
 
   let raw = '';
   for await (const chunk of process.stdin) raw += chunk;

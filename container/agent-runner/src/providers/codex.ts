@@ -1640,6 +1640,11 @@ export async function* runOneTurn(
         break;
       }
       case 'item/completed': {
+        // The image's SessionStart hook (container/codex-system/hooks.json) puts the text back before the next request.
+        const { id, type } = (params.item ?? {}) as { id?: string; type?: unknown };
+        if (type === 'contextCompaction' && !(id && turnAccum.countedItemIds.has(id))) {
+          buffer.push({ type: 'compacted', text: 'Context compacted.', restored: true });
+        }
         reduceCompletedThreadItem(params.item as CompletedThreadItem);
         break;
       }

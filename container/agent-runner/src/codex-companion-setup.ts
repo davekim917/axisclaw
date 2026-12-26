@@ -247,12 +247,13 @@ function failClosed(what: string, err: unknown): string {
 
 /**
  * The installed guard chain's handler keys. Throws when the image ships no chain: every codex run in the container
- * would then go unguarded, which a spawn must refuse rather than discover.
+ * would then go unguarded, which a spawn must refuse rather than discover. The SessionStart handlers beside the chain
+ * put context back and guard nothing, so a spawn does not depend on them.
  */
 export function systemGuardHookKeys(systemHooksPath: string = SYSTEM_CODEX_HOOKS_PATH): string[] {
-  const keys = collectCodexHookTrustEntries(systemHooksPath, readSystemCodexHooks(systemHooksPath) ?? undefined).map(
-    (entry) => entry.key,
-  );
+  const keys = collectCodexHookTrustEntries(systemHooksPath, readSystemCodexHooks(systemHooksPath) ?? undefined)
+    .map((entry) => entry.key)
+    .filter((key) => !key.startsWith(`${systemHooksPath}:session_start:`));
   if (!keys.some((key) => key.startsWith(`${systemHooksPath}:pre_tool_use:`))) {
     throw new Error(
       `no Codex guard chain is installed at ${systemHooksPath} (no PreToolUse handler) — this image predates the ` +

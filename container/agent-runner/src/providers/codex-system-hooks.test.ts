@@ -4,6 +4,8 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 
+import { systemGuardHookKeys } from '../codex-companion-setup.js';
+import { compactionTexts } from '../compaction-context.js';
 import { allowSubprocess } from '../test-hermeticity.js';
 import { readSystemCodexHooks } from './codex-app-server.js';
 
@@ -32,6 +34,21 @@ describe('the shipped Codex guard chain', () => {
     expect(fs.existsSync(new URL('../codex-hooks/cli.ts', import.meta.url))).toBe(true);
     // One command line for both events, so a scrub added to one cannot be missing from the other.
     expect(pre.command.replace(/PreToolUse$/, '')).toBe(post.command.replace(/PostToolUse$/, ''));
+  });
+
+  it('puts back every compaction text the runner has, after a compaction only', () => {
+    const hooks = readSystemCodexHooks(SHIPPED_HOOKS) as Record<string, Array<{ matcher?: string; hooks: Handler[] }>>;
+    expect(hooks.SessionStart).toHaveLength(1);
+    expect(hooks.SessionStart[0].matcher).toBe('compact');
+    const base = shippedHandler('PreToolUse').command.replace(/PreToolUse$/, 'SessionStart ');
+    expect(hooks.SessionStart[0].hooks.map((hook) => hook.command)).toEqual(
+      Object.keys(compactionTexts()).map((name) => base + name),
+    );
+    // A spawn is refused over a guard that would not run, never over a text that would not come back.
+    expect(systemGuardHookKeys(SHIPPED_HOOKS)).toEqual([
+      `${SHIPPED_HOOKS}:pre_tool_use:0:0`,
+      `${SHIPPED_HOOKS}:post_tool_use:0:0`,
+    ]);
   });
 
   it('is pinned on by the requirements layer', () => {

@@ -130,7 +130,7 @@ import {
 } from './pending-batch.js';
 import { buildSessionRecap, wrapRecap } from './session-recap.js';
 import { confirmProviderTurn, markProviderTurnUnconfirmed } from './provider-turn-completed.js';
-import { compactionReminder, compactionRestore } from './compaction-context.js';
+import { compactionReminder, compactionRestore, type CompactionRestore } from './compaction-context.js';
 import { ensureFreshContextBootstrap } from './memory/bootstrap.js';
 import { isFreshContextTaskBatch, sessionHasOpenWork, startsFreshFire } from './fresh-context-task.js';
 import { preemptsTaskRun, rowsForNewQuery, rowsForQuery, waitsForOtherQuery } from './query-mode.js';
@@ -496,7 +496,7 @@ export async function runPollLoop(config: PollLoopConfig): Promise<void> {
   const processQueryOptions = {
     ignoreTaskFlagIntents: config.providerFallbackActive === true,
     providerFallbackActive: config.providerFallbackActive === true,
-    settleCompactionEpoch: compaction.settleEpoch,
+    compaction,
   };
   config.provider.registerToldInstructions?.(toldInstructionsStore(config.providerName));
   const autosaveWorktrees = config.autosaveWorktrees ?? autoCommitDirtyWorktrees;
@@ -1811,7 +1811,7 @@ export async function processQuery(
   options: {
     ignoreTaskFlagIntents?: boolean;
     providerFallbackActive?: boolean;
-    settleCompactionEpoch?: () => void;
+    compaction?: Pick<CompactionRestore, 'noteCompaction' | 'settleEpoch'>;
     onOpeningAnswered?: () => void;
     /** Told before the abort, so a preemption survives an error the abort itself raises. */
     onPreempt?: (preemption: NonNullable<QueryResult['preempted']>) => void;
@@ -1824,6 +1824,7 @@ export async function processQuery(
     };
   } = {},
 ): Promise<QueryResult> {
+  const compaction = options.compaction ?? compactionRestore(providerName);
   let queryContinuation: string | undefined;
   let done = false;
   let unwrappedNudged = false;
@@ -2120,7 +2121,7 @@ export async function processQuery(
       let admittedInbound = false;
       let pollFailed = false;
       try {
-        options.settleCompactionEpoch?.();
+        compaction.settleEpoch();
         const repositoryBarrier = getActiveRepositoryMountBarrier();
         if (repositoryBarrier !== null) {
           // The outer loop acknowledges only after processQuery returns, which
@@ -2943,11 +2944,11 @@ export async function processQuery(
         // idle. A mid-turn report changes nothing.
         if (event.live === 0 && turnIdle && !resultScopeOpen) lowerTurnLevelUnlessQueued();
       } else if (event.type === 'compacted') {
-        advanceMemoryContextEpoch(providerName);
+        compaction.noteCompaction();
         // Compaction can drop the bootstrap and `<message to>` wrapping
         // discipline: re-inject the canonical index and capabilities before any
         // queued follow-up runs.
-        pushToQuery(ensureFreshContextBootstrap(compactionReminder()));
+        if (!event.restored) pushToQuery(ensureFreshContextBootstrap(compactionReminder()));
       } else if (event.type === 'interim_text') {
         for (const block of await dispatchInterimMessageBlocks(event.text, replyRouting, (blocks) =>
           suppressedInterimTaskBlocks.push(...blocks),

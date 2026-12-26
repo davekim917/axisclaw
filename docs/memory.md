@@ -432,7 +432,8 @@ The epoch reuses the existing provider continuation lifecycle and
 and invalid-continuation recovery advance it; no new schema, ledger, daemon, or
 retrieval service exists. On Claude the runner puts the bootstrap back inside a
 compaction of the main thread and advances the epoch there, trying again on
-later polls when that write fails; a subagent's compaction does neither.
+later polls when that write fails; a subagent's compaction does neither. On Codex
+the image's `SessionStart` hook puts it back and the runner advances the epoch.
 
 If one source fails, the host keeps the trigger and healthy sources and adds an
 explicit degraded notice. It never presents a partial read as complete recall.

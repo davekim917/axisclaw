@@ -499,6 +499,8 @@ export type ProviderEvent =
   /**
    * The context was compacted and the provider cannot add to it there (see `registerCompactionContext`): the
    * poll-loop pushes the memory index, capabilities, destinations and task list as a prompt. Distinct from `result`
-   * so it neither completes the turn nor is dispatched.
+   * so it neither completes the turn nor is dispatched. `restored`: the provider's own hook puts that text back
+   * inside the compaction, so only the memory epoch moves. That makes the host send the index and capabilities once
+   * more, which also covers a hook that failed.
    */
-  | { type: 'compacted'; text: string };
+  | { type: 'compacted'; text: string; restored?: true };
