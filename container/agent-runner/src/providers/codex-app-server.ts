@@ -12,8 +12,9 @@ import {
   parseCodexRateLimitsReadResponse,
 } from './codex-rate-limits.js';
 import { usableToolTimeoutMs } from './mcp-tool-timeout.js';
+import { inBothProxySpellings } from './opencode-subprocess-proxy.js';
 import { stripMcpHeaderOnlySecrets } from './secret-env.js';
-import { ProviderRequestRejectedError, type CodexSpeedTier } from './types.js';
+import { ProviderRequestRejectedError, type CodexSpeedTier, type McpServerConfig } from './types.js';
 
 function log(msg: string): void {
   console.error(`[codex-app-server] ${msg}`);
@@ -676,6 +677,59 @@ function stripExistingMcpServers(toml: string): string {
 
 const NANOCLAW_MCP_SERVER = 'nanoclaw';
 
+/**
+ * Codex starts a stdio server with a scrubbed environment. Without these its remote calls skip OneCLI and go out with no
+ * login, or fail on the gateway's certificate. Named, not copied: the proxy URL carries the agent's gateway token.
+ */
+const MCP_PROXY_ENV_KEYS = [
+  'HTTPS_PROXY',
+  'HTTP_PROXY',
+  'NO_PROXY',
+  'https_proxy',
+  'http_proxy',
+  'no_proxy',
+  'NODE_USE_ENV_PROXY',
+  'NODE_EXTRA_CA_CERTS',
+  'SSL_CERT_FILE',
+  'CURL_CA_BUNDLE',
+  'REQUESTS_CA_BUNDLE',
+  'PIP_CERT',
+  'AWS_CA_BUNDLE',
+  'DENO_CERT',
+  'GIT_SSL_CAINFO',
+] as const;
+
+/** The servers as Codex can run them, for the main provider and for `codex exec` alike. */
+export function codexMcpServers(servers: Record<string, McpServerConfig>): Record<string, CodexMcpServer> {
+  // The stdio bridge for HTTP servers is an explicit compatibility fallback only; SSE is rejected.
+  const useHttpBridgeFallback = process.env.NANOCLAW_CODEX_MCP_HTTP_BRIDGE_FALLBACK === '1';
+  const out: Record<string, CodexMcpServer> = {};
+  for (const [name, cfg] of Object.entries(servers)) {
+    if (cfg?.type === 'sse') {
+      throw new Error(`MCP server "${name}" uses deprecated SSE transport. Use type: "http" instead.`);
+    }
+    if (cfg?.type === 'http' && typeof cfg.url === 'string') {
+      const headers = cfg.headers && Object.keys(cfg.headers).length > 0 ? cfg.headers : undefined;
+      out[name] = useHttpBridgeFallback
+        ? {
+            type: 'stdio',
+            command: 'bun',
+            args: ['/app/src/remote-mcp-bridge.ts', cfg.url],
+            // The full header map, not just Authorization: the bridge must carry every header the approval validated.
+            env: { REMOTE_MCP_NAME: name, ...(headers ? { REMOTE_MCP_HEADERS: JSON.stringify(headers) } : {}) },
+          }
+        : { type: 'http', url: cfg.url, ...(headers ? { headers } : {}) };
+    } else if ((cfg?.type === undefined || cfg.type === 'stdio') && typeof cfg?.command === 'string') {
+      const { command, args, env, cwd, timeout } = cfg;
+      out[name] = { type: 'stdio', command, args, env: env && inBothProxySpellings(env), cwd, timeout };
+    } else {
+      // container.json reaches the runner unvalidated, and one entry must not cost the others.
+      log(`Skipping MCP server "${name}": not a stdio or http entry`);
+    }
+  }
+  return out;
+}
+
 export function renderCodexMcpConfigToml(existing: string, servers: Record<string, CodexMcpServer>): string {
   const base = stripExistingMcpServers(existing);
   const lines: string[] = base ? [base, '', MCP_MARKER, ''] : [];
@@ -701,9 +755,11 @@ export function renderCodexMcpServer(name: string, config: CodexMcpServer): stri
     return lines;
   }
   lines.push('type = "stdio"');
-  lines.push(`command = ${tomlBasicString(config.command)}`);
   // Must stay above the `[mcp_servers.*.env]` sub-table header or TOML re-parents it into the env table.
-  if (name === NANOCLAW_MCP_SERVER) lines.push(`env_vars = [${tomlBasicString(HEADLESS_DEPTH_ENV)}]`);
+  // Codex applies `env` after these, so what a server sets itself wins.
+  const forwarded = [...(name === NANOCLAW_MCP_SERVER ? [HEADLESS_DEPTH_ENV] : []), ...MCP_PROXY_ENV_KEYS];
+  lines.push(`env_vars = [${forwarded.map(tomlBasicString).join(', ')}]`);
+  lines.push(`command = ${tomlBasicString(config.command)}`);
   if (config.cwd) {
     lines.push(`cwd = ${tomlBasicString(config.cwd)}`);
   }

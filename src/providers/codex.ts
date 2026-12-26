@@ -42,6 +42,8 @@ export function buildContainerCodexConfig(): string {
     'approvals_reviewer = "auto_review"',
     `model_context_window = ${CODEX_MODEL_CONTEXT_WINDOW}`,
     `model_auto_compact_token_limit = ${CODEX_MODEL_AUTO_COMPACT_TOKEN_LIMIT}`,
+    // Kept with the runner's copy, which says why: an agent's `codex exec` waits for its tool servers.
+    'mcp_optional_startup_grace_ms = 30000',
     'model_reasoning_effort = "high"',
     '',
     '[features]',

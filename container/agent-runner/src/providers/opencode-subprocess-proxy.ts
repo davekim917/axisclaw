@@ -58,6 +58,22 @@ export function routeHostsThroughGateway(env: NodeJS.ProcessEnv, hosts: readonly
   }
 }
 
+const PROXY_SPELLINGS = [
+  ['HTTPS_PROXY', 'https_proxy'],
+  ['HTTP_PROXY', 'http_proxy'],
+  NO_PROXY_KEYS,
+] as const;
+
+/** A server inherits the container's settings, and clients disagree on which spelling wins: its own go under both. */
+export function inBothProxySpellings(env: Environment): Environment {
+  const twins: Environment = {};
+  for (const [upper, lower] of PROXY_SPELLINGS) {
+    const own = env[upper] ?? env[lower];
+    if (own !== undefined) Object.assign(twins, { [upper]: own, [lower]: own });
+  }
+  return { ...twins, ...env };
+}
+
 function exclusions(raw: string | undefined): Environment {
   if (raw === undefined) return {};
   const parsed: unknown = JSON.parse(raw);
@@ -80,12 +96,9 @@ export function subprocessProxy(raw: string | undefined) {
       if (env) Object.assign(env, restore);
     },
     local(entry: { environment?: Environment }) {
-      const env = entry.environment;
-      // A local server inherits the server's environment, and clients disagree on which spelling wins.
-      const explicit = env?.NO_PROXY ?? env?.no_proxy;
-      if (!hasRestore && explicit === undefined) return;
-      const defaults = explicit === undefined ? restore : { NO_PROXY: explicit, no_proxy: explicit };
-      entry.environment = { ...defaults, ...env };
+      if (!hasRestore && !entry.environment) return;
+      const env = inBothProxySpellings(entry.environment ?? {});
+      entry.environment = 'NO_PROXY' in env ? env : { ...restore, ...env };
     },
   };
 }

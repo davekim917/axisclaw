@@ -20,7 +20,6 @@ import {
   planCodexPluginRegistration,
   projectCodexPluginConfigForTest,
   readCodexConfigToml,
-  renderMcpServerForTest,
   setupCodexFallbackRuntimes,
   setupCodexPrimaryRuntime,
   setupCodexRuntime,
@@ -28,7 +27,7 @@ import {
   syncCodexHookTrust,
   verifyCodexHookTrust,
 } from './codex-companion-setup.js';
-import { type AppServer, parseTomlTableHeader } from './providers/codex-app-server.js';
+import { type AppServer, parseTomlTableHeader, renderCodexMcpServer } from './providers/codex-app-server.js';
 import {
   codexVerdictEnv,
   FAILED_CODEX_HOME,
@@ -65,9 +64,15 @@ describe('splitPluginsAndMarketplaces', () => {
   });
 });
 
-describe('renderMcpServer', () => {
+/** What every stdio server is told to take from Codex's own environment. */
+const GATEWAY_ENV_VARS =
+  '"HTTPS_PROXY", "HTTP_PROXY", "NO_PROXY", "https_proxy", "http_proxy", "no_proxy", "NODE_USE_ENV_PROXY", ' +
+  '"NODE_EXTRA_CA_CERTS", "SSL_CERT_FILE", "CURL_CA_BUNDLE", "REQUESTS_CA_BUNDLE", "PIP_CERT", "AWS_CA_BUNDLE", ' +
+  '"DENO_CERT", "GIT_SSL_CAINFO"';
+
+describe('renderCodexMcpServer', () => {
   it('emits stdio servers with command + args + env', () => {
-    const lines = renderMcpServerForTest('nanoclaw', {
+    const lines = renderCodexMcpServer('nanoclaw', {
       type: 'stdio',
       command: 'bun',
       args: ['run', '/app/mcp.ts'],
@@ -76,8 +81,8 @@ describe('renderMcpServer', () => {
     expect(lines).toEqual([
       '[mcp_servers.nanoclaw]',
       'type = "stdio"',
+      `env_vars = ["NANOCLAW_HEADLESS_DEPTH", ${GATEWAY_ENV_VARS}]`,
       'command = "bun"',
-      'env_vars = ["NANOCLAW_HEADLESS_DEPTH"]',
       'args = ["run", "/app/mcp.ts"]',
       '[mcp_servers.nanoclaw.env]',
       'FOO = "bar"',
@@ -85,19 +90,19 @@ describe('renderMcpServer', () => {
   });
 
   it('omits args+env when empty', () => {
-    const lines = renderMcpServerForTest('m', {
+    const lines = renderCodexMcpServer('m', {
       type: 'stdio',
       command: 'x',
       args: [],
       env: {},
     });
-    expect(lines).toEqual(['[mcp_servers.m]', 'type = "stdio"', 'command = "x"']);
+    expect(lines).toEqual(['[mcp_servers.m]', 'type = "stdio"', `env_vars = [${GATEWAY_ENV_VARS}]`, 'command = "x"']);
   });
 
   it('quotes non-bare names/keys and emits cwd above the env header', () => {
     // Second Codex config.toml writer in the tree, same blast radius as
     // writeCodexMcpConfigToml: one malformed table drops every MCP server.
-    const lines = renderMcpServerForTest('acme.tools', {
+    const lines = renderCodexMcpServer('acme.tools', {
       type: 'stdio',
       command: 'bun',
       args: ['run', '/app/mcp.ts'],
@@ -107,6 +112,7 @@ describe('renderMcpServer', () => {
     expect(lines).toEqual([
       '[mcp_servers."acme.tools"]',
       'type = "stdio"',
+      `env_vars = [${GATEWAY_ENV_VARS}]`,
       'command = "bun"',
       'cwd = "/workspace/plugin-data/acme"',
       'args = ["run", "/app/mcp.ts"]',
@@ -116,7 +122,7 @@ describe('renderMcpServer', () => {
   });
 
   it('emits native Codex HTTP servers with url + http_headers, no command/args', () => {
-    const lines = renderMcpServerForTest('deepwiki', {
+    const lines = renderCodexMcpServer('deepwiki', {
       type: 'http',
       url: 'https://example.com/mcp',
       headers: { Authorization: 'Bearer placeholder', 'X-Tenant': 'demo' },
@@ -129,13 +135,13 @@ describe('renderMcpServer', () => {
   });
 
   it('rejects deprecated SSE servers', () => {
-    expect(() => renderMcpServerForTest('legacy', { type: 'sse', url: 'https://example.com/sse' })).toThrow(
+    expect(() => buildRuntimeConfigForTest({ legacy: { type: 'sse', url: 'https://example.com/sse' } })).toThrow(
       /deprecated SSE transport/,
     );
   });
 
   it('escapes quotes and backslashes in strings', () => {
-    const lines = renderMcpServerForTest('q', {
+    const lines = renderCodexMcpServer('q', {
       type: 'stdio',
       command: 'echo "hi"\\there',
       args: [],
@@ -157,6 +163,8 @@ describe('buildRuntimeConfig', () => {
     expect(config).toContain('approval_policy = "on-request"');
     expect(config).toContain('model_context_window = 800000');
     expect(config).toContain('model_auto_compact_token_limit = 720000');
+    expect(config).toContain('mcp_optional_startup_grace_ms = 30000');
+    expect(config.indexOf('mcp_optional_startup_grace_ms')).toBeLessThan(config.indexOf('[features]'));
     expect(config.indexOf('model_context_window = 800000')).toBeLessThan(config.indexOf('[features]'));
     expect(config.indexOf('model_auto_compact_token_limit = 720000')).toBeLessThan(config.indexOf('[features]'));
     expect(config).toContain('[features]');

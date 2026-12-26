@@ -21,6 +21,7 @@ import {
 } from './providers/codex-config-file.js';
 import {
   type AppServer,
+  codexMcpServers,
   listCodexHooks,
   parseTomlTableHeader,
   readSystemCodexHooks,
@@ -72,6 +73,9 @@ const CONTAINER_CODEX_CONFIG_BASE = [
   'approvals_reviewer = "auto_review"',
   `model_context_window = ${CODEX_MODEL_CONTEXT_WINDOW}`,
   `model_auto_compact_token_limit = ${CODEX_MODEL_AUTO_COMPACT_TOKEN_LIMIT}`,
+  // Codex waits one second for optional tool servers, and a run whose first request misses one goes on without it. A
+  // server that is up or has failed ends the wait; only one that hangs costs the whole of it.
+  'mcp_optional_startup_grace_ms = 30000',
   'model_reasoning_effort = "high"',
   '',
   '[features]',
@@ -107,25 +111,12 @@ function log(msg: string): void {
   console.error(`[codex-companion-setup] ${msg}`);
 }
 
-export function renderMcpServerForTest(name: string, config: McpServerConfig): string[] {
-  return renderMcpServer(name, config);
-}
-
 export function buildRuntimeConfigForTest(mcpServers: Record<string, McpServerConfig>): string {
   return buildRuntimeConfig(mcpServers);
 }
 
 export function stripPluginsAndMarketplacesForTest(toml: string): string {
   return stripPluginsAndMarketplaces(toml);
-}
-
-function renderMcpServer(name: string, config: McpServerConfig): string[] {
-  // The same renderer as writeCodexMcpConfigToml: one malformed entry makes
-  // codex reject the file and drops every MCP server.
-  if (config.type === 'sse') {
-    throw new Error(`MCP server "${name}" uses deprecated SSE transport. Use type: "http" instead.`);
-  }
-  return renderCodexMcpServer(name, config);
 }
 
 function parseTomlString(raw: string): string {
@@ -189,9 +180,9 @@ function splitTomlArray(inside: string): string[] {
 /** The host's config.toml contributes nothing: it leaked host-personal state into peer sessions. */
 function buildRuntimeConfig(mcpServers: Record<string, McpServerConfig>): string {
   const mcpLines: string[] = [];
-  for (const [name, config] of Object.entries(mcpServers)) {
+  for (const [name, config] of Object.entries(codexMcpServers(mcpServers))) {
     if (name.toLowerCase() === 'gitnexus') continue; // container-retired
-    mcpLines.push(...renderMcpServer(name, config));
+    mcpLines.push(...renderCodexMcpServer(name, config));
     mcpLines.push('');
   }
   return [CONTAINER_CODEX_CONFIG_BASE, '', '# --- nanoclaw runtime MCP servers ---', '', ...mcpLines].join('\n');

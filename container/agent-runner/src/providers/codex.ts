@@ -33,6 +33,7 @@ import {
   RESUME_TIMEOUT_RE,
   STALE_THREAD_RE,
   attachCodexAutoApproval,
+  codexMcpServers,
   createCodexConfigOverrides,
   interruptCodexTurn,
   CODEX_INIT_TIMEOUT_MS,
@@ -408,38 +409,6 @@ function composeBaseInstructions(promptAddendum: string | undefined, maxConcurre
   return pieces.join('\n\n---\n\n');
 }
 
-/** Forwarded to every MCP subprocess: without them remote MCP calls bypass OneCLI or fail on its mitm CA. */
-const MCP_PROXY_ENV_KEYS = [
-  'HTTPS_PROXY',
-  'HTTP_PROXY',
-  'NO_PROXY',
-  'https_proxy',
-  'http_proxy',
-  'no_proxy',
-  'NODE_USE_ENV_PROXY',
-  'NODE_EXTRA_CA_CERTS',
-  'SSL_CERT_FILE',
-  'CURL_CA_BUNDLE',
-  'REQUESTS_CA_BUNDLE',
-  'PIP_CERT',
-  'AWS_CA_BUNDLE',
-  'DENO_CERT',
-  'GIT_SSL_CAINFO',
-] as const;
-
-/** Keys already in `baseEnv` win (an MCP may override a proxy deliberately). */
-export function augmentWithProxyEnv(baseEnv: Record<string, string>): Record<string, string> {
-  const out: Record<string, string> = { ...baseEnv };
-  for (const key of MCP_PROXY_ENV_KEYS) {
-    if (out[key] !== undefined) continue;
-    const value = process.env[key];
-    if (typeof value === 'string' && value.length > 0) {
-      out[key] = value;
-    }
-  }
-  return out;
-}
-
 // A rollout file is self-contained (no account binding), so OAuth fallback preserves context by copying it into the
 // new CODEX_HOME before respawning.
 
@@ -689,44 +658,7 @@ export class CodexProvider implements AgentProvider {
 
   constructor(options: ProviderOptions = {}, internals: { systemHooksPath?: string } = {}) {
     this.systemHooksPath = internals.systemHooksPath;
-    // The stdio bridge for HTTP servers is an explicit compatibility fallback only; SSE is rejected.
-    const mcpServers: Record<string, CodexMcpServer> = {};
-    const useHttpBridgeFallback = process.env.NANOCLAW_CODEX_MCP_HTTP_BRIDGE_FALLBACK === '1';
-    for (const [name, cfg] of Object.entries(options.mcpServers ?? {})) {
-      if (cfg && (cfg.type === undefined || cfg.type === 'stdio') && 'command' in cfg) {
-        mcpServers[name] = {
-          type: 'stdio',
-          command: cfg.command,
-          args: cfg.args,
-          env: augmentWithProxyEnv(cfg.env ?? {}),
-          ...(cfg.cwd ? { cwd: cfg.cwd } : {}),
-          ...(cfg.timeout !== undefined ? { timeout: cfg.timeout } : {}),
-        };
-      } else if (cfg?.type === 'http') {
-        if (useHttpBridgeFallback) {
-          const baseEnv: Record<string, string> = { REMOTE_MCP_NAME: name };
-          // The full header map, not just Authorization: the bridge must carry every header the approval validated.
-          if (cfg.headers && Object.keys(cfg.headers).length > 0) {
-            baseEnv.REMOTE_MCP_HEADERS = JSON.stringify(cfg.headers);
-          }
-          mcpServers[name] = {
-            type: 'stdio',
-            command: 'bun',
-            args: ['/app/src/remote-mcp-bridge.ts', cfg.url],
-            env: augmentWithProxyEnv(baseEnv),
-          };
-        } else {
-          mcpServers[name] = {
-            type: 'http',
-            url: cfg.url,
-            ...(cfg.headers ? { headers: cfg.headers } : {}),
-          };
-        }
-      } else if (cfg?.type === 'sse') {
-        throw new Error(`MCP server "${name}" uses deprecated SSE transport. Use type: "http" instead.`);
-      }
-    }
-    this.mcpServers = mcpServers;
+    this.mcpServers = codexMcpServers(options.mcpServers ?? {});
 
     // Under a spawn-time provider fallback the runner empties `providerConfig` (it describes the primary), so the
     // fallback's model/effort arrive on `options` and are folded in here. `=== undefined` keeps this a no-op on the

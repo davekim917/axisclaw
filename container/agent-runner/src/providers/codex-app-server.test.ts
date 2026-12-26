@@ -5,6 +5,7 @@ import path from 'path';
 
 import {
   type AppServer,
+  type CodexMcpServer,
   buildCodexAppServerEnv,
   createCodexConfigOverrides,
   interruptCodexTurn,
@@ -20,8 +21,9 @@ import {
   type ThreadParams,
   writeCodexMcpConfigToml,
 } from './codex-app-server.js';
+import { buildRuntimeConfigForTest } from '../codex-companion-setup.js';
 import { CodexProvider } from './codex.js';
-import { ProviderRequestRejectedError } from './types.js';
+import { type McpServerConfig, ProviderRequestRejectedError } from './types.js';
 
 interface RecordedRequest {
   id: number;
@@ -324,10 +326,58 @@ describe('MCP server startup', () => {
   it('passes the headless level on to the built-in server only, above its env table', () => {
     const stdio = { type: 'stdio' as const, command: 'bun', env: { A: 'b' } };
     const toml = renderCodexMcpConfigToml('', { nanoclaw: stdio, other: stdio });
-    expect(toml).toContain(
-      'command = "bun"\nenv_vars = ["NANOCLAW_HEADLESS_DEPTH"]\n[mcp_servers.nanoclaw.env]\nA = "b"',
+    expect(toml).toMatch(
+      /env_vars = \["NANOCLAW_HEADLESS_DEPTH", [^\]\n]*\]\ncommand = "bun"\n\[mcp_servers\.nanoclaw\.env\]\nA = "b"/,
     );
-    expect(toml.match(/env_vars/g)).toHaveLength(1);
+    expect(toml.match(/NANOCLAW_HEADLESS_DEPTH/g)).toHaveLength(1);
+  });
+
+  it('skips a malformed entry on both paths and keeps the healthy ones', () => {
+    const mcpServers = {
+      typo: { type: 'typo', command: 'bun' },
+      number: { command: 123 },
+      nowhere: { type: 'http' },
+      healthy: { command: 'bun' },
+    } as unknown as Record<string, McpServerConfig>;
+    const provider = new CodexProvider({ mcpServers }) as unknown as { mcpServers: Record<string, CodexMcpServer> };
+    for (const toml of [renderCodexMcpConfigToml('', provider.mcpServers), buildRuntimeConfigForTest(mcpServers)]) {
+      expect(Object.keys((Bun.TOML.parse(toml) as { mcp_servers: object }).mcp_servers)).toEqual(['healthy']);
+    }
+  });
+
+  it.each([
+    ['native http', undefined],
+    ['the http bridge fallback', '1'],
+  ])('hands a tool server the same from the main provider and from codex exec, with %s', (_what, bridge) => {
+    const previous = process.env.NANOCLAW_CODEX_MCP_HTTP_BRIDGE_FALLBACK;
+    try {
+      if (bridge) process.env.NANOCLAW_CODEX_MCP_HTTP_BRIDGE_FALLBACK = bridge;
+      else delete process.env.NANOCLAW_CODEX_MCP_HTTP_BRIDGE_FALLBACK;
+      const mcpServers: Record<string, McpServerConfig> = {
+        nanoclaw: { type: 'stdio', command: 'bun', args: ['mcp.ts'], env: { LEVEL: '1' } },
+        reports: { command: 'bun', args: ['reports.ts'], env: { A: 'b' }, cwd: '/workspace/agent', timeout: 610_000 },
+        catalog: { type: 'http', url: 'https://catalog.example.test/mcp', headers: { 'X-Tenant': 'demo' } },
+      };
+      const provider = new CodexProvider({ mcpServers }) as unknown as { mcpServers: Record<string, CodexMcpServer> };
+      const parse = (toml: string) =>
+        (Bun.TOML.parse(toml) as { mcp_servers: Record<string, Record<string, unknown>> }).mcp_servers;
+      const main = parse(renderCodexMcpConfigToml('', provider.mcpServers));
+      const exec = parse(buildRuntimeConfigForTest(mcpServers));
+
+      expect(main.nanoclaw.required).toBe(true);
+      delete main.nanoclaw.required;
+      expect(exec).toEqual(main);
+      expect(exec.reports).toMatchObject({ cwd: '/workspace/agent', tool_timeout_sec: 610, env: { A: 'b' } });
+      for (const name of bridge ? ['nanoclaw', 'reports', 'catalog'] : ['nanoclaw', 'reports']) {
+        expect(exec[name].env_vars).toEqual(
+          expect.arrayContaining(['HTTPS_PROXY', 'NO_PROXY', 'NODE_EXTRA_CA_CERTS', 'SSL_CERT_FILE']),
+        );
+      }
+      expect(exec.catalog.url).toBe(bridge ? undefined : 'https://catalog.example.test/mcp');
+    } finally {
+      if (previous === undefined) delete process.env.NANOCLAW_CODEX_MCP_HTTP_BRIDGE_FALLBACK;
+      else process.env.NANOCLAW_CODEX_MCP_HTTP_BRIDGE_FALLBACK = previous;
+    }
   });
 
   it('marks only the built-in nanoclaw server required in the provider config', () => {

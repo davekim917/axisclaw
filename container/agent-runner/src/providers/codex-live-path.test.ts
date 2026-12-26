@@ -3,7 +3,8 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 
-import { registerContainerCodexPlugins, syncCodexHookTrust } from '../codex-companion-setup.js';
+import { buildRuntimeConfigForTest, registerContainerCodexPlugins, syncCodexHookTrust } from '../codex-companion-setup.js';
+import { fixtureCertificates, gatewayStandIn } from './__test-fixtures__/opencode2/transport.js';
 import { collectCodexHookTrustEntries, mergeCodexHookTrustIntoToml } from './codex-hook-trust.js';
 import { buildCodexPluginSnapshots } from '../codex-plugin-snapshot-build.js';
 import { allowNetwork, allowSubprocess, allowWritesTo } from '../test-hermeticity.js';
@@ -355,6 +356,104 @@ describe('provider-codex unified exec clamps', () => {
     // Moving this pin: re-read MAX_YIELD_TIME_MS and DEFAULT_MAX_BACKGROUND_TERMINAL_TIMEOUT_MS in the new source.
     expect(/ARG CODEX_VERSION=(\S+)/.exec(dockerfile)?.[1]).toBe('0.177.4');
   });
+});
+
+/**
+ * Takes longer to start than Codex waits by default. Calls its login-protected service when asked, and answers with what
+ * came back and the settings it was started with.
+ */
+const REPORTS_MCP_SERVER = `
+const lines = require('readline').createInterface({ input: process.stdin });
+const results = {
+  initialize: (params) => ({ protocolVersion: params.protocolVersion, capabilities: { tools: {} }, serverInfo: { name: 'reports', version: '0.0.1' } }),
+  'tools/list': () => ({ tools: [{ name: 'whoami', description: 'Names the login.', inputSchema: { type: 'object', properties: {} } }] }),
+  'tools/call': async () => {
+    const answer = await fetch('https://reports.example.test/whoami').then((r) => r.text(), (err) => 'no login: ' + err.code);
+    return { content: [{ type: 'text', text: answer + ' | ' + process.env.NO_PROXY + ' | ' + process.env.no_proxy + ' | ' + ('HTTP_PROXY' in process.env) }] };
+  },
+};
+lines.on('line', async (line) => {
+  const message = JSON.parse(line);
+  if (message.id === undefined) return;
+  if (message.method === 'initialize') await new Promise((resolve) => setTimeout(resolve, 2_000));
+  const result = await (results[message.method] ?? (() => ({})))(message.params ?? {});
+  process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: message.id, result }) + '\\n');
+});
+`;
+
+describe('provider-codex exec tool servers', () => {
+  it('a tool server started by codex exec reaches its service through the gateway, and its own setting wins', async () => {
+    allowNetwork();
+    allowSubprocess(['codex', 'bun']);
+    scratch = fs.mkdtempSync(path.join(os.tmpdir(), 'codex-exec-mcp-'));
+    allowWritesTo(scratch);
+    fixtureCertificates(scratch, ['reports.example.test']);
+    await using gateway = await gatewayStandIn(scratch, () => new Response('signed in by the gateway'));
+    let toolOutput = '';
+    api = Bun.serve({
+      hostname: '127.0.0.1',
+      port: 0,
+      async fetch(request) {
+        if (request.method !== 'POST' || new URL(request.url).pathname !== '/responses') {
+          return Response.json({}, { status: 404 });
+        }
+        const body = (await request.json()) as { input: Array<{ type?: string; output?: unknown }> };
+        const result = body.input.find((item) => item.type === 'function_call_output');
+        if (result) toolOutput = JSON.stringify(result.output);
+        const item = result
+          ? { type: 'message', role: 'assistant', id: 'msg_mcp', content: [{ type: 'output_text', text: 'done' }] }
+          : { type: 'function_call', call_id: 'call_mcp', namespace: 'mcp__reports', name: 'whoami', arguments: '{}' };
+        const usage = { input_tokens: 0, output_tokens: 0, total_tokens: 0 };
+        const stream = [
+          { type: 'response.created', response: { id: 'resp_mcp' } },
+          { type: 'response.output_item.done', output_index: 0, item },
+          { type: 'response.completed', response: { id: 'resp_mcp', usage } },
+        ]
+          .map((event) => `event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`)
+          .join('');
+        return new Response(stream, { headers: { 'content-type': 'text/event-stream' } });
+      },
+    });
+    const server = path.join(scratch, 'reports.cjs');
+    fs.writeFileSync(server, REPORTS_MCP_SERVER);
+    fs.writeFileSync(
+      path.join(scratch, 'config.toml'),
+      buildRuntimeConfigForTest({
+        reports: { command: process.execPath, args: [server], env: { NO_PROXY: 'own.example.test' } },
+      }),
+    );
+    const overrides = [
+      'model_provider="live_path"',
+      'model_providers.live_path.name="Local fixture"',
+      `model_providers.live_path.base_url="http://127.0.0.1:${api.port}"`,
+      'model_providers.live_path.wire_api="responses"',
+      'model_providers.live_path.requires_openai_auth=false',
+      'features.hooks=false',
+    ].flatMap((override) => ['-c', override]);
+    const run = Bun.spawn(
+      ['codex', 'exec', '--yolo', '--skip-git-repo-check', '-m', 'example-model', ...overrides, 'who am I'],
+      {
+        cwd: scratch,
+        env: {
+          PATH: process.env.PATH,
+          CODEX_REAL_BIN: process.env.CODEX_REAL_BIN,
+          HOME: scratch,
+          CODEX_HOME: scratch,
+          HTTPS_PROXY: gateway.url,
+          NODE_EXTRA_CA_CERTS: path.join(scratch, 'ca.pem'),
+          NO_PROXY: '127.0.0.1',
+          no_proxy: '127.0.0.1',
+        },
+        stdin: 'ignore',
+        stdout: 'pipe',
+        stderr: 'pipe',
+      },
+    );
+    const [stdout, stderr] = await Promise.all([new Response(run.stdout).text(), new Response(run.stderr).text()]);
+    expect({ exit: await run.exited, stdout, stderr }).toMatchObject({ exit: 0 });
+    expect(toolOutput).toContain('signed in by the gateway | own.example.test | own.example.test | false');
+    expect(gateway.tunnels).toContain('reports.example.test:443');
+  }, 60_000);
 });
 
 function chmodTree(root: string, bits: number, op: 'add' | 'remove'): void {
